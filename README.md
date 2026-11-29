@@ -64,23 +64,33 @@ The server as each configuration runs it (the commands below), on five chat requ
 generated tokens each: four short coding-agent questions (40–90 prompt tokens) and one long-context
 request (a 14 000-character source file to summarize, 4 200–4 900 prompt tokens). Tokens per second,
 measured 2026-11-15 on `main` (7838f9b) with Mesa `aurora-wip` plus the AGX compiler pull requests
-listed under [Running it](#running-it):
+listed under [Running it](#running-it); the Gemma 4 UD-Q5_K_M, Qwen3.8-Flash-Next q4-xl, DeepSeek V4
+Flash, GLM 5.3 Flash, Inkling 2 Mini and Agnes 3.0 Flash rows were re-measured 2026-11-22 on `main`
+(07acf0a) with Mesa daily 20261122, taking the second of two back-to-back runs (the first pays cold
+page-cache costs on the large checkpoints):
 
-| Memory | Model              | Weights   |  Decode | Drafts accepted | Prefill, long prompt | Prefill, short prompts |
-|--------|--------------------|-----------|--------:|----------------:|---------------------:|-----------------------:|
-| 16 GB  | Gemma 4            | UD-IQ2_M  | 123–131 |               – |                3 400 |                680–940 |
-| 32 GB  | Qwen3.6            | Q4_K_M    | 138–149 |          82–87% |                3 710 |                580–860 |
-| 32 GB  | Gemma 4            | UD-Q5_K_M | 150–169 |          67–83% |                3 460 |                570–780 |
-| 64 GB  | Qwen3.6            | Q8_0      | 138–145 |          83–90% |          3 170–3 450 |                570–690 |
-| 64 GB  | Qwen3.8-Flash-Next | Q2        |   80–97 |          67–88% |                1 640 |                260–300 |
-| 128 GB | Qwen3.8-Flash-Next | q4-xl     |  93–119 |          67–89% |                1 830 |                230–410 |
-| 128 GB | DeepSeek V4 Flash  | Q2        |   51–58 |          67–89% |                  770 |                130–170 |
-| 128 GB | GLM 5.3 Flash      | Q2        |   41–46 |          66–83% |                  520 |                100–190 |
+| Memory | Model              | Weights     |  Decode | Drafts accepted | Prefill, long prompt | Prefill, short prompts |
+|--------|--------------------|-------------|--------:|----------------:|---------------------:|-----------------------:|
+| 16 GB  | Gemma 4            | UD-IQ2_M    | 123–131 |               – |                3 400 |                680–940 |
+| 32 GB  | Qwen3.6            | Q4_K_M      | 138–149 |          82–87% |                3 710 |                580–860 |
+| 32 GB  | Gemma 4            | UD-Q5_K_M   | 127–164 |          72–90% |                3 130 |                380–460 |
+| 32 GB  | Agnes 3.0 Flash    | Q4_K        |   33–43 |          74–90% |                  575 |                165–365 |
+| 64 GB  | Qwen3.6            | Q8_0        | 138–145 |          83–90% |          3 170–3 450 |                570–690 |
+| 64 GB  | Qwen3.8-Flash-Next | Q2          |   80–97 |          67–88% |                1 640 |                260–300 |
+| 64 GB  | Inkling 2 Mini     | NVFP4+MXFP8 |  81–104 |          34–54% |                1 950 |                210–310 |
+| 128 GB | Qwen3.8-Flash-Next | q4-xl       |  96–117 |          69–88% |                1 560 |                250–260 |
+| 128 GB | DeepSeek V4 Flash  | Q2          |   52–61 |          78–90% |                  815 |                140–180 |
+| 128 GB | GLM 5.3 Flash      | Q2          |   39–48 |          62–83% |                  525 |                140–155 |
 
 - Decode is the range over the five requests; drafts are on wherever the configuration has a draft
   model or head (the 16 GB Gemma setting leaves them off to save memory).
 - Short prompts mostly measure fixed per-request costs. Agent output (tool calls, code copied from the
   context) drafts well, so decode in agent use is often faster than this set.
+- Agnes 3.0 Flash had occasional decode stalls at 10–13 tok/s on single requests in later back-to-back
+  runs; the cause is not known yet. Its range above leaves those requests out.
+- Long-prompt prefill for Gemma 4 UD-Q5_K_M and Qwen3.8-Flash-Next q4-xl came in 10–15% below the
+  2026-11-15 measurement, and Gemma's short-prompt prefill about 35% below. That is outside run-to-run
+  noise but has not yet been checked with an interleaved A/B, so it may be a regression or a slower run.
 - On the 140 W adapter, minutes of continuous GPU load can exceed what the adapter and battery supply,
   and the GPU then clocks down. These are short runs; long batch jobs may see lower numbers.
 
@@ -90,14 +100,14 @@ The same M5 Max under macOS, as published by the projects lily on Linux follows:
 
 | Model                    | Engine on macOS   | Prefill, macOS     | Prefill, Linux          | Decode, macOS               | Decode, Linux                |
 |--------------------------|-------------------|--------------------|-------------------------|-----------------------------|------------------------------|
-| Qwen3.8-Flash-Next q4-xl | lily (Metal) [^1] | 2 410–2 524        | 1 830                   | 77–80 plain, 98–107 drafted | ~69 plain, 93–119 drafted    |
-| DeepSeek V4 Flash Q2     | ds4 (Metal) [^2]  | 790 (2K), 710 (4K) | ~1 000 (2K), 770 (4.4K) | 39 plain                    | ~40 plain, 51–58 with DSpark |
+| Qwen3.8-Flash-Next q4-xl | lily (Metal) [^1] | 2 410–2 524        | 1 560                   | 77–80 plain, 98–107 drafted | ~69 plain, 96–117 drafted    |
+| DeepSeek V4 Flash Q2     | ds4 (Metal) [^2]  | 790 (2K), 710 (4K) | ~1 000 (2K), 815 (4.4K) | 39 plain                    | ~40 plain, 52–61 with DSpark |
 
 [^1]: [fabiogreter's lily](https://github.com/fabiogreter/lily-qwen3.8-flash-next), `docs/performance.md`
     (2026-10-12): fresh prompts over HTTP, 4K–64K tokens, 2 drafts.
 [^2]: [antirez's ds4](https://github.com/antirez/ds4), `speed-bench/m5_max.csv`.
 
-Decode on Linux matches or beats macOS; Qwen3.8-Flash-Next's prefill is still about 25% behind lily on Metal.
+Decode on Linux matches or beats macOS; Qwen3.8-Flash-Next's prefill is still about 35% behind lily on Metal.
 Neither project publishes M5 Max numbers for the other models.
 
 ### Linux, M4 (16 GB)
