@@ -65,9 +65,11 @@ generated tokens each: four short coding-agent questions (40–90 prompt tokens)
 request (a 14 000-character source file to summarize, 4 200–4 900 prompt tokens). Tokens per second,
 measured 2026-11-15 on `main` (7838f9b) with Mesa `aurora-wip` plus the AGX compiler pull requests
 listed under [Running it](#running-it); the Gemma 4 UD-Q5_K_M, Qwen3.8-Flash-Next q4-xl, DeepSeek V4
-Flash, GLM 5.3 Flash, Inkling 2 Mini and Agnes 3.0 Flash rows were re-measured 2026-11-22 on `main`
-(07acf0a) with Mesa daily 20261122, taking the second of two back-to-back runs (the first pays cold
-page-cache costs on the large checkpoints):
+Flash and GLM 5.3 Flash rows were re-measured, and the Inkling 2 Mini and Agnes 3.0 Flash rows added,
+on 2026-11-22 on `main` (07acf0a) with Mesa's daily build of that day (`502365481c1c`), each taking the
+second of two back-to-back runs (the first pays cold page-cache costs on the large checkpoints). Inkling
+2 Mini runs its native NVFP4+MXFP8 checkpoint ([docs/inkling2.md](docs/inkling2.md)); Agnes 3.0 Flash
+is set up in [docs/agnes3.md](docs/agnes3.md):
 
 | Memory | Model              | Weights     |  Decode | Drafts accepted | Prefill, long prompt | Prefill, short prompts |
 |--------|--------------------|-------------|--------:|----------------:|---------------------:|-----------------------:|
@@ -86,8 +88,8 @@ page-cache costs on the large checkpoints):
   model or head (the 16 GB Gemma setting leaves them off to save memory).
 - Short prompts mostly measure fixed per-request costs. Agent output (tool calls, code copied from the
   context) drafts well, so decode in agent use is often faster than this set.
-- Agnes 3.0 Flash had occasional decode stalls at 10–13 tok/s on single requests in later back-to-back
-  runs; the cause is not known yet. Its range above leaves those requests out.
+- In later back-to-back runs, Agnes 3.0 Flash sometimes stalled at 10–13 tok/s decode on a single
+  request; the cause is not known yet. The range above is the rate without those stalls.
 - Long-prompt prefill for Gemma 4 UD-Q5_K_M and Qwen3.8-Flash-Next q4-xl came in 10–15% below the
   2026-11-15 measurement, and Gemma's short-prompt prefill about 35% below. That is outside run-to-run
   noise but has not yet been checked with an interleaved A/B, so it may be a regression or a slower run.
@@ -107,7 +109,7 @@ The same M5 Max under macOS, as published by the projects lily on Linux follows:
     (2026-10-12): fresh prompts over HTTP, 4K–64K tokens, 2 drafts.
 [^2]: [antirez's ds4](https://github.com/antirez/ds4), `speed-bench/m5_max.csv`.
 
-Decode on Linux matches or beats macOS; Qwen3.8-Flash-Next's prefill is still about 35% behind lily on Metal.
+Drafted decode on Linux matches or beats macOS (plain decode is still a little behind); Qwen3.8-Flash-Next's prefill is still about 35% behind lily on Metal.
 Neither project publishes M5 Max numbers for the other models.
 
 ### Linux, M4 (16 GB)
@@ -188,7 +190,7 @@ You need:
   (#1844) for full decode speed.
 - Mesa's Borealis from aurora-silicon/mesa `aurora-wip` (M5 cooperative matrix
   is enabled by default). The AGX compiler
-  pull requests #370 to #375, #379 and #380 are in the build measured above;
+  pull requests #370 to #375, #379 and #380 were in the 2026-11-15 build measured above;
   they add 2–15% to prefill.
 - The Rust toolchain pinned by `rust-toolchain.toml`.
 
