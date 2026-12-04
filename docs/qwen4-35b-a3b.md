@@ -72,9 +72,19 @@ auto-discovered file 2 — for example, pairing `UD-Q8_K_XL` with the lossless
 ## Running it
 
 On 16 GB and 32 GB machines, lily automatically derives a safe GPU memory limit
-from the machine's RAM and Vulkan working set when `--memory-limit-gb` is
-omitted, enabling paged token embeddings and fitting the context and prefill
-chunk to what remains. Pass `--memory-limit-gb` explicitly to override it.
+from the machine's RAM, live `MemAvailable`, Vulkan working set, and any
+explicit `aurora` DRM limit when `--memory-limit-gb` is omitted, enabling paged
+token embeddings and fitting the context and prefill chunk to what remains.
+When the full checkpoint's trunk experts do not fit inside that budget (for
+example `UD-IQ1_M` on a 16 GB laptop running a desktop session or at stock
+`gpu_mem_limit_pct=0`, or `UD-IQ4_NL` on 16 GB), **multi-bucket GGUF SSD expert
+streaming** engages automatically: resident non-expert weights and the MTP draft
+head (`blk.40.*`) stay pinned in GPU memory, trunk experts are grouped by quant
+type into contiguous GPU slabs (3 buckets for `UD-IQ1_M`), and cold experts are
+read on demand via parallel positioned I/O (`pread`). If the kernel enforces a
+tighter runtime allocation cap than reported, the loader binary-searches the
+largest slab that fits before reading anything from disk. Pass
+`--memory-limit-gb` or `LILY_EXPERT_SLOTS` to override it.
 
 ```sh
 # 16 GB tier (UD-IQ1_M, auto-fits ~11.2 GB GPU allocation out of the box)
@@ -153,22 +163,48 @@ resident, `4.4 s` load, 0 swapins):
 
 Measured 2026-12-04 on a 16 GB M4 MacBook Air (J713, Apple G16G B0 8-core
 fanless GPU, 120 GB/s unified memory, AC power, Linux `7.3.0-daily6+`, Mesa
-Borealis) with `UD-IQ1_M` via 3-repeat interleaved A/B (`LILY_QWEN_LAYERS=36`
-to stay within available GPU memory alongside an active desktop session holding
-2.49 GB of GPU memory, `LILY_PREFILL_CHUNK=256`, `--drafts 0`):
+Borealis) with `UD-IQ1_M` alongside an active desktop session (Hyprland +
+desktop apps holding `2.48 GB` of GPU memory, `~10.0 GiB` `MemAvailable`):
 
-| Workload (`36L`, `--drafts 0`) | Baseline (`a78adf2`) | Optimized | Speedup |
+### Full 40-layer + MTP (`--mtp-drafts 2`, zero `--memory-limit-gb` flags)
+
+GGUF SSD expert streaming (`src/qwen4exp/expert_store.rs`, `expert_cache.rs`,
+3 quant-type buckets across 40 trunk layers, resident MTP `blk.40.*`) fits full
+40-layer `UD-IQ1_M` with 32 760-token fitted context out of the box:
+
+| Workload (`40L`, `UD-IQ1_M`) | GPU cap / resident experts | Prefill | Decode | Notes |
+|---|---|---:|---:|---|
+| Live `lily` HTTP server, `--mtp-drafts 2` | stock `gpu_mem_limit_pct=0` (auto `7.5 GiB`, 5 089 / 10 240) | — | **22.9–28.7 tok/s** | 75–79% draft acc across factual, Rust coding, and math (`think low`); 8.5 s load, zero sysfs tweaks |
+| Live `lily` HTTP server, `--mtp-drafts 2` | `gpu_mem_limit_pct=84` (auto `8.7 GiB`, 6 655 / 10 240) | — | **27.9–29.9 tok/s** | 75–79% draft acc, 2.8% decode miss rate; 6.3 s load |
+| `lily-bench` 128p / 128d real text, `--drafts 0` | `gpu_mem_limit_pct=84` (auto `8.8 GiB`, 7 478 / 10 240) | 65.6 tok/s (cold) | **24.6 tok/s** | 3.7% decode miss rate |
+| `lily-bench` 128p / 128d real text, `--drafts 2` | `gpu_mem_limit_pct=84` (auto `9.0 GiB`, 6 952 / 10 240) | **163.9 tok/s** (warm) | **27.1 tok/s** | 56.9% draft acc, 0.9% decode miss rate; bit-exact 128-token digest parity with `--drafts 3` |
+| `lily-bench` 512p / 128d, `--drafts 0` / `--drafts 2` | `gpu_mem_limit_pct=84` (auto `8.7–8.8 GiB`) | 137.3 / **197.8 tok/s** | 25.2 / **35.3 tok/s** | 85.4% draft acc (`+40%` over plain), 0.9% decode miss rate; bit-exact 128-token digest parity across `--drafts 0/2/3` |
+
+`lily-qwen38 selfcheck` on the full 40-layer model at stock `gpu_mem_limit_pct=0`
+passed with zero flags (argmax `271 == 271`, KL `6.09e-3`, finite, 0 stale reads,
+0 timed-out waits).
+
+### Resident kernel A/B (`36L`, `--drafts 0`)
+
+Interleaved A/B (`LILY_QWEN_LAYERS=36`, `--memory-limit-gb 10.5`,
+`LILY_PREFILL_CHUNK=256`, `--drafts 0`, 100% resident weights):
+
+| Workload (`36L` resident, `--drafts 0`) | Baseline (`a78adf2`) | Optimized (warm / cool) | Speedup |
 |---|---:|---:|---:|
-| `lily-bench` 128p prefill | 61.1 tok/s | **207.2 tok/s** | **3.39×** |
-| `lily-bench` 512p prefill | 65.1 tok/s | **239.4 tok/s** | **3.68×** |
-| `lily-bench` decode (32d) | 27.9–28.2 tok/s | **36.7–37.3 tok/s** | **1.31–1.32×** |
+| `lily-bench` 128p prefill | 61.1–61.2 tok/s | **167.8–181.2** (cool **207.2**) tok/s | **2.75–3.39×** |
+| `lily-bench` 512p prefill | 64.7–65.0 tok/s | **212.5–214.2** (cool **239.4**) tok/s | **3.28–3.68×** |
+| `lily-bench` decode (32d) | 27.8–28.1 tok/s | **36.1–36.9** (cool **37.3**) tok/s | **1.30–1.32×** |
 
 On a 32-layer `--kernel-profile` pass (128p / 4d, `--drafts 0`), GPU kernel
 time drops from `1,849.9 ms` to `536.1 ms` (**3.45×**) in prefill (routed MoE
 `1,241.9 → 244.7 ms`, **5.08×**; dense projections `572.3 → 254.7 ms`,
 **2.25×**) and from `32.28 ms` to `23.71 ms` (**1.36×**, `965 → 640`
-dispatches/pass with all 65 hyper-connection reads fused) in decode. Full
-40-layer M4 Air (headless) and M5 Max tables are pending.
+dispatches/pass with all 65 hyper-connection reads fused) in decode. For
+speculative verify passes (`m = 2..4`), exact-F32 grouped MoE verify kernels
+(`moe_verify_grouped`) cut 32-layer routed MoE GPU time by 7.2% at `m=3` and
+14.0% at `m=4` on synthetic tokens (and further on real text with shared
+experts) while staying bit-exact with `m=1` gathers. Full 40-layer headless M4
+Air and M5 Max tables are pending.
 
 ## Verification
 
@@ -194,7 +230,7 @@ non-matrix-unit path) on 2026-12-03:
   `IQ3_XXS`, `IQ4_NL/XS`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_1`,
   `BF16`, `MXFP4`), GGUF paged engram tables, quantized paged embeddings,
   K-quant `ssm_out` column regrouping, Qwen4 tokenizer/chat template effort
-  mapping, and zero matrix-unit SPIR-V capabilities across all 72 non-matrix
+  mapping, and zero matrix-unit SPIR-V capabilities across all 139 non-matrix
   Qwen4 shaders.
 - Verified on Apple M5 Pro (`G17S B1`, 64 GB, Linux/Borealis, cooperative-matrix
   path): `qwen4_grouped_experts_match_gathers_for_all_tier_types` passes across

@@ -1082,7 +1082,14 @@ impl Dev {
                 .min(props.properties.limits.max_compute_work_group_size[0])
                 as usize;
             let default_width = v11_props.subgroup_size;
-            let subgroup32 = default_width != 32;
+            // SPIR-V 1.6 allows a Vulkan 1.3 driver to choose a varying
+            // subgroup size whenever min != max unless required_subgroup_size
+            // is requested explicitly on the pipeline stage. On Apple GPUs
+            // (min == max == 32), subgroup32 stays false.
+            let varying_width = v13.subgroup_size_control == vk::TRUE
+                && (v13_props.min_subgroup_size != 32
+                    || v13_props.max_subgroup_size != 32);
+            let subgroup32 = default_width != 32 || varying_width;
             ensure!(
                 !subgroup32
                     || (v13.subgroup_size_control == vk::TRUE

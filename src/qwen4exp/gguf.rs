@@ -37,10 +37,14 @@ use super::config::{
     EosTokenIds, GateAct, IndexerConfig, LayerType, MtpConfig, PleConfig,
     QuantizationConfig, Qwen4ExpConfig, RopeParameters, StoragePolicy,
 };
+use super::expert_cache::ExpertCache;
+use super::expert_store::{
+    GGUF_REGION_NAMES, GgufExpertStore, LiveUsage, UsageRanking,
+};
 use super::ngram::{self, NgramTable, PagedTable};
 use super::weights::{
     AttnWeights, GdnWeights, HcWeights, IndexerWeights, LayerWeights, Mixer,
-    ModelWeights, MtpWeights, PleWeights,
+    ModelWeights, MtpWeights, PleWeights, SessionContext,
 };
 use crate::gguf::{GgmlType, Gguf, TensorInfo, Value};
 use crate::kernels::qwen_gguf::QWeight;
@@ -630,27 +634,36 @@ struct Mapped {
 }
 
 impl Mapped {
-    /// Maps every tensor but the n-gram table, the copied ones, and the
-    /// blocks from `first_unused` on (the draft head when it is not loaded,
-    /// or the layers `LILY_QWEN_LAYERS` leaves out).
+    /// Maps every tensor but the n-gram table, the copied ones, cached trunk
+    /// expert tensors (when `skip_trunk_experts` is `Some(trunk_layers)`), and
+    /// the blocks from `first_unused` on (the draft head when it is not
+    /// loaded, or the layers `LILY_QWEN_LAYERS` leaves out).
     fn map(
         ctx: &MetalContext,
         g: &Gguf,
         path: &Path,
         first_unused: usize,
         skip_embed: bool,
+        skip_trunk_experts: Option<usize>,
     ) -> Result<Self> {
-        let unused = |name: &str| {
+        let block_index = |name: &str| {
             name.strip_prefix("blk.")
                 .and_then(|r| r.split('.').next())
                 .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|il| il >= first_unused)
+        };
+        let unused =
+            |name: &str| block_index(name).is_some_and(|il| il >= first_unused);
+        let cached_expert = |name: &str| {
+            let Some(trunk_layers) = skip_trunk_experts else { return false };
+            block_index(name).is_some_and(|il| il < trunk_layers)
+                && GGUF_REGION_NAMES.iter().any(|suffix| name.ends_with(suffix))
         };
         let skip = |t: &TensorInfo| {
             t.name == NGRAM_TABLE
                 || (skip_embed && t.name == EMBED)
                 || COPIED.iter().any(|c| t.name.ends_with(c))
                 || unused(&t.name)
+                || cached_expert(&t.name)
         };
         let mut order: Vec<&TensorInfo> = g.tensors.iter().collect();
         order.sort_by_key(|t| t.offset);
@@ -979,6 +992,7 @@ struct Load<'a> {
     g: &'a Gguf,
     m: &'a Mapped,
     cfg: &'a Qwen4ExpConfig,
+    expert_cache: Option<&'a ExpertCache>,
 }
 
 impl Load<'_> {
@@ -1196,17 +1210,37 @@ impl Load<'_> {
         })
     }
 
-    fn ffn(&self, b: &str) -> Result<Box<MoeWeights>> {
+    fn ffn(&self, b: &str, cached_layer: Option<usize>) -> Result<Box<MoeWeights>> {
         let n = |s: &str| format!("{b}{s}.weight");
         let gate_up_proj = self.m.lin(&[&n("ffn_gate_shexp"), &n("ffn_up_shexp")])?;
         let i = self.cfg.shared_expert_intermediate_size;
+        let (expert_gate, expert_up, expert_down, slot_of, cache) =
+            match (self.expert_cache, cached_layer) {
+                (Some(cache), Some(layer)) => {
+                    let (g, u, d, table) = cache.gguf_layer_weights(layer)?;
+                    (
+                        LinearWeights::Gguf(GgufLinear { parts: vec![g] }),
+                        LinearWeights::Gguf(GgufLinear { parts: vec![u] }),
+                        LinearWeights::Gguf(GgufLinear { parts: vec![d] }),
+                        Some(table),
+                        Some((cache.link(), layer)),
+                    )
+                }
+                _ => (
+                    self.m.lin(&[&n("ffn_gate_exps")])?,
+                    self.m.lin(&[&n("ffn_up_exps")])?,
+                    self.m.lin(&[&n("ffn_down_exps")])?,
+                    None,
+                    None,
+                ),
+            };
         let w = Box::new(MoeWeights {
             gate: small_weight(self.ctx, self.g, &n("ffn_gate_inp"))?,
-            expert_gate: self.m.lin(&[&n("ffn_gate_exps")])?,
-            expert_up: self.m.lin(&[&n("ffn_up_exps")])?,
-            expert_down: self.m.lin(&[&n("ffn_down_exps")])?,
-            slot_of: None,
-            cache: None,
+            expert_gate,
+            expert_up,
+            expert_down,
+            slot_of,
+            cache,
             shared: MlpWeights {
                 gate_proj: gate_up_proj.view_rows(0, i)?,
                 up_proj: gate_up_proj.view_rows(i, i)?,
@@ -1221,14 +1255,29 @@ impl Load<'_> {
             self.cfg.hidden_size,
         );
         w.gate.expect_features(e, h, "router")?;
-        w.expert_gate.expect_features(e * f, h, "expert gate")?;
-        w.expert_up.expect_features(e * f, h, "expert up")?;
-        ensure!(
-            w.expert_down.out_features() == e * h && w.expert_down.in_features() >= f,
-            "expert down is [{}, {}]",
-            w.expert_down.out_features(),
-            w.expert_down.in_features()
-        );
+        if w.slot_of.is_some() {
+            ensure!(
+                w.expert_gate.in_features() == h
+                    && w.expert_up.in_features() == h
+                    && w.expert_gate.out_features().is_multiple_of(f)
+                    && w.expert_up.out_features() == w.expert_gate.out_features()
+                    && w.expert_down.out_features().is_multiple_of(h)
+                    && w.expert_down.in_features() >= f
+                    && w.expert_gate.out_features() / f
+                        == w.expert_down.out_features() / h,
+                "cached GGUF expert slab dimensions inconsistent"
+            );
+        } else {
+            w.expert_gate.expect_features(e * f, h, "expert gate")?;
+            w.expert_up.expect_features(e * f, h, "expert up")?;
+            ensure!(
+                w.expert_down.out_features() == e * h
+                    && w.expert_down.in_features() >= f,
+                "expert down is [{}, {}]",
+                w.expert_down.out_features(),
+                w.expert_down.in_features()
+            );
+        }
         w.shared_gate.expect_features(1, h, "shared expert gate")?;
         Ok(w)
     }
@@ -1262,6 +1311,7 @@ impl Load<'_> {
         il: usize,
         kind: LayerType,
         ple: Option<NgramTable>,
+        cached_experts: bool,
     ) -> Result<LayerWeights> {
         let b = format!("blk.{il}.");
         Ok(LayerWeights {
@@ -1272,7 +1322,7 @@ impl Load<'_> {
                 LayerType::FullAttention => Mixer::Attn(Box::new(self.attn(&b)?)),
             },
             mlp_hc: self.hc(&b, "hc_ffn", true)?,
-            ffn: self.ffn(&b)?,
+            ffn: self.ffn(&b, cached_experts.then_some(il))?,
         })
     }
 
@@ -1303,7 +1353,7 @@ impl Load<'_> {
             norm_hidden: norm(self.ctx, self.g, &format!("{b}nextn.hnorm.weight"))?,
             fc_embedding: column_view(0)?,
             fc_hidden: column_view(half)?,
-            layer: self.layer(il, LayerType::FullAttention, None)?,
+            layer: self.layer(il, LayerType::FullAttention, None, false)?,
             mixer: self.hc(&b, "nextn.hc_head", false)?,
             lm_head: None,
         })
@@ -1461,15 +1511,202 @@ pub fn ngram_table_dir(given: Option<&Path>) -> Result<PathBuf> {
     )
 }
 
+/// Estimates GPU bytes of resident non-expert weights for a GGUF load
+/// (excluding `NGRAM_TABLE`, unused blocks, trunk expert tensors, and paged
+/// `token_embd`, while accounting for `ssm_out` K-quant → Q8_0 repacking and
+/// narrow MTP embeddings).
+fn gguf_resident_bytes(
+    g: &Gguf,
+    config: &Qwen4ExpConfig,
+    first_unused: usize,
+    paged_embed: bool,
+    loads_mtp: bool,
+) -> u64 {
+    let trunk = config.num_hidden_layers;
+    let dv = config.linear_value_head_dim;
+    let mut bytes = 0u64;
+    for t in &g.tensors {
+        if t.name == NGRAM_TABLE {
+            continue;
+        }
+        let blk = t
+            .name
+            .strip_prefix("blk.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|n| n.parse::<usize>().ok());
+        if blk.is_some_and(|il| il >= first_unused) {
+            continue;
+        }
+        if blk.is_some_and(|il| il < trunk)
+            && GGUF_REGION_NAMES.iter().any(|s| t.name.ends_with(s))
+        {
+            continue;
+        }
+        if paged_embed && t.name == EMBED {
+            if loads_mtp {
+                let low = super::spec::DRAFT_LOW_ROWS;
+                let spec = super::spec::DRAFT_SPECIAL_FROM;
+                let kept = low + config.vocab_size.saturating_sub(spec);
+                bytes += (kept * t.row_bytes()) as u64;
+            }
+            continue;
+        }
+        if t.name.ends_with("ssm_out.weight") && !dv.is_multiple_of(t.ty.block_values())
+        {
+            let q8_rb = GgmlType::Q8_0.row_bytes(t.row_len()).unwrap_or(t.row_bytes());
+            bytes += (t.rows() * q8_rb) as u64;
+        } else {
+            bytes += t.bytes;
+        }
+    }
+    bytes
+}
+
+/// Conservative scratch + pipeline reserve under a memory limit (with 512-row
+/// prefill chunks on tight machines): ~0.75 GiB for 2048-h models (no 32 MiB
+/// dequant scratch on non-matrix-unit GPUs), ~2 GiB for 5120-h.
+fn gguf_scratch_reserve(config: &Qwen4ExpConfig, has_matrix_units: bool) -> u64 {
+    if config.hidden_size <= 2048 {
+        if has_matrix_units { 1 << 30 } else { 768 << 20 }
+    } else {
+        2 << 30
+    }
+}
+
+/// Allocates temporary probe buffers totaling `bytes` (in <= 512 MiB chunks)
+/// to confirm that `bytes` of headroom for remaining resident weights, scratch,
+/// and a working session actually fits on the GPU before reading experts from
+/// disk.
+fn probe_gpu_headroom(ctx: &MetalContext, bytes: u64) -> Result<()> {
+    const CHUNK: u64 = 512 << 20;
+    let mut left = bytes;
+    let mut held = Vec::new();
+    while left > 0 {
+        let n = left.min(CHUNK) as usize;
+        held.push(Tensor::zeros(ctx, &[n], DType::I8)?);
+        left -= n as u64;
+    }
+    drop(held);
+    Ok(())
+}
+
+/// Allocates a GGUF `ExpertCache` for `bucket_slots` and verifies that
+/// `probe_bytes` of remaining GPU headroom fits alongside it. When the first
+/// attempt hits a tighter runtime GPU limit (for example an unconfigured
+/// kernel cap on Linux) and `allow_shrink` is true, dynamically binary-searches
+/// down to the largest slab that actually fits before reading anything from
+/// disk. Returns `(cache, final_bucket_slots, backed_off)`.
+fn alloc_gguf_cache_dynamic(
+    ctx: &MetalContext,
+    store: &GgufExpertStore,
+    initial_buckets: Vec<usize>,
+    probe_bytes: u64,
+    allow_shrink: bool,
+) -> Result<(ExpertCache, Vec<usize>, bool)> {
+    let try_alloc = |buckets: &[usize]| -> Result<ExpertCache> {
+        let cache = ExpertCache::new_gguf(ctx, store, buckets)?;
+        if probe_bytes > 0 {
+            probe_gpu_headroom(ctx, probe_bytes)?;
+        }
+        Ok(cache)
+    };
+    let first_err = match try_alloc(&initial_buckets) {
+        Ok(cache) => return Ok((cache, initial_buckets, false)),
+        Err(e) if !allow_shrink => return Err(e),
+        Err(e) => e,
+    };
+    let slab_bytes = |buckets: &[usize]| -> u64 {
+        buckets
+            .iter()
+            .zip(store.buckets())
+            .map(|(&n, b)| n as u64 * b.slice_bytes() as u64)
+            .sum()
+    };
+    let min_buckets: Vec<usize> = store
+        .buckets()
+        .iter()
+        .map(|b| store.experts().min(b.layers.len() * store.experts()))
+        .collect();
+    let min_bytes = slab_bytes(&min_buckets);
+    let mut hi = slab_bytes(&initial_buckets);
+    let mut lo = min_bytes;
+    if hi <= lo {
+        return Err(first_err);
+    }
+    // Check that the minimum 1-layer-per-bucket slab + headroom fits at all.
+    let mut best_buckets = min_buckets;
+    let mut best_cache = try_alloc(&best_buckets).map_err(|_| first_err)?;
+    drop(best_cache);
+    // Binary-search the exact runtime GPU ceiling to within 128 MiB (~5 steps).
+    const GRANULARITY: u64 = 128 << 20;
+    while hi.saturating_sub(lo) > GRANULARITY {
+        let mid = lo + (hi - lo) / 2;
+        let cand = store.split_slots_for_budget(mid);
+        match try_alloc(&cand) {
+            Ok(c) => {
+                drop(c);
+                best_buckets = cand;
+                lo = mid;
+            }
+            Err(_) => {
+                hi = mid;
+            }
+        }
+    }
+    best_cache = try_alloc(&best_buckets)?;
+    Ok((best_cache, best_buckets, true))
+}
+
+/// Plans per-bucket GGUF expert cache slot counts when explicit
+/// `expert_slots` are requested or `memory_limit` cannot hold all trunk
+/// experts alongside resident weights, scratch, and a working session.
+/// Returns `None` when all trunk experts fit resident.
+#[allow(clippy::too_many_arguments)]
+fn plan_gguf_expert_buckets(
+    store: &GgufExpertStore,
+    config: &Qwen4ExpConfig,
+    resident_bytes: u64,
+    memory_limit: Option<u64>,
+    expert_slots: Option<usize>,
+    scratch_reserve: u64,
+    session_reserve: u64,
+) -> Result<Option<Vec<usize>>> {
+    let total_slices = config.num_hidden_layers * config.num_experts;
+    if let Some(n) = expert_slots {
+        return Ok(Some(store.split_slots_for_total(n)?));
+    }
+    let Some(limit) = memory_limit else {
+        return Ok(None);
+    };
+    let trunk_exps = store.total_expert_bytes();
+    let fixed =
+        resident_bytes.saturating_add(scratch_reserve).saturating_add(session_reserve);
+    if fixed.saturating_add(trunk_exps) <= limit {
+        return Ok(None);
+    }
+    let slab_budget = limit.saturating_sub(fixed);
+    let buckets = store.split_slots_for_budget(slab_budget);
+    let chosen: usize = buckets.iter().sum();
+    if chosen >= total_slices {
+        return Ok(None);
+    }
+    Ok(Some(buckets))
+}
+
 /// Loads the model's weights from the GGUF at `path`, the draft head when
 /// `with_mtp`. Takes the machine's instance lock first.
+#[allow(clippy::too_many_arguments)]
 pub fn load(
     ctx: &MetalContext,
     path: &Path,
     config: &Qwen4ExpConfig,
     with_mtp: bool,
     ngram_checkpoint: Option<&Path>,
+    expert_slots: Option<usize>,
+    expert_usage: Option<PathBuf>,
+    expert_usage_out: Option<PathBuf>,
     memory_limit: Option<u64>,
+    session_context: Option<SessionContext>,
 ) -> Result<ModelWeights> {
     crate::instance::acquire()?;
     let recording = ctx.record_buffers()?;
@@ -1491,15 +1728,156 @@ pub fn load(
     let paged = memory_limit.is_some()
         && config.vocab_size == super::spec::QWEN38_VOCAB
         && std::env::var("LILY_EMBED_PAGED").map_or(true, |v| v != "0");
-    let mapped = Mapped::map(ctx, &g, path, first_unused, paged)?;
-    let l = Load { ctx, g: &g, m: &mapped, cfg: config };
+
+    // Reserve room for at least a usable session alongside resident weights
+    // and the expert slab so `fit_context` succeeds with comfortable context.
+    let default_session_ctx = 16384.min(config.max_position_embeddings);
+    let default_session = super::model::session_bytes(
+        config,
+        loads_mtp,
+        crate::kernels::attention::KvFormat::Q8,
+        default_session_ctx,
+        crate::serve::CHECKPOINTS_PER_SESSION
+            + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+    )?;
+    let plan_session = match session_context {
+        Some(s) => super::model::session_bytes(
+            config,
+            loads_mtp,
+            s.kv_format,
+            s.max_seq,
+            s.checkpoints,
+        )?
+        .min(default_session.max(512 << 20)),
+        None => default_session,
+    };
+    let scratch_reserve = gguf_scratch_reserve(config, ctx.matrix_units());
+    let resident_bytes =
+        gguf_resident_bytes(&g, config, first_unused, paged, loads_mtp);
+
+    let planned = if expert_slots.is_some() || memory_limit.is_some() {
+        let store = GgufExpertStore::open(&g, config)?;
+        plan_gguf_expert_buckets(
+            &store,
+            config,
+            resident_bytes,
+            memory_limit,
+            expert_slots,
+            scratch_reserve,
+            plan_session,
+        )?
+        .map(|buckets| (store, buckets))
+    } else {
+        None
+    };
+
+    // Map resident non-expert weights first so the dynamic expert-slab probe
+    // sees the real GPU allocation headroom before reading experts from disk.
+    let before_map = ctx.current_allocated() as u64;
+    let skip_trunk_experts = planned.as_ref().map(|_| config.num_hidden_layers);
+    let mapped = Mapped::map(ctx, &g, path, first_unused, paged, skip_trunk_experts)?;
+    let mapped_bytes = (ctx.current_allocated() as u64).saturating_sub(before_map);
+    let remaining_resident = resident_bytes.saturating_sub(mapped_bytes);
+
+    let mut effective_limit = memory_limit;
+    let expert_cache = match planned {
+        Some((store, initial_buckets)) => {
+            let probe_bytes = remaining_resident
+                .saturating_add(scratch_reserve)
+                .saturating_add(plan_session);
+            let allow_shrink = expert_slots.is_none();
+            let (mut cache, bucket_slots, backed_off) = alloc_gguf_cache_dynamic(
+                ctx,
+                &store,
+                initial_buckets,
+                probe_bytes,
+                allow_shrink,
+            )?;
+            let chosen: usize = bucket_slots.iter().sum();
+            let total_slices = config.num_hidden_layers * config.num_experts;
+            let slab_bytes: u64 = bucket_slots
+                .iter()
+                .zip(store.buckets())
+                .map(|(&n, b)| n as u64 * b.slice_bytes() as u64)
+                .sum();
+            let trunk_exps = store.total_expert_bytes();
+            let actual_target = resident_bytes
+                .saturating_add(slab_bytes)
+                .saturating_add(scratch_reserve)
+                .saturating_add(plan_session);
+            if backed_off {
+                effective_limit = Some(
+                    effective_limit.map_or(actual_target, |l| l.min(actual_target)),
+                );
+            }
+            const GB: f64 = (1u64 << 30) as f64;
+            eprintln!(
+                "expert cache (GGUF): a {:.1} GiB target{} holds {:.2} GiB of resident weights, {:.2} GiB scratch+session and {chosen} of {total_slices} experts ({:.2} of {:.2} GiB); the rest is streamed from disk",
+                effective_limit.unwrap_or(actual_target) as f64 / GB,
+                if backed_off { " (fitted to GPU allocation ceiling)" } else { "" },
+                resident_bytes as f64 / GB,
+                (scratch_reserve + plan_session) as f64 / GB,
+                slab_bytes as f64 / GB,
+                trunk_exps as f64 / GB,
+            );
+            let nocache = std::env::var("LILY_EXPERT_NOCACHE").is_ok_and(|v| v == "1");
+            if nocache {
+                store.set_nocache(true)?;
+            }
+            let usage_out = std::env::var_os("LILY_EXPERT_USAGE_OUT")
+                .map(PathBuf::from)
+                .or(expert_usage_out);
+            let usage = expert_usage
+                .or_else(|| usage_out.clone().filter(|p| p.exists()))
+                .or_else(|| {
+                    let next_to_it = path.parent()?.join("expert-usage.json");
+                    next_to_it.exists().then_some(next_to_it)
+                });
+            let ranking = match &usage {
+                Some(p) => UsageRanking::load(p)
+                    .with_context(|| format!("expert usage {}", p.display()))?,
+                None => {
+                    UsageRanking::uniform(config.num_hidden_layers, config.num_experts)
+                }
+            };
+            let adapt = std::env::var("LILY_EXPERT_ADAPT").map_or(true, |v| v != "0");
+            let half_life = std::env::var("LILY_EXPERT_HALF_LIFE")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(LiveUsage::HALF_LIFE_TOKENS);
+            let lru_share = std::env::var("LILY_EXPERT_LRU_SHARE")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.1);
+            cache.fill_and_serve_gguf(
+                store,
+                &ranking,
+                config.num_experts_per_tok,
+                lru_share,
+                half_life,
+                adapt,
+                usage_out,
+            )?;
+            Some(cache)
+        }
+        None => None,
+    };
+
+    let l = Load {
+        ctx,
+        g: &g,
+        m: &mapped,
+        cfg: config,
+        expert_cache: expert_cache.as_ref(),
+    };
+    let cached_trunk = expert_cache.is_some();
     let mut layers = Vec::with_capacity(config.num_hidden_layers);
     for (il, kind) in config.layer_types.iter().enumerate() {
         let ple = match &config.ple {
             Some(p) if p.layer == il => table.take(),
             _ => None,
         };
-        layers.push(l.layer(il, *kind, ple)?);
+        layers.push(l.layer(il, *kind, ple, cached_trunk)?);
     }
     let mtp = match (&config.mtp, with_mtp) {
         (Some(_), true) => Some(Box::new(l.mtp(config.num_hidden_layers)?)),
@@ -1547,7 +1925,13 @@ pub fn load(
     lm_head.expect_features(config.vocab_size, config.hidden_size, "output")?;
     let final_mixer = l.hc("", "output_hc", false)?;
     drop(mapped);
-    let buffers = recording.finish();
+    let slab =
+        expert_cache.as_ref().map(ExpertCache::buffer_addresses).unwrap_or_default();
+    let buffers = recording
+        .finish()
+        .into_iter()
+        .filter(|b| !slab.contains(&b.address()))
+        .collect();
     Ok(ModelWeights {
         embed_tokens,
         embed_paged,
@@ -1556,12 +1940,10 @@ pub fn load(
         layers,
         mtp,
         vision: None,
-        expert_cache: None,
+        expert_cache,
         buffers,
         planned_memory: super::weights::physical_memory(),
-        // `--memory-limit-gb` as is: the GGUF has no expert cache to plan,
-        // so the limit caps the server's session cache (allocated + cache).
-        memory_limit,
+        memory_limit: effective_limit,
         session_reserve: None,
     })
 }

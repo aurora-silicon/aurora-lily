@@ -732,7 +732,7 @@ impl MoeGroupScratch {
         down_cols: usize,
         hidden: usize,
     ) -> Result<Self> {
-        let max_tiles = pairs.div_ceil(64) + experts;
+        let max_tiles = (pairs.div_ceil(64) + experts).max(pairs.min(64));
         Ok(Self {
             pairs: Tensor::zeros(ctx, &[pairs], DType::U32)?,
             tiles: Tensor::zeros(ctx, &[3 * max_tiles], DType::U32)?,
@@ -823,10 +823,60 @@ pub fn moe_grouped_supports(gate: GgmlType, down: GgmlType) -> bool {
         && grouped_down_name(down, false).is_some()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dispatch_moe_group(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sel: &Tensor,
+    sc: &MoeGroupScratch,
+    slot_of: Option<&Tensor>,
+    pairs: usize,
+    experts: usize,
+    cap: usize,
+    max_wg: usize,
+) -> Result<()> {
+    let group_wg = ctx.max_workgroup_invocations().min(max_wg);
+    if let Some(table) = slot_of {
+        ensure!(
+            table.dtype() == DType::U32 && table.numel() >= experts,
+            "grouped MoE slot table of {:?} len {} < {experts}",
+            table.dtype(),
+            table.numel()
+        );
+        let group = ctx.pipeline("qg_moe_group_slots", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &group,
+            &[
+                sel.binding(),
+                sc.pairs.binding(),
+                sc.tiles.binding(),
+                sc.tile_count.binding(),
+                table.binding(),
+            ],
+            &[&u32_bytes(pairs), &u32_bytes(experts), &u32_bytes(cap)],
+            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (group_wg, 1, 1) },
+        )
+    } else {
+        let group = ctx.pipeline("qg_moe_group", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &group,
+            &[
+                sel.binding(),
+                sc.pairs.binding(),
+                sc.tiles.binding(),
+                sc.tile_count.binding(),
+            ],
+            &[&u32_bytes(pairs), &u32_bytes(experts), &u32_bytes(cap)],
+            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (group_wg, 1, 1) },
+        )
+    }
+}
+
 /// Routed experts over a run of `m` rows grouped by expert, on the matrix
 /// units (`vulkan/qwen_gguf_gemm.comp`, GLM's grouped GEMMs): the same
 /// output as [`moe_gate_up`] then [`moe_down`] with the shared expert,
-/// up to the operands' rounding to bfloat.
+/// up to the operands' rounding to bfloat. When `slot_of` is `Some`, tiles
+/// map expert ids `0..experts` through `slot_of[e]` into an expert-cache slab.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_grouped(
     ctx: &MetalContext,
@@ -842,6 +892,7 @@ pub fn moe_grouped(
     shared: SharedAdd<'_>,
     out: &Tensor,
     sc: &MoeGroupScratch,
+    slot_of: Option<&Tensor>,
     m: usize,
     used: usize,
     experts: usize,
@@ -889,19 +940,7 @@ pub fn moe_grouped(
     // (GLM's rule; the sums are the same either way).
     let r128 = pairs >= 48 * experts;
     let tile_rows = if r128 { 128 } else { 64 };
-    let group_wg = ctx.max_workgroup_invocations().min(1024);
-    let group = ctx.pipeline("qg_moe_group", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &group,
-        &[
-            sel.binding(),
-            sc.pairs.binding(),
-            sc.tiles.binding(),
-            sc.tile_count.binding(),
-        ],
-        &[&u32_bytes(pairs), &u32_bytes(experts), &u32_bytes(tile_rows)],
-        Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (group_wg, 1, 1) },
-    )?;
+    dispatch_moe_group(ctx, pass, sel, sc, slot_of, pairs, experts, tile_rows, 1024)?;
     pass.memory_barrier()?;
     let max_tiles = pairs.div_ceil(tile_rows) + experts;
     let gu_name = grouped_gate_up_name(gate.ty, r128)
@@ -1041,6 +1080,7 @@ pub fn moe_grouped_sgemm(
     shared: SharedAdd<'_>,
     out: &Tensor,
     sc: &MoeGroupScratch,
+    slot_of: Option<&Tensor>,
     m: usize,
     used: usize,
     experts: usize,
@@ -1058,6 +1098,7 @@ pub fn moe_grouped_sgemm(
         down.ty
     );
     let pairs = m * used;
+    ensure!(m > 0 && used > 0 && experts > 0, "grouped MoE empty shape");
     ensure!(pairs <= sc.capacity, "grouped MoE scratch for {} pairs", sc.capacity);
     ensure!(experts <= 512, "grouping of {experts} experts");
     ensure!(
@@ -1070,10 +1111,39 @@ pub fn moe_grouped_sgemm(
         gate.cols,
         down.cols
     );
+    if slot_of.is_some() {
+        ensure!(
+            gate.rows >= ff
+                && up.rows == gate.rows
+                && gate.rows.is_multiple_of(ff)
+                && down.rows.is_multiple_of(hidden)
+                && gate.rows / ff == down.rows / hidden,
+            "grouped MoE slab rows inconsistent ({} / {ff}, {} / {hidden})",
+            gate.rows,
+            down.rows
+        );
+    } else {
+        ensure!(
+            gate.rows >= experts * ff
+                && up.rows >= experts * ff
+                && down.rows >= experts * hidden,
+            "grouped MoE weight rows too small for {experts} experts"
+        );
+    }
     ensure!(
         x.dtype() == DType::BF16 && x.numel() >= m * gate.cols,
         "grouped MoE input"
     );
+    ensure!(sel.dtype() == DType::U32 && sel.numel() >= pairs, "grouped MoE selection");
+    ensure!(
+        scores.dtype() == DType::F32 && scores.numel() >= pairs,
+        "grouped MoE scores"
+    );
+    ensure!(
+        shared.out.dtype() == DType::BF16 && shared.out.numel() >= m * hidden,
+        "grouped MoE shared output"
+    );
+    ensure!(shared.gate.numel() >= m, "grouped MoE shared gate");
     ensure!(
         down.cols == sc.down_cols && sc.act.numel() >= pairs * down.cols,
         "grouped MoE activations: down.cols {} != scratch down_cols {}",
@@ -1081,23 +1151,17 @@ pub fn moe_grouped_sgemm(
         sc.down_cols
     );
     ensure!(
+        sc.down.numel() >= pairs * hidden,
+        "grouped MoE down scratch of {} < {} pairs x {hidden}",
+        sc.down.numel(),
+        pairs
+    );
+    ensure!(
         out.dtype() == DType::BF16 && out.numel() >= m * hidden,
         "grouped MoE output"
     );
     const TILE_ROWS: usize = 64;
-    let group_wg = ctx.max_workgroup_invocations().min(1024);
-    let group = ctx.pipeline("qg_moe_group", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &group,
-        &[
-            sel.binding(),
-            sc.pairs.binding(),
-            sc.tiles.binding(),
-            sc.tile_count.binding(),
-        ],
-        &[&u32_bytes(pairs), &u32_bytes(experts), &u32_bytes(TILE_ROWS)],
-        Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (group_wg, 1, 1) },
-    )?;
+    dispatch_moe_group(ctx, pass, sel, sc, slot_of, pairs, experts, TILE_ROWS, 1024)?;
     pass.memory_barrier()?;
     let max_tiles = pairs.div_ceil(TILE_ROWS) + experts;
     let gu_name = sgemm_moe_gate_up_name(gate.ty).ok_or_else(|| {
@@ -1154,6 +1218,205 @@ pub fn moe_grouped_sgemm(
         ],
         Grid::Threadgroups {
             groups: (hidden.div_ceil(128), max_tiles, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    let gate_bf16 = match shared.gate.dtype() {
+        DType::BF16 => 1,
+        DType::F32 => 0,
+        other => anyhow::bail!("shared expert gate of {other:?}"),
+    };
+    let combine = ctx.pipeline("qg_moe_combine", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &combine,
+        &[
+            sc.down.binding(),
+            scores.binding(),
+            shared.out.binding(),
+            shared.gate.binding(),
+            out.binding(),
+        ],
+        &[&u32_bytes(hidden), &u32_bytes(used), &u32_bytes(gate_bf16)],
+        Grid::Threads { grid: (hidden, m, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+fn verify_grouped_gate_up_name(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Iq2Xxs => "qg_g16_moe_gate_up_grouped_iq2_xxs",
+        GgmlType::Iq2Xs => "qg_g16_moe_gate_up_grouped_iq2_xs",
+        GgmlType::Iq2S => "qg_g16_moe_gate_up_grouped_iq2_s",
+        GgmlType::Iq1M => "qg_g16_moe_gate_up_grouped_iq1_m",
+        GgmlType::Iq1S => "qg_g16_moe_gate_up_grouped_iq1_s",
+        _ => return None,
+    })
+}
+
+fn verify_grouped_down_name(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Iq2Xxs => "qg_g16_moe_down_grouped_iq2_xxs",
+        GgmlType::Iq2Xs => "qg_g16_moe_down_grouped_iq2_xs",
+        GgmlType::Iq2S => "qg_g16_moe_down_grouped_iq2_s",
+        _ => return None,
+    })
+}
+
+/// Whether [`moe_verify_grouped`] has exact-F32 grouped verify kernels for
+/// `(gate, down)`.
+pub fn moe_verify_grouped_supports(gate: GgmlType, down: GgmlType) -> bool {
+    verify_grouped_gate_up_name(gate).is_some()
+        && verify_grouped_down_name(down).is_some()
+}
+
+/// Exact-F32 grouped routed experts for non-matrix-unit speculative verify
+/// passes (`m = 2..=4`, `vulkan/qwen_gguf_g16.comp`): deduplicates shared
+/// experts across the verified rows (`cap = 4`) while preserving bit-exact
+/// row-count invariance against `m = 1` (`moe_gate_up` + `moe_down`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_verify_grouped(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &QWeight,
+    up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    scores: &Tensor,
+    shared: SharedAdd<'_>,
+    out: &Tensor,
+    sc: &MoeGroupScratch,
+    slot_of: Option<&Tensor>,
+    m: usize,
+    used: usize,
+    experts: usize,
+) -> Result<()> {
+    ensure!((2..=4).contains(&m), "verify grouped MoE of {m} rows");
+    ensure!(
+        gate.ty == up.ty,
+        "verify grouped Qwen gate ({:?}) and up ({:?}) differ",
+        gate.ty,
+        up.ty
+    );
+    ensure!(
+        moe_verify_grouped_supports(gate.ty, down.ty),
+        "no verify grouped kernels for gate/up {:?} and down {:?}",
+        gate.ty,
+        down.ty
+    );
+    let pairs = m * used;
+    ensure!(used > 0 && experts > 0 && experts <= 512, "grouping of {experts} experts");
+    ensure!(pairs <= sc.capacity, "grouped MoE scratch for {} pairs", sc.capacity);
+    ensure!(
+        gate.cols.is_multiple_of(256)
+            && ff.is_multiple_of(256)
+            && ff > 0
+            && hidden > 0
+            && down.cols == ff,
+        "verify grouped expert shapes {ff} x {} and {hidden} x {}",
+        gate.cols,
+        down.cols
+    );
+    if slot_of.is_some() {
+        ensure!(
+            gate.rows >= ff
+                && up.rows == gate.rows
+                && gate.rows.is_multiple_of(ff)
+                && down.rows.is_multiple_of(hidden)
+                && gate.rows / ff == down.rows / hidden,
+            "verify grouped MoE slab rows inconsistent ({} / {ff}, {} / {hidden})",
+            gate.rows,
+            down.rows
+        );
+    } else {
+        ensure!(
+            gate.rows >= experts * ff
+                && up.rows >= experts * ff
+                && down.rows >= experts * hidden,
+            "verify grouped weight rows too small for {experts} experts"
+        );
+    }
+    ensure!(x.dtype() == DType::BF16 && x.numel() >= m * gate.cols, "verify MoE input");
+    ensure!(sel.dtype() == DType::U32 && sel.numel() >= pairs, "verify MoE selection");
+    ensure!(
+        scores.dtype() == DType::F32 && scores.numel() >= pairs,
+        "verify MoE scores"
+    );
+    ensure!(
+        shared.out.dtype() == DType::BF16 && shared.out.numel() >= m * hidden,
+        "verify MoE shared output"
+    );
+    ensure!(shared.gate.numel() >= m, "verify MoE shared gate");
+    ensure!(
+        down.cols == sc.down_cols && sc.act.numel() >= pairs * down.cols,
+        "verify MoE activations"
+    );
+    ensure!(sc.down.numel() >= pairs * hidden, "verify MoE down scratch");
+    ensure!(
+        out.dtype() == DType::BF16 && out.numel() >= m * hidden,
+        "verify MoE output"
+    );
+    const CAP: usize = 4;
+    let max_tiles = pairs.min(pairs.div_ceil(CAP) + experts);
+    ensure!(
+        sc.tiles.numel() >= 3 * max_tiles,
+        "verify MoE tile scratch {} < {}",
+        sc.tiles.numel(),
+        3 * max_tiles
+    );
+    dispatch_moe_group(ctx, pass, sel, sc, slot_of, pairs, experts, CAP, 256)?;
+    pass.memory_barrier()?;
+    let gu_name = verify_grouped_gate_up_name(gate.ty).ok_or_else(|| {
+        anyhow::anyhow!("no verify grouped gate/up over {:?}", gate.ty)
+    })?;
+    let gate_up = ctx.pipeline(gu_name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &gate_up,
+        &[
+            x.binding(),
+            gate.t.binding(),
+            sc.act.binding(),
+            sc.pairs.binding(),
+            sc.tiles.binding(),
+            sc.tile_count.binding(),
+            up.t.binding(),
+        ],
+        &[
+            &u32_bytes(ff),
+            &u32_bytes(gate.cols),
+            &u32_bytes(gate.row_bytes),
+            &u32_bytes(used),
+            &u32_bytes(down.cols),
+        ],
+        Grid::Threadgroups {
+            groups: (ff.div_ceil(32), max_tiles, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    let down_name = verify_grouped_down_name(down.ty)
+        .ok_or_else(|| anyhow::anyhow!("no verify grouped down over {:?}", down.ty))?;
+    let down_k = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &down_k,
+        &[
+            sc.act.binding(),
+            down.t.binding(),
+            sc.down.binding(),
+            sc.pairs.binding(),
+            sc.tiles.binding(),
+            sc.tile_count.binding(),
+        ],
+        &[
+            &u32_bytes(hidden),
+            &u32_bytes(ff),
+            &u32_bytes(down.row_bytes),
+            &u32_bytes(down.cols),
+        ],
+        Grid::Threadgroups {
+            groups: (hidden.div_ceil(64), max_tiles, 1),
             threadgroup: (256, 1, 1),
         },
     )?;
@@ -1268,11 +1531,12 @@ pub fn sgemm_part(
     )
 }
 
-/// The hyper-connection read of `m` (<= 4) rows over F16 or Q8_0 mixers,
-/// fused in two kernels (decode and verify passes): `down` (`[m, R]`), `inj`
-/// (`[m, NI]`) and `inv_rms` (`[m, G]`) from the normalized stream, then
-/// `mixed` (`[m, H]`) from the up logits. The weights: down `[R][G*H]`,
-/// inject `[NI][G*H]`, up `[G*H][R]`, all of one type (F16 or Q8_0).
+/// The hyper-connection read of `m` (<= 4) rows over F16 or Q8_0 down/inject
+/// mixers and F16, Q8_0, Q4_K, Q5_K, or Q6_K up mixers, fused in two kernels
+/// (decode and verify passes): `down` (`[m, R]`), `inj` (`[m, NI]`) and
+/// `inv_rms` (`[m, G]`) from the normalized stream, then `mixed` (`[m, H]`)
+/// from the up logits. The weights: down `[R][G*H]`, inject `[NI][G*H]`
+/// (matching down's type), up `[G*H][R]`.
 #[allow(clippy::too_many_arguments)]
 pub fn hc_read_gguf(
     ctx: &MetalContext,

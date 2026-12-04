@@ -438,6 +438,97 @@ pub(crate) fn physical_memory() -> Option<u64> {
     pages.checked_mul(page).filter(|&bytes| bytes > 0)
 }
 
+/// Currently available memory on Linux (`MemAvailable` in `/proc/meminfo`), in
+/// bytes: what the kernel can give a new process without swapping or killing
+/// live desktop apps (compositors, browsers, editors). `None` on macOS, where
+/// unified-memory pressure is handled through `working_set` and `hw.memsize`.
+#[cfg(target_os = "linux")]
+pub(crate) fn available_memory() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return kb.checked_mul(1024).filter(|&b| b > 0);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn available_memory() -> Option<u64> {
+    None
+}
+
+/// Parses an Apple Silicon `aurora` DRM `gpu_memory` sysfs snapshot into the
+/// explicit byte cap available to a new Vulkan client when the kernel reports
+/// a nonzero `limit`, `client_limit`, or `client_unreclaimable_limit`.
+/// Returns `None` when the kernel reports `0` (unconfigured / dynamic), so
+/// callers never artificially cap themselves to half of RAM on kernels that
+/// allow more; if a kernel enforces a tighter implicit cap at runtime, the
+/// GGUF loader's dynamic slab probe detects and adapts to it directly.
+pub(crate) fn parse_aurora_gpu_budget(text: &str) -> Option<u64> {
+    let mut limit = 0u64;
+    let mut client_limit = 0u64;
+    let mut unreclaim_limit = 0u64;
+    let mut user_committed = 0u64;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(val)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Ok(bytes) = val.parse::<u64>() else {
+            continue;
+        };
+        match key {
+            "limit" => limit = bytes,
+            "client_limit" => client_limit = bytes,
+            "client_unreclaimable_limit" => unreclaim_limit = bytes,
+            "user_committed" => user_committed = bytes,
+            _ => {}
+        }
+    }
+    let mut cap: Option<u64> = None;
+    for v in [client_limit, unreclaim_limit] {
+        if v > 0 {
+            cap = Some(cap.map_or(v, |c| c.min(v)));
+        }
+    }
+    if limit > 0 {
+        let avail = limit.saturating_sub(user_committed);
+        cap = Some(cap.map_or(avail, |c| c.min(avail)));
+    }
+    cap
+}
+
+/// Reads the Apple Silicon `aurora` DRM explicit GPU memory cap on Linux, if
+/// nonzero.
+#[cfg(target_os = "linux")]
+pub(crate) fn aurora_gpu_budget() -> Option<u64> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("card") || name_str.contains('-') {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path().join("device/gpu_memory"))
+        else {
+            continue;
+        };
+        if let Some(cap) = parse_aurora_gpu_budget(&text) {
+            return Some(cap);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn aurora_gpu_budget() -> Option<u64> {
+    None
+}
+
 /// What the plan keeps free of `ram` for the OS, other apps and the page
 /// cache that streams the experts: 12 GB, or a sixth of memory.
 fn memory_reserve(ram: u64) -> u64 {

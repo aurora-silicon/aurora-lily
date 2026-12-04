@@ -157,16 +157,14 @@ const DRAFT_MIN_PROB: [f32; MAX_DRAFTS] = [0.0, 0.4, 0.3];
 /// `LILY_DRAFT_GATE=0` verifies every proposal. Linux only: the confidence
 /// kernels exist only in GLSL.
 pub(super) fn draft_gate_env() -> bool {
-    cfg!(target_os = "linux") && std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0")
+    cfg!(target_os = "linux")
+        && std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0")
 }
 
 /// The proposals the gate keeps of `tokens` drawn with `probs`.
 fn gate_proposals(mut tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
-    let keep = probs
-        .iter()
-        .zip(DRAFT_MIN_PROB)
-        .take_while(|(p, min)| **p >= *min)
-        .count();
+    let keep =
+        probs.iter().zip(DRAFT_MIN_PROB).take_while(|(p, min)| **p >= *min).count();
     tokens.truncate(keep);
     tokens
 }
@@ -188,7 +186,9 @@ fn draft_draw(
     let out = sp.draft_tokens.view(i, &[1])?;
     if !gated {
         let dist = sp.dists.slot(i)?;
-        return sample_draft_f32(ctx, pass, logits, &s.sampler, params, step, &out, &dist);
+        return sample_draft_f32(
+            ctx, pass, logits, &s.sampler, params, step, &out, &dist,
+        );
     }
     sample_draft_prob_f32(
         ctx,
@@ -261,13 +261,13 @@ pub(super) struct SpecAhead {
 
 impl Qwen4ExpModel {
     /// Whether the draft gate drops proposals ([`DRAFT_MIN_PROB`]): on lily's
-    /// own checkpoints, whose verify passes of two to four rows compute every
-    /// row alike (the gate leaves the output as it was). Not on GGUF files,
-    /// whose GEMVs are a kernel per row count with their own rounding: there
-    /// it changed the tokens, and on prose cost GPU time per token
-    /// (2026-11-15).
+    /// own checkpoints and on non-matrix-unit G16 GGUF kernels, whose verify
+    /// passes of one to four rows compute every row bit-identically (the gate
+    /// leaves greedy output unchanged). Disabled on legacy GGUF GEMVs whose
+    /// per-row-count rounding can differ across `m = 1..=4`.
     fn draft_gated(&self) -> bool {
-        self.draft_gate && self.config.gguf_down_cols.is_none()
+        self.draft_gate
+            && (self.config.gguf_down_cols.is_none() || self.g16_row_invariant)
     }
 
     /// Whether drafts from `state` take the draft head's whole LM head.
@@ -351,9 +351,13 @@ impl Qwen4ExpModel {
         let ahead: Option<EncodedPass<'a>> = None;
         let encoded = match ahead {
             Some(encoded) => encoded,
-            None => {
-                self.encode_batch(ctx, state, s, &ps, BatchMode::Verify { params, step0 })?
-            }
+            None => self.encode_batch(
+                ctx,
+                state,
+                s,
+                &ps,
+                BatchMode::Verify { params, step0 },
+            )?,
         };
         let committed = encoded.commit()?;
         // Same bookkeeping as a prefill chunk; the draft pass rolls it back.
@@ -568,7 +572,13 @@ impl Qwen4ExpModel {
         let step0 = step0 + fed;
         let ps = capacity.rows(m)?;
         let pass = self
-            .encode_batch(ctx, state, s, &ps, BatchMode::Verify { params: &params, step0 })?
+            .encode_batch(
+                ctx,
+                state,
+                s,
+                &ps,
+                BatchMode::Verify { params: &params, step0 },
+            )?
             .detach();
         state.ahead.verify = Some(VerifyAhead {
             pass,
@@ -929,8 +939,7 @@ impl Qwen4ExpModel {
                 // Head: mixer over the last residual row, the head's LM head
                 // (the trunk's, or its 4-bit copy), argmax.
                 self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
-                let logits =
-                    self.draft_head_logits(
+                let logits = self.draft_head_logits(
                     ctx,
                     &pass,
                     mtp,

@@ -50,8 +50,12 @@ use anyhow::{Result, ensure};
 use super::expert_prefetch::{
     Launch, PrefetchCounts, PrefetchSetup, Prefetcher, Read, Reads,
 };
-use super::expert_store::{ExpertStore, LiveUsage, Lookup, REGIONS, SlotPolicy};
+use super::expert_store::{
+    ExpertStore, GGUF_REGIONS, GgufExpertStore, LiveUsage, Lookup, REGIONS, SlotPolicy,
+    UsageRanking,
+};
 use crate::config::QuantizationConfig;
+use crate::kernels::qwen_gguf::QWeight;
 use crate::metal::{MetalContext, SharedEvent};
 use crate::tensor::{DType, Tensor};
 use crate::weights::QuantWeights;
@@ -293,28 +297,105 @@ impl ExpertCacheLink {
     }
 }
 
-/// The slab's host addresses, for the service thread.
+/// The slab's host addresses, for the service thread (safetensors affine).
 #[derive(Clone, Copy)]
 struct SlabPointers {
     regions: [usize; REGIONS],
     lens: [usize; REGIONS],
 }
 
-pub struct ExpertCache {
+/// One GGUF quant-type bucket's slab host addresses, for the service thread.
+#[derive(Clone, Copy)]
+struct GgufSlabPointers {
+    regions: [usize; GGUF_REGIONS],
+    lens: [usize; GGUF_REGIONS],
+}
+
+/// One GGUF quant-type bucket's GPU slab (shared by every trunk MoE layer in
+/// `layers`, all of which share the same `(gate_ty, up_ty, down_ty, cols)`).
+struct GgufBucketSlab {
+    gate: QWeight,
+    up: QWeight,
+    down: QWeight,
+    n_slots: usize,
+    layers: Vec<usize>,
+    region_lens: [usize; GGUF_REGIONS],
+}
+
+impl GgufBucketSlab {
+    fn pointers(&self) -> GgufSlabPointers {
+        GgufSlabPointers {
+            regions: [
+                self.gate.t.contents_ptr() as usize,
+                self.up.t.contents_ptr() as usize,
+                self.down.t.contents_ptr() as usize,
+            ],
+            lens: self.region_lens,
+        }
+    }
+}
+
+struct AffineSlab {
     gate: QuantWeights,
     up: QuantWeights,
     down: QuantWeights,
+    quant: QuantizationConfig,
+}
+
+enum CacheSlab {
+    Affine(Box<AffineSlab>),
+    Gguf { buckets: Vec<GgufBucketSlab>, layer_bucket: Vec<(usize, usize)> },
+}
+
+pub struct ExpertCache {
+    slab: CacheSlab,
     /// Per layer, `U32 [E]`.
     slot_of: Vec<Tensor>,
     n_slots: usize,
     experts: usize,
     inter: usize,
     hidden: usize,
-    quant: QuantizationConfig,
     link: Rc<ExpertCacheLink>,
-    worker: Option<JoinHandle<LiveUsage>>,
+    worker: Option<JoinHandle<UsageRanking>>,
     /// Where the live usage is persisted (`None`: not persisted).
     usage_out: Option<PathBuf>,
+}
+
+fn new_link(ctx: &MetalContext) -> Result<Rc<ExpertCacheLink>> {
+    Ok(Rc::new(ExpertCacheLink {
+        routed: ctx.new_shared_event()?,
+        ready: ctx.new_watched_event()?,
+        next_seq: Cell::new(0),
+        position: Cell::new(None),
+        service: Arc::new(Service {
+            requests: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+            cancelled: Mutex::new(Vec::new()),
+            stop: AtomicBool::new(false),
+            lookups: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            decode_lookups: AtomicU64::new(0),
+            decode_misses: AtomicU64::new(0),
+            promotions: AtomicU64::new(0),
+            stale: AtomicU64::new(0),
+            released: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+            prefetch: Mutex::new(PrefetchCounts::default()),
+        }),
+    }))
+}
+
+fn alloc_slot_tables(
+    ctx: &MetalContext,
+    layers: usize,
+    experts: usize,
+) -> Result<Vec<Tensor>> {
+    let none = vec![NONE; experts];
+    (0..layers)
+        .map(|_| {
+            Tensor::from_bytes(ctx, bytemuck::cast_slice(&none), &[experts], DType::U32)
+        })
+        .collect()
 }
 
 impl ExpertCache {
@@ -343,48 +424,77 @@ impl ExpertCache {
                 bits: quant.bits,
             })
         };
-        let none = vec![NONE; experts];
-        let slot_of = (0..layers)
-            .map(|_| {
-                Tensor::from_bytes(
-                    ctx,
-                    bytemuck::cast_slice(&none),
-                    &[experts],
-                    DType::U32,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let link = Rc::new(ExpertCacheLink {
-            routed: ctx.new_shared_event()?,
-            ready: ctx.new_watched_event()?,
-            next_seq: Cell::new(0),
-            position: Cell::new(None),
-            service: Arc::new(Service {
-                requests: Mutex::new(VecDeque::new()),
-                wake: Condvar::new(),
-                cancelled: Mutex::new(Vec::new()),
-                stop: AtomicBool::new(false),
-                lookups: AtomicU64::new(0),
-                misses: AtomicU64::new(0),
-                decode_lookups: AtomicU64::new(0),
-                decode_misses: AtomicU64::new(0),
-                promotions: AtomicU64::new(0),
-                stale: AtomicU64::new(0),
-                released: AtomicU64::new(0),
-                skipped: AtomicU64::new(0),
-                prefetch: Mutex::new(PrefetchCounts::default()),
-            }),
-        });
+        let slot_of = alloc_slot_tables(ctx, layers, experts)?;
+        let link = new_link(ctx)?;
         Ok(Self {
-            gate: stack(n_slots * inter, hidden)?,
-            up: stack(n_slots * inter, hidden)?,
-            down: stack(n_slots * hidden, inter)?,
+            slab: CacheSlab::Affine(Box::new(AffineSlab {
+                gate: stack(n_slots * inter, hidden)?,
+                up: stack(n_slots * inter, hidden)?,
+                down: stack(n_slots * hidden, inter)?,
+                quant,
+            })),
             slot_of,
             n_slots,
             experts,
             inter,
             hidden,
-            quant,
+            link,
+            worker: None,
+            usage_out: None,
+        })
+    }
+
+    /// Per-quant-type GPU slabs for a GGUF checkpoint's trunk MoE layers,
+    /// sized to `bucket_slots[b]` slots per bucket in `store.buckets()`.
+    pub fn new_gguf(
+        ctx: &MetalContext,
+        store: &GgufExpertStore,
+        bucket_slots: &[usize],
+    ) -> Result<Self> {
+        ensure!(
+            bucket_slots.len() == store.buckets().len(),
+            "bucket slot count {} != {} GGUF buckets",
+            bucket_slots.len(),
+            store.buckets().len()
+        );
+        let (inter, hidden) = (store.inter(), store.hidden());
+        let mut buckets = Vec::with_capacity(bucket_slots.len());
+        let mut total_slots = 0usize;
+        for (spec, &n_slots) in store.buckets().iter().zip(bucket_slots) {
+            ensure!(n_slots > 0, "every GGUF expert bucket needs at least one slot");
+            let gate_buf =
+                Tensor::zeros(ctx, &[n_slots * spec.region_lens[0]], DType::I8)?;
+            let up_buf =
+                Tensor::zeros(ctx, &[n_slots * spec.region_lens[1]], DType::I8)?;
+            let down_buf =
+                Tensor::zeros(ctx, &[n_slots * spec.region_lens[2]], DType::I8)?;
+            let gate =
+                QWeight::new(gate_buf, spec.gate_ty, spec.gate_cols, n_slots * inter)?;
+            let up = QWeight::new(up_buf, spec.up_ty, spec.gate_cols, n_slots * inter)?;
+            let down =
+                QWeight::new(down_buf, spec.down_ty, spec.down_cols, n_slots * hidden)?;
+            buckets.push(GgufBucketSlab {
+                gate,
+                up,
+                down,
+                n_slots,
+                layers: spec.layers.clone(),
+                region_lens: spec.region_lens,
+            });
+            total_slots += n_slots;
+        }
+        let slot_of = alloc_slot_tables(ctx, store.layers(), store.experts())?;
+        let link = new_link(ctx)?;
+        Ok(Self {
+            slab: CacheSlab::Gguf {
+                buckets,
+                layer_bucket: store.layer_bucket().to_vec(),
+            },
+            slot_of,
+            n_slots: total_slots,
+            experts: store.experts(),
+            inter,
+            hidden,
             link,
             worker: None,
             usage_out: None,
@@ -403,16 +513,24 @@ impl ExpertCache {
         self.experts
     }
 
-    /// The GPU addresses of the buffers the cache allocated (the slab's
-    /// nine stacks and the slot tables), so the model load can tell them
-    /// from its own weights: `--pin-weights` never pins the slab.
+    /// The GPU addresses of the buffers the cache allocated (the slab
+    /// stacks and the slot tables), so the model load can tell them from
+    /// its own weights: `--pin-weights` never pins the slab.
     pub fn buffer_addresses(&self) -> Vec<u64> {
-        [&self.gate, &self.up, &self.down]
-            .into_iter()
-            .flat_map(|q| [&q.codes, &q.scales, &q.biases])
-            .chain(&self.slot_of)
-            .map(|t| t.binding().0.address())
-            .collect()
+        let mut addrs: Vec<u64> = match &self.slab {
+            CacheSlab::Affine(a) => [&a.gate, &a.up, &a.down]
+                .into_iter()
+                .flat_map(|q| [&q.codes, &q.scales, &q.biases])
+                .map(|t| t.binding().0.address())
+                .collect(),
+            CacheSlab::Gguf { buckets, .. } => buckets
+                .iter()
+                .flat_map(|b| [&b.gate.t, &b.up.t, &b.down.t])
+                .map(|t| t.binding().0.address())
+                .collect(),
+        };
+        addrs.extend(self.slot_of.iter().map(|t| t.binding().0.address()));
+        addrs
     }
 
     /// The protocol handle the cached layers' `MoeWeights` share.
@@ -421,10 +539,13 @@ impl ExpertCache {
     }
 
     /// Bytes of each of a slot's nine regions (the order of
-    /// `ExpertStore::read_into`).
+    /// `ExpertStore::read_into`), for an affine expert cache.
     pub fn region_lens(&self) -> [usize; REGIONS] {
-        let (i, h, gs, bits) =
-            (self.inter, self.hidden, self.quant.group_size, self.quant.bits);
+        let CacheSlab::Affine(a) = &self.slab else {
+            return [0; REGIONS];
+        };
+        let quant = a.quant;
+        let (i, h, gs, bits) = (self.inter, self.hidden, quant.group_size, quant.bits);
         let gu_codes = i * (h * bits / 32) * 4;
         let gu_sb = i * (h / gs) * 2;
         let dn_codes = h * (i * bits / 32) * 4;
@@ -432,38 +553,67 @@ impl ExpertCache {
         [gu_codes, gu_sb, gu_sb, gu_codes, gu_sb, gu_sb, dn_codes, dn_sb, dn_sb]
     }
 
-    /// Layer `layer`'s view of the slab: its expert stacks (the whole slab)
-    /// and its slot table.
+    /// Layer `layer`'s view of an affine slab: its expert stacks (the whole
+    /// slab) and its slot table.
     pub fn layer_weights(
         &self,
         layer: usize,
     ) -> Result<(QuantWeights, QuantWeights, QuantWeights, Tensor)> {
         ensure!(layer < self.slot_of.len(), "layer {layer} has no slot table");
+        let CacheSlab::Affine(a) = &self.slab else {
+            anyhow::bail!("layer_weights requires an affine expert cache");
+        };
         Ok((
-            self.gate.view_rows(0, self.n_slots * self.inter)?,
-            self.up.view_rows(0, self.n_slots * self.inter)?,
-            self.down.view_rows(0, self.n_slots * self.hidden)?,
+            a.gate.view_rows(0, self.n_slots * self.inter)?,
+            a.up.view_rows(0, self.n_slots * self.inter)?,
+            a.down.view_rows(0, self.n_slots * self.hidden)?,
             self.slot_of[layer].view(0, &[self.experts])?,
         ))
     }
 
-    fn pointers(&self) -> SlabPointers {
+    /// Layer `layer`'s view of its GGUF bucket slab: its `(gate, up, down)`
+    /// stacks and its slot table.
+    pub fn gguf_layer_weights(
+        &self,
+        layer: usize,
+    ) -> Result<(QWeight, QWeight, QWeight, Tensor)> {
+        ensure!(layer < self.slot_of.len(), "layer {layer} has no slot table");
+        let CacheSlab::Gguf { buckets, layer_bucket } = &self.slab else {
+            anyhow::bail!("gguf_layer_weights requires a GGUF expert cache");
+        };
+        let (b, _) = layer_bucket[layer];
+        let bucket = &buckets[b];
+        let view_q = |q: &QWeight| -> Result<QWeight> {
+            QWeight::new(q.t.view(0, q.t.shape())?, q.ty, q.cols, q.rows)
+        };
+        Ok((
+            view_q(&bucket.gate)?,
+            view_q(&bucket.up)?,
+            view_q(&bucket.down)?,
+            self.slot_of[layer].view(0, &[self.experts])?,
+        ))
+    }
+
+    fn pointers(&self) -> Result<SlabPointers> {
+        let CacheSlab::Affine(a) = &self.slab else {
+            anyhow::bail!("affine slab pointers requested on GGUF expert cache");
+        };
         let tensors = [
-            &self.gate.codes,
-            &self.gate.scales,
-            &self.gate.biases,
-            &self.up.codes,
-            &self.up.scales,
-            &self.up.biases,
-            &self.down.codes,
-            &self.down.scales,
-            &self.down.biases,
+            &a.gate.codes,
+            &a.gate.scales,
+            &a.gate.biases,
+            &a.up.codes,
+            &a.up.scales,
+            &a.up.biases,
+            &a.down.codes,
+            &a.down.scales,
+            &a.down.biases,
         ];
         let mut regions = [0usize; REGIONS];
         for (r, t) in regions.iter_mut().zip(tensors) {
             *r = t.contents_ptr() as usize;
         }
-        SlabPointers { regions, lens: self.region_lens() }
+        Ok(SlabPointers { regions, lens: self.region_lens() })
     }
 
     /// Fills the slab per `policy` from `store` (every pinned slice and
@@ -489,7 +639,7 @@ impl ExpertCache {
                 && store.region_lens() == self.region_lens(),
             "expert store, policy and slab disagree on the layout"
         );
-        let slab = self.pointers();
+        let slab = self.pointers()?;
         let tables: Vec<usize> =
             self.slot_of.iter().map(|t| t.contents_ptr() as usize).collect();
         let started = std::time::Instant::now();
@@ -553,11 +703,145 @@ impl ExpertCache {
                         ready,
                         service,
                     );
-                    usage
+                    usage.merged()
                 },
             )?);
         Ok(())
     }
+
+    /// Fills every GGUF bucket slab per `ranking` from `store`, updates the
+    /// per-layer GPU slot tables, and spawns the service thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_and_serve_gguf(
+        &mut self,
+        store: GgufExpertStore,
+        ranking: &UsageRanking,
+        top_k: usize,
+        lru_share_req: f64,
+        half_life: u64,
+        adapt: bool,
+        usage_out: Option<PathBuf>,
+    ) -> Result<()> {
+        ensure!(self.worker.is_none(), "the expert cache is already being served");
+        let CacheSlab::Gguf { buckets, layer_bucket } = &self.slab else {
+            anyhow::bail!("fill_and_serve_gguf requires a GGUF expert cache");
+        };
+        ensure!(
+            store.layers() == self.slot_of.len()
+                && store.experts() == self.experts
+                && store.buckets().len() == buckets.len(),
+            "GGUF expert store and slab disagree on the layout"
+        );
+        let experts = self.experts;
+        let total_layers = self.slot_of.len();
+        let tables: Vec<usize> =
+            self.slot_of.iter().map(|t| t.contents_ptr() as usize).collect();
+
+        let mut runtimes = Vec::with_capacity(buckets.len());
+        let mut initial_entries: Vec<(usize, u32, usize, usize)> = Vec::new();
+        let mut total_pinned = 0usize;
+        for (b_idx, bucket) in buckets.iter().enumerate() {
+            let sub_counts: Vec<Vec<u64>> =
+                bucket.layers.iter().map(|&l| ranking.counts[l].clone()).collect();
+            let sub_ranking = UsageRanking {
+                layers: bucket.layers.len(),
+                experts,
+                counts: sub_counts,
+            };
+            let lru_share = gguf_bucket_lru_share(
+                lru_share_req,
+                experts,
+                bucket.n_slots,
+                bucket.layers.len(),
+            );
+            let policy = SlotPolicy::new(
+                bucket.n_slots,
+                bucket.layers.len(),
+                experts,
+                &sub_ranking,
+                lru_share,
+            )?;
+            total_pinned += policy.pinned();
+            let usage = LiveUsage::new(&sub_ranking, bucket.n_slots, top_k)
+                .with_half_life(Some(half_life));
+            for (slot, local_l, expert) in policy.initial_fill() {
+                initial_entries.push((b_idx, slot, bucket.layers[local_l], expert));
+            }
+            runtimes.push(GgufBucketRuntime {
+                policy,
+                usage,
+                slab: bucket.pointers(),
+                layers: bucket.layers.clone(),
+            });
+        }
+        let slab_ptrs: Vec<GgufSlabPointers> =
+            runtimes.iter().map(|r| r.slab).collect();
+        let pool = read_pool()?;
+        let started = std::time::Instant::now();
+        let filled = initial_entries.len();
+        // SAFETY: nothing reads the slabs before this function returns, and
+        // every entry names a distinct (bucket, slot) and (layer, expert).
+        unsafe {
+            load_gguf_initial(
+                &pool,
+                &store,
+                &slab_ptrs,
+                &tables,
+                experts,
+                &initial_entries,
+            )?;
+        }
+        eprintln!(
+            "expert cache (GGUF): {filled} of {} slots filled ({total_pinned} pinned, {} bucket{}) in {:.1}s",
+            self.n_slots,
+            buckets.len(),
+            if buckets.len() == 1 { "" } else { "s" },
+            started.elapsed().as_secs_f64()
+        );
+        let layer_bucket = layer_bucket.clone();
+        let service = self.link.service.clone();
+        let (routed, ready) = (self.link.routed.clone(), self.link.ready.clone());
+        self.usage_out = usage_out.clone();
+        self.worker =
+            Some(std::thread::Builder::new().name("expert-cache".into()).spawn(
+                move || {
+                    serve_gguf(
+                        pool,
+                        &store,
+                        &mut runtimes,
+                        &layer_bucket,
+                        total_layers,
+                        adapt,
+                        usage_out.as_deref(),
+                        tables,
+                        experts,
+                        routed,
+                        ready,
+                        service,
+                    );
+                    merge_gguf_usage(&runtimes, total_layers, experts)
+                },
+            )?);
+        Ok(())
+    }
+}
+
+/// Safe LRU share for one GGUF quant-type bucket: `0.0` when every expert in
+/// the bucket fits resident; otherwise at least `experts` LRU slots (so a full
+/// prefill layer routing all `experts` never returns `Lookup::Full`), preferring
+/// `SlotPolicy::lru_share_for` when larger.
+fn gguf_bucket_lru_share(
+    requested: f64,
+    experts: usize,
+    n_slots: usize,
+    bucket_layers: usize,
+) -> f64 {
+    if n_slots >= bucket_layers * experts {
+        return 0.0;
+    }
+    let base = SlotPolicy::lru_share_for(requested, experts, n_slots);
+    let safe_min = ((experts as f64 + 0.5) / n_slots as f64).min(1.0);
+    base.max(safe_min)
 }
 
 /// The kernel [`Warmer`] runs while the GPU waits for a resolution: one
@@ -781,6 +1065,28 @@ impl Drop for Warmer {
     }
 }
 
+/// Spawns the GPU warmer thread when enabled: on by default on macOS (where
+/// AGX drops clocks after ~0.5 ms of idle), opt-in via `LILY_EXPERT_WARM=1` on
+/// Linux Vulkan (avoiding a second Vulkan device on tight 16 GB laptops).
+fn spawn_warmer_if_enabled() -> Option<Warmer> {
+    let default_on = cfg!(target_os = "macos");
+    let on = match std::env::var("LILY_EXPERT_WARM").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => default_on,
+    };
+    if !on {
+        return None;
+    }
+    match Warmer::spawn() {
+        Ok(w) => Some(w),
+        Err(e) => {
+            eprintln!("expert cache: no GPU warming: {e:#}");
+            None
+        }
+    }
+}
+
 #[derive(Default)]
 struct WarmStats {
     passes: u64,
@@ -797,14 +1103,15 @@ impl WarmStats {
 }
 
 /// Writes the merged usage to `path`, logging rather than failing.
-fn persist(usage: &LiveUsage, path: &std::path::Path) {
-    match usage
-        .merged()
-        .save(path, "lily expert cache, live usage over the loaded ranking")
-    {
+fn persist_ranking(ranking: &UsageRanking, path: &std::path::Path) {
+    match ranking.save(path, "lily expert cache, live usage over the loaded ranking") {
         Ok(()) => {}
         Err(e) => eprintln!("expert cache: writing usage to {}: {e:#}", path.display()),
     }
+}
+
+fn persist(usage: &LiveUsage, path: &std::path::Path) {
+    persist_ranking(&usage.merged(), path);
 }
 
 impl Drop for ExpertCache {
@@ -821,11 +1128,11 @@ impl Drop for ExpertCache {
         self.link.service.stop.store(true, Ordering::Release);
         self.link.service.wake.notify_all();
         if let Some(worker) = self.worker.take()
-            && let Ok(usage) = worker.join()
+            && let Ok(ranking) = worker.join()
             && let Some(path) = &self.usage_out
             && stats.lookups > 0
         {
-            persist(&usage, path);
+            persist_ranking(&ranking, path);
         }
     }
 }
@@ -1319,16 +1626,7 @@ fn serve(
     let debug = std::env::var_os("LILY_EXPERT_CACHE_DEBUG").is_some();
     let mut trace = MissTrace::from_env();
     // `LILY_EXPERT_WARM=0` leaves the GPU idle while misses are read.
-    let mut warmer = match std::env::var("LILY_EXPERT_WARM").as_deref() {
-        Ok("0") => None,
-        _ => match Warmer::spawn() {
-            Ok(w) => Some(w),
-            Err(e) => {
-                eprintln!("expert cache: no GPU warming: {e:#}");
-                None
-            }
-        },
-    };
+    let mut warmer = spawn_warmer_if_enabled();
     let mut served = 0u64;
     let mut persisted = std::time::Instant::now();
     loop {
@@ -1549,6 +1847,305 @@ fn serve(
             && persisted.elapsed().as_secs() >= PERSIST_SECS
         {
             persist(usage, path);
+            persisted = std::time::Instant::now();
+        }
+    }
+}
+
+struct GgufBucketRuntime {
+    policy: SlotPolicy,
+    usage: LiveUsage,
+    slab: GgufSlabPointers,
+    layers: Vec<usize>,
+}
+
+fn merge_gguf_usage(
+    runtimes: &[GgufBucketRuntime],
+    total_layers: usize,
+    experts: usize,
+) -> UsageRanking {
+    let mut counts = vec![vec![0u64; experts]; total_layers];
+    for bucket in runtimes {
+        for (local_l, &global_l) in bucket.layers.iter().enumerate() {
+            for (e, slot) in counts[global_l].iter_mut().enumerate().take(experts) {
+                *slot = bucket.usage.score(local_l, e);
+            }
+        }
+    }
+    UsageRanking { layers: total_layers, experts, counts }
+}
+
+/// Initial parallel fill of all GGUF buckets: `entries` holds
+/// `(bucket_idx, slot, global_layer, expert)`.
+///
+/// # Safety
+///
+/// Nothing reads the slabs while this runs; every entry names a distinct
+/// `(bucket_idx, slot)` and `(global_layer, expert)`.
+unsafe fn load_gguf_initial(
+    pool: &rayon::ThreadPool,
+    store: &GgufExpertStore,
+    slabs: &[GgufSlabPointers],
+    tables: &[usize],
+    experts: usize,
+    entries: &[(usize, u32, usize, usize)],
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let read = |k: usize| -> Result<()> {
+        let i = k / GGUF_REGIONS;
+        let r = k % GGUF_REGIONS;
+        let (b, slot, layer, expert) = entries[i];
+        let slab = &slabs[b];
+        // SAFETY: distinct (bucket, slot, region) per task, no GPU reader.
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(
+                (slab.regions[r] as *mut u8).add(slot as usize * slab.lens[r]),
+                slab.lens[r],
+            )
+        };
+        store.read_region(layer, expert, r, dst)
+    };
+    run_claimed(pool, entries.len() * GGUF_REGIONS, read)?;
+    for &(_, slot, layer, expert) in entries {
+        // SAFETY: shared-storage U32 [E] table.
+        unsafe { set_entry(tables, experts, layer, expert, slot) };
+    }
+    Ok(())
+}
+
+/// Loads one bucket's missed `(slot, local_layer, expert)` entries from the
+/// GGUF store and publishes their global slot-table entries.
+///
+/// # Safety
+///
+/// The GPU waits at this layer; `entries` name distinct slots in `slab` and
+/// distinct experts.
+#[allow(clippy::too_many_arguments)]
+unsafe fn load_gguf_slots(
+    pool: &rayon::ThreadPool,
+    store: &GgufExpertStore,
+    slab: &GgufSlabPointers,
+    bucket_layers: &[usize],
+    tables: &[usize],
+    experts: usize,
+    entries: &[(u32, usize, usize)],
+    trace: Option<(&MissTrace, u64)>,
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let n = entries.len();
+    let read = |k: usize| -> Result<()> {
+        let start = trace.map(|(t, _)| t.now());
+        let (i, r) = if n <= BIG_FIRST_MAX {
+            (k % n, k / n)
+        } else {
+            (k / GGUF_REGIONS, k % GGUF_REGIONS)
+        };
+        let (slot, local_l, expert) = entries[i];
+        let global_l = bucket_layers[local_l];
+        // SAFETY: distinct (slot, region) per task, GPU stalled at wait_event.
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(
+                (slab.regions[r] as *mut u8).add(slot as usize * slab.lens[r]),
+                slab.lens[r],
+            )
+        };
+        store.read_region(global_l, expert, r, dst)?;
+        if let (Some((t, seq)), Some(start)) = (trace, start) {
+            t.read(seq, k, start);
+        }
+        Ok(())
+    };
+    run_claimed(pool, n * GGUF_REGIONS, read)?;
+    for &(slot, local_l, expert) in entries {
+        let global_l = bucket_layers[local_l];
+        // SAFETY: shared-storage U32 [E] table.
+        unsafe { set_entry(tables, experts, global_l, expert, slot) };
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_gguf(
+    pool: rayon::ThreadPool,
+    store: &GgufExpertStore,
+    runtimes: &mut [GgufBucketRuntime],
+    layer_bucket: &[(usize, usize)],
+    total_layers: usize,
+    adapt: bool,
+    usage_out: Option<&std::path::Path>,
+    tables: Vec<usize>,
+    experts: usize,
+    routed: SharedEvent,
+    ready: SharedEvent,
+    service: Arc<Service>,
+) {
+    let mut ids: Vec<u32> = Vec::new();
+    let mut res = Resolution::default();
+    let mut trace = MissTrace::from_env();
+    let mut warmer = spawn_warmer_if_enabled();
+    let mut served = 0u64;
+    let mut persisted = std::time::Instant::now();
+    loop {
+        let request = {
+            let mut queue = service.requests.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if service.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(r) = queue.pop_front() {
+                    break r;
+                }
+                queue = service.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let popped = trace.as_ref().map_or(0, MissTrace::now);
+        if service.is_cancelled(request.seq) {
+            service.skipped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let decode = request.count <= DECODE_IDS;
+        let mut spins = 0u32;
+        let mut cancelled = false;
+        while routed.signaled_value() < request.seq {
+            spins += 1;
+            if spins.is_multiple_of(4096) {
+                if service.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if service.is_cancelled(request.seq) {
+                    cancelled = true;
+                    break;
+                }
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        if cancelled || service.is_cancelled(request.seq) {
+            service.skipped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let seen = trace.as_ref().map_or(0, MissTrace::now);
+        let seen_at = std::time::Instant::now();
+        // SAFETY: the pass wrote `count` ids at `ids` before signalling.
+        let routed_ids = unsafe {
+            core::slice::from_raw_parts(request.ids as *const u32, request.count)
+        };
+        ids.clear();
+        ids.extend_from_slice(routed_ids);
+        ids.sort_unstable();
+        ids.dedup();
+        service.lookups.fetch_add(ids.len() as u64, Ordering::Relaxed);
+        if decode {
+            service.decode_lookups.fetch_add(ids.len() as u64, Ordering::Relaxed);
+        }
+        if let Some(&e) = ids.last()
+            && e as usize >= experts
+        {
+            eprintln!("expert cache: routed id {e} out of range; the pass is corrupt");
+            std::process::abort();
+        }
+        let (b_idx, local_l) = layer_bucket[request.layer];
+        let bucket = &mut runtimes[b_idx];
+        let bucket_layers = &bucket.layers;
+        let mut set_bucket_table = |ll: usize, expert: usize, slot: u32| unsafe {
+            set_entry(&tables, experts, bucket_layers[ll], expert, slot)
+        };
+        let missed = match look_up(
+            &mut bucket.policy,
+            &mut bucket.usage,
+            None,
+            (local_l, request.seq, decode),
+            &ids,
+            &mut res,
+            &mut set_bucket_table,
+        ) {
+            Ok(missed) => missed,
+            Err(expert) => {
+                eprintln!(
+                    "expert cache: no slot free for layer {} expert {expert} (LRU region too small)",
+                    request.layer
+                );
+                std::process::abort();
+            }
+        };
+        let waits = !res.misses.is_empty();
+        if waits && let Some(w) = warmer.as_mut() {
+            w.start();
+        }
+        let resolved = trace.as_ref().map_or(0, MissTrace::now);
+        let traced = trace.as_ref().map(|t| (t, request.seq));
+        // SAFETY: GPU waits at this layer; slots were just assigned by policy.
+        if let Err(e) = unsafe {
+            load_gguf_slots(
+                &pool,
+                store,
+                &bucket.slab,
+                &bucket.layers,
+                &tables,
+                experts,
+                &res.misses,
+                traced,
+            )
+        } {
+            eprintln!("expert cache: loading layer {}: {e:#}", request.layer);
+            std::process::abort();
+        }
+        service.misses.fetch_add(missed as u64, Ordering::Relaxed);
+        if decode {
+            service.decode_misses.fetch_add(missed as u64, Ordering::Relaxed);
+        }
+        if routed.signaled_value() > request.seq
+            && service.released.fetch_add(1, Ordering::Relaxed) == 0
+        {
+            eprintln!(
+                "expert cache: layer {} of a {}-id pass ran on before its experts were loaded (a GPU wait timed out after {:.0} ms); that pass computed with missing experts",
+                request.layer,
+                request.count,
+                (std::time::Instant::now() - seen_at).as_secs_f64() * 1e3
+            );
+        }
+        let loaded = trace.as_ref().map_or(0, MissTrace::now);
+        if waits && let Some(w) = warmer.as_ref() {
+            w.release();
+        }
+        ready.signal(request.seq);
+        if let Some(t) = trace.as_mut() {
+            let ready_ns = t.now();
+            t.layer(LayerTiming {
+                seq: request.seq,
+                layer: request.layer,
+                count: request.count,
+                ids: ids.len(),
+                misses: missed,
+                late: 0,
+                popped,
+                seen,
+                resolved,
+                loaded,
+                ready: ready_ns,
+            });
+        }
+        served += 1;
+        if adapt && served.is_multiple_of(PROMOTE_EVERY) {
+            let mut swaps = 0usize;
+            for b in runtimes.iter_mut() {
+                swaps +=
+                    b.usage.promote_except(&mut b.policy, request.seq, |_, _| false);
+            }
+            if swaps > 0 {
+                service.promotions.fetch_add(swaps as u64, Ordering::Relaxed);
+            }
+        }
+        if let Some(path) = usage_out
+            && persisted.elapsed().as_secs() >= PERSIST_SECS
+        {
+            let merged = merge_gguf_usage(runtimes, total_layers, experts);
+            persist_ranking(&merged, path);
             persisted = std::time::Instant::now();
         }
     }

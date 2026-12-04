@@ -343,6 +343,10 @@ pub struct Qwen4ExpModel {
     /// ([`Self::set_draft_policy`] for tests).
     pub(super) draft_narrow: bool,
     pub(super) draft_gate: bool,
+    /// Whether this device's GGUF verify kernels (`m = 1..=4`) are bit-exact
+    /// row-count invariant (non-matrix-unit G16 kernels), allowing the draft
+    /// gate to trim low-confidence proposals without changing greedy outputs.
+    pub(super) g16_row_invariant: bool,
     /// The attention K/V caches' element format (`--kv-cache`); states and
     /// scratch made after [`Self::set_kv_format`] follow it.
     kv_format: KvFormat,
@@ -1686,32 +1690,46 @@ pub(super) struct Capture {
 /// Derives an automatic memory limit for a GGUF load when `--memory-limit-gb`
 /// is not passed. Returns `Some(bytes)` whenever the checkpoint plus
 /// unconstrained scratch and session cache would exceed the machine's safe GPU
-/// budget, so 16–64 GB machines enable paged embeddings and `fit_context` out
-/// of the box without manually passing `--memory-limit-gb`. Leaves machines
-/// with ample headroom (e.g. 128 GB) unconstrained.
+/// or available-RAM budget, so 16–64 GB machines (including laptops running a
+/// desktop session) enable paged embeddings, GGUF SSD expert streaming when
+/// needed, and `fit_context` out of the box without manually passing
+/// `--memory-limit-gb`. Leaves machines with ample headroom (e.g. 128 GB)
+/// unconstrained.
 pub(crate) fn auto_gguf_memory_limit(
     file_bytes: u64,
     physical_memory: Option<u64>,
+    available_memory: Option<u64>,
     working_set: u64,
+    aurora_gpu_budget: Option<u64>,
     simulated_memory: bool,
 ) -> Option<u64> {
     // Unconstrained serving needs weights + ~2 GB scratch + 5.4 GB cache floor
     // plus headroom (~8 GiB above the weight file).
     const UNCONSTRAINED_OVERHEAD: u64 = 8 * (1 << 30);
-    // Keep 1.5 GB below Vulkan's recommended working set for compositor/OS.
+    // Keep 1.5 GB below Vulkan's recommended working set and below live
+    // MemAvailable for the compositor, OS, and NVMe page cache.
     const GPU_HEADROOM: u64 = 1_500_000_000;
+    // Keep 384 MiB below the aurora kernel's per-client/unreclaimable GPU cap
+    // for driver/pipeline allocations.
+    const AURORA_HEADROOM: u64 = 384 << 20;
     const MAX_HOST_RESERVE: u64 = 16 << 30;
 
     let host_cap =
         physical_memory.map(|ram| ram.saturating_sub((ram / 4).min(MAX_HOST_RESERVE)));
+    let avail_cap = (!simulated_memory)
+        .then_some(available_memory)
+        .flatten()
+        .filter(|&a| a > GPU_HEADROOM)
+        .map(|a| a - GPU_HEADROOM);
     let gpu_cap = (!simulated_memory && working_set > GPU_HEADROOM)
         .then(|| working_set - GPU_HEADROOM);
-    let budget = match (host_cap, gpu_cap) {
-        (Some(h), Some(g)) => h.min(g),
-        (Some(h), None) => h,
-        (None, Some(g)) => g,
-        (None, None) => return None,
-    };
+    let aurora_cap = (!simulated_memory)
+        .then_some(aurora_gpu_budget)
+        .flatten()
+        .filter(|&c| c > AURORA_HEADROOM)
+        .map(|c| c - AURORA_HEADROOM);
+    let budget =
+        [host_cap, avail_cap, gpu_cap, aurora_cap].into_iter().flatten().min()?;
     (file_bytes.saturating_add(UNCONSTRAINED_OVERHEAD) > budget).then_some(budget)
 }
 
@@ -1783,23 +1801,49 @@ impl Qwen4ExpModel {
             config.indexer.head_dim
         );
         let weights = if gguf_file {
-            let effective_limit = memory_limit.or_else(|| {
-                let file_bytes = std::fs::metadata(dir.as_ref()).ok()?.len();
-                let ram = machine_memory.or_else(weights::physical_memory);
-                auto_gguf_memory_limit(
-                    file_bytes,
-                    ram,
-                    ctx.recommended_working_set() as u64,
-                    machine_memory.is_some(),
-                )
-            });
+            let working_set = ctx.recommended_working_set() as u64;
+            let effective_limit = memory_limit
+                .map(|requested| {
+                    #[cfg(target_os = "linux")]
+                    {
+                        cap_limit_to_working_set(requested, working_set)
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        requested
+                    }
+                })
+                .or_else(|| {
+                    let file_bytes = std::fs::metadata(dir.as_ref()).ok()?.len();
+                    let ram = machine_memory.or_else(weights::physical_memory);
+                    let avail = machine_memory
+                        .is_none()
+                        .then(weights::available_memory)
+                        .flatten();
+                    let aurora_cap = machine_memory
+                        .is_none()
+                        .then(weights::aurora_gpu_budget)
+                        .flatten();
+                    auto_gguf_memory_limit(
+                        file_bytes,
+                        ram,
+                        avail,
+                        working_set,
+                        aurora_cap,
+                        machine_memory.is_some(),
+                    )
+                });
             super::gguf::load(
                 ctx,
                 dir.as_ref(),
                 &config,
                 with_mtp,
                 ngram_dir.as_deref(),
+                expert_slots,
+                expert_usage,
+                expert_usage_out,
                 effective_limit,
+                session_context,
             )?
         } else {
             weights::load(
@@ -1852,6 +1896,7 @@ impl Qwen4ExpModel {
             ngram_ahead: true,
             draft_narrow: super::spec::narrow_head_env(),
             draft_gate: super::spec::draft_gate_env(),
+            g16_row_invariant: crate::kernels::qwen_gguf::use_g16_kernels(ctx),
             kv_format: kv_format_from_env()?.unwrap_or_default(),
             checkpoint_id,
             context_cap,

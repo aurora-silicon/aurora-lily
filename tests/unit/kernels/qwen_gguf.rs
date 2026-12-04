@@ -436,6 +436,7 @@ fn grouped_experts_match_the_gathers() {
                 SharedAdd { out: &tso, gate: &tsg },
                 &got,
                 &sc,
+                None,
                 m,
                 used,
                 experts,
@@ -624,7 +625,7 @@ fn out_of_range_ids_stay_inside_their_tables() {
             let shared = SharedAdd { out: &tso, gate: &tsg };
             moe_grouped(
                 &ctx, p, &wg, &wu, &wd, ff, h, &tx, &tsel, &tsc, shared, &grouped, &sc,
-                m, used, experts,
+                None, m, used, experts,
             )
             .unwrap();
         });
@@ -1695,6 +1696,7 @@ fn qwen4_grouped_experts_match_gathers_for_all_tier_types() {
                     SharedAdd { out: &tsh, gate: &tsg },
                     &out_grp,
                     &sc,
+                    None,
                     m,
                     used,
                     experts,
@@ -1799,7 +1801,16 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_sgemm_small_f32",
         "qg_sgemm_small_iq4_nl",
         "qg_moe_group",
+        "qg_moe_group_slots",
         "qg_moe_combine",
+        "qg_g16_moe_gate_up_grouped_iq2_xxs",
+        "qg_g16_moe_gate_up_grouped_iq1_m",
+        "qg_g16_moe_gate_up_grouped_iq2_xs",
+        "qg_g16_moe_gate_up_grouped_iq2_s",
+        "qg_g16_moe_gate_up_grouped_iq1_s",
+        "qg_g16_moe_down_grouped_iq2_xxs",
+        "qg_g16_moe_down_grouped_iq2_xs",
+        "qg_g16_moe_down_grouped_iq2_s",
         "qg_sgemm_moe_gate_up_iq2_xxs",
         "qg_sgemm_moe_gate_up_iq1_m",
         "qg_sgemm_moe_gate_up_iq2_xs",
@@ -1955,10 +1966,14 @@ fn moe_grouped_sgemm_matches_gathers_across_tile_regimes() {
         (GgmlType::Iq1M, GgmlType::Iq2S, ff),
         (GgmlType::Iq2S, GgmlType::Iq2Xxs, ff),
         (GgmlType::Iq1S, GgmlType::Mxfp4, ff),
+        (GgmlType::Iq3Xxs, GgmlType::Iq3Xxs, ff),
         (GgmlType::Q4K, GgmlType::Q2K, ff + 256),
-        (GgmlType::Q5K, GgmlType::Q6K, ff),
-        (GgmlType::Q8_0, GgmlType::Q8_0, ff),
-        (GgmlType::Iq4Nl, GgmlType::Iq4Xs, ff),
+        (GgmlType::Q5K, GgmlType::Q4K, ff),
+        (GgmlType::Q6K, GgmlType::Q5K, ff),
+        (GgmlType::Q8_0, GgmlType::Q6K, ff),
+        (GgmlType::Iq4Nl, GgmlType::Q8_0, ff),
+        (GgmlType::Iq4Xs, GgmlType::Iq4Nl, ff),
+        (GgmlType::Bf16, GgmlType::Iq4Xs, ff),
         (GgmlType::Bf16, GgmlType::Bf16, ff),
     ] {
         assert!(moe_grouped_sgemm_supports(gu_ty, down_ty));
@@ -2026,6 +2041,7 @@ fn moe_grouped_sgemm_matches_gathers_across_tile_regimes() {
                     SharedAdd { out: &tsh, gate: &tsg },
                     &out_grp,
                     &sc,
+                    None,
                     m,
                     used,
                     experts,
@@ -2184,6 +2200,459 @@ fn hc_read_q8_0_matches_cpu_and_is_row_count_invariant() {
                 "hc_read Q8_0/{up_ty:?} inj m={m}"
             );
         }
+    }
+    // Also exercise G < 4 (G = 2) with inject = None.
+    let (h2, g2, r2) = (128usize, 2usize, 256usize);
+    let wide2 = g2 * h2;
+    let (norm2, t_norm2) = bf16_input(&ctx, &mut rng, wide2);
+    let raw_down2 = random_blocks(&mut rng, GgmlType::Q8_0, r2 * wide2);
+    let raw_up2 = random_blocks(&mut rng, GgmlType::Q4K, wide2 * r2);
+    let w_down2 =
+        QWeight::from_bytes(&ctx, &raw_down2, GgmlType::Q8_0, wide2, r2).unwrap();
+    let w_up2 = QWeight::from_bytes(&ctx, &raw_up2, GgmlType::Q4K, r2, wide2).unwrap();
+    let (c_down2, c_up2) =
+        (decode(GgmlType::Q8_0, &raw_down2), decode(GgmlType::Q4K, &raw_up2));
+    let (hx2, th2) = bf16_input(&ctx, &mut rng, wide2);
+    let td2 = Tensor::zeros(&ctx, &[r2], DType::BF16).unwrap();
+    let ti2 = Tensor::zeros(&ctx, &[1], DType::BF16).unwrap();
+    let tr2 = Tensor::zeros(&ctx, &[g2], DType::F32).unwrap();
+    let tm2 = Tensor::zeros(&ctx, &[h2], DType::BF16).unwrap();
+    run(&ctx, |p| {
+        hc_read_gguf(
+            &ctx, p, &th2, &t_norm2, &w_down2, None, &w_up2, &td2, &ti2, &tr2, &tm2,
+            h2, g2, eps, w_bias, 1,
+        )
+        .unwrap();
+    });
+    let mut hn2 = vec![0f32; wide2];
+    let mut invs2 = vec![0f32; g2];
+    for s in 0..g2 {
+        let ss: f64 =
+            hx2[s * h2..(s + 1) * h2].iter().map(|&v| f64::from(v).powi(2)).sum();
+        invs2[s] = 1.0 / ((ss / h2 as f64) as f32 + eps).sqrt();
+        for j in 0..h2 {
+            hn2[s * h2 + j] = hx2[s * h2 + j] * invs2[s] * (w_bias + norm2[s * h2 + j]);
+        }
+    }
+    let act2: Vec<f32> = (0..r2)
+        .map(|i| {
+            let d =
+                round_bf16(dot(&c_down2[i * wide2..(i + 1) * wide2], &hn2)) / g2 as f32;
+            round_bf16(d / (1.0 + (-d).exp()))
+        })
+        .collect();
+    assert_close(&tr2.to_f32().unwrap(), &invs2, 1e-4, 1e-4);
+    assert_close(&td2.to_f32().unwrap(), &act2, 1e-2, 2e-2);
+    let gpu_act2 = td2.to_f32().unwrap();
+    let mut expect_m2 = vec![0f32; h2];
+    for j in 0..h2 {
+        let mut acc = 0f32;
+        for s in 0..g2 {
+            let idx = s * h2 + j;
+            let logit = round_bf16(dot(&c_up2[idx * r2..(idx + 1) * r2], &gpu_act2));
+            let gate = 1.0 / (1.0 + (-logit).exp());
+            acc += gate * round_bf16(hn2[idx]);
+        }
+        expect_m2[j] = round_bf16(acc / g2 as f32);
+    }
+    assert_close(&tm2.to_f32().unwrap(), &expect_m2, 1e-2, 2e-2);
+}
+
+#[test]
+fn fp16_gemm_and_moe_fall_back_to_f32_on_out_of_range_inputs_and_weights() {
+    let ctx = ctx();
+    // 1. Dense sgemm_part (both small and 64x128 tiles): BF16 activation 131072
+    //    multiplied by weight 0.25 must produce 32768, not 16376 from clamping.
+    for (m, n, k) in [(8usize, 64usize, 256usize), (128, 256, 256)] {
+        let mut w_vals = vec![0.0f32; n * k];
+        for r in 0..n {
+            w_vals[r * k] = 0.25;
+        }
+        let w_raw: Vec<u8> =
+            w_vals.iter().flat_map(|&v| bf16::from_f32(v).to_le_bytes()).collect();
+        let w = QWeight::from_bytes(&ctx, &w_raw, GgmlType::Bf16, k, n).unwrap();
+        let mut x_vals = vec![0.0f32; m * k];
+        for r in 0..m {
+            x_vals[r * k] = 131_072.0;
+        }
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x_vals, &[m * k]).unwrap();
+        let ty = Tensor::zeros(&ctx, &[m * n], DType::F32).unwrap();
+        run(&ctx, |p| sgemm_part(&ctx, p, &tx, &w, &ty, m, k, n, 0).unwrap());
+        let got = ty.to_f32().unwrap();
+        for (i, &v) in got.iter().enumerate() {
+            assert!(
+                (v - 32_768.0).abs() <= 1.0,
+                "sgemm {m}x{n}x{k} overflow fallback at {i}: got {v}, want 32768"
+            );
+        }
+    }
+
+    // 2. Grouped MoE: (a) BF16 activation 131072 triggers F32 fallback across
+    //    tile regimes; (b) MXFP4 weight with tiny scale 2^-32 (ex = 95) x
+    //    activation 32768 (2^15) -> 2^-17 (not flushed to 0 in FP16);
+    //    (c) undersized sc.down scratch is rejected before dispatch.
+    let (k, ff, h, experts, used) = (32usize, 32usize, 32usize, 2usize, 1usize);
+    let mut wg_vals = vec![0.0f32; experts * ff * k];
+    let mut wu_vals = vec![0.0f32; experts * ff * k];
+    for e in 0..experts {
+        for r in 0..ff {
+            // gate = 2^-12 -> 131072 * 2^-12 = 32 (silu(32) = 32);
+            // up = 2^-7 -> 131072 * 2^-7 = 1024; act = 32 * 1024 = 32768 (2^15).
+            wg_vals[(e * ff + r) * k] = 1.0 / 4096.0;
+            wu_vals[(e * ff + r) * k] = 1.0 / 128.0;
+        }
+    }
+    let to_bf16_bytes = |v: &[f32]| -> Vec<u8> {
+        v.iter().flat_map(|&f| bf16::from_f32(f).to_le_bytes()).collect()
+    };
+    let wg = QWeight::from_bytes(
+        &ctx,
+        &to_bf16_bytes(&wg_vals),
+        GgmlType::Bf16,
+        k,
+        experts * ff,
+    )
+    .unwrap();
+    let wu = QWeight::from_bytes(
+        &ctx,
+        &to_bf16_bytes(&wu_vals),
+        GgmlType::Bf16,
+        k,
+        experts * ff,
+    )
+    .unwrap();
+    // MXFP4 block: ex = 95 (scale = 2^-32) + nibble 0 = 0x02 (1.0), rest 0.
+    // Product with act[0] = 32768 (2^15) is 2^-17 (exact in BF16).
+    let mut wd_raw = vec![0u8; experts * h * 17];
+    for row in 0..(experts * h) {
+        wd_raw[row * 17] = 95u8;
+        wd_raw[row * 17 + 1] = 0x02u8;
+    }
+    let wd =
+        QWeight::from_bytes(&ctx, &wd_raw, GgmlType::Mxfp4, ff, experts * h).unwrap();
+    let expect = (2.0f32).powi(-17);
+    for m in [4usize, 12, 70] {
+        let pairs = m * used;
+        let mut x_vals = vec![0.0f32; m * k];
+        for r in 0..m {
+            x_vals[r * k] = 131_072.0;
+        }
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x_vals, &[m * k]).unwrap();
+        let tsh = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+        let sel: Vec<u32> = (0..pairs).map(|p| (p % experts) as u32).collect();
+        let scores = vec![1.0f32; pairs];
+        let sg = vec![0.0f32; m];
+        let tsel =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[pairs], DType::U32)
+                .unwrap();
+        let tsc = Tensor::from_f32(&ctx, &scores, &[pairs]).unwrap();
+        let tsg = Tensor::from_f32(&ctx, &sg, &[m]).unwrap();
+        let out = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+        let sc = MoeGroupScratch::new(&ctx, pairs, experts, ff, h).unwrap();
+        run(&ctx, |p| {
+            moe_grouped_sgemm(
+                &ctx,
+                p,
+                &wg,
+                &wu,
+                &wd,
+                ff,
+                h,
+                &tx,
+                &tsel,
+                &tsc,
+                SharedAdd { out: &tsh, gate: &tsg },
+                &out,
+                &sc,
+                None,
+                m,
+                used,
+                experts,
+            )
+            .unwrap();
+        });
+        let got = out.to_f32().unwrap();
+        for (i, &v) in got.iter().enumerate() {
+            assert!(
+                (v - expect).abs() <= expect * 0.02,
+                "moe_grouped_sgemm fallback m={m} at {i}: got {v}, want {expect}"
+            );
+        }
+        let small_sc = MoeGroupScratch::new(&ctx, pairs, experts, ff, h / 2).unwrap();
+        let mut err = None;
+        run(&ctx, |p| {
+            err = moe_grouped_sgemm(
+                &ctx,
+                p,
+                &wg,
+                &wu,
+                &wd,
+                ff,
+                h,
+                &tx,
+                &tsel,
+                &tsc,
+                SharedAdd { out: &tsh, gate: &tsg },
+                &out,
+                &small_sc,
+                None,
+                m,
+                used,
+                experts,
+            )
+            .err();
+        });
+        assert!(err.is_some(), "undersized sc.down should be rejected");
+    }
+}
+
+#[test]
+fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(7135);
+    let (k, ff, h, experts, used) = (512usize, 512usize, 130usize, 10usize, 8usize);
+    for (gu_ty, down_ty) in [
+        (GgmlType::Iq2Xxs, GgmlType::Iq2Xs),
+        (GgmlType::Iq1M, GgmlType::Iq2S),
+        (GgmlType::Iq2S, GgmlType::Iq2Xxs),
+        (GgmlType::Iq2Xs, GgmlType::Iq2Xxs),
+        (GgmlType::Iq1S, GgmlType::Iq2S),
+    ] {
+        assert!(moe_verify_grouped_supports(gu_ty, down_ty));
+        let raw_g = random_blocks(&mut rng, gu_ty, experts * ff * k);
+        let raw_u = random_blocks(&mut rng, gu_ty, experts * ff * k);
+        let raw_d = random_blocks(&mut rng, down_ty, experts * h * ff);
+        let wg = QWeight::from_bytes(&ctx, &raw_g, gu_ty, k, experts * ff).unwrap();
+        let wu = QWeight::from_bytes(&ctx, &raw_u, gu_ty, k, experts * ff).unwrap();
+        let wd = QWeight::from_bytes(&ctx, &raw_d, down_ty, ff, experts * h).unwrap();
+        for m in 2..=4usize {
+            let pairs = m * used;
+            let (_, tx) = bf16_input(&ctx, &mut rng, m * k);
+            let (_, tsh) = bf16_input(&ctx, &mut rng, m * h);
+            // Distinct experts per row with heavy overlap across rows (cnt = 1..=4).
+            let mut sel = Vec::with_capacity(pairs);
+            for row in 0..m {
+                for s in 0..used {
+                    sel.push(((row + s) % experts) as u32);
+                }
+            }
+            let scores: Vec<f32> =
+                (0..pairs).map(|_| rng.gen_range(0.05..0.4)).collect();
+            let sg: Vec<f32> = (0..m).map(|_| rng.gen_range(-1.5..1.5)).collect();
+            let tsel = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sel),
+                &[pairs],
+                DType::U32,
+            )
+            .unwrap();
+            let tsc = Tensor::from_f32(&ctx, &scores, &[pairs]).unwrap();
+            let tsg = Tensor::from_f32(&ctx, &sg, &[m]).unwrap();
+            let act_ref = Tensor::zeros(&ctx, &[pairs * ff], DType::BF16).unwrap();
+            let out_ref = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            let out_grp = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            let sc = MoeGroupScratch::new(&ctx, pairs, experts, ff, h).unwrap();
+            run(&ctx, |p| {
+                moe_gate_up(&ctx, p, &wg, &wu, ff, &tx, &tsel, &act_ref, m, used)
+                    .unwrap();
+                p.memory_barrier().unwrap();
+                moe_down(
+                    &ctx,
+                    p,
+                    &wd,
+                    ff,
+                    h,
+                    &act_ref,
+                    &tsel,
+                    &tsc,
+                    Some(SharedAdd { out: &tsh, gate: &tsg }),
+                    &out_ref,
+                    m,
+                    used,
+                )
+                .unwrap();
+                moe_verify_grouped(
+                    &ctx,
+                    p,
+                    &wg,
+                    &wu,
+                    &wd,
+                    ff,
+                    h,
+                    &tx,
+                    &tsel,
+                    &tsc,
+                    SharedAdd { out: &tsh, gate: &tsg },
+                    &out_grp,
+                    &sc,
+                    None,
+                    m,
+                    used,
+                    experts,
+                )
+                .unwrap();
+            });
+            assert_eq!(
+                out_grp.raw_bytes(),
+                out_ref.raw_bytes(),
+                "verify grouped {gu_ty:?}/{down_ty:?} m={m} differs from ungrouped"
+            );
+        }
+    }
+}
+
+/// Slot-table indirection (`qg_moe_group_slots`) in `moe_verify_grouped` and
+/// `moe_grouped_sgemm` matches resident weights bit-for-bit even when the slab
+/// has more slots than `experts` (shuffled into high slot indices).
+#[test]
+fn gguf_grouped_slot_indirection_matches_resident() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(7136);
+    let (k, ff, h, experts, used) = (256usize, 256usize, 128usize, 8usize, 4usize);
+    let slab_slots = 24usize;
+    let gu_ty = GgmlType::Iq2Xxs;
+    let down_ty = GgmlType::Iq2Xs;
+    let raw_g = random_blocks(&mut rng, gu_ty, experts * ff * k);
+    let raw_u = random_blocks(&mut rng, gu_ty, experts * ff * k);
+    let raw_d = random_blocks(&mut rng, down_ty, experts * h * ff);
+    let wg = QWeight::from_bytes(&ctx, &raw_g, gu_ty, k, experts * ff).unwrap();
+    let wu = QWeight::from_bytes(&ctx, &raw_u, gu_ty, k, experts * ff).unwrap();
+    let wd = QWeight::from_bytes(&ctx, &raw_d, down_ty, ff, experts * h).unwrap();
+
+    // Place the 8 experts at non-contiguous slots inside a 24-slot slab.
+    let slot_map: [u32; 8] = [21, 3, 17, 0, 14, 9, 23, 6];
+    let g_pe = raw_g.len() / experts;
+    let u_pe = raw_u.len() / experts;
+    let d_pe = raw_d.len() / experts;
+    let mut slab_g = vec![0u8; slab_slots * g_pe];
+    let mut slab_u = vec![0u8; slab_slots * u_pe];
+    let mut slab_d = vec![0u8; slab_slots * d_pe];
+    for (e, &s) in slot_map.iter().enumerate() {
+        let s = s as usize;
+        slab_g[s * g_pe..(s + 1) * g_pe]
+            .copy_from_slice(&raw_g[e * g_pe..(e + 1) * g_pe]);
+        slab_u[s * u_pe..(s + 1) * u_pe]
+            .copy_from_slice(&raw_u[e * u_pe..(e + 1) * u_pe]);
+        slab_d[s * d_pe..(s + 1) * d_pe]
+            .copy_from_slice(&raw_d[e * d_pe..(e + 1) * d_pe]);
+    }
+    let sg_w = QWeight::from_bytes(&ctx, &slab_g, gu_ty, k, slab_slots * ff).unwrap();
+    let su_w = QWeight::from_bytes(&ctx, &slab_u, gu_ty, k, slab_slots * ff).unwrap();
+    let sd_w = QWeight::from_bytes(&ctx, &slab_d, down_ty, ff, slab_slots * h).unwrap();
+    let t_slot_of = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&slot_map),
+        &[experts],
+        DType::U32,
+    )
+    .unwrap();
+
+    for m in [3usize, 10] {
+        let pairs = m * used;
+        let (_, tx) = bf16_input(&ctx, &mut rng, m * k);
+        let (_, tsh) = bf16_input(&ctx, &mut rng, m * h);
+        let sel: Vec<u32> =
+            (0..pairs).map(|i| ((i * 3 + 1) % experts) as u32).collect();
+        let scores: Vec<f32> = (0..pairs).map(|_| rng.gen_range(0.05..0.5)).collect();
+        let sg: Vec<f32> = (0..m).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let tsel =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[pairs], DType::U32)
+                .unwrap();
+        let tsc = Tensor::from_f32(&ctx, &scores, &[pairs]).unwrap();
+        let tsg = Tensor::from_f32(&ctx, &sg, &[m]).unwrap();
+        let out_res = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+        let out_sl = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+        let sc = MoeGroupScratch::new(&ctx, pairs, experts, ff, h).unwrap();
+        run(&ctx, |p| {
+            if m <= 4 {
+                moe_verify_grouped(
+                    &ctx,
+                    p,
+                    &wg,
+                    &wu,
+                    &wd,
+                    ff,
+                    h,
+                    &tx,
+                    &tsel,
+                    &tsc,
+                    SharedAdd { out: &tsh, gate: &tsg },
+                    &out_res,
+                    &sc,
+                    None,
+                    m,
+                    used,
+                    experts,
+                )
+                .unwrap();
+                moe_verify_grouped(
+                    &ctx,
+                    p,
+                    &sg_w,
+                    &su_w,
+                    &sd_w,
+                    ff,
+                    h,
+                    &tx,
+                    &tsel,
+                    &tsc,
+                    SharedAdd { out: &tsh, gate: &tsg },
+                    &out_sl,
+                    &sc,
+                    Some(&t_slot_of),
+                    m,
+                    used,
+                    experts,
+                )
+                .unwrap();
+            } else {
+                moe_grouped_sgemm(
+                    &ctx,
+                    p,
+                    &wg,
+                    &wu,
+                    &wd,
+                    ff,
+                    h,
+                    &tx,
+                    &tsel,
+                    &tsc,
+                    SharedAdd { out: &tsh, gate: &tsg },
+                    &out_res,
+                    &sc,
+                    None,
+                    m,
+                    used,
+                    experts,
+                )
+                .unwrap();
+                moe_grouped_sgemm(
+                    &ctx,
+                    p,
+                    &sg_w,
+                    &su_w,
+                    &sd_w,
+                    ff,
+                    h,
+                    &tx,
+                    &tsel,
+                    &tsc,
+                    SharedAdd { out: &tsh, gate: &tsg },
+                    &out_sl,
+                    &sc,
+                    Some(&t_slot_of),
+                    m,
+                    used,
+                    experts,
+                )
+                .unwrap();
+            }
+        });
+        assert_eq!(
+            out_sl.raw_bytes(),
+            out_res.raw_bytes(),
+            "slot-indirected grouped MoE m={m} differs from resident"
+        );
     }
 }
 

@@ -52,9 +52,11 @@ leaves the GPU, and fits the longest context that budget allows.
   H16 ANE offload ([docs/mistral-embed.md](docs/mistral-embed.md)). Agnes 3.0 Flash
   has a path without matrix units too, verified on another GPU without them
   but not yet measured on an M4 ([docs/agnes3.md](docs/agnes3.md)).
-  Qwen4-35B-A3B also has a full path without matrix units (scalar tiled BF16
-  GEMMs and non-matrix attention/GDN/QSA/MoE kernels), verified on a
-  non-matrix-unit Vulkan GPU ([docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md)).
+  Qwen4-35B-A3B runs on non-matrix-unit GPUs with tuned FP16-FMA prefill GEMMs,
+  8-lanes/row decode GEMVs, exact-F32 grouped verify MoE, and automatic GGUF
+  SSD expert streaming (`[docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md)`),
+  serving full 40-layer `UD-IQ1_M` with MTP drafting on a 16 GB M4 Air even
+  alongside an active desktop session.
   The other models' kernels need matrix units and are refused on these GPUs.
   Mesa offers the M4 8 x 8 cooperative matrices, which run on the same ALUs
   as its FMAs; lily's matrix kernels need the M5's 16 x 16 ones, so the M4
@@ -173,6 +175,7 @@ tokens; Gemma 4 drafted is served over HTTP with 128 output tokens):
 | Qwen3.5-9B      | Q4_K       | 154 (16L ANE) / 120 (GPU) |     19.8–20.1 |       25.4–25.6 | 1K / 256p; 16L FFN-only ANE; `--drafts 2`, 100% acc                                       |
 | Gemma 4 26B-A4B | UD-IQ2_M   |            206.5–222.7 |     34.0–36.2 |       40.6–42.4 | 256p–1K bench; drafted served (`--memory-limit-gb 10.15 --max-seq 2048 --mtp-drafts 2`)   |
 | Inkling 2 Mini  | UD-Q2_K_XL |                   73.4 |     22.8–24.1 |            32.2 | 256p bench; drafted is `profile` `verify(4)` (3.27 tok/step)                              |
+| Qwen4-35B-A3B   | UD-IQ1_M   |            163.9–197.8 |     24.6–25.2 | 27.9–29.9 (served) / 35.3 (bench) | Full 40L + `--mtp-drafts 2` via GGUF SSD expert streaming alongside desktop (`gpu_mem_limit_pct=84`, 32K ctx); 22.9–28.7 tok/s served at stock `gpu_mem_limit_pct=0` |
 
 - **H16 ANE prefill (`src/ane_ffn.rs`).** Dense `qwen35` models automatically offload prefill to the
   M4's H16 Apple Neural Engine over zero-copy `dma-buf` + `SYNC_FD` fences (`all:int4` by default).
@@ -185,12 +188,18 @@ tokens; Gemma 4 drafted is served over HTTP with 128 output tokens):
   the 5.8 GB weights and can exhaust 16 GB RAM.
 - **Fanless thermal throttling.** The M4 Air clocks down under sustained GPU load as the die reaches
   80–100 °C. Heat-soaked runs measure lower than cool starts.
-- **Qwen4-35B-A3B (`UD-IQ1_M`) on non-matrix-unit GPUs.** Fused-dequant FP16-FMA dense and grouped
-  MoE prefill GEMMs (`qwen_gguf_g16.comp`, `qwen_gguf_sgemm_moe.comp`), 8-lanes/row decode GEMVs,
-  shared-LUT IQ MoE decode, and fused `Q8_0`/`K`-quant hyper-connection reads bring 36-layer
-  interleaved A/B throughput on J713 from `61.1–65.1` to **`207.2–239.4 tok/s`** prefill
-  (**3.39–3.68×**) and from `27.9–28.2` to **`36.7–37.3 tok/s`** plain decode (**1.32×**); see
-  [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md) for the breakdown.
+- **Qwen4-35B-A3B (`UD-IQ1_M`) on 16 GB M4 Air.** Fused-dequant FP16-FMA dense and grouped MoE
+  prefill GEMMs (`qwen_gguf_g16.comp`, `qwen_gguf_sgemm_moe.comp`), 8-lanes/row decode GEMVs,
+  shared-LUT IQ MoE decode, exact-F32 grouped verify MoE (`m=2..4`), and fused `Q8_0`/`K`-quant
+  hyper-connection reads lift 36-layer resident interleaved A/B throughput from `61.1–65.1` to
+  **`167.8–214.2 tok/s`** prefill (`207.2–239.4` cool start, **2.75–3.68×**) and `27.9–28.1` to
+  **`36.1–37.3 tok/s`** plain decode (**1.30–1.32×**). Multi-bucket GGUF SSD expert streaming
+  (`src/qwen4exp/expert_store.rs`, `expert_cache.rs`) automatically engages when available RAM or
+  the GPU allocation ceiling cannot hold all 40 layers + MTP resident, serving full 40-layer
+  `UD-IQ1_M` with `--mtp-drafts 2` and 32K context right alongside an active desktop session at
+  **`22.9–28.7 tok/s`** (stock `gpu_mem_limit_pct=0`, zero flags) or **`27.9–29.9 tok/s`**
+  (`gpu_mem_limit_pct=84`, 2.8% decode miss rate); see
+  [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md).
 - **Served overhead.** Serving over HTTP (`/v1/chat/completions`) adds fixed per-request framing
   overhead on short prompts; see [docs/gemma4.md](docs/gemma4.md) and
   [docs/inkling2.md](docs/inkling2.md) for per-model notes and memory flags.

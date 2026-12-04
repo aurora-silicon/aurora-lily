@@ -14,10 +14,19 @@ use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::config::Qwen4ExpConfig;
+use crate::gguf::{GgmlType, Gguf};
 use crate::safetensors::{Checkpoint, SafetensorsDType};
 
-/// Weight regions per expert: three projections times weight, scales, biases.
+/// Weight regions per safetensors expert: three projections times weight,
+/// scales, biases.
 pub const REGIONS: usize = 9;
+
+/// Weight regions per GGUF expert: gate, up, and down block stacks.
+pub const GGUF_REGIONS: usize = 3;
+
+/// Tensor name suffixes of the three GGUF expert regions under `blk.{L}.`.
+pub const GGUF_REGION_NAMES: [&str; GGUF_REGIONS] =
+    ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
 
 /// Tensor name suffixes of the nine regions under
 /// `model.language_model.layers.{L}.mlp.experts.`, in region order.
@@ -881,6 +890,380 @@ impl LiveUsage {
     /// Experts per token the prior was scaled for.
     pub fn top_k(&self) -> usize {
         self.top_k
+    }
+}
+
+/// One quant-type bucket of a [`GgufExpertStore`]: every trunk MoE layer in
+/// `layers` shares the same `(gate_ty, up_ty, down_ty, gate_cols, down_cols)`
+/// layout, so one contiguous GPU slab holds slots for all of them with zero
+/// padding waste. Uniform GGUFs have one bucket; tiered Unsloth GGUFs (such
+/// as `UD-IQ1_M`) have a handful.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GgufBucketSpec {
+    pub gate_ty: GgmlType,
+    pub up_ty: GgmlType,
+    pub down_ty: GgmlType,
+    pub gate_cols: usize,
+    pub down_cols: usize,
+    /// Bytes per expert for `[gate, up, down]`.
+    pub region_lens: [usize; GGUF_REGIONS],
+    /// Global trunk layer indices belonging to this bucket, ascending.
+    pub layers: Vec<usize>,
+}
+
+impl GgufBucketSpec {
+    /// Bytes of one whole expert slice in this bucket.
+    pub fn slice_bytes(&self) -> usize {
+        self.region_lens.iter().sum()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GgufTensorLoc {
+    start: u64,
+    per_expert: usize,
+}
+
+/// Serves individual expert slices of a GGUF checkpoint's trunk MoE layers on
+/// demand using positioned reads (`pread`) straight into GPU slab memory.
+pub struct GgufExpertStore {
+    path: PathBuf,
+    file: File,
+    /// `[layer][region]` in [`GGUF_REGION_NAMES`] order.
+    tensors: Vec<[GgufTensorLoc; GGUF_REGIONS]>,
+    buckets: Vec<GgufBucketSpec>,
+    /// `layer_bucket[global_layer] = (bucket_idx, local_layer_idx)`.
+    layer_bucket: Vec<(usize, usize)>,
+    experts: usize,
+    inter: usize,
+    hidden: usize,
+    #[cfg(target_os = "linux")]
+    nocache: std::sync::atomic::AtomicBool,
+}
+
+impl GgufExpertStore {
+    /// Opens `g`'s file for positioned reads of every trunk layer's routed
+    /// expert tensors (MTP's `blk.{num_hidden_layers}.*` stays resident).
+    pub fn open(g: &Gguf, config: &Qwen4ExpConfig) -> Result<Self> {
+        let (layers, e, inter, h) = (
+            config.num_hidden_layers,
+            config.num_experts,
+            config.moe_intermediate_size,
+            config.hidden_size,
+        );
+        ensure!(layers > 0 && e > 0, "GGUF expert store needs layers and experts");
+        let file = File::open(&g.path)
+            .with_context(|| format!("opening {}", g.path.display()))?;
+        let mut tensors = Vec::with_capacity(layers);
+        let mut buckets: Vec<GgufBucketSpec> = Vec::new();
+        let mut layer_bucket = Vec::with_capacity(layers);
+
+        for layer in 0..layers {
+            let names = GGUF_REGION_NAMES.map(|s| format!("blk.{layer}.{s}"));
+            let gate = g.require(&names[0])?;
+            let up = g.require(&names[1])?;
+            let down = g.require(&names[2])?;
+            ensure!(
+                gate.ty == up.ty
+                    && gate.row_len() == h
+                    && up.row_len() == h
+                    && gate.rows() == e * inter
+                    && up.rows() == e * inter,
+                "layer {layer}: unexpected gate/up expert shape or type"
+            );
+            ensure!(
+                down.row_len() >= inter && down.rows() == e * h,
+                "layer {layer}: unexpected down expert shape [{}, {}]",
+                down.rows(),
+                down.row_len()
+            );
+            let gate_pe = inter * gate.row_bytes();
+            let up_pe = inter * up.row_bytes();
+            let down_pe = h * down.row_bytes();
+            ensure!(
+                gate.bytes == (e * gate_pe) as u64
+                    && up.bytes == (e * up_pe) as u64
+                    && down.bytes == (e * down_pe) as u64,
+                "layer {layer}: expert tensor byte size mismatch"
+            );
+            tensors.push([
+                GgufTensorLoc { start: gate.offset, per_expert: gate_pe },
+                GgufTensorLoc { start: up.offset, per_expert: up_pe },
+                GgufTensorLoc { start: down.offset, per_expert: down_pe },
+            ]);
+            let b = match buckets.iter().position(|spec| {
+                spec.gate_ty == gate.ty
+                    && spec.up_ty == up.ty
+                    && spec.down_ty == down.ty
+                    && spec.gate_cols == gate.row_len()
+                    && spec.down_cols == down.row_len()
+            }) {
+                Some(idx) => idx,
+                None => {
+                    let idx = buckets.len();
+                    buckets.push(GgufBucketSpec {
+                        gate_ty: gate.ty,
+                        up_ty: up.ty,
+                        down_ty: down.ty,
+                        gate_cols: gate.row_len(),
+                        down_cols: down.row_len(),
+                        region_lens: [gate_pe, up_pe, down_pe],
+                        layers: Vec::new(),
+                    });
+                    idx
+                }
+            };
+            let local_layer = buckets[b].layers.len();
+            buckets[b].layers.push(layer);
+            layer_bucket.push((b, local_layer));
+        }
+
+        Ok(Self {
+            path: g.path.clone(),
+            file,
+            tensors,
+            buckets,
+            layer_bucket,
+            experts: e,
+            inter,
+            hidden: h,
+            #[cfg(target_os = "linux")]
+            nocache: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub fn layers(&self) -> usize {
+        self.tensors.len()
+    }
+
+    pub fn experts(&self) -> usize {
+        self.experts
+    }
+
+    pub fn inter(&self) -> usize {
+        self.inter
+    }
+
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    pub fn buckets(&self) -> &[GgufBucketSpec] {
+        &self.buckets
+    }
+
+    pub fn layer_bucket(&self) -> &[(usize, usize)] {
+        &self.layer_bucket
+    }
+
+    /// Total bytes of all trunk routed experts across all buckets.
+    pub fn total_expert_bytes(&self) -> u64 {
+        self.buckets
+            .iter()
+            .map(|b| (b.layers.len() * self.experts) as u64 * b.slice_bytes() as u64)
+            .sum()
+    }
+
+    /// Turns page-cache bypassing (`F_NOCACHE` / `POSIX_FADV_RANDOM` +
+    /// `POSIX_FADV_DONTNEED`) on or off for the GGUF file descriptor.
+    #[cfg(target_os = "macos")]
+    pub fn set_nocache(&self, on: bool) -> Result<()> {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: fcntl on a descriptor the store owns.
+        let rc = unsafe {
+            libc::fcntl(
+                self.file.as_raw_fd(),
+                libc::F_NOCACHE,
+                std::ffi::c_int::from(on),
+            )
+        };
+        ensure!(
+            rc != -1,
+            "F_NOCACHE on {}: {}",
+            self.path.display(),
+            std::io::Error::last_os_error()
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_nocache(&self, on: bool) -> Result<()> {
+        use std::os::fd::AsRawFd as _;
+        let advice = if on { libc::POSIX_FADV_RANDOM } else { libc::POSIX_FADV_NORMAL };
+        // SAFETY: advice on a descriptor the store owns.
+        let rc = unsafe { libc::posix_fadvise(self.file.as_raw_fd(), 0, 0, advice) };
+        ensure!(
+            rc == 0,
+            "posix_fadvise on {}: {}",
+            self.path.display(),
+            std::io::Error::from_raw_os_error(rc)
+        );
+        self.nocache.store(on, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Reads region `r` (`0` = gate, `1` = up, `2` = down) of `(layer, expert)`
+    /// into `dst`.
+    pub fn read_region(
+        &self,
+        layer: usize,
+        expert: usize,
+        r: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        ensure!(
+            layer < self.layers() && expert < self.experts && r < GGUF_REGIONS,
+            "GGUF expert ({layer}, {expert}) region {r} outside {} x {} x {GGUF_REGIONS}",
+            self.layers(),
+            self.experts
+        );
+        let loc = self.tensors[layer][r];
+        ensure!(
+            dst.len() == loc.per_expert,
+            "destination for layer {layer} expert {expert} {} is {} bytes, region is {}",
+            GGUF_REGION_NAMES[r],
+            dst.len(),
+            loc.per_expert
+        );
+        let offset = loc.start + (expert * loc.per_expert) as u64;
+        self.file.read_exact_at(dst, offset).with_context(|| {
+            format!(
+                "reading layer {layer} expert {expert} {} from {}",
+                GGUF_REGION_NAMES[r],
+                self.path.display()
+            )
+        })?;
+        #[cfg(target_os = "linux")]
+        if self.nocache.load(std::sync::atomic::Ordering::Relaxed) {
+            use std::os::fd::AsRawFd as _;
+            // SAFETY: advice on a descriptor the store owns.
+            unsafe {
+                libc::posix_fadvise(
+                    self.file.as_raw_fd(),
+                    offset as libc::off_t,
+                    loc.per_expert as libc::off_t,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Splits a requested `total_slots` across quant-type buckets
+    /// proportionally to each bucket's layer count. Every bucket receives at
+    /// least `self.experts` slots (enough to hold a whole prefill layer's
+    /// routing without ever returning `Lookup::Full`) and at most
+    /// `bucket.layers.len() * self.experts` slots.
+    pub fn split_slots_for_total(&self, total_slots: usize) -> Result<Vec<usize>> {
+        let e = self.experts;
+        let max_total = self.layers() * e;
+        let min_total: usize =
+            self.buckets.iter().map(|b| e.min(b.layers.len() * e)).sum();
+        ensure!(
+            total_slots >= min_total,
+            "GGUF expert cache needs at least {min_total} slots ({} bucket(s) x {e} experts), got {total_slots}",
+            self.buckets.len()
+        );
+        let target = total_slots.min(max_total);
+        let mut slots: Vec<usize> = self
+            .buckets
+            .iter()
+            .map(|b| {
+                let max_b = b.layers.len() * e;
+                let min_b = e.min(max_b);
+                let prop = (target as u128 * b.layers.len() as u128
+                    / self.layers() as u128) as usize;
+                prop.clamp(min_b, max_b)
+            })
+            .collect();
+        // Order bucket indices largest-first for remainder distribution.
+        let mut order: Vec<usize> = (0..self.buckets.len()).collect();
+        order.sort_by(|&a, &b| {
+            self.buckets[b].layers.len().cmp(&self.buckets[a].layers.len())
+        });
+        let mut sum: usize = slots.iter().sum();
+        while sum < target {
+            let mut progressed = false;
+            for &b in &order {
+                if sum == target {
+                    break;
+                }
+                let max_b = self.buckets[b].layers.len() * e;
+                if slots[b] < max_b {
+                    slots[b] += 1;
+                    sum += 1;
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        while sum > target {
+            let mut progressed = false;
+            for &b in &order {
+                if sum == target {
+                    break;
+                }
+                let min_b = e.min(self.buckets[b].layers.len() * e);
+                if slots[b] > min_b {
+                    slots[b] -= 1;
+                    sum -= 1;
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        Ok(slots)
+    }
+
+    /// Computes per-bucket slot counts that fit inside `budget_bytes` while
+    /// keeping every bucket at least `self.experts` slots (one full layer)
+    /// and proportional to its layer count.
+    pub fn split_slots_for_budget(&self, budget_bytes: u64) -> Vec<usize> {
+        let e = self.experts;
+        let total_slices = (self.layers() * e) as u64;
+        let total_bytes = self.total_expert_bytes();
+        let avg_slice = (total_bytes / total_slices.max(1)).max(1);
+        let min_total: usize =
+            self.buckets.iter().map(|b| e.min(b.layers.len() * e)).sum();
+        let approx_total = ((budget_bytes / avg_slice) as usize)
+            .max(min_total)
+            .min(total_slices as usize);
+        let mut slots = self.split_slots_for_total(approx_total).unwrap_or_else(|_| {
+            self.buckets.iter().map(|b| e.min(b.layers.len() * e)).collect()
+        });
+        let slab_bytes = |s: &[usize]| -> u64 {
+            s.iter()
+                .zip(&self.buckets)
+                .map(|(&n, b)| n as u64 * b.slice_bytes() as u64)
+                .sum()
+        };
+        // Trim slots round-robin from largest buckets if weighted sum slightly
+        // exceeds `budget_bytes` (respecting the per-bucket floor `E`).
+        let mut order: Vec<usize> = (0..self.buckets.len()).collect();
+        order.sort_by(|&a, &b| {
+            self.buckets[b].layers.len().cmp(&self.buckets[a].layers.len())
+        });
+        while slab_bytes(&slots) > budget_bytes {
+            let mut trimmed = false;
+            for &b in &order {
+                if slab_bytes(&slots) <= budget_bytes {
+                    break;
+                }
+                let min_b = e.min(self.buckets[b].layers.len() * e);
+                if slots[b] > min_b {
+                    slots[b] -= 1;
+                    trimmed = true;
+                }
+            }
+            if !trimmed {
+                break;
+            }
+        }
+        slots
     }
 }
 

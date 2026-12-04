@@ -837,35 +837,447 @@ fn memory_limit_is_capped_to_gpu_working_set_with_headroom() {
 }
 
 /// Auto memory limit activates on 16–32 GB machines where unconstrained GGUF
-/// serving would OOM, honors `LILY_MEMORY_GB` simulations, and leaves 128 GB
-/// machines unconstrained.
+/// serving would OOM, respects live `MemAvailable` on desktop sessions, honors
+/// `LILY_MEMORY_GB` simulations, and leaves 128 GB machines unconstrained.
 #[test]
 fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
     use crate::qwen4exp::model::auto_gguf_memory_limit;
+    use crate::qwen4exp::weights::parse_aurora_gpu_budget;
 
     const GB: u64 = 1_000_000_000;
     const GIB: u64 = 1 << 30;
 
-    // 16 GB M1 Air (16.19 GB RAM, 13.6 GB working set) + UD-IQ1_M (10.81 GB):
-    // auto-derives ~12.1 GB (11.27 GiB), matching the verified J313 fit.
-    let m1_16 =
-        auto_gguf_memory_limit(10_810_000_000, Some(16_190_000_000), 13_600_000_000, false);
+    // 16 GB M1 Air headless (16.19 GB RAM, 14.5 GB available, 13.6 GB working set,
+    // raised gpu_mem_limit_pct=84 -> 13.6 GB aurora cap) + UD-IQ1_M (10.81 GB):
+    // auto-derives ~12.1 GB (11.27 GiB), matching J313.
+    let m1_16 = auto_gguf_memory_limit(
+        10_810_000_000,
+        Some(16_190_000_000),
+        Some(14_500_000_000),
+        13_600_000_000,
+        Some(13_600_000_000),
+        false,
+    );
     assert_eq!(m1_16, Some(12_100_000_000));
 
+    // 16 GB M4 Air with active desktop + raised gpu_mem_limit_pct (10.5 GB MemAvailable):
+    // lowers target to 9.0 GB (avail - 1.5 GB headroom) so GGUF SSD expert streaming engages.
+    let m4_desktop = auto_gguf_memory_limit(
+        10_810_000_000,
+        Some(16_190_000_000),
+        Some(10_500_000_000),
+        13_600_000_000,
+        Some(11_400_000_000),
+        false,
+    );
+    assert_eq!(m4_desktop, Some(9_000_000_000));
+
+    // When aurora reports `limit 0` / `client_limit 0`, parse_aurora_gpu_budget
+    // returns None (no artificial 50% cap); auto_gguf_memory_limit uses live
+    // MemAvailable (more than half of RAM), and the loader's dynamic slab probe
+    // adapts only if a kernel refuses allocation at runtime.
+    let stock_txt = "user_committed 2483760312\nlimit 0\nclient_limit 0\n";
+    assert_eq!(parse_aurora_gpu_budget(stock_txt), None);
+    let m4_stock = auto_gguf_memory_limit(
+        10_810_000_000,
+        Some(15_824_384 * 1024),
+        Some(10_500_000_000),
+        12_150_000_000,
+        None,
+        false,
+    );
+    assert_eq!(m4_stock, Some(9_000_000_000));
+    // Nonzero explicit aurora limit subtracts already-committed GPU memory.
+    let explicit_txt =
+        "user_committed 2000000000\nlimit 13000000000\nclient_limit 13000000000\n";
+    assert_eq!(parse_aurora_gpu_budget(explicit_txt), Some(11_000_000_000));
+
     // 32 GB Mac + UD-IQ4_NL (21.57 GB): auto-derives ~25.3 GB.
-    let m_32 = auto_gguf_memory_limit(21_570_000_000, Some(32 * GIB), 26_800_000_000, false);
+    let m_32 = auto_gguf_memory_limit(
+        21_570_000_000,
+        Some(32 * GIB),
+        Some(29 * GB),
+        26_800_000_000,
+        Some(26_800_000_000),
+        false,
+    );
     assert_eq!(m_32, Some(25_300_000_000));
 
     // 64 GB Mac + UD-Q6_K_XL (30.45 GB): fits comfortably unconstrained.
-    let m_64 = auto_gguf_memory_limit(30_450_000_000, Some(64 * GIB), 53 * GB, false);
+    let m_64 = auto_gguf_memory_limit(
+        30_450_000_000,
+        Some(64 * GIB),
+        Some(58 * GB),
+        53 * GB,
+        Some(53 * GB),
+        false,
+    );
     assert_eq!(m_64, None);
 
-    // 128 GB Mac + UD-Q8_K_XL (40.53 GB): stays unconstrained.
-    let m_128 = auto_gguf_memory_limit(40_530_000_000, Some(128 * GIB), 103 * GB, false);
+    // 128 GB Mac + UD-Q8_K_XL (40.53 GB): stays unconstrained even at stock 50% (64 GiB).
+    let m_128 = auto_gguf_memory_limit(
+        40_530_000_000,
+        Some(128 * GIB),
+        Some(118 * GB),
+        103 * GB,
+        Some(64 * GIB),
+        false,
+    );
     assert_eq!(m_128, None);
 
     // Simulated 16 GB via LILY_MEMORY_GB on a 128 GB host ignores the host's
-    // 103 GB working set and caps at 75% of simulated RAM (12 GiB).
-    let sim_16 = auto_gguf_memory_limit(10_810_000_000, Some(16 * GIB), 103 * GB, true);
+    // working set and available memory, capping at 75% of simulated RAM (12 GiB).
+    let sim_16 = auto_gguf_memory_limit(
+        10_810_000_000,
+        Some(16 * GIB),
+        None,
+        103 * GB,
+        None,
+        true,
+    );
     assert_eq!(sim_16, Some(12 * GIB));
+}
+
+/// End-to-end GPU test of GGUF SSD expert streaming across heterogeneous quant
+/// buckets: forces evictions and disk reloads across 4 layers (2 buckets) and
+/// verifies bit-exact parity with resident weights for decode (`m=1`), verify
+/// (`m=3`, `moe_verify_grouped`), and prefill (`m=8`, `moe_grouped_sgemm`).
+#[test]
+fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
+    use std::io::Write as _;
+
+    use crate::kernels::moe as moe_k;
+    use crate::kernels::qwen_gguf::{
+        MoeGroupScratch, SharedAdd, moe_down, moe_gate_up, moe_grouped_sgemm,
+        moe_verify_grouped,
+    };
+    use crate::qwen4exp::expert_cache::ExpertCache;
+    use crate::qwen4exp::expert_store::{GgufExpertStore, UsageRanking};
+
+    let ctx = MetalContext::new().expect("GPU context");
+    let (layers, experts, ff, hidden, used) =
+        (4usize, 8usize, 256usize, 256usize, 4usize);
+    // Two distinct quant buckets interleaved across layers, mirroring UD-IQ1_M.
+    let layer_tys = [
+        (GgmlType::Iq2Xxs, GgmlType::Iq2Xs),
+        (GgmlType::Iq1M, GgmlType::Iq2Xxs),
+        (GgmlType::Iq2Xxs, GgmlType::Iq2Xs),
+        (GgmlType::Iq1M, GgmlType::Iq2Xxs),
+    ];
+
+    // Deterministic synthetic GGUF blocks (valid finite f16 scales).
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u32 = || {
+        state =
+            state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 32) as u32
+    };
+    let mut make_blocks = |ty: GgmlType, total_rows: usize, cols: usize| -> Vec<u8> {
+        let rb = ty.row_bytes(cols).unwrap();
+        let bs = ty.block_bytes();
+        let mut raw = vec![0u8; total_rows * rb];
+        for blk in raw.chunks_exact_mut(bs) {
+            for b in blk.iter_mut() {
+                *b = next_u32() as u8;
+            }
+            // Keep f16 scales modest and finite so outputs never overflow.
+            let d = half::f16::from_f32(0.05).to_le_bytes();
+            match ty {
+                GgmlType::Iq2Xxs | GgmlType::Iq2Xs => {
+                    blk[0] = d[0];
+                    blk[1] = d[1];
+                }
+                GgmlType::Iq1M => {
+                    // IQ1_M stores f16 scale across the top 4 bits of the 4 u16s at 48..56.
+                    let bits = half::f16::from_f32(0.05).to_bits();
+                    for i in 0..4 {
+                        let off = 48 + 2 * i;
+                        let mut v = u16::from_le_bytes([blk[off], blk[off + 1]]);
+                        v = (v & 0x0fff) | (((bits >> (4 * i)) & 0xf) << 12);
+                        blk[off..off + 2].copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+                _ => {}
+            }
+        }
+        raw
+    };
+
+    struct TensorEntry {
+        name: String,
+        dims: [u64; 3],
+        ty: GgmlType,
+        data: Vec<u8>,
+    }
+    let mut entries = Vec::new();
+    let mut resident: Vec<(QWeight, QWeight, QWeight)> = Vec::new();
+    for (l, &(gu_ty, dn_ty)) in layer_tys.iter().enumerate() {
+        let g_raw = make_blocks(gu_ty, experts * ff, hidden);
+        let u_raw = make_blocks(gu_ty, experts * ff, hidden);
+        let d_raw = make_blocks(dn_ty, experts * hidden, ff);
+        resident.push((
+            QWeight::from_bytes(&ctx, &g_raw, gu_ty, hidden, experts * ff).unwrap(),
+            QWeight::from_bytes(&ctx, &u_raw, gu_ty, hidden, experts * ff).unwrap(),
+            QWeight::from_bytes(&ctx, &d_raw, dn_ty, ff, experts * hidden).unwrap(),
+        ));
+        entries.push(TensorEntry {
+            name: format!("blk.{l}.ffn_gate_exps.weight"),
+            dims: [hidden as u64, ff as u64, experts as u64],
+            ty: gu_ty,
+            data: g_raw,
+        });
+        entries.push(TensorEntry {
+            name: format!("blk.{l}.ffn_up_exps.weight"),
+            dims: [hidden as u64, ff as u64, experts as u64],
+            ty: gu_ty,
+            data: u_raw,
+        });
+        entries.push(TensorEntry {
+            name: format!("blk.{l}.ffn_down_exps.weight"),
+            dims: [ff as u64, hidden as u64, experts as u64],
+            ty: dn_ty,
+            data: d_raw,
+        });
+    }
+
+    // Write a minimal valid GGUF v3 file to a unique temp path.
+    let tmp_path = std::env::temp_dir()
+        .join(format!("lily-gguf-expert-cache-test-{}.gguf", std::process::id()));
+    {
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes());
+        hdr.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(&0u64.to_le_bytes());
+        let mut rel_off = 0u64;
+        for e in &entries {
+            hdr.extend_from_slice(&(e.name.len() as u64).to_le_bytes());
+            hdr.extend_from_slice(e.name.as_bytes());
+            hdr.extend_from_slice(&3u32.to_le_bytes());
+            for d in e.dims {
+                hdr.extend_from_slice(&d.to_le_bytes());
+            }
+            hdr.extend_from_slice(&(e.ty as u32).to_le_bytes());
+            hdr.extend_from_slice(&rel_off.to_le_bytes());
+            rel_off = (rel_off + e.data.len() as u64).next_multiple_of(32);
+        }
+        let data_start = hdr.len().next_multiple_of(32);
+        hdr.resize(data_start, 0);
+        let mut f = std::fs::File::create(&tmp_path).unwrap();
+        f.write_all(&hdr).unwrap();
+        let mut written = 0usize;
+        for e in &entries {
+            f.write_all(&e.data).unwrap();
+            written += e.data.len();
+            let pad = written.next_multiple_of(32) - written;
+            if pad > 0 {
+                f.write_all(&vec![0u8; pad]).unwrap();
+                written += pad;
+            }
+        }
+        f.flush().unwrap();
+    }
+
+    let g = Gguf::open(&tmp_path).unwrap();
+    let mut cfg = config_from_metadata(&published(), ff).unwrap();
+    cfg.num_hidden_layers = layers;
+    cfg.num_experts = experts;
+    cfg.num_experts_per_tok = used;
+    cfg.moe_intermediate_size = ff;
+    cfg.hidden_size = hidden;
+
+    let store = GgufExpertStore::open(&g, &cfg).unwrap();
+    assert_eq!(store.buckets().len(), 2);
+    // Give each bucket only `experts` slots (half of its 2*experts capacity),
+    // guaranteeing misses, evictions, and disk reloads across layers 0..4!
+    let bucket_slots = store.split_slots_for_total(2 * experts).unwrap();
+    assert_eq!(bucket_slots, vec![experts, experts]);
+
+    let mut cache = ExpertCache::new_gguf(&ctx, &store, &bucket_slots).unwrap();
+    let ranking = UsageRanking::uniform(layers, experts);
+    cache.fill_and_serve_gguf(store, &ranking, used, 0.1, 500, true, None).unwrap();
+    let link = cache.link();
+
+    let mut rand_f32 = |n: usize| -> Vec<f32> {
+        (0..n).map(|_| (next_u32() as f32 / u32::MAX as f32 - 0.5) * 0.5).collect()
+    };
+
+    for m in [1usize, 3, 8] {
+        let pairs = m * used;
+        let x = Tensor::from_f32_as_bf16(&ctx, &rand_f32(m * hidden), &[m * hidden])
+            .unwrap();
+        let sh = Tensor::from_f32_as_bf16(&ctx, &rand_f32(m * hidden), &[m * hidden])
+            .unwrap();
+        let sg = Tensor::from_f32(&ctx, &rand_f32(m), &[m]).unwrap();
+        let scores = Tensor::from_f32(
+            &ctx,
+            &(0..pairs).map(|i| 0.1 + 0.05 * (i % 5) as f32).collect::<Vec<_>>(),
+            &[pairs],
+        )
+        .unwrap();
+        let sc = MoeGroupScratch::new(&ctx, pairs, experts, ff, hidden).unwrap();
+        let act_res = Tensor::zeros(&ctx, &[pairs * ff], DType::BF16).unwrap();
+        let act_cch = Tensor::zeros(&ctx, &[pairs * ff], DType::BF16).unwrap();
+        let slots_buf = Tensor::zeros(&ctx, &[pairs], DType::U32).unwrap();
+
+        for layer in 0..layers {
+            // Route every expert on m=8 (full prefill sweep), subsets on m=1,3.
+            let sel: Vec<u32> =
+                (0..pairs).map(|i| ((layer * 3 + i) % experts) as u32).collect();
+            let tsel = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sel),
+                &[pairs],
+                DType::U32,
+            )
+            .unwrap();
+            let (cg, cu, cd, table) = cache.gguf_layer_weights(layer).unwrap();
+            let (rg, ru, rd) = &resident[layer];
+            let out_res = Tensor::zeros(&ctx, &[m * hidden], DType::BF16).unwrap();
+            let out_cch = Tensor::zeros(&ctx, &[m * hidden], DType::BF16).unwrap();
+
+            let pass = ctx.begin().unwrap();
+            let seq = link.enqueue(layer, &tsel, pairs);
+            pass.signal_event(&link.routed, seq).unwrap();
+            pass.wait_event(&link.ready, seq).unwrap();
+            if m == 1 {
+                moe_k::moe_remap_slots(&ctx, &pass, &tsel, &table, &slots_buf, pairs)
+                    .unwrap();
+                pass.memory_barrier().unwrap();
+                moe_gate_up(
+                    &ctx, &pass, &cg, &cu, ff, &x, &slots_buf, &act_cch, m, used,
+                )
+                .unwrap();
+                pass.memory_barrier().unwrap();
+                moe_down(
+                    &ctx,
+                    &pass,
+                    &cd,
+                    ff,
+                    hidden,
+                    &act_cch,
+                    &slots_buf,
+                    &scores,
+                    Some(SharedAdd { out: &sh, gate: &sg }),
+                    &out_cch,
+                    m,
+                    used,
+                )
+                .unwrap();
+
+                moe_gate_up(&ctx, &pass, rg, ru, ff, &x, &tsel, &act_res, m, used)
+                    .unwrap();
+                pass.memory_barrier().unwrap();
+                moe_down(
+                    &ctx,
+                    &pass,
+                    rd,
+                    ff,
+                    hidden,
+                    &act_res,
+                    &tsel,
+                    &scores,
+                    Some(SharedAdd { out: &sh, gate: &sg }),
+                    &out_res,
+                    m,
+                    used,
+                )
+                .unwrap();
+            } else if m == 3 {
+                moe_verify_grouped(
+                    &ctx,
+                    &pass,
+                    &cg,
+                    &cu,
+                    &cd,
+                    ff,
+                    hidden,
+                    &x,
+                    &tsel,
+                    &scores,
+                    SharedAdd { out: &sh, gate: &sg },
+                    &out_cch,
+                    &sc,
+                    Some(&table),
+                    m,
+                    used,
+                    experts,
+                )
+                .unwrap();
+                pass.memory_barrier().unwrap();
+                moe_verify_grouped(
+                    &ctx,
+                    &pass,
+                    rg,
+                    ru,
+                    rd,
+                    ff,
+                    hidden,
+                    &x,
+                    &tsel,
+                    &scores,
+                    SharedAdd { out: &sh, gate: &sg },
+                    &out_res,
+                    &sc,
+                    None,
+                    m,
+                    used,
+                    experts,
+                )
+                .unwrap();
+            } else {
+                moe_grouped_sgemm(
+                    &ctx,
+                    &pass,
+                    &cg,
+                    &cu,
+                    &cd,
+                    ff,
+                    hidden,
+                    &x,
+                    &tsel,
+                    &scores,
+                    SharedAdd { out: &sh, gate: &sg },
+                    &out_cch,
+                    &sc,
+                    Some(&table),
+                    m,
+                    used,
+                    experts,
+                )
+                .unwrap();
+                pass.memory_barrier().unwrap();
+                moe_grouped_sgemm(
+                    &ctx,
+                    &pass,
+                    rg,
+                    ru,
+                    rd,
+                    ff,
+                    hidden,
+                    &x,
+                    &tsel,
+                    &scores,
+                    SharedAdd { out: &sh, gate: &sg },
+                    &out_res,
+                    &sc,
+                    None,
+                    m,
+                    used,
+                    experts,
+                )
+                .unwrap();
+            }
+            pass.commit().unwrap().wait().unwrap();
+            assert_eq!(
+                out_cch.raw_bytes(),
+                out_res.raw_bytes(),
+                "GGUF expert cache m={m} layer={layer} differs from resident"
+            );
+        }
+    }
+    let stats = link.stats();
+    assert!(stats.lookups > 0 && stats.misses > 0, "expected disk reloads: {stats:?}");
+    drop(cache);
+    let _ = std::fs::remove_file(&tmp_path);
 }
