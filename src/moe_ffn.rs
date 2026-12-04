@@ -959,6 +959,7 @@ fn resolve_experts(
 ) -> Result<()> {
     if let Some((link, layer)) = &moe_w.cache {
         let seq = link.enqueue(*layer, indices, count);
+        pass.on_abandon(link.canceller(seq));
         pass.signal_event(&link.routed, seq)?;
         pass.wait_event(&link.ready, seq)?;
         // The last cached layer's resolution leaves only that layer's
@@ -1212,7 +1213,7 @@ fn gguf_prefill_moe(
         expert_part(&moe_w.expert_down)?,
     );
     if let Some(sc) = &ms.gguf
-        && qwen_gguf::use_g16_kernels(ctx)
+        && qwen_gguf::use_g16_moe(ctx)
         && (2..=4).contains(&m)
         && qwen_gguf::moe_verify_grouped_supports(gate.ty, down.ty)
         && gate.cols.is_multiple_of(256)

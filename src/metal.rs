@@ -421,6 +421,7 @@ impl MetalContext {
             label: Cell::new(profile::UNLABELED),
             names: RefCell::new(Vec::new()),
             segment_kernel: Cell::new(None),
+            on_abandon: RefCell::new(AbandonHooks::default()),
             slot: RefCell::new(slot),
         })
     }
@@ -1684,6 +1685,29 @@ struct OpenSegment {
     encoder: Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>,
 }
 
+/// Callbacks run if an uncommitted pass is dropped or fails to submit,
+/// disarmed once the GPU queue accepts the pass.
+#[derive(Default)]
+struct AbandonHooks(Vec<Box<dyn FnOnce() + Send>>);
+
+impl AbandonHooks {
+    fn push(&mut self, f: impl FnOnce() + Send + 'static) {
+        self.0.push(Box::new(f));
+    }
+
+    fn disarm(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for AbandonHooks {
+    fn drop(&mut self) {
+        for f in self.0.drain(..) {
+            f();
+        }
+    }
+}
+
 pub struct ComputePass<'a> {
     ctx: &'a MetalContext,
     /// Closed command buffers and the queue operations between them.
@@ -1705,6 +1729,7 @@ pub struct ComputePass<'a> {
     names: RefCell<Vec<&'static str>>,
     /// Profile mode only: the kernel dispatched into the open segment.
     segment_kernel: Cell<Option<&'static str>>,
+    on_abandon: RefCell<AbandonHooks>,
     // Declared last: command buffers must drop before their allocator is
     // recycled.
     slot: RefCell<Slot>,
@@ -2069,6 +2094,7 @@ impl<'a> ComputePass<'a> {
         let milestone = self.milestone.borrow_mut().take();
         let slot = self.slot.replace(Slot { inner: None, pool: self.ctx.pool.clone() });
         let names = std::mem::take(&mut *self.names.borrow_mut());
+        let on_abandon = std::mem::take(&mut *self.on_abandon.borrow_mut());
         Ok(EncodedPass {
             ctx: self.ctx,
             program,
@@ -2076,9 +2102,16 @@ impl<'a> ComputePass<'a> {
             milestone,
             gated: self.gated.get(),
             slot,
+            on_abandon,
             label: self.label.get(),
             names,
         })
+    }
+
+    /// Registers a cleanup callback to run if this pass is abandoned (dropped
+    /// before submission or if submission fails).
+    pub fn on_abandon(&self, f: impl FnOnce() + Send + 'static) {
+        self.on_abandon.borrow_mut().push(f);
     }
 
     /// Encodes, as the pass's last command, a GPU signal of `event` to
@@ -2143,6 +2176,7 @@ pub struct EncodedPass<'a> {
     milestone: Option<(SharedEvent, u64)>,
     gated: bool,
     slot: Slot,
+    on_abandon: AbandonHooks,
     label: &'static str,
     /// Profile mode only: one kernel name per `Item::Cmd`.
     names: Vec<&'static str>,
@@ -2151,8 +2185,17 @@ pub struct EncodedPass<'a> {
 impl<'a> EncodedPass<'a> {
     /// Submits without blocking.
     pub fn commit(self) -> Result<PendingPass<'a>> {
-        let EncodedPass { ctx, program, done, milestone, gated, slot, label, names } =
-            self;
+        let EncodedPass {
+            ctx,
+            program,
+            done,
+            milestone,
+            gated,
+            slot,
+            on_abandon,
+            label,
+            names,
+        } = self;
         let cmds = program.iter().filter(|item| matches!(item, Item::Cmd(_))).count();
         let profile = if ctx.profile {
             ensure!(
@@ -2171,6 +2214,7 @@ impl<'a> EncodedPass<'a> {
         } else {
             (ctx.submit(&program, &feedback)?, program, None)
         };
+        on_abandon.disarm();
         Ok(PendingPass {
             ctx,
             program,

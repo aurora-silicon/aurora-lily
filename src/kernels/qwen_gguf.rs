@@ -30,6 +30,13 @@ pub(crate) fn use_g16_kernels(ctx: &MetalContext) -> bool {
         })
 }
 
+/// Whether the G16 MoE kernels (gather, verify-grouped, and row-invariant
+/// draft gating) are active: requires [`use_g16_kernels`] and not
+/// `LILY_QG_MOE=old`.
+pub(crate) fn use_g16_moe(ctx: &MetalContext) -> bool {
+    use_g16_kernels(ctx) && !old_moe()
+}
+
 fn g16_gemv_name(ty: GgmlType, k: usize, m: usize) -> Option<&'static str> {
     macro_rules! rows {
         ($t:literal) => {
@@ -486,8 +493,7 @@ pub fn moe_gate_up(
         "expert activations"
     );
     // Non-matrix-unit IQ gate/up: shared-memory LUTs and 8 lanes/row (32 rows/WG).
-    let g16_iq = if use_g16_kernels(ctx) && !old_moe() && gate.cols.is_multiple_of(256)
-    {
+    let g16_iq = if use_g16_moe(ctx) && gate.cols.is_multiple_of(256) {
         match gate.ty {
             GgmlType::Iq2Xxs => Some("qg_g16_moe_gate_up_iq2_xxs"),
             GgmlType::Iq1M => Some("qg_g16_moe_gate_up_iq1_m"),
@@ -601,10 +607,9 @@ pub fn moe_down(
     // zero idle lanes) for every down type.
     // Non-matrix-unit IQ down/combine: shared-memory LUTs, 2 output rows/subgroup
     // (16 rows/WG), and 4 slots/round (8 lanes/slot) for F a multiple of 256.
-    let (name, packed, rows_per_group) = if use_g16_kernels(ctx)
+    let (name, packed, rows_per_group) = if use_g16_moe(ctx)
         && ff.is_multiple_of(256)
         && m <= 4
-        && !old_moe()
         && matches!(down.ty, GgmlType::Iq2Xxs | GgmlType::Iq2Xs | GgmlType::Iq2S)
     {
         let n = match down.ty {
@@ -832,6 +837,7 @@ fn dispatch_moe_group(
     slot_of: Option<&Tensor>,
     pairs: usize,
     experts: usize,
+    n_slots: usize,
     cap: usize,
     max_wg: usize,
 ) -> Result<()> {
@@ -853,7 +859,12 @@ fn dispatch_moe_group(
                 sc.tile_count.binding(),
                 table.binding(),
             ],
-            &[&u32_bytes(pairs), &u32_bytes(experts), &u32_bytes(cap)],
+            &[
+                &u32_bytes(pairs),
+                &u32_bytes(experts),
+                &u32_bytes(cap),
+                &u32_bytes(n_slots),
+            ],
             Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (group_wg, 1, 1) },
         )
     } else {
@@ -869,6 +880,50 @@ fn dispatch_moe_group(
             &[&u32_bytes(pairs), &u32_bytes(experts), &u32_bytes(cap)],
             Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (group_wg, 1, 1) },
         )
+    }
+}
+
+/// Validates shared grouped MoE weight dimensions and returns the number of
+/// expert slots present in the stacks (`gate`, `up`, `down`).
+fn validate_grouped_weights(
+    gate: &QWeight,
+    up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    experts: usize,
+    slot_of: Option<&Tensor>,
+) -> Result<usize> {
+    ensure!(
+        gate.ty == up.ty && gate.cols == up.cols && gate.row_bytes == up.row_bytes,
+        "grouped Qwen gate ({:?}, {} cols, {} B/row) and up ({:?}, {} cols, {} B/row) differ",
+        gate.ty,
+        gate.cols,
+        gate.row_bytes,
+        up.ty,
+        up.cols,
+        up.row_bytes,
+    );
+    if slot_of.is_some() {
+        ensure!(
+            gate.rows >= ff
+                && up.rows == gate.rows
+                && gate.rows.is_multiple_of(ff)
+                && down.rows.is_multiple_of(hidden)
+                && gate.rows / ff == down.rows / hidden,
+            "grouped MoE slab rows inconsistent ({} / {ff}, {} / {hidden})",
+            gate.rows,
+            down.rows
+        );
+        Ok(gate.rows / ff)
+    } else {
+        ensure!(
+            gate.rows >= experts * ff
+                && up.rows >= experts * ff
+                && down.rows >= experts * hidden,
+            "grouped MoE weight rows too small for {experts} experts"
+        );
+        Ok(experts)
     }
 }
 
@@ -911,17 +966,21 @@ pub fn moe_grouped(
     );
     let pairs = m * used;
     ensure!(pairs <= sc.capacity, "grouped MoE scratch for {} pairs", sc.capacity);
-    ensure!(experts <= 512, "grouping of {experts} experts");
+    ensure!(experts > 0 && experts <= 512, "grouping of {experts} experts");
     ensure!(
         gate.cols.is_multiple_of(64)
             && down.cols.is_multiple_of(64)
             && ff.is_multiple_of(32)
             && hidden.is_multiple_of(64)
+            && ff > 0
+            && hidden > 0
             && ff <= down.cols,
         "grouped expert GEMMs of {ff} x {} and {hidden} x {}",
         gate.cols,
         down.cols
     );
+    let n_slots =
+        validate_grouped_weights(gate, up, down, ff, hidden, experts, slot_of)?;
     ensure!(
         x.dtype() == DType::BF16 && x.numel() >= m * gate.cols,
         "grouped MoE input"
@@ -933,6 +992,12 @@ pub fn moe_grouped(
         sc.down_cols
     );
     ensure!(
+        sc.down.numel() >= pairs * hidden,
+        "grouped MoE down scratch of {} < {} pairs x {hidden}",
+        sc.down.numel(),
+        pairs
+    );
+    ensure!(
         out.dtype() == DType::BF16 && out.numel() >= m * hidden,
         "grouped MoE output"
     );
@@ -940,7 +1005,9 @@ pub fn moe_grouped(
     // (GLM's rule; the sums are the same either way).
     let r128 = pairs >= 48 * experts;
     let tile_rows = if r128 { 128 } else { 64 };
-    dispatch_moe_group(ctx, pass, sel, sc, slot_of, pairs, experts, tile_rows, 1024)?;
+    dispatch_moe_group(
+        ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, tile_rows, 1024,
+    )?;
     pass.memory_barrier()?;
     let max_tiles = pairs.div_ceil(tile_rows) + experts;
     let gu_name = grouped_gate_up_name(gate.ty, r128)
@@ -1111,25 +1178,8 @@ pub fn moe_grouped_sgemm(
         gate.cols,
         down.cols
     );
-    if slot_of.is_some() {
-        ensure!(
-            gate.rows >= ff
-                && up.rows == gate.rows
-                && gate.rows.is_multiple_of(ff)
-                && down.rows.is_multiple_of(hidden)
-                && gate.rows / ff == down.rows / hidden,
-            "grouped MoE slab rows inconsistent ({} / {ff}, {} / {hidden})",
-            gate.rows,
-            down.rows
-        );
-    } else {
-        ensure!(
-            gate.rows >= experts * ff
-                && up.rows >= experts * ff
-                && down.rows >= experts * hidden,
-            "grouped MoE weight rows too small for {experts} experts"
-        );
-    }
+    let n_slots =
+        validate_grouped_weights(gate, up, down, ff, hidden, experts, slot_of)?;
     ensure!(
         x.dtype() == DType::BF16 && x.numel() >= m * gate.cols,
         "grouped MoE input"
@@ -1161,7 +1211,9 @@ pub fn moe_grouped_sgemm(
         "grouped MoE output"
     );
     const TILE_ROWS: usize = 64;
-    dispatch_moe_group(ctx, pass, sel, sc, slot_of, pairs, experts, TILE_ROWS, 1024)?;
+    dispatch_moe_group(
+        ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, TILE_ROWS, 1024,
+    )?;
     pass.memory_barrier()?;
     let max_tiles = pairs.div_ceil(TILE_ROWS) + experts;
     let gu_name = sgemm_moe_gate_up_name(gate.ty).ok_or_else(|| {
@@ -1319,25 +1371,8 @@ pub fn moe_verify_grouped(
         gate.cols,
         down.cols
     );
-    if slot_of.is_some() {
-        ensure!(
-            gate.rows >= ff
-                && up.rows == gate.rows
-                && gate.rows.is_multiple_of(ff)
-                && down.rows.is_multiple_of(hidden)
-                && gate.rows / ff == down.rows / hidden,
-            "verify grouped MoE slab rows inconsistent ({} / {ff}, {} / {hidden})",
-            gate.rows,
-            down.rows
-        );
-    } else {
-        ensure!(
-            gate.rows >= experts * ff
-                && up.rows >= experts * ff
-                && down.rows >= experts * hidden,
-            "verify grouped weight rows too small for {experts} experts"
-        );
-    }
+    let n_slots =
+        validate_grouped_weights(gate, up, down, ff, hidden, experts, slot_of)?;
     ensure!(x.dtype() == DType::BF16 && x.numel() >= m * gate.cols, "verify MoE input");
     ensure!(sel.dtype() == DType::U32 && sel.numel() >= pairs, "verify MoE selection");
     ensure!(
@@ -1366,7 +1401,7 @@ pub fn moe_verify_grouped(
         sc.tiles.numel(),
         3 * max_tiles
     );
-    dispatch_moe_group(ctx, pass, sel, sc, slot_of, pairs, experts, CAP, 256)?;
+    dispatch_moe_group(ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, CAP, 256)?;
     pass.memory_barrier()?;
     let gu_name = verify_grouped_gate_up_name(gate.ty).ok_or_else(|| {
         anyhow::anyhow!("no verify grouped gate/up over {:?}", gate.ty)

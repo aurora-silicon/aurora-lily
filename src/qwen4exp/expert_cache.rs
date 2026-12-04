@@ -264,6 +264,14 @@ impl ExpertCacheLink {
         seq
     }
 
+    /// Returns a callback that cancels `seq` if its pass is abandoned before
+    /// submission, preventing the worker from dereferencing scratch pointers
+    /// belonging to an uncommitted pass.
+    pub fn canceller(&self, seq: u64) -> impl FnOnce() + Send + 'static {
+        let service = self.service.clone();
+        move || service.cancel(seq, seq)
+    }
+
     /// The sequence number of the last request enqueued (0 before any).
     pub fn last_seq(&self) -> u64 {
         self.next_seq.get()
@@ -734,6 +742,12 @@ impl ExpertCache {
         );
         let experts = self.experts;
         let total_layers = self.slot_of.len();
+        ensure!(
+            ranking.layers == total_layers && ranking.experts == experts,
+            "usage ranking ({} layers, {} experts) does not match the GGUF cache ({total_layers} layers, {experts} experts)",
+            ranking.layers,
+            ranking.experts
+        );
         let tables: Vec<usize> =
             self.slot_of.iter().map(|t| t.contents_ptr() as usize).collect();
 
@@ -1125,7 +1139,13 @@ impl Drop for ExpertCache {
                 self.link.service.released.load(Ordering::Relaxed)
             );
         }
-        self.link.service.stop.store(true, Ordering::Release);
+        // Hold the request queue lock while setting `stop` so the worker cannot
+        // observe `stop == false` and enter `wake.wait()` after `notify_all()`.
+        {
+            let _queue =
+                self.link.service.requests.lock().unwrap_or_else(|e| e.into_inner());
+            self.link.service.stop.store(true, Ordering::Release);
+        }
         self.link.service.wake.notify_all();
         if let Some(worker) = self.worker.take()
             && let Ok(ranking) = worker.join()

@@ -1181,8 +1181,9 @@ void main() {
 // `qg_moe_group_slots` (for an expert cache whose slab has more than 512
 // slots or fewer than E slots):
 //   Buffers: 0..3 as above, 4 slot_of u32 [E].
-//   Params: 5 pairs, 6 experts (<= 512), 7 cap.
-//   Histograms by expert id `0..E-1` and writes `slot_of[e]` into tile[0].
+//   Params: 5 pairs, 6 experts (<= 512), 7 cap, 8 n_slots.
+//   Histograms by expert id `0..E-1` and writes `slot_of[e]` into tile[0],
+//   or `0xffffffffu` if `slot_of[e] >= n_slots` (e.g. unmapped `NONE`).
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_qg_moe_group) || defined(KERNEL_qg_moe_group_slots)
 shared uint counts[512];
@@ -1193,6 +1194,7 @@ void main() {
     const uint n = arg_u32(5);
     const uint E = arg_u32(6);
     const uint cap = arg_u32(7);
+    const uint n_slots = arg_u32(8);
 #else
     const uint n = arg_u32(4);
     const uint E = arg_u32(5);
@@ -1210,7 +1212,8 @@ void main() {
             const uint c = counts[e];
             offsets[e] = at;
 #ifdef KERNEL_qg_moe_group_slots
-            const uint id = c > 0u ? U32(arg(4)).v[e] : 0u;
+            const uint raw_id = c > 0u ? U32(arg(4)).v[e] : 0u;
+            const uint id = raw_id < n_slots ? raw_id : 0xffffffffu;
 #else
             const uint id = e;
 #endif

@@ -1641,7 +1641,7 @@ fn alloc_gguf_cache_dynamic(
     const GRANULARITY: u64 = 128 << 20;
     while hi.saturating_sub(lo) > GRANULARITY {
         let mid = lo + (hi - lo) / 2;
-        let cand = store.split_slots_for_budget(mid);
+        let cand = store.split_slots_for_budget(mid)?;
         match try_alloc(&cand) {
             Ok(c) => {
                 drop(c);
@@ -1685,7 +1685,17 @@ fn plan_gguf_expert_buckets(
         return Ok(None);
     }
     let slab_budget = limit.saturating_sub(fixed);
-    let buckets = store.split_slots_for_budget(slab_budget);
+    let min_slab = store.min_slab_bytes();
+    ensure!(
+        slab_budget >= min_slab,
+        "memory limit {:.2} GiB cannot hold {:.2} GiB resident weights + {:.2} GiB \
+         scratch/session + {:.2} GiB minimum GGUF expert slab",
+        limit as f64 / (1u64 << 30) as f64,
+        resident_bytes as f64 / (1u64 << 30) as f64,
+        scratch_reserve.saturating_add(session_reserve) as f64 / (1u64 << 30) as f64,
+        min_slab as f64 / (1u64 << 30) as f64,
+    );
+    let buckets = store.split_slots_for_budget(slab_budget)?;
     let chosen: usize = buckets.iter().sum();
     if chosen >= total_slices {
         return Ok(None);
@@ -1827,15 +1837,50 @@ pub fn load(
             let usage_out = std::env::var_os("LILY_EXPERT_USAGE_OUT")
                 .map(PathBuf::from)
                 .or(expert_usage_out);
-            let usage = expert_usage
-                .or_else(|| usage_out.clone().filter(|p| p.exists()))
-                .or_else(|| {
-                    let next_to_it = path.parent()?.join("expert-usage.json");
-                    next_to_it.exists().then_some(next_to_it)
-                });
-            let ranking = match &usage {
-                Some(p) => UsageRanking::load(p)
-                    .with_context(|| format!("expert usage {}", p.display()))?,
+            let (usage_path, usage_explicit) = match expert_usage {
+                Some(p) => (Some(p), true),
+                None => (
+                    usage_out.clone().filter(|p| p.exists()).or_else(|| {
+                        let next_to_it = path.parent()?.join("expert-usage.json");
+                        next_to_it.exists().then_some(next_to_it)
+                    }),
+                    false,
+                ),
+            };
+            let ranking = match &usage_path {
+                Some(p) => {
+                    let loaded = UsageRanking::load(p)
+                        .with_context(|| format!("expert usage {}", p.display()))?;
+                    if loaded.layers == config.num_hidden_layers
+                        && loaded.experts == config.num_experts
+                    {
+                        loaded
+                    } else if usage_explicit {
+                        anyhow::bail!(
+                            "expert usage {} ({} layers, {} experts) does not match \
+                             model ({} layers, {} experts)",
+                            p.display(),
+                            loaded.layers,
+                            loaded.experts,
+                            config.num_hidden_layers,
+                            config.num_experts
+                        );
+                    } else {
+                        eprintln!(
+                            "expert cache (GGUF): ignoring {} ({} layers, {} experts; \
+                             model has {} layers, {} experts)",
+                            p.display(),
+                            loaded.layers,
+                            loaded.experts,
+                            config.num_hidden_layers,
+                            config.num_experts
+                        );
+                        UsageRanking::uniform(
+                            config.num_hidden_layers,
+                            config.num_experts,
+                        )
+                    }
+                }
                 None => {
                     UsageRanking::uniform(config.num_hidden_layers, config.num_experts)
                 }

@@ -96,22 +96,24 @@ uvec2 qg16_pack_bf16x4(vec4 f) {
     return uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
 }
 
-// Convert F32 to FP16, emitting FP16 qNaN (0x7e00) if conversion overflows
-// (> 65504, including +/-Inf) or flushes a non-zero value to zero, so the
-// tile's FP32 fallback always fires instead of silently clamping or zeroing.
-float16_t qg16_f32_to_f16_or_nan(float v) {
-    const bool bad = abs(v) > 65504.0 || (v != 0.0 && abs(v) < 5.9604645e-8);
-    return bad ? uint16BitsToFloat16(uint16_t(0x7e00u)) : float16_t(v);
+// Integer-bit FP16 range checks (no reliance on SignedZeroInfNanPreserve):
+// returns true if `v` exceeds max finite FP16 (65504.0, including Inf/NaN) or
+// is a nonzero value below the smallest FP16 subnormal (2^-24).
+bool qg16_f32_oob(float v) {
+    const uint ab = floatBitsToUint(v) & 0x7fffffffu;
+    return ab > 0x477fe000u || (ab != 0u && ab < 0x33800000u);
 }
-f16vec4 qg16_vec4_to_f16_or_nan(vec4 v) {
-    const vec4 av = abs(v);
-    const bvec4 bad = bvec4(
-        av.x > 65504.0 || (v.x != 0.0 && av.x < 5.9604645e-8),
-        av.y > 65504.0 || (v.y != 0.0 && av.y < 5.9604645e-8),
-        av.z > 65504.0 || (v.z != 0.0 && av.z < 5.9604645e-8),
-        av.w > 65504.0 || (v.w != 0.0 && av.w < 5.9604645e-8)
-    );
-    return mix(f16vec4(v), f16vec4(uint16BitsToFloat16(uint16_t(0x7e00u))), bad);
+bool qg16_vec4_oob(vec4 v) {
+    return qg16_f32_oob(v.x) || qg16_f32_oob(v.y) || qg16_f32_oob(v.z) || qg16_f32_oob(v.w);
+}
+bool qg16_f16_acc_ovf(float16_t v) {
+    return (float16BitsToUint16(v) & uint16_t(0x7fffu)) >= uint16_t(0x7bffu);
+}
+bool qg16_f16vec4_acc_ovf(f16vec4 v) {
+    return any(greaterThanEqual(
+        float16BitsToUint16(v) & u16vec4(uint16_t(0x7fffu)),
+        u16vec4(uint16_t(0x7bffu))
+    ));
 }
 
 // ===========================================================================
@@ -1227,6 +1229,15 @@ void main() {
     const uint r_sg = (gl_WorkGroupID.x * 8u + gl_SubgroupID) * 4u;
     if (r_sg >= F) return;
     const uint r = r_sg + grp;
+    if (e == 0xffffffffu) {
+        if (ib == 0u && r < F) {
+            for (uint t = 0u; t < cnt; t++) {
+                const uint s = U32(arg(3)).v[first + t];
+                U16(arg(2) + 2u * (uint64_t(s) * ldy + r)).v[0] = uint16_t(0u);
+            }
+        }
+        return;
+    }
     const uint64_t off = (uint64_t(e) * F + min(r, F - 1u)) * row_bytes;
     const uint64_t gate_row = arg(1) + off, up_row = arg(6) + off;
     const uint nb = K >> 8u;
@@ -1306,6 +1317,17 @@ void main() {
     if (r_sg >= H) return;
     const uint r0 = r_sg + 2u * grp;
     const uint r1 = r0 + 1u;
+    if (e == 0xffffffffu) {
+        if (ib == 0u) {
+            for (uint t = 0u; t < cnt; t++) {
+                const uint s = U32(arg(3)).v[first + t];
+                const uint64_t y_row = arg(2) + 2u * uint64_t(s) * H;
+                if (r0 < H) U16(y_row + 2u * r0).v[0] = uint16_t(0u);
+                if (r1 < H) U16(y_row + 2u * r1).v[0] = uint16_t(0u);
+            }
+        }
+        return;
+    }
     const uint64_t row0 = arg(1) + (uint64_t(e) * H + min(r0, H - 1u)) * row_bytes;
     const uint64_t row1 = arg(1) + (uint64_t(e) * H + min(r1, H - 1u)) * row_bytes;
     const uint nb = F >> 8u;
@@ -1850,6 +1872,7 @@ void qg_sg_decode8(uint64_t row, uint k, out float w[8]) {
 
 shared u16vec4 qg_sg_w[32 * 33];
 shared f16vec4 qg_sg_x[32 * 17];
+shared uint qg_sg_oob[2];
 
 void main() {
     const uint M = arg_u32(3);
@@ -1869,6 +1892,11 @@ void main() {
 
     const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
     const uint tid = sg * 32u + lane;
+    if (tid == 0u) {
+        qg_sg_oob[0] = 0u;
+        qg_sg_oob[1] = 0u;
+    }
+    barrier();
     const uint dr = tid >> 1u;
     const uint dk = 16u * (tid & 1u);
     const uint64_t w_row = W + uint64_t(min(dr, N - 1u - n0)) * row_bytes;
@@ -1882,22 +1910,35 @@ void main() {
     [[unroll]] for (uint i = 0u; i < 8u; i++) acc[i] = vec4(0.0);
 
     for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        const uint oob_slot = (k0 >> 5u) & 1u;
+        bool tile_oob = false;
         [[unroll]] for (uint h = 0u; h < 2u; h++) {
             float w[8];
             qg_sg_decode8(w_row, k0 + dk + 8u * h, w);
             [[unroll]] for (uint k = 0u; k < 8u; k++) {
+                tile_oob = tile_oob || qg16_f32_oob(w[k]);
                 qg_sg_w[(dk + 8u * h + k) * 33u + (dr >> 2u)][dr & 3u] =
-                    float16BitsToUint16(qg16_f32_to_f16_or_nan(w[k]));
+                    float16BitsToUint16(float16_t(w[k]));
             }
         }
         const uvec4 raw_x = U32x4(x_load + 2u * uint64_t(k0)).v[0];
-        const f16vec4 xv0 = qg16_vec4_to_f16_or_nan(qg16_bf16_vec4(raw_x.xy));
-        const f16vec4 xv1 = qg16_vec4_to_f16_or_nan(qg16_bf16_vec4(raw_x.zw));
+        const vec4 xf0 = qg16_bf16_vec4(raw_x.xy);
+        const vec4 xf1 = qg16_bf16_vec4(raw_x.zw);
+        tile_oob = tile_oob || qg16_vec4_oob(xf0) || qg16_vec4_oob(xf1);
+        const f16vec4 xv0 = f16vec4(xf0);
+        const f16vec4 xv1 = f16vec4(xf1);
         [[unroll]] for (uint k = 0u; k < 4u; k++) {
             qg_sg_x[(xk + k) * 17u + (xm >> 2u)][xm & 3u] = xv0[k];
             qg_sg_x[(xk + 4u + k) * 17u + (xm >> 2u)][xm & 3u] = xv1[k];
         }
+        if (tile_oob) {
+            atomicOr(qg_sg_oob[oob_slot], 1u);
+        }
         barrier();
+        const bool any_oob = qg_sg_oob[oob_slot] != 0u;
+        if (tid == 0u) {
+            qg_sg_oob[oob_slot ^ 1u] = 0u;
+        }
         if (m_lo < rows) {
             f16vec4 a16[8];
             [[unroll]] for (uint i = 0u; i < 8u; i++) a16[i] = f16vec4(0.0);
@@ -1914,9 +1955,9 @@ void main() {
                 a16[6] = fma(f16vec4(xb.z), w, a16[6]);
                 a16[7] = fma(f16vec4(xb.w), w, a16[7]);
             }
-            bool ovf = false;
+            bool ovf = any_oob;
             [[unroll]] for (uint i = 0u; i < 8u; i++) {
-                ovf = ovf || any(isinf(a16[i])) || any(isnan(a16[i]));
+                ovf = ovf || qg16_f16vec4_acc_ovf(a16[i]);
             }
             if (ovf) {
                 const uint col_base = 4u * lane;
@@ -2009,17 +2050,23 @@ void main() {
     if (m0_sg < rows) {
         for (uint k0 = 32u * k_slice; k0 < K; k0 += 128u) {
             f16vec4 w16[8];
+            bool w_oob = false;
             [[unroll]] for (uint g = 0u; g < 4u; g++) {
                 float wf[8];
                 qg_sg_decode8(w_row, k0 + 8u * g, wf);
-                w16[2u * g] = qg16_vec4_to_f16_or_nan(vec4(wf[0], wf[1], wf[2], wf[3]));
-                w16[2u * g + 1u] = qg16_vec4_to_f16_or_nan(vec4(wf[4], wf[5], wf[6], wf[7]));
+                const vec4 v0 = vec4(wf[0], wf[1], wf[2], wf[3]);
+                const vec4 v1 = vec4(wf[4], wf[5], wf[6], wf[7]);
+                w_oob = w_oob || qg16_vec4_oob(v0) || qg16_vec4_oob(v1);
+                w16[2u * g] = f16vec4(v0);
+                w16[2u * g + 1u] = f16vec4(v1);
             }
             float16_t a16[8];
             [[unroll]] for (uint i = 0u; i < 8u; i++) a16[i] = float16_t(0.0);
+            bool x_oob = false;
             [[unroll]] for (uint h = 0u; h < 2u; h++) {
                 const vec4 xf = qg16_bf16_vec4(U32x2(x_row + 2u * (k0 + 16u * h + 4u * q)).v[0]);
-                const f16vec4 xr = qg16_vec4_to_f16_or_nan(xf);
+                x_oob = x_oob || qg16_vec4_oob(xf);
+                const f16vec4 xr = f16vec4(xf);
                 [[unroll]] for (uint k = 0u; k < 16u; k++) {
                     const float16_t wk = w16[4u * h + (k >> 2u)][k & 3u];
                     const uint src_base = 8u * (k >> 2u);
@@ -2029,9 +2076,9 @@ void main() {
                     }
                 }
             }
-            bool ovf = false;
+            bool ovf = w_oob || subgroupAny(x_oob);
             [[unroll]] for (uint i = 0u; i < 8u; i++) {
-                ovf = ovf || isinf(a16[i]) || isnan(a16[i]);
+                ovf = ovf || qg16_f16_acc_ovf(a16[i]);
             }
             if (subgroupAny(ovf)) {
                 float wf[32];

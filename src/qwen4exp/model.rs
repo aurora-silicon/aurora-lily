@@ -1719,15 +1719,13 @@ pub(crate) fn auto_gguf_memory_limit(
     let avail_cap = (!simulated_memory)
         .then_some(available_memory)
         .flatten()
-        .filter(|&a| a > GPU_HEADROOM)
-        .map(|a| a - GPU_HEADROOM);
-    let gpu_cap = (!simulated_memory && working_set > GPU_HEADROOM)
-        .then(|| working_set - GPU_HEADROOM);
+        .map(|a| a.saturating_sub(GPU_HEADROOM));
+    let gpu_cap = (!simulated_memory && working_set > 0)
+        .then(|| working_set.saturating_sub(GPU_HEADROOM));
     let aurora_cap = (!simulated_memory)
         .then_some(aurora_gpu_budget)
         .flatten()
-        .filter(|&c| c > AURORA_HEADROOM)
-        .map(|c| c - AURORA_HEADROOM);
+        .map(|c| c.saturating_sub(AURORA_HEADROOM));
     let budget =
         [host_cap, avail_cap, gpu_cap, aurora_cap].into_iter().flatten().min()?;
     (file_bytes.saturating_add(UNCONSTRAINED_OVERHEAD) > budget).then_some(budget)
@@ -1896,7 +1894,7 @@ impl Qwen4ExpModel {
             ngram_ahead: true,
             draft_narrow: super::spec::narrow_head_env(),
             draft_gate: super::spec::draft_gate_env(),
-            g16_row_invariant: crate::kernels::qwen_gguf::use_g16_kernels(ctx),
+            g16_row_invariant: crate::kernels::qwen_gguf::use_g16_moe(ctx),
             kv_format: kv_format_from_env()?.unwrap_or_default(),
             checkpoint_id,
             context_cap,

@@ -2404,6 +2404,117 @@ fn fp16_gemm_and_moe_fall_back_to_f32_on_out_of_range_inputs_and_weights() {
         });
         assert!(err.is_some(), "undersized sc.down should be rejected");
     }
+
+    // 3. IQ1_S with tiny FP16 subnormal scale `d = 2^-24` (0x0001):
+    //    decoded weights where grid == 0 equal `+0.125 * d = +2^-27`, which
+    //    flush to zero in FP16 even though their product with an in-range
+    //    FP16/BF16 activation `32768.0` (`2^15`) is `2^-12` (representable).
+    //    Explicit scale-range check must trigger FP32 fallback.
+    let (k_iq, ff_iq, h_iq, e_iq, u_iq) = (256usize, 32usize, 32usize, 1usize, 1usize);
+    let mut iq1s_raw = vec![0u8; e_iq * ff_iq * 50];
+    for row in 0..(e_iq * ff_iq) {
+        iq1s_raw[row * 50] = 0x01;
+        iq1s_raw[row * 50 + 1] = 0x00;
+        for j in 0..32 {
+            iq1s_raw[row * 50 + 2 + j] = j as u8;
+        }
+    }
+    let wg_iq =
+        QWeight::from_bytes(&ctx, &iq1s_raw, GgmlType::Iq1S, k_iq, e_iq * ff_iq)
+            .unwrap();
+    // Dequant row 0 to BF16 (exact exponent range for 2^-27) and activate only
+    // columns whose weight is strictly in (0, 2^-24) so FP16 would flush every
+    // active weight to zero while every activation stays in FP16 range (32768).
+    let mut w0_f32 = vec![0.0f32; k_iq];
+    dequantize(GgmlType::Iq1S, &iq1s_raw[..50], &mut w0_f32).unwrap();
+    let mut x_row = vec![0.0f32; k_iq];
+    let mut active = 0usize;
+    for i in 0..k_iq {
+        if w0_f32[i] > 0.0 && w0_f32[i] < (2.0f32).powi(-24) {
+            x_row[i] = 32_768.0;
+            active += 1;
+        }
+    }
+    assert!(active > 0, "IQ1_S block with d=2^-24 must contain +2^-27 entries");
+    let mut wd_iq_vals = vec![0.0f32; e_iq * h_iq * ff_iq];
+    for r in 0..h_iq {
+        wd_iq_vals[r * ff_iq] = 1024.0;
+    }
+    let wd_iq = QWeight::from_bytes(
+        &ctx,
+        &to_bf16_bytes(&wd_iq_vals),
+        GgmlType::Bf16,
+        ff_iq,
+        e_iq * h_iq,
+    )
+    .unwrap();
+    let m_iq = 4usize;
+    let mut x_iq_vals = Vec::with_capacity(m_iq * k_iq);
+    for _ in 0..m_iq {
+        x_iq_vals.extend_from_slice(&x_row);
+    }
+    let tx_iq = Tensor::from_f32_as_bf16(&ctx, &x_iq_vals, &[m_iq * k_iq]).unwrap();
+    let tsh_iq = Tensor::zeros(&ctx, &[m_iq * h_iq], DType::BF16).unwrap();
+    let tsel_iq = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&vec![0u32; m_iq * u_iq]),
+        &[m_iq * u_iq],
+        DType::U32,
+    )
+    .unwrap();
+    let tsc_iq =
+        Tensor::from_f32(&ctx, &vec![1.0f32; m_iq * u_iq], &[m_iq * u_iq]).unwrap();
+    let tsg_iq = Tensor::from_f32(&ctx, &vec![0.0f32; m_iq], &[m_iq]).unwrap();
+    let sc_iq = MoeGroupScratch::new(&ctx, m_iq * u_iq, e_iq, ff_iq, h_iq).unwrap();
+    let out_grp = Tensor::zeros(&ctx, &[m_iq * h_iq], DType::BF16).unwrap();
+    let act_ref = Tensor::zeros(&ctx, &[m_iq * u_iq * ff_iq], DType::BF16).unwrap();
+    let out_ref = Tensor::zeros(&ctx, &[m_iq * h_iq], DType::BF16).unwrap();
+    run(&ctx, |p| {
+        moe_grouped_sgemm(
+            &ctx,
+            p,
+            &wg_iq,
+            &wg_iq,
+            &wd_iq,
+            ff_iq,
+            h_iq,
+            &tx_iq,
+            &tsel_iq,
+            &tsc_iq,
+            SharedAdd { out: &tsh_iq, gate: &tsg_iq },
+            &out_grp,
+            &sc_iq,
+            None,
+            m_iq,
+            u_iq,
+            e_iq,
+        )
+        .unwrap();
+        moe_gate_up(
+            &ctx, p, &wg_iq, &wg_iq, ff_iq, &tx_iq, &tsel_iq, &act_ref, m_iq, u_iq,
+        )
+        .unwrap();
+        p.memory_barrier().unwrap();
+        moe_down(
+            &ctx,
+            p,
+            &wd_iq,
+            ff_iq,
+            h_iq,
+            &act_ref,
+            &tsel_iq,
+            &tsc_iq,
+            Some(SharedAdd { out: &tsh_iq, gate: &tsg_iq }),
+            &out_ref,
+            m_iq,
+            u_iq,
+        )
+        .unwrap();
+    });
+    let got_iq = out_grp.to_f32().unwrap();
+    let want_iq = out_ref.to_f32().unwrap();
+    assert!(want_iq[0].abs() > 1e-3, "expected nonzero IQ1_S tiny-scale reference");
+    assert_close(&got_iq, &want_iq, 1e-2, 1e-2);
 }
 
 #[test]
@@ -2653,6 +2764,83 @@ fn gguf_grouped_slot_indirection_matches_resident() {
             out_res.raw_bytes(),
             "slot-indirected grouped MoE m={m} differs from resident"
         );
+    }
+
+    // Unmapped (`u32::MAX`) and out-of-range (`>= n_slots`) slot_of entries
+    // must produce exact zero expert contribution (shared-only output) without
+    // reading out of bounds on both verify-grouped and sgemm-grouped paths.
+    let bad_slot_of: Vec<u32> = (0..experts)
+        .map(|e| if e % 2 == 0 { u32::MAX } else { slab_slots as u32 + 5 })
+        .collect();
+    let t_bad_slot = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&bad_slot_of),
+        &[experts],
+        DType::U32,
+    )
+    .unwrap();
+    for m in [3usize, 12] {
+        let pairs = m * used;
+        let (_, tx) = bf16_input(&ctx, &mut rng, m * k);
+        let (_, tsh) = bf16_input(&ctx, &mut rng, m * h);
+        let sel: Vec<u32> = (0..pairs).map(|i| (i % experts) as u32).collect();
+        let scores: Vec<f32> = (0..pairs).map(|_| 1.0).collect();
+        let sg = vec![0.0f32; m]; // sigmoid(0) = 0.5
+        let tsel =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[pairs], DType::U32)
+                .unwrap();
+        let tsc = Tensor::from_f32(&ctx, &scores, &[pairs]).unwrap();
+        let tsg = Tensor::from_f32(&ctx, &sg, &[m]).unwrap();
+        let sc = MoeGroupScratch::new(&ctx, pairs, experts, ff, h).unwrap();
+        let out_bad = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            if m <= 4 {
+                moe_verify_grouped(
+                    &ctx,
+                    p,
+                    &sg_w,
+                    &su_w,
+                    &sd_w,
+                    ff,
+                    h,
+                    &tx,
+                    &tsel,
+                    &tsc,
+                    SharedAdd { out: &tsh, gate: &tsg },
+                    &out_bad,
+                    &sc,
+                    Some(&t_bad_slot),
+                    m,
+                    used,
+                    experts,
+                )
+                .unwrap();
+            } else {
+                moe_grouped_sgemm(
+                    &ctx,
+                    p,
+                    &sg_w,
+                    &su_w,
+                    &sd_w,
+                    ff,
+                    h,
+                    &tx,
+                    &tsel,
+                    &tsc,
+                    SharedAdd { out: &tsh, gate: &tsg },
+                    &out_bad,
+                    &sc,
+                    Some(&t_bad_slot),
+                    m,
+                    used,
+                    experts,
+                )
+                .unwrap();
+            }
+        });
+        let sh_vals = tsh.to_f32().unwrap();
+        let expect: Vec<f32> = sh_vals.iter().map(|&v| round_bf16(0.5 * v)).collect();
+        assert_close(&out_bad.to_f32().unwrap(), &expect, 1e-4, 1e-4);
     }
 }
 

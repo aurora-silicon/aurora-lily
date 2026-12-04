@@ -1219,11 +1219,30 @@ impl GgufExpertStore {
         Ok(slots)
     }
 
+    /// Minimum bytes required to hold one full layer of experts in every quant
+    /// bucket (the smallest valid slab).
+    pub fn min_slab_bytes(&self) -> u64 {
+        let e = self.experts;
+        self.buckets
+            .iter()
+            .map(|b| e.min(b.layers.len() * e) as u64 * b.slice_bytes() as u64)
+            .sum()
+    }
+
     /// Computes per-bucket slot counts that fit inside `budget_bytes` while
     /// keeping every bucket at least `self.experts` slots (one full layer)
-    /// and proportional to its layer count.
-    pub fn split_slots_for_budget(&self, budget_bytes: u64) -> Vec<usize> {
+    /// and proportional to its layer count. Fails if `budget_bytes` cannot
+    /// hold the per-bucket minimum slab.
+    pub fn split_slots_for_budget(&self, budget_bytes: u64) -> Result<Vec<usize>> {
         let e = self.experts;
+        let min_bytes = self.min_slab_bytes();
+        ensure!(
+            budget_bytes >= min_bytes,
+            "GGUF expert slab budget {:.2} GiB is below the minimum {:.2} GiB needed \
+             for one layer per quant bucket",
+            budget_bytes as f64 / (1u64 << 30) as f64,
+            min_bytes as f64 / (1u64 << 30) as f64,
+        );
         let total_slices = (self.layers() * e) as u64;
         let total_bytes = self.total_expert_bytes();
         let avg_slice = (total_bytes / total_slices.max(1)).max(1);
@@ -1232,9 +1251,7 @@ impl GgufExpertStore {
         let approx_total = ((budget_bytes / avg_slice) as usize)
             .max(min_total)
             .min(total_slices as usize);
-        let mut slots = self.split_slots_for_total(approx_total).unwrap_or_else(|_| {
-            self.buckets.iter().map(|b| e.min(b.layers.len() * e)).collect()
-        });
+        let mut slots = self.split_slots_for_total(approx_total)?;
         let slab_bytes = |s: &[usize]| -> u64 {
             s.iter()
                 .zip(&self.buckets)
@@ -1263,7 +1280,13 @@ impl GgufExpertStore {
                 break;
             }
         }
-        slots
+        ensure!(
+            slab_bytes(&slots) <= budget_bytes,
+            "GGUF expert slab {:.2} GiB exceeds budget {:.2} GiB",
+            slab_bytes(&slots) as f64 / (1u64 << 30) as f64,
+            budget_bytes as f64 / (1u64 << 30) as f64,
+        );
+        Ok(slots)
     }
 }
 

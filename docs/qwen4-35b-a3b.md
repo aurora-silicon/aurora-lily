@@ -78,8 +78,8 @@ token embeddings and fitting the context and prefill chunk to what remains.
 When the full checkpoint's trunk experts do not fit inside that budget (for
 example `UD-IQ1_M` on a 16 GB laptop running a desktop session or at stock
 `gpu_mem_limit_pct=0`, or `UD-IQ4_NL` on 16 GB), **multi-bucket GGUF SSD expert
-streaming** engages automatically: resident non-expert weights and the MTP draft
-head (`blk.40.*`) stay pinned in GPU memory, trunk experts are grouped by quant
+streaming** engages automatically: non-expert weights and the MTP draft head
+(`blk.40.*`) stay mapped and excluded from expert eviction, trunk experts are grouped by quant
 type into contiguous GPU slabs (3 buckets for `UD-IQ1_M`), and cold experts are
 read on demand via parallel positioned I/O (`pread`). If the kernel enforces a
 tighter runtime allocation cap than reported, the loader binary-searches the

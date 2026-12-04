@@ -276,6 +276,7 @@ void main() {
     const uint ldx = arg_u32(GM_P + 4u);
     const uint ldy = arg_u32(GM_P + 5u);
     const uint expert = U32(arg(4)).v[3u * gl_WorkGroupID.y];
+    const uint safe_expert = expert == 0xffffffffu ? 0u : expert;
     const uint first = U32(arg(4)).v[3u * gl_WorkGroupID.y + 1u];
     const uint rows = U32(arg(4)).v[3u * gl_WorkGroupID.y + 2u];
     const uint sg = gl_SubgroupID;
@@ -291,10 +292,10 @@ void main() {
     const uint quad = tid & 15u, k8 = tid >> 4u;
     uint64_t wr[4];
 #ifdef GM_GATE_UP
-    const uint64_t W = (quad < 8u ? arg(1) : arg(6)) + (uint64_t(expert) * N + n0) * row_bytes;
+    const uint64_t W = (quad < 8u ? arg(1) : arg(6)) + (uint64_t(safe_expert) * N + n0) * row_bytes;
     [[unroll]] for (uint r = 0u; r < 4u; r++) wr[r] = W + uint64_t(min(4u * (quad & 7u) + r, N - 1u - n0)) * row_bytes;
 #else
-    const uint64_t W = arg(1) + (uint64_t(expert) * N + n0) * row_bytes;
+    const uint64_t W = arg(1) + (uint64_t(safe_expert) * N + n0) * row_bytes;
     [[unroll]] for (uint r = 0u; r < 4u; r++) wr[r] = W + uint64_t(min(4u * quad + r, N - 1u - n0)) * row_bytes;
 #endif
 #else
@@ -305,10 +306,10 @@ void main() {
     const uint odd = r_local & 1u;
 #ifdef GM_GATE_UP
     const uint64_t w_row = (r_local < 32u ? arg(1) : arg(6))
-        + (uint64_t(expert) * N + n0 + min(r_local & 31u, N - 1u - n0)) * row_bytes;
+        + (uint64_t(safe_expert) * N + n0 + min(r_local & 31u, N - 1u - n0)) * row_bytes;
 #else
     const uint64_t w_row = arg(1)
-        + (uint64_t(expert) * N + n0 + min(r_local, N - 1u - n0)) * row_bytes;
+        + (uint64_t(safe_expert) * N + n0 + min(r_local, N - 1u - n0)) * row_bytes;
 #endif
 #endif
     const uint row0 = GM_SUB * sg;
@@ -326,6 +327,7 @@ void main() {
     [[unroll]] for (uint i = 0u; i < GM_SUB / 16u; i++) {
         [[unroll]] for (uint c = 0u; c < 4u; c++) acc[i][c] = MatC(0.0);
     }
+    if (expert != 0xffffffffu) {
     for (uint k0 = 0u; k0 < K; k0 += GM_STEP) {
         const uint tile_at = ((k0 / GM_STEP) & 1u) * (GM_STEP * 8u);
 #ifdef GM_FAST_DECODE8
@@ -375,6 +377,7 @@ void main() {
                 }
             }
         }
+    }
     }
     if (!working) return;
     const uint col = n0 + mat_lane_col();

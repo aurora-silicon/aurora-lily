@@ -892,6 +892,34 @@ fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
         "user_committed 2000000000\nlimit 13000000000\nclient_limit 13000000000\n";
     assert_eq!(parse_aurora_gpu_budget(explicit_txt), Some(11_000_000_000));
 
+    // Exhausted aurora global budget (`user_committed >= limit`) is preserved as
+    // `Some(0)` rather than discarded.
+    let exhausted_txt = "user_committed 8000000000\nlimit 7500000000\nclient_limit 0\n";
+    assert_eq!(parse_aurora_gpu_budget(exhausted_txt), Some(0));
+    assert_eq!(
+        auto_gguf_memory_limit(
+            10_810_000_000,
+            Some(16 * GIB),
+            Some(10 * GB),
+            12 * GB,
+            Some(0),
+            false,
+        ),
+        Some(0)
+    );
+    // Exhausted live MemAvailable (below headroom) is also preserved as Some(0).
+    assert_eq!(
+        auto_gguf_memory_limit(
+            10_810_000_000,
+            Some(16 * GIB),
+            Some(1 * GB),
+            12 * GB,
+            None,
+            false,
+        ),
+        Some(0)
+    );
+
     // 32 GB Mac + UD-IQ4_NL (21.57 GB): auto-derives ~25.3 GB.
     let m_32 = auto_gguf_memory_limit(
         21_570_000_000,
@@ -1279,5 +1307,32 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
     let stats = link.stats();
     assert!(stats.lookups > 0 && stats.misses > 0, "expected disk reloads: {stats:?}");
     drop(cache);
+
+    // Budget below the minimum 1-layer-per-bucket slab must fail rather than
+    // silently returning an oversized slab.
+    let store_check = GgufExpertStore::open(&g, &cfg).unwrap();
+    assert!(
+        store_check.split_slots_for_budget(store_check.min_slab_bytes() - 1).is_err()
+    );
+    assert!(store_check.split_slots_for_budget(store_check.min_slab_bytes()).is_ok());
+
+    // Mismatched usage ranking dimensions must return Err (never panic).
+    let mut cache_bad = ExpertCache::new_gguf(&ctx, &store_check, &[4, 4]).unwrap();
+    let short_ranking = UsageRanking::uniform(1, experts);
+    assert!(
+        cache_bad
+            .fill_and_serve_gguf(
+                store_check,
+                &short_ranking,
+                used,
+                0.25,
+                1000,
+                false,
+                None
+            )
+            .is_err()
+    );
+    drop(cache_bad);
+
     let _ = std::fs::remove_file(&tmp_path);
 }

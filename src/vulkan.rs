@@ -1101,6 +1101,17 @@ impl Dev {
                 "the Vulkan device runs {default_width}-lane subgroups and cannot be asked \
                  for the 32 lily's kernels are written for"
             );
+            // With required_subgroup_size(32), Vulkan also caps the workgroup
+            // size at 32 * maxComputeWorkgroupSubgroups.
+            let max_workgroup_invocations = if subgroup32 {
+                max_workgroup_invocations.min(
+                    32usize.saturating_mul(
+                        v13_props.max_compute_workgroup_subgroups as usize,
+                    ),
+                )
+            } else {
+                max_workgroup_invocations
+            };
 
             let iq_luts = match IqLuts::new(&device, memory_type) {
                 Ok(luts) => luts,
@@ -1225,6 +1236,15 @@ impl Dev {
         let data: Vec<u8> = spec.iter().flat_map(|v| v.to_ne_bytes()).collect();
         let specialization =
             vk::SpecializationInfo::default().map_entries(&entries).data(&data);
+        let local_invocations = (local[0] as usize)
+            .saturating_mul(local[1] as usize)
+            .saturating_mul(local[2] as usize);
+        ensure!(
+            local_invocations <= self.max_workgroup_invocations,
+            "pipeline {name} workgroup {local:?} ({local_invocations} invocations) exceeds \
+             device limit {}",
+            self.max_workgroup_invocations
+        );
         let mut width =
             vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
                 .required_subgroup_size(32);
@@ -3328,6 +3348,7 @@ impl MetalContext {
             label: Cell::new(profile::UNLABELED),
             short: Cell::new(false),
             slot: RefCell::new(slot),
+            on_abandon: RefCell::new(AbandonHooks::default()),
             trace,
             trace_ns: Cell::new((0, 0)),
         })
@@ -3660,6 +3681,29 @@ struct OpenSegment {
     slot: u32,
 }
 
+/// Callbacks run if an uncommitted pass is dropped or fails to submit,
+/// disarmed once the GPU queue accepts the pass.
+#[derive(Default)]
+struct AbandonHooks(Vec<Box<dyn FnOnce() + Send>>);
+
+impl AbandonHooks {
+    fn push(&mut self, f: impl FnOnce() + Send + 'static) {
+        self.0.push(Box::new(f));
+    }
+
+    fn disarm(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for AbandonHooks {
+    fn drop(&mut self) {
+        for f in self.0.drain(..) {
+            f();
+        }
+    }
+}
+
 /// A batch of GPU work.
 pub struct ComputePass<'a> {
     ctx: &'a MetalContext,
@@ -3676,6 +3720,7 @@ pub struct ComputePass<'a> {
     /// ([`Self::set_short`]).
     short: Cell<bool>,
     slot: RefCell<Slot>,
+    on_abandon: RefCell<AbandonHooks>,
     /// The pass's number in the trace, and the nanoseconds its encoding
     /// spent in the driver's recording calls and in `dispatch_with`.
     trace: u64,
@@ -4352,6 +4397,7 @@ impl<'a> ComputePass<'a> {
         let done = self.done.borrow().clone();
         let milestone = self.milestone.borrow_mut().take();
         let slot = self.slot.replace(Slot { inner: None, pool: self.ctx.pool.clone() });
+        let on_abandon = std::mem::take(&mut *self.on_abandon.borrow_mut());
         let (driver_ns, dispatch_ns) = self.trace_ns.get();
         trace::event("end", self.label.get(), self.trace, driver_ns, dispatch_ns);
         Ok(EncodedPass {
@@ -4360,9 +4406,16 @@ impl<'a> ComputePass<'a> {
             done,
             milestone,
             slot,
+            on_abandon,
             label: self.label.get(),
             trace: self.trace,
         })
+    }
+
+    /// Registers a cleanup callback to run if this pass is abandoned (dropped
+    /// before submission or if submission fails).
+    pub fn on_abandon(&self, f: impl FnOnce() + Send + 'static) {
+        self.on_abandon.borrow_mut().push(f);
     }
 
     /// Encodes, as the pass's last command, a signal of `event` to `value`,
@@ -4397,6 +4450,7 @@ pub struct EncodedPass<'a> {
     done: Option<(SharedEvent, u64)>,
     milestone: Option<(SharedEvent, u64)>,
     slot: Slot,
+    on_abandon: AbandonHooks,
     label: &'static str,
     trace: u64,
 }
@@ -4410,6 +4464,7 @@ pub struct DetachedPass {
     done: Option<(SharedEvent, u64)>,
     milestone: Option<(SharedEvent, u64)>,
     slot: Slot,
+    on_abandon: AbandonHooks,
     label: &'static str,
     trace: u64,
 }
@@ -4418,8 +4473,9 @@ impl DetachedPass {
     /// The pass again, on the context it was encoded on.
     pub fn attach(self, ctx: &MetalContext) -> Result<EncodedPass<'_>> {
         ensure!(Arc::ptr_eq(&self.dev, &ctx.dev), "a pass of another context");
-        let DetachedPass { dev: _, program, done, milestone, slot, label, trace } = self;
-        Ok(EncodedPass { ctx, program, done, milestone, slot, label, trace })
+        let DetachedPass { dev: _, program, done, milestone, slot, on_abandon, label, trace } =
+            self;
+        Ok(EncodedPass { ctx, program, done, milestone, slot, on_abandon, label, trace })
     }
 }
 
@@ -4428,15 +4484,25 @@ impl<'a> EncodedPass<'a> {
     /// writes must be the same ones, alive, when it is committed: the caller
     /// keeps what tells it so ([`MetalContext::passes_begun`]).
     pub fn detach(self) -> DetachedPass {
-        let EncodedPass { ctx, program, done, milestone, slot, label, trace } = self;
-        DetachedPass { dev: ctx.dev.clone(), program, done, milestone, slot, label, trace }
+        let EncodedPass { ctx, program, done, milestone, slot, on_abandon, label, trace } = self;
+        DetachedPass {
+            dev: ctx.dev.clone(),
+            program,
+            done,
+            milestone,
+            slot,
+            on_abandon,
+            label,
+            trace,
+        }
     }
 
     /// Submits without blocking.
     pub fn commit(self) -> Result<PendingPass<'a>> {
-        let EncodedPass { ctx, program, done, milestone, slot, label, trace } = self;
+        let EncodedPass { ctx, program, done, milestone, slot, on_abandon, label, trace } = self;
         let feedback = Arc::new(Feedback::default());
         let fence_value = ctx.submit(program, &feedback, label, trace)?;
+        on_abandon.disarm();
         Ok(PendingPass { ctx, fence_value, done, milestone, feedback, slot: Some(slot), trace })
     }
 }
