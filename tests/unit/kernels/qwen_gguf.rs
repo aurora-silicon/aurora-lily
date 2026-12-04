@@ -1759,6 +1759,73 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_moe_down2_q8_0",
         "qg_hc_read_down_f16",
         "qg_hc_read_up_mix_f16",
+        "qg_hc_read_down_q8_0",
+        "qg_hc_read_down_q8_0_m4",
+        "qg_hc_read_up_mix_q8_0",
+        "qg_hc_read_up_mix_q8_0_m4",
+        "qg_hc_read_up_mix_q4_k",
+        "qg_hc_read_up_mix_q4_k_m4",
+        "qg_hc_read_up_mix_q5_k",
+        "qg_hc_read_up_mix_q6_k",
+        "qg_g16_gemv_q4_k_m1",
+        "qg_g16_gemv_q4_k_m4",
+        "qg_g16_gemv_q5_k_m1",
+        "qg_g16_gemv_q6_k_m1",
+        "qg_g16_gemv_q8_0_m1",
+        "qg_g16_gemv_q8_0_m4",
+        "qg_g16_gemv_bf16_m1",
+        "qg_g16_moe_gate_up_iq2_xxs",
+        "qg_g16_moe_gate_up_iq1_m",
+        "qg_g16_moe_gate_up_iq2_xs",
+        "qg_g16_moe_gate_up_iq2_s",
+        "qg_g16_moe_gate_up_iq1_s",
+        "qg_g16_moe_down_iq2_xxs",
+        "qg_g16_moe_down_iq2_xs",
+        "qg_g16_moe_down_iq2_s",
+        "qg_sgemm_q4_k",
+        "qg_sgemm_q5_k",
+        "qg_sgemm_q6_k",
+        "qg_sgemm_q8_0",
+        "qg_sgemm_bf16",
+        "qg_sgemm_f16",
+        "qg_sgemm_f32",
+        "qg_sgemm_iq4_nl",
+        "qg_sgemm_small_q4_k",
+        "qg_sgemm_small_q5_k",
+        "qg_sgemm_small_q6_k",
+        "qg_sgemm_small_q8_0",
+        "qg_sgemm_small_bf16",
+        "qg_sgemm_small_f16",
+        "qg_sgemm_small_f32",
+        "qg_sgemm_small_iq4_nl",
+        "qg_moe_group",
+        "qg_moe_combine",
+        "qg_sgemm_moe_gate_up_iq2_xxs",
+        "qg_sgemm_moe_gate_up_iq1_m",
+        "qg_sgemm_moe_gate_up_iq2_xs",
+        "qg_sgemm_moe_gate_up_iq2_s",
+        "qg_sgemm_moe_gate_up_iq1_s",
+        "qg_sgemm_moe_gate_up_q4_k",
+        "qg_sgemm_moe_gate_up_q5_k",
+        "qg_sgemm_moe_gate_up_q6_k",
+        "qg_sgemm_moe_gate_up_q8_0",
+        "qg_sgemm_moe_gate_up_iq4_nl",
+        "qg_sgemm_moe_gate_up_iq4_xs",
+        "qg_sgemm_moe_gate_up_iq3_xxs",
+        "qg_sgemm_moe_gate_up_bf16",
+        "qg_sgemm_moe_down_iq2_xxs",
+        "qg_sgemm_moe_down_iq2_xs",
+        "qg_sgemm_moe_down_iq2_s",
+        "qg_sgemm_moe_down_q2_k",
+        "qg_sgemm_moe_down_q4_k",
+        "qg_sgemm_moe_down_q5_k",
+        "qg_sgemm_moe_down_q6_k",
+        "qg_sgemm_moe_down_q8_0",
+        "qg_sgemm_moe_down_iq4_nl",
+        "qg_sgemm_moe_down_iq4_xs",
+        "qg_sgemm_moe_down_iq3_xxs",
+        "qg_sgemm_moe_down_mxfp4",
+        "qg_sgemm_moe_down_bf16",
         "rmsnorm_bf16",
         "rmsnorm_grouped_bf16",
         "silu_scaled_bf16",
@@ -1809,5 +1876,388 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
             !crate::metal::spirv_needs_matrix_units(bytes).unwrap(),
             "kernel {name} declares a matrix-unit/bfloat16 SPIR-V capability"
         );
+    }
+}
+
+#[test]
+fn sgemm_part_matches_cpu_for_every_type_and_column_offset() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(7131);
+    for ty in [
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+        GgmlType::Q8_0,
+        GgmlType::Bf16,
+        GgmlType::F16,
+        GgmlType::F32,
+        GgmlType::Iq4Nl,
+    ] {
+        assert!(sgemm_supports_type(ty));
+        let k = 256usize;
+        // Exercise both small-N K-split (m=73, n0=131, n1=37 -> <16 64x128 WGs)
+        // and the 64x128 tile (m=129, n0=1024 -> >=16 WGs).
+        for (m, n0, n1) in [(73usize, 131usize, 37usize), (129, 1024, 17)] {
+            let ldy = n0 + n1;
+            let raw0 = random_blocks(&mut rng, ty, n0 * k);
+            let raw1 = random_blocks(&mut rng, ty, n1 * k);
+            let w0 = QWeight::from_bytes(&ctx, &raw0, ty, k, n0).unwrap();
+            let w1 = QWeight::from_bytes(&ctx, &raw1, ty, k, n1).unwrap();
+            let c0 = decode(ty, &raw0);
+            let c1 = decode(ty, &raw1);
+            let (x, tx) = bf16_input(&ctx, &mut rng, m * k);
+            for out_dtype in [DType::BF16, DType::F32] {
+                let y = Tensor::zeros(&ctx, &[m, ldy], out_dtype).unwrap();
+                run(&ctx, |p| {
+                    sgemm_part(&ctx, p, &tx, &w0, &y, m, k, ldy, 0).unwrap();
+                    sgemm_part(&ctx, p, &tx, &w1, &y, m, k, ldy, n0).unwrap();
+                });
+                let got = y.to_f32().unwrap();
+                let mut expect = Vec::with_capacity(m * ldy);
+                for r in 0..m {
+                    let xr = &x[r * k..(r + 1) * k];
+                    for n in 0..n0 {
+                        expect.push(dot(&c0[n * k..(n + 1) * k], xr));
+                    }
+                    for n in 0..n1 {
+                        expect.push(dot(&c1[n * k..(n + 1) * k], xr));
+                    }
+                }
+                let rms = (got
+                    .iter()
+                    .zip(&expect)
+                    .map(|(a, b)| f64::from(a - b).powi(2))
+                    .sum::<f64>()
+                    / got.len() as f64)
+                    .sqrt();
+                let out_rms =
+                    (expect.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+                        / expect.len() as f64)
+                        .sqrt();
+                let rel_tol = if out_dtype == DType::BF16 { 5e-3 } else { 2e-3 };
+                assert!(
+                    rms <= rel_tol * out_rms.max(1e-6),
+                    "sgemm {ty:?} {out_dtype:?} {m}x{ldy}: rms {rms} of {out_rms}"
+                );
+                assert_close(&got, &expect, 0.03 * out_rms as f32 + 1e-3, 1.5e-2);
+            }
+        }
+    }
+}
+
+#[test]
+fn moe_grouped_sgemm_matches_gathers_across_tile_regimes() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(7132);
+    let (k, ff, h, experts, used) = (256usize, 512usize, 130usize, 4usize, 2usize);
+    for (gu_ty, down_ty, down_cols) in [
+        (GgmlType::Iq2Xxs, GgmlType::Iq2Xs, ff),
+        (GgmlType::Iq1M, GgmlType::Iq2S, ff),
+        (GgmlType::Iq2S, GgmlType::Iq2Xxs, ff),
+        (GgmlType::Iq1S, GgmlType::Mxfp4, ff),
+        (GgmlType::Q4K, GgmlType::Q2K, ff + 256),
+        (GgmlType::Q5K, GgmlType::Q6K, ff),
+        (GgmlType::Q8_0, GgmlType::Q8_0, ff),
+        (GgmlType::Iq4Nl, GgmlType::Iq4Xs, ff),
+        (GgmlType::Bf16, GgmlType::Bf16, ff),
+    ] {
+        assert!(moe_grouped_sgemm_supports(gu_ty, down_ty));
+        let raw_g = random_blocks(&mut rng, gu_ty, experts * ff * k);
+        let raw_u = random_blocks(&mut rng, gu_ty, experts * ff * k);
+        let raw_d = random_blocks(&mut rng, down_ty, experts * h * down_cols);
+        let wg = QWeight::from_bytes(&ctx, &raw_g, gu_ty, k, experts * ff).unwrap();
+        let wu = QWeight::from_bytes(&ctx, &raw_u, gu_ty, k, experts * ff).unwrap();
+        let wd =
+            QWeight::from_bytes(&ctx, &raw_d, down_ty, down_cols, experts * h).unwrap();
+        // Exercise all five tile regimes: <=4 (qsm_expert_4), 5..=8
+        // (qsm_expert_8), 9..=16 (qsm_expert_16), 17..=32 (qsm_expert_32),
+        // and 33..=64 (qsm_tile_64).
+        for m in [6usize, 14, 24, 48, 100] {
+            let pairs = m * used;
+            let (_, tx) = bf16_input(&ctx, &mut rng, m * k);
+            let (_, tsh) = bf16_input(&ctx, &mut rng, m * h);
+            let sel: Vec<u32> = (0..pairs).map(|p| (p % experts) as u32).collect();
+            let scores: Vec<f32> =
+                (0..pairs).map(|_| rng.gen_range(0.1..0.5)).collect();
+            let sg: Vec<f32> = (0..m).map(|_| rng.gen_range(-1.0..1.0)).collect();
+            let tsel = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sel),
+                &[pairs],
+                DType::U32,
+            )
+            .unwrap();
+            let tsc = Tensor::from_f32(&ctx, &scores, &[pairs]).unwrap();
+            let tsg = Tensor::from_f32(&ctx, &sg, &[m]).unwrap();
+            let act_ref = Tensor::zeros(&ctx, &[pairs * ff], DType::BF16).unwrap();
+            let out_ref = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            let out_grp = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            let sc = MoeGroupScratch::new(&ctx, pairs, experts, down_cols, h).unwrap();
+            run(&ctx, |p| {
+                moe_gate_up(&ctx, p, &wg, &wu, ff, &tx, &tsel, &act_ref, m, used)
+                    .unwrap();
+                p.memory_barrier().unwrap();
+                moe_down(
+                    &ctx,
+                    p,
+                    &wd,
+                    ff,
+                    h,
+                    &act_ref,
+                    &tsel,
+                    &tsc,
+                    Some(SharedAdd { out: &tsh, gate: &tsg }),
+                    &out_ref,
+                    m,
+                    used,
+                )
+                .unwrap();
+                moe_grouped_sgemm(
+                    &ctx,
+                    p,
+                    &wg,
+                    &wu,
+                    &wd,
+                    ff,
+                    h,
+                    &tx,
+                    &tsel,
+                    &tsc,
+                    SharedAdd { out: &tsh, gate: &tsg },
+                    &out_grp,
+                    &sc,
+                    m,
+                    used,
+                    experts,
+                )
+                .unwrap();
+            });
+            let (w, g) = (out_ref.to_f32().unwrap(), out_grp.to_f32().unwrap());
+            let rms =
+                (w.iter().zip(&g).map(|(a, b)| f64::from(a - b).powi(2)).sum::<f64>()
+                    / w.len() as f64)
+                    .sqrt();
+            let out_rms = (w.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+                / w.len() as f64)
+                .sqrt();
+            assert_close(&g, &w, 0.06 * out_rms as f32, 1.0 / 128.0);
+            assert!(
+                rms <= 0.01 * out_rms,
+                "sgemm_moe {gu_ty:?}/{down_ty:?} m {m}: rms diff {rms} of {out_rms}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hc_read_q8_0_matches_cpu_and_is_row_count_invariant() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(7133);
+    let (h, g, r, ni) = (128usize, 4usize, 256usize, 4usize);
+    let wide = g * h;
+    let eps = 1e-6f32;
+    let w_bias = 1.0f32;
+
+    let (norm_v, t_norm) = bf16_input(&ctx, &mut rng, wide);
+    let raw_down = random_blocks(&mut rng, GgmlType::Q8_0, r * wide);
+    let raw_inj = random_blocks(&mut rng, GgmlType::Q8_0, ni * wide);
+    let w_down = QWeight::from_bytes(&ctx, &raw_down, GgmlType::Q8_0, wide, r).unwrap();
+    let w_inj = QWeight::from_bytes(&ctx, &raw_inj, GgmlType::Q8_0, wide, ni).unwrap();
+    let (c_down, c_inj) =
+        (decode(GgmlType::Q8_0, &raw_down), decode(GgmlType::Q8_0, &raw_inj));
+    let (hyper_all, t_hyper_all) = bf16_input(&ctx, &mut rng, 4 * wide);
+
+    for up_ty in [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
+        let raw_up = random_blocks(&mut rng, up_ty, wide * r);
+        let w_up = QWeight::from_bytes(&ctx, &raw_up, up_ty, r, wide).unwrap();
+        let c_up = decode(up_ty, &raw_up);
+
+        let mut single_mixed = Vec::new();
+        let mut single_inj = Vec::new();
+        for row in 0..4usize {
+            let th = t_hyper_all.view(row * wide, &[wide]).unwrap();
+            let td = Tensor::zeros(&ctx, &[r], DType::BF16).unwrap();
+            let ti = Tensor::zeros(&ctx, &[ni], DType::BF16).unwrap();
+            let tr = Tensor::zeros(&ctx, &[g], DType::F32).unwrap();
+            let tm = Tensor::zeros(&ctx, &[h], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                hc_read_gguf(
+                    &ctx,
+                    p,
+                    &th,
+                    &t_norm,
+                    &w_down,
+                    Some(&w_inj),
+                    &w_up,
+                    &td,
+                    &ti,
+                    &tr,
+                    &tm,
+                    h,
+                    g,
+                    eps,
+                    w_bias,
+                    1,
+                )
+                .unwrap();
+            });
+            let hx = &hyper_all[row * wide..(row + 1) * wide];
+            let mut hn = vec![0f32; wide];
+            let mut invs = vec![0f32; g];
+            for s in 0..g {
+                let ss: f64 =
+                    hx[s * h..(s + 1) * h].iter().map(|&v| f64::from(v).powi(2)).sum();
+                invs[s] = 1.0 / ((ss / h as f64) as f32 + eps).sqrt();
+                for j in 0..h {
+                    hn[s * h + j] =
+                        hx[s * h + j] * invs[s] * (w_bias + norm_v[s * h + j]);
+                }
+            }
+            let mut act = vec![0f32; r];
+            for i in 0..r {
+                let d =
+                    round_bf16(dot(&c_down[i * wide..(i + 1) * wide], &hn)) / g as f32;
+                act[i] = round_bf16(d / (1.0 + (-d).exp()));
+            }
+            let expect_inj: Vec<f32> = (0..ni)
+                .map(|i| round_bf16(dot(&c_inj[i * wide..(i + 1) * wide], &hn)))
+                .collect();
+            assert_close(&tr.to_f32().unwrap(), &invs, 1e-4, 1e-4);
+            assert_close(&td.to_f32().unwrap(), &act, 1e-2, 2e-2);
+            assert_close(&ti.to_f32().unwrap(), &expect_inj, 1e-2, 2e-2);
+            // Evaluate the up+mix stage against the GPU's own rounded `td` so
+            // a 1-ULP BF16 rounding tie in `down` does not amplify across the
+            // 256-wide quantized `up` dot before sigmoid.
+            let gpu_act = td.to_f32().unwrap();
+            let mut expect_mixed = vec![0f32; h];
+            for j in 0..h {
+                let mut acc = 0f32;
+                for s in 0..g {
+                    let idx = s * h + j;
+                    let logit =
+                        round_bf16(dot(&c_up[idx * r..(idx + 1) * r], &gpu_act));
+                    let gate = 1.0 / (1.0 + (-logit).exp());
+                    acc += gate * round_bf16(hn[idx]);
+                }
+                expect_mixed[j] = round_bf16(acc / g as f32);
+            }
+            assert_close(&tm.to_f32().unwrap(), &expect_mixed, 1e-2, 2e-2);
+            single_mixed.extend_from_slice(&tm.raw_bytes());
+            single_inj.extend_from_slice(&ti.raw_bytes());
+        }
+        // Verify m = 2..=4 matches m = 1 bit-for-bit on every row.
+        for m in 2..=4usize {
+            let th = t_hyper_all.view(0, &[m * wide]).unwrap();
+            let td = Tensor::zeros(&ctx, &[m * r], DType::BF16).unwrap();
+            let ti = Tensor::zeros(&ctx, &[m * ni], DType::BF16).unwrap();
+            let tr = Tensor::zeros(&ctx, &[m * g], DType::F32).unwrap();
+            let tm = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                hc_read_gguf(
+                    &ctx,
+                    p,
+                    &th,
+                    &t_norm,
+                    &w_down,
+                    Some(&w_inj),
+                    &w_up,
+                    &td,
+                    &ti,
+                    &tr,
+                    &tm,
+                    h,
+                    g,
+                    eps,
+                    w_bias,
+                    m,
+                )
+                .unwrap();
+            });
+            assert_eq!(
+                tm.raw_bytes(),
+                &single_mixed[..m * h * 2],
+                "hc_read Q8_0/{up_ty:?} mixed m={m}"
+            );
+            assert_eq!(
+                ti.raw_bytes(),
+                &single_inj[..m * ni * 2],
+                "hc_read Q8_0/{up_ty:?} inj m={m}"
+            );
+        }
+    }
+}
+
+#[test]
+fn g16_gemv_and_moe_decode_are_row_count_invariant() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(7134);
+    for ty in
+        [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Bf16]
+    {
+        let (cols, rows) = (512usize, 64usize);
+        let raw = random_blocks(&mut rng, ty, rows * cols);
+        let w = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
+        let (_, tx_all) = bf16_input(&ctx, &mut rng, 4 * cols);
+        let mut single = Vec::new();
+        for row in 0..4usize {
+            let tx = tx_all.view(row * cols, &[cols]).unwrap();
+            let ty_out = Tensor::zeros(&ctx, &[rows], DType::F32).unwrap();
+            run(&ctx, |p| gemv(&ctx, p, &w, &tx, &ty_out, 1).unwrap());
+            single.extend_from_slice(&ty_out.raw_bytes());
+        }
+        for m in 2..=4usize {
+            let tx = tx_all.view(0, &[m * cols]).unwrap();
+            let ty_out = Tensor::zeros(&ctx, &[m * rows], DType::F32).unwrap();
+            run(&ctx, |p| gemv(&ctx, p, &w, &tx, &ty_out, m).unwrap());
+            assert_eq!(
+                ty_out.raw_bytes(),
+                &single[..m * rows * 4],
+                "gemv {ty:?} m={m} differs from m=1"
+            );
+        }
+    }
+    // Check IQ down2/g16_down row-count invariance for F=512 across m=1..=4.
+    let (ff, h, experts, used) = (512usize, 64usize, 4usize, 8usize);
+    for ty in [GgmlType::Iq2Xxs, GgmlType::Iq2Xs, GgmlType::Iq2S] {
+        let raw = random_blocks(&mut rng, ty, experts * h * ff);
+        let wd = QWeight::from_bytes(&ctx, &raw, ty, ff, experts * h).unwrap();
+        let (_, tact_all) = bf16_input(&ctx, &mut rng, 4 * used * ff);
+        let sel: Vec<u32> = (0..4 * used).map(|i| (i % experts) as u32).collect();
+        let scores: Vec<f32> = (0..4 * used).map(|_| rng.gen_range(0.1..0.5)).collect();
+        let tsel_all = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&sel),
+            &[4 * used],
+            DType::U32,
+        )
+        .unwrap();
+        let tsc_all = Tensor::from_f32(&ctx, &scores, &[4 * used]).unwrap();
+        let mut single = Vec::new();
+        for row in 0..4usize {
+            let ta = tact_all.view(row * used * ff, &[used * ff]).unwrap();
+            let ts = tsel_all.view(row * used, &[used]).unwrap();
+            let tc = tsc_all.view(row * used, &[used]).unwrap();
+            let out = Tensor::zeros(&ctx, &[h], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                moe_down(&ctx, p, &wd, ff, h, &ta, &ts, &tc, None, &out, 1, used)
+                    .unwrap()
+            });
+            single.extend_from_slice(&out.raw_bytes());
+        }
+        for m in 2..=4usize {
+            let ta = tact_all.view(0, &[m * used * ff]).unwrap();
+            let ts = tsel_all.view(0, &[m * used]).unwrap();
+            let tc = tsc_all.view(0, &[m * used]).unwrap();
+            let out = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                moe_down(&ctx, p, &wd, ff, h, &ta, &ts, &tc, None, &out, m, used)
+                    .unwrap()
+            });
+            assert_eq!(
+                out.raw_bytes(),
+                &single[..m * h * 2],
+                "moe_down {ty:?} m={m} differs from m=1"
+            );
+        }
     }
 }

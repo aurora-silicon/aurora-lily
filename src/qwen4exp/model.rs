@@ -2672,30 +2672,37 @@ impl Qwen4ExpModel {
         let attn_qkv = Tensor::zeros(ctx, &[(nq * 2 + 2 * nkv) * hd], bf)?;
         let mlp_gu = Tensor::zeros(ctx, &[2 * inter], bf)?;
         // Largest dense projection the batched fallback may stage. Expert
-        // stacks use native grouped Q4 kernels and never dequant in full.
+        // stacks use native grouped Q4 kernels and never dequant in full;
+        // non-matrix-unit GGUF loads use fused sgemm and never stage either.
         let ple_embed = cfg.ple.as_ref().map_or(0, |p| p.embed_dim);
-        let dequant_numel = [
-            conv_c * h,
-            dim_v * h,
-            heads * h,
-            h * dim_v,
-            nq * 2 * hd * h,
-            nkv * hd * h,
-            h * nq * hd,
-            cfg.num_experts * h,
-            cfg.moe_intermediate_size * h,
-            h * cfg.moe_intermediate_size,
-            inter * h,
-            h * inter,
-            cfg.hc_lowrank * wide,
-            cfg.hc_count * wide,
-            (nh + 1) * INDEXER_D * h,
-            wide * ple_embed,
-            h * ple_embed,
-        ]
-        .into_iter()
-        .max()
-        .unwrap_or(0);
+        let dequant_numel = if self.weights.lm_head.gguf().is_some()
+            && crate::kernels::qwen_gguf::use_g16_kernels(ctx)
+        {
+            1
+        } else {
+            [
+                conv_c * h,
+                dim_v * h,
+                heads * h,
+                h * dim_v,
+                nq * 2 * hd * h,
+                nkv * hd * h,
+                h * nq * hd,
+                cfg.num_experts * h,
+                cfg.moe_intermediate_size * h,
+                h * cfg.moe_intermediate_size,
+                inter * h,
+                h * inter,
+                cfg.hc_lowrank * wide,
+                cfg.hc_count * wide,
+                (nh + 1) * INDEXER_D * h,
+                wide * ple_embed,
+                h * ple_embed,
+            ]
+            .into_iter()
+            .max()
+            .unwrap_or(0)
+        };
         let mut scratch = Scratch {
             sync: StepSync::new(ctx)?,
             x: Tensor::zeros(ctx, &[h], bf)?,
@@ -3554,12 +3561,25 @@ impl Qwen4ExpModel {
     ) -> Result<()> {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
-        // GGUF F16 mixers: the fused read up to four rows (verify passes).
+        // GGUF F16 or Q8_0 down + F16/Q8_0/Q4_K/Q5_K/Q6_K up mixers: fused read
+        // up to four rows (decode and verify passes).
         if let Some((down, up, inject)) = hc.gguf_parts()
             && m <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS
             && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+            && {
+                use crate::gguf::GgmlType;
+                let down_align = if down.ty == GgmlType::Q8_0 { 32 } else { 8 };
+                let up_align = match up.ty {
+                    GgmlType::F16 => 8,
+                    GgmlType::Q8_0 => 32,
+                    _ => 256,
+                };
+                g <= 4
+                    && h.is_multiple_of(down_align)
+                    && down.rows.is_multiple_of(up_align)
+            }
         {
-            crate::kernels::qwen_gguf::hc_read_f16(
+            crate::kernels::qwen_gguf::hc_read_gguf(
                 ctx,
                 pass,
                 hyper,
@@ -4680,12 +4700,24 @@ impl Qwen4ExpModel {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
         let Some((down, up, inject)) = hc.affine() else {
-            // GGUF F16 mixers: the fused F16 read (LILY_QWEN_HC_UNFUSED=1: the
-            // unfused one, by the GEMVs, which stage nothing).
+            // GGUF F16 or Q8_0 down + F16/Q8_0/Q4_K/Q5_K/Q6_K up mixers: fused read
+            // (LILY_QWEN_HC_UNFUSED=1: the unfused one, by the GEMVs).
             if let Some((down, up, inject)) = hc.gguf_parts()
                 && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+                && {
+                    use crate::gguf::GgmlType;
+                    let down_align = if down.ty == GgmlType::Q8_0 { 32 } else { 8 };
+                    let up_align = match up.ty {
+                        GgmlType::F16 => 8,
+                        GgmlType::Q8_0 => 32,
+                        _ => 256,
+                    };
+                    g <= 4
+                        && h.is_multiple_of(down_align)
+                        && down.rows.is_multiple_of(up_align)
+                }
             {
-                crate::kernels::qwen_gguf::hc_read_f16(
+                crate::kernels::qwen_gguf::hc_read_gguf(
                     ctx,
                     pass,
                     hyper,

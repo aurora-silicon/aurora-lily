@@ -52,8 +52,9 @@ pub struct HcWeights {
 }
 
 impl HcWeights {
-    /// The single-tensor F16 GGUF down, up and inject projections (the fused
-    /// read's), when the mixer is a GGUF's with F16 mixers.
+    /// The single-tensor GGUF down, up and inject projections (the fused
+    /// read's), when down/inject are F16 or Q8_0 (matching each other) and up
+    /// is F16, Q8_0, Q4_K, Q5_K or Q6_K.
     pub fn gguf_parts(
         &self,
     ) -> Option<(
@@ -61,21 +62,39 @@ impl HcWeights {
         &crate::kernels::qwen_gguf::QWeight,
         Option<&crate::kernels::qwen_gguf::QWeight>,
     )> {
+        use crate::gguf::GgmlType;
         fn one(w: &LinearWeights) -> Option<&crate::kernels::qwen_gguf::QWeight> {
             match w.gguf() {
-                Some(g)
-                    if g.parts.len() == 1 && g.parts[0].ty == crate::gguf::GgmlType::F16 =>
-                {
-                    Some(&g.parts[0])
-                }
+                Some(g) if g.parts.len() == 1 => Some(&g.parts[0]),
                 _ => None,
             }
         }
+        let down = one(&self.down)?;
+        if !matches!(down.ty, GgmlType::F16 | GgmlType::Q8_0) {
+            return None;
+        }
+        let up = one(&self.up)?;
+        if !matches!(
+            up.ty,
+            GgmlType::F16
+                | GgmlType::Q8_0
+                | GgmlType::Q4K
+                | GgmlType::Q5K
+                | GgmlType::Q6K
+        ) {
+            return None;
+        }
         let inject = match &self.inject {
             None => None,
-            Some(w) => Some(one(w)?),
+            Some(w) => {
+                let i = one(w)?;
+                if i.ty != down.ty {
+                    return None;
+                }
+                Some(i)
+            }
         };
-        Some((one(&self.down)?, one(&self.up)?, inject))
+        Some((down, up, inject))
     }
 
     /// The affine down, up and inject projections, when the mixer is in

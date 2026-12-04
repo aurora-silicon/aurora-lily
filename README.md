@@ -185,6 +185,12 @@ tokens; Gemma 4 drafted is served over HTTP with 128 output tokens):
   the 5.8 GB weights and can exhaust 16 GB RAM.
 - **Fanless thermal throttling.** The M4 Air clocks down under sustained GPU load as the die reaches
   80–100 °C. Heat-soaked runs measure lower than cool starts.
+- **Qwen4-35B-A3B (`UD-IQ1_M`) on non-matrix-unit GPUs.** Fused-dequant FP16-FMA dense and grouped
+  MoE prefill GEMMs (`qwen_gguf_g16.comp`, `qwen_gguf_sgemm_moe.comp`), 8-lanes/row decode GEMVs,
+  shared-LUT IQ MoE decode, and fused `Q8_0`/`K`-quant hyper-connection reads bring 36-layer
+  interleaved A/B throughput on J713 from `61.1–65.1` to **`207.2–239.4 tok/s`** prefill
+  (**3.39–3.68×**) and from `27.9–28.2` to **`36.7–37.3 tok/s`** plain decode (**1.32×**); see
+  [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md) for the breakdown.
 - **Served overhead.** Serving over HTTP (`/v1/chat/completions`) adds fixed per-request framing
   overhead on short prompts; see [docs/gemma4.md](docs/gemma4.md) and
   [docs/inkling2.md](docs/inkling2.md) for per-model notes and memory flags.

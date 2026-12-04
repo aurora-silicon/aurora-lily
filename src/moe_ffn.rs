@@ -310,6 +310,20 @@ fn gguf_project_mat(
         return gguf_gemv_sets(ctx, pass, a, &[(g, c)], m);
     }
     let (n, k) = (g.out_features(), g.in_features());
+    // Non-matrix-unit GPUs (M4, M1, RDNA): fused FP16-FMA tiled GEMM straight
+    // from the GGUF blocks into the destination columns (no dequant staging or
+    // column copy).
+    if qwen_gguf::use_g16_kernels(ctx)
+        && k.is_multiple_of(32)
+        && g.parts.iter().all(|p| qwen_gguf::sgemm_supports_type(p.ty))
+    {
+        let mut off = 0;
+        for p in &g.parts {
+            qwen_gguf::sgemm_part(ctx, pass, a, p, c, m, k, n, off)?;
+            off += p.rows;
+        }
+        return Ok(());
+    }
     // A stack into bfloat output (the indexer's q | k): each part by the
     // GEMM into the staging past its weights, then into its columns.
     let largest = g.parts.iter().map(|p| p.rows * (k + m)).max().unwrap_or(0);
@@ -475,9 +489,11 @@ impl PrefillMoeScratch {
             ed: Tensor::zeros(ctx, &[slots, h], bf)?,
             tile_capacity: cap,
             tile: alloc_tile,
-            gguf: if ctx.matrix_units() {
+            gguf: if ctx.matrix_units() || qwen_gguf::use_g16_kernels(ctx) {
                 dims.gguf_down_cols
-                    .map(|cols| qwen_gguf::MoeGroupScratch::new(ctx, s_total, e, cols, h))
+                    .map(|cols| {
+                        qwen_gguf::MoeGroupScratch::new(ctx, s_total, e, cols, h)
+                    })
                     .transpose()?
             } else {
                 None
@@ -1183,6 +1199,34 @@ fn gguf_prefill_moe(
         expert_part(&moe_w.expert_up)?,
         expert_part(&moe_w.expert_down)?,
     );
+    if let Some(sc) = &ms.gguf
+        && qwen_gguf::use_g16_kernels(ctx)
+        && m >= 8
+        && qwen_gguf::moe_grouped_sgemm_supports(gate.ty, down.ty)
+        && gate.cols.is_multiple_of(32)
+        && down.cols.is_multiple_of(32)
+        && down.cols == sc.down_cols()
+    {
+        pass.level_barrier(&[&ms.shared_out])?;
+        return qwen_gguf::moe_grouped_sgemm(
+            ctx,
+            pass,
+            gate,
+            up,
+            down,
+            inter,
+            dims.hidden,
+            io.x,
+            &ms.indices,
+            &ms.scores,
+            qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate },
+            io.out,
+            sc,
+            m,
+            k,
+            dims.num_experts,
+        );
+    }
     if let Some(sc) = &ms.gguf
         && ctx.matrix_units()
         && m >= GGUF_GROUPED_MIN_ROWS

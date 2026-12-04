@@ -3,11 +3,14 @@
 lily serves [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) directly
 from [Unsloth's published GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
 through the `qwen4exp` engine (`src/qwen4exp/`, `src/kernels/qwen_gguf.rs`,
-`src/kernels/vulkan/qwen_gguf.comp`, `qwen_gguf_gemm.comp`, `gemm_scalar.comp`).
+`src/kernels/vulkan/qwen_gguf.comp`, `qwen_gguf_gemm.comp`,
+`qwen_gguf_g16.comp`, `qwen_gguf_sgemm_moe.comp`, `gemm_scalar.comp`).
 It runs on both M5-family GPUs (using cooperative-matrix prompt GEMMs and
-grouped MoE prefill) and non-matrix-unit GPUs (M4/M1–M3 and RADV, using scalar
-tiled BF16 GEMMs and non-matrix attention/GDN/QSA/MoE kernels with zero
-`BFloat16TypeKHR` SPIR-V capabilities).
+grouped MoE prefill) and non-matrix-unit GPUs (M4/M1–M3 and RADV, using
+fused-dequant FP16-FMA dense and grouped-MoE prefill GEMMs, 8-lanes/row decode
+GEMVs, shared-LUT IQ MoE decode, and fused `Q8_0`/`K`-quant hyper-connection
+reads, all with zero `BFloat16TypeKHR` or `CooperativeMatrixKHR` SPIR-V
+capabilities).
 
 ## Architecture
 
@@ -146,7 +149,26 @@ resident, `4.4 s` load, 0 swapins):
 | `lily-bench` 128p / 64d, `--drafts 2` | 31.6 tok/s | 19.0 tok/s | 95.5% draft acceptance (synthetic) |
 | Live `lily` HTTP server, `--mtp-drafts 2` | — | 15.4–17.1 tok/s | 60–73% draft acceptance across factual Q&A, Rust coding, reasoning (`think low`), and math prompts |
 
-M4 Air and M5 Max benchmark tables are pending.
+## Performance (M4 Air, 16 GB)
+
+Measured 2026-12-04 on a 16 GB M4 MacBook Air (J713, Apple G16G B0 8-core
+fanless GPU, 120 GB/s unified memory, AC power, Linux `7.3.0-daily6+`, Mesa
+Borealis) with `UD-IQ1_M` via 3-repeat interleaved A/B (`LILY_QWEN_LAYERS=36`
+to stay within available GPU memory alongside an active desktop session holding
+2.49 GB of GPU memory, `LILY_PREFILL_CHUNK=256`, `--drafts 0`):
+
+| Workload (`36L`, `--drafts 0`) | Baseline (`a78adf2`) | Optimized | Speedup |
+|---|---:|---:|---:|
+| `lily-bench` 128p prefill | 61.1 tok/s | **207.2 tok/s** | **3.39×** |
+| `lily-bench` 512p prefill | 65.1 tok/s | **239.4 tok/s** | **3.68×** |
+| `lily-bench` decode (32d) | 27.9–28.2 tok/s | **36.7–37.3 tok/s** | **1.31–1.32×** |
+
+On a 32-layer `--kernel-profile` pass (128p / 4d, `--drafts 0`), GPU kernel
+time drops from `1,849.9 ms` to `536.1 ms` (**3.45×**) in prefill (routed MoE
+`1,241.9 → 244.7 ms`, **5.08×**; dense projections `572.3 → 254.7 ms`,
+**2.25×**) and from `32.28 ms` to `23.71 ms` (**1.36×**, `965 → 640`
+dispatches/pass with all 65 hyper-connection reads fused) in decode. Full
+40-layer M4 Air (headless) and M5 Max tables are pending.
 
 ## Verification
 

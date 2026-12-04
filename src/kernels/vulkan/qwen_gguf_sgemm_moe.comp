@@ -1,0 +1,953 @@
+#version 460
+#extension GL_EXT_shader_subgroup_extended_types_float16 : require
+#extension GL_KHR_shader_subgroup_vote : require
+// Grouped MoE prefill GEMMs over GGUF expert weights for non-matrix-unit GPUs
+// (M4 / G16, M1, RDNA), dispatched by src/kernels/qwen_gguf.rs
+// `moe_grouped_sgemm`.
+//
+// Each workgroup of 256 threads computes one tile of up to 64 routed pairs x
+// 128 output columns for one expert (tiles built by qg_moe_group):
+// - 1..4 pairs (`qsm_expert_4`) and 5..8 pairs (`qsm_expert_8`): all 8
+//   subgroups stay active (subgroups 0..3 compute gate / even K blocks,
+//   subgroups 4..7 compute up / odd K blocks) with a single final shared-mem
+//   handoff in `qsm_w` and zero K-loop barriers.
+// - 9..16 pairs (`qsm_expert_16`) and 17..32 pairs (`qsm_expert_32`): each
+//   lane holds one weight row's decoded 32-element block as f16vec4[8] in
+//   registers, reuses shared-memory LUTs in `qsm_w`, and broadcasts BF16->FP16
+//   activations across the subgroup with zero barriers in the K-loop. For
+//   gate/up (`QSM_GATE_UP`), both W_gate and W_up share the same loaded X
+//   registers and fuse `bf16(silu(bf16(gate)) * bf16(up))` in the epilogue.
+// - 33..64 pairs (`qsm_tile_64`): 64x128 shared-memory FP16-FMA tile with
+//   FP32 widening every 32 K-elements and FP32 overflow fallback.
+//
+// All bfloat16 I/O uses LILY_BF16_BITS (zero BFloat16TypeKHR /
+// CooperativeMatrixKHR capabilities) and LILY_PRECISE_ISOLATED.
+#define LILY_PRECISE_ISOLATED
+#define LILY_BF16_BITS
+#define GLM53_NO_IQ2_XXS_DOT
+
+#if defined(KERNEL_qg_sgemm_moe_gate_up_q5_k) || defined(KERNEL_qg_sgemm_moe_gate_up_q6_k) || \
+    defined(KERNEL_qg_sgemm_moe_gate_up_iq4_nl) || defined(KERNEL_qg_sgemm_moe_gate_up_iq2_s) || \
+    defined(KERNEL_qg_sgemm_moe_down_q5_k) || defined(KERNEL_qg_sgemm_moe_down_q6_k) || \
+    defined(KERNEL_qg_sgemm_moe_down_iq4_nl) || defined(KERNEL_qg_sgemm_moe_down_iq2_s)
+#define GLM53_EXT_TYPES
+#endif
+
+#if defined(KERNEL_qg_sgemm_moe_gate_up_iq4_xs) || defined(KERNEL_qg_sgemm_moe_gate_up_iq3_xxs) || \
+    defined(KERNEL_qg_sgemm_moe_gate_up_iq2_xs) || defined(KERNEL_qg_sgemm_moe_gate_up_iq1_m) || \
+    defined(KERNEL_qg_sgemm_moe_gate_up_iq1_s) || \
+    defined(KERNEL_qg_sgemm_moe_down_iq4_xs) || defined(KERNEL_qg_sgemm_moe_down_iq3_xxs) || \
+    defined(KERNEL_qg_sgemm_moe_down_iq2_xs) || defined(KERNEL_qg_sgemm_moe_down_mxfp4)
+#define GLM53_INKLING_TYPES
+#endif
+
+#include "common.glsl"
+#include "glm53_quant.glsl"
+
+// Gate/Up kernels.
+#if defined(KERNEL_qg_sgemm_moe_gate_up_iq2_xxs)
+#define QSM_TYPE GLM53_IQ2_XXS
+#define QSM_IS_IQ2_XXS
+#define QSM_GATE_UP 1
+#elif defined(KERNEL_qg_sgemm_moe_gate_up_iq1_m)
+#define QSM_TYPE GLM53_IQ1_M
+#define QSM_IS_IQ1_M
+#define QSM_GATE_UP 1
+#elif defined(KERNEL_qg_sgemm_moe_gate_up_iq2_xs)
+#define QSM_TYPE GLM53_IQ2_XS
+#define QSM_IS_IQ2_XS
+#define QSM_GATE_UP 1
+#elif defined(KERNEL_qg_sgemm_moe_gate_up_iq2_s)
+#define QSM_TYPE GLM53_IQ2_S
+#define QSM_IS_IQ2_S
+#define QSM_GATE_UP 1
+#elif defined(KERNEL_qg_sgemm_moe_gate_up_iq1_s)
+#define QSM_TYPE GLM53_IQ1_S
+#define QSM_IS_IQ1_S
+#define QSM_GATE_UP 1
+#elif defined(KERNEL_qg_sgemm_moe_gate_up_q4_k)
+#define QSM_TYPE GLM53_Q4_K
+#define QSM_GATE_UP 1
+#elif defined(KERNEL_qg_sgemm_moe_gate_up_q5_k)
+#define QSM_TYPE GLM53_Q5_K
+#define QSM_GATE_UP 1
+#elif defined(KERNEL_qg_sgemm_moe_gate_up_q6_k)
+#define QSM_TYPE GLM53_Q6_K
+#define QSM_GATE_UP 1
+#elif defined(KERNEL_qg_sgemm_moe_gate_up_q8_0)
+#define QSM_TYPE GLM53_Q8_0
+#define QSM_IS_Q8_0
+#define QSM_GATE_UP 1
+#elif defined(KERNEL_qg_sgemm_moe_gate_up_iq4_nl)
+#define QSM_TYPE GLM53_IQ4_NL
+#define QSM_IS_IQ4_NL
+#define QSM_GATE_UP 1
+#elif defined(KERNEL_qg_sgemm_moe_gate_up_iq4_xs)
+#define QSM_TYPE GLM53_IQ4_XS
+#define QSM_GATE_UP 1
+#elif defined(KERNEL_qg_sgemm_moe_gate_up_iq3_xxs)
+#define QSM_TYPE GLM53_IQ3_XXS
+#define QSM_GATE_UP 1
+#elif defined(KERNEL_qg_sgemm_moe_gate_up_bf16)
+#define QSM_TYPE GLM53_BF16
+#define QSM_IS_BF16
+#define QSM_GATE_UP 1
+// Down kernels.
+#elif defined(KERNEL_qg_sgemm_moe_down_iq2_xxs)
+#define QSM_TYPE GLM53_IQ2_XXS
+#define QSM_IS_IQ2_XXS
+#elif defined(KERNEL_qg_sgemm_moe_down_iq2_xs)
+#define QSM_TYPE GLM53_IQ2_XS
+#define QSM_IS_IQ2_XS
+#elif defined(KERNEL_qg_sgemm_moe_down_iq2_s)
+#define QSM_TYPE GLM53_IQ2_S
+#define QSM_IS_IQ2_S
+#elif defined(KERNEL_qg_sgemm_moe_down_q2_k)
+#define QSM_TYPE GLM53_Q2_K
+#elif defined(KERNEL_qg_sgemm_moe_down_q4_k)
+#define QSM_TYPE GLM53_Q4_K
+#elif defined(KERNEL_qg_sgemm_moe_down_q5_k)
+#define QSM_TYPE GLM53_Q5_K
+#elif defined(KERNEL_qg_sgemm_moe_down_q6_k)
+#define QSM_TYPE GLM53_Q6_K
+#elif defined(KERNEL_qg_sgemm_moe_down_q8_0)
+#define QSM_TYPE GLM53_Q8_0
+#define QSM_IS_Q8_0
+#elif defined(KERNEL_qg_sgemm_moe_down_iq4_nl)
+#define QSM_TYPE GLM53_IQ4_NL
+#define QSM_IS_IQ4_NL
+#elif defined(KERNEL_qg_sgemm_moe_down_iq4_xs)
+#define QSM_TYPE GLM53_IQ4_XS
+#elif defined(KERNEL_qg_sgemm_moe_down_iq3_xxs)
+#define QSM_TYPE GLM53_IQ3_XXS
+#elif defined(KERNEL_qg_sgemm_moe_down_mxfp4)
+#define QSM_TYPE GLM53_MXFP4
+#define QSM_IS_MXFP4
+#elif defined(KERNEL_qg_sgemm_moe_down_bf16)
+#define QSM_TYPE GLM53_BF16
+#define QSM_IS_BF16
+#endif
+
+#ifdef QSM_TYPE
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer QsmU16x2 { u16vec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer QsmU16x4 { u16vec4 v[]; };
+
+// Shared memory: 32 x 33 u16vec4 (8.45 KB, also holds register-expert LUTs) +
+// 32 x 17 f16vec4 (4.35 KB) = 12.8 KB total.
+shared u16vec4 qsm_w[32 * 33];
+shared f16vec4 qsm_x[32 * 17];
+
+uint qsm_first, qsm_x_div, qsm_ldx, qsm_ldy;
+
+uint64_t qsm_x_row(uint i) {
+    return uint64_t(U32(arg(3)).v[qsm_first + i] / qsm_x_div) * qsm_ldx;
+}
+uint64_t qsm_y_row(uint i) {
+    return uint64_t(U32(arg(3)).v[qsm_first + i]) * qsm_ldy;
+}
+
+vec4 qsm_bf16_vec4(uvec2 p) {
+    return vec4(
+        uintBitsToFloat(p.x << 16u),
+        uintBitsToFloat(p.x & 0xffff0000u),
+        uintBitsToFloat(p.y << 16u),
+        uintBitsToFloat(p.y & 0xffff0000u)
+    );
+}
+
+#ifdef QSM_IS_IQ4_NL
+float qsm_iq4nl(uint c) {
+    const uint lo = c < 4u ? 0xBFAD9881u : 0xF6EADDCFu;
+    const uint hi = c < 12u ? 0x26190D01u : 0x71594535u;
+    return float(bitfieldExtract(int(c < 8u ? lo : hi), int(8u * (c & 3u)), 8));
+}
+#endif
+
+#if defined(QSM_IS_IQ2_S) || defined(QSM_IS_IQ2_XS)
+uint16_t qsm_iq2_mag_h(uint c) {
+    return uint16_t(c == 0u ? 0x4800u : (c == 1u ? 0x4e40u : 0x5160u));
+}
+u16vec4 qsm_iq2_4lut_entry(uint li) {
+    return u16vec4(
+        qsm_iq2_mag_h(li & 3u),
+        qsm_iq2_mag_h((li >> 2u) & 3u),
+        qsm_iq2_mag_h((li >> 4u) & 3u),
+        qsm_iq2_mag_h(li >> 6u)
+    );
+}
+#endif
+
+#ifdef QSM_IS_MXFP4
+uint16_t qsm_e2m1_h(uint c) {
+    const uint m = c & 7u;
+    const uint shifted = mix(m, 0u, m == 1u) << 9u;
+    const uint mag = mix(0x3c00u + shifted, 0u, m == 0u);
+    return uint16_t(mag | ((c & 8u) << 12u));
+}
+f16vec2 qsm_e2m1_pair_h(uint p) {
+    return uint16BitsToFloat16(u16vec2(qsm_e2m1_h(p & 0xfu), qsm_e2m1_h((p >> 16u) & 0xfu)));
+}
+#endif
+
+void qsm_init_lut() {
+    const uint li = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
+#ifdef QSM_IS_IQ4_NL
+    qsm_w[li] = u16vec4(
+        float16BitsToUint16(float16_t(qsm_iq4nl(li & 15u))),
+        float16BitsToUint16(float16_t(qsm_iq4nl(li >> 4u))),
+        uint16_t(0u), uint16_t(0u)
+    );
+    barrier();
+#elif defined(QSM_IS_IQ2_XXS)
+    const uvec4 g = glm53_iq2xxs_grid_h[li];
+    qsm_w[2u * li] = u16vec4(unpack16(g.x), unpack16(g.y));
+    qsm_w[2u * li + 1u] = u16vec4(unpack16(g.z), unpack16(g.w));
+    barrier();
+#elif defined(QSM_IS_IQ2_S)
+    qsm_w[li] = u16vec4(unpack16(glm53_iq2s_grid_p[2u * li]), unpack16(glm53_iq2s_grid_p[2u * li + 1u]));
+    qsm_w[256u + li] = qsm_iq2_4lut_entry(li);
+    barrier();
+#elif defined(QSM_IS_IQ2_XS)
+    if (li < 128u) {
+        qsm_w[li] = u16vec4(unpack16(glm53_iq2xs_grid_p[2u * li]), unpack16(glm53_iq2xs_grid_p[2u * li + 1u]));
+    }
+    qsm_w[128u + li] = qsm_iq2_4lut_entry(li);
+    barrier();
+#elif defined(QSM_IS_IQ1_S) || defined(QSM_IS_IQ1_M)
+    qsm_w[li] = u16vec4(unpack16(glm53_iq1s_grid_p[2u * li]), unpack16(glm53_iq1s_grid_p[2u * li + 1u]));
+    qsm_w[256u + li] = u16vec4(unpack16(glm53_iq1s_grid_p[512u + 2u * li]), unpack16(glm53_iq1s_grid_p[512u + 2u * li + 1u]));
+    qsm_w[512u + li] = u16vec4(
+        float16BitsToUint16(float16_t(bitfieldExtract(int(li), 0, 2))),
+        float16BitsToUint16(float16_t(bitfieldExtract(int(li), 2, 2))),
+        float16BitsToUint16(float16_t(bitfieldExtract(int(li), 4, 2))),
+        float16BitsToUint16(float16_t(bitfieldExtract(int(li), 6, 2)))
+    );
+    barrier();
+#endif
+}
+
+void qsm_decode_h16(uint64_t row, uint t, out f16vec4 w16[8]) {
+#ifdef QSM_IS_IQ4_NL
+    const uint64_t b = row + uint64_t(t) * 18u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    [[unroll]] for (uint g = 0u; g < 4u; g++) {
+        const u16vec2 p = QsmU16x2(b + 2u + 4u * g).v[0];
+        const vec2 a0 = vec2(uint16BitsToFloat16(qsm_w[uint(p.x) & 255u].xy));
+        const vec2 a1 = vec2(uint16BitsToFloat16(qsm_w[uint(p.x) >> 8u].xy));
+        const vec2 a2 = vec2(uint16BitsToFloat16(qsm_w[uint(p.y) & 255u].xy));
+        const vec2 a3 = vec2(uint16BitsToFloat16(qsm_w[uint(p.y) >> 8u].xy));
+        w16[g] = f16vec4(d * vec4(a0.x, a1.x, a2.x, a3.x));
+        w16[g + 4u] = f16vec4(d * vec4(a0.y, a1.y, a2.y, a3.y));
+    }
+#elif defined(QSM_IS_IQ2_XXS)
+    const uint64_t b = row + uint64_t(t >> 3u) * 66u;
+    const uint ib = t & 7u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const u16vec4 qv = QsmU16x4(b + 2u + 8u * ib).v[0];
+    const uint q01 = pack32(qv.xy), aux = pack32(qv.zw);
+    const float scale = 0.125 * d * float(2u * (aux >> 28u) + 1u);
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const uint si = (aux >> (7u * l)) & 0x7fu;
+        const uint qb = si + (si << 12u) + ((bitCount(si) & 1u) << 19u);
+        const uint gi = (q01 >> (8u * l)) & 0xffu;
+        const u16vec4 g0 = qsm_w[2u * gi] ^ u16vec4(
+            unpack16((qb << 15u) & 0x80008000u),
+            unpack16((qb << 14u) & 0x80008000u)
+        );
+        const u16vec4 g1 = qsm_w[2u * gi + 1u] ^ u16vec4(
+            unpack16((qb << 13u) & 0x80008000u),
+            unpack16((qb << 12u) & 0x80008000u)
+        );
+        const vec4 f0 = vec4(uint16BitsToFloat16(g0));
+        const vec4 f1 = vec4(uint16BitsToFloat16(g1));
+        w16[2u * l] = f16vec4(scale * vec4(f0.x, f0.z, f1.x, f1.z));
+        w16[2u * l + 1u] = f16vec4(scale * vec4(f0.y, f0.w, f1.y, f1.w));
+    }
+#elif defined(QSM_IS_IQ2_S)
+    const uint64_t b = row + uint64_t(t >> 3u) * 82u;
+    const uint ib = t & 7u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const uint qs = pack32(QsmU16x2(b + 2u + 4u * ib).v[0]);
+    const uint sg = pack32(QsmU16x2(b + 34u + 4u * ib).v[0]);
+    const uint hs = uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u));
+    const uint scb = uint(U16(b + 74u).v[ib >> 1u]) >> (8u * (ib & 1u));
+    const float dl0 = d * (0.5 + float(scb & 0xfu)) * 0.25;
+    const float dl1 = d * (0.5 + float((scb >> 4u) & 0xfu)) * 0.25;
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const float dl = l < 2u ? dl0 : dl1;
+        const uint g = ((qs >> (8u * l)) & 0xffu) | (((hs & 0xffu) << (8u - 2u * l)) & 0x300u);
+        const uint signs = (sg >> (8u * l)) & 0xffu;
+        const uint p = uint(qsm_w[g >> 2u][g & 3u]);
+        const u16vec4 slo = u16vec4(
+            uint16_t((signs & 1u) << 15u), uint16_t(((signs >> 1u) & 1u) << 15u),
+            uint16_t(((signs >> 2u) & 1u) << 15u), uint16_t(((signs >> 3u) & 1u) << 15u)
+        );
+        const u16vec4 shi = u16vec4(
+            uint16_t(((signs >> 4u) & 1u) << 15u), uint16_t(((signs >> 5u) & 1u) << 15u),
+            uint16_t(((signs >> 6u) & 1u) << 15u), uint16_t(((signs >> 7u) & 1u) << 15u)
+        );
+        w16[2u * l] = f16vec4(dl * vec4(uint16BitsToFloat16(qsm_w[256u + (p & 0xffu)] ^ slo)));
+        w16[2u * l + 1u] = f16vec4(dl * vec4(uint16BitsToFloat16(qsm_w[256u + (p >> 8u)] ^ shi)));
+    }
+#elif defined(QSM_IS_IQ2_XS)
+    const uint64_t b = row + uint64_t(t >> 3u) * 74u;
+    const uint ib = t & 7u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const u16vec4 qv = QsmU16x4(b + 2u + 8u * ib).v[0];
+    const uint scb = (uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u))) & 0xffu;
+    const float dl0 = d * (0.5 + float(scb & 0xfu)) * 0.25;
+    const float dl1 = d * (0.5 + float(scb >> 4u)) * 0.25;
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const float dl = l < 2u ? dl0 : dl1;
+        const uint q = uint(qv[l]);
+        const uint g = q & 511u;
+        const uint s7 = q >> 9u;
+        const uint signs = s7 | ((bitCount(s7) & 1u) << 7u);
+        const uint p = uint(qsm_w[g >> 2u][g & 3u]);
+        const u16vec4 slo = u16vec4(
+            uint16_t((signs & 1u) << 15u), uint16_t(((signs >> 1u) & 1u) << 15u),
+            uint16_t(((signs >> 2u) & 1u) << 15u), uint16_t(((signs >> 3u) & 1u) << 15u)
+        );
+        const u16vec4 shi = u16vec4(
+            uint16_t(((signs >> 4u) & 1u) << 15u), uint16_t(((signs >> 5u) & 1u) << 15u),
+            uint16_t(((signs >> 6u) & 1u) << 15u), uint16_t(((signs >> 7u) & 1u) << 15u)
+        );
+        w16[2u * l] = f16vec4(dl * vec4(uint16BitsToFloat16(qsm_w[128u + (p & 0xffu)] ^ slo)));
+        w16[2u * l + 1u] = f16vec4(dl * vec4(uint16BitsToFloat16(qsm_w[128u + (p >> 8u)] ^ shi)));
+    }
+#elif defined(QSM_IS_IQ1_M)
+    const uint64_t b = row + uint64_t(t >> 3u) * 56u;
+    const uint ib = t & 7u;
+    const u16vec4 sv = QsmU16x4(b + 48u).v[0];
+    const uint dbits = (uint(sv.x) >> 12u) | ((uint(sv.y) >> 8u) & 0x00f0u)
+                     | ((uint(sv.z) >> 4u) & 0x0f00u) | (uint(sv.w) & 0xf000u);
+    const float d = glm53_h2f(dbits);
+    const uint sc = uint(sv[ib >> 1u]);
+    const uint sh = 6u * (ib & 1u);
+    const float dl1 = d * float(2u * ((sc >> sh) & 7u) + 1u);
+    const float dl2 = d * float(2u * ((sc >> (sh + 3u)) & 7u) + 1u);
+    const uint qs = U32(b).v[ib];
+    const uint qh = uint(U16(b + 32u).v[ib]);
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const uint nib = (qh >> (4u * l)) & 0xfu;
+        const uint idx = ((qs >> (8u * l)) & 0xffu) | ((nib & 7u) << 8u);
+        const vec4 del = vec4((nib & 8u) != 0u ? -0.125 : 0.125);
+        const float dl = l < 2u ? dl1 : dl2;
+        const uint p = uint(qsm_w[idx >> 2u][idx & 3u]);
+        w16[2u * l] = f16vec4(dl * (vec4(uint16BitsToFloat16(qsm_w[512u + (p & 0xffu)])) + del));
+        w16[2u * l + 1u] = f16vec4(dl * (vec4(uint16BitsToFloat16(qsm_w[512u + (p >> 8u)])) + del));
+    }
+#elif defined(QSM_IS_IQ1_S)
+    const uint64_t b = row + uint64_t(t >> 3u) * 50u;
+    const uint ib = t & 7u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const uint qh = uint(U16(b + 34u).v[ib]);
+    const float dl = d * float(2u * ((qh >> 12u) & 7u) + 1u);
+    const vec4 del = vec4((qh & 0x8000u) != 0u ? -0.125 : 0.125);
+    const uint qs = pack32(QsmU16x2(b + 2u + 4u * ib).v[0]);
+    [[unroll]] for (uint l = 0u; l < 4u; l++) {
+        const uint idx = ((qs >> (8u * l)) & 0xffu) | (((qh >> (3u * l)) & 7u) << 8u);
+        const uint p = uint(qsm_w[idx >> 2u][idx & 3u]);
+        w16[2u * l] = f16vec4(dl * (vec4(uint16BitsToFloat16(qsm_w[512u + (p & 0xffu)])) + del));
+        w16[2u * l + 1u] = f16vec4(dl * (vec4(uint16BitsToFloat16(qsm_w[512u + (p >> 8u)])) + del));
+    }
+#elif defined(QSM_IS_MXFP4)
+    const uint64_t b = row + uint64_t(t) * 17u;
+    const uint ex = uint(U8(b).v[0]);
+    const float d = uintBitsToFloat(mix((ex - 1u) << 23u, 0x00200000u << ex, ex < 2u));
+    [[unroll]] for (uint q = 0u; q < 4u; q++) {
+        const uint word = uint(U8(b + 1u).v[4u * q])
+            | (uint(U8(b + 1u).v[4u * q + 1u]) << 8u)
+            | (uint(U8(b + 1u).v[4u * q + 2u]) << 16u)
+            | (uint(U8(b + 1u).v[4u * q + 3u]) << 24u);
+        const f16vec2 l02 = qsm_e2m1_pair_h(word);
+        const f16vec2 l13 = qsm_e2m1_pair_h(word >> 8u);
+        const f16vec2 h02 = qsm_e2m1_pair_h(word >> 4u);
+        const f16vec2 h13 = qsm_e2m1_pair_h(word >> 12u);
+        w16[q] = f16vec4(d * vec4(l02.x, l13.x, l02.y, l13.y));
+        w16[q + 4u] = f16vec4(d * vec4(h02.x, h13.x, h02.y, h13.y));
+    }
+#elif defined(QSM_IS_Q8_0)
+    const uint64_t b = row + uint64_t(t) * 34u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    [[unroll]] for (uint g = 0u; g < 4u; g++) {
+        const u16vec4 p = QsmU16x4(b + 2u).v[g];
+        const uint pw0 = pack32(p.xy) ^ 0x80808080u;
+        const uint pw1 = pack32(p.zw) ^ 0x80808080u;
+        const f16vec2 w02 = uint16BitsToFloat16(unpack16(0x64006400u | (pw0 & 0x00ff00ffu))) - f16vec2(1152.0);
+        const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+        const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0);
+        const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+        w16[2u * g] = f16vec4(d * vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y)));
+        w16[2u * g + 1u] = f16vec4(d * vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y)));
+    }
+#elif defined(QSM_IS_BF16)
+    const uint64_t b = row + uint64_t(t) * 64u;
+    [[unroll]] for (uint g = 0u; g < 4u; g++) {
+        const uvec4 v = U32x4(b + 16u * g).v[0];
+        w16[2u * g] = f16vec4(qsm_bf16_vec4(v.xy));
+        w16[2u * g + 1u] = f16vec4(qsm_bf16_vec4(v.zw));
+    }
+#else
+    float wf[32];
+    glm53_decode(QSM_TYPE, row, t, wf);
+    [[unroll]] for (uint g = 0u; g < 8u; g++) {
+        w16[g] = f16vec4(wf[4u * g], wf[4u * g + 1u], wf[4u * g + 2u], wf[4u * g + 3u]);
+    }
+#endif
+}
+
+// Accumulates one 32-element K-block of `w_row` against preloaded `xr`
+// (4 rows, 1 U32x2 load/lane) into `acc[4]`, with FP32 overflow fallback.
+void qsm_acc4_block(
+    uint64_t w_row,
+    uint64_t x_row,
+    uint k0,
+    uint q,
+    f16vec4 xr,
+    inout float acc[4]
+) {
+    f16vec4 w16[8];
+    qsm_decode_h16(w_row, k0 >> 5u, w16);
+    float16_t a16[4];
+    [[unroll]] for (uint i = 0u; i < 4u; i++) a16[i] = float16_t(0.0);
+    [[unroll]] for (uint k = 0u; k < 32u; k++) {
+        const float16_t wk = w16[k >> 2u][k & 3u];
+        const uint src_base = 4u * (k >> 2u);
+        const float16_t xv = xr[k & 3u];
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            a16[i] = fma(wk, subgroupBroadcast(xv, i + src_base), a16[i]);
+        }
+    }
+    bool ovf = false;
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        ovf = ovf || isinf(a16[i]) || isnan(a16[i]);
+    }
+    uint ovf_u = ovf ? 1u : 0u;
+    ovf_u |= subgroupShuffleXor(ovf_u, 1u);
+    ovf_u |= subgroupShuffleXor(ovf_u, 2u);
+    const bool ovf4 = ovf_u != 0u;
+    if (subgroupAny(ovf4)) {
+        float w[32];
+        glm53_decode(QSM_TYPE, w_row, k0 >> 5u, w);
+        const vec4 xf = qsm_bf16_vec4(U32x2(x_row + 2u * (k0 + 4u * q)).v[0]);
+        for (uint k = 0u; k < 32u; k++) {
+            const float wk = w[k];
+            const uint src_base = 4u * (k >> 2u);
+            const float xv = xf[k & 3u];
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                const float xb = subgroupBroadcast(xv, i + src_base);
+                acc[i] = ovf4 ? fma(wk, xb, acc[i]) : acc[i];
+            }
+        }
+        if (!ovf4) {
+            [[unroll]] for (uint i = 0u; i < 4u; i++) acc[i] += float(a16[i]);
+        }
+    } else {
+        [[unroll]] for (uint i = 0u; i < 4u; i++) acc[i] += float(a16[i]);
+    }
+}
+
+void qsm_expert_4(uint n0, uint rows, uint64_t W, uint64_t W_up, uint N, uint K, uint row_bytes) {
+    qsm_init_lut();
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID;
+    const uint half_sg = sg >> 2u;
+    const uint col = 32u * (sg & 3u) + lane;
+    const uint clamped_col = min(col, N - n0 - 1u);
+#ifdef QSM_GATE_UP
+    const uint64_t w_row = (half_sg == 0u ? W : W_up) + uint64_t(clamped_col) * row_bytes;
+#else
+    const uint64_t w_row = W + uint64_t(clamped_col) * row_bytes;
+#endif
+    const uint64_t x_row = arg(0) + 2u * qsm_x_row(min(lane & 3u, rows - 1u));
+    const uint q = lane >> 2u;
+    float acc[4];
+    [[unroll]] for (uint i = 0u; i < 4u; i++) acc[i] = 0.0;
+#ifdef QSM_GATE_UP
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        const vec4 xf = qsm_bf16_vec4(U32x2(x_row + 2u * (k0 + 4u * q)).v[0]);
+        const f16vec4 xr = f16vec4(clamp(xf, vec4(-65504.0), vec4(65504.0)));
+        qsm_acc4_block(w_row, x_row, k0, q, xr, acc);
+    }
+    barrier();
+    if (half_sg == 1u) {
+        qsm_w[col] = u16vec4(bf16_bits(acc[0]), bf16_bits(acc[1]), bf16_bits(acc[2]), bf16_bits(acc[3]));
+    }
+    barrier();
+    if (half_sg != 0u || n0 + col >= N) return;
+    const u16vec4 up_bits = qsm_w[col];
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        if (i < rows) {
+            const float g = bf16_value(bf16_bits(acc[i]));
+            const float u = bf16_value(up_bits[i]);
+            const float val = (g / (1.0 + exp(-g))) * u;
+            U16(arg(2) + 2u * (qsm_y_row(i) + n0 + col)).v[0] = bf16_bits(val);
+        }
+    }
+#else
+    for (uint k0 = 32u * half_sg; k0 < K; k0 += 64u) {
+        const vec4 xf = qsm_bf16_vec4(U32x2(x_row + 2u * (k0 + 4u * q)).v[0]);
+        const f16vec4 xr = f16vec4(clamp(xf, vec4(-65504.0), vec4(65504.0)));
+        qsm_acc4_block(w_row, x_row, k0, q, xr, acc);
+    }
+    barrier();
+    if (half_sg == 1u) {
+        qsm_w[2u * col] = u16vec4(unpack16(floatBitsToUint(acc[0])), unpack16(floatBitsToUint(acc[1])));
+        qsm_w[2u * col + 1u] = u16vec4(unpack16(floatBitsToUint(acc[2])), unpack16(floatBitsToUint(acc[3])));
+    }
+    barrier();
+    if (half_sg != 0u || n0 + col >= N) return;
+    const u16vec4 p0 = qsm_w[2u * col];
+    const u16vec4 p1 = qsm_w[2u * col + 1u];
+    const float o[4] = float[4](
+        uintBitsToFloat(pack32(p0.xy)),
+        uintBitsToFloat(pack32(p0.zw)),
+        uintBitsToFloat(pack32(p1.xy)),
+        uintBitsToFloat(pack32(p1.zw))
+    );
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        if (i < rows) {
+            U16(arg(2) + 2u * (qsm_y_row(i) + n0 + col)).v[0] = bf16_bits(acc[i] + o[i]);
+        }
+    }
+#endif
+}
+
+// Accumulates one 32-element K-block of `w_row` against preloaded `xr[2]`
+// (8 rows) into `acc[8]`, with FP32 overflow fallback.
+void qsm_acc16_block(
+    uint64_t w_row,
+    uint64_t x_row,
+    uint k0,
+    uint q,
+    in f16vec4 xr[2],
+    inout float acc[8]
+) {
+    f16vec4 w16[8];
+    qsm_decode_h16(w_row, k0 >> 5u, w16);
+    float16_t a16[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) a16[i] = float16_t(0.0);
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        [[unroll]] for (uint k = 0u; k < 16u; k++) {
+            const float16_t wk = w16[4u * h + (k >> 2u)][k & 3u];
+            const uint src_base = 8u * (k >> 2u);
+            const float16_t xv = xr[h][k & 3u];
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                a16[i] = fma(wk, subgroupBroadcast(xv, i + src_base), a16[i]);
+            }
+        }
+    }
+    bool ovf = false;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        ovf = ovf || isinf(a16[i]) || isnan(a16[i]);
+    }
+    uint ovf_u = ovf ? 1u : 0u;
+    ovf_u |= subgroupShuffleXor(ovf_u, 1u);
+    ovf_u |= subgroupShuffleXor(ovf_u, 2u);
+    const bool ovf4 = ovf_u != 0u;
+    if (subgroupAny(ovf4)) {
+        float w[32];
+        glm53_decode(QSM_TYPE, w_row, k0 >> 5u, w);
+        for (uint h = 0u; h < 2u; h++) {
+            const vec4 xf = qsm_bf16_vec4(U32x2(x_row + 2u * (k0 + 16u * h + 4u * q)).v[0]);
+            for (uint k = 0u; k < 16u; k++) {
+                const float wk = w[16u * h + k];
+                const uint src_base = 8u * (k >> 2u);
+                const float xv = xf[k & 3u];
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    const float xb = subgroupBroadcast(xv, i + src_base);
+                    acc[i] = ovf4 ? fma(wk, xb, acc[i]) : acc[i];
+                }
+            }
+        }
+        if (!ovf4) {
+            [[unroll]] for (uint i = 0u; i < 8u; i++) acc[i] += float(a16[i]);
+        }
+    } else {
+        [[unroll]] for (uint i = 0u; i < 8u; i++) acc[i] += float(a16[i]);
+    }
+}
+
+void qsm_expert_8(uint n0, uint rows, uint64_t W, uint64_t W_up, uint N, uint K, uint row_bytes) {
+    qsm_init_lut();
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID;
+    const uint half_sg = sg >> 2u;
+    const uint col = 32u * (sg & 3u) + lane;
+    const uint clamped_col = min(col, N - n0 - 1u);
+#ifdef QSM_GATE_UP
+    const uint64_t w_row = (half_sg == 0u ? W : W_up) + uint64_t(clamped_col) * row_bytes;
+#else
+    const uint64_t w_row = W + uint64_t(clamped_col) * row_bytes;
+#endif
+    const uint64_t x_row = arg(0) + 2u * qsm_x_row(min(lane & 7u, rows - 1u));
+    const uint q = lane >> 3u;
+    float acc[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) acc[i] = 0.0;
+#ifdef QSM_GATE_UP
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        f16vec4 xr[2];
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            const vec4 xf = qsm_bf16_vec4(U32x2(x_row + 2u * (k0 + 16u * h + 4u * q)).v[0]);
+            xr[h] = f16vec4(clamp(xf, vec4(-65504.0), vec4(65504.0)));
+        }
+        qsm_acc16_block(w_row, x_row, k0, q, xr, acc);
+    }
+    barrier();
+    if (half_sg == 1u) {
+        qsm_w[2u * col] = u16vec4(bf16_bits(acc[0]), bf16_bits(acc[1]), bf16_bits(acc[2]), bf16_bits(acc[3]));
+        qsm_w[2u * col + 1u] = u16vec4(bf16_bits(acc[4]), bf16_bits(acc[5]), bf16_bits(acc[6]), bf16_bits(acc[7]));
+    }
+    barrier();
+    if (half_sg != 0u || n0 + col >= N) return;
+    const u16vec4 up0 = qsm_w[2u * col];
+    const u16vec4 up1 = qsm_w[2u * col + 1u];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        if (i < rows) {
+            const float g = bf16_value(bf16_bits(acc[i]));
+            const float u = bf16_value(i < 4u ? up0[i] : up1[i - 4u]);
+            const float val = (g / (1.0 + exp(-g))) * u;
+            U16(arg(2) + 2u * (qsm_y_row(i) + n0 + col)).v[0] = bf16_bits(val);
+        }
+    }
+#else
+    for (uint k0 = 32u * half_sg; k0 < K; k0 += 64u) {
+        f16vec4 xr[2];
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            const vec4 xf = qsm_bf16_vec4(U32x2(x_row + 2u * (k0 + 16u * h + 4u * q)).v[0]);
+            xr[h] = f16vec4(clamp(xf, vec4(-65504.0), vec4(65504.0)));
+        }
+        qsm_acc16_block(w_row, x_row, k0, q, xr, acc);
+    }
+    barrier();
+    if (half_sg == 1u) {
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            qsm_w[4u * col + i] = u16vec4(
+                unpack16(floatBitsToUint(acc[2u * i])),
+                unpack16(floatBitsToUint(acc[2u * i + 1u]))
+            );
+        }
+    }
+    barrier();
+    if (half_sg != 0u || n0 + col >= N) return;
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        const u16vec4 p = qsm_w[4u * col + i];
+        if (2u * i < rows) {
+            U16(arg(2) + 2u * (qsm_y_row(2u * i) + n0 + col)).v[0] =
+                bf16_bits(acc[2u * i] + uintBitsToFloat(pack32(p.xy)));
+        }
+        if (2u * i + 1u < rows) {
+            U16(arg(2) + 2u * (qsm_y_row(2u * i + 1u) + n0 + col)).v[0] =
+                bf16_bits(acc[2u * i + 1u] + uintBitsToFloat(pack32(p.zw)));
+        }
+    }
+#endif
+}
+
+void qsm_expert_16(uint n0, uint rows, uint64_t W, uint64_t W_up, uint N, uint K, uint row_bytes) {
+    qsm_init_lut();
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID;
+    const uint m0 = 8u * (sg >> 2u);
+    if (m0 >= rows) return;
+    const uint col = 32u * (sg & 3u) + lane;
+    const uint clamped_col = min(col, N - n0 - 1u);
+    const uint64_t w_row = W + uint64_t(clamped_col) * row_bytes;
+#ifdef QSM_GATE_UP
+    const uint64_t wu_row = W_up + uint64_t(clamped_col) * row_bytes;
+#endif
+    const uint64_t x_row = arg(0) + 2u * qsm_x_row(min(m0 + (lane & 7u), rows - 1u));
+    const uint q = lane >> 3u;
+    float acc[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) acc[i] = 0.0;
+#ifdef QSM_GATE_UP
+    float acc_u[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) acc_u[i] = 0.0;
+#endif
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        f16vec4 xr[2];
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            const vec4 xf = qsm_bf16_vec4(U32x2(x_row + 2u * (k0 + 16u * h + 4u * q)).v[0]);
+            xr[h] = f16vec4(clamp(xf, vec4(-65504.0), vec4(65504.0)));
+        }
+        qsm_acc16_block(w_row, x_row, k0, q, xr, acc);
+#ifdef QSM_GATE_UP
+        qsm_acc16_block(wu_row, x_row, k0, q, xr, acc_u);
+#endif
+    }
+    if (n0 + col >= N) return;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        if (m0 + i < rows) {
+#ifdef QSM_GATE_UP
+            const float g = bf16_value(bf16_bits(acc[i]));
+            const float u = bf16_value(bf16_bits(acc_u[i]));
+            const float val = (g / (1.0 + exp(-g))) * u;
+#else
+            const float val = acc[i];
+#endif
+            U16(arg(2) + 2u * (qsm_y_row(m0 + i) + n0 + col)).v[0] = bf16_bits(val);
+        }
+    }
+}
+
+void qsm_acc32_block(
+    uint64_t w_row,
+    uint64_t x_row,
+    uint k0,
+    uint half_lane,
+    in f16vec4 xr[4],
+    inout float acc[16]
+) {
+    f16vec4 w16[8];
+    qsm_decode_h16(w_row, k0 >> 5u, w16);
+    float16_t a16[16];
+    [[unroll]] for (uint i = 0u; i < 16u; i++) a16[i] = float16_t(0.0);
+    [[unroll]] for (uint h = 0u; h < 4u; h++) {
+        [[unroll]] for (uint k = 0u; k < 8u; k++) {
+            const float16_t wk = w16[2u * h + (k >> 2u)][k & 3u];
+            const uint src_base = 16u * (k >> 2u);
+            const float16_t xv = xr[h][k & 3u];
+            [[unroll]] for (uint i = 0u; i < 16u; i++) {
+                a16[i] = fma(wk, subgroupBroadcast(xv, i + src_base), a16[i]);
+            }
+        }
+    }
+    bool ovf_lo = false, ovf_hi = false;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        ovf_lo = ovf_lo || isinf(a16[i]) || isnan(a16[i]);
+        ovf_hi = ovf_hi || isinf(a16[i + 8u]) || isnan(a16[i + 8u]);
+    }
+    uint ovf_m = (ovf_lo ? 1u : 0u) | (ovf_hi ? 2u : 0u);
+    ovf_m |= subgroupShuffleXor(ovf_m, 1u);
+    ovf_m |= subgroupShuffleXor(ovf_m, 2u);
+    const bool ovf4_lo = (ovf_m & 1u) != 0u;
+    const bool ovf4_hi = (ovf_m & 2u) != 0u;
+    if (subgroupAny(ovf_m != 0u)) {
+        float w[32];
+        glm53_decode(QSM_TYPE, w_row, k0 >> 5u, w);
+        for (uint h = 0u; h < 4u; h++) {
+            const vec4 xf = qsm_bf16_vec4(U32x2(x_row + 2u * (k0 + 8u * h + 4u * half_lane)).v[0]);
+            for (uint k = 0u; k < 8u; k++) {
+                const float wk = w[8u * h + k];
+                const uint src_base = 16u * (k >> 2u);
+                const float xv = xf[k & 3u];
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    const float xb = subgroupBroadcast(xv, i + src_base);
+                    acc[i] = ovf4_lo ? fma(wk, xb, acc[i]) : acc[i];
+                }
+                [[unroll]] for (uint i = 8u; i < 16u; i++) {
+                    const float xb = subgroupBroadcast(xv, i + src_base);
+                    acc[i] = ovf4_hi ? fma(wk, xb, acc[i]) : acc[i];
+                }
+            }
+        }
+        if (!ovf4_lo) {
+            [[unroll]] for (uint i = 0u; i < 8u; i++) acc[i] += float(a16[i]);
+        }
+        if (!ovf4_hi) {
+            [[unroll]] for (uint i = 8u; i < 16u; i++) acc[i] += float(a16[i]);
+        }
+    } else {
+        [[unroll]] for (uint i = 0u; i < 16u; i++) acc[i] += float(a16[i]);
+    }
+}
+
+void qsm_expert_32(uint n0, uint rows, uint64_t W, uint64_t W_up, uint N, uint K, uint row_bytes) {
+    qsm_init_lut();
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID;
+    const uint m0 = 16u * (sg >> 2u);
+    if (m0 >= rows) return;
+    const uint col = 32u * (sg & 3u) + lane;
+    const uint clamped_col = min(col, N - n0 - 1u);
+    const uint64_t w_row = W + uint64_t(clamped_col) * row_bytes;
+#ifdef QSM_GATE_UP
+    const uint64_t wu_row = W_up + uint64_t(clamped_col) * row_bytes;
+#endif
+    const uint64_t x_row = arg(0) + 2u * qsm_x_row(min(m0 + (lane & 15u), rows - 1u));
+    const uint half_lane = lane >> 4u;
+    float acc[16];
+    [[unroll]] for (uint i = 0u; i < 16u; i++) acc[i] = 0.0;
+#ifdef QSM_GATE_UP
+    float acc_u[16];
+    [[unroll]] for (uint i = 0u; i < 16u; i++) acc_u[i] = 0.0;
+#endif
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        f16vec4 xr[4];
+        [[unroll]] for (uint h = 0u; h < 4u; h++) {
+            const vec4 xf = qsm_bf16_vec4(U32x2(x_row + 2u * (k0 + 8u * h + 4u * half_lane)).v[0]);
+            xr[h] = f16vec4(clamp(xf, vec4(-65504.0), vec4(65504.0)));
+        }
+        qsm_acc32_block(w_row, x_row, k0, half_lane, xr, acc);
+#ifdef QSM_GATE_UP
+        qsm_acc32_block(wu_row, x_row, k0, half_lane, xr, acc_u);
+#endif
+    }
+    if (n0 + col >= N) return;
+    [[unroll]] for (uint i = 0u; i < 16u; i++) {
+        if (m0 + i < rows) {
+#ifdef QSM_GATE_UP
+            const float g = bf16_value(bf16_bits(acc[i]));
+            const float u = bf16_value(bf16_bits(acc_u[i]));
+            const float val = (g / (1.0 + exp(-g))) * u;
+#else
+            const float val = acc[i];
+#endif
+            U16(arg(2) + 2u * (qsm_y_row(m0 + i) + n0 + col)).v[0] = bf16_bits(val);
+        }
+    }
+}
+
+void qsm_tile64_step(
+    uint tid,
+    uint sg,
+    uint lane,
+    uint rows,
+    uint n0,
+    uint N,
+    uint k0,
+    uint row_bytes,
+    uint64_t W_mat,
+    inout vec4 acc[8]
+) {
+    if (tid < 128u) {
+        const uint64_t w_row = W_mat + uint64_t(min(tid, N - 1u - n0)) * row_bytes;
+        float wf[32];
+        glm53_decode(QSM_TYPE, w_row, k0 >> 5u, wf);
+        [[unroll]] for (uint k = 0u; k < 32u; k++) {
+            qsm_w[k * 33u + (tid >> 2u)][tid & 3u] = float16BitsToUint16(float16_t(wf[k]));
+        }
+    }
+    barrier();
+    const uint m_lo = 8u * sg;
+    if (m_lo < rows) {
+        f16vec4 a16[8];
+        [[unroll]] for (uint i = 0u; i < 8u; i++) a16[i] = f16vec4(0.0);
+        [[unroll]] for (uint k = 0u; k < 32u; k++) {
+            const f16vec4 w = uint16BitsToFloat16(qsm_w[k * 33u + lane]);
+            const f16vec4 xa = qsm_x[k * 17u + 2u * sg];
+            const f16vec4 xb = qsm_x[k * 17u + 2u * sg + 1u];
+            a16[0] = fma(f16vec4(xa.x), w, a16[0]);
+            a16[1] = fma(f16vec4(xa.y), w, a16[1]);
+            a16[2] = fma(f16vec4(xa.z), w, a16[2]);
+            a16[3] = fma(f16vec4(xa.w), w, a16[3]);
+            a16[4] = fma(f16vec4(xb.x), w, a16[4]);
+            a16[5] = fma(f16vec4(xb.y), w, a16[5]);
+            a16[6] = fma(f16vec4(xb.z), w, a16[6]);
+            a16[7] = fma(f16vec4(xb.w), w, a16[7]);
+        }
+        bool ovf = false;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
+            ovf = ovf || any(isinf(a16[i])) || any(isnan(a16[i]));
+        }
+        if (ovf) {
+            const uint col_base = 4u * lane;
+            for (uint c = 0u; c < 4u; c++) {
+                const uint64_t cw = W_mat + uint64_t(min(col_base + c, N - 1u - n0)) * row_bytes;
+                float wc[32];
+                glm53_decode(QSM_TYPE, cw, k0 >> 5u, wc);
+                for (uint i = 0u; i < 8u; i++) {
+                    const uint64_t xp = arg(0) + 2u * (qsm_x_row(min(m_lo + i, rows - 1u)) + k0);
+                    float s = acc[i][c];
+                    for (uint q = 0u; q < 4u; q++) {
+                        const uvec4 rx = U32x4(xp + 16u * q).v[0];
+                        const vec4 x0 = qsm_bf16_vec4(rx.xy);
+                        const vec4 x1 = qsm_bf16_vec4(rx.zw);
+                        s = fma(wc[8u * q + 0u], x0.x, s); s = fma(wc[8u * q + 1u], x0.y, s);
+                        s = fma(wc[8u * q + 2u], x0.z, s); s = fma(wc[8u * q + 3u], x0.w, s);
+                        s = fma(wc[8u * q + 4u], x1.x, s); s = fma(wc[8u * q + 5u], x1.y, s);
+                        s = fma(wc[8u * q + 6u], x1.z, s); s = fma(wc[8u * q + 7u], x1.w, s);
+                    }
+                    acc[i][c] = s;
+                }
+            }
+        } else {
+            [[unroll]] for (uint i = 0u; i < 8u; i++) acc[i] += vec4(a16[i]);
+        }
+    }
+    barrier();
+}
+
+void qsm_tile_64(uint n0, uint rows, uint64_t W, uint64_t W_up, uint N, uint K, uint row_bytes) {
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint tid = sg * 32u + lane;
+    const uint m_lo = 8u * sg;
+    const uint xm = tid >> 2u;
+    const uint xk = (tid & 3u) * 8u;
+    const uint64_t x_load = arg(0) + 2u * (qsm_x_row(min(xm, rows - 1u)) + xk);
+
+    vec4 acc[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) acc[i] = vec4(0.0);
+#ifdef QSM_GATE_UP
+    vec4 acc_u[8];
+    [[unroll]] for (uint i = 0u; i < 8u; i++) acc_u[i] = vec4(0.0);
+#endif
+
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        const uvec4 raw_x = U32x4(x_load + 2u * uint64_t(k0)).v[0];
+        const f16vec4 xv0 = f16vec4(clamp(qsm_bf16_vec4(raw_x.xy), vec4(-65504.0), vec4(65504.0)));
+        const f16vec4 xv1 = f16vec4(clamp(qsm_bf16_vec4(raw_x.zw), vec4(-65504.0), vec4(65504.0)));
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            qsm_x[(xk + k) * 17u + (xm >> 2u)][xm & 3u] = xv0[k];
+            qsm_x[(xk + 4u + k) * 17u + (xm >> 2u)][xm & 3u] = xv1[k];
+        }
+        qsm_tile64_step(tid, sg, lane, rows, n0, N, k0, row_bytes, W, acc);
+#ifdef QSM_GATE_UP
+        qsm_tile64_step(tid, sg, lane, rows, n0, N, k0, row_bytes, W_up, acc_u);
+#endif
+    }
+
+    const uint n = n0 + 4u * lane;
+    if (n >= N) return;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        const uint r = m_lo + i;
+        if (r < rows) {
+            const uint64_t y_base = arg(2) + 2u * (qsm_y_row(r) + n);
+            for (uint c = 0u; c < min(4u, N - n); c++) {
+#ifdef QSM_GATE_UP
+                const float g = bf16_value(bf16_bits(acc[i][c]));
+                const float u = bf16_value(bf16_bits(acc_u[i][c]));
+                const float val = (g / (1.0 + exp(-g))) * u;
+#else
+                const float val = acc[i][c];
+#endif
+                U16(y_base + 2u * c).v[0] = bf16_bits(val);
+            }
+        }
+    }
+}
+
+void main() {
+    if (gl_WorkGroupID.y >= U32(arg(5)).v[0]) return;
+    const uint expert = U32(arg(4)).v[3u * gl_WorkGroupID.y];
+    qsm_first = U32(arg(4)).v[3u * gl_WorkGroupID.y + 1u];
+    const uint rows = U32(arg(4)).v[3u * gl_WorkGroupID.y + 2u];
+    if (rows == 0u) return;
+
+    const uint N = arg_u32(7);
+    const uint K = arg_u32(8);
+    const uint row_bytes = arg_u32(9);
+    qsm_x_div = arg_u32(10);
+    qsm_ldx = arg_u32(11);
+    qsm_ldy = arg_u32(12);
+
+    const uint n0 = gl_WorkGroupID.x * 128u;
+    if (n0 >= N) return;
+    const uint64_t expert_off = (uint64_t(expert) * N + n0) * row_bytes;
+    const uint64_t W = arg(1) + expert_off;
+#ifdef QSM_GATE_UP
+    const uint64_t W_up = arg(6) + expert_off;
+#else
+    const uint64_t W_up = 0ul;
+#endif
+
+    if (rows <= 4u) {
+        qsm_expert_4(n0, rows, W, W_up, N, K, row_bytes);
+    } else if (rows <= 8u) {
+        qsm_expert_8(n0, rows, W, W_up, N, K, row_bytes);
+    } else if (rows <= 16u) {
+        qsm_expert_16(n0, rows, W, W_up, N, K, row_bytes);
+    } else if (rows <= 32u) {
+        qsm_expert_32(n0, rows, W, W_up, N, K, row_bytes);
+    } else {
+        qsm_tile_64(n0, rows, W, W_up, N, K, row_bytes);
+    }
+}
+#endif

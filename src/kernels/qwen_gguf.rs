@@ -19,6 +19,41 @@ const SOURCE: &str = "";
 /// Activation rows a GEMV takes at once.
 pub const GEMV_MAX_ROWS: usize = 4;
 
+/// Whether the G16 / non-matrix-unit fast kernels (`qwen_gguf_g16.comp`)
+/// are enabled for this context (on whenever the device lacks matrix units,
+/// unless `LILY_G16_KERNELS=0` is set for A/B testing).
+pub(crate) fn use_g16_kernels(ctx: &MetalContext) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !ctx.matrix_units()
+        && *ENABLED.get_or_init(|| {
+            std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0")
+        })
+}
+
+fn g16_gemv_name(ty: GgmlType, k: usize, m: usize) -> Option<&'static str> {
+    macro_rules! rows {
+        ($t:literal) => {
+            [
+                concat!("qg_g16_gemv_", $t, "_m1"),
+                concat!("qg_g16_gemv_", $t, "_m2"),
+                concat!("qg_g16_gemv_", $t, "_m3"),
+                concat!("qg_g16_gemv_", $t, "_m4"),
+            ]
+        };
+    }
+    const NAMES: [[&str; GEMV_MAX_ROWS]; 5] =
+        [rows!("q4_k"), rows!("q5_k"), rows!("q6_k"), rows!("q8_0"), rows!("bf16")];
+    let t = match ty {
+        GgmlType::Q4K if k.is_multiple_of(256) => 0,
+        GgmlType::Q5K if k.is_multiple_of(256) => 1,
+        GgmlType::Q6K if k.is_multiple_of(256) => 2,
+        GgmlType::Q8_0 if k.is_multiple_of(32) => 3,
+        GgmlType::Bf16 if k.is_multiple_of(32) => 4,
+        _ => return None,
+    };
+    NAMES[t].get(m.checked_sub(1)?).copied()
+}
+
 fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
     macro_rules! rows {
         ($t:literal) => {
@@ -90,7 +125,22 @@ pub fn gemv_sets(
     // subgroups split their tasks (see the kernel).
     let total_rows: usize = sets.iter().map(|(w, _)| w.rows).sum();
     let split = if total_rows < 1024 * width / 32 && tasks >= 128 { 8 } else { 1 };
-    let rows_per_tg = if split > 1 { 32 / width } else { 8 * (32 / width) };
+    let g16_name = if use_g16_kernels(ctx)
+        && split == 1
+        && total_rows >= 32
+        && x_row_stride.is_multiple_of(4)
+    {
+        g16_gemv_name(w0.ty, k, m)
+    } else {
+        None
+    };
+    let rows_per_tg = if g16_name.is_some() {
+        32
+    } else if split > 1 {
+        32 / width
+    } else {
+        8 * (32 / width)
+    };
     let mut groups = 0;
     let mut bf_mask = 0usize;
     for (s, &(w, y)) in sets.iter().enumerate() {
@@ -113,7 +163,11 @@ pub fn gemv_sets(
     }
     let row_bytes = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.row_bytes));
     let rows = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.rows));
-    let pipeline = ctx.pipeline(gemv_name(w0.ty, m)?, SOURCE, MslVersion::V3_1)?;
+    let name = match g16_name {
+        Some(n) => n,
+        None => gemv_name(w0.ty, m)?,
+    };
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &bindings,
@@ -431,38 +485,56 @@ pub fn moe_gate_up(
         act.dtype() == DType::BF16 && act.numel() >= m * used * ff,
         "expert activations"
     );
-    // Rows of 16 x 32 x n values take the two-rows-a-subgroup kernels.
-    let pair = gate.cols.is_multiple_of(512) && !old_moe();
-    let name = match (gate.ty, pair) {
-        (GgmlType::Iq2Xxs, false) => "qg_moe_gate_up_iq2_xxs",
-        (GgmlType::Q4K, false) => "qg_moe_gate_up_q4_k",
-        (GgmlType::Q8_0, false) => "qg_moe_gate_up_q8_0",
-        (GgmlType::Q6K, false) => "qg_moe_gate_up_q6_k",
-        (GgmlType::Q5K, false) => "qg_moe_gate_up_q5_k",
-        (GgmlType::Iq4Xs, false) => "qg_moe_gate_up_iq4_xs",
-        (GgmlType::Iq4Nl, false) => "qg_moe_gate_up_iq4_nl",
-        (GgmlType::Iq3Xxs, false) => "qg_moe_gate_up_iq3_xxs",
-        (GgmlType::Iq2S, false) => "qg_moe_gate_up_iq2_s",
-        (GgmlType::Iq2Xs, false) => "qg_moe_gate_up_iq2_xs",
-        (GgmlType::Iq1M, false) => "qg_moe_gate_up_iq1_m",
-        (GgmlType::Iq1S, false) => "qg_moe_gate_up_iq1_s",
-        (GgmlType::Bf16, false) => "qg_moe_gate_up_bf16",
-        (GgmlType::Iq2Xxs, true) => "qg_moe_gate_up2_iq2_xxs",
-        (GgmlType::Q4K, true) => "qg_moe_gate_up2_q4_k",
-        (GgmlType::Q8_0, true) => "qg_moe_gate_up2_q8_0",
-        (GgmlType::Q6K, true) => "qg_moe_gate_up2_q6_k",
-        (GgmlType::Q5K, true) => "qg_moe_gate_up2_q5_k",
-        (GgmlType::Iq4Xs, true) => "qg_moe_gate_up2_iq4_xs",
-        (GgmlType::Iq4Nl, true) => "qg_moe_gate_up2_iq4_nl",
-        (GgmlType::Iq3Xxs, true) => "qg_moe_gate_up2_iq3_xxs",
-        (GgmlType::Iq2S, true) => "qg_moe_gate_up2_iq2_s",
-        (GgmlType::Iq2Xs, true) => "qg_moe_gate_up2_iq2_xs",
-        (GgmlType::Iq1M, true) => "qg_moe_gate_up2_iq1_m",
-        (GgmlType::Iq1S, true) => "qg_moe_gate_up2_iq1_s",
-        (GgmlType::Bf16, true) => "qg_moe_gate_up2_bf16",
-        (other, _) => anyhow::bail!("no Qwen expert gate/up over {other:?}"),
+    // Non-matrix-unit IQ gate/up: shared-memory LUTs and 8 lanes/row (32 rows/WG).
+    let g16_iq = if use_g16_kernels(ctx) && !old_moe() && gate.cols.is_multiple_of(256)
+    {
+        match gate.ty {
+            GgmlType::Iq2Xxs => Some("qg_g16_moe_gate_up_iq2_xxs"),
+            GgmlType::Iq1M => Some("qg_g16_moe_gate_up_iq1_m"),
+            GgmlType::Iq2Xs => Some("qg_g16_moe_gate_up_iq2_xs"),
+            GgmlType::Iq2S => Some("qg_g16_moe_gate_up_iq2_s"),
+            GgmlType::Iq1S => Some("qg_g16_moe_gate_up_iq1_s"),
+            _ => None,
+        }
+    } else {
+        None
     };
-    let rows_per_group = if pair { 16 } else { 8 };
+    let (name, rows_per_group) = if let Some(n) = g16_iq {
+        (n, 64)
+    } else {
+        // Rows of 16 x 32 x n values take the two-rows-a-subgroup kernels.
+        let pair = gate.cols.is_multiple_of(512) && !old_moe();
+        let n = match (gate.ty, pair) {
+            (GgmlType::Iq2Xxs, false) => "qg_moe_gate_up_iq2_xxs",
+            (GgmlType::Q4K, false) => "qg_moe_gate_up_q4_k",
+            (GgmlType::Q8_0, false) => "qg_moe_gate_up_q8_0",
+            (GgmlType::Q6K, false) => "qg_moe_gate_up_q6_k",
+            (GgmlType::Q5K, false) => "qg_moe_gate_up_q5_k",
+            (GgmlType::Iq4Xs, false) => "qg_moe_gate_up_iq4_xs",
+            (GgmlType::Iq4Nl, false) => "qg_moe_gate_up_iq4_nl",
+            (GgmlType::Iq3Xxs, false) => "qg_moe_gate_up_iq3_xxs",
+            (GgmlType::Iq2S, false) => "qg_moe_gate_up_iq2_s",
+            (GgmlType::Iq2Xs, false) => "qg_moe_gate_up_iq2_xs",
+            (GgmlType::Iq1M, false) => "qg_moe_gate_up_iq1_m",
+            (GgmlType::Iq1S, false) => "qg_moe_gate_up_iq1_s",
+            (GgmlType::Bf16, false) => "qg_moe_gate_up_bf16",
+            (GgmlType::Iq2Xxs, true) => "qg_moe_gate_up2_iq2_xxs",
+            (GgmlType::Q4K, true) => "qg_moe_gate_up2_q4_k",
+            (GgmlType::Q8_0, true) => "qg_moe_gate_up2_q8_0",
+            (GgmlType::Q6K, true) => "qg_moe_gate_up2_q6_k",
+            (GgmlType::Q5K, true) => "qg_moe_gate_up2_q5_k",
+            (GgmlType::Iq4Xs, true) => "qg_moe_gate_up2_iq4_xs",
+            (GgmlType::Iq4Nl, true) => "qg_moe_gate_up2_iq4_nl",
+            (GgmlType::Iq3Xxs, true) => "qg_moe_gate_up2_iq3_xxs",
+            (GgmlType::Iq2S, true) => "qg_moe_gate_up2_iq2_s",
+            (GgmlType::Iq2Xs, true) => "qg_moe_gate_up2_iq2_xs",
+            (GgmlType::Iq1M, true) => "qg_moe_gate_up2_iq1_m",
+            (GgmlType::Iq1S, true) => "qg_moe_gate_up2_iq1_s",
+            (GgmlType::Bf16, true) => "qg_moe_gate_up2_bf16",
+            (other, _) => anyhow::bail!("no Qwen expert gate/up over {other:?}"),
+        };
+        (n, if pair { 16 } else { 8 })
+    };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -527,7 +599,22 @@ pub fn moe_down(
     // 640 activations (Qwen3.8): three slots a round where down3 exists.
     // 512 activations (Qwen4-35B-A3B): two slots a round (16 lanes each,
     // zero idle lanes) for every down type.
-    let (name, packed) = if ff == 640
+    // Non-matrix-unit IQ down/combine: shared-memory LUTs, 2 output rows/subgroup
+    // (16 rows/WG), and 4 slots/round (8 lanes/slot) for F a multiple of 256.
+    let (name, packed, rows_per_group) = if use_g16_kernels(ctx)
+        && ff.is_multiple_of(256)
+        && m <= 4
+        && !old_moe()
+        && matches!(down.ty, GgmlType::Iq2Xxs | GgmlType::Iq2Xs | GgmlType::Iq2S)
+    {
+        let n = match down.ty {
+            GgmlType::Iq2Xxs => "qg_g16_moe_down_iq2_xxs",
+            GgmlType::Iq2Xs => "qg_g16_moe_down_iq2_xs",
+            GgmlType::Iq2S => "qg_g16_moe_down_iq2_s",
+            _ => unreachable!(),
+        };
+        (n, true, 16)
+    } else if ff == 640
         && m <= 4
         && !old_moe()
         && matches!(down.ty, GgmlType::Q2K | GgmlType::Mxfp4 | GgmlType::Q8_0)
@@ -538,7 +625,7 @@ pub fn moe_down(
             GgmlType::Q8_0 => "qg_moe_down3_q8_0",
             _ => unreachable!(),
         };
-        (n, true)
+        (n, true, 8)
     } else if ff == 512 && m <= 4 && !old_moe() {
         let n = match down.ty {
             GgmlType::Q2K => "qg_moe_down2_q2_k",
@@ -556,7 +643,7 @@ pub fn moe_down(
             GgmlType::Bf16 => "qg_moe_down2_bf16",
             other => anyhow::bail!("no Qwen expert down over {other:?}"),
         };
-        (n, true)
+        (n, true, 8)
     } else {
         let n = match down.ty {
             GgmlType::Q2K => "qg_moe_down_q2_k",
@@ -574,7 +661,7 @@ pub fn moe_down(
             GgmlType::Bf16 => "qg_moe_down_bf16",
             other => anyhow::bail!("no Qwen expert down over {other:?}"),
         };
-        (n, false)
+        (n, false, 8)
     };
     let mut flags = 0usize;
     let (sh_out, sh_gate) = match &shared {
@@ -616,7 +703,7 @@ pub fn moe_down(
             &u32_bytes(m),
         ],
         Grid::Threadgroups {
-            groups: (hidden.div_ceil(8), if packed { 1 } else { m }, 1),
+            groups: (hidden.div_ceil(rows_per_group), if packed { 1 } else { m }, 1),
             threadgroup: (256, 1, 1),
         },
     )
@@ -802,6 +889,7 @@ pub fn moe_grouped(
     // (GLM's rule; the sums are the same either way).
     let r128 = pairs >= 48 * experts;
     let tile_rows = if r128 { 128 } else { 64 };
+    let group_wg = ctx.max_workgroup_invocations().min(1024);
     let group = ctx.pipeline("qg_moe_group", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &group,
@@ -812,7 +900,7 @@ pub fn moe_grouped(
             sc.tile_count.binding(),
         ],
         &[&u32_bytes(pairs), &u32_bytes(experts), &u32_bytes(tile_rows)],
-        Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (1024, 1, 1) },
+        Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (group_wg, 1, 1) },
     )?;
     pass.memory_barrier()?;
     let max_tiles = pairs.div_ceil(tile_rows) + experts;
@@ -891,13 +979,302 @@ pub fn moe_grouped(
     )
 }
 
-/// The hyper-connection read of `m` (<= 4) rows over F16 mixers, fused in
-/// two kernels (decode and verify passes): `down` (`[m, R]`), `inj`
-/// (`[m, NI]`) and `inv_rms` (`[m, G]`) from the normalized stream, then
-/// `mixed` (`[m, H]`) from the up logits. The weights: down `[R][G*H]`, inject `[NI][G*H]`, up
-/// `[G*H][R]`, all F16.
+fn sgemm_moe_gate_up_name(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Iq2Xxs => "qg_sgemm_moe_gate_up_iq2_xxs",
+        GgmlType::Iq1M => "qg_sgemm_moe_gate_up_iq1_m",
+        GgmlType::Iq2Xs => "qg_sgemm_moe_gate_up_iq2_xs",
+        GgmlType::Iq2S => "qg_sgemm_moe_gate_up_iq2_s",
+        GgmlType::Iq1S => "qg_sgemm_moe_gate_up_iq1_s",
+        GgmlType::Q4K => "qg_sgemm_moe_gate_up_q4_k",
+        GgmlType::Q5K => "qg_sgemm_moe_gate_up_q5_k",
+        GgmlType::Q6K => "qg_sgemm_moe_gate_up_q6_k",
+        GgmlType::Q8_0 => "qg_sgemm_moe_gate_up_q8_0",
+        GgmlType::Iq4Nl => "qg_sgemm_moe_gate_up_iq4_nl",
+        GgmlType::Iq4Xs => "qg_sgemm_moe_gate_up_iq4_xs",
+        GgmlType::Iq3Xxs => "qg_sgemm_moe_gate_up_iq3_xxs",
+        GgmlType::Bf16 => "qg_sgemm_moe_gate_up_bf16",
+        _ => return None,
+    })
+}
+
+fn sgemm_moe_down_name(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Iq2Xxs => "qg_sgemm_moe_down_iq2_xxs",
+        GgmlType::Iq2Xs => "qg_sgemm_moe_down_iq2_xs",
+        GgmlType::Iq2S => "qg_sgemm_moe_down_iq2_s",
+        GgmlType::Q2K => "qg_sgemm_moe_down_q2_k",
+        GgmlType::Q4K => "qg_sgemm_moe_down_q4_k",
+        GgmlType::Q5K => "qg_sgemm_moe_down_q5_k",
+        GgmlType::Q6K => "qg_sgemm_moe_down_q6_k",
+        GgmlType::Q8_0 => "qg_sgemm_moe_down_q8_0",
+        GgmlType::Iq4Nl => "qg_sgemm_moe_down_iq4_nl",
+        GgmlType::Iq4Xs => "qg_sgemm_moe_down_iq4_xs",
+        GgmlType::Iq3Xxs => "qg_sgemm_moe_down_iq3_xxs",
+        GgmlType::Mxfp4 => "qg_sgemm_moe_down_mxfp4",
+        GgmlType::Bf16 => "qg_sgemm_moe_down_bf16",
+        _ => return None,
+    })
+}
+
+/// Whether [`moe_grouped_sgemm`] has non-matrix-unit kernels for `(gate, down)`.
+pub fn moe_grouped_sgemm_supports(gate: GgmlType, down: GgmlType) -> bool {
+    sgemm_moe_gate_up_name(gate).is_some() && sgemm_moe_down_name(down).is_some()
+}
+
+/// Routed experts over a run of `m` rows grouped by expert on non-matrix-unit
+/// GPUs (`vulkan/qwen_gguf_sgemm_moe.comp`): register-expert FP16-FMA kernels
+/// for tiles of up to 32 pairs and 64x128 shared-memory tiles up to 64 pairs.
+/// Same output semantics as [`moe_grouped`].
 #[allow(clippy::too_many_arguments)]
-pub fn hc_read_f16(
+pub fn moe_grouped_sgemm(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &QWeight,
+    up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    scores: &Tensor,
+    shared: SharedAdd<'_>,
+    out: &Tensor,
+    sc: &MoeGroupScratch,
+    m: usize,
+    used: usize,
+    experts: usize,
+) -> Result<()> {
+    ensure!(
+        gate.ty == up.ty,
+        "grouped Qwen gate ({:?}) and up ({:?}) differ",
+        gate.ty,
+        up.ty
+    );
+    ensure!(
+        moe_grouped_sgemm_supports(gate.ty, down.ty),
+        "no non-matrix-unit grouped Qwen expert kernels for gate/up {:?} and down {:?}",
+        gate.ty,
+        down.ty
+    );
+    let pairs = m * used;
+    ensure!(pairs <= sc.capacity, "grouped MoE scratch for {} pairs", sc.capacity);
+    ensure!(experts <= 512, "grouping of {experts} experts");
+    ensure!(
+        gate.cols.is_multiple_of(32)
+            && down.cols.is_multiple_of(32)
+            && ff > 0
+            && hidden > 0
+            && ff <= down.cols,
+        "grouped sgemm expert GEMMs of {ff} x {} and {hidden} x {}",
+        gate.cols,
+        down.cols
+    );
+    ensure!(
+        x.dtype() == DType::BF16 && x.numel() >= m * gate.cols,
+        "grouped MoE input"
+    );
+    ensure!(
+        down.cols == sc.down_cols && sc.act.numel() >= pairs * down.cols,
+        "grouped MoE activations: down.cols {} != scratch down_cols {}",
+        down.cols,
+        sc.down_cols
+    );
+    ensure!(
+        out.dtype() == DType::BF16 && out.numel() >= m * hidden,
+        "grouped MoE output"
+    );
+    const TILE_ROWS: usize = 64;
+    let group_wg = ctx.max_workgroup_invocations().min(1024);
+    let group = ctx.pipeline("qg_moe_group", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &group,
+        &[
+            sel.binding(),
+            sc.pairs.binding(),
+            sc.tiles.binding(),
+            sc.tile_count.binding(),
+        ],
+        &[&u32_bytes(pairs), &u32_bytes(experts), &u32_bytes(TILE_ROWS)],
+        Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (group_wg, 1, 1) },
+    )?;
+    pass.memory_barrier()?;
+    let max_tiles = pairs.div_ceil(TILE_ROWS) + experts;
+    let gu_name = sgemm_moe_gate_up_name(gate.ty).ok_or_else(|| {
+        anyhow::anyhow!("no sgemm grouped gate/up over {:?}", gate.ty)
+    })?;
+    let gate_up = ctx.pipeline(gu_name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &gate_up,
+        &[
+            x.binding(),
+            gate.t.binding(),
+            sc.act.binding(),
+            sc.pairs.binding(),
+            sc.tiles.binding(),
+            sc.tile_count.binding(),
+            up.t.binding(),
+        ],
+        &[
+            &u32_bytes(ff),
+            &u32_bytes(gate.cols),
+            &u32_bytes(gate.row_bytes),
+            &u32_bytes(used),
+            &u32_bytes(gate.cols),
+            &u32_bytes(down.cols),
+        ],
+        Grid::Threadgroups {
+            groups: (ff.div_ceil(128), max_tiles, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    let down_name = sgemm_moe_down_name(down.ty)
+        .ok_or_else(|| anyhow::anyhow!("no sgemm grouped down over {:?}", down.ty))?;
+    let down_k = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &down_k,
+        &[
+            sc.act.binding(),
+            down.t.binding(),
+            sc.down.binding(),
+            sc.pairs.binding(),
+            sc.tiles.binding(),
+            sc.tile_count.binding(),
+            // Binding 6 is unused by down kernels; keeps params starting at 7.
+            down.t.binding(),
+        ],
+        &[
+            &u32_bytes(hidden),
+            &u32_bytes(down.cols),
+            &u32_bytes(down.row_bytes),
+            &u32_bytes(1),
+            &u32_bytes(down.cols),
+            &u32_bytes(hidden),
+        ],
+        Grid::Threadgroups {
+            groups: (hidden.div_ceil(128), max_tiles, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    let gate_bf16 = match shared.gate.dtype() {
+        DType::BF16 => 1,
+        DType::F32 => 0,
+        other => anyhow::bail!("shared expert gate of {other:?}"),
+    };
+    let combine = ctx.pipeline("qg_moe_combine", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &combine,
+        &[
+            sc.down.binding(),
+            scores.binding(),
+            shared.out.binding(),
+            shared.gate.binding(),
+            out.binding(),
+        ],
+        &[&u32_bytes(hidden), &u32_bytes(used), &u32_bytes(gate_bf16)],
+        Grid::Threads { grid: (hidden, m, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+fn sgemm_name(ty: GgmlType, small: bool) -> Option<&'static str> {
+    Some(match (ty, small) {
+        (GgmlType::Q4K, false) => "qg_sgemm_q4_k",
+        (GgmlType::Q5K, false) => "qg_sgemm_q5_k",
+        (GgmlType::Q6K, false) => "qg_sgemm_q6_k",
+        (GgmlType::Q8_0, false) => "qg_sgemm_q8_0",
+        (GgmlType::Bf16, false) => "qg_sgemm_bf16",
+        (GgmlType::F16, false) => "qg_sgemm_f16",
+        (GgmlType::F32, false) => "qg_sgemm_f32",
+        (GgmlType::Iq4Nl, false) => "qg_sgemm_iq4_nl",
+        (GgmlType::Q4K, true) => "qg_sgemm_small_q4_k",
+        (GgmlType::Q5K, true) => "qg_sgemm_small_q5_k",
+        (GgmlType::Q6K, true) => "qg_sgemm_small_q6_k",
+        (GgmlType::Q8_0, true) => "qg_sgemm_small_q8_0",
+        (GgmlType::Bf16, true) => "qg_sgemm_small_bf16",
+        (GgmlType::F16, true) => "qg_sgemm_small_f16",
+        (GgmlType::F32, true) => "qg_sgemm_small_f32",
+        (GgmlType::Iq4Nl, true) => "qg_sgemm_small_iq4_nl",
+        _ => return None,
+    })
+}
+
+/// Whether [`sgemm_part`] supports weight type `ty`.
+pub fn sgemm_supports_type(ty: GgmlType) -> bool {
+    sgemm_name(ty, false).is_some()
+}
+
+/// Fused-dequant FP16-FMA prefill GEMM for non-matrix-unit GPUs
+/// (`vulkan/qwen_gguf_g16.comp`): `y[r][y_col_off + n] = w[n] . x[r]` for
+/// `r < m` and `n < w.rows`, reading BF16 `x` (`ldx` elements/row) and
+/// writing BF16 or F32 `y` (`ldy` elements/row) directly into columns
+/// `y_col_off..y_col_off + w.rows`. Requires `w.cols % 32 == 0` and
+/// `ldx % 8 == 0` (every Qwen projection).
+#[allow(clippy::too_many_arguments)]
+pub fn sgemm_part(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    w: &QWeight,
+    y: &Tensor,
+    m: usize,
+    ldx: usize,
+    ldy: usize,
+    y_col_off: usize,
+) -> Result<()> {
+    ensure!(x.dtype() == DType::BF16, "qg_sgemm input is {:?}", x.dtype());
+    let out_bf16 = match y.dtype() {
+        DType::BF16 => 1usize,
+        DType::F32 => 0usize,
+        other => anyhow::bail!("qg_sgemm output is {other:?}"),
+    };
+    let (n, k) = (w.rows, w.cols);
+    ensure!(m > 0 && n > 0 && k > 0 && k.is_multiple_of(32), "qg_sgemm {m}x{n}x{k}");
+    ensure!(ldx >= k && ldx.is_multiple_of(8), "qg_sgemm ldx {ldx} for k={k}");
+    ensure!(y_col_off + n <= ldy, "qg_sgemm cols {y_col_off}+{n} > ldy {ldy}");
+    ensure!(x.numel() >= (m - 1) * ldx + k, "qg_sgemm input of {}", x.numel());
+    ensure!(
+        y.numel() >= (m - 1) * ldy + y_col_off + n,
+        "qg_sgemm output of {}",
+        y.numel()
+    );
+    let small = n.div_ceil(128) * m.div_ceil(64) < 16 && k >= 256;
+    let name = sgemm_name(w.ty, small)
+        .ok_or_else(|| anyhow::anyhow!("no qg_sgemm kernel for {:?}", w.ty))?;
+    let (groups_x, groups_y) = if small {
+        (n.div_ceil(32), m.div_ceil(16))
+    } else {
+        (n.div_ceil(128), m.div_ceil(64))
+    };
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[x.binding(), w.t.binding(), y.binding()],
+        &[
+            &u32_bytes(m),
+            &u32_bytes(n),
+            &u32_bytes(k),
+            &u32_bytes(w.row_bytes),
+            &u32_bytes(ldx),
+            &u32_bytes(ldy),
+            &u32_bytes(y_col_off),
+            &u32_bytes(out_bf16),
+        ],
+        Grid::Threadgroups {
+            groups: (groups_x, groups_y, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )
+}
+
+/// The hyper-connection read of `m` (<= 4) rows over F16 or Q8_0 mixers,
+/// fused in two kernels (decode and verify passes): `down` (`[m, R]`), `inj`
+/// (`[m, NI]`) and `inv_rms` (`[m, G]`) from the normalized stream, then
+/// `mixed` (`[m, H]`) from the up logits. The weights: down `[R][G*H]`,
+/// inject `[NI][G*H]`, up `[G*H][R]`, all of one type (F16 or Q8_0).
+#[allow(clippy::too_many_arguments)]
+pub fn hc_read_gguf(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     hyper: &Tensor,
@@ -918,32 +1295,91 @@ pub fn hc_read_f16(
     ensure!((1..=4).contains(&m), "fused hc read of {m} rows");
     let wide = g * h;
     let (r, ni) = (down.rows, inject.map_or(0, |w| w.rows));
-    ensure!(
-        g <= 4 && h.is_multiple_of(8) && r.is_multiple_of(8),
-        "hc read of {g} x {h}, rank {r}"
-    );
-    for w in [Some(down), inject, Some(up)].into_iter().flatten() {
-        ensure!(w.ty == GgmlType::F16, "fused hc read over {:?}", w.ty);
+    if let Some(i) = inject {
+        ensure!(
+            i.ty == down.ty,
+            "fused hc read down ({:?}) and inject ({:?}) types differ",
+            down.ty,
+            i.ty
+        );
     }
+    let down_align = match down.ty {
+        GgmlType::F16 => 8,
+        GgmlType::Q8_0 => 32,
+        other => anyhow::bail!("fused hc read down over {other:?}"),
+    };
+    let up_align = match up.ty {
+        GgmlType::F16 => 8,
+        GgmlType::Q8_0 => 32,
+        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => 256,
+        other => anyhow::bail!("fused hc read up over {other:?}"),
+    };
+    ensure!(
+        g <= 4 && h.is_multiple_of(down_align) && r.is_multiple_of(up_align),
+        "hc read of {g} x {h} (align {down_align}), rank {r} (align {up_align})"
+    );
     ensure!(down.cols == wide && up.rows == wide && up.cols == r, "hc read shapes");
     ensure!(inject.is_none_or(|w| w.cols == wide), "hc inject shape");
     for t in [hyper, norm, out_down, mixed] {
         ensure!(t.dtype() == DType::BF16, "hc read tensors are bfloat");
     }
     let inj = inject.unwrap_or(down);
-    const DOWN: [&str; 4] = [
+    const DOWN_F16: [&str; 4] = [
         "qg_hc_read_down_f16",
         "qg_hc_read_down_f16_m2",
         "qg_hc_read_down_f16_m3",
         "qg_hc_read_down_f16_m4",
     ];
-    const UP: [&str; 4] = [
+    const DOWN_Q8: [&str; 4] = [
+        "qg_hc_read_down_q8_0",
+        "qg_hc_read_down_q8_0_m2",
+        "qg_hc_read_down_q8_0_m3",
+        "qg_hc_read_down_q8_0_m4",
+    ];
+    const UP_F16: [&str; 4] = [
         "qg_hc_read_up_mix_f16",
         "qg_hc_read_up_mix_f16_m2",
         "qg_hc_read_up_mix_f16_m3",
         "qg_hc_read_up_mix_f16_m4",
     ];
-    let pipeline = ctx.pipeline(DOWN[m - 1], SOURCE, MslVersion::V3_1)?;
+    const UP_Q8: [&str; 4] = [
+        "qg_hc_read_up_mix_q8_0",
+        "qg_hc_read_up_mix_q8_0_m2",
+        "qg_hc_read_up_mix_q8_0_m3",
+        "qg_hc_read_up_mix_q8_0_m4",
+    ];
+    const UP_Q4K: [&str; 4] = [
+        "qg_hc_read_up_mix_q4_k",
+        "qg_hc_read_up_mix_q4_k_m2",
+        "qg_hc_read_up_mix_q4_k_m3",
+        "qg_hc_read_up_mix_q4_k_m4",
+    ];
+    const UP_Q5K: [&str; 4] = [
+        "qg_hc_read_up_mix_q5_k",
+        "qg_hc_read_up_mix_q5_k_m2",
+        "qg_hc_read_up_mix_q5_k_m3",
+        "qg_hc_read_up_mix_q5_k_m4",
+    ];
+    const UP_Q6K: [&str; 4] = [
+        "qg_hc_read_up_mix_q6_k",
+        "qg_hc_read_up_mix_q6_k_m2",
+        "qg_hc_read_up_mix_q6_k_m3",
+        "qg_hc_read_up_mix_q6_k_m4",
+    ];
+    let down_name = match down.ty {
+        GgmlType::F16 => DOWN_F16[m - 1],
+        GgmlType::Q8_0 => DOWN_Q8[m - 1],
+        _ => unreachable!(),
+    };
+    let up_name = match up.ty {
+        GgmlType::F16 => UP_F16[m - 1],
+        GgmlType::Q8_0 => UP_Q8[m - 1],
+        GgmlType::Q4K => UP_Q4K[m - 1],
+        GgmlType::Q5K => UP_Q5K[m - 1],
+        GgmlType::Q6K => UP_Q6K[m - 1],
+        _ => unreachable!(),
+    };
+    let pipeline = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[
@@ -968,7 +1404,7 @@ pub fn hc_read_f16(
         Grid::Threadgroups { groups: (r + ni, 1, 1), threadgroup: (32 * g, 1, 1) },
     )?;
     pass.level_barrier(&[out_down, out_inj, inv_rms])?;
-    let pipeline = ctx.pipeline(UP[m - 1], SOURCE, MslVersion::V3_1)?;
+    let pipeline = ctx.pipeline(up_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[
@@ -987,6 +1423,34 @@ pub fn hc_read_f16(
             &w_bias.to_ne_bytes(),
         ],
         Grid::Threadgroups { groups: (h.div_ceil(8), 1, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// The hyper-connection read of `m` (<= 4) rows over F16 mixers (wrapper over
+/// [`hc_read_gguf`]).
+#[allow(clippy::too_many_arguments)]
+pub fn hc_read_f16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    hyper: &Tensor,
+    norm: &Tensor,
+    down: &QWeight,
+    inject: Option<&QWeight>,
+    up: &QWeight,
+    out_down: &Tensor,
+    out_inj: &Tensor,
+    inv_rms: &Tensor,
+    mixed: &Tensor,
+    h: usize,
+    g: usize,
+    eps: f32,
+    w_bias: f32,
+    m: usize,
+) -> Result<()> {
+    ensure!(down.ty == GgmlType::F16, "fused hc read over {:?}", down.ty);
+    hc_read_gguf(
+        ctx, pass, hyper, norm, down, inject, up, out_down, out_inj, inv_rms, mixed, h,
+        g, eps, w_bias, m,
     )
 }
 
