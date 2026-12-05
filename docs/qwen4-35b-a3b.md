@@ -326,6 +326,33 @@ sparse-attention prompt (`max |Δlogit| = 0.736`, `mean top-10 KL = 1.28e-2`).
 `2,347.6 → 3,988.7 tok/s` **+69.9%**, 4096p prefill `4,216.4 → 5,756.2 tok/s`
 **+36.5%**, 512p plain decode `75.2 → 87.2 tok/s` **+16.0%**.)
 
+### Follow-up A/B: swizzled zero-barrier prefill GEMM & parallel-`m` `Q8_0` MoE
+
+Measured 2026-12-05 on the same M5 Max 128 GB (`AC=1`, Linux `7.3.0-daily8+`
+with desktop compositor, Mesa Borealis `26.3.0_devel.202610230917.2e0bdb2326f`,
+3-round interleaved A/B medians against `64067e9`):
+
+| Workload (`40L`, `UD-Q8_K_XL`) | Baseline (`64067e9`) | Optimized | Speedup |
+|---|---:|---:|---:|
+| `lily-bench` 512p prefill (`--drafts 0`) | 3,728.2 tok/s (`137.3 ms`) | **3,800.9 tok/s** (`134.7 ms`) | **+2.0%** |
+| `lily-bench` 4096p prefill (`--drafts 0`) | 5,047.1 tok/s (`811.6 ms`) | **5,379.0 tok/s** (`761.5 ms`, peak `5,414.4`) | **+6.6%** |
+| `lily-bench` 4096p prefill (`--drafts 3`) | 5,017.8 tok/s (`816.3 ms`) | **5,362.2 tok/s** (`763.9 ms`) | **+6.9%** |
+| `lily-bench` 8192p prefill (`--drafts 0`) | 4,892.4 tok/s (`1,674.4 ms`) | **5,216.9 tok/s** (`1,570.3 ms`, peak `5,233.2`) | **+6.6%** (`-104.1 ms`) |
+| `lily-bench` 8192p prefill (`--drafts 3`) | 4,846.9 tok/s (`1,690.2 ms`) | **5,092.0 tok/s** (`1,608.8 ms`, peak `5,173.4`) | **+5.1%** |
+| `lily-bench` 4096p / 64d (`--drafts 3`, `85.2%` acc) | 162.2 tok/s (`394 ms`) | **167.0 tok/s** (`383 ms`) | **+3.0%** |
+| `lily-bench` 8192p / 64d (`--drafts 3`, `92.2%` acc) | 102.2 tok/s (`45.7%` acc) | **176.2 tok/s** (`363 ms`) | **176.2 tok/s** |
+| `lily-bench` decode, 4096p / 8192p (`--drafts 0`) | 85.7 / 85.4 tok/s | **85.7 / 85.4 tok/s** | 0.0% |
+
+Switching dense BF16 prefill GEMMs to zero-barrier `gemm_bf16_nt_nax` by default
+(`LILY_GEMM_SHB=1` opt-in) with an 8-wide N-strip L2 tile swizzle cuts dense
+BF16 prefill GEMM GPU time from `338.4 → 287.65 ms/chunk` (`-15.0%`, `-101.4 ms`
+at 8192p). Parallelizing `qg_g16_moe_down2_q8_0` across tokens along
+`gl_WorkGroupID.y` with a scalar accumulator and native `unpack8` Q8_0 decoding
+(guarded on `shaderInt8`) cuts `moe_down2_q8_0` at `m=4` from `2.181 → 1.708 ms`
+(`-21.7%`), lifting `4096p d=3` speculative decode `+3.0%` at bit-identical
+digest `dd72b1b755347f23` and reaching `176.2 tok/s` at `8192p d=3` (digest
+`8daa7959039b70fa`, deterministic across all 3 rounds).
+
 ## Verification
 
 Verified live end-to-end across all four Unsloth tiers on Linux Vulkan (RADV,
