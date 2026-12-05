@@ -4637,3 +4637,63 @@ fn sgemm_m8_matches_cpu_for_all_types_wide_and_small() {
         }
     }
 }
+
+#[test]
+fn gemv_bf16_sets_x3_and_narrow_match_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0xbf16_0003);
+    // K = 2304 (72 * 32: non-power-of-two tasks, exercises chunks8 coalesced loop).
+    let k = 2304usize;
+    let specs: &[(usize, u8)] = &[
+        (3072, 0),
+        (512, 1),
+        (512, 2),
+        (129, 0),
+        (24, 0),
+        (65, 0),
+        (64, 1),
+        (17, 2),
+    ];
+    let mut weights = Vec::with_capacity(specs.len());
+    let mut cpus = Vec::with_capacity(specs.len());
+    for &(n, _) in specs {
+        let raw = random_blocks(&mut rng, GgmlType::Bf16, n * k);
+        weights.push(QWeight::from_bytes(&ctx, &raw, GgmlType::Bf16, k, n).unwrap());
+        cpus.push(mat(GgmlType::Bf16, &raw, n, k));
+    }
+    for m in [1usize, 2, 4, 7, 8] {
+        let x0 = f32s(&mut rng, m * k, -1.0, 1.0);
+        let x1 = f32s(&mut rng, m * k, -1.0, 1.0);
+        let x2 = f32s(&mut rng, m * k, -1.0, 1.0);
+        let tx0 = tensor(&ctx, &x0);
+        let tx1 = tensor(&ctx, &x1);
+        let tx2 = tensor(&ctx, &x2);
+        let ys: Vec<Tensor> = specs.iter().map(|&(n, _)| zeros(&ctx, m * n)).collect();
+        let sets: Vec<(&QWeight, &Tensor, u8)> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, xi))| (&weights[i], &ys[i], xi))
+            .collect();
+        run(&ctx, |p| gemv_bf16_sets_x3(&ctx, p, [&tx0, &tx1, &tx2], &sets, m).unwrap());
+        let xs_cpu = [&x0, &x1, &x2];
+        for (i, &(n, xi)) in specs.iter().enumerate() {
+            let x_ref = xs_cpu[usize::from(xi)];
+            let expected: Vec<f32> =
+                (0..m).flat_map(|r| cpus[i].mv(&x_ref[r * k..(r + 1) * k])).collect();
+            assert_close(&ys[i].to_f32().unwrap(), &expected, 1e-4, 1e-4);
+            assert_eq!(ys[i].numel(), m * n);
+        }
+        // Single-set narrow path (N <= 256) through both gemv() and gemv_bf16_sets_x3().
+        let y_narrow_x3 = zeros(&ctx, m * specs[3].0);
+        let y_narrow_gemv = zeros(&ctx, m * specs[3].0);
+        run(&ctx, |p| {
+            gemv_bf16_sets_x3(&ctx, p, [&tx0, &tx1, &tx2], &[(&weights[3], &y_narrow_x3, 1)], m)
+                .unwrap();
+            gemv(&ctx, p, &weights[3], &tx1, &y_narrow_gemv, m).unwrap();
+        });
+        let expected_narrow: Vec<f32> =
+            (0..m).flat_map(|r| cpus[3].mv(&x1[r * k..(r + 1) * k])).collect();
+        assert_close(&y_narrow_x3.to_f32().unwrap(), &expected_narrow, 1e-4, 1e-4);
+        assert_close(&y_narrow_gemv.to_f32().unwrap(), &expected_narrow, 1e-4, 1e-4);
+    }
+}

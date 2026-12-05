@@ -405,8 +405,12 @@ fn linear_multi(
             && wi.ty == GgmlType::Bf16
             && wi.cols.is_multiple_of(64)
             && rows <= 16;
-        if use_cmat || rows <= k::gemv_max_rows(wi.ty) {
-            let max_batch = if use_cmat { 8 } else { 4 };
+        let use_bf16_x3 = !ctx.matrix_units()
+            && wi.ty == GgmlType::Bf16
+            && wi.cols.is_multiple_of(8)
+            && rows <= 8;
+        if use_cmat || use_bf16_x3 || rows <= k::gemv_max_rows(wi.ty) {
+            let max_batch = if use_cmat || use_bf16_x3 { 8 } else { 4 };
             let mut batch: Vec<(&QWeight, &Tensor)> = vec![(wi, yi)];
             done[i] = true;
             for j in (i + 1)..sets.len() {
@@ -421,6 +425,10 @@ fn linear_multi(
             }
             if use_cmat {
                 k::gemv_cmat_bf16_sets(ctx, pass, &batch, x, rows)?;
+            } else if use_bf16_x3 {
+                let xsets: Vec<(&QWeight, &Tensor, u8)> =
+                    batch.iter().map(|&(w, y)| (w, y, 0)).collect();
+                k::gemv_bf16_sets_x3(ctx, pass, [x, x, x], &xsets, rows)?;
             } else if batch.len() > 1 {
                 k::gemv_sets(ctx, pass, &batch, x, rows)?;
             } else {
@@ -1169,15 +1177,12 @@ impl Inkling2Model {
                 )?;
             }
 
-            let can_cmat_x3 = ctx.matrix_units()
-                && rows <= 16
-                && layer.wq.ty == GgmlType::Bf16
+            let bf16_attn_all = layer.wq.ty == GgmlType::Bf16
                 && layer.wk.ty == GgmlType::Bf16
                 && layer.wv.ty == GgmlType::Bf16
                 && layer.attn_rel.ty == GgmlType::Bf16
                 && layer.attn_sink_proj.ty == GgmlType::Bf16
                 && layer.attn_gate.ty == GgmlType::Bf16
-                && layer.wq.cols.is_multiple_of(64)
                 && layer.wk.cols == layer.wq.cols
                 && layer.wv.cols == layer.wq.cols
                 && layer.attn_rel.cols == layer.wq.cols
@@ -1189,6 +1194,14 @@ impl Inkling2Model {
                 && layer.attn_v_conv_proj.as_ref().is_none_or(|w| {
                     w.ty == GgmlType::Bf16 && w.cols == layer.wq.cols
                 });
+            let can_cmat_x3 = ctx.matrix_units()
+                && rows <= 16
+                && bf16_attn_all
+                && layer.wq.cols.is_multiple_of(64);
+            let can_bf16_x3 = !ctx.matrix_units()
+                && rows <= 8
+                && bf16_attn_all
+                && layer.wq.cols.is_multiple_of(8);
             let can_mix_q1_bf16 = h.is_multiple_of(4)
                 && h <= 4096
                 && (h / 4).div_ceil(32) * 32 <= ctx.max_workgroup_invocations()
@@ -1509,39 +1522,40 @@ impl Inkling2Model {
 
             // Q, K, V, R, sinks, gate, and optional dynamic conv projections (batched by type).
             let xb = sc.xb.as_ref();
-            if can_cmat_x3 {
-                if let (Some(kp), Some(vp)) =
+            if can_cmat_x3 || can_bf16_x3 {
+                let mut proj_sets: [(&QWeight, &Tensor, u8); 8] = [
+                    (&layer.wq, &sc.q, 0),
+                    (&layer.wk, &sc.k_raw, 1),
+                    (&layer.wv, &sc.v_raw, 2),
+                    (&layer.attn_rel, &sc.r_proj, 0),
+                    (&layer.attn_sink_proj, &sc.sinks, 0),
+                    (&layer.attn_gate, &sc.attn_gate, 0),
+                    (&layer.wq, &sc.q, 0),
+                    (&layer.wq, &sc.q, 0),
+                ];
+                let count = if let (Some(kp), Some(vp)) =
                     (&layer.attn_k_conv_proj, &layer.attn_v_conv_proj)
                 {
+                    proj_sets[6] = (kp, &sc.k_dyn, 1);
+                    proj_sets[7] = (vp, &sc.v_dyn, 2);
+                    8
+                } else {
+                    6
+                };
+                if can_cmat_x3 {
                     k::gemv_cmat_bf16_sets_x3(
                         ctx,
                         cp,
                         [inp_q, inp_k, inp_v],
-                        &[
-                            (&layer.wq, &sc.q, 0),
-                            (&layer.wk, &sc.k_raw, 1),
-                            (&layer.wv, &sc.v_raw, 2),
-                            (&layer.attn_rel, &sc.r_proj, 0),
-                            (&layer.attn_sink_proj, &sc.sinks, 0),
-                            (&layer.attn_gate, &sc.attn_gate, 0),
-                            (kp, &sc.k_dyn, 1),
-                            (vp, &sc.v_dyn, 2),
-                        ],
+                        &proj_sets[..count],
                         rows,
                     )?;
                 } else {
-                    k::gemv_cmat_bf16_sets_x3(
+                    k::gemv_bf16_sets_x3(
                         ctx,
                         cp,
                         [inp_q, inp_k, inp_v],
-                        &[
-                            (&layer.wq, &sc.q, 0),
-                            (&layer.wk, &sc.k_raw, 1),
-                            (&layer.wv, &sc.v_raw, 2),
-                            (&layer.attn_rel, &sc.r_proj, 0),
-                            (&layer.attn_sink_proj, &sc.sinks, 0),
-                            (&layer.attn_gate, &sc.attn_gate, 0),
-                        ],
+                        &proj_sets[..count],
                         rows,
                     )?;
                 }

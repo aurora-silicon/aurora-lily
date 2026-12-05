@@ -84,6 +84,22 @@ fn gemv_bf16_r2_name(m: usize) -> Result<&'static str> {
     Ok(NAMES[m - 2])
 }
 
+/// Multi-input two-weight-rows BF16 GEMV of `m` (1 to 8) activation rows.
+fn gemv_bf16_x3_name(m: usize) -> Result<&'static str> {
+    const NAMES: [&str; 8] = [
+        "glm53_gemv_bf16_x3_m1",
+        "glm53_gemv_bf16_x3_m2",
+        "glm53_gemv_bf16_x3_m3",
+        "glm53_gemv_bf16_x3_m4",
+        "glm53_gemv_bf16_x3_m5",
+        "glm53_gemv_bf16_x3_m6",
+        "glm53_gemv_bf16_x3_m7",
+        "glm53_gemv_bf16_x3_m8",
+    ];
+    ensure!((1..=8).contains(&m), "multi-input BF16 GEMV of {m} rows");
+    Ok(NAMES[m - 1])
+}
+
 /// The two-weight-rows Q8_0 GEMV of `m` (1 to 8) activation rows.
 fn gemv_r2_name(m: usize) -> Result<&'static str> {
     const NAMES: [&str; 8] = [
@@ -588,6 +604,105 @@ pub fn gemv_cmat_bf16_sets_x3(
     )
 }
 
+/// Multi-input scalar/vector BF16 GEMV (no matrix units required): up to 8
+/// BF16 weight sets across up to 3 F32 input tensors `xs[0..3]` (each set
+/// picks `x_idx in 0..3`), all in ONE single GPU dispatch.
+pub fn gemv_bf16_sets_x3(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    xs: [&Tensor; 3],
+    sets: &[(&QWeight, &Tensor, u8)],
+    m: usize,
+) -> Result<()> {
+    ensure!((1..=8).contains(&sets.len()), "gemv_bf16_x3 of {} sets", sets.len());
+    ensure!((1..=8).contains(&m), "gemv_bf16_x3 of {m} rows");
+    check_f32(&xs)?;
+    let w0 = sets[0].0;
+    ensure!(
+        w0.ty == GgmlType::Bf16,
+        "gemv_bf16_x3 requires Bf16 weights, got {:?}",
+        w0.ty
+    );
+    ensure!(
+        w0.cols.is_multiple_of(8),
+        "gemv_bf16_x3 row of {} values (requires multiple of 8)",
+        w0.cols
+    );
+    ensure!(
+        w0.row_bytes == w0.cols * 2,
+        "gemv_bf16_x3 row_bytes {} != {}",
+        w0.row_bytes,
+        w0.cols * 2
+    );
+    ensure!(
+        u32::try_from(w0.cols).is_ok()
+            && sets.iter().all(|(w, _, _)| u32::try_from(w.rows).is_ok()),
+        "gemv_bf16_x3 layout exceeds u32 kernel parameter range"
+    );
+    for x in xs {
+        ensure!(x.numel() >= m * w0.cols, "gemv_bf16_x3 input of {} values", x.numel());
+    }
+    let total_rows: usize = sets.iter().map(|(w, _, _)| w.rows).sum();
+    if total_rows == 0 {
+        return Ok(());
+    }
+    if sets.len() == 1 && total_rows <= 256 {
+        let (w, y, xi) = sets[0];
+        ensure!(xi < 3, "gemv_bf16_x3 x_idx {xi} >= 3");
+        check_f32(&[y])?;
+        ensure!(y.numel() >= m * w.rows, "gemv_bf16_x3 narrow output of {}", y.numel());
+        let pipeline =
+            ctx.pipeline("glm53_gemv_bf16_narrow", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[xs[usize::from(xi)].binding(), w.t.binding(), y.binding()],
+            &[&u32_bytes(w.cols), &u32_bytes(m), &u32_bytes(w.rows)],
+            Grid::Threadgroups { groups: (w.rows, m, 1), threadgroup: (96, 1, 1) },
+        );
+    }
+    let mut groups = 0usize;
+    let mut x_mask = 0u32;
+    for (s, &(w, y, xi)) in sets.iter().enumerate() {
+        ensure!(xi < 3, "gemv_bf16_x3 x_idx {xi} >= 3");
+        ensure!(
+            w.ty == GgmlType::Bf16 && w.cols == w0.cols && w.row_bytes == w0.row_bytes,
+            "gemv_bf16_x3 sets of different types or widths"
+        );
+        check_f32(&[y])?;
+        ensure!(y.numel() >= m * w.rows, "gemv_bf16_x3 output of {}", y.numel());
+        groups += w.rows.div_ceil(16);
+        x_mask |= u32::from(xi) << (2 * s);
+    }
+    let x0b = xs[0].binding();
+    let mut bindings = [x0b; 19];
+    bindings[1] = xs[1].binding();
+    bindings[2] = xs[2].binding();
+    for (s, &(w, y, _)) in sets.iter().enumerate() {
+        bindings[3 + s] = w.t.binding();
+        bindings[11 + s] = y.binding();
+    }
+    let rows = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _, _)| w.rows));
+    let pipeline = ctx.pipeline(gemv_bf16_x3_name(m)?, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &bindings,
+        &[
+            &u32_bytes(w0.cols),
+            &u32_bytes(m),
+            &x_mask.to_le_bytes(),
+            &rows(0),
+            &rows(1),
+            &rows(2),
+            &rows(3),
+            &rows(4),
+            &rows(5),
+            &rows(6),
+            &rows(7),
+        ],
+        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
 fn gemv_dispatch(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -619,6 +734,32 @@ fn gemv_dispatch(
     );
     let max_rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
     let total_rows: usize = sets.iter().map(|(w, _)| w.rows).sum();
+    // Per-row SK=3 narrow BF16 GEMV (96 threads, grid (N, M, 1)): keeps all
+    // GPU cores busy on L2-resident narrow matrices (e.g. MoE routers N=128,
+    // control projections N=64) without requiring matrix units.
+    if sets.len() == 1
+        && w0.ty == GgmlType::Bf16
+        && w0.rows > 0
+        && w0.rows <= 256
+        && w0.row_bytes == w0.cols * 2
+        && m <= 8
+        && l.x_group >= w0.rows
+        && l.x_row_stride == w0.cols
+        && (l.y_row_stride == 0 || l.y_row_stride == w0.rows)
+    {
+        let (w, y) = sets[0];
+        check_f32(&[y])?;
+        ensure!(y.numel() >= m * w.rows, "GEMV output of {}", y.numel());
+        ensure!(x.numel() >= m * w.cols, "GEMV input of {} values", x.numel());
+        let pipeline =
+            ctx.pipeline("glm53_gemv_bf16_narrow", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[x.binding(), w.t.binding(), y.binding()],
+            &[&u32_bytes(w.cols), &u32_bytes(m), &u32_bytes(w.rows)],
+            Grid::Threadgroups { groups: (w.rows, m, 1), threadgroup: (96, 1, 1) },
+        );
+    }
     // Wide G16 Q8_0 dispatches (m in 5..=8, e.g. Inkling 2 with 4..7 drafts)
     // chunk into <= 4 rows so they use the exact same G16 summation order as m=1.
     if m > GEMV_MAX_ROWS

@@ -188,6 +188,44 @@ void i2_nvfp4_decode_u2(uvec2 words, out vec4 w0, out vec4 w1, out vec4 w2, out 
     i2_nvfp4_decode_u1(words.y, w1, w3);
 }
 
+void i2_nvfp4_dot_pair_ptr(uint64_t w0, uint64_t w1, bool has1, uint t, uint64_t xt, inout float k0, inout float k1) {
+    const uint64_t off = uint64_t(t >> 1u) * 36u;
+    const uint half_idx = t & 1u;
+    const uint s0 = 2u * half_idx;
+    const uint sw0 = U32(w0 + off).v[0];
+    const uvec4 q0 = U32x4(w0 + off + 4u + 16u * half_idx).v[0];
+    const float d0a = i2_aos_ue4m3_x16k(sw0 >> (8u * s0));
+    const float d0b = i2_aos_ue4m3_x16k(sw0 >> (8u * (s0 + 1u)));
+    uint sw1 = 0u; uvec4 q1 = uvec4(0u);
+    float d1a = 0.0, d1b = 0.0;
+    if (has1) {
+        sw1 = U32(w1 + off).v[0];
+        q1 = U32x4(w1 + off + 4u + 16u * half_idx).v[0];
+        d1a = i2_aos_ue4m3_x16k(sw1 >> (8u * s0));
+        d1b = i2_aos_ue4m3_x16k(sw1 >> (8u * (s0 + 1u)));
+    }
+    vec4 wa, wb, xa, xb;
+    float s0a = 0.0, s1a = 0.0;
+    xa = F32x4(xt).v[0]; xb = F32x4(xt + 32u).v[0];
+    i2_nvfp4_decode_u1(q0.x, wa, wb); s0a += dot(wa, xa) + dot(wb, xb);
+    if (has1) { i2_nvfp4_decode_u1(q1.x, wa, wb); s1a += dot(wa, xa) + dot(wb, xb); }
+    xa = F32x4(xt + 16u).v[0]; xb = F32x4(xt + 48u).v[0];
+    i2_nvfp4_decode_u1(q0.y, wa, wb); s0a += dot(wa, xa) + dot(wb, xb);
+    if (has1) { i2_nvfp4_decode_u1(q1.y, wa, wb); s1a += dot(wa, xa) + dot(wb, xb); }
+    k0 += d0a * s0a;
+    if (has1) k1 += d1a * s1a;
+
+    float s0b = 0.0, s1b = 0.0;
+    xa = F32x4(xt + 64u).v[0]; xb = F32x4(xt + 96u).v[0];
+    i2_nvfp4_decode_u1(q0.z, wa, wb); s0b += dot(wa, xa) + dot(wb, xb);
+    if (has1) { i2_nvfp4_decode_u1(q1.z, wa, wb); s1b += dot(wa, xa) + dot(wb, xb); }
+    xa = F32x4(xt + 80u).v[0]; xb = F32x4(xt + 112u).v[0];
+    i2_nvfp4_decode_u1(q0.w, wa, wb); s0b += dot(wa, xa) + dot(wb, xb);
+    if (has1) { i2_nvfp4_decode_u1(q1.w, wa, wb); s1b += dot(wa, xa) + dot(wb, xb); }
+    k0 += d0b * s0b;
+    if (has1) k1 += d1b * s1b;
+}
+
 float i2_nvfp4_dot_xv(uint64_t row, uint t, in vec4 xv[8]) {
     const uint64_t b = row + uint64_t(t >> 1u) * 36u;
     const uint half_idx = t & 1u;
@@ -2460,6 +2498,22 @@ void main() {
     const uint tasks = KK >> 5u;
 
     float ag0 = 0.0, au0 = 0.0, ag1 = 0.0, au1 = 0.0;
+#if defined(KERNEL_inkling2_moe_gu_situ_nvfp4)
+    for (uint t0 = 0u; t0 < tasks; t0 += 8u) {
+        const uint t = t0 + lane_t;
+        if (t < tasks) {
+            const uint64_t xt = x_row + uint64_t(t) * 128u;
+            i2_nvfp4_dot_pair_ptr(w_g0, w_g1, has1, t, xt, ag0, ag1);
+        }
+    }
+    for (uint t0 = 0u; t0 < tasks; t0 += 8u) {
+        const uint t = t0 + lane_t;
+        if (t < tasks) {
+            const uint64_t xt = x_row + uint64_t(t) * 128u;
+            i2_nvfp4_dot_pair_ptr(w_u0, w_u1, has1, t, xt, au0, au1);
+        }
+    }
+#else
     for (uint t0 = 0u; t0 < tasks; t0 += 8u) {
         const uint t = t0 + lane_t;
         if (t < tasks) {
@@ -2474,6 +2528,7 @@ void main() {
             }
         }
     }
+#endif
     ag0 = gu_group_sum8(ag0);
     au0 = gu_group_sum8(au0);
     if (has1) {
@@ -2771,12 +2826,11 @@ void main() {
             const uint t = t0 + lane_t;
             if (t < tasks) {
                 const uint64_t xt = x_row + uint64_t(t) * 128u;
+#if defined(KERNEL_inkling2_moe_down_sum_nvfp4)
+                i2_nvfp4_dot_pair_ptr(w0, w1, has1, t, xt, k0, k1);
+#else
                 vec4 xv[8];
                 [[unroll]] for (uint q = 0u; q < 8u; q++) xv[q] = F32x4(xt + 16u * q).v[0];
-#if defined(KERNEL_inkling2_moe_down_sum_nvfp4)
-                k0 += i2_nvfp4_dot_xv(w0, t, xv);
-                if (has1) k1 += i2_nvfp4_dot_xv(w1, t, xv);
-#else
                 k0 += i2_q8_dot_xv(w0, t, xv);
                 if (has1) k1 += i2_q8_dot_xv(w1, t, xv);
 #endif
@@ -2796,12 +2850,11 @@ void main() {
                 const uint t = t0 + gl_SubgroupInvocationID;
                 if (t < tasks) {
                     const uint64_t xt = x_row + uint64_t(t) * 128u;
+#if defined(KERNEL_inkling2_moe_down_sum_nvfp4)
+                    i2_nvfp4_dot_pair_ptr(w0, w1, has1, t, xt, k0, k1);
+#else
                     vec4 xv[8];
                     [[unroll]] for (uint q = 0u; q < 8u; q++) xv[q] = F32x4(xt + 16u * q).v[0];
-#if defined(KERNEL_inkling2_moe_down_sum_nvfp4)
-                    k0 += i2_nvfp4_dot_xv(w0, t, xv);
-                    if (has1) k1 += i2_nvfp4_dot_xv(w1, t, xv);
-#else
                     k0 += i2_q8_dot_xv(w0, t, xv);
                     if (has1) k1 += i2_q8_dot_xv(w1, t, xv);
 #endif
