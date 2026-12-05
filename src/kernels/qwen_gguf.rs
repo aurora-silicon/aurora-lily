@@ -1574,6 +1574,20 @@ pub fn moe_verify_grouped(
     )
 }
 
+fn sgemm_m8_name(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Q4K => "qg_sgemm_q4_k_m8",
+        GgmlType::Q5K => "qg_sgemm_q5_k_m8",
+        GgmlType::Q6K => "qg_sgemm_q6_k_m8",
+        GgmlType::Q8_0 => "qg_sgemm_q8_0_m8",
+        GgmlType::Bf16 => "qg_sgemm_bf16_m8",
+        GgmlType::F16 => "qg_sgemm_f16_m8",
+        GgmlType::F32 => "qg_sgemm_f32_m8",
+        GgmlType::Iq4Nl => "qg_sgemm_iq4_nl_m8",
+        _ => return None,
+    })
+}
+
 fn sgemm_name(ty: GgmlType, small: bool) -> Option<&'static str> {
     Some(match (ty, small) {
         (GgmlType::Q4K, false) => "qg_sgemm_q4_k",
@@ -1636,8 +1650,12 @@ pub fn sgemm_part(
         y.numel()
     );
     let small = n.div_ceil(128) * m.div_ceil(64) < 16 && k >= 256;
-    let name = sgemm_name(w.ty, small)
-        .ok_or_else(|| anyhow::anyhow!("no qg_sgemm kernel for {:?}", w.ty))?;
+    let name = if !small && !ctx.matrix_units() && ctx.matrix8_bf16() {
+        sgemm_m8_name(w.ty)
+    } else {
+        sgemm_name(w.ty, small)
+    }
+    .ok_or_else(|| anyhow::anyhow!("no qg_sgemm kernel for {:?}", w.ty))?;
     let (groups_x, groups_y) = if small {
         (n.div_ceil(32), m.div_ceil(16))
     } else {

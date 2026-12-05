@@ -464,6 +464,11 @@ impl MetalContext {
         true
     }
 
+    /// Subgroup 8x8x8 BF16 cooperative matrices: Vulkan-only capability.
+    pub fn matrix8_bf16(&self) -> bool {
+        false
+    }
+
     /// Maximum 1D compute workgroup size supported by the device.
     pub fn max_workgroup_invocations(&self) -> usize {
         1024
