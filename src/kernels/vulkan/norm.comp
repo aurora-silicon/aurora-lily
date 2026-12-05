@@ -8,7 +8,9 @@
 #define TG 256
 const uint RESIDUAL_H = 2048;
 
+#if !defined(KERNEL_rmsnorm_bf16_sg128) && !defined(KERNEL_rmsnorm_bf16_sg256)
 shared float partial[TG / 32];
+#endif
 
 #ifdef KERNEL_add_rmsnorm_bf16
 shared float inv_rms;
@@ -41,6 +43,43 @@ void main() {
         uint i = tid + j * TG;
         float gain = w_bias + bf16_value(w.v[i]);
         dst.v[row * RESIDUAL_H + i] = bf16_bits(bf16_value(cached[j]) * inv_rms * gain);
+    }
+}
+#endif
+
+// Zero-barrier subgroup RMSNorm for H == 128 or H == 256: one 32-lane
+// subgroup per row (4 rows per 128-thread workgroup), caching `x` in
+// registers so each row is read once.
+#if defined(KERNEL_rmsnorm_bf16_sg128) || defined(KERNEL_rmsnorm_bf16_sg256)
+#ifdef KERNEL_rmsnorm_bf16_sg128
+#define SG_H 128u
+#define SG_N 4u
+#else
+#define SG_H 256u
+#define SG_N 8u
+#endif
+void main() {
+    const uint rows = arg_u32(3);
+    const float eps = arg_f32(4);
+    const float w_bias = arg_f32(5);
+    const uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (row >= rows) return;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint64_t row_off = 2u * uint64_t(row) * SG_H;
+    U16 x = U16(arg(0) + row_off);
+    U16 w = U16(arg(1));
+    U16 dst = U16(arg(2) + row_off);
+    float xv[SG_N];
+    float total = 0.0;
+    [[unroll]] for (uint j = 0u; j < SG_N; j++) {
+        const float v = bf16_value(x.v[32u * j + lane]);
+        xv[j] = v;
+        total += subgroupAdd(v * v);
+    }
+    const float inv_rms = inversesqrt(total / float(SG_H) + eps);
+    [[unroll]] for (uint j = 0u; j < SG_N; j++) {
+        const uint i = 32u * j + lane;
+        dst.v[i] = bf16_bits(xv[j] * inv_rms * (w_bias + bf16_value(w.v[i])));
     }
 }
 #endif

@@ -1281,13 +1281,17 @@ impl Qwen36Model {
                     pass.memory_barrier()?;
                 }
                 let qr = sc.qb.view(r * nq * d, &[nq, d])?;
+                let qgr = sc.qg.view(r * nq * 2 * d, &[nq * 2 * d])?;
+                let yr = sc.y.view(r * nq * d, &[nq * d])?;
                 let or = sc.attn.view(r * nq * d, &[nq, d])?;
-                attn::sdpa_decode_split64(
+                attn::sdpa_decode_split64_gated(
                     ctx,
                     &pass,
                     &qr,
                     kc,
                     vc,
+                    &qgr,
+                    &yr,
                     &or,
                     pos0 + r + 1,
                     scale,
@@ -1302,9 +1306,9 @@ impl Qwen36Model {
             attn::sdpa_prefill(
                 ctx, &pass, &q, &kc.values, &vc.values, &out, pos0, scale,
             )?;
+            pass.memory_barrier()?;
+            k::attn_gate(ctx, &pass, &sc.attn, &sc.qg, &sc.y, m, nq)?;
         }
-        pass.memory_barrier()?;
-        k::attn_gate(ctx, &pass, &sc.attn, &sc.qg, &sc.y, m, nq)?;
         pass.memory_barrier()?;
 
         if ane.has_mixer_out(il) {
@@ -1855,19 +1859,24 @@ impl Qwen36Model {
             // Decode and verify rows through the decode kernel, row by row
             // (a verify row then attends as a decode step would: the prompt
             // kernel rounds in another order, and speculation parted from
-            // plain greedy decoding at near ties).
+            // plain greedy decoding at near ties). The output gate folds into
+            // the split combine pass, bit-identical to `attn_gate`.
             for r in 0..m {
                 if r > 0 {
                     pass.memory_barrier()?;
                 }
                 let qr = sc.qb.view(r * nq * d, &[nq, d])?;
+                let qgr = sc.qg.view(r * nq * 2 * d, &[nq * 2 * d])?;
+                let yr = sc.y.view(r * nq * d, &[nq * d])?;
                 let or = sc.attn.view(r * nq * d, &[nq, d])?;
-                attn::sdpa_decode_split64(
+                attn::sdpa_decode_split64_gated(
                     ctx,
                     pass,
                     &qr,
                     kc,
                     vc,
+                    &qgr,
+                    &yr,
                     &or,
                     pos0 + r + 1,
                     scale,
@@ -1882,9 +1891,9 @@ impl Qwen36Model {
             attn::sdpa_prefill(
                 ctx, pass, &q, &kc.values, &vc.values, &out, pos0, scale,
             )?;
+            pass.memory_barrier()?;
+            k::attn_gate(ctx, pass, &sc.attn, &sc.qg, &sc.y, m, nq)?;
         }
-        pass.memory_barrier()?;
-        k::attn_gate(ctx, pass, &sc.attn, &sc.qg, &sc.y, m, nq)?;
         pass.memory_barrier()?;
         let xb = self.bf16_input(ctx, pass, sc, &sc.y, nq * d, m)?;
         self.proj(ctx, pass, &[(&w.o, &sc.mix)], &sc.y, xb, m)?;

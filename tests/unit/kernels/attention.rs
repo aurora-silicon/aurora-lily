@@ -1457,7 +1457,10 @@ fn q8_decode_ref(
         let scores: Vec<f64> = (0..len)
             .map(|t| {
                 let row = &kd[base + t * d..base + (t + 1) * d];
-                row.iter().zip(&q[h * d..(h + 1) * d]).map(|(a, b)| a * f64::from(*b)).sum::<f64>()
+                row.iter()
+                    .zip(&q[h * d..(h + 1) * d])
+                    .map(|(a, b)| a * f64::from(*b))
+                    .sum::<f64>()
                     * f64::from(scale)
             })
             .collect();
@@ -1502,7 +1505,9 @@ fn sdpa_decode_split64_q8_matches_a_reference_over_the_stored_cache() {
         (kc, vc)
     };
     let n = cap * kvh * d;
-    let rand = |rng: &mut StdRng| -> Vec<f32> { (0..n).map(|_| rng.gen_range(-1.0f32..1.0)).collect() };
+    let rand = |rng: &mut StdRng| -> Vec<f32> {
+        (0..n).map(|_| rng.gen_range(-1.0f32..1.0)).collect()
+    };
     let (kr, vr) = (rand(&mut rng), rand(&mut rng));
     let random = fill(&kr, &vr);
     let mut worst = (0f32, 0f64);
@@ -1515,11 +1520,31 @@ fn sdpa_decode_split64_q8_matches_a_reference_over_the_stored_cache() {
             let out = Tensor::zeros(&ctx, &[nq * d], DType::BF16).unwrap();
             let pass = ctx.begin().unwrap();
             if split64 {
-                sdpa_decode_split64(&ctx, &pass, &tq, &caches.0, &caches.1, &out, len, scale, (&partials, &stats))
-                    .unwrap();
+                sdpa_decode_split64(
+                    &ctx,
+                    &pass,
+                    &tq,
+                    &caches.0,
+                    &caches.1,
+                    &out,
+                    len,
+                    scale,
+                    (&partials, &stats),
+                )
+                .unwrap();
             } else {
-                sdpa_decode(&ctx, &pass, &tq, &caches.0, &caches.1, &out, len, scale, Some((&partials, &stats)))
-                    .unwrap();
+                sdpa_decode(
+                    &ctx,
+                    &pass,
+                    &tq,
+                    &caches.0,
+                    &caches.1,
+                    &out,
+                    len,
+                    scale,
+                    Some((&partials, &stats)),
+                )
+                .unwrap();
             }
             pass.commit_wait().unwrap();
             let got = out.to_f32().unwrap();
@@ -1562,7 +1587,10 @@ fn sdpa_decode_split64_q8_matches_a_reference_over_the_stored_cache() {
         }
         check(&caches, &q, len, "last key");
     }
-    eprintln!("worst max |err| {:.3e}, rms {:.3e} of the largest output", worst.0, worst.1);
+    eprintln!(
+        "worst max |err| {:.3e}, rms {:.3e} of the largest output",
+        worst.0, worst.1
+    );
 }
 
 /// The 64-key entry point rejects what the kernels cannot read, before it
@@ -1575,7 +1603,8 @@ fn sdpa_decode_split64_rejects_bad_shapes_before_dispatch() {
     let (d, cap) = (256usize, 64usize);
     let partials = Tensor::zeros(&ctx, &[8 * 8 * d], DType::F32).unwrap();
     let stats = Tensor::zeros(&ctx, &[8 * 8 * 2], DType::F32).unwrap();
-    let sentinel = |n: usize| Tensor::from_f32_as_bf16(&ctx, &vec![7.0f32; n], &[n]).unwrap();
+    let sentinel =
+        |n: usize| Tensor::from_f32_as_bf16(&ctx, &vec![7.0f32; n], &[n]).unwrap();
     for format in [KvFormat::Q8, KvFormat::Bf16] {
         let cache = |heads| KvCache::zeros(&ctx, format, heads, cap, d).unwrap();
         let (k1, v1, k2, v2) = (cache(1), cache(1), cache(2), cache(2));
@@ -1583,14 +1612,287 @@ fn sdpa_decode_split64_rejects_bad_shapes_before_dispatch() {
         let (out1, short, out3) = (sentinel(d), sentinel(d / 2), sentinel(3 * d));
         let pass = ctx.begin().unwrap();
         let call = |q: &Tensor, out: &Tensor, len: usize, k: &KvCache, v: &KvCache| {
-            sdpa_decode_split64(&ctx, &pass, q, k, v, out, len, 0.0625, (&partials, &stats))
+            sdpa_decode_split64(
+                &ctx,
+                &pass,
+                q,
+                k,
+                v,
+                out,
+                len,
+                0.0625,
+                (&partials, &stats),
+            )
         };
-        assert!(call(&q1, &out1, cap + 1, &k1, &v1).is_err(), "{format:?}: len past the cache");
+        assert!(
+            call(&q1, &out1, cap + 1, &k1, &v1).is_err(),
+            "{format:?}: len past the cache"
+        );
         assert!(call(&q1, &short, 40, &k1, &v1).is_err(), "{format:?}: short output");
-        assert!(call(&q3, &out3, 40, &k2, &v2).is_err(), "{format:?}: 3 query heads over 2");
+        assert!(
+            call(&q3, &out3, 40, &k2, &v2).is_err(),
+            "{format:?}: 3 query heads over 2"
+        );
         pass.commit_wait().unwrap();
         for (t, what) in [(&out1, "out"), (&short, "short"), (&out3, "out3")] {
-            assert!(t.to_f32().unwrap().iter().all(|&v| v == 7.0), "{format:?}: {what} written");
+            assert!(
+                t.to_f32().unwrap().iter().all(|&v| v == 7.0),
+                "{format:?}: {what} written"
+            );
         }
+    }
+}
+
+/// Register-tiled causal prompt attention (`sdpa_prefill_tiled`) against the
+/// CPU reference across odd and even query counts, group sizes 1..=8, nonzero
+/// bases, and exact cache fills (`base + m == max_seq`).
+#[cfg(target_os = "linux")]
+#[test]
+fn sdpa_prefill_tiled_matches_cpu_and_boundary() {
+    let tiled = SDPA_PREFILL_TILED_KERNEL;
+    let rows = SDPA_PREFILL_ROWS_KERNEL;
+    // Direct rows check at m = 1 and m = 2 confirms `sdpa_prefill_with`
+    // dispatches the named kernel without redirecting to tiled.
+    check_sdpa_prefill_with(rows, 1, 4, 1, 256, 64, 7, 101);
+    check_sdpa_prefill_with(rows, 2, 4, 1, 256, 64, 7, 102);
+    // Direct tiled tests covering tiny, odd/even, multi-row, deep bases, and
+    // exact cache fills (`base + m == max_seq`).
+    check_sdpa_prefill_with(tiled, 1, 6, 6, 256, 512, 300, 103);
+    check_sdpa_prefill_with(tiled, 2, 4, 1, 256, 9, 7, 109);
+    check_sdpa_prefill_with(tiled, 6, 24, 4, 256, 64, 9, 104);
+    check_sdpa_prefill_with(tiled, 16, 8, 1, 256, 16, 0, 105);
+    check_sdpa_prefill_with(tiled, 33, 12, 2, 256, 80, 47, 106);
+    check_sdpa_prefill_with(tiled, 65, 16, 4, 256, 256, 19, 107);
+    check_sdpa_prefill_with(tiled, 129, 16, 2, 256, 256, 33, 108);
+}
+
+/// Fused `sdpa_decode_split64_gated` is bit-for-bit identical to
+/// `sdpa_decode_split64` followed by `qwen36::attn_gate` across single-split
+/// and multi-split contexts, for both typed and `_bits` pipelines, and rejects
+/// empty caches and non-BF16 scratch tensors.
+#[cfg(target_os = "linux")]
+#[test]
+fn sdpa_decode_split64_gated_matches_unfused_bitwise() {
+    let ctx = MetalContext::new().expect("metal context");
+    let splits = sdpa_split64_bits_scratch_splits(2048);
+    for force_bits in [false, true] {
+        FORCE_BITS.set(force_bits);
+        for (nq, kvh) in [(16, 4), (24, 4), (16, 2)] {
+            let d = 256usize;
+            let max_seq = 1200usize;
+            let partials =
+                Tensor::zeros(&ctx, &[nq * splits * d], DType::F32).expect("p");
+            let stats = Tensor::zeros(&ctx, &[nq * splits * 2], DType::F32).expect("s");
+            for len in [1usize, 7, 64, 65, 300, 1100] {
+                let mut rng = StdRng::seed_from_u64(200 + (nq * 31 + len) as u64);
+                let q: Vec<f32> =
+                    (0..nq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+                let k: Vec<f32> = (0..kvh * max_seq * d)
+                    .map(|_| rng.gen_range(-1.0f32..1.0))
+                    .collect();
+                let v: Vec<f32> = (0..kvh * max_seq * d)
+                    .map(|_| rng.gen_range(-1.0f32..1.0))
+                    .collect();
+                let qg: Vec<f32> =
+                    (0..nq * 2 * d).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+                let tq = Tensor::from_f32_as_bf16(&ctx, &q, &[nq, d]).expect("q");
+                let tk =
+                    Tensor::from_f32_as_bf16(&ctx, &k, &[kvh, max_seq, d]).expect("k");
+                let tv =
+                    Tensor::from_f32_as_bf16(&ctx, &v, &[kvh, max_seq, d]).expect("v");
+                let tqg = Tensor::from_f32(&ctx, &qg, &[nq * 2 * d]).expect("qg");
+                let out_unfused =
+                    Tensor::zeros(&ctx, &[nq, d], DType::BF16).expect("out");
+                let out_scratch =
+                    Tensor::zeros(&ctx, &[nq, d], DType::BF16).expect("scr");
+                let y_unfused = Tensor::zeros(&ctx, &[nq * d], DType::F32).expect("yu");
+                let y_fused = Tensor::zeros(&ctx, &[nq * d], DType::F32).expect("yf");
+                let scale = 1.0 / (d as f32).sqrt();
+                let pass = ctx.begin().expect("pass");
+                sdpa_decode_split64(
+                    &ctx,
+                    &pass,
+                    &tq,
+                    &tk,
+                    &tv,
+                    &out_unfused,
+                    len,
+                    scale,
+                    (&partials, &stats),
+                )
+                .expect("unfused sdpa");
+                pass.memory_barrier().expect("barrier");
+                crate::kernels::qwen36::attn_gate(
+                    &ctx,
+                    &pass,
+                    &out_unfused,
+                    &tqg,
+                    &y_unfused,
+                    1,
+                    nq,
+                )
+                .expect("attn_gate");
+                pass.memory_barrier().expect("barrier");
+                sdpa_decode_split64_gated(
+                    &ctx,
+                    &pass,
+                    &tq,
+                    &tk,
+                    &tv,
+                    &tqg,
+                    &y_fused,
+                    &out_scratch,
+                    len,
+                    scale,
+                    (&partials, &stats),
+                )
+                .expect("fused sdpa");
+                pass.commit_wait().expect("commit");
+                let u: Vec<u32> =
+                    y_unfused.to_f32().unwrap().iter().map(|f| f.to_bits()).collect();
+                let f: Vec<u32> =
+                    y_fused.to_f32().unwrap().iter().map(|f| f.to_bits()).collect();
+                assert_eq!(
+                    u, f,
+                    "force_bits={force_bits} nq={nq} kvh={kvh} len={len}: fused combine+gate differed"
+                );
+            }
+        }
+    }
+    FORCE_BITS.set(false);
+    // Guard checks: len == 0 and non-BF16 out_scratch are rejected before dispatch.
+    let (nq, kvh, d, max_seq) = (4usize, 1usize, 256usize, 64usize);
+    let partials = Tensor::zeros(&ctx, &[nq * splits * d], DType::F32).expect("p");
+    let stats = Tensor::zeros(&ctx, &[nq * splits * 2], DType::F32).expect("s");
+    let tq = Tensor::zeros(&ctx, &[nq, d], DType::BF16).expect("q");
+    let tk = Tensor::zeros(&ctx, &[kvh, max_seq, d], DType::BF16).expect("k");
+    let tv = Tensor::zeros(&ctx, &[kvh, max_seq, d], DType::BF16).expect("v");
+    let tqg = Tensor::zeros(&ctx, &[nq * 2 * d], DType::F32).expect("qg");
+    let y = Tensor::zeros(&ctx, &[nq * d], DType::F32).expect("y");
+    let scr_bf16 = Tensor::zeros(&ctx, &[nq, d], DType::BF16).expect("scr");
+    let scr_f32 = Tensor::zeros(&ctx, &[nq, d], DType::F32).expect("scr_f32");
+    let pass = ctx.begin().expect("pass");
+    assert!(
+        sdpa_decode_split64_gated(
+            &ctx,
+            &pass,
+            &tq,
+            &tk,
+            &tv,
+            &tqg,
+            &y,
+            &scr_bf16,
+            0,
+            1.0 / (d as f32).sqrt(),
+            (&partials, &stats),
+        )
+        .is_err(),
+        "len == 0 must fail"
+    );
+    assert!(
+        sdpa_decode_split64_gated(
+            &ctx,
+            &pass,
+            &tq,
+            &tk,
+            &tv,
+            &tqg,
+            &y,
+            &scr_f32,
+            8,
+            1.0 / (d as f32).sqrt(),
+            (&partials, &stats),
+        )
+        .is_err(),
+        "non-BF16 out_scratch must fail"
+    );
+}
+
+/// Interleaved A/B timing of `sdpa_prefill_rows` (baseline) vs
+/// `sdpa_prefill_tiled` (new) across realistic Qwen3.5/3.6 prompt lengths.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn sdpa_prefill_tiled_vs_rows_timing() {
+    use std::time::Instant;
+    let ctx = MetalContext::new().expect("metal context");
+    let d = 256usize;
+    let scale = 1.0 / (d as f32).sqrt();
+    for (label, nq, kvh, m, base) in [
+        ("Qwen3.5-4B m=256", 16usize, 4usize, 256usize, 0usize),
+        ("Qwen3.5-4B m=512", 16, 4, 512, 0),
+        ("Qwen3.5-4B m=1024", 16, 4, 1024, 0),
+        ("Qwen3.6-35B m=512", 16, 2, 512, 0),
+        ("Qwen3.6-35B m=1024", 16, 2, 1024, 0),
+        ("Qwen3.6-35B m=512 base=1024", 16, 2, 512, 1024),
+    ] {
+        let max_seq = base + m;
+        let q = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let k = Tensor::zeros(&ctx, &[kvh, max_seq, d], DType::BF16).unwrap();
+        let v = Tensor::zeros(&ctx, &[kvh, max_seq, d], DType::BF16).unwrap();
+        let out = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let group = nq / kvh;
+        let p_rows =
+            ctx.pipeline(SDPA_PREFILL_ROWS_KERNEL, SOURCE, MslVersion::V3_1).unwrap();
+        let p_tiled =
+            ctx.pipeline(SDPA_PREFILL_TILED_KERNEL, SOURCE, MslVersion::V3_1).unwrap();
+        let run_one = |tiled: bool| -> f64 {
+            let t0 = Instant::now();
+            let pass = ctx.begin().unwrap();
+            let (pipe, grid) = if tiled {
+                (
+                    &p_tiled,
+                    Grid::Threadgroups {
+                        groups: (m.div_ceil(2), kvh, 1),
+                        threadgroup: (32 * group, 1, 1),
+                    },
+                )
+            } else {
+                (
+                    &p_rows,
+                    Grid::Threadgroups {
+                        groups: (m, kvh, 1),
+                        threadgroup: (32 * group, 1, 1),
+                    },
+                )
+            };
+            pass.dispatch_with(
+                pipe,
+                &[q.binding(), k.binding(), v.binding(), out.binding()],
+                &[
+                    Param::U32(max_seq as u32),
+                    Param::U32(base as u32),
+                    Param::U32(m as u32),
+                    Param::U32(nq as u32),
+                    Param::U32(group as u32),
+                    Param::F32(scale),
+                ],
+                grid,
+            )
+            .unwrap();
+            pass.commit_wait().unwrap();
+            t0.elapsed().as_secs_f64() * 1e3
+        };
+        // Warmup both arms.
+        for _ in 0..2 {
+            run_one(false);
+            run_one(true);
+        }
+        // Interleaved ABBA x 5 pairs.
+        let (mut rows_ms, mut tiled_ms) = (Vec::new(), Vec::new());
+        for _ in 0..5 {
+            rows_ms.push(run_one(false));
+            tiled_ms.push(run_one(true));
+            tiled_ms.push(run_one(true));
+            rows_ms.push(run_one(false));
+        }
+        rows_ms.sort_by(f64::total_cmp);
+        tiled_ms.sort_by(f64::total_cmp);
+        let rm = rows_ms[rows_ms.len() / 2];
+        let tm = tiled_ms[tiled_ms.len() / 2];
+        eprintln!(
+            "{label:28}: rows={rm:7.3} ms  tiled={tm:7.3} ms  speedup={:.2}x",
+            rm / tm
+        );
     }
 }

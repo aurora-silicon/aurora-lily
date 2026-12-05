@@ -193,7 +193,8 @@ pub fn gdn(
             ensure!(t.numel() >= n && t.dtype() == ty, "GDN chunk staging of {m} rows");
         }
         // The conv with the chunked passes' bf16 operands; c for the tail.
-        let conv = ctx.pipeline("qwen36_gdn_conv_rows_prep", SOURCE, MslVersion::V3_1)?;
+        let conv =
+            ctx.pipeline("qwen36_gdn_conv_rows_prep", SOURCE, MslVersion::V3_1)?;
         let mut bindings = conv_bindings.to_vec();
         bindings.push(chunk.qkv.binding());
         pass.dispatch_at(
@@ -330,12 +331,16 @@ pub fn gdn(
         serial(0)?;
         pass.memory_barrier()?;
     }
+    let out_rows = m * h;
     let out = ctx.pipeline("qwen36_gdn_out", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &out,
         &[o.binding(), z.binding(), p.norm.binding(), y.binding()],
-        &[&u32_bytes(h), &f32_bytes(eps)],
-        Grid::Threadgroups { groups: (h, m, 1), threadgroup: (GDN_DIM, 1, 1) },
+        &[&u32_bytes(out_rows), &f32_bytes(eps)],
+        Grid::Threadgroups {
+            groups: (out_rows.div_ceil(4), 1, 1),
+            threadgroup: (GDN_DIM, 1, 1),
+        },
     )
 }
 
@@ -381,6 +386,41 @@ pub fn attn_prep(
         "k/v of {m} rows"
     );
     ensure!(rot.is_multiple_of(2) && rot <= d, "rotary dims {rot}");
+    if rot.is_multiple_of(64) {
+        let name = crate::kernels::attention::bits(
+            ctx,
+            "qwen36_attn_prep_sg",
+            "qwen36_attn_prep_sg_bits",
+        );
+        let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+        let total_heads = m * (nq + nkv);
+        return pass.dispatch_at(
+            &pipeline,
+            &[
+                qg.binding(),
+                k.binding(),
+                v.binding(),
+                q_norm.binding(),
+                k_norm.binding(),
+                q_out.binding(),
+                k_out.binding(),
+                v_out.binding(),
+            ],
+            &[
+                &u32_bytes(nq),
+                &u32_bytes(nkv),
+                &u32_bytes(pos0),
+                &u32_bytes(rot),
+                &f32_bytes(base),
+                &f32_bytes(eps),
+                &u32_bytes(m),
+            ],
+            Grid::Threadgroups {
+                groups: (total_heads.div_ceil(4), 1, 1),
+                threadgroup: (128, 1, 1),
+            },
+        );
+    }
     let name = crate::kernels::attention::bits(
         ctx,
         "qwen36_attn_prep",
