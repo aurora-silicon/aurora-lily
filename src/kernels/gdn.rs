@@ -753,8 +753,32 @@ pub fn conv1d_prefill(
         "window buffers must be distinct (double-buffered)"
     );
     ensure!(out.numel() == m * c, "out numel {} != M*C", out.numel());
-    let pipeline = ctx.pipeline("conv1d_prefill_bf16", SOURCE, MslVersion::V3_1)?;
     let tiles = m.div_ceil(CONV1D_PREFILL_TILE).max(1);
+    if cfg!(target_os = "linux")
+        && kd == 4
+        && c.is_multiple_of(4)
+        && m >= 16
+        && x.binding().1.is_multiple_of(4)
+        && w.binding().1.is_multiple_of(4)
+        && out.binding().1.is_multiple_of(4)
+    {
+        let c4 = c / 4;
+        let pipeline =
+            ctx.pipeline("conv1d_prefill_bf16_vec4", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[
+                window_in.binding(),
+                window_out.binding(),
+                x.binding(),
+                w.binding(),
+                out.binding(),
+            ],
+            &[&u32_bytes(c), &u32_bytes(kd), &u32_bytes(m)],
+            Grid::Threads { grid: (c4, tiles, 1), threadgroup: (256.min(c4), 1, 1) },
+        );
+    }
+    let pipeline = ctx.pipeline("conv1d_prefill_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[
@@ -819,6 +843,26 @@ pub fn gated_rmsnorm(
     );
     ensure!(gate.numel() == x.numel() && out.numel() == x.numel(), "size mismatch");
     let rows = x.numel() / d;
+    #[cfg(target_os = "linux")]
+    if d == 128
+        && rows >= 8
+        && x.binding().1.is_multiple_of(4)
+        && gate.binding().1.is_multiple_of(4)
+        && w.binding().1.is_multiple_of(4)
+        && out.binding().1.is_multiple_of(4)
+    {
+        let pipeline =
+            ctx.pipeline("gated_rmsnorm_bf16_sg", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[x.binding(), gate.binding(), w.binding(), out.binding()],
+            &[&u32_bytes(rows), &eps.to_ne_bytes(), &u32_bytes(gate_act as usize)],
+            Grid::Threadgroups {
+                groups: (rows.div_ceil(8), 1, 1),
+                threadgroup: (256, 1, 1),
+            },
+        );
+    }
     #[cfg(target_os = "linux")]
     if d == 128 {
         let pipeline =

@@ -14,7 +14,7 @@
 #define GDN_GATE_SIGMOID 1u
 
 #if defined(KERNEL_gdn_step_gated) || defined(KERNEL_gated_rmsnorm_bf16) || \
-    defined(KERNEL_gated_rmsnorm_bf16_sg128)
+    defined(KERNEL_gated_rmsnorm_bf16_sg128) || defined(KERNEL_gated_rmsnorm_bf16_sg)
 float gate_activation(float gate, uint gate_act) {
     float sig = 1.0 / (1.0 + exp(-gate));
     return gate_act == GDN_GATE_SIGMOID ? sig : gate * sig;
@@ -391,6 +391,70 @@ void main() {
 }
 #endif
 
+// Vectorized 4-channel-per-thread tiled conv1d prefill for KD == 4 and C % 4 == 0:
+// coalesced 8-byte U32x2 loads/stores and register-unrolled taps, bit-identical
+// to conv1d_prefill_bf16.
+#ifdef KERNEL_conv1d_prefill_bf16_vec4
+#define CONV_TILE 64u
+vec4 conv_load_bf4(uint64_t p) {
+    uvec2 u = U32x2(p).v[0];
+    return uintBitsToFloat(uvec4(u.x << 16u, u.x & 0xffff0000u, u.y << 16u, u.y & 0xffff0000u));
+}
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    U16 win_in = U16(arg(0)), win_out = U16(arg(1));
+    uint64_t x = arg(2), w = arg(3), dst = arg(4);
+    uint C = arg_u32(5), M = arg_u32(7);
+    uint c4 = thread_position_in_grid.x;
+    uint c0 = 4u * c4;
+    uint m0 = thread_position_in_grid.y * CONV_TILE;
+    uint m1 = min(m0 + CONV_TILE, M);
+    uint64_t col_off = 2u * uint64_t(c0);
+    uint64_t row_step = 2u * uint64_t(C);
+    vec4 w0 = conv_load_bf4(w + col_off);
+    vec4 w1 = conv_load_bf4(w + row_step + col_off);
+    vec4 w2 = conv_load_bf4(w + 2u * row_step + col_off);
+    vec4 w3 = conv_load_bf4(w + 3u * row_step + col_off);
+    vec4 v0, v1, v2;
+    if (m0 >= 3u) {
+        v0 = conv_load_bf4(x + uint64_t(m0 - 3u) * row_step + col_off);
+        v1 = conv_load_bf4(x + uint64_t(m0 - 2u) * row_step + col_off);
+        v2 = conv_load_bf4(x + uint64_t(m0 - 1u) * row_step + col_off);
+    } else {
+        v0 = vec4(bf16_value(win_in.v[c0 * 3u]), bf16_value(win_in.v[(c0 + 1u) * 3u]),
+                  bf16_value(win_in.v[(c0 + 2u) * 3u]), bf16_value(win_in.v[(c0 + 3u) * 3u]));
+        v1 = vec4(bf16_value(win_in.v[c0 * 3u + 1u]), bf16_value(win_in.v[(c0 + 1u) * 3u + 1u]),
+                  bf16_value(win_in.v[(c0 + 2u) * 3u + 1u]), bf16_value(win_in.v[(c0 + 3u) * 3u + 1u]));
+        v2 = vec4(bf16_value(win_in.v[c0 * 3u + 2u]), bf16_value(win_in.v[(c0 + 1u) * 3u + 2u]),
+                  bf16_value(win_in.v[(c0 + 2u) * 3u + 2u]), bf16_value(win_in.v[(c0 + 3u) * 3u + 2u]));
+    }
+    uint64_t row = uint64_t(m0) * row_step + col_off;
+    for (uint m = m0; m < m1; ++m) {
+        vec4 xc = conv_load_bf4(x + row);
+        precise vec4 acc = vec4(0.0);
+        acc += v0 * w0;
+        acc += v1 * w1;
+        acc += v2 * w2;
+        acc += xc * w3;
+        precise vec4 y = acc / (vec4(1.0) + exp(-acc));
+        U32x2(dst + row).v[0] = uvec2(
+            uint(bf16_bits(y.x)) | (uint(bf16_bits(y.y)) << 16u),
+            uint(bf16_bits(y.z)) | (uint(bf16_bits(y.w)) << 16u));
+        v0 = v1;
+        v1 = v2;
+        v2 = xc;
+        row += row_step;
+    }
+    if (m1 == M) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            win_out.v[(c0 + j) * 3u + 0u] = bf16_bits(v0[j]);
+            win_out.v[(c0 + j) * 3u + 1u] = bf16_bits(v1[j]);
+            win_out.v[(c0 + j) * 3u + 2u] = bf16_bits(v2[j]);
+        }
+    }
+}
+#endif
+
 // Gated RMSNorm, one threadgroup per row.
 #ifdef KERNEL_gated_rmsnorm_bf16
 #define TG 256
@@ -423,6 +487,35 @@ void main() {
         float s = gate_activation(g, gate_act);
         dst.v[row * D + i] = bf16_bits(w.v[i] * bf16_value(x.v[row * D + i]) * inv_rms * s);
     }
+}
+#endif
+
+// Subgroup-per-row gated RMSNorm for D == 128 (eight rows per 256-thread WG):
+// zero barriers, zero shared memory, single vectorized read of x per lane.
+#ifdef KERNEL_gated_rmsnorm_bf16_sg
+void main() {
+    uint rows = arg_u32(4), gate_act = arg_u32(6);
+    float eps = arg_f32(5);
+    uint row = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    if (row >= rows) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint idx4 = row * 32u + lane;
+    uvec2 xv = U32x2(arg(0)).v[idx4];
+    uvec2 gv = U32x2(arg(1)).v[idx4];
+    vec4 wv = F32x4(arg(2)).v[lane];
+    vec4 xf = uintBitsToFloat(uvec4(xv.x << 16u, xv.x & 0xFFFF0000u, xv.y << 16u, xv.y & 0xFFFF0000u));
+    vec4 gf = uintBitsToFloat(uvec4(gv.x << 16u, gv.x & 0xFFFF0000u, gv.y << 16u, gv.y & 0xFFFF0000u));
+    float total = subgroupAdd(dot(xf, xf));
+    float ir = inversesqrt(total / 128.0 + eps);
+    vec4 sf = vec4(
+        gate_activation(gf.x, gate_act),
+        gate_activation(gf.y, gate_act),
+        gate_activation(gf.z, gate_act),
+        gate_activation(gf.w, gate_act));
+    vec4 yf = wv * xf * ir * sf;
+    uint b0 = uint(bf16_bits(yf.x)), b1 = uint(bf16_bits(yf.y));
+    uint b2 = uint(bf16_bits(yf.z)), b3 = uint(bf16_bits(yf.w));
+    U32x2(arg(3)).v[idx4] = uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
 }
 #endif
 

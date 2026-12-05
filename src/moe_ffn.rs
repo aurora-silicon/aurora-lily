@@ -1237,7 +1237,7 @@ fn gguf_prefill_moe(
         expert_part(&moe_w.expert_down)?,
     );
     if let Some(sc) = &ms.gguf
-        && qwen_gguf::use_g16_moe(ctx)
+        && qwen_gguf::use_verify_grouped_moe(ctx)
         && (2..=4).contains(&m)
         && qwen_gguf::moe_verify_grouped_supports(gate.ty, down.ty)
         && gate.cols.is_multiple_of(256)

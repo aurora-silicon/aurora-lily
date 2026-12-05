@@ -471,6 +471,32 @@ void main() {
                     (v[2][i] >> 16u) | (v[3][i] & 0xffff0000u));
             }
         }
+#elif defined(GM_FAST_Q8_0)
+        {
+            const uint k_cur = k0 + 8u * k8;
+            const uint64_t blk_off = uint64_t(k_cur >> 5u) * 34u;
+            const uint64_t q_off = blk_off + 2u + uint64_t(k_cur & 31u);
+            // Issue all four scale loads and all four 8-byte quant loads before unpacking.
+            const uint16_t d0 = U16(wr[0] + blk_off).v[0], d1 = U16(wr[1] + blk_off).v[0];
+            const uint16_t d2 = U16(wr[2] + blk_off).v[0], d3 = U16(wr[3] + blk_off).v[0];
+            const u16vec4 p0 = QggU16x4(wr[0] + q_off).v[0], p1 = QggU16x4(wr[1] + q_off).v[0];
+            const u16vec4 p2 = QggU16x4(wr[2] + q_off).v[0], p3 = QggU16x4(wr[3] + q_off).v[0];
+            const float f0 = glm53_h2f(uint(d0)), f1 = glm53_h2f(uint(d1));
+            const float f2 = glm53_h2f(uint(d2)), f3 = glm53_h2f(uint(d3));
+            const uvec4 lo0 = floatBitsToUint(vec4(unpack8(int(pack32(p0.xy)))) * f0) + 0x8000u;
+            const uvec4 hi0 = floatBitsToUint(vec4(unpack8(int(pack32(p0.zw)))) * f0) + 0x8000u;
+            const uvec4 lo1 = floatBitsToUint(vec4(unpack8(int(pack32(p1.xy)))) * f1) + 0x8000u;
+            const uvec4 hi1 = floatBitsToUint(vec4(unpack8(int(pack32(p1.zw)))) * f1) + 0x8000u;
+            const uvec4 lo2 = floatBitsToUint(vec4(unpack8(int(pack32(p2.xy)))) * f2) + 0x8000u;
+            const uvec4 hi2 = floatBitsToUint(vec4(unpack8(int(pack32(p2.zw)))) * f2) + 0x8000u;
+            const uvec4 lo3 = floatBitsToUint(vec4(unpack8(int(pack32(p3.xy)))) * f3) + 0x8000u;
+            const uvec4 hi3 = floatBitsToUint(vec4(unpack8(int(pack32(p3.zw)))) * f3) + 0x8000u;
+            const uint at = tile_at + 64u * k8 + quad;
+            gm_tile[at]       = uvec4(gm_pair(lo0.x, lo1.x), gm_pair(lo2.x, lo3.x), gm_pair(lo0.y, lo1.y), gm_pair(lo2.y, lo3.y));
+            gm_tile[at + 16u] = uvec4(gm_pair(lo0.z, lo1.z), gm_pair(lo2.z, lo3.z), gm_pair(lo0.w, lo1.w), gm_pair(lo2.w, lo3.w));
+            gm_tile[at + 32u] = uvec4(gm_pair(hi0.x, hi1.x), gm_pair(hi2.x, hi3.x), gm_pair(hi0.y, hi1.y), gm_pair(hi2.y, hi3.y));
+            gm_tile[at + 48u] = uvec4(gm_pair(hi0.z, hi1.z), gm_pair(hi2.z, hi3.z), gm_pair(hi0.w, hi1.w), gm_pair(hi2.w, hi3.w));
+        }
 #else
         {
             float w[4][8];
@@ -504,19 +530,19 @@ void main() {
                 [[unroll]] for (uint h = 0u; h < GM_SUB / 8u; h++) v[h] = xa.v[a_at[h] + at];
                 const uvec4 b0 = gm_load_tile(b_at), b1 = gm_load_tile(b_at + 4u);
                 const uvec4 b2 = gm_load_tile(b_at + 8u), b3 = gm_load_tile(b_at + 12u);
+                MatA ma[GM_SUB / 16u];
                 [[unroll]] for (uint i = 0u; i < GM_SUB / 16u; i++) {
-                    MatA ma;
-                    MatB mb;
-                    MAT_A_OF_ROWS(ma, v[2u * i], v[2u * i + 1u], odd16)
-                    MAT_OF_WORDS(mb, b0)
-                    acc[i][0] = coopMatMulAdd(ma, mb, acc[i][0]);
-                    MAT_OF_WORDS(mb, b1)
-                    acc[i][1] = coopMatMulAdd(ma, mb, acc[i][1]);
-                    MAT_OF_WORDS(mb, b2)
-                    acc[i][2] = coopMatMulAdd(ma, mb, acc[i][2]);
-                    MAT_OF_WORDS(mb, b3)
-                    acc[i][3] = coopMatMulAdd(ma, mb, acc[i][3]);
+                    MAT_A_OF_ROWS(ma[i], v[2u * i], v[2u * i + 1u], odd16)
                 }
+                MatB mb;
+                MAT_OF_WORDS(mb, b0)
+                [[unroll]] for (uint i = 0u; i < GM_SUB / 16u; i++) acc[i][0] = coopMatMulAdd(ma[i], mb, acc[i][0]);
+                MAT_OF_WORDS(mb, b1)
+                [[unroll]] for (uint i = 0u; i < GM_SUB / 16u; i++) acc[i][1] = coopMatMulAdd(ma[i], mb, acc[i][1]);
+                MAT_OF_WORDS(mb, b2)
+                [[unroll]] for (uint i = 0u; i < GM_SUB / 16u; i++) acc[i][2] = coopMatMulAdd(ma[i], mb, acc[i][2]);
+                MAT_OF_WORDS(mb, b3)
+                [[unroll]] for (uint i = 0u; i < GM_SUB / 16u; i++) acc[i][3] = coopMatMulAdd(ma[i], mb, acc[i][3]);
             }
         }
     }

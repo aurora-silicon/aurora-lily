@@ -726,6 +726,46 @@ pub fn qsa_attention_query<'t, 'c>(
         "n_sel must be U32 [QB]"
     );
     ensure!(base_pos.max + qb <= max_seq, "queries exceed the cache");
+    let group = nq / kvh;
+    let max_qt = (16 / group).clamp(1, 2);
+    let env_qt: Option<usize> =
+        std::env::var("LILY_QSA_UNION_QTILE").ok().and_then(|v| v.parse().ok());
+    let use_union = cfg!(target_os = "linux") && qb >= 2 && env_qt != Some(0);
+    if use_union {
+        let q_tile = env_qt.unwrap_or(max_qt).clamp(1, max_qt);
+        let name = match format {
+            KvFormat::Bf16 => "qsa_attn_union_nax",
+            KvFormat::Q8 => "qsa_attn_union_nax_q8",
+        };
+        let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V4_0)?;
+        let scales;
+        let mut buffers =
+            vec![q.binding(), k_cache.values.binding(), v_cache.values.binding()];
+        if format == KvFormat::Q8 {
+            scales = [k_cache.scales()?, v_cache.scales()?];
+            buffers.extend(scales.iter().map(|t| t.binding()));
+        }
+        buffers.extend([sel.binding(), n_sel.binding(), out.binding()]);
+        return pass.dispatch_with(
+            &pipeline,
+            &buffers,
+            &[
+                Param::U32(max_seq as u32),
+                Param::U32(group as u32),
+                Param::U32(k_max as u32),
+                Param::U32(ratio as u32),
+                base_pos.param(),
+                Param::F32(scale),
+                Param::U32(nq as u32),
+                Param::U32(qb as u32),
+                Param::U32(q_tile as u32),
+            ],
+            Grid::Threadgroups {
+                groups: (kvh, qb.div_ceil(q_tile), 1),
+                threadgroup: (256, 1, 1),
+            },
+        );
+    }
     let name = match format {
         KvFormat::Bf16 => "qsa_attn_gqa_nax",
         KvFormat::Q8 => "qsa_attn_gqa_nax_q8",
@@ -744,7 +784,7 @@ pub fn qsa_attention_query<'t, 'c>(
         &buffers,
         &[
             Param::U32(max_seq as u32),
-            Param::U32((nq / kvh) as u32),
+            Param::U32(group as u32),
             Param::U32(k_max as u32),
             Param::U32(ratio as u32),
             base_pos.param(),

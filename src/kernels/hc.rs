@@ -133,6 +133,24 @@ pub fn hc_inject_bf16(
         "inject logits must be BF16 [rows, G]"
     );
     let inv_g = 1.0 / groups as f32;
+    if cfg!(target_os = "linux")
+        && rows >= 16
+        && h.is_multiple_of(8)
+        && hyper.binding().1.is_multiple_of(4)
+        && branch.binding().1.is_multiple_of(4)
+    {
+        let cols8 = groups * (h / 8);
+        let pipeline = ctx.pipeline("hc_inject_bf16_vec8", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[hyper.binding(), branch.binding(), inj.binding()],
+            &[&u32_bytes(h), &u32_bytes(groups), &inv_g.to_ne_bytes()],
+            Grid::Threads {
+                grid: (cols8, rows, 1),
+                threadgroup: (TG.min(cols8), 1, 1),
+            },
+        );
+    }
     let pipeline = ctx.pipeline("hc_inject_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,

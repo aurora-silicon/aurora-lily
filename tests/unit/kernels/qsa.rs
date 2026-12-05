@@ -1023,10 +1023,14 @@ fn cpu_sparse_attention(
 fn query_attention_matches_cpu() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(53);
-    let (kvh, group, d, ratio) = (2usize, 12usize, 256usize, 4usize);
-    let nq = kvh * group;
+    let (kvh, d, ratio) = (2usize, 256usize, 4usize);
     let scale = 1.0 / (d as f32).sqrt();
-    for (qb, base_pos, k_max) in [(37usize, 61usize, 6usize), (9, 4093, 512)] {
+    // Cover both group = 12 (q_tile = 1) and group = 8 (q_tile = 2 union merge)
+    // across small and 512-block (multi-refill) selections.
+    for (group, qb, base_pos, k_max) in
+        [(12usize, 37usize, 61usize, 6usize), (12, 9, 4093, 512), (8, 17, 4093, 512)]
+    {
+        let nq = kvh * group;
         let max_seq = base_pos + qb + 3;
         let q = cpu_ref::round_bf16(&random(&mut rng, qb * nq * d, -1.0, 1.0));
         let k = cpu_ref::round_bf16(&random(&mut rng, kvh * max_seq * d, -1.0, 1.0));

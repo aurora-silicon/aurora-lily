@@ -1807,6 +1807,8 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_sgemm_small_iq4_nl",
         "qg_moe_group",
         "qg_moe_group_slots",
+        "qg_moe_group_small",
+        "qg_moe_group_slots_small",
         "qg_moe_combine",
         "qg_g16_moe_gate_up_grouped_iq2_xxs",
         "qg_g16_moe_gate_up_grouped_iq1_m",
@@ -1816,6 +1818,15 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_g16_moe_down_grouped_iq2_xxs",
         "qg_g16_moe_down_grouped_iq2_xs",
         "qg_g16_moe_down_grouped_iq2_s",
+        "qg_g16_moe_down2_q8_0",
+        "qg_g16_moe_down2_q8_0_m1",
+        "qg_hc_read_down_q8_0_r1",
+        "qg_hc_read_down_q8_0_r1_m2",
+        "qg_hc_read_down_q8_0_r1_m3",
+        "qg_hc_read_down_q8_0_r1_m4",
+        "qg_hc_inject_rmsnorm_inj_q8_0",
+        "qg_rmsnorm_grouped_inj_q8_0",
+        "qg_moe_combine_vec8",
         "qg_sgemm_moe_gate_up_iq2_xxs",
         "qg_sgemm_moe_gate_up_iq1_m",
         "qg_sgemm_moe_gate_up_iq2_xs",
@@ -1847,6 +1858,7 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "silu_scaled_bf16",
         "hc_mix_bf16",
         "hc_inject_bf16",
+        "hc_inject_bf16_vec8",
         "hc_broadcast_bf16",
         "add_bf16",
         "silu_mul_bf16",
@@ -1854,6 +1866,7 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "split_cols_bf16",
         "ple_gate_value_bf16",
         "ple_conv1d_prefill_bf16",
+        "ple_conv1d_prefill_tiled_bf16",
         "ple_conv1d_step_bf16",
         "gdn_step_gated",
         "gdn_step_regscan",
@@ -1862,8 +1875,10 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "gdn_prefill_regscan",
         "conv1d_step_bf16",
         "conv1d_prefill_bf16",
+        "conv1d_prefill_bf16_vec4",
         "conv_window_rollback_bf16",
         "gated_rmsnorm_bf16",
+        "gated_rmsnorm_bf16_sg",
         "qsa_prep_q_bf16",
         "qsa_scatter_keys_bf16",
         "qsa_block_keys_bf16",
@@ -2531,13 +2546,13 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
         return;
     }
     let mut rng = StdRng::seed_from_u64(7135);
-    let (k, ff, h, experts, used) = (512usize, 512usize, 130usize, 10usize, 8usize);
-    for (gu_ty, down_ty) in [
-        (GgmlType::Iq2Xxs, GgmlType::Iq2Xs),
-        (GgmlType::Iq1M, GgmlType::Iq2S),
-        (GgmlType::Iq2S, GgmlType::Iq2Xxs),
-        (GgmlType::Iq2Xs, GgmlType::Iq2Xxs),
-        (GgmlType::Iq1S, GgmlType::Iq2S),
+    let (k, ff, experts, used) = (512usize, 512usize, 10usize, 8usize);
+    for (gu_ty, down_ty, h) in [
+        (GgmlType::Iq2Xxs, GgmlType::Iq2Xs, 130usize),
+        (GgmlType::Iq1M, GgmlType::Iq2S, 130usize),
+        (GgmlType::Iq2S, GgmlType::Iq2Xxs, 130usize),
+        (GgmlType::Iq2Xs, GgmlType::Iq2Xxs, 130usize),
+        (GgmlType::Iq1S, GgmlType::Iq2S, 130usize),
     ] {
         assert!(moe_verify_grouped_supports(gu_ty, down_ty));
         let raw_g = random_blocks(&mut rng, gu_ty, experts * ff * k);
@@ -4031,5 +4046,149 @@ fn iq4_moe_decode_scales_before_product_without_overflow() {
                 "{ty:?} moe_gate_up(w, one)[{idx}] = {v}, expected ~{expected}"
             );
         }
+    }
+}
+
+#[test]
+fn hc_inject_rmsnorm_inj_q8_0_matches_unfused_and_cpu() {
+    use crate::kernels::hc::{hc_inject_bf16, rmsnorm_grouped_bf16};
+
+    let ctx = MetalContext::new().unwrap();
+    let eps = 1e-6f32;
+    let w_bias = 1.0f32;
+
+    for (h, g, m) in [(128usize, 4usize, 5usize), (2048usize, 4usize, 17usize)] {
+        let wide = g * h;
+        let hyper_init: Vec<f32> =
+            (0..m * wide).map(|i| (((i * 7 + 3) % 29) as f32 - 14.0) * 0.05).collect();
+        let branch_v: Vec<f32> =
+            (0..m * h).map(|i| (((i * 11 + 5) % 23) as f32 - 11.0) * 0.04).collect();
+        let prev_inj_v: Vec<f32> =
+            (0..m * g).map(|i| (((i * 13 + 1) % 19) as f32 - 9.0) * 0.15).collect();
+        let norm_v: Vec<f32> =
+            (0..wide).map(|i| (((i * 5 + 2) % 17) as f32 - 8.0) * 0.03).collect();
+
+        // Build Q8_0 inject weights [g, wide].
+        let mut raw_inj = Vec::with_capacity(g * (wide / 32) * 34);
+        let mut inj_f32 = Vec::with_capacity(g * wide);
+        for row in 0..g {
+            for b in 0..(wide / 32) {
+                let d_f16 = half::f16::from_f32(
+                    0.01 + ((row * 31 + b * 7) % 13) as f32 * 0.004,
+                );
+                let d = d_f16.to_f32();
+                raw_inj.extend_from_slice(&d_f16.to_bits().to_le_bytes());
+                for j in 0..32 {
+                    let q = (((row * 17 + b * 23 + j * 5) % 19) as i32 - 9) as i8;
+                    raw_inj.push(q as u8);
+                    inj_f32.push(d * f32::from(q));
+                }
+            }
+        }
+        let inj_w =
+            QWeight::from_bytes(&ctx, &raw_inj, GgmlType::Q8_0, wide, g).unwrap();
+
+        // Reference: unfused hc_inject_bf16 + rmsnorm_grouped_bf16 + CPU dot for inj.
+        let t_hyper_ref =
+            Tensor::from_f32_as_bf16(&ctx, &hyper_init, &[m, wide]).unwrap();
+        let t_branch = Tensor::from_f32_as_bf16(&ctx, &branch_v, &[m, h]).unwrap();
+        let t_prev_ref = Tensor::from_f32_as_bf16(&ctx, &prev_inj_v, &[m, g]).unwrap();
+        let t_norm = Tensor::from_f32_as_bf16(&ctx, &norm_v, &[wide]).unwrap();
+        let t_hn_ref = Tensor::zeros(&ctx, &[m, wide], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            hc_inject_bf16(&ctx, p, &t_hyper_ref, &t_branch, &t_prev_ref, h, g)
+                .unwrap();
+            p.memory_barrier().unwrap();
+            rmsnorm_grouped_bf16(
+                &ctx,
+                p,
+                &t_hyper_ref,
+                &t_norm,
+                &t_hn_ref,
+                h,
+                g,
+                eps,
+                w_bias,
+            )
+            .unwrap();
+        });
+
+        // Fused transition with in-place prev_inj == out_inj aliasing.
+        let t_hyper_fused =
+            Tensor::from_f32_as_bf16(&ctx, &hyper_init, &[m, wide]).unwrap();
+        let t_inj_fused = Tensor::from_f32_as_bf16(&ctx, &prev_inj_v, &[m, g]).unwrap();
+        let t_hn_fused = Tensor::zeros(&ctx, &[m, wide], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            hc_inject_rmsnorm_inj_q8_0(
+                &ctx,
+                p,
+                &t_hyper_fused,
+                &t_branch,
+                &t_inj_fused,
+                &t_norm,
+                &inj_w,
+                &t_hn_fused,
+                &t_inj_fused,
+                h,
+                g,
+                eps,
+                w_bias,
+                m,
+            )
+            .unwrap();
+        });
+
+        assert_eq!(
+            t_hyper_fused.raw_bytes(),
+            t_hyper_ref.raw_bytes(),
+            "fused hyper must be bit-identical to hc_inject_bf16 (h={h}, m={m})"
+        );
+        assert_eq!(
+            t_hn_fused.raw_bytes(),
+            t_hn_ref.raw_bytes(),
+            "fused hn must be bit-identical to rmsnorm_grouped_bf16 (h={h}, m={m})"
+        );
+        let hn_vals = t_hn_ref.to_f32().unwrap();
+        let got_inj = t_inj_fused.to_f32().unwrap();
+        for r in 0..m {
+            for o in 0..g {
+                let mut ref_dot = 0.0f64;
+                for c in 0..wide {
+                    ref_dot += f64::from(hn_vals[r * wide + c])
+                        * f64::from(inj_f32[o * wide + c]);
+                }
+                let expected = half::bf16::from_f32(ref_dot as f32).to_f32();
+                let diff = (got_inj[r * g + o] - expected).abs();
+                let tol = expected.abs() * 0.01 + 1e-3;
+                assert!(
+                    diff <= tol,
+                    "fused inj[{r},{o}] h={h}: got={} expected={expected} diff={diff}",
+                    got_inj[r * g + o]
+                );
+            }
+        }
+
+        // Also test rmsnorm_grouped_inj_q8_0 (no preceding inject).
+        let t_hn_only = Tensor::zeros(&ctx, &[m, wide], DType::BF16).unwrap();
+        let t_inj_only = Tensor::zeros(&ctx, &[m, g], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            rmsnorm_grouped_inj_q8_0(
+                &ctx,
+                p,
+                &t_hyper_ref,
+                &t_norm,
+                &inj_w,
+                &t_hn_only,
+                &t_inj_only,
+                h,
+                g,
+                eps,
+                w_bias,
+                m,
+            )
+            .unwrap();
+        });
+        assert_eq!(t_hn_only.raw_bytes(), t_hn_ref.raw_bytes());
+        assert_eq!(t_inj_only.raw_bytes(), t_inj_fused.raw_bytes());
     }
 }

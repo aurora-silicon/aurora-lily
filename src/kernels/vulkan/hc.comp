@@ -8,6 +8,12 @@
 #define TG 256
 
 uint16_t hc_bf16(float f) { return uint16_t(bf16_rne_bits(floatBitsToUint(f))); }
+uvec2 hc_bf16x4(vec4 v) {
+    uvec4 u = floatBitsToUint(v);
+    uint b0 = bf16_rne_bits(u.x), b1 = bf16_rne_bits(u.y);
+    uint b2 = bf16_rne_bits(u.z), b3 = bf16_rne_bits(u.w);
+    return uvec2(b0 | (b1 << 16u), b2 | (b3 << 16u));
+}
 
 #ifdef KERNEL_rmsnorm_grouped_bf16
 shared float partial[TG / 32];
@@ -17,9 +23,44 @@ void main() {
     float eps = arg_f32(5), w_bias = arg_f32(6);
     uint seg = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    U16 x = U16(arg(0) + 2 * uint64_t(seg) * H), out_ = U16(arg(2) + 2 * uint64_t(seg) * H);
-    U16 w = U16(arg(1) + 2 * ((seg % G) * H));
+    uint64_t x_addr = arg(0) + 2 * uint64_t(seg) * H;
+    uint64_t w_addr = arg(1) + 2 * uint64_t((seg % G) * H);
+    uint64_t o_addr = arg(2) + 2 * uint64_t(seg) * H;
 
+    // Fast 1-pass vectorized path when H % 8 == 0 and H <= TG * 8 (e.g. H = 2048):
+    // reads x once into registers via 16-byte loads, halving DRAM traffic.
+    if ((H & 7u) == 0u && H <= TG * 8u && ((x_addr | w_addr | o_addr) & 3u) == 0u) {
+        uint h8 = H >> 3u;
+        vec4 x0 = vec4(0.0), x1 = vec4(0.0);
+        float acc = 0.0;
+        if (tid < h8) {
+            uvec4 xv = U32x4(x_addr).v[tid];
+            x0 = uintBitsToFloat(uvec4(xv.x << 16u, xv.x & 0xFFFF0000u, xv.y << 16u, xv.y & 0xFFFF0000u));
+            x1 = uintBitsToFloat(uvec4(xv.z << 16u, xv.z & 0xFFFF0000u, xv.w << 16u, xv.w & 0xFFFF0000u));
+            acc = dot(x0, x0) + dot(x1, x1);
+        }
+        acc = subgroupAdd(acc);
+        if (lane == 0u) partial[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            float total = 0.0;
+            for (uint i = 0u; i < TG / 32u; ++i) total += partial[i];
+            inv_rms = inversesqrt(total / float(H) + eps);
+        }
+        barrier();
+        if (tid < h8) {
+            uvec4 wv = U32x4(w_addr).v[tid];
+            vec4 w0 = uintBitsToFloat(uvec4(wv.x << 16u, wv.x & 0xFFFF0000u, wv.y << 16u, wv.y & 0xFFFF0000u));
+            vec4 w1 = uintBitsToFloat(uvec4(wv.z << 16u, wv.z & 0xFFFF0000u, wv.w << 16u, wv.w & 0xFFFF0000u));
+            float ir = inv_rms;
+            vec4 y0 = (x0 * ir) * (vec4(w_bias) + w0);
+            vec4 y1 = (x1 * ir) * (vec4(w_bias) + w1);
+            U32x4(o_addr).v[tid] = uvec4(hc_bf16x4(y0), hc_bf16x4(y1));
+        }
+        return;
+    }
+
+    U16 x = U16(x_addr), out_ = U16(o_addr), w = U16(w_addr);
     float acc = 0.0;
     for (uint i = tid; i < H; i += TG) {
         float v = bf16_value(x.v[i]);
@@ -81,6 +122,30 @@ void main() {
     float weight = 2.0 / (1.0 + exp(-logit));
     U16 hyper = U16(arg(0) + 2 * uint64_t(r) * G * H);
     hyper.v[col] = hc_bf16(bf16_value(hyper.v[col]) + bf16_value(U16(arg(1) + 2 * uint64_t(r) * H).v[i]) * weight);
+}
+#endif
+
+// Vectorized 8-bf16-per-thread hc_inject_bf16 for H % 8 == 0: 16-byte coalesced
+// loads/stores and 8x fewer sigmoid evaluations, bit-identical to hc_inject_bf16.
+#ifdef KERNEL_hc_inject_bf16_vec8
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint H = arg_u32(3), G = arg_u32(4);
+    float inv_g = arg_f32(5);
+    uint h8 = H >> 3u;
+    uint col8 = thread_position_in_grid.x, r = thread_position_in_grid.y;
+    uint g = col8 / h8, i8 = col8 % h8;
+    float logit = bf16_value(U16(arg(2)).v[r * G + g]) * inv_g;
+    float weight = 2.0 / (1.0 + exp(-logit));
+    U32x4 hyper = U32x4(arg(0) + 2u * uint64_t(r) * uint64_t(G * H));
+    U32x4 branch = U32x4(arg(1) + 2u * uint64_t(r) * uint64_t(H));
+    uvec4 hv = hyper.v[col8];
+    uvec4 bv = branch.v[i8];
+    vec4 h0 = uintBitsToFloat(uvec4(hv.x << 16u, hv.x & 0xFFFF0000u, hv.y << 16u, hv.y & 0xFFFF0000u));
+    vec4 h1 = uintBitsToFloat(uvec4(hv.z << 16u, hv.z & 0xFFFF0000u, hv.w << 16u, hv.w & 0xFFFF0000u));
+    vec4 b0 = uintBitsToFloat(uvec4(bv.x << 16u, bv.x & 0xFFFF0000u, bv.y << 16u, bv.y & 0xFFFF0000u));
+    vec4 b1 = uintBitsToFloat(uvec4(bv.z << 16u, bv.z & 0xFFFF0000u, bv.w << 16u, bv.w & 0xFFFF0000u));
+    hyper.v[col8] = uvec4(hc_bf16x4(h0 + b0 * weight), hc_bf16x4(h1 + b1 * weight));
 }
 #endif
 

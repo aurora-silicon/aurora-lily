@@ -147,6 +147,26 @@ pub fn ple_conv1d_prefill(
             "{name} must be BF16 [M, C]"
         );
     }
+    if cfg!(target_os = "linux") && m > 64 {
+        let pipeline =
+            ctx.pipeline("ple_conv1d_prefill_tiled_bf16", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[
+                window_in.binding(),
+                window_out.binding(),
+                x.binding(),
+                w.binding(),
+                base.binding(),
+                hyper.binding(),
+            ],
+            &[&u32_bytes(c), &u32_bytes(kd), &u32_bytes(dilation), &u32_bytes(m)],
+            Grid::Threads {
+                grid: (c, m.div_ceil(64), 1),
+                threadgroup: (TG.min(c), 1, 1),
+            },
+        );
+    }
     let pipeline = ctx.pipeline("ple_conv1d_prefill_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,

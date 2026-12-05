@@ -101,6 +101,49 @@ void main() {
 }
 #endif
 
+// M-tiled dilated causal depthwise conv1d prefill (64 rows/tile), bit-identical
+// to ple_conv1d_prefill_bf16 with zero dynamic-indexed local arrays (no scratch
+// spills on Apple GPUs) and full GPU occupancy.
+#ifdef KERNEL_ple_conv1d_prefill_tiled_bf16
+#define PLE_CONV_TILE 64u
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint C = arg_u32(6), KD = arg_u32(7), DIL = arg_u32(8), M = arg_u32(9);
+    uint c = thread_position_in_grid.x;
+    uint m0 = thread_position_in_grid.y * PLE_CONV_TILE;
+    uint m1 = min(m0 + PLE_CONV_TILE, M);
+    U16 win_in = U16(arg(0)), win_out = U16(arg(1)), w = U16(arg(3));
+    uint S = (KD - 1u) * DIL;
+    float w_last = bf16_value(w.v[(KD - 1u) * C + c]);
+    uint64_t row_off = 2u * uint64_t(m0) * C;
+    uint64_t row_step = 2u * uint64_t(C);
+    for (uint m = m0; m < m1; ++m) {
+        float xc = bf16_value(U16(arg(2) + row_off).v[c]);
+        float acc = xc * w_last;
+        for (uint t = 0u; t + 1u < KD; ++t) {
+            uint lag = (KD - 1u - t) * DIL;
+            float tap = (m >= lag)
+                ? bf16_value(U16(arg(2) + 2u * uint64_t(m - lag) * C).v[c])
+                : bf16_value(win_in.v[c * S + S - lag + m]);
+            acc += tap * bf16_value(w.v[t * C + c]);
+        }
+        float conv = acc / (1.0 + exp(-acc));
+        U16 hyper = U16(arg(5) + row_off);
+        hyper.v[c] = ple_bf16(bf16_value(hyper.v[c]) + bf16_value(U16(arg(4) + row_off).v[c]) + conv);
+        row_off += row_step;
+    }
+    if (m1 == M) {
+        for (uint s = 0u; s < S; ++s) {
+            uint pos = M + s;
+            uint16_t bits = (pos >= S)
+                ? U16(arg(2) + 2u * uint64_t(pos - S) * C).v[c]
+                : win_in.v[c * S + pos];
+            win_out.v[c * S + s] = bits;
+        }
+    }
+}
+#endif
+
 // Single-token variant of the above; the window is shifted in place.
 #ifdef KERNEL_ple_conv1d_step_bf16
 void main() {

@@ -6,10 +6,12 @@ through the `qwen4exp` engine (`src/qwen4exp/`, `src/kernels/qwen_gguf.rs`,
 `src/kernels/vulkan/qwen_gguf.comp`, `qwen_gguf_gemm.comp`,
 `qwen_gguf_g16.comp`, `qwen_gguf_sgemm_moe.comp`, `gemm_scalar.comp`).
 It runs on both M5-family GPUs (using direct-BF16 shared-B and split-K
-cooperative-matrix prompt GEMMs, fused BF16 prefill hyper-connection up+mix,
-parallel O(n) MoE grouping, fast grouped-MoE dequant, 128B-coalesced decode
-GEMVs, fused BF16/`Q8_0` hyper-connection reads, and register-resident 256-TG
-GDN decode) and non-matrix-unit GPUs (M4/M1–M3 and RADV, using direct-FP16
+cooperative-matrix prompt GEMMs, 8-subgroup union-block sparse Flash Attention
+with BF16 KV staging, fused BF16 prefill hyper-connection up+mix and fused
+`Q8_0` inject+RMSNorm+inject transitions, parallel O(n) MoE grouping, vectorized
+grouped-MoE dequant, subgroup gated RMSNorm, spill-free tiled PLE conv1d,
+128B-coalesced decode GEMVs, 1-row `Q8_0` / fused BF16 hyper-connection reads,
+and register-resident 256-TG GDN decode) and non-matrix-unit GPUs (M4/M1–M3 and RADV, using direct-FP16
 half-block fused-dequant dense prefill GEMMs, single-pass 32×128 grouped-MoE
 prefill GEMMs, 8-lanes/row decode GEMVs, shared-LUT IQ MoE decode, 2-row
 `Q8_0` / parallel-epilogue `K`-quant hyper-connection reads, and automatic
@@ -279,36 +281,50 @@ headless M4 Air numbers are pending.
 
 ## Performance (M5 Max, 128 GB)
 
-Measured 2026-12-04 on a 16-inch M5 Max MacBook Pro (J716c, 40-core Apple G17X
+Measured 2026-12-05 on a 16-inch M5 Max MacBook Pro (J716c, 40-core Apple G17X
 GPU with 16×16 BF16 cooperative-matrix units, ~614 GB/s unified memory, AC
 power, Linux `7.3.0-daily7+`, Mesa Borealis) with `UD-Q8_K_XL` (`40.53 GB`
 file 1 + `21.76 GB` paged `Q8_0` engram, 100% resident trunk + MTP, 3-round
-interleaved A/B against `b784b79`):
+interleaved A/B medians against `4712257`):
 
-| Workload (`40L`, `UD-Q8_K_XL`) | Baseline (`b784b79`) | Optimized | Speedup |
+| Workload (`40L`, `UD-Q8_K_XL`) | Baseline (`4712257`) | Optimized | Speedup |
 |---|---:|---:|---:|
-| `lily-bench` 512p prefill (`--drafts 0`) | 2,347.6 tok/s (`218.1 ms`) | **3,911.5 tok/s** (`130.9 ms`) | **+66.6%** |
-| `lily-bench` 4096p prefill (`--drafts 0`) | 4,216.4 tok/s (`971.4 ms`) | **4,980.9 tok/s** (`822.3 ms`) | **+18.1%** |
-| `lily-bench` 512p real-text prefill (`--drafts 0`) | 2,214.7 tok/s (`231.2 ms`) | **3,543.1 tok/s** (`144.5 ms`) | **+60.0%** |
-| `lily-bench` decode, 512p / 64d (`--drafts 0`) | 75.2 tok/s (`13.30 ms/tok`) | **87.2 tok/s** (`11.47 ms/tok`) | **+16.0%** |
-| `lily-bench` decode, 4096p / 64d (`--drafts 0`) | 73.6 tok/s (`13.59 ms/tok`) | **84.7 tok/s** (`11.81 ms/tok`) | **+15.1%** |
-| `lily-bench` decode, 512p real-text / 128d (`--drafts 0`) | 74.4 tok/s | **86.9 tok/s** | **+16.8%** |
-| `lily-bench` 4096p / 64d (`--drafts 2`) | 150.6 tok/s (`19.32 ms/step`, 95.5% acc) | **150.9 tok/s** (`18.39 ms/step`, 89.1% acc) | **+5.1% / step** |
-| `lily-bench` 4096p / 64d (`--drafts 3`) | 158.6 tok/s (`22.44 ms/step`, 85.2% acc) | **154.8 tok/s** (`21.74 ms/step`, 78.9% acc) | **+3.2% / step** |
+| `lily-bench` 512p prefill (`--drafts 0`) | 3,832.9 tok/s (`133.6 ms`) | **3,988.7 tok/s** (`128.4 ms`) | **+4.1%** |
+| `lily-bench` 4096p prefill (`--drafts 0`) | 4,847.0 tok/s (`845.1 ms`) | **5,756.2 tok/s** (`711.6 ms`) | **+18.8%** |
+| `lily-bench` 8192p prefill (`--drafts 0`) | 4,501.0 tok/s (`1,820.0 ms`) | **5,559.0 tok/s** (`1,473.7 ms`) | **+23.5%** |
+| `lily-bench` 4096p real-text prefill (`--drafts 0`) | 4,727.9 tok/s (`866.3 ms`) | **5,624.6 tok/s** (`728.2 ms`) | **+19.0%** |
+| `lily-bench` 8192p real-text prefill (`--drafts 0`) | 4,386.5 tok/s (`1,867.5 ms`) | **5,445.3 tok/s** (`1,504.4 ms`) | **+24.1%** |
+| `lily-bench` decode, 512p / 64d (`--drafts 0`) | 86.7 tok/s | **87.2 tok/s** | **+0.6%** |
+| `lily-bench` decode, 4096p / 64d (`--drafts 0`) | 84.4 tok/s | **85.5 tok/s** | **+1.3%** |
+| `lily-bench` decode, 8192p / 64d (`--drafts 0`) | 84.2 tok/s | **85.4 tok/s** | **+1.4%** |
+| `lily-bench` 4096p / 64d (`--drafts 2`, 89.1% acc) | 149.7 tok/s | **150.0 tok/s** | **+0.2%** |
+| `lily-bench` 4096p / 64d (`--drafts 3`, 85.2% acc) | 152.9 tok/s | **162.6 tok/s** | **+6.3%** |
+| `lily-bench` 8192p / 64d (`--drafts 2`, 95.5% acc) | 154.4 tok/s | **156.6 tok/s** | **+1.4%** |
+| `lily-bench` 8192p / 64d (`--drafts 3`, 92.2% acc) | 170.0 tok/s | **171.6 tok/s** | **+0.9%** |
 
-On `--kernel-profile`, GPU kernel time drops from `234.0 ms` to `134.7 ms` at
-512p (**1.74×**, dense BF16 GEMMs + dequant + HC up/mix `140.9 → 55.1 ms`,
-parallel `qg_moe_group_fast` `8.11 → 1.11 ms`, fast grouped-MoE dequant
-`57.6 → 51.4 ms`), from `978.9 ms` to `824.4 ms` at 4096p (`qg_moe_group_fast`
-`57.7 → 1.78 ms`, fused `qg_hc_up_mix_prefill_bf16` eliminating 80 GEMMs and
-10.7 GB of intermediate traffic), from `16.95 ms` to `13.99 ms` in plain decode
-(128B-coalesced `qg_g16_gemv_bf16_m1`, `vec4` `qg_g16_gemv_q8_0_m1`, fused
-BF16/`Q8_0` HC reads cutting 290 dispatches/step, 256-TG `gdn_step_regscan`
-`1.50 → 0.53 ms`), and from `22.01 ms` to `19.85 ms` (**-9.8%**) in `m=4`
-speculative verify passes (`1,272 → 952` dispatches/pass). `lily-probe --follow`
-matches 17/17 greedy tokens against baseline (`mean KL = 5.92e-3`), and the
-4096p 64-token greedy digest is bit-identical across `--drafts 0`, `--drafts 2`,
-and `--drafts 3`.
+On `--kernel-profile` at 8192p (two 4096-token chunks), the 8-subgroup
+union-block sparse Flash Attention kernel (`qsa_attn_union_nax` with one-time
+per-layer BF16 KV staging) cuts QSA attention GPU time **2.56×**
+(`206.0 → 80.44 ms/chunk`, `-251 ms` at 8192p), fused `Q8_0` prefill HC
+transitions (`qg_hc_inject_rmsnorm_inj_q8_0`) cut inject+norm+inject GPU time
+**1.86×** (`53.99 → 29.04 ms/chunk`, eliminating 80 `dequant_q8_0` and 80 GEMM
+dispatches per chunk), subgroup `gated_rmsnorm_bf16_sg` runs **2.58×** faster
+(`13.60 → 5.28 ms/chunk`), spill-free `ple_conv1d_prefill_tiled_bf16` runs
+**12.2×** faster (`7.59 → 0.62 ms/chunk`), and vectorized `GM_FAST_Q8_0` +
+shared-`MatB` grouped-MoE trims another `10.9 ms/chunk` (`gate_up`
+`124.1 → 118.5 ms`, `down` `72.6 → 67.3 ms`). In decode and speculative verify,
+1-row `qg_hc_read_down_q8_0_r1` trims HC down-read time from `1.03 → 0.91 ms`
+(`m=1`) and `1.86 → 1.45 ms` (`m=4`, `-22%`).
+
+Every workload produced 100% deterministic 64-token greedy digests across all
+3 rounds (with bit-identical baseline parity on 4096p `--drafts 0/2/3` digest
+`dd72b1b755347f23` and 8192p `--drafts 2/3` digest `8daa7959039b70fa`).
+`lily-probe --follow` against `4712257` matches **17/17** greedy tokens on the
+short coding prompt (`mean top-10 KL = 8.75e-3`) and **14/17** on a 3072-token
+sparse-attention prompt (`max |Δlogit| = 0.736`, `mean top-10 KL = 1.28e-2`).
+(Cumulative gain over pre-optimization `b784b79` from 2026-12-04: 512p prefill
+`2,347.6 → 3,988.7 tok/s` **+69.9%**, 4096p prefill `4,216.4 → 5,756.2 tok/s`
+**+36.5%**, 512p plain decode `75.2 → 87.2 tok/s` **+16.0%**.)
 
 ## Verification
 
@@ -334,7 +350,7 @@ non-matrix-unit path) on 2026-12-03:
   `IQ3_XXS`, `IQ4_NL/XS`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_1`,
   `BF16`, `MXFP4`), GGUF paged engram tables, quantized paged embeddings,
   K-quant `ssm_out` column regrouping, Qwen4 tokenizer/chat template effort
-  mapping, and zero matrix-unit SPIR-V capabilities across all 139 non-matrix
+  mapping, and zero matrix-unit SPIR-V capabilities across all 169 non-matrix
   Qwen4 shaders.
 - Verified on Apple M5 Pro (`G17S B1`, 64 GB, Linux/Borealis, cooperative-matrix
   path): `qwen4_grouped_experts_match_gathers_for_all_tier_types` passes across

@@ -124,54 +124,62 @@ fn cpu_dilated_conv(
 fn dilated_conv_prefill_matches_steps_and_cpu() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(33);
-    let (c, kd, dil, m) = (96usize, 4usize, 3usize, 7usize);
-    let s = (kd - 1) * dil;
-    let window = cpu_ref::round_bf16(&random(&mut rng, c * s, -1.0, 1.0));
-    let x = cpu_ref::round_bf16(&random(&mut rng, m * c, -1.0, 1.0));
-    let w = cpu_ref::round_bf16(&random(&mut rng, kd * c, -0.5, 0.5));
-    let base = cpu_ref::round_bf16(&random(&mut rng, m * c, -1.0, 1.0));
-    let hyper0 = cpu_ref::round_bf16(&random(&mut rng, m * c, -1.0, 1.0));
-    let t_w = Tensor::from_f32_as_bf16(&ctx, &w, &[kd, c]).expect("w");
+    // Cover both small M (direct kernel) and M > 64 (M-tiled kernel with a ragged last tile).
+    for m in [7usize, 135usize] {
+        let (c, kd, dil) = (96usize, 4usize, 3usize);
+        let s = (kd - 1) * dil;
+        let window = cpu_ref::round_bf16(&random(&mut rng, c * s, -1.0, 1.0));
+        let x = cpu_ref::round_bf16(&random(&mut rng, m * c, -1.0, 1.0));
+        let w = cpu_ref::round_bf16(&random(&mut rng, kd * c, -0.5, 0.5));
+        let base = cpu_ref::round_bf16(&random(&mut rng, m * c, -1.0, 1.0));
+        let hyper0 = cpu_ref::round_bf16(&random(&mut rng, m * c, -1.0, 1.0));
+        let t_w = Tensor::from_f32_as_bf16(&ctx, &w, &[kd, c]).expect("w");
 
-    // Batched prefill.
-    let win_in = Tensor::from_f32_as_bf16(&ctx, &window, &[c, s]).expect("win_in");
-    let win_out = Tensor::zeros(&ctx, &[c, s], DType::BF16).expect("win_out");
-    let t_x = Tensor::from_f32_as_bf16(&ctx, &x, &[m, c]).expect("x");
-    let t_base = Tensor::from_f32_as_bf16(&ctx, &base, &[m, c]).expect("base");
-    let t_hyper = Tensor::from_f32_as_bf16(&ctx, &hyper0, &[m, c]).expect("hyper");
-    let pass = ctx.begin().expect("pass");
-    ple_conv1d_prefill(
-        &ctx, &pass, &win_in, &win_out, &t_x, &t_w, &t_base, &t_hyper, dil,
-    )
-    .expect("prefill");
-    pass.commit_wait().expect("commit");
-
-    let (conv, expected_window) = cpu_dilated_conv(&window, &x, &w, c, kd, dil);
-    let expected: Vec<f32> =
-        (0..m * c).map(|i| hyper0[i] + base[i] + conv[i]).collect();
-    cpu_ref::assert_close(&t_hyper.to_f32().expect("hyper"), &expected, 2e-2, 2e-2);
-    cpu_ref::assert_close(&win_out.to_f32().expect("win"), &expected_window, 0.0, 0.0);
-
-    // Token-by-token steps reproduce the batched result.
-    let step_window =
-        Tensor::from_f32_as_bf16(&ctx, &window, &[c, s]).expect("step window");
-    let mut stepped = Vec::with_capacity(m * c);
-    for t in 0..m {
-        let xt =
-            Tensor::from_f32_as_bf16(&ctx, &x[t * c..(t + 1) * c], &[c]).expect("xt");
-        let bt = Tensor::from_f32_as_bf16(&ctx, &base[t * c..(t + 1) * c], &[c])
-            .expect("bt");
-        let ht = Tensor::from_f32_as_bf16(&ctx, &hyper0[t * c..(t + 1) * c], &[c])
-            .expect("ht");
+        // Batched prefill.
+        let win_in = Tensor::from_f32_as_bf16(&ctx, &window, &[c, s]).expect("win_in");
+        let win_out = Tensor::zeros(&ctx, &[c, s], DType::BF16).expect("win_out");
+        let t_x = Tensor::from_f32_as_bf16(&ctx, &x, &[m, c]).expect("x");
+        let t_base = Tensor::from_f32_as_bf16(&ctx, &base, &[m, c]).expect("base");
+        let t_hyper = Tensor::from_f32_as_bf16(&ctx, &hyper0, &[m, c]).expect("hyper");
         let pass = ctx.begin().expect("pass");
-        ple_conv1d_step(&ctx, &pass, &step_window, &xt, &t_w, &bt, &ht, dil)
-            .expect("step");
+        ple_conv1d_prefill(
+            &ctx, &pass, &win_in, &win_out, &t_x, &t_w, &t_base, &t_hyper, dil,
+        )
+        .expect("prefill");
         pass.commit_wait().expect("commit");
-        stepped.extend(ht.to_f32().expect("ht"));
+
+        let (conv, expected_window) = cpu_dilated_conv(&window, &x, &w, c, kd, dil);
+        let expected: Vec<f32> =
+            (0..m * c).map(|i| hyper0[i] + base[i] + conv[i]).collect();
+        cpu_ref::assert_close(&t_hyper.to_f32().expect("hyper"), &expected, 2e-2, 2e-2);
+        cpu_ref::assert_close(
+            &win_out.to_f32().expect("win"),
+            &expected_window,
+            0.0,
+            0.0,
+        );
+
+        // Token-by-token steps reproduce the batched result bit for bit.
+        let step_window =
+            Tensor::from_f32_as_bf16(&ctx, &window, &[c, s]).expect("step window");
+        let mut stepped = Vec::with_capacity(m * c);
+        for t in 0..m {
+            let xt = Tensor::from_f32_as_bf16(&ctx, &x[t * c..(t + 1) * c], &[c])
+                .expect("xt");
+            let bt = Tensor::from_f32_as_bf16(&ctx, &base[t * c..(t + 1) * c], &[c])
+                .expect("bt");
+            let ht = Tensor::from_f32_as_bf16(&ctx, &hyper0[t * c..(t + 1) * c], &[c])
+                .expect("ht");
+            let pass = ctx.begin().expect("pass");
+            ple_conv1d_step(&ctx, &pass, &step_window, &xt, &t_w, &bt, &ht, dil)
+                .expect("step");
+            pass.commit_wait().expect("commit");
+            stepped.extend(ht.to_f32().expect("ht"));
+        }
+        assert_eq!(stepped, t_hyper.to_f32().expect("hyper"));
+        assert_eq!(
+            step_window.to_f32().expect("step window"),
+            win_out.to_f32().expect("win")
+        );
     }
-    assert_eq!(stepped, t_hyper.to_f32().expect("hyper"));
-    assert_eq!(
-        step_window.to_f32().expect("step window"),
-        win_out.to_f32().expect("win")
-    );
 }

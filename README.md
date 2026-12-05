@@ -108,7 +108,7 @@ and Agnes 3.0 Flash is set up in [docs/agnes3.md](docs/agnes3.md):
 
 [^q36]: Carried from 2026-11-15 (`main` `7838f9b`); Qwen3.6 checkpoints were not re-measured on 2026-12-01.
 
-- **Qwen4-35B-A3B (`UD-Q8_K_XL`, 128 GB)** — measured separately via `lily-bench` on 2026-12-04 (Linux `7.3.0-daily7+`, Mesa Borealis, 3-round interleaved median): **87.2 tok/s** plain decode (`--drafts 0`), **150.9–154.8 tok/s** speculative decode (`--drafts 2/3`, 79–89% acceptance), **4 981 tok/s** 4096p prefill, and **3 912 tok/s** 512p prefill ([docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md)).
+- **Qwen4-35B-A3B (`UD-Q8_K_XL`, 128 GB)** — measured separately via `lily-bench` on 2026-12-05 (Linux `7.3.0-daily7+`, Mesa Borealis, 3-round interleaved median): **85.4–87.2 tok/s** plain decode (`--drafts 0`), **150.0–171.6 tok/s** speculative decode (`--drafts 2/3`, 85–96% acceptance), **5 756 tok/s** 4096p (`0.71 s`) and **5 559 tok/s** 8192p prefill, and **3 989 tok/s** 512p prefill ([docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md)).
 
 - Decode is the range over the five requests; drafts are on wherever the configuration has a draft
   model or head (the 16 GB Gemma setting leaves them off to save memory).

@@ -1331,35 +1331,12 @@ fn hc_read_chain_timing() {
                     if run_down {
                         let j = with_inject.then_some(j);
                         let dims = check_read_down(
-                            &t_hyper,
-                            &t_norm,
-                            d,
-                            j,
-                            &down,
-                            &inj,
-                            &inv_rms,
-                            h,
-                            g,
-                            1,
+                            &t_hyper, &t_norm, d, j, &down, &inj, &inv_rms, h, g, 1,
                         )
                         .unwrap();
                         dispatch_read_down(
-                            &ctx,
-                            &pass,
-                            dname,
-                            &t_hyper,
-                            &t_norm,
-                            d,
-                            j,
-                            &down,
-                            &inj,
-                            &inv_rms,
-                            None,
-                            dims,
-                            h,
-                            g,
-                            1e-6,
-                            1.0,
+                            &ctx, &pass, dname, &t_hyper, &t_norm, d, j, &down, &inj,
+                            &inv_rms, None, dims, h, g, 1e-6, 1.0,
                         )
                         .unwrap();
                         pass.level_barrier(&[&down]).unwrap();
@@ -1429,7 +1406,9 @@ fn hc_read_rows_chain_timing() {
         .map(|m| m.parse().expect("row count"))
         .collect();
     let pairs: Vec<String> = std::env::var("LILY_HC_ROWS_KERNELS")
-        .unwrap_or_else(|_| format!("hc_read_down_q8_m{{m}}:hc_read_up_mix_q8_g{g}_m{{m}}"))
+        .unwrap_or_else(|_| {
+            format!("hc_read_down_q8_m{{m}}:hc_read_up_mix_q8_g{g}_m{{m}}")
+        })
         .split(',')
         .map(str::to_string)
         .collect();
@@ -1437,8 +1416,9 @@ fn hc_read_rows_chain_timing() {
     for m in rows {
         let hyper = cpu_ref::round_bf16(&random(&mut rng, m * k, -3.0, 3.0));
         let t_hyper = Tensor::from_f32_as_bf16(&ctx, &hyper, &[m, k]).expect("hyper");
-        let zeros =
-            |shape: &[usize], dtype| Tensor::zeros(&ctx, shape, dtype).expect("scratch");
+        let zeros = |shape: &[usize], dtype| {
+            Tensor::zeros(&ctx, shape, dtype).expect("scratch")
+        };
         let down = zeros(&[m, r], DType::BF16);
         let inj = zeros(&[m, g], DType::BF16);
         let act = zeros(&[m, r], DType::BF16);
@@ -1470,8 +1450,16 @@ fn hc_read_rows_chain_timing() {
                     for (d, u, j) in weights.iter().cycle().take(repeat * sets) {
                         if run_down {
                             let dims = check_read_down(
-                                &t_hyper, &t_norm, d, Some(j), &down, &inj, &inv_rms, h,
-                                g, m,
+                                &t_hyper,
+                                &t_norm,
+                                d,
+                                Some(j),
+                                &down,
+                                &inj,
+                                &inv_rms,
+                                h,
+                                g,
+                                m,
                             )
                             .unwrap();
                             dispatch_read_down(
@@ -1497,18 +1485,21 @@ fn hc_read_rows_chain_timing() {
                         }
                         if run_up {
                             dispatch_read_up_mix(
-                                &ctx, &pass, uname, u, &act, &t_hyper, &t_norm, &inv_rms,
-                                &mixed, h, g, m, false, 1.0,
+                                &ctx, &pass, uname, u, &act, &t_hyper, &t_norm,
+                                &inv_rms, &mixed, h, g, m, false, 1.0,
                             )
                             .unwrap();
                             pass.level_barrier(&[&mixed]).unwrap();
                         }
                     }
-                    let done = pass.commit().expect("commit").wait_retain().expect("wait");
+                    let done =
+                        pass.commit().expect("commit").wait_retain().expect("wait");
                     let t = done.timing().expect("timing");
                     if round > 0 {
-                        best[which][mode] = best[which][mode]
-                            .min((t.gpu_end_secs - t.gpu_start_secs) / (repeat * sets) as f64);
+                        best[which][mode] = best[which][mode].min(
+                            (t.gpu_end_secs - t.gpu_start_secs)
+                                / (repeat * sets) as f64,
+                        );
                     }
                 }
             }
@@ -1539,7 +1530,9 @@ fn up_layouts_agree_on_wide_data() {
     let (h, g, r) = (2560usize, 4usize, 320usize);
     let k = g * h;
     const GS: usize = 64;
-    let old = ctx.pipeline("hc_read_up_mix_q8_g4_old", "", MslVersion::V3_1).expect("old kernel");
+    let old = ctx
+        .pipeline("hc_read_up_mix_q8_g4_old", "", MslVersion::V3_1)
+        .expect("old kernel");
     for trial in 0..16 {
         let wide = |rng: &mut StdRng, n: usize, span: f32| -> Vec<f32> {
             (0..n)
@@ -1558,16 +1551,34 @@ fn up_layouts_agree_on_wide_data() {
         let words = r / 4;
         let groups = r / GS;
         let codes: Vec<u32> = (0..k * words).map(|_| rng.r#gen()).collect();
-        let bf = |v: Vec<f32>| -> Vec<bf16> { v.iter().map(|&x| bf16::from_f32(x)).collect() };
-        let scales = bf((0..k * groups).map(|_| rng.gen_range(-0.01f32..0.01)).collect());
+        let bf = |v: Vec<f32>| -> Vec<bf16> {
+            v.iter().map(|&x| bf16::from_f32(x)).collect()
+        };
+        let scales =
+            bf((0..k * groups).map(|_| rng.gen_range(-0.01f32..0.01)).collect());
         let biases = bf((0..k * groups).map(|_| rng.gen_range(-1.0f32..1.0)).collect());
         let up = QuantWeights {
-            codes: Tensor::from_bytes(&ctx, bytemuck::cast_slice(&codes), &[k, words], DType::U32)
-                .expect("codes"),
-            scales: Tensor::from_bytes(&ctx, bytemuck::cast_slice(&scales), &[k, groups], DType::BF16)
-                .expect("scales"),
-            biases: Tensor::from_bytes(&ctx, bytemuck::cast_slice(&biases), &[k, groups], DType::BF16)
-                .expect("biases"),
+            codes: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&codes),
+                &[k, words],
+                DType::U32,
+            )
+            .expect("codes"),
+            scales: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&scales),
+                &[k, groups],
+                DType::BF16,
+            )
+            .expect("scales"),
+            biases: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&biases),
+                &[k, groups],
+                DType::BF16,
+            )
+            .expect("biases"),
             group_size: GS,
             bits: 8,
         };
@@ -1602,11 +1613,16 @@ fn up_layouts_agree_on_wide_data() {
                 &(1.0f32 / g as f32).to_ne_bytes(),
                 &1.0f32.to_ne_bytes(),
             ],
-            Grid::Threadgroups { groups: (h.div_ceil(8), 1, 1), threadgroup: (256, 1, 1) },
+            Grid::Threadgroups {
+                groups: (h.div_ceil(8), 1, 1),
+                threadgroup: (256, 1, 1),
+            },
         )
         .expect("old");
         pass.commit_wait().expect("commit");
-        let bits = |t: &Tensor| -> Vec<u32> { t.to_f32().expect("read").iter().map(|v| v.to_bits()).collect() };
+        let bits = |t: &Tensor| -> Vec<u32> {
+            t.to_f32().expect("read").iter().map(|v| v.to_bits()).collect()
+        };
         let (a, b) = (bits(&mixed_new), bits(&mixed_old));
         // The three-row kernels on the same data (rows of one activation
         // scaled apart).
@@ -1615,21 +1631,27 @@ fn up_layouts_agree_on_wide_data() {
             let old3 = ctx
                 .pipeline("hc_read_up_mix_q8_g4_m3_old", "", MslVersion::V3_1)
                 .expect("old rows kernel");
-            let down3: Vec<f32> =
-                (0..m).flat_map(|row| down.iter().map(move |v| v * (row as f32 * 0.5 + 0.25))).collect();
+            let down3: Vec<f32> = (0..m)
+                .flat_map(|row| down.iter().map(move |v| v * (row as f32 * 0.5 + 0.25)))
+                .collect();
             let down3 = cpu_ref::round_bf16(&down3);
             let hyper3 = cpu_ref::round_bf16(&wide(&mut rng, m * k, 3.0));
-            let rms3: Vec<f32> = (0..m * g).map(|_| rng.gen_range(0.05f32..3.0)).collect();
-            let t_down3 = Tensor::from_f32_as_bf16(&ctx, &down3, &[m, r]).expect("down3");
+            let rms3: Vec<f32> =
+                (0..m * g).map(|_| rng.gen_range(0.05f32..3.0)).collect();
+            let t_down3 =
+                Tensor::from_f32_as_bf16(&ctx, &down3, &[m, r]).expect("down3");
             let t_act3 = Tensor::zeros(&ctx, &[m, r], DType::BF16).expect("act3");
-            let t_hyper3 = Tensor::from_f32_as_bf16(&ctx, &hyper3, &[m, k]).expect("hyper3");
+            let t_hyper3 =
+                Tensor::from_f32_as_bf16(&ctx, &hyper3, &[m, k]).expect("hyper3");
             let t_rms3 = Tensor::from_f32(&ctx, &rms3, &[m, g]).expect("rms3");
             let new3 = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("new3");
             let was3 = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("old3");
             let pass = ctx.begin().expect("pass");
-            silu_scaled_bf16(&ctx, &pass, &t_down3, &t_act3, 1.0 / g as f32).expect("silu");
+            silu_scaled_bf16(&ctx, &pass, &t_down3, &t_act3, 1.0 / g as f32)
+                .expect("silu");
             hc_read_up_mix_q8_rows(
-                &ctx, &pass, &up, &t_act3, &t_hyper3, &t_norm, &t_rms3, &new3, h, g, 1.0,
+                &ctx, &pass, &up, &t_act3, &t_hyper3, &t_norm, &t_rms3, &new3, h, g,
+                1.0,
             )
             .expect("new rows");
             pass.dispatch_at(
@@ -1645,7 +1667,10 @@ fn up_layouts_agree_on_wide_data() {
                     was3.binding(),
                 ],
                 &[&u32_bytes(h), &u32_bytes(r), &u32_bytes(GS), &1.0f32.to_ne_bytes()],
-                Grid::Threadgroups { groups: (h.div_ceil(8), 1, 1), threadgroup: (256, 1, 1) },
+                Grid::Threadgroups {
+                    groups: (h.div_ceil(8), 1, 1),
+                    threadgroup: (256, 1, 1),
+                },
             )
             .expect("old rows");
             pass.commit_wait().expect("commit");
@@ -1705,7 +1730,9 @@ fn inject_chain_timing() {
     let ctx = MetalContext::new().expect("metal context");
     let (h, g) = (2560usize, 4usize);
     let names: Vec<&'static str> = std::env::var("LILY_INJECT_KERNELS")
-        .map(|v| v.split(',').map(|n| &*Box::leak(n.to_string().into_boxed_str())).collect())
+        .map(|v| {
+            v.split(',').map(|n| &*Box::leak(n.to_string().into_boxed_str())).collect()
+        })
         .unwrap_or_else(|_| vec!["hc_inject_bf16"]);
     let hyper = Tensor::zeros(&ctx, &[1, g * h], DType::BF16).expect("hyper");
     let branch = Tensor::zeros(&ctx, &[1, h], DType::BF16).expect("branch");
@@ -1715,7 +1742,8 @@ fn inject_chain_timing() {
     for round in 0..6 {
         for k in 0..names.len() {
             let which = (round + k) % names.len();
-            let pipeline = ctx.pipeline(names[which], SOURCE, MslVersion::V3_1).expect("kernel");
+            let pipeline =
+                ctx.pipeline(names[which], SOURCE, MslVersion::V3_1).expect("kernel");
             let pass = ctx.begin_concurrent().expect("pass");
             for _ in 0..levels {
                 pass.dispatch_at(
@@ -1730,7 +1758,8 @@ fn inject_chain_timing() {
             let done = pass.commit().expect("commit").wait_retain().expect("wait");
             let t = done.timing().expect("timing");
             if round > 0 {
-                best[which] = best[which].min((t.gpu_end_secs - t.gpu_start_secs) / levels as f64);
+                best[which] = best[which]
+                    .min((t.gpu_end_secs - t.gpu_start_secs) / levels as f64);
             }
         }
     }

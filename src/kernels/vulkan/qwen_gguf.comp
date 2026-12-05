@@ -1275,6 +1275,41 @@ void main() {
 }
 #endif
 
+// Vectorized 8-bf16-per-thread qg_moe_combine for H % 8 == 0: 16-byte coalesced
+// reads/writes, bit-identical to qg_moe_combine.
+#ifdef KERNEL_qg_moe_combine_vec8
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint H = arg_u32(5);
+    const uint used = arg_u32(6);
+    const uint r8 = gl_GlobalInvocationID.x;
+    const uint i = gl_GlobalInvocationID.y;
+    const uint h8 = H >> 3u;
+    precise vec4 c0 = vec4(0.0), c1 = vec4(0.0);
+    for (uint s = 0u; s < used; s++) {
+        const uint p = i * used + s;
+        const float sc = F32(arg(1)).v[p];
+        const uvec4 dv = U32x4(arg(0) + 2u * uint64_t(p) * H).v[r8];
+        const vec4 d0 = uintBitsToFloat(uvec4(dv.x << 16u, dv.x & 0xffff0000u, dv.y << 16u, dv.y & 0xffff0000u));
+        const vec4 d1 = uintBitsToFloat(uvec4(dv.z << 16u, dv.z & 0xffff0000u, dv.w << 16u, dv.w & 0xffff0000u));
+        c0 += sc * d0;
+        c1 += sc * d1;
+    }
+    const float gl = arg_u32(7) != 0u ? BF16_LOAD(arg(3), i) : F32(arg(3)).v[i];
+    precise float gate = 1.0 / (1.0 + exp(-gl));
+    const uvec4 sv = U32x4(arg(2) + 2u * uint64_t(i) * H).v[r8];
+    const vec4 s0 = uintBitsToFloat(uvec4(sv.x << 16u, sv.x & 0xffff0000u, sv.y << 16u, sv.y & 0xffff0000u));
+    const vec4 s1 = uintBitsToFloat(uvec4(sv.z << 16u, sv.z & 0xffff0000u, sv.w << 16u, sv.w & 0xffff0000u));
+    c0 += gate * s0;
+    c1 += gate * s1;
+    const uvec2 o0 = uvec2(uint(bf16_bits(c0.x)) | (uint(bf16_bits(c0.y)) << 16u),
+                           uint(bf16_bits(c0.z)) | (uint(bf16_bits(c0.w)) << 16u));
+    const uvec2 o1 = uvec2(uint(bf16_bits(c1.x)) | (uint(bf16_bits(c1.y)) << 16u),
+                           uint(bf16_bits(c1.z)) | (uint(bf16_bits(c1.w)) << 16u));
+    U32x4(arg(4) + 2u * uint64_t(i) * H).v[r8] = uvec4(o0, o1);
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Groups a run's routed pairs by expert (shared by matrix-unit and
 // non-matrix-unit grouped MoE paths; expert ids clamped to E - 1 so a NaN
@@ -1368,5 +1403,70 @@ void main() {
         barrier();
     }
 #endif
+}
+#endif
+
+// Single-subgroup (32-thread) deterministic expert grouper for small verify
+// batches (`n <= 32`, e.g. m <= 4, top_k <= 8): avoids scanning all E experts
+// and atomic histograms while emitting the exact same tile descriptors and
+// ascending pair order per expert as qg_moe_group[_slots].
+#if defined(KERNEL_qg_moe_group_small) || defined(KERNEL_qg_moe_group_slots_small)
+shared uint qg_gs_e[32];
+void main() {
+#ifdef KERNEL_qg_moe_group_slots_small
+    const uint n = arg_u32(5);
+    const uint E = arg_u32(6);
+    const uint cap = arg_u32(7);
+    const uint n_slots = arg_u32(8);
+#else
+    const uint n = arg_u32(4);
+    const uint E = arg_u32(5);
+    const uint cap = arg_u32(6);
+#endif
+    const uint p = gl_SubgroupInvocationID;
+    const uint my_e = p < n ? min(U32(arg(0)).v[p], E - 1u) : 0xffffffffu;
+    qg_gs_e[p] = my_e;
+    barrier();
+
+    uint rank = 0u;
+    uint total = 0u;
+    if (p < n) {
+        for (uint j = 0u; j < n; ++j) {
+            if (qg_gs_e[j] == my_e) {
+                if (j < p) ++rank;
+                ++total;
+            }
+        }
+    }
+    const bool is_start = (p < n) && ((rank % cap) == 0u);
+    const uint t_cnt = is_start ? min(cap, total - rank) : 0u;
+    const uint tile_id = subgroupExclusiveAdd(is_start ? 1u : 0u);
+    const uint pair_first = subgroupExclusiveAdd(t_cnt);
+    const uint n_tiles = subgroupAdd(is_start ? 1u : 0u);
+    if (is_start) {
+#ifdef KERNEL_qg_moe_group_slots_small
+        const uint raw_id = U32(arg(4)).v[my_e];
+        const uint id = raw_id < n_slots ? raw_id : 0xffffffffu;
+#else
+        const uint id = my_e;
+#endif
+        U32(arg(2)).v[3u * tile_id] = id;
+        U32(arg(2)).v[3u * tile_id + 1u] = pair_first;
+        U32(arg(2)).v[3u * tile_id + 2u] = t_cnt;
+        uint seen = 0u;
+        uint out_k = 0u;
+        for (uint j = 0u; j < n; ++j) {
+            if (qg_gs_e[j] == my_e) {
+                if (seen >= rank && out_k < t_cnt) {
+                    U32(arg(1)).v[pair_first + out_k] = j;
+                    ++out_k;
+                }
+                ++seen;
+            }
+        }
+    }
+    if (p == 0u) {
+        U32(arg(3)).v[0] = n_tiles;
+    }
 }
 #endif
