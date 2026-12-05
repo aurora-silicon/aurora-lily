@@ -348,7 +348,9 @@ fn gguf_project_mat(
                 let out = scratch.view(p.rows * k, &[m, p.rows])?;
                 qwen_gguf::dequant_bf16(ctx, pass, p, &staged)?;
                 pass.level_barrier(&[&staged])?;
-                crate::kernels::gemm::gemm_bf16_nt(ctx, pass, a, &staged, &out)?;
+                crate::kernels::gemm::gemm_bf16_nt_prefill(
+                    ctx, pass, a, &staged, &out,
+                )?;
                 out
             };
             pass.level_barrier(&[&out])?;
@@ -381,7 +383,7 @@ fn gguf_project_mat(
     let staged = scratch.view(0, &[n, k])?;
     qwen_gguf::dequant_bf16(ctx, pass, w, &staged)?;
     pass.level_barrier(&[&staged])?;
-    crate::kernels::gemm::gemm_bf16_nt(ctx, pass, a, &staged, c)?;
+    crate::kernels::gemm::gemm_bf16_nt_prefill(ctx, pass, a, &staged, c)?;
     pass.level_barrier(&[c])
 }
 

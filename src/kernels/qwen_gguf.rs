@@ -848,6 +848,7 @@ fn dispatch_moe_group(
     n_slots: usize,
     cap: usize,
     max_wg: usize,
+    parallel_scatter: bool,
 ) -> Result<()> {
     let group_wg = ctx.max_workgroup_invocations().min(max_wg);
     if let Some(table) = slot_of {
@@ -857,7 +858,12 @@ fn dispatch_moe_group(
             table.dtype(),
             table.numel()
         );
-        let group = ctx.pipeline("qg_moe_group_slots", SOURCE, MslVersion::V3_1)?;
+        let name = if parallel_scatter {
+            "qg_moe_group_slots_fast"
+        } else {
+            "qg_moe_group_slots"
+        };
+        let group = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
         pass.dispatch_at(
             &group,
             &[
@@ -876,7 +882,8 @@ fn dispatch_moe_group(
             Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (group_wg, 1, 1) },
         )
     } else {
-        let group = ctx.pipeline("qg_moe_group", SOURCE, MslVersion::V3_1)?;
+        let name = if parallel_scatter { "qg_moe_group_fast" } else { "qg_moe_group" };
+        let group = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
         pass.dispatch_at(
             &group,
             &[
@@ -1014,7 +1021,7 @@ pub fn moe_grouped(
     let r128 = pairs >= 48 * experts;
     let tile_rows = if r128 { 128 } else { 64 };
     dispatch_moe_group(
-        ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, tile_rows, 1024,
+        ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, tile_rows, 1024, true,
     )?;
     pass.memory_barrier()?;
     let max_tiles = pairs.div_ceil(tile_rows) + experts;
@@ -1220,7 +1227,7 @@ pub fn moe_grouped_sgemm(
     );
     const TILE_ROWS: usize = 64;
     dispatch_moe_group(
-        ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, TILE_ROWS, 1024,
+        ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, TILE_ROWS, 1024, false,
     )?;
     pass.memory_barrier()?;
     let max_tiles = pairs.div_ceil(TILE_ROWS) + experts;
@@ -1409,7 +1416,9 @@ pub fn moe_verify_grouped(
         sc.tiles.numel(),
         3 * max_tiles
     );
-    dispatch_moe_group(ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, CAP, 256)?;
+    dispatch_moe_group(
+        ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, CAP, 256, false,
+    )?;
     pass.memory_barrier()?;
     let gu_name = verify_grouped_gate_up_name(gate.ty).ok_or_else(|| {
         anyhow::anyhow!("no verify grouped gate/up over {:?}", gate.ty)
@@ -1600,8 +1609,11 @@ pub fn hc_read_gguf(
     m: usize,
 ) -> Result<()> {
     ensure!((1..=4).contains(&m), "fused hc read of {m} rows");
-    let wide = g * h;
+    ensure!(g > 0 && h > 0, "hc read of {g} x {h}");
+    let wide =
+        g.checked_mul(h).ok_or_else(|| anyhow::anyhow!("hc read wide overflow"))?;
     let (r, ni) = (down.rows, inject.map_or(0, |w| w.rows));
+    ensure!(r > 0, "hc read rank 0");
     if let Some(i) = inject {
         ensure!(
             i.ty == down.ty,
@@ -1627,8 +1639,63 @@ pub fn hc_read_gguf(
     );
     ensure!(down.cols == wide && up.rows == wide && up.cols == r, "hc read shapes");
     ensure!(inject.is_none_or(|w| w.cols == wide), "hc inject shape");
+    for (name, w) in [("down", down), ("up", up)]
+        .into_iter()
+        .chain(inject.into_iter().map(|i| ("inject", i)))
+    {
+        let need = w
+            .rows
+            .checked_mul(w.row_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hc read {name} byte size overflow"))?;
+        ensure!(
+            w.t.byte_len() >= need,
+            "hc read {name} backing buffer {} < {need}",
+            w.t.byte_len()
+        );
+    }
     for t in [hyper, norm, out_down, mixed] {
         ensure!(t.dtype() == DType::BF16, "hc read tensors are bfloat");
+    }
+    ensure!(inv_rms.dtype() == DType::F32, "hc read inv_rms must be F32");
+    let need_hyper =
+        m.checked_mul(wide).ok_or_else(|| anyhow::anyhow!("hc read hyper overflow"))?;
+    let need_down =
+        m.checked_mul(r).ok_or_else(|| anyhow::anyhow!("hc read out_down overflow"))?;
+    let need_rms =
+        m.checked_mul(g).ok_or_else(|| anyhow::anyhow!("hc read inv_rms overflow"))?;
+    let need_mixed =
+        m.checked_mul(h).ok_or_else(|| anyhow::anyhow!("hc read mixed overflow"))?;
+    ensure!(
+        hyper.numel() >= need_hyper,
+        "hc read hyper {} < {need_hyper}",
+        hyper.numel()
+    );
+    ensure!(norm.numel() >= wide, "hc read norm {} < {wide}", norm.numel());
+    ensure!(
+        out_down.numel() >= need_down,
+        "hc read out_down {} < {need_down}",
+        out_down.numel()
+    );
+    ensure!(
+        inv_rms.numel() >= need_rms,
+        "hc read inv_rms {} < {need_rms}",
+        inv_rms.numel()
+    );
+    ensure!(
+        mixed.numel() >= need_mixed,
+        "hc read mixed {} < {need_mixed}",
+        mixed.numel()
+    );
+    if inject.is_some() {
+        ensure!(out_inj.dtype() == DType::BF16, "hc read out_inj must be BF16");
+        let need_inj = m
+            .checked_mul(ni)
+            .ok_or_else(|| anyhow::anyhow!("hc read out_inj overflow"))?;
+        ensure!(
+            out_inj.numel() >= need_inj,
+            "hc read out_inj {} < {need_inj}",
+            out_inj.numel()
+        );
     }
     let inj = inject.unwrap_or(down);
     const DOWN_F16: [&str; 4] = [
@@ -1768,25 +1835,58 @@ pub fn hc_up_mix_prefill_bf16(
 ) -> Result<()> {
     let r = up.cols;
     ensure!(m > 0 && g > 0 && g <= 4, "hc prefill up m={m} g={g}");
+    let row_bytes = r
+        .checked_mul(2)
+        .ok_or_else(|| anyhow::anyhow!("hc prefill up row_bytes overflow"))?;
     ensure!(
-        up.ty == GgmlType::Bf16 && up.row_bytes == r * 2,
+        up.ty == GgmlType::Bf16 && up.row_bytes == row_bytes,
         "hc prefill up must be contiguous BF16"
     );
+    let wide = g
+        .checked_mul(h)
+        .ok_or_else(|| anyhow::anyhow!("hc prefill up wide overflow"))?;
     ensure!(
         h > 0
             && h.is_multiple_of(32)
             && r > 0
             && r.is_multiple_of(16)
-            && up.rows == g * h,
+            && up.rows == wide,
         "hc prefill up shapes H={h} G={g} R={r} rows={}",
         up.rows
     );
-    ensure!(act.dtype() == DType::BF16 && act.numel() >= m * r, "hc prefill act");
     ensure!(
-        hyper_n.dtype() == DType::BF16 && hyper_n.numel() >= m * g * h,
+        u32::try_from(m).is_ok()
+            && u32::try_from(h).is_ok()
+            && u32::try_from(g).is_ok()
+            && u32::try_from(r).is_ok()
+            && u32::try_from(wide).is_ok(),
+        "hc prefill up dimensions exceed u32"
+    );
+    let need_up_bytes = up
+        .rows
+        .checked_mul(up.row_bytes)
+        .ok_or_else(|| anyhow::anyhow!("hc prefill up bytes overflow"))?;
+    ensure!(
+        up.t.byte_len() >= need_up_bytes,
+        "hc prefill up buffer {} < {need_up_bytes}",
+        up.t.byte_len()
+    );
+    let need_act =
+        m.checked_mul(r).ok_or_else(|| anyhow::anyhow!("hc prefill act overflow"))?;
+    let need_hn = m
+        .checked_mul(wide)
+        .ok_or_else(|| anyhow::anyhow!("hc prefill hyper_n overflow"))?;
+    let need_mixed =
+        m.checked_mul(h).ok_or_else(|| anyhow::anyhow!("hc prefill mixed overflow"))?;
+    ensure!(act.dtype() == DType::BF16 && act.numel() >= need_act, "hc prefill act");
+    ensure!(
+        hyper_n.dtype() == DType::BF16 && hyper_n.numel() >= need_hn,
         "hc prefill hyper_n"
     );
-    ensure!(mixed.dtype() == DType::BF16 && mixed.numel() >= m * h, "hc prefill mixed");
+    ensure!(
+        mixed.dtype() == DType::BF16 && mixed.numel() >= need_mixed,
+        "hc prefill mixed"
+    );
     let pipeline =
         ctx.pipeline("qg_hc_up_mix_prefill_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(

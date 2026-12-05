@@ -66,33 +66,13 @@ fn gemm_bf16_nt_matches_cpu() {
     check_gemm(0);
 }
 
-/// Covers the direct-BF16 `QWeight` wrapper (`gemm_bf16_nt_raw`) and every
-/// matrix-unit prefill variant (`shb`, `shb4`, `sk16`, `sk32`, `sk64`) across
-/// exact and ragged tile boundaries against the f32 CPU reference.
+/// Portable test for the direct-BF16 `QWeight` wrapper (`gemm_bf16_nt_raw`)
+/// and its input validation (rank and backing buffer bounds).
 #[test]
-fn gemm_bf16_nt_raw_and_nax_variants_match_cpu() {
+fn gemm_bf16_nt_raw_matches_cpu() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(7161);
-    for (m, k, n) in [
-        // sk16: N <= 16 (hc_inj, shared_gate, ragged M/N, K < 64*8 and K >= 2048)
-        (16, 64, 1),
-        (17, 256, 4),
-        (36, 2048, 4),
-        (65, 192, 16),
-        // sk32: 17 <= N <= 32 (ssm_a/b, ragged edges)
-        (17, 128, 17),
-        (36, 2048, 32),
-        // sk64: 33 <= N <= 256, K >= 1024, M <= 1024 (hc_down, router, idx_k)
-        (17, 1024, 64),
-        (36, 1024, 128),
-        (65, 2048, 256),
-        // shb4: M >= 128, N >= 512
-        (128, 128, 512),
-        (129, 192, 520),
-        // shb: M >= 256, N >= 1024
-        (256, 128, 1024),
-        (257, 128, 1032),
-    ] {
+    for (m, k, n) in [(5, 64, 7), (17, 128, 32), (65, 256, 129)] {
         let a = random_vec(&mut rng, m * k);
         let b = random_vec(&mut rng, n * k);
         let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
@@ -103,6 +83,125 @@ fn gemm_bf16_nt_raw_and_nax_variants_match_cpu() {
 
         let pass = ctx.begin().expect("pass");
         gemm_bf16_nt_raw(&ctx, &pass, &ta, &qw, &tc).expect("gemm_bf16_nt_raw");
+        pass.commit_wait().expect("commit");
+
+        let expected = cpu_ref::gemm_nt(
+            &cpu_ref::round_bf16(&a),
+            &cpu_ref::round_bf16(&b),
+            m,
+            k,
+            n,
+        );
+        cpu_ref::assert_close(&tc.to_f32().expect("read"), &expected, 2e-2, 2e-2);
+    }
+    // Malformed rank and truncated QWeight backing buffers must fail cleanly.
+    let a1d = Tensor::zeros(&ctx, &[64], DType::BF16).expect("a1d");
+    let a2d = Tensor::zeros(&ctx, &[1, 64], DType::BF16).expect("a2d");
+    let b_ok =
+        QWeight::from_bytes(&ctx, &[0u8; 64 * 2], GgmlType::Bf16, 64, 1).expect("b");
+    let mut b_short = QWeight::from_bytes(&ctx, &[0u8; 64 * 2], GgmlType::Bf16, 64, 1)
+        .expect("b_short");
+    b_short.rows = 4;
+    let c1 = Tensor::zeros(&ctx, &[1, 1], DType::BF16).expect("c1");
+    let c4 = Tensor::zeros(&ctx, &[1, 4], DType::BF16).expect("c4");
+    let pass = ctx.begin().expect("pass");
+    assert!(gemm_bf16_nt_raw(&ctx, &pass, &a1d, &b_ok, &c1).is_err());
+    assert!(gemm_bf16_nt_raw(&ctx, &pass, &a2d, &b_short, &c4).is_err());
+    pass.commit_wait().expect("commit");
+}
+
+/// Generic `gemm_bf16_nt` stays strictly position-invariant across `M=1` vs
+/// `M=16` (`N=64, K=1024`) even on an adversarial FP32 cancellation vector
+/// (`+2^25`, `-2^25`, `1` at K=0, 256, 320) where split-K regrouping would
+/// round differently.
+#[test]
+fn gemm_bf16_nt_cancellation_is_invariant_across_m() {
+    let ctx = MetalContext::new().expect("metal context");
+    let (k, n) = (1024usize, 64usize);
+    let mut a_row = vec![0.0f32; k];
+    let mut b = vec![0.0f32; n * k];
+    let big = (1u64 << 25) as f32;
+    a_row[0] = big;
+    a_row[256] = -big;
+    a_row[320] = 1.0;
+    for col in 0..n {
+        b[col * k] = 1.0;
+        b[col * k + 256] = 1.0;
+        b[col * k + 320] = 1.0;
+    }
+    let tb = Tensor::from_f32_as_bf16(&ctx, &b, &[n, k]).expect("b");
+    let run = |m: usize| -> Vec<u32> {
+        let mut a = Vec::with_capacity(m * k);
+        for _ in 0..m {
+            a.extend_from_slice(&a_row);
+        }
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let tc = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c");
+        let pass = ctx.begin().expect("pass");
+        gemm_bf16_nt(&ctx, &pass, &ta, &tb, &tc).expect("gemm");
+        pass.commit_wait().expect("commit");
+        output_bits(&tc)
+    };
+    let one = run(1);
+    let sixteen = run(16);
+    assert_eq!(sixteen[..n], one[..], "M=16 row 0 diverged from M=1");
+    assert_eq!(
+        f32::from_bits(one[0]),
+        1.0,
+        "expected exact 1.0 after 2^25 - 2^25 cancellation"
+    );
+}
+
+/// Linux Vulkan matrix-unit prefill variants (`sk16`, `sk32`, `sk64`, `shb4`,
+/// `shb`) match the f32 CPU reference and hit their expected dispatch routes.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_bf16_nt_prefill_nax_variants_match_cpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(7165);
+    for (m, k, n, expect_kernel) in [
+        // sk16: N <= 16 (hc_inj, shared_gate, ragged M/N)
+        (16, 64, 1, "gemm_bf16_nt_nax_sk16"),
+        (17, 256, 4, "gemm_bf16_nt_nax_sk16"),
+        (36, 2048, 4, "gemm_bf16_nt_nax_sk16"),
+        (65, 192, 16, "gemm_bf16_nt_nax_sk16"),
+        // sk32: 17 <= N <= 32 (ssm_a/b, ragged edges)
+        (17, 128, 17, "gemm_bf16_nt_nax_sk32"),
+        (36, 2048, 32, "gemm_bf16_nt_nax_sk32"),
+        // sk64: 33 <= N <= 256, K >= 1024, M <= 1024 (hc_down, router, idx_k)
+        (17, 1024, 64, "gemm_bf16_nt_nax_sk64"),
+        (36, 1024, 128, "gemm_bf16_nt_nax_sk64"),
+        (65, 2048, 256, "gemm_bf16_nt_nax_sk64"),
+        // shb4: M >= 128, N >= 512
+        (128, 128, 512, "gemm_bf16_nt_nax_shb4"),
+        (129, 192, 520, "gemm_bf16_nt_nax_shb4"),
+        // shb: M >= 256, N >= 1024
+        (256, 128, 1024, "gemm_bf16_nt_nax_shb"),
+        (257, 128, 1032, "gemm_bf16_nt_nax_shb"),
+    ] {
+        let a = random_vec(&mut rng, m * k);
+        let b = random_vec(&mut rng, n * k);
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let tb = Tensor::from_f32_as_bf16(&ctx, &b, &[n, k]).expect("b");
+        let tc = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c");
+
+        let picked = select_prefill_nax_kernel(
+            &ctx,
+            ta.binding().1,
+            tb.binding().1,
+            tc.binding().1,
+            m,
+            n,
+            k,
+        )
+        .map(|(name, _, _, _)| name);
+        assert_eq!(picked, Some(expect_kernel), "route for M={m} K={k} N={n}");
+
+        let pass = ctx.begin().expect("pass");
+        gemm_bf16_nt_prefill(&ctx, &pass, &ta, &tb, &tc).expect("gemm_bf16_nt_prefill");
         pass.commit_wait().expect("commit");
 
         let expected = cpu_ref::gemm_nt(

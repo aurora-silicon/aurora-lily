@@ -3065,6 +3065,7 @@ fn hc_read_bf16_matches_cpu_and_is_row_count_invariant() {
 /// Fused matrix-unit prefill hyper-connection up-projection + stream mix
 /// (`hc_up_mix_prefill_bf16`) matches the f32 CPU reference across K64, K16
 /// tail, and ragged row counts.
+#[cfg(target_os = "linux")]
 #[test]
 fn hc_up_mix_prefill_bf16_matches_cpu() {
     let ctx = ctx();
@@ -3161,5 +3162,74 @@ fn moe_gate_up_q8_0_matches_cpu_and_is_row_count_invariant() {
             &single[..m * used * ff * 2],
             "moe_gate_up Q8_0 m={m} differs from m=1"
         );
+    }
+}
+
+/// Non-matrix-unit `moe_grouped_sgemm` keeps deterministic stable expert
+/// grouping: 65 pairs routed to one expert with an out-of-range activation
+/// (triggering FP32 fallback on its 64-row tile) must produce bit-identical
+/// output across repeated runs.
+#[test]
+fn moe_grouped_sgemm_with_65_pairs_and_oob_activation_is_deterministic() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(7166);
+    let (m, used, experts, k, ff, h) =
+        (65usize, 1usize, 4usize, 256usize, 64usize, 64usize);
+    let pairs = m * used;
+    let raw_g = random_blocks(&mut rng, GgmlType::Q8_0, experts * ff * k);
+    let raw_u = random_blocks(&mut rng, GgmlType::Q8_0, experts * ff * k);
+    let raw_d = random_blocks(&mut rng, GgmlType::Q8_0, experts * h * ff);
+    let wg =
+        QWeight::from_bytes(&ctx, &raw_g, GgmlType::Q8_0, k, experts * ff).unwrap();
+    let wu =
+        QWeight::from_bytes(&ctx, &raw_u, GgmlType::Q8_0, k, experts * ff).unwrap();
+    let wd =
+        QWeight::from_bytes(&ctx, &raw_d, GgmlType::Q8_0, ff, experts * h).unwrap();
+    let (mut x_vals, _) = bf16_input(&ctx, &mut rng, m * k);
+    // Out-of-range FP16 activation on row 0 forces the first 64-row tile into
+    // FP32 fallback while row 64 sits alone in the tail tile.
+    x_vals[0] = 1e5;
+    let tx = Tensor::from_f32_as_bf16(&ctx, &x_vals, &[m * k]).unwrap();
+    let (_, tsh) = bf16_input(&ctx, &mut rng, m * h);
+    let sel = vec![0u32; pairs];
+    let tsel =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[pairs], DType::U32)
+            .unwrap();
+    let scores = vec![0.5f32; pairs];
+    let tsc = Tensor::from_f32(&ctx, &scores, &[pairs]).unwrap();
+    let sg = vec![0.0f32; m];
+    let tsg = Tensor::from_f32(&ctx, &sg, &[m]).unwrap();
+    let sc = MoeGroupScratch::new(&ctx, pairs, experts, ff, h).unwrap();
+
+    let run_once = || -> Vec<u8> {
+        let out = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            moe_grouped_sgemm(
+                &ctx,
+                p,
+                &wg,
+                &wu,
+                &wd,
+                ff,
+                h,
+                &tx,
+                &tsel,
+                &tsc,
+                SharedAdd { out: &tsh, gate: &tsg },
+                &out,
+                &sc,
+                None,
+                m,
+                used,
+                experts,
+            )
+            .unwrap();
+        });
+        out.raw_bytes().to_vec()
+    };
+    let first = run_once();
+    for iter in 1..6 {
+        let again = run_once();
+        assert_eq!(again, first, "moe_grouped_sgemm drifted on iteration {iter}");
     }
 }

@@ -52,8 +52,18 @@ pub fn gdn_step_gated_fused(
     let num_heads = a.numel();
     let dim = GDN_HEAD_DIM;
     ensure!(
-        num_k_heads > 0 && num_heads.is_multiple_of(num_k_heads),
+        num_heads > 0 && num_k_heads > 0 && num_heads.is_multiple_of(num_k_heads),
         "v-heads {num_heads} not a multiple of k-heads {num_k_heads}"
+    );
+    ensure!(a.dtype() == DType::BF16, "a must be BF16 [H]");
+    ensure!(b.numel() == num_heads && b.dtype() == DType::BF16, "b must be BF16 [H]");
+    ensure!(
+        dt_bias.numel() == num_heads && dt_bias.dtype() == DType::BF16,
+        "dt_bias must be BF16 [H]"
+    );
+    ensure!(
+        a_log.numel() == num_heads && a_log.dtype() == DType::F32,
+        "a_log must be F32 [H]"
     );
     let k_part = num_k_heads * dim;
     let part = num_heads * dim;

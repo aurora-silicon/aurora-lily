@@ -230,8 +230,8 @@ interleaved A/B against `b784b79`):
 
 On `--kernel-profile`, GPU kernel time drops from `234.0 ms` to `134.7 ms` at
 512p (**1.74×**, dense BF16 GEMMs + dequant + HC up/mix `140.9 → 55.1 ms`,
-parallel `qg_moe_group` `8.11 → 1.11 ms`, fast grouped-MoE dequant
-`57.6 → 51.4 ms`), from `978.9 ms` to `824.4 ms` at 4096p (`qg_moe_group`
+parallel `qg_moe_group_fast` `8.11 → 1.11 ms`, fast grouped-MoE dequant
+`57.6 → 51.4 ms`), from `978.9 ms` to `824.4 ms` at 4096p (`qg_moe_group_fast`
 `57.7 → 1.78 ms`, fused `qg_hc_up_mix_prefill_bf16` eliminating 80 GEMMs and
 10.7 GB of intermediate traffic), from `16.95 ms` to `13.99 ms` in plain decode
 (128B-coalesced `qg_g16_gemv_bf16_m1`, `vec4` `qg_g16_gemv_q8_0_m1`, fused

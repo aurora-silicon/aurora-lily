@@ -1185,11 +1185,15 @@ void main() {
 //   Histograms by expert id `0..E-1` and writes `slot_of[e]` into tile[0],
 //   or `0xffffffffu` if `slot_of[e] >= n_slots` (e.g. unmapped `NONE`).
 // ---------------------------------------------------------------------------
-#if defined(KERNEL_qg_moe_group) || defined(KERNEL_qg_moe_group_slots)
+#if defined(KERNEL_qg_moe_group) || defined(KERNEL_qg_moe_group_slots) || \
+    defined(KERNEL_qg_moe_group_fast) || defined(KERNEL_qg_moe_group_slots_fast)
 shared uint counts[512];
 shared uint offsets[512];
+#if defined(KERNEL_qg_moe_group) || defined(KERNEL_qg_moe_group_slots)
+shared uint sel_buf[512];
+#endif
 void main() {
-#ifdef KERNEL_qg_moe_group_slots
+#if defined(KERNEL_qg_moe_group_slots) || defined(KERNEL_qg_moe_group_slots_fast)
     const uint n = arg_u32(5);
     const uint E = arg_u32(6);
     const uint cap = arg_u32(7);
@@ -1210,7 +1214,7 @@ void main() {
         for (uint e = 0u; e < E; e++) {
             const uint c = counts[e];
             offsets[e] = at;
-#ifdef KERNEL_qg_moe_group_slots
+#if defined(KERNEL_qg_moe_group_slots) || defined(KERNEL_qg_moe_group_slots_fast)
             const uint raw_id = c > 0u ? U32(arg(4)).v[e] : 0u;
             const uint id = raw_id < n_slots ? raw_id : 0xffffffffu;
 #else
@@ -1227,13 +1231,36 @@ void main() {
         U32(arg(3)).v[0] = tiles;
     }
     barrier();
-    // Parallel O(n) scatter: every downstream grouped GEMM/SGEMM/verify kernel
-    // computes each pair row independently and `qg_moe_combine` reduces in
-    // fixed slot order, so per-expert pair permutation is bit-invariant.
+#if defined(KERNEL_qg_moe_group_fast) || defined(KERNEL_qg_moe_group_slots_fast)
+    // Parallel O(n) scatter for cooperative-matrix grouped MoE prefill, where
+    // every pair row is computed independently in BF16xBF16->FP32 regardless
+    // of its tile slot and `qg_moe_combine` reduces in fixed slot order.
     for (uint p = tid; p < n; p += stride) {
         const uint e = min(U32(arg(0)).v[p], E - 1u);
         const uint dst = atomicAdd(offsets[e], 1u);
         U32(arg(1)).v[dst] = p;
     }
+#else
+    // Deterministic scatter for SGEMM and verify grouped MoE, where tile
+    // membership can affect FP16/FP32 fallback or tail tile arithmetic.
+    for (uint base = 0u; base < n; base += 512u) {
+        const uint chunk = min(512u, n - base);
+        for (uint i = tid; i < chunk; i += stride) {
+            sel_buf[i] = min(U32(arg(0)).v[base + i], E - 1u);
+        }
+        barrier();
+        for (uint e = tid; e < E; e += stride) {
+            if (counts[e] == 0u) continue;
+            uint k = offsets[e];
+            for (uint i = 0u; i < chunk; i++) {
+                if (sel_buf[i] == e) {
+                    U32(arg(1)).v[k++] = base + i;
+                }
+            }
+            offsets[e] = k;
+        }
+        barrier();
+    }
+#endif
 }
 #endif

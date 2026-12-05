@@ -3698,7 +3698,9 @@ impl Qwen4ExpModel {
         pass.level_barrier(&[&out.down, &out.inj])?;
         silu_scaled_bf16(ctx, pass, &out.down, &out.act, inv_g)?;
         pass.level_barrier(&[&out.act])?;
-        if ctx.matrix_units()
+        #[cfg(target_os = "linux")]
+        if m > crate::kernels::qwen_gguf::GEMV_MAX_ROWS
+            && ctx.matrix_units()
             && std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED").is_none()
             && let Some((_, up, _)) = hc.gguf_parts()
             && up.ty == crate::gguf::GgmlType::Bf16

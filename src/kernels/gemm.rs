@@ -44,9 +44,50 @@ fn use_sk_gemm() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("LILY_GEMM_SK").is_none_or(|v| v != "0"))
 }
 
-/// Dispatch helper for BF16 `C = A B^T` over raw buffer bindings, routing
-/// large matrix-unit prefill GEMMs to the shared-B 256x64 / 128x64 tiles and
-/// narrow projections (N <= 256) to intra-threadgroup split-K tiles.
+#[cfg(target_os = "linux")]
+fn select_prefill_nax_kernel(
+    ctx: &MetalContext,
+    a_off: usize,
+    b_off: usize,
+    c_off: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Option<(&'static str, usize, usize, usize)> {
+    if !ctx.matrix_units()
+        || !k.is_multiple_of(64)
+        || !a_off.is_multiple_of(4)
+        || !b_off.is_multiple_of(4)
+    {
+        return None;
+    }
+    if use_sk_gemm() && m >= 16 && n <= 256 {
+        if n <= 16 {
+            return Some(("gemm_bf16_nt_nax_sk16", 16, 16, 256));
+        } else if n <= 32 {
+            return Some(("gemm_bf16_nt_nax_sk32", 16, 32, 128));
+        } else if m <= 1024 && k >= 1024 {
+            return Some(("gemm_bf16_nt_nax_sk64", 16, 64, 128));
+        }
+    }
+    if use_shb_gemm()
+        && c_off.is_multiple_of(4)
+        && ((m >= 128 && n >= 512) || (m > 1024 && n >= 128))
+    {
+        if m >= 256 && n >= 1024 {
+            return Some(("gemm_bf16_nt_nax_shb", 256, 64, 256));
+        } else {
+            return Some(("gemm_bf16_nt_nax_shb4", 128, 64, 128));
+        }
+    }
+    None
+}
+
+/// Dispatch helper for BF16 `C = A B^T` over raw buffer bindings. When
+/// `allow_regroup` is true (explicit prefill opt-in), matrix-unit GPUs route
+/// large shapes to shared-B 256x64 / 128x64 tiles and narrow shapes (N <= 256)
+/// to intra-threadgroup split-K tiles; when false, generic callers keep the
+/// position-invariant kernel.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_bf16_nt(
     ctx: &MetalContext,
@@ -57,63 +98,25 @@ fn dispatch_bf16_nt(
     m: usize,
     n: usize,
     k: usize,
+    allow_regroup: bool,
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
-    if ctx.matrix_units()
-        && use_sk_gemm()
-        && k.is_multiple_of(64)
-        && a_bind.1.is_multiple_of(4)
-        && b_bind.1.is_multiple_of(4)
-        && m >= 16
-        && n <= 256
+    if allow_regroup
+        && let Some((name, m_tile, n_tile, tg)) =
+            select_prefill_nax_kernel(ctx, a_bind.1, b_bind.1, c_bind.1, m, n, k)
     {
-        let pick = if n <= 16 {
-            Some(("gemm_bf16_nt_nax_sk16", 16usize, 256usize))
-        } else if n <= 32 {
-            Some(("gemm_bf16_nt_nax_sk32", 32usize, 128usize))
-        } else if m <= 1024 && k >= 1024 {
-            Some(("gemm_bf16_nt_nax_sk64", 64usize, 128usize))
-        } else {
-            None
-        };
-        if let Some((name, n_tile, tg)) = pick {
-            let pipeline = ctx.pipeline(name, SOURCE, nax_version(ctx)?)?;
-            return pass.dispatch_at(
-                &pipeline,
-                &[a_bind, b_bind, c_bind],
-                &[&u32_bytes(k), &u32_bytes(n), &u32_bytes(m)],
-                Grid::Threadgroups {
-                    groups: (n.div_ceil(n_tile), m.div_ceil(16), 1),
-                    threadgroup: (tg, 1, 1),
-                },
-            );
-        }
-    }
-    #[cfg(target_os = "linux")]
-    if ctx.matrix_units()
-        && use_shb_gemm()
-        && k.is_multiple_of(64)
-        && a_bind.1.is_multiple_of(4)
-        && b_bind.1.is_multiple_of(4)
-        && c_bind.1.is_multiple_of(4)
-        && ((m >= 128 && n >= 512) || (m > 1024 && n >= 128))
-    {
-        let (name, m_tile, tg) = if m >= 256 && n >= 1024 {
-            ("gemm_bf16_nt_nax_shb", 256, 256)
-        } else {
-            ("gemm_bf16_nt_nax_shb4", 128, 128)
-        };
         let pipeline = ctx.pipeline(name, SOURCE, nax_version(ctx)?)?;
         return pass.dispatch_at(
             &pipeline,
             &[a_bind, b_bind, c_bind],
             &[&u32_bytes(k), &u32_bytes(n), &u32_bytes(m)],
             Grid::Threadgroups {
-                groups: (n.div_ceil(64), m.div_ceil(m_tile), 1),
+                groups: (n.div_ceil(n_tile), m.div_ceil(m_tile), 1),
                 threadgroup: (tg, 1, 1),
             },
         );
     }
+    let _ = allow_regroup;
     let (pipeline, tg, m_tile) = if cfg!(target_os = "linux") && !ctx.matrix_units() {
         (ctx.pipeline("gemm_bf16_nt_scalar", SOURCE, MslVersion::V3_1)?, 256, 64)
     } else {
@@ -130,6 +133,29 @@ fn dispatch_bf16_nt(
     )
 }
 
+fn validate_tensor_gemm(
+    a: &Tensor,
+    b: &Tensor,
+    c: &Tensor,
+) -> Result<(usize, usize, usize)> {
+    ensure!(a.shape().len() == 2, "A rank {} != 2", a.shape().len());
+    ensure!(b.shape().len() == 2, "B rank {} != 2", b.shape().len());
+    let (m, k) = (a.shape()[0], a.shape()[1]);
+    let n = b.shape()[0];
+    ensure!(m > 0 && n > 0 && k > 0, "empty GEMM {m}x{k}x{n}");
+    ensure!(b.shape() == [n, k], "B shape {:?} != [{n}, {k}]", b.shape());
+    ensure!(a.dtype() == DType::BF16, "A dtype {:?} != BF16", a.dtype());
+    ensure!(b.dtype() == DType::BF16, "B dtype {:?} != BF16", b.dtype());
+    ensure!(c.dtype() == DType::BF16, "C dtype {:?} != BF16", c.dtype());
+    // Output shape is arbitrary but must contain M*N contiguous elements.
+    let expected_c =
+        m.checked_mul(n).ok_or_else(|| anyhow::anyhow!("C numel overflow {m}x{n}"))?;
+    ensure!(c.numel() == expected_c, "C numel {} != {m}x{n}", c.numel());
+    Ok((m, n, k))
+}
+
+/// Position-invariant BF16 `C = A B^T`: each output row depends only on its
+/// row of `A` and on `B`, never on `M`, `N`, or tile placement.
 pub fn gemm_bf16_nt(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -137,16 +163,27 @@ pub fn gemm_bf16_nt(
     b: &Tensor,
     c: &Tensor,
 ) -> Result<()> {
-    let (m, k) = (a.shape()[0], a.shape()[1]);
-    let n = b.shape()[0];
-    ensure!(b.shape() == [n, k], "B shape {:?} != [{n}, {k}]", b.shape());
-    // Output shape is arbitrary but must contain M*N contiguous elements.
-    ensure!(c.numel() == m * n, "C numel {} != {m}x{n}", c.numel());
-    dispatch_bf16_nt(ctx, pass, a.binding(), b.binding(), c.binding(), m, n, k)
+    let (m, n, k) = validate_tensor_gemm(a, b, c)?;
+    dispatch_bf16_nt(ctx, pass, a.binding(), b.binding(), c.binding(), m, n, k, false)
 }
 
-/// [`gemm_bf16_nt`] reading a contiguous row-major BF16 [`QWeight`] directly
-/// without staging through a dequantization buffer.
+/// Prefill-optimized [`gemm_bf16_nt`] that opts into shared-B (`shb`/`shb4`)
+/// and split-K (`sk16`/`sk32`/`sk64`) matrix-unit tiles on Linux. Each kernel
+/// accumulates in FP32 and rounds once to BF16, but may regroup K differently
+/// from [`gemm_bf16_nt`].
+pub fn gemm_bf16_nt_prefill(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    b: &Tensor,
+    c: &Tensor,
+) -> Result<()> {
+    let (m, n, k) = validate_tensor_gemm(a, b, c)?;
+    dispatch_bf16_nt(ctx, pass, a.binding(), b.binding(), c.binding(), m, n, k, true)
+}
+
+/// Prefill-optimized [`gemm_bf16_nt_prefill`] reading a contiguous row-major
+/// BF16 [`QWeight`] directly without staging through a dequantization buffer.
 pub fn gemm_bf16_nt_raw(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -154,20 +191,34 @@ pub fn gemm_bf16_nt_raw(
     b: &QWeight,
     c: &Tensor,
 ) -> Result<()> {
+    ensure!(a.shape().len() == 2, "A rank {} != 2", a.shape().len());
     let (m, k) = (a.shape()[0], a.shape()[1]);
     let n = b.rows;
+    ensure!(m > 0 && n > 0 && k > 0, "empty raw GEMM {m}x{k}x{n}");
     ensure!(a.dtype() == DType::BF16, "A dtype {:?} != BF16", a.dtype());
     ensure!(c.dtype() == DType::BF16, "C dtype {:?} != BF16", c.dtype());
     ensure!(b.ty == GgmlType::Bf16, "B ggml type {:?} != Bf16", b.ty);
     ensure!(b.cols == k, "B cols {} != K {k}", b.cols);
+    let expected_row_bytes = k
+        .checked_mul(2)
+        .ok_or_else(|| anyhow::anyhow!("B row_bytes overflow for K={k}"))?;
     ensure!(
-        b.row_bytes == k * 2,
-        "B row_bytes {} != contiguous BF16 {}",
-        b.row_bytes,
-        k * 2
+        b.row_bytes == expected_row_bytes,
+        "B row_bytes {} != contiguous BF16 {expected_row_bytes}",
+        b.row_bytes
     );
-    ensure!(c.numel() == m * n, "C numel {} != {m}x{n}", c.numel());
-    dispatch_bf16_nt(ctx, pass, a.binding(), b.t.binding(), c.binding(), m, n, k)
+    let expected_b_bytes = n
+        .checked_mul(b.row_bytes)
+        .ok_or_else(|| anyhow::anyhow!("B byte size overflow {n}x{}", b.row_bytes))?;
+    ensure!(
+        b.t.byte_len() >= expected_b_bytes,
+        "B backing buffer {} < {expected_b_bytes}",
+        b.t.byte_len()
+    );
+    let expected_c =
+        m.checked_mul(n).ok_or_else(|| anyhow::anyhow!("C numel overflow {m}x{n}"))?;
+    ensure!(c.numel() == expected_c, "C numel {} != {m}x{n}", c.numel());
+    dispatch_bf16_nt(ctx, pass, a.binding(), b.t.binding(), c.binding(), m, n, k, true)
 }
 
 /// [`gemm_bf16_nt`] with a bias epilogue: `C = bf16(A B^T + bias)`, rounded
@@ -180,11 +231,8 @@ pub fn gemm_bf16_nt_bias(
     bias: &Tensor,
     c: &Tensor,
 ) -> Result<()> {
-    let (m, k) = (a.shape()[0], a.shape()[1]);
-    let n = b.shape()[0];
-    ensure!(b.shape() == [n, k], "B shape {:?} != [{n}, {k}]", b.shape());
+    let (m, n, k) = validate_tensor_gemm(a, b, c)?;
     ensure!(bias.numel() == n, "bias numel {} != N {n}", bias.numel());
-    ensure!(c.numel() == m * n, "C numel {} != {m}x{n}", c.numel());
     let (pipeline, tg) = if cfg!(target_os = "linux") && !ctx.matrix_units() {
         (ctx.pipeline("gemm_bf16_nt_bias_scalar", SOURCE, MslVersion::V3_1)?, 256)
     } else {

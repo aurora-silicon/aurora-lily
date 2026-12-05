@@ -573,38 +573,42 @@ void main() {
     const uint tid = sg * 32u + lane;
     const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
     const uint a_half = mat_a_half(), odd16 = 16u * mat_a_odd();
-    const uint R8 = R >> 3u, R2 = R >> 1u;
+    const uint R8 = R >> 3u;
     if (sg < G) {
-        U32x4 act_w = U32x4(arg(0));
-        U32x4 up_w4 = U32x4(arg(1));
-        U32 up_w = U32(arg(1));
-        const uint a00 = min(m0 + lane_row, M - 1u);
-        const uint a01 = min(m0 + lane_row + 1u, M - 1u);
-        const uint a10 = min(m0 + 16u + lane_row, M - 1u);
-        const uint a11 = min(m0 + 16u + lane_row + 1u, M - 1u);
+        const uint64_t row_bytes = 2u * uint64_t(R);
+        const uint64_t act_base = arg(0);
+        const uint64_t up_base = arg(1);
+        const uint64_t a00_addr = act_base + uint64_t(min(m0 + lane_row, M - 1u)) * row_bytes;
+        const uint64_t a01_addr = act_base + uint64_t(min(m0 + lane_row + 1u, M - 1u)) * row_bytes;
+        const uint64_t a10_addr = act_base + uint64_t(min(m0 + 16u + lane_row, M - 1u)) * row_bytes;
+        const uint64_t a11_addr = act_base + uint64_t(min(m0 + 16u + lane_row + 1u, M - 1u)) * row_bytes;
+        const uint64_t b0_addr = up_base + uint64_t(sg * H + c0 + lane_col) * row_bytes;
+        const uint64_t b1_addr = up_base + uint64_t(sg * H + c0 + 16u + lane_col) * row_bytes;
         MatC acc00 = MatC(0.0), acc01 = MatC(0.0);
         MatC acc10 = MatC(0.0), acc11 = MatC(0.0);
         const uint R64 = R & ~63u;
         const uint G8 = R64 >> 3u;
         const uint a_voff = 4u * a_half;
         const uint b_voff = lane_row >> 1u;
-        const uint b0_base = (sg * H + c0 + lane_col) * R8 + b_voff;
-        const uint b1_base = (sg * H + c0 + 16u + lane_col) * R8 + b_voff;
+        U32x4 aw00 = U32x4(a00_addr), aw01 = U32x4(a01_addr);
+        U32x4 aw10 = U32x4(a10_addr), aw11 = U32x4(a11_addr);
+        U32x4 bw00 = U32x4(b0_addr), bw01 = U32x4(b0_addr + row_bytes);
+        U32x4 bw02 = U32x4(b0_addr + 2u * row_bytes), bw03 = U32x4(b0_addr + 3u * row_bytes);
+        U32x4 bw10 = U32x4(b1_addr), bw11 = U32x4(b1_addr + row_bytes);
+        U32x4 bw12 = U32x4(b1_addr + 2u * row_bytes), bw13 = U32x4(b1_addr + 3u * row_bytes);
         for (uint g = 0u; g < G8; g += 8u) {
-            const uint p00 = a00 * R8 + a_voff + g, p01 = a01 * R8 + a_voff + g;
-            const uint p10 = a10 * R8 + a_voff + g, p11 = a11 * R8 + a_voff + g;
-            const uvec4 va00 = act_w.v[p00], va01 = act_w.v[p00 + 1u], va02 = act_w.v[p00 + 2u], va03 = act_w.v[p00 + 3u];
-            const uvec4 va10 = act_w.v[p01], va11 = act_w.v[p01 + 1u], va12 = act_w.v[p01 + 2u], va13 = act_w.v[p01 + 3u];
+            const uint av = a_voff + g;
+            const uint bv = b_voff + g;
+            const uvec4 va00 = aw00.v[av], va01 = aw00.v[av + 1u], va02 = aw00.v[av + 2u], va03 = aw00.v[av + 3u];
+            const uvec4 va10 = aw01.v[av], va11 = aw01.v[av + 1u], va12 = aw01.v[av + 2u], va13 = aw01.v[av + 3u];
             MatA ma0, ma1, ma2, ma3;
             MAT_K64_A(ma0, ma1, ma2, ma3, va00, va01, va02, va03, va10, va11, va12, va13, odd16)
-            const uvec4 vc00 = act_w.v[p10], vc01 = act_w.v[p10 + 1u], vc02 = act_w.v[p10 + 2u], vc03 = act_w.v[p10 + 3u];
-            const uvec4 vc10 = act_w.v[p11], vc11 = act_w.v[p11 + 1u], vc12 = act_w.v[p11 + 2u], vc13 = act_w.v[p11 + 3u];
-            const uvec4 w00 = up_w4.v[b0_base + g], w01 = up_w4.v[b0_base + g + R8];
-            const uvec4 w02 = up_w4.v[b0_base + g + 2u * R8], w03 = up_w4.v[b0_base + g + 3u * R8];
+            const uvec4 vc00 = aw10.v[av], vc01 = aw10.v[av + 1u], vc02 = aw10.v[av + 2u], vc03 = aw10.v[av + 3u];
+            const uvec4 vc10 = aw11.v[av], vc11 = aw11.v[av + 1u], vc12 = aw11.v[av + 2u], vc13 = aw11.v[av + 3u];
+            const uvec4 w00 = bw00.v[bv], w01 = bw01.v[bv], w02 = bw02.v[bv], w03 = bw03.v[bv];
             MatA mc0, mc1, mc2, mc3;
             MAT_K64_A(mc0, mc1, mc2, mc3, vc00, vc01, vc02, vc03, vc10, vc11, vc12, vc13, odd16)
-            const uvec4 w10 = up_w4.v[b1_base + g], w11 = up_w4.v[b1_base + g + R8];
-            const uvec4 w12 = up_w4.v[b1_base + g + 2u * R8], w13 = up_w4.v[b1_base + g + 3u * R8];
+            const uvec4 w10 = bw10.v[bv], w11 = bw11.v[bv], w12 = bw12.v[bv], w13 = bw13.v[bv];
             MatB mb;
             MAT_K64_B(mb, 0, w00, w01, w02, w03) acc00 = coopMatMulAdd(ma0, mb, acc00); acc10 = coopMatMulAdd(mc0, mb, acc10);
             MAT_K64_B(mb, 1, w00, w01, w02, w03) acc00 = coopMatMulAdd(ma1, mb, acc00); acc10 = coopMatMulAdd(mc1, mb, acc10);
@@ -615,19 +619,21 @@ void main() {
             MAT_K64_B(mb, 2, w10, w11, w12, w13) acc01 = coopMatMulAdd(ma2, mb, acc01); acc11 = coopMatMulAdd(mc2, mb, acc11);
             MAT_K64_B(mb, 3, w10, w11, w12, w13) acc01 = coopMatMulAdd(ma3, mb, acc01); acc11 = coopMatMulAdd(mc3, mb, acc11);
         }
+        U32 bp00 = U32(b0_addr), bp01 = U32(b0_addr + row_bytes);
+        U32 bp02 = U32(b0_addr + 2u * row_bytes), bp03 = U32(b0_addr + 3u * row_bytes);
+        U32 bp10 = U32(b1_addr), bp11 = U32(b1_addr + row_bytes);
+        U32 bp12 = U32(b1_addr + 2u * row_bytes), bp13 = U32(b1_addr + 3u * row_bytes);
         for (uint k0 = R64; k0 < R; k0 += 16u) {
             const uint a_vec = (k0 >> 3u) + a_half;
-            const uvec4 av0 = act_w.v[a00 * R8 + a_vec], av1 = act_w.v[a01 * R8 + a_vec];
-            const uvec4 cv0 = act_w.v[a10 * R8 + a_vec], cv1 = act_w.v[a11 * R8 + a_vec];
+            const uvec4 av0 = aw00.v[a_vec], av1 = aw01.v[a_vec];
+            const uvec4 cv0 = aw10.v[a_vec], cv1 = aw11.v[a_vec];
             const uint b_pair = (k0 + lane_row) >> 1u;
-            const uint b_r0 = (sg * H + c0 + lane_col) * R2 + b_pair;
-            const uint b_r1 = (sg * H + c0 + 16u + lane_col) * R2 + b_pair;
             MatA ma, mc;
             MatB mb0, mb1;
             MAT_A_OF_ROWS(ma, av0, av1, odd16)
             MAT_A_OF_ROWS(mc, cv0, cv1, odd16)
-            MAT_B_OF_PAIRS(mb0, up_w.v[b_r0], up_w.v[b_r0 + R2], up_w.v[b_r0 + 2u * R2], up_w.v[b_r0 + 3u * R2])
-            MAT_B_OF_PAIRS(mb1, up_w.v[b_r1], up_w.v[b_r1 + R2], up_w.v[b_r1 + 2u * R2], up_w.v[b_r1 + 3u * R2])
+            MAT_B_OF_PAIRS(mb0, bp00.v[b_pair], bp01.v[b_pair], bp02.v[b_pair], bp03.v[b_pair])
+            MAT_B_OF_PAIRS(mb1, bp10.v[b_pair], bp11.v[b_pair], bp12.v[b_pair], bp13.v[b_pair])
             acc00 = coopMatMulAdd(ma, mb0, acc00);
             acc01 = coopMatMulAdd(ma, mb1, acc01);
             acc10 = coopMatMulAdd(mc, mb0, acc10);
