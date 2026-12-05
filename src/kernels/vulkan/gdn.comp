@@ -190,20 +190,216 @@ void main() {
 // Register-resident prefill scan over tokens: a subgroup owns CS value
 // columns of one head's state (four in the shipped scan, two and one in the
 // comparison kernels), each lane NK rows of them.
-#if defined(KERNEL_gdn_prefill_regscan) || defined(KERNEL_gdn_prefill_regscan_c2) || defined(KERNEL_gdn_prefill_regscan_c1)
+#if defined(KERNEL_gdn_prefill_regscan)
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Token-blocked register-resident GDN prefill scan.
+// Grid: (H, DIM / 16, 1), threadgroup (32, 4, 1) -> 128 threads own 16 V-cols.
+// Each subgroup handles 4 V-columns via 16 K-lanes x 2 V-columns/lane (16 state
+// floats per lane: 8 K-rows x 2 V-cols), reducing the per-token K-reduction
+// from 5-step vec4 subgroupAdd (20 shuffles) to 4-step vec2 XOR shuffles (8
+// shuffles). Cooperative TBLK=16 packed-BF16 staging in shared memory (10368 B,
+// < 16 KiB) shares Q/K across all 4 subgroups and amortizes global loads/stores
+// to 2 barriers per 16 tokens via disjoint sh_v and sh_o buffers.
+#define GDN_REGSCAN_TBLK 16u
+
+shared uvec2 regscan_q[GDN_REGSCAN_TBLK * (DIM / 4u)];
+shared uvec2 regscan_k[GDN_REGSCAN_TBLK * (DIM / 4u)];
+shared float regscan_v[GDN_REGSCAN_TBLK * 16u];
+shared float regscan_o[GDN_REGSCAN_TBLK * 16u];
+shared float regscan_g[GDN_REGSCAN_TBLK];
+shared float regscan_b[GDN_REGSCAN_TBLK];
+
+vec4 gdn_unpack_bf4(uvec2 u) {
+    return uintBitsToFloat(uvec4(u.x << 16u, u.x & 0xffff0000u, u.y << 16u, u.y & 0xffff0000u));
+}
+
+void main() {
+    F32 decay = F32(arg(2)), beta = F32(arg(3));
+    const uint M = arg_u32(7), H = arg_u32(8), vpk = arg_u32(9), mid_count = arg_u32(10);
+    const uint h = threadgroup_position_in_grid.x;
+    const uint dv_wg = threadgroup_position_in_grid.y * 16u;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tid = sg * 32u + lane;
+
+    const uint col_local = sg * 4u + (lane & 1u) * 2u;
+    const uint dv = dv_wg + col_local;
+    const uint k_lane = lane >> 1u;  // 0..15 along K
+    const uint k_base = k_lane * 8u;
+    const uint k_v4_base = k_lane * 2u;
+
+    const uint HK = H / vpk, hk = h / vpk;
+    const uint C = (2u * HK + H) * DIM;
+    const uint qk_stride = 2u * HK * DIM;
+    const uint o_stride = H * DIM;
+
+    const uint64_t cell = 4u * ((uint64_t(h) * DIM + k_base) * DIM + dv);
+    F32 st = F32(arg(4) + cell);
+    vec4 sa0 = vec4(st.v[0u * DIM], st.v[1u * DIM], st.v[2u * DIM], st.v[3u * DIM]);
+    vec4 sa1 = vec4(st.v[4u * DIM], st.v[5u * DIM], st.v[6u * DIM], st.v[7u * DIM]);
+    vec4 sb0 = vec4(st.v[0u * DIM + 1u], st.v[1u * DIM + 1u], st.v[2u * DIM + 1u], st.v[3u * DIM + 1u]);
+    vec4 sb1 = vec4(st.v[4u * DIM + 1u], st.v[5u * DIM + 1u], st.v[6u * DIM + 1u], st.v[7u * DIM + 1u]);
+
+    const uint64_t q_base0 = arg(1) + 2u * (hk * DIM);
+    const uint64_t k_base0 = q_base0 + 2u * (HK * DIM);
+    const uint64_t v_base0 = arg(0) + 2u * ((2u * HK + h) * DIM + dv_wg);
+    const uint64_t o_base0 = arg(5) + 2u * (h * DIM + dv_wg);
+
+    for (uint t0 = 0u; t0 < M; t0 += GDN_REGSCAN_TBLK) {
+        const uint n_tok = min(GDN_REGSCAN_TBLK, M - t0);
+        // 16 rows x 128 bf16 = 256 U32x4 loads -> 2 per thread across 128 threads.
+        [[unroll]] for (uint p = 0u; p < 2u; ++p) {
+            const uint u = p * 128u + tid;
+            const uint tr = u >> 4u;
+            const uint tc = (u & 15u) * 2u;
+            if (tr < n_tok) {
+                const uint64_t row_off = 2u * (uint64_t(t0 + tr) * qk_stride + tc * 4u);
+                const uvec4 qv = U32x4(q_base0 + row_off).v[0];
+                const uvec4 kv = U32x4(k_base0 + row_off).v[0];
+                const uint dst = tr * 32u + tc;
+                regscan_q[dst + 0u] = qv.xy;
+                regscan_q[dst + 1u] = qv.zw;
+                regscan_k[dst + 0u] = kv.xy;
+                regscan_k[dst + 1u] = kv.zw;
+            }
+        }
+        if (tid < 64u) {
+            const uint tr = tid >> 2u;
+            const uint tc = (tid & 3u) * 4u;
+            if (tr < n_tok) {
+                const vec4 vf = gdn_unpack_bf4(U32x2(v_base0 + 2u * (uint64_t(t0 + tr) * C + tc)).v[0]);
+                const uint dst = tr * 16u + tc;
+                regscan_v[dst + 0u] = vf.x;
+                regscan_v[dst + 1u] = vf.y;
+                regscan_v[dst + 2u] = vf.z;
+                regscan_v[dst + 3u] = vf.w;
+            }
+        }
+        if (tid < n_tok) {
+            regscan_g[tid] = decay.v[(t0 + tid) * H + h];
+            regscan_b[tid] = beta.v[(t0 + tid) * H + h];
+        }
+        barrier();
+
+        const bool record_mid = t0 < mid_count;
+        [[dont_unroll]] for (uint tr = 0u; tr < n_tok; ++tr) {
+            const float g = regscan_g[tr];
+            const float b = regscan_b[tr];
+            const uint row_v4 = tr * 32u + k_v4_base;
+            const vec4 k0 = gdn_unpack_bf4(regscan_k[row_v4 + 0u]);
+            const vec4 k1 = gdn_unpack_bf4(regscan_k[row_v4 + 1u]);
+
+            vec4 kva4 = fma(k1, sa1, k0 * sa0);
+            vec4 kvb4 = fma(k1, sb1, k0 * sb0);
+            float kva = (kva4.x + kva4.y) + (kva4.z + kva4.w);
+            float kvb = (kvb4.x + kvb4.y) + (kvb4.z + kvb4.w);
+
+            // Overlap state decay with the 16-lane K reduction.
+            sa0 *= g;
+            sa1 *= g;
+            kva += subgroupShuffleXor(kva, 2u);
+            kvb += subgroupShuffleXor(kvb, 2u);
+            sb0 *= g;
+            sb1 *= g;
+            kva += subgroupShuffleXor(kva, 4u);
+            kvb += subgroupShuffleXor(kvb, 4u);
+            kva += subgroupShuffleXor(kva, 8u);
+            kvb += subgroupShuffleXor(kvb, 8u);
+            kva += subgroupShuffleXor(kva, 16u);
+            kvb += subgroupShuffleXor(kvb, 16u);
+
+            const float va_new = (regscan_v[tr * 16u + col_local + 0u] - kva * g) * b;
+            const float vb_new = (regscan_v[tr * 16u + col_local + 1u] - kvb * g) * b;
+
+            const vec4 q0 = gdn_unpack_bf4(regscan_q[row_v4 + 0u]);
+            const vec4 q1 = gdn_unpack_bf4(regscan_q[row_v4 + 1u]);
+
+            sa0 = fma(k0, vec4(va_new), sa0);
+            sa1 = fma(k1, vec4(va_new), sa1);
+            sb0 = fma(k0, vec4(vb_new), sb0);
+            sb1 = fma(k1, vec4(vb_new), sb1);
+
+            vec4 oa4 = fma(q1, sa1, q0 * sa0);
+            vec4 ob4 = fma(q1, sb1, q0 * sb0);
+            float oa = (oa4.x + oa4.y) + (oa4.z + oa4.w);
+            float ob = (ob4.x + ob4.y) + (ob4.z + ob4.w);
+            oa += subgroupShuffleXor(oa, 2u);
+            ob += subgroupShuffleXor(ob, 2u);
+            oa += subgroupShuffleXor(oa, 4u);
+            ob += subgroupShuffleXor(ob, 4u);
+            oa += subgroupShuffleXor(oa, 8u);
+            ob += subgroupShuffleXor(ob, 8u);
+            oa += subgroupShuffleXor(oa, 16u);
+            ob += subgroupShuffleXor(ob, 16u);
+
+            if (k_lane == 0u) {
+                regscan_o[tr * 16u + col_local + 0u] = oa;
+                regscan_o[tr * 16u + col_local + 1u] = ob;
+            }
+            if (record_mid && (t0 + tr < mid_count)) {
+                F32 md = F32(arg(6) + 4u * (uint64_t(t0 + tr) * H * (DIM * DIM)) + cell);
+                md.v[0u * DIM] = sa0.x;
+                md.v[1u * DIM] = sa0.y;
+                md.v[2u * DIM] = sa0.z;
+                md.v[3u * DIM] = sa0.w;
+                md.v[4u * DIM] = sa1.x;
+                md.v[5u * DIM] = sa1.y;
+                md.v[6u * DIM] = sa1.z;
+                md.v[7u * DIM] = sa1.w;
+                md.v[0u * DIM + 1u] = sb0.x;
+                md.v[1u * DIM + 1u] = sb0.y;
+                md.v[2u * DIM + 1u] = sb0.z;
+                md.v[3u * DIM + 1u] = sb0.w;
+                md.v[4u * DIM + 1u] = sb1.x;
+                md.v[5u * DIM + 1u] = sb1.y;
+                md.v[6u * DIM + 1u] = sb1.z;
+                md.v[7u * DIM + 1u] = sb1.w;
+            }
+        }
+        barrier();
+
+        // Coalesced BF16x4 flush of O; regscan_o is disjoint from regscan_{q,k,v,g,b},
+        // so the top barrier of the next block synchronizes before regscan_o is overwritten.
+        if (tid < 64u) {
+            const uint tr = tid >> 2u;
+            const uint tc = (tid & 3u) * 4u;
+            if (tr < n_tok) {
+                const uint src = tr * 16u + tc;
+                const vec4 ov = vec4(regscan_o[src + 0u], regscan_o[src + 1u],
+                                     regscan_o[src + 2u], regscan_o[src + 3u]);
+                U32x2(o_base0 + 2u * (uint64_t(t0 + tr) * o_stride + tc)).v[0] =
+                    uvec2(uint(bf16_bits(ov.x)) | (uint(bf16_bits(ov.y)) << 16u),
+                          uint(bf16_bits(ov.z)) | (uint(bf16_bits(ov.w)) << 16u));
+            }
+        }
+    }
+
+    st.v[0u * DIM] = sa0.x;
+    st.v[1u * DIM] = sa0.y;
+    st.v[2u * DIM] = sa0.z;
+    st.v[3u * DIM] = sa0.w;
+    st.v[4u * DIM] = sa1.x;
+    st.v[5u * DIM] = sa1.y;
+    st.v[6u * DIM] = sa1.z;
+    st.v[7u * DIM] = sa1.w;
+    st.v[0u * DIM + 1u] = sb0.x;
+    st.v[1u * DIM + 1u] = sb0.y;
+    st.v[2u * DIM + 1u] = sb0.z;
+    st.v[3u * DIM + 1u] = sb0.w;
+    st.v[4u * DIM + 1u] = sb1.x;
+    st.v[5u * DIM + 1u] = sb1.y;
+    st.v[6u * DIM + 1u] = sb1.z;
+    st.v[7u * DIM + 1u] = sb1.w;
+}
+#endif
+
+#if defined(KERNEL_gdn_prefill_regscan_c2) || defined(KERNEL_gdn_prefill_regscan_c1)
 vec4 gdn_load_bf4(uint64_t p) {
     uvec2 u = U32x2(p).v[0];
     return uintBitsToFloat(uvec4(u.x << 16u, u.x & 0xffff0000u, u.y << 16u, u.y & 0xffff0000u));
 }
-#if defined(KERNEL_gdn_prefill_regscan)
-#define CS 4
-#define COLS vec4
-#define COLS_LOAD_BF(p) gdn_load_bf4(p)
-#define COLS_STORE_BF(p, o)                                                                          \
-    U32x2(p).v[0] = uvec2(uint(bf16_bits((o).x)) | (uint(bf16_bits((o).y)) << 16u),                  \
-                          uint(bf16_bits((o).z)) | (uint(bf16_bits((o).w)) << 16u))
-#define COLS_F32 F32x4
-#elif defined(KERNEL_gdn_prefill_regscan_c2)
+#if defined(KERNEL_gdn_prefill_regscan_c2)
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32x2 { vec2 v[]; };
 vec2 gdn_load_bf2(uint64_t p) {
     uint u = U32(p).v[0];
