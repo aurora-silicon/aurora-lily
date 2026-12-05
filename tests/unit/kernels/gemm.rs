@@ -164,23 +164,23 @@ fn gemm_bf16_nt_prefill_nax_variants_match_cpu() {
     let mut rng = StdRng::seed_from_u64(7165);
     for (m, k, n, expect_kernel) in [
         // sk16: N <= 16 (hc_inj, shared_gate, ragged M/N)
-        (16, 64, 1, "gemm_bf16_nt_nax_sk16"),
-        (17, 256, 4, "gemm_bf16_nt_nax_sk16"),
-        (36, 2048, 4, "gemm_bf16_nt_nax_sk16"),
-        (65, 192, 16, "gemm_bf16_nt_nax_sk16"),
+        (16, 64, 1, Some("gemm_bf16_nt_nax_sk16")),
+        (17, 256, 4, Some("gemm_bf16_nt_nax_sk16")),
+        (36, 2048, 4, Some("gemm_bf16_nt_nax_sk16")),
+        (65, 192, 16, Some("gemm_bf16_nt_nax_sk16")),
         // sk32: 17 <= N <= 32 (ssm_a/b, ragged edges)
-        (17, 128, 17, "gemm_bf16_nt_nax_sk32"),
-        (36, 2048, 32, "gemm_bf16_nt_nax_sk32"),
+        (17, 128, 17, Some("gemm_bf16_nt_nax_sk32")),
+        (36, 2048, 32, Some("gemm_bf16_nt_nax_sk32")),
         // sk64: 33 <= N <= 256, K >= 1024, M <= 1024 (hc_down, router, idx_k)
-        (17, 1024, 64, "gemm_bf16_nt_nax_sk64"),
-        (36, 1024, 128, "gemm_bf16_nt_nax_sk64"),
-        (65, 2048, 256, "gemm_bf16_nt_nax_sk64"),
-        // shb4: M >= 128, N >= 512
-        (128, 128, 512, "gemm_bf16_nt_nax_shb4"),
-        (129, 192, 520, "gemm_bf16_nt_nax_shb4"),
-        // shb: M >= 256, N >= 1024
-        (256, 128, 1024, "gemm_bf16_nt_nax_shb"),
-        (257, 128, 1032, "gemm_bf16_nt_nax_shb"),
+        (17, 1024, 64, Some("gemm_bf16_nt_nax_sk64")),
+        (36, 1024, 128, Some("gemm_bf16_nt_nax_sk64")),
+        (65, 2048, 256, Some("gemm_bf16_nt_nax_sk64")),
+        // Wide shapes default to zero-barrier L2-swizzled gemm_bf16_nt_nax
+        // (`shb`/`shb4` are opt-in via LILY_GEMM_SHB=1).
+        (128, 128, 512, None),
+        (129, 192, 520, None),
+        (512, 128, 512, None),
+        (520, 128, 520, None),
     ] {
         let a = random_vec(&mut rng, m * k);
         let b = random_vec(&mut rng, n * k);
@@ -198,7 +198,7 @@ fn gemm_bf16_nt_prefill_nax_variants_match_cpu() {
             k,
         )
         .map(|(name, _, _, _)| name);
-        assert_eq!(picked, Some(expect_kernel), "route for M={m} K={k} N={n}");
+        assert_eq!(picked, expect_kernel, "route for M={m} K={k} N={n}");
 
         let pass = ctx.begin().expect("pass");
         gemm_bf16_nt_prefill(&ctx, &pass, &ta, &tb, &tc).expect("gemm_bf16_nt_prefill");

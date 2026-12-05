@@ -132,8 +132,25 @@ void main() {
 #else
     uint K = arg_u32(3), N = arg_u32(4), M = arg_u32(5);
 #endif
-    uint row0 = threadgroup_position_in_grid.y * 64 + 32 * gl_SubgroupID;
-    uint col0 = threadgroup_position_in_grid.x * 64;
+    uint tile_x = threadgroup_position_in_grid.x;
+    uint tile_y = threadgroup_position_in_grid.y;
+    // 8-wide N-strip L2 tile swizzle: keep 8 consecutive 64-col B tiles
+    // (~2 MB at K = 2048) L2-resident while walking M instead of sweeping
+    // all N columns on every row strip.
+    uint num_x = gl_NumWorkGroups.x;
+    uint num_y = gl_NumWorkGroups.y;
+    if (num_x >= 8u && num_y >= 8u) {
+        const uint SW = 8u;
+        uint linear = tile_y * num_x + tile_x;
+        uint strip_size = SW * num_y;
+        uint strip = linear / strip_size;
+        uint rem = linear - strip * strip_size;
+        uint strip_w = min(SW, num_x - strip * SW);
+        tile_y = rem / strip_w;
+        tile_x = strip * SW + (rem - tile_y * strip_w);
+    }
+    uint row0 = tile_y * 64 + 32 * gl_SubgroupID;
+    uint col0 = tile_x * 64;
     uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
     uint odd16 = 16 * mat_a_odd();
 

@@ -652,11 +652,7 @@ pub fn moe_down(
         && !old_moe()
         && down.ty == GgmlType::Q8_0
     {
-        if m == 1 {
-            ("qg_g16_moe_down2_q8_0_m1", true, 4)
-        } else {
-            ("qg_g16_moe_down2_q8_0", true, 4)
-        }
+        ("qg_g16_moe_down2_q8_0", false, 4)
     } else if ff == 512 && m <= 4 && !old_moe() {
         let n = match down.ty {
             GgmlType::Q2K => "qg_moe_down2_q2_k",
@@ -713,12 +709,7 @@ pub fn moe_down(
         None => (out, scores),
     };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
-    let tg_threads =
-        if matches!(name, "qg_g16_moe_down2_q8_0_m1" | "qg_g16_moe_down2_q8_0") {
-            128
-        } else {
-            256
-        };
+    let tg_threads = if name == "qg_g16_moe_down2_q8_0" { 128 } else { 256 };
     pass.dispatch_at(
         &pipeline,
         &[

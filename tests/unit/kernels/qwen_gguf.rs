@@ -1819,7 +1819,6 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_g16_moe_down_grouped_iq2_xs",
         "qg_g16_moe_down_grouped_iq2_s",
         "qg_g16_moe_down2_q8_0",
-        "qg_g16_moe_down2_q8_0_m1",
         "qg_hc_read_down_q8_0_r1",
         "qg_hc_read_down_q8_0_r1_m2",
         "qg_hc_read_down_q8_0_r1_m3",
@@ -3176,6 +3175,81 @@ fn moe_gate_up_q8_0_matches_cpu_and_is_row_count_invariant() {
             &single[..m * used * ff * 2],
             "moe_gate_up Q8_0 m={m} differs from m=1"
         );
+    }
+}
+
+#[test]
+fn moe_down_q8_0_matches_cpu_and_is_row_count_invariant() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(7165);
+    let (ff, h, experts, used) = (512usize, 128usize, 6usize, 4usize);
+    let raw_d = random_blocks(&mut rng, GgmlType::Q8_0, experts * h * ff);
+    let wd =
+        QWeight::from_bytes(&ctx, &raw_d, GgmlType::Q8_0, ff, experts * h).unwrap();
+    let cd = decode(GgmlType::Q8_0, &raw_d);
+    let (act_all, tact_all) = bf16_input(&ctx, &mut rng, 4 * used * ff);
+    let sel: Vec<u32> = (0..4 * used).map(|i| (i % experts) as u32).collect();
+    let scores: Vec<f32> = (0..4 * used).map(|_| rng.gen_range(0.05..0.4)).collect();
+    let (sh_out_all, tsh_out_all) = bf16_input(&ctx, &mut rng, 4 * h);
+    let sh_gate_all: Vec<f32> = (0..4).map(|_| rng.gen_range(-1.5..1.5)).collect();
+    let tsel_all =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[4 * used], DType::U32)
+            .unwrap();
+    let tsc_all = Tensor::from_f32(&ctx, &scores, &[4 * used]).unwrap();
+    let tsh_gate_all = Tensor::from_f32(&ctx, &sh_gate_all, &[4]).unwrap();
+
+    for with_shared in [false, true] {
+        let mut single = Vec::new();
+        for row in 0..4usize {
+            let ta = tact_all.view(row * used * ff, &[used * ff]).unwrap();
+            let ts = tsel_all.view(row * used, &[used]).unwrap();
+            let tsc = tsc_all.view(row * used, &[used]).unwrap();
+            let tsh_o = tsh_out_all.view(row * h, &[h]).unwrap();
+            let tsh_g = tsh_gate_all.view(row, &[1]).unwrap();
+            let shared = with_shared.then_some(SharedAdd { out: &tsh_o, gate: &tsh_g });
+            let out = Tensor::zeros(&ctx, &[h], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                moe_down(&ctx, p, &wd, ff, h, &ta, &ts, &tsc, shared, &out, 1, used)
+                    .unwrap()
+            });
+            let mut expect = vec![0f32; h];
+            let sh_w = 1.0 / (1.0 + (-sh_gate_all[row]).exp());
+            for (c, exp) in expect.iter_mut().enumerate() {
+                let mut acc = 0.0f32;
+                for s in 0..used {
+                    let e = sel[row * used + s] as usize;
+                    let r = e * h + c;
+                    let a_slice =
+                        &act_all[(row * used + s) * ff..(row * used + s + 1) * ff];
+                    let v = round_bf16(dot(&cd[r * ff..(r + 1) * ff], a_slice));
+                    acc += scores[row * used + s] * v;
+                }
+                if with_shared {
+                    acc += sh_w * sh_out_all[row * h + c];
+                }
+                *exp = round_bf16(acc);
+            }
+            assert_close(&out.to_f32().unwrap(), &expect, 2e-2, 2e-2);
+            single.extend_from_slice(out.raw_bytes());
+        }
+        for m in 2..=4usize {
+            let ta = tact_all.view(0, &[m * used * ff]).unwrap();
+            let ts = tsel_all.view(0, &[m * used]).unwrap();
+            let tsc = tsc_all.view(0, &[m * used]).unwrap();
+            let tsh_o = tsh_out_all.view(0, &[m * h]).unwrap();
+            let tsh_g = tsh_gate_all.view(0, &[m]).unwrap();
+            let shared = with_shared.then_some(SharedAdd { out: &tsh_o, gate: &tsh_g });
+            let out = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                moe_down(&ctx, p, &wd, ff, h, &ta, &ts, &tsc, shared, &out, m, used)
+                    .unwrap()
+            });
+            assert_eq!(
+                out.raw_bytes(),
+                &single[..m * h * 2],
+                "moe_down Q8_0 with_shared={with_shared} m={m} differs from m=1"
+            );
+        }
     }
 }
 

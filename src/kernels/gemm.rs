@@ -32,10 +32,15 @@ fn nax_version(ctx: &MetalContext) -> Result<MslVersion> {
     })
 }
 
+/// Shared-B prefill GEMM variants (`gemm_bf16_nt_nax_shb` / `shb4`) are
+/// opt-in (`LILY_GEMM_SHB=1`). On M5 Max (2026-12-05), zero-barrier
+/// `gemm_bf16_nt_nax` with 8-wide N-strip L2 tile swizzling beats the
+/// shared-B kernels across Qwen4-35B-A3B `UD-Q8_K_XL` prefill shapes
+/// (`338.4 -> 287.65 ms/chunk`, `-15.0%` in `--kernel-profile`).
 #[cfg(target_os = "linux")]
 fn use_shb_gemm() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("LILY_GEMM_SHB").is_none_or(|v| v != "0"))
+    *ENABLED.get_or_init(|| std::env::var_os("LILY_GEMM_SHB").is_some_and(|v| v == "1"))
 }
 
 #[cfg(target_os = "linux")]
