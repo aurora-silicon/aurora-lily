@@ -1720,8 +1720,12 @@ pub(crate) fn auto_gguf_memory_limit(
         .then_some(available_memory)
         .flatten()
         .map(|a| a.saturating_sub(GPU_HEADROOM));
+    // `host_cap` and `avail_cap` already keep OS/compositor/page-cache RAM
+    // free; `working_set` only needs driver-internal headroom (matching
+    // `cap_limit_to_working_set`), avoiding an extra 1 GB penalty on 16 GB
+    // Macs whose Vulkan heap is already capped at 50% of RAM.
     let gpu_cap = (!simulated_memory && working_set > 0)
-        .then(|| working_set.saturating_sub(GPU_HEADROOM));
+        .then(|| working_set.saturating_sub(GPU_WORKING_SET_HEADROOM));
     let aurora_cap = (!simulated_memory)
         .then_some(aurora_gpu_budget)
         .flatten()

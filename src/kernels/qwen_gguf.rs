@@ -745,7 +745,7 @@ impl MoeGroupScratch {
         down_cols: usize,
         hidden: usize,
     ) -> Result<Self> {
-        let max_tiles = (pairs.div_ceil(64) + experts).max(pairs.min(64));
+        let max_tiles = (pairs.div_ceil(32) + experts).max(pairs.min(64));
         Ok(Self {
             pairs: Tensor::zeros(ctx, &[pairs], DType::U32)?,
             tiles: Tensor::zeros(ctx, &[3 * max_tiles], DType::U32)?,
@@ -1225,7 +1225,7 @@ pub fn moe_grouped_sgemm(
         out.dtype() == DType::BF16 && out.numel() >= m * hidden,
         "grouped MoE output"
     );
-    const TILE_ROWS: usize = 64;
+    const TILE_ROWS: usize = 32;
     dispatch_moe_group(
         ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, TILE_ROWS, 1024, false,
     )?;
@@ -1235,6 +1235,10 @@ pub fn moe_grouped_sgemm(
         anyhow::anyhow!("no sgemm grouped gate/up over {:?}", gate.ty)
     })?;
     let gate_up = ctx.pipeline(gu_name, SOURCE, MslVersion::V3_1)?;
+    // Two single-pass dispatches (pass_mode=0 writes gate BF16 into `sc.act`,
+    // pass_mode=1 computes up and fuses `silu(gate) * up` in place) keep only
+    // one `vec4 acc[4]` live per thread so non-matrix-unit GPUs sustain
+    // 2 workgroups/core (<= 207 GPRs, 0 spills) across all tile sizes.
     pass.dispatch_at(
         &gate_up,
         &[
@@ -1253,6 +1257,33 @@ pub fn moe_grouped_sgemm(
             &u32_bytes(used),
             &u32_bytes(gate.cols),
             &u32_bytes(down.cols),
+            &u32_bytes(0),
+        ],
+        Grid::Threadgroups {
+            groups: (ff.div_ceil(128), max_tiles, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    pass.dispatch_at(
+        &gate_up,
+        &[
+            x.binding(),
+            up.t.binding(),
+            sc.act.binding(),
+            sc.pairs.binding(),
+            sc.tiles.binding(),
+            sc.tile_count.binding(),
+            gate.t.binding(),
+        ],
+        &[
+            &u32_bytes(ff),
+            &u32_bytes(up.cols),
+            &u32_bytes(up.row_bytes),
+            &u32_bytes(used),
+            &u32_bytes(up.cols),
+            &u32_bytes(down.cols),
+            &u32_bytes(1),
         ],
         Grid::Threadgroups {
             groups: (ff.div_ceil(128), max_tiles, 1),
@@ -1768,6 +1799,8 @@ pub fn hc_read_gguf(
         _ => unreachable!(),
     };
     let pipeline = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;
+    let down_groups =
+        if down.ty == GgmlType::Q8_0 { (r + ni).div_ceil(2) } else { r + ni };
     pass.dispatch_at(
         &pipeline,
         &[
@@ -1789,7 +1822,7 @@ pub fn hc_read_gguf(
             &u32_bytes(down.row_bytes),
             &u32_bytes(inj.row_bytes),
         ],
-        Grid::Threadgroups { groups: (r + ni, 1, 1), threadgroup: (32 * g, 1, 1) },
+        Grid::Threadgroups { groups: (down_groups, 1, 1), threadgroup: (32 * g, 1, 1) },
     )?;
     pass.level_barrier(&[out_down, out_inj, inv_rms])?;
     let pipeline = ctx.pipeline(up_name, SOURCE, MslVersion::V3_1)?;

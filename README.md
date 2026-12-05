@@ -67,9 +67,10 @@ leaves the GPU, and fits the longest context that budget allows.
   Borealis) with Gemma 4 UD-IQ2_M (about 42 tokens/s decode and about
   300 tokens/s prefill on a 4 452-token prompt, loaded in 4.9 s,
   [#38](https://github.com/aurora-silicon/aurora-lily/issues/38)) and on a
-  16 GB M1 MacBook Air (J313) with Qwen4-35B-A3B `UD-IQ1_M` (13.6 tok/s plain
-  decode, 15.4–17.1 tok/s live server with `--mtp-drafts 2`, 31.7–34.7 tok/s
-  prefill, loaded in 4.4 s; [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md)) and
+  16 GB M1 MacBook Air (J313) with Qwen4-35B-A3B `UD-IQ1_M` (66–94 tok/s
+  prefill, 14.1 tok/s plain / 17.4 tok/s drafted decode on stock 50% Vulkan
+  heap with zero flags; 15.4–17.1 tok/s live server with `--mtp-drafts 2`;
+  [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md)) and
   Mistral-Multimodal-Embed-1B ([docs/mistral-embed.md](docs/mistral-embed.md)).
   Other models and flags on these GPUs are untested.
 
@@ -250,7 +251,7 @@ M1 MacBook Air (J313, 8-core fanless GPU, Linux `7.3.0-daily6+`, Mesa Borealis,
 | Model | Machine | Weights | Prefill | Decode, plain | Decode, drafted | Notes |
 |---|---|---|---:|---:|---:|---|
 | Gemma 4 26B-A4B | M1 Max (64 GB) | UD-IQ2_M | ~300 tok/s | ~42 tok/s | — | 4 452-token prompt, loaded in 4.9 s |
-| Qwen4-35B-A3B | M1 Air (16 GB) | UD-IQ1_M | 31.7–34.7 tok/s | 13.6 tok/s | 15.4–17.1 (served) / 19.0 (bench) | 128p–512p bench; `--mtp-drafts 2` (60–73% live / 95.5% bench acc), 10.7 GB resident, loaded in 4.4 s |
+| Qwen4-35B-A3B | M1 Air (16 GB) | UD-IQ1_M | 66.5–94.0 tok/s | 14.1 tok/s | 15.4–17.1 (served) / 17.4 (stock 50% bench) | 128p–512p stock zero-flag GGUF streaming (`7.3.0-daily7+`, 5 223/4 469 experts resident); `--mtp-drafts 2` |
 
 #### Multimodal embeddings (`Mistral-Multimodal-Embed-1B`)
 

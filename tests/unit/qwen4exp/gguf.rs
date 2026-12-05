@@ -849,7 +849,7 @@ fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
 
     // 16 GB M1 Air headless (16.19 GB RAM, 14.5 GB available, 13.6 GB working set,
     // raised gpu_mem_limit_pct=84 -> 13.6 GB aurora cap) + UD-IQ1_M (10.81 GB):
-    // auto-derives ~12.1 GB (11.27 GiB), matching J313.
+    // auto-derives 75% of RAM (~12.14 GB / 11.31 GiB).
     let m1_16 = auto_gguf_memory_limit(
         10_810_000_000,
         Some(16_190_000_000),
@@ -858,7 +858,20 @@ fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
         Some(13_600_000_000),
         false,
     );
-    assert_eq!(m1_16, Some(12_100_000_000));
+    assert_eq!(m1_16, Some(16_190_000_000 - 16_190_000_000 / 4));
+
+    // 16 GB M1 Air on stock 50% Vulkan heap (8.11 GB working set, 13.5 GB
+    // MemAvailable): keeps 512 MiB driver headroom below working_set (~7.05 GiB)
+    // instead of double-counting host headroom against an already-halved heap.
+    let m1_stock50 = auto_gguf_memory_limit(
+        10_810_000_000,
+        Some(16_217_194_496),
+        Some(13_500_000_000),
+        8_108_597_248,
+        None,
+        false,
+    );
+    assert_eq!(m1_stock50, Some(8_108_597_248 - (512 << 20)));
 
     // 16 GB M4 Air with active desktop + raised gpu_mem_limit_pct (10.5 GB MemAvailable):
     // lowers target to 9.0 GB (avail - 1.5 GB headroom) so GGUF SSD expert streaming engages.
@@ -920,7 +933,7 @@ fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
         Some(0)
     );
 
-    // 32 GB Mac + UD-IQ4_NL (21.57 GB): auto-derives ~25.3 GB.
+    // 32 GB Mac + UD-IQ4_NL (21.57 GB): auto-derives 75% of RAM (24 GiB).
     let m_32 = auto_gguf_memory_limit(
         21_570_000_000,
         Some(32 * GIB),
@@ -929,7 +942,7 @@ fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
         Some(26_800_000_000),
         false,
     );
-    assert_eq!(m_32, Some(25_300_000_000));
+    assert_eq!(m_32, Some(24 * GIB));
 
     // 64 GB Mac + UD-Q6_K_XL (30.45 GB): fits comfortably unconstrained.
     let m_64 = auto_gguf_memory_limit(

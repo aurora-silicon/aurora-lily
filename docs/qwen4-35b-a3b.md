@@ -9,11 +9,11 @@ It runs on both M5-family GPUs (using direct-BF16 shared-B and split-K
 cooperative-matrix prompt GEMMs, fused BF16 prefill hyper-connection up+mix,
 parallel O(n) MoE grouping, fast grouped-MoE dequant, 128B-coalesced decode
 GEMVs, fused BF16/`Q8_0` hyper-connection reads, and register-resident 256-TG
-GDN decode) and non-matrix-unit GPUs (M4/M1–M3 and RADV, using
-fused-dequant FP16-FMA dense and grouped-MoE prefill GEMMs, 8-lanes/row decode
-GEMVs, shared-LUT IQ MoE decode, and fused `Q8_0`/`K`-quant hyper-connection
-reads, all with zero `BFloat16TypeKHR` or `CooperativeMatrixKHR` SPIR-V
-capabilities).
+GDN decode) and non-matrix-unit GPUs (M4/M1–M3 and RADV, using direct-FP16 half-block
+fused-dequant dense prefill GEMMs, single-pass 32×128 grouped-MoE prefill
+GEMMs, 8-lanes/row decode GEMVs, shared-LUT IQ MoE decode, and 2-row `Q8_0` /
+parallel-epilogue `K`-quant hyper-connection reads, all with zero
+`BFloat16TypeKHR` or `CooperativeMatrixKHR` SPIR-V capabilities).
 
 ## Architecture
 
@@ -151,16 +151,39 @@ llama.cpp `qwen4exp` conventions handled by `src/qwen4exp/gguf.rs`:
 
 ## Performance (M1 Air, 16 GB)
 
-Measured 2026-12-04 on a 16 GB M1 MacBook Air (J313, 8-core fanless GPU, AC
-power, Linux `7.3.0-daily6+`, Mesa Borealis) with `UD-IQ1_M` (`10.7 GB`
-resident, `4.4 s` load, 0 swapins):
+Measured 2026-12-05 on a 16 GB M1 MacBook Air (J313, Apple G13G 8-core fanless
+GPU, AC power, Linux `7.3.0-daily7+`, Mesa Borealis) with `UD-IQ1_M` at stock
+50% Vulkan heap (zero flags, zero sysfs tweaks; automatic GGUF SSD expert
+streaming across 3 quant buckets, `5,223 / 10,240` experts resident plain /
+`4,469 / 10,240` with MTP, up from `4,059` / `3,305` on `a0f418a` via the
+512 MiB Vulkan working-set headroom rule):
 
-| Workload | Prefill | Decode | Notes |
+| Workload (`40L`, `UD-IQ1_M`, stock zero flags) | Baseline (`a0f418a`) | Optimized | Speedup |
 |---|---:|---:|---|
-| `lily-bench` 128p / 64d, `--drafts 0` | 31.7 tok/s | 13.6 tok/s | 40 952-token fitted context |
-| `lily-bench` 512p / 64d, `--drafts 0` | 34.7 tok/s | 13.4 tok/s | |
-| `lily-bench` 128p / 64d, `--drafts 2` | 31.6 tok/s | 19.0 tok/s | 95.5% draft acceptance (synthetic) |
-| Live `lily` HTTP server, `--mtp-drafts 2` | — | 15.4–17.1 tok/s | 60–73% draft acceptance across factual Q&A, Rust coding, reasoning (`think low`), and math prompts |
+| `lily-bench` 512p / 64d, `--drafts 0` | 78.9 tok/s prefill / 13.2 tok/s decode | **94.0 tok/s** / **14.1 tok/s** | **+19.1%** prefill, **+6.8%** decode (bit-exact digest `28ec96408ee1cc44`; misses `17.5% → 9.9%`) |
+| `lily-bench` 512p / 64d, `--drafts 2` | 78.2 tok/s prefill / 15.8 tok/s decode | **91.4 tok/s** / **17.4 tok/s** | **+16.9%** prefill, **+10.5%** decode (bit-exact digest `28ec96408ee1cc44`; 88.4% draft acc) |
+| `lily-bench` 128p / 64d, `--drafts 0` | 58.9 tok/s prefill / 14.0 tok/s decode | **66.5 tok/s** prefill | **+12.9%** prefill |
+| `lily-bench` 128p / 64d, `--drafts 2` | 58.2 tok/s prefill / 11.3 tok/s decode | **64.8 tok/s** (warm) / **14.9 tok/s** | **+11.3%** prefill, **+31.9%** decode |
+
+On a 16-layer resident interleaved A/B (3 rounds, `LILY_QWEN_LAYERS=16`,
+`--drafts 0`), prefill rises from `153.5` to **`170.4 tok/s`** at 128p
+(**+11.0%**) and from `197.5` to **`227.9 tok/s`** at 512p (**+15.4%**), and
+decode rises from `38.6–39.1` to **`39.1–39.5 tok/s`** (**+1.2%**). On
+`--kernel-profile` (16L, 512p/16d), prefill GPU kernel time drops from
+`2,593.3` to `2,250.4 ms` (**-13.2%**: `qg_sgemm_moe_gate_up_iq2_xxs`
+`447.2 → 256.1 ms` **1.75×**, `qg_sgemm_moe_down_iq2_xxs` `248.5 → 154.8 ms`
+**1.61×**, `qg_sgemm_q5_k` `-9.5%`, `qg_sgemm_q4_k` `-4.7%`, `qg_sgemm_q8_0`
+`-3.4%`), and decode GPU kernel time drops from `57.34` to `54.06 ms`
+(**-5.7%**: `qg_hc_read_down_q8_0` `7.77 → 6.10 ms` **-21.4%**,
+`qg_hc_read_up_mix_q4_k` `3.72 → 3.17 ms` **-14.8%**). `lily-probe --follow` on
+the full 40-layer model matches **17/17** greedy tokens against `a0f418a`
+(`mean KL = 1.91e-3`).
+
+Previously measured 2026-12-04 on `a78adf2` (resident `10.7 GB` with raised
+`gpu_mem_limit_pct=84`, `4.4 s` load, 0 swapins): `31.7–34.7 tok/s` prefill
+(2.7× slower than current stock 512p), `13.4–13.6 tok/s` plain decode,
+`19.0 tok/s` synthetic `--drafts 2`, and `15.4–17.1 tok/s` live HTTP server
+decode (`--mtp-drafts 2`, 60–73% draft acceptance).
 
 ## Performance (M4 Air, 16 GB)
 
@@ -202,12 +225,19 @@ On a 32-layer `--kernel-profile` pass (128p / 4d, `--drafts 0`), GPU kernel
 time drops from `1,849.9 ms` to `536.1 ms` (**3.45×**) in prefill (routed MoE
 `1,241.9 → 244.7 ms`, **5.08×**; dense projections `572.3 → 254.7 ms`,
 **2.25×**) and from `32.28 ms` to `23.71 ms` (**1.36×**, `965 → 640`
-dispatches/pass with all 65 hyper-connection reads fused) in decode. For
-speculative verify passes (`m = 2..4`), exact-F32 grouped MoE verify kernels
+dispatches/pass with all 65 hyper-connection reads fused) in decode. For speculative verify passes (`m = 2..4`), exact-F32 grouped MoE verify kernels
 (`moe_verify_grouped`) cut 32-layer routed MoE GPU time by 7.2% at `m=3` and
 14.0% at `m=4` on synthetic tokens (and further on real text with shared
-experts) while staying bit-exact with `m=1` gathers. Full 40-layer headless M4
-Air numbers are pending.
+experts) while staying bit-exact with `m=1` gathers. On 2026-12-05, the
+single-pass 32×128 grouped-MoE, direct-FP16 dense dequant, and 2-row/parallel
+HC read improvements further lifted M4 Air GPU-only throughput in interleaved
+A/B against `a0f418a`: 16L resident prefill `508.9 → 531.2 tok/s` (**+4.4%**,
+`qg_sgemm_moe_gate_up_iq2_xxs` `-16.1%`, `qg_sgemm_q5_k` `-7.3%`,
+`qg_sgemm_q4_k` `-4.5%`), 16L decode GPU sum `13.58 → 13.48 ms`
+(`qg_hc_read_up_mix_q4_k` `-15.4%`), and 40L stock 512p `199.6 → 214.5 tok/s`
+prefill (**+7.5%**) / `25.0 → 25.3` plain (`29.4 → 31.2` `--drafts 2`,
+**+6.2%**) decode with bit-exact digest `8cc496bad5e6bca6`. Full 40-layer
+headless M4 Air numbers are pending.
 
 ## Performance (M5 Max, 128 GB)
 

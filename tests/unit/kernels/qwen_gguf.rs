@@ -1990,9 +1990,8 @@ fn moe_grouped_sgemm_matches_gathers_across_tile_regimes() {
         let wu = QWeight::from_bytes(&ctx, &raw_u, gu_ty, k, experts * ff).unwrap();
         let wd =
             QWeight::from_bytes(&ctx, &raw_d, down_ty, down_cols, experts * h).unwrap();
-        // Exercise all five tile regimes: <=4 (qsm_expert_4), 5..=8
-        // (qsm_expert_8), 9..=16 (qsm_expert_16), 17..=32 (qsm_expert_32),
-        // and 33..=64 (qsm_tile_64).
+        // Exercise all three tile regimes (`<=4` `qsm_expert_4`, `5..=8`
+        // `qsm_expert_8`, `9..=32` `qsm_tile_32`) plus multi-tile `>32`.
         for m in [6usize, 14, 24, 48, 100] {
             let pairs = m * used;
             let (_, tx) = bf16_input(&ctx, &mut rng, m * k);
@@ -2075,7 +2074,7 @@ fn moe_grouped_sgemm_matches_gathers_across_tile_regimes() {
 fn hc_read_q8_0_matches_cpu_and_is_row_count_invariant() {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(7133);
-    let (h, g, r, ni) = (128usize, 4usize, 256usize, 4usize);
+    let (h, g, r, ni) = (128usize, 4usize, 256usize, 5usize);
     let wide = g * h;
     let eps = 1e-6f32;
     let w_bias = 1.0f32;
@@ -2936,7 +2935,7 @@ fn g16_gemv_and_moe_decode_are_row_count_invariant() {
 fn hc_read_bf16_matches_cpu_and_is_row_count_invariant() {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(7162);
-    let (h, g, r, ni) = (128usize, 4usize, 256usize, 4usize);
+    let (h, g, r, ni) = (128usize, 4usize, 256usize, 5usize);
     let wide = g * h;
     let eps = 1e-6f32;
     let w_bias = 1.0f32;
