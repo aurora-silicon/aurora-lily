@@ -1147,8 +1147,12 @@ pub fn moe_grouped_sgemm_supports(gate: GgmlType, down: GgmlType) -> bool {
 /// GPUs (`vulkan/qwen_gguf_sgemm_moe.comp`): register-expert FP16-FMA kernels
 /// for tiles of up to 32 pairs and 64x128 shared-memory tiles up to 64 pairs.
 /// Same output semantics as [`moe_grouped`].
+/// Non-matrix-unit grouped MoE routed projections (`group` + `gate_up` +
+/// `down` into `sc.down`), without the final shared-expert combine. Pair with
+/// [`moe_combine`] so an overlapping ANE shared-expert FFN can finish before
+/// combining.
 #[allow(clippy::too_many_arguments)]
-pub fn moe_grouped_sgemm(
+pub fn moe_grouped_sgemm_routed(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     gate: &QWeight,
@@ -1158,9 +1162,6 @@ pub fn moe_grouped_sgemm(
     hidden: usize,
     x: &Tensor,
     sel: &Tensor,
-    scores: &Tensor,
-    shared: SharedAdd<'_>,
-    out: &Tensor,
     sc: &MoeGroupScratch,
     slot_of: Option<&Tensor>,
     m: usize,
@@ -1201,15 +1202,6 @@ pub fn moe_grouped_sgemm(
     );
     ensure!(sel.dtype() == DType::U32 && sel.numel() >= pairs, "grouped MoE selection");
     ensure!(
-        scores.dtype() == DType::F32 && scores.numel() >= pairs,
-        "grouped MoE scores"
-    );
-    ensure!(
-        shared.out.dtype() == DType::BF16 && shared.out.numel() >= m * hidden,
-        "grouped MoE shared output"
-    );
-    ensure!(shared.gate.numel() >= m, "grouped MoE shared gate");
-    ensure!(
         down.cols == sc.down_cols && sc.act.numel() >= pairs * down.cols,
         "grouped MoE activations: down.cols {} != scratch down_cols {}",
         down.cols,
@@ -1220,10 +1212,6 @@ pub fn moe_grouped_sgemm(
         "grouped MoE down scratch of {} < {} pairs x {hidden}",
         sc.down.numel(),
         pairs
-    );
-    ensure!(
-        out.dtype() == DType::BF16 && out.numel() >= m * hidden,
-        "grouped MoE output"
     );
     const TILE_ROWS: usize = 32;
     dispatch_moe_group(
@@ -1318,8 +1306,43 @@ pub fn moe_grouped_sgemm(
             groups: (hidden.div_ceil(128), max_tiles, 1),
             threadgroup: (256, 1, 1),
         },
-    )?;
-    pass.memory_barrier()?;
+    )
+}
+
+/// Combines grouped MoE routed outputs in `sc.down` (`[m * used, hidden]`)
+/// with `shared` into `out` (`[m, hidden]`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_combine(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sc: &MoeGroupScratch,
+    scores: &Tensor,
+    shared: SharedAdd<'_>,
+    out: &Tensor,
+    m: usize,
+    used: usize,
+    hidden: usize,
+) -> Result<()> {
+    let pairs = m * used;
+    ensure!(
+        scores.dtype() == DType::F32 && scores.numel() >= pairs,
+        "grouped MoE scores"
+    );
+    ensure!(
+        shared.out.dtype() == DType::BF16 && shared.out.numel() >= m * hidden,
+        "grouped MoE shared output"
+    );
+    ensure!(shared.gate.numel() >= m, "grouped MoE shared gate");
+    ensure!(
+        sc.down.numel() >= pairs * hidden,
+        "grouped MoE down scratch of {} < {} pairs x {hidden}",
+        sc.down.numel(),
+        pairs
+    );
+    ensure!(
+        out.dtype() == DType::BF16 && out.numel() >= m * hidden,
+        "grouped MoE output"
+    );
     let gate_bf16 = match shared.gate.dtype() {
         DType::BF16 => 1,
         DType::F32 => 0,
@@ -1338,6 +1361,33 @@ pub fn moe_grouped_sgemm(
         &[&u32_bytes(hidden), &u32_bytes(used), &u32_bytes(gate_bf16)],
         Grid::Threads { grid: (hidden, m, 1), threadgroup: (256, 1, 1) },
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_sgemm(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &QWeight,
+    up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    scores: &Tensor,
+    shared: SharedAdd<'_>,
+    out: &Tensor,
+    sc: &MoeGroupScratch,
+    slot_of: Option<&Tensor>,
+    m: usize,
+    used: usize,
+    experts: usize,
+) -> Result<()> {
+    moe_grouped_sgemm_routed(
+        ctx, pass, gate, up, down, ff, hidden, x, sel, sc, slot_of, m, used, experts,
+    )?;
+    pass.memory_barrier()?;
+    moe_combine(ctx, pass, sc, scores, shared, out, m, used, hidden)
 }
 
 fn verify_grouped_gate_up_name(ty: GgmlType) -> Option<&'static str> {

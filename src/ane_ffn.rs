@@ -37,9 +37,10 @@ use crate::ane::{
     sync_file_is_signaled, sync_file_wait_and_check,
 };
 use crate::ane_hwx::{
-    AneTarget, WeightMatrix, compile_gelu_mlp, compile_linear_fp16, compile_linear_int4,
-    compile_linear_int8, compile_swiglu_ffn, quantize_weights_per_channel_int4,
-    quantize_weights_per_channel_int8, surface_row_stride,
+    AneTarget, WeightMatrix, compile_gelu_mlp, compile_linear_fp16,
+    compile_linear_int4, compile_linear_int8, compile_swiglu_ffn,
+    quantize_weights_per_channel_int4, quantize_weights_per_channel_int8,
+    surface_row_stride,
 };
 use crate::gguf::Gguf;
 use crate::kernels::ane as ane_k;
@@ -357,6 +358,25 @@ impl AneLinear {
         matches!(self.backend, AneLinearBackend::DmaBufSync { .. })
     }
 
+    pub fn in_channels(&self) -> usize {
+        self.in_channels
+    }
+
+    pub fn out_channels(&self) -> usize {
+        self.out_channels
+    }
+
+    /// Bytes of Borealis GPU memory imported for this program's input and
+    /// output `dma-buf` surfaces (`0` in `MmapInPlace` mode).
+    pub fn surface_bytes(&self) -> usize {
+        match &self.backend {
+            AneLinearBackend::DmaBufSync { in_gpu, out_gpu, .. } => {
+                in_gpu.length().saturating_add(out_gpu.length())
+            }
+            AneLinearBackend::MmapInPlace { .. } => 0,
+        }
+    }
+
     /// Runs a chained `first -> GELU_ERF -> second` MLP directly between two
     /// ANE linear programs. In `DmaBufSync` mode this executes
     /// `pack -> ANE first -> GPU ane_gelu_erf_f16 -> ANE second -> unpack`
@@ -424,12 +444,14 @@ impl AneLinear {
                 *first_in_foreign = true;
                 pending1.wait_submitted()?;
                 let in_fd = first_sem_in.export_sync_file()?;
-                let first_out_fd = first
-                    .prog
-                    .exec_sync(in_fd.as_ref(), true)?
-                    .ok_or_else(|| anyhow!("H16_EXEC_SYNC (mlp first) returned no out_fence"))?;
                 let first_out_fd =
-                    ring.track_and_split_ane_fence(first_out_fd, first.quarantined.clone())?;
+                    first.prog.exec_sync(in_fd.as_ref(), true)?.ok_or_else(|| {
+                        anyhow!("H16_EXEC_SYNC (mlp first) returned no out_fence")
+                    })?;
+                let first_out_fd = ring.track_and_split_ane_fence(
+                    first_out_fd,
+                    first.quarantined.clone(),
+                )?;
                 first_sem_out.import_sync_file(Some(first_out_fd))?;
                 ring.push(pending1)?;
 
@@ -457,12 +479,14 @@ impl AneLinear {
                 *second_in_foreign = true;
                 pending2.wait_submitted()?;
                 let second_in_fd = second_sem_in.export_sync_file()?;
-                let second_out_fd = second
-                    .prog
-                    .exec_sync(second_in_fd.as_ref(), true)?
-                    .ok_or_else(|| anyhow!("H16_EXEC_SYNC (mlp second) returned no out_fence"))?;
                 let second_out_fd =
-                    ring.track_and_split_ane_fence(second_out_fd, second.quarantined.clone())?;
+                    second.prog.exec_sync(second_in_fd.as_ref(), true)?.ok_or_else(
+                        || anyhow!("H16_EXEC_SYNC (mlp second) returned no out_fence"),
+                    )?;
+                let second_out_fd = ring.track_and_split_ane_fence(
+                    second_out_fd,
+                    second.quarantined.clone(),
+                )?;
                 second_sem_out.import_sync_file(Some(second_out_fd))?;
                 ring.push(pending2)?;
 
@@ -485,7 +509,10 @@ impl AneLinear {
             }
             (
                 AneLinearBackend::MmapInPlace { in_map: first_in, out_map: first_out },
-                AneLinearBackend::MmapInPlace { in_map: second_in, out_map: second_out },
+                AneLinearBackend::MmapInPlace {
+                    in_map: second_in,
+                    out_map: second_out,
+                },
             ) => {
                 pass.commit_wait()?;
                 let in_f32 = read_tensor_f32_prefix(input, m * first.in_channels)?;
@@ -645,6 +672,259 @@ impl AneLinear {
         }
     }
 
+    /// Executes this linear or fused-subgraph program on row-major BF16 `input`
+    /// (`[m, in_channels]`) and unpacks channel slices `(dst, ch_offset, out_c)`
+    /// into row-major BF16 scratch tensors. Runs `while_ane_runs` on Borealis
+    /// concurrently while ANE executes in `DmaBufSync` mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_bf16<'a>(
+        &mut self,
+        ctx: &'a MetalContext,
+        pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        input: &Tensor,
+        m: usize,
+        outputs: &[(&Tensor, usize, usize)],
+        while_ane_runs: impl FnOnce(&ComputePass<'a>) -> Result<()>,
+    ) -> Result<ComputePass<'a>> {
+        ensure!(m > 0, "ANE BF16 run with m == 0");
+        ensure!(input.dtype() == DType::BF16, "ANE BF16 input must be BF16");
+        for &(dst, ch_off, out_c) in outputs {
+            ensure!(dst.dtype() == DType::BF16, "ANE BF16 output must be BF16");
+            ensure!(
+                ch_off + out_c <= self.out_channels,
+                "ANE BF16 unpack slice {ch_off}..{} exceeds out_channels {}",
+                ch_off + out_c,
+                self.out_channels
+            );
+        }
+        self.ensure_healthy()?;
+        match &mut self.backend {
+            AneLinearBackend::DmaBufSync {
+                in_gpu,
+                out_gpu,
+                sem_gpu_to_ane,
+                sem_ane_to_gpu,
+                in_foreign,
+            } => {
+                if *in_foreign {
+                    pass.external_buffer_acquire(in_gpu)?;
+                }
+                ane_k::pack_bf16_to_f16(
+                    ctx,
+                    &pass,
+                    input,
+                    in_gpu,
+                    m,
+                    self.in_channels,
+                    self.in_stride,
+                )?;
+                pass.external_buffer_release(in_gpu)?;
+                pass.signal_external_semaphore(sem_gpu_to_ane)?;
+                let pending = pass.commit()?;
+                *in_foreign = true;
+                pending.wait_submitted()?;
+                let in_fd = sem_gpu_to_ane.export_sync_file()?;
+                let out_fd = self
+                    .prog
+                    .exec_sync(in_fd.as_ref(), true)?
+                    .ok_or_else(|| anyhow!("H16_EXEC_SYNC returned no out_fence"))?;
+                let out_fd =
+                    ring.track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
+                sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
+                ring.push(pending)?;
+
+                let next = begin_pass(ctx)?;
+                while_ane_runs(&next)?;
+                next.wait_external_semaphore(sem_ane_to_gpu)?;
+                next.external_buffer_acquire(out_gpu)?;
+                for &(dst, ch_off, out_c) in outputs {
+                    ane_k::unpack_f16_to_bf16(
+                        ctx,
+                        &next,
+                        out_gpu,
+                        self.out_stride,
+                        ch_off,
+                        dst,
+                        m,
+                        out_c,
+                    )?;
+                }
+                next.external_buffer_release(out_gpu)?;
+                next.memory_barrier()?;
+                Ok(next)
+            }
+            AneLinearBackend::MmapInPlace { in_map, out_map } => {
+                while_ane_runs(&pass)?;
+                pass.commit_wait()?;
+                let in_u16: &[u16] = bytemuck::cast_slice(input.contents());
+                let n_in = m * self.in_channels;
+                ensure!(in_u16.len() >= n_in, "ANE BF16 input too small");
+                let in_f32: Vec<f32> = in_u16[..n_in]
+                    .iter()
+                    .map(|&bits| half::bf16::from_bits(bits).to_f32())
+                    .collect();
+                // SAFETY: GPU pass finished and ANE is idle on `self.prog`.
+                pack_f32_to_fp16_surface(
+                    &in_f32,
+                    m,
+                    self.in_channels,
+                    self.in_stride,
+                    unsafe { in_map.as_mut_slice()? },
+                )?;
+                self.prog.exec_in_place()?;
+                for &(dst, ch_off, out_c) in outputs {
+                    let mut dst_f32 = vec![0.0f32; m * out_c];
+                    // SAFETY: `exec_in_place` completed before reading output surface.
+                    unpack_fp16_surface_slice_to_f32(
+                        unsafe { out_map.as_slice() },
+                        self.out_stride,
+                        ch_off,
+                        m,
+                        out_c,
+                        &mut dst_f32,
+                    )?;
+                    let out_bf16: Vec<u16> = dst_f32
+                        .iter()
+                        .map(|&v| half::bf16::from_f32(v).to_bits())
+                        .collect();
+                    dst.view(0, &[m * out_c])?
+                        .write_bytes(bytemuck::cast_slice(&out_bf16))?;
+                }
+                begin_pass(ctx)
+            }
+        }
+    }
+
+    /// Two-phase BF16 ANE launch (phase 1): packs `input` and submits this
+    /// program to ANE, immediately returning a fresh GPU `ComputePass` on which
+    /// independent GPU work (such as MoE routing + routed experts) can run
+    /// concurrently before calling [`Self::finish_bf16`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn kick_bf16<'a>(
+        &mut self,
+        ctx: &'a MetalContext,
+        pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        input: &Tensor,
+        m: usize,
+    ) -> Result<ComputePass<'a>> {
+        ensure!(m > 0, "ANE BF16 kick with m == 0");
+        ensure!(input.dtype() == DType::BF16, "ANE BF16 input must be BF16");
+        self.ensure_healthy()?;
+        match &mut self.backend {
+            AneLinearBackend::DmaBufSync {
+                in_gpu,
+                sem_gpu_to_ane,
+                sem_ane_to_gpu,
+                in_foreign,
+                ..
+            } => {
+                if *in_foreign {
+                    pass.external_buffer_acquire(in_gpu)?;
+                }
+                ane_k::pack_bf16_to_f16(
+                    ctx,
+                    &pass,
+                    input,
+                    in_gpu,
+                    m,
+                    self.in_channels,
+                    self.in_stride,
+                )?;
+                pass.external_buffer_release(in_gpu)?;
+                pass.signal_external_semaphore(sem_gpu_to_ane)?;
+                let pending = pass.commit()?;
+                *in_foreign = true;
+                pending.wait_submitted()?;
+                let in_fd = sem_gpu_to_ane.export_sync_file()?;
+                let out_fd = self
+                    .prog
+                    .exec_sync(in_fd.as_ref(), true)?
+                    .ok_or_else(|| anyhow!("H16_EXEC_SYNC returned no out_fence"))?;
+                let out_fd =
+                    ring.track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
+                sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
+                ring.push(pending)?;
+                begin_pass(ctx)
+            }
+            AneLinearBackend::MmapInPlace { in_map, .. } => {
+                pass.commit_wait()?;
+                let in_u16: &[u16] = bytemuck::cast_slice(input.contents());
+                let n_in = m * self.in_channels;
+                ensure!(in_u16.len() >= n_in, "ANE BF16 input too small");
+                let in_f32: Vec<f32> = in_u16[..n_in]
+                    .iter()
+                    .map(|&bits| half::bf16::from_bits(bits).to_f32())
+                    .collect();
+                // SAFETY: GPU pass finished and ANE is idle on `self.prog`.
+                pack_f32_to_fp16_surface(
+                    &in_f32,
+                    m,
+                    self.in_channels,
+                    self.in_stride,
+                    unsafe { in_map.as_mut_slice()? },
+                )?;
+                self.prog.exec_in_place()?;
+                begin_pass(ctx)
+            }
+        }
+    }
+
+    /// Two-phase BF16 ANE launch (phase 2): waits for the ANE completion fence
+    /// from [`Self::kick_bf16`] and unpacks the output surface into BF16 `dst`.
+    pub fn finish_bf16(
+        &mut self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        dst: &Tensor,
+        m: usize,
+    ) -> Result<()> {
+        ensure!(
+            m > 0 && dst.dtype() == DType::BF16,
+            "ANE BF16 finish expects BF16 dst"
+        );
+        self.ensure_healthy()?;
+        match &mut self.backend {
+            AneLinearBackend::DmaBufSync { out_gpu, sem_ane_to_gpu, .. } => {
+                pass.wait_external_semaphore(sem_ane_to_gpu)?;
+                pass.external_buffer_acquire(out_gpu)?;
+                ane_k::unpack_f16_to_bf16(
+                    ctx,
+                    pass,
+                    out_gpu,
+                    self.out_stride,
+                    0,
+                    dst,
+                    m,
+                    self.out_channels,
+                )?;
+                pass.external_buffer_release(out_gpu)?;
+                pass.memory_barrier()
+            }
+            AneLinearBackend::MmapInPlace { out_map, .. } => {
+                let mut dst_f32 = vec![0.0f32; m * self.out_channels];
+                // SAFETY: `exec_in_place` already completed in `kick_bf16`.
+                unpack_fp16_surface_slice_to_f32(
+                    unsafe { out_map.as_slice() },
+                    self.out_stride,
+                    0,
+                    m,
+                    self.out_channels,
+                    &mut dst_f32,
+                )?;
+                let out_bf16: Vec<u16> = dst_f32
+                    .iter()
+                    .map(|&v| half::bf16::from_f32(v).to_bits())
+                    .collect();
+                dst.view(0, &[m * self.out_channels])?
+                    .write_bytes(bytemuck::cast_slice(&out_bf16))
+            }
+        }
+    }
+
     /// Runs `[total_m, in_channels] -> [total_m, out_channels]` directly over
     /// row-major BF16 GPU tensors in chunks of at most `chunk_m`, chaining
     /// Borealis <-> ANE in-kernel via `dma-buf` + `SYNC_FD`.
@@ -709,12 +989,12 @@ impl AneLinear {
                     *in_foreign = true;
                     pending.wait_submitted()?;
                     let in_fd = sem_gpu_to_ane.export_sync_file()?;
-                    let out_fd = self
-                        .prog
-                        .exec_sync(in_fd.as_ref(), true)?
-                        .ok_or_else(|| anyhow!("H16_EXEC_SYNC returned no out_fence"))?;
                     let out_fd =
-                        ring.track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
+                        self.prog.exec_sync(in_fd.as_ref(), true)?.ok_or_else(
+                            || anyhow!("H16_EXEC_SYNC returned no out_fence"),
+                        )?;
+                    let out_fd = ring
+                        .track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
                     sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
                     ring.push(pending)?;
 
@@ -946,9 +1226,8 @@ pub fn compile_weights_with_bias(
     w_f32: &[f32],
     bias_f32: Option<&[f32]>,
 ) -> Result<Vec<u8>> {
-    let bias_f16: Option<Vec<u16>> = bias_f32.map(|b| {
-        b.iter().map(|&v| f16::from_f32(v).to_bits()).collect()
-    });
+    let bias_f16: Option<Vec<u16>> =
+        bias_f32.map(|b| b.iter().map(|&v| f16::from_f32(v).to_bits()).collect());
     let compiled = match quant {
         AneQuant::Int4 => {
             let (codes, scales) = quantize_weights_per_channel_int4(w_f32, n, k)?;
@@ -999,7 +1278,9 @@ pub fn compile_swiglu_ffn_weights(
         .checked_mul(hidden)
         .ok_or_else(|| anyhow!("SwiGLU FFN weight size overflow ({ff} x {hidden})"))?;
     ensure!(
-        gate_f32.len() == expected && up_f32.len() == expected && down_f32.len() == expected,
+        gate_f32.len() == expected
+            && up_f32.len() == expected
+            && down_f32.len() == expected,
         "SwiGLU FFN weight len mismatch (gate={}, up={}, down={}, expected={expected})",
         gate_f32.len(),
         up_f32.len(),
@@ -1074,12 +1355,12 @@ pub fn compile_gelu_mlp_weights(
         m > 0 && in_c > 0 && mid_c > 0 && out_c > 0,
         "GELU MLP dimensions must be non-zero (m={m}, in_c={in_c}, mid_c={mid_c}, out_c={out_c})"
     );
-    let up_expected = mid_c
-        .checked_mul(in_c)
-        .ok_or_else(|| anyhow!("GELU MLP up weight size overflow ({mid_c} x {in_c})"))?;
-    let down_expected = out_c
-        .checked_mul(mid_c)
-        .ok_or_else(|| anyhow!("GELU MLP down weight size overflow ({out_c} x {mid_c})"))?;
+    let up_expected = mid_c.checked_mul(in_c).ok_or_else(|| {
+        anyhow!("GELU MLP up weight size overflow ({mid_c} x {in_c})")
+    })?;
+    let down_expected = out_c.checked_mul(mid_c).ok_or_else(|| {
+        anyhow!("GELU MLP down weight size overflow ({out_c} x {mid_c})")
+    })?;
     ensure!(
         up_f32.len() == up_expected,
         "GELU MLP up weight len {} != {up_expected}",
@@ -1456,10 +1737,8 @@ impl AneDenseFfn {
                 }
             };
 
-            ffn_layers.push(std::cell::RefCell::new(AneFfnLayer::Split {
-                gate_up,
-                down,
-            }));
+            ffn_layers
+                .push(std::cell::RefCell::new(AneFfnLayer::Split { gate_up, down }));
         }
 
         if ffn_layers.is_empty() {
@@ -2032,14 +2311,16 @@ impl AneDenseFfn {
                         )?;
                     // Track gate fence immediately (retaining original on dup failure) so
                     // PendingRing::drop drains or quarantines ANE if `up` submission fails.
-                    let gate_out_fd = ring
-                        .track_and_split_ane_fence(gate_out_fd, gate.quarantined.clone())?;
+                    let gate_out_fd = ring.track_and_split_ane_fence(
+                        gate_out_fd,
+                        gate.quarantined.clone(),
+                    )?;
                     let up_out_fd =
-                        up.prog.exec_sync(up_in_fd.as_ref(), true)?.ok_or_else(|| {
-                            anyhow!("H16_EXEC_SYNC (up) returned no out_fence")
-                        })?;
-                    let up_out_fd =
-                        ring.track_and_split_ane_fence(up_out_fd, up.quarantined.clone())?;
+                        up.prog.exec_sync(up_in_fd.as_ref(), true)?.ok_or_else(
+                            || anyhow!("H16_EXEC_SYNC (up) returned no out_fence"),
+                        )?;
+                    let up_out_fd = ring
+                        .track_and_split_ane_fence(up_out_fd, up.quarantined.clone())?;
                     gate_sem_out.import_sync_file(Some(gate_out_fd))?;
                     up_sem_out.import_sync_file(Some(up_out_fd))?;
                     ring.push(pending1)?;
@@ -2128,13 +2409,9 @@ impl AneDenseFfn {
                     bail!("unexpected ANE backend mismatch on fused gate_up");
                 };
                 // SAFETY: GPU pass finished and ANE is idle on `gu`.
-                pack_f32_to_fp16_surface(
-                    &xn_f32,
-                    m,
-                    hidden,
-                    gu.in_stride,
-                    unsafe { gu_in_map.as_mut_slice()? },
-                )?;
+                pack_f32_to_fp16_surface(&xn_f32, m, hidden, gu.in_stride, unsafe {
+                    gu_in_map.as_mut_slice()?
+                })?;
                 gu.prog.exec_in_place()?;
                 // SAFETY: `gu` finished and `down` is idle.
                 let gu_out = unsafe { gu_out_map.as_slice() };
@@ -2165,20 +2442,12 @@ impl AneDenseFfn {
                     bail!("unexpected ANE backend mismatch on split gate/up");
                 };
                 // SAFETY: GPU pass finished and ANE is idle on `gate` and `up`.
-                pack_f32_to_fp16_surface(
-                    &xn_f32,
-                    m,
-                    hidden,
-                    gate.in_stride,
-                    unsafe { gate_in_map.as_mut_slice()? },
-                )?;
-                pack_f32_to_fp16_surface(
-                    &xn_f32,
-                    m,
-                    hidden,
-                    up.in_stride,
-                    unsafe { up_in_map.as_mut_slice()? },
-                )?;
+                pack_f32_to_fp16_surface(&xn_f32, m, hidden, gate.in_stride, unsafe {
+                    gate_in_map.as_mut_slice()?
+                })?;
+                pack_f32_to_fp16_surface(&xn_f32, m, hidden, up.in_stride, unsafe {
+                    up_in_map.as_mut_slice()?
+                })?;
                 gate.prog.exec_in_place()?;
                 up.prog.exec_in_place()?;
                 // SAFETY: `gate` and `up` finished and `down` is idle.
@@ -2295,8 +2564,10 @@ pub fn gelu_erf_fp16_surfaces(
             && dst_stride >= 2 * m,
         "GELU-ERF surface buffer too small"
     );
-    dst_surf[..channels * dst_stride].par_chunks_exact_mut(dst_stride).enumerate().for_each(
-        |(c, dst_row)| {
+    dst_surf[..channels * dst_stride]
+        .par_chunks_exact_mut(dst_stride)
+        .enumerate()
+        .for_each(|(c, dst_row)| {
             let src_row = &src_surf[c * src_stride..c * src_stride + 2 * m];
             for r in 0..m {
                 let x =
@@ -2316,8 +2587,7 @@ pub fn gelu_erf_fp16_surfaces(
                 dst_row[2 * r] = bits[0];
                 dst_row[2 * r + 1] = bits[1];
             }
-        },
-    );
+        });
     Ok(())
 }
 

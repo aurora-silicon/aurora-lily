@@ -53,7 +53,8 @@ leaves the GPU, and fits the longest context that budget allows.
   has a path without matrix units too, verified on another GPU without them
   but not yet measured on an M4 ([docs/agnes3.md](docs/agnes3.md)).
   Qwen4-35B-A3B runs on non-matrix-unit GPUs with tuned FP16-FMA prefill GEMMs,
-  8-lanes/row decode GEMVs, exact-F32 grouped verify MoE, and automatic GGUF
+  8-lanes/row decode GEMVs, exact-F32 grouped verify MoE, automatic H16 ANE
+  `int8` prefill offload via `dma-buf` + `SYNC_FD`, and automatic GGUF
   SSD expert streaming (`[docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md)`),
   serving full 40-layer `UD-IQ1_M` with MTP drafting on a 16 GB M4 Air even
   alongside an active desktop session.

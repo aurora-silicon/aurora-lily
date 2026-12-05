@@ -6,9 +6,11 @@ use crate::cpu_ref;
 fn ane_interop_spirv_built_without_matrix_unit_caps() {
     for name in [
         "ane_pack_f32_to_f16",
+        "ane_pack_bf16_to_f16",
         "ane_swiglu_f16",
         "ane_gelu_erf_f16",
         "ane_unpack_f16_to_f32",
+        "ane_unpack_f16_to_bf16",
     ] {
         let bytes = crate::metal::kernel_spirv(name)
             .unwrap_or_else(|| panic!("missing compiled SPIR-V for {name}"));
@@ -183,5 +185,90 @@ fn ane_interop_kernels_match_cpu_ref() {
         let ref_gelu =
             cpu_ref::ane_unpack_f16_to_f32(&ref_gelu_surf, stride_u16, 0, m, ff);
         cpu_ref::assert_close(&gelu_out.to_f32().unwrap(), &ref_gelu, 3e-3, 3e-3);
+
+        // 4. Pack BF16 -> ANE FP16 surface and unpack back (full + split slices),
+        //    including BF16 values outside FP16 range that must clamp to +-65504.
+        let mut x_bf16_f32: Vec<f32> = (0..m * hidden)
+            .map(|i| {
+                half::bf16::from_f32(((i as f32) * 0.23 - 0.9).sin() * 3.5).to_f32()
+            })
+            .collect();
+        if x_bf16_f32.len() >= 4 {
+            x_bf16_f32[0] = half::bf16::from_f32(131072.0).to_f32();
+            x_bf16_f32[1] = half::bf16::from_f32(-131072.0).to_f32();
+        }
+        let x_bf16 =
+            Tensor::from_f32_as_bf16(&ctx, &x_bf16_f32, &[m * hidden]).unwrap();
+        let surf_bf16 = ctx.new_buffer(hidden * stride_bytes).unwrap();
+        let rt_bf16 = Tensor::zeros(&ctx, &[m * hidden], DType::BF16).unwrap();
+        let slice_bf16_a = Tensor::zeros(&ctx, &[m * split_a], DType::BF16).unwrap();
+        let slice_bf16_b = Tensor::zeros(&ctx, &[m * split_b], DType::BF16).unwrap();
+
+        let pass = ctx.begin().unwrap();
+        pack_bf16_to_f16(&ctx, &pass, &x_bf16, &surf_bf16, m, hidden, stride_bytes)
+            .unwrap();
+        unpack_f16_to_bf16(
+            &ctx,
+            &pass,
+            &surf_bf16,
+            stride_bytes,
+            0,
+            &rt_bf16,
+            m,
+            hidden,
+        )
+        .unwrap();
+        unpack_f16_to_bf16(
+            &ctx,
+            &pass,
+            &surf_bf16,
+            stride_bytes,
+            0,
+            &slice_bf16_a,
+            m,
+            split_a,
+        )
+        .unwrap();
+        unpack_f16_to_bf16(
+            &ctx,
+            &pass,
+            &surf_bf16,
+            stride_bytes,
+            split_a,
+            &slice_bf16_b,
+            m,
+            split_b,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+
+        let clamped: Vec<f32> =
+            x_bf16_f32.iter().map(|&v| v.clamp(-65504.0, 65504.0)).collect();
+        let ref_bf16_packed =
+            cpu_ref::ane_pack_f32_to_f16(&clamped, m, hidden, stride_u16);
+        let ref_bf16_rt: Vec<f32> =
+            cpu_ref::ane_unpack_f16_to_f32(&ref_bf16_packed, stride_u16, 0, m, hidden)
+                .into_iter()
+                .map(|v| half::bf16::from_f32(v).to_f32())
+                .collect();
+        let ref_bf16_a: Vec<f32> =
+            cpu_ref::ane_unpack_f16_to_f32(&ref_bf16_packed, stride_u16, 0, m, split_a)
+                .into_iter()
+                .map(|v| half::bf16::from_f32(v).to_f32())
+                .collect();
+        let ref_bf16_b: Vec<f32> = cpu_ref::ane_unpack_f16_to_f32(
+            &ref_bf16_packed,
+            stride_u16,
+            split_a,
+            m,
+            split_b,
+        )
+        .into_iter()
+        .map(|v| half::bf16::from_f32(v).to_f32())
+        .collect();
+
+        cpu_ref::assert_close(&rt_bf16.to_f32().unwrap(), &ref_bf16_rt, 1e-4, 1e-2);
+        cpu_ref::assert_close(&slice_bf16_a.to_f32().unwrap(), &ref_bf16_a, 1e-4, 1e-2);
+        cpu_ref::assert_close(&slice_bf16_b.to_f32().unwrap(), &ref_bf16_b, 1e-4, 1e-2);
     }
 }

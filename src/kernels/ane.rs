@@ -17,13 +17,11 @@ fn checked_u32(val: usize, name: &str) -> Result<usize> {
 }
 
 fn checked_mul(a: usize, b: usize, ctx: &str) -> Result<usize> {
-    a.checked_mul(b)
-        .ok_or_else(|| anyhow!("ANE interop overflow in {ctx} ({a} * {b})"))
+    a.checked_mul(b).ok_or_else(|| anyhow!("ANE interop overflow in {ctx} ({a} * {b})"))
 }
 
 fn checked_add(a: usize, b: usize, ctx: &str) -> Result<usize> {
-    a.checked_add(b)
-        .ok_or_else(|| anyhow!("ANE interop overflow in {ctx} ({a} + {b})"))
+    a.checked_add(b).ok_or_else(|| anyhow!("ANE interop overflow in {ctx} ({a} + {b})"))
 }
 
 /// Packs row-major F32 `src` (`[m, channels]`) into an imported ANE FP16 surface
@@ -215,6 +213,117 @@ pub fn unpack_f16_to_f32(
     );
     let src_stride_u16 = checked_u32(src_stride_bytes / 2, "src_stride_u16")?;
     let pipeline = ctx.pipeline("ane_unpack_f16_to_f32", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[(src, 0), dst.binding()],
+        &[
+            &u32_bytes(m),
+            &u32_bytes(out_channels),
+            &u32_bytes(src_stride_u16),
+            &u32_bytes(ch_offset),
+        ],
+        Grid::Threadgroups {
+            groups: (m.div_ceil(16), out_channels.div_ceil(16), 1),
+            threadgroup: (16, 16, 1),
+        },
+    )
+}
+
+/// Packs row-major BF16 `src` (`[m, channels]`) into an imported ANE FP16
+/// surface `dst` (`[1, channels, 1, chunk_m]` with `row_stride_bytes`-aligned
+/// channel rows).
+pub fn pack_bf16_to_f16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    src: &Tensor,
+    dst: &GpuBuffer,
+    m: usize,
+    channels: usize,
+    row_stride_bytes: usize,
+) -> Result<()> {
+    ensure!(
+        m > 0 && channels > 0,
+        "ane_pack_bf16_to_f16 empty shape [{m}, {channels}]"
+    );
+    checked_u32(m, "m")?;
+    checked_u32(channels, "channels")?;
+    ensure!(
+        src.dtype() == DType::BF16,
+        "ane_pack_bf16_to_f16 expects BF16 src, got {:?}",
+        src.dtype()
+    );
+    let src_elems = checked_mul(m, channels, "pack bf16 src elems")?;
+    ensure!(
+        src.numel() >= src_elems,
+        "ane_pack_bf16_to_f16 src too small: {} < {src_elems}",
+        src.numel()
+    );
+    let min_row_bytes = checked_mul(2, m, "pack bf16 min row bytes")?;
+    let dst_bytes = checked_mul(channels, row_stride_bytes, "pack bf16 dst bytes")?;
+    ensure!(
+        row_stride_bytes.is_multiple_of(2)
+            && row_stride_bytes >= min_row_bytes
+            && dst.length() >= dst_bytes,
+        "ane_pack_bf16_to_f16 dst surface too small (len {}, need {dst_bytes})",
+        dst.length()
+    );
+    let row_stride_u16 = checked_u32(row_stride_bytes / 2, "row_stride_u16")?;
+    let pipeline = ctx.pipeline("ane_pack_bf16_to_f16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[src.binding(), (dst, 0)],
+        &[&u32_bytes(m), &u32_bytes(channels), &u32_bytes(row_stride_u16)],
+        Grid::Threadgroups {
+            groups: (channels.div_ceil(16), m.div_ceil(16), 1),
+            threadgroup: (16, 16, 1),
+        },
+    )
+}
+
+/// Unpacks channels `ch_offset..ch_offset + out_channels` from an imported ANE
+/// FP16 surface `src` (`[1, total_c, 1, chunk_m]`) into row-major BF16 `dst`
+/// (`[m, out_channels]`).
+#[allow(clippy::too_many_arguments)]
+pub fn unpack_f16_to_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    src: &GpuBuffer,
+    src_stride_bytes: usize,
+    ch_offset: usize,
+    dst: &Tensor,
+    m: usize,
+    out_channels: usize,
+) -> Result<()> {
+    ensure!(
+        m > 0 && out_channels > 0,
+        "ane_unpack_f16_to_bf16 empty shape [{m}, {out_channels}]"
+    );
+    checked_u32(m, "m")?;
+    checked_u32(out_channels, "out_channels")?;
+    checked_u32(ch_offset, "ch_offset")?;
+    ensure!(
+        dst.dtype() == DType::BF16,
+        "ane_unpack_f16_to_bf16 expects BF16 dst, got {:?}",
+        dst.dtype()
+    );
+    let dst_elems = checked_mul(m, out_channels, "unpack bf16 dst elems")?;
+    ensure!(
+        dst.numel() >= dst_elems,
+        "ane_unpack_f16_to_bf16 dst too small: {} < {dst_elems}",
+        dst.numel()
+    );
+    let min_row_bytes = checked_mul(2, m, "unpack bf16 min row bytes")?;
+    let ch_end = checked_add(ch_offset, out_channels, "unpack bf16 channel end")?;
+    let src_bytes = checked_mul(ch_end, src_stride_bytes, "unpack bf16 src bytes")?;
+    ensure!(
+        src_stride_bytes.is_multiple_of(2)
+            && src_stride_bytes >= min_row_bytes
+            && src.length() >= src_bytes,
+        "ane_unpack_f16_to_bf16 src surface too small (len {}, need {src_bytes})",
+        src.length()
+    );
+    let src_stride_u16 = checked_u32(src_stride_bytes / 2, "src_stride_u16")?;
+    let pipeline = ctx.pipeline("ane_unpack_f16_to_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[(src, 0), dst.binding()],

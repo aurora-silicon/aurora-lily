@@ -1363,6 +1363,119 @@ fn gguf_prefill_moe(
     )
 }
 
+/// GGUF prefill MoE when the shared expert SwiGLU FFN is already running in
+/// flight on ANE (launched via `Qwen4AnePrefill::kick_shared_ffn`): runs GPU
+/// router + `shared_gate` + `resolve_experts` + routed experts concurrently
+/// with ANE, calls `finish_shared` right before combining to wait on the ANE
+/// completion fence and unpack `ms.shared_out`, then combines into `io.out`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefill_moe_ane_shared<'a>(
+    ctx: &'a MetalContext,
+    mut pass: ComputePass<'a>,
+    dims: &MoeDims,
+    moe_w: &MoeWeights,
+    io: &PrefillMoeIo<'_>,
+    ms: &PrefillMoeScratch,
+    finish_shared: impl FnOnce(ComputePass<'a>, &Tensor) -> Result<ComputePass<'a>>,
+) -> Result<ComputePass<'a>> {
+    let m = io.x.shape()[0];
+    let (inter, k) = (dims.moe_intermediate, dims.top_k);
+    let grouped = gguf_project_sets(
+        ctx,
+        &pass,
+        io.x,
+        &[(&moe_w.gate, &ms.router_logits), (&moe_w.shared_gate, &ms.shared_gate)],
+    )?;
+    if !grouped {
+        router_project_rows(
+            ctx,
+            &pass,
+            &moe_w.gate,
+            io.x,
+            &ms.router_logits,
+            io.dequant,
+        )?;
+        project_mat(ctx, &pass, io.x, &moe_w.shared_gate, &ms.shared_gate, io.dequant)?;
+    }
+    pass.level_barrier(&[&ms.router_logits, &ms.shared_gate])?;
+    router_select_rows(ctx, &pass, dims, &ms.router_logits, &ms.indices, &ms.scores)?;
+    pass.level_barrier(&[&ms.indices, &ms.scores])?;
+    if moe_w.slot_of.is_some() {
+        resolve_experts(&pass, moe_w, &ms.indices, m * k)?;
+    }
+    let (gate, up, down) = (
+        expert_part(&moe_w.expert_gate)?,
+        expert_part(&moe_w.expert_up)?,
+        expert_part(&moe_w.expert_down)?,
+    );
+    if let Some(sc) = &ms.gguf
+        && qwen_gguf::use_g16_kernels(ctx)
+        && m >= 8
+        && qwen_gguf::moe_grouped_sgemm_supports(gate.ty, down.ty)
+        && gate.cols.is_multiple_of(32)
+        && down.cols.is_multiple_of(32)
+        && down.cols == sc.down_cols()
+    {
+        qwen_gguf::moe_grouped_sgemm_routed(
+            ctx,
+            &pass,
+            gate,
+            up,
+            down,
+            inter,
+            dims.hidden,
+            io.x,
+            &ms.indices,
+            sc,
+            moe_w.slot_of.as_ref(),
+            m,
+            k,
+            dims.num_experts,
+        )?;
+        pass = finish_shared(pass, &ms.shared_out)?;
+        pass.level_barrier(&[&sc.down, &ms.shared_out])?;
+        qwen_gguf::moe_combine(
+            ctx,
+            &pass,
+            sc,
+            &ms.scores,
+            qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate },
+            io.out,
+            m,
+            k,
+            dims.hidden,
+        )?;
+        return Ok(pass);
+    }
+    let slots = match &moe_w.slot_of {
+        Some(table) => {
+            moe::moe_remap_slots(ctx, &pass, &ms.indices, table, &ms.slots, m * k)?;
+            pass.level_barrier(&[&ms.slots])?;
+            &ms.slots
+        }
+        None => &ms.indices,
+    };
+    qwen_gguf::moe_gate_up(ctx, &pass, gate, up, inter, io.x, slots, &ms.ea, m, k)?;
+    pass = finish_shared(pass, &ms.shared_out)?;
+    pass.level_barrier(&[&ms.ea, &ms.shared_out])?;
+    qwen_gguf::moe_down(
+        ctx,
+        &pass,
+        down,
+        inter,
+        dims.hidden,
+        &ms.ea,
+        slots,
+        &ms.scores,
+        Some(qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate }),
+        io.out,
+        m,
+        k,
+    )?;
+    Ok(pass)
+}
+
 /// `out[r]` = the embedding rows of `ids` (`[m]`), for a table of either
 /// storage.
 pub(crate) fn embed_rows(

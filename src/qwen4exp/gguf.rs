@@ -783,6 +783,157 @@ fn tiled_of_grouped(h: usize, n_k: usize, r: usize) -> usize {
     (h % r) * n_k + h / r
 }
 
+/// Dequantizes a GGUF matrix tensor `name` into row-major `Vec<f32>`
+/// (`[rows, cols]`).
+#[cfg(target_os = "linux")]
+fn dequant_gguf_matrix(g: &Gguf, name: &str) -> Result<(Vec<f32>, usize, usize)> {
+    let t = g.require(name)?;
+    let raw = g.read_bytes(t.offset, t.bytes as usize)?;
+    let rows = t.rows();
+    let cols = t.row_len();
+    let rb = t.row_bytes();
+    let mut out = vec![0.0f32; rows * cols];
+    out.par_chunks_exact_mut(cols)
+        .zip(raw.par_chunks_exact(rb))
+        .try_for_each(|(dst, src)| crate::gguf::dequantize(t.ty, src, dst))?;
+    Ok((out, rows, cols))
+}
+
+/// Dequantizes and head-regroups layer `il`'s GDN projections for ANE prefill:
+/// returns `(fused_qkv_z [conv_c + n_v*dv, h], out [h, n_v*dv])`, matching
+/// `Load::gdn`'s exact tiled value-head layout.
+#[cfg(target_os = "linux")]
+pub(super) fn dequant_gdn_ane(
+    g: &Gguf,
+    cfg: &Qwen4ExpConfig,
+    il: usize,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let b = format!("blk.{il}.");
+    let h = cfg.hidden_size;
+    let (n_k, n_v) = (cfg.linear_num_key_heads, cfg.linear_num_value_heads);
+    let r = n_v / n_k;
+    let dv = cfg.linear_value_head_dim;
+    let qk = 2 * n_k * cfg.linear_key_head_dim;
+    let conv_c = cfg.gdn_conv_channels();
+    let z_rows = n_v * dv;
+    let row_unit_bytes = dv * h * 4;
+
+    let merged_qkvz = format!("{b}attn_qkv_gate.weight");
+    let (qkv_raw, z_raw) = if g.tensor(&merged_qkvz).is_some() {
+        let (all, rows, cols) = dequant_gguf_matrix(g, &merged_qkvz)?;
+        ensure!(
+            rows == conv_c + z_rows && cols == h,
+            "{merged_qkvz} shape [{rows}, {cols}] != [{}, {h}]",
+            conv_c + z_rows
+        );
+        let split = conv_c * h;
+        (all[..split].to_vec(), all[split..].to_vec())
+    } else {
+        let (qkv, qr, qc) = dequant_gguf_matrix(g, &format!("{b}attn_qkv.weight"))?;
+        let (z, zr, zc) = dequant_gguf_matrix(g, &format!("{b}attn_gate.weight"))?;
+        ensure!(
+            qr == conv_c && qc == h && zr == z_rows && zc == h,
+            "layer {il} GDN shape mismatch"
+        );
+        (qkv, z)
+    };
+
+    let mut fused = vec![0.0f32; (conv_c + z_rows) * h];
+    fused[..qk * h].copy_from_slice(&qkv_raw[..qk * h]);
+    regroup(
+        bytemuck::cast_slice(&qkv_raw[qk * h..]),
+        row_unit_bytes,
+        n_k,
+        r,
+        bytemuck::cast_slice_mut(&mut fused[qk * h..conv_c * h]),
+    );
+    regroup(
+        bytemuck::cast_slice(&z_raw),
+        row_unit_bytes,
+        n_k,
+        r,
+        bytemuck::cast_slice_mut(&mut fused[conv_c * h..]),
+    );
+
+    let (out_raw, or, oc) = dequant_gguf_matrix(g, &format!("{b}ssm_out.weight"))?;
+    ensure!(
+        or == h && oc == z_rows,
+        "layer {il} ssm_out shape [{or}, {oc}] != [{h}, {z_rows}]"
+    );
+    let mut out_regrouped = vec![0.0f32; h * z_rows];
+    let col_unit_bytes = dv * 4;
+    out_regrouped
+        .par_chunks_exact_mut(z_rows)
+        .zip(out_raw.par_chunks_exact(z_rows))
+        .for_each(|(dst, src)| {
+            regroup(
+                bytemuck::cast_slice(src),
+                col_unit_bytes,
+                n_k,
+                r,
+                bytemuck::cast_slice_mut(dst),
+            );
+        });
+    Ok((fused, out_regrouped))
+}
+
+/// Dequantizes layer `il`'s full-attention projections for ANE prefill:
+/// returns `(fused_q_k_v [qg + 2*kv, h], o [h, hq])`.
+#[cfg(target_os = "linux")]
+pub(super) fn dequant_attn_ane(
+    g: &Gguf,
+    cfg: &Qwen4ExpConfig,
+    il: usize,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let b = format!("blk.{il}.");
+    let h = cfg.hidden_size;
+    let qg = 2 * cfg.num_attention_heads * cfg.head_dim;
+    let kv = cfg.num_key_value_heads * cfg.head_dim;
+    let hq = cfg.num_attention_heads * cfg.head_dim;
+
+    let (q, qr, qc) = dequant_gguf_matrix(g, &format!("{b}attn_q.weight"))?;
+    let (k, kr, kc) = dequant_gguf_matrix(g, &format!("{b}attn_k.weight"))?;
+    let (v, vr, vc) = dequant_gguf_matrix(g, &format!("{b}attn_v.weight"))?;
+    let (o, or, oc) = dequant_gguf_matrix(g, &format!("{b}attn_output.weight"))?;
+    ensure!(
+        qr == qg
+            && qc == h
+            && kr == kv
+            && kc == h
+            && vr == kv
+            && vc == h
+            && or == h
+            && oc == hq,
+        "layer {il} Attention ANE weight shape mismatch"
+    );
+    let mut fused = Vec::with_capacity((qg + 2 * kv) * h);
+    fused.extend_from_slice(&q);
+    fused.extend_from_slice(&k);
+    fused.extend_from_slice(&v);
+    Ok((fused, o))
+}
+
+/// Dequantizes layer `il`'s shared-expert SwiGLU FFN weights for ANE prefill:
+/// returns `(gate [fs, h], up [fs, h], down [h, fs])`.
+#[cfg(target_os = "linux")]
+pub(super) fn dequant_shared_ffn_ane(
+    g: &Gguf,
+    cfg: &Qwen4ExpConfig,
+    il: usize,
+) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    let b = format!("blk.{il}.");
+    let h = cfg.hidden_size;
+    let fs = cfg.shared_expert_intermediate_size;
+    let (gate, gr, gc) = dequant_gguf_matrix(g, &format!("{b}ffn_gate_shexp.weight"))?;
+    let (up, ur, uc) = dequant_gguf_matrix(g, &format!("{b}ffn_up_shexp.weight"))?;
+    let (down, dr, dc) = dequant_gguf_matrix(g, &format!("{b}ffn_down_shexp.weight"))?;
+    ensure!(
+        gr == fs && gc == h && ur == fs && uc == h && dr == h && dc == fs,
+        "layer {il} shared FFN ANE weight shape mismatch"
+    );
+    Ok((gate, up, down))
+}
+
 /// `count` units of `unit` bytes: grouped unit `h` takes tiled unit
 /// `tiled_of_grouped(h)`.
 fn regroup(src: &[u8], unit: usize, n_k: usize, r: usize, dst: &mut [u8]) {
@@ -1860,7 +2011,7 @@ fn alloc_gguf_cache_dynamic(
     }
     // Check that the minimum 1-layer-per-bucket slab + headroom fits at all.
     let mut best_buckets = min_buckets;
-    let mut best_cache = try_alloc(&best_buckets).map_err(|_| first_err)?;
+    let best_cache = try_alloc(&best_buckets).map_err(|_| first_err)?;
     drop(best_cache);
     // Binary-search the exact runtime GPU ceiling to within 128 MiB (~5 steps).
     const GRANULARITY: u64 = 128 << 20;
@@ -1878,8 +2029,22 @@ fn alloc_gguf_cache_dynamic(
             }
         }
     }
-    best_cache = try_alloc(&best_buckets)?;
-    Ok((best_cache, best_buckets, true))
+    // Re-allocate at the best budget found; if transient GPU pressure causes
+    // the edge budget to fail, back off in `GRANULARITY` steps down to
+    // `min_bytes`.
+    let mut final_budget = slab_bytes(&best_buckets);
+    loop {
+        match try_alloc(&best_buckets) {
+            Ok(cache) => return Ok((cache, best_buckets, true)),
+            Err(e) => {
+                if final_budget <= min_bytes {
+                    return Err(e);
+                }
+                final_budget = final_budget.saturating_sub(GRANULARITY).max(min_bytes);
+                best_buckets = store.split_slots_for_budget(final_budget)?;
+            }
+        }
+    }
 }
 
 /// Plans per-bucket GGUF expert cache slot counts when explicit
@@ -2006,9 +2171,61 @@ pub fn load(
         })
         .unwrap_or(0);
     let scratch_reserve = gguf_scratch_reserve(config, ctx.matrix_units());
-    let resident_bytes =
+    let base_resident_bytes =
         gguf_resident_bytes(&g, config, first_unused, paged, loads_mtp)
             .saturating_add(vision_bytes);
+
+    // Load ANE prefill programs before planning/allocating the GGUF expert
+    // slab so imported ANE dma-buf surfaces are accounted for in both the
+    // memory target and the runtime GPU headroom probe.
+    #[cfg(target_os = "linux")]
+    let ane_prefill = {
+        let max_ane_surface_bytes = if let Some(limit) = memory_limit {
+            let store = GgufExpertStore::open(&g, config)?;
+            let fixed = base_resident_bytes
+                .saturating_add(scratch_reserve)
+                .saturating_add(plan_session);
+            let all_experts = store.total_expert_bytes();
+            if fixed.saturating_add(all_experts) <= limit {
+                // All experts fit resident: cap ANE surfaces to spare headroom
+                // above all resident experts (at most 1 GiB) so ANE never
+                // pushes a resident model into SSD expert streaming.
+                Some(
+                    limit
+                        .saturating_sub(fixed.saturating_add(all_experts))
+                        .min(1 << 30),
+                )
+            } else {
+                // Streaming experts from SSD: cap ANE surfaces to 1/8 of the
+                // slab headroom (at most 512 MiB) so prefill gets ANE
+                // acceleration without evicting too many decode experts.
+                let spare =
+                    limit.saturating_sub(fixed.saturating_add(store.min_slab_bytes()));
+                Some((spare / 8).min(512 << 20))
+            }
+        } else {
+            None
+        };
+        match super::ane_prefill::Qwen4AnePrefill::maybe_load(
+            ctx,
+            &g,
+            config,
+            max_ane_surface_bytes,
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!(
+                    "qwen4 ane: initialization failed ({e:#}); falling back to GPU prefill"
+                );
+                None
+            }
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let ane_surface_bytes = ane_prefill.as_ref().map_or(0u64, |a| a.surface_bytes);
+    #[cfg(not(target_os = "linux"))]
+    let ane_surface_bytes = 0u64;
+    let resident_bytes = base_resident_bytes.saturating_add(ane_surface_bytes);
 
     let planned = if expert_slots.is_some() || memory_limit.is_some() {
         let store = GgufExpertStore::open(&g, config)?;
@@ -2036,7 +2253,7 @@ pub fn load(
         None => None,
     };
     let mapped_bytes = (ctx.current_allocated() as u64).saturating_sub(before_map);
-    let remaining_resident = resident_bytes.saturating_sub(mapped_bytes);
+    let remaining_resident = base_resident_bytes.saturating_sub(mapped_bytes);
 
     let mut effective_limit = memory_limit;
     let expert_cache = match planned {
@@ -2235,6 +2452,8 @@ pub fn load(
         mtp,
         vision,
         expert_cache,
+        #[cfg(target_os = "linux")]
+        ane_prefill,
         buffers,
         planned_memory: super::weights::physical_memory(),
         memory_limit: effective_limit,

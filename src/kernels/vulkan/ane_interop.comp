@@ -4,9 +4,10 @@
 //
 // ANE ABI v3 (H15/H16/H17) surfaces store activations as [1, C, 1, chunk_m]
 // FP16 with 64-byte aligned row strides (`row_stride_u16 = row_stride / 2`),
-// while Borealis scratch tensors are row-major [m, C] F32. None of these
-// kernels use bfloat16 or cooperative matrices so they run on M4 GPUs without
-// matrix units.
+// while Borealis scratch tensors are row-major [m, C] F32 or BF16. None of
+// these kernels use BFloat16TypeKHR or cooperative matrices so they run on
+// M4 GPUs without matrix units.
+#define LILY_BF16_BITS
 #include "common.glsl"
 
 // ---------------------------------------------------------------------------
@@ -137,6 +138,78 @@ void main() {
     uint r2 = br + ly;
     if (r2 < m && c2 < out_c) {
         F32(arg(1) + 4u * (uint64_t(r2) * out_c)).v[c2] = tile[lx][ly];
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Pack row-major BF16 [m, C] -> ANE 64B-row-strided FP16 [1, C, 1, chunk_m].
+// Clamps to [-65504, 65504] so finite BF16 outliers never turn into FP16 Inf.
+// Buffers: 0 src (BF16 [m, C]), 1 dst (FP16 [C, row_stride_u16]).
+// Params: 2 m, 3 C, 4 row_stride_u16.
+// Grid::Threadgroups { groups: (ceil(C/16), ceil(m/16), 1), threadgroup: (16, 16, 1) }.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_ane_pack_bf16_to_f16
+shared float16_t tile[16][17];
+
+void main() {
+    uint m = arg_u32(2);
+    uint C = arg_u32(3);
+    uint row_stride_u16 = arg_u32(4);
+    uint lx = thread_position_in_threadgroup.x;
+    uint ly = thread_position_in_threadgroup.y;
+    uint bx = threadgroup_position_in_grid.x * 16u;
+    uint by = threadgroup_position_in_grid.y * 16u;
+
+    uint r = by + ly;
+    uint c = bx + lx;
+    if (r < m && c < C) {
+        float v = BF16_LOAD(arg(0) + 2u * (uint64_t(r) * C), c);
+        tile[ly][lx] = float16_t(clamp(v, -65504.0, 65504.0));
+    }
+    barrier();
+
+    uint c2 = bx + ly;
+    uint r2 = by + lx;
+    if (c2 < C && r2 < m) {
+        F16(arg(1) + 2u * (uint64_t(c2) * row_stride_u16)).v[r2] = tile[lx][ly];
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Unpack a contiguous channel slice `ch_offset..ch_offset + out_c` from an ANE
+// 64B-row-strided FP16 surface [1, total_c, 1, chunk_m] into row-major BF16
+// [m, out_c].
+// Buffers: 0 src (FP16 surface), 1 dst (BF16 [m, out_c]).
+// Params: 2 m, 3 out_c, 4 src_stride_u16, 5 ch_offset.
+// Grid::Threadgroups { groups: (ceil(m/16), ceil(out_c/16), 1), threadgroup: (16, 16, 1) }.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_ane_unpack_f16_to_bf16
+shared uint16_t tile[16][17];
+
+void main() {
+    uint m = arg_u32(2);
+    uint out_c = arg_u32(3);
+    uint src_stride_u16 = arg_u32(4);
+    uint ch_offset = arg_u32(5);
+    uint lx = thread_position_in_threadgroup.x;
+    uint ly = thread_position_in_threadgroup.y;
+    uint br = threadgroup_position_in_grid.x * 16u;
+    uint bc = threadgroup_position_in_grid.y * 16u;
+
+    uint r = br + lx;
+    uint c = bc + ly;
+    if (c < out_c && r < m) {
+        float v = float(F16(arg(0) + 2u * ((uint64_t(ch_offset) + uint64_t(c)) * uint64_t(src_stride_u16))).v[r]);
+        tile[ly][lx] = bf16_bits(v);
+    }
+    barrier();
+
+    uint c2 = bc + lx;
+    uint r2 = br + ly;
+    if (r2 < m && c2 < out_c) {
+        U16(arg(1) + 2u * (uint64_t(r2) * out_c)).v[c2] = tile[lx][ly];
     }
 }
 #endif

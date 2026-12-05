@@ -9,11 +9,13 @@ It runs on both M5-family GPUs (using direct-BF16 shared-B and split-K
 cooperative-matrix prompt GEMMs, fused BF16 prefill hyper-connection up+mix,
 parallel O(n) MoE grouping, fast grouped-MoE dequant, 128B-coalesced decode
 GEMVs, fused BF16/`Q8_0` hyper-connection reads, and register-resident 256-TG
-GDN decode) and non-matrix-unit GPUs (M4/M1–M3 and RADV, using direct-FP16 half-block
-fused-dequant dense prefill GEMMs, single-pass 32×128 grouped-MoE prefill
-GEMMs, 8-lanes/row decode GEMVs, shared-LUT IQ MoE decode, and 2-row `Q8_0` /
-parallel-epilogue `K`-quant hyper-connection reads, all with zero
-`BFloat16TypeKHR` or `CooperativeMatrixKHR` SPIR-V capabilities).
+GDN decode) and non-matrix-unit GPUs (M4/M1–M3 and RADV, using direct-FP16
+half-block fused-dequant dense prefill GEMMs, single-pass 32×128 grouped-MoE
+prefill GEMMs, 8-lanes/row decode GEMVs, shared-LUT IQ MoE decode, 2-row
+`Q8_0` / parallel-epilogue `K`-quant hyper-connection reads, and automatic
+Linux `accel/ane` ABI v3 `dma-buf` + `SYNC_FD` dense prefill offload on
+H16/H17 ANE devices, all with zero `BFloat16TypeKHR` or
+`CooperativeMatrixKHR` SPIR-V capabilities).
 
 ## Architecture
 
@@ -78,6 +80,20 @@ On 16 GB and 32 GB machines, lily automatically derives a safe GPU memory limit
 from the machine's RAM, live `MemAvailable`, Vulkan working set, and any
 explicit `aurora` DRM limit when `--memory-limit-gb` is omitted, enabling paged
 token embeddings and fitting the context and prefill chunk to what remains.
+On Linux machines without GPU matrix units that expose a healthy ABI v3 ANE
+node (`/dev/accel/accel*`, H16/H17) with `dma-buf` + `SYNC_FD` interop, **ANE
+prefill offload** (`src/qwen4exp/ane_prefill.rs`) engages automatically in
+`int8` precision (`chunk_m = 512`, `min_rows = 32`): GDN `[qkv; z]` + `out_proj`,
+attention `[q; k; v]` + `o_proj` (overlapping GPU `in_proj_a`/`in_proj_b` and
+`indexer.qk_proj`), and fused SwiGLU shared-expert FFNs (overlapping GPU routed
+MoE). When all trunk experts fit resident, ANE loads up to `1 GiB` of imported
+`dma-buf` surfaces (all 40/40 layers); when SSD expert streaming is active, ANE
+caps automatic surfaces to `min(spare / 8, 512 MiB)` (~22/40 layers on 16 GB
+M4 Air) to preserve decode expert cache hit rate. Override with
+`LILY_ANE_PREFILL=0|all:int8|all:int4`, `LILY_ANE_PREFILL_MIXER=0|1`,
+`LILY_ANE_PREFILL_SHARED=0|1`, `LILY_ANE_PREFILL_M=<rows>`,
+`LILY_ANE_PREFILL_MIN_ROWS=<rows>`, `LILY_ANE_PREFILL_LAYERS=<n>`, or
+`LILY_ANE_NO_DMABUF=1`.
 When the full checkpoint's trunk experts do not fit inside that budget (for
 example `UD-IQ1_M` on a 16 GB laptop running a desktop session or at stock
 `gpu_mem_limit_pct=0`, or `UD-IQ4_NL` on 16 GB), **multi-bucket GGUF SSD expert
@@ -219,6 +235,17 @@ GGUF SSD expert streaming (`src/qwen4exp/expert_store.rs`, `expert_cache.rs`,
 `lily-qwen38 selfcheck` on the full 40-layer model at stock `gpu_mem_limit_pct=0`
 passed with zero flags (argmax `271 == 271`, KL `6.09e-3`, finite, 0 stale reads,
 0 timed-out waits).
+
+### ANE prefill A/B (M4 Air, `H16` `/dev/accel/accel0`, `int8`, `dma-buf` + `SYNC_FD`)
+
+Measured 2026-12-04 on the same 16 GB M4 Air (J713, stock `gpu_mem_limit_pct=0`,
+`UD-IQ1_M`, default auto-ANE with zero env overrides vs `LILY_ANE_PREFILL=0`):
+
+| Workload (`512p`, `--drafts 0`) | GPU-only (`LILY_ANE_PREFILL=0`) | Auto-ANE (`int8`, `chunk_m=512`) | Prefill speedup | Parity |
+|---|---:|---:|---:|---|
+| 16-layer resident (`LILY_QWEN_LAYERS=16`, 3-round interleaved) | 509.3–510.3 tok/s (mean 509.8; decode 70.7) | **718.5–723.1 tok/s** (mean **720.2**; decode 70.0; 16/16 layers, 372 MiB surfaces, 1.76 s load) | **+41.3%** | — |
+| 40-layer full SSD-streaming (`LILY_EXPERT_NOCACHE=1`, 2-round interleaved) | 146.7–147.1 tok/s (mean 146.9; decode 17.5; 5 727 experts) | **160.7–160.8 tok/s** (mean **160.8**; decode 16.5; 22/40 mixer + 21/40 shared, 509 MiB surfaces, 2.47 s load) | **+9.5%** | Bit-exact 16-token digest; 0 stale reads / timeouts |
+| 40-layer `lily-probe --follow` (80-token prompt + 16 decode steps) | Reference | Default Auto-ANE (22/40 mixer + 21/40 shared) | — | **17/17 exact match**, step-0 max `|Δlogit|` `0.748`, top-10 KL `7.85e-3` |
 
 ### Resident kernel A/B (`36L`, `--drafts 0`)
 

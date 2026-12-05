@@ -229,6 +229,10 @@ pub struct ModelWeights {
     /// The expert cache when the experts are served from a slab of slots
     /// (`LoadOptions::expert_slots`); the layers' `MoeWeights` view it.
     pub expert_cache: Option<ExpertCache>,
+    /// Optional ANE-accelerated dense prefill projections (GDN/Attention
+    /// mixers and fused shared-expert SwiGLU subgraphs) on Linux `accel/ane`.
+    #[cfg(target_os = "linux")]
+    pub ane_prefill: Option<super::ane_prefill::Qwen4AnePrefill>,
     /// Every GPU buffer the load allocated for the weights above (views
     /// share them), without the expert cache's slab and slot tables and
     /// without the paged n-gram table, which is a file mapping: what the
@@ -1181,6 +1185,8 @@ pub fn load(
         mtp,
         vision,
         expert_cache,
+        #[cfg(target_os = "linux")]
+        ane_prefill: None,
         buffers,
         planned_memory: machine_memory,
         memory_limit: memory_limit.map(|l| match machine_memory {

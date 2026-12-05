@@ -4,6 +4,8 @@
 //! hyper-connections, the per-layer n-gram embedding, and Qwen Sparse
 //! Attention on top.
 
+#[cfg(target_os = "linux")]
+pub mod ane_prefill;
 pub mod cache_replay;
 pub mod config;
 pub mod embed;

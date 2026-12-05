@@ -3119,6 +3119,14 @@ impl Qwen4ExpModel {
         let mut remaining = tokens.len();
         let profile = std::env::var_os("LILY_PROFILE").is_some();
         let chunks: Vec<&[u32]> = tokens.chunks(self.prefill_chunk).collect();
+        #[cfg(target_os = "linux")]
+        let use_ane_any = self
+            .weights
+            .ane_prefill
+            .as_ref()
+            .is_some_and(|a| tokens.len() >= a.min_rows);
+        #[cfg(not(target_os = "linux"))]
+        let use_ane_any = false;
         // Staging ahead: while the GPU runs chunk k from one staging buffer,
         // the host stages chunk k+1's rows into the other (a paged table's
         // cold rows are SSD reads, and a chunk's gather is a tenth of its
@@ -3126,7 +3134,8 @@ impl Qwen4ExpModel {
         // last read by chunk k-1, which completed before chunk k was
         // committed. The rows are the same ones the unpipelined loop
         // gathers: chunk k+1's ids follow the history advanced over chunk k.
-        let ahead = self.ngram_ahead
+        let ahead = !use_ane_any
+            && self.ngram_ahead
             && chunks.len() > 1
             && ple_w.is_some_and(|w| w.table.is_paged())
             && capacity.ple.as_ref().is_some_and(|p| p.stage_alt.is_some());
@@ -3176,65 +3185,102 @@ impl Qwen4ExpModel {
                 vision: chunk_vision.as_ref(),
             };
             let started = std::time::Instant::now();
-            let encoded = self.encode_batch(ctx, state, s, &ps, mode)?;
-            let encoded_at = std::time::Instant::now();
-            let pending = encoded.commit()?;
-            // The next chunk's rows, while this one runs.
-            let next = chunks.get(k + 1).filter(|_| ahead);
-            staged_ahead = false;
-            let mut ahead_span = None;
-            if let (Some(&next), Some(w), Some(cap), Some(pst)) =
-                (next, ple_w, &capacity.ple, &state.ple)
+            #[cfg(target_os = "linux")]
+            let ran_ane = if let Some(ane) = self
+                .weights
+                .ane_prefill
+                .as_ref()
+                .filter(|a| chunk.len() >= a.min_rows && chunk.len() <= a.chunk_m)
             {
-                let from = crate::metal::host_secs();
-                let p = cap.rows_on(next.len(), buffer(k + 1))?;
-                self.stage_ngram(w, &p, next, NgramHasher::advance(pst.hist, chunk))?;
-                ahead_span = Some((from, crate::metal::host_secs()));
-                staged_ahead = true;
-            }
-            let completed = pending.wait_retain()?;
-            // The span from the commit feedback, which arrives a few tens of
-            // microseconds after completion; the request's timings split the
-            // chunk's wall time into host, GPU and waiting with it.
-            let timing = completed.timing().ok();
-            let gpu_secs = timing.map_or(0.0, |t| t.gpu_end_secs - t.gpu_start_secs);
-            // What of the staging ahead outlasted the chunk kept the GPU
-            // idle: exposed, and not waiting. Without GPU timestamps the
-            // whole of it counts as exposed.
-            let (ahead_exposed, ahead_hidden) = match ahead_span {
-                Some((from, to)) => {
-                    let exposed = match timing {
-                        Some(t) => {
-                            (to - t.gpu_end_secs.max(from)).clamp(0.0, to - from)
-                        }
-                        None => to - from,
-                    };
-                    (exposed, to - from - exposed)
+                self.run_prefill_ane(ctx, state, s, &ps, mode, ane)?;
+                let total_secs = started.elapsed().as_secs_f64();
+                crate::stats::record(|c| {
+                    c.prefill.chunks += 1;
+                    c.prefill.ngram_secs += ngram_secs + embed_secs;
+                    c.prefill.gpu_secs += total_secs;
+                });
+                if profile {
+                    eprintln!(
+                        "profile prefill (ANE) m={}: total {:.2} ms, ngram {:.2} ms, ids/embedding {:.2} ms",
+                        chunk.len(),
+                        total_secs * 1e3,
+                        ngram_secs * 1e3,
+                        embed_secs * 1e3
+                    );
                 }
-                None => (0.0, 0.0),
+                true
+            } else {
+                false
             };
-            let submitted_secs = encoded_at.elapsed().as_secs_f64();
-            let encode_secs = (encoded_at - started).as_secs_f64();
-            crate::stats::record(|c| {
-                c.prefill.chunks += 1;
-                c.prefill.ngram_secs += ngram_secs + ahead_exposed + embed_secs;
-                c.gather.hidden_secs += ahead_hidden;
-                c.prefill.encode_secs += encode_secs;
-                c.prefill.gpu_secs += gpu_secs;
-                c.prefill.wait_secs +=
-                    (submitted_secs - gpu_secs - ahead_exposed).max(0.0);
-            });
-            if profile {
-                eprintln!(
-                    "profile prefill m={}: encode {:.2} ms, gpu {:.2} ms, total {:.2} ms, ngram {:.2} ms exposed, {:.2} ms ahead, ids/embedding {:.2} ms",
-                    chunk.len(),
-                    encode_secs * 1e3,
-                    gpu_secs * 1e3,
-                    started.elapsed().as_secs_f64() * 1e3,
-                    (ngram_secs + ahead_exposed) * 1e3,
-                    ahead_hidden * 1e3,
-                    embed_secs * 1e3
-                );
+            #[cfg(not(target_os = "linux"))]
+            let ran_ane = false;
+            if !ran_ane {
+                let encoded = self.encode_batch(ctx, state, s, &ps, mode)?;
+                let encoded_at = std::time::Instant::now();
+                let pending = encoded.commit()?;
+                // The next chunk's rows, while this one runs.
+                let next = chunks.get(k + 1).filter(|_| ahead);
+                staged_ahead = false;
+                let mut ahead_span = None;
+                if let (Some(&next), Some(w), Some(cap), Some(pst)) =
+                    (next, ple_w, &capacity.ple, &state.ple)
+                {
+                    let from = crate::metal::host_secs();
+                    let p = cap.rows_on(next.len(), buffer(k + 1))?;
+                    self.stage_ngram(
+                        w,
+                        &p,
+                        next,
+                        NgramHasher::advance(pst.hist, chunk),
+                    )?;
+                    ahead_span = Some((from, crate::metal::host_secs()));
+                    staged_ahead = true;
+                }
+                let completed = pending.wait_retain()?;
+                // The span from the commit feedback, which arrives a few tens of
+                // microseconds after completion; the request's timings split the
+                // chunk's wall time into host, GPU and waiting with it.
+                let timing = completed.timing().ok();
+                let gpu_secs =
+                    timing.map_or(0.0, |t| t.gpu_end_secs - t.gpu_start_secs);
+                // What of the staging ahead outlasted the chunk kept the GPU
+                // idle: exposed, and not waiting. Without GPU timestamps the
+                // whole of it counts as exposed.
+                let (ahead_exposed, ahead_hidden) = match ahead_span {
+                    Some((from, to)) => {
+                        let exposed = match timing {
+                            Some(t) => {
+                                (to - t.gpu_end_secs.max(from)).clamp(0.0, to - from)
+                            }
+                            None => to - from,
+                        };
+                        (exposed, to - from - exposed)
+                    }
+                    None => (0.0, 0.0),
+                };
+                let submitted_secs = encoded_at.elapsed().as_secs_f64();
+                let encode_secs = (encoded_at - started).as_secs_f64();
+                crate::stats::record(|c| {
+                    c.prefill.chunks += 1;
+                    c.prefill.ngram_secs += ngram_secs + ahead_exposed + embed_secs;
+                    c.gather.hidden_secs += ahead_hidden;
+                    c.prefill.encode_secs += encode_secs;
+                    c.prefill.gpu_secs += gpu_secs;
+                    c.prefill.wait_secs +=
+                        (submitted_secs - gpu_secs - ahead_exposed).max(0.0);
+                });
+                if profile {
+                    eprintln!(
+                        "profile prefill m={}: encode {:.2} ms, gpu {:.2} ms, total {:.2} ms, ngram {:.2} ms exposed, {:.2} ms ahead, ids/embedding {:.2} ms",
+                        chunk.len(),
+                        encode_secs * 1e3,
+                        gpu_secs * 1e3,
+                        started.elapsed().as_secs_f64() * 1e3,
+                        (ngram_secs + ahead_exposed) * 1e3,
+                        ahead_hidden * 1e3,
+                        embed_secs * 1e3
+                    );
+                }
             }
             state.pos += chunk.len();
             fed += chunk.len();
@@ -3516,6 +3562,366 @@ impl Qwen4ExpModel {
         }
         s.sync.signal_done(&pass)?;
         pass.end()
+    }
+
+    /// Prefill chunk execution offloading GDN/Attention dense projections and
+    /// shared-expert SwiGLU FFNs onto Linux `accel/ane`, chaining Borealis <->
+    /// ANE in-kernel via `dma-buf` + `SYNC_FD` fences through `PendingRing`.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_prefill_ane(
+        &self,
+        ctx: &MetalContext,
+        state: &DecodeState,
+        s: &Scratch,
+        ps: &PrefillScratch,
+        mode: BatchMode<'_>,
+        ane: &super::ane_prefill::Qwen4AnePrefill,
+    ) -> Result<()> {
+        let m = ps.m;
+        ensure!(state.pos + m <= state.capacity, "sequence full ({})", state.capacity);
+        let cfg = &self.config;
+        let (h, g) = (cfg.hidden_size, cfg.hc_count);
+        let pos = state.pos;
+        let conv_slot = state.conv_slot;
+        let (draw, vision) = match mode {
+            BatchMode::Prefill { draw, vision } => (draw, vision),
+            BatchMode::Verify { .. } => {
+                anyhow::bail!("run_prefill_ane called with BatchMode::Verify")
+            }
+        };
+        let rope = match vision {
+            Some(v) => v.rope(),
+            None => Rope::Delta(state.rope_delta),
+        };
+        self.set_cache_position(None);
+
+        let mut ring =
+            crate::ane_ffn::PendingRing::new(crate::ane_ffn::DEFAULT_PENDING_RING);
+        let mut pass = self.begin_batched(ctx, m)?;
+        pass.set_label("prefill");
+
+        if self.weights.embed_paged.is_none() {
+            embed_rows(ctx, &pass, &self.weights.embed_tokens, &ps.ids, &ps.x)?;
+        }
+        if let Some(v) = vision {
+            let overrides = row_overrides(v.images, pos, m, h)?;
+            if !overrides.is_empty() {
+                pass.level_barrier(&[&ps.x])?;
+                override_rows(ctx, &pass, &ps.x, &overrides, h)?;
+            }
+        }
+        pass.level_barrier(&[&ps.x])?;
+        hc_broadcast_bf16(ctx, &pass, &ps.x, &ps.hyper, h, g)?;
+        pass.level_barrier(&[&ps.hyper])?;
+
+        for (layer_index, (layer, lstate)) in
+            self.weights.layers.iter().zip(state.layers.iter()).enumerate()
+        {
+            let ple = match (&layer.ple, &ps.ple, &state.ple) {
+                (Some(w), Some(p), Some(pst)) => Some((w.as_ref(), p, pst)),
+                _ => None,
+            };
+            if let Some((w, p, pst)) = ple {
+                self.ple_batched(
+                    ctx, &pass, w, p, pst, conv_slot, &ps.hyper, s, ps, None,
+                )?;
+            }
+
+            self.hc_read_batched(ctx, &pass, &layer.attn_hc, &ps.hyper, s, ps)?;
+            match (&layer.mixer, lstate) {
+                (Mixer::Gdn(w), LayerState::Gdn { state: gdn_st, conv_windows }) => {
+                    if ane.has_mixer_in(layer_index) {
+                        let qkv_w = cfg.gdn_conv_channels();
+                        let z_w =
+                            cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+                        pass = ane.run_mixer_in(
+                            ctx,
+                            pass,
+                            &mut ring,
+                            |c| self.begin_batched(c, m),
+                            layer_index,
+                            &ps.hc.mixed,
+                            m,
+                            &[(&ps.qkv, 0, qkv_w), (&ps.z, qkv_w, z_w)],
+                            |p| {
+                                project_mat(
+                                    ctx,
+                                    p,
+                                    &ps.hc.mixed,
+                                    &w.in_proj_a,
+                                    &ps.a,
+                                    &s.dequant,
+                                )?;
+                                project_mat(
+                                    ctx,
+                                    p,
+                                    &ps.hc.mixed,
+                                    &w.in_proj_b,
+                                    &ps.b,
+                                    &s.dequant,
+                                )
+                            },
+                        )?;
+                    } else {
+                        project_stack_or_slices(
+                            ctx,
+                            &pass,
+                            &ps.hc.mixed,
+                            &w.in_proj,
+                            &ps.stack,
+                            [
+                                (&w.in_proj_qkv, &ps.qkv),
+                                (&w.in_proj_z, &ps.z),
+                                (&w.in_proj_a, &ps.a),
+                                (&w.in_proj_b, &ps.b),
+                            ],
+                            &s.dequant,
+                        )?;
+                        pass.level_barrier(&[&ps.qkv, &ps.z, &ps.a, &ps.b])?;
+                    }
+                    self.gdn_batched_core(
+                        ctx,
+                        &pass,
+                        w,
+                        ps,
+                        gdn_st,
+                        conv_windows,
+                        conv_slot,
+                        None,
+                    )?;
+                    if ane.has_mixer_out(layer_index) {
+                        pass = ane.run_mixer_out(
+                            ctx,
+                            pass,
+                            &mut ring,
+                            |c| self.begin_batched(c, m),
+                            layer_index,
+                            &ps.gdn_gated,
+                            &ps.branch_out,
+                            m,
+                        )?;
+                    } else {
+                        project_mat(
+                            ctx,
+                            &pass,
+                            &ps.gdn_gated,
+                            &w.out_proj,
+                            &ps.branch_out,
+                            &s.dequant,
+                        )?;
+                        pass.level_barrier(&[&ps.branch_out])?;
+                    }
+                }
+                (
+                    Mixer::Attn(w),
+                    LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
+                ) => {
+                    if ane.has_mixer_in(layer_index) {
+                        let qg_w = 2 * cfg.num_attention_heads * cfg.head_dim;
+                        let kv_w = cfg.num_key_value_heads * cfg.head_dim;
+                        pass = ane.run_mixer_in(
+                            ctx,
+                            pass,
+                            &mut ring,
+                            |c| self.begin_batched(c, m),
+                            layer_index,
+                            &ps.hc.mixed,
+                            m,
+                            &[
+                                (&ps.qg, 0, qg_w),
+                                (&ps.k_new, qg_w, kv_w),
+                                (&ps.v_new, qg_w + kv_w, kv_w),
+                            ],
+                            |p| {
+                                project_mat(
+                                    ctx,
+                                    p,
+                                    &ps.hc.mixed,
+                                    &w.indexer.qk_proj,
+                                    &ps.idx_qk,
+                                    &s.dequant,
+                                )
+                            },
+                        )?;
+                    } else {
+                        let grouped = crate::moe_ffn::gguf_project_sets(
+                            ctx,
+                            &pass,
+                            &ps.hc.mixed,
+                            &[
+                                (&w.q_proj, &ps.qg),
+                                (&w.k_proj, &ps.k_new),
+                                (&w.v_proj, &ps.v_new),
+                                (&w.indexer.qk_proj, &ps.idx_qk),
+                            ],
+                        )?;
+                        if !grouped {
+                            project_stack_or_slices(
+                                ctx,
+                                &pass,
+                                &ps.hc.mixed,
+                                &w.qkv_proj,
+                                &ps.stack,
+                                [
+                                    (&w.q_proj, &ps.qg),
+                                    (&w.k_proj, &ps.k_new),
+                                    (&w.v_proj, &ps.v_new),
+                                ],
+                                &s.dequant,
+                            )?;
+                            project_mat(
+                                ctx,
+                                &pass,
+                                &ps.hc.mixed,
+                                &w.indexer.qk_proj,
+                                &ps.idx_qk,
+                                &s.dequant,
+                            )?;
+                        }
+                        pass.level_barrier(&[
+                            &ps.qg, &ps.k_new, &ps.v_new, &ps.idx_qk,
+                        ])?;
+                    }
+                    self.attn_batched_core(
+                        ctx,
+                        &pass,
+                        w,
+                        ps,
+                        k_cache,
+                        v_cache,
+                        idx_keys,
+                        blk_keys,
+                        AttnPos::host(pos),
+                        cfg.rope_parameters.rope_theta,
+                        rope,
+                    )?;
+                    if ane.has_mixer_out(layer_index) {
+                        pass = ane.run_mixer_out(
+                            ctx,
+                            pass,
+                            &mut ring,
+                            |c| self.begin_batched(c, m),
+                            layer_index,
+                            &ps.attn_gated,
+                            &ps.branch_out,
+                            m,
+                        )?;
+                    } else {
+                        project_mat(
+                            ctx,
+                            &pass,
+                            &ps.attn_gated,
+                            &w.o_proj,
+                            &ps.branch_out,
+                            &s.dequant,
+                        )?;
+                        pass.level_barrier(&[&ps.branch_out])?;
+                    }
+                }
+                _ => anyhow::bail!("layer/state kind mismatch"),
+            }
+            hc_inject_bf16(ctx, &pass, &ps.hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
+            pass.level_barrier(&[&ps.hyper])?;
+
+            self.hc_read_batched(ctx, &pass, &layer.mlp_hc, &ps.hyper, s, ps)?;
+            let moe_io = PrefillMoeIo {
+                x: &ps.hc.mixed,
+                out: &ps.branch_out,
+                stack: &ps.stack,
+                mlp_gate: &ps.mlp_gate,
+                mlp_up: &ps.mlp_up,
+                mlp_act: &ps.mlp_act,
+                dequant: &s.dequant,
+            };
+            if ane.has_shared_ffn(layer_index) && layer.ffn.expert_gate.gguf().is_some()
+            {
+                pass = ane.kick_shared_ffn(
+                    ctx,
+                    pass,
+                    &mut ring,
+                    |c| self.begin_batched(c, m),
+                    layer_index,
+                    &ps.hc.mixed,
+                    m,
+                )?;
+                pass = crate::moe_ffn::prefill_moe_ane_shared(
+                    ctx,
+                    pass,
+                    &moe_dims(cfg),
+                    &layer.ffn,
+                    &moe_io,
+                    &ps.moe,
+                    |p, shared_out| {
+                        ane.finish_shared_ffn(
+                            ctx,
+                            p,
+                            &mut ring,
+                            |c| self.begin_batched(c, m),
+                            layer_index,
+                            &ps.hc.mixed,
+                            shared_out,
+                            m,
+                        )
+                    },
+                )?;
+            } else {
+                prefill_moe(ctx, &pass, &moe_dims(cfg), &layer.ffn, &moe_io, &ps.moe)?;
+            }
+            pass.level_barrier(&[&ps.branch_out])?;
+            self.encode_read_check(
+                ctx,
+                &pass,
+                s,
+                layer_index,
+                &ps.hyper,
+                pos,
+                ps.m,
+                false,
+            )?;
+            hc_inject_bf16(ctx, &pass, &ps.hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
+            pass.level_barrier(&[&ps.hyper])?;
+            self.encode_routing_log(
+                ctx,
+                &pass,
+                s,
+                layer_index,
+                &ps.hc.mixed,
+                &ps.hyper,
+                &ps.moe.indices,
+                pos,
+                m,
+                false,
+            )?;
+            self.encode_trunk_log(ctx, &pass, s, ps, layer_index, pos)?;
+        }
+
+        self.encode_hidden_log(ctx, &pass, s, ps, pos)?;
+        if let Some(draw) = draw {
+            gather_row_bf16(ctx, &pass, &ps.hyper, &s.hyper, m - 1)?;
+            pass.level_barrier(&[&s.hyper])?;
+            self.hc_read_decode(ctx, &pass, &self.weights.final_mixer, s)?;
+            linear_gemv(ctx, &pass, &self.weights.lm_head, &s.hc.mixed, &s.logits)?;
+            pass.level_barrier(&[&s.logits])?;
+            let out = s.next_token.view(0, &[1])?;
+            sample_f32(
+                ctx,
+                &pass,
+                &s.logits,
+                &s.sampler,
+                draw.params,
+                draw.step,
+                &out,
+            )?;
+            pass.level_barrier(&[&s.next_token])?;
+        }
+        if let (Some(mtp), Some(mst)) = (&self.weights.mtp, &state.mtp) {
+            let images = vision.map_or(&[][..], |v| v.images);
+            self.mtp_catch_up(ctx, &pass, mtp, mst, pos, s, ps, rope, images)?;
+        }
+        s.sync.signal_done(&pass)?;
+        ring.push(pass.commit()?)?;
+        ring.wait_all()
     }
 
     /// One decoder block over the rows of `ps` on the residual `hyper`
@@ -3849,7 +4255,6 @@ impl Qwen4ExpModel {
         conv_slot: usize,
         capture: Option<&Capture>,
     ) -> Result<()> {
-        let cfg = &self.config;
         project_stack_or_slices(
             ctx,
             pass,
@@ -3865,6 +4270,32 @@ impl Qwen4ExpModel {
             &s.dequant,
         )?;
         pass.level_barrier(&[&ps.qkv, &ps.z, &ps.a, &ps.b])?;
+        self.gdn_batched_core(
+            ctx,
+            pass,
+            w,
+            ps,
+            gdn_state,
+            conv_windows,
+            conv_slot,
+            capture,
+        )?;
+        project_mat(ctx, pass, &ps.gdn_gated, &w.out_proj, &ps.branch_out, &s.dequant)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_batched_core(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        w: &GdnWeights,
+        ps: &PrefillScratch,
+        gdn_state: &Tensor,
+        conv_windows: &[Tensor; 2],
+        conv_slot: usize,
+        capture: Option<&Capture>,
+    ) -> Result<()> {
+        let cfg = &self.config;
         if let Some(c) = capture {
             copy_words(ctx, pass, &ps.qkv, &c.conv_in)?;
         }
@@ -3905,8 +4336,7 @@ impl Qwen4ExpModel {
             cfg.rms_norm_eps,
             self.gdn_gate,
         )?;
-        pass.level_barrier(&[&ps.gdn_gated])?;
-        project_mat(ctx, pass, &ps.gdn_gated, &w.out_proj, &ps.branch_out, &s.dequant)
+        pass.level_barrier(&[&ps.gdn_gated])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3961,14 +4391,6 @@ impl Qwen4ExpModel {
         theta: f32,
         rope: Rope<'_>,
     ) -> Result<()> {
-        let cfg = &self.config;
-        let eps = cfg.rms_norm_eps;
-        let rot = cfg.rotary_dim();
-        let m = ps.m;
-        let idx = &cfg.indexer;
-        let (nq, hd) = (cfg.num_attention_heads, cfg.head_dim);
-        let pos = at.pos;
-
         // GGUF weights: the four projections in as few GEMVs as they allow.
         let grouped = crate::moe_ffn::gguf_project_sets(
             ctx,
@@ -4001,6 +4423,34 @@ impl Qwen4ExpModel {
             )?;
         }
         pass.level_barrier(&[&ps.qg, &ps.k_new, &ps.v_new, &ps.idx_qk])?;
+        self.attn_batched_core(
+            ctx, pass, w, ps, k_cache, v_cache, idx_keys, blk_keys, at, theta, rope,
+        )?;
+        project_mat(ctx, pass, &ps.attn_gated, &w.o_proj, &ps.branch_out, &s.dequant)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_batched_core(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        w: &AttnWeights,
+        ps: &PrefillScratch,
+        k_cache: &KvCache,
+        v_cache: &KvCache,
+        idx_keys: &Tensor,
+        blk_keys: &Tensor,
+        at: AttnPos<'_>,
+        theta: f32,
+        rope: Rope<'_>,
+    ) -> Result<()> {
+        let cfg = &self.config;
+        let eps = cfg.rms_norm_eps;
+        let rot = cfg.rotary_dim();
+        let m = ps.m;
+        let idx = &cfg.indexer;
+        let (nq, hd) = (cfg.num_attention_heads, cfg.head_dim);
+        let pos = at.pos;
         split_q_gate(ctx, pass, &ps.qg, &ps.q, &ps.gate)?;
         rmsnorm_bf16(
             ctx,
@@ -4232,8 +4682,7 @@ impl Qwen4ExpModel {
         }
         pass.level_barrier(&[&ps.attn_o])?;
         sigmoid_mul_bf16(ctx, pass, &ps.gate, &ps.attn_o, &ps.attn_gated)?;
-        pass.level_barrier(&[&ps.attn_gated])?;
-        project_mat(ctx, pass, &ps.attn_gated, &w.o_proj, &ps.branch_out, &s.dequant)
+        pass.level_barrier(&[&ps.attn_gated])
     }
 
     // --- draft head -----------------------------------------------------------
