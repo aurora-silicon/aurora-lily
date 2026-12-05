@@ -88,18 +88,23 @@ fn parse_bool_env(val: &str) -> Option<bool> {
     }
 }
 
-/// Parses `LILY_ANE_PREFILL` (`int4`/`int8`/`fp16`/`1`/`all`/`all:int4`/
-/// `all:int8`/`all:fp16`) and optional `LILY_ANE_PREFILL_MIXER` override.
-pub fn parse_prefill_env(
+/// Parses `LILY_ANE_PREFILL` (`int4`/`int8`/`fp16`/`f16`/`1`/`all`/`all:int4`/
+/// `all:int8`/`all:fp16`/`all:f16`) and optional `LILY_ANE_PREFILL_MIXER`
+/// override, using `default_quant` when the env value enables ANE without
+/// naming an explicit precision (e.g. `1`, `true`, `on`, `ffn`, `all`).
+pub fn parse_prefill_env_with_default(
     prefill: Option<&str>,
     mixer: Option<&str>,
+    default_quant: AneQuant,
 ) -> Option<AnePrefillConfig> {
     let raw = prefill?.trim().to_ascii_lowercase();
     let (quant, mut enable_mixer) = match raw.as_str() {
-        "1" | "true" | "on" | "int4" | "ffn" | "ffn:int4" => (AneQuant::Int4, false),
+        "1" | "true" | "on" | "ffn" => (default_quant, false),
+        "int4" | "ffn:int4" => (AneQuant::Int4, false),
         "int8" | "ffn:int8" => (AneQuant::Int8, false),
         "fp16" | "f16" | "ffn:fp16" | "ffn:f16" => (AneQuant::Fp16, false),
-        "all" | "all:int4" => (AneQuant::Int4, true),
+        "all" => (default_quant, true),
+        "all:int4" => (AneQuant::Int4, true),
         "all:int8" => (AneQuant::Int8, true),
         "all:fp16" | "all:f16" => (AneQuant::Fp16, true),
         _ => return None,
@@ -110,24 +115,44 @@ pub fn parse_prefill_env(
     Some(AnePrefillConfig { quant, enable_mixer })
 }
 
-/// Resolves the effective ANE prefill configuration: explicit `LILY_ANE_PREFILL`
-/// always takes precedence (including `"0"`/`"off"` to disable); when unset,
-/// defaults to `all:int4` whenever the machine exposes supported hardware
-/// capabilities (`!matrix_units`, ABI v3 `dma-buf`+`SYNC_FD` ANE, and Borealis
-/// `dma-buf` + `VK_EXT_queue_family_foreign` + `SYNC_FILE` semaphores).
-pub fn resolve_prefill_config(
+/// Parses `LILY_ANE_PREFILL` (`int4`/`int8`/`fp16`/`1`/`all`/`all:int4`/
+/// `all:int8`/`all:fp16`) and optional `LILY_ANE_PREFILL_MIXER` override,
+/// defaulting unquantized tokens to `AneQuant::Int4`.
+pub fn parse_prefill_env(
+    prefill: Option<&str>,
+    mixer: Option<&str>,
+) -> Option<AnePrefillConfig> {
+    parse_prefill_env_with_default(prefill, mixer, AneQuant::Int4)
+}
+
+/// Resolves the effective ANE prefill configuration with a caller-chosen
+/// `default_quant`: explicit `LILY_ANE_PREFILL` always takes precedence
+/// (including `"0"`/`"off"` to disable); when unset, auto-enables
+/// `all:<default_quant>` whenever `auto_supported` is true.
+pub fn resolve_prefill_config_with_default(
     prefill: Option<&str>,
     mixer: Option<&str>,
     auto_supported: bool,
+    default_quant: AneQuant,
 ) -> Option<AnePrefillConfig> {
     if prefill.is_some() {
-        return parse_prefill_env(prefill, mixer);
+        return parse_prefill_env_with_default(prefill, mixer, default_quant);
     }
     if !auto_supported {
         return None;
     }
     let enable_mixer = mixer.and_then(parse_bool_env).unwrap_or(true);
-    Some(AnePrefillConfig { quant: AneQuant::Int4, enable_mixer })
+    Some(AnePrefillConfig { quant: default_quant, enable_mixer })
+}
+
+/// Resolves the effective ANE prefill configuration with `AneQuant::Int4` as
+/// the default quantization (see [`resolve_prefill_config_with_default`]).
+pub fn resolve_prefill_config(
+    prefill: Option<&str>,
+    mixer: Option<&str>,
+    auto_supported: bool,
+) -> Option<AnePrefillConfig> {
+    resolve_prefill_config_with_default(prefill, mixer, auto_supported, AneQuant::Int4)
 }
 
 /// Timeout when draining an accepted ANE `sync_file` completion handle.
@@ -270,6 +295,27 @@ enum AneLinearBackend {
     MmapInPlace { in_map: AneSurfaceMapping, out_map: AneSurfaceMapping },
 }
 
+/// Launch handle returned by [`AneLinear::kick_bf16`] and consumed by
+/// [`AneLinear::finish_bf16`], pinning the active row count so phase 2 always
+/// unpacks the exact rows launched in phase 1.
+#[derive(Debug)]
+pub struct AneKickHandle {
+    m: usize,
+}
+
+impl AneKickHandle {
+    pub fn rows(&self) -> usize {
+        self.m
+    }
+}
+
+/// Clamps finite BF16 outliers and infinities to FP16 max (`±65504.0`) while
+/// preserving NaNs explicitly, matching `KERNEL_ane_pack_bf16_to_f16`.
+#[inline]
+fn clamp_bf16_for_fp16(v: f32) -> f32 {
+    if v.is_nan() { v } else { v.clamp(-65504.0, 65504.0) }
+}
+
 /// A loaded ABI v3 ANE linear projection (`[m, in_channels] -> [m, out_channels]`)
 /// supporting both zero-copy `dma-buf` + `SYNC_FD` execution and `mmap` fallback.
 pub struct AneLinear {
@@ -277,6 +323,7 @@ pub struct AneLinear {
     backend: AneLinearBackend,
     prog: AneH16Program,
     quarantined: Arc<AtomicBool>,
+    chunk_m: usize,
     in_stride: usize,
     out_stride: usize,
     in_channels: usize,
@@ -339,6 +386,7 @@ impl AneLinear {
             backend,
             prog,
             quarantined: Arc::new(AtomicBool::new(false)),
+            chunk_m,
             in_stride: stride,
             out_stride: stride,
             in_channels,
@@ -346,10 +394,14 @@ impl AneLinear {
         })
     }
 
+    pub fn is_healthy(&self) -> bool {
+        !self.quarantined.load(Ordering::Acquire)
+    }
+
     fn ensure_healthy(&self) -> Result<()> {
         ensure!(
-            !self.quarantined.load(Ordering::Acquire),
-            "ANE program surfaces are quarantined after an unconfirmed completion timeout"
+            self.is_healthy(),
+            "ANE program surfaces are quarantined after an unconfirmed completion or fence error"
         );
         Ok(())
     }
@@ -688,15 +740,35 @@ impl AneLinear {
         outputs: &[(&Tensor, usize, usize)],
         while_ane_runs: impl FnOnce(&ComputePass<'a>) -> Result<()>,
     ) -> Result<ComputePass<'a>> {
-        ensure!(m > 0, "ANE BF16 run with m == 0");
+        ensure!(
+            m > 0 && m <= self.chunk_m,
+            "ANE BF16 run rows {m} outside compiled 1..={}",
+            self.chunk_m
+        );
         ensure!(input.dtype() == DType::BF16, "ANE BF16 input must be BF16");
+        let need_in =
+            m.checked_mul(self.in_channels).context("ANE BF16 input overflow")?;
+        ensure!(
+            input.numel() >= need_in,
+            "ANE BF16 input has {} elems, need {need_in}",
+            input.numel()
+        );
         for &(dst, ch_off, out_c) in outputs {
+            ensure!(out_c > 0, "ANE BF16 output slice must have out_c > 0");
             ensure!(dst.dtype() == DType::BF16, "ANE BF16 output must be BF16");
+            let end_c = ch_off
+                .checked_add(out_c)
+                .context("ANE BF16 unpack channel slice overflow")?;
             ensure!(
-                ch_off + out_c <= self.out_channels,
-                "ANE BF16 unpack slice {ch_off}..{} exceeds out_channels {}",
-                ch_off + out_c,
+                end_c <= self.out_channels,
+                "ANE BF16 unpack slice {ch_off}..{end_c} exceeds out_channels {}",
                 self.out_channels
+            );
+            let need_out = m.checked_mul(out_c).context("ANE BF16 output overflow")?;
+            ensure!(
+                dst.numel() >= need_out,
+                "ANE BF16 output has {} elems, need {need_out}",
+                dst.numel()
             );
         }
         self.ensure_healthy()?;
@@ -724,15 +796,27 @@ impl AneLinear {
                 pass.signal_external_semaphore(sem_gpu_to_ane)?;
                 let pending = pass.commit()?;
                 *in_foreign = true;
-                pending.wait_submitted()?;
-                let in_fd = sem_gpu_to_ane.export_sync_file()?;
-                let out_fd = self
-                    .prog
-                    .exec_sync(in_fd.as_ref(), true)?
-                    .ok_or_else(|| anyhow!("H16_EXEC_SYNC returned no out_fence"))?;
-                let out_fd =
-                    ring.track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
-                sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
+                // Once `sem_gpu_to_ane` has been signaled by a committed GPU
+                // submit, any failure before the completion fence is imported
+                // leaves the external semaphore state uncertain: quarantine
+                // this projection so future requests route back to GPU.
+                let handoff = (|| -> Result<()> {
+                    pending.wait_submitted()?;
+                    let in_fd = sem_gpu_to_ane.export_sync_file()?;
+                    let out_fd =
+                        self.prog.exec_sync(in_fd.as_ref(), true)?.ok_or_else(
+                            || anyhow!("H16_EXEC_SYNC returned no out_fence"),
+                        )?;
+                    let out_fd = ring
+                        .track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
+                    sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
+                    Ok(())
+                })();
+                if let Err(e) = handoff {
+                    self.quarantined.store(true, Ordering::Release);
+                    let _ = ring.push(pending);
+                    return Err(e);
+                }
                 ring.push(pending)?;
 
                 let next = begin_pass(ctx)?;
@@ -759,11 +843,12 @@ impl AneLinear {
                 while_ane_runs(&pass)?;
                 pass.commit_wait()?;
                 let in_u16: &[u16] = bytemuck::cast_slice(input.contents());
-                let n_in = m * self.in_channels;
-                ensure!(in_u16.len() >= n_in, "ANE BF16 input too small");
-                let in_f32: Vec<f32> = in_u16[..n_in]
+                ensure!(in_u16.len() >= need_in, "ANE BF16 input too small");
+                let in_f32: Vec<f32> = in_u16[..need_in]
                     .iter()
-                    .map(|&bits| half::bf16::from_bits(bits).to_f32())
+                    .map(|&bits| {
+                        clamp_bf16_for_fp16(half::bf16::from_bits(bits).to_f32())
+                    })
                     .collect();
                 // SAFETY: GPU pass finished and ANE is idle on `self.prog`.
                 pack_f32_to_fp16_surface(
@@ -800,7 +885,8 @@ impl AneLinear {
     /// Two-phase BF16 ANE launch (phase 1): packs `input` and submits this
     /// program to ANE, immediately returning a fresh GPU `ComputePass` on which
     /// independent GPU work (such as MoE routing + routed experts) can run
-    /// concurrently before calling [`Self::finish_bf16`].
+    /// concurrently, together with an [`AneKickHandle`] consumed by
+    /// [`Self::finish_bf16`].
     #[allow(clippy::too_many_arguments)]
     pub fn kick_bf16<'a>(
         &mut self,
@@ -810,9 +896,20 @@ impl AneLinear {
         begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
         input: &Tensor,
         m: usize,
-    ) -> Result<ComputePass<'a>> {
-        ensure!(m > 0, "ANE BF16 kick with m == 0");
+    ) -> Result<(ComputePass<'a>, AneKickHandle)> {
+        ensure!(
+            m > 0 && m <= self.chunk_m,
+            "ANE BF16 kick rows {m} outside compiled 1..={}",
+            self.chunk_m
+        );
         ensure!(input.dtype() == DType::BF16, "ANE BF16 input must be BF16");
+        let need_in =
+            m.checked_mul(self.in_channels).context("ANE BF16 input overflow")?;
+        ensure!(
+            input.numel() >= need_in,
+            "ANE BF16 input has {} elems, need {need_in}",
+            input.numel()
+        );
         self.ensure_healthy()?;
         match &mut self.backend {
             AneLinearBackend::DmaBufSync {
@@ -838,26 +935,35 @@ impl AneLinear {
                 pass.signal_external_semaphore(sem_gpu_to_ane)?;
                 let pending = pass.commit()?;
                 *in_foreign = true;
-                pending.wait_submitted()?;
-                let in_fd = sem_gpu_to_ane.export_sync_file()?;
-                let out_fd = self
-                    .prog
-                    .exec_sync(in_fd.as_ref(), true)?
-                    .ok_or_else(|| anyhow!("H16_EXEC_SYNC returned no out_fence"))?;
-                let out_fd =
-                    ring.track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
-                sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
+                let handoff = (|| -> Result<()> {
+                    pending.wait_submitted()?;
+                    let in_fd = sem_gpu_to_ane.export_sync_file()?;
+                    let out_fd =
+                        self.prog.exec_sync(in_fd.as_ref(), true)?.ok_or_else(
+                            || anyhow!("H16_EXEC_SYNC returned no out_fence"),
+                        )?;
+                    let out_fd = ring
+                        .track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
+                    sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
+                    Ok(())
+                })();
+                if let Err(e) = handoff {
+                    self.quarantined.store(true, Ordering::Release);
+                    let _ = ring.push(pending);
+                    return Err(e);
+                }
                 ring.push(pending)?;
-                begin_pass(ctx)
+                Ok((begin_pass(ctx)?, AneKickHandle { m }))
             }
             AneLinearBackend::MmapInPlace { in_map, .. } => {
                 pass.commit_wait()?;
                 let in_u16: &[u16] = bytemuck::cast_slice(input.contents());
-                let n_in = m * self.in_channels;
-                ensure!(in_u16.len() >= n_in, "ANE BF16 input too small");
-                let in_f32: Vec<f32> = in_u16[..n_in]
+                ensure!(in_u16.len() >= need_in, "ANE BF16 input too small");
+                let in_f32: Vec<f32> = in_u16[..need_in]
                     .iter()
-                    .map(|&bits| half::bf16::from_bits(bits).to_f32())
+                    .map(|&bits| {
+                        clamp_bf16_for_fp16(half::bf16::from_bits(bits).to_f32())
+                    })
                     .collect();
                 // SAFETY: GPU pass finished and ANE is idle on `self.prog`.
                 pack_f32_to_fp16_surface(
@@ -868,23 +974,34 @@ impl AneLinear {
                     unsafe { in_map.as_mut_slice()? },
                 )?;
                 self.prog.exec_in_place()?;
-                begin_pass(ctx)
+                Ok((begin_pass(ctx)?, AneKickHandle { m }))
             }
         }
     }
 
-    /// Two-phase BF16 ANE launch (phase 2): waits for the ANE completion fence
-    /// from [`Self::kick_bf16`] and unpacks the output surface into BF16 `dst`.
+    /// Two-phase BF16 ANE launch (phase 2): consumes the [`AneKickHandle`]
+    /// from [`Self::kick_bf16`], waits for the ANE completion fence, and
+    /// unpacks the output surface into BF16 `dst`.
     pub fn finish_bf16(
         &mut self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
         dst: &Tensor,
-        m: usize,
+        handle: AneKickHandle,
     ) -> Result<()> {
+        let m = handle.m;
         ensure!(
-            m > 0 && dst.dtype() == DType::BF16,
-            "ANE BF16 finish expects BF16 dst"
+            m > 0 && m <= self.chunk_m,
+            "ANE BF16 finish rows {m} outside compiled 1..={}",
+            self.chunk_m
+        );
+        ensure!(dst.dtype() == DType::BF16, "ANE BF16 finish expects BF16 dst");
+        let need_out =
+            m.checked_mul(self.out_channels).context("ANE BF16 output overflow")?;
+        ensure!(
+            dst.numel() >= need_out,
+            "ANE BF16 finish dst has {} elems, need {need_out}",
+            dst.numel()
         );
         self.ensure_healthy()?;
         match &mut self.backend {
@@ -905,7 +1022,7 @@ impl AneLinear {
                 pass.memory_barrier()
             }
             AneLinearBackend::MmapInPlace { out_map, .. } => {
-                let mut dst_f32 = vec![0.0f32; m * self.out_channels];
+                let mut dst_f32 = vec![0.0f32; need_out];
                 // SAFETY: `exec_in_place` already completed in `kick_bf16`.
                 unpack_fp16_surface_slice_to_f32(
                     unsafe { out_map.as_slice() },
@@ -919,8 +1036,7 @@ impl AneLinear {
                     .iter()
                     .map(|&v| half::bf16::from_f32(v).to_bits())
                     .collect();
-                dst.view(0, &[m * self.out_channels])?
-                    .write_bytes(bytemuck::cast_slice(&out_bf16))
+                dst.view(0, &[need_out])?.write_bytes(bytemuck::cast_slice(&out_bf16))
             }
         }
     }

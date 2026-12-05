@@ -3124,7 +3124,7 @@ impl Qwen4ExpModel {
             .weights
             .ane_prefill
             .as_ref()
-            .is_some_and(|a| tokens.len() >= a.min_rows);
+            .is_some_and(|a| chunks.iter().any(|c| c.len() >= a.min_rows));
         #[cfg(not(target_os = "linux"))]
         let use_ane_any = false;
         // Staging ahead: while the GPU runs chunk k from one staging buffer,
@@ -3186,11 +3186,8 @@ impl Qwen4ExpModel {
             };
             let started = std::time::Instant::now();
             #[cfg(target_os = "linux")]
-            let ran_ane = if let Some(ane) = self
-                .weights
-                .ane_prefill
-                .as_ref()
-                .filter(|a| chunk.len() >= a.min_rows && chunk.len() <= a.chunk_m)
+            let ran_ane = if let Some(ane) =
+                self.weights.ane_prefill.as_ref().filter(|a| chunk.len() >= a.min_rows)
             {
                 self.run_prefill_ane(ctx, state, s, &ps, mode, ane)?;
                 let total_secs = started.elapsed().as_secs_f64();
@@ -3836,7 +3833,7 @@ impl Qwen4ExpModel {
             };
             if ane.has_shared_ffn(layer_index) && layer.ffn.expert_gate.gguf().is_some()
             {
-                pass = ane.kick_shared_ffn(
+                let (next_pass, shared_handle) = ane.kick_shared_ffn(
                     ctx,
                     pass,
                     &mut ring,
@@ -3847,7 +3844,7 @@ impl Qwen4ExpModel {
                 )?;
                 pass = crate::moe_ffn::prefill_moe_ane_shared(
                     ctx,
-                    pass,
+                    next_pass,
                     &moe_dims(cfg),
                     &layer.ffn,
                     &moe_io,
@@ -3862,6 +3859,7 @@ impl Qwen4ExpModel {
                             &ps.hc.mixed,
                             shared_out,
                             m,
+                            shared_handle,
                         )
                     },
                 )?;

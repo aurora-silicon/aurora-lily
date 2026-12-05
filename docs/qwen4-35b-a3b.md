@@ -90,10 +90,11 @@ MoE). When all trunk experts fit resident, ANE loads up to `1 GiB` of imported
 `dma-buf` surfaces (all 40/40 layers); when SSD expert streaming is active, ANE
 caps automatic surfaces to `min(spare / 8, 512 MiB)` (~22/40 layers on 16 GB
 M4 Air) to preserve decode expert cache hit rate. Override with
-`LILY_ANE_PREFILL=0|all:int8|all:int4`, `LILY_ANE_PREFILL_MIXER=0|1`,
+`LILY_ANE_PREFILL=0|all:int8|all:int4|all:fp16`, `LILY_ANE_PREFILL_MIXER=0|1`,
 `LILY_ANE_PREFILL_SHARED=0|1`, `LILY_ANE_PREFILL_M=<rows>`,
 `LILY_ANE_PREFILL_MIN_ROWS=<rows>`, `LILY_ANE_PREFILL_LAYERS=<n>`, or
-`LILY_ANE_NO_DMABUF=1`.
+`LILY_ANE_NO_DMABUF=1` (disables auto-selection on its own; pair with an
+explicit `LILY_ANE_PREFILL=all:int8` to force the CPU `mmap` fallback).
 When the full checkpoint's trunk experts do not fit inside that budget (for
 example `UD-IQ1_M` on a 16 GB laptop running a desktop session or at stock
 `gpu_mem_limit_pct=0`, or `UD-IQ4_NL` on 16 GB), **multi-bucket GGUF SSD expert

@@ -2179,29 +2179,45 @@ pub fn load(
     // slab so imported ANE dma-buf surfaces are accounted for in both the
     // memory target and the runtime GPU headroom probe.
     #[cfg(target_os = "linux")]
-    let ane_prefill = {
+    let ane_auto = std::env::var_os("LILY_ANE_PREFILL").is_none();
+    #[cfg(target_os = "linux")]
+    let mut ane_prefill = {
         let max_ane_surface_bytes = if let Some(limit) = memory_limit {
             let store = GgufExpertStore::open(&g, config)?;
             let fixed = base_resident_bytes
                 .saturating_add(scratch_reserve)
                 .saturating_add(plan_session);
-            let all_experts = store.total_expert_bytes();
-            if fixed.saturating_add(all_experts) <= limit {
-                // All experts fit resident: cap ANE surfaces to spare headroom
-                // above all resident experts (at most 1 GiB) so ANE never
-                // pushes a resident model into SSD expert streaming.
+            if let Some(n) = expert_slots {
+                // Explicit `--expert-slots` disables shrinking; reserve the
+                // requested slab first so automatic ANE cannot crowd it out.
+                let req_buckets = store.split_slots_for_total(n)?;
+                let req_slab: u64 = req_buckets
+                    .iter()
+                    .zip(store.buckets())
+                    .map(|(&s, b)| s as u64 * b.slice_bytes() as u64)
+                    .sum();
                 Some(
-                    limit
-                        .saturating_sub(fixed.saturating_add(all_experts))
-                        .min(1 << 30),
+                    limit.saturating_sub(fixed.saturating_add(req_slab)).min(512 << 20),
                 )
             } else {
-                // Streaming experts from SSD: cap ANE surfaces to 1/8 of the
-                // slab headroom (at most 512 MiB) so prefill gets ANE
-                // acceleration without evicting too many decode experts.
-                let spare =
-                    limit.saturating_sub(fixed.saturating_add(store.min_slab_bytes()));
-                Some((spare / 8).min(512 << 20))
+                let all_experts = store.total_expert_bytes();
+                if fixed.saturating_add(all_experts) <= limit {
+                    // All experts fit resident: cap ANE surfaces to spare headroom
+                    // above all resident experts (at most 1 GiB) so ANE never
+                    // pushes a resident model into SSD expert streaming.
+                    Some(
+                        limit
+                            .saturating_sub(fixed.saturating_add(all_experts))
+                            .min(1 << 30),
+                    )
+                } else {
+                    // Streaming experts from SSD: cap ANE surfaces to 1/8 of the
+                    // slab headroom (at most 512 MiB) so prefill gets ANE
+                    // acceleration without evicting too many decode experts.
+                    let spare = limit
+                        .saturating_sub(fixed.saturating_add(store.min_slab_bytes()));
+                    Some((spare / 8).min(512 << 20))
+                }
             }
         } else {
             None
@@ -2225,7 +2241,7 @@ pub fn load(
     let ane_surface_bytes = ane_prefill.as_ref().map_or(0u64, |a| a.surface_bytes);
     #[cfg(not(target_os = "linux"))]
     let ane_surface_bytes = 0u64;
-    let resident_bytes = base_resident_bytes.saturating_add(ane_surface_bytes);
+    let mut resident_bytes = base_resident_bytes.saturating_add(ane_surface_bytes);
 
     let planned = if expert_slots.is_some() || memory_limit.is_some() {
         let store = GgufExpertStore::open(&g, config)?;
@@ -2262,13 +2278,47 @@ pub fn load(
                 .saturating_add(scratch_reserve)
                 .saturating_add(plan_session);
             let allow_shrink = expert_slots.is_none();
-            let (mut cache, bucket_slots, backed_off) = alloc_gguf_cache_dynamic(
+            let (mut cache, bucket_slots, backed_off) = match alloc_gguf_cache_dynamic(
                 ctx,
                 &store,
                 initial_buckets,
                 probe_bytes,
                 allow_shrink,
-            )?;
+            ) {
+                Ok(res) => res,
+                #[cfg(target_os = "linux")]
+                Err(e) if ane_auto && ane_prefill.is_some() => {
+                    eprintln!(
+                        "qwen4 ane: dropping auto-enabled ANE programs ({e:#}) and retrying expert slab on GPU"
+                    );
+                    ane_prefill = None;
+                    resident_bytes = base_resident_bytes;
+                    let retry_buckets = plan_gguf_expert_buckets(
+                        &store,
+                        config,
+                        resident_bytes,
+                        memory_limit,
+                        expert_slots,
+                        scratch_reserve,
+                        plan_session,
+                    )?
+                    .unwrap_or_else(|| {
+                        store
+                            .buckets()
+                            .iter()
+                            .map(|b| b.layers.len() * store.experts())
+                            .collect()
+                    });
+                    alloc_gguf_cache_dynamic(
+                        ctx,
+                        &store,
+                        retry_buckets,
+                        probe_bytes,
+                        allow_shrink,
+                    )?
+                }
+                Err(e) => return Err(e),
+            };
             let chosen: usize = bucket_slots.iter().sum();
             let total_slices = config.num_hidden_layers * config.num_experts;
             let slab_bytes: u64 = bucket_slots

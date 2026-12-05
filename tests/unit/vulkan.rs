@@ -28,7 +28,13 @@ fn detached_pass_runs_when_attached_and_committed() {
     assert_eq!(dst.to_u32().expect("read"), vec![0; 64]);
     assert_eq!(ctx.passes_begun(), begun + 1);
 
-    detached.attach(&ctx).expect("attach").commit().expect("commit").wait().expect("wait");
+    detached
+        .attach(&ctx)
+        .expect("attach")
+        .commit()
+        .expect("commit")
+        .wait()
+        .expect("wait");
     assert_eq!(dst.to_u32().expect("read"), vec![7; 64]);
 
     let elsewhere = MetalContext::new().expect("second context");

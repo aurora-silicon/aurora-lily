@@ -224,4 +224,37 @@ fn resolve_prefill_config_auto_enables_and_respects_overrides() {
         resolve_prefill_config(Some("all:int8"), None, true),
         Some(AnePrefillConfig { quant: AneQuant::Int8, enable_mixer: true })
     );
+
+    // Caller-chosen default quant applies to auto-enable and unquantized tokens,
+    // while explicit `f16`/`fp16`/`int4`/`int8` aliases are preserved verbatim.
+    assert_eq!(
+        resolve_prefill_config_with_default(None, None, true, AneQuant::Int8),
+        Some(AnePrefillConfig { quant: AneQuant::Int8, enable_mixer: true })
+    );
+    assert_eq!(
+        resolve_prefill_config_with_default(Some("all"), None, true, AneQuant::Int8),
+        Some(AnePrefillConfig { quant: AneQuant::Int8, enable_mixer: true })
+    );
+    assert_eq!(
+        resolve_prefill_config_with_default(
+            Some("all:f16"),
+            None,
+            true,
+            AneQuant::Int8
+        ),
+        Some(AnePrefillConfig { quant: AneQuant::Fp16, enable_mixer: true })
+    );
+    assert_eq!(
+        resolve_prefill_config_with_default(Some("f16"), None, true, AneQuant::Int8),
+        Some(AnePrefillConfig { quant: AneQuant::Fp16, enable_mixer: false })
+    );
+    assert_eq!(
+        resolve_prefill_config_with_default(
+            Some("all:int4"),
+            None,
+            true,
+            AneQuant::Int8
+        ),
+        Some(AnePrefillConfig { quant: AneQuant::Int4, enable_mixer: true })
+    );
 }

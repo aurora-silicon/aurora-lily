@@ -187,18 +187,35 @@ fn ane_interop_kernels_match_cpu_ref() {
         cpu_ref::assert_close(&gelu_out.to_f32().unwrap(), &ref_gelu, 3e-3, 3e-3);
 
         // 4. Pack BF16 -> ANE FP16 surface and unpack back (full + split slices),
-        //    including BF16 values outside FP16 range that must clamp to +-65504.
-        let mut x_bf16_f32: Vec<f32> = (0..m * hidden)
+        //    verifying exact raw FP16 and BF16 bit patterns across finite
+        //    outliers, ±Inf, NaN, signed zero, and rounding boundaries.
+        let mut x_bf16_bits: Vec<u16> = (0..m * hidden)
             .map(|i| {
-                half::bf16::from_f32(((i as f32) * 0.23 - 0.9).sin() * 3.5).to_f32()
+                half::bf16::from_f32(((i as f32) * 0.23 - 0.9).sin() * 3.5).to_bits()
             })
             .collect();
-        if x_bf16_f32.len() >= 4 {
-            x_bf16_f32[0] = half::bf16::from_f32(131072.0).to_f32();
-            x_bf16_f32[1] = half::bf16::from_f32(-131072.0).to_f32();
+        if x_bf16_bits.len() >= 8 {
+            // Finite BF16 outliers (clamp to ±65504.0 -> 0x7bff / 0xfbff).
+            x_bf16_bits[0] = half::bf16::from_f32(131072.0).to_bits();
+            x_bf16_bits[1] = half::bf16::from_f32(-131072.0).to_bits();
+            // ±Inf (clamp to ±65504.0 -> 0x7bff / 0xfbff).
+            x_bf16_bits[2] = half::bf16::INFINITY.to_bits();
+            x_bf16_bits[3] = half::bf16::NEG_INFINITY.to_bits();
+            // Quiet NaN (preserved as FP16 NaN, never clamped).
+            x_bf16_bits[4] = half::bf16::NAN.to_bits();
+            // Signed zero (-0.0 -> 0x8000).
+            x_bf16_bits[5] = half::bf16::from_f32(-0.0).to_bits();
+            // Exact FP16 max boundary (+65280.0 in BF16) and exact binary fraction.
+            x_bf16_bits[6] = half::bf16::from_f32(65280.0).to_bits();
+            x_bf16_bits[7] = half::bf16::from_f32(-0.125).to_bits();
         }
-        let x_bf16 =
-            Tensor::from_f32_as_bf16(&ctx, &x_bf16_f32, &[m * hidden]).unwrap();
+        let x_bf16 = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&x_bf16_bits),
+            &[m * hidden],
+            DType::BF16,
+        )
+        .unwrap();
         let surf_bf16 = ctx.new_buffer(hidden * stride_bytes).unwrap();
         let rt_bf16 = Tensor::zeros(&ctx, &[m * hidden], DType::BF16).unwrap();
         let slice_bf16_a = Tensor::zeros(&ctx, &[m * split_a], DType::BF16).unwrap();
@@ -242,33 +259,60 @@ fn ane_interop_kernels_match_cpu_ref() {
         .unwrap();
         pass.commit_wait().unwrap();
 
-        let clamped: Vec<f32> =
-            x_bf16_f32.iter().map(|&v| v.clamp(-65504.0, 65504.0)).collect();
-        let ref_bf16_packed =
-            cpu_ref::ane_pack_f32_to_f16(&clamped, m, hidden, stride_u16);
-        let ref_bf16_rt: Vec<f32> =
-            cpu_ref::ane_unpack_f16_to_f32(&ref_bf16_packed, stride_u16, 0, m, hidden)
-                .into_iter()
-                .map(|v| half::bf16::from_f32(v).to_f32())
-                .collect();
-        let ref_bf16_a: Vec<f32> =
-            cpu_ref::ane_unpack_f16_to_f32(&ref_bf16_packed, stride_u16, 0, m, split_a)
-                .into_iter()
-                .map(|v| half::bf16::from_f32(v).to_f32())
-                .collect();
-        let ref_bf16_b: Vec<f32> = cpu_ref::ane_unpack_f16_to_f32(
-            &ref_bf16_packed,
-            stride_u16,
-            split_a,
-            m,
-            split_b,
-        )
-        .into_iter()
-        .map(|v| half::bf16::from_f32(v).to_f32())
-        .collect();
+        // Verify raw packed FP16 bits directly in the surface buffer.
+        let got_surf_u16: &[u16] = bytemuck::cast_slice(unsafe {
+            std::slice::from_raw_parts(
+                surf_bf16.contents().as_ptr().cast::<u8>(),
+                hidden * stride_bytes,
+            )
+        });
+        for r in 0..m {
+            for c in 0..hidden {
+                let in_f32 =
+                    half::bf16::from_bits(x_bf16_bits[r * hidden + c]).to_f32();
+                let got_bits = got_surf_u16[c * stride_u16 + r];
+                if in_f32.is_nan() {
+                    assert!(
+                        half::f16::from_bits(got_bits).is_nan(),
+                        "expected FP16 NaN at ({r},{c}), got {got_bits:#06x}"
+                    );
+                } else {
+                    let expected_bits =
+                        half::f16::from_f32(in_f32.clamp(-65504.0, 65504.0)).to_bits();
+                    assert_eq!(
+                        got_bits, expected_bits,
+                        "FP16 pack bit mismatch at ({r},{c}) for input {in_f32}"
+                    );
+                }
+            }
+        }
 
-        cpu_ref::assert_close(&rt_bf16.to_f32().unwrap(), &ref_bf16_rt, 1e-4, 1e-2);
-        cpu_ref::assert_close(&slice_bf16_a.to_f32().unwrap(), &ref_bf16_a, 1e-4, 1e-2);
-        cpu_ref::assert_close(&slice_bf16_b.to_f32().unwrap(), &ref_bf16_b, 1e-4, 1e-2);
+        // Verify raw unpacked BF16 bits match exact FP16 -> BF16 round-to-nearest-even
+        // for full tensor and both split channel slices.
+        let check_bf16_bits = |got: &Tensor, ch_off: usize, width: usize| {
+            let got_u16: &[u16] = bytemuck::cast_slice(got.raw_bytes());
+            for r in 0..m {
+                for c in 0..width {
+                    let src_bits = got_surf_u16[(ch_off + c) * stride_u16 + r];
+                    let src_f16 = half::f16::from_bits(src_bits);
+                    let got_bits = got_u16[r * width + c];
+                    if src_f16.is_nan() {
+                        assert!(
+                            half::bf16::from_bits(got_bits).is_nan(),
+                            "expected BF16 NaN at ({r},{c}), got {got_bits:#06x}"
+                        );
+                    } else {
+                        let exp_bits = half::bf16::from_f32(src_f16.to_f32()).to_bits();
+                        assert_eq!(
+                            got_bits, exp_bits,
+                            "BF16 unpack bit mismatch at ({r},{c}) ch_off={ch_off}"
+                        );
+                    }
+                }
+            }
+        };
+        check_bf16_bits(&rt_bf16, 0, hidden);
+        check_bf16_bits(&slice_bf16_a, 0, split_a);
+        check_bf16_bits(&slice_bf16_b, split_a, split_b);
     }
 }

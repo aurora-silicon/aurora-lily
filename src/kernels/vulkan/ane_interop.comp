@@ -165,7 +165,12 @@ void main() {
     uint c = bx + lx;
     if (r < m && c < C) {
         float v = BF16_LOAD(arg(0) + 2u * (uint64_t(r) * C), c);
-        tile[ly][lx] = float16_t(clamp(v, -65504.0, 65504.0));
+        // Clamp finite outliers and infinities to FP16 max while preserving NaN
+        // explicitly (GLSL `clamp`/SPIR-V `FClamp` is implementation-defined on NaN).
+        if (!isnan(v)) {
+            v = clamp(v, -65504.0, 65504.0);
+        }
+        tile[ly][lx] = float16_t(v);
     }
     barrier();
 

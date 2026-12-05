@@ -335,7 +335,9 @@ fn clock_thread_high() {
     let attr = SchedAttr {
         size: size_of::<SchedAttr>() as u32,
         sched_policy: 0,
-        sched_flags: SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN,
+        sched_flags: SCHED_FLAG_KEEP_POLICY
+            | SCHED_FLAG_KEEP_PARAMS
+            | SCHED_FLAG_UTIL_CLAMP_MIN,
         sched_nice: 0,
         sched_priority: 0,
         sched_runtime: 0,
@@ -414,10 +416,12 @@ pub mod trace {
     fn get() -> Option<&'static Trace> {
         TRACE
             .get_or_init(|| {
-                std::env::var_os("LILY_VK_TRACE").filter(|v| !v.is_empty()).map(|path| Trace {
-                    path: path.into(),
-                    events: Mutex::new(Vec::with_capacity(1 << 16)),
-                })
+                std::env::var_os("LILY_VK_TRACE").filter(|v| !v.is_empty()).map(
+                    |path| Trace {
+                        path: path.into(),
+                        events: Mutex::new(Vec::with_capacity(1 << 16)),
+                    },
+                )
             })
             .as_ref()
     }
@@ -446,7 +450,13 @@ pub mod trace {
         }
     }
 
-    pub(super) fn event(kind: &'static str, label: &'static str, pass: u64, a: u64, b: u64) {
+    pub(super) fn event(
+        kind: &'static str,
+        label: &'static str,
+        pass: u64,
+        a: u64,
+        b: u64,
+    ) {
         if on() {
             event_at(super::host_secs(), kind, label, pass, a, b);
         }
@@ -469,7 +479,9 @@ pub mod trace {
     /// ones alone.
     pub(super) fn stamp_all() -> bool {
         static ALL: OnceLock<bool> = OnceLock::new();
-        *ALL.get_or_init(|| std::env::var_os("LILY_VK_TRACE_STAMPS").is_some_and(|v| v == "all"))
+        *ALL.get_or_init(|| {
+            std::env::var_os("LILY_VK_TRACE_STAMPS").is_some_and(|v| v == "all")
+        })
     }
 
     /// Whether no command buffer is stamped (`LILY_VK_TRACE_STAMPS=none`):
@@ -757,7 +769,8 @@ impl Dev {
                 .enumerate_physical_devices()?
                 .first()
                 .ok_or_else(|| anyhow!("no Vulkan device found"))?;
-            let extensions = instance.enumerate_device_extension_properties(physical)?;
+            let extensions =
+                instance.enumerate_device_extension_properties(physical)?;
             let has = |name: &CStr| {
                 extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(name))
             };
@@ -793,7 +806,8 @@ impl Dev {
             // only when both features are there.
             let can_prioritize = has(ash::ext::memory_priority::NAME)
                 && has(ash::ext::pageable_device_local_memory::NAME);
-            let mut pageable = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
+            let mut pageable =
+                vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
             let mut priority = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
             if can_prioritize {
                 priority.p_next = (&raw mut pageable).cast();
@@ -817,7 +831,8 @@ impl Dev {
             if has_cooperative2 {
                 bfloat.p_next = (&raw mut cooperative2).cast();
             }
-            let mut cooperative = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+            let mut cooperative =
+                vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
             cooperative.p_next = (&raw mut bfloat).cast();
             let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -826,7 +841,8 @@ impl Dev {
             // the chain; the optional structures linked after bfloat are
             // linked after v11 (the chain's last) instead.
             if !matrix_units {
-                v11.p_next = std::mem::replace(&mut bfloat.p_next, std::ptr::null_mut());
+                v11.p_next =
+                    std::mem::replace(&mut bfloat.p_next, std::ptr::null_mut());
             }
             let mut features = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut v11)
@@ -870,7 +886,9 @@ impl Dev {
             let mut found = false;
             let mut next = features.p_next.cast::<vk::BaseOutStructure>();
             while !next.is_null() {
-                if (*next).s_type == vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES {
+                if (*next).s_type
+                    == vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
+                {
                     let v12 = next.cast::<vk::PhysicalDeviceVulkan12Features>();
                     (*v12).buffer_device_address_capture_replay = vk::FALSE;
                     (*v12).buffer_device_address_multi_device = vk::FALSE;
@@ -889,7 +907,10 @@ impl Dev {
                 }
                 next = (*next).p_next;
             }
-            ensure!(found, "the Vulkan 1.2 features are not in the device feature chain");
+            ensure!(
+                found,
+                "the Vulkan 1.2 features are not in the device feature chain"
+            );
             let enable_cooperative2 = has_cooperative2
                 && [
                     cooperative2.workgroup_scope,
@@ -983,19 +1004,27 @@ impl Dev {
                 | vk::MemoryPropertyFlags::HOST_VISIBLE
                 | vk::MemoryPropertyFlags::HOST_COHERENT;
             let memory_type = (0..memory.memory_type_count)
-                .find(|&i| memory.memory_types[i as usize].property_flags.contains(wanted))
+                .find(|&i| {
+                    memory.memory_types[i as usize].property_flags.contains(wanted)
+                })
                 .ok_or_else(|| anyhow!("no host-visible device memory type"))?;
             let heap = memory.memory_types[memory_type as usize].heap_index;
             let heap_bytes = memory.memory_heaps[heap as usize].size;
 
             let host_import = if import {
-                let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
-                let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
+                let mut host =
+                    vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+                let mut properties =
+                    vk::PhysicalDeviceProperties2::default().push_next(&mut host);
                 instance.get_physical_device_properties2(physical, &mut properties);
                 Some(HostImport {
-                    fns: ash::ext::external_memory_host::Device::new(&instance, &device),
-                    alignment: usize::try_from(host.min_imported_host_pointer_alignment)?
-                        .max(1),
+                    fns: ash::ext::external_memory_host::Device::new(
+                        &instance, &device,
+                    ),
+                    alignment: usize::try_from(
+                        host.min_imported_host_pointer_alignment,
+                    )?
+                    .max(1),
                 })
             } else {
                 None
@@ -1011,15 +1040,15 @@ impl Dev {
                     .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
                 let mut props = vk::ExternalBufferProperties::default();
                 instance.get_physical_device_external_buffer_properties(
-                    physical,
-                    &info,
-                    &mut props,
+                    physical, &info, &mut props,
                 );
                 let feats = props.external_memory_properties.external_memory_features;
                 DmaBufExt {
                     fns: ash::khr::external_memory_fd::Device::new(&instance, &device),
-                    importable: feats.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE),
-                    exportable: feats.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE),
+                    importable: feats
+                        .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE),
+                    exportable: feats
+                        .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE),
                     dedicated_only: feats
                         .contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY),
                 }
@@ -1030,9 +1059,7 @@ impl Dev {
                         .handle_type(handle_type);
                     let mut props = vk::ExternalSemaphoreProperties::default();
                     instance.get_physical_device_external_semaphore_properties(
-                        physical,
-                        &info,
-                        &mut props,
+                        physical, &info, &mut props,
                     );
                     (
                         props
@@ -1048,22 +1075,26 @@ impl Dev {
                 let (opaque_fd_import, opaque_fd_export) =
                     query(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
                 ExtSemaphoreFd {
-                    fns: ash::khr::external_semaphore_fd::Device::new(&instance, &device),
+                    fns: ash::khr::external_semaphore_fd::Device::new(
+                        &instance, &device,
+                    ),
                     sync_file_import,
                     sync_file_export,
                     opaque_fd_import,
                     opaque_fd_export,
                 }
             });
-            let priority = prioritize
-                .then(|| ash::ext::pageable_device_local_memory::Device::new(&instance, &device));
+            let priority = prioritize.then(|| {
+                ash::ext::pageable_device_local_memory::Device::new(&instance, &device)
+            });
             let g16 = instance
                 .get_physical_device_properties(physical)
                 .device_name_as_c_str()
                 .is_ok_and(|name| name.to_bytes().windows(4).any(|w| w == b"(G16"))
                 && std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0");
-            let calibrated = calibrate
-                .then(|| ash::khr::calibrated_timestamps::Device::new(&instance, &device));
+            let calibrated = calibrate.then(|| {
+                ash::khr::calibrated_timestamps::Device::new(&instance, &device)
+            });
             // The kernels index subgroups as 32 lanes. Where the default
             // width differs, 32 is requested per pipeline (the feature is
             // enabled with the rest of the queried Vulkan 1.3 features);
@@ -1103,15 +1134,14 @@ impl Dev {
             );
             // With required_subgroup_size(32), Vulkan also caps the workgroup
             // size at 32 * maxComputeWorkgroupSubgroups.
-            let max_workgroup_invocations = if subgroup32 {
-                max_workgroup_invocations.min(
-                    32usize.saturating_mul(
+            let max_workgroup_invocations =
+                if subgroup32 {
+                    max_workgroup_invocations.min(32usize.saturating_mul(
                         v13_props.max_compute_workgroup_subgroups as usize,
-                    ),
-                )
-            } else {
-                max_workgroup_invocations
-            };
+                    ))
+                } else {
+                    max_workgroup_invocations
+                };
 
             let iq_luts = match IqLuts::new(&device, memory_type) {
                 Ok(luts) => luts,
@@ -1262,7 +1292,9 @@ impl Dev {
         let pipeline = unsafe {
             self.device.create_compute_pipelines(vk::PipelineCache::null(), &info, None)
         }
-        .map_err(|(_, e)| anyhow!("creating the pipeline of {name} at {local:?}: {e}"))?[0];
+        .map_err(|(_, e)| {
+            anyhow!("creating the pipeline of {name} at {local:?}: {e}")
+        })?[0];
         let elapsed_ns = started.elapsed().as_nanos() as u64;
         self.pipelines
             .lock()
@@ -1302,18 +1334,18 @@ impl Dev {
                 Err(e) => {
                     self.device.destroy_buffer(buffer, None);
                     if e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
-                        && let Some(hint) =
-                            aurora_mem_limit_hint(self.allocated.load(Ordering::Relaxed), len)
+                        && let Some(hint) = aurora_mem_limit_hint(
+                            self.allocated.load(Ordering::Relaxed),
+                            len,
+                        )
                     {
                         bail!("failed to allocate {len}-byte buffer: {e} ({hint})");
                     }
                     bail!("failed to allocate {len}-byte buffer: {e}");
                 }
             };
-            let mapped = self
-                .device
-                .bind_buffer_memory(buffer, memory, 0)
-                .and_then(|()| {
+            let mapped =
+                self.device.bind_buffer_memory(buffer, memory, 0).and_then(|()| {
                     self.device.map_memory(
                         memory,
                         0,
@@ -1392,7 +1424,8 @@ impl Dev {
             )
             .result()
             .context("querying the memory types of host memory")?;
-            let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
+            let mut external =
+                vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
             let buffer = self.device.create_buffer(
                 &vk::BufferCreateInfo::default()
                     .size(size)
@@ -1435,7 +1468,10 @@ impl Dev {
                 Ok(memory) => memory,
                 Err(e) => {
                     self.device.destroy_buffer(buffer, None);
-                    bail!("failed to import {size} bytes of host memory at {:p}: {e}", ptr.as_ptr());
+                    bail!(
+                        "failed to import {size} bytes of host memory at {:p}: {e}",
+                        ptr.as_ptr()
+                    );
                 }
             };
             if let Err(e) = self.device.bind_buffer_memory(buffer, memory, 0) {
@@ -1510,7 +1546,8 @@ impl Dev {
                 .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let mut export =
                 vk::ExportMemoryAllocateInfo::default().handle_types(handle_type);
-            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+            let mut dedicated =
+                vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
             let mut alloc = vk::MemoryAllocateInfo::default()
                 .allocation_size(requirements.size)
                 .memory_type_index(self.memory_type)
@@ -1523,13 +1560,13 @@ impl Dev {
                 Ok(m) => m,
                 Err(e) => {
                     self.device.destroy_buffer(buffer, None);
-                    bail!("failed to allocate {size}-byte exportable dma-buf buffer: {e}");
+                    bail!(
+                        "failed to allocate {size}-byte exportable dma-buf buffer: {e}"
+                    );
                 }
             };
-            let mapped = self
-                .device
-                .bind_buffer_memory(buffer, memory, 0)
-                .and_then(|()| {
+            let mapped =
+                self.device.bind_buffer_memory(buffer, memory, 0).and_then(|()| {
                     self.device.map_memory(
                         memory,
                         0,
@@ -1612,11 +1649,15 @@ impl Dev {
         let dmabuf_size = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END) };
         let alloc_size = if dmabuf_size > 0 {
             let s = u64::try_from(dmabuf_size)?;
-            ensure!(s >= len as u64, "dma-buf size {s} is smaller than requested {len} bytes");
+            ensure!(
+                s >= len as u64,
+                "dma-buf size {s} is smaller than requested {len} bytes"
+            );
             s
         } else {
             // SAFETY: sysconf has no preconditions.
-            let page = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as usize;
+            let page =
+                (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as usize;
             len.next_multiple_of(page) as u64
         };
         let handle_type = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
@@ -1670,7 +1711,8 @@ impl Dev {
             let mut import = vk::ImportMemoryFdInfoKHR::default()
                 .handle_type(handle_type)
                 .fd(fd.as_raw_fd());
-            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+            let mut dedicated =
+                vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
             let mut alloc = vk::MemoryAllocateInfo::default()
                 .allocation_size(alloc_size)
                 .memory_type_index(memory_type_index)
@@ -1738,7 +1780,9 @@ impl FileMapping {
     /// size, and all of them inside the file.
     fn new(file: &std::fs::File, offset: u64, len: usize) -> Result<Self> {
         use std::os::fd::AsRawFd;
-        let end = offset.checked_add(len as u64).ok_or_else(|| anyhow!("mapping past 2^64"))?;
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| anyhow!("mapping past 2^64"))?;
         ensure!(end <= file.metadata()?.len(), "mapping past the end of the file");
         // SAFETY: a new mapping the kernel places; checked below.
         let ptr = unsafe {
@@ -2199,6 +2243,10 @@ struct Submission {
     pass: u64,
     fence_value: u64,
     feedback: Arc<Feedback>,
+    /// Abandonment hooks held armed until every item in this submission has
+    /// been scheduled cleanly (so a mid-pass Vulkan submit fault cancels any
+    /// queued host-side requests instead of stranding their worker).
+    on_abandon: AbandonHooks,
     /// Profile mode: the pass's label.
     profile: Option<&'static str>,
 }
@@ -2217,7 +2265,12 @@ enum Then {
     /// submitted `(vk::Fence, has_wait, external semaphores)` batches retained
     /// until each batch's fence confirms every wait and signal semaphore
     /// operation has completed.
-    Fence(Arc<Feedback>, Option<f64>, u64, Vec<(vk::Fence, bool, Vec<ExternalSemaphore>)>),
+    Fence(
+        Arc<Feedback>,
+        Option<f64>,
+        u64,
+        Vec<(vk::Fence, bool, Vec<ExternalSemaphore>)>,
+    ),
     /// The trace: the command buffer of this slot completed.
     Seen(u32),
 }
@@ -2254,7 +2307,8 @@ impl ProfileStamps {
         let (period_ns, bits) = unsafe {
             let physical = dev.physical;
             let properties = dev.instance.get_physical_device_properties(physical);
-            let families = dev.instance.get_physical_device_queue_family_properties(physical);
+            let families =
+                dev.instance.get_physical_device_queue_family_properties(physical);
             (
                 f64::from(properties.limits.timestamp_period),
                 families[dev.queue_family as usize].timestamp_valid_bits,
@@ -2293,7 +2347,8 @@ impl ProfileStamps {
             )?;
             device.reset_query_pool(self.pool, 0, 2);
         }
-        let ticks = (stamps[1] & self.mask).wrapping_sub(stamps[0] & self.mask) & self.mask;
+        let ticks =
+            (stamps[1] & self.mask).wrapping_sub(stamps[0] & self.mask) & self.mask;
         Ok(ticks as f64 * self.period_ns * 1e-9)
     }
 }
@@ -2349,7 +2404,8 @@ impl TraceStamps {
     fn offset(&self, dev: &Dev) -> Option<f64> {
         let fns = dev.calibrated.as_ref()?;
         let domains = [
-            vk::CalibratedTimestampInfoKHR::default().time_domain(vk::TimeDomainKHR::DEVICE),
+            vk::CalibratedTimestampInfoKHR::default()
+                .time_domain(vk::TimeDomainKHR::DEVICE),
             vk::CalibratedTimestampInfoKHR::default()
                 .time_domain(vk::TimeDomainKHR::CLOCK_MONOTONIC),
         ];
@@ -2374,8 +2430,9 @@ impl TraceStamps {
             );
             dev.device.reset_query_pool(self.pool, Self::query(slot), 2);
         }
-        let secs =
-            |stamp: [u64; 2]| (stamp[1] != 0).then(|| stamp[0] as f64 * self.period_ns * 1e-9);
+        let secs = |stamp: [u64; 2]| {
+            (stamp[1] != 0).then(|| stamp[0] as f64 * self.period_ns * 1e-9)
+        };
         (secs(stamps[0]), secs(stamps[1]))
     }
 }
@@ -2402,7 +2459,8 @@ impl Submitter {
             let pass = submission.pass;
             trace::event("taken", "", pass, 0, 0);
             let mut pending_waits: Vec<ExternalSemaphore> = Vec::new();
-            let mut ext_batches: Vec<(vk::Fence, bool, Vec<ExternalSemaphore>)> = Vec::new();
+            let mut ext_batches: Vec<(vk::Fence, bool, Vec<ExternalSemaphore>)> =
+                Vec::new();
             let mut idx = 0usize;
             while idx < submission.items.len() {
                 if self.fault.is_set() {
@@ -2416,7 +2474,9 @@ impl Submitter {
                         // Attach any immediately following external signals to this submit
                         // so a `SYNC_FILE` export reflects this command buffer's fence directly.
                         let mut ext_signals: Vec<ExternalSemaphore> = Vec::new();
-                        while let Some(Item::SignalExternal(sem)) = submission.items.get(idx + 1) {
+                        while let Some(Item::SignalExternal(sem)) =
+                            submission.items.get(idx + 1)
+                        {
                             ext_signals.push(sem.clone());
                             idx += 1;
                         }
@@ -2441,23 +2501,27 @@ impl Submitter {
                                 }
                                 if self.profile && self.wait_completed(self.serial) {
                                     let gpu_secs = match &self.stamps {
-                                        Some(stamps) => match stamps.take(&self.dev.device) {
-                                            Ok(secs) => secs,
-                                            Err(e) => {
-                                                self.fault.record(format!(
-                                                    "profile timestamps: {e:#}"
-                                                ));
-                                                0.0
+                                        Some(stamps) => {
+                                            match stamps.take(&self.dev.device) {
+                                                Ok(secs) => secs,
+                                                Err(e) => {
+                                                    self.fault.record(format!(
+                                                        "profile timestamps: {e:#}"
+                                                    ));
+                                                    0.0
+                                                }
                                             }
-                                        },
+                                        }
                                         None => {
-                                            let floor = PROFILE_FLOOR_NS.load(Ordering::Relaxed)
+                                            let floor = PROFILE_FLOOR_NS
+                                                .load(Ordering::Relaxed)
                                                 as f64
                                                 * 1e-9;
                                             (host_secs() - at - floor).max(0.0)
                                         }
                                     };
-                                    kernels.push(profile::KernelSample { name, gpu_secs });
+                                    kernels
+                                        .push(profile::KernelSample { name, gpu_secs });
                                 }
                             }
                         }
@@ -2480,7 +2544,8 @@ impl Submitter {
                         // Standalone signal with no preceding Cmd: submit an empty barrier
                         // batch carrying any pending waits and this signal semaphore.
                         let ext_signals = [sem.clone()];
-                        match self.submit_sync_only(pass, &pending_waits, &ext_signals) {
+                        match self.submit_sync_only(pass, &pending_waits, &ext_signals)
+                        {
                             Ok(Some(batch)) => ext_batches.push(batch),
                             Ok(None) => {}
                             Err(e) => self.fault.record(format!("{e:#}")),
@@ -2497,6 +2562,9 @@ impl Submitter {
                     Err(e) => self.fault.record(format!("{e:#}")),
                 }
                 pending_waits.clear();
+            }
+            if !self.fault.is_set() {
+                submission.on_abandon.disarm();
             }
             // All `vkQueueSubmit` calls for this pass have returned (or faulted):
             // wake callers of `PendingPass::wait_submitted` so they can export
@@ -2574,8 +2642,8 @@ impl Submitter {
     ) -> Result<Option<(vk::Fence, bool, Vec<ExternalSemaphore>)>> {
         if ext_waits.is_empty() && ext_signals.is_empty() {
             let values = [serial];
-            let mut timeline =
-                vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default()
+                .signal_semaphore_values(&values);
             let semaphores = [self.dev.completed];
             let info = [vk::SubmitInfo::default()
                 .command_buffers(cmds)
@@ -2614,7 +2682,9 @@ impl Submitter {
             let guard = sem.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if is_signal {
                 ensure!(
-                    guard.in_flight == 0 && !guard.exportable_signal && !guard.wait_ready,
+                    guard.in_flight == 0
+                        && !guard.exportable_signal
+                        && !guard.wait_ready,
                     "cannot signal ExternalSemaphore while still in flight, holding an unexported signal, or holding an imported wait payload"
                 );
             } else {
@@ -2631,11 +2701,11 @@ impl Submitter {
         // (Vulkan does not order two semaphore signals within the same batch).
         // SAFETY: valid device handle.
         let fence = unsafe {
-            self.dev
-                .device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
+            self.dev.device.create_fence(&vk::FenceCreateInfo::default(), None)
         }
-        .map_err(|e| anyhow!("creating external-semaphore submission fence failed: {e}"))?;
+        .map_err(|e| {
+            anyhow!("creating external-semaphore submission fence failed: {e}")
+        })?;
 
         let raw_waits: Vec<vk::Semaphore> =
             ext_waits.iter().map(|s| s.inner.semaphore).collect();
@@ -2662,7 +2732,8 @@ impl Submitter {
         // SAFETY: this thread alone uses the queue; every external semaphore is
         // locked in `guards` and kept alive by the returned batch until `fence`
         // signals in the watcher.
-        let submit_res = unsafe { self.dev.device.queue_submit(self.dev.queue, &info, fence) };
+        let submit_res =
+            unsafe { self.dev.device.queue_submit(self.dev.queue, &info, fence) };
         match submit_res {
             Ok(()) => {
                 let has_wait = !ext_waits.is_empty();
@@ -2757,7 +2828,8 @@ fn wait_completed(dev: &Arc<Dev>, fault: &Fault, serial: u64) -> bool {
         match unsafe { dev.device.wait_semaphores(&info, slice_ns) } {
             Ok(()) => return true,
             Err(vk::Result::TIMEOUT) => {
-                if (fault.is_set() || dev.ext_wait_in_flight.load(Ordering::Acquire) > 0)
+                if (fault.is_set()
+                    || dev.ext_wait_in_flight.load(Ordering::Acquire) > 0)
                     && started.elapsed() > GATE_PATIENCE
                 {
                     let message = format!(
@@ -2819,10 +2891,24 @@ fn watch(
                     let (start, end) = stamps.take(&dev, slot);
                     let slot = u64::from(slot);
                     if let Some(start) = start {
-                        trace::event_at(start + calibration.0, "gpu_start", "", 0, slot, serial);
+                        trace::event_at(
+                            start + calibration.0,
+                            "gpu_start",
+                            "",
+                            0,
+                            slot,
+                            serial,
+                        );
                     }
                     if let Some(end) = end {
-                        trace::event_at(end + calibration.0, "gpu_end", "", 0, slot, serial);
+                        trace::event_at(
+                            end + calibration.0,
+                            "gpu_end",
+                            "",
+                            0,
+                            slot,
+                            serial,
+                        );
                     }
                 }
             }
@@ -2838,9 +2924,12 @@ fn watch(
                     let wait_start = Instant::now();
                     let wait_res = loop {
                         let unconfirmed = dev.queue_unconfirmed.load(Ordering::Acquire);
-                        let slice_ns = if unconfirmed { 50_000_000 } else { 1_000_000_000 };
+                        let slice_ns =
+                            if unconfirmed { 50_000_000 } else { 1_000_000_000 };
                         // SAFETY: `vk_fence` was submitted by `Submitter::queue_submit`.
-                        match unsafe { dev.device.wait_for_fences(&[vk_fence], true, slice_ns) } {
+                        match unsafe {
+                            dev.device.wait_for_fences(&[vk_fence], true, slice_ns)
+                        } {
                             Ok(()) => break Ok(()),
                             Err(vk::Result::TIMEOUT) => {
                                 if unconfirmed || wait_start.elapsed() > GATE_PATIENCE {
@@ -3054,7 +3143,10 @@ impl MetalContext {
         let floor = samples[SAMPLES / 2];
         PROFILE_FLOOR_NS.store((floor * 1e9) as u64, Ordering::Relaxed);
         if std::env::var_os("LILY_VK_PROFILE_LOG").is_some() {
-            eprintln!("vulkan: the profile takes {:.1} us off every dispatch", floor * 1e6);
+            eprintln!(
+                "vulkan: the profile takes {:.1} us off every dispatch",
+                floor * 1e6
+            );
         }
         Ok(())
     }
@@ -3136,18 +3228,29 @@ impl MetalContext {
             .with_context(|| format!("opening {} for mapping", path.display()))?;
         if let Some(host) = &self.dev.host_import {
             // SAFETY: sysconf has no preconditions.
-            let page = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize).max(host.alignment);
+            let page = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize)
+                .max(host.alignment);
             let base = offset - offset % page as u64;
             let inner = usize::try_from(offset - base)?;
-            let mapped = FileMapping::new(&file, base, (inner + len).next_multiple_of(page))
-                .and_then(|mapping| {
-                    // SAFETY: the buffer owns the mapping it is made over.
-                    unsafe { self.dev.import_host(mapping.ptr, inner + len, Some(mapping)) }
-                });
+            let mapped =
+                FileMapping::new(&file, base, (inner + len).next_multiple_of(page))
+                    .and_then(|mapping| {
+                        // SAFETY: the buffer owns the mapping it is made over.
+                        unsafe {
+                            self.dev.import_host(
+                                mapping.ptr,
+                                inner + len,
+                                Some(mapping),
+                            )
+                        }
+                    });
             match mapped {
                 Ok(buf) => return Ok((buf, inner)),
                 Err(e) if std::env::var_os("LILY_TRACE_MAPPED").is_some() => {
-                    eprintln!("mapped buffer of {}: reading instead: {e:#}", path.display());
+                    eprintln!(
+                        "mapped buffer of {}: reading instead: {e:#}",
+                        path.display()
+                    );
                 }
                 Err(_) => {}
             }
@@ -3159,10 +3262,14 @@ impl MetalContext {
         let buf = self.dev.new_buffer(inner + len, false)?;
         // SAFETY: the buffer was just allocated with `inner + len` bytes.
         let bytes = unsafe {
-            core::slice::from_raw_parts_mut(buf.contents().as_ptr().cast::<u8>(), inner + len)
+            core::slice::from_raw_parts_mut(
+                buf.contents().as_ptr().cast::<u8>(),
+                inner + len,
+            )
         };
-        file.read_exact_at(bytes, base)
-            .with_context(|| format!("reading {} bytes of {}", inner + len, path.display()))?;
+        file.read_exact_at(bytes, base).with_context(|| {
+            format!("reading {} bytes of {}", inner + len, path.display())
+        })?;
         Ok((buf, inner))
     }
 
@@ -3175,7 +3282,11 @@ impl MetalContext {
     /// # Safety
     ///
     /// As on Metal.
-    pub unsafe fn new_buffer_no_copy(&self, ptr: NonNull<c_void>, len: usize) -> Result<Buffer> {
+    pub unsafe fn new_buffer_no_copy(
+        &self,
+        ptr: NonNull<c_void>,
+        len: usize,
+    ) -> Result<Buffer> {
         if self.dev.host_import.is_none() {
             bail!(
                 "the Vulkan device has no buffers over host memory \
@@ -3189,7 +3300,9 @@ impl MetalContext {
     /// Vulkan physical device name reported by the driver.
     pub fn device_name(&self) -> String {
         // SAFETY: valid instance and physical device handles.
-        let props = unsafe { self.dev.instance.get_physical_device_properties(self.dev.physical) };
+        let props = unsafe {
+            self.dev.instance.get_physical_device_properties(self.dev.physical)
+        };
         props
             .device_name_as_c_str()
             .map(|c| c.to_string_lossy().into_owned())
@@ -3233,7 +3346,10 @@ impl MetalContext {
     /// Allocates a zero-initialized GPU buffer and exports its backing pages as
     /// a Linux `dma-buf` fd (`VK_KHR_external_memory_fd` +
     /// `VK_EXT_external_memory_dma_buf`).
-    pub fn new_buffer_exportable_dma_buf(&self, len: usize) -> Result<(Buffer, OwnedFd)> {
+    pub fn new_buffer_exportable_dma_buf(
+        &self,
+        len: usize,
+    ) -> Result<(Buffer, OwnedFd)> {
         self.dev.new_buffer_exportable_dma_buf(len, true)
     }
 
@@ -3431,6 +3547,7 @@ impl MetalContext {
     fn submit(
         &self,
         items: Vec<Item>,
+        on_abandon: AbandonHooks,
         feedback: &Arc<Feedback>,
         label: &'static str,
         pass: u64,
@@ -3446,6 +3563,7 @@ impl MetalContext {
                 pass,
                 fence_value,
                 feedback: feedback.clone(),
+                on_abandon,
                 profile: self.profile.then_some(label),
             })
             .map_err(|_| anyhow!("the submitter thread is gone"))?;
@@ -3764,9 +3882,12 @@ pub enum Grid {
 }
 
 fn barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
-    let stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+    let stages =
+        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
     let barriers = [vk::MemoryBarrier::default()
-        .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+        .src_access_mask(
+            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+        )
         .dst_access_mask(
             vk::AccessFlags::SHADER_READ
                 | vk::AccessFlags::SHADER_WRITE
@@ -3788,10 +3909,13 @@ fn barrier(device: &ash::Device, cmd: vk::CommandBuffer) {
 }
 
 fn barrier_indirect(device: &ash::Device, cmd: vk::CommandBuffer) {
-    let src_stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+    let src_stages =
+        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
     let dst_stages = src_stages | vk::PipelineStageFlags::DRAW_INDIRECT;
     let barriers = [vk::MemoryBarrier::default()
-        .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+        .src_access_mask(
+            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+        )
         .dst_access_mask(
             vk::AccessFlags::SHADER_READ
                 | vk::AccessFlags::SHADER_WRITE
@@ -3844,7 +3968,8 @@ impl<'a> ComputePass<'a> {
             if let Some(stamps) = &self.ctx.trace_stamps {
                 // The first of the pass, or of its part behind a wait or a
                 // signal.
-                let first = !matches!(self.program.borrow().last(), Some(Item::Cmd(..)));
+                let first =
+                    !matches!(self.program.borrow().last(), Some(Item::Cmd(..)));
                 if trace::stamp_all() || first {
                     // SAFETY: the command buffer is recording.
                     unsafe {
@@ -3920,7 +4045,8 @@ impl<'a> ComputePass<'a> {
         } else {
             self.ctx.batch.0
         };
-        let full = self.open.borrow().as_ref().is_some_and(|seg| seg.dispatches >= limit);
+        let full =
+            self.open.borrow().as_ref().is_some_and(|seg| seg.dispatches >= limit);
         if full { self.close_segment(false) } else { Ok(()) }
     }
 
@@ -4076,7 +4202,8 @@ impl<'a> ComputePass<'a> {
             }
             if let Some(recording) = recording {
                 let (driver, whole) = self.trace_ns.get();
-                self.trace_ns.set((driver + recording.elapsed().as_nanos() as u64, whole));
+                self.trace_ns
+                    .set((driver + recording.elapsed().as_nanos() as u64, whole));
             }
             seg.dispatches += 1;
             seg.kernel = kernel.name;
@@ -4160,14 +4287,19 @@ impl<'a> ComputePass<'a> {
                     0,
                     push,
                 );
-                device.cmd_dispatch_indirect(seg.cmd, indirect.0.buffer, indirect.1 as u64);
+                device.cmd_dispatch_indirect(
+                    seg.cmd,
+                    indirect.0.buffer,
+                    indirect.1 as u64,
+                );
             }
             if serial {
                 barrier(device, seg.cmd);
             }
             if let Some(recording) = recording {
                 let (driver, whole) = self.trace_ns.get();
-                self.trace_ns.set((driver + recording.elapsed().as_nanos() as u64, whole));
+                self.trace_ns
+                    .set((driver + recording.elapsed().as_nanos() as u64, whole));
             }
             seg.dispatches += 1;
             seg.kernel = kernel.name;
@@ -4197,7 +4329,9 @@ impl<'a> ComputePass<'a> {
                 .dst_offset(dst_offset as u64)
                 .size(len as u64)];
             // SAFETY: ranges validated by the caller against the buffer sizes.
-            unsafe { device.cmd_copy_buffer(seg.cmd, src.buffer, dst.buffer, &regions) };
+            unsafe {
+                device.cmd_copy_buffer(seg.cmd, src.buffer, dst.buffer, &regions)
+            };
             if serial {
                 barrier(device, seg.cmd);
             }
@@ -4358,7 +4492,8 @@ impl<'a> ComputePass<'a> {
                 barrier_indirect(&self.ctx.dev.device, seg.cmd);
                 if let Some(recording) = recording {
                     let (driver, whole) = self.trace_ns.get();
-                    self.trace_ns.set((driver + recording.elapsed().as_nanos() as u64, whole));
+                    self.trace_ns
+                        .set((driver + recording.elapsed().as_nanos() as u64, whole));
                 }
             }
         }
@@ -4376,7 +4511,8 @@ impl<'a> ComputePass<'a> {
                 barrier(&self.ctx.dev.device, seg.cmd);
                 if let Some(recording) = recording {
                     let (driver, whole) = self.trace_ns.get();
-                    self.trace_ns.set((driver + recording.elapsed().as_nanos() as u64, whole));
+                    self.trace_ns
+                        .set((driver + recording.elapsed().as_nanos() as u64, whole));
                 }
             }
         }
@@ -4473,9 +4609,26 @@ impl DetachedPass {
     /// The pass again, on the context it was encoded on.
     pub fn attach(self, ctx: &MetalContext) -> Result<EncodedPass<'_>> {
         ensure!(Arc::ptr_eq(&self.dev, &ctx.dev), "a pass of another context");
-        let DetachedPass { dev: _, program, done, milestone, slot, on_abandon, label, trace } =
-            self;
-        Ok(EncodedPass { ctx, program, done, milestone, slot, on_abandon, label, trace })
+        let DetachedPass {
+            dev: _,
+            program,
+            done,
+            milestone,
+            slot,
+            on_abandon,
+            label,
+            trace,
+        } = self;
+        Ok(EncodedPass {
+            ctx,
+            program,
+            done,
+            milestone,
+            slot,
+            on_abandon,
+            label,
+            trace,
+        })
     }
 }
 
@@ -4484,7 +4637,16 @@ impl<'a> EncodedPass<'a> {
     /// writes must be the same ones, alive, when it is committed: the caller
     /// keeps what tells it so ([`MetalContext::passes_begun`]).
     pub fn detach(self) -> DetachedPass {
-        let EncodedPass { ctx, program, done, milestone, slot, on_abandon, label, trace } = self;
+        let EncodedPass {
+            ctx,
+            program,
+            done,
+            milestone,
+            slot,
+            on_abandon,
+            label,
+            trace,
+        } = self;
         DetachedPass {
             dev: ctx.dev.clone(),
             program,
@@ -4499,11 +4661,27 @@ impl<'a> EncodedPass<'a> {
 
     /// Submits without blocking.
     pub fn commit(self) -> Result<PendingPass<'a>> {
-        let EncodedPass { ctx, program, done, milestone, slot, on_abandon, label, trace } = self;
+        let EncodedPass {
+            ctx,
+            program,
+            done,
+            milestone,
+            slot,
+            on_abandon,
+            label,
+            trace,
+        } = self;
         let feedback = Arc::new(Feedback::default());
-        let fence_value = ctx.submit(program, &feedback, label, trace)?;
-        on_abandon.disarm();
-        Ok(PendingPass { ctx, fence_value, done, milestone, feedback, slot: Some(slot), trace })
+        let fence_value = ctx.submit(program, on_abandon, &feedback, label, trace)?;
+        Ok(PendingPass {
+            ctx,
+            fence_value,
+            done,
+            milestone,
+            feedback,
+            slot: Some(slot),
+            trace,
+        })
     }
 }
 
