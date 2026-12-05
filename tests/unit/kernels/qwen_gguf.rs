@@ -1963,6 +1963,36 @@ fn sgemm_part_matches_cpu_for_every_type_and_column_offset() {
 }
 
 #[test]
+fn sgemm_part_small_odd_k_tail_matches_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(7139);
+    // K = 288 exercises K >= 256 with K % 64 == 32 on the 2-way K-split small tile.
+    let (m, n, k) = (19usize, 43usize, 288usize);
+    for ty in [GgmlType::Q8_0, GgmlType::Bf16, GgmlType::Iq4Nl] {
+        let raw = random_blocks(&mut rng, ty, n * k);
+        let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
+        let dec = decode(ty, &raw);
+        let (x, tx) = bf16_input(&ctx, &mut rng, m * k);
+        for out_dtype in [DType::BF16, DType::F32] {
+            let y = Tensor::zeros(&ctx, &[m, n], out_dtype).unwrap();
+            run(&ctx, |p| sgemm_part(&ctx, p, &tx, &w, &y, m, k, n, 0).unwrap());
+            let got = y.to_f32().unwrap();
+            let mut expect = Vec::with_capacity(m * n);
+            for r in 0..m {
+                let xr = &x[r * k..(r + 1) * k];
+                for c in 0..n {
+                    expect.push(dot(&dec[c * k..(c + 1) * k], xr));
+                }
+            }
+            let out_rms = (expect.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+                / expect.len() as f64)
+                .sqrt();
+            assert_close(&got, &expect, 0.03 * out_rms as f32 + 1e-3, 1.5e-2);
+        }
+    }
+}
+
+#[test]
 fn moe_grouped_sgemm_matches_gathers_across_tile_regimes() {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(7132);

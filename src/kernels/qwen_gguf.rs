@@ -1607,14 +1607,20 @@ pub fn moe_verify_grouped(
     )
 }
 
-fn sgemm_m8_name(ty: GgmlType) -> Option<&'static str> {
-    Some(match ty {
-        GgmlType::Q4K => "qg_sgemm_q4_k_m8",
-        GgmlType::Q5K => "qg_sgemm_q5_k_m8",
-        GgmlType::Q6K => "qg_sgemm_q6_k_m8",
-        GgmlType::Q8_0 => "qg_sgemm_q8_0_m8",
-        GgmlType::Bf16 => "qg_sgemm_bf16_m8",
-        GgmlType::Iq4Nl => "qg_sgemm_iq4_nl_m8",
+fn sgemm_m8_name(ty: GgmlType, small: bool) -> Option<&'static str> {
+    Some(match (ty, small) {
+        (GgmlType::Q4K, false) => "qg_sgemm_q4_k_m8",
+        (GgmlType::Q5K, false) => "qg_sgemm_q5_k_m8",
+        (GgmlType::Q6K, false) => "qg_sgemm_q6_k_m8",
+        (GgmlType::Q8_0, false) => "qg_sgemm_q8_0_m8",
+        (GgmlType::Bf16, false) => "qg_sgemm_bf16_m8",
+        (GgmlType::Iq4Nl, false) => "qg_sgemm_iq4_nl_m8",
+        (GgmlType::Q4K, true) => "qg_sgemm_small_q4_k_m8",
+        (GgmlType::Q5K, true) => "qg_sgemm_small_q5_k_m8",
+        (GgmlType::Q6K, true) => "qg_sgemm_small_q6_k_m8",
+        (GgmlType::Q8_0, true) => "qg_sgemm_small_q8_0_m8",
+        (GgmlType::Bf16, true) => "qg_sgemm_small_bf16_m8",
+        (GgmlType::Iq4Nl, true) => "qg_sgemm_small_iq4_nl_m8",
         _ => return None,
     })
 }
@@ -1682,8 +1688,8 @@ pub fn sgemm_part(
     );
     let small = n.div_ceil(128) * m.div_ceil(64) < 16 && k >= 256;
     let name =
-        if !small && !ctx.matrix_units() && ctx.matrix8_bf16() && ctx.matrix8_f16() {
-            sgemm_m8_name(w.ty).or_else(|| sgemm_name(w.ty, false))
+        if !ctx.matrix_units() && ctx.matrix8_bf16() && ctx.matrix8_f16() {
+            sgemm_m8_name(w.ty, small).or_else(|| sgemm_name(w.ty, small))
         } else {
             sgemm_name(w.ty, small)
         }
