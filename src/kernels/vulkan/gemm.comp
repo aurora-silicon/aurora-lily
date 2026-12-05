@@ -139,7 +139,7 @@ void main() {
     // all N columns on every row strip.
     uint num_x = gl_NumWorkGroups.x;
     uint num_y = gl_NumWorkGroups.y;
-    if (num_x >= 8u && num_y >= 8u) {
+    if (num_x >= 8u && num_y >= 8u && num_y <= (0xffffffffu / num_x)) {
         const uint SW = 8u;
         uint linear = tile_y * num_x + tile_x;
         uint strip_size = SW * num_y;

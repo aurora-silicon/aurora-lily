@@ -725,6 +725,9 @@ struct Dev {
     /// Whether VK_KHR_cooperative_matrix and shaderFloat16 are enabled with
     /// subgroup 8x8x8 FP16 -> F32 shapes.
     matrix8_f16: bool,
+    /// Whether Vulkan 1.2 `shaderInt8` is enabled: shaders using `unpack8`
+    /// (`OpCapability Int8`) require this feature.
+    shader_int8: bool,
     /// Whether VK_NV_cooperative_matrix2's conversions, reductions and
     /// per-element operations are enabled (the operations on a matrix in
     /// registers that the `_cm2` kernels use).
@@ -958,6 +961,7 @@ impl Dev {
             let mut found = false;
             let mut v12_vulkan_memory_model = false;
             let mut v12_shader_float16 = false;
+            let mut shader_int8 = false;
             let mut next = features.p_next.cast::<vk::BaseOutStructure>();
             while !next.is_null() {
                 if (*next).s_type
@@ -967,6 +971,7 @@ impl Dev {
                     v12_vulkan_memory_model =
                         (*v12_ptr).vulkan_memory_model == vk::TRUE;
                     v12_shader_float16 = (*v12_ptr).shader_float16 == vk::TRUE;
+                    shader_int8 = (*v12_ptr).shader_int8 == vk::TRUE;
                     (*v12_ptr).buffer_device_address_capture_replay = vk::FALSE;
                     (*v12_ptr).buffer_device_address_multi_device = vk::FALSE;
                     found = true;
@@ -1284,6 +1289,7 @@ impl Dev {
                 matrix_units,
                 matrix8_bf16,
                 matrix8_f16,
+                shader_int8,
                 cooperative_matrix_register_ops,
                 g16,
                 subgroup32,
@@ -3520,6 +3526,11 @@ impl MetalContext {
     /// matrices (VK_KHR_cooperative_matrix + shaderFloat16).
     pub fn matrix8_f16(&self) -> bool {
         self.dev.matrix8_f16
+    }
+
+    /// Whether the device supports Vulkan 1.2 `shaderInt8` (`OpCapability Int8`).
+    pub fn shader_int8(&self) -> bool {
+        self.dev.shader_int8
     }
 
     /// Maximum 1D compute workgroup size supported by the device.

@@ -517,6 +517,7 @@ pub fn moe_gate_up(
     let (name, rows_per_group) = if let Some(n) = g16_iq {
         (n, 64)
     } else if g16_kernels_enabled()
+        && ctx.shader_int8()
         && gate.ty == GgmlType::Q8_0
         && gate.cols.is_multiple_of(512)
         && !old_moe()
@@ -647,6 +648,7 @@ pub fn moe_down(
         };
         (n, true, 8)
     } else if g16_kernels_enabled()
+        && ctx.shader_int8()
         && ff == 512
         && m <= 4
         && !old_moe()
@@ -1917,7 +1919,8 @@ pub fn hc_read_gguf(
         "qg_hc_read_up_mix_q6_k_m3",
         "qg_hc_read_up_mix_q6_k_m4",
     ];
-    let down_q8_r1 = down.ty == GgmlType::Q8_0 && ctx.matrix_units();
+    let down_q8_r1 =
+        down.ty == GgmlType::Q8_0 && ctx.matrix_units() && ctx.shader_int8();
     let down_name = match down.ty {
         GgmlType::F16 => DOWN_F16[m - 1],
         GgmlType::Bf16 => DOWN_BF16[m - 1],

@@ -474,6 +474,11 @@ impl MetalContext {
         false
     }
 
+    /// Whether 8-bit integer shader operations are available (always on Metal).
+    pub fn shader_int8(&self) -> bool {
+        true
+    }
+
     /// Maximum 1D compute workgroup size supported by the device.
     pub fn max_workgroup_invocations(&self) -> usize {
         1024

@@ -162,6 +162,7 @@ fn gemm_bf16_nt_prefill_nax_variants_match_cpu() {
         return;
     }
     let mut rng = StdRng::seed_from_u64(7165);
+    let shb = use_shb_gemm();
     for (m, k, n, expect_kernel) in [
         // sk16: N <= 16 (hc_inj, shared_gate, ragged M/N)
         (16, 64, 1, Some("gemm_bf16_nt_nax_sk16")),
@@ -177,10 +178,12 @@ fn gemm_bf16_nt_prefill_nax_variants_match_cpu() {
         (65, 2048, 256, Some("gemm_bf16_nt_nax_sk64")),
         // Wide shapes default to zero-barrier L2-swizzled gemm_bf16_nt_nax
         // (`shb`/`shb4` are opt-in via LILY_GEMM_SHB=1).
-        (128, 128, 512, None),
-        (129, 192, 520, None),
-        (512, 128, 512, None),
-        (520, 128, 520, None),
+        (128, 128, 512, shb.then_some("gemm_bf16_nt_nax_shb4")),
+        (129, 192, 520, shb.then_some("gemm_bf16_nt_nax_shb4")),
+        (512, 128, 512, shb.then_some("gemm_bf16_nt_nax_shb4")),
+        // 9x9 grid (non-multiple-of-8 partial strip) and K-tail (144 % 64 != 0).
+        (520, 128, 520, shb.then_some("gemm_bf16_nt_nax_shb4")),
+        (576, 144, 576, None),
     ] {
         let a = random_vec(&mut rng, m * k);
         let b = random_vec(&mut rng, n * k);
@@ -211,6 +214,37 @@ fn gemm_bf16_nt_prefill_nax_variants_match_cpu() {
             k,
             n,
         );
+        cpu_ref::assert_close(&tc.to_f32().expect("read"), &expected, 2e-2, 2e-2);
+    }
+
+    // Exercise the 8-wide N-strip L2 swizzle with a non-multiple-of-8 9x9 grid
+    // and bias epilogue (`gemm_bf16_nt_bias_nax`).
+    {
+        let (m, k, n) = (576usize, 128usize, 576usize);
+        let a = random_vec(&mut rng, m * k);
+        let b = random_vec(&mut rng, n * k);
+        let bias = random_vec(&mut rng, n);
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let tb = Tensor::from_f32_as_bf16(&ctx, &b, &[n, k]).expect("b");
+        let tbias = Tensor::from_f32_as_bf16(&ctx, &bias, &[n]).expect("bias");
+        let tc = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c");
+        let pass = ctx.begin().expect("pass");
+        gemm_bf16_nt_bias(&ctx, &pass, &ta, &tb, &tbias, &tc)
+            .expect("gemm_bf16_nt_bias");
+        pass.commit_wait().expect("commit");
+        let mut expected = cpu_ref::gemm_nt(
+            &cpu_ref::round_bf16(&a),
+            &cpu_ref::round_bf16(&b),
+            m,
+            k,
+            n,
+        );
+        let bias_r = cpu_ref::round_bf16(&bias);
+        for row in 0..m {
+            for col in 0..n {
+                expected[row * n + col] += bias_r[col];
+            }
+        }
         cpu_ref::assert_close(&tc.to_f32().expect("read"), &expected, 2e-2, 2e-2);
     }
 }
