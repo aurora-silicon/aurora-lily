@@ -118,7 +118,11 @@ fn dispatch_bf16_nt(
     }
     let _ = allow_regroup;
     let (pipeline, tg, m_tile) = if cfg!(target_os = "linux") && !ctx.matrix_units() {
-        (ctx.pipeline("gemm_bf16_nt_scalar", SOURCE, MslVersion::V3_1)?, 256, 64)
+        if ctx.matrix8_bf16() {
+            (ctx.pipeline("gemm_bf16_nt_m8", SOURCE, MslVersion::V3_1)?, 128, 64)
+        } else {
+            (ctx.pipeline("gemm_bf16_nt_scalar", SOURCE, MslVersion::V3_1)?, 256, 64)
+        }
     } else {
         (ctx.pipeline("gemm_bf16_nt_nax", SOURCE, nax_version(ctx)?)?, TILE_THREADS, 64)
     };
@@ -234,7 +238,11 @@ pub fn gemm_bf16_nt_bias(
     let (m, n, k) = validate_tensor_gemm(a, b, c)?;
     ensure!(bias.numel() == n, "bias numel {} != N {n}", bias.numel());
     let (pipeline, tg) = if cfg!(target_os = "linux") && !ctx.matrix_units() {
-        (ctx.pipeline("gemm_bf16_nt_bias_scalar", SOURCE, MslVersion::V3_1)?, 256)
+        if ctx.matrix8_bf16() {
+            (ctx.pipeline("gemm_bf16_nt_bias_m8", SOURCE, MslVersion::V3_1)?, 128)
+        } else {
+            (ctx.pipeline("gemm_bf16_nt_bias_scalar", SOURCE, MslVersion::V3_1)?, 256)
+        }
     } else {
         (
             ctx.pipeline("gemm_bf16_nt_bias_nax", SOURCE, nax_version(ctx)?)?,
