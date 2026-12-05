@@ -244,9 +244,21 @@ impl<'a> PendingRing<'a> {
     /// allowing safe reuse of per-program external semaphores across chunks.
     pub fn drain(&mut self) -> Result<()> {
         let mut first_err: Option<anyhow::Error> = None;
+        let mut drained_flags: Vec<Arc<AtomicBool>> =
+            Vec::with_capacity(self.ane_fences.len());
         while let Some(entry) = self.ane_fences.pop_front() {
+            drained_flags.push(entry.quarantine.clone());
             if let Err(e) = drain_ane_fence(entry) {
                 first_err.get_or_insert(e);
+            }
+        }
+        if first_err.is_some() {
+            // An unsubmitted dependent GPU pass will be dropped without
+            // consuming its imported ANE wait semaphore; quarantine every
+            // projection in the failing batch so no unconsumed payload is
+            // reused on a later request.
+            for flag in drained_flags {
+                flag.store(true, Ordering::Release);
             }
         }
         while let Some(p) = self.in_flight.pop_front() {
@@ -396,6 +408,12 @@ impl AneLinear {
 
     pub fn is_healthy(&self) -> bool {
         !self.quarantined.load(Ordering::Acquire)
+    }
+
+    /// Marks this program's surfaces and external semaphores as quarantined so
+    /// subsequent calls route back to GPU rather than reusing unconfirmed state.
+    pub fn quarantine(&self) {
+        self.quarantined.store(true, Ordering::Release);
     }
 
     fn ensure_healthy(&self) -> Result<()> {

@@ -563,11 +563,7 @@ impl Qwen4AnePrefill {
             )?;
             row_off += cm;
             if row_off < m {
-                // Retire this program's external semaphores before reusing them
-                // for the next sub-chunk.
-                pass.commit_wait()?;
-                ring.drain()?;
-                pass = begin_pass(ctx)?;
+                pass = retire_subchunk(ctx, pass, ring, &begin_pass, proj)?;
             }
         }
         Ok(pass)
@@ -615,9 +611,7 @@ impl Qwen4AnePrefill {
             )?;
             row_off += cm;
             if row_off < m {
-                pass.commit_wait()?;
-                ring.drain()?;
-                pass = begin_pass(ctx)?;
+                pass = retire_subchunk(ctx, pass, ring, &begin_pass, proj)?;
             }
         }
         Ok(pass)
@@ -689,9 +683,7 @@ impl Qwen4AnePrefill {
         proj.finish_bf16(ctx, &pass, &out_view0, handle)?;
         let mut row_off = cm0;
         while row_off < m {
-            pass.commit_wait()?;
-            ring.drain()?;
-            pass = begin_pass(ctx)?;
+            pass = retire_subchunk(ctx, pass, ring, &begin_pass, proj)?;
             let cm = (m - row_off).min(self.chunk_m);
             let in_view = input.view(row_off * in_c, &[cm * in_c])?;
             let out_view = shared_out.view(row_off * out_c, &[cm * out_c])?;
@@ -709,4 +701,25 @@ impl Qwen4AnePrefill {
         }
         Ok(pass)
     }
+}
+
+/// Confirms all in-flight ANE completion fences and prior GPU passes *before*
+/// submitting `pass` at a sub-chunk reuse boundary. Checking ANE completion
+/// first keeps an ANE timeout from stalling inside Borealis's GPU queue
+/// watcher and faulting the Vulkan context; once confirmed signaled,
+/// `pass.commit_wait()` executes the unpack and retires `proj`'s external
+/// semaphores cleanly before the next sub-chunk reuses them.
+fn retire_subchunk<'a>(
+    ctx: &'a MetalContext,
+    pass: ComputePass<'a>,
+    ring: &mut PendingRing<'a>,
+    begin_pass: &impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+    proj: &AneLinear,
+) -> Result<ComputePass<'a>> {
+    if let Err(e) = ring.drain() {
+        proj.quarantine();
+        return Err(e);
+    }
+    pass.commit_wait()?;
+    begin_pass(ctx)
 }

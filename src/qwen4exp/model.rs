@@ -3917,9 +3917,13 @@ impl Qwen4ExpModel {
             let images = vision.map_or(&[][..], |v| v.images);
             self.mtp_catch_up(ctx, &pass, mtp, mst, pos, s, ps, rope, images)?;
         }
+        // Confirm all in-flight ANE completion fences before submitting the
+        // final pass that depends on the last layer's ANE output semaphore so
+        // an ANE timeout cannot fault the Vulkan queue watcher.
+        ring.drain()?;
         s.sync.signal_done(&pass)?;
-        ring.push(pass.commit()?)?;
-        ring.wait_all()
+        pass.commit_wait()?;
+        Ok(())
     }
 
     /// One decoder block over the rows of `ps` on the residual `hyper`

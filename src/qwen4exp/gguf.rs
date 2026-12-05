@@ -2219,6 +2219,10 @@ pub fn load(
                     Some((spare / 8).min(512 << 20))
                 }
             }
+        } else if ane_auto {
+            // Even on an unplanned resident load, cap automatic ANE surface
+            // imports to 1 GiB so they stay bounded before the headroom probe.
+            Some(1 << 30)
         } else {
             None
         };
@@ -2243,32 +2247,92 @@ pub fn load(
     let ane_surface_bytes = 0u64;
     let mut resident_bytes = base_resident_bytes.saturating_add(ane_surface_bytes);
 
-    let planned = if expert_slots.is_some() || memory_limit.is_some() {
-        let store = GgufExpertStore::open(&g, config)?;
-        plan_gguf_expert_buckets(
-            &store,
-            config,
-            resident_bytes,
-            memory_limit,
-            expert_slots,
-            scratch_reserve,
-            plan_session,
-        )?
-        .map(|buckets| (store, buckets))
-    } else {
-        None
+    let plan_buckets =
+        |res_bytes: u64| -> Result<Option<(GgufExpertStore, Vec<usize>)>> {
+            if expert_slots.is_some() || memory_limit.is_some() {
+                let store = GgufExpertStore::open(&g, config)?;
+                Ok(plan_gguf_expert_buckets(
+                    &store,
+                    config,
+                    res_bytes,
+                    memory_limit,
+                    expert_slots,
+                    scratch_reserve,
+                    plan_session,
+                )?
+                .map(|buckets| (store, buckets)))
+            } else {
+                Ok(None)
+            }
+        };
+    let mut planned = match plan_buckets(resident_bytes) {
+        Ok(p) => p,
+        #[cfg(target_os = "linux")]
+        Err(e) if ane_auto && ane_prefill.is_some() => {
+            eprintln!(
+                "qwen4 ane: dropping auto-enabled ANE programs ({e:#}) and retrying plan on GPU"
+            );
+            ane_prefill = None;
+            resident_bytes = base_resident_bytes;
+            plan_buckets(resident_bytes)?
+        }
+        Err(e) => return Err(e),
     };
 
-    // Map resident non-expert weights first so the dynamic expert-slab probe
-    // sees the real GPU allocation headroom before reading experts from disk.
-    let before_map = ctx.current_allocated() as u64;
-    let skip_trunk_experts = planned.as_ref().map(|_| config.num_hidden_layers);
-    let mapped = Mapped::map(ctx, &g, path, first_unused, paged, skip_trunk_experts)?;
-    let vision = match mmproj {
-        Some((mm, v)) => Some(Box::new(super::vision_weights::load_gguf(ctx, &mm, v)?)),
-        None => None,
+    // Map resident weights first so the dynamic expert-slab probe (or the
+    // resident minimum-context headroom check when auto-ANE is active) sees
+    // the real GPU allocation headroom. If automatic ANE surfaces crowd out
+    // resident weights or their minimum context reserve, drop ANE and retry
+    // mapping on GPU alone.
+    let map_with_optional_headroom = |skip: Option<usize>,
+                                      check_resident_headroom: bool|
+     -> Result<(
+        Mapped,
+        Option<Box<super::vision_weights::VisionWeights>>,
+        u64,
+    )> {
+        let before = ctx.current_allocated() as u64;
+        let mapped = Mapped::map(ctx, &g, path, first_unused, paged, skip)?;
+        let vision = match mmproj.as_ref() {
+            Some((mm, v)) => {
+                Some(Box::new(super::vision_weights::load_gguf(ctx, mm, v)?))
+            }
+            None => None,
+        };
+        let used = (ctx.current_allocated() as u64).saturating_sub(before);
+        if check_resident_headroom {
+            let rem = base_resident_bytes.saturating_sub(used);
+            let need = rem.saturating_add(scratch_reserve).saturating_add(plan_session);
+            if need > 0 {
+                probe_gpu_headroom(ctx, need)?;
+            }
+        }
+        Ok((mapped, vision, used))
     };
-    let mapped_bytes = (ctx.current_allocated() as u64).saturating_sub(before_map);
+    let skip_trunk_experts = planned.as_ref().map(|_| config.num_hidden_layers);
+    #[cfg(target_os = "linux")]
+    let check_resident_headroom =
+        planned.is_none() && ane_auto && ane_prefill.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let check_resident_headroom = false;
+    let (mapped, vision, mapped_bytes) = match map_with_optional_headroom(
+        skip_trunk_experts,
+        check_resident_headroom,
+    ) {
+        Ok(res) => res,
+        #[cfg(target_os = "linux")]
+        Err(e) if ane_auto && ane_prefill.is_some() => {
+            eprintln!(
+                "qwen4 ane: dropping auto-enabled ANE programs ({e:#}) and retrying model mapping on GPU"
+            );
+            ane_prefill = None;
+            resident_bytes = base_resident_bytes;
+            planned = plan_buckets(resident_bytes)?;
+            let retry_skip = planned.as_ref().map(|_| config.num_hidden_layers);
+            map_with_optional_headroom(retry_skip, false)?
+        }
+        Err(e) => return Err(e),
+    };
     let remaining_resident = base_resident_bytes.saturating_sub(mapped_bytes);
 
     let mut effective_limit = memory_limit;
