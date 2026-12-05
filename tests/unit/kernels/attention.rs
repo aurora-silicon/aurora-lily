@@ -1643,108 +1643,169 @@ fn sdpa_decode_split64_rejects_bad_shapes_before_dispatch() {
     }
 }
 
-/// Tiled causal prompt attention (`sdpa_prefill_tiled`) against the CPU
-/// reference across exact boundary shapes (`m * group` at 15 vs 16), ragged
-/// tiles not divisible by 32 or 16, group sizes 1, 4, 6, 8, and nonzero bases.
+/// Register-tiled causal prompt attention (`sdpa_prefill_tiled`) against the
+/// CPU reference across odd and even query counts, group sizes 1..=8, nonzero
+/// bases, and exact cache fills (`base + m == max_seq`).
 #[cfg(target_os = "linux")]
 #[test]
 fn sdpa_prefill_tiled_matches_cpu_and_boundary() {
     let tiled = SDPA_PREFILL_TILED_KERNEL;
     let rows = SDPA_PREFILL_ROWS_KERNEL;
-    // Boundary around SDPA_PREFILL_TILED_MIN_ROWS (2): m = 1 vs m = 2.
+    // Direct rows check at m = 1 and m = 2 confirms `sdpa_prefill_with`
+    // dispatches the named kernel without redirecting to tiled.
     check_sdpa_prefill_with(rows, 1, 4, 1, 256, 64, 7, 101);
     check_sdpa_prefill_with(rows, 2, 4, 1, 256, 64, 7, 102);
-    // Direct tiled tests covering tiny, ragged, multi-tile, and deep bases.
+    // Direct tiled tests covering tiny, odd/even, multi-row, deep bases, and
+    // exact cache fills (`base + m == max_seq`).
     check_sdpa_prefill_with(tiled, 1, 6, 6, 256, 512, 300, 103);
+    check_sdpa_prefill_with(tiled, 2, 4, 1, 256, 9, 7, 109);
     check_sdpa_prefill_with(tiled, 6, 24, 4, 256, 64, 9, 104);
-    check_sdpa_prefill_with(tiled, 16, 8, 1, 256, 64, 0, 105);
-    check_sdpa_prefill_with(tiled, 33, 12, 2, 256, 96, 47, 106);
+    check_sdpa_prefill_with(tiled, 16, 8, 1, 256, 16, 0, 105);
+    check_sdpa_prefill_with(tiled, 33, 12, 2, 256, 80, 47, 106);
     check_sdpa_prefill_with(tiled, 65, 16, 4, 256, 256, 19, 107);
     check_sdpa_prefill_with(tiled, 129, 16, 2, 256, 256, 33, 108);
 }
 
 /// Fused `sdpa_decode_split64_gated` is bit-for-bit identical to
 /// `sdpa_decode_split64` followed by `qwen36::attn_gate` across single-split
-/// and multi-split contexts.
+/// and multi-split contexts, for both typed and `_bits` pipelines, and rejects
+/// empty caches and non-BF16 scratch tensors.
 #[cfg(target_os = "linux")]
 #[test]
 fn sdpa_decode_split64_gated_matches_unfused_bitwise() {
     let ctx = MetalContext::new().expect("metal context");
     let splits = sdpa_split64_bits_scratch_splits(2048);
-    for (nq, kvh) in [(16, 4), (24, 4), (16, 2)] {
-        let d = 256usize;
-        let max_seq = 1200usize;
-        let partials = Tensor::zeros(&ctx, &[nq * splits * d], DType::F32).expect("p");
-        let stats = Tensor::zeros(&ctx, &[nq * splits * 2], DType::F32).expect("s");
-        for len in [1usize, 7, 64, 65, 300, 1100] {
-            let mut rng = StdRng::seed_from_u64(200 + (nq * 31 + len) as u64);
-            let q: Vec<f32> =
-                (0..nq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
-            let k: Vec<f32> =
-                (0..kvh * max_seq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
-            let v: Vec<f32> =
-                (0..kvh * max_seq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
-            let qg: Vec<f32> =
-                (0..nq * 2 * d).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
-            let tq = Tensor::from_f32_as_bf16(&ctx, &q, &[nq, d]).expect("q");
-            let tk = Tensor::from_f32_as_bf16(&ctx, &k, &[kvh, max_seq, d]).expect("k");
-            let tv = Tensor::from_f32_as_bf16(&ctx, &v, &[kvh, max_seq, d]).expect("v");
-            let tqg = Tensor::from_f32(&ctx, &qg, &[nq * 2 * d]).expect("qg");
-            let out_unfused = Tensor::zeros(&ctx, &[nq, d], DType::BF16).expect("out");
-            let out_scratch = Tensor::zeros(&ctx, &[nq, d], DType::BF16).expect("scr");
-            let y_unfused = Tensor::zeros(&ctx, &[nq * d], DType::F32).expect("yu");
-            let y_fused = Tensor::zeros(&ctx, &[nq * d], DType::F32).expect("yf");
-            let scale = 1.0 / (d as f32).sqrt();
-            let pass = ctx.begin().expect("pass");
-            sdpa_decode_split64(
-                &ctx,
-                &pass,
-                &tq,
-                &tk,
-                &tv,
-                &out_unfused,
-                len,
-                scale,
-                (&partials, &stats),
-            )
-            .expect("unfused sdpa");
-            pass.memory_barrier().expect("barrier");
-            crate::kernels::qwen36::attn_gate(
-                &ctx,
-                &pass,
-                &out_unfused,
-                &tqg,
-                &y_unfused,
-                1,
-                nq,
-            )
-            .expect("attn_gate");
-            pass.memory_barrier().expect("barrier");
-            sdpa_decode_split64_gated(
-                &ctx,
-                &pass,
-                &tq,
-                &tk,
-                &tv,
-                &tqg,
-                &y_fused,
-                &out_scratch,
-                len,
-                scale,
-                (&partials, &stats),
-            )
-            .expect("fused sdpa");
-            pass.commit_wait().expect("commit");
-            let u: Vec<u32> =
-                y_unfused.to_f32().unwrap().iter().map(|f| f.to_bits()).collect();
-            let f: Vec<u32> =
-                y_fused.to_f32().unwrap().iter().map(|f| f.to_bits()).collect();
-            assert_eq!(
-                u, f,
-                "nq={nq} kvh={kvh} len={len}: fused combine+gate differed"
-            );
+    for force_bits in [false, true] {
+        FORCE_BITS.set(force_bits);
+        for (nq, kvh) in [(16, 4), (24, 4), (16, 2)] {
+            let d = 256usize;
+            let max_seq = 1200usize;
+            let partials =
+                Tensor::zeros(&ctx, &[nq * splits * d], DType::F32).expect("p");
+            let stats = Tensor::zeros(&ctx, &[nq * splits * 2], DType::F32).expect("s");
+            for len in [1usize, 7, 64, 65, 300, 1100] {
+                let mut rng = StdRng::seed_from_u64(200 + (nq * 31 + len) as u64);
+                let q: Vec<f32> =
+                    (0..nq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+                let k: Vec<f32> = (0..kvh * max_seq * d)
+                    .map(|_| rng.gen_range(-1.0f32..1.0))
+                    .collect();
+                let v: Vec<f32> = (0..kvh * max_seq * d)
+                    .map(|_| rng.gen_range(-1.0f32..1.0))
+                    .collect();
+                let qg: Vec<f32> =
+                    (0..nq * 2 * d).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+                let tq = Tensor::from_f32_as_bf16(&ctx, &q, &[nq, d]).expect("q");
+                let tk =
+                    Tensor::from_f32_as_bf16(&ctx, &k, &[kvh, max_seq, d]).expect("k");
+                let tv =
+                    Tensor::from_f32_as_bf16(&ctx, &v, &[kvh, max_seq, d]).expect("v");
+                let tqg = Tensor::from_f32(&ctx, &qg, &[nq * 2 * d]).expect("qg");
+                let out_unfused =
+                    Tensor::zeros(&ctx, &[nq, d], DType::BF16).expect("out");
+                let out_scratch =
+                    Tensor::zeros(&ctx, &[nq, d], DType::BF16).expect("scr");
+                let y_unfused = Tensor::zeros(&ctx, &[nq * d], DType::F32).expect("yu");
+                let y_fused = Tensor::zeros(&ctx, &[nq * d], DType::F32).expect("yf");
+                let scale = 1.0 / (d as f32).sqrt();
+                let pass = ctx.begin().expect("pass");
+                sdpa_decode_split64(
+                    &ctx,
+                    &pass,
+                    &tq,
+                    &tk,
+                    &tv,
+                    &out_unfused,
+                    len,
+                    scale,
+                    (&partials, &stats),
+                )
+                .expect("unfused sdpa");
+                pass.memory_barrier().expect("barrier");
+                crate::kernels::qwen36::attn_gate(
+                    &ctx,
+                    &pass,
+                    &out_unfused,
+                    &tqg,
+                    &y_unfused,
+                    1,
+                    nq,
+                )
+                .expect("attn_gate");
+                pass.memory_barrier().expect("barrier");
+                sdpa_decode_split64_gated(
+                    &ctx,
+                    &pass,
+                    &tq,
+                    &tk,
+                    &tv,
+                    &tqg,
+                    &y_fused,
+                    &out_scratch,
+                    len,
+                    scale,
+                    (&partials, &stats),
+                )
+                .expect("fused sdpa");
+                pass.commit_wait().expect("commit");
+                let u: Vec<u32> =
+                    y_unfused.to_f32().unwrap().iter().map(|f| f.to_bits()).collect();
+                let f: Vec<u32> =
+                    y_fused.to_f32().unwrap().iter().map(|f| f.to_bits()).collect();
+                assert_eq!(
+                    u, f,
+                    "force_bits={force_bits} nq={nq} kvh={kvh} len={len}: fused combine+gate differed"
+                );
+            }
         }
     }
+    FORCE_BITS.set(false);
+    // Guard checks: len == 0 and non-BF16 out_scratch are rejected before dispatch.
+    let (nq, kvh, d, max_seq) = (4usize, 1usize, 256usize, 64usize);
+    let partials = Tensor::zeros(&ctx, &[nq * splits * d], DType::F32).expect("p");
+    let stats = Tensor::zeros(&ctx, &[nq * splits * 2], DType::F32).expect("s");
+    let tq = Tensor::zeros(&ctx, &[nq, d], DType::BF16).expect("q");
+    let tk = Tensor::zeros(&ctx, &[kvh, max_seq, d], DType::BF16).expect("k");
+    let tv = Tensor::zeros(&ctx, &[kvh, max_seq, d], DType::BF16).expect("v");
+    let tqg = Tensor::zeros(&ctx, &[nq * 2 * d], DType::F32).expect("qg");
+    let y = Tensor::zeros(&ctx, &[nq * d], DType::F32).expect("y");
+    let scr_bf16 = Tensor::zeros(&ctx, &[nq, d], DType::BF16).expect("scr");
+    let scr_f32 = Tensor::zeros(&ctx, &[nq, d], DType::F32).expect("scr_f32");
+    let pass = ctx.begin().expect("pass");
+    assert!(
+        sdpa_decode_split64_gated(
+            &ctx,
+            &pass,
+            &tq,
+            &tk,
+            &tv,
+            &tqg,
+            &y,
+            &scr_bf16,
+            0,
+            1.0 / (d as f32).sqrt(),
+            (&partials, &stats),
+        )
+        .is_err(),
+        "len == 0 must fail"
+    );
+    assert!(
+        sdpa_decode_split64_gated(
+            &ctx,
+            &pass,
+            &tq,
+            &tk,
+            &tv,
+            &tqg,
+            &y,
+            &scr_f32,
+            8,
+            1.0 / (d as f32).sqrt(),
+            (&partials, &stats),
+        )
+        .is_err(),
+        "non-BF16 out_scratch must fail"
+    );
 }
 
 /// Interleaved A/B timing of `sdpa_prefill_rows` (baseline) vs

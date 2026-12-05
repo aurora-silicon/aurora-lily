@@ -1623,15 +1623,28 @@ fn gdn_out_sg128_matches_cpu_across_row_counts() {
     }
 }
 
-/// Boundary test for `attn_prep`: exercises both the legacy path (`rot = 32`,
-/// not a multiple of 64) and the zero-barrier subgroup path (`rot = 64, 128,
-/// 256`) against the f64 CPU reference.
+/// Boundary and bit-identity test for `attn_prep`: exercises both the legacy
+/// path (`rot = 32`, not a multiple of 64) and the zero-barrier subgroup path
+/// (`rot = 64, 128, 192, 256`) against ggml's cumulative-angle CPU reference
+/// and verifies 0-ULP bit-identity between `qwen36_attn_prep_sg` and
+/// `qwen36_attn_prep`.
 #[test]
 fn attn_prep_sg_matches_cpu_across_rot_boundary() {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(92);
     let (m, nq, nkv, d, base, eps, pos0) = (5, 8, 2, HEAD_DIM, 1e7f32, 1e-6, 513);
-    for rot in [32usize, 64, 128, 256] {
+    let p_old = ctx
+        .pipeline(
+            crate::kernels::attention::bits(
+                &ctx,
+                "qwen36_attn_prep",
+                "qwen36_attn_prep_bits",
+            ),
+            SOURCE,
+            MslVersion::V3_1,
+        )
+        .unwrap();
+    for rot in [32usize, 64, 128, 192, 256] {
         let qg = f32s(&mut rng, m * nq * 2 * d, -2.0, 2.0);
         let kx = f32s(&mut rng, m * nkv * d, -2.0, 2.0);
         let vx = f32s(&mut rng, m * nkv * d, -2.0, 2.0);
@@ -1645,12 +1658,13 @@ fn attn_prep_sg_matches_cpu_across_rot_boundary() {
                 .map(|(&v, &w)| v as f64 / (ms + eps).sqrt() * w as f64)
                 .collect();
             let mut r = n.clone();
+            let theta_scale = (base as f64).powf(-2.0 / rot as f64);
+            let mut theta = pos as f64;
             for i in 0..rot / 2 {
-                let theta =
-                    pos as f64 * (base as f64).powf(-2.0 * i as f64 / rot as f64);
                 let (c, s) = (theta.cos(), theta.sin());
                 r[i] = n[i] * c - n[i + rot / 2] * s;
                 r[i + rot / 2] = n[i] * s + n[i + rot / 2] * c;
+                theta *= theta_scale;
             }
             r.iter().map(|&v| v as f32).collect()
         };
@@ -1680,6 +1694,46 @@ fn attn_prep_sg_matches_cpu_across_rot_boundary() {
         assert_close(&qo.to_f32().unwrap(), &q_r, 1e-3, 8e-3);
         assert_close(&ko.to_f32().unwrap(), &k_r, 1e-3, 8e-3);
         assert_close(&vo.to_f32().unwrap(), &vx, 1e-3, 8e-3);
+
+        if rot.is_multiple_of(64) {
+            let qo_old = zeros(&ctx, m * nq * d, DType::BF16);
+            let ko_old = zeros(&ctx, m * nkv * d, DType::BF16);
+            let vo_old = zeros(&ctx, m * nkv * d, DType::BF16);
+            run(&ctx, |pass| {
+                pass.dispatch_at(
+                    &p_old,
+                    &[
+                        qg_t.binding(),
+                        k_t.binding(),
+                        v_t.binding(),
+                        qn_t.binding(),
+                        kn_t.binding(),
+                        qo_old.binding(),
+                        ko_old.binding(),
+                        vo_old.binding(),
+                    ],
+                    &[
+                        &u32_bytes(nq),
+                        &u32_bytes(nkv),
+                        &u32_bytes(pos0),
+                        &u32_bytes(rot),
+                        &f32_bytes(base),
+                        &f32_bytes(eps as f32),
+                    ],
+                    Grid::Threadgroups {
+                        groups: (m, nq + nkv, 1),
+                        threadgroup: (HEAD_DIM, 1, 1),
+                    },
+                )
+                .unwrap();
+            });
+            let to_bits = |x: &Tensor| -> Vec<u32> {
+                x.to_f32().unwrap().iter().map(|v| v.to_bits()).collect()
+            };
+            assert_eq!(to_bits(&qo), to_bits(&qo_old), "rot={rot}: Q differed");
+            assert_eq!(to_bits(&ko), to_bits(&ko_old), "rot={rot}: K differed");
+            assert_eq!(to_bits(&vo), to_bits(&vo_old), "rot={rot}: V differed");
+        }
     }
 }
 

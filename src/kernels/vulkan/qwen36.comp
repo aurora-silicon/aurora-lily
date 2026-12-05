@@ -217,10 +217,11 @@ void main() {
 // 128, 192, 256): one 32-lane subgroup per 256-element head, 4 heads per
 // 128-thread workgroup. Because `half_rot = rot / 2` is a multiple of 32,
 // both elements of every NeoX rotary pair `(pair, pair + half_rot)` live in
-// the same lane's registers, eliminating `shared normed[256]`, both
-// barriers, and the O(pair) serial angle loop. Grid (ceil(m * (NQ + NKV) / 4)),
-// 128 threads. Same buffers as `qwen36_attn_prep`; params: 8 NQ, 9 NKV,
-// 10 pos0, 11 rot, 12 base, 13 eps, 14 m.
+// the same lane's registers, eliminating `shared normed[256]` and both
+// barriers while keeping ggml's cumulative rotary angle recurrence so the
+// output is bit-identical to `qwen36_attn_prep`. Grid
+// (ceil(m * (NQ + NKV) / 4)), 128 threads. Same buffers as `qwen36_attn_prep`;
+// params: 8 NQ, 9 NKV, 10 pos0, 11 rot, 12 base, 13 eps, 14 m.
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_qwen36_attn_prep_sg) || defined(KERNEL_qwen36_attn_prep_sg_bits)
 void main() {
@@ -242,13 +243,13 @@ void main() {
     const uint kh = head - NQ;
     float x[8];
     if (is_q) {
-        const uint64_t q_src = arg(0) + 4u * uint64_t((t * NQ + head) * 2u * D);
+        const uint64_t q_src = arg(0) + 4u * (uint64_t(t) * NQ + head) * (2u * D);
         F32 qs = F32(q_src);
         [[unroll]] for (uint j = 0u; j < 8u; j++) {
             x[j] = qs.v[32u * j + lane];
         }
     } else {
-        const uint64_t kv_off = uint64_t(t * NKV + kh) * D;
+        const uint64_t kv_off = (uint64_t(t) * NKV + kh) * D;
         F32 ks = F32(arg(1) + 4u * kv_off);
         F32 vs = F32(arg(2) + 4u * kv_off);
         const uint64_t vo = arg(7) + 2u * kv_off;
@@ -270,24 +271,52 @@ void main() {
         nj = nj * nw.v[32u * j + lane];
         n[j] = nj;
     }
-    const uint hr_sg = rot >> 6u; // half_rot / 32
-    const float fpos = float(pos0 + t);
-    const float inv_rot = -2.0 / float(rot);
-    for (uint j = 0u; j < hr_sg; j++) {
-        const uint pair = 32u * j + lane;
-        const float theta = fpos * pow(base, float(pair) * inv_rot);
-        const float c = cos(theta);
-        const float s = sin(theta);
-        const float lo = n[j];
-        const float hi = n[j + hr_sg];
-        precise float rlo = lo * c - hi * s;
-        precise float rhi = lo * s + hi * c;
-        n[j] = rlo;
-        n[j + hr_sg] = rhi;
+    // Keep ggml's cumulative `theta *= theta_scale` recurrence and constant
+    // indices into `n[8]` so the array stays in registers and the output is
+    // bit-identical to `qwen36_attn_prep`.
+    const uint hr_sg = rot >> 6u; // half_rot / 32 (1, 2, 3, or 4)
+    const float theta_scale = pow(base, -2.0 / float(rot));
+    float theta = float(pos0 + t);
+    for (uint p = 0u; p < lane; p++) theta *= theta_scale;
+#define ROTATE_PAIR(LO_I, HI_I)                 \
+    {                                           \
+        const float c = cos(theta);             \
+        const float s = sin(theta);             \
+        const float lo = n[LO_I];               \
+        const float hi = n[HI_I];               \
+        precise float rlo = lo * c - hi * s;    \
+        precise float rhi = lo * s + hi * c;    \
+        n[LO_I] = rlo;                          \
+        n[HI_I] = rhi;                          \
     }
+#define ADVANCE_32()                            \
+    [[unroll]] for (uint p = 0u; p < 32u; p++) theta *= theta_scale;
+    if (hr_sg == 1u) {
+        ROTATE_PAIR(0u, 1u)
+    } else if (hr_sg == 2u) {
+        ROTATE_PAIR(0u, 2u)
+        ADVANCE_32()
+        ROTATE_PAIR(1u, 3u)
+    } else if (hr_sg == 3u) {
+        ROTATE_PAIR(0u, 3u)
+        ADVANCE_32()
+        ROTATE_PAIR(1u, 4u)
+        ADVANCE_32()
+        ROTATE_PAIR(2u, 5u)
+    } else if (hr_sg == 4u) {
+        ROTATE_PAIR(0u, 4u)
+        ADVANCE_32()
+        ROTATE_PAIR(1u, 5u)
+        ADVANCE_32()
+        ROTATE_PAIR(2u, 6u)
+        ADVANCE_32()
+        ROTATE_PAIR(3u, 7u)
+    }
+#undef ROTATE_PAIR
+#undef ADVANCE_32
     const uint64_t dst = is_q
-        ? (arg(5) + 2u * uint64_t(t * NQ + head) * D)
-        : (arg(6) + 2u * uint64_t(t * NKV + kh) * D);
+        ? (arg(5) + 2u * (uint64_t(t) * NQ + head) * D)
+        : (arg(6) + 2u * (uint64_t(t) * NKV + kh) * D);
     [[unroll]] for (uint j = 0u; j < 8u; j++) {
         BF16_STORE(dst, 32u * j + lane, n[j]);
     }
