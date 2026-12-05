@@ -2154,14 +2154,14 @@ bool qg_sg_decode16_f16(uint64_t row, uint k0, uint kh, out f16vec4 w16[4]) {
     const uint64_t b = row + uint64_t(k0 >> 8u) * 144u;
     const uint j = (k0 >> 5u) & 7u;
     const vec2 factors = glm53_q4k_factors(b, j);
-    const f16vec4 sc_h = f16vec4(float16_t(factors.x));
-    const f16vec4 mn_h = f16vec4(float16_t(-factors.y));
+    const vec4 sc_f = vec4(factors.x);
+    const vec4 mn_f = vec4(-factors.y);
     const uvec4 q = U32x4(b + 16u + 32u * (j >> 1u) + 16u * kh).v[0] >> (4u * (j & 1u));
     [[unroll]] for (uint i = 0u; i < 4u; i++) {
         const uint qw = q[i];
         const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (qw & 0x000f000fu))) - f16vec2(1024.0);
         const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((qw >> 8u) & 0x000f000fu))) - f16vec2(1024.0);
-        w16[i] = fma(sc_h, f16vec4(q02.x, q13.x, q02.y, q13.y), mn_h);
+        w16[i] = f16vec4(fma(sc_f, vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), mn_f));
     }
     return qg16_f32_oob_range(factors.x, 0x45000000u, 0x33800000u)
         || qg16_f32_oob_range(factors.y, 0x46ff0000u, 0x33800000u);
@@ -2173,8 +2173,8 @@ bool qg_sg_decode16_f16(uint64_t row, uint k0, uint kh, out f16vec4 w16[4]) {
     const uint dd = U32(b).v[0];
     const float scale = glm53_h2f(dd & 0xffffu) * float(sc);
     const float minv = glm53_h2f(dd >> 16u) * float(mn);
-    const f16vec4 sc_h = f16vec4(float16_t(scale));
-    const f16vec4 mn_h = f16vec4(float16_t(-minv));
+    const vec4 sc_f = vec4(scale);
+    const vec4 mn_f = vec4(-minv);
     const uvec4 q = U32x4(b + 48u + (j >> 1u) * 32u + 16u * kh).v[0] >> ((j & 1u) * 4u);
     const uvec4 h = U32x4(b + 16u + 16u * kh).v[0] >> j;
     const uvec4 c = (q & 0x0f0f0f0fu) | ((h << 4u) & 0x10101010u);
@@ -2182,7 +2182,7 @@ bool qg_sg_decode16_f16(uint64_t row, uint k0, uint kh, out f16vec4 w16[4]) {
         const uint cw = c[i];
         const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (cw & 0x001f001fu))) - f16vec2(1024.0);
         const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((cw >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
-        w16[i] = fma(sc_h, f16vec4(q02.x, q13.x, q02.y, q13.y), mn_h);
+        w16[i] = f16vec4(fma(sc_f, vec4(float(q02.x), float(q13.x), float(q02.y), float(q13.y)), mn_f));
     }
     return qg16_f32_oob_range(scale, 0x44800000u, 0x33800000u)
         || qg16_f32_oob_range(minv, 0x46ff0000u, 0x33800000u);

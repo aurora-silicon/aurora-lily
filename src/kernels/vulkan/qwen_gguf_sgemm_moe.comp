@@ -170,7 +170,8 @@ void qsm_store_out(uint64_t addr, float val) {
 #ifdef QSM_GATE_UP
     if (arg_u32(13) != 0u) {
         const float g = bf16_value(U16(addr).v[0]);
-        U16(addr).v[0] = bf16_bits((g / (1.0 + exp(-g))) * val);
+        const float u = bf16_value(bf16_bits(val));
+        U16(addr).v[0] = bf16_bits((g / (1.0 + exp(-g))) * u);
     } else {
         U16(addr).v[0] = bf16_bits(val);
     }
@@ -504,14 +505,14 @@ bool qsm_decode_h16_half(
     const uint64_t b = row + uint64_t(t >> 3u) * 144u;
     const uint j = t & 7u;
     const vec2 factors = glm53_q4k_factors(b, j);
-    const f16vec4 sc_h = f16vec4(float16_t(factors.x));
-    const f16vec4 mn_h = f16vec4(float16_t(-factors.y));
+    const vec4 sc_f = vec4(factors.x);
+    const vec4 mn_f = vec4(-factors.y);
     const uvec4 q = U32x4(b + 16u + 32u * (j >> 1u) + 16u * kh).v[0] >> (4u * (j & 1u));
     f16vec4 ws[4];
     [[unroll]] for (uint i = 0u; i < 4u; i++) {
         const f16vec2 lo = uint16BitsToFloat16(unpack16(0x64006400u | (q[i] & 0x000f000fu))) - f16vec2(1024.0);
         const f16vec2 hi = uint16BitsToFloat16(unpack16(0x64006400u | ((q[i] >> 8u) & 0x000f000fu))) - f16vec2(1024.0);
-        ws[i] = fma(sc_h, f16vec4(lo.x, hi.x, lo.y, hi.y), mn_h);
+        ws[i] = f16vec4(fma(sc_f, vec4(float(lo.x), float(hi.x), float(lo.y), float(hi.y)), mn_f));
     }
     w0 = ws[0]; w1 = ws[1]; w2 = ws[2]; w3 = ws[3];
     return qsm_f32_oob_range(factors.x, 0x45000000u, 0x33800000u)
@@ -524,8 +525,8 @@ bool qsm_decode_h16_half(
     const uint dd = U32(b).v[0];
     const float scale = glm53_h2f(dd & 0xffffu) * float(sc);
     const float minv = glm53_h2f(dd >> 16u) * float(mn);
-    const f16vec4 sc_h = f16vec4(float16_t(scale));
-    const f16vec4 mn_h = f16vec4(float16_t(-minv));
+    const vec4 sc_f = vec4(scale);
+    const vec4 mn_f = vec4(-minv);
     const uvec4 q = U32x4(b + 48u + (j >> 1u) * 32u + 16u * kh).v[0] >> ((j & 1u) * 4u);
     const uvec4 h = U32x4(b + 16u + 16u * kh).v[0] >> j;
     const uvec4 c = (q & 0x0f0f0f0fu) | ((h << 4u) & 0x10101010u);
@@ -533,7 +534,7 @@ bool qsm_decode_h16_half(
     [[unroll]] for (uint i = 0u; i < 4u; i++) {
         const f16vec2 lo = uint16BitsToFloat16(unpack16(0x64006400u | (c[i] & 0x001f001fu))) - f16vec2(1024.0);
         const f16vec2 hi = uint16BitsToFloat16(unpack16(0x64006400u | ((c[i] >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
-        ws[i] = fma(sc_h, f16vec4(lo.x, hi.x, lo.y, hi.y), mn_h);
+        ws[i] = f16vec4(fma(sc_f, vec4(float(lo.x), float(hi.x), float(lo.y), float(hi.y)), mn_f));
     }
     w0 = ws[0]; w1 = ws[1]; w2 = ws[2]; w3 = ws[3];
     return qsm_f32_oob_range(scale, 0x44800000u, 0x33800000u)

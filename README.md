@@ -245,8 +245,8 @@ long text, images, and 16-frame video (`5.2–5.8 TFLOPS` sustained on a fanless
 
 Measured on a 16-inch M1 Max (64 GB, Linux, Mesa Borealis,
 [#38](https://github.com/aurora-silicon/aurora-lily/issues/38)) and on a 16 GB
-M1 MacBook Air (J313, 8-core fanless GPU, Linux `7.3.0-daily6+`, Mesa Borealis,
-2026-12-04):
+M1 MacBook Air (J313, 8-core fanless GPU, Linux `7.3.0-daily7+`, Mesa Borealis,
+2026-12-05):
 
 | Model | Machine | Weights | Prefill | Decode, plain | Decode, drafted | Notes |
 |---|---|---|---:|---:|---:|---|

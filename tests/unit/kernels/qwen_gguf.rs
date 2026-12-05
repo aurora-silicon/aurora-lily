@@ -3232,3 +3232,178 @@ fn moe_grouped_sgemm_with_65_pairs_and_oob_activation_is_deterministic() {
         assert_eq!(again, first, "moe_grouped_sgemm drifted on iteration {iter}");
     }
 }
+
+#[test]
+fn moe_grouped_sgemm_rounds_up_to_bf16_before_swiglu() {
+    let ctx = ctx();
+    let (k, ff, h, experts, used) = (64usize, 64usize, 64usize, 1usize, 1usize);
+    let mut gate_f = vec![0.0f32; ff * k];
+    let mut up_f = vec![0.0f32; ff * k];
+    // Row 0: gate dot = 1.0, up dot = 1.0 + 3/1024 = 1.0029296875.
+    // Rounding up to BF16 gives 1.0 -> bf16(silu(1.0) * 1.0) == 0.73046875,
+    // whereas skipping the BF16 round gives 0.734375.
+    gate_f[0] = 1.0;
+    up_f[0] = 1.0;
+    up_f[1] = 1.0;
+    let to_bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_bits().to_le_bytes())
+            .collect()
+    };
+    let wg = QWeight::from_bytes(&ctx, &to_bf16_bytes(&gate_f), GgmlType::Bf16, k, ff)
+        .unwrap();
+    let wu = QWeight::from_bytes(&ctx, &to_bf16_bytes(&up_f), GgmlType::Bf16, k, ff)
+        .unwrap();
+    let wd = QWeight::from_bytes(
+        &ctx,
+        &to_bf16_bytes(&vec![0.0f32; h * ff]),
+        GgmlType::Bf16,
+        ff,
+        h,
+    )
+    .unwrap();
+
+    for m in [1usize, 6, 10] {
+        let mut x_vals = vec![0.0f32; m * k];
+        for r in 0..m {
+            x_vals[r * k] = 1.0;
+            x_vals[r * k + 1] = 3.0 / 1024.0;
+        }
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x_vals, &[m * k]).unwrap();
+        let tsh = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+        let sel = vec![0u32; m * used];
+        let tsel = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&sel),
+            &[m * used],
+            DType::U32,
+        )
+        .unwrap();
+        let tsc = Tensor::from_f32(&ctx, &vec![1.0f32; m * used], &[m * used]).unwrap();
+        let tsg = Tensor::from_f32(&ctx, &vec![0.0f32; m], &[m]).unwrap();
+        let out = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+        let sc = MoeGroupScratch::new(&ctx, m * used, experts, ff, h).unwrap();
+        run(&ctx, |p| {
+            moe_grouped_sgemm(
+                &ctx,
+                p,
+                &wg,
+                &wu,
+                &wd,
+                ff,
+                h,
+                &tx,
+                &tsel,
+                &tsc,
+                SharedAdd { out: &tsh, gate: &tsg },
+                &out,
+                &sc,
+                None,
+                m,
+                used,
+                experts,
+            )
+            .unwrap();
+        });
+        let act = sc.act.to_f32().unwrap();
+        for r in 0..m {
+            assert_eq!(
+                act[r * ff],
+                0.73046875f32,
+                "m={m} row={r}: expected BF16-rounded up product 0.73046875"
+            );
+        }
+    }
+}
+
+#[test]
+fn q4_k_and_q5_k_sgemm_and_moe_preserve_exact_zero_weights() {
+    let ctx = ctx();
+    let (k, n) = (256usize, 256usize);
+    // d = dmin = 1 + 2^-10 (0x3c01), scale = 3, min = 9, q = 3:
+    // exact FP32 value is (3 * d) * 3 - (9 * d) == 0.0, whereas rounding
+    // scale and min separately to FP16 before FMA yields 2^-8.
+    let mut blk_q4 = [0u8; 144];
+    blk_q4[0..2].copy_from_slice(&0x3c01u16.to_le_bytes());
+    blk_q4[2..4].copy_from_slice(&0x3c01u16.to_le_bytes());
+    blk_q4[4..8].fill(3);
+    blk_q4[8..12].fill(9);
+    blk_q4[12..16].fill(0x93);
+    blk_q4[16..144].fill(0x33);
+    let raw_q4: Vec<u8> =
+        std::iter::repeat_n(&blk_q4[..], n).flatten().copied().collect();
+
+    let mut blk_q5 = [0u8; 176];
+    blk_q5[0..2].copy_from_slice(&0x3c01u16.to_le_bytes());
+    blk_q5[2..4].copy_from_slice(&0x3c01u16.to_le_bytes());
+    blk_q5[4..8].fill(3);
+    blk_q5[8..12].fill(9);
+    blk_q5[12..16].fill(0x93);
+    blk_q5[48..176].fill(0x33);
+    let raw_q5: Vec<u8> =
+        std::iter::repeat_n(&blk_q5[..], n).flatten().copied().collect();
+
+    for (ty, raw) in [(GgmlType::Q4K, &raw_q4), (GgmlType::Q5K, &raw_q5)] {
+        let w = QWeight::from_bytes(&ctx, raw, ty, k, n).unwrap();
+        let mut x_vals = vec![0.0f32; 16 * k];
+        for r in 0..16 {
+            x_vals[r * k] = 1.0;
+        }
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x_vals, &[16 * k]).unwrap();
+        let out = Tensor::zeros(&ctx, &[16 * n], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            sgemm_part(&ctx, p, &tx, &w, &out, 16, k, n, 0).unwrap();
+        });
+        for (idx, &v) in out.to_f32().unwrap().iter().enumerate() {
+            assert_eq!(v, 0.0, "{ty:?} dense sgemm index {idx} must stay exact zero");
+        }
+
+        // Also check grouped MoE across both small-tile and 32-row regimes.
+        let raw_d = vec![0u8; n * (k / 256) * ty.block_bytes()];
+        let wd = QWeight::from_bytes(&ctx, &raw_d, ty, n, k).unwrap();
+        for m in [1usize, 10] {
+            let mut mx = vec![0.0f32; m * k];
+            for r in 0..m {
+                mx[r * k] = 1.0;
+            }
+            let tmx = Tensor::from_f32_as_bf16(&ctx, &mx, &[m * k]).unwrap();
+            let tsh = Tensor::zeros(&ctx, &[m * k], DType::BF16).unwrap();
+            let sel = vec![0u32; m];
+            let tsel =
+                Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[m], DType::U32)
+                    .unwrap();
+            let tsc = Tensor::from_f32(&ctx, &vec![1.0f32; m], &[m]).unwrap();
+            let tsg = Tensor::from_f32(&ctx, &vec![0.0f32; m], &[m]).unwrap();
+            let mout = Tensor::zeros(&ctx, &[m * k], DType::BF16).unwrap();
+            let sc = MoeGroupScratch::new(&ctx, m, 1, n, k).unwrap();
+            run(&ctx, |p| {
+                moe_grouped_sgemm(
+                    &ctx,
+                    p,
+                    &w,
+                    &w,
+                    &wd,
+                    n,
+                    k,
+                    &tmx,
+                    &tsel,
+                    &tsc,
+                    SharedAdd { out: &tsh, gate: &tsg },
+                    &mout,
+                    &sc,
+                    None,
+                    m,
+                    1,
+                    1,
+                )
+                .unwrap();
+            });
+            for (idx, &v) in sc.act.to_f32().unwrap().iter().enumerate() {
+                assert_eq!(
+                    v, 0.0,
+                    "{ty:?} grouped MoE m={m} act[{idx}] must stay exact zero"
+                );
+            }
+        }
+    }
+}
