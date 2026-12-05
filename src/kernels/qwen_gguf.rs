@@ -2110,8 +2110,12 @@ pub fn hc_read_f16(
 /// Fused prefill hyper-connection transition (`qg_hc_inject_rmsnorm_inj_q8_0`):
 /// applies `hc_inject_bf16` in place to `hyper`, runs `rmsnorm_grouped_bf16`
 /// into `out_hn`, and computes the next Q8_0 `inject` projection into `out_inj`
-/// (which may alias `prev_inj`) in a single pass. Requires `h % 32 == 0`,
-/// `h <= 2048`, `g <= 4`, `inject.rows <= 4`, and 4-byte-aligned BF16 buffers.
+/// (which may alias `prev_inj` only when `g == ni` at the exact same offset) in
+/// a single pass. Accumulates exact `Q8_0` products (`d * sum(q * y)` in F32),
+/// matching decode `qg_hc_read_down_q8_0` and the CPU reference rather than the
+/// staged M5 prefill `dequant_q8_0 -> BF16 -> matmul` weight truncation.
+/// Requires `h % 32 == 0`, `h <= 2048`, `g <= 4`, `inject.rows <= 4`, and
+/// 4-byte-aligned BF16 buffers.
 #[allow(clippy::too_many_arguments)]
 pub fn hc_inject_rmsnorm_inj_q8_0(
     ctx: &MetalContext,
@@ -2165,6 +2169,32 @@ pub fn hc_inject_rmsnorm_inj_q8_0(
     ensure!(
         inject.t.byte_len() >= ni * inject.row_bytes,
         "hc_inject_rmsnorm_inj_q8_0 inject buffer too small"
+    );
+    let overlaps = |a: &Tensor, a_elems: usize, b: &Tensor, b_elems: usize| -> bool {
+        let (ab, ao) = a.binding();
+        let (bb, bo) = b.binding();
+        let ae = ao + a_elems * 2;
+        let be = bo + b_elems * 2;
+        std::ptr::eq(ab, bb) && ao < be && bo < ae
+    };
+    if overlaps(prev_inj, m * g, out_inj, m * ni) {
+        let (_, prev_off) = prev_inj.binding();
+        let (_, out_off) = out_inj.binding();
+        ensure!(
+            prev_off == out_off && g == ni,
+            "hc_inject_rmsnorm_inj_q8_0 overlapping prev_inj/out_inj requires exact equal-stride alias (g={g}, ni={ni})"
+        );
+    }
+    ensure!(
+        !overlaps(hyper, m * wide, out_hn, m * wide)
+            && !overlaps(branch, m * h, hyper, m * wide)
+            && !overlaps(branch, m * h, out_hn, m * wide)
+            && !overlaps(branch, m * h, out_inj, m * ni)
+            && !overlaps(hyper, m * wide, out_inj, m * ni)
+            && !overlaps(out_hn, m * wide, out_inj, m * ni)
+            && !overlaps(prev_inj, m * g, hyper, m * wide)
+            && !overlaps(prev_inj, m * g, out_hn, m * wide),
+        "hc_inject_rmsnorm_inj_q8_0 disallows overlapping output/input buffers other than exact prev_inj == out_inj"
     );
     let inv_g = 1.0 / g as f32;
     let pipeline =
@@ -2242,6 +2272,19 @@ pub fn rmsnorm_grouped_inj_q8_0(
     ensure!(
         inject.t.byte_len() >= ni * inject.row_bytes,
         "rmsnorm_grouped_inj_q8_0 inject buffer too small"
+    );
+    let overlaps = |a: &Tensor, a_elems: usize, b: &Tensor, b_elems: usize| -> bool {
+        let (ab, ao) = a.binding();
+        let (bb, bo) = b.binding();
+        let ae = ao + a_elems * 2;
+        let be = bo + b_elems * 2;
+        std::ptr::eq(ab, bb) && ao < be && bo < ae
+    };
+    ensure!(
+        !overlaps(hyper, m * wide, out_hn, m * wide)
+            && !overlaps(hyper, m * wide, out_inj, m * ni)
+            && !overlaps(out_hn, m * wide, out_inj, m * ni),
+        "rmsnorm_grouped_inj_q8_0 disallows overlapping output/input buffers"
     );
     let pipeline =
         ctx.pipeline("qg_rmsnorm_grouped_inj_q8_0", SOURCE, MslVersion::V3_1)?;

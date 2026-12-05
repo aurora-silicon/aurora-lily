@@ -1547,18 +1547,7 @@ impl PrefillScratch {
                 Tensor::zeros(ctx, &[rows, width], bf)?
             },
             moe: PrefillMoeScratch::new(ctx, &moe_dims(cfg), m)?,
-            qsa: QsaScratch::new(
-                ctx,
-                cfg,
-                max_seq,
-                (if cfg!(target_os = "linux") && ctx.matrix_units() && max_seq <= 16384
-                {
-                    512
-                } else {
-                    QSA_QUERY_BATCH
-                })
-                .min(m),
-            )?,
+            qsa: QsaScratch::new(ctx, cfg, max_seq, QSA_QUERY_BATCH.min(m))?,
             ple: table.map(|t| PleScratch::new(ctx, cfg, m, t, true)).transpose()?,
             mtp_hyper: with_mtp
                 .then(|| Tensor::zeros(ctx, &[m, cfg.hc_width()], bf))

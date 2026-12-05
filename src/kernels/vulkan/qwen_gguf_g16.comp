@@ -1821,6 +1821,11 @@ void main() {
     }
     sq = subgroupAdd(sq);
     if (lane == 0u) qg_hr_rms[sg] = sq;
+#ifdef KERNEL_qg_hc_inject_rmsnorm_inj_q8_0
+    // Order every subgroup's storage-buffer reads of `prev_inj` before `tid < NI`
+    // writes `out_inj` when the caller aliases `prev_inj == out_inj` (G == NI).
+    memoryBarrierBuffer();
+#endif
     barrier();
 
     if (lane_ok) {
@@ -1839,6 +1844,9 @@ void main() {
         }
     }
 
+    // Accumulate exact Q8_0 products (`d * sum(q * y)` in F32), matching decode
+    // `qg_hc_read_down_q8_0` and the CPU reference rather than the staged M5
+    // prefill `dequant_q8_0 -> BF16 -> matmul` weight truncation.
     for (uint o = 0u; o < NI; ++o) {
         float acc = 0.0;
         if (lane_ok) {

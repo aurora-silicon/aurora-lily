@@ -1256,19 +1256,25 @@ void main() {
         }
         barrier();
 
-        // Parallel online softmax: 16 threads per row (16 rows across 256 threads),
-        // each owning 8 consecutive keys (half of one 16-key block).
+        // Parallel online softmax: 16 lanes per row (2 rows per 32-lane subgroup,
+        // 16 rows across 8 subgroups), each owning 8 consecutive keys. Derive
+        // (row, lane16) from (sg, lane) so subgroupShuffleXor is guaranteed by
+        // Vulkan to stay within a single row; only lane16 == 0 reads and updates
+        // u_row_max[row] / u_row_sum[row] to avoid shared-memory races.
         {
-            uint row = tid >> 4u;
-            uint lane16 = tid & 15u;
+            uint row = (sg << 1u) | (lane >> 4u);
+            uint lane16 = lane & 15u;
+            uint b = lane16 >> 1u;
+            uint hb = lane16 & 1u;
             if (row < n_rows) {
                 uint q_off = row / group;
                 uint j0 = lane16 * 8u;
-                float prev_max = u_row_max[row];
+                float prev_max = (lane16 == 0u) ? u_row_max[row] : 0.0;
+                prev_max = subgroupShuffle(prev_max, lane & 16u);
                 float local = prev_max;
                 uint row_base = (row * QSA_U_BK + j0) >> 2u;
-                vec4 sv0 = u_s_tile[row_base] * scale;
-                vec4 sv1 = u_s_tile[row_base + 1u] * scale;
+                vec4 sv0 = (j0 < step_n) ? (u_s_tile[row_base] * scale) : vec4(-INFINITY);
+                vec4 sv1 = (j0 + 4u < step_n) ? (u_s_tile[row_base + 1u] * scale) : vec4(-INFINITY);
                 float sm[8];
                 [[unroll]] for (uint j = 0u; j < 4u; ++j) {
                     bool ok = ((u_step_qmask[j0 + j] >> q_off) & 1u) != 0u;
@@ -1295,8 +1301,6 @@ void main() {
                     p[j] = e;
                     psum += e;
                 }
-                uint b = lane16 >> 1u;
-                uint hb = lane16 & 1u;
                 u_p_tile[(b * 16u + row) * 4u + 2u * hb + 0u] = qsa_bf16(vec4(p[0], p[2], p[4], p[6]));
                 u_p_tile[(b * 16u + row) * 4u + 2u * hb + 1u] = qsa_bf16(vec4(p[1], p[3], p[5], p[7]));
                 psum += subgroupShuffleXor(psum, 1u);
@@ -1308,6 +1312,9 @@ void main() {
                     u_row_max[row] = mx;
                     u_row_alpha[row] = alpha;
                 }
+            } else {
+                u_p_tile[(b * 16u + row) * 4u + 2u * hb + 0u] = bf16vec4(0.0);
+                u_p_tile[(b * 16u + row) * 4u + 2u * hb + 1u] = bf16vec4(0.0);
             }
         }
         barrier();
@@ -1353,7 +1360,8 @@ void main() {
     [[unroll]] for (uint hh = 0u; hh < 2u; ++hh) {
         uint rr = lane_row + hh;
         if (rr < n_rows) {
-            float inv = 1.0 / u_row_sum[rr];
+            float rsum = u_row_sum[rr];
+            float inv = (rsum > 0.0) ? (1.0 / rsum) : 0.0;
             uint qi_r = q0 + (rr / group);
             uint h_r = kh * group + (rr % group);
             U32x2 o4 = U32x2(out_addr + 2u * (uint64_t(qi_r * NQ + h_r) * QSA_U_D));

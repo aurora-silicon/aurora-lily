@@ -1073,6 +1073,49 @@ fn query_attention_matches_cpu() {
         assert!(got.iter().all(|x| x.is_finite()), "non-finite output");
         cpu_ref::assert_close(&got, &expected, 2e-2, 2e-2);
     }
+
+    // Empty selection at an exact block boundary (n_sel == 0, no tail block)
+    // must yield finite zeros rather than 0 * (1/0) = NaN.
+    {
+        let (group, qb, base_pos, k_max) = (8usize, 2usize, 3usize, 4usize);
+        let nq = kvh * group;
+        let max_seq = base_pos + qb + 4;
+        let q = cpu_ref::round_bf16(&random(&mut rng, qb * nq * d, -1.0, 1.0));
+        let k = cpu_ref::round_bf16(&random(&mut rng, kvh * max_seq * d, -1.0, 1.0));
+        let v = cpu_ref::round_bf16(&random(&mut rng, kvh * max_seq * d, -1.0, 1.0));
+        let sel = vec![0u32; qb * k_max];
+        let n_sel = vec![0u32; qb];
+        let t_q = Tensor::from_f32_as_bf16(&ctx, &q, &[qb, nq, d]).expect("q");
+        let t_k = Tensor::from_f32_as_bf16(&ctx, &k, &[kvh, max_seq, d]).expect("k");
+        let t_v = Tensor::from_f32_as_bf16(&ctx, &v, &[kvh, max_seq, d]).expect("v");
+        let t_sel = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&sel),
+            &[qb, k_max],
+            DType::U32,
+        )
+        .expect("sel");
+        let t_n =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&n_sel), &[qb], DType::U32)
+                .expect("n");
+        let out = Tensor::zeros(&ctx, &[qb, nq, d], DType::BF16).expect("out");
+        let pass = ctx.begin().expect("pass");
+        qsa_attention_query(
+            &ctx, &pass, &t_q, &t_k, &t_v, &t_sel, &t_n, &out, qb, k_max, ratio,
+            base_pos, scale,
+        )
+        .expect("empty query attention");
+        pass.commit_wait().expect("commit");
+        let got = out.to_f32().expect("out");
+        assert!(
+            got.iter().all(|x| x.is_finite()),
+            "empty selection produced non-finite"
+        );
+        assert!(
+            got[..nq * d].iter().all(|&x| x == 0.0),
+            "query 0 at exact block boundary with n_sel == 0 must be zero"
+        );
+    }
 }
 
 /// Per-dispatch GPU time of the per-query sparse attention against the
@@ -1236,14 +1279,16 @@ fn q8_sparse_attention_matches_bf16_over_the_dequantized_cache() {
     use crate::kernels::attention::tests::{kv_like_rows, q8_cache_of};
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(84);
-    // The model's GQA group of 12: the tensor-op tile's second row
-    // fragment and the split kernel's third head group both hold heads.
-    let (kvh, group, d, ratio) = (2usize, 12usize, 256usize, 4usize);
-    let nq = kvh * group;
+    // Cover both GQA group = 12 (q_tile = 1) and group = 8 (q_tile = 2 union merge).
+    let (kvh, d, ratio) = (2usize, 256usize, 4usize);
     let scale = 1.0 / (d as f32).sqrt();
-    for (qb, base_pos, k_max) in
-        [(37usize, 61usize, 6usize), (20, 4093, 512), (1, 5000, 512)]
-    {
+    for (group, qb, base_pos, k_max) in [
+        (12usize, 37usize, 61usize, 6usize),
+        (12, 20, 4093, 512),
+        (12, 1, 5000, 512),
+        (8, 17, 4093, 512),
+    ] {
+        let nq = kvh * group;
         let max_seq = base_pos + qb + 3;
         let q = cpu_ref::round_bf16(&random(&mut rng, qb * nq * d, -1.0, 1.0));
         let k = kv_like_rows(&mut rng, kvh * max_seq, d);

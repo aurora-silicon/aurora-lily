@@ -147,7 +147,16 @@ pub fn ple_conv1d_prefill(
             "{name} must be BF16 [M, C]"
         );
     }
-    if cfg!(target_os = "linux") && m > 64 {
+    let buffers_overlap = |a: &Tensor, b: &Tensor| -> bool {
+        let (ab, ao) = a.binding();
+        let (bb, bo) = b.binding();
+        let ae = ao + a.byte_len();
+        let be = bo + b.byte_len();
+        std::ptr::eq(ab, bb) && ao < be && bo < ae
+    };
+    // The M-tiled kernel reads `x[r - t*dilation]` across rows and tiles without
+    // a rolling copy, so fall back to the rolling kernel if `x` aliases `hyper`.
+    if cfg!(target_os = "linux") && m > 64 && !buffers_overlap(x, hyper) {
         let pipeline =
             ctx.pipeline("ple_conv1d_prefill_tiled_bf16", SOURCE, MslVersion::V3_1)?;
         return pass.dispatch_at(

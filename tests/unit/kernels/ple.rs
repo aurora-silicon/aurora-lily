@@ -182,4 +182,40 @@ fn dilated_conv_prefill_matches_steps_and_cpu() {
             win_out.to_f32().expect("win")
         );
     }
+
+    // In-place `x == hyper` with M > 64 must fall back to the rolling kernel
+    // instead of clobbering earlier rows read by later taps/tiles.
+    {
+        let (m, c, kd, dil) = (65usize, 32usize, 2usize, 1usize);
+        let s = (kd - 1) * dil;
+        let window = cpu_ref::round_bf16(&random(&mut rng, c * s, -1.0, 1.0));
+        let x = cpu_ref::round_bf16(&random(&mut rng, m * c, -1.0, 1.0));
+        let w = cpu_ref::round_bf16(&random(&mut rng, kd * c, -0.5, 0.5));
+        let base = cpu_ref::round_bf16(&random(&mut rng, m * c, -1.0, 1.0));
+        let t_w = Tensor::from_f32_as_bf16(&ctx, &w, &[kd, c]).expect("w");
+        let win_in = Tensor::from_f32_as_bf16(&ctx, &window, &[c, s]).expect("win_in");
+        let win_out = Tensor::zeros(&ctx, &[c, s], DType::BF16).expect("win_out");
+        let t_base = Tensor::from_f32_as_bf16(&ctx, &base, &[m, c]).expect("base");
+        let t_inplace = Tensor::from_f32_as_bf16(&ctx, &x, &[m, c]).expect("inplace");
+        let pass = ctx.begin().expect("pass");
+        ple_conv1d_prefill(
+            &ctx, &pass, &win_in, &win_out, &t_inplace, &t_w, &t_base, &t_inplace, dil,
+        )
+        .expect("in-place prefill");
+        pass.commit_wait().expect("commit");
+        let (conv, expected_window) = cpu_dilated_conv(&window, &x, &w, c, kd, dil);
+        let expected: Vec<f32> = (0..m * c).map(|i| x[i] + base[i] + conv[i]).collect();
+        cpu_ref::assert_close(
+            &t_inplace.to_f32().expect("inplace"),
+            &expected,
+            2e-2,
+            2e-2,
+        );
+        cpu_ref::assert_close(
+            &win_out.to_f32().expect("win"),
+            &expected_window,
+            0.0,
+            0.0,
+        );
+    }
 }

@@ -713,8 +713,8 @@ pub fn qsa_attention_query<'t, 'c>(
     );
     let nq = q.numel() / (qb * d);
     ensure!(
-        nq.is_multiple_of(kvh) && nq / kvh <= QSA_GQA_ROWS,
-        "NQ {nq} over KVH {kvh}: the per-query kernel takes groups of up to {QSA_GQA_ROWS}"
+        nq > 0 && nq.is_multiple_of(kvh) && nq / kvh <= QSA_GQA_ROWS,
+        "NQ {nq} over KVH {kvh}: the per-query kernel takes groups of 1..={QSA_GQA_ROWS}"
     );
     ensure!(out.numel() == q.numel() && out.dtype() == DType::BF16, "out must match q");
     ensure!(

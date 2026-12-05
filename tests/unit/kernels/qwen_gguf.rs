@@ -4190,5 +4190,51 @@ fn hc_inject_rmsnorm_inj_q8_0_matches_unfused_and_cpu() {
         });
         assert_eq!(t_hn_only.raw_bytes(), t_hn_ref.raw_bytes());
         assert_eq!(t_inj_only.raw_bytes(), t_inj_fused.raw_bytes());
+
+        // Compare against the staged dequant_q8_0 -> BF16 -> matmul path as well:
+        // fused keeps exact F32 `d * q` precision (matching decode), so it agrees
+        // with the BF16-rounded staged GEMM within BF16 weight rounding tolerance.
+        let t_w_bf16 = Tensor::zeros(&ctx, &[g, wide], DType::BF16).unwrap();
+        let t_inj_staged = Tensor::zeros(&ctx, &[m, g], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            dequant_bf16(&ctx, p, &inj_w, &t_w_bf16).unwrap();
+            p.memory_barrier().unwrap();
+            crate::kernels::gemm::gemm_bf16_nt_prefill(
+                &ctx,
+                p,
+                &t_hn_ref,
+                &t_w_bf16,
+                &t_inj_staged,
+            )
+            .unwrap();
+        });
+        let staged_inj = t_inj_staged.to_f32().unwrap();
+        for (idx, (&fused, &staged)) in got_inj.iter().zip(&staged_inj).enumerate() {
+            let tol = staged.abs() * 0.02 + 2e-2;
+            assert!(
+                (fused - staged).abs() <= tol,
+                "fused vs staged inj[{idx}] h={h}: fused={fused} staged={staged}"
+            );
+        }
+    }
+
+    // Unequal-stride overlapping prev_inj/out_inj (g = 2, ni = 4, m = 2) must be rejected.
+    {
+        let (h, g, ni, m) = (64usize, 2usize, 4usize, 2usize);
+        let wide = g * h;
+        let raw_inj = vec![0u8; ni * (wide / 32) * 34];
+        let inj_w =
+            QWeight::from_bytes(&ctx, &raw_inj, GgmlType::Q8_0, wide, ni).unwrap();
+        let t_hyper = Tensor::zeros(&ctx, &[m, wide], DType::BF16).unwrap();
+        let t_branch = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+        let t_norm = Tensor::zeros(&ctx, &[wide], DType::BF16).unwrap();
+        let t_hn = Tensor::zeros(&ctx, &[m, wide], DType::BF16).unwrap();
+        let t_aliased = Tensor::zeros(&ctx, &[m, ni], DType::BF16).unwrap();
+        let pass = ctx.begin().unwrap();
+        let err = hc_inject_rmsnorm_inj_q8_0(
+            &ctx, &pass, &t_hyper, &t_branch, &t_aliased, &t_norm, &inj_w, &t_hn,
+            &t_aliased, h, g, eps, w_bias, m,
+        );
+        assert!(err.is_err(), "unequal-stride prev_inj/out_inj alias must be rejected");
     }
 }

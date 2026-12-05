@@ -1408,8 +1408,9 @@ void main() {
 
 // Single-subgroup (32-thread) deterministic expert grouper for small verify
 // batches (`n <= 32`, e.g. m <= 4, top_k <= 8): avoids scanning all E experts
-// and atomic histograms while emitting the exact same tile descriptors and
-// ascending pair order per expert as qg_moe_group[_slots].
+// and atomic histograms. Emits expert tiles in first-seen expert order (rather
+// than ascending expert-ID order) while preserving ascending pair order within
+// each expert and tile, which all consumers accept identically.
 #if defined(KERNEL_qg_moe_group_small) || defined(KERNEL_qg_moe_group_slots_small)
 shared uint qg_gs_e[32];
 void main() {
