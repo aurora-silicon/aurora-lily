@@ -846,6 +846,7 @@ pub fn gated_rmsnorm(
     #[cfg(target_os = "linux")]
     if d == 128
         && rows >= 8
+        && ctx.max_workgroup_invocations() >= 256
         && x.binding().1.is_multiple_of(4)
         && gate.binding().1.is_multiple_of(4)
         && w.binding().1.is_multiple_of(4)

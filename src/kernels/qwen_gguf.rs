@@ -1267,7 +1267,9 @@ pub fn moe_grouped_sgemm_routed(
         .then(|| sgemm_moe_gate_up_m8_name(gate.ty))
         .flatten()
         .or_else(|| sgemm_moe_gate_up_name(gate.ty))
-        .ok_or_else(|| anyhow::anyhow!("no sgemm grouped gate/up over {:?}", gate.ty))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("no sgemm grouped gate/up over {:?}", gate.ty)
+        })?;
     let gate_up = ctx.pipeline(gu_name, SOURCE, MslVersion::V3_1)?;
     // Two single-pass dispatches (pass_mode=0 writes gate BF16 into `sc.act`,
     // pass_mode=1 computes up and fuses `silu(gate) * up` in place) keep only
@@ -2170,12 +2172,21 @@ pub fn hc_inject_rmsnorm_inj_q8_0(
         inject.t.byte_len() >= ni * inject.row_bytes,
         "hc_inject_rmsnorm_inj_q8_0 inject buffer too small"
     );
+    ensure!(
+        hyper.binding().1.is_multiple_of(4)
+            && branch.binding().1.is_multiple_of(4)
+            && norm.binding().1.is_multiple_of(4)
+            && out_hn.binding().1.is_multiple_of(4),
+        "hc_inject_rmsnorm_inj_q8_0 requires 4-byte-aligned hyper/branch/norm/out_hn buffers"
+    );
+    let overlaps_bytes =
+        |a: &Tensor, a_bytes: usize, b: &Tensor, b_bytes: usize| -> bool {
+            let (ab, ao) = a.binding();
+            let (bb, bo) = b.binding();
+            std::ptr::eq(ab, bb) && ao < bo + b_bytes && bo < ao + a_bytes
+        };
     let overlaps = |a: &Tensor, a_elems: usize, b: &Tensor, b_elems: usize| -> bool {
-        let (ab, ao) = a.binding();
-        let (bb, bo) = b.binding();
-        let ae = ao + a_elems * 2;
-        let be = bo + b_elems * 2;
-        std::ptr::eq(ab, bb) && ao < be && bo < ae
+        overlaps_bytes(a, a_elems * 2, b, b_elems * 2)
     };
     if overlaps(prev_inj, m * g, out_inj, m * ni) {
         let (_, prev_off) = prev_inj.binding();
@@ -2185,6 +2196,7 @@ pub fn hc_inject_rmsnorm_inj_q8_0(
             "hc_inject_rmsnorm_inj_q8_0 overlapping prev_inj/out_inj requires exact equal-stride alias (g={g}, ni={ni})"
         );
     }
+    let inj_bytes = ni * inject.row_bytes;
     ensure!(
         !overlaps(hyper, m * wide, out_hn, m * wide)
             && !overlaps(branch, m * h, hyper, m * wide)
@@ -2193,7 +2205,13 @@ pub fn hc_inject_rmsnorm_inj_q8_0(
             && !overlaps(hyper, m * wide, out_inj, m * ni)
             && !overlaps(out_hn, m * wide, out_inj, m * ni)
             && !overlaps(prev_inj, m * g, hyper, m * wide)
-            && !overlaps(prev_inj, m * g, out_hn, m * wide),
+            && !overlaps(prev_inj, m * g, out_hn, m * wide)
+            && !overlaps(norm, wide, hyper, m * wide)
+            && !overlaps(norm, wide, out_hn, m * wide)
+            && !overlaps(norm, wide, out_inj, m * ni)
+            && !overlaps_bytes(&inject.t, inj_bytes, hyper, m * wide * 2)
+            && !overlaps_bytes(&inject.t, inj_bytes, out_hn, m * wide * 2)
+            && !overlaps_bytes(&inject.t, inj_bytes, out_inj, m * ni * 2),
         "hc_inject_rmsnorm_inj_q8_0 disallows overlapping output/input buffers other than exact prev_inj == out_inj"
     );
     let inv_g = 1.0 / g as f32;
@@ -2273,17 +2291,30 @@ pub fn rmsnorm_grouped_inj_q8_0(
         inject.t.byte_len() >= ni * inject.row_bytes,
         "rmsnorm_grouped_inj_q8_0 inject buffer too small"
     );
+    ensure!(
+        hyper.binding().1.is_multiple_of(4)
+            && norm.binding().1.is_multiple_of(4)
+            && out_hn.binding().1.is_multiple_of(4),
+        "rmsnorm_grouped_inj_q8_0 requires 4-byte-aligned hyper/norm/out_hn buffers"
+    );
+    let overlaps_bytes =
+        |a: &Tensor, a_bytes: usize, b: &Tensor, b_bytes: usize| -> bool {
+            let (ab, ao) = a.binding();
+            let (bb, bo) = b.binding();
+            std::ptr::eq(ab, bb) && ao < bo + b_bytes && bo < ao + a_bytes
+        };
     let overlaps = |a: &Tensor, a_elems: usize, b: &Tensor, b_elems: usize| -> bool {
-        let (ab, ao) = a.binding();
-        let (bb, bo) = b.binding();
-        let ae = ao + a_elems * 2;
-        let be = bo + b_elems * 2;
-        std::ptr::eq(ab, bb) && ao < be && bo < ae
+        overlaps_bytes(a, a_elems * 2, b, b_elems * 2)
     };
+    let inj_bytes = ni * inject.row_bytes;
     ensure!(
         !overlaps(hyper, m * wide, out_hn, m * wide)
             && !overlaps(hyper, m * wide, out_inj, m * ni)
-            && !overlaps(out_hn, m * wide, out_inj, m * ni),
+            && !overlaps(out_hn, m * wide, out_inj, m * ni)
+            && !overlaps(norm, wide, out_hn, m * wide)
+            && !overlaps(norm, wide, out_inj, m * ni)
+            && !overlaps_bytes(&inject.t, inj_bytes, out_hn, m * wide * 2)
+            && !overlaps_bytes(&inject.t, inj_bytes, out_inj, m * ni * 2),
         "rmsnorm_grouped_inj_q8_0 disallows overlapping output/input buffers"
     );
     let pipeline =

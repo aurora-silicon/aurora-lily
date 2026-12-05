@@ -730,7 +730,11 @@ pub fn qsa_attention_query<'t, 'c>(
     let max_qt = (16 / group).clamp(1, 2);
     let env_qt: Option<usize> =
         std::env::var("LILY_QSA_UNION_QTILE").ok().and_then(|v| v.parse().ok());
-    let use_union = cfg!(target_os = "linux") && qb >= 2 && env_qt != Some(0);
+    let use_union = cfg!(target_os = "linux")
+        && ctx.matrix_units()
+        && ctx.max_workgroup_invocations() >= 256
+        && qb >= 2
+        && env_qt != Some(0);
     if use_union {
         let q_tile = env_qt.unwrap_or(max_qt).clamp(1, max_qt);
         let name = match format {

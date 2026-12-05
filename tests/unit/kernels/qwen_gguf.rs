@@ -3518,7 +3518,8 @@ fn sgemm_part_m8_partial_n_col_off_and_f32_precision_match_cpu() {
     let mut q8_raw = vec![0u8; 2 * 34];
     q8_raw[0..2].copy_from_slice(&half::f16::from_f32(1024.0).to_bits().to_le_bytes());
     q8_raw[2] = 64i8 as u8;
-    q8_raw[34..36].copy_from_slice(&half::f16::from_f32(1025.0).to_bits().to_le_bytes());
+    q8_raw[34..36]
+        .copy_from_slice(&half::f16::from_f32(1025.0).to_bits().to_le_bytes());
     q8_raw[36] = (-64i8) as u8;
     let w_q8 = QWeight::from_bytes(&ctx, &q8_raw, GgmlType::Q8_0, 64, 1).unwrap();
     let mut x_q8 = vec![0.0f32; 64];
@@ -3542,10 +3543,19 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
     let (experts, used, m) = (4usize, 2usize, 18usize);
     let pairs = m * used;
     let sel: Vec<u32> = (0..pairs)
-        .map(|i| if i < 20 { 0 } else if i < 28 { 1 } else { (i % experts) as u32 })
+        .map(|i| {
+            if i < 20 {
+                0
+            } else if i < 28 {
+                1
+            } else {
+                (i % experts) as u32
+            }
+        })
         .collect();
-    let tsel = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[pairs], DType::U32)
-        .unwrap();
+    let tsel =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[pairs], DType::U32)
+            .unwrap();
     let scores: Vec<f32> = (0..pairs).map(|_| rng.gen_range(0.1..0.9)).collect();
     let tsc = Tensor::from_f32(&ctx, &scores, &[pairs]).unwrap();
 
@@ -3624,7 +3634,8 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
                         xr,
                     ))
                     .to_f32();
-                    act[f] = half::bf16::from_f32((g / (1.0 + (-g).exp())) * u).to_f32();
+                    act[f] =
+                        half::bf16::from_f32((g / (1.0 + (-g).exp())) * u).to_f32();
                 }
                 for o in 0..hidden {
                     let d = half::bf16::from_f32(dot(
@@ -3659,7 +3670,8 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
     let (_, tx_s) = bf16_input(&ctx, &mut rng, 4 * s_h);
     let sel_s = vec![1u32; 4]; // expert 1 -> unmapped (u32::MAX)
     let tsel_s =
-        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel_s), &[4], DType::U32).unwrap();
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel_s), &[4], DType::U32)
+            .unwrap();
     let slot_of = vec![0u32, u32::MAX];
     let tslot =
         Tensor::from_bytes(&ctx, bytemuck::cast_slice(&slot_of), &[2], DType::U32)
@@ -3702,7 +3714,8 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
     let mut q8_raw = vec![0u8; qn * (qk / 32) * 34];
     q8_raw[0..2].copy_from_slice(&half::f16::from_f32(1024.0).to_bits().to_le_bytes());
     q8_raw[2] = 63i8 as u8;
-    q8_raw[34..36].copy_from_slice(&half::f16::from_f32(1025.0).to_bits().to_le_bytes());
+    q8_raw[34..36]
+        .copy_from_slice(&half::f16::from_f32(1025.0).to_bits().to_le_bytes());
     q8_raw[36] = (-63i8) as u8;
     q8_raw[68..70].copy_from_slice(&half::f16::from_f32(1.0).to_bits().to_le_bytes());
     q8_raw[70] = 63i8 as u8;
@@ -3729,8 +3742,8 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
     .unwrap();
     run(&ctx, |p| {
         moe_grouped_sgemm_routed(
-            &ctx, p, &w_q8, &w_q8, &w_q8_dn, qn, qk, &tx_q8, &tsel_q8, &sc_q8, None, qm,
-            1, 1,
+            &ctx, p, &w_q8, &w_q8, &w_q8_dn, qn, qk, &tx_q8, &tsel_q8, &sc_q8, None,
+            qm, 1, 1,
         )
         .unwrap();
     });
@@ -3748,10 +3761,12 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
         for &(k, v) in col0_vals {
             raw[k] = f32_to_bf16_u16(v);
         }
-        QWeight::from_bytes(&ctx, bytemuck::cast_slice(&raw), GgmlType::Bf16, qk, qn).unwrap()
+        QWeight::from_bytes(&ctx, bytemuck::cast_slice(&raw), GgmlType::Bf16, qk, qn)
+            .unwrap()
     };
-    let w_bf16_dn = QWeight::from_bytes(&ctx, &vec![0u8; qk * qn * 2], GgmlType::Bf16, qn, qk)
-        .unwrap();
+    let w_bf16_dn =
+        QWeight::from_bytes(&ctx, &vec![0u8; qk * qn * 2], GgmlType::Bf16, qn, qk)
+            .unwrap();
     let w_gate_16 = make_bf16_w(&[(32, 1.0)]);
 
     // 4a. X[0] = 2^-30, W_up[0] = 2^15 -> up = 2^-15, silu(16)*up = 2^-11.
@@ -3765,8 +3780,8 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
     let sc_sub = MoeGroupScratch::new(&ctx, qm, 1, qn, qk).unwrap();
     run(&ctx, |p| {
         moe_grouped_sgemm_routed(
-            &ctx, p, &w_gate_16, &w_up_hi, &w_bf16_dn, qn, qk, &tx_sub, &tsel_q8, &sc_sub,
-            None, qm, 1, 1,
+            &ctx, p, &w_gate_16, &w_up_hi, &w_bf16_dn, qn, qk, &tx_sub, &tsel_q8,
+            &sc_sub, None, qm, 1, 1,
         )
         .unwrap();
     });
@@ -3791,8 +3806,8 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
     let sc_wsub = MoeGroupScratch::new(&ctx, qm, 1, qn, qk).unwrap();
     run(&ctx, |p| {
         moe_grouped_sgemm_routed(
-            &ctx, p, &w_gate_16, &w_up_sub, &w_bf16_dn, qn, qk, &tx_hi, &tsel_q8, &sc_wsub,
-            None, qm, 1, 1,
+            &ctx, p, &w_gate_16, &w_up_sub, &w_bf16_dn, qn, qk, &tx_hi, &tsel_q8,
+            &sc_wsub, None, qm, 1, 1,
         )
         .unwrap();
     });
@@ -3807,13 +3822,17 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
 
     // 4c. Q8_0 in-range scale d=256, q=127 (w=32512) with X[0..31] = 2^-25 -> up ~ 0.0310.
     let mut q8_sub_raw = vec![0u8; qn * (qk / 32) * 34];
-    q8_sub_raw[0..2].copy_from_slice(&half::f16::from_f32(256.0).to_bits().to_le_bytes());
+    q8_sub_raw[0..2]
+        .copy_from_slice(&half::f16::from_f32(256.0).to_bits().to_le_bytes());
     q8_sub_raw[2..34].fill(127u8);
-    let w_q8_sub = QWeight::from_bytes(&ctx, &q8_sub_raw, GgmlType::Q8_0, qk, qn).unwrap();
+    let w_q8_sub =
+        QWeight::from_bytes(&ctx, &q8_sub_raw, GgmlType::Q8_0, qk, qn).unwrap();
     let mut q8_gate16_raw = vec![0u8; qn * (qk / 32) * 34];
-    q8_gate16_raw[34..36].copy_from_slice(&half::f16::from_f32(1.0).to_bits().to_le_bytes());
+    q8_gate16_raw[34..36]
+        .copy_from_slice(&half::f16::from_f32(1.0).to_bits().to_le_bytes());
     q8_gate16_raw[36] = 16u8;
-    let w_q8_gate16 = QWeight::from_bytes(&ctx, &q8_gate16_raw, GgmlType::Q8_0, qk, qn).unwrap();
+    let w_q8_gate16 =
+        QWeight::from_bytes(&ctx, &q8_gate16_raw, GgmlType::Q8_0, qk, qn).unwrap();
     let mut x_q8_sub = vec![0.0f32; qm * qk];
     for r in 0..qm {
         for k in 0..32 {
@@ -3825,8 +3844,20 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
     let sc_q8_sub = MoeGroupScratch::new(&ctx, qm, 1, qn, qk).unwrap();
     run(&ctx, |p| {
         moe_grouped_sgemm_routed(
-            &ctx, p, &w_q8_gate16, &w_q8_sub, &w_q8_dn, qn, qk, &tx_q8_sub, &tsel_q8, &sc_q8_sub,
-            None, qm, 1, 1,
+            &ctx,
+            p,
+            &w_q8_gate16,
+            &w_q8_sub,
+            &w_q8_dn,
+            qn,
+            qk,
+            &tx_q8_sub,
+            &tsel_q8,
+            &sc_q8_sub,
+            None,
+            qm,
+            1,
+            1,
         )
         .unwrap();
     });
@@ -3844,10 +3875,12 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
     //     X[0..15]=2.015625, X[16..31]=2.0 -> up=1024, silu(16)*up=16384
     //     (exercises max_w * max_x * 32 >= 65504 full-K FP32 replay).
     let mut q8_prod_raw = vec![0u8; qn * (qk / 32) * 34];
-    q8_prod_raw[0..2].copy_from_slice(&half::f16::from_f32(64.0).to_bits().to_le_bytes());
+    q8_prod_raw[0..2]
+        .copy_from_slice(&half::f16::from_f32(64.0).to_bits().to_le_bytes());
     q8_prod_raw[2..18].fill(64u8);
     q8_prod_raw[18..34].fill((-64i8) as u8);
-    let w_q8_prod = QWeight::from_bytes(&ctx, &q8_prod_raw, GgmlType::Q8_0, qk, qn).unwrap();
+    let w_q8_prod =
+        QWeight::from_bytes(&ctx, &q8_prod_raw, GgmlType::Q8_0, qk, qn).unwrap();
     let mut x_q8_prod = vec![0.0f32; qm * qk];
     for r in 0..qm {
         for k in 0..16 {
@@ -3860,8 +3893,20 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
     let sc_q8_prod = MoeGroupScratch::new(&ctx, qm, 1, qn, qk).unwrap();
     run(&ctx, |p| {
         moe_grouped_sgemm_routed(
-            &ctx, p, &w_q8_gate16, &w_q8_prod, &w_q8_dn, qn, qk, &tx_q8_prod, &tsel_q8,
-            &sc_q8_prod, None, qm, 1, 1,
+            &ctx,
+            p,
+            &w_q8_gate16,
+            &w_q8_prod,
+            &w_q8_dn,
+            qn,
+            qk,
+            &tx_q8_prod,
+            &tsel_q8,
+            &sc_q8_prod,
+            None,
+            qm,
+            1,
+            1,
         )
         .unwrap();
     });
@@ -3893,14 +3938,18 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
         x_m[r * qk + 96] = 2.0;
     }
     let tx_m = Tensor::from_f32_as_bf16(&ctx, &x_m, &[32 * qk]).unwrap();
-    let tsel_m =
-        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&vec![0u32; 32]), &[32], DType::U32)
-            .unwrap();
+    let tsel_m = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&vec![0u32; 32]),
+        &[32],
+        DType::U32,
+    )
+    .unwrap();
     let sc_m = MoeGroupScratch::new(&ctx, 32, 1, qn, qk).unwrap();
     run(&ctx, |p| {
         moe_grouped_sgemm_routed(
-            &ctx, p, &w_gate_m, &w_up_m, &w_bf16_dn, qn, qk, &tx_m, &tsel_m, &sc_m, None,
-            32, 1, 1,
+            &ctx, p, &w_gate_m, &w_up_m, &w_bf16_dn, qn, qk, &tx_m, &tsel_m, &sc_m,
+            None, 32, 1, 1,
         )
         .unwrap();
     });
@@ -4236,5 +4285,48 @@ fn hc_inject_rmsnorm_inj_q8_0_matches_unfused_and_cpu() {
             &t_aliased, h, g, eps, w_bias, m,
         );
         assert!(err.is_err(), "unequal-stride prev_inj/out_inj alias must be rejected");
+
+        // Output overlapping read-only norm weights must also be rejected.
+        let t_norm_alias = t_hn.view(0, &[wide]).unwrap();
+        let t_prev = Tensor::zeros(&ctx, &[m, g], DType::BF16).unwrap();
+        let t_out_inj = Tensor::zeros(&ctx, &[m, ni], DType::BF16).unwrap();
+        assert!(
+            hc_inject_rmsnorm_inj_q8_0(
+                &ctx,
+                &pass,
+                &t_hyper,
+                &t_branch,
+                &t_prev,
+                &t_norm_alias,
+                &inj_w,
+                &t_hn,
+                &t_out_inj,
+                h,
+                g,
+                eps,
+                w_bias,
+                m,
+            )
+            .is_err(),
+            "out_hn overlapping norm must be rejected"
+        );
+        assert!(
+            rmsnorm_grouped_inj_q8_0(
+                &ctx,
+                &pass,
+                &t_hyper,
+                &t_norm_alias,
+                &inj_w,
+                &t_hn,
+                &t_out_inj,
+                h,
+                g,
+                eps,
+                w_bias,
+                m,
+            )
+            .is_err(),
+            "rmsnorm_grouped_inj_q8_0 out_hn overlapping norm must be rejected"
+        );
     }
 }

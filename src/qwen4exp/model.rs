@@ -4243,6 +4243,7 @@ impl Qwen4ExpModel {
         let inv_g = 1.0 / g as f32;
         #[cfg(target_os = "linux")]
         let fused_inj_q8 = if m > crate::kernels::qwen_gguf::GEMV_MAX_ROWS
+            && ctx.max_workgroup_invocations() >= 256
             && std::env::var_os("LILY_HC_FUSE_INJ").is_none_or(|v| v != "0")
             && h <= 2048
             && h.is_multiple_of(32)
