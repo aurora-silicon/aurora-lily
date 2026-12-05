@@ -325,22 +325,44 @@ fn gguf_project_mat(
         return Ok(());
     }
     // A stack into bfloat output (the indexer's q | k): each part by the
-    // GEMM into the staging past its weights, then into its columns.
-    let largest = g.parts.iter().map(|p| p.rows * (k + m)).max().unwrap_or(0);
+    // GEMM into the staging past its weights (or straight from contiguous
+    // BF16 weights without a staging copy), then into its columns.
+    let direct_bf16 = |p: &qwen_gguf::QWeight| {
+        p.ty == crate::gguf::GgmlType::Bf16 && p.row_bytes == p.cols * 2
+    };
+    let largest = g
+        .parts
+        .iter()
+        .map(|p| if direct_bf16(p) { p.rows * m } else { p.rows * (k + m) })
+        .max()
+        .unwrap_or(0);
     if g.parts.len() > 1 && c.dtype() == DType::BF16 && scratch.numel() >= largest {
         let mut off = 0;
         for p in &g.parts {
-            let staged = scratch.view(0, &[p.rows, k])?;
-            let out = scratch.view(p.rows * k, &[m, p.rows])?;
-            qwen_gguf::dequant_bf16(ctx, pass, p, &staged)?;
-            pass.level_barrier(&[&staged])?;
-            crate::kernels::gemm::gemm_bf16_nt(ctx, pass, a, &staged, &out)?;
+            let out = if direct_bf16(p) {
+                let out = scratch.view(0, &[m, p.rows])?;
+                crate::kernels::gemm::gemm_bf16_nt_raw(ctx, pass, a, p, &out)?;
+                out
+            } else {
+                let staged = scratch.view(0, &[p.rows, k])?;
+                let out = scratch.view(p.rows * k, &[m, p.rows])?;
+                qwen_gguf::dequant_bf16(ctx, pass, p, &staged)?;
+                pass.level_barrier(&[&staged])?;
+                crate::kernels::gemm::gemm_bf16_nt(ctx, pass, a, &staged, &out)?;
+                out
+            };
             pass.level_barrier(&[&out])?;
             qwen_gguf::copy_cols_bf16(ctx, pass, &out, c, m, p.rows, n, off)?;
             pass.level_barrier(&[c])?;
             off += p.rows;
         }
         return Ok(());
+    }
+    // Single contiguous BF16 weight into BF16 output: read weights directly
+    // (no dequant staging copy, no scratch contention, no barrier against
+    // sibling projections).
+    if g.parts.len() == 1 && c.dtype() == DType::BF16 && direct_bf16(&g.parts[0]) {
+        return crate::kernels::gemm::gemm_bf16_nt_raw(ctx, pass, a, &g.parts[0], c);
     }
     // The GEMM writes one part's whole bfloat16 rows from a staged copy:
     // anything else (f32 output, a weight larger than the staging, the LM

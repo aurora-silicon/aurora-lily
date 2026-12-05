@@ -40,9 +40,8 @@
 #include "common.glsl"
 #include "matmul.glsl"
 
-shared bfloat16_t mat_stage[MAT_STAGE_ELEMENTS(2)];
-
 #if defined(KERNEL_gemm_bf16_nt_nax) || defined(KERNEL_gemm_bf16_nt_bias_nax)
+shared bfloat16_t mat_stage[MAT_STAGE_ELEMENTS(2)];
 // The lane's vectors of its two rows of one A block for a group, and the
 // four multiplies' operands from them.
 #define GEMM_A_LOAD(m, at0, at1)                                                              \
@@ -170,5 +169,291 @@ void main() {
     bool c_wide = (N & 3) == 0 && (c_tile & 3) == 0;
     GEMM_STORE(acc00, 0, 0) GEMM_STORE(acc01, 0, 1) GEMM_STORE(acc02, 0, 2) GEMM_STORE(acc03, 0, 3)
     GEMM_STORE(acc10, 1, 0) GEMM_STORE(acc11, 1, 1) GEMM_STORE(acc12, 1, 2) GEMM_STORE(acc13, 1, 3)
+}
+#endif
+
+// Shared-B cooperative-matrix BF16 GEMM (`256x64` with 8 subgroups, or
+// `128x64` with 4 subgroups): every 64-deep K step stages one 64x64 tile of
+// B once in threadgroup memory (`shb_tile`, double-buffered, direct BF16
+// pack without float round-trip) so 8 (or 4) subgroups share B loads instead
+// of reloading B independently per subgroup. Requires K % 64 == 0 and
+// 4-byte aligned A/B/C bases (always true for model tensors).
+#if defined(KERNEL_gemm_bf16_nt_nax_shb) || defined(KERNEL_gemm_bf16_nt_nax_shb4)
+#ifdef KERNEL_gemm_bf16_nt_nax_shb4
+#define SHB_SG 4u
+#define SHB_WR 4u
+#else
+#define SHB_SG 8u
+#define SHB_WR 2u
+#endif
+#define SHB_SUB 32u
+#define SHB_STEP 64u
+shared uvec4 shb_tile[2u * SHB_STEP * 8u];
+void main() {
+    const uint64_t a = arg(0), b = arg(1), c = arg(2);
+    const uint K = arg_u32(3), N = arg_u32(4), M = arg_u32(5);
+    const uint m0 = gl_WorkGroupID.y * (SHB_SG * SHB_SUB);
+    const uint n0 = gl_WorkGroupID.x * 64u;
+    const uint sg = gl_SubgroupID;
+    const uint tid = sg * gl_SubgroupSize + gl_SubgroupInvocationID;
+    // Direct BF16 tile load: 256 threads (8 sg) load 2 weight rows x 8 bf16
+    // each; 128 threads (4 sg) load 4 weight rows x 8 bf16 each.
+    const uint q = tid & (64u / SHB_WR - 1u);
+    const uint k8 = tid / (64u / SHB_WR);
+    const uint K8 = K >> 3u;
+    U32x4 aw = U32x4(a), bw = U32x4(b);
+    uint w_row[SHB_WR];
+    [[unroll]] for (uint r = 0u; r < SHB_WR; r++) {
+        w_row[r] = min(n0 + SHB_WR * q + r, N - 1u) * K8;
+    }
+    const uint rows = min(SHB_SG * SHB_SUB, M - m0);
+    const uint row0 = SHB_SUB * sg;
+    const bool working = row0 < rows;
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint a_half = mat_a_half(), odd16 = 16u * mat_a_odd();
+    uint xi[4];
+    [[unroll]] for (uint h = 0u; h < 4u; h++) {
+        xi[h] = (m0 + min(row0 + 16u * (h >> 1u) + lane_row + (h & 1u), rows - 1u)) * K8 + a_half;
+    }
+    const uint lane_at = lane_row * 8u + (lane_col >> 2u);
+    MatC acc[2][4];
+    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) acc[i][j] = MatC(0.0);
+    }
+    for (uint k0 = 0u; k0 < K; k0 += SHB_STEP) {
+        const uint tile_at = ((k0 >> 6u) & 1u) * (SHB_STEP * 8u);
+        const uint k_vec = (k0 >> 3u) + k8;
+#ifndef KERNEL_gemm_bf16_nt_nax_shb4
+        const uvec4 v0 = bw.v[w_row[0] + k_vec];
+        const uvec4 v1 = bw.v[w_row[1] + k_vec];
+        const uvec4 p0 = uvec4(
+            (v0[0] & 0xffffu) | (v1[0] << 16u), (v0[0] >> 16u) | (v1[0] & 0xffff0000u),
+            (v0[1] & 0xffffu) | (v1[1] << 16u), (v0[1] >> 16u) | (v1[1] & 0xffff0000u));
+        const uvec4 p1 = uvec4(
+            (v0[2] & 0xffffu) | (v1[2] << 16u), (v0[2] >> 16u) | (v1[2] & 0xffff0000u),
+            (v0[3] & 0xffffu) | (v1[3] << 16u), (v0[3] >> 16u) | (v1[3] & 0xffff0000u));
+        // Pair adjacent q (even/odd) via subgroupShuffleXor so each uvec4
+        // holds four weight rows x two K-values in MAT_OF_WORDS order.
+        const uvec4 q0 = subgroupShuffleXor(p0, 1u);
+        const uvec4 q1 = subgroupShuffleXor(p1, 1u);
+        const uint odd = q & 1u;
+        const uint at = tile_at + 64u * k8 + (q >> 1u);
+        if (odd == 0u) {
+            shb_tile[at]       = uvec4(p0.x, q0.x, p0.y, q0.y);
+            shb_tile[at + 16u] = uvec4(p0.z, q0.z, p0.w, q0.w);
+        } else {
+            shb_tile[at + 32u] = uvec4(q1.x, p1.x, q1.y, p1.y);
+            shb_tile[at + 48u] = uvec4(q1.z, p1.z, q1.w, p1.w);
+        }
+#else
+        const uvec4 v0 = bw.v[w_row[0] + k_vec];
+        const uvec4 v1 = bw.v[w_row[1] + k_vec];
+        const uvec4 v2 = bw.v[w_row[2] + k_vec];
+        const uvec4 v3 = bw.v[w_row[3] + k_vec];
+        const uint at = tile_at + 64u * k8 + q;
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            shb_tile[at + 16u * i] = uvec4(
+                (v0[i] & 0xffffu) | (v1[i] << 16u),
+                (v2[i] & 0xffffu) | (v3[i] << 16u),
+                (v0[i] >> 16u) | (v1[i] & 0xffff0000u),
+                (v2[i] >> 16u) | (v3[i] & 0xffff0000u));
+        }
+#endif
+        barrier();
+        if (working) {
+            [[unroll]] for (uint kk = 0u; kk < SHB_STEP; kk += 16u) {
+                const uint a_at = (k0 + kk) >> 3u;
+                const uint b_at = tile_at + lane_at + kk * 8u;
+                const uvec4 a0 = aw.v[xi[0] + a_at], a1 = aw.v[xi[1] + a_at];
+                const uvec4 a2 = aw.v[xi[2] + a_at], a3 = aw.v[xi[3] + a_at];
+                const uvec4 b0 = shb_tile[b_at], b1 = shb_tile[b_at + 4u];
+                const uvec4 b2 = shb_tile[b_at + 8u], b3 = shb_tile[b_at + 12u];
+                MatA ma0, ma1;
+                MatB mb;
+                MAT_A_OF_ROWS(ma0, a0, a1, odd16)
+                MAT_A_OF_ROWS(ma1, a2, a3, odd16)
+                MAT_OF_WORDS(mb, b0)
+                acc[0][0] = coopMatMulAdd(ma0, mb, acc[0][0]);
+                acc[1][0] = coopMatMulAdd(ma1, mb, acc[1][0]);
+                MAT_OF_WORDS(mb, b1)
+                acc[0][1] = coopMatMulAdd(ma0, mb, acc[0][1]);
+                acc[1][1] = coopMatMulAdd(ma1, mb, acc[1][1]);
+                MAT_OF_WORDS(mb, b2)
+                acc[0][2] = coopMatMulAdd(ma0, mb, acc[0][2]);
+                acc[1][2] = coopMatMulAdd(ma1, mb, acc[1][2]);
+                MAT_OF_WORDS(mb, b3)
+                acc[0][3] = coopMatMulAdd(ma0, mb, acc[0][3]);
+                acc[1][3] = coopMatMulAdd(ma1, mb, acc[1][3]);
+            }
+        }
+    }
+    if (!working) return;
+    const uint64_t c_tile = c + uint64_t(m0 + row0) * (2u * uint64_t(N));
+    const bool c_wide = (N & 3u) == 0u && (c_tile & 3u) == 0u;
+    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+        [[unroll]] for (uint bb = 0u; bb < 4u; bb++) {
+            [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                const uint r = 16u * i + lane_row + h;
+                const uint col = n0 + 16u * bb + lane_col;
+                if (row0 + r >= rows || col >= N) continue;
+                const vec4 v = vec4(
+                    acc[i][bb][4u * h], acc[i][bb][4u * h + 1u],
+                    acc[i][bb][4u * h + 2u], acc[i][bb][4u * h + 3u]);
+                if (c_wide) {
+                    MAT_STORE_HALF(c_tile, r * N + col, v);
+                } else if ((N & 3u) == 0u) {
+                    MAT_STORE_HALF_UNALIGNED(c_tile, r * N + col, v);
+                } else {
+                    for (uint j = 0u; j < 4u && col + j < N; ++j) {
+                        BF16(c_tile).v[r * N + col + j] = bfloat16_t(v[j]);
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
+// Intra-threadgroup split-K cooperative-matrix BF16 GEMMs for narrow output
+// projections (N <= 256: hc_inj N=4, shared_gate N=1, ssm_a/b N=32,
+// idx_k N=128, hc_down/router N=256). Each threadgroup covers 16 rows and
+// 16/32/64 columns while 4 or 8 subgroups partition K into contiguous slices
+// and reduce FP32 partials in threadgroup memory before rounding once to BF16.
+// This raises occupancy on 40-core GPUs by 4-16x and trims unused MatB blocks
+// when N < 64. Requires K % 64 == 0 and 4-byte aligned A/B bases.
+#if defined(KERNEL_gemm_bf16_nt_nax_sk16) || defined(KERNEL_gemm_bf16_nt_nax_sk32) || defined(KERNEL_gemm_bf16_nt_nax_sk64)
+#ifdef KERNEL_gemm_bf16_nt_nax_sk16
+#define SK_NB 1
+#define SK_KS 8
+#elif defined(KERNEL_gemm_bf16_nt_nax_sk32)
+#define SK_NB 2
+#define SK_KS 4
+#else
+#define SK_NB 4
+#define SK_KS 4
+#endif
+#define SK_N (16 * SK_NB)
+#define SK_ELEMS (16 * SK_N)
+shared float sk_red[SK_KS * SK_ELEMS];
+
+#define SK_B_LOAD(bb, at)                                                                     \
+    uvec4 w##bb##0 = bw.v[at(bb, 0)], w##bb##1 = bw.v[at(bb, 1)],                             \
+          w##bb##2 = bw.v[at(bb, 2)], w##bb##3 = bw.v[at(bb, 3)];
+#define SK_B_STEP(bb, t)                                                                      \
+    MAT_K64_B(mb, t, w##bb##0, w##bb##1, w##bb##2, w##bb##3)                                  \
+    acc##bb = coopMatMulAdd(ma##t, mb, acc##bb);
+#define SK_B_BLOCK(bb) SK_B_STEP(bb, 0) SK_B_STEP(bb, 1) SK_B_STEP(bb, 2) SK_B_STEP(bb, 3)
+#define SK_B_INSIDE(bb, j) (b_at + g + (16u * uint(bb) + uint(j)) * K8)
+#define SK_B_CLAMPED(bb, j) (min(b_col + 16u * uint(bb) + uint(j), N - 1u) * K8 + b_vec + g)
+#define SK_STAGE(acc, bb)                                                                     \
+    [[unroll]] for (uint h = 0u; h < 2u; ++h) {                                               \
+        const uint off = base + (lane_row + h) * uint(SK_N) + 16u * uint(bb) + lane_col;      \
+        sk_red[off]      = acc[4u * h];                                                       \
+        sk_red[off + 1u] = acc[4u * h + 1u];                                                  \
+        sk_red[off + 2u] = acc[4u * h + 2u];                                                  \
+        sk_red[off + 3u] = acc[4u * h + 3u];                                                  \
+    }
+
+void main() {
+    const uint64_t a = arg(0), b = arg(1), c = arg(2);
+    const uint K = arg_u32(3), N = arg_u32(4), M = arg_u32(5);
+    const uint m0 = gl_WorkGroupID.y * 16u;
+    const uint n0 = gl_WorkGroupID.x * uint(SK_N);
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+
+    const uint K8 = K >> 3u;
+    const uint total_groups = K >> 6u;
+    const uint g_begin = (total_groups * sg) / uint(SK_KS);
+    const uint g_end = (total_groups * (sg + 1u)) / uint(SK_KS);
+
+    U32x4 aw = U32x4(a), bw = U32x4(b);
+    const uint a_vec = 4u * mat_a_half();
+    const uint a00 = min(m0 + lane_row, M - 1u) * K8 + a_vec;
+    const uint a01 = min(m0 + lane_row + 1u, M - 1u) * K8 + a_vec;
+    const uint b_col = n0 + lane_col, b_vec = lane_row >> 1u;
+    const uint b_at = b_col * K8 + b_vec;
+
+    MatC acc0 = MatC(0.0);
+#if SK_NB >= 2
+    MatC acc1 = MatC(0.0);
+#endif
+#if SK_NB >= 4
+    MatC acc2 = MatC(0.0);
+    MatC acc3 = MatC(0.0);
+#endif
+
+    if (n0 + uint(SK_N) <= N) {
+        for (uint gi = g_begin; gi < g_end; ++gi) {
+            const uint g = gi * 8u;
+            uvec4 va00 = aw.v[a00 + g], va01 = aw.v[a00 + g + 1u], va02 = aw.v[a00 + g + 2u], va03 = aw.v[a00 + g + 3u];
+            uvec4 va10 = aw.v[a01 + g], va11 = aw.v[a01 + g + 1u], va12 = aw.v[a01 + g + 2u], va13 = aw.v[a01 + g + 3u];
+            SK_B_LOAD(0, SK_B_INSIDE)
+            MatA ma0, ma1, ma2, ma3;
+            MAT_K64_A(ma0, ma1, ma2, ma3, va00, va01, va02, va03, va10, va11, va12, va13, odd16)
+            MatB mb;
+#if SK_NB == 1
+            SK_B_BLOCK(0)
+#elif SK_NB == 2
+            SK_B_LOAD(1, SK_B_INSIDE) SK_B_BLOCK(0)
+            SK_B_BLOCK(1)
+#else
+            SK_B_LOAD(1, SK_B_INSIDE) SK_B_BLOCK(0)
+            SK_B_LOAD(2, SK_B_INSIDE) SK_B_BLOCK(1)
+            SK_B_LOAD(3, SK_B_INSIDE) SK_B_BLOCK(2)
+            SK_B_BLOCK(3)
+#endif
+        }
+    } else {
+        for (uint gi = g_begin; gi < g_end; ++gi) {
+            const uint g = gi * 8u;
+            uvec4 va00 = aw.v[a00 + g], va01 = aw.v[a00 + g + 1u], va02 = aw.v[a00 + g + 2u], va03 = aw.v[a00 + g + 3u];
+            uvec4 va10 = aw.v[a01 + g], va11 = aw.v[a01 + g + 1u], va12 = aw.v[a01 + g + 2u], va13 = aw.v[a01 + g + 3u];
+            SK_B_LOAD(0, SK_B_CLAMPED)
+            MatA ma0, ma1, ma2, ma3;
+            MAT_K64_A(ma0, ma1, ma2, ma3, va00, va01, va02, va03, va10, va11, va12, va13, odd16)
+            MatB mb;
+#if SK_NB == 1
+            SK_B_BLOCK(0)
+#elif SK_NB == 2
+            SK_B_LOAD(1, SK_B_CLAMPED) SK_B_BLOCK(0)
+            SK_B_BLOCK(1)
+#else
+            SK_B_LOAD(1, SK_B_CLAMPED) SK_B_BLOCK(0)
+            SK_B_LOAD(2, SK_B_CLAMPED) SK_B_BLOCK(1)
+            SK_B_LOAD(3, SK_B_CLAMPED) SK_B_BLOCK(2)
+            SK_B_BLOCK(3)
+#endif
+        }
+    }
+
+    const uint base = sg * uint(SK_ELEMS);
+    SK_STAGE(acc0, 0)
+#if SK_NB >= 2
+    SK_STAGE(acc1, 1)
+#endif
+#if SK_NB >= 4
+    SK_STAGE(acc2, 2)
+    SK_STAGE(acc3, 3)
+#endif
+    barrier();
+
+    const uint tid = sg * gl_SubgroupSize + lane;
+    const uint stride = uint(SK_KS) * 32u;
+    const uint64_t c_tile = c + uint64_t(m0) * (2u * uint64_t(N));
+    for (uint idx = tid; idx < uint(SK_ELEMS); idx += stride) {
+        const uint r = idx / uint(SK_N);
+        const uint c_in = idx - r * uint(SK_N);
+        const uint col = n0 + c_in;
+        if (m0 + r < M && col < N) {
+            float sum = sk_red[idx];
+            [[unroll]] for (uint s = 1u; s < uint(SK_KS); ++s) {
+                sum += sk_red[s * uint(SK_ELEMS) + idx];
+            }
+            BF16(c_tile).v[r * N + col] = bfloat16_t(sum);
+        }
+    }
 }
 #endif

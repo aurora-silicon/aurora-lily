@@ -101,10 +101,12 @@ and Agnes 3.0 Flash is set up in [docs/agnes3.md](docs/agnes3.md):
 | 64 GB  | Qwen3.8-Flash-Next | Q2          |  91–108 |          68–89% |                1 783 |                252–306 |
 | 64 GB  | Inkling 2 Mini     | NVFP4+MXFP8 |  84–113 |          30–52% |                2 444 |                320–395 |
 | 128 GB | Qwen3.8-Flash-Next | q4-xl       | 111–132 |          70–90% |                2 087 |                387–469 |
+| 128 GB | Qwen4-35B-A3B [^q4] | UD-Q8_K_XL | 87 / 151–155 |     79–89% |                4 981 |                  3 912 |
 | 128 GB | DeepSeek V4 Flash  | Q2          |   57–61 |          67–84% |                  968 |                141–185 |
 | 128 GB | GLM 5.3 Flash      | Q2          |   50–54 |          66–83% |                  652 |                194–212 |
 
 [^q36]: Carried from 2026-11-15 (`main` `7838f9b`); Qwen3.6 checkpoints were not re-measured on 2026-12-01.
+[^q4]: Measured 2026-12-04 on `lily-bench` (Linux `7.3.0-daily7+`, Mesa Borealis): 87.2 tok/s plain decode (`--drafts 0`), 150.9–154.8 tok/s with `--drafts 2/3`, 4 981 tok/s 4096p prefill, 3 912 tok/s 512p prefill ([docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md)).
 
 - Decode is the range over the five requests; drafts are on wherever the configuration has a draft
   model or head (the 16 GB Gemma setting leaves them off to save memory).

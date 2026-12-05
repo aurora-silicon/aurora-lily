@@ -5,8 +5,11 @@ from [Unsloth's published GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GG
 through the `qwen4exp` engine (`src/qwen4exp/`, `src/kernels/qwen_gguf.rs`,
 `src/kernels/vulkan/qwen_gguf.comp`, `qwen_gguf_gemm.comp`,
 `qwen_gguf_g16.comp`, `qwen_gguf_sgemm_moe.comp`, `gemm_scalar.comp`).
-It runs on both M5-family GPUs (using cooperative-matrix prompt GEMMs and
-grouped MoE prefill) and non-matrix-unit GPUs (M4/M1–M3 and RADV, using
+It runs on both M5-family GPUs (using direct-BF16 shared-B and split-K
+cooperative-matrix prompt GEMMs, fused BF16 prefill hyper-connection up+mix,
+parallel O(n) MoE grouping, fast grouped-MoE dequant, 128B-coalesced decode
+GEMVs, fused BF16/`Q8_0` hyper-connection reads, and register-resident 256-TG
+GDN decode) and non-matrix-unit GPUs (M4/M1–M3 and RADV, using
 fused-dequant FP16-FMA dense and grouped-MoE prefill GEMMs, 8-lanes/row decode
 GEMVs, shared-LUT IQ MoE decode, and fused `Q8_0`/`K`-quant hyper-connection
 reads, all with zero `BFloat16TypeKHR` or `CooperativeMatrixKHR` SPIR-V
@@ -204,7 +207,40 @@ speculative verify passes (`m = 2..4`), exact-F32 grouped MoE verify kernels
 (`moe_verify_grouped`) cut 32-layer routed MoE GPU time by 7.2% at `m=3` and
 14.0% at `m=4` on synthetic tokens (and further on real text with shared
 experts) while staying bit-exact with `m=1` gathers. Full 40-layer headless M4
-Air and M5 Max tables are pending.
+Air numbers are pending.
+
+## Performance (M5 Max, 128 GB)
+
+Measured 2026-12-04 on a 16-inch M5 Max MacBook Pro (J716c, 40-core Apple G17X
+GPU with 16×16 BF16 cooperative-matrix units, ~614 GB/s unified memory, AC
+power, Linux `7.3.0-daily7+`, Mesa Borealis) with `UD-Q8_K_XL` (`40.53 GB`
+file 1 + `21.76 GB` paged `Q8_0` engram, 100% resident trunk + MTP, 3-round
+interleaved A/B against `b784b79`):
+
+| Workload (`40L`, `UD-Q8_K_XL`) | Baseline (`b784b79`) | Optimized | Speedup |
+|---|---:|---:|---:|
+| `lily-bench` 512p prefill (`--drafts 0`) | 2,347.6 tok/s (`218.1 ms`) | **3,911.5 tok/s** (`130.9 ms`) | **+66.6%** |
+| `lily-bench` 4096p prefill (`--drafts 0`) | 4,216.4 tok/s (`971.4 ms`) | **4,980.9 tok/s** (`822.3 ms`) | **+18.1%** |
+| `lily-bench` 512p real-text prefill (`--drafts 0`) | 2,214.7 tok/s (`231.2 ms`) | **3,543.1 tok/s** (`144.5 ms`) | **+60.0%** |
+| `lily-bench` decode, 512p / 64d (`--drafts 0`) | 75.2 tok/s (`13.30 ms/tok`) | **87.2 tok/s** (`11.47 ms/tok`) | **+16.0%** |
+| `lily-bench` decode, 4096p / 64d (`--drafts 0`) | 73.6 tok/s (`13.59 ms/tok`) | **84.7 tok/s** (`11.81 ms/tok`) | **+15.1%** |
+| `lily-bench` decode, 512p real-text / 128d (`--drafts 0`) | 74.4 tok/s | **86.9 tok/s** | **+16.8%** |
+| `lily-bench` 4096p / 64d (`--drafts 2`) | 150.6 tok/s (`19.32 ms/step`, 95.5% acc) | **150.9 tok/s** (`18.39 ms/step`, 89.1% acc) | **+5.1% / step** |
+| `lily-bench` 4096p / 64d (`--drafts 3`) | 158.6 tok/s (`22.44 ms/step`, 85.2% acc) | **154.8 tok/s** (`21.74 ms/step`, 78.9% acc) | **+3.2% / step** |
+
+On `--kernel-profile`, GPU kernel time drops from `234.0 ms` to `134.7 ms` at
+512p (**1.74×**, dense BF16 GEMMs + dequant + HC up/mix `140.9 → 55.1 ms`,
+parallel `qg_moe_group` `8.11 → 1.11 ms`, fast grouped-MoE dequant
+`57.6 → 51.4 ms`), from `978.9 ms` to `824.4 ms` at 4096p (`qg_moe_group`
+`57.7 → 1.78 ms`, fused `qg_hc_up_mix_prefill_bf16` eliminating 80 GEMMs and
+10.7 GB of intermediate traffic), from `16.95 ms` to `13.99 ms` in plain decode
+(128B-coalesced `qg_g16_gemv_bf16_m1`, `vec4` `qg_g16_gemv_q8_0_m1`, fused
+BF16/`Q8_0` HC reads cutting 290 dispatches/step, 256-TG `gdn_step_regscan`
+`1.50 → 0.53 ms`), and from `22.01 ms` to `19.85 ms` (**-9.8%**) in `m=4`
+speculative verify passes (`1,272 → 952` dispatches/pass). `lily-probe --follow`
+matches 17/17 greedy tokens against baseline (`mean KL = 5.92e-3`), and the
+4096p 64-token greedy digest is bit-identical across `--drafts 0`, `--drafts 2`,
+and `--drafts 3`.
 
 ## Verification
 

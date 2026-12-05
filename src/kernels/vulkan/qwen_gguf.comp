@@ -1188,7 +1188,6 @@ void main() {
 #if defined(KERNEL_qg_moe_group) || defined(KERNEL_qg_moe_group_slots)
 shared uint counts[512];
 shared uint offsets[512];
-shared uint sel_buf[512];
 void main() {
 #ifdef KERNEL_qg_moe_group_slots
     const uint n = arg_u32(5);
@@ -1228,26 +1227,13 @@ void main() {
         U32(arg(3)).v[0] = tiles;
     }
     barrier();
-    // Deterministic scatter: stage `sel` in shared chunks of 512 and let each
-    // thread emit its expert(s)' pairs in ascending `p` order so tile splits
-    // never depend on atomic contention order.
-    for (uint base = 0u; base < n; base += 512u) {
-        const uint chunk = min(512u, n - base);
-        for (uint i = tid; i < chunk; i += stride) {
-            sel_buf[i] = min(U32(arg(0)).v[base + i], E - 1u);
-        }
-        barrier();
-        for (uint e = tid; e < E; e += stride) {
-            if (counts[e] == 0u) continue;
-            uint k = offsets[e];
-            for (uint i = 0u; i < chunk; i++) {
-                if (sel_buf[i] == e) {
-                    U32(arg(1)).v[k++] = base + i;
-                }
-            }
-            offsets[e] = k;
-        }
-        barrier();
+    // Parallel O(n) scatter: every downstream grouped GEMM/SGEMM/verify kernel
+    // computes each pair row independently and `qg_moe_combine` reduces in
+    // fixed slot order, so per-expert pair permutation is bit-invariant.
+    for (uint p = tid; p < n; p += stride) {
+        const uint e = min(U32(arg(0)).v[p], E - 1u);
+        const uint dst = atomicAdd(offsets[e], 1u);
+        U32(arg(1)).v[dst] = p;
     }
 }
 #endif

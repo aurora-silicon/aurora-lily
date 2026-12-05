@@ -51,6 +51,98 @@ void main() {
 }
 #endif
 
+// Register-resident single-pass GDN decode step (grid (H, DIM / 16, 1),
+// threadgroup (128, 1, 1)): 8 threadgroups per head saturate wide GPUs (M5
+// Max's 40 cores) while reading and writing the FP32 [H, DIM, DIM] state
+// once in coalesced F32x4 vectors (CS = 4 columns per subgroup, 4 rows per
+// lane). Writes pre-norm BF16 output to `out`; `gated_rmsnorm_bf16` follows
+// in-place.
+// Buffers: 0 q, 1 k, 2 v, 3 a, 4 b, 5 a_log, 6 dt_bias, 7 state, 8 out.
+// Params: 9 scale, 10 vpk.
+#ifdef KERNEL_gdn_step_regscan
+shared float q_norm[DIM];
+shared float k_norm[DIM];
+shared float part_q[DIM / 32];
+shared float part_k[DIM / 32];
+shared float gates[4];
+void main() {
+    const float scale = arg_f32(9);
+    const uint vpk = arg_u32(10);
+    const uint h = threadgroup_position_in_grid.x;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint hk = h / vpk;
+    const float qv = bf16_value(U16(arg(0)).v[hk * DIM + tid]);
+    const float kv_in = bf16_value(U16(arg(1)).v[hk * DIM + tid]);
+    const float sq = subgroupAdd(qv * qv);
+    const float sk = subgroupAdd(kv_in * kv_in);
+    if (lane == 0u) {
+        part_q[sg] = sq;
+        part_k[sg] = sk;
+    }
+    barrier();
+    if (tid == 0u) {
+        float tq = 0.0, tk = 0.0;
+        for (uint i = 0u; i < DIM / 32u; ++i) {
+            tq += part_q[i];
+            tk += part_k[i];
+        }
+        gates[0] = 1.0 / max(sqrt(tq), 1e-12);
+        gates[1] = 1.0 / max(sqrt(tk), 1e-12);
+        const float x = bf16_value(U16(arg(3)).v[h]) + bf16_value(U16(arg(6)).v[h]);
+        const float softplus = x > 20.0 ? x : log(1.0 + exp(x));
+        gates[2] = exp(-exp(F32(arg(5)).v[h]) * softplus);
+        gates[3] = 1.0 / (1.0 + exp(-bf16_value(U16(arg(4)).v[h])));
+    }
+    barrier();
+    q_norm[tid] = qv * gates[0] * scale;
+    k_norm[tid] = kv_in * gates[1];
+    barrier();
+
+    const uint dv = (threadgroup_position_in_grid.y * 4u + sg) * 4u;
+    const uint64_t cell = 4u * ((uint64_t(h) * DIM + 4u * lane) * DIM + dv);
+    F32x4 st = F32x4(arg(7) + cell);
+    vec4 s[4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) s[i] = st.v[i * (DIM / 4u)];
+    const vec4 kh = vec4(
+        k_norm[4u * lane],
+        k_norm[4u * lane + 1u],
+        k_norm[4u * lane + 2u],
+        k_norm[4u * lane + 3u]
+    );
+    const vec4 qh = vec4(
+        q_norm[4u * lane],
+        q_norm[4u * lane + 1u],
+        q_norm[4u * lane + 2u],
+        q_norm[4u * lane + 3u]
+    );
+    const float decay = gates[2];
+    const float beta = gates[3];
+    vec4 kv = vec4(0.0);
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        s[i] *= decay;
+        kv += kh[i] * s[i];
+    }
+    const uvec2 vu = U32x2(arg(2) + 2u * (uint64_t(h) * DIM + dv)).v[0];
+    const vec4 v_in = uintBitsToFloat(uvec4(vu.x << 16u, vu.x & 0xffff0000u, vu.y << 16u, vu.y & 0xffff0000u));
+    const vec4 v_new = (v_in - subgroupAdd(kv)) * beta;
+    vec4 o = vec4(0.0);
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        s[i] += kh[i] * v_new;
+        st.v[i * (DIM / 4u)] = s[i];
+        o += qh[i] * s[i];
+    }
+    o = subgroupAdd(o);
+    if (lane == 0u) {
+        U32x2(arg(8) + 2u * (uint64_t(h) * DIM + dv)).v[0] = uvec2(
+            uint(bf16_bits(o.x)) | (uint(bf16_bits(o.y)) << 16u),
+            uint(bf16_bits(o.z)) | (uint(bf16_bits(o.w)) << 16u)
+        );
+    }
+}
+#endif
+
 // Normalizes q/k rows for the register scan.
 #ifdef KERNEL_gdn_qk_l2norm
 void main() {

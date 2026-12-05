@@ -25,6 +25,12 @@ pub enum GdnGate {
     Sigmoid = 1,
 }
 
+#[cfg(target_os = "linux")]
+fn old_gdn_step() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OLD.get_or_init(|| std::env::var_os("LILY_GDN_STEP").is_some_and(|v| v == "old"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gdn_step_gated_fused(
     ctx: &MetalContext,
@@ -61,6 +67,34 @@ pub fn gdn_step_gated_fused(
         "norm_w must be F32 [dim]"
     );
     ensure!(out.numel() == part && out.dtype() == DType::BF16, "bad output size");
+    #[cfg(target_os = "linux")]
+    if !old_gdn_step() {
+        let vpk = num_heads / num_k_heads;
+        let elem = qkv.dtype().size();
+        let (qkv_buf, qkv_off) = qkv.binding();
+        let pipeline = ctx.pipeline("gdn_step_regscan", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &pipeline,
+            &[
+                (qkv_buf, qkv_off),
+                (qkv_buf, qkv_off + k_part * elem),
+                (qkv_buf, qkv_off + 2 * k_part * elem),
+                a.binding(),
+                b.binding(),
+                a_log.binding(),
+                dt_bias.binding(),
+                state.binding(),
+                out.binding(),
+            ],
+            &[&scale.to_ne_bytes(), &u32_bytes(vpk)],
+            Grid::Threadgroups {
+                groups: (num_heads, dim / 16, 1),
+                threadgroup: (dim, 1, 1),
+            },
+        )?;
+        pass.level_barrier(&[out])?;
+        return gated_rmsnorm(ctx, pass, out, z, norm_w, out, eps, gate_act);
+    }
     gdn_step_gated_named(
         ctx,
         pass,

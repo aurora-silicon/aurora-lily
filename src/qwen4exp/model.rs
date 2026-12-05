@@ -3604,8 +3604,8 @@ impl Qwen4ExpModel {
     ) -> Result<()> {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
-        // GGUF F16 or Q8_0 down + F16/Q8_0/Q4_K/Q5_K/Q6_K up mixers: fused read
-        // up to four rows (decode and verify passes).
+        // GGUF F16/BF16/Q8_0 down + F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K up mixers:
+        // fused read up to four rows (decode and verify passes).
         if let Some((down, up, inject)) = hc.gguf_parts()
             && m <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS
             && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
@@ -3613,7 +3613,7 @@ impl Qwen4ExpModel {
                 use crate::gguf::GgmlType;
                 let down_align = if down.ty == GgmlType::Q8_0 { 32 } else { 8 };
                 let up_align = match up.ty {
-                    GgmlType::F16 => 8,
+                    GgmlType::F16 | GgmlType::Bf16 => 8,
                     GgmlType::Q8_0 => 32,
                     _ => 256,
                 };
@@ -3698,6 +3698,20 @@ impl Qwen4ExpModel {
         pass.level_barrier(&[&out.down, &out.inj])?;
         silu_scaled_bf16(ctx, pass, &out.down, &out.act, inv_g)?;
         pass.level_barrier(&[&out.act])?;
+        if ctx.matrix_units()
+            && std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED").is_none()
+            && let Some((_, up, _)) = hc.gguf_parts()
+            && up.ty == crate::gguf::GgmlType::Bf16
+            && up.row_bytes == up.cols * 2
+            && g <= 4
+            && h.is_multiple_of(32)
+            && up.cols.is_multiple_of(16)
+        {
+            crate::kernels::qwen_gguf::hc_up_mix_prefill_bf16(
+                ctx, pass, &out.act, up, &out.hn, &out.mixed, m, h, g,
+            )?;
+            return pass.level_barrier(&[&out.mixed]);
+        }
         project_mat(ctx, pass, &out.act, &hc.up, &out.up, dequant)?;
         pass.level_barrier(&[&out.up])?;
         hc_mix_bf16(ctx, pass, &out.up, &out.hn, &out.mixed, h, g)?;
@@ -4743,15 +4757,15 @@ impl Qwen4ExpModel {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
         let Some((down, up, inject)) = hc.affine() else {
-            // GGUF F16 or Q8_0 down + F16/Q8_0/Q4_K/Q5_K/Q6_K up mixers: fused read
-            // (LILY_QWEN_HC_UNFUSED=1: the unfused one, by the GEMVs).
+            // GGUF F16/BF16/Q8_0 down + F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K up mixers:
+            // fused read (LILY_QWEN_HC_UNFUSED=1: the unfused one, by the GEMVs).
             if let Some((down, up, inject)) = hc.gguf_parts()
                 && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
                 && {
                     use crate::gguf::GgmlType;
                     let down_align = if down.ty == GgmlType::Q8_0 { 32 } else { 8 };
                     let up_align = match up.ty {
-                        GgmlType::F16 => 8,
+                        GgmlType::F16 | GgmlType::Bf16 => 8,
                         GgmlType::Q8_0 => 32,
                         _ => 256,
                     };

@@ -23,11 +23,13 @@ pub const GEMV_MAX_ROWS: usize = 4;
 /// are enabled for this context (on whenever the device lacks matrix units,
 /// unless `LILY_G16_KERNELS=0` is set for A/B testing).
 pub(crate) fn use_g16_kernels(ctx: &MetalContext) -> bool {
+    !ctx.matrix_units() && g16_kernels_enabled()
+}
+
+fn g16_kernels_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !ctx.matrix_units()
-        && *ENABLED.get_or_init(|| {
-            std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0")
-        })
+    *ENABLED
+        .get_or_init(|| std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0"))
 }
 
 /// Whether the G16 MoE kernels (gather, verify-grouped, and row-invariant
@@ -132,7 +134,7 @@ pub fn gemv_sets(
     // subgroups split their tasks (see the kernel).
     let total_rows: usize = sets.iter().map(|(w, _)| w.rows).sum();
     let split = if total_rows < 1024 * width / 32 && tasks >= 128 { 8 } else { 1 };
-    let g16_name = if use_g16_kernels(ctx)
+    let g16_name = if g16_kernels_enabled()
         && split == 1
         && total_rows >= 32
         && x_row_stride.is_multiple_of(4)
@@ -492,7 +494,7 @@ pub fn moe_gate_up(
         act.dtype() == DType::BF16 && act.numel() >= m * used * ff,
         "expert activations"
     );
-    // Non-matrix-unit IQ gate/up: shared-memory LUTs and 8 lanes/row (32 rows/WG).
+    // Non-matrix-unit IQ gate/up: shared-memory LUTs and 8 lanes/row (64 rows/WG).
     let g16_iq = if use_g16_moe(ctx) && gate.cols.is_multiple_of(256) {
         match gate.ty {
             GgmlType::Iq2Xxs => Some("qg_g16_moe_gate_up_iq2_xxs"),
@@ -507,6 +509,12 @@ pub fn moe_gate_up(
     };
     let (name, rows_per_group) = if let Some(n) = g16_iq {
         (n, 64)
+    } else if g16_kernels_enabled()
+        && gate.ty == GgmlType::Q8_0
+        && gate.cols.is_multiple_of(512)
+        && !old_moe()
+    {
+        ("qg_g16_moe_gate_up2_q8_0", 16)
     } else {
         // Rows of 16 x 32 x n values take the two-rows-a-subgroup kernels.
         let pair = gate.cols.is_multiple_of(512) && !old_moe();
@@ -1603,12 +1611,12 @@ pub fn hc_read_gguf(
         );
     }
     let down_align = match down.ty {
-        GgmlType::F16 => 8,
+        GgmlType::F16 | GgmlType::Bf16 => 8,
         GgmlType::Q8_0 => 32,
         other => anyhow::bail!("fused hc read down over {other:?}"),
     };
     let up_align = match up.ty {
-        GgmlType::F16 => 8,
+        GgmlType::F16 | GgmlType::Bf16 => 8,
         GgmlType::Q8_0 => 32,
         GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => 256,
         other => anyhow::bail!("fused hc read up over {other:?}"),
@@ -1629,6 +1637,12 @@ pub fn hc_read_gguf(
         "qg_hc_read_down_f16_m3",
         "qg_hc_read_down_f16_m4",
     ];
+    const DOWN_BF16: [&str; 4] = [
+        "qg_hc_read_down_bf16",
+        "qg_hc_read_down_bf16_m2",
+        "qg_hc_read_down_bf16_m3",
+        "qg_hc_read_down_bf16_m4",
+    ];
     const DOWN_Q8: [&str; 4] = [
         "qg_hc_read_down_q8_0",
         "qg_hc_read_down_q8_0_m2",
@@ -1640,6 +1654,12 @@ pub fn hc_read_gguf(
         "qg_hc_read_up_mix_f16_m2",
         "qg_hc_read_up_mix_f16_m3",
         "qg_hc_read_up_mix_f16_m4",
+    ];
+    const UP_BF16: [&str; 4] = [
+        "qg_hc_read_up_mix_bf16",
+        "qg_hc_read_up_mix_bf16_m2",
+        "qg_hc_read_up_mix_bf16_m3",
+        "qg_hc_read_up_mix_bf16_m4",
     ];
     const UP_Q8: [&str; 4] = [
         "qg_hc_read_up_mix_q8_0",
@@ -1667,11 +1687,13 @@ pub fn hc_read_gguf(
     ];
     let down_name = match down.ty {
         GgmlType::F16 => DOWN_F16[m - 1],
+        GgmlType::Bf16 => DOWN_BF16[m - 1],
         GgmlType::Q8_0 => DOWN_Q8[m - 1],
         _ => unreachable!(),
     };
     let up_name = match up.ty {
         GgmlType::F16 => UP_F16[m - 1],
+        GgmlType::Bf16 => UP_BF16[m - 1],
         GgmlType::Q8_0 => UP_Q8[m - 1],
         GgmlType::Q4K => UP_Q4K[m - 1],
         GgmlType::Q5K => UP_Q5K[m - 1],
@@ -1704,6 +1726,7 @@ pub fn hc_read_gguf(
     )?;
     pass.level_barrier(&[out_down, out_inj, inv_rms])?;
     let pipeline = ctx.pipeline(up_name, SOURCE, MslVersion::V3_1)?;
+    let up_cols_per_tg = if up.ty == GgmlType::Bf16 { 16 } else { 8 };
     pass.dispatch_at(
         &pipeline,
         &[
@@ -1721,7 +1744,59 @@ pub fn hc_read_gguf(
             &u32_bytes(up.row_bytes),
             &w_bias.to_ne_bytes(),
         ],
-        Grid::Threadgroups { groups: (h.div_ceil(8), 1, 1), threadgroup: (256, 1, 1) },
+        Grid::Threadgroups {
+            groups: (h.div_ceil(up_cols_per_tg), 1, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )
+}
+
+/// Fused prefill hyper-connection up projection + sigmoid stream mix on the
+/// matrix units (`vulkan/qwen_gguf_gemm.comp`) over contiguous BF16 up
+/// weights, avoiding the `[M, G * H]` intermediate write and read.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_up_mix_prefill_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    act: &Tensor,
+    up: &QWeight,
+    hyper_n: &Tensor,
+    mixed: &Tensor,
+    m: usize,
+    h: usize,
+    g: usize,
+) -> Result<()> {
+    let r = up.cols;
+    ensure!(m > 0 && g > 0 && g <= 4, "hc prefill up m={m} g={g}");
+    ensure!(
+        up.ty == GgmlType::Bf16 && up.row_bytes == r * 2,
+        "hc prefill up must be contiguous BF16"
+    );
+    ensure!(
+        h > 0
+            && h.is_multiple_of(32)
+            && r > 0
+            && r.is_multiple_of(16)
+            && up.rows == g * h,
+        "hc prefill up shapes H={h} G={g} R={r} rows={}",
+        up.rows
+    );
+    ensure!(act.dtype() == DType::BF16 && act.numel() >= m * r, "hc prefill act");
+    ensure!(
+        hyper_n.dtype() == DType::BF16 && hyper_n.numel() >= m * g * h,
+        "hc prefill hyper_n"
+    );
+    ensure!(mixed.dtype() == DType::BF16 && mixed.numel() >= m * h, "hc prefill mixed");
+    let pipeline =
+        ctx.pipeline("qg_hc_up_mix_prefill_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[act.binding(), up.t.binding(), hyper_n.binding(), mixed.binding()],
+        &[&u32_bytes(m), &u32_bytes(h), &u32_bytes(g), &u32_bytes(r)],
+        Grid::Threadgroups {
+            groups: (h / 32, m.div_ceil(32), 1),
+            threadgroup: (128, 1, 1),
+        },
     )
 }
 

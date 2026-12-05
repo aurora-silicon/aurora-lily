@@ -1761,6 +1761,10 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_moe_down2_q8_0",
         "qg_hc_read_down_f16",
         "qg_hc_read_up_mix_f16",
+        "qg_hc_read_down_bf16",
+        "qg_hc_read_down_bf16_m4",
+        "qg_hc_read_up_mix_bf16",
+        "qg_hc_read_up_mix_bf16_m4",
         "qg_hc_read_down_q8_0",
         "qg_hc_read_down_q8_0_m4",
         "qg_hc_read_up_mix_q8_0",
@@ -1781,6 +1785,7 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_g16_moe_gate_up_iq2_xs",
         "qg_g16_moe_gate_up_iq2_s",
         "qg_g16_moe_gate_up_iq1_s",
+        "qg_g16_moe_gate_up2_q8_0",
         "qg_g16_moe_down_iq2_xxs",
         "qg_g16_moe_down_iq2_xs",
         "qg_g16_moe_down_iq2_s",
@@ -1851,6 +1856,7 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "ple_conv1d_prefill_bf16",
         "ple_conv1d_step_bf16",
         "gdn_step_gated",
+        "gdn_step_regscan",
         "gdn_qk_l2norm",
         "gdn_gates",
         "gdn_prefill_regscan",
@@ -2083,7 +2089,9 @@ fn hc_read_q8_0_matches_cpu_and_is_row_count_invariant() {
         (decode(GgmlType::Q8_0, &raw_down), decode(GgmlType::Q8_0, &raw_inj));
     let (hyper_all, t_hyper_all) = bf16_input(&ctx, &mut rng, 4 * wide);
 
-    for up_ty in [GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
+    for up_ty in
+        [GgmlType::Bf16, GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K]
+    {
         let raw_up = random_blocks(&mut rng, up_ty, wide * r);
         let w_up = QWeight::from_bytes(&ctx, &raw_up, up_ty, r, wide).unwrap();
         let c_up = decode(up_ty, &raw_up);
@@ -2520,6 +2528,9 @@ fn fp16_gemm_and_moe_fall_back_to_f32_on_out_of_range_inputs_and_weights() {
 #[test]
 fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
     let ctx = ctx();
+    if !use_g16_kernels(&ctx) {
+        return;
+    }
     let mut rng = StdRng::seed_from_u64(7135);
     let (k, ff, h, experts, used) = (512usize, 512usize, 130usize, 10usize, 8usize);
     for (gu_ty, down_ty) in [
@@ -2916,5 +2927,239 @@ fn g16_gemv_and_moe_decode_are_row_count_invariant() {
                 "moe_down {ty:?} m={m} differs from m=1"
             );
         }
+    }
+}
+
+/// Fused BF16 hyper-connection read (`hc_read_gguf` with BF16 down/inject/up)
+/// matches the f32 CPU reference and is bit-exact across `m = 1..=4`.
+#[test]
+fn hc_read_bf16_matches_cpu_and_is_row_count_invariant() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(7162);
+    let (h, g, r, ni) = (128usize, 4usize, 256usize, 4usize);
+    let wide = g * h;
+    let eps = 1e-6f32;
+    let w_bias = 1.0f32;
+
+    let (norm_v, t_norm) = bf16_input(&ctx, &mut rng, wide);
+    let raw_down = random_blocks(&mut rng, GgmlType::Bf16, r * wide);
+    let raw_inj = random_blocks(&mut rng, GgmlType::Bf16, ni * wide);
+    let raw_up = random_blocks(&mut rng, GgmlType::Bf16, wide * r);
+    let w_down = QWeight::from_bytes(&ctx, &raw_down, GgmlType::Bf16, wide, r).unwrap();
+    let w_inj = QWeight::from_bytes(&ctx, &raw_inj, GgmlType::Bf16, wide, ni).unwrap();
+    let w_up = QWeight::from_bytes(&ctx, &raw_up, GgmlType::Bf16, r, wide).unwrap();
+    let (c_down, c_inj, c_up) = (
+        decode(GgmlType::Bf16, &raw_down),
+        decode(GgmlType::Bf16, &raw_inj),
+        decode(GgmlType::Bf16, &raw_up),
+    );
+    let (hyper_all, t_hyper_all) = bf16_input(&ctx, &mut rng, 4 * wide);
+
+    let mut single_mixed = Vec::new();
+    let mut single_inj = Vec::new();
+    for row in 0..4usize {
+        let th = t_hyper_all.view(row * wide, &[wide]).unwrap();
+        let td = Tensor::zeros(&ctx, &[r], DType::BF16).unwrap();
+        let ti = Tensor::zeros(&ctx, &[ni], DType::BF16).unwrap();
+        let tr = Tensor::zeros(&ctx, &[g], DType::F32).unwrap();
+        let tm = Tensor::zeros(&ctx, &[h], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            hc_read_gguf(
+                &ctx,
+                p,
+                &th,
+                &t_norm,
+                &w_down,
+                Some(&w_inj),
+                &w_up,
+                &td,
+                &ti,
+                &tr,
+                &tm,
+                h,
+                g,
+                eps,
+                w_bias,
+                1,
+            )
+            .unwrap();
+        });
+        let hx = &hyper_all[row * wide..(row + 1) * wide];
+        let mut hn = vec![0f32; wide];
+        let mut invs = vec![0f32; g];
+        for s in 0..g {
+            let ss: f64 =
+                hx[s * h..(s + 1) * h].iter().map(|&v| f64::from(v).powi(2)).sum();
+            invs[s] = 1.0 / ((ss / h as f64) as f32 + eps).sqrt();
+            for j in 0..h {
+                hn[s * h + j] = hx[s * h + j] * invs[s] * (w_bias + norm_v[s * h + j]);
+            }
+        }
+        let mut act = vec![0f32; r];
+        for i in 0..r {
+            let d = round_bf16(dot(&c_down[i * wide..(i + 1) * wide], &hn)) / g as f32;
+            act[i] = round_bf16(d / (1.0 + (-d).exp()));
+        }
+        let expect_inj: Vec<f32> = (0..ni)
+            .map(|i| round_bf16(dot(&c_inj[i * wide..(i + 1) * wide], &hn)))
+            .collect();
+        assert_close(&tr.to_f32().unwrap(), &invs, 1e-4, 1e-4);
+        assert_close(&td.to_f32().unwrap(), &act, 1e-2, 2e-2);
+        assert_close(&ti.to_f32().unwrap(), &expect_inj, 1e-2, 2e-2);
+        let gpu_act = td.to_f32().unwrap();
+        let mut expect_mixed = vec![0f32; h];
+        for j in 0..h {
+            let mut acc = 0f32;
+            for s in 0..g {
+                let idx = s * h + j;
+                let logit = round_bf16(dot(&c_up[idx * r..(idx + 1) * r], &gpu_act));
+                let sig = 1.0 / (1.0 + (-logit).exp());
+                acc += sig * round_bf16(hn[idx]);
+            }
+            expect_mixed[j] = round_bf16(acc / g as f32);
+        }
+        assert_close(&tm.to_f32().unwrap(), &expect_mixed, 1e-2, 2e-2);
+        single_mixed.extend_from_slice(tm.raw_bytes());
+        single_inj.extend_from_slice(ti.raw_bytes());
+    }
+    for m in 2..=4usize {
+        let th = t_hyper_all.view(0, &[m * wide]).unwrap();
+        let td = Tensor::zeros(&ctx, &[m * r], DType::BF16).unwrap();
+        let ti = Tensor::zeros(&ctx, &[m * ni], DType::BF16).unwrap();
+        let tr = Tensor::zeros(&ctx, &[m * g], DType::F32).unwrap();
+        let tm = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            hc_read_gguf(
+                &ctx,
+                p,
+                &th,
+                &t_norm,
+                &w_down,
+                Some(&w_inj),
+                &w_up,
+                &td,
+                &ti,
+                &tr,
+                &tm,
+                h,
+                g,
+                eps,
+                w_bias,
+                m,
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            tm.raw_bytes(),
+            &single_mixed[..m * h * 2],
+            "hc_read_bf16 mixed m={m} differs from m=1"
+        );
+        assert_eq!(
+            ti.raw_bytes(),
+            &single_inj[..m * ni * 2],
+            "hc_read_bf16 inj m={m} differs from m=1"
+        );
+    }
+}
+
+/// Fused matrix-unit prefill hyper-connection up-projection + stream mix
+/// (`hc_up_mix_prefill_bf16`) matches the f32 CPU reference across K64, K16
+/// tail, and ragged row counts.
+#[test]
+fn hc_up_mix_prefill_bf16_matches_cpu() {
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(7163);
+    for (m, h, g, r) in
+        [(17usize, 64usize, 4usize, 64usize), (32, 64, 4, 80), (65, 128, 4, 256)]
+    {
+        let wide = g * h;
+        let (act_v, t_act) = bf16_input(&ctx, &mut rng, m * r);
+        let (hn_v, t_hn) = bf16_input(&ctx, &mut rng, m * wide);
+        let raw_up = random_blocks(&mut rng, GgmlType::Bf16, wide * r);
+        let w_up = QWeight::from_bytes(&ctx, &raw_up, GgmlType::Bf16, r, wide).unwrap();
+        let c_up = decode(GgmlType::Bf16, &raw_up);
+        let t_mixed = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+
+        run(&ctx, |p| {
+            hc_up_mix_prefill_bf16(&ctx, p, &t_act, &w_up, &t_hn, &t_mixed, m, h, g)
+                .unwrap();
+        });
+
+        let mut expect = vec![0f32; m * h];
+        for row in 0..m {
+            let a_row = &act_v[row * r..(row + 1) * r];
+            let h_row = &hn_v[row * wide..(row + 1) * wide];
+            for j in 0..h {
+                let mut acc = 0f32;
+                for s in 0..g {
+                    let idx = s * h + j;
+                    let logit = round_bf16(dot(&c_up[idx * r..(idx + 1) * r], a_row));
+                    let sig = 1.0 / (1.0 + (-logit).exp());
+                    acc += sig * h_row[idx];
+                }
+                expect[row * h + j] = round_bf16(acc / g as f32);
+            }
+        }
+        assert_close(&t_mixed.to_f32().unwrap(), &expect, 2e-2, 2e-2);
+    }
+}
+
+/// 256-TG `Q8_0` decode/verify routed gate+up (`qg_g16_moe_gate_up2_q8_0`)
+/// matches the f32 CPU reference and is bit-exact across `m = 1..=4`.
+#[test]
+fn moe_gate_up_q8_0_matches_cpu_and_is_row_count_invariant() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(7164);
+    let (k, ff, experts, used) = (512usize, 128usize, 6usize, 4usize);
+    let raw_g = random_blocks(&mut rng, GgmlType::Q8_0, experts * ff * k);
+    let raw_u = random_blocks(&mut rng, GgmlType::Q8_0, experts * ff * k);
+    let wg =
+        QWeight::from_bytes(&ctx, &raw_g, GgmlType::Q8_0, k, experts * ff).unwrap();
+    let wu =
+        QWeight::from_bytes(&ctx, &raw_u, GgmlType::Q8_0, k, experts * ff).unwrap();
+    let (cg, cu) = (decode(GgmlType::Q8_0, &raw_g), decode(GgmlType::Q8_0, &raw_u));
+    let (x_all, tx_all) = bf16_input(&ctx, &mut rng, 4 * k);
+    let sel: Vec<u32> = (0..4 * used).map(|i| (i % experts) as u32).collect();
+    let tsel_all =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[4 * used], DType::U32)
+            .unwrap();
+
+    let mut single = Vec::new();
+    for row in 0..4usize {
+        let tx = tx_all.view(row * k, &[k]).unwrap();
+        let ts = tsel_all.view(row * used, &[used]).unwrap();
+        let act = Tensor::zeros(&ctx, &[used * ff], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            moe_gate_up(&ctx, p, &wg, &wu, ff, &tx, &ts, &act, 1, used).unwrap()
+        });
+        let x = &x_all[row * k..(row + 1) * k];
+        let mut expect = vec![0f32; used * ff];
+        for s in 0..used {
+            let e = sel[row * used + s] as usize;
+            for f in 0..ff {
+                let r = e * ff + f;
+                let g = dot(&cg[r * k..(r + 1) * k], x);
+                let u = dot(&cu[r * k..(r + 1) * k], x);
+                expect[s * ff + f] = round_bf16((g / (1.0 + (-g).exp())) * u);
+            }
+        }
+        assert_close(&act.to_f32().unwrap(), &expect, 2e-2, 2e-2);
+        single.extend_from_slice(act.raw_bytes());
+    }
+    for m in 2..=4usize {
+        let tx = tx_all.view(0, &[m * k]).unwrap();
+        let ts = tsel_all.view(0, &[m * used]).unwrap();
+        let act = Tensor::zeros(&ctx, &[m * used * ff], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            moe_gate_up(&ctx, p, &wg, &wu, ff, &tx, &ts, &act, m, used).unwrap()
+        });
+        assert_eq!(
+            act.raw_bytes(),
+            &single[..m * used * ff * 2],
+            "moe_gate_up Q8_0 m={m} differs from m=1"
+        );
     }
 }

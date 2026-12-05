@@ -66,6 +66,56 @@ fn gemm_bf16_nt_matches_cpu() {
     check_gemm(0);
 }
 
+/// Covers the direct-BF16 `QWeight` wrapper (`gemm_bf16_nt_raw`) and every
+/// matrix-unit prefill variant (`shb`, `shb4`, `sk16`, `sk32`, `sk64`) across
+/// exact and ragged tile boundaries against the f32 CPU reference.
+#[test]
+fn gemm_bf16_nt_raw_and_nax_variants_match_cpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(7161);
+    for (m, k, n) in [
+        // sk16: N <= 16 (hc_inj, shared_gate, ragged M/N, K < 64*8 and K >= 2048)
+        (16, 64, 1),
+        (17, 256, 4),
+        (36, 2048, 4),
+        (65, 192, 16),
+        // sk32: 17 <= N <= 32 (ssm_a/b, ragged edges)
+        (17, 128, 17),
+        (36, 2048, 32),
+        // sk64: 33 <= N <= 256, K >= 1024, M <= 1024 (hc_down, router, idx_k)
+        (17, 1024, 64),
+        (36, 1024, 128),
+        (65, 2048, 256),
+        // shb4: M >= 128, N >= 512
+        (128, 128, 512),
+        (129, 192, 520),
+        // shb: M >= 256, N >= 1024
+        (256, 128, 1024),
+        (257, 128, 1032),
+    ] {
+        let a = random_vec(&mut rng, m * k);
+        let b = random_vec(&mut rng, n * k);
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let tb = Tensor::from_f32_as_bf16(&ctx, &b, &[n, k]).expect("b");
+        let qw = QWeight::from_bytes(&ctx, tb.raw_bytes(), GgmlType::Bf16, k, n)
+            .expect("bf16 qweight");
+        let tc = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c");
+
+        let pass = ctx.begin().expect("pass");
+        gemm_bf16_nt_raw(&ctx, &pass, &ta, &qw, &tc).expect("gemm_bf16_nt_raw");
+        pass.commit_wait().expect("commit");
+
+        let expected = cpu_ref::gemm_nt(
+            &cpu_ref::round_bf16(&a),
+            &cpu_ref::round_bf16(&b),
+            m,
+            k,
+            n,
+        );
+        cpu_ref::assert_close(&tc.to_f32().expect("read"), &expected, 2e-2, 2e-2);
+    }
+}
+
 /// Dispatches a dense GEMM kernel by name with the shipped kernel's
 /// arguments: `tile` is the (rows, columns) of C a threadgroup of `threads`
 /// computes.

@@ -53,8 +53,8 @@ pub struct HcWeights {
 
 impl HcWeights {
     /// The single-tensor GGUF down, up and inject projections (the fused
-    /// read's), when down/inject are F16 or Q8_0 (matching each other) and up
-    /// is F16, Q8_0, Q4_K, Q5_K or Q6_K.
+    /// read's), when down/inject are F16, BF16 or Q8_0 (matching each other)
+    /// and up is F16, BF16, Q8_0, Q4_K, Q5_K or Q6_K.
     pub fn gguf_parts(
         &self,
     ) -> Option<(
@@ -70,13 +70,14 @@ impl HcWeights {
             }
         }
         let down = one(&self.down)?;
-        if !matches!(down.ty, GgmlType::F16 | GgmlType::Q8_0) {
+        if !matches!(down.ty, GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0) {
             return None;
         }
         let up = one(&self.up)?;
         if !matches!(
             up.ty,
             GgmlType::F16
+                | GgmlType::Bf16
                 | GgmlType::Q8_0
                 | GgmlType::Q4K
                 | GgmlType::Q5K
