@@ -340,7 +340,8 @@ with desktop compositor, Mesa Borealis `26.3.0_devel.202610230917.2e0bdb2326f`,
 | `lily-bench` 8192p prefill (`--drafts 0`) | 4,892.4 tok/s (`1,674.4 ms`) | **5,216.9 tok/s** (`1,570.3 ms`, peak `5,233.2`) | **+6.6%** (`-104.1 ms`) |
 | `lily-bench` 8192p prefill (`--drafts 3`) | 4,846.9 tok/s (`1,690.2 ms`) | **5,092.0 tok/s** (`1,608.8 ms`, peak `5,173.4`) | **+5.1%** |
 | `lily-bench` 4096p / 64d (`--drafts 3`, `85.2%` acc) | 162.2 tok/s (`394 ms`) | **167.0 tok/s** (`383 ms`) | **+3.0%** |
-| `lily-bench` 8192p / 64d (`--drafts 3`, `92.2%` acc) | 102.2 tok/s (`45.7%` acc) | **176.2 tok/s** (`363 ms`) | **176.2 tok/s** |
+| `lily-bench` 8192p / 64d (`--drafts 3`) | 102.2 tok/s (`45.7%` acc) | **176.2 tok/s** (`363 ms`, `92.2%` acc) | **176.2 tok/s** |
+| `lily-bench` decode, 512p / 64d (`--drafts 0`) | 87.7 tok/s | **87.4 tok/s** | -0.3% (within noise) |
 | `lily-bench` decode, 4096p / 8192p (`--drafts 0`) | 85.7 / 85.4 tok/s | **85.7 / 85.4 tok/s** | 0.0% |
 
 Switching dense BF16 prefill GEMMs to zero-barrier `gemm_bf16_nt_nax` by default

@@ -180,6 +180,7 @@ fn gemm_bf16_nt_prefill_nax_variants_match_cpu() {
         // (`shb`/`shb4` are opt-in via LILY_GEMM_SHB=1).
         (128, 128, 512, shb.then_some("gemm_bf16_nt_nax_shb4")),
         (129, 192, 520, shb.then_some("gemm_bf16_nt_nax_shb4")),
+        (256, 128, 1024, shb.then_some("gemm_bf16_nt_nax_shb")),
         (512, 128, 512, shb.then_some("gemm_bf16_nt_nax_shb4")),
         // 9x9 grid (non-multiple-of-8 partial strip) and K-tail (144 % 64 != 0).
         (520, 128, 520, shb.then_some("gemm_bf16_nt_nax_shb4")),

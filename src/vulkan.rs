@@ -672,6 +672,14 @@ pub(crate) fn spirv_needs_matrix_units(bytes: &[u8]) -> Result<bool> {
     Ok(spirv_capabilities(&words).any(|c| NEEDS_MATRIX_UNITS.contains(&c)))
 }
 
+/// SPIR-V `OpCapability` operands declared by the compiled module `bytes`.
+#[cfg(test)]
+pub(crate) fn spirv_declared_capabilities(bytes: &[u8]) -> Result<Vec<u32>> {
+    let words = ash::util::read_spv(&mut std::io::Cursor::new(bytes))
+        .context("decoding SPIR-V module")?;
+    Ok(spirv_capabilities(&words).collect())
+}
+
 /// The device and what lives as long as it: shared by the context, its
 /// buffers and its two threads, destroyed with the last of them.
 struct Dev {

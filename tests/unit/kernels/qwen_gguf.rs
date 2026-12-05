@@ -1786,6 +1786,7 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_g16_moe_gate_up_iq2_s",
         "qg_g16_moe_gate_up_iq1_s",
         "qg_g16_moe_gate_up2_q8_0",
+        "qg_g16_moe_gate_up2_q8_0_i8",
         "qg_g16_moe_down_iq2_xxs",
         "qg_g16_moe_down_iq2_xs",
         "qg_g16_moe_down_iq2_s",
@@ -1819,6 +1820,7 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_g16_moe_down_grouped_iq2_xs",
         "qg_g16_moe_down_grouped_iq2_s",
         "qg_g16_moe_down2_q8_0",
+        "qg_g16_moe_down2_q8_0_i8",
         "qg_hc_read_down_q8_0_r1",
         "qg_hc_read_down_q8_0_r1_m2",
         "qg_hc_read_down_q8_0_r1_m3",
@@ -1906,6 +1908,17 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         assert!(
             !crate::metal::spirv_needs_matrix_units(bytes).unwrap(),
             "kernel {name} declares a matrix-unit/bfloat16 SPIR-V capability"
+        );
+    }
+    // Non-Int8 biased-FP16 Q8_0 MoE fallbacks must declare neither `Int8` (39)
+    // nor `StorageBuffer8BitAccess` (4448) so devices without `shaderInt8`
+    // stay on the 128-invocation streaming path.
+    for name in ["qg_g16_moe_gate_up2_q8_0", "qg_g16_moe_down2_q8_0"] {
+        let bytes = crate::metal::kernel_spirv(name).unwrap();
+        let caps = crate::metal::spirv_declared_capabilities(bytes).unwrap();
+        assert!(
+            !caps.contains(&39) && !caps.contains(&4448),
+            "fallback kernel {name} unexpectedly declares Int8/StorageBuffer8BitAccess: {caps:?}"
         );
     }
 }

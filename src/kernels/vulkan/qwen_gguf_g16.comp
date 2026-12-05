@@ -1934,7 +1934,7 @@ void main() {
 //     using streaming QgU16x4 + biased-FP16 + vec4 FMAs under
 //     LILY_PRECISE_ISOLATED (zero float w[32] spill, full hardware FMAs).
 // ===========================================================================
-#ifdef KERNEL_qg_g16_moe_gate_up2_q8_0
+#if defined(KERNEL_qg_g16_moe_gate_up2_q8_0) || defined(KERNEL_qg_g16_moe_gate_up2_q8_0_i8)
 void main() {
     const uint K = arg_u32(5);
     const uint F = arg_u32(6);
@@ -1967,14 +1967,36 @@ void main() {
             const vec4 x1 = qg16_bf16_vec4(xv.zw);
             {
                 const u16vec4 p = QgU16x4(bg + 2u).v[k];
+#ifdef KERNEL_qg_g16_moe_gate_up2_q8_0_i8
                 const vec4 wl = vec4(unpack8(int(pack32(p.xy))));
                 const vec4 wh = vec4(unpack8(int(pack32(p.zw))));
+#else
+                const uint pw0 = pack32(p.xy) ^ 0x80808080u;
+                const uint pw1 = pack32(p.zw) ^ 0x80808080u;
+                const f16vec2 w02 = uint16BitsToFloat16(unpack16(0x64006400u | (pw0 & 0x00ff00ffu))) - f16vec2(1152.0);
+                const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+                const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0);
+                const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+                const vec4 wl = vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y));
+                const vec4 wh = vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y));
+#endif
                 sg = qg16_padd(sg, qg16_sum4(qg16_pfma4(wh, x1, qg16_pmul4(wl, x0))));
             }
             {
                 const u16vec4 p = QgU16x4(bu + 2u).v[k];
+#ifdef KERNEL_qg_g16_moe_gate_up2_q8_0_i8
                 const vec4 wl = vec4(unpack8(int(pack32(p.xy))));
                 const vec4 wh = vec4(unpack8(int(pack32(p.zw))));
+#else
+                const uint pw0 = pack32(p.xy) ^ 0x80808080u;
+                const uint pw1 = pack32(p.zw) ^ 0x80808080u;
+                const f16vec2 w02 = uint16BitsToFloat16(unpack16(0x64006400u | (pw0 & 0x00ff00ffu))) - f16vec2(1152.0);
+                const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+                const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0);
+                const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+                const vec4 wl = vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y));
+                const vec4 wh = vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y));
+#endif
                 su = qg16_padd(su, qg16_sum4(qg16_pfma4(wh, x1, qg16_pmul4(wl, x0))));
             }
         }
@@ -1994,10 +2016,11 @@ void main() {
 
 // Streaming Q8_0 down2 MoE decode/verify kernel (F = 512, 16 lanes/slot,
 // 2 slots/round, 4 subgroups = 128 threads, grid (ceil(H / 4), m, 1)): each
-// token runs in parallel along gl_WorkGroupID.y with a scalar accumulator and
-// native unpack8 Q8_0 decoding (4x higher parallelism & 1/4 register footprint
-// at m = 4).
-#ifdef KERNEL_qg_g16_moe_down2_q8_0
+// token runs in parallel along gl_WorkGroupID.y with a scalar accumulator
+// (4x higher parallelism & 1/4 register footprint at m = 4). `_i8` uses native
+// unpack8 when shaderInt8 is supported; base variant uses biased-FP16 decode
+// with zero Int8 / StorageBuffer8BitAccess capabilities.
+#if defined(KERNEL_qg_g16_moe_down2_q8_0) || defined(KERNEL_qg_g16_moe_down2_q8_0_i8)
 void main() {
     const uint F = arg_u32(7);
     const uint H = arg_u32(8);
@@ -2023,8 +2046,19 @@ void main() {
             const vec4 x0 = qg16_bf16_vec4(xv.xy);
             const vec4 x1 = qg16_bf16_vec4(xv.zw);
             const u16vec4 p = QgU16x4(blk + 2u).v[k];
+#ifdef KERNEL_qg_g16_moe_down2_q8_0_i8
             const vec4 wl = vec4(unpack8(int(pack32(p.xy))));
             const vec4 wh = vec4(unpack8(int(pack32(p.zw))));
+#else
+            const uint pw0 = pack32(p.xy) ^ 0x80808080u;
+            const uint pw1 = pack32(p.zw) ^ 0x80808080u;
+            const f16vec2 w02 = uint16BitsToFloat16(unpack16(0x64006400u | (pw0 & 0x00ff00ffu))) - f16vec2(1152.0);
+            const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+            const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0);
+            const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+            const vec4 wl = vec4(float(w02.x), float(w13.x), float(w02.y), float(w13.y));
+            const vec4 wh = vec4(float(w46.x), float(w57.x), float(w46.y), float(w57.y));
+#endif
             sb = qg16_padd(sb, qg16_sum4(qg16_pfma4(wh, x1, qg16_pmul4(wl, x0))));
         }
         float acc = qg16_pfma(d, sb, 0.0);
@@ -2043,7 +2077,8 @@ void main() {
         if ((flags & 1u) != 0u) {
             const float gl = (flags & 2u) != 0u ? BF16_LOAD(arg(5), ri) : F32(arg(5)).v[ri];
             const float gate = 1.0 / (1.0 + exp(-gl));
-            combined = qg16_padd(combined, qg16_pmul(gate, BF16_LOAD(arg(4), ri * H + r)));
+            const float sh_v = bf16_value(U16(arg(4) + 2u * (uint64_t(ri) * H + r)).v[0]);
+            combined = qg16_padd(combined, qg16_pmul(gate, sh_v));
         }
         U16(arg(6) + 2u * (uint64_t(ri) * H + r)).v[0] = bf16_bits(combined);
     }
