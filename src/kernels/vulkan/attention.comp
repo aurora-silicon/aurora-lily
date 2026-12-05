@@ -6,7 +6,8 @@
 // sdpa_prefill_rows (no Metal counterpart) is prompt attention without matrix
 // units over the same caches.
 #if defined(KERNEL_scatter_kv_bf16_bits) || defined(KERNEL_sdpa_decode_split64_bf16_bits) || \
-    defined(KERNEL_sdpa_decode_combine_bits) || defined(KERNEL_sdpa_prefill_rows)
+    defined(KERNEL_sdpa_decode_combine_bits) || defined(KERNEL_sdpa_decode_combine_gate_bits) || \
+    defined(KERNEL_sdpa_prefill_rows) || defined(KERNEL_sdpa_prefill_tiled)
 #define LILY_BF16_BITS
 #endif
 #include "common.glsl"
@@ -1264,12 +1265,20 @@ void main() {
 }
 #endif
 
-#if defined(KERNEL_sdpa_decode_combine) || defined(KERNEL_sdpa_decode_combine_bits)
-// Combine split statistics without per-split scratch.
+#if defined(KERNEL_sdpa_decode_combine) || defined(KERNEL_sdpa_decode_combine_bits) || \
+    defined(KERNEL_sdpa_decode_combine_gate) || defined(KERNEL_sdpa_decode_combine_gate_bits)
+// Combine split statistics without per-split scratch. The `_gate` variants
+// fold Qwen3.6's output gate `bf16(acc * inv_l) * sigmoid(gate)` into the
+// same pass, rounding through bf16 first so output bits match the unfused
+// `sdpa_decode_combine` + `qwen36_attn_gate` pair exactly.
 shared float m_max;
 shared float inv_l;
 void main() {
+#if defined(KERNEL_sdpa_decode_combine_gate) || defined(KERNEL_sdpa_decode_combine_gate_bits)
+    uint D = arg_u32(4), splits = arg_u32(5);
+#else
     uint D = arg_u32(3), splits = arg_u32(4);
+#endif
     uint hq = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
     F32 stats = F32(arg(1));
 
@@ -1294,7 +1303,19 @@ void main() {
         for (uint s = 0; s < splits; ++s) {
             acc += exp(stats.v[(hq * splits + s) * 2] - m) * partials.v[s * D + d];
         }
+#if defined(KERNEL_sdpa_decode_combine_gate) || defined(KERNEL_sdpa_decode_combine_gate_bits)
+        // Round through bf16 before gating so output matches the unfused
+        // `sdpa_decode_combine` + `qwen36_attn_gate` pair bit for bit.
+#ifdef LILY_BF16_BITS
+        float val = bf16_value(bf16_bits(acc * inv_l));
+#else
+        float val = float(bfloat16_t(acc * inv_l));
+#endif
+        float g = F32(arg(2)).v[hq * 2u * D + D + d];
+        F32(arg(3)).v[hq * D + d] = val * (1.0 / (1.0 + exp(-g)));
+#else
         BF16_STORE(arg(2), hq * D + d, acc * inv_l);
+#endif
     }
 }
 #endif
@@ -1349,6 +1370,188 @@ void main() {
     [[unroll]] for (uint i = 0u; i < 4u; ++i) {
         BF16_STORE(arg(3), o + i, acc0[i] * inv);
         BF16_STORE(arg(3), o + 4u + i, acc1[i] * inv);
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Register-tiled causal prompt attention without matrix units (M1–M4; RADV),
+// over the same bf16 caches and arguments as `sdpa_prefill_rows` (D = 256).
+//
+// Zero shared memory and zero workgroup barriers so AGX keeps full occupancy
+// (shared-memory 2D tiles regressed on M1's 32 KiB LDS because occupancy fell
+// to 1 WG / 4 subgroups per core). Each subgroup handles 2 consecutive query
+// rows (`2 * wg.x` and `2 * wg.x + 1`) of one query head (`group` subgroups
+// per workgroup share the KV head's L1 lines), walking keys 4 at a time:
+// - 2x K/V load reuse in registers across the two query rows,
+// - 4 independent 16-byte K loads (and 4 V loads) issued together per step,
+// - 1 online-softmax rescale (`exp` + `acc *= corr`) per 4 keys instead of 1
+//   per key,
+// - packed 16-byte `U32x4` BF16 output store.
+// Grid (ceil(m / 2), KVH, 1), `32 * group` threads.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_sdpa_prefill_tiled
+uint pt_pack_bf2(float a, float b) {
+    return uint(bf16_bits(a)) | (uint(bf16_bits(b)) << 16u);
+}
+
+void main() {
+    const uint D = 256u;
+    const uint max_seq = arg_u32(4), base = arg_u32(5), m = arg_u32(6);
+    const uint NQ = arg_u32(7), group = arg_u32(8);
+    const float scale = arg_f32(9);
+    const uint t0 = gl_WorkGroupID.x * 2u;
+    const uint t1 = t0 + 1u;
+    const bool has1 = t1 < m;
+    const uint kh = gl_WorkGroupID.y;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    if (sg >= group) return;
+    const uint hq = kh * group + sg;
+
+    const uvec4 q0 = U32x4(arg(0) + 2u * uint64_t(t0 * NQ + hq) * D).v[lane];
+    const vec4 qa0 = bf4(q0.xy), qb0 = bf4(q0.zw);
+    const uvec4 q1 = U32x4(arg(0) + 2u * uint64_t((has1 ? t1 : t0) * NQ + hq) * D).v[lane];
+    const vec4 qa1 = bf4(q1.xy), qb1 = bf4(q1.zw);
+
+    U32x4 k_rows = U32x4(arg(1) + 2u * uint64_t(kh) * uint64_t(max_seq) * D);
+    U32x4 v_rows = U32x4(arg(2) + 2u * uint64_t(kh) * uint64_t(max_seq) * D);
+
+    const uint len0 = base + t0 + 1u;
+    const uint len4 = len0 & ~3u;
+
+    float m0 = NEG_INFINITY, l0 = 0.0;
+    vec4 a0_0 = vec4(0.0), a0_1 = vec4(0.0);
+    float m1 = NEG_INFINITY, l1 = 0.0;
+    vec4 a1_0 = vec4(0.0), a1_1 = vec4(0.0);
+
+    // Main unmasked 4-key loop shared by both query rows (0 .. len4).
+    for (uint j = 0u; j < len4; j += 4u) {
+        const uint idx = j * 32u + lane;
+        const uvec4 kq0 = k_rows.v[idx];
+        const uvec4 kq1 = k_rows.v[idx + 32u];
+        const uvec4 kq2 = k_rows.v[idx + 64u];
+        const uvec4 kq3 = k_rows.v[idx + 96u];
+
+        const vec4 k0a = bf4(kq0.xy), k0b = bf4(kq0.zw);
+        const vec4 k1a = bf4(kq1.xy), k1b = bf4(kq1.zw);
+        const vec4 k2a = bf4(kq2.xy), k2b = bf4(kq2.zw);
+        const vec4 k3a = bf4(kq3.xy), k3b = bf4(kq3.zw);
+
+        const float s0_0 = subgroupAdd(dot(k0a, qa0) + dot(k0b, qb0)) * scale;
+        const float s0_1 = subgroupAdd(dot(k1a, qa0) + dot(k1b, qb0)) * scale;
+        const float s0_2 = subgroupAdd(dot(k2a, qa0) + dot(k2b, qb0)) * scale;
+        const float s0_3 = subgroupAdd(dot(k3a, qa0) + dot(k3b, qb0)) * scale;
+
+        const float s1_0 = subgroupAdd(dot(k0a, qa1) + dot(k0b, qb1)) * scale;
+        const float s1_1 = subgroupAdd(dot(k1a, qa1) + dot(k1b, qb1)) * scale;
+        const float s1_2 = subgroupAdd(dot(k2a, qa1) + dot(k2b, qb1)) * scale;
+        const float s1_3 = subgroupAdd(dot(k3a, qa1) + dot(k3b, qb1)) * scale;
+
+        const uvec4 vq0 = v_rows.v[idx];
+        const uvec4 vq1 = v_rows.v[idx + 32u];
+        const uvec4 vq2 = v_rows.v[idx + 64u];
+        const uvec4 vq3 = v_rows.v[idx + 96u];
+
+        const float bm0 = max(max(s0_0, s0_1), max(s0_2, s0_3));
+        const float mn0 = max(m0, bm0);
+        const float cr0 = exp(m0 - mn0);
+        const float w0_0 = exp(s0_0 - mn0);
+        const float w0_1 = exp(s0_1 - mn0);
+        const float w0_2 = exp(s0_2 - mn0);
+        const float w0_3 = exp(s0_3 - mn0);
+        l0 = l0 * cr0 + ((w0_0 + w0_1) + (w0_2 + w0_3));
+        a0_0 *= cr0;
+        a0_1 *= cr0;
+        m0 = mn0;
+
+        const float bm1 = max(max(s1_0, s1_1), max(s1_2, s1_3));
+        const float mn1 = max(m1, bm1);
+        const float cr1 = exp(m1 - mn1);
+        const float w1_0 = exp(s1_0 - mn1);
+        const float w1_1 = exp(s1_1 - mn1);
+        const float w1_2 = exp(s1_2 - mn1);
+        const float w1_3 = exp(s1_3 - mn1);
+        l1 = l1 * cr1 + ((w1_0 + w1_1) + (w1_2 + w1_3));
+        a1_0 *= cr1;
+        a1_1 *= cr1;
+        m1 = mn1;
+
+        {
+            const vec4 va = bf4(vq0.xy), vb = bf4(vq0.zw);
+            a0_0 = fma(vec4(w0_0), va, a0_0); a0_1 = fma(vec4(w0_0), vb, a0_1);
+            a1_0 = fma(vec4(w1_0), va, a1_0); a1_1 = fma(vec4(w1_0), vb, a1_1);
+        }
+        {
+            const vec4 va = bf4(vq1.xy), vb = bf4(vq1.zw);
+            a0_0 = fma(vec4(w0_1), va, a0_0); a0_1 = fma(vec4(w0_1), vb, a0_1);
+            a1_0 = fma(vec4(w1_1), va, a1_0); a1_1 = fma(vec4(w1_1), vb, a1_1);
+        }
+        {
+            const vec4 va = bf4(vq2.xy), vb = bf4(vq2.zw);
+            a0_0 = fma(vec4(w0_2), va, a0_0); a0_1 = fma(vec4(w0_2), vb, a0_1);
+            a1_0 = fma(vec4(w1_2), va, a1_0); a1_1 = fma(vec4(w1_2), vb, a1_1);
+        }
+        {
+            const vec4 va = bf4(vq3.xy), vb = bf4(vq3.zw);
+            a0_0 = fma(vec4(w0_3), va, a0_0); a0_1 = fma(vec4(w0_3), vb, a0_1);
+            a1_0 = fma(vec4(w1_3), va, a1_0); a1_1 = fma(vec4(w1_3), vb, a1_1);
+        }
+    }
+
+    // Remainder keys shared by both rows (len4 .. len0).
+    for (uint j = len4; j < len0; ++j) {
+        const uint idx = j * 32u + lane;
+        const uvec4 kq = k_rows.v[idx];
+        const vec4 ka = bf4(kq.xy), kb = bf4(kq.zw);
+        const float s0 = subgroupAdd(dot(ka, qa0) + dot(kb, qb0)) * scale;
+        const float s1 = subgroupAdd(dot(ka, qa1) + dot(kb, qb1)) * scale;
+        const uvec4 vq = v_rows.v[idx];
+        const vec4 va = bf4(vq.xy), vb = bf4(vq.zw);
+
+        const float mn0 = max(m0, s0);
+        const float cr0 = exp(m0 - mn0);
+        const float w0 = exp(s0 - mn0);
+        l0 = l0 * cr0 + w0;
+        a0_0 = fma(vec4(w0), va, a0_0 * cr0);
+        a0_1 = fma(vec4(w0), vb, a0_1 * cr0);
+        m0 = mn0;
+
+        const float mn1 = max(m1, s1);
+        const float cr1 = exp(m1 - mn1);
+        const float w1 = exp(s1 - mn1);
+        l1 = l1 * cr1 + w1;
+        a1_0 = fma(vec4(w1), va, a1_0 * cr1);
+        a1_1 = fma(vec4(w1), vb, a1_1 * cr1);
+        m1 = mn1;
+    }
+
+    // Store row t0.
+    {
+        const float inv = 1.0 / l0;
+        const vec4 o0 = a0_0 * inv, o1 = a0_1 * inv;
+        U32x4(arg(3) + 2u * uint64_t(t0 * NQ + hq) * D).v[lane] = uvec4(
+            pt_pack_bf2(o0.x, o0.y), pt_pack_bf2(o0.z, o0.w),
+            pt_pack_bf2(o1.x, o1.y), pt_pack_bf2(o1.z, o1.w));
+    }
+
+    // Final causal key `len0` belongs only to row t1.
+    if (has1) {
+        const uint idx = len0 * 32u + lane;
+        const uvec4 kq = k_rows.v[idx];
+        const float s1 = subgroupAdd(dot(bf4(kq.xy), qa1) + dot(bf4(kq.zw), qb1)) * scale;
+        const uvec4 vq = v_rows.v[idx];
+        const float mn1 = max(m1, s1);
+        const float cr1 = exp(m1 - mn1);
+        const float w1 = exp(s1 - mn1);
+        l1 = l1 * cr1 + w1;
+        a1_0 = fma(vec4(w1), bf4(vq.xy), a1_0 * cr1);
+        a1_1 = fma(vec4(w1), bf4(vq.zw), a1_1 * cr1);
+
+        const float inv = 1.0 / l1;
+        const vec4 o0 = a1_0 * inv, o1 = a1_1 * inv;
+        U32x4(arg(3) + 2u * uint64_t(t1 * NQ + hq) * D).v[lane] = uvec4(
+            pt_pack_bf2(o0.x, o0.y), pt_pack_bf2(o0.z, o0.w),
+            pt_pack_bf2(o1.x, o1.y), pt_pack_bf2(o1.z, o1.w));
     }
 }
 #endif

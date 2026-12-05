@@ -1561,3 +1561,318 @@ fn moe_grouped_fused_matches_separate_q4_k_q8_0() {
         }
     }
 }
+
+/// Zero-barrier subgroup `qwen36_gdn_out` and multi-token `gdn()` runs across
+/// `m = 4, 5, 16, 64` (non-multiple-of-4 row counts included), verified against
+/// the f64 CPU reference.
+#[test]
+fn gdn_out_sg128_matches_cpu_across_row_counts() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(91);
+    for (hk, h, m) in [(2usize, 4usize, 4usize), (2, 4, 5), (4, 8, 16), (4, 8, 64)] {
+        let eps = 1e-6f64;
+        let ch = (2 * hk + h) * GDN_DIM;
+        let inner = h * GDN_DIM;
+        let qkv = f32s(&mut rng, m * ch, -1.0, 1.0);
+        let alpha = f32s(&mut rng, m * h, -2.0, 2.0);
+        let beta = f32s(&mut rng, m * h, -2.0, 2.0);
+        let z = f32s(&mut rng, m * inner, -2.0, 2.0);
+        let w = f32s(&mut rng, 4 * ch, -0.5, 0.5);
+        let ssm_a = f32s(&mut rng, h, -2.0, -0.1);
+        let dt = f32s(&mut rng, h, -1.0, 1.0);
+        let norm = f32s(&mut rng, GDN_DIM, 0.5, 1.5);
+        let conv0 = f32s(&mut rng, 3 * ch, -1.0, 1.0);
+        let s0 = f32s(&mut rng, h * GDN_DIM * GDN_DIM, -0.1, 0.1);
+        let (mut conv_r, mut s_r) =
+            (conv0.clone(), s0.iter().map(|&x| x as f64).collect::<Vec<_>>());
+        let (o_r, y_r) = gdn_ref(
+            &qkv,
+            &alpha,
+            &beta,
+            &z,
+            &w,
+            &ssm_a,
+            &dt,
+            &norm,
+            &mut conv_r,
+            &mut s_r,
+            m,
+            hk,
+            eps,
+        );
+        let t = |v: &[f32]| tensor(&ctx, v);
+        let (wt, at, dtt, nt) = (t(&w), t(&ssm_a), t(&dt), t(&norm));
+        let p = GdnParams { conv_w: &wt, ssm_a: &at, dt_bias: &dtt, norm: &nt };
+        let (conv, s) = (t(&conv0), t(&s0));
+        let st = GdnState { conv: &conv, s: &s };
+        let (qkv_t, a_t, b_t, z_t) = (t(&qkv), t(&alpha), t(&beta), t(&z));
+        let c = zeros(&ctx, m * ch, DType::F32);
+        let o = zeros(&ctx, m * inner, DType::F32);
+        let y = zeros(&ctx, m * inner, DType::F32);
+        run(&ctx, |pass| {
+            gdn(
+                &ctx, pass, &p, &st, None, None, &qkv_t, &a_t, &b_t, &z_t, &c, &o, &y,
+                m, hk, eps as f32,
+            )
+            .unwrap();
+        });
+        let f = |v: &[f64]| v.iter().map(|&x| x as f32).collect::<Vec<_>>();
+        assert_close(&o.to_f32().unwrap(), &f(&o_r), 3e-5, 3e-4);
+        assert_close(&y.to_f32().unwrap(), &f(&y_r), 3e-4, 3e-3);
+        assert_close(&s.to_f32().unwrap(), &f(&s_r), 3e-5, 3e-4);
+    }
+}
+
+/// Boundary test for `attn_prep`: exercises both the legacy path (`rot = 32`,
+/// not a multiple of 64) and the zero-barrier subgroup path (`rot = 64, 128,
+/// 256`) against the f64 CPU reference.
+#[test]
+fn attn_prep_sg_matches_cpu_across_rot_boundary() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(92);
+    let (m, nq, nkv, d, base, eps, pos0) = (5, 8, 2, HEAD_DIM, 1e7f32, 1e-6, 513);
+    for rot in [32usize, 64, 128, 256] {
+        let qg = f32s(&mut rng, m * nq * 2 * d, -2.0, 2.0);
+        let kx = f32s(&mut rng, m * nkv * d, -2.0, 2.0);
+        let vx = f32s(&mut rng, m * nkv * d, -2.0, 2.0);
+        let qn = f32s(&mut rng, d, 0.5, 1.5);
+        let kn = f32s(&mut rng, d, 0.5, 1.5);
+        let prep = |x: &[f32], w: &[f32], pos: usize| -> Vec<f32> {
+            let ms = x.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / d as f64;
+            let n: Vec<f64> = x
+                .iter()
+                .zip(w)
+                .map(|(&v, &w)| v as f64 / (ms + eps).sqrt() * w as f64)
+                .collect();
+            let mut r = n.clone();
+            for i in 0..rot / 2 {
+                let theta =
+                    pos as f64 * (base as f64).powf(-2.0 * i as f64 / rot as f64);
+                let (c, s) = (theta.cos(), theta.sin());
+                r[i] = n[i] * c - n[i + rot / 2] * s;
+                r[i + rot / 2] = n[i] * s + n[i + rot / 2] * c;
+            }
+            r.iter().map(|&v| v as f32).collect()
+        };
+        let (mut q_r, mut k_r) = (Vec::new(), Vec::new());
+        for t in 0..m {
+            for hh in 0..nq {
+                let at = (t * nq + hh) * 2 * d;
+                q_r.extend(prep(&qg[at..at + d], &qn, pos0 + t));
+            }
+            for hh in 0..nkv {
+                let at = (t * nkv + hh) * d;
+                k_r.extend(prep(&kx[at..at + d], &kn, pos0 + t));
+            }
+        }
+        let t = |v: &[f32]| tensor(&ctx, v);
+        let (qg_t, k_t, v_t, qn_t, kn_t) = (t(&qg), t(&kx), t(&vx), t(&qn), t(&kn));
+        let qo = zeros(&ctx, m * nq * d, DType::BF16);
+        let ko = zeros(&ctx, m * nkv * d, DType::BF16);
+        let vo = zeros(&ctx, m * nkv * d, DType::BF16);
+        run(&ctx, |pass| {
+            attn_prep(
+                &ctx, pass, &qg_t, &k_t, &v_t, &qn_t, &kn_t, &qo, &ko, &vo, m, nq, nkv,
+                pos0, rot, base, eps as f32,
+            )
+            .unwrap();
+        });
+        assert_close(&qo.to_f32().unwrap(), &q_r, 1e-3, 8e-3);
+        assert_close(&ko.to_f32().unwrap(), &k_r, 1e-3, 8e-3);
+        assert_close(&vo.to_f32().unwrap(), &vx, 1e-3, 8e-3);
+    }
+}
+
+/// Interleaved A/B timing for attention prep (`qwen36_attn_prep` vs
+/// `qwen36_attn_prep_sg`) and decode SDPA combine+gate (unfused vs fused).
+#[test]
+#[ignore = "timing only"]
+fn omarchy_wins_timing() {
+    use std::time::Instant;
+    let ctx = ctx();
+
+    // 1. Attention prep: legacy 256-thread + 2 barriers vs zero-barrier subgroup.
+    for (nq, nkv, m) in [(16usize, 4usize, 512usize), (16, 4, 1024), (16, 2, 2048)] {
+        let d = HEAD_DIM;
+        let qg = zeros(&ctx, m * nq * 2 * d, DType::F32);
+        let k = zeros(&ctx, m * nkv * d, DType::F32);
+        let v = zeros(&ctx, m * nkv * d, DType::F32);
+        let qn = zeros(&ctx, d, DType::F32);
+        let kn = zeros(&ctx, d, DType::F32);
+        let qo = zeros(&ctx, m * nq * d, DType::BF16);
+        let ko = zeros(&ctx, m * nkv * d, DType::BF16);
+        let vo = zeros(&ctx, m * nkv * d, DType::BF16);
+        let p_old = ctx
+            .pipeline(
+                crate::kernels::attention::bits(
+                    &ctx,
+                    "qwen36_attn_prep",
+                    "qwen36_attn_prep_bits",
+                ),
+                SOURCE,
+                MslVersion::V3_1,
+            )
+            .unwrap();
+        let p_new = ctx
+            .pipeline(
+                crate::kernels::attention::bits(
+                    &ctx,
+                    "qwen36_attn_prep_sg",
+                    "qwen36_attn_prep_sg_bits",
+                ),
+                SOURCE,
+                MslVersion::V3_1,
+            )
+            .unwrap();
+        let run_one = |new: bool| -> f64 {
+            let t0 = Instant::now();
+            run(&ctx, |pass| {
+                let bindings = [
+                    qg.binding(),
+                    k.binding(),
+                    v.binding(),
+                    qn.binding(),
+                    kn.binding(),
+                    qo.binding(),
+                    ko.binding(),
+                    vo.binding(),
+                ];
+                if new {
+                    let total_heads = m * (nq + nkv);
+                    pass.dispatch_at(
+                        &p_new,
+                        &bindings,
+                        &[
+                            &u32_bytes(nq),
+                            &u32_bytes(nkv),
+                            &u32_bytes(0),
+                            &u32_bytes(64),
+                            &f32_bytes(1e7),
+                            &f32_bytes(1e-6),
+                            &u32_bytes(m),
+                        ],
+                        Grid::Threadgroups {
+                            groups: (total_heads.div_ceil(4), 1, 1),
+                            threadgroup: (128, 1, 1),
+                        },
+                    )
+                    .unwrap();
+                } else {
+                    pass.dispatch_at(
+                        &p_old,
+                        &bindings,
+                        &[
+                            &u32_bytes(nq),
+                            &u32_bytes(nkv),
+                            &u32_bytes(0),
+                            &u32_bytes(64),
+                            &f32_bytes(1e7),
+                            &f32_bytes(1e-6),
+                        ],
+                        Grid::Threadgroups {
+                            groups: (m, nq + nkv, 1),
+                            threadgroup: (d, 1, 1),
+                        },
+                    )
+                    .unwrap();
+                }
+            });
+            t0.elapsed().as_secs_f64() * 1e3
+        };
+        for _ in 0..2 {
+            run_one(false);
+            run_one(true);
+        }
+        let (mut old_ms, mut new_ms) = (Vec::new(), Vec::new());
+        for _ in 0..5 {
+            old_ms.push(run_one(false));
+            new_ms.push(run_one(true));
+            new_ms.push(run_one(true));
+            old_ms.push(run_one(false));
+        }
+        old_ms.sort_by(f64::total_cmp);
+        new_ms.sort_by(f64::total_cmp);
+        let (om, nm) = (old_ms[old_ms.len() / 2], new_ms[new_ms.len() / 2]);
+        eprintln!(
+            "attn_prep NQ={nq} NKV={nkv} m={m:4}: legacy={om:7.3} ms  sg={nm:7.3} ms  speedup={:.2}x",
+            om / nm
+        );
+    }
+
+    // 3. Decode SDPA combine+gate: unfused (split + combine + gate) vs fused (split + combine_gate).
+    use crate::kernels::attention::{
+        sdpa_decode_split64, sdpa_decode_split64_gated,
+        sdpa_split64_bits_scratch_splits,
+    };
+    let (nq, kvh, d, max_seq) = (16usize, 2usize, HEAD_DIM, 4096usize);
+    let splits = sdpa_split64_bits_scratch_splits(max_seq);
+    let q = zeros(&ctx, nq * d, DType::BF16);
+    let k = Tensor::zeros(&ctx, &[kvh, max_seq, d], DType::BF16).unwrap();
+    let v = Tensor::zeros(&ctx, &[kvh, max_seq, d], DType::BF16).unwrap();
+    let qg = zeros(&ctx, nq * 2 * d, DType::F32);
+    let out = zeros(&ctx, nq * d, DType::BF16);
+    let y = zeros(&ctx, nq * d, DType::F32);
+    let partials = zeros(&ctx, nq * splits * d, DType::F32);
+    let stats = zeros(&ctx, nq * splits * 2, DType::F32);
+    let scale = 1.0 / (d as f32).sqrt();
+    for len in [64usize, 512, 2048] {
+        let run_one = |fused: bool| -> f64 {
+            let t0 = Instant::now();
+            run(&ctx, |pass| {
+                for _ in 0..16 {
+                    if fused {
+                        sdpa_decode_split64_gated(
+                            &ctx,
+                            pass,
+                            &q,
+                            &k,
+                            &v,
+                            &qg,
+                            &y,
+                            &out,
+                            len,
+                            scale,
+                            (&partials, &stats),
+                        )
+                        .unwrap();
+                    } else {
+                        sdpa_decode_split64(
+                            &ctx,
+                            pass,
+                            &q,
+                            &k,
+                            &v,
+                            &out,
+                            len,
+                            scale,
+                            (&partials, &stats),
+                        )
+                        .unwrap();
+                        pass.memory_barrier().unwrap();
+                        attn_gate(&ctx, pass, &out, &qg, &y, 1, nq).unwrap();
+                    }
+                    pass.memory_barrier().unwrap();
+                }
+            });
+            t0.elapsed().as_secs_f64() * 1e3 / 16.0
+        };
+        for _ in 0..2 {
+            run_one(false);
+            run_one(true);
+        }
+        let (mut old_ms, mut new_ms) = (Vec::new(), Vec::new());
+        for _ in 0..5 {
+            old_ms.push(run_one(false));
+            new_ms.push(run_one(true));
+            new_ms.push(run_one(true));
+            old_ms.push(run_one(false));
+        }
+        old_ms.sort_by(f64::total_cmp);
+        new_ms.sort_by(f64::total_cmp);
+        let (om, nm) = (old_ms[old_ms.len() / 2], new_ms[new_ms.len() / 2]);
+        eprintln!(
+            "sdpa_decode+gate len={len:4}: unfused={om:6.3} ms  fused={nm:6.3} ms  speedup={:.2}x",
+            om / nm
+        );
+    }
+}

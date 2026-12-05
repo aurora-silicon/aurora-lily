@@ -5,7 +5,8 @@
 // architecture (src/models/qwen35moe.cpp, delta-net-base.cpp; ggml's CPU
 // ops), whose converter defined the file's layout.
 // The `_bits` kernels are their namesakes over bfloat bits (common.glsl).
-#if defined(KERNEL_qwen36_attn_prep_bits) || defined(KERNEL_qwen36_attn_gate_bits)
+#if defined(KERNEL_qwen36_attn_prep_bits) || defined(KERNEL_qwen36_attn_prep_sg_bits) || \
+    defined(KERNEL_qwen36_attn_gate_bits)
 #define LILY_BF16_BITS
 #endif
 #include "common.glsl"
@@ -165,29 +166,131 @@ void main() {
 
 // ---------------------------------------------------------------------------
 // GDN output: y[t][h] = rmsnorm(o[t][h]) * w * silu(z[t][h]) per value head
-// of 128. Grid (H, m), 128 threads.
-// Buffers: 0 o [m][H][128], 1 z [m][H][128], 2 w [128], 3 y [m][H][128].
-// Params: 4 H, 5 eps.
+// of 128. One 32-lane subgroup per 128-element row (4 rows per 128-thread
+// workgroup), zero shared memory and zero barriers. Each lane holds elements
+// lane + {0, 32, 64, 96} and sums the four 32-lane stripes in the exact
+// `(s0 + s1) + (s2 + s3)` tree of `qwen36_gdn_step` so decode/verify remains
+// bit-identical. Grid (ceil(rows / 4), 1, 1), 128 threads.
+// Buffers: 0 o [rows][128], 1 z [rows][128], 2 w [128], 3 y [rows][128].
+// Params: 4 rows (= m * H), 5 eps.
 // ---------------------------------------------------------------------------
 #ifdef KERNEL_qwen36_gdn_out
-shared float partial[4];
 void main() {
     const uint D = 128u;
-    const uint H = arg_u32(4);
+    const uint rows = arg_u32(4);
     const float eps = arg_f32(5);
-    const uint h = gl_WorkGroupID.x;
-    const uint t = gl_WorkGroupID.y;
-    const uint tid = gl_LocalInvocationIndex;
-    const uint i = (t * H + h) * D + tid;
-    const float o = F32(arg(0)).v[i];
-    const float sum = subgroupAdd(o * o);
-    if (gl_SubgroupInvocationID == 0u) partial[gl_SubgroupID] = sum;
-    barrier();
-    const float total = (partial[0] + partial[1]) + (partial[2] + partial[3]);
+    const uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (row >= rows) return;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint64_t row_off = 4u * uint64_t(row) * D;
+    F32 ob = F32(arg(0) + row_off);
+    F32 zb = F32(arg(1) + row_off);
+    F32 wb = F32(arg(2));
+    F32 yb = F32(arg(3) + row_off);
+    const float o0 = ob.v[lane];
+    const float o1 = ob.v[lane + 32u];
+    const float o2 = ob.v[lane + 64u];
+    const float o3 = ob.v[lane + 96u];
+    const float s0 = subgroupAdd(o0 * o0);
+    const float s1 = subgroupAdd(o1 * o1);
+    const float s2 = subgroupAdd(o2 * o2);
+    const float s3 = subgroupAdd(o3 * o3);
+    const float total = (s0 + s1) + (s2 + s3);
     const float scale = inversesqrt(total / float(D) + eps);
-    precise float y = o * scale * F32(arg(2)).v[tid];
-    y = y * qwen36_silu(F32(arg(1)).v[i]);
-    F32(arg(3)).v[i] = y;
+    precise float y0 = o0 * scale * wb.v[lane];
+    y0 = y0 * qwen36_silu(zb.v[lane]);
+    yb.v[lane] = y0;
+    precise float y1 = o1 * scale * wb.v[lane + 32u];
+    y1 = y1 * qwen36_silu(zb.v[lane + 32u]);
+    yb.v[lane + 32u] = y1;
+    precise float y2 = o2 * scale * wb.v[lane + 64u];
+    y2 = y2 * qwen36_silu(zb.v[lane + 64u]);
+    yb.v[lane + 64u] = y2;
+    precise float y3 = o3 * scale * wb.v[lane + 96u];
+    y3 = y3 * qwen36_silu(zb.v[lane + 96u]);
+    yb.v[lane + 96u] = y3;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Zero-barrier subgroup attention prep for `rot` a multiple of 64 (0, 64,
+// 128, 192, 256): one 32-lane subgroup per 256-element head, 4 heads per
+// 128-thread workgroup. Because `half_rot = rot / 2` is a multiple of 32,
+// both elements of every NeoX rotary pair `(pair, pair + half_rot)` live in
+// the same lane's registers, eliminating `shared normed[256]`, both
+// barriers, and the O(pair) serial angle loop. Grid (ceil(m * (NQ + NKV) / 4)),
+// 128 threads. Same buffers as `qwen36_attn_prep`; params: 8 NQ, 9 NKV,
+// 10 pos0, 11 rot, 12 base, 13 eps, 14 m.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_qwen36_attn_prep_sg) || defined(KERNEL_qwen36_attn_prep_sg_bits)
+void main() {
+    const uint D = 256u;
+    const uint NQ = arg_u32(8);
+    const uint NKV = arg_u32(9);
+    const uint pos0 = arg_u32(10);
+    const uint rot = arg_u32(11);
+    const float base = arg_f32(12);
+    const float eps = arg_f32(13);
+    const uint m = arg_u32(14);
+    const uint heads_per_row = NQ + NKV;
+    const uint idx = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (idx >= m * heads_per_row) return;
+    const uint t = idx / heads_per_row;
+    const uint head = idx - t * heads_per_row;
+    const uint lane = gl_SubgroupInvocationID;
+    const bool is_q = head < NQ;
+    const uint kh = head - NQ;
+    float x[8];
+    if (is_q) {
+        const uint64_t q_src = arg(0) + 4u * uint64_t((t * NQ + head) * 2u * D);
+        F32 qs = F32(q_src);
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            x[j] = qs.v[32u * j + lane];
+        }
+    } else {
+        const uint64_t kv_off = uint64_t(t * NKV + kh) * D;
+        F32 ks = F32(arg(1) + 4u * kv_off);
+        F32 vs = F32(arg(2) + 4u * kv_off);
+        const uint64_t vo = arg(7) + 2u * kv_off;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            const uint d = 32u * j + lane;
+            x[j] = ks.v[d];
+            BF16_STORE(vo, d, vs.v[d]);
+        }
+    }
+    float total = 0.0;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        total += subgroupAdd(x[j] * x[j]);
+    }
+    const float scale = inversesqrt(total / float(D) + eps);
+    F32 nw = F32(is_q ? arg(3) : arg(4));
+    float n[8];
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        precise float nj = x[j] * scale;
+        nj = nj * nw.v[32u * j + lane];
+        n[j] = nj;
+    }
+    const uint hr_sg = rot >> 6u; // half_rot / 32
+    const float fpos = float(pos0 + t);
+    const float inv_rot = -2.0 / float(rot);
+    for (uint j = 0u; j < hr_sg; j++) {
+        const uint pair = 32u * j + lane;
+        const float theta = fpos * pow(base, float(pair) * inv_rot);
+        const float c = cos(theta);
+        const float s = sin(theta);
+        const float lo = n[j];
+        const float hi = n[j + hr_sg];
+        precise float rlo = lo * c - hi * s;
+        precise float rhi = lo * s + hi * c;
+        n[j] = rlo;
+        n[j + hr_sg] = rhi;
+    }
+    const uint64_t dst = is_q
+        ? (arg(5) + 2u * uint64_t(t * NQ + head) * D)
+        : (arg(6) + 2u * uint64_t(t * NKV + kh) * D);
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        BF16_STORE(dst, 32u * j + lane, n[j]);
+    }
 }
 #endif
 

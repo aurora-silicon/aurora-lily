@@ -8,22 +8,28 @@ use crate::cpu_ref;
 fn rmsnorm_matches_cpu() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(4);
-    let (m, h) = (3, 1024);
-    let x: Vec<f32> = (0..m * h).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
-    let w: Vec<f32> = (0..h).map(|_| rng.gen_range(0.5f32..1.5)).collect();
-    let eps = 1e-6;
+    // Cover zero-barrier subgroup routes (128, 256) and the general route (1024).
+    for (m, h) in [(5, 128), (7, 256), (3, 1024)] {
+        let x: Vec<f32> = (0..m * h).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let w: Vec<f32> = (0..h).map(|_| rng.gen_range(0.5f32..1.5)).collect();
+        let eps = 1e-6;
 
-    let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[m, h]).expect("x");
-    let tw = Tensor::from_f32_as_bf16(&ctx, &w, &[h]).expect("w");
-    let out = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out");
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[m, h]).expect("x");
+        let tw = Tensor::from_f32_as_bf16(&ctx, &w, &[h]).expect("w");
+        let out = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out");
 
-    let pass = ctx.begin().expect("pass");
-    rmsnorm_bf16(&ctx, &pass, &tx, &tw, &out, eps, 0.0).expect("rmsnorm");
-    pass.commit_wait().expect("commit");
+        let pass = ctx.begin().expect("pass");
+        rmsnorm_bf16(&ctx, &pass, &tx, &tw, &out, eps, 0.0).expect("rmsnorm");
+        pass.commit_wait().expect("commit");
 
-    let expected =
-        cpu_ref::rmsnorm(&cpu_ref::round_bf16(&x), &cpu_ref::round_bf16(&w), h, eps);
-    cpu_ref::assert_close(&out.to_f32().expect("read"), &expected, 2e-2, 2e-2);
+        let expected = cpu_ref::rmsnorm(
+            &cpu_ref::round_bf16(&x),
+            &cpu_ref::round_bf16(&w),
+            h,
+            eps,
+        );
+        cpu_ref::assert_close(&out.to_f32().expect("read"), &expected, 2e-2, 2e-2);
+    }
 }
 
 #[test]

@@ -819,6 +819,20 @@ pub fn gated_rmsnorm(
     );
     ensure!(gate.numel() == x.numel() && out.numel() == x.numel(), "size mismatch");
     let rows = x.numel() / d;
+    #[cfg(target_os = "linux")]
+    if d == 128 {
+        let pipeline =
+            ctx.pipeline("gated_rmsnorm_bf16_sg128", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[x.binding(), gate.binding(), w.binding(), out.binding()],
+            &[&u32_bytes(rows), &eps.to_ne_bytes(), &u32_bytes(gate_act as usize)],
+            Grid::Threadgroups {
+                groups: (rows.div_ceil(4), 1, 1),
+                threadgroup: (128, 1, 1),
+            },
+        );
+    }
     let pipeline = ctx.pipeline("gated_rmsnorm_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,

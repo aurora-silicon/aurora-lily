@@ -691,6 +691,37 @@ pub(crate) fn sdpa_prefill_with(
     if kernel == SDPA_PREFILL_ROWS_KERNEL {
         let group = nq / kvh;
         ensure!(group <= 8, "{group} query heads a key head (the rows kernel takes 8)");
+        let use_tiled = m >= SDPA_PREFILL_TILED_MIN_ROWS;
+        let chosen = if use_tiled { SDPA_PREFILL_TILED_KERNEL } else { kernel };
+        let pipeline = ctx.pipeline(chosen, SOURCE, MslVersion::V3_1)?;
+        let grid = if use_tiled {
+            Grid::Threadgroups {
+                groups: (m.div_ceil(2), kvh, 1),
+                threadgroup: (32 * group, 1, 1),
+            }
+        } else {
+            Grid::Threadgroups { groups: (m, kvh, 1), threadgroup: (32 * group, 1, 1) }
+        };
+        return pass.dispatch_with(
+            &pipeline,
+            &[q.binding(), k_cache.binding(), v_cache.binding(), out.binding()],
+            &[
+                Param::U32(max_seq as u32),
+                base_len.param(),
+                Param::U32(m as u32),
+                Param::U32(nq as u32),
+                Param::U32(group as u32),
+                Param::F32(scale),
+            ],
+            grid,
+        );
+    }
+    if kernel == SDPA_PREFILL_TILED_KERNEL {
+        let group = nq / kvh;
+        ensure!(
+            group <= 8,
+            "{group} query heads a key head (the tiled kernel takes 8)"
+        );
         let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
         return pass.dispatch_with(
             &pipeline,
@@ -703,7 +734,10 @@ pub(crate) fn sdpa_prefill_with(
                 Param::U32(group as u32),
                 Param::F32(scale),
             ],
-            Grid::Threadgroups { groups: (m, kvh, 1), threadgroup: (32 * group, 1, 1) },
+            Grid::Threadgroups {
+                groups: (m.div_ceil(2), kvh, 1),
+                threadgroup: (32 * group, 1, 1),
+            },
         );
     }
     let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V4_0)?;
@@ -732,6 +766,12 @@ const SDPA_PREFILL_KERNEL: &str = "sdpa_prefill_nax_qdev128";
 /// Prompt attention without matrix units (attention.comp's
 /// `sdpa_prefill_rows`): its own geometry, the same arguments.
 pub(crate) const SDPA_PREFILL_ROWS_KERNEL: &str = "sdpa_prefill_rows";
+/// Register-tiled causal prompt attention without matrix units (attention.comp's
+/// `sdpa_prefill_tiled`): zero shared memory, 2 query rows x 4 keys per step.
+pub(crate) const SDPA_PREFILL_TILED_KERNEL: &str = "sdpa_prefill_tiled";
+/// Query token count `m` threshold where [`sdpa_prefill_rows`] upgrades to
+/// [`SDPA_PREFILL_TILED_KERNEL`].
+pub(crate) const SDPA_PREFILL_TILED_MIN_ROWS: usize = 2;
 /// The same tile with the scores in registers (attention_cm2.comp), on
 /// VK_NV_cooperative_matrix2's conversions, reductions and per-element
 /// operations; same arguments and geometry.
@@ -1197,6 +1237,147 @@ pub fn sdpa_decode_split64<'c>(
         &[&u32_bytes(d), &u32_bytes(splits)],
         Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
     )
+}
+
+/// [`sdpa_decode_split64`] with Qwen3.6's output gate `bf16(attn) * sigmoid(gate)`
+/// folded into the split-combine dispatch (`sdpa_decode_combine_gate[_bits]`),
+/// writing F32 directly to `y` and eliminating the separate `qwen36_attn_gate`
+/// dispatch and barrier. Falls back to [`sdpa_decode_split64`] + `attn_gate`
+/// through `out_scratch` when the split path does not apply.
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_decode_split64_gated<'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_cache: impl Into<Kv<'c>>,
+    qg: &Tensor,
+    y: &Tensor,
+    out_scratch: &Tensor,
+    len: usize,
+    scale: f32,
+    split_scratch: (&Tensor, &Tensor),
+) -> Result<()> {
+    let (k_kv, v_kv) = (k_cache.into(), v_cache.into());
+    let format = Kv::pair_format(&k_kv, &v_kv)?;
+    let (kvh, max_seq, d) = k_kv.shape();
+    let nq = q.numel() / d;
+    ensure!(
+        q.numel() == nq * d && out_scratch.numel() == nq * d,
+        "q/out shape mismatch"
+    );
+    ensure!(y.numel() == nq * d && y.dtype() == DType::F32, "gated output shape/dtype");
+    ensure!(qg.numel() >= nq * 2 * d && qg.dtype() == DType::F32, "qg shape/dtype");
+    ensure!(kvh > 0 && nq.is_multiple_of(kvh), "NQ {nq} not a multiple of KVH {kvh}");
+    ensure!(len <= max_seq && max_seq <= MAX_SEQ, "len {len} exceeds kernel MAX_SEQ");
+    let (partials, stats) = split_scratch;
+    let splits = len.div_ceil(SDPA_SPLIT64);
+    let fits = partials.numel() >= nq * splits * d && stats.numel() >= nq * splits * 2;
+    if format == KvFormat::Bf16 && fits && d == 256 {
+        ensure!(
+            partials.dtype() == DType::F32 && stats.dtype() == DType::F32,
+            "split scratch of {:?}",
+            partials.dtype()
+        );
+        let group = nq / kvh;
+        let stage1 = ctx.pipeline(
+            bits(ctx, "sdpa_decode_split64_bf16", "sdpa_decode_split64_bf16_bits"),
+            SOURCE,
+            MslVersion::V3_1,
+        )?;
+        pass.dispatch_at(
+            &stage1,
+            &[
+                q.binding(),
+                k_kv.values.binding(),
+                v_kv.values.binding(),
+                partials.binding(),
+                stats.binding(),
+            ],
+            &[
+                &u32_bytes(d),
+                &u32_bytes(max_seq),
+                &u32_bytes(len),
+                &u32_bytes(splits),
+                &u32_bytes(group),
+                &scale.to_ne_bytes(),
+            ],
+            Grid::Threadgroups { groups: (nq, splits, 1), threadgroup: (256, 1, 1) },
+        )?;
+        pass.level_barrier(&[partials, stats])?;
+        let stage2 = ctx.pipeline(
+            bits(ctx, "sdpa_decode_combine_gate", "sdpa_decode_combine_gate_bits"),
+            SOURCE,
+            MslVersion::V3_1,
+        )?;
+        return pass.dispatch_at(
+            &stage2,
+            &[partials.binding(), stats.binding(), qg.binding(), y.binding()],
+            &[&u32_bytes(d), &u32_bytes(splits)],
+            Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+        );
+    }
+    if format == KvFormat::Q8
+        && fits
+        && d == 256
+        && len > 0
+        && len < GQA_FOLD_MIN_CONTEXT
+    {
+        ensure!(
+            partials.dtype() == DType::F32 && stats.dtype() == DType::F32,
+            "split scratch of {:?}",
+            partials.dtype()
+        );
+        let group = nq / kvh;
+        let stage1 =
+            ctx.pipeline("sdpa_decode_split64_q8", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &stage1,
+            &[
+                q.binding(),
+                k_kv.values.binding(),
+                k_kv.scales()?.binding(),
+                v_kv.values.binding(),
+                v_kv.scales()?.binding(),
+                partials.binding(),
+                stats.binding(),
+            ],
+            &[
+                &u32_bytes(d),
+                &u32_bytes(max_seq),
+                &u32_bytes(len),
+                &u32_bytes(splits),
+                &u32_bytes(group),
+                &scale.to_ne_bytes(),
+            ],
+            Grid::Threadgroups { groups: (nq, splits, 1), threadgroup: (256, 1, 1) },
+        )?;
+        pass.level_barrier(&[partials, stats])?;
+        let stage2 = ctx.pipeline(
+            bits(ctx, "sdpa_decode_combine_gate", "sdpa_decode_combine_gate_bits"),
+            SOURCE,
+            MslVersion::V3_1,
+        )?;
+        return pass.dispatch_at(
+            &stage2,
+            &[partials.binding(), stats.binding(), qg.binding(), y.binding()],
+            &[&u32_bytes(d), &u32_bytes(splits)],
+            Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+        );
+    }
+    sdpa_decode_split64(
+        ctx,
+        pass,
+        q,
+        k_kv,
+        v_kv,
+        out_scratch,
+        len,
+        scale,
+        split_scratch,
+    )?;
+    pass.memory_barrier()?;
+    crate::kernels::qwen36::attn_gate(ctx, pass, out_scratch, qg, y, 1, nq)
 }
 
 /// [`sdpa_decode`] over a q8 cache: the per-head split kernel for every

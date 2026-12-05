@@ -1129,31 +1129,33 @@ fn conv1d_step_matches_cpu_over_steps() {
 fn gated_rmsnorm_matches_cpu() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(12);
-    let (rows, d) = (16, 128);
-    let eps = 1e-6;
+    // Cover both the zero-barrier D == 128 route and the general route (D == 256).
+    for (rows, d) in [(16, 128), (5, 128), (7, 256)] {
+        let eps = 1e-6;
 
-    let x = random_vec(&mut rng, rows * d, -2.0, 2.0);
-    let gate = random_vec(&mut rng, rows * d, -2.0, 2.0);
-    let w = random_vec(&mut rng, d, 0.5, 1.5);
+        let x = random_vec(&mut rng, rows * d, -2.0, 2.0);
+        let gate = random_vec(&mut rng, rows * d, -2.0, 2.0);
+        let w = random_vec(&mut rng, d, 0.5, 1.5);
 
-    let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[rows, d]).expect("x");
-    let tg = Tensor::from_f32_as_bf16(&ctx, &gate, &[rows, d]).expect("gate");
-    let tw = Tensor::from_f32(&ctx, &w, &[d]).expect("w");
-    let out = Tensor::zeros(&ctx, &[rows, d], DType::BF16).expect("out");
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[rows, d]).expect("x");
+        let tg = Tensor::from_f32_as_bf16(&ctx, &gate, &[rows, d]).expect("gate");
+        let tw = Tensor::from_f32(&ctx, &w, &[d]).expect("w");
+        let out = Tensor::zeros(&ctx, &[rows, d], DType::BF16).expect("out");
 
-    let pass = ctx.begin().expect("pass");
-    gated_rmsnorm(&ctx, &pass, &tx, &tg, &tw, &out, eps, GdnGate::Silu)
-        .expect("gated_rmsnorm");
-    pass.commit_wait().expect("commit");
+        let pass = ctx.begin().expect("pass");
+        gated_rmsnorm(&ctx, &pass, &tx, &tg, &tw, &out, eps, GdnGate::Silu)
+            .expect("gated_rmsnorm");
+        pass.commit_wait().expect("commit");
 
-    let expected = cpu_ref::gated_rmsnorm(
-        &cpu_ref::round_bf16(&x),
-        &cpu_ref::round_bf16(&gate),
-        &w,
-        d,
-        eps,
-    );
-    cpu_ref::assert_close(&out.to_f32().expect("read"), &expected, 2e-2, 2e-2);
+        let expected = cpu_ref::gated_rmsnorm(
+            &cpu_ref::round_bf16(&x),
+            &cpu_ref::round_bf16(&gate),
+            &w,
+            d,
+            eps,
+        );
+        cpu_ref::assert_close(&out.to_f32().expect("read"), &expected, 2e-2, 2e-2);
+    }
 }
 
 #[test]

@@ -13,7 +13,8 @@
 // Output-gate activation of the gated norms: 0 = SiLU, 1 = sigmoid.
 #define GDN_GATE_SIGMOID 1u
 
-#if defined(KERNEL_gdn_step_gated) || defined(KERNEL_gated_rmsnorm_bf16)
+#if defined(KERNEL_gdn_step_gated) || defined(KERNEL_gated_rmsnorm_bf16) || \
+    defined(KERNEL_gated_rmsnorm_bf16_sg128)
 float gate_activation(float gate, uint gate_act) {
     float sig = 1.0 / (1.0 + exp(-gate));
     return gate_act == GDN_GATE_SIGMOID ? sig : gate * sig;
@@ -357,6 +358,36 @@ void main() {
             if (t < taps) win_out.v[c * taps + t] = bf16_bits(win[t]);  // exact: bf16 values
         }
     }
+}
+#endif
+
+// Zero-barrier subgroup gated RMSNorm for D == 128: one 32-lane subgroup per
+// row (4 rows per 128-thread workgroup), single read of `x` cached in
+// registers, zero shared memory and zero barriers.
+#ifdef KERNEL_gated_rmsnorm_bf16_sg128
+void main() {
+    const uint rows = arg_u32(4);
+    const float eps = arg_f32(5);
+    const uint gate_act = arg_u32(6);
+    const uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (row >= rows) return;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint64_t row_off = 2u * uint64_t(row) * 128u;
+    U16 x = U16(arg(0) + row_off);
+    U16 gate = U16(arg(1) + row_off);
+    F32 w = F32(arg(2));
+    U16 dst = U16(arg(3) + row_off);
+    const float x0 = bf16_value(x.v[lane]);
+    const float x1 = bf16_value(x.v[lane + 32u]);
+    const float x2 = bf16_value(x.v[lane + 64u]);
+    const float x3 = bf16_value(x.v[lane + 96u]);
+    const float total = subgroupAdd(x0 * x0) + subgroupAdd(x1 * x1)
+                      + subgroupAdd(x2 * x2) + subgroupAdd(x3 * x3);
+    const float inv_rms = inversesqrt(total / 128.0 + eps);
+    dst.v[lane] = bf16_bits(w.v[lane] * x0 * inv_rms * gate_activation(bf16_value(gate.v[lane]), gate_act));
+    dst.v[lane + 32u] = bf16_bits(w.v[lane + 32u] * x1 * inv_rms * gate_activation(bf16_value(gate.v[lane + 32u]), gate_act));
+    dst.v[lane + 64u] = bf16_bits(w.v[lane + 64u] * x2 * inv_rms * gate_activation(bf16_value(gate.v[lane + 64u]), gate_act));
+    dst.v[lane + 96u] = bf16_bits(w.v[lane + 96u] * x3 * inv_rms * gate_activation(bf16_value(gate.v[lane + 96u]), gate_act));
 }
 #endif
 
