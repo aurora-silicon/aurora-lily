@@ -393,3 +393,29 @@ fn spirv_needs_matrix16_distinguishes_8x8_and_16x16_kernels() {
     assert!(!spirv_needs_matrix16(&words("gemm_bf16_nt_scalar")));
     assert!(spirv_needs_matrix16(&words("gemm_bf16_nt_nax")));
 }
+
+#[test]
+fn physical_device_selection_prefers_discrete_gpu_and_honors_override() {
+    use ash::vk::PhysicalDeviceType as Ty;
+    let devs = vec![
+        (String::from("Intel(R) UHD Graphics"), Ty::INTEGRATED_GPU, 24u64 << 30, true),
+        (
+            String::from("NVIDIA GeForce RTX 5050 Laptop GPU"),
+            Ty::DISCRETE_GPU,
+            8u64 << 30,
+            true,
+        ),
+        (String::from("llvmpipe"), Ty::CPU, 32u64 << 30, true),
+    ];
+    assert_eq!(select_physical_device_index(&devs, None).unwrap(), 1);
+    assert_eq!(select_physical_device_index(&devs, Some("0")).unwrap(), 0);
+    assert_eq!(select_physical_device_index(&devs, Some("rtx 5050")).unwrap(), 1);
+    assert_eq!(select_physical_device_index(&devs, Some("intel")).unwrap(), 0);
+    assert!(select_physical_device_index(&devs, Some("99")).is_err());
+    assert!(select_physical_device_index(&devs, Some("nonexistent")).is_err());
+
+    // Single integrated GPU still selects index 0.
+    let single =
+        vec![(String::from("Apple M4"), Ty::INTEGRATED_GPU, 16u64 << 30, true)];
+    assert_eq!(select_physical_device_index(&single, None).unwrap(), 0);
+}

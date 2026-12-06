@@ -357,6 +357,32 @@ impl MetalContext {
         self.residency.new_buffer_mapped(&self.device, path, offset, len)
     }
 
+    /// Unified-memory alias for [`Self::new_buffer_mapped`] (Metal shares one
+    /// unified memory pool across CPU and GPU).
+    pub fn new_buffer_mapped_host(
+        &self,
+        path: &std::path::Path,
+        offset: u64,
+        len: usize,
+    ) -> Result<(Buffer, usize)> {
+        self.new_buffer_mapped(path, offset, len)
+    }
+
+    /// Unified-memory alias for [`Self::new_buffer`].
+    pub fn new_buffer_host(&self, len: usize) -> Result<Buffer> {
+        self.new_buffer(len)
+    }
+
+    /// Unified-memory alias for [`Self::new_buffer_uninit`].
+    pub fn new_buffer_host_uninit(&self, len: usize) -> Result<Buffer> {
+        self.new_buffer_uninit(len)
+    }
+
+    /// Unified-memory alias for [`Self::new_buffer_with_bytes`].
+    pub fn new_buffer_with_bytes_host(&self, bytes: &[u8]) -> Result<Buffer> {
+        self.new_buffer_with_bytes(bytes)
+    }
+
     /// A shared buffer over `len` bytes of host memory at `ptr`, not copied
     /// and not freed by Metal: the caller keeps the memory, so it can
     /// outlive the buffer and this context (and be written by threads that
@@ -501,6 +527,21 @@ impl MetalContext {
         false
     }
 
+    /// Metal uses unified memory; there is no separate host-visible PCIe spill heap.
+    pub fn has_host_spill_memory(&self) -> bool {
+        false
+    }
+
+    /// Unified-memory alias for [`Self::recommended_working_set`].
+    pub fn vram_working_set(&self) -> usize {
+        self.recommended_working_set()
+    }
+
+    /// Always 0 on Metal's unified memory.
+    pub fn host_spill_working_set(&self) -> usize {
+        0
+    }
+
     /// Metal's advice on how much this process may keep resident on the GPU
     /// (the wired limit in practice), in bytes.
     pub fn recommended_working_set(&self) -> usize {
@@ -510,6 +551,16 @@ impl MetalContext {
     /// Bytes currently allocated on the device by this process.
     pub fn current_allocated(&self) -> usize {
         self.device.currentAllocatedSize()
+    }
+
+    /// Unified-memory alias for [`Self::current_allocated`].
+    pub fn vram_allocated(&self) -> usize {
+        self.current_allocated()
+    }
+
+    /// Always 0 on Metal's unified memory.
+    pub fn host_allocated(&self) -> usize {
+        0
     }
 
     /// The first GPU error the commit feedback reported on this context, if

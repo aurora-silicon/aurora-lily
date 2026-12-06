@@ -692,11 +692,28 @@ struct Dev {
     layout: vk::PipelineLayout,
     /// Signalled to `n` by the `n`th command buffer submitted.
     completed: vk::Semaphore,
+    /// Primary memory type (VRAM on discrete GPUs; unified memory on iGPUs).
     memory_type: u32,
+    /// Separate non-`DEVICE_LOCAL` host-visible system RAM memory type on
+    /// discrete GPUs, allowing cold weights to live in system RAM and be read
+    /// directly by shaders over PCIe via `SHADER_DEVICE_ADDRESS`.
+    host_memory_type: Option<u32>,
+    /// True when the physical device is a discrete GPU (separate VRAM and
+    /// system RAM heaps).
+    is_discrete: bool,
+    /// Size of the primary `DEVICE_LOCAL` heap in bytes.
     heap_bytes: u64,
+    /// Available budget of the primary `DEVICE_LOCAL` heap (`VK_EXT_memory_budget`
+    /// when reported, otherwise `heap_bytes`).
+    vram_budget_bytes: u64,
+    /// Available budget of the separate host-visible system RAM heap (0 on
+    /// unified-memory GPUs).
+    host_heap_bytes: u64,
     modules: Mutex<HashMap<&'static str, vk::ShaderModule>>,
     pipelines: Mutex<HashMap<(&'static str, [u32; 3]), vk::Pipeline>>,
     allocated: AtomicUsize,
+    vram_allocated: AtomicUsize,
+    host_allocated: AtomicUsize,
     allocations: AtomicUsize,
     /// VK_EXT_external_memory_host, when the device has it: buffers over host
     /// memory, without a copy.
@@ -835,6 +852,111 @@ impl Drop for Dev {
     }
 }
 
+/// Priority rank for automatic Vulkan physical device selection: discrete GPUs
+/// beat integrated GPUs, which beat virtual/other devices and software CPUs.
+fn device_type_rank(ty: vk::PhysicalDeviceType) -> u8 {
+    match ty {
+        vk::PhysicalDeviceType::DISCRETE_GPU => 4,
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 3,
+        vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+        vk::PhysicalDeviceType::OTHER => 1,
+        vk::PhysicalDeviceType::CPU => 0,
+        _ => 1,
+    }
+}
+
+/// Chooses the best physical device index given `(name, type, device_local_bytes,
+/// eligible)` tuples and an optional `LILY_VK_DEVICE` selector (index or
+/// case-insensitive substring match).
+fn select_physical_device_index(
+    candidates: &[(String, vk::PhysicalDeviceType, u64, bool)],
+    selector: Option<&str>,
+) -> Result<usize> {
+    ensure!(!candidates.is_empty(), "no Vulkan device found");
+    if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(idx) = sel.parse::<usize>() {
+            ensure!(
+                idx < candidates.len(),
+                "LILY_VK_DEVICE={idx} out of range (found {} Vulkan device(s))",
+                candidates.len()
+            );
+            return Ok(idx);
+        }
+        let needle = sel.to_ascii_lowercase();
+        if let Some(idx) = candidates
+            .iter()
+            .position(|(name, _, _, _)| name.to_ascii_lowercase().contains(&needle))
+        {
+            return Ok(idx);
+        }
+        let available: Vec<String> = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _, _, _))| format!("[{i}] {name}"))
+            .collect();
+        bail!(
+            "LILY_VK_DEVICE={sel:?} matched no Vulkan device (available: {})",
+            available.join(", ")
+        );
+    }
+    let best = candidates
+        .iter()
+        .enumerate()
+        .max_by_key(|&(idx, &(_, ty, vram, eligible))| {
+            (eligible, device_type_rank(ty), vram, usize::MAX - idx)
+        })
+        .map(|(idx, _)| idx)
+        .ok_or_else(|| anyhow!("no Vulkan device found"))?;
+    Ok(best)
+}
+
+/// Picks the Vulkan physical device to open, honoring `LILY_VK_DEVICE` when
+/// set and otherwise preferring discrete GPUs over integrated GPUs and CPUs.
+///
+/// # Safety
+///
+/// `instance` and every handle in `devices` must be valid Vulkan handles.
+unsafe fn pick_physical_device(
+    instance: &ash::Instance,
+    devices: &[vk::PhysicalDevice],
+) -> Result<vk::PhysicalDevice> {
+    let wanted = vk::MemoryPropertyFlags::DEVICE_LOCAL
+        | vk::MemoryPropertyFlags::HOST_VISIBLE
+        | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let mut candidates = Vec::with_capacity(devices.len());
+    for &dev in devices {
+        // SAFETY: caller guarantees valid instance and device handles.
+        let (props, mem, queues) = unsafe {
+            (
+                instance.get_physical_device_properties(dev),
+                instance.get_physical_device_memory_properties(dev),
+                instance.get_physical_device_queue_family_properties(dev),
+            )
+        };
+        let name = props
+            .device_name_as_c_str()
+            .map(|c| c.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| String::from("unknown"));
+        let has_compute =
+            queues.iter().any(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE));
+        let has_mem = (0..mem.memory_type_count)
+            .any(|i| mem.memory_types[i as usize].property_flags.contains(wanted));
+        let vram: u64 = (0..mem.memory_heap_count)
+            .filter(|&i| {
+                mem.memory_heaps[i as usize]
+                    .flags
+                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            })
+            .map(|i| mem.memory_heaps[i as usize].size)
+            .max()
+            .unwrap_or(0);
+        candidates.push((name, props.device_type, vram, has_compute && has_mem));
+    }
+    let selector = std::env::var("LILY_VK_DEVICE").ok();
+    let idx = select_physical_device_index(&candidates, selector.as_deref())?;
+    Ok(devices[idx])
+}
+
 impl Dev {
     fn new() -> Result<Arc<Self>> {
         // SAFETY: plain Vulkan calls on valid handles throughout.
@@ -850,10 +972,11 @@ impl Dev {
                     None,
                 )
                 .context("creating a Vulkan instance")?;
-            let physical = *instance
-                .enumerate_physical_devices()?
-                .first()
-                .ok_or_else(|| anyhow!("no Vulkan device found"))?;
+            let devices = instance.enumerate_physical_devices()?;
+            let physical = pick_physical_device(&instance, &devices)?;
+            let phys_props = instance.get_physical_device_properties(physical);
+            let is_discrete =
+                phys_props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
             let extensions =
                 instance.enumerate_device_extension_properties(physical)?;
             let has = |name: &CStr| {
@@ -1122,7 +1245,17 @@ impl Dev {
                 None,
             )?;
 
-            let memory = instance.get_physical_device_memory_properties(physical);
+            let mut budget_props =
+                vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let has_memory_budget = has(ash::ext::memory_budget::NAME);
+            let memory = if has_memory_budget {
+                let mut mem2 = vk::PhysicalDeviceMemoryProperties2::default()
+                    .push_next(&mut budget_props);
+                instance.get_physical_device_memory_properties2(physical, &mut mem2);
+                mem2.memory_properties
+            } else {
+                instance.get_physical_device_memory_properties(physical)
+            };
             let wanted = vk::MemoryPropertyFlags::DEVICE_LOCAL
                 | vk::MemoryPropertyFlags::HOST_VISIBLE
                 | vk::MemoryPropertyFlags::HOST_COHERENT;
@@ -1133,6 +1266,53 @@ impl Dev {
                 .ok_or_else(|| anyhow!("no host-visible device memory type"))?;
             let heap = memory.memory_types[memory_type as usize].heap_index;
             let heap_bytes = memory.memory_heaps[heap as usize].size;
+            let vram_budget_bytes = if has_memory_budget {
+                let b = budget_props.heap_budget[heap as usize];
+                if b > 0 { b.min(heap_bytes) } else { heap_bytes }
+            } else {
+                heap_bytes
+            };
+            // On discrete GPUs, also locate a host-visible system RAM memory
+            // type on a separate (non-DEVICE_LOCAL) heap so cold weights can
+            // spill into system RAM while staying directly GPU-addressable over
+            // PCIe. Prefer HOST_CACHED for fast CPU loading and coherent PCIe
+            // reads unless `LILY_VK_HOST_UNCACHED=1` requests write-combined.
+            let prefer_uncached =
+                std::env::var_os("LILY_VK_HOST_UNCACHED").is_some_and(|v| v == "1");
+            let host_wanted_cached = vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED;
+            let host_wanted_plain = vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let find_host_mt = |required: vk::MemoryPropertyFlags| {
+                (0..memory.memory_type_count).find(|&i| {
+                    let mt = memory.memory_types[i as usize];
+                    mt.heap_index != heap
+                        && !mt
+                            .property_flags
+                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                        && mt.property_flags.contains(required)
+                })
+            };
+            let host_memory_type = if prefer_uncached {
+                find_host_mt(host_wanted_plain)
+            } else {
+                find_host_mt(host_wanted_cached)
+                    .or_else(|| find_host_mt(host_wanted_plain))
+            };
+            let host_heap_bytes = match host_memory_type {
+                Some(hmt) => {
+                    let h_idx = memory.memory_types[hmt as usize].heap_index as usize;
+                    let size = memory.memory_heaps[h_idx].size;
+                    if has_memory_budget {
+                        let b = budget_props.heap_budget[h_idx];
+                        if b > 0 { b.min(size) } else { size }
+                    } else {
+                        size
+                    }
+                }
+                None => 0,
+            };
 
             let host_import = if import {
                 let mut host =
@@ -1297,10 +1477,16 @@ impl Dev {
                 layout,
                 completed,
                 memory_type,
+                host_memory_type,
+                is_discrete,
                 heap_bytes,
+                vram_budget_bytes,
+                host_heap_bytes,
                 modules: Mutex::new(HashMap::new()),
                 pipelines: Mutex::new(HashMap::new()),
                 allocated: AtomicUsize::new(0),
+                vram_allocated: AtomicUsize::new(0),
+                host_allocated: AtomicUsize::new(0),
                 allocations: AtomicUsize::new(0),
                 host_import,
                 dma_buf,
@@ -1458,6 +1644,23 @@ impl Dev {
     }
 
     fn new_buffer(self: &Arc<Self>, len: usize, zero: bool) -> Result<Buffer> {
+        self.new_buffer_in(len, zero, false)
+    }
+
+    fn new_buffer_in(
+        self: &Arc<Self>,
+        len: usize,
+        zero: bool,
+        host_spill: bool,
+    ) -> Result<Buffer> {
+        let (memory_type, in_vram) = if host_spill {
+            match self.host_memory_type {
+                Some(hmt) => (hmt, false),
+                None => (self.memory_type, true),
+            }
+        } else {
+            (self.memory_type, true)
+        };
         let size = len.max(1).next_multiple_of(16) as u64;
         // SAFETY: plain Vulkan calls; every failure path frees what it made.
         unsafe {
@@ -1480,7 +1683,7 @@ impl Dev {
             let memory = match self.device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(requirements.size)
-                    .memory_type_index(self.memory_type)
+                    .memory_type_index(memory_type)
                     .push_next(&mut flags),
                 None,
             ) {
@@ -1488,6 +1691,7 @@ impl Dev {
                 Err(e) => {
                     self.device.destroy_buffer(buffer, None);
                     if e == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                        && in_vram
                         && let Some(hint) = aurora_mem_limit_hint(
                             self.allocated.load(Ordering::Relaxed),
                             len,
@@ -1495,7 +1699,8 @@ impl Dev {
                     {
                         bail!("failed to allocate {len}-byte buffer: {e} ({hint})");
                     }
-                    bail!("failed to allocate {len}-byte buffer: {e}");
+                    let tier = if in_vram { "VRAM" } else { "host-visible system RAM" };
+                    bail!("failed to allocate {len}-byte buffer in {tier}: {e}");
                 }
             };
             let mapped =
@@ -1522,7 +1727,13 @@ impl Dev {
             let address = self.device.get_buffer_device_address(
                 &vk::BufferDeviceAddressInfo::default().buffer(buffer),
             );
-            self.allocated.fetch_add(requirements.size as usize, Ordering::Relaxed);
+            let reserved = requirements.size as usize;
+            self.allocated.fetch_add(reserved, Ordering::Relaxed);
+            if in_vram {
+                self.vram_allocated.fetch_add(reserved, Ordering::Relaxed);
+            } else {
+                self.host_allocated.fetch_add(reserved, Ordering::Relaxed);
+            }
             self.allocations.fetch_add(1, Ordering::Relaxed);
             Ok(Rc::new(GpuBuffer {
                 dev: self.clone(),
@@ -1530,7 +1741,8 @@ impl Dev {
                 memory,
                 ptr: Some(ptr),
                 len,
-                reserved: requirements.size as usize,
+                reserved,
+                in_vram,
                 address,
                 file: None,
                 kept: Arc::new(AtomicBool::new(false)),
@@ -1636,7 +1848,13 @@ impl Dev {
             let address = self.device.get_buffer_device_address(
                 &vk::BufferDeviceAddressInfo::default().buffer(buffer),
             );
+            let in_vram = !self.is_discrete;
             self.allocated.fetch_add(size as usize, Ordering::Relaxed);
+            if in_vram {
+                self.vram_allocated.fetch_add(size as usize, Ordering::Relaxed);
+            } else {
+                self.host_allocated.fetch_add(size as usize, Ordering::Relaxed);
+            }
             self.allocations.fetch_add(1, Ordering::Relaxed);
             Ok(Rc::new(GpuBuffer {
                 dev: self.clone(),
@@ -1645,6 +1863,7 @@ impl Dev {
                 ptr: Some(ptr),
                 len,
                 reserved: size as usize,
+                in_vram,
                 address,
                 file,
                 kept: Arc::new(AtomicBool::new(false)),
@@ -1760,6 +1979,8 @@ impl Dev {
                 &vk::BufferDeviceAddressInfo::default().buffer(buffer),
             );
             self.allocated.fetch_add(requirements.size as usize, Ordering::Relaxed);
+            self.vram_allocated
+                .fetch_add(requirements.size as usize, Ordering::Relaxed);
             self.allocations.fetch_add(1, Ordering::Relaxed);
             let buf = Rc::new(GpuBuffer {
                 dev: self.clone(),
@@ -1768,6 +1989,7 @@ impl Dev {
                 ptr: Some(ptr),
                 len,
                 reserved: requirements.size as usize,
+                in_vram: true,
                 address,
                 file: None,
                 kept: Arc::new(AtomicBool::new(false)),
@@ -1906,6 +2128,7 @@ impl Dev {
                 &vk::BufferDeviceAddressInfo::default().buffer(buffer),
             );
             self.allocated.fetch_add(alloc_size as usize, Ordering::Relaxed);
+            self.vram_allocated.fetch_add(alloc_size as usize, Ordering::Relaxed);
             self.allocations.fetch_add(1, Ordering::Relaxed);
             Ok(Rc::new(GpuBuffer {
                 dev: self.clone(),
@@ -1914,6 +2137,7 @@ impl Dev {
                 ptr,
                 len,
                 reserved: alloc_size as usize,
+                in_vram: true,
                 address,
                 file: None,
                 kept: Arc::new(AtomicBool::new(false)),
@@ -1996,6 +2220,7 @@ pub struct GpuBuffer {
     ptr: Option<NonNull<c_void>>,
     len: usize,
     reserved: usize,
+    in_vram: bool,
     address: u64,
     /// The file mapping the buffer is made over, unmapped after it.
     file: Option<FileMapping>,
@@ -2021,14 +2246,24 @@ impl GpuBuffer {
         self.ptr.is_some()
     }
 
+    /// Whether the buffer lives in `DEVICE_LOCAL` VRAM (always true on
+    /// unified-memory GPUs; false for host-visible system RAM spill buffers).
+    pub fn is_in_vram(&self) -> bool {
+        self.in_vram
+    }
+
     /// The buffer's size in bytes, as requested.
     pub fn length(&self) -> usize {
         self.len
     }
 
     /// The handle that keeps this buffer's memory resident, when the device
-    /// can (VK_EXT_pageable_device_local_memory).
+    /// can (VK_EXT_pageable_device_local_memory). Only `DEVICE_LOCAL` VRAM
+    /// allocations support device-local memory priority.
     pub fn residency(&self) -> Option<Residency> {
+        if !self.in_vram {
+            return None;
+        }
         self.dev.priority.as_ref()?;
         Some(Residency {
             dev: self.dev.clone(),
@@ -2061,6 +2296,11 @@ impl Drop for GpuBuffer {
         // A file mapping goes after the memory made over it.
         self.file = None;
         self.dev.allocated.fetch_sub(self.reserved, Ordering::Relaxed);
+        if self.in_vram {
+            self.dev.vram_allocated.fetch_sub(self.reserved, Ordering::Relaxed);
+        } else {
+            self.dev.host_allocated.fetch_sub(self.reserved, Ordering::Relaxed);
+        }
         self.dev.allocations.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -3353,6 +3593,26 @@ impl MetalContext {
         Ok(buf)
     }
 
+    /// Allocates a zero-initialized buffer in host-visible system RAM on
+    /// discrete GPUs (directly GPU-addressable over PCIe via device address),
+    /// or the unified device heap on unified-memory GPUs.
+    pub fn new_buffer_host(&self, len: usize) -> Result<Buffer> {
+        let buf = self.dev.new_buffer_in(len, true, true)?;
+        if let Some(recorded) = self.recorded.borrow_mut().as_mut() {
+            recorded.push(Rc::downgrade(&buf));
+        }
+        Ok(buf)
+    }
+
+    /// [`Self::new_buffer_host`] without the zero fill.
+    pub fn new_buffer_host_uninit(&self, len: usize) -> Result<Buffer> {
+        let buf = self.dev.new_buffer_in(len, false, true)?;
+        if let Some(recorded) = self.recorded.borrow_mut().as_mut() {
+            recorded.push(Rc::downgrade(&buf));
+        }
+        Ok(buf)
+    }
+
     /// Starts recording the buffers [`Self::new_buffer`] allocates, until
     /// [`BufferRecording::finish`] returns the ones still alive.
     pub fn record_buffers(&self) -> Result<BufferRecording<'_>> {
@@ -3364,23 +3624,49 @@ impl MetalContext {
 
     /// A buffer holding `len` bytes of `path` at `offset`. As on Metal the
     /// buffer starts at the page boundary at or below `offset`, and the
-    /// second value is the requested range's offset inside it. With
-    /// VK_EXT_external_memory_host the buffer is a read-only mapping of the
-    /// file: the GPU reads the page cache itself, which the driver holds
-    /// while the buffer lives. Without it, or when the mapped range would
-    /// pass the end of the file (the import takes whole pages of the
-    /// device's alignment), this reads the bytes into anonymous memory.
+    /// second value is the requested range's offset inside it. On unified-memory
+    /// devices with `VK_EXT_external_memory_host`, the buffer is a read-only
+    /// mapping of the file (the GPU reads the page cache itself). On discrete
+    /// GPUs, file mappings cannot live in `DEVICE_LOCAL` VRAM (and NVIDIA's
+    /// driver poisons subsequent device allocations after rejecting a
+    /// read-only file `mmap` import), so this reads the bytes directly into
+    /// VRAM instead.
     pub fn new_buffer_mapped(
         &self,
         path: &std::path::Path,
         offset: u64,
         len: usize,
     ) -> Result<(Buffer, usize)> {
+        self.new_buffer_mapped_in(path, offset, len, false)
+    }
+
+    /// Like [`Self::new_buffer_mapped`], placing the buffer in GPU-addressable
+    /// host-visible system RAM on discrete GPUs (falls back to unified memory
+    /// on integrated/Apple GPUs).
+    pub fn new_buffer_mapped_host(
+        &self,
+        path: &std::path::Path,
+        offset: u64,
+        len: usize,
+    ) -> Result<(Buffer, usize)> {
+        self.new_buffer_mapped_in(path, offset, len, true)
+    }
+
+    fn new_buffer_mapped_in(
+        &self,
+        path: &std::path::Path,
+        offset: u64,
+        len: usize,
+        host_spill: bool,
+    ) -> Result<(Buffer, usize)> {
         use std::os::unix::fs::FileExt;
         ensure!(len > 0, "mapped buffer of zero bytes");
         let file = std::fs::File::open(path)
             .with_context(|| format!("opening {} for mapping", path.display()))?;
-        if let Some(host) = &self.dev.host_import {
+        if !self.dev.is_discrete
+            && !host_spill
+            && let Some(host) = &self.dev.host_import
+        {
             // SAFETY: sysconf has no preconditions.
             let page = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize)
                 .max(host.alignment);
@@ -3413,7 +3699,7 @@ impl MetalContext {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
         let base = offset - offset % page;
         let inner = usize::try_from(offset - base)?;
-        let buf = self.dev.new_buffer(inner + len, false)?;
+        let buf = self.dev.new_buffer_in(inner + len, false, host_spill)?;
         // SAFETY: the buffer was just allocated with `inner + len` bytes.
         let bytes = unsafe {
             core::slice::from_raw_parts_mut(
@@ -3606,6 +3892,19 @@ impl MetalContext {
         Ok(buf)
     }
 
+    pub fn new_buffer_with_bytes_host(&self, bytes: &[u8]) -> Result<Buffer> {
+        let buf = self.new_buffer_host_uninit(bytes.len())?;
+        // SAFETY: the buffer was just allocated with exactly `bytes.len()` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                buf.contents().as_ptr().cast::<u8>(),
+                bytes.len(),
+            );
+        }
+        Ok(buf)
+    }
+
     /// Live buffers of this context's device.
     pub fn resident_allocations(&self) -> usize {
         self.dev.allocations.load(Ordering::Relaxed)
@@ -3669,15 +3968,49 @@ impl MetalContext {
         10
     }
 
-    /// How much this process may keep on the GPU: the driver's heap (the
-    /// kernel's per-client limit, or `heap_memory_percent` of RAM).
-    pub fn recommended_working_set(&self) -> usize {
-        self.dev.heap_bytes as usize
+    /// Whether this device is a discrete GPU with a separate host-visible
+    /// system RAM heap that shaders can read over PCIe alongside VRAM.
+    pub fn has_host_spill_memory(&self) -> bool {
+        self.dev.host_memory_type.is_some()
     }
 
-    /// Bytes currently allocated on the device by this process.
+    /// Available budget of the primary `DEVICE_LOCAL` VRAM heap in bytes.
+    pub fn vram_working_set(&self) -> usize {
+        self.dev.vram_budget_bytes as usize
+    }
+
+    /// Available budget of the separate host-visible system RAM heap in bytes
+    /// (0 on unified-memory GPUs).
+    pub fn host_spill_working_set(&self) -> usize {
+        self.dev.host_heap_bytes as usize
+    }
+
+    /// How much this process may keep accessible to the GPU: on unified memory,
+    /// the driver's heap; on discrete GPUs with a separate host-visible system
+    /// RAM heap, the combined VRAM + host-visible RAM working set.
+    pub fn recommended_working_set(&self) -> usize {
+        if self.dev.host_memory_type.is_some() {
+            self.dev.vram_budget_bytes.saturating_add(self.dev.host_heap_bytes) as usize
+        } else {
+            self.dev.heap_bytes as usize
+        }
+    }
+
+    /// Bytes currently allocated on the device by this process (VRAM + host-visible).
     pub fn current_allocated(&self) -> usize {
         self.dev.allocated.load(Ordering::Relaxed)
+    }
+
+    /// Bytes currently allocated in `DEVICE_LOCAL` VRAM (equals
+    /// [`Self::current_allocated`] on unified-memory GPUs).
+    pub fn vram_allocated(&self) -> usize {
+        self.dev.vram_allocated.load(Ordering::Relaxed)
+    }
+
+    /// Bytes currently allocated in the separate host-visible system RAM heap
+    /// (0 on unified-memory GPUs).
+    pub fn host_allocated(&self) -> usize {
+        self.dev.host_allocated.load(Ordering::Relaxed)
     }
 
     /// The first GPU error on this context, if any; permanent, as on Metal.
