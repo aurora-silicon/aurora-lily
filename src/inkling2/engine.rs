@@ -313,30 +313,18 @@ impl LanguageModel for Inkling2Model {
                 crate::serve::CHECKPOINTS_PER_SESSION
                     + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
             );
-            let mut chosen = None;
             let start_rows = model.prefill_rows;
-            for rows in [1024, 512, 256, 128, 64, 32] {
-                if rows > start_rows {
-                    continue;
-                }
-                model.prefill_rows = rows;
-                let probe = model.new_scratch(ctx, rows)?;
-                let scratch_bytes = ctx.current_allocated().saturating_sub(before);
-                drop(probe);
-                let allocated = (before + scratch_bytes) as u64;
-                if let Ok(ctx_len) = model.fit_context(limit, allocated, checkpoints) {
-                    chosen = Some((rows, allocated, ctx_len));
-                    if ctx_len >= 8192 {
-                        break;
-                    }
-                }
-            }
-            let (rows, allocated, ctx_len) = chosen.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "inkling2: weights and scratch exceed --memory-limit-gb {:.1}",
-                    limit as f64 / (1u64 << 30) as f64
-                )
-            })?;
+            let (rows, allocated, ctx_len) = select_prefill_rows_for_limit(
+                start_rows,
+                limit,
+                |rows| {
+                    let probe = model.new_scratch(ctx, rows)?;
+                    let scratch_bytes = ctx.current_allocated().saturating_sub(before);
+                    drop(probe);
+                    Ok((before + scratch_bytes) as u64)
+                },
+                |allocated| model.fit_context(limit, allocated, checkpoints),
+            )?;
             model.prefill_rows = rows;
             model.fitted_context = Some(ctx_len);
             eprintln!(
@@ -1096,5 +1084,116 @@ impl Inkling2Model {
             )?;
         }
         Ok(())
+    }
+}
+
+fn is_out_of_device_memory(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let msg = cause.to_string();
+        msg.contains("ERROR_OUT_OF_DEVICE_MEMORY")
+            || msg.contains("ERROR_OUT_OF_HOST_MEMORY")
+            || msg.contains("failed to allocate")
+    })
+}
+
+fn select_prefill_rows_for_limit<FProbe, FFit>(
+    start_rows: usize,
+    limit: u64,
+    mut probe_allocated: FProbe,
+    mut fit_context: FFit,
+) -> Result<(usize, u64, usize)>
+where
+    FProbe: FnMut(usize) -> Result<u64>,
+    FFit: FnMut(u64) -> Result<usize>,
+{
+    let mut chosen = None;
+    let mut last_oom = None;
+    for rows in [1024, 512, 256, 128, 64, 32] {
+        if rows > start_rows {
+            continue;
+        }
+        let allocated = match probe_allocated(rows) {
+            Ok(bytes) => bytes,
+            Err(err) if is_out_of_device_memory(&err) => {
+                last_oom = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        if let Ok(ctx_len) = fit_context(allocated) {
+            chosen = Some((rows, allocated, ctx_len));
+            if ctx_len >= 8192 {
+                break;
+            }
+        }
+    }
+    if let Some(found) = chosen {
+        return Ok(found);
+    }
+    if let Some(err) = last_oom {
+        return Err(err.context(format!(
+            "inkling2: weights and scratch exceed --memory-limit-gb {:.1}",
+            limit as f64 / (1u64 << 30) as f64
+        )));
+    }
+    anyhow::bail!(
+        "inkling2: weights and scratch exceed --memory-limit-gb {:.1}",
+        limit as f64 / (1u64 << 30) as f64
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_prefill_rows_steps_down_on_out_of_device_memory() {
+        let mut tried = Vec::new();
+        let (rows, alloc, ctx_len) = select_prefill_rows_for_limit(
+            1024,
+            24u64 << 30,
+            |r| {
+                tried.push(r);
+                if r > 256 {
+                    anyhow::bail!(
+                        "failed to allocate {r}-row scratch buffer: ERROR_OUT_OF_DEVICE_MEMORY"
+                    );
+                }
+                Ok(20u64 << 30)
+            },
+            |_alloc| Ok(32768),
+        )
+        .expect("should step down past OOM probes to 256");
+        assert_eq!(tried, vec![1024, 512, 256]);
+        assert_eq!((rows, alloc, ctx_len), (256, 20u64 << 30, 32768));
+    }
+
+    #[test]
+    fn select_prefill_rows_propagates_non_oom_probe_errors() {
+        let err = select_prefill_rows_for_limit(
+            1024,
+            24u64 << 30,
+            |_r| anyhow::bail!("unexpected pipeline init failure"),
+            |_alloc| Ok(32768),
+        )
+        .expect_err("non-OOM probe error should not be swallowed");
+        assert!(err.to_string().contains("unexpected pipeline init failure"));
+    }
+
+    #[test]
+    fn select_prefill_rows_reports_error_when_all_candidates_oom() {
+        let mut tried = Vec::new();
+        let err = select_prefill_rows_for_limit(
+            1024,
+            20u64 << 30,
+            |r| {
+                tried.push(r);
+                anyhow::bail!("failed to allocate buffer: ERROR_OUT_OF_DEVICE_MEMORY");
+            },
+            |_alloc| Ok(8192),
+        )
+        .expect_err("all candidates OOM should fail");
+        assert_eq!(tried, vec![1024, 512, 256, 128, 64, 32]);
+        assert!(format!("{err:#}").contains("ERROR_OUT_OF_DEVICE_MEMORY"));
     }
 }
