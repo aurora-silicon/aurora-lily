@@ -5651,6 +5651,70 @@ fn moe_grouped_sgemm_bm8_64_covers_all_types_skipped_expert_and_overflow() {
         assert_eq!(act_q8[r * qn], 0.0, "row {r} Q8_0 bm8_64 overflow replay failed");
     }
 
+    // 2b. Q8_0 FP32 replay with large BF16 x (2^127), q = 2, small normal scale d = 2^-10:
+    //     applying d before accumulation yields finite 2^118 rather than overflowing to +inf.
+    let d_small = half::f16::from_f32(2.0f32.powi(-10)).to_bits().to_le_bytes();
+    let mut q8_dn_fin = vec![0u8; qk * (qn / 32) * 34];
+    q8_dn_fin[0..2].copy_from_slice(&d_small);
+    q8_dn_fin[2] = 2u8;
+    let w_q8_dn_fin = QWeight::from_bytes(&ctx, &q8_dn_fin, GgmlType::Q8_0, qn, qk).unwrap();
+    let sc_fin = MoeGroupScratch::new(&ctx, m, 1, qn, qk).unwrap();
+    let mut act_huge = vec![0.0f32; m * qn];
+    for r in 0..m {
+        act_huge[r * qn] = 2.0f32.powi(127);
+    }
+    sc_fin
+        .act
+        .write_bytes(bytemuck::cast_slice(
+            &act_huge.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect::<Vec<_>>(),
+        ))
+        .unwrap();
+    let max_t = m.div_ceil(64) + 1;
+    for (kname, tile_rows) in [
+        ("qg_sgemm_moe_down_q8_0_m8", 32usize),
+        ("qg_sgemm_moe_down_q8_0_bm8_64", 64usize),
+    ] {
+        let dn_pipe = ctx.pipeline(kname, SOURCE, MslVersion::V3_1).unwrap();
+        let mt = m.div_ceil(tile_rows) + 1;
+        run(&ctx, |p| {
+            dispatch_moe_group(&ctx, p, &tsel, &sc_fin, None, m, 1, 1, tile_rows, 1024, false)
+                .unwrap();
+            p.memory_barrier().unwrap();
+            p.dispatch_at(
+                &dn_pipe,
+                &[
+                    sc_fin.act.binding(),
+                    w_q8_dn_fin.t.binding(),
+                    sc_fin.down.binding(),
+                    sc_fin.pairs.binding(),
+                    sc_fin.tiles.binding(),
+                    sc_fin.tile_count.binding(),
+                    w_q8_dn_fin.t.binding(),
+                ],
+                &[
+                    &(qk as u32).to_le_bytes(),
+                    &(qn as u32).to_le_bytes(),
+                    &(w_q8_dn_fin.row_bytes as u32).to_le_bytes(),
+                    &1u32.to_le_bytes(),
+                    &(qn as u32).to_le_bytes(),
+                    &(qk as u32).to_le_bytes(),
+                ],
+                Grid::Threadgroups { groups: (qk.div_ceil(128), mt, 1), threadgroup: (256, 1, 1) },
+            )
+            .unwrap();
+        });
+        let got_dn = sc_fin.down.to_f32().unwrap();
+        let want_dn = half::bf16::from_f32(2.0f32.powi(118)).to_f32();
+        for r in 0..m {
+            assert_eq!(
+                got_dn[r * qk],
+                want_dn,
+                "row {r} {kname} FP32 replay must stay finite (2^118)"
+            );
+        }
+    }
+    let _ = max_t;
+
     // 3. Skipped expert zeroing on 64-row tile (pairs = 100 >= 48 * 2).
     let (sm, s_ff, s_h) = (100usize, 64usize, 64usize);
     let z_raw = random_blocks(&mut rng, GgmlType::Q8_0, s_ff * s_h);

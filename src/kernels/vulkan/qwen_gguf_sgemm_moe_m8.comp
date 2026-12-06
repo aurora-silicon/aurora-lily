@@ -570,10 +570,11 @@ uint64_t qsm8_y_row(uint i) {
 float qsm8_step_fp32(float acc, uint64_t xr, uint64_t wr, uint st) {
     const uint k0 = st << 5u;
 #ifdef QSM8_Q8_0
-    // Stream Q8_0 directly without a 32-float stack array.
+    // Stream Q8_0 directly without a 32-float stack array, applying the block
+    // scale to each weight before multiplying by x so finite products such as
+    // BF16 2^127 * 2 * 2^-10 stay finite instead of overflowing before scaling.
     const uint64_t b = wr + uint64_t(st) * 34u;
     const float d = glm53_h2f(uint(U16(b).v[0]));
-    float sub = 0.0;
     for (uint q = 0u; q < 4u; q++) {
         const u16vec4 p = Qsm8U16x4(b + 2u).v[q];
         const uint pw0 = pack32(p.xy) ^ 0x80808080u;
@@ -585,16 +586,16 @@ float qsm8_step_fp32(float acc, uint64_t xr, uint64_t wr, uint st) {
         const uvec4 xv = U32x4(xr + 2u * uint64_t(k0 + 8u * q)).v[0];
         const vec4 x0 = qsm8_bf16_vec4(xv.xy);
         const vec4 x1 = qsm8_bf16_vec4(xv.zw);
-        sub = fma(float(w02.x), x0.x, sub);
-        sub = fma(float(w13.x), x0.y, sub);
-        sub = fma(float(w02.y), x0.z, sub);
-        sub = fma(float(w13.y), x0.w, sub);
-        sub = fma(float(w46.x), x1.x, sub);
-        sub = fma(float(w57.x), x1.y, sub);
-        sub = fma(float(w46.y), x1.z, sub);
-        sub = fma(float(w57.y), x1.w, sub);
+        acc = fma(d * float(w02.x), x0.x, acc);
+        acc = fma(d * float(w13.x), x0.y, acc);
+        acc = fma(d * float(w02.y), x0.z, acc);
+        acc = fma(d * float(w13.y), x0.w, acc);
+        acc = fma(d * float(w46.x), x1.x, acc);
+        acc = fma(d * float(w57.x), x1.y, acc);
+        acc = fma(d * float(w46.y), x1.z, acc);
+        acc = fma(d * float(w57.y), x1.w, acc);
     }
-    return fma(d, sub, acc);
+    return acc;
 #else
     float w32[32];
     glm53_decode(QSM8_GLM53_TYPE, wr, st, w32);
