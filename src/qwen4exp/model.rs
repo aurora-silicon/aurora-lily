@@ -28,7 +28,8 @@ use crate::kernels::attention::{
 #[cfg(target_os = "linux")]
 use crate::kernels::attention::{
     SDPA_ROWS_SPLIT_MAX_ROWS, k_norm_rope_scatter_rows, q_norm_rope_split_rows,
-    sdpa_rows_split, sdpa_rows_split_scratch_numel,
+    sdpa_rows_split, sdpa_rows_split_q8, sdpa_rows_split_q8_scratch_numel,
+    sdpa_rows_split_scratch_numel,
 };
 use crate::kernels::elementwise::{
     add_bf16, copy_words, gather_row_bf16, sigmoid_mul_bf16,
@@ -348,6 +349,9 @@ pub struct Qwen4ExpModel {
     /// row-count invariant (non-matrix-unit G16 kernels), allowing the draft
     /// gate to trim low-confidence proposals without changing greedy outputs.
     pub(super) g16_row_invariant: bool,
+    /// Whether every trunk layer also stays on bit-exact `m = 1..=8` G16
+    /// kernels (allowing automatic draft gating up to 7 drafts).
+    pub(super) g16_wide_row_invariant: bool,
     /// The attention K/V caches' element format (`--kv-cache`); states and
     /// scratch made after [`Self::set_kv_format`] follow it.
     kv_format: KvFormat,
@@ -1577,6 +1581,13 @@ impl PrefillScratch {
                         hd,
                         cfg.indexer.dense_limit() + SDPA_ROWS_SPLIT_MAX_ROWS,
                     )
+                } else if kv_format == KvFormat::Q8 {
+                    sdpa_rows_split_q8_scratch_numel(
+                        m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
+                        nq,
+                        hd,
+                        cfg.indexer.dense_limit() + SDPA_ROWS_SPLIT_MAX_ROWS,
+                    )
                 } else {
                     1
                 }],
@@ -1935,6 +1946,9 @@ impl Qwen4ExpModel {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|c| c.is_power_of_two() && (256..=PREFILL_CHUNK * 2).contains(c))
             .unwrap_or(PREFILL_CHUNK);
+        let g16_row_invariant = crate::kernels::qwen_gguf::use_g16_moe(ctx);
+        let g16_wide_row_invariant =
+            g16_row_invariant && Self::trunk_wide_row_invariant(ctx, &config, &weights);
         let spec_max_drafts = if weights.mtp.is_some() { 3 } else { 0 };
         Ok(Self {
             config,
@@ -1948,13 +1962,126 @@ impl Qwen4ExpModel {
             draft_narrow: super::spec::narrow_head_env(),
             draft_gate: super::spec::draft_gate_env(),
             spec_max_drafts,
-            g16_row_invariant: crate::kernels::qwen_gguf::use_g16_moe(ctx),
+            g16_row_invariant,
+            g16_wide_row_invariant,
             kv_format: kv_format_from_env()?.unwrap_or_default(),
             checkpoint_id,
             context_cap,
             prefill_upfront: false,
             acquire_reserve: None,
         })
+    }
+
+    /// Whether every trunk layer's GGUF projections, hyper-connection reads,
+    /// and routed experts stay on exact-F32 `m = 1..=8` kernels, keeping
+    /// speculative verify bit-invariant across `m = 1..=GEMV_MAX_ROWS_WIDE`.
+    fn trunk_wide_row_invariant(
+        ctx: &MetalContext,
+        cfg: &Qwen4ExpConfig,
+        weights: &ModelWeights,
+    ) -> bool {
+        use crate::gguf::GgmlType;
+        use crate::kernels::qwen_gguf::{
+            GEMV_MAX_ROWS_WIDE, gemv_supports_wide, moe_verify_grouped_supports,
+        };
+        use crate::weights::LinearWeights;
+        if !ctx.shader_int8() || cfg.hc_count > 4 {
+            return false;
+        }
+        let h = cfg.hidden_size;
+        let inter = cfg.moe_intermediate_size;
+        let hc_ok = |hc: &HcWeights| -> bool {
+            let Some((down, up, _)) = hc.gguf_parts() else {
+                return false;
+            };
+            let up_align = match up.ty {
+                GgmlType::Bf16 => 8,
+                GgmlType::Q8_0 => 32,
+                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => 256,
+                _ => return false,
+            };
+            down.ty == GgmlType::Q8_0
+                && h.is_multiple_of(32)
+                && down.rows.is_multiple_of(up_align)
+        };
+        let lin_ok = |w: &LinearWeights| -> bool {
+            let Some(g) = w.gguf() else {
+                return false;
+            };
+            g.parts.iter().all(|p| {
+                gemv_supports_wide(ctx, p.ty, p.cols, p.rows, GEMV_MAX_ROWS_WIDE)
+            })
+        };
+        fn expert_one(
+            w: &LinearWeights,
+        ) -> Option<&crate::kernels::qwen_gguf::QWeight> {
+            match w.gguf() {
+                Some(g) if g.parts.len() == 1 => Some(&g.parts[0]),
+                _ => None,
+            }
+        }
+        if !hc_ok(&weights.final_mixer) || !lin_ok(&weights.lm_head) {
+            return false;
+        }
+        for layer in &weights.layers {
+            if !hc_ok(&layer.attn_hc) || !hc_ok(&layer.mlp_hc) {
+                return false;
+            }
+            if let Some(ple) = &layer.ple
+                && (!lin_ok(&ple.key_proj) || !lin_ok(&ple.value_proj))
+            {
+                return false;
+            }
+            let mixer_ok = match &layer.mixer {
+                Mixer::Gdn(g) => {
+                    lin_ok(&g.in_proj_qkv)
+                        && lin_ok(&g.in_proj_z)
+                        && lin_ok(&g.in_proj_a)
+                        && lin_ok(&g.in_proj_b)
+                        && lin_ok(&g.out_proj)
+                }
+                Mixer::Attn(a) => {
+                    lin_ok(&a.q_proj)
+                        && lin_ok(&a.k_proj)
+                        && lin_ok(&a.v_proj)
+                        && lin_ok(&a.o_proj)
+                        && lin_ok(&a.indexer.qk_proj)
+                }
+            };
+            if !mixer_ok {
+                return false;
+            }
+            let ffn = &layer.ffn;
+            if !lin_ok(&ffn.gate)
+                || !lin_ok(&ffn.shared_gate)
+                || !lin_ok(&ffn.shared.gate_proj)
+                || !lin_ok(&ffn.shared.up_proj)
+                || !lin_ok(&ffn.shared.down_proj)
+            {
+                return false;
+            }
+            let (Some(eg), Some(eu), Some(ed)) = (
+                expert_one(&ffn.expert_gate),
+                expert_one(&ffn.expert_up),
+                expert_one(&ffn.expert_down),
+            ) else {
+                return false;
+            };
+            if eg.ty != eu.ty {
+                return false;
+            }
+            let moe_ok = (moe_verify_grouped_supports(eg.ty, ed.ty)
+                && eg.cols.is_multiple_of(256)
+                && inter.is_multiple_of(256)
+                && ed.cols == inter)
+                || (eg.ty == GgmlType::Q8_0
+                    && ed.ty == GgmlType::Q8_0
+                    && inter == 512);
+            if !moe_ok {
+                return false;
+            }
+        }
+        true
     }
 
     /// Under `--memory-limit-gb` (a GGUF load: there is no expert cache to
@@ -4224,15 +4351,21 @@ impl Qwen4ExpModel {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
         // GGUF F16/BF16/Q8_0 down + F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K up mixers:
-        // fused read up to four rows (up to eight rows for Q8_0 down + BF16
-        // up on matrix-unit shaderInt8 GPUs).
+        // fused read up to four rows (up to eight rows for Q8_0 down +
+        // BF16/Q8_0/Q4_K/Q5_K/Q6_K up on shaderInt8 GPUs).
         if let Some((down, up, inject)) = hc.gguf_parts()
             && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
             && {
                 use crate::gguf::GgmlType;
                 let max_m = if down.ty == GgmlType::Q8_0
-                    && up.ty == GgmlType::Bf16
-                    && ctx.matrix_units()
+                    && matches!(
+                        up.ty,
+                        GgmlType::Bf16
+                            | GgmlType::Q8_0
+                            | GgmlType::Q4K
+                            | GgmlType::Q5K
+                            | GgmlType::Q6K
+                    )
                     && ctx.shader_int8()
                 {
                     crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
@@ -4974,11 +5107,49 @@ impl Qwen4ExpModel {
                 sdpa_prefill(ctx, pass, q, k, v, out, pos, self.attn_scale)
             };
 
+        let try_dense_split_q8 = |q: &Tensor, out: &Tensor| -> Result<bool> {
+            #[cfg(target_os = "linux")]
+            {
+                let q_rows = q.shape()[0];
+                if !ctx.matrix_units()
+                    && m <= SDPA_ROWS_SPLIT_MAX_ROWS
+                    && k_cache.scales.is_some()
+                    && q_rows <= SDPA_ROWS_SPLIT_MAX_ROWS
+                    && 32 * (nq / cfg.num_key_value_heads)
+                        <= ctx.max_workgroup_invocations()
+                    && ps.attn_rows_split.numel()
+                        >= sdpa_rows_split_q8_scratch_numel(
+                            q_rows,
+                            nq,
+                            hd,
+                            pos.max + q_rows,
+                        )
+                {
+                    sdpa_rows_split_q8(
+                        ctx,
+                        pass,
+                        q,
+                        k_cache,
+                        v_cache,
+                        out,
+                        pos,
+                        self.attn_scale,
+                        &ps.attn_rows_split,
+                    )?;
+                    return Ok(true);
+                }
+            }
+            let _ = (q, out);
+            Ok(false)
+        };
+
         if pos.max + m <= idx.dense_limit() {
             // Every query sees at most the budget: the selection is the whole
             // causal window, so the dense kernel is exact.
-            let (k_dense, v_dense) = dense_kv(pos.max + m)?;
-            dense_attn(&ps.q, k_dense, v_dense, &ps.attn_o)?;
+            if !try_dense_split_q8(&ps.q, &ps.attn_o)? {
+                let (k_dense, v_dense) = dense_kv(pos.max + m)?;
+                dense_attn(&ps.q, k_dense, v_dense, &ps.attn_o)?;
+            }
         } else {
             // Rows whose causal window still fits the budget select every
             // visible block, so the dense kernel is exact for them: the
@@ -5011,11 +5182,13 @@ impl Qwen4ExpModel {
             if dense_rows > 0 {
                 let q = ps.q.view(0, &[dense_rows, nq, hd])?;
                 let out = ps.attn_o.view(0, &[dense_rows, nq, hd])?;
-                let (k_dense, v_dense) = match staged_kv {
-                    Some(kv) => kv,
-                    None => dense_kv(pos.max + dense_rows)?,
-                };
-                dense_attn(&q, k_dense, v_dense, &out)?;
+                if staged_kv.is_some() || !try_dense_split_q8(&q, &out)? {
+                    let (k_dense, v_dense) = match staged_kv {
+                        Some(kv) => kv,
+                        None => dense_kv(pos.max + dense_rows)?,
+                    };
+                    dense_attn(&q, k_dense, v_dense, &out)?;
+                }
             }
             let mut gated_in_place = false;
             let qb_cap = ps.qsa.n_sel.numel();

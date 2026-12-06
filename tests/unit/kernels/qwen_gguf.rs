@@ -1769,13 +1769,32 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_hc_read_down_q8_0_m4",
         "qg_hc_read_up_mix_q8_0",
         "qg_hc_read_up_mix_q8_0_m4",
+        "qg_hc_read_up_mix_q8_0_m5",
+        "qg_hc_read_up_mix_q8_0_m8",
+        "qg_hc_read_up_mix_q8_0_i8",
+        "qg_hc_read_up_mix_q8_0_i8_m5",
+        "qg_hc_read_up_mix_q8_0_i8_m8",
         "qg_hc_read_up_mix_q4_k",
         "qg_hc_read_up_mix_q4_k_m4",
+        "qg_hc_read_up_mix_q4_k_m5",
+        "qg_hc_read_up_mix_q4_k_m8",
         "qg_hc_read_up_mix_q5_k",
+        "qg_hc_read_up_mix_q5_k_m5",
+        "qg_hc_read_up_mix_q5_k_m8",
         "qg_hc_read_up_mix_q6_k",
+        "qg_hc_read_up_mix_q6_k_m5",
+        "qg_hc_read_up_mix_q6_k_m8",
         "qg_g16_gemv_q4_k_m1",
         "qg_g16_gemv_q4_k_m4",
+        "qg_g16_gemv_q4_k_m5",
+        "qg_g16_gemv_q4_k_m6",
+        "qg_g16_gemv_q4_k_m7",
+        "qg_g16_gemv_q4_k_m8",
         "qg_g16_gemv_q5_k_m1",
+        "qg_g16_gemv_q5_k_m5",
+        "qg_g16_gemv_q5_k_m6",
+        "qg_g16_gemv_q5_k_m7",
+        "qg_g16_gemv_q5_k_m8",
         "qg_g16_gemv_q6_k_m1",
         "qg_g16_gemv_q6_k_m5",
         "qg_g16_gemv_q6_k_m6",
@@ -1787,6 +1806,18 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_g16_gemv_q8_0_m6",
         "qg_g16_gemv_q8_0_m7",
         "qg_g16_gemv_q8_0_m8",
+        "qg_g16_gemv_q8_0_i8_m1",
+        "qg_g16_gemv_q8_0_i8_m4",
+        "qg_g16_gemv_q8_0_i8_m5",
+        "qg_g16_gemv_q8_0_i8_m6",
+        "qg_g16_gemv_q8_0_i8_m7",
+        "qg_g16_gemv_q8_0_i8_m8",
+        "qg_g16_gemv_f32_m1",
+        "qg_g16_gemv_f32_m4",
+        "qg_g16_gemv_f32_m5",
+        "qg_g16_gemv_f32_m6",
+        "qg_g16_gemv_f32_m7",
+        "qg_g16_gemv_f32_m8",
         "qg_g16_gemv_bf16_m1",
         "qg_g16_gemv_bf16_narrow_m1",
         "qg_g16_gemv_bf16_narrow_m4",
@@ -1832,13 +1863,27 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_g16_moe_gate_up_grouped_iq2_xxs",
         "qg_g16_moe_gate_up_grouped_iq1_m",
         "qg_g16_moe_gate_up_grouped_iq2_xs",
+        "sdpa_rows_split_q8",
+        "sdpa_rows_split_combine_bits",
         "qg_g16_moe_gate_up_grouped_iq2_s",
         "qg_g16_moe_gate_up_grouped_iq1_s",
+        "qg_g16_moe_gate_up_grouped_iq4_xs",
+        "qg_g16_moe_gate_up_grouped_q4_k",
+        "qg_g16_moe_gate_up_grouped_q5_k",
         "qg_g16_moe_down_grouped_iq2_xxs",
         "qg_g16_moe_down_grouped_iq2_xs",
         "qg_g16_moe_down_grouped_iq2_s",
+        "qg_g16_moe_down_grouped_iq4_xs",
+        "qg_g16_moe_down_grouped_q4_k",
+        "qg_g16_moe_down_grouped_q5_k",
         "qg_g16_moe_down2_q8_0",
         "qg_g16_moe_down2_q8_0_i8",
+        "qg_g16_moe_gate_up2_q4_k",
+        "qg_g16_moe_gate_up2_q5_k",
+        "qg_g16_moe_gate_up2_iq4_xs",
+        "qg_g16_moe_down2_q4_k",
+        "qg_g16_moe_down2_q5_k",
+        "qg_g16_moe_down2_iq4_xs",
         "qg_hc_read_down_q8_0_r1",
         "qg_hc_read_down_q8_0_r1_m2",
         "qg_hc_read_down_q8_0_r1_m3",
@@ -1939,10 +1984,27 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
             "kernel {name} declares a matrix-unit/bfloat16 SPIR-V capability"
         );
     }
-    // Non-Int8 biased-FP16 Q8_0 MoE fallbacks must declare neither `Int8` (39)
-    // nor `StorageBuffer8BitAccess` (4448) so devices without `shaderInt8`
-    // stay on the 128-invocation streaming path.
-    for name in ["qg_g16_moe_gate_up2_q8_0", "qg_g16_moe_down2_q8_0"] {
+    // Non-Int8 biased-FP16 Q8_0 fallbacks and non-i8 kernels must declare
+    // neither `Int8` (39) nor `StorageBuffer8BitAccess` (4448) so devices
+    // without `shaderInt8` stay on their non-Int8 paths.
+    for name in [
+        "qg_g16_moe_gate_up2_q8_0",
+        "qg_g16_moe_down2_q8_0",
+        "qg_g16_gemv_q8_0_m1",
+        "qg_g16_gemv_q8_0_m8",
+        "qg_g16_gemv_f32_m1",
+        "qg_g16_gemv_f32_m8",
+        "qg_g16_gemv_q4_k_m8",
+        "qg_g16_gemv_q5_k_m8",
+        "qg_hc_read_up_mix_q8_0",
+        "qg_hc_read_up_mix_q8_0_m8",
+        "qg_g16_moe_gate_up_grouped_iq4_xs",
+        "qg_g16_moe_gate_up_grouped_q4_k",
+        "qg_g16_moe_gate_up_grouped_q5_k",
+        "qg_g16_moe_down_grouped_iq4_xs",
+        "qg_g16_moe_down_grouped_q4_k",
+        "qg_g16_moe_down_grouped_q5_k",
+    ] {
         let bytes = crate::metal::kernel_spirv(name).unwrap();
         let caps = crate::metal::spirv_declared_capabilities(bytes).unwrap();
         assert!(
@@ -2417,7 +2479,8 @@ fn hc_read_q8_0_matches_cpu_and_is_row_count_invariant() {
     let w_inj = QWeight::from_bytes(&ctx, &raw_inj, GgmlType::Q8_0, wide, ni).unwrap();
     let (c_down, c_inj) =
         (decode(GgmlType::Q8_0, &raw_down), decode(GgmlType::Q8_0, &raw_inj));
-    let (hyper_all, t_hyper_all) = bf16_input(&ctx, &mut rng, 4 * wide);
+    let max_m = if ctx.shader_int8() { GEMV_MAX_ROWS_WIDE } else { GEMV_MAX_ROWS };
+    let (hyper_all, t_hyper_all) = bf16_input(&ctx, &mut rng, max_m * wide);
 
     for up_ty in
         [GgmlType::Bf16, GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K]
@@ -2428,7 +2491,7 @@ fn hc_read_q8_0_matches_cpu_and_is_row_count_invariant() {
 
         let mut single_mixed = Vec::new();
         let mut single_inj = Vec::new();
-        for row in 0..4usize {
+        for row in 0..max_m {
             let th = t_hyper_all.view(row * wide, &[wide]).unwrap();
             let td = Tensor::zeros(&ctx, &[r], DType::BF16).unwrap();
             let ti = Tensor::zeros(&ctx, &[ni], DType::BF16).unwrap();
@@ -2499,8 +2562,8 @@ fn hc_read_q8_0_matches_cpu_and_is_row_count_invariant() {
             single_mixed.extend_from_slice(&tm.raw_bytes());
             single_inj.extend_from_slice(&ti.raw_bytes());
         }
-        // Verify m = 2..=4 matches m = 1 bit-for-bit on every row.
-        for m in 2..=4usize {
+        // Verify m = 2..=max_m matches m = 1 bit-for-bit on every row.
+        for m in 2..=max_m {
             let th = t_hyper_all.view(0, &[m * wide]).unwrap();
             let td = Tensor::zeros(&ctx, &[m * r], DType::BF16).unwrap();
             let ti = Tensor::zeros(&ctx, &[m * ni], DType::BF16).unwrap();
@@ -2869,6 +2932,9 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
         (GgmlType::Iq2S, GgmlType::Iq2Xxs, 130usize),
         (GgmlType::Iq2Xs, GgmlType::Iq2Xxs, 130usize),
         (GgmlType::Iq1S, GgmlType::Iq2S, 130usize),
+        (GgmlType::Iq4Xs, GgmlType::Q4K, 130usize),
+        (GgmlType::Q4K, GgmlType::Q5K, 130usize),
+        (GgmlType::Q5K, GgmlType::Iq4Xs, 130usize),
     ] {
         assert!(moe_verify_grouped_supports(gu_ty, down_ty));
         let raw_g = random_blocks(&mut rng, gu_ty, experts * ff * k);
@@ -2877,11 +2943,12 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
         let wg = QWeight::from_bytes(&ctx, &raw_g, gu_ty, k, experts * ff).unwrap();
         let wu = QWeight::from_bytes(&ctx, &raw_u, gu_ty, k, experts * ff).unwrap();
         let wd = QWeight::from_bytes(&ctx, &raw_d, down_ty, ff, experts * h).unwrap();
-        for m in 2..=4usize {
+        for m in [2usize, 3, 4, 6, 8] {
             let pairs = m * used;
             let (_, tx) = bf16_input(&ctx, &mut rng, m * k);
             let (_, tsh) = bf16_input(&ctx, &mut rng, m * h);
-            // Distinct experts per row with heavy overlap across rows (cnt = 1..=4).
+            // Distinct experts per row with heavy overlap across rows (cnt up to 8,
+            // splitting across CAP = 4 tiles for m >= 5).
             let mut sel = Vec::with_capacity(pairs);
             for row in 0..m {
                 for s in 0..used {
@@ -2900,29 +2967,40 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
             .unwrap();
             let tsc = Tensor::from_f32(&ctx, &scores, &[pairs]).unwrap();
             let tsg = Tensor::from_f32(&ctx, &sg, &[m]).unwrap();
-            let act_ref = Tensor::zeros(&ctx, &[pairs * ff], DType::BF16).unwrap();
-            let out_ref = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+            let mut ref_bytes = Vec::with_capacity(m * h * 2);
+            for row in 0..m {
+                let tx1 = tx.view(row * k, &[k]).unwrap();
+                let tsel1 = tsel.view(row * used, &[used]).unwrap();
+                let tsc1 = tsc.view(row * used, &[used]).unwrap();
+                let tsh1 = tsh.view(row * h, &[h]).unwrap();
+                let tsg1 = tsg.view(row, &[1]).unwrap();
+                let act1 = Tensor::zeros(&ctx, &[used * ff], DType::BF16).unwrap();
+                let out1 = Tensor::zeros(&ctx, &[h], DType::BF16).unwrap();
+                run(&ctx, |p| {
+                    moe_gate_up(&ctx, p, &wg, &wu, ff, &tx1, &tsel1, &act1, 1, used)
+                        .unwrap();
+                    p.memory_barrier().unwrap();
+                    moe_down(
+                        &ctx,
+                        p,
+                        &wd,
+                        ff,
+                        h,
+                        &act1,
+                        &tsel1,
+                        &tsc1,
+                        Some(SharedAdd { out: &tsh1, gate: &tsg1 }),
+                        &out1,
+                        1,
+                        used,
+                    )
+                    .unwrap();
+                });
+                ref_bytes.extend_from_slice(out1.raw_bytes());
+            }
             let out_grp = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
             let sc = MoeGroupScratch::new(&ctx, pairs, experts, ff, h).unwrap();
             run(&ctx, |p| {
-                moe_gate_up(&ctx, p, &wg, &wu, ff, &tx, &tsel, &act_ref, m, used)
-                    .unwrap();
-                p.memory_barrier().unwrap();
-                moe_down(
-                    &ctx,
-                    p,
-                    &wd,
-                    ff,
-                    h,
-                    &act_ref,
-                    &tsel,
-                    &tsc,
-                    Some(SharedAdd { out: &tsh, gate: &tsg }),
-                    &out_ref,
-                    m,
-                    used,
-                )
-                .unwrap();
                 moe_verify_grouped(
                     &ctx,
                     p,
@@ -2946,9 +3024,40 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
             });
             assert_eq!(
                 out_grp.raw_bytes(),
-                out_ref.raw_bytes(),
-                "verify grouped {gu_ty:?}/{down_ty:?} m={m} differs from ungrouped"
+                ref_bytes.as_slice(),
+                "verify grouped {gu_ty:?}/{down_ty:?} m={m} differs from m=1 ungrouped"
             );
+            // Also verify ungrouped multi-row `moe_gate_up` + `moe_down` at m=2..=8
+            // (covering `qg_g16_moe_down2_{q4_k,q5_k,iq4_xs}`) matches m=1 bit-for-bit.
+            if matches!(down_ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Iq4Xs) {
+                let act_m = Tensor::zeros(&ctx, &[pairs * ff], DType::BF16).unwrap();
+                let out_m = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+                run(&ctx, |p| {
+                    moe_gate_up(&ctx, p, &wg, &wu, ff, &tx, &tsel, &act_m, m, used)
+                        .unwrap();
+                    p.memory_barrier().unwrap();
+                    moe_down(
+                        &ctx,
+                        p,
+                        &wd,
+                        ff,
+                        h,
+                        &act_m,
+                        &tsel,
+                        &tsc,
+                        Some(SharedAdd { out: &tsh, gate: &tsg }),
+                        &out_m,
+                        m,
+                        used,
+                    )
+                    .unwrap();
+                });
+                assert_eq!(
+                    out_m.raw_bytes(),
+                    ref_bytes.as_slice(),
+                    "ungrouped {gu_ty:?}/{down_ty:?} m={m} differs from m=1 ungrouped"
+                );
+            }
         }
     }
 }
@@ -3614,8 +3723,11 @@ fn wide_gemv_m5_to_m8_matches_m1_bit_for_bit() {
     let (k, max_m) = (512usize, 8usize);
     let (_, tx_all) = bf16_input(&ctx, &mut rng, max_m * k);
     for (ty, n) in [
+        (GgmlType::Q4K, 128usize),
+        (GgmlType::Q5K, 128usize),
         (GgmlType::Q6K, 128usize),
         (GgmlType::Q8_0, 128usize),
+        (GgmlType::F32, 128usize),
         (GgmlType::Bf16, 128usize),
         (GgmlType::Bf16, 768usize),
     ] {
