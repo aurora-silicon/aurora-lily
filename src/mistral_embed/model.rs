@@ -1466,7 +1466,7 @@ impl MistralEmbedModel {
         // - On M4 ANE: keeps every sub-batch <= `vision_chunk_m` so it hits the fused
         //   single-chunk ANE fast path with zero mid-layer `commit_wait()` stalls.
         // - On M1/M4 GPU-only: keeps every Vulkan submission <= 1,024 patches (~1 s on M1),
-        //   preventing multi-image/video batches from hitting the Asahi GPU watchdog timeout.
+        //   preventing multi-image/video batches from hitting the Aurora GPU watchdog timeout.
         let subbatch_cap: Option<usize> = {
             #[cfg(target_os = "linux")]
             let ane_cap = self
