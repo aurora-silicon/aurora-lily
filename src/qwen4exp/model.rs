@@ -6607,7 +6607,7 @@ impl LanguageModel for Qwen4ExpModel {
             if model.weights.mtp.is_some() && options.mtp_drafts > 0 {
                 model.spec_max_drafts = options.mtp_drafts.clamp(3, MAX_DRAFTS);
                 let wide_ok = model.weights.expert_cache.is_none()
-                    && options.memory_limit.is_none()
+                    && model.weights.memory_limit.is_none()
                     && (ctx.recommended_working_set() as u64) >= 48 * (1u64 << 30);
                 model.verify_max_drafts = if wide_ok {
                     MAX_DRAFTS

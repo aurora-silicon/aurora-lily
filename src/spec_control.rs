@@ -688,7 +688,8 @@ impl ContextCopy {
         if !self.enabled {
             return;
         }
-        self.prev_full_copy = used_copy && drafted >= MIN_COPY && accepted == drafted;
+        self.prev_full_copy =
+            used_copy && drafted >= NARROW_COPY && accepted == drafted;
         if used_copy {
             let obs = if drafted > 0 {
                 (accepted as f64 / drafted as f64).clamp(0.0, 1.0)

@@ -849,8 +849,10 @@ fn bench_speculative<M: LanguageModel>(
     model: &M,
 ) -> Result<()> {
     ensure!(model.max_drafts() > 0, "this checkpoint has no draft head");
-    let max_seq =
-        cli.prompt_len + cli.decode_steps + 2 * cli.drafts.max(model.max_drafts()) + 2;
+    let max_seq = cli.prompt_len
+        + cli.decode_steps
+        + 2 * cli.drafts.max(model.max_copy_drafts())
+        + 2;
     let vocab = u32::try_from(model.vocab_size())?;
     let prompt = prompt_tokens(cli, vocab)?;
     let warm_prompt = warmup_tokens(cli, vocab, &prompt)?;

@@ -338,12 +338,17 @@ fn speculate_checkpointed<M: LanguageModel>(
     on_token: &mut dyn FnMut(u32) -> Result<bool>,
 ) -> Result<Speculated> {
     let max_k = drafts.min(model.max_drafts()).max(1);
-    let max_copy = model.max_copy_drafts().max(max_k);
+    let max_copy = if model.max_copy_drafts() > model.max_drafts() {
+        model.max_copy_drafts().max(max_k)
+    } else {
+        max_k
+    };
     let mut adaptive = AdaptiveDepth::from_env(max_k);
     let greedy = !samples(params);
     let allow_copy = crate::spec_control::context_copy_env()
         && (greedy || model.supports_sampled_copy());
-    let mut copy_drafter = ContextCopy::with_wide_window(allow_copy, max_copy > max_k);
+    let wide_copy = max_copy > crate::spec_control::NARROW_COPY;
+    let mut copy_drafter = ContextCopy::with_wide_window(allow_copy, wide_copy);
     if let Some(prompt) = prompt_tokens {
         copy_drafter.ingest(prompt);
     }
@@ -544,7 +549,7 @@ fn speculate_checkpointed<M: LanguageModel>(
                     adaptive.alpha(),
                     greedy,
                 );
-                if next_proposals.is_empty() {
+                if next_k == 0 && next_proposals.is_empty() {
                     let fresh = model.draft_initial(
                         ctx,
                         state,
