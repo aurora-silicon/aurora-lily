@@ -813,6 +813,43 @@ pub const QSA_QUERY_MIN_ROWS: usize = 16;
 const QSA_GQA_THREADS: usize = 64;
 /// Query heads a KV head's group may have: the kernel's tensor-op rows.
 const QSA_GQA_ROWS: usize = 16;
+/// Workgroup threads of the 8x8x8 cooperative-matrix per-query sparse
+/// attention kernels (`vulkan/qsa_m8.comp`).
+pub(crate) const QSA_M8_THREADS: usize = 256;
+/// Exact workgroup shared-memory footprint (bytes) of `qsa_attn_gqa_m8[_q8]`:
+/// `fa_q` (8*260*2 = 4160) + `fa_kv` (64*68*2 = 8704) + `fa_p` (8*68*2 = 1088)
+/// + `fa_s` (8*64*4 = 2048) + `fa_sum`/`fa_corr` (64) + `fa_tok` (256)
+/// = 16320 B.
+pub(crate) const QSA_M8_SHARED_BYTES: usize = 16_320;
+
+/// Pure capability and limits gate for the 8x8x8 BF16 cooperative-matrix
+/// per-query sparse attention kernels (`vulkan/qsa_m8.comp`).
+pub(crate) fn qsa_attention_m8_eligible(
+    matrix_units: bool,
+    matrix8_bf16: bool,
+    max_workgroup_invocations: usize,
+    max_workgroup_shared_memory: usize,
+    subgroup_arithmetic_vote: bool,
+) -> bool {
+    !matrix_units
+        && matrix8_bf16
+        && max_workgroup_invocations >= QSA_M8_THREADS
+        && max_workgroup_shared_memory >= QSA_M8_SHARED_BYTES
+        && subgroup_arithmetic_vote
+}
+
+/// Whether this device runs the 8x8x8 cooperative-matrix per-query sparse
+/// attention kernels (`qsa_attn_gqa_m8` / `qsa_attn_gqa_m8_q8`).
+pub fn qsa_attention_m8_supported(ctx: &MetalContext) -> bool {
+    cfg!(target_os = "linux")
+        && qsa_attention_m8_eligible(
+            ctx.matrix_units(),
+            ctx.matrix8_bf16(),
+            ctx.max_workgroup_invocations(),
+            ctx.max_workgroup_shared_memory(),
+            ctx.subgroup_arithmetic_vote(),
+        )
+}
 
 /// Sparse GQA attention of `qb` queries (`q`: `[QB, NQ, D]`, query `qi` at
 /// position `base_pos + qi`) over each query's own selected blocks plus its
@@ -860,6 +897,49 @@ pub fn qsa_attention_query<'t, 'c>(
     );
     ensure!(base_pos.max + qb <= max_seq, "queries exceed the cache");
     let group = nq / kvh;
+    #[cfg(target_os = "linux")]
+    {
+        let kv_align = if format == KvFormat::Q8 { 8 } else { 16 };
+        if qsa_attention_m8_supported(ctx)
+            && q.binding().1.is_multiple_of(16)
+            && out.binding().1.is_multiple_of(4)
+            && k_cache.values.binding().1.is_multiple_of(kv_align)
+            && v_cache.values.binding().1.is_multiple_of(kv_align)
+            && (format == KvFormat::Bf16 || ctx.shader_int8())
+        {
+            let h_tiles = group.div_ceil(8);
+            let name = match format {
+                KvFormat::Bf16 => "qsa_attn_gqa_m8",
+                KvFormat::Q8 => "qsa_attn_gqa_m8_q8",
+            };
+            let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+            let scales;
+            let mut buffers =
+                vec![q.binding(), k_cache.values.binding(), v_cache.values.binding()];
+            if format == KvFormat::Q8 {
+                scales = [k_cache.scales()?, v_cache.scales()?];
+                buffers.extend(scales.iter().map(|t| t.binding()));
+            }
+            buffers.extend([sel.binding(), n_sel.binding(), out.binding()]);
+            return pass.dispatch_with(
+                &pipeline,
+                &buffers,
+                &[
+                    Param::U32(max_seq as u32),
+                    Param::U32(group as u32),
+                    Param::U32(k_max as u32),
+                    Param::U32(ratio as u32),
+                    base_pos.param(),
+                    Param::F32(scale),
+                    Param::U32(nq as u32),
+                ],
+                Grid::Threadgroups {
+                    groups: (kvh * h_tiles, qb, 1),
+                    threadgroup: (QSA_M8_THREADS, 1, 1),
+                },
+            );
+        }
+    }
     let max_qt = (16 / group).clamp(1, 2);
     let env_qt: Option<usize> =
         std::env::var("LILY_QSA_UNION_QTILE").ok().and_then(|v| v.parse().ok());
