@@ -17,7 +17,7 @@
 //   (4 subgroups in 2x2 = 16x32 per subgroup) for narrower shapes that would
 //   underfill the GPU with 64x128 tiles.
 // Grouped MoE (`SGM8_MOE`): 32 M-rows x 128 N-cols, K step 32, 256 threads
-//   (8 subgroups in 2x4 = 16x32 per subgroup; 15.5 KB shared memory), looping
+//   (8 subgroups in 2x4 = 16x32 per subgroup; <= 13.3 KB shared memory), looping
 //   in 32-row chunks if a tile carries > 32 pairs (e.g. 64-row tile fallback).
 // Dense buffers: 0 X f32, 1 W, 2 Y f32. Params: 3 M, 4 N, 5 K, 6 row_bytes,
 //   7 ldx, 8 ldy, 9 x_batch, 10 w_batch, 11 y_batch.
@@ -41,7 +41,6 @@
 #include "glm53_quant.glsl"
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
-#extension GL_KHR_shader_subgroup_arithmetic : require
 #pragma use_vulkan_memory_model
 
 #if defined(KERNEL_sgemm_bf16_m8) || defined(KERNEL_sgemm_bf16_m8_small) || defined(KERNEL_sgemm_moe_bf16_m8)
@@ -97,9 +96,9 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer SgM
 #define MatB8 coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
 #define MatC8 coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
 
-// 40 halfs = 80 bytes: 16-byte aligned for OpCooperativeMatrixLoadKHR and
-// padded to avoid shared-memory bank conflicts.
-#define SGM8_STRIDE 40u
+// 32 halfs = 64 bytes: 16-byte aligned for OpCooperativeMatrixLoadKHR and
+// keeps dense 64x128 shared memory <= 15.4 KiB (<= 16 KiB -> 2 WGs/core).
+#define SGM8_STRIDE 32u
 #if defined(SGM8_SMALL)
 #define SGM8_TM 32u
 #define SGM8_TN 64u
@@ -203,8 +202,11 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout uint ma
     sgm8_store_w4(dst + 4u, f16vec4(f1), w2_16);
     sgm8_store_w4(dst + 8u, f16vec4(f2), w2_16);
     sgm8_store_w4(dst + 12u, f16vec4(f3), w2_16);
-    max_w_bits = max(max_w_bits, max(max(sgm8_vec4_max_bits(f0), sgm8_vec4_max_bits(f1)),
-                                     max(sgm8_vec4_max_bits(f2), sgm8_vec4_max_bits(f3))));
+    const uvec4 lo = max(v0 & uvec4(0x7fffu), v1 & uvec4(0x7fffu));
+    const uvec4 hi = max((v0 >> 16u) & uvec4(0x7fffu), (v1 >> 16u) & uvec4(0x7fffu));
+    const uvec4 am = max(lo, hi);
+    const uint m16 = max(max(am.x, am.y), max(am.z, am.w));
+    max_w_bits = max(max_w_bits, m16 << 16u);
 #elif defined(SGM8_Q8_0)
     const uint64_t b = row + uint64_t(k0 >> 5u) * 34u;
     const float d = glm53_h2f(uint(U16(b).v[0]));
@@ -227,19 +229,46 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout uint ma
     const uint64_t b = row + uint64_t(t >> 1u) * 36u;
     const uint s = 2u * (t & 1u) + kh;
     const uint sw = U32(b).v[0];
-    const float d = glm53_ue4m3_to_f32((sw >> (8u * s)) & 0xffu);
+    const uint sb = (sw >> (8u * s)) & 0xffu;
+    const uint sm = sb & 0x7fu;
+    const float d = (sb == 0x7fu)
+        ? 0.0
+        : ((sm < 8u)
+            ? float(sm) * uintBitsToFloat((127u - 10u) << 23u)
+            : uintBitsToFloat((sm + (119u << 3u)) << 20u));
     const float16_t dh = float16_t(d);
-    max_w_bits = max(max_w_bits, floatBitsToUint(abs(d) * 12.0) & 0x7fffffffu);
+#ifndef SGM8_MOE
+    max_w_bits = max(max_w_bits, floatBitsToUint(d * 12.0) & 0x7fffffffu);
+#endif
     const uvec2 qv = U32x2(b + 4u + 8u * s).v[0];
+#ifdef SGM8_MOE
+    float a2 = 0.0;
+#endif
     [[unroll]] for (uint q = 0u; q < 2u; q++) {
         const uint word = qv[q];
         const f16vec2 a0 = uint16BitsToFloat16(sgm8_fp4_lut[word & 255u]);
         const f16vec2 a1 = uint16BitsToFloat16(sgm8_fp4_lut[(word >> 8u) & 255u]);
-        const f16vec2 a2 = uint16BitsToFloat16(sgm8_fp4_lut[(word >> 16u) & 255u]);
+        const f16vec2 a2p = uint16BitsToFloat16(sgm8_fp4_lut[(word >> 16u) & 255u]);
         const f16vec2 a3 = uint16BitsToFloat16(sgm8_fp4_lut[word >> 24u]);
-        sgm8_store_w4(dst + 4u * q, dh * f16vec4(a0.x, a1.x, a2.x, a3.x), w2_16);
-        sgm8_store_w4(dst + 8u + 4u * q, dh * f16vec4(a0.y, a1.y, a2.y, a3.y), w2_16);
+        const f16vec4 lx = f16vec4(a0.x, a1.x, a2p.x, a3.x);
+        const f16vec4 ly = f16vec4(a0.y, a1.y, a2p.y, a3.y);
+        const f16vec4 hx = dh * lx;
+        const f16vec4 hy = dh * ly;
+        sgm8_w[dst + 4u * q + 0u] = hx.x;
+        sgm8_w[dst + 4u * q + 1u] = hx.y;
+        sgm8_w[dst + 4u * q + 2u] = hx.z;
+        sgm8_w[dst + 4u * q + 3u] = hx.w;
+        sgm8_w[dst + 8u + 4u * q + 0u] = hy.x;
+        sgm8_w[dst + 8u + 4u * q + 1u] = hy.y;
+        sgm8_w[dst + 8u + 4u * q + 2u] = hy.z;
+        sgm8_w[dst + 8u + 4u * q + 3u] = hy.w;
+#ifdef SGM8_MOE
+        a2 += float(dot(lx, lx) + dot(ly, ly));
+#endif
     }
+#ifdef SGM8_MOE
+    w2_16 = (d * d) * a2;
+#endif
 #elif defined(SGM8_MXFP4)
     const uint64_t b = row + uint64_t(k0 >> 5u) * 17u;
     const uint ex = uint(U8(b).v[0]);
@@ -445,15 +474,9 @@ void main() {
             barrier();
         }
 
-        const uint sg_mw = subgroupMax(max_w_bits);
-        const uint sg_mx = subgroupMax(max_x_bits);
-        const uint sg_w2 = subgroupMax(floatBitsToUint(max_w2) & 0x7fffffffu);
-        const uint sg_x2 = subgroupMax(floatBitsToUint(max_x2) & 0x7fffffffu);
-        if (lane == 0u) {
-            if (sg_mw > 0x477fe000u || sg_mx > 0x477fe000u) atomicOr(sgm8_ovf, 1u);
-            atomicMax(sgm8_max_w, sg_w2);
-            atomicMax(sgm8_max_x, sg_x2);
-        }
+        if (max_w_bits > 0x477fe000u || max_x_bits > 0x477fe000u) atomicOr(sgm8_ovf, 1u);
+        atomicMax(sgm8_max_w, floatBitsToUint(max_w2) & 0x7fffffffu);
+        atomicMax(sgm8_max_x, floatBitsToUint(max_x2) & 0x7fffffffu);
         barrier();
 
         // Cauchy-Schwarz bound across every prefix of every 32-element K-step:
@@ -584,6 +607,7 @@ void main() {
         sgm8_x[x_dst + 7u] = hx1.w;
         barrier();
 
+#ifdef SGM8_SMALL
         if (sg_m < rows) {
             [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
                 MatA8 ma[SGM8_M_BLOCKS];
@@ -603,16 +627,34 @@ void main() {
                 }
             }
         }
+#else
+        [[dont_unroll]] for (uint ks0 = 0u; ks0 < 32u; ks0 += 16u) {
+            [[unroll]] for (uint sub = 0u; sub < 16u; sub += 8u) {
+                const uint ks = ks0 + sub;
+                MatA8 ma[SGM8_M_BLOCKS];
+                MatB8 mb[4];
+                [[unroll]] for (uint i = 0u; i < SGM8_M_BLOCKS; i++) {
+                    coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_STRIDE + ks,
+                                SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                }
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_STRIDE + ks,
+                                SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                }
+                [[unroll]] for (uint i = 0u; i < SGM8_M_BLOCKS; i++) {
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                        acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                    }
+                }
+            }
+        }
+#endif
         barrier();
     }
 
-    const uint sg_mw = subgroupMax(max_w_bits);
-    const uint sg_mx = subgroupMax(max_x_bits);
-    if (lane == 0u) {
-        if (sg_mw > 0x477fe000u || sg_mx > 0x477fe000u) atomicOr(sgm8_ovf, 1u);
-        atomicMax(sgm8_max_w, sg_mw);
-        atomicMax(sgm8_max_x, sg_mx);
-    }
+    if (max_w_bits > 0x477fe000u || max_x_bits > 0x477fe000u) atomicOr(sgm8_ovf, 1u);
+    atomicMax(sgm8_max_w, max_w_bits);
+    atomicMax(sgm8_max_x, max_x_bits);
     barrier();
 
     const uint64_t Y = arg(2);
