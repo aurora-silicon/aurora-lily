@@ -4061,6 +4061,50 @@ fn gemv_g16_edges_match_cpu() {
     }
 }
 
+/// `g16_gemv_q4_0_m1..4` (r4, 4 weight rows/thread) matches the CPU reference
+/// across multiple K lengths (including non-multiple-of-128 tails and odd N)
+/// and stays bit-exact between single-row (`m=1`) and multi-row (`m=2..4`)
+/// verify dispatches.
+#[test]
+fn g16_q4_0_verify_matches_cpu_and_single_row_exact() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x9401_4040);
+    for (k, n) in [(1024usize, 133usize), (2560, 129), (1056, 71)] {
+        let raw = random_blocks(&mut rng, GgmlType::Q4_0, n * k);
+        let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q4_0, k, n).unwrap();
+        let mut wf = vec![0.0f32; n * k];
+        dequant_row(&raw, GgmlType::Q4_0, &mut wf);
+        let x4 = f32s(&mut rng, 4 * k, -1.0, 1.0);
+        let mut y1_rows = Vec::with_capacity(4 * n);
+        for r in 0..4 {
+            let xr = &x4[r * k..(r + 1) * k];
+            let tx = tensor(&ctx, xr);
+            let ty = zeros(&ctx, n);
+            run(&ctx, |p| gemv(&ctx, p, &w, &tx, &ty, 1).unwrap());
+            let got = ty.to_f32().unwrap();
+            let want = cpu_matvec(&wf, xr, n, k);
+            let tol = 3e-4 * (k as f32).sqrt();
+            assert_close(&got, &want, tol, &format!("Q4_0 m=1 k={k} n={n} r={r}"));
+            y1_rows.extend_from_slice(&got);
+        }
+        for m in 2..=4 {
+            let tx = tensor(&ctx, &x4[..m * k]);
+            let ty = zeros(&ctx, m * n);
+            run(&ctx, |p| gemv(&ctx, p, &w, &tx, &ty, m).unwrap());
+            let got = ty.to_f32().unwrap();
+            for i in 0..m * n {
+                assert_eq!(
+                    got[i].to_bits(),
+                    y1_rows[i].to_bits(),
+                    "Q4_0 m={m} k={k} n={n} elem {i}: multi-row ({}) != m=1 ({})",
+                    got[i],
+                    y1_rows[i],
+                );
+            }
+        }
+    }
+}
+
 /// The dense bfloat-input GEMM at a short prompt's rows (`LILY_GLM53_ROWS`,
 /// default 8,24,64): us a call, eight calls a pass (independent: they
 /// overlap as a level's do).

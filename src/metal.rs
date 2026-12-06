@@ -494,10 +494,16 @@ impl MetalContext {
         true
     }
 
-    /// Whether the GPU is an Apple G16 (an M4) whose decode GEMVs take the
-    /// Vulkan G16 kernels (`gemv_g16.comp`): never on Metal, which keeps its
-    /// own kernels.
+    /// Whether the GPU is an Apple G13..G16 (M1..M4) whose decode GEMVs take
+    /// the Vulkan G16 kernels (`gemv_g16.comp`): never on Metal, which keeps
+    /// its own kernels.
     pub fn g16(&self) -> bool {
+        false
+    }
+
+    /// Whether the GPU prefers the smaller 32x64 Vulkan cooperative-matrix
+    /// prefill tile (`sgemm_*_m8_small`): never on Metal.
+    pub fn prefer_small_m8(&self) -> bool {
         false
     }
 

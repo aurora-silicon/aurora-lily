@@ -578,7 +578,7 @@ impl LanguageModel for Qwen36Model {
             next_drafts,
         });
         state.pos += rows;
-        Ok((draws, ctx.begin()?.commit()?))
+        Ok((draws, PendingPass::already_done(ctx)))
     }
 
     fn finish_speculation(

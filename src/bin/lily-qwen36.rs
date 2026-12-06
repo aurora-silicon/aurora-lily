@@ -429,6 +429,7 @@ fn spec(
             Some(Draw { params: &greedy, step: 0 }),
         )?;
         let mut out = vec![sc.next_token.to_u32()?[0]];
+        let _ = lily::metal::profile::take();
         let t0 = Instant::now();
         let (mut drafted, mut accepted, mut steps) = (0usize, 0usize, 0usize);
         let mut proposals =
@@ -460,6 +461,12 @@ fn spec(
                 model.finish_speculation(&ctx, &mut st, &mut sc, kept, true, pass)?;
         }
         let dt = t0.elapsed().as_secs_f64();
+        if ctx.profiling() {
+            eprintln!(
+                "spec d={drafts} at prompt {prompt_len}, per step ({steps} steps):"
+            );
+            profile_report(steps);
+        }
         out.truncate(n);
         let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
         println!(

@@ -99,6 +99,10 @@ pub struct Qwen36Model {
     layers: Vec<LayerW>,
     embed: QWeight,
     output: QWeight,
+    /// Optional Q4_0 copy of a wide Q8_0 output head for MTP drafting only
+    /// ([`Self::build_draft_head`]); trunk verification always reads `output`
+    /// so greedy output stays bit-identical.
+    draft_head: Option<QWeight>,
     output_norm: Tensor,
     /// K/V cache element format.
     pub kv_format: KvFormat,
@@ -253,6 +257,7 @@ impl Qwen36Model {
             layers,
             embed,
             output,
+            draft_head: None,
             output_norm,
             kv_format: KvFormat::Bf16,
             mtp: None,
@@ -340,6 +345,50 @@ impl Qwen36Model {
             mapped,
             path: path.to_path_buf(),
         });
+        if std::env::var_os("LILY_NO_DRAFT_HEAD").is_none_or(|v| v == "0")
+            && self.output.ty == crate::gguf::GgmlType::Q8_0
+            && self.output.rows >= 65536
+        {
+            // Best-effort compact Q4_0 draft head (halves MTP LM-head DRAM
+            // traffic on large vocabularies; falls back to `self.output` if
+            // tight on GPU memory).
+            let _ = self.build_draft_head(ctx);
+        }
+        Ok(())
+    }
+
+    /// Requantizes a Q8_0 output head to Q4_0 for MTP draft proposals only.
+    /// Verification always runs against the exact `self.output`, so emitted
+    /// tokens are unchanged.
+    pub fn build_draft_head(&mut self, ctx: &MetalContext) -> Result<()> {
+        let w = &self.output;
+        if w.ty != crate::gguf::GgmlType::Q8_0 || !w.cols.is_multiple_of(32) {
+            return Ok(());
+        }
+        let src = w.t.contents();
+        let blocks = w.rows * w.cols / 32;
+        ensure!(src.len() >= blocks * 34, "Q8_0 head of {} bytes", src.len());
+        let mut dst = vec![0u8; blocks * 18];
+        let threads =
+            std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+        let per = blocks.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (t, out) in dst.chunks_mut(per * 18).enumerate() {
+                let src = &src[t * per * 34..];
+                scope.spawn(move || {
+                    for (b, o) in out.chunks_mut(18).enumerate() {
+                        crate::glm53::model::q8_0_to_q4_0(&src[b * 34..b * 34 + 34], o);
+                    }
+                });
+            }
+        });
+        self.draft_head = Some(QWeight::from_bytes(
+            ctx,
+            &dst,
+            crate::gguf::GgmlType::Q4_0,
+            w.cols,
+            w.rows,
+        )?);
         Ok(())
     }
 
@@ -348,6 +397,9 @@ impl Qwen36Model {
         let mut b = self.mapped.buffers();
         if let Some(m) = &self.mtp {
             b.extend(m.mapped.buffers());
+        }
+        if let Some(h) = &self.draft_head {
+            b.push(h.t.shared_buffer());
         }
         b
     }
@@ -1524,7 +1576,8 @@ impl Qwen36Model {
         let hn = sc.mtp_hn.view(0, &[drafts * h])?;
         self.rmsnorm(ctx, pass, &x, &w.head_norm, &hn, drafts)?;
         pass.memory_barrier()?;
-        self.proj(ctx, pass, &[(&self.output, &sc.logits)], &hn, None, drafts)?;
+        let head = self.draft_head.as_ref().unwrap_or(&self.output);
+        self.proj(ctx, pass, &[(head, &sc.logits)], &hn, None, drafts)?;
         pass.memory_barrier()?;
         for j in 0..drafts {
             let logits = sc.logits.view(j * cfg.vocab, &[cfg.vocab])?;

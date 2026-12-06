@@ -740,9 +740,13 @@ struct Dev {
     /// per-element operations are enabled (the operations on a matrix in
     /// registers that the `_cm2` kernels use).
     cooperative_matrix_register_ops: bool,
-    /// Whether the GPU is an Apple G16 (the M4's, "Apple M4 (G16G B0)"):
-    /// its decode GEMVs take the G16 kernels (`gemv_g16.comp`).
+    /// Whether the GPU is an Apple G13..G16 (M1..M4: no matrix units, 32-wide
+    /// subgroups): its decode GEMVs take the G16 kernels (`gemv_g16.comp`).
     g16: bool,
+    /// Whether the GPU is an Apple G13 (M1): its smaller register file prefers
+    /// `sgemm_*_m8_small` (32x64, 128 threads, 8 MatC8 accumulators/subgroup)
+    /// over the 64x128 16-accumulator tile (+33% prefill on M1 Air, 2026-12-06).
+    prefer_small_m8: bool,
     /// Whether every pipeline requests 32-lane subgroups. The kernels are
     /// written for 32 lanes, the only width Apple's GPUs have; a device
     /// that defaults to another width (RADV runs RDNA compute in wave64) but
@@ -1210,11 +1214,14 @@ impl Dev {
             let priority = prioritize.then(|| {
                 ash::ext::pageable_device_local_memory::Device::new(&instance, &device)
             });
-            let g16 = instance
-                .get_physical_device_properties(physical)
-                .device_name_as_c_str()
-                .is_ok_and(|name| name.to_bytes().windows(4).any(|w| w == b"(G16"))
+            let dev_props = instance.get_physical_device_properties(physical);
+            let dev_name_bytes =
+                dev_props.device_name_as_c_str().map(|n| n.to_bytes()).unwrap_or(&[]);
+            let g16 = dev_name_bytes
+                .windows(4)
+                .any(|w| matches!(w, b"(G13" | b"(G14" | b"(G15" | b"(G16"))
                 && std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0");
+            let prefer_small_m8 = dev_name_bytes.windows(4).any(|w| w == b"(G13");
             let calibrated = calibrate.then(|| {
                 ash::khr::calibrated_timestamps::Device::new(&instance, &device)
             });
@@ -1315,6 +1322,7 @@ impl Dev {
                 shader_int8,
                 cooperative_matrix_register_ops,
                 g16,
+                prefer_small_m8,
                 subgroup32,
                 calibrated,
                 max_workgroup_invocations,
@@ -3581,10 +3589,16 @@ impl MetalContext {
         self.dev.cooperative_matrix_register_ops
     }
 
-    /// Whether the GPU is an Apple G16 (an M4): the decode GEMVs of some
+    /// Whether the GPU is an Apple G13..G16 (M1..M4): the decode GEMVs of some
     /// types take kernels tuned for it (`LILY_G16_KERNELS=0` turns them off).
     pub fn g16(&self) -> bool {
         self.dev.g16
+    }
+
+    /// Whether the GPU prefers the smaller 32x64 cooperative-matrix prefill tile
+    /// (`sgemm_*_m8_small`, 128 threads): true on Apple G13 (M1).
+    pub fn prefer_small_m8(&self) -> bool {
+        self.dev.prefer_small_m8
     }
 
     /// Whether kernel `name` was built into the crate (one that needs a

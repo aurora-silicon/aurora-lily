@@ -238,8 +238,8 @@ fn g16_gemv_name(
                 "g16_gemv_q4_k_m3",
                 "g16_gemv_q4_k_m4",
             ],
-            32,
-            256,
+            64,
+            128,
         ),
         GgmlType::Q5K if cols.is_multiple_of(256) => (
             [
@@ -249,7 +249,7 @@ fn g16_gemv_name(
                 "g16_gemv_q5_k_m4",
             ],
             32,
-            256,
+            128,
         ),
         GgmlType::Q6K if cols.is_multiple_of(256) => (
             [
@@ -259,7 +259,17 @@ fn g16_gemv_name(
                 "g16_gemv_q6_k_m4",
             ],
             32,
-            256,
+            128,
+        ),
+        GgmlType::Q4_0 if cols >= 1024 && cols.is_multiple_of(32) => (
+            [
+                "g16_gemv_q4_0_m1",
+                "g16_gemv_q4_0_m2",
+                "g16_gemv_q4_0_m3",
+                "g16_gemv_q4_0_m4",
+            ],
+            64,
+            128,
         ),
         GgmlType::Q8_0 if cols >= 1024 && cols.is_multiple_of(32) => (
             [
@@ -269,7 +279,7 @@ fn g16_gemv_name(
                 "g16_gemv_q8_0_m4",
             ],
             32,
-            256,
+            128,
         ),
         _ => return None,
     };
@@ -969,7 +979,8 @@ pub fn gemm_with(
 ) -> Result<()> {
     check_f32(&[x])?;
     if !ctx.matrix_units() {
-        let small = n.div_ceil(128) * m.div_ceil(64) * l.batches < 32;
+        let small =
+            ctx.prefer_small_m8() || n.div_ceil(128) * m.div_ceil(64) * l.batches < 32;
         if ctx.matrix8_f16()
             && let Some(m8) = sgemm_m8_name(w.ty, small)
         {

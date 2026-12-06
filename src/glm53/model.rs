@@ -544,7 +544,7 @@ fn weight_inventory(mapped: &[Buffer], generated: Option<&Tensor>) -> Vec<Buffer
 /// One Q8_0 block (f16 scale, 32 int8) as a Q4_0 block (f16 scale, 16
 /// bytes of nibbles: value j low, j + 16 high), as llama.cpp's
 /// `quantize_row_q4_0_ref` quantizes the block's values.
-fn q8_0_to_q4_0(b: &[u8], out: &mut [u8]) {
+pub(crate) fn q8_0_to_q4_0(b: &[u8], out: &mut [u8]) {
     let d8 = half::f16::from_le_bytes([b[0], b[1]]).to_f32();
     let x: [f32; 32] = std::array::from_fn(|i| d8 * f32::from(b[2 + i] as i8));
     let max =
