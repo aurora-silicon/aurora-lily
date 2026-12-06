@@ -1668,6 +1668,22 @@ fn sgemm_m8_name(ty: GgmlType, small: bool) -> Option<&'static str> {
     })
 }
 
+fn sgemm_m8_f16_name(ty: GgmlType, small: bool) -> Option<&'static str> {
+    Some(match (ty, small) {
+        (GgmlType::Q4K, false) => "qg_sgemm_q4_k_f16_m8",
+        (GgmlType::Q5K, false) => "qg_sgemm_q5_k_f16_m8",
+        (GgmlType::Q6K, false) => "qg_sgemm_q6_k_f16_m8",
+        (GgmlType::Q8_0, false) => "qg_sgemm_q8_0_f16_m8",
+        (GgmlType::Iq4Nl, false) => "qg_sgemm_iq4_nl_f16_m8",
+        (GgmlType::Q4K, true) => "qg_sgemm_small_q4_k_f16_m8",
+        (GgmlType::Q5K, true) => "qg_sgemm_small_q5_k_f16_m8",
+        (GgmlType::Q6K, true) => "qg_sgemm_small_q6_k_f16_m8",
+        (GgmlType::Q8_0, true) => "qg_sgemm_small_q8_0_f16_m8",
+        (GgmlType::Iq4Nl, true) => "qg_sgemm_small_iq4_nl_f16_m8",
+        _ => return None,
+    })
+}
+
 fn sgemm_name(ty: GgmlType, small: bool) -> Option<&'static str> {
     Some(match (ty, small) {
         (GgmlType::Q4K, false) => "qg_sgemm_q4_k",
@@ -1730,19 +1746,61 @@ pub fn sgemm_part(
         y.numel()
     );
     let small = n.div_ceil(128) * m.div_ceil(64) < 16 && k >= 256;
-    let can_m8 = !ctx.matrix_units()
+    let can_m8_base = !ctx.matrix_units()
         && ctx.max_workgroup_invocations() >= 256
-        && x.binding().1.is_multiple_of(4)
-        && match w.ty {
-            GgmlType::Bf16 => ctx.matrix8_bf16() && ctx.matrix8_f16(),
-            _ => ctx.matrix8_f16(),
-        };
-    let name = if can_m8 {
+        && x.binding().1.is_multiple_of(4);
+    let name = if can_m8_base && ctx.matrix8_bf16() && ctx.matrix8_f16() {
         sgemm_m8_name(w.ty, small).or_else(|| sgemm_name(w.ty, small))
+    } else if can_m8_base && ctx.matrix8_f16() {
+        sgemm_m8_f16_name(w.ty, small).or_else(|| sgemm_name(w.ty, small))
     } else {
         sgemm_name(w.ty, small)
     }
         .ok_or_else(|| anyhow::anyhow!("no qg_sgemm kernel for {:?}", w.ty))?;
+    sgemm_part_dispatch(ctx, pass, name, small, x, w, y, m, ldx, ldy, y_col_off, out_bf16)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn sgemm_part_m8_f16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    w: &QWeight,
+    y: &Tensor,
+    m: usize,
+    ldx: usize,
+    ldy: usize,
+    y_col_off: usize,
+) -> Result<()> {
+    let out_bf16 = match y.dtype() {
+        DType::BF16 => 1usize,
+        DType::F32 => 0usize,
+        other => anyhow::bail!("qg_sgemm output is {other:?}"),
+    };
+    let (n, k) = (w.rows, w.cols);
+    let small = n.div_ceil(128) * m.div_ceil(64) < 16 && k >= 256;
+    let name = sgemm_m8_f16_name(w.ty, small)
+        .ok_or_else(|| anyhow::anyhow!("no qg_sgemm_f16_m8 kernel for {:?}", w.ty))?;
+    sgemm_part_dispatch(ctx, pass, name, small, x, w, y, m, ldx, ldy, y_col_off, out_bf16)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sgemm_part_dispatch(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    name: &'static str,
+    small: bool,
+    x: &Tensor,
+    w: &QWeight,
+    y: &Tensor,
+    m: usize,
+    ldx: usize,
+    ldy: usize,
+    y_col_off: usize,
+    out_bf16: usize,
+) -> Result<()> {
+    let (n, k) = (w.rows, w.cols);
     let (groups_x, groups_y) = if small {
         (n.div_ceil(32), m.div_ceil(16))
     } else {

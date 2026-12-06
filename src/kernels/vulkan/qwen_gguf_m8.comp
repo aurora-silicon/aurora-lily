@@ -2,32 +2,36 @@
 // Cooperative-matrix 8x8x8 fused-dequant dense prefill GEMMs for Qwen4 GGUF
 // projections on GPUs without 16x16 matrix units.
 //
-// Quantized types (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL) use 8x8x8 FP16 -> F32
-// cooperative matrices (VK_KHR_cooperative_matrix + shaderFloat16) and write
-// BF16 outputs via integer bit-packing (zero BFloat16TypeKHR or Int8 SPIR-V
-// capabilities), unlocking M1-M3 as well as M4. BF16 projections stay on native
-// 8x8x8 BF16 -> F32 cooperative matrices (preserving full BF16 dynamic range).
+// Two cooperative-matrix element precisions are built from this file:
+// - Native BF16 (`qg_sgemm_*_m8` / `qg_sgemm_small_*_m8`): 8x8x8 BF16 -> F32
+//   cooperative matrices for GPUs exposing `matrix8_bf16()`, preserving full
+//   BF16 dynamic range natively (`<= 15,916 B` wide, `<= 10,028 B` small) with
+//   quantized scale/K-step FP32 replay matching `qwen_gguf_g16.comp`.
+// - FP16 (`qg_sgemm_*_f16_m8` / `qg_sgemm_small_*_f16_m8`, `QGM8_FP16`):
+//   8x8x8 FP16 -> F32 cooperative matrices for quantized types on GPUs exposing
+//   `matrix8_f16()` without `matrix8_bf16()` (zero BFloat16TypeKHR, Int8, or
+//   GroupNonUniformArithmetic SPIR-V capabilities; `<= 16,180 B` wide,
+//   `<= 10,100 B` small).
 //
 // Computes Y[m][y_col_off + n] = W[n] . X[m] for m < M, n < N (K % 32 == 0,
 // ldx % 8 == 0), reading BF16 X and writing BF16 or F32 Y.
 //
 // Wide kernels (256 threads, 8 subgroups in a 2x4 grid) compute a 64x128 tile
 // (32x32 = 4x4 8x8 accumulators per subgroup) walking K in steps of 32 with a
-// 2x-unrolled inner K-slice loop (<= 16,180 B shared memory <= 16 KiB).
-// Small kernels (`_small_*_m8`, 256 threads, 8 subgroups as 2 K-splits x 4 N)
+// 2x-unrolled inner K-slice loop (<= 16 KiB shared memory -> 2 WGs/core).
+// Small kernels (`_small_*`, 256 threads, 8 subgroups as 2 K-splits x 4 N)
 // compute a 16x32 tile walking K in steps of 64 (handling K % 64 == 32 tails
-// by zero-padding the upper 32-element half, <= 10,100 B shared memory).
+// by zero-padding the upper 32-element half, < 16 KiB shared memory).
 //
-// Range preservation: all decoders check safe FP16 bounds and track per-tile
-// max |W| and |X| plus per-row max |X| so any tile that could overflow FP16
-// (> 65504), exceed qwen_gguf_g16.comp's K-step bound, or has a uniformly
-// sub-normal activation row (< 2^-14) replays in exact FP32 after the K-loop.
-// In addition, `qgm8_store_x8` checks whether `vec4(f16vec4(x)) != x` for any
-// activation in each row (catching both subnormal precision loss below 2^-17
-// and hardware FTZ across [0, 2^-14)); after a workgroup-scoped Buffer|Shared
-// AcquireRelease controlBarrier over coherent Y accesses, flagged rows compute
-// `sum(|x - vec4(f16vec4(x))|)` and replay individual outputs in exact FP32
-// whenever `|v| <= 256 * tile_max_w * row_err`.
+// Range preservation (`QGM8_FP16`): decoders check integer-bit scale bounds,
+// tile `max(|W|) * max(|X|) * 32 > 65504`, and per-row `row_max_x < 2^-14`
+// (replaying out-of-range or uniformly sub-normal tiles in exact FP32). Each
+// tile also flags any row containing nonzero BF16 activations `< 2^-14` via a
+// branchless integer-bit scan (`min_nz_m1 < 0x387fffffu`, immune to float
+// round-trip folding and safe under FTZ); flagged rows synchronize coherent
+// `QgM8Y16`/`QgM8Y32` writes with a workgroup-uniform Buffer|Shared
+// AcquireRelease controlBarrier, compute `sum(|x|)` over `0 < |x| < 2^-14`,
+// and replay affected outputs in exact FP32 when `|v| <= 256 * tile_max_w * row_err`.
 //
 // Buffers: 0 X (bf16 [M, ldx]), 1 W (GGUF [N, K]), 2 Y (bf16/f32 [M, ldy]).
 // Params: 3 M, 4 N, 5 K, 6 row_bytes, 7 ldx, 8 ldy, 9 y_col_off, 10 out_bf.
@@ -36,7 +40,11 @@
 #if defined(KERNEL_qg_sgemm_q5_k_m8) || defined(KERNEL_qg_sgemm_q6_k_m8) || \
     defined(KERNEL_qg_sgemm_iq4_nl_m8) || \
     defined(KERNEL_qg_sgemm_small_q5_k_m8) || defined(KERNEL_qg_sgemm_small_q6_k_m8) || \
-    defined(KERNEL_qg_sgemm_small_iq4_nl_m8)
+    defined(KERNEL_qg_sgemm_small_iq4_nl_m8) || \
+    defined(KERNEL_qg_sgemm_q5_k_f16_m8) || defined(KERNEL_qg_sgemm_q6_k_f16_m8) || \
+    defined(KERNEL_qg_sgemm_iq4_nl_f16_m8) || \
+    defined(KERNEL_qg_sgemm_small_q5_k_f16_m8) || defined(KERNEL_qg_sgemm_small_q6_k_f16_m8) || \
+    defined(KERNEL_qg_sgemm_small_iq4_nl_f16_m8)
 #define GLM53_EXT_TYPES
 #endif
 #include "common.glsl"
@@ -45,43 +53,70 @@
 #extension GL_KHR_memory_scope_semantics : require
 #pragma use_vulkan_memory_model
 
+#if defined(KERNEL_qg_sgemm_q8_0_f16_m8) || defined(KERNEL_qg_sgemm_q4_k_f16_m8) || \
+    defined(KERNEL_qg_sgemm_q5_k_f16_m8) || defined(KERNEL_qg_sgemm_q6_k_f16_m8) || \
+    defined(KERNEL_qg_sgemm_iq4_nl_f16_m8) || \
+    defined(KERNEL_qg_sgemm_small_q8_0_f16_m8) || defined(KERNEL_qg_sgemm_small_q4_k_f16_m8) || \
+    defined(KERNEL_qg_sgemm_small_q5_k_f16_m8) || defined(KERNEL_qg_sgemm_small_q6_k_f16_m8) || \
+    defined(KERNEL_qg_sgemm_small_iq4_nl_f16_m8)
+#define QGM8_FP16 1
+#endif
+
 #if defined(KERNEL_qg_sgemm_small_q8_0_m8) || defined(KERNEL_qg_sgemm_small_bf16_m8) || \
     defined(KERNEL_qg_sgemm_small_q4_k_m8) || defined(KERNEL_qg_sgemm_small_q5_k_m8) || \
-    defined(KERNEL_qg_sgemm_small_q6_k_m8) || defined(KERNEL_qg_sgemm_small_iq4_nl_m8)
+    defined(KERNEL_qg_sgemm_small_q6_k_m8) || defined(KERNEL_qg_sgemm_small_iq4_nl_m8) || \
+    defined(KERNEL_qg_sgemm_small_q8_0_f16_m8) || defined(KERNEL_qg_sgemm_small_q4_k_f16_m8) || \
+    defined(KERNEL_qg_sgemm_small_q5_k_f16_m8) || defined(KERNEL_qg_sgemm_small_q6_k_f16_m8) || \
+    defined(KERNEL_qg_sgemm_small_iq4_nl_f16_m8)
 #define QGM8_SMALL 1
 #endif
 
-#if defined(KERNEL_qg_sgemm_q8_0_m8) || defined(KERNEL_qg_sgemm_small_q8_0_m8)
+#if defined(KERNEL_qg_sgemm_q8_0_m8) || defined(KERNEL_qg_sgemm_small_q8_0_m8) || \
+    defined(KERNEL_qg_sgemm_q8_0_f16_m8) || defined(KERNEL_qg_sgemm_small_q8_0_f16_m8)
 #define QGM8_GLM53_TYPE GLM53_Q8_0
 #define QGM8_TY_Q8_0 1
 #elif defined(KERNEL_qg_sgemm_bf16_m8) || defined(KERNEL_qg_sgemm_small_bf16_m8)
 #define QGM8_GLM53_TYPE GLM53_BF16
 #define QGM8_TY_BF16 1
-#elif defined(KERNEL_qg_sgemm_q4_k_m8) || defined(KERNEL_qg_sgemm_small_q4_k_m8)
+#elif defined(KERNEL_qg_sgemm_q4_k_m8) || defined(KERNEL_qg_sgemm_small_q4_k_m8) || \
+      defined(KERNEL_qg_sgemm_q4_k_f16_m8) || defined(KERNEL_qg_sgemm_small_q4_k_f16_m8)
 #define QGM8_GLM53_TYPE GLM53_Q4_K
 #define QGM8_TY_Q4_K 1
-#elif defined(KERNEL_qg_sgemm_q5_k_m8) || defined(KERNEL_qg_sgemm_small_q5_k_m8)
+#elif defined(KERNEL_qg_sgemm_q5_k_m8) || defined(KERNEL_qg_sgemm_small_q5_k_m8) || \
+      defined(KERNEL_qg_sgemm_q5_k_f16_m8) || defined(KERNEL_qg_sgemm_small_q5_k_f16_m8)
 #define QGM8_GLM53_TYPE GLM53_Q5_K
 #define QGM8_TY_Q5_K 1
-#elif defined(KERNEL_qg_sgemm_q6_k_m8) || defined(KERNEL_qg_sgemm_small_q6_k_m8)
+#elif defined(KERNEL_qg_sgemm_q6_k_m8) || defined(KERNEL_qg_sgemm_small_q6_k_m8) || \
+      defined(KERNEL_qg_sgemm_q6_k_f16_m8) || defined(KERNEL_qg_sgemm_small_q6_k_f16_m8)
 #define QGM8_GLM53_TYPE GLM53_Q6_K
 #define QGM8_TY_Q6_K 1
-#elif defined(KERNEL_qg_sgemm_iq4_nl_m8) || defined(KERNEL_qg_sgemm_small_iq4_nl_m8)
+#elif defined(KERNEL_qg_sgemm_iq4_nl_m8) || defined(KERNEL_qg_sgemm_small_iq4_nl_m8) || \
+      defined(KERNEL_qg_sgemm_iq4_nl_f16_m8) || defined(KERNEL_qg_sgemm_small_iq4_nl_f16_m8)
 #define QGM8_GLM53_TYPE GLM53_IQ4_NL
 #define QGM8_TY_IQ4_NL 1
 #endif
 
 #ifdef QGM8_GLM53_TYPE
 
+#ifndef QGM8_TY_BF16
+#define QGM8_TRACK_OVF 1
+#endif
+
+#ifndef QGM8_FP16
+#extension GL_EXT_bfloat16 : require
+#endif
+
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer QgM8U16x2 { u16vec2 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer QgM8U16x4 { u16vec4 v[]; };
+#ifdef QGM8_FP16
 layout(buffer_reference, scalar, buffer_reference_align = 2) coherent buffer QgM8Y16 { uint16_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer QgM8Y32 { float v[]; };
+#endif
 
-#ifdef QGM8_TY_BF16
-#define QGM8_ELEM bfloat16_t
-#else
+#ifdef QGM8_FP16
 #define QGM8_ELEM float16_t
+#else
+#define QGM8_ELEM bfloat16_t
 #endif
 
 #define MatA8 coopmat<QGM8_ELEM, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
@@ -91,31 +126,33 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) coherent buffer QgM
 #ifdef QGM8_SMALL
 // 16x32 output tile walking K in steps of 64 (2-way K-split across 8 subgroups).
 // 72 elements = 144 bytes: 16-byte aligned and padded against bank conflicts.
-// Total shared memory <= 10,100 B (< 16 KiB).
+// Total shared memory <= 10,028 B (BF16) / <= 10,100 B (FP16) (< 16 KiB).
 #define QGM8_S_STRIDE 72u
 shared QGM8_ELEM qgm8_x[16u * QGM8_S_STRIDE];
 shared QGM8_ELEM qgm8_w[32u * QGM8_S_STRIDE];
 shared float qgm8_part[4u * 2u * 64u];
 shared float qgm8_out[4u * 64u];
-#ifndef QGM8_TY_BF16
+#ifdef QGM8_FP16
 shared uint qgm8_row_meta[16u];
 #endif
 #else
 // 40 elements = 80 bytes: 16-byte aligned for OpCooperativeMatrixLoadKHR and
 // padded to avoid shared-memory bank conflicts.
-// Total shared memory <= 16,180 B (<= 16 KiB -> 2 WGs/core).
+// Total shared memory <= 15,916 B (BF16) / <= 16,180 B (FP16) (<= 16 KiB -> 2 WGs/core).
 #define QGM8_S_STRIDE 40u
 shared QGM8_ELEM qgm8_x[64u * QGM8_S_STRIDE];
 shared QGM8_ELEM qgm8_w[128u * QGM8_S_STRIDE];
 shared float qgm8_out[2u * 64u];
-#ifndef QGM8_TY_BF16
+#ifdef QGM8_FP16
 shared uint qgm8_row_meta[64u];
 #endif
 #endif
-#ifndef QGM8_TY_BF16
+#ifdef QGM8_TRACK_OVF
 shared uint qgm8_ovf;
 shared uint qgm8_max_w;
 shared uint qgm8_max_x;
+#endif
+#ifdef QGM8_FP16
 shared uint qgm8_sub_mask[2u];
 #endif
 
@@ -134,18 +171,9 @@ void qgm8_init_iq4_lut() {
 }
 #endif
 
-#ifdef QGM8_TY_BF16
-bfloat16_t qgm8_lo(uint w) { return uintBitsToBFloat16EXT(uint16_t(w)); }
-bfloat16_t qgm8_hi(uint w) { return uintBitsToBFloat16EXT(uint16_t(w >> 16u)); }
-void qgm8_store_x8(uvec4 xv, uint dst) {
-    qgm8_x[dst + 0u] = qgm8_lo(xv.x); qgm8_x[dst + 1u] = qgm8_hi(xv.x);
-    qgm8_x[dst + 2u] = qgm8_lo(xv.y); qgm8_x[dst + 3u] = qgm8_hi(xv.y);
-    qgm8_x[dst + 4u] = qgm8_lo(xv.z); qgm8_x[dst + 5u] = qgm8_hi(xv.z);
-    qgm8_x[dst + 6u] = qgm8_lo(xv.w); qgm8_x[dst + 7u] = qgm8_hi(xv.w);
-}
-#else
+#ifdef QGM8_TRACK_OVF
 // Integer-bit range checks matching qwen_gguf_g16.comp (no reliance on
-// SignedZeroInfNanPreserve or OpFConvert rounding mode).
+// SignedZeroInfNanPreserve, DenormPreserve, or OpFConvert rounding mode).
 bool qgm8_f32_oob_range(float v, uint max_bits, uint min_bits) {
     const uint ab = floatBitsToUint(v) & 0x7fffffffu;
     return ab > max_bits || (ab != 0u && ab < min_bits);
@@ -160,26 +188,6 @@ vec4 qgm8_bf16_vec4(uvec2 p) {
         uintBitsToFloat(p.y << 16u),
         uintBitsToFloat(p.y & 0xffff0000u)
     );
-}
-uint qgm8_bf16_uvec4_max_abs(uvec4 v) {
-    const uvec4 lo = (v << 16u) & uvec4(0x7fffffffu);
-    const uvec4 hi = v & uvec4(0x7fff0000u);
-    const uvec4 m = max(lo, hi);
-    const uvec2 m2 = max(m.xy, m.zw);
-    return max(m2.x, m2.y);
-}
-float qgm8_row_sub_err_strided(uint64_t xr, uint k_start, uint k_stride, uint K) {
-    float sub = 0.0;
-    for (uint k = k_start; k < K; k += k_stride) {
-        const uvec4 v = U32x4(xr + 2u * uint64_t(k)).v[0];
-        const vec4 x0 = qgm8_bf16_vec4(v.xy);
-        const vec4 x1 = qgm8_bf16_vec4(v.zw);
-        const vec4 e0 = abs(x0 - vec4(f16vec4(x0)));
-        const vec4 e1 = abs(x1 - vec4(f16vec4(x1)));
-        const vec4 s = e0 + e1;
-        sub += (s.x + s.y) + (s.z + s.w);
-    }
-    return sub;
 }
 float qgm8_exact_dot_f32(uint64_t xr, uint64_t wr, uint K) {
     float sum = 0.0;
@@ -202,12 +210,64 @@ float qgm8_exact_dot_f32(uint64_t xr, uint64_t wr, uint K) {
     }
     return sum;
 }
-void qgm8_store_x8(uvec4 xv, uint dst, inout bool inexact) {
-    const vec4 x0 = qgm8_bf16_vec4(xv.xy);
-    const vec4 x1 = qgm8_bf16_vec4(xv.zw);
-    const f16vec4 h0 = f16vec4(x0);
-    const f16vec4 h1 = f16vec4(x1);
-    inexact = inexact || any(notEqual(vec4(h0), x0)) || any(notEqual(vec4(h1), x1));
+#endif
+
+#ifndef QGM8_FP16
+bfloat16_t qgm8_lo(uint w) { return uintBitsToBFloat16EXT(uint16_t(w)); }
+bfloat16_t qgm8_hi(uint w) { return uintBitsToBFloat16EXT(uint16_t(w >> 16u)); }
+// Branchless round-to-nearest-even f32 -> bf16 for finite values.
+bfloat16_t qgm8_fast_bf16(float x) {
+    const uint u = floatBitsToUint(x);
+    return uintBitsToBFloat16EXT(uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u));
+}
+#ifdef QGM8_TRACK_OVF
+uint qgm8_bf16_uvec4_max_abs(uvec4 v) {
+    const uvec4 m = max((v << 16u) & uvec4(0x7fffffffu), v & uvec4(0x7fff0000u));
+    const uvec2 m2 = max(m.xy, m.zw);
+    return max(m2.x, m2.y);
+}
+#endif
+void qgm8_store_x8(uvec4 xv, uint dst) {
+    qgm8_x[dst + 0u] = qgm8_lo(xv.x); qgm8_x[dst + 1u] = qgm8_hi(xv.x);
+    qgm8_x[dst + 2u] = qgm8_lo(xv.y); qgm8_x[dst + 3u] = qgm8_hi(xv.y);
+    qgm8_x[dst + 4u] = qgm8_lo(xv.z); qgm8_x[dst + 5u] = qgm8_hi(xv.z);
+    qgm8_x[dst + 6u] = qgm8_lo(xv.w); qgm8_x[dst + 7u] = qgm8_hi(xv.w);
+}
+#else
+uint qgm8_bf16_uvec4_scan(uvec4 v, inout uint min_nz_m1) {
+    const uvec4 lo = (v << 16u) & uvec4(0x7fffffffu);
+    const uvec4 hi = v & uvec4(0x7fff0000u);
+    // Unsigned (ab - 1) maps 0 -> 0xffffffff and nonzero ab < 2^-14 (0x38800000)
+    // to < 0x387fffff, tracking the smallest nonzero |x| without branches or
+    // float round-trip comparisons.
+    const uvec4 mn4 = min(lo - uvec4(1u), hi - uvec4(1u));
+    const uvec2 mn2 = min(mn4.xy, mn4.zw);
+    min_nz_m1 = min(min_nz_m1, min(mn2.x, mn2.y));
+    const uvec4 m = max(lo, hi);
+    const uvec2 m2 = max(m.xy, m.zw);
+    return max(m2.x, m2.y);
+}
+float qgm8_row_sub_err_strided(uint64_t xr, uint k_start, uint k_stride, uint K) {
+    float sub = 0.0;
+    for (uint k = k_start; k < K; k += k_stride) {
+        const uvec4 v = U32x4(xr + 2u * uint64_t(k)).v[0];
+        const uvec4 lo = (v << 16u) & uvec4(0x7fffffffu);
+        const uvec4 hi = v & uvec4(0x7fff0000u);
+        // FTZ-safe error upper bound: sum |x| for all nonzero |x| < 2^-14.
+        const bvec4 slo = lessThan(lo - uvec4(1u), uvec4(0x387fffffu));
+        const bvec4 shi = lessThan(hi - uvec4(1u), uvec4(0x387fffffu));
+        if (any(slo) || any(shi)) {
+            const vec4 fl = mix(vec4(0.0), uintBitsToFloat(lo), slo);
+            const vec4 fh = mix(vec4(0.0), uintBitsToFloat(hi), shi);
+            const vec4 s = fl + fh;
+            sub += (s.x + s.y) + (s.z + s.w);
+        }
+    }
+    return sub;
+}
+void qgm8_store_x8(uvec4 xv, uint dst) {
+    const f16vec4 h0 = f16vec4(qgm8_bf16_vec4(xv.xy));
+    const f16vec4 h1 = f16vec4(qgm8_bf16_vec4(xv.zw));
     qgm8_x[dst + 0u] = h0.x; qgm8_x[dst + 1u] = h0.y;
     qgm8_x[dst + 2u] = h0.z; qgm8_x[dst + 3u] = h0.w;
     qgm8_x[dst + 4u] = h1.x; qgm8_x[dst + 5u] = h1.y;
@@ -216,14 +276,13 @@ void qgm8_store_x8(uvec4 xv, uint dst, inout bool inexact) {
 #endif
 
 // Decode 16 consecutive weights (half kh of the 32-element block at k0) of
-// weight row `row` directly into `qgm8_w[dst .. dst + 15]` as FP16. Updates
-// `max_w_abs` (upper bound on |w|) and returns true if any scale leaves the
-// safe FP16 range.
+// weight row `row` into `qgm8_w[dst .. dst + 15]`. In `QGM8_FP16` builds,
+// updates `max_w_abs` and returns true if any scale leaves the safe FP16 range.
+#ifdef QGM8_FP16
 bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout float max_w_abs) {
 #if defined(QGM8_TY_Q8_0)
     const uint64_t b = row + uint64_t(k0 >> 5u) * 34u;
-    const uint16_t d_bits = U16(b).v[0];
-    const float16_t d16 = uint16BitsToFloat16(d_bits);
+    const float16_t d16 = uint16BitsToFloat16(U16(b).v[0]);
     const float d = float(d16);
     max_w_abs = max(max_w_abs, abs(d) * 128.0);
     const f16vec2 d2 = f16vec2(d16);
@@ -235,29 +294,12 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout float m
         const f16vec2 w13 = (uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
         const f16vec2 w46 = (uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
         const f16vec2 w57 = (uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
-        qgm8_w[dst + 8u * g + 0u] = w02.x;
-        qgm8_w[dst + 8u * g + 1u] = w13.x;
-        qgm8_w[dst + 8u * g + 2u] = w02.y;
-        qgm8_w[dst + 8u * g + 3u] = w13.y;
-        qgm8_w[dst + 8u * g + 4u] = w46.x;
-        qgm8_w[dst + 8u * g + 5u] = w57.x;
-        qgm8_w[dst + 8u * g + 6u] = w46.y;
-        qgm8_w[dst + 8u * g + 7u] = w57.y;
+        qgm8_w[dst + 8u * g + 0u] = w02.x; qgm8_w[dst + 8u * g + 1u] = w13.x;
+        qgm8_w[dst + 8u * g + 2u] = w02.y; qgm8_w[dst + 8u * g + 3u] = w13.y;
+        qgm8_w[dst + 8u * g + 4u] = w46.x; qgm8_w[dst + 8u * g + 5u] = w57.x;
+        qgm8_w[dst + 8u * g + 6u] = w46.y; qgm8_w[dst + 8u * g + 7u] = w57.y;
     }
     return qgm8_f32_oob_range(d, 0x43ff8000u, 0x33800000u);
-#elif defined(QGM8_TY_BF16)
-    const uint64_t p = row + 2u * uint64_t(k0 + 16u * kh);
-    const uvec4 v0 = U32x4(p).v[0];
-    const uvec4 v1 = U32x4(p + 16u).v[0];
-    qgm8_w[dst + 0u]  = qgm8_lo(v0.x); qgm8_w[dst + 1u]  = qgm8_hi(v0.x);
-    qgm8_w[dst + 2u]  = qgm8_lo(v0.y); qgm8_w[dst + 3u]  = qgm8_hi(v0.y);
-    qgm8_w[dst + 4u]  = qgm8_lo(v0.z); qgm8_w[dst + 5u]  = qgm8_hi(v0.z);
-    qgm8_w[dst + 6u]  = qgm8_lo(v0.w); qgm8_w[dst + 7u]  = qgm8_hi(v0.w);
-    qgm8_w[dst + 8u]  = qgm8_lo(v1.x); qgm8_w[dst + 9u]  = qgm8_hi(v1.x);
-    qgm8_w[dst + 10u] = qgm8_lo(v1.y); qgm8_w[dst + 11u] = qgm8_hi(v1.y);
-    qgm8_w[dst + 12u] = qgm8_lo(v1.z); qgm8_w[dst + 13u] = qgm8_hi(v1.z);
-    qgm8_w[dst + 14u] = qgm8_lo(v1.w); qgm8_w[dst + 15u] = qgm8_hi(v1.w);
-    return false;
 #elif defined(QGM8_TY_Q4_K)
     const uint64_t b = row + uint64_t(k0 >> 8u) * 144u;
     const uint j = (k0 >> 5u) & 7u;
@@ -270,10 +312,8 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout float m
         const uint w = q[c];
         const f16vec2 q02 = fma(fx, uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0), -fy);
         const f16vec2 q13 = fma(fx, uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x000f000fu))) - f16vec2(1024.0), -fy);
-        qgm8_w[dst + 4u * c + 0u] = q02.x;
-        qgm8_w[dst + 4u * c + 1u] = q13.x;
-        qgm8_w[dst + 4u * c + 2u] = q02.y;
-        qgm8_w[dst + 4u * c + 3u] = q13.y;
+        qgm8_w[dst + 4u * c + 0u] = q02.x; qgm8_w[dst + 4u * c + 1u] = q13.x;
+        qgm8_w[dst + 4u * c + 2u] = q02.y; qgm8_w[dst + 4u * c + 3u] = q13.y;
     }
     return qgm8_f32_oob_range(factors.x, 0x45000000u, 0x33800000u)
         || qgm8_f32_oob_range(factors.y, 0x46ff0000u, 0x33800000u);
@@ -291,10 +331,8 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout float m
         const uint w = cv[c];
         const f16vec2 q02 = fma(fx, uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x001f001fu))) - f16vec2(1024.0), -fy);
         const f16vec2 q13 = fma(fx, uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x001f001fu))) - f16vec2(1024.0), -fy);
-        qgm8_w[dst + 4u * c + 0u] = q02.x;
-        qgm8_w[dst + 4u * c + 1u] = q13.x;
-        qgm8_w[dst + 4u * c + 2u] = q02.y;
-        qgm8_w[dst + 4u * c + 3u] = q13.y;
+        qgm8_w[dst + 4u * c + 0u] = q02.x; qgm8_w[dst + 4u * c + 1u] = q13.x;
+        qgm8_w[dst + 4u * c + 2u] = q02.y; qgm8_w[dst + 4u * c + 3u] = q13.y;
     }
     return qgm8_f32_oob_range(factors.x, 0x44800000u, 0x33800000u)
         || qgm8_f32_oob_range(factors.y, 0x46ff0000u, 0x33800000u);
@@ -319,14 +357,10 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout float m
         const f16vec2 w13 = (uint16BitsToFloat16(unpack16(0x64006400u | ((q0 >> 8u) & 0x003f003fu))) - f16vec2(1056.0)) * s2;
         const f16vec2 w46 = (uint16BitsToFloat16(unpack16(0x64006400u | (q1 & 0x003f003fu))) - f16vec2(1056.0)) * s2;
         const f16vec2 w57 = (uint16BitsToFloat16(unpack16(0x64006400u | ((q1 >> 8u) & 0x003f003fu))) - f16vec2(1056.0)) * s2;
-        qgm8_w[dst + 8u * g + 0u] = w02.x;
-        qgm8_w[dst + 8u * g + 1u] = w13.x;
-        qgm8_w[dst + 8u * g + 2u] = w02.y;
-        qgm8_w[dst + 8u * g + 3u] = w13.y;
-        qgm8_w[dst + 8u * g + 4u] = w46.x;
-        qgm8_w[dst + 8u * g + 5u] = w57.x;
-        qgm8_w[dst + 8u * g + 6u] = w46.y;
-        qgm8_w[dst + 8u * g + 7u] = w57.y;
+        qgm8_w[dst + 8u * g + 0u] = w02.x; qgm8_w[dst + 8u * g + 1u] = w13.x;
+        qgm8_w[dst + 8u * g + 2u] = w02.y; qgm8_w[dst + 8u * g + 3u] = w13.y;
+        qgm8_w[dst + 8u * g + 4u] = w46.x; qgm8_w[dst + 8u * g + 5u] = w57.x;
+        qgm8_w[dst + 8u * g + 6u] = w46.y; qgm8_w[dst + 8u * g + 7u] = w57.y;
     }
     return qgm8_f32_oob_range(s, 0x44800000u, 0x33800000u);
 #elif defined(QGM8_TY_IQ4_NL)
@@ -337,37 +371,158 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout float m
     const uint sh = kh * 4u;
     [[unroll]] for (uint g = 0u; g < 4u; g++) {
         const u16vec2 p = QgM8U16x2(b + 2u + 4u * g).v[0];
-        const uint b0 = (uint(p.x) >> sh) & 15u;
-        const uint b1 = (uint(p.x) >> (8u + sh)) & 15u;
-        const uint b2 = (uint(p.y) >> sh) & 15u;
-        const uint b3 = (uint(p.y) >> (8u + sh)) & 15u;
-        qgm8_w[dst + 4u * g + 0u] = qgm8_iq4_lut16[b0] * d16;
-        qgm8_w[dst + 4u * g + 1u] = qgm8_iq4_lut16[b1] * d16;
-        qgm8_w[dst + 4u * g + 2u] = qgm8_iq4_lut16[b2] * d16;
-        qgm8_w[dst + 4u * g + 3u] = qgm8_iq4_lut16[b3] * d16;
+        qgm8_w[dst + 4u * g + 0u] = qgm8_iq4_lut16[(uint(p.x) >> sh) & 15u] * d16;
+        qgm8_w[dst + 4u * g + 1u] = qgm8_iq4_lut16[(uint(p.x) >> (8u + sh)) & 15u] * d16;
+        qgm8_w[dst + 4u * g + 2u] = qgm8_iq4_lut16[(uint(p.y) >> sh) & 15u] * d16;
+        qgm8_w[dst + 4u * g + 3u] = qgm8_iq4_lut16[(uint(p.y) >> (8u + sh)) & 15u] * d16;
     }
     return qgm8_f32_oob_range(d, 0x43ff8000u, 0x33800000u);
 #endif
 }
+#else
+bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout float max_w_abs) {
+#if defined(QGM8_TY_Q8_0)
+    const uint64_t b = row + uint64_t(k0 >> 5u) * 34u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    max_w_abs = max(max_w_abs, abs(d) * 128.0);
+    [[unroll]] for (uint g = 0u; g < 2u; g++) {
+        const u16vec4 p = QgM8U16x4(b + 2u).v[2u * kh + g];
+        const uint pw0 = pack32(p.xy) ^ 0x80808080u;
+        const uint pw1 = pack32(p.zw) ^ 0x80808080u;
+        const f16vec2 w02 = uint16BitsToFloat16(unpack16(0x64006400u | (pw0 & 0x00ff00ffu))) - f16vec2(1152.0);
+        const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+        const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0);
+        const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+        qgm8_w[dst + 8u * g + 0u] = qgm8_fast_bf16(d * float(w02.x));
+        qgm8_w[dst + 8u * g + 1u] = qgm8_fast_bf16(d * float(w13.x));
+        qgm8_w[dst + 8u * g + 2u] = qgm8_fast_bf16(d * float(w02.y));
+        qgm8_w[dst + 8u * g + 3u] = qgm8_fast_bf16(d * float(w13.y));
+        qgm8_w[dst + 8u * g + 4u] = qgm8_fast_bf16(d * float(w46.x));
+        qgm8_w[dst + 8u * g + 5u] = qgm8_fast_bf16(d * float(w57.x));
+        qgm8_w[dst + 8u * g + 6u] = qgm8_fast_bf16(d * float(w46.y));
+        qgm8_w[dst + 8u * g + 7u] = qgm8_fast_bf16(d * float(w57.y));
+    }
+    return qgm8_f32_oob_range(d, 0x43ff8000u, 0x33800000u);
+#elif defined(QGM8_TY_BF16)
+    const uint64_t p = row + 2u * uint64_t(k0 + 16u * kh);
+    const uvec4 v0 = U32x4(p).v[0];
+    const uvec4 v1 = U32x4(p + 16u).v[0];
+    qgm8_w[dst + 0u]  = qgm8_lo(v0.x); qgm8_w[dst + 1u]  = qgm8_hi(v0.x);
+    qgm8_w[dst + 2u]  = qgm8_lo(v0.y); qgm8_w[dst + 3u]  = qgm8_hi(v0.y);
+    qgm8_w[dst + 4u]  = qgm8_lo(v0.z); qgm8_w[dst + 5u]  = qgm8_hi(v0.z);
+    qgm8_w[dst + 6u]  = qgm8_lo(v0.w); qgm8_w[dst + 7u]  = qgm8_hi(v0.w);
+    qgm8_w[dst + 8u]  = qgm8_lo(v1.x); qgm8_w[dst + 9u]  = qgm8_hi(v1.x);
+    qgm8_w[dst + 10u] = qgm8_lo(v1.y); qgm8_w[dst + 11u] = qgm8_hi(v1.y);
+    qgm8_w[dst + 12u] = qgm8_lo(v1.z); qgm8_w[dst + 13u] = qgm8_hi(v1.z);
+    qgm8_w[dst + 14u] = qgm8_lo(v1.w); qgm8_w[dst + 15u] = qgm8_hi(v1.w);
+    return false;
+#elif defined(QGM8_TY_Q4_K)
+    const uint64_t b = row + uint64_t(k0 >> 8u) * 144u;
+    const uint j = (k0 >> 5u) & 7u;
+    const vec2 factors = glm53_q4k_factors(b, j);
+    max_w_abs = max(max_w_abs, abs(factors.x) * 15.0 + abs(factors.y));
+    const uvec4 q = U32x4(b + 16u + 32u * (j >> 1u) + 16u * kh).v[0] >> (4u * (j & 1u));
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        const uint w = q[c];
+        const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0);
+        const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x000f000fu))) - f16vec2(1024.0);
+        qgm8_w[dst + 4u * c + 0u] = qgm8_fast_bf16(fma(factors.x, float(q02.x), -factors.y));
+        qgm8_w[dst + 4u * c + 1u] = qgm8_fast_bf16(fma(factors.x, float(q13.x), -factors.y));
+        qgm8_w[dst + 4u * c + 2u] = qgm8_fast_bf16(fma(factors.x, float(q02.y), -factors.y));
+        qgm8_w[dst + 4u * c + 3u] = qgm8_fast_bf16(fma(factors.x, float(q13.y), -factors.y));
+    }
+    return qgm8_f32_oob_range(factors.x, 0x45000000u, 0x33800000u)
+        || qgm8_f32_oob_range(factors.y, 0x46ff0000u, 0x33800000u);
+#elif defined(QGM8_TY_Q5_K)
+    const uint64_t b = row + uint64_t(k0 >> 8u) * 176u;
+    const uint j = (k0 >> 5u) & 7u;
+    const vec2 factors = glm53_q4k_factors(b, j);
+    max_w_abs = max(max_w_abs, abs(factors.x) * 31.0 + abs(factors.y));
+    const uvec4 q = U32x4(b + 48u + 32u * (j >> 1u) + 16u * kh).v[0] >> (4u * (j & 1u));
+    const uvec4 h = U32x4(b + 16u + 16u * kh).v[0] >> j;
+    const uvec4 cv = (q & 0x0f0f0f0fu) | ((h << 4u) & 0x10101010u);
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        const uint w = cv[c];
+        const f16vec2 q02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x001f001fu))) - f16vec2(1024.0);
+        const f16vec2 q13 = uint16BitsToFloat16(unpack16(0x64006400u | ((w >> 8u) & 0x001f001fu))) - f16vec2(1024.0);
+        qgm8_w[dst + 4u * c + 0u] = qgm8_fast_bf16(fma(factors.x, float(q02.x), -factors.y));
+        qgm8_w[dst + 4u * c + 1u] = qgm8_fast_bf16(fma(factors.x, float(q13.x), -factors.y));
+        qgm8_w[dst + 4u * c + 2u] = qgm8_fast_bf16(fma(factors.x, float(q02.y), -factors.y));
+        qgm8_w[dst + 4u * c + 3u] = qgm8_fast_bf16(fma(factors.x, float(q13.y), -factors.y));
+    }
+    return qgm8_f32_oob_range(factors.x, 0x44800000u, 0x33800000u)
+        || qgm8_f32_oob_range(factors.y, 0x46ff0000u, 0x33800000u);
+#elif defined(QGM8_TY_Q6_K)
+    const uint64_t b = row + uint64_t(k0 >> 8u) * 210u;
+    const uint t = (k0 >> 5u) & 7u;
+    const uint n = t >> 2u, q = t & 3u;
+    const float d = glm53_h2f(uint(U16(b).v[104]));
+    const uint sw = uint(U16(b + 192u).v[4u * n + q]);
+    const float s = d * float(int(sw << (kh == 0u ? 24u : 16u)) >> 24);
+    max_w_abs = max(max_w_abs, abs(s) * 32.0);
+    const uint64_t ql = b + 64u * n + 32u * (q & 1u) + 16u * kh;
+    const uint64_t qh = b + 128u + 32u * n + 16u * kh;
+    const uint lshift = 4u * (q >> 1u), hshift = 2u * q;
+    [[unroll]] for (uint g = 0u; g < 2u; g++) {
+        const u16vec4 lo = QgM8U16x4(ql + 8u * g).v[0];
+        const u16vec4 hi = QgM8U16x4(qh + 8u * g).v[0];
+        const uint q0 = ((pack32(lo.xy) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi.xy) >> hshift) & 0x03030303u) << 4u);
+        const uint q1 = ((pack32(lo.zw) >> lshift) & 0x0f0f0f0fu) | (((pack32(hi.zw) >> hshift) & 0x03030303u) << 4u);
+        const f16vec2 w02 = uint16BitsToFloat16(unpack16(0x64006400u | (q0 & 0x003f003fu))) - f16vec2(1056.0);
+        const f16vec2 w13 = uint16BitsToFloat16(unpack16(0x64006400u | ((q0 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
+        const f16vec2 w46 = uint16BitsToFloat16(unpack16(0x64006400u | (q1 & 0x003f003fu))) - f16vec2(1056.0);
+        const f16vec2 w57 = uint16BitsToFloat16(unpack16(0x64006400u | ((q1 >> 8u) & 0x003f003fu))) - f16vec2(1056.0);
+        qgm8_w[dst + 8u * g + 0u] = qgm8_fast_bf16(s * float(w02.x));
+        qgm8_w[dst + 8u * g + 1u] = qgm8_fast_bf16(s * float(w13.x));
+        qgm8_w[dst + 8u * g + 2u] = qgm8_fast_bf16(s * float(w02.y));
+        qgm8_w[dst + 8u * g + 3u] = qgm8_fast_bf16(s * float(w13.y));
+        qgm8_w[dst + 8u * g + 4u] = qgm8_fast_bf16(s * float(w46.x));
+        qgm8_w[dst + 8u * g + 5u] = qgm8_fast_bf16(s * float(w57.x));
+        qgm8_w[dst + 8u * g + 6u] = qgm8_fast_bf16(s * float(w46.y));
+        qgm8_w[dst + 8u * g + 7u] = qgm8_fast_bf16(s * float(w57.y));
+    }
+    return qgm8_f32_oob_range(s, 0x44800000u, 0x33800000u);
+#elif defined(QGM8_TY_IQ4_NL)
+    const uint64_t b = row + uint64_t(k0 >> 5u) * 18u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    max_w_abs = max(max_w_abs, abs(d) * 127.0);
+    const uint sh = kh * 4u;
+    [[unroll]] for (uint g = 0u; g < 4u; g++) {
+        const u16vec2 p = QgM8U16x2(b + 2u + 4u * g).v[0];
+        qgm8_w[dst + 4u * g + 0u] = qgm8_fast_bf16(d * float(qgm8_iq4_lut16[(uint(p.x) >> sh) & 15u]));
+        qgm8_w[dst + 4u * g + 1u] = qgm8_fast_bf16(d * float(qgm8_iq4_lut16[(uint(p.x) >> (8u + sh)) & 15u]));
+        qgm8_w[dst + 4u * g + 2u] = qgm8_fast_bf16(d * float(qgm8_iq4_lut16[(uint(p.y) >> sh) & 15u]));
+        qgm8_w[dst + 4u * g + 3u] = qgm8_fast_bf16(d * float(qgm8_iq4_lut16[(uint(p.y) >> (8u + sh)) & 15u]));
+    }
+    return qgm8_f32_oob_range(d, 0x43ff8000u, 0x33800000u);
+#endif
+}
+#endif
 
 void main() {
     const uint tid = gl_LocalInvocationIndex;
 #ifdef QGM8_TY_IQ4_NL
     qgm8_init_iq4_lut();
 #endif
-#ifndef QGM8_TY_BF16
+#ifdef QGM8_TRACK_OVF
     if (tid == 0u) {
         qgm8_ovf = 0u;
         qgm8_max_w = 0u;
         qgm8_max_x = 0u;
+#ifdef QGM8_FP16
         qgm8_sub_mask[0] = 0u;
         qgm8_sub_mask[1] = 0u;
+#endif
     }
+#endif
+#ifdef QGM8_FP16
 #ifdef QGM8_SMALL
     if (tid < 16u) qgm8_row_meta[tid] = 0u;
 #else
     if (tid < 64u) qgm8_row_meta[tid] = 0u;
 #endif
+#endif
+#if defined(QGM8_TY_IQ4_NL) || defined(QGM8_TRACK_OVF)
     barrier();
 #endif
 
@@ -416,17 +571,25 @@ void main() {
     acc[0] = MatC8(0.0);
     acc[1] = MatC8(0.0);
 
+#ifdef QGM8_TRACK_OVF
     bool local_ovf = false;
     float max_w_abs = 0.0;
-#ifndef QGM8_TY_BF16
     uint max_x_bits = 0u;
-    bool local_inexact = false;
+#ifdef QGM8_FP16
+    uint min_nz_m1 = 0xffffffffu;
+#endif
+#else
+    float max_w_abs = 0.0;
 #endif
     for (uint k0 = 0u; k0 < K; k0 += 64u) {
         if (load_w) {
             const uint kb = k0 + w_k_sub;
             if (kb < K) {
+#ifdef QGM8_TRACK_OVF
                 local_ovf = local_ovf || qgm8_decode16_store(w_row, kb, w_kh, w_dst, max_w_abs);
+#else
+                qgm8_decode16_store(w_row, kb, w_kh, w_dst, max_w_abs);
+#endif
             } else {
                 [[unroll]] for (uint z = 0u; z < 16u; z++) qgm8_w[w_dst + z] = QGM8_ELEM(0.0);
             }
@@ -434,12 +597,12 @@ void main() {
             const uint kx = k0 + xk;
             if (kx < K) {
                 const uvec4 xv = U32x4(x_row + 2u * uint64_t(kx)).v[0];
-#ifdef QGM8_TY_BF16
-                qgm8_store_x8(xv, x_dst);
-#else
+#ifdef QGM8_FP16
+                max_x_bits = max(max_x_bits, qgm8_bf16_uvec4_scan(xv, min_nz_m1));
+#elif defined(QGM8_TRACK_OVF)
                 max_x_bits = max(max_x_bits, qgm8_bf16_uvec4_max_abs(xv));
-                qgm8_store_x8(xv, x_dst, local_inexact);
 #endif
+                qgm8_store_x8(xv, x_dst);
             } else {
                 [[unroll]] for (uint z = 0u; z < 8u; z++) qgm8_x[x_dst + z] = QGM8_ELEM(0.0);
             }
@@ -462,7 +625,7 @@ void main() {
     }
 
     const uint64_t Y = arg(2);
-#ifndef QGM8_TY_BF16
+#ifdef QGM8_TRACK_OVF
     if (local_ovf || qgm8_f32_gt_f16max(max_w_abs) || max_x_bits > 0x477fe000u) {
         atomicOr(qgm8_ovf, 1u);
     }
@@ -470,22 +633,30 @@ void main() {
     if (mw != 0u) atomicMax(qgm8_max_w, mw);
     if (max_x_bits != 0u) {
         atomicMax(qgm8_max_x, max_x_bits);
+#ifdef QGM8_FP16
         if (!load_w && xm < rows) atomicMax(qgm8_row_meta[xm], max_x_bits);
+#endif
     }
-    if (!load_w && xm < rows && local_inexact) {
+#ifdef QGM8_FP16
+    if (!load_w && xm < rows && min_nz_m1 < 0x387fffffu) {
         atomicOr(qgm8_sub_mask[0], 1u << xm);
     }
+#endif
     barrier();
+#ifdef QGM8_FP16
     if (tid < rows) {
         const uint rmx = qgm8_row_meta[tid];
         if (rmx != 0u && rmx < 0x38800000u) atomicOr(qgm8_ovf, 1u);
     }
     barrier();
+#endif
     const float tile_max_w = uintBitsToFloat(qgm8_max_w);
     const bool tile_ovf = (qgm8_ovf != 0u)
         || (tile_max_w * uintBitsToFloat(qgm8_max_x) * 32.0 > 65504.0);
+#ifdef QGM8_FP16
     const uint sub_m0 = qgm8_sub_mask[0];
     const bool any_sub = (sub_m0 != 0u) && (tile_max_w > 0.0);
+#endif
     if (!tile_ovf) {
 #endif
 
@@ -513,22 +684,33 @@ void main() {
             if (r0 < rows && c0 < N) {
                 const uint64_t y_idx = uint64_t(m0 + r0) * uint64_t(ldy) + uint64_t(y_col_off + c0);
                 const float v = qgm8_out[out_base + e0] + qgm8_part[part_base + 64u * i + e0];
+#ifdef QGM8_FP16
                 if (out_bf) QgM8Y16(Y + 2u * y_idx).v[0] = bf16_bits(v);
                 else QgM8Y32(Y + 4u * y_idx).v[0] = v;
+#else
+                if (out_bf) U16(Y + 2u * y_idx).v[0] = bf16_bits(v);
+                else F32(Y + 4u * y_idx).v[0] = v;
+#endif
             }
             const uint r1 = 8u * i + lr1;
             if (r1 < rows && c1 < N) {
                 const uint64_t y_idx = uint64_t(m0 + r1) * uint64_t(ldy) + uint64_t(y_col_off + c1);
                 const float v = qgm8_out[out_base + e1] + qgm8_part[part_base + 64u * i + e1];
+#ifdef QGM8_FP16
                 if (out_bf) QgM8Y16(Y + 2u * y_idx).v[0] = bf16_bits(v);
                 else QgM8Y32(Y + 4u * y_idx).v[0] = v;
+#else
+                if (out_bf) U16(Y + 2u * y_idx).v[0] = bf16_bits(v);
+                else F32(Y + 4u * y_idx).v[0] = v;
+#endif
             }
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
                            gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
         }
     }
-#ifndef QGM8_TY_BF16
+#ifdef QGM8_TRACK_OVF
     }
+#ifdef QGM8_FP16
     if (tile_ovf || any_sub) {
         if (!tile_ovf) {
             controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
@@ -542,7 +724,8 @@ void main() {
             }
             [[unroll]] for (uint ph = 0u; ph < 8u; ph++) {
                 if (!load_w && (xtid & 7u) == ph && my_sub) {
-                    qgm8_row_meta[xm] = floatBitsToUint((ph == 0u) ? rpart : (uintBitsToFloat(qgm8_row_meta[xm]) + rpart));
+                    qgm8_row_meta[xm] = floatBitsToUint(
+                        (ph == 0u) ? rpart : (uintBitsToFloat(qgm8_row_meta[xm]) + rpart));
                 }
                 barrier();
             }
@@ -568,6 +751,21 @@ void main() {
             }
         }
     }
+#else
+    if (tile_ovf) {
+        const uint cols = min(32u, N - n0);
+        for (uint idx = tid; idx < rows * cols; idx += 256u) {
+            const uint r = idx / cols;
+            const uint col = idx % cols;
+            const uint64_t y_idx = uint64_t(m0 + r) * uint64_t(ldy) + uint64_t(y_col_off + n0 + col);
+            const uint64_t xr = arg(0) + 2u * uint64_t(m0 + r) * uint64_t(ldx);
+            const uint64_t wr = W + uint64_t(col) * uint64_t(row_bytes);
+            const float sum = qgm8_exact_dot_f32(xr, wr, K);
+            if (out_bf) U16(Y + 2u * y_idx).v[0] = bf16_bits(sum);
+            else F32(Y + 4u * y_idx).v[0] = sum;
+        }
+    }
+#endif
 #endif
 #else
     const uint n0 = gl_WorkGroupID.x * 128u;
@@ -597,21 +795,29 @@ void main() {
         [[unroll]] for (uint j = 0u; j < 4u; j++)
             acc[i][j] = MatC8(0.0);
 
+#ifdef QGM8_TRACK_OVF
     bool local_ovf = false;
     float max_w_abs = 0.0;
-#ifndef QGM8_TY_BF16
     uint max_x_bits = 0u;
-    bool local_inexact = false;
+#ifdef QGM8_FP16
+    uint min_nz_m1 = 0xffffffffu;
+#endif
+#else
+    float max_w_abs = 0.0;
 #endif
     for (uint k0 = 0u; k0 < K; k0 += 32u) {
+#ifdef QGM8_TRACK_OVF
         local_ovf = local_ovf || qgm8_decode16_store(w_row, k0, kh, w_dst, max_w_abs);
-        const uvec4 xv = U32x4(x_load + 2u * uint64_t(k0)).v[0];
-#ifdef QGM8_TY_BF16
-        qgm8_store_x8(xv, x_dst);
 #else
-        max_x_bits = max(max_x_bits, qgm8_bf16_uvec4_max_abs(xv));
-        qgm8_store_x8(xv, x_dst, local_inexact);
+        qgm8_decode16_store(w_row, k0, kh, w_dst, max_w_abs);
 #endif
+        const uvec4 xv = U32x4(x_load + 2u * uint64_t(k0)).v[0];
+#ifdef QGM8_FP16
+        max_x_bits = max(max_x_bits, qgm8_bf16_uvec4_scan(xv, min_nz_m1));
+#elif defined(QGM8_TRACK_OVF)
+        max_x_bits = max(max_x_bits, qgm8_bf16_uvec4_max_abs(xv));
+#endif
+        qgm8_store_x8(xv, x_dst);
         barrier();
 
         [[dont_unroll]] for (uint ks0 = 0u; ks0 < 32u; ks0 += 16u) {
@@ -638,7 +844,7 @@ void main() {
     }
 
     const uint64_t Y = arg(2);
-#ifndef QGM8_TY_BF16
+#ifdef QGM8_TRACK_OVF
     if (local_ovf || qgm8_f32_gt_f16max(max_w_abs) || max_x_bits > 0x477fe000u) {
         atomicOr(qgm8_ovf, 1u);
     }
@@ -646,23 +852,31 @@ void main() {
     if (mw != 0u) atomicMax(qgm8_max_w, mw);
     if (max_x_bits != 0u) {
         atomicMax(qgm8_max_x, max_x_bits);
+#ifdef QGM8_FP16
         if (xm < rows) atomicMax(qgm8_row_meta[xm], max_x_bits);
+#endif
     }
-    if (xm < rows && local_inexact) {
+#ifdef QGM8_FP16
+    if (xm < rows && min_nz_m1 < 0x387fffffu) {
         atomicOr(qgm8_sub_mask[xm >> 5u], 1u << (xm & 31u));
     }
+#endif
     barrier();
+#ifdef QGM8_FP16
     if (tid < rows) {
         const uint rmx = qgm8_row_meta[tid];
         if (rmx != 0u && rmx < 0x38800000u) atomicOr(qgm8_ovf, 1u);
     }
     barrier();
+#endif
     const float tile_max_w = uintBitsToFloat(qgm8_max_w);
     const bool tile_ovf = (qgm8_ovf != 0u)
         || (tile_max_w * uintBitsToFloat(qgm8_max_x) * 32.0 > 65504.0);
+#ifdef QGM8_FP16
     const uint sub_m0 = qgm8_sub_mask[0];
     const uint sub_m1 = qgm8_sub_mask[1];
     const bool any_sub = ((sub_m0 | sub_m1) != 0u) && (tile_max_w > 0.0);
+#endif
     if (!tile_ovf) {
 #endif
 
@@ -684,15 +898,25 @@ void main() {
                     if (r0 < rows && c0 < N) {
                         const uint64_t y_idx = uint64_t(m0 + r0) * uint64_t(ldy) + uint64_t(y_col_off + c0);
                         const float v = qgm8_out[out_base + e0];
+#ifdef QGM8_FP16
                         if (out_bf) QgM8Y16(Y + 2u * y_idx).v[0] = bf16_bits(v);
                         else QgM8Y32(Y + 4u * y_idx).v[0] = v;
+#else
+                        if (out_bf) U16(Y + 2u * y_idx).v[0] = bf16_bits(v);
+                        else F32(Y + 4u * y_idx).v[0] = v;
+#endif
                     }
                     const uint c1 = n0 + sg_n + 8u * j + lc1;
                     if (r1 < rows && c1 < N) {
                         const uint64_t y_idx = uint64_t(m0 + r1) * uint64_t(ldy) + uint64_t(y_col_off + c1);
                         const float v = qgm8_out[out_base + e1];
+#ifdef QGM8_FP16
                         if (out_bf) QgM8Y16(Y + 2u * y_idx).v[0] = bf16_bits(v);
                         else QgM8Y32(Y + 4u * y_idx).v[0] = v;
+#else
+                        if (out_bf) U16(Y + 2u * y_idx).v[0] = bf16_bits(v);
+                        else F32(Y + 4u * y_idx).v[0] = v;
+#endif
                     }
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
                                    gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -701,8 +925,9 @@ void main() {
         }
         barrier();
     }
-#ifndef QGM8_TY_BF16
+#ifdef QGM8_TRACK_OVF
     }
+#ifdef QGM8_FP16
     if (tile_ovf || any_sub) {
         if (!tile_ovf) {
             controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
@@ -717,7 +942,8 @@ void main() {
             }
             [[unroll]] for (uint ph = 0u; ph < 4u; ph++) {
                 if ((tid & 3u) == ph && my_sub) {
-                    qgm8_row_meta[xm] = floatBitsToUint((ph == 0u) ? rpart : (uintBitsToFloat(qgm8_row_meta[xm]) + rpart));
+                    qgm8_row_meta[xm] = floatBitsToUint(
+                        (ph == 0u) ? rpart : (uintBitsToFloat(qgm8_row_meta[xm]) + rpart));
                 }
                 barrier();
             }
@@ -746,6 +972,21 @@ void main() {
             }
         }
     }
+#else
+    if (tile_ovf) {
+        const uint cols = min(128u, N - n0);
+        for (uint idx = tid; idx < rows * cols; idx += 256u) {
+            const uint r = idx / cols;
+            const uint col = idx % cols;
+            const uint64_t y_idx = uint64_t(m0 + r) * uint64_t(ldy) + uint64_t(y_col_off + n0 + col);
+            const uint64_t xr = arg(0) + 2u * uint64_t(m0 + r) * uint64_t(ldx);
+            const uint64_t wr = W + uint64_t(col) * uint64_t(row_bytes);
+            const float sum = qgm8_exact_dot_f32(xr, wr, K);
+            if (out_bf) U16(Y + 2u * y_idx).v[0] = bf16_bits(sum);
+            else F32(Y + 4u * y_idx).v[0] = sum;
+        }
+    }
+#endif
 #endif
 #endif
 }
