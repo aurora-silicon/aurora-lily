@@ -1007,8 +1007,9 @@ impl Inkling2Model {
     /// Encodes `rows` tokens into a single `ComputePass` with zero host-GPU syncs.
     /// When `verify_mode` is true, records per-row short-conv history traces and
     /// computes logits for all `rows` tokens into `sc.verify.logits`.
-    /// Whether all attention layers take the `Param::Gpu`-capable split-K matrix-unit
-    /// path (`kv_prep_dyn` + `attention_mu_split_rel_dyn`) at `(rows, pos)`.
+    /// Whether all attention layers take a `Param::Gpu`-capable split-K
+    /// cooperative-matrix path (`kv_prep_dyn` + `attention_mu_split_rel_dyn` or
+    /// `attention_m8_split_rel_dyn`) at `(rows, pos)`.
     pub fn can_use_dyn_pos_verify(
         &self,
         ctx: &MetalContext,
@@ -1016,8 +1017,14 @@ impl Inkling2Model {
         rows: usize,
         pos: usize,
     ) -> bool {
-        if !(ctx.matrix_units()
-            && rows >= 2
+        let min_swa_slots = if ctx.matrix_units() {
+            128
+        } else if ik::attention_m8_split_supported(ctx) {
+            64
+        } else {
+            return false;
+        };
+        if !(rows >= 2
             && rows <= ATTN_SPLIT_MAX_ROWS
             && self.cfg.head_dim == 128
             && self.cfg.rel_len == 16)
@@ -1036,7 +1043,7 @@ impl Inkling2Model {
                 return false;
             }
             if layer.is_swa
-                && (state.slots[slot].slots < 128
+                && (state.slots[slot].slots < min_swa_slots
                     || ik::attn_mu_split_grid_ex(pos, rows, true, self.cfg.window, true).1 == 0)
             {
                 return false;
@@ -1743,9 +1750,17 @@ impl Inkling2Model {
                     && sub <= ATTN_SPLIT_MAX_ROWS
                     && self.cfg.head_dim == 128
                     && (!layer.is_swa || slot_cache.slots >= 128);
-                let use_scalar_split =
-                    !use_mu_split && sub <= ATTN_SPLIT_MAX_ROWS && self.cfg.head_dim == 128;
+                let use_m8_split = ik::attention_m8_split_supported(ctx)
+                    && sub >= 1
+                    && sub <= ATTN_SPLIT_MAX_ROWS
+                    && self.cfg.head_dim == 128
+                    && (!layer.is_swa || slot_cache.slots >= 64);
+                let use_scalar_split = !use_mu_split
+                    && !use_m8_split
+                    && sub <= ATTN_SPLIT_MAX_ROWS
+                    && self.cfg.head_dim == 128;
                 let use_m8_attn = !ctx.matrix_units()
+                    && !use_m8_split
                     && !use_scalar_split
                     && ctx.matrix8_f16()
                     && ctx.max_workgroup_invocations() >= 128
@@ -1754,16 +1769,25 @@ impl Inkling2Model {
                 let fuse_rel_in_attn = use_mu_split
                     && self.cfg.rel_len == 16
                     && layer.attn_rel_bias.ty == crate::gguf::GgmlType::F32;
+                let fuse_rel_in_m8_split = use_m8_split
+                    && self.cfg.rel_len == 16
+                    && layer.attn_rel_bias.ty == crate::gguf::GgmlType::F32;
                 let fuse_rel_in_m8 = use_m8_attn
                     && self.cfg.rel_len == 16
                     && layer.attn_rel_bias.ty == crate::gguf::GgmlType::F32;
-                let active_ext = if layer.is_swa || (fuse_rel_in_attn && pos_param.is_some()) {
+                let active_ext = if layer.is_swa
+                    || ((fuse_rel_in_attn || fuse_rel_in_m8_split) && pos_param.is_some())
+                {
                     ext
                 } else {
                     ext.min((sub_pos0 + sub).max(1))
                 };
                 let fuse_rel_in_split = false;
-                if fuse_rel_in_attn || fuse_rel_in_m8 || fuse_rel_in_split {
+                if fuse_rel_in_attn
+                    || fuse_rel_in_m8_split
+                    || fuse_rel_in_m8
+                    || fuse_rel_in_split
+                {
                     // Relative-position bias (D == 16, F32) is fused into attention;
                     // just wait for `kv_prep` before reading `k_cache`/`v_cache`.
                     cp.memory_barrier()?;
@@ -1877,6 +1901,65 @@ impl Inkling2Model {
                     )?;
                 } else if use_mu_split {
                     ik::attention_mu_split(
+                        ctx,
+                        cp,
+                        &q_sub,
+                        &slot_cache.k,
+                        &slot_cache.v,
+                        &sc.rel_table,
+                        &sinks_sub,
+                        &sc.attn_partial,
+                        &ao_sub,
+                        Some(&gate_sub),
+                        Some(&layer.attn_q_clip),
+                        sub,
+                        nh,
+                        nkv,
+                        sub_pos0,
+                        slot_cache.slots,
+                        layer.is_swa,
+                        self.cfg.window,
+                        active_ext,
+                        self.cfg.qk_clip,
+                        lf,
+                        la,
+                    )?;
+                } else if fuse_rel_in_m8_split {
+                    let attn_pos = if sub_off == 0 {
+                        pos_param.unwrap_or(crate::metal::Param::U32(sub_pos0 as u32))
+                    } else {
+                        crate::metal::Param::U32(sub_pos0 as u32)
+                    };
+                    ik::attention_m8_split_rel_dyn(
+                        ctx,
+                        cp,
+                        &q_sub,
+                        &slot_cache.k,
+                        &slot_cache.v,
+                        &r_sub,
+                        &layer.attn_rel_bias,
+                        Some(&layer.attn_rel_clip),
+                        &sinks_sub,
+                        &sc.attn_partial,
+                        &ao_sub,
+                        Some(&gate_sub),
+                        Some(&layer.attn_q_clip),
+                        sub,
+                        nh,
+                        nkv,
+                        attn_pos,
+                        sub_pos0,
+                        slot_cache.slots,
+                        layer.is_swa,
+                        self.cfg.window,
+                        active_ext,
+                        self.cfg.qk_clip,
+                        self.cfg.rel_clip,
+                        lf,
+                        la,
+                    )?;
+                } else if use_m8_split {
+                    ik::attention_m8_split(
                         ctx,
                         cp,
                         &q_sub,

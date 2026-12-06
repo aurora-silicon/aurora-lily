@@ -23,6 +23,13 @@
 // Params: 11 H, 12 kvh, 13 pos0, 14 slots, 15 is_swa, 16 window, 17 ext, 18 m,
 //         19 has_gate, 20 has_q_clip, 21 qk_clip, 22 log_floor, 23 log_alpha,
 //         24 rel_ty, 25 rel_clip_thr, 26 out_bf16.
+// Split-K variants (`inkling2_attn_m8_split` / `inkling2_attn_m8_split_rel_f32`):
+// Grid: (ceil(m * G / 16), kvh, chunks), threadgroup: (128, 1, 1).
+// Buffers: 0 q, 1 k_cache, 2 v_cache, 3 rel_table, 4 sinks, 5 partial [m, H, chunks, 130],
+//          6 q_clip, 7 r_proj, 8 rel_bias, 9 rel_clip.
+// Params: 10 H, 11 kvh, 12 pos0, 13 slots, 14 is_swa, 15 window, 16 ext, 17 m,
+//         18 has_q_clip, 19 qk_clip, 20 log_floor, 21 log_alpha,
+//         22 chunks, 23 chunk_keys, 24 rel_ty, 25 rel_clip_thr.
 #define LILY_BF16_BITS
 #include "common.glsl"
 #extension GL_KHR_cooperative_matrix : require
@@ -31,9 +38,19 @@
 #extension GL_KHR_shader_subgroup_vote : require
 #pragma use_vulkan_memory_model
 
-#if defined(KERNEL_inkling2_attn_m8) || defined(KERNEL_inkling2_attn_m8_rel_f32)
-#ifdef KERNEL_inkling2_attn_m8_rel_f32
+#if defined(KERNEL_inkling2_attn_m8) || defined(KERNEL_inkling2_attn_m8_rel_f32) || \
+    defined(KERNEL_inkling2_attn_m8_split) || defined(KERNEL_inkling2_attn_m8_split_rel_f32) || \
+    defined(KERNEL_inkling2_attn_m8_split_bk64_1_rel_f32)
+#if defined(KERNEL_inkling2_attn_m8_split) || defined(KERNEL_inkling2_attn_m8_split_rel_f32) || \
+    defined(KERNEL_inkling2_attn_m8_split_bk64_1_rel_f32)
+#define ATTN_M8_SPLIT 1
+#endif
+#if defined(KERNEL_inkling2_attn_m8_rel_f32) || defined(KERNEL_inkling2_attn_m8_split_rel_f32) || \
+    defined(KERNEL_inkling2_attn_m8_split_bk64_1_rel_f32)
 #define ATTN_M8_REL_F32 1
+#endif
+#ifdef KERNEL_inkling2_attn_m8_split_bk64_1_rel_f32
+#define ATTN_M8_BK64_1 1
 #endif
 
 #define AD 128u
@@ -67,6 +84,28 @@ void attn_m8_store_h8(uint dst, uvec4 raw) {
 }
 
 void main() {
+#ifdef ATTN_M8_SPLIT
+    const uint H = arg_u32(10);
+    const uint kvh = arg_u32(11);
+    const uint pos0 = arg_u32(12);
+    const uint slots_n = arg_u32(13);
+    const uint is_swa = arg_u32(14);
+    const uint window = arg_u32(15);
+    const uint ext = arg_u32(16);
+    const uint m = arg_u32(17);
+    const uint has_q_clip = arg_u32(18);
+    const float qk_clip = arg_f32(19);
+    const uint log_floor = arg_u32(20);
+    const float log_alpha = arg_f32(21);
+    const uint chunks = arg_u32(22);
+    const uint chunk_keys = arg_u32(23);
+    const float rel_clip_thr = arg_f32(25);
+    const uint64_t q_clip_addr = arg(6);
+    const uint64_t r_proj_addr = arg(7);
+    const uint64_t rel_bias_addr = arg(8);
+    const uint64_t rel_clip_addr = arg(9);
+    const uint chunk_id = gl_WorkGroupID.z;
+#else
     const uint H = arg_u32(11);
     const uint kvh = arg_u32(12);
     const uint pos0 = arg_u32(13);
@@ -86,6 +125,7 @@ void main() {
     const uint64_t r_proj_addr = arg(8);
     const uint64_t rel_bias_addr = arg(9);
     const uint64_t rel_clip_addr = arg(10);
+#endif
 
     const uint G = H / kvh;
     const uint kv = gl_WorkGroupID.y;
@@ -148,9 +188,15 @@ void main() {
         q_tile[q_dst + 14u] = h3.z; q_tile[q_dst + 15u] = h3.w;
         if (ql == 0u) {
             row_sink[qr] = F32(arg(4)).v[row * H + head];
+#ifdef ATTN_M8_SPLIT
+            // Combine kernel adds the implicit zero attention sink once across all chunks.
+            row_max[qr] = -1.0 / 0.0;
+            row_sum[qr] = 0.0;
+#else
             // Implicit zero attention sink at score 0.0.
             row_max[qr] = 0.0;
             row_sum[qr] = 1.0;
+#endif
             row_alpha[qr] = 1.0;
         }
 #ifdef ATTN_M8_REL_F32
@@ -178,8 +224,19 @@ void main() {
 
     const uint first_pos = pos0 + P0 / G;
     const uint last_pos = pos0 + (min(P0 + BQ, rows) - 1u) / G;
-    const uint k_lo = (is_swa != 0u && first_pos + 1u > window) ? first_pos + 1u - window : 0u;
-    const uint k_end = last_pos + 1u;
+    const uint k_lo_tile = (is_swa != 0u && first_pos + 1u > window) ? first_pos + 1u - window : 0u;
+    const uint k_end_tile = last_pos + 1u;
+#ifdef ATTN_M8_SPLIT
+    const uint base_k_raw = (is_swa != 0u && pos0 + 1u > window) ? pos0 + 1u - window : 0u;
+    const uint base_k = (chunk_keys == 64u) ? (base_k_raw & ~63u) : base_k_raw;
+    const uint k_lo = (chunk_keys == 64u)
+        ? (base_k + chunk_id * chunk_keys)
+        : max(base_k + chunk_id * chunk_keys, k_lo_tile);
+    const uint k_end = min(base_k + (chunk_id + 1u) * chunk_keys, k_end_tile);
+#else
+    const uint k_lo = k_lo_tile;
+    const uint k_end = k_end_tile;
+#endif
 
     const uint64_t k_base = arg(1) + 2u * uint64_t(kv) * AD;
     const uint64_t v_base = arg(2) + 2u * uint64_t(kv) * AD;
@@ -225,6 +282,7 @@ void main() {
     const uint lc0 = e0 & 7u;
     const uint e1 = e0 + 1u;
 
+#ifndef ATTN_M8_BK64_1
     MatC8 acc[2][4];
     [[unroll]] for (uint i = 0u; i < 2u; i++) {
         [[unroll]] for (uint d = 0u; d < 4u; d++) {
@@ -233,6 +291,11 @@ void main() {
     }
 
     [[dont_unroll]] for (uint k0 = k_lo; k0 < k_end; k0 += BK) {
+        if (k0 + BK <= k_lo_tile) continue;
+#else
+    if (k_lo < k_end && k_lo + BK > k_lo_tile) {
+        const uint k0 = k_lo;
+#endif
         const uint slot0 = is_swa != 0u ? (k0 % slots_n) : k0;
 
         // 1. S [16, 64] = Q [16, 128] * K [64, 128]^T in four 32-dim slices.
@@ -241,7 +304,7 @@ void main() {
         s_acc[1][0] = MatC8(0.0); s_acc[1][1] = MatC8(0.0);
 
         const uint k_row = k0 + kr;
-        const bool k_valid = k_row < k_end;
+        const bool k_valid = k_row >= k_lo_tile && k_row < k_end;
         uint k_slot = slot0 + kr;
         if (is_swa != 0u && k_slot >= slots_n) k_slot -= slots_n;
         const uint64_t k_ptr_row = k_base + 2u * uint64_t(k_slot) * uint64_t(rstride);
@@ -285,6 +348,31 @@ void main() {
             const uint s_off = srow * BK + 8u * sblk;
             vec4 e0v = vec4(-1.0 / 0.0);
             vec4 e1v = vec4(-1.0 / 0.0);
+#ifdef ATTN_M8_SPLIT
+            const uint r_base = srow * 4u;
+            [[dont_unroll]] for (uint c = 0u; c < 8u; c++) {
+                const int kp = kfirst + int(c);
+                if (kp >= s_lo && kp <= s_pos && kp < s_k_end) {
+                    const uint dist = uint(s_pos - kp);
+                    float rb = 0.0;
+                    if (dist < ext) {
+#ifdef ATTN_M8_REL_F32
+                        const uint64_t ba = rel_bias_addr + uint64_t(dist) * 64u;
+                        rb = (dot(r_tile[r_base + 0u], F32x4(ba).v[0])
+                              + dot(r_tile[r_base + 1u], F32x4(ba + 16u).v[0]))
+                           + (dot(r_tile[r_base + 2u], F32x4(ba + 32u).v[0])
+                              + dot(r_tile[r_base + 3u], F32x4(ba + 48u).v[0]));
+#else
+                        rb = F32(s_rel_row).v[dist];
+#endif
+                    }
+                    const float sc = s_tile[s_off + c] + rb - s_sink;
+                    if (c < 4u) e0v[c] = sc;
+                    else e1v[c - 4u] = sc;
+                    mx = max(mx, sc);
+                }
+            }
+#else
 #ifdef ATTN_M8_REL_F32
             const vec4 rr0 = r_tile[srow * 4u + 0u];
             const vec4 rr1 = r_tile[srow * 4u + 1u];
@@ -329,6 +417,7 @@ void main() {
                     mx = max(mx, sc);
                 }
             }
+#endif
             mx = max(mx, subgroupShuffleXor(mx, 1u));
             mx = max(mx, subgroupShuffleXor(mx, 2u));
             mx = max(mx, subgroupShuffleXor(mx, 4u));
@@ -358,7 +447,9 @@ void main() {
             psum += subgroupShuffleXor(psum, 2u);
             psum += subgroupShuffleXor(psum, 4u);
             if (sblk == 0u) {
-                const float alpha = (mx == prev) ? 1.0 : exp(prev - mx);
+                const float alpha = (prev == -1.0 / 0.0 || mx == -1.0 / 0.0 || mx == prev)
+                    ? 1.0
+                    : exp(prev - mx);
                 row_sum[srow] = row_sum[srow] * alpha + psum;
                 row_max[srow] = mx;
                 row_alpha[srow] = alpha;
@@ -367,6 +458,15 @@ void main() {
         barrier();
 
         // 3. Rescale running O accumulators (batched 4 tiles/SG in s_tile).
+#ifdef ATTN_M8_BK64_1
+        // Single-tile Split-K: declare acc[2][4] AFTER softmax to minimize live GPRs.
+        MatC8 acc[2][4];
+        [[unroll]] for (uint i = 0u; i < 2u; i++) {
+            [[unroll]] for (uint d = 0u; d < 4u; d++) {
+                acc[i][d] = MatC8(0.0);
+            }
+        }
+#else
         if (k0 > k_lo) {
             [[dont_unroll]] for (uint i = 0u; i < 2u; i++) {
                 const float cr = row_alpha[8u * i + lr];
@@ -392,12 +492,13 @@ void main() {
                 }
             }
         }
+#endif
 
         // 4. O [16, 128] += P [16, 64] * V [64, 128] in four 16-key steps.
         [[dont_unroll]] for (uint kb = 0u; kb < BK; kb += 16u) {
             if (k0 + kb >= k_end) break;
             const uint v_row = k0 + kb + vr;
-            if (v_row < k_end) {
+            if (v_row >= k_lo_tile && v_row < k_end) {
                 uint v_slot = slot0 + kb + vr;
                 if (is_swa != 0u && v_slot >= slots_n) v_slot -= slots_n;
                 const uint64_t vp = v_base + 2u * (uint64_t(v_slot) * uint64_t(rstride) + vd);
@@ -428,8 +529,99 @@ void main() {
             }
             barrier();
         }
+#ifdef ATTN_M8_BK64_1
+        // Single-tile Split-K: store partial directly while acc[2][4] is in scope.
+        [[unroll]] for (uint i = 0u; i < 2u; i++) {
+            const uint r = 8u * i + lr;
+            const uint P = P0 + r;
+            const uint row = P / G;
+            const uint head = kv * G + P % G;
+            const uint64_t Pptr =
+                arg(5) + 4u * (((uint64_t(row) * uint64_t(H) + uint64_t(head)) * uint64_t(chunks) + uint64_t(chunk_id)) * 130u);
+            const float rm = row_max[r];
+            [[unroll]] for (uint d = 0u; d < 4u; d++) {
+                coopMatStore(acc[i][d], s_tile, out_base + 64u * d, 8u,
+                             gl_CooperativeMatrixLayoutRowMajor);
+            }
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            if (P < rows) {
+                if (sg == 0u && lc0 == 0u) {
+                    if (rm == -1.0 / 0.0) {
+                        F32(Pptr).v[0] = -1.0 / 0.0;
+                        F32(Pptr).v[1] = 0.0;
+                    } else {
+                        F32(Pptr).v[0] = rm;
+                        F32(Pptr).v[1] = row_sum[r];
+                    }
+                }
+                if (rm != -1.0 / 0.0) {
+                    [[unroll]] for (uint d = 0u; d < 4u; d++) {
+                        const uint c0 = sg_d + 8u * d + lc0;
+                        F32(Pptr + 8u + 4u * uint64_t(c0)).v[0] = s_tile[out_base + 64u * d + e0];
+                        F32(Pptr + 8u + 4u * uint64_t(c0 + 1u)).v[0] = s_tile[out_base + 64u * d + e1];
+                    }
+                }
+            }
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        }
+    } else {
+        // Empty chunk: mark row_max = -INF, row_sum = 0.0 for all active rows.
+        if (tid < BQ) {
+            const uint P = P0 + tid;
+            if (P < rows) {
+                const uint row = P / G;
+                const uint head = kv * G + P % G;
+                const uint64_t Pptr =
+                    arg(5) + 4u * (((uint64_t(row) * uint64_t(H) + uint64_t(head)) * uint64_t(chunks) + uint64_t(chunk_id)) * 130u);
+                F32(Pptr).v[0] = -1.0 / 0.0;
+                F32(Pptr).v[1] = 0.0;
+            }
+        }
+    }
+#else
     }
 
+#ifdef ATTN_M8_SPLIT
+    // Step 5: store partial [m, H, chunks, 130] for `inkling2_attn_combine`.
+    barrier();
+    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+        const uint r = 8u * i + lr;
+        const uint P = P0 + r;
+        const uint row = P / G;
+        const uint head = kv * G + P % G;
+        const uint64_t Pptr =
+            arg(5) + 4u * (((uint64_t(row) * uint64_t(H) + uint64_t(head)) * uint64_t(chunks) + uint64_t(chunk_id)) * 130u);
+        const float rm = row_max[r];
+        [[unroll]] for (uint d = 0u; d < 4u; d++) {
+            coopMatStore(acc[i][d], s_tile, out_base + 64u * d, 8u,
+                         gl_CooperativeMatrixLayoutRowMajor);
+        }
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                       gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        if (P < rows) {
+            if (sg == 0u && lc0 == 0u) {
+                if (rm == -1.0 / 0.0) {
+                    F32(Pptr).v[0] = -1.0 / 0.0;
+                    F32(Pptr).v[1] = 0.0;
+                } else {
+                    F32(Pptr).v[0] = rm;
+                    F32(Pptr).v[1] = row_sum[r];
+                }
+            }
+            if (rm != -1.0 / 0.0) {
+                [[unroll]] for (uint d = 0u; d < 4u; d++) {
+                    const uint c0 = sg_d + 8u * d + lc0;
+                    F32(Pptr + 8u + 4u * uint64_t(c0)).v[0] = s_tile[out_base + 64u * d + e0];
+                    F32(Pptr + 8u + 4u * uint64_t(c0 + 1u)).v[0] = s_tile[out_base + 64u * d + e1];
+                }
+            }
+        }
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                       gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    }
+#else
     // Step 5: normalize by 1/row_sum, apply optional sigmoid(gate), store F32 or BF16 output.
     barrier();
     [[unroll]] for (uint i = 0u; i < 2u; i++) {
@@ -469,5 +661,7 @@ void main() {
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
                        gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
     }
+#endif
+#endif
 }
 #endif

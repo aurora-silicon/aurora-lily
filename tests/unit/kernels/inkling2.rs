@@ -1213,6 +1213,287 @@ fn attention_m8_rel_matches_cpu_swa_and_global() {
 }
 
 #[test]
+fn attention_m8_split_gate_checks_capabilities_and_limits() {
+    assert!(attention_m8_split_eligible(false, true, ATTN_M8_THREADS, ATTN_M8_SHARED_BYTES));
+    assert!(!attention_m8_split_eligible(true, true, ATTN_M8_THREADS, ATTN_M8_SHARED_BYTES));
+    assert!(!attention_m8_split_eligible(false, false, ATTN_M8_THREADS, ATTN_M8_SHARED_BYTES));
+    assert!(!attention_m8_split_eligible(
+        false,
+        true,
+        ATTN_M8_THREADS - 1,
+        ATTN_M8_SHARED_BYTES
+    ));
+    assert!(!attention_m8_split_eligible(
+        false,
+        true,
+        ATTN_M8_THREADS,
+        ATTN_M8_SHARED_BYTES - 1
+    ));
+}
+
+#[test]
+fn attention_m8_split_matches_cpu_swa_and_global() {
+    let ctx = ctx();
+    if !attention_m8_split_supported(&ctx) {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(319);
+    let (nh, nkv, hd, rel_len, ext, window, slots) = (16, 2, 128, 16, 512, 256, 320);
+    for (is_swa, n_prefill, n_step) in
+        [(true, 310, 1), (true, 310, 4), (false, 420, 1), (false, 420, 4)]
+    {
+        let total = n_prefill + n_step;
+        let cap = if is_swa { slots } else { total.max(512) };
+        let k_all = f32s(&mut rng, total * nkv * hd, -1.0, 1.0);
+        let v_all = f32s(&mut rng, total * nkv * hd, -1.0, 1.0);
+        let q_step = f32s(&mut rng, n_step * nh * hd, -2.0, 2.0);
+        let q_clip = f32s(&mut rng, nh * hd, 0.5, 1.5);
+        let r_step = f32s(&mut rng, n_step * nh * rel_len, -1.5, 1.5);
+        let rel_bias = f32s(&mut rng, ext * rel_len, -0.3, 0.3);
+        let rel_clip = f32s(&mut rng, nh * rel_len, 0.5, 1.5);
+        let gate = f32s(&mut rng, n_step * nh * hd, -2.0, 2.0);
+        let sinks = f32s(&mut rng, n_step * nh, -0.5, 0.5);
+
+        let tk_cache = Tensor::zeros(&ctx, &[cap, nkv * hd], DType::F16).unwrap();
+        let tv_cache = Tensor::zeros(&ctx, &[cap, nkv * hd], DType::F16).unwrap();
+        let tk_in = Tensor::from_f32(&ctx, &k_all, &[total, nkv * hd]).unwrap();
+        let tv_in = Tensor::from_f32(&ctx, &v_all, &[total, nkv * hd]).unwrap();
+        let tq = Tensor::from_f32(&ctx, &q_step, &[n_step, nh * hd]).unwrap();
+        let tqc = Tensor::from_f32(&ctx, &q_clip, &[nh, hd]).unwrap();
+        let tr = Tensor::from_f32(&ctx, &r_step, &[n_step, nh * rel_len]).unwrap();
+        let tw_rb = QWeight::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&rel_bias),
+            GgmlType::F32,
+            rel_len,
+            ext,
+        )
+        .unwrap();
+        let trc = Tensor::from_f32(&ctx, &rel_clip, &[nh, rel_len]).unwrap();
+        let tgate = Tensor::from_f32(&ctx, &gate, &[n_step, nh * hd]).unwrap();
+        let tsink = Tensor::from_f32(&ctx, &sinks, &[n_step, nh]).unwrap();
+        let tpart = Tensor::zeros(&ctx, &[n_step, nh, ATTN_SPLIT_MAX_CHUNKS, 130], DType::F32).unwrap();
+        let tout_rel = Tensor::zeros(&ctx, &[n_step, nh * hd], DType::F32).unwrap();
+        let tout_tbl = Tensor::zeros(&ctx, &[n_step, nh * hd], DType::F32).unwrap();
+        let trel_tbl = Tensor::zeros(&ctx, &[n_step, nh * ext], DType::F32).unwrap();
+
+        let (qk_clip, rel_clip_thr, lf, la) = (
+            22.627_417f32,
+            4.0f32,
+            if is_swa { 0 } else { 128 },
+            if is_swa { 0.0 } else { 0.1 },
+        );
+        let pass = ctx.begin_concurrent().unwrap();
+        kv_store(&ctx, &pass, &tk_in, &tv_in, &tk_cache, &tv_cache, total, nkv * hd, 0, cap, is_swa)
+            .unwrap();
+        pass.memory_barrier().unwrap();
+        attention_m8_split_rel(
+            &ctx,
+            &pass,
+            &tq,
+            &tk_cache,
+            &tv_cache,
+            &tr,
+            &tw_rb,
+            Some(&trc),
+            &tsink,
+            &tpart,
+            &tout_rel,
+            Some(&tgate),
+            Some(&tqc),
+            n_step,
+            nh,
+            nkv,
+            n_prefill,
+            cap,
+            is_swa,
+            window,
+            ext,
+            qk_clip,
+            rel_clip_thr,
+            lf,
+            la,
+        )
+        .unwrap();
+        pass.memory_barrier().unwrap();
+        rel_bias_clipped_ext(
+            &ctx,
+            &pass,
+            &tr,
+            &tw_rb,
+            &trel_tbl,
+            Some(&trc),
+            n_step * nh,
+            nh,
+            ext,
+            rel_clip_thr,
+            n_prefill,
+            lf,
+            la,
+        )
+        .unwrap();
+        pass.memory_barrier().unwrap();
+        attention_m8_split(
+            &ctx,
+            &pass,
+            &tq,
+            &tk_cache,
+            &tv_cache,
+            &trel_tbl,
+            &tsink,
+            &tpart,
+            &tout_tbl,
+            Some(&tgate),
+            Some(&tqc),
+            n_step,
+            nh,
+            nkv,
+            n_prefill,
+            cap,
+            is_swa,
+            window,
+            ext,
+            qk_clip,
+            lf,
+            la,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+
+        let k16: Vec<f32> = k_all.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect();
+        let v16: Vec<f32> = v_all.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect();
+        let mut exp = vec![0.0f32; n_step * nh * hd];
+        let pos_k: Vec<usize> = (0..total).collect();
+        for r in 0..n_step {
+            let pos_q = n_prefill + r;
+            let tau = if lf > 0 { cref::log_scale_tau(pos_q, lf, la) } else { 1.0 };
+            for h in 0..nh {
+                let kh = h / (nh / nkv);
+                let k_head: Vec<f32> = (0..total)
+                    .flat_map(|t| k16[(t * nkv + kh) * hd..(t * nkv + kh + 1) * hd].iter().copied())
+                    .collect();
+                let v_head: Vec<f32> = (0..total)
+                    .flat_map(|t| v16[(t * nkv + kh) * hd..(t * nkv + kh + 1) * hd].iter().copied())
+                    .collect();
+                let q_raw = &q_step[(r * nh + h) * hd..(r * nh + h + 1) * hd];
+                let qv: Vec<f32> = cref::l2_clip(q_raw, Some(&q_clip[h * hd..(h + 1) * hd]), qk_clip)
+                    .into_iter()
+                    .map(|v| v * tau)
+                    .collect();
+                let r_raw = &r_step[(r * nh + h) * rel_len..(r * nh + h + 1) * rel_len];
+                let rv: Vec<f32> =
+                    cref::l2_clip(r_raw, Some(&rel_clip[h * rel_len..(h + 1) * rel_len]), rel_clip_thr)
+                        .into_iter()
+                        .map(|v| v * tau)
+                        .collect();
+                let rt: Vec<f32> = (0..ext)
+                    .map(|d| {
+                        let b = &rel_bias[d * rel_len..(d + 1) * rel_len];
+                        rv.iter().zip(b).map(|(x, y)| x * y).sum::<f32>()
+                    })
+                    .collect();
+                let mut o = cref::rel_sink_attention(
+                    &qv,
+                    &k_head,
+                    &v_head,
+                    &rt,
+                    sinks[r * nh + h],
+                    pos_q,
+                    &pos_k,
+                    if is_swa { Some(window) } else { None },
+                );
+                let g_slice = &gate[(r * nh + h) * hd..(r * nh + h + 1) * hd];
+                for (oi, &gi) in o.iter_mut().zip(g_slice) {
+                    *oi /= 1.0 + (-gi).exp();
+                }
+                exp[(r * nh + h) * hd..(r * nh + h + 1) * hd].copy_from_slice(&o);
+            }
+        }
+        assert_close(&tout_rel.to_f32().unwrap(), &exp, 5e-3, 5e-3);
+        assert_close(&tout_tbl.to_f32().unwrap(), &exp, 5e-3, 5e-3);
+    }
+}
+
+#[test]
+fn attention_m8_split_rel_decode_matches_verify_across_split_boundaries() {
+    let ctx = ctx();
+    if !attention_m8_split_supported(&ctx) {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(323);
+    let (nh, nkv, hd, rel_len, ext, window) = (16, 2, 128, 16, 64, 256);
+    let (qk_clip, rel_clip_thr, lf, la) = (22.627_417f32, 4.0f32, 128, 0.1f32);
+    let max_pos = 2052usize;
+    let k_all = f32s(&mut rng, max_pos * nkv * hd, -1.0, 1.0);
+    let v_all = f32s(&mut rng, max_pos * nkv * hd, -1.0, 1.0);
+    let q_clip = f32s(&mut rng, nh * hd, 0.5, 1.5);
+    let rel_bias = f32s(&mut rng, ext * rel_len, -0.3, 0.3);
+    let rel_clip = f32s(&mut rng, nh * rel_len, 0.5, 1.5);
+
+    let tk_cache = Tensor::zeros(&ctx, &[max_pos, nkv * hd], DType::F16).unwrap();
+    let tv_cache = Tensor::zeros(&ctx, &[max_pos, nkv * hd], DType::F16).unwrap();
+    let tk_in = Tensor::from_f32(&ctx, &k_all, &[max_pos, nkv * hd]).unwrap();
+    let tv_in = Tensor::from_f32(&ctx, &v_all, &[max_pos, nkv * hd]).unwrap();
+    let tqc = Tensor::from_f32(&ctx, &q_clip, &[nh, hd]).unwrap();
+    let tw_rb = QWeight::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&rel_bias),
+        GgmlType::F32,
+        rel_len,
+        ext,
+    )
+    .unwrap();
+    let trc = Tensor::from_f32(&ctx, &rel_clip, &[nh, rel_len]).unwrap();
+    let pass = ctx.begin_concurrent().unwrap();
+    kv_store(&ctx, &pass, &tk_in, &tv_in, &tk_cache, &tv_cache, max_pos, nkv * hd, 0, max_pos, false)
+        .unwrap();
+    pass.commit_wait().unwrap();
+
+    // Verify batch of 4 straddling the 2048-key (BK64 -> BK128) boundary must match decode(1).
+    let pos0 = 2046usize;
+    let rows = 4usize;
+    let q_v = f32s(&mut rng, rows * nh * hd, -2.0, 2.0);
+    let r_v = f32s(&mut rng, rows * nh * rel_len, -1.5, 1.5);
+    let s_v = f32s(&mut rng, rows * nh, -0.5, 0.5);
+    let g_v = f32s(&mut rng, rows * nh * hd, -2.0, 2.0);
+
+    let tq = Tensor::from_f32(&ctx, &q_v, &[rows, nh * hd]).unwrap();
+    let tr = Tensor::from_f32(&ctx, &r_v, &[rows, nh * rel_len]).unwrap();
+    let ts = Tensor::from_f32(&ctx, &s_v, &[rows, nh]).unwrap();
+    let tg = Tensor::from_f32(&ctx, &g_v, &[rows, nh * hd]).unwrap();
+    let tpart = Tensor::zeros(&ctx, &[rows, nh, ATTN_SPLIT_MAX_CHUNKS, 130], DType::F32).unwrap();
+    let tout_v = Tensor::zeros(&ctx, &[rows, nh * hd], DType::F32).unwrap();
+
+    let pass = ctx.begin_concurrent().unwrap();
+    attention_m8_split_rel(
+        &ctx, &pass, &tq, &tk_cache, &tv_cache, &tr, &tw_rb, Some(&trc), &ts, &tpart, &tout_v,
+        Some(&tg), Some(&tqc), rows, nh, nkv, pos0, max_pos, false, window, ext, qk_clip,
+        rel_clip_thr, lf, la,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    let got_v = tout_v.to_f32().unwrap();
+
+    let tout_1 = Tensor::zeros(&ctx, &[1, nh * hd], DType::F32).unwrap();
+    for r in 0..rows {
+        let q1 = tq.view(r * nh * hd, &[1, nh * hd]).unwrap();
+        let r1 = tr.view(r * nh * rel_len, &[1, nh * rel_len]).unwrap();
+        let s1 = ts.view(r * nh, &[1, nh]).unwrap();
+        let g1 = tg.view(r * nh * hd, &[1, nh * hd]).unwrap();
+        let pass = ctx.begin_concurrent().unwrap();
+        attention_m8_split_rel(
+            &ctx, &pass, &q1, &tk_cache, &tv_cache, &r1, &tw_rb, Some(&trc), &s1, &tpart, &tout_1,
+            Some(&g1), Some(&tqc), 1, nh, nkv, pos0 + r, max_pos, false, window, ext, qk_clip,
+            rel_clip_thr, lf, la,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        let got_1 = tout_1.to_f32().unwrap();
+        assert_close(&got_v[r * nh * hd..(r + 1) * nh * hd], &got_1, 1e-5, 1e-5);
+    }
+}
+
+#[test]
 fn attention_mu_split_matches_cpu_swa_and_global() {
     let ctx = ctx();
     if !ctx.matrix_units() {
