@@ -22,8 +22,10 @@ pub const QSA_SPLIT_BATCHED: usize = 256;
 pub const QSA_SPLIT_SMALL: usize = 64;
 /// Smallest split allowed (`LILY_QSA_SPLIT`); the scratch is sized for it.
 pub const QSA_SPLIT_MIN: usize = 32;
-/// Batches up to this many rows take the small-batch split plan.
-pub const QSA_SMALL_ROWS: usize = 4;
+/// Batches up to this many rows take the small-batch split plan (matches
+/// `GEMV_MAX_ROWS_WIDE` so speculative verify passes up to 7 drafts keep one
+/// uniform split plan across `m = 1..=8`).
+pub const QSA_SMALL_ROWS: usize = 8;
 /// Query heads the split kernel folds per K/V pass (`QSA_HPP` in the shader).
 pub const QSA_HEADS_PER_PASS: usize = 4;
 /// Threads of the per-query selection threadgroup.

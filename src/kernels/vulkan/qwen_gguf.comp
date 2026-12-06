@@ -80,6 +80,14 @@ void qg_init_iq4_lut() {
     barrier();
 }
 
+#if defined(KERNEL_qg_moe_gate_up2_iq4_xs) || defined(KERNEL_qg_moe_down2_iq4_xs)
+float qg_iq4_finish(vec4 s0, vec4 s1) {
+    precise vec4 st = s0 + s1;
+    precise float r = (st.x + st.y) + (st.z + st.w);
+    return r;
+}
+#endif
+
 float qg_dot_iq4_xs(uint64_t row, uint t, in vec4 xv[8]) {
     const uint64_t b = row + uint64_t(t >> 3u) * 136u;
     const uint ib = t & 7u;
@@ -89,7 +97,7 @@ float qg_dot_iq4_xs(uint64_t row, uint t, in vec4 xv[8]) {
     const uint ls = ((hdr.y >> (4u * ib)) & 0xfu) | (((sh >> (2u * ib)) & 3u) << 4u);
     const float dl = d * float(int(ls) - 32);
     const uvec4 qv = U32x4(b + 8u + 16u * ib).v[0];
-#ifdef KERNEL_qg_moe_gate_up2_iq4_xs
+#if defined(KERNEL_qg_moe_gate_up2_iq4_xs) || defined(KERNEL_qg_moe_down2_iq4_xs)
     vec4 s0 = vec4(0.0), s1 = vec4(0.0);
     [[unroll]] for (uint g = 0u; g < 4u; g++) {
         const uint word = qv[g];
@@ -102,8 +110,7 @@ float qg_dot_iq4_xs(uint64_t row, uint t, in vec4 xv[8]) {
         s0 = fma(w0, xv[g], s0);
         s1 = fma(w1, xv[g + 4u], s1);
     }
-    const vec4 st = s0 + s1;
-    return (st.x + st.y) + (st.z + st.w);
+    return qg_iq4_finish(s0, s1);
 #else
     float acc = 0.0;
     [[unroll]] for (uint g = 0u; g < 4u; g++) {

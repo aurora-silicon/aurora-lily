@@ -1666,6 +1666,84 @@ fn sdpa_prefill_tiled_matches_cpu_and_boundary() {
     check_sdpa_prefill_with(tiled, 129, 16, 2, 256, 256, 33, 108);
 }
 
+/// Split-K Q8 causal attention (`sdpa_rows_split_q8` +
+/// `sdpa_rows_split_combine_bits`) matches `kv_dequant_q8 + sdpa_prefill`
+/// across odd/even row counts, split boundaries (63/64/65), and multi-split
+/// contexts, including GPU-supplied positions.
+#[cfg(target_os = "linux")]
+#[test]
+fn sdpa_rows_split_q8_matches_prefill_across_rows_and_boundaries() {
+    let ctx = MetalContext::new().expect("metal context");
+    let (nq, kvh, d) = (16usize, 2usize, 256usize);
+    let scale = (d as f32).recip().sqrt();
+    let mut rng = StdRng::seed_from_u64(4242);
+    for &(m, base, max_seq) in &[
+        (1usize, 0usize, 64usize),
+        (2, 63, 128),
+        (3, 62, 128),
+        (4, 64, 128),
+        (5, 190, 256),
+        (8, 512, 520),
+    ] {
+        let len = base + m;
+        let q_f32 = cpu_ref::round_bf16(
+            &(0..m * nq * d).map(|_| rng.gen_range(-0.5f32..0.5)).collect::<Vec<_>>(),
+        );
+        let k_f32 = cpu_ref::round_bf16(
+            &(0..kvh * max_seq * d)
+                .map(|_| rng.gen_range(-0.5f32..0.5))
+                .collect::<Vec<_>>(),
+        );
+        let v_f32 = cpu_ref::round_bf16(
+            &(0..kvh * max_seq * d)
+                .map(|_| rng.gen_range(-0.5f32..0.5))
+                .collect::<Vec<_>>(),
+        );
+        let (k_q8, k_bf16) = q8_cache_of(&ctx, &k_f32, (kvh, max_seq, d), len);
+        let (v_q8, v_bf16) = q8_cache_of(&ctx, &v_f32, (kvh, max_seq, d), len);
+        let q = Tensor::from_f32_as_bf16(&ctx, &q_f32, &[m, nq, d]).expect("q");
+        let out_ref = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out_ref");
+        let out_q8 = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out_q8");
+        let scratch = Tensor::zeros(
+            &ctx,
+            &[sdpa_rows_split_q8_scratch_numel(m, nq, d, max_seq)],
+            DType::F32,
+        )
+        .expect("scratch");
+        let pos_buf =
+            Tensor::from_bytes(&ctx, &(base as u32).to_ne_bytes(), &[1], DType::U32)
+                .expect("pos");
+        let pass = ctx.begin().expect("pass");
+        sdpa_prefill(&ctx, &pass, &q, &k_bf16, &v_bf16, &out_ref, base, scale)
+            .expect("prefill");
+        sdpa_rows_split_q8(
+            &ctx,
+            &pass,
+            &q,
+            &k_q8,
+            &v_q8,
+            &out_q8,
+            Pos::gpu(&pos_buf, 0, max_seq - m),
+            scale,
+            &scratch,
+        )
+        .expect("split_q8");
+        pass.commit_wait().expect("commit");
+        let got = out_q8.to_f32().expect("got");
+        let exp = out_ref.to_f32().expect("exp");
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "m={m} base={base}: non-finite output"
+        );
+        let max_diff =
+            got.iter().zip(&exp).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 0.02,
+            "m={m} base={base}: max diff {max_diff} exceeds tolerance"
+        );
+    }
+}
+
 /// Cooperative-matrix 8x8x8 BF16 -> F32 causal prompt attention
 /// (`sdpa_prefill_m8`) against the CPU reference across partial/full tiles,
 /// group sizes 1..=8, nonzero bases, and exact cache fills.
