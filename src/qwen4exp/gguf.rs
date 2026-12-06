@@ -2246,6 +2246,42 @@ pub fn load(
     let ane_surface_bytes = ane_prefill.as_ref().map_or(0u64, |a| a.surface_bytes);
     #[cfg(not(target_os = "linux"))]
     let ane_surface_bytes = 0u64;
+    #[cfg(target_os = "linux")]
+    let mut allow_draft_head = if loads_mtp
+        && let Ok(t) = g.require("output.weight")
+        && matches!(
+            t.ty,
+            GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Bf16 | GgmlType::F16
+        )
+        && t.row_len().is_multiple_of(64)
+        && (t.ty != GgmlType::Q6K || t.row_len().is_multiple_of(256))
+    {
+        if let Some(limit) = memory_limit {
+            let store = GgufExpertStore::open(&g, config)?;
+            let fixed = base_resident_bytes
+                .saturating_add(scratch_reserve)
+                .saturating_add(plan_session);
+            let avail = limit.saturating_sub(fixed);
+            // Under tight SSD expert streaming (< 70% experts resident), keep
+            // the 4-bit draft head's ~270 MiB for extra resident experts.
+            avail.saturating_mul(10) >= store.total_expert_bytes().saturating_mul(7)
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    #[cfg(target_os = "linux")]
+    let draft_head_bytes = if allow_draft_head
+        && let Ok(t) = g.require("output.weight")
+    {
+        (t.rows() * (t.row_len() / 2) + t.rows() * (t.row_len() / 64) * 4) as u64
+    } else {
+        0
+    };
+    #[cfg(not(target_os = "linux"))]
+    let draft_head_bytes = 0u64;
+    let base_resident_bytes = base_resident_bytes.saturating_add(draft_head_bytes);
     let mut resident_bytes = base_resident_bytes.saturating_add(ane_surface_bytes);
 
     let plan_buckets =
@@ -2386,6 +2422,11 @@ pub fn load(
             };
             let chosen: usize = bucket_slots.iter().sum();
             let total_slices = config.num_hidden_layers * config.num_experts;
+            #[cfg(target_os = "linux")]
+            {
+                allow_draft_head &=
+                    chosen.saturating_mul(10) >= total_slices.saturating_mul(7);
+            }
             let slab_bytes: u64 = bucket_slots
                 .iter()
                 .zip(store.buckets())
@@ -2550,8 +2591,8 @@ pub fn load(
     let lm_head = mapped.lin(&["output.weight"])?;
     lm_head.expect_features(config.vocab_size, config.hidden_size, "output")?;
     #[cfg(target_os = "linux")]
-    if let (Some(mtp), LinearWeights::Gguf(g)) = (mtp.as_mut(), &lm_head)
-        && expert_cache.is_none()
+    if allow_draft_head
+        && let (Some(mtp), LinearWeights::Gguf(g)) = (mtp.as_mut(), &lm_head)
         && mtp.lm_head.is_none()
         && g.parts.len() == 1
     {
@@ -2564,7 +2605,8 @@ pub fn load(
         {
             let draft_bytes =
                 (p.rows * (p.cols / 2) + p.rows * (p.cols / 64) * 4) as u64;
-            if probe_gpu_headroom(ctx, draft_bytes + (512 << 20)).is_ok() {
+            let margin = if expert_cache.is_some() { 256 << 20 } else { 512 << 20 };
+            if probe_gpu_headroom(ctx, draft_bytes + margin).is_ok() {
                 mtp.lm_head = Some(LinearWeights::Affine(
                     crate::kernels::qwen_gguf::quantize_affine_q4_g64(ctx, p)?,
                 ));

@@ -54,6 +54,12 @@ pub struct AdaptiveDepth {
     /// truncation depth `k`.
     ewma_acc: f64,
     ewma_trials: f64,
+    /// Separate acceptance estimate for neural MTP steps only (excluding
+    /// context-copy steps), used by [`ContextCopy`] to decide whether neural
+    /// predictions outperform prompt copying.
+    mtp_alpha: f64,
+    mtp_ewma_acc: f64,
+    mtp_ewma_trials: f64,
     step_ms: Vec<Option<f64>>,
     /// Marginal fractional cost per additional draft token relative to a
     /// 1-draft step, refined online as multiple depths are observed.
@@ -80,6 +86,9 @@ impl AdaptiveDepth {
             alpha: 0.78,
             ewma_acc: 3.12,
             ewma_trials: 4.0,
+            mtp_alpha: 0.78,
+            mtp_ewma_acc: 3.12,
+            mtp_ewma_trials: 4.0,
             step_ms: vec![None; max_drafts + 1],
             slope: 0.12,
             steps_since_change: 0,
@@ -101,6 +110,12 @@ impl AdaptiveDepth {
     /// Current per-token acceptance probability estimate (`0.0..=1.0`).
     pub fn alpha(&self) -> f64 {
         self.alpha
+    }
+
+    /// Current per-token acceptance probability estimate for neural MTP steps
+    /// only (`0.0..=1.0`), unaffected by context-copy hits.
+    pub fn mtp_alpha(&self) -> f64 {
+        self.mtp_alpha
     }
 
     /// Expected emitted tokens per verify step for `k` drafts at acceptance `alpha`:
@@ -141,7 +156,21 @@ impl AdaptiveDepth {
     /// `accepted` confirmed, taking `step_ms` milliseconds) and returns the
     /// draft depth to request for the next step.
     pub fn observe(&mut self, proposed: usize, accepted: usize, step_ms: f64) -> usize {
-        if !self.enabled || proposed == 0 {
+        self.observe_step(proposed, accepted, step_ms, false)
+    }
+
+    /// Like [`Self::observe`], distinguishing context-copy steps (`from_copy`)
+    /// from neural MTP steps: copy steps still update overall acceptance,
+    /// latency estimates and depth scaling (so sustained verbatim copies climb
+    /// to `max_drafts`), while leaving [`Self::mtp_alpha`] unpolluted.
+    pub fn observe_step(
+        &mut self,
+        proposed: usize,
+        accepted: usize,
+        step_ms: f64,
+        from_copy: bool,
+    ) -> usize {
+        if proposed == 0 {
             return self.current;
         }
         let proposed_clamped = proposed.min(self.max_drafts);
@@ -161,6 +190,16 @@ impl AdaptiveDepth {
         self.ewma_acc = DECAY * self.ewma_acc + accepted as f64;
         self.ewma_trials = DECAY * self.ewma_trials + trials;
         self.alpha = (self.ewma_acc / self.ewma_trials.max(1e-6)).clamp(0.05, 0.99);
+        if !from_copy {
+            self.mtp_ewma_acc = DECAY * self.mtp_ewma_acc + accepted as f64;
+            self.mtp_ewma_trials = DECAY * self.mtp_ewma_trials + trials;
+            self.mtp_alpha =
+                (self.mtp_ewma_acc / self.mtp_ewma_trials.max(1e-6)).clamp(0.05, 0.99);
+        }
+
+        if !self.enabled {
+            return self.current;
+        }
 
         // 2. Update per-depth step latency EWMA (ignoring outliers > 4x anchor).
         if step_ms.is_finite() && step_ms > 0.01 {

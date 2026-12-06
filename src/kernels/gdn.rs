@@ -805,6 +805,54 @@ pub fn conv_window_rollback_if_lt<'t>(
     )
 }
 
+/// Batched [`conv_window_rollback_if_lt`] across `count` independent layers of
+/// identical `(c, s)` whose `(win_in, x, win_out)` 64-bit GPU addresses sit in
+/// `ptrs` as `3 * count` little-endian `u64` entries (`U32[6 * count]`).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn conv_window_rollback_batched_if_lt<'t>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    ptrs: &Tensor,
+    count: usize,
+    c: usize,
+    s: usize,
+    n: impl Into<Pos<'t>>,
+    skip_n: usize,
+) -> Result<()> {
+    let n = n.into();
+    ensure!(
+        count > 0
+            && c > 0
+            && c.is_multiple_of(4)
+            && s > 0
+            && ptrs.dtype() == DType::U32
+            && ptrs.numel() >= 6 * count,
+        "conv_window_rollback_batched_if_lt invalid shape count={count} c={c} s={s}"
+    );
+    let c4 = c / 4;
+    let pipeline = ctx.pipeline(
+        "conv_window_rollback_batched_vec4_bf16",
+        SOURCE,
+        MslVersion::V3_1,
+    )?;
+    pass.dispatch_with(
+        &pipeline,
+        &[ptrs.binding()],
+        &[
+            Param::U32(c as u32),
+            Param::U32(s as u32),
+            n.param(),
+            Param::U32(skip_n as u32),
+            Param::U32(count as u32),
+        ],
+        Grid::Threads {
+            grid: (c4, count, 1),
+            threadgroup: (256.min(c4), 1, 1),
+        },
+    )
+}
+
 /// Causal conv1d + SiLU over `[M, C]`; separate window buffers avoid tile races.
 pub fn conv1d_prefill(
     ctx: &MetalContext,

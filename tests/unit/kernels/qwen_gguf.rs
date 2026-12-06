@@ -1908,6 +1908,13 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_hc_up_mix_hn_q8_0_i8_m4",
         "qg_hc_up_mix_hn_q8_0_i8_m6",
         "qg_hc_up_mix_hn_q8_0_i8_m8",
+        "qg_hc_up_mix_hn_bf16_m3",
+        "qg_hc_up_mix_hn_bf16_m4",
+        "qg_hc_up_mix_hn_bf16_m6",
+        "qg_hc_up_mix_hn_bf16_m8",
+        "qg_g16_moe_gate_up_grouped_q8_0_i8",
+        "qg_g16_moe_down_grouped_q8_0_i8",
+        "qg_g16_gemv_q4_g64_sets_m1",
         "qg_quantize_affine_q4_g64_q6_k",
         "qg_quantize_affine_q4_g64_q8_0",
         "qg_quantize_affine_q4_g64_bf16",
@@ -2949,8 +2956,12 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
         (GgmlType::Iq4Xs, GgmlType::Q4K, 130usize),
         (GgmlType::Q4K, GgmlType::Q5K, 130usize),
         (GgmlType::Q5K, GgmlType::Iq4Xs, 130usize),
+        (GgmlType::Q8_0, GgmlType::Q8_0, 130usize),
     ] {
-        assert!(moe_verify_grouped_supports(gu_ty, down_ty));
+        if (gu_ty == GgmlType::Q8_0 || down_ty == GgmlType::Q8_0) && !ctx.shader_int8() {
+            continue;
+        }
+        assert!(moe_verify_grouped_supports_ctx(&ctx, gu_ty, down_ty));
         let raw_g = random_blocks(&mut rng, gu_ty, experts * ff * k);
         let raw_u = random_blocks(&mut rng, gu_ty, experts * ff * k);
         let raw_d = random_blocks(&mut rng, down_ty, experts * h * ff);
@@ -5942,94 +5953,152 @@ fn hc_read_fast_q8_0_matches_unfused_across_m3_to_m8() {
     let (_, norm_t) = bf16_input(&ctx, &mut rng, wide);
     let down_raw = random_blocks(&mut rng, GgmlType::Q8_0, r_dim * wide);
     let inj_raw = random_blocks(&mut rng, GgmlType::Q8_0, g * wide);
-    let up_raw = random_blocks(&mut rng, GgmlType::Q8_0, wide * r_dim);
     let down = QWeight::from_bytes(&ctx, &down_raw, GgmlType::Q8_0, wide, r_dim).unwrap();
     let inj = QWeight::from_bytes(&ctx, &inj_raw, GgmlType::Q8_0, wide, g).unwrap();
-    let up = QWeight::from_bytes(&ctx, &up_raw, GgmlType::Q8_0, r_dim, wide).unwrap();
 
-    for m in [3usize, 4, 5, 6, 8] {
-        for with_branch in [false, true] {
-            let (hyper_v, hyper_ref) = bf16_input(&ctx, &mut rng, m * wide);
-            let hyper_fast = Tensor::from_f32_as_bf16(&ctx, &hyper_v, &[m, wide]).unwrap();
-            let (_, branch) = bf16_input(&ctx, &mut rng, m * h);
-            let (prev_inj_v, out_inj_ref) = bf16_input(&ctx, &mut rng, m * g);
-            let out_inj_fast =
-                Tensor::from_f32_as_bf16(&ctx, &prev_inj_v, &[m, g]).unwrap();
+    for up_ty in [GgmlType::Q8_0, GgmlType::Bf16] {
+        let up_raw = random_blocks(&mut rng, up_ty, wide * r_dim);
+        let up = QWeight::from_bytes(&ctx, &up_raw, up_ty, r_dim, wide).unwrap();
+        for m in [1usize, 2, 3, 4, 5, 6, 8] {
+            for with_branch in [false, true] {
+                let (hyper_v, hyper_ref) = bf16_input(&ctx, &mut rng, m * wide);
+                let hyper_fast = Tensor::from_f32_as_bf16(&ctx, &hyper_v, &[m, wide]).unwrap();
+                let (_, branch) = bf16_input(&ctx, &mut rng, m * h);
+                let (prev_inj_v, out_inj_ref) = bf16_input(&ctx, &mut rng, m * g);
+                let out_inj_fast =
+                    Tensor::from_f32_as_bf16(&ctx, &prev_inj_v, &[m, g]).unwrap();
 
-            // Reference: exact unfused BF16-`out_hn` HC pipeline.
-            let hn_ref = Tensor::zeros(&ctx, &[m, wide], DType::BF16).unwrap();
-            let down_ref = Tensor::zeros(&ctx, &[m, r_dim], DType::BF16).unwrap();
-            let act_ref = Tensor::zeros(&ctx, &[m, r_dim], DType::BF16).unwrap();
-            let up_ref = Tensor::zeros(&ctx, &[m, wide], DType::BF16).unwrap();
-            let mixed_ref = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
-            run(&ctx, |p| {
-                if with_branch {
-                    crate::kernels::hc::hc_inject_bf16(
-                        &ctx, p, &hyper_ref, &branch, &out_inj_ref, h, g,
+                // Reference: exact unfused BF16-`out_hn` HC pipeline.
+                let hn_ref = Tensor::zeros(&ctx, &[m, wide], DType::BF16).unwrap();
+                let down_ref = Tensor::zeros(&ctx, &[m, r_dim], DType::BF16).unwrap();
+                let act_ref = Tensor::zeros(&ctx, &[m, r_dim], DType::BF16).unwrap();
+                let up_ref = Tensor::zeros(&ctx, &[m, wide], DType::BF16).unwrap();
+                let mixed_ref = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+                run(&ctx, |p| {
+                    if with_branch {
+                        crate::kernels::hc::hc_inject_bf16(
+                            &ctx, p, &hyper_ref, &branch, &out_inj_ref, h, g,
+                        )
+                        .unwrap();
+                        p.level_barrier(&[&hyper_ref]).unwrap();
+                    }
+                    crate::kernels::hc::rmsnorm_grouped_bf16(
+                        &ctx, p, &hyper_ref, &norm_t, &hn_ref, h, g, eps, w_bias,
                     )
                     .unwrap();
-                    p.level_barrier(&[&hyper_ref]).unwrap();
-                }
-                crate::kernels::hc::rmsnorm_grouped_bf16(
-                    &ctx, p, &hyper_ref, &norm_t, &hn_ref, h, g, eps, w_bias,
-                )
-                .unwrap();
-                p.level_barrier(&[&hn_ref]).unwrap();
-                gemv(&ctx, p, &down, &hn_ref, &down_ref, m).unwrap();
-                gemv(&ctx, p, &inj, &hn_ref, &out_inj_ref, m).unwrap();
-                p.level_barrier(&[&down_ref, &out_inj_ref]).unwrap();
-                crate::kernels::hc::silu_scaled_bf16(&ctx, p, &down_ref, &act_ref, inv_g)
-                    .unwrap();
-                p.level_barrier(&[&act_ref]).unwrap();
-                gemv(&ctx, p, &up, &act_ref, &up_ref, m).unwrap();
-                p.level_barrier(&[&up_ref]).unwrap();
-                crate::kernels::hc::hc_mix_bf16(&ctx, p, &up_ref, &hn_ref, &mixed_ref, h, g)
-                    .unwrap();
-            });
+                    p.level_barrier(&[&hn_ref]).unwrap();
+                    gemv(&ctx, p, &down, &hn_ref, &down_ref, m).unwrap();
+                    gemv(&ctx, p, &inj, &hn_ref, &out_inj_ref, m).unwrap();
+                    p.level_barrier(&[&down_ref, &out_inj_ref]).unwrap();
+                    crate::kernels::hc::silu_scaled_bf16(&ctx, p, &down_ref, &act_ref, inv_g)
+                        .unwrap();
+                    p.level_barrier(&[&act_ref]).unwrap();
+                    gemv(&ctx, p, &up, &act_ref, &up_ref, m).unwrap();
+                    p.level_barrier(&[&up_ref]).unwrap();
+                    crate::kernels::hc::hc_mix_bf16(&ctx, p, &up_ref, &hn_ref, &mixed_ref, h, g)
+                        .unwrap();
+                });
 
-            let out_hn = Tensor::zeros(&ctx, &[m, wide], DType::BF16).unwrap();
-            let out_act = Tensor::zeros(&ctx, &[m, r_dim], DType::BF16).unwrap();
-            let mixed_fast = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
-            run(&ctx, |p| {
-                hc_read_fast_q8_0(
-                    &ctx,
-                    p,
-                    &hyper_fast,
-                    with_branch.then_some(&branch),
-                    &norm_t,
-                    &down,
-                    Some(&inj),
-                    &up,
-                    &out_hn,
-                    &out_act,
-                    &out_inj_fast,
-                    &mixed_fast,
-                    h,
-                    g,
-                    eps,
-                    w_bias,
-                    m,
-                )
-                .unwrap();
-            });
+                let out_hn = Tensor::zeros(&ctx, &[m, wide], DType::BF16).unwrap();
+                let out_act = Tensor::zeros(&ctx, &[m, r_dim], DType::BF16).unwrap();
+                let mixed_fast = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+                run(&ctx, |p| {
+                    hc_read_fast_q8_0(
+                        &ctx,
+                        p,
+                        &hyper_fast,
+                        with_branch.then_some(&branch),
+                        &norm_t,
+                        &down,
+                        Some(&inj),
+                        &up,
+                        &out_hn,
+                        &out_act,
+                        &out_inj_fast,
+                        &mixed_fast,
+                        h,
+                        g,
+                        eps,
+                        w_bias,
+                        m,
+                    )
+                    .unwrap();
+                });
 
-            assert_close(
-                &mixed_fast.to_f32().unwrap(),
-                &mixed_ref.to_f32().unwrap(),
-                5e-3,
-                5e-3,
-            );
-            assert_close(
-                &out_inj_fast.to_f32().unwrap(),
-                &out_inj_ref.to_f32().unwrap(),
-                5e-3,
-                5e-3,
-            );
-            assert_eq!(
-                hyper_fast.to_f32().unwrap(),
-                hyper_ref.to_f32().unwrap(),
-                "hc_read_fast_q8_0 hyper update mismatch m={m} branch={with_branch}"
-            );
+                assert_close(
+                    &mixed_fast.to_f32().unwrap(),
+                    &mixed_ref.to_f32().unwrap(),
+                    5e-3,
+                    5e-3,
+                );
+                assert_close(
+                    &out_inj_fast.to_f32().unwrap(),
+                    &out_inj_ref.to_f32().unwrap(),
+                    5e-3,
+                    5e-3,
+                );
+                assert_eq!(
+                    hyper_fast.to_f32().unwrap(),
+                    hyper_ref.to_f32().unwrap(),
+                    "hc_read_fast_q8_0 hyper update mismatch up={up_ty:?} m={m} branch={with_branch}"
+                );
+            }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gemv_affine_q4_g64_sets_matches_quant_gemv() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x9464_1337);
+    let (n0, n1, k) = (99usize, 37usize, 512usize);
+    let (_, x) = bf16_input(&ctx, &mut rng, k);
+    let raw0 = random_blocks(&mut rng, GgmlType::Q8_0, n0 * k);
+    let raw1 = random_blocks(&mut rng, GgmlType::Q8_0, n1 * k);
+    let qw0 = QWeight::from_bytes(&ctx, &raw0, GgmlType::Q8_0, k, n0).unwrap();
+    let qw1 = QWeight::from_bytes(&ctx, &raw1, GgmlType::Q8_0, k, n1).unwrap();
+    let q0 = quantize_affine_q4_g64(&ctx, &qw0).unwrap();
+    let q1 = quantize_affine_q4_g64(&ctx, &qw1).unwrap();
+
+    let ref0 = Tensor::zeros(&ctx, &[n0], DType::F32).unwrap();
+    let ref1 = Tensor::zeros(&ctx, &[n1], DType::F32).unwrap();
+    let fast0 = Tensor::zeros(&ctx, &[n0], DType::F32).unwrap();
+    let fast1 = Tensor::zeros(&ctx, &[n1], DType::F32).unwrap();
+    run(&ctx, |p| {
+        crate::kernels::quant::gemv_quant(&ctx, p, &q0, &x, &ref0).unwrap();
+        crate::kernels::quant::gemv_quant(&ctx, p, &q1, &x, &ref1).unwrap();
+        gemv_affine_q4_g64_sets(&ctx, p, &x, &[(&q0, &fast0), (&q1, &fast1)]).unwrap();
+    });
+    assert_close(&fast0.to_f32().unwrap(), &ref0.to_f32().unwrap(), 1e-4, 1e-4);
+    assert_close(&fast1.to_f32().unwrap(), &ref1.to_f32().unwrap(), 1e-4, 1e-4);
+
+    // Indirect dispatch with active vs zeroed workgroups.
+    let ind_on = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&[
+            gemv_affine_q4_g64_sets_groups_x(&[(&q0, &fast0)]) as u32,
+            1u32,
+            1u32,
+        ]),
+        &[3],
+        DType::U32,
+    )
+    .unwrap();
+    let ind_off = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&[0u32, 1u32, 1u32]),
+        &[3],
+        DType::U32,
+    )
+    .unwrap();
+    let out_on = Tensor::zeros(&ctx, &[n0], DType::F32).unwrap();
+    let out_off = Tensor::from_f32(&ctx, &vec![42.0f32; n0], &[n0]).unwrap();
+    run(&ctx, |p| {
+        gemv_affine_q4_g64_sets_indirect(&ctx, p, &x, &[(&q0, &out_on)], &ind_on).unwrap();
+        gemv_affine_q4_g64_sets_indirect(&ctx, p, &x, &[(&q0, &out_off)], &ind_off)
+            .unwrap();
+    });
+    assert_close(&out_on.to_f32().unwrap(), &ref0.to_f32().unwrap(), 1e-4, 1e-4);
+    assert!(out_off.to_f32().unwrap().iter().all(|&v| v == 42.0));
 }

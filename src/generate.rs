@@ -361,7 +361,7 @@ fn speculate_checkpointed<M: LanguageModel>(
     let mtp_init =
         model.draft_initial(ctx, state, scratch, last, init_k, params, tokens.len())?;
     let (mut proposals, mut used_copy) = if greedy {
-        copy_drafter.merge_greedy_with_alpha(&mtp_init, init_k, adaptive.alpha())
+        copy_drafter.merge_greedy_with_alpha(&mtp_init, init_k, adaptive.mtp_alpha())
     } else {
         (mtp_init, false)
     };
@@ -462,7 +462,7 @@ fn speculate_checkpointed<M: LanguageModel>(
                 tokens.len(),
             )?;
             (proposals, used_copy) = if greedy {
-                copy_drafter.merge_greedy_with_alpha(&mtp, k, adaptive.alpha())
+                copy_drafter.merge_greedy_with_alpha(&mtp, k, adaptive.mtp_alpha())
             } else {
                 (mtp, false)
             };
@@ -480,17 +480,13 @@ fn speculate_checkpointed<M: LanguageModel>(
                     used_copy,
                     proposed_len,
                     kept,
-                    adaptive.alpha(),
+                    adaptive.mtp_alpha(),
                 );
                 if checkpoints.as_mut().is_some_and(|c| c.due(rest)) {
                     model
                         .finish_speculation(ctx, state, scratch, kept, false, draft)?;
                     let step_ms = step_started.elapsed().as_secs_f64() * 1e3;
-                    let k = if used_copy {
-                        adaptive.depth()
-                    } else {
-                        adaptive.observe(proposed_len, kept, step_ms)
-                    };
+                    let k = adaptive.observe_step(proposed_len, kept, step_ms, used_copy);
                     ensure!(
                         state.pos() == rest,
                         "speculation came to rest at {} instead of {rest}",
@@ -509,7 +505,11 @@ fn speculate_checkpointed<M: LanguageModel>(
                         tokens.len(),
                     )?;
                     (proposals, used_copy) = if greedy {
-                        copy_drafter.merge_greedy_with_alpha(&mtp, k, adaptive.alpha())
+                        copy_drafter.merge_greedy_with_alpha(
+                            &mtp,
+                            k,
+                            adaptive.mtp_alpha(),
+                        )
                     } else {
                         (mtp, false)
                     };
@@ -518,11 +518,13 @@ fn speculate_checkpointed<M: LanguageModel>(
                 let mtp =
                     model.finish_speculation(ctx, state, scratch, kept, true, draft)?;
                 let step_ms = step_started.elapsed().as_secs_f64() * 1e3;
-                if !used_copy {
-                    adaptive.observe(proposed_len, kept, step_ms);
-                }
+                adaptive.observe_step(proposed_len, kept, step_ms, used_copy);
                 (proposals, used_copy) = if greedy {
-                    copy_drafter.merge_greedy_with_alpha(&mtp, next_k, adaptive.alpha())
+                    copy_drafter.merge_greedy_with_alpha(
+                        &mtp,
+                        next_k,
+                        adaptive.mtp_alpha(),
+                    )
                 } else {
                     (mtp, false)
                 };

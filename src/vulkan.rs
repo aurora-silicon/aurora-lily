@@ -3660,6 +3660,7 @@ impl MetalContext {
             short: Cell::new(false),
             slot: RefCell::new(slot),
             on_abandon: RefCell::new(AbandonHooks::default()),
+            indirect_gate: RefCell::new(None),
             trace,
             trace_ns: Cell::new((0, 0)),
         })
@@ -4017,6 +4018,13 @@ impl Drop for AbandonHooks {
     }
 }
 
+struct IndirectGate {
+    buf: vk::Buffer,
+    offset: usize,
+    cap: usize,
+    specs: Vec<[u32; 3]>,
+}
+
 /// A batch of GPU work.
 pub struct ComputePass<'a> {
     ctx: &'a MetalContext,
@@ -4034,6 +4042,11 @@ pub struct ComputePass<'a> {
     short: Cell<bool>,
     slot: RefCell<Slot>,
     on_abandon: RefCell<AbandonHooks>,
+    /// Optional scoped indirect-dispatch gate: redirects every subsequent
+    /// [`Self::dispatch_with`] to `vkCmdDispatchIndirect` at consecutive
+    /// 12-byte slots of `buf` and records each dispatch's `(gx, gy, gz)` for
+    /// the caller to write into the gate spec table before commit.
+    indirect_gate: RefCell<Option<IndirectGate>>,
     /// The pass's number in the trace, and the nanoseconds its encoding
     /// spent in the driver's recording calls and in `dispatch_with`.
     trace: u64,
@@ -4263,6 +4276,41 @@ impl<'a> ComputePass<'a> {
         self.label.set(label);
     }
 
+    /// Starts an indirect-dispatch gated region backed by `cap` consecutive
+    /// 3-word `[gx, gy, gz]` command slots at `indirect`. Every subsequent
+    /// [`Self::dispatch_with`] / [`Self::dispatch_at`] emits
+    /// `vkCmdDispatchIndirect` from the next slot and records its host grid
+    /// triple, returned by [`Self::end_indirect_gate`].
+    pub fn begin_indirect_gate(
+        &self,
+        indirect: (&GpuBuffer, usize),
+        cap: usize,
+    ) -> Result<()> {
+        ensure!(
+            self.indirect_gate.borrow().is_none(),
+            "nested indirect gate region"
+        );
+        ensure!(
+            indirect.1.is_multiple_of(4) && indirect.1 + cap * 12 <= indirect.0.length(),
+            "indirect gate buffer too small for {cap} slots at byte {} (len {})",
+            indirect.1,
+            indirect.0.length()
+        );
+        *self.indirect_gate.borrow_mut() = Some(IndirectGate {
+            buf: indirect.0.buffer,
+            offset: indirect.1,
+            cap,
+            specs: Vec::with_capacity(cap.min(64)),
+        });
+        Ok(())
+    }
+
+    /// Ends the active indirect-dispatch gated region and returns the recorded
+    /// `[gx, gy, gz]` triples in dispatch order.
+    pub fn end_indirect_gate(&self) -> Vec<[u32; 3]> {
+        self.indirect_gate.borrow_mut().take().map_or_else(Vec::new, |g| g.specs)
+    }
+
     /// Encodes one kernel dispatch with a byte offset per buffer binding.
     /// Every param is a host constant; see [`Self::dispatch_with`].
     pub fn dispatch_at(
@@ -4366,6 +4414,25 @@ impl<'a> ComputePass<'a> {
             push[PUSH_HEADER..PUSH_HEADER + 8 * bound]
                 .copy_from_slice(bytemuck::cast_slice(&table[..bound]));
             let push = &push[..PUSH_HEADER + 8 * bound];
+            let gate_slot = {
+                let mut gate_opt = self.indirect_gate.borrow_mut();
+                if let Some(gate) = gate_opt.as_mut() {
+                    ensure!(
+                        gate.specs.len() < gate.cap,
+                        "indirect gate exceeded {} slots",
+                        gate.cap
+                    );
+                    let slot = gate.specs.len();
+                    gate.specs.push([
+                        groups.0 as u32,
+                        groups.1 as u32,
+                        groups.2 as u32,
+                    ]);
+                    Some((gate.buf, (gate.offset + slot * 12) as u64))
+                } else {
+                    None
+                }
+            };
             let recording = tracing.then(Instant::now);
             // SAFETY: the command buffer is recording; the pipeline and its
             // layout are the device's.
@@ -4385,12 +4452,16 @@ impl<'a> ComputePass<'a> {
                     0,
                     push,
                 );
-                device.cmd_dispatch(
-                    seg.cmd,
-                    groups.0 as u32,
-                    groups.1 as u32,
-                    groups.2 as u32,
-                );
+                if let Some((ind_buf, ind_off)) = gate_slot {
+                    device.cmd_dispatch_indirect(seg.cmd, ind_buf, ind_off);
+                } else {
+                    device.cmd_dispatch(
+                        seg.cmd,
+                        groups.0 as u32,
+                        groups.1 as u32,
+                        groups.2 as u32,
+                    );
+                }
             }
             if serial {
                 barrier(device, seg.cmd);

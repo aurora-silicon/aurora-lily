@@ -656,7 +656,17 @@ impl Qwen4ExpModel {
                 let out1 = logits.view(0, &[vocab])?;
                 match head {
                     LinearWeights::Affine(q) => {
-                        let gx = crate::kernels::quant::gemv_quant_groups_x(q)?;
+                        let fast_q4 = q.bits == 4
+                            && q.group_size == 64
+                            && q.in_features().is_multiple_of(64)
+                            && x1.binding().1.is_multiple_of(16);
+                        let gx = if fast_q4 {
+                            crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets_groups_x(
+                                &[(q, &out1)],
+                            )
+                        } else {
+                            crate::kernels::quant::gemv_quant_groups_x(q)?
+                        };
                         crate::kernels::spec::spec_draft_gate_indirect(
                             ctx,
                             pass,
@@ -668,9 +678,19 @@ impl Qwen4ExpModel {
                             &ind,
                         )?;
                         pass.level_barrier(&[&sp.draft_indirect])?;
-                        crate::kernels::quant::gemv_quant_indirect(
-                            ctx, pass, q, &x1, &out1, &ind,
-                        )?;
+                        if fast_q4 {
+                            crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets_indirect(
+                                ctx,
+                                pass,
+                                &x1,
+                                &[(q, &out1)],
+                                &ind,
+                            )?;
+                        } else {
+                            crate::kernels::quant::gemv_quant_indirect(
+                                ctx, pass, q, &x1, &out1, &ind,
+                            )?;
+                        }
                         pass.level_barrier(&[&logits])?;
                         return logits.view(0, &[vocab]);
                     }
@@ -714,6 +734,22 @@ impl Qwen4ExpModel {
             if let LinearWeights::Affine(q) = head {
                 let x1 = x.view(0, &[x.numel()])?;
                 let out1 = logits.view(0, &[vocab])?;
+                #[cfg(target_os = "linux")]
+                if q.bits == 4
+                    && q.group_size == 64
+                    && q.in_features().is_multiple_of(64)
+                    && x1.binding().1.is_multiple_of(16)
+                {
+                    crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets(
+                        ctx,
+                        pass,
+                        &x1,
+                        &[(q, &out1)],
+                    )?;
+                } else {
+                    crate::kernels::quant::gemv_quant(ctx, pass, q, &x1, &out1)?;
+                }
+                #[cfg(not(target_os = "linux"))]
                 crate::kernels::quant::gemv_quant(ctx, pass, q, &x1, &out1)?;
             } else {
                 project_mat(ctx, pass, x, head, &logits, &s.dequant)?;
@@ -735,25 +771,49 @@ impl Qwen4ExpModel {
                     out.view(DRAFT_SPECIAL_FROM, &[vocab - DRAFT_SPECIAL_FROM])?;
                 let pairs = [(l, &low1), (h, &spec1)];
                 #[cfg(target_os = "linux")]
-                if let Some(step) = gate_step {
-                    let ind = sp.draft_indirect.view(step * 3, &[3])?;
-                    let gx = crate::kernels::quant::gemv_quant_sets_groups_x(&x1, &pairs)?;
-                    crate::kernels::spec::spec_draft_gate_indirect(
-                        ctx,
-                        pass,
-                        &sp.draft_probs,
-                        step,
-                        gx,
-                        DRAFT_MIN_PROB[1],
-                        DRAFT_MIN_PROB[2],
-                        &ind,
-                    )?;
-                    pass.level_barrier(&[&sp.draft_indirect])?;
-                    crate::kernels::quant::gemv_quant_sets_indirect(
-                        ctx, pass, &x1, &pairs, &ind,
-                    )?;
-                } else {
-                    crate::kernels::quant::gemv_quant_sets(ctx, pass, &x1, &pairs)?;
+                {
+                    let fast_q4 = l.bits == 4
+                        && l.group_size == 64
+                        && h.bits == 4
+                        && h.group_size == 64
+                        && l.in_features().is_multiple_of(64)
+                        && x1.binding().1.is_multiple_of(16);
+                    if let Some(step) = gate_step {
+                        let ind = sp.draft_indirect.view(step * 3, &[3])?;
+                        let gx = if fast_q4 {
+                            crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets_groups_x(
+                                &pairs,
+                            )
+                        } else {
+                            crate::kernels::quant::gemv_quant_sets_groups_x(&x1, &pairs)?
+                        };
+                        crate::kernels::spec::spec_draft_gate_indirect(
+                            ctx,
+                            pass,
+                            &sp.draft_probs,
+                            step,
+                            gx,
+                            DRAFT_MIN_PROB[1],
+                            DRAFT_MIN_PROB[2],
+                            &ind,
+                        )?;
+                        pass.level_barrier(&[&sp.draft_indirect])?;
+                        if fast_q4 {
+                            crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets_indirect(
+                                ctx, pass, &x1, &pairs, &ind,
+                            )?;
+                        } else {
+                            crate::kernels::quant::gemv_quant_sets_indirect(
+                                ctx, pass, &x1, &pairs, &ind,
+                            )?;
+                        }
+                    } else if fast_q4 {
+                        crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets(
+                            ctx, pass, &x1, &pairs,
+                        )?;
+                    } else {
+                        crate::kernels::quant::gemv_quant_sets(ctx, pass, &x1, &pairs)?;
+                    }
                 }
                 #[cfg(not(target_os = "linux"))]
                 crate::kernels::quant::gemv_quant_sets(ctx, pass, &x1, &pairs)?;
@@ -1006,22 +1066,142 @@ impl Qwen4ExpModel {
         if m > 1 {
             let heads = cfg.linear_num_value_heads;
             let per_state = heads * GDN_HEAD_DIM * GDN_HEAD_DIM;
-            let mut gdn_index = 0usize;
-            for lstate in &state.layers {
-                if let LayerState::Gdn { state: st, conv_windows } = lstate {
-                    let mid = sp.mid[gdn_index].view(0, &[m - 1, per_state])?;
-                    copy_row(ctx, &pass, &mid, Arg::Gpu(&accepted), st)?;
-                    let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
-                    conv_window_rollback_if_lt(
-                        ctx,
-                        &pass,
-                        &conv_windows[1 - state.conv_slot],
-                        &x,
-                        &conv_windows[state.conv_slot],
-                        Pos::gpu(&keep_rows, 1, m),
-                        m,
-                    )?;
-                    gdn_index += 1;
+            #[cfg(target_os = "linux")]
+            let batched_done = {
+                let gdn_count = sp.mid.len();
+                let words = state
+                    .layers
+                    .iter()
+                    .find_map(|l| match l {
+                        LayerState::Gdn { state: st, .. } => Some(st.byte_len() / 4),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                let conv_c = cfg.gdn_conv_channels();
+                let conv_s = cfg.linear_conv_kernel_dim.saturating_sub(1);
+                if gdn_count > 0 && words.is_multiple_of(4) && conv_c.is_multiple_of(4) {
+                    let mut tag = 0u64;
+                    let mut align_ok = true;
+                    for (idx, lstate) in state
+                        .layers
+                        .iter()
+                        .filter(|l| matches!(l, LayerState::Gdn { .. }))
+                        .enumerate()
+                    {
+                        if let LayerState::Gdn { state: st, conv_windows } = lstate {
+                            let (mb, mo) = sp.mid[idx].binding();
+                            let (sb, so) = st.binding();
+                            let (xb, xo) = sp.conv_in[idx].binding();
+                            let (_, w0o) = conv_windows[0].binding();
+                            let (_, w1o) = conv_windows[1].binding();
+                            if idx == 0 {
+                                tag = (sb.address() + so as u64)
+                                    ^ (mb.address() + mo as u64).rotate_left(17);
+                            }
+                            if !mo.is_multiple_of(16)
+                                || !so.is_multiple_of(16)
+                                || !xo.is_multiple_of(4)
+                                || !w0o.is_multiple_of(4)
+                                || !w1o.is_multiple_of(4)
+                                || conv_windows[0].shape() != [conv_c, conv_s]
+                            {
+                                align_ok = false;
+                                break;
+                            }
+                            let _ = xb;
+                        }
+                    }
+                    if align_ok {
+                        if sp
+                            .rollback_ptrs_tag
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            != tag
+                        {
+                            let mut copy_addrs = Vec::with_capacity(gdn_count * 2);
+                            let mut conv_addrs = [
+                                Vec::with_capacity(gdn_count * 3),
+                                Vec::with_capacity(gdn_count * 3),
+                            ];
+                            let mut gi = 0usize;
+                            for lstate in &state.layers {
+                                if let LayerState::Gdn { state: st, conv_windows } = lstate {
+                                    let (mb, mo) = sp.mid[gi].binding();
+                                    let (sb, so) = st.binding();
+                                    copy_addrs.push(mb.address() + mo as u64);
+                                    copy_addrs.push(sb.address() + so as u64);
+                                    let (xb, xo) = sp.conv_in[gi].binding();
+                                    let x_addr = xb.address() + xo as u64;
+                                    let (w0b, w0o) = conv_windows[0].binding();
+                                    let (w1b, w1o) = conv_windows[1].binding();
+                                    let w0_addr = w0b.address() + w0o as u64;
+                                    let w1_addr = w1b.address() + w1o as u64;
+                                    // slot = 0 reads win[1], writes win[0]
+                                    conv_addrs[0].push(w1_addr);
+                                    conv_addrs[0].push(x_addr);
+                                    conv_addrs[0].push(w0_addr);
+                                    // slot = 1 reads win[0], writes win[1]
+                                    conv_addrs[1].push(w0_addr);
+                                    conv_addrs[1].push(x_addr);
+                                    conv_addrs[1].push(w1_addr);
+                                    gi += 1;
+                                }
+                            }
+                            sp.rollback_copy_ptrs
+                                .write_bytes(bytemuck::cast_slice(&copy_addrs))?;
+                            sp.rollback_conv_ptrs[0]
+                                .write_bytes(bytemuck::cast_slice(&conv_addrs[0]))?;
+                            sp.rollback_conv_ptrs[1]
+                                .write_bytes(bytemuck::cast_slice(&conv_addrs[1]))?;
+                            sp.rollback_ptrs_tag
+                                .store(tag, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        crate::kernels::spec::copy_row_batched(
+                            ctx,
+                            &pass,
+                            &sp.rollback_copy_ptrs,
+                            gdn_count,
+                            words,
+                            m - 1,
+                            Arg::Gpu(&accepted),
+                        )?;
+                        crate::kernels::gdn::conv_window_rollback_batched_if_lt(
+                            ctx,
+                            &pass,
+                            &sp.rollback_conv_ptrs[state.conv_slot],
+                            gdn_count,
+                            conv_c,
+                            conv_s,
+                            Pos::gpu(&keep_rows, 1, m),
+                            m,
+                        )?;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let batched_done = false;
+            if !batched_done {
+                let mut gdn_index = 0usize;
+                for lstate in &state.layers {
+                    if let LayerState::Gdn { state: st, conv_windows } = lstate {
+                        let mid = sp.mid[gdn_index].view(0, &[m - 1, per_state])?;
+                        copy_row(ctx, &pass, &mid, Arg::Gpu(&accepted), st)?;
+                        let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
+                        conv_window_rollback_if_lt(
+                            ctx,
+                            &pass,
+                            &conv_windows[1 - state.conv_slot],
+                            &x,
+                            &conv_windows[state.conv_slot],
+                            Pos::gpu(&keep_rows, 1, m),
+                            m,
+                        )?;
+                        gdn_index += 1;
+                    }
                 }
             }
             if let (Some(pst), Some(x)) = (&state.ple, &sp.ple_conv_in) {
@@ -1116,56 +1296,202 @@ impl Qwen4ExpModel {
             pass.level_barrier(&[&sp.chain_in])?;
             let ps1 = capacity.rows(1)?;
             let head_params = draft_params(params);
+            let gated = self.draft_gated(chain);
             let mut last = sp.chain_in.view(0, &[1, wide])?;
-            for (i, (pos, block, count)) in chain_words.iter().enumerate() {
-                // Head: mixer over the last residual row, the head's LM head
-                // (the trunk's, or its 4-bit copy), argmax.
-                let gated = self.draft_gated(chain);
-                self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
-                let logits = self.draft_head_logits(
-                    ctx,
-                    &pass,
-                    mtp,
-                    &ps1.hc.mixed,
-                    sp,
-                    s,
-                    self.draft_wide(state),
-                    (gated && i >= 2).then_some(i),
-                )?;
-                let out = sp.draft_tokens.view(i, &[1])?;
-                draft_draw(
-                    ctx,
-                    &pass,
-                    &logits,
-                    s,
-                    sp,
-                    &head_params,
-                    draft_step(draw0 + i),
-                    i,
-                    gated,
-                )?;
-                pass.level_barrier(&[&sp.draft_tokens])?;
-                if i + 1 < chain {
-                    // Chain: the head's own residual stands in for the trunk
-                    // hidden of the token it just proposed, at position
-                    // pos0 + accepted + 1 + i (the GPU knows which).
-                    let at =
-                        AttnPos::gpu(pos, pos0 + 1 + i, pos0 + m + i, block, count);
-                    self.mtp_block(
+            #[cfg(target_os = "linux")]
+            let full_step_gate = gated && chain >= 3;
+            #[cfg(not(target_os = "linux"))]
+            let full_step_gate = false;
+            if full_step_gate {
+                #[cfg(target_os = "linux")]
+                {
+                    const GATE_SLOTS: usize = 96;
+                    // Step 0: always runs ungated (proposal 0 is always verified).
+                    self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
+                    let logits0 = self.draft_head_logits(
                         ctx,
                         &pass,
                         mtp,
-                        mst,
-                        &last,
-                        &out,
-                        at,
+                        &ps1.hc.mixed,
+                        sp,
                         s,
-                        &ps1,
-                        rope,
-                        &[],
+                        self.draft_wide(state),
+                        None,
+                    )?;
+                    let out0 = sp.draft_tokens.view(0, &[1])?;
+                    draft_draw(
+                        ctx,
+                        &pass,
+                        &logits0,
+                        s,
+                        sp,
+                        &head_params,
+                        draft_step(draw0),
+                        0,
+                        true,
+                    )?;
+                    pass.level_barrier(&[&sp.draft_tokens])?;
+                    let (pos0_w, blk0_w, cnt0_w) = &chain_words[0];
+                    let at0 = AttnPos::gpu(pos0_w, pos0 + 1, pos0 + m, blk0_w, cnt0_w);
+                    self.mtp_block(
+                        ctx, &pass, mtp, mst, &last, &out0, at0, s, &ps1, rope, &[],
                         false,
                     )?;
                     last = hyper.view(0, &[1, wide])?;
+
+                    // Step 1: always runs ungated; writes draft_probs[1] which
+                    // decides whether steps 2..chain survive.
+                    self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
+                    let logits1 = self.draft_head_logits(
+                        ctx,
+                        &pass,
+                        mtp,
+                        &ps1.hc.mixed,
+                        sp,
+                        s,
+                        self.draft_wide(state),
+                        None,
+                    )?;
+                    let out1 = sp.draft_tokens.view(1, &[1])?;
+                    draft_draw(
+                        ctx,
+                        &pass,
+                        &logits1,
+                        s,
+                        sp,
+                        &head_params,
+                        draft_step(draw0 + 1),
+                        1,
+                        true,
+                    )?;
+                    pass.level_barrier(&[&sp.draft_tokens, &sp.draft_probs])?;
+
+                    // Steps i = 2..chain: each gated step bundles mtp_block(i-1)
+                    // + hc_read(i) + draft_head_logits(i) + draft_draw(i) behind
+                    // one spec_draft_gate_many dispatch so dead chain steps
+                    // execute zero GPU work.
+                    let mut prev_out = out1;
+                    for i in 2..chain {
+                        let spec_slice = sp
+                            .draft_gate_specs
+                            .view(i * GATE_SLOTS * 3, &[GATE_SLOTS * 3])?;
+                        let ind_slice = sp
+                            .draft_gate_ind
+                            .view(i * GATE_SLOTS * 3, &[GATE_SLOTS * 3])?;
+                        crate::kernels::spec::spec_draft_gate_many(
+                            ctx,
+                            &pass,
+                            &sp.draft_probs,
+                            &spec_slice,
+                            &ind_slice,
+                            i,
+                            GATE_SLOTS,
+                            DRAFT_MIN_PROB[1],
+                            DRAFT_MIN_PROB[2],
+                        )?;
+                        pass.memory_barrier_indirect()?;
+                        pass.begin_indirect_gate(ind_slice.binding(), GATE_SLOTS)?;
+
+                        let (p_pos, p_blk, p_cnt) = &chain_words[i - 1];
+                        let at = AttnPos::gpu(
+                            p_pos,
+                            pos0 + i,
+                            pos0 + m + (i - 1),
+                            p_blk,
+                            p_cnt,
+                        );
+                        self.mtp_block(
+                            ctx, &pass, mtp, mst, &last, &prev_out, at, s, &ps1, rope,
+                            &[], false,
+                        )?;
+                        last = hyper.view(0, &[1, wide])?;
+                        self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
+                        let logits = self.draft_head_logits(
+                            ctx,
+                            &pass,
+                            mtp,
+                            &ps1.hc.mixed,
+                            sp,
+                            s,
+                            self.draft_wide(state),
+                            None,
+                        )?;
+                        let out = sp.draft_tokens.view(i, &[1])?;
+                        draft_draw(
+                            ctx,
+                            &pass,
+                            &logits,
+                            s,
+                            sp,
+                            &head_params,
+                            draft_step(draw0 + i),
+                            i,
+                            true,
+                        )?;
+                        pass.level_barrier(&[&sp.draft_tokens, &sp.draft_probs])?;
+
+                        let recorded = pass.end_indirect_gate();
+                        ensure!(
+                            recorded.len() <= GATE_SLOTS,
+                            "draft chain step {i} used {} dispatches (max {GATE_SLOTS})",
+                            recorded.len()
+                        );
+                        let mut padded = vec![[0u32, 1u32, 1u32]; GATE_SLOTS];
+                        padded[..recorded.len()].copy_from_slice(&recorded);
+                        spec_slice.write_bytes(bytemuck::cast_slice(&padded))?;
+                        prev_out = out;
+                    }
+                }
+            } else {
+                for (i, (pos, block, count)) in chain_words.iter().enumerate() {
+                    // Head: mixer over the last residual row, the head's LM head
+                    // (the trunk's, or its 4-bit copy), argmax.
+                    self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
+                    let logits = self.draft_head_logits(
+                        ctx,
+                        &pass,
+                        mtp,
+                        &ps1.hc.mixed,
+                        sp,
+                        s,
+                        self.draft_wide(state),
+                        (gated && i >= 2).then_some(i),
+                    )?;
+                    let out = sp.draft_tokens.view(i, &[1])?;
+                    draft_draw(
+                        ctx,
+                        &pass,
+                        &logits,
+                        s,
+                        sp,
+                        &head_params,
+                        draft_step(draw0 + i),
+                        i,
+                        gated,
+                    )?;
+                    pass.level_barrier(&[&sp.draft_tokens])?;
+                    if i + 1 < chain {
+                        // Chain: the head's own residual stands in for the trunk
+                        // hidden of the token it just proposed, at position
+                        // pos0 + accepted + 1 + i (the GPU knows which).
+                        let at =
+                            AttnPos::gpu(pos, pos0 + 1 + i, pos0 + m + i, block, count);
+                        self.mtp_block(
+                            ctx,
+                            &pass,
+                            mtp,
+                            mst,
+                            &last,
+                            &out,
+                            at,
+                            s,
+                            &ps1,
+                            rope,
+                            &[],
+                            false,
+                        )?;
+                        last = hyper.view(0, &[1, wide])?;
+                    }
                 }
             }
         }

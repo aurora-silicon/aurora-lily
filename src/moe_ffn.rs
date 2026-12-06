@@ -1263,7 +1263,7 @@ fn gguf_prefill_moe(
     );
     if let Some(sc) = &ms.gguf
         && qwen_gguf::use_verify_grouped_moe(ctx)
-        && qwen_gguf::moe_verify_grouped_supports(gate.ty, down.ty)
+        && qwen_gguf::moe_verify_grouped_supports_ctx(ctx, gate.ty, down.ty)
         && (qwen_gguf::moe_verify_grouped_min_rows(gate.ty, down.ty)
             ..=qwen_gguf::GEMV_MAX_ROWS_WIDE)
             .contains(&m)
