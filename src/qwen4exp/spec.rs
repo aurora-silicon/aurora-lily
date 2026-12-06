@@ -152,7 +152,7 @@ impl DraftVocab {
 /// step verifying fewer rows may draw other tokens for a given seed. Chosen
 /// on logged (confidence, accepted) steps of both checkpoints over prose,
 /// code and Italian, 2026-11-15 (`lily-wt/night/q38.md`).
-const DRAFT_MIN_PROB: [f32; MAX_DRAFTS] = [0.0, 0.4, 0.3];
+const DRAFT_MIN_PROB: [f32; MAX_DRAFTS] = [0.0, 0.4, 0.3, 0.3, 0.3, 0.3, 0.3];
 
 /// `LILY_DRAFT_GATE=0` verifies every proposal. Linux only: the confidence
 /// kernels exist only in GLSL.
@@ -262,11 +262,18 @@ pub(super) struct SpecAhead {
 impl Qwen4ExpModel {
     /// Whether the draft gate drops proposals ([`DRAFT_MIN_PROB`]): on lily's
     /// own checkpoints and on non-matrix-unit G16 GGUF kernels, whose verify
-    /// passes of one to four rows compute every row bit-identically (the gate
-    /// leaves greedy output unchanged). Disabled on legacy GGUF GEMVs whose
-    /// per-row-count rounding can differ across `m = 1..=4`.
-    fn draft_gated(&self) -> bool {
+    /// passes of one to four rows (`1 + drafts <= GATED_PREFILL_ROWS`) compute
+    /// every row bit-identically (the gate leaves greedy output unchanged).
+    /// Disabled on legacy GGUF GEMVs and on deeper chains (`drafts >= 4`),
+    /// where trimming across the four-row boundary can switch QSA split size
+    /// (`QSA_SMALL_ROWS`) or Q4_K/Q5_K GEMM-vs-GEMV reduction order.
+    /// `LILY_DRAFT_GATE=force` overrides this check on Linux for benchmarking.
+    fn draft_gated(&self, drafts: usize) -> bool {
+        if std::env::var("LILY_DRAFT_GATE").is_ok_and(|v| v == "force") {
+            return cfg!(target_os = "linux");
+        }
         self.draft_gate
+            && drafts < super::model::GATED_PREFILL_ROWS
             && (self.config.gguf_down_cols.is_none() || self.g16_row_invariant)
     }
 
@@ -285,7 +292,7 @@ impl Qwen4ExpModel {
 
     /// Draft tokens per step, or 0 without the head.
     pub fn max_drafts(&self) -> usize {
-        if self.weights.mtp.is_some() { MAX_DRAFTS } else { 0 }
+        if self.weights.mtp.is_some() { self.spec_max_drafts } else { 0 }
     }
 
     /// Makes room for a verify pass of `m` rows plus the draft pass after it.
@@ -296,7 +303,7 @@ impl Qwen4ExpModel {
         s: &mut Scratch,
         m: usize,
     ) -> Result<()> {
-        state.ensure_capacity(ctx, state.pos + m + MAX_DRAFTS)?;
+        state.ensure_capacity(ctx, state.pos + m + self.max_drafts())?;
         self.ensure_prefill_scratch(ctx, s, m)
     }
 
@@ -314,11 +321,8 @@ impl Qwen4ExpModel {
         next_drafts: usize,
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
         ensure!(state.spec.is_none(), "verify while a speculative step is pending");
-        ensure!(
-            drafts.len() <= MAX_DRAFTS,
-            "{} drafts exceed {MAX_DRAFTS}",
-            drafts.len()
-        );
+        let limit = self.max_drafts();
+        ensure!(drafts.len() <= limit, "{} drafts exceed {limit}", drafts.len());
         ensure!(
             s.spec.is_some() && self.weights.mtp.is_some(),
             "verify without a draft head"
@@ -328,7 +332,7 @@ impl Qwen4ExpModel {
         tokens.push(pending);
         tokens.extend_from_slice(drafts);
         let m = tokens.len();
-        let chain = next_drafts.min(MAX_DRAFTS);
+        let chain = next_drafts.min(limit);
         // Room for this pass and the draft pass behind it (its chain rows);
         // nothing runs, so the caches can grow.
         self.ensure_room(ctx, state, s, m)?;
@@ -566,7 +570,7 @@ impl Qwen4ExpModel {
             return Ok(());
         }
         let Some(capacity) = s.prefill.as_ref() else { return Ok(()) };
-        if capacity.m < m || state.pos + m + MAX_DRAFTS > state.capacity() {
+        if capacity.m < m || state.pos + m + self.max_drafts() > state.capacity() {
             return Ok(());
         }
         let step0 = step0 + fed;
@@ -660,7 +664,7 @@ impl Qwen4ExpModel {
         );
         ensure!(state.pos > 0, "draft_initial before any token was fed");
         let wide = self.config.hc_width();
-        let drafts = drafts.min(MAX_DRAFTS);
+        let drafts = drafts.min(self.max_drafts());
         state.draft_vocab.note(state.pos, &[first]);
         self.ensure_room(ctx, state, s, 1 + drafts)?;
         let hidden = state
@@ -703,7 +707,7 @@ impl Qwen4ExpModel {
             return Ok(Vec::new());
         }
         let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
-        if !self.draft_gated() {
+        if !self.draft_gated(drafts) {
             return Ok(tokens);
         }
         Ok(gate_proposals(tokens, &sp.draft_probs.to_f32()?[..drafts]))
@@ -739,7 +743,7 @@ impl Qwen4ExpModel {
         }
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
         let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
-        if !self.draft_gated() {
+        if !self.draft_gated(drafts) {
             return Ok(tokens);
         }
         Ok(gate_proposals(tokens, &sp.draft_probs.to_f32()?[..drafts]))
@@ -781,8 +785,9 @@ impl Qwen4ExpModel {
             .prefill
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+        let limit = self.max_drafts();
         ensure!(
-            (1..=MAX_DRAFTS + 1).contains(&m) && chain <= MAX_DRAFTS,
+            (1..=limit + 1).contains(&m) && chain <= limit,
             "draft pass for {m} rows and {chain} proposals"
         );
         ensure!(
@@ -958,7 +963,7 @@ impl Qwen4ExpModel {
                     &head_params,
                     draft_step(draw0 + i),
                     i,
-                    self.draft_gated(),
+                    self.draft_gated(chain),
                 )?;
                 pass.level_barrier(&[&sp.draft_tokens])?;
                 if i + 1 < chain {
@@ -1031,7 +1036,7 @@ impl Qwen4ExpModel {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
         let head_params = draft_params(params);
-        ensure!(rows <= MAX_DRAFTS + 1, "too many catch-up rows");
+        ensure!(rows <= self.max_drafts() + 1, "too many catch-up rows");
         ensure!(
             drafts == 0 || chain_row < rows,
             "drafts need a catch-up row to follow"
@@ -1126,7 +1131,7 @@ impl Qwen4ExpModel {
                         &head_params,
                         draft_step(draw0 + i),
                         i,
-                        self.draft_gated(),
+                        self.draft_gated(drafts),
                     )?;
                     pass.level_barrier(&[&sp.draft_tokens])?;
                     if i + 1 < drafts {

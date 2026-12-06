@@ -223,6 +223,115 @@ pub fn ple_conv1d_step(
     )
 }
 
+/// Fused single-token PLE decode tail on Linux Vulkan: combines
+/// `rmsnorm_grouped(key)`, `ple_gate_value`, `rmsnorm_grouped(gated)`, and
+/// `ple_conv1d_step` into one dispatch (eliminating three barriers and three
+/// `[G, H]` DRAM round-trips per PLE layer). Returns `Ok(true)` when the fused
+/// kernel ran and `Ok(false)` when the caller should fall back to the unfused
+/// 4-dispatch chain.
+#[allow(clippy::too_many_arguments)]
+pub fn ple_decode_fused_step(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    key: &Tensor,
+    norm_key: &Tensor,
+    query_n: &Tensor,
+    value: &Tensor,
+    norm_conv: &Tensor,
+    window: &Tensor,
+    conv_w: &Tensor,
+    hyper: &Tensor,
+    h: usize,
+    groups: usize,
+    dilation: usize,
+    eps: f32,
+    w_bias: f32,
+) -> Result<bool> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (
+            ctx, pass, key, norm_key, query_n, value, norm_conv, window, conv_w, hyper,
+            h, groups, dilation, eps, w_bias,
+        );
+        return Ok(false);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !h.is_multiple_of(8)
+            || h == 0
+            || h > TG * 8
+            || groups == 0
+            || ctx.max_workgroup_invocations() < TG
+        {
+            return Ok(false);
+        }
+        let c = groups * h;
+        let s = check_conv(conv_w, c, dilation)?;
+        let kd = conv_w.numel() / c;
+        for (name, t, len) in [
+            ("key", key, c),
+            ("norm_key", norm_key, c),
+            ("query_n", query_n, c),
+            ("value", value, h),
+            ("norm_conv", norm_conv, c),
+            ("window", window, c * s),
+            ("hyper", hyper, c),
+        ] {
+            ensure!(
+                t.numel() == len && t.dtype() == DType::BF16,
+                "{name} must be BF16 [{len}]"
+            );
+        }
+        let aligned = [key, norm_key, query_n, value, norm_conv, hyper]
+            .iter()
+            .all(|t| t.binding().1.is_multiple_of(4));
+        if !aligned {
+            return Ok(false);
+        }
+        let overlaps = |a: &Tensor, b: &Tensor| -> bool {
+            let (ab, ao) = a.binding();
+            let (bb, bo) = b.binding();
+            std::ptr::eq(ab, bb) && ao < bo + b.byte_len() && bo < ao + a.byte_len()
+        };
+        if [key, norm_key, query_n, value, norm_conv, window, conv_w]
+            .iter()
+            .any(|t| overlaps(t, hyper))
+            || [key, norm_key, query_n, value, norm_conv, conv_w]
+                .iter()
+                .any(|t| overlaps(t, window))
+        {
+            return Ok(false);
+        }
+        let inv_sqrt_h = 1.0 / (h as f32).sqrt();
+        let pipeline =
+            ctx.pipeline("ple_decode_fused_bf16", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &pipeline,
+            &[
+                key.binding(),
+                norm_key.binding(),
+                query_n.binding(),
+                value.binding(),
+                norm_conv.binding(),
+                window.binding(),
+                conv_w.binding(),
+                hyper.binding(),
+            ],
+            &[
+                &u32_bytes(h),
+                &u32_bytes(groups),
+                &u32_bytes(kd),
+                &u32_bytes(dilation),
+                &eps.to_ne_bytes(),
+                &w_bias.to_ne_bytes(),
+                &inv_sqrt_h.to_ne_bytes(),
+            ],
+            Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (TG, 1, 1) },
+        )?;
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/kernels/ple.rs"]
 mod tests;

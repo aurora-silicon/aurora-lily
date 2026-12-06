@@ -27,7 +27,8 @@ use crate::kernels::attention::{
 };
 #[cfg(target_os = "linux")]
 use crate::kernels::attention::{
-    SDPA_ROWS_SPLIT_MAX_ROWS, sdpa_rows_split, sdpa_rows_split_scratch_numel,
+    SDPA_ROWS_SPLIT_MAX_ROWS, k_norm_rope_scatter_rows, q_norm_rope_split_rows,
+    sdpa_rows_split, sdpa_rows_split_scratch_numel,
 };
 use crate::kernels::elementwise::{
     add_bf16, copy_words, gather_row_bf16, sigmoid_mul_bf16,
@@ -90,17 +91,14 @@ const QSA_QUERY_BATCH: usize = 256;
 pub(crate) const CAPACITY_STEP: usize = 8192;
 
 /// Most draft tokens a speculative step may verify at once (the spec scratch
-/// is sized for it).
-pub const MAX_DRAFTS: usize = 3;
+/// is sized dynamically to [`Qwen4ExpModel::max_drafts`], up to this ceiling).
+pub const MAX_DRAFTS: usize = 7;
 /// Prefill passes of more rows than this are gated
 /// ([`crate::metal::ComputePass::gate_host_waits`]); the others route as
-/// few experts per layer as a verify pass of [`MAX_DRAFTS`] + 1 rows, whose
-/// misses take well under the queue wait's time limit even when every one
-/// misses (`docs/low-ram-experts.md`, "Timed-out waits").
-const GATED_PREFILL_ROWS: usize = MAX_DRAFTS + 1;
-// Every verify pass (MAX_DRAFTS + 1 rows) and every draft-head batch takes
-// the fused hyper-connection read.
-const _: () = assert!(MAX_DRAFTS < HC_FUSED_MAX_ROWS);
+/// few experts per layer as a small verify pass whose misses take well under
+/// the queue wait's time limit even when every one misses
+/// (`docs/low-ram-experts.md`, "Timed-out waits").
+pub(super) const GATED_PREFILL_ROWS: usize = 4;
 
 /// How the batched (multi-row) graph is encoded: the serial encoder orders
 /// every dispatch implicitly; the concurrent one runs a dependency level's
@@ -343,6 +341,9 @@ pub struct Qwen4ExpModel {
     /// ([`Self::set_draft_policy`] for tests).
     pub(super) draft_narrow: bool,
     pub(super) draft_gate: bool,
+    /// Maximum draft tokens this loaded model's spec scratch is sized for
+    /// (`0` without MTP, default `3`, up to [`MAX_DRAFTS`] when requested).
+    pub(super) spec_max_drafts: usize,
     /// Whether this device's GGUF verify kernels (`m = 1..=4`) are bit-exact
     /// row-count invariant (non-matrix-unit G16 kernels), allowing the draft
     /// gate to trim low-confidence proposals without changing greedy outputs.
@@ -1288,7 +1289,12 @@ pub(super) struct SpecScratch {
 }
 
 impl SpecScratch {
-    fn new(ctx: &MetalContext, cfg: &Qwen4ExpConfig) -> Result<Self> {
+    fn new(
+        ctx: &MetalContext,
+        cfg: &Qwen4ExpConfig,
+        max_drafts: usize,
+    ) -> Result<Self> {
+        let max_drafts = max_drafts.clamp(1, MAX_DRAFTS);
         let heads = cfg.linear_num_value_heads;
         let c = cfg.gdn_conv_channels();
         let gdn_layers = cfg
@@ -1296,13 +1302,13 @@ impl SpecScratch {
             .iter()
             .filter(|t| matches!(t, super::config::LayerType::LinearAttention))
             .count();
-        let rows = MAX_DRAFTS + 1;
+        let rows = max_drafts + 1;
         Ok(Self {
             mid: (0..gdn_layers)
                 .map(|_| {
                     Tensor::zeros(
                         ctx,
-                        &[MAX_DRAFTS, heads, GDN_HEAD_DIM, GDN_HEAD_DIM],
+                        &[max_drafts, heads, GDN_HEAD_DIM, GDN_HEAD_DIM],
                         GDN_STATE_DTYPE,
                     )
                 })
@@ -1325,17 +1331,17 @@ impl SpecScratch {
                     )
                 })
                 .transpose()?,
-            draft_probs: Tensor::zeros(ctx, &[MAX_DRAFTS], DType::F32)?,
+            draft_probs: Tensor::zeros(ctx, &[max_drafts], DType::F32)?,
             prob_sums: Tensor::zeros(
                 ctx,
                 &[crate::kernels::elementwise::ARGMAX_GROUPS],
                 DType::F32,
             )?,
             verify_tokens: Tensor::zeros(ctx, &[rows], DType::U32)?,
-            draft_tokens: Tensor::zeros(ctx, &[MAX_DRAFTS], DType::U32)?,
-            dists: DraftDists::new(ctx, MAX_DRAFTS)?,
+            draft_tokens: Tensor::zeros(ctx, &[max_drafts], DType::U32)?,
+            dists: DraftDists::new(ctx, max_drafts)?,
             mtp_ids: Tensor::zeros(ctx, &[rows], DType::U32)?,
-            ctrl: Tensor::zeros(ctx, &[ctrl_words(MAX_DRAFTS)], DType::U32)?,
+            ctrl: Tensor::zeros(ctx, &[ctrl_words(max_drafts)], DType::U32)?,
             chain_in: Tensor::zeros(ctx, &[1, cfg.hc_width()], DType::BF16)?,
         })
     }
@@ -1489,6 +1495,7 @@ impl GdnStageScratch {
 }
 
 impl PrefillScratch {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: &MetalContext,
         cfg: &Qwen4ExpConfig,
@@ -1926,6 +1933,7 @@ impl Qwen4ExpModel {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|c| c.is_power_of_two() && (256..=PREFILL_CHUNK * 2).contains(c))
             .unwrap_or(PREFILL_CHUNK);
+        let spec_max_drafts = if weights.mtp.is_some() { 3 } else { 0 };
         Ok(Self {
             config,
             weights,
@@ -1937,6 +1945,7 @@ impl Qwen4ExpModel {
             ngram_ahead: true,
             draft_narrow: super::spec::narrow_head_env(),
             draft_gate: super::spec::draft_gate_env(),
+            spec_max_drafts,
             g16_row_invariant: crate::kernels::qwen_gguf::use_g16_moe(ctx),
             kv_format: kv_format_from_env()?.unwrap_or_default(),
             checkpoint_id,
@@ -2845,7 +2854,7 @@ impl Qwen4ExpModel {
                 .weights
                 .mtp
                 .as_ref()
-                .map(|_| SpecScratch::new(ctx, cfg))
+                .map(|_| SpecScratch::new(ctx, cfg, self.spec_max_drafts))
                 .transpose()?,
         };
         // Under a memory limit the prefill scratch is there from the start,
@@ -3350,9 +3359,9 @@ impl Qwen4ExpModel {
         }
         if verify {
             ensure!(
-                m <= MAX_DRAFTS + 1,
+                m <= self.max_drafts() + 1,
                 "verify batch of {m} rows exceeds {}",
-                MAX_DRAFTS + 1
+                self.max_drafts() + 1
             );
             #[cfg(target_os = "linux")]
             pass.set_short();
@@ -4159,19 +4168,29 @@ impl Qwen4ExpModel {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
         // GGUF F16/BF16/Q8_0 down + F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K up mixers:
-        // fused read up to four rows (decode and verify passes).
+        // fused read up to four rows (up to eight rows for Q8_0 down + BF16
+        // up on matrix-unit shaderInt8 GPUs).
         if let Some((down, up, inject)) = hc.gguf_parts()
-            && m <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS
             && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
             && {
                 use crate::gguf::GgmlType;
+                let max_m = if down.ty == GgmlType::Q8_0
+                    && up.ty == GgmlType::Bf16
+                    && ctx.matrix_units()
+                    && ctx.shader_int8()
+                {
+                    crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
+                } else {
+                    crate::kernels::qwen_gguf::GEMV_MAX_ROWS
+                };
                 let down_align = if down.ty == GgmlType::Q8_0 { 32 } else { 8 };
                 let up_align = match up.ty {
                     GgmlType::F16 | GgmlType::Bf16 => 8,
                     GgmlType::Q8_0 => 32,
                     _ => 256,
                 };
-                g <= 4
+                m <= max_m
+                    && g <= 4
                     && h.is_multiple_of(down_align)
                     && down.rows.is_multiple_of(up_align)
             }
@@ -4361,7 +4380,7 @@ impl Qwen4ExpModel {
             && up.ty == crate::gguf::GgmlType::Bf16
             && up.row_bytes == up.cols * 2
             && g <= 4
-            && h.is_multiple_of(32)
+            && h.is_multiple_of(64)
             && up.cols.is_multiple_of(16)
         {
             crate::kernels::qwen_gguf::hc_up_mix_prefill_bf16(
@@ -4662,100 +4681,198 @@ impl Qwen4ExpModel {
         let idx = &cfg.indexer;
         let (nq, hd) = (cfg.num_attention_heads, cfg.head_dim);
         let pos = at.pos;
-        split_q_gate(ctx, pass, &ps.qg, &ps.q, &ps.gate)?;
-        rmsnorm_bf16(
-            ctx,
-            pass,
-            &ps.k_new,
-            &w.k_norm,
-            &ps.k_new,
-            eps,
-            NORM_WEIGHT_BIAS,
-        )?;
-        // Indexer: queries for this chunk, raw keys into the cache.
-        qsa::qsa_prep_q(
-            ctx,
-            pass,
-            &ps.idx_qk,
-            &w.indexer.q_norm,
-            &ps.idx_q,
-            idx.n_heads,
-            rot,
-            pos,
-            theta,
-            eps,
-            rope,
-        )?;
-        qsa::qsa_scatter_keys(ctx, pass, &ps.idx_qk, idx_keys, idx.n_heads, pos)?;
-        pass.level_barrier(&[&ps.q, &ps.gate, &ps.k_new, &ps.idx_q, idx_keys])?;
-        rmsnorm_bf16(ctx, pass, &ps.q, &w.q_norm, &ps.q, eps, NORM_WEIGHT_BIAS)?;
-        rope_neox(
-            ctx,
-            pass,
-            &ps.k_new,
-            cfg.num_key_value_heads,
-            rot,
-            pos,
-            theta,
-            rope,
-        )?;
-        // Block keys for every block this chunk completes.
         let ratio = idx.compress_ratio;
-        match (pos.arg, at.block) {
-            (Arg::Const(p), _) => {
-                let first_block = p / ratio;
-                let complete = (p + m) / ratio;
-                if complete > first_block {
-                    qsa::qsa_block_keys(
-                        ctx,
-                        pass,
-                        idx_keys,
-                        &w.indexer.k_norm,
-                        blk_keys,
-                        ratio,
-                        first_block,
-                        complete - first_block,
-                        rot,
-                        theta,
-                        eps,
-                        rope,
-                    )?;
+        #[cfg(target_os = "linux")]
+        let fused_qk = hd == 256
+            && m <= 65535
+            && ctx.max_workgroup_invocations() >= 256
+            && matches!(rope, Rope::Delta(_))
+            && std::env::var_os("LILY_FUSED_QK_ROWS").is_none_or(|v| v != "0");
+        #[cfg(not(target_os = "linux"))]
+        let fused_qk = false;
+        if fused_qk {
+            #[cfg(target_os = "linux")]
+            if let Rope::Delta(delta) = rope {
+                q_norm_rope_split_rows(
+                    ctx, pass, &ps.qg, &w.q_norm, &ps.q, &ps.gate, rot, pos, theta,
+                    eps, delta,
+                )?;
+                k_norm_rope_scatter_rows(
+                    ctx, pass, &ps.k_new, &w.k_norm, k_cache, rot, pos, theta, eps,
+                    delta,
+                )?;
+            }
+            scatter_kv(ctx, pass, v_cache, &ps.v_new, pos)?;
+            qsa::qsa_prep_q(
+                ctx,
+                pass,
+                &ps.idx_qk,
+                &w.indexer.q_norm,
+                &ps.idx_q,
+                idx.n_heads,
+                rot,
+                pos,
+                theta,
+                eps,
+                rope,
+            )?;
+            qsa::qsa_scatter_keys(ctx, pass, &ps.idx_qk, idx_keys, idx.n_heads, pos)?;
+            pass.level_barrier(&[
+                &ps.q,
+                &ps.gate,
+                &k_cache.values,
+                &v_cache.values,
+                &ps.idx_q,
+                idx_keys,
+            ])?;
+            let mut wrote_blocks = false;
+            match (pos.arg, at.block) {
+                (Arg::Const(p), _) => {
+                    let first_block = p / ratio;
+                    let complete = (p + m) / ratio;
+                    if complete > first_block {
+                        qsa::qsa_block_keys(
+                            ctx,
+                            pass,
+                            idx_keys,
+                            &w.indexer.k_norm,
+                            blk_keys,
+                            ratio,
+                            first_block,
+                            complete - first_block,
+                            rot,
+                            theta,
+                            eps,
+                            rope,
+                        )?;
+                        wrote_blocks = true;
+                    }
+                }
+                (Arg::Gpu(_), Some((block, count))) => {
+                    ensure!(m == 1, "a GPU-supplied position needs a single row");
+                    let first_min = pos.min / ratio;
+                    let completed_end = (pos.max + 1) / ratio;
+                    if completed_end > first_min {
+                        qsa::qsa_block_keys(
+                            ctx,
+                            pass,
+                            idx_keys,
+                            &w.indexer.k_norm,
+                            blk_keys,
+                            ratio,
+                            Pos::gpu(block, first_min, completed_end - 1),
+                            Pos::gpu(count, 0, 1),
+                            rot,
+                            theta,
+                            eps,
+                            rope,
+                        )?;
+                        wrote_blocks = true;
+                    }
+                }
+                (Arg::Gpu(_), None) => {
+                    anyhow::bail!("a GPU-supplied position needs its block words")
                 }
             }
-            (Arg::Gpu(_), Some((block, count))) => {
-                // The GPU decided whether this row completes a block; the
-                // dispatch is sized for one block and gated by its count word.
-                ensure!(
-                    m == 1 && pos.max - pos.min < ratio,
-                    "a GPU-supplied position needs a single row within one indexer block"
-                );
-                let first_min = pos.min / ratio;
-                if (pos.max + 1) / ratio > first_min {
-                    qsa::qsa_block_keys(
-                        ctx,
-                        pass,
-                        idx_keys,
-                        &w.indexer.k_norm,
-                        blk_keys,
-                        ratio,
-                        Pos::gpu(block, first_min, pos.max / ratio),
-                        Pos::gpu(count, 0, 1),
-                        rot,
-                        theta,
-                        eps,
-                        rope,
-                    )?;
+            if wrote_blocks {
+                pass.level_barrier(&[blk_keys])?;
+            }
+        } else {
+            split_q_gate(ctx, pass, &ps.qg, &ps.q, &ps.gate)?;
+            rmsnorm_bf16(
+                ctx,
+                pass,
+                &ps.k_new,
+                &w.k_norm,
+                &ps.k_new,
+                eps,
+                NORM_WEIGHT_BIAS,
+            )?;
+            // Indexer: queries for this chunk, raw keys into the cache.
+            qsa::qsa_prep_q(
+                ctx,
+                pass,
+                &ps.idx_qk,
+                &w.indexer.q_norm,
+                &ps.idx_q,
+                idx.n_heads,
+                rot,
+                pos,
+                theta,
+                eps,
+                rope,
+            )?;
+            qsa::qsa_scatter_keys(ctx, pass, &ps.idx_qk, idx_keys, idx.n_heads, pos)?;
+            pass.level_barrier(&[&ps.q, &ps.gate, &ps.k_new, &ps.idx_q, idx_keys])?;
+            rmsnorm_bf16(ctx, pass, &ps.q, &w.q_norm, &ps.q, eps, NORM_WEIGHT_BIAS)?;
+            rope_neox(
+                ctx,
+                pass,
+                &ps.k_new,
+                cfg.num_key_value_heads,
+                rot,
+                pos,
+                theta,
+                rope,
+            )?;
+            // Block keys for every block this chunk completes.
+            match (pos.arg, at.block) {
+                (Arg::Const(p), _) => {
+                    let first_block = p / ratio;
+                    let complete = (p + m) / ratio;
+                    if complete > first_block {
+                        qsa::qsa_block_keys(
+                            ctx,
+                            pass,
+                            idx_keys,
+                            &w.indexer.k_norm,
+                            blk_keys,
+                            ratio,
+                            first_block,
+                            complete - first_block,
+                            rot,
+                            theta,
+                            eps,
+                            rope,
+                        )?;
+                    }
+                }
+                (Arg::Gpu(_), Some((block, count))) => {
+                    // The GPU decided whether this single row completes a block;
+                    // regardless of how many blocks [pos.min, pos.max] spans (e.g.
+                    // deeper speculative chains with drafts >= ratio), one row
+                    // completes at most one block and the dispatch is gated by
+                    // `count` (0 or 1).
+                    ensure!(m == 1, "a GPU-supplied position needs a single row");
+                    let first_min = pos.min / ratio;
+                    let completed_end = (pos.max + 1) / ratio;
+                    if completed_end > first_min {
+                        qsa::qsa_block_keys(
+                            ctx,
+                            pass,
+                            idx_keys,
+                            &w.indexer.k_norm,
+                            blk_keys,
+                            ratio,
+                            Pos::gpu(block, first_min, completed_end - 1),
+                            Pos::gpu(count, 0, 1),
+                            rot,
+                            theta,
+                            eps,
+                            rope,
+                        )?;
+                    }
+                }
+                (Arg::Gpu(_), None) => {
+                    anyhow::bail!("a GPU-supplied position needs its block words")
                 }
             }
-            (Arg::Gpu(_), None) => {
-                anyhow::bail!("a GPU-supplied position needs its block words")
-            }
+            pass.level_barrier(&[&ps.q, &ps.k_new, blk_keys])?;
+            rope_neox(ctx, pass, &ps.q, nq, rot, pos, theta, rope)?;
+            scatter_kv(ctx, pass, k_cache, &ps.k_new, pos)?;
+            scatter_kv(ctx, pass, v_cache, &ps.v_new, pos)?;
+            pass.level_barrier(&[&ps.q, &k_cache.values, &v_cache.values])?;
         }
-        pass.level_barrier(&[&ps.q, &ps.k_new, blk_keys])?;
-        rope_neox(ctx, pass, &ps.q, nq, rot, pos, theta, rope)?;
-        scatter_kv(ctx, pass, k_cache, &ps.k_new, pos)?;
-        scatter_kv(ctx, pass, v_cache, &ps.v_new, pos)?;
-        pass.level_barrier(&[&ps.q, &k_cache.values, &v_cache.values])?;
         // The caches the dense kernel reads for a window of `len` rows: the
         // bf16 caches themselves, or a q8 cache's window staged as bf16 (the
         // tensor-op kernel takes bf16 device tensors only).
@@ -4844,6 +4961,7 @@ impl Qwen4ExpModel {
                 };
                 dense_attn(&q, k_dense, v_dense, &out)?;
             }
+            let mut gated_in_place = false;
             let qb_cap = ps.qsa.n_sel.numel();
             for q0 in (dense_rows..m).step_by(qb_cap) {
                 let qb = qb_cap.min(m - q0);
@@ -4881,6 +4999,27 @@ impl Qwen4ExpModel {
                 )?;
                 pass.level_barrier(&[&ps.qsa.sel, &ps.qsa.n_sel])?;
                 match ps.qsa.route.for_rows(qb) {
+                    SparseAttnRoute::Split if dense_rows == 0 && qb == m => {
+                        qsa::qsa_attention_bf16_gated(
+                            ctx,
+                            pass,
+                            &q,
+                            k_cache,
+                            v_cache,
+                            &ps.qsa.sel,
+                            &ps.qsa.n_sel,
+                            &ps.gate,
+                            &ps.attn_gated,
+                            &out,
+                            &ps.qsa.split_scratch(),
+                            qb,
+                            idx.block_topk(),
+                            idx.compress_ratio,
+                            base,
+                            self.attn_scale,
+                        )?;
+                        gated_in_place = true;
+                    }
                     SparseAttnRoute::Split => qsa::qsa_attention(
                         ctx,
                         pass,
@@ -4931,7 +5070,12 @@ impl Qwen4ExpModel {
                     },
                 }
                 // The next sub-batch reuses the score and selection scratch.
-                pass.level_barrier(&[&out])?;
+                if q0 + qb < m {
+                    pass.level_barrier(&[&out])?;
+                }
+            }
+            if gated_in_place {
+                return pass.level_barrier(&[&ps.attn_gated]);
             }
         }
         pass.level_barrier(&[&ps.attn_o])?;
@@ -5605,6 +5749,25 @@ impl Qwen4ExpModel {
             &[(&w.key_proj, &p.key), (&w.value_proj, &p.value)],
         )?;
         pass.level_barrier(&[&p.key, &p.value])?;
+        if ple::ple_decode_fused_step(
+            ctx,
+            pass,
+            &p.key,
+            &w.norm_key,
+            &p.query_n,
+            &p.value,
+            &w.norm_conv,
+            &pst.conv_windows[conv_slot],
+            &w.conv_w,
+            &s.hyper,
+            h,
+            g,
+            ple.ngram_size,
+            eps,
+            NORM_WEIGHT_BIAS,
+        )? {
+            return pass.level_barrier(&[&s.hyper, &pst.conv_windows[conv_slot]]);
+        }
         rmsnorm_grouped_bf16(
             ctx,
             pass,
@@ -5778,12 +5941,14 @@ impl Qwen4ExpModel {
         }
 
         if len <= idx.dense_limit() {
-            crate::kernels::attention::sdpa_decode_split64(
+            crate::kernels::attention::sdpa_decode_split64_bf16_gated(
                 ctx,
                 pass,
                 &s.q,
                 k_cache,
                 v_cache,
+                &s.gate,
+                &s.attn_gated,
                 &s.attn_o,
                 len,
                 self.attn_scale,
@@ -5816,7 +5981,7 @@ impl Qwen4ExpModel {
                 idx.block_topk(),
             )?;
             pass.level_barrier(&[&s.qsa.sel, &s.qsa.n_sel])?;
-            qsa::qsa_attention(
+            qsa::qsa_attention_bf16_gated(
                 ctx,
                 pass,
                 &s.q,
@@ -5824,6 +5989,8 @@ impl Qwen4ExpModel {
                 v_cache,
                 &s.qsa.sel,
                 &s.qsa.n_sel,
+                &s.gate,
+                &s.attn_gated,
                 &s.attn_o,
                 &s.qsa.split_scratch(),
                 1,
@@ -5833,8 +6000,6 @@ impl Qwen4ExpModel {
                 self.attn_scale,
             )?;
         }
-        pass.level_barrier(&[&s.attn_o])?;
-        sigmoid_mul_bf16(ctx, pass, &s.gate, &s.attn_o, &s.attn_gated)?;
         pass.level_barrier(&[&s.attn_gated])?;
         linear_gemv(ctx, pass, &w.o_proj, &s.attn_gated, &s.branch_out)
     }
@@ -6354,6 +6519,9 @@ impl LanguageModel for Qwen4ExpModel {
         )
         .and_then(|mut model| {
             model.set_kv_format(kv_format);
+            if model.weights.mtp.is_some() && options.mtp_drafts > 0 {
+                model.spec_max_drafts = options.mtp_drafts.clamp(3, MAX_DRAFTS);
+            }
             // A GGUF load under an explicit or auto-derived memory limit fits
             // its context and prefill chunk to that budget (capped on Linux to
             // stay within Vulkan's GPU working set).

@@ -189,6 +189,74 @@ void main() {
 }
 #endif
 
+// Small-M (`M <= 16`, e.g. speculative verify `m = 4..8`) 1-subgroup 16x32
+// cooperative-matrix BF16 GEMM: 32 threads, zero shared memory, zero barriers,
+// 2 MatC accumulators, and 2x more workgroups across N than the 64x64 tile
+// so 40-core G17X stays saturated even at N = 2048 without wasting a second
+// subgroup on rows >= M. Requires K % 64 == 0 and 4-byte aligned A and B.
+#ifdef KERNEL_gemm_bf16_nt_nax_m16
+#define M16_A_LOAD(at0, at1)                                                                  \
+    uvec4 va00 = aw.v[at0], va01 = aw.v[(at0) + 1], va02 = aw.v[(at0) + 2], va03 = aw.v[(at0) + 3]; \
+    uvec4 va10 = aw.v[at1], va11 = aw.v[(at1) + 1], va12 = aw.v[(at1) + 2], va13 = aw.v[(at1) + 3];
+#define M16_B_LOAD(bb, at)                                                                    \
+    uvec4 w##bb##0 = bw.v[at(bb, 0)], w##bb##1 = bw.v[at(bb, 1)], w##bb##2 = bw.v[at(bb, 2)], w##bb##3 = bw.v[at(bb, 3)];
+#define M16_B_STEP(bb, t)                                                                     \
+    MAT_K64_B(mb, t, w##bb##0, w##bb##1, w##bb##2, w##bb##3)                                  \
+    acc0##bb = coopMatMulAdd(ma##t, mb, acc0##bb);
+#define M16_B_BLOCK(bb) M16_B_STEP(bb, 0) M16_B_STEP(bb, 1) M16_B_STEP(bb, 2) M16_B_STEP(bb, 3)
+#define M16_GROUP(at)                                                                         \
+    {                                                                                         \
+        M16_A_LOAD(a00 + g, a01 + g)                                                          \
+        MatA ma0, ma1, ma2, ma3;                                                              \
+        MAT_K64_A(ma0, ma1, ma2, ma3, va00, va01, va02, va03, va10, va11, va12, va13, odd16)  \
+        M16_B_LOAD(0, at)                                                                     \
+        M16_B_LOAD(1, at)                                                                     \
+        MatB mb;                                                                              \
+        M16_B_BLOCK(0)                                                                        \
+        M16_B_BLOCK(1)                                                                        \
+    }
+#define M16_B_INSIDE(bb, j) (b_at + g + (16 * bb + j) * K8)
+#define M16_B_CLAMPED(bb, j) (min(b_col + (16 * bb + j), N - 1) * K8 + b_vec + g)
+#define M16_STORE(acc, bb)                                                                    \
+    for (uint h = 0; h < 2; ++h) {                                                            \
+        uint row = lane_row + h, col = col0 + 16 * bb + lane_col;                             \
+        if (row >= M || col >= N) continue;                                                   \
+        vec4 v = vec4(acc[4 * h], acc[4 * h + 1], acc[4 * h + 2], acc[4 * h + 3]);            \
+        if (c_wide) {                                                                         \
+            MAT_STORE_HALF(c, row * N + col, v);                                              \
+        } else if ((N & 3) == 0) {                                                            \
+            MAT_STORE_HALF_UNALIGNED(c, row * N + col, v);                                    \
+        } else {                                                                              \
+            for (uint j = 0; j < 4 && col + j < N; ++j) BF16(c).v[row * N + col + j] = bfloat16_t(v[j]); \
+        }                                                                                     \
+    }
+void main() {
+    uint64_t a = arg(0), b = arg(1), c = arg(2);
+    uint K = arg_u32(3), N = arg_u32(4), M = arg_u32(5);
+    uint col0 = threadgroup_position_in_grid.x * 32u;
+    uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    uint odd16 = 16u * mat_a_odd();
+
+    MatC acc00 = MatC(0.0), acc01 = MatC(0.0);
+    uint K8 = K >> 3u;
+    U32x4 aw = U32x4(a), bw = U32x4(b);
+    uint a_vec = 4u * mat_a_half();
+    uint a00 = min(lane_row, M - 1u) * K8 + a_vec;
+    uint a01 = min(lane_row + 1u, M - 1u) * K8 + a_vec;
+    uint b_col = col0 + lane_col, b_vec = lane_row >> 1u;
+    uint b_at = b_col * K8 + b_vec;
+    if (col0 + 32u <= N) {
+        for (uint g = 0u; g < K8; g += 8u) M16_GROUP(M16_B_INSIDE)
+    } else {
+        for (uint g = 0u; g < K8; g += 8u) M16_GROUP(M16_B_CLAMPED)
+    }
+
+    bool c_wide = (N & 3u) == 0u && (c & 3u) == 0u;
+    M16_STORE(acc00, 0)
+    M16_STORE(acc01, 1)
+}
+#endif
+
 // Shared-B cooperative-matrix BF16 GEMM (`256x64` with 8 subgroups, or
 // `128x64` with 4 subgroups): every 64-deep K step stages one 64x64 tile of
 // B once in threadgroup memory (`shb_tile`, double-buffered, direct BF16

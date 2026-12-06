@@ -17,10 +17,12 @@ use crate::kernels::sample::SamplerScratch;
 use crate::metal::{Buffer, ComputePass, MetalContext};
 use crate::tensor::{DType, Tensor};
 
-/// Rows per chunk during prompt prefill on non-matrix-unit GPUs (reduced under `--memory-limit-gb`).
+/// Rows per chunk during prompt prefill on GPUs without cooperative-matrix
+/// grouped MoE support (reduced under `--memory-limit-gb`).
 pub const PREFILL_ROWS: usize = 256;
 
-/// Rows per chunk during prompt prefill on matrix-unit GPUs (amortizes expert decodes).
+/// Rows per chunk during prompt prefill on GPUs with 16x16 matrix units or
+/// 8x8x8 FP16 cooperative matrices (amortizes expert weight loads).
 pub const PREFILL_ROWS_MU: usize = 1024;
 
 /// Rows per attention / K-V prep sub-chunk within a prompt run so SWA KV rings
@@ -646,7 +648,11 @@ impl Inkling2Model {
             output_res_query,
             layers,
             schedule,
-            prefill_rows: if ctx.matrix_units() { PREFILL_ROWS_MU } else { PREFILL_ROWS },
+            prefill_rows: if ctx.matrix_units() || ctx.matrix8_f16() {
+                PREFILL_ROWS_MU
+            } else {
+                PREFILL_ROWS
+            },
             memory_limit: None,
             fitted_context: None,
             dspark: None,

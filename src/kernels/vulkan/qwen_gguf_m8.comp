@@ -4,13 +4,17 @@
 //
 // Two cooperative-matrix element precisions are built from this file:
 // - Native BF16 (`qg_sgemm_*_m8` / `qg_sgemm_small_*_m8`): 8x8x8 BF16 -> F32
-//   cooperative matrices for GPUs exposing `matrix8_bf16()`, preserving full
-//   BF16 dynamic range natively (`<= 15,916 B` wide, `<= 10,028 B` small) with
-//   quantized scale/K-step FP32 replay matching `qwen_gguf_g16.comp`.
+//   cooperative matrices for GPUs exposing `matrix8_bf16()`. Because native
+//   BF16 operands and FP32 accumulators cannot trigger FP16 K-step overflow or
+//   subnormal underflow, quantized kernels track only out-of-range block scales
+//   (`QGM8_TRACK_SCALE_OVF`, matching `qwen_gguf_g16.comp` FP32 precision
+//   replay on extreme scales) with zero `max_w`/`max_x` tracking in the hot
+//   loop (`<= 14,372 B` wide with 8-subgroup parallel epilogue, `<= 10,032 B`
+//   small).
 // - FP16 (`qg_sgemm_*_f16_m8` / `qg_sgemm_small_*_f16_m8`, `QGM8_FP16`):
 //   8x8x8 FP16 -> F32 cooperative matrices for quantized types on GPUs exposing
 //   `matrix8_f16()` without `matrix8_bf16()` (zero BFloat16TypeKHR, Int8, or
-//   GroupNonUniformArithmetic SPIR-V capabilities; `<= 16,180 B` wide,
+//   GroupNonUniformArithmetic SPIR-V capabilities; `<= 14,644 B` wide,
 //   `<= 10,100 B` small).
 //
 // Computes Y[m][y_col_off + n] = W[n] . X[m] for m < M, n < N (K % 32 == 0,
@@ -99,6 +103,9 @@
 #ifdef QGM8_GLM53_TYPE
 
 #ifndef QGM8_TY_BF16
+#define QGM8_TRACK_SCALE_OVF 1
+#endif
+#ifdef QGM8_FP16
 #define QGM8_TRACK_OVF 1
 #endif
 
@@ -136,19 +143,21 @@ shared float qgm8_out[4u * 64u];
 shared uint qgm8_row_meta[16u];
 #endif
 #else
-// 40 elements = 80 bytes: 16-byte aligned for OpCooperativeMatrixLoadKHR and
-// padded to avoid shared-memory bank conflicts.
-// Total shared memory <= 15,916 B (BF16) / <= 16,180 B (FP16) (<= 16 KiB -> 2 WGs/core).
-#define QGM8_S_STRIDE 40u
+// 32 elements = 64 bytes: 16-byte aligned for OpCooperativeMatrixLoadKHR and
+// keeps wide 64x128 shared memory with an 8-subgroup parallel epilogue buffer
+// <= 14,368 B (BF16) / <= 14,644 B (FP16) (<= 16 KiB -> 2 WGs/core).
+#define QGM8_S_STRIDE 32u
 shared QGM8_ELEM qgm8_x[64u * QGM8_S_STRIDE];
 shared QGM8_ELEM qgm8_w[128u * QGM8_S_STRIDE];
-shared float qgm8_out[2u * 64u];
+shared float qgm8_out[8u * 64u];
 #ifdef QGM8_FP16
 shared uint qgm8_row_meta[64u];
 #endif
 #endif
-#ifdef QGM8_TRACK_OVF
+#ifdef QGM8_TRACK_SCALE_OVF
 shared uint qgm8_ovf;
+#endif
+#ifdef QGM8_TRACK_OVF
 shared uint qgm8_max_w;
 shared uint qgm8_max_x;
 #endif
@@ -171,16 +180,18 @@ void qgm8_init_iq4_lut() {
 }
 #endif
 
-#ifdef QGM8_TRACK_OVF
+#ifdef QGM8_TRACK_SCALE_OVF
 // Integer-bit range checks matching qwen_gguf_g16.comp (no reliance on
 // SignedZeroInfNanPreserve, DenormPreserve, or OpFConvert rounding mode).
 bool qgm8_f32_oob_range(float v, uint max_bits, uint min_bits) {
     const uint ab = floatBitsToUint(v) & 0x7fffffffu;
     return ab > max_bits || (ab != 0u && ab < min_bits);
 }
+#ifdef QGM8_TRACK_OVF
 bool qgm8_f32_gt_f16max(float v) {
     return (floatBitsToUint(v) & 0x7fffffffu) > 0x477fe000u;
 }
+#endif
 vec4 qgm8_bf16_vec4(uvec2 p) {
     return vec4(
         uintBitsToFloat(p.x << 16u),
@@ -191,6 +202,30 @@ vec4 qgm8_bf16_vec4(uvec2 p) {
 }
 float qgm8_exact_dot_f32(uint64_t xr, uint64_t wr, uint K) {
     float sum = 0.0;
+#if defined(QGM8_TY_Q8_0)
+    // Stream Q8_0 directly without a 32-float local array so the cold replay
+    // path does not allocate a scratch stack or inflate register demand.
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        const uint64_t b = wr + uint64_t(k0 >> 5u) * 34u;
+        const float d = glm53_h2f(uint(U16(b).v[0]));
+        for (uint q = 0u; q < 4u; q++) {
+            const u16vec4 p = QgM8U16x4(b + 2u).v[q];
+            const int pw0 = int(pack32(p.xy));
+            const int pw1 = int(pack32(p.zw));
+            const uvec4 xv = U32x4(xr + 2u * uint64_t(k0 + 8u * q)).v[0];
+            const vec4 x0 = qgm8_bf16_vec4(xv.xy);
+            const vec4 x1 = qgm8_bf16_vec4(xv.zw);
+            sum = fma(d * float(bitfieldExtract(pw0, 0, 8)), x0.x, sum);
+            sum = fma(d * float(bitfieldExtract(pw0, 8, 8)), x0.y, sum);
+            sum = fma(d * float(bitfieldExtract(pw0, 16, 8)), x0.z, sum);
+            sum = fma(d * float(bitfieldExtract(pw0, 24, 8)), x0.w, sum);
+            sum = fma(d * float(bitfieldExtract(pw1, 0, 8)), x1.x, sum);
+            sum = fma(d * float(bitfieldExtract(pw1, 8, 8)), x1.y, sum);
+            sum = fma(d * float(bitfieldExtract(pw1, 16, 8)), x1.z, sum);
+            sum = fma(d * float(bitfieldExtract(pw1, 24, 8)), x1.w, sum);
+        }
+    }
+#else
     for (uint k0 = 0u; k0 < K; k0 += 32u) {
         float w32[32];
         glm53_decode(QGM8_GLM53_TYPE, wr, k0 >> 5u, w32);
@@ -208,6 +243,7 @@ float qgm8_exact_dot_f32(uint64_t xr, uint64_t wr, uint K) {
             sum = fma(w32[8u * q + 7u], x1.w, sum);
         }
     }
+#endif
     return sum;
 }
 #endif
@@ -220,13 +256,6 @@ bfloat16_t qgm8_fast_bf16(float x) {
     const uint u = floatBitsToUint(x);
     return uintBitsToBFloat16EXT(uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u));
 }
-#ifdef QGM8_TRACK_OVF
-uint qgm8_bf16_uvec4_max_abs(uvec4 v) {
-    const uvec4 m = max((v << 16u) & uvec4(0x7fffffffu), v & uvec4(0x7fff0000u));
-    const uvec2 m2 = max(m.xy, m.zw);
-    return max(m2.x, m2.y);
-}
-#endif
 void qgm8_store_x8(uvec4 xv, uint dst) {
     qgm8_x[dst + 0u] = qgm8_lo(xv.x); qgm8_x[dst + 1u] = qgm8_hi(xv.x);
     qgm8_x[dst + 2u] = qgm8_lo(xv.y); qgm8_x[dst + 3u] = qgm8_hi(xv.y);
@@ -380,11 +409,11 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout float m
 #endif
 }
 #else
-bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout float max_w_abs) {
+bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst) {
 #if defined(QGM8_TY_Q8_0)
     const uint64_t b = row + uint64_t(k0 >> 5u) * 34u;
-    const float d = glm53_h2f(uint(U16(b).v[0]));
-    max_w_abs = max(max_w_abs, abs(d) * 128.0);
+    const uint d_bits = uint(U16(b).v[0]);
+    const float d = glm53_h2f(d_bits);
     [[unroll]] for (uint g = 0u; g < 2u; g++) {
         const u16vec4 p = QgM8U16x4(b + 2u).v[2u * kh + g];
         const uint pw0 = pack32(p.xy) ^ 0x80808080u;
@@ -402,7 +431,8 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout float m
         qgm8_w[dst + 8u * g + 6u] = qgm8_fast_bf16(d * float(w46.y));
         qgm8_w[dst + 8u * g + 7u] = qgm8_fast_bf16(d * float(w57.y));
     }
-    return qgm8_f32_oob_range(d, 0x43ff8000u, 0x33800000u);
+    // FP16 0x5ffc == 511.0; every nonzero finite FP16 is >= 2^-24.
+    return (d_bits & 0x7fffu) > 0x5ffcu;
 #elif defined(QGM8_TY_BF16)
     const uint64_t p = row + 2u * uint64_t(k0 + 16u * kh);
     const uvec4 v0 = U32x4(p).v[0];
@@ -420,7 +450,6 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout float m
     const uint64_t b = row + uint64_t(k0 >> 8u) * 144u;
     const uint j = (k0 >> 5u) & 7u;
     const vec2 factors = glm53_q4k_factors(b, j);
-    max_w_abs = max(max_w_abs, abs(factors.x) * 15.0 + abs(factors.y));
     const uvec4 q = U32x4(b + 16u + 32u * (j >> 1u) + 16u * kh).v[0] >> (4u * (j & 1u));
     [[unroll]] for (uint c = 0u; c < 4u; c++) {
         const uint w = q[c];
@@ -437,7 +466,6 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout float m
     const uint64_t b = row + uint64_t(k0 >> 8u) * 176u;
     const uint j = (k0 >> 5u) & 7u;
     const vec2 factors = glm53_q4k_factors(b, j);
-    max_w_abs = max(max_w_abs, abs(factors.x) * 31.0 + abs(factors.y));
     const uvec4 q = U32x4(b + 48u + 32u * (j >> 1u) + 16u * kh).v[0] >> (4u * (j & 1u));
     const uvec4 h = U32x4(b + 16u + 16u * kh).v[0] >> j;
     const uvec4 cv = (q & 0x0f0f0f0fu) | ((h << 4u) & 0x10101010u);
@@ -459,7 +487,6 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout float m
     const float d = glm53_h2f(uint(U16(b).v[104]));
     const uint sw = uint(U16(b + 192u).v[4u * n + q]);
     const float s = d * float(int(sw << (kh == 0u ? 24u : 16u)) >> 24);
-    max_w_abs = max(max_w_abs, abs(s) * 32.0);
     const uint64_t ql = b + 64u * n + 32u * (q & 1u) + 16u * kh;
     const uint64_t qh = b + 128u + 32u * n + 16u * kh;
     const uint lshift = 4u * (q >> 1u), hshift = 2u * q;
@@ -484,8 +511,8 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout float m
     return qgm8_f32_oob_range(s, 0x44800000u, 0x33800000u);
 #elif defined(QGM8_TY_IQ4_NL)
     const uint64_t b = row + uint64_t(k0 >> 5u) * 18u;
-    const float d = glm53_h2f(uint(U16(b).v[0]));
-    max_w_abs = max(max_w_abs, abs(d) * 127.0);
+    const uint d_bits = uint(U16(b).v[0]);
+    const float d = glm53_h2f(d_bits);
     const uint sh = kh * 4u;
     [[unroll]] for (uint g = 0u; g < 4u; g++) {
         const u16vec2 p = QgM8U16x2(b + 2u + 4u * g).v[0];
@@ -494,7 +521,7 @@ bool qgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout float m
         qgm8_w[dst + 4u * g + 2u] = qgm8_fast_bf16(d * float(qgm8_iq4_lut16[(uint(p.y) >> sh) & 15u]));
         qgm8_w[dst + 4u * g + 3u] = qgm8_fast_bf16(d * float(qgm8_iq4_lut16[(uint(p.y) >> (8u + sh)) & 15u]));
     }
-    return qgm8_f32_oob_range(d, 0x43ff8000u, 0x33800000u);
+    return (d_bits & 0x7fffu) > 0x5ffcu;
 #endif
 }
 #endif
@@ -504,12 +531,12 @@ void main() {
 #ifdef QGM8_TY_IQ4_NL
     qgm8_init_iq4_lut();
 #endif
-#ifdef QGM8_TRACK_OVF
+#ifdef QGM8_TRACK_SCALE_OVF
     if (tid == 0u) {
         qgm8_ovf = 0u;
+#ifdef QGM8_TRACK_OVF
         qgm8_max_w = 0u;
         qgm8_max_x = 0u;
-#ifdef QGM8_FP16
         qgm8_sub_mask[0] = 0u;
         qgm8_sub_mask[1] = 0u;
 #endif
@@ -522,7 +549,7 @@ void main() {
     if (tid < 64u) qgm8_row_meta[tid] = 0u;
 #endif
 #endif
-#if defined(QGM8_TY_IQ4_NL) || defined(QGM8_TRACK_OVF)
+#if defined(QGM8_TY_IQ4_NL) || defined(QGM8_TRACK_SCALE_OVF)
     barrier();
 #endif
 
@@ -571,15 +598,13 @@ void main() {
     acc[0] = MatC8(0.0);
     acc[1] = MatC8(0.0);
 
-#ifdef QGM8_TRACK_OVF
+#ifdef QGM8_TRACK_SCALE_OVF
     bool local_ovf = false;
+#endif
+#ifdef QGM8_TRACK_OVF
     float max_w_abs = 0.0;
     uint max_x_bits = 0u;
-#ifdef QGM8_FP16
     uint min_nz_m1 = 0xffffffffu;
-#endif
-#else
-    float max_w_abs = 0.0;
 #endif
     for (uint k0 = 0u; k0 < K; k0 += 64u) {
         if (load_w) {
@@ -587,8 +612,10 @@ void main() {
             if (kb < K) {
 #ifdef QGM8_TRACK_OVF
                 local_ovf = local_ovf || qgm8_decode16_store(w_row, kb, w_kh, w_dst, max_w_abs);
+#elif defined(QGM8_TRACK_SCALE_OVF)
+                local_ovf = local_ovf || qgm8_decode16_store(w_row, kb, w_kh, w_dst);
 #else
-                qgm8_decode16_store(w_row, kb, w_kh, w_dst, max_w_abs);
+                qgm8_decode16_store(w_row, kb, w_kh, w_dst);
 #endif
             } else {
                 [[unroll]] for (uint z = 0u; z < 16u; z++) qgm8_w[w_dst + z] = QGM8_ELEM(0.0);
@@ -599,8 +626,6 @@ void main() {
                 const uvec4 xv = U32x4(x_row + 2u * uint64_t(kx)).v[0];
 #ifdef QGM8_FP16
                 max_x_bits = max(max_x_bits, qgm8_bf16_uvec4_scan(xv, min_nz_m1));
-#elif defined(QGM8_TRACK_OVF)
-                max_x_bits = max(max_x_bits, qgm8_bf16_uvec4_max_abs(xv));
 #endif
                 qgm8_store_x8(xv, x_dst);
             } else {
@@ -633,30 +658,27 @@ void main() {
     if (mw != 0u) atomicMax(qgm8_max_w, mw);
     if (max_x_bits != 0u) {
         atomicMax(qgm8_max_x, max_x_bits);
-#ifdef QGM8_FP16
         if (!load_w && xm < rows) atomicMax(qgm8_row_meta[xm], max_x_bits);
-#endif
     }
-#ifdef QGM8_FP16
     if (!load_w && xm < rows && min_nz_m1 < 0x387fffffu) {
         atomicOr(qgm8_sub_mask[0], 1u << xm);
     }
-#endif
     barrier();
-#ifdef QGM8_FP16
     if (tid < rows) {
         const uint rmx = qgm8_row_meta[tid];
         if (rmx != 0u && rmx < 0x38800000u) atomicOr(qgm8_ovf, 1u);
     }
     barrier();
-#endif
     const float tile_max_w = uintBitsToFloat(qgm8_max_w);
     const bool tile_ovf = (qgm8_ovf != 0u)
         || (tile_max_w * uintBitsToFloat(qgm8_max_x) * 32.0 > 65504.0);
-#ifdef QGM8_FP16
     const uint sub_m0 = qgm8_sub_mask[0];
     const bool any_sub = (sub_m0 != 0u) && (tile_max_w > 0.0);
-#endif
+    if (!tile_ovf) {
+#elif defined(QGM8_TRACK_SCALE_OVF)
+    if (local_ovf) atomicOr(qgm8_ovf, 1u);
+    barrier();
+    const bool tile_ovf = qgm8_ovf != 0u;
     if (!tile_ovf) {
 #endif
 
@@ -710,7 +732,6 @@ void main() {
     }
 #ifdef QGM8_TRACK_OVF
     }
-#ifdef QGM8_FP16
     if (tile_ovf || any_sub) {
         if (!tile_ovf) {
             controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
@@ -751,21 +772,25 @@ void main() {
             }
         }
     }
-#else
-    if (tile_ovf) {
+#elif defined(QGM8_TRACK_SCALE_OVF)
+    } else {
         const uint cols = min(32u, N - n0);
+        const uint rk = arg_u32(5);
+        const uint rbytes = arg_u32(6);
+        const uint rldx = arg_u32(7);
+        const uint64_t rx = arg(0);
+        const uint64_t rw = arg(1) + uint64_t(n0) * uint64_t(rbytes);
         for (uint idx = tid; idx < rows * cols; idx += 256u) {
             const uint r = idx / cols;
             const uint col = idx % cols;
             const uint64_t y_idx = uint64_t(m0 + r) * uint64_t(ldy) + uint64_t(y_col_off + n0 + col);
-            const uint64_t xr = arg(0) + 2u * uint64_t(m0 + r) * uint64_t(ldx);
-            const uint64_t wr = W + uint64_t(col) * uint64_t(row_bytes);
-            const float sum = qgm8_exact_dot_f32(xr, wr, K);
+            const uint64_t xr = rx + 2u * uint64_t(m0 + r) * uint64_t(rldx);
+            const uint64_t wr = rw + uint64_t(col) * uint64_t(rbytes);
+            const float sum = qgm8_exact_dot_f32(xr, wr, rk);
             if (out_bf) U16(Y + 2u * y_idx).v[0] = bf16_bits(sum);
             else F32(Y + 4u * y_idx).v[0] = sum;
         }
     }
-#endif
 #endif
 #else
     const uint n0 = gl_WorkGroupID.x * 128u;
@@ -795,27 +820,25 @@ void main() {
         [[unroll]] for (uint j = 0u; j < 4u; j++)
             acc[i][j] = MatC8(0.0);
 
-#ifdef QGM8_TRACK_OVF
+#ifdef QGM8_TRACK_SCALE_OVF
     bool local_ovf = false;
+#endif
+#ifdef QGM8_TRACK_OVF
     float max_w_abs = 0.0;
     uint max_x_bits = 0u;
-#ifdef QGM8_FP16
     uint min_nz_m1 = 0xffffffffu;
-#endif
-#else
-    float max_w_abs = 0.0;
 #endif
     for (uint k0 = 0u; k0 < K; k0 += 32u) {
 #ifdef QGM8_TRACK_OVF
         local_ovf = local_ovf || qgm8_decode16_store(w_row, k0, kh, w_dst, max_w_abs);
+#elif defined(QGM8_TRACK_SCALE_OVF)
+        local_ovf = local_ovf || qgm8_decode16_store(w_row, k0, kh, w_dst);
 #else
-        qgm8_decode16_store(w_row, k0, kh, w_dst, max_w_abs);
+        qgm8_decode16_store(w_row, k0, kh, w_dst);
 #endif
         const uvec4 xv = U32x4(x_load + 2u * uint64_t(k0)).v[0];
 #ifdef QGM8_FP16
         max_x_bits = max(max_x_bits, qgm8_bf16_uvec4_scan(xv, min_nz_m1));
-#elif defined(QGM8_TRACK_OVF)
-        max_x_bits = max(max_x_bits, qgm8_bf16_uvec4_max_abs(xv));
 #endif
         qgm8_store_x8(xv, x_dst);
         barrier();
@@ -852,82 +875,74 @@ void main() {
     if (mw != 0u) atomicMax(qgm8_max_w, mw);
     if (max_x_bits != 0u) {
         atomicMax(qgm8_max_x, max_x_bits);
-#ifdef QGM8_FP16
         if (xm < rows) atomicMax(qgm8_row_meta[xm], max_x_bits);
-#endif
     }
-#ifdef QGM8_FP16
     if (xm < rows && min_nz_m1 < 0x387fffffu) {
         atomicOr(qgm8_sub_mask[xm >> 5u], 1u << (xm & 31u));
     }
-#endif
     barrier();
-#ifdef QGM8_FP16
     if (tid < rows) {
         const uint rmx = qgm8_row_meta[tid];
         if (rmx != 0u && rmx < 0x38800000u) atomicOr(qgm8_ovf, 1u);
     }
     barrier();
-#endif
     const float tile_max_w = uintBitsToFloat(qgm8_max_w);
     const bool tile_ovf = (qgm8_ovf != 0u)
         || (tile_max_w * uintBitsToFloat(qgm8_max_x) * 32.0 > 65504.0);
-#ifdef QGM8_FP16
     const uint sub_m0 = qgm8_sub_mask[0];
     const uint sub_m1 = qgm8_sub_mask[1];
     const bool any_sub = ((sub_m0 | sub_m1) != 0u) && (tile_max_w > 0.0);
-#endif
+    if (!tile_ovf) {
+#elif defined(QGM8_TRACK_SCALE_OVF)
+    if (local_ovf) atomicOr(qgm8_ovf, 1u);
+    barrier();
+    const bool tile_ovf = qgm8_ovf != 0u;
     if (!tile_ovf) {
 #endif
 
-    const uint out_base = (sg & 1u) * 64u;
+    const uint out_base = sg * 64u;
     const uint e0 = 2u * lane;
-    const uint lr0 = e0 >> 3u, lc0 = e0 & 7u;
+    const uint lr = e0 >> 3u;
+    const uint lc0 = e0 & 7u;
     const uint e1 = e0 + 1u;
-    const uint lr1 = e1 >> 3u, lc1 = e1 & 7u;
-    [[dont_unroll]] for (uint phase = 0u; phase < 4u; phase++) {
-        if ((sg >> 1u) == phase && sg_m < rows) {
-            [[unroll]] for (uint i = 0u; i < 4u; i++) {
-                const uint r0 = sg_m + 8u * i + lr0;
-                const uint r1 = sg_m + 8u * i + lr1;
-                [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                    coopMatStore(acc[i][j], qgm8_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
-                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
-                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    if (sg_m < rows) {
+        [[unroll]] for (uint i = 0u; i < 4u; i++) {
+            const uint r = sg_m + 8u * i + lr;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                coopMatStore(acc[i][j], qgm8_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                if (r < rows) {
                     const uint c0 = n0 + sg_n + 8u * j + lc0;
-                    if (r0 < rows && c0 < N) {
-                        const uint64_t y_idx = uint64_t(m0 + r0) * uint64_t(ldy) + uint64_t(y_col_off + c0);
-                        const float v = qgm8_out[out_base + e0];
+                    if (c0 < N) {
+                        const uint64_t y_idx = uint64_t(m0 + r) * uint64_t(ldy) + uint64_t(y_col_off + c0);
+                        const float v0 = qgm8_out[out_base + e0];
 #ifdef QGM8_FP16
-                        if (out_bf) QgM8Y16(Y + 2u * y_idx).v[0] = bf16_bits(v);
-                        else QgM8Y32(Y + 4u * y_idx).v[0] = v;
+                        if (out_bf) QgM8Y16(Y + 2u * y_idx).v[0] = bf16_bits(v0);
+                        else QgM8Y32(Y + 4u * y_idx).v[0] = v0;
 #else
-                        if (out_bf) U16(Y + 2u * y_idx).v[0] = bf16_bits(v);
-                        else F32(Y + 4u * y_idx).v[0] = v;
+                        if (out_bf) U16(Y + 2u * y_idx).v[0] = bf16_bits(v0);
+                        else F32(Y + 4u * y_idx).v[0] = v0;
 #endif
-                    }
-                    const uint c1 = n0 + sg_n + 8u * j + lc1;
-                    if (r1 < rows && c1 < N) {
-                        const uint64_t y_idx = uint64_t(m0 + r1) * uint64_t(ldy) + uint64_t(y_col_off + c1);
-                        const float v = qgm8_out[out_base + e1];
+                        if (c0 + 1u < N) {
+                            const float v1 = qgm8_out[out_base + e1];
 #ifdef QGM8_FP16
-                        if (out_bf) QgM8Y16(Y + 2u * y_idx).v[0] = bf16_bits(v);
-                        else QgM8Y32(Y + 4u * y_idx).v[0] = v;
+                            if (out_bf) QgM8Y16(Y + 2u * (y_idx + 1u)).v[0] = bf16_bits(v1);
+                            else QgM8Y32(Y + 4u * (y_idx + 1u)).v[0] = v1;
 #else
-                        if (out_bf) U16(Y + 2u * y_idx).v[0] = bf16_bits(v);
-                        else F32(Y + 4u * y_idx).v[0] = v;
+                            if (out_bf) U16(Y + 2u * (y_idx + 1u)).v[0] = bf16_bits(v1);
+                            else F32(Y + 4u * (y_idx + 1u)).v[0] = v1;
 #endif
+                        }
                     }
-                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
-                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                 }
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
             }
         }
-        barrier();
     }
 #ifdef QGM8_TRACK_OVF
     }
-#ifdef QGM8_FP16
     if (tile_ovf || any_sub) {
         if (!tile_ovf) {
             controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
@@ -972,21 +987,25 @@ void main() {
             }
         }
     }
-#else
-    if (tile_ovf) {
+#elif defined(QGM8_TRACK_SCALE_OVF)
+    } else {
         const uint cols = min(128u, N - n0);
+        const uint rk = arg_u32(5);
+        const uint rbytes = arg_u32(6);
+        const uint rldx = arg_u32(7);
+        const uint64_t rx = arg(0);
+        const uint64_t rw = arg(1) + uint64_t(n0) * uint64_t(rbytes);
         for (uint idx = tid; idx < rows * cols; idx += 256u) {
             const uint r = idx / cols;
             const uint col = idx % cols;
             const uint64_t y_idx = uint64_t(m0 + r) * uint64_t(ldy) + uint64_t(y_col_off + n0 + col);
-            const uint64_t xr = arg(0) + 2u * uint64_t(m0 + r) * uint64_t(ldx);
-            const uint64_t wr = W + uint64_t(col) * uint64_t(row_bytes);
-            const float sum = qgm8_exact_dot_f32(xr, wr, K);
+            const uint64_t xr = rx + 2u * uint64_t(m0 + r) * uint64_t(rldx);
+            const uint64_t wr = rw + uint64_t(col) * uint64_t(rbytes);
+            const float sum = qgm8_exact_dot_f32(xr, wr, rk);
             if (out_bf) U16(Y + 2u * y_idx).v[0] = bf16_bits(sum);
             else F32(Y + 4u * y_idx).v[0] = sum;
         }
     }
-#endif
 #endif
 #endif
 }

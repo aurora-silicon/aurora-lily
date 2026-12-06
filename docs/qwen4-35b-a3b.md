@@ -354,6 +354,44 @@ at 8192p). Parallelizing `qg_g16_moe_down2_q8_0` across tokens along
 digest `dd72b1b755347f23` and reaching `176.2 tok/s` at `8192p d=3` (digest
 `8daa7959039b70fa`, deterministic across all 3 rounds).
 
+### Deeper MTP drafting (`--drafts 4..7`), wide GEMVs, and decode/verify fusions
+
+Measured 2026-12-06 on the same M5 Max 128 GB (`AC=1`, Linux `7.3.0-daily8+`
+with desktop compositor, Mesa Borealis, 3-round interleaved A/B medians against
+`06ed2e2`, which already includes `gdn_step_regscan`):
+
+| Workload (`40L`, `UD-Q8_K_XL`) | Baseline (`06ed2e2`) | Optimized | Speedup |
+|---|---:|---:|---|
+| `lily-bench` 512p prefill (`--drafts 0`) | 3,835.5 tok/s (`133.5 ms`) | **3,857.9 tok/s** (`132.7 ms`, peak `3,886.4`) | **+0.6%** |
+| `lily-bench` 4096p prefill (`--drafts 0` / `d=3`) | 5,428.1 / 5,388.0 tok/s | **5,437.1 / 5,414.5 tok/s** (peak `5,448.8`) | **+0.2–0.5%** |
+| `lily-bench` 8192p prefill (`--drafts 0` / `d=3`) | 5,241.4 / 5,204.1 tok/s | **5,261.2 / 5,208.3 tok/s** (peak `5,263.3`) | **+0.1–0.4%** |
+| `lily-bench` 4096p / 64d (`--drafts 3`, `85.2%` acc) | 169.2 tok/s (`378.2 ms`) | **171.4 tok/s** (`373.4 ms`) | **+1.3%** |
+| `lily-bench` 4096p / 64d (`--drafts 5`, `78.5%` acc) | 169.2 tok/s (`d=3` cap) | **179.4 tok/s** (`356.7 ms`) | **+6.0%** |
+| `lily-bench` 4096p / 64d (`--drafts 5`, `LILY_DRAFT_GATE=force`, `94.3%` acc) | 169.2 tok/s (`d=3` cap) | **181.2 tok/s** (`353.3 ms`) | **+7.1%** |
+| `lily-bench` 8192p / 64d (`--drafts 3`, `92.2%` acc) | 178.5 tok/s (`358.4 ms`) | **180.0 tok/s** (`355.5 ms`) | **+0.8%** |
+| `lily-bench` 8192p / 64d (`--drafts 5`, `86.7%` acc) | 178.5 tok/s (`d=3` cap) | **193.6 tok/s** (`330.5 ms`, peak **`193.9`**) | **+8.5%** |
+| `lily-bench` 8192p / 64d (`--drafts 6` / `7`) | 178.5 tok/s (`d=3` cap) | **190.0 / 188.1 tok/s** (`80.3%` / `77.1%` acc) | **+6.4% / +5.4%** |
+| `lily-bench` plain decode, 512p / 4K / 8K (`--drafts 0`) | 89.0 / 87.0 / 86.7 tok/s | **89.1 / 87.0 / 87.0 tok/s** | **+0.0–0.3%** |
+
+Raising `MAX_DRAFTS` from `3` to `7` (with dynamic `SpecScratch` sizing so
+`--mtp-drafts <= 3` allocates zero extra memory and relaxing the GPU-position
+single-row indexer block bound for deeper chains), extending fused
+`gguf_project_sets`, `qg_g16_gemv_{bf16,q8_0,q6_k}`, `qg_hc_read_down_q8_0_r1`,
+`qg_hc_read_up_mix_bf16`, and `qg_g16_moe_down2_q8_0[_i8]` to `m = 5..8`
+(cutting `m = 6` verify from `1,050 → 850` dispatches and `27.22 → 22.65 ms`
+in `--kernel-profile`), adding `gemm_bf16_nt_nax_m16` (`0.061 → 0.023 ms` in
+draft), fusing `sdpa_decode_combine_bf16_gate[_bits]` (`0.140 → 0.096 ms` in
+decode, `-10` dispatches/barriers), `ple_decode_fused_bf16` (`-3` dispatches),
+`gdn_verify_regscan` (`0.945 ms` at `m=4` → `0.770 ms` at `m=6`, `-60`
+dispatches/barriers), and multi-row `q_norm_rope_split_rows` /
+`k_norm_rope_scatter_rows` (`-40` dispatches/barriers in verify and prefill),
+plus upgrading `qg_hc_up_mix_prefill_bf16` to a 32×64 tile with 128 B
+cache-line epilogue, lifts speculative decode to **193.6 tok/s** (`193.9` peak)
+at 8K `d=5` and **181.2 tok/s** at 4K `d=5` gated. All 4K (`dd72b1b755347f23`)
+and 8K (`8daa7959039b70fa`) speculative digests match `06ed2e2` bit-for-bit
+across `d=3..7`, and `lily-probe --follow` matches **17/17** greedy tokens with
+`max |Δlogit| = 0.000000` and `mean top-10 KL = 0.000e+00`.
+
 ## Verification
 
 Verified live end-to-end across all four Unsloth tiers on Linux Vulkan (RADV,

@@ -581,25 +581,25 @@ void main() {
 // ---------------------------------------------------------------------------
 // Fused prefill hyper-connection up projection + sigmoid stream mix over
 // contiguous BF16 up weights (`[G * H, R]`), eliminating the `[M, G * H]`
-// intermediate DRAM write+read. Grid: (H / 32, ceil(M / 32), 1), 128 threads
-// (4 subgroups, one per stream g < G; each subgroup owns 32 rows x 32 cols
-// = 4 accumulators and walks R in 64-deep MAT_K64 steps when R % 64 == 0).
+// intermediate DRAM write+read. Grid: (H / 64, ceil(M / 32), 1), 128 threads
+// (4 subgroups, one per stream g < G; each subgroup owns 32 rows x 64 cols
+// = 8 accumulators with pipelined B loads matching gemm_bf16_nt_nax, and the
+// epilogue streams hyper_n and mixed in full 128-byte cache lines via U32x4).
 // Buffers: 0 act bf16 [M, R], 1 up bf16 [G*H, R], 2 hyper_n bf16 [M, G*H],
 //          3 mixed bf16 [M, H].
-// Params: 4 M, 5 H (% 32 == 0), 6 G (<= 4), 7 R (% 16 == 0).
+// Params: 4 M, 5 H (% 64 == 0), 6 G (<= 4), 7 R (% 16 == 0).
 // ---------------------------------------------------------------------------
 #ifdef KERNEL_qg_hc_up_mix_prefill_bf16
-shared uint16_t hc_up_s[4u * 32u * 32u];
+shared uint hc_up_s[4u * 32u * 32u]; // 4 streams x 32 rows x 32 bf16x2 words = 16 KiB
 void main() {
     const uint M = arg_u32(4), H = arg_u32(5), G = arg_u32(6), R = arg_u32(7);
-    const uint c0 = gl_WorkGroupID.x * 32u;
+    const uint c0 = gl_WorkGroupID.x * 64u;
     const uint m0 = gl_WorkGroupID.y * 32u;
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
     const uint tid = sg * 32u + lane;
     const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
     const uint a_half = mat_a_half(), odd16 = 16u * mat_a_odd();
-    const uint R8 = R >> 3u;
     if (sg < G) {
         const uint64_t row_bytes = 2u * uint64_t(R);
         const uint64_t act_base = arg(0);
@@ -608,100 +608,137 @@ void main() {
         const uint64_t a01_addr = act_base + uint64_t(min(m0 + lane_row + 1u, M - 1u)) * row_bytes;
         const uint64_t a10_addr = act_base + uint64_t(min(m0 + 16u + lane_row, M - 1u)) * row_bytes;
         const uint64_t a11_addr = act_base + uint64_t(min(m0 + 16u + lane_row + 1u, M - 1u)) * row_bytes;
-        const uint64_t b0_addr = up_base + uint64_t(sg * H + c0 + lane_col) * row_bytes;
-        const uint64_t b1_addr = up_base + uint64_t(sg * H + c0 + 16u + lane_col) * row_bytes;
-        MatC acc00 = MatC(0.0), acc01 = MatC(0.0);
-        MatC acc10 = MatC(0.0), acc11 = MatC(0.0);
+        const uint R8 = R >> 3u;
         const uint R64 = R & ~63u;
         const uint G8 = R64 >> 3u;
         const uint a_voff = 4u * a_half;
         const uint b_voff = lane_row >> 1u;
         U32x4 aw00 = U32x4(a00_addr), aw01 = U32x4(a01_addr);
         U32x4 aw10 = U32x4(a10_addr), aw11 = U32x4(a11_addr);
-        U32x4 bw00 = U32x4(b0_addr), bw01 = U32x4(b0_addr + row_bytes);
-        U32x4 bw02 = U32x4(b0_addr + 2u * row_bytes), bw03 = U32x4(b0_addr + 3u * row_bytes);
-        U32x4 bw10 = U32x4(b1_addr), bw11 = U32x4(b1_addr + row_bytes);
-        U32x4 bw12 = U32x4(b1_addr + 2u * row_bytes), bw13 = U32x4(b1_addr + 3u * row_bytes);
+        U32x4 bw = U32x4(up_base);
+        const uint b_base = (sg * H + c0 + lane_col) * R8 + b_voff;
+
+        MatC acc00 = MatC(0.0), acc01 = MatC(0.0), acc02 = MatC(0.0), acc03 = MatC(0.0);
+        MatC acc10 = MatC(0.0), acc11 = MatC(0.0), acc12 = MatC(0.0), acc13 = MatC(0.0);
+
+#define HC_B_LOAD(bb) \
+    const uvec4 w##bb##0 = bw.v[b_base + g + (16u * bb + 0u) * R8]; \
+    const uvec4 w##bb##1 = bw.v[b_base + g + (16u * bb + 1u) * R8]; \
+    const uvec4 w##bb##2 = bw.v[b_base + g + (16u * bb + 2u) * R8]; \
+    const uvec4 w##bb##3 = bw.v[b_base + g + (16u * bb + 3u) * R8];
+#define HC_B_STEP(bb, t) \
+    MAT_K64_B(mb, t, w##bb##0, w##bb##1, w##bb##2, w##bb##3) \
+    acc0##bb = coopMatMulAdd(ma##t, mb, acc0##bb); \
+    acc1##bb = coopMatMulAdd(mc##t, mb, acc1##bb);
+#define HC_B_BLOCK(bb) HC_B_STEP(bb, 0) HC_B_STEP(bb, 1) HC_B_STEP(bb, 2) HC_B_STEP(bb, 3)
+
         for (uint g = 0u; g < G8; g += 8u) {
             const uint av = a_voff + g;
-            const uint bv = b_voff + g;
             const uvec4 va00 = aw00.v[av], va01 = aw00.v[av + 1u], va02 = aw00.v[av + 2u], va03 = aw00.v[av + 3u];
             const uvec4 va10 = aw01.v[av], va11 = aw01.v[av + 1u], va12 = aw01.v[av + 2u], va13 = aw01.v[av + 3u];
             MatA ma0, ma1, ma2, ma3;
             MAT_K64_A(ma0, ma1, ma2, ma3, va00, va01, va02, va03, va10, va11, va12, va13, odd16)
             const uvec4 vc00 = aw10.v[av], vc01 = aw10.v[av + 1u], vc02 = aw10.v[av + 2u], vc03 = aw10.v[av + 3u];
             const uvec4 vc10 = aw11.v[av], vc11 = aw11.v[av + 1u], vc12 = aw11.v[av + 2u], vc13 = aw11.v[av + 3u];
-            const uvec4 w00 = bw00.v[bv], w01 = bw01.v[bv], w02 = bw02.v[bv], w03 = bw03.v[bv];
+            HC_B_LOAD(0)
             MatA mc0, mc1, mc2, mc3;
             MAT_K64_A(mc0, mc1, mc2, mc3, vc00, vc01, vc02, vc03, vc10, vc11, vc12, vc13, odd16)
-            const uvec4 w10 = bw10.v[bv], w11 = bw11.v[bv], w12 = bw12.v[bv], w13 = bw13.v[bv];
             MatB mb;
-            MAT_K64_B(mb, 0, w00, w01, w02, w03) acc00 = coopMatMulAdd(ma0, mb, acc00); acc10 = coopMatMulAdd(mc0, mb, acc10);
-            MAT_K64_B(mb, 1, w00, w01, w02, w03) acc00 = coopMatMulAdd(ma1, mb, acc00); acc10 = coopMatMulAdd(mc1, mb, acc10);
-            MAT_K64_B(mb, 2, w00, w01, w02, w03) acc00 = coopMatMulAdd(ma2, mb, acc00); acc10 = coopMatMulAdd(mc2, mb, acc10);
-            MAT_K64_B(mb, 3, w00, w01, w02, w03) acc00 = coopMatMulAdd(ma3, mb, acc00); acc10 = coopMatMulAdd(mc3, mb, acc10);
-            MAT_K64_B(mb, 0, w10, w11, w12, w13) acc01 = coopMatMulAdd(ma0, mb, acc01); acc11 = coopMatMulAdd(mc0, mb, acc11);
-            MAT_K64_B(mb, 1, w10, w11, w12, w13) acc01 = coopMatMulAdd(ma1, mb, acc01); acc11 = coopMatMulAdd(mc1, mb, acc11);
-            MAT_K64_B(mb, 2, w10, w11, w12, w13) acc01 = coopMatMulAdd(ma2, mb, acc01); acc11 = coopMatMulAdd(mc2, mb, acc11);
-            MAT_K64_B(mb, 3, w10, w11, w12, w13) acc01 = coopMatMulAdd(ma3, mb, acc01); acc11 = coopMatMulAdd(mc3, mb, acc11);
+            HC_B_LOAD(1) HC_B_BLOCK(0)
+            HC_B_LOAD(2) HC_B_BLOCK(1)
+            HC_B_LOAD(3) HC_B_BLOCK(2)
+            HC_B_BLOCK(3)
         }
-        U32 bp00 = U32(b0_addr), bp01 = U32(b0_addr + row_bytes);
-        U32 bp02 = U32(b0_addr + 2u * row_bytes), bp03 = U32(b0_addr + 3u * row_bytes);
-        U32 bp10 = U32(b1_addr), bp11 = U32(b1_addr + row_bytes);
-        U32 bp12 = U32(b1_addr + 2u * row_bytes), bp13 = U32(b1_addr + 3u * row_bytes);
-        for (uint k0 = R64; k0 < R; k0 += 16u) {
-            const uint a_vec = (k0 >> 3u) + a_half;
-            const uvec4 av0 = aw00.v[a_vec], av1 = aw01.v[a_vec];
-            const uvec4 cv0 = aw10.v[a_vec], cv1 = aw11.v[a_vec];
-            const uint b_pair = (k0 + lane_row) >> 1u;
-            MatA ma, mc;
-            MatB mb0, mb1;
-            MAT_A_OF_ROWS(ma, av0, av1, odd16)
-            MAT_A_OF_ROWS(mc, cv0, cv1, odd16)
-            MAT_B_OF_PAIRS(mb0, bp00.v[b_pair], bp01.v[b_pair], bp02.v[b_pair], bp03.v[b_pair])
-            MAT_B_OF_PAIRS(mb1, bp10.v[b_pair], bp11.v[b_pair], bp12.v[b_pair], bp13.v[b_pair])
-            acc00 = coopMatMulAdd(ma, mb0, acc00);
-            acc01 = coopMatMulAdd(ma, mb1, acc01);
-            acc10 = coopMatMulAdd(mc, mb0, acc10);
-            acc11 = coopMatMulAdd(mc, mb1, acc11);
+#undef HC_B_BLOCK
+#undef HC_B_STEP
+#undef HC_B_LOAD
+
+        if (R64 < R) {
+            U32 bp = U32(up_base);
+            const uint R2 = R >> 1u;
+            const uint bp_base = (sg * H + c0 + lane_col) * R2;
+            for (uint k0 = R64; k0 < R; k0 += 16u) {
+                const uint a_vec = (k0 >> 3u) + a_half;
+                const uvec4 av0 = aw00.v[a_vec], av1 = aw01.v[a_vec];
+                const uvec4 cv0 = aw10.v[a_vec], cv1 = aw11.v[a_vec];
+                const uint b_pair = (k0 + lane_row) >> 1u;
+                MatA ma, mc;
+                MatB mb;
+                MAT_A_OF_ROWS(ma, av0, av1, odd16)
+                MAT_A_OF_ROWS(mc, cv0, cv1, odd16)
+                MAT_B_OF_PAIRS(mb, bp.v[bp_base + 0u * R2 + b_pair], bp.v[bp_base + 1u * R2 + b_pair],
+                                   bp.v[bp_base + 2u * R2 + b_pair], bp.v[bp_base + 3u * R2 + b_pair])
+                acc00 = coopMatMulAdd(ma, mb, acc00); acc10 = coopMatMulAdd(mc, mb, acc10);
+                MAT_B_OF_PAIRS(mb, bp.v[bp_base + 16u * R2 + b_pair], bp.v[bp_base + 17u * R2 + b_pair],
+                                   bp.v[bp_base + 18u * R2 + b_pair], bp.v[bp_base + 19u * R2 + b_pair])
+                acc01 = coopMatMulAdd(ma, mb, acc01); acc11 = coopMatMulAdd(mc, mb, acc11);
+                MAT_B_OF_PAIRS(mb, bp.v[bp_base + 32u * R2 + b_pair], bp.v[bp_base + 33u * R2 + b_pair],
+                                   bp.v[bp_base + 34u * R2 + b_pair], bp.v[bp_base + 35u * R2 + b_pair])
+                acc02 = coopMatMulAdd(ma, mb, acc02); acc12 = coopMatMulAdd(mc, mb, acc12);
+                MAT_B_OF_PAIRS(mb, bp.v[bp_base + 48u * R2 + b_pair], bp.v[bp_base + 49u * R2 + b_pair],
+                                   bp.v[bp_base + 50u * R2 + b_pair], bp.v[bp_base + 51u * R2 + b_pair])
+                acc03 = coopMatMulAdd(ma, mb, acc03); acc13 = coopMatMulAdd(mc, mb, acc13);
+            }
         }
+
         const uint sg_base = sg * 1024u;
         [[unroll]] for (uint h = 0u; h < 2u; h++) {
-            const uint rr0 = (lane_row + h) * 32u + lane_col;
-            const uint rr1 = (16u + lane_row + h) * 32u + lane_col;
-            [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                hc_up_s[sg_base + rr0 + c] = uint16_t(qgg_bf16_bits(acc00[4u * h + c]));
-                hc_up_s[sg_base + rr0 + 16u + c] = uint16_t(qgg_bf16_bits(acc01[4u * h + c]));
-                hc_up_s[sg_base + rr1 + c] = uint16_t(qgg_bf16_bits(acc10[4u * h + c]));
-                hc_up_s[sg_base + rr1 + 16u + c] = uint16_t(qgg_bf16_bits(acc11[4u * h + c]));
-            }
+            const uint rr0 = (lane_row + h) * 32u + (lane_col >> 1u);
+            const uint rr1 = (16u + lane_row + h) * 32u + (lane_col >> 1u);
+            const uint h4 = 4u * h;
+#define HC_PACK_PAIR(a, b) (qgg_bf16_bits(a) | (qgg_bf16_bits(b) << 16u))
+            hc_up_s[sg_base + rr0 + 0u]  = HC_PACK_PAIR(acc00[h4], acc00[h4 + 1u]);
+            hc_up_s[sg_base + rr0 + 1u]  = HC_PACK_PAIR(acc00[h4 + 2u], acc00[h4 + 3u]);
+            hc_up_s[sg_base + rr0 + 8u]  = HC_PACK_PAIR(acc01[h4], acc01[h4 + 1u]);
+            hc_up_s[sg_base + rr0 + 9u]  = HC_PACK_PAIR(acc01[h4 + 2u], acc01[h4 + 3u]);
+            hc_up_s[sg_base + rr0 + 16u] = HC_PACK_PAIR(acc02[h4], acc02[h4 + 1u]);
+            hc_up_s[sg_base + rr0 + 17u] = HC_PACK_PAIR(acc02[h4 + 2u], acc02[h4 + 3u]);
+            hc_up_s[sg_base + rr0 + 24u] = HC_PACK_PAIR(acc03[h4], acc03[h4 + 1u]);
+            hc_up_s[sg_base + rr0 + 25u] = HC_PACK_PAIR(acc03[h4 + 2u], acc03[h4 + 3u]);
+            hc_up_s[sg_base + rr1 + 0u]  = HC_PACK_PAIR(acc10[h4], acc10[h4 + 1u]);
+            hc_up_s[sg_base + rr1 + 1u]  = HC_PACK_PAIR(acc10[h4 + 2u], acc10[h4 + 3u]);
+            hc_up_s[sg_base + rr1 + 8u]  = HC_PACK_PAIR(acc11[h4], acc11[h4 + 1u]);
+            hc_up_s[sg_base + rr1 + 9u]  = HC_PACK_PAIR(acc11[h4 + 2u], acc11[h4 + 3u]);
+            hc_up_s[sg_base + rr1 + 16u] = HC_PACK_PAIR(acc12[h4], acc12[h4 + 1u]);
+            hc_up_s[sg_base + rr1 + 17u] = HC_PACK_PAIR(acc12[h4 + 2u], acc12[h4 + 3u]);
+            hc_up_s[sg_base + rr1 + 24u] = HC_PACK_PAIR(acc13[h4], acc13[h4 + 1u]);
+            hc_up_s[sg_base + rr1 + 25u] = HC_PACK_PAIR(acc13[h4 + 2u], acc13[h4 + 3u]);
+#undef HC_PACK_PAIR
         }
     }
     barrier();
+    // 16 rows x 8 lanes/row, each lane handles 8 contiguous bf16 (16 bytes) ->
+    // 8 lanes = 128 bytes = 1 full cache line per row of hyper_n and mixed.
     const uint r_base = tid >> 3u;
-    const uint cb = (tid & 7u) * 4u;
+    const uint cw = (tid & 7u) * 4u; // 4 packed uints = 8 bf16 elements
+    const uint cb = cw * 2u;
     const float inv_g = 1.0 / float(G);
     [[unroll]] for (uint half_r = 0u; half_r < 2u; half_r++) {
         const uint r = r_base + 16u * half_r;
         if (m0 + r < M) {
-            vec4 sum = vec4(0.0);
+            vec4 sum0 = vec4(0.0), sum1 = vec4(0.0);
             const uint64_t hn_row = arg(2) + 2u * uint64_t(m0 + r) * uint64_t(G * H);
             for (uint g = 0u; g < G; g++) {
-                const uint bs = g * 1024u + r * 32u + cb;
-                const vec4 lg = vec4(
-                    uintBitsToFloat(uint(hc_up_s[bs]) << 16u),
-                    uintBitsToFloat(uint(hc_up_s[bs + 1u]) << 16u),
-                    uintBitsToFloat(uint(hc_up_s[bs + 2u]) << 16u),
-                    uintBitsToFloat(uint(hc_up_s[bs + 3u]) << 16u));
-                const vec4 gate = vec4(1.0) / (vec4(1.0) + exp(-lg));
-                const uvec2 hv = U32x2(hn_row + 2u * uint64_t(g * H + c0 + cb)).v[0];
-                const vec4 hn = uintBitsToFloat(uvec4(hv.x << 16u, hv.x & 0xffff0000u, hv.y << 16u, hv.y & 0xffff0000u));
-                sum = fma(gate, hn, sum);
+                const uint bs = g * 1024u + r * 32u + cw;
+                const uint w0 = hc_up_s[bs], w1 = hc_up_s[bs + 1u];
+                const uint w2 = hc_up_s[bs + 2u], w3 = hc_up_s[bs + 3u];
+                const vec4 lg0 = uintBitsToFloat(uvec4(w0 << 16u, w0 & 0xffff0000u, w1 << 16u, w1 & 0xffff0000u));
+                const vec4 lg1 = uintBitsToFloat(uvec4(w2 << 16u, w2 & 0xffff0000u, w3 << 16u, w3 & 0xffff0000u));
+                const vec4 gate0 = vec4(1.0) / (vec4(1.0) + exp(-lg0));
+                const vec4 gate1 = vec4(1.0) / (vec4(1.0) + exp(-lg1));
+                const uvec4 hv = U32x4(hn_row + 2u * uint64_t(g * H + c0 + cb)).v[0];
+                const vec4 hn0 = uintBitsToFloat(uvec4(hv.x << 16u, hv.x & 0xffff0000u, hv.y << 16u, hv.y & 0xffff0000u));
+                const vec4 hn1 = uintBitsToFloat(uvec4(hv.z << 16u, hv.z & 0xffff0000u, hv.w << 16u, hv.w & 0xffff0000u));
+                sum0 = fma(gate0, hn0, sum0);
+                sum1 = fma(gate1, hn1, sum1);
             }
-            const vec4 out4 = sum * inv_g;
-            U32x2(arg(3) + 2u * (uint64_t(m0 + r) * uint64_t(H) + uint64_t(c0 + cb))).v[0] = uvec2(
-                qgg_bf16_bits(out4.x) | (qgg_bf16_bits(out4.y) << 16u),
-                qgg_bf16_bits(out4.z) | (qgg_bf16_bits(out4.w) << 16u));
+            const vec4 out0 = sum0 * inv_g;
+            const vec4 out1 = sum1 * inv_g;
+            U32x4(arg(3) + 2u * (uint64_t(m0 + r) * uint64_t(H) + uint64_t(c0 + cb))).v[0] = uvec4(
+                qgg_bf16_bits(out0.x) | (qgg_bf16_bits(out0.y) << 16u),
+                qgg_bf16_bits(out0.z) | (qgg_bf16_bits(out0.w) << 16u),
+                qgg_bf16_bits(out1.x) | (qgg_bf16_bits(out1.y) << 16u),
+                qgg_bf16_bits(out1.z) | (qgg_bf16_bits(out1.w) << 16u));
         }
     }
 }

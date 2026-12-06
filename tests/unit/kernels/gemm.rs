@@ -182,6 +182,11 @@ fn gemm_bf16_nt_prefill_nax_variants_match_cpu() {
         (129, 192, 520, shb.then_some("gemm_bf16_nt_nax_shb4")),
         (256, 128, 1024, shb.then_some("gemm_bf16_nt_nax_shb")),
         (512, 128, 512, shb.then_some("gemm_bf16_nt_nax_shb4")),
+        // Small-M (`M <= 16`, speculative verify `m = 4..8`) 1-subgroup 16x32
+        // NAX kernel, including ragged N = 37 (clamped edge tile).
+        (5, 128, 37, None),
+        (6, 128, 1024, None),
+        (8, 256, 2048, None),
         // 9x9 grid (non-multiple-of-8 partial strip) and K-tail (144 % 64 != 0).
         (520, 128, 520, shb.then_some("gemm_bf16_nt_nax_shb4")),
         (576, 144, 576, None),

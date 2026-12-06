@@ -1713,3 +1713,255 @@ fn gdn_state_stream_timing() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gdn_verify_regscan_matches_unfused_bit_for_bit() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(4242);
+    let mut rand_vec = |n: usize, lo: f32, hi: f32| -> Vec<f32> {
+        (0..n).map(|_| rng.gen_range(lo..hi)).collect()
+    };
+    let (h, hk, dim) = (4usize, 2usize, GDN_HEAD_DIM);
+    let c = (2 * hk + h) * dim;
+    let scale = 1.0 / (dim as f32).sqrt();
+    let a_log = rand_vec(h, -2.0, 0.5);
+    let dt_bias = rand_vec(h, -1.0, 1.0);
+    let init_state = rand_vec(h * dim * dim, -0.2, 0.2);
+    let t_alog = Tensor::from_f32(&ctx, &a_log, &[h]).unwrap();
+    let t_dt = Tensor::from_f32_as_bf16(&ctx, &dt_bias, &[h]).unwrap();
+
+    for m in [1usize, 4, 8, 16] {
+        let qkv = rand_vec(m * c, -0.5, 0.5);
+        let a = rand_vec(m * h, -1.0, 1.0);
+        let b = rand_vec(m * h, -1.0, 1.0);
+        let t_qkv = Tensor::from_f32_as_bf16(&ctx, &qkv, &[m, c]).unwrap();
+        let t_a = Tensor::from_f32_as_bf16(&ctx, &a, &[m, h]).unwrap();
+        let t_b = Tensor::from_f32_as_bf16(&ctx, &b, &[m, h]).unwrap();
+        let staging = staging_tensors(&ctx, m, hk, h);
+
+        let st_ref = Tensor::from_f32(&ctx, &init_state, &[h, dim, dim]).unwrap();
+        let out_ref = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).unwrap();
+        let mid_ref = (m > 1)
+            .then(|| Tensor::zeros(&ctx, &[m - 1, h, dim, dim], DType::F32).unwrap());
+
+        let st_fused = Tensor::from_f32(&ctx, &init_state, &[h, dim, dim]).unwrap();
+        let out_fused = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).unwrap();
+        let mid_fused = (m > 1)
+            .then(|| Tensor::zeros(&ctx, &[m - 1, h, dim, dim], DType::F32).unwrap());
+
+        // Run unfused (`gdn_qk_l2norm` + `gdn_gates` + `gdn_prefill_regscan`).
+        let pass = ctx.begin().unwrap();
+        gdn_qk_l2norm(&ctx, &pass, &t_qkv, &staging.qk_norm, scale, hk, h).unwrap();
+        gdn_gates(
+            &ctx,
+            &pass,
+            &t_a,
+            &t_b,
+            &t_alog,
+            &t_dt,
+            &staging.decay,
+            &staging.beta,
+        )
+        .unwrap();
+        pass.level_barrier(&[&staging.qk_norm, &staging.decay, &staging.beta]).unwrap();
+        let regscan =
+            ctx.pipeline("gdn_prefill_regscan", SOURCE, MslVersion::V3_1).unwrap();
+        pass.dispatch_at(
+            &regscan,
+            &[
+                t_qkv.binding(),
+                staging.qk_norm.binding(),
+                staging.decay.binding(),
+                staging.beta.binding(),
+                st_ref.binding(),
+                out_ref.binding(),
+                mid_ref.as_ref().unwrap_or(&st_ref).binding(),
+            ],
+            &[
+                &u32_bytes(m),
+                &u32_bytes(h),
+                &u32_bytes(h / hk),
+                &u32_bytes(if m > 1 { m - 1 } else { 0 }),
+            ],
+            Grid::Threadgroups { groups: (h, dim / 16, 1), threadgroup: (32, 4, 1) },
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+
+        // Run fused (`gdn_verify_regscan`) via `gdn_prefill_scan_named`.
+        let pass = ctx.begin().unwrap();
+        gdn_prefill_scan_named(
+            &ctx,
+            &pass,
+            &t_qkv,
+            &t_a,
+            &t_b,
+            &t_alog,
+            &t_dt,
+            &staging.staging(),
+            &st_fused,
+            &out_fused,
+            scale,
+            hk,
+            mid_fused.as_ref(),
+            GDN_SCAN_KERNEL,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+
+        assert_eq!(out_fused.raw_bytes(), out_ref.raw_bytes(), "m={m} out mismatch");
+        cpu_ref::assert_close(
+            &st_fused.to_f32().unwrap(),
+            &st_ref.to_f32().unwrap(),
+            1e-6,
+            1e-6,
+        );
+        if let (Some(mf), Some(mr)) = (&mid_fused, &mid_ref) {
+            cpu_ref::assert_close(
+                &mf.to_f32().unwrap(),
+                &mr.to_f32().unwrap(),
+                1e-6,
+                1e-6,
+            );
+        }
+    }
+
+    // Input validations must reject short `dt_bias` and wrong dtypes before
+    // routing into the fused `gdn_verify_regscan` shader.
+    let m = 4usize;
+    let t_qkv = Tensor::zeros(&ctx, &[m, c], DType::BF16).unwrap();
+    let t_a = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+    let t_b = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+    let st = Tensor::zeros(&ctx, &[h, dim, dim], DType::F32).unwrap();
+    let out = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).unwrap();
+    let staging = staging_tensors(&ctx, m, hk, h);
+    let short_dt = Tensor::zeros(&ctx, &[1], DType::BF16).unwrap();
+    let f32_qkv = Tensor::zeros(&ctx, &[m, c], DType::F32).unwrap();
+    let f32_a = Tensor::zeros(&ctx, &[m, h], DType::F32).unwrap();
+    let f32_b = Tensor::zeros(&ctx, &[m, h], DType::F32).unwrap();
+    let f32_dt = Tensor::zeros(&ctx, &[h], DType::F32).unwrap();
+    let f32_out = Tensor::zeros(&ctx, &[m, h, dim], DType::F32).unwrap();
+    let pass = ctx.begin().unwrap();
+    assert!(
+        gdn_prefill_scan_named(
+            &ctx,
+            &pass,
+            &f32_qkv,
+            &t_a,
+            &t_b,
+            &t_alog,
+            &t_dt,
+            &staging.staging(),
+            &st,
+            &out,
+            scale,
+            hk,
+            None,
+            GDN_SCAN_KERNEL,
+        )
+        .is_err(),
+        "F32 qkv must be rejected before fused dispatch"
+    );
+    assert!(
+        gdn_prefill_scan_named(
+            &ctx,
+            &pass,
+            &t_qkv,
+            &t_a,
+            &f32_b,
+            &t_alog,
+            &t_dt,
+            &staging.staging(),
+            &st,
+            &out,
+            scale,
+            hk,
+            None,
+            GDN_SCAN_KERNEL,
+        )
+        .is_err(),
+        "F32 b must be rejected before fused dispatch"
+    );
+    assert!(
+        gdn_prefill_scan_named(
+            &ctx,
+            &pass,
+            &t_qkv,
+            &t_a,
+            &t_b,
+            &t_alog,
+            &t_dt,
+            &staging.staging(),
+            &st,
+            &f32_out,
+            scale,
+            hk,
+            None,
+            GDN_SCAN_KERNEL,
+        )
+        .is_err(),
+        "F32 out must be rejected before fused dispatch"
+    );
+    assert!(
+        gdn_prefill_scan_named(
+            &ctx,
+            &pass,
+            &t_qkv,
+            &t_a,
+            &t_b,
+            &t_alog,
+            &short_dt,
+            &staging.staging(),
+            &st,
+            &out,
+            scale,
+            hk,
+            None,
+            GDN_SCAN_KERNEL,
+        )
+        .is_err(),
+        "short dt_bias must be rejected before fused dispatch"
+    );
+    assert!(
+        gdn_prefill_scan_named(
+            &ctx,
+            &pass,
+            &t_qkv,
+            &f32_a,
+            &t_b,
+            &t_alog,
+            &t_dt,
+            &staging.staging(),
+            &st,
+            &out,
+            scale,
+            hk,
+            None,
+            GDN_SCAN_KERNEL,
+        )
+        .is_err(),
+        "F32 a must be rejected before fused dispatch"
+    );
+    assert!(
+        gdn_prefill_scan_named(
+            &ctx,
+            &pass,
+            &t_qkv,
+            &t_a,
+            &t_b,
+            &t_alog,
+            &f32_dt,
+            &staging.staging(),
+            &st,
+            &out,
+            scale,
+            hk,
+            None,
+            GDN_SCAN_KERNEL,
+        )
+        .is_err(),
+        "F32 dt_bias must be rejected before fused dispatch"
+    );
+    pass.commit_wait().unwrap();
+}

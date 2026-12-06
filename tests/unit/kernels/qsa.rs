@@ -1378,3 +1378,330 @@ fn q8_sparse_attention_matches_bf16_over_the_dequantized_cache() {
         assert!(rel < 0.04, "{at}: relative RMS error {rel}");
     }
 }
+
+#[test]
+fn qsa_and_sdpa_bf16_gated_combine_are_bit_identical() {
+    use crate::kernels::attention::tests::q8_cache_of;
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(9001);
+    let (kvh, group, d, ratio, k_max) = (2usize, 8usize, 256usize, 4usize, 16usize);
+    let nq = kvh * group;
+    let max_seq = 200usize;
+    let len = 140usize;
+    let scale = 1.0 / (d as f32).sqrt();
+
+    let k_f = cpu_ref::round_bf16(&random(&mut rng, kvh * max_seq * d, -1.0, 1.0));
+    let v_f = cpu_ref::round_bf16(&random(&mut rng, kvh * max_seq * d, -1.0, 1.0));
+    let k_bf = Tensor::from_f32_as_bf16(&ctx, &k_f, &[kvh, max_seq, d]).unwrap();
+    let v_bf = Tensor::from_f32_as_bf16(&ctx, &v_f, &[kvh, max_seq, d]).unwrap();
+
+    // Also build Q8 KV caches so both formats are verified.
+    let (k_q8_cache, _) = q8_cache_of(&ctx, &k_f, (kvh, max_seq, d), len);
+    let (v_q8_cache, _) = q8_cache_of(&ctx, &v_f, (kvh, max_seq, d), len);
+    let k_q8 = &k_q8_cache;
+    let v_q8 = &v_q8_cache;
+
+    // 1. Dense SDPA split64 BF16-gated vs unfused (BF16 and Q8 KV caches).
+    let q1 =
+        Tensor::from_f32_as_bf16(&ctx, &random(&mut rng, nq * d, -1.0, 1.0), &[nq, d])
+            .unwrap();
+    let g1 =
+        Tensor::from_f32_as_bf16(&ctx, &random(&mut rng, nq * d, -2.0, 2.0), &[nq, d])
+            .unwrap();
+    let splits = len.div_ceil(crate::kernels::attention::SDPA_SPLIT64);
+    let partials = Tensor::zeros(&ctx, &[nq * splits, d], DType::F32).unwrap();
+    let stats = Tensor::zeros(&ctx, &[nq * splits, 2], DType::F32).unwrap();
+    for use_q8 in [false, true] {
+        let out_ref_o = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let out_ref = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let out_fused = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let out_scratch = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+        let pass = ctx.begin().unwrap();
+        if use_q8 {
+            crate::kernels::attention::sdpa_decode_split64(
+                &ctx,
+                &pass,
+                &q1,
+                k_q8,
+                v_q8,
+                &out_ref_o,
+                len,
+                scale,
+                (&partials, &stats),
+            )
+            .unwrap();
+        } else {
+            crate::kernels::attention::sdpa_decode_split64(
+                &ctx,
+                &pass,
+                &q1,
+                &k_bf,
+                &v_bf,
+                &out_ref_o,
+                len,
+                scale,
+                (&partials, &stats),
+            )
+            .unwrap();
+        }
+        pass.level_barrier(&[&out_ref_o]).unwrap();
+        crate::kernels::elementwise::sigmoid_mul_bf16(
+            &ctx, &pass, &g1, &out_ref_o, &out_ref,
+        )
+        .unwrap();
+        pass.level_barrier(&[&out_ref]).unwrap();
+        if use_q8 {
+            crate::kernels::attention::sdpa_decode_split64_bf16_gated(
+                &ctx,
+                &pass,
+                &q1,
+                k_q8,
+                v_q8,
+                &g1,
+                &out_fused,
+                &out_scratch,
+                len,
+                scale,
+                (&partials, &stats),
+            )
+            .unwrap();
+        } else {
+            crate::kernels::attention::sdpa_decode_split64_bf16_gated(
+                &ctx,
+                &pass,
+                &q1,
+                &k_bf,
+                &v_bf,
+                &g1,
+                &out_fused,
+                &out_scratch,
+                len,
+                scale,
+                (&partials, &stats),
+            )
+            .unwrap();
+        }
+        pass.commit_wait().unwrap();
+        assert_eq!(
+            out_fused.raw_bytes(),
+            out_ref.raw_bytes(),
+            "sdpa_decode_split64_bf16_gated (use_q8={use_q8}) differs from unfused"
+        );
+    }
+
+    // 2. Sparse QSA split BF16-gated vs unfused for qb = 1 and qb = 4 (BF16 and Q8).
+    for qb in [1usize, 4usize] {
+        let base_pos = len - qb;
+        let q = Tensor::from_f32_as_bf16(
+            &ctx,
+            &random(&mut rng, qb * nq * d, -1.0, 1.0),
+            &[qb, nq, d],
+        )
+        .unwrap();
+        let g = Tensor::from_f32_as_bf16(
+            &ctx,
+            &random(&mut rng, qb * nq * d, -2.0, 2.0),
+            &[qb, nq, d],
+        )
+        .unwrap();
+        let mut sel_v = Vec::with_capacity(qb * k_max);
+        let mut nsel_v = Vec::with_capacity(qb);
+        for qi in 0..qb {
+            let nb = visible_blocks(base_pos + qi, ratio);
+            let n = k_max.min(nb);
+            nsel_v.push(n as u32);
+            for j in 0..k_max {
+                sel_v.push(if j < n { (j * 2).min(nb - 1) as u32 } else { 0 });
+            }
+        }
+        let sel = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&sel_v),
+            &[qb, k_max],
+            DType::U32,
+        )
+        .unwrap();
+        let n_sel =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&nsel_v), &[qb], DType::U32)
+                .unwrap();
+        let slots = split_scratch_slots(qb, k_max, ratio);
+        let q_partials = Tensor::zeros(&ctx, &[slots * nq, d], DType::F32).unwrap();
+        let q_stats = Tensor::zeros(&ctx, &[slots * nq, 2], DType::F32).unwrap();
+        let scratch = SparseSplitScratch { partials: &q_partials, stats: &q_stats };
+
+        for use_q8 in [false, true] {
+            let out_ref_o = Tensor::zeros(&ctx, &[qb, nq, d], DType::BF16).unwrap();
+            let out_ref = Tensor::zeros(&ctx, &[qb, nq, d], DType::BF16).unwrap();
+            let out_fused = Tensor::zeros(&ctx, &[qb, nq, d], DType::BF16).unwrap();
+            let out_scratch = Tensor::zeros(&ctx, &[qb, nq, d], DType::BF16).unwrap();
+            let pass = ctx.begin().unwrap();
+            if use_q8 {
+                qsa_attention(
+                    &ctx, &pass, &q, k_q8, v_q8, &sel, &n_sel, &out_ref_o, &scratch,
+                    qb, k_max, ratio, base_pos, scale,
+                )
+                .unwrap();
+            } else {
+                qsa_attention(
+                    &ctx, &pass, &q, &k_bf, &v_bf, &sel, &n_sel, &out_ref_o, &scratch,
+                    qb, k_max, ratio, base_pos, scale,
+                )
+                .unwrap();
+            }
+            pass.level_barrier(&[&out_ref_o]).unwrap();
+            crate::kernels::elementwise::sigmoid_mul_bf16(
+                &ctx, &pass, &g, &out_ref_o, &out_ref,
+            )
+            .unwrap();
+            pass.level_barrier(&[&out_ref]).unwrap();
+            if use_q8 {
+                qsa_attention_bf16_gated(
+                    &ctx,
+                    &pass,
+                    &q,
+                    k_q8,
+                    v_q8,
+                    &sel,
+                    &n_sel,
+                    &g,
+                    &out_fused,
+                    &out_scratch,
+                    &scratch,
+                    qb,
+                    k_max,
+                    ratio,
+                    base_pos,
+                    scale,
+                )
+                .unwrap();
+            } else {
+                qsa_attention_bf16_gated(
+                    &ctx,
+                    &pass,
+                    &q,
+                    &k_bf,
+                    &v_bf,
+                    &sel,
+                    &n_sel,
+                    &g,
+                    &out_fused,
+                    &out_scratch,
+                    &scratch,
+                    qb,
+                    k_max,
+                    ratio,
+                    base_pos,
+                    scale,
+                )
+                .unwrap();
+            }
+            pass.commit_wait().unwrap();
+            assert_eq!(
+                out_fused.raw_bytes(),
+                out_ref.raw_bytes(),
+                "qsa_attention_bf16_gated (qb={qb}, use_q8={use_q8}) differs from unfused"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fused_qk_rows_matches_unfused_bit_for_bit() {
+    use crate::kernels::attention::{
+        KvCache, KvFormat, k_norm_rope_scatter_rows, q_norm_rope_split_rows, rope_neox,
+        scatter_kv, split_q_gate,
+    };
+    use crate::kernels::norm::rmsnorm_bf16;
+    use crate::kernels::{Pos, Rope};
+
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(9002);
+    let (nq, kvh, d, rot, max_seq) = (8usize, 2usize, 256usize, 64usize, 64usize);
+    let (theta, eps, delta) = (10000.0f32, 1e-6f32, 3i64);
+    let q_norm_w =
+        Tensor::from_f32_as_bf16(&ctx, &random(&mut rng, d, -0.5, 0.5), &[d]).unwrap();
+    let k_norm_w =
+        Tensor::from_f32_as_bf16(&ctx, &random(&mut rng, d, -0.5, 0.5), &[d]).unwrap();
+
+    for m in [1usize, 4, 8] {
+        let pos0 = 11usize;
+        let qg = Tensor::from_f32_as_bf16(
+            &ctx,
+            &random(&mut rng, m * nq * 2 * d, -1.0, 1.0),
+            &[m, nq, 2 * d],
+        )
+        .unwrap();
+        let k_in = Tensor::from_f32_as_bf16(
+            &ctx,
+            &random(&mut rng, m * kvh * d, -1.0, 1.0),
+            &[m, kvh, d],
+        )
+        .unwrap();
+        let q_ref = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let g_ref = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let q_fused = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let g_fused = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+
+        for fmt in [KvFormat::Bf16, KvFormat::Q8] {
+            let k_tmp = Tensor::zeros(&ctx, &[m, kvh, d], DType::BF16).unwrap();
+            let kc_ref = KvCache::zeros(&ctx, fmt, kvh, max_seq, d).unwrap();
+            let kc_fused = KvCache::zeros(&ctx, fmt, kvh, max_seq, d).unwrap();
+            let pass = ctx.begin().unwrap();
+            split_q_gate(&ctx, &pass, &qg, &q_ref, &g_ref).unwrap();
+            rmsnorm_bf16(&ctx, &pass, &k_in, &k_norm_w, &k_tmp, eps, 1.0).unwrap();
+            pass.level_barrier(&[&q_ref, &k_tmp]).unwrap();
+            rmsnorm_bf16(&ctx, &pass, &q_ref, &q_norm_w, &q_ref, eps, 1.0).unwrap();
+            rope_neox(&ctx, &pass, &k_tmp, kvh, rot, pos0, theta, Rope::Delta(delta))
+                .unwrap();
+            pass.level_barrier(&[&q_ref, &k_tmp]).unwrap();
+            rope_neox(&ctx, &pass, &q_ref, nq, rot, pos0, theta, Rope::Delta(delta))
+                .unwrap();
+            scatter_kv(&ctx, &pass, &kc_ref, &k_tmp, pos0).unwrap();
+            pass.commit_wait().unwrap();
+
+            let pos_gpu_buf = Tensor::from_bytes(
+                &ctx,
+                &(pos0 as u32).to_ne_bytes(),
+                &[1],
+                DType::U32,
+            )
+            .unwrap();
+            let pos = if m == 1 {
+                Pos::gpu(&pos_gpu_buf, pos0, pos0)
+            } else {
+                Pos::host(pos0)
+            };
+            let pass = ctx.begin().unwrap();
+            q_norm_rope_split_rows(
+                &ctx, &pass, &qg, &q_norm_w, &q_fused, &g_fused, rot, pos, theta, eps,
+                delta,
+            )
+            .unwrap();
+            k_norm_rope_scatter_rows(
+                &ctx, &pass, &k_in, &k_norm_w, &kc_fused, rot, pos, theta, eps, delta,
+            )
+            .unwrap();
+            pass.commit_wait().unwrap();
+
+            assert_eq!(
+                q_fused.raw_bytes(),
+                q_ref.raw_bytes(),
+                "q mismatch m={m} fmt={fmt:?}"
+            );
+            assert_eq!(
+                g_fused.raw_bytes(),
+                g_ref.raw_bytes(),
+                "gate mismatch m={m} fmt={fmt:?}"
+            );
+            assert_eq!(
+                kc_fused.values.raw_bytes(),
+                kc_ref.values.raw_bytes(),
+                "k cache mismatch m={m} fmt={fmt:?}"
+            );
+            if let (Some(sf), Some(sr)) = (&kc_fused.scales, &kc_ref.scales) {
+                assert_eq!(sf.raw_bytes(), sr.raw_bytes(), "k scales mismatch m={m}");
+            }
+        }
+    }
+}

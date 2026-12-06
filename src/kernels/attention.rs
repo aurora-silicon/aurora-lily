@@ -510,6 +510,135 @@ pub fn k_norm_rope_scatter_decode<'c>(
     }
 }
 
+/// Multi-row Q prep on Vulkan: splits `qg` (`[M, NQ, 2*D]`) into `q` and
+/// `gate` (`[M, NQ, D]`), RMSNorms `q`, and applies NeoX RoPE at
+/// `pos + row + rope_delta` in a single dispatch (`groups = (NQ, M, 1)`).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn q_norm_rope_split_rows<'t>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    qg: &Tensor,
+    w: &Tensor,
+    q: &Tensor,
+    gate: &Tensor,
+    rot: usize,
+    pos: impl Into<Pos<'t>>,
+    theta: f32,
+    eps: f32,
+    rope_delta: i64,
+) -> Result<()> {
+    let pos = pos.into();
+    let delta = Rope::delta_i32(rope_delta)?;
+    ensure!(q.shape().len() == 3, "q must be [M, NQ, D]");
+    let (m, heads, d) = (q.shape()[0], q.shape()[1], q.shape()[2]);
+    ensure!(d == 256, "fused Q prep requires D=256");
+    ensure!(m > 0 && m <= 65535, "row count {m} exceeds grid.y limit");
+    ensure!(rot <= d && rot.is_multiple_of(2), "bad rotary dim {rot}");
+    ensure!(qg.numel() == 2 * q.numel(), "qg size mismatch");
+    ensure!(gate.numel() == q.numel(), "gate size mismatch");
+    ensure!(w.numel() == d, "Q norm weight size mismatch");
+    for tensor in [qg, w, q, gate] {
+        ensure!(tensor.dtype() == DType::BF16, "fused Q prep requires BF16");
+    }
+    let pipeline =
+        ctx.pipeline("q_norm_rope_split_decode_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &pipeline,
+        &[qg.binding(), w.binding(), q.binding(), gate.binding()],
+        &[
+            Param::U32(d as u32),
+            Param::U32(rot as u32),
+            pos.param(),
+            Param::F32(theta),
+            Param::F32(eps),
+            Param::U32(delta as u32),
+        ],
+        Grid::Threadgroups { groups: (heads, m, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// Multi-row K prep on Vulkan: RMSNorms `k` (`[M, KVH, D]`), applies NeoX RoPE
+/// at `pos + row + rope_delta`, and scatters directly into cache slots
+/// `pos..pos + M` in a single dispatch (`groups = (KVH, M, 1)`).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn k_norm_rope_scatter_rows<'t, 'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    k: &Tensor,
+    w: &Tensor,
+    cache: impl Into<Kv<'c>>,
+    rot: usize,
+    pos: impl Into<Pos<'t>>,
+    theta: f32,
+    eps: f32,
+    rope_delta: i64,
+) -> Result<()> {
+    let pos = pos.into();
+    let delta = Rope::delta_i32(rope_delta)?;
+    let cache = cache.into();
+    let format = cache.format()?;
+    let (heads, max_seq, d) = cache.shape();
+    ensure!(d == 256, "fused K prep requires D=256");
+    ensure!(k.numel().is_multiple_of(heads * d), "K shape mismatch");
+    let m = k.numel() / (heads * d);
+    ensure!(m > 0 && m <= 65535, "row count {m} exceeds grid.y limit");
+    ensure!(rot <= d && rot.is_multiple_of(2), "bad rotary dim {rot}");
+    ensure!(w.numel() == d, "K norm weight size mismatch");
+    ensure!(
+        pos.max + m <= max_seq,
+        "position {} + {m} exceeds cache {max_seq}",
+        pos.max
+    );
+    for tensor in [k, w] {
+        ensure!(tensor.dtype() == DType::BF16, "fused K prep requires BF16");
+    }
+    let params = [
+        Param::U32(d as u32),
+        Param::U32(rot as u32),
+        pos.param(),
+        Param::F32(theta),
+        Param::F32(eps),
+        Param::U32(max_seq as u32),
+        Param::U32(delta as u32),
+    ];
+    let grid = Grid::Threadgroups { groups: (heads, m, 1), threadgroup: (256, 1, 1) };
+    match format {
+        KvFormat::Bf16 => {
+            let pipeline = ctx.pipeline(
+                "k_norm_rope_scatter_decode_bf16",
+                SOURCE,
+                MslVersion::V3_1,
+            )?;
+            pass.dispatch_with(
+                &pipeline,
+                &[k.binding(), w.binding(), cache.values.binding()],
+                &params,
+                grid,
+            )
+        }
+        KvFormat::Q8 => {
+            let pipeline = ctx.pipeline(
+                "k_norm_rope_scatter_decode_q8",
+                SOURCE,
+                MslVersion::V3_1,
+            )?;
+            pass.dispatch_with(
+                &pipeline,
+                &[
+                    k.binding(),
+                    w.binding(),
+                    cache.values.binding(),
+                    cache.scales()?.binding(),
+                ],
+                &params,
+                grid,
+            )
+        }
+    }
+}
+
 /// Dequantizes rows `0..len` of a q8 cache into the bf16 `out`
 /// (`[KVH, out_cap, D]`, `out_cap >= len`): the staging the dense tensor-op
 /// prefill reads in q8 mode (its window never passes the indexer's dense
@@ -1310,6 +1439,153 @@ pub fn sdpa_decode_split64<'c>(
     )
 }
 
+/// [`sdpa_decode_split64`] with Qwen4's BF16 output gate
+/// `bf16(bf16(attn) / (1 + exp(-bf16(gate))))` folded into the split-combine
+/// dispatch (`sdpa_decode_combine_bf16_gate[_bits]`), writing directly to
+/// `gated_out` and eliminating the separate `sigmoid_mul_bf16` dispatch and
+/// barrier (bit-identical to unfused). Falls back to [`sdpa_decode_split64`] +
+/// `sigmoid_mul_bf16` through `out_scratch` when the split path does not apply.
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_decode_split64_bf16_gated<'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_cache: impl Into<Kv<'c>>,
+    gate: &Tensor,
+    gated_out: &Tensor,
+    out_scratch: &Tensor,
+    len: usize,
+    scale: f32,
+    split_scratch: (&Tensor, &Tensor),
+) -> Result<()> {
+    let (k_kv, v_kv) = (k_cache.into(), v_cache.into());
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    let format = Kv::pair_format(&k_kv, &v_kv)?;
+    let (kvh, max_seq, d) = k_kv.shape();
+    let nq = q.numel() / d;
+    ensure!(
+        q.numel() == nq * d
+            && gate.numel() == nq * d
+            && gated_out.numel() == nq * d
+            && out_scratch.numel() == nq * d,
+        "q/gate/out shape mismatch"
+    );
+    ensure!(
+        gate.dtype() == DType::BF16
+            && gated_out.dtype() == DType::BF16
+            && out_scratch.dtype() == DType::BF16,
+        "gate/out must be BF16"
+    );
+    ensure!(kvh > 0 && nq.is_multiple_of(kvh), "NQ {nq} not a multiple of KVH {kvh}");
+    ensure!(len > 0, "decode over an empty cache");
+    ensure!(len <= max_seq && max_seq <= MAX_SEQ, "len {len} exceeds kernel MAX_SEQ");
+    #[cfg(target_os = "linux")]
+    if ctx.max_workgroup_invocations() >= 256 {
+        let (partials, stats) = split_scratch;
+        let splits = len.div_ceil(SDPA_SPLIT64);
+        let fits =
+            partials.numel() >= nq * splits * d && stats.numel() >= nq * splits * 2;
+        if format == KvFormat::Q8
+            && len > SDPA_SPLIT64
+            && fits
+            && d == 256
+            && len < GQA_FOLD_MIN_CONTEXT
+        {
+            return sdpa_decode_q8_split_inner(
+                ctx,
+                pass,
+                q,
+                k_kv,
+                v_kv,
+                gated_out,
+                Some(gate),
+                len,
+                scale,
+                split_scratch,
+                SDPA_SPLIT64,
+                "sdpa_decode_split64_q8",
+            );
+        }
+        let short = len <= SDPA_SPLIT64 && bfloat_kernels(ctx);
+        if format == KvFormat::Bf16 && !short && fits && d <= 256 {
+            ensure!(
+                partials.dtype() == DType::F32 && stats.dtype() == DType::F32,
+                "split scratch of {:?}",
+                partials.dtype()
+            );
+            let group = nq / kvh;
+            let stage1 = ctx.pipeline(
+                bits(ctx, "sdpa_decode_split64_bf16", "sdpa_decode_split64_bf16_bits"),
+                SOURCE,
+                MslVersion::V3_1,
+            )?;
+            pass.dispatch_at(
+                &stage1,
+                &[
+                    q.binding(),
+                    k_kv.values.binding(),
+                    v_kv.values.binding(),
+                    partials.binding(),
+                    stats.binding(),
+                ],
+                &[
+                    &u32_bytes(d),
+                    &u32_bytes(max_seq),
+                    &u32_bytes(len),
+                    &u32_bytes(splits),
+                    &u32_bytes(group),
+                    &scale.to_ne_bytes(),
+                ],
+                Grid::Threadgroups {
+                    groups: (nq, splits, 1),
+                    threadgroup: (256, 1, 1),
+                },
+            )?;
+            pass.level_barrier(&[partials, stats])?;
+            let stage2 = ctx.pipeline(
+                bits(
+                    ctx,
+                    "sdpa_decode_combine_bf16_gate",
+                    "sdpa_decode_combine_bf16_gate_bits",
+                ),
+                SOURCE,
+                MslVersion::V3_1,
+            )?;
+            return pass.dispatch_at(
+                &stage2,
+                &[
+                    partials.binding(),
+                    stats.binding(),
+                    gate.binding(),
+                    gated_out.binding(),
+                ],
+                &[&u32_bytes(d), &u32_bytes(splits)],
+                Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+            );
+        }
+    }
+    sdpa_decode_split64(
+        ctx,
+        pass,
+        q,
+        k_kv,
+        v_kv,
+        out_scratch,
+        len,
+        scale,
+        split_scratch,
+    )?;
+    pass.level_barrier(&[out_scratch])?;
+    crate::kernels::elementwise::sigmoid_mul_bf16(
+        ctx,
+        pass,
+        gate,
+        out_scratch,
+        gated_out,
+    )
+}
+
 /// [`sdpa_decode_split64`] with Qwen3.6's output gate `bf16(attn) * sigmoid(gate)`
 /// folded into the split-combine dispatch (`sdpa_decode_combine_gate[_bits]`),
 /// writing F32 directly to `y` and eliminating the separate `qwen36_attn_gate`
@@ -1468,6 +1744,37 @@ fn sdpa_decode_q8_split(
     out: &Tensor,
     len: usize,
     scale: f32,
+    split_scratch: (&Tensor, &Tensor),
+    split: usize,
+    kernel: &'static str,
+) -> Result<()> {
+    sdpa_decode_q8_split_inner(
+        ctx,
+        pass,
+        q,
+        k,
+        v,
+        out,
+        None,
+        len,
+        scale,
+        split_scratch,
+        split,
+        kernel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sdpa_decode_q8_split_inner(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k: Kv<'_>,
+    v: Kv<'_>,
+    out: &Tensor,
+    bf16_gate: Option<&Tensor>,
+    len: usize,
+    scale: f32,
     (partials, stats): (&Tensor, &Tensor),
     split: usize,
     kernel: &'static str,
@@ -1512,6 +1819,23 @@ fn sdpa_decode_q8_split(
         Grid::Threadgroups { groups: (nq, splits, 1), threadgroup: (256, 1, 1) },
     )?;
     pass.level_barrier(&[partials, stats])?;
+    if let Some(gate) = bf16_gate {
+        let stage2 = ctx.pipeline(
+            bits(
+                ctx,
+                "sdpa_decode_combine_bf16_gate",
+                "sdpa_decode_combine_bf16_gate_bits",
+            ),
+            SOURCE,
+            MslVersion::V3_1,
+        )?;
+        return pass.dispatch_at(
+            &stage2,
+            &[partials.binding(), stats.binding(), gate.binding(), out.binding()],
+            &[&u32_bytes(d), &u32_bytes(splits)],
+            Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+        );
+    }
     let stage2 = ctx.pipeline(
         bits(ctx, "sdpa_decode_combine", "sdpa_decode_combine_bits"),
         SOURCE,

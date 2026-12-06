@@ -394,6 +394,220 @@ void main() {
 }
 #endif
 
+// Fused verify-batch GDN scan (`M <= 16`): folds `gdn_qk_l2norm` and
+// `gdn_gates` into the single-block staging preamble of `gdn_prefill_regscan`,
+// eliminating 2 dispatches, 1 barrier, and DRAM round-trips of `qk_norm`,
+// `decay`, and `beta` per GDN layer while matching unfused arithmetic bit-for-bit.
+// Buffers: 0 qkv, 1 a, 2 b, 3 a_log, 4 dt_bias, 5 state, 6 out, 7 mid.
+// Params:  8 scale (f32), 9 M (<= 16), 10 H, 11 vpk, 12 mid_count.
+#if defined(KERNEL_gdn_verify_regscan)
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define GDN_VERIFY_TBLK 16u
+
+shared uint16_t verify_q16[GDN_VERIFY_TBLK * DIM];
+shared uint16_t verify_k16[GDN_VERIFY_TBLK * DIM];
+shared float verify_v[GDN_VERIFY_TBLK * 16u];
+shared float verify_o[GDN_VERIFY_TBLK * 16u];
+shared float verify_g[GDN_VERIFY_TBLK];
+shared float verify_b[GDN_VERIFY_TBLK];
+
+vec4 gdn_v_unpack_bf4(uvec2 u) {
+    return uintBitsToFloat(uvec4(u.x << 16u, u.x & 0xffff0000u, u.y << 16u, u.y & 0xffff0000u));
+}
+
+void main() {
+    const float scale = arg_f32(8);
+    const uint M = arg_u32(9), H = arg_u32(10), vpk = arg_u32(11), mid_count = arg_u32(12);
+    const uint h = threadgroup_position_in_grid.x;
+    const uint dv_wg = threadgroup_position_in_grid.y * 16u;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tid = sg * 32u + lane;
+
+    const uint col_local = sg * 4u + (lane & 1u) * 2u;
+    const uint dv = dv_wg + col_local;
+    const uint k_lane = lane >> 1u;  // 0..15 along K
+    const uint k_base = k_lane * 8u;
+
+    const uint HK = H / vpk, hk = h / vpk;
+    const uint C = (2u * HK + H) * DIM;
+    const uint o_stride = H * DIM;
+
+    // 1. Fuse `gdn_qk_l2norm`: each subgroup normalizes tokens `sg, sg+4, ...`
+    //    with the exact same 32-lane `subgroupAdd` reduction and BF16 rounding
+    //    as `gdn_qk_l2norm`.
+    for (uint tr = sg; tr < M; tr += 4u) {
+        U16 row = U16(arg(0) + 2u * (uint64_t(tr) * C));
+        float qv[4], kv[4];
+        float sq = 0.0, sk = 0.0;
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint d = lane + 32u * i;
+            qv[i] = bf16_value(row.v[hk * DIM + d]);
+            kv[i] = bf16_value(row.v[(HK + hk) * DIM + d]);
+            sq += qv[i] * qv[i];
+            sk += kv[i] * kv[i];
+        }
+        const float inv_q = 1.0 / max(sqrt(subgroupAdd(sq)), 1e-12);
+        const float inv_k = 1.0 / max(sqrt(subgroupAdd(sk)), 1e-12);
+        const uint base_dst = tr * DIM;
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint d = lane + 32u * i;
+            verify_q16[base_dst + d] = bf16_bits(qv[i] * inv_q * scale);
+            verify_k16[base_dst + d] = bf16_bits(kv[i] * inv_k);
+        }
+    }
+
+    // 2. Stage V into shared memory.
+    const uint64_t v_base0 = arg(0) + 2u * ((2u * HK + h) * DIM + dv_wg);
+    if (tid < 64u) {
+        const uint tr = tid >> 2u;
+        const uint tc = (tid & 3u) * 4u;
+        if (tr < M) {
+            const vec4 vf = gdn_v_unpack_bf4(U32x2(v_base0 + 2u * (uint64_t(tr) * C + tc)).v[0]);
+            const uint dst = tr * 16u + tc;
+            verify_v[dst + 0u] = vf.x;
+            verify_v[dst + 1u] = vf.y;
+            verify_v[dst + 2u] = vf.z;
+            verify_v[dst + 3u] = vf.w;
+        }
+    }
+
+    // 3. Fuse `gdn_gates` into shared decay/beta.
+    if (tid < M) {
+        const uint gid = tid * H + h;
+        const float x = bf16_value(U16(arg(1)).v[gid]) + bf16_value(U16(arg(4)).v[h]);
+        const float softplus = x > 20.0 ? x : log(1.0 + exp(x));
+        verify_g[tid] = exp(-exp(F32(arg(3)).v[h]) * softplus);
+        verify_b[tid] = 1.0 / (1.0 + exp(-bf16_value(U16(arg(2)).v[gid])));
+    }
+
+    // Overlap initial state load with staging before barrier.
+    const uint64_t cell = 4u * ((uint64_t(h) * DIM + k_base) * DIM + dv);
+    F32 st = F32(arg(5) + cell);
+    vec4 sa0 = vec4(st.v[0u * DIM], st.v[1u * DIM], st.v[2u * DIM], st.v[3u * DIM]);
+    vec4 sa1 = vec4(st.v[4u * DIM], st.v[5u * DIM], st.v[6u * DIM], st.v[7u * DIM]);
+    vec4 sb0 = vec4(st.v[0u * DIM + 1u], st.v[1u * DIM + 1u], st.v[2u * DIM + 1u], st.v[3u * DIM + 1u]);
+    vec4 sb1 = vec4(st.v[4u * DIM + 1u], st.v[5u * DIM + 1u], st.v[6u * DIM + 1u], st.v[7u * DIM + 1u]);
+
+    barrier();
+
+    [[dont_unroll]] for (uint tr = 0u; tr < M; ++tr) {
+        const float g = verify_g[tr];
+        const float b = verify_b[tr];
+        const uint kb = tr * DIM + k_base;
+        const vec4 k0 = vec4(
+            bf16_value(verify_k16[kb + 0u]), bf16_value(verify_k16[kb + 1u]),
+            bf16_value(verify_k16[kb + 2u]), bf16_value(verify_k16[kb + 3u]));
+        const vec4 k1 = vec4(
+            bf16_value(verify_k16[kb + 4u]), bf16_value(verify_k16[kb + 5u]),
+            bf16_value(verify_k16[kb + 6u]), bf16_value(verify_k16[kb + 7u]));
+
+        vec4 kva4 = fma(k1, sa1, k0 * sa0);
+        vec4 kvb4 = fma(k1, sb1, k0 * sb0);
+        float kva = (kva4.x + kva4.y) + (kva4.z + kva4.w);
+        float kvb = (kvb4.x + kvb4.y) + (kvb4.z + kvb4.w);
+
+        sa0 *= g;
+        sa1 *= g;
+        kva += subgroupShuffleXor(kva, 2u);
+        kvb += subgroupShuffleXor(kvb, 2u);
+        sb0 *= g;
+        sb1 *= g;
+        kva += subgroupShuffleXor(kva, 4u);
+        kvb += subgroupShuffleXor(kvb, 4u);
+        kva += subgroupShuffleXor(kva, 8u);
+        kvb += subgroupShuffleXor(kvb, 8u);
+        kva += subgroupShuffleXor(kva, 16u);
+        kvb += subgroupShuffleXor(kvb, 16u);
+
+        const float va_new = (verify_v[tr * 16u + col_local + 0u] - kva * g) * b;
+        const float vb_new = (verify_v[tr * 16u + col_local + 1u] - kvb * g) * b;
+
+        const vec4 q0 = vec4(
+            bf16_value(verify_q16[kb + 0u]), bf16_value(verify_q16[kb + 1u]),
+            bf16_value(verify_q16[kb + 2u]), bf16_value(verify_q16[kb + 3u]));
+        const vec4 q1 = vec4(
+            bf16_value(verify_q16[kb + 4u]), bf16_value(verify_q16[kb + 5u]),
+            bf16_value(verify_q16[kb + 6u]), bf16_value(verify_q16[kb + 7u]));
+
+        sa0 = fma(k0, vec4(va_new), sa0);
+        sa1 = fma(k1, vec4(va_new), sa1);
+        sb0 = fma(k0, vec4(vb_new), sb0);
+        sb1 = fma(k1, vec4(vb_new), sb1);
+
+        vec4 oa4 = fma(q1, sa1, q0 * sa0);
+        vec4 ob4 = fma(q1, sb1, q0 * sb0);
+        float oa = (oa4.x + oa4.y) + (oa4.z + oa4.w);
+        float ob = (ob4.x + ob4.y) + (ob4.z + ob4.w);
+        oa += subgroupShuffleXor(oa, 2u);
+        ob += subgroupShuffleXor(ob, 2u);
+        oa += subgroupShuffleXor(oa, 4u);
+        ob += subgroupShuffleXor(ob, 4u);
+        oa += subgroupShuffleXor(oa, 8u);
+        ob += subgroupShuffleXor(ob, 8u);
+        oa += subgroupShuffleXor(oa, 16u);
+        ob += subgroupShuffleXor(ob, 16u);
+
+        if (k_lane == 0u) {
+            verify_o[tr * 16u + col_local + 0u] = oa;
+            verify_o[tr * 16u + col_local + 1u] = ob;
+        }
+        if (tr < mid_count) {
+            F32 md = F32(arg(7) + 4u * (uint64_t(tr) * H * (DIM * DIM)) + cell);
+            md.v[0u * DIM] = sa0.x;
+            md.v[1u * DIM] = sa0.y;
+            md.v[2u * DIM] = sa0.z;
+            md.v[3u * DIM] = sa0.w;
+            md.v[4u * DIM] = sa1.x;
+            md.v[5u * DIM] = sa1.y;
+            md.v[6u * DIM] = sa1.z;
+            md.v[7u * DIM] = sa1.w;
+            md.v[0u * DIM + 1u] = sb0.x;
+            md.v[1u * DIM + 1u] = sb0.y;
+            md.v[2u * DIM + 1u] = sb0.z;
+            md.v[3u * DIM + 1u] = sb0.w;
+            md.v[4u * DIM + 1u] = sb1.x;
+            md.v[5u * DIM + 1u] = sb1.y;
+            md.v[6u * DIM + 1u] = sb1.z;
+            md.v[7u * DIM + 1u] = sb1.w;
+        }
+    }
+    barrier();
+
+    const uint64_t o_base0 = arg(6) + 2u * (h * DIM + dv_wg);
+    if (tid < 64u) {
+        const uint tr = tid >> 2u;
+        const uint tc = (tid & 3u) * 4u;
+        if (tr < M) {
+            const uint src = tr * 16u + tc;
+            const vec4 ov = vec4(verify_o[src + 0u], verify_o[src + 1u],
+                                 verify_o[src + 2u], verify_o[src + 3u]);
+            U32x2(o_base0 + 2u * (uint64_t(tr) * o_stride + tc)).v[0] =
+                uvec2(uint(bf16_bits(ov.x)) | (uint(bf16_bits(ov.y)) << 16u),
+                      uint(bf16_bits(ov.z)) | (uint(bf16_bits(ov.w)) << 16u));
+        }
+    }
+
+    st.v[0u * DIM] = sa0.x;
+    st.v[1u * DIM] = sa0.y;
+    st.v[2u * DIM] = sa0.z;
+    st.v[3u * DIM] = sa0.w;
+    st.v[4u * DIM] = sa1.x;
+    st.v[5u * DIM] = sa1.y;
+    st.v[6u * DIM] = sa1.z;
+    st.v[7u * DIM] = sa1.w;
+    st.v[0u * DIM + 1u] = sb0.x;
+    st.v[1u * DIM + 1u] = sb0.y;
+    st.v[2u * DIM + 1u] = sb0.z;
+    st.v[3u * DIM + 1u] = sb0.w;
+    st.v[4u * DIM + 1u] = sb1.x;
+    st.v[5u * DIM + 1u] = sb1.y;
+    st.v[6u * DIM + 1u] = sb1.z;
+    st.v[7u * DIM + 1u] = sb1.w;
+}
+#endif
+
 #if defined(KERNEL_gdn_prefill_regscan_c2) || defined(KERNEL_gdn_prefill_regscan_c1)
 vec4 gdn_load_bf4(uint64_t p) {
     uvec2 u = U32x2(p).v[0];

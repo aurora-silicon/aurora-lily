@@ -219,3 +219,202 @@ fn dilated_conv_prefill_matches_steps_and_cpu() {
         );
     }
 }
+
+#[test]
+fn ple_decode_fused_step_matches_unfused() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(4242);
+    let (h, g, kd, dil) = (2048usize, 4usize, 4usize, 2usize);
+    let c = g * h;
+    let s = (kd - 1) * dil;
+    let eps = 1e-6f32;
+    let w_bias = 1.0f32;
+
+    let key = cpu_ref::round_bf16(&random(&mut rng, c, -1.0, 1.0));
+    let norm_key = cpu_ref::round_bf16(&random(&mut rng, c, -0.5, 0.5));
+    let query_n = cpu_ref::round_bf16(&random(&mut rng, c, -1.0, 1.0));
+    let value = cpu_ref::round_bf16(&random(&mut rng, h, -1.0, 1.0));
+    let norm_conv = cpu_ref::round_bf16(&random(&mut rng, c, -0.5, 0.5));
+    let window = cpu_ref::round_bf16(&random(&mut rng, c * s, -1.0, 1.0));
+    let conv_w = cpu_ref::round_bf16(&random(&mut rng, kd * c, -0.5, 0.5));
+    let hyper = cpu_ref::round_bf16(&random(&mut rng, c, -1.0, 1.0));
+
+    let t_key = Tensor::from_f32_as_bf16(&ctx, &key, &[g, h]).unwrap();
+    let t_nk = Tensor::from_f32_as_bf16(&ctx, &norm_key, &[g, h]).unwrap();
+    let t_qn = Tensor::from_f32_as_bf16(&ctx, &query_n, &[g, h]).unwrap();
+    let t_val = Tensor::from_f32_as_bf16(&ctx, &value, &[h]).unwrap();
+    let t_nc = Tensor::from_f32_as_bf16(&ctx, &norm_conv, &[g, h]).unwrap();
+    let t_cw = Tensor::from_f32_as_bf16(&ctx, &conv_w, &[kd, c]).unwrap();
+
+    // Unfused 4-dispatch reference.
+    let ref_key_n = Tensor::zeros(&ctx, &[g, h], DType::BF16).unwrap();
+    let ref_gated = Tensor::zeros(&ctx, &[g, h], DType::BF16).unwrap();
+    let ref_gated_n = Tensor::zeros(&ctx, &[g, h], DType::BF16).unwrap();
+    let ref_win = Tensor::from_f32_as_bf16(&ctx, &window, &[c, s]).unwrap();
+    let ref_hyper = Tensor::from_f32_as_bf16(&ctx, &hyper, &[g, h]).unwrap();
+    let pass = ctx.begin().unwrap();
+    crate::kernels::hc::rmsnorm_grouped_bf16(
+        &ctx, &pass, &t_key, &t_nk, &ref_key_n, h, g, eps, w_bias,
+    )
+    .unwrap();
+    pass.level_barrier(&[&ref_key_n]).unwrap();
+    ple_gate_value_bf16(&ctx, &pass, &ref_key_n, &t_qn, &t_val, &ref_gated, h, g)
+        .unwrap();
+    pass.level_barrier(&[&ref_gated]).unwrap();
+    crate::kernels::hc::rmsnorm_grouped_bf16(
+        &ctx,
+        &pass,
+        &ref_gated,
+        &t_nc,
+        &ref_gated_n,
+        h,
+        g,
+        eps,
+        w_bias,
+    )
+    .unwrap();
+    pass.level_barrier(&[&ref_gated_n]).unwrap();
+    ple_conv1d_step(
+        &ctx,
+        &pass,
+        &ref_win,
+        &ref_gated_n,
+        &t_cw,
+        &ref_gated,
+        &ref_hyper,
+        dil,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+
+    // Fused 1-dispatch kernel.
+    let fused_win = Tensor::from_f32_as_bf16(&ctx, &window, &[c, s]).unwrap();
+    let fused_hyper = Tensor::from_f32_as_bf16(&ctx, &hyper, &[g, h]).unwrap();
+    let pass = ctx.begin().unwrap();
+    let ran = ple_decode_fused_step(
+        &ctx,
+        &pass,
+        &t_key,
+        &t_nk,
+        &t_qn,
+        &t_val,
+        &t_nc,
+        &fused_win,
+        &t_cw,
+        &fused_hyper,
+        h,
+        g,
+        dil,
+        eps,
+        w_bias,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    #[cfg(target_os = "linux")]
+    assert!(ran, "expected fused PLE decode path on Linux");
+    if ran {
+        assert_eq!(
+            fused_hyper.raw_bytes(),
+            ref_hyper.raw_bytes(),
+            "fused PLE hyper must be bit-identical to 4-dispatch chain"
+        );
+        assert_eq!(
+            fused_win.raw_bytes(),
+            ref_win.raw_bytes(),
+            "fused PLE window must be bit-identical to 4-dispatch chain"
+        );
+    }
+
+    // Cancellation case (`H = 512`, `kn = 1`, `query = [2^24, -0.25, ..., -2^24]`):
+    // verifies step 2 preserves `ple_gate_value_bf16`'s exact stride-256 reduction order.
+    {
+        let (ch, cg) = (512usize, 1usize);
+        let cc = ch * cg;
+        let key_c = vec![1.0f32; cc];
+        let nk_c = vec![0.0f32; cc];
+        let mut qn_c = vec![0.0f32; cc];
+        qn_c[0] = (1u32 << 24) as f32;
+        qn_c[1] = -0.25;
+        qn_c[256] = -((1u32 << 24) as f32);
+        let val_c = vec![1.0f32; ch];
+        let nc_c = vec![0.0f32; cc];
+        let win_c = vec![0.25f32; cc * s];
+        let cw_c = vec![0.5f32; kd * cc];
+        let hyp_c = vec![0.125f32; cc];
+
+        let t_kc = Tensor::from_f32_as_bf16(&ctx, &key_c, &[cg, ch]).unwrap();
+        let t_nkc = Tensor::from_f32_as_bf16(&ctx, &nk_c, &[cg, ch]).unwrap();
+        let t_qnc = Tensor::from_f32_as_bf16(&ctx, &qn_c, &[cg, ch]).unwrap();
+        let t_vc = Tensor::from_f32_as_bf16(&ctx, &val_c, &[ch]).unwrap();
+        let t_ncc = Tensor::from_f32_as_bf16(&ctx, &nc_c, &[cg, ch]).unwrap();
+        let t_cwc = Tensor::from_f32_as_bf16(&ctx, &cw_c, &[kd, cc]).unwrap();
+
+        let ref_kn = Tensor::zeros(&ctx, &[cg, ch], DType::BF16).unwrap();
+        let ref_g = Tensor::zeros(&ctx, &[cg, ch], DType::BF16).unwrap();
+        let ref_gn = Tensor::zeros(&ctx, &[cg, ch], DType::BF16).unwrap();
+        let ref_wc = Tensor::from_f32_as_bf16(&ctx, &win_c, &[cc, s]).unwrap();
+        let ref_hc = Tensor::from_f32_as_bf16(&ctx, &hyp_c, &[cg, ch]).unwrap();
+        let pass = ctx.begin().unwrap();
+        crate::kernels::hc::rmsnorm_grouped_bf16(
+            &ctx, &pass, &t_kc, &t_nkc, &ref_kn, ch, cg, eps, w_bias,
+        )
+        .unwrap();
+        pass.level_barrier(&[&ref_kn]).unwrap();
+        ple_gate_value_bf16(&ctx, &pass, &ref_kn, &t_qnc, &t_vc, &ref_g, ch, cg)
+            .unwrap();
+        pass.level_barrier(&[&ref_g]).unwrap();
+        crate::kernels::hc::rmsnorm_grouped_bf16(
+            &ctx, &pass, &ref_g, &t_ncc, &ref_gn, ch, cg, eps, w_bias,
+        )
+        .unwrap();
+        pass.level_barrier(&[&ref_gn]).unwrap();
+        ple_conv1d_step(&ctx, &pass, &ref_wc, &ref_gn, &t_cwc, &ref_g, &ref_hc, dil)
+            .unwrap();
+        pass.commit_wait().unwrap();
+
+        let fus_wc = Tensor::from_f32_as_bf16(&ctx, &win_c, &[cc, s]).unwrap();
+        let fus_hc = Tensor::from_f32_as_bf16(&ctx, &hyp_c, &[cg, ch]).unwrap();
+        let pass = ctx.begin().unwrap();
+        let ran_c = ple_decode_fused_step(
+            &ctx, &pass, &t_kc, &t_nkc, &t_qnc, &t_vc, &t_ncc, &fus_wc, &t_cwc,
+            &fus_hc, ch, cg, dil, eps, w_bias,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        if ran_c {
+            assert_eq!(
+                fus_hc.raw_bytes(),
+                ref_hc.raw_bytes(),
+                "cancellation case hyper diverged from 4-dispatch chain"
+            );
+            assert_eq!(
+                fus_wc.raw_bytes(),
+                ref_wc.raw_bytes(),
+                "cancellation case window diverged from 4-dispatch chain"
+            );
+        }
+    }
+
+    // Overlapping `key == hyper` must decline the fused path cleanly.
+    let pass = ctx.begin().unwrap();
+    let overlap_ran = ple_decode_fused_step(
+        &ctx,
+        &pass,
+        &fused_hyper,
+        &t_nk,
+        &t_qn,
+        &t_val,
+        &t_nc,
+        &fused_win,
+        &t_cw,
+        &fused_hyper,
+        h,
+        g,
+        dil,
+        eps,
+        w_bias,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    assert!(!overlap_ran, "must reject overlapping key/hyper buffers");
+}

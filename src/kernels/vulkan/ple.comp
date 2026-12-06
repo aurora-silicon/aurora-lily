@@ -163,3 +163,157 @@ void main() {
     window.v[c * S + S - 1] = ple_bf16(xc);
 }
 #endif
+
+// Fused single-token PLE decode tail: rmsnorm_grouped(key) -> ple_gate_value
+// -> rmsnorm_grouped(gated) -> ple_conv1d_step in one dispatch (grid (G, 1, 1),
+// 256 threads/WG, requires H % 8 == 0 && H <= 2048). Eliminates three barriers
+// and three intermediate [G, H] DRAM round-trips per PLE layer.
+// Buffers: 0 key [G, H], 1 norm_key [G, H], 2 query_n [G, H], 3 value [H],
+//          4 norm_conv [G, H], 5 window [G*H, S], 6 conv_w [KD, G*H],
+//          7 hyper [G, H] (in-place).
+// Params: 8 H, 9 G, 10 KD, 11 DIL, 12 eps, 13 w_bias, 14 inv_sqrt_h.
+#ifdef KERNEL_ple_decode_fused_bf16
+shared float ple_partial[TG / 32];
+shared float ple_scalar;
+shared uint ple_kn[TG * 4];
+vec4 ple_round_bf16_v4(vec4 v) {
+    uvec4 u = floatBitsToUint(v);
+    return uintBitsToFloat(uvec4(
+        bf16_rne_bits(u.x) << 16u,
+        bf16_rne_bits(u.y) << 16u,
+        bf16_rne_bits(u.z) << 16u,
+        bf16_rne_bits(u.w) << 16u
+    ));
+}
+void main() {
+    uint H = arg_u32(8), G = arg_u32(9), KD = arg_u32(10), DIL = arg_u32(11);
+    float eps = arg_f32(12), w_bias = arg_f32(13), inv_sqrt_h = arg_f32(14);
+    uint g = threadgroup_position_in_grid.x;
+    uint tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    uint h8 = H >> 3u;
+    uint64_t seg_off = 2u * uint64_t(g) * H;
+    uint C = G * H;
+    uint S = (KD - 1u) * DIL;
+
+    // 1. rmsnorm_grouped(key, norm_key), matching hc.comp's vectorized reduction order.
+    vec4 k0 = vec4(0.0), k1 = vec4(0.0);
+    float acc = 0.0;
+    if (tid < h8) {
+        uvec4 kv = U32x4(arg(0) + seg_off).v[tid];
+        k0 = uintBitsToFloat(uvec4(kv.x << 16u, kv.x & 0xFFFF0000u, kv.y << 16u, kv.y & 0xFFFF0000u));
+        k1 = uintBitsToFloat(uvec4(kv.z << 16u, kv.z & 0xFFFF0000u, kv.w << 16u, kv.w & 0xFFFF0000u));
+        acc = dot(k0, k0) + dot(k1, k1);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) ple_partial[sg] = acc;
+    barrier();
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint i = 0u; i < TG / 32u; ++i) total += ple_partial[i];
+        ple_scalar = inversesqrt(total / float(H) + eps);
+    }
+    barrier();
+    float ir_k = ple_scalar;
+
+    // Stage BF16 normalized key into shared memory so step 2 reduces with the
+    // exact stride-TG order of ple_gate_value_bf16 (bit-identical under cancellation).
+    if (tid < h8) {
+        uvec4 nkv = U32x4(arg(1) + seg_off).v[tid];
+        vec4 nk0 = uintBitsToFloat(uvec4(nkv.x << 16u, nkv.x & 0xFFFF0000u, nkv.y << 16u, nkv.y & 0xFFFF0000u));
+        vec4 nk1 = uintBitsToFloat(uvec4(nkv.z << 16u, nkv.z & 0xFFFF0000u, nkv.w << 16u, nkv.w & 0xFFFF0000u));
+        uvec2 kn0_p = ple_bf16x4((k0 * ir_k) * (vec4(w_bias) + nk0));
+        uvec2 kn1_p = ple_bf16x4((k1 * ir_k) * (vec4(w_bias) + nk1));
+        ple_kn[4u * tid + 0u] = kn0_p.x;
+        ple_kn[4u * tid + 1u] = kn0_p.y;
+        ple_kn[4u * tid + 2u] = kn1_p.x;
+        ple_kn[4u * tid + 3u] = kn1_p.y;
+    }
+    barrier();
+
+    // 2. dot(key_n, query_n) -> sigmoid(signed_sqrt(dot / sqrt(H)))
+    U16 query_n = U16(arg(2) + seg_off);
+    float dot_kq = 0.0;
+    for (uint i = tid; i < H; i += TG) {
+        uint word = ple_kn[i >> 1u];
+        float kn = uintBitsToFloat(((i & 1u) == 0u) ? (word << 16u) : (word & 0xFFFF0000u));
+        dot_kq += kn * bf16_value(query_n.v[i]);
+    }
+    dot_kq = subgroupAdd(dot_kq);
+    if (lane == 0u) ple_partial[sg] = dot_kq;
+    barrier();
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint i = 0u; i < TG / 32u; ++i) total += ple_partial[i];
+        float gate = total * inv_sqrt_h;
+        float mag = sqrt(max(abs(gate), 1e-6));
+        float signed_gate = gate < 0.0 ? -mag : mag;
+        ple_scalar = 1.0 / (1.0 + exp(-signed_gate));
+    }
+    barrier();
+    float gate_s = ple_scalar;
+
+    // 3. gated = bf16(gate_s * value), rmsnorm_grouped(gated, norm_conv)
+    vec4 g0 = vec4(0.0), g1 = vec4(0.0);
+    float acc_g = 0.0;
+    if (tid < h8) {
+        uvec4 vv = U32x4(arg(3)).v[tid];
+        vec4 v0 = uintBitsToFloat(uvec4(vv.x << 16u, vv.x & 0xFFFF0000u, vv.y << 16u, vv.y & 0xFFFF0000u));
+        vec4 v1 = uintBitsToFloat(uvec4(vv.z << 16u, vv.z & 0xFFFF0000u, vv.w << 16u, vv.w & 0xFFFF0000u));
+        g0 = ple_round_bf16_v4(gate_s * v0);
+        g1 = ple_round_bf16_v4(gate_s * v1);
+        acc_g = dot(g0, g0) + dot(g1, g1);
+    }
+    acc_g = subgroupAdd(acc_g);
+    if (lane == 0u) ple_partial[sg] = acc_g;
+    barrier();
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint i = 0u; i < TG / 32u; ++i) total += ple_partial[i];
+        ple_scalar = inversesqrt(total / float(H) + eps);
+    }
+    barrier();
+    if (tid >= h8) return;
+
+    float ir_c = ple_scalar;
+    uvec4 ncv = U32x4(arg(4) + seg_off).v[tid];
+    vec4 nc0 = uintBitsToFloat(uvec4(ncv.x << 16u, ncv.x & 0xFFFF0000u, ncv.y << 16u, ncv.y & 0xFFFF0000u));
+    vec4 nc1 = uintBitsToFloat(uvec4(ncv.z << 16u, ncv.z & 0xFFFF0000u, ncv.w << 16u, ncv.w & 0xFFFF0000u));
+    vec4 gn0 = ple_round_bf16_v4((g0 * ir_c) * (vec4(w_bias) + nc0));
+    vec4 gn1 = ple_round_bf16_v4((g1 * ir_c) * (vec4(w_bias) + nc1));
+
+    // 4. ple_conv1d_step + in-place hyper update and window shift
+    U16 window = U16(arg(5));
+    U16 conv_w = U16(arg(6));
+    uvec4 hv = U32x4(arg(7) + seg_off).v[tid];
+    vec4 h0 = uintBitsToFloat(uvec4(hv.x << 16u, hv.x & 0xFFFF0000u, hv.y << 16u, hv.y & 0xFFFF0000u));
+    vec4 h1 = uintBitsToFloat(uvec4(hv.z << 16u, hv.z & 0xFFFF0000u, hv.w << 16u, hv.w & 0xFFFF0000u));
+    uint c0 = g * H + 8u * tid;
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        uint c = c0 + j;
+        float xc = gn0[j];
+        float cacc = xc * bf16_value(conv_w.v[(KD - 1u) * C + c]);
+        for (uint t = 0u; t + 1u < KD; ++t) {
+            cacc += bf16_value(window.v[c * S + S - (KD - 1u - t) * DIL]) * bf16_value(conv_w.v[t * C + c]);
+        }
+        float conv = cacc / (1.0 + exp(-cacc));
+        h0[j] = h0[j] + g0[j] + conv;
+        for (uint s = 0u; s + 1u < S; ++s) window.v[c * S + s] = window.v[c * S + s + 1u];
+        window.v[c * S + S - 1u] = ple_bf16(xc);
+    }
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        uint c = c0 + 4u + j;
+        float xc = gn1[j];
+        float cacc = xc * bf16_value(conv_w.v[(KD - 1u) * C + c]);
+        for (uint t = 0u; t + 1u < KD; ++t) {
+            cacc += bf16_value(window.v[c * S + S - (KD - 1u - t) * DIL]) * bf16_value(conv_w.v[t * C + c]);
+        }
+        float conv = cacc / (1.0 + exp(-cacc));
+        h1[j] = h1[j] + g1[j] + conv;
+        for (uint s = 0u; s + 1u < S; ++s) window.v[c * S + s] = window.v[c * S + s + 1u];
+        window.v[c * S + S - 1u] = ple_bf16(xc);
+    }
+    U32x4(arg(7) + seg_off).v[tid] = uvec4(ple_bf16x4(h0), ple_bf16x4(h1));
+}
+#endif

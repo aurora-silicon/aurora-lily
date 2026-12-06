@@ -125,7 +125,7 @@ pub(crate) fn gguf_project_sets(
     sets: &[(&LinearWeights, &Tensor)],
 ) -> Result<bool> {
     let m = a.shape()[0];
-    if m > qwen_gguf::GEMV_MAX_ROWS {
+    if m > qwen_gguf::GEMV_MAX_ROWS_WIDE {
         return Ok(false);
     }
     let Some(gguf) = sets
@@ -135,6 +135,15 @@ pub(crate) fn gguf_project_sets(
     else {
         return Ok(false);
     };
+    if m > qwen_gguf::GEMV_MAX_ROWS
+        && !gguf.iter().all(|(g, _)| {
+            g.parts
+                .iter()
+                .all(|p| qwen_gguf::gemv_supports_wide(ctx, p.ty, p.cols, p.rows, m))
+        })
+    {
+        return Ok(false);
+    }
     gguf_gemv_sets(ctx, pass, a, &gguf, m)?;
     Ok(true)
 }
@@ -309,7 +318,17 @@ fn gguf_project_mat(
     if m <= qwen_gguf::GEMV_MAX_ROWS {
         return gguf_gemv_sets(ctx, pass, a, &[(g, c)], m);
     }
+    let wide_ok = m <= qwen_gguf::GEMV_MAX_ROWS_WIDE
+        && g.parts
+            .iter()
+            .all(|p| qwen_gguf::gemv_supports_wide(ctx, p.ty, p.cols, p.rows, m));
+    if wide_ok {
+        return gguf_gemv_sets(ctx, pass, a, &[(g, c)], m);
+    }
     let (n, k) = (g.out_features(), g.in_features());
+    let direct_bf16 = |p: &qwen_gguf::QWeight| {
+        p.ty == crate::gguf::GgmlType::Bf16 && p.row_bytes == p.cols * 2
+    };
     // Non-matrix-unit GPUs (M4, M1, RDNA): fused FP16-FMA tiled GEMM straight
     // from the GGUF blocks into the destination columns (no dequant staging or
     // column copy).
@@ -327,9 +346,6 @@ fn gguf_project_mat(
     // A stack into bfloat output (the indexer's q | k): each part by the
     // GEMM into the staging past its weights (or straight from contiguous
     // BF16 weights without a staging copy), then into its columns.
-    let direct_bf16 = |p: &qwen_gguf::QWeight| {
-        p.ty == crate::gguf::GgmlType::Bf16 && p.row_bytes == p.cols * 2
-    };
     let largest = g
         .parts
         .iter()
@@ -368,8 +384,17 @@ fn gguf_project_mat(
     }
     // The GEMM writes one part's whole bfloat16 rows from a staged copy:
     // anything else (f32 output, a weight larger than the staging, the LM
-    // head of a batched step) goes by the GEMV, four rows at a time.
+    // head of a batched step) goes by the GEMV — in one pass up to
+    // GEMV_MAX_ROWS_WIDE when every part supports wide G16 GEMV (reading a
+    // 250-500 MB LM head once instead of twice), else four rows at a time.
     if g.parts.len() != 1 || c.dtype() != DType::BF16 || scratch.numel() < n * k {
+        let wide_ok = m <= qwen_gguf::GEMV_MAX_ROWS_WIDE
+            && g.parts
+                .iter()
+                .all(|p| qwen_gguf::gemv_supports_wide(ctx, p.ty, p.cols, p.rows, m));
+        if wide_ok {
+            return gguf_gemv_sets(ctx, pass, a, &[(g, c)], m);
+        }
         for r in (0..m).step_by(qwen_gguf::GEMV_MAX_ROWS) {
             let rows = (m - r).min(qwen_gguf::GEMV_MAX_ROWS);
             let a_r = a.view(r * k, &[rows, k])?;

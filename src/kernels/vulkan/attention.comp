@@ -7,6 +7,7 @@
 // units over the same caches.
 #if defined(KERNEL_scatter_kv_bf16_bits) || defined(KERNEL_sdpa_decode_split64_bf16_bits) || \
     defined(KERNEL_sdpa_decode_combine_bits) || defined(KERNEL_sdpa_decode_combine_gate_bits) || \
+    defined(KERNEL_sdpa_decode_combine_bf16_gate_bits) || \
     defined(KERNEL_sdpa_prefill_rows) || defined(KERNEL_sdpa_prefill_tiled)
 #define LILY_BF16_BITS
 #endif
@@ -215,13 +216,17 @@ void prep_norm(float value, U16 w, uint D, float eps) {
 
 #ifdef KERNEL_q_norm_rope_split_decode_bf16
 void main() {
-    uint D = arg_u32(4), rot = arg_u32(5), pos = arg_u32(6);
+    uint D = arg_u32(4), rot = arg_u32(5);
     float theta = arg_f32(7), eps = arg_f32(8);
     int rope_delta = arg_i32(9);
-    uint head = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
-    U16 qg = U16(arg(0) + 2 * (uint64_t(head) * 2 * D));
-    U16 q = U16(arg(2) + 2 * (uint64_t(head) * D));
-    U16 gate = U16(arg(3) + 2 * (uint64_t(head) * D));
+    uint head = threadgroup_position_in_grid.x;
+    uint row = threadgroup_position_in_grid.y;
+    uint pos = arg_u32(6) + row;
+    uint q_idx = row * gl_NumWorkGroups.x + head;
+    uint tid = thread_index_in_threadgroup;
+    U16 qg = U16(arg(0) + 2 * (uint64_t(q_idx) * 2 * D));
+    U16 q = U16(arg(2) + 2 * (uint64_t(q_idx) * D));
+    U16 gate = U16(arg(3) + 2 * (uint64_t(q_idx) * D));
     float value = bf16_value(qg.v[tid]);
     gate.v[tid] = qg.v[D + tid];
     prep_norm(value, U16(arg(1)), D, eps);
@@ -232,12 +237,16 @@ void main() {
 
 #ifdef KERNEL_k_norm_rope_scatter_decode_bf16
 void main() {
-    uint D = arg_u32(3), rot = arg_u32(4), pos = arg_u32(5);
+    uint D = arg_u32(3), rot = arg_u32(4);
     float theta = arg_f32(6), eps = arg_f32(7);
     uint max_seq = arg_u32(8);
     int rope_delta = arg_i32(9);
-    uint head = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
-    U16 k = U16(arg(0) + 2 * (uint64_t(head) * D));
+    uint head = threadgroup_position_in_grid.x;
+    uint row = threadgroup_position_in_grid.y;
+    uint pos = arg_u32(5) + row;
+    uint k_idx = row * gl_NumWorkGroups.x + head;
+    uint tid = thread_index_in_threadgroup;
+    U16 k = U16(arg(0) + 2 * (uint64_t(k_idx) * D));
     U16 cache = U16(arg(2) + 2 * ((uint64_t(head) * max_seq + pos) * D));
     prep_norm(bf16_value(k.v[tid]), U16(arg(1)), D, eps);
 #define CACHE_AT(i) cache.v[i]
@@ -248,21 +257,25 @@ void main() {
 #ifdef KERNEL_k_norm_rope_scatter_decode_q8
 shared uint16_t roped[256];
 void main() {
-    uint D = arg_u32(4), rot = arg_u32(5), pos = arg_u32(6);
+    uint D = arg_u32(4), rot = arg_u32(5);
     float theta = arg_f32(7), eps = arg_f32(8);
     uint max_seq = arg_u32(9);
     int rope_delta = arg_i32(10);
-    uint head = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
-    U16 k = U16(arg(0) + 2 * (uint64_t(head) * D));
-    uint64_t row = uint64_t(head) * max_seq + pos;
+    uint head = threadgroup_position_in_grid.x;
+    uint row = threadgroup_position_in_grid.y;
+    uint pos = arg_u32(6) + row;
+    uint k_idx = row * gl_NumWorkGroups.x + head;
+    uint tid = thread_index_in_threadgroup;
+    U16 k = U16(arg(0) + 2 * (uint64_t(k_idx) * D));
+    uint64_t cache_row = uint64_t(head) * max_seq + pos;
     prep_norm(bf16_value(k.v[tid]), U16(arg(1)), D, eps);
 #define ROPED_AT(i) roped[i]
     PREP_ROPE(ROPED_AT)
     barrier();
     uint scale;
-    I8(arg(2) + row * D).v[tid] = kv_q8(bf16_value(roped[tid]), scale);
+    I8(arg(2) + cache_row * D).v[tid] = kv_q8(bf16_value(roped[tid]), scale);
     if (thread_index_in_simdgroup == 0) {
-        U16(arg(3) + 2 * (row * (D / KV_Q8_GROUP))).v[tid / KV_Q8_GROUP] = uint16_t(scale);
+        U16(arg(3) + 2 * (cache_row * (D / KV_Q8_GROUP))).v[tid / KV_Q8_GROUP] = uint16_t(scale);
     }
 }
 #endif
@@ -1266,15 +1279,18 @@ void main() {
 #endif
 
 #if defined(KERNEL_sdpa_decode_combine) || defined(KERNEL_sdpa_decode_combine_bits) || \
-    defined(KERNEL_sdpa_decode_combine_gate) || defined(KERNEL_sdpa_decode_combine_gate_bits)
+    defined(KERNEL_sdpa_decode_combine_gate) || defined(KERNEL_sdpa_decode_combine_gate_bits) || \
+    defined(KERNEL_sdpa_decode_combine_bf16_gate) || defined(KERNEL_sdpa_decode_combine_bf16_gate_bits)
 // Combine split statistics without per-split scratch. The `_gate` variants
-// fold Qwen3.6's output gate `bf16(acc * inv_l) * sigmoid(gate)` into the
-// same pass, rounding through bf16 first so output bits match the unfused
-// `sdpa_decode_combine` + `qwen36_attn_gate` pair exactly.
+// fold Qwen3.6's output gate `bf16(acc * inv_l) * sigmoid(gate)` (F32) into the
+// same pass; the `_bf16_gate` variants fold Qwen4's `bf16(bf16(acc * inv_l) /
+// (1 + exp(-bf16(gate))))` (BF16) into the same pass, matching the unfused
+// `sdpa_decode_combine` + `sigmoid_mul_bf16` pair bit for bit.
 shared float m_max;
 shared float inv_l;
 void main() {
-#if defined(KERNEL_sdpa_decode_combine_gate) || defined(KERNEL_sdpa_decode_combine_gate_bits)
+#if defined(KERNEL_sdpa_decode_combine_gate) || defined(KERNEL_sdpa_decode_combine_gate_bits) || \
+    defined(KERNEL_sdpa_decode_combine_bf16_gate) || defined(KERNEL_sdpa_decode_combine_bf16_gate_bits)
     uint D = arg_u32(4), splits = arg_u32(5);
 #else
     uint D = arg_u32(3), splits = arg_u32(4);
@@ -1313,6 +1329,18 @@ void main() {
 #endif
         float g = F32(arg(2)).v[hq * 2u * D + D + d];
         F32(arg(3)).v[hq * D + d] = val * (1.0 / (1.0 + exp(-g)));
+#elif defined(KERNEL_sdpa_decode_combine_bf16_gate) || defined(KERNEL_sdpa_decode_combine_bf16_gate_bits)
+        // Round through bf16 before gating so output matches the unfused
+        // `sdpa_decode_combine` + `sigmoid_mul_bf16` pair bit for bit.
+#ifdef LILY_BF16_BITS
+        float val = bf16_value(bf16_bits(acc * inv_l));
+        float g = bf16_value(U16(arg(2)).v[hq * D + d]);
+        U16(arg(3)).v[hq * D + d] = bf16_bits(val / (1.0 + exp(-g)));
+#else
+        float val = float(bfloat16_t(acc * inv_l));
+        float g = float(BF16(arg(2)).v[hq * D + d]);
+        BF16(arg(3)).v[hq * D + d] = bfloat16_t(val / (1.0 + exp(-g)));
+#endif
 #else
         BF16_STORE(arg(2), hq * D + d, acc * inv_l);
 #endif

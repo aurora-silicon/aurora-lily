@@ -481,6 +481,94 @@ pub fn qsa_attention<'t, 'c>(
     )
 }
 
+/// [`qsa_attention`] with Qwen4's BF16 output gate folded into the
+/// split-combine dispatch (`sdpa_decode_combine_bf16_gate[_bits]`), writing
+/// directly to `gated_out` and eliminating the separate `sigmoid_mul_bf16`
+/// dispatch and barrier (bit-identical to unfused).
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_attention_bf16_gated<'t, 'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_cache: impl Into<Kv<'c>>,
+    sel: &Tensor,
+    n_sel: &Tensor,
+    gate: &Tensor,
+    gated_out: &Tensor,
+    out_scratch: &Tensor,
+    scratch: &SparseSplitScratch<'_>,
+    qb: usize,
+    k_max: usize,
+    ratio: usize,
+    base_pos: impl Into<Pos<'t>>,
+    scale: f32,
+) -> Result<()> {
+    let (k_cache, v_cache) = (k_cache.into(), v_cache.into());
+    let kvh = k_cache.shape().0;
+    ensure!(
+        qb > 0 && q.numel().is_multiple_of(qb * ATTN_D),
+        "q must be BF16 [QB, NQ, D]"
+    );
+    let nq = q.numel() / (qb * ATTN_D);
+    ensure!(nq.is_multiple_of(kvh) && kvh > 0, "NQ {nq} not a multiple of KVH {kvh}");
+    ensure!(
+        gate.numel() == q.numel()
+            && gate.dtype() == DType::BF16
+            && gated_out.numel() == q.numel()
+            && gated_out.dtype() == DType::BF16,
+        "gate/gated_out must match q as BF16"
+    );
+    let plan = SparseSplitPlan::for_rows(qb, nq / kvh);
+    #[cfg(target_os = "linux")]
+    if ctx.max_workgroup_invocations() >= 256 {
+        return qsa_attention_named_inner(
+            ctx,
+            pass,
+            q,
+            k_cache,
+            v_cache,
+            sel,
+            n_sel,
+            gated_out,
+            Some(gate),
+            scratch,
+            qb,
+            k_max,
+            ratio,
+            base_pos,
+            scale,
+            plan,
+            None,
+        );
+    }
+    qsa_attention_with(
+        ctx,
+        pass,
+        q,
+        k_cache,
+        v_cache,
+        sel,
+        n_sel,
+        out_scratch,
+        scratch,
+        qb,
+        k_max,
+        ratio,
+        base_pos,
+        scale,
+        plan,
+    )?;
+    pass.level_barrier(&[out_scratch])?;
+    crate::kernels::elementwise::sigmoid_mul_bf16(
+        ctx,
+        pass,
+        gate,
+        out_scratch,
+        gated_out,
+    )
+}
+
 /// [`qsa_attention`] under an explicit split plan.
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_attention_with<'t, 'c>(
@@ -519,6 +607,32 @@ pub fn qsa_attention_named<'t, 'c>(
     sel: &Tensor,
     n_sel: &Tensor,
     out: &Tensor,
+    scratch: &SparseSplitScratch<'_>,
+    qb: usize,
+    k_max: usize,
+    ratio: usize,
+    base_pos: impl Into<Pos<'t>>,
+    scale: f32,
+    plan: SparseSplitPlan,
+    names: Option<(&'static str, &'static str)>,
+) -> Result<()> {
+    qsa_attention_named_inner(
+        ctx, pass, q, k_cache, v_cache, sel, n_sel, out, None, scratch, qb, k_max,
+        ratio, base_pos, scale, plan, names,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn qsa_attention_named_inner<'t, 'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_cache: impl Into<Kv<'c>>,
+    sel: &Tensor,
+    n_sel: &Tensor,
+    out: &Tensor,
+    bf16_gate: Option<&Tensor>,
     scratch: &SparseSplitScratch<'_>,
     qb: usize,
     k_max: usize,
@@ -580,7 +694,13 @@ pub fn qsa_attention_named<'t, 'c>(
             && scratch.stats.dtype() == DType::F32,
         "sparse stats scratch too small"
     );
-    let combine = if cfg!(target_os = "linux") && !ctx.matrix_units() {
+    let combine = if bf16_gate.is_some() {
+        if cfg!(target_os = "linux") && !ctx.matrix_units() {
+            "sdpa_decode_combine_bf16_gate_bits"
+        } else {
+            "sdpa_decode_combine_bf16_gate"
+        }
+    } else if cfg!(target_os = "linux") && !ctx.matrix_units() {
         "sdpa_decode_combine_bits"
     } else {
         "sdpa_decode_combine"
@@ -626,6 +746,19 @@ pub fn qsa_attention_named<'t, 'c>(
     )?;
     pass.level_barrier(&[scratch.partials, scratch.stats])?;
     let combine = ctx.pipeline(combine_name, attention::SOURCE, MslVersion::V3_1)?;
+    if let Some(gate) = bf16_gate {
+        return pass.dispatch_at(
+            &combine,
+            &[
+                scratch.partials.binding(),
+                scratch.stats.binding(),
+                gate.binding(),
+                out.binding(),
+            ],
+            &[&u32_bytes(d), &u32_bytes(splits)],
+            Grid::Threadgroups { groups: (qb * nq, 1, 1), threadgroup: (TG, 1, 1) },
+        );
+    }
     pass.dispatch_at(
         &combine,
         &[scratch.partials.binding(), scratch.stats.binding(), out.binding()],

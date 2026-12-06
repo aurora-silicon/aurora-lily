@@ -28,6 +28,8 @@
     defined(KERNEL_qg_g16_gemv_q5_k_m3) || defined(KERNEL_qg_g16_gemv_q5_k_m4) || \
     defined(KERNEL_qg_g16_gemv_q6_k_m1) || defined(KERNEL_qg_g16_gemv_q6_k_m2) || \
     defined(KERNEL_qg_g16_gemv_q6_k_m3) || defined(KERNEL_qg_g16_gemv_q6_k_m4) || \
+    defined(KERNEL_qg_g16_gemv_q6_k_m5) || defined(KERNEL_qg_g16_gemv_q6_k_m6) || \
+    defined(KERNEL_qg_g16_gemv_q6_k_m7) || defined(KERNEL_qg_g16_gemv_q6_k_m8) || \
     defined(KERNEL_qg_g16_moe_gate_up_iq2_s) || defined(KERNEL_qg_g16_moe_down_iq2_s) || \
     defined(KERNEL_qg_g16_moe_gate_up_grouped_iq2_s) || defined(KERNEL_qg_g16_moe_down_grouped_iq2_s) || \
     defined(KERNEL_qg_hc_read_up_mix_q5_k) || defined(KERNEL_qg_hc_read_up_mix_q5_k_m2) || \
@@ -351,6 +353,14 @@ void main() {
 #define QG16_Q6K_M 3u
 #elif defined(KERNEL_qg_g16_gemv_q6_k_m4)
 #define QG16_Q6K_M 4u
+#elif defined(KERNEL_qg_g16_gemv_q6_k_m5)
+#define QG16_Q6K_M 5u
+#elif defined(KERNEL_qg_g16_gemv_q6_k_m6)
+#define QG16_Q6K_M 6u
+#elif defined(KERNEL_qg_g16_gemv_q6_k_m7)
+#define QG16_Q6K_M 7u
+#elif defined(KERNEL_qg_g16_gemv_q6_k_m8)
+#define QG16_Q6K_M 8u
 #endif
 #ifdef QG16_Q6K_M
 void main() {
@@ -482,6 +492,14 @@ void main() {
 #define QG16_Q8_M 3u
 #elif defined(KERNEL_qg_g16_gemv_q8_0_m4)
 #define QG16_Q8_M 4u
+#elif defined(KERNEL_qg_g16_gemv_q8_0_m5)
+#define QG16_Q8_M 5u
+#elif defined(KERNEL_qg_g16_gemv_q8_0_m6)
+#define QG16_Q8_M 6u
+#elif defined(KERNEL_qg_g16_gemv_q8_0_m7)
+#define QG16_Q8_M 7u
+#elif defined(KERNEL_qg_g16_gemv_q8_0_m8)
+#define QG16_Q8_M 8u
 #endif
 #ifdef QG16_Q8_M
 void main() {
@@ -578,6 +596,14 @@ void main() {
 #define QG16_BF16N_M 3u
 #elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m4)
 #define QG16_BF16N_M 4u
+#elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m5)
+#define QG16_BF16N_M 5u
+#elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m6)
+#define QG16_BF16N_M 6u
+#elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m7)
+#define QG16_BF16N_M 7u
+#elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m8)
+#define QG16_BF16N_M 8u
 #endif
 #ifdef QG16_BF16N_M
 void main() {
@@ -671,6 +697,14 @@ void main() {
 #define QG16_BF16_M 3u
 #elif defined(KERNEL_qg_g16_gemv_bf16_m4)
 #define QG16_BF16_M 4u
+#elif defined(KERNEL_qg_g16_gemv_bf16_m5)
+#define QG16_BF16_M 5u
+#elif defined(KERNEL_qg_g16_gemv_bf16_m6)
+#define QG16_BF16_M 6u
+#elif defined(KERNEL_qg_g16_gemv_bf16_m7)
+#define QG16_BF16_M 7u
+#elif defined(KERNEL_qg_g16_gemv_bf16_m8)
+#define QG16_BF16_M 8u
 #endif
 #ifdef QG16_BF16_M
 void main() {
@@ -1522,10 +1556,14 @@ void main() {
     defined(KERNEL_qg_hc_read_down_q8_0_m3) || defined(KERNEL_qg_hc_read_down_q8_0_m4) || \
     defined(KERNEL_qg_hc_read_down_q8_0_r1) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m2) || \
     defined(KERNEL_qg_hc_read_down_q8_0_r1_m3) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m4) || \
+    defined(KERNEL_qg_hc_read_down_q8_0_r1_m5) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m6) || \
+    defined(KERNEL_qg_hc_read_down_q8_0_r1_m7) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m8) || \
     defined(KERNEL_qg_hc_read_down_bf16) || defined(KERNEL_qg_hc_read_down_bf16_m2) || \
     defined(KERNEL_qg_hc_read_down_bf16_m3) || defined(KERNEL_qg_hc_read_down_bf16_m4) || \
     defined(KERNEL_qg_hc_read_up_mix_bf16) || defined(KERNEL_qg_hc_read_up_mix_bf16_m2) || \
     defined(KERNEL_qg_hc_read_up_mix_bf16_m3) || defined(KERNEL_qg_hc_read_up_mix_bf16_m4) || \
+    defined(KERNEL_qg_hc_read_up_mix_bf16_m5) || defined(KERNEL_qg_hc_read_up_mix_bf16_m6) || \
+    defined(KERNEL_qg_hc_read_up_mix_bf16_m7) || defined(KERNEL_qg_hc_read_up_mix_bf16_m8) || \
     defined(KERNEL_qg_hc_read_up_mix_q8_0) || defined(KERNEL_qg_hc_read_up_mix_q8_0_m2) || \
     defined(KERNEL_qg_hc_read_up_mix_q8_0_m3) || defined(KERNEL_qg_hc_read_up_mix_q8_0_m4) || \
     defined(KERNEL_qg_hc_read_up_mix_q4_k) || defined(KERNEL_qg_hc_read_up_mix_q4_k_m2) || \
@@ -1552,6 +1590,14 @@ void main() {
       defined(KERNEL_qg_hc_read_up_mix_q4_k_m4) || defined(KERNEL_qg_hc_read_up_mix_q5_k_m4) || \
       defined(KERNEL_qg_hc_read_up_mix_q6_k_m4)
 #define QG_HC_M 4u
+#elif defined(KERNEL_qg_hc_read_down_q8_0_r1_m5) || defined(KERNEL_qg_hc_read_up_mix_bf16_m5)
+#define QG_HC_M 5u
+#elif defined(KERNEL_qg_hc_read_down_q8_0_r1_m6) || defined(KERNEL_qg_hc_read_up_mix_bf16_m6)
+#define QG_HC_M 6u
+#elif defined(KERNEL_qg_hc_read_down_q8_0_r1_m7) || defined(KERNEL_qg_hc_read_up_mix_bf16_m7)
+#define QG_HC_M 7u
+#elif defined(KERNEL_qg_hc_read_down_q8_0_r1_m8) || defined(KERNEL_qg_hc_read_up_mix_bf16_m8)
+#define QG_HC_M 8u
 #else
 #define QG_HC_M 1u
 #endif
@@ -1760,7 +1806,9 @@ void main() {
 // on 40-core M5 Max, half the register footprint of the 2-row kernel, exact
 // same arithmetic and bit-for-bit identical output).
 #if defined(KERNEL_qg_hc_read_down_q8_0_r1) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m2) || \
-    defined(KERNEL_qg_hc_read_down_q8_0_r1_m3) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m4)
+    defined(KERNEL_qg_hc_read_down_q8_0_r1_m3) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m4) || \
+    defined(KERNEL_qg_hc_read_down_q8_0_r1_m5) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m6) || \
+    defined(KERNEL_qg_hc_read_down_q8_0_r1_m7) || defined(KERNEL_qg_hc_read_down_q8_0_r1_m8)
 shared float qg_hc8_part[8u * QG_HC_M];
 shared float qg_hc8_rms[8u * QG_HC_M];
 void main() {
@@ -1979,7 +2027,9 @@ void main() {
 // TG, grid (ceil(H / 16), 1, 1)), zero threadgroup memory (max occupancy),
 // and 4-way parallel stream sigmoid+mix.
 #if defined(KERNEL_qg_hc_read_up_mix_bf16) || defined(KERNEL_qg_hc_read_up_mix_bf16_m2) || \
-    defined(KERNEL_qg_hc_read_up_mix_bf16_m3) || defined(KERNEL_qg_hc_read_up_mix_bf16_m4)
+    defined(KERNEL_qg_hc_read_up_mix_bf16_m3) || defined(KERNEL_qg_hc_read_up_mix_bf16_m4) || \
+    defined(KERNEL_qg_hc_read_up_mix_bf16_m5) || defined(KERNEL_qg_hc_read_up_mix_bf16_m6) || \
+    defined(KERNEL_qg_hc_read_up_mix_bf16_m7) || defined(KERNEL_qg_hc_read_up_mix_bf16_m8)
 void main() {
     const uint H = arg_u32(6), G = arg_u32(7), R = arg_u32(8), row_bytes = arg_u32(9);
     const float w_bias = arg_f32(10);

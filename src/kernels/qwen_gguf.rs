@@ -18,6 +18,9 @@ const SOURCE: &str = "";
 
 /// Activation rows a GEMV takes at once.
 pub const GEMV_MAX_ROWS: usize = 4;
+/// Activation rows a wide G16 GEMV (`Q6K`/`Q8_0`/`BF16`) or fused Q8_0/BF16
+/// HC read takes at once for deeper speculative verify blocks (`--drafts 4..7`).
+pub const GEMV_MAX_ROWS_WIDE: usize = 8;
 
 /// Whether the G16 / non-matrix-unit fast kernels (`qwen_gguf_g16.comp`)
 /// are enabled for this context (on whenever the device lacks matrix units,
@@ -53,23 +56,41 @@ fn g16_gemv_name(
     total_rows: usize,
     w_aligned4: bool,
 ) -> Option<(&'static str, usize)> {
-    macro_rules! rows {
+    macro_rules! rows4 {
         ($t:literal) => {
             [
-                concat!("qg_g16_gemv_", $t, "_m1"),
-                concat!("qg_g16_gemv_", $t, "_m2"),
-                concat!("qg_g16_gemv_", $t, "_m3"),
-                concat!("qg_g16_gemv_", $t, "_m4"),
+                Some(concat!("qg_g16_gemv_", $t, "_m1")),
+                Some(concat!("qg_g16_gemv_", $t, "_m2")),
+                Some(concat!("qg_g16_gemv_", $t, "_m3")),
+                Some(concat!("qg_g16_gemv_", $t, "_m4")),
+                None,
+                None,
+                None,
+                None,
             ]
         };
     }
-    const NAMES: [[&str; GEMV_MAX_ROWS]; 6] = [
-        rows!("q4_k"),
-        rows!("q5_k"),
-        rows!("q6_k"),
-        rows!("q8_0"),
-        rows!("bf16"),
-        rows!("bf16_narrow"),
+    macro_rules! rows8 {
+        ($t:literal) => {
+            [
+                Some(concat!("qg_g16_gemv_", $t, "_m1")),
+                Some(concat!("qg_g16_gemv_", $t, "_m2")),
+                Some(concat!("qg_g16_gemv_", $t, "_m3")),
+                Some(concat!("qg_g16_gemv_", $t, "_m4")),
+                Some(concat!("qg_g16_gemv_", $t, "_m5")),
+                Some(concat!("qg_g16_gemv_", $t, "_m6")),
+                Some(concat!("qg_g16_gemv_", $t, "_m7")),
+                Some(concat!("qg_g16_gemv_", $t, "_m8")),
+            ]
+        };
+    }
+    const NAMES: [[Option<&str>; GEMV_MAX_ROWS_WIDE]; 6] = [
+        rows4!("q4_k"),
+        rows4!("q5_k"),
+        rows8!("q6_k"),
+        rows8!("q8_0"),
+        rows8!("bf16"),
+        rows8!("bf16_narrow"),
     ];
     let (t, rows_per_tg) = match ty {
         GgmlType::Q4K if k.is_multiple_of(256) => (0, 32),
@@ -84,7 +105,36 @@ fn g16_gemv_name(
         GgmlType::Bf16 if k.is_multiple_of(32) => (4, 32),
         _ => return None,
     };
-    NAMES[t].get(m.checked_sub(1)?).copied().map(|n| (n, rows_per_tg))
+    NAMES[t].get(m.checked_sub(1)?).copied().flatten().map(|n| (n, rows_per_tg))
+}
+
+/// Whether [`gemv_sets`] handles `m` (`1..=GEMV_MAX_ROWS_WIDE`) in a single
+/// pass for weight type `ty` and width `k` (reading weights once for all rows).
+pub fn gemv_supports_wide(
+    ctx: &MetalContext,
+    ty: GgmlType,
+    k: usize,
+    total_rows: usize,
+    m: usize,
+) -> bool {
+    if m <= GEMV_MAX_ROWS {
+        return true;
+    }
+    if m > GEMV_MAX_ROWS_WIDE
+        || !g16_kernels_enabled()
+        || ctx.max_workgroup_invocations() < 256
+        || !k.is_multiple_of(32)
+        || k == 0
+    {
+        return false;
+    }
+    let tasks = k / 32;
+    let mut width = 32;
+    while width > tasks && width > 1 {
+        width /= 2;
+    }
+    let split = if total_rows < 1024 * width / 32 && tasks >= 128 { 8 } else { 1 };
+    split == 1 && g16_gemv_name(ty, k, m, total_rows, false).is_some()
 }
 
 fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
@@ -139,7 +189,7 @@ pub fn gemv_sets(
     y_row_stride: Option<usize>,
 ) -> Result<()> {
     ensure!((1..=4).contains(&sets.len()), "GEMV of {} sets", sets.len());
-    ensure!((1..=GEMV_MAX_ROWS).contains(&m), "GEMV of {m} rows");
+    ensure!((1..=GEMV_MAX_ROWS_WIDE).contains(&m), "GEMV of {m} rows");
     ensure!(x.dtype() == DType::BF16, "GGUF GEMV input is {:?}", x.dtype());
     let w0 = sets[0].0;
     let k = w0.cols;
@@ -161,7 +211,7 @@ pub fn gemv_sets(
     let w_aligned4 = sets.iter().all(|(w, _)| w.t.binding().1.is_multiple_of(4));
     let g16_sel = if g16_kernels_enabled()
         && split == 1
-        && total_rows >= 32
+        && (total_rows >= 32 || m > GEMV_MAX_ROWS)
         && ctx.max_workgroup_invocations() >= 256
         && x_row_stride.is_multiple_of(4)
         && x.binding().1.is_multiple_of(4)
@@ -670,7 +720,7 @@ pub fn moe_down(
         (n, true, 8)
     } else if g16_kernels_enabled()
         && ff == 512
-        && m <= 4
+        && m <= GEMV_MAX_ROWS_WIDE
         && !old_moe()
         && down.ty == GgmlType::Q8_0
     {
@@ -1824,8 +1874,10 @@ pub fn sgemm_part(
     } else {
         sgemm_name(w.ty, small)
     }
-        .ok_or_else(|| anyhow::anyhow!("no qg_sgemm kernel for {:?}", w.ty))?;
-    sgemm_part_dispatch(ctx, pass, name, small, x, w, y, m, ldx, ldy, y_col_off, out_bf16)
+    .ok_or_else(|| anyhow::anyhow!("no qg_sgemm kernel for {:?}", w.ty))?;
+    sgemm_part_dispatch(
+        ctx, pass, name, small, x, w, y, m, ldx, ldy, y_col_off, out_bf16,
+    )
 }
 
 #[cfg(test)]
@@ -1850,7 +1902,9 @@ fn sgemm_part_m8_f16(
     let small = n.div_ceil(128) * m.div_ceil(64) < 16 && k >= 256;
     let name = sgemm_m8_f16_name(w.ty, small)
         .ok_or_else(|| anyhow::anyhow!("no qg_sgemm_f16_m8 kernel for {:?}", w.ty))?;
-    sgemm_part_dispatch(ctx, pass, name, small, x, w, y, m, ldx, ldy, y_col_off, out_bf16)
+    sgemm_part_dispatch(
+        ctx, pass, name, small, x, w, y, m, ldx, ldy, y_col_off, out_bf16,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1920,7 +1974,14 @@ pub fn hc_read_gguf(
     w_bias: f32,
     m: usize,
 ) -> Result<()> {
-    ensure!((1..=4).contains(&m), "fused hc read of {m} rows");
+    let down_q8_r1 =
+        down.ty == GgmlType::Q8_0 && ctx.matrix_units() && ctx.shader_int8();
+    let max_m = if down_q8_r1 && up.ty == GgmlType::Bf16 {
+        GEMV_MAX_ROWS_WIDE
+    } else {
+        GEMV_MAX_ROWS
+    };
+    ensure!((1..=max_m).contains(&m), "fused hc read of {m} rows (max {max_m})");
     ensure!(g > 0 && h > 0, "hc read of {g} x {h}");
     let wide =
         g.checked_mul(h).ok_or_else(|| anyhow::anyhow!("hc read wide overflow"))?;
@@ -2028,11 +2089,15 @@ pub fn hc_read_gguf(
         "qg_hc_read_down_q8_0_m3",
         "qg_hc_read_down_q8_0_m4",
     ];
-    const DOWN_Q8_R1: [&str; 4] = [
+    const DOWN_Q8_R1: [&str; GEMV_MAX_ROWS_WIDE] = [
         "qg_hc_read_down_q8_0_r1",
         "qg_hc_read_down_q8_0_r1_m2",
         "qg_hc_read_down_q8_0_r1_m3",
         "qg_hc_read_down_q8_0_r1_m4",
+        "qg_hc_read_down_q8_0_r1_m5",
+        "qg_hc_read_down_q8_0_r1_m6",
+        "qg_hc_read_down_q8_0_r1_m7",
+        "qg_hc_read_down_q8_0_r1_m8",
     ];
     const UP_F16: [&str; 4] = [
         "qg_hc_read_up_mix_f16",
@@ -2040,11 +2105,15 @@ pub fn hc_read_gguf(
         "qg_hc_read_up_mix_f16_m3",
         "qg_hc_read_up_mix_f16_m4",
     ];
-    const UP_BF16: [&str; 4] = [
+    const UP_BF16: [&str; GEMV_MAX_ROWS_WIDE] = [
         "qg_hc_read_up_mix_bf16",
         "qg_hc_read_up_mix_bf16_m2",
         "qg_hc_read_up_mix_bf16_m3",
         "qg_hc_read_up_mix_bf16_m4",
+        "qg_hc_read_up_mix_bf16_m5",
+        "qg_hc_read_up_mix_bf16_m6",
+        "qg_hc_read_up_mix_bf16_m7",
+        "qg_hc_read_up_mix_bf16_m8",
     ];
     const UP_Q8: [&str; 4] = [
         "qg_hc_read_up_mix_q8_0",
@@ -2070,8 +2139,6 @@ pub fn hc_read_gguf(
         "qg_hc_read_up_mix_q6_k_m3",
         "qg_hc_read_up_mix_q6_k_m4",
     ];
-    let down_q8_r1 =
-        down.ty == GgmlType::Q8_0 && ctx.matrix_units() && ctx.shader_int8();
     let down_name = match down.ty {
         GgmlType::F16 => DOWN_F16[m - 1],
         GgmlType::Bf16 => DOWN_BF16[m - 1],
@@ -2173,7 +2240,7 @@ pub fn hc_up_mix_prefill_bf16(
         .ok_or_else(|| anyhow::anyhow!("hc prefill up wide overflow"))?;
     ensure!(
         h > 0
-            && h.is_multiple_of(32)
+            && h.is_multiple_of(64)
             && r > 0
             && r.is_multiple_of(16)
             && up.rows == wide,
@@ -2220,7 +2287,7 @@ pub fn hc_up_mix_prefill_bf16(
         &[act.binding(), up.t.binding(), hyper_n.binding(), mixed.binding()],
         &[&u32_bytes(m), &u32_bytes(h), &u32_bytes(g), &u32_bytes(r)],
         Grid::Threadgroups {
-            groups: (h / 32, m.div_ceil(32), 1),
+            groups: (h / 64, m.div_ceil(32), 1),
             threadgroup: (128, 1, 1),
         },
     )
