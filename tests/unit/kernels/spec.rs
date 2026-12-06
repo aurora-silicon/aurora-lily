@@ -90,3 +90,29 @@ fn copy_row_reads_a_gpu_supplied_index() {
     pass.commit_wait().expect("run");
     assert_eq!(dst.to_u32().expect("dst"), src[words..2 * words].to_vec());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn draft_gate_indirect_matches_thresholds() {
+    let ctx = MetalContext::new().expect("metal context");
+    let cases: [(&[f32], usize, u32); 5] = [
+        (&[0.05, 0.45, 0.35, 0.50], 2, 123),
+        (&[0.05, 0.39, 0.90, 0.90], 2, 0),
+        (&[0.05, 0.40, 0.30, 0.10], 3, 123),
+        (&[0.05, 0.80, 0.29, 0.90], 3, 0),
+        (&[0.05, f32::NAN, 0.90, 0.90], 2, 0),
+    ];
+    for (probs, step_i, expect_x) in cases {
+        let probs_t = Tensor::from_f32(&ctx, probs, &[probs.len()]).expect("probs");
+        let ind = Tensor::zeros(&ctx, &[3], DType::U32).expect("ind");
+        let pass = ctx.begin().expect("pass");
+        spec_draft_gate_indirect(&ctx, &pass, &probs_t, step_i, 123, 0.4, 0.3, &ind)
+            .expect("gate");
+        pass.commit_wait().expect("run");
+        assert_eq!(
+            ind.to_u32().expect("read"),
+            vec![expect_x, 1, 1],
+            "probs={probs:?} step={step_i}"
+        );
+    }
+}

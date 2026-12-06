@@ -1333,6 +1333,20 @@ fn conv_window_rollback_matches_prefix_window() {
                 .expect("rollback");
             pass.commit_wait().expect("commit");
             assert_eq!(rolled.to_f32().expect("read"), expected, "S={s} n={n}");
+
+            // When skip_n == m, n == m leaves a pre-populated window untouched,
+            // while n < m rewinds it to the prefix window.
+            let sentinel = vec![42.0f32; c * s];
+            let skipped = Tensor::from_f32_as_bf16(&ctx, &sentinel, &[c, s]).expect("skip");
+            let pass = ctx.begin().expect("pass");
+            conv_window_rollback_if_lt(&ctx, &pass, &t_win0, &t_x, &skipped, n, m)
+                .expect("rollback_if_lt");
+            pass.commit_wait().expect("commit");
+            if n >= m {
+                assert_eq!(skipped.to_f32().expect("read"), sentinel, "S={s} n={n} skip");
+            } else {
+                assert_eq!(skipped.to_f32().expect("read"), expected, "S={s} n={n} rewind");
+            }
         }
     }
 }

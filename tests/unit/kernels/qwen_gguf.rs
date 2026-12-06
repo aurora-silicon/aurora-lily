@@ -1898,6 +1898,20 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_hc_read_up_mix_bf16_m8",
         "qg_hc_inject_rmsnorm_inj_q8_0",
         "qg_rmsnorm_grouped_inj_q8_0",
+        "qg_hc_inject_rmsnorm_fast",
+        "qg_rmsnorm_grouped_fast",
+        "qg_hc_down_silu_q8_0_i8_m3",
+        "qg_hc_down_silu_q8_0_i8_m4",
+        "qg_hc_down_silu_q8_0_i8_m6",
+        "qg_hc_down_silu_q8_0_i8_m8",
+        "qg_hc_up_mix_hn_q8_0_i8_m3",
+        "qg_hc_up_mix_hn_q8_0_i8_m4",
+        "qg_hc_up_mix_hn_q8_0_i8_m6",
+        "qg_hc_up_mix_hn_q8_0_i8_m8",
+        "qg_quantize_affine_q4_g64_q6_k",
+        "qg_quantize_affine_q4_g64_q8_0",
+        "qg_quantize_affine_q4_g64_bf16",
+        "qg_quantize_affine_q4_g64_f16",
         "qg_moe_combine_vec8",
         "qg_sgemm_moe_gate_up_iq2_xxs",
         "qg_sgemm_moe_gate_up_iq1_m",
@@ -5857,5 +5871,165 @@ fn moe_grouped_sgemm_bm8_64_covers_all_types_skipped_expert_and_overflow() {
     }
     for (idx, &v) in sc_s.down.to_f32().unwrap().iter().enumerate() {
         assert_eq!(v, 0.0, "bm8_64 skipped expert sc.down[{idx}] must be zero");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quantize_affine_q4_g64_roundtrips_all_supported_types() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x51a4_0064);
+    let (rows, cols) = (37usize, 512usize);
+    let (x_cpu, x_gpu) = bf16_input(&ctx, &mut rng, cols);
+    for ty in [GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Bf16, GgmlType::F16] {
+        let raw = random_blocks(&mut rng, ty, rows * cols);
+        let w_cpu = decode(ty, &raw);
+        let qw = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
+        let q4 = quantize_affine_q4_g64(&ctx, &qw).unwrap();
+        assert_eq!(q4.bits, 4);
+        assert_eq!(q4.group_size, 64);
+        assert_eq!(q4.out_features(), rows);
+        assert_eq!(q4.in_features(), cols);
+
+        let y_q4 = Tensor::zeros(&ctx, &[rows], DType::F32).unwrap();
+        run(&ctx, |p| {
+            crate::kernels::quant::gemv_quant(&ctx, p, &q4, &x_gpu, &y_q4).unwrap();
+        });
+        let got = y_q4.to_f32().unwrap();
+
+        let mut ref_norm = 0.0f32;
+        let mut err_norm = 0.0f32;
+        for r in 0..rows {
+            // Exact CPU affine-Q4 (group_size = 64) reference over CPU-decoded weights.
+            let mut expected_q4 = 0.0f32;
+            for g in 0..(cols / 64) {
+                let slice = &w_cpu[r * cols + g * 64..r * cols + (g + 1) * 64];
+                let mn = slice.iter().copied().fold(f32::INFINITY, f32::min);
+                let mx = slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let bias = bf16::from_f32(mn).to_f32();
+                let scale = bf16::from_f32((mx - bias).max(0.0) / 15.0).to_f32();
+                let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                for (j, &v) in slice.iter().enumerate() {
+                    let q = ((v - bias) * inv).round_ties_even().clamp(0.0, 15.0);
+                    let wq = scale * q + bias;
+                    expected_q4 += wq * x_cpu[g * 64 + j];
+                }
+            }
+            let err = (got[r] - expected_q4).abs();
+            ref_norm += expected_q4 * expected_q4;
+            err_norm += err * err;
+        }
+        let rmse_rel = err_norm.sqrt() / ref_norm.sqrt().max(1e-6);
+        assert!(
+            rmse_rel < 5e-3,
+            "{ty:?} quantize_affine_q4_g64 vs CPU affine-Q4 rel RMSE {rmse_rel:.5}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hc_read_fast_q8_0_matches_unfused_across_m3_to_m8() {
+    let ctx = ctx();
+    if !ctx.shader_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x4c_fa57);
+    let (h, g, r_dim) = (256usize, 4usize, 64usize);
+    let wide = g * h;
+    let (eps, w_bias) = (1e-6f32, 1.0f32);
+    let inv_g = 1.0f32 / g as f32;
+    let (_, norm_t) = bf16_input(&ctx, &mut rng, wide);
+    let down_raw = random_blocks(&mut rng, GgmlType::Q8_0, r_dim * wide);
+    let inj_raw = random_blocks(&mut rng, GgmlType::Q8_0, g * wide);
+    let up_raw = random_blocks(&mut rng, GgmlType::Q8_0, wide * r_dim);
+    let down = QWeight::from_bytes(&ctx, &down_raw, GgmlType::Q8_0, wide, r_dim).unwrap();
+    let inj = QWeight::from_bytes(&ctx, &inj_raw, GgmlType::Q8_0, wide, g).unwrap();
+    let up = QWeight::from_bytes(&ctx, &up_raw, GgmlType::Q8_0, r_dim, wide).unwrap();
+
+    for m in [3usize, 4, 5, 6, 8] {
+        for with_branch in [false, true] {
+            let (hyper_v, hyper_ref) = bf16_input(&ctx, &mut rng, m * wide);
+            let hyper_fast = Tensor::from_f32_as_bf16(&ctx, &hyper_v, &[m, wide]).unwrap();
+            let (_, branch) = bf16_input(&ctx, &mut rng, m * h);
+            let (prev_inj_v, out_inj_ref) = bf16_input(&ctx, &mut rng, m * g);
+            let out_inj_fast =
+                Tensor::from_f32_as_bf16(&ctx, &prev_inj_v, &[m, g]).unwrap();
+
+            // Reference: exact unfused BF16-`out_hn` HC pipeline.
+            let hn_ref = Tensor::zeros(&ctx, &[m, wide], DType::BF16).unwrap();
+            let down_ref = Tensor::zeros(&ctx, &[m, r_dim], DType::BF16).unwrap();
+            let act_ref = Tensor::zeros(&ctx, &[m, r_dim], DType::BF16).unwrap();
+            let up_ref = Tensor::zeros(&ctx, &[m, wide], DType::BF16).unwrap();
+            let mixed_ref = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                if with_branch {
+                    crate::kernels::hc::hc_inject_bf16(
+                        &ctx, p, &hyper_ref, &branch, &out_inj_ref, h, g,
+                    )
+                    .unwrap();
+                    p.level_barrier(&[&hyper_ref]).unwrap();
+                }
+                crate::kernels::hc::rmsnorm_grouped_bf16(
+                    &ctx, p, &hyper_ref, &norm_t, &hn_ref, h, g, eps, w_bias,
+                )
+                .unwrap();
+                p.level_barrier(&[&hn_ref]).unwrap();
+                gemv(&ctx, p, &down, &hn_ref, &down_ref, m).unwrap();
+                gemv(&ctx, p, &inj, &hn_ref, &out_inj_ref, m).unwrap();
+                p.level_barrier(&[&down_ref, &out_inj_ref]).unwrap();
+                crate::kernels::hc::silu_scaled_bf16(&ctx, p, &down_ref, &act_ref, inv_g)
+                    .unwrap();
+                p.level_barrier(&[&act_ref]).unwrap();
+                gemv(&ctx, p, &up, &act_ref, &up_ref, m).unwrap();
+                p.level_barrier(&[&up_ref]).unwrap();
+                crate::kernels::hc::hc_mix_bf16(&ctx, p, &up_ref, &hn_ref, &mixed_ref, h, g)
+                    .unwrap();
+            });
+
+            let out_hn = Tensor::zeros(&ctx, &[m, wide], DType::BF16).unwrap();
+            let out_act = Tensor::zeros(&ctx, &[m, r_dim], DType::BF16).unwrap();
+            let mixed_fast = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                hc_read_fast_q8_0(
+                    &ctx,
+                    p,
+                    &hyper_fast,
+                    with_branch.then_some(&branch),
+                    &norm_t,
+                    &down,
+                    Some(&inj),
+                    &up,
+                    &out_hn,
+                    &out_act,
+                    &out_inj_fast,
+                    &mixed_fast,
+                    h,
+                    g,
+                    eps,
+                    w_bias,
+                    m,
+                )
+                .unwrap();
+            });
+
+            assert_close(
+                &mixed_fast.to_f32().unwrap(),
+                &mixed_ref.to_f32().unwrap(),
+                5e-3,
+                5e-3,
+            );
+            assert_close(
+                &out_inj_fast.to_f32().unwrap(),
+                &out_inj_ref.to_f32().unwrap(),
+                5e-3,
+                5e-3,
+            );
+            assert_eq!(
+                hyper_fast.to_f32().unwrap(),
+                hyper_ref.to_f32().unwrap(),
+                "hc_read_fast_q8_0 hyper update mismatch m={m} branch={with_branch}"
+            );
+        }
     }
 }

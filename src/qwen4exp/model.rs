@@ -1288,6 +1288,10 @@ pub(super) struct SpecScratch {
     /// U32 control block the GPU fills with the accepted count and what
     /// follows from it (`kernels::spec`), read by the draft pass's dispatches.
     pub(super) ctrl: Tensor,
+    /// U32 `[MAX_DRAFTS * 3]`: indirect dispatch commands for gated draft
+    /// chain LM-head projections (written on GPU when earlier proposals fell
+    /// below the confidence gate).
+    pub(super) draft_indirect: Tensor,
     /// bf16 `[1, G*H]`: the head residual row the chain continues from.
     pub(super) chain_in: Tensor,
 }
@@ -1346,6 +1350,7 @@ impl SpecScratch {
             dists: DraftDists::new(ctx, max_drafts)?,
             mtp_ids: Tensor::zeros(ctx, &[rows], DType::U32)?,
             ctrl: Tensor::zeros(ctx, &[ctrl_words(max_drafts)], DType::U32)?,
+            draft_indirect: Tensor::zeros(ctx, &[max_drafts * 3], DType::U32)?,
             chain_in: Tensor::zeros(ctx, &[1, cfg.hc_width()], DType::BF16)?,
         })
     }
@@ -4351,8 +4356,51 @@ impl Qwen4ExpModel {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
         // GGUF F16/BF16/Q8_0 down + F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K up mixers:
-        // fused read up to four rows (up to eight rows for Q8_0 down +
-        // BF16/Q8_0/Q4_K/Q5_K/Q6_K up on shaderInt8 GPUs).
+        // fast 3-dispatch Q8_0 path (parallel inject+RMSNorm -> fused down/silu
+        // -> fused up/mix over pre-normalized `out.hn`) when supported, else
+        // fused 2-dispatch read.
+        #[cfg(target_os = "linux")]
+        if let Some((down, up, inject)) = hc.gguf_parts()
+            && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+            && {
+                use crate::gguf::GgmlType;
+                down.ty == GgmlType::Q8_0
+                    && up.ty == GgmlType::Q8_0
+                    && inject.is_none_or(|i| i.ty == GgmlType::Q8_0 && i.rows <= 8)
+                    && (3..=crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE).contains(&m)
+                    && h <= 2048
+                    && h.is_multiple_of(32)
+                    && (1..=4).contains(&g)
+                    && down.rows.is_multiple_of(32)
+                    && down.rows <= 512
+                    && ctx.shader_int8()
+                    && hyper.binding().1.is_multiple_of(16)
+                    && hc.norm.binding().1.is_multiple_of(16)
+                    && out.hn.binding().1.is_multiple_of(16)
+                    && prev_branch.is_none_or(|b| b.binding().1.is_multiple_of(16))
+            }
+        {
+            crate::kernels::qwen_gguf::hc_read_fast_q8_0(
+                ctx,
+                pass,
+                hyper,
+                prev_branch,
+                &hc.norm,
+                down,
+                inject,
+                up,
+                &out.hn,
+                &out.act,
+                &out.inj,
+                &out.mixed,
+                h,
+                g,
+                cfg.rms_norm_eps,
+                NORM_WEIGHT_BIAS,
+                m,
+            )?;
+            return pass.level_barrier(&[&out.mixed]);
+        }
         if let Some((down, up, inject)) = hc.gguf_parts()
             && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
             && {

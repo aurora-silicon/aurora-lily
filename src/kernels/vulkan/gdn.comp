@@ -702,6 +702,71 @@ void main() {
 }
 #endif
 
+// Vectorized 4-channel-per-thread causal depthwise conv1d + SiLU decode step
+// for KD == 4 and C % 4 == 0: coalesced 8-byte U32x2 loads/stores across
+// window ([C, 3]), x, w, and dst, bit-identical to conv1d_step_bf16.
+#ifdef KERNEL_conv1d_step_bf16_vec4
+vec4 conv_step_bf4(uvec2 u) {
+    return uintBitsToFloat(uvec4(u.x << 16u, u.x & 0xffff0000u, u.y << 16u, u.y & 0xffff0000u));
+}
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint C = arg_u32(4);
+    const uint c4 = thread_position_in_grid.x;
+    const uint c0 = 4u * c4;
+    if (c0 >= C) return;
+    const uint64_t win_p = arg(0) + 24u * uint64_t(c4);
+    const uint64_t col_off = 2u * uint64_t(c0);
+    const uint64_t row_step = 2u * uint64_t(C);
+    const uvec2 u0 = U32x2(win_p).v[0];
+    const uvec2 u1 = U32x2(win_p).v[1];
+    const uvec2 u2 = U32x2(win_p).v[2];
+    const uvec2 x_bits = U32x2(arg(1) + col_off).v[0];
+    const uint64_t w_p = arg(2) + col_off;
+    const vec4 w0 = conv_step_bf4(U32x2(w_p).v[0]);
+    const vec4 w1 = conv_step_bf4(U32x2(w_p + row_step).v[0]);
+    const vec4 w2 = conv_step_bf4(U32x2(w_p + 2u * row_step).v[0]);
+    const vec4 w3 = conv_step_bf4(U32x2(w_p + 3u * row_step).v[0]);
+    const vec4 v0 = uintBitsToFloat(uvec4(
+        (u0.x & 0xffffu) << 16u,
+        u0.y & 0xffff0000u,
+        (u1.y & 0xffffu) << 16u,
+        u2.x & 0xffff0000u
+    ));
+    const vec4 v1 = uintBitsToFloat(uvec4(
+        u0.x & 0xffff0000u,
+        (u1.x & 0xffffu) << 16u,
+        u1.y & 0xffff0000u,
+        (u2.y & 0xffffu) << 16u
+    ));
+    const vec4 v2 = uintBitsToFloat(uvec4(
+        (u0.y & 0xffffu) << 16u,
+        u1.x & 0xffff0000u,
+        (u2.x & 0xffffu) << 16u,
+        u2.y & 0xffff0000u
+    ));
+    const vec4 xc = conv_step_bf4(x_bits);
+    precise vec4 acc = vec4(0.0);
+    acc += v0 * w0;
+    acc += v1 * w1;
+    acc += v2 * w2;
+    acc += xc * w3;
+    precise vec4 y = acc / (vec4(1.0) + exp(-acc));
+    U32x2(arg(3) + col_off).v[0] = uvec2(
+        uint(bf16_bits(y.x)) | (uint(bf16_bits(y.y)) << 16u),
+        uint(bf16_bits(y.z)) | (uint(bf16_bits(y.w)) << 16u)
+    );
+    const uint x0 = x_bits.x & 0xffffu;
+    const uint x1 = x_bits.x >> 16u;
+    const uint x2 = x_bits.y & 0xffffu;
+    const uint x3 = x_bits.y >> 16u;
+    U32x2 dst_w = U32x2(win_p);
+    dst_w.v[0] = uvec2((u0.x >> 16u) | ((u0.y & 0xffffu) << 16u), x0 | ((u1.x & 0xffffu) << 16u));
+    dst_w.v[1] = uvec2((u1.x >> 16u) | (x1 << 16u), (u1.y >> 16u) | ((u2.x & 0xffffu) << 16u));
+    dst_w.v[2] = uvec2(x2 | ((u2.y & 0xffffu) << 16u), (u2.y >> 16u) | (x3 << 16u));
+}
+#endif
+
 // Rewinds a conv window: `win_out` becomes the window after only the first
 // `n` rows of `x` followed `win_in`.
 #ifdef KERNEL_conv_window_rollback_bf16
@@ -715,6 +780,78 @@ void main() {
         if (i < S) value = win_in.v[c * S + i];
         else value = U16(arg(1) + 2 * (uint64_t(i - S) * C)).v[c];
         win_out.v[c * S + s] = value;
+    }
+}
+#endif
+
+// Vectorized 4-channel-per-thread conv window rollback with optional full-step
+// skip (`skip_n != 0 && n >= skip_n` leaves `win_out` untouched when the verify
+// pass already wrote the full-length window).
+#ifdef KERNEL_conv_window_rollback_vec4_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint n = arg_u32(5);
+    const uint skip_n = arg_u32(6);
+    if (skip_n != 0u && n >= skip_n) return;
+    const uint C = arg_u32(3);
+    const uint S = arg_u32(4);
+    const uint c4 = thread_position_in_grid.x;
+    const uint c0 = 4u * c4;
+    if (c0 >= C) return;
+    const uint64_t win_in_p = arg(0);
+    const uint64_t x_p = arg(1);
+    const uint64_t win_out_p = arg(2);
+    if (S == 3u) {
+        // 4 channels x 3 taps = 12 BF16 values = 24 bytes (8-byte aligned).
+        u16vec4 r[3];
+        [[unroll]] for (uint s = 0u; s < 3u; ++s) {
+            const uint i = n + s;
+            if (i < 3u) {
+                U16 win_in = U16(win_in_p);
+                r[s] = u16vec4(
+                    win_in.v[c0 * 3u + i],
+                    win_in.v[(c0 + 1u) * 3u + i],
+                    win_in.v[(c0 + 2u) * 3u + i],
+                    win_in.v[(c0 + 3u) * 3u + i]
+                );
+            } else {
+                const uvec2 xv = U32x2(x_p + 2u * (uint64_t(i - 3u) * uint64_t(C) + uint64_t(c0))).v[0];
+                r[s] = u16vec4(
+                    uint16_t(xv.x & 0xffffu),
+                    uint16_t(xv.x >> 16u),
+                    uint16_t(xv.y & 0xffffu),
+                    uint16_t(xv.y >> 16u)
+                );
+            }
+        }
+        const uint w0 = uint(r[0].x) | (uint(r[1].x) << 16u);
+        const uint w1 = uint(r[2].x) | (uint(r[0].y) << 16u);
+        const uint w2 = uint(r[1].y) | (uint(r[2].y) << 16u);
+        const uint w3 = uint(r[0].z) | (uint(r[1].z) << 16u);
+        const uint w4 = uint(r[2].z) | (uint(r[0].w) << 16u);
+        const uint w5 = uint(r[1].w) | (uint(r[2].w) << 16u);
+        U32x2 dst = U32x2(win_out_p + 24u * uint64_t(c4));
+        dst.v[0] = uvec2(w0, w1);
+        dst.v[1] = uvec2(w2, w3);
+        dst.v[2] = uvec2(w4, w5);
+        return;
+    }
+    U16 win_in = U16(win_in_p);
+    U16 win_out = U16(win_out_p);
+    for (uint s = 0u; s < S; ++s) {
+        const uint i = n + s;
+        if (i < S) {
+            win_out.v[c0 * S + s] = win_in.v[c0 * S + i];
+            win_out.v[(c0 + 1u) * S + s] = win_in.v[(c0 + 1u) * S + i];
+            win_out.v[(c0 + 2u) * S + s] = win_in.v[(c0 + 2u) * S + i];
+            win_out.v[(c0 + 3u) * S + s] = win_in.v[(c0 + 3u) * S + i];
+        } else {
+            const uvec2 xv = U32x2(x_p + 2u * (uint64_t(i - S) * uint64_t(C) + uint64_t(c0))).v[0];
+            win_out.v[c0 * S + s] = uint16_t(xv.x & 0xffffu);
+            win_out.v[(c0 + 1u) * S + s] = uint16_t(xv.x >> 16u);
+            win_out.v[(c0 + 2u) * S + s] = uint16_t(xv.y & 0xffffu);
+            win_out.v[(c0 + 3u) * S + s] = uint16_t(xv.y >> 16u);
+        }
     }
 }
 #endif

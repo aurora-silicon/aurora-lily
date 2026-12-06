@@ -86,11 +86,11 @@ fn g16_gemv_name(
         GgmlType::Q5K if k.is_multiple_of(256) => (1, 32, 256),
         GgmlType::Q6K if k.is_multiple_of(256) => (2, 32, 256),
         GgmlType::Q8_0 if k.is_multiple_of(32) && shader_int8 => {
-            let tg = if (2..=4).contains(&m) { 128 } else { 256 };
+            let tg = if (2..=6).contains(&m) { 128 } else { 256 };
             (6, 16, tg)
         }
         GgmlType::Q8_0 if k.is_multiple_of(32) => {
-            let tg = if (2..=4).contains(&m) { 128 } else { 256 };
+            let tg = if (2..=6).contains(&m) { 128 } else { 256 };
             (3, 16, tg)
         }
         GgmlType::Bf16
@@ -185,6 +185,73 @@ pub fn gemv_sets(
     x_row_stride: usize,
     y_row_stride: Option<usize>,
 ) -> Result<()> {
+    gemv_sets_inner(ctx, pass, x, sets, m, x_row_stride, y_row_stride, None)
+}
+
+/// Workgroup count on the X axis for [`gemv_sets_indirect`].
+#[cfg(target_os = "linux")]
+pub fn gemv_sets_groups_x(
+    ctx: &MetalContext,
+    x: &Tensor,
+    sets: &[(&QWeight, &Tensor)],
+    m: usize,
+    x_row_stride: usize,
+) -> Result<usize> {
+    let w0 = sets[0].0;
+    let k = w0.cols;
+    let tasks = k / 32;
+    let mut width = 32;
+    while width > tasks {
+        width /= 2;
+    }
+    let total_rows: usize = sets.iter().map(|(w, _)| w.rows).sum();
+    let split = if total_rows < 1024 * width / 32 && tasks >= 128 { 8 } else { 1 };
+    let w_aligned4 = sets.iter().all(|(w, _)| w.t.binding().1.is_multiple_of(4));
+    let g16_sel = if g16_kernels_enabled()
+        && split == 1
+        && (total_rows >= 32 || m > GEMV_MAX_ROWS)
+        && ctx.max_workgroup_invocations() >= 256
+        && x_row_stride.is_multiple_of(4)
+        && x.binding().1.is_multiple_of(4)
+    {
+        g16_gemv_name(w0.ty, k, m, total_rows, w_aligned4, ctx.shader_int8())
+    } else {
+        None
+    };
+    let rows_per_tg = match g16_sel {
+        Some((_, r, _)) => r,
+        None => if split > 1 { 32 / width } else { 8 * (32 / width) },
+    };
+    Ok(sets.iter().map(|(w, _)| w.rows.div_ceil(rows_per_tg)).sum())
+}
+
+/// [`gemv_sets`] dispatched via a GPU indirect command buffer.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_sets_indirect(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    sets: &[(&QWeight, &Tensor)],
+    m: usize,
+    x_row_stride: usize,
+    y_row_stride: Option<usize>,
+    indirect: &Tensor,
+) -> Result<()> {
+    gemv_sets_inner(ctx, pass, x, sets, m, x_row_stride, y_row_stride, Some(indirect))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemv_sets_inner(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    sets: &[(&QWeight, &Tensor)],
+    m: usize,
+    x_row_stride: usize,
+    y_row_stride: Option<usize>,
+    indirect: Option<&Tensor>,
+) -> Result<()> {
     ensure!((1..=4).contains(&sets.len()), "GEMV of {} sets", sets.len());
     ensure!((1..=GEMV_MAX_ROWS_WIDE).contains(&m), "GEMV of {m} rows");
     ensure!(x.dtype() == DType::BF16, "GGUF GEMV input is {:?}", x.dtype());
@@ -248,24 +315,39 @@ pub fn gemv_sets(
         None => gemv_name(w0.ty, m)?,
     };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    let p_k = u32_bytes(k);
+    let p_rb0 = row_bytes(0);
+    let p_rb1 = row_bytes(1);
+    let p_rb2 = row_bytes(2);
+    let p_rb3 = row_bytes(3);
+    let p_r0 = rows(0);
+    let p_r1 = rows(1);
+    let p_r2 = rows(2);
+    let p_r3 = rows(3);
+    let p_xs = u32_bytes(x_row_stride);
+    let p_ys = u32_bytes(y_row_stride.unwrap_or(0));
+    let p_bf = u32_bytes(bf_mask);
+    let p_sp = u32_bytes(split);
+    let params: [&[u8]; 13] = [
+        &p_k, &p_rb0, &p_rb1, &p_rb2, &p_rb3, &p_r0, &p_r1, &p_r2, &p_r3, &p_xs,
+        &p_ys, &p_bf, &p_sp,
+    ];
+    #[cfg(target_os = "linux")]
+    if let Some(ind) = indirect {
+        return pass.dispatch_indirect_at(
+            &pipeline,
+            &bindings,
+            &params,
+            ind.binding(),
+            (groups, 1, 1),
+            (tg_threads, 1, 1),
+        );
+    }
+    let _ = indirect;
     pass.dispatch_at(
         &pipeline,
         &bindings,
-        &[
-            &u32_bytes(k),
-            &row_bytes(0),
-            &row_bytes(1),
-            &row_bytes(2),
-            &row_bytes(3),
-            &rows(0),
-            &rows(1),
-            &rows(2),
-            &rows(3),
-            &u32_bytes(x_row_stride),
-            &u32_bytes(y_row_stride.unwrap_or(0)),
-            &u32_bytes(bf_mask),
-            &u32_bytes(split),
-        ],
+        &params,
         Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (tg_threads, 1, 1) },
     )
 }
@@ -737,7 +819,7 @@ pub fn moe_down(
             GgmlType::Iq4Xs => "qg_g16_moe_down2_iq4_xs",
             _ => unreachable!(),
         };
-        (n, false, 4)
+        (n, false, 8)
     } else if ff == 512 && m <= 4 && !old_moe() {
         let n = match down.ty {
             GgmlType::Q2K => "qg_moe_down2_q2_k",
@@ -794,18 +876,7 @@ pub fn moe_down(
         None => (out, scores),
     };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
-    let tg_threads = if matches!(
-        name,
-        "qg_g16_moe_down2_q8_0"
-            | "qg_g16_moe_down2_q8_0_i8"
-            | "qg_g16_moe_down2_q4_k"
-            | "qg_g16_moe_down2_q5_k"
-            | "qg_g16_moe_down2_iq4_xs"
-    ) {
-        128
-    } else {
-        256
-    };
+    let tg_threads = 256;
     pass.dispatch_at(
         &pipeline,
         &[
@@ -961,8 +1032,14 @@ fn dispatch_moe_group(
     max_wg: usize,
     parallel_scatter: bool,
 ) -> Result<()> {
-    let small = pairs <= 32;
-    let group_wg = if small { 32 } else { ctx.max_workgroup_invocations().min(max_wg) };
+    let small = pairs <= 64;
+    let group_wg = if pairs <= 32 {
+        32
+    } else if small {
+        64
+    } else {
+        ctx.max_workgroup_invocations().min(max_wg)
+    };
     if let Some(table) = slot_of {
         ensure!(
             table.dtype() == DType::U32 && table.numel() >= experts,
@@ -2423,7 +2500,7 @@ pub fn hc_read_gguf(
     };
     let pipeline = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;
     let down_groups =
-        if down.ty == GgmlType::Q8_0 && (!down_q8_r1 || (2..=4).contains(&m)) {
+        if down.ty == GgmlType::Q8_0 && !down_q8_r1 {
             (r + ni).div_ceil(2)
         } else {
             r + ni
@@ -2817,6 +2894,205 @@ pub fn rmsnorm_grouped_inj_q8_0(
             &w_bias.to_ne_bytes(),
         ],
         Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// Requantizes a GGUF matrix (`Q6_K`, `Q8_0`, `BF16`, or `F16`) on the GPU
+/// into an affine 4-bit [`crate::weights::QuantWeights`] (`group_size = 64`),
+/// used to give GGUF checkpoints a fast 4-bit draft LM head at load time.
+#[cfg(target_os = "linux")]
+pub fn quantize_affine_q4_g64(
+    ctx: &MetalContext,
+    w: &QWeight,
+) -> Result<crate::weights::QuantWeights> {
+    ensure!(
+        w.cols > 0 && w.cols.is_multiple_of(64),
+        "quantize_affine_q4_g64 requires cols % 64 == 0 (got {})",
+        w.cols
+    );
+    let kernel = match w.ty {
+        GgmlType::Q6K => {
+            ensure!(
+                w.cols.is_multiple_of(256),
+                "Q6_K quantize_affine_q4_g64 requires cols % 256 == 0 (got {})",
+                w.cols
+            );
+            "qg_quantize_affine_q4_g64_q6_k"
+        }
+        GgmlType::Q8_0 => "qg_quantize_affine_q4_g64_q8_0",
+        GgmlType::Bf16 => "qg_quantize_affine_q4_g64_bf16",
+        GgmlType::F16 => "qg_quantize_affine_q4_g64_f16",
+        other => anyhow::bail!("quantize_affine_q4_g64 unsupported type {other:?}"),
+    };
+    let groups = w.cols / 64;
+    let words = w.cols / 8;
+    let codes = Tensor::zeros(ctx, &[w.rows, words], DType::U32)?;
+    let scales = Tensor::zeros(ctx, &[w.rows, groups], DType::BF16)?;
+    let biases = Tensor::zeros(ctx, &[w.rows, groups], DType::BF16)?;
+    let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
+    let pass = ctx.begin_concurrent()?;
+    pass.dispatch_at(
+        &pipeline,
+        &[w.t.binding(), codes.binding(), scales.binding(), biases.binding()],
+        &[&u32_bytes(w.rows), &u32_bytes(w.cols), &u32_bytes(w.row_bytes)],
+        Grid::Threadgroups {
+            groups: (w.rows.div_ceil(8), groups, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )?;
+    pass.end()?.commit()?.wait()?;
+    Ok(crate::weights::QuantWeights { codes, scales, biases, group_size: 64, bits: 4 })
+}
+
+/// Fast 3-dispatch SIMT Q8_0 hyper-connection read for `m = 1..=8`:
+/// 1. Parallel per-`(row, stream)` optional `hc_inject` + grouped RMSNorm -> `out_hn`
+/// 2. Fused Q8_0 `down` (+ `silu_scaled`) and optional `inject` over `out_hn`
+///    (64t/WG = 32 lanes/row, zero shared memory, zero `barrier()`)
+/// 3. Fused Q8_0 `up` + sigmoid stream mix over `out_act` (`vec4` shared cache)
+///    and `out_hn` (128t/WG = 4 lanes/col, 32 cols/WG).
+/// Avoids recomputing `RMSNorm` 260× per HC and eliminates separate `hc_inject`
+/// and `silu_scaled` dispatches.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn hc_read_fast_q8_0(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    hyper: &Tensor,
+    prev_branch: Option<&Tensor>,
+    norm: &Tensor,
+    down: &QWeight,
+    inject: Option<&QWeight>,
+    up: &QWeight,
+    out_hn: &Tensor,
+    out_act: &Tensor,
+    out_inj: &Tensor,
+    mixed: &Tensor,
+    h: usize,
+    g: usize,
+    eps: f32,
+    w_bias: f32,
+    m: usize,
+) -> Result<()> {
+    let wide = g * h;
+    let r = down.rows;
+    let ni = inject.map_or(0, |w| w.rows);
+    let inv_g = 1.0f32 / g as f32;
+    ensure!(
+        (3..=GEMV_MAX_ROWS_WIDE).contains(&m)
+            && h > 0
+            && h <= 2048
+            && h.is_multiple_of(32)
+            && (1..=4).contains(&g)
+            && r > 0
+            && r <= 512
+            && r.is_multiple_of(32)
+            && ctx.shader_int8()
+            && down.ty == GgmlType::Q8_0
+            && up.ty == GgmlType::Q8_0
+            && down.cols == wide
+            && up.rows == wide
+            && up.cols == r
+            && inject.is_none_or(|w| w.ty == GgmlType::Q8_0 && w.cols == wide && w.rows <= 8),
+        "hc_read_fast_q8_0 invalid shape m={m} h={h} g={g} r={r} ni={ni}"
+    );
+
+    // Step 1: optional hc_inject + grouped RMSNorm -> out_hn
+    if let Some(branch) = prev_branch {
+        let p1 = ctx.pipeline("qg_hc_inject_rmsnorm_fast", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &p1,
+            &[
+                hyper.binding(),
+                branch.binding(),
+                out_inj.binding(),
+                norm.binding(),
+                out_hn.binding(),
+            ],
+            &[
+                &u32_bytes(h),
+                &u32_bytes(g),
+                &eps.to_ne_bytes(),
+                &w_bias.to_ne_bytes(),
+                &inv_g.to_ne_bytes(),
+            ],
+            Grid::Threadgroups { groups: (g, m, 1), threadgroup: (256, 1, 1) },
+        )?;
+        pass.level_barrier(&[hyper, out_hn])?;
+    } else {
+        let p1 = ctx.pipeline("qg_rmsnorm_grouped_fast", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &p1,
+            &[hyper.binding(), norm.binding(), out_hn.binding()],
+            &[
+                &u32_bytes(h),
+                &u32_bytes(g),
+                &eps.to_ne_bytes(),
+                &w_bias.to_ne_bytes(),
+            ],
+            Grid::Threadgroups { groups: (g, m, 1), threadgroup: (256, 1, 1) },
+        )?;
+        pass.level_barrier(&[out_hn])?;
+    }
+
+    // Step 2: fused Q8_0 down (+ silu_scaled) + optional inject over out_hn
+    const DOWN_NAMES: [&str; 6] = [
+        "qg_hc_down_silu_q8_0_i8_m3",
+        "qg_hc_down_silu_q8_0_i8_m4",
+        "qg_hc_down_silu_q8_0_i8_m5",
+        "qg_hc_down_silu_q8_0_i8_m6",
+        "qg_hc_down_silu_q8_0_i8_m7",
+        "qg_hc_down_silu_q8_0_i8_m8",
+    ];
+    let inj_w = inject.unwrap_or(down);
+    let p2 = ctx.pipeline(DOWN_NAMES[m - 3], SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p2,
+        &[
+            out_hn.binding(),
+            down.t.binding(),
+            inj_w.t.binding(),
+            out_act.binding(),
+            out_inj.binding(),
+        ],
+        &[
+            &u32_bytes(wide),
+            &u32_bytes(r),
+            &u32_bytes(ni),
+            &u32_bytes(down.row_bytes),
+            &u32_bytes(inj_w.row_bytes),
+            &inv_g.to_ne_bytes(),
+        ],
+        Grid::Threadgroups {
+            groups: ((r + ni).div_ceil(2), 1, 1),
+            threadgroup: (64, 1, 1),
+        },
+    )?;
+    pass.level_barrier(&[out_act, out_inj])?;
+
+    // Step 3: fused Q8_0 up + sigmoid stream mix over out_act and out_hn
+    const UP_NAMES: [&str; 6] = [
+        "qg_hc_up_mix_hn_q8_0_i8_m3",
+        "qg_hc_up_mix_hn_q8_0_i8_m4",
+        "qg_hc_up_mix_hn_q8_0_i8_m5",
+        "qg_hc_up_mix_hn_q8_0_i8_m6",
+        "qg_hc_up_mix_hn_q8_0_i8_m7",
+        "qg_hc_up_mix_hn_q8_0_i8_m8",
+    ];
+    let p3 = ctx.pipeline(UP_NAMES[m - 3], SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p3,
+        &[out_act.binding(), up.t.binding(), out_hn.binding(), mixed.binding()],
+        &[
+            &u32_bytes(h),
+            &u32_bytes(g),
+            &u32_bytes(r),
+            &u32_bytes(up.row_bytes),
+            &inv_g.to_ne_bytes(),
+        ],
+        Grid::Threadgroups {
+            groups: (h.div_ceil(32), 1, 1),
+            threadgroup: (128, 1, 1),
+        },
     )
 }
 

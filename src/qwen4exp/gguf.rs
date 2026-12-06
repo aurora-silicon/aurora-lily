@@ -2505,7 +2505,7 @@ pub fn load(
         };
         layers.push(l.layer(il, *kind, ple, cached_trunk)?);
     }
-    let mtp = match (&config.mtp, with_mtp) {
+    let mut mtp = match (&config.mtp, with_mtp) {
         (Some(_), true) => Some(Box::new(l.mtp(config.num_hidden_layers)?)),
         _ => None,
     };
@@ -2549,6 +2549,28 @@ pub fn load(
     };
     let lm_head = mapped.lin(&["output.weight"])?;
     lm_head.expect_features(config.vocab_size, config.hidden_size, "output")?;
+    #[cfg(target_os = "linux")]
+    if let (Some(mtp), LinearWeights::Gguf(g)) = (mtp.as_mut(), &lm_head)
+        && expert_cache.is_none()
+        && mtp.lm_head.is_none()
+        && g.parts.len() == 1
+    {
+        let p = &g.parts[0];
+        if matches!(
+            p.ty,
+            GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Bf16 | GgmlType::F16
+        ) && p.cols.is_multiple_of(64)
+            && (p.ty != GgmlType::Q6K || p.cols.is_multiple_of(256))
+        {
+            let draft_bytes =
+                (p.rows * (p.cols / 2) + p.rows * (p.cols / 64) * 4) as u64;
+            if probe_gpu_headroom(ctx, draft_bytes + (512 << 20)).is_ok() {
+                mtp.lm_head = Some(LinearWeights::Affine(
+                    crate::kernels::qwen_gguf::quantize_affine_q4_g64(ctx, p)?,
+                ));
+            }
+        }
+    }
     let final_mixer = l.hc("", "output_hc", false)?;
     drop(mapped);
     let slab =

@@ -91,6 +91,21 @@ pub fn copy_words(
         "copy needs equal, word-sized buffers"
     );
     let words = bytes / 4;
+    #[cfg(target_os = "linux")]
+    if words.is_multiple_of(4)
+        && src.binding().1.is_multiple_of(16)
+        && dst.binding().1.is_multiple_of(16)
+    {
+        let vec4s = words / 4;
+        let threads = vec4s.div_ceil(4);
+        let pipeline = ctx.pipeline("copy_u32x4", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[src.binding(), dst.binding()],
+            &[&u32_bytes(vec4s)],
+            Grid::Threads { grid: (threads, 1, 1), threadgroup: (256.min(threads), 1, 1) },
+        );
+    }
     let pipeline = ctx.pipeline("copy_u32", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,

@@ -38,7 +38,7 @@ use anyhow::{Result, ensure};
 
 use crate::engine::DecodeStateApi;
 use crate::kernels::elementwise::copy_words;
-use crate::kernels::gdn::{GDN_HEAD_DIM, conv_window_rollback};
+use crate::kernels::gdn::{GDN_HEAD_DIM, conv_window_rollback, conv_window_rollback_if_lt};
 use crate::kernels::sample::{
     SamplingParams, draft_params, draft_step, sample_draft_f32, sample_draft_prob_f32,
 };
@@ -256,7 +256,7 @@ pub(super) struct VerifyAhead {
 pub(super) struct SpecAhead {
     /// The sampling and the draw index of the verify pass in flight.
     drawn: Option<(SamplingParams, usize)>,
-    verify: Option<VerifyAhead>,
+    verify: Vec<VerifyAhead>,
 }
 
 impl Qwen4ExpModel {
@@ -515,7 +515,7 @@ impl Qwen4ExpModel {
             );
             ensure!(chain > 0, "the draft pass proposed nothing to verify next");
             #[cfg(target_os = "linux")]
-            self.encode_verify_ahead(ctx, state, s, 1 + chain, accepted + 1)?;
+            self.encode_verify_ahead(ctx, state, s, chain, accepted + 1, &draft)?;
             self.collect_drafts(s, draft, chain, &pending)?
         };
         mark("finished");
@@ -541,62 +541,89 @@ impl Qwen4ExpModel {
         step0: usize,
     ) -> Result<Option<EncodedPass<'a>>> {
         state.ahead.drawn = Some((*params, step0));
-        let Some(ahead) = state.ahead.verify.take() else { return Ok(None) };
-        let same = ahead.pos == state.pos
-            && ahead.conv_slot == state.conv_slot
-            && ahead.m == m
-            && ahead.params == *params
-            && ahead.step0 == step0
-            && ahead.begun == ctx.passes_begun();
-        if same { ahead.pass.attach(ctx).map(Some) } else { Ok(None) }
+        let cached = std::mem::take(&mut state.ahead.verify);
+        let begun_now = ctx.passes_begun();
+        for ahead in cached {
+            let same = ahead.pos == state.pos
+                && ahead.conv_slot == state.conv_slot
+                && ahead.m == m
+                && ahead.params == *params
+                && ahead.step0 == step0
+                && ahead.begun == begun_now;
+            if same {
+                return ahead.pass.attach(ctx).map(Some);
+            }
+        }
+        Ok(None)
     }
 
-    /// Encodes the verify pass of the next step, `m` rows at the state's
-    /// position (already rolled back to the accepted prefix), `fed` draws
-    /// after the last one's first, and keeps it in the state for
-    /// [`Self::verify`]. The draft pass may be running: nothing here writes
-    /// a buffer, and the state and the scratch must already have room, or
-    /// nothing is encoded. Neither under the expert cache, where encoding a
-    /// pass asks for its experts, nor in the per-kernel profile.
+    /// Encodes the verify pass(es) of the next step while the draft pass runs
+    /// on the GPU. For ungated runs this encodes `m = 1 + chain`; when draft
+    /// confidence gating can shorten the next verify pass (`m = 2..=1+chain`),
+    /// it also pre-encodes the shorter row counts while `draft` is still
+    /// running so gated steps avoid a synchronous host-encoding stall.
     #[cfg(target_os = "linux")]
     fn encode_verify_ahead(
         &self,
         ctx: &MetalContext,
         state: &mut DecodeState,
         s: &Scratch,
-        m: usize,
+        chain: usize,
         fed: usize,
+        draft: &PendingPass<'_>,
     ) -> Result<()> {
         mark("ahead");
-        state.ahead.verify = None;
+        state.ahead.verify.clear();
         let Some((params, step0)) = state.ahead.drawn.take() else { return Ok(()) };
         if self.weights.expert_cache.is_some() || ctx.profiling() {
             return Ok(());
         }
+        let max_m = 1 + chain;
         let Some(capacity) = s.prefill.as_ref() else { return Ok(()) };
-        if capacity.m < m || state.pos + m + self.max_drafts() > state.capacity() {
+        if capacity.m < max_m || state.pos + max_m + self.max_drafts() > state.capacity() {
             return Ok(());
         }
         let step0 = step0 + fed;
-        let ps = capacity.rows(m)?;
-        let pass = self
-            .encode_batch(
-                ctx,
-                state,
-                s,
-                &ps,
-                BatchMode::Verify { params: &params, step0 },
-            )?
-            .detach();
-        state.ahead.verify = Some(VerifyAhead {
-            pass,
-            pos: state.pos,
-            conv_slot: state.conv_slot,
-            m,
-            params,
-            step0,
-            begun: ctx.passes_begun(),
-        });
+        let gated = self.draft_gated(chain);
+        let mut encoded_list = Vec::with_capacity(if gated { chain } else { 1 });
+        // Always pre-encode full `1 + chain` first; when gated, also pre-encode
+        // shorter `m` values (starting from `2` upwards, which are the most
+        // common gated lengths) as long as the GPU draft pass is still busy.
+        let mut order = Vec::with_capacity(chain);
+        order.push(max_m);
+        if gated {
+            for m in 2..max_m {
+                order.push(m);
+            }
+        }
+        for (idx, m) in order.into_iter().enumerate() {
+            if idx > 0 && draft.is_done() {
+                break;
+            }
+            let ps = capacity.rows(m)?;
+            let pass = self
+                .encode_batch(
+                    ctx,
+                    state,
+                    s,
+                    &ps,
+                    BatchMode::Verify { params: &params, step0 },
+                )?
+                .detach();
+            encoded_list.push((m, pass));
+        }
+        let begun = ctx.passes_begun();
+        for (m, pass) in encoded_list {
+            state.ahead.verify.push(VerifyAhead {
+                pass,
+                pos: state.pos,
+                conv_slot: state.conv_slot,
+                m,
+                params,
+                step0,
+                begun,
+            });
+        }
         mark("aheaded");
         Ok(())
     }
@@ -615,13 +642,82 @@ impl Qwen4ExpModel {
         sp: &super::model::SpecScratch,
         s: &Scratch,
         wide: bool,
+        gate_step: Option<usize>,
     ) -> Result<Tensor> {
         let vocab = self.config.vocab_size;
         let head = mtp.head(&self.weights.lm_head);
         let narrow = sp.draft_logits.as_ref().filter(|_| !wide);
         let Some(out) = narrow else {
             let logits = sp.logits.view(0, &[1, vocab])?;
-            project_mat(ctx, pass, x, head, &logits, &s.dequant)?;
+            #[cfg(target_os = "linux")]
+            if let Some(step) = gate_step {
+                let ind = sp.draft_indirect.view(step * 3, &[3])?;
+                let x1 = x.view(0, &[x.numel()])?;
+                let out1 = logits.view(0, &[vocab])?;
+                match head {
+                    LinearWeights::Affine(q) => {
+                        let gx = crate::kernels::quant::gemv_quant_groups_x(q)?;
+                        crate::kernels::spec::spec_draft_gate_indirect(
+                            ctx,
+                            pass,
+                            &sp.draft_probs,
+                            step,
+                            gx,
+                            DRAFT_MIN_PROB[1],
+                            DRAFT_MIN_PROB[2],
+                            &ind,
+                        )?;
+                        pass.level_barrier(&[&sp.draft_indirect])?;
+                        crate::kernels::quant::gemv_quant_indirect(
+                            ctx, pass, q, &x1, &out1, &ind,
+                        )?;
+                        pass.level_barrier(&[&logits])?;
+                        return logits.view(0, &[vocab]);
+                    }
+                    LinearWeights::Gguf(g) if g.parts.len() == 1 => {
+                        let p = &g.parts[0];
+                        let gx = crate::kernels::qwen_gguf::gemv_sets_groups_x(
+                            ctx,
+                            x,
+                            &[(p, &logits)],
+                            1,
+                            p.cols,
+                        )?;
+                        crate::kernels::spec::spec_draft_gate_indirect(
+                            ctx,
+                            pass,
+                            &sp.draft_probs,
+                            step,
+                            gx,
+                            DRAFT_MIN_PROB[1],
+                            DRAFT_MIN_PROB[2],
+                            &ind,
+                        )?;
+                        pass.level_barrier(&[&sp.draft_indirect])?;
+                        crate::kernels::qwen_gguf::gemv_sets_indirect(
+                            ctx,
+                            pass,
+                            x,
+                            &[(p, &logits)],
+                            1,
+                            p.cols,
+                            None,
+                            &ind,
+                        )?;
+                        pass.level_barrier(&[&logits])?;
+                        return logits.view(0, &[vocab]);
+                    }
+                    _ => {}
+                }
+            }
+            let _ = gate_step;
+            if let LinearWeights::Affine(q) = head {
+                let x1 = x.view(0, &[x.numel()])?;
+                let out1 = logits.view(0, &[vocab])?;
+                crate::kernels::quant::gemv_quant(ctx, pass, q, &x1, &out1)?;
+            } else {
+                project_mat(ctx, pass, x, head, &logits, &s.dequant)?;
+            }
             pass.level_barrier(&[&logits])?;
             return logits.view(0, &[vocab]);
         };
@@ -632,7 +728,82 @@ impl Qwen4ExpModel {
             out.view(DRAFT_SPECIAL_FROM, &[1, vocab - DRAFT_SPECIAL_FROM])?;
         match (&low, &special) {
             // One dispatch: the GEMV takes both row ranges as sets.
+            (LinearWeights::Affine(l), LinearWeights::Affine(h)) => {
+                let x1 = x.view(0, &[x.numel()])?;
+                let low1 = out.view(0, &[DRAFT_LOW_ROWS])?;
+                let spec1 =
+                    out.view(DRAFT_SPECIAL_FROM, &[vocab - DRAFT_SPECIAL_FROM])?;
+                let pairs = [(l, &low1), (h, &spec1)];
+                #[cfg(target_os = "linux")]
+                if let Some(step) = gate_step {
+                    let ind = sp.draft_indirect.view(step * 3, &[3])?;
+                    let gx = crate::kernels::quant::gemv_quant_sets_groups_x(&x1, &pairs)?;
+                    crate::kernels::spec::spec_draft_gate_indirect(
+                        ctx,
+                        pass,
+                        &sp.draft_probs,
+                        step,
+                        gx,
+                        DRAFT_MIN_PROB[1],
+                        DRAFT_MIN_PROB[2],
+                        &ind,
+                    )?;
+                    pass.level_barrier(&[&sp.draft_indirect])?;
+                    crate::kernels::quant::gemv_quant_sets_indirect(
+                        ctx, pass, &x1, &pairs, &ind,
+                    )?;
+                } else {
+                    crate::kernels::quant::gemv_quant_sets(ctx, pass, &x1, &pairs)?;
+                }
+                #[cfg(not(target_os = "linux"))]
+                crate::kernels::quant::gemv_quant_sets(ctx, pass, &x1, &pairs)?;
+            }
             (LinearWeights::Gguf(l), LinearWeights::Gguf(h)) => {
+                #[cfg(target_os = "linux")]
+                if let Some(step) = gate_step
+                    && l.parts.len() == 1
+                    && h.parts.len() == 1
+                {
+                    let ind = sp.draft_indirect.view(step * 3, &[3])?;
+                    let pairs = [(&l.parts[0], &low_out), (&h.parts[0], &special_out)];
+                    let gx = crate::kernels::qwen_gguf::gemv_sets_groups_x(
+                        ctx,
+                        x,
+                        &pairs,
+                        1,
+                        l.parts[0].cols,
+                    )?;
+                    crate::kernels::spec::spec_draft_gate_indirect(
+                        ctx,
+                        pass,
+                        &sp.draft_probs,
+                        step,
+                        gx,
+                        DRAFT_MIN_PROB[1],
+                        DRAFT_MIN_PROB[2],
+                        &ind,
+                    )?;
+                    pass.level_barrier(&[&sp.draft_indirect])?;
+                    crate::kernels::qwen_gguf::gemv_sets_indirect(
+                        ctx,
+                        pass,
+                        x,
+                        &pairs,
+                        1,
+                        l.parts[0].cols,
+                        None,
+                        &ind,
+                    )?;
+                } else {
+                    crate::moe_ffn::gguf_gemv_sets(
+                        ctx,
+                        pass,
+                        x,
+                        &[(l, &low_out), (h, &special_out)],
+                        1,
+                    )?;
+                }
+                #[cfg(not(target_os = "linux"))]
                 crate::moe_ffn::gguf_gemv_sets(
                     ctx,
                     pass,
@@ -841,26 +1012,28 @@ impl Qwen4ExpModel {
                     let mid = sp.mid[gdn_index].view(0, &[m - 1, per_state])?;
                     copy_row(ctx, &pass, &mid, Arg::Gpu(&accepted), st)?;
                     let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
-                    conv_window_rollback(
+                    conv_window_rollback_if_lt(
                         ctx,
                         &pass,
                         &conv_windows[1 - state.conv_slot],
                         &x,
                         &conv_windows[state.conv_slot],
                         Pos::gpu(&keep_rows, 1, m),
+                        m,
                     )?;
                     gdn_index += 1;
                 }
             }
             if let (Some(pst), Some(x)) = (&state.ple, &sp.ple_conv_in) {
                 let x = prefix_rows(x, m)?;
-                conv_window_rollback(
+                conv_window_rollback_if_lt(
                     ctx,
                     &pass,
                     &pst.conv_windows[1 - state.conv_slot],
                     &x,
                     &pst.conv_windows[state.conv_slot],
                     Pos::gpu(&keep_rows, 1, m),
+                    m,
                 )?;
             }
             pass.level_barrier(&[])?;
@@ -947,6 +1120,7 @@ impl Qwen4ExpModel {
             for (i, (pos, block, count)) in chain_words.iter().enumerate() {
                 // Head: mixer over the last residual row, the head's LM head
                 // (the trunk's, or its 4-bit copy), argmax.
+                let gated = self.draft_gated(chain);
                 self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
                 let logits = self.draft_head_logits(
                     ctx,
@@ -956,6 +1130,7 @@ impl Qwen4ExpModel {
                     sp,
                     s,
                     self.draft_wide(state),
+                    (gated && i >= 2).then_some(i),
                 )?;
                 let out = sp.draft_tokens.view(i, &[1])?;
                 draft_draw(
@@ -967,7 +1142,7 @@ impl Qwen4ExpModel {
                     &head_params,
                     draft_step(draw0 + i),
                     i,
-                    self.draft_gated(chain),
+                    gated,
                 )?;
                 pass.level_barrier(&[&sp.draft_tokens])?;
                 if i + 1 < chain {
@@ -1115,6 +1290,7 @@ impl Qwen4ExpModel {
                 for i in 0..drafts {
                     // Head: mixer over the last residual row, the head's LM
                     // head (the trunk's, or its 4-bit copy), argmax.
+                    let gated = self.draft_gated(drafts);
                     self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
                     let logits = self.draft_head_logits(
                         ctx,
@@ -1124,6 +1300,7 @@ impl Qwen4ExpModel {
                         sp,
                         s,
                         self.draft_wide(state),
+                        (gated && i >= 2).then_some(i),
                     )?;
                     let out = sp.draft_tokens.view(i, &[1])?;
                     draft_draw(
@@ -1135,7 +1312,7 @@ impl Qwen4ExpModel {
                         &head_params,
                         draft_step(draw0 + i),
                         i,
-                        self.draft_gated(drafts),
+                        gated,
                     )?;
                     pass.level_barrier(&[&sp.draft_tokens])?;
                     if i + 1 < drafts {

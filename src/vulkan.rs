@@ -5011,6 +5011,15 @@ impl<'a> PendingPass<'a> {
         self.wait_retain_polled().map(|_| ())
     }
 
+    /// Whether this pass's completion event has already been signaled.
+    pub fn is_done(&self) -> bool {
+        let (event, value) = match &self.done {
+            Some((event, value)) => (event, *value),
+            None => (&self.ctx.fence, self.fence_value),
+        };
+        event.signaled_value() >= value || self.ctx.fault.is_set()
+    }
+
     /// [`Self::wait_polled`], keeping the pass's feedback like
     /// [`Self::wait_retain`].
     pub fn wait_retain_polled(mut self) -> Result<CompletedPass> {

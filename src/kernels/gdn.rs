@@ -733,6 +733,21 @@ pub fn conv_window_rollback<'t>(
     window_out: &Tensor,
     n: impl Into<Pos<'t>>,
 ) -> Result<()> {
+    conv_window_rollback_if_lt(ctx, pass, window_in, x, window_out, n, 0)
+}
+
+/// Like [`conv_window_rollback`], skipping the write when `skip_n > 0` and the
+/// runtime `n >= skip_n` (used when `window_out` already holds the post-verify
+/// window for all `skip_n` rows).
+pub fn conv_window_rollback_if_lt<'t>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    window_in: &Tensor,
+    x: &Tensor,
+    window_out: &Tensor,
+    n: impl Into<Pos<'t>>,
+    skip_n: usize,
+) -> Result<()> {
     let n = n.into();
     ensure!(
         window_in.shape().len() == 2 && x.shape().len() == 2,
@@ -759,6 +774,27 @@ pub fn conv_window_rollback<'t>(
         !(std::ptr::eq(in_buf, out_buf) && in_off == out_off),
         "window buffers must be distinct"
     );
+    #[cfg(target_os = "linux")]
+    if c.is_multiple_of(4)
+        && x.binding().1.is_multiple_of(4)
+        && out_off.is_multiple_of(4)
+    {
+        let c4 = c / 4;
+        let pipeline =
+            ctx.pipeline("conv_window_rollback_vec4_bf16", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_with(
+            &pipeline,
+            &[window_in.binding(), x.binding(), window_out.binding()],
+            &[
+                Param::U32(c as u32),
+                Param::U32(s as u32),
+                n.param(),
+                Param::U32(skip_n as u32),
+            ],
+            Grid::Threads { grid: (c4, 1, 1), threadgroup: (256.min(c4), 1, 1) },
+        );
+    }
+    let _ = skip_n;
     let pipeline =
         ctx.pipeline("conv_window_rollback_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(
@@ -798,7 +834,7 @@ pub fn conv1d_prefill(
     if cfg!(target_os = "linux")
         && kd == 4
         && c.is_multiple_of(4)
-        && m >= 16
+        && m >= 2
         && x.binding().1.is_multiple_of(4)
         && w.binding().1.is_multiple_of(4)
         && out.binding().1.is_multiple_of(4)
@@ -854,6 +890,23 @@ pub fn conv1d_step(
         window.numel()
     );
     ensure!(out.numel() == c, "out numel {} != C {c}", out.numel());
+    #[cfg(target_os = "linux")]
+    if kd == 4
+        && c.is_multiple_of(4)
+        && window.binding().1.is_multiple_of(4)
+        && x.binding().1.is_multiple_of(4)
+        && w.binding().1.is_multiple_of(4)
+        && out.binding().1.is_multiple_of(4)
+    {
+        let c4 = c / 4;
+        let pipeline = ctx.pipeline("conv1d_step_bf16_vec4", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[window.binding(), x.binding(), w.binding(), out.binding()],
+            &[&u32_bytes(c), &u32_bytes(kd)],
+            Grid::Threads { grid: (c4, 1, 1), threadgroup: (256.min(c4), 1, 1) },
+        );
+    }
     let pipeline = ctx.pipeline("conv1d_step_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,

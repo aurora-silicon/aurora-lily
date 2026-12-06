@@ -134,6 +134,7 @@ pub fn hc_inject_bf16(
     );
     let inv_g = 1.0 / groups as f32;
     if cfg!(target_os = "linux")
+        && rows >= 2
         && h.is_multiple_of(8)
         && hyper.binding().1.is_multiple_of(4)
         && branch.binding().1.is_multiple_of(4)
