@@ -1254,6 +1254,48 @@ fn sgemm_moe_down_m8_name(ty: GgmlType) -> Option<&'static str> {
     })
 }
 
+fn sgemm_moe_gate_up_bm8_name(ty: GgmlType, tile_64: bool) -> Option<&'static str> {
+    Some(match (ty, tile_64) {
+        (GgmlType::Iq4Nl, false) => "qg_sgemm_moe_gate_up_iq4_nl_bm8",
+        (GgmlType::Iq4Xs, false) => "qg_sgemm_moe_gate_up_iq4_xs_bm8",
+        (GgmlType::Q4K, false) => "qg_sgemm_moe_gate_up_q4_k_bm8",
+        (GgmlType::Q5K, false) => "qg_sgemm_moe_gate_up_q5_k_bm8",
+        (GgmlType::Q6K, false) => "qg_sgemm_moe_gate_up_q6_k_bm8",
+        (GgmlType::Q8_0, false) => "qg_sgemm_moe_gate_up_q8_0_bm8",
+        (GgmlType::Bf16, false) => "qg_sgemm_moe_gate_up_bf16_bm8",
+        (GgmlType::Iq4Nl, true) => "qg_sgemm_moe_gate_up_iq4_nl_bm8_64",
+        (GgmlType::Iq4Xs, true) => "qg_sgemm_moe_gate_up_iq4_xs_bm8_64",
+        (GgmlType::Q4K, true) => "qg_sgemm_moe_gate_up_q4_k_bm8_64",
+        (GgmlType::Q5K, true) => "qg_sgemm_moe_gate_up_q5_k_bm8_64",
+        (GgmlType::Q6K, true) => "qg_sgemm_moe_gate_up_q6_k_bm8_64",
+        (GgmlType::Q8_0, true) => "qg_sgemm_moe_gate_up_q8_0_bm8_64",
+        (GgmlType::Bf16, true) => "qg_sgemm_moe_gate_up_bf16_bm8_64",
+        _ => return None,
+    })
+}
+
+fn sgemm_moe_down_bm8_name(ty: GgmlType, tile_64: bool) -> Option<&'static str> {
+    Some(match (ty, tile_64) {
+        (GgmlType::Iq4Nl, false) => "qg_sgemm_moe_down_iq4_nl_bm8",
+        (GgmlType::Iq4Xs, false) => "qg_sgemm_moe_down_iq4_xs_bm8",
+        (GgmlType::Q4K, false) => "qg_sgemm_moe_down_q4_k_bm8",
+        (GgmlType::Q5K, false) => "qg_sgemm_moe_down_q5_k_bm8",
+        (GgmlType::Q6K, false) => "qg_sgemm_moe_down_q6_k_bm8",
+        (GgmlType::Q8_0, false) => "qg_sgemm_moe_down_q8_0_bm8",
+        (GgmlType::Mxfp4, false) => "qg_sgemm_moe_down_mxfp4_bm8",
+        (GgmlType::Bf16, false) => "qg_sgemm_moe_down_bf16_bm8",
+        (GgmlType::Iq4Nl, true) => "qg_sgemm_moe_down_iq4_nl_bm8_64",
+        (GgmlType::Iq4Xs, true) => "qg_sgemm_moe_down_iq4_xs_bm8_64",
+        (GgmlType::Q4K, true) => "qg_sgemm_moe_down_q4_k_bm8_64",
+        (GgmlType::Q5K, true) => "qg_sgemm_moe_down_q5_k_bm8_64",
+        (GgmlType::Q6K, true) => "qg_sgemm_moe_down_q6_k_bm8_64",
+        (GgmlType::Q8_0, true) => "qg_sgemm_moe_down_q8_0_bm8_64",
+        (GgmlType::Mxfp4, true) => "qg_sgemm_moe_down_mxfp4_bm8_64",
+        (GgmlType::Bf16, true) => "qg_sgemm_moe_down_bf16_bm8_64",
+        _ => return None,
+    })
+}
+
 /// Whether [`moe_grouped_sgemm`] has non-matrix-unit kernels for `(gate, down)`.
 pub fn moe_grouped_sgemm_supports(gate: GgmlType, down: GgmlType) -> bool {
     sgemm_moe_gate_up_name(gate).is_some() && sgemm_moe_down_name(down).is_some()
@@ -1329,16 +1371,24 @@ pub fn moe_grouped_sgemm_routed(
         sc.down.numel(),
         pairs
     );
-    const TILE_ROWS: usize = 32;
+    let can_m8 = !ctx.matrix_units()
+        && ctx.matrix8_f16()
+        && ctx.max_workgroup_invocations() >= 256;
+    let can_bm8 = can_m8 && ctx.matrix8_bf16();
+    let use_tile_64 = can_bm8
+        && experts.checked_mul(48).is_some_and(|t| pairs >= t)
+        && sgemm_moe_gate_up_bm8_name(gate.ty, true).is_some()
+        && sgemm_moe_down_bm8_name(down.ty, true).is_some();
+    let tile_rows = if use_tile_64 { 64 } else { 32 };
     dispatch_moe_group(
-        ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, TILE_ROWS, 1024, false,
+        ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, tile_rows, 1024, false,
     )?;
     pass.memory_barrier()?;
-    let max_tiles = pairs.div_ceil(TILE_ROWS) + experts;
-    let can_m8 = !ctx.matrix_units() && ctx.matrix8_f16();
-    let gu_name = can_m8
-        .then(|| sgemm_moe_gate_up_m8_name(gate.ty))
+    let max_tiles = pairs.div_ceil(tile_rows) + experts;
+    let gu_name = can_bm8
+        .then(|| sgemm_moe_gate_up_bm8_name(gate.ty, use_tile_64))
         .flatten()
+        .or_else(|| can_m8.then(|| sgemm_moe_gate_up_m8_name(gate.ty)).flatten())
         .or_else(|| sgemm_moe_gate_up_name(gate.ty))
         .ok_or_else(|| {
             anyhow::anyhow!("no sgemm grouped gate/up over {:?}", gate.ty)
@@ -1400,9 +1450,10 @@ pub fn moe_grouped_sgemm_routed(
         },
     )?;
     pass.memory_barrier()?;
-    let down_name = can_m8
-        .then(|| sgemm_moe_down_m8_name(down.ty))
+    let down_name = can_bm8
+        .then(|| sgemm_moe_down_bm8_name(down.ty, use_tile_64))
         .flatten()
+        .or_else(|| can_m8.then(|| sgemm_moe_down_m8_name(down.ty)).flatten())
         .or_else(|| sgemm_moe_down_name(down.ty))
         .ok_or_else(|| anyhow::anyhow!("no sgemm grouped down over {:?}", down.ty))?;
     let down_k = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;

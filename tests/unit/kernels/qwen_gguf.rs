@@ -4120,8 +4120,11 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
         let out_rms = (expect.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
             / expect.len() as f64)
             .sqrt();
+        // Native BF16 operands (7-bit mantissa) across two chained matmuls + SwiGLU
+        // can reach ~0.55% RMS on high-precision Q6_K/Q8_0 weights; keep 0.5% for FP16.
+        let tol = if ctx.matrix8_bf16() { 1.0e-2 } else { 5e-3 };
         assert!(
-            rms <= 5e-3 * out_rms.max(1e-6),
+            rms <= tol * out_rms.max(1e-6),
             "moe_m8 ({gu_ty:?}/{dn_ty:?}): rms {rms} of {out_rms}"
         );
     }
@@ -5379,12 +5382,46 @@ fn moe_grouped_sgemm_m8_preserves_fp16_cancellation_and_subnormal_replay() {
         let w_up = QWeight::from_bytes(&ctx, &up_raw, ty, k, ff).unwrap();
         let w_dn = QWeight::from_bytes(&ctx, &vec![0u8; k * 2 * bb], ty, k, k).unwrap();
         let sc = MoeGroupScratch::new(&ctx, m, experts, k, k).unwrap();
+        let f16_pipe_name = if ty == GgmlType::Q4K {
+            "qg_sgemm_moe_gate_up_q4_k_m8"
+        } else {
+            "qg_sgemm_moe_gate_up_q5_k_m8"
+        };
+        let f16_pipe = ctx.pipeline(f16_pipe_name, SOURCE, MslVersion::V3_1).unwrap();
+        let max_tiles = m.div_ceil(32) + experts;
         run(&ctx, |p| {
-            moe_grouped_sgemm_routed(
-                &ctx, p, &w_gate, &w_up, &w_dn, ff, k, &tx, &tsel, &sc, None, m, used,
-                experts,
-            )
-            .unwrap();
+            dispatch_moe_group(&ctx, p, &tsel, &sc, None, m, experts, experts, 32, 1024, false)
+                .unwrap();
+            p.memory_barrier().unwrap();
+            for (pass_mode, w) in [(0u32, &w_gate), (1u32, &w_up)] {
+                p.dispatch_at(
+                    &f16_pipe,
+                    &[
+                        tx.binding(),
+                        w.t.binding(),
+                        sc.act.binding(),
+                        sc.pairs.binding(),
+                        sc.tiles.binding(),
+                        sc.tile_count.binding(),
+                        sc.act.binding(),
+                    ],
+                    &[
+                        &(ff as u32).to_le_bytes(),
+                        &(k as u32).to_le_bytes(),
+                        &(w.row_bytes as u32).to_le_bytes(),
+                        &(used as u32).to_le_bytes(),
+                        &(k as u32).to_le_bytes(),
+                        &(k as u32).to_le_bytes(),
+                        &pass_mode.to_le_bytes(),
+                    ],
+                    Grid::Threadgroups {
+                        groups: (ff.div_ceil(128), max_tiles, 1),
+                        threadgroup: (256, 1, 1),
+                    },
+                )
+                .unwrap();
+                p.memory_barrier().unwrap();
+            }
         });
         let got_act = sc.act.to_f32().unwrap();
         let g = -0.0625f32;
@@ -5400,6 +5437,7 @@ fn moe_grouped_sgemm_m8_preserves_fp16_cancellation_and_subnormal_replay() {
 
         // 2. Exact zero-weight cancellation with non-FP16-exact d*sc:
         //    d = dm = 1 + 2^-10, sc = 3, m = 9, q = 3 -> (d*3)*3 - d*9 = 0.0.
+        //    Verified on both routed dispatch (native BF16 when matrix8_bf16) and FP16 fallback.
         let mut z_raw = vec![0u8; ff * 2 * bb];
         let d_val = 1.0f32 + 2.0f32.powi(-10);
         for r in 0..ff {
@@ -5424,9 +5462,288 @@ fn moe_grouped_sgemm_m8_preserves_fp16_cancellation_and_subnormal_replay() {
             assert_eq!(
                 got_z[r * k],
                 0.0,
-                "{ty:?} exact zero-weight cancellation failed at r={r}: got={:e}",
+                "{ty:?} routed exact zero-weight cancellation failed at r={r}: got={:e}",
                 got_z[r * k]
             );
         }
+        let sc_zf = MoeGroupScratch::new(&ctx, m, experts, k, k).unwrap();
+        run(&ctx, |p| {
+            dispatch_moe_group(&ctx, p, &tsel, &sc_zf, None, m, experts, experts, 32, 1024, false)
+                .unwrap();
+            p.memory_barrier().unwrap();
+            for (pass_mode, w) in [(0u32, &w_zero), (1u32, &w_up)] {
+                p.dispatch_at(
+                    &f16_pipe,
+                    &[
+                        tx.binding(),
+                        w.t.binding(),
+                        sc_zf.act.binding(),
+                        sc_zf.pairs.binding(),
+                        sc_zf.tiles.binding(),
+                        sc_zf.tile_count.binding(),
+                        sc_zf.act.binding(),
+                    ],
+                    &[
+                        &(ff as u32).to_le_bytes(),
+                        &(k as u32).to_le_bytes(),
+                        &(w.row_bytes as u32).to_le_bytes(),
+                        &(used as u32).to_le_bytes(),
+                        &(k as u32).to_le_bytes(),
+                        &(k as u32).to_le_bytes(),
+                        &pass_mode.to_le_bytes(),
+                    ],
+                    Grid::Threadgroups {
+                        groups: (ff.div_ceil(128), max_tiles, 1),
+                        threadgroup: (256, 1, 1),
+                    },
+                )
+                .unwrap();
+                p.memory_barrier().unwrap();
+            }
+        });
+        let got_zf = sc_zf.act.to_f32().unwrap();
+        for r in 0..m {
+            assert_eq!(
+                got_zf[r * k], 0.0,
+                "{ty:?} FP16 fallback exact zero-weight cancellation failed at r={r}: got={:e}",
+                got_zf[r * k]
+            );
+        }
+    }
+}
+
+#[test]
+fn moe_grouped_sgemm_bm8_64_covers_all_types_skipped_expert_and_overflow() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_f16() || !ctx.matrix8_bf16() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x9464_6401);
+    // m = 70, used = 1, experts = 1 -> pairs = 70 >= 48 * experts, producing one
+    // full 64-row tile plus a 6-row partial tail tile on the native BF16 `_bm8_64` path.
+    let (experts, used, m) = (1usize, 1usize, 70usize);
+    let pairs = m * used;
+    let sel = vec![0u32; pairs];
+    let tsel =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[pairs], DType::U32).unwrap();
+    let scores: Vec<f32> = (0..pairs).map(|_| rng.gen_range(0.1..0.9)).collect();
+    let tsc = Tensor::from_f32(&ctx, &scores, &[pairs]).unwrap();
+
+    for (gu_ty, dn_ty, ff, hidden, down_cols) in [
+        (GgmlType::Iq4Nl, GgmlType::Iq4Nl, 132usize, 288usize, 160usize),
+        (GgmlType::Iq4Xs, GgmlType::Mxfp4, 132, 256, 160),
+        (GgmlType::Q4K, GgmlType::Q5K, 256, 256, 256),
+        (GgmlType::Q6K, GgmlType::Q8_0, 256, 256, 256),
+        (GgmlType::Bf16, GgmlType::Bf16, 132, 288, 160),
+    ] {
+        let gate_raw = random_blocks(&mut rng, gu_ty, experts * ff * hidden);
+        let up_raw = random_blocks(&mut rng, gu_ty, experts * ff * hidden);
+        let down_raw = random_blocks(&mut rng, dn_ty, experts * hidden * down_cols);
+        let w_gate =
+            QWeight::from_bytes(&ctx, &gate_raw, gu_ty, hidden, experts * ff).unwrap();
+        let w_up =
+            QWeight::from_bytes(&ctx, &up_raw, gu_ty, hidden, experts * ff).unwrap();
+        let w_down =
+            QWeight::from_bytes(&ctx, &down_raw, dn_ty, down_cols, experts * hidden).unwrap();
+        let gate_f = decode(gu_ty, &gate_raw);
+        let up_f = decode(gu_ty, &up_raw);
+        let down_f = decode(dn_ty, &down_raw);
+
+        let (x_bf, tx) = bf16_input(&ctx, &mut rng, m * hidden);
+        let (sh_bf, tsh) = bf16_input(&ctx, &mut rng, m * hidden);
+        let sgate: Vec<f32> = (0..m).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let tsg = Tensor::from_f32(&ctx, &sgate, &[m]).unwrap();
+        let out = Tensor::zeros(&ctx, &[m * hidden], DType::BF16).unwrap();
+        let sc = MoeGroupScratch::new(&ctx, pairs, experts, down_cols, hidden).unwrap();
+        run(&ctx, |p| {
+            moe_grouped_sgemm(
+                &ctx,
+                p,
+                &w_gate,
+                &w_up,
+                &w_down,
+                ff,
+                hidden,
+                &tx,
+                &tsel,
+                &tsc,
+                SharedAdd { out: &tsh, gate: &tsg },
+                &out,
+                &sc,
+                None,
+                m,
+                used,
+                experts,
+            )
+            .unwrap();
+        });
+        let got = out.to_f32().unwrap();
+        let mut expect = vec![0.0f32; m * hidden];
+        for r in 0..m {
+            let xr = &x_bf[r * hidden..(r + 1) * hidden];
+            let sg_w = 1.0 / (1.0 + (-sgate[r]).exp());
+            for o in 0..hidden {
+                expect[r * hidden + o] = sg_w * sh_bf[r * hidden + o];
+            }
+            let mut act = vec![0.0f32; down_cols];
+            for f in 0..ff {
+                let g = half::bf16::from_f32(dot(&gate_f[f * hidden..][..hidden], xr)).to_f32();
+                let u = half::bf16::from_f32(dot(&up_f[f * hidden..][..hidden], xr)).to_f32();
+                act[f] = half::bf16::from_f32((g / (1.0 + (-g).exp())) * u).to_f32();
+            }
+            for o in 0..hidden {
+                let d = half::bf16::from_f32(dot(&down_f[o * down_cols..][..down_cols], &act))
+                    .to_f32();
+                expect[r * hidden + o] += scores[r] * d;
+            }
+        }
+        let rms = (got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| f64::from(a - b).powi(2))
+            .sum::<f64>()
+            / got.len() as f64)
+            .sqrt();
+        let out_rms = (expect.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+            / expect.len() as f64)
+            .sqrt();
+        assert!(
+            rms <= 1.2e-2 * out_rms.max(1e-6),
+            "moe_bm8_64 ({gu_ty:?}/{dn_ty:?}): rms {rms} of {out_rms}"
+        );
+    }
+
+    // 2. Q8_0 large-scale FP32 replay on 64-row tile (m = 70, full 64 + 6-row tail):
+    //    d=[1024, 1025, 1], q=[63, -63, 63], x=2 at k=0,32,64 -> 0.0.
+    let (qk, qn) = (128usize, 64usize);
+    let mut q8_raw = vec![0u8; qn * (qk / 32) * 34];
+    q8_raw[0..2].copy_from_slice(&half::f16::from_f32(1024.0).to_bits().to_le_bytes());
+    q8_raw[2] = 63i8 as u8;
+    q8_raw[34..36].copy_from_slice(&half::f16::from_f32(1025.0).to_bits().to_le_bytes());
+    q8_raw[36] = (-63i8) as u8;
+    q8_raw[68..70].copy_from_slice(&half::f16::from_f32(1.0).to_bits().to_le_bytes());
+    q8_raw[70] = 63i8 as u8;
+    let w_q8 = QWeight::from_bytes(&ctx, &q8_raw, GgmlType::Q8_0, qk, qn).unwrap();
+    let w_q8_dn = QWeight::from_bytes(
+        &ctx,
+        &vec![0u8; qk * (qn / 32) * 34],
+        GgmlType::Q8_0,
+        qn,
+        qk,
+    )
+    .unwrap();
+    let mut x_q8 = vec![0.0f32; m * qk];
+    for r in 0..m {
+        x_q8[r * qk] = 2.0;
+        x_q8[r * qk + 32] = 2.0;
+        x_q8[r * qk + 64] = 2.0;
+    }
+    let tx_q8 = Tensor::from_f32_as_bf16(&ctx, &x_q8, &[m * qk]).unwrap();
+    let sc_q8 = MoeGroupScratch::new(&ctx, m, 1, qn, qk).unwrap();
+    run(&ctx, |p| {
+        moe_grouped_sgemm_routed(
+            &ctx, p, &w_q8, &w_q8, &w_q8_dn, qn, qk, &tx_q8, &tsel, &sc_q8, None, m, 1, 1,
+        )
+        .unwrap();
+    });
+    let act_q8 = sc_q8.act.to_f32().unwrap();
+    for r in 0..m {
+        assert_eq!(act_q8[r * qn], 0.0, "row {r} Q8_0 bm8_64 overflow replay failed");
+    }
+
+    // 2b. Q8_0 FP32 replay with large BF16 x (2^127), q = 2, small normal scale d = 2^-10:
+    //     applying d before accumulation yields finite 2^118 rather than overflowing to +inf.
+    let d_small = half::f16::from_f32(2.0f32.powi(-10)).to_bits().to_le_bytes();
+    let mut q8_dn_fin = vec![0u8; qk * (qn / 32) * 34];
+    q8_dn_fin[0..2].copy_from_slice(&d_small);
+    q8_dn_fin[2] = 2u8;
+    let w_q8_dn_fin = QWeight::from_bytes(&ctx, &q8_dn_fin, GgmlType::Q8_0, qn, qk).unwrap();
+    let sc_fin = MoeGroupScratch::new(&ctx, m, 1, qn, qk).unwrap();
+    let mut act_huge = vec![0.0f32; m * qn];
+    for r in 0..m {
+        act_huge[r * qn] = 2.0f32.powi(127);
+    }
+    sc_fin
+        .act
+        .write_bytes(bytemuck::cast_slice(
+            &act_huge.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect::<Vec<_>>(),
+        ))
+        .unwrap();
+    let max_t = m.div_ceil(64) + 1;
+    for (kname, tile_rows) in [
+        ("qg_sgemm_moe_down_q8_0_m8", 32usize),
+        ("qg_sgemm_moe_down_q8_0_bm8_64", 64usize),
+    ] {
+        let dn_pipe = ctx.pipeline(kname, SOURCE, MslVersion::V3_1).unwrap();
+        let mt = m.div_ceil(tile_rows) + 1;
+        run(&ctx, |p| {
+            dispatch_moe_group(&ctx, p, &tsel, &sc_fin, None, m, 1, 1, tile_rows, 1024, false)
+                .unwrap();
+            p.memory_barrier().unwrap();
+            p.dispatch_at(
+                &dn_pipe,
+                &[
+                    sc_fin.act.binding(),
+                    w_q8_dn_fin.t.binding(),
+                    sc_fin.down.binding(),
+                    sc_fin.pairs.binding(),
+                    sc_fin.tiles.binding(),
+                    sc_fin.tile_count.binding(),
+                    w_q8_dn_fin.t.binding(),
+                ],
+                &[
+                    &(qk as u32).to_le_bytes(),
+                    &(qn as u32).to_le_bytes(),
+                    &(w_q8_dn_fin.row_bytes as u32).to_le_bytes(),
+                    &1u32.to_le_bytes(),
+                    &(qn as u32).to_le_bytes(),
+                    &(qk as u32).to_le_bytes(),
+                ],
+                Grid::Threadgroups { groups: (qk.div_ceil(128), mt, 1), threadgroup: (256, 1, 1) },
+            )
+            .unwrap();
+        });
+        let got_dn = sc_fin.down.to_f32().unwrap();
+        let want_dn = half::bf16::from_f32(2.0f32.powi(118)).to_f32();
+        for r in 0..m {
+            assert_eq!(
+                got_dn[r * qk],
+                want_dn,
+                "row {r} {kname} FP32 replay must stay finite (2^118)"
+            );
+        }
+    }
+    let _ = max_t;
+
+    // 3. Skipped expert zeroing on 64-row tile (pairs = 100 >= 48 * 2).
+    let (sm, s_ff, s_h) = (100usize, 64usize, 64usize);
+    let z_raw = random_blocks(&mut rng, GgmlType::Q8_0, s_ff * s_h);
+    let w_one = QWeight::from_bytes(&ctx, &z_raw, GgmlType::Q8_0, s_h, s_ff).unwrap();
+    let (_, tx_s) = bf16_input(&ctx, &mut rng, sm * s_h);
+    let sel_s = vec![1u32; sm];
+    let tsel_s =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel_s), &[sm], DType::U32).unwrap();
+    let slot_of = vec![0u32, u32::MAX];
+    let tslot =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&slot_of), &[2], DType::U32).unwrap();
+    let sc_s = MoeGroupScratch::new(&ctx, sm, 2, s_ff, s_h).unwrap();
+    sc_s.act
+        .write_bytes(bytemuck::cast_slice(&vec![0x3fc0u16; sc_s.act.numel()]))
+        .unwrap();
+    sc_s.down
+        .write_bytes(bytemuck::cast_slice(&vec![0x3fc0u16; sc_s.down.numel()]))
+        .unwrap();
+    run(&ctx, |p| {
+        moe_grouped_sgemm_routed(
+            &ctx, p, &w_one, &w_one, &w_one, s_ff, s_h, &tx_s, &tsel_s, &sc_s,
+            Some(&tslot), sm, 1, 2,
+        )
+        .unwrap();
+    });
+    for (idx, &v) in sc_s.act.to_f32().unwrap().iter().enumerate() {
+        assert_eq!(v, 0.0, "bm8_64 skipped expert sc.act[{idx}] must be zero");
+    }
+    for (idx, &v) in sc_s.down.to_f32().unwrap().iter().enumerate() {
+        assert_eq!(v, 0.0, "bm8_64 skipped expert sc.down[{idx}] must be zero");
     }
 }
