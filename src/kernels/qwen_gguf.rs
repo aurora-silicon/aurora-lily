@@ -1730,12 +1730,18 @@ pub fn sgemm_part(
         y.numel()
     );
     let small = n.div_ceil(128) * m.div_ceil(64) < 16 && k >= 256;
-    let name =
-        if !ctx.matrix_units() && ctx.matrix8_bf16() && ctx.matrix8_f16() {
-            sgemm_m8_name(w.ty, small).or_else(|| sgemm_name(w.ty, small))
-        } else {
-            sgemm_name(w.ty, small)
-        }
+    let can_m8 = !ctx.matrix_units()
+        && ctx.max_workgroup_invocations() >= 256
+        && x.binding().1.is_multiple_of(4)
+        && match w.ty {
+            GgmlType::Bf16 => ctx.matrix8_bf16() && ctx.matrix8_f16(),
+            _ => ctx.matrix8_f16(),
+        };
+    let name = if can_m8 {
+        sgemm_m8_name(w.ty, small).or_else(|| sgemm_name(w.ty, small))
+    } else {
+        sgemm_name(w.ty, small)
+    }
         .ok_or_else(|| anyhow::anyhow!("no qg_sgemm kernel for {:?}", w.ty))?;
     let (groups_x, groups_y) = if small {
         (n.div_ceil(32), m.div_ceil(16))
