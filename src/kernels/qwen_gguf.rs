@@ -1284,6 +1284,199 @@ pub fn moe_grouped_sgemm_routed(
     used: usize,
     experts: usize,
 ) -> Result<()> {
+    moe_grouped_sgemm_routed_inner(
+        ctx, pass, gate, up, down, ff, hidden, x, sel, sc, slot_of, m, used, experts,
+    )
+}
+
+/// Same as [`moe_grouped_sgemm_routed`], but takes ownership of `pass` and
+/// invokes `on_stage` at each natural MoE stage boundary (after `moe_group`,
+/// after `gate_up` pass 0, and after `gate_up` pass 1) so an overlapping ANE
+/// `shared_ffn` can unpack its completed sub-chunk and kick the next sub-chunk
+/// concurrently with GPU MoE execution.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_sgemm_routed_with_steps<'a>(
+    ctx: &'a MetalContext,
+    mut pass: ComputePass<'a>,
+    gate: &QWeight,
+    up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    sc: &MoeGroupScratch,
+    slot_of: Option<&Tensor>,
+    m: usize,
+    used: usize,
+    experts: usize,
+    mut on_stage: impl FnMut(ComputePass<'a>) -> Result<ComputePass<'a>>,
+) -> Result<ComputePass<'a>> {
+    ensure!(
+        gate.ty == up.ty,
+        "grouped Qwen gate ({:?}) and up ({:?}) differ",
+        gate.ty,
+        up.ty
+    );
+    ensure!(
+        moe_grouped_sgemm_supports(gate.ty, down.ty),
+        "no non-matrix-unit grouped Qwen expert kernels for gate/up {:?} and down {:?}",
+        gate.ty,
+        down.ty
+    );
+    let pairs = m * used;
+    ensure!(m > 0 && used > 0 && experts > 0, "grouped MoE empty shape");
+    ensure!(pairs <= sc.capacity, "grouped MoE scratch for {} pairs", sc.capacity);
+    ensure!(experts <= 512, "grouping of {experts} experts");
+    ensure!(
+        gate.cols.is_multiple_of(32)
+            && down.cols.is_multiple_of(32)
+            && ff > 0
+            && hidden > 0
+            && ff <= down.cols,
+        "grouped sgemm expert GEMMs of {ff} x {} and {hidden} x {}",
+        gate.cols,
+        down.cols
+    );
+    let n_slots =
+        validate_grouped_weights(gate, up, down, ff, hidden, experts, slot_of)?;
+    ensure!(
+        x.dtype() == DType::BF16 && x.numel() >= m * gate.cols,
+        "grouped MoE input"
+    );
+    ensure!(sel.dtype() == DType::U32 && sel.numel() >= pairs, "grouped MoE selection");
+    ensure!(
+        down.cols == sc.down_cols && sc.act.numel() >= pairs * down.cols,
+        "grouped MoE activations: down.cols {} != scratch down_cols {}",
+        down.cols,
+        sc.down_cols
+    );
+    ensure!(
+        sc.down.numel() >= pairs * hidden,
+        "grouped MoE down scratch of {} < {} pairs x {hidden}",
+        sc.down.numel(),
+        pairs
+    );
+    const TILE_ROWS: usize = 32;
+    dispatch_moe_group(
+        ctx, &pass, sel, sc, slot_of, pairs, experts, n_slots, TILE_ROWS, 1024, false,
+    )?;
+    pass.memory_barrier()?;
+    pass = on_stage(pass)?;
+    let max_tiles = pairs.div_ceil(TILE_ROWS) + experts;
+    let can_m8 = !ctx.matrix_units() && ctx.matrix8_f16();
+    let gu_name = can_m8
+        .then(|| sgemm_moe_gate_up_m8_name(gate.ty))
+        .flatten()
+        .or_else(|| sgemm_moe_gate_up_name(gate.ty))
+        .ok_or_else(|| {
+            anyhow::anyhow!("no sgemm grouped gate/up over {:?}", gate.ty)
+        })?;
+    let gate_up = ctx.pipeline(gu_name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &gate_up,
+        &[
+            x.binding(),
+            gate.t.binding(),
+            sc.act.binding(),
+            sc.pairs.binding(),
+            sc.tiles.binding(),
+            sc.tile_count.binding(),
+            up.t.binding(),
+        ],
+        &[
+            &u32_bytes(ff),
+            &u32_bytes(gate.cols),
+            &u32_bytes(gate.row_bytes),
+            &u32_bytes(used),
+            &u32_bytes(gate.cols),
+            &u32_bytes(down.cols),
+            &u32_bytes(0),
+        ],
+        Grid::Threadgroups {
+            groups: (ff.div_ceil(128), max_tiles, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    pass = on_stage(pass)?;
+    pass.dispatch_at(
+        &gate_up,
+        &[
+            x.binding(),
+            up.t.binding(),
+            sc.act.binding(),
+            sc.pairs.binding(),
+            sc.tiles.binding(),
+            sc.tile_count.binding(),
+            gate.t.binding(),
+        ],
+        &[
+            &u32_bytes(ff),
+            &u32_bytes(up.cols),
+            &u32_bytes(up.row_bytes),
+            &u32_bytes(used),
+            &u32_bytes(up.cols),
+            &u32_bytes(down.cols),
+            &u32_bytes(1),
+        ],
+        Grid::Threadgroups {
+            groups: (ff.div_ceil(128), max_tiles, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    pass = on_stage(pass)?;
+    let down_name = can_m8
+        .then(|| sgemm_moe_down_m8_name(down.ty))
+        .flatten()
+        .or_else(|| sgemm_moe_down_name(down.ty))
+        .ok_or_else(|| anyhow::anyhow!("no sgemm grouped down over {:?}", down.ty))?;
+    let down_k = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &down_k,
+        &[
+            sc.act.binding(),
+            down.t.binding(),
+            sc.down.binding(),
+            sc.pairs.binding(),
+            sc.tiles.binding(),
+            sc.tile_count.binding(),
+            down.t.binding(),
+        ],
+        &[
+            &u32_bytes(hidden),
+            &u32_bytes(down.cols),
+            &u32_bytes(down.row_bytes),
+            &u32_bytes(1),
+            &u32_bytes(down.cols),
+            &u32_bytes(hidden),
+        ],
+        Grid::Threadgroups {
+            groups: (hidden.div_ceil(128), max_tiles, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )?;
+    Ok(pass)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_grouped_sgemm_routed_inner(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &QWeight,
+    up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    sc: &MoeGroupScratch,
+    slot_of: Option<&Tensor>,
+    m: usize,
+    used: usize,
+    experts: usize,
+) -> Result<()> {
     ensure!(
         gate.ty == up.ty,
         "grouped Qwen gate ({:?}) and up ({:?}) differ",

@@ -54,6 +54,11 @@ pub const DEFAULT_CHUNK_M: usize = 256;
 pub const DEFAULT_MIN_ROWS: usize = 32;
 /// Bounded ring size for asynchronous in-flight GPU passes during ANE prefill.
 pub const DEFAULT_PENDING_RING: usize = 8;
+/// External semaphore pairs per `AneLinear` so consecutive sub-chunks on the
+/// same program can chain in-kernel via `SYNC_FD` without draining the GPU
+/// queue between sub-chunks. Strictly larger than `DEFAULT_PENDING_RING + 2`
+/// so a slot is always retired before wrap-around.
+pub const SEM_RING_SLOTS: usize = DEFAULT_PENDING_RING + 4;
 
 /// Weight quantization format used when compiling GGUF weights for ANE.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +206,10 @@ impl<'a> PendingRing<'a> {
         }
     }
 
+    pub fn max_in_flight(&self) -> usize {
+        self.max_in_flight
+    }
+
     /// Duplicates `out_fd` to track completion in this ring and returns the
     /// original handle for `import_sync_file`. If duplication fails, retains
     /// the original `out_fd` in the ring so cleanup still drains or quarantines
@@ -290,15 +299,47 @@ impl Drop for PendingRing<'_> {
     }
 }
 
+struct ExternalSemRing {
+    g2a: Vec<ExternalSemaphore>,
+    a2g: Vec<ExternalSemaphore>,
+    next: usize,
+}
+
+impl ExternalSemRing {
+    fn new(ctx: &MetalContext, slots: usize) -> Result<Self> {
+        let mut g2a = Vec::with_capacity(slots);
+        let mut a2g = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            g2a.push(ctx.new_external_semaphore_sync_file()?);
+            a2g.push(ctx.new_external_semaphore_sync_file()?);
+        }
+        Ok(Self { g2a, a2g, next: 0 })
+    }
+
+    fn alloc_slot(&mut self) -> usize {
+        let slot = self.next;
+        self.next = (self.next + 1) % self.g2a.len();
+        slot
+    }
+
+    fn pair(&self, slot: usize) -> (&ExternalSemaphore, &ExternalSemaphore) {
+        (&self.g2a[slot], &self.a2g[slot])
+    }
+
+    fn next_pair(&mut self) -> (&ExternalSemaphore, &ExternalSemaphore) {
+        let slot = self.alloc_slot();
+        self.pair(slot)
+    }
+}
+
 enum AneLinearBackend {
-    /// Zero-copy `dma-buf` surfaces imported into Borealis + in-kernel
-    /// `SYNC_FD` semaphores (per-program pair so semaphores never collide
-    /// across layers within a step).
+    /// Zero-copy `dma-buf` surfaces imported into Borealis + ring of in-kernel
+    /// `SYNC_FD` semaphores (per-program ring so consecutive sub-chunks chain
+    /// without CPU/GPU stalls and semaphores never collide across layers).
     DmaBufSync {
         in_gpu: Buffer,
         out_gpu: Buffer,
-        sem_gpu_to_ane: ExternalSemaphore,
-        sem_ane_to_gpu: ExternalSemaphore,
+        sems: ExternalSemRing,
         /// True whenever `in_gpu` was released to `VK_QUEUE_FAMILY_FOREIGN_EXT`
         /// and has not yet been reacquired onto the Vulkan compute queue.
         in_foreign: bool,
@@ -308,11 +349,12 @@ enum AneLinearBackend {
 }
 
 /// Launch handle returned by [`AneLinear::kick_bf16`] and consumed by
-/// [`AneLinear::finish_bf16`], pinning the active row count so phase 2 always
-/// unpacks the exact rows launched in phase 1.
+/// [`AneLinear::finish_bf16`], pinning the active row count and semaphore slot
+/// so phase 2 always unpacks the exact rows launched in phase 1.
 #[derive(Debug)]
 pub struct AneKickHandle {
     m: usize,
+    sem_slot: usize,
 }
 
 impl AneKickHandle {
@@ -380,15 +422,8 @@ impl AneLinear {
             let out_fd = prog.export_surface_dmabuf(out_desc.index, false)?;
             let in_gpu = ctx.import_dma_buf_device_only(in_fd, in_desc.size)?;
             let out_gpu = ctx.import_dma_buf_device_only(out_fd, out_desc.size)?;
-            let sem_gpu_to_ane = ctx.new_external_semaphore_sync_file()?;
-            let sem_ane_to_gpu = ctx.new_external_semaphore_sync_file()?;
-            AneLinearBackend::DmaBufSync {
-                in_gpu,
-                out_gpu,
-                sem_gpu_to_ane,
-                sem_ane_to_gpu,
-                in_foreign: false,
-            }
+            let sems = ExternalSemRing::new(ctx, SEM_RING_SLOTS)?;
+            AneLinearBackend::DmaBufSync { in_gpu, out_gpu, sems, in_foreign: false }
         } else {
             let in_map = prog.map_surface(in_desc.index)?;
             let out_map = prog.map_surface(out_desc.index)?;
@@ -484,18 +519,18 @@ impl AneLinear {
                 AneLinearBackend::DmaBufSync {
                     in_gpu: first_in,
                     out_gpu: first_out,
-                    sem_gpu_to_ane: first_sem_in,
-                    sem_ane_to_gpu: first_sem_out,
+                    sems: first_sems,
                     in_foreign: first_in_foreign,
                 },
                 AneLinearBackend::DmaBufSync {
                     in_gpu: second_in,
                     out_gpu: second_out,
-                    sem_gpu_to_ane: second_sem_in,
-                    sem_ane_to_gpu: second_sem_out,
+                    sems: second_sems,
                     in_foreign: second_in_foreign,
                 },
             ) => {
+                let (first_sem_in, first_sem_out) = first_sems.next_pair();
+                let (second_sem_in, second_sem_out) = second_sems.next_pair();
                 if *first_in_foreign {
                     pass.external_buffer_acquire(first_in)?;
                 }
@@ -657,13 +692,8 @@ impl AneLinear {
 
         self.ensure_healthy()?;
         match &mut self.backend {
-            AneLinearBackend::DmaBufSync {
-                in_gpu,
-                out_gpu,
-                sem_gpu_to_ane,
-                sem_ane_to_gpu,
-                in_foreign,
-            } => {
+            AneLinearBackend::DmaBufSync { in_gpu, out_gpu, sems, in_foreign } => {
+                let (sem_gpu_to_ane, sem_ane_to_gpu) = sems.next_pair();
                 if *in_foreign {
                     pass.external_buffer_acquire(in_gpu)?;
                 }
@@ -791,13 +821,8 @@ impl AneLinear {
         }
         self.ensure_healthy()?;
         match &mut self.backend {
-            AneLinearBackend::DmaBufSync {
-                in_gpu,
-                out_gpu,
-                sem_gpu_to_ane,
-                sem_ane_to_gpu,
-                in_foreign,
-            } => {
+            AneLinearBackend::DmaBufSync { in_gpu, out_gpu, sems, in_foreign } => {
+                let (sem_gpu_to_ane, sem_ane_to_gpu) = sems.next_pair();
                 if *in_foreign {
                     pass.external_buffer_acquire(in_gpu)?;
                 }
@@ -930,13 +955,9 @@ impl AneLinear {
         );
         self.ensure_healthy()?;
         match &mut self.backend {
-            AneLinearBackend::DmaBufSync {
-                in_gpu,
-                sem_gpu_to_ane,
-                sem_ane_to_gpu,
-                in_foreign,
-                ..
-            } => {
+            AneLinearBackend::DmaBufSync { in_gpu, sems, in_foreign, .. } => {
+                let sem_slot = sems.alloc_slot();
+                let (sem_gpu_to_ane, sem_ane_to_gpu) = sems.pair(sem_slot);
                 if *in_foreign {
                     pass.external_buffer_acquire(in_gpu)?;
                 }
@@ -971,7 +992,7 @@ impl AneLinear {
                     return Err(e);
                 }
                 ring.push(pending)?;
-                Ok((begin_pass(ctx)?, AneKickHandle { m }))
+                Ok((begin_pass(ctx)?, AneKickHandle { m, sem_slot }))
             }
             AneLinearBackend::MmapInPlace { in_map, .. } => {
                 pass.commit_wait()?;
@@ -992,7 +1013,7 @@ impl AneLinear {
                     unsafe { in_map.as_mut_slice()? },
                 )?;
                 self.prog.exec_in_place()?;
-                Ok((begin_pass(ctx)?, AneKickHandle { m }))
+                Ok((begin_pass(ctx)?, AneKickHandle { m, sem_slot: 0 }))
             }
         }
     }
@@ -1008,6 +1029,7 @@ impl AneLinear {
         handle: AneKickHandle,
     ) -> Result<()> {
         let m = handle.m;
+        let sem_slot = handle.sem_slot;
         ensure!(
             m > 0 && m <= self.chunk_m,
             "ANE BF16 finish rows {m} outside compiled 1..={}",
@@ -1023,7 +1045,8 @@ impl AneLinear {
         );
         self.ensure_healthy()?;
         match &mut self.backend {
-            AneLinearBackend::DmaBufSync { out_gpu, sem_ane_to_gpu, .. } => {
+            AneLinearBackend::DmaBufSync { out_gpu, sems, .. } => {
+                let (_, sem_ane_to_gpu) = sems.pair(sem_slot);
                 pass.wait_external_semaphore(sem_ane_to_gpu)?;
                 pass.external_buffer_acquire(out_gpu)?;
                 ane_k::unpack_f16_to_bf16(
@@ -1093,17 +1116,13 @@ impl AneLinear {
         );
         self.ensure_healthy()?;
 
+        let need_retire = ring.max_in_flight() + 2 >= SEM_RING_SLOTS;
         let mut row_off = 0usize;
         while row_off < total_m {
             let cm = (total_m - row_off).min(chunk_m);
             match &mut self.backend {
-                AneLinearBackend::DmaBufSync {
-                    in_gpu,
-                    out_gpu,
-                    sem_gpu_to_ane,
-                    sem_ane_to_gpu,
-                    in_foreign,
-                } => {
+                AneLinearBackend::DmaBufSync { in_gpu, out_gpu, sems, in_foreign } => {
+                    let (sem_gpu_to_ane, sem_ane_to_gpu) = sems.next_pair();
                     if *in_foreign {
                         pass.external_buffer_acquire(in_gpu)?;
                     }
@@ -1147,9 +1166,7 @@ impl AneLinear {
                     )?;
                     next.external_buffer_release(out_gpu)?;
                     next.memory_barrier()?;
-                    if row_off + cm < total_m {
-                        // Retire this program's external semaphores before the next
-                        // chunk re-signals them on the same `AneLinear`.
+                    if row_off + cm < total_m && need_retire {
                         next.commit_wait()?;
                         ring.drain()?;
                         pass = begin_pass(ctx)?;
@@ -1237,13 +1254,8 @@ impl AneLinear {
     ) -> Result<(ComputePass<'a>, &crate::metal::GpuBuffer, usize)> {
         self.ensure_healthy()?;
         match &mut self.backend {
-            AneLinearBackend::DmaBufSync {
-                in_gpu,
-                out_gpu,
-                sem_gpu_to_ane,
-                sem_ane_to_gpu,
-                in_foreign,
-            } => {
+            AneLinearBackend::DmaBufSync { in_gpu, out_gpu, sems, in_foreign } => {
+                let (sem_gpu_to_ane, sem_ane_to_gpu) = sems.next_pair();
                 pass.external_buffer_release(in_gpu)?;
                 pass.signal_external_semaphore(sem_gpu_to_ane)?;
                 let pending = pass.commit()?;
@@ -2311,13 +2323,13 @@ impl AneDenseFfn {
             let AneLinearBackend::DmaBufSync {
                 in_gpu: down_in_gpu,
                 out_gpu: down_out_gpu,
-                sem_gpu_to_ane: down_sem_in,
-                sem_ane_to_gpu: down_sem_out,
+                sems: down_sems,
                 in_foreign: down_in_foreign,
             } = &mut down.backend
             else {
                 bail!("unexpected ANE backend mismatch on down projection");
             };
+            let (down_sem_in, down_sem_out) = down_sems.next_pair();
 
             // 1. Pack `xn` -> `gate_up` input dma-buf, kick `gate_up` on ANE, then
             //    encode zero-transpose `ane_swiglu_f16` -> `down` input dma-buf.
@@ -2326,13 +2338,13 @@ impl AneDenseFfn {
                     let AneLinearBackend::DmaBufSync {
                         in_gpu: gu_in_gpu,
                         out_gpu: gu_out_gpu,
-                        sem_gpu_to_ane: gu_sem_in,
-                        sem_ane_to_gpu: gu_sem_out,
+                        sems: gu_sems,
                         in_foreign: gu_in_foreign,
                     } = &mut gu.backend
                     else {
                         bail!("unexpected ANE backend mismatch on fused gate_up");
                     };
+                    let (gu_sem_in, gu_sem_out) = gu_sems.next_pair();
                     if *gu_in_foreign {
                         pass.external_buffer_acquire(gu_in_gpu)?;
                     }
@@ -2390,21 +2402,21 @@ impl AneDenseFfn {
                         AneLinearBackend::DmaBufSync {
                             in_gpu: gate_in_gpu,
                             out_gpu: gate_out_gpu,
-                            sem_gpu_to_ane: gate_sem_in,
-                            sem_ane_to_gpu: gate_sem_out,
+                            sems: gate_sems,
                             in_foreign: gate_in_foreign,
                         },
                         AneLinearBackend::DmaBufSync {
                             in_gpu: up_in_gpu,
                             out_gpu: up_out_gpu,
-                            sem_gpu_to_ane: up_sem_in,
-                            sem_ane_to_gpu: up_sem_out,
+                            sems: up_sems,
                             in_foreign: up_in_foreign,
                         },
                     ) = (&mut gate.backend, &mut up.backend)
                     else {
                         bail!("unexpected ANE backend mismatch on split gate/up");
                     };
+                    let (gate_sem_in, gate_sem_out) = gate_sems.next_pair();
+                    let (up_sem_in, up_sem_out) = up_sems.next_pair();
                     if *gate_in_foreign {
                         pass.external_buffer_acquire(gate_in_gpu)?;
                     }
