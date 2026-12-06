@@ -1402,6 +1402,7 @@ pub(crate) fn prefill_moe_ane_shared<'a>(
     moe_w: &MoeWeights,
     io: &PrefillMoeIo<'_>,
     ms: &PrefillMoeScratch,
+    mut advance_shared: impl FnMut(ComputePass<'a>, &Tensor) -> Result<ComputePass<'a>>,
     finish_shared: impl FnOnce(ComputePass<'a>, &Tensor) -> Result<ComputePass<'a>>,
 ) -> Result<ComputePass<'a>> {
     let m = io.x.shape()[0];
@@ -1442,9 +1443,9 @@ pub(crate) fn prefill_moe_ane_shared<'a>(
         && down.cols.is_multiple_of(32)
         && down.cols == sc.down_cols()
     {
-        qwen_gguf::moe_grouped_sgemm_routed(
+        pass = qwen_gguf::moe_grouped_sgemm_routed_with_steps(
             ctx,
-            &pass,
+            pass,
             gate,
             up,
             down,
@@ -1457,6 +1458,7 @@ pub(crate) fn prefill_moe_ane_shared<'a>(
             m,
             k,
             dims.num_experts,
+            |p| advance_shared(p, &ms.shared_out),
         )?;
         pass = finish_shared(pass, &ms.shared_out)?;
         pass.level_barrier(&[&sc.down, &ms.shared_out])?;

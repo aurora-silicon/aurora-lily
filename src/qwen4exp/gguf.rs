@@ -2203,12 +2203,13 @@ pub fn load(
                 let all_experts = store.total_expert_bytes();
                 if fixed.saturating_add(all_experts) <= limit {
                     // All experts fit resident: cap ANE surfaces to spare headroom
-                    // above all resident experts (at most 1 GiB) so ANE never
-                    // pushes a resident model into SSD expert streaming.
+                    // above all resident experts (at most 1280 MiB so 40/40 mixer
+                    // layers at chunk_m=512 + shared_ffn at chunk_m=1024 fit) so
+                    // ANE never pushes a resident model into SSD expert streaming.
                     Some(
                         limit
                             .saturating_sub(fixed.saturating_add(all_experts))
-                            .min(1 << 30),
+                            .min(1280 << 20),
                     )
                 } else {
                     // Streaming experts from SSD: cap ANE surfaces to 1/8 of the
@@ -2221,8 +2222,8 @@ pub fn load(
             }
         } else if ane_auto {
             // Even on an unplanned resident load, cap automatic ANE surface
-            // imports to 1 GiB so they stay bounded before the headroom probe.
-            Some(1 << 30)
+            // imports to 1280 MiB so they stay bounded before the headroom probe.
+            Some(1280 << 20)
         } else {
             None
         };

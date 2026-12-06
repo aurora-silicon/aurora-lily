@@ -3679,6 +3679,7 @@ impl Qwen4ExpModel {
                         let qkv_w = cfg.gdn_conv_channels();
                         let z_w =
                             cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+                        let h = cfg.hidden_size;
                         pass = ane.run_mixer_in(
                             ctx,
                             pass,
@@ -3705,6 +3706,13 @@ impl Qwen4ExpModel {
                                     &ps.b,
                                     &s.dequant,
                                 )
+                            },
+                            |p, row_start, row_count| {
+                                let x_sl = ps.hc.mixed.view(row_start * h, &[row_count, h])?;
+                                let qkv_sl = ps.qkv.view(row_start * qkv_w, &[row_count, qkv_w])?;
+                                let z_sl = ps.z.view(row_start * z_w, &[row_count, z_w])?;
+                                project_mat(ctx, p, &x_sl, &w.in_proj_qkv, &qkv_sl, &s.dequant)?;
+                                project_mat(ctx, p, &x_sl, &w.in_proj_z, &z_sl, &s.dequant)
                             },
                         )?;
                     } else {
@@ -3735,6 +3743,9 @@ impl Qwen4ExpModel {
                         None,
                     )?;
                     if ane.has_mixer_out(layer_index) {
+                        let gdn_inner =
+                            cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+                        let h = cfg.hidden_size;
                         pass = ane.run_mixer_out(
                             ctx,
                             pass,
@@ -3744,6 +3755,14 @@ impl Qwen4ExpModel {
                             &ps.gdn_gated,
                             &ps.branch_out,
                             m,
+                            |p, row_start, row_count| {
+                                let x_sl = ps
+                                    .gdn_gated
+                                    .view(row_start * gdn_inner, &[row_count, gdn_inner])?;
+                                let out_sl =
+                                    ps.branch_out.view(row_start * h, &[row_count, h])?;
+                                project_mat(ctx, p, &x_sl, &w.out_proj, &out_sl, &s.dequant)
+                            },
                         )?;
                     } else {
                         project_mat(
@@ -3764,6 +3783,7 @@ impl Qwen4ExpModel {
                     if ane.has_mixer_in(layer_index) {
                         let qg_w = 2 * cfg.num_attention_heads * cfg.head_dim;
                         let kv_w = cfg.num_key_value_heads * cfg.head_dim;
+                        let h = cfg.hidden_size;
                         pass = ane.run_mixer_in(
                             ctx,
                             pass,
@@ -3786,6 +3806,15 @@ impl Qwen4ExpModel {
                                     &ps.idx_qk,
                                     &s.dequant,
                                 )
+                            },
+                            |p, row_start, row_count| {
+                                let x_sl = ps.hc.mixed.view(row_start * h, &[row_count, h])?;
+                                let qg_sl = ps.qg.view(row_start * qg_w, &[row_count, qg_w])?;
+                                let k_sl = ps.k_new.view(row_start * kv_w, &[row_count, kv_w])?;
+                                let v_sl = ps.v_new.view(row_start * kv_w, &[row_count, kv_w])?;
+                                project_mat(ctx, p, &x_sl, &w.q_proj, &qg_sl, &s.dequant)?;
+                                project_mat(ctx, p, &x_sl, &w.k_proj, &k_sl, &s.dequant)?;
+                                project_mat(ctx, p, &x_sl, &w.v_proj, &v_sl, &s.dequant)
                             },
                         )?;
                     } else {
@@ -3841,6 +3870,8 @@ impl Qwen4ExpModel {
                         rope,
                     )?;
                     if ane.has_mixer_out(layer_index) {
+                        let attn_hq = cfg.num_attention_heads * cfg.head_dim;
+                        let h = cfg.hidden_size;
                         pass = ane.run_mixer_out(
                             ctx,
                             pass,
@@ -3850,6 +3881,14 @@ impl Qwen4ExpModel {
                             &ps.attn_gated,
                             &ps.branch_out,
                             m,
+                            |p, row_start, row_count| {
+                                let x_sl = ps
+                                    .attn_gated
+                                    .view(row_start * attn_hq, &[row_count, attn_hq])?;
+                                let out_sl =
+                                    ps.branch_out.view(row_start * h, &[row_count, h])?;
+                                project_mat(ctx, p, &x_sl, &w.o_proj, &out_sl, &s.dequant)
+                            },
                         )?;
                     } else {
                         project_mat(
@@ -3885,7 +3924,7 @@ impl Qwen4ExpModel {
             };
             if ane.has_shared_ffn(layer_index) && layer.ffn.expert_gate.gguf().is_some()
             {
-                let (next_pass, shared_handle) = ane.kick_shared_ffn(
+                let (next_pass, shared_state) = ane.kick_shared_ffn(
                     ctx,
                     pass,
                     &mut ring,
@@ -3894,6 +3933,8 @@ impl Qwen4ExpModel {
                     &ps.hc.mixed,
                     m,
                 )?;
+                let shared_state_cell = std::cell::RefCell::new(shared_state);
+                let ring_cell = std::cell::RefCell::new(&mut ring);
                 pass = crate::moe_ffn::prefill_moe_ane_shared(
                     ctx,
                     next_pass,
@@ -3902,16 +3943,29 @@ impl Qwen4ExpModel {
                     &moe_io,
                     &ps.moe,
                     |p, shared_out| {
-                        ane.finish_shared_ffn(
+                        ane.advance_shared_ffn(
                             ctx,
                             p,
-                            &mut ring,
+                            *ring_cell.borrow_mut(),
                             |c| self.begin_batched(c, m),
                             layer_index,
                             &ps.hc.mixed,
                             shared_out,
                             m,
-                            shared_handle,
+                            &mut shared_state_cell.borrow_mut(),
+                        )
+                    },
+                    |p, shared_out| {
+                        ane.finish_shared_ffn(
+                            ctx,
+                            p,
+                            *ring_cell.borrow_mut(),
+                            |c| self.begin_batched(c, m),
+                            layer_index,
+                            &ps.hc.mixed,
+                            shared_out,
+                            m,
+                            &mut shared_state_cell.borrow_mut(),
                         )
                     },
                 )?;
