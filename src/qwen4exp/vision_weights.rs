@@ -245,37 +245,54 @@ pub(crate) fn validate_gguf_tensors(g: &Gguf, v: &VisionConfig) -> Result<()> {
 /// Reads every tower tensor from a llama.cpp `qwen3vl_merger` `mmproj` GGUF
 /// into GPU BF16 tensors, checking every shape against `v`. Supports
 /// `mmproj-BF16.gguf`, `mmproj-F16.gguf`, and `mmproj-F32.gguf`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn load_gguf(
     ctx: &MetalContext,
     g: &Gguf,
     v: &VisionConfig,
 ) -> Result<VisionWeights> {
+    load_gguf_in(ctx, g, v, false)
+}
+
+/// Like [`load_gguf`], placing the vision tower weights in GPU-addressable
+/// host-visible system RAM when `host_spill` is true on a discrete GPU.
+pub(crate) fn load_gguf_in(
+    ctx: &MetalContext,
+    g: &Gguf,
+    v: &VisionConfig,
+    host_spill: bool,
+) -> Result<VisionWeights> {
     let h = v.hidden_size;
     let inter = v.intermediate_size;
     let m = v.merge_dim();
     let bytes = std::cell::Cell::new(0usize);
-
-    let load_tensor = |name: &str,
-                       gguf_dims: &[u64],
-                       shape: &[usize]|
-     -> Result<Tensor> {
-        let info = g.require(name)?;
-        ensure!(
-            info.dims.as_slice() == gguf_dims,
-            "mmproj {name} has GGUF dims {:?}, expected {gguf_dims:?}",
-            info.dims
-        );
-        let t = if info.ty == GgmlType::Bf16 {
-            let len = usize::try_from(info.bytes)?;
-            let raw = g.read_bytes(info.offset, len)?;
-            Tensor::from_bytes(ctx, &raw, shape, DType::BF16)?
+    let make_bf16 = |raw: &[u8], shape: &[usize]| -> Result<Tensor> {
+        if host_spill {
+            Tensor::from_bytes_host(ctx, raw, shape, DType::BF16)
         } else {
-            let vals = read_gguf_bf16(g, name, gguf_dims)?;
-            Tensor::from_bytes(ctx, bytemuck::cast_slice(&vals), shape, DType::BF16)?
-        };
-        bytes.set(bytes.get() + t.byte_len());
-        Ok(t)
+            Tensor::from_bytes(ctx, raw, shape, DType::BF16)
+        }
     };
+
+    let load_tensor =
+        |name: &str, gguf_dims: &[u64], shape: &[usize]| -> Result<Tensor> {
+            let info = g.require(name)?;
+            ensure!(
+                info.dims.as_slice() == gguf_dims,
+                "mmproj {name} has GGUF dims {:?}, expected {gguf_dims:?}",
+                info.dims
+            );
+            let t = if info.ty == GgmlType::Bf16 {
+                let len = usize::try_from(info.bytes)?;
+                let raw = g.read_bytes(info.offset, len)?;
+                make_bf16(&raw, shape)?
+            } else {
+                let vals = read_gguf_bf16(g, name, gguf_dims)?;
+                make_bf16(bytemuck::cast_slice(&vals), shape)?
+            };
+            bytes.set(bytes.get() + t.byte_len());
+            Ok(t)
+        };
 
     // llama.cpp splits the 5D Conv3d patch embedding [H, C, T=2, P, P] into two
     // 4D GGUF tensors [P, P, C, H] (t = 0 and t = 1). Interleave them per (o, c)
@@ -293,12 +310,7 @@ pub(crate) fn load_gguf(
             packed.extend_from_slice(&t1[base..base + pp]);
         }
     }
-    let patch_proj_w = Tensor::from_bytes(
-        ctx,
-        bytemuck::cast_slice(&packed),
-        &[h, v.patch_dim()],
-        DType::BF16,
-    )?;
+    let patch_proj_w = make_bf16(bytemuck::cast_slice(&packed), &[h, v.patch_dim()])?;
     bytes.set(bytes.get() + patch_proj_w.byte_len());
 
     let patch_proj_b = load_tensor("v.patch_embd.bias", &[h as u64], &[h])?;

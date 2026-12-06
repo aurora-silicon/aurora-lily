@@ -1278,6 +1278,23 @@ impl<M: LanguageModel> Engine<M> {
                 budget
             }
         };
+        let budget = if ctx.has_host_spill_memory() {
+            let vram_ceiling = ctx.vram_working_set().saturating_sub(512 << 20);
+            let vram_rem = vram_ceiling.saturating_sub(ctx.vram_allocated());
+            if budget > vram_rem {
+                eprintln!(
+                    "session cache budget: lowered to {:.1} GB to fit remaining VRAM ({:.1} GB / {:.1} GB)",
+                    gb(vram_rem),
+                    gb(ctx.vram_allocated()),
+                    gb(vram_ceiling),
+                );
+                vram_rem
+            } else {
+                budget
+            }
+        } else {
+            budget
+        };
         let per_request = model.bytes_per_token() * max_seq;
         eprintln!(
             "memory: {:.1} GB allocated, {:.1} GB recommended working set, {:.1} GB session cache budget \
