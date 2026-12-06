@@ -799,7 +799,11 @@ pub(super) fn load_model(ctx: &MetalContext, dir: &Path) -> Result<Inkling2Model
         output_res_query,
         layers,
         schedule,
-        prefill_rows: if ctx.matrix_units() { PREFILL_ROWS_MU } else { PREFILL_ROWS },
+        prefill_rows: if ctx.matrix_units() || ctx.matrix8_f16() {
+            PREFILL_ROWS_MU
+        } else {
+            PREFILL_ROWS
+        },
         memory_limit: None,
         fitted_context: None,
         dspark: None,
