@@ -2108,14 +2108,16 @@ fn sgemm_part_bf16_m8_range_fallback_preserves_bf16_range() {
         assert_eq!(got_q8[n], k as f32, "Q8_0 row 1 mismatch ({m}x{n}x{k})");
     }
 
-    // Within-row mixed-range BF16 activations against unit-scale Q8_0 weights
-    // across both wide (256x512x256) and small (16x32x256) dispatch shapes:
-    //   - Row with [1.0, 2^-32, 0, ...] against weight row [0, 1, 0, ...] must
-    //     replay in F32 and return exact 2^-32 instead of 0.0.
-    //   - Row with [1.0, 1.5 * 2^-24, 0, ...] against [0, 1, 0, ...] must also
-    //     replay in F32 and preserve BF16 subnormal precision (1.5 * 2^-24, not
-    //     rounded to 2 * 2^-24 in FP16).
-    //   - Normal-range weight row [1, 0, 0, ...] in the same tile stays exact (1.0).
+    // Within-row mixed-range and uniformly-small sub-normal BF16 activations
+    // against unit-scale Q8_0 weights across both wide (256x512x256) and small
+    // (16x32x256) dispatch shapes:
+    //   - r % 6 == 0: [1.0, 2^-32, 0, ...]            -> exact 2^-32 (FTZ underflow)
+    //   - r % 6 == 1: [1.0, 1.5 * 2^-24, 0, ...]      -> exact 1.5 * 2^-24 (subnormal loss)
+    //   - r % 6 == 2: [1.0, 1.25 * 2^-23, 0, ...]     -> exact 1.25 * 2^-23 (0x1.4p-23)
+    //   - r % 6 == 3: [1.0, 1.25 * 2^-16, 0, ...]     -> exact 1.25 * 2^-16 ([2^-17, 2^-14))
+    //   - r % 6 == 4: [0.0, 1.25 * 2^-23, 0, ...]     -> exact 1.25 * 2^-23 (uniformly small)
+    //   - r % 6 == 5: [0.0, 1.25 * 2^-16, 0, ...]     -> exact 1.25 * 2^-16 (uniformly small)
+    //   - Normal-range weight row [1, 0, 0, ...] in the same tile stays exact.
     for (m, n, k) in [(256usize, 512usize, 256usize), (16usize, 32usize, 256usize)] {
         let blocks = k / 32;
         let one_f16 = half::f16::from_f32(1.0).to_le_bytes();
@@ -2124,7 +2126,7 @@ fn sgemm_part_bf16_m8_range_fallback_preserves_bf16_range() {
             let base = row * blocks * 34;
             q8_bytes[base..base + 2].copy_from_slice(&one_f16);
             if row == 1 {
-                // Normal column: picks up X[r, 0] = 1.0.
+                // Normal column: picks up X[r, 0].
                 q8_bytes[base + 2] = 1u8;
             } else {
                 // Sparse column: picks up X[r, 1] (tiny BF16 value).
@@ -2132,27 +2134,60 @@ fn sgemm_part_bf16_m8_range_fallback_preserves_bf16_range() {
             }
         }
         let w_q8 = QWeight::from_bytes(&ctx, &q8_bytes, GgmlType::Q8_0, k, n).unwrap();
-        let tiny_flush = 2.0f32.powi(-32);
-        let tiny_sub = 1.5f32 * 2.0f32.powi(-24);
+        let patterns: [(f32, f32); 6] = [
+            (1.0, 2.0f32.powi(-32)),
+            (1.0, 1.5f32 * 2.0f32.powi(-24)),
+            (1.0, 1.25f32 * 2.0f32.powi(-23)),
+            (1.0, 1.25f32 * 2.0f32.powi(-16)),
+            (0.0, 1.25f32 * 2.0f32.powi(-23)),
+            (0.0, 1.25f32 * 2.0f32.powi(-16)),
+        ];
         let mut x_vals = vec![0.0f32; m * k];
         for r in 0..m {
-            x_vals[r * k] = 1.0;
-            x_vals[r * k + 1] = if r % 2 == 0 { tiny_flush } else { tiny_sub };
+            let (x0, x1) = patterns[r % patterns.len()];
+            x_vals[r * k] = x0;
+            x_vals[r * k + 1] = x1;
         }
         let tx = Tensor::from_f32_as_bf16(&ctx, &x_vals, &[m, k]).unwrap();
         let ty = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
         run(&ctx, |p| sgemm_part(&ctx, p, &tx, &w_q8, &ty, m, k, n, 0).unwrap());
         let got = ty.to_f32().unwrap();
         for r in 0..m {
-            let want = if r % 2 == 0 { tiny_flush } else { tiny_sub };
+            let (want_c1, want_c0) = patterns[r % patterns.len()];
             assert_eq!(
-                got[r * n], want,
-                "Q8_0 within-row mixed-range col 0 mismatch ({m}x{n}x{k}) at r={r}: got={:e}, want={want:e}",
+                got[r * n], want_c0,
+                "Q8_0 sub-FP16 col 0 mismatch ({m}x{n}x{k}) at r={r}: got={:e}, want={want_c0:e}",
                 got[r * n]
             );
             assert_eq!(
-                got[r * n + 1], 1.0,
-                "Q8_0 within-row mixed-range normal col 1 mismatch ({m}x{n}x{k}) at r={r}"
+                got[r * n + 1], want_c1,
+                "Q8_0 sub-FP16 col 1 mismatch ({m}x{n}x{k}) at r={r}"
+            );
+        }
+    }
+    // Also verify a standalone uniformly-small tile filled exclusively with
+    // 1.25 * 2^-23 (0x1.4p-23) against a single unit-scale Q8_0 weight of 1
+    // across both wide and small dispatch shapes.
+    for (m, n, k) in [(256usize, 512usize, 256usize), (16usize, 32usize, 256usize)] {
+        let blocks = k / 32;
+        let one_f16 = half::f16::from_f32(1.0).to_le_bytes();
+        let mut q8_bytes = vec![0u8; n * blocks * 34];
+        for row in 0..n {
+            let base = row * blocks * 34;
+            q8_bytes[base..base + 2].copy_from_slice(&one_f16);
+            q8_bytes[base + 2] = 1u8;
+        }
+        let w_q8 = QWeight::from_bytes(&ctx, &q8_bytes, GgmlType::Q8_0, k, n).unwrap();
+        let tiny = 1.25f32 * 2.0f32.powi(-23);
+        let x_vals = vec![tiny; m * k];
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x_vals, &[m, k]).unwrap();
+        let ty = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+        run(&ctx, |p| sgemm_part(&ctx, p, &tx, &w_q8, &ty, m, k, n, 0).unwrap());
+        let got = ty.to_f32().unwrap();
+        for (i, &v) in got.iter().enumerate() {
+            assert_eq!(
+                v, tiny,
+                "Q8_0 uniformly-small 0x1.4p-23 mismatch ({m}x{n}x{k}) at {i}: got={v:e}, want={tiny:e}"
             );
         }
     }
