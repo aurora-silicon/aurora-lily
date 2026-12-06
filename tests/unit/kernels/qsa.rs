@@ -1705,3 +1705,20 @@ fn fused_qk_rows_matches_unfused_bit_for_bit() {
         }
     }
 }
+
+#[test]
+fn qsa_attention_m8_gate_checks_capabilities_and_limits() {
+    let ok = (false, true, QSA_M8_THREADS, QSA_M8_SHARED_BYTES, true);
+    assert!(qsa_attention_m8_eligible(ok.0, ok.1, ok.2, ok.3, ok.4));
+    assert!(!qsa_attention_m8_eligible(true, ok.1, ok.2, ok.3, ok.4));
+    assert!(!qsa_attention_m8_eligible(ok.0, false, ok.2, ok.3, ok.4));
+    assert!(!qsa_attention_m8_eligible(ok.0, ok.1, QSA_M8_THREADS - 1, ok.3, ok.4));
+    assert!(!qsa_attention_m8_eligible(
+        ok.0,
+        ok.1,
+        ok.2,
+        QSA_M8_SHARED_BYTES - 1,
+        ok.4
+    ));
+    assert!(!qsa_attention_m8_eligible(ok.0, ok.1, ok.2, ok.3, false));
+}

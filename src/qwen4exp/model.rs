@@ -928,7 +928,7 @@ impl QsaScratch {
             n_sel: Tensor::zeros(ctx, &[qb], DType::U32)?,
             partials: Tensor::zeros(ctx, &[slots * nq, cfg.head_dim], DType::F32)?,
             stats: Tensor::zeros(ctx, &[slots * nq, 2], DType::F32)?,
-            route: if ctx.matrix_units() {
+            route: if ctx.matrix_units() || qsa::qsa_attention_m8_supported(ctx) {
                 SparseAttnRoute::from_env()
             } else {
                 SparseAttnRoute::Split
@@ -1585,7 +1585,9 @@ impl PrefillScratch {
             kv_staging: match kv_format {
                 KvFormat::Bf16 => None,
                 KvFormat::Q8 => {
-                    let cap = if cfg!(target_os = "linux") && ctx.matrix_units() {
+                    let cap = if cfg!(target_os = "linux")
+                        && (ctx.matrix_units() || qsa::qsa_attention_m8_supported(ctx))
+                    {
                         max_seq.min(16384).max(cfg.indexer.dense_limit())
                     } else {
                         cfg.indexer.dense_limit()
@@ -4943,7 +4945,7 @@ impl Qwen4ExpModel {
             // verify/draft batches (`SparseAttnRoute::Split`) read Q8 directly and
             // must not pay the staging cost.
             let stage_sparse_bf16 = cfg!(target_os = "linux")
-                && ctx.matrix_units()
+                && (ctx.matrix_units() || qsa::qsa_attention_m8_supported(ctx))
                 && will_use_query
                 && ps
                     .kv_staging
@@ -5052,6 +5054,27 @@ impl Qwen4ExpModel {
                             base,
                             self.attn_scale,
                         )?,
+                        None if !ctx.matrix_units()
+                            && k_cache.scales.is_some()
+                            && !ctx.shader_int8() =>
+                        {
+                            qsa::qsa_attention(
+                                ctx,
+                                pass,
+                                &q,
+                                k_cache,
+                                v_cache,
+                                &ps.qsa.sel,
+                                &ps.qsa.n_sel,
+                                &out,
+                                &ps.qsa.split_scratch(),
+                                qb,
+                                idx.block_topk(),
+                                idx.compress_ratio,
+                                base,
+                                self.attn_scale,
+                            )?
+                        }
                         None => qsa::qsa_attention_query(
                             ctx,
                             pass,

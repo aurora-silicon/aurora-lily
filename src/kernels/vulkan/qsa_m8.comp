@@ -1,0 +1,337 @@
+#version 460
+// Per-query sparse GQA flash-attention for head dim 256 on GPUs exposing
+// subgroup 8x8x8 BF16 -> F32 cooperative matrices (VK_KHR_cooperative_matrix +
+// VK_KHR_shader_bfloat16) without 16x16 matrix units.
+//
+// Grid: (KVH * ceil(group / 8), QB, 1), threadgroup: (256, 1, 1) (8 subgroups).
+// Each workgroup handles one query and up to 8 query heads of one KV head
+// (BQ = 8 x BK = 64). Q [8, 256] is loaded once into shared memory before the
+// key loop (zero per-step Q reloads), and each 64-token step's indices are
+// resolved in parallel with zero serial merge and zero union token bloat.
+//
+// Shared memory layout (16,320 B <= 16 KiB -> 2 workgroups/core):
+// - fa_q:   8x256 Q tile (stride 260, resident across all steps) (4,160 B).
+// - fa_kv:  64x64 K slice (stride 68) during Q*K^T; 16x256 V slice (stride 264)
+//           during P*V (8,704 B).
+// - fa_p:   8x64 softmax probabilities (stride 68) during P*V (1,088 B).
+// - fa_s:   8x64 F32 scores after Q*K^T; 8x64 subgroup scratch (1 tile/SG)
+//           during O rescale & final store (2,048 B).
+// - fa_sum, fa_corr (64 B) + fa_tok[64] (256 B).
+//
+// Buffers (BF16): 0 Q ([QB, NQ, 256]), 1 K ([KVH, max_seq, 256]),
+//                 2 V ([KVH, max_seq, 256]), 3 sel ([QB, k_max]),
+//                 4 n_sel ([QB]), 5 out ([QB, NQ, 256]).
+// Params  (BF16): 6 max_seq, 7 group, 8 k_max, 9 ratio, 10 base_pos,
+//                 11 scale (f32), 12 NQ.
+// Buffers (Q8):   0 Q, 1 K (i8), 2 V (i8), 3 K_scales (f16), 4 V_scales (f16),
+//                 5 sel, 6 n_sel, 7 out.
+// Params  (Q8):   8 max_seq, 9 group, 10 k_max, 11 ratio, 12 base_pos,
+//                 13 scale (f32), 14 NQ.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+#pragma use_vulkan_memory_model
+
+#if defined(KERNEL_qsa_attn_gqa_m8) || defined(KERNEL_qsa_attn_gqa_m8_q8)
+
+#ifdef KERNEL_qsa_attn_gqa_m8_q8
+#define QA8_Q8_ARGS 2u
+#else
+#define QA8_Q8_ARGS 0u
+#endif
+
+#define QA8_D 256u
+#define QA8_BQ 8u
+#define QA8_BK 64u
+#define QA8_Q_STRIDE 260u
+#define QA8_K_STRIDE 68u
+#define QA8_P_STRIDE 68u
+#define QA8_V_STRIDE 264u
+#define QA8_NEG_INF (-1.0 / 0.0)
+#define QA8_LOG2E 1.4426950408889634
+
+#define MatA8 coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define MatB8 coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define MatC8 coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+
+shared bfloat16_t fa_q[QA8_BQ * QA8_Q_STRIDE];
+shared bfloat16_t fa_kv[QA8_BK * QA8_K_STRIDE];
+shared bfloat16_t fa_p[QA8_BQ * QA8_P_STRIDE];
+shared float fa_s[QA8_BQ * QA8_BK];
+shared float fa_sum[QA8_BQ];
+shared float fa_corr[QA8_BQ];
+shared uint fa_tok[QA8_BK];
+
+bfloat16_t qa8_lo(uint w) { return uintBitsToBFloat16EXT(uint16_t(w)); }
+bfloat16_t qa8_hi(uint w) { return uintBitsToBFloat16EXT(uint16_t(w >> 16u)); }
+
+void qa8_store_q(uvec4 v, uint dst) {
+    fa_q[dst + 0u] = qa8_lo(v.x); fa_q[dst + 1u] = qa8_hi(v.x);
+    fa_q[dst + 2u] = qa8_lo(v.y); fa_q[dst + 3u] = qa8_hi(v.y);
+    fa_q[dst + 4u] = qa8_lo(v.z); fa_q[dst + 5u] = qa8_hi(v.z);
+    fa_q[dst + 6u] = qa8_lo(v.w); fa_q[dst + 7u] = qa8_hi(v.w);
+}
+
+void qa8_store_kv(uvec4 v, uint dst) {
+    fa_kv[dst + 0u] = qa8_lo(v.x); fa_kv[dst + 1u] = qa8_hi(v.x);
+    fa_kv[dst + 2u] = qa8_lo(v.y); fa_kv[dst + 3u] = qa8_hi(v.y);
+    fa_kv[dst + 4u] = qa8_lo(v.z); fa_kv[dst + 5u] = qa8_hi(v.z);
+    fa_kv[dst + 6u] = qa8_lo(v.w); fa_kv[dst + 7u] = qa8_hi(v.w);
+}
+
+#ifdef KERNEL_qsa_attn_gqa_m8_q8
+void qa8_store_kv_q8(uvec2 packed, float sc, uint dst) {
+    const vec4 a = vec4(unpack8(int(packed.x))) * sc;
+    const vec4 b = vec4(unpack8(int(packed.y))) * sc;
+    fa_kv[dst + 0u] = bfloat16_t(a.x);
+    fa_kv[dst + 1u] = bfloat16_t(a.y);
+    fa_kv[dst + 2u] = bfloat16_t(a.z);
+    fa_kv[dst + 3u] = bfloat16_t(a.w);
+    fa_kv[dst + 4u] = bfloat16_t(b.x);
+    fa_kv[dst + 5u] = bfloat16_t(b.y);
+    fa_kv[dst + 6u] = bfloat16_t(b.z);
+    fa_kv[dst + 7u] = bfloat16_t(b.w);
+}
+#endif
+
+uint qa8_token_at(uint idx, uint n_tok, uint n_full, uint ratio, uint tail_base, uint64_t sel_row) {
+    if (idx >= n_tok) return 0u;
+    if (idx < n_full) {
+        if (ratio == 4u) {
+            return U32(sel_row).v[idx >> 2u] * 4u + (idx & 3u);
+        }
+        const uint b = idx / ratio;
+        return U32(sel_row).v[b] * ratio + (idx - b * ratio);
+    }
+    return tail_base + (idx - n_full);
+}
+
+void main() {
+    const uint max_seq = arg_u32(6u + QA8_Q8_ARGS);
+    const uint group = arg_u32(7u + QA8_Q8_ARGS);
+    const uint k_max = arg_u32(8u + QA8_Q8_ARGS);
+    const uint ratio = arg_u32(9u + QA8_Q8_ARGS);
+    const uint base_pos = arg_u32(10u + QA8_Q8_ARGS);
+    const float scale_log2 = arg_f32(11u + QA8_Q8_ARGS) * QA8_LOG2E;
+    const uint NQ = arg_u32(12u + QA8_Q8_ARGS);
+
+    const uint h_tiles = (group + QA8_BQ - 1u) / QA8_BQ;
+    const uint kh = gl_WorkGroupID.x / h_tiles;
+    const uint h0 = (gl_WorkGroupID.x - kh * h_tiles) * QA8_BQ;
+    const uint h_valid = min(QA8_BQ, group - h0);
+    const uint qi = gl_WorkGroupID.y;
+
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint64_t sel_row = arg(3u + QA8_Q8_ARGS) + 4u * uint64_t(qi) * k_max;
+    const uint ns = U32(arg(4u + QA8_Q8_ARGS)).v[qi];
+    const uint pos = base_pos + qi;
+    const uint tail_base = ((pos + 1u) / ratio) * ratio;
+    const uint n_full = ns * ratio;
+    const uint n_tok = n_full + (pos + 1u - tail_base);
+
+    // Stage Q [8, 256] once (256 threads x 8 BF16 = 2048 BF16) + first 64 token ids.
+    {
+        const uint qr = tid >> 5u;
+        const uint qc = (tid & 31u) * 8u;
+        const uint q_dst = qr * QA8_Q_STRIDE + qc;
+        if (qr < h_valid) {
+            const uint64_t qp =
+                arg(0) + 2u * ((uint64_t(qi) * NQ + uint64_t(kh) * group + h0 + qr) * QA8_D + qc);
+            qa8_store_q(U32x4(qp).v[0], q_dst);
+        } else {
+            [[unroll]] for (uint z = 0u; z < 8u; ++z) fa_q[q_dst + z] = bfloat16_t(0.0);
+        }
+    }
+    if (tid < QA8_BQ) {
+        fa_sum[tid] = 0.0;
+        fa_corr[tid] = 1.0;
+    }
+    if (tid < QA8_BK) {
+        fa_tok[tid] = qa8_token_at(tid, n_tok, n_full, ratio, tail_base, sel_row);
+    }
+
+#ifdef KERNEL_qsa_attn_gqa_m8_q8
+    const uint64_t k_head = arg(1) + uint64_t(kh) * uint64_t(max_seq) * QA8_D;
+    const uint64_t v_head = arg(2) + uint64_t(kh) * uint64_t(max_seq) * QA8_D;
+    F16 ks_head = F16(arg(3) + 2u * uint64_t(kh) * uint64_t(max_seq) * (QA8_D / 32u));
+    F16 vs_head = F16(arg(4) + 2u * uint64_t(kh) * uint64_t(max_seq) * (QA8_D / 32u));
+#else
+    const uint64_t k_head = arg(1) + 2u * uint64_t(kh) * uint64_t(max_seq) * QA8_D;
+    const uint64_t v_head = arg(2) + 2u * uint64_t(kh) * uint64_t(max_seq) * QA8_D;
+#endif
+    const uint64_t out_base_ptr = arg(5u + QA8_Q8_ARGS);
+
+    // Q*K^T: 1 (M: 8 rows) x 8 (N: 8 cols of S -> 1 MatC8 per subgroup).
+    const uint sg_k = sg * 8u;
+    // P*V: 1 (M: 8 rows) x 8 (D: 32 cols each -> 1x4 MatC8 per subgroup).
+    const uint sg_d = sg * 32u;
+    const uint out_base = sg * 64u;
+    const uint e0 = 2u * lane, e1 = e0 + 1u;
+    const uint lr0 = e0 >> 3u, lc0 = e0 & 7u;
+
+    const uint kr0 = tid >> 3u;
+    const uint kc = (tid & 7u) * 8u;
+
+    float m_reg = QA8_NEG_INF;
+    MatC8 acc[4];
+    [[unroll]] for (uint d = 0u; d < 4u; ++d) {
+        acc[d] = MatC8(0.0);
+    }
+    barrier();
+
+    [[dont_unroll]] for (uint base_i = 0u; base_i < n_tok; base_i += QA8_BK) {
+        const uint blk_len = min(QA8_BK, n_tok - base_i);
+
+        // 1. S [8, 64] = Q [8, 256] * K [64, 256]^T in four 64-dim chunks.
+        MatC8 s_acc = MatC8(0.0);
+        [[dont_unroll]] for (uint d0 = 0u; d0 < QA8_D; d0 += 64u) {
+            [[unroll]] for (uint p = 0u; p < 2u; ++p) {
+                const uint kr = p * 32u + kr0;
+                const uint k_dst = kr * QA8_K_STRIDE + kc;
+                if (kr < blk_len) {
+                    const uint tok = fa_tok[kr];
+#ifdef KERNEL_qsa_attn_gqa_m8_q8
+                    const uint dim = d0 + kc;
+                    const float sc = float(ks_head.v[tok * 8u + (dim >> 5u)]);
+                    const uvec2 qv = U32x2(k_head + uint64_t(tok) * QA8_D + dim).v[0];
+                    qa8_store_kv_q8(qv, sc, k_dst);
+#else
+                    qa8_store_kv(U32x4(k_head + 2u * (uint64_t(tok) * QA8_D + d0 + kc)).v[0], k_dst);
+#endif
+                } else {
+                    [[unroll]] for (uint z = 0u; z < 8u; ++z) fa_kv[k_dst + z] = bfloat16_t(0.0);
+                }
+            }
+            barrier();
+
+            [[unroll]] for (uint ks = 0u; ks < 64u; ks += 8u) {
+                MatA8 ma;
+                MatB8 mb;
+                coopMatLoad(ma, fa_q, d0 + ks, QA8_Q_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mb, fa_kv, sg_k * QA8_K_STRIDE + ks,
+                            QA8_K_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                s_acc = coopMatMulAdd(ma, mb, s_acc);
+            }
+            barrier();
+        }
+        coopMatStore(s_acc, fa_s, sg_k, QA8_BK, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+
+        // 2. Online softmax (base-2) -> BF16 P [8, 64] in fa_p (1 row per subgroup).
+        {
+            const uint r = sg;
+            if (r < h_valid) {
+                const bool v0 = lane < blk_len;
+                const bool v1 = (32u + lane) < blk_len;
+                const float s0 = v0 ? (fa_s[r * QA8_BK + lane] * scale_log2) : QA8_NEG_INF;
+                const float s1 = v1 ? (fa_s[r * QA8_BK + 32u + lane] * scale_log2) : QA8_NEG_INF;
+                const float rmax = subgroupMax(max(s0, s1));
+                const float m_new = max(m_reg, rmax);
+                const float corr = (m_new == QA8_NEG_INF || m_reg == QA8_NEG_INF) ? 1.0 : exp2(m_reg - m_new);
+                const float p0 = (v0 && m_new != QA8_NEG_INF) ? exp2(s0 - m_new) : 0.0;
+                const float p1 = (v1 && m_new != QA8_NEG_INF) ? exp2(s1 - m_new) : 0.0;
+                fa_p[r * QA8_P_STRIDE + lane] = bfloat16_t(p0);
+                fa_p[r * QA8_P_STRIDE + 32u + lane] = bfloat16_t(p1);
+                const float psum = subgroupAdd(p0 + p1);
+                m_reg = m_new;
+                if (lane == 0u) {
+                    fa_sum[r] = fa_sum[r] * corr + psum;
+                    fa_corr[r] = corr;
+                }
+            } else {
+                fa_p[r * QA8_P_STRIDE + lane] = bfloat16_t(0.0);
+                fa_p[r * QA8_P_STRIDE + 32u + lane] = bfloat16_t(0.0);
+                if (lane == 0u) fa_corr[r] = 1.0;
+            }
+        }
+        barrier();
+
+        // 3. Rescale running O accumulators (1 tile/SG in fa_s).
+        if (base_i > 0u) {
+            const float cr = fa_corr[lr0];
+            if (subgroupAny(cr != 1.0)) {
+                [[unroll]] for (uint d = 0u; d < 4u; ++d) {
+                    coopMatStore(acc[d], fa_s, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                    fa_s[out_base + e0] *= cr;
+                    fa_s[out_base + e1] *= cr;
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                    coopMatLoad(acc[d], fa_s, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                }
+            }
+        }
+
+        // 4. O [8, 256] += P [8, 64] * V [64, 256] in up to four 16-key steps.
+        // Prefetch the next step's 64 token ids on the last kb step after V load
+        // so zero extra barriers are needed.
+        const uint last_kb = (blk_len - 1u) & ~15u;
+        [[dont_unroll]] for (uint kb = 0u; kb < QA8_BK; kb += 16u) {
+            if (kb >= blk_len) break;
+            [[unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
+                const uint u = pass * 256u + tid;
+                const uint vr = u >> 5u;
+                const uint vc = (u & 31u) * 8u;
+                const uint v_dst = vr * QA8_V_STRIDE + vc;
+                const uint ki = kb + vr;
+                if (ki < blk_len) {
+                    const uint tok = fa_tok[ki];
+#ifdef KERNEL_qsa_attn_gqa_m8_q8
+                    const float sc = float(vs_head.v[tok * 8u + (vc >> 5u)]);
+                    const uvec2 qv = U32x2(v_head + uint64_t(tok) * QA8_D + vc).v[0];
+                    qa8_store_kv_q8(qv, sc, v_dst);
+#else
+                    qa8_store_kv(U32x4(v_head + 2u * (uint64_t(tok) * QA8_D + vc)).v[0], v_dst);
+#endif
+                } else {
+                    [[unroll]] for (uint z = 0u; z < 8u; ++z) fa_kv[v_dst + z] = bfloat16_t(0.0);
+                }
+            }
+            barrier();
+
+            if (kb == last_kb && tid < QA8_BK && base_i + QA8_BK < n_tok) {
+                fa_tok[tid] = qa8_token_at(base_i + QA8_BK + tid, n_tok, n_full, ratio, tail_base, sel_row);
+            }
+
+            [[unroll]] for (uint ks = 0u; ks < 16u; ks += 8u) {
+                MatA8 ma;
+                coopMatLoad(ma, fa_p, kb + ks, QA8_P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint d = 0u; d < 4u; ++d) {
+                    MatB8 mb;
+                    coopMatLoad(mb, fa_kv, ks * QA8_V_STRIDE + sg_d + 8u * d,
+                                QA8_V_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    acc[d] = coopMatMulAdd(ma, mb, acc[d]);
+                }
+            }
+            barrier();
+        }
+    }
+
+    // 5. Final normalization and packed BF16 store (1 tile/SG in fa_s).
+    const float sum_v = lr0 < h_valid ? fa_sum[lr0] : 0.0;
+    const float inv_s = sum_v > 0.0 ? (1.0 / sum_v) : 0.0;
+    const uint64_t row_out =
+        out_base_ptr + 2u * (uint64_t(qi) * NQ + uint64_t(kh) * group + h0 + lr0) * QA8_D;
+
+    [[unroll]] for (uint d = 0u; d < 4u; ++d) {
+        coopMatStore(acc[d], fa_s, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                       gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        if (lr0 < h_valid) {
+            const uint b0 = uint(bf16_bits(fa_s[out_base + e0] * inv_s));
+            const uint b1 = uint(bf16_bits(fa_s[out_base + e1] * inv_s));
+            U32(row_out + 2u * (sg_d + 8u * d + lc0)).v[0] = b0 | (b1 << 16u);
+        }
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                       gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    }
+}
+#endif
