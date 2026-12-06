@@ -262,18 +262,22 @@ pub(super) struct SpecAhead {
 impl Qwen4ExpModel {
     /// Whether the draft gate drops proposals ([`DRAFT_MIN_PROB`]): on lily's
     /// own checkpoints and on non-matrix-unit G16 GGUF kernels, whose verify
-    /// passes of one to four rows (`1 + drafts <= GATED_PREFILL_ROWS`) compute
-    /// every row bit-identically (the gate leaves greedy output unchanged).
-    /// Disabled on legacy GGUF GEMVs and on deeper chains (`drafts >= 4`),
-    /// where trimming across the four-row boundary can switch QSA split size
-    /// (`QSA_SMALL_ROWS`) or Q4_K/Q5_K GEMM-vs-GEMV reduction order.
+    /// passes compute every row bit-identically (the gate leaves greedy output
+    /// unchanged). Extends to `1 + drafts <= GEMV_MAX_ROWS_WIDE` (`drafts <= 7`)
+    /// when every trunk layer stays on exact-F32 `m = 1..=8` kernels
+    /// (`g16_wide_row_invariant`).
     /// `LILY_DRAFT_GATE=force` overrides this check on Linux for benchmarking.
     fn draft_gated(&self, drafts: usize) -> bool {
         if std::env::var("LILY_DRAFT_GATE").is_ok_and(|v| v == "force") {
             return cfg!(target_os = "linux");
         }
+        let max_rows = if self.g16_wide_row_invariant {
+            crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
+        } else {
+            super::model::GATED_PREFILL_ROWS
+        };
         self.draft_gate
-            && drafts < super::model::GATED_PREFILL_ROWS
+            && drafts < max_rows
             && (self.config.gguf_down_cols.is_none() || self.g16_row_invariant)
     }
 
