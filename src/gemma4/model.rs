@@ -17,7 +17,7 @@ use crate::gguf::Gguf;
 use crate::glm53::model::Mapped;
 use crate::kernels::gemma4::{self as g4, AttnShape};
 use crate::kernels::glm53::{self as k, QWeight};
-use crate::kernels::sample::SamplerScratch;
+use crate::kernels::sample::{SamplerScratch, SamplingParams};
 use crate::metal::{Buffer, ComputePass, MetalContext};
 use crate::tensor::{DType, Tensor};
 
@@ -321,7 +321,9 @@ pub struct Gemma4State {
     pub h_last: Tensor,
     /// A verify pass that fed rows from this position and the draws of its
     /// rows, until `finish_speculation` decides what stays.
-    pub(crate) spec: Option<(usize, usize, Vec<u32>)>,
+    pub(crate) spec: Option<(usize, usize, Vec<u32>, usize, SamplingParams, usize)>,
+    /// Last proposals whose kept distributions live in `Gemma4Draft::draft_dists`.
+    pub(crate) last_drafts: Vec<u32>,
     /// The sliding window: what a snapshot keeps of each ring.
     pub window: usize,
 }
@@ -342,7 +344,11 @@ impl Gemma4State {
                 let swa = cfg.swa[il];
                 let slots = if swa { ring_slots(cfg) } else { capacity };
                 Ok(LayerCache {
-                    k: Tensor::zeros(ctx, &[slots * cfg.k_cache_width(il)], DType::F16)?,
+                    k: Tensor::zeros(
+                        ctx,
+                        &[slots * cfg.k_cache_width(il)],
+                        DType::F16,
+                    )?,
                     v: Tensor::zeros(ctx, &[slots * cfg.kv_width(il)], DType::F16)?,
                     slots,
                     swa,
@@ -356,6 +362,7 @@ impl Gemma4State {
             layers,
             h_last: Tensor::zeros(ctx, &[cfg.hidden], DType::F32)?,
             spec: None,
+            last_drafts: Vec::new(),
             window: cfg.window,
         })
     }
@@ -440,7 +447,12 @@ impl Scratch {
 
     /// Scratch for states of up to `capacity` tokens and runs of up to
     /// `rows` rows.
-    pub fn new(ctx: &MetalContext, cfg: &Config, capacity: usize, rows: usize) -> Result<Self> {
+    pub fn new(
+        ctx: &MetalContext,
+        cfg: &Config,
+        capacity: usize,
+        rows: usize,
+    ) -> Result<Self> {
         ensure!((MAX_ROWS..=PREFILL_ROWS).contains(&rows), "runs of {rows} rows");
         let m = rows;
         let f = |n: usize| Tensor::zeros(ctx, &[n], DType::F32);
@@ -852,7 +864,8 @@ impl Gemma4Model {
         for off in (0..m).step_by(turn) {
             let n = turn.min(m - off);
             let rows = |t: &Tensor, w: usize| t.view(off * w, &[n * w]);
-            let (q, qo, heads) = (rows(&sc.q, qw)?, rows(&sc.qo, qw)?, rows(&sc.heads, qw)?);
+            let (q, qo, heads) =
+                (rows(&sc.q, qw)?, rows(&sc.qo, qw)?, rows(&sc.heads, qw)?);
             let k_raw = rows(&sc.kv, kw)?;
             let v_raw = if l.v.is_some() { rows(&sc.vraw, kw)? } else { k_raw.clone() };
             g4::qkv(

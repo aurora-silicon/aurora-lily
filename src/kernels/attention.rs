@@ -793,17 +793,7 @@ pub fn sdpa_prefill<'t>(
             kernel = SDPA_PREFILL_TILED_KERNEL;
         }
     }
-    sdpa_prefill_with(
-        ctx,
-        pass,
-        kernel,
-        q,
-        k_cache,
-        v_cache,
-        out,
-        base_len,
-        scale,
-    )
+    sdpa_prefill_with(ctx, pass, kernel, q, k_cache, v_cache, out, base_len, scale)
 }
 
 /// [`sdpa_prefill`] with the kernel named (the tests' reference kernel takes
@@ -1687,6 +1677,127 @@ pub fn sdpa_decode_split64_gated<'c>(
     )?;
     pass.memory_barrier()?;
     crate::kernels::qwen36::attn_gate(ctx, pass, out_scratch, qg, y, 1, nq)
+}
+
+/// [`sdpa_decode_split64_gated`] over `m` consecutive verify rows at lengths
+/// `pos0 + 1 ..= pos0 + m`. When the split scratch has room for all `m` rows
+/// simultaneously (every context up to 64K at `m=4`, zero extra VRAM), all `m`
+/// split dispatches run concurrently behind a single barrier before all `m`
+/// fused combine+gate dispatches, producing bit-identical results with `m`x
+/// fewer barriers.
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_decode_split64_gated_batch<'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_cache: impl Into<Kv<'c>>,
+    qg: &Tensor,
+    y: &Tensor,
+    out_scratch: &Tensor,
+    pos0: usize,
+    m: usize,
+    scale: f32,
+    split_scratch: (&Tensor, &Tensor),
+) -> Result<()> {
+    let (k_kv, v_kv) = (k_cache.into(), v_cache.into());
+    let format = Kv::pair_format(&k_kv, &v_kv)?;
+    let (kvh, max_seq, d) = k_kv.shape();
+    let nq = q.numel() / (m * d);
+    ensure!(m > 0 && q.numel() == m * nq * d, "batch q shape mismatch");
+    let (partials, stats) = split_scratch;
+    let max_splits = (pos0 + m).div_ceil(SDPA_SPLIT64);
+    let any_short = (pos0 + 1) <= SDPA_SPLIT64 && bfloat_kernels(ctx);
+    let fits_all = partials.numel() >= m * nq * max_splits * d
+        && stats.numel() >= m * nq * max_splits * 2;
+    if m > 1 && format == KvFormat::Bf16 && !any_short && fits_all && d == 256 {
+        ensure!(
+            partials.dtype() == DType::F32 && stats.dtype() == DType::F32,
+            "split scratch of {:?}",
+            partials.dtype()
+        );
+        let group = nq / kvh;
+        let stage1 = ctx.pipeline(
+            bits(ctx, "sdpa_decode_split64_bf16", "sdpa_decode_split64_bf16_bits"),
+            SOURCE,
+            MslVersion::V3_1,
+        )?;
+        let p_stride = nq * max_splits * d;
+        let s_stride = nq * max_splits * 2;
+        for r in 0..m {
+            let len = pos0 + r + 1;
+            let splits = len.div_ceil(SDPA_SPLIT64);
+            let qr = q.view(r * nq * d, &[nq, d])?;
+            let pr = partials.view(r * p_stride, &[nq * splits * d])?;
+            let sr = stats.view(r * s_stride, &[nq * splits * 2])?;
+            pass.dispatch_at(
+                &stage1,
+                &[
+                    qr.binding(),
+                    k_kv.values.binding(),
+                    v_kv.values.binding(),
+                    pr.binding(),
+                    sr.binding(),
+                ],
+                &[
+                    &u32_bytes(d),
+                    &u32_bytes(max_seq),
+                    &u32_bytes(len),
+                    &u32_bytes(splits),
+                    &u32_bytes(group),
+                    &scale.to_ne_bytes(),
+                ],
+                Grid::Threadgroups {
+                    groups: (nq, splits, 1),
+                    threadgroup: (256, 1, 1),
+                },
+            )?;
+        }
+        pass.level_barrier(&[partials, stats])?;
+        let stage2 = ctx.pipeline(
+            bits(ctx, "sdpa_decode_combine_gate", "sdpa_decode_combine_gate_bits"),
+            SOURCE,
+            MslVersion::V3_1,
+        )?;
+        for r in 0..m {
+            let len = pos0 + r + 1;
+            let splits = len.div_ceil(SDPA_SPLIT64);
+            let pr = partials.view(r * p_stride, &[nq * splits * d])?;
+            let sr = stats.view(r * s_stride, &[nq * splits * 2])?;
+            let qgr = qg.view(r * nq * 2 * d, &[nq * 2 * d])?;
+            let yr = y.view(r * nq * d, &[nq * d])?;
+            pass.dispatch_at(
+                &stage2,
+                &[pr.binding(), sr.binding(), qgr.binding(), yr.binding()],
+                &[&u32_bytes(d), &u32_bytes(splits)],
+                Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+            )?;
+        }
+        return Ok(());
+    }
+    for r in 0..m {
+        if r > 0 {
+            pass.memory_barrier()?;
+        }
+        let qr = q.view(r * nq * d, &[nq, d])?;
+        let qgr = qg.view(r * nq * 2 * d, &[nq * 2 * d])?;
+        let yr = y.view(r * nq * d, &[nq * d])?;
+        let or = out_scratch.view(r * nq * d, &[nq, d])?;
+        sdpa_decode_split64_gated(
+            ctx,
+            pass,
+            &qr,
+            k_kv,
+            v_kv,
+            &qgr,
+            &yr,
+            &or,
+            pos0 + r + 1,
+            scale,
+            split_scratch,
+        )?;
+    }
+    Ok(())
 }
 
 /// [`sdpa_decode`] over a q8 cache: the per-head split kernel for every

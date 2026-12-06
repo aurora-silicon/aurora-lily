@@ -10,7 +10,7 @@ use super::model::{Glm53Model, Glm53State, LayerState, Logits, PREFILL_ROWS, Scr
 use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
 };
-use crate::kernels::sample::{SamplingParams, sample_f32};
+use crate::kernels::sample::{SamplingParams, sample_f32, sample_spec_f32, samples};
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::tensor::{DType, Tensor};
 
@@ -165,6 +165,7 @@ impl DecodeStateApi for Glm53State {
             snapshot.tensors.iter().zip(live).collect();
         gpu_copy(ctx, &pairs)?;
         self.pos = snapshot.pos;
+        self.last_mtp_drafts.clear();
         Ok(())
     }
 
@@ -211,7 +212,7 @@ impl Glm53Model {
     /// reading hidden row `row` of the scratch; returns the draft when
     /// asked. Waits for the GPU.
     #[allow(clippy::too_many_arguments)]
-    fn mtp_step(
+    fn mtp_step_with_params(
         &self,
         ctx: &MetalContext,
         state: &mut Glm53State,
@@ -220,12 +221,16 @@ impl Glm53Model {
         row: usize,
         p: usize,
         draft: bool,
+        params: &SamplingParams,
+        step: usize,
     ) -> Result<u32> {
         scratch.stage_mtp_token(token)?;
         let hidden = scratch.hidden.view(row * self.cfg.hidden, &[self.cfg.hidden])?;
         let token = scratch.mtp_io.view(0, &[1])?;
         let pass = self.begin(ctx)?;
-        self.encode_mtp(ctx, &pass, state, scratch, &token, &hidden, p, draft)?;
+        self.encode_mtp_with_params(
+            ctx, &pass, state, scratch, &token, &hidden, p, draft, params, step,
+        )?;
         pass.commit_wait()?;
         state.mtp_next = Some(p + 1);
         Ok(scratch.mtp_io.to_u32()?[1])
@@ -295,10 +300,27 @@ const DRAFT_MIN_PROB: f32 = 0.3;
 
 impl Glm53Model {
     /// The MTP step's draft as a proposal list: empty when its probability
-    /// is below [`Self::draft_min_prob`].
-    fn proposal(&self, scratch: &Scratch, draft: u32) -> Result<Vec<u32>> {
-        let p = scratch.mtp_prob.to_f32()?[0];
-        Ok(if p >= self.draft_min_prob { vec![draft] } else { Vec::new() })
+    /// is below [`Self::draft_min_prob`] under greedy decoding; kept under
+    /// stochastic sampling so Leviathan-Chen retains full acceptance.
+    fn proposal(
+        &self,
+        state: &mut Glm53State,
+        scratch: &Scratch,
+        draft: u32,
+        params: &SamplingParams,
+    ) -> Result<Vec<u32>> {
+        let keep = if samples(params) {
+            true
+        } else {
+            scratch.mtp_prob.to_f32()?[0] >= self.draft_min_prob
+        };
+        state.last_mtp_drafts.clear();
+        if keep {
+            state.last_mtp_drafts.push(draft);
+            Ok(vec![draft])
+        } else {
+            Ok(Vec::new())
+        }
     }
 }
 
@@ -331,8 +353,8 @@ impl LanguageModel for Glm53Model {
         scratch: &mut Scratch,
         first: u32,
         _drafts: usize,
-        _params: &SamplingParams,
-        _step0: usize,
+        params: &SamplingParams,
+        step0: usize,
     ) -> Result<Vec<u32>> {
         ensure!(state.pos > 0, "drafting before any token was fed");
         // The last fed token's position; its stream mean is the scratch's
@@ -341,8 +363,10 @@ impl LanguageModel for Glm53Model {
         if state.mtp_next != Some(p) {
             state.mtp_min = Some(p);
         }
-        let draft = self.mtp_step(ctx, state, scratch, first, 0, p, true)?;
-        self.proposal(scratch, draft)
+        let draft = self.mtp_step_with_params(
+            ctx, state, scratch, first, 0, p, true, params, step0,
+        )?;
+        self.proposal(state, scratch, draft, params)
     }
 
     fn verify<'a>(
@@ -365,6 +389,10 @@ impl LanguageModel for Glm53Model {
         // draft is rejected.
         let snap = (rows > 1).then_some(0);
         let vocab = self.cfg.vocab;
+        let use_spec = samples(params)
+            && !drafts.is_empty()
+            && drafts.len() <= state.last_mtp_drafts.len()
+            && drafts == &state.last_mtp_drafts[..drafts.len()];
         let sc: &Scratch = scratch;
         self.run_step(
             ctx,
@@ -378,22 +406,38 @@ impl LanguageModel for Glm53Model {
                 for r in 0..rows {
                     let logits = sc.logits.view(r * vocab, &[vocab])?;
                     let out = sc.draws.view(r, &[1])?;
-                    sample_f32(
-                        ctx,
-                        pass,
-                        &logits,
-                        sc.sampler(),
-                        params,
-                        step0 + r,
-                        &out,
-                    )?;
+                    if use_spec && r < drafts.len() {
+                        let dist = sc.draft_dists.slot(r)?;
+                        let draft_tok = sc.spec_tokens.view(1 + r, &[1])?;
+                        sample_spec_f32(
+                            ctx,
+                            pass,
+                            &logits,
+                            sc.sampler(),
+                            params,
+                            step0 + r,
+                            &dist,
+                            &draft_tok,
+                            &out,
+                        )?;
+                    } else {
+                        sample_f32(
+                            ctx,
+                            pass,
+                            &logits,
+                            sc.sampler(),
+                            params,
+                            step0 + r,
+                            &out,
+                        )?;
+                    }
                     pass.memory_barrier()?;
                 }
                 Ok(())
             },
         )?;
         let draws = scratch.draws.to_u32()?[..rows].to_vec();
-        state.spec = Some((state.pos, rows, draws.clone()));
+        state.spec = Some((state.pos, rows, draws.clone(), *params, step0));
         state.pos += rows;
         // Nothing runs behind the verify pass: the draft is proposed in
         // finish_speculation, once the kept count is known.
@@ -410,12 +454,13 @@ impl LanguageModel for Glm53Model {
         draft: PendingPass<'_>,
     ) -> Result<Vec<u32>> {
         draft.wait()?;
-        let (pos0, rows, draws) = state
+        let (pos0, rows, draws, params, step0) = state
             .spec
             .take()
             .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
         ensure!(accepted < rows, "{accepted} accepted of {} drafts", rows - 1);
         state.pos = pos0 + 1 + accepted;
+        state.last_mtp_drafts.clear();
         if accepted + 1 < rows {
             // Back to the state after row 0.
             state.take_kda_snapshots(scratch);
@@ -437,7 +482,7 @@ impl LanguageModel for Glm53Model {
                 let token = scratch.draws.view(r, &[1])?;
                 let h = scratch.hidden.view(r * hidden, &[hidden])?;
                 let draft = r == accepted;
-                self.encode_mtp(
+                self.encode_mtp_with_params(
                     ctx,
                     &pass,
                     state,
@@ -446,11 +491,14 @@ impl LanguageModel for Glm53Model {
                     &h,
                     pos0 + r,
                     draft,
+                    &params,
+                    step0 + accepted + 1,
                 )?;
             }
             pass.commit_wait()?;
             state.mtp_next = Some(pos0 + accepted + 1);
-            proposals = self.proposal(scratch, scratch.mtp_io.to_u32()?[1])?;
+            proposals =
+                self.proposal(state, scratch, scratch.mtp_io.to_u32()?[1], &params)?;
         } else {
             state.mtp_next = None;
         }

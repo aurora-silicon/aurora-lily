@@ -1,5 +1,6 @@
 use super::{
-    BatchStats, Next, RowAhead, Slots, SoloStop, admits, next_action, park_next,
+    BatchMode, BatchSpecScheduler, BatchStats, Next, RowAhead, Slots, SoloStop, admits,
+    next_action, park_next,
 };
 
 #[test]
@@ -155,4 +156,26 @@ fn a_terminal_stop_later_in_an_inserted_group_wins_over_a_yield() {
     let mut stop = SoloStop::default();
     assert!(stop.observe(false, false));
     assert!(!stop.yielded_only());
+}
+
+#[test]
+fn batch_spec_scheduler_picks_faster_mode_and_reprobes_on_batch_change() {
+    let mut s = BatchSpecScheduler::new(true);
+    // Concurrency 2: plain measures 128 tok/s, spec measures 185 tok/s -> Spec wins.
+    assert_eq!(s.next_mode(2), BatchMode::ProbePlain);
+    s.observe_plain(16, 16.0 / 128.0);
+    assert_eq!(s.next_mode(2), BatchMode::ProbeSpec);
+    s.observe_spec(24, 24.0 / 185.0);
+    assert_eq!(s.next_mode(2), BatchMode::Spec);
+
+    // Concurrency grows to 4: resets to probe. Plain 160 vs Spec 115 -> Plain wins.
+    assert_eq!(s.next_mode(4), BatchMode::ProbePlain);
+    s.observe_plain(32, 32.0 / 160.0);
+    assert_eq!(s.next_mode(4), BatchMode::ProbeSpec);
+    s.observe_spec(48, 48.0 / 115.0);
+    assert_eq!(s.next_mode(4), BatchMode::Plain);
+
+    // Disabled scheduler always returns Plain.
+    let mut off = BatchSpecScheduler::new(false);
+    assert_eq!(off.next_mode(2), BatchMode::Plain);
 }

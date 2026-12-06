@@ -21,8 +21,14 @@ use crate::glm53::model::Mapped;
 use crate::kernels::attention::{self as attn, KvCache, KvFormat};
 use crate::kernels::glm53::{self as g, QWeight};
 use crate::kernels::qwen36::{self as k, GdnParams, GdnSnapshot, GdnState};
-use crate::kernels::sample::SamplerScratch;
+use crate::kernels::sample::{
+    DraftDists, SamplerScratch, SamplingParams, draft_params, draft_step,
+    sample_draft_prob_f32,
+};
 use crate::metal::{Buffer, ComputePass, MetalContext};
+use crate::qwen4exp::spec::{
+    DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM, DraftVocab, QWEN38_VOCAB, narrow_head_env,
+};
 use crate::tensor::{DType, Tensor};
 
 /// Rows a decode/verify step takes (the GEMV's limit).
@@ -116,6 +122,10 @@ pub struct Qwen36Model {
     pub context_cap: usize,
     /// A draft less probable than this under the MTP head is not proposed.
     pub draft_min_prob: f32,
+    /// Whether MTP drafting uses the narrow 98.6k-row LM head view on
+    /// Qwen3.5/3.6's 248,320-token vocabulary (automatically falling back to
+    /// the full head for 96 positions whenever an out-of-range token is fed).
+    pub(super) draft_narrow: bool,
     /// Requested depth, capped to the number of drafts the verifier supports.
     pub(super) draft_depth: usize,
     /// Rows a prompt step takes (and its scratch holds).
@@ -232,6 +242,7 @@ impl Qwen36Model {
         };
         let output_norm = mapped.f32("output_norm.weight")?;
         let context_cap = cfg.context_length.min(attn::MAX_SEQ);
+        let draft_narrow = cfg.vocab == QWEN38_VOCAB && narrow_head_env();
         #[cfg(target_os = "linux")]
         let ane_ffn = if !cfg.is_moe() && !ctx.matrix_units() {
             match crate::ane_ffn::AneDenseFfn::maybe_load(ctx, &gguf, &cfg) {
@@ -264,6 +275,7 @@ impl Qwen36Model {
             memory_limit: None,
             context_cap,
             draft_min_prob: 0.0,
+            draft_narrow,
             draft_depth: 1,
             prefill_rows,
             #[cfg(target_os = "linux")]
@@ -527,6 +539,8 @@ pub(super) struct VerifiedRows {
     pub draws: Vec<u32>,
     pub folded: bool,
     pub next_drafts: usize,
+    pub params: SamplingParams,
+    pub step0: usize,
 }
 
 /// A session: caches and recurrent state at position `pos`.
@@ -538,6 +552,12 @@ pub struct Qwen36State {
     pub max_capacity: usize,
     pub layers: Vec<LayerState>,
     pub mtp: Option<MtpState>,
+    /// Tracks whether recent tokens fall outside the narrow 98.6k draft head.
+    pub(super) draft_vocab: DraftVocab,
+    /// Last MTP proposals whose kept distributions live in `Scratch::draft_dists`
+    /// (verified against incoming `drafts` so synthetic verify calls never read
+    /// stale distributions).
+    pub(super) last_mtp_drafts: Vec<u32>,
     /// A verify pass that fed rows from this position and the draws of its
     /// rows, and whether it also ran the MTP head over its rows' pairs (the
     /// next drafts in `mtp_io`), until `finish_speculation` decides what
@@ -607,7 +627,16 @@ impl Qwen36State {
         } else {
             None
         };
-        Ok(Self { pos: 0, capacity, max_capacity, layers, mtp, spec: None })
+        Ok(Self {
+            pos: 0,
+            capacity,
+            max_capacity,
+            layers,
+            mtp,
+            draft_vocab: DraftVocab::default(),
+            last_mtp_drafts: Vec::new(),
+            spec: None,
+        })
     }
 
     /// Zeroes the recurrent state and rewinds (GPU idle).
@@ -623,6 +652,8 @@ impl Qwen36State {
             m.pos = 0;
         }
         self.pos = 0;
+        self.draft_vocab = DraftVocab::default();
+        self.last_mtp_drafts.clear();
         self.spec = None;
     }
 
@@ -706,13 +737,22 @@ pub struct Scratch {
     hbuf: Tensor,
     /// `[rows][2 hidden]`: normed embedding | normed hidden.
     cat: Tensor,
-    /// The MTP head's normed last row.
+    /// The MTP head's normed last rows (`[MAX_ROWS][hidden]`).
     pub(super) mtp_hn: Tensor,
-    /// U32[1 + MAX_ROWS]: the MTP step's input token (0) and its greedy
-    /// drafts (1..), one a drafted row.
+    /// Single-row scratch for chained MTP draft hidden states so `mtp_hn` is
+    /// never clobbered mid-chain.
+    pub(super) mtp_hn_step: Tensor,
+    /// U32[1 + MAX_ROWS]: the MTP step's input token (0) and its proposals
+    /// (1..), one per drafted row.
     pub mtp_io: Tensor,
     /// F32[MAX_ROWS]: the drafts' probabilities under the MTP head.
     pub mtp_prob: Tensor,
+    /// Kept draft distributions for Leviathan-Chen speculative sampling.
+    pub(super) draft_dists: DraftDists,
+    /// Scratch for `argmax_prob_f32` during greedy MTP drafting.
+    pub(super) draft_argmax_sums: Tensor,
+    /// F32[vocab] initialized once to `-inf` for the narrow 98.6k draft head.
+    pub(super) narrow_logits: Tensor,
     pub logits: Tensor,
     /// The last (or only) row's logits: `logits[0..vocab]`.
     pub logits_last: Tensor,
@@ -764,6 +804,10 @@ impl Scratch {
         let widest = [2 * h, inner, hq, ff_mlp].into_iter().max().unwrap_or(h);
         let xbf = if ctx.matrix_units() { r * widest } else { 2 };
         let logits = f(MAX_ROWS * cfg.vocab)?;
+        let narrow_logits =
+            Tensor::from_f32(ctx, &vec![f32::NEG_INFINITY; cfg.vocab], &[cfg.vocab])?;
+        let draft_dists = DraftDists::new(ctx, MAX_ROWS.saturating_sub(1).max(1))?;
+        let draft_argmax_sums = f(crate::kernels::elementwise::ARGMAX_GROUPS)?;
         // The chunked GDN runs on the matrix units only (`k::gdn`).
         let gchunk = if r >= k::GDN_CHUNK_MIN_ROWS && ctx.matrix_units() {
             let shapes = k::gdn_chunk_shapes(r, cfg.gdn_k_heads, cfg.gdn_v_heads);
@@ -834,8 +878,12 @@ impl Scratch {
             hbuf: f((r + 1) * h)?,
             cat: f(r * 2 * h)?,
             mtp_hn: f(MAX_ROWS * h)?,
+            mtp_hn_step: f(h)?,
             mtp_io: u(1 + MAX_ROWS)?,
             mtp_prob: f(MAX_ROWS)?,
+            draft_dists,
+            draft_argmax_sums,
+            narrow_logits,
             logits,
             sampler: SamplerScratch::new(ctx, cfg.vocab)?,
             next_token: u(2)?,
@@ -1519,15 +1567,66 @@ impl Qwen36Model {
         k::rmsnorm(ctx, pass, x, w, out, m, self.cfg.hidden, self.cfg.rms_eps)
     }
 
-    /// The MTP head over `m` pairs (llama.cpp's `graph_mtp`): pair `r` is
-    /// token `tokens[r]` with the trunk's normed hidden row `hin[r]` (the row
-    /// before the token's position), written to the head's cache row
-    /// `pos0 + r`. The last `drafts` pairs' greedy next tokens go to
-    /// `sc.mtp_io[1..=drafts]` and their probabilities to `sc.mtp_prob`.
-    /// Uses `sc.x` as its residual stream (after the trunk's head has read
-    /// it).
+    /// Projects one normed MTP hidden row (`[hidden]`) through the draft LM
+    /// head, taking the narrow 98.6k-row view when `!wide && self.draft_narrow`
+    /// (2.52x less DRAM bandwidth with zero extra weight memory) and falling
+    /// back to the full vocabulary otherwise.
+    fn draft_head_logits(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Scratch,
+        hn: &Tensor,
+        wide: bool,
+    ) -> Result<Tensor> {
+        let head = self.draft_head.as_ref().unwrap_or(&self.output);
+        if !wide && self.draft_narrow && head.rows == QWEN38_VOCAB {
+            let low_bytes = DRAFT_LOW_ROWS * head.row_bytes;
+            let spec_rows = QWEN38_VOCAB - DRAFT_SPECIAL_FROM;
+            let spec_off = DRAFT_SPECIAL_FROM * head.row_bytes;
+            let low = QWeight {
+                t: head.t.view(0, &[low_bytes])?,
+                ty: head.ty,
+                cols: head.cols,
+                rows: DRAFT_LOW_ROWS,
+                row_bytes: head.row_bytes,
+            };
+            let special = QWeight {
+                t: head.t.view(spec_off, &[spec_rows * head.row_bytes])?,
+                ty: head.ty,
+                cols: head.cols,
+                rows: spec_rows,
+                row_bytes: head.row_bytes,
+            };
+            let low_out = sc.narrow_logits.view(0, &[DRAFT_LOW_ROWS])?;
+            let spec_out = sc.narrow_logits.view(DRAFT_SPECIAL_FROM, &[spec_rows])?;
+            if k::gemv_q8_0_k4096_takes(head) {
+                k::gemv_q8_0_k4096(ctx, pass, &low, hn, &low_out, 1)?;
+                k::gemv_q8_0_k4096(ctx, pass, &special, hn, &spec_out, 1)?;
+            } else {
+                self.proj(
+                    ctx,
+                    pass,
+                    &[(&low, &low_out), (&special, &spec_out)],
+                    hn,
+                    None,
+                    1,
+                )?;
+            }
+            pass.memory_barrier()?;
+            return Ok(sc.narrow_logits.clone());
+        }
+        let out = sc.logits.view(0, &[self.cfg.vocab])?;
+        self.proj(ctx, pass, &[(head, &out)], hn, None, 1)?;
+        pass.memory_barrier()?;
+        Ok(out)
+    }
+
+    /// Runs the MTP block over `m` pairs without running the LM head: writes
+    /// K/V cache rows `pos0..pos0 + m` and, when `keep > 0`, norms the trailing
+    /// `keep` hidden rows into `hn_out[0..keep * hidden]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_mtp(
+    pub(crate) fn encode_mtp_hidden_into(
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
@@ -1537,12 +1636,13 @@ impl Qwen36Model {
         hin: &Tensor,
         pos0: usize,
         m: usize,
-        drafts: usize,
+        keep: usize,
+        hn_out: &Tensor,
     ) -> Result<()> {
         let cfg = &self.cfg;
         let w =
             self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP head loaded"))?;
-        ensure!(drafts <= m.min(MAX_ROWS), "{drafts} drafts of {m} MTP pairs");
+        ensure!(keep <= m.min(MAX_ROWS), "{keep} hiddens of {m} MTP pairs");
         let ms = st.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP state"))?;
         ensure!((1..=self.prefill_rows).contains(&m), "MTP over {m} pairs");
         ensure!(pos0 + m <= st.capacity, "MTP rows past the state's capacity");
@@ -1568,15 +1668,111 @@ impl Qwen36Model {
         self.encode_block(
             ctx, pass, sc, &w.layer, None, &ls, pos0, None, m, false, None,
         )?;
-        if drafts == 0 {
+        if keep == 0 {
             return Ok(());
         }
         let h = cfg.hidden;
-        let x = sc.x.view((m - drafts) * h, &[drafts * h])?;
-        let hn = sc.mtp_hn.view(0, &[drafts * h])?;
-        self.rmsnorm(ctx, pass, &x, &w.head_norm, &hn, drafts)?;
-        pass.memory_barrier()?;
+        let x = sc.x.view((m - keep) * h, &[keep * h])?;
+        let dst = hn_out.view(0, &[keep * h])?;
+        self.rmsnorm(ctx, pass, &x, &w.head_norm, &dst, keep)?;
+        pass.memory_barrier()
+    }
+
+    /// Chains `limit` MTP proposals inside a single command buffer, starting
+    /// from the already-computed normed MTP hidden row `sc.mtp_hn[row0]`.
+    /// Writes token IDs to `sc.mtp_io[1..=limit]`, raw top probabilities to
+    /// `sc.mtp_prob[0..limit]`, and kept draft distributions to
+    /// `sc.draft_dists[0..limit]` for exact Leviathan-Chen verification.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_mtp_chain(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        st: &Qwen36State,
+        sc: &Scratch,
+        row0: usize,
+        next_pos: usize,
+        limit: usize,
+        wide: bool,
+        params: &SamplingParams,
+        step0: usize,
+    ) -> Result<()> {
+        if limit == 0 {
+            return Ok(());
+        }
+        ensure!(limit < MAX_ROWS, "MTP chain of {limit} exceeds {}", MAX_ROWS - 1);
+        let h = self.cfg.hidden;
+        let head_params = draft_params(params);
+        for i in 0..limit {
+            let hn = if i == 0 {
+                sc.mtp_hn.view(row0 * h, &[h])?
+            } else {
+                sc.mtp_hn_step.clone()
+            };
+            let logits = self.draft_head_logits(ctx, pass, sc, &hn, wide)?;
+            let out = sc.mtp_io.view(1 + i, &[1])?;
+            let prob = sc.mtp_prob.view(i, &[1])?;
+            let dist = sc.draft_dists.slot(i)?;
+            sample_draft_prob_f32(
+                ctx,
+                pass,
+                &logits,
+                &sc.sampler,
+                &head_params,
+                draft_step(step0 + i),
+                &out,
+                &dist,
+                &prob,
+                &sc.draft_argmax_sums,
+            )?;
+            pass.memory_barrier()?;
+            if i + 1 < limit {
+                self.encode_mtp_hidden_into(
+                    ctx,
+                    pass,
+                    st,
+                    sc,
+                    &out,
+                    &hn,
+                    next_pos + i,
+                    1,
+                    1,
+                    &sc.mtp_hn_step,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The MTP head over `m` pairs (llama.cpp's `graph_mtp`): pair `r` is
+    /// token `tokens[r]` with the trunk's normed hidden row `hin[r]` (the row
+    /// before the token's position), written to the head's cache row
+    /// `pos0 + r`. The last `drafts` pairs' greedy next tokens go to
+    /// `sc.mtp_io[1..=drafts]` and their probabilities to `sc.mtp_prob`.
+    /// Uses `sc.x` as its residual stream (after the trunk's head has read
+    /// it).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_mtp(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        st: &Qwen36State,
+        sc: &Scratch,
+        tokens: &Tensor,
+        hin: &Tensor,
+        pos0: usize,
+        m: usize,
+        drafts: usize,
+    ) -> Result<()> {
+        self.encode_mtp_hidden_into(
+            ctx, pass, st, sc, tokens, hin, pos0, m, drafts, &sc.mtp_hn,
+        )?;
+        if drafts == 0 {
+            return Ok(());
+        }
+        let cfg = &self.cfg;
         let head = self.draft_head.as_ref().unwrap_or(&self.output);
+        let hn = sc.mtp_hn.view(0, &[drafts * cfg.hidden])?;
         self.proj(ctx, pass, &[(head, &sc.logits)], &hn, None, drafts)?;
         pass.memory_barrier()?;
         for j in 0..drafts {
@@ -1589,7 +1785,7 @@ impl Qwen36Model {
                 pass,
                 &logits,
                 &sc.sampler,
-                &crate::kernels::sample::SamplingParams::greedy(),
+                &SamplingParams::greedy(),
                 0,
                 &out,
             )?;
@@ -1805,17 +2001,16 @@ impl Qwen36Model {
         pass.memory_barrier()
     }
 
-    /// Restore the accepted rows after swapping in the row-zero snapshot.
-    /// KV rows are already in place. Only the recurrent state and its
-    /// convolution window need updating, using the original verify inputs.
-    pub(super) fn replay_gdn(
+    /// Encodes GDN replay of `rows` accepted rows into `pass` after swapping
+    /// in the row-zero snapshot (zero extra submit/wait round-trip).
+    pub(super) fn encode_replay_gdn(
         &self,
         ctx: &MetalContext,
+        pass: &ComputePass<'_>,
         st: &Qwen36State,
         sc: &Scratch,
         rows: usize,
     ) -> Result<()> {
-        let pass = self.begin(ctx)?;
         let cfg = &self.cfg;
         for ((layer, state), input) in
             self.layers.iter().zip(&st.layers).zip(&sc.replay)
@@ -1842,7 +2037,7 @@ impl Qwen36Model {
             let state = GdnState { conv, s };
             k::gdn_step(
                 ctx,
-                &pass,
+                pass,
                 &p,
                 &state,
                 None,
@@ -1856,9 +2051,8 @@ impl Qwen36Model {
                 cfg.rms_eps,
             )?;
             pass.memory_barrier()?;
-            k::gdn_conv_window(ctx, &pass, &p, &state, None, &qkv, rows)?;
+            k::gdn_conv_window(ctx, pass, &p, &state, None, &qkv, rows)?;
         }
-        pass.commit_wait()?;
         Ok(())
     }
 
@@ -1909,33 +2103,23 @@ impl Qwen36Model {
         let q = sc.qb.view(0, &[m, nq, d])?;
         let out = sc.attn.view(0, &[m, nq, d])?;
         if m <= MAX_ROWS {
-            // Decode and verify rows through the decode kernel, row by row
-            // (a verify row then attends as a decode step would: the prompt
-            // kernel rounds in another order, and speculation parted from
-            // plain greedy decoding at near ties). The output gate folds into
-            // the split combine pass, bit-identical to `attn_gate`.
-            for r in 0..m {
-                if r > 0 {
-                    pass.memory_barrier()?;
-                }
-                let qr = sc.qb.view(r * nq * d, &[nq, d])?;
-                let qgr = sc.qg.view(r * nq * 2 * d, &[nq * 2 * d])?;
-                let yr = sc.y.view(r * nq * d, &[nq * d])?;
-                let or = sc.attn.view(r * nq * d, &[nq, d])?;
-                attn::sdpa_decode_split64_gated(
-                    ctx,
-                    pass,
-                    &qr,
-                    kc,
-                    vc,
-                    &qgr,
-                    &yr,
-                    &or,
-                    pos0 + r + 1,
-                    scale,
-                    (&sc.split_partials, &sc.split_stats),
-                )?;
-            }
+            // Decode and verify rows through the decode kernel (batched
+            // concurrently behind one barrier when scratch permits; bit-exact
+            // with per-row decode so speculation matches plain greedy).
+            attn::sdpa_decode_split64_gated_batch(
+                ctx,
+                pass,
+                &q,
+                kc,
+                vc,
+                &sc.qg,
+                &sc.y,
+                &out,
+                pos0,
+                m,
+                scale,
+                (&sc.split_partials, &sc.split_stats),
+            )?;
         } else {
             ensure!(
                 self.kv_format == KvFormat::Bf16,

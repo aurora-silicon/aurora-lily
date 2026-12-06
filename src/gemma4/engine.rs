@@ -17,7 +17,7 @@ use super::model::{
 use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
 };
-use crate::kernels::sample::{SamplingParams, sample_f32};
+use crate::kernels::sample::{SamplingParams, sample_f32, sample_spec_f32, samples};
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::tensor::{DType, Tensor};
 
@@ -186,6 +186,7 @@ impl DecodeStateApi for Gemma4State {
         }
         host_copy(&snapshot.h_last, &self.h_last, self.h_last.byte_len());
         self.pos = snapshot.pos;
+        self.last_drafts.clear();
         Ok(())
     }
 
@@ -288,31 +289,51 @@ pub(crate) fn drafts_fit(pos: usize, max_capacity: usize, n: usize) -> usize {
 }
 
 impl Gemma4Model {
-    /// Up to `n` greedy drafts following `token` (at the state's position),
-    /// from the state's last hidden (`h_last`); the proposals end before the
-    /// first draft below the probability gate, and at the state's last
-    /// rows. Waits.
+    /// Up to `n` drafts following `token` (at the state's position), from the
+    /// state's last hidden (`h_last`); under greedy decoding truncates before
+    /// the first draft below the probability gate, and under stochastic
+    /// sampling keeps the full chain for Leviathan-Chen verification. Waits.
+    #[allow(clippy::too_many_arguments)]
     fn propose(
         &self,
         ctx: &MetalContext,
-        state: &Gemma4State,
+        state: &mut Gemma4State,
         scratch: &Scratch,
         token: u32,
         n: usize,
+        params: &SamplingParams,
+        step0: usize,
     ) -> Result<Vec<u32>> {
+        state.last_drafts.clear();
         let Some(draft) = &self.draft else { return Ok(Vec::new()) };
         check_tokens(&[token], self.cfg.vocab)?;
-        let n = drafts_fit(state.pos, state.max_capacity, n);
+        let n = drafts_fit(state.pos, state.max_capacity, n.min(self.drafts));
         if n == 0 {
             return Ok(Vec::new());
         }
         draft.stage_token(token)?;
         let pass = self.begin(ctx)?;
-        draft.encode(ctx, &pass, self, state, scratch, &state.h_last, n)?;
+        draft.encode_with_params(
+            ctx,
+            &pass,
+            self,
+            state,
+            scratch,
+            &state.h_last,
+            n,
+            params,
+            step0,
+        )?;
         pass.commit_wait()?;
         let (tokens, probs) = draft.read(n)?;
-        let keep = probs.iter().take_while(|&&p| p >= self.draft_min_prob).count();
-        Ok(tokens[..keep].to_vec())
+        let keep = if samples(params) {
+            n
+        } else {
+            probs.iter().take_while(|&&p| p >= self.draft_min_prob).count()
+        };
+        let out = tokens[..keep].to_vec();
+        state.last_drafts.extend_from_slice(&out);
+        Ok(out)
     }
 }
 
@@ -368,7 +389,11 @@ pub(crate) fn partial_bytes_per_token(cfg: &super::config::Config) -> u64 {
 /// MAX_SEQ) whose session at its peak (`session_peak` at `capacity_cap` of
 /// it, with `checkpoints` snapshots) and attention partials fit `room`
 /// bytes.
-pub(crate) fn fit_tokens(cfg: &super::config::Config, room: u64, checkpoints: usize) -> usize {
+pub(crate) fn fit_tokens(
+    cfg: &super::config::Config,
+    room: u64,
+    checkpoints: usize,
+) -> usize {
     let peak = |c: usize| super::model::session_peak(cfg, c, checkpoints);
     let per_token = (peak(256) - peak(0)) / 256 + partial_bytes_per_token(cfg);
     let rows = room.saturating_sub(peak(0)) / per_token.max(1);
@@ -439,7 +464,8 @@ impl LanguageModel for Gemma4Model {
                 let scratch = ctx.current_allocated().saturating_sub(before);
                 drop(probe);
                 let allocated = before + scratch + PASS_ARENAS;
-                let context = model.fit_context(limit, allocated as u64, checkpoints).ok();
+                let context =
+                    model.fit_context(limit, allocated as u64, checkpoints).ok();
                 fits.push((rows, allocated, context));
             }
             let contexts: Vec<(usize, Option<usize>)> =
@@ -473,10 +499,10 @@ impl LanguageModel for Gemma4Model {
         scratch: &mut Scratch,
         first: u32,
         drafts: usize,
-        _params: &SamplingParams,
-        _step0: usize,
+        params: &SamplingParams,
+        step0: usize,
     ) -> Result<Vec<u32>> {
-        self.propose(ctx, state, scratch, first, drafts)
+        self.propose(ctx, state, scratch, first, drafts, params, step0)
     }
 
     fn verify<'a>(
@@ -488,7 +514,7 @@ impl LanguageModel for Gemma4Model {
         drafts: &[u32],
         params: &SamplingParams,
         step0: usize,
-        _next_drafts: usize,
+        next_drafts: usize,
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
         let rows = 1 + drafts.len();
         ensure!(rows <= MAX_ROWS, "verify of {rows} rows");
@@ -500,18 +526,52 @@ impl LanguageModel for Gemma4Model {
             std::iter::once(pending).chain(drafts.iter().copied()).collect();
         scratch.stage_tokens(&tokens)?;
         let vocab = self.cfg.vocab;
+        let use_spec = samples(params)
+            && self.draft.is_some()
+            && !drafts.is_empty()
+            && drafts.len() <= state.last_drafts.len()
+            && drafts == &state.last_drafts[..drafts.len()];
         let sc: &Scratch = scratch;
         self.run_rows(ctx, state, sc, rows, Logits::All, |pass| {
             for r in 0..rows {
                 let logits = sc.logits.view(r * vocab, &[vocab])?;
                 let out = sc.draws.view(r, &[1])?;
-                sample_f32(ctx, pass, &logits, sc.sampler(), params, step0 + r, &out)?;
+                if use_spec && r < drafts.len() {
+                    let dist = self
+                        .draft
+                        .as_ref()
+                        .expect("draft checked above")
+                        .draft_dist(r)?;
+                    let draft_tok = sc.tokens.view(1 + r, &[1])?;
+                    sample_spec_f32(
+                        ctx,
+                        pass,
+                        &logits,
+                        sc.sampler(),
+                        params,
+                        step0 + r,
+                        &dist,
+                        &draft_tok,
+                        &out,
+                    )?;
+                } else {
+                    sample_f32(
+                        ctx,
+                        pass,
+                        &logits,
+                        sc.sampler(),
+                        params,
+                        step0 + r,
+                        &out,
+                    )?;
+                }
                 pass.memory_barrier()?;
             }
             Ok(())
         })?;
         let draws = scratch.draws.to_u32()?[..rows].to_vec();
-        state.spec = Some((state.pos, rows, draws.clone()));
+        state.spec =
+            Some((state.pos, rows, draws.clone(), next_drafts, *params, step0));
         state.pos += rows;
         // The next drafts are drawn in finish_speculation, once the kept
         // count is known.
@@ -528,7 +588,7 @@ impl LanguageModel for Gemma4Model {
         draft: PendingPass<'_>,
     ) -> Result<Vec<u32>> {
         draft.wait()?;
-        let (pos0, rows, draws) = state
+        let (pos0, rows, draws, next_drafts, params, step0) = state
             .spec
             .take()
             .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
@@ -536,6 +596,7 @@ impl LanguageModel for Gemma4Model {
         // Rows past the accepted ones wrote cache slots that later
         // positions overwrite before anything reads them.
         state.pos = pos0 + 1 + accepted;
+        state.last_drafts.clear();
         // The pass left its last row's hidden in h_last; the draft model's
         // input is the last kept row's (the GPU is idle on both).
         if accepted + 1 < rows {
@@ -548,7 +609,15 @@ impl LanguageModel for Gemma4Model {
         if !propose {
             return Ok(Vec::new());
         }
-        self.propose(ctx, state, scratch, draws[accepted], self.drafts)
+        self.propose(
+            ctx,
+            state,
+            scratch,
+            draws[accepted],
+            next_drafts,
+            &params,
+            step0 + accepted + 1,
+        )
     }
 
     fn max_position_embeddings(&self) -> usize {
@@ -587,7 +656,9 @@ impl LanguageModel for Gemma4Model {
         Some(
             (0..self.cfg.n_layer)
                 .filter(|&il| self.cfg.swa[il])
-                .map(|il| 2 * slots * (self.cfg.k_cache_width(il) + self.cfg.kv_width(il)))
+                .map(|il| {
+                    2 * slots * (self.cfg.k_cache_width(il) + self.cfg.kv_width(il))
+                })
                 .sum(),
         )
     }

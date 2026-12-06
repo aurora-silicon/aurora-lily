@@ -58,7 +58,6 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
                 put(blk, 0, rng.gen_range(0.001..0.01));
                 put(blk, 2, rng.gen_range(0.001..0.01));
             }
-            GgmlType::Q6K => put(blk, 208, rng.gen_range(0.0001..0.001)),
             other => panic!("no random {other:?} blocks"),
         }
     }
@@ -490,13 +489,11 @@ fn moe_timing() {
     // Passes as long as a decode step's (32 dispatches measured 30% apart).
     let repeat = 256;
     let (experts, hidden, ff, used) = (24, 2816, 704, 8);
-    for (gt, dt) in
-        [
-            (GgmlType::Iq2Xxs, GgmlType::Iq4Nl),
-            (GgmlType::Iq2S, GgmlType::Iq4Nl),
-            (GgmlType::Q5K, GgmlType::Q8_0),
-        ]
-    {
+    for (gt, dt) in [
+        (GgmlType::Iq2Xxs, GgmlType::Iq4Nl),
+        (GgmlType::Iq2S, GgmlType::Iq4Nl),
+        (GgmlType::Q5K, GgmlType::Q8_0),
+    ] {
         let layers: Vec<(QWeight, QWeight)> = (0..4)
             .map(|_| {
                 let gu = random_blocks(&mut rng, gt, experts * 2 * ff * hidden);
@@ -844,13 +841,11 @@ fn moe_grouped_matches_a_bf16_reference() {
     let (hid, ff, ne, used, m) = (512, 128, 12, 8, 140);
     let bfw = |v: f32| f32::from_bits((v.to_bits() + 0x8000) & 0xffff_0000);
     let bf = |v: f32| half::bf16::from_f32(v).to_f32();
-    for (gt, dt) in
-        [
-            (GgmlType::Iq2Xxs, GgmlType::Iq4Nl),
-            (GgmlType::Iq2S, GgmlType::Iq4Nl),
-            (GgmlType::Q5K, GgmlType::Q8_0),
-        ]
-    {
+    for (gt, dt) in [
+        (GgmlType::Iq2Xxs, GgmlType::Iq4Nl),
+        (GgmlType::Iq2S, GgmlType::Iq4Nl),
+        (GgmlType::Q5K, GgmlType::Q8_0),
+    ] {
         let gu_raw = random_blocks(&mut rng, gt, ne * 2 * ff * hid);
         let dn_raw = random_blocks(&mut rng, dt, ne * hid * ff);
         let gu = QWeight::from_bytes(&ctx, &gu_raw, gt, hid, ne * 2 * ff).unwrap();
@@ -1294,8 +1289,10 @@ fn attention_decode_timing() {
                 let v: Vec<f32> = f32s(&mut rng, ring * kvh * d, -1.0, 1.0);
                 let h = |x: &[f32]| {
                     let o = Tensor::zeros(&ctx, &[x.len()], DType::F16).unwrap();
-                    let b: Vec<u8> =
-                        x.iter().flat_map(|v| f16::from_f32(*v).to_bits().to_le_bytes()).collect();
+                    let b: Vec<u8> = x
+                        .iter()
+                        .flat_map(|v| f16::from_f32(*v).to_bits().to_le_bytes())
+                        .collect();
                     o.write_bytes(&b).unwrap();
                     o
                 };
@@ -1305,7 +1302,9 @@ fn attention_decode_timing() {
         let q = tensor(&ctx, &f32s(&mut rng, heads * d, -1.0, 1.0));
         let kn = tensor(&ctx, &f32s(&mut rng, d, 0.5, 1.5));
         let out = zeros(&ctx, heads * d);
-        let chunks = (pos + 1).min(if window > 0 { window } else { usize::MAX }).div_ceil(ATTN_CHUNK);
+        let chunks = (pos + 1)
+            .min(if window > 0 { window } else { usize::MAX })
+            .div_ceil(ATTN_CHUNK);
         let partial = zeros(&ctx, attn_partial_len(1, heads, d, chunks));
         let repeat = 128;
         let mut best = f64::MAX;
@@ -1376,23 +1375,30 @@ fn moe_grouped_in_an_external_pool_stays_in_it() {
     let big = tensor(&ctx, &vec![sentinel; pad + len + pad]);
     let pool = big.view(pad, &[len]).unwrap();
     let own = MoeGroupScratch::new(&ctx, rows, used, ne, ff, hid).unwrap();
-    let shared = MoeGroupScratch::in_pool(&ctx, rows, used, ne, ff, hid, &pool).unwrap();
+    let shared =
+        MoeGroupScratch::in_pool(&ctx, rows, used, ne, ff, hid, &pool).unwrap();
     for m in [140, 37, 5] {
         let x = tensor(&ctx, &f32s(&mut rng, m * hid, -1.0, 1.0));
-        let sel: Vec<u32> = (0..m * used).map(|i| ((i * 7 + i / used) % ne) as u32).collect();
+        let sel: Vec<u32> =
+            (0..m * used).map(|i| ((i * 7 + i / used) % ne) as u32).collect();
         let ts = u32s(&ctx, &sel);
         let tw = tensor(&ctx, &f32s(&mut rng, m * used, 0.05, 0.2));
         let (a, b) = (zeros(&ctx, m * hid), zeros(&ctx, m * hid));
         run(&ctx, |p| {
-            moe_grouped(&ctx, p, &gu, &dn, ff, &x, &ts, &tw, &a, &own, m, used, ne).unwrap();
+            moe_grouped(&ctx, p, &gu, &dn, ff, &x, &ts, &tw, &a, &own, m, used, ne)
+                .unwrap();
             p.memory_barrier().unwrap();
-            moe_grouped(&ctx, p, &gu, &dn, ff, &x, &ts, &tw, &b, &shared, m, used, ne).unwrap();
+            moe_grouped(&ctx, p, &gu, &dn, ff, &x, &ts, &tw, &b, &shared, m, used, ne)
+                .unwrap();
         });
         let (a, b) = (a.to_f32().unwrap(), b.to_f32().unwrap());
         assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()), "m {m}");
         let all = big.to_f32().unwrap();
         let outside = all[..pad].iter().chain(&all[pad + len..]);
-        assert!(outside.into_iter().all(|&v| v == sentinel), "m {m}: wrote outside the pool");
+        assert!(
+            outside.into_iter().all(|&v| v == sentinel),
+            "m {m}: wrote outside the pool"
+        );
     }
 }
 
@@ -2095,7 +2101,10 @@ fn post_attn_writes_its_int8_and_f16_outputs() {
                 g != w && !(f16::from_bits(*g).is_nan() && f16::from_bits(*w).is_nan())
             });
             if let Some(i) = bad {
-                panic!("mask {mask}: f16 n2 [{i}] {:#06x}, want {:#06x}", got[i], want_h[i]);
+                panic!(
+                    "mask {mask}: f16 n2 [{i}] {:#06x}, want {:#06x}",
+                    got[i], want_h[i]
+                );
             }
         }
     }

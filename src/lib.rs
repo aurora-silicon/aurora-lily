@@ -126,6 +126,7 @@ pub mod safetensors;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod serve;
 pub mod sha256;
+pub mod spec_control;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod stats;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

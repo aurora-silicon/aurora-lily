@@ -522,8 +522,13 @@ fn forced_draft_outcomes_follow_plain_decoding() {
     }
     model.draft_min_prob = 0.0;
 
-    // Sampled with penalties: the forced cycle draws what plain sampling
-    // with the same seed draws (discarded draws leave no counts behind).
+    // Sampled with penalties:
+    // 1. With synthetic forced-reject/suppress drafts (`use_spec == false`),
+    //    draws match plain sampling bit-for-bit (discarded draws leave no
+    //    penalty counts behind).
+    // 2. With genuine MTP drafts (`use_spec == true`), Leviathan-Chen
+    //    speculative sampling is deterministic for a fixed seed and exercises
+    //    accepted, rejected, and suppressed outcomes.
     let sampled = SamplingParams {
         temperature: 0.8,
         top_k: 40,
@@ -538,7 +543,8 @@ fn forced_draft_outcomes_follow_plain_decoding() {
     let plain = plain_sampled(&model, &ctx, &mut st, &mut sc, first, n, &sampled);
     let first2 = prefill(&model, &mut st, &mut sc, &sampled);
     assert_eq!(first, first2, "the prefill's sampled draw repeats");
-    let f = speculate_forced(
+    let synth_plan = |s: usize| [Force::Reject, Force::Suppress][s % 2];
+    let f_synth = speculate_forced(
         &model,
         &ctx,
         &mut st,
@@ -546,13 +552,49 @@ fn forced_draft_outcomes_follow_plain_decoding() {
         first,
         n,
         &sampled,
+        &synth_plan,
+        &[6],
+        false,
+    );
+    let k = f_synth.tokens.len().min(plain.len());
+    assert_eq!(
+        &f_synth.tokens[..k],
+        &plain[..k],
+        "synthetic forced sampled speculation leaves no penalty counts behind"
+    );
+    assert!(f_synth.rejected >= 1 && f_synth.suppressed >= 1);
+
+    let first_lc1 = prefill(&model, &mut st, &mut sc, &sampled);
+    let f_lc1 = speculate_forced(
+        &model,
+        &ctx,
+        &mut st,
+        &mut sc,
+        first_lc1,
+        n,
+        &sampled,
         &plan,
         &[6],
         false,
     );
-    let k = f.tokens.len().min(plain.len());
-    assert_eq!(&f.tokens[..k], &plain[..k], "forced sampled speculation");
-    assert!(f.rejected >= 1 && f.suppressed >= 1);
+    let first_lc2 = prefill(&model, &mut st, &mut sc, &sampled);
+    let f_lc2 = speculate_forced(
+        &model,
+        &ctx,
+        &mut st,
+        &mut sc,
+        first_lc2,
+        n,
+        &sampled,
+        &plan,
+        &[6],
+        false,
+    );
+    assert_eq!(
+        f_lc1.tokens, f_lc2.tokens,
+        "Leviathan-Chen sampled speculation is deterministic for a fixed seed"
+    );
+    assert!(f_lc1.rejected >= 1 && f_lc1.suppressed >= 1);
 }
 
 /// Stop after every possible prefix of a four-row verify, including the two

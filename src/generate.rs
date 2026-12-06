@@ -26,7 +26,8 @@ use anyhow::{Result, ensure};
 
 use crate::chat::Conversation;
 use crate::engine::{DecodeStateApi, Draw, LanguageModel, ScratchApi};
-use crate::kernels::sample::SamplingParams;
+use crate::kernels::sample::{SamplingParams, samples};
+use crate::spec_control::{AdaptiveDepth, ContextCopy};
 
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::thinking::{Action, ThinkingControl};
@@ -262,8 +263,41 @@ pub fn speculate<M: LanguageModel>(
     on_token: &mut dyn FnMut(u32) -> Result<bool>,
 ) -> Result<Speculated> {
     speculate_checkpointed(
-        ctx, model, state, scratch, params, drafts, max_tokens, tokens, is_stop, None,
-        None, on_token,
+        ctx, model, state, scratch, params, drafts, max_tokens, tokens, None, is_stop,
+        None, None, on_token,
+    )
+}
+
+/// [`speculate`] seeded with `prompt_tokens` for zero-compute context-copy
+/// n-gram suffix drafting on edit-heavy and repetitive turns.
+#[allow(clippy::too_many_arguments)]
+pub fn speculate_with_prompt<M: LanguageModel>(
+    ctx: &MetalContext,
+    model: &M,
+    state: &mut M::State,
+    scratch: &mut M::Scratch,
+    params: &SamplingParams,
+    drafts: usize,
+    max_tokens: usize,
+    tokens: &mut Vec<u32>,
+    prompt_tokens: &[u32],
+    is_stop: &dyn Fn(u32) -> bool,
+    on_token: &mut dyn FnMut(u32) -> Result<bool>,
+) -> Result<Speculated> {
+    speculate_checkpointed(
+        ctx,
+        model,
+        state,
+        scratch,
+        params,
+        drafts,
+        max_tokens,
+        tokens,
+        Some(prompt_tokens),
+        is_stop,
+        None,
+        None,
+        on_token,
     )
 }
 
@@ -297,12 +331,21 @@ fn speculate_checkpointed<M: LanguageModel>(
     drafts: usize,
     max_tokens: usize,
     tokens: &mut Vec<u32>,
+    prompt_tokens: Option<&[u32]>,
     is_stop: &dyn Fn(u32) -> bool,
     mut checkpoints: Option<&mut dyn DecodeCheckpointer<M::State>>,
     thinking: Option<&ThinkingHook<'_>>,
     on_token: &mut dyn FnMut(u32) -> Result<bool>,
 ) -> Result<Speculated> {
-    let k = drafts.min(model.max_drafts()).max(1);
+    let max_k = drafts.min(model.max_drafts()).max(1);
+    let mut adaptive = AdaptiveDepth::from_env(max_k);
+    let greedy = !samples(params);
+    let mut copy_drafter =
+        ContextCopy::new(greedy && crate::spec_control::context_copy_env());
+    if let Some(prompt) = prompt_tokens {
+        copy_drafter.ingest(prompt);
+    }
+    copy_drafter.ingest(tokens);
     // The last drawn token is the one not yet fed: the prefill's draw for a
     // new request, or where a resumed request left off.
     let last =
@@ -314,16 +357,25 @@ fn speculate_checkpointed<M: LanguageModel>(
         .checked_sub(tokens.len() - 1)
         .ok_or_else(|| anyhow::anyhow!("speculation from a state behind its draws"))?;
     let (mut drafted, mut accepted) = (0usize, 0usize);
-    let mut proposals =
-        model.draft_initial(ctx, state, scratch, last, k, params, tokens.len())?;
+    let init_k = adaptive.depth();
+    let mtp_init =
+        model.draft_initial(ctx, state, scratch, last, init_k, params, tokens.len())?;
+    let (mut proposals, mut used_copy) = if greedy {
+        copy_drafter.merge_greedy_with_alpha(&mtp_init, init_k, adaptive.alpha())
+    } else {
+        (mtp_init, false)
+    };
     loop {
+        let step_started = std::time::Instant::now();
         let pending = *tokens.last().expect("tokens is never empty");
         let step0 = tokens.len();
-        let (sampled, draft) =
-            model.verify(ctx, state, scratch, pending, &proposals, params, step0, k)?;
+        let next_k = adaptive.depth();
+        let (sampled, draft) = model
+            .verify(ctx, state, scratch, pending, &proposals, params, step0, next_k)?;
         if std::env::var_os("LILY_TRACE_SPEC").is_some() {
+            let props: &[u32] = &proposals;
             eprintln!(
-                "trace step0={step0} pending={pending} proposals={proposals:?} sampled={sampled:?}"
+                "trace step0={step0} pending={pending} k={next_k} copy={used_copy} proposals={props:?} sampled={sampled:?}"
             );
         }
         // Row j confirms draft j when its draw equals it; the first row that
@@ -372,7 +424,8 @@ fn speculate_checkpointed<M: LanguageModel>(
                 break;
             }
         }
-        drafted += proposals.len();
+        let proposed_len = proposals.len();
+        drafted += proposed_len;
         accepted += kept;
         if std::env::var_os("LILY_PROFILE").is_some() {
             eprintln!(
@@ -396,8 +449,10 @@ fn speculate_checkpointed<M: LanguageModel>(
             {
                 c.take(ctx, &*state)?;
             }
+            copy_drafter.ingest(&group);
             let last = *tokens.last().expect("an inserted group is never empty");
-            proposals = model.draft_initial(
+            let k = adaptive.depth();
+            let mtp = model.draft_initial(
                 ctx,
                 state,
                 scratch,
@@ -406,6 +461,11 @@ fn speculate_checkpointed<M: LanguageModel>(
                 params,
                 tokens.len(),
             )?;
+            (proposals, used_copy) = if greedy {
+                copy_drafter.merge_greedy_with_alpha(&mtp, k, adaptive.alpha())
+            } else {
+                (mtp, false)
+            };
             continue;
         }
         match finish {
@@ -415,9 +475,22 @@ fn speculate_checkpointed<M: LanguageModel>(
             }
             None => {
                 let rest = base + tokens.len() - 1;
+                copy_drafter.ingest(&sampled[..=kept]);
+                copy_drafter.note_outcome_with_mtp(
+                    used_copy,
+                    proposed_len,
+                    kept,
+                    adaptive.alpha(),
+                );
                 if checkpoints.as_mut().is_some_and(|c| c.due(rest)) {
                     model
                         .finish_speculation(ctx, state, scratch, kept, false, draft)?;
+                    let step_ms = step_started.elapsed().as_secs_f64() * 1e3;
+                    let k = if used_copy {
+                        adaptive.depth()
+                    } else {
+                        adaptive.observe(proposed_len, kept, step_ms)
+                    };
                     ensure!(
                         state.pos() == rest,
                         "speculation came to rest at {} instead of {rest}",
@@ -426,7 +499,7 @@ fn speculate_checkpointed<M: LanguageModel>(
                     if let Some(c) = checkpoints.as_mut() {
                         c.take(ctx, &*state)?;
                     }
-                    proposals = model.draft_initial(
+                    let mtp = model.draft_initial(
                         ctx,
                         state,
                         scratch,
@@ -435,10 +508,24 @@ fn speculate_checkpointed<M: LanguageModel>(
                         params,
                         tokens.len(),
                     )?;
+                    (proposals, used_copy) = if greedy {
+                        copy_drafter.merge_greedy_with_alpha(&mtp, k, adaptive.alpha())
+                    } else {
+                        (mtp, false)
+                    };
                     continue;
                 }
-                proposals =
+                let mtp =
                     model.finish_speculation(ctx, state, scratch, kept, true, draft)?;
+                let step_ms = step_started.elapsed().as_secs_f64() * 1e3;
+                if !used_copy {
+                    adaptive.observe(proposed_len, kept, step_ms);
+                }
+                (proposals, used_copy) = if greedy {
+                    copy_drafter.merge_greedy_with_alpha(&mtp, next_k, adaptive.alpha())
+                } else {
+                    (mtp, false)
+                };
             }
         }
     }
@@ -601,12 +688,13 @@ impl Generator {
         let finish = match end {
             Some(end) => end,
             None => {
-                let resumed = self.resume(
+                let resumed = self.resume_with_prompt(
                     ctx,
                     model,
                     state,
                     scratch,
                     &mut tokens,
+                    Some(prompt_ids),
                     options,
                     checkpoints,
                     on_token,
@@ -651,6 +739,34 @@ impl Generator {
         checkpoints: Option<&mut dyn DecodeCheckpointer<M::State>>,
         on_token: &mut dyn FnMut(u32) -> Result<bool>,
     ) -> Result<Resumed> {
+        self.resume_with_prompt(
+            ctx,
+            model,
+            state,
+            scratch,
+            tokens,
+            None,
+            options,
+            checkpoints,
+            on_token,
+        )
+    }
+
+    /// [`Self::resume`] with optional prompt token history to seed context-copy
+    /// n-gram suffix drafting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_with_prompt<M: LanguageModel>(
+        &self,
+        ctx: &MetalContext,
+        model: &M,
+        state: &mut M::State,
+        scratch: &mut M::Scratch,
+        tokens: &mut Vec<u32>,
+        prompt_tokens: Option<&[u32]>,
+        options: &GenerateOptions<'_>,
+        checkpoints: Option<&mut dyn DecodeCheckpointer<M::State>>,
+        on_token: &mut dyn FnMut(u32) -> Result<bool>,
+    ) -> Result<Resumed> {
         ensure!(!tokens.is_empty(), "a generation resumes after a draw");
         if tokens.len() >= options.max_tokens {
             return Ok(Resumed {
@@ -672,6 +788,7 @@ impl Generator {
                 options.drafts,
                 options.max_tokens,
                 tokens,
+                prompt_tokens,
                 &is_stop,
                 checkpoints,
                 hook.as_ref(),

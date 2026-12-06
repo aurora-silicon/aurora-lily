@@ -595,6 +595,141 @@ impl<M: LanguageModel> PrefillChunks<M> for Interleaved<'_, '_, M> {
     }
 }
 
+/// Tokens per row in a speculative round-robin burst (`LILY_BATCH_SPEC`):
+/// ~60 ms per turn on M5 Max, keeping all concurrent clients streaming
+/// smoothly while letting single-session MTP run at full depth.
+const BATCH_SPEC_QUANTUM: usize = 12;
+
+/// Batched steps used to measure plain continuous-batching throughput before
+/// choosing between plain `decode_rows` and speculative round-robin.
+const BATCH_PROBE_PLAIN_STEPS: usize = 8;
+
+/// Aggregate tokens between re-probes so the scheduler adapts if prompt
+/// entropy or acceptance shifts mid-conversation.
+const BATCH_REPROBE_TOKENS: usize = 256;
+
+/// Whether adaptive speculative round-robin batching is enabled
+/// (`LILY_BATCH_SPEC=0` disables it and always uses plain `decode_rows`).
+fn batch_spec_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LILY_BATCH_SPEC").as_deref() != Ok("0"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatchMode {
+    ProbePlain,
+    ProbeSpec,
+    Plain,
+    Spec,
+}
+
+/// Online throughput-comparing scheduler for multi-request batches when the
+/// model carries a draft head: compares live aggregate tok/s of plain
+/// `decode_rows` against time-sliced single-session MTP bursts, choosing
+/// speculative round-robin whenever it beats plain batching by at least 3%
+/// (e.g. `batch == 2` on high-acceptance code/agent traffic) and falling back
+/// to plain `decode_rows` otherwise (e.g. `batch == 4` or low acceptance).
+#[derive(Clone, Debug)]
+pub(crate) struct BatchSpecScheduler {
+    enabled: bool,
+    batch_size: usize,
+    mode: BatchMode,
+    plain_tps: f64,
+    spec_tps: f64,
+    tokens_in_mode: usize,
+    rr_cursor: usize,
+}
+
+impl BatchSpecScheduler {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            batch_size: 0,
+            mode: BatchMode::ProbePlain,
+            plain_tps: 0.0,
+            spec_tps: 0.0,
+            tokens_in_mode: 0,
+            rr_cursor: 0,
+        }
+    }
+
+    pub(crate) fn next_mode(&mut self, batch_size: usize) -> BatchMode {
+        if !self.enabled || batch_size < 2 {
+            return BatchMode::Plain;
+        }
+        if batch_size != self.batch_size {
+            self.batch_size = batch_size;
+            self.mode = BatchMode::ProbePlain;
+            self.plain_tps = 0.0;
+            self.spec_tps = 0.0;
+            self.tokens_in_mode = 0;
+        }
+        self.mode
+    }
+
+    pub(crate) fn observe_plain(&mut self, tokens: usize, secs: f64) {
+        if !self.enabled || tokens == 0 || secs <= 0.0 {
+            return;
+        }
+        let tps = tokens as f64 / secs;
+        self.plain_tps = if self.plain_tps == 0.0 {
+            tps
+        } else {
+            0.35 * tps + 0.65 * self.plain_tps
+        };
+        match self.mode {
+            BatchMode::ProbePlain => {
+                self.mode = BatchMode::ProbeSpec;
+                self.tokens_in_mode = 0;
+            }
+            BatchMode::Plain => {
+                self.tokens_in_mode += tokens;
+                if self.tokens_in_mode >= BATCH_REPROBE_TOKENS {
+                    self.mode = BatchMode::ProbeSpec;
+                    self.tokens_in_mode = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn observe_spec(&mut self, tokens: usize, secs: f64) {
+        if !self.enabled || tokens == 0 || secs <= 0.0 {
+            return;
+        }
+        let tps = tokens as f64 / secs;
+        self.spec_tps =
+            if self.spec_tps == 0.0 { tps } else { 0.35 * tps + 0.65 * self.spec_tps };
+        match self.mode {
+            BatchMode::ProbeSpec => {
+                self.mode = if self.spec_tps > self.plain_tps * 1.03 {
+                    BatchMode::Spec
+                } else {
+                    BatchMode::Plain
+                };
+                self.tokens_in_mode = 0;
+            }
+            BatchMode::Spec => {
+                self.tokens_in_mode += tokens;
+                if self.tokens_in_mode >= BATCH_REPROBE_TOKENS {
+                    self.mode = BatchMode::ProbePlain;
+                    self.tokens_in_mode = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn next_rr_index(&mut self, len: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        let idx = self.rr_cursor % len;
+        self.rr_cursor = idx + 1;
+        idx
+    }
+}
+
 // --- the scheduler -----------------------------------------------------------
 
 impl<M: LanguageModel> Engine<M> {
@@ -614,6 +749,9 @@ impl<M: LanguageModel> Engine<M> {
         let mut slots = Slots::new(self.max_batch);
         let mut held = Some(first);
         let mut seq = 0u64;
+        let mut batch_spec = BatchSpecScheduler::new(
+            batch_spec_enabled() && self.drafts > 0 && self.model.max_drafts() > 0,
+        );
         while self.ctx.fault().is_none() {
             if held.is_none() && rows.len() < self.max_batch {
                 held = self.next_job(rx, queue);
@@ -638,14 +776,60 @@ impl<M: LanguageModel> Engine<M> {
                     // flight only grow), and with every row taken none can.
                     let can_admit = held.is_none() && rows.len() < self.max_batch;
                     let admission = || can_admit && queue.has_waiting();
-                    self.step_rows(
-                        &generator,
-                        &mut rows,
-                        &mut slots,
-                        0,
-                        usize::MAX,
-                        &admission,
-                    );
+                    match batch_spec.next_mode(rows.len()) {
+                        BatchMode::ProbePlain => {
+                            let before: usize =
+                                rows.iter().map(|r| r.generated.len()).sum();
+                            let t0 = Instant::now();
+                            let steps = self.step_rows(
+                                &generator,
+                                &mut rows,
+                                &mut slots,
+                                0,
+                                BATCH_PROBE_PLAIN_STEPS,
+                                &admission,
+                            );
+                            let toks = rows
+                                .iter()
+                                .map(|r| r.generated.len())
+                                .sum::<usize>()
+                                .saturating_sub(before)
+                                .max(steps * rows.len());
+                            batch_spec.observe_plain(toks, t0.elapsed().as_secs_f64());
+                        }
+                        BatchMode::Plain => {
+                            let cap = if batch_spec.enabled {
+                                (BATCH_REPROBE_TOKENS / rows.len().max(1)).max(1)
+                            } else {
+                                usize::MAX
+                            };
+                            let before: usize =
+                                rows.iter().map(|r| r.generated.len()).sum();
+                            let t0 = Instant::now();
+                            let steps = self.step_rows(
+                                &generator, &mut rows, &mut slots, 0, cap, &admission,
+                            );
+                            let toks = rows
+                                .iter()
+                                .map(|r| r.generated.len())
+                                .sum::<usize>()
+                                .saturating_sub(before)
+                                .max(steps * rows.len());
+                            batch_spec.observe_plain(toks, t0.elapsed().as_secs_f64());
+                        }
+                        BatchMode::ProbeSpec | BatchMode::Spec => {
+                            let t0 = Instant::now();
+                            let toks = self.step_spec_rr(
+                                &generator,
+                                &mut rows,
+                                &mut slots,
+                                can_admit,
+                                queue,
+                                &mut batch_spec,
+                            );
+                            batch_spec.observe_spec(toks, t0.elapsed().as_secs_f64());
+                        }
+                    }
                 }
             }
         }
@@ -725,6 +909,56 @@ impl<M: LanguageModel> Engine<M> {
         rows.iter().map(|r| r.req.bytes()).sum()
     }
 
+    /// Runs one round-robin speculative burst of [`BATCH_SPEC_QUANTUM`] tokens
+    /// per active row, letting single-session MTP run at full depth while
+    /// keeping every concurrent client streaming smoothly. Returns total
+    /// tokens generated across the round.
+    fn step_spec_rr<'g>(
+        &mut self,
+        generator: &'g Generator,
+        rows: &mut Vec<Row<'g, M>>,
+        slots: &mut Slots,
+        can_admit: bool,
+        queue: &EngineQueue,
+        sched: &mut BatchSpecScheduler,
+    ) -> usize {
+        let mut produced = 0usize;
+        let turns = rows.len();
+        for _ in 0..turns {
+            if rows.len() < 2
+                || (can_admit && queue.has_waiting())
+                || self.ctx.fault().is_some()
+            {
+                break;
+            }
+            let idx = sched.next_rr_index(rows.len());
+            let before = rows[idx].generated.len();
+            let outcome = self.try_solo(
+                generator,
+                &mut rows[idx],
+                can_admit,
+                Some(BATCH_SPEC_QUANTUM),
+                queue,
+            );
+            match outcome {
+                Ok(()) => {
+                    produced += rows[idx].generated.len().saturating_sub(before);
+                    if rows[idx].finish.is_some() {
+                        let row = rows.swap_remove(idx);
+                        let others = Self::in_flight(rows);
+                        self.finish_row(row, slots, others);
+                    }
+                }
+                Err(error) => {
+                    let row = rows.swap_remove(idx);
+                    let fault = self.ctx.fault();
+                    self.fail_row(row, slots, fault.as_deref(), &error);
+                }
+            }
+        }
+        produced
+    }
+
     /// Runs the one row in the single-session loop until it finishes or, with
     /// `preempt`, a job arrives (it then stops at its next token, at rest).
     fn run_solo<'g>(
@@ -735,7 +969,7 @@ impl<M: LanguageModel> Engine<M> {
         preempt: bool,
         queue: &EngineQueue,
     ) {
-        let outcome = self.try_solo(generator, &mut rows[0], preempt, queue);
+        let outcome = self.try_solo(generator, &mut rows[0], preempt, None, queue);
         match outcome {
             Ok(()) => {
                 if rows[0].finish.is_some() {
@@ -756,6 +990,7 @@ impl<M: LanguageModel> Engine<M> {
         generator: &Generator,
         row: &mut Row<'_, M>,
         preempt: bool,
+        burst: Option<usize>,
         queue: &EngineQueue,
     ) -> Result<()> {
         let Engine { ctx, model, scratch, shutdown, drafts, .. } = self;
@@ -766,6 +1001,7 @@ impl<M: LanguageModel> Engine<M> {
             CountsSlot::Engine,
         )?;
         let before = row.generated.len();
+        let mut emitted = 0usize;
         let mut stop = SoloStop::default();
         let resumed = {
             let Row {
@@ -786,17 +1022,21 @@ impl<M: LanguageModel> Engine<M> {
             };
             let mut on_token = |token: u32| -> Result<bool> {
                 out.drew();
+                emitted += 1;
                 let events = parser.push(token)?;
                 out.deliver(events, sink);
                 let terminal = sink.cancelled() || parser.stopped || shutdown.cancel();
-                Ok(stop.observe(terminal, preempt && queue.has_waiting()))
+                let burst_done = burst.is_some_and(|limit| emitted >= limit);
+                Ok(stop
+                    .observe(terminal, burst_done || (preempt && queue.has_waiting())))
             };
-            generator.resume(
+            generator.resume_with_prompt(
                 ctx,
                 model,
                 &mut session.state,
                 scratch,
                 generated,
+                Some(&p.prompt),
                 &options,
                 Some(decode_checkpoints as &mut dyn DecodeCheckpointer<M::State>),
                 &mut on_token,
@@ -806,7 +1046,9 @@ impl<M: LanguageModel> Engine<M> {
         row.accepted += resumed.accepted;
         row.stats.solo_tokens += row.generated.len() - before;
         if stop.yielded_only() && resumed.finish == FinishReason::Callback {
-            row.stats.preemptions += 1;
+            if burst.is_none() {
+                row.stats.preemptions += 1;
+            }
             match resumed.parked_draw {
                 // The parked step fed the last draw and drew the next one:
                 // that is the row's next draw, as the loop would have used it.

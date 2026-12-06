@@ -16,7 +16,10 @@ use crate::gguf::{GgmlType, Gguf, TensorInfo};
 use crate::kernels::glm53::{
     self as k, GemvLayout, KdaInputs, KdaParams, PoolParams, QWeight, Rows,
 };
-use crate::kernels::sample::SamplerScratch;
+use crate::kernels::sample::{
+    DraftDists, SamplerScratch, SamplingParams, draft_params, draft_step,
+    sample_draft_prob_f32,
+};
 use crate::metal::{Buffer, ComputePass, GpuBuffer, MetalContext};
 use crate::tensor::{DType, Tensor};
 
@@ -434,7 +437,9 @@ pub struct Glm53State {
     pub(crate) mtp_next: Option<usize>,
     /// A verify pass that fed rows from this position and the draws of its
     /// rows, until `finish_speculation` decides what stays.
-    pub(crate) spec: Option<(usize, usize, Vec<u32>)>,
+    pub(crate) spec: Option<(usize, usize, Vec<u32>, SamplingParams, usize)>,
+    /// Last MTP draft whose kept distribution lives in `Scratch::draft_dists`.
+    pub(crate) last_mtp_drafts: Vec<u32>,
 }
 
 impl Glm53State {
@@ -493,6 +498,7 @@ impl Glm53State {
             mtp_min: None,
             mtp_next: None,
             spec: None,
+            last_mtp_drafts: Vec::new(),
         })
     }
 
@@ -637,6 +643,10 @@ pub struct Scratch {
     mtp_sel: Tensor,
     /// F32[1]: the MTP draft's softmax probability.
     pub mtp_prob: Tensor,
+    /// Kept draft distribution for Leviathan-Chen speculative sampling.
+    pub(crate) draft_dists: DraftDists,
+    /// Scratch for `argmax_prob_f32` during greedy MTP drafting.
+    draft_argmax_sums: Tensor,
 }
 
 /// Writes `words` to the start of the U32 tensor `t` and zeroes the rest:
@@ -784,6 +794,8 @@ impl Scratch {
             mtp_h1: f(cfg.hidden)?,
             mtp_sel: u(s)?,
             mtp_prob: f(1)?,
+            draft_dists: DraftDists::new(ctx, 1)?,
+            draft_argmax_sums: f(crate::kernels::elementwise::ARGMAX_GROUPS)?,
             kda_alt,
         })
     }
@@ -1287,6 +1299,37 @@ impl Glm53Model {
         p: usize,
         draft: bool,
     ) -> Result<()> {
+        self.encode_mtp_with_params(
+            ctx,
+            pass,
+            st,
+            sc,
+            token,
+            hidden,
+            p,
+            draft,
+            &SamplingParams::greedy(),
+            0,
+        )
+    }
+
+    /// Like [`Self::encode_mtp`], drawing the proposal under `params` (at
+    /// `step`) and exporting its kept distribution to `sc.draft_dists[0]` for
+    /// exact Leviathan-Chen verification at `temperature > 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_mtp_with_params(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        st: &Glm53State,
+        sc: &Scratch,
+        token: &Tensor,
+        hidden: &Tensor,
+        p: usize,
+        draft: bool,
+        params: &SamplingParams,
+        step: usize,
+    ) -> Result<()> {
         let cfg = &self.cfg;
         let il = cfg.mtp_layer();
         let l = &self.layers[il];
@@ -1384,16 +1427,20 @@ impl Glm53Model {
         k::gemv(ctx, pass, head, &sc.hidden_norm, &sc.logits, 1)?;
         pass.memory_barrier()?;
         let out = sc.mtp_io.view(1, &[1])?;
-        crate::kernels::sample::sample_f32(
+        let dist = sc.draft_dists.slot(0)?;
+        let head_params = draft_params(params);
+        sample_draft_prob_f32(
             ctx,
             pass,
             &sc.logits_last,
             &sc.sampler,
-            &crate::kernels::sample::SamplingParams::greedy(),
-            0,
+            &head_params,
+            draft_step(step),
             &out,
+            &dist,
+            &sc.mtp_prob,
+            &sc.draft_argmax_sums,
         )?;
-        k::top_prob(ctx, pass, &sc.logits_last, &sc.mtp_prob, cfg.vocab)?;
         pass.memory_barrier()
     }
 

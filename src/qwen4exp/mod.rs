@@ -20,7 +20,7 @@ pub mod ngram;
 pub mod positions;
 pub mod probe;
 pub mod route_predict;
-mod spec;
+pub(crate) mod spec;
 pub mod tokenizer;
 pub mod vision;
 pub mod vision_weights;

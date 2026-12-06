@@ -241,7 +241,7 @@ pub fn draft_params(params: &SamplingParams) -> SamplingParams {
 
 /// The sampler runs when the draw is not an exact argmax: sampling, or
 /// greedy with penalties (a top-1 draw over the penalised logits).
-fn samples(params: &SamplingParams) -> bool {
+pub(crate) fn samples(params: &SamplingParams) -> bool {
     !params.is_greedy() || params.uses_penalties()
 }
 

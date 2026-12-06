@@ -21,7 +21,10 @@ use crate::gguf::Gguf;
 use crate::glm53::model::Mapped;
 use crate::kernels::gemma4::{self as g4, AttnShape};
 use crate::kernels::glm53::{self as k, QWeight};
-use crate::kernels::sample::{SamplingParams, sample_f32};
+use crate::kernels::sample::{
+    DraftDist, DraftDists, SamplingParams, draft_params, draft_step,
+    sample_draft_prob_f32,
+};
 use crate::metal::{ComputePass, MetalContext};
 use crate::tensor::{DType, Tensor};
 
@@ -88,6 +91,10 @@ struct DraftScratch {
     pub io: Tensor,
     /// F32 [MAX_DRAFTS]: each draft's softmax probability.
     pub probs: Tensor,
+    /// Kept draft distributions for Leviathan-Chen speculative sampling.
+    pub draft_dists: DraftDists,
+    /// Scratch for `argmax_prob_f32` during greedy drafting.
+    argmax_sums: Tensor,
 }
 
 /// The draft model beside `target_path`: a `gemma4-assistant` GGUF in the
@@ -299,6 +306,8 @@ impl Gemma4Draft {
             logits: z(target.vocab)?,
             io: Tensor::zeros(ctx, &[MAX_DRAFTS + 1], DType::U32)?,
             probs: z(MAX_DRAFTS)?,
+            draft_dists: DraftDists::new(ctx, MAX_DRAFTS)?,
+            argmax_sums: z(crate::kernels::elementwise::ARGMAX_GROUPS)?,
         };
         Ok(Self {
             eps,
@@ -324,6 +333,11 @@ impl Gemma4Draft {
         self.mapped.buffers.iter().map(|b| b.length()).sum()
     }
 
+    /// Kept distribution for draft `slot` (`0..MAX_DRAFTS`).
+    pub fn draft_dist(&self, slot: usize) -> Result<DraftDist> {
+        self.sc.draft_dists.slot(slot)
+    }
+
     /// Encodes `n` chained greedy drafts at the state's position `p`: the
     /// first from the token in `io[0]` (staged by the caller) and the
     /// target hidden `h` (the state's `h_last`), each next one from the draft
@@ -340,6 +354,35 @@ impl Gemma4Draft {
         h: &Tensor,
         n: usize,
     ) -> Result<()> {
+        self.encode_with_params(
+            ctx,
+            pass,
+            target,
+            st,
+            tsc,
+            h,
+            n,
+            &SamplingParams::greedy(),
+            0,
+        )
+    }
+
+    /// Like [`Self::encode`], drawing proposals under `params` (starting at
+    /// `step0`) and exporting kept distributions for Leviathan-Chen
+    /// verification at `temperature > 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_with_params(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        target: &Gemma4Model,
+        st: &Gemma4State,
+        tsc: &Scratch,
+        h: &Tensor,
+        n: usize,
+        params: &SamplingParams,
+        step0: usize,
+    ) -> Result<()> {
         ensure!((1..=MAX_DRAFTS).contains(&n), "{n} drafts");
         ensure!(st.pos > 0, "drafting before any token was fed");
         let tc = &target.cfg;
@@ -349,7 +392,7 @@ impl Gemma4Draft {
         let e_part = sc.xh.view(0, &[th])?;
         let h_part = sc.xh.view(th, &[th])?;
         g4::copy(ctx, pass, h, &h_part, th)?;
-        let greedy = SamplingParams::greedy();
+        let head_params = draft_params(params);
         for d in 0..n {
             let token = sc.io.view(d, &[1])?;
             g4::embed(
@@ -372,8 +415,20 @@ impl Gemma4Draft {
             k::gemv(ctx, pass, &self.post_proj, &sc.hn, &sc.h_next, 1)?;
             pass.memory_barrier()?;
             let out = sc.io.view(d + 1, &[1])?;
-            sample_f32(ctx, pass, &sc.logits, tsc.sampler(), &greedy, 0, &out)?;
-            k::top_prob(ctx, pass, &sc.logits, &sc.probs.view(d, &[1])?, tc.vocab)?;
+            let prob = sc.probs.view(d, &[1])?;
+            let dist = sc.draft_dists.slot(d)?;
+            sample_draft_prob_f32(
+                ctx,
+                pass,
+                &sc.logits,
+                tsc.sampler(),
+                &head_params,
+                draft_step(step0 + d),
+                &out,
+                &dist,
+                &prob,
+                &sc.argmax_sums,
+            )?;
             g4::copy(ctx, pass, &sc.h_next, &h_part, th)?;
             pass.memory_barrier()?;
         }

@@ -12,8 +12,9 @@ use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
 };
 use crate::kernels::attention::KvCache;
-use crate::kernels::sample::{SamplingParams, sample_f32};
+use crate::kernels::sample::{SamplingParams, sample_f32, sample_spec_f32, samples};
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
+use crate::qwen4exp::spec::DraftVocab;
 use crate::tensor::Tensor;
 
 /// Copies `src`'s first `bytes` into `dst` through host memory (both
@@ -86,6 +87,7 @@ pub(crate) fn mtp_pairs(
 pub struct Qwen36Snapshot {
     pos: usize,
     tensors: Vec<Tensor>,
+    draft_vocab: DraftVocab,
 }
 
 impl SnapshotApi for Qwen36Snapshot {
@@ -209,7 +211,11 @@ impl DecodeStateApi for Qwen36State {
             .into_iter()
             .map(|t| clone_tensor(ctx, t))
             .collect::<Result<_>>()?;
-        Ok(Qwen36Snapshot { pos: self.pos, tensors })
+        Ok(Qwen36Snapshot {
+            pos: self.pos,
+            tensors,
+            draft_vocab: self.draft_vocab.at(self.pos),
+        })
     }
 
     fn restore(
@@ -225,6 +231,8 @@ impl DecodeStateApi for Qwen36State {
         if let Some(m) = &mut self.mtp {
             m.pos = snapshot.pos;
         }
+        self.draft_vocab = snapshot.draft_vocab;
+        self.last_mtp_drafts.clear();
         self.spec = None;
         Ok(())
     }
@@ -244,6 +252,8 @@ impl DecodeStateApi for Qwen36State {
         for (dst, src) in caches(self).into_iter().zip(caches(from)) {
             copy_cache_rows(src, dst, tokens);
         }
+        self.draft_vocab = from.draft_vocab.at(tokens);
+        self.last_mtp_drafts.clear();
         Ok(())
     }
 }
@@ -322,6 +332,8 @@ impl Qwen36Model {
                 self.copy_row(Qwen36Model::hbuf(sc), chunk.len(), &m.pending_h)?;
                 m.pos = pos0 + chunk.len();
             }
+            state.draft_vocab.note(pos0, chunk);
+            state.last_mtp_drafts.clear();
             state.pos += chunk.len();
             fed += chunk.len();
         }
@@ -329,52 +341,67 @@ impl Qwen36Model {
     }
 }
 
-/// A draft whose probability under the MTP head is below this is not
+/// A greedy draft whose probability under the MTP head is below this is not
 /// proposed (GLM's heuristic, `glm53::engine`): the raw MTP softmax at
 /// temperature 1, not a calibrated acceptance probability.
 const DRAFT_MIN_PROB: f32 = 0.3;
 
+/// Minimum cumulative probability `prod(p_0..=p_i)` for chained greedy
+/// proposals past the first token (default 0.55, overridable via
+/// `LILY_QWEN36_CHAIN_PROB`). Because token `i` is only reached if all earlier
+/// drafts are accepted, gating on the cumulative chain probability keeps
+/// high-confidence chains intact while pruning weak tail drafts that would
+/// otherwise inflate trunk verify cost.
+const DRAFT_CHAIN_MIN_PROB: f32 = 0.55;
+
+fn chain_min_prob() -> f32 {
+    static PROB: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *PROB.get_or_init(|| {
+        std::env::var("LILY_QWEN36_CHAIN_PROB")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+            .unwrap_or(DRAFT_CHAIN_MIN_PROB)
+    })
+}
+
 impl Qwen36Model {
-    /// Chain additional proposals from the head's own normed hidden row.
-    /// The next verify pass overwrites these provisional KV rows with the
-    /// verified pairs. Only verified pairs advance the saved head position.
-    fn proposals(
+    /// Collects the `limit` chained proposals written by [`Self::encode_mtp_chain`]
+    /// into `scratch.mtp_io[1..=limit]` and `scratch.mtp_prob[0..limit]`.
+    /// Under greedy decoding, gates slot 0 by `self.draft_min_prob` and later
+    /// slots by cumulative chain probability `prod(p_0..=p_i) >= chain_min_prob()`
+    /// so weak tail drafts do not inflate verify passes; under stochastic
+    /// sampling (`T > 0`), keeps the full chain so Leviathan-Chen speculative
+    /// sampling retains full distribution acceptance.
+    fn collect_proposals(
         &self,
-        ctx: &MetalContext,
         state: &mut Qwen36State,
         scratch: &Scratch,
-        mut row: usize,
         limit: usize,
+        params: &SamplingParams,
     ) -> Result<Vec<u32>> {
-        let room = state.max_capacity.saturating_sub(state.pos + 2);
-        let limit = limit.min(self.max_drafts()).min(room);
-        let mut result = Vec::with_capacity(limit);
-        while result.len() < limit {
-            let confidence = scratch.mtp_prob.to_f32()?[row];
-            if confidence < self.draft_min_prob {
-                break;
-            }
-            result.push(scratch.mtp_io.to_u32()?[1 + row]);
-            // Each extra token costs a serial head pass. Spend it only when
-            // the preceding draft is confident enough to reach that token.
-            if result.len() == limit || confidence < 0.85 {
-                break;
-            }
-            let next = state.mtp.as_ref().expect("loaded MTP head").pos;
-            let pos = next + result.len() - 1;
-            if result.len() == 1 {
-                // Grow before writing provisional rows: growth copies only
-                // committed KV rows through the head's saved position.
-                state.ensure_capacity(ctx, next + limit - 1)?;
-            }
-            let token = scratch.mtp_io.view(1 + row, &[1])?;
-            let hidden = self.cfg.hidden;
-            let hin = scratch.mtp_hn.view(row * hidden, &[hidden])?;
-            let pass = self.begin(ctx)?;
-            self.encode_mtp(ctx, &pass, state, scratch, &token, &hin, pos, 1, 1)?;
-            pass.commit_wait()?;
-            row = 0;
+        if limit == 0 {
+            state.last_mtp_drafts.clear();
+            return Ok(Vec::new());
         }
+        let ids = scratch.mtp_io.to_u32()?;
+        let probs = scratch.mtp_prob.to_f32()?;
+        let stochastic = samples(params);
+        let chain_floor = chain_min_prob();
+        let mut result = Vec::with_capacity(limit);
+        let mut cum_prob = 1.0f32;
+        for i in 0..limit {
+            if !stochastic {
+                cum_prob *= probs[i];
+                let floor = if i == 0 { self.draft_min_prob } else { chain_floor };
+                if cum_prob < floor {
+                    break;
+                }
+            }
+            result.push(ids[1 + i]);
+        }
+        state.last_mtp_drafts.clear();
+        state.last_mtp_drafts.extend_from_slice(&result);
         Ok(result)
     }
 }
@@ -417,7 +444,7 @@ impl LanguageModel for Qwen36Model {
         // `qwen35` for the dense models).
         let arch = model.cfg.arch;
         model.draft_min_prob = DRAFT_MIN_PROB;
-        let max_depth = if model.cfg.is_moe() { 1 } else { super::model::MAX_ROWS - 1 };
+        let max_depth = super::model::MAX_ROWS - 1;
         model.draft_depth = options.mtp_drafts.min(max_depth);
         model.memory_limit = options.memory_limit;
         if model.memory_limit.is_some() {
@@ -463,7 +490,7 @@ impl LanguageModel for Qwen36Model {
         Ok(model)
     }
 
-    /// Dense checkpoints can feed the MTP head recursively.
+    /// Both dense and MoE checkpoints can chain MTP drafts in one GPU pass.
     fn max_drafts(&self) -> usize {
         if self.mtp.is_some() { self.draft_depth } else { 0 }
     }
@@ -475,16 +502,26 @@ impl LanguageModel for Qwen36Model {
         scratch: &mut Scratch,
         first: u32,
         drafts: usize,
-        _params: &SamplingParams,
-        _step0: usize,
+        params: &SamplingParams,
+        step0: usize,
     ) -> Result<Vec<u32>> {
         super::model::check_tokens(&[first], self.cfg.vocab)?;
         let p = state.pos;
-        if !draft_fits(p, state.max_capacity) {
+        if drafts == 0 || !draft_fits(p, state.max_capacity) {
             // The context's last rows: plain steps to the end.
+            state.last_mtp_drafts.clear();
             return Ok(Vec::new());
         }
-        state.ensure_capacity(ctx, p + 3)?;
+        let room = state.max_capacity.saturating_sub(p + 2);
+        let limit = drafts.min(self.max_drafts()).min(room);
+        if limit == 0 {
+            state.last_mtp_drafts.clear();
+            return Ok(Vec::new());
+        }
+        state
+            .ensure_capacity(ctx, (p + 1 + limit).max(p + 3).min(state.max_capacity))?;
+        state.draft_vocab.note(p, &[first]);
+        let wide = state.draft_vocab.wide(p + 1);
         let m = state.mtp.as_mut().ok_or_else(|| anyhow::anyhow!("no MTP state"))?;
         // The pair (hidden at p - 1, first) at head row p; a head that fell
         // behind (rows fed without it) resumes here.
@@ -498,12 +535,26 @@ impl LanguageModel for Qwen36Model {
         let pass = self.begin(ctx)?;
         let token = sc.mtp_io.view(0, &[1])?;
         let hin = Qwen36Model::hbuf(sc).view(0, &[self.cfg.hidden])?;
-        self.encode_mtp(ctx, &pass, st, sc, &token, &hin, p, 1, 1)?;
+        self.encode_mtp_hidden_into(
+            ctx, &pass, st, sc, &token, &hin, p, 1, 1, &sc.mtp_hn,
+        )?;
+        self.encode_mtp_chain(
+            ctx,
+            &pass,
+            st,
+            sc,
+            0,
+            p + 1,
+            limit,
+            wide,
+            params,
+            step0,
+        )?;
         pass.commit_wait()?;
         if let Some(m) = &mut state.mtp {
             m.pos = p + 1;
         }
-        self.proposals(ctx, state, scratch, 0, drafts)
+        self.collect_proposals(state, scratch, limit, params)
     }
 
     fn verify<'a>(
@@ -534,12 +585,18 @@ impl LanguageModel for Qwen36Model {
         // draft is rejected.
         let snap = (rows > 1).then_some(0);
         let vocab = self.cfg.vocab;
+        // Exact Leviathan-Chen speculative sampling when `drafts` are the
+        // proposals whose distributions live in `scratch.draft_dists`.
+        let use_spec = samples(params)
+            && !drafts.is_empty()
+            && drafts.len() <= state.last_mtp_drafts.len()
+            && drafts == &state.last_mtp_drafts[..drafts.len()];
         // With the head caught up (its row at the pending token written) and
-        // room for a row a pair, the head runs over every row's pair (hidden
-        // row r, draw r) in this pass, drafting from each: whichever count
-        // finish_speculation keeps, its draft is the head's output at that
-        // row (the head is causal; a rejected row's pair is rewritten before
-        // it is read). One pass a step where the head took a second.
+        // room for a row a pair, run the MTP transformer block over every
+        // row's pair (hidden row r, draw r) in this pass without running the
+        // LM head: finish_speculation selects row `accepted` and runs ONE
+        // narrow draft LM head + chained proposals, eliminating m - 1 wasted
+        // full-vocab LM head projections per step.
         let fold = state.mtp.as_ref().is_some_and(|m| m.pos == state.pos + 1)
             && state.pos + 1 + rows <= state.capacity;
         let sc: &Scratch = scratch;
@@ -549,13 +606,37 @@ impl LanguageModel for Qwen36Model {
             for r in 0..rows {
                 let logits = sc.logits.view(r * vocab, &[vocab])?;
                 let out = sc.draws.view(r, &[1])?;
-                sample_f32(ctx, pass, &logits, sc.sampler(), params, step0 + r, &out)?;
+                if use_spec && r < drafts.len() {
+                    let dist = sc.draft_dists.slot(r)?;
+                    let draft_tok = sc.spec_tokens.view(1 + r, &[1])?;
+                    sample_spec_f32(
+                        ctx,
+                        pass,
+                        &logits,
+                        sc.sampler(),
+                        params,
+                        step0 + r,
+                        &dist,
+                        &draft_tok,
+                        &out,
+                    )?;
+                } else {
+                    sample_f32(
+                        ctx,
+                        pass,
+                        &logits,
+                        sc.sampler(),
+                        params,
+                        step0 + r,
+                        &out,
+                    )?;
+                }
                 pass.memory_barrier()?;
             }
             if fold {
                 let tokens = sc.draws.view(0, &[rows])?;
                 let hin = sc.hidden_norm.view(0, &[rows * h])?;
-                self.encode_mtp(
+                self.encode_mtp_hidden_into(
                     ctx,
                     pass,
                     st,
@@ -565,6 +646,7 @@ impl LanguageModel for Qwen36Model {
                     st.pos + 1,
                     rows,
                     rows,
+                    &sc.mtp_hn,
                 )?;
             }
             Ok(())
@@ -576,6 +658,8 @@ impl LanguageModel for Qwen36Model {
             draws: draws.clone(),
             folded: fold,
             next_drafts,
+            params: *params,
+            step0,
         });
         state.pos += rows;
         Ok((draws, PendingPass::already_done(ctx)))
@@ -591,68 +675,113 @@ impl LanguageModel for Qwen36Model {
         draft: PendingPass<'_>,
     ) -> Result<Vec<u32>> {
         draft.wait()?;
-        let super::model::VerifiedRows { pos: pos0, rows, draws, folded, next_drafts } =
-            state
-                .spec
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
+        let super::model::VerifiedRows {
+            pos: pos0,
+            rows,
+            draws,
+            folded,
+            next_drafts,
+            params,
+            step0,
+        } = state
+            .spec
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
         ensure!(accepted < rows, "{accepted} accepted of {} drafts", rows - 1);
         state.pos = pos0 + 1 + accepted;
+        state.draft_vocab.note(pos0 + 1, &draws[..=accepted]);
+        state.last_mtp_drafts.clear();
+        let need_replay = accepted + 1 < rows && accepted > 0;
         if accepted + 1 < rows {
-            // Back to the state after row 0.
+            // Back to the state after row 0; any accepted prefix past row 0
+            // is replayed in the same pass as drafting below.
             state.take_gdn_snapshots();
-            if accepted > 0 {
-                // The snapshot is after the pending token. Rebuild the
-                // accepted prefix when a later draft was rejected.
-                self.replay_gdn(ctx, state, scratch, accepted)?;
-            }
         }
         for &token in &draws[accepted + 1..] {
             scratch.sampler().uncount(token);
         }
         // The head's pairs of the kept rows: (hidden row r, draw r) at head
         // row pos0 + 1 + r; with `propose` also the last draw's (the new
-        // pending token), whose greedy next token is the draft.
+        // pending token), whose chained proposals feed the next verify step.
         // No draft for the context's last rows ([`draft_fits`]).
-        let propose = propose && draft_fits(pos0 + 1 + accepted, state.max_capacity);
-        let (pairs, draft) = mtp_pairs(pos0, accepted, propose, state.capacity);
-        if pairs > 0 && !folded {
+        let propose = propose
+            && next_drafts > 0
+            && draft_fits(pos0 + 1 + accepted, state.max_capacity);
+        let (pairs, draft_ok) = mtp_pairs(pos0, accepted, propose, state.capacity);
+        let limit = if draft_ok {
+            let room = state.max_capacity.saturating_sub(state.pos + 2);
+            next_drafts.min(self.max_drafts()).min(room)
+        } else {
+            0
+        };
+        let next_mtp_pos = pos0 + 1 + pairs;
+        if folded {
+            // Verify already populated MTP KV rows up through `next_mtp_pos`.
+            // Advance `m.pos` before any capacity growth so those rows copy.
+            if let Some(m) = &mut state.mtp {
+                m.pos = next_mtp_pos;
+            }
+        }
+        if limit > 1 {
+            state.ensure_capacity(ctx, next_mtp_pos + limit - 1)?;
+        }
+        let need_mtp_hidden = pairs > 0 && !folded;
+        let need_chain = limit > 0;
+        if need_replay || need_mtp_hidden || need_chain {
             let sc: &Scratch = scratch;
             let st: &Qwen36State = state;
             let h = self.cfg.hidden;
             let pass = self.begin(ctx)?;
-            let tokens = sc.draws.view(0, &[pairs])?;
-            let hin = sc.hidden_norm.view(0, &[pairs * h])?;
-            self.encode_mtp(
-                ctx,
-                &pass,
-                st,
-                sc,
-                &tokens,
-                &hin,
-                pos0 + 1,
-                pairs,
-                usize::from(draft),
-            )?;
+            if need_replay {
+                self.encode_replay_gdn(ctx, &pass, st, sc, accepted)?;
+                if need_mtp_hidden || need_chain {
+                    pass.memory_barrier()?;
+                }
+            }
+            if need_mtp_hidden {
+                let tokens = sc.draws.view(0, &[pairs])?;
+                let hin = sc.hidden_norm.view(0, &[pairs * h])?;
+                self.encode_mtp_hidden_into(
+                    ctx,
+                    &pass,
+                    st,
+                    sc,
+                    &tokens,
+                    &hin,
+                    pos0 + 1,
+                    pairs,
+                    usize::from(need_chain),
+                    &sc.mtp_hn,
+                )?;
+            }
+            if need_chain {
+                let row0 = if folded { accepted } else { 0 };
+                let wide = st.draft_vocab.wide(st.pos);
+                let chain_step0 = step0 + accepted + 1;
+                self.encode_mtp_chain(
+                    ctx,
+                    &pass,
+                    st,
+                    sc,
+                    row0,
+                    next_mtp_pos,
+                    limit,
+                    wide,
+                    &params,
+                    chain_step0,
+                )?;
+            }
             pass.commit_wait()?;
         }
         let m = state.mtp.as_mut().ok_or_else(|| anyhow::anyhow!("no MTP state"))?;
-        m.pos = pos0 + 1 + pairs;
-        if !draft {
+        m.pos = next_mtp_pos;
+        if limit == 0 {
             // At rest (or at the context's end): the next pair takes the
             // last kept row's hidden state.
             self.copy_row(&scratch.hidden_norm, accepted, &m.pending_h)?;
             return Ok(Vec::new());
         }
-        // The draft of the last pair: the verify pass's row `accepted` when
-        // it ran the head, else this pass's only drafted row.
-        self.proposals(
-            ctx,
-            state,
-            scratch,
-            if folded { accepted } else { 0 },
-            next_drafts,
-        )
+        self.collect_proposals(state, scratch, limit, &params)
     }
 
     /// The file's context, or less: what the attention kernel or the
@@ -734,10 +863,12 @@ impl LanguageModel for Qwen36Model {
 
     fn prepare_step_inputs(
         &self,
-        _state: &mut Qwen36State,
+        state: &mut Qwen36State,
         _scratch: &Scratch,
-        _token: u32,
+        token: u32,
     ) -> Result<()> {
+        state.draft_vocab.note(state.pos, &[token]);
+        state.last_mtp_drafts.clear();
         Ok(())
     }
 

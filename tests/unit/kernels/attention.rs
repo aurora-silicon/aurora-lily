@@ -1727,7 +1727,8 @@ fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
     {
         return;
     }
-    let (m, nq, kvh, d, max_seq, base_len) = (32usize, 4usize, 2usize, 256usize, 64usize, 16usize);
+    let (m, nq, kvh, d, max_seq, base_len) =
+        (32usize, 4usize, 2usize, 256usize, 64usize, 16usize);
     let scale = 1.0 / (d as f32).sqrt();
     let filled = base_len + m;
 
@@ -1738,7 +1739,8 @@ fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
     for h in 0..kvh {
         for pos in 0..filled {
             for i in 0..d {
-                v[(h * max_seq + pos) * d + i] = if (i & 1) == 0 { 131072.0 } else { -131072.0 };
+                v[(h * max_seq + pos) * d + i] =
+                    if (i & 1) == 0 { 131072.0 } else { -131072.0 };
             }
         }
     }
@@ -1747,13 +1749,26 @@ fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
     let tv = Tensor::from_f32_as_bf16(&ctx, &v, &[kvh, max_seq, d]).expect("v");
     let out = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out");
     let pass = ctx.begin().expect("pass");
-    sdpa_prefill_with(&ctx, &pass, SDPA_PREFILL_M8_KERNEL, &tq, &tk, &tv, &out, base_len.into(), scale)
-        .expect("sdpa_m8 overflow");
+    sdpa_prefill_with(
+        &ctx,
+        &pass,
+        SDPA_PREFILL_M8_KERNEL,
+        &tq,
+        &tk,
+        &tv,
+        &out,
+        base_len.into(),
+        scale,
+    )
+    .expect("sdpa_m8 overflow");
     pass.commit_wait().expect("commit");
     let got = out.to_f32().expect("read");
     for (idx, &val) in got.iter().enumerate() {
         let want = if (idx & 1) == 0 { 131072.0 } else { -131072.0 };
-        assert_eq!(val, want, "overflow fallback mismatch at {idx}: got {val}, want {want}");
+        assert_eq!(
+            val, want,
+            "overflow fallback mismatch at {idx}: got {val}, want {want}"
+        );
     }
 
     // Case 2: Uniformly subnormal-in-FP16 V = 1e-20 -> must not flush to 0.
@@ -1766,7 +1781,8 @@ fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
             }
         }
     }
-    let tv_tiny = Tensor::from_f32_as_bf16(&ctx, &v_tiny, &[kvh, max_seq, d]).expect("v_tiny");
+    let tv_tiny =
+        Tensor::from_f32_as_bf16(&ctx, &v_tiny, &[kvh, max_seq, d]).expect("v_tiny");
     let out_tiny = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out_tiny");
     let pass = ctx.begin().expect("pass");
     sdpa_prefill_with(
@@ -1807,14 +1823,18 @@ fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
     let tv3 = Tensor::from_f32_as_bf16(&ctx, &v3, &[kvh, max_seq3, d]).expect("v3");
     let out3 = Tensor::zeros(&ctx, &[m3, nq, d], DType::BF16).expect("out3");
     let pass = ctx.begin().expect("pass");
-    sdpa_prefill(&ctx, &pass, &tq3, &tk3, &tv3, &out3, base3, scale).expect("sdpa_prefill auto");
+    sdpa_prefill(&ctx, &pass, &tq3, &tk3, &tv3, &out3, base3, scale)
+        .expect("sdpa_prefill auto");
     pass.commit_wait().expect("commit");
     let got3 = out3.to_f32().expect("read3");
     // Earlier rows (0..m3 - 1) never attend to position base3 + m3 - 1 -> exact 1.0.
     for row in 0..m3 - 1 {
         let off = row * nq * d;
         for &val in &got3[off..off + nq * d] {
-            assert_eq!(val, 1.0, "future overflow row poisoned earlier row {row}: got {val}");
+            assert_eq!(
+                val, 1.0,
+                "future overflow row poisoned earlier row {row}: got {val}"
+            );
         }
     }
     // Last row attends equally to 255 ones and one 131072 -> (255 + 131072) / 256.
@@ -1840,15 +1860,32 @@ fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
     let tv4 = Tensor::from_f32_as_bf16(&ctx, &v4, &[kvh, max_seq, d]).expect("v4");
     let out4 = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out4");
     let pass = ctx.begin().expect("pass");
-    sdpa_prefill_with(&ctx, &pass, SDPA_PREFILL_M8_KERNEL, &tq, &tk, &tv4, &out4, base_len.into(), scale)
-        .expect("sdpa_m8 mixed range");
+    sdpa_prefill_with(
+        &ctx,
+        &pass,
+        SDPA_PREFILL_M8_KERNEL,
+        &tq,
+        &tk,
+        &tv4,
+        &out4,
+        base_len.into(),
+        scale,
+    )
+    .expect("sdpa_m8 mixed range");
     pass.commit_wait().expect("commit");
     let got4 = out4.to_f32().expect("read4");
     for row in 0..m {
         for h in 0..nq {
             let base_idx = (row * nq + h) * d;
-            assert_eq!(got4[base_idx], v_col0, "mixed-range col 0 flushed at row={row} h={h}");
-            assert_eq!(got4[base_idx + 1], 1.0, "mixed-range col 1 mismatch at row={row} h={h}");
+            assert_eq!(
+                got4[base_idx], v_col0,
+                "mixed-range col 0 flushed at row={row} h={h}"
+            );
+            assert_eq!(
+                got4[base_idx + 1],
+                1.0,
+                "mixed-range col 1 mismatch at row={row} h={h}"
+            );
         }
     }
 
@@ -1864,14 +1901,27 @@ fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
     let tv5 = Tensor::from_f32_as_bf16(&ctx, &v5, &[kvh, max_seq, d]).expect("v5");
     let out5 = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out5");
     let pass = ctx.begin().expect("pass");
-    sdpa_prefill_with(&ctx, &pass, SDPA_PREFILL_M8_KERNEL, &tq, &tk, &tv5, &out5, base_len.into(), scale)
-        .expect("sdpa_m8 masked future large V");
+    sdpa_prefill_with(
+        &ctx,
+        &pass,
+        SDPA_PREFILL_M8_KERNEL,
+        &tq,
+        &tk,
+        &tv5,
+        &out5,
+        base_len.into(),
+        scale,
+    )
+    .expect("sdpa_m8 masked future large V");
     pass.commit_wait().expect("commit");
     let got5 = out5.to_f32().expect("read5");
     for row in 0..m - 1 {
         let off = row * nq * d;
         for &val in &got5[off..off + nq * d] {
-            assert_eq!(val, v_past, "masked future V=1.0 perturbed row {row}: got {val:e}");
+            assert_eq!(
+                val, v_past,
+                "masked future V=1.0 perturbed row {row}: got {val:e}"
+            );
         }
     }
 
@@ -1896,8 +1946,18 @@ fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
     let tv6 = Tensor::from_f32_as_bf16(&ctx, &v6, &[kvh, max_seq, d]).expect("v6");
     let out6 = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out6");
     let pass = ctx.begin().expect("pass");
-    sdpa_prefill_with(&ctx, &pass, SDPA_PREFILL_M8_KERNEL, &tq6, &tk6, &tv6, &out6, base_len.into(), 1.0)
-        .expect("sdpa_m8 small Q large K");
+    sdpa_prefill_with(
+        &ctx,
+        &pass,
+        SDPA_PREFILL_M8_KERNEL,
+        &tq6,
+        &tk6,
+        &tv6,
+        &out6,
+        base_len.into(),
+        1.0,
+    )
+    .expect("sdpa_m8 small Q large K");
     pass.commit_wait().expect("commit");
     let got6 = out6.to_f32().expect("read6");
     // Even-count prefixes (base_len + row + 1 even -> row odd) have equal + and - keys:
@@ -2055,6 +2115,124 @@ fn sdpa_decode_split64_gated_matches_unfused_bitwise() {
         .is_err(),
         "non-BF16 out_scratch must fail"
     );
+}
+
+/// `sdpa_decode_split64_gated_batch` is bit-for-bit identical to the serial
+/// per-row `sdpa_decode_split64_gated` loop for both the parallel single-barrier
+/// path (`m * max_splits <= scratch_splits`) and the fallback path.
+#[cfg(target_os = "linux")]
+#[test]
+fn sdpa_decode_split64_gated_batch_matches_per_row_bitwise() {
+    let ctx = MetalContext::new().expect("metal context");
+    let (nq, kvh, d, max_seq) = (16usize, 4usize, 256usize, 1200usize);
+    let splits = sdpa_decode_scratch_splits(&ctx, nq, kvh, d);
+    let partials_big =
+        Tensor::zeros(&ctx, &[nq * splits * d], DType::F32).expect("p_big");
+    let stats_big = Tensor::zeros(&ctx, &[nq * splits * 2], DType::F32).expect("s_big");
+    // Small scratch forces the sequential fallback at longer contexts.
+    let small_splits = 20usize;
+    let partials_small =
+        Tensor::zeros(&ctx, &[nq * small_splits * d], DType::F32).expect("p_sm");
+    let stats_small =
+        Tensor::zeros(&ctx, &[nq * small_splits * 2], DType::F32).expect("s_sm");
+    let scale = 1.0 / (d as f32).sqrt();
+    for m in [2usize, 3, 4] {
+        for pos0 in [0usize, 62, 255, 1020] {
+            let mut rng = StdRng::seed_from_u64(900 + (m * 97 + pos0) as u64);
+            let q: Vec<f32> =
+                (0..m * nq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let k: Vec<f32> =
+                (0..kvh * max_seq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let v: Vec<f32> =
+                (0..kvh * max_seq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let qg: Vec<f32> =
+                (0..m * nq * 2 * d).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+            let tq = Tensor::from_f32_as_bf16(&ctx, &q, &[m, nq, d]).expect("q");
+            let kc = KvCache {
+                values: Tensor::from_f32_as_bf16(&ctx, &k, &[kvh, max_seq, d])
+                    .expect("k"),
+                scales: None,
+            };
+            let vc = KvCache {
+                values: Tensor::from_f32_as_bf16(&ctx, &v, &[kvh, max_seq, d])
+                    .expect("v"),
+                scales: None,
+            };
+            let tqg = Tensor::from_f32(&ctx, &qg, &[m * nq * 2 * d]).expect("qg");
+            let out_scr = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("scr");
+            let y_serial = Tensor::zeros(&ctx, &[m * nq * d], DType::F32).expect("ys");
+            let y_batch = Tensor::zeros(&ctx, &[m * nq * d], DType::F32).expect("yb");
+            let y_fallback =
+                Tensor::zeros(&ctx, &[m * nq * d], DType::F32).expect("yf");
+
+            let pass = ctx.begin().expect("pass");
+            for r in 0..m {
+                let qr = tq.view(r * nq * d, &[nq, d]).expect("qr");
+                let qgr = tqg.view(r * 2 * nq * d, &[2 * nq * d]).expect("qgr");
+                let yr = y_serial.view(r * nq * d, &[nq * d]).expect("yr");
+                let or = out_scr.view(r * nq * d, &[nq, d]).expect("or");
+                sdpa_decode_split64_gated(
+                    &ctx,
+                    &pass,
+                    &qr,
+                    &kc.values,
+                    &vc.values,
+                    &qgr,
+                    &yr,
+                    &or,
+                    pos0 + r + 1,
+                    scale,
+                    (&partials_big, &stats_big),
+                )
+                .expect("serial");
+                if r + 1 < m {
+                    pass.memory_barrier().expect("barrier");
+                }
+            }
+            pass.memory_barrier().expect("barrier");
+            sdpa_decode_split64_gated_batch(
+                &ctx,
+                &pass,
+                &tq,
+                &kc,
+                &vc,
+                &tqg,
+                &y_batch,
+                &out_scr,
+                pos0,
+                m,
+                scale,
+                (&partials_big, &stats_big),
+            )
+            .expect("batch");
+            pass.memory_barrier().expect("barrier");
+            sdpa_decode_split64_gated_batch(
+                &ctx,
+                &pass,
+                &tq,
+                &kc,
+                &vc,
+                &tqg,
+                &y_fallback,
+                &out_scr,
+                pos0,
+                m,
+                scale,
+                (&partials_small, &stats_small),
+            )
+            .expect("fallback");
+            pass.commit_wait().expect("commit");
+
+            let s_bits: Vec<u32> =
+                y_serial.to_f32().unwrap().iter().map(|f| f.to_bits()).collect();
+            let b_bits: Vec<u32> =
+                y_batch.to_f32().unwrap().iter().map(|f| f.to_bits()).collect();
+            let f_bits: Vec<u32> =
+                y_fallback.to_f32().unwrap().iter().map(|f| f.to_bits()).collect();
+            assert_eq!(s_bits, b_bits, "parallel batch differed at m={m} pos0={pos0}");
+            assert_eq!(s_bits, f_bits, "fallback batch differed at m={m} pos0={pos0}");
+        }
+    }
 }
 
 /// Interleaved A/B timing of `sdpa_prefill_rows` (baseline) vs

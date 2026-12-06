@@ -10,7 +10,6 @@ use lily::engine::{
     BatchRow, DecodeStateApi, Draw, LanguageModel, LoadOptions, RowsStepPhases,
     RowsStepTiming, ScratchApi,
 };
-use lily::generate::speculate;
 use lily::kernels::attention::MAX_SEQ;
 use lily::kernels::sample::SamplingParams;
 use lily::metal::MetalContext;
@@ -775,7 +774,9 @@ fn tail_total(cli: &Cli, tail: usize) -> Result<usize> {
         .and_then(|chunks| chunks.checked_mul(tail))
         .and_then(|chunks| chunks.checked_add(cli.prompt_len))
         .filter(|&total| total < MAX_SEQ);
-    total.ok_or_else(|| anyhow::anyhow!("context and tails exceed the model window {MAX_SEQ}"))
+    total.ok_or_else(|| {
+        anyhow::anyhow!("context and tails exceed the model window {MAX_SEQ}")
+    })
 }
 
 /// [`Cli::tail_len`]: the prefill of `tail`-token chunks after a
@@ -793,7 +794,13 @@ fn bench_tail<M: LanguageModel>(
     let mut scratch = model.new_scratch_with_capacity(ctx, total + 1)?;
     let mut state = model.new_state(ctx, total + 1)?;
     let started = Instant::now();
-    model.prefill(ctx, &mut state, &mut scratch, &tokens[..cli.prompt_len], Some(draw(0)))?;
+    model.prefill(
+        ctx,
+        &mut state,
+        &mut scratch,
+        &tokens[..cli.prompt_len],
+        Some(draw(0)),
+    )?;
     let context_secs = started.elapsed().as_secs_f64();
     if ctx.profiling() {
         profile::take();
@@ -859,7 +866,7 @@ fn bench_speculative<M: LanguageModel>(
             let cache_after_prefill = model.expert_cache_stats();
             let mut tokens = vec![first];
             let decode_start = Instant::now();
-            let outcome = speculate(
+            let outcome = lily::generate::speculate_with_prompt(
                 ctx,
                 model,
                 &mut state,
@@ -868,6 +875,7 @@ fn bench_speculative<M: LanguageModel>(
                 cli.drafts,
                 steps + 1,
                 &mut tokens,
+                prompt,
                 &never_stop,
                 &mut |_| Ok(true),
             )?;

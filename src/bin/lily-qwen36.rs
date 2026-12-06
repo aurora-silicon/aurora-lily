@@ -56,9 +56,9 @@ enum Cmd {
         #[arg(long, num_args = 1..)]
         text: Vec<PathBuf>,
     },
-    /// Greedy speculative decoding with the MTP head through the engine
-    /// interface, against plain greedy decoding of the same prompt (the
-    /// first `prompt_len` ids of a file).
+    /// Speculative decoding with the MTP head through the engine interface,
+    /// against plain greedy decoding of the same prompt (the first
+    /// `prompt_len` ids of a file) when `--temp 0`.
     Spec {
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=3))]
         drafts: u8,
@@ -72,6 +72,9 @@ enum Cmd {
         n: usize,
         #[arg(long, default_value_t = 2)]
         runs: usize,
+        /// Sampling temperature (`0` for greedy with bit-exact parity check).
+        #[arg(long, default_value_t = 0.0)]
+        temp: f32,
     },
     /// Speed: prefill the first `prompt_len` ids of a file, then decode `n`
     /// tokens greedily; `runs` times, each on a fresh state.
@@ -122,9 +125,15 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Spec { model, ids, prompt_len, n, runs, drafts } => {
-            spec(&model, &read_ids(&ids)?, prompt_len, n, runs, usize::from(drafts))
-        }
+        Cmd::Spec { model, ids, prompt_len, n, runs, drafts, temp } => spec(
+            &model,
+            &read_ids(&ids)?,
+            prompt_len,
+            n,
+            runs,
+            usize::from(drafts),
+            temp,
+        ),
         Cmd::Bench { model, ids, prompt_len, n, runs } => {
             bench(&model, &read_ids(&ids)?, prompt_len, n, runs)
         }
@@ -366,9 +375,11 @@ fn spec(
     n: usize,
     runs: usize,
     drafts: usize,
+    temp: f32,
 ) -> Result<()> {
     use lily::engine::{Draw, LanguageModel, LoadOptions};
     use lily::kernels::sample::SamplingParams;
+    use lily::spec_control::{AdaptiveDepth, ContextCopy};
     anyhow::ensure!(
         ids.len() >= prompt_len,
         "{} ids for a prompt of {prompt_len}",
@@ -380,43 +391,56 @@ fn spec(
     anyhow::ensure!(model.mtp.is_some(), "no MTP head found");
     anyhow::ensure!(drafts <= model.max_drafts(), "unsupported draft depth {drafts}");
     let cap = prompt_len + n + 16;
-    let greedy = SamplingParams::greedy();
+    let params = if temp > 0.0 {
+        SamplingParams {
+            temperature: temp,
+            top_p: 0.95,
+            seed: 42,
+            ..SamplingParams::greedy()
+        }
+    } else {
+        SamplingParams::greedy()
+    };
+    let greedy = temp <= 0.0;
     let mut st = LanguageModel::new_state(&model, &ctx, cap)?;
     let mut sc = model.new_scratch_with_capacity(&ctx, cap)?;
     let prompt = &ids[..prompt_len];
-    // Plain greedy reference through the same prefill.
-    st.reset();
-    LanguageModel::prefill(
-        &model,
-        &ctx,
-        &mut st,
-        &mut sc,
-        prompt,
-        Some(Draw { params: &greedy, step: 0 }),
-    )?;
-    let mut plain = vec![sc.next_token.to_u32()?[0]];
-    // Top-2 logit margin of each plain draw past the first.
+    // Plain greedy reference through the same prefill (when temp == 0).
+    let mut plain = Vec::new();
     let mut margins = vec![f32::NAN];
-    let t0 = Instant::now();
-    while plain.len() < n {
-        model.forward(
+    let mut plain_dt = 1.0f64;
+    if greedy {
+        st.reset();
+        LanguageModel::prefill(
+            &model,
             &ctx,
             &mut st,
             &mut sc,
-            &[*plain.last().expect("one")],
-            Logits::Last,
+            prompt,
+            Some(Draw { params: &params, step: 0 }),
         )?;
-        let l = sc.logits_last.to_f32()?;
-        let a = argmax(&l);
-        let second = l
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| i != a)
-            .fold(f32::NEG_INFINITY, |m, (_, &x)| m.max(x));
-        margins.push(l[a] - second);
-        plain.push(a as u32);
+        plain.push(sc.next_token.to_u32()?[0]);
+        let t0 = Instant::now();
+        while plain.len() < n {
+            model.forward(
+                &ctx,
+                &mut st,
+                &mut sc,
+                &[*plain.last().expect("one")],
+                Logits::Last,
+            )?;
+            let l = sc.logits_last.to_f32()?;
+            let a = argmax(&l);
+            let second = l
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != a)
+                .fold(f32::NEG_INFINITY, |m, (_, &x)| m.max(x));
+            margins.push(l[a] - second);
+            plain.push(a as u32);
+        }
+        plain_dt = t0.elapsed().as_secs_f64();
     }
-    let plain_dt = t0.elapsed().as_secs_f64();
     let mut mismatches = 0;
     for run in 0..runs {
         st.reset();
@@ -426,39 +450,87 @@ fn spec(
             &mut st,
             &mut sc,
             prompt,
-            Some(Draw { params: &greedy, step: 0 }),
+            Some(Draw { params: &params, step: 0 }),
         )?;
         let mut out = vec![sc.next_token.to_u32()?[0]];
         let _ = lily::metal::profile::take();
         let t0 = Instant::now();
         let (mut drafted, mut accepted, mut steps) = (0usize, 0usize, 0usize);
-        let mut proposals =
-            model.draft_initial(&ctx, &mut st, &mut sc, out[0], drafts, &greedy, 1)?;
+        let mut depth_ctl = AdaptiveDepth::from_env(drafts);
+        let mut copy_ctl = if greedy {
+            let mut c = ContextCopy::from_env();
+            c.ingest(prompt);
+            c.ingest(&[out[0]]);
+            Some(c)
+        } else {
+            None
+        };
+        let init_depth = depth_ctl.depth().min(drafts);
+        let mut proposals = model
+            .draft_initial(&ctx, &mut st, &mut sc, out[0], init_depth, &params, 1)?;
+        let mut copy_active = false;
+        let mut copy_hits = 0usize;
+        if let Some(cc) = copy_ctl.as_ref() {
+            let (merged, used_copy) =
+                cc.merge_greedy_with_alpha(&proposals, init_depth, depth_ctl.alpha());
+            copy_active = used_copy;
+            proposals = merged;
+        }
         while out.len() < n {
+            let step_t0 = Instant::now();
             let pending = *out.last().expect("one");
+            let next_depth = depth_ctl.depth().min(drafts);
             let (draws, pass) = model.verify(
                 &ctx,
                 &mut st,
                 &mut sc,
                 pending,
                 &proposals,
-                &greedy,
+                &params,
                 out.len(),
-                drafts,
+                next_depth,
             )?;
             let mut kept = 0;
             for (j, &t) in draws.iter().enumerate() {
                 out.push(t);
+                if let Some(cc) = copy_ctl.as_mut() {
+                    cc.ingest(&[t]);
+                }
                 kept = j;
                 if j >= proposals.len() || proposals[j] != t {
                     break;
                 }
             }
+            if copy_active && kept > 0 {
+                copy_hits += kept;
+            }
             drafted += proposals.len();
             accepted += kept;
             steps += 1;
-            proposals =
+            let raw_proposals =
                 model.finish_speculation(&ctx, &mut st, &mut sc, kept, true, pass)?;
+            let step_ms = step_t0.elapsed().as_secs_f64() * 1e3;
+            if !copy_active {
+                depth_ctl.observe(proposals.len(), kept, step_ms);
+            }
+            if let Some(cc) = copy_ctl.as_mut() {
+                cc.note_outcome_with_mtp(
+                    copy_active,
+                    proposals.len(),
+                    kept,
+                    depth_ctl.alpha(),
+                );
+                let (merged, used_copy) = cc.merge_greedy_with_alpha(
+                    &raw_proposals,
+                    next_depth,
+                    depth_ctl.alpha(),
+                );
+                copy_active = used_copy;
+                proposals = merged;
+            } else {
+                copy_active = false;
+                proposals = raw_proposals;
+            }
         }
         let dt = t0.elapsed().as_secs_f64();
         if ctx.profiling() {
@@ -468,21 +540,33 @@ fn spec(
             profile_report(steps);
         }
         out.truncate(n);
-        let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
-        println!(
-            "run {run}: spec {} tokens {:.2}s = {:.1} tok/s ({steps} steps, accepted {accepted}/{drafted} = {:.0}%); plain {:.1} tok/s; same tokens for {same}/{n}{}",
-            n - 1,
-            dt,
-            (n - 1) as f64 / dt,
-            100.0 * accepted as f64 / drafted.max(1) as f64,
-            (n - 1) as f64 / plain_dt,
-            if same < n {
-                format!(" (plain's top-2 margin there {:.4})", margins[same])
-            } else {
-                String::new()
-            },
-        );
-        mismatches += usize::from(same < n);
+        if greedy {
+            let same = out.iter().zip(&plain).take_while(|(a, b)| a == b).count();
+            println!(
+                "run {run}: spec {} tokens {:.2}s = {:.1} tok/s ({steps} steps, accepted {accepted}/{drafted} = {:.0}%, avg_d {:.2}, copy_hits {copy_hits}); plain {:.1} tok/s; same tokens for {same}/{n}{}",
+                n - 1,
+                dt,
+                (n - 1) as f64 / dt,
+                100.0 * accepted as f64 / drafted.max(1) as f64,
+                drafted as f64 / steps.max(1) as f64,
+                (n - 1) as f64 / plain_dt,
+                if same < n {
+                    format!(" (plain's top-2 margin there {:.4})", margins[same])
+                } else {
+                    String::new()
+                },
+            );
+            mismatches += usize::from(same < n);
+        } else {
+            println!(
+                "run {run}: spec T={temp:.2} {} tokens {:.2}s = {:.1} tok/s ({steps} steps, accepted {accepted}/{drafted} = {:.0}%, avg_d {:.2})",
+                n - 1,
+                dt,
+                (n - 1) as f64 / dt,
+                100.0 * accepted as f64 / drafted.max(1) as f64,
+                drafted as f64 / steps.max(1) as f64,
+            );
+        }
     }
     anyhow::ensure!(
         mismatches == 0,
