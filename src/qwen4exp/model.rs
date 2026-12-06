@@ -90,9 +90,10 @@ const QSA_QUERY_BATCH: usize = 256;
 /// session's footprint follows its length.
 pub(crate) const CAPACITY_STEP: usize = 8192;
 
-/// Most draft tokens a speculative step may verify at once (the spec scratch
-/// is sized dynamically to [`Qwen4ExpModel::max_drafts`], up to this ceiling).
-pub const MAX_DRAFTS: usize = 7;
+/// Most draft tokens a speculative step may verify at once (up to 16 rows
+/// including the pending token, matching wide verbatim `ContextCopy` bursts;
+/// the spec scratch is sized dynamically to [`Qwen4ExpModel::verify_max_drafts`]).
+pub const MAX_DRAFTS: usize = 15;
 /// Prefill passes of more rows than this are gated
 /// ([`crate::metal::ComputePass::gate_host_waits`]); the others route as
 /// few experts per layer as a small verify pass whose misses take well under
@@ -341,9 +342,14 @@ pub struct Qwen4ExpModel {
     /// ([`Self::set_draft_policy`] for tests).
     pub(super) draft_narrow: bool,
     pub(super) draft_gate: bool,
-    /// Maximum draft tokens this loaded model's spec scratch is sized for
-    /// (`0` without MTP, default `3`, up to [`MAX_DRAFTS`] when requested).
+    /// Maximum neural MTP draft tokens chained per step (`0` without MTP,
+    /// default `3`, up to [`MAX_DRAFTS`] when requested).
     pub(super) spec_max_drafts: usize,
+    /// Maximum total draft tokens a single `verify` pass and `SpecScratch`
+    /// support (`>= spec_max_drafts`; widens to [`MAX_DRAFTS`] = 15 on
+    /// full-resident >=48 GiB machines so `ContextCopy` can verify 16-row
+    /// verbatim windows without inflating 16 GB laptop scratch).
+    pub(super) verify_max_drafts: usize,
     /// Whether this device's GGUF verify kernels (`m = 1..=4`) are bit-exact
     /// row-count invariant (non-matrix-unit G16 kernels), allowing the draft
     /// gate to trim low-confidence proposals without changing greedy outputs.
@@ -1936,6 +1942,7 @@ impl Qwen4ExpModel {
             .filter(|c| c.is_power_of_two() && (256..=PREFILL_CHUNK * 2).contains(c))
             .unwrap_or(PREFILL_CHUNK);
         let spec_max_drafts = if weights.mtp.is_some() { 3 } else { 0 };
+        let verify_max_drafts = spec_max_drafts;
         Ok(Self {
             config,
             weights,
@@ -1948,6 +1955,7 @@ impl Qwen4ExpModel {
             draft_narrow: super::spec::narrow_head_env(),
             draft_gate: super::spec::draft_gate_env(),
             spec_max_drafts,
+            verify_max_drafts,
             g16_row_invariant: crate::kernels::qwen_gguf::use_g16_moe(ctx),
             kv_format: kv_format_from_env()?.unwrap_or_default(),
             checkpoint_id,
@@ -2856,7 +2864,7 @@ impl Qwen4ExpModel {
                 .weights
                 .mtp
                 .as_ref()
-                .map(|_| SpecScratch::new(ctx, cfg, self.spec_max_drafts))
+                .map(|_| SpecScratch::new(ctx, cfg, self.verify_max_drafts))
                 .transpose()?,
         };
         // Under a memory limit the prefill scratch is there from the start,
@@ -3361,9 +3369,9 @@ impl Qwen4ExpModel {
         }
         if verify {
             ensure!(
-                m <= self.max_drafts() + 1,
+                m <= self.verify_max_drafts() + 1,
                 "verify batch of {m} rows exceeds {}",
-                self.max_drafts() + 1
+                self.verify_max_drafts() + 1
             );
             #[cfg(target_os = "linux")]
             pass.set_short();
@@ -6598,6 +6606,14 @@ impl LanguageModel for Qwen4ExpModel {
             model.set_kv_format(kv_format);
             if model.weights.mtp.is_some() && options.mtp_drafts > 0 {
                 model.spec_max_drafts = options.mtp_drafts.clamp(3, MAX_DRAFTS);
+                let wide_ok = model.weights.expert_cache.is_none()
+                    && options.memory_limit.is_none()
+                    && (ctx.recommended_working_set() as u64) >= 48 * (1u64 << 30);
+                model.verify_max_drafts = if wide_ok {
+                    MAX_DRAFTS
+                } else {
+                    model.spec_max_drafts
+                };
             }
             // A GGUF load under an explicit or auto-derived memory limit fits
             // its context and prefill chunk to that budget (capped on Linux to
@@ -7015,6 +7031,25 @@ impl LanguageModel for Qwen4ExpModel {
 
     fn max_drafts(&self) -> usize {
         Qwen4ExpModel::max_drafts(self)
+    }
+
+    fn max_copy_drafts(&self) -> usize {
+        Qwen4ExpModel::verify_max_drafts(self)
+    }
+
+    fn supports_sampled_copy(&self) -> bool {
+        self.weights.mtp.is_some()
+    }
+
+    fn set_copy_draft_dists(
+        &self,
+        scratch: &mut Scratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        let sp = scratch.spec.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("set_copy_draft_dists without spec scratch")
+        })?;
+        sp.dists.write_point_mass(drafts)
     }
 
     fn draft_initial(

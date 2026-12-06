@@ -338,10 +338,12 @@ fn speculate_checkpointed<M: LanguageModel>(
     on_token: &mut dyn FnMut(u32) -> Result<bool>,
 ) -> Result<Speculated> {
     let max_k = drafts.min(model.max_drafts()).max(1);
+    let max_copy = model.max_copy_drafts().max(max_k);
     let mut adaptive = AdaptiveDepth::from_env(max_k);
     let greedy = !samples(params);
-    let mut copy_drafter =
-        ContextCopy::new(greedy && crate::spec_control::context_copy_env());
+    let allow_copy = crate::spec_control::context_copy_env()
+        && (greedy || model.supports_sampled_copy());
+    let mut copy_drafter = ContextCopy::with_wide_window(allow_copy, max_copy > max_k);
     if let Some(prompt) = prompt_tokens {
         copy_drafter.ingest(prompt);
     }
@@ -360,16 +362,25 @@ fn speculate_checkpointed<M: LanguageModel>(
     let init_k = adaptive.depth();
     let mtp_init =
         model.draft_initial(ctx, state, scratch, last, init_k, params, tokens.len())?;
-    let (mut proposals, mut used_copy) = if greedy {
-        copy_drafter.merge_greedy_with_alpha(&mtp_init, init_k, adaptive.alpha())
-    } else {
-        (mtp_init, false)
-    };
+    let (mut proposals, mut used_copy) = copy_drafter.merge_with_alpha(
+        &mtp_init,
+        init_k,
+        max_copy,
+        adaptive.alpha(),
+        greedy,
+    );
     loop {
         let step_started = std::time::Instant::now();
         let pending = *tokens.last().expect("tokens is never empty");
         let step0 = tokens.len();
-        let next_k = adaptive.depth();
+        if used_copy && !greedy {
+            model.set_copy_draft_dists(scratch, &proposals)?;
+        }
+        let next_k = if used_copy && copy_drafter.in_verbatim_streak() {
+            0
+        } else {
+            adaptive.depth()
+        };
         let (sampled, draft) = model
             .verify(ctx, state, scratch, pending, &proposals, params, step0, next_k)?;
         if std::env::var_os("LILY_TRACE_SPEC").is_some() {
@@ -461,11 +472,13 @@ fn speculate_checkpointed<M: LanguageModel>(
                 params,
                 tokens.len(),
             )?;
-            (proposals, used_copy) = if greedy {
-                copy_drafter.merge_greedy_with_alpha(&mtp, k, adaptive.alpha())
-            } else {
-                (mtp, false)
-            };
+            (proposals, used_copy) = copy_drafter.merge_with_alpha(
+                &mtp,
+                k,
+                max_copy,
+                adaptive.alpha(),
+                greedy,
+            );
             continue;
         }
         match finish {
@@ -508,11 +521,13 @@ fn speculate_checkpointed<M: LanguageModel>(
                         params,
                         tokens.len(),
                     )?;
-                    (proposals, used_copy) = if greedy {
-                        copy_drafter.merge_greedy_with_alpha(&mtp, k, adaptive.alpha())
-                    } else {
-                        (mtp, false)
-                    };
+                    (proposals, used_copy) = copy_drafter.merge_with_alpha(
+                        &mtp,
+                        k,
+                        max_copy,
+                        adaptive.alpha(),
+                        greedy,
+                    );
                     continue;
                 }
                 let mtp =
@@ -521,11 +536,34 @@ fn speculate_checkpointed<M: LanguageModel>(
                 if !used_copy {
                     adaptive.observe(proposed_len, kept, step_ms);
                 }
-                (proposals, used_copy) = if greedy {
-                    copy_drafter.merge_greedy_with_alpha(&mtp, next_k, adaptive.alpha())
+                let target_k = adaptive.depth();
+                let (next_proposals, next_used_copy) = copy_drafter.merge_with_alpha(
+                    &mtp,
+                    target_k,
+                    max_copy,
+                    adaptive.alpha(),
+                    greedy,
+                );
+                if next_proposals.is_empty() {
+                    let fresh = model.draft_initial(
+                        ctx,
+                        state,
+                        scratch,
+                        sampled[kept],
+                        target_k,
+                        params,
+                        tokens.len(),
+                    )?;
+                    (proposals, used_copy) = copy_drafter.merge_with_alpha(
+                        &fresh,
+                        target_k,
+                        max_copy,
+                        adaptive.alpha(),
+                        greedy,
+                    );
                 } else {
-                    (mtp, false)
-                };
+                    (proposals, used_copy) = (next_proposals, next_used_copy);
+                }
             }
         }
     }

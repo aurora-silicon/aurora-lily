@@ -106,3 +106,51 @@ fn context_copy_merge_and_cooldown() {
     assert!(used_ext);
     assert_eq!(extended, vec![5, 6, 7, 8]);
 }
+
+#[test]
+fn context_copy_longest_suffix_and_wide_verbatim_window() {
+    let mut cc = ContextCopy::with_wide_window(true, true);
+    // Build a 100-token unique block followed by a separator, a short 6-token
+    // distractor ending with the same 3-gram, and then a full 64-token match
+    // of the beginning of the block.
+    let block: Vec<u32> = (1000..1100).collect();
+    let mut history = Vec::new();
+    history.extend_from_slice(&block);
+    history.push(9999);
+    // Distractor matching only the last 6 tokens of block[..64], followed by wrong tokens.
+    history.extend_from_slice(&block[58..64]);
+    history.extend_from_slice(&[8001, 8002, 8003, 8004, 8005, 8006, 8007]);
+    history.push(9998);
+    // Now repeat the first 64 tokens of `block`.
+    history.extend_from_slice(&block[..64]);
+    cc.ingest(&history);
+
+    // Must choose the 64-token match (continuing at 1064..) over the more recent 6-token distractor.
+    // First hit uses narrow copy (7 tokens) even on a wide window.
+    let (narrow, used) = cc.merge_with_alpha(&[777, 778], 5, MAX_COPY, 0.90, false);
+    assert!(used, "12+-token suffix match must activate even for sampled mode");
+    assert_eq!(narrow, (1064..1071).collect::<Vec<u32>>());
+    assert!(!cc.in_verbatim_streak());
+
+    // After accepting all 7 narrow copy tokens, the next 64-token match widens to 15 tokens.
+    cc.ingest(&narrow);
+    cc.note_outcome_with_mtp(true, narrow.len(), narrow.len(), 0.90);
+    assert!(cc.in_verbatim_streak());
+    let (wide, used_wide) = cc.merge_with_alpha(&[], 5, MAX_COPY, 0.90, false);
+    assert!(used_wide);
+    assert_eq!(wide, (1071..1086).collect::<Vec<u32>>());
+
+    // Partial accept drops back out of verbatim streak cleanly.
+    cc.note_outcome_with_mtp(true, wide.len(), 3, 0.90);
+    assert!(!cc.in_verbatim_streak());
+}
+
+#[test]
+fn context_copy_sampled_ignores_short_fourgram() {
+    let mut cc = ContextCopy::with_wide_window(true, true);
+    cc.ingest(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4]);
+    // Only a 4-token match (< 12): sampled mode (`allow_short_greedy = false`) keeps MTP.
+    let (kept, used) = cc.merge_with_alpha(&[5, 99], 4, MAX_COPY, 0.50, false);
+    assert!(!used);
+    assert_eq!(kept, vec![5, 99]);
+}

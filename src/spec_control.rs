@@ -270,18 +270,30 @@ impl AdaptiveDepth {
     }
 }
 
+use std::collections::HashMap;
+
 /// Zero-compute n-gram suffix drafter over the prompt and generated tokens.
 ///
-/// Uses fixed-size two-slot open-addressed tables for 4-grams and 3-grams so
-/// lookups are O(1) with zero per-step allocations and never match the current
-/// suffix against itself. Every candidate match is verified by exact token
-/// comparison before proposing continuations.
+/// Combines two lookup mechanisms:
+/// 1. **Longest-suffix lookup** (exact 3-gram bucketed index over up to 32
+///    most-recent occurrences, scanning backward up to 64 tokens): activates at
+///    `>= 12`-token exact matches, proposing up to 7 tokens (narrow) or up to
+///    15 tokens (`MAX_COPY`) on wide-window targets once a full 64-token match
+///    is confirmed verbatim. Works for both greedy and exact Leviathan–Chen
+///    sampled (`T > 0`) decoding via point-mass draft distributions.
+/// 2. **Short 4-gram/3-gram extension** (open-addressed two-slot hash tables):
+///    used in greedy mode when no >=12-token suffix match exists, extending
+///    agreed MTP prefixes without overwriting strong neural predictions.
 pub struct ContextCopy {
     enabled: bool,
+    wide_window: bool,
     history: Vec<u32>,
     /// Two most recent 1-based end positions `[latest, previous]` per hash bucket.
     table4: Vec<[u32; 2]>,
     table3: Vec<[u32; 2]>,
+    /// Recent end indices (0-based) per packed 3-gram key, capped per bucket.
+    buckets3: HashMap<u64, Vec<u32>>,
+    prev_full_copy: bool,
     miss_streak: usize,
     cooldown: usize,
     copy_alpha: f64,
@@ -290,7 +302,26 @@ pub struct ContextCopy {
 
 const TABLE_SIZE: usize = 1 << 16;
 const TABLE_MASK: usize = TABLE_SIZE - 1;
-const MAX_HISTORY: usize = 65_536;
+const MAX_HISTORY: usize = 131_072;
+/// Minimum exact backward suffix match length to override MTP with a copy.
+pub const SUFFIX_ENTER_MATCH: usize = 12;
+/// Maximum backward suffix scan length; hitting it unlocks wide 15-token copies.
+pub const SUFFIX_MAX_MATCH: usize = 64;
+/// Maximum recent candidate occurrences checked per 3-gram.
+const SUFFIX_CANDIDATES: usize = 32;
+/// Maximum stored end indices per 3-gram bucket (keeps memory bounded).
+const BUCKET_CAP: usize = 64;
+/// Standard suffix-copy burst length (fits in an 8-row verify window).
+pub const NARROW_COPY: usize = 7;
+/// Wide verbatim copy burst length (fits in a 16-row verify window).
+pub const MAX_COPY: usize = 15;
+const MIN_COPY: usize = 2;
+
+#[inline]
+fn key3(a: u32, b: u32, c: u32) -> u64 {
+    const MASK: u64 = (1u64 << 21) - 1;
+    (((a as u64) & MASK) << 42) | (((b as u64) & MASK) << 21) | ((c as u64) & MASK)
+}
 
 #[inline]
 fn hash3(a: u32, b: u32, c: u32) -> usize {
@@ -310,15 +341,24 @@ fn hash4(a: u32, b: u32, c: u32, d: u32) -> usize {
 }
 
 impl ContextCopy {
-    /// Creates an empty context-copy index. When `enabled` is false, tables are
-    /// not allocated and all operations are cheap no-ops.
+    /// Creates an empty context-copy index (narrow window). When `enabled` is
+    /// false, tables are not allocated and all operations are cheap no-ops.
     pub fn new(enabled: bool) -> Self {
+        Self::with_wide_window(enabled, false)
+    }
+
+    /// Creates an empty context-copy index, optionally enabling 15-token wide
+    /// verbatim copy windows (`MAX_COPY`) for targets with 16-row verify passes.
+    pub fn with_wide_window(enabled: bool, wide_window: bool) -> Self {
         if !enabled {
             return Self {
                 enabled: false,
+                wide_window: false,
                 history: Vec::new(),
                 table4: Vec::new(),
                 table3: Vec::new(),
+                buckets3: HashMap::new(),
+                prev_full_copy: false,
                 miss_streak: 0,
                 cooldown: 0,
                 copy_alpha: 0.80,
@@ -327,9 +367,12 @@ impl ContextCopy {
         }
         Self {
             enabled: true,
+            wide_window,
             history: Vec::with_capacity(4096),
             table4: vec![[0, 0]; TABLE_SIZE],
             table3: vec![[0, 0]; TABLE_SIZE],
+            buckets3: HashMap::with_capacity(4096),
+            prev_full_copy: false,
             miss_streak: 0,
             cooldown: 0,
             copy_alpha: 0.80,
@@ -344,6 +387,12 @@ impl ContextCopy {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// True when the drafter is locked onto a wide verbatim suffix streak so
+    /// the caller can skip neural MTP chaining (`next_k = 0`) on the next step.
+    pub fn in_verbatim_streak(&self) -> bool {
+        self.enabled && self.wide_window && self.prev_full_copy && self.cooldown == 0
     }
 
     /// Appends `tokens` to the history window and indexes every new 3-gram and
@@ -374,6 +423,7 @@ impl ContextCopy {
     fn rebuild_tables(&mut self) {
         self.table3.fill([0, 0]);
         self.table4.fill([0, 0]);
+        self.buckets3.clear();
         for end in 0..self.history.len() {
             self.index_at(end);
         }
@@ -383,12 +433,20 @@ impl ContextCopy {
     fn index_at(&mut self, end: usize) {
         let pos1 = (end + 1) as u32;
         if end >= 2 {
-            let b =
-                hash3(self.history[end - 2], self.history[end - 1], self.history[end]);
-            let slot = &mut self.table3[b];
+            let (a, b, c) =
+                (self.history[end - 2], self.history[end - 1], self.history[end]);
+            let bucket = hash3(a, b, c);
+            let slot = &mut self.table3[bucket];
             if slot[0] != pos1 {
                 slot[1] = slot[0];
                 slot[0] = pos1;
+            }
+            let entry = self.buckets3.entry(key3(a, b, c)).or_default();
+            if entry.last().copied() != Some(end as u32) {
+                if entry.len() >= BUCKET_CAP {
+                    entry.drain(..BUCKET_CAP / 2);
+                }
+                entry.push(end as u32);
             }
         }
         if end >= 3 {
@@ -404,6 +462,76 @@ impl ContextCopy {
                 slot[0] = pos1;
             }
         }
+    }
+
+    /// Finds the longest exact earlier match (up to [`SUFFIX_MAX_MATCH`] = 64
+    /// tokens, scanning up to 32 recent 3-gram occurrences) of the current
+    /// history tail. Returns continuation tokens + match length when the match
+    /// reaches [`SUFFIX_ENTER_MATCH`] (12 tokens).
+    ///
+    /// Proposes up to `wide_limit.min(NARROW_COPY)` (7) tokens normally, or
+    /// `wide_limit.min(MAX_COPY)` (15) tokens when `wide_window` is enabled,
+    /// the previous copy was accepted whole, and the match spans all 64 tokens.
+    pub fn propose_suffix(&self, wide_limit: usize) -> Option<(Vec<u32>, usize)> {
+        if !self.enabled || self.cooldown > 0 || wide_limit < MIN_COPY {
+            return None;
+        }
+        let n = self.history.len();
+        if n <= SUFFIX_ENTER_MATCH {
+            return None;
+        }
+        let tail = n - 1;
+        let k =
+            key3(self.history[tail - 2], self.history[tail - 1], self.history[tail]);
+        let candidates = self.buckets3.get(&k)?;
+        let mut best_end: Option<usize> = None;
+        let mut best_len = 0usize;
+        let mut checked = 0usize;
+        for &end_u32 in candidates.iter().rev() {
+            let end = end_u32 as usize;
+            if end >= tail || end < 2 {
+                continue;
+            }
+            if checked >= SUFFIX_CANDIDATES {
+                break;
+            }
+            checked += 1;
+            if self.history[end] != self.history[tail]
+                || self.history[end - 1] != self.history[tail - 1]
+                || self.history[end - 2] != self.history[tail - 2]
+            {
+                continue;
+            }
+            let cap = SUFFIX_MAX_MATCH.min(end + 1);
+            let mut len = 3usize;
+            while len < cap && self.history[end - len] == self.history[tail - len] {
+                len += 1;
+            }
+            if len > best_len {
+                best_len = len;
+                best_end = Some(end);
+                if len == SUFFIX_MAX_MATCH {
+                    break;
+                }
+            }
+        }
+        if best_len < SUFFIX_ENTER_MATCH {
+            return None;
+        }
+        let end = best_end?;
+        let verbatim =
+            self.wide_window && self.prev_full_copy && best_len == SUFFIX_MAX_MATCH;
+        let take = if verbatim {
+            wide_limit.min(MAX_COPY)
+        } else {
+            wide_limit.min(NARROW_COPY)
+        };
+        let avail = n - (end + 1);
+        let len = take.min(avail);
+        if len < MIN_COPY {
+            return None;
+        }
+        Some((self.history[end + 1..end + 1 + len].to_vec(), best_len))
     }
 
     /// Looks up the most recent earlier match of the current trailing 4-gram
@@ -487,16 +615,42 @@ impl ContextCopy {
         max_len: usize,
         mtp_alpha: f64,
     ) -> (Vec<u32>, bool) {
-        if !self.enabled || self.cooldown > 0 || max_len == 0 {
-            return (mtp.iter().copied().take(max_len).collect(), false);
+        self.merge_with_alpha(mtp, max_len, max_len, mtp_alpha, true)
+    }
+
+    /// Combines neural MTP head proposals with `ContextCopy` for both greedy
+    /// and sampled (`T > 0`) decoding:
+    ///
+    /// - First checks [`Self::propose_suffix`] for an exact `>= 12`-token
+    ///   earlier suffix match (up to `wide_limit`, 7 narrow / 15 wide verbatim),
+    ///   which replaces MTP for both greedy and sampled requests.
+    /// - Otherwise, when `allow_short_greedy` is true, applies the short
+    ///   4-gram/3-gram greedy extension logic without overwriting strong MTP
+    ///   heads (`mtp_alpha >= 0.65`).
+    pub fn merge_with_alpha(
+        &self,
+        mtp: &[u32],
+        mtp_limit: usize,
+        wide_limit: usize,
+        mtp_alpha: f64,
+        allow_short_greedy: bool,
+    ) -> (Vec<u32>, bool) {
+        let mtp_capped = &mtp[..mtp.len().min(mtp_limit)];
+        if !self.enabled || self.cooldown > 0 || (mtp_limit == 0 && wide_limit == 0) {
+            return (mtp_capped.to_vec(), false);
         }
-        let Some((copy, order)) = self.propose(max_len, true) else {
-            return (mtp.iter().copied().take(max_len).collect(), false);
+        if let Some((suffix_copy, _match_len)) = self.propose_suffix(wide_limit) {
+            return (suffix_copy, true);
+        }
+        if !allow_short_greedy || mtp_limit == 0 {
+            return (mtp_capped.to_vec(), false);
+        }
+        let Some((copy, order)) = self.propose(mtp_limit, true) else {
+            return (mtp_capped.to_vec(), false);
         };
         if copy.is_empty() {
-            return (mtp.iter().copied().take(max_len).collect(), false);
+            return (mtp_capped.to_vec(), false);
         }
-        let mtp_capped = &mtp[..mtp.len().min(max_len)];
         let full_prefix_agrees = !mtp_capped.is_empty()
             && copy.len() > mtp_capped.len()
             && copy.starts_with(mtp_capped);
@@ -522,10 +676,8 @@ impl ContextCopy {
         self.note_outcome_with_mtp(used_copy, accepted.max(1), accepted, 0.0);
     }
 
-    /// Like [`Self::note_outcome`], comparing live copy acceptance against the
-    /// neural MTP head's acceptance EWMA (`mtp_alpha`): when a strong MTP head
-    /// outperforms blind prompt copying (e.g. symbol renames during edits),
-    /// backs off cleanly so copy drafting never regresses strong MTP heads.
+    /// Like [`Self::note_outcome`], tracking full verbatim copy acceptance to
+    /// unlock 15-token wide copies and cooling down after repeated misses.
     pub fn note_outcome_with_mtp(
         &mut self,
         used_copy: bool,
@@ -536,6 +688,7 @@ impl ContextCopy {
         if !self.enabled {
             return;
         }
+        self.prev_full_copy = used_copy && drafted >= MIN_COPY && accepted == drafted;
         if used_copy {
             let obs = if drafted > 0 {
                 (accepted as f64 / drafted as f64).clamp(0.0, 1.0)
@@ -553,6 +706,7 @@ impl ContextCopy {
             } else {
                 self.miss_streak = 0;
                 if self.copy_steps >= 3
+                    && !self.prev_full_copy
                     && mtp_alpha > 0.0
                     && self.copy_alpha + 0.12 < mtp_alpha
                 {

@@ -218,6 +218,28 @@ impl DraftDists {
             count: self.counts.view(i, &[1])?,
         })
     }
+
+    /// Writes point-mass (`q(d) = 1.0`) draft distributions for `drafts` so
+    /// [`sample_spec_f32`] performs exact Leviathan–Chen speculative sampling
+    /// against deterministic external proposals (such as `ContextCopy`).
+    ///
+    /// Caller must ensure no GPU pass is concurrently reading or writing
+    /// `self` (e.g. after `finish_speculation` has waited on the draft pass).
+    pub fn write_point_mass(&self, drafts: &[u32]) -> Result<()> {
+        let cap = self.counts.numel();
+        ensure!(
+            drafts.len() <= cap,
+            "{} point-mass drafts exceed DraftDists capacity {cap}",
+            drafts.len()
+        );
+        for (i, &tok) in drafts.iter().enumerate() {
+            let slot = self.slot(i)?;
+            slot.ids.view(0, &[1])?.write_bytes(&tok.to_ne_bytes())?;
+            slot.probs.view(0, &[1])?.write_bytes(&1.0f32.to_ne_bytes())?;
+            slot.count.write_bytes(&1u32.to_ne_bytes())?;
+        }
+        Ok(())
+    }
 }
 
 /// The RNG index of the draft head's draw for the proposal that the
