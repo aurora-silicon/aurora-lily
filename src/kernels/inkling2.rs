@@ -4144,6 +4144,11 @@ pub fn moe_gate_up_situ(
     linear_beta: f32,
 ) -> Result<()> {
     let p = ctx.pipeline(moe_gu_situ_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
+    let (gx, tg) = if w.ty == GgmlType::Nvfp4 {
+        (ff.div_ceil(32), 64)
+    } else {
+        (ff.div_ceil(64), 256)
+    };
     pass.dispatch_at(
         &p,
         &[
@@ -4163,8 +4168,8 @@ pub fn moe_gate_up_situ(
             &f32_bytes(linear_beta),
         ],
         Grid::Threadgroups {
-            groups: (ff.div_ceil(64), rows_k, 1),
-            threadgroup: (256, 1, 1),
+            groups: (gx, rows_k, 1),
+            threadgroup: (tg, 1, 1),
         },
     )
 }
@@ -4211,10 +4216,12 @@ pub fn moe_down_sum_sconv4(
         ensure!(rows == 1, "moe_down_sum_sconv4 fused epilogue requires rows == 1");
     }
     let p = ctx.pipeline(moe_down_sum_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
-    let tg = if matches!(w.ty, GgmlType::Q8_0 | GgmlType::Nvfp4 | GgmlType::Q2_0) {
-        128
+    let (gx, tg) = if w.ty == GgmlType::Nvfp4 && k_exp == 8 {
+        (h.div_ceil(4), 64)
+    } else if matches!(w.ty, GgmlType::Q8_0 | GgmlType::Nvfp4 | GgmlType::Q2_0) {
+        (h.div_ceil(8), 128)
     } else {
-        256
+        (h.div_ceil(8), 256)
     };
     let (conv_w, hist, residual, has_sconv4) = match sconv4 {
         Some((cw, hi, res)) => (cw, hi, res, 1usize),
@@ -4242,7 +4249,7 @@ pub fn moe_down_sum_sconv4(
             &u32_bytes(has_sconv4),
         ],
         Grid::Threadgroups {
-            groups: (h.div_ceil(8), rows, 1),
+            groups: (gx, rows, 1),
             threadgroup: (tg, 1, 1),
         },
     )
@@ -4673,7 +4680,7 @@ pub fn draft_head_q4_0_argmax(
         &p1,
         &[x.binding(), w.t.binding(), part_val.binding(), part_idx.binding()],
         &[&u32_bytes(vocab), &u32_bytes(w.cols), &u32_bytes(w.row_bytes)],
-        Grid::Threadgroups { groups: (n_parts, 1, 1), threadgroup: (256, 1, 1) },
+        Grid::Threadgroups { groups: (n_parts, 1, 1), threadgroup: (128, 1, 1) },
     )?;
     pass.level_barrier(&[part_val, part_idx])?;
     let p2 = ctx.pipeline("inkling2_argmax_final", SOURCE, MslVersion::V3_1)?;
@@ -4917,6 +4924,7 @@ pub fn moe_gu_m4_ex(
     let b_beta = f32_bytes(beta);
     let b_lb = f32_bytes(linear_beta);
     let params: [&[u8]; 7] = [&b_ff, &b_cols, &b_rb, &b_k, &b_hs, &b_beta, &b_lb];
+    let tg = if w.ty == GgmlType::Nvfp4 { 64 } else { 256 };
     if let Some(off) = indirect_off {
         let (ibuf, ioff) = n_tiles.binding();
         pass.dispatch_indirect_at(
@@ -4925,14 +4933,14 @@ pub fn moe_gu_m4_ex(
             &params,
             (ibuf, ioff + off),
             (gx, max_tiles, 1),
-            (256, 1, 1),
+            (tg, 1, 1),
         )
     } else {
         pass.dispatch_at(
             &p,
             &bufs,
             &params,
-            Grid::Threadgroups { groups: (gx, max_tiles, 1), threadgroup: (256, 1, 1) },
+            Grid::Threadgroups { groups: (gx, max_tiles, 1), threadgroup: (tg, 1, 1) },
         )
     }
 }
@@ -4988,6 +4996,11 @@ pub fn moe_down_m4_ex(
     let b_cols = u32_bytes(w.cols);
     let b_rb = u32_bytes(w.row_bytes);
     let params: [&[u8]; 3] = [&b_h, &b_cols, &b_rb];
+    let tg = match w.ty {
+        GgmlType::Nvfp4 => 64,
+        GgmlType::Q8_0 => 128,
+        _ => 256,
+    };
     if let Some(off) = indirect_off {
         let (ibuf, ioff) = n_tiles.binding();
         pass.dispatch_indirect_at(
@@ -4996,14 +5009,14 @@ pub fn moe_down_m4_ex(
             &params,
             (ibuf, ioff + off),
             (gx, max_tiles, 1),
-            (256, 1, 1),
+            (tg, 1, 1),
         )
     } else {
         pass.dispatch_at(
             &p,
             &bufs,
             &params,
-            Grid::Threadgroups { groups: (gx, max_tiles, 1), threadgroup: (256, 1, 1) },
+            Grid::Threadgroups { groups: (gx, max_tiles, 1), threadgroup: (tg, 1, 1) },
         )
     }
 }
