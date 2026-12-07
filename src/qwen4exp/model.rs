@@ -4399,23 +4399,12 @@ impl Qwen4ExpModel {
         #[cfg(target_os = "linux")]
         if let Some((down, up, inject)) = hc.gguf_parts()
             && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
-            && {
-                use crate::gguf::GgmlType;
-                down.ty == GgmlType::Q8_0
-                    && matches!(up.ty, GgmlType::Q8_0 | GgmlType::Bf16)
-                    && inject.is_none_or(|i| i.ty == GgmlType::Q8_0 && i.rows <= 8)
-                    && (1..=crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE).contains(&m)
-                    && h <= 2048
-                    && h.is_multiple_of(32)
-                    && (1..=4).contains(&g)
-                    && down.rows.is_multiple_of(32)
-                    && down.rows <= 512
-                    && ctx.shader_int8()
-                    && hyper.binding().1.is_multiple_of(16)
-                    && hc.norm.binding().1.is_multiple_of(16)
-                    && out.hn.binding().1.is_multiple_of(16)
-                    && prev_branch.is_none_or(|b| b.binding().1.is_multiple_of(16))
-            }
+            && (1..=crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE).contains(&m)
+            && crate::kernels::qwen_gguf::hc_read_fast_supports(ctx, down, up, inject, h, g)
+            && hyper.binding().1.is_multiple_of(16)
+            && hc.norm.binding().1.is_multiple_of(16)
+            && out.hn.binding().1.is_multiple_of(16)
+            && prev_branch.is_none_or(|b| b.binding().1.is_multiple_of(16))
         {
             crate::kernels::qwen_gguf::hc_read_fast_q8_0(
                 ctx,
@@ -5618,9 +5607,7 @@ impl Qwen4ExpModel {
             rope,
         )?;
         pass.level_barrier(&[&ps.branch_out])?;
-        hc_inject_bf16(ctx, pass, hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
-        pass.level_barrier(&[hyper])?;
-        self.hc_read_batched(ctx, pass, &mtp.layer.mlp_hc, hyper, s, ps)?;
+        self.hc_read_batched_after(ctx, pass, &mtp.layer.mlp_hc, hyper, s, ps, true)?;
         prefill_moe(
             ctx,
             pass,
@@ -6084,17 +6071,9 @@ impl Qwen4ExpModel {
             if let Some((down, up, inject)) = hc.gguf_parts()
                 && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
             {
-                use crate::gguf::GgmlType;
-                return down.ty == GgmlType::Q8_0
-                    && matches!(up.ty, GgmlType::Q8_0 | GgmlType::Bf16)
-                    && inject.is_none_or(|i| i.ty == GgmlType::Q8_0 && i.rows <= 8)
-                    && h <= 2048
-                    && h.is_multiple_of(32)
-                    && (1..=4).contains(&g)
-                    && down.rows.is_multiple_of(32)
-                    && down.rows <= 512
-                    && ctx.shader_int8()
-                    && hyper.binding().1.is_multiple_of(16)
+                return crate::kernels::qwen_gguf::hc_read_fast_supports(
+                    ctx, down, up, inject, h, g,
+                ) && hyper.binding().1.is_multiple_of(16)
                     && hc.norm.binding().1.is_multiple_of(16)
                     && out.hn.binding().1.is_multiple_of(16)
                     && prev_branch.is_none_or(|b| b.binding().1.is_multiple_of(16));

@@ -1345,6 +1345,26 @@ impl Load<'_> {
         let c = self.cfg;
         let q_rows = 2 * c.num_attention_heads * c.head_dim;
         let kv = c.num_key_value_heads * c.head_dim;
+        let iq_name = n("indexer.q_proj");
+        let ik_name = n("indexer.k_proj");
+        let tq = self.g.require(&iq_name)?;
+        let tk = self.g.require(&ik_name)?;
+        let qk_proj = if tq.ty == tk.ty && tq.row_len() == tk.row_len() {
+            let mut raw = Vec::with_capacity(usize::try_from(tq.bytes + tk.bytes)?);
+            raw.extend_from_slice(&self.g.read_bytes(tq.offset, tq.bytes as usize)?);
+            raw.extend_from_slice(&self.g.read_bytes(tk.offset, tk.bytes as usize)?);
+            LinearWeights::Gguf(GgufLinear {
+                parts: vec![QWeight::from_bytes(
+                    self.ctx,
+                    &raw,
+                    tq.ty,
+                    tq.row_len(),
+                    tq.rows() + tk.rows(),
+                )?],
+            })
+        } else {
+            self.m.lin(&[&iq_name, &ik_name])?
+        };
         Ok(AttnWeights {
             q_proj: qkv_proj.view_rows(0, q_rows)?,
             k_proj: qkv_proj.view_rows(q_rows, kv)?,
@@ -1354,7 +1374,7 @@ impl Load<'_> {
             k_norm: norm(self.ctx, self.g, &n("attn_k_norm"))?,
             o_proj: self.m.lin(&[&n("attn_output")])?,
             indexer: IndexerWeights {
-                qk_proj: self.m.lin(&[&n("indexer.q_proj"), &n("indexer.k_proj")])?,
+                qk_proj,
                 q_norm: norm(self.ctx, self.g, &n("indexer.q_norm"))?,
                 k_norm: norm(self.ctx, self.g, &n("indexer.k_norm"))?,
             },

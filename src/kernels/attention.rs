@@ -1706,6 +1706,29 @@ pub fn sdpa_decode_split64_bf16_gated<'c>(
         let splits = len.div_ceil(SDPA_SPLIT64);
         let fits =
             partials.numel() >= nq * splits * d && stats.numel() >= nq * splits * 2;
+        if format == KvFormat::Q8 && len <= SDPA_SPLIT && d == 256 {
+            let p = ctx.pipeline("sdpa_decode_single_q8_gate", SOURCE, MslVersion::V3_1)?;
+            return pass.dispatch_at(
+                &p,
+                &[
+                    q.binding(),
+                    k_kv.values.binding(),
+                    k_kv.scales()?.binding(),
+                    v_kv.values.binding(),
+                    v_kv.scales()?.binding(),
+                    gate.binding(),
+                    gated_out.binding(),
+                ],
+                &[
+                    &u32_bytes(d),
+                    &u32_bytes(max_seq),
+                    &u32_bytes(len),
+                    &u32_bytes(nq / kvh),
+                    &scale.to_ne_bytes(),
+                ],
+                Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+            );
+        }
         if format == KvFormat::Q8
             && len > SDPA_SPLIT64
             && fits

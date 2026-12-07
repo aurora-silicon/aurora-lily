@@ -89,23 +89,11 @@ fn g16_gemv_name(
             (2, 32, tg)
         }
         GgmlType::Q8_0 if k.is_multiple_of(32) && shader_int8 => {
-            let (rows, tg) = if m == 1 {
-                (8, 128)
-            } else if (2..=4).contains(&m) {
-                (16, 128)
-            } else {
-                (16, 256)
-            };
+            let (rows, tg) = if m <= 4 { (8, 128) } else { (16, 256) };
             (6, rows, tg)
         }
         GgmlType::Q8_0 if k.is_multiple_of(32) => {
-            let (rows, tg) = if m == 1 {
-                (8, 128)
-            } else if (2..=4).contains(&m) {
-                (16, 128)
-            } else {
-                (16, 256)
-            };
+            let (rows, tg) = if m <= 4 { (8, 128) } else { (16, 256) };
             (3, rows, tg)
         }
         GgmlType::Bf16
@@ -114,13 +102,7 @@ fn g16_gemv_name(
             (5, 8, 256)
         }
         GgmlType::Bf16 if k.is_multiple_of(32) => {
-            let (rows, tg) = if m == 1 {
-                (8, 64)
-            } else if (2..=6).contains(&m) {
-                (16, 64)
-            } else {
-                (16, 128)
-            };
+            let (rows, tg) = if m <= 4 { (8, 64) } else { (16, 128) };
             (4, rows, tg)
         }
         GgmlType::F32 if k.is_multiple_of(32) => (7, 8, 256),
@@ -147,13 +129,29 @@ fn g16_gemv_mixed_q8_bf16_name(
     if !shader_int8 || !k.is_multiple_of(32) {
         return None;
     }
-    let (rows, tg) = if m == 1 {
-        (8, 128)
-    } else if (2..=4).contains(&m) {
-        (16, 128)
-    } else {
-        (16, 256)
-    };
+    let (rows, tg) = if m <= 4 { (8, 128) } else { (16, 256) };
+    NAMES.get(m.checked_sub(1)?).copied().map(|n| (n, rows, tg))
+}
+
+fn g16_gemv_mixed_q8_f32_name(
+    k: usize,
+    m: usize,
+    shader_int8: bool,
+) -> Option<(&'static str, usize, usize)> {
+    const NAMES: [&str; GEMV_MAX_ROWS_WIDE] = [
+        "qg_g16_gemv_q8_f32_i8_m1",
+        "qg_g16_gemv_q8_f32_i8_m2",
+        "qg_g16_gemv_q8_f32_i8_m3",
+        "qg_g16_gemv_q8_f32_i8_m4",
+        "qg_g16_gemv_q8_f32_i8_m5",
+        "qg_g16_gemv_q8_f32_i8_m6",
+        "qg_g16_gemv_q8_f32_i8_m7",
+        "qg_g16_gemv_q8_f32_i8_m8",
+    ];
+    if !shader_int8 || !k.is_multiple_of(32) {
+        return None;
+    }
+    let (rows, tg) = if m <= 4 { (8, 128) } else { (16, 256) };
     NAMES.get(m.checked_sub(1)?).copied().map(|n| (n, rows, tg))
 }
 
@@ -267,7 +265,15 @@ pub fn gemv_sets_groups_x(
             .iter()
             .filter(|(w, _)| w.ty == GgmlType::Bf16)
             .all(|(w, _)| w.t.binding().1.is_multiple_of(4));
-    let sel_ty = if mixed_q8_bf16 { GgmlType::Q8_0 } else { w0.ty };
+    let mixed_q8_f32 = cfg!(target_os = "linux")
+        && sets.iter().any(|(w, _)| w.ty == GgmlType::Q8_0)
+        && sets.iter().any(|(w, _)| w.ty == GgmlType::F32)
+        && sets.iter().all(|(w, _)| matches!(w.ty, GgmlType::Q8_0 | GgmlType::F32))
+        && sets
+            .iter()
+            .filter(|(w, _)| w.ty == GgmlType::F32)
+            .all(|(w, _)| w.t.binding().1.is_multiple_of(16));
+    let sel_ty = if mixed_q8_bf16 || mixed_q8_f32 { GgmlType::Q8_0 } else { w0.ty };
     let g16_sel = if g16_kernels_enabled()
         && split == 1
         && (total_rows >= 32 || m > GEMV_MAX_ROWS)
@@ -277,6 +283,8 @@ pub fn gemv_sets_groups_x(
     {
         if mixed_q8_bf16 {
             g16_gemv_mixed_q8_bf16_name(k, m, ctx.shader_int8())
+        } else if mixed_q8_f32 {
+            g16_gemv_mixed_q8_f32_name(k, m, ctx.shader_int8())
         } else {
             g16_gemv_name(sel_ty, k, m, total_rows, w_aligned4, ctx.shader_int8())
         }
@@ -293,7 +301,9 @@ pub fn gemv_sets_groups_x(
     Ok(sets
         .iter()
         .map(|(w, _)| {
-            let rpt = if mixed_q8_bf16 && w.ty == GgmlType::Bf16 {
+            let rpt = if (mixed_q8_bf16 && w.ty == GgmlType::Bf16)
+                || (mixed_q8_f32 && w.ty == GgmlType::F32)
+            {
                 bf_rows_per_tg
             } else {
                 rows_per_tg
@@ -359,7 +369,16 @@ fn gemv_sets_inner(
             .iter()
             .filter(|(w, _)| w.ty == GgmlType::Bf16)
             .all(|(w, _)| w.t.binding().1.is_multiple_of(4));
-    let sel_ty = if mixed_q8_bf16 { GgmlType::Q8_0 } else { w0.ty };
+    let mixed_q8_f32 = cfg!(target_os = "linux")
+        && sets.iter().any(|(w, _)| w.ty == GgmlType::Q8_0)
+        && sets.iter().any(|(w, _)| w.ty == GgmlType::F32)
+        && sets.iter().all(|(w, _)| matches!(w.ty, GgmlType::Q8_0 | GgmlType::F32))
+        && sets
+            .iter()
+            .filter(|(w, _)| w.ty == GgmlType::F32)
+            .all(|(w, _)| w.t.binding().1.is_multiple_of(16));
+    let mixed_q8 = mixed_q8_bf16 || mixed_q8_f32;
+    let sel_ty = if mixed_q8 { GgmlType::Q8_0 } else { w0.ty };
     let g16_sel = if g16_kernels_enabled()
         && split == 1
         && (total_rows >= 32 || m > GEMV_MAX_ROWS)
@@ -369,6 +388,8 @@ fn gemv_sets_inner(
     {
         if mixed_q8_bf16 {
             g16_gemv_mixed_q8_bf16_name(k, m, ctx.shader_int8())
+        } else if mixed_q8_f32 {
+            g16_gemv_mixed_q8_f32_name(k, m, ctx.shader_int8())
         } else {
             g16_gemv_name(sel_ty, k, m, total_rows, w_aligned4, ctx.shader_int8())
         }
@@ -380,15 +401,15 @@ fn gemv_sets_inner(
         None => (None, if split > 1 { 32 / width } else { 8 * (32 / width) }, 256),
     };
     ensure!(
-        !mixed_q8_bf16 || g16_name.is_some(),
-        "mixed Q8_0/BF16 GEMV sets require the G16 Q8_0 kernel"
+        !mixed_q8 || g16_name.is_some(),
+        "mixed Q8_0/BF16/F32 GEMV sets require the G16 Q8_0 kernel"
     );
     let bf_rows_per_tg = tg_threads / 32;
     let mut groups = 0;
     let mut bf_mask = 0usize;
     for (s, &(w, y)) in sets.iter().enumerate() {
         ensure!(
-            w.cols == k && (w.ty == w0.ty || mixed_q8_bf16),
+            w.cols == k && (w.ty == w0.ty || mixed_q8),
             "GEMV sets of different types or widths"
         );
         let stride = y_row_stride.unwrap_or(w.rows);
@@ -398,7 +419,7 @@ fn gemv_sets_inner(
             DType::F32 => {}
             other => anyhow::bail!("GEMV output of {other:?}"),
         }
-        if mixed_q8_bf16 && w.ty == GgmlType::Bf16 {
+        if (mixed_q8_bf16 && w.ty == GgmlType::Bf16) || (mixed_q8_f32 && w.ty == GgmlType::F32) {
             bf_mask |= 1 << (8 + s);
             groups += w.rows.div_ceil(bf_rows_per_tg);
         } else {
@@ -727,6 +748,26 @@ pub fn embed_draws_bf16(
 /// product too) for the `used` experts `sel[i]` of each of the `m` rows;
 /// the stacks hold `ff` rows per expert.
 #[allow(clippy::too_many_arguments)]
+/// Whether both [`moe_gate_up_slotted`] and [`moe_down_slotted`] run the
+/// compile-time slotted `qg_g16_moe_*2_q8_0*_slotted` kernels that look up
+/// `slot_of` inline, eliminating the separate `moe_remap_slots` dispatch +
+/// barrier without adding any branch to the resident path.
+pub fn moe_supports_inline_slot_of(
+    gate: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    m: usize,
+) -> bool {
+    g16_kernels_enabled()
+        && !old_moe()
+        && gate.cols.is_multiple_of(512)
+        && ff == 512
+        && (1..=GEMV_MAX_ROWS_WIDE).contains(&m)
+        && gate.ty == GgmlType::Q8_0
+        && down.ty == GgmlType::Q8_0
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn moe_gate_up(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -735,6 +776,25 @@ pub fn moe_gate_up(
     ff: usize,
     x: &Tensor,
     sel: &Tensor,
+    act: &Tensor,
+    m: usize,
+    used: usize,
+) -> Result<()> {
+    moe_gate_up_slotted(ctx, pass, gate, up, ff, x, sel, None, act, m, used)
+}
+
+/// Like [`moe_gate_up`], with an optional expert-cache `slot_of` table looked
+/// up inline inside the `qg_g16_moe_gate_up2_*` shaders.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gate_up_slotted(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &QWeight,
+    up: &QWeight,
+    ff: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    slot_of: Option<&Tensor>,
     act: &Tensor,
     m: usize,
     used: usize,
@@ -764,24 +824,31 @@ pub fn moe_gate_up(
     } else {
         None
     };
-    let (name, rows_per_group, tg_threads) = if let Some(n) = g16_iq {
-        (n, 64, 256)
+    let (name, rows_per_group, tg_threads, inline_slot) = if let Some(n) = g16_iq {
+        (n, 64, 256, false)
     } else if g16_kernels_enabled()
         && gate.cols.is_multiple_of(512)
         && !old_moe()
         && matches!(
             gate.ty,
-            GgmlType::Q8_0 | GgmlType::Iq4Xs | GgmlType::Q4K | GgmlType::Q5K
+            GgmlType::Q8_0 | GgmlType::Iq4Xs | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Bf16
         )
     {
-        match gate.ty {
-            GgmlType::Q8_0 if ctx.shader_int8() => ("qg_g16_moe_gate_up2_q8_0_i8", 16, 256),
-            GgmlType::Q8_0 => ("qg_g16_moe_gate_up2_q8_0", 16, 256),
-            GgmlType::Iq4Xs => ("qg_g16_moe_gate_up2_iq4_xs", 16, 256),
-            GgmlType::Q4K => ("qg_g16_moe_gate_up2_q4_k", 16, 256),
-            GgmlType::Q5K => ("qg_g16_moe_gate_up2_q5_k", 16, 256),
+        let slotted = slot_of.is_some() && gate.ty == GgmlType::Q8_0;
+        let n = match gate.ty {
+            GgmlType::Q8_0 if slotted && ctx.shader_int8() => {
+                "qg_g16_moe_gate_up2_q8_0_i8_slotted"
+            }
+            GgmlType::Q8_0 if slotted => "qg_g16_moe_gate_up2_q8_0_slotted",
+            GgmlType::Q8_0 if ctx.shader_int8() => "qg_g16_moe_gate_up2_q8_0_i8",
+            GgmlType::Q8_0 => "qg_g16_moe_gate_up2_q8_0",
+            GgmlType::Iq4Xs => "qg_g16_moe_gate_up2_iq4_xs",
+            GgmlType::Q4K => "qg_g16_moe_gate_up2_q4_k",
+            GgmlType::Q5K => "qg_g16_moe_gate_up2_q5_k",
+            GgmlType::Bf16 => "qg_g16_moe_gate_up2_bf16",
             _ => unreachable!(),
-        }
+        };
+        (n, 16, 256, slotted)
     } else {
         // Rows of 16 x 32 x n values take the two-rows-a-subgroup kernels.
         let pair = gate.cols.is_multiple_of(512) && !old_moe();
@@ -814,24 +881,50 @@ pub fn moe_gate_up(
             (GgmlType::Bf16, true) => "qg_moe_gate_up2_bf16",
             (other, _) => anyhow::bail!("no Qwen expert gate/up over {other:?}"),
         };
-        (n, if pair { 16 } else { 8 }, 256)
+        (n, if pair { 16 } else { 8 }, 256, false)
     };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &pipeline,
-        &[gate.t.binding(), up.t.binding(), x.binding(), sel.binding(), act.binding()],
-        &[
-            &u32_bytes(gate.cols),
-            &u32_bytes(ff),
-            &u32_bytes(gate.row_bytes),
-            &u32_bytes(used),
-            &u32_bytes(gate.rows / ff),
-        ],
-        Grid::Threadgroups {
-            groups: (ff.div_ceil(rows_per_group), m * used, 1),
-            threadgroup: (tg_threads, 1, 1),
-        },
-    )
+    let grid = Grid::Threadgroups {
+        groups: (ff.div_ceil(rows_per_group), m * used, 1),
+        threadgroup: (tg_threads, 1, 1),
+    };
+    if inline_slot {
+        let slot_buf = slot_of.expect("slotted requires slot_of");
+        ensure!(slot_buf.dtype() == DType::U32, "slot_of must be U32");
+        pass.dispatch_at(
+            &pipeline,
+            &[
+                gate.t.binding(),
+                up.t.binding(),
+                x.binding(),
+                sel.binding(),
+                act.binding(),
+                slot_buf.binding(),
+            ],
+            &[
+                &u32_bytes(gate.cols),
+                &u32_bytes(ff),
+                &u32_bytes(gate.row_bytes),
+                &u32_bytes(used),
+                &u32_bytes(gate.rows / ff),
+            ],
+            grid,
+        )
+    } else {
+        ensure!(slot_of.is_none(), "inline slot_of unsupported for {name}");
+        pass.dispatch_at(
+            &pipeline,
+            &[gate.t.binding(), up.t.binding(), x.binding(), sel.binding(), act.binding()],
+            &[
+                &u32_bytes(gate.cols),
+                &u32_bytes(ff),
+                &u32_bytes(gate.row_bytes),
+                &u32_bytes(used),
+                &u32_bytes(gate.rows / ff),
+            ],
+            grid,
+        )
+    }
 }
 
 /// `LILY_QG_MOE=old`: the one-row-a-subgroup expert kernels (A/B).
@@ -867,6 +960,27 @@ pub fn moe_down(
     m: usize,
     used: usize,
 ) -> Result<()> {
+    moe_down_slotted(ctx, pass, down, ff, hidden, act, sel, None, scores, shared, out, m, used)
+}
+
+/// Like [`moe_down`], with an optional expert-cache `slot_of` table looked up
+/// inline inside the `qg_g16_moe_down2_*` shaders.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_slotted(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    act: &Tensor,
+    sel: &Tensor,
+    slot_of: Option<&Tensor>,
+    scores: &Tensor,
+    shared: Option<SharedAdd<'_>>,
+    out: &Tensor,
+    m: usize,
+    used: usize,
+) -> Result<()> {
     ensure!(down.rows.is_multiple_of(hidden), "down rows {} of {hidden}", down.rows);
     ensure!(
         ff.is_multiple_of(32) && ff <= down.cols,
@@ -882,7 +996,7 @@ pub fn moe_down(
     // zero idle lanes) for every down type.
     // Non-matrix-unit IQ down/combine: shared-memory LUTs, 2 output rows/subgroup
     // (16 rows/WG), and 4 slots/round (8 lanes/slot) for F a multiple of 256.
-    let (name, packed, rows_per_group) = if use_g16_moe(ctx)
+    let (name, packed, rows_per_group, tg_threads, inline_slot) = if use_g16_moe(ctx)
         && ff.is_multiple_of(256)
         && m <= 4
         && matches!(down.ty, GgmlType::Iq2Xxs | GgmlType::Iq2Xs | GgmlType::Iq2S)
@@ -893,7 +1007,7 @@ pub fn moe_down(
             GgmlType::Iq2S => "qg_g16_moe_down_iq2_s",
             _ => unreachable!(),
         };
-        (n, true, 16)
+        (n, true, 16, 256, false)
     } else if ff == 640
         && m <= 4
         && !old_moe()
@@ -905,25 +1019,31 @@ pub fn moe_down(
             GgmlType::Q8_0 => "qg_moe_down3_q8_0",
             _ => unreachable!(),
         };
-        (n, true, 8)
+        (n, true, 8, 256, false)
     } else if g16_kernels_enabled()
         && ff == 512
         && m <= GEMV_MAX_ROWS_WIDE
         && !old_moe()
         && matches!(
             down.ty,
-            GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Iq4Xs
+            GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Iq4Xs | GgmlType::Bf16
         )
     {
+        let slotted = slot_of.is_some() && down.ty == GgmlType::Q8_0;
         let n = match down.ty {
+            GgmlType::Q8_0 if slotted && ctx.shader_int8() => {
+                "qg_g16_moe_down2_q8_0_i8_slotted"
+            }
+            GgmlType::Q8_0 if slotted => "qg_g16_moe_down2_q8_0_slotted",
             GgmlType::Q8_0 if ctx.shader_int8() => "qg_g16_moe_down2_q8_0_i8",
             GgmlType::Q8_0 => "qg_g16_moe_down2_q8_0",
             GgmlType::Q4K => "qg_g16_moe_down2_q4_k",
             GgmlType::Q5K => "qg_g16_moe_down2_q5_k",
             GgmlType::Iq4Xs => "qg_g16_moe_down2_iq4_xs",
+            GgmlType::Bf16 => "qg_g16_moe_down2_bf16",
             _ => unreachable!(),
         };
-        (n, false, 8)
+        (n, false, 16, 256, slotted)
     } else if ff == 512 && m <= 4 && !old_moe() {
         let n = match down.ty {
             GgmlType::Q2K => "qg_moe_down2_q2_k",
@@ -941,7 +1061,7 @@ pub fn moe_down(
             GgmlType::Bf16 => "qg_moe_down2_bf16",
             other => anyhow::bail!("no Qwen expert down over {other:?}"),
         };
-        (n, true, 8)
+        (n, true, 8, 256, false)
     } else {
         let n = match down.ty {
             GgmlType::Q2K => "qg_moe_down_q2_k",
@@ -959,7 +1079,7 @@ pub fn moe_down(
             GgmlType::Bf16 => "qg_moe_down_bf16",
             other => anyhow::bail!("no Qwen expert down over {other:?}"),
         };
-        (n, false, 8)
+        (n, false, 8, 256, false)
     };
     let mut flags = 0usize;
     let (sh_out, sh_gate) = match &shared {
@@ -980,32 +1100,61 @@ pub fn moe_down(
         None => (out, scores),
     };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
-    let tg_threads = 256;
-    pass.dispatch_at(
-        &pipeline,
-        &[
-            down.t.binding(),
-            act.binding(),
-            sel.binding(),
-            scores.binding(),
-            sh_out.binding(),
-            sh_gate.binding(),
-            out.binding(),
-        ],
-        &[
-            &u32_bytes(ff),
-            &u32_bytes(hidden),
-            &u32_bytes(down.row_bytes),
-            &u32_bytes(used),
-            &u32_bytes(flags),
-            &u32_bytes(down.rows / hidden),
-            &u32_bytes(m),
-        ],
-        Grid::Threadgroups {
-            groups: (hidden.div_ceil(rows_per_group), if packed { 1 } else { m }, 1),
-            threadgroup: (tg_threads, 1, 1),
-        },
-    )
+    let grid = Grid::Threadgroups {
+        groups: (hidden.div_ceil(rows_per_group), if packed { 1 } else { m }, 1),
+        threadgroup: (tg_threads, 1, 1),
+    };
+    if inline_slot {
+        let slot_buf = slot_of.expect("slotted requires slot_of");
+        ensure!(slot_buf.dtype() == DType::U32, "slot_of must be U32");
+        pass.dispatch_at(
+            &pipeline,
+            &[
+                down.t.binding(),
+                act.binding(),
+                sel.binding(),
+                scores.binding(),
+                sh_out.binding(),
+                sh_gate.binding(),
+                out.binding(),
+                slot_buf.binding(),
+            ],
+            &[
+                &u32_bytes(ff),
+                &u32_bytes(hidden),
+                &u32_bytes(down.row_bytes),
+                &u32_bytes(used),
+                &u32_bytes(flags),
+                &u32_bytes(down.rows / hidden),
+                &u32_bytes(m),
+            ],
+            grid,
+        )
+    } else {
+        ensure!(slot_of.is_none(), "inline slot_of unsupported for {name}");
+        pass.dispatch_at(
+            &pipeline,
+            &[
+                down.t.binding(),
+                act.binding(),
+                sel.binding(),
+                scores.binding(),
+                sh_out.binding(),
+                sh_gate.binding(),
+                out.binding(),
+            ],
+            &[
+                &u32_bytes(ff),
+                &u32_bytes(hidden),
+                &u32_bytes(down.row_bytes),
+                &u32_bytes(used),
+                &u32_bytes(flags),
+                &u32_bytes(down.rows / hidden),
+                &u32_bytes(m),
+            ],
+            grid,
+        )
+    }
 }
 
 /// Scratch of [`moe_grouped`] for runs of up to `pairs` (row, slot) pairs.
@@ -3071,6 +3220,41 @@ pub fn quantize_affine_q4_g64(
 /// Avoids recomputing `RMSNorm` 260× per HC and eliminates separate `hc_inject`
 /// and `silu_scaled` dispatches.
 #[cfg(target_os = "linux")]
+pub fn hc_read_fast_supports(
+    ctx: &MetalContext,
+    down: &QWeight,
+    up: &QWeight,
+    inject: Option<&QWeight>,
+    h: usize,
+    g: usize,
+) -> bool {
+    let wide = g * h;
+    let r = down.rows;
+    if h == 0 || h > 2048 || !h.is_multiple_of(32) || !(1..=4).contains(&g) || r == 0 || r > 512 {
+        return false;
+    }
+    if down.cols != wide || up.rows != wide || up.cols != r {
+        return false;
+    }
+    if inject.is_some_and(|i| i.ty != down.ty || i.cols != wide || i.rows > 8) {
+        return false;
+    }
+    let down_ok = match down.ty {
+        GgmlType::Q8_0 => ctx.shader_int8() && r.is_multiple_of(32),
+        GgmlType::Bf16 => r.is_multiple_of(32),
+        GgmlType::Q5K => wide.is_multiple_of(256) && r.is_multiple_of(32),
+        _ => false,
+    };
+    let up_ok = match up.ty {
+        GgmlType::Q8_0 => ctx.shader_int8() && r.is_multiple_of(32),
+        GgmlType::Bf16 => r.is_multiple_of(32),
+        GgmlType::Q5K => r.is_multiple_of(256),
+        _ => false,
+    };
+    down_ok && up_ok
+}
+
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn hc_read_fast_q8_0(
     ctx: &MetalContext,
@@ -3097,21 +3281,10 @@ pub fn hc_read_fast_q8_0(
     let inv_g = 1.0f32 / g as f32;
     ensure!(
         (1..=GEMV_MAX_ROWS_WIDE).contains(&m)
-            && h > 0
-            && h <= 2048
-            && h.is_multiple_of(32)
-            && (1..=4).contains(&g)
-            && r > 0
-            && r <= 512
-            && r.is_multiple_of(32)
-            && ctx.shader_int8()
-            && down.ty == GgmlType::Q8_0
-            && matches!(up.ty, GgmlType::Q8_0 | GgmlType::Bf16)
-            && down.cols == wide
-            && up.rows == wide
-            && up.cols == r
-            && inject.is_none_or(|w| w.ty == GgmlType::Q8_0 && w.cols == wide && w.rows <= 8),
-        "hc_read_fast_q8_0 invalid shape m={m} h={h} g={g} r={r} ni={ni}"
+            && hc_read_fast_supports(ctx, down, up, inject, h, g),
+        "hc_read_fast_q8_0 invalid shape m={m} h={h} g={g} r={r} ni={ni} down={:?} up={:?}",
+        down.ty,
+        up.ty
     );
 
     // Step 1: optional hc_inject + grouped RMSNorm -> out_hn
@@ -3152,8 +3325,8 @@ pub fn hc_read_fast_q8_0(
         pass.level_barrier(&[out_hn])?;
     }
 
-    // Step 2: fused Q8_0 down (+ silu_scaled) + optional inject over out_hn
-    const DOWN_NAMES: [&str; 8] = [
+    // Step 2: fused Q8_0/BF16/Q5_K down (+ silu_scaled) + optional inject over out_hn
+    const DOWN_Q8_NAMES: [&str; 8] = [
         "qg_hc_down_silu_q8_0_i8_m1",
         "qg_hc_down_silu_q8_0_i8_m2",
         "qg_hc_down_silu_q8_0_i8_m3",
@@ -3163,8 +3336,34 @@ pub fn hc_read_fast_q8_0(
         "qg_hc_down_silu_q8_0_i8_m7",
         "qg_hc_down_silu_q8_0_i8_m8",
     ];
+    const DOWN_BF16_NAMES: [&str; 8] = [
+        "qg_hc_down_silu_bf16_m1",
+        "qg_hc_down_silu_bf16_m2",
+        "qg_hc_down_silu_bf16_m3",
+        "qg_hc_down_silu_bf16_m4",
+        "qg_hc_down_silu_bf16_m5",
+        "qg_hc_down_silu_bf16_m6",
+        "qg_hc_down_silu_bf16_m7",
+        "qg_hc_down_silu_bf16_m8",
+    ];
+    const DOWN_Q5K_NAMES: [&str; 8] = [
+        "qg_hc_down_silu_q5_k_m1",
+        "qg_hc_down_silu_q5_k_m2",
+        "qg_hc_down_silu_q5_k_m3",
+        "qg_hc_down_silu_q5_k_m4",
+        "qg_hc_down_silu_q5_k_m5",
+        "qg_hc_down_silu_q5_k_m6",
+        "qg_hc_down_silu_q5_k_m7",
+        "qg_hc_down_silu_q5_k_m8",
+    ];
+    let down_name = match down.ty {
+        GgmlType::Q8_0 => DOWN_Q8_NAMES[m - 1],
+        GgmlType::Bf16 => DOWN_BF16_NAMES[m - 1],
+        GgmlType::Q5K => DOWN_Q5K_NAMES[m - 1],
+        _ => unreachable!(),
+    };
     let inj_w = inject.unwrap_or(down);
-    let p2 = ctx.pipeline(DOWN_NAMES[m - 1], SOURCE, MslVersion::V3_1)?;
+    let p2 = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p2,
         &[
@@ -3184,12 +3383,12 @@ pub fn hc_read_fast_q8_0(
         ],
         Grid::Threadgroups {
             groups: (r + ni, 1, 1),
-            threadgroup: (128, 1, 1),
+            threadgroup: (256, 1, 1),
         },
     )?;
     pass.level_barrier(&[out_act, out_inj])?;
 
-    // Step 3: fused Q8_0/BF16 up + sigmoid stream mix over out_act and out_hn
+    // Step 3: fused Q8_0/BF16/Q5_K up + sigmoid stream mix over out_act and out_hn
     const UP_Q8_NAMES: [&str; 8] = [
         "qg_hc_up_mix_hn_q8_0_i8_m1",
         "qg_hc_up_mix_hn_q8_0_i8_m2",
@@ -3210,10 +3409,21 @@ pub fn hc_read_fast_q8_0(
         "qg_hc_up_mix_hn_bf16_m7",
         "qg_hc_up_mix_hn_bf16_m8",
     ];
-    let up_name = if up.ty == GgmlType::Bf16 {
-        UP_BF16_NAMES[m - 1]
-    } else {
-        UP_Q8_NAMES[m - 1]
+    const UP_Q5K_NAMES: [&str; 8] = [
+        "qg_hc_up_mix_hn_q5_k_m1",
+        "qg_hc_up_mix_hn_q5_k_m2",
+        "qg_hc_up_mix_hn_q5_k_m3",
+        "qg_hc_up_mix_hn_q5_k_m4",
+        "qg_hc_up_mix_hn_q5_k_m5",
+        "qg_hc_up_mix_hn_q5_k_m6",
+        "qg_hc_up_mix_hn_q5_k_m7",
+        "qg_hc_up_mix_hn_q5_k_m8",
+    ];
+    let up_name = match up.ty {
+        GgmlType::Bf16 => UP_BF16_NAMES[m - 1],
+        GgmlType::Q5K => UP_Q5K_NAMES[m - 1],
+        GgmlType::Q8_0 => UP_Q8_NAMES[m - 1],
+        _ => unreachable!(),
     };
     let p3 = ctx.pipeline(up_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(

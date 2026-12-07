@@ -54,6 +54,8 @@ pub(crate) fn gguf_gemv_sets(
     while !items.is_empty() {
         let (ty, cols, stride) = (items[0].0.ty, items[0].0.cols, stride_of(&items[0]));
         let can_mix_q8_bf16 = cfg!(target_os = "linux")
+            && qwen_gguf::use_g16_kernels(ctx)
+            && ctx.shader_int8()
             && cols.is_multiple_of(32)
             && cols > 0
             && ctx.max_workgroup_invocations() >= 256
@@ -93,6 +95,49 @@ pub(crate) fn gguf_gemv_sets(
                 let split = if mix_rows < 1024 * width / 32 && tasks >= 128 { 8 } else { 1 };
                 split == 1 && (mix_rows >= 32 || m > qwen_gguf::GEMV_MAX_ROWS)
             };
+        let can_mix_q8_f32 = cfg!(target_os = "linux")
+            && !can_mix_q8_bf16
+            && qwen_gguf::use_g16_kernels(ctx)
+            && ctx.shader_int8()
+            && cols.is_multiple_of(32)
+            && cols > 0
+            && ctx.max_workgroup_invocations() >= 256
+            && x.binding().1.is_multiple_of(4)
+            && matches!(ty, crate::gguf::GgmlType::Q8_0 | crate::gguf::GgmlType::F32)
+            && items.iter().any(|it| {
+                it.0.ty == crate::gguf::GgmlType::Q8_0
+                    && it.0.cols == cols
+                    && (m == 1 || stride_of(it) == stride)
+            })
+            && items.iter().any(|it| {
+                it.0.ty == crate::gguf::GgmlType::F32
+                    && it.0.cols == cols
+                    && it.0.rows <= 512
+                    && it.0.t.binding().1.is_multiple_of(16)
+                    && (m == 1 || stride_of(it) == stride)
+            })
+            && {
+                let tasks = cols / 32;
+                let mut width = 32;
+                while width > tasks {
+                    width /= 2;
+                }
+                let mix_rows: usize = items
+                    .iter()
+                    .filter(|it| {
+                        it.0.cols == cols
+                            && (m == 1 || stride_of(it) == stride)
+                            && (it.0.ty == crate::gguf::GgmlType::Q8_0
+                                || (it.0.ty == crate::gguf::GgmlType::F32
+                                    && it.0.rows <= 512
+                                    && it.0.t.binding().1.is_multiple_of(16)))
+                    })
+                    .take(4)
+                    .map(|it| it.0.rows)
+                    .sum();
+                let split = if mix_rows < 1024 * width / 32 && tasks >= 128 { 8 } else { 1 };
+                split == 1 && (mix_rows >= 32 || m > qwen_gguf::GEMV_MAX_ROWS)
+            };
         let mut group = Vec::new();
         let mut rest = Vec::new();
         for it in items {
@@ -101,6 +146,11 @@ pub(crate) fn gguf_gemv_sets(
                     || (it.0.ty == crate::gguf::GgmlType::Bf16
                         && it.0.rows <= 640
                         && it.0.t.binding().1.is_multiple_of(4))
+            } else if can_mix_q8_f32 {
+                it.0.ty == crate::gguf::GgmlType::Q8_0
+                    || (it.0.ty == crate::gguf::GgmlType::F32
+                        && it.0.rows <= 512
+                        && it.0.t.binding().1.is_multiple_of(16))
             } else {
                 it.0.ty == ty
             };
@@ -1250,7 +1300,14 @@ fn gguf_decode_moe(
         silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
     }
     pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
-    let slots = match &moe_w.slot_of {
+    let (gate_w, up_w, down_w) = (
+        expert_part(&moe_w.expert_gate)?,
+        expert_part(&moe_w.expert_up)?,
+        expert_part(&moe_w.expert_down)?,
+    );
+    let inline_slot = moe_w.slot_of.is_some()
+        && qwen_gguf::moe_supports_inline_slot_of(gate_w, down_w, inter, 1);
+    let (slots, inline_table) = match &moe_w.slot_of {
         Some(table) => {
             // Signal the expert cache immediately, then run the shared expert's
             // down projection on the GPU while the cache thread resolves hits
@@ -1258,20 +1315,25 @@ fn gguf_decode_moe(
             let pending = resolve_experts_begin(pass, moe_w, &ms.indices, k)?;
             linear_gemv(ctx, pass, &shared.down_proj, io.mlp_act, &ms.shared_out)?;
             resolve_experts_wait(pass, pending)?;
-            moe::moe_remap_slots(ctx, pass, &ms.indices, table, &ms.slots, k)?;
-            pass.level_barrier(&[&ms.slots])?;
-            &ms.slots
+            if inline_slot {
+                (&ms.indices, Some(table))
+            } else {
+                moe::moe_remap_slots(ctx, pass, &ms.indices, table, &ms.slots, k)?;
+                pass.level_barrier(&[&ms.slots])?;
+                (&ms.slots, None)
+            }
         }
-        None => &ms.indices,
+        None => (&ms.indices, None),
     };
-    qwen_gguf::moe_gate_up(
+    qwen_gguf::moe_gate_up_slotted(
         ctx,
         pass,
-        expert_part(&moe_w.expert_gate)?,
-        expert_part(&moe_w.expert_up)?,
+        gate_w,
+        up_w,
         inter,
         io.x,
         slots,
+        inline_table,
         &ms.act,
         1,
         k,
@@ -1280,14 +1342,15 @@ fn gguf_decode_moe(
         linear_gemv(ctx, pass, &shared.down_proj, io.mlp_act, &ms.shared_out)?;
     }
     pass.level_barrier(&[&ms.act, &ms.shared_out])?;
-    qwen_gguf::moe_down(
+    qwen_gguf::moe_down_slotted(
         ctx,
         pass,
-        expert_part(&moe_w.expert_down)?,
+        down_w,
         inter,
         dims.hidden,
         &ms.act,
         slots,
+        inline_table,
         &ms.scores,
         Some(qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate }),
         io.out,
@@ -1459,35 +1522,40 @@ fn gguf_prefill_moe(
             dims.num_experts,
         );
     }
-    let slots = match &moe_w.slot_of {
+    let inline_slot = moe_w.slot_of.is_some()
+        && qwen_gguf::moe_supports_inline_slot_of(gate, down, inter, m);
+    let (slots, inline_table) = match &moe_w.slot_of {
+        Some(table) if inline_slot => (&ms.indices, Some(table)),
         Some(table) => {
             moe::moe_remap_slots(ctx, pass, &ms.indices, table, &ms.slots, m * k)?;
             pass.level_barrier(&[&ms.slots])?;
-            &ms.slots
+            (&ms.slots, None)
         }
-        None => &ms.indices,
+        None => (&ms.indices, None),
     };
-    qwen_gguf::moe_gate_up(
+    qwen_gguf::moe_gate_up_slotted(
         ctx,
         pass,
-        expert_part(&moe_w.expert_gate)?,
-        expert_part(&moe_w.expert_up)?,
+        gate,
+        up,
         inter,
         io.x,
         slots,
+        inline_table,
         &ms.ea,
         m,
         k,
     )?;
     pass.level_barrier(&[&ms.ea, &ms.shared_out])?;
-    qwen_gguf::moe_down(
+    qwen_gguf::moe_down_slotted(
         ctx,
         pass,
-        expert_part(&moe_w.expert_down)?,
+        down,
         inter,
         dims.hidden,
         &ms.ea,
         slots,
+        inline_table,
         &ms.scores,
         Some(qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate }),
         io.out,

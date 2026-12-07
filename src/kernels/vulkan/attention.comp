@@ -901,6 +901,9 @@ void main() {
 #elif defined(KERNEL_sdpa_decode_split64_q8)
 #define SDPA_SPLIT 64
 #define KERNEL_sdpa_decode_split_q8
+#elif defined(KERNEL_sdpa_decode_single_q8_gate)
+#define SDPA_SPLIT 256
+#define KERNEL_sdpa_decode_split_q8
 #else
 #define SDPA_SPLIT 256
 #endif
@@ -1048,23 +1051,28 @@ void main() {
 #endif
 
 // sdpa_decode_split_bf16 over a q8 cache (D = 256: lane l holds dims
-// 8l..8l+7, inside group l / 4).
+// 8l..8l+7, inside group l / 4). When compiled as
+// `sdpa_decode_single_q8_gate` (`len <= 256`), normalizes and applies the
+// BF16 output gate directly in one pass without partials/stats traffic.
 #ifdef KERNEL_sdpa_decode_split_q8
 shared float scores[SDPA_SPLIT];
-shared float q_s[TG];
 shared float part[TG / 32];
-shared float red;
+shared float part_sum[TG / 32];
 shared float v_stage[(TG / 32) * 256];
 void main() {
+#ifdef KERNEL_sdpa_decode_single_q8_gate
+    uint D = arg_u32(7), max_seq = arg_u32(8), len = arg_u32(9), group = arg_u32(10);
+    float scale = arg_f32(11);
+#else
     uint D = arg_u32(7), max_seq = arg_u32(8), len = arg_u32(9), splits = arg_u32(10), group = arg_u32(11);
     float scale = arg_f32(12);
+    F32 stats = F32(arg(6));
+#endif
     uvec2 tg = threadgroup_position_in_grid.xy;
     uint tid = thread_index_in_threadgroup;
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    F32 stats = F32(arg(6));
 
     uint hq = tg.x;
-    uint split = tg.y;
     uint groups = D / KV_Q8_GROUP;
     uint64_t head_row = uint64_t(hq / group) * max_seq;
     // This lane's eight bytes of a head's row t: k_head.v[t * D / 8].
@@ -1072,6 +1080,11 @@ void main() {
     U32x2 v_head = U32x2(arg(3) + head_row * D + lane * 8);
     F16 ks_head = F16(arg(2) + 2 * (head_row * groups));
     F16 vs_head = F16(arg(4) + 2 * (head_row * groups));
+#ifdef KERNEL_sdpa_decode_single_q8_gate
+    uint base = 0u;
+    uint count = len;
+#else
+    uint split = tg.y;
     uint base = split * SDPA_SPLIT;
     uint count = base < len ? min(uint(SDPA_SPLIT), len - base) : 0;
 
@@ -1082,13 +1095,12 @@ void main() {
         }
         return;
     }
+#endif
 
-    if (tid < D) q_s[tid] = bf16_value(U16(arg(0)).v[hq * D + tid]);
-    barrier();
-
+    const uvec4 qv = U32x4(arg(0) + 2u * (uint64_t(hq) * D + uint64_t(lane) * 8u)).v[0];
+    vec4 qa = bf4(qv.xy);
+    vec4 qb = bf4(qv.zw);
     float local_max = NEG_INFINITY;
-    vec4 qa = vec4(q_s[lane * 8], q_s[lane * 8 + 1], q_s[lane * 8 + 2], q_s[lane * 8 + 3]);
-    vec4 qb = vec4(q_s[lane * 8 + 4], q_s[lane * 8 + 5], q_s[lane * 8 + 6], q_s[lane * 8 + 7]);
     for (uint p = sg; p < count; p += TG / 32) {
         uint t = base + p;
         uvec2 kq = k_head.v[t * (D / 8)];
@@ -1102,13 +1114,8 @@ void main() {
     local_max = subgroupMax(local_max);
     if (lane == 0) part[sg] = local_max;
     barrier();
-    if (tid == 0) {
-        float m = NEG_INFINITY;
-        for (uint i = 0; i < TG / 32; ++i) m = max(m, part[i]);
-        red = m;
-    }
-    barrier();
-    float chunk_max = red;
+    float chunk_max = NEG_INFINITY;
+    for (uint i = 0; i < TG / 32; ++i) chunk_max = max(chunk_max, part[i]);
 
     float e = 0.0;
     if (tid < count) {
@@ -1116,16 +1123,16 @@ void main() {
         scores[tid] = e;
     }
     float local_sum = subgroupAdd(e);
+    if (lane == 0) part_sum[sg] = local_sum;
     barrier();
-    if (lane == 0) part[sg] = local_sum;
-    barrier();
+#ifndef KERNEL_sdpa_decode_single_q8_gate
     if (tid == 0) {
         float s = 0.0;
-        for (uint i = 0; i < TG / 32; ++i) s += part[i];
+        for (uint i = 0; i < TG / 32; ++i) s += part_sum[i];
         stats.v[(hq * splits + split) * 2] = chunk_max;
         stats.v[(hq * splits + split) * 2 + 1] = s;
     }
-    barrier();
+#endif
 
     vec4 acc0 = vec4(0.0);
     vec4 acc1 = vec4(0.0);
@@ -1141,12 +1148,27 @@ void main() {
         v_stage[sg * D + lane * 8 + 4 + j] = acc1[j];
     }
     barrier();
+#ifdef KERNEL_sdpa_decode_single_q8_gate
+    float sum_l = 0.0;
+    for (uint i = 0; i < TG / 32; ++i) sum_l += part_sum[i];
+    float inv_l = 1.0 / sum_l;
+    U16 gate_row = U16(arg(5) + 2u * (uint64_t(hq) * D));
+    U16 out_row = U16(arg(6) + 2u * (uint64_t(hq) * D));
+    for (uint d = tid; d < D; d += TG) {
+        float acc = 0.0;
+        for (uint s = 0; s < TG / 32; ++s) acc += v_stage[s * D + d];
+        float val = bf16_value(bf16_bits(acc * inv_l));
+        float g = bf16_value(gate_row.v[d]);
+        out_row.v[d] = bf16_bits(val / (1.0 + exp(-g)));
+    }
+#else
     F32 partials = F32(arg(5) + 4 * ((uint64_t(hq) * splits + split) * D));
     for (uint d = tid; d < D; d += TG) {
         float acc = 0.0;
         for (uint s = 0; s < TG / 32; ++s) acc += v_stage[s * D + d];
         partials.v[d] = acc;
     }
+#endif
 }
 #endif
 

@@ -281,7 +281,7 @@ pub fn gdn_verify_conv_gated_fused(
         return Ok(false);
     }
     let m = a.numel() / num_heads;
-    if m == 0 || m > 8 {
+    if m == 0 || m > 16 {
         return Ok(false);
     }
     let c = (2 * num_k_heads + num_heads) * dim;

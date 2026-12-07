@@ -219,44 +219,28 @@ void main() {
 
     if (tid < DIM) {
         const float qv = gdn_conv4_step_inplace(win, qkv_in, cw, hk * DIM + tid, C);
-        const float kv_in = gdn_conv4_step_inplace(win, qkv_in, cw, (HK + hk) * DIM + tid, C);
         const float sq = subgroupAdd(qv * qv);
-        const float sk = subgroupAdd(kv_in * kv_in);
-        if (lane == 0u) {
-            part_q_sc[sg] = sq;
-            part_k_sc[sg] = sk;
-        }
+        if (lane == 0u) part_q_sc[sg] = sq;
         q_norm_sc[tid] = qv;
-        k_norm_sc[tid] = kv_in;
-    } else if (tid < 3u * DIM) {
-        const uint vh = (tid - DIM) >> 7u;
+    } else if (tid < 2u * DIM) {
+        const uint d = tid - DIM;
+        const float kv_in = gdn_conv4_step_inplace(win, qkv_in, cw, (HK + hk) * DIM + d, C);
+        const float sk = subgroupAdd(kv_in * kv_in);
+        if (lane == 0u) part_k_sc[sg - 4u] = sk;
+        k_norm_sc[d] = kv_in;
+    } else if (tid < 4u * DIM) {
+        const uint vh = (tid - 2u * DIM) >> 7u;
         const uint d = tid & (DIM - 1u);
         const uint h_v = hk * 2u + vh;
         v_conv_sc[vh][d] = gdn_conv4_step_inplace(win, qkv_in, cw, (2u * HK + h_v) * DIM + d, C);
+    } else if (tid < 4u * DIM + 2u) {
+        const uint vh = tid - 4u * DIM;
+        const uint h_v = hk * 2u + vh;
+        const float x = bf16_value(U16(arg(3)).v[h_v]) + bf16_value(U16(arg(6)).v[h_v]);
+        const float softplus = x > 20.0 ? x : log(1.0 + exp(x));
+        gates_sc[2u + 2u * vh] = exp(-exp(F32(arg(5)).v[h_v]) * softplus);
+        gates_sc[3u + 2u * vh] = 1.0 / (1.0 + exp(-bf16_value(U16(arg(4)).v[h_v])));
     }
-    barrier();
-    if (tid == 0u) {
-        float tq = 0.0, tk = 0.0;
-        for (uint i = 0u; i < DIM / 32u; ++i) {
-            tq += part_q_sc[i];
-            tk += part_k_sc[i];
-        }
-        gates_sc[0] = 1.0 / max(sqrt(tq), 1e-12);
-        gates_sc[1] = 1.0 / max(sqrt(tk), 1e-12);
-        [[unroll]] for (uint vh = 0u; vh < 2u; ++vh) {
-            const uint h_v = hk * 2u + vh;
-            const float x = bf16_value(U16(arg(3)).v[h_v]) + bf16_value(U16(arg(6)).v[h_v]);
-            const float softplus = x > 20.0 ? x : log(1.0 + exp(x));
-            gates_sc[2u + 2u * vh] = exp(-exp(F32(arg(5)).v[h_v]) * softplus);
-            gates_sc[3u + 2u * vh] = 1.0 / (1.0 + exp(-bf16_value(U16(arg(4)).v[h_v])));
-        }
-    }
-    barrier();
-    if (tid < DIM) {
-        q_norm_sc[tid] = q_norm_sc[tid] * gates_sc[0] * scale;
-        k_norm_sc[tid] = k_norm_sc[tid] * gates_sc[1];
-    }
-    barrier();
 
     const uint sub_h = sg >> 4u;        // 0..1
     const uint local_sg = sg & 15u;     // 0..15
@@ -267,15 +251,26 @@ void main() {
     const uint h = hk * 2u + sub_h;
     const uint64_t row_base = (uint64_t(h) * DIM + uint64_t(k_base)) * DIM + uint64_t(dv);
     F32 st = F32(arg(7) + 4u * row_base);
+
+    // Overlap the 128 KB/head DRAM state read with conv4 + gate setup before barrier #1.
+    float s[32];
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+        s[i] = st.v[i * DIM];
+    }
+    barrier();
+
+    const float tq = (part_q_sc[0] + part_q_sc[1]) + (part_q_sc[2] + part_q_sc[3]);
+    const float tk = (part_k_sc[0] + part_k_sc[1]) + (part_k_sc[2] + part_k_sc[3]);
+    const float inv_q_scale = (1.0 / max(sqrt(tq), 1e-12)) * scale;
+    const float inv_k = 1.0 / max(sqrt(tk), 1e-12);
     const float decay = gates_sc[2u + 2u * sub_h];
     const float beta = gates_sc[3u + 2u * sub_h];
 
-    float s[32];
     float kv_p = 0.0;
     [[unroll]] for (uint i = 0u; i < 32u; ++i) {
-        const float sv = st.v[i * DIM] * decay;
+        const float sv = s[i] * decay;
         s[i] = sv;
-        kv_p += k_norm_sc[k_base + i] * sv;
+        kv_p += (k_norm_sc[k_base + i] * inv_k) * sv;
     }
     red_sc[sub_h][k_qtr][dv] = kv_p;
     barrier();
@@ -285,9 +280,9 @@ void main() {
     const float v_new = (v_conv_sc[sub_h][dv] - kv_all) * beta;
     float o_p = 0.0;
     [[unroll]] for (uint i = 0u; i < 32u; ++i) {
-        const float sv = s[i] + k_norm_sc[k_base + i] * v_new;
+        const float sv = s[i] + (k_norm_sc[k_base + i] * inv_k) * v_new;
         st.v[i * DIM] = sv;
-        o_p += q_norm_sc[k_base + i] * sv;
+        o_p += (q_norm_sc[k_base + i] * inv_q_scale) * sv;
     }
     red_sc[sub_h][k_qtr][dv] = o_p;
     barrier();
@@ -303,26 +298,23 @@ void main() {
         if (lane == 0u) norm_part_sc[vh][sg & 3u] = ss;
     }
     barrier();
-    if (tid < 2u) {
-        float total = 0.0;
-        for (uint i = 0u; i < DIM / 32u; ++i) total += norm_part_sc[tid][i];
-        inv_rms_sc[tid] = inversesqrt(total / float(DIM) + eps);
-    }
-    barrier();
     if (tid < 2u * DIM) {
         const uint vh = tid >> 7u;
         const uint d = tid & (DIM - 1u);
         const uint h_out = hk * 2u + vh;
+        const float total = (norm_part_sc[vh][0] + norm_part_sc[vh][1]) +
+                            (norm_part_sc[vh][2] + norm_part_sc[vh][3]);
+        const float inv_rms = inversesqrt(total / float(DIM) + eps);
         const float gate = bf16_value(U16(arg(8)).v[h_out * DIM + d]);
         const float act = gate_activation(gate, gate_act);
         U16(arg(10)).v[h_out * DIM + d] =
-            bf16_bits(F32(arg(9)).v[d] * rv * inv_rms_sc[vh] * act);
+            bf16_bits(F32(arg(9)).v[d] * rv * inv_rms * act);
     }
 }
 #endif
 
 // Fused conv1d_prefill (KD=4, double-buffered win_in -> win_out) + coalesced
-// multi-token GDN verify scan (M <= 8) with coalesced mid-state snapshots +
+// multi-token GDN verify scan (M <= 16) with coalesced mid-state snapshots +
 // fused gated RMSNorm (grid (H, 1, 1), threadgroup (512, 1, 1) = 16 subgroups:
 // 4 dv-tiles of 32 columns x 4 K-quarters of 32 rows).
 // Buffers: 0 qkv_in, 1 win_in, 2 win_out, 3 conv_w, 4 a, 5 b, 6 a_log,
@@ -331,19 +323,16 @@ void main() {
 // Bit 16 of gate_act_flags requests writing raw `qkv_in` into `conv_in_out`
 // (eliminating the separate `copy_words(&ps.qkv, &c.conv_in)` dispatch).
 #ifdef KERNEL_gdn_verify_conv_gated_coalesced
-shared float q_norm_vc[8][DIM];
-shared float k_norm_vc[8][DIM];
-shared float v_conv_vc[8][DIM];
+shared uint16_t q_norm_vc[16][DIM];
+shared uint16_t k_norm_vc[16][DIM];
+shared uint16_t v_conv_vc[16][DIM];
 shared float red_vc[4][DIM];
-shared uint16_t o_raw_vc[8][DIM];
-shared float part_q_vc[8][DIM / 32];
-shared float part_k_vc[8][DIM / 32];
-shared float inv_q_vc[8];
-shared float inv_k_vc[8];
-shared float decay_vc[8];
-shared float beta_vc[8];
-shared float norm_part_vc[8][DIM / 32];
-shared float inv_rms_vc[8];
+shared uint16_t o_raw_vc[16][DIM];
+shared float part_q_vc[16][DIM / 32];
+shared float part_k_vc[16][DIM / 32];
+shared float decay_vc[16];
+shared float beta_vc[16];
+shared float norm_part_vc[16][DIM / 32];
 
 void main() {
     const float scale = arg_f32(14), eps = arg_f32(19);
@@ -383,8 +372,9 @@ void main() {
             acc += bf16_value(b1) * w1;
             acc += bf16_value(b2) * w2;
             acc += bf16_value(bx) * w3;
-            const float qv = bf16_value(bf16_bits(acc / (1.0 + exp(-acc))));
-            q_norm_vc[tr][tid] = qv;
+            const uint16_t qb = bf16_bits(acc / (1.0 + exp(-acc)));
+            q_norm_vc[tr][tid] = qb;
+            const float qv = bf16_value(qb);
             const float sq = subgroupAdd(qv * qv);
             if (lane == 0u) part_q_vc[tr][sg] = sq;
             b0 = b1;
@@ -416,8 +406,9 @@ void main() {
             acc += bf16_value(b1) * w1;
             acc += bf16_value(b2) * w2;
             acc += bf16_value(bx) * w3;
-            const float kv_in = bf16_value(bf16_bits(acc / (1.0 + exp(-acc))));
-            k_norm_vc[tr][d] = kv_in;
+            const uint16_t kb = bf16_bits(acc / (1.0 + exp(-acc)));
+            k_norm_vc[tr][d] = kb;
+            const float kv_in = bf16_value(kb);
             const float sk = subgroupAdd(kv_in * kv_in);
             if (lane == 0u) part_k_vc[tr][sg - 4u] = sk;
             b0 = b1;
@@ -448,7 +439,7 @@ void main() {
             acc += bf16_value(b1) * w1;
             acc += bf16_value(b2) * w2;
             acc += bf16_value(bx) * w3;
-            v_conv_vc[tr][d] = bf16_value(bf16_bits(acc / (1.0 + exp(-acc))));
+            v_conv_vc[tr][d] = bf16_bits(acc / (1.0 + exp(-acc)));
             b0 = b1;
             b1 = b2;
             b2 = bx;
@@ -463,28 +454,6 @@ void main() {
         decay_vc[tr] = exp(-exp(F32(arg(6)).v[h]) * softplus);
         beta_vc[tr] = 1.0 / (1.0 + exp(-bf16_value(U16(arg(5)).v[tr * H + h])));
     }
-    barrier();
-    if (tid < M) {
-        float tq = 0.0, tk = 0.0;
-        for (uint i = 0u; i < DIM / 32u; ++i) {
-            tq += part_q_vc[tid][i];
-            tk += part_k_vc[tid][i];
-        }
-        inv_q_vc[tid] = (1.0 / max(sqrt(tq), 1e-12)) * scale;
-        inv_k_vc[tid] = 1.0 / max(sqrt(tk), 1e-12);
-    }
-    barrier();
-    if (tid < DIM) {
-        for (uint tr = 0u; tr < M; ++tr) {
-            q_norm_vc[tr][tid] = bf16_value(bf16_bits(q_norm_vc[tr][tid] * inv_q_vc[tr]));
-        }
-    } else if (tid < 2u * DIM) {
-        const uint d = tid - DIM;
-        for (uint tr = 0u; tr < M; ++tr) {
-            k_norm_vc[tr][d] = bf16_value(bf16_bits(k_norm_vc[tr][d] * inv_k_vc[tr]));
-        }
-    }
-    barrier();
 
     const uint dv_tile = sg >> 2u;   // 0..3
     const uint k_qtr = sg & 3u;      // 0..3
@@ -493,8 +462,26 @@ void main() {
     const uint64_t row_base = (uint64_t(h) * DIM + uint64_t(k_base)) * DIM + uint64_t(dv);
     F32 st = F32(arg(8) + 4u * row_base);
 
+    // Overlap the 64 KB/head DRAM state read with conv4 + gate setup before barrier #1.
     float s[32];
     [[unroll]] for (uint i = 0u; i < 32u; ++i) s[i] = st.v[i * DIM];
+    barrier();
+
+    if (tid < DIM) {
+        for (uint tr = 0u; tr < M; ++tr) {
+            const float tq = (part_q_vc[tr][0] + part_q_vc[tr][1]) + (part_q_vc[tr][2] + part_q_vc[tr][3]);
+            const float inv_q = (1.0 / max(sqrt(tq), 1e-12)) * scale;
+            q_norm_vc[tr][tid] = bf16_bits(bf16_value(q_norm_vc[tr][tid]) * inv_q);
+        }
+    } else if (tid < 2u * DIM) {
+        const uint d = tid - DIM;
+        for (uint tr = 0u; tr < M; ++tr) {
+            const float tk = (part_k_vc[tr][0] + part_k_vc[tr][1]) + (part_k_vc[tr][2] + part_k_vc[tr][3]);
+            const float inv_k = 1.0 / max(sqrt(tk), 1e-12);
+            k_norm_vc[tr][d] = bf16_bits(bf16_value(k_norm_vc[tr][d]) * inv_k);
+        }
+    }
+    barrier();
 
     for (uint tr = 0u; tr < M; ++tr) {
         const float decay = decay_vc[tr];
@@ -503,18 +490,18 @@ void main() {
         [[unroll]] for (uint i = 0u; i < 32u; ++i) {
             const float sv = s[i] * decay;
             s[i] = sv;
-            kv_p += k_norm_vc[tr][k_base + i] * sv;
+            kv_p += bf16_value(k_norm_vc[tr][k_base + i]) * sv;
         }
         red_vc[k_qtr][dv] = kv_p;
         barrier();
 
         const float kv_all = (red_vc[0][dv] + red_vc[1][dv]) + (red_vc[2][dv] + red_vc[3][dv]);
-        const float v_new = (v_conv_vc[tr][dv] - kv_all) * beta;
+        const float v_new = (bf16_value(v_conv_vc[tr][dv]) - kv_all) * beta;
         float o_p = 0.0;
         [[unroll]] for (uint i = 0u; i < 32u; ++i) {
-            const float sv = s[i] + k_norm_vc[tr][k_base + i] * v_new;
+            const float sv = s[i] + bf16_value(k_norm_vc[tr][k_base + i]) * v_new;
             s[i] = sv;
-            o_p += q_norm_vc[tr][k_base + i] * sv;
+            o_p += bf16_value(q_norm_vc[tr][k_base + i]) * sv;
         }
         if (tr < mid_count) {
             F32 md = F32(arg(12) + 4u * (uint64_t(tr) * uint64_t(H) * (DIM * DIM) + row_base));
@@ -536,20 +523,16 @@ void main() {
 
     [[unroll]] for (uint i = 0u; i < 32u; ++i) st.v[i * DIM] = s[i];
     barrier();
-    if (tid < M) {
-        float total = 0.0;
-        for (uint i = 0u; i < DIM / 32u; ++i) total += norm_part_vc[tid][i];
-        inv_rms_vc[tid] = inversesqrt(total / float(DIM) + eps);
-    }
-    barrier();
     if (tid < DIM) {
         const float nw = F32(arg(10)).v[tid];
         for (uint tr = 0u; tr < M; ++tr) {
+            const float total = (norm_part_vc[tr][0] + norm_part_vc[tr][1]) + (norm_part_vc[tr][2] + norm_part_vc[tr][3]);
+            const float inv_rms = inversesqrt(total / float(DIM) + eps);
             const float rv = bf16_value(o_raw_vc[tr][tid]);
             const float gate = bf16_value(U16(arg(9)).v[(tr * H + h) * DIM + tid]);
             const float act = gate_activation(gate, gate_act);
             U16(arg(11)).v[(tr * H + h) * DIM + tid] =
-                bf16_bits(nw * rv * inv_rms_vc[tr] * act);
+                bf16_bits(nw * rv * inv_rms * act);
         }
     }
 }

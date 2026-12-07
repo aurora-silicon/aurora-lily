@@ -2527,3 +2527,81 @@ fn attn_qkv_qsa_prep_q8_matches_unfused() {
         assert_eq!(ik_ref.contents(), ik_fus.contents(), "m={m} idx_keys");
     }
 }
+
+#[test]
+fn sdpa_decode_single_q8_gate_matches_split_and_sigmoid() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(4242);
+    let (nq, kvh, d, cap) = (16usize, 2usize, 256usize, 260usize);
+    let splits = sdpa_split64_scratch_splits(cap);
+    let partials = Tensor::zeros(&ctx, &[nq * splits * d], DType::F32).unwrap();
+    let stats = Tensor::zeros(&ctx, &[nq * splits * 2], DType::F32).unwrap();
+    let scale = 1.0f32 / (d as f32).sqrt();
+
+    let kv: Vec<f32> = (0..cap * kvh * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let vv: Vec<f32> = (0..cap * kvh * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let qv: Vec<f32> = (0..nq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let gv: Vec<f32> = (0..nq * d).map(|_| rng.gen_range(-3.0f32..3.0)).collect();
+
+    let kc = KvCache::zeros(&ctx, KvFormat::Q8, kvh, cap, d).unwrap();
+    let vc = KvCache::zeros(&ctx, KvFormat::Q8, kvh, cap, d).unwrap();
+    let kt = Tensor::from_f32_as_bf16(&ctx, &kv, &[cap, kvh, d]).unwrap();
+    let vt = Tensor::from_f32_as_bf16(&ctx, &vv, &[cap, kvh, d]).unwrap();
+    let tq = Tensor::from_f32_as_bf16(&ctx, &qv, &[nq, d]).unwrap();
+    let tgate = Tensor::from_f32_as_bf16(&ctx, &gv, &[nq, d]).unwrap();
+    let pass = ctx.begin().unwrap();
+    scatter_kv(&ctx, &pass, &kc, &kt, 0).unwrap();
+    scatter_kv(&ctx, &pass, &vc, &vt, 0).unwrap();
+    pass.commit_wait().unwrap();
+
+    for len in [1usize, 7, 32, 64, 65, 128, 255, 256] {
+        let out_unfused_attn = Tensor::zeros(&ctx, &[nq * d], DType::BF16).unwrap();
+        let out_ref = Tensor::zeros(&ctx, &[nq * d], DType::BF16).unwrap();
+        let out_fused = Tensor::zeros(&ctx, &[nq * d], DType::BF16).unwrap();
+        let out_scratch = Tensor::zeros(&ctx, &[nq * d], DType::BF16).unwrap();
+        let pass = ctx.begin().unwrap();
+        sdpa_decode(
+            &ctx,
+            &pass,
+            &tq,
+            &kc,
+            &vc,
+            &out_unfused_attn,
+            len,
+            scale,
+            Some((&partials, &stats)),
+        )
+        .unwrap();
+        pass.level_barrier(&[&out_unfused_attn]).unwrap();
+        crate::kernels::elementwise::sigmoid_mul_bf16(
+            &ctx,
+            &pass,
+            &tgate,
+            &out_unfused_attn,
+            &out_ref,
+        )
+        .unwrap();
+        pass.level_barrier(&[&partials, &stats]).unwrap();
+        sdpa_decode_split64_bf16_gated(
+            &ctx,
+            &pass,
+            &tq,
+            &kc,
+            &vc,
+            &tgate,
+            &out_fused,
+            &out_scratch,
+            len,
+            scale,
+            (&partials, &stats),
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+
+        assert_eq!(
+            out_ref.contents(),
+            out_fused.contents(),
+            "len={len} single_q8_gate must match unfused sdpa_decode + sigmoid_mul_bf16 bit-for-bit"
+        );
+    }
+}
