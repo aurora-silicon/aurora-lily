@@ -2,17 +2,98 @@
 // kernels and per-32-element activation quantizers for M5 (matrix16_int8).
 //
 // Each 32-element activation group along K is symmetrically quantized to int8
-// in [-127, 127] with float scale `sx = amax / 127` and exact float sum `xsum`,
-// packed directly in MAT_I8_G32 lane order so the GEMM loads two uvec2s per
-// 32-deep K group with zero byte shuffling. Q4 affine weights (q in 0..15,
-// GS >= 64) are unpacked as raw uint8 nibbles into a 4 KB double-buffered
-// shared tile (half of BF16) with zero floating-point weight dequantization,
-// multiplied via SINT8 x UINT8 -> SINT32 at 2x BF16 MMA throughput, and
-// rescaled once per 32 K elements into fp32 accumulators:
+// in [-127, 127] with float scale `sx = amax / 127` and quantized activation
+// sum `xsum = sx * sum(q)`, packed directly in MAT_I8_G32 lane order so the
+// GEMM loads two uvec2s per 32-deep K group with zero byte shuffling. Q4 affine
+// weights (q in 0..15, GS >= 64) are unpacked as raw uint8 nibbles into a 4 KB
+// double-buffered shared tile (half of BF16) with zero floating-point weight
+// dequantization, multiplied via SINT8 x UINT8 -> SINT32 at 2x BF16 MMA
+// throughput, and rescaled once per 32 K elements into fp32 accumulators:
 //
-//   acc += (sx * sw) * float(iacc) + xsum * bw
+//   acc += (sx * sw) * float(iacc) + xsum * bw = dot(x_hat, sw * q_w + bw)
 //
-// Max |iacc| per 32-element group is 32 * 127 * 15 = 60,960 << 2^31 (exact).
+// Using the quantized sum `xsum = sx * sum(q)` makes the affine bias term
+// consistent with `x_hat = sx * q`, so zero decoded weights cancel to 0.0
+// exactly. Max |iacc| per 32-element group is 32 * 127 * 15 = 60,960 << 2^31.
+
+#ifdef KERNEL_cmat_i8_layout_probe
+#extension GL_KHR_shader_subgroup_vote : require
+#include "matmul.glsl"
+
+#define MatA_i8  coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatB_u8  coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatC_i32 coopmat<int,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+shared int8_t  probe_a[256];
+shared uint8_t probe_b[256];
+shared int     probe_c[256];
+
+// Verifies at device init that 16x16x16 SINT8 x UINT8 -> SINT32 cooperative
+// matrix register layouts match `mat_lane_row/col/a_half/a_odd` and produce
+// exact integer dot products (rejecting drivers with a different lane layout).
+// Buffers: 0 ok_out (U32 [1]). Grid: 1 workgroup of 32 threads.
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    for (uint e = 0u; e < 8u; ++e) {
+        uint idx = lane * 8u + e;
+        uint r = idx >> 4u;
+        uint c = idx & 15u;
+        probe_a[idx] = int8_t(int((r * 7u + c * 3u) % 19u) - 9);
+        probe_b[idx] = uint8_t((r * 5u + c * 11u) % 16u);
+    }
+    barrier();
+
+    uint lr = mat_lane_row();
+    uint lc = mat_lane_col();
+    uint ah = mat_a_half();
+    uint ao = mat_a_odd();
+
+    MatA_i8 ma_ref, ma;
+    coopMatLoad(ma_ref, probe_a, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    bool ok = (ma_ref.length() == 8);
+    if (ok) {
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+            uint r = lr + (e >> 2u);
+            uint k = 8u * ah + ao + 2u * (e & 3u);
+            ma[e] = probe_a[r * 16u + k];
+            ok = ok && (ma[e] == ma_ref[e]);
+        }
+    }
+
+    MatB_u8 mb_ref, mb;
+    coopMatLoad(mb_ref, probe_b, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    ok = ok && (mb_ref.length() == 8);
+    if (ok) {
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+            uint k = lr + (e >> 2u);
+            uint c = lc + (e & 3u);
+            mb[e] = probe_b[k * 16u + c];
+            ok = ok && (mb[e] == mb_ref[e]);
+        }
+    }
+
+    MatC_i32 mc = coopMatMulAdd(ma, mb, MatC_i32(0));
+    ok = ok && (mc.length() == 8);
+    coopMatStore(mc, probe_c, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    if (ok) {
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+            uint r = lr + (e >> 2u);
+            uint c = lc + (e & 3u);
+            int ref = 0;
+            for (uint k = 0u; k < 16u; ++k) {
+                ref += int(probe_a[r * 16u + k]) * int(probe_b[k * 16u + c]);
+            }
+            ok = ok && (mc[e] == ref) && (probe_c[r * 16u + c] == ref);
+        }
+    }
+
+    bool all_ok = subgroupAll(ok);
+    if (lane == 0u) {
+        U32(arg(0)).v[0] = all_ok ? 1u : 0u;
+    }
+}
+#endif
 
 #if defined(KERNEL_quant_bf16_to_i8_g32) || defined(KERNEL_gather_quant_i8_g32) || \
     defined(KERNEL_silu_mul_quant_i8_g32)
@@ -22,11 +103,17 @@
 // `meta_row` (vec2(sx, xsum) per group).
 void quant_group_i8_g32(float v, uint64_t aq_row, uint64_t meta_row, uint g) {
     uint lane = gl_SubgroupInvocationID;
-    float amax = subgroupMax(abs(v));
-    float xsum = subgroupAdd(v);
-    float sx = amax * (1.0 / 127.0);
-    float inv = amax > 0.0 ? (127.0 / amax) : 0.0;
-    int q = clamp(int(roundEven(v * inv)), -127, 127);
+    bool finite = !isnan(v) && !isinf(v);
+    float vf = finite ? v : 0.0;
+    float amax = subgroupMax(abs(vf));
+    float sx = 0.0;
+    float inv = 0.0;
+    if (amax > 1e-30 && !isinf(amax)) {
+        sx = amax * (1.0 / 127.0);
+        inv = 127.0 / amax;
+    }
+    int q = int(roundEven(clamp(vf * inv, -127.0, 127.0)));
+    float xsum = sx * float(subgroupAdd(q));
     uint qb = uint(q) & 0xffu;
 
     // Lanes 0..7 each pack 4 bytes for one (pair_idx, step) word of MAT_I8_G32:
@@ -59,7 +146,7 @@ void quant_group_i8_g32(float v, uint64_t aq_row, uint64_t meta_row, uint g) {
 void main() {
     uint S = arg_u32(3), K = arg_u32(4);
     uint g = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
-    uint row = gl_WorkGroupID.y;
+    uint row = gl_WorkGroupID.y + gl_WorkGroupID.z * 32768u;
     uint groups = K >> 5u;
     if (row >= S || g >= groups) return;
     uint k = g * 32u + gl_SubgroupInvocationID;
@@ -80,7 +167,7 @@ void main() {
 void main() {
     uint S = arg_u32(4), K = arg_u32(5);
     uint g = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
-    uint row = gl_WorkGroupID.y;
+    uint row = gl_WorkGroupID.y + gl_WorkGroupID.z * 32768u;
     uint groups = K >> 5u;
     if (row >= S || g >= groups) return;
     uint src_row = U32(arg(1)).v[row];
@@ -101,7 +188,7 @@ void main() {
 void main() {
     uint S = arg_u32(4), K = arg_u32(5);
     uint g = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
-    uint row = gl_WorkGroupID.y;
+    uint row = gl_WorkGroupID.y + gl_WorkGroupID.z * 32768u;
     uint groups = K >> 5u;
     if (row >= S || g >= groups) return;
     uint k = g * 32u + gl_SubgroupInvocationID;

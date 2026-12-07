@@ -264,7 +264,8 @@ void qg_fill(uint64_t codes, BF16 scales, BF16 biases, uint words, uint groups, 
 #include "quant_dense.glsl"
 #endif
 
-#if defined(KERNEL_quant_bf16_to_i8_g32) || defined(KERNEL_gather_quant_i8_g32) || \
+#if defined(KERNEL_cmat_i8_layout_probe) || \
+    defined(KERNEL_quant_bf16_to_i8_g32) || defined(KERNEL_gather_quant_i8_g32) || \
     defined(KERNEL_silu_mul_quant_i8_g32) || \
     defined(KERNEL_gemm_q4_nt_nax_i8_grouped_t32x4) || \
     defined(KERNEL_gemm_q4_nt_nax_i8_grouped_t64x4)

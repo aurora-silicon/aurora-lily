@@ -575,18 +575,17 @@ fn matrix16(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> bool {
     })
 }
 
-/// Whether a device's cooperative matrix shapes include the subgroup
-/// 16 x 16 x 16 integer products (SINT8 x UINT8 -> SINT32 and
-/// SINT8 x SINT8 -> SINT32).
+/// Whether a device's cooperative matrix shapes include the unsaturated
+/// subgroup 16 x 16 x 16 SINT8 x UINT8 -> SINT32 product.
 fn matrix16_int8(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> bool {
     use vk::ComponentTypeKHR as T;
-    [(T::SINT8, T::UINT8), (T::SINT8, T::SINT8)].iter().all(|&(a, b)| {
-        props.iter().any(|p| {
-            (p.m_size, p.n_size, p.k_size) == (16, 16, 16)
-                && (p.a_type, p.b_type) == (a, b)
-                && (p.c_type, p.result_type) == (T::SINT32, T::SINT32)
-                && p.scope == vk::ScopeKHR::SUBGROUP
-        })
+    props.iter().any(|p| {
+        (p.m_size, p.n_size, p.k_size) == (16, 16, 16)
+            && p.a_type == T::SINT8
+            && p.b_type == T::UINT8
+            && (p.c_type, p.result_type) == (T::SINT32, T::SINT32)
+            && p.scope == vk::ScopeKHR::SUBGROUP
+            && p.saturating_accumulation == vk::FALSE
     })
 }
 
@@ -673,6 +672,39 @@ fn spirv_needs_matrix16(words: &[u32]) -> bool {
     false
 }
 
+/// Whether a SPIR-V module declares any 16x16 (rows or cols > 8)
+/// `OpTypeCooperativeMatrixKHR` with an 8-bit integer component type.
+fn spirv_needs_matrix16_int8(words: &[u32]) -> bool {
+    let mut consts = HashMap::new();
+    let mut int8_types = std::collections::HashSet::new();
+    let mut at = 5usize;
+    while at < words.len() {
+        let first = words[at];
+        let count = (first >> 16) as usize;
+        let op = first & 0xffff;
+        if count == 0 || at + count > words.len() {
+            break;
+        }
+        // OpTypeInt (21): id, width, signedness.
+        if op == 21 && count == 4 && words[at + 2] == 8 {
+            int8_types.insert(words[at + 1]);
+        } else if op == 43 && count == 4 {
+            // OpConstant (43) with a single 32-bit literal word.
+            consts.insert(words[at + 2], words[at + 3]);
+        } else if op == 4456 && count >= 7 {
+            // OpTypeCooperativeMatrixKHR: id, component, scope, rows, cols, use.
+            let comp = words[at + 2];
+            let rows = consts.get(&words[at + 4]).copied().unwrap_or(0);
+            let cols = consts.get(&words[at + 5]).copied().unwrap_or(0);
+            if int8_types.contains(&comp) && (rows > 8 || cols > 8) {
+                return true;
+            }
+        }
+        at += count;
+    }
+    false
+}
+
 /// Embedded SPIR-V bytes of a compiled Vulkan kernel, if built into this crate.
 #[cfg(test)]
 pub(crate) fn kernel_spirv(name: &str) -> Option<&'static [u8]> {
@@ -742,9 +774,14 @@ struct Dev {
     /// enabled with 16x16x16 shapes: the 16x16 matrix-unit kernels (`_nax`,
     /// `_mu`) need both.
     matrix_units: bool,
-    /// Whether VK_KHR_cooperative_matrix and shaderInt8 are enabled with
-    /// subgroup 16x16x16 SINT8x{SINT8,UINT8}->SINT32 shapes.
-    matrix16_int8: bool,
+    /// Whether the device advertises unsaturated subgroup 16x16x16
+    /// SINT8 x UINT8 -> SINT32 cooperative matrices plus the 8-bit storage and
+    /// subgroup features the INT8 grouped kernels require.
+    matrix16_int8_hw: bool,
+    /// Whether `matrix16_int8_hw` is true and the startup layout probe
+    /// confirmed the driver's cooperative-matrix lane layout matches
+    /// `matmul.glsl`.
+    matrix16_int8: AtomicBool,
     /// Whether VK_KHR_cooperative_matrix and VK_KHR_shader_bfloat16 are
     /// enabled with subgroup 8x8x8 BF16 -> F32 shapes (`_m8` kernels).
     matrix8_bf16: bool,
@@ -999,6 +1036,7 @@ impl Dev {
             let mut v12_vulkan_memory_model = false;
             let mut v12_shader_float16 = false;
             let mut shader_int8 = false;
+            let mut storage_buffer8_bit_access = false;
             let mut next = features.p_next.cast::<vk::BaseOutStructure>();
             while !next.is_null() {
                 if (*next).s_type
@@ -1009,6 +1047,8 @@ impl Dev {
                         (*v12_ptr).vulkan_memory_model == vk::TRUE;
                     v12_shader_float16 = (*v12_ptr).shader_float16 == vk::TRUE;
                     shader_int8 = (*v12_ptr).shader_int8 == vk::TRUE;
+                    storage_buffer8_bit_access =
+                        (*v12_ptr).storage_buffer8_bit_access == vk::TRUE;
                     (*v12_ptr).buffer_device_address_capture_replay = vk::FALSE;
                     (*v12_ptr).buffer_device_address_multi_device = vk::FALSE;
                     found = true;
@@ -1028,7 +1068,8 @@ impl Dev {
                 && bfloat.shader_bfloat16_cooperative_matrix == vk::TRUE;
             let matrix_units =
                 want_matrix_units && coop_ok && bf16_ok && v12_vulkan_memory_model;
-            let matrix16_int8 = want_matrix16_int8 && matrix_units && shader_int8;
+            let matrix16_int8_features =
+                want_matrix16_int8 && matrix_units && shader_int8 && storage_buffer8_bit_access;
             let matrix8_bf16 =
                 want_matrix8_bf16 && coop_ok && bf16_ok && v12_vulkan_memory_model;
             let matrix8_f16 = want_matrix8_f16
@@ -1303,6 +1344,11 @@ impl Dev {
                     vk::SubgroupFeatureFlags::ARITHMETIC
                         | vk::SubgroupFeatureFlags::VOTE,
                 );
+            let matrix16_int8_hw = matrix16_int8_features
+                && subgroup_arithmetic_vote
+                && v11_props
+                    .subgroup_supported_operations
+                    .contains(vk::SubgroupFeatureFlags::SHUFFLE);
 
             let iq_luts = match IqLuts::new(&device, memory_type) {
                 Ok(luts) => luts,
@@ -1338,7 +1384,8 @@ impl Dev {
                 queue_unconfirmed: AtomicBool::new(false),
                 priority,
                 matrix_units,
-                matrix16_int8,
+                matrix16_int8_hw,
+                matrix16_int8: AtomicBool::new(false),
                 matrix8_bf16,
                 matrix8_f16,
                 shader_int8,
@@ -1406,6 +1453,9 @@ impl Dev {
             && spirv_needs_matrix16(&words)
         {
             bail!("kernel '{name}' needs 16x16 matrix units, which this GPU lacks");
+        }
+        if !self.matrix16_int8_hw && spirv_needs_matrix16_int8(&words) {
+            bail!("kernel '{name}' needs 16x16 INT8 matrix units, which this GPU lacks");
         }
         // SAFETY: `words` is a SPIR-V module.
         let module = unsafe {
@@ -3288,10 +3338,45 @@ impl MetalContext {
             batch,
             recorded: RefCell::new(None),
         };
+        if ctx.dev.matrix16_int8_hw {
+            let ok = ctx.probe_matrix16_int8_layout();
+            ctx.dev.matrix16_int8.store(ok, Ordering::Relaxed);
+        }
         if profile && stamps.is_none() {
             ctx.calibrate_profile()?;
         }
         Ok(ctx)
+    }
+
+    /// Runs a 1-subgroup compute probe verifying that the device's 16x16x16
+    /// SINT8 x UINT8 -> SINT32 cooperative-matrix register layout matches
+    /// `matmul.glsl` (rejecting drivers such as RADV with a different lane
+    /// layout instead of silently producing wrong GEMM results).
+    fn probe_matrix16_int8_layout(&self) -> bool {
+        let before = self.profile.then(profile::take);
+        let run = || -> Result<bool> {
+            let kernel = self.pipeline("cmat_i8_layout_probe", "", MslVersion::V4_0)?;
+            let out = self.dev.new_buffer(4, true)?;
+            let pass = self.begin()?;
+            pass.dispatch_at(
+                &kernel,
+                &[(&out, 0)],
+                &[],
+                Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (32, 1, 1) },
+            )?;
+            pass.commit_wait()?;
+            // SAFETY: `out` is a 4-byte host-coherent buffer after wait.
+            let ok = unsafe { out.contents().as_ptr().cast::<u32>().read() };
+            Ok(ok == 1)
+        };
+        let ok = run().unwrap_or(false);
+        if let Some(prev) = before {
+            let _ = profile::take();
+            for pass in prev {
+                profile::record(pass);
+            }
+        }
+        ok
     }
 
     /// Measures what the profile's one-dispatch command buffers cost beside
@@ -3571,10 +3656,11 @@ impl MetalContext {
         self.dev.matrix_units
     }
 
-    /// Whether the device supports subgroup 16x16x16 INT8/UINT8 -> INT32
-    /// cooperative matrices (`iGeMM16x16x16`).
+    /// Whether the device supports subgroup 16x16x16 unsaturated
+    /// SINT8 x UINT8 -> SINT32 cooperative matrices (`iGeMM16x16x16`) with a
+    /// verified `matmul.glsl` register layout.
     pub fn matrix16_int8(&self) -> bool {
-        self.dev.matrix16_int8
+        self.dev.matrix16_int8.load(Ordering::Relaxed)
     }
 
     /// Whether the device supports subgroup 8x8x8 BF16 -> F32 cooperative

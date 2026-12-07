@@ -709,15 +709,23 @@ pub fn int8_moe_enabled(_ctx: &MetalContext) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+type BufferBinding<'a> = (&'a crate::metal::GpuBuffer, usize);
+
+/// Row-stride per Z workgroup slice for INT8 quantizers (well below Vulkan's
+/// 65,535 `maxComputeWorkGroupCount[1]` limit, covering up to 2.1B slots).
+#[cfg(target_os = "linux")]
+const I8_QUANT_GRID_Y_STRIDE: usize = 32_768;
+
 /// Splits a packed INT8-activation buffer (`>= s * k * 5 / 4` bytes) into its
 /// `(aq, meta)` GPU bindings: `s * k` bytes of `MAT_I8_G32` codes followed by
 /// `s * (k / 32) * 8` bytes of `vec2(sx, xsum)` metadata.
 #[cfg(target_os = "linux")]
-fn i8_g32_bindings<'a>(
-    packed: &'a Tensor,
+fn i8_g32_bindings(
+    packed: &Tensor,
     s: usize,
     k: usize,
-) -> Result<((&'a crate::metal::GpuBuffer, usize), (&'a crate::metal::GpuBuffer, usize))> {
+) -> Result<(BufferBinding<'_>, BufferBinding<'_>)> {
     ensure!(k.is_multiple_of(64), "INT8 g32 activations require K % 64 == 0 (got {k})");
     let aq_bytes = s.checked_mul(k).ok_or_else(|| anyhow::anyhow!("aq_bytes overflow"))?;
     let meta_bytes = (aq_bytes / 32) * 8;
@@ -732,6 +740,14 @@ fn i8_g32_bindings<'a>(
     Ok(((buf, off), (buf, off + aq_bytes)))
 }
 
+#[cfg(target_os = "linux")]
+fn i8_quant_grid(s: usize, k: usize) -> Grid {
+    Grid::Threadgroups {
+        groups: ((k / 32).div_ceil(4), s.min(I8_QUANT_GRID_Y_STRIDE), s.div_ceil(I8_QUANT_GRID_Y_STRIDE)),
+        threadgroup: (128, 1, 1),
+    }
+}
+
 /// Quantizes BF16 `x [s, k]` into packed `MAT_I8_G32` codes + `(sx, xsum)`
 /// metadata inside `out` (`>= s * k * 5 / 4` bytes).
 #[cfg(target_os = "linux")]
@@ -743,16 +759,16 @@ pub fn quant_bf16_to_i8_g32(
 ) -> Result<()> {
     ensure!(x.dtype() == DType::BF16 && x.shape().len() == 2, "x must be 2D BF16");
     let (s, k) = (x.shape()[0], x.shape()[1]);
+    if s == 0 {
+        return Ok(());
+    }
     let (aq, meta) = i8_g32_bindings(out, s, k)?;
     let pipeline = ctx.pipeline("quant_bf16_to_i8_g32", SOURCE, MslVersion::V4_0)?;
     pass.dispatch_at(
         &pipeline,
         &[x.binding(), aq, meta],
         &[&u32_bytes(s), &u32_bytes(k)],
-        Grid::Threadgroups {
-            groups: ((k / 32).div_ceil(4), s, 1),
-            threadgroup: (128, 1, 1),
-        },
+        i8_quant_grid(s, k),
     )
 }
 
@@ -768,16 +784,16 @@ pub fn gather_quant_i8_g32(
     k: usize,
 ) -> Result<()> {
     ensure!(x.dtype() == DType::BF16 && ids.dtype() == DType::U32, "bad dtypes");
+    if s == 0 {
+        return Ok(());
+    }
     let (aq, meta) = i8_g32_bindings(out, s, k)?;
     let pipeline = ctx.pipeline("gather_quant_i8_g32", SOURCE, MslVersion::V4_0)?;
     pass.dispatch_at(
         &pipeline,
         &[x.binding(), ids.binding(), aq, meta],
         &[&u32_bytes(s), &u32_bytes(k)],
-        Grid::Threadgroups {
-            groups: ((k / 32).div_ceil(4), s, 1),
-            threadgroup: (128, 1, 1),
-        },
+        i8_quant_grid(s, k),
     )
 }
 
@@ -793,16 +809,16 @@ pub fn silu_mul_quant_i8_g32(
     k: usize,
 ) -> Result<()> {
     ensure!(gate.dtype() == DType::BF16 && up.dtype() == DType::BF16, "bad dtypes");
+    if s == 0 {
+        return Ok(());
+    }
     let (aq, meta) = i8_g32_bindings(out, s, k)?;
     let pipeline = ctx.pipeline("silu_mul_quant_i8_g32", SOURCE, MslVersion::V4_0)?;
     pass.dispatch_at(
         &pipeline,
         &[gate.binding(), up.binding(), aq, meta],
         &[&u32_bytes(s), &u32_bytes(k)],
-        Grid::Threadgroups {
-            groups: ((k / 32).div_ceil(4), s, 1),
-            threadgroup: (128, 1, 1),
-        },
+        i8_quant_grid(s, k),
     )
 }
 

@@ -271,11 +271,82 @@ fn gemm_q4_grouped_i8_matches_cpu() {
                 expected[base * n_per..(base + t) * n_per].copy_from_slice(&sub);
                 base += t;
             }
-            // Note: bias term uses exact unquantized xsum while weight q*s uses
-            // quantized x, so vs pure ar_q*w_deq it matches within ~2e-2 + bf16 ulp.
-            cpu_ref::assert_close(&tc.to_f32().expect("read"), &expected, 8e-2, 3e-2);
+            // Consistent quantized xsum = sx * sum(q) makes the output match
+            // dot(ar_q, w_deq) up to bf16 output rounding.
+            cpu_ref::assert_close(&tc.to_f32().expect("read"), &expected, 1e-2, 5e-3);
         }
     }
+
+    // Zero-weight affine cancellation: scale=1, bias=-15, code=15 decodes every
+    // weight to 0.0. Even with activations `[1.0, 1/256, 0, ...]` where 1/256
+    // rounds to 0 in INT8, using quantized xsum = sx * sum(q) must cancel to
+    // exact 0.0 (and NaN/Inf/subnormal inputs must stay finite, not NaN).
+    let (s_z, k_z, n_z) = (4usize, 64usize, 64usize);
+    let mut a_z = vec![0.0f32; s_z * k_z];
+    a_z[0] = 1.0;
+    a_z[1] = 1.0 / 256.0;
+    a_z[k_z] = f32::NAN;
+    a_z[k_z + 1] = f32::INFINITY;
+    a_z[k_z + 2] = f32::NEG_INFINITY;
+    a_z[2 * k_z] = f32::from_bits(1); // subnormal
+    let codes_z = vec![0xffff_ffffu32; n_z * (k_z / 8)];
+    let scales_z = vec![1.0f32; n_z * (k_z / 64)];
+    let biases_z = vec![-15.0f32; n_z * (k_z / 64)];
+    let w_z = QuantWeights {
+        codes: Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&codes_z),
+            &[n_z, k_z / 8],
+            DType::U32,
+        )
+        .expect("codes_z"),
+        scales: Tensor::from_f32_as_bf16(&ctx, &scales_z, &[n_z, k_z / 64])
+            .expect("scales_z"),
+        biases: Tensor::from_f32_as_bf16(&ctx, &biases_z, &[n_z, k_z / 64])
+            .expect("biases_z"),
+        bits: 4,
+        group_size: 64,
+    };
+    let blocks_z: [u32; 4] = [0, 0, 0, s_z as u32];
+    let ta_z = Tensor::from_f32_as_bf16(&ctx, &a_z, &[s_z, k_z]).expect("ta_z");
+    let ta_z_i8 = Tensor::zeros(&ctx, &[s_z, k_z], DType::BF16).expect("ta_z_i8");
+    let tc_z = Tensor::zeros(&ctx, &[s_z, n_z], DType::BF16).expect("tc_z");
+    let tblocks_z = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&blocks_z),
+        &[blocks_z.len()],
+        DType::U32,
+    )
+    .expect("tblocks_z");
+    let pass = ctx.begin().expect("pass_z");
+    quant_bf16_to_i8_g32(&ctx, &pass, &ta_z, &ta_z_i8).expect("quant_z");
+    pass.level_barrier(&[&ta_z_i8]).expect("barrier_z");
+    gemm_q4_grouped_i8_nt(
+        &ctx,
+        &pass,
+        &ta_z_i8,
+        s_z,
+        &w_z,
+        &tc_z,
+        &tblocks_z,
+        1,
+        MoeTile::T32Sg4,
+    )
+    .expect("gemm_z");
+    pass.commit_wait().expect("commit_z");
+    let got_z = tc_z.to_f32().expect("read_z");
+    for (idx, &v) in got_z.iter().enumerate() {
+        assert!(v == 0.0, "zero-weight cancellation failed at {idx}: got {v}");
+    }
+
+    // Large routed slot count (> 32,768) exercises the Z grid split without
+    // exceeding Vulkan's 65,535 maxComputeWorkGroupCount[1] limit.
+    let s_big = 33_000usize;
+    let ta_big = Tensor::zeros(&ctx, &[s_big, 64], DType::BF16).expect("ta_big");
+    let ta_big_i8 = Tensor::zeros(&ctx, &[s_big, 64], DType::BF16).expect("ta_big_i8");
+    let pass = ctx.begin().expect("pass_big");
+    quant_bf16_to_i8_g32(&ctx, &pass, &ta_big, &ta_big_i8).expect("quant_big");
+    pass.commit_wait().expect("commit_big");
 }
 
 /// Host block map at row-tile height `t`, mirroring the production
