@@ -464,6 +464,11 @@ impl MetalContext {
         true
     }
 
+    /// Subgroup 16x16x16 INT8/UINT8 cooperative matrices: Vulkan-only capability.
+    pub fn matrix16_int8(&self) -> bool {
+        false
+    }
+
     /// Subgroup 8x8x8 BF16 cooperative matrices: Vulkan-only capability.
     pub fn matrix8_bf16(&self) -> bool {
         false

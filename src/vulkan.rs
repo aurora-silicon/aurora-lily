@@ -576,6 +576,21 @@ fn matrix16(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> bool {
 }
 
 /// Whether a device's cooperative matrix shapes include the subgroup
+/// 16 x 16 x 16 integer products (SINT8 x UINT8 -> SINT32 and
+/// SINT8 x SINT8 -> SINT32).
+fn matrix16_int8(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> bool {
+    use vk::ComponentTypeKHR as T;
+    [(T::SINT8, T::UINT8), (T::SINT8, T::SINT8)].iter().all(|&(a, b)| {
+        props.iter().any(|p| {
+            (p.m_size, p.n_size, p.k_size) == (16, 16, 16)
+                && (p.a_type, p.b_type) == (a, b)
+                && (p.c_type, p.result_type) == (T::SINT32, T::SINT32)
+                && p.scope == vk::ScopeKHR::SUBGROUP
+        })
+    })
+}
+
+/// Whether a device's cooperative matrix shapes include the subgroup
 /// 8 x 8 x 8 bfloat product summed in f32 (supported on non-matrix-unit
 /// Apple Silicon GPUs via Borealis).
 fn matrix8_bf16(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> bool {
@@ -727,6 +742,9 @@ struct Dev {
     /// enabled with 16x16x16 shapes: the 16x16 matrix-unit kernels (`_nax`,
     /// `_mu`) need both.
     matrix_units: bool,
+    /// Whether VK_KHR_cooperative_matrix and shaderInt8 are enabled with
+    /// subgroup 16x16x16 SINT8x{SINT8,UINT8}->SINT32 shapes.
+    matrix16_int8: bool,
     /// Whether VK_KHR_cooperative_matrix and VK_KHR_shader_bfloat16 are
     /// enabled with subgroup 8x8x8 BF16 -> F32 shapes (`_m8` kernels).
     matrix8_bf16: bool,
@@ -876,6 +894,8 @@ impl Dev {
             let has_bf16_ext = has(BFLOAT16_EXTENSION);
             let want_matrix_units =
                 has_cmat_ext && has_bf16_ext && matrix16(&coop_props);
+            let want_matrix16_int8 =
+                want_matrix_units && matrix16_int8(&coop_props);
             let want_matrix8_bf16 =
                 has_cmat_ext && has_bf16_ext && matrix8_bf16(&coop_props);
             let want_matrix8_f16 = has_cmat_ext && matrix8_f16(&coop_props);
@@ -1008,6 +1028,7 @@ impl Dev {
                 && bfloat.shader_bfloat16_cooperative_matrix == vk::TRUE;
             let matrix_units =
                 want_matrix_units && coop_ok && bf16_ok && v12_vulkan_memory_model;
+            let matrix16_int8 = want_matrix16_int8 && matrix_units && shader_int8;
             let matrix8_bf16 =
                 want_matrix8_bf16 && coop_ok && bf16_ok && v12_vulkan_memory_model;
             let matrix8_f16 = want_matrix8_f16
@@ -1317,6 +1338,7 @@ impl Dev {
                 queue_unconfirmed: AtomicBool::new(false),
                 priority,
                 matrix_units,
+                matrix16_int8,
                 matrix8_bf16,
                 matrix8_f16,
                 shader_int8,
@@ -3547,6 +3569,12 @@ impl MetalContext {
     /// with bfloat): without them 16x16 matrix kernels cannot run.
     pub fn matrix_units(&self) -> bool {
         self.dev.matrix_units
+    }
+
+    /// Whether the device supports subgroup 16x16x16 INT8/UINT8 -> INT32
+    /// cooperative matrices (`iGeMM16x16x16`).
+    pub fn matrix16_int8(&self) -> bool {
+        self.dev.matrix16_int8
     }
 
     /// Whether the device supports subgroup 8x8x8 BF16 -> F32 cooperative

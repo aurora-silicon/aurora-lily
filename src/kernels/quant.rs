@@ -99,6 +99,14 @@ impl MoeTile {
             Self::T64Sg4 => "gemm_q4_nt_nax_grouped_t64x4",
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn nax_i8_kernel(self) -> &'static str {
+        match self {
+            Self::T32Sg4 => "gemm_q4_nt_nax_i8_grouped_t32x4",
+            Self::T64Sg4 => "gemm_q4_nt_nax_i8_grouped_t64x4",
+        }
+    }
 }
 
 /// Row count at which grouped Q4 GEMM switches to the 64x4 tile.
@@ -677,6 +685,166 @@ pub fn gemm_q4_grouped_nt(
             w.scales.binding(),
             w.biases.binding(),
             a.binding(),
+            c.binding(),
+            blocks.binding(),
+        ],
+        &[&u32_bytes(k), &u32_bytes(n), &u32_bytes(w.group_size)],
+        Grid::Threadgroups {
+            groups: (n_blocks, 1, 1),
+            threadgroup: (32 * tile.simdgroups(), 1, 1),
+        },
+    )
+}
+
+/// Whether the INT8/UINT8 16x16x16 cooperative-matrix grouped Q4 MoE path is
+/// enabled for this context. Capability-gated on `ctx.matrix16_int8()`;
+/// `LILY_INT8_MOE=0` forces the BF16 grouped path for A/B comparisons.
+#[cfg(target_os = "linux")]
+pub fn int8_moe_enabled(ctx: &MetalContext) -> bool {
+    ctx.matrix16_int8() && std::env::var_os("LILY_INT8_MOE").as_deref() != Some("0".as_ref())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn int8_moe_enabled(_ctx: &MetalContext) -> bool {
+    false
+}
+
+/// Splits a packed INT8-activation buffer (`>= s * k * 5 / 4` bytes) into its
+/// `(aq, meta)` GPU bindings: `s * k` bytes of `MAT_I8_G32` codes followed by
+/// `s * (k / 32) * 8` bytes of `vec2(sx, xsum)` metadata.
+#[cfg(target_os = "linux")]
+fn i8_g32_bindings<'a>(
+    packed: &'a Tensor,
+    s: usize,
+    k: usize,
+) -> Result<((&'a crate::metal::GpuBuffer, usize), (&'a crate::metal::GpuBuffer, usize))> {
+    ensure!(k.is_multiple_of(64), "INT8 g32 activations require K % 64 == 0 (got {k})");
+    let aq_bytes = s.checked_mul(k).ok_or_else(|| anyhow::anyhow!("aq_bytes overflow"))?;
+    let meta_bytes = (aq_bytes / 32) * 8;
+    let total = aq_bytes + meta_bytes;
+    ensure!(
+        packed.byte_len() >= total,
+        "INT8 g32 buffer holds {} bytes, needs {total} for [{s}, {k}]",
+        packed.byte_len()
+    );
+    let (buf, off) = packed.binding();
+    ensure!(off.is_multiple_of(8), "INT8 g32 buffer offset {off} not 8-byte aligned");
+    Ok(((buf, off), (buf, off + aq_bytes)))
+}
+
+/// Quantizes BF16 `x [s, k]` into packed `MAT_I8_G32` codes + `(sx, xsum)`
+/// metadata inside `out` (`>= s * k * 5 / 4` bytes).
+#[cfg(target_os = "linux")]
+pub fn quant_bf16_to_i8_g32(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    ensure!(x.dtype() == DType::BF16 && x.shape().len() == 2, "x must be 2D BF16");
+    let (s, k) = (x.shape()[0], x.shape()[1]);
+    let (aq, meta) = i8_g32_bindings(out, s, k)?;
+    let pipeline = ctx.pipeline("quant_bf16_to_i8_g32", SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[x.binding(), aq, meta],
+        &[&u32_bytes(s), &u32_bytes(k)],
+        Grid::Threadgroups {
+            groups: ((k / 32).div_ceil(4), s, 1),
+            threadgroup: (128, 1, 1),
+        },
+    )
+}
+
+/// Fused gather (`x[ids[r]]`) + per-32 INT8 quantization into `out`.
+#[cfg(target_os = "linux")]
+pub fn gather_quant_i8_g32(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    ids: &Tensor,
+    out: &Tensor,
+    s: usize,
+    k: usize,
+) -> Result<()> {
+    ensure!(x.dtype() == DType::BF16 && ids.dtype() == DType::U32, "bad dtypes");
+    let (aq, meta) = i8_g32_bindings(out, s, k)?;
+    let pipeline = ctx.pipeline("gather_quant_i8_g32", SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[x.binding(), ids.binding(), aq, meta],
+        &[&u32_bytes(s), &u32_bytes(k)],
+        Grid::Threadgroups {
+            groups: ((k / 32).div_ceil(4), s, 1),
+            threadgroup: (128, 1, 1),
+        },
+    )
+}
+
+/// Fused `silu(gate) * up` + per-32 INT8 quantization into `out`.
+#[cfg(target_os = "linux")]
+pub fn silu_mul_quant_i8_g32(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &Tensor,
+    up: &Tensor,
+    out: &Tensor,
+    s: usize,
+    k: usize,
+) -> Result<()> {
+    ensure!(gate.dtype() == DType::BF16 && up.dtype() == DType::BF16, "bad dtypes");
+    let (aq, meta) = i8_g32_bindings(out, s, k)?;
+    let pipeline = ctx.pipeline("silu_mul_quant_i8_g32", SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[gate.binding(), up.binding(), aq, meta],
+        &[&u32_bytes(s), &u32_bytes(k)],
+        Grid::Threadgroups {
+            groups: ((k / 32).div_ceil(4), s, 1),
+            threadgroup: (128, 1, 1),
+        },
+    )
+}
+
+/// Block-mapped grouped Q4 GEMM using 16x16x16 `SINT8 x UINT8 -> SINT32`
+/// cooperative matrices over packed `MAT_I8_G32` activations in `a_packed`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_q4_grouped_i8_nt(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a_packed: &Tensor,
+    s: usize,
+    w: &QuantWeights,
+    c: &Tensor,
+    blocks: &Tensor,
+    n_blocks: usize,
+    tile: MoeTile,
+) -> Result<()> {
+    let (_, k) = check_quant(w)?;
+    ensure!(
+        ctx.matrix16_int8(),
+        "grouped INT8 GEMM requires 16x16x16 INT8/UINT8 cooperative matrices"
+    );
+    ensure!(
+        w.bits == 4 && w.group_size == 64 && k.is_multiple_of(64),
+        "grouped INT8 GEMM needs 4-bit group-64 weights and K % 64 == 0"
+    );
+    let n = c.shape()[1];
+    ensure!(c.shape() == [s, n], "C shape {:?} != [{s}, {n}]", c.shape());
+    ensure!(n.is_multiple_of(64), "grouped INT8 GEMM needs N % 64 == 0 (got {n})");
+    ensure!(blocks.dtype() == DType::U32, "block map must be U32");
+    ensure!(blocks.numel() >= n_blocks * 4 && n_blocks > 0, "bad block map");
+    let (aq, meta) = i8_g32_bindings(a_packed, s, k)?;
+    let pipeline = ctx.pipeline(tile.nax_i8_kernel(), SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            w.codes.binding(),
+            w.scales.binding(),
+            w.biases.binding(),
+            aq,
+            meta,
             c.binding(),
             blocks.binding(),
         ],

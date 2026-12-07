@@ -178,6 +178,106 @@ fn gemm_q4_grouped_matches_cpu() {
     }
 }
 
+/// INT8/UINT8 16x16x16 cooperative-matrix grouped Q4 GEMM vs exact CPU
+/// dequantized reference (and vs quantized-activation CPU reference).
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_q4_grouped_i8_matches_cpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(37);
+    for (k, n_per) in [(64, 64), (2048, 64), (512, 128)] {
+        for tile in [MoeTile::T32Sg4, MoeTile::T64Sg4] {
+            let counts = [0usize, 3, 32, 33, 72];
+            let e = counts.len();
+            let s: usize = counts.iter().sum();
+            let a: Vec<f32> = (0..s * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let (w, w_deq) = random_quant(&ctx, &mut rng, e * n_per, k);
+
+            let mut blocks: Vec<u32> = Vec::new();
+            let mut base = 0u32;
+            for (expert, &t) in counts.iter().enumerate() {
+                for m0 in (0..t as u32).step_by(tile.rows()) {
+                    for n0 in (0..n_per as u32).step_by(64) {
+                        blocks.extend_from_slice(&[
+                            base + m0,
+                            (expert * n_per) as u32 + n0,
+                            n0,
+                            base + t as u32,
+                        ]);
+                    }
+                }
+                base += t as u32;
+            }
+
+            let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[s, k]).expect("a");
+            let ta_i8 = Tensor::zeros(&ctx, &[s, k], DType::BF16).expect("a_i8");
+            let tc = Tensor::zeros(&ctx, &[s, n_per], DType::BF16).expect("c");
+            let tblocks = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&blocks),
+                &[blocks.len()],
+                DType::U32,
+            )
+            .expect("blocks");
+
+            let pass = ctx.begin().expect("pass");
+            quant_bf16_to_i8_g32(&ctx, &pass, &ta, &ta_i8).expect("quant a");
+            pass.level_barrier(&[&ta_i8]).expect("barrier");
+            gemm_q4_grouped_i8_nt(
+                &ctx,
+                &pass,
+                &ta_i8,
+                s,
+                &w,
+                &tc,
+                &tblocks,
+                blocks.len() / 4,
+                tile,
+            )
+            .expect("i8 grouped gemm");
+            pass.commit_wait().expect("commit");
+
+            // Exact CPU reference of the per-32 quantized activation dot product:
+            let ar = cpu_ref::round_bf16(&a);
+            let mut ar_q = vec![0f32; s * k];
+            for r in 0..s {
+                for g in 0..(k / 32) {
+                    let sl = &ar[r * k + g * 32..r * k + (g + 1) * 32];
+                    let amax = sl.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                    let sx = amax / 127.0;
+                    let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                    for j in 0..32 {
+                        let q = (sl[j] * inv).round_ties_even().clamp(-127.0, 127.0);
+                        ar_q[r * k + g * 32 + j] = q * sx;
+                    }
+                }
+            }
+            let mut expected = vec![0f32; s * n_per];
+            let mut base = 0usize;
+            for (expert, &t) in counts.iter().enumerate() {
+                if t == 0 {
+                    continue;
+                }
+                let sub = cpu_ref::gemm_nt(
+                    &ar_q[base * k..(base + t) * k],
+                    &w_deq[expert * n_per * k..(expert + 1) * n_per * k],
+                    t,
+                    k,
+                    n_per,
+                );
+                expected[base * n_per..(base + t) * n_per].copy_from_slice(&sub);
+                base += t;
+            }
+            // Note: bias term uses exact unquantized xsum while weight q*s uses
+            // quantized x, so vs pure ar_q*w_deq it matches within ~2e-2 + bf16 ulp.
+            cpu_ref::assert_close(&tc.to_f32().expect("read"), &expected, 8e-2, 3e-2);
+        }
+    }
+}
+
 /// Host block map at row-tile height `t`, mirroring the production
 /// router exactly: each expert emits ceil(r/t) fixed-height tiles (the
 /// last m_end-clipped at the expert boundary) x n_per/64 column tiles,

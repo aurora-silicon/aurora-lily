@@ -919,6 +919,23 @@ pub(crate) fn prefill_moe(
         tile.rows(),
     )?;
     pass.level_barrier(&[&ms.ids_sorted, &ms.offsets, &ms.tile_offsets, &ms.slot_of])?;
+    #[cfg(target_os = "linux")]
+    let use_i8_grouped = quant::int8_moe_enabled(ctx)
+        && h.is_multiple_of(64)
+        && inter.is_multiple_of(64)
+        && moe_w.expert_gate.affine().is_ok_and(|w| w.bits == 4 && w.group_size == 64)
+        && moe_w.expert_up.affine().is_ok_and(|w| w.bits == 4 && w.group_size == 64)
+        && moe_w.expert_down.affine().is_ok_and(|w| w.bits == 4 && w.group_size == 64);
+    #[cfg(not(target_os = "linux"))]
+    let use_i8_grouped = false;
+
+    #[cfg(target_os = "linux")]
+    if use_i8_grouped {
+        quant::gather_quant_i8_g32(ctx, pass, io.x, &ms.ids_sorted, &ms.gx, s_slots, h)?;
+    } else {
+        gather_rows_bf16(ctx, pass, io.x, &ms.ids_sorted, &ms.gx)?;
+    }
+    #[cfg(not(target_os = "linux"))]
     gather_rows_bf16(ctx, pass, io.x, &ms.ids_sorted, &ms.gx)?;
     moe::moe_build_blocks(
         ctx,
@@ -946,39 +963,118 @@ pub(crate) fn prefill_moe(
 
     let nb_gu = ms.tile_capacity * (inter / 64);
     let nb_dn = ms.tile_capacity * (h / 64);
-    quant::gemm_q4_grouped_nt(
-        ctx,
-        pass,
-        &ms.gx,
-        moe_w.expert_gate.affine()?,
-        &ms.eg,
-        &ms.blocks_gu,
-        nb_gu,
-        tile,
-    )?;
-    quant::gemm_q4_grouped_nt(
-        ctx,
-        pass,
-        &ms.gx,
-        moe_w.expert_up.affine()?,
-        &ms.eu,
-        &ms.blocks_gu,
-        nb_gu,
-        tile,
-    )?;
-    pass.level_barrier(&[&ms.eg, &ms.eu])?;
-    silu_mul_bf16(ctx, pass, &ms.eg, &ms.eu, &ms.ea)?;
-    pass.level_barrier(&[&ms.ea])?;
-    quant::gemm_q4_grouped_nt(
-        ctx,
-        pass,
-        &ms.ea,
-        moe_w.expert_down.affine()?,
-        &ms.ed,
-        &ms.blocks_dn,
-        nb_dn,
-        tile,
-    )?;
+    #[cfg(target_os = "linux")]
+    if use_i8_grouped {
+        quant::gemm_q4_grouped_i8_nt(
+            ctx,
+            pass,
+            &ms.gx,
+            s_slots,
+            moe_w.expert_gate.affine()?,
+            &ms.eg,
+            &ms.blocks_gu,
+            nb_gu,
+            tile,
+        )?;
+        quant::gemm_q4_grouped_i8_nt(
+            ctx,
+            pass,
+            &ms.gx,
+            s_slots,
+            moe_w.expert_up.affine()?,
+            &ms.eu,
+            &ms.blocks_gu,
+            nb_gu,
+            tile,
+        )?;
+        pass.level_barrier(&[&ms.eg, &ms.eu])?;
+        quant::silu_mul_quant_i8_g32(
+            ctx, pass, &ms.eg, &ms.eu, &ms.ea, s_slots, inter,
+        )?;
+        pass.level_barrier(&[&ms.ea])?;
+        quant::gemm_q4_grouped_i8_nt(
+            ctx,
+            pass,
+            &ms.ea,
+            s_slots,
+            moe_w.expert_down.affine()?,
+            &ms.ed,
+            &ms.blocks_dn,
+            nb_dn,
+            tile,
+        )?;
+    } else {
+        quant::gemm_q4_grouped_nt(
+            ctx,
+            pass,
+            &ms.gx,
+            moe_w.expert_gate.affine()?,
+            &ms.eg,
+            &ms.blocks_gu,
+            nb_gu,
+            tile,
+        )?;
+        quant::gemm_q4_grouped_nt(
+            ctx,
+            pass,
+            &ms.gx,
+            moe_w.expert_up.affine()?,
+            &ms.eu,
+            &ms.blocks_gu,
+            nb_gu,
+            tile,
+        )?;
+        pass.level_barrier(&[&ms.eg, &ms.eu])?;
+        silu_mul_bf16(ctx, pass, &ms.eg, &ms.eu, &ms.ea)?;
+        pass.level_barrier(&[&ms.ea])?;
+        quant::gemm_q4_grouped_nt(
+            ctx,
+            pass,
+            &ms.ea,
+            moe_w.expert_down.affine()?,
+            &ms.ed,
+            &ms.blocks_dn,
+            nb_dn,
+            tile,
+        )?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = use_i8_grouped;
+        quant::gemm_q4_grouped_nt(
+            ctx,
+            pass,
+            &ms.gx,
+            moe_w.expert_gate.affine()?,
+            &ms.eg,
+            &ms.blocks_gu,
+            nb_gu,
+            tile,
+        )?;
+        quant::gemm_q4_grouped_nt(
+            ctx,
+            pass,
+            &ms.gx,
+            moe_w.expert_up.affine()?,
+            &ms.eu,
+            &ms.blocks_gu,
+            nb_gu,
+            tile,
+        )?;
+        pass.level_barrier(&[&ms.eg, &ms.eu])?;
+        silu_mul_bf16(ctx, pass, &ms.eg, &ms.eu, &ms.ea)?;
+        pass.level_barrier(&[&ms.ea])?;
+        quant::gemm_q4_grouped_nt(
+            ctx,
+            pass,
+            &ms.ea,
+            moe_w.expert_down.affine()?,
+            &ms.ed,
+            &ms.blocks_dn,
+            nb_dn,
+            tile,
+        )?;
+    }
     // Both chains are complete: the routed rows are in `ed`, the shared
     // expert in `shared_out`; one pass combines and adds them.
     pass.level_barrier(&[&ms.ed, &ms.shared_out])?;
