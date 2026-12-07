@@ -364,7 +364,7 @@ impl<M: LanguageModel> Row<'_, M> {
         generator: &Generator,
         shutdown_cancel: bool,
     ) -> Result<()> {
-        let stop = generator.stop_tokens().contains(&token);
+        let stop = !self.req.p.ignore_eos && generator.stop_tokens().contains(&token);
         let action = match &self.req.thinking {
             Some(control) => ThinkingHook { control, tokenizer: generator.tokenizer() }
                 .decide(token, stop)?,
@@ -1017,6 +1017,7 @@ impl<M: LanguageModel> Engine<M> {
                 max_tokens: p.max_tokens,
                 sampling: &p.sampling,
                 stop_tokens: &[],
+                ignore_eos: p.ignore_eos,
                 drafts: *drafts,
                 thinking: thinking.as_ref(),
             };

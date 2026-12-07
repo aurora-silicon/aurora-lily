@@ -687,3 +687,65 @@ fn qwen4_medium_effort_keeps_medium_budget_across_cli_request_and_kwargs() {
         (Some(16000), "xhigh".into())
     );
 }
+
+#[test]
+fn ignore_eos_defaults_to_false_and_propagates_on_chat_and_completions() {
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": {
+            "type": "WordLevel",
+            "vocab": {"a": 0, " ": 1},
+            "unk_token": " "
+        },
+        "pre_tokenizer": {
+            "type": "Split",
+            "pattern": {"Regex": "."},
+            "behavior": "Isolated",
+            "invert": false
+        },
+        "decoder": {"type": "Fuse"}
+    })
+    .to_string();
+    let inner = tokenizers::Tokenizer::from_bytes(tok_json.as_bytes()).unwrap();
+    let tok = Tokenizer::new(
+        inner,
+        &serde_json::Value::Null,
+        "{{ messages[0].content }}".into(),
+    )
+    .unwrap();
+    let defaults = Defaults {
+        sampling: SamplingParams::greedy(),
+        thinking: false,
+        reasoning_effort: None,
+        thinking_controls: ThinkingDefaults::default(),
+    };
+    let images = ImagePolicy::unavailable("none");
+
+    let chat_default: ChatRequest = serde_json::from_value(
+        serde_json::json!({"messages": [{"role": "user", "content": "a"}]}),
+    )
+    .unwrap();
+    assert!(
+        !prepare_chat(chat_default, &tok, &defaults, 4096, &images).unwrap().ignore_eos
+    );
+
+    let chat_true: ChatRequest = serde_json::from_value(serde_json::json!({
+        "messages": [{"role": "user", "content": "a"}],
+        "ignore_eos": true,
+    }))
+    .unwrap();
+    assert!(
+        prepare_chat(chat_true, &tok, &defaults, 4096, &images).unwrap().ignore_eos
+    );
+
+    let cmpl_default: CompletionRequest =
+        serde_json::from_value(serde_json::json!({"prompt": "a"})).unwrap();
+    assert!(
+        !prepare_completion(cmpl_default, &tok, &defaults, 4096).unwrap().ignore_eos
+    );
+
+    let cmpl_true: CompletionRequest =
+        serde_json::from_value(serde_json::json!({"prompt": "a", "ignore_eos": true}))
+            .unwrap();
+    assert!(prepare_completion(cmpl_true, &tok, &defaults, 4096).unwrap().ignore_eos);
+}

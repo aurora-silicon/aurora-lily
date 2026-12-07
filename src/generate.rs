@@ -66,6 +66,10 @@ pub struct GenerateOptions<'a> {
     pub sampling: &'a SamplingParams,
     /// Ids that end the generation, in addition to the tokenizer's.
     pub stop_tokens: &'a [u32],
+    /// Ignore the model/tokenizer EOS stop tokens (`Generator::stop_tokens`)
+    /// and keep decoding until `max_tokens`, a caller stop token in
+    /// `stop_tokens`, or the callback stops the generation.
+    pub ignore_eos: bool,
     /// Draft tokens per speculative step (capped by the model; `0` decodes
     /// one token per step).
     pub drafts: usize,
@@ -617,7 +621,8 @@ impl Generator {
 
     /// Whether `token` ends a generation under `options`.
     pub fn is_stop(&self, token: u32, options: &GenerateOptions<'_>) -> bool {
-        self.stop_tokens.contains(&token) || options.stop_tokens.contains(&token)
+        (!options.ignore_eos && self.stop_tokens.contains(&token))
+            || options.stop_tokens.contains(&token)
     }
 
     /// The thinking control of `options` with this tokenizer, if it has one.
@@ -931,8 +936,7 @@ impl Generator {
         parked_draw: &mut Option<u32>,
     ) -> Result<LoopExit> {
         let params = options.sampling;
-        let is_stop =
-            |t: u32| self.stop_tokens.contains(&t) || options.stop_tokens.contains(&t);
+        let is_stop = |t: u32| self.is_stop(t, options);
         let read_slot = |slot: usize| -> Result<u32> {
             Ok(scratch.next_token().view(slot, &[1])?.to_u32()?[0])
         };

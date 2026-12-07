@@ -136,3 +136,38 @@ fn every_insertion_stops_exactly_at_max_tokens() {
         }
     }
 }
+
+#[test]
+fn ignore_eos_skips_model_stop_tokens_but_keeps_explicit_stops() {
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": {
+            "type": "WordLevel",
+            "vocab": {"a": 0, "<eos>": 99, "<custom>": 100},
+            "unk_token": "a"
+        }
+    })
+    .to_string();
+    let inner = tokenizers::Tokenizer::from_bytes(tok_json.as_bytes()).unwrap();
+    let tokenizer =
+        Tokenizer::new(inner, &serde_json::Value::Null, String::new()).unwrap();
+    let generator = Generator { tokenizer, stop_tokens: vec![99] };
+    let greedy = SamplingParams::greedy();
+
+    let normal = GenerateOptions {
+        max_tokens: 16,
+        sampling: &greedy,
+        stop_tokens: &[100],
+        ignore_eos: false,
+        drafts: 0,
+        thinking: None,
+    };
+    assert!(generator.is_stop(99, &normal));
+    assert!(generator.is_stop(100, &normal));
+    assert!(!generator.is_stop(0, &normal));
+
+    let ignored = GenerateOptions { ignore_eos: true, ..normal };
+    assert!(!generator.is_stop(99, &ignored));
+    assert!(generator.is_stop(100, &ignored));
+    assert!(!generator.is_stop(0, &ignored));
+}
