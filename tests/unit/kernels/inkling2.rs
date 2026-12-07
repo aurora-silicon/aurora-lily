@@ -3448,3 +3448,30 @@ fn sgemm_moe_m8_recovers_fp32_overflow() {
         assert_eq!(got_nv[r * qn], 48.0, "row {r} NVFP4 partial-sum overflow recovery failed");
     }
 }
+
+#[test]
+fn draft_head_q4_0_argmax_zero_weights_stay_exact() {
+    let ctx = MetalContext::new().unwrap();
+    // Two Q4_0 rows of K=32 with all packed nibbles == 8 (dequantized zero)
+    // and different scales (1.0 vs 2.0), plus cancelling activations with a
+    // tiny perturbation at index 4. Both rows must score exact 0.0 so greedy
+    // argmax selects row 0.
+    let mut raw = vec![0x88u8; 2 * 18];
+    raw[0..2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+    raw[18..20].copy_from_slice(&half::f16::from_f32(2.0).to_le_bytes());
+    let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q4_0, 32, 2).unwrap();
+    let mut x = vec![0.0f32; 32];
+    x[0] = 1.0;
+    x[4] = f32::from_bits(0x3300_0000); // 2^-25
+    x[16] = -1.0;
+    let tx = Tensor::from_f32(&ctx, &x, &[32]).unwrap();
+    let part_val = Tensor::zeros(&ctx, &[1], DType::F32).unwrap();
+    let part_idx = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
+    let out_tok = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
+    run(&ctx, |p| {
+        draft_head_q4_0_argmax(&ctx, p, &tx, &w, &part_val, &part_idx, &out_tok, 2)
+            .unwrap();
+    });
+    assert_eq!(part_val.to_f32().unwrap()[0], 0.0);
+    assert_eq!(out_tok.to_u32().unwrap()[0], 0);
+}

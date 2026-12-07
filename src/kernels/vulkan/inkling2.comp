@@ -6802,31 +6802,31 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I2Q
 shared float dhq4_bv[4];
 shared uint dhq4_bi[4];
 
-float dhq4_dot_xv(uint64_t b, in vec4 xv[8], float xsum8) {
+float dhq4_dot_xv(uint64_t b, in vec4 xv[8]) {
     const float d = unpackHalf2x16(uint(U16(b).v[0])).x;
     const u16vec4 p0 = I2Q4Pairs(b + 2u).v[0];
     const u16vec4 p1 = I2Q4Pairs(b + 2u).v[1];
     vec4 s = vec4(0.0);
-#define DHQ4_Q(w0, w1, q)                                                                   \
-    {                                                                                       \
-        const vec4 lo = vec4(float((w0) & 15u), float(((w0) >> 8u) & 15u),                  \
-                             float((w1) & 15u), float(((w1) >> 8u) & 15u));                 \
-        const vec4 hi = vec4(float(((w0) >> 4u) & 15u), float((w0) >> 12u),                 \
-                             float(((w1) >> 4u) & 15u), float((w1) >> 12u));                \
-        s = fma(lo, xv[(q)], s);                                                            \
-        s = fma(hi, xv[(q) + 4u], s);                                                       \
+#define DHQ4_Q(w0, w1, q)                                                                     \
+    {                                                                                         \
+        const vec4 lo = vec4(float(int((w0) & 15u) - 8), float(int(((w0) >> 8u) & 15u) - 8),  \
+                             float(int((w1) & 15u) - 8), float(int(((w1) >> 8u) & 15u) - 8)); \
+        const vec4 hi = vec4(float(int(((w0) >> 4u) & 15u) - 8), float(int((w0) >> 12u) - 8), \
+                             float(int(((w1) >> 4u) & 15u) - 8), float(int((w1) >> 12u) - 8)); \
+        s = fma(lo, xv[(q)], s);                                                              \
+        s = fma(hi, xv[(q) + 4u], s);                                                         \
     }
     DHQ4_Q(uint(p0.x), uint(p0.y), 0u)
     DHQ4_Q(uint(p0.z), uint(p0.w), 1u)
     DHQ4_Q(uint(p1.x), uint(p1.y), 2u)
     DHQ4_Q(uint(p1.z), uint(p1.w), 3u)
 #undef DHQ4_Q
-    return d * (((s.x + s.y) + (s.z + s.w)) - xsum8);
+    return d * ((s.x + s.y) + (s.z + s.w));
 }
 
 void main() {
     // 128 threads (4 subgroups x 4 lane-groups x 2 weight rows = 32 rows/WG):
-    // shares X loads and -8*sum(x) across 2 weight rows, uses vec4 FMA, 3-shuffle reduce.
+    // shares X loads across 2 weight rows, keeps signed (q - 8) exact for zero weights.
     const uint wg = gl_WorkGroupID.x;
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
@@ -6850,15 +6850,12 @@ void main() {
         for (uint t = lane_t; t < tasks; t += 8u) {
             const uint64_t xt = X + uint64_t(t) * 128u;
             vec4 xv[8];
-            vec4 xsv = vec4(0.0);
             [[unroll]] for (uint q = 0u; q < 8u; q++) {
                 xv[q] = F32x4(xt + 16u * q).v[0];
-                xsv += xv[q];
             }
-            const float xsum8 = 8.0 * ((xsv.x + xsv.y) + (xsv.z + xsv.w));
             const uint64_t boff = uint64_t(t) * 18u;
-            acc0 += dhq4_dot_xv(r0 + boff, xv, xsum8);
-            if (has1) acc1 += dhq4_dot_xv(r1 + boff, xv, xsum8);
+            acc0 += dhq4_dot_xv(r0 + boff, xv);
+            if (has1) acc1 += dhq4_dot_xv(r1 + boff, xv);
         }
     }
     acc0 += subgroupShuffleXor(acc0, 4u);
