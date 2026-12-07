@@ -6148,3 +6148,76 @@ fn gemv_sets_mixed_q8_bf16_matches_separate() {
         assert_close(&y_bf1_mix.to_f32().unwrap(), &y_bf1_ref.to_f32().unwrap(), 1e-4, 1e-4);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn g16_gemv_q8_cancellation_and_overflow_match_base_order() {
+    let ctx = MetalContext::new().expect("metal context");
+    let (k, n) = (32usize, 32usize);
+    // One Q8_0 block per row: f16 scale 1.0 (0x3c00) and 32 weights of +1.
+    let mut raw_q8 = Vec::with_capacity(n * 34);
+    for _ in 0..n {
+        raw_q8.extend_from_slice(&0x3c00u16.to_le_bytes());
+        raw_q8.extend_from_slice(&[1u8; 32]);
+    }
+    let w_q8 = QWeight::from_bytes(&ctx, &raw_q8, GgmlType::Q8_0, k, n).unwrap();
+    let raw_bf = vec![0u8; n * k * 2];
+    let w_bf = QWeight::from_bytes(&ctx, &raw_bf, GgmlType::Bf16, k, n).unwrap();
+
+    let two_m24 = f32::from_bits(0x3380_0000); // 2^-24 (exact in BF16 and F32)
+    let two_127 = f32::from_bits(0x7f00_0000); // 2^127 (exact in BF16 and F32)
+
+    let mut w1 = vec![0.0f32; k];
+    w1[0] = 1.0;
+    w1[1] = two_m24;
+    w1[8] = -1.0;
+
+    let mut w2 = vec![0.0f32; k];
+    w2[0] = two_127;
+    w2[1] = two_127;
+    w2[8] = -two_127;
+    w2[9] = -two_127;
+    w2[2] = 1.0;
+
+    let mut w3 = vec![0.0f32; k];
+    w3[0] = two_127;
+    w3[4] = two_127;
+    w3[8] = -two_127;
+    w3[12] = -two_127;
+    w3[2] = 1.0;
+
+    let cases: &[(&str, &[f32], f32)] = &[
+        ("cancellation_2m24", &w1, two_m24),
+        ("overflow_cancel_lane01", &w2, 1.0),
+        ("overflow_cancel_s0_s1", &w3, 1.0),
+    ];
+
+    for &(label, vec_x, expected) in cases {
+        for m in [1usize, 2, 4, 5, 8] {
+            let mut x_all = Vec::with_capacity(m * k);
+            for _ in 0..m {
+                x_all.extend_from_slice(vec_x);
+            }
+            let tx = Tensor::from_f32_as_bf16(&ctx, &x_all, &[m, k]).unwrap();
+            let y_q8 = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+            let y_mix = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+            let y_bf = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+            run(&ctx, |p| {
+                gemv(&ctx, p, &w_q8, &tx, &y_q8, m).unwrap();
+                gemv_sets(&ctx, p, &tx, &[(&w_q8, &y_mix), (&w_bf, &y_bf)], m, k, None)
+                    .unwrap();
+            });
+            for (tag, got) in [("gemv", y_q8.to_f32().unwrap()), ("gemv_sets_mixed", y_mix.to_f32().unwrap())] {
+                for (idx, &v) in got.iter().enumerate() {
+                    assert_eq!(
+                        v.to_bits(),
+                        expected.to_bits(),
+                        "{label} m={m} {tag} idx={idx}: got {v} (0x{:08x}) expected {expected} (0x{:08x})",
+                        v.to_bits(),
+                        expected.to_bits()
+                    );
+                }
+            }
+        }
+    }
+}
