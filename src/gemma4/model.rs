@@ -936,6 +936,12 @@ impl Gemma4Model {
             m,
             pre,
         )?;
+        // Prompt runs share `sc.xb` across `proj_q8` / `proj` when
+        // `gemm_bx_takes` converts the input to bfloat16; finish reading
+        // `sc.xb` in gate/up before the router projection overwrites it.
+        if m > MAX_ROWS || (self.q8x && l.router.ty == crate::gguf::GgmlType::Q5K) {
+            pass.memory_barrier()?;
+        }
         self.proj(ctx, pass, sc, &[(&l.router, &sc.rlogits)], &sc.t, m)?;
         pass.memory_barrier()?;
         g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff)?;
