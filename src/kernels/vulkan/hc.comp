@@ -111,6 +111,36 @@ void main() {
 }
 #endif
 
+// Vectorized 8-bf16-per-thread hc_mix_bf16 for H % 8 == 0: 16-byte coalesced
+// loads/stores, bit-identical to hc_mix_bf16.
+#ifdef KERNEL_hc_mix_bf16_vec8
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint H = arg_u32(3), G = arg_u32(4);
+    uint h8 = H >> 3u;
+    uint i8 = thread_position_in_grid.x, r = thread_position_in_grid.y;
+    U32x4 up = U32x4(arg(0) + 2u * uint64_t(r) * uint64_t(G * H));
+    U32x4 hn = U32x4(arg(1) + 2u * uint64_t(r) * uint64_t(G * H));
+    precise vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
+    for (uint g = 0u; g < G; ++g) {
+        uint off = g * h8 + i8;
+        uvec4 uv = up.v[off];
+        uvec4 hv = hn.v[off];
+        vec4 lg0 = uintBitsToFloat(uvec4(uv.x << 16u, uv.x & 0xFFFF0000u, uv.y << 16u, uv.y & 0xFFFF0000u));
+        vec4 lg1 = uintBitsToFloat(uvec4(uv.z << 16u, uv.z & 0xFFFF0000u, uv.w << 16u, uv.w & 0xFFFF0000u));
+        vec4 hn0 = uintBitsToFloat(uvec4(hv.x << 16u, hv.x & 0xFFFF0000u, hv.y << 16u, hv.y & 0xFFFF0000u));
+        vec4 hn1 = uintBitsToFloat(uvec4(hv.z << 16u, hv.z & 0xFFFF0000u, hv.w << 16u, hv.w & 0xFFFF0000u));
+        vec4 g0 = vec4(1.0) / (vec4(1.0) + exp(-lg0));
+        vec4 g1 = vec4(1.0) / (vec4(1.0) + exp(-lg1));
+        acc0 = fma(g0, hn0, acc0);
+        acc1 = fma(g1, hn1, acc1);
+    }
+    float fg = float(G);
+    U32x4(arg(2) + 2u * uint64_t(r) * uint64_t(H)).v[i8] =
+        uvec4(hc_bf16x4(acc0 / fg), hc_bf16x4(acc1 / fg));
+}
+#endif
+
 #ifdef KERNEL_hc_inject_bf16
 void main() {
     if (!LILY_THREAD_IN_GRID) return;

@@ -104,6 +104,25 @@ pub fn hc_mix_bf16(
         mixed.numel() == rows * h && mixed.dtype() == DType::BF16,
         "mixed must be BF16 [rows, h]"
     );
+    if cfg!(target_os = "linux")
+        && h.is_multiple_of(8)
+        && up.binding().1.is_multiple_of(4)
+        && hn.binding().1.is_multiple_of(4)
+        && mixed.binding().1.is_multiple_of(4)
+    {
+        let h8 = h / 8;
+        let tg = if rows < 16 { 32 } else { TG };
+        let pipeline = ctx.pipeline("hc_mix_bf16_vec8", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[up.binding(), hn.binding(), mixed.binding()],
+            &[&u32_bytes(h), &u32_bytes(groups)],
+            Grid::Threads {
+                grid: (h8, rows, 1),
+                threadgroup: (tg.min(h8), 1, 1),
+            },
+        );
+    }
     let pipeline = ctx.pipeline("hc_mix_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,

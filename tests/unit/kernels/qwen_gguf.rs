@@ -3574,6 +3574,97 @@ fn hc_up_mix_prefill_bf16_matches_cpu() {
     }
 }
 
+/// Fused 8x8x8 BF16 cooperative-matrix prefill hyper-connection up-projection +
+/// stream mix (`hc_up_mix_prefill_m8`) matches the f32 CPU reference for Q8_0
+/// and BF16 weights across ragged row counts, `G < 4`, and scale-overflow
+/// replay.
+#[cfg(target_os = "linux")]
+#[test]
+fn hc_up_mix_prefill_m8_matches_cpu() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_bf16() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(7165);
+    for ty in [GgmlType::Q8_0, GgmlType::Bf16] {
+        for (m, h, g, r) in [
+            (17usize, 32usize, 4usize, 64usize),
+            (65, 64, 4, 256),
+            (33, 64, 3, 96),
+        ] {
+            let wide = g * h;
+            let (act_v, t_act) = bf16_input(&ctx, &mut rng, m * r);
+            let (hn_v, t_hn) = bf16_input(&ctx, &mut rng, m * wide);
+            let raw_up = random_blocks(&mut rng, ty, wide * r);
+            let w_up = QWeight::from_bytes(&ctx, &raw_up, ty, r, wide).unwrap();
+            let c_up = decode(ty, &raw_up);
+            let t_mixed = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+
+            run(&ctx, |p| {
+                hc_up_mix_prefill_m8(&ctx, p, &t_act, &w_up, &t_hn, &t_mixed, m, h, g)
+                    .unwrap();
+            });
+
+            let mut expect = vec![0f32; m * h];
+            for row in 0..m {
+                let a_row = &act_v[row * r..(row + 1) * r];
+                let h_row = &hn_v[row * wide..(row + 1) * wide];
+                for j in 0..h {
+                    let mut acc = 0f32;
+                    for s in 0..g {
+                        let idx = s * h + j;
+                        let logit = round_bf16(dot(&c_up[idx * r..(idx + 1) * r], a_row));
+                        let sig = 1.0 / (1.0 + (-logit).exp());
+                        acc += sig * h_row[idx];
+                    }
+                    expect[row * h + j] = round_bf16(acc / g as f32);
+                }
+            }
+            assert_close(&t_mixed.to_f32().unwrap(), &expect, 2e-2, 2e-2);
+        }
+    }
+}
+
+/// Fused 8x8x8 BF16 cooperative-matrix prefill hyper-connection down-projection
+/// + scaled SiLU (`hc_down_silu_prefill_m8`, 32x128 tile) matches the f32 CPU
+/// reference for Q8_0 and BF16 weights across ragged M and R shapes.
+#[cfg(target_os = "linux")]
+#[test]
+fn hc_down_silu_prefill_m8_matches_cpu() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_bf16() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(7166);
+    for ty in [GgmlType::Q8_0, GgmlType::Bf16] {
+        for (m, r, k, inv_g) in [
+            (17usize, 130usize, 128usize, 0.25f32),
+            (65, 256, 512, 0.25f32),
+        ] {
+            let (hn_v, t_hn) = bf16_input(&ctx, &mut rng, m * k);
+            let raw_down = random_blocks(&mut rng, ty, r * k);
+            let w_down = QWeight::from_bytes(&ctx, &raw_down, ty, k, r).unwrap();
+            let c_down = decode(ty, &raw_down);
+            let t_act = Tensor::zeros(&ctx, &[m, r], DType::BF16).unwrap();
+
+            run(&ctx, |p| {
+                hc_down_silu_prefill_m8(&ctx, p, &t_hn, &w_down, &t_act, m, inv_g)
+                    .unwrap();
+            });
+
+            let mut expect = vec![0f32; m * r];
+            for row in 0..m {
+                let h_row = &hn_v[row * k..(row + 1) * k];
+                for j in 0..r {
+                    let d = round_bf16(dot(&c_down[j * k..(j + 1) * k], h_row)) * inv_g;
+                    expect[row * r + j] = round_bf16(d / (1.0 + (-d).exp()));
+                }
+            }
+            assert_close(&t_act.to_f32().unwrap(), &expect, 2e-2, 2e-2);
+        }
+    }
+}
+
 /// 256-TG `Q8_0` decode/verify routed gate+up (`qg_g16_moe_gate_up2_q8_0`)
 /// matches the f32 CPU reference and is bit-exact across `m = 1..=4`.
 #[test]

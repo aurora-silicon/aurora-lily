@@ -3189,6 +3189,183 @@ pub fn hc_read_gguf(
     )
 }
 
+/// Fused prefill hyper-connection down projection + scaled SiLU on 8x8x8
+/// native BF16 cooperative matrices (`vulkan/qwen_gguf_m8.comp`) over Q8_0 or
+/// contiguous BF16 down weights using a 32x128 tile (128 threads, 4 subgroups)
+/// to saturate narrow `R`-column projections and skip the `out.down` round-trip.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn hc_down_silu_prefill_m8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    hn: &Tensor,
+    down: &QWeight,
+    out_act: &Tensor,
+    m: usize,
+    inv_g: f32,
+) -> Result<()> {
+    let (r, k) = (down.rows, down.cols);
+    ensure!(m > 0 && r > 0 && k > 0 && k.is_multiple_of(32), "hc prefill down m8 m={m} r={r} k={k}");
+    let kernel = match down.ty {
+        GgmlType::Q8_0 => "qg_hc_down_silu_prefill_q8_0_m8",
+        GgmlType::Bf16 => {
+            let row_bytes = k
+                .checked_mul(2)
+                .ok_or_else(|| anyhow::anyhow!("hc prefill down m8 row_bytes overflow"))?;
+            ensure!(
+                down.row_bytes == row_bytes,
+                "hc prefill down m8 BF16 must be contiguous"
+            );
+            "qg_hc_down_silu_prefill_bf16_m8"
+        }
+        other => anyhow::bail!("hc prefill down m8 unsupported type {other:?}"),
+    };
+    ensure!(
+        u32::try_from(m).is_ok()
+            && u32::try_from(r).is_ok()
+            && u32::try_from(k).is_ok()
+            && u32::try_from(down.row_bytes).is_ok(),
+        "hc prefill down m8 dimensions exceed u32"
+    );
+    let need_down_bytes = r
+        .checked_mul(down.row_bytes)
+        .ok_or_else(|| anyhow::anyhow!("hc prefill down m8 bytes overflow"))?;
+    ensure!(
+        down.t.byte_len() >= need_down_bytes,
+        "hc prefill down m8 buffer {} < {need_down_bytes}",
+        down.t.byte_len()
+    );
+    let need_hn = m.checked_mul(k).ok_or_else(|| anyhow::anyhow!("hc prefill hn overflow"))?;
+    let need_act = m.checked_mul(r).ok_or_else(|| anyhow::anyhow!("hc prefill act overflow"))?;
+    ensure!(hn.dtype() == DType::BF16 && hn.numel() >= need_hn, "hc prefill hn");
+    ensure!(out_act.dtype() == DType::BF16 && out_act.numel() >= need_act, "hc prefill act");
+    ensure!(
+        hn.binding().1.is_multiple_of(4) && out_act.binding().1.is_multiple_of(4),
+        "hc prefill down m8 requires 4-byte aligned hn/out_act bindings"
+    );
+    crate::kernels::ensure_disjoint(out_act, &down.t, "hc_down_silu_prefill_m8")?;
+    let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[hn.binding(), down.t.binding(), out_act.binding()],
+        &[
+            &u32_bytes(m),
+            &u32_bytes(r),
+            &u32_bytes(k),
+            &u32_bytes(down.row_bytes),
+            &inv_g.to_ne_bytes(),
+        ],
+        Grid::Threadgroups {
+            groups: (r.div_ceil(128), m.div_ceil(32), 1),
+            threadgroup: (128, 1, 1),
+        },
+    )
+}
+
+/// Fused prefill hyper-connection up projection + sigmoid stream mix on
+/// 8x8x8 native BF16 cooperative matrices (`vulkan/qwen_gguf_m8.comp`) over
+/// Q8_0 or contiguous BF16 up weights, avoiding the `[M, G * H]` intermediate
+/// DRAM write and read.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn hc_up_mix_prefill_m8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    act: &Tensor,
+    up: &QWeight,
+    hyper_n: &Tensor,
+    mixed: &Tensor,
+    m: usize,
+    h: usize,
+    g: usize,
+) -> Result<()> {
+    let r = up.cols;
+    ensure!(m > 0 && g > 0 && g <= 4, "hc prefill up m8 m={m} g={g}");
+    let kernel = match up.ty {
+        GgmlType::Q8_0 => "qg_hc_up_mix_prefill_q8_0_m8",
+        GgmlType::Bf16 => {
+            let row_bytes = r
+                .checked_mul(2)
+                .ok_or_else(|| anyhow::anyhow!("hc prefill up m8 row_bytes overflow"))?;
+            ensure!(
+                up.row_bytes == row_bytes,
+                "hc prefill up m8 BF16 must be contiguous"
+            );
+            "qg_hc_up_mix_prefill_bf16_m8"
+        }
+        other => anyhow::bail!("hc prefill up m8 unsupported type {other:?}"),
+    };
+    let wide = g
+        .checked_mul(h)
+        .ok_or_else(|| anyhow::anyhow!("hc prefill up m8 wide overflow"))?;
+    ensure!(
+        h > 0
+            && h.is_multiple_of(32)
+            && r > 0
+            && r.is_multiple_of(32)
+            && up.rows == wide,
+        "hc prefill up m8 shapes H={h} G={g} R={r} rows={}",
+        up.rows
+    );
+    ensure!(
+        u32::try_from(m).is_ok()
+            && u32::try_from(h).is_ok()
+            && u32::try_from(g).is_ok()
+            && u32::try_from(r).is_ok()
+            && u32::try_from(wide).is_ok()
+            && u32::try_from(up.row_bytes).is_ok(),
+        "hc prefill up m8 dimensions exceed u32"
+    );
+    let need_up_bytes = up
+        .rows
+        .checked_mul(up.row_bytes)
+        .ok_or_else(|| anyhow::anyhow!("hc prefill up m8 bytes overflow"))?;
+    ensure!(
+        up.t.byte_len() >= need_up_bytes,
+        "hc prefill up m8 buffer {} < {need_up_bytes}",
+        up.t.byte_len()
+    );
+    let need_act =
+        m.checked_mul(r).ok_or_else(|| anyhow::anyhow!("hc prefill act overflow"))?;
+    let need_hn = m
+        .checked_mul(wide)
+        .ok_or_else(|| anyhow::anyhow!("hc prefill hyper_n overflow"))?;
+    let need_mixed =
+        m.checked_mul(h).ok_or_else(|| anyhow::anyhow!("hc prefill mixed overflow"))?;
+    ensure!(act.dtype() == DType::BF16 && act.numel() >= need_act, "hc prefill act");
+    ensure!(
+        hyper_n.dtype() == DType::BF16 && hyper_n.numel() >= need_hn,
+        "hc prefill hyper_n"
+    );
+    ensure!(
+        mixed.dtype() == DType::BF16 && mixed.numel() >= need_mixed,
+        "hc prefill mixed"
+    );
+    ensure!(
+        act.binding().1.is_multiple_of(4)
+            && hyper_n.binding().1.is_multiple_of(4)
+            && mixed.binding().1.is_multiple_of(4),
+        "hc prefill up m8 requires 4-byte aligned act/hyper_n/mixed bindings"
+    );
+    crate::kernels::ensure_disjoint(mixed, &up.t, "hc_up_mix_prefill_m8")?;
+    let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[act.binding(), up.t.binding(), hyper_n.binding(), mixed.binding()],
+        &[
+            &u32_bytes(m),
+            &u32_bytes(h),
+            &u32_bytes(g),
+            &u32_bytes(r),
+            &u32_bytes(up.row_bytes),
+        ],
+        Grid::Threadgroups {
+            groups: (h / 32, m.div_ceil(64), 1),
+            threadgroup: (256, 1, 1),
+        },
+    )
+}
+
 /// Fused prefill hyper-connection up projection + sigmoid stream mix on the
 /// matrix units (`vulkan/qwen_gguf_gemm.comp`) over contiguous BF16 up
 /// weights, avoiding the `[M, G * H]` intermediate write and read.

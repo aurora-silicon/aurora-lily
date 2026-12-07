@@ -65,8 +65,8 @@ pub fn pack_f32_to_f16(
         &[src.binding(), (dst, 0)],
         &[&u32_bytes(m), &u32_bytes(channels), &u32_bytes(row_stride_u16)],
         Grid::Threadgroups {
-            groups: (channels.div_ceil(16), m.div_ceil(16), 1),
-            threadgroup: (16, 16, 1),
+            groups: (channels.div_ceil(32), m.div_ceil(32), 1),
+            threadgroup: (8, 32, 1),
         },
     )
 }
@@ -223,8 +223,8 @@ pub fn unpack_f16_to_f32(
             &u32_bytes(ch_offset),
         ],
         Grid::Threadgroups {
-            groups: (m.div_ceil(16), out_channels.div_ceil(16), 1),
-            threadgroup: (16, 16, 1),
+            groups: (m.div_ceil(32), out_channels.div_ceil(32), 1),
+            threadgroup: (8, 32, 1),
         },
     )
 }
@@ -274,8 +274,8 @@ pub fn pack_bf16_to_f16(
         &[src.binding(), (dst, 0)],
         &[&u32_bytes(m), &u32_bytes(channels), &u32_bytes(row_stride_u16)],
         Grid::Threadgroups {
-            groups: (channels.div_ceil(16), m.div_ceil(16), 1),
-            threadgroup: (16, 16, 1),
+            groups: (channels.div_ceil(32), m.div_ceil(32), 1),
+            threadgroup: (8, 32, 1),
         },
     )
 }
@@ -334,8 +334,8 @@ pub fn unpack_f16_to_bf16(
             &u32_bytes(ch_offset),
         ],
         Grid::Threadgroups {
-            groups: (m.div_ceil(16), out_channels.div_ceil(16), 1),
-            threadgroup: (16, 16, 1),
+            groups: (m.div_ceil(32), out_channels.div_ceil(32), 1),
+            threadgroup: (8, 32, 1),
         },
     )
 }

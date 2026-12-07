@@ -4602,8 +4602,29 @@ impl Qwen4ExpModel {
                 )?;
                 pass.level_barrier(&[&out.hn, &out.inj])?;
             }
-            project_mat(ctx, pass, &out.hn, &hc.down, &out.down, dequant)?;
-            pass.level_barrier(&[&out.down])?;
+            if let Some((down, _, _)) = hc.gguf_parts()
+                && m > crate::kernels::qwen_gguf::GEMV_MAX_ROWS
+                && !ctx.matrix_units()
+                && ctx.matrix8_bf16()
+                && std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED").is_none()
+                && matches!(
+                    down.ty,
+                    crate::gguf::GgmlType::Q8_0 | crate::gguf::GgmlType::Bf16
+                )
+                && down.cols.is_multiple_of(32)
+                && out.hn.binding().1.is_multiple_of(4)
+                && out.act.binding().1.is_multiple_of(4)
+            {
+                crate::kernels::qwen_gguf::hc_down_silu_prefill_m8(
+                    ctx, pass, &out.hn, down, &out.act, m, inv_g,
+                )?;
+                pass.level_barrier(&[&out.act])?;
+            } else {
+                project_mat(ctx, pass, &out.hn, &hc.down, &out.down, dequant)?;
+                pass.level_barrier(&[&out.down])?;
+                silu_scaled_bf16(ctx, pass, &out.down, &out.act, inv_g)?;
+                pass.level_barrier(&[&out.act])?;
+            }
         } else {
             if let Some(branch) = prev_branch {
                 hc_inject_bf16(ctx, pass, hyper, branch, &out.inj, h, g)?;
@@ -4626,6 +4647,8 @@ impl Qwen4ExpModel {
                 project_mat(ctx, pass, &out.hn, inject, &out.inj, dequant)?;
             }
             pass.level_barrier(&[&out.down, &out.inj])?;
+            silu_scaled_bf16(ctx, pass, &out.down, &out.act, inv_g)?;
+            pass.level_barrier(&[&out.act])?;
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -4651,9 +4674,31 @@ impl Qwen4ExpModel {
                 project_mat(ctx, pass, &out.hn, inject, &out.inj, dequant)?;
             }
             pass.level_barrier(&[&out.down, &out.inj])?;
+            silu_scaled_bf16(ctx, pass, &out.down, &out.act, inv_g)?;
+            pass.level_barrier(&[&out.act])?;
         }
-        silu_scaled_bf16(ctx, pass, &out.down, &out.act, inv_g)?;
-        pass.level_barrier(&[&out.act])?;
+        #[cfg(target_os = "linux")]
+        if m > crate::kernels::qwen_gguf::GEMV_MAX_ROWS
+            && !ctx.matrix_units()
+            && ctx.matrix8_bf16()
+            && std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED").is_none()
+            && let Some((_, up, _)) = hc.gguf_parts()
+            && matches!(
+                up.ty,
+                crate::gguf::GgmlType::Q8_0 | crate::gguf::GgmlType::Bf16
+            )
+            && g <= 4
+            && h.is_multiple_of(32)
+            && up.cols.is_multiple_of(32)
+            && out.act.binding().1.is_multiple_of(4)
+            && out.hn.binding().1.is_multiple_of(4)
+            && out.mixed.binding().1.is_multiple_of(4)
+        {
+            crate::kernels::qwen_gguf::hc_up_mix_prefill_m8(
+                ctx, pass, &out.act, up, &out.hn, &out.mixed, m, h, g,
+            )?;
+            return pass.level_barrier(&[&out.mixed]);
+        }
         #[cfg(target_os = "linux")]
         if m > crate::kernels::qwen_gguf::GEMV_MAX_ROWS
             && ctx.matrix_units()

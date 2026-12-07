@@ -892,15 +892,15 @@ fn retire_subchunk<'a>(
 
 /// Computes how many rows of an `m`-row dense mixer projection stay on ANE
 /// (as a whole multiple of `chunk_m`) when `dmabuf_sync` is active, leaving
-/// ~25% (`total_chunks / 4` chunks of `chunk_m`) to run concurrently on the
-/// GPU inside `while_ane_runs`.
+/// ~25% (`(total_chunks + 2) / 4` chunks of `chunk_m`, starting at 2 chunks)
+/// to run concurrently on the GPU inside `while_ane_runs`.
 fn mixer_ane_rows_for(dmabuf_sync: bool, chunk_m: usize, m: usize) -> usize {
     if !dmabuf_sync || chunk_m == 0 {
         return m;
     }
     let total_chunks = m / chunk_m;
-    let gpu_chunks = total_chunks / 4;
-    if gpu_chunks == 0 {
+    let gpu_chunks = (total_chunks + 2) / 4;
+    if gpu_chunks == 0 || gpu_chunks >= total_chunks {
         return m;
     }
     m - gpu_chunks * chunk_m
@@ -916,15 +916,17 @@ mod tests {
         assert_eq!(mixer_ane_rows_for(false, 512, 4096), 4096);
         assert_eq!(mixer_ane_rows_for(false, 512, 2048), 2048);
 
-        // Below 4 * chunk_m, all rows stay on ANE (no split overhead).
+        // Below 2 * chunk_m, all rows stay on ANE (single ANE launch).
         assert_eq!(mixer_ane_rows_for(true, 512, 1), 1);
         assert_eq!(mixer_ane_rows_for(true, 512, 512), 512);
-        assert_eq!(mixer_ane_rows_for(true, 512, 1024), 1024);
-        assert_eq!(mixer_ane_rows_for(true, 512, 1536), 1536);
 
-        // At >= 4 * chunk_m, ~75% ANE (whole chunk_m sub-chunks) + ~25% GPU.
+        // At >= 2 * chunk_m, offload `(total_chunks + 2) / 4` whole chunks to
+        // GPU so 1K/1.5K/2K/4K prefills overlap GPU GEMM with ANE launches.
+        assert_eq!(mixer_ane_rows_for(true, 512, 1024), 512);
+        assert_eq!(mixer_ane_rows_for(true, 512, 1536), 1024);
         assert_eq!(mixer_ane_rows_for(true, 512, 2048), 1536);
         assert_eq!(mixer_ane_rows_for(true, 512, 2560), 2048);
+        assert_eq!(mixer_ane_rows_for(true, 512, 3072), 2048);
         assert_eq!(mixer_ane_rows_for(true, 512, 4096), 3072);
         assert_eq!(mixer_ane_rows_for(true, 512, 8192), 6144);
 
