@@ -336,7 +336,9 @@ Weights are mapped read-only from the page cache rather than copied, and the
 GPU heap needs more than half of RAM:
 
 ```sh
-export VK_ICD_FILENAMES=$MESA/share/vulkan/icd.d/aurora_icd.aarch64.json
+VK_ICD_FILENAMES=$MESA/share/vulkan/icd.d/aurora_icd.aarch64.json
+[ -f "$VK_ICD_FILENAMES" ] || VK_ICD_FILENAMES=$MESA/share/vulkan/icd.d/asahi_icd.aarch64.json
+export VK_ICD_FILENAMES
 export LD_LIBRARY_PATH=$MESA/lib
 export heap_memory_percent=0.84
 export hk_host_memory_read_only=true hk_host_memory_import_read_only=true
