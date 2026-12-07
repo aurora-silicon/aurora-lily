@@ -2264,19 +2264,19 @@ void main() {
             const float dg = glm53_h2f(uint(U16(bg).v[0]));
             const float du = glm53_h2f(uint(U16(bu).v[0]));
             const uint64_t xt = xb0 + uint64_t(t) * 64u;
-            vec4 sg0 = vec4(0.0), sg1 = vec4(0.0), su0 = vec4(0.0), su1 = vec4(0.0);
+            vec4 sg = vec4(0.0), su = vec4(0.0);
             [[unroll]] for (uint k = 0u; k < 4u; k++) {
                 const uvec4 xv = U32x4(xt + 16u * k).v[0];
                 const vec4 x0 = qg16_bf16_vec4(xv.xy), x1 = qg16_bf16_vec4(xv.zw);
                 const u16vec4 pg_v = QgU16x4(bg + 2u).v[k];
-                sg0 = qg16_pfma4(vec4(unpack8(int(pack32(pg_v.xy)))), x0, sg0);
-                sg1 = qg16_pfma4(vec4(unpack8(int(pack32(pg_v.zw)))), x1, sg1);
+                sg = qg16_pfma4(vec4(unpack8(int(pack32(pg_v.xy)))), x0, sg);
+                sg = qg16_pfma4(vec4(unpack8(int(pack32(pg_v.zw)))), x1, sg);
                 const u16vec4 pu_v = QgU16x4(bu + 2u).v[k];
-                su0 = qg16_pfma4(vec4(unpack8(int(pack32(pu_v.xy)))), x0, su0);
-                su1 = qg16_pfma4(vec4(unpack8(int(pack32(pu_v.zw)))), x1, su1);
+                su = qg16_pfma4(vec4(unpack8(int(pack32(pu_v.xy)))), x0, su);
+                su = qg16_pfma4(vec4(unpack8(int(pack32(pu_v.zw)))), x1, su);
             }
-            ag = qg16_pfma(dg, qg16_sum4(qg16_padd4(sg0, sg1)), ag);
-            au = qg16_pfma(du, qg16_sum4(qg16_padd4(su0, su1)), au);
+            ag = qg16_pfma(dg, qg16_sum4(sg), ag);
+            au = qg16_pfma(du, qg16_sum4(su), au);
         }
 #elif defined(KERNEL_qg_g16_moe_gate_up_grouped_q4_k)
         const uint ssh = 16u * (pg & 1u);
