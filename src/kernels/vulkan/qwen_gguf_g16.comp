@@ -872,12 +872,16 @@ void main() {
 #define QG16_Q8F_M 4u
 #elif defined(KERNEL_qg_g16_gemv_q8_0_from_swiglu_m5)
 #define QG16_Q8F_M 5u
+#define QG16_Q8F_WIDE 1
 #elif defined(KERNEL_qg_g16_gemv_q8_0_from_swiglu_m6)
 #define QG16_Q8F_M 6u
+#define QG16_Q8F_WIDE 1
 #elif defined(KERNEL_qg_g16_gemv_q8_0_from_swiglu_m7)
 #define QG16_Q8F_M 7u
+#define QG16_Q8F_WIDE 1
 #elif defined(KERNEL_qg_g16_gemv_q8_0_from_swiglu_m8)
 #define QG16_Q8F_M 8u
+#define QG16_Q8F_WIDE 1
 #endif
 #ifdef QG16_Q8F_M
 shared uint qg16_sw_x[QG16_Q8F_M * 512u];
@@ -920,6 +924,25 @@ void main() {
             const uint16_t d_h = U16(b).v[0];
             const float d = glm53_h2f(uint(d_h));
             const uint xt2 = t * 16u;
+#ifdef QG16_Q8F_WIDE
+            u16vec4 pb[4];
+            [[unroll]] for (uint g = 0u; g < 4u; g++) pb[g] = QgU16x4(b + 2u).v[g];
+            [[unroll]] for (uint i = 0u; i < QG16_Q8F_M; i++) {
+                const uint row_base = i * k2 + xt2;
+                vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+                [[unroll]] for (uint g = 0u; g < 4u; g++) {
+                    const u16vec4 p = pb[g];
+                    const vec4 wl = vec4(unpack8(int(pack32(p.xy))));
+                    const vec4 wh = vec4(unpack8(int(pack32(p.zw))));
+                    const uint row_x = row_base + 4u * g;
+                    const uvec2 xl = uvec2(qg16_sw_x[row_x], qg16_sw_x[row_x + 1u]);
+                    const uvec2 xh = uvec2(qg16_sw_x[row_x + 2u], qg16_sw_x[row_x + 3u]);
+                    s0 = qg16_pfma4(wl, qg16_bf16_vec4(xl), s0);
+                    s1 = qg16_pfma4(wh, qg16_bf16_vec4(xh), s1);
+                }
+                acc[i] = qg16_pfma(d, qg16_sum4(qg16_padd4(s0, s1)), acc[i]);
+            }
+#else
             [[unroll]] for (uint i0 = 0u; i0 < QG16_Q8F_M; i0 += 4u) {
                 const uint cnt = min(4u, QG16_Q8F_M - i0);
                 vec4 s0[4], s1[4];
@@ -948,6 +971,7 @@ void main() {
                     }
                 }
             }
+#endif
         }
     }
     float out_v[QG16_Q8F_M];
@@ -981,12 +1005,16 @@ void main() {
 #define QG16_Q8I_M 4u
 #elif defined(KERNEL_qg_g16_gemv_q8_0_hc_inject_m5)
 #define QG16_Q8I_M 5u
+#define QG16_Q8I_WIDE 1
 #elif defined(KERNEL_qg_g16_gemv_q8_0_hc_inject_m6)
 #define QG16_Q8I_M 6u
+#define QG16_Q8I_WIDE 1
 #elif defined(KERNEL_qg_g16_gemv_q8_0_hc_inject_m7)
 #define QG16_Q8I_M 7u
+#define QG16_Q8I_WIDE 1
 #elif defined(KERNEL_qg_g16_gemv_q8_0_hc_inject_m8)
 #define QG16_Q8I_M 8u
+#define QG16_Q8I_WIDE 1
 #endif
 #ifdef QG16_Q8I_M
 void main() {
@@ -1017,6 +1045,23 @@ void main() {
             const uint16_t d_h = U16(b).v[0];
             const float d = glm53_h2f(uint(d_h));
             const uint64_t xt = X + uint64_t(t) * 64u;
+#ifdef QG16_Q8I_WIDE
+            u16vec4 pb[4];
+            [[unroll]] for (uint g = 0u; g < 4u; g++) pb[g] = QgU16x4(b + 2u).v[g];
+            [[unroll]] for (uint i = 0u; i < QG16_Q8I_M; i++) {
+                const uint64_t xi = xt + uint64_t(i) * x_stride_b;
+                vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+                [[unroll]] for (uint g = 0u; g < 4u; g++) {
+                    const u16vec4 p = pb[g];
+                    const vec4 wl = vec4(unpack8(int(pack32(p.xy))));
+                    const vec4 wh = vec4(unpack8(int(pack32(p.zw))));
+                    const uvec4 xv = U32x4(xi + 16u * g).v[0];
+                    s0 = qg16_pfma4(wl, qg16_bf16_vec4(xv.xy), s0);
+                    s1 = qg16_pfma4(wh, qg16_bf16_vec4(xv.zw), s1);
+                }
+                acc[i] = qg16_pfma(d, qg16_sum4(qg16_padd4(s0, s1)), acc[i]);
+            }
+#else
             [[unroll]] for (uint i0 = 0u; i0 < QG16_Q8I_M; i0 += 4u) {
                 const uint cnt = min(4u, QG16_Q8I_M - i0);
                 vec4 s0[4], s1[4];
@@ -1042,6 +1087,7 @@ void main() {
                     }
                 }
             }
+#endif
         }
     }
     float out_v[QG16_Q8I_M];

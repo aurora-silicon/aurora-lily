@@ -2450,7 +2450,7 @@ pub fn moe_verify_grouped_min_rows(gate: GgmlType, down: GgmlType) -> usize {
     } else if gate == GgmlType::Q8_0 || down == GgmlType::Q8_0 {
         3
     } else {
-        5
+        4
     }
 }
 
