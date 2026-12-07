@@ -29,7 +29,10 @@ pub fn rms_norm(
 ) -> Result<()> {
     let p = ctx.pipeline("inkling2_rms_norm", SOURCE, MslVersion::V3_1)?;
     let out_bf16 = usize::from(y.dtype() == DType::BF16);
-    let tg = if d.is_multiple_of(384) && d / 12 <= 256 && d / 12 <= ctx.max_workgroup_invocations() {
+    let tg = if d.is_multiple_of(384)
+        && d / 12 <= 256
+        && d / 12 <= ctx.max_workgroup_invocations()
+    {
         d / 12
     } else {
         256
@@ -37,7 +40,12 @@ pub fn rms_norm(
     pass.dispatch_at(
         &p,
         &[x.binding(), w.unwrap_or(x).binding(), y.binding()],
-        &[&u32_bytes(d), &f32_bytes(eps), &u32_bytes(usize::from(w.is_some())), &u32_bytes(out_bf16)],
+        &[
+            &u32_bytes(d),
+            &f32_bytes(eps),
+            &u32_bytes(usize::from(w.is_some())),
+            &u32_bytes(out_bf16),
+        ],
         Grid::Threadgroups { groups: (rows, 1, 1), threadgroup: (tg, 1, 1) },
     )
 }
@@ -92,7 +100,18 @@ pub fn attn_res_mix(
     eps: f32,
 ) -> Result<()> {
     attn_res_mix_fused(
-        ctx, pass, states_ptrs, queries, out, None, None, rows, h, n_states, n_q, eps,
+        ctx,
+        pass,
+        states_ptrs,
+        queries,
+        out,
+        None,
+        None,
+        rows,
+        h,
+        n_states,
+        n_q,
+        eps,
         eps,
     )
 }
@@ -183,7 +202,10 @@ pub fn attn_res_mix_q3_norm(
     ensure!((1..=8).contains(&n_states), "inkling2_mix_q3_norm n_states={n_states}");
     ensure!(h.is_multiple_of(4) && h <= 2560, "inkling2_mix_q3_norm h={h}");
     let tg = (h / 4).div_ceil(32) * 32;
-    ensure!(tg <= ctx.max_workgroup_invocations() && tg <= 20 * 32, "inkling2_mix_q3_norm tg={tg}");
+    ensure!(
+        tg <= ctx.max_workgroup_invocations() && tg <= 20 * 32,
+        "inkling2_mix_q3_norm tg={tg}"
+    );
     let out_bf16 = usize::from(out[0].dtype() == DType::BF16);
     ensure!(
         out[1].dtype() == out[0].dtype() && out[2].dtype() == out[0].dtype(),
@@ -262,10 +284,7 @@ pub fn ctrl_down_f32(
         &p,
         &[cur.binding(), msg.binding(), w_down.t.binding(), mid.binding()],
         &[&u32_bytes(h), &u32_bytes(rank), &f32_bytes(eps), &u32_bytes(rows)],
-        Grid::Threadgroups {
-            groups: (rank, rows, 1),
-            threadgroup: (32, 1, 1),
-        },
+        Grid::Threadgroups { groups: (rank, rows, 1), threadgroup: (32, 1, 1) },
     )
 }
 
@@ -315,7 +334,10 @@ pub fn ctrl_blend_norm_f32(
         w_forget.ty
     );
     if norm_w.is_some() {
-        ensure!(h <= 3072 && h.is_multiple_of(4), "ctrl_blend fused norm requires h <= 3072 and h % 4 == 0");
+        ensure!(
+            h <= 3072 && h.is_multiple_of(4),
+            "ctrl_blend fused norm requires h <= 3072 and h % 4 == 0"
+        );
     }
     let name = match w_gain.ty {
         GgmlType::F32 => "inkling2_ctrl_blend_f32",
@@ -334,13 +356,11 @@ pub fn ctrl_blend_norm_f32(
             out.binding(),
             norm_w.unwrap_or(out).binding(),
         ],
-        &[
-            &u32_bytes(h),
-            &u32_bytes(rank),
-            &u32_bytes(rows),
-            &f32_bytes(norm_eps),
-        ],
-        Grid::Threadgroups { groups: (h.div_ceil(32), rows, 1), threadgroup: (128, 1, 1) },
+        &[&u32_bytes(h), &u32_bytes(rank), &u32_bytes(rows), &f32_bytes(norm_eps)],
+        Grid::Threadgroups {
+            groups: (h.div_ceil(32), rows, 1),
+            threadgroup: (128, 1, 1),
+        },
     )
 }
 
@@ -408,7 +428,8 @@ pub fn ctrl_blend3_f32(
     rank: usize,
 ) -> Result<()> {
     ctrl_blend3_norm_f32(
-        ctx, pass, cur, msg_out, mid_out, w_gain, w_forget, out, None, rows, h, rank, 1e-6,
+        ctx, pass, cur, msg_out, mid_out, w_gain, w_forget, out, None, rows, h, rank,
+        1e-6,
     )
 }
 
@@ -440,7 +461,10 @@ pub fn ctrl_blend3_norm_f32(
         "ctrl_blend3 mismatched weight types"
     );
     if norm_w.is_some() {
-        ensure!(h <= 3072 && h.is_multiple_of(4), "ctrl_blend3 fused norm requires h <= 3072 and h % 4 == 0");
+        ensure!(
+            h <= 3072 && h.is_multiple_of(4),
+            "ctrl_blend3 fused norm requires h <= 3072 and h % 4 == 0"
+        );
     }
     let name = match ty {
         GgmlType::F32 => "inkling2_ctrl_blend3_f32",
@@ -477,7 +501,229 @@ pub fn ctrl_blend3_norm_f32(
             &u32_bytes(usize::from(norm_w.is_some())),
             &f32_bytes(norm_eps),
         ],
-        Grid::Threadgroups { groups: (h.div_ceil(32), rows, 3), threadgroup: (128, 1, 1) },
+        Grid::Threadgroups {
+            groups: (h.div_ceil(32), rows, 3),
+            threadgroup: (128, 1, 1),
+        },
+    )
+}
+
+/// Workgroup size (`1024` or `512`) for [`ctrl_full_norm`] if the device and
+/// tensor shapes satisfy its shared-memory and vectorization constraints.
+pub fn ctrl_full_norm_supported(
+    ctx: &MetalContext,
+    h: usize,
+    rank: usize,
+    n_states: usize,
+) -> Option<usize> {
+    if h == 0
+        || h > 3072
+        || !h.is_multiple_of(8)
+        || rank == 0
+        || rank > 128
+        || !rank.is_multiple_of(8)
+        || n_states > 4
+        || ctx.max_workgroup_shared_memory() < 27 * 1024
+    {
+        return None;
+    }
+    let tg = if ctx.max_workgroup_invocations() >= 1024 {
+        1024
+    } else if ctx.max_workgroup_invocations() >= 512 {
+        512
+    } else {
+        return None;
+    };
+    if n_states > 0 && h / 4 > tg {
+        return None;
+    }
+    Some(tg)
+}
+
+/// Single-dispatch fused loop controller: optional `attn_res_mix` (`n_states <= 4`)
+/// + optional `copy_dst` + `ctrl_down` + `ctrl_blend` + optional `rms_norm` (+ BF16).
+#[allow(clippy::too_many_arguments)]
+pub fn ctrl_full_norm(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    cur: &Tensor,
+    msg: &Tensor,
+    w_down: &QWeight,
+    w_gain: &QWeight,
+    w_forget: &QWeight,
+    norm_w: Option<&Tensor>,
+    out: &Tensor,
+    mix: Option<(&Tensor, &Tensor, Option<&Tensor>, usize)>,
+    rows: usize,
+    h: usize,
+    rank: usize,
+    eps: f32,
+    norm_eps: f32,
+) -> Result<()> {
+    let n_states = mix.map_or(0, |(_, _, _, n)| n);
+    let tg = ctrl_full_norm_supported(ctx, h, rank, n_states).ok_or_else(|| {
+        anyhow::anyhow!(
+            "ctrl_full_norm unsupported for h={h} rank={rank} n_states={n_states}"
+        )
+    })?;
+    let ty = w_down.ty;
+    ensure!(
+        w_gain.ty == ty && w_forget.ty == ty,
+        "ctrl_full_norm mismatched weight types"
+    );
+    let out_bf16 = usize::from(out.dtype() == DType::BF16);
+    ensure!(
+        out_bf16 == 0 || norm_w.is_some(),
+        "ctrl_full_norm BF16 output requires fused norm"
+    );
+    let name = match ty {
+        GgmlType::F32 => "inkling2_ctrl_full_norm_f32",
+        GgmlType::Bf16 => "inkling2_ctrl_full_norm_bf16",
+        other => anyhow::bail!("ctrl_full_norm unsupported weight type {other:?}"),
+    };
+    let (cur_or_ptrs, mix_q, copy_dst, has_copy) = match mix {
+        Some((ptrs, q, cpy, n)) => {
+            ensure!((1..=4).contains(&n), "ctrl_full_norm mix n_states={n}");
+            (ptrs, q, cpy.unwrap_or(out), usize::from(cpy.is_some()))
+        }
+        None => (cur, cur, out, 0),
+    };
+    let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[
+            cur_or_ptrs.binding(),
+            msg.binding(),
+            w_down.t.binding(),
+            w_gain.t.binding(),
+            w_forget.t.binding(),
+            norm_w.unwrap_or(out).binding(),
+            out.binding(),
+            mix_q.binding(),
+            copy_dst.binding(),
+        ],
+        &[
+            &u32_bytes(h),
+            &u32_bytes(rank),
+            &f32_bytes(eps),
+            &u32_bytes(usize::from(norm_w.is_some())),
+            &f32_bytes(norm_eps),
+            &u32_bytes(out_bf16),
+            &u32_bytes(n_states),
+            &u32_bytes(has_copy),
+        ],
+        Grid::Threadgroups { groups: (rows, 1, 1), threadgroup: (tg, 1, 1) },
+    )
+}
+
+/// Workgroup size (`1024` or `512`) for [`ctrl_full3_norm`] if supported.
+pub fn ctrl_full3_norm_supported(
+    ctx: &MetalContext,
+    h: usize,
+    rank: usize,
+) -> Option<usize> {
+    if h == 0
+        || h > 3072
+        || !h.is_multiple_of(8)
+        || rank == 0
+        || rank > 128
+        || !rank.is_multiple_of(8)
+        || ctx.max_workgroup_shared_memory() < 26 * 1024
+    {
+        return None;
+    }
+    if ctx.max_workgroup_invocations() >= 1024 {
+        Some(1024)
+    } else if ctx.max_workgroup_invocations() >= 512 {
+        Some(512)
+    } else {
+        None
+    }
+}
+
+/// Single-dispatch fused 3-way (Q, K, V) loop controller:
+/// `ctrl_down3` + `ctrl_blend3` + optional 3-way `rms_norm3` (+ optional BF16 output).
+#[allow(clippy::too_many_arguments)]
+pub fn ctrl_full3_norm(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    cur: [&Tensor; 3],
+    msg_out: &Tensor,
+    w_down: [&QWeight; 3],
+    w_gain: [&QWeight; 3],
+    w_forget: [&QWeight; 3],
+    norm_w: Option<[&Tensor; 3]>,
+    out: [&Tensor; 3],
+    rows: usize,
+    h: usize,
+    rank: usize,
+    eps: f32,
+    norm_eps: f32,
+) -> Result<()> {
+    let tg = ctrl_full3_norm_supported(ctx, h, rank).ok_or_else(|| {
+        anyhow::anyhow!("ctrl_full3_norm unsupported for h={h} rank={rank}")
+    })?;
+    let ty = w_down[0].ty;
+    ensure!(
+        w_down[1].ty == ty
+            && w_down[2].ty == ty
+            && w_gain[0].ty == ty
+            && w_gain[1].ty == ty
+            && w_gain[2].ty == ty
+            && w_forget[0].ty == ty
+            && w_forget[1].ty == ty
+            && w_forget[2].ty == ty,
+        "ctrl_full3_norm mismatched weight types"
+    );
+    ensure!(
+        out[1].dtype() == out[0].dtype() && out[2].dtype() == out[0].dtype(),
+        "ctrl_full3_norm output dtype mismatch"
+    );
+    let out_bf16 = usize::from(out[0].dtype() == DType::BF16);
+    ensure!(
+        out_bf16 == 0 || norm_w.is_some(),
+        "ctrl_full3_norm BF16 output requires fused norm"
+    );
+    let name = match ty {
+        GgmlType::F32 => "inkling2_ctrl_full3_norm_f32",
+        GgmlType::Bf16 => "inkling2_ctrl_full3_norm_bf16",
+        other => anyhow::bail!("ctrl_full3_norm unsupported weight type {other:?}"),
+    };
+    let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    let nw = norm_w.unwrap_or(out);
+    pass.dispatch_at(
+        &p,
+        &[
+            cur[0].binding(),
+            cur[1].binding(),
+            cur[2].binding(),
+            msg_out.binding(),
+            w_down[0].t.binding(),
+            w_down[1].t.binding(),
+            w_down[2].t.binding(),
+            w_gain[0].t.binding(),
+            w_gain[1].t.binding(),
+            w_gain[2].t.binding(),
+            w_forget[0].t.binding(),
+            w_forget[1].t.binding(),
+            w_forget[2].t.binding(),
+            nw[0].binding(),
+            nw[1].binding(),
+            nw[2].binding(),
+            out[0].binding(),
+            out[1].binding(),
+            out[2].binding(),
+        ],
+        &[
+            &u32_bytes(h),
+            &u32_bytes(rank),
+            &f32_bytes(eps),
+            &u32_bytes(rows),
+            &u32_bytes(usize::from(norm_w.is_some())),
+            &f32_bytes(norm_eps),
+            &u32_bytes(out_bf16),
+        ],
+        Grid::Threadgroups { groups: (rows, 3, 1), threadgroup: (tg, 1, 1) },
     )
 }
 
@@ -495,7 +741,10 @@ pub fn rms_norm3(
 ) -> Result<()> {
     let p = ctx.pipeline("inkling2_rms_norm3", SOURCE, MslVersion::V3_1)?;
     let out_bf16 = usize::from(y[0].dtype() == DType::BF16);
-    let tg = if h.is_multiple_of(384) && h / 12 <= 256 && h / 12 <= ctx.max_workgroup_invocations() {
+    let tg = if h.is_multiple_of(384)
+        && h / 12 <= 256
+        && h / 12 <= ctx.max_workgroup_invocations()
+    {
         h / 12
     } else {
         256
@@ -588,7 +837,11 @@ pub fn short_conv_fused(
     n_heads: usize,
 ) -> Result<()> {
     ensure!((2..=8).contains(&n_conv), "short_conv n_conv={n_conv}");
-    let name = if n_conv == 4 && dyn_w.is_none() { "inkling2_sconv_4" } else { "inkling2_sconv" };
+    let name = if n_conv == 4 && dyn_w.is_none() {
+        "inkling2_sconv_4"
+    } else {
+        "inkling2_sconv"
+    };
     let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -633,7 +886,8 @@ pub fn short_conv_traced(
     n_heads: usize,
 ) -> Result<()> {
     short_conv_fused(
-        ctx, pass, x, weight, dyn_w, history, y, trace, None, rows, channels, n_conv, n_heads,
+        ctx, pass, x, weight, dyn_w, history, y, trace, None, rows, channels, n_conv,
+        n_heads,
     )
 }
 
@@ -829,8 +1083,8 @@ pub fn attention_gated(
     extent: usize,
 ) -> Result<()> {
     attention_fused(
-        ctx, pass, q, k_cache, v_cache, rel_table, sinks, out, gate, None, rows, n_head,
-        n_head_kv, pos0, slots, is_swa, window, extent, 0.0, 0, 0.0,
+        ctx, pass, q, k_cache, v_cache, rel_table, sinks, out, gate, None, rows,
+        n_head, n_head_kv, pos0, slots, is_swa, window, extent, 0.0, 0, 0.0,
     )
 }
 
@@ -904,7 +1158,10 @@ pub fn silu_mul(
         &p,
         &[gate.binding(), up.binding(), out.binding()],
         &[&u32_bytes(n)],
-        Grid::Threadgroups { groups: (n.div_ceil(256), 1, 1), threadgroup: (256, 1, 1) },
+        Grid::Threadgroups {
+            groups: (n.div_ceil(256), 1, 1),
+            threadgroup: (256, 1, 1),
+        },
     )
 }
 
@@ -923,7 +1180,10 @@ pub fn dspark_gru(
         &p,
         &[joint_out.binding(), bias.binding(), rnn_state.binding(), latent.binding()],
         &[&u32_bytes(rank)],
-        Grid::Threadgroups { groups: (rank.div_ceil(256), 1, 1), threadgroup: (256, 1, 1) },
+        Grid::Threadgroups {
+            groups: (rank.div_ceil(256), 1, 1),
+            threadgroup: (256, 1, 1),
+        },
     )
 }
 
@@ -1145,7 +1405,10 @@ pub fn add3(
         &p,
         &[a.binding(), b.binding(), c.binding(), out.binding()],
         &[&u32_bytes(n)],
-        Grid::Threadgroups { groups: (n.div_ceil(256), 1, 1), threadgroup: (256, 1, 1) },
+        Grid::Threadgroups {
+            groups: (n.div_ceil(256), 1, 1),
+            threadgroup: (256, 1, 1),
+        },
     )
 }
 
@@ -1277,8 +1540,12 @@ fn attention_mu_inner(
 ) -> Result<()> {
     ensure!(ctx.matrix_units(), "inkling2_attn_mu requires matrix units");
     ensure!(!is_swa || slots >= 128, "inkling2_attn_mu requires slots >= 128 for SWA");
-    ensure!(n_head.is_multiple_of(n_head_kv), "inkling2_attn_mu H={n_head} kvh={n_head_kv}");
-    let (kname, r_proj, rel_bias_t, rel_clip_t, rel_ty, rel_clip_thr) = match rel_fused {
+    ensure!(
+        n_head.is_multiple_of(n_head_kv),
+        "inkling2_attn_mu H={n_head} kvh={n_head_kv}"
+    );
+    let (kname, r_proj, rel_bias_t, rel_clip_t, rel_ty, rel_clip_thr) = match rel_fused
+    {
         Some((rp, rb, rc, thr)) => {
             ensure!(
                 rb.ty == GgmlType::F32,
@@ -1363,8 +1630,9 @@ pub fn attention_mu(
     log_alpha: f32,
 ) -> Result<()> {
     attention_mu_inner(
-        ctx, pass, q, k_cache, v_cache, rel_table, sinks, out, gate, q_clip, None, rows, n_head,
-        n_head_kv, pos0, slots, is_swa, window, extent, qk_clip, log_floor, log_alpha,
+        ctx, pass, q, k_cache, v_cache, rel_table, sinks, out, gate, q_clip, None,
+        rows, n_head, n_head_kv, pos0, slots, is_swa, window, extent, qk_clip,
+        log_floor, log_alpha,
     )
 }
 
@@ -1398,12 +1666,18 @@ fn attention_m8_inner(
     log_alpha: f32,
 ) -> Result<()> {
     ensure!(
-        !ctx.matrix_units() && ctx.matrix8_f16() && ctx.max_workgroup_invocations() >= 128,
+        !ctx.matrix_units()
+            && ctx.matrix8_f16()
+            && ctx.max_workgroup_invocations() >= 128,
         "inkling2_attn_m8 requires 8x8x8 FP16 cooperative matrices and >= 128 workgroup invocations"
     );
     ensure!(!is_swa || slots >= 64, "inkling2_attn_m8 requires slots >= 64 for SWA");
-    ensure!(n_head.is_multiple_of(n_head_kv), "inkling2_attn_m8 H={n_head} kvh={n_head_kv}");
-    let (kname, r_proj, rel_bias_t, rel_clip_t, rel_ty, rel_clip_thr) = match rel_fused {
+    ensure!(
+        n_head.is_multiple_of(n_head_kv),
+        "inkling2_attn_m8 H={n_head} kvh={n_head_kv}"
+    );
+    let (kname, r_proj, rel_bias_t, rel_clip_t, rel_ty, rel_clip_thr) = match rel_fused
+    {
         Some((rp, rb, rc, thr)) => {
             ensure!(
                 rb.ty == GgmlType::F32,
@@ -1488,8 +1762,9 @@ pub fn attention_m8(
     log_alpha: f32,
 ) -> Result<()> {
     attention_m8_inner(
-        ctx, pass, q, k_cache, v_cache, rel_table, sinks, out, gate, q_clip, None, rows, n_head,
-        n_head_kv, pos0, slots, is_swa, window, extent, qk_clip, log_floor, log_alpha,
+        ctx, pass, q, k_cache, v_cache, rel_table, sinks, out, gate, q_clip, None,
+        rows, n_head, n_head_kv, pos0, slots, is_swa, window, extent, qk_clip,
+        log_floor, log_alpha,
     )
 }
 
@@ -1695,7 +1970,8 @@ pub fn moe_grouped_mu(
     } else {
         0x8000_0000 | k_exp
     };
-    let p_gu = ctx.pipeline(moe_gemm_gu_name(gate_up.ty, r128)?, SOURCE, MslVersion::V3_1)?;
+    let p_gu =
+        ctx.pipeline(moe_gemm_gu_name(gate_up.ty, r128)?, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p_gu,
         &[
@@ -1724,7 +2000,8 @@ pub fn moe_grouped_mu(
     )?;
     pass.memory_barrier()?;
 
-    let p_dn = ctx.pipeline(moe_gemm_down_name(down.ty, r128)?, SOURCE, MslVersion::V3_1)?;
+    let p_dn =
+        ctx.pipeline(moe_gemm_down_name(down.ty, r128)?, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p_dn,
         &[
@@ -1823,7 +2100,10 @@ pub fn moe_grouped_sgemm(
     linear_beta: f32,
 ) -> Result<()> {
     ensure!(
-        h.is_multiple_of(64) && ff.is_multiple_of(64) && 2 * ff <= h && k_exp.is_power_of_two(),
+        h.is_multiple_of(64)
+            && ff.is_multiple_of(64)
+            && 2 * ff <= h
+            && k_exp.is_power_of_two(),
         "moe_grouped_sgemm requires H={h}, ff={ff} multiples of 64, 2*ff <= H, power-of-2 k_exp={k_exp}"
     );
     let can_m8 = !ctx.matrix_units() && ctx.matrix8_f16();
@@ -1831,8 +2111,9 @@ pub fn moe_grouped_sgemm(
     let dn_m8 = can_m8.then(|| sgemm_moe_m8_name(down.ty)).flatten();
     let gu_name = match gu_m8 {
         Some(name) => name,
-        None => sgemm_moe_name(gate_up.ty)
-            .ok_or_else(|| anyhow::anyhow!("no sgemm_moe kernel for {:?}", gate_up.ty))?,
+        None => sgemm_moe_name(gate_up.ty).ok_or_else(|| {
+            anyhow::anyhow!("no sgemm_moe kernel for {:?}", gate_up.ty)
+        })?,
     };
     let dn_name = match dn_m8 {
         Some(name) => name,
@@ -1841,11 +2122,12 @@ pub fn moe_grouped_sgemm(
     };
     let total_pairs = rows * k_exp;
     let tiles_32 = total_pairs.div_ceil(32) + n_expert;
-    let tile_rows = if gu_m8.is_some() && dn_m8.is_some() && tiles.numel() >= 3 * tiles_32 {
-        32
-    } else {
-        64
-    };
+    let tile_rows =
+        if gu_m8.is_some() && dn_m8.is_some() && tiles.numel() >= 3 * tiles_32 {
+            32
+        } else {
+            64
+        };
     let max_tiles = total_pairs.div_ceil(tile_rows) + n_expert;
 
     let group = ctx.pipeline("glm53_moe_group", SOURCE, MslVersion::V3_1)?;
@@ -1881,7 +2163,18 @@ pub fn moe_grouped_sgemm(
     )?;
     pass.memory_barrier()?;
 
-    situ(ctx, pass, down_out, exp_ids, gate_up_scale, situ_out, total_pairs, ff, beta, linear_beta)?;
+    situ(
+        ctx,
+        pass,
+        down_out,
+        exp_ids,
+        gate_up_scale,
+        situ_out,
+        total_pairs,
+        ff,
+        beta,
+        linear_beta,
+    )?;
     pass.memory_barrier()?;
 
     let p_dn = ctx.pipeline(dn_name, SOURCE, MslVersion::V3_1)?;
@@ -1895,12 +2188,7 @@ pub fn moe_grouped_sgemm(
             tiles.binding(),
             tile_count.binding(),
         ],
-        &[
-            &u32_bytes(h),
-            &u32_bytes(ff),
-            &u32_bytes(down.row_bytes),
-            &u32_bytes(0),
-        ],
+        &[&u32_bytes(h), &u32_bytes(ff), &u32_bytes(down.row_bytes), &u32_bytes(0)],
         Grid::Threadgroups {
             groups: (h.div_ceil(128), max_tiles, 1),
             threadgroup: (256, 1, 1),
@@ -1985,7 +2273,10 @@ pub fn short_conv_hist_update(
     channels: usize,
     hist_len: usize,
 ) -> Result<()> {
-    ensure!(rows >= hist_len, "short_conv_hist_update rows {rows} < hist_len {hist_len}");
+    ensure!(
+        rows >= hist_len,
+        "short_conv_hist_update rows {rows} < hist_len {hist_len}"
+    );
     let p = ctx.pipeline("inkling2_sconv_hist_update", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -2048,10 +2339,7 @@ pub fn kv_prep_prefill(
             &f32_bytes(qk_clip),
             &f32_bytes(rms_eps),
         ],
-        Grid::Threadgroups {
-            groups: (n_head_kv, 2, rows),
-            threadgroup: (32, 1, 1),
-        },
+        Grid::Threadgroups { groups: (n_head_kv, 2, rows), threadgroup: (32, 1, 1) },
     )
 }
 
@@ -2140,7 +2428,8 @@ fn attention_split_inner(
             rb.ty
         );
         let rel_clip_thr = if rc.is_some() { thr } else { 0.0 };
-        let p_split = ctx.pipeline("inkling2_attn_split_rel_f32", SOURCE, MslVersion::V3_1)?;
+        let p_split =
+            ctx.pipeline("inkling2_attn_split_rel_f32", SOURCE, MslVersion::V3_1)?;
         pass.dispatch_at(
             &p_split,
             &[
@@ -2253,8 +2542,9 @@ pub fn attention_split_fused(
     log_alpha: f32,
 ) -> Result<()> {
     attention_split_inner(
-        ctx, pass, q, k_cache, v_cache, rel_table, sinks, partial, out, gate, q_clip, None, rows,
-        n_head, n_head_kv, pos0, slots, is_swa, window, extent, qk_clip, log_floor, log_alpha,
+        ctx, pass, q, k_cache, v_cache, rel_table, sinks, partial, out, gate, q_clip,
+        None, rows, n_head, n_head_kv, pos0, slots, is_swa, window, extent, qk_clip,
+        log_floor, log_alpha,
     )
 }
 
@@ -2316,7 +2606,12 @@ pub fn attention_split_rel(
 
 /// Split-K grid `(chunks, chunk_keys)` for [`attention_mu_split_inner`].
 /// Returns `(1, 0)` when the non-split kernel should run.
-pub fn attn_mu_split_grid(pos0: usize, rows: usize, is_swa: bool, window: usize) -> (usize, usize) {
+pub fn attn_mu_split_grid(
+    pos0: usize,
+    rows: usize,
+    is_swa: bool,
+    window: usize,
+) -> (usize, usize) {
     attn_mu_split_grid_ex(pos0, rows, is_swa, window, false)
 }
 
@@ -2339,10 +2634,7 @@ pub fn attn_mu_split_global_key(pos: usize, bk64: bool) -> (usize, bool) {
     } else {
         512
     };
-    let ck = n
-        .div_ceil(ATTN_SPLIT_MAX_CHUNKS)
-        .max(min_chunk)
-        .next_multiple_of(128);
+    let ck = n.div_ceil(ATTN_SPLIT_MAX_CHUNKS).max(min_chunk).next_multiple_of(128);
     let chunks = n.div_ceil(ck).clamp(1, ATTN_SPLIT_MAX_CHUNKS);
     if !bk64 && chunks == 1 { (0, true) } else { (ck, chunks <= 32) }
 }
@@ -2391,10 +2683,8 @@ pub fn attn_mu_split_grid_ex(
     } else {
         (128, 512)
     };
-    let chunk_keys = max_keys
-        .div_ceil(ATTN_SPLIT_MAX_CHUNKS)
-        .max(min_chunk)
-        .next_multiple_of(align);
+    let chunk_keys =
+        max_keys.div_ceil(ATTN_SPLIT_MAX_CHUNKS).max(min_chunk).next_multiple_of(align);
     let chunks = max_keys.div_ceil(chunk_keys).clamp(1, ATTN_SPLIT_MAX_CHUNKS);
     if chunks == 1 { (1, 0) } else { (chunks, chunk_keys) }
 }
@@ -2430,8 +2720,14 @@ fn attention_mu_split_inner(
     log_alpha: f32,
 ) -> Result<()> {
     ensure!(ctx.matrix_units(), "inkling2_attn_mu_split requires matrix units");
-    ensure!(!is_swa || slots >= 128, "inkling2_attn_mu_split requires slots >= 128 for SWA");
-    ensure!(n_head.is_multiple_of(n_head_kv), "inkling2_attn_mu_split H={n_head} kvh={n_head_kv}");
+    ensure!(
+        !is_swa || slots >= 128,
+        "inkling2_attn_mu_split requires slots >= 128 for SWA"
+    );
+    ensure!(
+        n_head.is_multiple_of(n_head_kv),
+        "inkling2_attn_mu_split H={n_head} kvh={n_head_kv}"
+    );
     let bk64 = rel_fused.is_some();
     // If a global verify batch straddles a per-token reduction boundary (e.g. the
     // 2,048-key BK64 -> BK128 cutoff, 8,192-key chunk step, or 16,384-key 32->33 chunk
@@ -2458,36 +2754,121 @@ fn attention_mu_split_inner(
                 let o1 = out.view(0, &[r1, n_head * hd])?;
                 let o2 = out.view(r1 * n_head * hd, &[r2, n_head * hd])?;
                 let g1 = gate.map(|g| g.view(0, &[r1, n_head * hd])).transpose()?;
-                let g2 = gate.map(|g| g.view(r1 * n_head * hd, &[r2, n_head * hd])).transpose()?;
+                let g2 = gate
+                    .map(|g| g.view(r1 * n_head * hd, &[r2, n_head * hd]))
+                    .transpose()?;
                 if let Some((rp, rb, rc, thr)) = rel_fused {
                     let rp1 = rp.view(0, &[r1, n_head * 16])?;
                     let rp2 = rp.view(r1 * n_head * 16, &[r2, n_head * 16])?;
                     attention_mu_split_inner(
-                        ctx, pass, &q1, k_cache, v_cache, &rp1, &s1, partial, &o1, g1.as_ref(),
-                        q_clip, Some((&rp1, rb, rc, thr)), r1, n_head, n_head_kv,
-                        Param::U32(p0 as u32), p0, slots, is_swa, window, extent, qk_clip,
-                        log_floor, log_alpha,
+                        ctx,
+                        pass,
+                        &q1,
+                        k_cache,
+                        v_cache,
+                        &rp1,
+                        &s1,
+                        partial,
+                        &o1,
+                        g1.as_ref(),
+                        q_clip,
+                        Some((&rp1, rb, rc, thr)),
+                        r1,
+                        n_head,
+                        n_head_kv,
+                        Param::U32(p0 as u32),
+                        p0,
+                        slots,
+                        is_swa,
+                        window,
+                        extent,
+                        qk_clip,
+                        log_floor,
+                        log_alpha,
                     )?;
                     pass.memory_barrier()?;
                     return attention_mu_split_inner(
-                        ctx, pass, &q2, k_cache, v_cache, &rp2, &s2, partial, &o2, g2.as_ref(),
-                        q_clip, Some((&rp2, rb, rc, thr)), r2, n_head, n_head_kv,
-                        Param::U32((p0 + r1) as u32), p0 + r1, slots, is_swa, window, extent,
-                        qk_clip, log_floor, log_alpha,
+                        ctx,
+                        pass,
+                        &q2,
+                        k_cache,
+                        v_cache,
+                        &rp2,
+                        &s2,
+                        partial,
+                        &o2,
+                        g2.as_ref(),
+                        q_clip,
+                        Some((&rp2, rb, rc, thr)),
+                        r2,
+                        n_head,
+                        n_head_kv,
+                        Param::U32((p0 + r1) as u32),
+                        p0 + r1,
+                        slots,
+                        is_swa,
+                        window,
+                        extent,
+                        qk_clip,
+                        log_floor,
+                        log_alpha,
                     );
                 } else {
                     let rt1 = rel_table.view(0, &[r1, n_head * extent])?;
-                    let rt2 = rel_table.view(r1 * n_head * extent, &[r2, n_head * extent])?;
+                    let rt2 =
+                        rel_table.view(r1 * n_head * extent, &[r2, n_head * extent])?;
                     attention_mu_split_inner(
-                        ctx, pass, &q1, k_cache, v_cache, &rt1, &s1, partial, &o1, g1.as_ref(),
-                        q_clip, None, r1, n_head, n_head_kv, Param::U32(p0 as u32), p0, slots,
-                        is_swa, window, extent, qk_clip, log_floor, log_alpha,
+                        ctx,
+                        pass,
+                        &q1,
+                        k_cache,
+                        v_cache,
+                        &rt1,
+                        &s1,
+                        partial,
+                        &o1,
+                        g1.as_ref(),
+                        q_clip,
+                        None,
+                        r1,
+                        n_head,
+                        n_head_kv,
+                        Param::U32(p0 as u32),
+                        p0,
+                        slots,
+                        is_swa,
+                        window,
+                        extent,
+                        qk_clip,
+                        log_floor,
+                        log_alpha,
                     )?;
                     pass.memory_barrier()?;
                     return attention_mu_split_inner(
-                        ctx, pass, &q2, k_cache, v_cache, &rt2, &s2, partial, &o2, g2.as_ref(),
-                        q_clip, None, r2, n_head, n_head_kv, Param::U32((p0 + r1) as u32),
-                        p0 + r1, slots, is_swa, window, extent, qk_clip, log_floor, log_alpha,
+                        ctx,
+                        pass,
+                        &q2,
+                        k_cache,
+                        v_cache,
+                        &rt2,
+                        &s2,
+                        partial,
+                        &o2,
+                        g2.as_ref(),
+                        q_clip,
+                        None,
+                        r2,
+                        n_head,
+                        n_head_kv,
+                        Param::U32((p0 + r1) as u32),
+                        p0 + r1,
+                        slots,
+                        is_swa,
+                        window,
+                        extent,
+                        qk_clip,
+                        log_floor,
+                        log_alpha,
                     );
                 }
             }
@@ -2495,19 +2876,21 @@ fn attention_mu_split_inner(
     }
     let g = n_head / n_head_kv;
     let q_tiles = (rows * g).div_ceil(16);
-    let (chunks, chunk_keys) = attn_mu_split_grid_ex(max_pos, rows, is_swa, window, bk64);
+    let (chunks, chunk_keys) =
+        attn_mu_split_grid_ex(max_pos, rows, is_swa, window, bk64);
     if chunk_keys == 0 {
         let pos_u = match pos0 {
             Param::U32(v) => v as usize,
             _ => max_pos,
         };
         return attention_mu_inner(
-            ctx, pass, q, k_cache, v_cache, rel_table, sinks, out, gate, q_clip, rel_fused, rows,
-            n_head, n_head_kv, pos_u, slots, is_swa, window, extent, qk_clip, log_floor,
-            log_alpha,
+            ctx, pass, q, k_cache, v_cache, rel_table, sinks, out, gate, q_clip,
+            rel_fused, rows, n_head, n_head_kv, pos_u, slots, is_swa, window, extent,
+            qk_clip, log_floor, log_alpha,
         );
     }
-    let (kname, r_proj, rel_bias_t, rel_clip_t, rel_ty, rel_clip_thr) = match rel_fused {
+    let (kname, r_proj, rel_bias_t, rel_clip_t, rel_ty, rel_clip_thr) = match rel_fused
+    {
         Some((rp, rb, rc, thr)) => {
             ensure!(
                 rb.ty == GgmlType::F32,
@@ -2528,7 +2911,9 @@ fn attention_mu_split_inner(
                 if rc.is_some() { thr } else { 0.0 },
             )
         }
-        None => ("inkling2_attn_mu_split", rel_table, rel_table, rel_table, 3u32, 0.0f32),
+        None => {
+            ("inkling2_attn_mu_split", rel_table, rel_table, rel_table, 3u32, 0.0f32)
+        }
     };
     let p_split = ctx.pipeline(kname, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(
@@ -2811,8 +3196,14 @@ fn attention_m8_split_inner(
         attention_m8_split_supported(ctx),
         "inkling2_attn_m8_split requires 8x8x8 FP16 cooperative matrices, >= 128 threads, and >= 15616 B shared memory"
     );
-    ensure!(!is_swa || slots >= 64, "inkling2_attn_m8_split requires slots >= 64 for SWA");
-    ensure!(n_head.is_multiple_of(n_head_kv), "inkling2_attn_m8_split H={n_head} kvh={n_head_kv}");
+    ensure!(
+        !is_swa || slots >= 64,
+        "inkling2_attn_m8_split requires slots >= 64 for SWA"
+    );
+    ensure!(
+        n_head.is_multiple_of(n_head_kv),
+        "inkling2_attn_m8_split H={n_head} kvh={n_head_kv}"
+    );
     let bk64 = rel_fused.is_some();
     if !is_swa
         && rows > 1
@@ -2835,36 +3226,121 @@ fn attention_m8_split_inner(
                 let o1 = out.view(0, &[r1, n_head * hd])?;
                 let o2 = out.view(r1 * n_head * hd, &[r2, n_head * hd])?;
                 let g1 = gate.map(|g| g.view(0, &[r1, n_head * hd])).transpose()?;
-                let g2 = gate.map(|g| g.view(r1 * n_head * hd, &[r2, n_head * hd])).transpose()?;
+                let g2 = gate
+                    .map(|g| g.view(r1 * n_head * hd, &[r2, n_head * hd]))
+                    .transpose()?;
                 if let Some((rp, rb, rc, thr)) = rel_fused {
                     let rp1 = rp.view(0, &[r1, n_head * 16])?;
                     let rp2 = rp.view(r1 * n_head * 16, &[r2, n_head * 16])?;
                     attention_m8_split_inner(
-                        ctx, pass, &q1, k_cache, v_cache, &rp1, &s1, partial, &o1, g1.as_ref(),
-                        q_clip, Some((&rp1, rb, rc, thr)), r1, n_head, n_head_kv,
-                        Param::U32(p0 as u32), p0, slots, is_swa, window, extent, qk_clip,
-                        log_floor, log_alpha,
+                        ctx,
+                        pass,
+                        &q1,
+                        k_cache,
+                        v_cache,
+                        &rp1,
+                        &s1,
+                        partial,
+                        &o1,
+                        g1.as_ref(),
+                        q_clip,
+                        Some((&rp1, rb, rc, thr)),
+                        r1,
+                        n_head,
+                        n_head_kv,
+                        Param::U32(p0 as u32),
+                        p0,
+                        slots,
+                        is_swa,
+                        window,
+                        extent,
+                        qk_clip,
+                        log_floor,
+                        log_alpha,
                     )?;
                     pass.memory_barrier()?;
                     return attention_m8_split_inner(
-                        ctx, pass, &q2, k_cache, v_cache, &rp2, &s2, partial, &o2, g2.as_ref(),
-                        q_clip, Some((&rp2, rb, rc, thr)), r2, n_head, n_head_kv,
-                        Param::U32((p0 + r1) as u32), p0 + r1, slots, is_swa, window, extent,
-                        qk_clip, log_floor, log_alpha,
+                        ctx,
+                        pass,
+                        &q2,
+                        k_cache,
+                        v_cache,
+                        &rp2,
+                        &s2,
+                        partial,
+                        &o2,
+                        g2.as_ref(),
+                        q_clip,
+                        Some((&rp2, rb, rc, thr)),
+                        r2,
+                        n_head,
+                        n_head_kv,
+                        Param::U32((p0 + r1) as u32),
+                        p0 + r1,
+                        slots,
+                        is_swa,
+                        window,
+                        extent,
+                        qk_clip,
+                        log_floor,
+                        log_alpha,
                     );
                 } else {
                     let rt1 = rel_table.view(0, &[r1, n_head * extent])?;
-                    let rt2 = rel_table.view(r1 * n_head * extent, &[r2, n_head * extent])?;
+                    let rt2 =
+                        rel_table.view(r1 * n_head * extent, &[r2, n_head * extent])?;
                     attention_m8_split_inner(
-                        ctx, pass, &q1, k_cache, v_cache, &rt1, &s1, partial, &o1, g1.as_ref(),
-                        q_clip, None, r1, n_head, n_head_kv, Param::U32(p0 as u32), p0, slots,
-                        is_swa, window, extent, qk_clip, log_floor, log_alpha,
+                        ctx,
+                        pass,
+                        &q1,
+                        k_cache,
+                        v_cache,
+                        &rt1,
+                        &s1,
+                        partial,
+                        &o1,
+                        g1.as_ref(),
+                        q_clip,
+                        None,
+                        r1,
+                        n_head,
+                        n_head_kv,
+                        Param::U32(p0 as u32),
+                        p0,
+                        slots,
+                        is_swa,
+                        window,
+                        extent,
+                        qk_clip,
+                        log_floor,
+                        log_alpha,
                     )?;
                     pass.memory_barrier()?;
                     return attention_m8_split_inner(
-                        ctx, pass, &q2, k_cache, v_cache, &rt2, &s2, partial, &o2, g2.as_ref(),
-                        q_clip, None, r2, n_head, n_head_kv, Param::U32((p0 + r1) as u32),
-                        p0 + r1, slots, is_swa, window, extent, qk_clip, log_floor, log_alpha,
+                        ctx,
+                        pass,
+                        &q2,
+                        k_cache,
+                        v_cache,
+                        &rt2,
+                        &s2,
+                        partial,
+                        &o2,
+                        g2.as_ref(),
+                        q_clip,
+                        None,
+                        r2,
+                        n_head,
+                        n_head_kv,
+                        Param::U32((p0 + r1) as u32),
+                        p0 + r1,
+                        slots,
+                        is_swa,
+                        window,
+                        extent,
+                        qk_clip,
+                        log_floor,
+                        log_alpha,
                     );
                 }
             }
@@ -2872,19 +3348,21 @@ fn attention_m8_split_inner(
     }
     let g = n_head / n_head_kv;
     let q_tiles = (rows * g).div_ceil(16);
-    let (chunks, chunk_keys) = attn_mu_split_grid_ex(max_pos, rows, is_swa, window, bk64);
+    let (chunks, chunk_keys) =
+        attn_mu_split_grid_ex(max_pos, rows, is_swa, window, bk64);
     if chunk_keys == 0 {
         let pos_u = match pos0 {
             Param::U32(v) => v as usize,
             _ => max_pos,
         };
         return attention_m8_inner(
-            ctx, pass, q, k_cache, v_cache, rel_table, sinks, out, gate, q_clip, rel_fused, rows,
-            n_head, n_head_kv, pos_u, slots, is_swa, window, extent, qk_clip, log_floor,
-            log_alpha,
+            ctx, pass, q, k_cache, v_cache, rel_table, sinks, out, gate, q_clip,
+            rel_fused, rows, n_head, n_head_kv, pos_u, slots, is_swa, window, extent,
+            qk_clip, log_floor, log_alpha,
         );
     }
-    let (kname, r_proj, rel_bias_t, rel_clip_t, rel_ty, rel_clip_thr) = match rel_fused {
+    let (kname, r_proj, rel_bias_t, rel_clip_t, rel_ty, rel_clip_thr) = match rel_fused
+    {
         Some((rp, rb, rc, thr)) => {
             ensure!(
                 rb.ty == GgmlType::F32,
@@ -2905,7 +3383,9 @@ fn attention_m8_split_inner(
                 if rc.is_some() { thr } else { 0.0 },
             )
         }
-        None => ("inkling2_attn_m8_split", rel_table, rel_table, rel_table, 3u32, 0.0f32),
+        None => {
+            ("inkling2_attn_m8_split", rel_table, rel_table, rel_table, 3u32, 0.0f32)
+        }
     };
     let p_split = ctx.pipeline(kname, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(
@@ -3210,7 +3690,8 @@ pub fn dspark_attn_split_dyn(
     let (ctx_chunks, chunk_keys) = dspark_split_grid(max_ctx_len);
     let total_chunks = ctx_chunks + 1;
 
-    let p_split = ctx.pipeline("inkling2_dspark_attn_split", SOURCE, MslVersion::V3_1)?;
+    let p_split =
+        ctx.pipeline("inkling2_dspark_attn_split", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(
         &p_split,
         &[
@@ -3238,7 +3719,8 @@ pub fn dspark_attn_split_dyn(
     )?;
     pass.level_barrier(&[partial])?;
 
-    let p_comb = ctx.pipeline("inkling2_dspark_attn_combine", SOURCE, MslVersion::V3_1)?;
+    let p_comb =
+        ctx.pipeline("inkling2_dspark_attn_combine", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p_comb,
         &[partial.binding(), out.binding()],
@@ -3277,8 +3759,8 @@ pub fn rel_bias_clipped(
     log_alpha: f32,
 ) -> Result<()> {
     rel_bias_clipped_ext(
-        ctx, pass, r_proj, bias, out, r_clip, n_rows, nh, bias.rows, rel_clip, pos0, log_floor,
-        log_alpha,
+        ctx, pass, r_proj, bias, out, r_clip, n_rows, nh, bias.rows, rel_clip, pos0,
+        log_floor, log_alpha,
     )
 }
 
@@ -3299,7 +3781,11 @@ pub fn rel_bias_clipped_ext(
     log_floor: usize,
     log_alpha: f32,
 ) -> Result<()> {
-    ensure!(active_ext > 0 && active_ext <= bias.rows, "rel_bias active_ext {active_ext} > {}", bias.rows);
+    ensure!(
+        active_ext > 0 && active_ext <= bias.rows,
+        "rel_bias active_ext {active_ext} > {}",
+        bias.rows
+    );
     let ty_code: usize = match bias.ty {
         GgmlType::F32 => 0,
         GgmlType::F16 => 1,
@@ -3352,7 +3838,10 @@ pub fn copy_f32(
         &p,
         &[src.binding(), dst.binding()],
         &[&u32_bytes(n)],
-        Grid::Threadgroups { groups: (n.div_ceil(256), 1, 1), threadgroup: (256, 1, 1) },
+        Grid::Threadgroups {
+            groups: (n.div_ceil(256), 1, 1),
+            threadgroup: (256, 1, 1),
+        },
     )
 }
 
@@ -3479,8 +3968,11 @@ pub fn moe_sum_sconv(
 ) -> Result<()> {
     ensure!((2..=8).contains(&n_conv), "moe_sum_sconv n_conv={n_conv}");
     let fast4 = n_conv == 4 && rows * k <= 64;
-    let (name, tg) =
-        if fast4 { ("inkling2_moe_sum_sconv_4", 32usize) } else { ("inkling2_moe_sum_sconv", 64usize) };
+    let (name, tg) = if fast4 {
+        ("inkling2_moe_sum_sconv_4", 32usize)
+    } else {
+        ("inkling2_moe_sum_sconv", 64usize)
+    };
     let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -3692,11 +4184,41 @@ pub fn moe_down_sum(
     k_exp: usize,
     h: usize,
 ) -> Result<()> {
+    moe_down_sum_sconv4(
+        ctx, pass, situ_out, w, exp_ids, exp_w, exp_scale, moe_out, None, rows, k_exp,
+        h,
+    )
+}
+
+/// [`moe_down_sum`] with optional fused single-token `sconv_4` + residual add
+/// epilogue (`sconv4 = Some((conv_w, hist, residual))`, `rows == 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_sum_sconv4(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    situ_out: &Tensor,
+    w: &QWeight,
+    exp_ids: &Tensor,
+    exp_w: &Tensor,
+    exp_scale: Option<&Tensor>,
+    out: &Tensor,
+    sconv4: Option<(&Tensor, &Tensor, &Tensor)>,
+    rows: usize,
+    k_exp: usize,
+    h: usize,
+) -> Result<()> {
+    if sconv4.is_some() {
+        ensure!(rows == 1, "moe_down_sum_sconv4 fused epilogue requires rows == 1");
+    }
     let p = ctx.pipeline(moe_down_sum_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
     let tg = if matches!(w.ty, GgmlType::Q8_0 | GgmlType::Nvfp4 | GgmlType::Q2_0) {
         128
     } else {
         256
+    };
+    let (conv_w, hist, residual, has_sconv4) = match sconv4 {
+        Some((cw, hi, res)) => (cw, hi, res, 1usize),
+        None => (out, out, out, 0usize),
     };
     pass.dispatch_at(
         &p,
@@ -3706,7 +4228,10 @@ pub fn moe_down_sum(
             exp_ids.binding(),
             exp_w.binding(),
             exp_scale.unwrap_or(situ_out).binding(),
-            moe_out.binding(),
+            out.binding(),
+            conv_w.binding(),
+            hist.binding(),
+            residual.binding(),
         ],
         &[
             &u32_bytes(h),
@@ -3714,6 +4239,7 @@ pub fn moe_down_sum(
             &u32_bytes(w.row_bytes),
             &u32_bytes(k_exp),
             &u32_bytes(usize::from(exp_scale.is_some())),
+            &u32_bytes(has_sconv4),
         ],
         Grid::Threadgroups {
             groups: (h.div_ceil(8), rows, 1),
@@ -3817,8 +4343,20 @@ pub fn router_bucket(
     route_scale: f32,
 ) -> Result<()> {
     router_bucket_ex(
-        ctx, pass, logits, bias, out_ids, out_w, sorted_rk, tiles, n_tiles, rows, n_expert,
-        top_k, route_scale, None,
+        ctx,
+        pass,
+        logits,
+        bias,
+        out_ids,
+        out_w,
+        sorted_rk,
+        tiles,
+        n_tiles,
+        rows,
+        n_expert,
+        top_k,
+        route_scale,
+        None,
     )
 }
 
@@ -3872,6 +4410,160 @@ pub fn router_bucket_ex(
     )
 }
 
+/// Workgroup size (`1024` or `512`) for fused single-row [`router_bf16`] if supported.
+pub fn router_bf16_supported(
+    ctx: &MetalContext,
+    w: &QWeight,
+    h: usize,
+    n_expert: usize,
+    top_k: usize,
+) -> Option<usize> {
+    if w.ty != GgmlType::Bf16
+        || h == 0
+        || h > 4096
+        || !h.is_multiple_of(8)
+        || n_expert == 0
+        || n_expert > 256
+        || top_k == 0
+        || top_k > 16
+        || ctx.max_workgroup_shared_memory() < 20 * 1024
+    {
+        return None;
+    }
+    if ctx.max_workgroup_invocations() >= 1024 {
+        Some(1024)
+    } else if ctx.max_workgroup_invocations() >= 512 {
+        Some(512)
+    } else {
+        None
+    }
+}
+
+/// Fused single-token BF16 router projection + sigmoid top-k selection.
+#[allow(clippy::too_many_arguments)]
+pub fn router_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    w: &QWeight,
+    bias: Option<&Tensor>,
+    out_ids: &Tensor,
+    out_w: &Tensor,
+    h: usize,
+    n_expert: usize,
+    top_k: usize,
+    route_scale: f32,
+) -> Result<()> {
+    let tg = router_bf16_supported(ctx, w, h, n_expert, top_k)
+        .ok_or_else(|| anyhow::anyhow!("router_bf16 unsupported shape"))?;
+    let p = ctx.pipeline("inkling2_router_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[
+            x.binding(),
+            w.t.binding(),
+            bias.unwrap_or(x).binding(),
+            out_ids.binding(),
+            out_w.binding(),
+        ],
+        &[
+            &u32_bytes(h),
+            &u32_bytes(n_expert),
+            &u32_bytes(top_k),
+            &u32_bytes(usize::from(bias.is_some())),
+            &f32_bytes(route_scale),
+        ],
+        Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (tg, 1, 1) },
+    )
+}
+
+/// Workgroup size (`1024` or `512`) for fused multi-row [`router_bucket_bf16_ex`] if supported.
+pub fn router_bucket_bf16_supported(
+    ctx: &MetalContext,
+    w: &QWeight,
+    rows: usize,
+    h: usize,
+    n_expert: usize,
+    top_k: usize,
+) -> Option<usize> {
+    if w.ty != GgmlType::Bf16
+        || !(2..=8).contains(&rows)
+        || h == 0
+        || !h.is_multiple_of(8)
+        || n_expert == 0
+        || n_expert > 256
+        || top_k == 0
+        || top_k > 16
+        || ctx.max_workgroup_shared_memory() < 29 * 1024
+    {
+        return None;
+    }
+    if ctx.max_workgroup_invocations() >= 1024 {
+        Some(1024)
+    } else if ctx.max_workgroup_invocations() >= 512 {
+        Some(512)
+    } else {
+        None
+    }
+}
+
+/// Fused multi-row (`2..=8`) BF16 router projection + top-k + expert bucketing
+/// + optional indirect MoE dispatch commands.
+#[allow(clippy::too_many_arguments)]
+pub fn router_bucket_bf16_ex(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    w: &QWeight,
+    bias: Option<&Tensor>,
+    out_ids: &Tensor,
+    out_w: &Tensor,
+    sorted_rk: &Tensor,
+    tiles: &Tensor,
+    n_tiles: &Tensor,
+    rows: usize,
+    h: usize,
+    n_expert: usize,
+    top_k: usize,
+    route_scale: f32,
+    indirect_gx: Option<(usize, usize)>,
+) -> Result<()> {
+    let tg = router_bucket_bf16_supported(ctx, w, rows, h, n_expert, top_k)
+        .ok_or_else(|| anyhow::anyhow!("router_bucket_bf16 unsupported shape"))?;
+    let (gx_gu, gx_down) = indirect_gx.unwrap_or((0, 0));
+    if indirect_gx.is_some() {
+        ensure!(
+            n_tiles.numel() >= 12,
+            "router_bucket_bf16_ex indirect needs n_tiles[12]"
+        );
+    }
+    let p = ctx.pipeline("inkling2_router_bucket_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[
+            x.binding(),
+            w.t.binding(),
+            bias.unwrap_or(x).binding(),
+            out_ids.binding(),
+            out_w.binding(),
+            sorted_rk.binding(),
+            tiles.binding(),
+            n_tiles.binding(),
+        ],
+        &[
+            &u32_bytes(rows),
+            &u32_bytes(h),
+            &u32_bytes(n_expert),
+            &u32_bytes(top_k),
+            &u32_bytes(usize::from(bias.is_some())),
+            &f32_bytes(route_scale),
+            &u32_bytes(gx_gu),
+            &u32_bytes(gx_down),
+        ],
+        Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (tg, 1, 1) },
+    )
+}
+
 /// Fused DSpark Markov `embed(markov_w1[prev_tok]) + concat + joint_proj(BF16) + GRU`.
 #[allow(clippy::too_many_arguments)]
 pub fn dspark_markov_gru_bf16(
@@ -3896,7 +4588,8 @@ pub fn dspark_markov_gru_bf16(
             && h.is_multiple_of(8),
         "dspark_markov_gru_bf16 unsupported shape"
     );
-    let p = ctx.pipeline("inkling2_dspark_markov_gru_bf16", SOURCE, MslVersion::V3_1)?;
+    let p =
+        ctx.pipeline("inkling2_dspark_markov_gru_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
         &[
@@ -3911,7 +4604,10 @@ pub fn dspark_markov_gru_bf16(
             latent.binding(),
         ],
         &[&u32_bytes(rank), &u32_bytes(h), &u32_bytes(markov_w1.rows)],
-        Grid::Threadgroups { groups: (rank.div_ceil(4), 1, 1), threadgroup: (128, 1, 1) },
+        Grid::Threadgroups {
+            groups: (rank.div_ceil(4), 1, 1),
+            threadgroup: (128, 1, 1),
+        },
     )
 }
 
@@ -3932,7 +4628,8 @@ pub fn dspark_hidden_out_add_bf16(
         hidden_out.ty == GgmlType::Bf16 && rank <= 512 && rank.is_multiple_of(8),
         "dspark_hidden_out_add_bf16 unsupported shape"
     );
-    let p = ctx.pipeline("inkling2_dspark_hidden_out_add_bf16", SOURCE, MslVersion::V3_1)?;
+    let p =
+        ctx.pipeline("inkling2_dspark_hidden_out_add_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
         &[
@@ -3970,7 +4667,8 @@ pub fn draft_head_q4_0_argmax(
         "draft_head_q4_0_argmax part buffers too small ({} < {n_parts})",
         part_val.numel()
     );
-    let p1 = ctx.pipeline("inkling2_draft_head_q4_0_argmax", SOURCE, MslVersion::V3_1)?;
+    let p1 =
+        ctx.pipeline("inkling2_draft_head_q4_0_argmax", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p1,
         &[x.binding(), w.t.binding(), part_val.binding(), part_idx.binding()],
@@ -4010,7 +4708,8 @@ pub fn draft_head_q2_k_argmax(
         "draft_head_q2_k_argmax part buffers too small ({} < {n_parts})",
         part_val.numel()
     );
-    let p1 = ctx.pipeline("inkling2_draft_head_q2_k_argmax", SOURCE, MslVersion::V3_1)?;
+    let p1 =
+        ctx.pipeline("inkling2_draft_head_q2_k_argmax", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p1,
         &[x.binding(), w.t.binding(), part_val.binding(), part_idx.binding()],
@@ -4163,8 +4862,21 @@ pub fn moe_gu_m4(
     linear_beta: f32,
 ) -> Result<()> {
     moe_gu_m4_ex(
-        ctx, pass, x, w, sorted_rk, tiles, n_tiles, None, exp_scale, situ_out, max_tiles, ff,
-        k_exp, beta, linear_beta,
+        ctx,
+        pass,
+        x,
+        w,
+        sorted_rk,
+        tiles,
+        n_tiles,
+        None,
+        exp_scale,
+        situ_out,
+        max_tiles,
+        ff,
+        k_exp,
+        beta,
+        linear_beta,
     )
 }
 
@@ -4207,7 +4919,14 @@ pub fn moe_gu_m4_ex(
     let params: [&[u8]; 7] = [&b_ff, &b_cols, &b_rb, &b_k, &b_hs, &b_beta, &b_lb];
     if let Some(off) = indirect_off {
         let (ibuf, ioff) = n_tiles.binding();
-        pass.dispatch_indirect_at(&p, &bufs, &params, (ibuf, ioff + off), (gx, max_tiles, 1), (256, 1, 1))
+        pass.dispatch_indirect_at(
+            &p,
+            &bufs,
+            &params,
+            (ibuf, ioff + off),
+            (gx, max_tiles, 1),
+            (256, 1, 1),
+        )
     } else {
         pass.dispatch_at(
             &p,
@@ -4271,7 +4990,14 @@ pub fn moe_down_m4_ex(
     let params: [&[u8]; 3] = [&b_h, &b_cols, &b_rb];
     if let Some(off) = indirect_off {
         let (ibuf, ioff) = n_tiles.binding();
-        pass.dispatch_indirect_at(&p, &bufs, &params, (ibuf, ioff + off), (gx, max_tiles, 1), (256, 1, 1))
+        pass.dispatch_indirect_at(
+            &p,
+            &bufs,
+            &params,
+            (ibuf, ioff + off),
+            (gx, max_tiles, 1),
+            (256, 1, 1),
+        )
     } else {
         pass.dispatch_at(
             &p,

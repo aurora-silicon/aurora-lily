@@ -12,7 +12,7 @@ use super::model::{
 use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
 };
-use crate::kernels::sample::{SamplingParams, sample_f32};
+use crate::kernels::sample::{SamplingParams, sample_f32, sample_f32_dyn};
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::tensor::{DType, Tensor};
 
@@ -221,7 +221,11 @@ impl DecodeStateApi for Inkling2State {
                     host_copy(&src_ds.v_ctx[l], &dst_ds.v_ctx[l], bytes);
                 }
             }
-            host_copy(&src_ds.f_rnn_last, &dst_ds.f_rnn_last, src_ds.f_rnn_last.byte_len());
+            host_copy(
+                &src_ds.f_rnn_last,
+                &dst_ds.f_rnn_last,
+                src_ds.f_rnn_last.byte_len(),
+            );
             dst_ds.pos = ds_tokens;
         }
         self.pos = tokens;
@@ -422,7 +426,14 @@ impl LanguageModel for Inkling2Model {
             if let (Some(ds), Some(ds_state), Some(cap_buf)) =
                 (&self.dspark, &mut state.dspark, &scratch.dspark_cap)
             {
-                ds.inject_gpu(ctx, ds_state, cap_buf, scratch.max_rows, chunk, state.pos)?;
+                ds.inject_gpu(
+                    ctx,
+                    ds_state,
+                    cap_buf,
+                    scratch.max_rows,
+                    chunk,
+                    state.pos,
+                )?;
             }
             state.pos += chunk;
             off += chunk;
@@ -576,17 +587,25 @@ impl LanguageModel for Inkling2Model {
         // Update cached GPU short-conv rollback pointer table if session buffers changed.
         let n_entries = state.slots.len() * 4;
         let max_hist_floats = self.cfg.hidden.max(
-            (0..self.cfg.n_phys).map(|p| self.cfg.kv_width(p)).max().unwrap_or(self.cfg.hidden),
+            (0..self.cfg.n_phys)
+                .map(|p| self.cfg.kv_width(p))
+                .max()
+                .unwrap_or(self.cfg.hidden),
         ) * (self.cfg.sconv_l_cache - 1);
         {
             let vs_mut = scratch
                 .verify
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
-            ensure!(rows <= vs_mut.max_rows, "verify rows {rows} > {}", vs_mut.max_rows);
+            ensure!(
+                rows <= vs_mut.max_rows,
+                "verify rows {rows} > {}",
+                vs_mut.max_rows
+            );
             let cur_key = (
                 state.id,
-                vs_mut.trace[0][0].buffer().address() + vs_mut.trace[0][0].binding().1 as u64,
+                vs_mut.trace[0][0].buffer().address()
+                    + vs_mut.trace[0][0].binding().1 as u64,
             );
             if vs_mut.rb_key != cur_key {
                 let mut entries: Vec<u64> = Vec::with_capacity(n_entries * 3);
@@ -601,8 +620,10 @@ impl LanguageModel for Inkling2Model {
                         (&tr[3], &sc_slot.ffn_hist, h_c),
                     ];
                     for (t_src, h_dst, c_dim) in pairs {
-                        entries.push(t_src.buffer().address() + t_src.binding().1 as u64);
-                        entries.push(h_dst.buffer().address() + h_dst.binding().1 as u64);
+                        entries
+                            .push(t_src.buffer().address() + t_src.binding().1 as u64);
+                        entries
+                            .push(h_dst.buffer().address() + h_dst.binding().1 as u64);
                         entries.push(c_dim);
                     }
                 }
@@ -620,14 +641,21 @@ impl LanguageModel for Inkling2Model {
             && self.dspark.as_ref().is_some_and(|ds| ds.cfg.head_dim == 128)
             && state.dspark.is_some()
             && scratch.dspark_cap.is_some();
-        let greedy = params.is_greedy() && !params.uses_penalties();
+        let no_penalties = !params.uses_penalties();
+        let greedy = params.is_greedy() && no_penalties;
         let can_dyn = can_fast_spec
-            && greedy
+            && no_penalties
             && self.can_use_dyn_pos_verify(ctx, state, rows, pos_before);
 
         scratch.stage_tokens(&tokens)?;
         if can_dyn {
             vs.pos_gpu.write_bytes(bytemuck::cast_slice(&[pos_before as u32]))?;
+            if !greedy {
+                let steps: Vec<u32> = (0..rows).map(|r| (step0 + r) as u32).collect();
+                vs.step_gpu
+                    .view(0, &[rows])?
+                    .write_bytes(bytemuck::cast_slice(&steps))?;
+            }
         }
 
         #[cfg(target_os = "linux")]
@@ -636,6 +664,9 @@ impl LanguageModel for Inkling2Model {
                 .layers
                 .iter()
                 .any(|l| l.attn_rel_bias.ty == crate::gguf::GgmlType::F32);
+
+        #[cfg(target_os = "linux")]
+        let cur_sample_key = super::model::VerifySampleKey::from_params(params);
 
         #[cfg(target_os = "linux")]
         let (cur_rb_key, cur_kv_key, cur_global_grid, cur_swa_grid, cur_dspark_grids) = {
@@ -676,6 +707,7 @@ impl LanguageModel for Inkling2Model {
                 Some(a)
                     if a.rows == rows
                         && a.next_drafts == next_drafts
+                        && a.sample_key == cur_sample_key
                         && a.rb_key == cur_rb_key
                         && a.kv_key == cur_kv_key
                         && a.global_grid == cur_global_grid
@@ -787,6 +819,7 @@ impl LanguageModel for Inkling2Model {
                         pass: detached,
                         rows,
                         next_drafts,
+                        sample_key: cur_sample_key,
                         rb_key: cur_rb_key,
                         kv_key: cur_kv_key,
                         global_grid: next_global_grid,
@@ -805,11 +838,8 @@ impl LanguageModel for Inkling2Model {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
         let draws = vs.draws_gpu.to_u32()?[..rows].to_vec();
-        let spec_fast_accepted = if can_fast_spec {
-            Some(vs.spec_meta.to_u32()?[0] as usize)
-        } else {
-            None
-        };
+        let spec_fast_accepted =
+            if can_fast_spec { Some(vs.spec_meta.to_u32()?[0] as usize) } else { None };
 
         if let Some(vs_mut) = scratch.verify.as_mut() {
             vs_mut.pending = Some(super::model::VerifyPending {
@@ -840,7 +870,11 @@ impl LanguageModel for Inkling2Model {
             .and_then(|v| v.pending.take())
             .ok_or_else(|| anyhow::anyhow!("finish_speculation without verify"))?;
         let kept = 1 + accepted;
-        ensure!(kept <= pending.rows, "finish_speculation kept {kept} > {}", pending.rows);
+        ensure!(
+            kept <= pending.rows,
+            "finish_speculation kept {kept} > {}",
+            pending.rows
+        );
 
         // Fast path: `verify()` already ran GPU rollback, DSpark inject, and DSpark propose
         // inside its single command buffer for this exact `accepted` count!
@@ -997,7 +1031,29 @@ impl Inkling2Model {
             for r in 0..rows {
                 let row_logits = vs.logits.view(r * vocab, &[vocab])?;
                 let out = vs.draws_gpu.view(r, &[1])?;
-                sample_f32(ctx, cp, &row_logits, &scratch.sampler, params, step0 + r, &out)?;
+                if use_dyn_pos {
+                    let step_slot = vs.step_gpu.view(r, &[1])?;
+                    let (sb, so) = step_slot.binding();
+                    sample_f32_dyn(
+                        ctx,
+                        cp,
+                        &row_logits,
+                        &scratch.sampler,
+                        params,
+                        crate::metal::Param::Gpu(sb, so),
+                        &out,
+                    )?;
+                } else {
+                    sample_f32(
+                        ctx,
+                        cp,
+                        &row_logits,
+                        &scratch.sampler,
+                        params,
+                        step0 + r,
+                        &out,
+                    )?;
+                }
                 if r + 1 < rows {
                     cp.memory_barrier()?;
                 }

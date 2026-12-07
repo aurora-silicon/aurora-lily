@@ -234,7 +234,19 @@ float i2_tanh(float x) {
 }
 
 #if defined(I2_TY_MXFP4) || defined(I2_TY_NVFP4)
-#include "inkling2_nvfp4_lut.glsl"
+// Pure-ALU branchless SWAR E2M1 pair + UE4M3FN decoder: zero LUT arrays,
+// zero function-scope stack copies under `glslc -O`, bit-exact vs ggml!
+vec2 i2_gm_e2m1_pair(uint p) {
+    const uint h2 = ((p & 0x00070007u) << 9u) | ((p & 0x00080008u) << 12u);
+    return unpackHalf2x16(h2);
+}
+float i2_gm_ue4m3_x32k(uint x) {
+    x &= 0xffu;
+    const uint b = x & 0x7fu;
+    const float norm = uintBitsToFloat((b + (134u << 3u)) << 20u);
+    const float sub = float(b) * 32.0;
+    return (x == 0x7fu) ? 0.0 : ((b < 8u) ? sub : norm);
+}
 #endif
 
 #define GM_STORE_TILE(at, w)                                                                  \
@@ -402,19 +414,25 @@ void i2_gm_decode8(uint64_t row, uint k, out float w[8]) {
     const uint ex = uint(U8(b).v[0]);
     const float d = ex < 2u ? uintBitsToFloat(0x00200000u << ex) : uintBitsToFloat((ex - 1u) << 23u);
     const uint j = k & 31u, at = j & 15u, shift = j < 16u ? 0u : 4u;
-    [[unroll]] for (uint i = 0u; i < 8u; i++) {
-        const uint byte_v = uint(U8(b + 1u).v[at + i]);
-        w[i] = d * i2_fp4_lut[(byte_v >> shift) & 0xfu];
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        const uint p0 = (uint(U8(b + 1u).v[at + 2u * i]) >> shift) & 0xfu;
+        const uint p1 = (uint(U8(b + 1u).v[at + 2u * i + 1u]) >> shift) & 0xfu;
+        const vec2 v2 = (i2_gm_e2m1_pair(p0 | (p1 << 16u)) * 32768.0) * d;
+        w[2u * i] = v2.x;
+        w[2u * i + 1u] = v2.y;
     }
 #elif defined(I2_TY_NVFP4)
     const uint64_t b = row + uint64_t(k >> 6u) * 36u;
     const uint sb = (k >> 4u) & 3u;
     const uint hi = (k >> 3u) & 1u;
-    const float d = i2_ue4m3_lut[(U32(b).v[0] >> (8u * sb)) & 0xffu];
+    const float d = i2_gm_ue4m3_x32k(U32(b).v[0] >> (8u * sb));
     const uvec2 q = U32x2(b + 4u + 8u * sb).v[0] >> (4u * hi);
-    [[unroll]] for (uint i = 0u; i < 8u; i++) {
-        w[i] = d * i2_fp4_lut[(q[i >> 2u] >> (8u * (i & 3u))) & 0xfu];
-    }
+    const vec2 a0 = i2_gm_e2m1_pair(q.x) * d;
+    const vec2 a1 = i2_gm_e2m1_pair(q.x >> 8u) * d;
+    const vec2 a2 = i2_gm_e2m1_pair(q.y) * d;
+    const vec2 a3 = i2_gm_e2m1_pair(q.y >> 8u) * d;
+    w[0] = a0.x; w[1] = a1.x; w[2] = a0.y; w[3] = a1.y;
+    w[4] = a2.x; w[5] = a3.x; w[6] = a2.y; w[7] = a3.y;
 #elif defined(I2_TY_Q2_0)
     const uint64_t b = row + uint64_t(k >> 6u) * 18u;
     const float d = i2_h2f(uint(U16(b).v[0]));

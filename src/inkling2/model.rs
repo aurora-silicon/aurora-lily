@@ -150,10 +150,10 @@ enum LoopAction {
 #[derive(Clone, Copy, Debug)]
 struct VisitPlan {
     loop_action: LoopAction,
-    msg_ptrs: Option<(usize, usize)>,  // (u32 offset in ptrs_table, n_states)
+    msg_ptrs: Option<(usize, usize)>, // (u32 offset in ptrs_table, n_states)
     attn_ptrs: Option<(usize, usize)>, // (u32 offset in ptrs_table, n_states)
-    block_save_idx: Option<usize>,     // Some(b_idx) at block boundary, None -> residual add
-    ffn_ptrs: (usize, usize),          // (u32 offset in ptrs_table, n_states)
+    block_save_idx: Option<usize>, // Some(b_idx) at block boundary, None -> residual add
+    ffn_ptrs: (usize, usize),      // (u32 offset in ptrs_table, n_states)
 }
 
 /// Pending state between [`LanguageModel::verify`] and [`LanguageModel::finish_speculation`].
@@ -167,12 +167,49 @@ pub struct VerifyPending {
     pub spec_fast_accepted: Option<usize>,
 }
 
-/// Pre-encoded greedy verify + DSpark pass awaiting the next step's `pos_gpu` and `ids`.
+/// Bit-exact sampling configuration key guarding [`VerifyAhead`] reuse across
+/// greedy and sampled (penalty-free) verification steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifySampleKey {
+    pub greedy: bool,
+    pub temperature_bits: u32,
+    pub top_k: usize,
+    pub top_p_bits: u32,
+    pub min_p_bits: u32,
+    pub seed: u64,
+}
+
+impl VerifySampleKey {
+    pub fn from_params(params: &crate::kernels::sample::SamplingParams) -> Self {
+        if params.is_greedy() {
+            Self {
+                greedy: true,
+                temperature_bits: 0,
+                top_k: 1,
+                top_p_bits: 0,
+                min_p_bits: 0,
+                seed: 0,
+            }
+        } else {
+            Self {
+                greedy: false,
+                temperature_bits: params.temperature.to_bits(),
+                top_k: params.top_k,
+                top_p_bits: params.top_p.to_bits(),
+                min_p_bits: params.min_p.to_bits(),
+                seed: params.seed,
+            }
+        }
+    }
+}
+
+/// Pre-encoded verify + DSpark pass awaiting the next step's `pos_gpu`, `step_gpu`, and `ids`.
 #[cfg(target_os = "linux")]
 pub struct VerifyAhead {
     pub pass: crate::metal::DetachedPass,
     pub rows: usize,
     pub next_drafts: usize,
+    pub sample_key: VerifySampleKey,
     pub rb_key: (u64, u64),
     pub kv_key: (u64, u64),
     pub global_grid: (usize, usize),
@@ -184,16 +221,17 @@ pub struct VerifyAhead {
 /// GPU scratch for batched speculative verification (`rows = 1 + drafts`).
 pub struct VerifyScratch {
     pub max_rows: usize,
-    pub logits_raw: Tensor,       // F32 [max_rows, vocab_padded]
-    pub logits: Tensor,           // F32 [max_rows, vocab_unpadded]
-    pub draws_gpu: Tensor,        // U32 [max_rows]
-    pub argmax_val: Tensor,       // F32 [max_rows, 64]
-    pub argmax_idx: Tensor,       // U32 [max_rows, 64]
-    pub spec_meta: Tensor,        // U32 [6]: [accepted, kept, anchor, new_pos, kept-1, swa_start]
-    pub pos_gpu: Tensor,          // U32 [1]: runtime `pos_before` for pre-encoded verify passes
-    pub rb_table: Tensor,         // U32 [n_visits * 4 * 6] (3 u64s per sconv history tensor)
-    pub rb_key: (u64, u64),       // cached (state.id, trace[0][0] addr)
-    pub trace: Vec<[Tensor; 4]>,  // per slot: [k, v, attn, ffn] each [max_rows, C, hist_len]
+    pub logits_raw: Tensor,      // F32 [max_rows, vocab_padded]
+    pub logits: Tensor,          // F32 [max_rows, vocab_unpadded]
+    pub draws_gpu: Tensor,       // U32 [max_rows]
+    pub argmax_val: Tensor,      // F32 [max_rows, 64]
+    pub argmax_idx: Tensor,      // U32 [max_rows, 64]
+    pub spec_meta: Tensor, // U32 [6]: [accepted, kept, anchor, new_pos, kept-1, swa_start]
+    pub pos_gpu: Tensor, // U32 [1]: runtime `pos_before` for pre-encoded verify passes
+    pub step_gpu: Tensor, // U32 [max_rows]: runtime `step0 + r` RNG indices for sampled VerifyAhead
+    pub rb_table: Tensor, // U32 [n_visits * 4 * 6] (3 u64s per sconv history tensor)
+    pub rb_key: (u64, u64), // cached (state.id, trace[0][0] addr)
+    pub trace: Vec<[Tensor; 4]>, // per slot: [k, v, attn, ffn] each [max_rows, C, hist_len]
     pub pending: Option<VerifyPending>,
     #[cfg(target_os = "linux")]
     pub ahead: Option<VerifyAhead>,
@@ -224,39 +262,39 @@ pub struct Scratch {
     /// Precomputed per-visit mix/copy plan for zero-sync command buffer encoding.
     visit_plans: Vec<VisitPlan>,
     output_ptrs: (usize, usize),
-    mix_out: Tensor,       // [4, max_rows, H]
-    msg_out: Tensor,       // [4, max_rows, H]
-    attn_in: [Tensor; 3],  // [max_rows, H]
+    mix_out: Tensor,                   // [4, max_rows, H]
+    msg_out: Tensor,                   // [4, max_rows, H]
+    attn_in: [Tensor; 3],              // [max_rows, H]
     attn_in_bf16: Option<[Tensor; 3]>, // [ATTN_SPLIT_MAX_ROWS, H] BF16 for zero-conversion QKV cmat_bf16_bx
-    ctrl_cat: Tensor,      // [max_rows, 2*H]
-    ctrl_mid: Tensor,      // [max_rows, rank]
-    ctrl_gain: Tensor,     // [max_rows, H]
-    ctrl_forget: Tensor,   // [max_rows, H]
-    q: Tensor,             // [max_rows, q_w]
-    k_raw: Tensor,         // [max_rows, kv_w]
-    v_raw: Tensor,         // [max_rows, kv_w]
-    k_dyn: Tensor,         // [max_rows, n_head_kv * n_conv]
-    v_dyn: Tensor,         // [max_rows, n_head_kv * n_conv]
-    r_proj: Tensor,        // [max_rows, n_head * rel_len]
-    rel_table: Tensor,     // [max_rows, n_head * extent]
-    sinks: Tensor,         // [max_rows, n_head]
-    attn_partial: Tensor,  // [ATTN_SPLIT_MAX_ROWS, n_head, ATTN_SPLIT_MAX_CHUNKS, 130]
-    attn_out: Tensor,      // [max_rows, q_w]
-    attn_gate: Tensor,     // [max_rows, q_w]
-    wo_out: Tensor,        // [max_rows, H]
-    ffn_normed: Tensor,    // [max_rows, H]
+    ctrl_cat: Tensor,                  // [max_rows, 2*H]
+    ctrl_mid: Tensor,                  // [max_rows, rank]
+    ctrl_gain: Tensor,                 // [max_rows, H]
+    ctrl_forget: Tensor,               // [max_rows, H]
+    q: Tensor,                         // [max_rows, q_w]
+    k_raw: Tensor,                     // [max_rows, kv_w]
+    v_raw: Tensor,                     // [max_rows, kv_w]
+    k_dyn: Tensor,                     // [max_rows, n_head_kv * n_conv]
+    v_dyn: Tensor,                     // [max_rows, n_head_kv * n_conv]
+    r_proj: Tensor,                    // [max_rows, n_head * rel_len]
+    rel_table: Tensor,                 // [max_rows, n_head * extent]
+    sinks: Tensor,                     // [max_rows, n_head]
+    attn_partial: Tensor, // [ATTN_SPLIT_MAX_ROWS, n_head, ATTN_SPLIT_MAX_CHUNKS, 130]
+    attn_out: Tensor,     // [max_rows, q_w]
+    attn_gate: Tensor,    // [max_rows, q_w]
+    wo_out: Tensor,       // [max_rows, H]
+    ffn_normed: Tensor,   // [max_rows, H]
     router_logits: Tensor, // [max_rows, E]
-    exp_ids: Tensor,       // U32 [max_rows * K]
-    exp_w: Tensor,         // F32 [max_rows * K]
-    sorted_rk: Tensor,     // U32 [max_rows * K]
-    moe_tiles: Tensor,     // U32 [max_rows * K * 4]
-    moe_n_tiles: Tensor,   // U32 [12] ([0]=tot_t, [4..7]=gu indirect, [8..11]=down indirect)
-    situ_out: Tensor,               // [max_rows_scalar * K, ff] F32
-    down_out: Tensor,               // [max_rows * K, H] F32
-    moe_out: Tensor,                // [max_rows, H] F32
+    exp_ids: Tensor,      // U32 [max_rows * K]
+    exp_w: Tensor,        // F32 [max_rows * K]
+    sorted_rk: Tensor,    // U32 [max_rows * K]
+    moe_tiles: Tensor,    // U32 [max_rows * K * 4]
+    moe_n_tiles: Tensor, // U32 [12] ([0]=tot_t, [4..7]=gu indirect, [8..11]=down indirect)
+    situ_out: Tensor,    // [max_rows_scalar * K, ff] F32
+    down_out: Tensor,    // [max_rows * K, H] F32
+    moe_out: Tensor,     // [max_rows, H] F32
     /// Matrix-unit prefill scratch (allocated only when `ctx.matrix_units()`).
-    xb: Option<Tensor>,             // BF16 [max_rows, max(2 * H, max_qw)]
-    moe_mid_bf16: Option<Tensor>,   // BF16 [max_rows * K, ff]
+    xb: Option<Tensor>, // BF16 [max_rows, max(2 * H, max_qw)]
+    moe_mid_bf16: Option<Tensor>, // BF16 [max_rows * K, ff]
     moe_group_tiles: Option<Tensor>, // U32 [3 * (max_rows * K / 64 + E + 1)]
 }
 
@@ -268,9 +306,7 @@ impl Scratch {
             tokens.len(),
             self.max_rows
         );
-        self.ids
-            .view(0, &[tokens.len()])?
-            .write_bytes(bytemuck::cast_slice(tokens))
+        self.ids.view(0, &[tokens.len()])?.write_bytes(bytemuck::cast_slice(tokens))
     }
 }
 
@@ -379,7 +415,7 @@ fn linear_multi_bx(
         k::to_bf16(ctx, pass, x, xb, rows * first_w.cols)?;
         pass.memory_barrier()?;
         for &(w, y) in sets {
-            if w.rows >= 256 && k::gemm_bx_takes(w) && w.cols == first_w.cols {
+            if k::gemm_bx_takes(w) && w.cols == first_w.cols {
                 k::gemm_bx(ctx, pass, w, xb, y, rows)?;
             } else {
                 linear(ctx, pass, w, x, y, rows)?;
@@ -733,7 +769,8 @@ impl Inkling2Model {
                 ffn_hist: Tensor::zeros(ctx, &[hist_len, h], DType::F32)?,
             });
         }
-        static NEXT_STATE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        static NEXT_STATE_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
         Ok(Inkling2State {
             id: NEXT_STATE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             pos: 0,
@@ -888,16 +925,13 @@ impl Inkling2Model {
                     &[mv, self.cfg.vocab_padded],
                     DType::F32,
                 )?,
-                logits: Tensor::zeros(
-                    ctx,
-                    &[mv, self.cfg.vocab_unpadded],
-                    DType::F32,
-                )?,
+                logits: Tensor::zeros(ctx, &[mv, self.cfg.vocab_unpadded], DType::F32)?,
                 draws_gpu: Tensor::zeros(ctx, &[mv], DType::U32)?,
                 argmax_val: Tensor::zeros(ctx, &[mv, 64], DType::F32)?,
                 argmax_idx: Tensor::zeros(ctx, &[mv, 64], DType::U32)?,
                 spec_meta: Tensor::zeros(ctx, &[6], DType::U32)?,
                 pos_gpu: Tensor::zeros(ctx, &[1], DType::U32)?,
+                step_gpu: Tensor::zeros(ctx, &[mv], DType::U32)?,
                 rb_table: Tensor::zeros(ctx, &[self.cfg.n_visits * 4 * 6], DType::U32)?,
                 rb_key: (0, 0),
                 trace,
@@ -910,13 +944,15 @@ impl Inkling2Model {
         };
 
         let rel_rows = r.min(ATTN_ROWS);
-        let scalar_moe_rows = if ctx.matrix_units() && h.is_multiple_of(64) && ff.is_multiple_of(64) {
-            r.min(ATTN_SPLIT_MAX_ROWS)
-        } else {
-            r
-        };
+        let scalar_moe_rows =
+            if ctx.matrix_units() && h.is_multiple_of(64) && ff.is_multiple_of(64) {
+                r.min(ATTN_SPLIT_MAX_ROWS)
+            } else {
+                r
+            };
         let max_group_tiles = (r * k_exp).div_ceil(32) + self.cfg.n_expert + 1;
-        let moe_group_tiles = Some(Tensor::zeros(ctx, &[3 * max_group_tiles], DType::U32)?);
+        let moe_group_tiles =
+            Some(Tensor::zeros(ctx, &[3 * max_group_tiles], DType::U32)?);
         let (xb, moe_mid_bf16) = if ctx.matrix_units() {
             (
                 Some(Tensor::zeros(ctx, &[r, (2 * h).max(max_qw)], DType::BF16)?),
@@ -1044,7 +1080,14 @@ impl Inkling2Model {
             }
             if layer.is_swa
                 && (state.slots[slot].slots < min_swa_slots
-                    || ik::attn_mu_split_grid_ex(pos, rows, true, self.cfg.window, true).1 == 0)
+                    || ik::attn_mu_split_grid_ex(
+                        pos,
+                        rows,
+                        true,
+                        self.cfg.window,
+                        true,
+                    )
+                    .1 == 0)
             {
                 return false;
             }
@@ -1190,23 +1233,24 @@ impl Inkling2Model {
                 )?;
             }
 
-            let bf16_attn_all = layer.wq.ty == GgmlType::Bf16
-                && layer.wk.ty == GgmlType::Bf16
-                && layer.wv.ty == GgmlType::Bf16
-                && layer.attn_rel.ty == GgmlType::Bf16
-                && layer.attn_sink_proj.ty == GgmlType::Bf16
-                && layer.attn_gate.ty == GgmlType::Bf16
-                && layer.wk.cols == layer.wq.cols
-                && layer.wv.cols == layer.wq.cols
-                && layer.attn_rel.cols == layer.wq.cols
-                && layer.attn_sink_proj.cols == layer.wq.cols
-                && layer.attn_gate.cols == layer.wq.cols
-                && layer.attn_k_conv_proj.as_ref().is_none_or(|w| {
-                    w.ty == GgmlType::Bf16 && w.cols == layer.wq.cols
-                })
-                && layer.attn_v_conv_proj.as_ref().is_none_or(|w| {
-                    w.ty == GgmlType::Bf16 && w.cols == layer.wq.cols
-                });
+            let bf16_attn_all =
+                layer.wq.ty == GgmlType::Bf16
+                    && layer.wk.ty == GgmlType::Bf16
+                    && layer.wv.ty == GgmlType::Bf16
+                    && layer.attn_rel.ty == GgmlType::Bf16
+                    && layer.attn_sink_proj.ty == GgmlType::Bf16
+                    && layer.attn_gate.ty == GgmlType::Bf16
+                    && layer.wk.cols == layer.wq.cols
+                    && layer.wv.cols == layer.wq.cols
+                    && layer.attn_rel.cols == layer.wq.cols
+                    && layer.attn_sink_proj.cols == layer.wq.cols
+                    && layer.attn_gate.cols == layer.wq.cols
+                    && layer.attn_k_conv_proj.as_ref().is_none_or(|w| {
+                        w.ty == GgmlType::Bf16 && w.cols == layer.wq.cols
+                    })
+                    && layer.attn_v_conv_proj.as_ref().is_none_or(|w| {
+                        w.ty == GgmlType::Bf16 && w.cols == layer.wq.cols
+                    });
             let can_cmat_x3 = ctx.matrix_units()
                 && rows <= 16
                 && bf16_attn_all
@@ -1311,11 +1355,28 @@ impl Inkling2Model {
                         cp.memory_barrier()?;
                         for j in 0..3 {
                             let src_j = if layer.is_swa { 0 } else { j };
-                            let src_v = sc.mix_out.view(src_j * row_elems, &[rows, h])?;
+                            let src_v =
+                                sc.mix_out.view(src_j * row_elems, &[rows, h])?;
                             ik::copy_f32(ctx, cp, &src_v, &sc.attn_in[j], row_elems)?;
                         }
                     }
                 }
+            } else if layer.is_swa && !has_msg {
+                // Visit 0: overlap inp_sa copy and attention RMSNorm directly from `cur`.
+                let norm =
+                    layer.attn_norm.as_ref().context("SWA layer missing attn_norm")?;
+                ik::copy_f32(ctx, cp, &sc.cur, &sc.inp_sa, row_elems)?;
+                ik::rms_norm(
+                    ctx,
+                    cp,
+                    &sc.cur,
+                    Some(norm),
+                    qkv_out_0,
+                    rows,
+                    h,
+                    self.cfg.rms_eps,
+                )?;
+                swa_norm_fused = true;
             } else {
                 ik::copy_f32(ctx, cp, &sc.cur, &sc.inp_sa, row_elems)?;
                 let n_copies = if layer.is_swa && !has_msg { 1 } else { 3 };
@@ -1325,7 +1386,7 @@ impl Inkling2Model {
             }
             cp.memory_barrier()?;
 
-            let attn_norm_fused = swa_norm_fused;
+            let mut attn_norm_fused = swa_norm_fused;
             if has_msg {
                 let lc = layer
                     .loop_core
@@ -1341,6 +1402,71 @@ impl Inkling2Model {
                 let rank = self.cfg.loop_gate_rank;
                 if rows <= 8
                     && all_fused
+                    && ik::ctrl_full3_norm_supported(ctx, h, rank).is_some()
+                {
+                    let c0 = if mix_direct_msg {
+                        sc.mix_out.view(0, &[rows, h])?
+                    } else {
+                        sc.attn_in[0].view(0, &[rows, h])?
+                    };
+                    let c1 = if mix_direct_msg {
+                        sc.mix_out.view(
+                            if layer.is_swa { 0 } else { row_elems },
+                            &[rows, h],
+                        )?
+                    } else {
+                        sc.attn_in[1].view(0, &[rows, h])?
+                    };
+                    let c2 = if mix_direct_msg {
+                        sc.mix_out.view(
+                            if layer.is_swa { 0 } else { 2 * row_elems },
+                            &[rows, h],
+                        )?
+                    } else {
+                        sc.attn_in[2].view(0, &[rows, h])?
+                    };
+                    let norms: [&Tensor; 3] = if layer.is_swa {
+                        let norm = layer
+                            .attn_norm
+                            .as_ref()
+                            .context("SWA layer missing attn_norm")?;
+                        [norm, norm, norm]
+                    } else {
+                        [
+                            layer
+                                .attn_q_inp_norm
+                                .as_ref()
+                                .context("global layer missing attn_q_inp_norm")?,
+                            layer
+                                .attn_k_inp_norm
+                                .as_ref()
+                                .context("global layer missing attn_k_inp_norm")?,
+                            layer
+                                .attn_v_inp_norm
+                                .as_ref()
+                                .context("global layer missing attn_v_inp_norm")?,
+                        ]
+                    };
+                    ik::ctrl_full3_norm(
+                        ctx,
+                        cp,
+                        [&c0, &c1, &c2],
+                        &sc.msg_out,
+                        [&lc.ctrl[0].down, &lc.ctrl[1].down, &lc.ctrl[2].down],
+                        [&lc.ctrl[0].gain, &lc.ctrl[1].gain, &lc.ctrl[2].gain],
+                        [&lc.ctrl[0].forget, &lc.ctrl[1].forget, &lc.ctrl[2].forget],
+                        Some(norms),
+                        [qkv_out_0, qkv_out_1, qkv_out_2],
+                        rows,
+                        h,
+                        rank,
+                        1e-6,
+                        self.cfg.rms_eps,
+                    )?;
+                    cp.memory_barrier()?;
+                    attn_norm_fused = true;
+                } else if rows <= 8
+                    && all_fused
                     && rank <= 128
                     && rank.is_multiple_of(4)
                     && h.is_multiple_of(4)
@@ -1351,12 +1477,18 @@ impl Inkling2Model {
                         sc.attn_in[0].view(0, &[rows, h])?
                     };
                     let c1 = if mix_direct_msg {
-                        sc.mix_out.view(if layer.is_swa { 0 } else { row_elems }, &[rows, h])?
+                        sc.mix_out.view(
+                            if layer.is_swa { 0 } else { row_elems },
+                            &[rows, h],
+                        )?
                     } else {
                         sc.attn_in[1].view(0, &[rows, h])?
                     };
                     let c2 = if mix_direct_msg {
-                        sc.mix_out.view(if layer.is_swa { 0 } else { 2 * row_elems }, &[rows, h])?
+                        sc.mix_out.view(
+                            if layer.is_swa { 0 } else { 2 * row_elems },
+                            &[rows, h],
+                        )?
                     } else {
                         sc.attn_in[2].view(0, &[rows, h])?
                     };
@@ -1444,14 +1576,12 @@ impl Inkling2Model {
                 }
             }
 
-            // Attention input norms (skip if already fused into SWA attn_res_mix or ctrl_blend3!).
+            // Attention input norms (skip if already fused into SWA/global mix or ctrl_full3_norm!).
             if attn_norm_fused {
-                // Already normalized inside `attn_res_mix_fused` or `ctrl_blend3_norm_f32`!
+                // Already normalized and barrier-synchronized above.
             } else if layer.is_swa && has_msg {
-                let norm = layer
-                    .attn_norm
-                    .as_ref()
-                    .context("SWA layer missing attn_norm")?;
+                let norm =
+                    layer.attn_norm.as_ref().context("SWA layer missing attn_norm")?;
                 ik::rms_norm3(
                     ctx,
                     cp,
@@ -1462,11 +1592,10 @@ impl Inkling2Model {
                     h,
                     self.cfg.rms_eps,
                 )?;
+                cp.memory_barrier()?;
             } else if layer.is_swa {
-                let norm = layer
-                    .attn_norm
-                    .as_ref()
-                    .context("SWA layer missing attn_norm")?;
+                let norm =
+                    layer.attn_norm.as_ref().context("SWA layer missing attn_norm")?;
                 ik::rms_norm(
                     ctx,
                     cp,
@@ -1477,6 +1606,7 @@ impl Inkling2Model {
                     h,
                     self.cfg.rms_eps,
                 )?;
+                cp.memory_barrier()?;
             } else if mix_direct_global {
                 let m0 = sc.mix_out.view(0, &[rows, h])?;
                 let m1 = sc.mix_out.view(row_elems, &[rows, h])?;
@@ -1503,6 +1633,7 @@ impl Inkling2Model {
                     h,
                     self.cfg.rms_eps,
                 )?;
+                cp.memory_barrier()?;
             } else {
                 let qn = layer
                     .attn_q_inp_norm
@@ -1526,8 +1657,8 @@ impl Inkling2Model {
                     h,
                     self.cfg.rms_eps,
                 )?;
+                cp.memory_barrier()?;
             }
-            cp.memory_barrier()?;
 
             let inp_q = qkv_out_0;
             let inp_k = if layer.is_swa && !has_msg { qkv_out_0 } else { qkv_out_1 };
@@ -1776,7 +1907,8 @@ impl Inkling2Model {
                     && self.cfg.rel_len == 16
                     && layer.attn_rel_bias.ty == crate::gguf::GgmlType::F32;
                 let active_ext = if layer.is_swa
-                    || ((fuse_rel_in_attn || fuse_rel_in_m8_split) && pos_param.is_some())
+                    || ((fuse_rel_in_attn || fuse_rel_in_m8_split)
+                        && pos_param.is_some())
                 {
                     ext
                 } else {
@@ -2156,11 +2288,8 @@ impl Inkling2Model {
                 linear_bx(ctx, cp, &layer.wo, &sc.attn_out, xb, &sc.wo_out, rows)?;
             }
             cp.memory_barrier()?;
-            let attn_res = if plan.block_save_idx.is_none() {
-                Some(&sc.inp_sa)
-            } else {
-                None
-            };
+            let attn_res =
+                if plan.block_save_idx.is_none() { Some(&sc.inp_sa) } else { None };
             if parallel_sconv {
                 ik::short_conv_prefill(
                     ctx,
@@ -2210,30 +2339,78 @@ impl Inkling2Model {
                 )?;
             }
 
-            // Fused ffn_inp = cur copy + FFN attention-residual mix (+ fused ffn_norm when !has_msg!).
-            let ffn_norm_fused = !has_msg;
-            {
-                let (off, n_states) = plan.ffn_ptrs;
-                let ptrs = sc.ptrs_table.view(off, &[32])?;
+            // Fused ffn_inp = cur copy + FFN attention-residual mix (+ loop controller + ffn_norm!).
+            let (ffn_off, ffn_n_states) = plan.ffn_ptrs;
+            let ffn_ptrs = sc.ptrs_table.view(ffn_off, &[32])?;
+            let ffn_mix_ctrl_fused = if has_msg && rows <= 8 {
+                layer.loop_core.as_ref().is_some_and(|lc| {
+                    let ty = lc.ctrl[3].down.ty;
+                    matches!(ty, GgmlType::F32 | GgmlType::Bf16)
+                        && lc.ctrl[3].gain.ty == ty
+                        && lc.ctrl[3].forget.ty == ty
+                        && ik::ctrl_full_norm_supported(
+                            ctx,
+                            h,
+                            self.cfg.loop_gate_rank,
+                            ffn_n_states,
+                        )
+                        .is_some()
+                })
+            } else {
+                false
+            };
+
+            let mut ffn_norm_fused = !has_msg;
+            if ffn_mix_ctrl_fused {
+                let lc = layer
+                    .loop_core
+                    .as_ref()
+                    .context("has_msg set without loop_core")?;
+                let msg_ffn = sc.msg_out.view(3 * row_elems, &[rows, h])?;
+                ik::ctrl_full_norm(
+                    ctx,
+                    cp,
+                    &sc.ffn_normed,
+                    &msg_ffn,
+                    &lc.ctrl[3].down,
+                    &lc.ctrl[3].gain,
+                    &lc.ctrl[3].forget,
+                    Some(&layer.ffn_norm),
+                    &sc.ffn_normed,
+                    Some((
+                        &ffn_ptrs,
+                        &layer.ffn_res_query,
+                        Some(&sc.ffn_inp),
+                        ffn_n_states,
+                    )),
+                    rows,
+                    h,
+                    self.cfg.loop_gate_rank,
+                    1e-6,
+                    self.cfg.rms_eps,
+                )?;
+                cp.memory_barrier()?;
+                ffn_norm_fused = true;
+            } else {
                 ik::attn_res_mix_fused(
                     ctx,
                     cp,
-                    &ptrs,
+                    &ffn_ptrs,
                     &layer.ffn_res_query,
                     &sc.ffn_normed,
                     Some(&sc.ffn_inp),
                     if ffn_norm_fused { Some(&layer.ffn_norm) } else { None },
                     rows,
                     h,
-                    n_states,
+                    ffn_n_states,
                     1,
                     1e-6,
                     self.cfg.rms_eps,
                 )?;
+                cp.memory_barrier()?;
             }
-            cp.memory_barrier()?;
 
-            if has_msg {
+            if has_msg && !ffn_mix_ctrl_fused {
                 let lc = layer
                     .loop_core
                     .as_ref()
@@ -2242,6 +2419,31 @@ impl Inkling2Model {
                 let rank = self.cfg.loop_gate_rank;
                 let ffn_ctrl_ty = lc.ctrl[3].down.ty;
                 if rows <= 8
+                    && matches!(ffn_ctrl_ty, GgmlType::F32 | GgmlType::Bf16)
+                    && lc.ctrl[3].gain.ty == ffn_ctrl_ty
+                    && lc.ctrl[3].forget.ty == ffn_ctrl_ty
+                    && ik::ctrl_full_norm_supported(ctx, h, rank, 0).is_some()
+                {
+                    ik::ctrl_full_norm(
+                        ctx,
+                        cp,
+                        &sc.ffn_normed,
+                        &msg_ffn,
+                        &lc.ctrl[3].down,
+                        &lc.ctrl[3].gain,
+                        &lc.ctrl[3].forget,
+                        Some(&layer.ffn_norm),
+                        &sc.ffn_normed,
+                        None,
+                        rows,
+                        h,
+                        rank,
+                        1e-6,
+                        self.cfg.rms_eps,
+                    )?;
+                    cp.memory_barrier()?;
+                    ffn_norm_fused = true;
+                } else if rows <= 8
                     && matches!(ffn_ctrl_ty, GgmlType::F32 | GgmlType::Bf16)
                     && lc.ctrl[3].gain.ty == ffn_ctrl_ty
                     && lc.ctrl[3].forget.ty == ffn_ctrl_ty
@@ -2339,17 +2541,6 @@ impl Inkling2Model {
                 cp.memory_barrier()?;
             }
 
-            linear_bx(
-                ctx,
-                cp,
-                &layer.router,
-                &sc.ffn_normed,
-                sc.xb.as_ref(),
-                &sc.router_logits,
-                rows,
-            )?;
-            cp.memory_barrier()?;
-
             let rows_k = rows * self.cfg.n_expert_used;
             let use_moe_mu = rows > ATTN_SPLIT_MAX_ROWS
                 && ctx.matrix_units()
@@ -2367,12 +2558,46 @@ impl Inkling2Model {
                 && sc.moe_group_tiles.is_some()
                 && ik::sgemm_moe_name(layer.gate_up_exps.ty).is_some()
                 && ik::sgemm_moe_name(layer.down_exps.ty).is_some();
-            let fused_router_bucket = rows >= 2
-                && rows <= 8
+            let fused_router_bucket = (2..=8).contains(&rows)
                 && !use_moe_mu
                 && self.cfg.n_expert <= 256
                 && self.cfg.n_expert_used <= 16;
-            if fused_router_bucket {
+
+            if rows == 1
+                && ik::router_bf16_supported(
+                    ctx,
+                    &layer.router,
+                    h,
+                    self.cfg.n_expert,
+                    self.cfg.n_expert_used,
+                )
+                .is_some()
+            {
+                ik::router_bf16(
+                    ctx,
+                    cp,
+                    &sc.ffn_normed,
+                    &layer.router,
+                    layer.exp_probs_b.as_ref(),
+                    &sc.exp_ids,
+                    &sc.exp_w,
+                    h,
+                    self.cfg.n_expert,
+                    self.cfg.n_expert_used,
+                    self.cfg.route_scale,
+                )?;
+                cp.memory_barrier()?;
+            } else if fused_router_bucket
+                && ik::router_bucket_bf16_supported(
+                    ctx,
+                    &layer.router,
+                    rows,
+                    h,
+                    self.cfg.n_expert,
+                    self.cfg.n_expert_used,
+                )
+                .is_some()
+            {
                 let gx_gu = self.cfg.ff_expert.div_ceil(32);
                 let gx_down = if matches!(
                     layer.down_exps.ty,
@@ -2382,10 +2607,11 @@ impl Inkling2Model {
                 } else {
                     h.div_ceil(64)
                 };
-                ik::router_bucket_ex(
+                ik::router_bucket_bf16_ex(
                     ctx,
                     cp,
-                    &sc.router_logits,
+                    &sc.ffn_normed,
+                    &layer.router,
                     layer.exp_probs_b.as_ref(),
                     &sc.exp_ids,
                     &sc.exp_w,
@@ -2393,6 +2619,7 @@ impl Inkling2Model {
                     &sc.moe_tiles,
                     &sc.moe_n_tiles,
                     rows,
+                    h,
                     self.cfg.n_expert,
                     self.cfg.n_expert_used,
                     self.cfg.route_scale,
@@ -2400,21 +2627,62 @@ impl Inkling2Model {
                 )?;
                 cp.memory_barrier_indirect()?;
             } else {
-                ik::router(
+                linear_bx(
                     ctx,
                     cp,
+                    &layer.router,
+                    &sc.ffn_normed,
+                    sc.xb.as_ref(),
                     &sc.router_logits,
-                    layer.exp_probs_b.as_ref(),
-                    &sc.exp_ids,
-                    &sc.exp_w,
                     rows,
-                    self.cfg.n_expert,
-                    self.cfg.n_expert_used,
-                    self.cfg.route_scale,
                 )?;
                 cp.memory_barrier()?;
+                if fused_router_bucket {
+                    let gx_gu = self.cfg.ff_expert.div_ceil(32);
+                    let gx_down = if matches!(
+                        layer.down_exps.ty,
+                        crate::gguf::GgmlType::Nvfp4 | crate::gguf::GgmlType::Q8_0
+                    ) {
+                        h.div_ceil(32)
+                    } else {
+                        h.div_ceil(64)
+                    };
+                    ik::router_bucket_ex(
+                        ctx,
+                        cp,
+                        &sc.router_logits,
+                        layer.exp_probs_b.as_ref(),
+                        &sc.exp_ids,
+                        &sc.exp_w,
+                        &sc.sorted_rk,
+                        &sc.moe_tiles,
+                        &sc.moe_n_tiles,
+                        rows,
+                        self.cfg.n_expert,
+                        self.cfg.n_expert_used,
+                        self.cfg.route_scale,
+                        Some((gx_gu, gx_down)),
+                    )?;
+                    cp.memory_barrier_indirect()?;
+                } else {
+                    ik::router(
+                        ctx,
+                        cp,
+                        &sc.router_logits,
+                        layer.exp_probs_b.as_ref(),
+                        &sc.exp_ids,
+                        &sc.exp_w,
+                        rows,
+                        self.cfg.n_expert,
+                        self.cfg.n_expert_used,
+                        self.cfg.route_scale,
+                    )?;
+                    cp.memory_barrier()?;
+                }
             }
 
+            let fuse_decode_sconv4 =
+                rows == 1 && self.cfg.sconv_l_cache == 4 && tr.is_none();
             if rows == 1 {
                 ik::moe_gate_up_situ(
                     ctx,
@@ -2431,19 +2699,37 @@ impl Inkling2Model {
                     self.cfg.situ_linear_beta,
                 )?;
                 cp.memory_barrier()?;
-                ik::moe_down_sum(
-                    ctx,
-                    cp,
-                    &sc.situ_out,
-                    &layer.down_exps,
-                    &sc.exp_ids,
-                    &sc.exp_w,
-                    layer.down_scale.as_ref(),
-                    &sc.moe_out,
-                    rows,
-                    self.cfg.n_expert_used,
-                    h,
-                )?;
+                if fuse_decode_sconv4 {
+                    ik::moe_down_sum_sconv4(
+                        ctx,
+                        cp,
+                        &sc.situ_out,
+                        &layer.down_exps,
+                        &sc.exp_ids,
+                        &sc.exp_w,
+                        layer.down_scale.as_ref(),
+                        &sc.cur,
+                        Some((&layer.ffn_post_conv, &slot_cache.ffn_hist, &sc.ffn_inp)),
+                        1,
+                        self.cfg.n_expert_used,
+                        h,
+                    )?;
+                    cp.memory_barrier()?;
+                } else {
+                    ik::moe_down_sum(
+                        ctx,
+                        cp,
+                        &sc.situ_out,
+                        &layer.down_exps,
+                        &sc.exp_ids,
+                        &sc.exp_w,
+                        layer.down_scale.as_ref(),
+                        &sc.moe_out,
+                        rows,
+                        self.cfg.n_expert_used,
+                        h,
+                    )?;
+                }
             } else if use_moe_mu
                 && let (Some(xb), Some(mid_bf16), Some(gtiles)) = (
                     sc.xb.as_ref(),
@@ -2478,9 +2764,7 @@ impl Inkling2Model {
                     self.cfg.situ_linear_beta,
                     None,
                 )?;
-            } else if use_moe_sgemm
-                && let Some(gtiles) = sc.moe_group_tiles.as_ref()
-            {
+            } else if use_moe_sgemm && let Some(gtiles) = sc.moe_group_tiles.as_ref() {
                 // FP16-tiled SGEMM grouped MoE for prompt prefill on GPUs without 16x16 matrix units.
                 ik::moe_grouped_sgemm(
                     ctx,
@@ -2593,7 +2877,8 @@ impl Inkling2Model {
                     cp.memory_barrier()?;
                 }
             }
-            let skip_ffn_sconv = rows >= 2 && !use_moe_mu && !use_moe_sgemm && !parallel_sconv;
+            let skip_ffn_sconv = fuse_decode_sconv4
+                || (rows >= 2 && !use_moe_mu && !use_moe_sgemm && !parallel_sconv);
             if !skip_ffn_sconv {
                 if rows == 1 || use_moe_mu || use_moe_sgemm {
                     cp.memory_barrier()?;
@@ -2681,9 +2966,7 @@ impl Inkling2Model {
                 ik::copy_f32(ctx, cp, &sc.ffn_normed, &dst, row_elems)?;
             }
             if compute_logits {
-                if verify_mode
-                    && let Some(vs) = &sc.verify
-                {
+                if verify_mode && let Some(vs) = &sc.verify {
                     let all_rows = sc.ffn_normed.view(0, &[rows, h])?;
                     if ctx.matrix_units()
                         && self.output.ty == GgmlType::Bf16
@@ -3058,3 +3341,7 @@ impl Inkling2Model {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/inkling2/profile_opts.rs"]
+mod tests;

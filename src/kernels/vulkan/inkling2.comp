@@ -2726,6 +2726,23 @@ void i2_q2_0_dot_pair_f32(uint64_t w0, uint64_t w1, uint t, uint64_t xt, out flo
     out1 = d1 * s1;
 }
 #endif
+void ds_store_out(uint r, uint n, uint H, float xr) {
+    if (arg_u32(14) != 0u) {
+        const vec4 wv = F32x4(arg(6) + uint64_t(n) * 16u).v[0];
+        const uint64_t h_buf = arg(7);
+        const float r0 = F32(h_buf).v[n];
+        const float r1 = F32(h_buf).v[H + n];
+        const float r2 = F32(h_buf).v[2u * H + n];
+        const float conv = r0 * wv.x + r1 * wv.y + r2 * wv.z + xr * wv.w;
+        F32(arg(5)).v[n] = (xr + conv) * inversesqrt(5.0) + F32(arg(8)).v[n];
+        F32(h_buf).v[n] = r1;
+        F32(h_buf).v[H + n] = r2;
+        F32(h_buf).v[2u * H + n] = xr;
+    } else {
+        F32(arg(5)).v[r * H + n] = xr;
+    }
+}
+
 #if defined(KERNEL_inkling2_moe_down_sum_q8_0) || defined(KERNEL_inkling2_moe_down_sum_nvfp4) || \
     defined(KERNEL_inkling2_moe_down_sum_q2_0)
 void main() {
@@ -2736,11 +2753,11 @@ void main() {
     const uint n0 = gl_WorkGroupID.x * 8u + gl_SubgroupID * 2u;
     const uint n1 = n0 + 1u;
     const uint r = gl_WorkGroupID.y;
-    const uint H = arg_u32(6);
-    const uint KK = arg_u32(7);
-    const uint row_bytes = arg_u32(8);
-    const uint K_exp = arg_u32(9);
-    const uint has_scale = arg_u32(10);
+    const uint H = arg_u32(9);
+    const uint KK = arg_u32(10);
+    const uint row_bytes = arg_u32(11);
+    const uint K_exp = arg_u32(12);
+    const uint has_scale = arg_u32(13);
 
 #if defined(KERNEL_inkling2_moe_down_sum_q2_0)
     if (H == 0u || KK < 32u || K_exp == 0u) return;
@@ -2805,8 +2822,8 @@ void main() {
     acc0 = subgroupAdd(acc0);
     acc1 = subgroupAdd(acc1);
     if (gl_SubgroupInvocationID == 0u) {
-        if (n0 < H) F32(arg(5)).v[r * H + n0] = acc0;
-        if (n1 < H) F32(arg(5)).v[r * H + n1] = acc1;
+        if (n0 < H) ds_store_out(r, n0, H, acc0);
+        if (n1 < H) ds_store_out(r, n1, H, acc1);
     }
 #else
     if (n0 >= H) return;
@@ -2867,8 +2884,8 @@ void main() {
     acc0 = subgroupAdd(acc0);
     if (has1) acc1 = subgroupAdd(acc1);
     if (gl_SubgroupInvocationID == 0u) {
-        F32(arg(5)).v[r * H + n0] = acc0;
-        if (has1) F32(arg(5)).v[r * H + n1] = acc1;
+        ds_store_out(r, n0, H, acc0);
+        if (has1) ds_store_out(r, n1, H, acc1);
     }
 #endif
 }
@@ -2876,11 +2893,11 @@ void main() {
 void main() {
     const uint n = gl_WorkGroupID.x * 8u + gl_SubgroupID;
     const uint r = gl_WorkGroupID.y;
-    const uint H = arg_u32(6);
-    const uint KK = arg_u32(7);
-    const uint row_bytes = arg_u32(8);
-    const uint K_exp = arg_u32(9);
-    const uint has_scale = arg_u32(10);
+    const uint H = arg_u32(9);
+    const uint KK = arg_u32(10);
+    const uint row_bytes = arg_u32(11);
+    const uint K_exp = arg_u32(12);
+    const uint has_scale = arg_u32(13);
 
     if (gl_LocalInvocationIndex < K_exp) {
         const uint k = gl_LocalInvocationIndex;
@@ -2920,7 +2937,7 @@ void main() {
     }
     acc = subgroupAdd(acc);
     if (gl_SubgroupInvocationID == 0u) {
-        F32(arg(5)).v[r * H + n] = acc;
+        ds_store_out(r, n, H, acc);
     }
 }
 #endif
@@ -6889,6 +6906,922 @@ void main() {
         const float mv = subgroupMax(lv);
         const uint mi = subgroupMin(lv == mv ? li : 0xffffffffu);
         if (lane == 0u) U32(arg(2)).v[0] = mi;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 35. Single-dispatch fused loop controller: optional attn_res_mix (n_states <= 4)
+//     + optional copy_dst + ctrl_down + ctrl_blend + optional rms_norm (+ BF16).
+//     Replaces up to 4 dispatches & 4 barriers (mix_q1 + ctrl_down + ctrl_blend
+//     + rms_norm) per loop visit with ONE workgroup per row (512 or 1024 threads).
+// Grid: (rows, 1, 1), tg in {512, 1024} threads (16 or 32 subgroups).
+// Buffers: 0 cur_or_ptrs, 1 msg, 2 W_down ([rank, 2*H]), 3 W_gain ([H, rank]),
+//          4 W_forget ([H, rank]), 5 norm_w, 6 out, 7 mix_query, 8 copy_dst.
+// Params: 9 H (<= 3072, %8==0), 10 rank (<= 128, %8==0), 11 eps, 12 has_norm,
+//         13 norm_eps, 14 out_bf16, 15 n_states (0=plain cur, 1..=4=fused mix),
+//         16 has_copy.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_inkling2_ctrl_full_norm_f32) || defined(KERNEL_inkling2_ctrl_full_norm_bf16)
+shared float cf_cur[3072];
+shared float cf_msg[3072];
+shared float cf_mid[128];
+shared float cf_red[32];
+shared float cf_red2[32];
+shared float cf_msq[4][32];
+shared float cf_mdot[4][32];
+
+vec4 cf_load_w4(uint64_t addr, uint i) {
+#ifdef KERNEL_inkling2_ctrl_full_norm_bf16
+    const uvec2 u = U32x2(addr).v[i];
+    return vec4(
+        uintBitsToFloat(u.x << 16u),
+        uintBitsToFloat(u.x & 0xffff0000u),
+        uintBitsToFloat(u.y << 16u),
+        uintBitsToFloat(u.y & 0xffff0000u)
+    );
+#else
+    return F32x4(addr).v[i];
+#endif
+}
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint n_sg = gl_NumSubgroups;
+    const uint wg_t = n_sg * 32u;
+    const uint H = arg_u32(9);
+    const uint rank = arg_u32(10);
+    const float eps = arg_f32(11);
+    const uint has_norm = arg_u32(12);
+    const float norm_eps = arg_f32(13);
+    const uint out_bf16 = arg_u32(14);
+    const uint n_states = arg_u32(15);
+    const uint has_copy = arg_u32(16);
+
+    const uint H4 = H >> 2u;
+    const uint H8 = H >> 3u;
+    const uint64_t row_off = uint64_t(r) * uint64_t(H) * 4u;
+    const uint64_t msg_row = arg(1) + row_off;
+    const uint64_t out_row = arg(6) + uint64_t(r) * uint64_t(H) * (out_bf16 != 0u ? 2u : 4u);
+
+    // Phase 0: populate cf_cur[0..H] (plain or via fused attn_res_mix) and cf_msg[0..H],
+    // computing RMS inverse norms inv0, inv1 in the same pass.
+    float sq0 = 0.0, sq1 = 0.0;
+    if (n_states > 0u) {
+        const uint64_t ptrs = arg(0);
+        const uint64_t query = arg(7);
+        const uint64_t copy_dst = arg(8);
+        const float inv_sqrt_h = inversesqrt(float(H));
+        const bool in_bounds = tid < H4;
+        const vec4 q0 = in_bounds ? F32x4(query).v[tid] : vec4(0.0);
+
+        vec4 sv0 = vec4(0.0), sv1 = vec4(0.0), sv2 = vec4(0.0), sv3 = vec4(0.0);
+        [[unroll]] for (uint s = 0u; s < 4u; s++) {
+            if (s >= n_states) break;
+            const uint64_t st = U64(ptrs).v[s] + row_off;
+            const vec4 v = in_bounds ? F32x4(st).v[tid] : vec4(0.0);
+            if (s == 0u) sv0 = v;
+            else if (s == 1u) sv1 = v;
+            else if (s == 2u) sv2 = v;
+            else sv3 = v;
+            if (has_copy != 0u && s + 1u == n_states && in_bounds) {
+                F32x4(copy_dst + row_off).v[tid] = v;
+            }
+            const float msq = subgroupAdd(dot(v, v));
+            const float md = subgroupAdd(dot(v, q0));
+            if (lane == 0u) {
+                cf_msq[s][sg] = msq;
+                cf_mdot[s][sg] = md;
+            }
+        }
+        barrier();
+
+        float my_inv = 0.0;
+        float my_lg = -1.0 / 0.0;
+        [[unroll]] for (uint s = 0u; s < 4u; s++) {
+            if (s >= n_states) break;
+            const float tsq = subgroupAdd(lane < n_sg ? cf_msq[s][lane] : 0.0);
+            const float td = subgroupAdd(lane < n_sg ? cf_mdot[s][lane] : 0.0);
+            if (lane == s) {
+                my_inv = inversesqrt(tsq / float(H) + eps);
+                my_lg = td * my_inv * inv_sqrt_h;
+            }
+        }
+        const float mx = subgroupMax(my_lg);
+        const float w_raw = lane < n_states ? exp(my_lg - mx) : 0.0;
+        const float my_w = w_raw * my_inv / subgroupAdd(w_raw);
+
+        if (in_bounds) {
+            vec4 a0 = subgroupBroadcast(my_w, 0u) * sv0;
+            if (n_states > 1u) a0 += subgroupBroadcast(my_w, 1u) * sv1;
+            if (n_states > 2u) a0 += subgroupBroadcast(my_w, 2u) * sv2;
+            if (n_states > 3u) a0 += subgroupBroadcast(my_w, 3u) * sv3;
+            const vec4 mv = F32x4(msg_row).v[tid];
+            const uint b = 4u * tid;
+            cf_cur[b] = a0.x; cf_cur[b + 1u] = a0.y; cf_cur[b + 2u] = a0.z; cf_cur[b + 3u] = a0.w;
+            cf_msg[b] = mv.x; cf_msg[b + 1u] = mv.y; cf_msg[b + 2u] = mv.z; cf_msg[b + 3u] = mv.w;
+            sq0 = dot(a0, a0);
+            sq1 = dot(mv, mv);
+        }
+    } else {
+        const uint64_t cur_row = arg(0) + row_off;
+        for (uint i4 = tid; i4 < H4; i4 += wg_t) {
+            const vec4 cv = F32x4(cur_row).v[i4];
+            const vec4 mv = F32x4(msg_row).v[i4];
+            const uint b = 4u * i4;
+            cf_cur[b] = cv.x; cf_cur[b + 1u] = cv.y; cf_cur[b + 2u] = cv.z; cf_cur[b + 3u] = cv.w;
+            cf_msg[b] = mv.x; cf_msg[b + 1u] = mv.y; cf_msg[b + 2u] = mv.z; cf_msg[b + 3u] = mv.w;
+            sq0 += dot(cv, cv);
+            sq1 += dot(mv, mv);
+        }
+    }
+    sq0 = subgroupAdd(sq0);
+    sq1 = subgroupAdd(sq1);
+    if (lane == 0u) {
+        cf_red[sg] = sq0;
+        cf_red2[sg] = sq1;
+    }
+    barrier();
+    const float inv0 = inversesqrt(subgroupAdd(lane < n_sg ? cf_red[lane] : 0.0) / float(H) + eps);
+    const float inv1 = inversesqrt(subgroupAdd(lane < n_sg ? cf_red2[lane] : 0.0) / float(H) + eps);
+
+    // Phase 1: ctrl_down into cf_mid[0..rank] (paired outputs per subgroup reuse cf_cur/cf_msg).
+#ifdef KERNEL_inkling2_ctrl_full_norm_bf16
+    const uint64_t elem_b = 2u;
+#else
+    const uint64_t elem_b = 4u;
+#endif
+    const uint64_t wd_base = arg(2);
+    for (uint o = sg; o < rank; o += 2u * n_sg) {
+        const uint ob = o + n_sg;
+        const bool has_b = ob < rank;
+        const uint64_t w0a = wd_base + uint64_t(o) * uint64_t(2u * H) * elem_b;
+        const uint64_t w1a = w0a + uint64_t(H) * elem_b;
+        const uint64_t w0b = wd_base + uint64_t(has_b ? ob : o) * uint64_t(2u * H) * elem_b;
+        const uint64_t w1b = w0b + uint64_t(H) * elem_b;
+        float a0a = 0.0, a1a = 0.0, a0b = 0.0, a1b = 0.0;
+#ifdef KERNEL_inkling2_ctrl_full_norm_bf16
+        for (uint i = lane; i < H8; i += 32u) {
+            const uint b = 8u * i;
+            const vec4 ca = vec4(cf_cur[b], cf_cur[b + 1u], cf_cur[b + 2u], cf_cur[b + 3u]);
+            const vec4 cb = vec4(cf_cur[b + 4u], cf_cur[b + 5u], cf_cur[b + 6u], cf_cur[b + 7u]);
+            const vec4 ma = vec4(cf_msg[b], cf_msg[b + 1u], cf_msg[b + 2u], cf_msg[b + 3u]);
+            const vec4 mb = vec4(cf_msg[b + 4u], cf_msg[b + 5u], cf_msg[b + 6u], cf_msg[b + 7u]);
+            const uvec4 u0a = U32x4(w0a).v[i];
+            const uvec4 u1a = U32x4(w1a).v[i];
+            a0a += dot(vec4(uintBitsToFloat(u0a.x << 16u), uintBitsToFloat(u0a.x & 0xffff0000u),
+                            uintBitsToFloat(u0a.y << 16u), uintBitsToFloat(u0a.y & 0xffff0000u)), ca)
+                 + dot(vec4(uintBitsToFloat(u0a.z << 16u), uintBitsToFloat(u0a.z & 0xffff0000u),
+                            uintBitsToFloat(u0a.w << 16u), uintBitsToFloat(u0a.w & 0xffff0000u)), cb);
+            a1a += dot(vec4(uintBitsToFloat(u1a.x << 16u), uintBitsToFloat(u1a.x & 0xffff0000u),
+                            uintBitsToFloat(u1a.y << 16u), uintBitsToFloat(u1a.y & 0xffff0000u)), ma)
+                 + dot(vec4(uintBitsToFloat(u1a.z << 16u), uintBitsToFloat(u1a.z & 0xffff0000u),
+                            uintBitsToFloat(u1a.w << 16u), uintBitsToFloat(u1a.w & 0xffff0000u)), mb);
+            if (has_b) {
+                const uvec4 u0b = U32x4(w0b).v[i];
+                const uvec4 u1b = U32x4(w1b).v[i];
+                a0b += dot(vec4(uintBitsToFloat(u0b.x << 16u), uintBitsToFloat(u0b.x & 0xffff0000u),
+                                uintBitsToFloat(u0b.y << 16u), uintBitsToFloat(u0b.y & 0xffff0000u)), ca)
+                     + dot(vec4(uintBitsToFloat(u0b.z << 16u), uintBitsToFloat(u0b.z & 0xffff0000u),
+                                uintBitsToFloat(u0b.w << 16u), uintBitsToFloat(u0b.w & 0xffff0000u)), cb);
+                a1b += dot(vec4(uintBitsToFloat(u1b.x << 16u), uintBitsToFloat(u1b.x & 0xffff0000u),
+                                uintBitsToFloat(u1b.y << 16u), uintBitsToFloat(u1b.y & 0xffff0000u)), ma)
+                     + dot(vec4(uintBitsToFloat(u1b.z << 16u), uintBitsToFloat(u1b.z & 0xffff0000u),
+                                uintBitsToFloat(u1b.w << 16u), uintBitsToFloat(u1b.w & 0xffff0000u)), mb);
+            }
+        }
+#else
+        for (uint i = lane; i < H4; i += 32u) {
+            const uint b = 4u * i;
+            const vec4 cv = vec4(cf_cur[b], cf_cur[b + 1u], cf_cur[b + 2u], cf_cur[b + 3u]);
+            const vec4 mv = vec4(cf_msg[b], cf_msg[b + 1u], cf_msg[b + 2u], cf_msg[b + 3u]);
+            a0a += dot(cf_load_w4(w0a, i), cv);
+            a1a += dot(cf_load_w4(w1a, i), mv);
+            if (has_b) {
+                a0b += dot(cf_load_w4(w0b, i), cv);
+                a1b += dot(cf_load_w4(w1b, i), mv);
+            }
+        }
+#endif
+        const float tota = subgroupAdd(a0a) * inv0 + subgroupAdd(a1a) * inv1;
+        if (lane == 0u) cf_mid[o] = tota;
+        if (has_b) {
+            const float totb = subgroupAdd(a0b) * inv0 + subgroupAdd(a1b) * inv1;
+            if (lane == 0u) cf_mid[ob] = totb;
+        }
+    }
+    barrier();
+
+    // Phase 2: ctrl_blend (4 lanes per output channel i, 256 or 128 channels in flight).
+    const uint n_quads = wg_t >> 2u;
+    const uint q_id = tid >> 2u;
+    const uint lane4 = tid & 3u;
+    const uint r4 = rank >> 2u;
+    const uint r8 = rank >> 3u;
+    const uint64_t wg_base = arg(3);
+    const uint64_t wf_base = arg(4);
+    float sq_out = 0.0;
+    for (uint i = q_id; i < H; i += n_quads) {
+        const uint64_t wg = wg_base + uint64_t(i) * uint64_t(rank) * elem_b;
+        const uint64_t wf = wf_base + uint64_t(i) * uint64_t(rank) * elem_b;
+        float g = 0.0, f = 0.0;
+#ifdef KERNEL_inkling2_ctrl_full_norm_bf16
+        for (uint k = lane4; k < r8; k += 4u) {
+            const uint k8 = 8u * k;
+            const vec4 m0 = vec4(cf_mid[k8], cf_mid[k8 + 1u], cf_mid[k8 + 2u], cf_mid[k8 + 3u]);
+            const vec4 m1 = vec4(cf_mid[k8 + 4u], cf_mid[k8 + 5u], cf_mid[k8 + 6u], cf_mid[k8 + 7u]);
+            const uvec4 ug = U32x4(wg).v[k];
+            const uvec4 uf = U32x4(wf).v[k];
+            g += dot(vec4(uintBitsToFloat(ug.x << 16u), uintBitsToFloat(ug.x & 0xffff0000u),
+                          uintBitsToFloat(ug.y << 16u), uintBitsToFloat(ug.y & 0xffff0000u)), m0)
+               + dot(vec4(uintBitsToFloat(ug.z << 16u), uintBitsToFloat(ug.z & 0xffff0000u),
+                          uintBitsToFloat(ug.w << 16u), uintBitsToFloat(ug.w & 0xffff0000u)), m1);
+            f += dot(vec4(uintBitsToFloat(uf.x << 16u), uintBitsToFloat(uf.x & 0xffff0000u),
+                          uintBitsToFloat(uf.y << 16u), uintBitsToFloat(uf.y & 0xffff0000u)), m0)
+               + dot(vec4(uintBitsToFloat(uf.z << 16u), uintBitsToFloat(uf.z & 0xffff0000u),
+                          uintBitsToFloat(uf.w << 16u), uintBitsToFloat(uf.w & 0xffff0000u)), m1);
+        }
+#else
+        for (uint k = lane4; k < r4; k += 4u) {
+            const uint k4 = 4u * k;
+            const vec4 m = vec4(cf_mid[k4], cf_mid[k4 + 1u], cf_mid[k4 + 2u], cf_mid[k4 + 3u]);
+            g += dot(cf_load_w4(wg, k), m);
+            f += dot(cf_load_w4(wf, k), m);
+        }
+#endif
+        g += subgroupShuffleXor(g, 2u); g += subgroupShuffleXor(g, 1u);
+        f += subgroupShuffleXor(f, 2u); f += subgroupShuffleXor(f, 1u);
+        if (lane4 == 0u) {
+            const float bv = (1.0 - tanh(f)) * cf_cur[i] + tanh(g) * cf_msg[i];
+            if (has_norm != 0u) {
+                cf_cur[i] = bv;
+                sq_out += bv * bv;
+            } else {
+                F32(out_row).v[i] = bv;
+            }
+        }
+    }
+
+    // Phase 3: optional fused RMSNorm (+ optional BF16 output).
+    if (has_norm != 0u) {
+        sq_out = subgroupAdd(sq_out);
+        if (lane == 0u) cf_red[sg] = sq_out;
+        barrier();
+        const float inv_out = inversesqrt(subgroupAdd(lane < n_sg ? cf_red[lane] : 0.0) / float(H) + norm_eps);
+        const uint64_t norm_w = arg(5);
+        for (uint i4 = tid; i4 < H4; i4 += wg_t) {
+            const uint b = 4u * i4;
+            const vec4 bv = vec4(cf_cur[b], cf_cur[b + 1u], cf_cur[b + 2u], cf_cur[b + 3u]);
+            const vec4 nv = bv * inv_out * F32x4(norm_w).v[i4];
+            if (out_bf16 != 0u) U32x2(out_row).v[i4] = i2_bf16_words(nv);
+            else F32x4(out_row).v[i4] = nv;
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 36. Single-dispatch fused 3-way (Q, K, V) loop controller:
+//     ctrl_down3 + ctrl_blend3 + rms_norm3 (+ optional BF16 output).
+//     Eliminates 2 dispatches & 2 barriers per loop visit (48 dispatches/step).
+// Grid: (rows, 3, 1), tg in {512, 1024} threads (16 or 32 subgroups).
+// Buffers: 0..2 cur0..2, 3 msg_out, 4..6 wd0..2, 7..9 wg0..2, 10..12 wf0..2,
+//          13..15 nw0..2, 16..18 out0..2.
+// Params: 19 H (<= 3072, %8==0), 20 rank (<= 128, %8==0), 21 eps, 22 rows,
+//         23 has_norm, 24 norm_eps, 25 out_bf16.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_inkling2_ctrl_full3_norm_f32) || defined(KERNEL_inkling2_ctrl_full3_norm_bf16)
+shared float cf3_cur[3072];
+shared float cf3_msg[3072];
+shared float cf3_mid[128];
+shared float cf3_red[32];
+shared float cf3_red2[32];
+
+vec4 cf3_load_w4(uint64_t addr, uint i) {
+#ifdef KERNEL_inkling2_ctrl_full3_norm_bf16
+    const uvec2 u = U32x2(addr).v[i];
+    return vec4(
+        uintBitsToFloat(u.x << 16u),
+        uintBitsToFloat(u.x & 0xffff0000u),
+        uintBitsToFloat(u.y << 16u),
+        uintBitsToFloat(u.y & 0xffff0000u)
+    );
+#else
+    return F32x4(addr).v[i];
+#endif
+}
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint j = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint n_sg = gl_NumSubgroups;
+    const uint wg_t = n_sg * 32u;
+    const uint H = arg_u32(19);
+    const uint rank = arg_u32(20);
+    const float eps = arg_f32(21);
+    const uint rows = arg_u32(22);
+    const uint has_norm = arg_u32(23);
+    const float norm_eps = arg_f32(24);
+    const uint out_bf16 = arg_u32(25);
+
+    const uint H4 = H >> 2u;
+    const uint H8 = H >> 3u;
+    const uint64_t cur_base = j == 0u ? arg(0) : (j == 1u ? arg(1) : arg(2));
+    const uint64_t wd_base = j == 0u ? arg(4) : (j == 1u ? arg(5) : arg(6));
+    const uint64_t wg_base = j == 0u ? arg(7) : (j == 1u ? arg(8) : arg(9));
+    const uint64_t wf_base = j == 0u ? arg(10) : (j == 1u ? arg(11) : arg(12));
+    const uint64_t nw_base = j == 0u ? arg(13) : (j == 1u ? arg(14) : arg(15));
+    const uint64_t out_base = j == 0u ? arg(16) : (j == 1u ? arg(17) : arg(18));
+
+    const uint64_t cur_row = cur_base + uint64_t(r) * uint64_t(H) * 4u;
+    const uint64_t msg_row = arg(3) + uint64_t(j * rows + r) * uint64_t(H) * 4u;
+    const uint64_t out_row = out_base + uint64_t(r) * uint64_t(H) * (out_bf16 != 0u ? 2u : 4u);
+
+    float sq0 = 0.0, sq1 = 0.0;
+    for (uint i4 = tid; i4 < H4; i4 += wg_t) {
+        const vec4 cv = F32x4(cur_row).v[i4];
+        const vec4 mv = F32x4(msg_row).v[i4];
+        const uint b = 4u * i4;
+        cf3_cur[b] = cv.x; cf3_cur[b + 1u] = cv.y; cf3_cur[b + 2u] = cv.z; cf3_cur[b + 3u] = cv.w;
+        cf3_msg[b] = mv.x; cf3_msg[b + 1u] = mv.y; cf3_msg[b + 2u] = mv.z; cf3_msg[b + 3u] = mv.w;
+        sq0 += dot(cv, cv);
+        sq1 += dot(mv, mv);
+    }
+    sq0 = subgroupAdd(sq0);
+    sq1 = subgroupAdd(sq1);
+    if (lane == 0u) {
+        cf3_red[sg] = sq0;
+        cf3_red2[sg] = sq1;
+    }
+    barrier();
+    const float inv0 = inversesqrt(subgroupAdd(lane < n_sg ? cf3_red[lane] : 0.0) / float(H) + eps);
+    const float inv1 = inversesqrt(subgroupAdd(lane < n_sg ? cf3_red2[lane] : 0.0) / float(H) + eps);
+
+#ifdef KERNEL_inkling2_ctrl_full3_norm_bf16
+    const uint64_t elem_b = 2u;
+#else
+    const uint64_t elem_b = 4u;
+#endif
+    for (uint o = sg; o < rank; o += 2u * n_sg) {
+        const uint ob = o + n_sg;
+        const bool has_b = ob < rank;
+        const uint64_t w0a = wd_base + uint64_t(o) * uint64_t(2u * H) * elem_b;
+        const uint64_t w1a = w0a + uint64_t(H) * elem_b;
+        const uint64_t w0b = wd_base + uint64_t(has_b ? ob : o) * uint64_t(2u * H) * elem_b;
+        const uint64_t w1b = w0b + uint64_t(H) * elem_b;
+        float a0a = 0.0, a1a = 0.0, a0b = 0.0, a1b = 0.0;
+#ifdef KERNEL_inkling2_ctrl_full3_norm_bf16
+        for (uint i = lane; i < H8; i += 32u) {
+            const uint b = 8u * i;
+            const vec4 ca = vec4(cf3_cur[b], cf3_cur[b + 1u], cf3_cur[b + 2u], cf3_cur[b + 3u]);
+            const vec4 cb = vec4(cf3_cur[b + 4u], cf3_cur[b + 5u], cf3_cur[b + 6u], cf3_cur[b + 7u]);
+            const vec4 ma = vec4(cf3_msg[b], cf3_msg[b + 1u], cf3_msg[b + 2u], cf3_msg[b + 3u]);
+            const vec4 mb = vec4(cf3_msg[b + 4u], cf3_msg[b + 5u], cf3_msg[b + 6u], cf3_msg[b + 7u]);
+            const uvec4 u0a = U32x4(w0a).v[i];
+            const uvec4 u1a = U32x4(w1a).v[i];
+            a0a += dot(vec4(uintBitsToFloat(u0a.x << 16u), uintBitsToFloat(u0a.x & 0xffff0000u),
+                            uintBitsToFloat(u0a.y << 16u), uintBitsToFloat(u0a.y & 0xffff0000u)), ca)
+                 + dot(vec4(uintBitsToFloat(u0a.z << 16u), uintBitsToFloat(u0a.z & 0xffff0000u),
+                            uintBitsToFloat(u0a.w << 16u), uintBitsToFloat(u0a.w & 0xffff0000u)), cb);
+            a1a += dot(vec4(uintBitsToFloat(u1a.x << 16u), uintBitsToFloat(u1a.x & 0xffff0000u),
+                            uintBitsToFloat(u1a.y << 16u), uintBitsToFloat(u1a.y & 0xffff0000u)), ma)
+                 + dot(vec4(uintBitsToFloat(u1a.z << 16u), uintBitsToFloat(u1a.z & 0xffff0000u),
+                            uintBitsToFloat(u1a.w << 16u), uintBitsToFloat(u1a.w & 0xffff0000u)), mb);
+            if (has_b) {
+                const uvec4 u0b = U32x4(w0b).v[i];
+                const uvec4 u1b = U32x4(w1b).v[i];
+                a0b += dot(vec4(uintBitsToFloat(u0b.x << 16u), uintBitsToFloat(u0b.x & 0xffff0000u),
+                                uintBitsToFloat(u0b.y << 16u), uintBitsToFloat(u0b.y & 0xffff0000u)), ca)
+                     + dot(vec4(uintBitsToFloat(u0b.z << 16u), uintBitsToFloat(u0b.z & 0xffff0000u),
+                                uintBitsToFloat(u0b.w << 16u), uintBitsToFloat(u0b.w & 0xffff0000u)), cb);
+                a1b += dot(vec4(uintBitsToFloat(u1b.x << 16u), uintBitsToFloat(u1b.x & 0xffff0000u),
+                                uintBitsToFloat(u1b.y << 16u), uintBitsToFloat(u1b.y & 0xffff0000u)), ma)
+                     + dot(vec4(uintBitsToFloat(u1b.z << 16u), uintBitsToFloat(u1b.z & 0xffff0000u),
+                                uintBitsToFloat(u1b.w << 16u), uintBitsToFloat(u1b.w & 0xffff0000u)), mb);
+            }
+        }
+#else
+        for (uint i = lane; i < H4; i += 32u) {
+            const uint b = 4u * i;
+            const vec4 cv = vec4(cf3_cur[b], cf3_cur[b + 1u], cf3_cur[b + 2u], cf3_cur[b + 3u]);
+            const vec4 mv = vec4(cf3_msg[b], cf3_msg[b + 1u], cf3_msg[b + 2u], cf3_msg[b + 3u]);
+            a0a += dot(cf3_load_w4(w0a, i), cv);
+            a1a += dot(cf3_load_w4(w1a, i), mv);
+            if (has_b) {
+                a0b += dot(cf3_load_w4(w0b, i), cv);
+                a1b += dot(cf3_load_w4(w1b, i), mv);
+            }
+        }
+#endif
+        const float tota = subgroupAdd(a0a) * inv0 + subgroupAdd(a1a) * inv1;
+        if (lane == 0u) cf3_mid[o] = tota;
+        if (has_b) {
+            const float totb = subgroupAdd(a0b) * inv0 + subgroupAdd(a1b) * inv1;
+            if (lane == 0u) cf3_mid[ob] = totb;
+        }
+    }
+    barrier();
+
+    const uint n_quads = wg_t >> 2u;
+    const uint q_id = tid >> 2u;
+    const uint lane4 = tid & 3u;
+    const uint r4 = rank >> 2u;
+    const uint r8 = rank >> 3u;
+    float sq_out = 0.0;
+    for (uint i = q_id; i < H; i += n_quads) {
+        const uint64_t wg = wg_base + uint64_t(i) * uint64_t(rank) * elem_b;
+        const uint64_t wf = wf_base + uint64_t(i) * uint64_t(rank) * elem_b;
+        float g = 0.0, f = 0.0;
+#ifdef KERNEL_inkling2_ctrl_full3_norm_bf16
+        for (uint k = lane4; k < r8; k += 4u) {
+            const uint k8 = 8u * k;
+            const vec4 m0 = vec4(cf3_mid[k8], cf3_mid[k8 + 1u], cf3_mid[k8 + 2u], cf3_mid[k8 + 3u]);
+            const vec4 m1 = vec4(cf3_mid[k8 + 4u], cf3_mid[k8 + 5u], cf3_mid[k8 + 6u], cf3_mid[k8 + 7u]);
+            const uvec4 ug = U32x4(wg).v[k];
+            const uvec4 uf = U32x4(wf).v[k];
+            g += dot(vec4(uintBitsToFloat(ug.x << 16u), uintBitsToFloat(ug.x & 0xffff0000u),
+                          uintBitsToFloat(ug.y << 16u), uintBitsToFloat(ug.y & 0xffff0000u)), m0)
+               + dot(vec4(uintBitsToFloat(ug.z << 16u), uintBitsToFloat(ug.z & 0xffff0000u),
+                          uintBitsToFloat(ug.w << 16u), uintBitsToFloat(ug.w & 0xffff0000u)), m1);
+            f += dot(vec4(uintBitsToFloat(uf.x << 16u), uintBitsToFloat(uf.x & 0xffff0000u),
+                          uintBitsToFloat(uf.y << 16u), uintBitsToFloat(uf.y & 0xffff0000u)), m0)
+               + dot(vec4(uintBitsToFloat(uf.z << 16u), uintBitsToFloat(uf.z & 0xffff0000u),
+                          uintBitsToFloat(uf.w << 16u), uintBitsToFloat(uf.w & 0xffff0000u)), m1);
+        }
+#else
+        for (uint k = lane4; k < r4; k += 4u) {
+            const uint k4 = 4u * k;
+            const vec4 m = vec4(cf3_mid[k4], cf3_mid[k4 + 1u], cf3_mid[k4 + 2u], cf3_mid[k4 + 3u]);
+            g += dot(cf3_load_w4(wg, k), m);
+            f += dot(cf3_load_w4(wf, k), m);
+        }
+#endif
+        g += subgroupShuffleXor(g, 2u); g += subgroupShuffleXor(g, 1u);
+        f += subgroupShuffleXor(f, 2u); f += subgroupShuffleXor(f, 1u);
+        if (lane4 == 0u) {
+            const float bv = (1.0 - tanh(f)) * cf3_cur[i] + tanh(g) * cf3_msg[i];
+            if (has_norm != 0u) {
+                cf3_cur[i] = bv;
+                sq_out += bv * bv;
+            } else {
+                F32(out_row).v[i] = bv;
+            }
+        }
+    }
+
+    if (has_norm != 0u) {
+        sq_out = subgroupAdd(sq_out);
+        if (lane == 0u) cf3_red[sg] = sq_out;
+        barrier();
+        const float inv_out = inversesqrt(subgroupAdd(lane < n_sg ? cf3_red[lane] : 0.0) / float(H) + norm_eps);
+        for (uint i4 = tid; i4 < H4; i4 += wg_t) {
+            const uint b = 4u * i4;
+            const vec4 bv = vec4(cf3_cur[b], cf3_cur[b + 1u], cf3_cur[b + 2u], cf3_cur[b + 3u]);
+            const vec4 nv = bv * inv_out * F32x4(nw_base).v[i4];
+            if (out_bf16 != 0u) U32x2(out_row).v[i4] = i2_bf16_words(nv);
+            else F32x4(out_row).v[i4] = nv;
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 37. Fused single-token BF16 router projection + sigmoid top-K selection.
+//     Eliminates glm53_gemv_bf16_narrow + barrier + router_logits round-trip
+//     (48 dispatches & 48 barriers per decode step).
+//     Uses exact 8-lane butterfly reduction matching inkling2_router_bucket_bf16
+//     for bit-identical decode(1) vs verify(m) expert selection.
+// Grid: (1, 1, 1), tg in {512, 1024} threads (64 or 128 8-lane expert groups).
+// Buffers: 0 x ([H]), 1 w_router ([E, H] BF16), 2 bias ([E]), 3 exp_ids ([K]), 4 exp_w ([K]).
+// Params: 5 H (<= 4096, %8==0), 6 E (<= 256), 7 K (<= 16), 8 has_bias, 9 route_scale.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_inkling2_router_bf16
+shared float rtb_x[4096];
+shared float rtb_p[256];
+shared float rtb_s[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wg_t = gl_NumSubgroups * 32u;
+    const uint H = arg_u32(5);
+    const uint E = arg_u32(6);
+    const uint K = arg_u32(7);
+    const uint has_bias = arg_u32(8);
+    const float route_scale = arg_f32(9);
+
+    const uint H4 = H >> 2u;
+    const uint H8 = H >> 3u;
+    const uint64_t x_ptr = arg(0);
+    for (uint i4 = tid; i4 < H4; i4 += wg_t) {
+        const vec4 xv = F32x4(x_ptr).v[i4];
+        const uint b = 4u * i4;
+        rtb_x[b] = xv.x; rtb_x[b + 1u] = xv.y; rtb_x[b + 2u] = xv.z; rtb_x[b + 3u] = xv.w;
+    }
+    barrier();
+
+    const uint n_grp = wg_t >> 3u;
+    const uint grp = tid >> 3u;
+    const uint lane8 = tid & 7u;
+    const uint64_t w_base = arg(1);
+    const uint64_t bias_ptr = arg(2);
+    for (uint e = grp; e < E; e += n_grp) {
+        const uint64_t w_row = w_base + uint64_t(e) * uint64_t(H) * 2u;
+        float acc = 0.0;
+        for (uint q = lane8; q < H8; q += 8u) {
+            const uvec4 v = U32x4(w_row).v[q];
+            const uint b = 8u * q;
+            const vec4 x0 = vec4(rtb_x[b], rtb_x[b + 1u], rtb_x[b + 2u], rtb_x[b + 3u]);
+            const vec4 x1 = vec4(rtb_x[b + 4u], rtb_x[b + 5u], rtb_x[b + 6u], rtb_x[b + 7u]);
+            acc += dot(vec4(uintBitsToFloat(v.x << 16u), uintBitsToFloat(v.x & 0xffff0000u),
+                            uintBitsToFloat(v.y << 16u), uintBitsToFloat(v.y & 0xffff0000u)), x0)
+                 + dot(vec4(uintBitsToFloat(v.z << 16u), uintBitsToFloat(v.z & 0xffff0000u),
+                            uintBitsToFloat(v.w << 16u), uintBitsToFloat(v.w & 0xffff0000u)), x1);
+        }
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 1u);
+        if (lane8 == 0u) {
+            const float pr = 1.0 / (1.0 + exp(-acc));
+            rtb_p[e] = pr;
+            rtb_s[e] = pr + (has_bias != 0u ? F32(bias_ptr).v[e] : 0.0);
+        }
+    }
+    barrier();
+
+    if (sg == 0u) {
+        uint my_e = 0u;
+        float my_w = 0.0;
+        float wsum = 0.0;
+        if (E <= 128u) {
+            float p[4], s[4];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                const uint e = lane + 32u * j;
+                p[j] = e < E ? rtb_p[e] : 0.0;
+                s[j] = e < E ? rtb_s[e] : -1e30;
+            }
+            for (uint k = 0u; k < K; k++) {
+                float best_s = -1e30;
+                uint best_e = 0xffffffffu;
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    if (s[j] > best_s) {
+                        best_s = s[j];
+                        best_e = lane + 32u * j;
+                    }
+                }
+                const float top = subgroupMax(best_s);
+                const uint e = subgroupMin(best_s == top ? best_e : 0xffffffffu);
+                float ep = 0.0;
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    if (lane + 32u * j == e) {
+                        ep = p[j];
+                        s[j] = -1e30;
+                    }
+                }
+                const float prob_e = subgroupAdd(ep);
+                wsum += prob_e;
+                if (lane == k) {
+                    my_e = e;
+                    my_w = prob_e;
+                }
+            }
+        } else {
+            float p[8], s[8];
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                const uint e = lane + 32u * j;
+                p[j] = e < E ? rtb_p[e] : 0.0;
+                s[j] = e < E ? rtb_s[e] : -1e30;
+            }
+            for (uint k = 0u; k < K; k++) {
+                float best_s = -1e30;
+                uint best_e = 0xffffffffu;
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    if (s[j] > best_s) {
+                        best_s = s[j];
+                        best_e = lane + 32u * j;
+                    }
+                }
+                const float top = subgroupMax(best_s);
+                const uint e = subgroupMin(best_s == top ? best_e : 0xffffffffu);
+                float ep = 0.0;
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    if (lane + 32u * j == e) {
+                        ep = p[j];
+                        s[j] = -1e30;
+                    }
+                }
+                const float prob_e = subgroupAdd(ep);
+                wsum += prob_e;
+                if (lane == k) {
+                    my_e = e;
+                    my_w = prob_e;
+                }
+            }
+        }
+        if (lane < K) {
+            const float inv = route_scale / max(wsum, 1e-20);
+            U32(arg(3)).v[lane] = my_e;
+            F32(arg(4)).v[lane] = my_w * inv;
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 38. Fused multi-row (rows in 2..=8) BF16 router projection + top-K +
+//     expert bucketing + indirect MoE dispatch args.
+//     Loads W_router ONCE across all `rows` tokens using 512-element K tiles
+//     (exact 8-lane butterfly order matching inkling2_router_bf16).
+//     Eliminates 48 dispatches & 48 barriers per verify step.
+// Grid: (1, 1, 1), tg in {512, 1024} threads (64 or 128 8-lane expert groups).
+// Buffers: 0 x ([rows, H]), 1 w_router ([E, H] BF16), 2 bias ([E]),
+//          3 exp_ids, 4 exp_w, 5 sorted_rk, 6 tiles, 7 n_tiles.
+// Params: 8 rows (<= 8), 9 H (%8==0), 10 E (<= 256), 11 K (<= 16),
+//         12 has_bias, 13 route_scale, 14 gx_gu, 15 gx_down.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_inkling2_router_bucket_bf16
+shared float rbb_x[8 * 512];
+shared float rbb_logits[8 * 256];
+shared uint rbb_counts[256];
+shared uint rbb_offsets[256];
+shared uint rbb_cursor[256];
+shared uint rbb_tile_offs[256];
+shared uint rbb_sg_c[8];
+shared uint rbb_sg_t[8];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wg_t = gl_NumSubgroups * 32u;
+    const uint rows = arg_u32(8);
+    const uint H = arg_u32(9);
+    const uint E = arg_u32(10);
+    const uint K = arg_u32(11);
+    const uint has_bias = arg_u32(12);
+    const float route_scale = arg_f32(13);
+
+    const uint n_grp = wg_t >> 3u;
+    const uint grp = tid >> 3u;
+    const uint lane8 = tid & 7u;
+    const uint64_t x_base = arg(0);
+    const uint64_t w_base = arg(1);
+
+    // Phase 1: tiled BF16 router GEMV (512-element K tiles, multiple of 64 so
+    // each lane8 visits the exact same K indices in the same order as router_bf16).
+    for (uint e_pass = 0u; e_pass < E; e_pass += n_grp) {
+        const uint e = e_pass + grp;
+        const bool active_e = e < E;
+        const uint64_t w_row = w_base + uint64_t(active_e ? e : 0u) * uint64_t(H) * 2u;
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+        for (uint k0 = 0u; k0 < H; k0 += 512u) {
+            const uint k_len = min(512u, H - k0);
+            const uint k4 = k_len >> 2u;
+            const uint tot_v4 = rows * k4;
+            for (uint idx = tid; idx < tot_v4; idx += wg_t) {
+                const uint r_i = idx / k4;
+                const uint c4 = idx - r_i * k4;
+                const vec4 xv = F32x4(x_base + uint64_t(r_i * H + k0) * 4u).v[c4];
+                const uint dst = r_i * 512u + 4u * c4;
+                rbb_x[dst] = xv.x; rbb_x[dst + 1u] = xv.y;
+                rbb_x[dst + 2u] = xv.z; rbb_x[dst + 3u] = xv.w;
+            }
+            barrier();
+            if (active_e) {
+                const uint k8 = k_len >> 3u;
+                for (uint q = lane8; q < k8; q += 8u) {
+                    const uvec4 v = U32x4(w_row + uint64_t(k0 + 8u * q) * 2u).v[0];
+                    const vec4 w0 = vec4(
+                        uintBitsToFloat(v.x << 16u), uintBitsToFloat(v.x & 0xffff0000u),
+                        uintBitsToFloat(v.y << 16u), uintBitsToFloat(v.y & 0xffff0000u)
+                    );
+                    const vec4 w1 = vec4(
+                        uintBitsToFloat(v.z << 16u), uintBitsToFloat(v.z & 0xffff0000u),
+                        uintBitsToFloat(v.w << 16u), uintBitsToFloat(v.w & 0xffff0000u)
+                    );
+                    const uint b = 8u * q;
+                    a0 += dot(w0, vec4(rbb_x[b], rbb_x[b + 1u], rbb_x[b + 2u], rbb_x[b + 3u]))
+                        + dot(w1, vec4(rbb_x[b + 4u], rbb_x[b + 5u], rbb_x[b + 6u], rbb_x[b + 7u]));
+                    if (rows > 1u) {
+                        const uint b1 = 512u + b;
+                        a1 += dot(w0, vec4(rbb_x[b1], rbb_x[b1 + 1u], rbb_x[b1 + 2u], rbb_x[b1 + 3u]))
+                            + dot(w1, vec4(rbb_x[b1 + 4u], rbb_x[b1 + 5u], rbb_x[b1 + 6u], rbb_x[b1 + 7u]));
+                    }
+                    if (rows > 2u) {
+                        const uint b2 = 1024u + b;
+                        a2 += dot(w0, vec4(rbb_x[b2], rbb_x[b2 + 1u], rbb_x[b2 + 2u], rbb_x[b2 + 3u]))
+                            + dot(w1, vec4(rbb_x[b2 + 4u], rbb_x[b2 + 5u], rbb_x[b2 + 6u], rbb_x[b2 + 7u]));
+                    }
+                    if (rows > 3u) {
+                        const uint b3 = 1536u + b;
+                        a3 += dot(w0, vec4(rbb_x[b3], rbb_x[b3 + 1u], rbb_x[b3 + 2u], rbb_x[b3 + 3u]))
+                            + dot(w1, vec4(rbb_x[b3 + 4u], rbb_x[b3 + 5u], rbb_x[b3 + 6u], rbb_x[b3 + 7u]));
+                    }
+                    if (rows > 4u) {
+                        const uint b4 = 2048u + b;
+                        a4 += dot(w0, vec4(rbb_x[b4], rbb_x[b4 + 1u], rbb_x[b4 + 2u], rbb_x[b4 + 3u]))
+                            + dot(w1, vec4(rbb_x[b4 + 4u], rbb_x[b4 + 5u], rbb_x[b4 + 6u], rbb_x[b4 + 7u]));
+                    }
+                    if (rows > 5u) {
+                        const uint b5 = 2560u + b;
+                        a5 += dot(w0, vec4(rbb_x[b5], rbb_x[b5 + 1u], rbb_x[b5 + 2u], rbb_x[b5 + 3u]))
+                            + dot(w1, vec4(rbb_x[b5 + 4u], rbb_x[b5 + 5u], rbb_x[b5 + 6u], rbb_x[b5 + 7u]));
+                    }
+                    if (rows > 6u) {
+                        const uint b6 = 3072u + b;
+                        a6 += dot(w0, vec4(rbb_x[b6], rbb_x[b6 + 1u], rbb_x[b6 + 2u], rbb_x[b6 + 3u]))
+                            + dot(w1, vec4(rbb_x[b6 + 4u], rbb_x[b6 + 5u], rbb_x[b6 + 6u], rbb_x[b6 + 7u]));
+                    }
+                    if (rows > 7u) {
+                        const uint b7 = 3584u + b;
+                        a7 += dot(w0, vec4(rbb_x[b7], rbb_x[b7 + 1u], rbb_x[b7 + 2u], rbb_x[b7 + 3u]))
+                            + dot(w1, vec4(rbb_x[b7 + 4u], rbb_x[b7 + 5u], rbb_x[b7 + 6u], rbb_x[b7 + 7u]));
+                    }
+                }
+            }
+            barrier();
+        }
+        if (active_e) {
+            a0 += subgroupShuffleXor(a0, 4u); a0 += subgroupShuffleXor(a0, 2u); a0 += subgroupShuffleXor(a0, 1u);
+            if (rows > 1u) { a1 += subgroupShuffleXor(a1, 4u); a1 += subgroupShuffleXor(a1, 2u); a1 += subgroupShuffleXor(a1, 1u); }
+            if (rows > 2u) { a2 += subgroupShuffleXor(a2, 4u); a2 += subgroupShuffleXor(a2, 2u); a2 += subgroupShuffleXor(a2, 1u); }
+            if (rows > 3u) { a3 += subgroupShuffleXor(a3, 4u); a3 += subgroupShuffleXor(a3, 2u); a3 += subgroupShuffleXor(a3, 1u); }
+            if (rows > 4u) { a4 += subgroupShuffleXor(a4, 4u); a4 += subgroupShuffleXor(a4, 2u); a4 += subgroupShuffleXor(a4, 1u); }
+            if (rows > 5u) { a5 += subgroupShuffleXor(a5, 4u); a5 += subgroupShuffleXor(a5, 2u); a5 += subgroupShuffleXor(a5, 1u); }
+            if (rows > 6u) { a6 += subgroupShuffleXor(a6, 4u); a6 += subgroupShuffleXor(a6, 2u); a6 += subgroupShuffleXor(a6, 1u); }
+            if (rows > 7u) { a7 += subgroupShuffleXor(a7, 4u); a7 += subgroupShuffleXor(a7, 2u); a7 += subgroupShuffleXor(a7, 1u); }
+            if (lane8 == 0u) {
+                rbb_logits[e] = a0;
+                if (rows > 1u) rbb_logits[E + e] = a1;
+                if (rows > 2u) rbb_logits[2u * E + e] = a2;
+                if (rows > 3u) rbb_logits[3u * E + e] = a3;
+                if (rows > 4u) rbb_logits[4u * E + e] = a4;
+                if (rows > 5u) rbb_logits[5u * E + e] = a5;
+                if (rows > 6u) rbb_logits[6u * E + e] = a6;
+                if (rows > 7u) rbb_logits[7u * E + e] = a7;
+            }
+        }
+    }
+    if (tid < E) rbb_counts[tid] = 0u;
+    barrier();
+
+    // Phase 2: per-row top-K selection + expert bucketing + indirect dispatch args.
+    uint my_e = 0u;
+    if (sg < rows) {
+        const uint loff = sg * E;
+        const uint64_t bias = arg(2);
+        float my_w = 0.0;
+        float wsum = 0.0;
+        if (E <= 128u) {
+            float p[4], s[4];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                const uint e = lane + 32u * j;
+                if (e < E) {
+                    const float pr = 1.0 / (1.0 + exp(-rbb_logits[loff + e]));
+                    p[j] = pr;
+                    s[j] = pr + (has_bias != 0u ? F32(bias).v[e] : 0.0);
+                } else {
+                    p[j] = 0.0;
+                    s[j] = -1e30;
+                }
+            }
+            for (uint k = 0u; k < K; k++) {
+                float best_s = -1e30;
+                uint best_e = 0xffffffffu;
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    if (s[j] > best_s) {
+                        best_s = s[j];
+                        best_e = lane + 32u * j;
+                    }
+                }
+                const float top = subgroupMax(best_s);
+                const uint e = subgroupMin(best_s == top ? best_e : 0xffffffffu);
+                float ep = 0.0;
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    if (lane + 32u * j == e) {
+                        ep = p[j];
+                        s[j] = -1e30;
+                    }
+                }
+                const float prob_e = subgroupAdd(ep);
+                wsum += prob_e;
+                if (lane == k) {
+                    my_e = e;
+                    my_w = prob_e;
+                }
+            }
+        } else {
+            float p[8], s[8];
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                const uint e = lane + 32u * j;
+                if (e < E) {
+                    const float pr = 1.0 / (1.0 + exp(-rbb_logits[loff + e]));
+                    p[j] = pr;
+                    s[j] = pr + (has_bias != 0u ? F32(bias).v[e] : 0.0);
+                } else {
+                    p[j] = 0.0;
+                    s[j] = -1e30;
+                }
+            }
+            for (uint k = 0u; k < K; k++) {
+                float best_s = -1e30;
+                uint best_e = 0xffffffffu;
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    if (s[j] > best_s) {
+                        best_s = s[j];
+                        best_e = lane + 32u * j;
+                    }
+                }
+                const float top = subgroupMax(best_s);
+                const uint e = subgroupMin(best_s == top ? best_e : 0xffffffffu);
+                float ep = 0.0;
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    if (lane + 32u * j == e) {
+                        ep = p[j];
+                        s[j] = -1e30;
+                    }
+                }
+                const float prob_e = subgroupAdd(ep);
+                wsum += prob_e;
+                if (lane == k) {
+                    my_e = e;
+                    my_w = prob_e;
+                }
+            }
+        }
+        if (lane < K) {
+            const float inv = route_scale / max(wsum, 1e-20);
+            U32(arg(3)).v[sg * K + lane] = my_e;
+            F32(arg(4)).v[sg * K + lane] = my_w * inv;
+            atomicAdd(rbb_counts[my_e], 1u);
+        }
+    }
+    barrier();
+
+    uint ex_c = 0u, ex_t = 0u;
+    if (sg < 8u) {
+        const uint c_e = tid < E ? rbb_counts[tid] : 0u;
+        const uint t_e = (c_e + 7u) >> 3u;
+        ex_c = subgroupExclusiveAdd(c_e);
+        ex_t = subgroupExclusiveAdd(t_e);
+        if (lane == 31u) {
+            rbb_sg_c[sg] = ex_c + c_e;
+            rbb_sg_t[sg] = ex_t + t_e;
+        }
+    }
+    barrier();
+    if (sg < 8u) {
+        uint base_c = 0u, base_t = 0u, tot_t = 0u;
+        [[unroll]] for (uint g = 0u; g < 8u; g++) {
+            const uint sc = rbb_sg_c[g];
+            const uint st = rbb_sg_t[g];
+            base_c += g < sg ? sc : 0u;
+            base_t += g < sg ? st : 0u;
+            tot_t += st;
+        }
+        if (tid < E) {
+            const uint off = base_c + ex_c;
+            const uint toff = base_t + ex_t;
+            rbb_offsets[tid] = off;
+            rbb_cursor[tid] = off;
+            rbb_tile_offs[tid] = toff;
+        }
+        if (tid == 0u) {
+            U32(arg(7)).v[0] = tot_t;
+            const uint gx_gu = arg_u32(14);
+            const uint gx_down = arg_u32(15);
+            if (gx_gu != 0u) {
+                U32(arg(7)).v[4] = gx_gu;
+                U32(arg(7)).v[5] = tot_t;
+                U32(arg(7)).v[6] = 1u;
+                U32(arg(7)).v[8] = gx_down;
+                U32(arg(7)).v[9] = tot_t;
+                U32(arg(7)).v[10] = 1u;
+            }
+        }
+    }
+    barrier();
+
+    if (sg < rows && lane < K) {
+        const uint pos = atomicAdd(rbb_cursor[my_e], 1u);
+        U32(arg(5)).v[pos] = sg * K + lane;
+    }
+    if (tid < E) {
+        const uint c = rbb_counts[tid];
+        const uint base = rbb_offsets[tid];
+        const uint tbase = rbb_tile_offs[tid];
+        for (uint off = 0u; off < c; off += 8u) {
+            const uint cnt = min(8u, c - off);
+            U32x4(arg(6)).v[tbase + (off >> 3u)] = uvec4(tid, base + off, cnt, 0u);
+        }
     }
 }
 #endif
