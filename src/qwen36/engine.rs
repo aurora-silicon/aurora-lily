@@ -334,6 +334,7 @@ impl Qwen36Model {
             }
             state.draft_vocab.note(pos0, chunk);
             state.last_mtp_drafts.clear();
+            scratch.copy_drafts.clear();
             state.pos += chunk.len();
             fed += chunk.len();
         }
@@ -363,6 +364,26 @@ fn chain_min_prob() -> f32 {
             .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
             .unwrap_or(DRAFT_CHAIN_MIN_PROB)
     })
+}
+
+/// Whether `verify` runs exact Leviathan–Chen `sample_spec_f32` against the
+/// distributions in `Scratch::draft_dists`: true under stochastic sampling
+/// when `drafts` are either the last MTP proposals or `ContextCopy` proposals
+/// staged via [`LanguageModel::set_copy_draft_dists`].
+pub(crate) fn use_spec_sampling(
+    stochastic: bool,
+    drafts: &[u32],
+    last_mtp_drafts: &[u32],
+    copy_drafts: &[u32],
+) -> bool {
+    if !stochastic || drafts.is_empty() {
+        return false;
+    }
+    let is_mtp = drafts.len() <= last_mtp_drafts.len()
+        && drafts == &last_mtp_drafts[..drafts.len()];
+    let is_copy =
+        drafts.len() <= copy_drafts.len() && drafts == &copy_drafts[..drafts.len()];
+    is_mtp || is_copy
 }
 
 impl Qwen36Model {
@@ -444,8 +465,6 @@ impl LanguageModel for Qwen36Model {
         // `qwen35` for the dense models).
         let arch = model.cfg.arch;
         model.draft_min_prob = DRAFT_MIN_PROB;
-        let max_depth = super::model::MAX_ROWS - 1;
-        model.draft_depth = options.mtp_drafts.min(max_depth);
         model.memory_limit = options.memory_limit;
         if model.memory_limit.is_some() {
             model.prefill_rows = PREFILL_ROWS_LIMITED;
@@ -462,6 +481,14 @@ impl LanguageModel for Qwen36Model {
                 ),
             }
         }
+        let (draft_depth, verify_max_drafts) = super::model::plan_draft_limits(
+            model.mtp.is_some(),
+            options.mtp_drafts,
+            model.memory_limit,
+            ctx.recommended_working_set() as u64,
+        );
+        model.draft_depth = draft_depth;
+        model.verify_max_drafts = verify_max_drafts;
         if let Some(limit) = model.memory_limit {
             // The weights and a scratch as the server allocates it (made
             // here once to measure it), then the longest context whose
@@ -495,6 +522,33 @@ impl LanguageModel for Qwen36Model {
         if self.mtp.is_some() { self.draft_depth } else { 0 }
     }
 
+    fn max_copy_drafts(&self) -> usize {
+        self.verify_max_drafts()
+    }
+
+    fn supports_sampled_copy(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    fn set_copy_draft_dists(
+        &self,
+        scratch: &mut Scratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        ensure!(self.mtp.is_some(), "set_copy_draft_dists without MTP head");
+        ensure!(
+            drafts.len() <= self.verify_max_drafts(),
+            "{} ContextCopy drafts exceed verify limit {}",
+            drafts.len(),
+            self.verify_max_drafts()
+        );
+        super::model::check_tokens(drafts, self.cfg.vocab)?;
+        scratch.draft_dists.write_point_mass(drafts)?;
+        scratch.copy_drafts.clear();
+        scratch.copy_drafts.extend_from_slice(drafts);
+        Ok(())
+    }
+
     fn draft_initial(
         &self,
         ctx: &MetalContext,
@@ -506,6 +560,7 @@ impl LanguageModel for Qwen36Model {
         step0: usize,
     ) -> Result<Vec<u32>> {
         super::model::check_tokens(&[first], self.cfg.vocab)?;
+        scratch.copy_drafts.clear();
         let p = state.pos;
         if drafts == 0 || !draft_fits(p, state.max_capacity) {
             // The context's last rows: plain steps to the end.
@@ -568,9 +623,27 @@ impl LanguageModel for Qwen36Model {
         step0: usize,
         next_drafts: usize,
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
-        let rows = 1 + drafts.len();
-        ensure!(drafts.len() <= self.max_drafts(), "too many drafts: {}", drafts.len());
+        ensure!(
+            drafts.len() <= self.verify_max_drafts(),
+            "too many drafts: {} (max {})",
+            drafts.len(),
+            self.verify_max_drafts()
+        );
         ensure!(state.spec.is_none(), "a verify pass is already pending");
+        ensure!(
+            state.pos < state.max_capacity,
+            "a session of {} tokens exceeds the {} rows this model serves",
+            state.pos + 1,
+            state.max_capacity
+        );
+        let fit_drafts = drafts.len().min(state.max_capacity - state.pos - 1);
+        let drafts = &drafts[..fit_drafts];
+        let rows = 1 + drafts.len();
+        ensure!(
+            rows <= scratch.verify_rows,
+            "verify of {rows} rows exceeds scratch capacity {}",
+            scratch.verify_rows
+        );
         state.ensure_capacity(ctx, state.pos + rows)?;
         // And the head's row after them, where the context leaves one.
         let after = (state.pos + rows + 1).min(state.max_capacity);
@@ -585,12 +658,16 @@ impl LanguageModel for Qwen36Model {
         // draft is rejected.
         let snap = (rows > 1).then_some(0);
         let vocab = self.cfg.vocab;
-        // Exact Leviathan-Chen speculative sampling when `drafts` are the
-        // proposals whose distributions live in `scratch.draft_dists`.
-        let use_spec = samples(params)
-            && !drafts.is_empty()
-            && drafts.len() <= state.last_mtp_drafts.len()
-            && drafts == &state.last_mtp_drafts[..drafts.len()];
+        // Exact Leviathan-Chen speculative sampling when `drafts` are either
+        // the MTP proposals or `ContextCopy` proposals staged via
+        // `set_copy_draft_dists`, whose distributions live in `scratch.draft_dists`.
+        let use_spec = use_spec_sampling(
+            samples(params),
+            drafts,
+            &state.last_mtp_drafts,
+            &scratch.copy_drafts,
+        );
+        scratch.copy_drafts.clear();
         // With the head caught up (its row at the pending token written) and
         // room for a row a pair, run the MTP transformer block over every
         // row's pair (hidden row r, draw r) in this pass without running the
@@ -654,6 +731,7 @@ impl LanguageModel for Qwen36Model {
         let draws = scratch.draws.to_u32()?[..rows].to_vec();
         state.spec = Some(super::model::VerifiedRows {
             pos: state.pos,
+            pending,
             rows,
             draws: draws.clone(),
             folded: fold,
@@ -677,6 +755,7 @@ impl LanguageModel for Qwen36Model {
         draft.wait()?;
         let super::model::VerifiedRows {
             pos: pos0,
+            pending,
             rows,
             draws,
             folded,
@@ -691,6 +770,7 @@ impl LanguageModel for Qwen36Model {
         state.pos = pos0 + 1 + accepted;
         state.draft_vocab.note(pos0 + 1, &draws[..=accepted]);
         state.last_mtp_drafts.clear();
+        scratch.copy_drafts.clear();
         let need_replay = accepted + 1 < rows && accepted > 0;
         if accepted + 1 < rows {
             // Back to the state after row 0; any accepted prefix past row 0
@@ -725,15 +805,41 @@ impl LanguageModel for Qwen36Model {
         if limit > 1 {
             state.ensure_capacity(ctx, next_mtp_pos + limit - 1)?;
         }
+        // During a locked verbatim `ContextCopy` streak (`next_drafts == 0` on
+        // the prior step), the head rested at `pos0` without `draft_initial`
+        // running between steps; write its pending pair `(pending_h, pending)`
+        // at head row `pos0` before catching up `pos0 + 1..=pos0 + pairs`.
+        let need_pending_mtp = !folded
+            && state.mtp.as_ref().is_some_and(|m| m.pos == pos0)
+            && pos0 < state.capacity;
         let need_mtp_hidden = pairs > 0 && !folded;
         let need_chain = limit > 0;
-        if need_replay || need_mtp_hidden || need_chain {
+        if need_pending_mtp {
+            let h = self.cfg.hidden;
+            crate::glm53::model::write_words(&scratch.tokens, &[pending])?;
+            if let Some(m) = &state.mtp {
+                Qwen36Model::hbuf(scratch)
+                    .view(0, &[h])?
+                    .write_bytes(m.pending_h.contents())?;
+            }
+        }
+        if need_replay || need_pending_mtp || need_mtp_hidden || need_chain {
             let sc: &Scratch = scratch;
             let st: &Qwen36State = state;
             let h = self.cfg.hidden;
             let pass = self.begin(ctx)?;
             if need_replay {
                 self.encode_replay_gdn(ctx, &pass, st, sc, accepted)?;
+                if need_pending_mtp || need_mtp_hidden || need_chain {
+                    pass.memory_barrier()?;
+                }
+            }
+            if need_pending_mtp {
+                let tok = sc.tokens.view(0, &[1])?;
+                let hin = Qwen36Model::hbuf(sc).view(0, &[h])?;
+                self.encode_mtp_hidden_into(
+                    ctx, &pass, st, sc, &tok, &hin, pos0, 1, 0, &sc.mtp_hn,
+                )?;
                 if need_mtp_hidden || need_chain {
                     pass.memory_barrier()?;
                 }

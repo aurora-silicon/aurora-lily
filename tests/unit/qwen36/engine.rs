@@ -10,7 +10,9 @@ use crate::kernels::sample::SamplingParams;
 use crate::metal::MetalContext;
 use crate::qwen36::Config;
 use crate::qwen36::model::{
-    LayerState, Logits, Qwen36Model, Qwen36State, Scratch, capacity_cap,
+    LayerState, Logits, MAX_ROWS, MTP_MAX_DRAFTS, Qwen36Model, Qwen36State, Scratch,
+    WIDE_MAX_DRAFTS, WIDE_MIN_WORKING_SET, capacity_cap, plan_draft_limits, row_chunks,
+    verify_scratch_rows,
 };
 
 #[test]
@@ -42,6 +44,94 @@ fn drafts_stop_short_of_the_last_rows() {
     assert_eq!(mtp_pairs(998, 1, true, 1000), (1, false));
     assert_eq!(mtp_pairs(10, 1, false, 1000), (1, false));
     assert_eq!(mtp_pairs(10, 0, false, 1000), (0, false));
+}
+
+#[test]
+fn wide_verify_memory_gating() {
+    const GIB: u64 = 1u64 << 30;
+    // Without an MTP head or with 0 requested drafts, speculation stays off
+    // and scratch stays at MAX_ROWS (4).
+    assert_eq!(plan_draft_limits(false, 7, None, 128 * GIB), (0, 0));
+    assert_eq!(plan_draft_limits(true, 0, None, 128 * GIB), (0, 0));
+    assert_eq!(verify_scratch_rows(false, WIDE_MAX_DRAFTS), MAX_ROWS);
+
+    // 16–32 GB Macs (< 48 GiB) keep default mtp_drafts = 3 at 4 verify rows
+    // (zero extra scratch RAM).
+    for ws in [16 * GIB, 24 * GIB, 32 * GIB, WIDE_MIN_WORKING_SET - 1] {
+        assert_eq!(plan_draft_limits(true, 3, None, ws), (3, 3));
+        assert_eq!(verify_scratch_rows(true, 3), MAX_ROWS);
+        assert_eq!(plan_draft_limits(true, 1, None, ws), (1, 1));
+        assert_eq!(verify_scratch_rows(true, 1), MAX_ROWS);
+    }
+
+    // Full-resident >= 48 GiB devices widen verify_max_drafts to 15 (16 rows)
+    // while capping neural MTP chaining at MTP_MAX_DRAFTS (7).
+    for ws in [WIDE_MIN_WORKING_SET, 64 * GIB, 128 * GIB] {
+        assert_eq!(plan_draft_limits(true, 3, None, ws), (3, WIDE_MAX_DRAFTS));
+        assert_eq!(
+            plan_draft_limits(true, 7, None, ws),
+            (MTP_MAX_DRAFTS, WIDE_MAX_DRAFTS)
+        );
+        assert_eq!(
+            plan_draft_limits(true, 15, None, ws),
+            (MTP_MAX_DRAFTS, WIDE_MAX_DRAFTS)
+        );
+        assert_eq!(plan_draft_limits(true, 1, None, ws), (1, WIDE_MAX_DRAFTS));
+        assert_eq!(verify_scratch_rows(true, WIDE_MAX_DRAFTS), WIDE_MAX_DRAFTS + 1);
+    }
+
+    // An explicit --memory-limit-gb disables automatic widening even on
+    // >= 48 GiB machines.
+    assert_eq!(plan_draft_limits(true, 3, Some(24 * GIB), 128 * GIB), (3, 3));
+    assert_eq!(plan_draft_limits(true, 7, Some(24 * GIB), 128 * GIB), (7, 7));
+}
+
+#[test]
+fn gemv_row_chunks_cover_wide_verify_windows() {
+    for max_chunk in [MAX_ROWS, crate::kernels::glm53::GEMV_MAX_ROWS_WIDE] {
+        for m in 1..=(WIDE_MAX_DRAFTS + 1) {
+            let chunks: Vec<(usize, usize)> = row_chunks(m, max_chunk).collect();
+            assert!(!chunks.is_empty());
+            if m <= max_chunk {
+                assert_eq!(chunks, vec![(0, m)]);
+            }
+            let mut cursor = 0;
+            for (off, count) in chunks {
+                assert_eq!(off, cursor);
+                assert!((1..=max_chunk).contains(&count));
+                cursor += count;
+            }
+            assert_eq!(cursor, m);
+        }
+    }
+    assert_eq!(row_chunks(16, 8).collect::<Vec<_>>(), vec![(0, 8), (8, 8)]);
+    assert_eq!(row_chunks(15, 8).collect::<Vec<_>>(), vec![(0, 8), (8, 7)]);
+    assert_eq!(
+        row_chunks(16, 4).collect::<Vec<_>>(),
+        vec![(0, 4), (4, 4), (8, 4), (12, 4)]
+    );
+}
+
+#[test]
+fn sampled_spec_uses_mtp_or_staged_copy_drafts_only() {
+    let mtp = [10, 20, 30];
+    let copy: Vec<u32> = (100..115).collect();
+    // Greedy never uses speculative sampling.
+    assert!(!use_spec_sampling(false, &mtp, &mtp, &[]));
+    assert!(!use_spec_sampling(false, &copy, &[], &copy));
+    // Empty drafts never use speculative sampling.
+    assert!(!use_spec_sampling(true, &[], &mtp, &copy));
+    // Exact or prefix match against MTP drafts.
+    assert!(use_spec_sampling(true, &mtp, &mtp, &[]));
+    assert!(use_spec_sampling(true, &mtp[..2], &mtp, &[]));
+    // Exact or clamped prefix match against staged ContextCopy drafts (wider
+    // than or disjoint from MTP drafts).
+    assert!(use_spec_sampling(true, &copy, &mtp, &copy));
+    assert!(use_spec_sampling(true, &copy[..5], &[], &copy));
+    // Unstaged synthetic drafts (not matching MTP or copy) fall back to plain
+    // sampling so forced-reject tests stay bit-identical to plain sampling.
+    assert!(!use_spec_sampling(true, &[11], &mtp, &[]));
+    assert!(!use_spec_sampling(true, &[10, 20, 30, 40], &mtp, &[]));
 }
 
 /// A small Qwen3.6 shape (one attention layer, small GDN) for state tests.
