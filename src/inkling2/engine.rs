@@ -310,6 +310,39 @@ impl LanguageModel for Inkling2Model {
             }
         }
 
+        // Load optional ANE prefill projections for the 24 physical layers
+        // (reused across all 48 visits), respecting `--memory-limit-gb` so
+        // tight-memory loads preserve scratch and KV-cache headroom.
+        #[cfg(target_os = "linux")]
+        {
+            let checkpoints = options.session_checkpoints.unwrap_or(
+                crate::serve::CHECKPOINTS_PER_SESSION
+                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+            );
+            let max_ane_surface_bytes = model.memory_limit.map(|limit| {
+                let used = ctx.current_allocated() as u64;
+                let min_session = model.recurrent_bytes() as u64
+                    * (1 + checkpoints as u64)
+                    + 512 * model.bytes_per_token() as u64;
+                let spare = limit.saturating_sub(used.saturating_add(min_session));
+                (spare / 4).min(640 << 20)
+            });
+            model.ane = match super::ane_prefill::Inkling2AnePrefill::maybe_load(
+                ctx,
+                &model.cfg,
+                &model.layers,
+                max_ane_surface_bytes,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!(
+                        "inkling2 ane: initialization failed ({e:#}); falling back to GPU prefill"
+                    );
+                    None
+                }
+            };
+        }
+
         // Fit prompt chunk size and max context under `--memory-limit-gb`.
         if let Some(limit) = model.memory_limit {
             let before = ctx.current_allocated();
@@ -407,22 +440,15 @@ impl LanguageModel for Inkling2Model {
             let is_last = off + chunk == tokens.len();
             scratch.stage_tokens(&tokens[off..off + chunk])?;
             let has_ds = self.dspark.is_some();
-            {
-                let cp = ctx.begin_concurrent()?;
-                self.encode_forward_rows(
-                    ctx,
-                    &cp,
-                    state,
-                    scratch,
-                    chunk,
-                    None,
-                    false,
-                    is_last && draw.is_some(),
-                    has_ds,
-                    false,
-                )?;
-                cp.commit_wait()?;
-            }
+            self.forward_rows_prefill(
+                ctx,
+                state,
+                scratch,
+                chunk,
+                false,
+                is_last && draw.is_some(),
+                has_ds,
+            )?;
             if let (Some(ds), Some(ds_state), Some(cap_buf)) =
                 (&self.dspark, &mut state.dspark, &scratch.dspark_cap)
             {

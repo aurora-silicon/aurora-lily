@@ -11,6 +11,8 @@
 //! IQ4_NL) and `unsloth/Inkling-2-Mini-GGUF` (including 16 GB UD-Q2_K_XL /
 //! UD-IQ2_XXS, DSpark speculative drafter, and `inkling2v` vision mmproj).
 
+#[cfg(target_os = "linux")]
+pub mod ane_prefill;
 pub mod config;
 pub mod dspark;
 pub mod engine;

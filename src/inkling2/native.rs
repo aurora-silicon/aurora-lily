@@ -809,6 +809,8 @@ pub(super) fn load_model(ctx: &MetalContext, dir: &Path) -> Result<Inkling2Model
         dspark: None,
         drafts: 0,
         vision: None,
+        #[cfg(target_os = "linux")]
+        ane: None,
     })
 }
 

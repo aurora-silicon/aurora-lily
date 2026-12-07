@@ -117,6 +117,8 @@ pub struct Inkling2Model {
     pub dspark: Option<Inkling2Dspark>,
     pub drafts: usize,
     pub vision: Option<Inkling2Vision>,
+    #[cfg(target_os = "linux")]
+    pub ane: Option<super::ane_prefill::Inkling2AnePrefill>,
 }
 
 /// Per-slot (48 slots total) KV cache and causal short-convolution states.
@@ -480,11 +482,71 @@ fn linear_multi(
     Ok(())
 }
 
+#[allow(clippy::large_enum_variant)]
+enum ForwardPass<'a, 'b> {
+    Borrowed(&'b ComputePass<'a>),
+    #[cfg(target_os = "linux")]
+    Owned {
+        pass: Option<ComputePass<'a>>,
+        ring: &'b mut crate::ane_ffn::PendingRing<'a>,
+    },
+}
+
+impl<'a> ForwardPass<'a, '_> {
+    fn as_pass(&self) -> &ComputePass<'a> {
+        match self {
+            Self::Borrowed(p) => p,
+            #[cfg(target_os = "linux")]
+            Self::Owned { pass, .. } => {
+                pass.as_ref().expect("ForwardPass::Owned missing active pass")
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned { .. })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_ane(
+        &mut self,
+        f: impl FnOnce(
+            ComputePass<'a>,
+            &mut crate::ane_ffn::PendingRing<'a>,
+        ) -> Result<ComputePass<'a>>,
+    ) -> Result<()> {
+        match self {
+            Self::Owned { pass, ring } => {
+                let p = pass.take().expect("ForwardPass::Owned missing active pass");
+                let next = f(p, ring)?;
+                *pass = Some(next);
+                Ok(())
+            }
+            Self::Borrowed(_) => unreachable!("run_ane called on borrowed pass"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn into_owned(self) -> ComputePass<'a> {
+        match self {
+            Self::Owned { pass, .. } => {
+                pass.expect("ForwardPass::Owned missing active pass")
+            }
+            Self::Borrowed(_) => unreachable!("into_owned called on borrowed pass"),
+        }
+    }
+}
+
 impl Inkling2Model {
     pub fn load(ctx: &MetalContext, path: &Path) -> Result<Self> {
         if path.is_dir() {
             return super::native::load_model(ctx, path);
         }
+        Self::load_gguf(ctx, path)
+    }
+
+    fn load_gguf(ctx: &MetalContext, path: &Path) -> Result<Self> {
         let g = Gguf::open(path)?;
         let cfg = Config::from_gguf(&g)?;
         super::schema::validate(&g, &cfg)?;
@@ -694,6 +756,8 @@ impl Inkling2Model {
             dspark: None,
             drafts: 0,
             vision: None,
+            #[cfg(target_os = "linux")]
+            ane: None,
         })
     }
 
@@ -1139,6 +1203,37 @@ impl Inkling2Model {
         verify_mode: bool,
         pos_gpu: Option<(&Tensor, usize)>,
     ) -> Result<()> {
+        let mut fp = ForwardPass::Borrowed(cp);
+        self.encode_forward_rows_pass(
+            ctx,
+            &mut fp,
+            state,
+            sc,
+            rows,
+            ids_override,
+            raw_embd,
+            compute_logits,
+            capture_dspark,
+            verify_mode,
+            pos_gpu,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_forward_rows_pass<'a, 'b>(
+        &self,
+        ctx: &'a MetalContext,
+        fp: &mut ForwardPass<'a, 'b>,
+        state: &Inkling2State,
+        sc: &Scratch,
+        rows: usize,
+        ids_override: Option<&Tensor>,
+        raw_embd: bool,
+        compute_logits: bool,
+        capture_dspark: bool,
+        verify_mode: bool,
+        pos_gpu: Option<(&Tensor, usize)>,
+    ) -> Result<()> {
         ensure!(
             rows >= 1 && rows <= sc.max_rows,
             "forward_rows {rows} > {}",
@@ -1159,6 +1254,7 @@ impl Inkling2Model {
 
         // 1. Embedding + optional token_embd_norm (skipped for image embeddings!).
         if !raw_embd {
+            let cp = fp.as_pass();
             let ids = ids_override.unwrap_or(&sc.ids);
             ik::embed(ctx, cp, ids, &self.tok_embd, &sc.cur, rows)?;
             cp.memory_barrier()?;
@@ -1179,6 +1275,7 @@ impl Inkling2Model {
             self.dspark.as_ref().map_or(&[], |d| d.cfg.target_layers.as_slice());
 
         for (visit_idx, &(slot, ip, pass_idx)) in self.schedule.iter().enumerate() {
+            let cp = fp.as_pass();
             let plan = &sc.visit_plans[visit_idx];
 
             // Loop core state management (all on GPU).
@@ -1666,7 +1763,168 @@ impl Inkling2Model {
 
             // Q, K, V, R, sinks, gate, and optional dynamic conv projections (batched by type).
             let xb = sc.xb.as_ref();
-            if can_cmat_x3 || can_bf16_x3 {
+            #[cfg(target_os = "linux")]
+            let ane_q_gate_done = if !use_qkv_bf16
+                && fp.is_owned()
+                && let Some(ane) = &self.ane
+                && rows >= ane.min_rows
+                && ane.has_q_gate(ip)
+            {
+                fp.run_ane(|pass, ring| {
+                    ane.run_q_gate(
+                        ctx,
+                        pass,
+                        ring,
+                        |c| c.begin_concurrent(),
+                        ip,
+                        inp_q,
+                        &sc.q,
+                        &sc.attn_gate,
+                        rows,
+                        |p, sub_idx, n_subs| {
+                            if n_subs == 1 {
+                                if layer.is_swa && !has_msg {
+                                    linear_multi_bx(
+                                        ctx,
+                                        p,
+                                        inp_q,
+                                        xb,
+                                        &[
+                                            (&layer.wk, &sc.k_raw),
+                                            (&layer.wv, &sc.v_raw),
+                                            (&layer.attn_rel, &sc.r_proj),
+                                            (&layer.attn_sink_proj, &sc.sinks),
+                                        ],
+                                        rows,
+                                    )
+                                } else {
+                                    linear_multi_bx(
+                                        ctx,
+                                        p,
+                                        inp_q,
+                                        xb,
+                                        &[
+                                            (&layer.attn_rel, &sc.r_proj),
+                                            (&layer.attn_sink_proj, &sc.sinks),
+                                        ],
+                                        rows,
+                                    )?;
+                                    if rows > 16 && ctx.matrix_units() && xb.is_some() {
+                                        p.memory_barrier()?;
+                                    }
+                                    if let (Some(kp), Some(vp)) = (
+                                        &layer.attn_k_conv_proj,
+                                        &layer.attn_v_conv_proj,
+                                    ) {
+                                        linear_multi_bx(
+                                            ctx,
+                                            p,
+                                            inp_k,
+                                            xb,
+                                            &[(&layer.wk, &sc.k_raw), (kp, &sc.k_dyn)],
+                                            rows,
+                                        )?;
+                                        if rows > 16 && ctx.matrix_units() && xb.is_some()
+                                        {
+                                            p.memory_barrier()?;
+                                        }
+                                        linear_multi_bx(
+                                            ctx,
+                                            p,
+                                            inp_v,
+                                            xb,
+                                            &[(&layer.wv, &sc.v_raw), (vp, &sc.v_dyn)],
+                                            rows,
+                                        )
+                                    } else {
+                                        linear_bx(
+                                            ctx, p, &layer.wk, inp_k, xb, &sc.k_raw, rows,
+                                        )?;
+                                        if rows > 16 && ctx.matrix_units() && xb.is_some()
+                                        {
+                                            p.memory_barrier()?;
+                                        }
+                                        linear_bx(
+                                            ctx, p, &layer.wv, inp_v, xb, &sc.v_raw, rows,
+                                        )
+                                    }
+                                }
+                            } else if sub_idx == 0 {
+                                if layer.is_swa && !has_msg {
+                                    linear_multi_bx(
+                                        ctx,
+                                        p,
+                                        inp_q,
+                                        xb,
+                                        &[
+                                            (&layer.wk, &sc.k_raw),
+                                            (&layer.attn_rel, &sc.r_proj),
+                                            (&layer.attn_sink_proj, &sc.sinks),
+                                        ],
+                                        rows,
+                                    )
+                                } else {
+                                    linear_multi_bx(
+                                        ctx,
+                                        p,
+                                        inp_q,
+                                        xb,
+                                        &[
+                                            (&layer.attn_rel, &sc.r_proj),
+                                            (&layer.attn_sink_proj, &sc.sinks),
+                                        ],
+                                        rows,
+                                    )?;
+                                    if rows > 16 && ctx.matrix_units() && xb.is_some() {
+                                        p.memory_barrier()?;
+                                    }
+                                    if let Some(kp) = &layer.attn_k_conv_proj {
+                                        linear_multi_bx(
+                                            ctx,
+                                            p,
+                                            inp_k,
+                                            xb,
+                                            &[(&layer.wk, &sc.k_raw), (kp, &sc.k_dyn)],
+                                            rows,
+                                        )
+                                    } else {
+                                        linear_bx(
+                                            ctx, p, &layer.wk, inp_k, xb, &sc.k_raw, rows,
+                                        )
+                                    }
+                                }
+                            } else if sub_idx == 1 {
+                                if let Some(vp) = &layer.attn_v_conv_proj {
+                                    linear_multi_bx(
+                                        ctx,
+                                        p,
+                                        inp_v,
+                                        xb,
+                                        &[(&layer.wv, &sc.v_raw), (vp, &sc.v_dyn)],
+                                        rows,
+                                    )
+                                } else {
+                                    linear_bx(
+                                        ctx, p, &layer.wv, inp_v, xb, &sc.v_raw, rows,
+                                    )
+                                }
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    )
+                })?;
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "linux"))]
+            let ane_q_gate_done = false;
+
+            let cp = fp.as_pass();
+            if ane_q_gate_done {
+                // ANE q_gate + concurrent GPU wk/wv/rel/sinks/dyn already ended with a memory barrier.
+            } else if can_cmat_x3 || can_bf16_x3 {
                 let mut proj_sets: [(&QWeight, &Tensor, u8); 8] = [
                     (&layer.wq, &sc.q, 0),
                     (&layer.wk, &sc.k_raw, 1),
@@ -1767,7 +2025,9 @@ impl Inkling2Model {
                     linear_bx(ctx, cp, &layer.wv, inp_v, xb, &sc.v_raw, rows)?;
                 }
             }
-            cp.memory_barrier()?;
+            if !ane_q_gate_done {
+                cp.memory_barrier()?;
+            }
 
             // Fused K/V short_conv + L2 clip(K) / RMSNorm(V) + f16 KV store,
             // plus R L2 clip + relative-position bias + attention in ATTN_ROWS sub-chunks
@@ -2275,7 +2535,41 @@ impl Inkling2Model {
             }
 
             // Output projection, post-attention short conv (+ fused residual add on non-boundary layers).
-            if use_wo_bf16 {
+            #[cfg(target_os = "linux")]
+            let ane_wo_done = if !use_wo_bf16
+                && fp.is_owned()
+                && let Some(ane) = &self.ane
+                && rows >= ane.min_rows
+                && ane.has_wo(ip)
+            {
+                fp.run_ane(|pass, ring| {
+                    ane.run_wo(
+                        ctx,
+                        pass,
+                        ring,
+                        |c| c.begin_concurrent(),
+                        ip,
+                        &sc.attn_out,
+                        &sc.wo_out,
+                        rows,
+                        |p, start, count| {
+                            let x_slice = sc.attn_out.view(start * q_w, &[count, q_w])?;
+                            let y_slice = sc.wo_out.view(start * h, &[count, h])?;
+                            linear_bx(ctx, p, &layer.wo, &x_slice, xb, &y_slice, count)
+                        },
+                    )
+                })?;
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "linux"))]
+            let ane_wo_done = false;
+
+            let cp = fp.as_pass();
+            if ane_wo_done {
+                // ANE wo + concurrent GPU tail slice already ended with a memory barrier.
+            } else if use_wo_bf16 {
                 let wo_x = sc.xb.as_ref().unwrap().view(0, &[rows, q_w])?;
                 k::gemv_cmat_bf16_sets_x3(
                     ctx,
@@ -2284,10 +2578,11 @@ impl Inkling2Model {
                     &[(&layer.wo, &sc.wo_out, 0)],
                     rows,
                 )?;
+                cp.memory_barrier()?;
             } else {
                 linear_bx(ctx, cp, &layer.wo, &sc.attn_out, xb, &sc.wo_out, rows)?;
+                cp.memory_barrier()?;
             }
-            cp.memory_barrier()?;
             let attn_res =
                 if plan.block_save_idx.is_none() { Some(&sc.inp_sa) } else { None };
             if parallel_sconv {
@@ -2874,6 +3169,7 @@ impl Inkling2Model {
         }
 
         // Output mix + fused final RMSNorm (needed for logits or DSpark capture of final norm).
+        let cp = fp.as_pass();
         let need_final_norm = compute_logits
             || (capture_dspark && target_layers.contains(&self.cfg.n_visits));
         if need_final_norm {
@@ -2979,8 +3275,55 @@ impl Inkling2Model {
         Ok(())
     }
 
+    /// Runs `rows` tokens through prefill, splitting dense attention
+    /// projections onto ANE (with concurrent Borealis overlap) when available.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_rows_prefill(
+        &self,
+        ctx: &MetalContext,
+        state: &Inkling2State,
+        sc: &Scratch,
+        rows: usize,
+        raw_embd: bool,
+        compute_logits: bool,
+        capture_dspark: bool,
+    ) -> Result<()> {
+        let cp = ctx.begin_concurrent()?;
+        #[cfg(target_os = "linux")]
+        let mut ring = crate::ane_ffn::PendingRing::new(
+            crate::ane_ffn::SEM_RING_SLOTS.saturating_sub(3).max(1),
+        );
+        #[cfg(target_os = "linux")]
+        let mut fp = ForwardPass::Owned { pass: Some(cp), ring: &mut ring };
+        #[cfg(not(target_os = "linux"))]
+        let mut fp = ForwardPass::Borrowed(&cp);
+        self.encode_forward_rows_pass(
+            ctx,
+            &mut fp,
+            state,
+            sc,
+            rows,
+            None,
+            raw_embd,
+            compute_logits,
+            capture_dspark,
+            false,
+            None,
+        )?;
+        #[cfg(target_os = "linux")]
+        {
+            let pass = fp.into_owned();
+            ring.drain()?;
+            pass.commit_wait()?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        cp.commit_wait()?;
+        Ok(())
+    }
+
     /// Runs `rows` tokens (from `sc.ids[0..rows]`, or pre-filled embeddings in `sc.cur`
-    /// when `raw_embd` is true) at position `state.pos` in a single GPU submission.
+    /// when `raw_embd` is true) at position `state.pos` in a single GPU submission
+    /// (or pipelined GPU+ANE submissions during prefill).
     /// If `compute_logits` is true, writes the last row's softcapped logits to `sc.logits`.
     /// Optionally captures target layer hidden states for DSpark.
     pub fn forward_rows(
@@ -2994,20 +3337,7 @@ impl Inkling2Model {
         mut dspark_capture: Option<&mut Vec<Vec<Vec<f32>>>>,
     ) -> Result<()> {
         let capture = dspark_capture.is_some();
-        let cp = ctx.begin_concurrent()?;
-        self.encode_forward_rows(
-            ctx,
-            &cp,
-            state,
-            sc,
-            rows,
-            None,
-            raw_embd,
-            compute_logits,
-            capture,
-            false,
-        )?;
-        cp.commit_wait()?;
+        self.forward_rows_prefill(ctx, state, sc, rows, raw_embd, compute_logits, capture)?;
 
         if let (Some(cap), Some(cap_buf), Some(ds)) =
             (dspark_capture.as_deref_mut(), &sc.dspark_cap, &self.dspark)
