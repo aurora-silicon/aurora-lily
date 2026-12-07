@@ -575,7 +575,7 @@ impl Qwen4ExpModel {
         mark("ahead");
         state.ahead.verify.clear();
         let Some((params, step0)) = state.ahead.drawn.take() else { return Ok(()) };
-        if self.weights.expert_cache.is_some() || ctx.profiling() {
+        if ctx.profiling() {
             return Ok(());
         }
         let max_m = 1 + chain;
@@ -585,15 +585,22 @@ impl Qwen4ExpModel {
         }
         let step0 = step0 + fed;
         let gated = self.draft_gated(chain);
-        let mut encoded_list = Vec::with_capacity(if gated { chain } else { 1 });
-        // Always pre-encode full `1 + chain` first; when gated, also pre-encode
-        // shorter `m` values (starting from `2` upwards, which are the most
-        // common gated lengths) as long as the GPU draft pass is still busy.
-        let mut order = Vec::with_capacity(chain);
-        order.push(max_m);
-        if gated {
-            for m in 2..max_m {
-                order.push(m);
+        let has_cache = self.weights.expert_cache.is_some();
+        let mut encoded_list = Vec::with_capacity(if gated && !has_cache { chain } else { 1 });
+        // With an expert cache, pre-encode at most one pass so FIFO cache
+        // requests stay ordered (dropped passes cancel cleanly on abandon);
+        // gated runs most often verify m=2 when chain > 1. Without a cache,
+        // pre-encode full `1 + chain` first plus shorter gated `m` values while
+        // the GPU draft pass is still busy.
+        let mut order = Vec::with_capacity(if has_cache { 1 } else { chain });
+        if has_cache {
+            order.push(if gated && chain > 1 { 2 } else { max_m });
+        } else {
+            order.push(max_m);
+            if gated {
+                for m in 2..max_m {
+                    order.push(m);
+                }
             }
         }
         for (idx, m) in order.into_iter().enumerate() {

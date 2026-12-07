@@ -89,12 +89,24 @@ fn g16_gemv_name(
             (2, 32, tg)
         }
         GgmlType::Q8_0 if k.is_multiple_of(32) && shader_int8 => {
-            let tg = if (2..=4).contains(&m) { 128 } else { 256 };
-            (6, 16, tg)
+            let (rows, tg) = if m == 1 {
+                (8, 128)
+            } else if (2..=4).contains(&m) {
+                (16, 128)
+            } else {
+                (16, 256)
+            };
+            (6, rows, tg)
         }
         GgmlType::Q8_0 if k.is_multiple_of(32) => {
-            let tg = if (2..=4).contains(&m) { 128 } else { 256 };
-            (3, 16, tg)
+            let (rows, tg) = if m == 1 {
+                (8, 128)
+            } else if (2..=4).contains(&m) {
+                (16, 128)
+            } else {
+                (16, 256)
+            };
+            (3, rows, tg)
         }
         GgmlType::Bf16
             if k.is_multiple_of(32) && k >= 512 && total_rows <= 640 && w_aligned4 =>
@@ -102,13 +114,47 @@ fn g16_gemv_name(
             (5, 8, 256)
         }
         GgmlType::Bf16 if k.is_multiple_of(32) => {
-            let tg = if (2..=6).contains(&m) { 128 } else { 256 };
-            (4, 32, tg)
+            let (rows, tg) = if m == 1 {
+                (8, 64)
+            } else if (2..=6).contains(&m) {
+                (16, 64)
+            } else {
+                (16, 128)
+            };
+            (4, rows, tg)
         }
         GgmlType::F32 if k.is_multiple_of(32) => (7, 8, 256),
         _ => return None,
     };
     NAMES[t].get(m.checked_sub(1)?).copied().flatten().map(|n| (n, rows_per_tg, tg_threads))
+}
+
+fn g16_gemv_mixed_q8_bf16_name(
+    k: usize,
+    m: usize,
+    shader_int8: bool,
+) -> Option<(&'static str, usize, usize)> {
+    const NAMES: [&str; GEMV_MAX_ROWS_WIDE] = [
+        "qg_g16_gemv_q8_bf16_i8_m1",
+        "qg_g16_gemv_q8_bf16_i8_m2",
+        "qg_g16_gemv_q8_bf16_i8_m3",
+        "qg_g16_gemv_q8_bf16_i8_m4",
+        "qg_g16_gemv_q8_bf16_i8_m5",
+        "qg_g16_gemv_q8_bf16_i8_m6",
+        "qg_g16_gemv_q8_bf16_i8_m7",
+        "qg_g16_gemv_q8_bf16_i8_m8",
+    ];
+    if !shader_int8 || !k.is_multiple_of(32) {
+        return None;
+    }
+    let (rows, tg) = if m == 1 {
+        (8, 128)
+    } else if (2..=4).contains(&m) {
+        (16, 128)
+    } else {
+        (16, 256)
+    };
+    NAMES.get(m.checked_sub(1)?).copied().map(|n| (n, rows, tg))
 }
 
 /// Whether [`gemv_sets`] handles `m` (`1..=GEMV_MAX_ROWS_WIDE`) in a single
@@ -213,6 +259,15 @@ pub fn gemv_sets_groups_x(
     let total_rows: usize = sets.iter().map(|(w, _)| w.rows).sum();
     let split = if total_rows < 1024 * width / 32 && tasks >= 128 { 8 } else { 1 };
     let w_aligned4 = sets.iter().all(|(w, _)| w.t.binding().1.is_multiple_of(4));
+    let mixed_q8_bf16 = cfg!(target_os = "linux")
+        && sets.iter().any(|(w, _)| w.ty == GgmlType::Q8_0)
+        && sets.iter().any(|(w, _)| w.ty == GgmlType::Bf16)
+        && sets.iter().all(|(w, _)| matches!(w.ty, GgmlType::Q8_0 | GgmlType::Bf16))
+        && sets
+            .iter()
+            .filter(|(w, _)| w.ty == GgmlType::Bf16)
+            .all(|(w, _)| w.t.binding().1.is_multiple_of(4));
+    let sel_ty = if mixed_q8_bf16 { GgmlType::Q8_0 } else { w0.ty };
     let g16_sel = if g16_kernels_enabled()
         && split == 1
         && (total_rows >= 32 || m > GEMV_MAX_ROWS)
@@ -220,15 +275,32 @@ pub fn gemv_sets_groups_x(
         && x_row_stride.is_multiple_of(4)
         && x.binding().1.is_multiple_of(4)
     {
-        g16_gemv_name(w0.ty, k, m, total_rows, w_aligned4, ctx.shader_int8())
+        if mixed_q8_bf16 {
+            g16_gemv_mixed_q8_bf16_name(k, m, ctx.shader_int8())
+        } else {
+            g16_gemv_name(sel_ty, k, m, total_rows, w_aligned4, ctx.shader_int8())
+        }
     } else {
         None
     };
-    let rows_per_tg = match g16_sel {
-        Some((_, r, _)) => r,
-        None => if split > 1 { 32 / width } else { 8 * (32 / width) },
+    let (rows_per_tg, bf_rows_per_tg) = match g16_sel {
+        Some((_, r, tg)) => (r, tg / 32),
+        None => {
+            let r = if split > 1 { 32 / width } else { 8 * (32 / width) };
+            (r, r)
+        }
     };
-    Ok(sets.iter().map(|(w, _)| w.rows.div_ceil(rows_per_tg)).sum())
+    Ok(sets
+        .iter()
+        .map(|(w, _)| {
+            let rpt = if mixed_q8_bf16 && w.ty == GgmlType::Bf16 {
+                bf_rows_per_tg
+            } else {
+                rows_per_tg
+            };
+            w.rows.div_ceil(rpt)
+        })
+        .sum())
 }
 
 /// [`gemv_sets`] dispatched via a GPU indirect command buffer.
@@ -279,6 +351,15 @@ fn gemv_sets_inner(
     let total_rows: usize = sets.iter().map(|(w, _)| w.rows).sum();
     let split = if total_rows < 1024 * width / 32 && tasks >= 128 { 8 } else { 1 };
     let w_aligned4 = sets.iter().all(|(w, _)| w.t.binding().1.is_multiple_of(4));
+    let mixed_q8_bf16 = cfg!(target_os = "linux")
+        && sets.iter().any(|(w, _)| w.ty == GgmlType::Q8_0)
+        && sets.iter().any(|(w, _)| w.ty == GgmlType::Bf16)
+        && sets.iter().all(|(w, _)| matches!(w.ty, GgmlType::Q8_0 | GgmlType::Bf16))
+        && sets
+            .iter()
+            .filter(|(w, _)| w.ty == GgmlType::Bf16)
+            .all(|(w, _)| w.t.binding().1.is_multiple_of(4));
+    let sel_ty = if mixed_q8_bf16 { GgmlType::Q8_0 } else { w0.ty };
     let g16_sel = if g16_kernels_enabled()
         && split == 1
         && (total_rows >= 32 || m > GEMV_MAX_ROWS)
@@ -286,7 +367,11 @@ fn gemv_sets_inner(
         && x_row_stride.is_multiple_of(4)
         && x.binding().1.is_multiple_of(4)
     {
-        g16_gemv_name(w0.ty, k, m, total_rows, w_aligned4, ctx.shader_int8())
+        if mixed_q8_bf16 {
+            g16_gemv_mixed_q8_bf16_name(k, m, ctx.shader_int8())
+        } else {
+            g16_gemv_name(sel_ty, k, m, total_rows, w_aligned4, ctx.shader_int8())
+        }
     } else {
         None
     };
@@ -294,10 +379,18 @@ fn gemv_sets_inner(
         Some((n, r, tg)) => (Some(n), r, tg),
         None => (None, if split > 1 { 32 / width } else { 8 * (32 / width) }, 256),
     };
+    ensure!(
+        !mixed_q8_bf16 || g16_name.is_some(),
+        "mixed Q8_0/BF16 GEMV sets require the G16 Q8_0 kernel"
+    );
+    let bf_rows_per_tg = tg_threads / 32;
     let mut groups = 0;
     let mut bf_mask = 0usize;
     for (s, &(w, y)) in sets.iter().enumerate() {
-        ensure!(w.ty == w0.ty && w.cols == k, "GEMV sets of different types or widths");
+        ensure!(
+            w.cols == k && (w.ty == w0.ty || mixed_q8_bf16),
+            "GEMV sets of different types or widths"
+        );
         let stride = y_row_stride.unwrap_or(w.rows);
         ensure!(y.numel() >= (m - 1) * stride + w.rows, "GEMV output of {}", y.numel());
         match y.dtype() {
@@ -305,7 +398,12 @@ fn gemv_sets_inner(
             DType::F32 => {}
             other => anyhow::bail!("GEMV output of {other:?}"),
         }
-        groups += w.rows.div_ceil(rows_per_tg);
+        if mixed_q8_bf16 && w.ty == GgmlType::Bf16 {
+            bf_mask |= 1 << (8 + s);
+            groups += w.rows.div_ceil(bf_rows_per_tg);
+        } else {
+            groups += w.rows.div_ceil(rows_per_tg);
+        }
     }
     let mut bindings = vec![x.binding()];
     for s in 0..4 {

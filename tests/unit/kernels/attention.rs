@@ -2401,3 +2401,129 @@ fn sdpa_prefill_tiled_vs_rows_timing() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn attn_qkv_qsa_prep_q8_matches_unfused() {
+    let ctx = MetalContext::new().expect("metal context");
+    if ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let (nq, nkv, n_idx, d, idx_d, rot, max_seq) = (16usize, 2, 4, 256, 128, 64, 64);
+    let (theta, eps, rope_delta) = (10_000_000.0f32, 1e-6f32, 3i64);
+    let mut rng = StdRng::seed_from_u64(9003);
+
+    let q_norm = Tensor::from_f32_as_bf16(
+        &ctx,
+        &(0..d).map(|_| rng.gen_range(-0.5f32..0.5)).collect::<Vec<_>>(),
+        &[d],
+    )
+    .unwrap();
+    let k_norm = Tensor::from_f32_as_bf16(
+        &ctx,
+        &(0..d).map(|_| rng.gen_range(-0.5f32..0.5)).collect::<Vec<_>>(),
+        &[d],
+    )
+    .unwrap();
+    let idx_q_norm = Tensor::from_f32_as_bf16(
+        &ctx,
+        &(0..idx_d).map(|_| rng.gen_range(-0.5f32..0.5)).collect::<Vec<_>>(),
+        &[idx_d],
+    )
+    .unwrap();
+
+    for (m, pos) in [(1usize, 5usize), (4, 17)] {
+        let qg = Tensor::from_f32_as_bf16(
+            &ctx,
+            &(0..m * nq * 2 * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect::<Vec<_>>(),
+            &[m, nq, 2 * d],
+        )
+        .unwrap();
+        let k_new = Tensor::from_f32_as_bf16(
+            &ctx,
+            &(0..m * nkv * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect::<Vec<_>>(),
+            &[m, nkv, d],
+        )
+        .unwrap();
+        let v_new = Tensor::from_f32_as_bf16(
+            &ctx,
+            &(0..m * nkv * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect::<Vec<_>>(),
+            &[m, nkv, d],
+        )
+        .unwrap();
+        let idx_qk = Tensor::from_f32_as_bf16(
+            &ctx,
+            &(0..m * (n_idx + 1) * idx_d)
+                .map(|_| rng.gen_range(-1.0f32..1.0))
+                .collect::<Vec<_>>(),
+            &[m, (n_idx + 1) * idx_d],
+        )
+        .unwrap();
+
+        let q_ref = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let g_ref = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let kc_ref = KvCache::zeros(&ctx, KvFormat::Q8, nkv, max_seq, d).unwrap();
+        let vc_ref = KvCache::zeros(&ctx, KvFormat::Q8, nkv, max_seq, d).unwrap();
+        let iq_ref = Tensor::zeros(&ctx, &[m, n_idx, idx_d], DType::BF16).unwrap();
+        let ik_ref = Tensor::zeros(&ctx, &[max_seq, idx_d], DType::BF16).unwrap();
+
+        let q_fus = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let g_fus = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let kc_fus = KvCache::zeros(&ctx, KvFormat::Q8, nkv, max_seq, d).unwrap();
+        let vc_fus = KvCache::zeros(&ctx, KvFormat::Q8, nkv, max_seq, d).unwrap();
+        let iq_fus = Tensor::zeros(&ctx, &[m, n_idx, idx_d], DType::BF16).unwrap();
+        let ik_fus = Tensor::zeros(&ctx, &[max_seq, idx_d], DType::BF16).unwrap();
+
+        let pass = ctx.begin().unwrap();
+        q_norm_rope_split_rows(
+            &ctx, &pass, &qg, &q_norm, &q_ref, &g_ref, rot, pos, theta, eps, rope_delta,
+        )
+        .unwrap();
+        k_norm_rope_scatter_rows(
+            &ctx, &pass, &k_new, &k_norm, &kc_ref, rot, pos, theta, eps, rope_delta,
+        )
+        .unwrap();
+        scatter_kv(&ctx, &pass, &vc_ref, &v_new, pos).unwrap();
+        crate::kernels::qsa::qsa_prep_q(
+            &ctx,
+            &pass,
+            &idx_qk,
+            &idx_q_norm,
+            &iq_ref,
+            n_idx,
+            rot,
+            pos,
+            theta,
+            eps,
+            Rope::Delta(rope_delta),
+        )
+        .unwrap();
+        crate::kernels::qsa::qsa_scatter_keys(&ctx, &pass, &idx_qk, &ik_ref, n_idx, pos)
+            .unwrap();
+        let did = attn_qkv_qsa_prep_q8(
+            &ctx, &pass, &qg, &q_norm, &q_fus, &g_fus, &k_new, &k_norm, &kc_fus, &v_new,
+            &vc_fus, &idx_qk, &idx_q_norm, &iq_fus, &ik_fus, nq, n_idx, rot, pos, m,
+            theta, eps, rope_delta,
+        )
+        .unwrap();
+        assert!(did);
+        pass.commit_wait().unwrap();
+
+        assert_eq!(q_ref.contents(), q_fus.contents(), "m={m} q");
+        assert_eq!(g_ref.contents(), g_fus.contents(), "m={m} gate");
+        assert_eq!(kc_ref.values.contents(), kc_fus.values.contents(), "m={m} k vals");
+        assert_eq!(
+            kc_ref.scales.as_ref().unwrap().contents(),
+            kc_fus.scales.as_ref().unwrap().contents(),
+            "m={m} k scales"
+        );
+        assert_eq!(vc_ref.values.contents(), vc_fus.values.contents(), "m={m} v vals");
+        assert_eq!(
+            vc_ref.scales.as_ref().unwrap().contents(),
+            vc_fus.scales.as_ref().unwrap().contents(),
+            "m={m} v scales"
+        );
+        assert_eq!(iq_ref.contents(), iq_fus.contents(), "m={m} idx_q");
+        assert_eq!(ik_ref.contents(), ik_fus.contents(), "m={m} idx_keys");
+    }
+}

@@ -639,6 +639,120 @@ pub fn k_norm_rope_scatter_rows<'t, 'c>(
     }
 }
 
+/// Fused Q/K/V + QSA indexer prep on Vulkan for `D == 256` Q8 KV caches.
+/// Combines `q_norm_rope_split_rows`, `k_norm_rope_scatter_rows`,
+/// `scatter_kv` (V), `qsa_prep_q`, and `qsa_scatter_keys` into one dispatch.
+/// Returns `Ok(false)` if the inputs do not match the fused kernel's shape or
+/// format so the caller falls back to the separate dispatches.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_qkv_qsa_prep_q8<'t, 'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    qg: &Tensor,
+    q_norm: &Tensor,
+    q_out: &Tensor,
+    gate_out: &Tensor,
+    k_new: &Tensor,
+    k_norm: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_new: &Tensor,
+    v_cache: impl Into<Kv<'c>>,
+    idx_qk: &Tensor,
+    idx_q_norm: &Tensor,
+    idx_q_out: &Tensor,
+    idx_keys: &Tensor,
+    nq: usize,
+    n_idx: usize,
+    rot: usize,
+    pos: impl Into<Pos<'t>>,
+    m: usize,
+    theta: f32,
+    eps: f32,
+    rope_delta: i64,
+) -> Result<bool> {
+    let k_cache = k_cache.into();
+    let v_cache = v_cache.into();
+    if k_cache.format()? != KvFormat::Q8 || v_cache.format()? != KvFormat::Q8 {
+        return Ok(false);
+    }
+    let (nkv, max_seq, d) = k_cache.shape();
+    let idx_d = idx_q_norm.numel();
+    if d != 256
+        || v_cache.shape() != (nkv, max_seq, d)
+        || idx_d == 0
+        || idx_d > 256
+        || !idx_d.is_multiple_of(32)
+        || rot > idx_d
+        || !rot.is_multiple_of(2)
+        || m == 0
+        || m > 65535
+        || ctx.max_workgroup_invocations() < 256
+    {
+        return Ok(false);
+    }
+    let pos = pos.into();
+    let delta = Rope::delta_i32(rope_delta)?;
+    ensure!(
+        pos.max + m <= max_seq,
+        "position {} + {m} exceeds cache {max_seq}",
+        pos.max
+    );
+    ensure!(qg.numel() == m * nq * 2 * d, "qg size mismatch");
+    ensure!(q_out.numel() == m * nq * d, "q_out size mismatch");
+    ensure!(gate_out.numel() == m * nq * d, "gate_out size mismatch");
+    ensure!(q_norm.numel() == d && k_norm.numel() == d, "QK norm weight size mismatch");
+    ensure!(k_new.numel() == m * nkv * d && v_new.numel() == m * nkv * d, "KV row size mismatch");
+    ensure!(idx_qk.numel() == m * (n_idx + 1) * idx_d, "idx_qk size mismatch");
+    ensure!(idx_q_out.numel() == m * n_idx * idx_d, "idx_q_out size mismatch");
+    ensure!(idx_keys.numel() >= (pos.max + m) * idx_d, "idx_keys cache too small");
+    for tensor in [
+        qg, q_norm, q_out, gate_out, k_new, k_norm, v_new, idx_qk, idx_q_norm, idx_q_out,
+        idx_keys,
+    ] {
+        if tensor.dtype() != DType::BF16 {
+            return Ok(false);
+        }
+    }
+    let pipeline = ctx.pipeline("attn_qkv_qsa_prep_q8", SOURCE, MslVersion::V3_1)?;
+    let groups_x = nq + 2 * nkv + n_idx + 1;
+    pass.dispatch_with(
+        &pipeline,
+        &[
+            qg.binding(),
+            q_norm.binding(),
+            q_out.binding(),
+            gate_out.binding(),
+            k_new.binding(),
+            k_norm.binding(),
+            k_cache.values.binding(),
+            k_cache.scales()?.binding(),
+            v_new.binding(),
+            v_cache.values.binding(),
+            v_cache.scales()?.binding(),
+            idx_qk.binding(),
+            idx_q_norm.binding(),
+            idx_q_out.binding(),
+            idx_keys.binding(),
+        ],
+        &[
+            Param::U32(d as u32),
+            Param::U32(idx_d as u32),
+            Param::U32(rot as u32),
+            pos.param(),
+            Param::F32(theta),
+            Param::F32(eps),
+            Param::U32(max_seq as u32),
+            Param::U32(delta as u32),
+            Param::U32(nq as u32),
+            Param::U32(nkv as u32),
+            Param::U32(n_idx as u32),
+        ],
+        Grid::Threadgroups { groups: (groups_x, m, 1), threadgroup: (256, 1, 1) },
+    )?;
+    Ok(true)
+}
+
 /// Dequantizes rows `0..len` of a q8 cache into the bf16 `out`
 /// (`[KVH, out_cap, D]`, `out_cap >= len`): the staging the dense tensor-op
 /// prefill reads in q8 mode (its window never passes the indexer's dense

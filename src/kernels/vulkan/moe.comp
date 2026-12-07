@@ -19,7 +19,8 @@
 // ---- Router top-k ----------------------------------------------------------
 // moe_router_topk_e<EPL>: F32 logits [E], one threadgroup.
 // moe_router_topk_rows_e<EPL>: BF16 logits [m, E], one threadgroup per row.
-#if defined(KERNEL_moe_router_topk_e8) || defined(KERNEL_moe_router_topk_rows_e8)
+#if defined(KERNEL_moe_router_topk_e8) || defined(KERNEL_moe_router_topk_rows_e8) || \
+    defined(KERNEL_moe_router_topk_e8_silu) || defined(KERNEL_moe_router_topk_rows_e8_silu)
 #define EPL 8
 #endif
 #if defined(KERNEL_moe_router_topk_e16) || defined(KERNEL_moe_router_topk_rows_e16)
@@ -29,15 +30,23 @@
 #define EPL 32
 #endif
 #ifdef EPL
-#if defined(KERNEL_moe_router_topk_rows_e8) || defined(KERNEL_moe_router_topk_rows_e16) || defined(KERNEL_moe_router_topk_rows_e32)
+#if defined(KERNEL_moe_router_topk_rows_e8) || defined(KERNEL_moe_router_topk_rows_e16) || \
+    defined(KERNEL_moe_router_topk_rows_e32) || defined(KERNEL_moe_router_topk_rows_e8_silu)
 #define ROUTER_ROWS
+#endif
+#if defined(KERNEL_moe_router_topk_e8_silu) || defined(KERNEL_moe_router_topk_rows_e8_silu)
+#define ROUTER_SILU
 #endif
 shared float probs[MOE_MAX_E];
 shared float red[32];
 shared float sel_exp[MOE_ROUTER_MAX_K];
 
 void main() {
+#ifdef ROUTER_SILU
+    uint E = arg_u32(6), K = arg_u32(7), renorm = arg_u32(8);
+#else
     uint E = arg_u32(3), K = arg_u32(4), renorm = arg_u32(5);
+#endif
     uint tid = thread_index_in_threadgroup, tg_size = threads_per_threadgroup.x;
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
 #ifdef ROUTER_ROWS
@@ -61,7 +70,28 @@ void main() {
     uint base = lane * EPL;
     float v[EPL];
     if (renorm != 0) {
-        if (sg != 0) return;
+        if (sg != 0) {
+#ifdef ROUTER_SILU
+            const uint silu_n = arg_u32(9);
+#ifdef ROUTER_ROWS
+            const uint64_t g_at = arg(3) + 2u * row * uint64_t(silu_n);
+            const uint64_t u_at = arg(4) + 2u * row * uint64_t(silu_n);
+            const uint64_t a_at = arg(5) + 2u * row * uint64_t(silu_n);
+#else
+            const uint64_t g_at = arg(3);
+            const uint64_t u_at = arg(4);
+            const uint64_t a_at = arg(5);
+#endif
+            U16 g_buf = U16(g_at), u_buf = U16(u_at), a_buf = U16(a_at);
+            const uint workers = tg_size - 32u;
+            for (uint j = tid - 32u; j < silu_n; j += workers) {
+                const float gv = bf16_value(g_buf.v[j]);
+                const float sv = gv / (1.0 + exp(-gv));
+                a_buf.v[j] = bf16_bits(sv * bf16_value(u_buf.v[j]));
+            }
+#endif
+            return;
+        }
         if (E == 32 * EPL) {
 #ifdef ROUTER_ROWS
             U32x4 wide = U32x4(logits_at);
@@ -122,7 +152,28 @@ void main() {
             probs[i] = p;
         }
         barrier();
-        if (sg != 0) return;
+        if (sg != 0) {
+#ifdef ROUTER_SILU
+            const uint silu_n = arg_u32(9);
+#ifdef ROUTER_ROWS
+            const uint64_t g_at = arg(3) + 2u * row * uint64_t(silu_n);
+            const uint64_t u_at = arg(4) + 2u * row * uint64_t(silu_n);
+            const uint64_t a_at = arg(5) + 2u * row * uint64_t(silu_n);
+#else
+            const uint64_t g_at = arg(3);
+            const uint64_t u_at = arg(4);
+            const uint64_t a_at = arg(5);
+#endif
+            U16 g_buf = U16(g_at), u_buf = U16(u_at), a_buf = U16(a_at);
+            const uint workers = tg_size - 32u;
+            for (uint j = tid - 32u; j < silu_n; j += workers) {
+                const float gv = bf16_value(g_buf.v[j]);
+                const float sv = gv / (1.0 + exp(-gv));
+                a_buf.v[j] = bf16_bits(sv * bf16_value(u_buf.v[j]));
+            }
+#endif
+            return;
+        }
         [[unroll]] for (uint j = 0; j < EPL; ++j) {
             v[j] = MOE_NAN;
             if (base + j < E) v[j] = probs[base + j];

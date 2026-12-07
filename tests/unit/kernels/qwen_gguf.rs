@@ -6102,3 +6102,49 @@ fn gemv_affine_q4_g64_sets_matches_quant_gemv() {
     assert_close(&out_on.to_f32().unwrap(), &ref0.to_f32().unwrap(), 1e-4, 1e-4);
     assert!(out_off.to_f32().unwrap().iter().all(|&v| v == 42.0));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gemv_sets_mixed_q8_bf16_matches_separate() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.shader_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(9004);
+    let k = 2048usize;
+    let (n_q8, n_bf0, n_bf1) = (1024usize, 256usize, 1usize);
+    let raw_q8 = random_blocks(&mut rng, GgmlType::Q8_0, n_q8 * k);
+    let raw_bf0 = random_blocks(&mut rng, GgmlType::Bf16, n_bf0 * k);
+    let raw_bf1 = random_blocks(&mut rng, GgmlType::Bf16, n_bf1 * k);
+    let w_q8 = QWeight::from_bytes(&ctx, &raw_q8, GgmlType::Q8_0, k, n_q8).unwrap();
+    let w_bf0 = QWeight::from_bytes(&ctx, &raw_bf0, GgmlType::Bf16, k, n_bf0).unwrap();
+    let w_bf1 = QWeight::from_bytes(&ctx, &raw_bf1, GgmlType::Bf16, k, n_bf1).unwrap();
+
+    for m in [1usize, 2, 4, 6] {
+        let (_, tx) = bf16_input(&ctx, &mut rng, m * k);
+        let y_q8_ref = Tensor::zeros(&ctx, &[m, n_q8], DType::BF16).unwrap();
+        let y_bf0_ref = Tensor::zeros(&ctx, &[m, n_bf0], DType::F32).unwrap();
+        let y_bf1_ref = Tensor::zeros(&ctx, &[m, n_bf1], DType::F32).unwrap();
+        let y_q8_mix = Tensor::zeros(&ctx, &[m, n_q8], DType::BF16).unwrap();
+        let y_bf0_mix = Tensor::zeros(&ctx, &[m, n_bf0], DType::F32).unwrap();
+        let y_bf1_mix = Tensor::zeros(&ctx, &[m, n_bf1], DType::F32).unwrap();
+        run(&ctx, |p| {
+            gemv(&ctx, p, &w_q8, &tx, &y_q8_ref, m).unwrap();
+            gemv(&ctx, p, &w_bf0, &tx, &y_bf0_ref, m).unwrap();
+            gemv(&ctx, p, &w_bf1, &tx, &y_bf1_ref, m).unwrap();
+            gemv_sets(
+                &ctx,
+                p,
+                &tx,
+                &[(&w_bf0, &y_bf0_mix), (&w_q8, &y_q8_mix), (&w_bf1, &y_bf1_mix)],
+                m,
+                k,
+                None,
+            )
+            .unwrap();
+        });
+        assert_eq!(y_q8_ref.contents(), y_q8_mix.contents(), "m={m} q8");
+        assert_close(&y_bf0_mix.to_f32().unwrap(), &y_bf0_ref.to_f32().unwrap(), 1e-4, 1e-4);
+        assert_close(&y_bf1_mix.to_f32().unwrap(), &y_bf1_ref.to_f32().unwrap(), 1e-4, 1e-4);
+    }
+}

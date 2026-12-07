@@ -4792,6 +4792,38 @@ impl Qwen4ExpModel {
         capture: Option<&Capture>,
     ) -> Result<()> {
         let cfg = &self.config;
+        #[cfg(target_os = "linux")]
+        let did_fused_verify = crate::kernels::gdn::gdn_verify_conv_gated_fused(
+            ctx,
+            pass,
+            &ps.qkv,
+            &conv_windows[conv_slot],
+            &conv_windows[1 - conv_slot],
+            &w.conv_w,
+            &ps.a,
+            &ps.b,
+            &w.a_log,
+            &w.dt_bias,
+            gdn_state,
+            &ps.z,
+            &w.norm_w,
+            &ps.gdn_gated,
+            self.gdn_scale,
+            cfg.linear_num_key_heads,
+            capture.and_then(|c| c.mid.as_ref()),
+            capture.map(|c| &c.conv_in),
+            cfg.rms_norm_eps,
+            self.gdn_gate,
+        )?;
+        #[cfg(not(target_os = "linux"))]
+        let did_fused_verify = false;
+        if did_fused_verify {
+            return pass.level_barrier(&[
+                &ps.gdn_gated,
+                gdn_state,
+                &conv_windows[1 - conv_slot],
+            ]);
+        }
         if let Some(c) = capture {
             copy_words(ctx, pass, &ps.qkv, &c.conv_in)?;
         }
@@ -4958,31 +4990,65 @@ impl Qwen4ExpModel {
         let fused_qk = false;
         if fused_qk {
             #[cfg(target_os = "linux")]
-            if let Rope::Delta(delta) = rope {
-                q_norm_rope_split_rows(
-                    ctx, pass, &ps.qg, &w.q_norm, &ps.q, &ps.gate, rot, pos, theta,
-                    eps, delta,
-                )?;
-                k_norm_rope_scatter_rows(
-                    ctx, pass, &ps.k_new, &w.k_norm, k_cache, rot, pos, theta, eps,
+            let did_fused_all = if let Rope::Delta(delta) = rope {
+                crate::kernels::attention::attn_qkv_qsa_prep_q8(
+                    ctx,
+                    pass,
+                    &ps.qg,
+                    &w.q_norm,
+                    &ps.q,
+                    &ps.gate,
+                    &ps.k_new,
+                    &w.k_norm,
+                    k_cache,
+                    &ps.v_new,
+                    v_cache,
+                    &ps.idx_qk,
+                    &w.indexer.q_norm,
+                    &ps.idx_q,
+                    idx_keys,
+                    nq,
+                    idx.n_heads,
+                    rot,
+                    pos,
+                    m,
+                    theta,
+                    eps,
                     delta,
+                )?
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "linux"))]
+            let did_fused_all = false;
+            if !did_fused_all {
+                #[cfg(target_os = "linux")]
+                if let Rope::Delta(delta) = rope {
+                    q_norm_rope_split_rows(
+                        ctx, pass, &ps.qg, &w.q_norm, &ps.q, &ps.gate, rot, pos, theta,
+                        eps, delta,
+                    )?;
+                    k_norm_rope_scatter_rows(
+                        ctx, pass, &ps.k_new, &w.k_norm, k_cache, rot, pos, theta, eps,
+                        delta,
+                    )?;
+                }
+                scatter_kv(ctx, pass, v_cache, &ps.v_new, pos)?;
+                qsa::qsa_prep_q(
+                    ctx,
+                    pass,
+                    &ps.idx_qk,
+                    &w.indexer.q_norm,
+                    &ps.idx_q,
+                    idx.n_heads,
+                    rot,
+                    pos,
+                    theta,
+                    eps,
+                    rope,
                 )?;
+                qsa::qsa_scatter_keys(ctx, pass, &ps.idx_qk, idx_keys, idx.n_heads, pos)?;
             }
-            scatter_kv(ctx, pass, v_cache, &ps.v_new, pos)?;
-            qsa::qsa_prep_q(
-                ctx,
-                pass,
-                &ps.idx_qk,
-                &w.indexer.q_norm,
-                &ps.idx_q,
-                idx.n_heads,
-                rot,
-                pos,
-                theta,
-                eps,
-                rope,
-            )?;
-            qsa::qsa_scatter_keys(ctx, pass, &ps.idx_qk, idx_keys, idx.n_heads, pos)?;
             pass.level_barrier(&[
                 &ps.q,
                 &ps.gate,
@@ -6290,12 +6356,13 @@ impl Qwen4ExpModel {
         if crate::ablate::on(crate::ablate::Group::GdnStep) {
             return Ok(());
         }
-        conv1d_step(ctx, pass, conv_window, &s.qkv, &w.conv_w, &s.qkv_conv)?;
-        pass.level_barrier(&[&s.qkv_conv, conv_window])?;
-        gdn_step_gated_fused(
+        #[cfg(target_os = "linux")]
+        let did_fused_step = crate::kernels::gdn::gdn_step_conv_gated_fused(
             ctx,
             pass,
-            &s.qkv_conv,
+            &s.qkv,
+            conv_window,
+            &w.conv_w,
             &s.a,
             &s.b,
             &w.a_log,
@@ -6309,7 +6376,32 @@ impl Qwen4ExpModel {
             self.config.rms_norm_eps,
             self.gdn_gate,
         )?;
-        pass.level_barrier(&[&s.gdn_gated, gdn_state])?;
+        #[cfg(not(target_os = "linux"))]
+        let did_fused_step = false;
+        if did_fused_step {
+            pass.level_barrier(&[&s.gdn_gated, gdn_state, conv_window])?;
+        } else {
+            conv1d_step(ctx, pass, conv_window, &s.qkv, &w.conv_w, &s.qkv_conv)?;
+            pass.level_barrier(&[&s.qkv_conv, conv_window])?;
+            gdn_step_gated_fused(
+                ctx,
+                pass,
+                &s.qkv_conv,
+                &s.a,
+                &s.b,
+                &w.a_log,
+                &w.dt_bias,
+                gdn_state,
+                &s.z,
+                &w.norm_w,
+                &s.gdn_gated,
+                self.gdn_scale,
+                self.config.linear_num_key_heads,
+                self.config.rms_norm_eps,
+                self.gdn_gate,
+            )?;
+            pass.level_barrier(&[&s.gdn_gated, gdn_state])?;
+        }
         if crate::ablate::on(crate::ablate::Group::GdnProj) {
             return Ok(());
         }
@@ -6354,28 +6446,58 @@ impl Qwen4ExpModel {
             &[(&w.qkv_proj, &s.attn_qkv), (&w.indexer.qk_proj, &s.idx_qk)],
         )?;
         pass.level_barrier(&[&s.attn_qkv, &s.idx_qk])?;
-        q_norm_rope_split_decode(
-            ctx, pass, &s.qg, &w.q_norm, &s.q, &s.gate, rot, pos, theta, eps,
-            rope_delta,
-        )?;
-        k_norm_rope_scatter_decode(
-            ctx, pass, &s.k_new, &w.k_norm, k_cache, rot, pos, theta, eps, rope_delta,
-        )?;
-        scatter_kv(ctx, pass, v_cache, &s.v_new, pos)?;
-        qsa::qsa_prep_q(
+        #[cfg(target_os = "linux")]
+        let did_fused_prep = crate::kernels::attention::attn_qkv_qsa_prep_q8(
             ctx,
             pass,
+            &s.qg,
+            &w.q_norm,
+            &s.q,
+            &s.gate,
+            &s.k_new,
+            &w.k_norm,
+            k_cache,
+            &s.v_new,
+            v_cache,
             &s.idx_qk,
             &w.indexer.q_norm,
             &s.idx_q,
+            idx_keys,
+            cfg.num_attention_heads,
             idx.n_heads,
             rot,
             pos,
+            1,
             theta,
             eps,
-            Rope::Delta(rope_delta),
+            rope_delta,
         )?;
-        qsa::qsa_scatter_keys(ctx, pass, &s.idx_qk, idx_keys, idx.n_heads, pos)?;
+        #[cfg(not(target_os = "linux"))]
+        let did_fused_prep = false;
+        if !did_fused_prep {
+            q_norm_rope_split_decode(
+                ctx, pass, &s.qg, &w.q_norm, &s.q, &s.gate, rot, pos, theta, eps,
+                rope_delta,
+            )?;
+            k_norm_rope_scatter_decode(
+                ctx, pass, &s.k_new, &w.k_norm, k_cache, rot, pos, theta, eps, rope_delta,
+            )?;
+            scatter_kv(ctx, pass, v_cache, &s.v_new, pos)?;
+            qsa::qsa_prep_q(
+                ctx,
+                pass,
+                &s.idx_qk,
+                &w.indexer.q_norm,
+                &s.idx_q,
+                idx.n_heads,
+                rot,
+                pos,
+                theta,
+                eps,
+                Rope::Delta(rope_delta),
+            )?;
+            qsa::qsa_scatter_keys(ctx, pass, &s.idx_qk, idx_keys, idx.n_heads, pos)?;
+        }
         pass.level_barrier(&[
             &s.q,
             &s.gate,

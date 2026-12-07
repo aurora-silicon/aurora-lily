@@ -174,7 +174,7 @@ void main() {
 
 // --- Decode-step Q and K prep --------------------------------------------------
 #if defined(KERNEL_q_norm_rope_split_decode_bf16) || defined(KERNEL_k_norm_rope_scatter_decode_bf16) || \
-    defined(KERNEL_k_norm_rope_scatter_decode_q8)
+    defined(KERNEL_k_norm_rope_scatter_decode_q8) || defined(KERNEL_attn_qkv_qsa_prep_q8)
 shared float partial[8];
 shared float inv_rms;
 shared uint16_t normed[256];
@@ -277,6 +277,118 @@ void main() {
     I8(arg(2) + cache_row * D).v[tid] = kv_q8(bf16_value(roped[tid]), scale);
     if (thread_index_in_simdgroup == 0) {
         U16(arg(3) + 2 * (cache_row * (D / KV_Q8_GROUP))).v[tid / KV_Q8_GROUP] = uint16_t(scale);
+    }
+}
+#endif
+
+// Fused Q/K/V + QSA indexer prep for D = 256 Q8 KV-cache decode & verify:
+// combines `q_norm_rope_split_decode_bf16`, `k_norm_rope_scatter_decode_q8`,
+// `scatter_kv_q8`, `qsa_prep_q_bf16`, and `qsa_scatter_keys_bf16` into one
+// `(nq + 2 * nkv + n_idx + 1, m, 1)` x `256` dispatch (zero inter-WG
+// divergence, bit-identical arithmetic).
+// Buffers: 0 qg, 1 q_norm, 2 q_out, 3 gate_out, 4 k_new, 5 k_norm, 6 k_vals,
+//          7 k_scales, 8 v_new, 9 v_vals, 10 v_scales, 11 idx_qk,
+//          12 idx_q_norm, 13 idx_q_out, 14 idx_keys.
+// Params: 15 D, 16 idx_D, 17 rot, 18 base_pos, 19 theta, 20 eps, 21 max_seq,
+//         22 rope_delta, 23 nq, 24 nkv, 25 n_idx.
+#ifdef KERNEL_attn_qkv_qsa_prep_q8
+shared uint16_t roped_fused[256];
+void main() {
+    const uint D = arg_u32(15), idx_D = arg_u32(16), rot = arg_u32(17);
+    const uint base_pos = arg_u32(18);
+    const float theta = arg_f32(19), eps = arg_f32(20);
+    const uint max_seq = arg_u32(21);
+    const int rope_delta = arg_i32(22);
+    const uint nq = arg_u32(23), nkv = arg_u32(24), n_idx = arg_u32(25);
+    const uint wg = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint pos = base_pos + row;
+    const uint tid = thread_index_in_threadgroup;
+
+    if (wg < nq) {
+        const uint head = wg;
+        const uint q_idx = row * nq + head;
+        U16 qg = U16(arg(0) + 2u * (uint64_t(q_idx) * 2u * D));
+        U16 q = U16(arg(2) + 2u * (uint64_t(q_idx) * D));
+        U16 gate = U16(arg(3) + 2u * (uint64_t(q_idx) * D));
+        const float value = bf16_value(qg.v[tid]);
+        gate.v[tid] = qg.v[D + tid];
+        prep_norm(value, U16(arg(1)), D, eps);
+#define FQ_AT(i) q.v[i]
+        PREP_ROPE(FQ_AT)
+        return;
+    }
+    if (wg < nq + nkv) {
+        const uint head = wg - nq;
+        const uint k_idx = row * nkv + head;
+        U16 k = U16(arg(4) + 2u * (uint64_t(k_idx) * D));
+        const uint64_t cache_row = uint64_t(head) * max_seq + pos;
+        prep_norm(bf16_value(k.v[tid]), U16(arg(5)), D, eps);
+#define FK_AT(i) roped_fused[i]
+        PREP_ROPE(FK_AT)
+        barrier();
+        uint scale;
+        I8(arg(6) + cache_row * D).v[tid] = kv_q8(bf16_value(roped_fused[tid]), scale);
+        if (thread_index_in_simdgroup == 0u) {
+            U16(arg(7) + 2u * (cache_row * (D / KV_Q8_GROUP))).v[tid / KV_Q8_GROUP] = uint16_t(scale);
+        }
+        return;
+    }
+    if (wg < nq + 2u * nkv) {
+        const uint head = wg - (nq + nkv);
+        const uint v_idx = row * nkv + head;
+        const uint64_t cache_row = uint64_t(head) * max_seq + pos;
+        uint scale;
+        I8(arg(9) + cache_row * D).v[tid] = kv_q8(bf16_value(U16(arg(8) + 2u * (uint64_t(v_idx) * D)).v[tid]), scale);
+        if (thread_index_in_simdgroup == 0u) {
+            U16(arg(10) + 2u * (cache_row * (D / KV_Q8_GROUP))).v[tid / KV_Q8_GROUP] = uint16_t(scale);
+        }
+        return;
+    }
+    if (wg < nq + 2u * nkv + n_idx) {
+        const uint h = wg - (nq + 2u * nkv);
+        const uint seg = row * n_idx + h;
+        U16 src = U16(arg(11) + 2u * (uint64_t(row) * (n_idx + 1u) * idx_D + uint64_t(h) * idx_D));
+        U16 dst = U16(arg(13) + 2u * uint64_t(seg) * idx_D);
+        U16 w = U16(arg(12));
+        const float val = tid < idx_D ? bf16_value(src.v[tid]) : 0.0;
+        precise float acc = subgroupAdd(val * val);
+        if (thread_index_in_simdgroup == 0u) partial[simdgroup_index_in_threadgroup] = acc;
+        barrier();
+        if (tid == 0u) {
+            precise float total = 0.0;
+            const uint sgs = (idx_D + 31u) / 32u;
+            for (uint i = 0u; i < sgs; ++i) total += partial[i];
+            inv_rms = inversesqrt(total / float(idx_D) + eps);
+        }
+        barrier();
+        if (tid < idx_D) {
+            precise float n = val * inv_rms * (1.0 + bf16_value(w.v[tid]));
+            normed[tid] = bf16_bits(n);
+        }
+        barrier();
+        if (tid < idx_D) {
+            const uint half_rot = rot / 2u;
+            if (tid < half_rot) {
+                precise float angle = rope_position(pos, rope_delta) * pow(theta, -2.0 * float(tid) / float(rot));
+                precise float c = bf16_value(bf16_bits(cos(angle)));
+                precise float s = bf16_value(bf16_bits(sin(angle)));
+                precise float l = bf16_value(normed[tid]);
+                precise float hi_v = bf16_value(normed[half_rot + tid]);
+                precise float lc = l * c, hs = hi_v * s, hc = hi_v * c, ls = l * s;
+                precise float lo = bf16_value(bf16_bits(lc)) - bf16_value(bf16_bits(hs));
+                precise float hi = bf16_value(bf16_bits(hc)) + bf16_value(bf16_bits(ls));
+                dst.v[tid] = bf16_bits(lo);
+                dst.v[half_rot + tid] = bf16_bits(hi);
+            } else if (tid >= rot) {
+                dst.v[tid] = normed[tid];
+            }
+        }
+        return;
+    }
+    if (tid < idx_D) {
+        U16(arg(14) + 2u * uint64_t(pos) * idx_D).v[tid] =
+            U16(arg(11) + 2u * (uint64_t(row) * (n_idx + 1u) * idx_D + uint64_t(n_idx) * idx_D)).v[tid];
     }
 }
 #endif

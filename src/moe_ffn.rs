@@ -53,11 +53,59 @@ pub(crate) fn gguf_gemv_sets(
     };
     while !items.is_empty() {
         let (ty, cols, stride) = (items[0].0.ty, items[0].0.cols, stride_of(&items[0]));
+        let can_mix_q8_bf16 = cfg!(target_os = "linux")
+            && cols.is_multiple_of(32)
+            && cols > 0
+            && ctx.max_workgroup_invocations() >= 256
+            && x.binding().1.is_multiple_of(4)
+            && matches!(ty, crate::gguf::GgmlType::Q8_0 | crate::gguf::GgmlType::Bf16)
+            && items.iter().any(|it| {
+                it.0.ty == crate::gguf::GgmlType::Q8_0
+                    && it.0.cols == cols
+                    && (m == 1 || stride_of(it) == stride)
+            })
+            && items.iter().any(|it| {
+                it.0.ty == crate::gguf::GgmlType::Bf16
+                    && it.0.cols == cols
+                    && it.0.rows <= 640
+                    && it.0.t.binding().1.is_multiple_of(4)
+                    && (m == 1 || stride_of(it) == stride)
+            })
+            && {
+                let tasks = cols / 32;
+                let mut width = 32;
+                while width > tasks {
+                    width /= 2;
+                }
+                let mix_rows: usize = items
+                    .iter()
+                    .filter(|it| {
+                        it.0.cols == cols
+                            && (m == 1 || stride_of(it) == stride)
+                            && (it.0.ty == crate::gguf::GgmlType::Q8_0
+                                || (it.0.ty == crate::gguf::GgmlType::Bf16
+                                    && it.0.rows <= 640
+                                    && it.0.t.binding().1.is_multiple_of(4)))
+                    })
+                    .take(4)
+                    .map(|it| it.0.rows)
+                    .sum();
+                let split = if mix_rows < 1024 * width / 32 && tasks >= 128 { 8 } else { 1 };
+                split == 1 && (mix_rows >= 32 || m > qwen_gguf::GEMV_MAX_ROWS)
+            };
         let mut group = Vec::new();
         let mut rest = Vec::new();
         for it in items {
+            let type_ok = if can_mix_q8_bf16 {
+                it.0.ty == crate::gguf::GgmlType::Q8_0
+                    || (it.0.ty == crate::gguf::GgmlType::Bf16
+                        && it.0.rows <= 640
+                        && it.0.t.binding().1.is_multiple_of(4))
+            } else {
+                it.0.ty == ty
+            };
             if group.len() < 4
-                && it.0.ty == ty
+                && type_ok
                 && it.0.cols == cols
                 && (m == 1 || stride_of(&it) == stride)
             {
@@ -995,29 +1043,53 @@ pub(crate) fn prefill_moe(
     )
 }
 
-/// With a served expert cache: has the routed ids in `indices` (`count`
-/// of them, written by the router) resolved into slots before the pass
-/// goes on. The pass signals the cache's `routed` event once the router
-/// is done and waits on `ready` for the same sequence number; the service
-/// thread loads the missing experts in between (`expert_cache`).
+/// With a served expert cache: starts resolving the routed ids in `indices`
+/// (`count` of them, written by the router) by enqueuing the request and
+/// signalling `routed`. Call [`resolve_experts_wait`] before any dispatch that
+/// reads the resolved expert slots; independent work (such as the shared
+/// expert's activation and down projection) can run in between to overlap GPU
+/// execution with expert-cache lookup and SSD I/O.
+fn resolve_experts_begin<'a>(
+    pass: &ComputePass<'_>,
+    moe_w: &'a MoeWeights,
+    indices: &Tensor,
+    count: usize,
+) -> Result<Option<(&'a crate::metal::SharedEvent, u64)>> {
+    if let Some((link, layer)) = &moe_w.cache {
+        let seq = link.enqueue(*layer, indices, count);
+        pass.on_abandon(link.canceller(seq));
+        pass.signal_event(&link.routed, seq)?;
+        return Ok(Some((&link.ready, seq)));
+    }
+    Ok(None)
+}
+
+/// Waits for a [`resolve_experts_begin`] resolution to complete on the GPU and
+/// marks it as the pass's polling milestone.
+fn resolve_experts_wait(
+    pass: &ComputePass<'_>,
+    pending: Option<(&crate::metal::SharedEvent, u64)>,
+) -> Result<()> {
+    if let Some((ready, seq)) = pending {
+        pass.wait_event(ready, seq)?;
+        // The last cached layer's resolution leaves only that layer's
+        // experts and the pass's tail to run: a polled wait for the pass
+        // blocks until then and polls only that tail, instead of keeping a
+        // core polling through misses of varying length.
+        pass.set_milestone(ready, seq);
+    }
+    Ok(())
+}
+
+/// Convenience wrapper for call sites without independent work to overlap.
 fn resolve_experts(
     pass: &ComputePass<'_>,
     moe_w: &MoeWeights,
     indices: &Tensor,
     count: usize,
 ) -> Result<()> {
-    if let Some((link, layer)) = &moe_w.cache {
-        let seq = link.enqueue(*layer, indices, count);
-        pass.on_abandon(link.canceller(seq));
-        pass.signal_event(&link.routed, seq)?;
-        pass.wait_event(&link.ready, seq)?;
-        // The last cached layer's resolution leaves only that layer's
-        // experts and the pass's tail to run: a polled wait for the pass
-        // blocks until then and polls only that tail, instead of keeping a
-        // core polling through misses of varying length.
-        pass.set_milestone(&link.ready, seq);
-    }
-    Ok(())
+    let pending = resolve_experts_begin(pass, moe_w, indices, count)?;
+    resolve_experts_wait(pass, pending)
 }
 
 /// The single-token tensors the decode FFN reads and writes.
@@ -1163,12 +1235,29 @@ fn gguf_decode_moe(
         ],
     )?;
     pass.level_barrier(&[&ms.router_logits, io.mlp_gu, &ms.shared_gate])?;
-    router_select_decode(ctx, pass, dims, &ms.router_logits, &ms.indices, &ms.scores)?;
-    silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
+    if !moe::moe_router_topk_silu_fused(
+        ctx,
+        pass,
+        &ms.router_logits,
+        &ms.indices,
+        &ms.scores,
+        io.mlp_gate,
+        io.mlp_up,
+        io.mlp_act,
+        dims.norm_topk_prob,
+    )? {
+        router_select_decode(ctx, pass, dims, &ms.router_logits, &ms.indices, &ms.scores)?;
+        silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
+    }
     pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
     let slots = match &moe_w.slot_of {
         Some(table) => {
-            resolve_experts(pass, moe_w, &ms.indices, k)?;
+            // Signal the expert cache immediately, then run the shared expert's
+            // down projection on the GPU while the cache thread resolves hits
+            // or streams missing experts from disk.
+            let pending = resolve_experts_begin(pass, moe_w, &ms.indices, k)?;
+            linear_gemv(ctx, pass, &shared.down_proj, io.mlp_act, &ms.shared_out)?;
+            resolve_experts_wait(pass, pending)?;
             moe::moe_remap_slots(ctx, pass, &ms.indices, table, &ms.slots, k)?;
             pass.level_barrier(&[&ms.slots])?;
             &ms.slots
@@ -1187,7 +1276,9 @@ fn gguf_decode_moe(
         1,
         k,
     )?;
-    linear_gemv(ctx, pass, &shared.down_proj, io.mlp_act, &ms.shared_out)?;
+    if moe_w.slot_of.is_none() {
+        linear_gemv(ctx, pass, &shared.down_proj, io.mlp_act, &ms.shared_out)?;
+    }
     pass.level_barrier(&[&ms.act, &ms.shared_out])?;
     qwen_gguf::moe_down(
         ctx,
@@ -1249,18 +1340,33 @@ fn gguf_prefill_moe(
         project_mat(ctx, pass, io.x, &moe_w.shared_gate, &ms.shared_gate, io.dequant)?;
     }
     pass.level_barrier(&[&ms.router_logits, io.mlp_gate, io.mlp_up, &ms.shared_gate])?;
-    router_select_rows(ctx, pass, dims, &ms.router_logits, &ms.indices, &ms.scores)?;
-    silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
-    pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
-    if moe_w.slot_of.is_some() {
-        resolve_experts(pass, moe_w, &ms.indices, m * k)?;
+    if !moe::moe_router_topk_rows_silu_fused(
+        ctx,
+        pass,
+        &ms.router_logits,
+        &ms.indices,
+        &ms.scores,
+        io.mlp_gate,
+        io.mlp_up,
+        io.mlp_act,
+        dims.norm_topk_prob,
+    )? {
+        router_select_rows(ctx, pass, dims, &ms.router_logits, &ms.indices, &ms.scores)?;
+        silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
     }
-    project_mat(ctx, pass, io.mlp_act, &shared.down_proj, &ms.shared_out, io.dequant)?;
+    pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
     let (gate, up, down) = (
         expert_part(&moe_w.expert_gate)?,
         expert_part(&moe_w.expert_up)?,
         expert_part(&moe_w.expert_down)?,
     );
+    let pending_experts = if moe_w.slot_of.is_some() {
+        resolve_experts_begin(pass, moe_w, &ms.indices, m * k)?
+    } else {
+        None
+    };
+    project_mat(ctx, pass, io.mlp_act, &shared.down_proj, &ms.shared_out, io.dequant)?;
+    resolve_experts_wait(pass, pending_experts)?;
     if let Some(sc) = &ms.gguf
         && qwen_gguf::use_verify_grouped_moe(ctx)
         && qwen_gguf::moe_verify_grouped_supports_ctx(ctx, gate.ty, down.ty)
