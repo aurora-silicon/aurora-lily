@@ -696,12 +696,13 @@ pub fn gemm_q4_grouped_nt(
     )
 }
 
-/// Whether the INT8/UINT8 16x16x16 cooperative-matrix grouped Q4 MoE path is
-/// enabled for this context. Capability-gated on `ctx.matrix16_int8()`;
-/// `LILY_INT8_MOE=0` forces the BF16 grouped path for A/B comparisons.
+/// Whether the opt-in INT8/UINT8 16x16x16 cooperative-matrix grouped Q4 MoE
+/// prefill path is enabled for this context. Requires both verified hardware
+/// support (`ctx.matrix16_int8()`) and `LILY_INT8_MOE=1` (off by default so
+/// the standard path remains bit-exact BF16).
 #[cfg(target_os = "linux")]
 pub fn int8_moe_enabled(ctx: &MetalContext) -> bool {
-    ctx.matrix16_int8() && std::env::var_os("LILY_INT8_MOE").as_deref() != Some("0".as_ref())
+    ctx.matrix16_int8() && std::env::var_os("LILY_INT8_MOE").as_deref() == Some("1".as_ref())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -742,8 +743,13 @@ fn i8_g32_bindings(
 
 #[cfg(target_os = "linux")]
 fn i8_quant_grid(s: usize, k: usize) -> Grid {
+    // 128 threads = 4 subgroups x 4 groups/subgroup = 16 groups (512 elems) per TG.
     Grid::Threadgroups {
-        groups: ((k / 32).div_ceil(4), s.min(I8_QUANT_GRID_Y_STRIDE), s.div_ceil(I8_QUANT_GRID_Y_STRIDE)),
+        groups: (
+            (k / 32).div_ceil(16),
+            s.min(I8_QUANT_GRID_Y_STRIDE),
+            s.div_ceil(I8_QUANT_GRID_Y_STRIDE),
+        ),
         threadgroup: (128, 1, 1),
     }
 }

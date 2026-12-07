@@ -2,19 +2,19 @@
 // kernels and per-32-element activation quantizers for M5 (matrix16_int8).
 //
 // Each 32-element activation group along K is symmetrically quantized to int8
-// in [-127, 127] with float scale `sx = amax / 127` and quantized activation
-// sum `xsum = sx * sum(q)`, packed directly in MAT_I8_G32 lane order so the
+// in [-127, 127] with float scale `sx = amax / 127` and exact integer code
+// sum `qsum = float(sum(q))`, packed directly in MAT_I8_G32 lane order so the
 // GEMM loads two uvec2s per 32-deep K group with zero byte shuffling. Q4 affine
 // weights (q in 0..15, GS >= 64) are unpacked as raw uint8 nibbles into a 4 KB
 // double-buffered shared tile (half of BF16) with zero floating-point weight
 // dequantization, multiplied via SINT8 x UINT8 -> SINT32 at 2x BF16 MMA
 // throughput, and rescaled once per 32 K elements into fp32 accumulators:
 //
-//   acc += (sx * sw) * float(iacc) + xsum * bw = dot(x_hat, sw * q_w + bw)
+//   acc += sx * (sw * float(iacc) + bw * qsum) = dot(x_hat, sw * q_w + bw)
 //
-// Using the quantized sum `xsum = sx * sum(q)` makes the affine bias term
-// consistent with `x_hat = sx * q`, so zero decoded weights cancel to 0.0
-// exactly. Max |iacc| per 32-element group is 32 * 127 * 15 = 60,960 << 2^31.
+// Factoring `sx` outside the affine sum makes zero decoded weights cancel to
+// exact 0.0 without F32 rounding drift. Max |iacc| per 32-element group is
+// 32 * 127 * 15 = 60,960 << 2^31.
 
 #ifdef KERNEL_cmat_i8_layout_probe
 #extension GL_KHR_shader_subgroup_vote : require
@@ -98,85 +98,105 @@ void main() {
 #if defined(KERNEL_quant_bf16_to_i8_g32) || defined(KERNEL_gather_quant_i8_g32) || \
     defined(KERNEL_silu_mul_quant_i8_g32)
 
-// Quantizes one 32-element group (one subgroup, lane = 0..31) of activation
-// values `v` into MAT_I8_G32 lane order at `aq_row` (8 uints per group) and
-// `meta_row` (vec2(sx, xsum) per group).
-void quant_group_i8_g32(float v, uint64_t aq_row, uint64_t meta_row, uint g) {
-    uint lane = gl_SubgroupInvocationID;
-    bool finite = !isnan(v) && !isinf(v);
-    float vf = finite ? v : 0.0;
-    float amax = subgroupMax(abs(vf));
+// Loads 4 consecutive BF16 values as vec4, using a single 8-byte U32x2 load
+// when the base pointer is 4-byte aligned (always true for 64-aligned rows on
+// normal tensors) and falling back to 2-byte U16 loads otherwise.
+vec4 qgi_load_bf4(uint64_t row_ptr, uint idx4, bool aligned4) {
+    if (aligned4) return bf4_bits(U32x2(row_ptr).v[idx4]);
+    U16 u = U16(row_ptr);
+    uint at = idx4 * 4u;
+    uint w0 = uint(u.v[at]) | (uint(u.v[at + 1u]) << 16u);
+    uint w1 = uint(u.v[at + 2u]) | (uint(u.v[at + 3u]) << 16u);
+    return bf4_bits(uvec2(w0, w1));
+}
+
+// Quantizes one 32-element group across 8 consecutive lanes (`sub = lane & 7`,
+// 4 groups per subgroup) from `v` (4 elements per lane) into MAT_I8_G32 lane
+// order at `aq_row` (4 uvec2s per group) and `meta_row` (vec2(sx, xsum) per
+// group). Only 8 subgroupShuffleXor ops and 4x 8-byte coalesced stores per
+// group (all 8 lanes active on loads; 4 of 8 write 8-byte uvec2 stores).
+void quant_group_i8_g32_x4(vec4 v, uint64_t aq_row, uint64_t meta_row, uint g) {
+    uint sub = gl_SubgroupInvocationID & 7u;
+    bvec4 fin = bvec4(!isnan(v.x) && !isinf(v.x), !isnan(v.y) && !isinf(v.y),
+                      !isnan(v.z) && !isinf(v.z), !isnan(v.w) && !isinf(v.w));
+    vec4 vf = mix(vec4(0.0), v, fin);
+    vec4 av = abs(vf);
+    float amax = max(max(av.x, av.y), max(av.z, av.w));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+
     float sx = 0.0;
     float inv = 0.0;
     if (amax > 1e-30 && !isinf(amax)) {
         sx = amax * (1.0 / 127.0);
         inv = 127.0 / amax;
     }
-    int q = int(roundEven(clamp(vf * inv, -127.0, 127.0)));
-    float xsum = sx * float(subgroupAdd(q));
-    uint qb = uint(q) & 0xffu;
+    ivec4 q = ivec4(roundEven(clamp(vf * inv, -127.0, 127.0)));
+    int qsum = q.x + q.y + q.z + q.w;
+    qsum += subgroupShuffleXor(qsum, 1u);
+    qsum += subgroupShuffleXor(qsum, 2u);
+    qsum += subgroupShuffleXor(qsum, 4u);
+    float qs = float(qsum);
 
-    // Lanes 0..7 each pack 4 bytes for one (pair_idx, step) word of MAT_I8_G32:
-    //   pair_idx = 2 * a_odd + a_half (0..3), step = 0..1 (k = 0..15 vs 16..31).
-    uint idx = lane & 7u;
-    uint pair_idx = idx >> 1u;
-    uint step = idx & 1u;
-    uint a_odd = pair_idx >> 1u;
-    uint a_half = pair_idx & 1u;
-    uint k0 = 16u * step + 8u * a_half + a_odd;
+    uvec4 qb = uvec4(q) & 0xffu;
+    uint even16 = qb.x | (qb.z << 8u);
+    uint odd16 = qb.y | (qb.w << 8u);
+    uint peer_even = subgroupShuffleXor(even16, 1u);
+    uint peer_odd = subgroupShuffleXor(odd16, 1u);
+    uint w = ((sub & 1u) == 0u) ? (even16 | (peer_even << 16u)) : (peer_odd | (odd16 << 16u));
+    uint w_hi = subgroupShuffleXor(w, 4u);
 
-    uint b0 = subgroupShuffle(qb, k0);
-    uint b1 = subgroupShuffle(qb, k0 + 2u);
-    uint b2 = subgroupShuffle(qb, k0 + 4u);
-    uint b3 = subgroupShuffle(qb, k0 + 6u);
-
-    if (lane < 8u) {
-        U32(aq_row).v[g * 8u + lane] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+    if (sub < 4u) {
+        uint pair_idx = ((sub & 1u) << 1u) | (sub >> 1u);
+        U32x2(aq_row).v[g * 4u + pair_idx] = uvec2(w, w_hi);
     }
-    if (lane == 0u) {
-        F32(meta_row).v[2u * g] = sx;
-        F32(meta_row).v[2u * g + 1u] = xsum;
+    if (sub == 0u) {
+        U32x2(meta_row).v[g] = uvec2(floatBitsToUint(sx), floatBitsToUint(qs));
     }
 }
 
 #ifdef KERNEL_quant_bf16_to_i8_g32
 // Buffers: 0 x (BF16 [S, K]), 1 aq (U32 [S, K/4]), 2 meta (F32 [S, K/16]).
-// Params: 3 S, 4 K. Grid: Threadgroups (K/32, S, 1), threadgroup (32, 1, 1)
-// or (ceil(K/32 / 4), S, 1) with 128 threads (4 subgroups per TG).
+// Params: 3 S, 4 K. Grid: Threadgroups (ceil(K/32 / 16), min(S, 32768), ceil(S/32768)),
+// threadgroup (128, 1, 1) — 4 subgroups x 4 groups = 16 groups (512 elems) per TG.
 void main() {
     uint S = arg_u32(3), K = arg_u32(4);
-    uint g = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint g = gl_WorkGroupID.x * 16u + gl_SubgroupID * 4u + (gl_SubgroupInvocationID >> 3u);
     uint row = gl_WorkGroupID.y + gl_WorkGroupID.z * 32768u;
     uint groups = K >> 5u;
     if (row >= S || g >= groups) return;
-    uint k = g * 32u + gl_SubgroupInvocationID;
-    uint64_t x_row = arg(0) + uint64_t(row) * (2u * K);
+    uint sub = gl_SubgroupInvocationID & 7u;
+    uint64_t x_base = arg(0);
+    bool aligned4 = (x_base & 3u) == 0u;
+    uint64_t x_row = x_base + uint64_t(row) * (2u * K);
     uint64_t aq_row = arg(1) + uint64_t(row) * K;
     uint64_t meta_row = arg(2) + uint64_t(row) * (8u * groups);
-    float v = BF16_LOAD(x_row, k);
-    quant_group_i8_g32(v, aq_row, meta_row, g);
+    vec4 v = qgi_load_bf4(x_row, g * 8u + sub, aligned4);
+    quant_group_i8_g32_x4(v, aq_row, meta_row, g);
 }
 #endif
 
 #ifdef KERNEL_gather_quant_i8_g32
 // Fuses gather_rows_bf16 + quant_bf16_to_i8_g32:
-//   src_row = ids[row] / top_k (ids_sorted holds token index directly)
 // Buffers: 0 x (BF16 [M, K]), 1 ids (U32 [S]), 2 aq (U32 [S, K/4]),
 //          3 meta (F32 [S, K/16]).
 // Params: 4 S, 5 K.
 void main() {
     uint S = arg_u32(4), K = arg_u32(5);
-    uint g = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint g = gl_WorkGroupID.x * 16u + gl_SubgroupID * 4u + (gl_SubgroupInvocationID >> 3u);
     uint row = gl_WorkGroupID.y + gl_WorkGroupID.z * 32768u;
     uint groups = K >> 5u;
     if (row >= S || g >= groups) return;
+    uint sub = gl_SubgroupInvocationID & 7u;
     uint src_row = U32(arg(1)).v[row];
-    uint k = g * 32u + gl_SubgroupInvocationID;
-    uint64_t x_row = arg(0) + uint64_t(src_row) * (2u * K);
+    uint64_t x_base = arg(0);
+    bool aligned4 = (x_base & 3u) == 0u;
+    uint64_t x_row = x_base + uint64_t(src_row) * (2u * K);
     uint64_t aq_row = arg(2) + uint64_t(row) * K;
     uint64_t meta_row = arg(3) + uint64_t(row) * (8u * groups);
-    float v = BF16_LOAD(x_row, k);
-    quant_group_i8_g32(v, aq_row, meta_row, g);
+    vec4 v = qgi_load_bf4(x_row, g * 8u + sub, aligned4);
+    quant_group_i8_g32_x4(v, aq_row, meta_row, g);
 }
 #endif
 
@@ -187,18 +207,19 @@ void main() {
 // Params: 4 S, 5 K.
 void main() {
     uint S = arg_u32(4), K = arg_u32(5);
-    uint g = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint g = gl_WorkGroupID.x * 16u + gl_SubgroupID * 4u + (gl_SubgroupInvocationID >> 3u);
     uint row = gl_WorkGroupID.y + gl_WorkGroupID.z * 32768u;
     uint groups = K >> 5u;
     if (row >= S || g >= groups) return;
-    uint k = g * 32u + gl_SubgroupInvocationID;
+    uint sub = gl_SubgroupInvocationID & 7u;
     uint64_t off = uint64_t(row) * (2u * K);
-    float gv = BF16_LOAD(arg(0) + off, k);
-    float uv = BF16_LOAD(arg(1) + off, k);
-    float v = (gv / (1.0 + exp(-gv))) * uv;
+    uint64_t g_base = arg(0), u_base = arg(1);
+    vec4 gv = qgi_load_bf4(g_base + off, g * 8u + sub, (g_base & 3u) == 0u);
+    vec4 uv = qgi_load_bf4(u_base + off, g * 8u + sub, (u_base & 3u) == 0u);
+    vec4 v = (gv / (1.0 + exp(-gv))) * uv;
     uint64_t aq_row = arg(2) + uint64_t(row) * K;
     uint64_t meta_row = arg(3) + uint64_t(row) * (8u * groups);
-    quant_group_i8_g32(v, aq_row, meta_row, g);
+    quant_group_i8_g32_x4(v, aq_row, meta_row, g);
 }
 #endif
 
@@ -347,10 +368,10 @@ void main() {
                     MAT_U8_OF_VEC2(mb, b10) ia0 = coopMatMulAdd(ma1, mb, ia0);
                     MAT_U8_OF_VEC2(mb, b11) ia1 = coopMatMulAdd(ma1, mb, ia1);
                     [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                        acc0[j]      = fma(sx0 * sw0[j], float(ia0[j]),      fma(xs0, bw0[j], acc0[j]));
-                        acc0[4u + j] = fma(sx1 * sw0[j], float(ia0[4u + j]), fma(xs1, bw0[j], acc0[4u + j]));
-                        acc1[j]      = fma(sx0 * sw1[j], float(ia1[j]),      fma(xs0, bw1[j], acc1[j]));
-                        acc1[4u + j] = fma(sx1 * sw1[j], float(ia1[4u + j]), fma(xs1, bw1[j], acc1[4u + j]));
+                        acc0[j]      = fma(sx0, fma(sw0[j], float(ia0[j]),      bw0[j] * xs0), acc0[j]);
+                        acc0[4u + j] = fma(sx1, fma(sw0[j], float(ia0[4u + j]), bw0[j] * xs1), acc0[4u + j]);
+                        acc1[j]      = fma(sx0, fma(sw1[j], float(ia1[j]),      bw1[j] * xs0), acc1[j]);
+                        acc1[4u + j] = fma(sx1, fma(sw1[j], float(ia1[4u + j]), bw1[j] * xs1), acc1[4u + j]);
                     }
                 }
                 // Blocks 2 and 3
@@ -364,10 +385,10 @@ void main() {
                     MAT_U8_OF_VEC2(mb, b12) ia2 = coopMatMulAdd(ma1, mb, ia2);
                     MAT_U8_OF_VEC2(mb, b13) ia3 = coopMatMulAdd(ma1, mb, ia3);
                     [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-                        acc2[j]      = fma(sx0 * sw2[j], float(ia2[j]),      fma(xs0, bw2[j], acc2[j]));
-                        acc2[4u + j] = fma(sx1 * sw2[j], float(ia2[4u + j]), fma(xs1, bw2[j], acc2[4u + j]));
-                        acc3[j]      = fma(sx0 * sw3[j], float(ia3[j]),      fma(xs0, bw3[j], acc3[j]));
-                        acc3[4u + j] = fma(sx1 * sw3[j], float(ia3[4u + j]), fma(xs1, bw3[j], acc3[4u + j]));
+                        acc2[j]      = fma(sx0, fma(sw2[j], float(ia2[j]),      bw2[j] * xs0), acc2[j]);
+                        acc2[4u + j] = fma(sx1, fma(sw2[j], float(ia2[4u + j]), bw2[j] * xs1), acc2[4u + j]);
+                        acc3[j]      = fma(sx0, fma(sw3[j], float(ia3[j]),      bw3[j] * xs0), acc3[j]);
+                        acc3[4u + j] = fma(sx1, fma(sw3[j], float(ia3[4u + j]), bw3[j] * xs1), acc3[4u + j]);
                     }
                 }
             }

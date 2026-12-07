@@ -240,19 +240,66 @@ fn gemm_q4_grouped_i8_matches_cpu() {
             .expect("i8 grouped gemm");
             pass.commit_wait().expect("commit");
 
-            // Exact CPU reference of the per-32 quantized activation dot product:
+            // Verify the GPU quantizer's packed MAT_I8_G32 codes and (sx, xsum)
+            // metadata against the CPU reference (exact off .5 ties, +/-1 max on
+            // exact .5 ties from GPU 127.0/amax rounding), then compare the INT8
+            // GEMM output against the exact dot product of those quantized
+            // activations to tight BF16 ULP tolerance.
             let ar = cpu_ref::round_bf16(&a);
-            let mut ar_q = vec![0f32; s * k];
+            let raw_i8 = ta_i8.contents();
+            let aq_bytes = s * k;
+            let groups = k / 32;
+            let mut ar_q_gpu = vec![0f32; s * k];
             for r in 0..s {
-                for g in 0..(k / 32) {
+                for g in 0..groups {
+                    let meta_off = aq_bytes + (r * groups + g) * 8;
+                    let sx_gpu = f32::from_le_bytes(
+                        raw_i8[meta_off..meta_off + 4].try_into().unwrap(),
+                    );
+                    let xsum_gpu = f32::from_le_bytes(
+                        raw_i8[meta_off + 4..meta_off + 8].try_into().unwrap(),
+                    );
                     let sl = &ar[r * k + g * 32..r * k + (g + 1) * 32];
                     let amax = sl.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-                    let sx = amax / 127.0;
-                    let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                    let sx_cpu = amax / 127.0;
+                    let inv_cpu = if amax > 1e-30 { 127.0 / amax } else { 0.0 };
+                    assert!(
+                        (sx_gpu - sx_cpu).abs() <= 1e-6 * amax.max(1.0),
+                        "sx mismatch r={r} g={g}: gpu={sx_gpu} cpu={sx_cpu}"
+                    );
+                    let mut qsum_gpu = 0i32;
                     for j in 0..32 {
-                        let q = (sl[j] * inv).round_ties_even().clamp(-127.0, 127.0);
-                        ar_q[r * k + g * 32 + j] = q * sx;
+                        let step = j / 16;
+                        let in16 = j % 16;
+                        let a_half = in16 / 8;
+                        let in8 = in16 % 8;
+                        let a_odd = in8 & 1;
+                        let elem = in8 / 2;
+                        let pair_idx = 2 * a_odd + a_half;
+                        let word_idx = pair_idx * 2 + step;
+                        let byte_off = r * k + g * 32 + word_idx * 4 + elem;
+                        let q_gpu = raw_i8[byte_off] as i8;
+                        let scaled = sl[j] * inv_cpu;
+                        let q_cpu = scaled.round_ties_even().clamp(-127.0, 127.0) as i8;
+                        let diff = (q_gpu as i32 - q_cpu as i32).abs();
+                        assert!(
+                            diff <= 1,
+                            "q mismatch r={r} g={g} j={j}: gpu={q_gpu} cpu={q_cpu} scaled={scaled}"
+                        );
+                        if (scaled - scaled.floor() - 0.5).abs() > 1e-3 {
+                            assert_eq!(
+                                q_gpu, q_cpu,
+                                "non-tie q mismatch r={r} g={g} j={j}: gpu={q_gpu} cpu={q_cpu} scaled={scaled}"
+                            );
+                        }
+                        qsum_gpu += q_gpu as i32;
+                        ar_q_gpu[r * k + g * 32 + j] = (q_gpu as f32) * sx_gpu;
                     }
+                    let exp_xsum = qsum_gpu as f32;
+                    assert_eq!(
+                        xsum_gpu, exp_xsum,
+                        "qsum mismatch r={r} g={g}: gpu={xsum_gpu} exp={exp_xsum}"
+                    );
                 }
             }
             let mut expected = vec![0f32; s * n_per];
@@ -262,7 +309,7 @@ fn gemm_q4_grouped_i8_matches_cpu() {
                     continue;
                 }
                 let sub = cpu_ref::gemm_nt(
-                    &ar_q[base * k..(base + t) * k],
+                    &ar_q_gpu[base * k..(base + t) * k],
                     &w_deq[expert * n_per * k..(expert + 1) * n_per * k],
                     t,
                     k,
@@ -271,8 +318,8 @@ fn gemm_q4_grouped_i8_matches_cpu() {
                 expected[base * n_per..(base + t) * n_per].copy_from_slice(&sub);
                 base += t;
             }
-            // Consistent quantized xsum = sx * sum(q) makes the output match
-            // dot(ar_q, w_deq) up to bf16 output rounding.
+            // Consistent quantized xsum = sx * sum(q) makes the INT8 GEMM match
+            // dot(ar_q_gpu, w_deq) down to BF16 output rounding.
             cpu_ref::assert_close(&tc.to_f32().expect("read"), &expected, 1e-2, 5e-3);
         }
     }
