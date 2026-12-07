@@ -1290,7 +1290,7 @@ pub fn quant_q8x(
 }
 
 /// The GEMV of up to four Q5_K weights of one width over
-/// [`quant_q8x`]'s activations of `m` (1 to 4) rows.
+/// [`quant_q8x`]'s activations of `m` (1 to 8) rows.
 pub fn gemv_q5_k_q8x(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -1300,7 +1300,8 @@ pub fn gemv_q5_k_q8x(
     m: usize,
 ) -> Result<()> {
     ensure!(
-        (1..=4).contains(&sets.len()) && (1..=4).contains(&m),
+        (1..=4).contains(&sets.len())
+            && (1..=crate::kernels::glm53::GEMV_MAX_ROWS_WIDE).contains(&m),
         "int8 GEMV of {m} rows"
     );
     let w0 = sets[0].0;
@@ -1337,6 +1338,10 @@ pub fn gemv_q5_k_q8x(
         "gemma4_gemv_q5_k_q8x_m2",
         "gemma4_gemv_q5_k_q8x_m3",
         "gemma4_gemv_q5_k_q8x_m4",
+        "gemma4_gemv_q5_k_q8x_m5",
+        "gemma4_gemv_q5_k_q8x_m6",
+        "gemma4_gemv_q5_k_q8x_m7",
+        "gemma4_gemv_q5_k_q8x_m8",
     ][m - 1];
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(

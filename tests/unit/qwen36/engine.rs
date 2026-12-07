@@ -12,7 +12,7 @@ use crate::qwen36::Config;
 use crate::qwen36::model::{
     LayerState, Logits, MAX_ROWS, MTP_MAX_DRAFTS, Qwen36Model, Qwen36State, Scratch,
     WIDE_MAX_DRAFTS, WIDE_MIN_WORKING_SET, capacity_cap, plan_draft_limits, row_chunks,
-    verify_scratch_rows,
+    use_narrow_gemv, verify_scratch_rows,
 };
 
 #[test]
@@ -110,6 +110,37 @@ fn gemv_row_chunks_cover_wide_verify_windows() {
         row_chunks(16, 4).collect::<Vec<_>>(),
         vec![(0, 4), (4, 4), (8, 4), (12, 4)]
     );
+}
+
+#[test]
+fn wide_gemv_routing_uses_eight_row_kernels_above_four_rows() {
+    use crate::gguf::GgmlType;
+    use crate::kernels::glm53::{GEMV_MAX_ROWS, GEMV_MAX_ROWS_WIDE, gemv_max_rows};
+    for ty in [
+        GgmlType::Q8_0,
+        GgmlType::F16,
+        GgmlType::Bf16,
+        GgmlType::F32,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+        GgmlType::Q2K,
+        GgmlType::Iq2Xxs,
+    ] {
+        assert_eq!(gemv_max_rows(ty), GEMV_MAX_ROWS_WIDE, "{ty:?}");
+        for m in 1..=MAX_ROWS {
+            assert!(use_narrow_gemv(m, ty), "{ty:?} m={m}");
+        }
+        for m in (MAX_ROWS + 1)..=(WIDE_MAX_DRAFTS + 1) {
+            assert!(!use_narrow_gemv(m, ty), "{ty:?} m={m}");
+        }
+    }
+    for ty in [GgmlType::Q4_0, GgmlType::Iq4Nl, GgmlType::Iq2S] {
+        assert_eq!(gemv_max_rows(ty), GEMV_MAX_ROWS, "{ty:?}");
+        for m in 1..=(WIDE_MAX_DRAFTS + 1) {
+            assert!(use_narrow_gemv(m, ty), "{ty:?} m={m}");
+        }
+    }
 }
 
 #[test]

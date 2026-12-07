@@ -4813,3 +4813,75 @@ fn gemv_bf16_sets_x3_and_narrow_match_cpu() {
         assert_close(&y_narrow_gemv.to_f32().unwrap(), &expected_narrow, 1e-4, 1e-4);
     }
 }
+
+/// Every wide GEMV weight type maps `m = 1..=8` to its compiled kernel name
+/// and rejects `m = 0` or `m = 9`, while narrower types stop at `m = 4`.
+#[test]
+fn wide_gemv_names_cover_quantized_types() {
+    let wide = [
+        (GgmlType::Q8_0, "q8_0"),
+        (GgmlType::F16, "f16"),
+        (GgmlType::Bf16, "bf16"),
+        (GgmlType::F32, "f32"),
+        (GgmlType::Q4K, "q4_k"),
+        (GgmlType::Q5K, "q5_k"),
+        (GgmlType::Q6K, "q6_k"),
+        (GgmlType::Q2K, "q2_k"),
+        (GgmlType::Iq2Xxs, "iq2_xxs"),
+    ];
+    for (ty, tag) in wide {
+        assert_eq!(gemv_max_rows(ty), GEMV_MAX_ROWS_WIDE, "{ty:?}");
+        assert!(gemv_name(ty, 0).is_err(), "{ty:?} m=0");
+        for m in 1..=GEMV_MAX_ROWS_WIDE {
+            assert_eq!(
+                gemv_name(ty, m).unwrap(),
+                format!("glm53_gemv_{tag}_m{m}"),
+                "{ty:?} m={m}"
+            );
+        }
+        assert!(gemv_name(ty, GEMV_MAX_ROWS_WIDE + 1).is_err(), "{ty:?} m=9");
+    }
+    for ty in [GgmlType::Q4_0, GgmlType::Iq4Nl, GgmlType::Iq2S] {
+        assert_eq!(gemv_max_rows(ty), GEMV_MAX_ROWS, "{ty:?}");
+        assert!(gemv_name(ty, GEMV_MAX_ROWS).is_ok(), "{ty:?} m=4");
+        assert!(gemv_name(ty, GEMV_MAX_ROWS + 1).is_err(), "{ty:?} m=5");
+    }
+}
+
+/// Wide quantized GEMVs (`m = 5..=8`) match single-row `m = 1` bit-for-bit
+/// across `Q4_K`, `Q5_K`, `Q6_K`, `Q2_K`, and `IQ2_XXS`.
+#[test]
+fn wide_gemv_quantized_rows_match_one_row() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(84);
+    let (cols, rows) = (1024usize, 72usize);
+    let x = f32s(&mut rng, GEMV_MAX_ROWS_WIDE * cols, -1.0, 1.0);
+    let tx = tensor(&ctx, &x);
+    for ty in
+        [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q2K, GgmlType::Iq2Xxs]
+    {
+        let raw = random_blocks(&mut rng, ty, rows * cols);
+        let w = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
+        let mut single = Vec::with_capacity(GEMV_MAX_ROWS_WIDE);
+        for i in 0..GEMV_MAX_ROWS_WIDE {
+            let xi = tx.view(i * cols, &[cols]).unwrap();
+            let yi = zeros(&ctx, rows);
+            run(&ctx, |p| gemv(&ctx, p, &w, &xi, &yi, 1).unwrap());
+            single.push(yi.to_f32().unwrap());
+        }
+        for m in (GEMV_MAX_ROWS + 1)..=GEMV_MAX_ROWS_WIDE {
+            let ym = zeros(&ctx, m * rows);
+            run(&ctx, |p| gemv(&ctx, p, &w, &tx, &ym, m).unwrap());
+            let got = ym.to_f32().unwrap();
+            for i in 0..m {
+                assert!(
+                    got[i * rows..(i + 1) * rows]
+                        .iter()
+                        .zip(&single[i])
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{ty:?} m={m} row={i}"
+                );
+            }
+        }
+    }
+}

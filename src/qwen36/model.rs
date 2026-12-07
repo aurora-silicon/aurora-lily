@@ -88,6 +88,13 @@ pub(crate) fn row_chunks(
     (0..m).step_by(max_chunk).map(move |off| (off, (m - off).min(max_chunk)))
 }
 
+/// Whether `m` rows should use the 4-row K-split Qwen3.6 GEMVs
+/// (`gemv_q8_0_k4096` / `gemv_k2048`) rather than falling through to the
+/// single-read 8-row `glm53::gemv_sets` kernels (`gemv_sets_chunked`).
+pub(crate) fn use_narrow_gemv(m: usize, ty: GgmlType) -> bool {
+    m <= MAX_ROWS || g::gemv_max_rows(ty) <= MAX_ROWS
+}
+
 /// Runs `g::gemv_sets` over `m` rows, chunking into disjoint slices of at most
 /// `g::gemv_max_rows(ty)` rows when `m` exceeds the kernel's row ceiling so
 /// every row keeps bit-exact `m = 1` summation order.
@@ -2004,7 +2011,14 @@ impl Qwen36Model {
     ) -> Result<()> {
         ensure!(!sets.is_empty(), "projection of 0 sets");
         if m <= verify_rows {
-            if sets.len() == 1 && k::gemv_q8_0_k4096_takes(sets[0].0) {
+            // The K-split Q8_0/F32 GEMVs only cover 1..=4 rows; for m > 4 over
+            // weight types with 8-row single-read GEMV kernels, fall through to
+            // `gemv_sets_chunked` so m = 5..8 reads weights once and m = 9..16
+            // reads them twice instead of four times.
+            if sets.len() == 1
+                && k::gemv_q8_0_k4096_takes(sets[0].0)
+                && use_narrow_gemv(m, sets[0].0.ty)
+            {
                 let (w, y) = sets[0];
                 if m <= MAX_ROWS {
                     return k::gemv_q8_0_k4096(ctx, pass, w, x, y, m);
@@ -2016,7 +2030,9 @@ impl Qwen36Model {
                 }
                 return Ok(());
             }
-            if sets.iter().all(|(w, _)| k::gemv_k2048_takes(w)) {
+            if sets.iter().all(|(w, _)| k::gemv_k2048_takes(w))
+                && sets.iter().any(|(w, _)| use_narrow_gemv(m, w.ty))
+            {
                 if m <= MAX_ROWS {
                     return k::gemv_k2048(ctx, pass, sets, x, m);
                 }

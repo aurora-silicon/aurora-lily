@@ -494,22 +494,37 @@ fn mtp_sel_rows_chains_dense_window_across_steps() {
     }
 }
 
-/// Greedy chained proposal filtering stops once cumulative probability drops
-/// below `min_prob`, while stochastic sampling keeps the full chain for exact
-/// Leviathan-Chen speculative verification.
+/// Greedy chained proposal filtering gates slot 0 on `min_prob` (0.30 default),
+/// keeps chained slots `j >= 1` while `cum_prob >= 0.12` and `p >= 0.20`, and
+/// keeps the full chain under stochastic sampling for exact Leviathan-Chen
+/// speculative verification.
 #[test]
 fn filter_proposals_gates_cumulative_greedy_and_keeps_stochastic() {
     use super::super::engine::filter_proposals;
     let ids = [10, 20, 30, 40];
     let probs = [0.8, 0.5, 0.5, 0.9];
-    // Cumulative products: 0.8, 0.4, 0.2, 0.18.
-    assert_eq!(filter_proposals(&ids, &probs, 0.3, false), vec![10, 20]);
-    assert_eq!(filter_proposals(&ids, &probs, 0.0, false), vec![10, 20, 30, 40]);
-    assert_eq!(filter_proposals(&ids, &probs, 1.5, false), Vec::<u32>::new());
+    // Cumulative products: 0.80, 0.40, 0.20, 0.18; all slots >= 0.20 and
+    // chained cumulative products >= 0.12, so all 4 stay kept.
+    assert_eq!(filter_proposals(&ids, &probs, 0.3, false), vec![10, 20, 30, 40]);
+    // Chained cumulative drop below 0.12 cuts at slot 2 (0.8 * 0.5 * 0.25 = 0.10).
+    assert_eq!(
+        filter_proposals(&ids, &[0.8, 0.5, 0.25, 0.9], 0.3, false),
+        vec![10, 20]
+    );
+    // Low-confidence per-slot tail (p = 0.18 < 0.20) drops even when
+    // cum_prob = 0.9 * 0.18 = 0.162 >= 0.12.
+    assert_eq!(filter_proposals(&ids, &[0.9, 0.18, 0.9, 0.9], 0.3, false), vec![10]);
+    // Slot 0 keeps the stricter 0.30 gate.
     assert_eq!(
         filter_proposals(&ids, &[0.25, 0.99, 0.99, 0.99], 0.3, false),
         Vec::<u32>::new()
     );
+    // Threshold disabled (0.0) keeps even low-probability tails.
+    assert_eq!(
+        filter_proposals(&ids, &[0.1, 0.1, 0.1, 0.1], 0.0, false),
+        vec![10, 20, 30, 40]
+    );
+    assert_eq!(filter_proposals(&ids, &probs, 1.5, false), Vec::<u32>::new());
     assert_eq!(filter_proposals(&ids, &probs, 1.5, true), vec![10, 20, 30, 40]);
 }
 

@@ -724,8 +724,8 @@ impl Gemma4Model {
             }
             return Ok(());
         }
-        // Q5_K projections over int8 activations (chunked to MAX_ROWS = 4 per
-        // dispatch for wide verify passes so every row matches m = 1 bit-exact).
+        // Q5_K projections over int8 activations (chunked to GEMV_MAX_ROWS_WIDE = 8
+        // per dispatch for wide verify passes so every row matches m = 1 bit-exact).
         let cols = sets[0].0.cols;
         if self.q8x
             && cols.is_multiple_of(256)
@@ -740,7 +740,7 @@ impl Gemma4Model {
                 pass.memory_barrier()?;
             }
             let ds_stride = cols / 16;
-            for (c0, rows) in row_chunks(m, MAX_ROWS) {
+            for (c0, rows) in row_chunks(m, k::GEMV_MAX_ROWS_WIDE) {
                 let xq8 = sc.xq8.view(c0 * cols, &[rows * cols])?;
                 let xds = sc.xds.view(c0 * ds_stride, &[rows * ds_stride])?;
                 for group in sets.chunks(4) {

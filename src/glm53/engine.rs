@@ -271,10 +271,25 @@ impl Glm53Model {
 /// raw C 45.2 -> 45.8, chat prose 43.1 -> 44.0, chat code unchanged (48.1).
 const DRAFT_MIN_PROB: f32 = 0.3;
 
+/// Marginal probability floors for chained greedy drafts (`j >= 1`).
+///
+/// Stepping from `m = 1` to `m = 2` verify rows (`j == 0`) carries a ~24%
+/// step-time jump (M5 Max: ~28 -> ~37 ms), so the first draft keeps
+/// [`DRAFT_MIN_PROB`] (`0.30`). Once the verify pass already runs `m >= 2`,
+/// each additional chained draft (`j >= 1`, e.g. `m = 2 -> m = 3..4`) only
+/// adds ~4–7% marginal verify cost now that `Q2_K`/`IQ2_XXS` weights read
+/// once for up to 8 rows, and `encode_mtp_chain` has already paid the draft
+/// cost. Chained slots therefore gate on `cum_prob >= 0.12` together with a
+/// per-slot floor `p >= 0.20` so low-confidence tail guesses still drop.
+const CHAIN_MIN_CUM_PROB: f32 = 0.12;
+const CHAIN_MIN_SLOT_PROB: f32 = 0.20;
+
 /// Selects the kept prefix of chained MTP proposals: under stochastic
 /// sampling (`T > 0`) keeps the full chain so Leviathan-Chen speculative
-/// sampling retains full acceptance; under greedy decoding keeps slot `i`
-/// while the cumulative probability `prod(p_0..=p_i) >= min_prob`.
+/// sampling retains full acceptance; under greedy decoding (when
+/// `min_prob > 0.0`) gates slot `0` on `p_0 >= min_prob` and chained slots
+/// `j >= 1` on `prod(p_0..=p_j) >= min_prob.min(CHAIN_MIN_CUM_PROB)` and
+/// `p_j >= min_prob.min(CHAIN_MIN_SLOT_PROB)`.
 pub(crate) fn filter_proposals(
     ids: &[u32],
     probs: &[f32],
@@ -283,10 +298,17 @@ pub(crate) fn filter_proposals(
 ) -> Vec<u32> {
     let mut out = Vec::with_capacity(ids.len());
     let mut cum_prob = 1.0f32;
-    for (&id, &p) in ids.iter().zip(probs) {
-        if !stochastic {
+    let chain_cum_floor = min_prob.min(CHAIN_MIN_CUM_PROB);
+    let chain_slot_floor = min_prob.min(CHAIN_MIN_SLOT_PROB);
+    for (j, (&id, &p)) in ids.iter().zip(probs).enumerate() {
+        if !stochastic && min_prob > 0.0 {
             cum_prob *= p;
-            if cum_prob < min_prob {
+            let keep = if j == 0 {
+                cum_prob >= min_prob
+            } else {
+                cum_prob >= chain_cum_floor && p >= chain_slot_floor
+            };
+            if !keep {
                 break;
             }
         }
