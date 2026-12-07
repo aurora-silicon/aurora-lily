@@ -1345,6 +1345,26 @@ impl Load<'_> {
         let c = self.cfg;
         let q_rows = 2 * c.num_attention_heads * c.head_dim;
         let kv = c.num_key_value_heads * c.head_dim;
+        let iq_name = n("indexer.q_proj");
+        let ik_name = n("indexer.k_proj");
+        let tq = self.g.require(&iq_name)?;
+        let tk = self.g.require(&ik_name)?;
+        let qk_proj = if tq.ty == tk.ty && tq.row_len() == tk.row_len() {
+            let mut raw = Vec::with_capacity(usize::try_from(tq.bytes + tk.bytes)?);
+            raw.extend_from_slice(&self.g.read_bytes(tq.offset, tq.bytes as usize)?);
+            raw.extend_from_slice(&self.g.read_bytes(tk.offset, tk.bytes as usize)?);
+            LinearWeights::Gguf(GgufLinear {
+                parts: vec![QWeight::from_bytes(
+                    self.ctx,
+                    &raw,
+                    tq.ty,
+                    tq.row_len(),
+                    tq.rows() + tk.rows(),
+                )?],
+            })
+        } else {
+            self.m.lin(&[&iq_name, &ik_name])?
+        };
         Ok(AttnWeights {
             q_proj: qkv_proj.view_rows(0, q_rows)?,
             k_proj: qkv_proj.view_rows(q_rows, kv)?,
@@ -1354,7 +1374,7 @@ impl Load<'_> {
             k_norm: norm(self.ctx, self.g, &n("attn_k_norm"))?,
             o_proj: self.m.lin(&[&n("attn_output")])?,
             indexer: IndexerWeights {
-                qk_proj: self.m.lin(&[&n("indexer.q_proj"), &n("indexer.k_proj")])?,
+                qk_proj,
                 q_norm: norm(self.ctx, self.g, &n("indexer.q_norm"))?,
                 k_norm: norm(self.ctx, self.g, &n("indexer.k_norm"))?,
             },
@@ -2246,6 +2266,42 @@ pub fn load(
     let ane_surface_bytes = ane_prefill.as_ref().map_or(0u64, |a| a.surface_bytes);
     #[cfg(not(target_os = "linux"))]
     let ane_surface_bytes = 0u64;
+    #[cfg(target_os = "linux")]
+    let mut allow_draft_head = if loads_mtp
+        && let Ok(t) = g.require("output.weight")
+        && matches!(
+            t.ty,
+            GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Bf16 | GgmlType::F16
+        )
+        && t.row_len().is_multiple_of(64)
+        && (t.ty != GgmlType::Q6K || t.row_len().is_multiple_of(256))
+    {
+        if let Some(limit) = memory_limit {
+            let store = GgufExpertStore::open(&g, config)?;
+            let fixed = base_resident_bytes
+                .saturating_add(scratch_reserve)
+                .saturating_add(plan_session);
+            let avail = limit.saturating_sub(fixed);
+            // Under tight SSD expert streaming (< 70% experts resident), keep
+            // the 4-bit draft head's ~270 MiB for extra resident experts.
+            avail.saturating_mul(10) >= store.total_expert_bytes().saturating_mul(7)
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    #[cfg(target_os = "linux")]
+    let draft_head_bytes = if allow_draft_head
+        && let Ok(t) = g.require("output.weight")
+    {
+        (t.rows() * (t.row_len() / 2) + t.rows() * (t.row_len() / 64) * 4) as u64
+    } else {
+        0
+    };
+    #[cfg(not(target_os = "linux"))]
+    let draft_head_bytes = 0u64;
+    let base_resident_bytes = base_resident_bytes.saturating_add(draft_head_bytes);
     let mut resident_bytes = base_resident_bytes.saturating_add(ane_surface_bytes);
 
     let plan_buckets =
@@ -2386,6 +2442,11 @@ pub fn load(
             };
             let chosen: usize = bucket_slots.iter().sum();
             let total_slices = config.num_hidden_layers * config.num_experts;
+            #[cfg(target_os = "linux")]
+            {
+                allow_draft_head &=
+                    chosen.saturating_mul(10) >= total_slices.saturating_mul(7);
+            }
             let slab_bytes: u64 = bucket_slots
                 .iter()
                 .zip(store.buckets())
@@ -2505,7 +2566,7 @@ pub fn load(
         };
         layers.push(l.layer(il, *kind, ple, cached_trunk)?);
     }
-    let mtp = match (&config.mtp, with_mtp) {
+    let mut mtp = match (&config.mtp, with_mtp) {
         (Some(_), true) => Some(Box::new(l.mtp(config.num_hidden_layers)?)),
         _ => None,
     };
@@ -2549,6 +2610,29 @@ pub fn load(
     };
     let lm_head = mapped.lin(&["output.weight"])?;
     lm_head.expect_features(config.vocab_size, config.hidden_size, "output")?;
+    #[cfg(target_os = "linux")]
+    if allow_draft_head
+        && let (Some(mtp), LinearWeights::Gguf(g)) = (mtp.as_mut(), &lm_head)
+        && mtp.lm_head.is_none()
+        && g.parts.len() == 1
+    {
+        let p = &g.parts[0];
+        if matches!(
+            p.ty,
+            GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Bf16 | GgmlType::F16
+        ) && p.cols.is_multiple_of(64)
+            && (p.ty != GgmlType::Q6K || p.cols.is_multiple_of(256))
+        {
+            let draft_bytes =
+                (p.rows * (p.cols / 2) + p.rows * (p.cols / 64) * 4) as u64;
+            let margin = if expert_cache.is_some() { 256 << 20 } else { 512 << 20 };
+            if probe_gpu_headroom(ctx, draft_bytes + margin).is_ok() {
+                mtp.lm_head = Some(LinearWeights::Affine(
+                    crate::kernels::qwen_gguf::quantize_affine_q4_g64(ctx, p)?,
+                ));
+            }
+        }
+    }
     let final_mixer = l.hc("", "output_hc", false)?;
     drop(mapped);
     let slab =

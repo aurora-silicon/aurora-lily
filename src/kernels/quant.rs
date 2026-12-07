@@ -217,7 +217,7 @@ pub fn gemv_quant(
     #[cfg(target_os = "linux")]
     {
         if w.bits == 4 {
-            return gemv_q4_rows(ctx, pass, w, x, y, n, k);
+            return gemv_q4_rows(ctx, pass, w, x, y, n, k, None);
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -260,6 +260,7 @@ fn gemv_q4_rows(
     y: &Tensor,
     n: usize,
     k: usize,
+    indirect: Option<&Tensor>,
 ) -> Result<()> {
     let (lanes_log2, rows) = rows_layout(w);
     let fn_name = match (y.dtype(), rows) {
@@ -270,7 +271,73 @@ fn gemv_q4_rows(
         _ => anyhow::bail!("gemv output must be BF16 or F32"),
     };
     let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
+    let bindings = [
+        w.codes.binding(),
+        w.scales.binding(),
+        w.biases.binding(),
+        x.binding(),
+        y.binding(),
+    ];
+    let p_k = u32_bytes(k);
+    let p_n = u32_bytes(n);
+    let p_gs = u32_bytes(w.group_size);
+    let p_ls = u32_bytes(lanes_log2);
+    let params: [&[u8]; 4] = [&p_k, &p_n, &p_gs, &p_ls];
+    let grid = rows_grid(n, lanes_log2, rows);
+    if let Some(ind) = indirect {
+        let Grid::Threadgroups { groups, threadgroup } = grid else {
+            unreachable!("rows_grid always returns Threadgroups");
+        };
+        return pass.dispatch_indirect_at(
+            &pipeline,
+            &bindings,
+            &params,
+            ind.binding(),
+            groups,
+            threadgroup,
+        );
+    }
+    pass.dispatch_at(&pipeline, &bindings, &params, grid)
+}
+
+/// Workgroup count on the X axis for [`gemv_quant_indirect`].
+#[cfg(target_os = "linux")]
+pub fn gemv_quant_groups_x(w: &QuantWeights) -> Result<usize> {
+    let (n, _) = check_quant(w)?;
+    if w.bits == 4 {
+        let (lanes_log2, rows) = rows_layout(w);
+        let Grid::Threadgroups { groups, .. } = rows_grid(n, lanes_log2, rows) else {
+            unreachable!();
+        };
+        Ok(groups.0)
+    } else {
+        Ok(n)
+    }
+}
+
+/// Single-row affine GEMV dispatched via a GPU indirect command buffer.
+#[cfg(target_os = "linux")]
+pub fn gemv_quant_indirect(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QuantWeights,
+    x: &Tensor,
+    y: &Tensor,
+    indirect: &Tensor,
+) -> Result<()> {
+    let (n, k) = check_quant(w)?;
+    ensure!(x.numel() == k, "x numel {} != K {k}", x.numel());
+    ensure!(y.numel() == n, "y numel {} != N {n}", y.numel());
+    if w.bits == 4 {
+        return gemv_q4_rows(ctx, pass, w, x, y, n, k, Some(indirect));
+    }
+    let fn_name = match y.dtype() {
+        DType::BF16 => "gemv_q8_bf16",
+        DType::F32 => "gemv_q8_bf16_f32out",
+        _ => anyhow::bail!("gemv output must be BF16 or F32"),
+    };
+    let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_indirect_at(
         &pipeline,
         &[
             w.codes.binding(),
@@ -279,13 +346,10 @@ fn gemv_q4_rows(
             x.binding(),
             y.binding(),
         ],
-        &[
-            &u32_bytes(k),
-            &u32_bytes(n),
-            &u32_bytes(w.group_size),
-            &u32_bytes(lanes_log2),
-        ],
-        rows_grid(n, lanes_log2, rows),
+        &[&u32_bytes(k), &u32_bytes(w.group_size)],
+        indirect.binding(),
+        (n, 1, 1),
+        (32, 1, 1),
     )
 }
 
@@ -316,7 +380,7 @@ pub fn gemv_quant_sets(
         for group in same.chunks(if fused { SETS_MAX } else { 1 }) {
             match group {
                 [(w, y)] => gemv_quant(ctx, pass, w, x, y)?,
-                _ => gemv_sets_dispatch(ctx, pass, x, group)?,
+                _ => gemv_sets_dispatch(ctx, pass, x, group, None)?,
             }
         }
     }
@@ -413,6 +477,7 @@ fn gemv_sets_dispatch(
     pass: &ComputePass<'_>,
     x: &Tensor,
     sets: &[(&QuantWeights, &Tensor)],
+    indirect: Option<&Tensor>,
 ) -> Result<()> {
     let (k, bits) = (sets[0].0.in_features(), sets[0].0.bits);
     ensure!(x.numel() == k, "x numel {} != K {k}", x.numel());
@@ -435,7 +500,49 @@ fn gemv_sets_dispatch(
     let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
     let params = params.map(u32::to_ne_bytes);
     let params: Vec<&[u8]> = params.iter().map(|p| &p[..]).collect();
+    if let Some(ind) = indirect {
+        let Grid::Threadgroups { groups, threadgroup } = grid else {
+            unreachable!("sets_dispatch_args always returns Threadgroups");
+        };
+        return pass.dispatch_indirect_at(
+            &pipeline,
+            &buffers,
+            &params,
+            ind.binding(),
+            groups,
+            threadgroup,
+        );
+    }
     pass.dispatch_at(&pipeline, &buffers, &params, grid)
+}
+
+/// Workgroup count on the X axis for a homogeneous single-dispatch
+/// [`gemv_quant_sets_indirect`] call (up to `SETS_MAX` weights of identical
+/// `bits`, `in_features`, and `group_size`).
+#[cfg(target_os = "linux")]
+pub fn gemv_quant_sets_groups_x(
+    x: &Tensor,
+    sets: &[(&QuantWeights, &Tensor)],
+) -> Result<usize> {
+    let bits = sets[0].0.bits;
+    let layout = (bits == 8).then_some((5, 1));
+    let (_, _, _, grid) = sets_dispatch_args(x, sets, layout)?;
+    let Grid::Threadgroups { groups, .. } = grid else {
+        unreachable!();
+    };
+    Ok(groups.0)
+}
+
+/// Multi-weight affine GEMV dispatched via a GPU indirect command buffer.
+#[cfg(target_os = "linux")]
+pub fn gemv_quant_sets_indirect(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    sets: &[(&QuantWeights, &Tensor)],
+    indirect: &Tensor,
+) -> Result<()> {
+    gemv_sets_dispatch(ctx, pass, x, sets, Some(indirect))
 }
 
 /// Writes `out[N, K] = dequant(W)` in bf16.

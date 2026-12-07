@@ -8,7 +8,8 @@
 #if defined(KERNEL_scatter_kv_bf16_bits) || defined(KERNEL_sdpa_decode_split64_bf16_bits) || \
     defined(KERNEL_sdpa_decode_combine_bits) || defined(KERNEL_sdpa_decode_combine_gate_bits) || \
     defined(KERNEL_sdpa_decode_combine_bf16_gate_bits) || \
-    defined(KERNEL_sdpa_prefill_rows) || defined(KERNEL_sdpa_prefill_tiled)
+    defined(KERNEL_sdpa_prefill_rows) || defined(KERNEL_sdpa_prefill_tiled) || \
+    defined(KERNEL_sdpa_rows_split_q8) || defined(KERNEL_sdpa_rows_split_combine_bits)
 #define LILY_BF16_BITS
 #endif
 #include "common.glsl"
@@ -173,7 +174,7 @@ void main() {
 
 // --- Decode-step Q and K prep --------------------------------------------------
 #if defined(KERNEL_q_norm_rope_split_decode_bf16) || defined(KERNEL_k_norm_rope_scatter_decode_bf16) || \
-    defined(KERNEL_k_norm_rope_scatter_decode_q8)
+    defined(KERNEL_k_norm_rope_scatter_decode_q8) || defined(KERNEL_attn_qkv_qsa_prep_q8)
 shared float partial[8];
 shared float inv_rms;
 shared uint16_t normed[256];
@@ -276,6 +277,118 @@ void main() {
     I8(arg(2) + cache_row * D).v[tid] = kv_q8(bf16_value(roped[tid]), scale);
     if (thread_index_in_simdgroup == 0) {
         U16(arg(3) + 2 * (cache_row * (D / KV_Q8_GROUP))).v[tid / KV_Q8_GROUP] = uint16_t(scale);
+    }
+}
+#endif
+
+// Fused Q/K/V + QSA indexer prep for D = 256 Q8 KV-cache decode & verify:
+// combines `q_norm_rope_split_decode_bf16`, `k_norm_rope_scatter_decode_q8`,
+// `scatter_kv_q8`, `qsa_prep_q_bf16`, and `qsa_scatter_keys_bf16` into one
+// `(nq + 2 * nkv + n_idx + 1, m, 1)` x `256` dispatch (zero inter-WG
+// divergence, bit-identical arithmetic).
+// Buffers: 0 qg, 1 q_norm, 2 q_out, 3 gate_out, 4 k_new, 5 k_norm, 6 k_vals,
+//          7 k_scales, 8 v_new, 9 v_vals, 10 v_scales, 11 idx_qk,
+//          12 idx_q_norm, 13 idx_q_out, 14 idx_keys.
+// Params: 15 D, 16 idx_D, 17 rot, 18 base_pos, 19 theta, 20 eps, 21 max_seq,
+//         22 rope_delta, 23 nq, 24 nkv, 25 n_idx.
+#ifdef KERNEL_attn_qkv_qsa_prep_q8
+shared uint16_t roped_fused[256];
+void main() {
+    const uint D = arg_u32(15), idx_D = arg_u32(16), rot = arg_u32(17);
+    const uint base_pos = arg_u32(18);
+    const float theta = arg_f32(19), eps = arg_f32(20);
+    const uint max_seq = arg_u32(21);
+    const int rope_delta = arg_i32(22);
+    const uint nq = arg_u32(23), nkv = arg_u32(24), n_idx = arg_u32(25);
+    const uint wg = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint pos = base_pos + row;
+    const uint tid = thread_index_in_threadgroup;
+
+    if (wg < nq) {
+        const uint head = wg;
+        const uint q_idx = row * nq + head;
+        U16 qg = U16(arg(0) + 2u * (uint64_t(q_idx) * 2u * D));
+        U16 q = U16(arg(2) + 2u * (uint64_t(q_idx) * D));
+        U16 gate = U16(arg(3) + 2u * (uint64_t(q_idx) * D));
+        const float value = bf16_value(qg.v[tid]);
+        gate.v[tid] = qg.v[D + tid];
+        prep_norm(value, U16(arg(1)), D, eps);
+#define FQ_AT(i) q.v[i]
+        PREP_ROPE(FQ_AT)
+        return;
+    }
+    if (wg < nq + nkv) {
+        const uint head = wg - nq;
+        const uint k_idx = row * nkv + head;
+        U16 k = U16(arg(4) + 2u * (uint64_t(k_idx) * D));
+        const uint64_t cache_row = uint64_t(head) * max_seq + pos;
+        prep_norm(bf16_value(k.v[tid]), U16(arg(5)), D, eps);
+#define FK_AT(i) roped_fused[i]
+        PREP_ROPE(FK_AT)
+        barrier();
+        uint scale;
+        I8(arg(6) + cache_row * D).v[tid] = kv_q8(bf16_value(roped_fused[tid]), scale);
+        if (thread_index_in_simdgroup == 0u) {
+            U16(arg(7) + 2u * (cache_row * (D / KV_Q8_GROUP))).v[tid / KV_Q8_GROUP] = uint16_t(scale);
+        }
+        return;
+    }
+    if (wg < nq + 2u * nkv) {
+        const uint head = wg - (nq + nkv);
+        const uint v_idx = row * nkv + head;
+        const uint64_t cache_row = uint64_t(head) * max_seq + pos;
+        uint scale;
+        I8(arg(9) + cache_row * D).v[tid] = kv_q8(bf16_value(U16(arg(8) + 2u * (uint64_t(v_idx) * D)).v[tid]), scale);
+        if (thread_index_in_simdgroup == 0u) {
+            U16(arg(10) + 2u * (cache_row * (D / KV_Q8_GROUP))).v[tid / KV_Q8_GROUP] = uint16_t(scale);
+        }
+        return;
+    }
+    if (wg < nq + 2u * nkv + n_idx) {
+        const uint h = wg - (nq + 2u * nkv);
+        const uint seg = row * n_idx + h;
+        U16 src = U16(arg(11) + 2u * (uint64_t(row) * (n_idx + 1u) * idx_D + uint64_t(h) * idx_D));
+        U16 dst = U16(arg(13) + 2u * uint64_t(seg) * idx_D);
+        U16 w = U16(arg(12));
+        const float val = tid < idx_D ? bf16_value(src.v[tid]) : 0.0;
+        precise float acc = subgroupAdd(val * val);
+        if (thread_index_in_simdgroup == 0u) partial[simdgroup_index_in_threadgroup] = acc;
+        barrier();
+        if (tid == 0u) {
+            precise float total = 0.0;
+            const uint sgs = (idx_D + 31u) / 32u;
+            for (uint i = 0u; i < sgs; ++i) total += partial[i];
+            inv_rms = inversesqrt(total / float(idx_D) + eps);
+        }
+        barrier();
+        if (tid < idx_D) {
+            precise float n = val * inv_rms * (1.0 + bf16_value(w.v[tid]));
+            normed[tid] = bf16_bits(n);
+        }
+        barrier();
+        if (tid < idx_D) {
+            const uint half_rot = rot / 2u;
+            if (tid < half_rot) {
+                precise float angle = rope_position(pos, rope_delta) * pow(theta, -2.0 * float(tid) / float(rot));
+                precise float c = bf16_value(bf16_bits(cos(angle)));
+                precise float s = bf16_value(bf16_bits(sin(angle)));
+                precise float l = bf16_value(normed[tid]);
+                precise float hi_v = bf16_value(normed[half_rot + tid]);
+                precise float lc = l * c, hs = hi_v * s, hc = hi_v * c, ls = l * s;
+                precise float lo = bf16_value(bf16_bits(lc)) - bf16_value(bf16_bits(hs));
+                precise float hi = bf16_value(bf16_bits(hc)) + bf16_value(bf16_bits(ls));
+                dst.v[tid] = bf16_bits(lo);
+                dst.v[half_rot + tid] = bf16_bits(hi);
+            } else if (tid >= rot) {
+                dst.v[tid] = normed[tid];
+            }
+        }
+        return;
+    }
+    if (tid < idx_D) {
+        U16(arg(14) + 2u * uint64_t(pos) * idx_D).v[tid] =
+            U16(arg(11) + 2u * (uint64_t(row) * (n_idx + 1u) * idx_D + uint64_t(n_idx) * idx_D)).v[tid];
     }
 }
 #endif
@@ -676,6 +789,41 @@ void main() {
 }
 #endif
 
+// Non-matrix-unit (LILY_BF16_BITS) combine for `sdpa_rows_split_q8`: reduces
+// `splits` key tiles of `split_keys` keys into BF16 `out [M, nq, 256]`.
+// Guards `st.y > 0.0` so empty causal splits past `base_len + row` need not
+// zero their partial buffer.
+#ifdef KERNEL_sdpa_rows_split_combine_bits
+void main() {
+    const uint base_len = arg_u32(2), M = arg_u32(3), nq = arg_u32(4);
+    const uint splits = arg_u32(5), split_keys = arg_u32(6);
+    const uint hq = threadgroup_position_in_grid.x, row = threadgroup_position_in_grid.y;
+    const uint d4 = thread_index_in_threadgroup;
+    const uint n = min(splits, (base_len + M + split_keys - 1u) / split_keys);
+    const uint first = (row * nq + hq) * splits;
+    F32 stats = F32(arg(0) + 4u * (uint64_t(M * nq * splits) * 256u));
+    float m = NEG_INFINITY;
+    for (uint s = 0u; s < n; ++s) m = max(m, stats.v[2u * (first + s)]);
+    float l = 0.0;
+    vec4 acc = vec4(0.0);
+    F32x4 part = F32x4(arg(0));
+    for (uint s = 0u; s < n; ++s) {
+        const float sm = stats.v[2u * (first + s)];
+        const float sl = stats.v[2u * (first + s) + 1u];
+        if (sl > 0.0) {
+            const float w = exp(sm - m);
+            l += w * sl;
+            acc += w * part.v[(first + s) * 64u + d4];
+        }
+    }
+    const vec4 r = acc / l;
+    const uint64_t o_row = arg(1) + 2u * (uint64_t(row * nq + hq) * 256u);
+    U32x2(o_row).v[d4] = uvec2(
+        uint(bf16_bits(r.x)) | (uint(bf16_bits(r.y)) << 16u),
+        uint(bf16_bits(r.z)) | (uint(bf16_bits(r.w)) << 16u));
+}
+#endif
+
 // --- Decode attention ------------------------------------------------------------
 
 // Single-token GQA SDPA with one threadgroup per query head.
@@ -752,6 +900,9 @@ void main() {
 #define KERNEL_sdpa_decode_split_bf16
 #elif defined(KERNEL_sdpa_decode_split64_q8)
 #define SDPA_SPLIT 64
+#define KERNEL_sdpa_decode_split_q8
+#elif defined(KERNEL_sdpa_decode_single_q8_gate)
+#define SDPA_SPLIT 256
 #define KERNEL_sdpa_decode_split_q8
 #else
 #define SDPA_SPLIT 256
@@ -900,23 +1051,28 @@ void main() {
 #endif
 
 // sdpa_decode_split_bf16 over a q8 cache (D = 256: lane l holds dims
-// 8l..8l+7, inside group l / 4).
+// 8l..8l+7, inside group l / 4). When compiled as
+// `sdpa_decode_single_q8_gate` (`len <= 256`), normalizes and applies the
+// BF16 output gate directly in one pass without partials/stats traffic.
 #ifdef KERNEL_sdpa_decode_split_q8
 shared float scores[SDPA_SPLIT];
-shared float q_s[TG];
 shared float part[TG / 32];
-shared float red;
+shared float part_sum[TG / 32];
 shared float v_stage[(TG / 32) * 256];
 void main() {
+#ifdef KERNEL_sdpa_decode_single_q8_gate
+    uint D = arg_u32(7), max_seq = arg_u32(8), len = arg_u32(9), group = arg_u32(10);
+    float scale = arg_f32(11);
+#else
     uint D = arg_u32(7), max_seq = arg_u32(8), len = arg_u32(9), splits = arg_u32(10), group = arg_u32(11);
     float scale = arg_f32(12);
+    F32 stats = F32(arg(6));
+#endif
     uvec2 tg = threadgroup_position_in_grid.xy;
     uint tid = thread_index_in_threadgroup;
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    F32 stats = F32(arg(6));
 
     uint hq = tg.x;
-    uint split = tg.y;
     uint groups = D / KV_Q8_GROUP;
     uint64_t head_row = uint64_t(hq / group) * max_seq;
     // This lane's eight bytes of a head's row t: k_head.v[t * D / 8].
@@ -924,6 +1080,11 @@ void main() {
     U32x2 v_head = U32x2(arg(3) + head_row * D + lane * 8);
     F16 ks_head = F16(arg(2) + 2 * (head_row * groups));
     F16 vs_head = F16(arg(4) + 2 * (head_row * groups));
+#ifdef KERNEL_sdpa_decode_single_q8_gate
+    uint base = 0u;
+    uint count = len;
+#else
+    uint split = tg.y;
     uint base = split * SDPA_SPLIT;
     uint count = base < len ? min(uint(SDPA_SPLIT), len - base) : 0;
 
@@ -934,13 +1095,12 @@ void main() {
         }
         return;
     }
+#endif
 
-    if (tid < D) q_s[tid] = bf16_value(U16(arg(0)).v[hq * D + tid]);
-    barrier();
-
+    const uvec4 qv = U32x4(arg(0) + 2u * (uint64_t(hq) * D + uint64_t(lane) * 8u)).v[0];
+    vec4 qa = bf4(qv.xy);
+    vec4 qb = bf4(qv.zw);
     float local_max = NEG_INFINITY;
-    vec4 qa = vec4(q_s[lane * 8], q_s[lane * 8 + 1], q_s[lane * 8 + 2], q_s[lane * 8 + 3]);
-    vec4 qb = vec4(q_s[lane * 8 + 4], q_s[lane * 8 + 5], q_s[lane * 8 + 6], q_s[lane * 8 + 7]);
     for (uint p = sg; p < count; p += TG / 32) {
         uint t = base + p;
         uvec2 kq = k_head.v[t * (D / 8)];
@@ -954,13 +1114,8 @@ void main() {
     local_max = subgroupMax(local_max);
     if (lane == 0) part[sg] = local_max;
     barrier();
-    if (tid == 0) {
-        float m = NEG_INFINITY;
-        for (uint i = 0; i < TG / 32; ++i) m = max(m, part[i]);
-        red = m;
-    }
-    barrier();
-    float chunk_max = red;
+    float chunk_max = NEG_INFINITY;
+    for (uint i = 0; i < TG / 32; ++i) chunk_max = max(chunk_max, part[i]);
 
     float e = 0.0;
     if (tid < count) {
@@ -968,16 +1123,16 @@ void main() {
         scores[tid] = e;
     }
     float local_sum = subgroupAdd(e);
+    if (lane == 0) part_sum[sg] = local_sum;
     barrier();
-    if (lane == 0) part[sg] = local_sum;
-    barrier();
+#ifndef KERNEL_sdpa_decode_single_q8_gate
     if (tid == 0) {
         float s = 0.0;
-        for (uint i = 0; i < TG / 32; ++i) s += part[i];
+        for (uint i = 0; i < TG / 32; ++i) s += part_sum[i];
         stats.v[(hq * splits + split) * 2] = chunk_max;
         stats.v[(hq * splits + split) * 2 + 1] = s;
     }
-    barrier();
+#endif
 
     vec4 acc0 = vec4(0.0);
     vec4 acc1 = vec4(0.0);
@@ -993,12 +1148,27 @@ void main() {
         v_stage[sg * D + lane * 8 + 4 + j] = acc1[j];
     }
     barrier();
+#ifdef KERNEL_sdpa_decode_single_q8_gate
+    float sum_l = 0.0;
+    for (uint i = 0; i < TG / 32; ++i) sum_l += part_sum[i];
+    float inv_l = 1.0 / sum_l;
+    U16 gate_row = U16(arg(5) + 2u * (uint64_t(hq) * D));
+    U16 out_row = U16(arg(6) + 2u * (uint64_t(hq) * D));
+    for (uint d = tid; d < D; d += TG) {
+        float acc = 0.0;
+        for (uint s = 0; s < TG / 32; ++s) acc += v_stage[s * D + d];
+        float val = bf16_value(bf16_bits(acc * inv_l));
+        float g = bf16_value(gate_row.v[d]);
+        out_row.v[d] = bf16_bits(val / (1.0 + exp(-g)));
+    }
+#else
     F32 partials = F32(arg(5) + 4 * ((uint64_t(hq) * splits + split) * D));
     for (uint d = tid; d < D; d += TG) {
         float acc = 0.0;
         for (uint s = 0; s < TG / 32; ++s) acc += v_stage[s * D + d];
         partials.v[d] = acc;
     }
+#endif
 }
 #endif
 
@@ -1580,6 +1750,234 @@ void main() {
         U32x4(arg(3) + 2u * uint64_t(t1 * NQ + hq) * D).v[lane] = uvec4(
             pt_pack_bf2(o0.x, o0.y), pt_pack_bf2(o0.z, o0.w),
             pt_pack_bf2(o1.x, o1.y), pt_pack_bf2(o1.z, o1.w));
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Split-K register-tiled causal attention over Q8 KV caches for non-matrix-unit
+// GPUs (M1-M4, RADV): replaces `kv_dequant_q8` + `sdpa_prefill_rows`/`tiled`
+// on small verify/draft batches (`m <= 8`, `D = 256`, `KV_Q8_GROUP = 32`).
+//
+// Splits keys into 64-key tiles across `gl_WorkGroupID.x`, filling the GPU even
+// when `m = 1..4` and `KVH = 2`. Zero shared memory, 2 query rows per subgroup,
+// 4 keys per step, writing unnormalized partials and `(max, sum)` into `scratch`
+// for `sdpa_rows_split_combine_bits`.
+//
+// Buffers: 0 q bf16 [m][NQ][256], 1 k_vals i8 [KVH][max_seq][256],
+//   2 k_scales f16 [KVH][max_seq][8], 3 v_vals i8 [KVH][max_seq][256],
+//   4 v_scales f16 [KVH][max_seq][8], 5 scratch f32.
+// Params: 6 max_seq, 7 base, 8 m, 9 NQ, 10 group, 11 scale, 12 splits.
+// Grid: (splits, KVH, ceil(m / 2)), threadgroup: (32 * group, 1, 1).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_sdpa_rows_split_q8
+void main() {
+    const uint D = 256u;
+    const uint SPLIT_KEYS = 64u;
+    const uint GROUPS = D / KV_Q8_GROUP; // 8
+    const uint max_seq = arg_u32(6), base = arg_u32(7), m = arg_u32(8);
+    const uint NQ = arg_u32(9), group = arg_u32(10);
+    const float scale = arg_f32(11);
+    const uint splits = arg_u32(12);
+
+    const uint split = gl_WorkGroupID.x;
+    const uint kh = gl_WorkGroupID.y;
+    const uint t0 = gl_WorkGroupID.z * 2u;
+    const uint t1 = t0 + 1u;
+    const bool has1 = t1 < m;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    if (sg >= group || split >= splits || t0 >= m) return;
+    const uint hq = kh * group + sg;
+
+    const uint k_start = split * SPLIT_KEYS;
+    const uint k_limit = k_start + SPLIT_KEYS;
+    const uint len0 = base + t0 + 1u;
+    const uint len1 = base + t1 + 1u;
+
+    F32x4 part = F32x4(arg(5));
+    F32 stats = F32(arg(5) + 4u * (uint64_t(m * NQ * splits) * D));
+    const uint slot0 = (t0 * NQ + hq) * splits + split;
+    const uint slot1 = (t1 * NQ + hq) * splits + split;
+
+    if (k_start >= len0 && (!has1 || k_start >= len1)) {
+        if (lane == 0u) {
+            stats.v[2u * slot0] = NEG_INFINITY;
+            stats.v[2u * slot0 + 1u] = 0.0;
+            if (has1) {
+                stats.v[2u * slot1] = NEG_INFINITY;
+                stats.v[2u * slot1 + 1u] = 0.0;
+            }
+        }
+        return;
+    }
+
+    const uvec4 q0 = U32x4(arg(0) + 2u * uint64_t(t0 * NQ + hq) * D).v[lane];
+    const vec4 qa0 = bf4(q0.xy), qb0 = bf4(q0.zw);
+    const uvec4 q1 = U32x4(arg(0) + 2u * uint64_t((has1 ? t1 : t0) * NQ + hq) * D).v[lane];
+    const vec4 qa1 = bf4(q1.xy), qb1 = bf4(q1.zw);
+
+    const uint64_t head_row = uint64_t(kh) * uint64_t(max_seq);
+    const uint g_idx = lane >> 2u;
+    U32x2 k_head = U32x2(arg(1) + head_row * D + lane * 8u);
+    F16 ks_head = F16(arg(2) + 2u * (head_row * GROUPS));
+    U32x2 v_head = U32x2(arg(3) + head_row * D + lane * 8u);
+    F16 vs_head = F16(arg(4) + 2u * (head_row * GROUPS));
+
+    float m0 = NEG_INFINITY, l0 = 0.0;
+    vec4 a0_0 = vec4(0.0), a0_1 = vec4(0.0);
+    float m1 = NEG_INFINITY, l1 = 0.0;
+    vec4 a1_0 = vec4(0.0), a1_1 = vec4(0.0);
+
+    if (k_start < len0) {
+        const uint end0 = min(k_limit, len0);
+        const uint end4 = k_start + ((end0 - k_start) & ~3u);
+
+        for (uint j = k_start; j < end4; j += 4u) {
+            const uvec2 kq0 = k_head.v[j * 32u];
+            const uvec2 kq1 = k_head.v[(j + 1u) * 32u];
+            const uvec2 kq2 = k_head.v[(j + 2u) * 32u];
+            const uvec2 kq3 = k_head.v[(j + 3u) * 32u];
+            const float ks0 = float(ks_head.v[j * GROUPS + g_idx]);
+            const float ks1 = float(ks_head.v[(j + 1u) * GROUPS + g_idx]);
+            const float ks2 = float(ks_head.v[(j + 2u) * GROUPS + g_idx]);
+            const float ks3 = float(ks_head.v[(j + 3u) * GROUPS + g_idx]);
+
+            const vec4 k0a = char4(kq0.x), k0b = char4(kq0.y);
+            const vec4 k1a = char4(kq1.x), k1b = char4(kq1.y);
+            const vec4 k2a = char4(kq2.x), k2b = char4(kq2.y);
+            const vec4 k3a = char4(kq3.x), k3b = char4(kq3.y);
+
+            const float s0_0 = subgroupAdd((dot(k0a, qa0) + dot(k0b, qb0)) * ks0) * scale;
+            const float s0_1 = subgroupAdd((dot(k1a, qa0) + dot(k1b, qb0)) * ks1) * scale;
+            const float s0_2 = subgroupAdd((dot(k2a, qa0) + dot(k2b, qb0)) * ks2) * scale;
+            const float s0_3 = subgroupAdd((dot(k3a, qa0) + dot(k3b, qb0)) * ks3) * scale;
+
+            const float s1_0 = subgroupAdd((dot(k0a, qa1) + dot(k0b, qb1)) * ks0) * scale;
+            const float s1_1 = subgroupAdd((dot(k1a, qa1) + dot(k1b, qb1)) * ks1) * scale;
+            const float s1_2 = subgroupAdd((dot(k2a, qa1) + dot(k2b, qb1)) * ks2) * scale;
+            const float s1_3 = subgroupAdd((dot(k3a, qa1) + dot(k3b, qb1)) * ks3) * scale;
+
+            const uvec2 vq0 = v_head.v[j * 32u];
+            const uvec2 vq1 = v_head.v[(j + 1u) * 32u];
+            const uvec2 vq2 = v_head.v[(j + 2u) * 32u];
+            const uvec2 vq3 = v_head.v[(j + 3u) * 32u];
+            const float vs0 = float(vs_head.v[j * GROUPS + g_idx]);
+            const float vs1 = float(vs_head.v[(j + 1u) * GROUPS + g_idx]);
+            const float vs2 = float(vs_head.v[(j + 2u) * GROUPS + g_idx]);
+            const float vs3 = float(vs_head.v[(j + 3u) * GROUPS + g_idx]);
+
+            const float bm0 = max(max(s0_0, s0_1), max(s0_2, s0_3));
+            const float mn0 = max(m0, bm0);
+            const float cr0 = exp(m0 - mn0);
+            const float w0_0 = exp(s0_0 - mn0);
+            const float w0_1 = exp(s0_1 - mn0);
+            const float w0_2 = exp(s0_2 - mn0);
+            const float w0_3 = exp(s0_3 - mn0);
+            l0 = l0 * cr0 + ((w0_0 + w0_1) + (w0_2 + w0_3));
+            a0_0 *= cr0;
+            a0_1 *= cr0;
+            m0 = mn0;
+
+            const float bm1 = max(max(s1_0, s1_1), max(s1_2, s1_3));
+            const float mn1 = max(m1, bm1);
+            const float cr1 = exp(m1 - mn1);
+            const float w1_0 = exp(s1_0 - mn1);
+            const float w1_1 = exp(s1_1 - mn1);
+            const float w1_2 = exp(s1_2 - mn1);
+            const float w1_3 = exp(s1_3 - mn1);
+            l1 = l1 * cr1 + ((w1_0 + w1_1) + (w1_2 + w1_3));
+            a1_0 *= cr1;
+            a1_1 *= cr1;
+            m1 = mn1;
+
+            {
+                const vec4 va = char4(vq0.x), vb = char4(vq0.y);
+                const float g0 = w0_0 * vs0, g1 = w1_0 * vs0;
+                a0_0 = fma(vec4(g0), va, a0_0); a0_1 = fma(vec4(g0), vb, a0_1);
+                a1_0 = fma(vec4(g1), va, a1_0); a1_1 = fma(vec4(g1), vb, a1_1);
+            }
+            {
+                const vec4 va = char4(vq1.x), vb = char4(vq1.y);
+                const float g0 = w0_1 * vs1, g1 = w1_1 * vs1;
+                a0_0 = fma(vec4(g0), va, a0_0); a0_1 = fma(vec4(g0), vb, a0_1);
+                a1_0 = fma(vec4(g1), va, a1_0); a1_1 = fma(vec4(g1), vb, a1_1);
+            }
+            {
+                const vec4 va = char4(vq2.x), vb = char4(vq2.y);
+                const float g0 = w0_2 * vs2, g1 = w1_2 * vs2;
+                a0_0 = fma(vec4(g0), va, a0_0); a0_1 = fma(vec4(g0), vb, a0_1);
+                a1_0 = fma(vec4(g1), va, a1_0); a1_1 = fma(vec4(g1), vb, a1_1);
+            }
+            {
+                const vec4 va = char4(vq3.x), vb = char4(vq3.y);
+                const float g0 = w0_3 * vs3, g1 = w1_3 * vs3;
+                a0_0 = fma(vec4(g0), va, a0_0); a0_1 = fma(vec4(g0), vb, a0_1);
+                a1_0 = fma(vec4(g1), va, a1_0); a1_1 = fma(vec4(g1), vb, a1_1);
+            }
+        }
+
+        for (uint j = end4; j < end0; ++j) {
+            const uvec2 kq = k_head.v[j * 32u];
+            const float ks = float(ks_head.v[j * GROUPS + g_idx]);
+            const vec4 ka = char4(kq.x), kb = char4(kq.y);
+            const float s0 = subgroupAdd((dot(ka, qa0) + dot(kb, qb0)) * ks) * scale;
+            const float s1 = subgroupAdd((dot(ka, qa1) + dot(kb, qb1)) * ks) * scale;
+            const uvec2 vq = v_head.v[j * 32u];
+            const float vs = float(vs_head.v[j * GROUPS + g_idx]);
+            const vec4 va = char4(vq.x), vb = char4(vq.y);
+
+            const float mn0 = max(m0, s0);
+            const float cr0 = exp(m0 - mn0);
+            const float w0 = exp(s0 - mn0);
+            l0 = l0 * cr0 + w0;
+            a0_0 = fma(vec4(w0 * vs), va, a0_0 * cr0);
+            a0_1 = fma(vec4(w0 * vs), vb, a0_1 * cr0);
+            m0 = mn0;
+
+            const float mn1 = max(m1, s1);
+            const float cr1 = exp(m1 - mn1);
+            const float w1 = exp(s1 - mn1);
+            l1 = l1 * cr1 + w1;
+            a1_0 = fma(vec4(w1 * vs), va, a1_0 * cr1);
+            a1_1 = fma(vec4(w1 * vs), vb, a1_1 * cr1);
+            m1 = mn1;
+        }
+    }
+
+    // Store row t0 partials and stats.
+    if (l0 > 0.0) {
+        part.v[slot0 * 64u + 2u * lane] = a0_0;
+        part.v[slot0 * 64u + 2u * lane + 1u] = a0_1;
+    }
+    if (lane == 0u) {
+        stats.v[2u * slot0] = m0;
+        stats.v[2u * slot0 + 1u] = l0;
+    }
+
+    // Final causal key `len0` belongs only to row t1 when it falls in this split.
+    if (has1) {
+        if (len0 >= k_start && len0 < k_limit) {
+            const uvec2 kq = k_head.v[len0 * 32u];
+            const float ks = float(ks_head.v[len0 * GROUPS + g_idx]);
+            const float s1 = subgroupAdd((dot(char4(kq.x), qa1) + dot(char4(kq.y), qb1)) * ks) * scale;
+            const uvec2 vq = v_head.v[len0 * 32u];
+            const float vs = float(vs_head.v[len0 * GROUPS + g_idx]);
+            const float mn1 = max(m1, s1);
+            const float cr1 = exp(m1 - mn1);
+            const float w1 = exp(s1 - mn1);
+            l1 = l1 * cr1 + w1;
+            a1_0 = fma(vec4(w1 * vs), char4(vq.x), a1_0 * cr1);
+            a1_1 = fma(vec4(w1 * vs), char4(vq.y), a1_1 * cr1);
+            m1 = mn1;
+        }
+        if (l1 > 0.0) {
+            part.v[slot1 * 64u + 2u * lane] = a1_0;
+            part.v[slot1 * 64u + 2u * lane + 1u] = a1_1;
+        }
+        if (lane == 0u) {
+            stats.v[2u * slot1] = m1;
+            stats.v[2u * slot1 + 1u] = l1;
+        }
     }
 }
 #endif

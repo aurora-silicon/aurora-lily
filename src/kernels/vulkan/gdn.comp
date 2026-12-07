@@ -13,7 +13,10 @@
 // Output-gate activation of the gated norms: 0 = SiLU, 1 = sigmoid.
 #define GDN_GATE_SIGMOID 1u
 
-#if defined(KERNEL_gdn_step_gated) || defined(KERNEL_gated_rmsnorm_bf16) || \
+#if defined(KERNEL_gdn_step_gated) || defined(KERNEL_gdn_step_gated_coalesced) || \
+    defined(KERNEL_gdn_step_conv_gated_coalesced) || \
+    defined(KERNEL_gdn_verify_conv_gated_coalesced) || \
+    defined(KERNEL_gated_rmsnorm_bf16) || \
     defined(KERNEL_gated_rmsnorm_bf16_sg128) || defined(KERNEL_gated_rmsnorm_bf16_sg)
 float gate_activation(float gate, uint gate_act) {
     float sig = 1.0 / (1.0 + exp(-gate));
@@ -49,6 +52,489 @@ void main() {
     float gate = bf16_value(U16(arg(8)).v[h * DIM + tid]);
     float act = gate_activation(gate, gate_act);
     U16(arg(10)).v[h * DIM + tid] = bf16_bits(F32(arg(9)).v[tid] * rv * inv_rms * act);
+}
+#endif
+
+// Coalesced single-pass GDN decode step + fused gated RMSNorm (grid (H, 1, 1),
+// threadgroup (512, 1, 1) = 16 subgroups: 4 dv-tiles of 32 columns x 4 K-quarters
+// of 32 rows). Every subgroup reads and writes contiguous 128-byte cache lines
+// along V (`dv = dv_tile * 32 + lane`), eliminating the 2 KiB stride of
+// `gdn_step_regscan` and fusing `gated_rmsnorm_bf16_sg` into the same dispatch.
+// Buffers: 0 q, 1 k, 2 v, 3 a, 4 b, 5 a_log, 6 dt_bias, 7 state, 8 z, 9 norm_w, 10 out.
+// Params: 11 scale, 12 vpk, 13 eps, 14 gate_act.
+#ifdef KERNEL_gdn_step_gated_coalesced
+shared float q_norm_c[DIM];
+shared float k_norm_c[DIM];
+shared float part_q_c[DIM / 32];
+shared float part_k_c[DIM / 32];
+shared float gates_c[4];
+shared float red_c[4][DIM];
+shared float norm_part_c[DIM / 32];
+shared float inv_rms_c;
+void main() {
+    const float scale = arg_f32(11), eps = arg_f32(13);
+    const uint vpk = arg_u32(12), gate_act = arg_u32(14);
+    const uint h = threadgroup_position_in_grid.x;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint hk = h / vpk;
+
+    if (tid < DIM) {
+        const float qv = bf16_value(U16(arg(0)).v[hk * DIM + tid]);
+        const float kv_in = bf16_value(U16(arg(1)).v[hk * DIM + tid]);
+        const float sq = subgroupAdd(qv * qv);
+        const float sk = subgroupAdd(kv_in * kv_in);
+        if (lane == 0u) {
+            part_q_c[sg] = sq;
+            part_k_c[sg] = sk;
+        }
+        q_norm_c[tid] = qv;
+        k_norm_c[tid] = kv_in;
+    }
+    barrier();
+    if (tid == 0u) {
+        float tq = 0.0, tk = 0.0;
+        for (uint i = 0u; i < DIM / 32u; ++i) {
+            tq += part_q_c[i];
+            tk += part_k_c[i];
+        }
+        gates_c[0] = 1.0 / max(sqrt(tq), 1e-12);
+        gates_c[1] = 1.0 / max(sqrt(tk), 1e-12);
+        const float x = bf16_value(U16(arg(3)).v[h]) + bf16_value(U16(arg(6)).v[h]);
+        const float softplus = x > 20.0 ? x : log(1.0 + exp(x));
+        gates_c[2] = exp(-exp(F32(arg(5)).v[h]) * softplus);
+        gates_c[3] = 1.0 / (1.0 + exp(-bf16_value(U16(arg(4)).v[h])));
+    }
+    barrier();
+    if (tid < DIM) {
+        q_norm_c[tid] = q_norm_c[tid] * gates_c[0] * scale;
+        k_norm_c[tid] = k_norm_c[tid] * gates_c[1];
+    }
+    barrier();
+
+    const uint dv_tile = sg >> 2u;   // 0..3
+    const uint k_qtr = sg & 3u;      // 0..3
+    const uint dv = dv_tile * 32u + lane;
+    const uint k_base = k_qtr * 32u;
+    const uint64_t row_base = (uint64_t(h) * DIM + uint64_t(k_base)) * DIM + uint64_t(dv);
+    F32 st = F32(arg(7) + 4u * row_base);
+    const float decay = gates_c[2];
+    const float beta = gates_c[3];
+
+    float s[32];
+    float kv_p = 0.0;
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+        const float sv = st.v[i * DIM] * decay;
+        s[i] = sv;
+        kv_p += k_norm_c[k_base + i] * sv;
+    }
+    red_c[k_qtr][dv] = kv_p;
+    barrier();
+
+    const float kv_all = (red_c[0][dv] + red_c[1][dv]) + (red_c[2][dv] + red_c[3][dv]);
+    const float v_in = bf16_value(U16(arg(2)).v[h * DIM + dv]);
+    const float v_new = (v_in - kv_all) * beta;
+    float o_p = 0.0;
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+        const float sv = s[i] + k_norm_c[k_base + i] * v_new;
+        st.v[i * DIM] = sv;
+        o_p += q_norm_c[k_base + i] * sv;
+    }
+    red_c[k_qtr][dv] = o_p;
+    barrier();
+
+    float rv = 0.0;
+    if (tid < DIM) {
+        const float o = (red_c[0][tid] + red_c[1][tid]) + (red_c[2][tid] + red_c[3][tid]);
+        rv = bf16_value(bf16_bits(o));
+        const float ss = subgroupAdd(rv * rv);
+        if (lane == 0u) norm_part_c[sg] = ss;
+    }
+    barrier();
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint i = 0u; i < DIM / 32u; ++i) total += norm_part_c[i];
+        inv_rms_c = inversesqrt(total / float(DIM) + eps);
+    }
+    barrier();
+    if (tid < DIM) {
+        const float gate = bf16_value(U16(arg(8)).v[h * DIM + tid]);
+        const float act = gate_activation(gate, gate_act);
+        U16(arg(10)).v[h * DIM + tid] = bf16_bits(F32(arg(9)).v[tid] * rv * inv_rms_c * act);
+    }
+}
+#endif
+
+// Fused conv1d_step (KD=4) + coalesced single-pass GDN decode step + gated
+// RMSNorm for vpk == 2 (grid (HK, 1, 1), threadgroup (1024, 1, 1) = 32
+// subgroups: 2 value heads per WG x 4 dv-tiles x 4 K-quarters). Each WG owns
+// one key head `hk` and both of its value heads `2*hk` and `2*hk + 1`, so the
+// conv window shifts in place with zero inter-WG races while eliminating
+// `conv1d_step_bf16_vec4`, its barrier, and the `qkv_conv` round-trip.
+// Buffers: 0 qkv_in, 1 conv_win, 2 conv_w, 3 a, 4 b, 5 a_log, 6 dt_bias,
+//          7 state, 8 z, 9 norm_w, 10 out.
+// Params: 11 scale, 12 H, 13 eps, 14 gate_act.
+#ifdef KERNEL_gdn_step_conv_gated_coalesced
+shared float q_norm_sc[DIM];
+shared float k_norm_sc[DIM];
+shared float v_conv_sc[2][DIM];
+shared float part_q_sc[DIM / 32];
+shared float part_k_sc[DIM / 32];
+shared float gates_sc[6];
+shared float red_sc[2][4][DIM];
+shared float norm_part_sc[2][DIM / 32];
+shared float inv_rms_sc[2];
+
+float gdn_conv4_step_inplace(U16 win, U16 x_in, U16 cw, uint c, uint C) {
+    const uint base = c * 3u;
+    const uint16_t b0 = win.v[base + 0u];
+    const uint16_t b1 = win.v[base + 1u];
+    const uint16_t b2 = win.v[base + 2u];
+    const uint16_t bx = x_in.v[c];
+    precise float acc = 0.0;
+    acc += bf16_value(b0) * bf16_value(cw.v[0u * C + c]);
+    acc += bf16_value(b1) * bf16_value(cw.v[1u * C + c]);
+    acc += bf16_value(b2) * bf16_value(cw.v[2u * C + c]);
+    acc += bf16_value(bx) * bf16_value(cw.v[3u * C + c]);
+    win.v[base + 0u] = b1;
+    win.v[base + 1u] = b2;
+    win.v[base + 2u] = bx;
+    return bf16_value(bf16_bits(acc / (1.0 + exp(-acc))));
+}
+
+void main() {
+    const float scale = arg_f32(11), eps = arg_f32(13);
+    const uint H = arg_u32(12), gate_act = arg_u32(14);
+    const uint HK = H >> 1u;
+    const uint C = (2u * HK + H) * DIM;
+    const uint hk = threadgroup_position_in_grid.x;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    U16 qkv_in = U16(arg(0));
+    U16 win = U16(arg(1));
+    U16 cw = U16(arg(2));
+
+    if (tid < DIM) {
+        const float qv = gdn_conv4_step_inplace(win, qkv_in, cw, hk * DIM + tid, C);
+        const float sq = subgroupAdd(qv * qv);
+        if (lane == 0u) part_q_sc[sg] = sq;
+        q_norm_sc[tid] = qv;
+    } else if (tid < 2u * DIM) {
+        const uint d = tid - DIM;
+        const float kv_in = gdn_conv4_step_inplace(win, qkv_in, cw, (HK + hk) * DIM + d, C);
+        const float sk = subgroupAdd(kv_in * kv_in);
+        if (lane == 0u) part_k_sc[sg - 4u] = sk;
+        k_norm_sc[d] = kv_in;
+    } else if (tid < 4u * DIM) {
+        const uint vh = (tid - 2u * DIM) >> 7u;
+        const uint d = tid & (DIM - 1u);
+        const uint h_v = hk * 2u + vh;
+        v_conv_sc[vh][d] = gdn_conv4_step_inplace(win, qkv_in, cw, (2u * HK + h_v) * DIM + d, C);
+    } else if (tid < 4u * DIM + 2u) {
+        const uint vh = tid - 4u * DIM;
+        const uint h_v = hk * 2u + vh;
+        const float x = bf16_value(U16(arg(3)).v[h_v]) + bf16_value(U16(arg(6)).v[h_v]);
+        const float softplus = x > 20.0 ? x : log(1.0 + exp(x));
+        gates_sc[2u + 2u * vh] = exp(-exp(F32(arg(5)).v[h_v]) * softplus);
+        gates_sc[3u + 2u * vh] = 1.0 / (1.0 + exp(-bf16_value(U16(arg(4)).v[h_v])));
+    }
+
+    const uint sub_h = sg >> 4u;        // 0..1
+    const uint local_sg = sg & 15u;     // 0..15
+    const uint dv_tile = local_sg >> 2u; // 0..3
+    const uint k_qtr = local_sg & 3u;   // 0..3
+    const uint dv = dv_tile * 32u + lane;
+    const uint k_base = k_qtr * 32u;
+    const uint h = hk * 2u + sub_h;
+    const uint64_t row_base = (uint64_t(h) * DIM + uint64_t(k_base)) * DIM + uint64_t(dv);
+    F32 st = F32(arg(7) + 4u * row_base);
+
+    // Overlap the 128 KB/head DRAM state read with conv4 + gate setup before barrier #1.
+    float s[32];
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+        s[i] = st.v[i * DIM];
+    }
+    barrier();
+
+    const float tq = (part_q_sc[0] + part_q_sc[1]) + (part_q_sc[2] + part_q_sc[3]);
+    const float tk = (part_k_sc[0] + part_k_sc[1]) + (part_k_sc[2] + part_k_sc[3]);
+    const float inv_q_scale = (1.0 / max(sqrt(tq), 1e-12)) * scale;
+    const float inv_k = 1.0 / max(sqrt(tk), 1e-12);
+    const float decay = gates_sc[2u + 2u * sub_h];
+    const float beta = gates_sc[3u + 2u * sub_h];
+
+    float kv_p = 0.0;
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+        const float sv = s[i] * decay;
+        s[i] = sv;
+        kv_p += (k_norm_sc[k_base + i] * inv_k) * sv;
+    }
+    red_sc[sub_h][k_qtr][dv] = kv_p;
+    barrier();
+
+    const float kv_all = (red_sc[sub_h][0][dv] + red_sc[sub_h][1][dv]) +
+                         (red_sc[sub_h][2][dv] + red_sc[sub_h][3][dv]);
+    const float v_new = (v_conv_sc[sub_h][dv] - kv_all) * beta;
+    float o_p = 0.0;
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+        const float sv = s[i] + (k_norm_sc[k_base + i] * inv_k) * v_new;
+        st.v[i * DIM] = sv;
+        o_p += (q_norm_sc[k_base + i] * inv_q_scale) * sv;
+    }
+    red_sc[sub_h][k_qtr][dv] = o_p;
+    barrier();
+
+    float rv = 0.0;
+    if (tid < 2u * DIM) {
+        const uint vh = tid >> 7u;
+        const uint d = tid & (DIM - 1u);
+        const float o = (red_sc[vh][0][d] + red_sc[vh][1][d]) +
+                        (red_sc[vh][2][d] + red_sc[vh][3][d]);
+        rv = bf16_value(bf16_bits(o));
+        const float ss = subgroupAdd(rv * rv);
+        if (lane == 0u) norm_part_sc[vh][sg & 3u] = ss;
+    }
+    barrier();
+    if (tid < 2u * DIM) {
+        const uint vh = tid >> 7u;
+        const uint d = tid & (DIM - 1u);
+        const uint h_out = hk * 2u + vh;
+        const float total = (norm_part_sc[vh][0] + norm_part_sc[vh][1]) +
+                            (norm_part_sc[vh][2] + norm_part_sc[vh][3]);
+        const float inv_rms = inversesqrt(total / float(DIM) + eps);
+        const float gate = bf16_value(U16(arg(8)).v[h_out * DIM + d]);
+        const float act = gate_activation(gate, gate_act);
+        U16(arg(10)).v[h_out * DIM + d] =
+            bf16_bits(F32(arg(9)).v[d] * rv * inv_rms * act);
+    }
+}
+#endif
+
+// Fused conv1d_prefill (KD=4, double-buffered win_in -> win_out) + coalesced
+// multi-token GDN verify scan (M <= 16) with coalesced mid-state snapshots +
+// fused gated RMSNorm (grid (H, 1, 1), threadgroup (512, 1, 1) = 16 subgroups:
+// 4 dv-tiles of 32 columns x 4 K-quarters of 32 rows).
+// Buffers: 0 qkv_in, 1 win_in, 2 win_out, 3 conv_w, 4 a, 5 b, 6 a_log,
+//          7 dt_bias, 8 state, 9 z, 10 norm_w, 11 out, 12 mid, 13 conv_in_out.
+// Params: 14 scale, 15 M, 16 H, 17 vpk, 18 mid_count, 19 eps, 20 gate_act_flags.
+// Bit 16 of gate_act_flags requests writing raw `qkv_in` into `conv_in_out`
+// (eliminating the separate `copy_words(&ps.qkv, &c.conv_in)` dispatch).
+#ifdef KERNEL_gdn_verify_conv_gated_coalesced
+shared uint16_t q_norm_vc[16][DIM];
+shared uint16_t k_norm_vc[16][DIM];
+shared uint16_t v_conv_vc[16][DIM];
+shared float red_vc[4][DIM];
+shared uint16_t o_raw_vc[16][DIM];
+shared float part_q_vc[16][DIM / 32];
+shared float part_k_vc[16][DIM / 32];
+shared float decay_vc[16];
+shared float beta_vc[16];
+shared float norm_part_vc[16][DIM / 32];
+
+void main() {
+    const float scale = arg_f32(14), eps = arg_f32(19);
+    const uint M = arg_u32(15), H = arg_u32(16), vpk = arg_u32(17);
+    const uint mid_count = arg_u32(18);
+    const uint gate_flags = arg_u32(20);
+    const uint gate_act = gate_flags & 0xffffu;
+    const bool save_conv_in = (gate_flags & 0x10000u) != 0u;
+    const uint HK = H / vpk;
+    const uint C = (2u * HK + H) * DIM;
+    const uint h = threadgroup_position_in_grid.x;
+    const uint hk = h / vpk;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+
+    U16 win_in = U16(arg(1));
+    U16 win_out = U16(arg(2));
+    U16 cw = U16(arg(3));
+
+    if (tid < DIM) {
+        const uint c = hk * DIM + tid;
+        const float w0 = bf16_value(cw.v[0u * C + c]);
+        const float w1 = bf16_value(cw.v[1u * C + c]);
+        const float w2 = bf16_value(cw.v[2u * C + c]);
+        const float w3 = bf16_value(cw.v[3u * C + c]);
+        uint16_t b0 = win_in.v[c * 3u + 0u];
+        uint16_t b1 = win_in.v[c * 3u + 1u];
+        uint16_t b2 = win_in.v[c * 3u + 2u];
+        const bool owner = (h % vpk) == 0u;
+        for (uint tr = 0u; tr < M; ++tr) {
+            const uint64_t row_off = 2u * uint64_t(tr) * uint64_t(C);
+            const uint16_t bx = U16(arg(0) + row_off).v[c];
+            if (save_conv_in && owner) U16(arg(13) + row_off).v[c] = bx;
+            precise float acc = 0.0;
+            acc += bf16_value(b0) * w0;
+            acc += bf16_value(b1) * w1;
+            acc += bf16_value(b2) * w2;
+            acc += bf16_value(bx) * w3;
+            const uint16_t qb = bf16_bits(acc / (1.0 + exp(-acc)));
+            q_norm_vc[tr][tid] = qb;
+            const float qv = bf16_value(qb);
+            const float sq = subgroupAdd(qv * qv);
+            if (lane == 0u) part_q_vc[tr][sg] = sq;
+            b0 = b1;
+            b1 = b2;
+            b2 = bx;
+        }
+        if (owner) {
+            win_out.v[c * 3u + 0u] = b0;
+            win_out.v[c * 3u + 1u] = b1;
+            win_out.v[c * 3u + 2u] = b2;
+        }
+    } else if (tid < 2u * DIM) {
+        const uint d = tid - DIM;
+        const uint c = (HK + hk) * DIM + d;
+        const float w0 = bf16_value(cw.v[0u * C + c]);
+        const float w1 = bf16_value(cw.v[1u * C + c]);
+        const float w2 = bf16_value(cw.v[2u * C + c]);
+        const float w3 = bf16_value(cw.v[3u * C + c]);
+        uint16_t b0 = win_in.v[c * 3u + 0u];
+        uint16_t b1 = win_in.v[c * 3u + 1u];
+        uint16_t b2 = win_in.v[c * 3u + 2u];
+        const bool owner = (h % vpk) == 0u;
+        for (uint tr = 0u; tr < M; ++tr) {
+            const uint64_t row_off = 2u * uint64_t(tr) * uint64_t(C);
+            const uint16_t bx = U16(arg(0) + row_off).v[c];
+            if (save_conv_in && owner) U16(arg(13) + row_off).v[c] = bx;
+            precise float acc = 0.0;
+            acc += bf16_value(b0) * w0;
+            acc += bf16_value(b1) * w1;
+            acc += bf16_value(b2) * w2;
+            acc += bf16_value(bx) * w3;
+            const uint16_t kb = bf16_bits(acc / (1.0 + exp(-acc)));
+            k_norm_vc[tr][d] = kb;
+            const float kv_in = bf16_value(kb);
+            const float sk = subgroupAdd(kv_in * kv_in);
+            if (lane == 0u) part_k_vc[tr][sg - 4u] = sk;
+            b0 = b1;
+            b1 = b2;
+            b2 = bx;
+        }
+        if (owner) {
+            win_out.v[c * 3u + 0u] = b0;
+            win_out.v[c * 3u + 1u] = b1;
+            win_out.v[c * 3u + 2u] = b2;
+        }
+    } else if (tid < 3u * DIM) {
+        const uint d = tid - 2u * DIM;
+        const uint c = (2u * HK + h) * DIM + d;
+        const float w0 = bf16_value(cw.v[0u * C + c]);
+        const float w1 = bf16_value(cw.v[1u * C + c]);
+        const float w2 = bf16_value(cw.v[2u * C + c]);
+        const float w3 = bf16_value(cw.v[3u * C + c]);
+        uint16_t b0 = win_in.v[c * 3u + 0u];
+        uint16_t b1 = win_in.v[c * 3u + 1u];
+        uint16_t b2 = win_in.v[c * 3u + 2u];
+        for (uint tr = 0u; tr < M; ++tr) {
+            const uint64_t row_off = 2u * uint64_t(tr) * uint64_t(C);
+            const uint16_t bx = U16(arg(0) + row_off).v[c];
+            if (save_conv_in) U16(arg(13) + row_off).v[c] = bx;
+            precise float acc = 0.0;
+            acc += bf16_value(b0) * w0;
+            acc += bf16_value(b1) * w1;
+            acc += bf16_value(b2) * w2;
+            acc += bf16_value(bx) * w3;
+            v_conv_vc[tr][d] = bf16_bits(acc / (1.0 + exp(-acc)));
+            b0 = b1;
+            b1 = b2;
+            b2 = bx;
+        }
+        win_out.v[c * 3u + 0u] = b0;
+        win_out.v[c * 3u + 1u] = b1;
+        win_out.v[c * 3u + 2u] = b2;
+    } else if (tid >= 3u * DIM && tid < 3u * DIM + M) {
+        const uint tr = tid - 3u * DIM;
+        const float x = bf16_value(U16(arg(4)).v[tr * H + h]) + bf16_value(U16(arg(7)).v[h]);
+        const float softplus = x > 20.0 ? x : log(1.0 + exp(x));
+        decay_vc[tr] = exp(-exp(F32(arg(6)).v[h]) * softplus);
+        beta_vc[tr] = 1.0 / (1.0 + exp(-bf16_value(U16(arg(5)).v[tr * H + h])));
+    }
+
+    const uint dv_tile = sg >> 2u;   // 0..3
+    const uint k_qtr = sg & 3u;      // 0..3
+    const uint dv = dv_tile * 32u + lane;
+    const uint k_base = k_qtr * 32u;
+    const uint64_t row_base = (uint64_t(h) * DIM + uint64_t(k_base)) * DIM + uint64_t(dv);
+    F32 st = F32(arg(8) + 4u * row_base);
+
+    // Overlap the 64 KB/head DRAM state read with conv4 + gate setup before barrier #1.
+    float s[32];
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) s[i] = st.v[i * DIM];
+    barrier();
+
+    if (tid < DIM) {
+        for (uint tr = 0u; tr < M; ++tr) {
+            const float tq = (part_q_vc[tr][0] + part_q_vc[tr][1]) + (part_q_vc[tr][2] + part_q_vc[tr][3]);
+            const float inv_q = (1.0 / max(sqrt(tq), 1e-12)) * scale;
+            q_norm_vc[tr][tid] = bf16_bits(bf16_value(q_norm_vc[tr][tid]) * inv_q);
+        }
+    } else if (tid < 2u * DIM) {
+        const uint d = tid - DIM;
+        for (uint tr = 0u; tr < M; ++tr) {
+            const float tk = (part_k_vc[tr][0] + part_k_vc[tr][1]) + (part_k_vc[tr][2] + part_k_vc[tr][3]);
+            const float inv_k = 1.0 / max(sqrt(tk), 1e-12);
+            k_norm_vc[tr][d] = bf16_bits(bf16_value(k_norm_vc[tr][d]) * inv_k);
+        }
+    }
+    barrier();
+
+    for (uint tr = 0u; tr < M; ++tr) {
+        const float decay = decay_vc[tr];
+        const float beta = beta_vc[tr];
+        float kv_p = 0.0;
+        [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+            const float sv = s[i] * decay;
+            s[i] = sv;
+            kv_p += bf16_value(k_norm_vc[tr][k_base + i]) * sv;
+        }
+        red_vc[k_qtr][dv] = kv_p;
+        barrier();
+
+        const float kv_all = (red_vc[0][dv] + red_vc[1][dv]) + (red_vc[2][dv] + red_vc[3][dv]);
+        const float v_new = (bf16_value(v_conv_vc[tr][dv]) - kv_all) * beta;
+        float o_p = 0.0;
+        [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+            const float sv = s[i] + bf16_value(k_norm_vc[tr][k_base + i]) * v_new;
+            s[i] = sv;
+            o_p += bf16_value(q_norm_vc[tr][k_base + i]) * sv;
+        }
+        if (tr < mid_count) {
+            F32 md = F32(arg(12) + 4u * (uint64_t(tr) * uint64_t(H) * (DIM * DIM) + row_base));
+            [[unroll]] for (uint i = 0u; i < 32u; ++i) md.v[i * DIM] = s[i];
+        }
+        red_vc[k_qtr][dv] = o_p;
+        barrier();
+
+        if (tid < DIM) {
+            const float o = (red_vc[0][tid] + red_vc[1][tid]) + (red_vc[2][tid] + red_vc[3][tid]);
+            const uint16_t ob = bf16_bits(o);
+            o_raw_vc[tr][tid] = ob;
+            const float rv = bf16_value(ob);
+            const float ss = subgroupAdd(rv * rv);
+            if (lane == 0u) norm_part_vc[tr][sg] = ss;
+        }
+        if (tr + 1u < M) barrier();
+    }
+
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) st.v[i * DIM] = s[i];
+    barrier();
+    if (tid < DIM) {
+        const float nw = F32(arg(10)).v[tid];
+        for (uint tr = 0u; tr < M; ++tr) {
+            const float total = (norm_part_vc[tr][0] + norm_part_vc[tr][1]) + (norm_part_vc[tr][2] + norm_part_vc[tr][3]);
+            const float inv_rms = inversesqrt(total / float(DIM) + eps);
+            const float rv = bf16_value(o_raw_vc[tr][tid]);
+            const float gate = bf16_value(U16(arg(9)).v[(tr * H + h) * DIM + tid]);
+            const float act = gate_activation(gate, gate_act);
+            U16(arg(11)).v[(tr * H + h) * DIM + tid] =
+                bf16_bits(nw * rv * inv_rms * act);
+        }
+    }
 }
 #endif
 
@@ -203,6 +689,8 @@ void main() {
 // to 2 barriers per 16 tokens via disjoint sh_v and sh_o buffers.
 #define GDN_REGSCAN_TBLK 16u
 
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer GdnF32x2 { vec2 v[]; };
+
 shared uvec2 regscan_q[GDN_REGSCAN_TBLK * (DIM / 4u)];
 shared uvec2 regscan_k[GDN_REGSCAN_TBLK * (DIM / 4u)];
 shared float regscan_v[GDN_REGSCAN_TBLK * 16u];
@@ -235,11 +723,15 @@ void main() {
     const uint o_stride = H * DIM;
 
     const uint64_t cell = 4u * ((uint64_t(h) * DIM + k_base) * DIM + dv);
-    F32 st = F32(arg(4) + cell);
-    vec4 sa0 = vec4(st.v[0u * DIM], st.v[1u * DIM], st.v[2u * DIM], st.v[3u * DIM]);
-    vec4 sa1 = vec4(st.v[4u * DIM], st.v[5u * DIM], st.v[6u * DIM], st.v[7u * DIM]);
-    vec4 sb0 = vec4(st.v[0u * DIM + 1u], st.v[1u * DIM + 1u], st.v[2u * DIM + 1u], st.v[3u * DIM + 1u]);
-    vec4 sb1 = vec4(st.v[4u * DIM + 1u], st.v[5u * DIM + 1u], st.v[6u * DIM + 1u], st.v[7u * DIM + 1u]);
+    GdnF32x2 st = GdnF32x2(arg(4) + cell);
+    const vec2 sr0 = st.v[0u * (DIM / 2u)], sr1 = st.v[1u * (DIM / 2u)],
+               sr2 = st.v[2u * (DIM / 2u)], sr3 = st.v[3u * (DIM / 2u)],
+               sr4 = st.v[4u * (DIM / 2u)], sr5 = st.v[5u * (DIM / 2u)],
+               sr6 = st.v[6u * (DIM / 2u)], sr7 = st.v[7u * (DIM / 2u)];
+    vec4 sa0 = vec4(sr0.x, sr1.x, sr2.x, sr3.x);
+    vec4 sa1 = vec4(sr4.x, sr5.x, sr6.x, sr7.x);
+    vec4 sb0 = vec4(sr0.y, sr1.y, sr2.y, sr3.y);
+    vec4 sb1 = vec4(sr4.y, sr5.y, sr6.y, sr7.y);
 
     const uint64_t q_base0 = arg(1) + 2u * (hk * DIM);
     const uint64_t k_base0 = q_base0 + 2u * (HK * DIM);
@@ -338,23 +830,15 @@ void main() {
                 regscan_o[tr * 16u + col_local + 1u] = ob;
             }
             if (record_mid && (t0 + tr < mid_count)) {
-                F32 md = F32(arg(6) + 4u * (uint64_t(t0 + tr) * H * (DIM * DIM)) + cell);
-                md.v[0u * DIM] = sa0.x;
-                md.v[1u * DIM] = sa0.y;
-                md.v[2u * DIM] = sa0.z;
-                md.v[3u * DIM] = sa0.w;
-                md.v[4u * DIM] = sa1.x;
-                md.v[5u * DIM] = sa1.y;
-                md.v[6u * DIM] = sa1.z;
-                md.v[7u * DIM] = sa1.w;
-                md.v[0u * DIM + 1u] = sb0.x;
-                md.v[1u * DIM + 1u] = sb0.y;
-                md.v[2u * DIM + 1u] = sb0.z;
-                md.v[3u * DIM + 1u] = sb0.w;
-                md.v[4u * DIM + 1u] = sb1.x;
-                md.v[5u * DIM + 1u] = sb1.y;
-                md.v[6u * DIM + 1u] = sb1.z;
-                md.v[7u * DIM + 1u] = sb1.w;
+                GdnF32x2 md = GdnF32x2(arg(6) + 4u * (uint64_t(t0 + tr) * H * (DIM * DIM)) + cell);
+                md.v[0u * (DIM / 2u)] = vec2(sa0.x, sb0.x);
+                md.v[1u * (DIM / 2u)] = vec2(sa0.y, sb0.y);
+                md.v[2u * (DIM / 2u)] = vec2(sa0.z, sb0.z);
+                md.v[3u * (DIM / 2u)] = vec2(sa0.w, sb0.w);
+                md.v[4u * (DIM / 2u)] = vec2(sa1.x, sb1.x);
+                md.v[5u * (DIM / 2u)] = vec2(sa1.y, sb1.y);
+                md.v[6u * (DIM / 2u)] = vec2(sa1.z, sb1.z);
+                md.v[7u * (DIM / 2u)] = vec2(sa1.w, sb1.w);
             }
         }
         barrier();
@@ -375,22 +859,14 @@ void main() {
         }
     }
 
-    st.v[0u * DIM] = sa0.x;
-    st.v[1u * DIM] = sa0.y;
-    st.v[2u * DIM] = sa0.z;
-    st.v[3u * DIM] = sa0.w;
-    st.v[4u * DIM] = sa1.x;
-    st.v[5u * DIM] = sa1.y;
-    st.v[6u * DIM] = sa1.z;
-    st.v[7u * DIM] = sa1.w;
-    st.v[0u * DIM + 1u] = sb0.x;
-    st.v[1u * DIM + 1u] = sb0.y;
-    st.v[2u * DIM + 1u] = sb0.z;
-    st.v[3u * DIM + 1u] = sb0.w;
-    st.v[4u * DIM + 1u] = sb1.x;
-    st.v[5u * DIM + 1u] = sb1.y;
-    st.v[6u * DIM + 1u] = sb1.z;
-    st.v[7u * DIM + 1u] = sb1.w;
+    st.v[0u * (DIM / 2u)] = vec2(sa0.x, sb0.x);
+    st.v[1u * (DIM / 2u)] = vec2(sa0.y, sb0.y);
+    st.v[2u * (DIM / 2u)] = vec2(sa0.z, sb0.z);
+    st.v[3u * (DIM / 2u)] = vec2(sa0.w, sb0.w);
+    st.v[4u * (DIM / 2u)] = vec2(sa1.x, sb1.x);
+    st.v[5u * (DIM / 2u)] = vec2(sa1.y, sb1.y);
+    st.v[6u * (DIM / 2u)] = vec2(sa1.z, sb1.z);
+    st.v[7u * (DIM / 2u)] = vec2(sa1.w, sb1.w);
 }
 #endif
 
@@ -404,6 +880,8 @@ void main() {
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 #define GDN_VERIFY_TBLK 16u
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer GdnVerifyF32x2 { vec2 v[]; };
 
 shared uint16_t verify_q16[GDN_VERIFY_TBLK * DIM];
 shared uint16_t verify_k16[GDN_VERIFY_TBLK * DIM];
@@ -484,11 +962,15 @@ void main() {
 
     // Overlap initial state load with staging before barrier.
     const uint64_t cell = 4u * ((uint64_t(h) * DIM + k_base) * DIM + dv);
-    F32 st = F32(arg(5) + cell);
-    vec4 sa0 = vec4(st.v[0u * DIM], st.v[1u * DIM], st.v[2u * DIM], st.v[3u * DIM]);
-    vec4 sa1 = vec4(st.v[4u * DIM], st.v[5u * DIM], st.v[6u * DIM], st.v[7u * DIM]);
-    vec4 sb0 = vec4(st.v[0u * DIM + 1u], st.v[1u * DIM + 1u], st.v[2u * DIM + 1u], st.v[3u * DIM + 1u]);
-    vec4 sb1 = vec4(st.v[4u * DIM + 1u], st.v[5u * DIM + 1u], st.v[6u * DIM + 1u], st.v[7u * DIM + 1u]);
+    GdnVerifyF32x2 st = GdnVerifyF32x2(arg(5) + cell);
+    const vec2 sr0 = st.v[0u * (DIM / 2u)], sr1 = st.v[1u * (DIM / 2u)],
+               sr2 = st.v[2u * (DIM / 2u)], sr3 = st.v[3u * (DIM / 2u)],
+               sr4 = st.v[4u * (DIM / 2u)], sr5 = st.v[5u * (DIM / 2u)],
+               sr6 = st.v[6u * (DIM / 2u)], sr7 = st.v[7u * (DIM / 2u)];
+    vec4 sa0 = vec4(sr0.x, sr1.x, sr2.x, sr3.x);
+    vec4 sa1 = vec4(sr4.x, sr5.x, sr6.x, sr7.x);
+    vec4 sb0 = vec4(sr0.y, sr1.y, sr2.y, sr3.y);
+    vec4 sb1 = vec4(sr4.y, sr5.y, sr6.y, sr7.y);
 
     barrier();
 
@@ -554,23 +1036,15 @@ void main() {
             verify_o[tr * 16u + col_local + 1u] = ob;
         }
         if (tr < mid_count) {
-            F32 md = F32(arg(7) + 4u * (uint64_t(tr) * H * (DIM * DIM)) + cell);
-            md.v[0u * DIM] = sa0.x;
-            md.v[1u * DIM] = sa0.y;
-            md.v[2u * DIM] = sa0.z;
-            md.v[3u * DIM] = sa0.w;
-            md.v[4u * DIM] = sa1.x;
-            md.v[5u * DIM] = sa1.y;
-            md.v[6u * DIM] = sa1.z;
-            md.v[7u * DIM] = sa1.w;
-            md.v[0u * DIM + 1u] = sb0.x;
-            md.v[1u * DIM + 1u] = sb0.y;
-            md.v[2u * DIM + 1u] = sb0.z;
-            md.v[3u * DIM + 1u] = sb0.w;
-            md.v[4u * DIM + 1u] = sb1.x;
-            md.v[5u * DIM + 1u] = sb1.y;
-            md.v[6u * DIM + 1u] = sb1.z;
-            md.v[7u * DIM + 1u] = sb1.w;
+            GdnVerifyF32x2 md = GdnVerifyF32x2(arg(7) + 4u * (uint64_t(tr) * H * (DIM * DIM)) + cell);
+            md.v[0u * (DIM / 2u)] = vec2(sa0.x, sb0.x);
+            md.v[1u * (DIM / 2u)] = vec2(sa0.y, sb0.y);
+            md.v[2u * (DIM / 2u)] = vec2(sa0.z, sb0.z);
+            md.v[3u * (DIM / 2u)] = vec2(sa0.w, sb0.w);
+            md.v[4u * (DIM / 2u)] = vec2(sa1.x, sb1.x);
+            md.v[5u * (DIM / 2u)] = vec2(sa1.y, sb1.y);
+            md.v[6u * (DIM / 2u)] = vec2(sa1.z, sb1.z);
+            md.v[7u * (DIM / 2u)] = vec2(sa1.w, sb1.w);
         }
     }
     barrier();
@@ -589,22 +1063,14 @@ void main() {
         }
     }
 
-    st.v[0u * DIM] = sa0.x;
-    st.v[1u * DIM] = sa0.y;
-    st.v[2u * DIM] = sa0.z;
-    st.v[3u * DIM] = sa0.w;
-    st.v[4u * DIM] = sa1.x;
-    st.v[5u * DIM] = sa1.y;
-    st.v[6u * DIM] = sa1.z;
-    st.v[7u * DIM] = sa1.w;
-    st.v[0u * DIM + 1u] = sb0.x;
-    st.v[1u * DIM + 1u] = sb0.y;
-    st.v[2u * DIM + 1u] = sb0.z;
-    st.v[3u * DIM + 1u] = sb0.w;
-    st.v[4u * DIM + 1u] = sb1.x;
-    st.v[5u * DIM + 1u] = sb1.y;
-    st.v[6u * DIM + 1u] = sb1.z;
-    st.v[7u * DIM + 1u] = sb1.w;
+    st.v[0u * (DIM / 2u)] = vec2(sa0.x, sb0.x);
+    st.v[1u * (DIM / 2u)] = vec2(sa0.y, sb0.y);
+    st.v[2u * (DIM / 2u)] = vec2(sa0.z, sb0.z);
+    st.v[3u * (DIM / 2u)] = vec2(sa0.w, sb0.w);
+    st.v[4u * (DIM / 2u)] = vec2(sa1.x, sb1.x);
+    st.v[5u * (DIM / 2u)] = vec2(sa1.y, sb1.y);
+    st.v[6u * (DIM / 2u)] = vec2(sa1.z, sb1.z);
+    st.v[7u * (DIM / 2u)] = vec2(sa1.w, sb1.w);
 }
 #endif
 
@@ -702,6 +1168,71 @@ void main() {
 }
 #endif
 
+// Vectorized 4-channel-per-thread causal depthwise conv1d + SiLU decode step
+// for KD == 4 and C % 4 == 0: coalesced 8-byte U32x2 loads/stores across
+// window ([C, 3]), x, w, and dst, bit-identical to conv1d_step_bf16.
+#ifdef KERNEL_conv1d_step_bf16_vec4
+vec4 conv_step_bf4(uvec2 u) {
+    return uintBitsToFloat(uvec4(u.x << 16u, u.x & 0xffff0000u, u.y << 16u, u.y & 0xffff0000u));
+}
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint C = arg_u32(4);
+    const uint c4 = thread_position_in_grid.x;
+    const uint c0 = 4u * c4;
+    if (c0 >= C) return;
+    const uint64_t win_p = arg(0) + 24u * uint64_t(c4);
+    const uint64_t col_off = 2u * uint64_t(c0);
+    const uint64_t row_step = 2u * uint64_t(C);
+    const uvec2 u0 = U32x2(win_p).v[0];
+    const uvec2 u1 = U32x2(win_p).v[1];
+    const uvec2 u2 = U32x2(win_p).v[2];
+    const uvec2 x_bits = U32x2(arg(1) + col_off).v[0];
+    const uint64_t w_p = arg(2) + col_off;
+    const vec4 w0 = conv_step_bf4(U32x2(w_p).v[0]);
+    const vec4 w1 = conv_step_bf4(U32x2(w_p + row_step).v[0]);
+    const vec4 w2 = conv_step_bf4(U32x2(w_p + 2u * row_step).v[0]);
+    const vec4 w3 = conv_step_bf4(U32x2(w_p + 3u * row_step).v[0]);
+    const vec4 v0 = uintBitsToFloat(uvec4(
+        (u0.x & 0xffffu) << 16u,
+        u0.y & 0xffff0000u,
+        (u1.y & 0xffffu) << 16u,
+        u2.x & 0xffff0000u
+    ));
+    const vec4 v1 = uintBitsToFloat(uvec4(
+        u0.x & 0xffff0000u,
+        (u1.x & 0xffffu) << 16u,
+        u1.y & 0xffff0000u,
+        (u2.y & 0xffffu) << 16u
+    ));
+    const vec4 v2 = uintBitsToFloat(uvec4(
+        (u0.y & 0xffffu) << 16u,
+        u1.x & 0xffff0000u,
+        (u2.x & 0xffffu) << 16u,
+        u2.y & 0xffff0000u
+    ));
+    const vec4 xc = conv_step_bf4(x_bits);
+    precise vec4 acc = vec4(0.0);
+    acc += v0 * w0;
+    acc += v1 * w1;
+    acc += v2 * w2;
+    acc += xc * w3;
+    precise vec4 y = acc / (vec4(1.0) + exp(-acc));
+    U32x2(arg(3) + col_off).v[0] = uvec2(
+        uint(bf16_bits(y.x)) | (uint(bf16_bits(y.y)) << 16u),
+        uint(bf16_bits(y.z)) | (uint(bf16_bits(y.w)) << 16u)
+    );
+    const uint x0 = x_bits.x & 0xffffu;
+    const uint x1 = x_bits.x >> 16u;
+    const uint x2 = x_bits.y & 0xffffu;
+    const uint x3 = x_bits.y >> 16u;
+    U32x2 dst_w = U32x2(win_p);
+    dst_w.v[0] = uvec2((u0.x >> 16u) | ((u0.y & 0xffffu) << 16u), x0 | ((u1.x & 0xffffu) << 16u));
+    dst_w.v[1] = uvec2((u1.x >> 16u) | (x1 << 16u), (u1.y >> 16u) | ((u2.x & 0xffffu) << 16u));
+    dst_w.v[2] = uvec2(x2 | ((u2.y & 0xffffu) << 16u), (u2.y >> 16u) | (x3 << 16u));
+}
+#endif
+
 // Rewinds a conv window: `win_out` becomes the window after only the first
 // `n` rows of `x` followed `win_in`.
 #ifdef KERNEL_conv_window_rollback_bf16
@@ -715,6 +1246,155 @@ void main() {
         if (i < S) value = win_in.v[c * S + i];
         else value = U16(arg(1) + 2 * (uint64_t(i - S) * C)).v[c];
         win_out.v[c * S + s] = value;
+    }
+}
+#endif
+
+// Vectorized 4-channel-per-thread conv window rollback with optional full-step
+// skip (`skip_n != 0 && n >= skip_n` leaves `win_out` untouched when the verify
+// pass already wrote the full-length window).
+#ifdef KERNEL_conv_window_rollback_vec4_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint n = arg_u32(5);
+    const uint skip_n = arg_u32(6);
+    if (skip_n != 0u && n >= skip_n) return;
+    const uint C = arg_u32(3);
+    const uint S = arg_u32(4);
+    const uint c4 = thread_position_in_grid.x;
+    const uint c0 = 4u * c4;
+    if (c0 >= C) return;
+    const uint64_t win_in_p = arg(0);
+    const uint64_t x_p = arg(1);
+    const uint64_t win_out_p = arg(2);
+    if (S == 3u) {
+        // 4 channels x 3 taps = 12 BF16 values = 24 bytes (8-byte aligned).
+        u16vec4 r[3];
+        [[unroll]] for (uint s = 0u; s < 3u; ++s) {
+            const uint i = n + s;
+            if (i < 3u) {
+                U16 win_in = U16(win_in_p);
+                r[s] = u16vec4(
+                    win_in.v[c0 * 3u + i],
+                    win_in.v[(c0 + 1u) * 3u + i],
+                    win_in.v[(c0 + 2u) * 3u + i],
+                    win_in.v[(c0 + 3u) * 3u + i]
+                );
+            } else {
+                const uvec2 xv = U32x2(x_p + 2u * (uint64_t(i - 3u) * uint64_t(C) + uint64_t(c0))).v[0];
+                r[s] = u16vec4(
+                    uint16_t(xv.x & 0xffffu),
+                    uint16_t(xv.x >> 16u),
+                    uint16_t(xv.y & 0xffffu),
+                    uint16_t(xv.y >> 16u)
+                );
+            }
+        }
+        const uint w0 = uint(r[0].x) | (uint(r[1].x) << 16u);
+        const uint w1 = uint(r[2].x) | (uint(r[0].y) << 16u);
+        const uint w2 = uint(r[1].y) | (uint(r[2].y) << 16u);
+        const uint w3 = uint(r[0].z) | (uint(r[1].z) << 16u);
+        const uint w4 = uint(r[2].z) | (uint(r[0].w) << 16u);
+        const uint w5 = uint(r[1].w) | (uint(r[2].w) << 16u);
+        U32x2 dst = U32x2(win_out_p + 24u * uint64_t(c4));
+        dst.v[0] = uvec2(w0, w1);
+        dst.v[1] = uvec2(w2, w3);
+        dst.v[2] = uvec2(w4, w5);
+        return;
+    }
+    U16 win_in = U16(win_in_p);
+    U16 win_out = U16(win_out_p);
+    for (uint s = 0u; s < S; ++s) {
+        const uint i = n + s;
+        if (i < S) {
+            win_out.v[c0 * S + s] = win_in.v[c0 * S + i];
+            win_out.v[(c0 + 1u) * S + s] = win_in.v[(c0 + 1u) * S + i];
+            win_out.v[(c0 + 2u) * S + s] = win_in.v[(c0 + 2u) * S + i];
+            win_out.v[(c0 + 3u) * S + s] = win_in.v[(c0 + 3u) * S + i];
+        } else {
+            const uvec2 xv = U32x2(x_p + 2u * (uint64_t(i - S) * uint64_t(C) + uint64_t(c0))).v[0];
+            win_out.v[c0 * S + s] = uint16_t(xv.x & 0xffffu);
+            win_out.v[(c0 + 1u) * S + s] = uint16_t(xv.x >> 16u);
+            win_out.v[(c0 + 2u) * S + s] = uint16_t(xv.y & 0xffffu);
+            win_out.v[(c0 + 3u) * S + s] = uint16_t(xv.y >> 16u);
+        }
+    }
+}
+#endif
+
+// Batched conv_window_rollback_vec4_bf16 across `count` independent layers
+// whose `(win_in, x, win_out)` 64-bit device pointers sit in arg(0) as
+// `3 * count` `uvec2(lo, hi)` entries (`thread_position_in_grid.y` = layer).
+#ifdef KERNEL_conv_window_rollback_batched_vec4_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint n = arg_u32(3);
+    const uint skip_n = arg_u32(4);
+    if (skip_n != 0u && n >= skip_n) return;
+    const uint count = arg_u32(5);
+    const uint idx = thread_position_in_grid.y;
+    if (idx >= count) return;
+    const uint C = arg_u32(1);
+    const uint S = arg_u32(2);
+    const uint c4 = thread_position_in_grid.x;
+    const uint c0 = 4u * c4;
+    if (c0 >= C) return;
+    const uvec2 p0 = U32x2(arg(0)).v[3u * idx];
+    const uvec2 p1 = U32x2(arg(0)).v[3u * idx + 1u];
+    const uvec2 p2 = U32x2(arg(0)).v[3u * idx + 2u];
+    const uint64_t win_in_p = uint64_t(p0.x) | (uint64_t(p0.y) << 32u);
+    const uint64_t x_p = uint64_t(p1.x) | (uint64_t(p1.y) << 32u);
+    const uint64_t win_out_p = uint64_t(p2.x) | (uint64_t(p2.y) << 32u);
+    if (S == 3u) {
+        u16vec4 r[3];
+        [[unroll]] for (uint s = 0u; s < 3u; ++s) {
+            const uint i = n + s;
+            if (i < 3u) {
+                U16 win_in = U16(win_in_p);
+                r[s] = u16vec4(
+                    win_in.v[c0 * 3u + i],
+                    win_in.v[(c0 + 1u) * 3u + i],
+                    win_in.v[(c0 + 2u) * 3u + i],
+                    win_in.v[(c0 + 3u) * 3u + i]
+                );
+            } else {
+                const uvec2 xv = U32x2(x_p + 2u * (uint64_t(i - 3u) * uint64_t(C) + uint64_t(c0))).v[0];
+                r[s] = u16vec4(
+                    uint16_t(xv.x & 0xffffu),
+                    uint16_t(xv.x >> 16u),
+                    uint16_t(xv.y & 0xffffu),
+                    uint16_t(xv.y >> 16u)
+                );
+            }
+        }
+        const uint w0 = uint(r[0].x) | (uint(r[1].x) << 16u);
+        const uint w1 = uint(r[2].x) | (uint(r[0].y) << 16u);
+        const uint w2 = uint(r[1].y) | (uint(r[2].y) << 16u);
+        const uint w3 = uint(r[0].z) | (uint(r[1].z) << 16u);
+        const uint w4 = uint(r[2].z) | (uint(r[0].w) << 16u);
+        const uint w5 = uint(r[1].w) | (uint(r[2].w) << 16u);
+        U32x2 dst = U32x2(win_out_p + 24u * uint64_t(c4));
+        dst.v[0] = uvec2(w0, w1);
+        dst.v[1] = uvec2(w2, w3);
+        dst.v[2] = uvec2(w4, w5);
+        return;
+    }
+    U16 win_in = U16(win_in_p);
+    U16 win_out = U16(win_out_p);
+    for (uint s = 0u; s < S; ++s) {
+        const uint i = n + s;
+        if (i < S) {
+            win_out.v[c0 * S + s] = win_in.v[c0 * S + i];
+            win_out.v[(c0 + 1u) * S + s] = win_in.v[(c0 + 1u) * S + i];
+            win_out.v[(c0 + 2u) * S + s] = win_in.v[(c0 + 2u) * S + i];
+            win_out.v[(c0 + 3u) * S + s] = win_in.v[(c0 + 3u) * S + i];
+        } else {
+            const uvec2 xv = U32x2(x_p + 2u * (uint64_t(i - S) * uint64_t(C) + uint64_t(c0))).v[0];
+            win_out.v[c0 * S + s] = uint16_t(xv.x & 0xffffu);
+            win_out.v[(c0 + 1u) * S + s] = uint16_t(xv.x >> 16u);
+            win_out.v[(c0 + 2u) * S + s] = uint16_t(xv.y & 0xffffu);
+            win_out.v[(c0 + 3u) * S + s] = uint16_t(xv.y >> 16u);
+        }
     }
 }
 #endif

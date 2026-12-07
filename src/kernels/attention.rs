@@ -639,6 +639,120 @@ pub fn k_norm_rope_scatter_rows<'t, 'c>(
     }
 }
 
+/// Fused Q/K/V + QSA indexer prep on Vulkan for `D == 256` Q8 KV caches.
+/// Combines `q_norm_rope_split_rows`, `k_norm_rope_scatter_rows`,
+/// `scatter_kv` (V), `qsa_prep_q`, and `qsa_scatter_keys` into one dispatch.
+/// Returns `Ok(false)` if the inputs do not match the fused kernel's shape or
+/// format so the caller falls back to the separate dispatches.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_qkv_qsa_prep_q8<'t, 'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    qg: &Tensor,
+    q_norm: &Tensor,
+    q_out: &Tensor,
+    gate_out: &Tensor,
+    k_new: &Tensor,
+    k_norm: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_new: &Tensor,
+    v_cache: impl Into<Kv<'c>>,
+    idx_qk: &Tensor,
+    idx_q_norm: &Tensor,
+    idx_q_out: &Tensor,
+    idx_keys: &Tensor,
+    nq: usize,
+    n_idx: usize,
+    rot: usize,
+    pos: impl Into<Pos<'t>>,
+    m: usize,
+    theta: f32,
+    eps: f32,
+    rope_delta: i64,
+) -> Result<bool> {
+    let k_cache = k_cache.into();
+    let v_cache = v_cache.into();
+    if k_cache.format()? != KvFormat::Q8 || v_cache.format()? != KvFormat::Q8 {
+        return Ok(false);
+    }
+    let (nkv, max_seq, d) = k_cache.shape();
+    let idx_d = idx_q_norm.numel();
+    if d != 256
+        || v_cache.shape() != (nkv, max_seq, d)
+        || idx_d == 0
+        || idx_d > 256
+        || !idx_d.is_multiple_of(32)
+        || rot > idx_d
+        || !rot.is_multiple_of(2)
+        || m == 0
+        || m > 65535
+        || ctx.max_workgroup_invocations() < 256
+    {
+        return Ok(false);
+    }
+    let pos = pos.into();
+    let delta = Rope::delta_i32(rope_delta)?;
+    ensure!(
+        pos.max + m <= max_seq,
+        "position {} + {m} exceeds cache {max_seq}",
+        pos.max
+    );
+    ensure!(qg.numel() == m * nq * 2 * d, "qg size mismatch");
+    ensure!(q_out.numel() == m * nq * d, "q_out size mismatch");
+    ensure!(gate_out.numel() == m * nq * d, "gate_out size mismatch");
+    ensure!(q_norm.numel() == d && k_norm.numel() == d, "QK norm weight size mismatch");
+    ensure!(k_new.numel() == m * nkv * d && v_new.numel() == m * nkv * d, "KV row size mismatch");
+    ensure!(idx_qk.numel() == m * (n_idx + 1) * idx_d, "idx_qk size mismatch");
+    ensure!(idx_q_out.numel() == m * n_idx * idx_d, "idx_q_out size mismatch");
+    ensure!(idx_keys.numel() >= (pos.max + m) * idx_d, "idx_keys cache too small");
+    for tensor in [
+        qg, q_norm, q_out, gate_out, k_new, k_norm, v_new, idx_qk, idx_q_norm, idx_q_out,
+        idx_keys,
+    ] {
+        if tensor.dtype() != DType::BF16 {
+            return Ok(false);
+        }
+    }
+    let pipeline = ctx.pipeline("attn_qkv_qsa_prep_q8", SOURCE, MslVersion::V3_1)?;
+    let groups_x = nq + 2 * nkv + n_idx + 1;
+    pass.dispatch_with(
+        &pipeline,
+        &[
+            qg.binding(),
+            q_norm.binding(),
+            q_out.binding(),
+            gate_out.binding(),
+            k_new.binding(),
+            k_norm.binding(),
+            k_cache.values.binding(),
+            k_cache.scales()?.binding(),
+            v_new.binding(),
+            v_cache.values.binding(),
+            v_cache.scales()?.binding(),
+            idx_qk.binding(),
+            idx_q_norm.binding(),
+            idx_q_out.binding(),
+            idx_keys.binding(),
+        ],
+        &[
+            Param::U32(d as u32),
+            Param::U32(idx_d as u32),
+            Param::U32(rot as u32),
+            pos.param(),
+            Param::F32(theta),
+            Param::F32(eps),
+            Param::U32(max_seq as u32),
+            Param::U32(delta as u32),
+            Param::U32(nq as u32),
+            Param::U32(nkv as u32),
+            Param::U32(n_idx as u32),
+        ],
+        Grid::Threadgroups { groups: (groups_x, m, 1), threadgroup: (256, 1, 1) },
+    )?;
+    Ok(true)
+}
+
 /// Dequantizes rows `0..len` of a q8 cache into the bf16 `out`
 /// (`[KVH, out_cap, D]`, `out_cap >= len`): the staging the dense tensor-op
 /// prefill reads in q8 mode (its window never passes the indexer's dense
@@ -1001,6 +1115,8 @@ const SDPA_PREFILL_THREADS: usize = 128;
 
 /// Keys per split of [`sdpa_rows_split`] (`FA_BK` in attention.comp).
 const SDPA_ROWS_SPLIT_KEYS: usize = 128;
+/// Keys per split of [`sdpa_rows_split_q8`] (non-matrix-unit Q8 split-K path).
+const SDPA_ROWS_SPLIT_Q8_KEYS: usize = 64;
 /// Rows [`sdpa_rows_split`] takes: one query tile.
 pub const SDPA_ROWS_SPLIT_MAX_ROWS: usize = SDPA_PREFILL_BQ;
 
@@ -1013,6 +1129,18 @@ pub fn sdpa_rows_split_scratch_numel(
     max_len: usize,
 ) -> usize {
     m * nq * max_len.div_ceil(SDPA_ROWS_SPLIT_KEYS) * (d + 2)
+}
+
+/// F32 elements of the scratch [`sdpa_rows_split_q8`] needs for `m` rows of
+/// `nq` heads of dim `d` at most `max_len` positions after the chunk.
+#[cfg(target_os = "linux")]
+pub fn sdpa_rows_split_q8_scratch_numel(
+    m: usize,
+    nq: usize,
+    d: usize,
+    max_len: usize,
+) -> usize {
+    m * nq * max_len.div_ceil(SDPA_ROWS_SPLIT_Q8_KEYS) * (d + 2)
 }
 
 /// [`sdpa_prefill`] for a chunk of at most [`SDPA_ROWS_SPLIT_MAX_ROWS`] rows
@@ -1101,6 +1229,108 @@ pub fn sdpa_rows_split<'t>(
             Param::U32(m as u32),
             Param::U32(nq as u32),
             Param::U32(splits as u32),
+        ],
+        Grid::Threadgroups { groups: (nq, m, 1), threadgroup: (d / 4, 1, 1) },
+    )
+}
+
+/// Non-matrix-unit split-K causal attention over Q8 KV caches for small batches
+/// (`1..=SDPA_ROWS_SPLIT_MAX_ROWS`, `D = 256`): splits keys into 64-key tiles
+/// across threadgroups and reads Q8 caches directly without `kv_dequant_q8`,
+/// then combines via `sdpa_rows_split_combine_bits`. Vulkan only.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_rows_split_q8<'t, 'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_cache: impl Into<Kv<'c>>,
+    out: &Tensor,
+    base_len: impl Into<Pos<'t>>,
+    scale: f32,
+    scratch: &Tensor,
+) -> Result<()> {
+    let (k_kv, v_kv) = (k_cache.into(), v_cache.into());
+    let base_len = base_len.into();
+    ensure!(
+        Kv::pair_format(&k_kv, &v_kv)? == KvFormat::Q8,
+        "sdpa_rows_split_q8 expects Q8 caches"
+    );
+    let (kvh, max_seq, d) = k_kv.shape();
+    ensure!(q.shape().len() == 3 && q.shape()[2] == d, "q must be [M, NQ, D]");
+    let (m, nq) = (q.shape()[0], q.shape()[1]);
+    ensure!(
+        (1..=SDPA_ROWS_SPLIT_MAX_ROWS).contains(&m),
+        "rows {m} outside 1..={SDPA_ROWS_SPLIT_MAX_ROWS}"
+    );
+    ensure!(
+        out.numel() == q.numel() && out.dtype() == DType::BF16,
+        "out shape mismatch"
+    );
+    ensure!(out.binding().1 % 4 == 0, "out must be 4-byte aligned");
+    ensure!(nq.is_multiple_of(kvh), "NQ {nq} not a multiple of KVH {kvh}");
+    let group = nq / kvh;
+    ensure!(
+        32 * group <= ctx.max_workgroup_invocations(),
+        "GQA group {group} exceeds workgroup limit"
+    );
+    ensure!(
+        d == FA_D,
+        "head dim {d} is not the compiled flash-attention head dim {FA_D}"
+    );
+    ensure!(
+        base_len.max + m <= max_seq && max_seq <= MAX_SEQ,
+        "chunk exceeds kernel MAX_SEQ"
+    );
+    let max_len = base_len.max + m;
+    let splits = max_len.div_ceil(SDPA_ROWS_SPLIT_Q8_KEYS);
+    ensure!(
+        scratch.dtype() == DType::F32
+            && scratch.numel() >= sdpa_rows_split_q8_scratch_numel(m, nq, d, max_len),
+        "split rows q8 scratch too small"
+    );
+    let (ks, vs) = (
+        k_kv.scales.ok_or_else(|| anyhow::anyhow!("q8 k cache missing scales"))?,
+        v_kv.scales.ok_or_else(|| anyhow::anyhow!("q8 v cache missing scales"))?,
+    );
+    let tiles = ctx.pipeline("sdpa_rows_split_q8", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &tiles,
+        &[
+            q.binding(),
+            k_kv.values.binding(),
+            ks.binding(),
+            v_kv.values.binding(),
+            vs.binding(),
+            scratch.binding(),
+        ],
+        &[
+            Param::U32(max_seq as u32),
+            base_len.param(),
+            Param::U32(m as u32),
+            Param::U32(nq as u32),
+            Param::U32(group as u32),
+            Param::F32(scale),
+            Param::U32(splits as u32),
+        ],
+        Grid::Threadgroups {
+            groups: (splits, kvh, m.div_ceil(2)),
+            threadgroup: (32 * group, 1, 1),
+        },
+    )?;
+    pass.level_barrier(&[scratch])?;
+    let combine =
+        ctx.pipeline("sdpa_rows_split_combine_bits", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &combine,
+        &[scratch.binding(), out.binding()],
+        &[
+            base_len.param(),
+            Param::U32(m as u32),
+            Param::U32(nq as u32),
+            Param::U32(splits as u32),
+            Param::U32(SDPA_ROWS_SPLIT_Q8_KEYS as u32),
         ],
         Grid::Threadgroups { groups: (nq, m, 1), threadgroup: (d / 4, 1, 1) },
     )
@@ -1476,6 +1706,29 @@ pub fn sdpa_decode_split64_bf16_gated<'c>(
         let splits = len.div_ceil(SDPA_SPLIT64);
         let fits =
             partials.numel() >= nq * splits * d && stats.numel() >= nq * splits * 2;
+        if format == KvFormat::Q8 && len <= SDPA_SPLIT && d == 256 {
+            let p = ctx.pipeline("sdpa_decode_single_q8_gate", SOURCE, MslVersion::V3_1)?;
+            return pass.dispatch_at(
+                &p,
+                &[
+                    q.binding(),
+                    k_kv.values.binding(),
+                    k_kv.scales()?.binding(),
+                    v_kv.values.binding(),
+                    v_kv.scales()?.binding(),
+                    gate.binding(),
+                    gated_out.binding(),
+                ],
+                &[
+                    &u32_bytes(d),
+                    &u32_bytes(max_seq),
+                    &u32_bytes(len),
+                    &u32_bytes(nq / kvh),
+                    &scale.to_ne_bytes(),
+                ],
+                Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
+            );
+        }
         if format == KvFormat::Q8
             && len > SDPA_SPLIT64
             && fits

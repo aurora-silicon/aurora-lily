@@ -70,7 +70,7 @@ impl HcWeights {
             }
         }
         let down = one(&self.down)?;
-        if !matches!(down.ty, GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0) {
+        if !matches!(down.ty, GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0 | GgmlType::Q5K) {
             return None;
         }
         let up = one(&self.up)?;

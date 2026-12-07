@@ -51,6 +51,143 @@ pub fn moe_router_topk(
     )
 }
 
+/// Fused decode router top-k (E <= 256) + shared-expert `silu(gate) * up -> act`
+/// in a single 256-thread workgroup (subgroup 0 selects experts while subgroups
+/// 1..7 compute `silu_mul_bf16` in parallel). Returns `Ok(true)` if dispatched.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_router_topk_silu_fused(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    logits: &Tensor,
+    indices: &Tensor,
+    scores: &Tensor,
+    gate: &Tensor,
+    up: &Tensor,
+    act: &Tensor,
+    renorm: bool,
+) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let e = logits.numel();
+        let k = indices.numel();
+        let n = act.numel();
+        if e <= 256
+            && k <= ROUTER_MAX_K
+            && k <= e
+            && n > 0
+            && logits.dtype() == DType::F32
+            && indices.dtype() == DType::U32
+            && scores.dtype() == DType::F32
+            && gate.dtype() == DType::BF16
+            && up.dtype() == DType::BF16
+            && act.dtype() == DType::BF16
+            && gate.numel() == n
+            && up.numel() == n
+            && ctx.max_workgroup_invocations() >= 256
+        {
+            let pipeline =
+                ctx.pipeline("moe_router_topk_e8_silu", SOURCE, MslVersion::V3_1)?;
+            pass.dispatch_at(
+                &pipeline,
+                &[
+                    logits.binding(),
+                    indices.binding(),
+                    scores.binding(),
+                    gate.binding(),
+                    up.binding(),
+                    act.binding(),
+                ],
+                &[
+                    &u32_bytes(e),
+                    &u32_bytes(k),
+                    &u32_bytes(renorm as usize),
+                    &u32_bytes(n),
+                ],
+                Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ctx, pass, logits, indices, scores, gate, up, act, renorm);
+        Ok(false)
+    }
+}
+
+/// Fused multi-row router top-k (E <= 256) + shared-expert `silu(gate) * up -> act`
+/// in one `(m, 1, 1)` x `256` dispatch. Returns `Ok(true)` if dispatched.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_router_topk_rows_silu_fused(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    logits: &Tensor,
+    indices: &Tensor,
+    scores: &Tensor,
+    gate: &Tensor,
+    up: &Tensor,
+    act: &Tensor,
+    renorm: bool,
+) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        if logits.shape().len() != 2
+            || gate.shape().len() != 2
+            || up.shape().len() != 2
+            || act.shape().len() != 2
+        {
+            return Ok(false);
+        }
+        let (m, e) = (logits.shape()[0], logits.shape()[1]);
+        let k = indices.shape()[1];
+        let n = act.shape()[1];
+        if m > 0
+            && e <= 256
+            && k <= ROUTER_MAX_K
+            && k <= e
+            && n > 0
+            && logits.dtype() == DType::BF16
+            && indices.dtype() == DType::U32
+            && scores.dtype() == DType::F32
+            && gate.dtype() == DType::BF16
+            && up.dtype() == DType::BF16
+            && act.dtype() == DType::BF16
+            && gate.shape() == [m, n]
+            && up.shape() == [m, n]
+            && ctx.max_workgroup_invocations() >= 256
+        {
+            let pipeline =
+                ctx.pipeline("moe_router_topk_rows_e8_silu", SOURCE, MslVersion::V3_1)?;
+            pass.dispatch_at(
+                &pipeline,
+                &[
+                    logits.binding(),
+                    indices.binding(),
+                    scores.binding(),
+                    gate.binding(),
+                    up.binding(),
+                    act.binding(),
+                ],
+                &[
+                    &u32_bytes(e),
+                    &u32_bytes(k),
+                    &u32_bytes(renorm as usize),
+                    &u32_bytes(n),
+                ],
+                Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (256, 1, 1) },
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ctx, pass, logits, indices, scores, gate, up, act, renorm);
+        Ok(false)
+    }
+}
+
 /// The router kernel instantiated for `e` logits: one simdgroup selects, each
 /// lane holding `EPL` experts in registers (`E <= 32 * EPL`).
 fn router_kernel(e: usize, rows: bool) -> Result<&'static str> {

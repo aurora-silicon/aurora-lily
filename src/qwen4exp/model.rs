@@ -28,7 +28,8 @@ use crate::kernels::attention::{
 #[cfg(target_os = "linux")]
 use crate::kernels::attention::{
     SDPA_ROWS_SPLIT_MAX_ROWS, k_norm_rope_scatter_rows, q_norm_rope_split_rows,
-    sdpa_rows_split, sdpa_rows_split_scratch_numel,
+    sdpa_rows_split, sdpa_rows_split_q8, sdpa_rows_split_q8_scratch_numel,
+    sdpa_rows_split_scratch_numel,
 };
 use crate::kernels::elementwise::{
     add_bf16, copy_words, gather_row_bf16, sigmoid_mul_bf16,
@@ -354,6 +355,9 @@ pub struct Qwen4ExpModel {
     /// row-count invariant (non-matrix-unit G16 kernels), allowing the draft
     /// gate to trim low-confidence proposals without changing greedy outputs.
     pub(super) g16_row_invariant: bool,
+    /// Whether every trunk layer also stays on bit-exact `m = 1..=8` G16
+    /// kernels (allowing automatic draft gating up to 7 drafts).
+    pub(super) g16_wide_row_invariant: bool,
     /// The attention K/V caches' element format (`--kv-cache`); states and
     /// scratch made after [`Self::set_kv_format`] follow it.
     kv_format: KvFormat,
@@ -1290,6 +1294,26 @@ pub(super) struct SpecScratch {
     /// U32 control block the GPU fills with the accepted count and what
     /// follows from it (`kernels::spec`), read by the draft pass's dispatches.
     pub(super) ctrl: Tensor,
+    /// U32 `[MAX_DRAFTS * 3]`: indirect dispatch commands for gated draft
+    /// chain LM-head projections (written on GPU when earlier proposals fell
+    /// below the confidence gate).
+    pub(super) draft_indirect: Tensor,
+    /// Host-written grid specs and GPU-written indirect command tables for
+    /// skipping entire dead speculative draft chain steps (`i >= 2`, up to
+    /// `DRAFT_GATE_SLOTS` dispatches per step).
+    #[cfg(target_os = "linux")]
+    pub(super) draft_gate_specs: Tensor,
+    #[cfg(target_os = "linux")]
+    pub(super) draft_gate_ind: Tensor,
+    /// Batched GDN rollback pointer tables (Linux): `(mid_addr, state_addr)`
+    /// pairs (`4 * gdn_layers` U32s) and per-`conv_slot` `(win_in, conv_in,
+    /// win_out)` triplets (`6 * gdn_layers` U32s), populated lazily per state.
+    #[cfg(target_os = "linux")]
+    pub(super) rollback_copy_ptrs: Tensor,
+    #[cfg(target_os = "linux")]
+    pub(super) rollback_conv_ptrs: [Tensor; 2],
+    #[cfg(target_os = "linux")]
+    pub(super) rollback_ptrs_tag: std::sync::atomic::AtomicU64,
     /// bf16 `[1, G*H]`: the head residual row the chain continues from.
     pub(super) chain_in: Tensor,
 }
@@ -1348,6 +1372,20 @@ impl SpecScratch {
             dists: DraftDists::new(ctx, max_drafts)?,
             mtp_ids: Tensor::zeros(ctx, &[rows], DType::U32)?,
             ctrl: Tensor::zeros(ctx, &[ctrl_words(max_drafts)], DType::U32)?,
+            draft_indirect: Tensor::zeros(ctx, &[max_drafts * 3], DType::U32)?,
+            #[cfg(target_os = "linux")]
+            draft_gate_specs: Tensor::zeros(ctx, &[max_drafts * 96 * 3], DType::U32)?,
+            #[cfg(target_os = "linux")]
+            draft_gate_ind: Tensor::zeros(ctx, &[max_drafts * 96 * 3], DType::U32)?,
+            #[cfg(target_os = "linux")]
+            rollback_copy_ptrs: Tensor::zeros(ctx, &[(gdn_layers * 4).max(4)], DType::U32)?,
+            #[cfg(target_os = "linux")]
+            rollback_conv_ptrs: [
+                Tensor::zeros(ctx, &[(gdn_layers * 6).max(6)], DType::U32)?,
+                Tensor::zeros(ctx, &[(gdn_layers * 6).max(6)], DType::U32)?,
+            ],
+            #[cfg(target_os = "linux")]
+            rollback_ptrs_tag: std::sync::atomic::AtomicU64::new(0),
             chain_in: Tensor::zeros(ctx, &[1, cfg.hc_width()], DType::BF16)?,
         })
     }
@@ -1578,6 +1616,13 @@ impl PrefillScratch {
                 ctx,
                 &[if ctx.matrix_units() {
                     sdpa_rows_split_scratch_numel(
+                        m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
+                        nq,
+                        hd,
+                        cfg.indexer.dense_limit() + SDPA_ROWS_SPLIT_MAX_ROWS,
+                    )
+                } else if kv_format == KvFormat::Q8 {
+                    sdpa_rows_split_q8_scratch_numel(
                         m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
                         nq,
                         hd,
@@ -1941,6 +1986,9 @@ impl Qwen4ExpModel {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|c| c.is_power_of_two() && (256..=PREFILL_CHUNK * 2).contains(c))
             .unwrap_or(PREFILL_CHUNK);
+        let g16_row_invariant = crate::kernels::qwen_gguf::use_g16_moe(ctx);
+        let g16_wide_row_invariant =
+            g16_row_invariant && Self::trunk_wide_row_invariant(ctx, &config, &weights);
         let spec_max_drafts = if weights.mtp.is_some() { 3 } else { 0 };
         let verify_max_drafts = spec_max_drafts;
         Ok(Self {
@@ -1956,13 +2004,126 @@ impl Qwen4ExpModel {
             draft_gate: super::spec::draft_gate_env(),
             spec_max_drafts,
             verify_max_drafts,
-            g16_row_invariant: crate::kernels::qwen_gguf::use_g16_moe(ctx),
+            g16_row_invariant,
+            g16_wide_row_invariant,
             kv_format: kv_format_from_env()?.unwrap_or_default(),
             checkpoint_id,
             context_cap,
             prefill_upfront: false,
             acquire_reserve: None,
         })
+    }
+
+    /// Whether every trunk layer's GGUF projections, hyper-connection reads,
+    /// and routed experts stay on exact-F32 `m = 1..=8` kernels, keeping
+    /// speculative verify bit-invariant across `m = 1..=GEMV_MAX_ROWS_WIDE`.
+    fn trunk_wide_row_invariant(
+        ctx: &MetalContext,
+        cfg: &Qwen4ExpConfig,
+        weights: &ModelWeights,
+    ) -> bool {
+        use crate::gguf::GgmlType;
+        use crate::kernels::qwen_gguf::{
+            GEMV_MAX_ROWS_WIDE, gemv_supports_wide, moe_verify_grouped_supports,
+        };
+        use crate::weights::LinearWeights;
+        if !ctx.shader_int8() || cfg.hc_count > 4 {
+            return false;
+        }
+        let h = cfg.hidden_size;
+        let inter = cfg.moe_intermediate_size;
+        let hc_ok = |hc: &HcWeights| -> bool {
+            let Some((down, up, _)) = hc.gguf_parts() else {
+                return false;
+            };
+            let up_align = match up.ty {
+                GgmlType::Bf16 => 8,
+                GgmlType::Q8_0 => 32,
+                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => 256,
+                _ => return false,
+            };
+            down.ty == GgmlType::Q8_0
+                && h.is_multiple_of(32)
+                && down.rows.is_multiple_of(up_align)
+        };
+        let lin_ok = |w: &LinearWeights| -> bool {
+            let Some(g) = w.gguf() else {
+                return false;
+            };
+            g.parts.iter().all(|p| {
+                gemv_supports_wide(ctx, p.ty, p.cols, p.rows, GEMV_MAX_ROWS_WIDE)
+            })
+        };
+        fn expert_one(
+            w: &LinearWeights,
+        ) -> Option<&crate::kernels::qwen_gguf::QWeight> {
+            match w.gguf() {
+                Some(g) if g.parts.len() == 1 => Some(&g.parts[0]),
+                _ => None,
+            }
+        }
+        if !hc_ok(&weights.final_mixer) || !lin_ok(&weights.lm_head) {
+            return false;
+        }
+        for layer in &weights.layers {
+            if !hc_ok(&layer.attn_hc) || !hc_ok(&layer.mlp_hc) {
+                return false;
+            }
+            if let Some(ple) = &layer.ple
+                && (!lin_ok(&ple.key_proj) || !lin_ok(&ple.value_proj))
+            {
+                return false;
+            }
+            let mixer_ok = match &layer.mixer {
+                Mixer::Gdn(g) => {
+                    lin_ok(&g.in_proj_qkv)
+                        && lin_ok(&g.in_proj_z)
+                        && lin_ok(&g.in_proj_a)
+                        && lin_ok(&g.in_proj_b)
+                        && lin_ok(&g.out_proj)
+                }
+                Mixer::Attn(a) => {
+                    lin_ok(&a.q_proj)
+                        && lin_ok(&a.k_proj)
+                        && lin_ok(&a.v_proj)
+                        && lin_ok(&a.o_proj)
+                        && lin_ok(&a.indexer.qk_proj)
+                }
+            };
+            if !mixer_ok {
+                return false;
+            }
+            let ffn = &layer.ffn;
+            if !lin_ok(&ffn.gate)
+                || !lin_ok(&ffn.shared_gate)
+                || !lin_ok(&ffn.shared.gate_proj)
+                || !lin_ok(&ffn.shared.up_proj)
+                || !lin_ok(&ffn.shared.down_proj)
+            {
+                return false;
+            }
+            let (Some(eg), Some(eu), Some(ed)) = (
+                expert_one(&ffn.expert_gate),
+                expert_one(&ffn.expert_up),
+                expert_one(&ffn.expert_down),
+            ) else {
+                return false;
+            };
+            if eg.ty != eu.ty {
+                return false;
+            }
+            let moe_ok = (moe_verify_grouped_supports(eg.ty, ed.ty)
+                && eg.cols.is_multiple_of(256)
+                && inter.is_multiple_of(256)
+                && ed.cols == inter)
+                || (eg.ty == GgmlType::Q8_0
+                    && ed.ty == GgmlType::Q8_0
+                    && inter == 512);
+            if !moe_ok {
+                return false;
+            }
+        }
+        true
     }
 
     /// Under `--memory-limit-gb` (a GGUF load: there is no expert cache to
@@ -4232,15 +4393,53 @@ impl Qwen4ExpModel {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
         // GGUF F16/BF16/Q8_0 down + F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K up mixers:
-        // fused read up to four rows (up to eight rows for Q8_0 down + BF16
-        // up on matrix-unit shaderInt8 GPUs).
+        // fast 3-dispatch Q8_0 path (parallel inject+RMSNorm -> fused down/silu
+        // -> fused up/mix over pre-normalized `out.hn`) when supported, else
+        // fused 2-dispatch read.
+        #[cfg(target_os = "linux")]
+        if let Some((down, up, inject)) = hc.gguf_parts()
+            && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+            && (1..=crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE).contains(&m)
+            && crate::kernels::qwen_gguf::hc_read_fast_supports(ctx, down, up, inject, h, g)
+            && hyper.binding().1.is_multiple_of(16)
+            && hc.norm.binding().1.is_multiple_of(16)
+            && out.hn.binding().1.is_multiple_of(16)
+            && prev_branch.is_none_or(|b| b.binding().1.is_multiple_of(16))
+        {
+            crate::kernels::qwen_gguf::hc_read_fast_q8_0(
+                ctx,
+                pass,
+                hyper,
+                prev_branch,
+                &hc.norm,
+                down,
+                inject,
+                up,
+                &out.hn,
+                &out.act,
+                &out.inj,
+                &out.mixed,
+                h,
+                g,
+                cfg.rms_norm_eps,
+                NORM_WEIGHT_BIAS,
+                m,
+            )?;
+            return pass.level_barrier(&[&out.mixed]);
+        }
         if let Some((down, up, inject)) = hc.gguf_parts()
             && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
             && {
                 use crate::gguf::GgmlType;
                 let max_m = if down.ty == GgmlType::Q8_0
-                    && up.ty == GgmlType::Bf16
-                    && ctx.matrix_units()
+                    && matches!(
+                        up.ty,
+                        GgmlType::Bf16
+                            | GgmlType::Q8_0
+                            | GgmlType::Q4K
+                            | GgmlType::Q5K
+                            | GgmlType::Q6K
+                    )
                     && ctx.shader_int8()
                 {
                     crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
@@ -4590,6 +4789,38 @@ impl Qwen4ExpModel {
         capture: Option<&Capture>,
     ) -> Result<()> {
         let cfg = &self.config;
+        #[cfg(target_os = "linux")]
+        let did_fused_verify = crate::kernels::gdn::gdn_verify_conv_gated_fused(
+            ctx,
+            pass,
+            &ps.qkv,
+            &conv_windows[conv_slot],
+            &conv_windows[1 - conv_slot],
+            &w.conv_w,
+            &ps.a,
+            &ps.b,
+            &w.a_log,
+            &w.dt_bias,
+            gdn_state,
+            &ps.z,
+            &w.norm_w,
+            &ps.gdn_gated,
+            self.gdn_scale,
+            cfg.linear_num_key_heads,
+            capture.and_then(|c| c.mid.as_ref()),
+            capture.map(|c| &c.conv_in),
+            cfg.rms_norm_eps,
+            self.gdn_gate,
+        )?;
+        #[cfg(not(target_os = "linux"))]
+        let did_fused_verify = false;
+        if did_fused_verify {
+            return pass.level_barrier(&[
+                &ps.gdn_gated,
+                gdn_state,
+                &conv_windows[1 - conv_slot],
+            ]);
+        }
         if let Some(c) = capture {
             copy_words(ctx, pass, &ps.qkv, &c.conv_in)?;
         }
@@ -4756,31 +4987,65 @@ impl Qwen4ExpModel {
         let fused_qk = false;
         if fused_qk {
             #[cfg(target_os = "linux")]
-            if let Rope::Delta(delta) = rope {
-                q_norm_rope_split_rows(
-                    ctx, pass, &ps.qg, &w.q_norm, &ps.q, &ps.gate, rot, pos, theta,
-                    eps, delta,
-                )?;
-                k_norm_rope_scatter_rows(
-                    ctx, pass, &ps.k_new, &w.k_norm, k_cache, rot, pos, theta, eps,
+            let did_fused_all = if let Rope::Delta(delta) = rope {
+                crate::kernels::attention::attn_qkv_qsa_prep_q8(
+                    ctx,
+                    pass,
+                    &ps.qg,
+                    &w.q_norm,
+                    &ps.q,
+                    &ps.gate,
+                    &ps.k_new,
+                    &w.k_norm,
+                    k_cache,
+                    &ps.v_new,
+                    v_cache,
+                    &ps.idx_qk,
+                    &w.indexer.q_norm,
+                    &ps.idx_q,
+                    idx_keys,
+                    nq,
+                    idx.n_heads,
+                    rot,
+                    pos,
+                    m,
+                    theta,
+                    eps,
                     delta,
+                )?
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "linux"))]
+            let did_fused_all = false;
+            if !did_fused_all {
+                #[cfg(target_os = "linux")]
+                if let Rope::Delta(delta) = rope {
+                    q_norm_rope_split_rows(
+                        ctx, pass, &ps.qg, &w.q_norm, &ps.q, &ps.gate, rot, pos, theta,
+                        eps, delta,
+                    )?;
+                    k_norm_rope_scatter_rows(
+                        ctx, pass, &ps.k_new, &w.k_norm, k_cache, rot, pos, theta, eps,
+                        delta,
+                    )?;
+                }
+                scatter_kv(ctx, pass, v_cache, &ps.v_new, pos)?;
+                qsa::qsa_prep_q(
+                    ctx,
+                    pass,
+                    &ps.idx_qk,
+                    &w.indexer.q_norm,
+                    &ps.idx_q,
+                    idx.n_heads,
+                    rot,
+                    pos,
+                    theta,
+                    eps,
+                    rope,
                 )?;
+                qsa::qsa_scatter_keys(ctx, pass, &ps.idx_qk, idx_keys, idx.n_heads, pos)?;
             }
-            scatter_kv(ctx, pass, v_cache, &ps.v_new, pos)?;
-            qsa::qsa_prep_q(
-                ctx,
-                pass,
-                &ps.idx_qk,
-                &w.indexer.q_norm,
-                &ps.idx_q,
-                idx.n_heads,
-                rot,
-                pos,
-                theta,
-                eps,
-                rope,
-            )?;
-            qsa::qsa_scatter_keys(ctx, pass, &ps.idx_qk, idx_keys, idx.n_heads, pos)?;
             pass.level_barrier(&[
                 &ps.q,
                 &ps.gate,
@@ -4982,11 +5247,49 @@ impl Qwen4ExpModel {
                 sdpa_prefill(ctx, pass, q, k, v, out, pos, self.attn_scale)
             };
 
+        let try_dense_split_q8 = |q: &Tensor, out: &Tensor| -> Result<bool> {
+            #[cfg(target_os = "linux")]
+            {
+                let q_rows = q.shape()[0];
+                if !ctx.matrix_units()
+                    && m <= SDPA_ROWS_SPLIT_MAX_ROWS
+                    && k_cache.scales.is_some()
+                    && q_rows <= SDPA_ROWS_SPLIT_MAX_ROWS
+                    && 32 * (nq / cfg.num_key_value_heads)
+                        <= ctx.max_workgroup_invocations()
+                    && ps.attn_rows_split.numel()
+                        >= sdpa_rows_split_q8_scratch_numel(
+                            q_rows,
+                            nq,
+                            hd,
+                            pos.max + q_rows,
+                        )
+                {
+                    sdpa_rows_split_q8(
+                        ctx,
+                        pass,
+                        q,
+                        k_cache,
+                        v_cache,
+                        out,
+                        pos,
+                        self.attn_scale,
+                        &ps.attn_rows_split,
+                    )?;
+                    return Ok(true);
+                }
+            }
+            let _ = (q, out);
+            Ok(false)
+        };
+
         if pos.max + m <= idx.dense_limit() {
             // Every query sees at most the budget: the selection is the whole
             // causal window, so the dense kernel is exact.
-            let (k_dense, v_dense) = dense_kv(pos.max + m)?;
-            dense_attn(&ps.q, k_dense, v_dense, &ps.attn_o)?;
+            if !try_dense_split_q8(&ps.q, &ps.attn_o)? {
+                let (k_dense, v_dense) = dense_kv(pos.max + m)?;
+                dense_attn(&ps.q, k_dense, v_dense, &ps.attn_o)?;
+            }
         } else {
             // Rows whose causal window still fits the budget select every
             // visible block, so the dense kernel is exact for them: the
@@ -5019,11 +5322,13 @@ impl Qwen4ExpModel {
             if dense_rows > 0 {
                 let q = ps.q.view(0, &[dense_rows, nq, hd])?;
                 let out = ps.attn_o.view(0, &[dense_rows, nq, hd])?;
-                let (k_dense, v_dense) = match staged_kv {
-                    Some(kv) => kv,
-                    None => dense_kv(pos.max + dense_rows)?,
-                };
-                dense_attn(&q, k_dense, v_dense, &out)?;
+                if staged_kv.is_some() || !try_dense_split_q8(&q, &out)? {
+                    let (k_dense, v_dense) = match staged_kv {
+                        Some(kv) => kv,
+                        None => dense_kv(pos.max + dense_rows)?,
+                    };
+                    dense_attn(&q, k_dense, v_dense, &out)?;
+                }
             }
             let mut gated_in_place = false;
             let qb_cap = ps.qsa.n_sel.numel();
@@ -5302,9 +5607,7 @@ impl Qwen4ExpModel {
             rope,
         )?;
         pass.level_barrier(&[&ps.branch_out])?;
-        hc_inject_bf16(ctx, pass, hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
-        pass.level_barrier(&[hyper])?;
-        self.hc_read_batched(ctx, pass, &mtp.layer.mlp_hc, hyper, s, ps)?;
+        self.hc_read_batched_after(ctx, pass, &mtp.layer.mlp_hc, hyper, s, ps, true)?;
         prefill_moe(
             ctx,
             pass,
@@ -5587,6 +5890,7 @@ impl Qwen4ExpModel {
         hc_broadcast_bf16(ctx, pass, &s.x, &s.hyper, h, g)?;
         pass.level_barrier(&[&s.hyper])?;
 
+        let mut pending_inject = false;
         for (layer_index, (layer, lstate)) in
             self.weights.layers.iter().zip(state.layers.iter()).enumerate()
         {
@@ -5604,7 +5908,8 @@ impl Qwen4ExpModel {
                 }
             }
 
-            self.hc_read_decode(ctx, pass, &layer.attn_hc, s)?;
+            self.hc_read_decode_after(ctx, pass, &layer.attn_hc, s, pending_inject)?;
+            pending_inject = false;
             match (&layer.mixer, lstate) {
                 (Mixer::Gdn(w), LayerState::Gdn { state, conv_windows }) => {
                     self.gdn_decode_branch(
@@ -5636,12 +5941,21 @@ impl Qwen4ExpModel {
                 _ => anyhow::bail!("layer/state kind mismatch"),
             }
             pass.level_barrier(&[&s.branch_out])?;
-            if !crate::ablate::on(crate::ablate::Group::Inject) {
+            let defer_attn_inject = !crate::ablate::on(crate::ablate::Group::Inject)
+                && !crate::ablate::on(crate::ablate::Group::Hc)
+                && self.hc_read_fast_supported(
+                    ctx,
+                    &layer.mlp_hc,
+                    &s.hyper,
+                    &s.hc,
+                    Some(&s.branch_out),
+                );
+            if !defer_attn_inject && !crate::ablate::on(crate::ablate::Group::Inject) {
                 hc_inject_bf16(ctx, pass, &s.hyper, &s.branch_out, &s.hc.inj, h, g)?;
                 pass.level_barrier(&[&s.hyper])?;
             }
 
-            self.hc_read_decode(ctx, pass, &layer.mlp_hc, s)?;
+            self.hc_read_decode_after(ctx, pass, &layer.mlp_hc, s, defer_attn_inject)?;
             decode_moe(
                 ctx,
                 pass,
@@ -5668,25 +5982,64 @@ impl Qwen4ExpModel {
                 1,
                 true,
             )?;
-            if !crate::ablate::on(crate::ablate::Group::Inject) {
-                hc_inject_bf16(ctx, pass, &s.hyper, &s.branch_out, &s.hc.inj, h, g)?;
-                pass.level_barrier(&[&s.hyper])?;
+            let next_hc = if layer_index + 1 < self.weights.layers.len() {
+                self.weights.layers[layer_index + 1]
+                    .ple
+                    .is_none()
+                    .then_some(&self.weights.layers[layer_index + 1].attn_hc)
+            } else {
+                Some(&self.weights.final_mixer)
+            };
+            let defer_mlp_inject = !crate::ablate::on(crate::ablate::Group::Inject)
+                && !crate::ablate::on(crate::ablate::Group::Hc)
+                && s.expert_log.is_none()
+                && s.trunk_log.is_none()
+                && next_hc.is_some_and(|hc| {
+                    self.hc_read_fast_supported(
+                        ctx,
+                        hc,
+                        &s.hyper,
+                        &s.hc,
+                        Some(&s.branch_out),
+                    )
+                });
+            if defer_mlp_inject {
+                pending_inject = true;
+            } else {
+                if !crate::ablate::on(crate::ablate::Group::Inject) {
+                    hc_inject_bf16(
+                        ctx,
+                        pass,
+                        &s.hyper,
+                        &s.branch_out,
+                        &s.hc.inj,
+                        h,
+                        g,
+                    )?;
+                    pass.level_barrier(&[&s.hyper])?;
+                }
+                self.encode_routing_log(
+                    ctx,
+                    pass,
+                    s,
+                    layer_index,
+                    &s.hc.mixed,
+                    &s.hyper,
+                    &s.moe.indices,
+                    state.pos,
+                    1,
+                    true,
+                )?;
             }
-            self.encode_routing_log(
-                ctx,
-                pass,
-                s,
-                layer_index,
-                &s.hc.mixed,
-                &s.hyper,
-                &s.moe.indices,
-                state.pos,
-                1,
-                true,
-            )?;
         }
 
-        self.hc_read_decode(ctx, pass, &self.weights.final_mixer, s)?;
+        self.hc_read_decode_after(
+            ctx,
+            pass,
+            &self.weights.final_mixer,
+            s,
+            pending_inject,
+        )?;
         if !crate::ablate::on(crate::ablate::Group::Head) {
             linear_gemv(ctx, pass, &self.weights.lm_head, &s.hc.mixed, &s.logits)?;
             pass.level_barrier(&[&s.logits])?;
@@ -5703,6 +6056,37 @@ impl Qwen4ExpModel {
     /// normalized stream in f32 where the batched path rounds it to bf16, so
     /// the two differ at bf16 rounding level. Leaves `mixed`/`inj` ordered
     /// for the caller.
+    fn hc_read_fast_supported(
+        &self,
+        ctx: &MetalContext,
+        hc: &HcWeights,
+        hyper: &Tensor,
+        out: &HcScratch,
+        prev_branch: Option<&Tensor>,
+    ) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let cfg = &self.config;
+            let (h, g) = (cfg.hidden_size, cfg.hc_count);
+            if let Some((down, up, inject)) = hc.gguf_parts()
+                && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+            {
+                return crate::kernels::qwen_gguf::hc_read_fast_supports(
+                    ctx, down, up, inject, h, g,
+                ) && hyper.binding().1.is_multiple_of(16)
+                    && hc.norm.binding().1.is_multiple_of(16)
+                    && out.hn.binding().1.is_multiple_of(16)
+                    && prev_branch.is_none_or(|b| b.binding().1.is_multiple_of(16));
+            }
+            false
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (ctx, hc, hyper, out, prev_branch);
+            false
+        }
+    }
+
     fn hc_read_decode(
         &self,
         ctx: &MetalContext,
@@ -5710,8 +6094,57 @@ impl Qwen4ExpModel {
         hc: &HcWeights,
         s: &Scratch,
     ) -> Result<()> {
+        self.hc_read_decode_after(ctx, pass, hc, s, false)
+    }
+
+    fn hc_read_decode_after(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        hc: &HcWeights,
+        s: &Scratch,
+        inject_branch: bool,
+    ) -> Result<()> {
         if crate::ablate::on(crate::ablate::Group::Hc) {
             return Ok(());
+        }
+        let prev = if inject_branch { Some(&s.branch_out) } else { None };
+        #[cfg(target_os = "linux")]
+        if self.hc_read_fast_supported(ctx, hc, &s.hyper, &s.hc, prev) {
+            let cfg = &self.config;
+            let (down, up, inject) = hc.gguf_parts().unwrap();
+            crate::kernels::qwen_gguf::hc_read_fast_q8_0(
+                ctx,
+                pass,
+                &s.hyper,
+                prev,
+                &hc.norm,
+                down,
+                inject,
+                up,
+                &s.hc.hn,
+                &s.hc.act,
+                &s.hc.inj,
+                &s.hc.mixed,
+                cfg.hidden_size,
+                cfg.hc_count,
+                cfg.rms_norm_eps,
+                NORM_WEIGHT_BIAS,
+                1,
+            )?;
+            return pass.level_barrier(&[&s.hc.mixed]);
+        }
+        if let Some(branch) = prev {
+            hc_inject_bf16(
+                ctx,
+                pass,
+                &s.hyper,
+                branch,
+                &s.hc.inj,
+                self.config.hidden_size,
+                self.config.hc_count,
+            )?;
+            pass.level_barrier(&[&s.hyper])?;
         }
         self.hc_read_one(ctx, pass, hc, &s.hyper, &s.hc)
     }
@@ -5910,12 +6343,13 @@ impl Qwen4ExpModel {
         if crate::ablate::on(crate::ablate::Group::GdnStep) {
             return Ok(());
         }
-        conv1d_step(ctx, pass, conv_window, &s.qkv, &w.conv_w, &s.qkv_conv)?;
-        pass.level_barrier(&[&s.qkv_conv, conv_window])?;
-        gdn_step_gated_fused(
+        #[cfg(target_os = "linux")]
+        let did_fused_step = crate::kernels::gdn::gdn_step_conv_gated_fused(
             ctx,
             pass,
-            &s.qkv_conv,
+            &s.qkv,
+            conv_window,
+            &w.conv_w,
             &s.a,
             &s.b,
             &w.a_log,
@@ -5929,7 +6363,32 @@ impl Qwen4ExpModel {
             self.config.rms_norm_eps,
             self.gdn_gate,
         )?;
-        pass.level_barrier(&[&s.gdn_gated, gdn_state])?;
+        #[cfg(not(target_os = "linux"))]
+        let did_fused_step = false;
+        if did_fused_step {
+            pass.level_barrier(&[&s.gdn_gated, gdn_state, conv_window])?;
+        } else {
+            conv1d_step(ctx, pass, conv_window, &s.qkv, &w.conv_w, &s.qkv_conv)?;
+            pass.level_barrier(&[&s.qkv_conv, conv_window])?;
+            gdn_step_gated_fused(
+                ctx,
+                pass,
+                &s.qkv_conv,
+                &s.a,
+                &s.b,
+                &w.a_log,
+                &w.dt_bias,
+                gdn_state,
+                &s.z,
+                &w.norm_w,
+                &s.gdn_gated,
+                self.gdn_scale,
+                self.config.linear_num_key_heads,
+                self.config.rms_norm_eps,
+                self.gdn_gate,
+            )?;
+            pass.level_barrier(&[&s.gdn_gated, gdn_state])?;
+        }
         if crate::ablate::on(crate::ablate::Group::GdnProj) {
             return Ok(());
         }
@@ -5974,28 +6433,58 @@ impl Qwen4ExpModel {
             &[(&w.qkv_proj, &s.attn_qkv), (&w.indexer.qk_proj, &s.idx_qk)],
         )?;
         pass.level_barrier(&[&s.attn_qkv, &s.idx_qk])?;
-        q_norm_rope_split_decode(
-            ctx, pass, &s.qg, &w.q_norm, &s.q, &s.gate, rot, pos, theta, eps,
-            rope_delta,
-        )?;
-        k_norm_rope_scatter_decode(
-            ctx, pass, &s.k_new, &w.k_norm, k_cache, rot, pos, theta, eps, rope_delta,
-        )?;
-        scatter_kv(ctx, pass, v_cache, &s.v_new, pos)?;
-        qsa::qsa_prep_q(
+        #[cfg(target_os = "linux")]
+        let did_fused_prep = crate::kernels::attention::attn_qkv_qsa_prep_q8(
             ctx,
             pass,
+            &s.qg,
+            &w.q_norm,
+            &s.q,
+            &s.gate,
+            &s.k_new,
+            &w.k_norm,
+            k_cache,
+            &s.v_new,
+            v_cache,
             &s.idx_qk,
             &w.indexer.q_norm,
             &s.idx_q,
+            idx_keys,
+            cfg.num_attention_heads,
             idx.n_heads,
             rot,
             pos,
+            1,
             theta,
             eps,
-            Rope::Delta(rope_delta),
+            rope_delta,
         )?;
-        qsa::qsa_scatter_keys(ctx, pass, &s.idx_qk, idx_keys, idx.n_heads, pos)?;
+        #[cfg(not(target_os = "linux"))]
+        let did_fused_prep = false;
+        if !did_fused_prep {
+            q_norm_rope_split_decode(
+                ctx, pass, &s.qg, &w.q_norm, &s.q, &s.gate, rot, pos, theta, eps,
+                rope_delta,
+            )?;
+            k_norm_rope_scatter_decode(
+                ctx, pass, &s.k_new, &w.k_norm, k_cache, rot, pos, theta, eps, rope_delta,
+            )?;
+            scatter_kv(ctx, pass, v_cache, &s.v_new, pos)?;
+            qsa::qsa_prep_q(
+                ctx,
+                pass,
+                &s.idx_qk,
+                &w.indexer.q_norm,
+                &s.idx_q,
+                idx.n_heads,
+                rot,
+                pos,
+                theta,
+                eps,
+                Rope::Delta(rope_delta),
+            )?;
+            qsa::qsa_scatter_keys(ctx, pass, &s.idx_qk, idx_keys, idx.n_heads, pos)?;
+        }
         pass.level_barrier(&[
             &s.q,
             &s.gate,

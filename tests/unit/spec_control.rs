@@ -108,6 +108,31 @@ fn context_copy_merge_and_cooldown() {
 }
 
 #[test]
+fn adaptive_depth_copy_steps_scale_depth_without_polluting_mtp_alpha() {
+    let mut ctrl = AdaptiveDepth::new(5, true);
+    assert_eq!(ctrl.depth(), 3);
+    // Drive MTP acceptance down first.
+    for _ in 0..4 {
+        ctrl.observe_step(3, 0, 12.0, false);
+    }
+    let low_mtp = ctrl.mtp_alpha();
+    assert!(low_mtp < 0.50, "expected low mtp_alpha, got {low_mtp}");
+
+    // Sustained 100% context-copy hits should climb depth back up to max_drafts
+    // while leaving mtp_alpha untouched.
+    for _ in 0..8 {
+        let k = ctrl.depth();
+        let ms = 10.0 * (1.0 + 0.08 * (k - 1) as f64);
+        ctrl.observe_step(k, k, ms, true);
+    }
+    assert_eq!(ctrl.depth(), 5, "expected copy hits to climb to max_drafts");
+    assert!(
+        (ctrl.mtp_alpha() - low_mtp).abs() < 1e-12,
+        "copy steps must not alter mtp_alpha"
+    );
+}
+
+#[test]
 fn context_copy_longest_suffix_and_wide_verbatim_window() {
     let mut cc = ContextCopy::with_wide_window(true, true);
     // Build a 100-token unique block followed by a separator, a short 6-token

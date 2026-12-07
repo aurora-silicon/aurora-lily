@@ -508,10 +508,10 @@ fn speculate_checkpointed<M: LanguageModel>(
                     model
                         .finish_speculation(ctx, state, scratch, kept, false, draft)?;
                     let step_ms = step_started.elapsed().as_secs_f64() * 1e3;
-                    let k = if used_copy {
-                        adaptive.depth()
-                    } else {
+                    let k = if !used_copy {
                         adaptive.observe(proposed_len, kept, step_ms)
+                    } else {
+                        adaptive.depth()
                     };
                     ensure!(
                         state.pos() == rest,

@@ -82,6 +82,36 @@ pub fn gdn_step_gated_fused(
         let vpk = num_heads / num_k_heads;
         let elem = qkv.dtype().size();
         let (qkv_buf, qkv_off) = qkv.binding();
+        if ctx.max_workgroup_invocations() >= 512 {
+            let pipeline =
+                ctx.pipeline("gdn_step_gated_coalesced", SOURCE, MslVersion::V3_1)?;
+            return pass.dispatch_at(
+                &pipeline,
+                &[
+                    (qkv_buf, qkv_off),
+                    (qkv_buf, qkv_off + k_part * elem),
+                    (qkv_buf, qkv_off + 2 * k_part * elem),
+                    a.binding(),
+                    b.binding(),
+                    a_log.binding(),
+                    dt_bias.binding(),
+                    state.binding(),
+                    z.binding(),
+                    norm_w.binding(),
+                    out.binding(),
+                ],
+                &[
+                    &scale.to_ne_bytes(),
+                    &u32_bytes(vpk),
+                    &eps.to_ne_bytes(),
+                    &u32_bytes(gate_act as usize),
+                ],
+                Grid::Threadgroups {
+                    groups: (num_heads, 1, 1),
+                    threadgroup: (512, 1, 1),
+                },
+            );
+        }
         let pipeline = ctx.pipeline("gdn_step_regscan", SOURCE, MslVersion::V3_1)?;
         pass.dispatch_at(
             &pipeline,
@@ -123,6 +153,215 @@ pub fn gdn_step_gated_fused(
         eps,
         gate_act,
     )
+}
+
+/// Fused single-token `conv1d_step` (KD = 4) + coalesced GDN decode step +
+/// gated RMSNorm on Linux Vulkan (`vpk == 2`, `max_workgroup_invocations >= 1024`).
+/// Shifts `conv_window` in place with zero inter-WG races (one WG per key head
+/// owns both of its value heads). Returns `Ok(false)` when unsupported so the
+/// caller falls back to `conv1d_step` + `gdn_step_gated_fused`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_step_conv_gated_fused(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    qkv_in: &Tensor,
+    conv_window: &Tensor,
+    conv_w: &Tensor,
+    a: &Tensor,
+    b: &Tensor,
+    a_log: &Tensor,
+    dt_bias: &Tensor,
+    state: &Tensor,
+    z: &Tensor,
+    norm_w: &Tensor,
+    out: &Tensor,
+    scale: f32,
+    num_k_heads: usize,
+    eps: f32,
+    gate_act: GdnGate,
+) -> Result<bool> {
+    if old_gdn_step() || ctx.max_workgroup_invocations() < 1024 {
+        return Ok(false);
+    }
+    let num_heads = a.numel();
+    let dim = GDN_HEAD_DIM;
+    if num_heads == 0 || num_k_heads == 0 || num_heads != 2 * num_k_heads {
+        return Ok(false);
+    }
+    let c = (2 * num_k_heads + num_heads) * dim;
+    if conv_w.numel() != 4 * c || conv_window.numel() != 3 * c {
+        return Ok(false);
+    }
+    for t in [qkv_in, conv_window, conv_w, a, b, dt_bias, z, out] {
+        if t.dtype() != DType::BF16 {
+            return Ok(false);
+        }
+    }
+    ensure!(qkv_in.numel() == c, "bad fused qkv size");
+    ensure!(b.numel() == num_heads, "b must be BF16 [H]");
+    ensure!(dt_bias.numel() == num_heads, "dt_bias must be BF16 [H]");
+    ensure!(a_log.numel() == num_heads && a_log.dtype() == DType::F32, "a_log must be F32 [H]");
+    ensure!(state.numel() == num_heads * dim * dim && state.dtype() == DType::F32, "bad state");
+    ensure!(z.numel() == num_heads * dim, "z must be BF16 [H, dim]");
+    ensure!(norm_w.numel() == dim && norm_w.dtype() == DType::F32, "norm_w must be F32 [dim]");
+    ensure!(out.numel() == num_heads * dim, "bad output size");
+    let pipeline =
+        ctx.pipeline("gdn_step_conv_gated_coalesced", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            qkv_in.binding(),
+            conv_window.binding(),
+            conv_w.binding(),
+            a.binding(),
+            b.binding(),
+            a_log.binding(),
+            dt_bias.binding(),
+            state.binding(),
+            z.binding(),
+            norm_w.binding(),
+            out.binding(),
+        ],
+        &[
+            &scale.to_ne_bytes(),
+            &u32_bytes(num_heads),
+            &eps.to_ne_bytes(),
+            &u32_bytes(gate_act as usize),
+        ],
+        Grid::Threadgroups {
+            groups: (num_k_heads, 1, 1),
+            threadgroup: (1024, 1, 1),
+        },
+    )?;
+    Ok(true)
+}
+
+/// Fused `conv1d_prefill` (KD = 4, double-buffered `win_in -> win_out`) +
+/// coalesced multi-token GDN verify scan (`1 <= M <= 8`) with coalesced
+/// mid-state snapshots + fused gated RMSNorm on Linux Vulkan.
+/// Returns `Ok(false)` when unsupported so the caller falls back to the
+/// separate dispatches.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_verify_conv_gated_fused(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    qkv_in: &Tensor,
+    win_in: &Tensor,
+    win_out: &Tensor,
+    conv_w: &Tensor,
+    a: &Tensor,
+    b: &Tensor,
+    a_log: &Tensor,
+    dt_bias: &Tensor,
+    state: &Tensor,
+    z: &Tensor,
+    norm_w: &Tensor,
+    out: &Tensor,
+    scale: f32,
+    num_k_heads: usize,
+    mid: Option<&Tensor>,
+    conv_in_out: Option<&Tensor>,
+    eps: f32,
+    gate_act: GdnGate,
+) -> Result<bool> {
+    if ctx.max_workgroup_invocations() < 512
+        || std::env::var_os("LILY_GDN_VERIFY_FUSED").is_some_and(|v| v == "0")
+    {
+        return Ok(false);
+    }
+    let num_heads = a_log.numel();
+    let dim = GDN_HEAD_DIM;
+    if num_heads == 0
+        || num_k_heads == 0
+        || !num_heads.is_multiple_of(num_k_heads)
+        || !a.numel().is_multiple_of(num_heads)
+    {
+        return Ok(false);
+    }
+    let m = a.numel() / num_heads;
+    if m == 0 || m > 16 {
+        return Ok(false);
+    }
+    let c = (2 * num_k_heads + num_heads) * dim;
+    if conv_w.numel() != 4 * c || win_in.numel() != 3 * c || win_out.numel() != 3 * c {
+        return Ok(false);
+    }
+    let (in_buf, in_off) = win_in.binding();
+    let (out_buf, out_off) = win_out.binding();
+    if std::ptr::eq(in_buf, out_buf) && in_off == out_off {
+        return Ok(false);
+    }
+    for t in [qkv_in, win_in, win_out, conv_w, a, b, dt_bias, z, out] {
+        if t.dtype() != DType::BF16 {
+            return Ok(false);
+        }
+    }
+    let vpk = num_heads / num_k_heads;
+    ensure!(qkv_in.numel() == m * c, "bad qkv_in size");
+    ensure!(b.numel() == m * num_heads, "b not [M, H]");
+    ensure!(dt_bias.numel() == num_heads, "dt_bias not [H]");
+    ensure!(a_log.dtype() == DType::F32, "a_log must be F32");
+    ensure!(state.numel() == num_heads * dim * dim && state.dtype() == DType::F32, "bad state");
+    ensure!(z.numel() == m * num_heads * dim, "z not [M, H, dim]");
+    ensure!(norm_w.numel() == dim && norm_w.dtype() == DType::F32, "norm_w not F32 [dim]");
+    ensure!(out.numel() == m * num_heads * dim, "out not [M, H, dim]");
+    let gate_flags = match conv_in_out {
+        Some(dst) => {
+            ensure!(dst.dtype() == DType::BF16 && dst.numel() == m * c, "bad conv_in_out");
+            (gate_act as usize) | 0x10000
+        }
+        None => gate_act as usize,
+    };
+    let mid_count = match mid {
+        Some(t) => {
+            ensure!(
+                t.dtype() == DType::F32
+                    && t.shape().len() == 4
+                    && t.shape()[1..] == [num_heads, dim, dim]
+                    && t.shape()[0] <= m,
+                "bad mid state tensor"
+            );
+            t.shape()[0]
+        }
+        None => 0,
+    };
+    let pipeline =
+        ctx.pipeline("gdn_verify_conv_gated_coalesced", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            qkv_in.binding(),
+            win_in.binding(),
+            win_out.binding(),
+            conv_w.binding(),
+            a.binding(),
+            b.binding(),
+            a_log.binding(),
+            dt_bias.binding(),
+            state.binding(),
+            z.binding(),
+            norm_w.binding(),
+            out.binding(),
+            mid.unwrap_or(state).binding(),
+            conv_in_out.unwrap_or(qkv_in).binding(),
+        ],
+        &[
+            &scale.to_ne_bytes(),
+            &u32_bytes(m),
+            &u32_bytes(num_heads),
+            &u32_bytes(vpk),
+            &u32_bytes(mid_count),
+            &eps.to_ne_bytes(),
+            &u32_bytes(gate_flags),
+        ],
+        Grid::Threadgroups {
+            groups: (num_heads, 1, 1),
+            threadgroup: (512, 1, 1),
+        },
+    )?;
+    Ok(true)
 }
 
 /// [`gdn_step_gated_fused`] through the kernel `name` (a variant with the
@@ -733,6 +972,21 @@ pub fn conv_window_rollback<'t>(
     window_out: &Tensor,
     n: impl Into<Pos<'t>>,
 ) -> Result<()> {
+    conv_window_rollback_if_lt(ctx, pass, window_in, x, window_out, n, 0)
+}
+
+/// Like [`conv_window_rollback`], skipping the write when `skip_n > 0` and the
+/// runtime `n >= skip_n` (used when `window_out` already holds the post-verify
+/// window for all `skip_n` rows).
+pub fn conv_window_rollback_if_lt<'t>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    window_in: &Tensor,
+    x: &Tensor,
+    window_out: &Tensor,
+    n: impl Into<Pos<'t>>,
+    skip_n: usize,
+) -> Result<()> {
     let n = n.into();
     ensure!(
         window_in.shape().len() == 2 && x.shape().len() == 2,
@@ -759,6 +1013,27 @@ pub fn conv_window_rollback<'t>(
         !(std::ptr::eq(in_buf, out_buf) && in_off == out_off),
         "window buffers must be distinct"
     );
+    #[cfg(target_os = "linux")]
+    if c.is_multiple_of(4)
+        && x.binding().1.is_multiple_of(4)
+        && out_off.is_multiple_of(4)
+    {
+        let c4 = c / 4;
+        let pipeline =
+            ctx.pipeline("conv_window_rollback_vec4_bf16", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_with(
+            &pipeline,
+            &[window_in.binding(), x.binding(), window_out.binding()],
+            &[
+                Param::U32(c as u32),
+                Param::U32(s as u32),
+                n.param(),
+                Param::U32(skip_n as u32),
+            ],
+            Grid::Threads { grid: (c4, 1, 1), threadgroup: (256.min(c4), 1, 1) },
+        );
+    }
+    let _ = skip_n;
     let pipeline =
         ctx.pipeline("conv_window_rollback_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(
@@ -766,6 +1041,54 @@ pub fn conv_window_rollback<'t>(
         &[window_in.binding(), x.binding(), window_out.binding()],
         &[Param::U32(c as u32), Param::U32(s as u32), n.param()],
         Grid::Threads { grid: (c, 1, 1), threadgroup: (256.min(c), 1, 1) },
+    )
+}
+
+/// Batched [`conv_window_rollback_if_lt`] across `count` independent layers of
+/// identical `(c, s)` whose `(win_in, x, win_out)` 64-bit GPU addresses sit in
+/// `ptrs` as `3 * count` little-endian `u64` entries (`U32[6 * count]`).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn conv_window_rollback_batched_if_lt<'t>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    ptrs: &Tensor,
+    count: usize,
+    c: usize,
+    s: usize,
+    n: impl Into<Pos<'t>>,
+    skip_n: usize,
+) -> Result<()> {
+    let n = n.into();
+    ensure!(
+        count > 0
+            && c > 0
+            && c.is_multiple_of(4)
+            && s > 0
+            && ptrs.dtype() == DType::U32
+            && ptrs.numel() >= 6 * count,
+        "conv_window_rollback_batched_if_lt invalid shape count={count} c={c} s={s}"
+    );
+    let c4 = c / 4;
+    let pipeline = ctx.pipeline(
+        "conv_window_rollback_batched_vec4_bf16",
+        SOURCE,
+        MslVersion::V3_1,
+    )?;
+    pass.dispatch_with(
+        &pipeline,
+        &[ptrs.binding()],
+        &[
+            Param::U32(c as u32),
+            Param::U32(s as u32),
+            n.param(),
+            Param::U32(skip_n as u32),
+            Param::U32(count as u32),
+        ],
+        Grid::Threads {
+            grid: (c4, count, 1),
+            threadgroup: (256.min(c4), 1, 1),
+        },
     )
 }
 
@@ -798,7 +1121,7 @@ pub fn conv1d_prefill(
     if cfg!(target_os = "linux")
         && kd == 4
         && c.is_multiple_of(4)
-        && m >= 16
+        && m >= 2
         && x.binding().1.is_multiple_of(4)
         && w.binding().1.is_multiple_of(4)
         && out.binding().1.is_multiple_of(4)
@@ -854,6 +1177,23 @@ pub fn conv1d_step(
         window.numel()
     );
     ensure!(out.numel() == c, "out numel {} != C {c}", out.numel());
+    #[cfg(target_os = "linux")]
+    if kd == 4
+        && c.is_multiple_of(4)
+        && window.binding().1.is_multiple_of(4)
+        && x.binding().1.is_multiple_of(4)
+        && w.binding().1.is_multiple_of(4)
+        && out.binding().1.is_multiple_of(4)
+    {
+        let c4 = c / 4;
+        let pipeline = ctx.pipeline("conv1d_step_bf16_vec4", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[window.binding(), x.binding(), w.binding(), out.binding()],
+            &[&u32_bytes(c), &u32_bytes(kd)],
+            Grid::Threads { grid: (c4, 1, 1), threadgroup: (256.min(c4), 1, 1) },
+        );
+    }
     let pipeline = ctx.pipeline("conv1d_step_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
