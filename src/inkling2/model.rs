@@ -2563,70 +2563,13 @@ impl Inkling2Model {
                 && self.cfg.n_expert <= 256
                 && self.cfg.n_expert_used <= 16;
 
-            if rows == 1
-                && ik::router_bf16_supported(
-                    ctx,
-                    &layer.router,
-                    h,
-                    self.cfg.n_expert,
-                    self.cfg.n_expert_used,
-                )
-                .is_some()
+            // Keep the two-dispatch `linear_bx` + `router`/`router_bucket` path
+            // on M5 Max: `inkling2_router_bf16` / `inkling2_router_bucket_bf16`
+            // execute the entire `[n_expert, hidden]` BF16 GEMV inside a single
+            // workgroup per layer, which regressed `verify(4)` from 0.832 ms to
+            // 2.036 ms (+1.20 ms/step) and `decode(1)` from 0.720 ms to 0.774 ms
+            // in `--kernel-profile` (2026-12-06).
             {
-                ik::router_bf16(
-                    ctx,
-                    cp,
-                    &sc.ffn_normed,
-                    &layer.router,
-                    layer.exp_probs_b.as_ref(),
-                    &sc.exp_ids,
-                    &sc.exp_w,
-                    h,
-                    self.cfg.n_expert,
-                    self.cfg.n_expert_used,
-                    self.cfg.route_scale,
-                )?;
-                cp.memory_barrier()?;
-            } else if fused_router_bucket
-                && ik::router_bucket_bf16_supported(
-                    ctx,
-                    &layer.router,
-                    rows,
-                    h,
-                    self.cfg.n_expert,
-                    self.cfg.n_expert_used,
-                )
-                .is_some()
-            {
-                let gx_gu = self.cfg.ff_expert.div_ceil(32);
-                let gx_down = if matches!(
-                    layer.down_exps.ty,
-                    crate::gguf::GgmlType::Nvfp4 | crate::gguf::GgmlType::Q8_0
-                ) {
-                    h.div_ceil(32)
-                } else {
-                    h.div_ceil(64)
-                };
-                ik::router_bucket_bf16_ex(
-                    ctx,
-                    cp,
-                    &sc.ffn_normed,
-                    &layer.router,
-                    layer.exp_probs_b.as_ref(),
-                    &sc.exp_ids,
-                    &sc.exp_w,
-                    &sc.sorted_rk,
-                    &sc.moe_tiles,
-                    &sc.moe_n_tiles,
-                    rows,
-                    h,
-                    self.cfg.n_expert,
-                    self.cfg.n_expert_used,
-                    self.cfg.route_scale,
-                    Some((gx_gu, gx_down)),
-                )?;
-                cp.memory_barrier_indirect()?;
-            } else {
                 linear_bx(
                     ctx,
                     cp,
