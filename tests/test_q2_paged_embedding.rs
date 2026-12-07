@@ -64,6 +64,7 @@ fn runs(paged: bool) -> Result<Runs> {
         max_tokens: 32,
         sampling: &greedy,
         stop_tokens: &[],
+        ignore_eos: false,
         drafts,
         thinking: None,
     };

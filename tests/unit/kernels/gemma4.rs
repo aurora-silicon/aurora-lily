@@ -1473,18 +1473,18 @@ fn int8_gemv_probe() {
 /// plain step), and it is within int8's rounding of the f32-input GEMV.
 #[test]
 fn int8_gemv_rows_match_one_row() {
-    use crate::kernels::glm53::gemv;
+    use crate::kernels::glm53::{GEMV_MAX_ROWS_WIDE, gemv};
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(80);
     let (rows, cols) = (520, 2816);
     let raw = random_blocks(&mut rng, GgmlType::Q5K, rows * cols);
     let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q5K, cols, rows).unwrap();
-    let xv = f32s(&mut rng, 4 * cols, -1.0, 1.0);
+    let xv = f32s(&mut rng, GEMV_MAX_ROWS_WIDE * cols, -1.0, 1.0);
     let x = tensor(&ctx, &xv);
-    let codes = Tensor::zeros(&ctx, &[4 * cols], DType::I8).unwrap();
-    let ds = zeros(&ctx, 4 * cols / 16);
+    let codes = Tensor::zeros(&ctx, &[GEMV_MAX_ROWS_WIDE * cols], DType::I8).unwrap();
+    let ds = zeros(&ctx, GEMV_MAX_ROWS_WIDE * cols / 16);
     let mut one = Vec::new();
-    for i in 0..4 {
+    for i in 0..GEMV_MAX_ROWS_WIDE {
         let xi = x.view(i * cols, &[cols]).unwrap();
         let (c1, d1, y) = (
             Tensor::zeros(&ctx, &[cols], DType::I8).unwrap(),
@@ -1498,7 +1498,7 @@ fn int8_gemv_rows_match_one_row() {
         });
         one.push(y.to_f32().unwrap());
     }
-    for m in 2..=4 {
+    for m in 2..=GEMV_MAX_ROWS_WIDE {
         let y = zeros(&ctx, m * rows);
         run(&ctx, |p| {
             quant_q8x(&ctx, p, &x, &codes, &ds, m, cols).unwrap();

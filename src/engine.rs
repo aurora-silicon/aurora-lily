@@ -1038,6 +1038,31 @@ pub trait LanguageModel: Sized {
         0
     }
 
+    /// Maximum draft tokens a single [`Self::verify`] call accepts when a
+    /// zero-compute proposer (`ContextCopy`) supplies a verbatim suffix burst.
+    /// Defaults to [`Self::max_drafts`]; models with wide verify windows (e.g.
+    /// 16-row Qwen4-Exp) may exceed the neural MTP chain depth.
+    fn max_copy_drafts(&self) -> usize {
+        self.max_drafts()
+    }
+
+    /// Whether [`Self::set_copy_draft_dists`] can populate point-mass draft
+    /// distributions (`q(d) = 1.0`) for exact sampled `ContextCopy`.
+    fn supports_sampled_copy(&self) -> bool {
+        false
+    }
+
+    /// Writes point-mass (`q(d) = 1.0`) distributions for `drafts` into
+    /// `scratch` before [`Self::verify`] checks external (`ContextCopy`)
+    /// proposals under a non-greedy sampler.
+    fn set_copy_draft_dists(
+        &self,
+        _scratch: &mut Self::Scratch,
+        _drafts: &[u32],
+    ) -> Result<()> {
+        anyhow::bail!("this model does not support sampled ContextCopy drafts")
+    }
+
     /// The first proposals of a request: up to `drafts` tokens following
     /// `first`, the token the prefill drew, proposed under the request's
     /// sampler (`step0` is the draw index of the verify pass that will check

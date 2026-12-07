@@ -1633,6 +1633,7 @@ impl<M: LanguageModel> Engine<M> {
             max_tokens: p.max_tokens,
             sampling: &p.sampling,
             stop_tokens: &[],
+            ignore_eos: p.ignore_eos,
             drafts: *drafts,
             thinking: thinking.as_ref(),
         };

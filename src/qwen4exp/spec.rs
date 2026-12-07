@@ -152,7 +152,8 @@ impl DraftVocab {
 /// step verifying fewer rows may draw other tokens for a given seed. Chosen
 /// on logged (confidence, accepted) steps of both checkpoints over prose,
 /// code and Italian, 2026-11-15 (`lily-wt/night/q38.md`).
-const DRAFT_MIN_PROB: [f32; MAX_DRAFTS] = [0.0, 0.4, 0.3, 0.3, 0.3, 0.3, 0.3];
+const DRAFT_MIN_PROB: [f32; MAX_DRAFTS] =
+    [0.0, 0.4, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3];
 
 /// `LILY_DRAFT_GATE=0` verifies every proposal. Linux only: the confidence
 /// kernels exist only in GLSL.
@@ -294,9 +295,15 @@ impl Qwen4ExpModel {
         self.draft_gate = gate && cfg!(target_os = "linux");
     }
 
-    /// Draft tokens per step, or 0 without the head.
+    /// Neural MTP draft tokens per step, or 0 without the head.
     pub fn max_drafts(&self) -> usize {
         if self.weights.mtp.is_some() { self.spec_max_drafts } else { 0 }
+    }
+
+    /// Maximum draft tokens a single `verify` pass accepts (widens to 15 on
+    /// full-resident machines for 16-row `ContextCopy` windows).
+    pub fn verify_max_drafts(&self) -> usize {
+        if self.weights.mtp.is_some() { self.verify_max_drafts } else { 0 }
     }
 
     /// Makes room for a verify pass of `m` rows plus the draft pass after it.
@@ -307,7 +314,7 @@ impl Qwen4ExpModel {
         s: &mut Scratch,
         m: usize,
     ) -> Result<()> {
-        state.ensure_capacity(ctx, state.pos + m + self.max_drafts())?;
+        state.ensure_capacity(ctx, state.pos + m + self.verify_max_drafts())?;
         self.ensure_prefill_scratch(ctx, s, m)
     }
 
@@ -325,8 +332,12 @@ impl Qwen4ExpModel {
         next_drafts: usize,
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
         ensure!(state.spec.is_none(), "verify while a speculative step is pending");
-        let limit = self.max_drafts();
-        ensure!(drafts.len() <= limit, "{} drafts exceed {limit}", drafts.len());
+        let verify_limit = self.verify_max_drafts();
+        ensure!(
+            drafts.len() <= verify_limit,
+            "{} drafts exceed {verify_limit}",
+            drafts.len()
+        );
         ensure!(
             s.spec.is_some() && self.weights.mtp.is_some(),
             "verify without a draft head"
@@ -336,7 +347,7 @@ impl Qwen4ExpModel {
         tokens.push(pending);
         tokens.extend_from_slice(drafts);
         let m = tokens.len();
-        let chain = next_drafts.min(limit);
+        let chain = next_drafts.min(self.max_drafts());
         // Room for this pass and the draft pass behind it (its chain rows);
         // nothing runs, so the caches can grow.
         self.ensure_room(ctx, state, s, m)?;
@@ -513,10 +524,16 @@ impl Qwen4ExpModel {
                 accepted == gpu_accepted,
                 "the step continues past a row the GPU did not confirm"
             );
-            ensure!(chain > 0, "the draft pass proposed nothing to verify next");
-            #[cfg(target_os = "linux")]
-            self.encode_verify_ahead(ctx, state, s, chain, accepted + 1, &draft)?;
-            self.collect_drafts(s, draft, chain, &pending)?
+            if chain == 0 {
+                // Verbatim ContextCopy streak skipped neural MTP chaining while
+                // still running rollback and MTP catch-up on the GPU.
+                self.collect_drafts(s, draft, 0, &pending)?;
+                Vec::new()
+            } else {
+                #[cfg(target_os = "linux")]
+                self.encode_verify_ahead(ctx, state, s, chain, accepted + 1, &draft)?;
+                self.collect_drafts(s, draft, chain, &pending)?
+            }
         };
         mark("finished");
         if profiling() {
@@ -580,7 +597,9 @@ impl Qwen4ExpModel {
         }
         let max_m = 1 + chain;
         let Some(capacity) = s.prefill.as_ref() else { return Ok(()) };
-        if capacity.m < max_m || state.pos + max_m + self.max_drafts() > state.capacity() {
+        if capacity.m < max_m
+            || state.pos + max_m + self.verify_max_drafts() > state.capacity()
+        {
             return Ok(());
         }
         let step0 = step0 + fed;
@@ -1027,9 +1046,10 @@ impl Qwen4ExpModel {
             .prefill
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
-        let limit = self.max_drafts();
+        let verify_limit = self.verify_max_drafts();
+        let chain_limit = self.max_drafts();
         ensure!(
-            (1..=limit + 1).contains(&m) && chain <= limit,
+            (1..=verify_limit + 1).contains(&m) && chain <= chain_limit,
             "draft pass for {m} rows and {chain} proposals"
         );
         ensure!(
@@ -1548,7 +1568,7 @@ impl Qwen4ExpModel {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
         let head_params = draft_params(params);
-        ensure!(rows <= self.max_drafts() + 1, "too many catch-up rows");
+        ensure!(rows <= self.verify_max_drafts() + 1, "too many catch-up rows");
         ensure!(
             drafts == 0 || chain_row < rows,
             "drafts need a catch-up row to follow"

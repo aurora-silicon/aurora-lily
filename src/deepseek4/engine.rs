@@ -8,12 +8,13 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 
 use super::model::{
-    CompState, Ds4Model, Ds4State, EXACT_ROWS, Enc, Logits, PREFILL_ROWS, Scratch,
+    CompState, Ds4Model, Ds4State, Enc, Logits, PREFILL_ROWS, Scratch, verify_rows_for,
+    wide_verify_ok,
 };
 use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
 };
-use crate::kernels::sample::{SamplingParams, sample_f32};
+use crate::kernels::sample::{SamplingParams, sample_f32, sample_spec_f32, samples};
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::tensor::{DType, Tensor};
 
@@ -336,6 +337,11 @@ impl LanguageModel for Ds4Model {
         if options.mtp_drafts > 0 {
             let support = dspark_path(path)?;
             model.load_dspark(ctx, &support)?;
+            let wide_ok = wide_verify_ok(
+                options.memory_limit,
+                ctx.recommended_working_set() as u64,
+            );
+            model.verify_max_rows = verify_rows_for(wide_ok);
             eprintln!("DSpark drafter: {}", support.display());
         }
         Ok(model)
@@ -344,6 +350,37 @@ impl LanguageModel for Ds4Model {
     /// DSpark's block (five drafts) when its support file is loaded.
     fn max_drafts(&self) -> usize {
         self.dspark_block()
+    }
+
+    /// Maximum draft tokens a single `verify` call accepts for `ContextCopy`
+    /// bursts (15 on full-resident `>= 48 GiB` devices, 7 on narrow-RAM
+    /// configs, 0 when DSpark is not loaded).
+    fn max_copy_drafts(&self) -> usize {
+        if self.dspark.is_some() { self.verify_max_rows.saturating_sub(1) } else { 0 }
+    }
+
+    fn supports_sampled_copy(&self) -> bool {
+        self.dspark.is_some()
+    }
+
+    fn set_copy_draft_dists(
+        &self,
+        scratch: &mut Scratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        let dists = scratch.draft_dists.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("set_copy_draft_dists without draft distributions")
+        })?;
+        let limit = self.verify_max_rows.min(scratch.verify_rows()).saturating_sub(1);
+        ensure!(
+            drafts.len() <= limit,
+            "{} copy drafts exceed verify window {limit}",
+            drafts.len()
+        );
+        dists.write_point_mass(drafts)?;
+        scratch.copy_drafts.clear();
+        scratch.copy_drafts.extend_from_slice(drafts);
+        Ok(())
     }
 
     fn draft_initial(
@@ -356,6 +393,7 @@ impl LanguageModel for Ds4Model {
         _params: &SamplingParams,
         _step0: usize,
     ) -> Result<Vec<u32>> {
+        scratch.copy_drafts.clear();
         state.ensure_capacity(ctx, state.pos + self.dspark_block() + 1)?;
         self.scheduled_block(ctx, state, scratch, first, drafts)
     }
@@ -371,15 +409,24 @@ impl LanguageModel for Ds4Model {
         step0: usize,
         next_drafts: usize,
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
+        let copy_drafts = std::mem::take(&mut scratch.copy_drafts);
         let rows = 1 + drafts.len();
-        ensure!(rows <= EXACT_ROWS, "a verify pass of {rows} rows");
+        let max_rows = self.verify_max_rows.min(scratch.verify_rows());
+        ensure!(rows <= max_rows, "a verify pass of {rows} rows exceeds {max_rows}");
         ensure!(state.spec.is_none(), "a verify pass is already pending");
         // Room for this pass and the block drafted after it.
         state.ensure_capacity(ctx, state.pos + rows + self.dspark_block() + 1)?;
         let tokens: Vec<u32> =
             std::iter::once(pending).chain(drafts.iter().copied()).collect();
-        crate::glm53::model::write_words(&scratch.spec_tokens, &tokens)?;
         let vocab = self.cfg.vocab;
+        for &t in &tokens {
+            ensure!((t as usize) < vocab, "token {t} outside the vocabulary");
+        }
+        crate::glm53::model::write_words(&scratch.spec_tokens, &tokens)?;
+        let use_spec = samples(params)
+            && scratch.draft_dists.is_some()
+            && !drafts.is_empty()
+            && drafts == copy_drafts.as_slice();
         let sc: &Scratch = scratch;
         let pass = ctx.begin_concurrent()?;
         // A pass of one row has nothing to roll back: it writes its rings
@@ -394,7 +441,27 @@ impl LanguageModel for Ds4Model {
         for r in 0..rows {
             let logits = sc.logits.view(r * vocab, &[vocab])?;
             let out = sc.draws.view(r, &[1])?;
-            sample_f32(ctx, &pass, &logits, &sc.sampler, params, step0 + r, &out)?;
+            if use_spec && r < drafts.len() {
+                let dist = sc
+                    .draft_dists
+                    .as_ref()
+                    .expect("draft_dists checked above")
+                    .slot(r)?;
+                let draft_tok = sc.spec_tokens.view(1 + r, &[1])?;
+                sample_spec_f32(
+                    ctx,
+                    &pass,
+                    &logits,
+                    &sc.sampler,
+                    params,
+                    step0 + r,
+                    &dist,
+                    &draft_tok,
+                    &out,
+                )?;
+            } else {
+                sample_f32(ctx, &pass, &logits, &sc.sampler, params, step0 + r, &out)?;
+            }
             pass.memory_barrier()?;
         }
         pass.commit_wait()?;
@@ -416,6 +483,7 @@ impl LanguageModel for Ds4Model {
         draft: PendingPass<'_>,
     ) -> Result<Vec<u32>> {
         draft.wait()?;
+        scratch.copy_drafts.clear();
         let (pos0, rows, draws) = state
             .spec
             .take()

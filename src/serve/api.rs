@@ -492,6 +492,8 @@ pub struct ChatRequest {
     #[serde(default)]
     pub stop: Option<StringOrVec>,
     #[serde(default)]
+    pub ignore_eos: bool,
+    #[serde(default)]
     pub n: Option<usize>,
     #[serde(default)]
     pub logprobs: Option<bool>,
@@ -737,6 +739,8 @@ pub struct CompletionRequest {
     #[serde(default)]
     pub stop: Option<StringOrVec>,
     #[serde(default)]
+    pub ignore_eos: bool,
+    #[serde(default)]
     pub n: Option<usize>,
     #[serde(default)]
     pub logprobs: Option<Value>,
@@ -773,6 +777,7 @@ pub struct Prepared {
     pub max_tokens: usize,
     pub sampling: SamplingParams,
     pub stop_strings: Vec<String>,
+    pub ignore_eos: bool,
     pub stream: bool,
     pub include_usage: bool,
     /// The chat prompt ends inside an open `<think>` block.
@@ -1153,6 +1158,7 @@ pub fn prepare_chat(
         max_tokens: budget.max_tokens,
         sampling,
         stop_strings: request.stop.map(StringOrVec::into_vec).unwrap_or_default(),
+        ignore_eos: request.ignore_eos,
         stream: request.stream,
         include_usage: request
             .stream_options
@@ -1214,6 +1220,7 @@ pub fn prepare_completion(
         max_tokens: budget.max_tokens,
         sampling,
         stop_strings: request.stop.map(StringOrVec::into_vec).unwrap_or_default(),
+        ignore_eos: request.ignore_eos,
         stream: request.stream,
         include_usage: request
             .stream_options

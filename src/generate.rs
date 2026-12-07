@@ -66,6 +66,10 @@ pub struct GenerateOptions<'a> {
     pub sampling: &'a SamplingParams,
     /// Ids that end the generation, in addition to the tokenizer's.
     pub stop_tokens: &'a [u32],
+    /// Ignore the model/tokenizer EOS stop tokens (`Generator::stop_tokens`)
+    /// and keep decoding until `max_tokens`, a caller stop token in
+    /// `stop_tokens`, or the callback stops the generation.
+    pub ignore_eos: bool,
     /// Draft tokens per speculative step (capped by the model; `0` decodes
     /// one token per step).
     pub drafts: usize,
@@ -338,10 +342,17 @@ fn speculate_checkpointed<M: LanguageModel>(
     on_token: &mut dyn FnMut(u32) -> Result<bool>,
 ) -> Result<Speculated> {
     let max_k = drafts.min(model.max_drafts()).max(1);
+    let max_copy = if model.max_copy_drafts() > model.max_drafts() {
+        model.max_copy_drafts().max(max_k)
+    } else {
+        max_k
+    };
     let mut adaptive = AdaptiveDepth::from_env(max_k);
     let greedy = !samples(params);
-    let mut copy_drafter =
-        ContextCopy::new(greedy && crate::spec_control::context_copy_env());
+    let allow_copy = crate::spec_control::context_copy_env()
+        && (greedy || model.supports_sampled_copy());
+    let wide_copy = max_copy > crate::spec_control::NARROW_COPY;
+    let mut copy_drafter = ContextCopy::with_wide_window(allow_copy, wide_copy);
     if let Some(prompt) = prompt_tokens {
         copy_drafter.ingest(prompt);
     }
@@ -360,16 +371,25 @@ fn speculate_checkpointed<M: LanguageModel>(
     let init_k = adaptive.depth();
     let mtp_init =
         model.draft_initial(ctx, state, scratch, last, init_k, params, tokens.len())?;
-    let (mut proposals, mut used_copy) = if greedy {
-        copy_drafter.merge_greedy_with_alpha(&mtp_init, init_k, adaptive.mtp_alpha())
-    } else {
-        (mtp_init, false)
-    };
+    let (mut proposals, mut used_copy) = copy_drafter.merge_with_alpha(
+        &mtp_init,
+        init_k,
+        max_copy,
+        adaptive.alpha(),
+        greedy,
+    );
     loop {
         let step_started = std::time::Instant::now();
         let pending = *tokens.last().expect("tokens is never empty");
         let step0 = tokens.len();
-        let next_k = adaptive.depth();
+        if used_copy && !greedy {
+            model.set_copy_draft_dists(scratch, &proposals)?;
+        }
+        let next_k = if used_copy && copy_drafter.in_verbatim_streak() {
+            0
+        } else {
+            adaptive.depth()
+        };
         let (sampled, draft) = model
             .verify(ctx, state, scratch, pending, &proposals, params, step0, next_k)?;
         if std::env::var_os("LILY_TRACE_SPEC").is_some() {
@@ -461,11 +481,13 @@ fn speculate_checkpointed<M: LanguageModel>(
                 params,
                 tokens.len(),
             )?;
-            (proposals, used_copy) = if greedy {
-                copy_drafter.merge_greedy_with_alpha(&mtp, k, adaptive.mtp_alpha())
-            } else {
-                (mtp, false)
-            };
+            (proposals, used_copy) = copy_drafter.merge_with_alpha(
+                &mtp,
+                k,
+                max_copy,
+                adaptive.alpha(),
+                greedy,
+            );
             continue;
         }
         match finish {
@@ -480,13 +502,17 @@ fn speculate_checkpointed<M: LanguageModel>(
                     used_copy,
                     proposed_len,
                     kept,
-                    adaptive.mtp_alpha(),
+                    adaptive.alpha(),
                 );
                 if checkpoints.as_mut().is_some_and(|c| c.due(rest)) {
                     model
                         .finish_speculation(ctx, state, scratch, kept, false, draft)?;
                     let step_ms = step_started.elapsed().as_secs_f64() * 1e3;
-                    let k = adaptive.observe_step(proposed_len, kept, step_ms, used_copy);
+                    let k = if !used_copy {
+                        adaptive.observe(proposed_len, kept, step_ms)
+                    } else {
+                        adaptive.depth()
+                    };
                     ensure!(
                         state.pos() == rest,
                         "speculation came to rest at {} instead of {rest}",
@@ -504,30 +530,49 @@ fn speculate_checkpointed<M: LanguageModel>(
                         params,
                         tokens.len(),
                     )?;
-                    (proposals, used_copy) = if greedy {
-                        copy_drafter.merge_greedy_with_alpha(
-                            &mtp,
-                            k,
-                            adaptive.mtp_alpha(),
-                        )
-                    } else {
-                        (mtp, false)
-                    };
+                    (proposals, used_copy) = copy_drafter.merge_with_alpha(
+                        &mtp,
+                        k,
+                        max_copy,
+                        adaptive.alpha(),
+                        greedy,
+                    );
                     continue;
                 }
                 let mtp =
                     model.finish_speculation(ctx, state, scratch, kept, true, draft)?;
                 let step_ms = step_started.elapsed().as_secs_f64() * 1e3;
-                adaptive.observe_step(proposed_len, kept, step_ms, used_copy);
-                (proposals, used_copy) = if greedy {
-                    copy_drafter.merge_greedy_with_alpha(
-                        &mtp,
-                        next_k,
-                        adaptive.mtp_alpha(),
-                    )
+                if !used_copy {
+                    adaptive.observe(proposed_len, kept, step_ms);
+                }
+                let target_k = adaptive.depth();
+                let (next_proposals, next_used_copy) = copy_drafter.merge_with_alpha(
+                    &mtp,
+                    target_k,
+                    max_copy,
+                    adaptive.alpha(),
+                    greedy,
+                );
+                if next_k == 0 && next_proposals.is_empty() {
+                    let fresh = model.draft_initial(
+                        ctx,
+                        state,
+                        scratch,
+                        sampled[kept],
+                        target_k,
+                        params,
+                        tokens.len(),
+                    )?;
+                    (proposals, used_copy) = copy_drafter.merge_with_alpha(
+                        &fresh,
+                        target_k,
+                        max_copy,
+                        adaptive.alpha(),
+                        greedy,
+                    );
                 } else {
-                    (mtp, false)
-                };
+                    (proposals, used_copy) = (next_proposals, next_used_copy);
+                }
             }
         }
     }
@@ -576,7 +621,8 @@ impl Generator {
 
     /// Whether `token` ends a generation under `options`.
     pub fn is_stop(&self, token: u32, options: &GenerateOptions<'_>) -> bool {
-        self.stop_tokens.contains(&token) || options.stop_tokens.contains(&token)
+        (!options.ignore_eos && self.stop_tokens.contains(&token))
+            || options.stop_tokens.contains(&token)
     }
 
     /// The thinking control of `options` with this tokenizer, if it has one.
@@ -890,8 +936,7 @@ impl Generator {
         parked_draw: &mut Option<u32>,
     ) -> Result<LoopExit> {
         let params = options.sampling;
-        let is_stop =
-            |t: u32| self.stop_tokens.contains(&t) || options.stop_tokens.contains(&t);
+        let is_stop = |t: u32| self.is_stop(t, options);
         let read_slot = |slot: usize| -> Result<u32> {
             Ok(scratch.next_token().view(slot, &[1])?.to_u32()?[0])
         };

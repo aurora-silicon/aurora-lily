@@ -118,7 +118,7 @@ and benchmarks without starting the HTTP server:
     for `M <= 8`).
   - On non-matrix-unit GPUs (M1–M4), multi-image and multi-frame vision batches
     exceeding `1 024` patches are automatically sub-batched into `<= 1 024`-patch
-    GPU submissions to stay well within the Asahi GPU watchdog budget and hit
+    GPU submissions to stay well within the Aurora GPU watchdog budget and hit
     the single-chunk fused ANE fast path on M4.
 - **H16 ANE offload (`src/mistral_embed/ane.rs`)**:
   - Controlled by `LILY_ANE_EMBED=auto|fp16|int8|off` (default `auto`).

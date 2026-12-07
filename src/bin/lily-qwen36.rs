@@ -60,7 +60,7 @@ enum Cmd {
     /// against plain greedy decoding of the same prompt (the first
     /// `prompt_len` ids of a file) when `--temp 0`.
     Spec {
-        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=3))]
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=7))]
         drafts: u8,
         #[arg(long)]
         model: PathBuf,
