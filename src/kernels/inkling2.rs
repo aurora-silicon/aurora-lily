@@ -3369,7 +3369,13 @@ fn attention_m8_split_inner(
                 "attention_m8_split fused rel_bias requires F32, got {:?}",
                 rb.ty
             );
-            let kname = if chunk_keys == 64 {
+            let kname = if rows * g <= 8 {
+                if chunk_keys == 64 {
+                    "inkling2_attn_m8_bq8_split_bk64_1_rel_f32"
+                } else {
+                    "inkling2_attn_m8_bq8_split_rel_f32"
+                }
+            } else if chunk_keys == 64 {
                 "inkling2_attn_m8_split_bk64_1_rel_f32"
             } else {
                 "inkling2_attn_m8_split_rel_f32"

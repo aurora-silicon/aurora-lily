@@ -40,25 +40,47 @@
 
 #if defined(KERNEL_inkling2_attn_m8) || defined(KERNEL_inkling2_attn_m8_rel_f32) || \
     defined(KERNEL_inkling2_attn_m8_split) || defined(KERNEL_inkling2_attn_m8_split_rel_f32) || \
-    defined(KERNEL_inkling2_attn_m8_split_bk64_1_rel_f32)
+    defined(KERNEL_inkling2_attn_m8_split_bk64_1_rel_f32) || \
+    defined(KERNEL_inkling2_attn_m8_bq8_split_rel_f32) || \
+    defined(KERNEL_inkling2_attn_m8_bq8_split_bk64_1_rel_f32)
 #if defined(KERNEL_inkling2_attn_m8_split) || defined(KERNEL_inkling2_attn_m8_split_rel_f32) || \
-    defined(KERNEL_inkling2_attn_m8_split_bk64_1_rel_f32)
+    defined(KERNEL_inkling2_attn_m8_split_bk64_1_rel_f32) || \
+    defined(KERNEL_inkling2_attn_m8_bq8_split_rel_f32) || \
+    defined(KERNEL_inkling2_attn_m8_bq8_split_bk64_1_rel_f32)
 #define ATTN_M8_SPLIT 1
 #endif
 #if defined(KERNEL_inkling2_attn_m8_rel_f32) || defined(KERNEL_inkling2_attn_m8_split_rel_f32) || \
-    defined(KERNEL_inkling2_attn_m8_split_bk64_1_rel_f32)
+    defined(KERNEL_inkling2_attn_m8_split_bk64_1_rel_f32) || \
+    defined(KERNEL_inkling2_attn_m8_bq8_split_rel_f32) || \
+    defined(KERNEL_inkling2_attn_m8_bq8_split_bk64_1_rel_f32)
 #define ATTN_M8_REL_F32 1
 #endif
-#ifdef KERNEL_inkling2_attn_m8_split_bk64_1_rel_f32
+#if defined(KERNEL_inkling2_attn_m8_split_bk64_1_rel_f32) || \
+    defined(KERNEL_inkling2_attn_m8_bq8_split_bk64_1_rel_f32)
 #define ATTN_M8_BK64_1 1
+#endif
+#if defined(KERNEL_inkling2_attn_m8_bq8_split_rel_f32) || \
+    defined(KERNEL_inkling2_attn_m8_bq8_split_bk64_1_rel_f32)
+#define ATTN_M8_BQ8 1
 #endif
 
 #define AD 128u
+#ifdef ATTN_M8_BQ8
+#define BQ 8u
+#else
 #define BQ 16u
+#endif
 #define BK 64u
 #define MatA8 coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
 #define MatB8 coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
 #define MatC8 coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+
+#ifdef ATTN_M8_BQ8
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer AttnROF32 { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer AttnROF32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer AttnROU32x4 { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer AttnF32x2 { vec2 v[]; };
+#endif
 
 shared float16_t q_tile[BQ * AD];        // 4,096 B: row-major [16][128]
 shared float16_t kv_tile[2048];          // 4,096 B: K [64][32] or V [16][128]
@@ -138,9 +160,69 @@ void main() {
     const uint lane = gl_SubgroupInvocationID;
     const uint rstride = kvh * AD;
 
-    // Step 1: fused Q load + optional L2 clip + log-scale tau + 1/sqrt(128) -> FP16 q_tile[16][128].
-    // 8 threads per tile row (16 * 8 = 128 threads), 16 floats per thread.
+    // Step 1: fused Q load + optional L2 clip + log-scale tau + 1/sqrt(128) -> FP16 q_tile[BQ][128].
     {
+#ifdef ATTN_M8_BQ8
+        // 16 threads per tile row (8 * 16 = 128 threads), 8 floats per thread.
+        const uint qr = tid >> 4u;
+        const uint ql = tid & 15u;
+        const uint P = min(P0 + qr, rows - 1u);
+        const uint row = P / G;
+        const uint head = kv * G + P % G;
+        const uint64_t Q = arg(0) + 4u * ((uint64_t(row) * H + head) * AD + 8u * ql);
+        vec4 v0 = AttnROF32x4(Q).v[0];
+        vec4 v1 = AttnROF32x4(Q).v[1];
+        float factor = inversesqrt(128.0);
+        if (has_q_clip != 0u) {
+            const uint64_t QC = q_clip_addr + 4u * (uint64_t(head) * AD + 8u * ql);
+            v0 *= AttnROF32x4(QC).v[0];
+            v1 *= AttnROF32x4(QC).v[1];
+            float sq = dot(v0, v0) + dot(v1, v1);
+            sq += subgroupShuffleXor(sq, 1u);
+            sq += subgroupShuffleXor(sq, 2u);
+            sq += subgroupShuffleXor(sq, 4u);
+            sq += subgroupShuffleXor(sq, 8u);
+            float cf = clamp(qk_clip / (sqrt(sq) + 1e-6), 0.0, 1.0);
+            if (log_alpha > 0.0 && log_floor > 0u) {
+                const float ratio = float(pos0 + row + 1u) / float(log_floor);
+                if (ratio > 1.0) cf *= (1.0 + log_alpha * log(ratio));
+            }
+            factor *= cf;
+        }
+        v0 *= factor;
+        v1 *= factor;
+        const uint q_dst = qr * AD + 8u * ql;
+        const f16vec4 h0 = f16vec4(v0);
+        const f16vec4 h1 = f16vec4(v1);
+        q_tile[q_dst + 0u] = h0.x; q_tile[q_dst + 1u] = h0.y;
+        q_tile[q_dst + 2u] = h0.z; q_tile[q_dst + 3u] = h0.w;
+        q_tile[q_dst + 4u] = h1.x; q_tile[q_dst + 5u] = h1.y;
+        q_tile[q_dst + 6u] = h1.z; q_tile[q_dst + 7u] = h1.w;
+        if (ql == 0u) {
+            row_sink[qr] = AttnROF32(arg(4)).v[row * H + head];
+            row_max[qr] = -1.0 / 0.0;
+            row_sum[qr] = 0.0;
+            row_alpha[qr] = 1.0;
+        }
+        if (ql < 4u) {
+            const uint64_t R = r_proj_addr + 4u * ((uint64_t(row) * H + head) * 16u + 4u * ql);
+            vec4 rv = AttnROF32x4(R).v[0];
+            if (rel_clip_thr > 0.0) {
+                const uint64_t RC = rel_clip_addr + 4u * (uint64_t(head) * 16u + 4u * ql);
+                rv *= AttnROF32x4(RC).v[0];
+                float rsq = dot(rv, rv);
+                rsq += subgroupShuffleXor(rsq, 1u);
+                rsq += subgroupShuffleXor(rsq, 2u);
+                float rf = clamp(rel_clip_thr / (sqrt(rsq) + 1e-6), 0.0, 1.0);
+                if (log_alpha > 0.0 && log_floor > 0u) {
+                    const float ratio = float(pos0 + row + 1u) / float(log_floor);
+                    if (ratio > 1.0) rf *= (1.0 + log_alpha * log(ratio));
+                }
+                rv *= rf;
+            }
+            r_tile[qr * 4u + ql] = rv;
+        }
+#else
         const uint qr = tid >> 3u;
         const uint ql = tid & 7u;
         const uint P = min(P0 + qr, rows - 1u);
@@ -219,6 +301,7 @@ void main() {
             r_tile[qr * 4u + ql] = rv;
         }
 #endif
+#endif
     }
     barrier();
 
@@ -241,9 +324,16 @@ void main() {
     const uint64_t k_base = arg(1) + 2u * uint64_t(kv) * AD;
     const uint64_t v_base = arg(2) + 2u * uint64_t(kv) * AD;
 
-    // Softmax thread assignment: 8 threads per tile row, 8 keys each.
+    // Softmax thread assignment:
+    // - BQ=16: 8 threads per tile row, 8 keys each.
+    // - BQ=8:  16 threads per tile row, 4 keys each.
+#ifdef ATTN_M8_BQ8
+    const uint srow = tid >> 4u;
+    const uint sblk = tid & 15u;
+#else
     const uint srow = tid >> 3u;
     const uint sblk = tid & 7u;
+#endif
     int s_pos, s_lo;
     uint64_t s_rel_row = arg(3);
     const float s_sink = row_sink[srow];
@@ -272,23 +362,32 @@ void main() {
     const uint v_dst = vr * AD + vd;
 
     // Subgroup tiling:
-    // - Q*K^T: 4 subgroups cover 16x64 as 1x4 (16x16 per SG -> 2x2 MatC8).
-    // - P*V:   4 subgroups cover 16x128 as 1x4 (16x32 per SG -> 2x4 MatC8).
+    // - Q*K^T: 4 subgroups cover BQ x 64 as 1x4 (BQ x 16 per SG -> (BQ/8) x 2 MatC8).
+    // - P*V:   4 subgroups cover BQ x 128 as 1x4 (BQ x 32 per SG -> (BQ/8) x 4 MatC8).
     const uint sg_k = sg * 16u;
     const uint sg_d = sg * 32u;
+#ifdef ATTN_M8_BQ8
+    const uint out_base = sg * 128u;
+#else
     const uint out_base = sg * 256u;
+#endif
     const uint e0 = 2u * lane;
     const uint lr = e0 >> 3u;
     const uint lc0 = e0 & 7u;
     const uint e1 = e0 + 1u;
 
 #ifndef ATTN_M8_BK64_1
+#ifdef ATTN_M8_BQ8
+    MatC8 acc[1][4];
+    [[unroll]] for (uint d = 0u; d < 4u; d++) acc[0][d] = MatC8(0.0);
+#else
     MatC8 acc[2][4];
     [[unroll]] for (uint i = 0u; i < 2u; i++) {
         [[unroll]] for (uint d = 0u; d < 4u; d++) {
             acc[i][d] = MatC8(0.0);
         }
     }
+#endif
 
     [[dont_unroll]] for (uint k0 = k_lo; k0 < k_end; k0 += BK) {
         if (k0 + BK <= k_lo_tile) continue;
@@ -298,10 +397,15 @@ void main() {
 #endif
         const uint slot0 = is_swa != 0u ? (k0 % slots_n) : k0;
 
-        // 1. S [16, 64] = Q [16, 128] * K [64, 128]^T in four 32-dim slices.
+        // 1. S [BQ, 64] = Q [BQ, 128] * K [64, 128]^T in four 32-dim slices.
+#ifdef ATTN_M8_BQ8
+        MatC8 s_acc[1][2];
+        s_acc[0][0] = MatC8(0.0); s_acc[0][1] = MatC8(0.0);
+#else
         MatC8 s_acc[2][2];
         s_acc[0][0] = MatC8(0.0); s_acc[0][1] = MatC8(0.0);
         s_acc[1][0] = MatC8(0.0); s_acc[1][1] = MatC8(0.0);
+#endif
 
         const uint k_row = k0 + kr;
         const bool k_valid = k_row >= k_lo_tile && k_row < k_end;
@@ -312,38 +416,91 @@ void main() {
         [[dont_unroll]] for (uint d0 = 0u; d0 < AD; d0 += 32u) {
             if (k_valid) {
                 const uint64_t kp = k_ptr_row + 2u * uint64_t(d0 + kd);
+#ifdef ATTN_M8_BQ8
+                attn_m8_store_h8(k_dst + 0u, AttnROU32x4(kp).v[0]);
+                attn_m8_store_h8(k_dst + 8u, AttnROU32x4(kp + 16u).v[0]);
+#else
                 attn_m8_store_h8(k_dst + 0u, U32x4(kp).v[0]);
                 attn_m8_store_h8(k_dst + 8u, U32x4(kp + 16u).v[0]);
+#endif
             } else {
                 [[unroll]] for (uint z = 0u; z < 16u; z++) kv_tile[k_dst + z] = float16_t(0.0);
             }
             barrier();
 
             [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
-                MatA8 ma0, ma1;
+                MatA8 ma0;
                 MatB8 mb0, mb1;
                 coopMatLoad(ma0, q_tile, 0u * AD + d0 + ks, AD, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(ma1, q_tile, 8u * AD + d0 + ks, AD, gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(mb0, kv_tile, (sg_k + 0u) * 32u + ks, 32u, gl_CooperativeMatrixLayoutColumnMajor);
                 coopMatLoad(mb1, kv_tile, (sg_k + 8u) * 32u + ks, 32u, gl_CooperativeMatrixLayoutColumnMajor);
                 s_acc[0][0] = coopMatMulAdd(ma0, mb0, s_acc[0][0]);
                 s_acc[0][1] = coopMatMulAdd(ma0, mb1, s_acc[0][1]);
+#ifndef ATTN_M8_BQ8
+                MatA8 ma1;
+                coopMatLoad(ma1, q_tile, 8u * AD + d0 + ks, AD, gl_CooperativeMatrixLayoutRowMajor);
                 s_acc[1][0] = coopMatMulAdd(ma1, mb0, s_acc[1][0]);
                 s_acc[1][1] = coopMatMulAdd(ma1, mb1, s_acc[1][1]);
+#endif
             }
             barrier();
         }
 
         coopMatStore(s_acc[0][0], s_tile, 0u * BK + sg_k + 0u, BK, gl_CooperativeMatrixLayoutRowMajor);
         coopMatStore(s_acc[0][1], s_tile, 0u * BK + sg_k + 8u, BK, gl_CooperativeMatrixLayoutRowMajor);
+#ifndef ATTN_M8_BQ8
         coopMatStore(s_acc[1][0], s_tile, 8u * BK + sg_k + 0u, BK, gl_CooperativeMatrixLayoutRowMajor);
         coopMatStore(s_acc[1][1], s_tile, 8u * BK + sg_k + 8u, BK, gl_CooperativeMatrixLayoutRowMajor);
+#endif
         barrier();
 
-        // 2. Online softmax with causal/SWA mask, relative-position bias, and sink -> FP16 p_tile[16][64].
+        // 2. Online softmax with causal/SWA mask, relative-position bias, and sink -> FP16 p_tile[BQ][64].
         {
             const float prev = row_max[srow];
             float mx = prev;
+#ifdef ATTN_M8_BQ8
+            const int kfirst = int(k0 + 4u * sblk);
+            const uint s_off = srow * BK + 4u * sblk;
+            vec4 e0v = vec4(-1.0 / 0.0);
+            const uint r_base = srow * 4u;
+            [[dont_unroll]] for (uint c = 0u; c < 4u; c++) {
+                const int kp = kfirst + int(c);
+                if (kp >= s_lo && kp <= s_pos && kp < s_k_end) {
+                    const uint dist = uint(s_pos - kp);
+                    float rb = 0.0;
+                    if (dist < ext) {
+                        const uint64_t ba = rel_bias_addr + uint64_t(dist) * 64u;
+                        rb = (dot(r_tile[r_base + 0u], AttnROF32x4(ba).v[0])
+                              + dot(r_tile[r_base + 1u], AttnROF32x4(ba + 16u).v[0]))
+                           + (dot(r_tile[r_base + 2u], AttnROF32x4(ba + 32u).v[0])
+                              + dot(r_tile[r_base + 3u], AttnROF32x4(ba + 48u).v[0]));
+                    }
+                    const float sc = s_tile[s_off + c] + rb - s_sink;
+                    e0v[c] = sc;
+                    mx = max(mx, sc);
+                }
+            }
+            mx = max(mx, subgroupShuffleXor(mx, 1u));
+            mx = max(mx, subgroupShuffleXor(mx, 2u));
+            mx = max(mx, subgroupShuffleXor(mx, 4u));
+            mx = max(mx, subgroupShuffleXor(mx, 8u));
+
+            const vec4 p0 = vec4(
+                e0v.x != -1.0 / 0.0 ? exp(e0v.x - mx) : 0.0,
+                e0v.y != -1.0 / 0.0 ? exp(e0v.y - mx) : 0.0,
+                e0v.z != -1.0 / 0.0 ? exp(e0v.z - mx) : 0.0,
+                e0v.w != -1.0 / 0.0 ? exp(e0v.w - mx) : 0.0
+            );
+            const f16vec4 ph0 = f16vec4(p0);
+            p_tile[s_off + 0u] = ph0.x; p_tile[s_off + 1u] = ph0.y;
+            p_tile[s_off + 2u] = ph0.z; p_tile[s_off + 3u] = ph0.w;
+
+            float psum = (p0.x + p0.y) + (p0.z + p0.w);
+            psum += subgroupShuffleXor(psum, 1u);
+            psum += subgroupShuffleXor(psum, 2u);
+            psum += subgroupShuffleXor(psum, 4u);
+            psum += subgroupShuffleXor(psum, 8u);
+#else
             const int kfirst = int(k0 + 8u * sblk);
             const uint s_off = srow * BK + 8u * sblk;
             vec4 e0v = vec4(-1.0 / 0.0);
@@ -446,6 +603,7 @@ void main() {
             psum += subgroupShuffleXor(psum, 1u);
             psum += subgroupShuffleXor(psum, 2u);
             psum += subgroupShuffleXor(psum, 4u);
+#endif
             if (sblk == 0u) {
                 const float alpha = (prev == -1.0 / 0.0 || mx == -1.0 / 0.0 || mx == prev)
                     ? 1.0
@@ -457,17 +615,47 @@ void main() {
         }
         barrier();
 
-        // 3. Rescale running O accumulators (batched 4 tiles/SG in s_tile).
+        // 3. Rescale running O accumulators.
 #ifdef ATTN_M8_BK64_1
-        // Single-tile Split-K: declare acc[2][4] AFTER softmax to minimize live GPRs.
+        // Single-tile Split-K: declare acc AFTER softmax to minimize live GPRs.
+#ifdef ATTN_M8_BQ8
+        MatC8 acc[1][4];
+        [[unroll]] for (uint d = 0u; d < 4u; d++) acc[0][d] = MatC8(0.0);
+#else
         MatC8 acc[2][4];
         [[unroll]] for (uint i = 0u; i < 2u; i++) {
             [[unroll]] for (uint d = 0u; d < 4u; d++) {
                 acc[i][d] = MatC8(0.0);
             }
         }
+#endif
 #else
         if (k0 > k_lo) {
+#ifdef ATTN_M8_BQ8
+            const float cr = row_alpha[lr];
+            if (subgroupAny(cr != 1.0)) {
+                [[unroll]] for (uint b = 0u; b < 4u; b += 2u) {
+                    coopMatStore(acc[0][b + 0u], s_tile, out_base + 0u, 8u,
+                                 gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatStore(acc[0][b + 1u], s_tile, out_base + 64u, 8u,
+                                 gl_CooperativeMatrixLayoutRowMajor);
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                    s_tile[out_base + 0u + e0] *= cr;
+                    s_tile[out_base + 0u + e1] *= cr;
+                    s_tile[out_base + 64u + e0] *= cr;
+                    s_tile[out_base + 64u + e1] *= cr;
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                    coopMatLoad(acc[0][b + 0u], s_tile, out_base + 0u, 8u,
+                                gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(acc[0][b + 1u], s_tile, out_base + 64u, 8u,
+                                gl_CooperativeMatrixLayoutRowMajor);
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                }
+            }
+#else
             [[dont_unroll]] for (uint i = 0u; i < 2u; i++) {
                 const float cr = row_alpha[8u * i + lr];
                 if (subgroupAny(cr != 1.0)) {
@@ -491,10 +679,11 @@ void main() {
                                    gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                 }
             }
+#endif
         }
 #endif
 
-        // 4. O [16, 128] += P [16, 64] * V [64, 128] in four 16-key steps.
+        // 4. O [BQ, 128] += P [BQ, 64] * V [64, 128] in four 16-key steps.
         [[dont_unroll]] for (uint kb = 0u; kb < BK; kb += 16u) {
             if (k0 + kb >= k_end) break;
             const uint v_row = k0 + kb + vr;
@@ -502,18 +691,22 @@ void main() {
                 uint v_slot = slot0 + kb + vr;
                 if (is_swa != 0u && v_slot >= slots_n) v_slot -= slots_n;
                 const uint64_t vp = v_base + 2u * (uint64_t(v_slot) * uint64_t(rstride) + vd);
+#ifdef ATTN_M8_BQ8
+                attn_m8_store_h8(v_dst + 0u, AttnROU32x4(vp).v[0]);
+                attn_m8_store_h8(v_dst + 8u, AttnROU32x4(vp + 16u).v[0]);
+#else
                 attn_m8_store_h8(v_dst + 0u, U32x4(vp).v[0]);
                 attn_m8_store_h8(v_dst + 8u, U32x4(vp + 16u).v[0]);
+#endif
             } else {
                 [[unroll]] for (uint z = 0u; z < 16u; z++) kv_tile[v_dst + z] = float16_t(0.0);
             }
             barrier();
 
             [[unroll]] for (uint ks = 0u; ks < 16u; ks += 8u) {
-                MatA8 pa0, pa1;
+                MatA8 pa0;
                 MatB8 vb0, vb1, vb2, vb3;
                 coopMatLoad(pa0, p_tile, 0u * BK + kb + ks, BK, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(pa1, p_tile, 8u * BK + kb + ks, BK, gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(vb0, kv_tile, ks * AD + sg_d + 0u, AD, gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(vb1, kv_tile, ks * AD + sg_d + 8u, AD, gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(vb2, kv_tile, ks * AD + sg_d + 16u, AD, gl_CooperativeMatrixLayoutRowMajor);
@@ -522,15 +715,51 @@ void main() {
                 acc[0][1] = coopMatMulAdd(pa0, vb1, acc[0][1]);
                 acc[0][2] = coopMatMulAdd(pa0, vb2, acc[0][2]);
                 acc[0][3] = coopMatMulAdd(pa0, vb3, acc[0][3]);
+#ifndef ATTN_M8_BQ8
+                MatA8 pa1;
+                coopMatLoad(pa1, p_tile, 8u * BK + kb + ks, BK, gl_CooperativeMatrixLayoutRowMajor);
                 acc[1][0] = coopMatMulAdd(pa1, vb0, acc[1][0]);
                 acc[1][1] = coopMatMulAdd(pa1, vb1, acc[1][1]);
                 acc[1][2] = coopMatMulAdd(pa1, vb2, acc[1][2]);
                 acc[1][3] = coopMatMulAdd(pa1, vb3, acc[1][3]);
+#endif
             }
             barrier();
         }
 #ifdef ATTN_M8_BK64_1
-        // Single-tile Split-K: store partial directly while acc[2][4] is in scope.
+        // Single-tile Split-K: store partial directly while acc is in scope.
+#ifdef ATTN_M8_BQ8
+        {
+            const uint r = lr;
+            const uint P = P0 + r;
+            const uint row = P / G;
+            const uint head = kv * G + P % G;
+            const uint64_t Pptr =
+                arg(5) + 4u * (((uint64_t(row) * uint64_t(H) + uint64_t(head)) * uint64_t(chunks) + uint64_t(chunk_id)) * 130u);
+            const float rm = row_max[r];
+            if (P < rows && sg == 0u && lc0 == 0u) {
+                AttnF32x2(Pptr).v[0] = (rm == -1.0 / 0.0) ? vec2(-1.0 / 0.0, 0.0) : vec2(rm, row_sum[r]);
+            }
+            [[unroll]] for (uint b = 0u; b < 4u; b += 2u) {
+                coopMatStore(acc[0][b + 0u], s_tile, out_base + 0u, 8u,
+                             gl_CooperativeMatrixLayoutRowMajor);
+                coopMatStore(acc[0][b + 1u], s_tile, out_base + 64u, 8u,
+                             gl_CooperativeMatrixLayoutRowMajor);
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                if (P < rows && rm != -1.0 / 0.0) {
+                    const uint c0a = sg_d + 8u * b + lc0;
+                    const uint c0b = sg_d + 8u * (b + 1u) + lc0;
+                    AttnF32x2(Pptr + 8u + 4u * uint64_t(c0a)).v[0] =
+                        vec2(s_tile[out_base + 0u + e0], s_tile[out_base + 0u + e1]);
+                    AttnF32x2(Pptr + 8u + 4u * uint64_t(c0b)).v[0] =
+                        vec2(s_tile[out_base + 64u + e0], s_tile[out_base + 64u + e1]);
+                }
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            }
+        }
+#else
         [[unroll]] for (uint i = 0u; i < 2u; i++) {
             const uint r = 8u * i + lr;
             const uint P = P0 + r;
@@ -566,6 +795,7 @@ void main() {
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
                            gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
         }
+#endif
     } else {
         // Empty chunk: mark row_max = -INF, row_sum = 0.0 for all active rows.
         if (tid < BQ) {
@@ -586,6 +816,38 @@ void main() {
 #ifdef ATTN_M8_SPLIT
     // Step 5: store partial [m, H, chunks, 130] for `inkling2_attn_combine`.
     barrier();
+#ifdef ATTN_M8_BQ8
+    {
+        const uint r = lr;
+        const uint P = P0 + r;
+        const uint row = P / G;
+        const uint head = kv * G + P % G;
+        const uint64_t Pptr =
+            arg(5) + 4u * (((uint64_t(row) * uint64_t(H) + uint64_t(head)) * uint64_t(chunks) + uint64_t(chunk_id)) * 130u);
+        const float rm = row_max[r];
+        if (P < rows && sg == 0u && lc0 == 0u) {
+            AttnF32x2(Pptr).v[0] = (rm == -1.0 / 0.0) ? vec2(-1.0 / 0.0, 0.0) : vec2(rm, row_sum[r]);
+        }
+        [[unroll]] for (uint b = 0u; b < 4u; b += 2u) {
+            coopMatStore(acc[0][b + 0u], s_tile, out_base + 0u, 8u,
+                         gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc[0][b + 1u], s_tile, out_base + 64u, 8u,
+                         gl_CooperativeMatrixLayoutRowMajor);
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            if (P < rows && rm != -1.0 / 0.0) {
+                const uint c0a = sg_d + 8u * b + lc0;
+                const uint c0b = sg_d + 8u * (b + 1u) + lc0;
+                AttnF32x2(Pptr + 8u + 4u * uint64_t(c0a)).v[0] =
+                    vec2(s_tile[out_base + 0u + e0], s_tile[out_base + 0u + e1]);
+                AttnF32x2(Pptr + 8u + 4u * uint64_t(c0b)).v[0] =
+                    vec2(s_tile[out_base + 64u + e0], s_tile[out_base + 64u + e1]);
+            }
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        }
+    }
+#else
     [[unroll]] for (uint i = 0u; i < 2u; i++) {
         const uint r = 8u * i + lr;
         const uint P = P0 + r;
@@ -621,6 +883,7 @@ void main() {
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
                        gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
     }
+#endif
 #else
     // Step 5: normalize by 1/row_sum, apply optional sigmoid(gate), store F32 or BF16 output.
     barrier();

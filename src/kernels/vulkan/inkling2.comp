@@ -118,6 +118,10 @@
 #define LILY_PRECISE_ISOLATED
 #endif
 #include "common.glsl"
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer I2ROU32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer I2ROU32x4 { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer I2ROF32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer I2ROU64 { uint64_t v[]; };
 #ifdef INKLING2_NEEDS_QUANT
 #if !defined(KERNEL_inkling2_moe_gu_situ_iq2_xxs) && !defined(KERNEL_inkling2_moe_gu_m4_iq2_xxs)
 #define GLM53_NO_IQ2_XXS_DOT
@@ -189,44 +193,44 @@ void i2_nvfp4_decode_u2(uvec2 words, out vec4 w0, out vec4 w1, out vec4 w2, out 
 }
 
 void i2_nvfp4_dot64_single(uint64_t w_blk, uint64_t x_blk, inout float acc) {
-    const uint sw = U32(w_blk).v[0];
+    const uint sw = I2ROU32(w_blk).v[0];
     vec4 wa, wb;
     {
-        const uvec4 q0 = U32x4(w_blk + 4u).v[0];
+        const uvec4 q0 = I2ROU32x4(w_blk + 4u).v[0];
         {
             const float d = i2_aos_ue4m3_x16k(sw);
             i2_nvfp4_decode_u1(q0.x, wa, wb);
-            float s = dot(wa, F32x4(x_blk).v[0]) + dot(wb, F32x4(x_blk + 32u).v[0]);
+            float s = dot(wa, I2ROF32x4(x_blk).v[0]) + dot(wb, I2ROF32x4(x_blk + 32u).v[0]);
             i2_nvfp4_decode_u1(q0.y, wa, wb);
-            s += dot(wa, F32x4(x_blk + 16u).v[0]) + dot(wb, F32x4(x_blk + 48u).v[0]);
-            acc += d * s;
+            s += dot(wa, I2ROF32x4(x_blk + 16u).v[0]) + dot(wb, I2ROF32x4(x_blk + 48u).v[0]);
+            acc = fma(d, s, acc);
         }
         {
             const float d = i2_aos_ue4m3_x16k(sw >> 8u);
             i2_nvfp4_decode_u1(q0.z, wa, wb);
-            float s = dot(wa, F32x4(x_blk + 64u).v[0]) + dot(wb, F32x4(x_blk + 96u).v[0]);
+            float s = dot(wa, I2ROF32x4(x_blk + 64u).v[0]) + dot(wb, I2ROF32x4(x_blk + 96u).v[0]);
             i2_nvfp4_decode_u1(q0.w, wa, wb);
-            s += dot(wa, F32x4(x_blk + 80u).v[0]) + dot(wb, F32x4(x_blk + 112u).v[0]);
-            acc += d * s;
+            s += dot(wa, I2ROF32x4(x_blk + 80u).v[0]) + dot(wb, I2ROF32x4(x_blk + 112u).v[0]);
+            acc = fma(d, s, acc);
         }
     }
     {
-        const uvec4 q1 = U32x4(w_blk + 20u).v[0];
+        const uvec4 q1 = I2ROU32x4(w_blk + 20u).v[0];
         {
             const float d = i2_aos_ue4m3_x16k(sw >> 16u);
             i2_nvfp4_decode_u1(q1.x, wa, wb);
-            float s = dot(wa, F32x4(x_blk + 128u).v[0]) + dot(wb, F32x4(x_blk + 160u).v[0]);
+            float s = dot(wa, I2ROF32x4(x_blk + 128u).v[0]) + dot(wb, I2ROF32x4(x_blk + 160u).v[0]);
             i2_nvfp4_decode_u1(q1.y, wa, wb);
-            s += dot(wa, F32x4(x_blk + 144u).v[0]) + dot(wb, F32x4(x_blk + 176u).v[0]);
-            acc += d * s;
+            s += dot(wa, I2ROF32x4(x_blk + 144u).v[0]) + dot(wb, I2ROF32x4(x_blk + 176u).v[0]);
+            acc = fma(d, s, acc);
         }
         {
             const float d = i2_aos_ue4m3_x16k(sw >> 24u);
             i2_nvfp4_decode_u1(q1.z, wa, wb);
-            float s = dot(wa, F32x4(x_blk + 192u).v[0]) + dot(wb, F32x4(x_blk + 224u).v[0]);
+            float s = dot(wa, I2ROF32x4(x_blk + 192u).v[0]) + dot(wb, I2ROF32x4(x_blk + 224u).v[0]);
             i2_nvfp4_decode_u1(q1.w, wa, wb);
-            s += dot(wa, F32x4(x_blk + 208u).v[0]) + dot(wb, F32x4(x_blk + 240u).v[0]);
-            acc += d * s;
+            s += dot(wa, I2ROF32x4(x_blk + 208u).v[0]) + dot(wb, I2ROF32x4(x_blk + 240u).v[0]);
+            acc = fma(d, s, acc);
         }
     }
 }
@@ -581,13 +585,13 @@ void main() {
 
     const uint H4 = H >> 2u;
     const bool in_bounds = tid < H4;
-    const vec4 q0 = in_bounds ? F32x4(queries).v[tid] : vec4(0.0);
+    const vec4 q0 = in_bounds ? I2ROF32x4(queries).v[tid] : vec4(0.0);
 
     vec4 sv[MX1_MAX];
     [[unroll]] for (uint s = 0u; s < MX1_MAX; s++) {
         if (s >= n_states) break;
-        const uint64_t st = U64(ptrs).v[s] + row_off;
-        const vec4 v = in_bounds ? F32x4(st).v[tid] : vec4(0.0);
+        const uint64_t st = I2ROU64(ptrs).v[s] + row_off;
+        const vec4 v = in_bounds ? I2ROF32x4(st).v[tid] : vec4(0.0);
         sv[s] = v;
         if (has_copy != 0u && s + 1u == n_states && in_bounds) {
             F32x4(copy_dst + row_off).v[tid] = v;
@@ -635,7 +639,7 @@ void main() {
         const float tot = subgroupAdd(lane < n_sg ? mx1_nsg[lane] : 0.0);
         const float inv = inversesqrt(tot / float(H) + norm_eps);
         if (in_bounds) {
-            const vec4 nv = a0 * inv * F32x4(norm_w).v[tid];
+            const vec4 nv = a0 * inv * I2ROF32x4(norm_w).v[tid];
             if (out_bf16 != 0u) U32x2(out_row).v[tid] = i2_bf16_words(nv);
             else F32x4(out_row).v[tid] = nv;
         }
@@ -3718,9 +3722,9 @@ void main() {
             for (uint b = lane_t; b < n_blks64; b += 2u) {
                 const uint64_t bo = uint64_t(b) * 36u;
                 const uint64_t xo = uint64_t(b) * 256u;
-                const uint sw = U32(w_row + bo).v[0];
+                const uint sw = I2ROU32(w_row + bo).v[0];
                 [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) {
-                    const uvec4 qv = U32x4(w_row + bo + 4u + 16u * half_i).v[0];
+                    const uvec4 qv = I2ROU32x4(w_row + bo + 4u + 16u * half_i).v[0];
                     [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
                         const uint s = 2u * half_i + sb;
                         const float d = i2_aos_ue4m3_x16k(sw >> (8u * s));
@@ -3728,13 +3732,13 @@ void main() {
                         const uint64_t p1 = xr1 + xo + 64u * s;
                         vec4 wa, wb;
                         i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
-                        float s0v = dot(wa, F32x4(p0).v[0]) + dot(wb, F32x4(p0 + 32u).v[0]);
-                        float s1v = dot(wa, F32x4(p1).v[0]) + dot(wb, F32x4(p1 + 32u).v[0]);
+                        float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
+                        float s1v = dot(wa, I2ROF32x4(p1).v[0]) + dot(wb, I2ROF32x4(p1 + 32u).v[0]);
                         i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
-                        s0v += dot(wa, F32x4(p0 + 16u).v[0]) + dot(wb, F32x4(p0 + 48u).v[0]);
-                        s1v += dot(wa, F32x4(p1 + 16u).v[0]) + dot(wb, F32x4(p1 + 48u).v[0]);
-                        a0 += d * s0v;
-                        a1 += d * s1v;
+                        s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
+                        s1v += dot(wa, I2ROF32x4(p1 + 16u).v[0]) + dot(wb, I2ROF32x4(p1 + 48u).v[0]);
+                        a0 = fma(d, s0v, a0);
+                        a1 = fma(d, s1v, a1);
                     }
                 }
             }
@@ -3758,9 +3762,9 @@ void main() {
             for (uint b = lane_t; b < n_blks64; b += 2u) {
                 const uint64_t bo = uint64_t(b) * 36u;
                 const uint64_t xo = uint64_t(b) * 256u;
-                const uint sw = U32(w_row + bo).v[0];
+                const uint sw = I2ROU32(w_row + bo).v[0];
                 [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) {
-                    const uvec4 qv = U32x4(w_row + bo + 4u + 16u * half_i).v[0];
+                    const uvec4 qv = I2ROU32x4(w_row + bo + 4u + 16u * half_i).v[0];
                     [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
                         const uint s = 2u * half_i + sb;
                         const float d = i2_aos_ue4m3_x16k(sw >> (8u * s));
@@ -3769,16 +3773,16 @@ void main() {
                         const uint64_t p2 = xr2 + xo + 64u * s;
                         vec4 wa, wb;
                         i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
-                        float s0v = dot(wa, F32x4(p0).v[0]) + dot(wb, F32x4(p0 + 32u).v[0]);
-                        float s1v = dot(wa, F32x4(p1).v[0]) + dot(wb, F32x4(p1 + 32u).v[0]);
-                        float s2v = dot(wa, F32x4(p2).v[0]) + dot(wb, F32x4(p2 + 32u).v[0]);
+                        float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
+                        float s1v = dot(wa, I2ROF32x4(p1).v[0]) + dot(wb, I2ROF32x4(p1 + 32u).v[0]);
+                        float s2v = dot(wa, I2ROF32x4(p2).v[0]) + dot(wb, I2ROF32x4(p2 + 32u).v[0]);
                         i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
-                        s0v += dot(wa, F32x4(p0 + 16u).v[0]) + dot(wb, F32x4(p0 + 48u).v[0]);
-                        s1v += dot(wa, F32x4(p1 + 16u).v[0]) + dot(wb, F32x4(p1 + 48u).v[0]);
-                        s2v += dot(wa, F32x4(p2 + 16u).v[0]) + dot(wb, F32x4(p2 + 48u).v[0]);
-                        a0 += d * s0v;
-                        a1 += d * s1v;
-                        a2 += d * s2v;
+                        s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
+                        s1v += dot(wa, I2ROF32x4(p1 + 16u).v[0]) + dot(wb, I2ROF32x4(p1 + 48u).v[0]);
+                        s2v += dot(wa, I2ROF32x4(p2 + 16u).v[0]) + dot(wb, I2ROF32x4(p2 + 48u).v[0]);
+                        a0 = fma(d, s0v, a0);
+                        a1 = fma(d, s1v, a1);
+                        a2 = fma(d, s2v, a2);
                     }
                 }
             }
@@ -3805,9 +3809,9 @@ void main() {
             for (uint b = lane_t; b < n_blks64; b += 2u) {
                 const uint64_t bo = uint64_t(b) * 36u;
                 const uint64_t xo = uint64_t(b) * 256u;
-                const uint sw = U32(w_row + bo).v[0];
+                const uint sw = I2ROU32(w_row + bo).v[0];
                 [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) {
-                    const uvec4 qv = U32x4(w_row + bo + 4u + 16u * half_i).v[0];
+                    const uvec4 qv = I2ROU32x4(w_row + bo + 4u + 16u * half_i).v[0];
                     [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
                         const uint s = 2u * half_i + sb;
                         const float d = i2_aos_ue4m3_x16k(sw >> (8u * s));
@@ -3817,19 +3821,19 @@ void main() {
                         const uint64_t p3 = xr3 + xo + 64u * s;
                         vec4 wa, wb;
                         i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
-                        float s0v = dot(wa, F32x4(p0).v[0]) + dot(wb, F32x4(p0 + 32u).v[0]);
-                        float s1v = dot(wa, F32x4(p1).v[0]) + dot(wb, F32x4(p1 + 32u).v[0]);
-                        float s2v = dot(wa, F32x4(p2).v[0]) + dot(wb, F32x4(p2 + 32u).v[0]);
-                        float s3v = dot(wa, F32x4(p3).v[0]) + dot(wb, F32x4(p3 + 32u).v[0]);
+                        float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
+                        float s1v = dot(wa, I2ROF32x4(p1).v[0]) + dot(wb, I2ROF32x4(p1 + 32u).v[0]);
+                        float s2v = dot(wa, I2ROF32x4(p2).v[0]) + dot(wb, I2ROF32x4(p2 + 32u).v[0]);
+                        float s3v = dot(wa, I2ROF32x4(p3).v[0]) + dot(wb, I2ROF32x4(p3 + 32u).v[0]);
                         i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
-                        s0v += dot(wa, F32x4(p0 + 16u).v[0]) + dot(wb, F32x4(p0 + 48u).v[0]);
-                        s1v += dot(wa, F32x4(p1 + 16u).v[0]) + dot(wb, F32x4(p1 + 48u).v[0]);
-                        s2v += dot(wa, F32x4(p2 + 16u).v[0]) + dot(wb, F32x4(p2 + 48u).v[0]);
-                        s3v += dot(wa, F32x4(p3 + 16u).v[0]) + dot(wb, F32x4(p3 + 48u).v[0]);
-                        a0 += d * s0v;
-                        a1 += d * s1v;
-                        a2 += d * s2v;
-                        a3 += d * s3v;
+                        s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
+                        s1v += dot(wa, I2ROF32x4(p1 + 16u).v[0]) + dot(wb, I2ROF32x4(p1 + 48u).v[0]);
+                        s2v += dot(wa, I2ROF32x4(p2 + 16u).v[0]) + dot(wb, I2ROF32x4(p2 + 48u).v[0]);
+                        s3v += dot(wa, I2ROF32x4(p3 + 16u).v[0]) + dot(wb, I2ROF32x4(p3 + 48u).v[0]);
+                        a0 = fma(d, s0v, a0);
+                        a1 = fma(d, s1v, a1);
+                        a2 = fma(d, s2v, a2);
+                        a3 = fma(d, s3v, a3);
                     }
                 }
             }
@@ -3853,9 +3857,9 @@ void main() {
             for (uint b = lane_t; b < n_blks64; b += 2u) {
                 const uint64_t bo = uint64_t(b) * 36u;
                 const uint64_t xo = uint64_t(b) * 256u;
-                const uint sw = U32(w_row + bo).v[0];
+                const uint sw = I2ROU32(w_row + bo).v[0];
                 [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) {
-                    const uvec4 qv = U32x4(w_row + bo + 4u + 16u * half_i).v[0];
+                    const uvec4 qv = I2ROU32x4(w_row + bo + 4u + 16u * half_i).v[0];
                     [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
                         const uint s = 2u * half_i + sb;
                         const float d = i2_aos_ue4m3_x16k(sw >> (8u * s));
@@ -3864,8 +3868,8 @@ void main() {
                         [[unroll]] for (uint m = 0u; m < 8u; m++) {
                             if (m >= cnt) break;
                             const uint64_t p = x_base + uint64_t(gum4_xoff[m]) * 4u + xo + 64u * s;
-                            a[m] += d * (dot(w0, F32x4(p).v[0]) + dot(w1, F32x4(p + 16u).v[0])
-                                       + dot(w2, F32x4(p + 32u).v[0]) + dot(w3, F32x4(p + 48u).v[0]));
+                            a[m] = fma(d, dot(w0, I2ROF32x4(p).v[0]) + dot(w1, I2ROF32x4(p + 16u).v[0])
+                                        + dot(w2, I2ROF32x4(p + 32u).v[0]) + dot(w3, I2ROF32x4(p + 48u).v[0]), a[m]);
                         }
                     }
                 }
@@ -4282,9 +4286,9 @@ void main() {
         for (uint b = lane_t; b < n_blks64; b += 2u) {
             const uint64_t bo = uint64_t(b) * 36u;
             const uint64_t xo = uint64_t(b) * 256u;
-            const uint sw = U32(w_row + bo).v[0];
-            const uvec4 q0 = U32x4(w_row + bo + 4u).v[0];
-            const uvec4 q1 = U32x4(w_row + bo + 20u).v[0];
+            const uint sw = I2ROU32(w_row + bo).v[0];
+            const uvec4 q0 = I2ROU32x4(w_row + bo + 4u).v[0];
+            const uvec4 q1 = I2ROU32x4(w_row + bo + 20u).v[0];
             [[unroll]] for (uint sb = 0u; sb < 4u; sb++) {
                 const float d = i2_aos_ue4m3_x16k(sw >> (8u * sb));
                 const uint64_t p0 = xr0 + xo + 64u * sb;
@@ -4293,13 +4297,13 @@ void main() {
                 const uint w1 = sb == 0u ? q0.y : (sb == 1u ? q0.w : (sb == 2u ? q1.y : q1.w));
                 vec4 wa, wb;
                 i2_nvfp4_decode_u1(w0, wa, wb);
-                float s0v = dot(wa, F32x4(p0).v[0]) + dot(wb, F32x4(p0 + 32u).v[0]);
-                float s1v = dot(wa, F32x4(p1).v[0]) + dot(wb, F32x4(p1 + 32u).v[0]);
+                float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
+                float s1v = dot(wa, I2ROF32x4(p1).v[0]) + dot(wb, I2ROF32x4(p1 + 32u).v[0]);
                 i2_nvfp4_decode_u1(w1, wa, wb);
-                s0v += dot(wa, F32x4(p0 + 16u).v[0]) + dot(wb, F32x4(p0 + 48u).v[0]);
-                s1v += dot(wa, F32x4(p1 + 16u).v[0]) + dot(wb, F32x4(p1 + 48u).v[0]);
-                a0 += d * s0v;
-                a1 += d * s1v;
+                s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
+                s1v += dot(wa, I2ROF32x4(p1 + 16u).v[0]) + dot(wb, I2ROF32x4(p1 + 48u).v[0]);
+                a0 = fma(d, s0v, a0);
+                a1 = fma(d, s1v, a1);
             }
         }
         a0 += subgroupShuffleXor(a0, 1u);
@@ -4317,9 +4321,9 @@ void main() {
         for (uint b = lane_t; b < n_blks64; b += 2u) {
             const uint64_t bo = uint64_t(b) * 36u;
             const uint64_t xo = uint64_t(b) * 256u;
-            const uint sw = U32(w_row + bo).v[0];
-            const uvec4 q0 = U32x4(w_row + bo + 4u).v[0];
-            const uvec4 q1 = U32x4(w_row + bo + 20u).v[0];
+            const uint sw = I2ROU32(w_row + bo).v[0];
+            const uvec4 q0 = I2ROU32x4(w_row + bo + 4u).v[0];
+            const uvec4 q1 = I2ROU32x4(w_row + bo + 20u).v[0];
             [[unroll]] for (uint sb = 0u; sb < 4u; sb++) {
                 const float d = i2_aos_ue4m3_x16k(sw >> (8u * sb));
                 const uint64_t p0 = xr0 + xo + 64u * sb;
@@ -4329,16 +4333,16 @@ void main() {
                 const uint w1 = sb == 0u ? q0.y : (sb == 1u ? q0.w : (sb == 2u ? q1.y : q1.w));
                 vec4 wa, wb;
                 i2_nvfp4_decode_u1(w0, wa, wb);
-                float s0v = dot(wa, F32x4(p0).v[0]) + dot(wb, F32x4(p0 + 32u).v[0]);
-                float s1v = dot(wa, F32x4(p1).v[0]) + dot(wb, F32x4(p1 + 32u).v[0]);
-                float s2v = dot(wa, F32x4(p2).v[0]) + dot(wb, F32x4(p2 + 32u).v[0]);
+                float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
+                float s1v = dot(wa, I2ROF32x4(p1).v[0]) + dot(wb, I2ROF32x4(p1 + 32u).v[0]);
+                float s2v = dot(wa, I2ROF32x4(p2).v[0]) + dot(wb, I2ROF32x4(p2 + 32u).v[0]);
                 i2_nvfp4_decode_u1(w1, wa, wb);
-                s0v += dot(wa, F32x4(p0 + 16u).v[0]) + dot(wb, F32x4(p0 + 48u).v[0]);
-                s1v += dot(wa, F32x4(p1 + 16u).v[0]) + dot(wb, F32x4(p1 + 48u).v[0]);
-                s2v += dot(wa, F32x4(p2 + 16u).v[0]) + dot(wb, F32x4(p2 + 48u).v[0]);
-                a0 += d * s0v;
-                a1 += d * s1v;
-                a2 += d * s2v;
+                s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
+                s1v += dot(wa, I2ROF32x4(p1 + 16u).v[0]) + dot(wb, I2ROF32x4(p1 + 48u).v[0]);
+                s2v += dot(wa, I2ROF32x4(p2 + 16u).v[0]) + dot(wb, I2ROF32x4(p2 + 48u).v[0]);
+                a0 = fma(d, s0v, a0);
+                a1 = fma(d, s1v, a1);
+                a2 = fma(d, s2v, a2);
             }
         }
         a0 += subgroupShuffleXor(a0, 1u);
@@ -4359,9 +4363,9 @@ void main() {
         for (uint b = lane_t; b < n_blks64; b += 2u) {
             const uint64_t bo = uint64_t(b) * 36u;
             const uint64_t xo = uint64_t(b) * 256u;
-            const uint sw = U32(w_row + bo).v[0];
-            const uvec4 q0 = U32x4(w_row + bo + 4u).v[0];
-            const uvec4 q1 = U32x4(w_row + bo + 20u).v[0];
+            const uint sw = I2ROU32(w_row + bo).v[0];
+            const uvec4 q0 = I2ROU32x4(w_row + bo + 4u).v[0];
+            const uvec4 q1 = I2ROU32x4(w_row + bo + 20u).v[0];
             [[unroll]] for (uint sb = 0u; sb < 4u; sb++) {
                 const float d = i2_aos_ue4m3_x16k(sw >> (8u * sb));
                 const uint64_t p0 = xr0 + xo + 64u * sb;
@@ -4372,19 +4376,19 @@ void main() {
                 const uint w1 = sb == 0u ? q0.y : (sb == 1u ? q0.w : (sb == 2u ? q1.y : q1.w));
                 vec4 wa, wb;
                 i2_nvfp4_decode_u1(w0, wa, wb);
-                float s0v = dot(wa, F32x4(p0).v[0]) + dot(wb, F32x4(p0 + 32u).v[0]);
-                float s1v = dot(wa, F32x4(p1).v[0]) + dot(wb, F32x4(p1 + 32u).v[0]);
-                float s2v = dot(wa, F32x4(p2).v[0]) + dot(wb, F32x4(p2 + 32u).v[0]);
-                float s3v = dot(wa, F32x4(p3).v[0]) + dot(wb, F32x4(p3 + 32u).v[0]);
+                float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
+                float s1v = dot(wa, I2ROF32x4(p1).v[0]) + dot(wb, I2ROF32x4(p1 + 32u).v[0]);
+                float s2v = dot(wa, I2ROF32x4(p2).v[0]) + dot(wb, I2ROF32x4(p2 + 32u).v[0]);
+                float s3v = dot(wa, I2ROF32x4(p3).v[0]) + dot(wb, I2ROF32x4(p3 + 32u).v[0]);
                 i2_nvfp4_decode_u1(w1, wa, wb);
-                s0v += dot(wa, F32x4(p0 + 16u).v[0]) + dot(wb, F32x4(p0 + 48u).v[0]);
-                s1v += dot(wa, F32x4(p1 + 16u).v[0]) + dot(wb, F32x4(p1 + 48u).v[0]);
-                s2v += dot(wa, F32x4(p2 + 16u).v[0]) + dot(wb, F32x4(p2 + 48u).v[0]);
-                s3v += dot(wa, F32x4(p3 + 16u).v[0]) + dot(wb, F32x4(p3 + 48u).v[0]);
-                a0 += d * s0v;
-                a1 += d * s1v;
-                a2 += d * s2v;
-                a3 += d * s3v;
+                s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
+                s1v += dot(wa, I2ROF32x4(p1 + 16u).v[0]) + dot(wb, I2ROF32x4(p1 + 48u).v[0]);
+                s2v += dot(wa, I2ROF32x4(p2 + 16u).v[0]) + dot(wb, I2ROF32x4(p2 + 48u).v[0]);
+                s3v += dot(wa, I2ROF32x4(p3 + 16u).v[0]) + dot(wb, I2ROF32x4(p3 + 48u).v[0]);
+                a0 = fma(d, s0v, a0);
+                a1 = fma(d, s1v, a1);
+                a2 = fma(d, s2v, a2);
+                a3 = fma(d, s3v, a3);
             }
         }
         a0 += subgroupShuffleXor(a0, 1u);
@@ -4403,9 +4407,9 @@ void main() {
         for (uint b = lane_t; b < n_blks64; b += 2u) {
             const uint64_t bo = uint64_t(b) * 36u;
             const uint64_t xo = uint64_t(b) * 256u;
-            const uint sw = U32(w_row + bo).v[0];
-            const uvec4 q0 = U32x4(w_row + bo + 4u).v[0];
-            const uvec4 q1 = U32x4(w_row + bo + 20u).v[0];
+            const uint sw = I2ROU32(w_row + bo).v[0];
+            const uvec4 q0 = I2ROU32x4(w_row + bo + 4u).v[0];
+            const uvec4 q1 = I2ROU32x4(w_row + bo + 20u).v[0];
             [[unroll]] for (uint sb = 0u; sb < 4u; sb++) {
                 const float d = i2_aos_ue4m3_x16k(sw >> (8u * sb));
                 const uvec2 qw = sb == 0u ? q0.xy : (sb == 1u ? q0.zw : (sb == 2u ? q1.xy : q1.zw));
@@ -4414,8 +4418,8 @@ void main() {
                 [[unroll]] for (uint m = 0u; m < 8u; m++) {
                     if (m >= cnt) break;
                     const uint64_t p = x_base + uint64_t(dm4_xoff[m]) * 4u + xo + 64u * sb;
-                    a[m] += d * (dot(w0, F32x4(p).v[0]) + dot(w1, F32x4(p + 16u).v[0])
-                               + dot(w2, F32x4(p + 32u).v[0]) + dot(w3, F32x4(p + 48u).v[0]));
+                    a[m] = fma(d, dot(w0, I2ROF32x4(p).v[0]) + dot(w1, I2ROF32x4(p + 16u).v[0])
+                                + dot(w2, I2ROF32x4(p + 32u).v[0]) + dot(w3, I2ROF32x4(p + 48u).v[0]), a[m]);
                 }
             }
         }
