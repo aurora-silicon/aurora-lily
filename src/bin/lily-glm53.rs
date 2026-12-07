@@ -110,6 +110,9 @@ enum Cmd {
         /// Use the chat template around a question instead of raw text.
         #[arg(long)]
         chat: Option<String>,
+        /// Draft tokens per speculative step (chained MTP depth).
+        #[arg(long, default_value_t = 3)]
+        drafts: usize,
     },
     /// Where greedy speculative decoding first parts from plain decoding:
     /// replays the speculation to the verify pass that draws the first
@@ -129,6 +132,9 @@ enum Cmd {
         /// Use the chat template around a question instead of raw text.
         #[arg(long)]
         chat: Option<String>,
+        /// Draft tokens per speculative step (chained MTP depth).
+        #[arg(long, default_value_t = 3)]
+        drafts: usize,
     },
     /// Teacher-forced MTP acceptance: after the prompt (prefill, or with
     /// --decode-prompt one decode step a token), a fixed continuation is fed
@@ -209,11 +215,11 @@ fn run() -> Result<()> {
             score(&model, &fixture, &effort, limit, legacy, raw, dump.as_deref())
         }
         Cmd::Chat { model, prompt, n, think } => chat(&model, &prompt, n, think),
-        Cmd::Spec { model, text, prompt_len, n, runs, chat } => {
-            spec(&model, &text, prompt_len, n, runs, chat.as_deref())
+        Cmd::Spec { model, text, prompt_len, n, runs, chat, drafts } => {
+            spec(&model, &text, prompt_len, n, runs, chat.as_deref(), drafts)
         }
-        Cmd::SpecDiff { model, text, prompt_len, n, chat } => {
-            spec_diff(&model, &text, prompt_len, n, chat.as_deref())
+        Cmd::SpecDiff { model, text, prompt_len, n, chat, drafts } => {
+            spec_diff(&model, &text, prompt_len, n, chat.as_deref(), drafts)
         }
         Cmd::Rows { model, text, prompt_len, n } => rows(&model, &text, prompt_len, n),
         Cmd::Mtpacc {
@@ -949,6 +955,7 @@ fn spec_diff(
     prompt_len: usize,
     n: usize,
     chat: Option<&str>,
+    drafts: usize,
 ) -> Result<()> {
     use lily::engine::{DecodeStateApi, Draw, LanguageModel, LoadOptions};
     use lily::glm53::model::{LayerState, StepLayer};
@@ -956,13 +963,13 @@ fn spec_diff(
     let tok = lily::tokenizer::Tokenizer::from_gguf(path)?;
     let ids = prompt_ids(&tok, text, prompt_len, chat)?;
     let ctx = MetalContext::new()?;
-    let options = LoadOptions { mtp_drafts: 1, ..Default::default() };
+    let options = LoadOptions { mtp_drafts: drafts, ..Default::default() };
     let model = <Glm53Model as LanguageModel>::load(&ctx, path, &options)?;
     let cfg = model.cfg.clone();
     let (vocab, hd, k) = (cfg.vocab, cfg.hidden, cfg.n_expert_used);
     let greedy = SamplingParams::greedy();
     let mut sc = LanguageModel::new_scratch_with_capacity(&model, &ctx, 0)?;
-    let cap = ids.len() + n + 8;
+    let cap = ids.len() + n + drafts + 8;
     let fresh =
         |sc: &mut lily::glm53::model::Scratch| -> Result<lily::glm53::Glm53State> {
             let mut st = LanguageModel::new_state(&model, &ctx, cap)?;
@@ -1014,7 +1021,7 @@ fn spec_diff(
         let mut st = fresh(&mut sc)?;
         let mut out = vec![sc.next_token.to_u32()?[0]];
         let mut proposals =
-            model.draft_initial(&ctx, &mut st, &mut sc, out[0], 1, &greedy, 1)?;
+            model.draft_initial(&ctx, &mut st, &mut sc, out[0], drafts, &greedy, 1)?;
         let mut found = None;
         while out.len() < n {
             let pending = *out.last().unwrap();
@@ -1036,9 +1043,11 @@ fn spec_diff(
             } else {
                 None
             };
-            let (draws, pend) = model
-                .verify(&ctx, &mut st, &mut sc, pending, &proposals, &greedy, l, 1)?;
-            let kept = proposals.first().map_or(0, |&p| usize::from(draws[0] == p));
+            let (draws, pend) = model.verify(
+                &ctx, &mut st, &mut sc, pending, &proposals, &greedy, l, drafts,
+            )?;
+            let kept =
+                proposals.iter().zip(&draws).take_while(|&(&p, &d)| p == d).count();
             if let Some(layers) = layers {
                 for r in 0..=kept {
                     spec_rec.insert(pos0 + r, rec(&layers, r));
@@ -1237,19 +1246,21 @@ fn spec(
     n: usize,
     runs: usize,
     chat: Option<&str>,
+    drafts: usize,
 ) -> Result<()> {
     use lily::engine::{DecodeStateApi, Draw, LanguageModel, LoadOptions};
     use lily::kernels::sample::SamplingParams;
     let tok = lily::tokenizer::Tokenizer::from_gguf(path)?;
     let ids = prompt_ids(&tok, text, prompt_len, chat)?;
     let ctx = MetalContext::new()?;
-    let options = LoadOptions { mtp_drafts: 1, ..Default::default() };
+    let options = LoadOptions { mtp_drafts: drafts, ..Default::default() };
     let model = <Glm53Model as LanguageModel>::load(&ctx, path, &options)?;
     let greedy = SamplingParams::greedy();
     let mut sc = LanguageModel::new_scratch_with_capacity(&model, &ctx, 0)?;
+    let cap = ids.len() + n + drafts + 8;
     for run in 0..runs {
         // Plain greedy reference.
-        let mut st = LanguageModel::new_state(&model, &ctx, ids.len() + n + 8)?;
+        let mut st = LanguageModel::new_state(&model, &ctx, cap)?;
         LanguageModel::prefill(
             &model,
             &ctx,
@@ -1283,7 +1294,7 @@ fn spec(
             profile_report(n - 1);
         }
         // Speculative.
-        let mut st = LanguageModel::new_state(&model, &ctx, ids.len() + n + 8)?;
+        let mut st = LanguageModel::new_state(&model, &ctx, cap)?;
         LanguageModel::prefill(
             &model,
             &ctx,
@@ -1300,7 +1311,7 @@ fn spec(
             &mut st,
             &mut sc,
             out[0],
-            1,
+            drafts,
             &greedy,
             out.len(),
         )?;
@@ -1317,10 +1328,11 @@ fn spec(
                 &proposals,
                 &greedy,
                 out.len(),
-                1,
+                drafts,
             )?;
-            // No proposal (an unlikely draft): a one-row step.
-            let kept = proposals.first().map_or(0, |&d| usize::from(draws[0] == d));
+            // Accept every leading draft that matches its verify row's draw.
+            let kept =
+                proposals.iter().zip(&draws).take_while(|&(&d, &r)| d == r).count();
             out.extend_from_slice(&draws[..=kept]);
             accepted += kept;
             proposed += proposals.len();
@@ -1346,7 +1358,7 @@ fn spec(
             );
         }
         println!(
-            "run {run}: plain {:.2} tok/s; speculative {:.2} tok/s, {steps} steps, accepted {accepted}/{proposed} proposed ({:.0}%); same first {same}/{n} tokens; pos {}; per step: verify {:.2} ms, finish {:.2} ms; plain step {:.2} ms",
+            "run {run} (d={drafts}): plain {:.2} tok/s; speculative {:.2} tok/s, {steps} steps, accepted {accepted}/{proposed} proposed ({:.0}%); same first {same}/{n} tokens; pos {}; per step: verify {:.2} ms, finish {:.2} ms; plain step {:.2} ms",
             n as f64 / plain_s,
             n as f64 / spec_s,
             100.0 * accepted as f64 / proposed.max(1) as f64,

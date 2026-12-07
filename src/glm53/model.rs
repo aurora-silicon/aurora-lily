@@ -13,6 +13,7 @@ use anyhow::{Context as _, Result, ensure};
 
 use super::config::{Config, LayerKind};
 use crate::gguf::{GgmlType, Gguf, TensorInfo};
+use crate::kernels::elementwise::copy_words;
 use crate::kernels::glm53::{
     self as k, GemvLayout, KdaInputs, KdaParams, PoolParams, QWeight, Rows,
 };
@@ -23,8 +24,15 @@ use crate::kernels::sample::{
 use crate::metal::{Buffer, ComputePass, GpuBuffer, MetalContext};
 use crate::tensor::{DType, Tensor};
 
-/// Rows one forward step takes (the GEMV's limit).
-pub const MAX_ROWS: usize = k::GEMV_MAX_ROWS;
+/// Maximum verify rows one decode/verify step takes (`1` pending token plus up
+/// to [`MAX_DRAFTS`] speculative drafts).
+pub const MAX_VERIFY_ROWS: usize = k::GEMV_MAX_ROWS_WIDE;
+
+/// Maximum speculative draft tokens verified or chained in one step.
+pub const MAX_DRAFTS: usize = MAX_VERIFY_ROWS - 1;
+
+/// Rows one forward step takes without switching to the prefill GEMM/MoE path.
+pub const MAX_ROWS: usize = MAX_VERIFY_ROWS;
 
 /// Rows a prefill step takes (projections on the matrix units).
 pub const PREFILL_ROWS: usize = 2048;
@@ -218,9 +226,12 @@ pub struct Glm53Model {
     output_norm: Tensor,
     /// Whether the engine speculates with the MTP block (`--mtp-drafts`).
     pub mtp: bool,
-    /// The engine proposes the MTP block's draft only when its softmax
-    /// probability is at least this; otherwise the next verify pass is a
-    /// one-row step.
+    /// Maximum neural MTP draft tokens chained per step (`0` when `mtp` is
+    /// false, otherwise `1..=MAX_DRAFTS`).
+    pub draft_depth: usize,
+    /// The engine proposes the MTP block's draft only when its cumulative
+    /// softmax probability is at least this; otherwise the next verify pass
+    /// verifies fewer rows (or one row).
     pub draft_min_prob: f32,
 }
 
@@ -349,6 +360,7 @@ impl Glm53Model {
             draft_head: None,
             output_norm,
             mtp: false,
+            draft_depth: 0,
             draft_min_prob: 0.0,
         })
     }
@@ -421,12 +433,90 @@ pub enum LayerState {
     },
 }
 
+/// A verify pass that fed `rows` tokens from `pos` and sampled `draws`, held
+/// until `finish_speculation` decides how many drafts stay.
+pub(crate) struct VerifiedRows {
+    pub(crate) pos: usize,
+    pub(crate) rows: usize,
+    pub(crate) draws: Vec<u32>,
+    pub(crate) next_drafts: usize,
+    pub(crate) params: SamplingParams,
+    pub(crate) step0: usize,
+}
+
+/// Source of slot `r` (`0..new_pos % 4`) of a trunk DSA layer's incomplete
+/// indexer pool after rolling back a verify pass at `pos0` to `new_pos`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DsaTailSource {
+    /// Kept from the pre-verify `(tail_k, tail_g)` buffer at slot `r`.
+    PreVerify(usize),
+    /// Taken from the verify pass's raw `(ik, ig)` at verify row `row`.
+    VerifyRow(usize),
+}
+
+/// Plans which source populates each slot `0..new_pos % 4` of a trunk DSA
+/// layer's `(tail_k, tail_g)` after rolling back a verify pass that started at
+/// `pos0` to `new_pos` (`pos0 < new_pos`). Empty when `new_pos % 4 == 0`, as
+/// the next step starts a fresh pool and never reads `tail_k`/`tail_g`.
+pub(crate) fn dsa_tail_plan(pos0: usize, new_pos: usize) -> Vec<DsaTailSource> {
+    let rem = new_pos % 4;
+    if rem == 0 {
+        return Vec::new();
+    }
+    let pool_start = (new_pos / 4) * 4;
+    (0..rem)
+        .map(|r| {
+            let p = pool_start + r;
+            if p < pos0 {
+                DsaTailSource::PreVerify(r)
+            } else {
+                DsaTailSource::VerifyRow(p - pos0)
+            }
+        })
+        .collect()
+}
+
+/// Builds the `count` dense-window row lists (`[count][s]`, padded with
+/// `u32::MAX`) for chained MTP steps at positions `p .. p + count`.
+pub(crate) fn mtp_sel_rows(
+    mtp_min: Option<usize>,
+    p: usize,
+    count: usize,
+    limit: usize,
+) -> Vec<u32> {
+    let s = limit.next_multiple_of(8);
+    let base_min = mtp_min.unwrap_or(p);
+    let mut rows = vec![u32::MAX; count * s];
+    for j in 0..count {
+        let pj = p + j;
+        let first = base_min.max((pj + 1).saturating_sub(limit));
+        let dst = &mut rows[j * s..(j + 1) * s];
+        for (slot, row) in (first..=pj).enumerate() {
+            dst[slot] = row as u32;
+        }
+    }
+    rows
+}
+
+fn copy_host_bytes(src: &Tensor, from: usize, dst: &Tensor, to: usize, bytes: usize) {
+    assert!(from + bytes <= src.byte_len() && to + bytes <= dst.byte_len());
+    // SAFETY: both tensors are host-visible shared storage and the caller
+    // guarantees the GPU is idle on both ranges.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            src.contents_ptr().add(from),
+            dst.contents_ptr().add(to),
+            bytes,
+        );
+    }
+}
+
 /// A session: caches and recurrent state at position `pos`.
 pub struct Glm53State {
     pub pos: usize,
     pub capacity: usize,
     pub layers: Vec<LayerState>,
-    /// Indexer pool scores, `[MAX_ROWS][pool_cap]` (scratch sized by the
+    /// Indexer pool scores, `[PREFILL_ROWS][pool_cap]` (scratch sized by the
     /// session's capacity).
     pub(crate) pool_scores: Tensor,
     pub(crate) pool_cap: usize,
@@ -437,8 +527,8 @@ pub struct Glm53State {
     pub(crate) mtp_next: Option<usize>,
     /// A verify pass that fed rows from this position and the draws of its
     /// rows, until `finish_speculation` decides what stays.
-    pub(crate) spec: Option<(usize, usize, Vec<u32>, SamplingParams, usize)>,
-    /// Last MTP draft whose kept distribution lives in `Scratch::draft_dists`.
+    pub(crate) spec: Option<VerifiedRows>,
+    /// Last MTP drafts whose kept distributions live in `Scratch::draft_dists`.
     pub(crate) last_mtp_drafts: Vec<u32>,
 }
 
@@ -520,6 +610,7 @@ impl Glm53State {
         self.mtp_min = None;
         self.mtp_next = None;
         self.spec = None;
+        self.last_mtp_drafts.clear();
     }
 
     /// Makes the KDA states a verify pass saved after its first row (the
@@ -529,6 +620,65 @@ impl Glm53State {
             if let (LayerState::Kda { conv, s }, Some((conv_alt, s_alt))) = (l, alt) {
                 std::mem::swap(conv, conv_alt);
                 std::mem::swap(s, s_alt);
+            }
+        }
+    }
+
+    /// Saves each trunk DSA layer's `(tail_k, tail_g)` before a multi-draft
+    /// verify pass (`rows > 2`) so a partial rollback can reconstruct the
+    /// incomplete pool's tail (GPU idle).
+    pub(crate) fn save_dsa_tails(&self, sc: &Scratch) {
+        for (l, save) in self.layers.iter().zip(&sc.dsa_tail_save) {
+            if let (LayerState::Dsa { tail_k, tail_g, .. }, Some(save)) = (l, save) {
+                copy_host_bytes(tail_k, 0, &save.tail_k, 0, tail_k.byte_len());
+                copy_host_bytes(tail_g, 0, &save.tail_g, 0, tail_g.byte_len());
+            }
+        }
+    }
+
+    /// Reconstructs each trunk DSA layer's `(tail_k, tail_g)` at `new_pos`
+    /// after rolling back a verify pass that started at `pos0` (GPU idle).
+    pub(crate) fn restore_dsa_tails(
+        &mut self,
+        sc: &Scratch,
+        pos0: usize,
+        new_pos: usize,
+    ) {
+        let plan = dsa_tail_plan(pos0, new_pos);
+        if plan.is_empty() {
+            return;
+        }
+        for (l, save) in self.layers.iter().zip(&sc.dsa_tail_save) {
+            let (LayerState::Dsa { tail_k, tail_g, .. }, Some(save)) = (l, save) else {
+                continue;
+            };
+            let row_bytes = tail_k.byte_len() / 4;
+            for (r, &src) in plan.iter().enumerate() {
+                let dst_off = r * row_bytes;
+                match src {
+                    DsaTailSource::PreVerify(slot) => {
+                        let src_off = slot * row_bytes;
+                        copy_host_bytes(
+                            &save.tail_k,
+                            src_off,
+                            tail_k,
+                            dst_off,
+                            row_bytes,
+                        );
+                        copy_host_bytes(
+                            &save.tail_g,
+                            src_off,
+                            tail_g,
+                            dst_off,
+                            row_bytes,
+                        );
+                    }
+                    DsaTailSource::VerifyRow(row) => {
+                        let src_off = row * row_bytes;
+                        copy_host_bytes(&save.ik, src_off, tail_k, dst_off, row_bytes);
+                        copy_host_bytes(&save.ig, src_off, tail_g, dst_off, row_bytes);
+                    }
+                }
             }
         }
     }
@@ -562,6 +712,27 @@ pub(crate) fn q8_0_to_q4_0(b: &[u8], out: &mut [u8]) {
     for j in 0..16 {
         out[2 + j] = q(x[j]) | (q(x[j + 16]) << 4);
     }
+}
+
+/// Per-KDA-layer raw projection inputs for verify rows `1..rows - 1`
+/// (`MAX_VERIFY_ROWS - 2` rows), replayed from the row-0 snapshot in
+/// `finish_speculation` when `0 < accepted < rows - 1`.
+struct KdaReplay {
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    gate: Tensor,
+    beta: Tensor,
+}
+
+/// Per-trunk-DSA-layer pre-verify `(tail_k, tail_g)` and verify raw `(ik, ig)`
+/// rows `0..rows - 1` so `finish_speculation` can restore the incomplete
+/// indexer pool's tail on partial rollbacks.
+struct DsaTailSave {
+    tail_k: Tensor,
+    tail_g: Tensor,
+    ik: Tensor,
+    ig: Tensor,
 }
 
 /// Per-step intermediates, for up to [`MAX_ROWS`] rows.
@@ -616,6 +787,11 @@ pub struct Scratch {
     /// writes (one request at a time decodes: they are the scratch's, not
     /// every session's), views of one allocation.
     kda_alt: Vec<Option<(Tensor, Tensor)>>,
+    /// Per KDA layer, raw projections for verify rows `1..rows - 1` so a
+    /// partial rollback (`0 < accepted < rows - 1`) replays from `kda_alt`.
+    kda_replay: Vec<Option<KdaReplay>>,
+    /// Per trunk DSA layer, saved pre-verify tails and verify raw `(ik, ig)`.
+    dsa_tail_save: Vec<Option<DsaTailSave>>,
     /// F16: a step's expert activations in the IQ2_XXS dot's pairing.
     xh: Tensor,
     moe_group: k::MoeGroupScratch,
@@ -633,18 +809,25 @@ pub struct Scratch {
     pub draws: Tensor,
     /// U32[MAX_ROWS]: tokens a verify pass feeds.
     pub spec_tokens: Tensor,
-    /// U32[2]: the MTP step's input token (0) and its draft (1).
+    /// U32[1 + MAX_DRAFTS]: input token at `[0]` and chained drafts at
+    /// `[1..=count]`.
     pub mtp_io: Tensor,
     mtp_emb: Tensor,
     mtp_cat: Tensor,
     mtp_x: Tensor,
     mtp_h1: Tensor,
-    /// U32[S]: the cache rows the MTP head attends.
+    /// Dedicated post-FFN residual of an MTP chain step so `hidden` is never
+    /// clobbered and step `j + 1` reads `mtp_x_out` while `eh_proj` writes
+    /// `mtp_x`.
+    mtp_x_out: Tensor,
+    /// U32[MAX_DRAFTS * S]: per-step cache row lists the MTP head attends.
     mtp_sel: Tensor,
-    /// F32[1]: the MTP draft's softmax probability.
+    /// F32[MAX_DRAFTS]: each chained MTP draft's top softmax probability.
     pub mtp_prob: Tensor,
-    /// Kept draft distribution for Leviathan-Chen speculative sampling.
+    /// Kept draft distributions for Leviathan-Chen speculative sampling.
     pub(crate) draft_dists: DraftDists,
+    /// Draft tokens written via `set_copy_draft_dists` (point-mass `q(d)=1`).
+    pub(crate) copy_drafts: Vec<u32>,
     /// Scratch for `argmax_prob_f32` during greedy MTP drafting.
     draft_argmax_sums: Tensor,
 }
@@ -685,26 +868,67 @@ impl Scratch {
     }
 
     fn new(ctx: &MetalContext, cfg: &Config) -> Result<Self> {
-        let kda_alt = {
+        let (kda_alt, kda_replay) = {
             let p = cfg.kda_projection();
             let conv_len = 3 * (cfg.kda_conv - 1) * p;
             let s_len = cfg.kda_heads * cfg.kda_dim * cfg.kda_dim;
             let n_kda = cfg.kinds.iter().filter(|k| **k == LayerKind::Kda).count();
             // Written by a verify pass before anything reads them.
             let all = Tensor::uninit(ctx, &[n_kda * (conv_len + s_len)], DType::F32)?;
+            let replay_rows = MAX_VERIFY_ROWS - 2;
+            let rep_proj = replay_rows * p;
+            let rep_beta = replay_rows * cfg.kda_heads;
+            let rep_per_layer = 4 * rep_proj + rep_beta;
+            let rep_all = Tensor::uninit(ctx, &[n_kda * rep_per_layer], DType::F32)?;
             let mut at = 0;
+            let mut rat = 0;
             let mut alt = Vec::with_capacity(cfg.n_layer);
+            let mut replay = Vec::with_capacity(cfg.n_layer);
             for il in 0..cfg.n_layer {
-                alt.push(if cfg.kinds[il] == LayerKind::Kda {
+                if cfg.kinds[il] == LayerKind::Kda {
                     let conv = all.view(at, &[conv_len])?;
                     let s = all.view(at + conv_len, &[s_len])?;
                     at += conv_len + s_len;
-                    Some((conv, s))
+                    alt.push(Some((conv, s)));
+                    let q = rep_all.view(rat, &[rep_proj])?;
+                    let k = rep_all.view(rat + rep_proj, &[rep_proj])?;
+                    let v = rep_all.view(rat + 2 * rep_proj, &[rep_proj])?;
+                    let gate = rep_all.view(rat + 3 * rep_proj, &[rep_proj])?;
+                    let beta = rep_all.view(rat + 4 * rep_proj, &[rep_beta])?;
+                    rat += rep_per_layer;
+                    replay.push(Some(KdaReplay { q, k, v, gate, beta }));
                 } else {
-                    None
-                });
+                    alt.push(None);
+                    replay.push(None);
+                }
             }
-            alt
+            (alt, replay)
+        };
+        let dsa_tail_save = {
+            let tail_len = 4 * cfg.indexer_dim;
+            let save_rows_len = MAX_DRAFTS * cfg.indexer_dim;
+            let per_layer = 2 * tail_len + 2 * save_rows_len;
+            let n_trunk_dsa = cfg.kinds[..cfg.n_trunk]
+                .iter()
+                .filter(|k| **k == LayerKind::Dsa)
+                .count();
+            let all = Tensor::zeros(ctx, &[n_trunk_dsa * per_layer], DType::F32)?;
+            let mut at = 0;
+            let mut saves = Vec::with_capacity(cfg.n_layer);
+            for il in 0..cfg.n_layer {
+                if il < cfg.n_trunk && cfg.kinds[il] == LayerKind::Dsa {
+                    let tail_k = all.view(at, &[tail_len])?;
+                    let tail_g = all.view(at + tail_len, &[tail_len])?;
+                    let ik = all.view(at + 2 * tail_len, &[save_rows_len])?;
+                    let ig =
+                        all.view(at + 2 * tail_len + save_rows_len, &[save_rows_len])?;
+                    at += per_layer;
+                    saves.push(Some(DsaTailSave { tail_k, tail_g, ik, ig }));
+                } else {
+                    saves.push(None);
+                }
+            }
+            saves
         };
         let m = PREFILL_ROWS;
         let f = |n: usize| Tensor::zeros(ctx, &[n], DType::F32);
@@ -787,16 +1011,20 @@ impl Scratch {
             // A verify pass's rows, not a prefill run's.
             draws: u(MAX_ROWS)?,
             spec_tokens: u(MAX_ROWS)?,
-            mtp_io: u(2)?,
+            mtp_io: u(1 + MAX_DRAFTS)?,
             mtp_emb: f(cfg.hc_dim())?,
             mtp_cat: f(2 * cfg.hidden)?,
             mtp_x: f(cfg.hidden)?,
             mtp_h1: f(cfg.hidden)?,
-            mtp_sel: u(s)?,
-            mtp_prob: f(1)?,
-            draft_dists: DraftDists::new(ctx, 1)?,
+            mtp_x_out: f(cfg.hidden)?,
+            mtp_sel: u(MAX_DRAFTS * s)?,
+            mtp_prob: f(MAX_DRAFTS)?,
+            draft_dists: DraftDists::new(ctx, MAX_DRAFTS)?,
+            copy_drafts: Vec::new(),
             draft_argmax_sums: f(crate::kernels::elementwise::ARGMAX_GROUPS)?,
             kda_alt,
+            kda_replay,
+            dsa_tail_save,
         })
     }
 
@@ -1014,7 +1242,7 @@ impl Glm53Model {
             pass.commit_wait()?;
             pass = ctx.begin()?;
             let attn_in = read(&sc.xn, m * cfg.hidden)?;
-            self.attention(ctx, &pass, st, sc, &l.attn, il, pos0, m, None)?;
+            self.attention(ctx, &pass, st, sc, &l.attn, il, pos0, m, None, None)?;
             k::hc_post(
                 ctx,
                 &pass,
@@ -1122,7 +1350,7 @@ impl Glm53Model {
             // Each HC pre applies the HC post of the sublayer before it.
             let prev = (il > 0).then_some(&sc.ffn_out);
             self.hc_pre(ctx, pass, sc, hc_a, &l.attn_norm, m, prev)?;
-            self.attention(ctx, pass, st, sc, &l.attn, il, pos0, m, snap)?;
+            self.attention(ctx, pass, st, sc, &l.attn, il, pos0, m, snap, None)?;
             self.hc_pre(ctx, pass, sc, hc_f, &l.ffn_norm, m, Some(&sc.attn_out))?;
             self.ffn(ctx, pass, sc, &l.ffn, m)?;
         }
@@ -1276,74 +1504,39 @@ impl Glm53Model {
             cfg.rms_eps,
         )?;
         pass.memory_barrier()?;
-        k::gemv(ctx, pass, &self.output, &sc.hidden_norm, &sc.logits, rows)?;
+        gemv_chunked(ctx, pass, &self.output, &sc.hidden_norm, &sc.logits, rows)?;
         pass.memory_barrier()
     }
 
-    /// One MTP step (ds4 `glm_graph_mtp_step`) at main position `p`: the
-    /// token at `p + 1` (`token`, U32 `[1]`) and the main model's stream mean at
-    /// `p` (`hidden`, 4096 f32) through the nextn block, whose latent row `p`
-    /// it writes; with `draft`, the shared head's greedy token for `p + 2`
-    /// goes to `sc.mtp_io[1]`. The head attends its own rows from
-    /// `st.mtp_min` (at most the dense window: ds4 attends the whole run).
-    /// Host-writes the row list, so the GPU must be idle on the scratch.
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode_mtp(
+    /// Pre-builds the `count` (`1..=MAX_DRAFTS`) dense-window row lists in
+    /// `sc.mtp_sel` for a chained MTP pass starting at position `p` (GPU idle
+    /// on `sc.mtp_sel`).
+    pub(crate) fn prepare_mtp_sel(
         &self,
-        ctx: &MetalContext,
-        pass: &ComputePass<'_>,
         st: &Glm53State,
         sc: &Scratch,
-        token: &Tensor,
-        hidden: &Tensor,
         p: usize,
-        draft: bool,
+        count: usize,
     ) -> Result<()> {
-        self.encode_mtp_with_params(
-            ctx,
-            pass,
-            st,
-            sc,
-            token,
-            hidden,
-            p,
-            draft,
-            &SamplingParams::greedy(),
-            0,
-        )
+        ensure!((1..=MAX_DRAFTS).contains(&count), "MTP selection for {count} steps");
+        let limit = self.cfg.indexer_selected_limit();
+        let s = limit.next_multiple_of(8);
+        let rows = mtp_sel_rows(st.mtp_min, p, count, limit);
+        let dst = sc.mtp_sel.view(0, &[count * s])?;
+        write_words(&dst, &rows)
     }
 
-    /// Like [`Self::encode_mtp`], drawing the proposal under `params` (at
-    /// `step`) and exporting its kept distribution to `sc.draft_dists[0]` for
-    /// exact Leviathan-Chen verification at `temperature > 0`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn encode_mtp_with_params(
+    fn encode_mtp_input(
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
-        st: &Glm53State,
         sc: &Scratch,
         token: &Tensor,
         hidden: &Tensor,
-        p: usize,
-        draft: bool,
-        params: &SamplingParams,
-        step: usize,
     ) -> Result<()> {
         let cfg = &self.cfg;
-        let il = cfg.mtp_layer();
-        let l = &self.layers[il];
+        let l = &self.layers[cfg.mtp_layer()];
         let nx = &self.nextn;
-        let limit = cfg.indexer_selected_limit();
-        let s = limit.next_multiple_of(8);
-        let first = st.mtp_min.unwrap_or(p).max((p + 1).saturating_sub(limit));
-        if draft {
-            let mut rows = vec![u32::MAX; s];
-            for (slot, row) in (first..=p).enumerate() {
-                rows[slot] = row as u32;
-            }
-            write_words(&sc.mtp_sel, &rows)?;
-        }
         k::embed(ctx, pass, &self.embed, token, &sc.mtp_emb, 1)?;
         pass.memory_barrier()?;
         let e = sc.mtp_emb.view(0, &[cfg.hidden])?;
@@ -1373,79 +1566,233 @@ impl Glm53Model {
             cfg.hidden,
             cfg.rms_eps,
         )?;
-        pass.memory_barrier()?;
-        if !draft {
-            // Catching up only publishes the latent row (ds4 does the same).
-            let (AttnW::Dsa(w), LayerState::Dsa { latent, .. }) =
-                (&l.attn, &st.layers[il])
-            else {
-                anyhow::bail!("the MTP block's attention is not DSA");
-            };
-            k::gemv(ctx, pass, &w.kv_a, &sc.xn, &sc.kv_raw, 1)?;
-            pass.memory_barrier()?;
-            k::kv_store(
-                ctx,
-                pass,
-                &sc.kv_raw,
-                &w.kv_a_norm,
-                latent,
-                p,
-                1,
-                cfg.rms_eps,
-            )?;
-            return pass.memory_barrier();
-        }
-        self.attention(ctx, pass, st, sc, &l.attn, il, p, 1, None)?;
-        k::add(ctx, pass, &sc.mtp_x, &sc.attn_out, &sc.mtp_h1, cfg.hidden)?;
-        pass.memory_barrier()?;
-        k::rmsnorm(
-            ctx,
-            pass,
-            &sc.mtp_h1,
-            Some(&l.ffn_norm),
-            &sc.xn,
-            1,
-            cfg.hidden,
-            cfg.rms_eps,
-        )?;
-        pass.memory_barrier()?;
-        self.ffn(ctx, pass, sc, &l.ffn, 1)?;
-        k::add(ctx, pass, &sc.mtp_h1, &sc.ffn_out, &sc.mtp_x, cfg.hidden)?;
-        pass.memory_barrier()?;
-        k::rmsnorm(
-            ctx,
-            pass,
-            &sc.mtp_x,
-            Some(&nx.shared_head_norm),
-            &sc.hidden_norm,
-            1,
-            cfg.hidden,
-            cfg.rms_eps,
-        )?;
-        pass.memory_barrier()?;
-        let head = self.draft_head.as_ref().unwrap_or(&self.output);
-        k::gemv(ctx, pass, head, &sc.hidden_norm, &sc.logits, 1)?;
-        pass.memory_barrier()?;
-        let out = sc.mtp_io.view(1, &[1])?;
-        let dist = sc.draft_dists.slot(0)?;
-        let head_params = draft_params(params);
-        sample_draft_prob_f32(
-            ctx,
-            pass,
-            &sc.logits_last,
-            &sc.sampler,
-            &head_params,
-            draft_step(step),
-            &out,
-            &dist,
-            &sc.mtp_prob,
-            &sc.draft_argmax_sums,
-        )?;
         pass.memory_barrier()
     }
 
-    /// Projections of one input: the GEMV (several weights in one dispatch)
-    /// up to [`MAX_ROWS`] rows, the matrix-unit GEMM beyond.
+    /// Runs the MTP block's input projection and latent-cache store at
+    /// position `p` without running attention, FFN, or the draft head: used to
+    /// catch up exact trunk latents (overwriting any speculative latents from
+    /// the previous chain).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_mtp_catchup(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        st: &Glm53State,
+        sc: &Scratch,
+        token: &Tensor,
+        hidden: &Tensor,
+        p: usize,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let il = cfg.mtp_layer();
+        let l = &self.layers[il];
+        self.encode_mtp_input(ctx, pass, sc, token, hidden)?;
+        let (AttnW::Dsa(w), LayerState::Dsa { latent, .. }) = (&l.attn, &st.layers[il])
+        else {
+            anyhow::bail!("the MTP block's attention is not DSA");
+        };
+        k::gemv(ctx, pass, &w.kv_a, &sc.xn, &sc.kv_raw, 1)?;
+        pass.memory_barrier()?;
+        k::kv_store(ctx, pass, &sc.kv_raw, &w.kv_a_norm, latent, p, 1, cfg.rms_eps)?;
+        pass.memory_barrier()
+    }
+
+    /// Chains `count` (`1..=MAX_DRAFTS`) MTP draft steps inside a single
+    /// command buffer starting at main position `p`.
+    ///
+    /// Step `0` consumes `token0` and trunk `hidden0`, writes the exact MTP
+    /// latent at `p`, and draws `draft_0` into `sc.mtp_io[1]`. Steps
+    /// `j = 1..count` consume `sc.mtp_io[j]` (`draft_{j - 1}`) and the
+    /// previous step's post-FFN residual (`sc.mtp_x_out`, leaving trunk
+    /// `sc.hidden` untouched), write a speculative latent at `p + j`, attend
+    /// `sc.mtp_sel[j * s..]` (staged via [`Self::prepare_mtp_sel`] before
+    /// starting `pass`), and draw `draft_j` into `sc.mtp_io[1 + j]`. Each step
+    /// exports its kept distribution to `sc.draft_dists.slot(j)` and raw top
+    /// probability to `sc.mtp_prob[j]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_mtp_chain(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        st: &Glm53State,
+        sc: &Scratch,
+        token0: &Tensor,
+        hidden0: &Tensor,
+        p: usize,
+        count: usize,
+        params: &SamplingParams,
+        step0: usize,
+    ) -> Result<()> {
+        ensure!((1..=MAX_DRAFTS).contains(&count), "MTP chain of {count} steps");
+        ensure!(
+            p + count <= st.capacity,
+            "state capacity {} for MTP chain ending at {}",
+            st.capacity,
+            p + count
+        );
+        let cfg = &self.cfg;
+        let il = cfg.mtp_layer();
+        let l = &self.layers[il];
+        let nx = &self.nextn;
+        let s = cfg.indexer_selected_limit().next_multiple_of(8);
+        let head = self.draft_head.as_ref().unwrap_or(&self.output);
+        let head_params = draft_params(params);
+        for j in 0..count {
+            let tok = if j == 0 { token0.clone() } else { sc.mtp_io.view(j, &[1])? };
+            let hin = if j == 0 { hidden0.clone() } else { sc.mtp_x_out.clone() };
+            self.encode_mtp_input(ctx, pass, sc, &tok, &hin)?;
+            let sel = sc.mtp_sel.view(j * s, &[s])?;
+            self.attention(ctx, pass, st, sc, &l.attn, il, p + j, 1, None, Some(&sel))?;
+            k::add(ctx, pass, &sc.mtp_x, &sc.attn_out, &sc.mtp_h1, cfg.hidden)?;
+            pass.memory_barrier()?;
+            k::rmsnorm(
+                ctx,
+                pass,
+                &sc.mtp_h1,
+                Some(&l.ffn_norm),
+                &sc.xn,
+                1,
+                cfg.hidden,
+                cfg.rms_eps,
+            )?;
+            pass.memory_barrier()?;
+            self.ffn(ctx, pass, sc, &l.ffn, 1)?;
+            k::add(ctx, pass, &sc.mtp_h1, &sc.ffn_out, &sc.mtp_x_out, cfg.hidden)?;
+            pass.memory_barrier()?;
+            k::rmsnorm(
+                ctx,
+                pass,
+                &sc.mtp_x_out,
+                Some(&nx.shared_head_norm),
+                &sc.hidden_norm,
+                1,
+                cfg.hidden,
+                cfg.rms_eps,
+            )?;
+            pass.memory_barrier()?;
+            k::gemv(ctx, pass, head, &sc.hidden_norm, &sc.logits, 1)?;
+            pass.memory_barrier()?;
+            let out = sc.mtp_io.view(1 + j, &[1])?;
+            let prob = sc.mtp_prob.view(j, &[1])?;
+            let dist = sc.draft_dists.slot(j)?;
+            sample_draft_prob_f32(
+                ctx,
+                pass,
+                &sc.logits_last,
+                &sc.sampler,
+                &head_params,
+                draft_step(step0 + j),
+                &out,
+                &dist,
+                &prob,
+                &sc.draft_argmax_sums,
+            )?;
+            pass.memory_barrier()?;
+        }
+        Ok(())
+    }
+
+    /// One MTP step (ds4 `glm_graph_mtp_step`) at main position `p`: the
+    /// token at `p + 1` (`token`, U32 `[1]`) and the main model's stream mean at
+    /// `p` (`hidden`, 4096 f32) through the nextn block, whose latent row `p`
+    /// it writes; with `draft`, the shared head's greedy token for `p + 2`
+    /// goes to `sc.mtp_io[1]`. The head attends its own rows from
+    /// `st.mtp_min` (at most the dense window: ds4 attends the whole run).
+    /// Host-writes the row list, so the GPU must be idle on the scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_mtp(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        st: &Glm53State,
+        sc: &Scratch,
+        token: &Tensor,
+        hidden: &Tensor,
+        p: usize,
+        draft: bool,
+    ) -> Result<()> {
+        if !draft {
+            return self.encode_mtp_catchup(ctx, pass, st, sc, token, hidden, p);
+        }
+        self.prepare_mtp_sel(st, sc, p, 1)?;
+        self.encode_mtp_chain(
+            ctx,
+            pass,
+            st,
+            sc,
+            token,
+            hidden,
+            p,
+            1,
+            &SamplingParams::greedy(),
+            0,
+        )
+    }
+
+    /// Replays `rows` (`1..=MAX_VERIFY_ROWS - 2`) accepted draft rows of every
+    /// KDA layer from its row-0 snapshot (already swapped into `st.layers`)
+    /// using the raw projections saved in `sc.kda_replay` during `verify`.
+    /// Each KDA layer writes its discarded output to a disjoint slice of
+    /// `sc.kout` so layers never race.
+    pub(crate) fn encode_replay_kda(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        st: &Glm53State,
+        sc: &Scratch,
+        rows: usize,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let max_replay = MAX_VERIFY_ROWS - 2;
+        ensure!(
+            (1..=max_replay).contains(&rows),
+            "KDA replay of {rows} rows (max {max_replay})"
+        );
+        let proj = cfg.kda_projection();
+        let mut kda_idx = 0usize;
+        for il in 0..cfg.n_trunk {
+            let (AttnW::Kda(w), LayerState::Kda { conv, s }, Some(rep)) =
+                (&self.layers[il].attn, &st.layers[il], &sc.kda_replay[il])
+            else {
+                continue;
+            };
+            let q = rep.q.view(0, &[rows * proj])?;
+            let k = rep.k.view(0, &[rows * proj])?;
+            let v = rep.v.view(0, &[rows * proj])?;
+            let gate = rep.gate.view(0, &[rows * proj])?;
+            let beta = rep.beta.view(0, &[rows * cfg.kda_heads])?;
+            let out_gate = sc.kog.view(0, &[rows * proj])?;
+            let kout = sc.kout.view(kda_idx * rows * proj, &[rows * proj])?;
+            kda_idx += 1;
+            let p = KdaParams {
+                q_conv: &w.q_conv,
+                k_conv: &w.k_conv,
+                v_conv: &w.v_conv,
+                a_log: &w.a_log,
+                dt_bias: &w.dt_bias,
+                o_norm: &w.o_norm,
+                heads: cfg.kda_heads,
+                lower_bound: cfg.kda_gate_lower_bound,
+                eps: cfg.rms_eps,
+            };
+            let x = KdaInputs {
+                q: &q,
+                k: &k,
+                v: &v,
+                gate: &gate,
+                beta: &beta,
+                out_gate: &out_gate,
+                edges: None,
+            };
+            k::kda(ctx, pass, &p, &x, conv, s, &kout, rows, None)?;
+        }
+        Ok(())
+    }
+
+    /// Projections of one input: the GEMV (several weights in one dispatch,
+    /// chunked to `gemv_max_rows(ty)` when `m` exceeds it) up to [`MAX_ROWS`]
+    /// rows, the matrix-unit GEMM beyond.
     /// `xb`: the input's bfloat copy ([`Self::bf16_input`]) when there is
     /// one, which the GEMMs over Q8_0 and Q4_K weights take.
     fn proj(
@@ -1458,7 +1805,7 @@ impl Glm53Model {
         m: usize,
     ) -> Result<()> {
         if m <= MAX_ROWS {
-            return k::gemv_sets(ctx, pass, sets, x, m);
+            return gemv_sets_chunked(ctx, pass, sets, x, m);
         }
         for &(w, y) in sets {
             match xb {
@@ -1563,6 +1910,7 @@ impl Glm53Model {
         pos0: usize,
         m: usize,
         snap: Option<usize>,
+        mtp_sel: Option<&Tensor>,
     ) -> Result<()> {
         let cfg = &self.cfg;
         match (a, &st.layers[il]) {
@@ -1586,7 +1934,57 @@ impl Glm53Model {
                 // f_b and g_b read different inputs: one dispatch each.
                 self.proj(ctx, pass, &[(&w.f_b, &sc.kgate)], &sc.klow, None, m)?;
                 self.proj(ctx, pass, &[(&w.g_b, &sc.kog)], &sc.klow2, None, m)?;
+                // Multi-draft verify (`m > 2`): save raw rows `1..m - 1` before
+                // `k::kda` overwrites `q, k, v, gate` in place, so a partial
+                // rollback (`0 < accepted < m - 1`) replays from `kda_alt`.
+                let save_replay = snap.is_some() && m > 2;
+                if save_replay {
+                    let rep = sc.kda_replay[il]
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("layer {il}: no KDA replay"))?;
+                    let n = m - 2;
+                    let proj = cfg.kda_projection();
+                    let heads = cfg.kda_heads;
+                    copy_words(
+                        ctx,
+                        pass,
+                        &sc.kq.view(proj, &[n * proj])?,
+                        &rep.q.view(0, &[n * proj])?,
+                    )?;
+                    copy_words(
+                        ctx,
+                        pass,
+                        &sc.kk.view(proj, &[n * proj])?,
+                        &rep.k.view(0, &[n * proj])?,
+                    )?;
+                    copy_words(
+                        ctx,
+                        pass,
+                        &sc.kv.view(proj, &[n * proj])?,
+                        &rep.v.view(0, &[n * proj])?,
+                    )?;
+                    copy_words(
+                        ctx,
+                        pass,
+                        &sc.kbeta.view(heads, &[n * heads])?,
+                        &rep.beta.view(0, &[n * heads])?,
+                    )?;
+                }
                 pass.memory_barrier()?;
+                if save_replay {
+                    let rep = sc.kda_replay[il]
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("layer {il}: no KDA replay"))?;
+                    let n = m - 2;
+                    let proj = cfg.kda_projection();
+                    copy_words(
+                        ctx,
+                        pass,
+                        &sc.kgate.view(proj, &[n * proj])?,
+                        &rep.gate.view(0, &[n * proj])?,
+                    )?;
+                    pass.memory_barrier()?;
+                }
                 let p = KdaParams {
                     q_conv: &w.q_conv,
                     k_conv: &w.k_conv,
@@ -1666,6 +2064,24 @@ impl Glm53Model {
                     cfg.rms_eps,
                 )?;
                 if let Some(ix) = &w.indexer {
+                    if snap.is_some() && m > 2 {
+                        let save = sc.dsa_tail_save[il].as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("layer {il}: no DSA tail save")
+                        })?;
+                        let n = (m - 1) * cfg.indexer_dim;
+                        copy_words(
+                            ctx,
+                            pass,
+                            &sc.ik.view(0, &[n])?,
+                            &save.ik.view(0, &[n])?,
+                        )?;
+                        copy_words(
+                            ctx,
+                            pass,
+                            &sc.ig.view(0, &[n])?,
+                            &save.ig.view(0, &[n])?,
+                        )?;
+                    }
                     let pp = PoolParams {
                         norm_w: &ix.norm_w,
                         norm_b: &ix.norm_b,
@@ -1685,7 +2101,7 @@ impl Glm53Model {
                 pass.memory_barrier()?;
                 // Level 4: absorbed queries, pool scores.
                 if m <= MAX_ROWS {
-                    k::gemv_with(
+                    gemv_with_chunked(
                         ctx,
                         pass,
                         &w.k_b,
@@ -1741,10 +2157,10 @@ impl Glm53Model {
                     )?;
                     Rows::Selected { sel: &sc.sel, count: s }
                 } else if w.indexer.is_none() {
-                    // The MTP head: the rows of its current run
-                    // (`encode_mtp` writes them into mtp_sel).
+                    // The MTP head: the rows of its current step
+                    // (`prepare_mtp_sel` writes them into `mtp_sel`).
                     Rows::Selected {
-                        sel: &sc.mtp_sel,
+                        sel: mtp_sel.unwrap_or(&sc.mtp_sel),
                         count: limit.next_multiple_of(8),
                     }
                 } else {
@@ -1755,23 +2171,67 @@ impl Glm53Model {
                     Rows::Causal { .. } => (pos0 + m).next_multiple_of(8),
                     Rows::Selected { count, .. } => count,
                 };
-                k::dsa_attend(
-                    ctx,
-                    pass,
-                    &sc.qk_low,
-                    latent,
-                    rows,
-                    &sc.scores,
-                    &sc.denom,
-                    &sc.lat,
-                    &sc.dsa_partial,
-                    m,
-                    s,
-                    1.0 / (cfg.key_dim as f32).sqrt(),
-                )?;
+                if m <= MAX_ROWS && m > k::GEMV_MAX_ROWS {
+                    // Keep verify passes of 5..=8 rows on the exact f32 SIMT
+                    // DSA kernels (`m <= GEMV_MAX_ROWS`) so rows are bit-exact
+                    // against 1-row decode instead of switching to the f16
+                    // matrix-unit prefill attention kernels.
+                    let qk_row = cfg.n_head * kv;
+                    let score_row = cfg.n_head * s;
+                    let partial_row = k::DSA_LORA_CHUNKS * cfg.n_head * kv;
+                    for off in (0..m).step_by(k::GEMV_MAX_ROWS) {
+                        let chunk = (m - off).min(k::GEMV_MAX_ROWS);
+                        let qk_v = sc.qk_low.view(off * qk_row, &[chunk * qk_row])?;
+                        let sc_v =
+                            sc.scores.view(off * score_row, &[chunk * score_row])?;
+                        let dn_v =
+                            sc.denom.view(off * cfg.n_head, &[chunk * cfg.n_head])?;
+                        let lt_v = sc.lat.view(off * qk_row, &[chunk * qk_row])?;
+                        let pt_v = sc
+                            .dsa_partial
+                            .view(off * partial_row, &[chunk * partial_row])?;
+                        let sel_v;
+                        let chunk_rows = match rows {
+                            Rows::Causal { pos0 } => Rows::Causal { pos0: pos0 + off },
+                            Rows::Selected { sel, count } => {
+                                sel_v = sel.view(off * s, &[chunk * s])?;
+                                Rows::Selected { sel: &sel_v, count }
+                            }
+                        };
+                        k::dsa_attend(
+                            ctx,
+                            pass,
+                            &qk_v,
+                            latent,
+                            chunk_rows,
+                            &sc_v,
+                            &dn_v,
+                            &lt_v,
+                            &pt_v,
+                            chunk,
+                            s,
+                            1.0 / (cfg.key_dim as f32).sqrt(),
+                        )?;
+                    }
+                } else {
+                    k::dsa_attend(
+                        ctx,
+                        pass,
+                        &sc.qk_low,
+                        latent,
+                        rows,
+                        &sc.scores,
+                        &sc.denom,
+                        &sc.lat,
+                        &sc.dsa_partial,
+                        m,
+                        s,
+                        1.0 / (cfg.key_dim as f32).sqrt(),
+                    )?;
+                }
                 pass.memory_barrier()?;
                 if m <= MAX_ROWS {
-                    k::gemv_with(
+                    gemv_with_chunked(
                         ctx,
                         pass,
                         &w.v_b,
@@ -1953,6 +2413,71 @@ impl Glm53Model {
             }
         }
     }
+}
+
+fn gemv_chunked(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QWeight,
+    x: &Tensor,
+    y: &Tensor,
+    m: usize,
+) -> Result<()> {
+    gemv_sets_chunked(ctx, pass, &[(w, y)], x, m)
+}
+
+fn gemv_sets_chunked(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+) -> Result<()> {
+    ensure!(!sets.is_empty(), "GEMV of 0 sets");
+    let w0 = sets[0].0;
+    let limit = k::gemv_max_rows(w0.ty);
+    if m <= limit {
+        return k::gemv_sets(ctx, pass, sets, x, m);
+    }
+    for off in (0..m).step_by(limit) {
+        let chunk = (m - off).min(limit);
+        let xv = x.view(off * w0.cols, &[chunk * w0.cols])?;
+        let mut yvs: Vec<Tensor> = Vec::with_capacity(sets.len());
+        for &(w, y) in sets {
+            yvs.push(y.view(off * w.rows, &[chunk * w.rows])?);
+        }
+        let chunk_sets: Vec<(&QWeight, &Tensor)> =
+            sets.iter().zip(&yvs).map(|((w, _), yv)| (*w, yv)).collect();
+        k::gemv_sets(ctx, pass, &chunk_sets, &xv, chunk)?;
+    }
+    Ok(())
+}
+
+fn gemv_with_chunked(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QWeight,
+    x: &Tensor,
+    y: &Tensor,
+    m: usize,
+    l: GemvLayout,
+) -> Result<()> {
+    let limit = k::gemv_max_rows(w.ty);
+    if m <= limit {
+        return k::gemv_with(ctx, pass, w, x, y, m, l);
+    }
+    let x_groups = w.rows.div_ceil(l.x_group);
+    let y_stride = if l.y_row_stride == 0 { w.rows } else { l.y_row_stride };
+    for off in (0..m).step_by(limit) {
+        let chunk = (m - off).min(limit);
+        let xv = x.view(
+            off * l.x_row_stride,
+            &[(chunk - 1) * l.x_row_stride + x_groups * w.cols],
+        )?;
+        let yv = y.view(off * y_stride, &[(chunk - 1) * y_stride + w.rows])?;
+        k::gemv_with(ctx, pass, w, &xv, &yv, chunk, l)?;
+    }
+    Ok(())
 }
 
 fn read(t: &Tensor, n: usize) -> Result<Vec<f32>> {

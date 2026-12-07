@@ -1,16 +1,19 @@
 //! GLM 5.3 Flash behind the engine's [`LanguageModel`] interface: what the
-//! server and the bench drive. One session at a time, no draft head yet (the
-//! MTP block is phase 5), no batching across sessions.
+//! server and the bench drive. One session at a time, chained MTP speculative
+//! decoding up to [`MAX_DRAFTS`] drafts per step, no batching across sessions.
 
 use std::path::Path;
 
 use anyhow::{Result, ensure};
 
-use super::model::{Glm53Model, Glm53State, LayerState, Logits, PREFILL_ROWS, Scratch};
+use super::model::{
+    Glm53Model, Glm53State, LayerState, Logits, MAX_DRAFTS, MAX_VERIFY_ROWS,
+    PREFILL_ROWS, Scratch, VerifiedRows,
+};
 use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
 };
-use crate::kernels::sample::{SamplingParams, sample_f32, sample_spec_f32, samples};
+use crate::kernels::sample::{SamplingParams, sample_f32, sample_spec_f32};
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::tensor::{DType, Tensor};
 
@@ -207,40 +210,10 @@ impl ScratchApi for Scratch {
     }
 }
 
+/// Feeds `tokens` in runs of [`PREFILL_ROWS`], drawing after the last
+/// when `draw`; before committing each run, stops if `stop` says so
+/// (the state then sits at a run boundary). Returns the tokens fed.
 impl Glm53Model {
-    /// Runs one MTP step at main position `p` for the token at `p + 1`,
-    /// reading hidden row `row` of the scratch; returns the draft when
-    /// asked. Waits for the GPU.
-    #[allow(clippy::too_many_arguments)]
-    fn mtp_step_with_params(
-        &self,
-        ctx: &MetalContext,
-        state: &mut Glm53State,
-        scratch: &Scratch,
-        token: u32,
-        row: usize,
-        p: usize,
-        draft: bool,
-        params: &SamplingParams,
-        step: usize,
-    ) -> Result<u32> {
-        scratch.stage_mtp_token(token)?;
-        let hidden = scratch.hidden.view(row * self.cfg.hidden, &[self.cfg.hidden])?;
-        let token = scratch.mtp_io.view(0, &[1])?;
-        let pass = self.begin(ctx)?;
-        self.encode_mtp_with_params(
-            ctx, &pass, state, scratch, &token, &hidden, p, draft, params, step,
-        )?;
-        pass.commit_wait()?;
-        state.mtp_next = Some(p + 1);
-        Ok(scratch.mtp_io.to_u32()?[1])
-    }
-}
-
-impl Glm53Model {
-    /// Feeds `tokens` in runs of [`PREFILL_ROWS`], drawing after the last
-    /// when `draw`; before committing each run, stops if `stop` says so
-    /// (the state then sits at a run boundary). Returns the tokens fed.
     fn prefill_chunks(
         &self,
         ctx: &MetalContext,
@@ -298,29 +271,57 @@ impl Glm53Model {
 /// raw C 45.2 -> 45.8, chat prose 43.1 -> 44.0, chat code unchanged (48.1).
 const DRAFT_MIN_PROB: f32 = 0.3;
 
+/// Selects the kept prefix of chained MTP proposals: under stochastic
+/// sampling (`T > 0`) keeps the full chain so Leviathan-Chen speculative
+/// sampling retains full acceptance; under greedy decoding keeps slot `i`
+/// while the cumulative probability `prod(p_0..=p_i) >= min_prob`.
+pub(crate) fn filter_proposals(
+    ids: &[u32],
+    probs: &[f32],
+    min_prob: f32,
+    stochastic: bool,
+) -> Vec<u32> {
+    let mut out = Vec::with_capacity(ids.len());
+    let mut cum_prob = 1.0f32;
+    for (&id, &p) in ids.iter().zip(probs) {
+        if !stochastic {
+            cum_prob *= p;
+            if cum_prob < min_prob {
+                break;
+            }
+        }
+        out.push(id);
+    }
+    out
+}
+
 impl Glm53Model {
-    /// The MTP step's draft as a proposal list: empty when its probability
-    /// is below [`Self::draft_min_prob`] under greedy decoding; kept under
-    /// stochastic sampling so Leviathan-Chen retains full acceptance.
-    fn proposal(
+    /// Collects the `limit` chained proposals written by
+    /// [`Self::encode_mtp_chain`] into `scratch.mtp_io[1..=limit]` and
+    /// `scratch.mtp_prob[0..limit]`, applying cumulative probability gating
+    /// under greedy decoding and keeping the full chain under stochastic
+    /// sampling so Leviathan-Chen retains full acceptance.
+    fn collect_proposals(
         &self,
         state: &mut Glm53State,
         scratch: &Scratch,
-        draft: u32,
+        limit: usize,
         params: &SamplingParams,
     ) -> Result<Vec<u32>> {
-        let keep = if samples(params) {
-            true
-        } else {
-            scratch.mtp_prob.to_f32()?[0] >= self.draft_min_prob
-        };
         state.last_mtp_drafts.clear();
-        if keep {
-            state.last_mtp_drafts.push(draft);
-            Ok(vec![draft])
-        } else {
-            Ok(Vec::new())
+        if limit == 0 {
+            return Ok(Vec::new());
         }
+        let ids = scratch.mtp_io.to_u32()?;
+        let probs = scratch.mtp_prob.to_f32()?;
+        let kept = filter_proposals(
+            &ids[1..=limit],
+            &probs[..limit],
+            self.draft_min_prob,
+            !params.is_greedy(),
+        );
+        state.last_mtp_drafts.extend_from_slice(&kept);
+        Ok(kept)
     }
 }
 
@@ -333,6 +334,7 @@ impl LanguageModel for Glm53Model {
     fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
         let mut model = Glm53Model::load(ctx, path)?;
         model.mtp = options.mtp_drafts > 0;
+        model.draft_depth = options.mtp_drafts.min(MAX_DRAFTS);
         if model.mtp {
             model.build_draft_head(ctx)?;
         }
@@ -340,10 +342,36 @@ impl LanguageModel for Glm53Model {
         Ok(model)
     }
 
-    /// One draft a step: the MTP block predicts one token ahead (ds4 drafts
-    /// one for GLM 5.3 too).
+    /// Chained MTP drafts per step (up to [`MAX_DRAFTS`]), or `0` when MTP is
+    /// disabled.
     fn max_drafts(&self) -> usize {
-        usize::from(self.mtp)
+        if self.mtp { self.draft_depth } else { 0 }
+    }
+
+    /// Maximum verbatim `ContextCopy` drafts a single `verify` pass accepts
+    /// (up to [`MAX_DRAFTS`] whenever speculation is enabled).
+    fn max_copy_drafts(&self) -> usize {
+        if self.mtp { MAX_DRAFTS } else { 0 }
+    }
+
+    fn supports_sampled_copy(&self) -> bool {
+        self.mtp
+    }
+
+    fn set_copy_draft_dists(
+        &self,
+        scratch: &mut Scratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        ensure!(
+            drafts.len() <= MAX_DRAFTS,
+            "{} copy drafts exceed {MAX_DRAFTS}",
+            drafts.len()
+        );
+        scratch.draft_dists.write_point_mass(drafts)?;
+        scratch.copy_drafts.clear();
+        scratch.copy_drafts.extend_from_slice(drafts);
+        Ok(())
     }
 
     fn draft_initial(
@@ -352,21 +380,38 @@ impl LanguageModel for Glm53Model {
         state: &mut Glm53State,
         scratch: &mut Scratch,
         first: u32,
-        _drafts: usize,
+        drafts: usize,
         params: &SamplingParams,
         step0: usize,
     ) -> Result<Vec<u32>> {
         ensure!(state.pos > 0, "drafting before any token was fed");
+        let limit = drafts.min(self.max_drafts());
+        if limit == 0 {
+            state.last_mtp_drafts.clear();
+            scratch.copy_drafts.clear();
+            return Ok(Vec::new());
+        }
         // The last fed token's position; its stream mean is the scratch's
         // hidden row 0.
         let p = state.pos - 1;
+        state.ensure_capacity(ctx, p + limit)?;
         if state.mtp_next != Some(p) {
             state.mtp_min = Some(p);
         }
-        let draft = self.mtp_step_with_params(
-            ctx, state, scratch, first, 0, p, true, params, step0,
+        scratch.stage_mtp_token(first)?;
+        scratch.copy_drafts.clear();
+        self.prepare_mtp_sel(state, scratch, p, limit)?;
+        let hidden = scratch.hidden.view(0, &[self.cfg.hidden])?;
+        let token = scratch.mtp_io.view(0, &[1])?;
+        let pass = self.begin(ctx)?;
+        self.encode_mtp_chain(
+            ctx, &pass, state, scratch, &token, &hidden, p, limit, params, step0,
         )?;
-        self.proposal(state, scratch, draft, params)
+        pass.commit_wait()?;
+        // Only position `p` holds an exact trunk latent; `p + 1 .. p + limit`
+        // are speculative and will be overwritten by the next catch-up.
+        state.mtp_next = Some(p + 1);
+        self.collect_proposals(state, scratch, limit, params)
     }
 
     fn verify<'a>(
@@ -378,21 +423,30 @@ impl LanguageModel for Glm53Model {
         drafts: &[u32],
         params: &SamplingParams,
         step0: usize,
-        _next_drafts: usize,
+        next_drafts: usize,
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
         let rows = 1 + drafts.len();
-        ensure!(rows <= 2, "GLM verifies one draft a step, got {}", drafts.len());
+        ensure!(
+            rows <= MAX_VERIFY_ROWS,
+            "GLM verifies at most {MAX_DRAFTS} drafts a step, got {}",
+            drafts.len()
+        );
         ensure!(state.spec.is_none(), "a verify pass is already pending");
         state.ensure_capacity(ctx, state.pos + rows)?;
         scratch.stage_spec_tokens(pending, drafts)?;
-        // KDA keeps the state after row 0 aside: the rollback if row 1's
-        // draft is rejected.
+        if rows > 2 {
+            state.save_dsa_tails(scratch);
+        }
+        // KDA keeps the state after row 0 aside: the rollback point if any
+        // draft is rejected (partial acceptances replay rows 1..=accepted).
         let snap = (rows > 1).then_some(0);
         let vocab = self.cfg.vocab;
-        let use_spec = samples(params)
-            && !drafts.is_empty()
+        let mtp_match = !drafts.is_empty()
             && drafts.len() <= state.last_mtp_drafts.len()
             && drafts == &state.last_mtp_drafts[..drafts.len()];
+        let copy_match = !drafts.is_empty() && drafts == scratch.copy_drafts.as_slice();
+        let use_spec = !params.is_greedy() && (mtp_match || copy_match);
+        scratch.copy_drafts.clear();
         let sc: &Scratch = scratch;
         self.run_step(
             ctx,
@@ -437,11 +491,18 @@ impl LanguageModel for Glm53Model {
             },
         )?;
         let draws = scratch.draws.to_u32()?[..rows].to_vec();
-        state.spec = Some((state.pos, rows, draws.clone(), *params, step0));
+        state.spec = Some(VerifiedRows {
+            pos: state.pos,
+            rows,
+            draws: draws.clone(),
+            next_drafts,
+            params: *params,
+            step0,
+        });
         state.pos += rows;
-        // Nothing runs behind the verify pass: the draft is proposed in
-        // finish_speculation, once the kept count is known.
-        Ok((draws, ctx.begin()?.commit()?))
+        // Nothing runs behind the verify pass: rollback replay and the next
+        // draft chain run in finish_speculation, once `accepted` is known.
+        Ok((draws, PendingPass::already_done(ctx)))
     }
 
     fn finish_speculation(
@@ -454,56 +515,87 @@ impl LanguageModel for Glm53Model {
         draft: PendingPass<'_>,
     ) -> Result<Vec<u32>> {
         draft.wait()?;
-        let (pos0, rows, draws, params, step0) = state
+        let VerifiedRows { pos: pos0, rows, draws, next_drafts, params, step0 } = state
             .spec
             .take()
             .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
         ensure!(accepted < rows, "{accepted} accepted of {} drafts", rows - 1);
         state.pos = pos0 + 1 + accepted;
         state.last_mtp_drafts.clear();
-        if accepted + 1 < rows {
-            // Back to the state after row 0.
+        scratch.copy_drafts.clear();
+        let rollback = accepted + 1 < rows;
+        let need_kda_replay = rollback && accepted > 0;
+        if rollback {
+            // Back to the KDA state after row 0; any accepted drafts past row
+            // 0 are replayed in the single pass below.
             state.take_kda_snapshots(scratch);
+            if rows > 2 {
+                state.restore_dsa_tails(scratch, pos0, state.pos);
+            }
         }
         for &token in &draws[accepted + 1..] {
             scratch.sampler().uncount(token);
         }
-        let mut proposals = Vec::new();
-        if propose {
+        let limit = if propose { next_drafts.min(self.max_drafts()) } else { 0 };
+        if limit > 0 {
+            state.ensure_capacity(ctx, pos0 + accepted + limit)?;
             if state.mtp_next != Some(pos0) {
                 state.mtp_min = Some(pos0);
             }
-            // Catch the head up on the accepted rows, then draft from the
-            // last one, in one pass: the tokens are the verify pass's draws,
-            // already on the GPU.
+            self.prepare_mtp_sel(state, scratch, pos0 + accepted, limit)?;
+        }
+        if need_kda_replay || limit > 0 {
             let hidden = self.cfg.hidden;
             let pass = self.begin(ctx)?;
-            for r in 0..=accepted {
-                let token = scratch.draws.view(r, &[1])?;
-                let h = scratch.hidden.view(r * hidden, &[hidden])?;
-                let draft = r == accepted;
-                self.encode_mtp_with_params(
+            if need_kda_replay {
+                self.encode_replay_kda(ctx, &pass, state, scratch, accepted)?;
+                if limit > 0 {
+                    pass.memory_barrier()?;
+                }
+            }
+            if limit > 0 {
+                // Catch the MTP latent cache up on exact trunk rows 0..accepted
+                // (overwriting speculative latents from the previous chain),
+                // then chain `limit` proposals from row `accepted` in one pass.
+                for r in 0..accepted {
+                    let token = scratch.draws.view(r, &[1])?;
+                    let h = scratch.hidden.view(r * hidden, &[hidden])?;
+                    self.encode_mtp_catchup(
+                        ctx,
+                        &pass,
+                        state,
+                        scratch,
+                        &token,
+                        &h,
+                        pos0 + r,
+                    )?;
+                }
+                let token0 = scratch.draws.view(accepted, &[1])?;
+                let h0 = scratch.hidden.view(accepted * hidden, &[hidden])?;
+                self.encode_mtp_chain(
                     ctx,
                     &pass,
                     state,
                     scratch,
-                    &token,
-                    &h,
-                    pos0 + r,
-                    draft,
+                    &token0,
+                    &h0,
+                    pos0 + accepted,
+                    limit,
                     &params,
                     step0 + accepted + 1,
                 )?;
             }
             pass.commit_wait()?;
+        }
+        let proposals = if limit > 0 {
             state.mtp_next = Some(pos0 + accepted + 1);
-            proposals =
-                self.proposal(state, scratch, scratch.mtp_io.to_u32()?[1], &params)?;
+            self.collect_proposals(state, scratch, limit, &params)?
         } else {
             state.mtp_next = None;
-        }
+            Vec::new()
+        };
         // The last fed row's stream mean becomes hidden row 0 (what the next
-        // draft reads).
+        // draft_initial reads).
         let hidden = self.cfg.hidden;
         if accepted > 0 {
             let row = scratch.hidden.view(accepted * hidden, &[hidden])?;
