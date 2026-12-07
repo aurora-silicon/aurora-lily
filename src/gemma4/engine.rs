@@ -12,7 +12,8 @@ use anyhow::{Result, ensure};
 
 use super::model::{
     Gemma4Model, Gemma4State, LOOKAHEAD, LayerCache, Logits, MAX_ROWS, MAX_SEQ,
-    PREFILL_ROWS, Scratch, capacity_cap, check_tokens,
+    PREFILL_ROWS, Scratch, WIDE_VERIFY_ROWS, capacity_cap, capacity_cap_for,
+    check_tokens, wide_verify_ok,
 };
 use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
@@ -416,6 +417,16 @@ pub(crate) fn choose_prompt_run(fits: &[(usize, Option<usize>)]) -> Option<usize
     fits.iter().position(|f| f.1.is_some_and(|c| c >= floor))
 }
 
+/// Returns `(max_external_drafts, verify_max_rows)` for Gemma 4 given whether
+/// the device qualifies for wide verify windows (`>= 48 GiB`, no memory limit).
+pub(crate) fn draft_caps(wide_ok: bool) -> (usize, usize) {
+    if wide_ok {
+        (super::draft::MTP_MAX_DRAFTS, WIDE_VERIFY_ROWS)
+    } else {
+        (super::draft::MAX_DRAFTS, MAX_ROWS)
+    }
+}
+
 impl LanguageModel for Gemma4Model {
     type State = Gemma4State;
     type Scratch = Scratch;
@@ -426,16 +437,30 @@ impl LanguageModel for Gemma4Model {
         let mut model = Gemma4Model::load(ctx, path)?;
         model.memory_limit = options.memory_limit;
         if options.mtp_drafts > 0 {
+            let wide_ok = wide_verify_ok(
+                model.memory_limit,
+                ctx.recommended_working_set() as u64,
+            );
+            let (draft_cap, verify_rows) = draft_caps(wide_ok);
             match super::draft::find_beside(path, model.cfg.hidden)? {
                 Some(dp) => {
-                    let d = super::draft::Gemma4Draft::load(ctx, &dp, &model.cfg)?;
+                    let max_drafts = options.mtp_drafts.min(draft_cap);
+                    let verify_max_drafts = verify_rows - 1;
+                    let d = super::draft::Gemma4Draft::load_with_capacity(
+                        ctx,
+                        &dp,
+                        &model.cfg,
+                        max_drafts,
+                        verify_max_drafts,
+                    )?;
                     eprintln!(
                         "draft model: {} ({:.2} GB)",
                         dp.display(),
                         d.bytes() as f64 / 1e9
                     );
                     model.draft = Some(d);
-                    model.drafts = options.mtp_drafts.min(super::draft::MAX_DRAFTS);
+                    model.drafts = max_drafts;
+                    model.verify_max_rows = verify_rows;
                     model.draft_min_prob = DRAFT_MIN_PROB;
                 }
                 None => eprintln!(
@@ -492,6 +517,34 @@ impl LanguageModel for Gemma4Model {
         if self.draft.is_some() { self.drafts } else { 0 }
     }
 
+    fn max_copy_drafts(&self) -> usize {
+        if self.draft.is_some() { self.verify_max_rows.saturating_sub(1) } else { 0 }
+    }
+
+    fn supports_sampled_copy(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    fn set_copy_draft_dists(
+        &self,
+        scratch: &mut Scratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        let draft = self.draft.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("set_copy_draft_dists without a draft model")
+        })?;
+        let limit = self.verify_max_rows.min(scratch.verify_rows()).saturating_sub(1);
+        ensure!(
+            drafts.len() <= limit,
+            "{} copy drafts exceed verify window {limit}",
+            drafts.len()
+        );
+        draft.write_point_mass_dists(drafts)?;
+        scratch.copy_drafts.clear();
+        scratch.copy_drafts.extend_from_slice(drafts);
+        Ok(())
+    }
+
     fn draft_initial(
         &self,
         ctx: &MetalContext,
@@ -502,6 +555,7 @@ impl LanguageModel for Gemma4Model {
         params: &SamplingParams,
         step0: usize,
     ) -> Result<Vec<u32>> {
+        scratch.copy_drafts.clear();
         self.propose(ctx, state, scratch, first, drafts, params, step0)
     }
 
@@ -516,8 +570,10 @@ impl LanguageModel for Gemma4Model {
         step0: usize,
         next_drafts: usize,
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
+        let copy_drafts = std::mem::take(&mut scratch.copy_drafts);
         let rows = 1 + drafts.len();
-        ensure!(rows <= MAX_ROWS, "verify of {rows} rows");
+        let max_rows = self.verify_max_rows.min(scratch.verify_rows());
+        ensure!(rows <= max_rows, "verify of {rows} rows exceeds {max_rows}");
         ensure!(state.spec.is_none(), "a verify pass is already pending");
         state.ensure_capacity(ctx, state.pos + rows)?;
         check_tokens(&[pending], self.cfg.vocab)?;
@@ -526,11 +582,12 @@ impl LanguageModel for Gemma4Model {
             std::iter::once(pending).chain(drafts.iter().copied()).collect();
         scratch.stage_tokens(&tokens)?;
         let vocab = self.cfg.vocab;
-        let use_spec = samples(params)
-            && self.draft.is_some()
-            && !drafts.is_empty()
+        let copy_matches = !drafts.is_empty() && drafts == copy_drafts.as_slice();
+        let neural_matches = !drafts.is_empty()
             && drafts.len() <= state.last_drafts.len()
             && drafts == &state.last_drafts[..drafts.len()];
+        let use_spec =
+            samples(params) && self.draft.is_some() && (copy_matches || neural_matches);
         let sc: &Scratch = scratch;
         self.run_rows(ctx, state, sc, rows, Logits::All, |pass| {
             for r in 0..rows {
@@ -597,6 +654,7 @@ impl LanguageModel for Gemma4Model {
         // positions overwrite before anything reads them.
         state.pos = pos0 + 1 + accepted;
         state.last_drafts.clear();
+        scratch.copy_drafts.clear();
         // The pass left its last row's hidden in h_last; the draft model's
         // input is the last kept row's (the GPU is idle on both).
         if accepted + 1 < rows {
@@ -682,8 +740,11 @@ impl LanguageModel for Gemma4Model {
         ctx: &MetalContext,
         capacity_tokens: usize,
     ) -> Result<Scratch> {
-        // States of a `capacity_tokens` context grow LOOKAHEAD rows past it.
-        self.new_scratch(ctx, capacity_cap(capacity_tokens.max(1)))
+        // States of a `capacity_tokens` context grow `verify_max_rows` rows past it.
+        self.new_scratch(
+            ctx,
+            capacity_cap_for(capacity_tokens.max(1), self.verify_max_rows),
+        )
     }
 
     fn prefill(

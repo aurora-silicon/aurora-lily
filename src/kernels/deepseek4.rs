@@ -567,6 +567,43 @@ pub fn attend_fused(
     attend_fused_raw(ctx, pass, q, kv_run, ring, comp, sinks, out, m, heads, pos0, raw, fuse)
 }
 
+/// [`attend_fused`], on the matrix units or not as `matrix` says (wide verify
+/// passes of 9..=16 rows take `matrix = false` so they run the exact f32
+/// attention path matching `m = 1` bit for bit).
+#[allow(clippy::too_many_arguments)]
+pub fn attend_fused_with(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    kv_run: &Tensor,
+    ring: &Tensor,
+    comp: CompRows<'_>,
+    sinks: &Tensor,
+    out: &Tensor,
+    m: usize,
+    heads: usize,
+    pos0: usize,
+    fuse: PromptFuse<'_>,
+    matrix: bool,
+) -> Result<()> {
+    attend_inner(
+        ctx,
+        pass,
+        q,
+        kv_run,
+        ring,
+        comp,
+        sinks,
+        out,
+        m,
+        heads,
+        pos0,
+        RawWindow::MODEL,
+        matrix,
+        Some(fuse),
+    )
+}
+
 /// [`attend_fused`] with the raw rows `raw` says (DSpark's block: every
 /// row attending as the block's last, each query rotated at its own
 /// position).

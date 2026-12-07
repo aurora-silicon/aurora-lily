@@ -21,8 +21,36 @@ use crate::kernels::sample::{SamplerScratch, SamplingParams};
 use crate::metal::{Buffer, ComputePass, MetalContext};
 use crate::tensor::{DType, Tensor};
 
-/// Rows one step takes on the GEMV path (decode, verify, scoring).
+/// Rows one step takes on the GEMV path (decode, verify, scoring) on
+/// narrow-RAM / memory-limited devices (4-row default: 1 pending + 3 drafts).
 pub const MAX_ROWS: usize = k::GEMV_MAX_ROWS;
+
+/// Maximum verify rows on full-resident `>= 48 GiB` devices (1 pending token
+/// plus up to 15 verbatim `ContextCopy` drafts, or up to 7 external drafts).
+pub const WIDE_VERIFY_ROWS: usize = 16;
+
+/// Minimum recommended GPU working set (48 GiB) required to widen verify
+/// scratch from [`MAX_ROWS`] (4) to [`WIDE_VERIFY_ROWS`] (16). Keeps zero
+/// extra scratch RAM on 16–32 GB devices.
+pub const WIDE_VERIFY_MIN_RAM: u64 = 48 * (1u64 << 30);
+
+/// Whether a device has enough memory and no explicit memory limit to widen
+/// verify scratch from [`MAX_ROWS`] (4) to [`WIDE_VERIFY_ROWS`] (16).
+pub(crate) fn wide_verify_ok(
+    memory_limit: Option<u64>,
+    recommended_working_set: u64,
+) -> bool {
+    memory_limit.is_none() && recommended_working_set >= WIDE_VERIFY_MIN_RAM
+}
+
+/// Splits `total` rows into `(offset, len)` chunks of at most `max_chunk` rows
+/// so wide verify passes (`m = 1..=16`) execute bit-exact GEMVs matching
+/// single-row summation order.
+pub(crate) fn row_chunks(total: usize, max_chunk: usize) -> Vec<(usize, usize)> {
+    debug_assert!(max_chunk > 0);
+    let step = max_chunk.max(1);
+    (0..total).step_by(step).map(|c0| (c0, (total - c0).min(step))).collect()
+}
 
 /// The most rows a prompt run takes ([`Gemma4Model::prefill_rows`]: fewer
 /// under a memory limit, the scratch growing ~0.3 MB a row). Each routed
@@ -41,12 +69,18 @@ pub const ATTN_ROWS: usize = 256;
 pub const MAX_SEQ: usize = crate::kernels::attention::MAX_SEQ;
 
 /// Rows a state holds past its context: a verify pass at the context's last
-/// position feeds the pending token and up to three drafts.
+/// position feeds the pending token and up to three drafts (narrow default).
 pub const LOOKAHEAD: usize = MAX_ROWS;
+
+/// The rows a state of `context` tokens may grow to with `lookahead` verify
+/// rows of headroom.
+pub(crate) fn capacity_cap_for(context: usize, lookahead: usize) -> usize {
+    (context + lookahead).min(MAX_SEQ)
+}
 
 /// The rows a state of `context` tokens may grow to.
 pub fn capacity_cap(context: usize) -> usize {
-    (context + LOOKAHEAD).min(MAX_SEQ)
+    capacity_cap_for(context, LOOKAHEAD)
 }
 
 /// Fails on a token id outside the vocabulary (the embedding would read
@@ -99,6 +133,11 @@ pub struct Gemma4Model {
     pub draft: Option<super::draft::Gemma4Draft>,
     /// Drafts a speculative step proposes.
     pub drafts: usize,
+    /// Maximum rows a single verify pass and `Scratch` support on the exact
+    /// GEMV path ([`MAX_ROWS`] = 4 on narrow/memory-limited devices, widened
+    /// to [`WIDE_VERIFY_ROWS`] = 16 on full-resident `>= 48 GiB` devices when
+    /// speculation is active).
+    pub(crate) verify_max_rows: usize,
     /// A draft is proposed only when the draft model's softmax probability
     /// of it is at least this (the chain stops at the first that is not).
     pub draft_min_prob: f32,
@@ -215,6 +254,7 @@ impl Gemma4Model {
             cfg,
             draft: None,
             drafts: 0,
+            verify_max_rows: MAX_ROWS,
             draft_min_prob: 0.0,
             memory_limit: None,
             acquire_reserve: None,
@@ -251,16 +291,32 @@ impl Gemma4Model {
             .context("the target has no layer of the kind the draft model reads")
     }
 
+    /// Maximum rows a single verify pass accepts on this loaded model.
+    pub fn verify_max_rows(&self) -> usize {
+        self.verify_max_rows
+    }
+
     pub fn new_state(
         &self,
         ctx: &MetalContext,
         capacity: usize,
     ) -> Result<Gemma4State> {
-        Gemma4State::new(ctx, &self.cfg, capacity, capacity_cap(self.context_cap))
+        Gemma4State::new(
+            ctx,
+            &self.cfg,
+            capacity,
+            capacity_cap_for(self.context_cap, self.verify_max_rows),
+        )
     }
 
     pub fn new_scratch(&self, ctx: &MetalContext, capacity: usize) -> Result<Scratch> {
-        Scratch::new(ctx, &self.cfg, capacity, self.prefill_rows)
+        Scratch::new_with_verify(
+            ctx,
+            &self.cfg,
+            capacity,
+            self.prefill_rows.max(self.verify_max_rows),
+            self.verify_max_rows,
+        )
     }
 }
 
@@ -374,10 +430,13 @@ impl Gemma4State {
     }
 }
 
-/// Per-step intermediates for up to `rows` rows.
+/// Per-step intermediates for up to `rows` rows (and up to `verify_rows`
+/// exact-GEMV verify rows).
 pub struct Scratch {
     /// The rows a run may take.
     rows: usize,
+    /// Maximum rows sized for the exact GEMV / verify path (`MAX_ROWS..=WIDE_VERIFY_ROWS`).
+    verify_rows: usize,
     pub tokens: Tensor,
     pub x: Tensor,
     h: Tensor,
@@ -425,8 +484,11 @@ pub struct Scratch {
     sampler: SamplerScratch,
     /// U32[2]: the ping-pong slots the in-graph sampler draws into.
     pub next_token: Tensor,
-    /// U32[MAX_ROWS]: a verify pass's draws, one a row.
+    /// U32[verify_rows]: a verify pass's draws, one a row.
     pub draws: Tensor,
+    /// External `ContextCopy` drafts staged by `set_copy_draft_dists` for the
+    /// immediately following `verify` pass under stochastic sampling.
+    pub(crate) copy_drafts: Vec<u32>,
     vocab: usize,
 }
 
@@ -446,25 +508,41 @@ impl Scratch {
     }
 
     /// Scratch for states of up to `capacity` tokens and runs of up to
-    /// `rows` rows.
+    /// `rows` rows, with narrow [`MAX_ROWS`] verify buffers.
     pub fn new(
         ctx: &MetalContext,
         cfg: &Config,
         capacity: usize,
         rows: usize,
     ) -> Result<Self> {
-        ensure!((MAX_ROWS..=PREFILL_ROWS).contains(&rows), "runs of {rows} rows");
+        Self::new_with_verify(ctx, cfg, capacity, rows, MAX_ROWS)
+    }
+
+    /// Scratch for states of up to `capacity` tokens, runs of up to `rows`
+    /// rows, and verify passes of up to `verify_rows` exact-GEMV rows.
+    pub fn new_with_verify(
+        ctx: &MetalContext,
+        cfg: &Config,
+        capacity: usize,
+        rows: usize,
+        verify_rows: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (MAX_ROWS..=WIDE_VERIFY_ROWS).contains(&verify_rows),
+            "verify scratch of {verify_rows} rows"
+        );
+        ensure!((verify_rows..=PREFILL_ROWS).contains(&rows), "runs of {rows} rows");
         let m = rows;
         let f = |n: usize| Tensor::zeros(ctx, &[n], DType::F32);
         let h = cfg.hidden;
         let chunks = capacity.max(1).div_ceil(g4::ATTN_CHUNK);
         let partial = g4::attn_partial_len(
-            MAX_ROWS,
+            verify_rows,
             cfg.n_head,
             cfg.head_dim.max(cfg.head_dim_swa),
             chunks,
         );
-        let logits = f(MAX_ROWS * cfg.vocab)?;
+        let logits = f(verify_rows * cfg.vocab)?;
         // One pool for the attention's q, qo, heads and raw K/V and the
         // grouped experts' f32 outputs: the experts run after the attention
         // output projection has read heads, and the next layer's q waits
@@ -480,15 +558,16 @@ impl Scratch {
         let (hb, n1, t, g) = (f(m * h)?, f(m * h)?, f(m * h)?, f(m * cfg.ff)?);
         Ok(Self {
             rows: m,
+            verify_rows,
             logits_last: logits.view(0, &[cfg.vocab])?,
             tokens: Tensor::zeros(ctx, &[m], DType::U32)?,
             x: f(m * h)?,
             h: hb.clone(),
-            xq8: Tensor::zeros(ctx, &[MAX_ROWS * q8_width(cfg)], DType::I8)?,
-            xds: f(MAX_ROWS * q8_width(cfg).div_ceil(32) * 2)?,
+            xq8: Tensor::zeros(ctx, &[verify_rows * q8_width(cfg)], DType::I8)?,
+            xds: f(verify_rows * q8_width(cfg).div_ceil(32) * 2)?,
             q8_width: q8_width(cfg),
-            eq8: Tensor::zeros(ctx, &[MAX_ROWS * h], DType::I8)?,
-            eds: f(MAX_ROWS * h.div_ceil(32) * 2)?,
+            eq8: Tensor::zeros(ctx, &[verify_rows * h], DType::I8)?,
+            eds: f(verify_rows * h.div_ceil(32) * 2)?,
             xb: Tensor::zeros(
                 ctx,
                 &[if ctx.matrix_units() {
@@ -516,11 +595,11 @@ impl Scratch {
             rlogits: f(m * cfg.n_expert)?,
             sel: Tensor::zeros(ctx, &[m * cfg.n_expert_used], DType::U32)?,
             rw: f(m * cfg.n_expert_used)?,
-            emid: f(MAX_ROWS * cfg.n_expert_used * cfg.ff_expert)?,
-            n2h: Tensor::zeros(ctx, &[MAX_ROWS * h], DType::F16)?,
+            emid: f(verify_rows * cfg.n_expert_used * cfg.ff_expert)?,
+            n2h: Tensor::zeros(ctx, &[verify_rows * h], DType::F16)?,
             emid_h: Tensor::zeros(
                 ctx,
-                &[MAX_ROWS * cfg.n_expert_used * cfg.ff_expert],
+                &[verify_rows * cfg.n_expert_used * cfg.ff_expert],
                 DType::F16,
             )?,
             moe_group: g4::MoeGroupScratch::in_pool(
@@ -537,9 +616,15 @@ impl Scratch {
             logits,
             sampler: SamplerScratch::new(ctx, cfg.vocab)?,
             next_token: Tensor::zeros(ctx, &[2], DType::U32)?,
-            draws: Tensor::zeros(ctx, &[MAX_ROWS], DType::U32)?,
+            draws: Tensor::zeros(ctx, &[verify_rows], DType::U32)?,
+            copy_drafts: Vec::new(),
             vocab: cfg.vocab,
         })
+    }
+
+    /// Maximum verify rows this scratch's GEMV / logits / attention buffers hold.
+    pub fn verify_rows(&self) -> usize {
+        self.verify_rows
     }
 
     /// Stages a run's token ids (at most the scratch's rows, each in the
@@ -618,7 +703,7 @@ impl Gemma4Model {
         m: usize,
         pre: bool,
     ) -> Result<()> {
-        if m > MAX_ROWS {
+        if m > sc.verify_rows {
             // The input once as bfloat for the weights the bfloat-input
             // GEMM takes (the same products as the f32-input one, which
             // rounds X in every column tile): UD-IQ2_M's 4K prompt
@@ -639,7 +724,8 @@ impl Gemma4Model {
             }
             return Ok(());
         }
-        // Q5_K projections over int8 activations.
+        // Q5_K projections over int8 activations (chunked to MAX_ROWS = 4 per
+        // dispatch for wide verify passes so every row matches m = 1 bit-exact).
         let cols = sets[0].0.cols;
         if self.q8x
             && cols.is_multiple_of(256)
@@ -653,8 +739,19 @@ impl Gemma4Model {
                 g4::quant_q8x(ctx, pass, x, &sc.xq8, &sc.xds, m, cols)?;
                 pass.memory_barrier()?;
             }
-            for group in sets.chunks(4) {
-                g4::gemv_q5_k_q8x(ctx, pass, group, &sc.xq8, &sc.xds, m)?;
+            let ds_stride = cols / 16;
+            for (c0, rows) in row_chunks(m, MAX_ROWS) {
+                let xq8 = sc.xq8.view(c0 * cols, &[rows * cols])?;
+                let xds = sc.xds.view(c0 * ds_stride, &[rows * ds_stride])?;
+                for group in sets.chunks(4) {
+                    let ys: Vec<(&QWeight, Tensor)> = group
+                        .iter()
+                        .map(|&(w, y)| Ok((w, y.view(c0 * w.rows, &[rows * w.rows])?)))
+                        .collect::<Result<_>>()?;
+                    let refs: Vec<(&QWeight, &Tensor)> =
+                        ys.iter().map(|(w, y)| (*w, y)).collect();
+                    g4::gemv_q5_k_q8x(ctx, pass, &refs, &xq8, &xds, rows)?;
+                }
             }
             return Ok(());
         }
@@ -663,8 +760,18 @@ impl Gemma4Model {
             let (same, rest): (Vec<_>, Vec<_>) = left.iter().partition(|(w, _)| {
                 w.ty == w0.ty && w.cols == w0.cols && w.row_bytes == w0.row_bytes
             });
-            for group in same.chunks(4) {
-                k::gemv_sets(ctx, pass, group, x, m)?;
+            let chunk = k::gemv_max_rows(w0.ty);
+            for (c0, rows) in row_chunks(m, chunk) {
+                let xv = x.view(c0 * w0.cols, &[rows * w0.cols])?;
+                for group in same.chunks(4) {
+                    let ys: Vec<(&QWeight, Tensor)> = group
+                        .iter()
+                        .map(|&(w, y)| Ok((w, y.view(c0 * w.rows, &[rows * w.rows])?)))
+                        .collect::<Result<_>>()?;
+                    let refs: Vec<(&QWeight, &Tensor)> =
+                        ys.iter().map(|(w, y)| (*w, y)).collect();
+                    k::gemv_sets(ctx, pass, &refs, &xv, rows)?;
+                }
             }
             left = rest;
         }
@@ -702,7 +809,7 @@ impl Gemma4Model {
         tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
     ) -> Result<()> {
         let n = self.cfg.n_layer;
-        if m <= MAX_ROWS {
+        if m <= sc.verify_rows {
             let pass = self.begin(ctx)?;
             self.encode_layers(ctx, &pass, st, sc, &sc.tokens, m, logits, 0..n)?;
             tail(&pass)?;
@@ -748,7 +855,7 @@ impl Gemma4Model {
         let cfg = &self.cfg;
         let pos0 = st.pos;
         ensure!((1..=sc.rows).contains(&m), "step of {m} rows");
-        ensure!(logits != Logits::All || m <= MAX_ROWS, "logits of {m} rows");
+        ensure!(logits != Logits::All || m <= sc.verify_rows, "logits of {m} rows");
         ensure!(
             pos0 + m <= st.capacity,
             "state capacity {} for position {}",
@@ -770,7 +877,7 @@ impl Gemma4Model {
             // The first layer's input; each layer's FFN end writes the next
             // one's (and the last layer's the head's).
             let w = &self.layers[0].attn_norm;
-            let q8 = (self.q8x && m <= MAX_ROWS).then_some((&sc.xq8, &sc.xds));
+            let q8 = (self.q8x && m <= sc.verify_rows).then_some((&sc.xq8, &sc.xds));
             g4::rmsnorm_q8x(
                 ctx,
                 pass,
@@ -818,10 +925,11 @@ impl Gemma4Model {
         // The producers of the Q5_K projections' inputs write them as int8
         // too (the layer's input norm, the attention's merge, the residual's
         // norms).
-        let q8 = (self.q8x && m <= MAX_ROWS).then_some((&sc.xq8, &sc.xds));
-        let q8e = (self.q8x_experts && m <= MAX_ROWS).then_some((&sc.eq8, &sc.eds));
+        let q8 = (self.q8x && m <= sc.verify_rows).then_some((&sc.xq8, &sc.xds));
+        let q8e =
+            (self.q8x_experts && m <= sc.verify_rows).then_some((&sc.eq8, &sc.eds));
         let xh = self.xh_experts
-            && m <= MAX_ROWS
+            && m <= sc.verify_rows
             && l.gate_up_exps.ty == crate::gguf::GgmlType::Iq2Xxs
             && l.down_exps.ty == crate::gguf::GgmlType::Iq4Nl;
         let pre = q8.is_some();
@@ -860,7 +968,7 @@ impl Gemma4Model {
         // A prompt run's K/V store and attention in turns of ATTN_ROWS rows
         // (a ring holds the window and one turn); its projections whole.
         let (qw, d) = (cfg.q_width(il), cfg.head_dim_of(il));
-        let turn = if m > MAX_ROWS { ATTN_ROWS } else { m };
+        let turn = if m > sc.verify_rows { ATTN_ROWS } else { m };
         for off in (0..m).step_by(turn) {
             let n = turn.min(m - off);
             let rows = |t: &Tensor, w: usize| t.view(off * w, &[n * w]);
@@ -888,7 +996,7 @@ impl Gemma4Model {
             )?;
             pass.memory_barrier()?;
             ensure!(
-                n > MAX_ROWS || g4::attn_chunks(&a, pos0 + off, n) <= sc.chunks,
+                n > sc.verify_rows || g4::attn_chunks(&a, pos0 + off, n) <= sc.chunks,
                 "attention past the scratch's {} chunks",
                 sc.chunks
             );
@@ -902,7 +1010,7 @@ impl Gemma4Model {
                 &heads,
                 pos0 + off,
                 n,
-                MAX_ROWS,
+                sc.verify_rows,
                 q8,
             )?;
             pass.memory_barrier()?;
@@ -958,7 +1066,7 @@ impl Gemma4Model {
         )?;
         pass.memory_barrier()?;
         self.proj(ctx, pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
-        if m > MAX_ROWS {
+        if m > sc.verify_rows {
             // A prompt run: grouped by expert on the matrix units.
             g4::moe_grouped(
                 ctx,
@@ -1063,8 +1171,12 @@ impl Gemma4Model {
         }
         let (first, rows) = if logits == Logits::All { (0, m) } else { (m - 1, 1) };
         // The last layer's FFN end left rmsnorm(x) output_norm in sc.h.
-        let hn = sc.h.view(first * cfg.hidden, &[rows * cfg.hidden])?;
-        k::gemv(ctx, pass, &self.embed, &hn, &sc.logits, rows)?;
+        let chunk = k::gemv_max_rows(self.embed.ty);
+        for (c0, n) in row_chunks(rows, chunk) {
+            let hn = sc.h.view((first + c0) * cfg.hidden, &[n * cfg.hidden])?;
+            let lo = sc.logits.view(c0 * cfg.vocab, &[n * cfg.vocab])?;
+            k::gemv(ctx, pass, &self.embed, &hn, &lo, n)?;
+        }
         pass.memory_barrier()?;
         if cfg.softcap > 0.0 {
             g4::softcap(ctx, pass, &sc.logits, rows * cfg.vocab, cfg.softcap)?;

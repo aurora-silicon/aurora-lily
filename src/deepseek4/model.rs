@@ -16,6 +16,7 @@ use crate::gguf::{GgmlType, Gguf};
 use crate::glm53::model::Mapped;
 use crate::kernels::deepseek4::{self as d, CompRows, CompressorGpu, HeadOp};
 use crate::kernels::glm53::{self as k, GemvLayout, QWeight};
+use crate::kernels::sample::DraftDists;
 use crate::metal::{Buffer, ComputePass, MetalContext};
 use crate::tensor::{DType, Tensor};
 
@@ -24,8 +25,41 @@ pub const MAX_ROWS: usize = k::GEMV_MAX_ROWS;
 
 /// Runs of up to this many rows (decode, DSpark's verify passes of up to six
 /// rows, the drafter's block of five) take the f32 GEMVs in chunks of
-/// [`MAX_ROWS`]; longer runs the matrix units.
+/// [`MAX_ROWS`]; longer runs the matrix units. Also the narrow verify ceiling
+/// on `< 48 GiB` or memory-limited devices.
 pub const EXACT_ROWS: usize = 8;
+
+/// Maximum verify rows on full-resident `>= 48 GiB` devices (1 pending token
+/// plus up to 15 verbatim `ContextCopy` drafts).
+pub const WIDE_VERIFY_ROWS: usize = 16;
+
+/// Minimum recommended GPU working set (48 GiB) required to widen verify
+/// scratch from [`EXACT_ROWS`] (8) to [`WIDE_VERIFY_ROWS`] (16).
+pub const WIDE_VERIFY_MIN_RAM: u64 = 48 * (1u64 << 30);
+
+/// Whether a device has enough memory and no explicit memory limit to widen
+/// verify scratch from [`EXACT_ROWS`] (8) to [`WIDE_VERIFY_ROWS`] (16).
+pub(crate) fn wide_verify_ok(
+    memory_limit: Option<u64>,
+    recommended_working_set: u64,
+) -> bool {
+    memory_limit.is_none() && recommended_working_set >= WIDE_VERIFY_MIN_RAM
+}
+
+/// Exact-path / verify row ceiling for a loaded model: [`WIDE_VERIFY_ROWS`]
+/// (16) on full-resident `>= 48 GiB` devices, [`EXACT_ROWS`] (8) otherwise.
+pub(crate) fn verify_rows_for(wide_ok: bool) -> usize {
+    if wide_ok { WIDE_VERIFY_ROWS } else { EXACT_ROWS }
+}
+
+/// Splits `total` rows into `(offset, len)` chunks of at most `max_chunk` rows
+/// so wide verify passes (`m = 1..=16`) execute bit-exact GEMVs and indexer
+/// scoring matching single-row summation order.
+pub(crate) fn row_chunks(total: usize, max_chunk: usize) -> Vec<(usize, usize)> {
+    debug_assert!(max_chunk > 0);
+    let step = max_chunk.max(1);
+    (0..total).step_by(step).map(|c0| (c0, (total - c0).min(step))).collect()
+}
 
 /// Rows a forward run takes at most: 4 096 against 2 048 gives the routed
 /// experts twice the rows a decoded weight serves (4500-token prefill
@@ -92,6 +126,11 @@ pub struct Ds4Model {
     out_hc: HcW,
     /// The DSpark drafter, when loaded (`load_dspark`).
     pub(crate) dspark: Option<dspark::Dspark>,
+    /// Maximum rows a single verify pass and `Scratch` support on the exact
+    /// f32 GEMV/attention path ([`EXACT_ROWS`] = 8 by default, widened to
+    /// [`WIDE_VERIFY_ROWS`] = 16 on full-resident `>= 48 GiB` devices with
+    /// DSpark loaded).
+    pub(crate) verify_max_rows: usize,
 }
 
 #[path = "dspark.rs"]
@@ -216,6 +255,7 @@ impl Ds4Model {
             output_norm,
             out_hc,
             dspark: None,
+            verify_max_rows: EXACT_ROWS,
         })
     }
 
@@ -236,9 +276,20 @@ impl Ds4Model {
         Ok(st)
     }
 
+    /// Maximum rows a single verify pass accepts on this loaded model.
+    pub fn verify_max_rows(&self) -> usize {
+        self.verify_max_rows
+    }
+
     pub fn new_scratch(&self, ctx: &MetalContext) -> Result<Scratch> {
         let separate = separate_gate_up(self.layers.iter().map(|l| l.gate.ty));
-        let mut sc = Scratch::new(ctx, &self.cfg, separate)?;
+        let mut sc = Scratch::new_with_verify(
+            ctx,
+            &self.cfg,
+            separate,
+            self.verify_max_rows,
+            self.dspark.is_some(),
+        )?;
         if let Some(ds) = &self.dspark {
             sc.ds = Some(ds.new_scratch(ctx, &self.cfg)?);
         }
@@ -366,8 +417,11 @@ impl Ds4State {
     }
 }
 
-/// Per-run intermediates, for up to [`PREFILL_ROWS`] rows.
+/// Per-run intermediates, for up to [`PREFILL_ROWS`] rows (and up to
+/// `verify_rows` exact-path verify rows).
 pub struct Scratch {
+    /// Maximum rows sized for the exact GEMV / verify path (`EXACT_ROWS..=WIDE_VERIFY_ROWS`).
+    verify_rows: usize,
     pub tokens: Tensor,
     /// The HC streams `[m][4][hidden]`.
     pub h: Tensor,
@@ -402,7 +456,7 @@ pub struct Scratch {
     opre: Tensor,
     pub hidden: Tensor,
     hidden_norm: Tensor,
-    /// `[EXACT_ROWS][vocab]`.
+    /// `[verify_rows][vocab]`.
     pub logits: Tensor,
     /// The last (or only) row's logits: `logits[0..vocab]`.
     pub logits_last: Tensor,
@@ -412,9 +466,16 @@ pub struct Scratch {
     /// Per layer, a verify pass's KV rows and compressor projections (it
     /// writes no ring; see `Run::defer`).
     pub(crate) verify: Vec<VerifyBufs>,
-    /// U32[EXACT_ROWS]: tokens a verify pass feeds, and its draws.
+    /// U32[verify_rows]: tokens a verify pass feeds, and its draws.
     pub(crate) spec_tokens: Tensor,
     pub(crate) draws: Tensor,
+    /// Point-mass draft distributions for exact Leviathan–Chen sampled
+    /// `ContextCopy` verification (`verify_rows - 1` slots when speculation is
+    /// active).
+    pub(crate) draft_dists: Option<DraftDists>,
+    /// External `ContextCopy` drafts staged by `set_copy_draft_dists` for the
+    /// immediately following `verify` pass under stochastic sampling.
+    pub(crate) copy_drafts: Vec<u32>,
     /// The DSpark drafter's buffers, when the model has one.
     pub(crate) ds: Option<dspark::DsScratch>,
     /// Prompt runs: bfloat copies of the projections' inputs (`xn`, `qr`,
@@ -449,8 +510,8 @@ struct Bufs<'a> {
 }
 
 impl VerifyBufs {
-    fn new(ctx: &MetalContext, cfg: &Config) -> Result<Self> {
-        let m = EXACT_ROWS;
+    fn new(ctx: &MetalContext, cfg: &Config, verify_rows: usize) -> Result<Self> {
+        let m = verify_rows;
         let f = |n: usize| Tensor::zeros(ctx, &[n], DType::F32);
         Ok(Self {
             kv_run: Tensor::zeros(ctx, &[m * cfg.head_dim], DType::F16)?,
@@ -497,19 +558,32 @@ pub(crate) fn moe_group_scratch(
 
 impl Scratch {
     /// `separate`: some layer's routed gate/up take the separate grouped
-    /// route (see [`moe_group_scratch`]).
-    fn new(ctx: &MetalContext, cfg: &Config, separate: bool) -> Result<Self> {
+    /// route (see [`moe_group_scratch`]); `verify_rows`: exact-path verify
+    /// ceiling (`EXACT_ROWS..=WIDE_VERIFY_ROWS`); `with_draft_dists`: allocate
+    /// `DraftDists` for sampled `ContextCopy` (`verify_rows - 1` slots).
+    pub(crate) fn new_with_verify(
+        ctx: &MetalContext,
+        cfg: &Config,
+        separate: bool,
+        verify_rows: usize,
+        with_draft_dists: bool,
+    ) -> Result<Self> {
+        ensure!(
+            (EXACT_ROWS..=WIDE_VERIFY_ROWS).contains(&verify_rows),
+            "verify scratch of {verify_rows} rows"
+        );
         let m = PREFILL_ROWS;
         let f = |n: usize| Tensor::zeros(ctx, &[n], DType::F32);
         let u = |n: usize| Tensor::zeros(ctx, &[n], DType::U32);
         let b = |n: usize| Tensor::zeros(ctx, &[n], DType::BF16);
         let hd = cfg.head_dim;
-        let logits = f(EXACT_ROWS * cfg.vocab)?;
+        let logits = f(verify_rows * cfg.vocab)?;
         Ok(Self {
+            verify_rows,
             tokens: u(m)?,
             h: f(m * cfg.hc_dim())?,
-            // The head's and DSpark's collapse input: at most EXACT_ROWS rows.
-            flat: f(EXACT_ROWS * cfg.hc_dim())?,
+            // The head's and DSpark's collapse input: at most verify_rows rows.
+            flat: f(verify_rows * cfg.hc_dim())?,
             hc_partial: f(m * k::hc_mix_groups(cfg.hidden) * 25)?,
             split: f(m * cfg.hc_mix())?,
             xn: f(m * cfg.hidden)?,
@@ -535,7 +609,7 @@ impl Scratch {
             rlogits: f(m * cfg.n_expert)?,
             rsel: u(m * cfg.n_expert_used)?,
             rw: f(m * cfg.n_expert_used)?,
-            moe_mid: f(EXACT_ROWS * cfg.n_expert_used * cfg.ff_expert)?,
+            moe_mid: f(verify_rows * cfg.n_expert_used * cfg.ff_expert)?,
             moe_group: moe_group_scratch(
                 ctx,
                 m,
@@ -550,18 +624,27 @@ impl Scratch {
             sampler: crate::kernels::sample::SamplerScratch::new(ctx, cfg.vocab)?,
             next_token: u(2)?,
             verify: (0..cfg.n_layer)
-                .map(|_| VerifyBufs::new(ctx, cfg))
+                .map(|_| VerifyBufs::new(ctx, cfg, verify_rows))
                 .collect::<Result<_>>()?,
-            spec_tokens: u(EXACT_ROWS)?,
-            draws: u(EXACT_ROWS)?,
+            spec_tokens: u(verify_rows)?,
+            draws: u(verify_rows)?,
+            draft_dists: with_draft_dists
+                .then(|| DraftDists::new(ctx, verify_rows - 1))
+                .transpose()?,
+            copy_drafts: Vec::new(),
             ds: None,
             xb: b(m * cfg.hidden)?,
             qrb: b(m * cfg.q_lora)?,
             headsb: b(m * cfg.q_dim())?,
             lowb: b(m * cfg.o_groups * cfg.o_lora)?,
             fmidb: b(m * cfg.ff_expert)?,
-            xh: Tensor::zeros(ctx, &[EXACT_ROWS * cfg.hidden], DType::F16)?,
+            xh: Tensor::zeros(ctx, &[verify_rows * cfg.hidden], DType::F16)?,
         })
+    }
+
+    /// Maximum verify rows this scratch's exact-path / logits / verify buffers hold.
+    pub fn verify_rows(&self) -> usize {
+        self.verify_rows
     }
 
     fn shared_bufs(&self) -> Bufs<'_> {
@@ -647,7 +730,7 @@ impl Ds4Model {
     ) -> Result<()> {
         ensure!(!tokens.is_empty(), "forward of no tokens");
         ensure!(
-            logits != Logits::All || tokens.len() <= EXACT_ROWS,
+            logits != Logits::All || tokens.len() <= sc.verify_rows,
             "logits of every row"
         );
         let n = tokens.len();
@@ -708,7 +791,7 @@ impl Ds4Model {
         }
         let n = cfg.n_layer;
         let enc = Enc { logits, defer: false, capture: self.dspark.is_some() };
-        if m <= EXACT_ROWS {
+        if m <= sc.verify_rows {
             let pass = ctx.begin_concurrent()?;
             self.encode_layers(ctx, &pass, st, sc, &sc.tokens, m, 0..n, enc)?;
             pass.commit_wait()?;
@@ -748,7 +831,7 @@ impl Ds4Model {
         ensure!((1..=PREFILL_ROWS).contains(&m), "run of {m} rows");
         ensure!(st.pos + m <= st.capacity, "state capacity {}", st.capacity);
         ensure!(layers.end <= cfg.n_layer, "layers {layers:?}");
-        ensure!(!enc.defer || m <= EXACT_ROWS, "a verify pass of {m} rows");
+        ensure!(!enc.defer || m <= sc.verify_rows, "a verify pass of {m} rows");
         let r = Run { pos0: st.pos, m, tokens, defer: enc.defer, traced: false };
         // DSpark's target features: the rows whose support rows the drafter
         // can use (the last 128 of a run), captured after its target layers.
@@ -855,7 +938,8 @@ impl Ds4Model {
     }
 
     /// `y_s = w_s x` for `m` rows: one GEMV dispatch per set and chunk of
-    /// [`MAX_ROWS`] rows (f32 throughout).
+    /// `gemv_max_rows(ty)` rows (f32 throughout) up to `exact_rows`, matrix
+    /// units beyond.
     fn proj(
         &self,
         ctx: &MetalContext,
@@ -863,13 +947,15 @@ impl Ds4Model {
         sets: &[(&QWeight, &Tensor)],
         x: &Tensor,
         m: usize,
+        exact_rows: usize,
     ) -> Result<()> {
-        self.proj_b(ctx, pass, sets, x, None, m)
+        self.proj_b(ctx, pass, sets, x, None, m, exact_rows)
     }
 
     /// [`Self::proj`]; a prompt run takes `xb`, `x` as bfloat
     /// (`to_bf16`), when given: the bfloat-input GEMMs give the f32-input
     /// ones' results bit for bit, faster.
+    #[allow(clippy::too_many_arguments)]
     fn proj_b(
         &self,
         ctx: &MetalContext,
@@ -878,8 +964,9 @@ impl Ds4Model {
         x: &Tensor,
         xb: Option<&Tensor>,
         m: usize,
+        exact_rows: usize,
     ) -> Result<()> {
-        if m > EXACT_ROWS {
+        if m > exact_rows {
             // A prompt run: the matrix units (operands rounded to bfloat,
             // f32 accumulation).
             for &(w, y) in sets {
@@ -894,8 +981,7 @@ impl Ds4Model {
         // Up to eight rows a dispatch for Q8_0 and F16 weights (each weight
         // read once for a verify pass), four for the others.
         let chunk = k::gemv_max_rows(sets[0].0.ty);
-        for c0 in (0..m).step_by(chunk) {
-            let rows = (m - c0).min(chunk);
+        for (c0, rows) in row_chunks(m, chunk) {
             let xv = x.view(c0 * cols, &[rows * cols])?;
             let ys: Vec<(&QWeight, Tensor)> = sets
                 .iter()
@@ -1005,8 +1091,17 @@ impl Ds4Model {
         let (table, t0) =
             if yarn { (&st.rope_yarn, pos0) } else { (&st.rope_plain, pos0) };
         // Level 1: the projections of xn.
-        let xb = self.bf16_copy(ctx, pass, &sc.xn, &sc.xb, m, cfg.hidden)?;
-        self.proj_b(ctx, pass, &[(&l.q_a, &sc.qr), (&l.kv, &sc.kv)], &sc.xn, xb, m)?;
+        let exact = sc.verify_rows;
+        let xb = self.bf16_copy(ctx, pass, &sc.xn, &sc.xb, m, cfg.hidden, exact)?;
+        self.proj_b(
+            ctx,
+            pass,
+            &[(&l.q_a, &sc.qr), (&l.kv, &sc.kv)],
+            &sc.xn,
+            xb,
+            m,
+            exact,
+        )?;
         match (&l.comp, &l.indexer) {
             (Some(c), Some(ix)) => self.proj_b(
                 ctx,
@@ -1020,6 +1115,7 @@ impl Ds4Model {
                 &sc.xn,
                 xb,
                 m,
+                exact,
             )?,
             (Some(c), None) => self.proj_b(
                 ctx,
@@ -1028,11 +1124,12 @@ impl Ds4Model {
                 &sc.xn,
                 xb,
                 m,
+                exact,
             )?,
             _ => {}
         }
         if let Some(ix) = &l.indexer {
-            self.proj_b(ctx, pass, &[(&ix.proj, &sc.iw)], &sc.xn, xb, m)?;
+            self.proj_b(ctx, pass, &[(&ix.proj, &sc.iw)], &sc.xn, xb, m, exact)?;
         }
         pass.memory_barrier()?;
         // Level 2: norms, compressor pools.
@@ -1112,11 +1209,11 @@ impl Ds4Model {
         }
         pass.memory_barrier()?;
         // Level 3: queries, the KV store, compressor rings.
-        let qrb = self.bf16_copy(ctx, pass, &sc.qr, &sc.qrb, m, cfg.q_lora)?;
-        self.proj_b(ctx, pass, &[(&l.q_b, &sc.q)], &sc.qr, qrb, m)?;
+        let qrb = self.bf16_copy(ctx, pass, &sc.qr, &sc.qrb, m, cfg.q_lora, exact)?;
+        self.proj_b(ctx, pass, &[(&l.q_b, &sc.q)], &sc.qr, qrb, m, exact)?;
         let sparse = l.indexer.is_some() && (pos0 + m) / 4 > TOP_K;
         if let (true, Some(ix)) = (sparse, &l.indexer) {
-            self.proj_b(ctx, pass, &[(&ix.q_b, &sc.iq)], &sc.qr, qrb, m)?;
+            self.proj_b(ctx, pass, &[(&ix.q_b, &sc.iq)], &sc.qr, qrb, m, exact)?;
         }
         d::kv_store(ctx, pass, &sc.kv, b.kv_run, table, t0, m)?;
         if !r.defer {
@@ -1158,19 +1255,48 @@ impl Ds4Model {
             let index = ls.index.as_ref().expect("indexer state");
             let scale = 1.0 / ((cfg.indexer_dim * cfg.indexer_heads) as f32).sqrt();
             ensure!(m <= PREFILL_ROWS, "indexer scores of {m} rows");
-            d::indexer_scores(
-                ctx,
-                pass,
-                &sc.iq,
-                &sc.iw,
-                &index.cache,
-                &st.scores,
-                m,
-                cfg.indexer_heads,
-                st.score_cap,
-                pos0,
-                scale,
-            )?;
+            if m <= exact && m > d::ATTEND_MU_ABOVE {
+                // Wide verify pass (9..=16 rows): chunk in <= 8-row slices so
+                // indexer scoring stays on the exact f32 kernel matching m = 1.
+                for (c0, chunk) in row_chunks(m, d::ATTEND_MU_ABOVE) {
+                    let iq = sc.iq.view(
+                        c0 * cfg.indexer_heads * cfg.indexer_dim,
+                        &[chunk * cfg.indexer_heads * cfg.indexer_dim],
+                    )?;
+                    let iw = sc
+                        .iw
+                        .view(c0 * cfg.indexer_heads, &[chunk * cfg.indexer_heads])?;
+                    let scores =
+                        st.scores.view(c0 * st.score_cap, &[chunk * st.score_cap])?;
+                    d::indexer_scores(
+                        ctx,
+                        pass,
+                        &iq,
+                        &iw,
+                        &index.cache,
+                        &scores,
+                        chunk,
+                        cfg.indexer_heads,
+                        st.score_cap,
+                        pos0 + c0,
+                        scale,
+                    )?;
+                }
+            } else {
+                d::indexer_scores(
+                    ctx,
+                    pass,
+                    &sc.iq,
+                    &sc.iw,
+                    &index.cache,
+                    &st.scores,
+                    m,
+                    cfg.indexer_heads,
+                    st.score_cap,
+                    pos0,
+                    scale,
+                )?;
+            }
             pass.memory_barrier()?;
             d::topk(
                 ctx,
@@ -1195,10 +1321,11 @@ impl Ds4Model {
         } else {
             CompRows::None
         };
+        let matrix = m > exact && cfg.n_head.is_multiple_of(16);
         if fused {
             let fuse = d::PromptFuse { table, t0, eps: cfg.rms_eps };
-            let out = if m > EXACT_ROWS { &sc.headsb } else { &sc.heads };
-            d::attend_fused(
+            let out = if matrix { &sc.headsb } else { &sc.heads };
+            d::attend_fused_with(
                 ctx,
                 pass,
                 &sc.q,
@@ -1211,9 +1338,10 @@ impl Ds4Model {
                 cfg.n_head,
                 pos0,
                 fuse,
+                matrix,
             )?;
         } else {
-            d::attend(
+            d::attend_with(
                 ctx,
                 pass,
                 &sc.q,
@@ -1226,6 +1354,7 @@ impl Ds4Model {
                 cfg.n_head,
                 pos0,
                 d::RawWindow::MODEL,
+                matrix,
             )?;
         }
         pass.memory_barrier()?;
@@ -1253,7 +1382,7 @@ impl Ds4Model {
         if !fused {
             pass.memory_barrier()?;
         }
-        self.grouped_out(ctx, pass, sc, l, m, fused && m > EXACT_ROWS)
+        self.grouped_out(ctx, pass, sc, l, m, fused && matrix)
     }
 
     /// The grouped output projection from `sc.heads` (`sc.headsb` when
@@ -1268,10 +1397,11 @@ impl Ds4Model {
         bf16_heads: bool,
     ) -> Result<()> {
         let cfg = &self.cfg;
+        let exact = sc.verify_rows;
         // The grouped output projection.
         let group_in = cfg.o_group_heads() * cfg.head_dim;
         debug_assert_eq!(l.out_a.cols, group_in);
-        if m > EXACT_ROWS {
+        if m > exact {
             // Per group: low[i][g] (1024) = out_a[g] (1024 x 4096) . heads[i][g],
             // a dispatch a group: the eight as one batched grid ran at 25
             // TFLOP/s, apart at 36 (gemm_bx_timing_ds4: 5.3 -> 3.8 ms a
@@ -1298,8 +1428,7 @@ impl Ds4Model {
             }
         }
         let chunk = k::gemv_max_rows(l.out_a.ty);
-        for c0 in (0..m).step_by(chunk).take_while(|_| m <= EXACT_ROWS) {
-            let rows = (m - c0).min(chunk);
+        for (c0, rows) in row_chunks(m, chunk).into_iter().take_while(|_| m <= exact) {
             let x = sc.heads.view(c0 * cfg.q_dim(), &[rows * cfg.q_dim()])?;
             let y = sc.low.view(c0 * l.out_a.rows, &[rows * l.out_a.rows])?;
             k::gemv_with(
@@ -1317,14 +1446,23 @@ impl Ds4Model {
             )?;
         }
         pass.memory_barrier()?;
-        let lb = self.bf16_copy(ctx, pass, &sc.low, &sc.lowb, m, cfg.o_groups * cfg.o_lora)?;
-        self.proj_b(ctx, pass, &[(&l.out_b, &sc.attn_out)], &sc.low, lb, m)?;
+        let lb = self.bf16_copy(
+            ctx,
+            pass,
+            &sc.low,
+            &sc.lowb,
+            m,
+            cfg.o_groups * cfg.o_lora,
+            exact,
+        )?;
+        self.proj_b(ctx, pass, &[(&l.out_b, &sc.attn_out)], &sc.low, lb, m, exact)?;
         pass.memory_barrier()
     }
 
-    /// For a prompt run (more than [`EXACT_ROWS`] rows): `xb` = the `m`
+    /// For a prompt run (more than `exact_rows` rows): `xb` = the `m`
     /// rows of `width` values of `x` as bfloat, and a barrier; `None`
     /// otherwise.
+    #[allow(clippy::too_many_arguments)]
     fn bf16_copy<'a>(
         &self,
         ctx: &MetalContext,
@@ -1333,8 +1471,9 @@ impl Ds4Model {
         xb: &'a Tensor,
         m: usize,
         width: usize,
+        exact_rows: usize,
     ) -> Result<Option<&'a Tensor>> {
-        if m <= EXACT_ROWS {
+        if m <= exact_rows {
             return Ok(None);
         }
         k::to_bf16(ctx, pass, x, xb, m * width)?;
@@ -1353,16 +1492,17 @@ impl Ds4Model {
     ) -> Result<()> {
         let cfg = &self.cfg;
         let m = r.m;
+        let exact = sc.verify_rows;
         let lim = cfg.swiglu_limit;
         let used = cfg.n_expert_used;
-        let xb = self.bf16_copy(ctx, pass, &sc.xn, &sc.xb, m, cfg.hidden)?;
+        let xb = self.bf16_copy(ctx, pass, &sc.xn, &sc.xb, m, cfg.hidden, exact)?;
         // Decode-sized runs: the routed gate/up read their input as f16 (half
         // the activation bytes; the kernel is bound by those loads).
-        let xh = m <= EXACT_ROWS && l.gate.ty == crate::gguf::GgmlType::Iq2Xxs;
+        let xh = m <= exact && l.gate.ty == crate::gguf::GgmlType::Iq2Xxs;
         if xh {
             d::x_f16_iq2(ctx, pass, &sc.xn, &sc.xh, m, cfg.hidden)?;
         }
-        self.proj_b(ctx, pass, &[(&l.router, &sc.rlogits)], &sc.xn, xb, m)?;
+        self.proj_b(ctx, pass, &[(&l.router, &sc.rlogits)], &sc.xn, xb, m, exact)?;
         self.proj_b(
             ctx,
             pass,
@@ -1370,6 +1510,7 @@ impl Ds4Model {
             &sc.xn,
             xb,
             m,
+            exact,
         )?;
         pass.memory_barrier()?;
         d::router(
@@ -1388,11 +1529,27 @@ impl Ds4Model {
         )?;
         k::swiglu(ctx, pass, &sc.fg, &sc.fu, &sc.fmid, m * cfg.ff_expert, lim)?;
         pass.memory_barrier()?;
-        if m > EXACT_ROWS {
+        if m > exact {
             // A prompt run: the shared expert, then the routed experts
             // grouped by expert on the matrix units (adding to it).
-            let fb = self.bf16_copy(ctx, pass, &sc.fmid, &sc.fmidb, m, cfg.ff_expert)?;
-            self.proj_b(ctx, pass, &[(&l.sh_down, &sc.ffn_out)], &sc.fmid, fb, m)?;
+            let fb = self.bf16_copy(
+                ctx,
+                pass,
+                &sc.fmid,
+                &sc.fmidb,
+                m,
+                cfg.ff_expert,
+                exact,
+            )?;
+            self.proj_b(
+                ctx,
+                pass,
+                &[(&l.sh_down, &sc.ffn_out)],
+                &sc.fmid,
+                fb,
+                m,
+                exact,
+            )?;
             pass.memory_barrier()?;
             k::moe_grouped_tiles(
                 ctx,
@@ -1449,7 +1606,7 @@ impl Ds4Model {
                 lim,
             )?;
         }
-        self.proj(ctx, pass, &[(&l.sh_down, &sc.ffn_out)], &sc.fmid, m)?;
+        self.proj(ctx, pass, &[(&l.sh_down, &sc.ffn_out)], &sc.fmid, m, exact)?;
         pass.memory_barrier()?;
         k::moe_down(
             ctx,
@@ -1478,17 +1635,18 @@ impl Ds4Model {
         logits: Logits,
     ) -> Result<()> {
         let cfg = &self.cfg;
+        let exact = sc.verify_rows;
         let (first, rows) = match logits {
             Logits::None => return Ok(()),
             Logits::Last => (m - 1, 1),
             Logits::All => (0, m),
         };
-        ensure!(rows <= EXACT_ROWS, "logits of {rows} rows");
+        ensure!(rows <= exact, "logits of {rows} rows");
         // Only the rows whose logits are asked for, through the f32 GEMVs.
         let h = sc.h.view(first * cfg.hc_dim(), &[rows * cfg.hc_dim()])?;
         k::rmsnorm(ctx, pass, &h, None, &sc.flat, rows, cfg.hc_dim(), cfg.rms_eps)?;
         pass.memory_barrier()?;
-        self.proj(ctx, pass, &[(&self.out_hc.fn_w, &sc.opre)], &sc.flat, rows)?;
+        self.proj(ctx, pass, &[(&self.out_hc.fn_w, &sc.opre)], &sc.flat, rows, exact)?;
         pass.memory_barrier()?;
         d::out_collapse(
             ctx,
@@ -1514,7 +1672,14 @@ impl Ds4Model {
             cfg.rms_eps,
         )?;
         pass.memory_barrier()?;
-        self.proj(ctx, pass, &[(&self.output, &sc.logits)], &sc.hidden_norm, rows)?;
+        self.proj(
+            ctx,
+            pass,
+            &[(&self.output, &sc.logits)],
+            &sc.hidden_norm,
+            rows,
+            exact,
+        )?;
         pass.memory_barrier()
     }
 }
