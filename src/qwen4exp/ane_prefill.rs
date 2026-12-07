@@ -551,11 +551,15 @@ impl Qwen4AnePrefill {
         })
     }
 
-    /// Splits multi-subchunk dense mixer projections (`m >= 4 * chunk_m`) so
-    /// ANE runs ~75% of rows (rounded to whole `chunk_m` sub-chunks) while the
-    /// GPU runs the remaining ~25% concurrently inside `while_ane_runs`.
-    fn mixer_ane_rows(&self, m: usize) -> usize {
-        mixer_ane_rows_for(self.dmabuf_sync, self.chunk_m, m)
+    /// Splits multi-subchunk dense mixer projections so ANE runs whole
+    /// `chunk_m` sub-chunks while the GPU runs the remaining rows concurrently
+    /// inside `while_ane_runs`.
+    fn mixer_in_ane_rows(&self, m: usize) -> usize {
+        mixer_in_ane_rows_for(self.dmabuf_sync, self.chunk_m, m)
+    }
+
+    fn mixer_out_ane_rows(&self, m: usize) -> usize {
+        mixer_out_ane_rows_for(self.dmabuf_sync, self.chunk_m, m)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -585,7 +589,7 @@ impl Qwen4AnePrefill {
             .ok_or_else(|| anyhow!("layer {il} has no ANE mixer_in"))?;
         let in_c = proj.in_channels();
         let need_retire = ring.max_in_flight() + 2 >= SEM_RING_SLOTS;
-        let m_ane = self.mixer_ane_rows(m);
+        let m_ane = self.mixer_in_ane_rows(m);
         let n_ane = m_ane.div_ceil(self.chunk_m);
         let m_gpu = m - m_ane;
         let mut gpu_done = 0usize;
@@ -611,9 +615,10 @@ impl Qwen4AnePrefill {
             } else if left_subs == 1 {
                 gpu_rem
             } else {
-                // Align GPU row slices to 32 rows for optimal coopmat tiles.
+                // Align GPU row slices to 64 rows to match the 64x128 wide
+                // cooperative-matrix tile height without half-empty tail tiles.
                 let raw = gpu_rem.div_ceil(left_subs);
-                raw.div_ceil(32).saturating_mul(32).min(gpu_rem)
+                raw.div_ceil(64).saturating_mul(64).min(gpu_rem)
             };
             let slice_start = m_ane + gpu_done;
             gpu_done += slice_rows;
@@ -671,7 +676,7 @@ impl Qwen4AnePrefill {
         let in_c = proj.in_channels();
         let out_c = proj.out_channels();
         let need_retire = ring.max_in_flight() + 2 >= SEM_RING_SLOTS;
-        let m_ane = self.mixer_ane_rows(m);
+        let m_ane = self.mixer_out_ane_rows(m);
         let n_ane = m_ane.div_ceil(self.chunk_m);
         let m_gpu = m - m_ane;
         let mut gpu_done = 0usize;
@@ -689,7 +694,7 @@ impl Qwen4AnePrefill {
                 gpu_rem
             } else {
                 let raw = gpu_rem.div_ceil(left_subs);
-                raw.div_ceil(32).saturating_mul(32).min(gpu_rem)
+                raw.div_ceil(64).saturating_mul(64).min(gpu_rem)
             };
             let slice_start = m_ane + gpu_done;
             gpu_done += slice_rows;
@@ -890,11 +895,11 @@ fn retire_subchunk<'a>(
     begin_pass(ctx)
 }
 
-/// Computes how many rows of an `m`-row dense mixer projection stay on ANE
-/// (as a whole multiple of `chunk_m`) when `dmabuf_sync` is active, leaving
-/// ~25% (`total_chunks / 4` chunks of `chunk_m`) to run concurrently on the
-/// GPU inside `while_ane_runs`.
-fn mixer_ane_rows_for(dmabuf_sync: bool, chunk_m: usize, m: usize) -> usize {
+/// Computes how many rows of an `m`-row dense `mixer_in` projection stay on
+/// ANE (as a whole multiple of `chunk_m`) when `dmabuf_sync` is active,
+/// leaving ~25% (`total_chunks / 4` chunks of `chunk_m`) to run concurrently
+/// on the GPU inside `while_ane_runs`.
+fn mixer_in_ane_rows_for(dmabuf_sync: bool, chunk_m: usize, m: usize) -> usize {
     if !dmabuf_sync || chunk_m == 0 {
         return m;
     }
@@ -906,30 +911,40 @@ fn mixer_ane_rows_for(dmabuf_sync: bool, chunk_m: usize, m: usize) -> usize {
     m - gpu_chunks * chunk_m
 }
 
+/// Computes how many rows of an `m`-row dense `mixer_out` projection stay on
+/// ANE (as a whole multiple of `chunk_m`) when `dmabuf_sync` is active,
+/// assigning `max(1, total_chunks / 4)` chunks once `m >= 2 * chunk_m` to run
+/// concurrently on the GPU inside `while_ane_runs` (smaller output channel
+/// count lets the GPU overlap even at `2 * chunk_m`).
+fn mixer_out_ane_rows_for(dmabuf_sync: bool, chunk_m: usize, m: usize) -> usize {
+    if !dmabuf_sync || chunk_m == 0 {
+        return m;
+    }
+    let total_chunks = m / chunk_m;
+    if total_chunks < 2 {
+        return m;
+    }
+    let gpu_chunks = (total_chunks / 4).max(1);
+    m - gpu_chunks * chunk_m
+}
+
 #[cfg(test)]
 mod tests {
-    use super::mixer_ane_rows_for;
+    use super::{mixer_in_ane_rows_for, mixer_out_ane_rows_for};
 
     #[test]
-    fn mixer_ane_rows_splits_75_25_only_for_large_dmabuf_chunks() {
-        // Non-dmabuf (CPU mmap fallback) never splits onto GPU.
-        assert_eq!(mixer_ane_rows_for(false, 512, 4096), 4096);
-        assert_eq!(mixer_ane_rows_for(false, 512, 2048), 2048);
-
-        // Below 4 * chunk_m, all rows stay on ANE (no split overhead).
-        assert_eq!(mixer_ane_rows_for(true, 512, 1), 1);
-        assert_eq!(mixer_ane_rows_for(true, 512, 512), 512);
-        assert_eq!(mixer_ane_rows_for(true, 512, 1024), 1024);
-        assert_eq!(mixer_ane_rows_for(true, 512, 1536), 1536);
-
-        // At >= 4 * chunk_m, ~75% ANE (whole chunk_m sub-chunks) + ~25% GPU.
-        assert_eq!(mixer_ane_rows_for(true, 512, 2048), 1536);
-        assert_eq!(mixer_ane_rows_for(true, 512, 2560), 2048);
-        assert_eq!(mixer_ane_rows_for(true, 512, 4096), 3072);
-        assert_eq!(mixer_ane_rows_for(true, 512, 8192), 6144);
-
-        // Non-multiple tail rows keep the remainder on ANE's last sub-chunk
-        // while still assigning `total_chunks / 4` whole chunks to GPU.
-        assert_eq!(mixer_ane_rows_for(true, 512, 2100), 1588);
+    fn mixer_ane_rows_splits_for_dmabuf_chunks() {
+        assert_eq!(mixer_in_ane_rows_for(false, 512, 4096), 4096);
+        assert_eq!(mixer_out_ane_rows_for(false, 512, 4096), 4096);
+        assert_eq!(mixer_in_ane_rows_for(true, 512, 512), 512);
+        assert_eq!(mixer_out_ane_rows_for(true, 512, 512), 512);
+        assert_eq!(mixer_in_ane_rows_for(true, 512, 1024), 1024);
+        assert_eq!(mixer_out_ane_rows_for(true, 512, 1024), 512);
+        assert_eq!(mixer_in_ane_rows_for(true, 512, 2048), 1536);
+        assert_eq!(mixer_out_ane_rows_for(true, 512, 2048), 1536);
+        assert_eq!(mixer_in_ane_rows_for(true, 512, 4096), 3072);
+        assert_eq!(mixer_out_ane_rows_for(true, 512, 4096), 3072);
+        assert_eq!(mixer_in_ane_rows_for(true, 512, 2100), 1588);
+        assert_eq!(mixer_out_ane_rows_for(true, 512, 2100), 1588);
     }
 }
