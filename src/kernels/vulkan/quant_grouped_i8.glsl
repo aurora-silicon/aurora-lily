@@ -36,10 +36,10 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
     for (uint e = 0u; e < 8u; ++e) {
         uint idx = lane * 8u + e;
-        uint r = idx >> 4u;
-        uint c = idx & 15u;
-        probe_a[idx] = int8_t(int((r * 7u + c * 3u) % 19u) - 9);
-        probe_b[idx] = uint8_t((r * 5u + c * 11u) % 16u);
+        // Every one of the 256 positions gets a unique byte so no lane
+        // permutation (such as (k^8, n^8)) can alias and pass falsely.
+        probe_a[idx] = int8_t(int(idx) - 128);
+        probe_b[idx] = uint8_t(idx);
     }
     barrier();
 
@@ -70,6 +70,15 @@ void main() {
             mb[e] = probe_b[k * 16u + c];
             ok = ok && (mb[e] == mb_ref[e]);
         }
+    }
+
+    // Uniform exit on layout mismatch so coopMatMulAdd never consumes a
+    // partially initialized matrix.
+    if (!subgroupAll(ok)) {
+        if (lane == 0u) {
+            U32(arg(0)).v[0] = 0u;
+        }
+        return;
     }
 
     MatC_i32 mc = coopMatMulAdd(ma, mb, MatC_i32(0));

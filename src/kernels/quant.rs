@@ -790,6 +790,16 @@ pub fn gather_quant_i8_g32(
     k: usize,
 ) -> Result<()> {
     ensure!(x.dtype() == DType::BF16 && ids.dtype() == DType::U32, "bad dtypes");
+    ensure!(
+        x.shape().len() == 2 && x.shape()[1] == k,
+        "gather_quant_i8_g32 expects 2D x with cols={k}, got {:?}",
+        x.shape()
+    );
+    ensure!(
+        ids.numel() >= s,
+        "gather_quant_i8_g32 ids has {} entries, needs at least {s}",
+        ids.numel()
+    );
     if s == 0 {
         return Ok(());
     }
@@ -815,6 +825,12 @@ pub fn silu_mul_quant_i8_g32(
     k: usize,
 ) -> Result<()> {
     ensure!(gate.dtype() == DType::BF16 && up.dtype() == DType::BF16, "bad dtypes");
+    ensure!(
+        gate.shape() == [s, k] && up.shape() == [s, k],
+        "silu_mul_quant_i8_g32 expects [{s}, {k}] gate/up, got {:?} and {:?}",
+        gate.shape(),
+        up.shape()
+    );
     if s == 0 {
         return Ok(());
     }

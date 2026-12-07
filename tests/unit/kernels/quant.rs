@@ -386,14 +386,98 @@ fn gemm_q4_grouped_i8_matches_cpu() {
         assert!(v == 0.0, "zero-weight cancellation failed at {idx}: got {v}");
     }
 
-    // Large routed slot count (> 32,768) exercises the Z grid split without
-    // exceeding Vulkan's 65,535 maxComputeWorkGroupCount[1] limit.
+    // Fused gather_quant_i8_g32 and silu_mul_quant_i8_g32 vs standalone
+    // quant_bf16_to_i8_g32 on CPU-gathered / CPU-SiLU-multiplied inputs.
+    {
+        let (m_src, s_g, k_g) = (8usize, 12usize, 128usize);
+        let src: Vec<f32> = (0..m_src * k_g).map(|_| rng.gen_range(-1.5f32..1.5)).collect();
+        let ids: Vec<u32> = (0..s_g).map(|i| ((i * 5 + 3) % m_src) as u32).collect();
+        let mut gathered = vec![0f32; s_g * k_g];
+        for (r, &id) in ids.iter().enumerate() {
+            gathered[r * k_g..(r + 1) * k_g]
+                .copy_from_slice(&src[id as usize * k_g..(id as usize + 1) * k_g]);
+        }
+        let t_src = Tensor::from_f32_as_bf16(&ctx, &src, &[m_src, k_g]).expect("t_src");
+        let t_ids = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[s_g], DType::U32)
+            .expect("t_ids");
+        let t_gath = Tensor::from_f32_as_bf16(&ctx, &gathered, &[s_g, k_g]).expect("t_gath");
+        let out_fused = Tensor::zeros(&ctx, &[s_g, k_g], DType::BF16).expect("out_fused");
+        let out_ref = Tensor::zeros(&ctx, &[s_g, k_g], DType::BF16).expect("out_ref");
+        let pass = ctx.begin().expect("pass_g");
+        gather_quant_i8_g32(&ctx, &pass, &t_src, &t_ids, &out_fused, s_g, k_g)
+            .expect("gather_quant");
+        quant_bf16_to_i8_g32(&ctx, &pass, &t_gath, &out_ref).expect("quant_ref");
+        pass.commit_wait().expect("commit_g");
+        let payload = s_g * k_g + s_g * (k_g / 32) * 8;
+        assert_eq!(
+            &out_fused.contents()[..payload],
+            &out_ref.contents()[..payload],
+            "gather_quant_i8_g32 differed from gather + quant_bf16_to_i8_g32"
+        );
+
+        let gate: Vec<f32> = (0..s_g * k_g).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let up: Vec<f32> = (0..s_g * k_g).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let gate_r = cpu_ref::round_bf16(&gate);
+        let up_r = cpu_ref::round_bf16(&up);
+        let silu_cpu: Vec<f32> = gate_r
+            .iter()
+            .zip(&up_r)
+            .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+            .collect();
+        let t_gate = Tensor::from_f32_as_bf16(&ctx, &gate, &[s_g, k_g]).expect("t_gate");
+        let t_up = Tensor::from_f32_as_bf16(&ctx, &up, &[s_g, k_g]).expect("t_up");
+        let out_silu = Tensor::zeros(&ctx, &[s_g, k_g], DType::BF16).expect("out_silu");
+        let pass = ctx.begin().expect("pass_s");
+        silu_mul_quant_i8_g32(&ctx, &pass, &t_gate, &t_up, &out_silu, s_g, k_g)
+            .expect("silu_quant");
+        pass.commit_wait().expect("commit_s");
+        let raw_s = out_silu.contents();
+        for r in 0..s_g {
+            for g in 0..(k_g / 32) {
+                let meta_off = s_g * k_g + (r * (k_g / 32) + g) * 8;
+                let sx_gpu = f32::from_le_bytes(raw_s[meta_off..meta_off + 4].try_into().unwrap());
+                let sl = &silu_cpu[r * k_g + g * 32..r * k_g + (g + 1) * 32];
+                let amax = sl.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                assert!(
+                    (sx_gpu - amax / 127.0).abs() <= 1e-4 * amax.max(1.0),
+                    "silu_mul_quant sx mismatch r={r} g={g}: gpu={sx_gpu} cpu={}",
+                    amax / 127.0
+                );
+            }
+        }
+    }
+
+    // Large routed slot count (> 32,768) exercises the Z grid split with nonzero
+    // rows on both sides of the 32,767 boundary.
     let s_big = 33_000usize;
-    let ta_big = Tensor::zeros(&ctx, &[s_big, 64], DType::BF16).expect("ta_big");
-    let ta_big_i8 = Tensor::zeros(&ctx, &[s_big, 64], DType::BF16).expect("ta_big_i8");
+    let k_big = 64usize;
+    let mut a_big = vec![0.0f32; s_big * k_big];
+    for &row in &[0usize, 32_767, 32_768, s_big - 1] {
+        a_big[row * k_big] = 1.0 + (row % 7) as f32;
+        a_big[row * k_big + 32] = -2.0;
+    }
+    let ta_big = Tensor::from_f32_as_bf16(&ctx, &a_big, &[s_big, k_big]).expect("ta_big");
+    let ta_big_i8 = Tensor::zeros(&ctx, &[s_big, k_big], DType::BF16).expect("ta_big_i8");
     let pass = ctx.begin().expect("pass_big");
     quant_bf16_to_i8_g32(&ctx, &pass, &ta_big, &ta_big_i8).expect("quant_big");
     pass.commit_wait().expect("commit_big");
+    let raw_big = ta_big_i8.contents();
+    let aq_big_bytes = s_big * k_big;
+    for &row in &[0usize, 32_767, 32_768, s_big - 1] {
+        let val0 = 1.0 + (row % 7) as f32;
+        // Group 0: elem 0 is +val0 (amax = val0 -> q[0] = +127, qsum = 127).
+        assert_eq!(raw_big[row * k_big] as i8, 127, "row {row} g0 code[0]");
+        let m0 = aq_big_bytes + (row * 2) * 8;
+        let sx0 = f32::from_le_bytes(raw_big[m0..m0 + 4].try_into().unwrap());
+        let qs0 = f32::from_le_bytes(raw_big[m0 + 4..m0 + 8].try_into().unwrap());
+        assert!((sx0 - val0 / 127.0).abs() <= 1e-5, "row {row} g0 sx={sx0}");
+        assert_eq!(qs0, 127.0, "row {row} g0 qsum={qs0}");
+        // Group 1: elem 0 is -2.0 (amax = 2.0 -> q[0] = -127, qsum = -127).
+        assert_eq!(raw_big[row * k_big + 32] as i8, -127, "row {row} g1 code[0]");
+        let m1 = m0 + 8;
+        let qs1 = f32::from_le_bytes(raw_big[m1 + 4..m1 + 8].try_into().unwrap());
+        assert_eq!(qs1, -127.0, "row {row} g1 qsum={qs1}");
+    }
 }
 
 /// Host block map at row-tile height `t`, mirroring the production
