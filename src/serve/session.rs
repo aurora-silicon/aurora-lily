@@ -1336,18 +1336,32 @@ impl<M: LanguageModel> SessionStore<M> {
             });
         }
 
-        if self.acquire_reserve > 0 {
-            // Make room for the fork with its source kept resident; where
-            // the source alone leaves too little, rewind it in place (the
-            // fork's release would have evicted it).
+        if self.acquire_reserve > 0 || self.max_sessions > 0 {
+            // Make room for the fork with its source kept resident; where the
+            // session cap is 1 or the source alone leaves too little budget,
+            // rewind it in place (a fork's release would have evicted it).
             let source = self.entries.swap_remove(index);
             let source_bytes = source.bytes();
-            self.trim(ctx, self.acquire_reserve + source_bytes);
-            if self.used_bytes()
-                + self.in_flight_bytes
-                + source_bytes
-                + self.acquire_reserve
-                > self.budget_bytes
+            let rewind_for_cap = self.max_sessions == 1;
+            if !rewind_for_cap {
+                if self.max_sessions > 1 {
+                    while self.len() >= self.max_sessions - 1 {
+                        if !self.evict_lru(ctx) {
+                            break;
+                        }
+                    }
+                }
+                if self.acquire_reserve > 0 {
+                    self.trim(ctx, self.acquire_reserve + source_bytes);
+                }
+            }
+            if rewind_for_cap
+                || (self.acquire_reserve > 0
+                    && self.used_bytes()
+                        + self.in_flight_bytes
+                        + source_bytes
+                        + self.acquire_reserve
+                        > self.budget_bytes)
             {
                 let mut session = source;
                 let dropped = session.tokens.len() - resume_at;
@@ -1459,6 +1473,9 @@ impl<M: LanguageModel> SessionStore<M> {
                     "session cache: dropping unreadable disk entry {id}: {error:#}"
                 );
                 disk.remove(id);
+                // Release the partially restored state before allocating its
+                // replacement so low-RAM runs do not transiently hold two states.
+                drop(state);
                 let state = model.new_state(ctx, prompt.len())?;
                 let session = Session::new(state, self.lineages.next());
                 self.trim(ctx, session.bytes());

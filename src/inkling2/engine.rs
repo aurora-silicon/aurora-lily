@@ -101,10 +101,14 @@ impl DecodeStateApi for Inkling2State {
         if tokens <= self.capacity {
             return Ok(());
         }
-        ensure!(tokens <= MAX_SEQ, "context {tokens} exceeds {MAX_SEQ}");
+        ensure!(
+            tokens <= self.max_capacity,
+            "context {tokens} exceeds {}",
+            self.max_capacity
+        );
         let mut new_cap = self.capacity.max(64);
         while new_cap < tokens {
-            new_cap = (new_cap * 2).min(MAX_SEQ);
+            new_cap = (new_cap * 2).min(self.max_capacity);
         }
         for s in &mut self.slots {
             if s.swa {
@@ -302,7 +306,7 @@ impl Inkling2Model {
         base_allocated: u64,
         checkpoints: usize,
     ) -> Result<usize> {
-        let per_tok = self.bytes_per_token() as u64;
+        let per_tok = (self.bytes_per_token() + self.widest_global_kv_bytes_per_token()) as u64;
         let rec = self.recurrent_bytes() as u64;
         let fixed = base_allocated + rec * (1 + checkpoints as u64);
         ensure!(
@@ -313,7 +317,11 @@ impl Inkling2Model {
         );
         let room = limit - fixed;
         let max_toks = if per_tok > 0 {
-            ((room / per_tok) as usize).min(MAX_SEQ).min(self.cfg.context_length)
+            let max_cap = (room / per_tok) as usize;
+            max_cap
+                .saturating_sub(super::model::LOOKAHEAD)
+                .min(MAX_SEQ)
+                .min(self.cfg.context_length)
         } else {
             MAX_SEQ.min(self.cfg.context_length)
         };
@@ -484,7 +492,8 @@ impl LanguageModel for Inkling2Model {
             )?;
             model.prefill_rows = rows;
             model.fitted_context = Some(ctx_len);
-            model.acquire_reserve = model.session_bytes(ctx_len, checkpoints);
+            model.acquire_reserve =
+                Some(model.session_peak(capacity_cap(ctx_len), checkpoints));
             eprintln!(
                 "inkling2: --memory-limit-gb {:.1} ({:.2} GB) leaves {:.2} GB after {:.2} GB weights+scratch: \
                  up to {ctx_len} tokens ({checkpoints} snapshots), prompt runs of {rows} rows",

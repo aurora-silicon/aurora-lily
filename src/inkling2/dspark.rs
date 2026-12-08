@@ -384,12 +384,19 @@ pub struct DsparkState {
     pub f_rnn_last: Tensor, // F32 [hidden]
     pub pos: usize,
     pub capacity: usize,
+    pub max_capacity: usize,
     pub kv_w: usize,
 }
 
 impl DsparkState {
-    pub fn new(ctx: &MetalContext, cfg: &DsparkConfig, capacity: usize) -> Result<Self> {
-        let cap = capacity.max(64);
+    pub fn new(
+        ctx: &MetalContext,
+        cfg: &DsparkConfig,
+        capacity: usize,
+        max_capacity: usize,
+    ) -> Result<Self> {
+        let max_cap = max_capacity.max(64);
+        let cap = capacity.clamp(64, max_cap);
         let kv_w = cfg.n_head_kv * cfg.head_dim;
         let mut k_ctx = Vec::with_capacity(cfg.n_layer);
         let mut v_ctx = Vec::with_capacity(cfg.n_layer);
@@ -403,6 +410,7 @@ impl DsparkState {
             f_rnn_last: Tensor::zeros(ctx, &[cfg.hidden], DType::F32)?,
             pos: 0,
             capacity: cap,
+            max_capacity: max_cap,
             kv_w,
         })
     }
@@ -416,9 +424,14 @@ impl DsparkState {
         if tokens <= self.capacity {
             return Ok(());
         }
+        ensure!(
+            tokens <= self.max_capacity,
+            "dspark context {tokens} exceeds {}",
+            self.max_capacity
+        );
         let mut new_cap = self.capacity.max(64);
         while new_cap < tokens {
-            new_cap *= 2;
+            new_cap = (new_cap * 2).min(self.max_capacity);
         }
         let copy_bytes = self.pos * self.kv_w * 2;
         for l in 0..self.k_ctx.len() {

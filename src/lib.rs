@@ -32,6 +32,19 @@ pub mod metal;
 #[path = "vulkan.rs"]
 pub mod metal;
 
+/// Process-entry Vulkan environment setup: on Linux/Borealis, default
+/// `hk_host_memory_read_only=true` when unset so `new_buffer_mapped` imports
+/// read-only GGUF file mappings zero-copy (`VK_EXT_external_memory_host`)
+/// instead of copying every chunk into anonymous GPU memory. Must be called
+/// before spawning threads or creating a Vulkan instance.
+pub fn init_vulkan_env() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("hk_host_memory_read_only").is_none() {
+        // SAFETY: called at process entry before any threads are spawned.
+        unsafe { std::env::set_var("hk_host_memory_read_only", "true") };
+    }
+}
+
 /// Diagnostic ablation of decode kernel groups: `LILY_ABLATE=a,b,c` skips the
 /// named groups' dispatches (and the levels only they occupy) so a production
 /// step's time without them measures their marginal cost in the level chain,
