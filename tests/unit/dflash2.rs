@@ -135,7 +135,9 @@ fn parses_incoai_qwen38_and_glm53_bidirectional_dflash2_configs() {
     let q38_target = DFlash2TargetInfo {
         hidden_size: 2560,
         vocab_size: 248_320,
+        valid_vocab_size: 248_320,
         num_hidden_layers: 48,
+        allow_final_norm_tap: false,
     };
     let q38 = DFlash2Config::from_json(qwen38_json, q38_target).expect("parse qwen38");
     assert!(!q38.is_causal);
@@ -179,6 +181,99 @@ fn parses_incoai_qwen38_and_glm53_bidirectional_dflash2_configs() {
     assert_eq!(glm.rope_theta, 10_000.0);
     assert!((glm.rms_norm_eps - 1e-5).abs() < 1e-9);
     assert_eq!(glm.tap_index_at_layer_exit(42), Some(4));
+}
+
+#[test]
+fn parses_inkling2_dflash2_and_qwen35_dflash_v1_configs() {
+    let inkling_json = br#"{
+        "architectures": ["DFlash2DraftModel"],
+        "dflash_config": {
+            "block_size": 8,
+            "conv_group_size": 16,
+            "conv_kernel_size": 2,
+            "final_logit_softcapping": 30.0,
+            "mask_token_id": 200056,
+            "selector_rank": 256,
+            "selector_softcap_mode": "after_correction",
+            "selector_top_k": 16,
+            "target_layer_ids": [5, 23, 41, 48]
+        },
+        "head_dim": 128,
+        "hidden_size": 2304,
+        "intermediate_size": 6912,
+        "is_causal": false,
+        "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention"],
+        "num_attention_heads": 32,
+        "num_hidden_layers": 5,
+        "num_key_value_heads": 8,
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": { "rope_theta": 10000.0 },
+        "sliding_window": 2048,
+        "vocab_size": 201024
+    }"#;
+    let ink_target = DFlash2TargetInfo {
+        hidden_size: 2304,
+        vocab_size: 201_024,
+        valid_vocab_size: 200_064,
+        num_hidden_layers: 48,
+        allow_final_norm_tap: true,
+    };
+    let ink =
+        DFlash2Config::from_json(inkling_json, ink_target).expect("parse inkling2");
+    assert!(ink.is_v2);
+    assert!(ink.has_conv());
+    assert!(ink.has_selector());
+    assert!(!ink.has_full_attention());
+    assert_eq!(ink.valid_vocab_size, 200_064);
+    assert_eq!(ink.final_logit_softcapping, 30.0);
+    assert_eq!(ink.softcap_mode, SoftcapMode::AfterCorrection);
+    assert_eq!(ink.target_layer_ids, vec![5, 23, 41, 48]);
+    assert_eq!(ink.attn_block_len(3), 8);
+
+    let q35_4b_json = br#"{
+        "architectures": ["DFlashDraftModel"],
+        "dflash_config": {
+            "block_size": 16,
+            "mask_token_id": 248077,
+            "target_layer_ids": [1, 5, 9, 13, 17, 21, 25, 29]
+        },
+        "head_dim": 128,
+        "hidden_size": 2560,
+        "intermediate_size": 9216,
+        "layer_types": [
+            "sliding_attention", "sliding_attention", "sliding_attention",
+            "sliding_attention", "sliding_attention", "full_attention"
+        ],
+        "num_attention_heads": 32,
+        "num_hidden_layers": 6,
+        "num_key_value_heads": 8,
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": { "rope_theta": 10000000 },
+        "sliding_window": 4096,
+        "vocab_size": 248320
+    }"#;
+    let q35_target = DFlash2TargetInfo {
+        hidden_size: 2560,
+        vocab_size: 248_320,
+        valid_vocab_size: 248_320,
+        num_hidden_layers: 32,
+        allow_final_norm_tap: false,
+    };
+    let q35 =
+        DFlash2Config::from_json(q35_4b_json, q35_target).expect("parse qwen35-4b");
+    assert!(!q35.is_v2);
+    assert!(!q35.has_conv());
+    assert!(!q35.has_selector());
+    assert!(q35.has_full_attention());
+    assert_eq!(q35.max_drafts(), 15);
+    assert_eq!(q35.attn_block_len(7), 8);
+    assert_eq!(q35.attn_block_len(15), 16);
+    assert_eq!(q35.layer_is_causal, vec![true, true, true, true, true, false]);
+    assert_eq!(
+        q35.layer_sliding_window,
+        vec![Some(4096), Some(4096), Some(4096), Some(4096), Some(4096), None]
+    );
+    assert_eq!(q35.ring_slots, 8192);
 }
 
 #[test]
@@ -238,6 +333,7 @@ fn rng_counter_is_monotonic_across_calls() {
     let state = DFlash2State {
         k_rings: Vec::new(),
         v_rings: Vec::new(),
+        layer_ring_slots: Vec::new(),
         ring_slots: 4096,
         window: 2048,
         rng_counter: std::cell::Cell::new(0),

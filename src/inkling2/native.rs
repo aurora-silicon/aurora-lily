@@ -124,8 +124,9 @@ impl StMapped {
 
 /// Reads an F32 or BF16 tensor from `ckpt` into a `Vec<f32>`.
 fn read_f32_vec(ckpt: &Checkpoint, name: &str) -> Result<Vec<f32>> {
-    let meta =
-        ckpt.meta(name).with_context(|| format!("safetensors missing tensor {name}"))?;
+    let meta = ckpt
+        .meta(name)
+        .with_context(|| format!("safetensors missing tensor {name}"))?;
     let raw = ckpt.read(name)?;
     match meta.dtype {
         SafetensorsDType::F32 => {
@@ -144,7 +145,9 @@ fn read_f32_vec(ckpt: &Checkpoint, name: &str) -> Result<Vec<f32>> {
             }
             Ok(out)
         }
-        ref other => anyhow::bail!("tensor {name} has dtype {other:?}, expected F32/BF16"),
+        ref other => {
+            anyhow::bail!("tensor {name} has dtype {other:?}, expected F32/BF16")
+        }
     }
 }
 
@@ -170,8 +173,9 @@ fn expect_meta<'a>(
     dtype: SafetensorsDType,
     shape: &[usize],
 ) -> Result<&'a TensorMeta> {
-    let meta =
-        ckpt.meta(name).with_context(|| format!("safetensors missing tensor {name}"))?;
+    let meta = ckpt
+        .meta(name)
+        .with_context(|| format!("safetensors missing tensor {name}"))?;
     ensure!(
         meta.dtype == dtype,
         "tensor {name} has dtype {:?}, expected {dtype:?}",
@@ -232,7 +236,10 @@ pub(crate) fn repack_nvfp4_experts(
     );
     let w_row_bytes = cols / 2;
     let s_row_bytes = cols / 16;
-    ensure!(w_u8.len() == n_expert * n_rows * w_row_bytes, "NVFP4 weight byte len mismatch");
+    ensure!(
+        w_u8.len() == n_expert * n_rows * w_row_bytes,
+        "NVFP4 weight byte len mismatch"
+    );
     ensure!(
         scale_fp8.len() == n_expert * n_rows * s_row_bytes,
         "NVFP4 scale byte len mismatch"
@@ -348,7 +355,8 @@ fn quantize_bf16_bytes_to_q4_0(
             let mut max_signed = 0.0f32;
             let base = b * 64;
             for j in 0..32 {
-                let bits = u16::from_le_bytes([s_row[base + 2 * j], s_row[base + 2 * j + 1]]);
+                let bits =
+                    u16::from_le_bytes([s_row[base + 2 * j], s_row[base + 2 * j + 1]]);
                 let v = bf16::from_bits(bits).to_f32();
                 vals[j] = v;
                 let av = v.abs();
@@ -384,10 +392,41 @@ pub(super) fn quantize_bf16_to_q4_0(
     ctx: &MetalContext,
     w: &QWeight,
 ) -> Result<(QWeight, Buffer)> {
-    ensure!(w.ty == GgmlType::Bf16, "quantize_bf16_to_q4_0 expects Bf16, got {:?}", w.ty);
+    ensure!(
+        w.ty == GgmlType::Bf16,
+        "quantize_bf16_to_q4_0 expects Bf16, got {:?}",
+        w.ty
+    );
     // SAFETY: `w.t` is host-visible unified/mapped memory and the GPU is idle during load.
-    let src = unsafe { std::slice::from_raw_parts(w.t.contents_ptr(), w.rows * w.row_bytes) };
+    let src =
+        unsafe { std::slice::from_raw_parts(w.t.contents_ptr(), w.rows * w.row_bytes) };
     quantize_bf16_bytes_to_q4_0(ctx, src, w.cols, w.rows, w.row_bytes)
+}
+
+/// Quantizes a BF16 `[rows, cols]` row-major weight matrix into `GgmlType::Q8_0`
+/// (34 bytes per 32 values) for single-pass wide (`m=1..=8`) DFlash2 draft LM
+/// head projection via `qwen_gguf::gemv_sets`. Verification still uses exact
+/// `output`.
+pub(super) fn quantize_bf16_to_q8_0(
+    ctx: &MetalContext,
+    w: &QWeight,
+) -> Result<(QWeight, Buffer)> {
+    ensure!(
+        w.ty == GgmlType::Bf16,
+        "quantize_bf16_to_q8_0 expects Bf16, got {:?}",
+        w.ty
+    );
+    ensure!(
+        w.row_bytes == w.cols * 2,
+        "quantize_bf16_to_q8_0 expects contiguous BF16 rows"
+    );
+    // SAFETY: `w.t` is host-visible unified/mapped memory and the GPU is idle during load.
+    let src =
+        unsafe { std::slice::from_raw_parts(w.t.contents_ptr(), w.rows * w.row_bytes) };
+    let out = crate::dflash2::quantize_bf16_to_q8_0(src, w.rows, w.cols);
+    let buf = ctx.new_buffer_with_bytes(&out)?;
+    let t = Tensor::from_buffer(buf.clone(), &[out.len()], DType::I8)?;
+    Ok((QWeight::new(t, GgmlType::Q8_0, w.cols, w.rows)?, buf))
 }
 
 /// Repacks Thinking Machines native MXFP8 experts (`F8_E4M3 [E, N, K]` +
@@ -429,43 +468,45 @@ pub(crate) fn repack_mxfp8_to_q8_0_experts(
     let mut out = vec![0u8; n_expert * n_rows * out_row_bytes];
     let half_rows = n_rows / 2;
 
-    out.par_chunks_exact_mut(out_row_bytes).enumerate().for_each(|(global_row, dst_row)| {
-        let e = global_row / n_rows;
-        let out_r = global_row % n_rows;
-        let src_r = if deinterleave_gu {
-            if out_r < half_rows { 2 * out_r } else { 2 * (out_r - half_rows) + 1 }
-        } else {
-            out_r
-        };
-        let src_idx = e * n_rows + src_r;
-        let w_row = &w_fp8[src_idx * cols..(src_idx + 1) * cols];
-        let s_row = &scale_u8[src_idx * s_row_bytes..(src_idx + 1) * s_row_bytes];
+    out.par_chunks_exact_mut(out_row_bytes).enumerate().for_each(
+        |(global_row, dst_row)| {
+            let e = global_row / n_rows;
+            let out_r = global_row % n_rows;
+            let src_r = if deinterleave_gu {
+                if out_r < half_rows { 2 * out_r } else { 2 * (out_r - half_rows) + 1 }
+            } else {
+                out_r
+            };
+            let src_idx = e * n_rows + src_r;
+            let w_row = &w_fp8[src_idx * cols..(src_idx + 1) * cols];
+            let s_row = &scale_u8[src_idx * s_row_bytes..(src_idx + 1) * s_row_bytes];
 
-        let mut vals = [0.0f32; 32];
-        for b in 0..blocks_per_row {
-            let sc = e8m0_lut[usize::from(s_row[b])];
-            let src = &w_row[b * 32..(b + 1) * 32];
-            let mut amax = 0.0f32;
-            for i in 0..32 {
-                let v = fp8_lut[usize::from(src[i])] * sc;
-                vals[i] = v;
-                let av = v.abs();
-                if av > amax {
-                    amax = av;
+            let mut vals = [0.0f32; 32];
+            for b in 0..blocks_per_row {
+                let sc = e8m0_lut[usize::from(s_row[b])];
+                let src = &w_row[b * 32..(b + 1) * 32];
+                let mut amax = 0.0f32;
+                for i in 0..32 {
+                    let v = fp8_lut[usize::from(src[i])] * sc;
+                    vals[i] = v;
+                    let av = v.abs();
+                    if av > amax {
+                        amax = av;
+                    }
+                }
+                let d = amax / 127.0;
+                let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                let dst = &mut dst_row[b * 34..(b + 1) * 34];
+                let db = f16::from_f32(d).to_bits().to_le_bytes();
+                dst[0] = db[0];
+                dst[1] = db[1];
+                for i in 0..32 {
+                    let q = (vals[i] * inv).round().clamp(-127.0, 127.0) as i8;
+                    dst[2 + i] = q as u8;
                 }
             }
-            let d = amax / 127.0;
-            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
-            let dst = &mut dst_row[b * 34..(b + 1) * 34];
-            let db = f16::from_f32(d).to_bits().to_le_bytes();
-            dst[0] = db[0];
-            dst[1] = db[1];
-            for i in 0..32 {
-                let q = (vals[i] * inv).round().clamp(-127.0, 127.0) as i8;
-                dst[2 + i] = q as u8;
-            }
-        }
-    });
+        },
+    );
 
     Ok(out)
 }
@@ -488,7 +529,12 @@ fn load_expert_pair(
     match meta.dtype {
         SafetensorsDType::U8 => {
             // Native NVFP4 (layers 0..20).
-            expect_meta(ckpt, &w_name, SafetensorsDType::U8, &[n_expert, n_rows, cols / 2])?;
+            expect_meta(
+                ckpt,
+                &w_name,
+                SafetensorsDType::U8,
+                &[n_expert, n_rows, cols / 2],
+            )?;
             expect_meta(
                 ckpt,
                 &s_name,
@@ -497,8 +543,14 @@ fn load_expert_pair(
             )?;
             let w_u8 = ckpt.read(&w_name)?;
             let s_fp8 = ckpt.read(&s_name)?;
-            let packed =
-                repack_nvfp4_experts(&w_u8, &s_fp8, n_expert, n_rows, cols, deinterleave_gu)?;
+            let packed = repack_nvfp4_experts(
+                &w_u8,
+                &s_fp8,
+                n_expert,
+                n_rows,
+                cols,
+                deinterleave_gu,
+            )?;
             let buf = ctx.new_buffer_with_bytes(&packed)?;
             let t = Tensor::from_buffer(buf.clone(), &[packed.len()], DType::I8)?;
             let qw = QWeight::new(t, GgmlType::Nvfp4, cols, n_expert * n_rows)?;
@@ -519,7 +571,12 @@ fn load_expert_pair(
         }
         SafetensorsDType::F8E4M3 => {
             // Native MXFP8 (layers 20..24) -> Q8_0.
-            expect_meta(ckpt, &w_name, SafetensorsDType::F8E4M3, &[n_expert, n_rows, cols])?;
+            expect_meta(
+                ckpt,
+                &w_name,
+                SafetensorsDType::F8E4M3,
+                &[n_expert, n_rows, cols],
+            )?;
             expect_meta(
                 ckpt,
                 &s_name,
@@ -641,7 +698,11 @@ pub(super) fn load_model(ctx: &MetalContext, dir: &Path) -> Result<Inkling2Model
         } else {
             let flip_t = |name: &str| -> Result<Tensor> {
                 let raw = read_f32_vec(&ckpt, name)?;
-                ensure!(raw.len() == n_conv * kw, "{name} len {} != {n_conv}*{kw}", raw.len());
+                ensure!(
+                    raw.len() == n_conv * kw,
+                    "{name} len {} != {n_conv}*{kw}",
+                    raw.len()
+                );
                 let mut dst = vec![0.0f32; kw * n_conv];
                 for c in 0..kw {
                     for tap in 0..n_conv {
@@ -653,7 +714,8 @@ pub(super) fn load_model(ctx: &MetalContext, dir: &Path) -> Result<Inkling2Model
             (flip_t(&p("attn.k_sconv.static_w"))?, flip_t(&p("attn.v_sconv.static_w"))?)
         };
 
-        let loop_core = if cfg.loop_count > 1 && i >= cfg.loop_start && i < cfg.loop_end {
+        let loop_core = if cfg.loop_count > 1 && i >= cfg.loop_start && i < cfg.loop_end
+        {
             let (res_q, kv_q) =
                 loop_queries.as_ref().context("missing cross-pass loop queries")?;
             let c = i - cfg.loop_start;
@@ -669,8 +731,16 @@ pub(super) fn load_model(ctx: &MetalContext, dir: &Path) -> Result<Inkling2Model
             let ctrl = [0, 1, 2, 3].map(|m| {
                 let cn = ctrl_names[m];
                 Ok::<_, anyhow::Error>(LoopCtrlW {
-                    down: st.bf16_qweight(&p(&format!("controllers.{cn}.down_weight")), 2 * h, rank)?,
-                    gain: st.bf16_qweight(&p(&format!("controllers.{cn}.gain_weight")), rank, h)?,
+                    down: st.bf16_qweight(
+                        &p(&format!("controllers.{cn}.down_weight")),
+                        2 * h,
+                        rank,
+                    )?,
+                    gain: st.bf16_qweight(
+                        &p(&format!("controllers.{cn}.gain_weight")),
+                        rank,
+                        h,
+                    )?,
                     forget: st.bf16_qweight(
                         &p(&format!("controllers.{cn}.forget_weight")),
                         rank,
@@ -741,7 +811,12 @@ pub(super) fn load_model(ctx: &MetalContext, dir: &Path) -> Result<Inkling2Model
             wv: st.bf16_qweight(&p("attn.wv_dv.weight"), h, kw)?,
             wo: st.bf16_qweight(&p("attn.wo_ud.weight"), qw, h)?,
             attn_gate: st.bf16_qweight(&p("attn.gate_attn.weight"), h, qw)?,
-            attn_q_clip: load_f32_gpu(ctx, &ckpt, &p("attn.q_l2_clip.scale"), &[nh, hd])?,
+            attn_q_clip: load_f32_gpu(
+                ctx,
+                &ckpt,
+                &p("attn.q_l2_clip.scale"),
+                &[nh, hd],
+            )?,
             attn_sink_proj: st.bf16_qweight(&p("attn.attn_sink_proj.weight"), h, nh)?,
             attn_rel: st.bf16_qweight(&p("attn.wr_du.weight"), h, nh * cfg.rel_len)?,
             attn_rel_bias,
@@ -754,17 +829,35 @@ pub(super) fn load_model(ctx: &MetalContext, dir: &Path) -> Result<Inkling2Model
             attn_k_conv,
             attn_v_conv,
             attn_k_conv_proj: if !is_swa {
-                Some(st.bf16_qweight(&p("attn.k_sconv.weight_proj"), h, n_conv * nkv)?)
+                Some(st.bf16_qweight(
+                    &p("attn.k_sconv.weight_proj"),
+                    h,
+                    n_conv * nkv,
+                )?)
             } else {
                 None
             },
             attn_v_conv_proj: if !is_swa {
-                Some(st.bf16_qweight(&p("attn.v_sconv.weight_proj"), h, n_conv * nkv)?)
+                Some(st.bf16_qweight(
+                    &p("attn.v_sconv.weight_proj"),
+                    h,
+                    n_conv * nkv,
+                )?)
             } else {
                 None
             },
-            attn_post_conv: load_f32_gpu(ctx, &ckpt, &p("attn_sconv.weight"), &[h, n_conv])?,
-            ffn_post_conv: load_f32_gpu(ctx, &ckpt, &p("mlp_sconv.weight"), &[h, n_conv])?,
+            attn_post_conv: load_f32_gpu(
+                ctx,
+                &ckpt,
+                &p("attn_sconv.weight"),
+                &[h, n_conv],
+            )?,
+            ffn_post_conv: load_f32_gpu(
+                ctx,
+                &ckpt,
+                &p("mlp_sconv.weight"),
+                &[h, n_conv],
+            )?,
             attn_res_query,
             ffn_res_query: load_f32_gpu(
                 ctx,
@@ -807,6 +900,7 @@ pub(super) fn load_model(ctx: &MetalContext, dir: &Path) -> Result<Inkling2Model
         memory_limit: None,
         fitted_context: None,
         dspark: None,
+        dflash2: None,
         drafts: 0,
         vision: None,
         #[cfg(target_os = "linux")]
@@ -826,8 +920,8 @@ pub(super) fn load_dspark(
         .with_context(|| format!("{} has no parent directory", mtp_path.display()))?;
     let cfg_bytes = std::fs::read(dir.join("config.json"))
         .with_context(|| format!("reading {}/config.json", dir.display()))?;
-    let root: serde_json::Value =
-        serde_json::from_slice(&cfg_bytes).context("parsing config.json for mtp_config")?;
+    let root: serde_json::Value = serde_json::from_slice(&cfg_bytes)
+        .context("parsing config.json for mtp_config")?;
     let mc = root.get("mtp_config").context("config.json missing mtp_config")?;
     let cfg = DsparkConfig::from_mtp_json(mc, target)?;
     let head_dim = cfg.head_dim;
@@ -853,7 +947,8 @@ pub(super) fn load_dspark(
         st.bf16_qweight("markov_head.markov_w1.weight", rank, target.vocab_padded)?;
     let joint_proj =
         st.bf16_qweight("markov_head.rnn_proj.weight", 2 * rank + 2 * h, 3 * rank)?;
-    let joint_proj_b = load_f32_gpu(ctx, &ckpt, "markov_head.rnn_proj.bias", &[3 * rank])?;
+    let joint_proj_b =
+        load_f32_gpu(ctx, &ckpt, "markov_head.rnn_proj.bias", &[3 * rank])?;
     let hidden_out = st.bf16_qweight("markov_head.hidden_out.weight", rank, h)?;
     let hidden_out_b = load_f32_gpu(ctx, &ckpt, "markov_head.hidden_out.bias", &[h])?;
 
@@ -890,10 +985,25 @@ pub(super) fn load_dspark(
         let p = |s: &str| format!("layers.{i}.{s}");
         layers.push(DsparkLayerW {
             attn_norm: load_f32_gpu(ctx, &ckpt, &p("input_layernorm.weight"), &[h])?,
-            ffn_norm: load_f32_gpu(ctx, &ckpt, &p("post_attention_layernorm.weight"), &[h])?,
+            ffn_norm: load_f32_gpu(
+                ctx,
+                &ckpt,
+                &p("post_attention_layernorm.weight"),
+                &[h],
+            )?,
             dflare_norm: load_f32_gpu(ctx, &ckpt, &p("dflare_norm.weight"), &[h])?,
-            q_norm: load_f32_gpu(ctx, &ckpt, &p("self_attn.q_norm.weight"), &[head_dim])?,
-            k_norm: load_f32_gpu(ctx, &ckpt, &p("self_attn.k_norm.weight"), &[head_dim])?,
+            q_norm: load_f32_gpu(
+                ctx,
+                &ckpt,
+                &p("self_attn.q_norm.weight"),
+                &[head_dim],
+            )?,
+            k_norm: load_f32_gpu(
+                ctx,
+                &ckpt,
+                &p("self_attn.k_norm.weight"),
+                &[head_dim],
+            )?,
             k_ctx_norm: load_f32_gpu(
                 ctx,
                 &ckpt,
@@ -1029,8 +1139,9 @@ mod tests {
                 mag | sgn
             })
             .collect();
-        let scale_u8: Vec<u8> =
-            (0..e * n_rows * (cols / 32)).map(|_| rng.gen_range(120u8..132u8)).collect();
+        let scale_u8: Vec<u8> = (0..e * n_rows * (cols / 32))
+            .map(|_| rng.gen_range(120u8..132u8))
+            .collect();
 
         let packed =
             repack_mxfp8_to_q8_0_experts(&w_fp8, &scale_u8, e, n_rows, cols, true)
@@ -1089,9 +1200,8 @@ mod tests {
 
     #[test]
     fn nvfp4_outer_scales_reject_non_finite_and_invalid_values() {
-        let ok =
-            compute_nvfp4_outer_scales(&[0.0, 12.0], &[6.0], 2, "amax", "denom")
-                .unwrap();
+        let ok = compute_nvfp4_outer_scales(&[0.0, 12.0], &[6.0], 2, "amax", "denom")
+            .unwrap();
         assert_eq!(ok, vec![0.0, 2.0]);
         assert!(
             compute_nvfp4_outer_scales(&[f32::NAN, 1.0], &[6.0], 2, "a", "d").is_err()
@@ -1111,7 +1221,8 @@ mod tests {
                 .is_err()
         );
         assert!(
-            compute_nvfp4_outer_scales(&[f32::MAX, 1.0], &[1e-30], 2, "a", "d").is_err()
+            compute_nvfp4_outer_scales(&[f32::MAX, 1.0], &[1e-30], 2, "a", "d")
+                .is_err()
         );
     }
 }

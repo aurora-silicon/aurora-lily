@@ -771,14 +771,13 @@ fn dflash2_topk16_and_selector_match_cpu_ref() {
         &pass,
         &cand_ids,
         &cand_vals,
-        &h_proj,
-        &pred_cb,
-        &succ_cb,
+        Some((&h_proj, &pred_cb, &succ_cb)),
         &block_ids,
         &out_greedy,
         &out_probs,
         &dists_greedy,
         rows,
+        vocab,
         rank,
         top_k,
         0.0,
@@ -787,6 +786,7 @@ fn dflash2_topk16_and_selector_match_cpu_ref() {
         0.0,
         1.0,
         0.0,
+        false,
         0,
         0,
     )
@@ -893,14 +893,13 @@ fn dflash2_topk16_and_selector_match_cpu_ref() {
         &pass,
         &cand_ids,
         &cand_vals,
-        &h_proj,
-        &pred_cb,
-        &succ_cb,
+        Some((&h_proj, &pred_cb, &succ_cb)),
         &block_ids,
         &out_samp,
         &out_probs,
         &dists_samp,
         rows,
+        vocab,
         rank,
         top_k,
         1.0,
@@ -909,6 +908,7 @@ fn dflash2_topk16_and_selector_match_cpu_ref() {
         0.0,
         1.0,
         0.0,
+        false,
         42,
         7,
     )
@@ -938,14 +938,13 @@ fn dflash2_topk16_and_selector_match_cpu_ref() {
         &pass,
         &cand_ids,
         &cand_vals,
-        &h_proj,
-        &pred_cb,
-        &succ_cb,
+        Some((&h_proj, &pred_cb, &succ_cb)),
         &block_ids,
         &out_filt,
         &out_probs,
         &dists_filt,
         rows,
+        vocab,
         rank,
         top_k,
         1.0,
@@ -954,6 +953,7 @@ fn dflash2_topk16_and_selector_match_cpu_ref() {
         0.10,
         1.0,
         0.0,
+        false,
         42,
         7,
     )
@@ -1014,5 +1014,103 @@ fn dflash2_topk16_and_selector_match_cpu_ref() {
             assert_eq!(got_c_ids[r * top_k + k], pairs[k].1, "compact row {r} k={k}");
             assert_eq!(got_c_vals[r * top_k + k], pairs[k].0, "compact row {r} k={k}");
         }
+    }
+
+    // Verify DFlash v1 selector-less mode (`rank = 0`, greedy + sampled) and
+    // DFlash2 `softcap_after = true` mode (Inkling 2 Mini `final_logit_softcapping = 30.0`).
+    let out_v1 = Tensor::zeros(&ctx, &[rows], DType::U32).unwrap();
+    let probs_v1 = Tensor::zeros(&ctx, &[rows], DType::F32).unwrap();
+    let dists_v1 = DraftDists::new(&ctx, rows).unwrap();
+    let pass = ctx.begin().unwrap();
+    // Restore full top-16 candidates into cand_ids / cand_vals first.
+    topk16_f32(
+        &ctx,
+        &pass,
+        &logits,
+        &part_vals,
+        &part_ids,
+        &cand_vals,
+        &cand_ids,
+        rows,
+        vocab,
+        top_k,
+        TopkLayout::Full,
+    )
+    .unwrap();
+    selector_bf16(
+        &ctx, &pass, &cand_ids, &cand_vals, None, &block_ids, &out_v1, &probs_v1,
+        &dists_v1, rows, vocab, 0, top_k, 0.0, 0, 1.0, 0.0, 1.0, 0.0, false, 0, 0,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    let got_v1 = out_v1.to_u32().unwrap();
+    for r in 0..rows {
+        assert_eq!(got_v1[r], got_ids[r * top_k], "v1 greedy row {r}");
+    }
+
+    // Check `softcap_after = true` matches `cap * tanh((u + tr) / cap)` against CPU ref.
+    let cap = 3.0f32; // small cap so before-vs-after softcap differs measurably
+    let out_sc_after = Tensor::zeros(&ctx, &[rows], DType::U32).unwrap();
+    let probs_sc_after = Tensor::zeros(&ctx, &[rows], DType::F32).unwrap();
+    let dists_sc_after = DraftDists::new(&ctx, rows).unwrap();
+    let pass = ctx.begin().unwrap();
+    selector_bf16(
+        &ctx,
+        &pass,
+        &cand_ids,
+        &cand_vals,
+        Some((&h_proj, &pred_cb, &succ_cb)),
+        &block_ids,
+        &out_sc_after,
+        &probs_sc_after,
+        &dists_sc_after,
+        rows,
+        vocab,
+        rank,
+        top_k,
+        0.0,
+        0,
+        1.0,
+        0.0,
+        1.0,
+        cap,
+        true,
+        0,
+        0,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    let got_sc_toks = out_sc_after.to_u32().unwrap();
+    let got_sc_probs = probs_sc_after.to_f32().unwrap();
+    let mut prev_sc = anchor as usize;
+    for e in 0..rows {
+        let mut scores = vec![0.0f32; top_k];
+        let mut best_c = 0usize;
+        let mut best_s = f32::NEG_INFINITY;
+        for c in 0..top_k {
+            let cid = got_ids[e * top_k + c] as usize;
+            let mut dot = 0.0f32;
+            for i in 0..rank {
+                dot += pred_cb_v[prev_sc * rank + i]
+                    * h_proj_v[e * rank + i]
+                    * succ_cb_v[cid * rank + i];
+            }
+            let s = ((got_vals[e * top_k + c] + dot) / cap).tanh() * cap;
+            scores[c] = s;
+            if s > best_s {
+                best_s = s;
+                best_c = c;
+            }
+        }
+        let exp_tok = got_ids[e * top_k + best_c];
+        assert_eq!(got_sc_toks[e], exp_tok, "softcap_after row {e}");
+        let sum_e: f32 = scores.iter().map(|&s| (s - best_s).exp()).sum();
+        assert!(
+            (got_sc_probs[e] - 1.0 / sum_e).abs() < 1e-4,
+            "softcap_after prob row {e}: got {} exp {}",
+            got_sc_probs[e],
+            1.0 / sum_e
+        );
+        prev_sc = exp_tok as usize;
     }
 }

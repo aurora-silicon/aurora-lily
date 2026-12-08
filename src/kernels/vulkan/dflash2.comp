@@ -781,6 +781,7 @@ void main() {
     const uint sample_top_k = arg_u32(22);
     const float sample_top_p = arg_f32(23);
     const float sample_min_p = arg_f32(24);
+    const uint softcap_after = arg_u32(25);
 
     if (tid == 0u) {
         sel_prev_tok = block_ids.v[0];
@@ -788,34 +789,40 @@ void main() {
     barrier();
 
     for (uint e = 0u; e < num_pred; ++e) {
-        const uint prev_tok = sel_prev_tok;
-        const bool prev_ok = prev_tok < vocab_size;
-        U16 pred_row = U16(pred_cb_base + 2ul * uint64_t(prev_ok ? prev_tok : 0u) * uint64_t(rank));
-        U16 hp_row = U16(h_proj_base + 2ul * uint64_t(e) * uint64_t(rank));
-        for (uint i = tid; i < rank; i += 256u) {
-            sel_pred[i] = prev_ok ? (bf16_value(pred_row.v[i]) * bf16_value(hp_row.v[i])) : 0.0;
+        if (rank > 0u) {
+            const uint prev_tok = sel_prev_tok;
+            const bool prev_ok = prev_tok < vocab_size;
+            U16 pred_row = U16(pred_cb_base + 2ul * uint64_t(prev_ok ? prev_tok : 0u) * uint64_t(rank));
+            U16 hp_row = U16(h_proj_base + 2ul * uint64_t(e) * uint64_t(rank));
+            for (uint i = tid; i < rank; i += 256u) {
+                sel_pred[i] = prev_ok ? (bf16_value(pred_row.v[i]) * bf16_value(hp_row.v[i])) : 0.0;
+            }
+            barrier();
         }
-        barrier();
 
         // 8 subgroups score up to 32 candidates (stride 8 across subgroups).
         for (uint c = sg; c < top_k; c += 8u) {
             const uint cid = cand_ids.v[e * top_k + c];
             const bool cid_ok = cid < vocab_size;
-            U16 succ_row = U16(succ_cb_base + 2ul * uint64_t(cid_ok ? cid : 0u) * uint64_t(rank));
             float acc = 0.0;
-            if (cid_ok) {
+            if (rank > 0u && cid_ok) {
+                U16 succ_row = U16(succ_cb_base + 2ul * uint64_t(cid) * uint64_t(rank));
                 for (uint i = lane; i < rank; i += 32u) {
                     acc += sel_pred[i] * bf16_value(succ_row.v[i]);
                 }
             }
-            const float tr = subgroupAdd(acc);
+            const float tr = (rank > 0u) ? subgroupAdd(acc) : 0.0;
             if (lane == 0u) {
                 if (cid_ok) {
                     float u = cand_vals.v[e * top_k + c] * output_mult;
-                    if (softcap > 0.0) {
+                    if (softcap > 0.0 && softcap_after == 0u) {
                         u = tanh(u / softcap) * softcap;
                     }
-                    sel_scores[c] = u + tr;
+                    float s = u + tr;
+                    if (softcap > 0.0 && softcap_after != 0u) {
+                        s = tanh(s / softcap) * softcap;
+                    }
+                    sel_scores[c] = s;
                 } else {
                     sel_scores[c] = -1.0 / 0.0;
                 }
