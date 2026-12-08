@@ -113,10 +113,7 @@ fn g16_gemv_name(
     let (t, rows_per_tg, tg_threads) = match ty {
         GgmlType::Q4K if k.is_multiple_of(256) => (0, 32, 256),
         GgmlType::Q5K if k.is_multiple_of(256) => (1, 32, 256),
-        GgmlType::Q6K if k.is_multiple_of(256) => {
-            let tg = if (2..=4).contains(&m) { 128 } else { 256 };
-            (2, 32, tg)
-        }
+        GgmlType::Q6K if k.is_multiple_of(256) => (2, 32, 256),
         GgmlType::Q8_0 if k.is_multiple_of(32) && shader_int8 => {
             let (rows, tg) = if m <= 4 { (8, 128) } else { (16, 256) };
             (6, rows, tg)
