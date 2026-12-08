@@ -542,11 +542,14 @@ impl DFlash2Config {
             .max(self.num_attention_heads * self.head_dim);
         // `gemm_q8_0_i8_scratch_bytes(m, k)` needs ~m*k + overhead bytes
         // (~m*k/2 + m*16 BF16 elements); keep >= 16M BF16 (32 MiB) or exact fit.
+        #[cfg(target_os = "linux")]
         let i8_bytes = crate::kernels::qwen_gguf::gemm_q8_0_i8_scratch_bytes(
             max_prefill_rows.max(self.block_size),
             max_k,
         )
         .unwrap_or(0);
+        #[cfg(not(target_os = "linux"))]
+        let i8_bytes = 0usize;
         (i8_bytes.div_ceil(2)).max(64 * 1024)
     }
 
@@ -1999,6 +2002,10 @@ pub struct DFlash2State {
     /// Power-of-two slot capacity per layer (`cfg.ring_slots` for sliding
     /// layers; grows dynamically for `full_attention` layers).
     pub layer_ring_slots: Vec<usize>,
+    /// True for each layer whose KV ring is full-attention (no sliding window).
+    layer_is_full: Vec<bool>,
+    num_key_value_heads: usize,
+    head_dim: usize,
     pub ring_slots: usize,
     pub window: usize,
     /// Monotonic per-session draft RNG counter so rejected proposals,
@@ -2034,6 +2041,7 @@ impl DFlash2State {
         let mut k_rings = Vec::with_capacity(cfg.num_hidden_layers);
         let mut v_rings = Vec::with_capacity(cfg.num_hidden_layers);
         let mut layer_ring_slots = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut layer_is_full = Vec::with_capacity(cfg.num_hidden_layers);
         for &win in &cfg.layer_sliding_window {
             let slots = if win.is_some() { cfg.ring_slots } else { full_slots };
             k_rings.push(Tensor::zeros(
@@ -2047,11 +2055,15 @@ impl DFlash2State {
                 DType::BF16,
             )?);
             layer_ring_slots.push(slots);
+            layer_is_full.push(win.is_none());
         }
         Ok(Self {
             k_rings,
             v_rings,
             layer_ring_slots,
+            layer_is_full,
+            num_key_value_heads: cfg.num_key_value_heads,
+            head_dim: cfg.head_dim,
             ring_slots: cfg.ring_slots,
             window: cfg.sliding_window,
             rng_counter: std::cell::Cell::new(0),
@@ -2060,31 +2072,30 @@ impl DFlash2State {
 
     /// Grows any `full_attention` layer KV buffer so `tokens` context positions
     /// fit without wrapping, preserving existing entries `0..pos`.
-    pub fn ensure_full_capacity(
+    pub fn ensure_full_capacity_for_pos(
         &mut self,
         ctx: &MetalContext,
-        cfg: &DFlash2Config,
         tokens: usize,
         pos: usize,
     ) -> Result<()> {
-        if !cfg.has_full_attention() {
+        if !self.layer_is_full.iter().any(|&f| f) {
             return Ok(());
         }
         let need = ring_slots_for_window(tokens)?;
-        let row_bytes = cfg.num_key_value_heads * cfg.head_dim * 2;
+        let row_bytes = self.num_key_value_heads * self.head_dim * 2;
         let copy_len = pos * row_bytes;
-        for (l, &win) in cfg.layer_sliding_window.iter().enumerate() {
-            if win.is_some() || self.layer_ring_slots[l] >= need {
+        for (l, &is_full) in self.layer_is_full.iter().enumerate() {
+            if !is_full || self.layer_ring_slots[l] >= need {
                 continue;
             }
             let nk = Tensor::zeros(
                 ctx,
-                &[need, cfg.num_key_value_heads, cfg.head_dim],
+                &[need, self.num_key_value_heads, self.head_dim],
                 DType::BF16,
             )?;
             let nv = Tensor::zeros(
                 ctx,
-                &[need, cfg.num_key_value_heads, cfg.head_dim],
+                &[need, self.num_key_value_heads, self.head_dim],
                 DType::BF16,
             )?;
             if copy_len > 0 {
@@ -2111,6 +2122,18 @@ impl DFlash2State {
             self.layer_ring_slots[l] = need;
         }
         Ok(())
+    }
+
+    /// Grows any `full_attention` layer KV buffer so `tokens` context positions
+    /// fit without wrapping, preserving existing entries `0..pos`.
+    pub fn ensure_full_capacity(
+        &mut self,
+        ctx: &MetalContext,
+        _cfg: &DFlash2Config,
+        tokens: usize,
+        pos: usize,
+    ) -> Result<()> {
+        self.ensure_full_capacity_for_pos(ctx, tokens, pos)
     }
 
     /// Resets the per-generation draft RNG counter at the start of a new
@@ -2177,7 +2200,7 @@ impl DFlash2State {
         snap: &DFlash2Snapshot,
     ) -> Result<()> {
         for (l, src) in snap.k_rings.iter().enumerate() {
-            if self.k_rings[l].byte_len() < src.byte_len() {
+            if self.k_rings[l].byte_len() != src.byte_len() {
                 self.k_rings[l] = Tensor::zeros(ctx, src.shape(), DType::BF16)?;
                 self.v_rings[l] = Tensor::zeros(ctx, src.shape(), DType::BF16)?;
                 self.layer_ring_slots[l] = src.shape()[0];
