@@ -552,6 +552,58 @@ fn multimodal_embedding_requests_parse_preprocess_and_reject_unsafe_inputs() {
     .unwrap();
     let err = prepare_embedding(big_text, &tok, &cfg, &mm).unwrap_err();
     assert!(err.to_string().contains("total tokens"), "{err}");
+
+    // 7. Parallel `Many` tokenization (>= 8 items) matches sequential `Single` identically.
+    let texts: Vec<String> =
+        (0..24).map(|i| format!("sample item {i} hello")).collect();
+    let many_req: EmbeddingRequest =
+        serde_json::from_value(serde_json::json!({ "input": texts })).unwrap();
+    let many_prep = prepare_embedding(many_req, &tok, &cfg, &mm).unwrap();
+    assert_eq!(many_prep.decoded_media_bytes(), 0);
+    let PreparedEmbeddingKind::Tokens(many_seqs) = many_prep.kind else {
+        panic!("expected tokens");
+    };
+    assert_eq!(many_seqs.len(), texts.len());
+    let mut expected_total = 0usize;
+    for (text, got) in texts.iter().zip(&many_seqs) {
+        let single_req: EmbeddingRequest =
+            serde_json::from_value(serde_json::json!({ "input": text })).unwrap();
+        let single_prep = prepare_embedding(single_req, &tok, &cfg, &mm).unwrap();
+        let PreparedEmbeddingKind::Tokens(single_seqs) = single_prep.kind else {
+            panic!("expected single token seq");
+        };
+        assert_eq!(got, &single_seqs[0]);
+        expected_total += got.len();
+    }
+    assert_eq!(many_prep.prompt_tokens, expected_total);
+
+    // 8. Parallel `MixedBatch` reports non-zero decoded media bytes and preserves item order.
+    let batch_req: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "image_max_soft_tokens": 16,
+        "input": [
+            "first text",
+            [{"type": "image_url", "image_url": {"url": png_uri}}],
+            {"content": [{"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}]},
+            [{"type": "image_url", "image_url": {"url": png_uri}}],
+            "last text"
+        ]
+    }))
+    .unwrap();
+    let batch_prep = prepare_embedding(batch_req, &tok, &cfg, &mm).unwrap();
+    assert_eq!(batch_prep.len(), 5);
+    assert!(batch_prep.decoded_media_bytes() > 0);
+    let PreparedEmbeddingKind::Multimodal(batch_items) = batch_prep.kind else {
+        panic!("expected multimodal batch");
+    };
+    assert!(
+        matches!(batch_items[0].parts[0], MultimodalPart::Text(ref s) if s == "first text")
+    );
+    assert!(matches!(batch_items[1].parts[0], MultimodalPart::Image(_)));
+    assert!(matches!(batch_items[2].parts[0], MultimodalPart::Audio(_)));
+    assert!(matches!(batch_items[3].parts[0], MultimodalPart::Image(_)));
+    assert!(
+        matches!(batch_items[4].parts[0], MultimodalPart::Text(ref s) if s == "last text")
+    );
 }
 
 #[test]
@@ -763,7 +815,9 @@ fn gemma4_audio_parts_parse_and_expand_placeholders() {
     .unwrap();
     let items = content.into_items().unwrap();
     assert_eq!(items.len(), 4);
-    assert!(matches!(&items[1], ContentItem::Image(u) if u.starts_with("data:image/png")));
+    assert!(
+        matches!(&items[1], ContentItem::Image(u) if u.starts_with("data:image/png"))
+    );
     assert!(
         matches!(&items[2], ContentItem::Audio { data, format } if data == "AQID" && format.as_deref() == Some("wav"))
     );

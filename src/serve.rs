@@ -64,7 +64,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{
     self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, ensure};
@@ -2031,9 +2031,9 @@ fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy>
     if crate::gguf::is_gguf(model_dir) {
         let g = crate::gguf::Gguf::open(model_dir)?;
         if g.architecture().ok() == Some(crate::gemma4::config::ARCH) {
-            let hidden =
-                g.u64(&format!("{}.embedding_length", crate::gemma4::config::ARCH))?
-                    as usize;
+            let hidden = g
+                .u64(&format!("{}.embedding_length", crate::gemma4::config::ARCH))?
+                as usize;
             if options.vision == VisionMode::Off {
                 return Ok(ImagePolicy {
                     limits,
@@ -2041,7 +2041,7 @@ fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy>
                         "the vision tower is not loaded (--vision off)".to_owned()
                     ),
                     audio_available: Err(
-                        "multimodal towers are not loaded (--vision off)".to_owned()
+                        "multimodal towers are not loaded (--vision off)".to_owned(),
                     ),
                     mode: api::MediaMode::Gemma4 { vision: None, audio: None },
                     memo: Default::default(),
@@ -2056,8 +2056,9 @@ fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy>
             if let Some(p) = mmproj_path {
                 let mg = crate::gguf::Gguf::open(&p)
                     .with_context(|| format!("opening mmproj {}", p.display()))?;
-                let mm_cfg =
-                    crate::embeddinggemma2::mmproj::MmProjConfig::from_gguf(&mg, hidden)?;
+                let mm_cfg = crate::embeddinggemma2::mmproj::MmProjConfig::from_gguf(
+                    &mg, hidden,
+                )?;
                 mm_cfg.validate_gguf(&mg)?;
                 let available = if mm_cfg.vision.is_some() {
                     Ok(())
@@ -2083,10 +2084,11 @@ fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy>
             return Ok(ImagePolicy {
                 limits,
                 available: Err(
-                    "no companion mmproj GGUF found; images are not supported".to_owned()
+                    "no companion mmproj GGUF found; images are not supported"
+                        .to_owned(),
                 ),
                 audio_available: Err(
-                    "no companion mmproj GGUF found; audio is not supported".to_owned()
+                    "no companion mmproj GGUF found; audio is not supported".to_owned(),
                 ),
                 mode: api::MediaMode::Gemma4 { vision: None, audio: None },
                 memo: Default::default(),
@@ -2106,7 +2108,7 @@ fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy>
         limits,
         available,
         audio_available: Err(
-            "this checkpoint carries no audio tower; audio is not supported".to_owned()
+            "this checkpoint carries no audio tower; audio is not supported".to_owned(),
         ),
         mode: api::MediaMode::Qwen4,
         memo: Default::default(),
@@ -2281,9 +2283,74 @@ enum EmbedCmd {
 type EmbedError = (u16, &'static str, String);
 type EmbedResult = std::result::Result<Vec<Vec<f32>>, EmbedError>;
 
+/// In-flight host memory cap across all queued and running decoded embedding
+/// media requests (~1 GiB, matching the single-request media token ceiling).
+const MAX_INFLIGHT_MEDIA_BYTES: usize = 1 << 30;
+
+/// Byte cap on decoded embedding media held between `prepare_embedding` and the
+/// engine finishing the batch. Keeps host memory bounded while letting CPU
+/// decode(N+1) overlap with GPU(N) and concurrent media requests batch cleanly.
+struct DecodedMediaBudget {
+    used: Mutex<usize>,
+    freed: Condvar,
+    limit: usize,
+}
+
+struct MediaMemHeld {
+    budget: Arc<DecodedMediaBudget>,
+    bytes: usize,
+}
+
+impl DecodedMediaBudget {
+    fn new(limit: usize) -> Self {
+        Self { used: Mutex::new(0), freed: Condvar::new(), limit }
+    }
+
+    fn acquire(
+        self: &Arc<Self>,
+        bytes: usize,
+        shutdown: &Shutdown,
+    ) -> Option<MediaMemHeld> {
+        if bytes == 0 {
+            return Some(MediaMemHeld { budget: Arc::clone(self), bytes: 0 });
+        }
+        let mut used = self.used.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if shutdown.requested() {
+                return None;
+            }
+            if *used == 0 || used.saturating_add(bytes) <= self.limit {
+                *used += bytes;
+                return Some(MediaMemHeld { budget: Arc::clone(self), bytes });
+            }
+            let (guard, _) = self
+                .freed
+                .wait_timeout(used, Duration::from_millis(50))
+                .unwrap_or_else(|p| p.into_inner());
+            used = guard;
+        }
+    }
+
+    fn wake(&self) {
+        self.freed.notify_all();
+    }
+}
+
+impl Drop for MediaMemHeld {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        let mut used = self.budget.used.lock().unwrap_or_else(|p| p.into_inner());
+        *used = used.saturating_sub(self.bytes);
+        self.budget.freed.notify_all();
+    }
+}
+
 struct EmbedJob {
     prepared: api::PreparedEmbedding,
     reply: Sender<EmbedResult>,
+    _media_mem: Option<MediaMemHeld>,
 }
 
 struct EmbedFront {
@@ -2300,11 +2367,12 @@ struct EmbedFront {
     api_key: Option<ApiKey>,
     max_body: usize,
     bodies: BodyBudget,
-    /// Held by a media request from decoding until the engine answers, so
-    /// one request's decoded media is in memory at a time.
-    // shortcut: media requests run one at a time, with only CPU time bounding
-    // a decode; budget decoded bytes instead if they need to overlap.
+    /// Serializes active CPU media decoding (which fans out across rayon and may
+    /// spawn ffmpeg), released immediately after `prepare_embedding` so CPU
+    /// decode(N+1) overlaps with GPU(N) while `decoded_media` bounds total
+    /// queued + active host memory.
     media: Mutex<()>,
+    decoded_media: Arc<DecodedMediaBudget>,
     /// The longest sequence the loaded model takes; the engine lowers it
     /// before it is ready.
     max_seq: Arc<AtomicUsize>,
@@ -2633,6 +2701,7 @@ fn run_embeddings(
                             batch_jobs.iter().map(|j| j.prepared.len()).sum();
                         let mut mm_inputs = Vec::with_capacity(total_seqs);
                         let mut meta = Vec::with_capacity(batch_jobs.len());
+                        let mut media_guards = Vec::with_capacity(batch_jobs.len());
                         for job in batch_jobs {
                             let count = job.prepared.len();
                             let dim = job.prepared.dimensions;
@@ -2643,10 +2712,15 @@ fn run_embeddings(
                                 mm_inputs.extend(inputs);
                             }
                             meta.push((count, dim, norm, job.reply));
+                            if let Some(guard) = job._media_mem {
+                                media_guards.push(guard);
+                            }
                         }
                         let res = model
                             .embed_multimodal(&ctx, &mut sc, &mm_inputs, None, false)
                             .map(|(vecs, _)| vecs);
+                        drop(mm_inputs);
+                        drop(media_guards);
                         (res, meta)
                     };
                     let profiles = crate::metal::profile::take();
@@ -2722,10 +2796,12 @@ fn run_embeddings(
             .context("spawning the embedding engine thread")?
     };
 
+    let decoded_media = Arc::new(DecodedMediaBudget::new(MAX_INFLIGHT_MEDIA_BYTES));
     {
         let shutdown = shutdown.clone();
         let lifecycle = lifecycle.clone();
         let jobs = jobs.clone();
+        let decoded_media = decoded_media.clone();
         signals.spawn_handler(move |signal| {
             if shutdown.requested() {
                 eprintln!("second {signal}: exiting now");
@@ -2735,6 +2811,7 @@ fn run_embeddings(
             eprintln!("{signal}: stopping embedding server");
             shutdown.requested.store(true, Ordering::Release);
             lifecycle.set(State::Stopping);
+            decoded_media.wake();
             let _ = jobs.try_send(EmbedCmd::Wake);
             let _ = TcpStream::connect_timeout(
                 &loopback_of(address),
@@ -2763,6 +2840,7 @@ fn run_embeddings(
         max_body,
         bodies: BodyBudget::new(max_body.saturating_mul(BODIES_IN_FLIGHT)),
         media: Mutex::new(()),
+        decoded_media,
         max_seq: max_seq.clone(),
     });
     for stream in listener.incoming() {
@@ -2802,32 +2880,46 @@ fn run_embeddings(
     Ok(())
 }
 
-/// Prepares the request and has the engine embed it. The media lock lives
-/// only here, so no client's reading of an answer holds it.
+/// Prepares the request and has the engine embed it. `front.media` is held only
+/// while decoding (`prepare_embedding`) and reserving space in `decoded_media`,
+/// then dropped before queueing and `rx.recv()` so CPU decode(N+1) overlaps
+/// with GPU(N) and concurrent media requests can batch cleanly.
 fn answer_embedding(
     front: &EmbedFront,
     request: &mut http::Request,
     held: BodyHeld<'_>,
 ) -> std::result::Result<Value, EmbedError> {
     let refused = |status, kind, why: &str| (status, kind, why.to_owned());
-    let mut media = None;
     let parsed = serde_json::from_slice::<api::EmbeddingRequest>(&request.body)
         .context("parsing the embedding request")
         .and_then(|r| {
-            media = r.may_decode_media().then(|| {
+            let _media = r.may_decode_media().then(|| {
                 front.media.lock().unwrap_or_else(|poison| poison.into_inner())
             });
             // A request that waited through a shutdown decodes nothing.
             ensure!(!front.shutdown.requested(), "the server is shutting down");
             let mut cfg = front.cfg.clone();
             cfg.context_length = front.max_seq.load(Ordering::Acquire);
-            api::prepare_embedding(r, &front.tokenizer, &cfg, &front.mm)
+            let prepared =
+                api::prepare_embedding(r, &front.tokenizer, &cfg, &front.mm)?;
+            let media_bytes = prepared.decoded_media_bytes();
+            let media_mem = if media_bytes > 0 {
+                Some(
+                    front
+                        .decoded_media
+                        .acquire(media_bytes, &front.shutdown)
+                        .context("the server is shutting down")?,
+                )
+            } else {
+                None
+            };
+            Ok((prepared, media_mem))
         });
     release_body(request, held);
     if front.shutdown.requested() {
         return Err(refused(503, "server_error", "the server is shutting down"));
     }
-    let prepared =
+    let (prepared, media_mem) =
         parsed.map_err(|error| (400, "invalid_request_error", format!("{error:#}")))?;
     let format = prepared.format;
     let prompt_tokens = prepared.prompt_tokens;
@@ -2838,9 +2930,11 @@ fn answer_embedding(
     if !front.queue.admit() {
         return Err(full());
     }
-    if let Err(error) =
-        front.jobs.try_send(EmbedCmd::Job(EmbedJob { prepared, reply: tx }))
-    {
+    if let Err(error) = front.jobs.try_send(EmbedCmd::Job(EmbedJob {
+        prepared,
+        reply: tx,
+        _media_mem: media_mem,
+    })) {
         front.queue.left();
         return Err(match error {
             TrySendError::Full(_) => full(),

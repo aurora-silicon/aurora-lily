@@ -28,6 +28,7 @@ use std::fmt;
 use std::io::Cursor;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use rayon::prelude::*;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -175,8 +176,12 @@ pub fn preprocess(bytes: &[u8], limits: &ImageLimits) -> Result<PixelValues> {
     let image = decode_image(bytes, limits)?;
     let (h_bar, w_bar) =
         smart_resize(image.height, image.width, limits.min_pixels, limits.max_pixels)?;
-    let resized = resize_bicubic(&image, w_bar, h_bar);
-    patchify(&resized)
+    if w_bar == image.width && h_bar == image.height {
+        patchify(&image)
+    } else {
+        let resized = resize_bicubic(&image, w_bar, h_bar);
+        patchify(&resized)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -396,7 +401,7 @@ fn decode_png(
         buf.len(),
         w * h * channels
     );
-    Ok(to_rgb(&buf, w, h, channels))
+    Ok(to_rgb(buf, w, h, channels))
 }
 
 // TODO: zune-jpeg is not bit-identical to the libjpeg-turbo behind Pillow:
@@ -450,14 +455,33 @@ fn decode_jpeg(
 }
 
 /// `PIL.Image.convert("RGB")` on 8-bit samples: greyscale replicated, alpha
-/// dropped without compositing.
-fn to_rgb(buf: &[u8], width: usize, height: usize, channels: usize) -> RgbImage {
+/// dropped without compositing. Takes ownership of `buf` so 3-channel RGB PNGs
+/// avoid copying.
+fn to_rgb(buf: Vec<u8>, width: usize, height: usize, channels: usize) -> RgbImage {
     let n = width * height;
     let data = match channels {
-        3 => buf.to_vec(),
-        1 => buf.iter().flat_map(|&g| [g, g, g]).collect(),
-        2 => buf.chunks_exact(2).flat_map(|ga| [ga[0], ga[0], ga[0]]).collect(),
-        4 => buf.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(),
+        3 => buf,
+        1 => {
+            let mut out = Vec::with_capacity(n * CHANNELS);
+            for &g in &buf {
+                out.extend_from_slice(&[g, g, g]);
+            }
+            out
+        }
+        2 => {
+            let mut out = Vec::with_capacity(n * CHANNELS);
+            for ga in buf.chunks_exact(2) {
+                out.extend_from_slice(&[ga[0], ga[0], ga[0]]);
+            }
+            out
+        }
+        4 => {
+            let mut out = Vec::with_capacity(n * CHANNELS);
+            for p in buf.chunks_exact(4) {
+                out.extend_from_slice(&[p[0], p[1], p[2]]);
+            }
+            out
+        }
         _ => unreachable!("channel count {channels} was validated"),
     };
     debug_assert_eq!(data.len(), n * CHANNELS);
@@ -588,69 +612,118 @@ fn clip8(acc: i32) -> u8 {
 /// fixed-point scale.
 const HALF: i32 = 1 << (PRECISION_BITS - 1);
 
+/// Minimum output pixel count to fan out bicubic resampling rows across rayon.
+const RESAMPLE_PAR_PIXELS: usize = 32_768;
+
 /// `ImagingResampleHorizontal_8bpc` over every row.
-fn resample_horizontal(src: &RgbImage, out_w: usize) -> RgbImage {
-    let plan = axis_plan(src.width, out_w);
-    let mut data = vec![0u8; out_w * src.height * CHANNELS];
-    for (row_in, row_out) in src
-        .data
-        .chunks_exact(src.width * CHANNELS)
-        .zip(data.chunks_exact_mut(out_w * CHANNELS))
-    {
+fn resample_horizontal_slice(
+    src_data: &[u8],
+    src_w: usize,
+    src_h: usize,
+    out_w: usize,
+) -> RgbImage {
+    let plan = axis_plan(src_w, out_w);
+    let mut data = vec![0u8; out_w * src_h * CHANNELS];
+    let in_stride = src_w * CHANNELS;
+    let out_stride = out_w * CHANNELS;
+    let do_row = |(row_in, row_out): (&[u8], &mut [u8])| {
         for xx in 0..out_w {
             let (xmin, count) = (plan.starts[xx], plan.counts[xx]);
             let k = &plan.coeffs[xx * plan.ksize..][..count];
             let taps = &row_in[xmin * CHANNELS..][..count * CHANNELS];
-            let mut acc = [HALF; CHANNELS];
+            let (mut a0, mut a1, mut a2) = (HALF, HALF, HALF);
             for (px, &w) in taps.chunks_exact(CHANNELS).zip(k) {
-                for (a, &p) in acc.iter_mut().zip(px) {
-                    *a += i32::from(p) * w;
-                }
+                a0 += i32::from(px[0]) * w;
+                a1 += i32::from(px[1]) * w;
+                a2 += i32::from(px[2]) * w;
             }
-            for (o, &a) in row_out[xx * CHANNELS..][..CHANNELS].iter_mut().zip(&acc) {
-                *o = clip8(a);
-            }
+            let o = &mut row_out[xx * CHANNELS..][..CHANNELS];
+            o[0] = clip8(a0);
+            o[1] = clip8(a1);
+            o[2] = clip8(a2);
         }
+    };
+    if src_h >= 32 && src_h * out_w >= RESAMPLE_PAR_PIXELS {
+        src_data
+            .par_chunks_exact(in_stride)
+            .zip(data.par_chunks_exact_mut(out_stride))
+            .for_each(do_row);
+    } else {
+        src_data
+            .chunks_exact(in_stride)
+            .zip(data.chunks_exact_mut(out_stride))
+            .for_each(do_row);
     }
-    RgbImage { width: out_w, height: src.height, data }
+    RgbImage { width: out_w, height: src_h, data }
 }
 
 /// `ImagingResampleVertical_8bpc`: the same plan down the columns, one output
 /// row at a time with the taps as the outer loop so the inner loop runs along
 /// the row.
-fn resample_vertical(src: &RgbImage, out_h: usize) -> RgbImage {
-    let plan = axis_plan(src.height, out_h);
-    let stride = src.width * CHANNELS;
+fn resample_vertical_slice(
+    src_data: &[u8],
+    src_w: usize,
+    src_h: usize,
+    out_h: usize,
+) -> RgbImage {
+    let plan = axis_plan(src_h, out_h);
+    let stride = src_w * CHANNELS;
     let mut data = vec![0u8; stride * out_h];
-    let mut acc = vec![HALF; stride];
-    for (yy, row_out) in data.chunks_exact_mut(stride).enumerate() {
+    let do_row = |acc: &mut [i32], yy: usize, row_out: &mut [u8]| {
         let (ymin, count) = (plan.starts[yy], plan.counts[yy]);
         let k = &plan.coeffs[yy * plan.ksize..][..count];
         acc.fill(HALF);
         for (y, &w) in k.iter().enumerate() {
-            let row_in = &src.data[(ymin + y) * stride..][..stride];
+            let row_in = &src_data[(ymin + y) * stride..][..stride];
             for (a, &p) in acc.iter_mut().zip(row_in) {
                 *a += i32::from(p) * w;
             }
         }
-        for (o, &a) in row_out.iter_mut().zip(&acc) {
+        for (o, &a) in row_out.iter_mut().zip(acc.iter()) {
             *o = clip8(a);
         }
+    };
+    if out_h >= 32 && out_h * src_w >= RESAMPLE_PAR_PIXELS {
+        data.par_chunks_exact_mut(stride).enumerate().for_each_init(
+            || vec![HALF; stride],
+            |acc, (yy, row_out)| do_row(acc, yy, row_out),
+        );
+    } else {
+        let mut acc = vec![HALF; stride];
+        for (yy, row_out) in data.chunks_exact_mut(stride).enumerate() {
+            do_row(&mut acc, yy, row_out);
+        }
     }
-    RgbImage { width: src.width, height: out_h, data }
+    RgbImage { width: src_w, height: out_h, data }
+}
+
+/// Slice-backed `resize_bicubic` so callers with borrowed RGB frame buffers
+/// (e.g. raw video frames) avoid copying before resampling.
+pub(crate) fn resize_bicubic_slice(
+    data: &[u8],
+    src_w: usize,
+    src_h: usize,
+    width: usize,
+    height: usize,
+) -> RgbImage {
+    assert!(width > 0 && height > 0, "resize target {width} x {height} is empty");
+    debug_assert_eq!(data.len(), src_w * src_h * CHANNELS);
+    match (width != src_w, height != src_h) {
+        (false, false) => RgbImage { width, height, data: data.to_vec() },
+        (true, false) => resample_horizontal_slice(data, src_w, src_h, width),
+        (false, true) => resample_vertical_slice(data, src_w, src_h, height),
+        (true, true) => {
+            let horiz = resample_horizontal_slice(data, src_w, src_h, width);
+            resample_vertical_slice(&horiz.data, horiz.width, horiz.height, height)
+        }
+    }
 }
 
 /// `PIL.Image.resize((width, height), Image.BICUBIC)` on an RGB image: the
 /// horizontal pass first, then the vertical one, each rounded to uint8, and
 /// an axis that keeps its size is not resampled at all (`ImagingResampleInner`).
 pub fn resize_bicubic(src: &RgbImage, width: usize, height: usize) -> RgbImage {
-    assert!(width > 0 && height > 0, "resize target {width} x {height} is empty");
-    match (width != src.width, height != src.height) {
-        (false, false) => src.clone(),
-        (true, false) => resample_horizontal(src, width),
-        (false, true) => resample_vertical(src, height),
-        (true, true) => resample_vertical(&resample_horizontal(src, width), height),
-    }
+    resize_bicubic_slice(&src.data, src.width, src.height, width, height)
 }
 
 // ---------------------------------------------------------------------------

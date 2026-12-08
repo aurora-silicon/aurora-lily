@@ -19,11 +19,12 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
+use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -216,10 +217,7 @@ pub enum MediaMode {
     #[default]
     Qwen4,
     /// Gemma 4 / MedGemma 2 (`gemma4v` vision + optional `gemma4a` audio).
-    Gemma4 {
-        vision: Option<Box<VisionConfig>>,
-        audio: Option<Box<AudioConfig>>,
-    },
+    Gemma4 { vision: Option<Box<VisionConfig>>, audio: Option<Box<AudioConfig>> },
 }
 
 /// What the server accepts as images (and audio on Gemma 4): the preprocessing
@@ -567,10 +565,14 @@ pub fn expand_gemma4_placeholders(
     media: &mut [PreparedGemma4Media],
 ) -> Result<Vec<u32>> {
     let count = |id: u32| prompt.iter().filter(|&&t| t == id).count();
-    let n_img =
-        media.iter().filter(|m| matches!(m.payload, Gemma4MediaPayload::Image(_))).count();
-    let n_aud =
-        media.iter().filter(|m| matches!(m.payload, Gemma4MediaPayload::Audio(_))).count();
+    let n_img = media
+        .iter()
+        .filter(|m| matches!(m.payload, Gemma4MediaPayload::Image(_)))
+        .count();
+    let n_aud = media
+        .iter()
+        .filter(|m| matches!(m.payload, Gemma4MediaPayload::Audio(_)))
+        .count();
     ensure!(
         count(ids.boi) == 0 && count(ids.eoi) == 0,
         "the prompt carries stray <|image> or <image|> delimiter tokens"
@@ -611,9 +613,9 @@ pub fn expand_gemma4_placeholders(
             Gemma4MediaPayload::Audio(chunks) => chunks
                 .iter()
                 .map(|c| {
-                    c.n_out_tokens
-                        .min(crate::embeddinggemma2::media::sscp_output_frames(c.n_frames))
-                        + 2
+                    c.n_out_tokens.min(
+                        crate::embeddinggemma2::media::sscp_output_frames(c.n_frames),
+                    ) + 2
                 })
                 .sum(),
         })
@@ -630,9 +632,7 @@ pub fn expand_gemma4_placeholders(
             }
             let item = &mut media[img_cursor];
             img_cursor += 1;
-            let Gemma4MediaPayload::Image(v) = &item.payload else {
-                unreachable!()
-            };
+            let Gemma4MediaPayload::Image(v) = &item.payload else { unreachable!() };
             out.push(ids.boi);
             let start = out.len();
             out.extend(std::iter::repeat_n(ids.image_soft, v.soft_tokens));
@@ -1418,7 +1418,10 @@ pub fn prepare_chat(
                             .with_context(|| format!("decoding audio {k}"))?;
                         let chunks = compute_gemma4a_log_mel(&pcm, acfg)
                             .with_context(|| format!("audio {k} mel spectrogram"))?;
-                        ensure!(!chunks.is_empty(), "audio {k} produced zero mel frames");
+                        ensure!(
+                            !chunks.is_empty(),
+                            "audio {k} produced zero mel frames"
+                        );
                         let digest = gemma4_audio_digest(&chunks);
                         images_decoded += 1;
                         gemma4_media.push(PreparedGemma4Media {
@@ -1465,15 +1468,18 @@ pub fn prepare_chat(
                 "this checkpoint's tokenizer has no image placeholder token"
             ),
         },
-        MediaMode::Gemma4 { .. } => match Gemma4PlaceholderIds::from_tokenizer(tokenizer) {
-            Some(ids) => {
-                prompt = expand_gemma4_placeholders(&prompt, &ids, &mut gemma4_media)?;
+        MediaMode::Gemma4 { .. } => {
+            match Gemma4PlaceholderIds::from_tokenizer(tokenizer) {
+                Some(ids) => {
+                    prompt =
+                        expand_gemma4_placeholders(&prompt, &ids, &mut gemma4_media)?;
+                }
+                None => ensure!(
+                    gemma4_media.is_empty(),
+                    "this checkpoint's tokenizer has no Gemma 4 media placeholder tokens"
+                ),
             }
-            None => ensure!(
-                gemma4_media.is_empty(),
-                "this checkpoint's tokenizer has no Gemma 4 media placeholder tokens"
-            ),
-        },
+        }
     }
     let budget = resolve_budget(
         prompt.len(),
@@ -1775,6 +1781,37 @@ impl PreparedEmbedding {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Host heap bytes held by decoded vision/audio tensors in this request.
+    pub fn decoded_media_bytes(&self) -> usize {
+        let vision_bytes = |v: &crate::embeddinggemma2::media::VisionInput| {
+            v.patches.len() * std::mem::size_of::<f32>()
+                + (v.pos_x.len() + v.pos_y.len()) * std::mem::size_of::<u32>()
+        };
+        let audio_bytes =
+            |chunks: &[crate::embeddinggemma2::media::AudioMelChunk]| {
+                chunks
+                    .iter()
+                    .map(|c| c.data.len() * std::mem::size_of::<f32>())
+                    .sum::<usize>()
+            };
+        match &self.kind {
+            PreparedEmbeddingKind::Tokens(_) => 0,
+            PreparedEmbeddingKind::Multimodal(inputs) => inputs
+                .iter()
+                .flat_map(|inp| inp.parts.iter())
+                .map(|part| match part {
+                    MultimodalPart::Text(_) => 0,
+                    MultimodalPart::Image(v) => vision_bytes(v),
+                    MultimodalPart::Audio(chunks) => audio_bytes(chunks),
+                    MultimodalPart::Video { decoded, .. } => {
+                        decoded.frames.iter().map(vision_bytes).sum::<usize>()
+                            + audio_bytes(&decoded.audio)
+                    }
+                })
+                .sum(),
+        }
+    }
 }
 
 fn validate_embedding_header(
@@ -1944,27 +1981,71 @@ fn media_tokens(part: &MultimodalPart) -> usize {
     }
 }
 
-fn prepare_mm_item(
-    parts: Vec<EmbeddingContentPart>,
-    mm: &EmbeddingMmPolicy,
-    image_max_soft: usize,
-    video_opts: &VideoOptions,
-    media_left: &mut usize,
-    decode_deadline: Instant,
-) -> Result<MultimodalInput> {
-    ensure!(!parts.is_empty(), "content parts must not be empty");
-    let mut out = Vec::with_capacity(parts.len());
-    for part in parts {
-        if !matches!(part.kind.as_str(), "text" | "input_text") {
-            ensure!(
-                Instant::now() < decode_deadline,
+/// Shared atomic budget across parallel media decodes within one request.
+/// Once any part exceeds the token/wall-clock cap or fails, `cancelled` flips
+/// so sibling workers skip decoding and the first root error is returned.
+struct MediaDecodeBudget {
+    used: AtomicUsize,
+    cancelled: AtomicBool,
+    deadline: Instant,
+}
+
+impl MediaDecodeBudget {
+    fn new(deadline: Instant) -> Self {
+        Self { used: AtomicUsize::new(0), cancelled: AtomicBool::new(false), deadline }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn check_deadline(&self) -> Result<()> {
+        if Instant::now() >= self.deadline {
+            self.cancel();
+            bail!(
                 "media decoding exceeded the {} s request budget",
                 MAX_REQUEST_DECODE_WALL.as_secs()
             );
         }
+        Ok(())
+    }
+
+    fn charge(&self, tokens: usize) -> Result<()> {
+        if tokens == 0 {
+            return Ok(());
+        }
+        let prev = self.used.fetch_add(tokens, Ordering::AcqRel);
+        if prev.checked_add(tokens).is_none_or(|total| total > MAX_REQUEST_MEDIA_TOKENS)
+        {
+            self.cancel();
+            bail!("the request's media exceeds {MAX_REQUEST_MEDIA_TOKENS} tokens");
+        }
+        Ok(())
+    }
+}
+
+fn decode_mm_part(
+    part: EmbeddingContentPart,
+    mm: &EmbeddingMmPolicy,
+    image_max_soft: usize,
+    video_opts: &VideoOptions,
+    budget: &MediaDecodeBudget,
+) -> Result<Option<MultimodalPart>> {
+    let is_media = !matches!(part.kind.as_str(), "text" | "input_text");
+    if is_media {
+        if budget.is_cancelled() {
+            return Ok(None);
+        }
+        budget.check_deadline()?;
+    }
+    let decoded = (|| -> Result<MultimodalPart> {
         match part.kind.as_str() {
             "text" | "input_text" => {
-                out.push(MultimodalPart::Text(part.text.unwrap_or_default()));
+                Ok(MultimodalPart::Text(part.text.unwrap_or_default()))
             }
             "image_url" | "input_image" => {
                 let vcfg =
@@ -1980,7 +2061,7 @@ fn prepare_mm_item(
                     image_max_soft,
                     None,
                 )?;
-                out.push(MultimodalPart::Image(vis));
+                Ok(MultimodalPart::Image(vis))
             }
             "input_audio" => {
                 let acfg = mm.audio.as_ref().map_err(|why| anyhow::anyhow!("{why}"))?;
@@ -1990,7 +2071,7 @@ fn prepare_mm_item(
                 let bytes = decode_audio_input(&ia.data, ia.format.as_deref())?;
                 let pcm = decode_audio_pcm16k(&bytes)?;
                 let chunks = compute_gemma4a_log_mel(&pcm, acfg)?;
-                out.push(MultimodalPart::Audio(chunks));
+                Ok(MultimodalPart::Audio(chunks))
             }
             "audio_url" => {
                 let acfg = mm.audio.as_ref().map_err(|why| anyhow::anyhow!("{why}"))?;
@@ -2000,7 +2081,7 @@ fn prepare_mm_item(
                 let media = parse_audio_data_uri(url.url())?;
                 let pcm = decode_audio_pcm16k(&media.bytes)?;
                 let chunks = compute_gemma4a_log_mel(&pcm, acfg)?;
-                out.push(MultimodalPart::Audio(chunks));
+                Ok(MultimodalPart::Audio(chunks))
             }
             "video_url" => {
                 let vcfg =
@@ -2024,27 +2105,64 @@ fn prepare_mm_item(
                     acfg,
                     None,
                 )?;
-                out.push(MultimodalPart::Video {
+                Ok(MultimodalPart::Video {
                     decoded,
                     add_timestamps: video_opts.add_timestamps,
-                });
+                })
             }
             other => bail!(
                 "content part type {other:?} is not supported (text, input_text, \
                  image_url, input_image, input_audio, audio_url, and video_url)"
             ),
         }
-        // Checked part by part, so decoding stops at the limit.
-        if let Some(part) = out.last() {
-            *media_left =
-                media_left.checked_sub(media_tokens(part)).with_context(|| {
-                    format!(
-                        "the request's media exceeds {MAX_REQUEST_MEDIA_TOKENS} tokens"
-                    )
-                })?;
+    })();
+    match decoded {
+        Ok(part) => {
+            budget.charge(media_tokens(&part))?;
+            Ok(Some(part))
+        }
+        Err(err) => {
+            budget.cancel();
+            Err(err)
         }
     }
-    Ok(MultimodalInput { parts: out })
+}
+
+fn prepare_mm_item(
+    parts: Vec<EmbeddingContentPart>,
+    mm: &EmbeddingMmPolicy,
+    image_max_soft: usize,
+    video_opts: &VideoOptions,
+    budget: &MediaDecodeBudget,
+    parallel_parts: bool,
+) -> Result<Option<MultimodalInput>> {
+    ensure!(!parts.is_empty(), "content parts must not be empty");
+    let media_count = parts
+        .iter()
+        .filter(|p| !matches!(p.kind.as_str(), "text" | "input_text"))
+        .count();
+    if parallel_parts && media_count >= 2 {
+        let results: Vec<Result<Option<MultimodalPart>>> = parts
+            .into_par_iter()
+            .map(|part| decode_mm_part(part, mm, image_max_soft, video_opts, budget))
+            .collect();
+        let mut out = Vec::with_capacity(results.len());
+        for res in results {
+            match res? {
+                Some(part) => out.push(part),
+                None => return Ok(None),
+            }
+        }
+        return Ok(Some(MultimodalInput { parts: out }));
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        match decode_mm_part(part, mm, image_max_soft, video_opts, budget)? {
+            Some(p) => out.push(p),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(MultimodalInput { parts: out }))
 }
 
 /// Validates an [`EmbeddingRequest`], encodes text or decodes/preprocesses
@@ -2059,8 +2177,7 @@ pub fn prepare_embedding(
     let (image_max_soft, video_opts) = resolve_mm_options(&request, mm)?;
 
     ensure_part_counts(&request.input)?;
-    let mut media_left = MAX_REQUEST_MEDIA_TOKENS;
-    let decode_deadline = Instant::now() + MAX_REQUEST_DECODE_WALL;
+    let budget = MediaDecodeBudget::new(Instant::now() + MAX_REQUEST_DECODE_WALL);
     let (kind, prompt_tokens) = match request.input {
         EmbeddingInput::Single(s) => {
             let seqs = vec![tokenizer.encode(&s)?];
@@ -2070,32 +2187,48 @@ pub fn prepare_embedding(
         EmbeddingInput::Many(texts) => {
             ensure!(!texts.is_empty(), "input must not be empty");
             ensure_item_count(texts.len())?;
-            let mut seqs = Vec::with_capacity(texts.len());
-            let mut prompt_tokens = 0usize;
-            for (idx, text) in texts.into_iter().enumerate() {
-                let seq = tokenizer.encode(&text)?;
-                ensure!(!seq.is_empty(), "input sequence {idx} must not be empty");
-                ensure!(
-                    seq.len() <= cfg.context_length,
-                    "input sequence {idx} length {} exceeds context_length {}",
-                    seq.len(),
-                    cfg.context_length
-                );
-                for &id in &seq {
-                    ensure!(
-                        (id as usize) < cfg.vocab,
-                        "token id {id} out of range 0..{}",
-                        cfg.vocab
-                    );
+            let seqs = if texts.len() >= 8 {
+                let total_tokens = AtomicUsize::new(0);
+                let aborted = AtomicBool::new(false);
+                let results: Vec<Result<Option<Vec<u32>>>> = texts
+                    .par_iter()
+                    .map(|text| {
+                        if aborted.load(Ordering::Acquire) {
+                            return Ok(None);
+                        }
+                        let seq = match tokenizer.encode(text) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                aborted.store(true, Ordering::Release);
+                                return Err(e);
+                            }
+                        };
+                        let prev = total_tokens.fetch_add(seq.len(), Ordering::AcqRel);
+                        if prev
+                            .checked_add(seq.len())
+                            .is_none_or(|n| n > MAX_REQUEST_TOKENS)
+                        {
+                            aborted.store(true, Ordering::Release);
+                            bail!("request exceeds {MAX_REQUEST_TOKENS} total tokens");
+                        }
+                        Ok(Some(seq))
+                    })
+                    .collect();
+                let mut seqs = Vec::with_capacity(results.len());
+                for res in results {
+                    if let Some(seq) = res? {
+                        seqs.push(seq);
+                    }
                 }
-                prompt_tokens = prompt_tokens
-                    .checked_add(seq.len())
-                    .filter(|&n| n <= MAX_REQUEST_TOKENS)
-                    .with_context(|| {
-                        format!("request exceeds {MAX_REQUEST_TOKENS} total tokens")
-                    })?;
-                seqs.push(seq);
-            }
+                seqs
+            } else {
+                let mut seqs = Vec::with_capacity(texts.len());
+                for text in &texts {
+                    seqs.push(tokenizer.encode(text)?);
+                }
+                seqs
+            };
+            let prompt_tokens = validate_token_sequences(&seqs, cfg)?;
             (PreparedEmbeddingKind::Tokens(seqs), prompt_tokens)
         }
         EmbeddingInput::Tokens(ids) => {
@@ -2115,9 +2248,10 @@ pub fn prepare_embedding(
                 mm,
                 image_max_soft,
                 &video_opts,
-                &mut media_left,
-                decode_deadline,
-            )?;
+                &budget,
+                true,
+            )?
+            .context("media decoding cancelled")?;
             let pt = count_multimodal_tokens(tokenizer, &mm_in)?;
             ensure!(
                 pt <= cfg.context_length,
@@ -2127,14 +2261,9 @@ pub fn prepare_embedding(
             (PreparedEmbeddingKind::Multimodal(vec![mm_in]), pt)
         }
         EmbeddingInput::Parts(parts) => {
-            let mm_in = prepare_mm_item(
-                parts,
-                mm,
-                image_max_soft,
-                &video_opts,
-                &mut media_left,
-                decode_deadline,
-            )?;
+            let mm_in =
+                prepare_mm_item(parts, mm, image_max_soft, &video_opts, &budget, true)?
+                    .context("media decoding cancelled")?;
             let pt = count_multimodal_tokens(tokenizer, &mm_in)?;
             ensure!(
                 pt <= cfg.context_length,
@@ -2146,31 +2275,84 @@ pub fn prepare_embedding(
         EmbeddingInput::MixedBatch(items) => {
             ensure!(!items.is_empty(), "input must not be empty");
             ensure_item_count(items.len())?;
-            let mut mm_inputs = Vec::with_capacity(items.len());
-            let mut prompt_tokens = 0usize;
-            for (idx, item) in items.into_iter().enumerate() {
-                let mm_in = match item {
-                    EmbeddingBatchItem::Text(s) => {
-                        MultimodalInput { parts: vec![MultimodalPart::Text(s)] }
+            let decode_item =
+                |item: EmbeddingBatchItem| -> Result<Option<MultimodalInput>> {
+                    match item {
+                        EmbeddingBatchItem::Text(s) => Ok(Some(MultimodalInput {
+                            parts: vec![MultimodalPart::Text(s)],
+                        })),
+                        EmbeddingBatchItem::ContentObj(obj) => prepare_mm_item(
+                            obj.content,
+                            mm,
+                            image_max_soft,
+                            &video_opts,
+                            &budget,
+                            false,
+                        ),
+                        EmbeddingBatchItem::Parts(parts) => prepare_mm_item(
+                            parts,
+                            mm,
+                            image_max_soft,
+                            &video_opts,
+                            &budget,
+                            false,
+                        ),
                     }
-                    EmbeddingBatchItem::ContentObj(obj) => prepare_mm_item(
-                        obj.content,
-                        mm,
-                        image_max_soft,
-                        &video_opts,
-                        &mut media_left,
-                        decode_deadline,
-                    )?,
-                    EmbeddingBatchItem::Parts(parts) => prepare_mm_item(
-                        parts,
-                        mm,
-                        image_max_soft,
-                        &video_opts,
-                        &mut media_left,
-                        decode_deadline,
-                    )?,
                 };
-                let pt = count_multimodal_tokens(tokenizer, &mm_in)?;
+            let mm_inputs: Vec<MultimodalInput> = if items.len() > 1 {
+                let results: Vec<Result<Option<MultimodalInput>>> =
+                    items.into_par_iter().map(decode_item).collect();
+                let mut out = Vec::with_capacity(results.len());
+                for res in results {
+                    if let Some(mm_in) = res? {
+                        out.push(mm_in);
+                    }
+                }
+                out
+            } else {
+                let mut out = Vec::with_capacity(1);
+                for item in items {
+                    let mm_in = match item {
+                        EmbeddingBatchItem::Text(s) => {
+                            MultimodalInput { parts: vec![MultimodalPart::Text(s)] }
+                        }
+                        EmbeddingBatchItem::ContentObj(obj) => prepare_mm_item(
+                            obj.content,
+                            mm,
+                            image_max_soft,
+                            &video_opts,
+                            &budget,
+                            true,
+                        )?
+                        .context("media decoding cancelled")?,
+                        EmbeddingBatchItem::Parts(parts) => prepare_mm_item(
+                            parts,
+                            mm,
+                            image_max_soft,
+                            &video_opts,
+                            &budget,
+                            true,
+                        )?
+                        .context("media decoding cancelled")?,
+                    };
+                    out.push(mm_in);
+                }
+                out
+            };
+
+            let token_counts: Vec<usize> = if mm_inputs.len() >= 8 {
+                mm_inputs
+                    .par_iter()
+                    .map(|mm_in| count_multimodal_tokens(tokenizer, mm_in))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                mm_inputs
+                    .iter()
+                    .map(|mm_in| count_multimodal_tokens(tokenizer, mm_in))
+                    .collect::<Result<Vec<_>>>()?
+            };
+            let mut prompt_tokens = 0usize;
+            for (idx, pt) in token_counts.into_iter().enumerate() {
                 ensure!(
                     pt <= cfg.context_length,
                     "input sequence {idx} length {pt} exceeds context_length {}",
@@ -2182,7 +2364,6 @@ pub fn prepare_embedding(
                     .with_context(|| {
                         format!("request exceeds {MAX_REQUEST_TOKENS} total tokens")
                     })?;
-                mm_inputs.push(mm_in);
             }
             (PreparedEmbeddingKind::Multimodal(mm_inputs), prompt_tokens)
         }

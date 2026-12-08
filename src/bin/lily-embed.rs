@@ -25,6 +25,7 @@ use lily::embeddinggemma2::multimodal::{
 use lily::gguf::Gguf;
 use lily::metal::MetalContext;
 use lily::serve::data_uri::encode_base64;
+use rayon::prelude::*;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum BenchModality {
@@ -341,60 +342,93 @@ fn run_embed(args: EmbedArgs) -> Result<()> {
     let mm = model.mmproj.as_ref().context("mmproj did not load")?;
     let limits = ImageLimits::default();
 
-    let mut vis_list = Vec::with_capacity(args.images.len());
-    if !args.images.is_empty() {
-        let vcfg = &mm
-            .vision
-            .as_ref()
-            .context("mmproj has no vision encoder for --image")?
-            .cfg;
-        for p in &args.images {
+    let vcfg_img = if !args.images.is_empty() {
+        Some(
+            &mm.vision
+                .as_ref()
+                .context("mmproj has no vision encoder for --image")?
+                .cfg,
+        )
+    } else {
+        None
+    };
+    let acfg_aud = if !args.audios.is_empty() {
+        Some(&mm.audio.as_ref().context("mmproj has no audio encoder for --audio")?.cfg)
+    } else {
+        None
+    };
+    let vcfg_vid = if !args.videos.is_empty() {
+        Some(
+            &mm.vision
+                .as_ref()
+                .context("mmproj has no vision encoder for --video")?
+                .cfg,
+        )
+    } else {
+        None
+    };
+    let acfg_vid = mm.audio.as_ref().map(|a| &a.cfg);
+    let vid_opts = VideoOptions {
+        fps: args.video_fps,
+        max_frames: args.video_max_frames,
+        max_soft_tokens_per_frame: args.video_max_soft_tokens,
+        add_timestamps: args.video_timestamps,
+        include_audio: args.video_include_audio,
+        ..VideoOptions::default()
+    };
+
+    let decode_images = || -> Result<Vec<VisionInput>> {
+        let Some(vcfg) = vcfg_img else { return Ok(Vec::new()) };
+        let one = |p: &PathBuf| -> Result<VisionInput> {
             let bytes =
                 std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
-            vis_list.push(preprocess_image_bytes(
+            preprocess_image_bytes(
                 &bytes,
                 &limits,
                 vcfg,
                 args.image_max_soft_tokens,
                 None,
-            )?);
+            )
+        };
+        if args.images.len() > 1 {
+            args.images.par_iter().map(one).collect()
+        } else {
+            args.images.iter().map(one).collect()
         }
-    }
-
-    let mut aud_list = Vec::with_capacity(args.audios.len());
-    if !args.audios.is_empty() {
-        let acfg =
-            &mm.audio.as_ref().context("mmproj has no audio encoder for --audio")?.cfg;
-        for p in &args.audios {
+    };
+    let decode_audios = || -> Result<Vec<Vec<AudioMelChunk>>> {
+        let Some(acfg) = acfg_aud else { return Ok(Vec::new()) };
+        let one = |p: &PathBuf| -> Result<Vec<AudioMelChunk>> {
             let bytes =
                 std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
             let pcm = decode_audio_pcm16k(&bytes)?;
-            aud_list.push(compute_gemma4a_log_mel(&pcm, acfg)?);
-        }
-    }
-
-    let mut vid_list = Vec::with_capacity(args.videos.len());
-    if !args.videos.is_empty() {
-        let vcfg = &mm
-            .vision
-            .as_ref()
-            .context("mmproj has no vision encoder for --video")?
-            .cfg;
-        let acfg = mm.audio.as_ref().map(|a| &a.cfg);
-        let vid_opts = VideoOptions {
-            fps: args.video_fps,
-            max_frames: args.video_max_frames,
-            max_soft_tokens_per_frame: args.video_max_soft_tokens,
-            add_timestamps: args.video_timestamps,
-            include_audio: args.video_include_audio,
-            ..VideoOptions::default()
+            compute_gemma4a_log_mel(&pcm, acfg)
         };
-        for p in &args.videos {
+        if args.audios.len() > 1 {
+            args.audios.par_iter().map(one).collect()
+        } else {
+            args.audios.iter().map(one).collect()
+        }
+    };
+    let decode_videos = || -> Result<Vec<DecodedVideo>> {
+        let Some(vcfg) = vcfg_vid else { return Ok(Vec::new()) };
+        let one = |p: &PathBuf| -> Result<DecodedVideo> {
             let bytes =
                 std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
-            vid_list.push(decode_video(&bytes, &vid_opts, &limits, vcfg, acfg, None)?);
+            decode_video(&bytes, &vid_opts, &limits, vcfg, acfg_vid, None)
+        };
+        if args.videos.len() > 1 {
+            args.videos.par_iter().map(one).collect()
+        } else {
+            args.videos.iter().map(one).collect()
         }
-    }
+    };
+
+    let ((vis_res, aud_res), vid_res) =
+        rayon::join(|| rayon::join(decode_images, decode_audios), decode_videos);
+    let vis_list = vis_res?;
+    let aud_list = aud_res?;
+    let vid_list = vid_res?;
 
     let mm_inputs: Vec<MultimodalInput> = if args.separate {
         let mut out = Vec::new();
