@@ -535,6 +535,11 @@ void main() {
             + 4u * (sgm8_moe_x_row(c_first, min(xm, rows - 1u), K, shift) + uint64_t(xk));
 #endif
 
+        const bool narrow_m = rows <= 16u;
+        const bool tiny_m = rows <= 8u;
+        const uint eff_sg_m = narrow_m ? 0u : sg_m;
+        const uint eff_sg_n = narrow_m ? (sg * 16u) : sg_n;
+
         MatC8 acc[2][4];
         [[unroll]] for (uint i = 0u; i < 2u; i++)
             [[unroll]] for (uint j = 0u; j < 4u; j++)
@@ -568,7 +573,29 @@ void main() {
                 sgm8_fast_store_x4(x_dst, f16vec4(fx0));
 #endif
                 barrier();
-                if (sg_m < rows) {
+                if (narrow_m) {
+                    if (tiny_m) {
+                        [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                            MatA8 ma0; MatB8 mb[2];
+                            coopMatLoad(ma0, sgm8_x, ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                            [[unroll]] for (uint j = 0u; j < 2u; j++)
+                                coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                            [[unroll]] for (uint j = 0u; j < 2u; j++)
+                                acc[0][j] = coopMatMulAdd(ma0, mb[j], acc[0][j]);
+                        }
+                    } else {
+                        [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                            MatA8 ma[2]; MatB8 mb[2];
+                            [[unroll]] for (uint i = 0u; i < 2u; i++)
+                                coopMatLoad(ma[i], sgm8_x, (8u * i) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                            [[unroll]] for (uint j = 0u; j < 2u; j++)
+                                coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                            [[unroll]] for (uint i = 0u; i < 2u; i++)
+                                [[unroll]] for (uint j = 0u; j < 2u; j++)
+                                    acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                        }
+                    }
+                } else {
                     [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
                         MatA8 ma[2]; MatB8 mb[4];
                         [[unroll]] for (uint i = 0u; i < 2u; i++)
@@ -594,7 +621,29 @@ void main() {
                 sgm8_fast_store_x4(x_dst, f16vec4(fx1));
 #endif
                 barrier();
-                if (sg_m < rows) {
+                if (narrow_m) {
+                    if (tiny_m) {
+                        [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                            MatA8 ma0; MatB8 mb[2];
+                            coopMatLoad(ma0, sgm8_x, ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                            [[unroll]] for (uint j = 0u; j < 2u; j++)
+                                coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                            [[unroll]] for (uint j = 0u; j < 2u; j++)
+                                acc[0][j] = coopMatMulAdd(ma0, mb[j], acc[0][j]);
+                        }
+                    } else {
+                        [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                            MatA8 ma[2]; MatB8 mb[2];
+                            [[unroll]] for (uint i = 0u; i < 2u; i++)
+                                coopMatLoad(ma[i], sgm8_x, (8u * i) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                            [[unroll]] for (uint j = 0u; j < 2u; j++)
+                                coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                            [[unroll]] for (uint i = 0u; i < 2u; i++)
+                                [[unroll]] for (uint j = 0u; j < 2u; j++)
+                                    acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                        }
+                    }
+                } else {
                     [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
                         MatA8 ma[2]; MatB8 mb[4];
                         [[unroll]] for (uint i = 0u; i < 2u; i++)
@@ -646,7 +695,29 @@ void main() {
             sgm8_fast_store_x4(x_dst, f16vec4(fx));
 #endif
             barrier();
-            if (sg_m < rows) {
+            if (narrow_m) {
+                if (tiny_m) {
+                    [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                        MatA8 ma0; MatB8 mb[2];
+                        coopMatLoad(ma0, sgm8_x, ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                        [[unroll]] for (uint j = 0u; j < 2u; j++)
+                            coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        [[unroll]] for (uint j = 0u; j < 2u; j++)
+                            acc[0][j] = coopMatMulAdd(ma0, mb[j], acc[0][j]);
+                    }
+                } else {
+                    [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                        MatA8 ma[2]; MatB8 mb[2];
+                        [[unroll]] for (uint i = 0u; i < 2u; i++)
+                            coopMatLoad(ma[i], sgm8_x, (8u * i) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                        [[unroll]] for (uint j = 0u; j < 2u; j++)
+                            coopMatLoad(mb[j], sgm8_w, (eff_sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        [[unroll]] for (uint i = 0u; i < 2u; i++)
+                            [[unroll]] for (uint j = 0u; j < 2u; j++)
+                                acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                    }
+                }
+            } else {
                 [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
                     MatA8 ma[2]; MatB8 mb[4];
                     [[unroll]] for (uint i = 0u; i < 2u; i++)
@@ -709,26 +780,31 @@ void main() {
             }
         } else
 #endif
-        if (sg_m < rows) {
+        if (eff_sg_m < rows) {
             const uint out_base = sg * 64u;
             const uint e0 = 2u * lane;
             const uint lr = e0 >> 3u, lc = e0 & 7u;
+            const uint j_lim = narrow_m ? 2u : 4u;
             [[unroll]] for (uint i = 0u; i < 2u; i++) {
-                const uint r = sg_m + 8u * i + lr;
-                const uint64_t yr = r < rows ? sgm8_moe_y_row(c_first, r, N) : 0ul;
-                [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                    coopMatStore(acc[i][j], sgm8_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
-                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
-                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-                    const uint c0 = n0 + sg_n + 8u * j + lc;
-                    if (r < rows && c0 + 1u < N) {
-                        SgM8WOF32x2(Y + 4u * (yr + uint64_t(c0))).v[0] =
-                            vec2(sgm8_out[out_base + e0], sgm8_out[out_base + e0 + 1u]);
-                    } else if (r < rows && c0 < N) {
-                        F32(Y + 4u * (yr + uint64_t(c0))).v[0] = sgm8_out[out_base + e0];
+                if (eff_sg_m + 8u * i < rows) {
+                    const uint r = eff_sg_m + 8u * i + lr;
+                    const uint64_t yr = r < rows ? sgm8_moe_y_row(c_first, r, N) : 0ul;
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                        if (j < j_lim) {
+                            coopMatStore(acc[i][j], sgm8_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                            const uint c0 = n0 + eff_sg_n + 8u * j + lc;
+                            if (r < rows && c0 + 1u < N) {
+                                SgM8WOF32x2(Y + 4u * (yr + uint64_t(c0))).v[0] =
+                                    vec2(sgm8_out[out_base + e0], sgm8_out[out_base + e0 + 1u]);
+                            } else if (r < rows && c0 < N) {
+                                F32(Y + 4u * (yr + uint64_t(c0))).v[0] = sgm8_out[out_base + e0];
+                            }
+                            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                        }
                     }
-                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
-                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
                 }
             }
         }
