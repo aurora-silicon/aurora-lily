@@ -4210,7 +4210,7 @@ pub fn gemm_q8_0_i8_sets(
 }
 
 /// Fused router top-k selection + small-batch expert grouping (`E <= 256`,
-/// `m in 2..=4`, `k <= 8`, `m * k <= 32`) in a single workgroup dispatch:
+/// `m in 2..=8`, `k <= 8`, `m * k <= 64`) in a single workgroup dispatch:
 /// writes `indices`, `scores`, and `sc.{pairs,tiles,tile_count}` bit-identically
 /// to `moe_router_topk_rows_e8` + `qg_moe_group[_slots]_small`.
 #[cfg(target_os = "linux")]
@@ -4230,10 +4230,10 @@ pub fn moe_router_topk_group_e8(
     cap: usize,
 ) -> Result<()> {
     ensure!(
-        (2..=4).contains(&m)
+        (2..=8).contains(&m)
             && (1..=256).contains(&experts)
             && (1..=8).contains(&top_k)
-            && m * top_k <= 32,
+            && m * top_k <= 64,
         "fused router+group unsupported shape m={m} E={experts} K={top_k}"
     );
     ensure!(

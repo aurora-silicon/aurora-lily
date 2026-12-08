@@ -6986,7 +6986,7 @@ fn hc_read_q8_0_wide_m5_to_m8_matches_m1_bit_for_bit() {
 
 /// Fused router top-k + expert grouping (`qg_moe_router_topk_group_e8` and
 /// `_slots_e8`) matches unfused `moe_router_topk_rows` + `dispatch_moe_group`
-/// bit-for-bit across `m = 2..=4` and both `renorm` settings.
+/// bit-for-bit across `m = 2..=8` and both `renorm` settings.
 #[cfg(target_os = "linux")]
 #[test]
 fn moe_router_topk_group_e8_matches_unfused() {
@@ -6998,7 +6998,7 @@ fn moe_router_topk_group_e8_matches_unfused() {
     let t_slot_of =
         Tensor::from_bytes(&ctx, bytemuck::cast_slice(&slot_map), &[e], DType::U32)
             .unwrap();
-    for m in 2..=4usize {
+    for m in 2..=8usize {
         let (_, t_logits_1d) = bf16_input(&ctx, &mut rng, m * e);
         let t_logits = t_logits_1d.view(0, &[m, e]).unwrap();
         for renorm in [false, true] {
