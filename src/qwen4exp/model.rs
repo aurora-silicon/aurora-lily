@@ -4526,6 +4526,27 @@ impl Qwen4ExpModel {
                 NORM_WEIGHT_BIAS,
             )?;
             pass.level_barrier(&[&out.down, &out.inj, &out.inv_rms, &out.act])?;
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+                && crate::kernels::hc::hc_read_up_mix_fast_supported(
+                    up, &out.act, h, g, m,
+                )
+            {
+                crate::kernels::hc::hc_read_up_mix_fast_q8_g4(
+                    ctx,
+                    pass,
+                    up,
+                    &out.act,
+                    hyper,
+                    &hc.norm,
+                    &out.inv_rms,
+                    &out.mixed,
+                    h,
+                    m,
+                    NORM_WEIGHT_BIAS,
+                )?;
+                return pass.level_barrier(&[&out.mixed]);
+            }
             hc_read_up_mix_q8_rows(
                 ctx,
                 pass,
@@ -4816,7 +4837,6 @@ impl Qwen4ExpModel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn project_branch_out(
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
@@ -4828,26 +4848,38 @@ impl Qwen4ExpModel {
         hc_inject: Option<crate::kernels::qwen_gguf::HcInjectTarget<'_>>,
     ) -> Result<bool> {
         #[cfg(target_os = "linux")]
-        if let Some(hc) = hc_inject
-            && let Some(g) = w.gguf()
-            && g.parts.len() == 1
-            && crate::kernels::qwen_gguf::gemv_q8_0_hc_inject_supported(
-                ctx,
-                &g.parts[0],
-                x,
-                m,
-                hc.g,
-            )
-        {
-            crate::kernels::qwen_gguf::gemv_q8_0_hc_inject(
-                ctx,
-                pass,
-                x,
-                &g.parts[0],
-                hc,
-                m,
-            )?;
-            return Ok(true);
+        if let Some(hc) = hc_inject {
+            if let Some(g) = w.gguf()
+                && g.parts.len() == 1
+                && crate::kernels::qwen_gguf::gemv_q8_0_hc_inject_supported(
+                    ctx,
+                    &g.parts[0],
+                    x,
+                    m,
+                    hc.g,
+                )
+            {
+                crate::kernels::qwen_gguf::gemv_q8_0_hc_inject(
+                    ctx,
+                    pass,
+                    x,
+                    &g.parts[0],
+                    hc,
+                    m,
+                )?;
+                return Ok(true);
+            }
+            if std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+                && let Ok(aw) = w.affine()
+                && crate::kernels::skinny::gemm_skinny_quant_hc_inject_supported(
+                    aw, x, m, hc.g,
+                )
+            {
+                crate::kernels::skinny::gemm_skinny_quant_hc_inject(
+                    ctx, pass, x, aw, hc.hyper, hc.inj, m, hc.g,
+                )?;
+                return Ok(true);
+            }
         }
         #[cfg(not(target_os = "linux"))]
         let _ = hc_inject;

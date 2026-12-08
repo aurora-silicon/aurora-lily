@@ -1951,3 +1951,86 @@ fn up_mix_logits_are_the_gemv_bits() {
         }
     }
 }
+
+/// Zero-shared-memory Q8 up-projection + read-gate mix (`hc_read_up_mix_fast_q8_g4`)
+/// matches `hc_read_up_mix_q8_rows` within 1 BF16 ULP across `m = 2..=4`, aligned
+/// and odd tail widths (`H = 256`, `H = 259`), and varied lowrank widths
+/// (`R = 256, 320, 512`). The kernel uses 1 accumulator register per row (standard
+/// f32 accumulation order rather than `hc_turn_sum`'s 3-reg/row pairwise tree) to
+/// avoid an Apple AGX occupancy cliff (-0.66 ms/pass at m = 4).
+#[cfg(target_os = "linux")]
+#[test]
+fn hc_read_up_mix_fast_matches_reference() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(0x6863_6661);
+    let g = 4usize;
+    let w_bias = 1.0f32;
+    for &(h, r) in &[(256usize, 320usize), (259, 320), (64, 256), (64, 512)] {
+        let k = g * h;
+        let (up_w, _) = random_q8(&ctx, &mut rng, k, r);
+        let norm_w = cpu_ref::round_bf16(&random(&mut rng, k, -0.5, 0.5));
+        let t_norm = Tensor::from_f32_as_bf16(&ctx, &norm_w, &[k]).expect("norm");
+
+        for m in 2..=HC_FUSED_MAX_ROWS {
+            let hyper = cpu_ref::round_bf16(&random(&mut rng, m * k, -2.5, 2.5));
+            let down = cpu_ref::round_bf16(&random(&mut rng, m * r, -4.0, 4.0));
+            let inv_rms: Vec<f32> = random(&mut rng, m * g, 0.3, 1.2);
+            let t_hyper =
+                Tensor::from_f32_as_bf16(&ctx, &hyper, &[m, k]).expect("hyper");
+            let t_down = Tensor::from_f32_as_bf16(&ctx, &down, &[m, r]).expect("down");
+            let t_inv_rms = Tensor::from_f32(&ctx, &inv_rms, &[m, g]).expect("inv_rms");
+            let t_act = Tensor::zeros(&ctx, &[m, r], DType::BF16).expect("act");
+            let ref_mixed = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("ref");
+            let fast_mixed = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("fast");
+
+            let pass = ctx.begin().expect("pass");
+            silu_scaled_bf16(&ctx, &pass, &t_down, &t_act, 1.0 / g as f32)
+                .expect("silu");
+            hc_read_up_mix_q8_rows(
+                &ctx, &pass, &up_w, &t_act, &t_hyper, &t_norm, &t_inv_rms, &ref_mixed,
+                h, g, w_bias,
+            )
+            .expect("ref up");
+            hc_read_up_mix_fast_q8_g4(
+                &ctx,
+                &pass,
+                &up_w,
+                &t_act,
+                &t_hyper,
+                &t_norm,
+                &t_inv_rms,
+                &fast_mixed,
+                h,
+                m,
+                w_bias,
+            )
+            .expect("fast up");
+            pass.commit_wait().expect("commit");
+
+            let got = fast_mixed.to_f32().expect("fast f32");
+            let want = ref_mixed.to_f32().expect("ref f32");
+            let mut max_abs = 0.0f32;
+            let mut max_ulp = 0u32;
+            for (&a, &b) in got.iter().zip(&want) {
+                let d = (a - b).abs();
+                if d > max_abs {
+                    max_abs = d;
+                }
+                let ba = half::bf16::from_f32(a).to_bits();
+                let bb = half::bf16::from_f32(b).to_bits();
+                let ulp = if (ba ^ bb) & 0x8000 == 0 {
+                    ba.abs_diff(bb) as u32
+                } else {
+                    (ba & 0x7FFF) as u32 + (bb & 0x7FFF) as u32
+                };
+                if ulp > max_ulp {
+                    max_ulp = ulp;
+                }
+            }
+            assert!(
+                max_ulp <= 1 && max_abs <= 2e-2,
+                "hc_read_up_mix_fast_q8_g4 h={h} r={r} m={m} max_ulp={max_ulp} max_abs={max_abs}"
+            );
+        }
+    }
+}

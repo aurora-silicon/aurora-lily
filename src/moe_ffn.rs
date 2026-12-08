@@ -1039,10 +1039,33 @@ pub(crate) fn prefill_moe(
                 top_k,
             )?;
             pass.level_barrier(&[&ms.ea, &ms.shared_out])?;
+            let down_w = moe_w.expert_down.affine()?;
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+                && let Some(hc) = io.hc_inject
+                && moe::moe_smallm_down_combine_hc_inject_supported(down_w, h, m, hc.g)
+            {
+                moe::moe_smallm_down_combine_hc_inject(
+                    ctx,
+                    pass,
+                    down_w,
+                    h,
+                    &ms.ea,
+                    slots,
+                    &ms.scores,
+                    &ms.shared_out,
+                    &ms.shared_gate,
+                    hc.hyper,
+                    hc.inj,
+                    hc.g,
+                    top_k,
+                )?;
+                return Ok(true);
+            }
             moe::moe_smallm_down_combine(
                 ctx,
                 pass,
-                moe_w.expert_down.affine()?,
+                down_w,
                 h,
                 &ms.ea,
                 slots,

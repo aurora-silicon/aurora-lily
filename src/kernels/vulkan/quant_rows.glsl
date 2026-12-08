@@ -11,6 +11,9 @@
 //     QR_RR            weight rows a lane computes per block (1 or 2)
 //     QR_F32           defined: f32 output instead of bf16
 //     QR_SETS          defined: up to four weights in one dispatch (below)
+//     QR_HC_INJECT     defined: epilogue injects bf16(sum) into hyper[MB, G*N]
+//                      via inj[MB, G] (buffers: 4 hyper, 5 inj; params +1,
+//                      with G and inv_g after ls)
 //
 // Buffers: 0 codes, 1 scales, 2 biases, 3 A (bf16), 4 C; params: 5 K, 6 N,
 // 7 GS (a power of two), 8 log2 of the lanes per row set. The grid is one
@@ -100,6 +103,8 @@ float qr_fold(float acc, float s, float qx, float b, float xs) {
 
 #ifdef QR_SETS
 #define QR_PARAMS 17
+#elif defined(QR_HC_INJECT)
+#define QR_PARAMS 6
 #else
 #define QR_PARAMS 5
 #endif
@@ -209,6 +214,17 @@ void main() {
                     }
 #elif defined(QR_F32)
                     F32(c + uint64_t(i) * (4 * N)).v[row0 + r] = sum;
+#elif defined(QR_HC_INJECT)
+                    uint G = arg_u32_ro(QR_PARAMS + 4);
+                    float inv_g = arg_f32_ro(QR_PARAMS + 5);
+                    BF16RO inj = BF16RO(arg(5) + uint64_t(2) * uint64_t(i) * uint64_t(G));
+                    float bv = float(bfloat16_t(sum));
+                    for (uint g = 0u; g < G; ++g) {
+                        float logit = float(inj.v[g]) * inv_g;
+                        float weight = 2.0 / (1.0 + exp(-logit));
+                        uint64_t hp = c + uint64_t(2) * ((uint64_t(i) * uint64_t(G) + uint64_t(g)) * uint64_t(N) + uint64_t(row0 + r));
+                        BF16(hp).v[0] = bfloat16_t(fma(bv, weight, float(BF16(hp).v[0])));
+                    }
 #else
                     BF16(c + uint64_t(i) * (2 * N)).v[row0 + r] = bfloat16_t(sum);
 #endif

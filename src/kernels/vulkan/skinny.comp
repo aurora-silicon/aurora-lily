@@ -205,6 +205,58 @@
 #define SKINNY_REG_Q4 8
 #endif
 
+// Fused hc_inject epilogues for batched branch output projections (m = 2..4):
+// Q4 uses skinny_common.glsl (matching gemm_skinny_q4_bf16_reg_m{2..4}) and
+// Q8 uses quant_rows.glsl (matching gemm_skinny_q8_bf16_reg_m{2..4}).
+#ifdef KERNEL_gemm_skinny_q4_hc_inject_m2
+#define SKINNY_REG_Q4 2
+#define SKINNY_HC_INJECT
+#endif
+#ifdef KERNEL_gemm_skinny_q4_hc_inject_m3
+#define SKINNY_REG_Q4 3
+#define SKINNY_HC_INJECT
+#endif
+#ifdef KERNEL_gemm_skinny_q4_hc_inject_m4
+#define SKINNY_REG_Q4 4
+#define SKINNY_HC_INJECT
+#endif
+#ifdef KERNEL_gemm_skinny_q8_hc_inject_m2
+#define QR_BITS 8
+#define QR_MB 2
+#define QR_RR 2
+#define QR_HC_INJECT
+#endif
+#ifdef KERNEL_gemm_skinny_q8_hc_inject_m2_r1
+#define QR_BITS 8
+#define QR_MB 2
+#define QR_RR 1
+#define QR_HC_INJECT
+#endif
+#ifdef KERNEL_gemm_skinny_q8_hc_inject_m3
+#define QR_BITS 8
+#define QR_MB 3
+#define QR_RR 2
+#define QR_HC_INJECT
+#endif
+#ifdef KERNEL_gemm_skinny_q8_hc_inject_m3_r1
+#define QR_BITS 8
+#define QR_MB 3
+#define QR_RR 1
+#define QR_HC_INJECT
+#endif
+#ifdef KERNEL_gemm_skinny_q8_hc_inject_m4
+#define QR_BITS 8
+#define QR_MB 4
+#define QR_RR 2
+#define QR_HC_INJECT
+#endif
+#ifdef KERNEL_gemm_skinny_q8_hc_inject_m4_r1
+#define QR_BITS 8
+#define QR_MB 4
+#define QR_RR 1
+#define QR_HC_INJECT
+#endif
+
 // f32 output (logits) instead of bf16.
 #if defined(KERNEL_gemm_skinny_q4_f32_m8) || \
     defined(KERNEL_gemm_skinny_q4_f32_m16) || \
@@ -230,7 +282,9 @@
 #endif
 
 #ifdef QR_MB
+#ifndef QR_BITS
 #define QR_BITS 8
+#endif
 #ifdef SKINNY_F32
 #define QR_F32
 #endif
