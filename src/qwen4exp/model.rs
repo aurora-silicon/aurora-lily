@@ -464,6 +464,7 @@ pub struct DecodeState {
     pub(super) conv_slot: usize,
     pub(super) ple: Option<PleState>,
     pub(super) mtp: Option<MtpState>,
+    pub(super) dflash2: Option<super::dflash2::DFlash2State>,
     pub(super) spec: Option<SpecPending>,
     /// The next verify pass encoded ahead and what it needs (`spec.rs`).
     #[cfg(target_os = "linux")]
@@ -486,6 +487,7 @@ pub struct Snapshot {
     gdn: Vec<(Tensor, Tensor)>,
     ple: Option<([u32; 2], Tensor)>,
     mtp_hidden: Option<Tensor>,
+    dflash2: Option<super::dflash2::DFlash2Snapshot>,
     /// Which LM head the draft head takes from here (not in the persisted
     /// layout: a disk read takes [`super::spec::DraftVocab::after_disk_restore`]).
     draft_vocab: super::spec::DraftVocab,
@@ -500,9 +502,14 @@ impl SnapshotApi for Snapshot {
         self.gdn.iter().map(|(a, b)| a.byte_len() + b.byte_len()).sum::<usize>()
             + self.ple.as_ref().map_or(0, |(_, w)| w.byte_len())
             + self.mtp_hidden.as_ref().map_or(0, Tensor::byte_len)
+            + self.dflash2.as_ref().map_or(0, |d| d.bytes())
     }
 
     fn layout(&self) -> Result<Vec<Segment>> {
+        ensure!(
+            self.dflash2.is_none(),
+            "sessions with DFlash2 do not persist to the disk tier"
+        );
         Ok(recurrent_layout(
             self.pos,
             self.gdn.iter().map(|(state, window)| (state, window)),
@@ -802,6 +809,9 @@ impl DecodeState {
         }
         if let Some(mtp) = &self.mtp {
             mtp.hidden.zero_fill();
+        }
+        if let Some(df) = &self.dflash2 {
+            df.reset();
         }
         self.spec = None;
         self.draft_vocab = Default::default();
@@ -1153,6 +1163,8 @@ pub struct Scratch {
     pub(super) prefill: Option<PrefillScratch>,
     /// Speculative-decoding intermediates (models with a draft head).
     pub(super) spec: Option<SpecScratch>,
+    /// DFlash2 parallel block-diffusion drafter scratch.
+    pub(super) dflash2: Option<super::dflash2::DFlash2Scratch>,
     /// Handshake for passes committed ahead of their host inputs.
     pub(super) sync: StepSync,
     /// The vision tower's intermediates, allocated by the first image and
@@ -1816,6 +1828,7 @@ impl Qwen4ExpModel {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -1837,6 +1850,7 @@ impl Qwen4ExpModel {
         session_context: Option<weights::SessionContext>,
         ngram_checkpoint: Option<&Path>,
         mmproj: Option<&Path>,
+        dflash2: Option<&Path>,
     ) -> Result<Self> {
         let gguf_file = super::gguf::is_qwen_gguf(dir.as_ref());
         // A GGUF's n-gram table and optional vision tower (`mmproj`) are
@@ -1895,7 +1909,13 @@ impl Qwen4ExpModel {
             "indexer head dim {} unsupported (kernels are compiled for {INDEXER_D})",
             config.indexer.head_dim
         );
-        let weights = if gguf_file {
+        let dflash2_dir = if with_mtp {
+            dflash2.map(Path::to_path_buf).or_else(super::dflash2::dflash2_dir_from_env)
+        } else {
+            None
+        };
+        let load_mtp = with_mtp && dflash2_dir.is_none();
+        let mut weights = if gguf_file {
             let working_set = ctx.recommended_working_set() as u64;
             let effective_limit = memory_limit
                 .map(|requested| {
@@ -1937,7 +1957,7 @@ impl Qwen4ExpModel {
                 ctx,
                 dir.as_ref(),
                 &config,
-                with_mtp,
+                load_mtp,
                 ngram_dir.as_deref(),
                 expert_slots,
                 expert_usage,
@@ -1945,6 +1965,7 @@ impl Qwen4ExpModel {
                 mmproj_path.as_deref(),
                 effective_limit,
                 session_context,
+                dflash2_dir.is_some(),
             )?
         } else {
             weights::load(
@@ -1952,7 +1973,7 @@ impl Qwen4ExpModel {
                 &dir,
                 &config,
                 storage,
-                with_mtp,
+                load_mtp,
                 vision == VisionMode::Auto,
                 expert_slots,
                 expert_usage,
@@ -1962,6 +1983,21 @@ impl Qwen4ExpModel {
                 session_context,
             )?
         };
+        if let Some(df_dir) = dflash2_dir {
+            let df = super::dflash2::DFlash2Weights::load(ctx, &df_dir, &config)?;
+            let q8 = std::env::var("LILY_DFLASH2_Q8").is_ok_and(|v| v == "1");
+            eprintln!(
+                "qwen4 dflash2: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB) from {}",
+                df.config.num_hidden_layers,
+                df.config.block_size,
+                df.config.sliding_window,
+                if q8 { "Q8_0" } else { "BF16" },
+                df.bytes as f64 / (1024.0 * 1024.0),
+                df_dir.display(),
+            );
+            weights.buffers.extend(df.buffers.iter().cloned());
+            weights.dflash2 = Some(Box::new(df));
+        }
         let hasher = match &config.ple {
             Some(p) => Some(NgramHasher::new(
                 &p.layer_multipliers,
@@ -1989,7 +2025,13 @@ impl Qwen4ExpModel {
         let g16_row_invariant = crate::kernels::qwen_gguf::use_g16_moe(ctx);
         let g16_wide_row_invariant =
             g16_row_invariant && Self::trunk_wide_row_invariant(ctx, &config, &weights);
-        let spec_max_drafts = if weights.mtp.is_some() { 3 } else { 0 };
+        let spec_max_drafts = if let Some(df) = &weights.dflash2 {
+            df.config.max_drafts().min(3)
+        } else if weights.mtp.is_some() {
+            3
+        } else {
+            0
+        };
         let verify_max_drafts = spec_max_drafts;
         Ok(Self {
             config,
@@ -2245,6 +2287,11 @@ impl Qwen4ExpModel {
         self.weights.mtp.is_some()
     }
 
+    /// Whether a DFlash2 drafter is loaded.
+    pub fn has_dflash2(&self) -> bool {
+        self.weights.dflash2.is_some()
+    }
+
     /// Whether the vision tower is loaded.
     pub fn has_vision(&self) -> bool {
         self.weights.vision.is_some()
@@ -2381,6 +2428,12 @@ impl Qwen4ExpModel {
             }),
             None => None,
         };
+        let dflash2 = self
+            .weights
+            .dflash2
+            .as_ref()
+            .map(|df| super::dflash2::DFlash2State::new(ctx, &df.config))
+            .transpose()?;
         Ok(DecodeState {
             pos: 0,
             rope_delta: 0,
@@ -2389,6 +2442,7 @@ impl Qwen4ExpModel {
             conv_slot: 0,
             ple,
             mtp,
+            dflash2,
             spec: None,
             #[cfg(target_os = "linux")]
             ahead: Default::default(),
@@ -3021,11 +3075,20 @@ impl Qwen4ExpModel {
             hidden_log: None,
             trunk_log: None,
             batch: None,
-            spec: self
+            spec: (self.weights.mtp.is_some() || self.weights.dflash2.is_some())
+                .then(|| SpecScratch::new(ctx, cfg, self.verify_max_drafts))
+                .transpose()?,
+            dflash2: self
                 .weights
-                .mtp
+                .dflash2
                 .as_ref()
-                .map(|_| SpecScratch::new(ctx, cfg, self.verify_max_drafts))
+                .map(|df| {
+                    super::dflash2::DFlash2Scratch::new(
+                        ctx,
+                        &df.config,
+                        self.verify_max_drafts + 1,
+                    )
+                })
                 .transpose()?,
         };
         // Under a memory limit the prefill scratch is there from the start,
@@ -3571,6 +3634,17 @@ impl Qwen4ExpModel {
 
         let mut gdn_index = 0usize;
         let mut pending_inject = false;
+        let dflash2_aux = match (&self.weights.dflash2, &s.dflash2) {
+            (Some(df), Some(dsc)) => {
+                if verify {
+                    Some((&dsc.aux_verify, 0usize, m))
+                } else {
+                    let tail = m.min(df.config.sliding_window);
+                    Some((&dsc.aux_prefill, m - tail, tail))
+                }
+            }
+            _ => None,
+        };
         for (layer_index, (layer, lstate)) in
             self.weights.layers.iter().zip(state.layers.iter()).enumerate()
         {
@@ -3637,6 +3711,7 @@ impl Qwen4ExpModel {
                 rope,
                 pending_inject,
                 defer_inject,
+                dflash2_aux,
             )?;
             if !defer_inject {
                 // Keep this layer's routing (and, enabled, the predictions from
@@ -3692,6 +3767,24 @@ impl Qwen4ExpModel {
                 if let (Some(mtp), Some(mst)) = (&self.weights.mtp, &state.mtp) {
                     let images = vision.map_or(&[][..], |v| v.images);
                     self.mtp_catch_up(ctx, &pass, mtp, mst, pos, s, ps, rope, images)?;
+                }
+                if let (Some(df), Some(dst), Some(dsc)) =
+                    (&self.weights.dflash2, &state.dflash2, &s.dflash2)
+                {
+                    let tail = m.min(df.config.sliding_window);
+                    pass.level_barrier(&[&dsc.aux_prefill])?;
+                    df.materialize_ctx(
+                        ctx,
+                        &pass,
+                        dst,
+                        dsc,
+                        &dsc.aux_prefill,
+                        tail,
+                        Arg::Const(tail),
+                        pos + m - tail,
+                        state.rope_delta,
+                        &s.dequant,
+                    )?;
                 }
             }
             BatchMode::Verify { params, step0 } => {
@@ -3843,6 +3936,23 @@ impl Qwen4ExpModel {
                 pending_inject,
             )?;
             pending_inject = false;
+            if let (Some(df), Some(dsc)) = (&self.weights.dflash2, &s.dflash2)
+                && let Some(tap) = df.config.tap_index_for_trunk_layer(layer_index)
+            {
+                let tail = m.min(df.config.sliding_window);
+                let skip = m - tail;
+                crate::kernels::dflash2::pack_aux_bf16(
+                    ctx,
+                    &pass,
+                    &ps.hc.mixed,
+                    &dsc.aux_prefill,
+                    h,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    skip,
+                    tail,
+                )?;
+            }
             match (&layer.mixer, lstate) {
                 (Mixer::Gdn(w), LayerState::Gdn { state: gdn_st, conv_windows }) => {
                     if ane.has_mixer_in(layer_index) {
@@ -3878,11 +3988,29 @@ impl Qwen4ExpModel {
                                 )
                             },
                             |p, row_start, row_count| {
-                                let x_sl = ps.hc.mixed.view(row_start * h, &[row_count, h])?;
-                                let qkv_sl = ps.qkv.view(row_start * qkv_w, &[row_count, qkv_w])?;
-                                let z_sl = ps.z.view(row_start * z_w, &[row_count, z_w])?;
-                                project_mat(ctx, p, &x_sl, &w.in_proj_qkv, &qkv_sl, &s.dequant)?;
-                                project_mat(ctx, p, &x_sl, &w.in_proj_z, &z_sl, &s.dequant)
+                                let x_sl =
+                                    ps.hc.mixed.view(row_start * h, &[row_count, h])?;
+                                let qkv_sl = ps
+                                    .qkv
+                                    .view(row_start * qkv_w, &[row_count, qkv_w])?;
+                                let z_sl =
+                                    ps.z.view(row_start * z_w, &[row_count, z_w])?;
+                                project_mat(
+                                    ctx,
+                                    p,
+                                    &x_sl,
+                                    &w.in_proj_qkv,
+                                    &qkv_sl,
+                                    &s.dequant,
+                                )?;
+                                project_mat(
+                                    ctx,
+                                    p,
+                                    &x_sl,
+                                    &w.in_proj_z,
+                                    &z_sl,
+                                    &s.dequant,
+                                )
                             },
                         )?;
                     } else {
@@ -3926,12 +4054,21 @@ impl Qwen4ExpModel {
                             &ps.branch_out,
                             m,
                             |p, row_start, row_count| {
-                                let x_sl = ps
-                                    .gdn_gated
-                                    .view(row_start * gdn_inner, &[row_count, gdn_inner])?;
-                                let out_sl =
-                                    ps.branch_out.view(row_start * h, &[row_count, h])?;
-                                project_mat(ctx, p, &x_sl, &w.out_proj, &out_sl, &s.dequant)
+                                let x_sl = ps.gdn_gated.view(
+                                    row_start * gdn_inner,
+                                    &[row_count, gdn_inner],
+                                )?;
+                                let out_sl = ps
+                                    .branch_out
+                                    .view(row_start * h, &[row_count, h])?;
+                                project_mat(
+                                    ctx,
+                                    p,
+                                    &x_sl,
+                                    &w.out_proj,
+                                    &out_sl,
+                                    &s.dequant,
+                                )
                             },
                         )?;
                     } else {
@@ -3978,12 +4115,22 @@ impl Qwen4ExpModel {
                                 )
                             },
                             |p, row_start, row_count| {
-                                let x_sl = ps.hc.mixed.view(row_start * h, &[row_count, h])?;
-                                let qg_sl = ps.qg.view(row_start * qg_w, &[row_count, qg_w])?;
-                                let k_sl = ps.k_new.view(row_start * kv_w, &[row_count, kv_w])?;
-                                let v_sl = ps.v_new.view(row_start * kv_w, &[row_count, kv_w])?;
-                                project_mat(ctx, p, &x_sl, &w.q_proj, &qg_sl, &s.dequant)?;
-                                project_mat(ctx, p, &x_sl, &w.k_proj, &k_sl, &s.dequant)?;
+                                let x_sl =
+                                    ps.hc.mixed.view(row_start * h, &[row_count, h])?;
+                                let qg_sl =
+                                    ps.qg.view(row_start * qg_w, &[row_count, qg_w])?;
+                                let k_sl = ps
+                                    .k_new
+                                    .view(row_start * kv_w, &[row_count, kv_w])?;
+                                let v_sl = ps
+                                    .v_new
+                                    .view(row_start * kv_w, &[row_count, kv_w])?;
+                                project_mat(
+                                    ctx, p, &x_sl, &w.q_proj, &qg_sl, &s.dequant,
+                                )?;
+                                project_mat(
+                                    ctx, p, &x_sl, &w.k_proj, &k_sl, &s.dequant,
+                                )?;
                                 project_mat(ctx, p, &x_sl, &w.v_proj, &v_sl, &s.dequant)
                             },
                         )?;
@@ -4055,9 +4202,12 @@ impl Qwen4ExpModel {
                                 let x_sl = ps
                                     .attn_gated
                                     .view(row_start * attn_hq, &[row_count, attn_hq])?;
-                                let out_sl =
-                                    ps.branch_out.view(row_start * h, &[row_count, h])?;
-                                project_mat(ctx, p, &x_sl, &w.o_proj, &out_sl, &s.dequant)
+                                let out_sl = ps
+                                    .branch_out
+                                    .view(row_start * h, &[row_count, h])?;
+                                project_mat(
+                                    ctx, p, &x_sl, &w.o_proj, &out_sl, &s.dequant,
+                                )
                             },
                         )?;
                     } else {
@@ -4210,6 +4360,24 @@ impl Qwen4ExpModel {
             let images = vision.map_or(&[][..], |v| v.images);
             self.mtp_catch_up(ctx, &pass, mtp, mst, pos, s, ps, rope, images)?;
         }
+        if let (Some(df), Some(dst), Some(dsc)) =
+            (&self.weights.dflash2, &state.dflash2, &s.dflash2)
+        {
+            let tail = m.min(df.config.sliding_window);
+            pass.level_barrier(&[&dsc.aux_prefill])?;
+            df.materialize_ctx(
+                ctx,
+                &pass,
+                dst,
+                dsc,
+                &dsc.aux_prefill,
+                tail,
+                Arg::Const(tail),
+                pos + m - tail,
+                state.rope_delta,
+                &s.dequant,
+            )?;
+        }
         // Confirm all in-flight ANE completion fences before submitting the
         // final pass that depends on the last layer's ANE output semaphore so
         // an ANE timeout cannot fault the Vulkan queue watcher.
@@ -4241,6 +4409,7 @@ impl Qwen4ExpModel {
         rope: Rope<'_>,
         mut pending_inject: bool,
         defer_inject: bool,
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
     ) -> Result<bool> {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
@@ -4275,6 +4444,22 @@ impl Qwen4ExpModel {
             ps,
             pending_inject,
         )?;
+        if let (Some(df), Some((dst_aux, skip, count))) =
+            (&self.weights.dflash2, dflash2_aux)
+            && let Some(tap) = df.config.tap_index_for_trunk_layer(layer_index)
+        {
+            crate::kernels::dflash2::pack_aux_bf16(
+                ctx,
+                pass,
+                &ps.hc.mixed,
+                dst_aux,
+                h,
+                df.config.target_layer_ids.len(),
+                tap,
+                skip,
+                count,
+            )?;
+        }
         let mixer_hc = fuse_epilogue.then_some(crate::kernels::qwen_gguf::HcInjectTarget {
             hyper,
             inj: &ps.hc.inj,
@@ -6103,6 +6288,21 @@ impl Qwen4ExpModel {
 
             self.hc_read_decode_after(ctx, pass, &layer.attn_hc, s, pending_inject)?;
             pending_inject = false;
+            if let (Some(df), Some(dsc)) = (&self.weights.dflash2, &s.dflash2)
+                && let Some(tap) = df.config.tap_index_for_trunk_layer(layer_index)
+            {
+                crate::kernels::dflash2::pack_aux_bf16(
+                    ctx,
+                    pass,
+                    &s.hc.mixed,
+                    &dsc.aux_verify,
+                    h,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    0,
+                    1,
+                )?;
+            }
             let decode_hc = (!crate::ablate::on(crate::ablate::Group::Inject)).then_some(
                 crate::kernels::qwen_gguf::HcInjectTarget {
                     hyper: &s.hyper,
@@ -6263,6 +6463,23 @@ impl Qwen4ExpModel {
         let out = s.next_token.view(slot_out, &[1])?;
         sample_f32(ctx, pass, &s.logits, &s.sampler, draw.params, draw.step, &out)?;
         pass.level_barrier(&[&s.next_token])?;
+        if let (Some(df), Some(dst), Some(dsc)) =
+            (&self.weights.dflash2, &state.dflash2, &s.dflash2)
+        {
+            pass.level_barrier(&[&dsc.aux_verify])?;
+            df.materialize_ctx(
+                ctx,
+                pass,
+                dst,
+                dsc,
+                &dsc.aux_verify,
+                1,
+                Arg::Const(1),
+                state.pos,
+                state.rope_delta,
+                &s.dequant,
+            )?;
+        }
         s.sync.signal_done(pass)
     }
 
@@ -7002,7 +7219,8 @@ impl DecodeStateApi for DecodeState {
             .sum();
         let ple = self.ple.as_ref().map_or(0, |p| 2 * p.conv_windows[0].byte_len());
         let mtp = self.mtp.as_ref().map_or(0, |m| m.hidden.byte_len());
-        recurrent + ple + mtp + self.cache_bytes(self.capacity)
+        let dflash2 = self.dflash2.as_ref().map_or(0, |d| d.bytes());
+        recurrent + ple + mtp + dflash2 + self.cache_bytes(self.capacity)
     }
 
     fn snapshot(&self, ctx: &MetalContext) -> Result<Snapshot> {
@@ -7029,11 +7247,13 @@ impl DecodeStateApi for DecodeState {
         }
         let ple = self.ple.as_ref().map(|p| (p.hist, next()));
         let mtp_hidden = self.mtp.as_ref().map(|_| next());
+        let dflash2 = self.dflash2.as_ref().map(|d| d.snapshot(ctx)).transpose()?;
         Ok(Snapshot {
             pos: self.pos,
             gdn,
             ple,
             mtp_hidden,
+            dflash2,
             draft_vocab: self.draft_vocab.at(self.pos),
         })
     }
@@ -7097,6 +7317,11 @@ impl DecodeStateApi for DecodeState {
             _ => anyhow::bail!("snapshot draft-head state mismatch"),
         }
         ctx.blit_copy(&copies)?;
+        match (&self.dflash2, &snapshot.dflash2) {
+            (Some(dst), Some(snap)) => dst.restore(ctx, snap)?,
+            (None, None) => {}
+            _ => anyhow::bail!("snapshot DFlash2 state mismatch"),
+        }
         self.pos = snapshot.pos;
         self.conv_slot = 0;
         self.spec = None;
@@ -7131,7 +7356,13 @@ impl DecodeStateApi for DecodeState {
             (None, None) => {}
             _ => anyhow::bail!("draft-head state mismatch between sessions"),
         }
-        ctx.blit_copy(&copies)
+        ctx.blit_copy(&copies)?;
+        match (&self.dflash2, &from.dflash2) {
+            (Some(dst), Some(src)) => dst.copy_from(ctx, src)?,
+            (None, None) => {}
+            _ => anyhow::bail!("DFlash2 state mismatch between sessions"),
+        }
+        Ok(())
     }
 
     fn prefix_layout(&self, tokens: usize) -> Result<Vec<Segment>> {
@@ -7327,10 +7558,24 @@ impl LanguageModel for Qwen4ExpModel {
             session_context,
             options.ngram_checkpoint.as_deref(),
             options.mmproj.as_deref(),
+            options.dflash2.as_deref(),
         )
         .and_then(|mut model| {
             model.set_kv_format(kv_format);
-            if model.weights.mtp.is_some() && options.mtp_drafts > 0 {
+            if let Some(df) = &model.weights.dflash2 {
+                if options.mtp_drafts > 0 {
+                    model.spec_max_drafts =
+                        options.mtp_drafts.clamp(1, df.config.max_drafts());
+                    let wide_ok = model.weights.expert_cache.is_none()
+                        && model.weights.memory_limit.is_none()
+                        && (ctx.recommended_working_set() as u64) >= 48 * (1u64 << 30);
+                    model.verify_max_drafts = if wide_ok {
+                        MAX_DRAFTS
+                    } else {
+                        model.spec_max_drafts
+                    };
+                }
+            } else if model.weights.mtp.is_some() && options.mtp_drafts > 0 {
                 model.spec_max_drafts = options.mtp_drafts.clamp(3, MAX_DRAFTS);
                 let wide_ok = model.weights.expert_cache.is_none()
                     && model.weights.memory_limit.is_none()
@@ -7425,14 +7670,25 @@ impl LanguageModel for Qwen4ExpModel {
     }
 
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
-        session_bytes(
+        let base = session_bytes(
             &self.config,
             self.weights.mtp.is_some(),
             self.kv_format,
             capacity,
             checkpoints,
         )
-        .ok()
+        .ok()?;
+        let df_ring = self.weights.dflash2.as_ref().map_or(0u64, |df| {
+            let c = &df.config;
+            // K + V BF16 rings: num_layers * 2 * ring_slots * nkv * head_dim * 2 bytes.
+            (c.num_hidden_layers
+                * 2
+                * c.ring_slots
+                * c.num_key_value_heads
+                * c.head_dim
+                * 2) as u64
+        });
+        Some(base + df_ring * (1 + checkpoints as u64))
     }
 
     fn vision_tower(&self) -> Option<VisionTower> {
@@ -7462,6 +7718,9 @@ impl LanguageModel for Qwen4ExpModel {
     }
 
     fn persistence_format(&self) -> Option<String> {
+        if self.weights.dflash2.is_some() {
+            return None;
+        }
         let cfg = &self.config;
         // A q8 cache persists another layout than bf16 (the key of bf16
         // has no format part); the checkpoint's identity keeps two
@@ -7539,7 +7798,7 @@ impl LanguageModel for Qwen4ExpModel {
             None => None,
         };
         let draft_vocab = super::spec::DraftVocab::after_disk_restore(pos);
-        Ok(Snapshot { pos, gdn, ple, mtp_hidden, draft_vocab })
+        Ok(Snapshot { pos, gdn, ple, mtp_hidden, dflash2: None, draft_vocab })
     }
 
     fn bytes_per_token(&self) -> usize {
@@ -7764,7 +8023,7 @@ impl LanguageModel for Qwen4ExpModel {
     }
 
     fn supports_sampled_copy(&self) -> bool {
-        self.weights.mtp.is_some()
+        self.weights.mtp.is_some() || self.weights.dflash2.is_some()
     }
 
     fn set_copy_draft_dists(

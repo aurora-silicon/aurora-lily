@@ -426,3 +426,45 @@ non-matrix-unit path) on 2026-12-03:
   acceptance, matching `--mtp-drafts 0` on greedy generation); `mmproj-BF16.gguf`
   auto-discovers and loads (0.89 GB, 27 blocks) and encodes 256×256 images in
   ~20 ms on GPU.
+
+## DFlash2 parallel block-diffusion drafter
+
+Pass `--dflash2 <DIR>` (or set `LILY_DFLASH2=<DIR>`) to `lily` or `lily-bench`
+to replace Qwen4-35B-A3B's built-in autoregressive MTP layer (`blk.40.*`, 1.72 GB)
+with an external `DFlash2DraftModel` checkpoint such as
+[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+(`src/qwen4exp/dflash2.rs`, `src/kernels/dflash2.rs`,
+`src/kernels/vulkan/dflash2.comp`):
+
+- **Architecture:** 5 causal sliding-window (`W = 2048`, 4096-slot power-of-two
+  KV ring, 20.0 MiB/session) GQA + SwiGLU layers wrapped with 2-tap grouped
+  dynamic causal convolutions, tapping the trunk's mixed attention inputs
+  entering layers `[20, 24, 28, 32, 36]` (`target_layer_ids = [19, 23, 27, 31, 35]`),
+  followed by target `lm_head`, exact row-wise top-16, and the rank-256 bilinear
+  Markov candidate selector (supporting both greedy and exact Leviathan–Chen
+  `T > 0` speculative sampling).
+- **Footprint & quantization:** `753.7 MiB` resident in BF16 (skipping `blk.40`
+  saves ~1 GB vs MTP), or `542.8 MiB` with `LILY_DFLASH2_Q8=1` (packs layer
+  dense weights to `Q8_0` on load). All 10 custom GLSL kernels use
+  `LILY_BF16_BITS` with zero `BFloat16TypeKHR` or `CooperativeMatrixKHR`
+  capabilities.
+- **Measured on `ewb-m5` (16" M5 Max 128 GB, Linux `7.3.0-daily8+`, `UD-Q8_K_XL`
+  with Dec 7 grafted MTP, 2026-12-07, interleaved 2 rounds, fans maxed):**
+  - GSM8K 73p/512d greedy (`d=5`): **170.4 tok/s** (`Q8_0`, 60.6% acc) /
+    **169.5 tok/s** (`BF16`, 61.3% acc) vs **144.9 tok/s** (Dec 7 MTP `d=5`,
+    +17.6%) and **86.6 tok/s** plain decode (**1.97×**); exact greedy digest
+    match (`5ea5071e753b59d9`).
+  - GSM8K 73p/512d sampled (`T=1.0, top_k=20, top_p=0.95`, `d=5`): **180.0 tok/s**
+    (`Q8_0`, 67.5% acc, AL = 4.38) vs **127.7 tok/s** (Dec 7 MTP `d=5`, **+41.0%**).
+  - Coding chat 61p/512d greedy (`d=5`): **112.4 tok/s** (`Q8_0`) vs **107.4 tok/s**
+    (Dec 7 MTP `d=5`, +4.7%); at `d=3`, Dec 7 MTP's higher 3-token acceptance
+    still edges out (`127.1` vs `124.5 tok/s`), exact digest match (`8dcfbb96ae77efe0`).
+  - Draft pass cost: `~3.3–3.75 ms` for `block_size = 6..8` (only `0.54 ms`
+    across all 10 custom DFlash2 kernels combined).
+
+```sh
+LILY_DFLASH2_Q8=1 ./target/release/lily \
+  --model ~/models/Qwen4-35B-A3B-GGUF/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
+  --dflash2 ~/models/Qwen4-35B-A3B-Dflash2 \
+  --mtp-drafts 5
+```

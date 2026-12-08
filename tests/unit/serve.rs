@@ -540,6 +540,7 @@ fn warm_up_on_load_and_reload() {
         kv_format: Default::default(),
         ngram_checkpoint: None,
         mmproj: None,
+        dflash2: None,
         session_checkpoints: None,
     };
     for round in ["load", "reload"] {

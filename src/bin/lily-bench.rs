@@ -114,6 +114,11 @@ struct Cli {
     /// With `--tail-len`: the chunks measured.
     #[arg(long, default_value_t = 5)]
     tails: usize,
+    /// Optional DFlash2 parallel block-diffusion draft checkpoint directory
+    /// (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`), replacing the checkpoint's
+    /// built-in MTP head on Qwen4-35B-A3B (default: `LILY_DFLASH2`).
+    #[arg(long)]
+    dflash2: Option<PathBuf>,
     #[arg(long)]
     json_out: PathBuf,
 }
@@ -474,6 +479,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
         &cli.model,
         &LoadOptions {
             mtp_drafts: cli.drafts,
+            dflash2: cli.dflash2.clone(),
             memory_limit: lily::engine::memory_limit_bytes(
                 cli.memory_limit_gb,
                 cli.memory_gb,

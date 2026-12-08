@@ -2129,12 +2129,14 @@ pub fn load(
     mmproj_path: Option<&Path>,
     memory_limit: Option<u64>,
     session_context: Option<SessionContext>,
+    loads_dflash2: bool,
 ) -> Result<ModelWeights> {
     crate::instance::acquire()?;
     let recording = ctx.record_buffers()?;
     let g = Gguf::open(path)?;
     validate_schema(&g, config, with_mtp)?;
     let loads_mtp = with_mtp && config.mtp.is_some();
+    let loads_draft_embed = loads_mtp || loads_dflash2;
     let first_unused = config.num_hidden_layers + usize::from(loads_mtp);
     // The n-gram table source is checked before anything is mapped.
     let mut table = match &config.ple {
@@ -2192,7 +2194,7 @@ pub fn load(
         .unwrap_or(0);
     let scratch_reserve = gguf_scratch_reserve(config, ctx.matrix_units());
     let base_resident_bytes =
-        gguf_resident_bytes(&g, config, first_unused, paged, loads_mtp)
+        gguf_resident_bytes(&g, config, first_unused, paged, loads_draft_embed)
             .saturating_add(vision_bytes);
 
     // Load ANE prefill programs before planning/allocating the GGUF expert
@@ -2587,7 +2589,7 @@ pub fn load(
         // The draft head's resident rows (its narrow LM head's ids), only
         // when it is loaded: nothing else reads them. Without it
         // `embed_tokens` holds no rows at all.
-        let parts = if loads_mtp {
+        let parts = if loads_draft_embed {
             let (low, spec) =
                 (super::spec::DRAFT_LOW_ROWS, super::spec::DRAFT_SPECIAL_FROM);
             let mut rows = table.read_rows(0, low)?;
@@ -2649,6 +2651,7 @@ pub fn load(
         final_mixer,
         layers,
         mtp,
+        dflash2: None,
         vision,
         expert_cache,
         #[cfg(target_os = "linux")]

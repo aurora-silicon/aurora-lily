@@ -239,6 +239,12 @@ struct Cli {
     #[arg(long, default_value_t = 2)]
     mtp_drafts: usize,
 
+    /// Optional DFlash2 parallel block-diffusion draft checkpoint directory
+    /// (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`), replacing the checkpoint's
+    /// built-in MTP head on Qwen4-35B-A3B (default: `LILY_DFLASH2`).
+    #[arg(long)]
+    dflash2: Option<PathBuf>,
+
     /// The most memory lily should take, in GB (default: what the machine
     /// leaves after a reserve of 12 GB, or a sixth of memory, for the OS,
     /// other apps and the page cache). It can only lower that, never give
@@ -498,6 +504,7 @@ fn run() -> Result<()> {
         ngram_preload: cli.ngram_preload,
         ngram_lock: cli.ngram_lock,
         mtp_drafts: cli.mtp_drafts,
+        dflash2: cli.dflash2,
         memory_limit: lily::engine::memory_limit_bytes(
             cli.memory_limit_gb,
             cli.memory_gb,

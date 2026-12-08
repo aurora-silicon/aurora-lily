@@ -387,6 +387,10 @@ pub struct LoadOptions {
     /// EmbeddingGemma 2). `None` auto-discovers beside the model when
     /// `vision == VisionMode::Auto`.
     pub mmproj: Option<std::path::PathBuf>,
+    /// Optional DFlash2 parallel block-diffusion draft checkpoint directory
+    /// (`--dflash2`; `LILY_DFLASH2` when `None`), replacing the checkpoint's
+    /// built-in MTP head on Qwen4-35B-A3B.
+    pub dflash2: Option<std::path::PathBuf>,
     /// Snapshots one server session may hold: its prompt checkpoints, plus
     /// its decode checkpoints when those are on. Gemma 4 fits the context
     /// of `memory_limit` around them; `None` (the bench, the tools) means

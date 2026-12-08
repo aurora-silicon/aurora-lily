@@ -225,6 +225,7 @@ fn synthetic_state(
             layer: attn(),
             hidden: Tensor::zeros(ctx, &[8], DType::BF16).expect("hidden"),
         }),
+        dflash2: None,
         spec: None,
         #[cfg(target_os = "linux")]
         ahead: Default::default(),

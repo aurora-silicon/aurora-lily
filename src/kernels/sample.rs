@@ -219,6 +219,12 @@ impl DraftDists {
         })
     }
 
+    /// Raw GPU buffers `(ids, probs, counts)` for kernels (e.g. DFlash2's
+    /// selector) that populate slots `0..num_pred` directly on the GPU.
+    pub(crate) fn raw_buffers(&self) -> (&Tensor, &Tensor, &Tensor) {
+        (&self.ids, &self.probs, &self.counts)
+    }
+
     /// Writes point-mass (`q(d) = 1.0`) draft distributions for `drafts` so
     /// [`sample_spec_f32`] performs exact Leviathan–Chen speculative sampling
     /// against deterministic external proposals (such as `ContextCopy`).

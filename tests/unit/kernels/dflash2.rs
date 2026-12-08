@@ -1,0 +1,493 @@
+//! Unit tests for DFlash2 GPU kernels (`src/kernels/dflash2.rs` /
+//! `vulkan/dflash2.comp`) checked against exact f32 CPU references.
+
+use half::bf16;
+
+use super::*;
+use crate::kernels::sample::DraftDists;
+use crate::metal::MetalContext;
+use crate::tensor::{DType, Tensor};
+
+fn f32_to_bf16_round(v: f32) -> f32 {
+    bf16::from_f32(v).to_f32()
+}
+
+fn u32_tensor(ctx: &MetalContext, vals: &[u32], shape: &[usize]) -> Result<Tensor> {
+    Tensor::from_bytes(ctx, bytemuck::cast_slice(vals), shape, DType::U32)
+}
+
+fn bf16_tensor(ctx: &MetalContext, vals: &[f32], shape: &[usize]) -> Tensor {
+    let bits: Vec<u16> = vals.iter().map(|&x| bf16::from_f32(x).to_bits()).collect();
+    Tensor::from_bytes(ctx, bytemuck::cast_slice(&bits), shape, DType::BF16).unwrap()
+}
+
+fn read_bf16(t: &Tensor) -> Vec<f32> {
+    let bits: &[u16] = bytemuck::cast_slice(t.contents());
+    bits.iter().map(|&b| bf16::from_bits(b).to_f32()).collect()
+}
+
+fn lcg(state: &mut u64) -> f32 {
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    (((*state >> 33) as u32) as f32) / (u32::MAX as f32) * 2.0 - 1.0
+}
+
+fn rmsnorm_head_cpu(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let mean_sq = x.iter().map(|&v| v * v).sum::<f32>() / (x.len() as f32);
+    let inv = 1.0 / (mean_sq + eps).sqrt();
+    x.iter().zip(w).map(|(&v, &g)| f32_to_bf16_round(v * inv * g)).collect()
+}
+
+fn rope_neox_cpu(x: &[f32], pos: i32, theta: f32) -> Vec<f32> {
+    let half = x.len() / 2;
+    let mut out = vec![0.0f32; x.len()];
+    for i in 0..half {
+        let freq = theta.powf(-((2 * i) as f32) / (x.len() as f32));
+        let angle = (pos as f32) * freq;
+        let (s, c) = angle.sin_cos();
+        out[i] = f32_to_bf16_round(x[i] * c - x[i + half] * s);
+        out[i + half] = f32_to_bf16_round(x[i + half] * c + x[i] * s);
+    }
+    out
+}
+
+#[test]
+fn dflash2_pack_aux_and_fill_block_ids() {
+    let ctx = MetalContext::new().unwrap();
+    let (src_rows, dst_rows, off, h, k) = (6, 4, 2, 16, 3);
+    let mut rng = 1u64;
+    let src_v: Vec<f32> = (0..src_rows * h).map(|_| lcg(&mut rng)).collect();
+    let src = bf16_tensor(&ctx, &src_v, &[src_rows, h]);
+    let dst = Tensor::zeros(&ctx, &[dst_rows, k * h], DType::BF16).unwrap();
+
+    let draws = u32_tensor(&ctx, &[101, 202, 303, 404], &[4]).unwrap();
+    let accepted = u32_tensor(&ctx, &[2], &[1]).unwrap();
+    let out_ids_gpu = Tensor::zeros(&ctx, &[8], DType::U32).unwrap();
+    let out_ids_host = Tensor::zeros(&ctx, &[8], DType::U32).unwrap();
+
+    let pass = ctx.begin().unwrap();
+    pack_aux_bf16(&ctx, &pass, &src, &dst, h, k, 1, off, dst_rows).unwrap();
+    fill_block_ids_u32(
+        &ctx,
+        &pass,
+        Some(&draws),
+        &out_ids_gpu,
+        Arg::Gpu(&accepted),
+        248077,
+        8,
+    )
+    .unwrap();
+    fill_block_ids_u32(&ctx, &pass, None, &out_ids_host, Arg::Const(999), 248077, 8)
+        .unwrap();
+    pass.commit_wait().unwrap();
+
+    let got_dst = read_bf16(&dst);
+    for r in 0..dst_rows {
+        for c in 0..h {
+            let exp = f32_to_bf16_round(src_v[(off + r) * h + c]);
+            assert_eq!(got_dst[(r * k + 1) * h + c], exp);
+        }
+    }
+    assert_eq!(
+        out_ids_gpu.to_u32().unwrap(),
+        vec![303, 248077, 248077, 248077, 248077, 248077, 248077, 248077]
+    );
+    assert_eq!(
+        out_ids_host.to_u32().unwrap(),
+        vec![999, 248077, 248077, 248077, 248077, 248077, 248077, 248077]
+    );
+}
+
+#[test]
+fn dflash2_grouped_conv_matches_cpu_ref() {
+    let ctx = MetalContext::new().unwrap();
+    let (rows, h, group_size, taps, block_size) = (8, 64, 16, 2, 4);
+    let num_groups = h / group_size;
+    let mut rng = 7u64;
+    let x_v: Vec<f32> =
+        (0..rows * h).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let d_v: Vec<f32> = (0..rows * 2 * taps * num_groups)
+        .map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.2))
+        .collect();
+    let b_v: Vec<f32> =
+        (0..2 * taps * h).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+
+    let x = bf16_tensor(&ctx, &x_v, &[rows, h]);
+    let delta = bf16_tensor(&ctx, &d_v, &[rows, 2 * taps * num_groups]);
+    let base = bf16_tensor(&ctx, &b_v, &[2, taps, h]);
+    let out = Tensor::zeros(&ctx, &[rows, h], DType::BF16).unwrap();
+
+    for side in 0..2 {
+        let pass = ctx.begin().unwrap();
+        grouped_conv_bf16(
+            &ctx, &pass, &x, &delta, &base, &out, rows, h, group_size, taps, side,
+            block_size,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        let got = read_bf16(&out);
+        for r in 0..rows {
+            let pos_in_blk = r % block_size;
+            for c in 0..h {
+                let g = c / group_size;
+                let db = (r * 2 + side) * taps * num_groups;
+                let bs = side * taps * h;
+                let mut acc = (b_v[bs + c] + d_v[db + g]) * x_v[r * h + c];
+                if pos_in_blk >= 1 {
+                    acc += (b_v[bs + h + c] + d_v[db + num_groups + g])
+                        * x_v[(r - 1) * h + c];
+                }
+                let exp = f32_to_bf16_round(acc);
+                assert!(
+                    (got[r * h + c] - exp).abs() <= 1e-2,
+                    "side={side} r={r} c={c}: got {} exp {exp}",
+                    got[r * h + c]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn dflash2_ring_kv_and_attention_match_cpu_ref() {
+    let ctx = MetalContext::new().unwrap();
+    let (nq, nkv, hd) = (16, 2, 128);
+    let (window, ring_slots) = (16, 32);
+    let (pos0, ctx_rows, blk_rows) = (26, 10, 4); // wraps across ring_slots=32 and triggers sliding window!
+    let eps = 1e-6f32;
+    let theta = 10_000_000.0f32;
+    let rope_delta = -3i64;
+    let mut rng = 42u64;
+
+    let k_ctx_raw: Vec<f32> =
+        (0..ctx_rows * nkv * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let v_ctx_raw: Vec<f32> =
+        (0..ctx_rows * nkv * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let q_blk_raw: Vec<f32> =
+        (0..blk_rows * nq * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let k_blk_raw: Vec<f32> =
+        (0..blk_rows * nkv * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let v_blk_raw: Vec<f32> =
+        (0..blk_rows * nkv * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let q_norm_v: Vec<f32> =
+        (0..hd).map(|_| f32_to_bf16_round(1.0 + 0.1 * lcg(&mut rng))).collect();
+    let k_norm_v: Vec<f32> =
+        (0..hd).map(|_| f32_to_bf16_round(1.0 + 0.1 * lcg(&mut rng))).collect();
+
+    let k_ctx = bf16_tensor(&ctx, &k_ctx_raw, &[ctx_rows, nkv, hd]);
+    let v_ctx = bf16_tensor(&ctx, &v_ctx_raw, &[ctx_rows, nkv, hd]);
+    let k_ring = Tensor::zeros(&ctx, &[ring_slots, nkv, hd], DType::BF16).unwrap();
+    let v_ring = Tensor::zeros(&ctx, &[ring_slots, nkv, hd], DType::BF16).unwrap();
+    let q_blk = bf16_tensor(&ctx, &q_blk_raw, &[blk_rows, nq, hd]);
+    let k_blk = bf16_tensor(&ctx, &k_blk_raw, &[blk_rows, nkv, hd]);
+    let v_blk = bf16_tensor(&ctx, &v_blk_raw, &[blk_rows, nkv, hd]);
+    let q_norm = bf16_tensor(&ctx, &q_norm_v, &[hd]);
+    let k_norm = bf16_tensor(&ctx, &k_norm_v, &[hd]);
+
+    let valid_ctx = 8usize; // leave last 2 rows uncommitted via Arg::Gpu!
+    let valid_t = u32_tensor(&ctx, &[valid_ctx as u32], &[1]).unwrap();
+    let base_pos = pos0 + valid_ctx;
+    let base_pos_t = u32_tensor(&ctx, &[base_pos as u32], &[1]).unwrap();
+    let partial = Tensor::zeros(&ctx, &[blk_rows, nq, 4, 130], DType::F32).unwrap();
+    let out = Tensor::zeros(&ctx, &[blk_rows, nq, hd], DType::BF16).unwrap();
+
+    // First populate positions 0..pos0 with deterministic entries so sliding window reads valid slots.
+    let pre_k_raw: Vec<f32> =
+        (0..pos0 * nkv * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let pre_v_raw: Vec<f32> =
+        (0..pos0 * nkv * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let pre_k = bf16_tensor(&ctx, &pre_k_raw, &[pos0, nkv, hd]);
+    let pre_v = bf16_tensor(&ctx, &pre_v_raw, &[pos0, nkv, hd]);
+
+    let pass = ctx.begin().unwrap();
+    kv_scatter_ring_bf16(
+        &ctx,
+        &pass,
+        &pre_k,
+        &pre_v,
+        &k_norm,
+        &k_ring,
+        &v_ring,
+        pos0,
+        Arg::Const(pos0),
+        0,
+        rope_delta,
+        nkv,
+        ring_slots,
+        eps,
+        theta,
+    )
+    .unwrap();
+    kv_scatter_ring_bf16(
+        &ctx,
+        &pass,
+        &k_ctx,
+        &v_ctx,
+        &k_norm,
+        &k_ring,
+        &v_ring,
+        ctx_rows,
+        Arg::Gpu(&valid_t),
+        pos0,
+        rope_delta,
+        nkv,
+        ring_slots,
+        eps,
+        theta,
+    )
+    .unwrap();
+    qk_norm_rope_bf16(
+        &ctx,
+        &pass,
+        &q_blk,
+        &k_blk,
+        &q_norm,
+        &k_norm,
+        blk_rows,
+        Pos::gpu(&base_pos_t, pos0, pos0 + ctx_rows),
+        rope_delta,
+        nq,
+        nkv,
+        eps,
+        theta,
+    )
+    .unwrap();
+    attn_bf16(
+        &ctx,
+        &pass,
+        &q_blk,
+        &k_ring,
+        &v_ring,
+        &k_blk,
+        &v_blk,
+        &partial,
+        &out,
+        blk_rows,
+        Pos::gpu(&base_pos_t, pos0, pos0 + ctx_rows),
+        nq,
+        nkv,
+        ring_slots,
+        window,
+        4,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+
+    // Exact CPU reference
+    let mut cpu_k = vec![vec![0.0f32; nkv * hd]; base_pos];
+    let mut cpu_v = vec![vec![0.0f32; nkv * hd]; base_pos];
+    for t in 0..pos0 {
+        for kv in 0..nkv {
+            let off = (t * nkv + kv) * hd;
+            let kn = rmsnorm_head_cpu(&pre_k_raw[off..off + hd], &k_norm_v, eps);
+            let kr = rope_neox_cpu(&kn, t as i32 + rope_delta as i32, theta);
+            cpu_k[t][kv * hd..(kv + 1) * hd].copy_from_slice(&kr);
+            cpu_v[t][kv * hd..(kv + 1) * hd].copy_from_slice(&pre_v_raw[off..off + hd]);
+        }
+    }
+    for r in 0..valid_ctx {
+        let t = pos0 + r;
+        for kv in 0..nkv {
+            let off = (r * nkv + kv) * hd;
+            let kn = rmsnorm_head_cpu(&k_ctx_raw[off..off + hd], &k_norm_v, eps);
+            let kr = rope_neox_cpu(&kn, t as i32 + rope_delta as i32, theta);
+            cpu_k[t][kv * hd..(kv + 1) * hd].copy_from_slice(&kr);
+            cpu_v[t][kv * hd..(kv + 1) * hd].copy_from_slice(&v_ctx_raw[off..off + hd]);
+        }
+    }
+    let mut cpu_qb = vec![vec![0.0f32; nq * hd]; blk_rows];
+    let mut cpu_kb = vec![vec![0.0f32; nkv * hd]; blk_rows];
+    for r in 0..blk_rows {
+        let p = (base_pos + r) as i32 + rope_delta as i32;
+        for h in 0..nq {
+            let off = (r * nq + h) * hd;
+            let qn = rmsnorm_head_cpu(&q_blk_raw[off..off + hd], &q_norm_v, eps);
+            let qr = rope_neox_cpu(&qn, p, theta);
+            cpu_qb[r][h * hd..(h + 1) * hd].copy_from_slice(&qr);
+        }
+        for kv in 0..nkv {
+            let off = (r * nkv + kv) * hd;
+            let kn = rmsnorm_head_cpu(&k_blk_raw[off..off + hd], &k_norm_v, eps);
+            let kr = rope_neox_cpu(&kn, p, theta);
+            cpu_kb[r][kv * hd..(kv + 1) * hd].copy_from_slice(&kr);
+        }
+    }
+
+    let got = read_bf16(&out);
+    let scale = (hd as f32).powf(-0.5);
+    let mut max_err = 0.0f32;
+    for r in 0..blk_rows {
+        let p = base_pos + r;
+        let ctx_start = (p + 1).saturating_sub(window);
+        for h in 0..nq {
+            let kv = h / (nq / nkv);
+            let qv = &cpu_qb[r][h * hd..(h + 1) * hd];
+            let mut scores = Vec::new();
+            let mut vs: Vec<&[f32]> = Vec::new();
+            for t in ctx_start..base_pos {
+                let kvec = &cpu_k[t][kv * hd..(kv + 1) * hd];
+                let dot: f32 = qv.iter().zip(kvec).map(|(a, b)| a * b).sum();
+                scores.push(dot * scale);
+                vs.push(&cpu_v[t][kv * hd..(kv + 1) * hd]);
+            }
+            for j in 0..=r {
+                let kvec = &cpu_kb[j][kv * hd..(kv + 1) * hd];
+                let dot: f32 = qv.iter().zip(kvec).map(|(a, b)| a * b).sum();
+                scores.push(dot * scale);
+                let off = (j * nkv + kv) * hd;
+                vs.push(&v_blk_raw[off..off + hd]);
+            }
+            let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = scores.iter().map(|&s| (s - m).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            for d in 0..hd {
+                let exp_v: f32 =
+                    exps.iter().zip(&vs).map(|(&w, v)| w * v[d]).sum::<f32>() / sum;
+                let g = got[(r * nq + h) * hd + d];
+                max_err = max_err.max((g - exp_v).abs());
+            }
+        }
+    }
+    assert!(max_err < 2e-2, "dflash2 attention max_err={max_err}");
+}
+
+#[test]
+fn dflash2_topk16_and_selector_match_cpu_ref() {
+    let ctx = MetalContext::new().unwrap();
+    let (rows, vocab, top_k, rank) = (3, 5000, 16, 64);
+    let mut rng = 123u64;
+    let mut logits_v: Vec<f32> =
+        (0..rows * vocab).map(|_| lcg(&mut rng) * 3.0).collect();
+    // Inject deterministic ties to verify lowest-id tie-breaking.
+    logits_v[17] = 10.0;
+    logits_v[4096] = 10.0;
+
+    let logits = Tensor::from_f32(&ctx, &logits_v, &[rows, vocab]).unwrap();
+    let part_wgs = topk_part_wgs(vocab);
+    let part_vals = Tensor::zeros(&ctx, &[rows, part_wgs * top_k], DType::F32).unwrap();
+    let part_ids = Tensor::zeros(&ctx, &[rows, part_wgs * top_k], DType::U32).unwrap();
+    let cand_vals = Tensor::zeros(&ctx, &[rows, top_k], DType::F32).unwrap();
+    let cand_ids = Tensor::zeros(&ctx, &[rows, top_k], DType::U32).unwrap();
+
+    let h_proj_v: Vec<f32> =
+        (0..rows * rank).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let pred_cb_v: Vec<f32> =
+        (0..vocab * rank).map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.5)).collect();
+    let succ_cb_v: Vec<f32> =
+        (0..vocab * rank).map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.5)).collect();
+
+    let h_proj = bf16_tensor(&ctx, &h_proj_v, &[rows, rank]);
+    let pred_cb = bf16_tensor(&ctx, &pred_cb_v, &[vocab, rank]);
+    let succ_cb = bf16_tensor(&ctx, &succ_cb_v, &[vocab, rank]);
+    let anchor = 77u32;
+    let block_ids = u32_tensor(&ctx, &[anchor, 0, 0, 0], &[4]).unwrap();
+    let out_greedy = Tensor::zeros(&ctx, &[rows], DType::U32).unwrap();
+    let dists_greedy = DraftDists::new(&ctx, rows).unwrap();
+
+    let pass = ctx.begin().unwrap();
+    topk16_f32(
+        &ctx, &pass, &logits, &part_vals, &part_ids, &cand_vals, &cand_ids, rows,
+        vocab, top_k,
+    )
+    .unwrap();
+    selector_bf16(
+        &ctx,
+        &pass,
+        &cand_ids,
+        &cand_vals,
+        &h_proj,
+        &pred_cb,
+        &succ_cb,
+        &block_ids,
+        &out_greedy,
+        &dists_greedy,
+        rows,
+        rank,
+        top_k,
+        0.0,
+        1.0,
+        0.0,
+        0,
+        0,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+
+    let got_ids = cand_ids.to_u32().unwrap();
+    let got_vals = cand_vals.to_f32().unwrap();
+    // Check top-16 exactness & tie-break
+    for r in 0..rows {
+        let mut pairs: Vec<(f32, u32)> =
+            (0..vocab).map(|i| (logits_v[r * vocab + i], i as u32)).collect();
+        pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for k in 0..top_k {
+            assert_eq!(got_ids[r * top_k + k], pairs[k].1, "row {r} k={k}");
+            assert_eq!(got_vals[r * top_k + k], pairs[k].0, "row {r} k={k}");
+        }
+    }
+
+    // Check greedy Markov walk against CPU reference
+    let mut prev = anchor as usize;
+    let mut exp_tokens = Vec::new();
+    for e in 0..rows {
+        let mut best_c = 0usize;
+        let mut best_s = f32::NEG_INFINITY;
+        for c in 0..top_k {
+            let cid = got_ids[e * top_k + c] as usize;
+            let mut dot = 0.0f32;
+            for i in 0..rank {
+                dot += pred_cb_v[prev * rank + i]
+                    * h_proj_v[e * rank + i]
+                    * succ_cb_v[cid * rank + i];
+            }
+            let s = got_vals[e * top_k + c] + dot;
+            if s > best_s {
+                best_s = s;
+                best_c = c;
+            }
+        }
+        let tok = got_ids[e * top_k + best_c];
+        exp_tokens.push(tok);
+        prev = tok as usize;
+    }
+    assert_eq!(out_greedy.to_u32().unwrap(), exp_tokens);
+
+    // Also test sampled mode writes normalized probabilities summing to 1.0
+    let out_samp = Tensor::zeros(&ctx, &[rows], DType::U32).unwrap();
+    let dists_samp = DraftDists::new(&ctx, rows).unwrap();
+    let pass = ctx.begin().unwrap();
+    selector_bf16(
+        &ctx,
+        &pass,
+        &cand_ids,
+        &cand_vals,
+        &h_proj,
+        &pred_cb,
+        &succ_cb,
+        &block_ids,
+        &out_samp,
+        &dists_samp,
+        rows,
+        rank,
+        top_k,
+        1.0,
+        1.0,
+        0.0,
+        42,
+        7,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    let (d_ids, d_probs, d_counts) = dists_samp.raw_buffers();
+    let counts = d_counts.to_u32().unwrap();
+    let probs = d_probs.to_f32().unwrap();
+    let ids_all = d_ids.to_u32().unwrap();
+    let samp_toks = out_samp.to_u32().unwrap();
+    for e in 0..rows {
+        assert_eq!(counts[e] as usize, top_k);
+        let row_probs = &probs[e * SAMPLE_K_CAP..e * SAMPLE_K_CAP + top_k];
+        let row_ids = &ids_all[e * SAMPLE_K_CAP..e * SAMPLE_K_CAP + top_k];
+        let sum: f32 = row_probs.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5, "slot {e} prob sum={sum}");
+        assert!(row_ids.contains(&samp_toks[e]), "drawn token not in candidate set");
+    }
+}
