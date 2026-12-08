@@ -114,6 +114,9 @@ pub struct Inkling2Model {
     pub prefill_rows: usize,
     pub memory_limit: Option<u64>,
     pub fitted_context: Option<usize>,
+    /// What the session store keeps free for the request's session under a
+    /// fitted `--memory-limit-gb`: the session's peak at the fitted context.
+    pub acquire_reserve: Option<u64>,
     pub dspark: Option<Inkling2Dspark>,
     /// Optional external DFlash2 parallel block-diffusion drafter
     /// (`--dflash2` / `LILY_DFLASH2`, e.g. `incoai/Inkling-2-Mini-DFlash2`).
@@ -787,6 +790,7 @@ impl Inkling2Model {
             },
             memory_limit: None,
             fitted_context: None,
+            acquire_reserve: None,
             dspark: None,
             dflash2: None,
             drafts: 0,

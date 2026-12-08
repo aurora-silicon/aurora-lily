@@ -1300,7 +1300,7 @@ impl<M: LanguageModel> SessionStore<M> {
         }
 
         let Some((index, resume_at)) = best else {
-            self.keep_reserve(ctx);
+            self.evict_for_fresh(ctx);
             let state = model.new_state(ctx, prompt.len())?;
             let session = Session::new(state, self.lineages.next());
             self.trim(ctx, session.bytes());
@@ -1414,7 +1414,7 @@ impl<M: LanguageModel> SessionStore<M> {
         len: usize,
     ) -> Result<Acquired<M>> {
         let started = Instant::now();
-        self.keep_reserve(ctx);
+        self.evict_for_fresh(ctx);
         if self.disk.as_ref().is_none_or(|d| !d.contains(id)) {
             // Spilling for the reserve pushed the entry out of the disk tier.
             let state = model.new_state(ctx, prompt.len())?;
@@ -1527,6 +1527,21 @@ impl<M: LanguageModel> SessionStore<M> {
             &mut |w| state.write_prefix(n, w),
             &mut |_, w| snapshot.write_to(w),
         )
+    }
+
+    /// Makes room before allocating a fresh session: respects `max_sessions`
+    /// (leaving room for the new session so `--max-sessions 1` does not
+    /// transiently hold two full sessions in GPU memory) and then enforces the
+    /// acquire reserve.
+    fn evict_for_fresh(&mut self, ctx: &MetalContext) {
+        if self.max_sessions > 0 {
+            while self.len() >= self.max_sessions {
+                if !self.evict_lru(ctx) {
+                    break;
+                }
+            }
+        }
+        self.keep_reserve(ctx);
     }
 
     /// With a reserve ([`Self::with_acquire_reserve`]), evicts until it fits

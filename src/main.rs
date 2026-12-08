@@ -484,6 +484,15 @@ fn flag_values(matches: &ArgMatches) -> Vec<FlagValue> {
 /// Exits 75 when another lily instance holds the lock (`lily::instance`), 1
 /// on any other error.
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    // Enable read-only host-memory imports on Borealis unless the caller
+    // explicitly configured the option: otherwise `new_buffer_mapped` falls
+    // back to copying every GGUF chunk into anonymous GPU memory while also
+    // populating the Linux page cache (2x RAM on 16 GB Apple Silicon Macs).
+    if std::env::var_os("hk_host_memory_read_only").is_none() {
+        // SAFETY: called at process entry before any threads are spawned.
+        unsafe { std::env::set_var("hk_host_memory_read_only", "true") };
+    }
     lily::instance::exit_code(run())
 }
 

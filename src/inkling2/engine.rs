@@ -484,6 +484,7 @@ impl LanguageModel for Inkling2Model {
             )?;
             model.prefill_rows = rows;
             model.fitted_context = Some(ctx_len);
+            model.acquire_reserve = model.session_bytes(ctx_len, checkpoints);
             eprintln!(
                 "inkling2: --memory-limit-gb {:.1} ({:.2} GB) leaves {:.2} GB after {:.2} GB weights+scratch: \
                  up to {ctx_len} tokens ({checkpoints} snapshots), prompt runs of {rows} rows",
@@ -519,6 +520,10 @@ impl LanguageModel for Inkling2Model {
 
     fn memory_limit(&self) -> Option<u64> {
         self.memory_limit
+    }
+
+    fn acquire_reserve(&self) -> Option<u64> {
+        self.acquire_reserve
     }
 
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
