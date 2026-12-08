@@ -119,8 +119,9 @@ struct Cli {
     #[arg(long, default_value_t = 5)]
     tails: usize,
     /// Optional DFlash2 parallel block-diffusion draft checkpoint directory
-    /// (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`), replacing the checkpoint's
-    /// built-in MTP head on Qwen4-35B-A3B (default: `LILY_DFLASH2`).
+    /// (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`) for Qwen4-35B-A3B (default:
+    /// `LILY_DFLASH2`; keeps `blk.40` MTP resident for hybrid fallback on
+    /// unconstrained loads unless `LILY_DFLASH2_HYBRID=0`).
     #[arg(long)]
     dflash2: Option<PathBuf>,
     #[arg(long)]

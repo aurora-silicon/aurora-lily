@@ -300,11 +300,15 @@ impl Qwen4ExpModel {
     /// when every trunk layer stays on exact-F32 `m = 1..=8` kernels
     /// (`g16_wide_row_invariant`).
     /// `LILY_DRAFT_GATE=force` overrides this check on Linux for benchmarking.
-    pub(super) fn draft_gated(&self, drafts: usize) -> bool {
+    /// Whether the draft gate drops proposals for the selected drafter
+    /// (`use_dflash2 = true` for DFlash2 cumulative gating, `false` for `blk.40`
+    /// MTP `DRAFT_MIN_PROB` gating).
+    /// `LILY_DRAFT_GATE=force` overrides this check on Linux for benchmarking.
+    pub(super) fn draft_gated_for(&self, drafts: usize, use_dflash2: bool) -> bool {
         if std::env::var("LILY_DRAFT_GATE").is_ok_and(|v| v == "force") {
             return cfg!(target_os = "linux");
         }
-        if self.weights.dflash2.is_some() {
+        if use_dflash2 {
             let max_rows = if self.dflash2_wide_row_invariant {
                 crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
             } else {
@@ -437,8 +441,11 @@ impl Qwen4ExpModel {
         // the exact anchor row when `draft_vocab` is already wide (active
         // CJK/non-ASCII text outside `[0, DRAFT_LOW_ROWS) ∪ [DRAFT_SPECIAL_FROM, ..)`),
         // keeping zero-bubble verify→draft overlap for narrow-vocab text.
-        let (done, sampled, draft) = if let (Some(df), Some(paged)) =
-            (&self.weights.dflash2, &self.weights.embed_paged)
+        let verified_dflash2 = state.last_draft_dflash2;
+        let drafted_dflash2 = state.use_dflash2();
+        let (done, sampled, draft) = if drafted_dflash2
+            && let (Some(df), Some(paged)) =
+                (&self.weights.dflash2, &self.weights.embed_paged)
             && state.draft_vocab.wide(pos_before)
         {
             mark("committed");
@@ -469,14 +476,14 @@ impl Qwen4ExpModel {
             }
             let draft = self
                 .encode_dflash2_selected(
-                    ctx, state, s, pos_before, m, chain, params, true,
+                    ctx, state, s, pos_before, pending, m, chain, params, true,
                 )?
                 .commit()?;
             (done, sampled, draft)
         } else {
-            let draft_pass = if self.weights.dflash2.is_some() {
+            let draft_pass = if drafted_dflash2 {
                 self.encode_dflash2_selected(
-                    ctx, state, s, pos_before, m, chain, params, false,
+                    ctx, state, s, pos_before, pending, m, chain, params, false,
                 )?
             } else {
                 self.encode_draft_selected(
@@ -522,6 +529,8 @@ impl Qwen4ExpModel {
             sampled: sampled.clone(),
             uses_penalties: params.uses_penalties(),
             chain,
+            verified_dflash2,
+            drafted_dflash2,
             verify_gpu_end,
         });
         Ok((sampled, draft))
@@ -568,6 +577,8 @@ impl Qwen4ExpModel {
         // rejected rows' draws. (The running draft pass never touches the
         // counts: its draws are greedy.)
         state.pos = pending.pos_before + accepted + 1;
+        state.last_verified_dflash2 = pending.verified_dflash2;
+        state.last_draft_dflash2 = pending.drafted_dflash2;
         if let (Some(pst), Some(before)) = (&mut state.ple, pending.hist_before) {
             pst.hist = NgramHasher::advance(before, &pending.tokens[..=accepted]);
         }
@@ -586,7 +597,7 @@ impl Qwen4ExpModel {
                 // The draft pass rolled back to the GPU's count; roll back
                 // further to the engine's.
                 let s = &*s;
-                if self.weights.dflash2.is_some() {
+                if pending.drafted_dflash2 || self.weights.mtp.is_none() {
                     self.encode_trunk_rollback_only(ctx, state, s, accepted, m)?
                         .commit()?
                         .wait()?;
@@ -636,6 +647,7 @@ impl Qwen4ExpModel {
                     chain,
                     accepted + 1,
                     m,
+                    pending.drafted_dflash2,
                     &draft,
                 )?;
                 self.collect_drafts(s, draft, chain, &pending)?
@@ -695,6 +707,7 @@ impl Qwen4ExpModel {
         chain: usize,
         fed: usize,
         prev_m: usize,
+        drafted_dflash2: bool,
         draft: &PendingPass<'_>,
     ) -> Result<()> {
         mark("ahead");
@@ -711,7 +724,7 @@ impl Qwen4ExpModel {
             return Ok(());
         }
         let step0 = step0 + fed;
-        let gated = self.draft_gated(chain);
+        let gated = self.draft_gated_for(chain, drafted_dflash2);
         let has_cache = self.weights.expert_cache.is_some();
         let mut encoded_list = Vec::with_capacity(if gated && !has_cache { chain } else { 1 });
         // With an expert cache, pre-encode at most one pass so FIFO cache
@@ -1040,7 +1053,9 @@ impl Qwen4ExpModel {
         );
         ensure!(state.pos > 0, "draft_initial before any token was fed");
         state.draft_vocab.note(state.pos, &[first]);
-        if self.weights.dflash2.is_some() {
+        let use_dflash2 = state.use_dflash2();
+        state.last_draft_dflash2 = use_dflash2;
+        if use_dflash2 {
             return self
                 .draft_initial_dflash2(ctx, state, s, first, drafts, params, step0);
         }
@@ -1087,7 +1102,7 @@ impl Qwen4ExpModel {
             return Ok(Vec::new());
         }
         let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
-        if !self.draft_gated(drafts) {
+        if !self.draft_gated_for(drafts, false) {
             return Ok(tokens);
         }
         Ok(gate_proposals(tokens, &sp.draft_probs.to_f32()?[..drafts]))
@@ -1123,11 +1138,11 @@ impl Qwen4ExpModel {
         }
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
         let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
-        if !self.draft_gated(drafts) {
+        if !self.draft_gated_for(drafts, pending.drafted_dflash2) {
             return Ok(tokens);
         }
         let probs = sp.draft_probs.to_f32()?;
-        if self.weights.dflash2.is_some() {
+        if pending.drafted_dflash2 {
             Ok(gate_dflash2_proposals(tokens, &probs[..drafts]))
         } else {
             Ok(gate_proposals(tokens, &probs[..drafts]))
@@ -1397,6 +1412,26 @@ impl Qwen4ExpModel {
             )?;
             pass.level_barrier(&[])?;
         }
+        // In hybrid mode (both DFlash2 and `blk.40` MTP loaded), keep
+        // DFlash2's sliding KV ring synchronized on accepted verify rows while
+        // MTP drafts so switching back to DFlash2 is seamless.
+        if let (Some(df), Some(dst), Some(dsc)) =
+            (&self.weights.dflash2, &state.dflash2, &s.dflash2)
+        {
+            df.materialize_ctx(
+                ctx,
+                &pass,
+                dst,
+                dsc,
+                &dsc.aux_verify,
+                m,
+                Arg::Gpu(&keep_rows),
+                pos0,
+                0,
+                &s.dequant,
+            )?;
+            pass.level_barrier(&[&s.dequant])?;
+        }
 
         // With a paged embedding the head's row before this pass pairs its
         // input hidden with the pending token, the previous step's new draw,
@@ -1475,7 +1510,7 @@ impl Qwen4ExpModel {
             pass.level_barrier(&[&sp.chain_in])?;
             let ps1 = capacity.rows(1)?;
             let head_params = draft_params(params);
-            let gated = self.draft_gated(chain);
+            let gated = self.draft_gated_for(chain, false);
             let mut last = sp.chain_in.view(0, &[1, wide])?;
             #[cfg(target_os = "linux")]
             let full_step_gate = gated && chain >= 3;
@@ -1795,7 +1830,7 @@ impl Qwen4ExpModel {
                 for i in 0..drafts {
                     // Head: mixer over the last residual row, the head's LM
                     // head (the trunk's, or its 4-bit copy), argmax.
-                    let gated = self.draft_gated(drafts);
+                    let gated = self.draft_gated_for(drafts, false);
                     self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
                     let logits = self.draft_head_logits(
                         ctx,
@@ -1888,6 +1923,10 @@ impl Qwen4ExpModel {
         if let Some(paged) = &self.weights.embed_paged {
             paged.fill(&block_ids_host, &dsc.x.view(0, &[block_len, h])?)?;
         }
+        if self.weights.mtp.is_some() && state.mtp.is_some() {
+            sp.mtp_ids.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[first]))?;
+            self.stage_draft_rows(s, &[first])?;
+        }
 
         let pass = ctx.begin_concurrent()?;
         pass.set_label("dflash2_initial");
@@ -1921,6 +1960,31 @@ impl Qwen4ExpModel {
             &sp.dists,
             &s.dequant,
         )?;
+        // In hybrid mode, also write `blk.40`'s cache row at `state.pos - 1`
+        // pairing `mst.hidden` with `first` so `MtpState` stays bit-identical
+        // to standalone MTP if the session switches to MTP later.
+        if let (Some(mtp), Some(mst)) = (&self.weights.mtp, &state.mtp) {
+            let capacity = s
+                .prefill
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+            let wide = self.config.hc_width();
+            pass.level_barrier(&[&s.dequant])?;
+            self.mtp_block_caches(
+                ctx,
+                &pass,
+                mtp,
+                mst,
+                &mst.hidden.view(0, &[1, wide])?,
+                &sp.mtp_ids.view(0, &[1])?,
+                state.pos - 1,
+                s,
+                &capacity.rows(1)?,
+                Rope::Delta(state.rope_delta),
+                &[],
+                self.weights.embed_paged.is_some(),
+            )?;
+        }
         s.sync.signal_done(&pass)?;
         let done = pass.end()?.commit()?.wait_retain_polled()?;
         if profiling() {
@@ -1934,7 +1998,7 @@ impl Qwen4ExpModel {
             }
         }
         let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
-        if !self.draft_gated(drafts) {
+        if !self.draft_gated_for(drafts, true) {
             return Ok(tokens);
         }
         Ok(gate_dflash2_proposals(tokens, &sp.draft_probs.to_f32()?[..drafts]))
@@ -1952,6 +2016,7 @@ impl Qwen4ExpModel {
         state: &DecodeState,
         s: &Scratch,
         pos0: usize,
+        pending: u32,
         m: usize,
         chain: usize,
         params: &SamplingParams,
@@ -2074,6 +2139,48 @@ impl Qwen4ExpModel {
                 &s.dequant,
             )?;
         }
+        // In hybrid mode, keep `blk.40` MTP's KV + indexer caches and `hidden`
+        // synchronized with `mtp_block_caches` (no query, attention, o_proj,
+        // MoE, or LM head) so switching to MTP incurs zero catch-up stall.
+        if let (Some(mtp), Some(mst)) = (&self.weights.mtp, &state.mtp) {
+            let wide = cfg.hc_width();
+            let rope = Rope::Delta(state.rope_delta);
+            let x_staged = self.weights.embed_paged.is_some();
+            pass.level_barrier(&[&s.dequant])?;
+            if x_staged && !in_narrow_head(pending) {
+                ensure!(pos0 > 0, "a verify pass at position 0");
+                self.mtp_block_caches(
+                    ctx,
+                    &pass,
+                    mtp,
+                    mst,
+                    &mst.hidden.view(0, &[1, wide])?,
+                    &capacity.ids.view(0, &[1])?,
+                    pos0 - 1,
+                    s,
+                    &capacity.rows(1)?,
+                    rope,
+                    &[],
+                    true,
+                )?;
+                pass.level_barrier(&[])?;
+            }
+            let hidden = capacity.hyper.view(0, &[m, wide])?;
+            copy_row(ctx, &pass, &hidden, Arg::Gpu(&accepted), &mst.hidden)?;
+            let ps = capacity.rows(m)?;
+            if x_staged {
+                self.embed_draws_staged(
+                    ctx,
+                    &pass,
+                    &draws,
+                    &capacity.ids.view(0, &[m])?,
+                    &ps,
+                )?;
+            }
+            self.mtp_block_caches(
+                ctx, &pass, mtp, mst, &hidden, &draws, pos0, s, &ps, rope, &[], x_staged,
+            )?;
+        }
         s.sync.signal_done(&pass)?;
         pass.end()
     }
@@ -2125,6 +2232,15 @@ impl Qwen4ExpModel {
                 &pst.conv_windows[state.conv_slot],
                 accepted + 1,
             )?;
+        }
+        if let Some(mst) = &state.mtp {
+            let capacity = s
+                .prefill
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+            let wide = cfg.hc_width();
+            let keep = capacity.hyper.view(accepted * wide, &[wide])?;
+            copy_words(ctx, &pass, &keep, &mst.hidden)?;
         }
         s.sync.signal_done(&pass)?;
         pass.end()

@@ -203,3 +203,116 @@ fn q8_0_quantization_roundtrips_within_expected_error() {
         }
     }
 }
+
+#[test]
+fn hybrid_drafter_stays_on_dflash2_within_window_or_high_acc() {
+    let mut h = HybridDrafter::new(2048);
+    assert_eq!(h.active(), DrafterKind::DFlash2);
+    // Inside the 2048-token window, even low acceptance never triggers MTP.
+    for step in 0..20 {
+        let got = h.observe(1024 + step * 2, DrafterKind::DFlash2, 5, 0, 20.0, false);
+        assert_eq!(got, DrafterKind::DFlash2);
+    }
+    // Past the window with a brief 2-step zero dip after a strong start
+    // (like PY8K: 3, 0, 5, 0, 0, 3, 4, 5), stays on DFlash2 without thrashing.
+    for (step, &acc) in [3usize, 0, 5, 0, 0, 3, 4, 5, 3, 4].iter().enumerate() {
+        let got = h.observe(8192 + step * 4, DrafterKind::DFlash2, 5, acc, 22.0, false);
+        assert_eq!(got, DrafterKind::DFlash2);
+    }
+}
+
+#[test]
+fn hybrid_drafter_switches_to_mtp_when_dflash2_dips_past_window_and_mtp_wins() {
+    let mut h = HybridDrafter::new(2048);
+    // 8 low-acceptance DFlash2 steps past W=2048 (~100 tok/s) trigger MTP probe.
+    for step in 0..7 {
+        assert_eq!(
+            h.observe(4096 + step * 2, DrafterKind::DFlash2, 5, 1, 20.0, false),
+            DrafterKind::DFlash2
+        );
+    }
+    assert_eq!(
+        h.observe(4110, DrafterKind::DFlash2, 5, 1, 20.0, false),
+        DrafterKind::Mtp
+    );
+    // 1-step pipeline handoff verifying trailing DFlash2 proposals is ignored.
+    assert_eq!(
+        h.observe(4112, DrafterKind::DFlash2, 5, 0, 25.0, false),
+        DrafterKind::Mtp
+    );
+    // Copy steps are ignored during probe.
+    assert_eq!(
+        h.observe(4118, DrafterKind::Mtp, 5, 5, 20.0, true),
+        DrafterKind::Mtp
+    );
+    // 6 MTP probe steps at ~150 tok/s (3 tok in 20 ms) beat 100 tok/s -> lock MTP.
+    for step in 0..6 {
+        assert_eq!(
+            h.observe(4120 + step * 3, DrafterKind::Mtp, 5, 2, 20.0, false),
+            DrafterKind::Mtp
+        );
+    }
+    assert_eq!(h.active(), DrafterKind::Mtp);
+    // Reset returns cleanly to DFlash2.
+    h.reset();
+    assert_eq!(h.active(), DrafterKind::DFlash2);
+}
+
+#[test]
+fn hybrid_drafter_reverts_when_mtp_probe_loses_and_respects_cooldown() {
+    let mut h = HybridDrafter::new(2048);
+    // 8 low-acceptance DFlash2 steps (~100 tok/s: 2 tok / 20 ms) -> probe MTP.
+    for step in 0..8 {
+        h.observe(4096 + step * 2, DrafterKind::DFlash2, 5, 1, 20.0, false);
+    }
+    assert_eq!(h.active(), DrafterKind::Mtp);
+    // 6 MTP probe steps at ~91 tok/s (2 tok / 22 ms) lose -> revert to DFlash2.
+    for step in 0..5 {
+        assert_eq!(
+            h.observe(4110 + step * 2, DrafterKind::Mtp, 5, 1, 22.0, false),
+            DrafterKind::Mtp
+        );
+    }
+    assert_eq!(
+        h.observe(4120, DrafterKind::Mtp, 5, 1, 22.0, false),
+        DrafterKind::DFlash2
+    );
+    // Cooldown prevents thrashing for 24 steps even if acceptance stays low.
+    for step in 0..24 {
+        assert_eq!(
+            h.observe(4130 + step * 2, DrafterKind::DFlash2, 5, 0, 20.0, false),
+            DrafterKind::DFlash2
+        );
+    }
+}
+
+#[test]
+fn hybrid_drafter_stays_on_dflash2_when_mtp_invalidated_by_plain_decode() {
+    let mut h = HybridDrafter::new(2048);
+    h.invalidate_mtp();
+    assert!(!h.mtp_valid());
+    for step in 0..10 {
+        assert_eq!(
+            h.observe(4096 + step * 2, DrafterKind::DFlash2, 5, 0, 20.0, false),
+            DrafterKind::DFlash2
+        );
+    }
+    // `reset_for_generation` preserves stale MTP status on a resumed prefix.
+    h.reset_for_generation();
+    assert!(!h.mtp_valid());
+    // Full `reset` re-enables hybrid fallback.
+    h.reset();
+    assert!(h.mtp_valid());
+}
+
+#[test]
+fn dflash2_rng_namespace_is_disjoint_from_target_and_mtp() {
+    for step in [0usize, 1, 7, 1024, 0x3FFF_FFFF] {
+        let target = step as u32;
+        let mtp = draft_step(step) as u32;
+        let df2 = (draft_step(step) | 0x8000_0000) as u32;
+        assert_ne!(df2, target);
+        assert_ne!(df2, mtp);
+        assert_ne!(mtp, target);
+    }
+}

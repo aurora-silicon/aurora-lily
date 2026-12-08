@@ -442,6 +442,12 @@ pub(super) struct SpecPending {
     pub(super) uses_penalties: bool,
     /// Proposals the draft pass behind the verify pass chains.
     pub(super) chain: usize,
+    /// Whether the proposals verified by this pass came from DFlash2 (as
+    /// opposed to `blk.40` MTP).
+    pub(super) verified_dflash2: bool,
+    /// Whether the follow-up draft pass queued behind this verify pass ran
+    /// DFlash2 (as opposed to `blk.40` MTP).
+    pub(super) drafted_dflash2: bool,
     /// GPU end time of the verify pass (`LILY_PROFILE` only), for the gap to
     /// the draft pass.
     pub(super) verify_gpu_end: Option<f64>,
@@ -480,6 +486,13 @@ pub struct DecodeState {
     pub(super) ple: Option<PleState>,
     pub(super) mtp: Option<MtpState>,
     pub(super) dflash2: Option<super::dflash2::DFlash2State>,
+    /// Reactive drafter selector when both DFlash2 and full-context MTP
+    /// (`blk.40`) are loaded in the same session.
+    pub(super) hybrid: Option<super::dflash2::HybridDrafter>,
+    /// Which drafter produced the currently pending proposals (`true` = DFlash2).
+    pub(super) last_draft_dflash2: bool,
+    /// Which drafter produced the proposals verified by the last completed step.
+    pub(super) last_verified_dflash2: bool,
     pub(super) spec: Option<SpecPending>,
     /// The next verify pass encoded ahead and what it needs (`spec.rs`).
     #[cfg(target_os = "linux")]
@@ -503,6 +516,9 @@ pub struct Snapshot {
     ple: Option<([u32; 2], Tensor)>,
     mtp_hidden: Option<Tensor>,
     dflash2: Option<super::dflash2::DFlash2Snapshot>,
+    /// Whether `blk.40` MTP caches were kept valid up to `pos` (false if a
+    /// hybrid session ran plain decode `drafts = 0` before snapshotting).
+    hybrid_mtp_valid: bool,
     /// Which LM head the draft head takes from here (not in the persisted
     /// layout: a disk read takes [`super::spec::DraftVocab::after_disk_restore`]).
     draft_vocab: super::spec::DraftVocab,
@@ -811,6 +827,18 @@ impl DecodeState {
     /// Returns the state to position zero. KV and indexer caches need no
     /// clearing: rows past `pos` are never read and get overwritten. The GPU
     /// must be idle on this state's buffers.
+    /// Whether the active speculative drafter for this session is DFlash2
+    /// (`false` when only `blk.40` MTP is loaded or when a hybrid session has
+    /// switched to `blk.40` MTP).
+    pub(super) fn use_dflash2(&self) -> bool {
+        if self.dflash2.is_none() {
+            return false;
+        }
+        self.hybrid
+            .as_ref()
+            .is_none_or(|h| h.active() == super::dflash2::DrafterKind::DFlash2)
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         for lstate in &self.layers {
             if let LayerState::Gdn { state, conv_windows } = lstate {
@@ -828,6 +856,11 @@ impl DecodeState {
         if let Some(df) = &self.dflash2 {
             df.reset();
         }
+        if let Some(h) = &mut self.hybrid {
+            h.reset();
+        }
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
         self.spec = None;
         self.draft_vocab = Default::default();
         self.pos = 0;
@@ -1945,10 +1978,9 @@ impl Qwen4ExpModel {
             }
             None => None,
         };
-        let load_mtp = with_mtp && dflash2_dir.is_none();
-        let mut weights = if gguf_file {
+        let effective_limit = if gguf_file {
             let working_set = ctx.recommended_working_set() as u64;
-            let effective_limit = memory_limit
+            memory_limit
                 .map(|requested| {
                     #[cfg(target_os = "linux")]
                     {
@@ -1983,7 +2015,17 @@ impl Qwen4ExpModel {
                         aurora_cap,
                         machine_memory.is_some(),
                     )
-                });
+                })
+        } else {
+            memory_limit
+        };
+        let hybrid_mtp = with_mtp
+            && dflash2_dir.is_some()
+            && config.mtp.is_some()
+            && super::dflash2::dflash2_hybrid_env()
+            && effective_limit.is_none();
+        let load_mtp = with_mtp && (dflash2_dir.is_none() || hybrid_mtp);
+        let mut weights = if gguf_file {
             super::gguf::load(
                 ctx,
                 dir.as_ref(),
@@ -2017,8 +2059,13 @@ impl Qwen4ExpModel {
         if let Some(df_dir) = dflash2_dir {
             let df = super::dflash2::DFlash2Weights::load(ctx, &df_dir, &config)?;
             let q8 = super::dflash2::dflash2_pack_q8_env();
+            let hybrid_note = if weights.mtp.is_some() {
+                ", hybrid MTP fallback enabled"
+            } else {
+                ""
+            };
             eprintln!(
-                "qwen4 dflash2: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB) from {}",
+                "qwen4 dflash2: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB{hybrid_note}) from {}",
                 df.config.num_hidden_layers,
                 df.config.block_size,
                 df.config.sliding_window,
@@ -2486,6 +2533,13 @@ impl Qwen4ExpModel {
             .as_ref()
             .map(|df| super::dflash2::DFlash2State::new(ctx, &df.config))
             .transpose()?;
+        let hybrid = match (&self.weights.dflash2, &self.weights.mtp) {
+            (Some(df), Some(_)) => {
+                Some(super::dflash2::HybridDrafter::new(df.config.sliding_window))
+            }
+            _ => None,
+        };
+        let starts_dflash2 = dflash2.is_some();
         static NEXT_STATE_ID: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_STATE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2499,6 +2553,9 @@ impl Qwen4ExpModel {
             ple,
             mtp,
             dflash2,
+            hybrid,
+            last_draft_dflash2: starts_dflash2,
+            last_verified_dflash2: starts_dflash2,
             spec: None,
             #[cfg(target_os = "linux")]
             ahead: Default::default(),
@@ -3851,7 +3908,7 @@ impl Qwen4ExpModel {
                         (&self.weights.dflash2, &state.dflash2, &s.dflash2)
                 {
                     let tail = dflash2_tail.min(df.config.sliding_window).min(m);
-                    pass.level_barrier(&[&dsc.aux_prefill])?;
+                    pass.level_barrier(&[&dsc.aux_prefill, &s.dequant])?;
                     df.materialize_ctx(
                         ctx,
                         &pass,
@@ -4447,7 +4504,7 @@ impl Qwen4ExpModel {
                 (&self.weights.dflash2, &state.dflash2, &s.dflash2)
         {
             let tail = dflash2_tail.min(df.config.sliding_window).min(m);
-            pass.level_barrier(&[&dsc.aux_prefill])?;
+            pass.level_barrier(&[&dsc.aux_prefill, &s.dequant])?;
             df.materialize_ctx(
                 ctx,
                 &pass,
@@ -6549,6 +6606,11 @@ impl Qwen4ExpModel {
         if let (Some(df), Some(dst), Some(dsc)) =
             (&self.weights.dflash2, &state.dflash2, &s.dflash2)
         {
+            // Plain decode does not update `blk.40` MTP's caches, so disable
+            // hybrid fallback to MTP on this state until reset/restored cleanly.
+            if let Some(h) = &state.hybrid {
+                h.invalidate_mtp();
+            }
             pass.level_barrier(&[&dsc.aux_verify])?;
             df.materialize_ctx(
                 ctx,
@@ -7331,12 +7393,14 @@ impl DecodeStateApi for DecodeState {
         let ple = self.ple.as_ref().map(|p| (p.hist, next()));
         let mtp_hidden = self.mtp.as_ref().map(|_| next());
         let dflash2 = self.dflash2.as_ref().map(|d| d.snapshot(ctx)).transpose()?;
+        let hybrid_mtp_valid = self.hybrid.as_ref().is_none_or(|h| h.mtp_valid());
         Ok(Snapshot {
             pos: self.pos,
             gdn,
             ple,
             mtp_hidden,
             dflash2,
+            hybrid_mtp_valid,
             draft_vocab: self.draft_vocab.at(self.pos),
         })
     }
@@ -7405,6 +7469,12 @@ impl DecodeStateApi for DecodeState {
             (None, None) => {}
             _ => anyhow::bail!("snapshot DFlash2 state mismatch"),
         }
+        if let Some(h) = &mut self.hybrid {
+            h.reset();
+            h.set_mtp_valid(snapshot.hybrid_mtp_valid);
+        }
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
         self.pos = snapshot.pos;
         self.conv_slot = 0;
         self.spec = None;
@@ -7444,6 +7514,9 @@ impl DecodeStateApi for DecodeState {
             (Some(dst), Some(src)) => dst.copy_from(ctx, src)?,
             (None, None) => {}
             _ => anyhow::bail!("DFlash2 state mismatch between sessions"),
+        }
+        if let (Some(dst), Some(src)) = (&self.hybrid, &from.hybrid) {
+            dst.set_mtp_valid(src.mtp_valid());
         }
         Ok(())
     }
@@ -7879,7 +7952,15 @@ impl LanguageModel for Qwen4ExpModel {
             None => None,
         };
         let draft_vocab = super::spec::DraftVocab::after_disk_restore(pos);
-        Ok(Snapshot { pos, gdn, ple, mtp_hidden, dflash2: None, draft_vocab })
+        Ok(Snapshot {
+            pos,
+            gdn,
+            ple,
+            mtp_hidden,
+            dflash2: None,
+            hybrid_mtp_valid: true,
+            draft_vocab,
+        })
     }
 
     fn bytes_per_token(&self) -> usize {
@@ -8118,14 +8199,38 @@ impl LanguageModel for Qwen4ExpModel {
         sp.dists.write_point_mass(drafts)
     }
 
-    fn self_gating_drafts(&self, drafts: usize) -> bool {
-        self.weights.dflash2.is_some() && self.draft_gated(drafts)
+    fn self_gating_drafts(&self, state: &DecodeState, drafts: usize) -> bool {
+        state.use_dflash2() && self.draft_gated_for(drafts, true)
+    }
+
+    fn observe_spec_step(
+        &self,
+        state: &mut DecodeState,
+        proposed: usize,
+        accepted: usize,
+        step_ms: f64,
+        from_copy: bool,
+    ) {
+        let verified = if state.last_verified_dflash2 {
+            super::dflash2::DrafterKind::DFlash2
+        } else {
+            super::dflash2::DrafterKind::Mtp
+        };
+        let pos = state.pos;
+        if let Some(hybrid) = &mut state.hybrid {
+            hybrid.observe(pos, verified, proposed, accepted, step_ms, from_copy);
+        }
     }
 
     fn reset_draft_rng(&self, state: &mut DecodeState) {
         if let Some(dst) = &state.dflash2 {
             dst.reset_rng();
         }
+        if let Some(h) = &mut state.hybrid {
+            h.reset_for_generation();
+        }
+        state.last_draft_dflash2 = state.dflash2.is_some();
+        state.last_verified_dflash2 = state.dflash2.is_some();
     }
 
     fn draft_initial(

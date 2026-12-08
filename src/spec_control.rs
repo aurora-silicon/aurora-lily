@@ -159,6 +159,37 @@ impl AdaptiveDepth {
         self.observe_step(proposed, accepted, step_ms, false)
     }
 
+    /// Updates only the per-token acceptance estimates (`alpha` / `mtp_alpha`)
+    /// for [`ContextCopy`] without mutating adaptive depth or latency state
+    /// (used while a self-gating drafter such as DFlash2 manages verify depth).
+    pub fn observe_alpha_only(
+        &mut self,
+        proposed: usize,
+        accepted: usize,
+        from_copy: bool,
+    ) {
+        if proposed == 0 {
+            return;
+        }
+        let proposed_clamped = proposed.min(self.max_drafts);
+        let accepted = accepted.min(proposed_clamped);
+        let trials = if accepted < proposed_clamped {
+            (accepted + 1) as f64
+        } else {
+            proposed_clamped as f64
+        };
+        const DECAY: f64 = 0.84;
+        self.ewma_acc = DECAY * self.ewma_acc + accepted as f64;
+        self.ewma_trials = DECAY * self.ewma_trials + trials;
+        self.alpha = (self.ewma_acc / self.ewma_trials.max(1e-6)).clamp(0.05, 0.99);
+        if !from_copy {
+            self.mtp_ewma_acc = DECAY * self.mtp_ewma_acc + accepted as f64;
+            self.mtp_ewma_trials = DECAY * self.mtp_ewma_trials + trials;
+            self.mtp_alpha =
+                (self.mtp_ewma_acc / self.mtp_ewma_trials.max(1e-6)).clamp(0.05, 0.99);
+        }
+    }
+
     /// Like [`Self::observe`], distinguishing context-copy steps (`from_copy`)
     /// from neural MTP steps: copy steps still update overall acceptance,
     /// latency estimates and depth scaling (so sustained verbatim copies climb

@@ -1102,12 +1102,26 @@ pub trait LanguageModel: Sized {
         anyhow::bail!("this model does not support sampled ContextCopy drafts")
     }
 
-    /// Whether this model already adapts verify depth per step from draft
+    /// Whether this model currently adapts verify depth per step from draft
     /// confidence (e.g. DFlash2 cumulative-probability gating), so speculative
     /// generation should draft at `max_k` instead of double-throttling the
     /// draft block with `AdaptiveDepth`.
-    fn self_gating_drafts(&self, _drafts: usize) -> bool {
+    fn self_gating_drafts(&self, _state: &Self::State, _drafts: usize) -> bool {
         false
+    }
+
+    /// Optional per-step telemetry hook called after each completed speculative
+    /// step (`proposed` drafts verified, `accepted` confirmed, taking `step_ms`
+    /// milliseconds; `from_copy` distinguishes context-copy steps). Used by
+    /// hybrid DFlash2/MTP sessions to switch drafters reactively.
+    fn observe_spec_step(
+        &self,
+        _state: &mut Self::State,
+        _proposed: usize,
+        _accepted: usize,
+        _step_ms: f64,
+        _from_copy: bool,
+    ) {
     }
 
     /// Resets per-generation speculative draft RNG state at the start of a new

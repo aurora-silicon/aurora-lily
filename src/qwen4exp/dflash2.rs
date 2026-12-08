@@ -363,6 +363,242 @@ pub fn dflash2_dir_from_env() -> Option<PathBuf> {
     std::env::var_os("LILY_DFLASH2").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+/// Whether unconstrained loads with `--dflash2` keep the checkpoint's built-in
+/// full-context MTP head (`blk.40`) resident for reactive fallback when
+/// generation recalls context evicted past DFlash2's sliding window.
+/// Enabled by default; set `LILY_DFLASH2_HYBRID=0` to skip loading `blk.40`.
+pub fn dflash2_hybrid_env() -> bool {
+    std::env::var("LILY_DFLASH2_HYBRID").map_or(true, |v| v != "0")
+}
+
+/// Active speculative drafter when both DFlash2 and full-context MTP (`blk.40`)
+/// are loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrafterKind {
+    DFlash2,
+    Mtp,
+}
+
+impl DrafterKind {
+    pub fn other(self) -> Self {
+        match self {
+            Self::DFlash2 => Self::Mtp,
+            Self::Mtp => Self::DFlash2,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum HybridMode {
+    Locked {
+        steps: usize,
+        ewma_acc: f64,
+        ewma_tok: f64,
+        ewma_ms: f64,
+        ewma_w: f64,
+        cooldown: usize,
+    },
+    Probing {
+        baseline_tps: f64,
+        steps: usize,
+        tok_sum: usize,
+        ms_sum: f64,
+        acc_sum: usize,
+    },
+}
+
+/// Reactive per-session drafter selector between DFlash2 (fast inside its
+/// `sliding_window`, e.g. 2048 tokens) and the checkpoint's full-context MTP
+/// layer (`blk.40`, higher acceptance when recalling evicted prompt prefix).
+///
+/// Starts on DFlash2. While `pos <= window`, stays on DFlash2 with zero
+/// switching overhead. Past `window`, if rolling accepted drafts per neural
+/// step drops below [`Self::TRIGGER_ACC_PER_STEP`], probes the alternate
+/// drafter for [`Self::PROBE_STEPS`] steps and locks onto whichever delivers
+/// higher measured `tok/s` with hysteresis cooldown.
+#[derive(Clone, Debug)]
+pub struct HybridDrafter {
+    active: DrafterKind,
+    window: usize,
+    /// `false` if this session executed a plain-decode (`drafts = 0`) stretch
+    /// that advanced DFlash2's ring without updating `blk.40` MTP's caches;
+    /// while `false`, the switcher stays permanently on DFlash2 until reset.
+    mtp_valid: std::cell::Cell<bool>,
+    mode: HybridMode,
+}
+
+impl HybridDrafter {
+    const DECAY: f64 = 0.88;
+    const MIN_DECIDE_STEPS: usize = 8;
+    const PROBE_STEPS: usize = 6;
+    const TRIGGER_ACC_PER_STEP: f64 = 1.35;
+    const WIN_RATIO: f64 = 1.03;
+    const COOLDOWN_STEPS: usize = 24;
+
+    pub fn new(window: usize) -> Self {
+        Self {
+            active: DrafterKind::DFlash2,
+            window,
+            mtp_valid: std::cell::Cell::new(true),
+            mode: Self::fresh_locked(0),
+        }
+    }
+
+    fn fresh_locked(cooldown: usize) -> HybridMode {
+        HybridMode::Locked {
+            steps: 0,
+            ewma_acc: 0.0,
+            ewma_tok: 0.0,
+            ewma_ms: 0.0,
+            ewma_w: 0.0,
+            cooldown,
+        }
+    }
+
+    pub fn active(&self) -> DrafterKind {
+        if !self.mtp_valid.get() {
+            return DrafterKind::DFlash2;
+        }
+        self.active
+    }
+
+    pub fn mtp_valid(&self) -> bool {
+        self.mtp_valid.get()
+    }
+
+    pub fn set_mtp_valid(&self, valid: bool) {
+        self.mtp_valid.set(valid);
+    }
+
+    /// Marks `blk.40` MTP caches stale after a plain-decode (`drafts = 0`)
+    /// step so subsequent speculative resumes stay on DFlash2.
+    pub fn invalidate_mtp(&self) {
+        self.mtp_valid.set(false);
+    }
+
+    pub fn reset(&mut self) {
+        self.active = DrafterKind::DFlash2;
+        self.mtp_valid.set(true);
+        self.mode = Self::fresh_locked(0);
+    }
+
+    /// Resets switching state at the start of a new generation on an existing
+    /// prefix-cached session while preserving `mtp_valid`.
+    pub fn reset_for_generation(&mut self) {
+        self.active = DrafterKind::DFlash2;
+        self.mode = Self::fresh_locked(0);
+    }
+
+    /// Observes one completed speculative verify step whose proposals were
+    /// produced by `verified` (`from_copy` excludes context-copy steps).
+    /// Returns the active drafter to queue for the next verify step.
+    pub fn observe(
+        &mut self,
+        pos: usize,
+        verified: DrafterKind,
+        proposed: usize,
+        accepted: usize,
+        step_ms: f64,
+        from_copy: bool,
+    ) -> DrafterKind {
+        if !self.mtp_valid.get() {
+            self.active = DrafterKind::DFlash2;
+            return DrafterKind::DFlash2;
+        }
+        if from_copy || proposed == 0 || !step_ms.is_finite() || step_ms <= 0.01 {
+            return self.active;
+        }
+        // Skip the 1-step pipeline handoff whose verified proposals came from
+        // the previous drafter so probe metrics are never cross-contaminated.
+        if verified != self.active {
+            return self.active;
+        }
+        if pos <= self.window && self.active == DrafterKind::DFlash2 {
+            return self.active;
+        }
+        let emitted = (accepted + 1) as f64;
+        match &mut self.mode {
+            HybridMode::Locked {
+                steps,
+                ewma_acc,
+                ewma_tok,
+                ewma_ms,
+                ewma_w,
+                cooldown,
+            } => {
+                *ewma_acc = Self::DECAY * *ewma_acc + accepted as f64;
+                *ewma_tok = Self::DECAY * *ewma_tok + emitted;
+                *ewma_ms = Self::DECAY * *ewma_ms + step_ms;
+                *ewma_w = Self::DECAY * *ewma_w + 1.0;
+                *steps += 1;
+                if *cooldown > 0 {
+                    *cooldown -= 1;
+                    return self.active;
+                }
+                if *steps >= Self::MIN_DECIDE_STEPS {
+                    let mean_acc = *ewma_acc / ewma_w.max(1e-6);
+                    if mean_acc < Self::TRIGGER_ACC_PER_STEP {
+                        let baseline_tps = (*ewma_tok / ewma_ms.max(1e-3)) * 1000.0;
+                        let next = self.active.other();
+                        if std::env::var_os("LILY_TRACE_SPEC").is_some()
+                            || std::env::var_os("LILY_PROFILE").is_some()
+                        {
+                            eprintln!(
+                                "hybrid drafter: pos={pos} {:?} acc/step={mean_acc:.2} ({baseline_tps:.1} tok/s) -> probing {:?}",
+                                self.active, next
+                            );
+                        }
+                        self.active = next;
+                        self.mode = HybridMode::Probing {
+                            baseline_tps,
+                            steps: 0,
+                            tok_sum: 0,
+                            ms_sum: 0.0,
+                            acc_sum: 0,
+                        };
+                    }
+                }
+            }
+            HybridMode::Probing { baseline_tps, steps, tok_sum, ms_sum, acc_sum } => {
+                *steps += 1;
+                *tok_sum += accepted + 1;
+                *ms_sum += step_ms;
+                *acc_sum += accepted;
+                if *steps >= Self::PROBE_STEPS {
+                    let probe_tps = (*tok_sum as f64 / ms_sum.max(1e-3)) * 1000.0;
+                    let won = probe_tps >= *baseline_tps * Self::WIN_RATIO;
+                    if std::env::var_os("LILY_TRACE_SPEC").is_some()
+                        || std::env::var_os("LILY_PROFILE").is_some()
+                    {
+                        eprintln!(
+                            "hybrid drafter: probe {:?} {:.1} tok/s vs baseline {:.1} tok/s -> {}",
+                            self.active,
+                            probe_tps,
+                            *baseline_tps,
+                            if won { "keep" } else { "revert" }
+                        );
+                    }
+                    if won {
+                        let n = *steps as f64;
+                        self.mode = HybridMode::Locked {
+                            steps: 1,
+                            ewma_acc: *acc_sum as f64 / n,
+                            ewma_tok: *tok_sum as f64 / n,
+                            ewma_ms: *ms_sum / n,
+                            ewma_w: 1.0,
+                            cooldown: Self::COOLDOWN_STEPS,
+                        };
+                    } else {
+                        self.active = self.active.other();
+                        self.mode = Self::fresh_locked(Self::COOLDOWN_STEPS);
+                    }
+                }
+            }
+        }
+        self.active
+    }
+}
+
 /// One grouped dynamic convolution's weights (`attention_conv` or `mlp_conv`).
 pub struct DFlash2ConvWeights {
     /// BF16 `[2, taps, H]`: base depthwise tap weights (input side 0, output side 1).
@@ -1226,6 +1462,11 @@ impl DFlash2Weights {
             topk_active,
         )?;
 
+        // Use bit 31 (`0x8000_0000`) on top of `draft_step` (`0x4000_0000`) so
+        // DFlash2's proposal RNG namespace (`0xC000_0000..=0xFFFF_FFFF`) is
+        // strictly disjoint from both target draws (`0x0000_0000..=0x3FFF_FFFF`)
+        // and `blk.40` MTP draws (`0x4000_0000..=0x7FFF_FFFF`) in hybrid mode.
+        let dflash2_rng_step = draft_step(step0) | 0x8000_0000;
         let temp = if params.is_greedy() { 0.0 } else { params.temperature };
         kd::selector_bf16(
             ctx,
@@ -1249,7 +1490,7 @@ impl DFlash2Weights {
             cfg.output_multiplier,
             cfg.final_logit_softcapping,
             params.seed,
-            draft_step(step0),
+            dflash2_rng_step,
         )?;
         pass.level_barrier(&[out_tokens, out_probs])
     }
