@@ -160,7 +160,14 @@ bool qg16_f32_oob_range(float v, uint max_bits, uint min_bits) {
     return ab > max_bits || (ab != 0u && ab < min_bits);
 }
 bool qg16_f32_oob(float v) {
-    return qg16_f32_oob_range(v, 0x477fe000u, 0x33800000u);
+    if (qg16_f32_oob_range(v, 0x477fe000u, 0x33800000u)) return true;
+    const uint magnitude = floatBitsToUint(v) & 0x7fffffffu;
+    if (magnitude == 0u || magnitude >= 0x38800000u) return false;
+
+    // FP16 subnormals are multiples of 2^-24. Retain FP32 if lowering to
+    // this spacing would discard any nonzero significand bits.
+    const uint discarded_bits = 126u - (magnitude >> 23u);
+    return (magnitude & ((1u << discarded_bits) - 1u)) != 0u;
 }
 bool qg16_vec4_oob(vec4 v) {
     return qg16_f32_oob(v.x) || qg16_f32_oob(v.y) || qg16_f32_oob(v.z) || qg16_f32_oob(v.w);
