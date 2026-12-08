@@ -3823,3 +3823,81 @@ fn ctrl_blend_prefill_bf16_m8_matches_unfused() {
         assert_close(&got, &want, 1e-4, 1e-4);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ctrl_down_prefill_bf16_m8_matches_unfused() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_bf16() || ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(4243);
+    for (rows, h, rank) in [(19usize, 128usize, 64usize), (37, 256, 71), (64, 2304, 64)] {
+        let cur = f32s(&mut rng, rows * h, -2.0, 2.0);
+        let msg = f32s(&mut rng, rows * h, -2.0, 2.0);
+        let wd_raw = random_moe_m8_blocks(&mut rng, GgmlType::Bf16, rank * 2 * h);
+        let mut wd_f32 = vec![0.0f32; rank * 2 * h];
+        dequantize(GgmlType::Bf16, &wd_raw, &mut wd_f32).unwrap();
+        let wd = QWeight::from_bytes(&ctx, &wd_raw, GgmlType::Bf16, 2 * h, rank).unwrap();
+
+        let t_cur = Tensor::from_f32(&ctx, &cur, &[rows, h]).unwrap();
+        let t_msg = Tensor::from_f32(&ctx, &msg, &[rows, h]).unwrap();
+        let t_cat = Tensor::zeros(&ctx, &[rows, 2 * h], DType::F32).unwrap();
+        let t_mid_ref = Tensor::zeros(&ctx, &[rows, rank], DType::F32).unwrap();
+        let t_mid_fused = Tensor::zeros(&ctx, &[rows, rank], DType::F32).unwrap();
+
+        run(&ctx, |p| {
+            ctrl_concat_norm(&ctx, p, &t_cur, &t_msg, &t_cat, rows, h, 1e-6).unwrap();
+            p.memory_barrier().unwrap();
+            crate::kernels::glm53::gemm_bf16_m8(&ctx, p, &wd, &t_cat, &t_mid_ref, rows).unwrap();
+        });
+
+        assert!(ctrl_down_prefill_bf16_m8_supported(
+            &ctx,
+            &wd,
+            &t_cur,
+            &t_msg,
+            &t_mid_fused,
+            rows,
+            h,
+            rank,
+        ));
+        run(&ctx, |p| {
+            ctrl_down_prefill_bf16_m8(
+                &ctx,
+                p,
+                &t_cur,
+                &t_msg,
+                &wd,
+                &t_mid_fused,
+                rows,
+                h,
+                rank,
+                1e-6,
+            )
+            .unwrap();
+        });
+        // Exact BF16-input CPU reference matching the fused rounding order:
+        // inv_cur * (bf16(cur) . W_cur) + inv_msg * (bf16(msg) . W_msg).
+        let mut want_cpu = vec![0.0f32; rows * rank];
+        for r in 0..rows {
+            let cs = &cur[r * h..(r + 1) * h];
+            let ms = &msg[r * h..(r + 1) * h];
+            let inv_c = (cs.iter().map(|&v| v * v).sum::<f32>() / h as f32 + 1e-6f32).sqrt().recip();
+            let inv_m = (ms.iter().map(|&v| v * v).sum::<f32>() / h as f32 + 1e-6f32).sqrt().recip();
+            for c in 0..rank {
+                let wr = &wd_f32[c * 2 * h..(c + 1) * 2 * h];
+                let dc: f32 = cs.iter().zip(&wr[..h]).map(|(&x, &w)| half::bf16::from_f32(x).to_f32() * w).sum();
+                let dm: f32 = ms.iter().zip(&wr[h..]).map(|(&x, &w)| half::bf16::from_f32(x).to_f32() * w).sum();
+                want_cpu[r * rank + c] = dc * inv_c + dm * inv_m;
+            }
+        }
+        let got = t_mid_fused.to_f32().unwrap();
+        let unfused = t_mid_ref.to_f32().unwrap();
+        // Matches exact CPU reference tightly (BF16 dot accumulation only).
+        assert_close(&got, &want_cpu, 1e-3, 1e-3);
+        // Matches unfused ctrl_concat_norm + gemm_bf16_m8 within sqrt(2*H) * 0.5-ULP BF16 rounding.
+        let tol = (2.0 * h as f32).sqrt() * 2e-3;
+        assert_close(&got, &unfused, tol, tol);
+    }
+}
