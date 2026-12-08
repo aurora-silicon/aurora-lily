@@ -424,6 +424,10 @@ pub struct HybridDrafter {
     /// that advanced DFlash2's ring without updating `blk.40` MTP's caches;
     /// while `false`, the switcher stays permanently on DFlash2 until reset.
     mtp_valid: std::cell::Cell<bool>,
+    /// Monotonic proposal RNG counter for `blk.40` MTP drafts in hybrid mode so
+    /// varying verify widths across DFlash2 <-> MTP handoffs never reuse a draw
+    /// index inside MTP's `0x4000_0000..=0x7FFF_FFFF` RNG namespace.
+    mtp_rng_counter: std::cell::Cell<u32>,
     mode: HybridMode,
 }
 
@@ -432,6 +436,7 @@ impl HybridDrafter {
     const MIN_DECIDE_STEPS: usize = 8;
     const PROBE_STEPS: usize = 6;
     const TRIGGER_ACC_PER_STEP: f64 = 1.35;
+    const TRIGGER_FRAC_OF_MAX_DRAFTS: f64 = 0.65;
     const WIN_RATIO: f64 = 1.03;
     const COOLDOWN_STEPS: usize = 24;
 
@@ -440,8 +445,19 @@ impl HybridDrafter {
             active: DrafterKind::DFlash2,
             window,
             mtp_valid: std::cell::Cell::new(true),
+            mtp_rng_counter: std::cell::Cell::new(0),
             mode: Self::fresh_locked(0),
         }
+    }
+
+    /// Allocates `count` fresh MTP proposal RNG slots monotonically within a
+    /// hybrid generation so shrinking verify widths across DFlash2 -> MTP
+    /// handoffs never reuse a proposal draw.
+    pub fn next_mtp_rng_step(&self, count: usize) -> usize {
+        let cur = self.mtp_rng_counter.get();
+        let next = cur.wrapping_add(count as u32) & 0x3FFF_FFFF;
+        self.mtp_rng_counter.set(next);
+        cur as usize
     }
 
     fn fresh_locked(cooldown: usize) -> HybridMode {
@@ -479,6 +495,7 @@ impl HybridDrafter {
     pub fn reset(&mut self) {
         self.active = DrafterKind::DFlash2;
         self.mtp_valid.set(true);
+        self.mtp_rng_counter.set(0);
         self.mode = Self::fresh_locked(0);
     }
 
@@ -486,16 +503,20 @@ impl HybridDrafter {
     /// prefix-cached session while preserving `mtp_valid`.
     pub fn reset_for_generation(&mut self) {
         self.active = DrafterKind::DFlash2;
+        self.mtp_rng_counter.set(0);
         self.mode = Self::fresh_locked(0);
     }
 
     /// Observes one completed speculative verify step whose proposals were
-    /// produced by `verified` (`from_copy` excludes context-copy steps).
-    /// Returns the active drafter to queue for the next verify step.
+    /// produced by `verified` (`max_drafts` is the configured ceiling;
+    /// `from_copy` excludes context-copy steps). Returns the active drafter to
+    /// queue for the next verify step.
+    #[allow(clippy::too_many_arguments)]
     pub fn observe(
         &mut self,
         pos: usize,
         verified: DrafterKind,
+        max_drafts: usize,
         proposed: usize,
         accepted: usize,
         step_ms: f64,
@@ -516,6 +537,8 @@ impl HybridDrafter {
         if pos <= self.window && self.active == DrafterKind::DFlash2 {
             return self.active;
         }
+        let trigger = Self::TRIGGER_ACC_PER_STEP
+            .min(Self::TRIGGER_FRAC_OF_MAX_DRAFTS * max_drafts.max(1) as f64);
         let emitted = (accepted + 1) as f64;
         match &mut self.mode {
             HybridMode::Locked {
@@ -537,7 +560,7 @@ impl HybridDrafter {
                 }
                 if *steps >= Self::MIN_DECIDE_STEPS {
                     let mean_acc = *ewma_acc / ewma_w.max(1e-6);
-                    if mean_acc < Self::TRIGGER_ACC_PER_STEP {
+                    if mean_acc < trigger {
                         let baseline_tps = (*ewma_tok / ewma_ms.max(1e-3)) * 1000.0;
                         let next = self.active.other();
                         if std::env::var_os("LILY_TRACE_SPEC").is_some()

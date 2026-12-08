@@ -522,8 +522,19 @@ fn speculate_checkpointed<M: LanguageModel>(
                             adaptive.observe(proposed_len, kept, step_ms);
                         }
                     }
-                    model.observe_spec_step(state, proposed_len, kept, step_ms, used_copy);
-                    proposals_self_gated = model.self_gating_drafts(state, max_k);
+                    model.observe_spec_step(
+                        state,
+                        max_k,
+                        proposed_len,
+                        kept,
+                        step_ms,
+                        used_copy,
+                    );
+                    let now_self_gated = model.self_gating_drafts(state, max_k);
+                    if proposals_self_gated && !now_self_gated {
+                        adaptive.reset_for_drafter_switch();
+                    }
+                    proposals_self_gated = now_self_gated;
                     let k = if proposals_self_gated { max_k } else { adaptive.depth() };
                     ensure!(
                         state.pos() == rest,
@@ -561,16 +572,23 @@ fn speculate_checkpointed<M: LanguageModel>(
                         adaptive.observe(proposed_len, kept, step_ms);
                     }
                 }
-                model.observe_spec_step(state, proposed_len, kept, step_ms, used_copy);
+                model.observe_spec_step(
+                    state,
+                    max_k,
+                    proposed_len,
+                    kept,
+                    step_ms,
+                    used_copy,
+                );
+                let now_self_gated = model.self_gating_drafts(state, max_k);
+                if next_self_gated && !now_self_gated {
+                    adaptive.reset_for_drafter_switch();
+                }
                 // `mtp` was drafted by `verify`'s follow-up pass (`next_self_gated`);
                 // if `next_k == 0` falls through to `draft_initial` below, re-read
                 // the updated drafter state for `fresh`.
                 let mut next_proposals_self_gated = next_self_gated;
-                let target_k = if model.self_gating_drafts(state, max_k) {
-                    max_k
-                } else {
-                    adaptive.depth()
-                };
+                let target_k = if now_self_gated { max_k } else { adaptive.depth() };
                 let (next_proposals, next_used_copy) = copy_drafter.merge_with_alpha(
                     &mtp,
                     target_k,

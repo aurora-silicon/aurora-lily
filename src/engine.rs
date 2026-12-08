@@ -1117,6 +1117,7 @@ pub trait LanguageModel: Sized {
     fn observe_spec_step(
         &self,
         _state: &mut Self::State,
+        _max_drafts: usize,
         _proposed: usize,
         _accepted: usize,
         _step_ms: f64,

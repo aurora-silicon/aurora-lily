@@ -159,6 +159,14 @@ impl AdaptiveDepth {
         self.observe_step(proposed, accepted, step_ms, false)
     }
 
+    /// Resets adaptive depth, latency, and acceptance EWMAs to a clean baseline
+    /// when a hybrid session hands off from a self-gating drafter (DFlash2) to
+    /// an adaptive-depth drafter (MTP) so a DFlash2 low-acceptance stretch does
+    /// not bias MTP's initial probe depth.
+    pub fn reset_for_drafter_switch(&mut self) {
+        *self = Self::new(self.max_drafts, self.enabled);
+    }
+
     /// Updates only the per-token acceptance estimates (`alpha` / `mtp_alpha`)
     /// for [`ContextCopy`] without mutating adaptive depth or latency state
     /// (used while a self-gating drafter such as DFlash2 manages verify depth).

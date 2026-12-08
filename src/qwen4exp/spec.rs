@@ -486,6 +486,10 @@ impl Qwen4ExpModel {
                     ctx, state, s, pos_before, pending, m, chain, params, false,
                 )?
             } else {
+                let mtp_draw0 = match &state.hybrid {
+                    Some(h) => h.next_mtp_rng_step(chain),
+                    None => step0 + m,
+                };
                 self.encode_draft_selected(
                     ctx,
                     state,
@@ -495,7 +499,7 @@ impl Qwen4ExpModel {
                     m,
                     chain,
                     params,
-                    step0 + m,
+                    mtp_draw0,
                 )?
             };
             let draft = draft_pass.commit()?;
@@ -1068,6 +1072,10 @@ impl Qwen4ExpModel {
             .ok_or_else(|| anyhow::anyhow!("no draft head state"))?
             .hidden
             .view(0, &[1, wide])?;
+        let mtp_draw0 = match &state.hybrid {
+            Some(h) => h.next_mtp_rng_step(drafts),
+            None => step0,
+        };
         let encoded = self.encode_draft(
             ctx,
             state,
@@ -1080,7 +1088,7 @@ impl Qwen4ExpModel {
             None,
             drafts,
             params,
-            step0,
+            mtp_draw0,
         )?;
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
         sp.mtp_ids.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[first]))?;

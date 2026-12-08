@@ -8206,6 +8206,7 @@ impl LanguageModel for Qwen4ExpModel {
     fn observe_spec_step(
         &self,
         state: &mut DecodeState,
+        max_drafts: usize,
         proposed: usize,
         accepted: usize,
         step_ms: f64,
@@ -8218,7 +8219,7 @@ impl LanguageModel for Qwen4ExpModel {
         };
         let pos = state.pos;
         if let Some(hybrid) = &mut state.hybrid {
-            hybrid.observe(pos, verified, proposed, accepted, step_ms, from_copy);
+            hybrid.observe(pos, verified, max_drafts, proposed, accepted, step_ms, from_copy);
         }
     }
 
