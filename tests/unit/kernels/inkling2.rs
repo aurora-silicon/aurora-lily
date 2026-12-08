@@ -4040,3 +4040,95 @@ fn moe_grouped_sgemm_gu_situ_m8_covers_narrow_multi_chunk_and_overflow() {
         assert_close(&got, &want, 2e-2, 2e-2);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wo_sconv4_bf16_matches_separate_gemv_and_sconv4() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(31415);
+    let h = 67; // intentionally non-multiple of 16 to cover tail rows (`!live1`)
+    let k = 1024; // tasks = 32 so glm53::gemv_sets takes the exact r2 path
+
+    let w_f32 = f32s(&mut rng, h * k, -0.4, 0.4);
+    let w_bf16: Vec<u16> = w_f32.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect();
+    let w_q = QWeight::from_bytes(&ctx, bytemuck::cast_slice(&w_bf16), GgmlType::Bf16, k, h)
+        .unwrap();
+    let conv_w = f32s(&mut rng, h * 4, -0.5, 0.5);
+    let t_conv_w = Tensor::from_f32(&ctx, &conv_w, &[h, 4]).unwrap();
+
+    for rows in [1usize, 2, 4, 8] {
+        for (with_res, with_trace) in [(false, false), (true, false), (true, true)] {
+            let x = f32s(&mut rng, rows * k, -1.0, 1.0);
+            let hist0 = f32s(&mut rng, 3 * h, -0.7, 0.7);
+            let res = f32s(&mut rng, rows * h, -0.8, 0.8);
+
+            let t_x = Tensor::from_f32(&ctx, &x, &[rows, k]).unwrap();
+            let t_res = Tensor::from_f32(&ctx, &res, &[rows, h]).unwrap();
+
+            let t_wo = Tensor::zeros(&ctx, &[rows, h], DType::F32).unwrap();
+            let t_hist_ref = Tensor::from_f32(&ctx, &hist0, &[3, h]).unwrap();
+            let t_y_ref = Tensor::zeros(&ctx, &[rows, h], DType::F32).unwrap();
+            let t_tr_ref = Tensor::zeros(&ctx, &[2 + rows, h], DType::F32).unwrap();
+
+            let t_hist_fus = Tensor::from_f32(&ctx, &hist0, &[3, h]).unwrap();
+            let t_y_fus = Tensor::zeros(&ctx, &[rows, h], DType::F32).unwrap();
+            let t_tr_fus = Tensor::zeros(&ctx, &[2 + rows, h], DType::F32).unwrap();
+
+            let pass = ctx.begin_concurrent().unwrap();
+            crate::kernels::glm53::gemv_sets(&ctx, &pass, &[(&w_q, &t_wo)], &t_x, rows).unwrap();
+            pass.memory_barrier().unwrap();
+            short_conv_fused(
+                &ctx,
+                &pass,
+                &t_wo,
+                &t_conv_w,
+                None,
+                &t_hist_ref,
+                &t_y_ref,
+                with_trace.then_some(&t_tr_ref),
+                with_res.then_some(&t_res),
+                rows,
+                h,
+                4,
+                0,
+            )
+            .unwrap();
+            wo_sconv4_bf16(
+                &ctx,
+                &pass,
+                &t_x,
+                &w_q,
+                &t_conv_w,
+                &t_hist_fus,
+                &t_y_fus,
+                with_trace.then_some(&t_tr_fus),
+                with_res.then_some(&t_res),
+                rows,
+                h,
+            )
+            .unwrap();
+            pass.commit_wait().unwrap();
+
+            assert_close(
+                &t_y_fus.to_f32().unwrap(),
+                &t_y_ref.to_f32().unwrap(),
+                1e-5,
+                1e-5,
+            );
+            assert_close(
+                &t_hist_fus.to_f32().unwrap(),
+                &t_hist_ref.to_f32().unwrap(),
+                1e-5,
+                1e-5,
+            );
+            if with_trace {
+                assert_close(
+                    &t_tr_fus.to_f32().unwrap(),
+                    &t_tr_ref.to_f32().unwrap(),
+                    1e-5,
+                    1e-5,
+                );
+            }
+        }
+    }
+}

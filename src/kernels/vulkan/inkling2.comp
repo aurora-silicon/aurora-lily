@@ -8019,3 +8019,142 @@ void main() {
     }
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// 35. Fused attention output BF16 GEMV + static post-attention short_conv_4
+//     (+ optional residual add + optional history trace) for m = 1..8.
+//
+// Eliminates the separate `inkling2_sconv_4` dispatch, barrier, and `wo_out`
+// DRAM round-trip on decode (m = 1) and speculative verify (m = 2..8).
+// Uses the same 2-rows/subgroup streaming BF16 GEMV reduction order as
+// `glm53_gemv_bf16_{m1_r2,r2_m*}` (256 threads = 8 subgroups x 2 rows = 16
+// output channels per workgroup).
+//
+// Grid: (ceil(H / 16), 1, 1), 256 threads (8 subgroups).
+// Buffers: 0 x (F32 [M, K]), 1 w (BF16 [H, K]), 2 conv_w (F32 [H, 4]),
+//          3 history (F32 [3, H]), 4 y (F32 [M, H]),
+//          5 trace (F32 [2 + M, H], optional), 6 res (F32 [M, H], optional).
+// Params:  7 H, 8 K (multiple of 8), 9 row_bytes, 10 has_trace, 11 has_res.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_inkling2_wo_sconv4_bf16_m1)
+#define WO_SCONV4_M 1u
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_m2)
+#define WO_SCONV4_M 2u
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_m3)
+#define WO_SCONV4_M 3u
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_m4)
+#define WO_SCONV4_M 4u
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_m5)
+#define WO_SCONV4_M 5u
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_m6)
+#define WO_SCONV4_M 6u
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_m7)
+#define WO_SCONV4_M 7u
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_m8)
+#define WO_SCONV4_M 8u
+#endif
+
+#ifdef WO_SCONV4_M
+void wo_sconv4_epilogue(
+    uint c,
+    uint H,
+    uint has_trace,
+    uint has_res,
+    uint64_t conv_w,
+    uint64_t h_buf,
+    uint64_t y_buf,
+    uint64_t t_buf,
+    uint64_t r_buf,
+    in float acc_m[WO_SCONV4_M]
+) {
+    const vec4 wv = I2ROF32x4(conv_w + uint64_t(c) * 16u).v[0];
+    float r0 = F32(h_buf).v[c];
+    float r1 = F32(h_buf).v[H + c];
+    float r2 = F32(h_buf).v[2u * H + c];
+    if (has_trace != 0u) {
+        F32(t_buf).v[c] = r1;
+        F32(t_buf).v[H + c] = r2;
+    }
+    const float scale = inversesqrt(5.0);
+    [[unroll]] for (uint r = 0u; r < WO_SCONV4_M; r++) {
+        const uint idx = r * H + c;
+        const float xr = acc_m[r];
+        const float conv = r0 * wv.x + r1 * wv.y + r2 * wv.z + xr * wv.w;
+        float out_v = (xr + conv) * scale;
+        if (has_res != 0u) out_v += F32(r_buf).v[idx];
+        F32(y_buf).v[idx] = out_v;
+        r0 = r1;
+        r1 = r2;
+        r2 = xr;
+        if (has_trace != 0u) {
+            F32(t_buf).v[(2u + r) * H + c] = xr;
+        }
+    }
+    F32(h_buf).v[c] = r0;
+    F32(h_buf).v[H + c] = r1;
+    F32(h_buf).v[2u * H + c] = r2;
+}
+
+void main() {
+    const uint64_t X = arg(0);
+    const uint64_t W = arg(1);
+    const uint64_t conv_w = arg(2);
+    const uint64_t h_buf = arg(3);
+    const uint64_t y_buf = arg(4);
+    const uint64_t t_buf = arg(5);
+    const uint64_t r_buf = arg(6);
+    const uint H = arg_u32(7);
+    const uint K = arg_u32(8);
+    const uint row_bytes = arg_u32(9);
+    const uint has_trace = arg_u32(10);
+    const uint has_res = arg_u32(11);
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint n0 = (gl_WorkGroupID.x * 8u + gl_SubgroupID) * 2u;
+    if (n0 >= H) return;
+    const bool live1 = n0 + 1u < H;
+    const uint64_t row0 = W + uint64_t(n0) * uint64_t(row_bytes);
+    const uint64_t row1 = W + uint64_t(live1 ? n0 + 1u : n0) * uint64_t(row_bytes);
+
+    float a0[WO_SCONV4_M], a1[WO_SCONV4_M];
+    [[unroll]] for (uint r = 0u; r < WO_SCONV4_M; r++) {
+        a0[r] = 0.0;
+        a1[r] = 0.0;
+    }
+
+    const uint64_t x_stride_b = 4u * uint64_t(K);
+    const uint chunks8 = K >> 3u;
+    for (uint c = lane; c < chunks8; c += 32u) {
+        const uint64_t toff_w = uint64_t(c) * 16u;
+        const uvec4 u0 = I2ROU32x4(row0 + toff_w).v[0];
+        const uvec4 u1 = I2ROU32x4(row1 + toff_w).v[0];
+        const vec4 w0a = vec4(uintBitsToFloat(u0.x << 16u), uintBitsToFloat(u0.x & 0xffff0000u),
+                              uintBitsToFloat(u0.y << 16u), uintBitsToFloat(u0.y & 0xffff0000u));
+        const vec4 w0b = vec4(uintBitsToFloat(u0.z << 16u), uintBitsToFloat(u0.z & 0xffff0000u),
+                              uintBitsToFloat(u0.w << 16u), uintBitsToFloat(u0.w & 0xffff0000u));
+        const vec4 w1a = vec4(uintBitsToFloat(u1.x << 16u), uintBitsToFloat(u1.x & 0xffff0000u),
+                              uintBitsToFloat(u1.y << 16u), uintBitsToFloat(u1.y & 0xffff0000u));
+        const vec4 w1b = vec4(uintBitsToFloat(u1.z << 16u), uintBitsToFloat(u1.z & 0xffff0000u),
+                              uintBitsToFloat(u1.w << 16u), uintBitsToFloat(u1.w & 0xffff0000u));
+        const uint64_t xq = X + uint64_t(c) * 32u;
+        [[unroll]] for (uint r = 0u; r < WO_SCONV4_M; r++) {
+            const uint64_t xr = xq + uint64_t(r) * x_stride_b;
+            const vec4 xa = I2ROF32x4(xr).v[0];
+            const vec4 xb = I2ROF32x4(xr + 16u).v[0];
+            a0[r] += dot(w0a, xa) + dot(w0b, xb);
+            a1[r] += dot(w1a, xa) + dot(w1b, xb);
+        }
+    }
+
+    [[unroll]] for (uint r = 0u; r < WO_SCONV4_M; r++) {
+        a0[r] = subgroupAdd(a0[r]);
+        a1[r] = subgroupAdd(a1[r]);
+    }
+    if (lane == 0u) {
+        wo_sconv4_epilogue(n0, H, has_trace, has_res, conv_w, h_buf, y_buf, t_buf, r_buf, a0);
+        if (live1) {
+            wo_sconv4_epilogue(n0 + 1u, H, has_trace, has_res, conv_w, h_buf, y_buf, t_buf, r_buf, a1);
+        }
+    }
+}
+#endif
