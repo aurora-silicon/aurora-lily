@@ -134,6 +134,22 @@ fn rejects_zero_layers_and_duplicate_taps() {
         "use_gemma_norm": false, "vocab_size": 248320
     }"#;
     assert!(DFlash2Config::from_json(dup_taps, &target).is_err());
+
+    let short_window = br#"{
+        "architectures": ["DFlash2DraftModel"],
+        "block_size": 8,
+        "dflash_config": {
+            "block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2,
+            "mask_token_id": 248077, "selector_rank": 256, "selector_top_k": 16,
+            "target_layer_ids": [19]
+        },
+        "head_dim": 128, "hidden_size": 2048, "intermediate_size": 6144,
+        "is_causal": true, "num_attention_heads": 16, "num_hidden_layers": 5,
+        "num_key_value_heads": 2, "partial_rotary_factor": 1.0,
+        "rms_norm_eps": 1e-6, "rope_theta": 10000000.0, "sliding_window": 4,
+        "use_gemma_norm": false, "vocab_size": 248320
+    }"#;
+    assert!(DFlash2Config::from_json(short_window, &target).is_err());
 }
 
 #[test]
@@ -150,6 +166,8 @@ fn rng_counter_is_monotonic_across_calls() {
     let c = state.next_rng_step(1);
     assert_eq!((a, b, c), (0, 3, 8));
     assert_eq!(state.next_rng_step(2), 9);
+    state.reset_rng();
+    assert_eq!(state.next_rng_step(4), 0);
     state.reset();
     assert_eq!(state.next_rng_step(4), 0);
 }

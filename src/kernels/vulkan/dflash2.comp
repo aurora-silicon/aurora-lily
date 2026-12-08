@@ -543,6 +543,9 @@ void main() {
     const uint step0 = arg_u32(18);
     const uint dist_stride = arg_u32(19);
     const uint vocab_size = arg_u32(20);
+    const uint sample_top_k = arg_u32(21);
+    const float sample_top_p = arg_f32(22);
+    const float sample_min_p = arg_f32(23);
 
     if (tid == 0u) {
         sel_prev_tok = block_ids.v[0];
@@ -599,26 +602,58 @@ void main() {
                 dist_probs.v[d_off] = 1.0;
                 dist_counts.v[e] = 1u;
             } else {
+                // Match sample.comp's target filter order: scale by 1/T, sort
+                // descending, truncate to sample_top_k, then apply nucleus
+                // top_p and min_p before normalizing the sparse DraftDists.
                 const float inv_t = 1.0 / temperature;
-                float m_s = sel_scores[0] * inv_t;
-                for (uint c = 1u; c < top_k; ++c) {
-                    m_s = max(m_s, sel_scores[c] * inv_t);
-                }
-                float probs[32];
-                float sum_p = 0.0;
+                float s_val[32];
+                uint s_ord[32];
                 for (uint c = 0u; c < top_k; ++c) {
-                    probs[c] = exp(sel_scores[c] * inv_t - m_s);
-                    sum_p += probs[c];
+                    const float v = sel_scores[c] * inv_t;
+                    uint j = c;
+                    while (j > 0u && v > s_val[j - 1u]) {
+                        s_val[j] = s_val[j - 1u];
+                        s_ord[j] = s_ord[j - 1u];
+                        j -= 1u;
+                    }
+                    s_val[j] = v;
+                    s_ord[j] = c;
                 }
-                const float inv_sum = (sum_p > 0.0) ? (1.0 / sum_p) : (1.0 / float(top_k));
+                const uint k_cap = (sample_top_k > 0u && sample_top_k < top_k) ? sample_top_k : top_k;
+                const float top_v = s_val[0];
+                float weights[32];
+                float total_mass = 0.0;
+                for (uint r = 0u; r < k_cap; ++r) {
+                    weights[r] = exp(s_val[r] - top_v);
+                    total_mass += weights[r];
+                }
+                const float top_p_limit = (sample_top_p > 0.0 && sample_top_p < 1.0)
+                    ? (sample_top_p * total_mass)
+                    : (total_mass + 1.0);
+                const float min_p_floor = (sample_min_p > 0.0) ? sample_min_p : 0.0;
+                uint n_keep = 0u;
+                float kept_mass = 0.0;
+                float pref_before = 0.0;
+                for (uint r = 0u; r < k_cap; ++r) {
+                    const float w = weights[r];
+                    if (r == 0u || (pref_before < top_p_limit && w >= min_p_floor)) {
+                        n_keep = r + 1u;
+                        kept_mass += w;
+                    } else {
+                        break;
+                    }
+                    pref_before += w;
+                }
+                const float inv_sum = (kept_mass > 0.0) ? (1.0 / kept_mass) : (1.0 / float(n_keep));
                 const float u_draw = sel_uniform(seed_lo, seed_hi, step0 + e);
                 float cum = 0.0;
-                uint pick = top_k - 1u;
+                uint pick = s_ord[n_keep - 1u];
                 bool picked = false;
-                for (uint c = 0u; c < top_k; ++c) {
-                    const float p = probs[c] * inv_sum;
-                    dist_ids.v[d_off + c] = cand_ids.v[e * top_k + c];
-                    dist_probs.v[d_off + c] = p;
+                for (uint r = 0u; r < n_keep; ++r) {
+                    const uint c = s_ord[r];
+                    const float p = weights[r] * inv_sum;
+                    dist_ids.v[d_off + r] = cand_ids.v[e * top_k + c];
+                    dist_probs.v[d_off + r] = p;
                     cum += p;
                     if (!picked && u_draw < cum) {
                         pick = c;
@@ -628,7 +663,7 @@ void main() {
                 const uint tok = cand_ids.v[e * top_k + pick];
                 out_tokens.v[e] = tok;
                 sel_prev_tok = tok;
-                dist_counts.v[e] = top_k;
+                dist_counts.v[e] = n_keep;
             }
         }
         barrier();

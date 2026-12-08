@@ -471,18 +471,25 @@ with an external `DFlash2DraftModel` checkpoint such as
     with exact Leviathan–Chen target verification.
   - Exact-oMLX `code_python.txt` live HTTP benchmark (`max_tokens=128`,
     `ignore_eos=true`, fresh UUID prefixes, 4 interleaved repeats/cell across
-    `1K / 4K / 8K`, plain `82.6–84.8 tok/s`, rebased on `6bfd13a`):
-    at `pp1024` greedy, DFlash2 `d=5` leads Dec 7 MTP `d=5` (**130.8** vs
-    `124.3 tok/s`, **+5.2%**, `40.0%` acc); at `pp4096` and `pp8192` uninstructed
-    chat-wrapped Python snippets (beyond DFlash2's 2048-token sliding window),
-    DFlash2 `d=5` runs `109.3` / `92.5 tok/s` greedy (`113.7` / `94.5` sampled)
-    while Dec 7 MTP's full-context state holds `124.6` / `115.0 tok/s` greedy
-    (`134.4` / `137.9` sampled). On raw `code_python.txt` continuation
-    (`lily-bench`, `128d` greedy), DFlash2 `d=5` reaches **174.1 tok/s** at
-    `2100p` (`62.6%` acc) and **185.1 tok/s** at `8192p` (`68.3%` acc) with
-    zero prefill overhead (`5,206 tok/s` at 4K, `5,058 tok/s` at 8K) and
-    bit-exact 128-token greedy parity with MTP `d=5` at all five lengths
-    (`1024, 2000, 2100, 4096, 8192`).
+    `1K / 4K / 8K`, default `AdaptiveDepth` + `ContextCopy`, rebased on
+    `dcfacf7`, plain `82.6–84.8 tok/s`):
+    - `pp1024` greedy: DFlash2 `d=3` **146.3 tok/s** (peak `152.9`, `62.3%`
+      acc) vs Dec 7 MTP `d=5` `134.1 tok/s` (**+9.1%**); `pp1024` sampled
+      (`T=1.0, top_k=20, top_p=0.95`): `128.7 tok/s` (`57.6%` acc) vs `140.1`
+      Dec 7 MTP.
+    - `pp4096` / `pp8192` (beyond DFlash2's 2048-token sliding window):
+      DFlash2 `d=5` runs `127.4` / `127.5 tok/s` greedy (`107.5` / `113.2`
+      sampled with `d=3`) while Dec 7 MTP's full-context GDN state holds
+      `134.9` / `130.4 tok/s` greedy (`138.1` / `148.2` sampled).
+    - Raw `code_python.txt` continuation (`lily-bench`, `128d` greedy):
+      DFlash2 `d=5` reaches **174.1 tok/s** at `2100p` (`62.6%` acc) and
+      **185.1 tok/s** at `8192p` (`68.3%` acc) with zero prefill overhead
+      (`5,206 tok/s` at 4K, `5,058 tok/s` at 8K) and bit-exact 128-token
+      greedy parity with MTP `d=5` at all five lengths
+      (`1024, 2000, 2100, 4096, 8192`).
+  - `lily-bench --dflash2 <DIR>` defaults `--drafts` to `5` (and rejects
+    explicit `--drafts 0`); pass `--mtp-drafts` / `--drafts` explicitly to
+    override depth.
   - Draft pass cost (`d=5`, `block_size=6`): **`2.89 ms`** with narrow LM head
     vs **`3.49 ms`** with full head (**-17.2%**; LM head `1.004 → 0.402 ms`,
     **2.50×** faster; all 10 custom DFlash2 kernels combined take `0.54 ms`).

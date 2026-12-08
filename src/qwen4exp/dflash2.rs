@@ -252,7 +252,11 @@ impl DFlash2Config {
             "DFlash2 selector_top_k={} out of 1..=16",
             dc.selector_top_k
         );
-        ensure!(raw.sliding_window > 0, "DFlash2 sliding_window must be positive");
+        ensure!(
+            raw.sliding_window >= block_size,
+            "DFlash2 sliding_window={} must be >= block_size={block_size}",
+            raw.sliding_window
+        );
         let ring_slots = ring_slots_for_window(raw.sliding_window)?;
         Ok(Self {
             hidden_size: raw.hidden_size,
@@ -285,7 +289,8 @@ impl DFlash2Config {
     }
 
     /// Trunk layer index `layer_index` -> tap slice index `0..K` when this
-    /// layer's mixed attention input feeds DFlash2's auxiliary features.
+    /// layer's mixed attention input (after optional PLE) feeds DFlash2's
+    /// auxiliary features (matches oMLX's Qwen4 MoE capture).
     pub fn tap_index_for_trunk_layer(&self, layer_index: usize) -> Option<usize> {
         layer_index
             .checked_sub(1)
@@ -1095,6 +1100,9 @@ impl DFlash2Weights {
             cfg.selector_rank,
             cfg.selector_top_k,
             temp,
+            params.top_k,
+            params.top_p,
+            params.min_p,
             cfg.output_multiplier,
             cfg.final_logit_softcapping,
             params.seed,
@@ -1152,8 +1160,16 @@ impl DFlash2State {
         })
     }
 
-    /// Allocates `count` fresh draft RNG step slots monotonically without
-    /// reusing any prior index across rejections or checkpoint restores.
+    /// Resets the per-generation draft RNG counter at the start of a new
+    /// request (including prefix-cached / checkpoint-restored sessions) so
+    /// seeded replay matches a fresh session without rewinding mid-generation.
+    pub fn reset_rng(&self) {
+        self.rng_counter.set(0);
+    }
+
+    /// Allocates `count` fresh draft RNG step slots monotonically within a
+    /// generation without reusing any prior index across rejections,
+    /// mid-generation checkpoints, or adaptive depth changes.
     pub fn next_rng_step(&self, count: usize) -> usize {
         let cur = self.rng_counter.get();
         let next = cur.wrapping_add(count as u32) & 0x3FFF_FFFF;
@@ -1222,6 +1238,7 @@ impl DFlash2State {
                 len: src.byte_len(),
             });
         }
+        self.rng_counter.set(0);
         ctx.blit_copy(&blits)
     }
 
@@ -1245,7 +1262,7 @@ impl DFlash2State {
                 len: src.byte_len(),
             });
         }
-        self.rng_counter.set(from.rng_counter.get());
+        self.rng_counter.set(0);
         ctx.blit_copy(&blits)
     }
 }

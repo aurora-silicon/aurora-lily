@@ -4405,7 +4405,7 @@ impl Qwen4ExpModel {
                 tail,
                 Arg::Const(tail),
                 pos + m - tail,
-                state.rope_delta,
+                0,
                 &s.dequant,
             )?;
         }

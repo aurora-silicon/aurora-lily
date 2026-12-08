@@ -1811,8 +1811,15 @@ impl Qwen4ExpModel {
             )?;
             pass.level_barrier(&[&dsc.x])?;
         }
+        // Start of a new generation (`step0 <= 1` in `speculate_with`): reset
+        // the per-generation RNG counter so cached/forked sessions match a
+        // fresh session's seeded replay. Mid-generation restarts (`step0 >= 2`,
+        // after a checkpoint or thinking insertion) continue monotonically so
+        // verification rejections never reuse a uniform.
+        if step0 <= 1 {
+            dst.reset_rng();
+        }
         let rng_step = dst.next_rng_step(drafts);
-        let _ = step0;
         df.encode_draft_block(
             ctx,
             &pass,

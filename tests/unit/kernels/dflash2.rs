@@ -407,6 +407,9 @@ fn dflash2_topk16_and_selector_match_cpu_ref() {
         rank,
         top_k,
         0.0,
+        0,
+        1.0,
+        0.0,
         1.0,
         0.0,
         0,
@@ -454,7 +457,8 @@ fn dflash2_topk16_and_selector_match_cpu_ref() {
     }
     assert_eq!(out_greedy.to_u32().unwrap(), exp_tokens);
 
-    // Also test sampled mode writes normalized probabilities summing to 1.0
+    // Also test sampled mode (unfiltered + top_k/top_p/min_p filtered) writes
+    // normalized probabilities summing to 1.0 over the surviving support.
     let out_samp = Tensor::zeros(&ctx, &[rows], DType::U32).unwrap();
     let dists_samp = DraftDists::new(&ctx, rows).unwrap();
     let pass = ctx.begin().unwrap();
@@ -473,6 +477,9 @@ fn dflash2_topk16_and_selector_match_cpu_ref() {
         rank,
         top_k,
         1.0,
+        0,
+        1.0,
+        0.0,
         1.0,
         0.0,
         42,
@@ -492,5 +499,50 @@ fn dflash2_topk16_and_selector_match_cpu_ref() {
         let sum: f32 = row_probs.iter().sum();
         assert!((sum - 1.0).abs() < 1e-5, "slot {e} prob sum={sum}");
         assert!(row_ids.contains(&samp_toks[e]), "drawn token not in candidate set");
+    }
+
+    // Filtered sampled mode: top_k=6, top_p=0.80, min_p=0.10 must prune tail
+    // candidates and still produce a valid normalized distribution.
+    let out_filt = Tensor::zeros(&ctx, &[rows], DType::U32).unwrap();
+    let dists_filt = DraftDists::new(&ctx, rows).unwrap();
+    let pass = ctx.begin().unwrap();
+    selector_bf16(
+        &ctx,
+        &pass,
+        &cand_ids,
+        &cand_vals,
+        &h_proj,
+        &pred_cb,
+        &succ_cb,
+        &block_ids,
+        &out_filt,
+        &dists_filt,
+        rows,
+        rank,
+        top_k,
+        1.0,
+        6,
+        0.80,
+        0.10,
+        1.0,
+        0.0,
+        42,
+        7,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    let (f_ids, f_probs, f_counts) = dists_filt.raw_buffers();
+    let f_cnt = f_counts.to_u32().unwrap();
+    let f_p = f_probs.to_f32().unwrap();
+    let f_i = f_ids.to_u32().unwrap();
+    let f_toks = out_filt.to_u32().unwrap();
+    for e in 0..rows {
+        let n = f_cnt[e] as usize;
+        assert!((1..=6).contains(&n), "slot {e} filtered count={n}");
+        let row_probs = &f_p[e * SAMPLE_K_CAP..e * SAMPLE_K_CAP + n];
+        let row_ids = &f_i[e * SAMPLE_K_CAP..e * SAMPLE_K_CAP + n];
+        let sum: f32 = row_probs.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5, "slot {e} filtered prob sum={sum}");
+        assert!(row_ids.contains(&f_toks[e]), "filtered draw not in surviving set");
     }
 }
