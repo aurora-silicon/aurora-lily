@@ -255,3 +255,57 @@ fn build_sections_rejects_bad_magic_and_missing_kernel_binding() {
     let err = build_sections_from_hwx(&unbound).unwrap_err();
     assert!(format!("{err:#}").contains("__KERN_0"));
 }
+
+#[test]
+fn mmap_retry_recovers_after_eagain_and_eintr() {
+    let mut attempts = 0usize;
+    let res = retry_mmap_on_eagain(
+        Duration::from_millis(200),
+        Duration::from_millis(1),
+        Duration::from_millis(4),
+        || {
+            attempts += 1;
+            match attempts {
+                1 | 2 => Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+                3 => Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+                _ => Ok(0x1234usize),
+            }
+        },
+    );
+    assert_eq!(res.unwrap(), 0x1234);
+    assert_eq!(attempts, 4);
+}
+
+#[test]
+fn mmap_retry_propagates_non_retryable_error_immediately() {
+    let mut attempts = 0usize;
+    let err = retry_mmap_on_eagain::<usize, _>(
+        Duration::from_secs(1),
+        Duration::from_millis(1),
+        Duration::from_millis(4),
+        || {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+    assert_eq!(attempts, 1);
+}
+
+#[test]
+fn mmap_retry_times_out_on_persistent_eagain() {
+    let mut attempts = 0usize;
+    let err = retry_mmap_on_eagain::<usize, _>(
+        Duration::from_millis(15),
+        Duration::from_millis(1),
+        Duration::from_millis(4),
+        || {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::WouldBlock);
+    assert!(attempts >= 2);
+}

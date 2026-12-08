@@ -20,9 +20,11 @@
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
@@ -276,6 +278,47 @@ fn ioctl_ptr<T>(fd: i32, req: u64, arg: &mut T) -> Result<()> {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
+}
+
+/// Total wait budget when retrying `mmap()` after `-EAGAIN` (async engine wake,
+/// system sleep transition, or transient lock contention in `ane_h16_mmap`).
+const H16_MMAP_EAGAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const H16_MMAP_EAGAIN_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+const H16_MMAP_EAGAIN_MAX_BACKOFF: Duration = Duration::from_millis(10);
+
+fn retry_mmap_on_eagain<T, F>(
+    timeout: Duration,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut attempt: F,
+) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    let deadline = Instant::now() + timeout;
+    let mut backoff = initial_backoff.max(Duration::from_micros(1));
+    let cap = max_backoff.max(backoff);
+
+    loop {
+        match attempt() {
+            Ok(val) => return Ok(val),
+            Err(err) if err.kind() == ErrorKind::Interrupted => {
+                if Instant::now() >= deadline {
+                    return Err(err);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(err);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(backoff.min(remaining));
+                backoff = backoff.saturating_mul(2).min(cap);
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn page_size() -> Result<usize> {
@@ -1099,25 +1142,44 @@ impl AneH16Program {
                 return Err(e.into());
             }
         };
-        // SAFETY: `self.file` is an open ABI v3 accel fd with a loaded program; offset matches
-        // `DRM_ANE_H16_MMAP_OFFSET(index)` and length is a whole-page multiple covering the surface.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                mapped_len,
-                prot,
-                libc::MAP_SHARED,
-                self.file.as_raw_fd(),
-                offset,
-            )
+        // `ane_h16_mmap` never blocks under the process `mmap_lock`; when the
+        // engine is parked it queues an asynchronous wake and returns `EAGAIN`,
+        // and during system sleep or lock contention it returns `EAGAIN`
+        // immediately. Retry `EAGAIN`/`EINTR` with bounded backoff outside
+        // `mmap_lock` so callers do not see spurious wake failures.
+        let ptr = match retry_mmap_on_eagain(
+            H16_MMAP_EAGAIN_TIMEOUT,
+            H16_MMAP_EAGAIN_INITIAL_BACKOFF,
+            H16_MMAP_EAGAIN_MAX_BACKOFF,
+            || {
+                // SAFETY: `self.file` is an open ABI v3 accel fd with a loaded program;
+                // offset matches `DRM_ANE_H16_MMAP_OFFSET(index)` and length is a
+                // whole-page multiple covering the surface.
+                let p = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        mapped_len,
+                        prot,
+                        libc::MAP_SHARED,
+                        self.file.as_raw_fd(),
+                        offset,
+                    )
+                };
+                if p == libc::MAP_FAILED {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(p)
+                }
+            },
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                self.mapped_mask.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
+                bail!(
+                    "mmap of ANE surface {index} ({mapped_len} bytes, offset {offset:#x}): {err}"
+                );
+            }
         };
-        if ptr == libc::MAP_FAILED {
-            self.mapped_mask.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
-            bail!(
-                "mmap of ANE surface {index} ({mapped_len} bytes, offset {offset:#x}): {}",
-                std::io::Error::last_os_error()
-            );
-        }
         let Some(ptr) = NonNull::new(ptr) else {
             // SAFETY: null ptr check; no unmap needed.
             self.mapped_mask.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
