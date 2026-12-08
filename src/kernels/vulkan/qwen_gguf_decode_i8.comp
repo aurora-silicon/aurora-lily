@@ -533,8 +533,11 @@ void main() {
 //   [, 6 slot_of (U32 [E]) for _slots_e8].
 // Params (from P = 6 or 7): E, K, renorm, m, cap [, n_slots].
 #if defined(KERNEL_qg_moe_router_topk_group_e8) || defined(KERNEL_qg_moe_router_topk_group_slots_e8)
-shared uint qgd_rg_e[32];
-shared float qgd_rg_exp[4][8];
+shared uint qgd_rg_e[64];
+shared float qgd_rg_exp[8][8];
+shared uint qgd_rg_sg_tiles[2];
+shared uint qgd_rg_sg_pairs[2];
+shared uint qgd_rg_pf[64];
 void main() {
 #ifdef KERNEL_qg_moe_router_topk_group_slots_e8
     const uint P = 7u;
@@ -628,26 +631,51 @@ void main() {
     }
     barrier();
 
-    if (sg == 0u) {
-        const uint n = m * K;
-        const uint p = lane;
-        const uint my_e = p < n ? qgd_rg_e[p] : 0xffffffffu;
-        uint rank = 0u;
-        uint total = 0u;
+    const uint n = m * K;
+    const uint p = sg * 32u + lane;
+    uint my_e = 0xffffffffu;
+    uint rank = 0u;
+    uint total = 0u;
+    uint my_start = 0u;
+    bool is_start = false;
+    uint t_cnt = 0u;
+    uint sg_tile_off = 0u;
+    uint sg_pair_off = 0u;
+    if (sg < 2u) {
+        my_e = p < n ? qgd_rg_e[p] : 0xffffffffu;
         if (p < n) {
             for (uint j = 0u; j < n; ++j) {
                 if (qgd_rg_e[j] == my_e) {
-                    if (j < p) ++rank;
+                    if (j < p) {
+                        if ((rank % cap) == 0u) my_start = j;
+                        ++rank;
+                    } else if (j == p) {
+                        if ((rank % cap) == 0u) my_start = p;
+                    }
                     ++total;
                 }
             }
         }
-        const bool is_start = (p < n) && ((rank % cap) == 0u);
-        const uint t_cnt = is_start ? min(cap, total - rank) : 0u;
-        const uint tile_id = subgroupExclusiveAdd(is_start ? 1u : 0u);
-        const uint pair_first = subgroupExclusiveAdd(t_cnt);
-        const uint n_tiles = subgroupAdd(is_start ? 1u : 0u);
+        is_start = (p < n) && ((rank % cap) == 0u);
+        t_cnt = is_start ? min(cap, total - rank) : 0u;
+        sg_tile_off = subgroupExclusiveAdd(is_start ? 1u : 0u);
+        sg_pair_off = subgroupExclusiveAdd(t_cnt);
+        const uint sg_tiles = subgroupAdd(is_start ? 1u : 0u);
+        const uint sg_pairs = subgroupAdd(t_cnt);
+        if (lane == 0u) {
+            qgd_rg_sg_tiles[sg] = sg_tiles;
+            qgd_rg_sg_pairs[sg] = sg_pairs;
+        }
+    }
+    barrier();
+
+    if (sg < 2u) {
+        const uint tile_base = sg == 1u ? qgd_rg_sg_tiles[0] : 0u;
+        const uint pair_base = sg == 1u ? qgd_rg_sg_pairs[0] : 0u;
+        const uint tile_id = tile_base + sg_tile_off;
+        const uint pair_first = pair_base + sg_pair_off;
         if (is_start) {
+            qgd_rg_pf[p] = pair_first;
 #ifdef KERNEL_qg_moe_router_topk_group_slots_e8
             const uint raw_id = U32(arg(6)).v[my_e];
             const uint id = raw_id < n_slots ? raw_id : 0xffffffffu;
@@ -657,21 +685,15 @@ void main() {
             U32(arg(4)).v[3u * tile_id] = id;
             U32(arg(4)).v[3u * tile_id + 1u] = pair_first;
             U32(arg(4)).v[3u * tile_id + 2u] = t_cnt;
-            uint seen = 0u;
-            uint out_k = 0u;
-            for (uint j = 0u; j < n; ++j) {
-                if (qgd_rg_e[j] == my_e) {
-                    if (seen >= rank && out_k < t_cnt) {
-                        U32(arg(3)).v[pair_first + out_k] = j;
-                        ++out_k;
-                    }
-                    ++seen;
-                }
-            }
         }
         if (p == 0u) {
-            U32(arg(5)).v[0] = n_tiles;
+            U32(arg(5)).v[0] = qgd_rg_sg_tiles[0] + qgd_rg_sg_tiles[1];
         }
+    }
+    barrier();
+
+    if (sg < 2u && p < n) {
+        U32(arg(3)).v[qgd_rg_pf[my_start] + (rank % cap)] = p;
     }
 }
 #endif

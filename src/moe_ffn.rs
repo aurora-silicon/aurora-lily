@@ -1674,10 +1674,10 @@ fn gguf_prefill_moe(
     #[cfg(target_os = "linux")]
     let fused_router_group = verify_grouped_sc.is_some()
         && moe_w.slot_of.is_none()
-        && (2..=4).contains(&m)
+        && (2..=8).contains(&m)
         && (1..=256).contains(&dims.num_experts)
         && (1..=8).contains(&k)
-        && m * k <= 32
+        && m * k <= 64
         && ms.router_logits.dtype() == DType::BF16;
     #[cfg(not(target_os = "linux"))]
     let fused_router_group = false;
