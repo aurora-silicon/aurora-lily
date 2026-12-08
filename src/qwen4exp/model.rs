@@ -7607,7 +7607,7 @@ impl DecodeStateApi for DecodeState {
             _ => anyhow::bail!("snapshot draft-head state mismatch"),
         }
         ctx.blit_copy(&copies)?;
-        match (&self.dflash2, &snapshot.dflash2) {
+        match (&mut self.dflash2, &snapshot.dflash2) {
             (Some(dst), Some(snap)) => dst.restore(ctx, snap)?,
             (None, None) => {}
             _ => anyhow::bail!("snapshot DFlash2 state mismatch"),
@@ -7653,7 +7653,7 @@ impl DecodeStateApi for DecodeState {
             _ => anyhow::bail!("draft-head state mismatch between sessions"),
         }
         ctx.blit_copy(&copies)?;
-        match (&self.dflash2, &from.dflash2) {
+        match (&mut self.dflash2, &from.dflash2) {
             (Some(dst), Some(src)) => dst.copy_from(ctx, src)?,
             (None, None) => {}
             _ => anyhow::bail!("DFlash2 state mismatch between sessions"),

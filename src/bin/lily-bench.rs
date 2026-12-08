@@ -118,11 +118,12 @@ struct Cli {
     /// With `--tail-len`: the chunks measured.
     #[arg(long, default_value_t = 5)]
     tails: usize,
-    /// Optional DFlash2 parallel block-diffusion draft checkpoint directory
-    /// (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`,
-    /// `incoai/Qwen3.8-Flash-Next-DFlash2`, or `incoai/GLM-5.3-Flash-DFlash2`)
-    /// (default: `LILY_DFLASH2`; keeps the checkpoint's built-in MTP head
-    /// resident for hybrid fallback on unconstrained loads unless
+    /// Optional DFlash / DFlash2 parallel block-diffusion draft checkpoint
+    /// directory (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`,
+    /// `incoai/Qwen3.8-Flash-Next-DFlash2`, `incoai/GLM-5.3-Flash-DFlash2`,
+    /// `incoai/Inkling-2-Mini-DFlash2`, or `z-lab/Qwen3.5-{4B,9B}-DFlash`)
+    /// (default: `LILY_DFLASH2`; keeps the checkpoint's built-in MTP / DSpark
+    /// head resident for hybrid fallback on unconstrained loads unless
     /// `LILY_DFLASH2_HYBRID=0`).
     #[arg(long)]
     dflash2: Option<PathBuf>,

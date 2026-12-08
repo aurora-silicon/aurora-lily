@@ -176,7 +176,7 @@ impl DecodeStateApi for Glm53State {
         let pairs: Vec<(&Tensor, &Tensor)> =
             snapshot.tensors.iter().zip(live).collect();
         gpu_copy(ctx, &pairs)?;
-        if let (Some(dst), Some(snap)) = (&self.dflash2, &snapshot.dflash2) {
+        if let (Some(dst), Some(snap)) = (&mut self.dflash2, &snapshot.dflash2) {
             dst.restore(ctx, snap)?;
         }
         if let Some(h) = &mut self.hybrid {
@@ -212,7 +212,7 @@ impl DecodeStateApi for Glm53State {
                 host_copy(sp, dp, tokens / 4 * per_pool * 2);
             }
         }
-        if let (Some(dst), Some(src)) = (&self.dflash2, &from.dflash2) {
+        if let (Some(dst), Some(src)) = (&mut self.dflash2, &from.dflash2) {
             dst.copy_from(ctx, src)?;
         }
         if let Some(h) = &mut self.hybrid {

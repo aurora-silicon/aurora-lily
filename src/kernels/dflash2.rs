@@ -663,24 +663,24 @@ pub fn topk16_f32(
     pass.level_barrier(&[cand_vals, cand_ids])
 }
 
-/// Bilinear candidate path selector and greedy/sampled Markov walk.
-/// Writes `out_tokens[0..num_pred]`, `out_probs[0..num_pred]` (top-1 selector
-/// probability for `DRAFT_GATE`), and populates `dists` slots `0..num_pred`
-/// for exact Leviathan–Chen target verification.
+/// Bilinear candidate path selector (DFlash2 when `rank > 0`) or direct
+/// candidate picker (DFlash v1 when `rank == 0`) with greedy/sampled draws.
+/// Writes `out_tokens[0..num_pred]`, `out_probs[0..num_pred]` (top-1 candidate
+/// softmax probability for `DRAFT_GATE`), and populates `dists` slots
+/// `0..num_pred` for exact Leviathan–Chen target verification.
 #[allow(clippy::too_many_arguments)]
 pub fn selector_bf16(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     cand_ids: &Tensor,
     cand_vals: &Tensor,
-    h_proj: &Tensor,
-    pred_cb: &Tensor,
-    succ_cb: &Tensor,
+    codebooks: Option<(&Tensor, &Tensor, &Tensor)>,
     block_ids: &Tensor,
     out_tokens: &Tensor,
     out_probs: &Tensor,
     dists: &DraftDists,
     num_pred: usize,
+    vocab_size: usize,
     rank: usize,
     top_k: usize,
     temperature: f32,
@@ -689,24 +689,33 @@ pub fn selector_bf16(
     sample_min_p: f32,
     output_mult: f32,
     softcap: f32,
+    softcap_after: bool,
     seed: u64,
     step0: usize,
 ) -> Result<()> {
-    ensure!(num_pred > 0 && rank > 0 && rank <= 512 && (1..=32).contains(&top_k));
+    ensure!(num_pred > 0 && vocab_size > 0 && rank <= 512 && (1..=32).contains(&top_k));
     ensure!(cand_ids.dtype() == DType::U32 && cand_ids.numel() >= num_pred * top_k);
     ensure!(cand_vals.dtype() == DType::F32 && cand_vals.numel() >= num_pred * top_k);
-    ensure!(h_proj.dtype() == DType::BF16 && h_proj.numel() >= num_pred * rank);
-    ensure!(pred_cb.dtype() == DType::BF16 && succ_cb.dtype() == DType::BF16);
-    ensure!(
-        pred_cb.shape().len() == 2
-            && succ_cb.shape() == pred_cb.shape()
-            && pred_cb.shape()[0] > 0
-            && pred_cb.shape()[1] == rank,
-        "selector codebooks must both be [vocab, {rank}], got {:?} and {:?}",
-        pred_cb.shape(),
-        succ_cb.shape()
-    );
-    let vocab_size = u32::try_from(pred_cb.shape()[0])?;
+    let (h_proj, pred_cb, succ_cb) = if rank > 0 {
+        let (hp, pc, sc) = codebooks.ok_or_else(|| {
+            anyhow::anyhow!("selector_bf16 with rank={rank} requires codebooks")
+        })?;
+        ensure!(hp.dtype() == DType::BF16 && hp.numel() >= num_pred * rank);
+        ensure!(pc.dtype() == DType::BF16 && sc.dtype() == DType::BF16);
+        ensure!(
+            pc.shape().len() == 2
+                && sc.shape() == pc.shape()
+                && pc.shape()[0] >= vocab_size
+                && pc.shape()[1] == rank,
+            "selector codebooks must both be [>={vocab_size}, {rank}], got {:?} and {:?}",
+            pc.shape(),
+            sc.shape()
+        );
+        (hp, pc, sc)
+    } else {
+        (cand_ids, cand_ids, cand_ids)
+    };
+    let vocab_size_u32 = u32::try_from(vocab_size)?;
     ensure!(block_ids.dtype() == DType::U32 && block_ids.numel() >= 1);
     ensure!(out_tokens.dtype() == DType::U32 && out_tokens.numel() >= num_pred);
     ensure!(out_probs.dtype() == DType::F32 && out_probs.numel() >= num_pred);
@@ -742,10 +751,11 @@ pub fn selector_bf16(
             Param::U32(seed_hi),
             Param::U32(step0 as u32),
             Param::U32(SAMPLE_K_CAP as u32),
-            Param::U32(vocab_size),
+            Param::U32(vocab_size_u32),
             Param::U32(u32::try_from(sample_top_k).unwrap_or(0)),
             Param::F32(sample_top_p),
             Param::F32(sample_min_p),
+            Param::U32(u32::from(softcap_after)),
         ],
         Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
     )

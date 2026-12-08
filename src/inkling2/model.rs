@@ -115,6 +115,9 @@ pub struct Inkling2Model {
     pub memory_limit: Option<u64>,
     pub fitted_context: Option<usize>,
     pub dspark: Option<Inkling2Dspark>,
+    /// Optional external DFlash2 parallel block-diffusion drafter
+    /// (`--dflash2` / `LILY_DFLASH2`, e.g. `incoai/Inkling-2-Mini-DFlash2`).
+    pub dflash2: Option<Box<crate::dflash2::DFlash2Weights>>,
     pub drafts: usize,
     pub vision: Option<Inkling2Vision>,
     #[cfg(target_os = "linux")]
@@ -140,6 +143,23 @@ pub struct Inkling2State {
     pub capacity: usize,
     pub slots: Vec<SlotCache>,
     pub dspark: Option<DsparkState>,
+    pub dflash2: Option<crate::dflash2::DFlash2State>,
+    pub hybrid: Option<crate::dflash2::HybridDrafter>,
+    pub last_draft_dflash2: bool,
+    pub last_verified_dflash2: bool,
+    pub last_dflash2_drafts: Vec<u32>,
+}
+
+impl Inkling2State {
+    pub(super) fn use_dflash2(&self) -> bool {
+        if self.dflash2.is_none() {
+            return false;
+        }
+        match &self.hybrid {
+            Some(h) => h.active() == crate::dflash2::DrafterKind::DFlash2,
+            None => true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +187,9 @@ pub struct VerifyPending {
     /// When `Some(gpu_accepted)`, `verify()` already ran GPU rollback, DSpark inject,
     /// and DSpark propose in the same command buffer assuming `accepted == gpu_accepted`.
     pub spec_fast_accepted: Option<usize>,
+    pub verified_dflash2: bool,
+    pub params: crate::kernels::sample::SamplingParams,
+    pub step0: usize,
 }
 
 /// Bit-exact sampling configuration key guarding [`VerifyAhead`] reuse across
@@ -234,6 +257,9 @@ pub struct VerifyScratch {
     pub rb_table: Tensor, // U32 [n_visits * 4 * 6] (3 u64s per sconv history tensor)
     pub rb_key: (u64, u64), // cached (state.id, trace[0][0] addr)
     pub trace: Vec<[Tensor; 4]>, // per slot: [k, v, attn, ffn] each [max_rows, C, hist_len]
+    pub draft_dists: crate::kernels::sample::DraftDists,
+    pub dflash2_tokens: Tensor, // U32 [max_rows]
+    pub dflash2_probs: Tensor,  // F32 [max_rows]
     pub pending: Option<VerifyPending>,
     #[cfg(target_os = "linux")]
     pub ahead: Option<VerifyAhead>,
@@ -298,6 +324,10 @@ pub struct Scratch {
     xb: Option<Tensor>, // BF16 [max_rows, max(2 * H, max_qw)]
     moe_mid_bf16: Option<Tensor>, // BF16 [max_rows * K, ff]
     moe_group_tiles: Option<Tensor>, // U32 [3 * (max_rows * K / 64 + E + 1)]
+    pub dflash2: Option<crate::dflash2::DFlash2Scratch>,
+    pub dflash2_dequant: Tensor,
+    pub dflash2_embed_f32: Tensor,
+    pub dflash2_pred_f32: Tensor,
 }
 
 impl Scratch {
@@ -758,6 +788,7 @@ impl Inkling2Model {
             memory_limit: None,
             fitted_context: None,
             dspark: None,
+            dflash2: None,
             drafts: 0,
             vision: None,
             #[cfg(target_os = "linux")]
@@ -769,6 +800,9 @@ impl Inkling2Model {
         let mut bufs = self.mapped.buffers();
         if let Some((_, buf)) = &self.draft_output {
             bufs.push(buf.clone());
+        }
+        if let Some(df) = &self.dflash2 {
+            bufs.extend(df.buffers.iter().cloned());
         }
         bufs
     }
@@ -808,7 +842,12 @@ impl Inkling2Model {
             })
             .sum();
         let dspark = self.dspark.as_ref().map_or(0, |ds| ds.cfg.hidden * 4);
-        target + dspark
+        let dflash2 = self
+            .dflash2
+            .as_ref()
+            .and_then(|df| df.config.ring_bytes().ok())
+            .unwrap_or(0) as usize;
+        target + dspark + dflash2
     }
 
     pub fn new_state(
@@ -839,6 +878,18 @@ impl Inkling2Model {
         }
         static NEXT_STATE_ID: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
+        let dflash2 = self
+            .dflash2
+            .as_ref()
+            .map(|df| crate::dflash2::DFlash2State::new(ctx, &df.config))
+            .transpose()?;
+        let hybrid = match (&self.dflash2, &self.dspark) {
+            (Some(df), Some(_)) if crate::dflash2::dflash2_hybrid_env() => {
+                Some(crate::dflash2::HybridDrafter::new(df.config.sliding_window))
+            }
+            _ => None,
+        };
+        let has_df2 = dflash2.is_some();
         Ok(Inkling2State {
             id: NEXT_STATE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             pos: 0,
@@ -848,6 +899,11 @@ impl Inkling2Model {
                 Some(d) => Some(DsparkState::new(ctx, &d.cfg, cap)?),
                 None => None,
             },
+            dflash2,
+            hybrid,
+            last_draft_dflash2: has_df2,
+            last_verified_dflash2: has_df2,
+            last_dflash2_drafts: Vec::new(),
         })
     }
 
@@ -971,7 +1027,9 @@ impl Inkling2Model {
             None
         };
 
-        let verify = if self.dspark.is_some() && self.drafts > 0 {
+        let verify = if (self.dspark.is_some() || self.dflash2.is_some())
+            && self.drafts > 0
+        {
             let mv = (1 + self.drafts).min(r);
             let hist_len = self.cfg.sconv_l_cache - 1;
             let mut trace = Vec::with_capacity(self.cfg.n_visits);
@@ -1003,6 +1061,12 @@ impl Inkling2Model {
                 rb_table: Tensor::zeros(ctx, &[self.cfg.n_visits * 4 * 6], DType::U32)?,
                 rb_key: (0, 0),
                 trace,
+                draft_dists: crate::kernels::sample::DraftDists::new(
+                    ctx,
+                    mv.saturating_sub(1).max(1),
+                )?,
+                dflash2_tokens: Tensor::zeros(ctx, &[mv], DType::U32)?,
+                dflash2_probs: Tensor::zeros(ctx, &[mv], DType::F32)?,
                 pending: None,
                 #[cfg(target_os = "linux")]
                 ahead: None,
@@ -1105,6 +1169,34 @@ impl Inkling2Model {
             xb,
             moe_mid_bf16,
             moe_group_tiles,
+            dflash2: self
+                .dflash2
+                .as_ref()
+                .map(|df| {
+                    let mv = (1 + self.drafts).clamp(1, r);
+                    crate::dflash2::DFlash2Scratch::new_with_prefill_cap(
+                        ctx, &df.config, r, mv, None,
+                    )
+                })
+                .transpose()?,
+            dflash2_dequant: Tensor::zeros(
+                ctx,
+                &[self
+                    .dflash2
+                    .as_ref()
+                    .map_or(2, |df| df.config.dequant_scratch_elems(r))],
+                DType::BF16,
+            )?,
+            dflash2_embed_f32: Tensor::zeros(
+                ctx,
+                &[self.dflash2.as_ref().map_or(1, |df| df.config.block_size * h)],
+                DType::F32,
+            )?,
+            dflash2_pred_f32: Tensor::zeros(
+                ctx,
+                &[self.dflash2.as_ref().map_or(1, |df| df.config.block_size * h)],
+                DType::F32,
+            )?,
         })
     }
 
@@ -1207,6 +1299,38 @@ impl Inkling2Model {
         verify_mode: bool,
         pos_gpu: Option<(&Tensor, usize)>,
     ) -> Result<()> {
+        self.encode_forward_rows_dyn_with_aux(
+            ctx,
+            cp,
+            state,
+            sc,
+            rows,
+            ids_override,
+            raw_embd,
+            compute_logits,
+            capture_dspark,
+            verify_mode,
+            pos_gpu,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_forward_rows_dyn_with_aux(
+        &self,
+        ctx: &MetalContext,
+        cp: &ComputePass<'_>,
+        state: &Inkling2State,
+        sc: &Scratch,
+        rows: usize,
+        ids_override: Option<&Tensor>,
+        raw_embd: bool,
+        compute_logits: bool,
+        capture_dspark: bool,
+        verify_mode: bool,
+        pos_gpu: Option<(&Tensor, usize)>,
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
+    ) -> Result<()> {
         let mut fp = ForwardPass::Borrowed(cp);
         self.encode_forward_rows_pass(
             ctx,
@@ -1220,6 +1344,7 @@ impl Inkling2Model {
             capture_dspark,
             verify_mode,
             pos_gpu,
+            dflash2_aux,
         )
     }
 
@@ -1237,6 +1362,7 @@ impl Inkling2Model {
         capture_dspark: bool,
         verify_mode: bool,
         pos_gpu: Option<(&Tensor, usize)>,
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
     ) -> Result<()> {
         ensure!(
             rows >= 1 && rows <= sc.max_rows,
@@ -1297,13 +1423,32 @@ impl Inkling2Model {
                 }
             }
 
-            // Capture target hidden state for DSpark into GPU scratch if requested.
+            // Capture target hidden state for DSpark / DFlash2 into GPU scratch.
             if capture_dspark
                 && let Some(cap_buf) = &sc.dspark_cap
                 && let Some(ti) = target_layers.iter().position(|&l| l == visit_idx)
             {
                 let dst = cap_buf.view(ti * sc.max_rows * h, &[rows, h])?;
                 ik::copy_f32(ctx, cp, &sc.cur, &dst, row_elems)?;
+            }
+            if let (Some(df), Some((dst_aux, skip, count))) =
+                (&self.dflash2, dflash2_aux)
+                && let Some(tap) =
+                    df.config.target_layer_ids.iter().position(|&l| l == visit_idx)
+            {
+                crate::kernels::dflash2::pack_aux_hc_mean_f32_bf16(
+                    ctx,
+                    cp,
+                    &sc.cur,
+                    dst_aux,
+                    h,
+                    1,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    skip,
+                    count,
+                )?;
+                cp.level_barrier(&[dst_aux])?;
             }
 
             let layer = &self.layers[ip];
@@ -1890,7 +2035,9 @@ impl Inkling2Model {
                                             &[(&layer.wk, &sc.k_raw), (kp, &sc.k_dyn)],
                                             rows,
                                         )?;
-                                        if rows > 16 && ctx.matrix_units() && xb.is_some()
+                                        if rows > 16
+                                            && ctx.matrix_units()
+                                            && xb.is_some()
                                         {
                                             p.memory_barrier()?;
                                         }
@@ -1904,14 +2051,18 @@ impl Inkling2Model {
                                         )
                                     } else {
                                         linear_bx(
-                                            ctx, p, &layer.wk, inp_k, xb, &sc.k_raw, rows,
+                                            ctx, p, &layer.wk, inp_k, xb, &sc.k_raw,
+                                            rows,
                                         )?;
-                                        if rows > 16 && ctx.matrix_units() && xb.is_some()
+                                        if rows > 16
+                                            && ctx.matrix_units()
+                                            && xb.is_some()
                                         {
                                             p.memory_barrier()?;
                                         }
                                         linear_bx(
-                                            ctx, p, &layer.wv, inp_v, xb, &sc.v_raw, rows,
+                                            ctx, p, &layer.wv, inp_v, xb, &sc.v_raw,
+                                            rows,
                                         )
                                     }
                                 }
@@ -1955,7 +2106,8 @@ impl Inkling2Model {
                                         )
                                     } else {
                                         linear_bx(
-                                            ctx, p, &layer.wk, inp_k, xb, &sc.k_raw, rows,
+                                            ctx, p, &layer.wk, inp_k, xb, &sc.k_raw,
+                                            rows,
                                         )
                                     }
                                 }
@@ -2619,7 +2771,8 @@ impl Inkling2Model {
                         &sc.wo_out,
                         rows,
                         |p, start, count| {
-                            let x_slice = sc.attn_out.view(start * q_w, &[count, q_w])?;
+                            let x_slice =
+                                sc.attn_out.view(start * q_w, &[count, q_w])?;
                             let y_slice = sc.wo_out.view(start * h, &[count, h])?;
                             linear_bx(ctx, p, &layer.wo, &x_slice, xb, &y_slice, count)
                         },
@@ -3332,10 +3485,17 @@ impl Inkling2Model {
             }
         }
 
-        // Output mix + fused final RMSNorm (needed for logits or DSpark capture of final norm).
+        // Output mix + fused final RMSNorm (needed for logits or DSpark/DFlash2 capture of final norm).
         let cp = fp.as_pass();
+        let df_final_tap = match (&self.dflash2, dflash2_aux) {
+            (Some(df), Some(_)) => {
+                df.config.target_layer_ids.iter().position(|&l| l == self.cfg.n_visits)
+            }
+            _ => None,
+        };
         let need_final_norm = compute_logits
-            || (capture_dspark && target_layers.contains(&self.cfg.n_visits));
+            || (capture_dspark && target_layers.contains(&self.cfg.n_visits))
+            || df_final_tap.is_some();
         if need_final_norm {
             let (off, n_states) = sc.output_ptrs;
             let ptrs = sc.ptrs_table.view(off, &[32])?;
@@ -3354,9 +3514,10 @@ impl Inkling2Model {
                 1e-6,
                 self.cfg.rms_eps,
             )?;
-            let cap_final = capture_dspark
+            let cap_final = (capture_dspark
                 && target_layers.contains(&self.cfg.n_visits)
-                && sc.dspark_cap.is_some();
+                && sc.dspark_cap.is_some())
+                || df_final_tap.is_some();
             if cap_final || compute_logits {
                 cp.memory_barrier()?;
             }
@@ -3367,6 +3528,23 @@ impl Inkling2Model {
             {
                 let dst = cap_buf.view(ti * sc.max_rows * h, &[rows, h])?;
                 ik::copy_f32(ctx, cp, &sc.ffn_normed, &dst, row_elems)?;
+            }
+            if let (Some(tap), Some(df), Some((dst_aux, skip, count))) =
+                (df_final_tap, &self.dflash2, dflash2_aux)
+            {
+                crate::kernels::dflash2::pack_aux_hc_mean_f32_bf16(
+                    ctx,
+                    cp,
+                    &sc.ffn_normed,
+                    dst_aux,
+                    h,
+                    1,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    skip,
+                    count,
+                )?;
+                cp.level_barrier(&[dst_aux])?;
             }
             if compute_logits {
                 if verify_mode && let Some(vs) = &sc.verify {
@@ -3452,6 +3630,30 @@ impl Inkling2Model {
         compute_logits: bool,
         capture_dspark: bool,
     ) -> Result<()> {
+        self.forward_rows_prefill_with_aux(
+            ctx,
+            state,
+            sc,
+            rows,
+            raw_embd,
+            compute_logits,
+            capture_dspark,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_rows_prefill_with_aux(
+        &self,
+        ctx: &MetalContext,
+        state: &Inkling2State,
+        sc: &Scratch,
+        rows: usize,
+        raw_embd: bool,
+        compute_logits: bool,
+        capture_dspark: bool,
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
+    ) -> Result<()> {
         let cp = ctx.begin_concurrent()?;
         #[cfg(target_os = "linux")]
         let mut ring = crate::ane_ffn::PendingRing::new(
@@ -3473,6 +3675,7 @@ impl Inkling2Model {
             capture_dspark,
             false,
             None,
+            dflash2_aux,
         )?;
         #[cfg(target_os = "linux")]
         {
@@ -3483,6 +3686,141 @@ impl Inkling2Model {
         #[cfg(not(target_os = "linux"))]
         cp.commit_wait()?;
         Ok(())
+    }
+
+    /// Runs the Inkling 2 Mini DFlash2 parallel block-diffusion drafter for
+    /// `limit` proposals (`1..=df.config.max_drafts()`), writing token ids into
+    /// `vs.dflash2_tokens[0..limit]`, top-1 selector probabilities into
+    /// `vs.dflash2_probs[0..limit]`, and sparse candidate distributions into
+    /// `vs.draft_dists[0..limit]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_dflash2_draft(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        dst: &crate::dflash2::DFlash2State,
+        dsc: &crate::dflash2::DFlash2Scratch,
+        sc: &Scratch,
+        vs: &VerifyScratch,
+        base_pos: usize,
+        limit: usize,
+        params: &crate::kernels::sample::SamplingParams,
+        rng_step: usize,
+    ) -> Result<()> {
+        let df = self
+            .dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("encode_dflash2_draft without dflash2"))?;
+        let h = self.cfg.hidden;
+        let valid_vocab = self.cfg.vocab_unpadded;
+        let attn_len = df.config.attn_block_len(limit);
+        let blk_ids = dsc.block_ids.view(0, &[attn_len])?;
+        let emb_f32 = sc.dflash2_embed_f32.view(0, &[attn_len * h])?;
+        ik::embed(ctx, pass, &blk_ids, &self.tok_embd, &emb_f32, attn_len)?;
+        pass.memory_barrier()?;
+        ik::rms_norm(
+            ctx,
+            pass,
+            &emb_f32,
+            Some(&self.tok_norm),
+            &emb_f32,
+            attn_len,
+            h,
+            self.cfg.rms_eps,
+        )?;
+        pass.memory_barrier()?;
+        let x_bf16 = dsc.x.view(0, &[attn_len, h])?;
+        crate::kernels::dflash2::extract_stream0_f32_bf16(
+            ctx, pass, &emb_f32, &x_bf16, attn_len, 1, h,
+        )?;
+        pass.level_barrier(&[&x_bf16])?;
+
+        let pred_hs = df.encode_draft_block_body(
+            ctx,
+            pass,
+            dst,
+            dsc,
+            crate::kernels::Pos::host(base_pos),
+            0,
+            limit,
+            &sc.dflash2_dequant,
+        )?;
+        let head = self.draft_output_head();
+        let head_valid = QWeight {
+            t: head.t.view(0, &[valid_vocab * head.row_bytes])?,
+            ty: head.ty,
+            cols: head.cols,
+            rows: valid_vocab,
+            row_bytes: head.row_bytes,
+        };
+        let pred_logits = dsc.pred_logits.view(0, &[limit * valid_vocab])?;
+        if head_valid.ty == GgmlType::Q8_0 && h.is_multiple_of(32) {
+            let max_wide = crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE;
+            let max_base = crate::kernels::qwen_gguf::GEMV_MAX_ROWS;
+            let probe_m = limit.min(max_wide);
+            let step = if probe_m > max_base
+                && crate::kernels::qwen_gguf::gemv_supports_wide(
+                    ctx,
+                    GgmlType::Q8_0,
+                    h,
+                    valid_vocab,
+                    probe_m,
+                ) {
+                max_wide
+            } else {
+                max_base
+            };
+            for off in (0..limit).step_by(step) {
+                let chunk = (limit - off).min(step);
+                let xv = pred_hs.view(off * h, &[chunk, h])?;
+                let yv = pred_logits.view(off * valid_vocab, &[chunk * valid_vocab])?;
+                crate::kernels::qwen_gguf::gemv_sets(
+                    ctx,
+                    pass,
+                    &xv,
+                    &[(&head_valid, &yv)],
+                    chunk,
+                    h,
+                    None,
+                )?;
+            }
+        } else {
+            let pred_f32 = sc.dflash2_pred_f32.view(0, &[limit * h])?;
+            crate::kernels::dflash2::cast_bf16_to_f32(
+                ctx,
+                pass,
+                &pred_hs,
+                &pred_f32,
+                limit * h,
+            )?;
+            pass.memory_barrier()?;
+            let max_chunk = k::gemv_max_rows(head_valid.ty).max(1);
+            for off in (0..limit).step_by(max_chunk) {
+                let chunk = (limit - off).min(max_chunk);
+                let xv = pred_f32.view(off * h, &[chunk * h])?;
+                let yv = pred_logits.view(off * valid_vocab, &[chunk * valid_vocab])?;
+                k::gemv(ctx, pass, &head_valid, &xv, &yv, chunk)?;
+            }
+        }
+
+        let out_tokens = vs.dflash2_tokens.view(0, &[limit])?;
+        let out_probs = vs.dflash2_probs.view(0, &[limit])?;
+        df.encode_draft_block_tail(
+            ctx,
+            pass,
+            dsc,
+            &pred_hs,
+            &pred_logits,
+            crate::kernels::dflash2::TopkLayout::Full,
+            &dsc.block_ids,
+            limit,
+            params,
+            rng_step,
+            &out_tokens,
+            &out_probs,
+            &vs.draft_dists,
+            &sc.dflash2_dequant,
+        )
     }
 
     /// Runs `rows` tokens (from `sc.ids[0..rows]`, or pre-filled embeddings in `sc.cur`
@@ -3501,7 +3839,15 @@ impl Inkling2Model {
         mut dspark_capture: Option<&mut Vec<Vec<Vec<f32>>>>,
     ) -> Result<()> {
         let capture = dspark_capture.is_some();
-        self.forward_rows_prefill(ctx, state, sc, rows, raw_embd, compute_logits, capture)?;
+        self.forward_rows_prefill(
+            ctx,
+            state,
+            sc,
+            rows,
+            raw_embd,
+            compute_logits,
+            capture,
+        )?;
 
         if let (Some(cap), Some(cap_buf), Some(ds)) =
             (dspark_capture.as_deref_mut(), &sc.dspark_cap, &self.dspark)

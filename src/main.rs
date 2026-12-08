@@ -239,13 +239,14 @@ struct Cli {
     #[arg(long, default_value_t = 2)]
     mtp_drafts: usize,
 
-    /// Optional DFlash2 parallel block-diffusion draft checkpoint directory
-    /// (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`,
-    /// `incoai/Qwen3.8-Flash-Next-DFlash2`, or `incoai/GLM-5.3-Flash-DFlash2`)
+    /// Optional DFlash / DFlash2 parallel block-diffusion draft checkpoint
+    /// directory (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`,
+    /// `incoai/Qwen3.8-Flash-Next-DFlash2`, `incoai/GLM-5.3-Flash-DFlash2`,
+    /// `incoai/Inkling-2-Mini-DFlash2`, or `z-lab/Qwen3.5-{4B,9B}-DFlash`)
     /// (Linux Vulkan only; default: `LILY_DFLASH2`). On unconstrained loads,
-    /// keeps the checkpoint's built-in MTP head resident for reactive fallback
-    /// past DFlash2's sliding window (`LILY_DFLASH2_HYBRID=0` skips it to save
-    /// memory). Disables disk-tier persistence and continuous batching.
+    /// keeps the checkpoint's built-in MTP / DSpark head resident for reactive
+    /// fallback past DFlash's sliding window (`LILY_DFLASH2_HYBRID=0` skips it
+    /// to save memory). Disables disk-tier persistence and continuous batching.
     #[arg(long)]
     dflash2: Option<PathBuf>,
 
