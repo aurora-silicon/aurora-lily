@@ -84,6 +84,11 @@ impl DecodeStateApi for Glm53State {
 
     fn advance(&mut self, n: usize) {
         self.pos += n;
+        // A plain decode step leaves the built-in MTP head behind `self.pos`;
+        // drop the cursor so a later hybrid handoff restarts MTP cleanly from
+        // a fresh `mtp_min` without disabling fallback on this state.
+        self.mtp_next = None;
+        self.mtp_min = None;
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -178,6 +183,9 @@ impl DecodeStateApi for Glm53State {
             h.reset_for_generation();
         }
         self.pos = snapshot.pos;
+        self.spec = None;
+        self.mtp_next = None;
+        self.mtp_min = None;
         self.last_mtp_drafts.clear();
         self.last_draft_dflash2 = self.dflash2.is_some();
         self.last_verified_dflash2 = self.dflash2.is_some();
@@ -213,6 +221,10 @@ impl DecodeStateApi for Glm53State {
                 h.set_mtp_valid(src_h.mtp_valid());
             }
         }
+        self.spec = None;
+        self.mtp_next = None;
+        self.mtp_min = None;
+        self.last_mtp_drafts.clear();
         self.last_draft_dflash2 = self.dflash2.is_some();
         self.last_verified_dflash2 = self.dflash2.is_some();
         Ok(())
@@ -258,14 +270,14 @@ impl Glm53Model {
             scratch.stage_tokens(chunk)?;
             let logits =
                 if last && draw.is_some() { Logits::Last } else { Logits::None };
-            let remaining_after = tokens.len() - (fed + chunk.len());
-            let df_tail = self.dflash2.as_ref().map_or(0, |df| {
-                if remaining_after >= df.config.sliding_window {
-                    0
-                } else {
-                    chunk.len().min(df.config.sliding_window - remaining_after)
-                }
-            });
+            // Materialize every interruptible chunk's trailing window into the
+            // DFlash2 KV ring (~1.5 ms vs ~1.3 s trunk chunk) so a cancelled
+            // prefill whose committed prefix is later reused never leaves
+            // unwritten holes in the ring.
+            let df_tail = self
+                .dflash2
+                .as_ref()
+                .map_or(0, |df| chunk.len().min(df.config.sliding_window));
             let df_aux = (df_tail > 0)
                 .then(|| {
                     scratch
@@ -453,6 +465,10 @@ impl LanguageModel for Glm53Model {
         }
         if let Some(df_dir) = dflash2_dir {
             let df = crate::dflash2::DFlash2Weights::load(ctx, &df_dir, &model.cfg)?;
+            ensure!(
+                df.config.uses_hc_mean_capture(),
+                "glm53 --dflash2 supports only bidirectional (is_causal=false) HC-mean checkpoints"
+            );
             let q8 = crate::dflash2::dflash2_pack_q8_env();
             let hybrid = crate::dflash2::dflash2_hybrid_env();
             let hybrid_note = if hybrid { ", hybrid MTP fallback enabled" } else { "" };
@@ -973,9 +989,6 @@ impl LanguageModel for Glm53Model {
         draw: Draw<'_>,
     ) -> Result<EncodedPass<'a>> {
         ensure!(state.pos < state.capacity, "decode step past the state's capacity");
-        if let Some(h) = &state.hybrid {
-            h.invalidate_mtp();
-        }
         let pass = self.begin(ctx)?;
         let token = scratch.next_token.view(slot_in, &[1])?;
         let df_aux = scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, 1));

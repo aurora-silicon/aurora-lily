@@ -388,17 +388,15 @@ void main() {
     const uint is_causal = arg_u32(14);
 
     const uint gqa = nq / nkv;
-    uint ctx_start, ctx_len, total_keys;
-    if (is_causal != 0u) {
-        const uint p = base_pos + qr;
-        ctx_start = (p + 1u > window) ? (p + 1u - window) : 0u;
-        ctx_len = (base_pos > ctx_start) ? (base_pos - ctx_start) : 0u;
-        total_keys = ctx_len + qr + 1u;
-    } else {
-        ctx_start = (base_pos > window) ? (base_pos - window) : 0u;
-        ctx_len = base_pos - ctx_start;
-        total_keys = ctx_len + rows;
-    }
+    const uint p = base_pos + qr;
+    // Per-query sliding window (`window_size = (window - 1, -1)` for
+    // bidirectional blocks, `(window - 1, 0)` for causal blocks): query `qr`
+    // at position `p = base_pos + qr` sees context keys starting at
+    // `max(0, p + 1 - window)` plus either `0..=qr` (causal) or all `rows`
+    // (bidirectional) in the current block.
+    const uint ctx_start = (p + 1u > window) ? (p + 1u - window) : 0u;
+    const uint ctx_len = (base_pos > ctx_start) ? (base_pos - ctx_start) : 0u;
+    const uint total_keys = ctx_len + ((is_causal != 0u) ? (qr + 1u) : rows);
 
     const uint k_per = (total_keys + chunks - 1u) / chunks;
     const uint k0 = ch * k_per;

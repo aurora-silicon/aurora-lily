@@ -196,8 +196,15 @@ fn dflash2_ring_kv_and_attention_match_cpu_ref() {
     // First populate positions 0..pos0 with deterministic entries so sliding window reads valid slots.
     let pre_k_raw: Vec<f32> =
         (0..pos0 * nkv * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
-    let pre_v_raw: Vec<f32> =
+    let mut pre_v_raw: Vec<f32> =
         (0..pos0 * nkv * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    // Place a large sentinel at `base_pos - window` (position 18), which is
+    // strictly outside every query's per-query window `[base_pos + qr + 1 - window, ..)`
+    // so any block-wide `base_pos - window` off-by-one immediately explodes error.
+    let excluded_pos = base_pos - window;
+    for v in &mut pre_v_raw[excluded_pos * nkv * hd..(excluded_pos + 1) * nkv * hd] {
+        *v = 100.0;
+    }
     let pre_k = bf16_tensor(&ctx, &pre_k_raw, &[pos0, nkv, hd]);
     let pre_v = bf16_tensor(&ctx, &pre_v_raw, &[pos0, nkv, hd]);
 
@@ -440,11 +447,12 @@ fn dflash2_ring_kv_and_attention_match_cpu_ref() {
     let got_b1 = read_bf16(&out_bidir_single);
     let gqa = nq / nkv;
     let scale = (hd as f32).powf(-0.5);
-    let ctx_start = base_pos.saturating_sub(window);
-    let ctx_len = base_pos - ctx_start;
     let mut bidir_err = 0.0f32;
     let mut bidir_single_err = 0.0f32;
     for (qr, qb_row) in cpu_qb.iter().enumerate().take(blk_rows) {
+        let p = base_pos + qr;
+        let ctx_start = (p + 1).saturating_sub(window);
+        let ctx_len = base_pos.saturating_sub(ctx_start);
         for qh in 0..nq {
             let kv = qh / gqa;
             let qv = &qb_row[qh * hd..(qh + 1) * hd];
@@ -481,6 +489,99 @@ fn dflash2_ring_kv_and_attention_match_cpu_ref() {
     }
     assert!(bidir_err < 2e-2, "dflash2 bidir split-K max_err={bidir_err}");
     assert!(bidir_single_err < 2e-2, "dflash2 bidir single max_err={bidir_single_err}");
+
+    // Verify per-query sliding window exclusion for later queries: overwrite
+    // `base_pos + blk_rows - 1 - window` (position 21: inside qr=0..blk_rows-2,
+    // strictly excluded from qr=blk_rows-1 whose window starts at 22) with a
+    // huge sentinel and verify qr=blk_rows-1 is unchanged while qr=0 changes.
+    let partial_excl = base_pos + blk_rows - 1 - window;
+    let mut pre_v_mut = pre_v_raw.clone();
+    for v in &mut pre_v_mut[partial_excl * nkv * hd..(partial_excl + 1) * nkv * hd] {
+        *v = 100.0;
+    }
+    let pre_v_mut_t = bf16_tensor(&ctx, &pre_v_mut, &[pos0, nkv, hd]);
+    let out_bidir_mut = Tensor::zeros(&ctx, &[blk_rows, nq, hd], DType::BF16).unwrap();
+    let pass = ctx.begin().unwrap();
+    kv_scatter_ring_bf16(
+        &ctx,
+        &pass,
+        &pre_k,
+        &pre_v_mut_t,
+        &k_norm,
+        &k_ring,
+        &v_ring,
+        pos0,
+        Arg::Const(pos0),
+        0,
+        rope_delta,
+        nkv,
+        ring_slots,
+        eps,
+        theta,
+    )
+    .unwrap();
+    kv_scatter_ring_bf16(
+        &ctx,
+        &pass,
+        &k_ctx,
+        &v_ctx,
+        &k_norm,
+        &k_ring,
+        &v_ring,
+        ctx_rows,
+        Arg::Gpu(&valid_t),
+        pos0,
+        rope_delta,
+        nkv,
+        ring_slots,
+        eps,
+        theta,
+    )
+    .unwrap();
+    attn_bf16(
+        &ctx,
+        &pass,
+        &q_blk,
+        &k_ring,
+        &v_ring,
+        &k_blk,
+        &v_blk,
+        &partial,
+        &out_bidir_mut,
+        blk_rows,
+        Pos::gpu(&base_pos_t, pos0, pos0 + ctx_rows),
+        nq,
+        nkv,
+        ring_slots,
+        window,
+        4,
+        false,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    let got_mut = read_bf16(&out_bidir_mut);
+    let row_elems = nq * hd;
+    let qr0_delta = got_bs[..row_elems]
+        .iter()
+        .zip(&got_mut[..row_elems])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let last_off = (blk_rows - 1) * row_elems;
+    let qr_last_delta = got_bs[last_off..last_off + row_elems]
+        .iter()
+        .zip(&got_mut[last_off..last_off + row_elems])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        qr0_delta > 1.0,
+        "expected qr=0 to attend position {partial_excl}, got max delta={qr0_delta}"
+    );
+    assert_eq!(
+        qr_last_delta,
+        0.0,
+        "expected qr={} to exclude position {partial_excl}, got max delta={qr_last_delta}",
+        blk_rows - 1
+    );
 }
 
 #[test]
