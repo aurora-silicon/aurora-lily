@@ -38,7 +38,9 @@ use anyhow::{Result, ensure};
 
 use crate::engine::DecodeStateApi;
 use crate::kernels::elementwise::copy_words;
-use crate::kernels::gdn::{GDN_HEAD_DIM, conv_window_rollback, conv_window_rollback_if_lt};
+use crate::kernels::gdn::{
+    GDN_HEAD_DIM, conv_window_rollback, conv_window_rollback_if_lt,
+};
 use crate::kernels::sample::{
     SamplingParams, draft_params, draft_step, sample_draft_f32, sample_draft_prob_f32,
 };
@@ -177,30 +179,8 @@ fn gate_proposals(mut tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
 /// normalizes over the top-K candidates (`K = 16`), so the `0.85` calibration
 /// factor maps top-K peakedness to expected target acceptance while cumulative
 /// probability accounts for chain rejection before slot `j`.
-fn gate_dflash2_proposals(mut tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
-    if tokens.len() <= 1 || probs.is_empty() {
-        return tokens;
-    }
-    const CAL: f32 = 0.85;
-    const SLOPE: f32 = 0.16;
-    let n = tokens.len().min(probs.len());
-    let mut cum_p = 1.0f32;
-    let mut exp_tok = 1.0f32;
-    let mut best_k = 1usize;
-    let mut best_score = 0.0f32;
-    for (i, &p) in probs[..n].iter().enumerate() {
-        let k = i + 1;
-        cum_p *= (p.clamp(0.0, 1.0) * CAL).min(1.0);
-        exp_tok += cum_p;
-        let score = exp_tok / (1.0 + SLOPE * (k as f32));
-        if k == 1 || score > best_score {
-            best_score = score;
-            best_k = k;
-        }
-    }
-    tokens.truncate(best_k);
-    tokens
-}
+#[cfg(test)]
+use super::dflash2::gate_dflash2_proposals;
 
 /// Proposal `i`'s draw from the head's `logits` into the spec scratch, with
 /// its probability when the step is `gated`.
@@ -309,7 +289,9 @@ impl Qwen4ExpModel {
             return cfg!(target_os = "linux");
         }
         if use_dflash2 {
-            let max_rows = if self.dflash2_wide_row_invariant {
+            let max_rows = if self.dflash2_wide_row_invariant
+                || self.config.gguf_down_cols.is_none()
+            {
                 crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
             } else {
                 super::model::GATED_PREFILL_ROWS
@@ -463,7 +445,7 @@ impl Qwen4ExpModel {
                     .dflash2
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
-                let block_len = chain + 1;
+                let block_len = df.config.attn_block_len(chain);
                 let mut block_ids_host = vec![df.config.mask_token_id; block_len];
                 block_ids_host[0] = sampled[gpu_accepted];
                 dsc.block_ids
@@ -491,15 +473,7 @@ impl Qwen4ExpModel {
                     None => step0 + m,
                 };
                 self.encode_draft_selected(
-                    ctx,
-                    state,
-                    s,
-                    pos_before,
-                    pending,
-                    m,
-                    chain,
-                    params,
-                    mtp_draw0,
+                    ctx, state, s, pos_before, pending, m, chain, params, mtp_draw0,
                 )?
             };
             let draft = draft_pass.commit()?;
@@ -730,7 +704,8 @@ impl Qwen4ExpModel {
         let step0 = step0 + fed;
         let gated = self.draft_gated_for(chain, drafted_dflash2);
         let has_cache = self.weights.expert_cache.is_some();
-        let mut encoded_list = Vec::with_capacity(if gated && !has_cache { chain } else { 1 });
+        let mut encoded_list =
+            Vec::with_capacity(if gated && !has_cache { chain } else { 1 });
         // With an expert cache, pre-encode at most one pass so FIFO cache
         // requests stay ordered (dropped passes cancel cleanly on abandon);
         // gated runs most often verify m=2 when chain > 1. Without a cache,
@@ -943,7 +918,9 @@ impl Qwen4ExpModel {
                                 &pairs,
                             )
                         } else {
-                            crate::kernels::quant::gemv_quant_sets_groups_x(&x1, &pairs)?
+                            crate::kernels::quant::gemv_quant_sets_groups_x(
+                                &x1, &pairs,
+                            )?
                         };
                         crate::kernels::spec::spec_draft_gate_indirect(
                             ctx,
@@ -1151,7 +1128,18 @@ impl Qwen4ExpModel {
         }
         let probs = sp.draft_probs.to_f32()?;
         if pending.drafted_dflash2 {
-            Ok(gate_dflash2_proposals(tokens, &probs[..drafts]))
+            let (first_cost, slope) = if self.config.num_experts >= 512 {
+                (1.32, 0.24)
+            } else {
+                (1.16, 0.16)
+            };
+            Ok(super::dflash2::gate_dflash2_proposals_with_cost(
+                tokens,
+                &probs[..drafts],
+                first_cost,
+                slope,
+                false,
+            ))
         } else {
             Ok(gate_proposals(tokens, &probs[..drafts]))
         }
@@ -1210,8 +1198,7 @@ impl Qwen4ExpModel {
                         let (_, w0o) = conv_windows[0].binding();
                         let (_, w1o) = conv_windows[1].binding();
                         if idx == 0 {
-                            tag = state.id
-                                ^ (mb.address() + mo as u64).rotate_left(17);
+                            tag = state.id ^ (mb.address() + mo as u64).rotate_left(17);
                         }
                         if !mo.is_multiple_of(16)
                             || !so.is_multiple_of(16)
@@ -1227,9 +1214,7 @@ impl Qwen4ExpModel {
                     }
                 }
                 if align_ok {
-                    if sp
-                        .rollback_ptrs_tag
-                        .load(std::sync::atomic::Ordering::Relaxed)
+                    if sp.rollback_ptrs_tag.load(std::sync::atomic::Ordering::Relaxed)
                         != tag
                     {
                         let mut copy_addrs = Vec::with_capacity(gdn_count * 2);
@@ -1239,7 +1224,8 @@ impl Qwen4ExpModel {
                         ];
                         let mut gi = 0usize;
                         for lstate in &state.layers {
-                            if let LayerState::Gdn { state: st, conv_windows } = lstate {
+                            if let LayerState::Gdn { state: st, conv_windows } = lstate
+                            {
                                 let (mb, mo) = sp.mid[gi].binding();
                                 let (sb, so) = st.binding();
                                 copy_addrs.push(mb.address() + mo as u64);
@@ -1556,7 +1542,17 @@ impl Qwen4ExpModel {
                     let (pos0_w, blk0_w, cnt0_w) = &chain_words[0];
                     let at0 = AttnPos::gpu(pos0_w, pos0 + 1, pos0 + m, blk0_w, cnt0_w);
                     self.mtp_block(
-                        ctx, &pass, mtp, mst, &last, &out0, at0, s, &ps1, rope, &[],
+                        ctx,
+                        &pass,
+                        mtp,
+                        mst,
+                        &last,
+                        &out0,
+                        at0,
+                        s,
+                        &ps1,
+                        rope,
+                        &[],
                         false,
                     )?;
                     last = hyper.view(0, &[1, wide])?;
@@ -1623,8 +1619,18 @@ impl Qwen4ExpModel {
                             p_cnt,
                         );
                         self.mtp_block(
-                            ctx, &pass, mtp, mst, &last, &prev_out, at, s, &ps1, rope,
-                            &[], false,
+                            ctx,
+                            &pass,
+                            mtp,
+                            mst,
+                            &last,
+                            &prev_out,
+                            at,
+                            s,
+                            &ps1,
+                            rope,
+                            &[],
+                            false,
                         )?;
                         last = hyper.view(0, &[1, wide])?;
                         self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
@@ -1922,7 +1928,7 @@ impl Qwen4ExpModel {
             s.dflash2.as_ref().ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
         let h = self.config.hidden_size;
-        let block_len = drafts + 1;
+        let block_len = df.config.attn_block_len(drafts);
         let mut block_ids_host = vec![df.config.mask_token_id; block_len];
         block_ids_host[0] = first;
         dsc.block_ids
@@ -1960,7 +1966,7 @@ impl Qwen4ExpModel {
             &dsc.block_ids,
             Pos::host(state.pos),
             0,
-            block_len,
+            drafts,
             params,
             rng_step,
             &sp.draft_tokens,
@@ -2009,7 +2015,15 @@ impl Qwen4ExpModel {
         if !self.draft_gated_for(drafts, true) {
             return Ok(tokens);
         }
-        Ok(gate_dflash2_proposals(tokens, &sp.draft_probs.to_f32()?[..drafts]))
+        let (first_cost, slope) =
+            if self.config.num_experts >= 512 { (1.32, 0.24) } else { (1.16, 0.16) };
+        Ok(super::dflash2::gate_dflash2_proposals_with_cost(
+            tokens,
+            &sp.draft_probs.to_f32()?[..drafts],
+            first_cost,
+            slope,
+            false,
+        ))
     }
 
     /// GPU-selected DFlash2 draft pass queued directly behind a verify pass:
@@ -2106,7 +2120,7 @@ impl Qwen4ExpModel {
         )?;
 
         if let Some(pos_word) = slot0_pos {
-            let block_len = chain + 1;
+            let block_len = df.config.attn_block_len(chain);
             if !x_pre_staged {
                 crate::kernels::dflash2::fill_block_ids_u32(
                     ctx,
@@ -2138,7 +2152,7 @@ impl Qwen4ExpModel {
                 &dsc.block_ids,
                 base_pos,
                 0,
-                block_len,
+                chain,
                 params,
                 rng_step,
                 &sp.draft_tokens,
@@ -2186,7 +2200,18 @@ impl Qwen4ExpModel {
                 )?;
             }
             self.mtp_block_caches(
-                ctx, &pass, mtp, mst, &hidden, &draws, pos0, s, &ps, rope, &[], x_staged,
+                ctx,
+                &pass,
+                mtp,
+                mst,
+                &hidden,
+                &draws,
+                pos0,
+                s,
+                &ps,
+                rope,
+                &[],
+                x_staged,
             )?;
         }
         s.sync.signal_done(&pass)?;

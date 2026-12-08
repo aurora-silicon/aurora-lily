@@ -196,8 +196,15 @@ fn dflash2_ring_kv_and_attention_match_cpu_ref() {
     // First populate positions 0..pos0 with deterministic entries so sliding window reads valid slots.
     let pre_k_raw: Vec<f32> =
         (0..pos0 * nkv * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
-    let pre_v_raw: Vec<f32> =
+    let mut pre_v_raw: Vec<f32> =
         (0..pos0 * nkv * hd).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    // Place a large sentinel at `base_pos - window` (position 18), which is
+    // strictly outside every query's per-query window `[base_pos + qr + 1 - window, ..)`
+    // so any block-wide `base_pos - window` off-by-one immediately explodes error.
+    let excluded_pos = base_pos - window;
+    for v in &mut pre_v_raw[excluded_pos * nkv * hd..(excluded_pos + 1) * nkv * hd] {
+        *v = 100.0;
+    }
     let pre_k = bf16_tensor(&ctx, &pre_k_raw, &[pos0, nkv, hd]);
     let pre_v = bf16_tensor(&ctx, &pre_v_raw, &[pos0, nkv, hd]);
 
@@ -271,6 +278,7 @@ fn dflash2_ring_kv_and_attention_match_cpu_ref() {
         ring_slots,
         window,
         4,
+        true,
     )
     .unwrap();
     pass.commit_wait().unwrap();
@@ -372,6 +380,7 @@ fn dflash2_ring_kv_and_attention_match_cpu_ref() {
         ring_slots,
         window,
         1,
+        true,
     )
     .unwrap();
     pass.commit_wait().unwrap();
@@ -384,74 +393,326 @@ fn dflash2_ring_kv_and_attention_match_cpu_ref() {
         single_err < 2e-2,
         "dflash2 single-pass vs split-K attention diff={single_err}"
     );
+
+    // Also verify bidirectional block attention (`is_causal = false`) against
+    // exact CPU reference (both split-K and single-pass).
+    let out_bidir_split =
+        Tensor::zeros(&ctx, &[blk_rows, nq, hd], DType::BF16).unwrap();
+    let out_bidir_single =
+        Tensor::zeros(&ctx, &[blk_rows, nq, hd], DType::BF16).unwrap();
+    let pass = ctx.begin().unwrap();
+    attn_bf16(
+        &ctx,
+        &pass,
+        &q_blk,
+        &k_ring,
+        &v_ring,
+        &k_blk,
+        &v_blk,
+        &partial,
+        &out_bidir_split,
+        blk_rows,
+        Pos::gpu(&base_pos_t, pos0, pos0 + ctx_rows),
+        nq,
+        nkv,
+        ring_slots,
+        window,
+        4,
+        false,
+    )
+    .unwrap();
+    attn_bf16(
+        &ctx,
+        &pass,
+        &q_blk,
+        &k_ring,
+        &v_ring,
+        &k_blk,
+        &v_blk,
+        &partial,
+        &out_bidir_single,
+        blk_rows,
+        Pos::gpu(&base_pos_t, pos0, pos0 + ctx_rows),
+        nq,
+        nkv,
+        ring_slots,
+        window,
+        1,
+        false,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+
+    let got_bs = read_bf16(&out_bidir_split);
+    let got_b1 = read_bf16(&out_bidir_single);
+    let gqa = nq / nkv;
+    let scale = (hd as f32).powf(-0.5);
+    let mut bidir_err = 0.0f32;
+    let mut bidir_single_err = 0.0f32;
+    for (qr, qb_row) in cpu_qb.iter().enumerate().take(blk_rows) {
+        let p = base_pos + qr;
+        let ctx_start = (p + 1).saturating_sub(window);
+        let ctx_len = base_pos.saturating_sub(ctx_start);
+        for qh in 0..nq {
+            let kv = qh / gqa;
+            let qv = &qb_row[qh * hd..(qh + 1) * hd];
+            let mut scores = Vec::with_capacity(ctx_len + blk_rows);
+            for k_row in &cpu_k[ctx_start..base_pos] {
+                let kv_v = &k_row[kv * hd..(kv + 1) * hd];
+                let s: f32 =
+                    qv.iter().zip(kv_v).map(|(a, b)| a * b).sum::<f32>() * scale;
+                scores.push(s);
+            }
+            for kb_row in cpu_kb.iter().take(blk_rows) {
+                let kv_v = &kb_row[kv * hd..(kv + 1) * hd];
+                let s: f32 =
+                    qv.iter().zip(kv_v).map(|(a, b)| a * b).sum::<f32>() * scale;
+                scores.push(s);
+            }
+            let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+            let sum_e: f32 = exps.iter().sum();
+            for d in 0..hd {
+                let mut acc = 0.0f32;
+                for (i, t) in (ctx_start..base_pos).enumerate() {
+                    acc += exps[i] * cpu_v[t][kv * hd + d];
+                }
+                for bj in 0..blk_rows {
+                    acc += exps[ctx_len + bj] * v_blk_raw[(bj * nkv + kv) * hd + d];
+                }
+                let exp = f32_to_bf16_round(acc / sum_e);
+                let idx = (qr * nq + qh) * hd + d;
+                bidir_err = bidir_err.max((got_bs[idx] - exp).abs());
+                bidir_single_err = bidir_single_err.max((got_b1[idx] - exp).abs());
+            }
+        }
+    }
+    assert!(bidir_err < 2e-2, "dflash2 bidir split-K max_err={bidir_err}");
+    assert!(bidir_single_err < 2e-2, "dflash2 bidir single max_err={bidir_single_err}");
+
+    // Verify per-query sliding window exclusion for later queries: overwrite
+    // `base_pos + blk_rows - 1 - window` (position 21: inside qr=0..blk_rows-2,
+    // strictly excluded from qr=blk_rows-1 whose window starts at 22) with a
+    // huge sentinel and verify qr=blk_rows-1 is unchanged while qr=0 changes.
+    let partial_excl = base_pos + blk_rows - 1 - window;
+    let mut pre_v_mut = pre_v_raw.clone();
+    for v in &mut pre_v_mut[partial_excl * nkv * hd..(partial_excl + 1) * nkv * hd] {
+        *v = 100.0;
+    }
+    let pre_v_mut_t = bf16_tensor(&ctx, &pre_v_mut, &[pos0, nkv, hd]);
+    let out_bidir_mut = Tensor::zeros(&ctx, &[blk_rows, nq, hd], DType::BF16).unwrap();
+    let pass = ctx.begin().unwrap();
+    kv_scatter_ring_bf16(
+        &ctx,
+        &pass,
+        &pre_k,
+        &pre_v_mut_t,
+        &k_norm,
+        &k_ring,
+        &v_ring,
+        pos0,
+        Arg::Const(pos0),
+        0,
+        rope_delta,
+        nkv,
+        ring_slots,
+        eps,
+        theta,
+    )
+    .unwrap();
+    kv_scatter_ring_bf16(
+        &ctx,
+        &pass,
+        &k_ctx,
+        &v_ctx,
+        &k_norm,
+        &k_ring,
+        &v_ring,
+        ctx_rows,
+        Arg::Gpu(&valid_t),
+        pos0,
+        rope_delta,
+        nkv,
+        ring_slots,
+        eps,
+        theta,
+    )
+    .unwrap();
+    attn_bf16(
+        &ctx,
+        &pass,
+        &q_blk,
+        &k_ring,
+        &v_ring,
+        &k_blk,
+        &v_blk,
+        &partial,
+        &out_bidir_mut,
+        blk_rows,
+        Pos::gpu(&base_pos_t, pos0, pos0 + ctx_rows),
+        nq,
+        nkv,
+        ring_slots,
+        window,
+        4,
+        false,
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    let got_mut = read_bf16(&out_bidir_mut);
+    let row_elems = nq * hd;
+    let qr0_delta = got_bs[..row_elems]
+        .iter()
+        .zip(&got_mut[..row_elems])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let last_off = (blk_rows - 1) * row_elems;
+    let qr_last_delta = got_bs[last_off..last_off + row_elems]
+        .iter()
+        .zip(&got_mut[last_off..last_off + row_elems])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        qr0_delta > 1.0,
+        "expected qr=0 to attend position {partial_excl}, got max delta={qr0_delta}"
+    );
+    assert_eq!(
+        qr_last_delta,
+        0.0,
+        "expected qr={} to exclude position {partial_excl}, got max delta={qr_last_delta}",
+        blk_rows - 1
+    );
+}
+
+#[test]
+fn dflash2_pack_aux_hc_mean_and_f32_bridges_match_cpu_ref() {
+    let ctx = MetalContext::new().unwrap();
+    let (src_rows, dst_rows, off, g, h, k) = (5, 3, 2, 4, 64, 5);
+    let mut rng = 999u64;
+    let src_bf16_v: Vec<f32> =
+        (0..src_rows * g * h).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+    let src_f32_v: Vec<f32> = (0..src_rows * g * h).map(|_| lcg(&mut rng)).collect();
+    let src_bf16 = bf16_tensor(&ctx, &src_bf16_v, &[src_rows, g * h]);
+    let src_f32 = Tensor::from_f32(&ctx, &src_f32_v, &[src_rows, g * h]).unwrap();
+    let dst_bf16 = Tensor::zeros(&ctx, &[dst_rows, k * h], DType::BF16).unwrap();
+    let dst_from_f32 = Tensor::zeros(&ctx, &[dst_rows, k * h], DType::BF16).unwrap();
+    let stream0 = Tensor::zeros(&ctx, &[src_rows, h], DType::BF16).unwrap();
+    let widened = Tensor::zeros(&ctx, &[src_rows, h], DType::F32).unwrap();
+
+    let pass = ctx.begin().unwrap();
+    pack_aux_hc_mean_bf16(&ctx, &pass, &src_bf16, &dst_bf16, h, g, k, 3, off, dst_rows)
+        .unwrap();
+    pack_aux_hc_mean_f32_bf16(
+        &ctx,
+        &pass,
+        &src_f32,
+        &dst_from_f32,
+        h,
+        g,
+        k,
+        2,
+        off,
+        dst_rows,
+    )
+    .unwrap();
+    extract_stream0_f32_bf16(&ctx, &pass, &src_f32, &stream0, src_rows, g, h).unwrap();
+    pass.level_barrier(&[&stream0]).unwrap();
+    cast_bf16_to_f32(&ctx, &pass, &stream0, &widened, src_rows * h).unwrap();
+    pass.commit_wait().unwrap();
+
+    let got_b = read_bf16(&dst_bf16);
+    let got_f = read_bf16(&dst_from_f32);
+    let got_s0 = read_bf16(&stream0);
+    let got_w = widened.to_f32().unwrap();
+    for r in 0..dst_rows {
+        for c in 0..h {
+            let mut sb = 0.0f32;
+            let mut sf = 0.0f32;
+            for gi in 0..g {
+                sb += src_bf16_v[((off + r) * g + gi) * h + c];
+                sf += src_f32_v[((off + r) * g + gi) * h + c];
+            }
+            assert_eq!(got_b[(r * k + 3) * h + c], f32_to_bf16_round(sb / g as f32));
+            assert_eq!(got_f[(r * k + 2) * h + c], f32_to_bf16_round(sf / g as f32));
+        }
+    }
+    for r in 0..src_rows {
+        for c in 0..h {
+            let exp = f32_to_bf16_round(src_f32_v[(r * g) * h + c]);
+            assert_eq!(got_s0[r * h + c], exp);
+            assert_eq!(got_w[r * h + c], exp);
+        }
+    }
 }
 
 #[test]
 fn dflash2_conv_add_rmsnorm_matches_cpu_ref() {
     let ctx = MetalContext::new().unwrap();
-    let (rows, h, group_size, taps, block_size) = (6, 2048, 16, 2, 6);
-    let num_groups = h / group_size;
-    let eps = 1e-6f32;
-    let mut rng = 31337u64;
-    let y_v: Vec<f32> =
-        (0..rows * h).map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.5)).collect();
-    let x_v: Vec<f32> =
-        (0..rows * h).map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.5)).collect();
-    let d_v: Vec<f32> = (0..rows * 2 * taps * num_groups)
-        .map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.2))
-        .collect();
-    let b_v: Vec<f32> =
-        (0..2 * taps * h).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
-    let w_v: Vec<f32> =
-        (0..h).map(|_| f32_to_bf16_round(1.0 + 0.1 * lcg(&mut rng))).collect();
+    for h in [2048usize, 2560, 4096] {
+        let (rows, group_size, taps, block_size) = (6, 16, 2, 6);
+        let num_groups = h / group_size;
+        let eps = 1e-6f32;
+        let mut rng = 31337u64 ^ (h as u64);
+        let y_v: Vec<f32> =
+            (0..rows * h).map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.5)).collect();
+        let x_v: Vec<f32> =
+            (0..rows * h).map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.5)).collect();
+        let d_v: Vec<f32> = (0..rows * 2 * taps * num_groups)
+            .map(|_| f32_to_bf16_round(lcg(&mut rng) * 0.2))
+            .collect();
+        let b_v: Vec<f32> =
+            (0..2 * taps * h).map(|_| f32_to_bf16_round(lcg(&mut rng))).collect();
+        let w_v: Vec<f32> =
+            (0..h).map(|_| f32_to_bf16_round(1.0 + 0.1 * lcg(&mut rng))).collect();
 
-    let y = bf16_tensor(&ctx, &y_v, &[rows, h]);
-    let x = bf16_tensor(&ctx, &x_v, &[rows, h]);
-    let delta = bf16_tensor(&ctx, &d_v, &[rows, 2 * taps * num_groups]);
-    let base = bf16_tensor(&ctx, &b_v, &[2, taps, h]);
-    let norm_w = bf16_tensor(&ctx, &w_v, &[h]);
-    let out_norm = Tensor::zeros(&ctx, &[rows, h], DType::BF16).unwrap();
+        let y = bf16_tensor(&ctx, &y_v, &[rows, h]);
+        let x = bf16_tensor(&ctx, &x_v, &[rows, h]);
+        let delta = bf16_tensor(&ctx, &d_v, &[rows, 2 * taps * num_groups]);
+        let base = bf16_tensor(&ctx, &b_v, &[2, taps, h]);
+        let norm_w = bf16_tensor(&ctx, &w_v, &[h]);
+        let out_norm = Tensor::zeros(&ctx, &[rows, h], DType::BF16).unwrap();
 
-    let pass = ctx.begin().unwrap();
-    conv_add_rmsnorm_bf16(
-        &ctx, &pass, &y, &delta, &base, &x, &norm_w, &out_norm, rows, h, group_size,
-        taps, 1, block_size, eps,
-    )
-    .unwrap();
-    pass.commit_wait().unwrap();
+        let pass = ctx.begin().unwrap();
+        conv_add_rmsnorm_bf16(
+            &ctx, &pass, &y, &delta, &base, &x, &norm_w, &out_norm, rows, h,
+            group_size, taps, 1, block_size, eps,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
 
-    let got_x = read_bf16(&x);
-    let got_norm = read_bf16(&out_norm);
-    for r in 0..rows {
-        let pos_in_blk = r % block_size;
-        let db = (r * 2 + 1) * taps * num_groups;
-        let bs = taps * h;
-        let mut row_x = vec![0.0f32; h];
-        let mut sq_sum = 0.0f32;
-        for c in 0..h {
-            let g = c / group_size;
-            let mut conv = (b_v[bs + c] + d_v[db + g]) * y_v[r * h + c];
-            if pos_in_blk >= 1 {
-                conv +=
-                    (b_v[bs + h + c] + d_v[db + num_groups + g]) * y_v[(r - 1) * h + c];
+        let got_x = read_bf16(&x);
+        let got_norm = read_bf16(&out_norm);
+        for r in 0..rows {
+            let pos_in_blk = r % block_size;
+            let db = (r * 2 + 1) * taps * num_groups;
+            let bs = taps * h;
+            let mut row_x = vec![0.0f32; h];
+            let mut sq_sum = 0.0f32;
+            for c in 0..h {
+                let g = c / group_size;
+                let mut conv = (b_v[bs + c] + d_v[db + g]) * y_v[r * h + c];
+                if pos_in_blk >= 1 {
+                    conv += (b_v[bs + h + c] + d_v[db + num_groups + g])
+                        * y_v[(r - 1) * h + c];
+                }
+                let sum = f32_to_bf16_round(x_v[r * h + c] + f32_to_bf16_round(conv));
+                row_x[c] = sum;
+                sq_sum += sum * sum;
+                assert!(
+                    (got_x[r * h + c] - sum).abs() <= 1e-2,
+                    "h={h} residual r={r} c={c}: got {} exp {sum}",
+                    got_x[r * h + c]
+                );
             }
-            let sum = f32_to_bf16_round(x_v[r * h + c] + f32_to_bf16_round(conv));
-            row_x[c] = sum;
-            sq_sum += sum * sum;
-            assert!(
-                (got_x[r * h + c] - sum).abs() <= 1e-2,
-                "residual r={r} c={c}: got {} exp {sum}",
-                got_x[r * h + c]
-            );
-        }
-        let inv_rms = 1.0 / (sq_sum / (h as f32) + eps).sqrt();
-        for c in 0..h {
-            let exp_n = f32_to_bf16_round(row_x[c] * inv_rms * w_v[c]);
-            assert!(
-                (got_norm[r * h + c] - exp_n).abs() <= 2e-2,
-                "norm r={r} c={c}: got {} exp {exp_n}",
-                got_norm[r * h + c]
-            );
+            let inv_rms = 1.0 / (sq_sum / (h as f32) + eps).sqrt();
+            for c in 0..h {
+                let exp_n = f32_to_bf16_round(row_x[c] * inv_rms * w_v[c]);
+                assert!(
+                    (got_norm[r * h + c] - exp_n).abs() <= 2e-2,
+                    "h={h} norm r={r} c={c}: got {} exp {exp_n}",
+                    got_norm[r * h + c]
+                );
+            }
         }
     }
 }
@@ -492,8 +753,17 @@ fn dflash2_topk16_and_selector_match_cpu_ref() {
 
     let pass = ctx.begin().unwrap();
     topk16_f32(
-        &ctx, &pass, &logits, &part_vals, &part_ids, &cand_vals, &cand_ids, rows,
-        vocab, top_k, None,
+        &ctx,
+        &pass,
+        &logits,
+        &part_vals,
+        &part_ids,
+        &cand_vals,
+        &cand_ids,
+        rows,
+        vocab,
+        top_k,
+        TopkLayout::Full,
     )
     .unwrap();
     selector_bf16(
@@ -595,7 +865,7 @@ fn dflash2_topk16_and_selector_match_cpu_ref() {
         rows,
         vocab,
         top_k,
-        Some((low_end, high_start)),
+        TopkLayout::StridedNarrow { low_end, high_start },
     )
     .unwrap();
     pass.commit_wait().unwrap();
@@ -702,5 +972,47 @@ fn dflash2_topk16_and_selector_match_cpu_ref() {
         let sum: f32 = row_probs.iter().sum();
         assert!((sum - 1.0).abs() < 1e-5, "slot {e} filtered prob sum={sum}");
         assert!(row_ids.contains(&f_toks[e]), "filtered draw not in surviving set");
+    }
+
+    // Verify TopkLayout::CompactNarrow emits exact full-vocab ids across low + special slices.
+    let (low_end, high_start) = (2500usize, 4700usize);
+    let spec_len = vocab - high_start;
+    let mut compact_v = Vec::with_capacity(rows * (low_end + spec_len));
+    for r in 0..rows {
+        compact_v.extend_from_slice(&logits_v[r * vocab..r * vocab + low_end]);
+    }
+    for r in 0..rows {
+        compact_v.extend_from_slice(&logits_v[r * vocab + high_start..(r + 1) * vocab]);
+    }
+    let compact_logits =
+        Tensor::from_f32(&ctx, &compact_v, &[rows * (low_end + spec_len)]).unwrap();
+    let pass = ctx.begin().unwrap();
+    topk16_f32(
+        &ctx,
+        &pass,
+        &compact_logits,
+        &part_vals,
+        &part_ids,
+        &cand_vals,
+        &cand_ids,
+        rows,
+        vocab,
+        top_k,
+        TopkLayout::CompactNarrow { low_end, high_start },
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    let got_c_ids = cand_ids.to_u32().unwrap();
+    let got_c_vals = cand_vals.to_f32().unwrap();
+    for r in 0..rows {
+        let mut pairs: Vec<(f32, u32)> = (0..low_end)
+            .chain(high_start..vocab)
+            .map(|i| (logits_v[r * vocab + i], i as u32))
+            .collect();
+        pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for k in 0..top_k {
+            assert_eq!(got_c_ids[r * top_k + k], pairs[k].1, "compact row {r} k={k}");
+            assert_eq!(got_c_vals[r * top_k + k], pairs[k].0, "compact row {r} k={k}");
+        }
     }
 }

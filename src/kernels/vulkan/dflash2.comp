@@ -1,6 +1,6 @@
 #version 460
 // DFlash2 parallel block-diffusion speculative drafter kernels
-// (src/kernels/dflash2.rs dispatches them; src/qwen4exp/dflash2.rs owns the
+// (src/kernels/dflash2.rs dispatches them; src/dflash2.rs owns the
 // graph and CPU reference). Uses LILY_BF16_BITS so every kernel runs on GPUs
 // without VK_KHR_shader_bfloat16 (M4, M1-M3, RADV) as well as M5.
 #define LILY_BF16_BITS
@@ -23,6 +23,89 @@ void main() {
     const uint64_t src_word = uint64_t(src_row_off + r) * uint64_t(half_h) + uint64_t(col);
     const uint64_t dst_word = (uint64_t(r) * uint64_t(k_taps) + uint64_t(tap_idx)) * uint64_t(half_h) + uint64_t(col);
     U32(arg(1) + 4ul * dst_word).v[0] = U32(arg(0) + 4ul * src_word).v[0];
+}
+#endif
+
+// Contracts a multi-stream hyper-connection tensor `src` (BF16 [src_rows, G, H])
+// by averaging across its `G` streams and packs `dst_rows` starting at
+// `src_row_off` into slice `tap_idx` of `dst` (BF16 [dst_rows, K * H]).
+// Matches `hidden_states.unflatten(-1, (G, H)).mean(dim=-2)` for incoai
+// DFlash2 checkpoints (`Qwen3.8-Flash-Next`).
+#ifdef KERNEL_dflash2_pack_aux_hc_mean_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint col = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    const uint H = arg_u32(2);
+    const uint G = arg_u32(3);
+    const uint k_taps = arg_u32(4);
+    const uint tap_idx = arg_u32(5);
+    const uint src_row_off = arg_u32(6);
+    const uint dst_rows = arg_u32(7);
+    if (col >= H || r >= dst_rows) return;
+    const uint64_t row_base = uint64_t(src_row_off + r) * uint64_t(G) * uint64_t(H) + uint64_t(col);
+    float acc = 0.0;
+    for (uint g = 0u; g < G; ++g) {
+        acc += bf16_value(U16(arg(0) + 2ul * (row_base + uint64_t(g) * uint64_t(H))).v[0]);
+    }
+    const uint64_t dst_off = (uint64_t(r) * uint64_t(k_taps) + uint64_t(tap_idx)) * uint64_t(H) + uint64_t(col);
+    U16(arg(1) + 2ul * dst_off).v[0] = bf16_bits(acc / float(G));
+}
+#endif
+
+// Contracts an F32 multi-stream hyper-connection tensor `src`
+// (F32 [src_rows, G, H]) by averaging across its `G` streams and packs
+// `dst_rows` starting at `src_row_off` as BF16 into slice `tap_idx` of `dst`
+// (BF16 [dst_rows, K * H]) for `GLM-5.3-Flash`.
+#ifdef KERNEL_dflash2_pack_aux_hc_mean_f32_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint col = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    const uint H = arg_u32(2);
+    const uint G = arg_u32(3);
+    const uint k_taps = arg_u32(4);
+    const uint tap_idx = arg_u32(5);
+    const uint src_row_off = arg_u32(6);
+    const uint dst_rows = arg_u32(7);
+    if (col >= H || r >= dst_rows) return;
+    const uint64_t row_base = uint64_t(src_row_off + r) * uint64_t(G) * uint64_t(H) + uint64_t(col);
+    float acc = 0.0;
+    for (uint g = 0u; g < G; ++g) {
+        acc += F32(arg(0) + 4ul * (row_base + uint64_t(g) * uint64_t(H))).v[0];
+    }
+    const uint64_t dst_off = (uint64_t(r) * uint64_t(k_taps) + uint64_t(tap_idx)) * uint64_t(H) + uint64_t(col);
+    U16(arg(1) + 2ul * dst_off).v[0] = bf16_bits(acc / float(G));
+}
+#endif
+
+// Extracts stream 0 of an F32 `[rows, G, H]` tensor into BF16 `[rows, H]`
+// (used to bridge `glm53`'s broadcast F32 `k::embed` into DFlash2's BF16 `x`).
+#ifdef KERNEL_dflash2_extract_stream0_f32_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint col = thread_position_in_grid.x;
+    const uint r = thread_position_in_grid.y;
+    const uint H = arg_u32(2);
+    const uint G = arg_u32(3);
+    const uint rows = arg_u32(4);
+    if (col >= H || r >= rows) return;
+    const uint64_t src_off = uint64_t(r) * uint64_t(G) * uint64_t(H) + uint64_t(col);
+    const uint64_t dst_off = uint64_t(r) * uint64_t(H) + uint64_t(col);
+    U16(arg(1) + 2ul * dst_off).v[0] = bf16_bits(F32(arg(0) + 4ul * src_off).v[0]);
+}
+#endif
+
+// Widens BF16 `[n]` to F32 `[n]` (used to feed `glm53`'s F32-input LM-head GEMV).
+#ifdef KERNEL_dflash2_cast_bf16_to_f32
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint i = thread_position_in_grid.x;
+    const uint n = arg_u32(2);
+    if (i >= n) return;
+    U16 src = U16(arg(0));
+    F32 dst = F32(arg(1));
+    dst.v[i] = bf16_value(src.v[i]);
 }
 #endif
 
@@ -88,7 +171,7 @@ void main() {
 #endif
 
 // Fused side-1 grouped dynamic causal convolution + residual add + RMSNorm
-// (w_bias = 0) for DFlash2 (`H <= 2048`). Replaces grouped_conv_bf16(side=1) +
+// (w_bias = 0) for DFlash2 (`H <= 4096`). Replaces grouped_conv_bf16(side=1) +
 // add_rmsnorm_bf16, eliminating 10 dispatches, 10 barriers, and 10 full-tensor
 // intermediate round-trips per draft pass while matching BF16 boundaries.
 // Grid: Threadgroups (1, rows, 1), threadgroup (256, 1, 1).
@@ -120,28 +203,27 @@ void main() {
     const uint delta_base = (r * 2u + side) * taps * num_groups;
     const uint base_side = side * taps * H;
 
-    uint16_t cached[8];
+    uint16_t cached[16];
     float sq_acc = 0.0;
-    for (uint j = 0u; j < 8u; ++j) {
+    for (uint j = 0u; j < 16u; ++j) {
         const uint c = tid + j * 256u;
-        if (c < H) {
-            const uint g = c / group_size;
-            float conv = (bf16_value(base.v[base_side + c]) + bf16_value(delta.v[delta_base + g]))
-                       * bf16_value(y_in.v[r * H + c]);
-            for (uint t = 1u; t < taps; ++t) {
-                if (pos_in_blk >= t) {
-                    const float coef = bf16_value(base.v[base_side + t * H + c])
-                                     + bf16_value(delta.v[delta_base + t * num_groups + g]);
-                    conv += coef * bf16_value(y_in.v[(r - t) * H + c]);
-                }
+        if (c >= H) break;
+        const uint g = c / group_size;
+        float conv = (bf16_value(base.v[base_side + c]) + bf16_value(delta.v[delta_base + g]))
+                   * bf16_value(y_in.v[r * H + c]);
+        for (uint t = 1u; t < taps; ++t) {
+            if (pos_in_blk >= t) {
+                const float coef = bf16_value(base.v[base_side + t * H + c])
+                                 + bf16_value(delta.v[delta_base + t * num_groups + g]);
+                conv += coef * bf16_value(y_in.v[(r - t) * H + c]);
             }
-            const float conv_bf16 = bf16_value(bf16_bits(conv));
-            const uint16_t sum_b = bf16_bits(bf16_value(x_res.v[r * H + c]) + conv_bf16);
-            cached[j] = sum_b;
-            x_res.v[r * H + c] = sum_b;
-            const float fv = bf16_value(sum_b);
-            sq_acc += fv * fv;
         }
+        const float conv_bf16 = bf16_value(bf16_bits(conv));
+        const uint16_t sum_b = bf16_bits(bf16_value(x_res.v[r * H + c]) + conv_bf16);
+        cached[j] = sum_b;
+        x_res.v[r * H + c] = sum_b;
+        const float fv = bf16_value(sum_b);
+        sq_acc += fv * fv;
     }
     sq_acc = subgroupAdd(sq_acc);
     if (lane == 0u) car_partial[sg] = sq_acc;
@@ -153,11 +235,10 @@ void main() {
     }
     barrier();
     const float inv = car_inv_rms;
-    for (uint j = 0u; j < 8u; ++j) {
+    for (uint j = 0u; j < 16u; ++j) {
         const uint c = tid + j * 256u;
-        if (c < H) {
-            out_norm.v[r * H + c] = bf16_bits(bf16_value(cached[j]) * inv * bf16_value(norm_w.v[c]));
-        }
+        if (c >= H) break;
+        out_norm.v[r * H + c] = bf16_bits(bf16_value(cached[j]) * inv * bf16_value(norm_w.v[c]));
     }
 }
 #endif
@@ -304,12 +385,18 @@ void main() {
     const uint window = arg_u32(11);
     const uint chunks = arg_u32(12);
     const float scale = arg_f32(13);
+    const uint is_causal = arg_u32(14);
 
     const uint gqa = nq / nkv;
     const uint p = base_pos + qr;
+    // Per-query sliding window (`window_size = (window - 1, -1)` for
+    // bidirectional blocks, `(window - 1, 0)` for causal blocks): query `qr`
+    // at position `p = base_pos + qr` sees context keys starting at
+    // `max(0, p + 1 - window)` plus either `0..=qr` (causal) or all `rows`
+    // (bidirectional) in the current block.
     const uint ctx_start = (p + 1u > window) ? (p + 1u - window) : 0u;
     const uint ctx_len = (base_pos > ctx_start) ? (base_pos - ctx_start) : 0u;
-    const uint total_keys = ctx_len + qr + 1u;
+    const uint total_keys = ctx_len + ((is_causal != 0u) ? (qr + 1u) : rows);
 
     const uint k_per = (total_keys + chunks - 1u) / chunks;
     const uint k0 = ch * k_per;
@@ -488,20 +575,39 @@ void main() {
     const uint top_k = arg_u32(4);
     const uint low_end = arg_u32(5);
     const uint high_start = arg_u32(6);
+    const uint compact_rows = arg_u32(7);
     const uint part_wgs = gl_NumWorkGroups.x;
 
     const uint low_wgs = (low_end + 2047u) / 2048u;
-    const uint begin = (wg < low_wgs) ? (wg * 2048u) : (high_start + (wg - low_wgs) * 2048u);
-    const uint end = (wg < low_wgs) ? min(low_end, begin + 2048u) : min(vocab, begin + 2048u);
-    F32 logits = F32(arg(0) + 4ul * uint64_t(row) * uint64_t(vocab));
+    const bool in_low = wg < low_wgs;
+    uint64_t row_off;
+    uint local_begin, local_end, id_base;
+    if (compact_rows == 0u) {
+        row_off = uint64_t(row) * uint64_t(vocab);
+        local_begin = in_low ? (wg * 2048u) : (high_start + (wg - low_wgs) * 2048u);
+        local_end = in_low ? min(low_end, local_begin + 2048u) : min(vocab, local_begin + 2048u);
+        id_base = 0u;
+    } else if (in_low) {
+        row_off = uint64_t(row) * uint64_t(low_end);
+        local_begin = wg * 2048u;
+        local_end = min(low_end, local_begin + 2048u);
+        id_base = 0u;
+    } else {
+        const uint spec_len = vocab - high_start;
+        row_off = uint64_t(compact_rows) * uint64_t(low_end) + uint64_t(row) * uint64_t(spec_len);
+        local_begin = (wg - low_wgs) * 2048u;
+        local_end = min(spec_len, local_begin + 2048u);
+        id_base = high_start;
+    }
+    F32 logits = F32(arg(0) + 4ul * row_off);
 
     float v[8];
     uint ids[8];
     [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-        const uint idx = begin + j * 256u + tid;
-        if (idx < end) {
+        const uint idx = local_begin + j * 256u + tid;
+        if (idx < local_end) {
             v[j] = logits.v[idx];
-            ids[j] = idx;
+            ids[j] = id_base + idx;
         } else {
             v[j] = TK_NEG_INF;
             ids[j] = 0xFFFFFFFFu;

@@ -100,6 +100,8 @@ pub mod ablate {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod deepseek4;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod dflash2;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod embeddinggemma2;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod gemma4;

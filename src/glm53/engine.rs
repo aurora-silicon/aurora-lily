@@ -46,10 +46,11 @@ fn gpu_copy(ctx: &MetalContext, pairs: &[(&Tensor, &Tensor)]) -> Result<()> {
 }
 
 /// The recurrent part of a state: KDA conv windows and states, the
-/// indexer's incomplete-pool rows.
+/// indexer's incomplete-pool rows, and any DFlash2 sliding KV ring.
 pub struct Glm53Snapshot {
     pos: usize,
     tensors: Vec<Tensor>,
+    dflash2: Option<crate::dflash2::DFlash2Snapshot>,
 }
 
 impl SnapshotApi for Glm53Snapshot {
@@ -58,7 +59,8 @@ impl SnapshotApi for Glm53Snapshot {
     }
 
     fn bytes(&self) -> usize {
-        self.tensors.iter().map(Tensor::byte_len).sum()
+        self.tensors.iter().map(Tensor::byte_len).sum::<usize>()
+            + self.dflash2.as_ref().map_or(0, |d| d.bytes())
     }
 }
 
@@ -82,6 +84,11 @@ impl DecodeStateApi for Glm53State {
 
     fn advance(&mut self, n: usize) {
         self.pos += n;
+        // A plain decode step leaves the built-in MTP head behind `self.pos`;
+        // drop the cursor so a later hybrid handoff restarts MTP cleanly from
+        // a fresh `mtp_min` without disabling fallback on this state.
+        self.mtp_next = None;
+        self.mtp_min = None;
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -131,6 +138,7 @@ impl DecodeStateApi for Glm53State {
             })
             .sum::<usize>()
             + self.pool_scores.byte_len()
+            + self.dflash2.as_ref().map_or(0, |d| d.bytes())
     }
 
     fn snapshot(&self, ctx: &MetalContext) -> Result<Glm53Snapshot> {
@@ -154,7 +162,8 @@ impl DecodeStateApi for Glm53State {
             .collect::<Result<Vec<_>>>()?;
         let pairs: Vec<(&Tensor, &Tensor)> = live.into_iter().zip(&tensors).collect();
         gpu_copy(ctx, &pairs)?;
-        Ok(Glm53Snapshot { pos: self.pos, tensors })
+        let dflash2 = self.dflash2.as_ref().map(|d| d.snapshot(ctx)).transpose()?;
+        Ok(Glm53Snapshot { pos: self.pos, tensors, dflash2 })
     }
 
     fn restore(&mut self, ctx: &MetalContext, snapshot: &Glm53Snapshot) -> Result<()> {
@@ -167,8 +176,19 @@ impl DecodeStateApi for Glm53State {
         let pairs: Vec<(&Tensor, &Tensor)> =
             snapshot.tensors.iter().zip(live).collect();
         gpu_copy(ctx, &pairs)?;
+        if let (Some(dst), Some(snap)) = (&self.dflash2, &snapshot.dflash2) {
+            dst.restore(ctx, snap)?;
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset_for_generation();
+        }
         self.pos = snapshot.pos;
+        self.spec = None;
+        self.mtp_next = None;
+        self.mtp_min = None;
         self.last_mtp_drafts.clear();
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
         Ok(())
     }
 
@@ -192,6 +212,21 @@ impl DecodeStateApi for Glm53State {
                 host_copy(sp, dp, tokens / 4 * per_pool * 2);
             }
         }
+        if let (Some(dst), Some(src)) = (&self.dflash2, &from.dflash2) {
+            dst.copy_from(ctx, src)?;
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset_for_generation();
+            if let Some(src_h) = &from.hybrid {
+                h.set_mtp_valid(src_h.mtp_valid());
+            }
+        }
+        self.spec = None;
+        self.mtp_next = None;
+        self.mtp_min = None;
+        self.last_mtp_drafts.clear();
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
         Ok(())
     }
 }
@@ -235,22 +270,64 @@ impl Glm53Model {
             scratch.stage_tokens(chunk)?;
             let logits =
                 if last && draw.is_some() { Logits::Last } else { Logits::None };
+            // Materialize every interruptible chunk's trailing window into the
+            // DFlash2 KV ring (~1.5 ms vs ~1.3 s trunk chunk) so a cancelled
+            // prefill whose committed prefix is later reused never leaves
+            // unwritten holes in the ring.
+            let df_tail = self
+                .dflash2
+                .as_ref()
+                .map_or(0, |df| chunk.len().min(df.config.sliding_window));
+            let df_aux = (df_tail > 0)
+                .then(|| {
+                    scratch
+                        .dflash2
+                        .as_ref()
+                        .map(|dsc| (&dsc.aux_prefill, chunk.len() - df_tail, df_tail))
+                })
+                .flatten();
             let sampler = scratch.sampler();
-            self.run_rows(ctx, state, scratch, chunk.len(), logits, |pass| {
-                if let (true, Some(d)) = (last, draw) {
-                    let out = scratch.next_token.view(0, &[1])?;
-                    sample_f32(
-                        ctx,
-                        pass,
-                        &scratch.logits_last,
-                        sampler,
-                        d.params,
-                        d.step,
-                        &out,
-                    )?;
-                }
-                Ok(())
-            })?;
+            let pos_before = state.pos;
+            self.run_rows_with_aux(
+                ctx,
+                state,
+                scratch,
+                chunk.len(),
+                logits,
+                df_aux,
+                |pass| {
+                    if df_tail > 0
+                        && let (Some(df), Some(dst), Some(dsc)) =
+                            (&self.dflash2, &state.dflash2, &scratch.dflash2)
+                    {
+                        df.materialize_ctx(
+                            ctx,
+                            pass,
+                            dst,
+                            dsc,
+                            &dsc.aux_prefill,
+                            df_tail,
+                            crate::kernels::Arg::Const(df_tail),
+                            pos_before + chunk.len() - df_tail,
+                            0,
+                            &scratch.dflash2_dequant,
+                        )?;
+                    }
+                    if let (true, Some(d)) = (last, draw) {
+                        let out = scratch.next_token.view(0, &[1])?;
+                        sample_f32(
+                            ctx,
+                            pass,
+                            &scratch.logits_last,
+                            sampler,
+                            d.params,
+                            d.step,
+                            &out,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
             state.pos += chunk.len();
             fed += chunk.len();
         }
@@ -345,6 +422,26 @@ impl Glm53Model {
         state.last_mtp_drafts.extend_from_slice(&kept);
         Ok(kept)
     }
+    fn collect_dflash2_proposals(
+        &self,
+        state: &mut Glm53State,
+        scratch: &Scratch,
+        limit: usize,
+    ) -> Result<Vec<u32>> {
+        state.last_mtp_drafts.clear();
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let ids = scratch.mtp_io.to_u32()?[1..=limit].to_vec();
+        let kept = if self.draft_gate {
+            let probs = scratch.mtp_prob.to_f32()?;
+            crate::dflash2::gate_dflash2_proposals(ids, &probs[..limit])
+        } else {
+            ids
+        };
+        state.last_mtp_drafts.extend_from_slice(&kept);
+        Ok(kept)
+    }
 }
 
 impl LanguageModel for Glm53Model {
@@ -355,29 +452,102 @@ impl LanguageModel for Glm53Model {
 
     fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
         let mut model = Glm53Model::load(ctx, path)?;
-        model.mtp = options.mtp_drafts > 0;
-        model.draft_depth = options.mtp_drafts.min(MAX_DRAFTS);
-        if model.mtp {
+        let dflash2_dir = if options.mtp_drafts > 0 {
+            options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        if dflash2_dir.is_some() {
+            anyhow::bail!(
+                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
+            );
+        }
+        if let Some(df_dir) = dflash2_dir {
+            let df = crate::dflash2::DFlash2Weights::load(ctx, &df_dir, &model.cfg)?;
+            ensure!(
+                df.config.uses_hc_mean_capture(),
+                "glm53 --dflash2 supports only bidirectional (is_causal=false) HC-mean checkpoints"
+            );
+            let q8 = crate::dflash2::dflash2_pack_q8_env();
+            let hybrid = crate::dflash2::dflash2_hybrid_env();
+            let hybrid_note = if hybrid { ", hybrid MTP fallback enabled" } else { "" };
+            eprintln!(
+                "glm53 dflash2: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB{hybrid_note}) from {}",
+                df.config.num_hidden_layers,
+                df.config.block_size,
+                df.config.sliding_window,
+                if q8 { "Q8_0" } else { "BF16" },
+                df.bytes as f64 / (1024.0 * 1024.0),
+                df_dir.display(),
+            );
+            model.draft_depth =
+                options.mtp_drafts.clamp(1, df.config.max_drafts().min(MAX_DRAFTS));
+            model.dflash2 = Some(Box::new(df));
+            model.mtp = hybrid;
             model.build_draft_head(ctx)?;
+        } else {
+            model.mtp = options.mtp_drafts > 0;
+            model.draft_depth = options.mtp_drafts.min(MAX_DRAFTS);
+            if model.mtp {
+                model.build_draft_head(ctx)?;
+            }
         }
         model.draft_min_prob = DRAFT_MIN_PROB;
         Ok(model)
     }
 
-    /// Chained MTP drafts per step (up to [`MAX_DRAFTS`]), or `0` when MTP is
+    /// Maximum neural drafts per step (up to [`MAX_DRAFTS`]), or `0` when
     /// disabled.
     fn max_drafts(&self) -> usize {
-        if self.mtp { self.draft_depth } else { 0 }
+        if self.mtp || self.dflash2.is_some() { self.draft_depth } else { 0 }
     }
 
     /// Maximum verbatim `ContextCopy` drafts a single `verify` pass accepts
     /// (up to [`MAX_DRAFTS`] whenever speculation is enabled).
     fn max_copy_drafts(&self) -> usize {
-        if self.mtp { MAX_DRAFTS } else { 0 }
+        if self.mtp || self.dflash2.is_some() { MAX_DRAFTS } else { 0 }
     }
 
     fn supports_sampled_copy(&self) -> bool {
-        self.mtp
+        self.mtp || self.dflash2.is_some()
+    }
+
+    fn self_gating_drafts(&self, state: &Glm53State, _drafts: usize) -> bool {
+        state.use_dflash2() && self.draft_gate
+    }
+
+    fn observe_spec_step(
+        &self,
+        state: &mut Glm53State,
+        max_drafts: usize,
+        proposed: usize,
+        accepted: usize,
+        step_ms: f64,
+        from_copy: bool,
+    ) {
+        let verified = if state.last_verified_dflash2 {
+            crate::dflash2::DrafterKind::DFlash2
+        } else {
+            crate::dflash2::DrafterKind::Mtp
+        };
+        let pos = state.pos;
+        if let Some(hybrid) = &mut state.hybrid {
+            hybrid.observe(
+                pos, verified, max_drafts, proposed, accepted, step_ms, from_copy,
+            );
+        }
+    }
+
+    fn reset_draft_rng(&self, state: &mut Glm53State) {
+        if let Some(dst) = &state.dflash2 {
+            dst.reset_rng();
+        }
+        if let Some(h) = &mut state.hybrid {
+            h.reset_for_generation();
+        }
+        state.last_draft_dflash2 = state.dflash2.is_some();
+        state.last_verified_dflash2 = state.dflash2.is_some();
     }
 
     fn set_copy_draft_dists(
@@ -413,6 +583,37 @@ impl LanguageModel for Glm53Model {
             scratch.copy_drafts.clear();
             return Ok(Vec::new());
         }
+        scratch.copy_drafts.clear();
+        let use_df2 = state.use_dflash2();
+        state.last_draft_dflash2 = use_df2;
+        if use_df2 {
+            let df = self
+                .dflash2
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no DFlash2 weights"))?;
+            let dsc = scratch
+                .dflash2
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
+            let dst = state
+                .dflash2
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no DFlash2 state"))?;
+            let attn_len = df.config.attn_block_len(limit);
+            let mut block_ids = vec![df.config.mask_token_id; attn_len];
+            block_ids[0] = first;
+            dsc.block_ids
+                .view(0, &[attn_len])?
+                .write_bytes(bytemuck::cast_slice(&block_ids))?;
+            let rng_step = dst.next_rng_step(limit);
+            let pass = self.begin(ctx)?;
+            self.encode_dflash2_draft(
+                ctx, &pass, dst, dsc, scratch, state.pos, limit, params, rng_step,
+            )?;
+            pass.commit_wait()?;
+            state.mtp_next = None;
+            return self.collect_dflash2_proposals(state, scratch, limit);
+        }
         // The last fed token's position; its stream mean is the scratch's
         // hidden row 0.
         let p = state.pos - 1;
@@ -421,13 +622,16 @@ impl LanguageModel for Glm53Model {
             state.mtp_min = Some(p);
         }
         scratch.stage_mtp_token(first)?;
-        scratch.copy_drafts.clear();
         self.prepare_mtp_sel(state, scratch, p, limit)?;
         let hidden = scratch.hidden.view(0, &[self.cfg.hidden])?;
         let token = scratch.mtp_io.view(0, &[1])?;
+        let mtp_step0 = match &state.hybrid {
+            Some(h) => h.next_mtp_rng_step(limit),
+            None => step0,
+        };
         let pass = self.begin(ctx)?;
         self.encode_mtp_chain(
-            ctx, &pass, state, scratch, &token, &hidden, p, limit, params, step0,
+            ctx, &pass, state, scratch, &token, &hidden, p, limit, params, mtp_step0,
         )?;
         pass.commit_wait()?;
         // Only position `p` holds an exact trunk latent; `p + 1 .. p + limit`
@@ -470,7 +674,8 @@ impl LanguageModel for Glm53Model {
         let use_spec = !params.is_greedy() && (mtp_match || copy_match);
         scratch.copy_drafts.clear();
         let sc: &Scratch = scratch;
-        self.run_step(
+        let df_aux = sc.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, rows));
+        self.run_step_with_aux(
             ctx,
             state,
             sc,
@@ -478,6 +683,7 @@ impl LanguageModel for Glm53Model {
             rows,
             Logits::All,
             snap,
+            df_aux,
             |pass| {
                 for r in 0..rows {
                     let logits = sc.logits.view(r * vocab, &[vocab])?;
@@ -520,6 +726,7 @@ impl LanguageModel for Glm53Model {
             next_drafts,
             params: *params,
             step0,
+            verified_dflash2: state.last_draft_dflash2,
         });
         state.pos += rows;
         // Nothing runs behind the verify pass: rollback replay and the next
@@ -537,12 +744,21 @@ impl LanguageModel for Glm53Model {
         draft: PendingPass<'_>,
     ) -> Result<Vec<u32>> {
         draft.wait()?;
-        let VerifiedRows { pos: pos0, rows, draws, next_drafts, params, step0 } = state
+        let VerifiedRows {
+            pos: pos0,
+            rows,
+            draws,
+            next_drafts,
+            params,
+            step0,
+            verified_dflash2,
+        } = state
             .spec
             .take()
             .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
         ensure!(accepted < rows, "{accepted} accepted of {} drafts", rows - 1);
         state.pos = pos0 + 1 + accepted;
+        state.last_verified_dflash2 = verified_dflash2;
         state.last_mtp_drafts.clear();
         scratch.copy_drafts.clear();
         let rollback = accepted + 1 < rows;
@@ -559,59 +775,123 @@ impl LanguageModel for Glm53Model {
             scratch.sampler().uncount(token);
         }
         let limit = if propose { next_drafts.min(self.max_drafts()) } else { 0 };
+        let use_df2 = state.use_dflash2();
+        state.last_draft_dflash2 = use_df2;
+        let has_df2 = self.dflash2.is_some()
+            && state.dflash2.is_some()
+            && scratch.dflash2.is_some();
         if limit > 0 {
-            state.ensure_capacity(ctx, pos0 + accepted + limit)?;
-            if state.mtp_next != Some(pos0) {
-                state.mtp_min = Some(pos0);
+            if !use_df2 {
+                state.ensure_capacity(ctx, pos0 + accepted + limit)?;
+                if state.mtp_next != Some(pos0) {
+                    state.mtp_min = Some(pos0);
+                }
+                self.prepare_mtp_sel(state, scratch, pos0 + accepted, limit)?;
+            } else {
+                let df = self.dflash2.as_ref().expect("checked");
+                let dsc = scratch.dflash2.as_ref().expect("checked");
+                let attn_len = df.config.attn_block_len(limit);
+                let mut block_ids = vec![df.config.mask_token_id; attn_len];
+                block_ids[0] = draws[accepted];
+                dsc.block_ids
+                    .view(0, &[attn_len])?
+                    .write_bytes(bytemuck::cast_slice(&block_ids))?;
             }
-            self.prepare_mtp_sel(state, scratch, pos0 + accepted, limit)?;
         }
-        if need_kda_replay || limit > 0 {
+        if need_kda_replay || has_df2 || limit > 0 {
             let hidden = self.cfg.hidden;
             let pass = self.begin(ctx)?;
             if need_kda_replay {
                 self.encode_replay_kda(ctx, &pass, state, scratch, accepted)?;
-                if limit > 0 {
+                if has_df2 || limit > 0 {
                     pass.memory_barrier()?;
                 }
             }
+            // Always materialize the `accepted + 1` accepted verified rows into
+            // DFlash2's sliding KV ring so switching back from MTP or resuming
+            // via prefix cache sees an exact ring.
+            if let (Some(df), Some(dst), Some(dsc)) =
+                (&self.dflash2, &state.dflash2, &scratch.dflash2)
+            {
+                let keep = accepted + 1;
+                df.materialize_ctx(
+                    ctx,
+                    &pass,
+                    dst,
+                    dsc,
+                    &dsc.aux_verify,
+                    keep,
+                    crate::kernels::Arg::Const(keep),
+                    pos0,
+                    0,
+                    &scratch.dflash2_dequant,
+                )?;
+            }
             if limit > 0 {
-                // Catch the MTP latent cache up on exact trunk rows 0..accepted
-                // (overwriting speculative latents from the previous chain),
-                // then chain `limit` proposals from row `accepted` in one pass.
-                for r in 0..accepted {
-                    let token = scratch.draws.view(r, &[1])?;
-                    let h = scratch.hidden.view(r * hidden, &[hidden])?;
-                    self.encode_mtp_catchup(
+                if use_df2 {
+                    let dst = state.dflash2.as_ref().expect("checked");
+                    let dsc = scratch.dflash2.as_ref().expect("checked");
+                    let rng_step = dst.next_rng_step(limit);
+                    self.encode_dflash2_draft(
+                        ctx,
+                        &pass,
+                        dst,
+                        dsc,
+                        scratch,
+                        pos0 + accepted + 1,
+                        limit,
+                        &params,
+                        rng_step,
+                    )?;
+                } else {
+                    // Catch the MTP latent cache up on exact trunk rows 0..accepted
+                    // (overwriting speculative latents from the previous chain),
+                    // then chain `limit` proposals from row `accepted` in one pass.
+                    for r in 0..accepted {
+                        let token = scratch.draws.view(r, &[1])?;
+                        let h = scratch.hidden.view(r * hidden, &[hidden])?;
+                        self.encode_mtp_catchup(
+                            ctx,
+                            &pass,
+                            state,
+                            scratch,
+                            &token,
+                            &h,
+                            pos0 + r,
+                        )?;
+                    }
+                    let token0 = scratch.draws.view(accepted, &[1])?;
+                    let h0 = scratch.hidden.view(accepted * hidden, &[hidden])?;
+                    let mtp_step0 = match &state.hybrid {
+                        Some(h) => h.next_mtp_rng_step(limit),
+                        None => step0 + accepted + 1,
+                    };
+                    self.encode_mtp_chain(
                         ctx,
                         &pass,
                         state,
                         scratch,
-                        &token,
-                        &h,
-                        pos0 + r,
+                        &token0,
+                        &h0,
+                        pos0 + accepted,
+                        limit,
+                        &params,
+                        mtp_step0,
                     )?;
                 }
-                let token0 = scratch.draws.view(accepted, &[1])?;
-                let h0 = scratch.hidden.view(accepted * hidden, &[hidden])?;
-                self.encode_mtp_chain(
-                    ctx,
-                    &pass,
-                    state,
-                    scratch,
-                    &token0,
-                    &h0,
-                    pos0 + accepted,
-                    limit,
-                    &params,
-                    step0 + accepted + 1,
-                )?;
             }
             pass.commit_wait()?;
         }
         let proposals = if limit > 0 {
-            state.mtp_next = Some(pos0 + accepted + 1);
-            self.collect_proposals(state, scratch, limit, &params)?
+            if use_df2 {
+                // `blk.45` MTP starts cleanly from `mtp_min = Some(pos0)` on
+                // hybrid handoff, so DFlash2 skips per-step MTP catchup.
+                state.mtp_next = None;
+                self.collect_dflash2_proposals(state, scratch, limit)?
+            } else {
+                state.mtp_next = Some(pos0 + accepted + 1);
+                self.collect_proposals(state, scratch, limit, &params)?
+            }
         } else {
             state.mtp_next = None;
             Vec::new()
@@ -711,7 +991,34 @@ impl LanguageModel for Glm53Model {
         ensure!(state.pos < state.capacity, "decode step past the state's capacity");
         let pass = self.begin(ctx)?;
         let token = scratch.next_token.view(slot_in, &[1])?;
-        self.encode(ctx, &pass, state, scratch, &token, 1, Logits::Last, None)?;
+        let df_aux = scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, 1));
+        self.encode_with_aux(
+            ctx,
+            &pass,
+            state,
+            scratch,
+            &token,
+            1,
+            Logits::Last,
+            None,
+            df_aux,
+        )?;
+        if let (Some(df), Some(dst), Some(dsc)) =
+            (&self.dflash2, &state.dflash2, &scratch.dflash2)
+        {
+            df.materialize_ctx(
+                ctx,
+                &pass,
+                dst,
+                dsc,
+                &dsc.aux_verify,
+                1,
+                crate::kernels::Arg::Const(1),
+                state.pos,
+                0,
+                &scratch.dflash2_dequant,
+            )?;
+        }
         let out = scratch.next_token.view(slot_out, &[1])?;
         sample_f32(
             ctx,

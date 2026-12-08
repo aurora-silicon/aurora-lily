@@ -1438,7 +1438,11 @@ impl SpecScratch {
             #[cfg(target_os = "linux")]
             draft_gate_ind: Tensor::zeros(ctx, &[max_drafts * 96 * 3], DType::U32)?,
             #[cfg(target_os = "linux")]
-            rollback_copy_ptrs: Tensor::zeros(ctx, &[(gdn_layers * 4).max(4)], DType::U32)?,
+            rollback_copy_ptrs: Tensor::zeros(
+                ctx,
+                &[(gdn_layers * 4).max(4)],
+                DType::U32,
+            )?,
             #[cfg(target_os = "linux")]
             rollback_conv_ptrs: [
                 Tensor::zeros(ctx, &[(gdn_layers * 6).max(6)], DType::U32)?,
@@ -2242,9 +2246,7 @@ impl Qwen4ExpModel {
                 && eg.cols.is_multiple_of(256)
                 && inter.is_multiple_of(256)
                 && ed.cols == inter)
-                || (eg.ty == GgmlType::Q8_0
-                    && ed.ty == GgmlType::Q8_0
-                    && inter == 512);
+                || (eg.ty == GgmlType::Q8_0 && ed.ty == GgmlType::Q8_0 && inter == 512);
             if !moe_ok {
                 return false;
             }
@@ -3108,11 +3110,11 @@ impl Qwen4ExpModel {
         // stacks use native grouped Q4 kernels and never dequant in full;
         // non-matrix-unit GGUF loads use fused sgemm and never stage either.
         let ple_embed = cfg.ple.as_ref().map_or(0, |p| p.embed_dim);
-        let dflash2_fc = self
-            .weights
-            .dflash2
-            .as_ref()
-            .map_or(0, |df| df.config.hidden_size * df.config.target_layer_ids.len() * df.config.hidden_size);
+        let dflash2_fc = self.weights.dflash2.as_ref().map_or(0, |df| {
+            df.config.hidden_size
+                * df.config.target_layer_ids.len()
+                * df.config.hidden_size
+        });
         let dequant_numel = if self.weights.lm_head.gguf().is_some()
             && crate::kernels::qwen_gguf::use_g16_kernels(ctx)
         {
@@ -3202,10 +3204,16 @@ impl Qwen4ExpModel {
                 .dflash2
                 .as_ref()
                 .map(|df| {
+                    let narrow = (df.config.vocab_size == super::spec::QWEN38_VOCAB)
+                        .then_some((
+                            super::spec::DRAFT_LOW_ROWS,
+                            super::spec::DRAFT_SPECIAL_FROM,
+                        ));
                     super::dflash2::DFlash2Scratch::new(
                         ctx,
                         &df.config,
                         self.verify_max_drafts + 1,
+                        narrow,
                     )
                 })
                 .transpose()?,
@@ -3556,10 +3564,7 @@ impl Qwen4ExpModel {
                 if stop.is_some() {
                     chunk.len().min(df.config.sliding_window)
                 } else {
-                    df.config
-                        .sliding_window
-                        .saturating_sub(remaining)
-                        .min(chunk.len())
+                    df.config.sliding_window.saturating_sub(remaining).min(chunk.len())
                 }
             });
             let mode = BatchMode::Prefill {
@@ -3826,10 +3831,15 @@ impl Qwen4ExpModel {
             if matches!(lstate, LayerState::Gdn { .. }) {
                 gdn_index += 1;
             }
+            let is_hc_mean_tap = dflash2_aux.is_some()
+                && self.weights.dflash2.as_ref().is_some_and(|df| {
+                    df.config.tap_index_at_layer_exit(layer_index).is_some()
+                });
             let defer_inject = layer_index + 1 < self.weights.layers.len()
                 && self.weights.layers[layer_index + 1].ple.is_none()
                 && s.expert_log.is_none()
-                && s.trunk_log.is_none();
+                && s.trunk_log.is_none()
+                && !is_hc_mean_tap;
             pending_inject = self.block_batched(
                 ctx,
                 &pass,
@@ -4076,7 +4086,7 @@ impl Qwen4ExpModel {
             pending_inject = false;
             if dflash2_tail > 0
                 && let (Some(df), Some(dsc)) = (&self.weights.dflash2, &s.dflash2)
-                && let Some(tap) = df.config.tap_index_for_trunk_layer(layer_index)
+                && let Some(tap) = df.config.tap_index_at_layer_entry(layer_index)
             {
                 let tail = dflash2_tail.min(df.config.sliding_window).min(m);
                 let skip = m - tail;
@@ -4443,10 +4453,19 @@ impl Qwen4ExpModel {
                 ps.m,
                 false,
             )?;
+            let hc_mean_tap = (dflash2_tail > 0)
+                .then(|| {
+                    self.weights
+                        .dflash2
+                        .as_ref()
+                        .and_then(|df| df.config.tap_index_at_layer_exit(layer_index))
+                })
+                .flatten();
             let defer_inject = layer_index + 1 < self.weights.layers.len()
                 && self.weights.layers[layer_index + 1].ple.is_none()
                 && s.expert_log.is_none()
-                && s.trunk_log.is_none();
+                && s.trunk_log.is_none()
+                && hc_mean_tap.is_none();
             if defer_inject {
                 pending_inject = true;
             } else {
@@ -4460,6 +4479,25 @@ impl Qwen4ExpModel {
                     g,
                 )?;
                 pass.level_barrier(&[&ps.hyper])?;
+                if let (Some(tap), Some(df), Some(dsc)) =
+                    (hc_mean_tap, &self.weights.dflash2, &s.dflash2)
+                {
+                    let tail = dflash2_tail.min(df.config.sliding_window).min(m);
+                    let skip = m - tail;
+                    crate::kernels::dflash2::pack_aux_hc_mean_bf16(
+                        ctx,
+                        &pass,
+                        &ps.hyper,
+                        &dsc.aux_prefill,
+                        h,
+                        g,
+                        df.config.target_layer_ids.len(),
+                        tap,
+                        skip,
+                        tail,
+                    )?;
+                    pass.level_barrier(&[&dsc.aux_prefill])?;
+                }
                 self.encode_routing_log(
                     ctx,
                     &pass,
@@ -4586,7 +4624,7 @@ impl Qwen4ExpModel {
         )?;
         if let (Some(df), Some((dst_aux, skip, count))) =
             (&self.weights.dflash2, dflash2_aux)
-            && let Some(tap) = df.config.tap_index_for_trunk_layer(layer_index)
+            && let Some(tap) = df.config.tap_index_at_layer_entry(layer_index)
         {
             crate::kernels::dflash2::pack_aux_bf16(
                 ctx,
@@ -4600,14 +4638,15 @@ impl Qwen4ExpModel {
                 count,
             )?;
         }
-        let mixer_hc = fuse_epilogue.then_some(crate::kernels::qwen_gguf::HcInjectTarget {
-            hyper,
-            inj: &ps.hc.inj,
-            g,
-        });
+        let mixer_hc =
+            fuse_epilogue.then_some(crate::kernels::qwen_gguf::HcInjectTarget {
+                hyper,
+                inj: &ps.hc.inj,
+                g,
+            });
         let mixer_injected = match (&layer.mixer, lstate) {
-            (Mixer::Gdn(w), LayerState::Gdn { state, conv_windows }) => {
-                self.gdn_batched(
+            (Mixer::Gdn(w), LayerState::Gdn { state, conv_windows }) => self
+                .gdn_batched(
                     ctx,
                     pass,
                     w,
@@ -4618,8 +4657,7 @@ impl Qwen4ExpModel {
                     conv_slot,
                     capture,
                     mixer_hc,
-                )?
-            }
+                )?,
             (
                 Mixer::Attn(w),
                 LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
@@ -4656,8 +4694,28 @@ impl Qwen4ExpModel {
             },
             &ps.moe,
         )?;
+        let hc_mean_tap = dflash2_aux.and_then(|aux| {
+            self.weights.dflash2.as_ref().and_then(|df| {
+                df.config.tap_index_at_layer_exit(layer_index).map(|tap| (df, aux, tap))
+            })
+        });
         if moe_injected {
             pass.level_barrier(&[hyper])?;
+            if let Some((df, (dst_aux, skip, count), tap)) = hc_mean_tap {
+                crate::kernels::dflash2::pack_aux_hc_mean_bf16(
+                    ctx,
+                    pass,
+                    hyper,
+                    dst_aux,
+                    h,
+                    g,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    skip,
+                    count,
+                )?;
+                pass.level_barrier(&[dst_aux])?;
+            }
             return Ok(false);
         }
         pass.level_barrier(&[&ps.branch_out])?;
@@ -4665,6 +4723,21 @@ impl Qwen4ExpModel {
         if !defer_inject {
             hc_inject_bf16(ctx, pass, hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
             pass.level_barrier(&[hyper])?;
+            if let Some((df, (dst_aux, skip, count), tap)) = hc_mean_tap {
+                crate::kernels::dflash2::pack_aux_hc_mean_bf16(
+                    ctx,
+                    pass,
+                    hyper,
+                    dst_aux,
+                    h,
+                    g,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    skip,
+                    count,
+                )?;
+                pass.level_barrier(&[dst_aux])?;
+            }
         }
         Ok(defer_inject)
     }
@@ -4744,7 +4817,9 @@ impl Qwen4ExpModel {
         if let Some((down, up, inject)) = hc.gguf_parts()
             && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
             && (1..=crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE).contains(&m)
-            && crate::kernels::qwen_gguf::hc_read_fast_supports(ctx, down, up, inject, h, g)
+            && crate::kernels::qwen_gguf::hc_read_fast_supports(
+                ctx, down, up, inject, h, g,
+            )
             && hyper.binding().1.is_multiple_of(16)
             && hc.norm.binding().1.is_multiple_of(16)
             && out.hn.binding().1.is_multiple_of(16)
@@ -5546,7 +5621,14 @@ impl Qwen4ExpModel {
                     eps,
                     rope,
                 )?;
-                qsa::qsa_scatter_keys(ctx, pass, &ps.idx_qk, idx_keys, idx.n_heads, pos)?;
+                qsa::qsa_scatter_keys(
+                    ctx,
+                    pass,
+                    &ps.idx_qk,
+                    idx_keys,
+                    idx.n_heads,
+                    pos,
+                )?;
             }
             pass.level_barrier(&[
                 &ps.q,
@@ -6116,10 +6198,26 @@ impl Qwen4ExpModel {
         )?;
         if attn_injected {
             pass.level_barrier(&[hyper])?;
-            self.hc_read_batched_after(ctx, pass, &mtp.layer.mlp_hc, hyper, s, ps, false)?;
+            self.hc_read_batched_after(
+                ctx,
+                pass,
+                &mtp.layer.mlp_hc,
+                hyper,
+                s,
+                ps,
+                false,
+            )?;
         } else {
             pass.level_barrier(&[&ps.branch_out])?;
-            self.hc_read_batched_after(ctx, pass, &mtp.layer.mlp_hc, hyper, s, ps, true)?;
+            self.hc_read_batched_after(
+                ctx,
+                pass,
+                &mtp.layer.mlp_hc,
+                hyper,
+                s,
+                ps,
+                true,
+            )?;
         }
         let moe_injected = prefill_moe(
             ctx,
@@ -6429,7 +6527,7 @@ impl Qwen4ExpModel {
             self.hc_read_decode_after(ctx, pass, &layer.attn_hc, s, pending_inject)?;
             pending_inject = false;
             if let (Some(df), Some(dsc)) = (&self.weights.dflash2, &s.dflash2)
-                && let Some(tap) = df.config.tap_index_for_trunk_layer(layer_index)
+                && let Some(tap) = df.config.tap_index_at_layer_entry(layer_index)
             {
                 crate::kernels::dflash2::pack_aux_bf16(
                     ctx,
@@ -6443,16 +6541,15 @@ impl Qwen4ExpModel {
                     1,
                 )?;
             }
-            let decode_hc = (!crate::ablate::on(crate::ablate::Group::Inject)).then_some(
-                crate::kernels::qwen_gguf::HcInjectTarget {
+            let decode_hc = (!crate::ablate::on(crate::ablate::Group::Inject))
+                .then_some(crate::kernels::qwen_gguf::HcInjectTarget {
                     hyper: &s.hyper,
                     inj: &s.hc.inj,
                     g,
-                },
-            );
+                });
             let mixer_injected = match (&layer.mixer, lstate) {
-                (Mixer::Gdn(w), LayerState::Gdn { state, conv_windows }) => {
-                    self.gdn_decode_branch(
+                (Mixer::Gdn(w), LayerState::Gdn { state, conv_windows }) => self
+                    .gdn_decode_branch(
                         ctx,
                         pass,
                         w,
@@ -6460,8 +6557,7 @@ impl Qwen4ExpModel {
                         state,
                         &conv_windows[conv_slot],
                         decode_hc,
-                    )?
-                }
+                    )?,
                 (
                     Mixer::Attn(w),
                     LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
@@ -6495,7 +6591,15 @@ impl Qwen4ExpModel {
                         Some(&s.branch_out),
                     );
                 if !defer && !crate::ablate::on(crate::ablate::Group::Inject) {
-                    hc_inject_bf16(ctx, pass, &s.hyper, &s.branch_out, &s.hc.inj, h, g)?;
+                    hc_inject_bf16(
+                        ctx,
+                        pass,
+                        &s.hyper,
+                        &s.branch_out,
+                        &s.hc.inj,
+                        h,
+                        g,
+                    )?;
                     pass.level_barrier(&[&s.hyper])?;
                 }
                 defer
@@ -6505,8 +6609,8 @@ impl Qwen4ExpModel {
             let moe_hc = (s.expert_pred.is_none()
                 && s.expert_log.is_none()
                 && s.trunk_log.is_none())
-                .then_some(decode_hc)
-                .flatten();
+            .then_some(decode_hc)
+            .flatten();
             let moe_injected = decode_moe(
                 ctx,
                 pass,
@@ -6523,8 +6627,30 @@ impl Qwen4ExpModel {
                 },
                 &s.moe,
             )?;
+            let hc_mean_tap = s.dflash2.as_ref().and_then(|dsc| {
+                self.weights.dflash2.as_ref().and_then(|df| {
+                    df.config
+                        .tap_index_at_layer_exit(layer_index)
+                        .map(|tap| (df, dsc, tap))
+                })
+            });
             if moe_injected {
                 pass.level_barrier(&[&s.hyper])?;
+                if let Some((df, dsc, tap)) = hc_mean_tap {
+                    crate::kernels::dflash2::pack_aux_hc_mean_bf16(
+                        ctx,
+                        pass,
+                        &s.hyper,
+                        &dsc.aux_verify,
+                        h,
+                        g,
+                        df.config.target_layer_ids.len(),
+                        tap,
+                        0,
+                        1,
+                    )?;
+                    pass.level_barrier(&[&dsc.aux_verify])?;
+                }
             } else {
                 pass.level_barrier(&[&s.branch_out])?;
                 self.encode_read_check(
@@ -6549,6 +6675,7 @@ impl Qwen4ExpModel {
                     && !crate::ablate::on(crate::ablate::Group::Hc)
                     && s.expert_log.is_none()
                     && s.trunk_log.is_none()
+                    && hc_mean_tap.is_none()
                     && next_hc.is_some_and(|hc| {
                         self.hc_read_fast_supported(
                             ctx,
@@ -6572,6 +6699,21 @@ impl Qwen4ExpModel {
                             g,
                         )?;
                         pass.level_barrier(&[&s.hyper])?;
+                    }
+                    if let Some((df, dsc, tap)) = hc_mean_tap {
+                        crate::kernels::dflash2::pack_aux_hc_mean_bf16(
+                            ctx,
+                            pass,
+                            &s.hyper,
+                            &dsc.aux_verify,
+                            h,
+                            g,
+                            df.config.target_layer_ids.len(),
+                            tap,
+                            0,
+                            1,
+                        )?;
+                        pass.level_barrier(&[&dsc.aux_verify])?;
                     }
                     self.encode_routing_log(
                         ctx,
@@ -7057,7 +7199,8 @@ impl Qwen4ExpModel {
                 rope_delta,
             )?;
             k_norm_rope_scatter_decode(
-                ctx, pass, &s.k_new, &w.k_norm, k_cache, rot, pos, theta, eps, rope_delta,
+                ctx, pass, &s.k_new, &w.k_norm, k_cache, rot, pos, theta, eps,
+                rope_delta,
             )?;
             scatter_kv(ctx, pass, v_cache, &s.v_new, pos)?;
             qsa::qsa_prep_q(
@@ -8219,7 +8362,9 @@ impl LanguageModel for Qwen4ExpModel {
         };
         let pos = state.pos;
         if let Some(hybrid) = &mut state.hybrid {
-            hybrid.observe(pos, verified, max_drafts, proposed, accepted, step_ms, from_copy);
+            hybrid.observe(
+                pos, verified, max_drafts, proposed, accepted, step_ms, from_copy,
+            );
         }
     }
 

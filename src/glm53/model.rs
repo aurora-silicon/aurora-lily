@@ -224,15 +224,21 @@ pub struct Glm53Model {
     /// by the full head of the verify pass.
     draft_head: Option<QWeight>,
     output_norm: Tensor,
-    /// Whether the engine speculates with the MTP block (`--mtp-drafts`).
+    /// Optional external DFlash2 parallel block-diffusion drafter
+    /// (`--dflash2` / `LILY_DFLASH2`).
+    pub dflash2: Option<Box<crate::dflash2::DFlash2Weights>>,
+    /// Whether the engine speculates with the built-in MTP block (standalone
+    /// or as hybrid fallback when `dflash2` is also loaded).
     pub mtp: bool,
-    /// Maximum neural MTP draft tokens chained per step (`0` when `mtp` is
-    /// false, otherwise `1..=MAX_DRAFTS`).
+    /// Maximum neural draft tokens proposed per step (`0` when disabled,
+    /// otherwise `1..=MAX_DRAFTS`).
     pub draft_depth: usize,
     /// The engine proposes the MTP block's draft only when its cumulative
     /// softmax probability is at least this; otherwise the next verify pass
     /// verifies fewer rows (or one row).
     pub draft_min_prob: f32,
+    /// Whether DFlash2 selector confidence gating (`LILY_DRAFT_GATE`) is active.
+    pub draft_gate: bool,
 }
 
 impl Glm53Model {
@@ -359,9 +365,12 @@ impl Glm53Model {
             output,
             draft_head: None,
             output_norm,
+            dflash2: None,
             mtp: false,
             draft_depth: 0,
             draft_min_prob: 0.0,
+            draft_gate: cfg!(target_os = "linux")
+                && std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0"),
         })
     }
 
@@ -402,17 +411,37 @@ impl Glm53Model {
         Ok(())
     }
 
-    /// The buffers holding the mapped file.
+    /// The buffers holding the mapped file (and any loaded DFlash2 weights).
     pub fn weight_buffers(&self) -> Vec<Buffer> {
-        weight_inventory(&self.mapped.buffers, self.draft_head.as_ref().map(|w| &w.t))
+        let mut bufs = weight_inventory(
+            &self.mapped.buffers,
+            self.draft_head.as_ref().map(|w| &w.t),
+        );
+        if let Some(df) = &self.dflash2 {
+            bufs.extend(df.buffers.iter().cloned());
+        }
+        bufs
     }
 
     pub fn new_state(&self, ctx: &MetalContext, capacity: usize) -> Result<Glm53State> {
-        Glm53State::new(ctx, &self.cfg, capacity)
+        let mut st = Glm53State::new(ctx, &self.cfg, capacity)?;
+        if let Some(df) = &self.dflash2 {
+            st.dflash2 = Some(crate::dflash2::DFlash2State::new(ctx, &df.config)?);
+            st.hybrid = self
+                .mtp
+                .then(|| crate::dflash2::HybridDrafter::new(df.config.sliding_window));
+            st.last_draft_dflash2 = true;
+            st.last_verified_dflash2 = true;
+        }
+        Ok(st)
     }
 
     pub fn new_scratch(&self, ctx: &MetalContext) -> Result<Scratch> {
-        Scratch::new(ctx, &self.cfg)
+        Scratch::new_with_dflash2(
+            ctx,
+            &self.cfg,
+            self.dflash2.as_deref().map(|df| &df.config),
+        )
     }
 }
 
@@ -442,6 +471,7 @@ pub(crate) struct VerifiedRows {
     pub(crate) next_drafts: usize,
     pub(crate) params: SamplingParams,
     pub(crate) step0: usize,
+    pub(crate) verified_dflash2: bool,
 }
 
 /// Source of slot `r` (`0..new_pos % 4`) of a trunk DSA layer's incomplete
@@ -528,11 +558,28 @@ pub struct Glm53State {
     /// A verify pass that fed rows from this position and the draws of its
     /// rows, until `finish_speculation` decides what stays.
     pub(crate) spec: Option<VerifiedRows>,
-    /// Last MTP drafts whose kept distributions live in `Scratch::draft_dists`.
+    /// Last drafts whose kept distributions live in `Scratch::draft_dists`.
     pub(crate) last_mtp_drafts: Vec<u32>,
+    /// Optional per-session DFlash2 sliding KV ring state.
+    pub(crate) dflash2: Option<crate::dflash2::DFlash2State>,
+    /// Reactive DFlash2 <-> built-in MTP drafter switcher when both are loaded.
+    pub(crate) hybrid: Option<crate::dflash2::HybridDrafter>,
+    /// Whether the most recently queued proposals came from DFlash2.
+    pub(crate) last_draft_dflash2: bool,
+    /// Whether the most recently verified proposals came from DFlash2.
+    pub(crate) last_verified_dflash2: bool,
 }
 
 impl Glm53State {
+    pub(crate) fn use_dflash2(&self) -> bool {
+        if self.dflash2.is_none() {
+            return false;
+        }
+        self.hybrid
+            .as_ref()
+            .is_none_or(|h| h.active() == crate::dflash2::DrafterKind::DFlash2)
+    }
+
     pub fn new(ctx: &MetalContext, cfg: &Config, capacity: usize) -> Result<Self> {
         let capacity = capacity.next_multiple_of(4);
         let p = cfg.kda_projection();
@@ -589,6 +636,10 @@ impl Glm53State {
             mtp_next: None,
             spec: None,
             last_mtp_drafts: Vec::new(),
+            dflash2: None,
+            hybrid: None,
+            last_draft_dflash2: false,
+            last_verified_dflash2: false,
         })
     }
 
@@ -611,6 +662,14 @@ impl Glm53State {
         self.mtp_next = None;
         self.spec = None;
         self.last_mtp_drafts.clear();
+        if let Some(df) = &self.dflash2 {
+            df.reset();
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset();
+        }
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
     }
 
     /// Makes the KDA states a verify pass saved after its first row (the
@@ -830,6 +889,11 @@ pub struct Scratch {
     pub(crate) copy_drafts: Vec<u32>,
     /// Scratch for `argmax_prob_f32` during greedy MTP drafting.
     draft_argmax_sums: Tensor,
+    /// Optional per-engine DFlash2 scratch buffers.
+    pub(crate) dflash2: Option<crate::dflash2::DFlash2Scratch>,
+    /// BF16 dequant / INT8 activation staging for DFlash2 `materialize_ctx`
+    /// (`1` element when DFlash2 is disabled).
+    pub(crate) dflash2_dequant: Tensor,
 }
 
 /// Writes `words` to the start of the U32 tensor `t` and zeroes the rest:
@@ -867,7 +931,32 @@ impl Scratch {
         write_words(&self.mtp_io, &[token])
     }
 
+    #[cfg(test)]
     fn new(ctx: &MetalContext, cfg: &Config) -> Result<Self> {
+        Self::new_with_dflash2(ctx, cfg, None)
+    }
+
+    fn new_with_dflash2(
+        ctx: &MetalContext,
+        cfg: &Config,
+        df_cfg: Option<&crate::dflash2::DFlash2Config>,
+    ) -> Result<Self> {
+        let dflash2 = df_cfg
+            .map(|c| crate::dflash2::DFlash2Scratch::new(ctx, c, MAX_VERIFY_ROWS, None))
+            .transpose()?;
+        let dequant_numel = df_cfg.map_or(1, |c| {
+            let fc_elems = c.hidden_size * c.target_layer_ids.len() * c.hidden_size;
+            #[cfg(target_os = "linux")]
+            let i8_elems = crate::kernels::qwen_gguf::gemm_q8_0_i8_scratch_bytes(
+                c.sliding_window.max(MAX_VERIFY_ROWS),
+                c.target_layer_ids.len() * c.hidden_size,
+            )
+            .map_or(0, |b| b.div_ceil(2));
+            #[cfg(not(target_os = "linux"))]
+            let i8_elems = 0usize;
+            fc_elems.max(i8_elems).max(1)
+        });
+        let dflash2_dequant = Tensor::zeros(ctx, &[dequant_numel], DType::BF16)?;
         let (kda_alt, kda_replay) = {
             let p = cfg.kda_projection();
             let conv_len = 3 * (cfg.kda_conv - 1) * p;
@@ -1025,6 +1114,8 @@ impl Scratch {
             kda_alt,
             kda_replay,
             dsa_tail_save,
+            dflash2,
+            dflash2_dequant,
         })
     }
 
@@ -1299,7 +1390,7 @@ impl Glm53Model {
         logits: Logits,
         snap: Option<usize>,
     ) -> Result<()> {
-        self.encode_layers(
+        self.encode_layers_with_aux(
             ctx,
             pass,
             st,
@@ -1309,6 +1400,34 @@ impl Glm53Model {
             logits,
             snap,
             0..self.cfg.n_trunk,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_with_aux(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        st: &Glm53State,
+        sc: &Scratch,
+        tokens: &Tensor,
+        m: usize,
+        logits: Logits,
+        snap: Option<usize>,
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
+    ) -> Result<()> {
+        self.encode_layers_with_aux(
+            ctx,
+            pass,
+            st,
+            sc,
+            tokens,
+            m,
+            logits,
+            snap,
+            0..self.cfg.n_trunk,
+            dflash2_aux,
         )
     }
 
@@ -1329,6 +1448,25 @@ impl Glm53Model {
         snap: Option<usize>,
         layers: std::ops::Range<usize>,
     ) -> Result<()> {
+        self.encode_layers_with_aux(
+            ctx, pass, st, sc, tokens, m, logits, snap, layers, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_layers_with_aux(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        st: &Glm53State,
+        sc: &Scratch,
+        tokens: &Tensor,
+        m: usize,
+        logits: Logits,
+        snap: Option<usize>,
+        layers: std::ops::Range<usize>,
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
+    ) -> Result<()> {
         let cfg = &self.cfg;
         let pos0 = st.pos;
         ensure!((1..=PREFILL_ROWS).contains(&m), "step of {m} rows");
@@ -1347,18 +1485,60 @@ impl Glm53Model {
         for il in layers.clone() {
             let l = &self.layers[il];
             let [hc_a, hc_f] = l.hc.as_ref().expect("trunk layer has HC");
-            // Each HC pre applies the HC post of the sublayer before it.
-            let prev = (il > 0).then_some(&sc.ffn_out);
+            // Each HC pre applies the HC post of the sublayer before it, unless
+            // the previous layer flushed `hc_post` early to capture its
+            // contracted stream mean for DFlash2.
+            let prev_flushed = il > 0
+                && dflash2_aux.is_some()
+                && self.dflash2.as_ref().is_some_and(|df| {
+                    df.config.tap_index_at_layer_exit(il - 1).is_some()
+                });
+            let prev = (il > 0 && !prev_flushed).then_some(&sc.ffn_out);
             self.hc_pre(ctx, pass, sc, hc_a, &l.attn_norm, m, prev)?;
             self.attention(ctx, pass, st, sc, &l.attn, il, pos0, m, snap, None)?;
             self.hc_pre(ctx, pass, sc, hc_f, &l.ffn_norm, m, Some(&sc.attn_out))?;
             self.ffn(ctx, pass, sc, &l.ffn, m)?;
+            if let (Some(df), Some((dst_aux, skip, count))) =
+                (&self.dflash2, dflash2_aux)
+                && let Some(tap) = df.config.tap_index_at_layer_exit(il)
+            {
+                k::hc_post(
+                    ctx,
+                    pass,
+                    &sc.h,
+                    &sc.ffn_out,
+                    &sc.split,
+                    &sc.h,
+                    m,
+                    cfg.hidden,
+                )?;
+                pass.memory_barrier()?;
+                crate::kernels::dflash2::pack_aux_hc_mean_f32_bf16(
+                    ctx,
+                    pass,
+                    &sc.h,
+                    dst_aux,
+                    cfg.hidden,
+                    cfg.n_hc,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    skip,
+                    count,
+                )?;
+                pass.memory_barrier()?;
+            }
         }
         if layers.end < cfg.n_trunk {
             return Ok(());
         }
-        k::hc_post(ctx, pass, &sc.h, &sc.ffn_out, &sc.split, &sc.h, m, cfg.hidden)?;
-        pass.memory_barrier()?;
+        let last_flushed = dflash2_aux.is_some()
+            && self.dflash2.as_ref().is_some_and(|df| {
+                df.config.tap_index_at_layer_exit(cfg.n_trunk - 1).is_some()
+            });
+        if !last_flushed {
+            k::hc_post(ctx, pass, &sc.h, &sc.ffn_out, &sc.split, &sc.h, m, cfg.hidden)?;
+            pass.memory_barrier()?;
+        }
         self.encode_head(ctx, pass, sc, m, logits)
     }
 
@@ -1378,16 +1558,40 @@ impl Glm53Model {
         logits: Logits,
         tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
     ) -> Result<()> {
+        self.run_rows_with_aux(ctx, st, sc, m, logits, None, tail)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_rows_with_aux(
+        &self,
+        ctx: &MetalContext,
+        st: &Glm53State,
+        sc: &Scratch,
+        m: usize,
+        logits: Logits,
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
+        tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
+    ) -> Result<()> {
         let n = self.cfg.n_trunk;
         if m <= MAX_ROWS {
-            return self.run_step(ctx, st, sc, &sc.tokens, m, logits, None, tail);
+            return self.run_step_with_aux(
+                ctx,
+                st,
+                sc,
+                &sc.tokens,
+                m,
+                logits,
+                None,
+                dflash2_aux,
+                tail,
+            );
         }
         let mut pending: std::collections::VecDeque<crate::metal::PendingPass<'_>> =
             std::collections::VecDeque::new();
         let mut tail = Some(tail);
         for il in 0..n {
             let pass = self.begin(ctx)?;
-            self.encode_layers(
+            self.encode_layers_with_aux(
                 ctx,
                 &pass,
                 st,
@@ -1397,6 +1601,7 @@ impl Glm53Model {
                 logits,
                 None,
                 il..il + 1,
+                dflash2_aux,
             )?;
             // At most two passes in flight: wait for the oldest before
             // submitting a third.
@@ -1445,13 +1650,29 @@ impl Glm53Model {
         snap: Option<usize>,
         tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
     ) -> Result<()> {
+        self.run_step_with_aux(ctx, st, sc, tokens, m, logits, snap, None, tail)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_step_with_aux(
+        &self,
+        ctx: &MetalContext,
+        st: &Glm53State,
+        sc: &Scratch,
+        tokens: &Tensor,
+        m: usize,
+        logits: Logits,
+        snap: Option<usize>,
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
+        tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
+    ) -> Result<()> {
         let n = self.cfg.n_trunk;
         let cuts = [0, 2.min(n), n / 3, 2 * n / 3];
         let mut pending = Vec::with_capacity(cuts.len());
         for w in cuts.windows(2) {
             if w[1] > w[0] {
                 let pass = self.begin(ctx)?;
-                self.encode_layers(
+                self.encode_layers_with_aux(
                     ctx,
                     &pass,
                     st,
@@ -1461,19 +1682,103 @@ impl Glm53Model {
                     logits,
                     snap,
                     w[0]..w[1],
+                    dflash2_aux,
                 )?;
                 pending.push(pass.commit()?);
             }
         }
         let pass = self.begin(ctx)?;
         let last = cuts[cuts.len() - 1].max(cuts[1]);
-        self.encode_layers(ctx, &pass, st, sc, tokens, m, logits, snap, last..n)?;
+        self.encode_layers_with_aux(
+            ctx,
+            &pass,
+            st,
+            sc,
+            tokens,
+            m,
+            logits,
+            snap,
+            last..n,
+            dflash2_aux,
+        )?;
         tail(&pass)?;
         let r = pass.commit_wait();
         for p in pending {
             p.wait()?;
         }
         r
+    }
+
+    /// Embeds `dsc.block_ids[0..attn_len]` into `dsc.x`, runs DFlash2's
+    /// 5-layer bidirectional block, projects the `limit` prediction rows
+    /// through `self.draft_head` (`Q4_0`) or `self.output` (`Q8_0`), and runs
+    /// `topk16` + the bilinear Markov selector into `sc.mtp_io[1..=limit]`,
+    /// `sc.mtp_prob[0..limit]`, and `sc.draft_dists`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_dflash2_draft(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        dst: &crate::dflash2::DFlash2State,
+        dsc: &crate::dflash2::DFlash2Scratch,
+        sc: &Scratch,
+        base_pos: usize,
+        limit: usize,
+        params: &SamplingParams,
+        rng_step: usize,
+    ) -> Result<()> {
+        let df = self
+            .dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no DFlash2 weights"))?;
+        let cfg = &self.cfg;
+        let attn_len = df.config.attn_block_len(limit);
+        k::embed(ctx, pass, &self.embed, &dsc.block_ids, &sc.h, attn_len)?;
+        pass.memory_barrier()?;
+        crate::kernels::dflash2::extract_stream0_f32_bf16(
+            ctx, pass, &sc.h, &dsc.x, attn_len, cfg.n_hc, cfg.hidden,
+        )?;
+        pass.memory_barrier()?;
+        let pred_hs = df.encode_draft_block_body(
+            ctx,
+            pass,
+            dst,
+            dsc,
+            crate::kernels::Pos::host(base_pos),
+            0,
+            limit,
+            &sc.dflash2_dequant,
+        )?;
+        crate::kernels::dflash2::cast_bf16_to_f32(
+            ctx,
+            pass,
+            &pred_hs,
+            &sc.hidden_norm,
+            limit * cfg.hidden,
+        )?;
+        pass.memory_barrier()?;
+        let head = self.draft_head.as_ref().unwrap_or(&self.output);
+        let pred_logits = crate::moe_ffn::prefix_rows(&dsc.pred_logits, limit)?;
+        gemv_chunked(ctx, pass, head, &sc.hidden_norm, &pred_logits, limit)?;
+        pass.memory_barrier()?;
+        let out_tokens = sc.mtp_io.view(1, &[limit])?;
+        let out_probs = sc.mtp_prob.view(0, &[limit])?;
+        df.encode_draft_block_tail(
+            ctx,
+            pass,
+            dsc,
+            &pred_hs,
+            &pred_logits,
+            crate::kernels::dflash2::TopkLayout::Full,
+            &dsc.block_ids,
+            limit,
+            params,
+            rng_step,
+            &out_tokens,
+            &out_probs,
+            &sc.draft_dists,
+            &sc.dflash2_dequant,
+        )
     }
 
     fn encode_head(

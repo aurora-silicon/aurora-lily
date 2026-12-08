@@ -73,6 +73,151 @@ pub fn pack_aux_bf16(
     )
 }
 
+/// Contracts a BF16 multi-stream hyper-connection tensor `src`
+/// (`BF16 [src_rows, g, h]`) by averaging across its `g` streams and packs
+/// `dst_rows` starting at `src_row_offset` into slice `tap_idx` of `dst`
+/// (`BF16 [dst_rows, k_taps * h]`).
+#[allow(clippy::too_many_arguments)]
+pub fn pack_aux_hc_mean_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    src: &Tensor,
+    dst: &Tensor,
+    h: usize,
+    g: usize,
+    k_taps: usize,
+    tap_idx: usize,
+    src_row_offset: usize,
+    dst_rows: usize,
+) -> Result<()> {
+    ensure!(
+        src.dtype() == DType::BF16 && dst.dtype() == DType::BF16,
+        "pack_aux_hc_mean_bf16 expects BF16 tensors"
+    );
+    ensure!(h > 0 && g > 0, "pack_aux_hc_mean_bf16 requires h > 0, g > 0");
+    ensure!(tap_idx < k_taps, "tap_idx {tap_idx} >= k_taps {k_taps}");
+    ensure!(dst_rows > 0, "pack_aux_hc_mean_bf16 requires dst_rows > 0");
+    ensure!(
+        src.numel() >= (src_row_offset + dst_rows) * g * h,
+        "pack_aux_hc_mean_bf16 src too small"
+    );
+    ensure!(
+        dst.numel() >= dst_rows * k_taps * h,
+        "pack_aux_hc_mean_bf16 dst too small"
+    );
+    let p = ctx.pipeline("dflash2_pack_aux_hc_mean_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &p,
+        &[src.binding(), dst.binding()],
+        &[
+            Param::U32(h as u32),
+            Param::U32(g as u32),
+            Param::U32(k_taps as u32),
+            Param::U32(tap_idx as u32),
+            Param::U32(src_row_offset as u32),
+            Param::U32(dst_rows as u32),
+        ],
+        Grid::Threads { grid: (h, dst_rows, 1), threadgroup: (256.min(h), 1, 1) },
+    )
+}
+
+/// Contracts an F32 multi-stream hyper-connection tensor `src`
+/// (`F32 [src_rows, g, h]`) by averaging across its `g` streams and packs
+/// `dst_rows` starting at `src_row_offset` as BF16 into slice `tap_idx` of
+/// `dst` (`BF16 [dst_rows, k_taps * h]`).
+#[allow(clippy::too_many_arguments)]
+pub fn pack_aux_hc_mean_f32_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    src: &Tensor,
+    dst: &Tensor,
+    h: usize,
+    g: usize,
+    k_taps: usize,
+    tap_idx: usize,
+    src_row_offset: usize,
+    dst_rows: usize,
+) -> Result<()> {
+    ensure!(
+        src.dtype() == DType::F32 && dst.dtype() == DType::BF16,
+        "pack_aux_hc_mean_f32_bf16 expects F32 src and BF16 dst"
+    );
+    ensure!(h > 0 && g > 0, "pack_aux_hc_mean_f32_bf16 requires h > 0, g > 0");
+    ensure!(tap_idx < k_taps, "tap_idx {tap_idx} >= k_taps {k_taps}");
+    ensure!(dst_rows > 0, "pack_aux_hc_mean_f32_bf16 requires dst_rows > 0");
+    ensure!(
+        src.numel() >= (src_row_offset + dst_rows) * g * h,
+        "pack_aux_hc_mean_f32_bf16 src too small"
+    );
+    ensure!(
+        dst.numel() >= dst_rows * k_taps * h,
+        "pack_aux_hc_mean_f32_bf16 dst too small"
+    );
+    let p =
+        ctx.pipeline("dflash2_pack_aux_hc_mean_f32_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &p,
+        &[src.binding(), dst.binding()],
+        &[
+            Param::U32(h as u32),
+            Param::U32(g as u32),
+            Param::U32(k_taps as u32),
+            Param::U32(tap_idx as u32),
+            Param::U32(src_row_offset as u32),
+            Param::U32(dst_rows as u32),
+        ],
+        Grid::Threads { grid: (h, dst_rows, 1), threadgroup: (256.min(h), 1, 1) },
+    )
+}
+
+/// Extracts stream 0 of an F32 `[rows, g, h]` tensor into BF16 `[rows, h]`.
+pub fn extract_stream0_f32_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    src: &Tensor,
+    dst: &Tensor,
+    rows: usize,
+    g: usize,
+    h: usize,
+) -> Result<()> {
+    ensure!(
+        src.dtype() == DType::F32 && dst.dtype() == DType::BF16,
+        "extract_stream0_f32_bf16 expects F32 src and BF16 dst"
+    );
+    ensure!(rows > 0 && g > 0 && h > 0);
+    ensure!(src.numel() >= rows * g * h && dst.numel() >= rows * h);
+    let p =
+        ctx.pipeline("dflash2_extract_stream0_f32_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &p,
+        &[src.binding(), dst.binding()],
+        &[Param::U32(h as u32), Param::U32(g as u32), Param::U32(rows as u32)],
+        Grid::Threads { grid: (h, rows, 1), threadgroup: (256.min(h), 1, 1) },
+    )
+}
+
+/// Widens `n` elements of `src` (`BF16`) into `dst` (`F32`).
+pub fn cast_bf16_to_f32(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    src: &Tensor,
+    dst: &Tensor,
+    n: usize,
+) -> Result<()> {
+    ensure!(
+        src.dtype() == DType::BF16 && dst.dtype() == DType::F32,
+        "cast_bf16_to_f32 expects BF16 src and F32 dst"
+    );
+    ensure!(n > 0 && src.numel() >= n && dst.numel() >= n);
+    let p = ctx.pipeline("dflash2_cast_bf16_to_f32", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &p,
+        &[src.binding(), dst.binding()],
+        &[Param::U32(n as u32)],
+        Grid::Threads { grid: (n, 1, 1), threadgroup: (256.min(n), 1, 1) },
+    )
+}
+
 /// Fills `out_ids[0..block_len]` with `[anchor, mask_id, ..., mask_id]`.
 /// When `draws` is `Some(d)`, `anchor_or_idx` indexes into `d` on the GPU
 /// (e.g. `draws[accepted]`); when `None`, `anchor_or_idx` is the anchor token
@@ -169,7 +314,7 @@ pub fn grouped_conv_bf16(
 }
 
 /// Fused side-1 grouped dynamic causal convolution + residual add (`x += conv`)
-/// + RMSNorm (`w_bias = 0`) into `out_norm`, for `h <= 2048`.
+/// + RMSNorm (`w_bias = 0`) into `out_norm`, for `h <= 4096`.
 #[allow(clippy::too_many_arguments)]
 pub fn conv_add_rmsnorm_bf16(
     ctx: &MetalContext,
@@ -194,7 +339,7 @@ pub fn conv_add_rmsnorm_bf16(
     ensure!(
         rows > 0
             && h > 0
-            && h <= 2048
+            && h <= 4096
             && group_size > 0
             && h.is_multiple_of(group_size),
         "invalid conv_add_rmsnorm dims rows={rows} h={h} group_size={group_size}"
@@ -339,9 +484,9 @@ pub fn qk_norm_rope_bf16<'t>(
     )
 }
 
-/// Split-K sliding-window + causal-block GQA attention (`head_dim = 128`).
-/// Runs split + combine into `out [rows, nq, 128]` BF16 with a barrier between
-/// the two dispatches; leaves `out` ordered on return.
+/// Split-K sliding-window + causal or bidirectional block GQA attention
+/// (`head_dim = 128`). Runs split + combine into `out [rows, nq, 128]` BF16
+/// with a barrier between the two dispatches; leaves `out` ordered on return.
 #[allow(clippy::too_many_arguments)]
 pub fn attn_bf16<'t>(
     ctx: &MetalContext,
@@ -360,6 +505,7 @@ pub fn attn_bf16<'t>(
     ring_slots: usize,
     window: usize,
     chunks: usize,
+    is_causal: bool,
 ) -> Result<()> {
     ensure!(ring_slots.is_power_of_two() && ring_slots >= window);
     ensure!(nq > 0 && nkv > 0 && nq.is_multiple_of(nkv));
@@ -402,6 +548,7 @@ pub fn attn_bf16<'t>(
             Param::U32(window as u32),
             Param::U32(chunks as u32),
             Param::F32(scale),
+            Param::U32(u32::from(is_causal)),
         ],
         Grid::Threadgroups { groups: (nkv, rows, chunks), threadgroup: (256, 1, 1) },
     )?;
@@ -419,9 +566,20 @@ pub fn attn_bf16<'t>(
     pass.level_barrier(&[out])
 }
 
-/// Exact two-phase row-wise top-K (`K <= 16`) over `logits` (`F32 [rows, vocab]`).
-/// When `active_range` is `Some((low_end, high_start))`, skips the `-inf` gap
-/// `[low_end, high_start)` populated by the narrow LM head (`2.5×` fewer workgroups).
+/// Layout of the logits tensor passed to [`topk16_f32`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopkLayout {
+    /// Full `[rows, vocab]` row-major F32 logits.
+    Full,
+    /// Strided `[rows, vocab]` F32 logits where only `[0, low_end)` and
+    /// `[high_start, vocab)` are populated (used by strided GGUF narrow head).
+    StridedNarrow { low_end: usize, high_start: usize },
+    /// Compact two-block F32 logits in one buffer: `[rows, low_end]` followed
+    /// immediately by `[rows, vocab - high_start]` (used by Affine narrow head).
+    CompactNarrow { low_end: usize, high_start: usize },
+}
+
+/// Exact two-phase row-wise top-K (`K <= 16`) over `logits`.
 /// Leaves `cand_vals` and `cand_ids` ordered on return.
 #[allow(clippy::too_many_arguments)]
 pub fn topk16_f32(
@@ -435,19 +593,30 @@ pub fn topk16_f32(
     rows: usize,
     vocab: usize,
     top_k: usize,
-    active_range: Option<(usize, usize)>,
+    layout: TopkLayout,
 ) -> Result<()> {
     ensure!(rows > 0 && vocab >= top_k && (1..=16).contains(&top_k));
-    let (low_end, high_start) = match active_range {
-        Some((lo, hi)) if lo <= hi && hi <= vocab => (lo, hi),
-        Some((lo, hi)) => {
-            anyhow::bail!("invalid topk16 active_range ({lo}, {hi}) for vocab={vocab}")
+    let (low_end, high_start, compact_rows) = match layout {
+        TopkLayout::Full => (vocab, vocab, 0usize),
+        TopkLayout::StridedNarrow { low_end, high_start } => {
+            ensure!(
+                low_end <= high_start && high_start <= vocab,
+                "invalid topk16 strided range ({low_end}, {high_start}) for vocab={vocab}"
+            );
+            (low_end, high_start, 0usize)
         }
-        None => (vocab, vocab),
+        TopkLayout::CompactNarrow { low_end, high_start } => {
+            ensure!(
+                low_end <= high_start && high_start <= vocab,
+                "invalid topk16 compact range ({low_end}, {high_start}) for vocab={vocab}"
+            );
+            (low_end, high_start, rows)
+        }
     };
+    let active_cols = low_end + (vocab - high_start);
     ensure!(
-        low_end + (vocab - high_start) >= top_k,
-        "topk16 active_range ({low_end}, {high_start}) for vocab={vocab} has fewer than top_k={top_k} active ids"
+        active_cols >= top_k,
+        "topk16 layout ({low_end}, {high_start}) for vocab={vocab} has fewer than top_k={top_k} active ids"
     );
     let low_wgs = low_end.div_ceil(TOPK_CHUNK);
     let high_wgs = (vocab - high_start).div_ceil(TOPK_CHUNK);
@@ -457,7 +626,8 @@ pub fn topk16_f32(
         n_cand <= 2048,
         "topk16_f32 merge supports at most 2048 partial candidates, got {n_cand} (vocab={vocab}, top_k={top_k})"
     );
-    ensure!(logits.dtype() == DType::F32 && logits.numel() >= rows * vocab);
+    let need_logits = if compact_rows > 0 { rows * active_cols } else { rows * vocab };
+    ensure!(logits.dtype() == DType::F32 && logits.numel() >= need_logits);
     ensure!(part_vals.dtype() == DType::F32 && part_vals.numel() >= rows * n_cand);
     ensure!(part_ids.dtype() == DType::U32 && part_ids.numel() >= rows * n_cand);
     ensure!(cand_vals.dtype() == DType::F32 && cand_vals.numel() >= rows * top_k);
@@ -472,6 +642,7 @@ pub fn topk16_f32(
             Param::U32(top_k as u32),
             Param::U32(low_end as u32),
             Param::U32(high_start as u32),
+            Param::U32(compact_rows as u32),
         ],
         Grid::Threadgroups { groups: (part_wgs, rows, 1), threadgroup: (256, 1, 1) },
     )?;
