@@ -212,6 +212,11 @@ pub fn gemv_quant(
     let (n, k) = check_quant(w)?;
     ensure!(x.numel() == k, "x numel {} != K {k}", x.numel());
     ensure!(y.numel() == n, "y numel {} != N {n}", y.numel());
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernels::ensure_disjoint_quant(w, y, "gemv weight/output")?;
+        crate::kernels::ensure_disjoint(x, y, "gemv input/output")?;
+    }
     // Vulkan: the 4-bit GEMVs are the raw-code projection body at one
     // activation row (`vulkan/quant_rows.glsl`), with its params and grid.
     #[cfg(target_os = "linux")]
@@ -430,6 +435,10 @@ pub(crate) fn sets_dispatch_args<'a>(
             matches!(c.dtype(), DType::BF16 | DType::F32),
             "projection output must be BF16 or F32"
         );
+        crate::kernels::ensure_disjoint(a, c, "projection input/output")?;
+        for (ow, _) in sets {
+            crate::kernels::ensure_disjoint_quant(ow, c, "projection weight/output")?;
+        }
         code_bytes += n * k * bits / 8;
         ns[s] = n as u32;
         f32_mask |= u32::from(c.dtype() == DType::F32) << s;

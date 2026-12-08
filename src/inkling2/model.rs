@@ -356,7 +356,11 @@ fn linear(
     if rows <= k::gemv_max_rows(w.ty) {
         k::gemv(ctx, pass, w, x, y, rows)
     } else if rows > 12 && w.cols.is_multiple_of(64) {
-        k::gemm(ctx, pass, w, x, y, rows)
+        if !ctx.matrix_units() && ctx.matrix8_bf16() && w.ty == GgmlType::Bf16 {
+            k::gemm_bf16_m8(ctx, pass, w, x, y, rows)
+        } else {
+            k::gemm(ctx, pass, w, x, y, rows)
+        }
     } else {
         // For small batches (e.g. speculative verify rows=5..8) or narrow widths,
         // chunked GEMV avoids 64x64 sgemm padding overhead.
@@ -1499,6 +1503,7 @@ impl Inkling2Model {
                 let rank = self.cfg.loop_gate_rank;
                 if rows <= 8
                     && all_fused
+                    && ctx.matrix_units()
                     && ik::ctrl_full3_norm_supported(ctx, h, rank).is_some()
                 {
                     let c0 = if mix_direct_msg {
@@ -2637,7 +2642,7 @@ impl Inkling2Model {
             // Fused ffn_inp = cur copy + FFN attention-residual mix (+ loop controller + ffn_norm!).
             let (ffn_off, ffn_n_states) = plan.ffn_ptrs;
             let ffn_ptrs = sc.ptrs_table.view(ffn_off, &[32])?;
-            let ffn_mix_ctrl_fused = if has_msg && rows <= 8 {
+            let ffn_mix_ctrl_fused = if has_msg && rows <= 8 && ctx.matrix_units() {
                 layer.loop_core.as_ref().is_some_and(|lc| {
                     let ty = lc.ctrl[3].down.ty;
                     matches!(ty, GgmlType::F32 | GgmlType::Bf16)
@@ -2714,6 +2719,7 @@ impl Inkling2Model {
                 let rank = self.cfg.loop_gate_rank;
                 let ffn_ctrl_ty = lc.ctrl[3].down.ty;
                 if rows <= 8
+                    && ctx.matrix_units()
                     && matches!(ffn_ctrl_ty, GgmlType::F32 | GgmlType::Bf16)
                     && lc.ctrl[3].gain.ty == ffn_ctrl_ty
                     && lc.ctrl[3].forget.ty == ffn_ctrl_ty

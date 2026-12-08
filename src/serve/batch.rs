@@ -44,7 +44,9 @@ use std::time::Instant;
 use anyhow::{Result, ensure};
 
 use super::pin::InFlight;
-use super::request::{self, Admitted, Decoded, Ending, Opened, PrefillChunks};
+use super::request::{
+    self, Admitted, Decoded, Ending, Opened, PrefillChunks, PrefillMedia,
+};
 use super::session::Session;
 use super::timings::BatchTimings;
 use super::{Cmd, Engine, EngineQueue, Job, Sink};
@@ -55,7 +57,6 @@ use crate::generate::{
     DecodeCheckpointer, FinishReason, GenerateOptions, Generator, ThinkingHook,
     emit_acted,
 };
-use crate::qwen4exp::VisionInput;
 use crate::thinking::Action;
 
 /// Batched decode steps of the running rows between two prefill chunks of a
@@ -514,10 +515,42 @@ impl<M: LanguageModel> PrefillChunks<M> for Interleaved<'_, '_, M> {
         engine: &mut Engine<M>,
         session: &mut Session<M>,
         tokens: &[u32],
-        vision: Option<&VisionInput<'_>>,
+        media: PrefillMedia<'_>,
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
         let mut fed = 0;
+        let run = |engine: &mut Engine<M>,
+                   session: &mut Session<M>,
+                   slice: &[u32],
+                   stop: &dyn Fn() -> bool|
+         -> Result<usize> {
+            match media {
+                PrefillMedia::None => engine.model.prefill_until(
+                    &engine.ctx,
+                    &mut session.state,
+                    &mut engine.scratch,
+                    slice,
+                    None,
+                    stop,
+                ),
+                PrefillMedia::Qwen4(vision) => engine.model.prefill_until(
+                    &engine.ctx,
+                    &mut session.state,
+                    &mut engine.scratch,
+                    slice,
+                    Some(vision),
+                    stop,
+                ),
+                PrefillMedia::Gemma4(g4_media) => engine.model.prefill_until_media(
+                    &engine.ctx,
+                    &mut session.state,
+                    &mut engine.scratch,
+                    slice,
+                    g4_media,
+                    stop,
+                ),
+            }
+        };
         while fed < tokens.len() {
             if self.rows.is_empty() {
                 let (board, chunk) =
@@ -527,16 +560,7 @@ impl<M: LanguageModel> PrefillChunks<M> for Interleaved<'_, '_, M> {
                     chunk,
                     tokens.len() - fed,
                     stop,
-                    |stop| {
-                        engine.model.prefill_until(
-                            &engine.ctx,
-                            &mut session.state,
-                            &mut engine.scratch,
-                            &tokens[fed..],
-                            vision,
-                            stop,
-                        )
-                    },
+                    |stop| run(engine, session, &tokens[fed..], stop),
                 )?;
                 break;
             }
@@ -544,14 +568,7 @@ impl<M: LanguageModel> PrefillChunks<M> for Interleaved<'_, '_, M> {
             // chunk, the first included.
             let first = Cell::new(true);
             let one_chunk = || stop() || !first.replace(false);
-            let chunk = engine.model.prefill_until(
-                &engine.ctx,
-                &mut session.state,
-                &mut engine.scratch,
-                &tokens[fed..],
-                vision,
-                &one_chunk,
-            )?;
+            let chunk = run(engine, session, &tokens[fed..], &one_chunk)?;
             engine.board.prefilled(chunk);
             fed += chunk;
             if chunk == 0 || stop() {

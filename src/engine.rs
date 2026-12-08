@@ -765,6 +765,12 @@ pub trait LanguageModel: Sized {
         None
     }
 
+    /// The audio tower's fate at load; `None` for architectures without an
+    /// audio encoder.
+    fn audio_tower(&self) -> Option<VisionTower> {
+        None
+    }
+
     /// A state with capacity for `capacity` tokens (grown later on demand).
     fn new_state(&self, ctx: &MetalContext, capacity: usize) -> Result<Self::State>;
 
@@ -844,6 +850,35 @@ pub trait LanguageModel: Sized {
     ) -> Result<Tensor> {
         let _ = (ctx, scratch, pixels, grid_h, grid_w);
         anyhow::bail!("this model has no vision tower loaded")
+    }
+
+    /// Encodes uncached Gemma 4 multimodal items (images and/or audio clips)
+    /// whose prompt spans extend past `reused`, returning `(span, f32_embeds)`
+    /// pairs ready for [`Self::prefill_until_media`].
+    fn encode_gemma4_media(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Self::Scratch,
+        media: &[crate::serve::api::PreparedGemma4Media],
+        reused: usize,
+    ) -> Result<Vec<(crate::gemma4::MediaSpan, Vec<f32>)>> {
+        let _ = (ctx, scratch, media, reused);
+        anyhow::bail!("this model has no Gemma 4 multimodal towers loaded")
+    }
+
+    /// [`Self::prefill_until`] for a Gemma 4 multimodal prompt carrying
+    /// soft-token embedding spans (`media`, in full-prompt coordinates).
+    fn prefill_until_media(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Self::State,
+        scratch: &mut Self::Scratch,
+        tokens: &[u32],
+        media: &[(crate::gemma4::MediaSpan, &[f32])],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        let _ = (ctx, state, scratch, tokens, media, stop);
+        anyhow::bail!("this model has no Gemma 4 multimodal prefill")
     }
 
     /// Host work for the step that consumes `token` at the current position

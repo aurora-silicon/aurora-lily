@@ -97,6 +97,8 @@ fn a_remembered_image_is_not_decoded_and_its_deferred_rows_match() {
     let policy = ImagePolicy {
         limits: ImageLimits::default(),
         available: Ok(()),
+        audio_available: Err("off".to_owned()),
+        mode: MediaMode::Qwen4,
         memo: Arc::default(),
     };
     let url = png_data_uri(7);
@@ -748,4 +750,105 @@ fn ignore_eos_defaults_to_false_and_propagates_on_chat_and_completions() {
         serde_json::from_value(serde_json::json!({"prompt": "a", "ignore_eos": true}))
             .unwrap();
     assert!(prepare_completion(cmpl_true, &tok, &defaults, 4096).unwrap().ignore_eos);
+}
+
+#[test]
+fn gemma4_audio_parts_parse_and_expand_placeholders() {
+    let content: Content = serde_json::from_value(serde_json::json!([
+        {"type": "text", "text": "check "},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        {"type": "input_audio", "input_audio": {"data": "AQID", "format": "wav"}},
+        {"type": "audio_url", "audio_url": "data:audio/wav;base64,BAUG"},
+    ]))
+    .unwrap();
+    let items = content.into_items().unwrap();
+    assert_eq!(items.len(), 4);
+    assert!(matches!(&items[1], ContentItem::Image(u) if u.starts_with("data:image/png")));
+    assert!(
+        matches!(&items[2], ContentItem::Audio { data, format } if data == "AQID" && format.as_deref() == Some("wav"))
+    );
+    assert!(
+        matches!(&items[3], ContentItem::Audio { data, format } if data.starts_with("data:audio/wav") && format.is_none())
+    );
+    let templ = template_content(items);
+    assert_eq!(
+        templ,
+        serde_json::json!([
+            {"type": "text", "text": "check "},
+            {"type": "image"},
+            {"type": "audio"},
+            {"type": "audio"},
+        ])
+    );
+
+    let ids = Gemma4PlaceholderIds {
+        boi: 100,
+        eoi: 101,
+        image_soft: 102,
+        boa: Some(200),
+        eoa: Some(201),
+        audio_soft: Some(202),
+        video_soft: Some(300),
+    };
+    let mut media = vec![
+        PreparedGemma4Media {
+            payload: Gemma4MediaPayload::Image(
+                crate::embeddinggemma2::media::VisionInput {
+                    patches: vec![0.0; 9 * 768],
+                    pos_x: vec![0; 9],
+                    pos_y: vec![0; 9],
+                    grid_w: 3,
+                    grid_h: 3,
+                    n_patches: 9,
+                    soft_tokens: 4,
+                },
+            ),
+            spans: Vec::new(),
+            digest: [1; 32],
+        },
+        PreparedGemma4Media {
+            payload: Gemma4MediaPayload::Audio(vec![
+                crate::embeddinggemma2::media::AudioMelChunk {
+                    data: vec![0.0; 128 * 16],
+                    n_frames: 16,
+                    n_mel: 128,
+                    n_out_tokens: 3,
+                },
+                crate::embeddinggemma2::media::AudioMelChunk {
+                    data: vec![0.0; 128 * 16],
+                    n_frames: 16,
+                    n_mel: 128,
+                    n_out_tokens: 2,
+                },
+            ]),
+            spans: Vec::new(),
+            digest: [2; 32],
+        },
+    ];
+    let expanded =
+        expand_gemma4_placeholders(&[1, 102, 2, 202, 3], &ids, &mut media).unwrap();
+    assert_eq!(
+        expanded,
+        vec![
+            1, 100, 102, 102, 102, 102, 101, 2, 200, 202, 202, 202, 201, 200, 202, 202,
+            201, 3
+        ]
+    );
+    assert_eq!(
+        media[0].spans,
+        vec![crate::gemma4::MediaSpan { start: 2, len: 4, non_causal: true }]
+    );
+    assert_eq!(
+        media[1].spans,
+        vec![
+            crate::gemma4::MediaSpan { start: 9, len: 3, non_causal: false },
+            crate::gemma4::MediaSpan { start: 14, len: 2, non_causal: false },
+        ]
+    );
+
+    // Stray delimiters and video markers are refused.
+    assert!(expand_gemma4_placeholders(&[1, 100, 2], &ids, &mut []).is_err());
+    assert!(expand_gemma4_placeholders(&[1, 200, 2], &ids, &mut []).is_err());
+    assert!(expand_gemma4_placeholders(&[1, 300, 2], &ids, &mut []).is_err());
+    assert!(expand_gemma4_placeholders(&[1, 102, 2], &ids, &mut []).is_err());
 }

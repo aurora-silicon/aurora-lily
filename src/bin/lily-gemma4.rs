@@ -44,7 +44,8 @@ enum Cmd {
         limit: Option<usize>,
     },
     /// Chat: renders one user message with the GGUF's template (lily's
-    /// tokenizer), prints its token ids, and decodes greedily.
+    /// tokenizer), prints its token ids, and decodes greedily. Optionally
+    /// loads a companion `mmproj` GGUF and encodes `--image` / `--audio` files.
     Chat {
         #[arg(long)]
         model: PathBuf,
@@ -54,6 +55,12 @@ enum Cmd {
         n: usize,
         #[arg(long)]
         think: bool,
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
+        #[arg(long = "image")]
+        images: Vec<PathBuf>,
+        #[arg(long = "audio")]
+        audios: Vec<PathBuf>,
     },
     /// State check on real weights: after a prompt of `n` tokens (from the
     /// cases file's first case, repeated), a snapshot; greedy steps; then
@@ -81,6 +88,8 @@ enum Cmd {
         drafts: usize,
         #[arg(long, default_value_t = 1)]
         checkpoints: usize,
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
     },
     /// GPU memory of a configuration: the loaded weights, the scratch and
     /// one session for `ctx` tokens with `checkpoints` snapshots, exactly
@@ -92,6 +101,8 @@ enum Cmd {
         ctx: usize,
         #[arg(long, default_value_t = 1)]
         checkpoints: usize,
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
     },
     /// Speed: a user turn holding the first tokens of a text file, cut to
     /// `prompt_len` tokens and prefilled, then `n` greedy decode steps;
@@ -157,21 +168,26 @@ fn run() -> Result<()> {
         Cmd::Generate { model, tokens, n } => {
             generate(&model, &parse_tokens(&tokens)?, n)
         }
-        Cmd::Chat { model, prompt, n, think } => chat(&model, &prompt, n, think),
+        Cmd::Chat { model, prompt, n, think, mmproj, images, audios } => {
+            chat(&model, &prompt, n, think, mmproj.as_deref(), &images, &audios)
+        }
         Cmd::Spec { model, chat, n, drafts, runs } => {
             spec(&model, &chat, n, drafts, runs)
         }
         Cmd::StateCheck { model, cases, n, steps } => {
             state_check(&model, &cases, n, steps)
         }
-        Cmd::Mem { model, ctx, checkpoints } => mem(&model, ctx, checkpoints),
-        Cmd::Fit { model, memory_limit_gb, drafts, checkpoints } => {
+        Cmd::Mem { model, ctx, checkpoints, mmproj } => {
+            mem(&model, ctx, checkpoints, mmproj.as_deref())
+        }
+        Cmd::Fit { model, memory_limit_gb, drafts, checkpoints, mmproj } => {
             use lily::engine::{LanguageModel, LoadOptions};
             let ctx = MetalContext::new()?;
             let options = LoadOptions {
                 mtp_drafts: drafts,
                 memory_limit: Some((memory_limit_gb * (1u64 << 30) as f64) as u64),
                 session_checkpoints: Some(checkpoints),
+                mmproj,
                 ..Default::default()
             };
             let m = <Gemma4Model as LanguageModel>::load(&ctx, &model, &options)?;
@@ -352,10 +368,81 @@ fn generate(path: &std::path::Path, tokens: &[u32], n: usize) -> Result<()> {
     Ok(())
 }
 
-fn chat(path: &std::path::Path, prompt: &str, n: usize, think: bool) -> Result<()> {
+fn chat(
+    path: &std::path::Path,
+    prompt: &str,
+    n: usize,
+    think: bool,
+    mmproj: Option<&std::path::Path>,
+    images: &[PathBuf],
+    audios: &[PathBuf],
+) -> Result<()> {
+    use lily::embeddinggemma2::media::{
+        ImageLimits, MAX_SOFT_TOKENS, compute_gemma4a_log_mel, decode_audio_pcm16k,
+        preprocess_image_bytes,
+    };
+    use lily::serve::api::{
+        Gemma4MediaPayload, Gemma4PlaceholderIds, PreparedGemma4Media,
+        expand_gemma4_placeholders, gemma4_audio_digest, gemma4_image_digest,
+    };
     use lily::tokenizer::{ChatRender, Tokenizer};
+
     let tok = Tokenizer::from_gguf(path)?;
-    let messages = [serde_json::json!({"role": "user", "content": prompt})];
+    let has_media = !images.is_empty() || !audios.is_empty();
+    let ctx = MetalContext::new()?;
+    let model =
+        Gemma4Model::load_with_mmproj(&ctx, path, mmproj, has_media || mmproj.is_some())?;
+
+    let mut content_parts: Vec<serde_json::Value> = Vec::new();
+    let mut media_items: Vec<PreparedGemma4Media> = Vec::new();
+    if !images.is_empty() {
+        let vcfg = model
+            .vision_config()
+            .context("--image requires a companion mmproj GGUF with a vision encoder")?;
+        let limits = ImageLimits::default();
+        for img_path in images {
+            let bytes = std::fs::read(img_path)
+                .with_context(|| format!("reading image {}", img_path.display()))?;
+            let v =
+                preprocess_image_bytes(&bytes, &limits, vcfg, MAX_SOFT_TOKENS, Some(70))
+                .with_context(|| format!("preprocessing image {}", img_path.display()))?;
+            let digest = gemma4_image_digest(&v);
+            media_items.push(PreparedGemma4Media {
+                payload: Gemma4MediaPayload::Image(v),
+                spans: Vec::new(),
+                digest,
+            });
+            content_parts.push(serde_json::json!({"type": "image"}));
+        }
+    }
+    if !audios.is_empty() {
+        let acfg = model
+            .audio_config()
+            .context("--audio requires a companion mmproj GGUF with an audio encoder")?;
+        for aud_path in audios {
+            let bytes = std::fs::read(aud_path)
+                .with_context(|| format!("reading audio {}", aud_path.display()))?;
+            let pcm = decode_audio_pcm16k(&bytes)
+                .with_context(|| format!("decoding audio {}", aud_path.display()))?;
+            let chunks = compute_gemma4a_log_mel(&pcm, acfg)
+                .with_context(|| format!("log-mel for {}", aud_path.display()))?;
+            ensure!(!chunks.is_empty(), "audio {} produced zero mel frames", aud_path.display());
+            let digest = gemma4_audio_digest(&chunks);
+            media_items.push(PreparedGemma4Media {
+                payload: Gemma4MediaPayload::Audio(chunks),
+                spans: Vec::new(),
+                digest,
+            });
+            content_parts.push(serde_json::json!({"type": "audio"}));
+        }
+    }
+
+    let messages = if has_media {
+        content_parts.push(serde_json::json!({"type": "text", "text": prompt}));
+        [serde_json::json!({"role": "user", "content": content_parts})]
+    } else {
+        [serde_json::json!({"role": "user", "content": prompt})]
+    };
     let render = ChatRender {
         messages: &messages,
         tools: None,
@@ -364,18 +451,35 @@ fn chat(path: &std::path::Path, prompt: &str, n: usize, think: bool) -> Result<(
         preserve_thinking: None,
     };
     eprintln!("{:?}", tok.render(&render)?);
-    let ids = tok.encode_chat(&render)?;
+    let mut ids = tok.encode_chat(&render)?;
+    if has_media {
+        let pids = Gemma4PlaceholderIds::from_tokenizer(&tok)
+            .context("tokenizer lacks Gemma 4 media placeholder tokens")?;
+        ids = expand_gemma4_placeholders(&ids, &pids, &mut media_items)?;
+    }
     println!(
         "ids\t{}",
         ids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",")
     );
-    let ctx = MetalContext::new()?;
-    let model = Gemma4Model::load(&ctx, path)?;
+
     let vocab = model.cfg.vocab;
     let cap = ids.len() + n + 8;
-    let sc = model.new_scratch(&ctx, cap)?;
+    let mut sc = model.new_scratch(&ctx, cap)?;
     let mut st = model.new_state(&ctx, cap)?;
-    model.prefill(&ctx, &mut st, &sc, &ids)?;
+    if has_media {
+        let encoded = lily::engine::LanguageModel::encode_gemma4_media(
+            &model,
+            &ctx,
+            &mut sc,
+            &media_items,
+            0,
+        )?;
+        let refs: Vec<(lily::gemma4::MediaSpan, &[f32])> =
+            encoded.iter().map(|(sp, v)| (*sp, v.as_slice())).collect();
+        model.prefill_media_logits(&ctx, &mut st, &mut sc, &ids, &refs)?;
+    } else {
+        model.prefill(&ctx, &mut st, &sc, &ids)?;
+    }
     let mut out = Vec::new();
     let mut next = argmax(&sc.logits.to_f32()?[..vocab]) as u32;
     while out.len() < n && !tok.stop_tokens().contains(&next) {
@@ -443,11 +547,16 @@ fn state_check(
     Ok(())
 }
 
-fn mem(path: &std::path::Path, tokens: usize, checkpoints: usize) -> Result<()> {
+fn mem(
+    path: &std::path::Path,
+    tokens: usize,
+    checkpoints: usize,
+    mmproj: Option<&std::path::Path>,
+) -> Result<()> {
     use lily::engine::DecodeStateApi;
     let ctx = MetalContext::new()?;
     let base = ctx.current_allocated();
-    let model = Gemma4Model::load(&ctx, path)?;
+    let model = Gemma4Model::load_with_mmproj(&ctx, path, mmproj, mmproj.is_some())?;
     let w = ctx.current_allocated() - base;
     let sc = model.new_scratch(&ctx, tokens)?;
     let s = ctx.current_allocated() - base - w;

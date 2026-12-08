@@ -208,7 +208,7 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
         GgmlType::Bf16 => 4,
         GgmlType::F32 => 5,
         GgmlType::F16 => 6,
-        GgmlType::I32 | GgmlType::Q5_1 | GgmlType::Iq1M => {
+        GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Iq1M => {
             anyhow::bail!("no GEMV over {ty:?}")
         }
         GgmlType::Q4_0 => 7,
@@ -1016,6 +1016,39 @@ pub fn gemm_with(
         );
     }
     gemm_any(ctx, pass, w, x, y, m, n, l, gemm_name(w.ty)?, (64, 64), 128)
+}
+
+/// Dense BF16 prefill GEMM using native 8x8x8 BF16 cooperative matrices
+/// (`sgemm_bf16_bm8` / `sgemm_bf16_bm8_small`) when the device exposes
+/// `matrix8_bf16()` without 16x16 matrix units, falling back to [`gemm`].
+pub fn gemm_bf16_m8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QWeight,
+    x: &Tensor,
+    y: &Tensor,
+    m: usize,
+) -> Result<()> {
+    if !ctx.matrix_units() && ctx.matrix8_bf16() && w.ty == GgmlType::Bf16 {
+        check_f32(&[x])?;
+        let n = w.rows;
+        let l = GemmLayout {
+            ldx: w.cols,
+            ldy: n,
+            batches: 1,
+            x_batch: 0,
+            w_batch: 0,
+            y_batch: 0,
+        };
+        let small = ctx.prefer_small_m8() || n.div_ceil(128) * m.div_ceil(64) < 32;
+        let (name, tile, threads) = if small {
+            ("sgemm_bf16_bm8_small", (32, 64), 128)
+        } else {
+            ("sgemm_bf16_bm8", (64, 128), 256)
+        };
+        return gemm_any(ctx, pass, w, x, y, m, n, l, name, tile, threads);
+    }
+    gemm(ctx, pass, w, x, y, m)
 }
 
 /// Cooperative-matrix 8x8x8 FP16 -> F32 dense prefill GEMM (`sgemm_m8.comp`).

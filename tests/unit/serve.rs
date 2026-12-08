@@ -447,10 +447,14 @@ fn image_parts_are_read_in_both_shapes_and_text_only_content_flattens_as_before(
     let missing: Content =
         serde_json::from_value(json!([{"type": "image_url"}])).unwrap();
     assert!(missing.into_items().unwrap_err().to_string().contains("has no image_url"));
-    let unknown: Content =
+    let missing_audio: Content =
         serde_json::from_value(json!([{"type": "input_audio", "text": "x"}])).unwrap();
+    let err = missing_audio.into_items().unwrap_err().to_string();
+    assert!(err.contains("has no input_audio"), "{err}");
+    let unknown: Content =
+        serde_json::from_value(json!([{"type": "video_url", "text": "x"}])).unwrap();
     let err = unknown.into_items().unwrap_err().to_string();
-    assert!(err.contains("\"input_audio\" is not supported"), "{err}");
+    assert!(err.contains("\"video_url\" is not supported"), "{err}");
 }
 
 #[test]
@@ -1213,6 +1217,8 @@ fn image_policy_for_test(available: bool) -> ImagePolicy {
     ImagePolicy {
         limits: ImageLimits::default(),
         available: if available { Ok(()) } else { Err("off".to_owned()) },
+        audio_available: Err("off".to_owned()),
+        mode: api::MediaMode::Qwen4,
         memo: Default::default(),
     }
 }

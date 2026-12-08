@@ -839,8 +839,8 @@ fn moe_grouped_matches_a_bf16_reference() {
     }
     let mut rng = StdRng::seed_from_u64(21);
     let (hid, ff, ne, used, m) = (512, 128, 12, 8, 140);
-    let bfw = |v: f32| f32::from_bits((v.to_bits() + 0x8000) & 0xffff_0000);
     let bf = |v: f32| half::bf16::from_f32(v).to_f32();
+    let bfw = bf;
     for (gt, dt) in [
         (GgmlType::Iq2Xxs, GgmlType::Iq4Nl),
         (GgmlType::Iq2S, GgmlType::Iq4Nl),

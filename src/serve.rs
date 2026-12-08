@@ -1159,6 +1159,24 @@ impl<M: LanguageModel> Engine<M> {
                 }
             );
         }
+        if let Some(audio) = model.audio_tower() {
+            eprintln!(
+                "audio tower: {}",
+                match audio {
+                    VisionTower::Loaded { bytes, blocks } if bytes > 0 => {
+                        format!(
+                            "loaded ({:.2} GB, {blocks} blocks)",
+                            bytes as f64 / 1e9
+                        )
+                    }
+                    VisionTower::Loaded { blocks, .. } => {
+                        format!("loaded ({blocks} blocks)")
+                    }
+                    VisionTower::Absent => "absent from the checkpoint".to_string(),
+                    VisionTower::Off => "off".to_string(),
+                }
+            );
+        }
         // The weights' pin acts only on the buffers the load allocated, so
         // it changes nothing in the plan; it pins at the first request.
         let weight_buffers = model.weight_buffers();
@@ -1991,18 +2009,6 @@ fn checkpoint_has_vision_tower(
 /// the checkpoint. A request with an image is refused with the reason
 /// otherwise, and never reaches the engine.
 fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy> {
-    let available = if options.vision == VisionMode::Off {
-        ensure!(
-            options.mmproj.is_none(),
-            "--mmproj cannot be combined with --vision off"
-        );
-        Err("the vision tower is not loaded (--vision off)".to_owned())
-    } else if !checkpoint_has_vision_tower(model_dir, options.mmproj.as_deref())? {
-        Err("this checkpoint carries no vision tower; images are not supported"
-            .to_owned())
-    } else {
-        Ok(())
-    };
     ensure!(
         options.image_min_pixels > 0
             && options.image_min_pixels <= options.image_max_pixels,
@@ -2010,13 +2016,99 @@ fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy>
         options.image_min_pixels,
         options.image_max_pixels
     );
+    let limits = ImageLimits {
+        max_pixels: options.image_max_pixels,
+        min_pixels: options.image_min_pixels,
+        ..ImageLimits::default()
+    };
+    if options.vision == VisionMode::Off {
+        ensure!(
+            options.mmproj.is_none(),
+            "--mmproj cannot be combined with --vision off"
+        );
+    }
+
+    if crate::gguf::is_gguf(model_dir) {
+        let g = crate::gguf::Gguf::open(model_dir)?;
+        if g.architecture().ok() == Some(crate::gemma4::config::ARCH) {
+            let hidden =
+                g.u64(&format!("{}.embedding_length", crate::gemma4::config::ARCH))?
+                    as usize;
+            if options.vision == VisionMode::Off {
+                return Ok(ImagePolicy {
+                    limits,
+                    available: Err(
+                        "the vision tower is not loaded (--vision off)".to_owned()
+                    ),
+                    audio_available: Err(
+                        "multimodal towers are not loaded (--vision off)".to_owned()
+                    ),
+                    mode: api::MediaMode::Gemma4 { vision: None, audio: None },
+                    memo: Default::default(),
+                });
+            }
+            let mmproj_path = match options.mmproj.as_ref() {
+                Some(p) => Some(p.clone()),
+                None => crate::embeddinggemma2::mmproj::find_mmproj_beside(
+                    model_dir, hidden,
+                )?,
+            };
+            if let Some(p) = mmproj_path {
+                let mg = crate::gguf::Gguf::open(&p)
+                    .with_context(|| format!("opening mmproj {}", p.display()))?;
+                let mm_cfg =
+                    crate::embeddinggemma2::mmproj::MmProjConfig::from_gguf(&mg, hidden)?;
+                mm_cfg.validate_gguf(&mg)?;
+                let available = if mm_cfg.vision.is_some() {
+                    Ok(())
+                } else {
+                    Err("loaded mmproj carries no vision encoder".to_owned())
+                };
+                let audio_available = if mm_cfg.audio.is_some() {
+                    Ok(())
+                } else {
+                    Err("loaded mmproj carries no audio encoder".to_owned())
+                };
+                return Ok(ImagePolicy {
+                    limits,
+                    available,
+                    audio_available,
+                    mode: api::MediaMode::Gemma4 {
+                        vision: mm_cfg.vision.map(Box::new),
+                        audio: mm_cfg.audio.map(Box::new),
+                    },
+                    memo: Default::default(),
+                });
+            }
+            return Ok(ImagePolicy {
+                limits,
+                available: Err(
+                    "no companion mmproj GGUF found; images are not supported".to_owned()
+                ),
+                audio_available: Err(
+                    "no companion mmproj GGUF found; audio is not supported".to_owned()
+                ),
+                mode: api::MediaMode::Gemma4 { vision: None, audio: None },
+                memo: Default::default(),
+            });
+        }
+    }
+
+    let available = if options.vision == VisionMode::Off {
+        Err("the vision tower is not loaded (--vision off)".to_owned())
+    } else if !checkpoint_has_vision_tower(model_dir, options.mmproj.as_deref())? {
+        Err("this checkpoint carries no vision tower; images are not supported"
+            .to_owned())
+    } else {
+        Ok(())
+    };
     Ok(ImagePolicy {
-        limits: ImageLimits {
-            max_pixels: options.image_max_pixels,
-            min_pixels: options.image_min_pixels,
-            ..ImageLimits::default()
-        },
+        limits,
         available,
+        audio_available: Err(
+            "this checkpoint carries no audio tower; audio is not supported".to_owned()
+        ),
+        mode: api::MediaMode::Qwen4,
         memo: Default::default(),
     })
 }
@@ -3935,7 +4027,7 @@ fn send_dashboard(
 /// default 2 048-token image cap takes 288 MiB.
 fn max_request_bytes(max_seq: usize, images: &ImagePolicy) -> usize {
     use crate::qwen4exp::image::FACTOR;
-    if images.available.is_err() {
+    if images.available.is_err() && images.audio_available.is_err() {
         return BODY_BYTES_TEXT;
     }
     let tokens_per_image = (images.limits.max_pixels / (FACTOR * FACTOR)).max(1);

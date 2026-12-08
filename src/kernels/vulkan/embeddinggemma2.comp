@@ -793,3 +793,132 @@ void main() {
     }
 }
 #endif
+
+#ifdef KERNEL_eg2_attn_scalar_72
+void main() {
+    const uint n_head = arg_u32(6);
+    const uint kvh = arg_u32(7);
+    const uint half_window = arg_u32(8);
+    const uint M = arg_u32(9);
+    const uint want_f32 = arg_u32(10);
+
+    const uint row = arg_u32(11) + gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    if (row >= M) return;
+    const uint h = gl_WorkGroupID.y;
+    const uint kv = h / (n_head / kvh);
+    const uint lane = gl_SubgroupInvocationID;
+
+    U32 bounds = U32(arg(3));
+    const int seq_start = int(bounds.v[2u * row]);
+    const int seq_end = int(bounds.v[2u * row + 1u]);
+    const uint lo = uint(half_window > 0u ? max(seq_start, int(row) - int(half_window)) : seq_start);
+    const uint hi = uint(half_window > 0u ? min(seq_end, int(row) + int(half_window) + 1) : seq_end);
+
+    U32 qbuf = U32(arg(0) + 2u * ((uint64_t(row) * uint64_t(n_head) + uint64_t(h)) * 72u));
+    const vec2 q0 = unpackHalf2x16(qbuf.v[lane]);
+    const bool has_b = lane < 4u;
+    const vec2 q1 = has_b ? unpackHalf2x16(qbuf.v[32u + lane]) : vec2(0.0);
+
+    vec2 acc0 = vec2(0.0);
+    vec2 acc1 = vec2(0.0);
+    float mx = -1.0 / 0.0;
+    float sum = 0.0;
+
+    const uint kstride2 = (kvh * 72u) / 2u;
+    U32 kbuf = U32(arg(1) + 2u * uint64_t(kv) * 72u);
+    U32 vbuf = U32(arg(2) + 2u * uint64_t(kv) * 72u);
+
+    for (uint k = lo; k < hi; k++) {
+        const vec2 k0 = unpackHalf2x16(kbuf.v[k * kstride2 + lane]);
+        const vec2 k1 = has_b ? unpackHalf2x16(kbuf.v[k * kstride2 + 32u + lane]) : vec2(0.0);
+        const float score = subgroupAdd(dot(q0, k0) + dot(q1, k1));
+        const float new_mx = max(mx, score);
+        const float alpha = mx == (-1.0 / 0.0) ? 0.0 : exp(mx - new_mx);
+        const float p = exp(score - new_mx);
+        sum = sum * alpha + p;
+        mx = new_mx;
+        const vec2 v0 = unpackHalf2x16(vbuf.v[k * kstride2 + lane]);
+        acc0 = acc0 * alpha + p * v0;
+        if (has_b) {
+            const vec2 v1 = unpackHalf2x16(vbuf.v[k * kstride2 + 32u + lane]);
+            acc1 = acc1 * alpha + p * v1;
+        }
+    }
+
+    const float inv = sum > 0.0 ? (1.0 / sum) : 0.0;
+    const vec2 res0 = acc0 * inv;
+    const vec2 res1 = acc1 * inv;
+    const uint64_t out_off = (uint64_t(row) * uint64_t(n_head) + uint64_t(h)) * 72u;
+    if (want_f32 == 0u) {
+        U32 outb = U32(arg(4) + 2u * out_off);
+        outb.v[lane] = uint(bf16_bits(res0.x)) | (uint(bf16_bits(res0.y)) << 16u);
+        if (has_b) {
+            outb.v[32u + lane] = uint(bf16_bits(res1.x)) | (uint(bf16_bits(res1.y)) << 16u);
+        }
+    } else {
+        F32 outf = F32(arg(5) + 4u * out_off);
+        outf.v[2u * lane] = res0.x;
+        outf.v[2u * lane + 1u] = res0.y;
+        if (has_b) {
+            outf.v[64u + 2u * lane] = res1.x;
+            outf.v[64u + 2u * lane + 1u] = res1.y;
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 12. Scalar 16x16 tiled F32 GEMM for arbitrary K % 16 == 0 (e.g. MedGemma 2
+//     26B-A4B vision ffn_down with K = 4304 in F16/BF16/F32).
+// Grid: (ceil(N / 16), ceil(M / 16), 1), 256 threads.
+// Buffers: 0 X (F32 [M, K]), 1 W (F16/BF16/F32 [N, K]), 2 Y (F32 [M, N]).
+// Params:  3 K, 4 N, 5 M.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_eg2_sgemm_k16_f16) || defined(KERNEL_eg2_sgemm_k16_bf16) || defined(KERNEL_eg2_sgemm_k16_f32)
+shared float sk16_a[16][16];
+shared float sk16_b[16][16];
+
+void main() {
+    const uint K = arg_u32(3), N = arg_u32(4), M = arg_u32(5);
+    const uint tid = gl_LocalInvocationIndex;
+    const uint lr = tid >> 4u;
+    const uint lc = tid & 15u;
+    const uint row = gl_WorkGroupID.y * 16u + lr;
+    const uint col = gl_WorkGroupID.x * 16u + lc;
+
+    const uint64_t X_row_addr = arg(0) + 4u * uint64_t(row) * uint64_t(K);
+#if defined(KERNEL_eg2_sgemm_k16_f32)
+    const uint64_t W_col_addr = arg(1) + 4u * uint64_t(col) * uint64_t(K);
+#else
+    const uint64_t W_col_addr = arg(1) + 2u * uint64_t(col) * uint64_t(K);
+#endif
+    float acc = 0.0;
+
+    for (uint k0 = 0u; k0 < K; k0 += 16u) {
+        sk16_a[lr][lc] = (row < M && k0 + lc < K)
+            ? F32(X_row_addr).v[k0 + lc]
+            : 0.0;
+        float wv = 0.0;
+        if (col < N && k0 + lr < K) {
+            const uint wi = k0 + lr;
+#if defined(KERNEL_eg2_sgemm_k16_f16)
+            wv = unpackHalf2x16(uint(U16(W_col_addr).v[wi])).x;
+#elif defined(KERNEL_eg2_sgemm_k16_bf16)
+            wv = bf16_value(U16(W_col_addr).v[wi]);
+#else
+            wv = F32(W_col_addr).v[wi];
+#endif
+        }
+        sk16_b[lr][lc] = wv;
+        barrier();
+        [[unroll]] for (uint kk = 0u; kk < 16u; kk++) {
+            acc += sk16_a[lr][kk] * sk16_b[kk][lc];
+        }
+        barrier();
+    }
+
+    if (row < M && col < N) {
+        F32(arg(2) + 4u * uint64_t(row) * uint64_t(N)).v[col] = acc;
+    }
+}
+#endif

@@ -1024,6 +1024,26 @@ fn gather_kernels_match_dequant() {
     }
 }
 
+/// Vulkan GEMV kernels declare their weight and activation inputs `readonly`
+/// (`NonWritable`), so the Rust wrapper must reject an output that overlaps
+/// either the activation vector or a weight component.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemv_quant_rejects_aliased_output() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(19);
+    let (w, _) = random_quant_q8(&ctx, &mut rng, 1, GROUP_SIZE);
+    let x = Tensor::zeros(&ctx, &[GROUP_SIZE], DType::BF16).expect("x");
+    let y_from_x = x.view(0, &[1]).expect("view x");
+    let y_from_scales = w.scales.view(0, &[1]).expect("view scales");
+    let pass = ctx.begin().expect("pass");
+    assert!(gemv_quant(&ctx, &pass, &w, &x, &y_from_x).is_err());
+    assert!(gemv_quant(&ctx, &pass, &w, &x, &y_from_scales).is_err());
+    // Empty views inside another tensor must not be treated as overlapping.
+    let empty_in_x = x.view(4, &[0]).expect("empty view");
+    assert!(crate::kernels::ensure_disjoint(&empty_in_x, &x, "empty").is_ok());
+}
+
 /// Effective bandwidth of the dense Q4 GEMV alone: eight distinct 144 MiB
 /// matrices per pass (1.1 GiB, well past the system cache), best of several
 /// passes. Compare with `memory_bandwidth_probe` (raw peak) and the decode

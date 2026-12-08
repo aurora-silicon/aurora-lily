@@ -90,6 +90,7 @@ fn small() -> Config {
     c.swa = vec![true, false];
     c.n_head_kv = vec![8, 2];
     c.k_rot = vec![128, 64];
+    c.kv_source = vec![0, 1];
     c.window = 64;
     c
 }
@@ -194,6 +195,25 @@ fn wide_verify_scratch_sizes_match_row_ceiling() {
     assert!(
         Scratch::new_with_verify(&ctx, &cfg, 64, 256, WIDE_VERIFY_ROWS + 1).is_err()
     );
+}
+
+#[test]
+fn non_causal_vision_ring_slots_match_state_allocation() {
+    use crate::gemma4::model::{
+        MAX_RUN_ROWS, ring_slots_for, session_bytes_with_ring, session_peak_with_ring,
+    };
+    let ctx = MetalContext::new().unwrap();
+    let cfg = small();
+    assert!(cfg.vision_non_causal());
+    let ring = ring_slots_for(&cfg, true);
+    assert_eq!(ring, cfg.window + MAX_RUN_ROWS);
+    let st = Gemma4State::new_with_ring(&ctx, &cfg, 32, 128, ring).unwrap();
+    assert_eq!(st.bytes() as u64, session_bytes_with_ring(&cfg, 32, 0, ring));
+    assert!(session_peak_with_ring(&cfg, 32, 1, ring) > st.bytes() as u64);
+
+    let e4b = Config::gemma4_e4b();
+    assert!(!e4b.vision_non_causal());
+    assert_eq!(ring_slots_for(&e4b, true), e4b.window + PREFILL_ROWS);
 }
 
 // ---------------------------------------------------------------------------

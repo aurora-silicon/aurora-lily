@@ -102,6 +102,10 @@ pub struct Part {
     pub text: Option<String>,
     #[serde(default)]
     pub image_url: Option<ImageUrl>,
+    #[serde(default)]
+    pub input_audio: Option<InputAudio>,
+    #[serde(default)]
+    pub audio_url: Option<ImageUrl>,
 }
 
 /// One piece of a message's content, in order.
@@ -110,12 +114,18 @@ pub enum ContentItem {
     Text(String),
     /// The image's URL as sent (a data URI, or something to refuse).
     Image(String),
+    /// Audio payload (base64 or `data:audio/...;base64,...` URI) with optional format.
+    Audio {
+        data: String,
+        format: Option<String>,
+    },
 }
 
 impl Content {
-    /// The content as ordered items: text parts (`text`, `input_text`) and
+    /// The content as ordered items: text parts (`text`, `input_text`),
     /// image parts (`image_url` with `image_url: {url}` or a string,
-    /// `input_image` with `image_url` as a string).
+    /// `input_image` with `image_url` as a string), and audio parts
+    /// (`input_audio` with `input_audio: {data, format}`, `audio_url`).
     pub(super) fn into_items(self) -> Result<Vec<ContentItem>> {
         match self {
             Self::Text(t) => Ok(vec![ContentItem::Text(t)]),
@@ -135,9 +145,33 @@ impl Content {
                             })?;
                             out.push(ContentItem::Image(url.url().to_owned()));
                         }
+                        "input_audio" => {
+                            let audio = part.input_audio.with_context(|| {
+                                format!(
+                                    "content part type {:?} has no input_audio",
+                                    part.kind
+                                )
+                            })?;
+                            out.push(ContentItem::Audio {
+                                data: audio.data,
+                                format: audio.format,
+                            });
+                        }
+                        "audio_url" => {
+                            let url = part.audio_url.with_context(|| {
+                                format!(
+                                    "content part type {:?} has no audio_url",
+                                    part.kind
+                                )
+                            })?;
+                            out.push(ContentItem::Audio {
+                                data: url.url().to_owned(),
+                                format: None,
+                            });
+                        }
                         other => bail!(
                             "content part type {other:?} is not supported (text, input_text, \
-                             image_url and input_image)"
+                             image_url, input_image, input_audio and audio_url)"
                         ),
                     }
                 }
@@ -148,9 +182,9 @@ impl Content {
 }
 
 /// The items as the chat template takes them: one flat string when there is
-/// no image (byte-identical to the text-only rendering), otherwise the list
-/// of `{type: "text", text}` and `{type: "image"}` objects in order, from
-/// which the template writes the vision markers where the image sits.
+/// no image or audio (byte-identical to the text-only rendering), otherwise
+/// the list of `{type: "text", text}`, `{type: "image"}`, and `{type: "audio"}`
+/// objects in order, from which the template writes the media markers.
 pub(super) fn template_content(items: Vec<ContentItem>) -> Value {
     if items.iter().all(|i| matches!(i, ContentItem::Text(_))) {
         let mut out = String::new();
@@ -169,29 +203,45 @@ pub(super) fn template_content(items: Vec<ContentItem>) -> Value {
                     serde_json::json!({"type": "text", "text": text})
                 }
                 ContentItem::Image(_) => serde_json::json!({"type": "image"}),
+                ContentItem::Audio { .. } => serde_json::json!({"type": "audio"}),
             })
             .collect(),
     )
 }
 
-/// What the server accepts as images: the preprocessing limits, whether the
-/// tower is there to run them at all (`Err` carries the reason a request with
-/// an image is refused), and the memo of images already seen. There is no
-/// limit on how many images a request carries: agent clients resend the whole
-/// history every turn, and the context is the only real bound.
+/// Which multimodal preprocessing & placeholder convention the loaded model uses.
+#[derive(Debug, Clone, Default)]
+pub enum MediaMode {
+    /// Qwen4 / Qwen3.8-VL (`<|vision_start|><|image_pad|><|vision_end|>`).
+    #[default]
+    Qwen4,
+    /// Gemma 4 / MedGemma 2 (`gemma4v` vision + optional `gemma4a` audio).
+    Gemma4 {
+        vision: Option<Box<VisionConfig>>,
+        audio: Option<Box<AudioConfig>>,
+    },
+}
+
+/// What the server accepts as images (and audio on Gemma 4): the preprocessing
+/// limits, whether the tower(s) are there to run them at all (`Err` carries
+/// the reason a request is refused), and the memo of images already seen.
 #[derive(Debug, Clone)]
 pub struct ImagePolicy {
     pub limits: ImageLimits,
     pub available: Result<(), String>,
+    pub audio_available: Result<(), String>,
+    pub mode: MediaMode,
     pub memo: Arc<ImageMemo>,
 }
 
 impl ImagePolicy {
-    /// No images at all, with `why` as the refusal.
+    /// No images or audio at all, with `why` as the refusal.
     pub fn unavailable(why: &str) -> Self {
         Self {
             limits: ImageLimits::default(),
             available: Err(why.to_owned()),
+            audio_available: Err(why.to_owned()),
+            mode: MediaMode::Qwen4,
             memo: Arc::default(),
         }
     }
@@ -423,6 +473,209 @@ pub fn expand_image_pads(
         }
     }
     Ok((out, spans))
+}
+
+/// Payload of one Gemma 4 / MedGemma 2 multimodal item (image or audio clip).
+#[derive(Debug, Clone)]
+pub enum Gemma4MediaPayload {
+    Image(crate::embeddinggemma2::media::VisionInput),
+    Audio(Vec<crate::embeddinggemma2::media::AudioMelChunk>),
+}
+
+/// One Gemma 4 / MedGemma 2 multimodal item with its expanded prompt span(s)
+/// and SHA-256 content digest for session caching.
+#[derive(Debug, Clone)]
+pub struct PreparedGemma4Media {
+    pub payload: Gemma4MediaPayload,
+    pub spans: Vec<crate::gemma4::MediaSpan>,
+    pub digest: [u8; 32],
+}
+
+/// Maximum visual soft tokens for a Gemma 4 image under `limits` (defaults to
+/// `MAX_SOFT_TOKENS = 1120` matching `llama.cpp`'s `dyn_size_target`, or honors
+/// a smaller `--image-max-pixels` cap).
+pub fn gemma4_image_max_soft(vcfg: &VisionConfig, limits: &ImageLimits) -> usize {
+    if limits.max_pixels == crate::qwen4exp::image::DEFAULT_MAX_PIXELS {
+        MAX_SOFT_TOKENS
+    } else {
+        let side = vcfg.patch_size * vcfg.merge_size;
+        let px_per_soft = (side * side).max(1);
+        (limits.max_pixels / px_per_soft).clamp(70, MAX_SOFT_TOKENS)
+    }
+}
+
+pub fn gemma4_image_digest(v: &crate::embeddinggemma2::media::VisionInput) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"gemma4v");
+    h.update(bytemuck::cast_slice(&v.patches));
+    h.update(&(v.grid_h as u64).to_le_bytes());
+    h.update(&(v.grid_w as u64).to_le_bytes());
+    h.update(&(v.soft_tokens as u64).to_le_bytes());
+    h.finish()
+}
+
+pub fn gemma4_audio_digest(
+    chunks: &[crate::embeddinggemma2::media::AudioMelChunk],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"gemma4a");
+    h.update(&(chunks.len() as u64).to_le_bytes());
+    for c in chunks {
+        h.update(&(c.n_frames as u64).to_le_bytes());
+        h.update(&(c.n_mel as u64).to_le_bytes());
+        h.update(&(c.n_out_tokens as u64).to_le_bytes());
+        h.update(bytemuck::cast_slice(&c.data));
+    }
+    h.finish()
+}
+
+/// Vocabulary token IDs Gemma 4 / MedGemma 2 uses for multimodal markers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gemma4PlaceholderIds {
+    pub boi: u32,
+    pub eoi: u32,
+    pub image_soft: u32,
+    pub boa: Option<u32>,
+    pub eoa: Option<u32>,
+    pub audio_soft: Option<u32>,
+    pub video_soft: Option<u32>,
+}
+
+impl Gemma4PlaceholderIds {
+    pub fn from_tokenizer(tokenizer: &Tokenizer) -> Option<Self> {
+        Some(Self {
+            boi: tokenizer.token_id("<|image>")?,
+            eoi: tokenizer.token_id("<image|>")?,
+            image_soft: tokenizer.token_id("<|image|>")?,
+            boa: tokenizer.token_id("<|audio>"),
+            eoa: tokenizer.token_id("<audio|>"),
+            audio_soft: tokenizer.token_id("<|audio|>"),
+            video_soft: tokenizer.token_id("<|video|>"),
+        })
+    }
+}
+
+/// Validates and expands Gemma 4 chat-template media markers:
+/// - `<|image|>` -> `<|image>` + `soft_tokens` × `<|image|>` + `<image|>`
+/// - `<|audio|>` -> per mel chunk: `<|audio>` + `n_soft` × `<|audio|>` + `<audio|>`
+///
+/// Refuses stray `<|image>`/`<image|>`/`<|audio>`/`<audio|>` markers and `<|video|>`.
+/// Populates `item.spans` on each element of `media` in prompt order.
+pub fn expand_gemma4_placeholders(
+    prompt: &[u32],
+    ids: &Gemma4PlaceholderIds,
+    media: &mut [PreparedGemma4Media],
+) -> Result<Vec<u32>> {
+    let count = |id: u32| prompt.iter().filter(|&&t| t == id).count();
+    let n_img =
+        media.iter().filter(|m| matches!(m.payload, Gemma4MediaPayload::Image(_))).count();
+    let n_aud =
+        media.iter().filter(|m| matches!(m.payload, Gemma4MediaPayload::Audio(_))).count();
+    ensure!(
+        count(ids.boi) == 0 && count(ids.eoi) == 0,
+        "the prompt carries stray <|image> or <image|> delimiter tokens"
+    );
+    if let Some(boa) = ids.boa {
+        ensure!(count(boa) == 0, "the prompt carries a stray <|audio> token");
+    }
+    if let Some(eoa) = ids.eoa {
+        ensure!(count(eoa) == 0, "the prompt carries a stray <audio|> token");
+    }
+    if let Some(video) = ids.video_soft {
+        ensure!(
+            count(video) == 0,
+            "the prompt carries a <|video|> token: video input is not supported"
+        );
+    }
+    let img_marks = count(ids.image_soft);
+    ensure!(
+        img_marks == n_img,
+        "the prompt carries {img_marks} <|image|> tokens for {n_img} images"
+    );
+    let aud_marks = ids.audio_soft.map_or(0, count);
+    ensure!(
+        aud_marks == n_aud,
+        "the prompt carries {aud_marks} <|audio|> tokens for {n_aud} audio clips"
+    );
+    if n_aud > 0 {
+        ensure!(
+            ids.boa.is_some() && ids.eoa.is_some() && ids.audio_soft.is_some(),
+            "this checkpoint's tokenizer lacks Gemma 4 audio placeholder tokens"
+        );
+    }
+
+    let extra: usize = media
+        .iter()
+        .map(|m| match &m.payload {
+            Gemma4MediaPayload::Image(v) => v.soft_tokens + 2,
+            Gemma4MediaPayload::Audio(chunks) => chunks
+                .iter()
+                .map(|c| {
+                    c.n_out_tokens
+                        .min(crate::embeddinggemma2::media::sscp_output_frames(c.n_frames))
+                        + 2
+                })
+                .sum(),
+        })
+        .sum();
+    let mut out = Vec::with_capacity(prompt.len() + extra);
+    let mut img_cursor = 0usize;
+    let mut aud_cursor = 0usize;
+    for &tok in prompt {
+        if tok == ids.image_soft {
+            while img_cursor < media.len()
+                && !matches!(media[img_cursor].payload, Gemma4MediaPayload::Image(_))
+            {
+                img_cursor += 1;
+            }
+            let item = &mut media[img_cursor];
+            img_cursor += 1;
+            let Gemma4MediaPayload::Image(v) = &item.payload else {
+                unreachable!()
+            };
+            out.push(ids.boi);
+            let start = out.len();
+            out.extend(std::iter::repeat_n(ids.image_soft, v.soft_tokens));
+            out.push(ids.eoi);
+            item.spans = vec![crate::gemma4::MediaSpan {
+                start,
+                len: v.soft_tokens,
+                non_causal: true,
+            }];
+        } else if Some(tok) == ids.audio_soft {
+            while aud_cursor < media.len()
+                && !matches!(media[aud_cursor].payload, Gemma4MediaPayload::Audio(_))
+            {
+                aud_cursor += 1;
+            }
+            let item = &mut media[aud_cursor];
+            aud_cursor += 1;
+            let Gemma4MediaPayload::Audio(chunks) = &item.payload else {
+                unreachable!()
+            };
+            let boa = ids.boa.expect("checked above");
+            let eoa = ids.eoa.expect("checked above");
+            let a_soft = ids.audio_soft.expect("checked above");
+            item.spans.clear();
+            for c in chunks {
+                let n_soft = c
+                    .n_out_tokens
+                    .min(crate::embeddinggemma2::media::sscp_output_frames(c.n_frames));
+                out.push(boa);
+                let start = out.len();
+                out.extend(std::iter::repeat_n(a_soft, n_soft));
+                out.push(eoa);
+                item.spans.push(crate::gemma4::MediaSpan {
+                    start,
+                    len: n_soft,
+                    non_causal: false,
+                });
+            }
+        } else {
+            out.push(tok);
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -794,8 +1047,11 @@ pub struct Prepared {
     /// the room the prompt leaves in the context (for the log).
     pub clamped_from: Option<usize>,
     /// The request's images in prompt order, preprocessed; their spans are
-    /// runs of `<|image_pad|>` in `prompt`. Empty for text.
+    /// runs of `<|image_pad|>` in `prompt`. Empty for text and Gemma 4.
     pub images: Vec<PreparedImage>,
+    /// Gemma 4 / MedGemma 2 multimodal items (images and audio clips) in
+    /// prompt order; empty for text and Qwen4.
+    pub gemma4_media: Vec<PreparedGemma4Media>,
     /// Images decoded on the connection thread, the ones the memo did not
     /// know (for the log).
     pub images_decoded: usize,
@@ -1063,6 +1319,7 @@ pub fn prepare_chat(
 
     let mut messages = Vec::with_capacity(request.messages.len());
     let mut prepared_images: Vec<PreparedImage> = Vec::new();
+    let mut gemma4_media: Vec<PreparedGemma4Media> = Vec::new();
     let mut grids: Vec<(usize, usize)> = Vec::new();
     let mut images_decoded = 0;
     for (index, mut message) in request.messages.into_iter().enumerate() {
@@ -1083,25 +1340,95 @@ pub fn prepare_chat(
                 message.role
             );
         }
-        for item in &mut items {
-            let ContentItem::Image(url) = item else { continue };
-            let k = prepared_images.len() + 1;
-            let (pixels, identity) = prepare_image(std::mem::take(url), k, images)?;
-            if matches!(pixels, ImagePixels::Ready(_)) {
-                images_decoded += 1;
+        if items.iter().any(|i| matches!(i, ContentItem::Audio { .. })) {
+            if let Err(why) = &images.audio_available {
+                bail!("message {index} carries audio: {why}");
             }
-            grids.push((identity.grid_h, identity.grid_w));
-            // The span is filled in after tokenisation.
-            prepared_images.push(PreparedImage {
-                pixels,
-                span: ImageSpan {
-                    start: 0,
-                    len: 0,
-                    grid_h: identity.grid_h,
-                    grid_w: identity.grid_w,
+            ensure!(
+                message.role == "user",
+                "message {index}: audio is accepted in user messages only (got role {:?})",
+                message.role
+            );
+        }
+        for item in &mut items {
+            match item {
+                ContentItem::Text(_) => {}
+                ContentItem::Image(url) => match &images.mode {
+                    MediaMode::Qwen4 => {
+                        let k = prepared_images.len() + 1;
+                        let (pixels, identity) =
+                            prepare_image(std::mem::take(url), k, images)?;
+                        if matches!(pixels, ImagePixels::Ready(_)) {
+                            images_decoded += 1;
+                        }
+                        grids.push((identity.grid_h, identity.grid_w));
+                        // The span is filled in after tokenisation.
+                        prepared_images.push(PreparedImage {
+                            pixels,
+                            span: ImageSpan {
+                                start: 0,
+                                len: 0,
+                                grid_h: identity.grid_h,
+                                grid_w: identity.grid_w,
+                            },
+                            digest: identity.digest,
+                        });
+                    }
+                    MediaMode::Gemma4 { vision, .. } => {
+                        let vcfg = vision.as_deref().with_context(|| {
+                            format!(
+                                "message {index}: loaded mmproj carries no vision encoder"
+                            )
+                        })?;
+                        let k = gemma4_media.len() + 1;
+                        let data = parse_embedding_image_data_uri(url)
+                            .with_context(|| format!("image {k}"))?;
+                        let max_soft = gemma4_image_max_soft(vcfg, &images.limits);
+                        let v = preprocess_image_bytes(
+                            &data.bytes,
+                            &images.limits,
+                            vcfg,
+                            max_soft,
+                            Some(70),
+                        )
+                        .with_context(|| format!("image {k} ({})", data.media_type))?;
+                        let digest = gemma4_image_digest(&v);
+                        images_decoded += 1;
+                        gemma4_media.push(PreparedGemma4Media {
+                            payload: Gemma4MediaPayload::Image(v),
+                            spans: Vec::new(),
+                            digest,
+                        });
+                    }
                 },
-                digest: identity.digest,
-            });
+                ContentItem::Audio { data, format } => match &images.mode {
+                    MediaMode::Qwen4 => {
+                        bail!("message {index}: audio is not supported by this model");
+                    }
+                    MediaMode::Gemma4 { audio, .. } => {
+                        let acfg = audio.as_deref().with_context(|| {
+                            format!(
+                                "message {index}: loaded mmproj carries no audio encoder"
+                            )
+                        })?;
+                        let k = gemma4_media.len() + 1;
+                        let raw = decode_audio_input(data, format.as_deref())
+                            .with_context(|| format!("audio {k}"))?;
+                        let pcm = decode_audio_pcm16k(&raw)
+                            .with_context(|| format!("decoding audio {k}"))?;
+                        let chunks = compute_gemma4a_log_mel(&pcm, acfg)
+                            .with_context(|| format!("audio {k} mel spectrogram"))?;
+                        ensure!(!chunks.is_empty(), "audio {k} produced zero mel frames");
+                        let digest = gemma4_audio_digest(&chunks);
+                        images_decoded += 1;
+                        gemma4_media.push(PreparedGemma4Media {
+                            payload: Gemma4MediaPayload::Audio(chunks),
+                            spans: Vec::new(),
+                            digest,
+                        });
+                    }
+                },
+            }
         }
         messages.push(template_message(index, message, template_content(items))?);
     }
@@ -1123,19 +1450,30 @@ pub fn prepare_chat(
             preserve_thinking,
         })
         .context("rendering the chat template")?;
-    match PlaceholderIds::from_tokenizer(tokenizer) {
-        Some(ids) if grids.is_empty() => check_placeholders(&prompt, &ids, 0)?,
-        Some(ids) => {
-            let (expanded, spans) = expand_image_pads(&prompt, &ids, &grids)?;
-            prompt = expanded;
-            for (image, span) in prepared_images.iter_mut().zip(spans) {
-                image.span = span;
+    match &images.mode {
+        MediaMode::Qwen4 => match PlaceholderIds::from_tokenizer(tokenizer) {
+            Some(ids) if grids.is_empty() => check_placeholders(&prompt, &ids, 0)?,
+            Some(ids) => {
+                let (expanded, spans) = expand_image_pads(&prompt, &ids, &grids)?;
+                prompt = expanded;
+                for (image, span) in prepared_images.iter_mut().zip(spans) {
+                    image.span = span;
+                }
             }
-        }
-        None => ensure!(
-            prepared_images.is_empty(),
-            "this checkpoint's tokenizer has no image placeholder token"
-        ),
+            None => ensure!(
+                prepared_images.is_empty(),
+                "this checkpoint's tokenizer has no image placeholder token"
+            ),
+        },
+        MediaMode::Gemma4 { .. } => match Gemma4PlaceholderIds::from_tokenizer(tokenizer) {
+            Some(ids) => {
+                prompt = expand_gemma4_placeholders(&prompt, &ids, &mut gemma4_media)?;
+            }
+            None => ensure!(
+                gemma4_media.is_empty(),
+                "this checkpoint's tokenizer has no Gemma 4 media placeholder tokens"
+            ),
+        },
     }
     let budget = resolve_budget(
         prompt.len(),
@@ -1170,6 +1508,7 @@ pub fn prepare_chat(
         cache_key: request.prompt_cache_key,
         clamped_from: budget.clamped_from,
         images: prepared_images,
+        gemma4_media,
         images_decoded,
         prepare_secs: 0.0,
     })
@@ -1232,6 +1571,7 @@ pub fn prepare_completion(
         cache_key: request.prompt_cache_key,
         clamped_from: budget.clamped_from,
         images: Vec::new(),
+        gemma4_media: Vec::new(),
         images_decoded: 0,
         prepare_secs: 0.0,
     })

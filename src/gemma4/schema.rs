@@ -25,14 +25,32 @@ pub const DENSE_TYPES: &[GgmlType] = &[
     GgmlType::Iq2S,
 ];
 /// The embedding (also the head, through the GEMVs).
-pub const EMBED_TYPES: &[GgmlType] =
-    &[GgmlType::Q8_0, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q4K];
+pub const EMBED_TYPES: &[GgmlType] = &[
+    GgmlType::Q8_0,
+    GgmlType::Q5K,
+    GgmlType::Q6K,
+    GgmlType::Q4K,
+    GgmlType::Bf16,
+];
 /// The routed experts' gate/up: the decode kernel's types that the grouped
 /// prompt GEMM also takes.
-pub const GATE_UP_TYPES: &[GgmlType] =
-    &[GgmlType::Q8_0, GgmlType::Q5K, GgmlType::Iq2Xxs, GgmlType::Iq2S];
+pub const GATE_UP_TYPES: &[GgmlType] = &[
+    GgmlType::Q8_0,
+    GgmlType::Q5K,
+    GgmlType::Q6K,
+    GgmlType::Q4K,
+    GgmlType::Iq2Xxs,
+    GgmlType::Iq2S,
+    GgmlType::Bf16,
+];
 /// The routed experts' down projection, likewise.
-pub const DOWN_TYPES: &[GgmlType] = &[GgmlType::Q8_0, GgmlType::Iq4Nl];
+pub const DOWN_TYPES: &[GgmlType] = &[
+    GgmlType::Q8_0,
+    GgmlType::Iq4Nl,
+    GgmlType::Q5_0,
+    GgmlType::Q5_1,
+    GgmlType::Bf16,
+];
 /// Norm weights, scales, the router and the RoPE factors.
 pub const F32: &[GgmlType] = &[GgmlType::F32];
 
@@ -63,36 +81,63 @@ pub fn target(cfg: &Config) -> Vec<Expect> {
         t("output_norm.weight".into(), &[h], F32),
         t("rope_freqs.weight".into(), &[cfg.head_dim / 2], F32),
     ];
+    if cfg.has_ple() {
+        let total_ple = cfg.ple_dim * cfg.n_layer;
+        out.extend([
+            t("per_layer_token_embd.weight".into(), &[total_ple, cfg.vocab], EMBED_TYPES),
+            t("per_layer_model_proj.weight".into(), &[h, total_ple], DENSE_TYPES),
+            t("per_layer_proj_norm.weight".into(), &[cfg.ple_dim], F32),
+        ]);
+    }
     for il in 0..cfg.n_layer {
         let n = |s: &str| format!("blk.{il}.{s}");
         let (qw, kw, d) = (cfg.q_width(il), cfg.kv_width(il), cfg.head_dim_of(il));
-        let mut v = t(n("attn_v.weight"), &[h, kw], DENSE_TYPES);
-        v.optional = !cfg.swa[il];
         out.extend([
             t(n("attn_norm.weight"), &[h], F32),
             t(n("attn_q.weight"), &[h, qw], DENSE_TYPES),
-            t(n("attn_k.weight"), &[h, kw], DENSE_TYPES),
-            v,
-            t(n("attn_output.weight"), &[qw, h], DENSE_TYPES),
             t(n("attn_q_norm.weight"), &[d], F32),
-            t(n("attn_k_norm.weight"), &[d], F32),
+        ]);
+        if cfg.has_kv(il) {
+            let mut v = t(n("attn_v.weight"), &[h, kw], DENSE_TYPES);
+            v.optional = !cfg.swa[il];
+            out.extend([
+                t(n("attn_k.weight"), &[h, kw], DENSE_TYPES),
+                v,
+                t(n("attn_k_norm.weight"), &[d], F32),
+            ]);
+        }
+        out.extend([
+            t(n("attn_output.weight"), &[qw, h], DENSE_TYPES),
             t(n("post_attention_norm.weight"), &[h], F32),
             t(n("ffn_norm.weight"), &[h], F32),
             t(n("ffn_gate.weight"), &[h, cfg.ff], DENSE_TYPES),
             t(n("ffn_up.weight"), &[h, cfg.ff], DENSE_TYPES),
             t(n("ffn_down.weight"), &[cfg.ff, h], DENSE_TYPES),
-            t(n("post_ffw_norm_1.weight"), &[h], F32),
-            t(n("ffn_gate_inp.weight"), &[h, e], F32),
-            t(n("ffn_gate_inp.scale"), &[h], F32),
-            t(n("pre_ffw_norm_2.weight"), &[h], F32),
-            // Per expert its ff_expert gate rows, then its ff_expert up rows.
-            t(n("ffn_gate_up_exps.weight"), &[h, 2 * cfg.ff_expert, e], GATE_UP_TYPES),
-            t(n("ffn_down_exps.weight"), &[cfg.ff_expert, h, e], DOWN_TYPES),
-            t(n("ffn_down_exps.scale"), &[e], F32),
-            t(n("post_ffw_norm_2.weight"), &[h], F32),
-            t(n("post_ffw_norm.weight"), &[h], F32),
-            t(n("layer_output_scale.weight"), &[1], F32),
         ]);
+        if cfg.is_moe() {
+            out.extend([
+                t(n("post_ffw_norm_1.weight"), &[h], F32),
+                t(n("ffn_gate_inp.weight"), &[h, e], F32),
+                t(n("ffn_gate_inp.scale"), &[h], F32),
+                t(n("pre_ffw_norm_2.weight"), &[h], F32),
+                // Per expert its ff_expert gate rows, then its ff_expert up rows.
+                t(n("ffn_gate_up_exps.weight"), &[h, 2 * cfg.ff_expert, e], GATE_UP_TYPES),
+                t(n("ffn_down_exps.weight"), &[cfg.ff_expert, h, e], DOWN_TYPES),
+                t(n("ffn_down_exps.scale"), &[e], F32),
+                t(n("post_ffw_norm_2.weight"), &[h], F32),
+            ]);
+        }
+        out.push(t(n("post_ffw_norm.weight"), &[h], F32));
+        if cfg.has_ple() {
+            out.extend([
+                t(n("inp_gate.weight"), &[h, cfg.ple_dim], DENSE_TYPES),
+                t(n("proj.weight"), &[cfg.ple_dim, h], DENSE_TYPES),
+                t(n("post_norm.weight"), &[h], F32),
+            ]);
+        }
+        let mut scale = t(n("layer_output_scale.weight"), &[1], F32);
+        scale.optional = true;
+        out.push(scale);
     }
     out
 }

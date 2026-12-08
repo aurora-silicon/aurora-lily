@@ -17,6 +17,7 @@ use super::model::{
 };
 use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
+    VisionMode, VisionTower,
 };
 use crate::kernels::sample::{SamplingParams, sample_f32, sample_spec_f32, samples};
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
@@ -345,7 +346,12 @@ impl Gemma4Model {
     /// one global layer's K and V that `ensure_capacity` holds twice while
     /// it replaces them (the old ones are freed layer by layer).
     pub fn session_peak(&self, capacity: usize, checkpoints: usize) -> u64 {
-        super::model::session_peak(&self.cfg, capacity, checkpoints)
+        super::model::session_peak_with_ring(
+            &self.cfg,
+            capacity,
+            checkpoints,
+            self.swa_ring_slots,
+        )
     }
 
     /// The longest context (a multiple of 256 tokens) whose session's peak
@@ -361,7 +367,8 @@ impl Gemma4Model {
         checkpoints: usize,
     ) -> Result<usize> {
         let room = limit.saturating_sub(allocated);
-        let context = fit_tokens(&self.cfg, room, checkpoints);
+        let context =
+            fit_tokens_with_ring(&self.cfg, room, checkpoints, self.swa_ring_slots);
         ensure!(
             context >= 4096,
             "--memory-limit-gb {:.1} leaves {:.2} GB after {:.1} GB of weights and scratch: a context \
@@ -390,12 +397,24 @@ pub(crate) fn partial_bytes_per_token(cfg: &super::config::Config) -> u64 {
 /// MAX_SEQ) whose session at its peak (`session_peak` at `capacity_cap` of
 /// it, with `checkpoints` snapshots) and attention partials fit `room`
 /// bytes.
+#[cfg(test)]
 pub(crate) fn fit_tokens(
     cfg: &super::config::Config,
     room: u64,
     checkpoints: usize,
 ) -> usize {
-    let peak = |c: usize| super::model::session_peak(cfg, c, checkpoints);
+    fit_tokens_with_ring(cfg, room, checkpoints, super::model::ring_slots(cfg))
+}
+
+pub(crate) fn fit_tokens_with_ring(
+    cfg: &super::config::Config,
+    room: u64,
+    checkpoints: usize,
+    swa_ring_slots: usize,
+) -> usize {
+    let peak = |c: usize| {
+        super::model::session_peak_with_ring(cfg, c, checkpoints, swa_ring_slots)
+    };
     let per_token = (peak(256) - peak(0)) / 256 + partial_bytes_per_token(cfg);
     let rows = room.saturating_sub(peak(0)) / per_token.max(1);
     let context = (rows as usize).saturating_sub(LOOKAHEAD) / 256 * 256;
@@ -433,8 +452,33 @@ impl LanguageModel for Gemma4Model {
 
     const MODEL_ID: &'static str = "gemma-4-26b-a4b";
 
+    fn served_id(path: &Path) -> &'static str {
+        let Ok(g) = crate::gguf::Gguf::open(path) else {
+            return Self::MODEL_ID;
+        };
+        let name = g.str("general.name").unwrap_or("").to_ascii_lowercase();
+        let ple_dim = g.u64("gemma4.embedding_length_per_layer_input").unwrap_or(0);
+        let is_med = name.contains("medgemma");
+        if ple_dim > 0 {
+            if is_med { "medgemma-2-e4b-it" } else { "gemma-4-e4b" }
+        } else if is_med {
+            "medgemma-2-26b-a4b-it"
+        } else {
+            Self::MODEL_ID
+        }
+    }
+
     fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
-        let mut model = Gemma4Model::load(ctx, path)?;
+        ensure!(
+            options.mmproj.is_none() || options.vision != VisionMode::Off,
+            "--mmproj cannot be combined with --vision off"
+        );
+        let mut model = Gemma4Model::load_with_mmproj(
+            ctx,
+            path,
+            options.mmproj.as_deref(),
+            options.vision != VisionMode::Off,
+        )?;
         model.memory_limit = options.memory_limit;
         if options.mtp_drafts > 0 {
             let wide_ok = wide_verify_ok(
@@ -701,7 +745,7 @@ impl LanguageModel for Gemma4Model {
     /// The global layers' f16 K and V per token (the sliding-window rings
     /// are a fixed size).
     fn bytes_per_token(&self) -> usize {
-        (0..self.cfg.n_layer)
+        (0..self.cfg.n_kv_layers())
             .filter(|&il| !self.cfg.swa[il])
             .map(|il| 2 * (self.cfg.k_cache_width(il) + self.cfg.kv_width(il)))
             .sum()
@@ -710,9 +754,9 @@ impl LanguageModel for Gemma4Model {
     /// One session's sliding-window rings: the tiers' budgets are well
     /// below the server's Qwen-sized floor.
     fn cache_budget_floor(&self) -> Option<usize> {
-        let slots = super::model::ring_slots(&self.cfg);
+        let slots = self.swa_ring_slots;
         Some(
-            (0..self.cfg.n_layer)
+            (0..self.cfg.n_kv_layers())
                 .filter(|&il| self.cfg.swa[il])
                 .map(|il| {
                     2 * slots * (self.cfg.k_cache_width(il) + self.cfg.kv_width(il))
@@ -724,7 +768,30 @@ impl LanguageModel for Gemma4Model {
     /// The global layers' caches for `capacity` tokens, the rings, and
     /// `checkpoints` snapshots of the rings' windows.
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
-        Some(super::model::session_bytes(&self.cfg, capacity, checkpoints))
+        Some(super::model::session_bytes_with_ring(
+            &self.cfg,
+            capacity,
+            checkpoints,
+            self.swa_ring_slots,
+        ))
+    }
+
+    fn vision_tower(&self) -> Option<VisionTower> {
+        let mm = self.mmproj.as_ref()?;
+        let vcfg = mm.cfg.vision.as_ref()?;
+        let bytes = mm.weight_buffers().iter().map(|b| b.length()).sum();
+        Some(VisionTower::Loaded { bytes, blocks: vcfg.n_layer })
+    }
+
+    fn audio_tower(&self) -> Option<VisionTower> {
+        let mm = self.mmproj.as_ref()?;
+        let acfg = mm.cfg.audio.as_ref()?;
+        let bytes = if mm.cfg.vision.is_some() {
+            0
+        } else {
+            mm.weight_buffers().iter().map(|b| b.length()).sum()
+        };
+        Some(VisionTower::Loaded { bytes, blocks: acfg.n_layer })
     }
 
     fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
@@ -771,8 +838,86 @@ impl LanguageModel for Gemma4Model {
         vision: Option<&crate::qwen4exp::VisionInput<'_>>,
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
-        ensure!(vision.is_none(), "lily serves Gemma 4 text-only");
+        ensure!(vision.is_none(), "Qwen4 vision input is not valid for Gemma 4");
         self.prefill_chunks(ctx, state, scratch, tokens, None, stop)
+    }
+
+    fn encode_gemma4_media(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Scratch,
+        media: &[crate::serve::api::PreparedGemma4Media],
+        reused: usize,
+    ) -> Result<Vec<(super::model::MediaSpan, Vec<f32>)>> {
+        use crate::serve::api::Gemma4MediaPayload;
+        let h = self.cfg.hidden;
+        let mut out: Vec<(super::model::MediaSpan, Vec<f32>)> = Vec::new();
+        let mut img_indices: Vec<usize> = Vec::new();
+        let mut img_refs: Vec<&crate::embeddinggemma2::media::VisionInput> = Vec::new();
+        for (idx, item) in media.iter().enumerate() {
+            if !item.spans.iter().any(|s| s.end() > reused) {
+                continue;
+            }
+            if let Gemma4MediaPayload::Image(v) = &item.payload {
+                img_indices.push(idx);
+                img_refs.push(v);
+            }
+        }
+        if !img_refs.is_empty() {
+            let all_embs = self.encode_vision(ctx, scratch, &img_refs)?;
+            let mut off = 0usize;
+            for idx in img_indices {
+                let span = media[idx].spans[0];
+                let len = span.len * h;
+                ensure!(
+                    off + len <= all_embs.len(),
+                    "vision encoder output truncated ({} + {} > {})",
+                    off,
+                    len,
+                    all_embs.len()
+                );
+                out.push((span, all_embs[off..off + len].to_vec()));
+                off += len;
+            }
+        }
+        for item in media {
+            if !item.spans.iter().any(|s| s.end() > reused) {
+                continue;
+            }
+            if let Gemma4MediaPayload::Audio(chunks) = &item.payload {
+                for (chunk, &span) in chunks.iter().zip(&item.spans) {
+                    if span.end() <= reused {
+                        continue;
+                    }
+                    let emb =
+                        self.encode_audio(ctx, scratch, std::slice::from_ref(chunk))?;
+                    ensure!(
+                        emb.len() == span.len * h,
+                        "audio encoder output len {} != {} * {}",
+                        emb.len(),
+                        span.len,
+                        h
+                    );
+                    out.push((span, emb));
+                }
+            }
+        }
+        out.sort_by_key(|(sp, _)| sp.start);
+        Ok(out)
+    }
+
+    fn prefill_until_media(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Gemma4State,
+        scratch: &mut Scratch,
+        tokens: &[u32],
+        media: &[(super::model::MediaSpan, &[f32])],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        ensure!(!tokens.is_empty(), "empty prefill");
+        state.ensure_capacity(ctx, state.pos + tokens.len())?;
+        self.prefill_with_media(ctx, state, scratch, tokens, media, false, None, stop)
     }
 
     fn prepare_step_inputs(

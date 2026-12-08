@@ -310,6 +310,8 @@ fn dispatch_q8_reg(
     names: &[&'static str; REG_MAX_M],
     (m, k, n): (usize, usize, usize),
 ) -> Result<()> {
+    crate::kernels::ensure_disjoint_quant(w, c, "skinny weight/output")?;
+    crate::kernels::ensure_disjoint(a, c, "skinny input/output")?;
     let (lanes_log2, rows) = crate::kernels::quant::rows_layout(w);
     let rows = if c.dtype() == DType::F32 { 2 } else { rows };
     let name = if rows == 1 { Q8_REG_FNS_R1[m - 1] } else { names[m - 1] };

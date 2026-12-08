@@ -82,9 +82,7 @@ fn bf16_round_vec(v: &[f32]) -> Vec<f32> {
 }
 
 fn gm_round_vec(v: &[f32]) -> Vec<f32> {
-    v.iter()
-        .map(|&x| f32::from_bits((x.to_bits().wrapping_add(0x8000)) & 0xffff_0000))
-        .collect()
+    bf16_round_vec(v)
 }
 
 fn f16_round_vec(v: &[f32]) -> Vec<f32> {

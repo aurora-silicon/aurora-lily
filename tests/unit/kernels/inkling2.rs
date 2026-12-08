@@ -1494,6 +1494,143 @@ fn attention_m8_split_rel_decode_matches_verify_across_split_boundaries() {
 }
 
 #[test]
+fn attention_m8_bq8_split_rel_matches_cpu_single_and_multi_tile() {
+    let ctx = ctx();
+    if !attention_m8_split_supported(&ctx) {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(329);
+    let (nh, nkv, hd, rel_len, ext, window) = (6, 2, 128, 16, 128, 256);
+    let (qk_clip, rel_clip_thr, lf, la) = (22.627_417f32, 4.0f32, 128, 0.1f32);
+    // Cover both single-tile (`chunk_keys == 64` at pos0=320) and multi-tile
+    // (`chunk_keys > 64` at pos0=2100, exercising the 2-tile rescale path) for
+    // `rows * (nh / nkv) <= 8` (`rows = 1 -> 3`, `rows = 2 -> 6`).
+    for (n_prefill, n_step) in [(320usize, 1usize), (320, 2), (2100, 1), (2100, 2)] {
+        let total = n_prefill + n_step;
+        let cap = total;
+        let k_all = f32s(&mut rng, total * nkv * hd, -1.0, 1.0);
+        let v_all = f32s(&mut rng, total * nkv * hd, -1.0, 1.0);
+        let q_step = f32s(&mut rng, n_step * nh * hd, -2.0, 2.0);
+        let q_clip = f32s(&mut rng, nh * hd, 0.5, 1.5);
+        let gate = f32s(&mut rng, n_step * nh * hd, -2.0, 2.0);
+        let r_step = f32s(&mut rng, n_step * nh * rel_len, -1.0, 1.0);
+        let rel_bias = f32s(&mut rng, ext * rel_len, -0.5, 0.5);
+        let rel_clip = f32s(&mut rng, nh * rel_len, 0.5, 1.5);
+        let sinks = f32s(&mut rng, n_step * nh, -0.5, 0.5);
+
+        let tk_cache = Tensor::zeros(&ctx, &[cap, nkv * hd], DType::F16).unwrap();
+        let tv_cache = Tensor::zeros(&ctx, &[cap, nkv * hd], DType::F16).unwrap();
+        let tk_in = Tensor::from_f32(&ctx, &k_all, &[total, nkv * hd]).unwrap();
+        let tv_in = Tensor::from_f32(&ctx, &v_all, &[total, nkv * hd]).unwrap();
+        let tq = Tensor::from_f32(&ctx, &q_step, &[n_step, nh * hd]).unwrap();
+        let tqc = Tensor::from_f32(&ctx, &q_clip, &[nh, hd]).unwrap();
+        let tgate = Tensor::from_f32(&ctx, &gate, &[n_step, nh * hd]).unwrap();
+        let tr = Tensor::from_f32(&ctx, &r_step, &[n_step, nh * rel_len]).unwrap();
+        let trc = Tensor::from_f32(&ctx, &rel_clip, &[nh, rel_len]).unwrap();
+        let tw_rb = QWeight {
+            t: Tensor::from_f32(&ctx, &rel_bias, &[ext, rel_len]).unwrap(),
+            ty: GgmlType::F32,
+            rows: ext,
+            cols: rel_len,
+            row_bytes: rel_len * 4,
+        };
+        let tsink = Tensor::from_f32(&ctx, &sinks, &[n_step, nh]).unwrap();
+        let tpart =
+            Tensor::zeros(&ctx, &[n_step, nh, ATTN_SPLIT_MAX_CHUNKS, 130], DType::F32).unwrap();
+        let tout = Tensor::zeros(&ctx, &[n_step, nh * hd], DType::F32).unwrap();
+
+        let pass = ctx.begin_concurrent().unwrap();
+        kv_store(&ctx, &pass, &tk_in, &tv_in, &tk_cache, &tv_cache, total, nkv * hd, 0, cap, false)
+            .unwrap();
+        pass.memory_barrier().unwrap();
+        attention_m8_split_rel(
+            &ctx,
+            &pass,
+            &tq,
+            &tk_cache,
+            &tv_cache,
+            &tr,
+            &tw_rb,
+            Some(&trc),
+            &tsink,
+            &tpart,
+            &tout,
+            Some(&tgate),
+            Some(&tqc),
+            n_step,
+            nh,
+            nkv,
+            n_prefill,
+            cap,
+            false,
+            window,
+            ext,
+            qk_clip,
+            rel_clip_thr,
+            lf,
+            la,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+
+        let k16: Vec<f32> = k_all.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect();
+        let v16: Vec<f32> = v_all.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect();
+        let mut exp = vec![0.0f32; n_step * nh * hd];
+        let pos_k: Vec<usize> = (0..total).collect();
+        for r in 0..n_step {
+            let pos_q = n_prefill + r;
+            let tau = cref::log_scale_tau(pos_q, lf, la);
+            for h in 0..nh {
+                let kh = h / (nh / nkv);
+                let k_head: Vec<f32> = (0..total)
+                    .flat_map(|t| k16[(t * nkv + kh) * hd..(t * nkv + kh + 1) * hd].iter().copied())
+                    .collect();
+                let v_head: Vec<f32> = (0..total)
+                    .flat_map(|t| v16[(t * nkv + kh) * hd..(t * nkv + kh + 1) * hd].iter().copied())
+                    .collect();
+                let q_raw = &q_step[(r * nh + h) * hd..(r * nh + h + 1) * hd];
+                let qv: Vec<f32> =
+                    cref::l2_clip(q_raw, Some(&q_clip[h * hd..(h + 1) * hd]), qk_clip)
+                        .into_iter()
+                        .map(|v| v * tau)
+                        .collect();
+                let r_raw = &r_step[(r * nh + h) * rel_len..(r * nh + h + 1) * rel_len];
+                let rv: Vec<f32> = cref::l2_clip(
+                    r_raw,
+                    Some(&rel_clip[h * rel_len..(h + 1) * rel_len]),
+                    rel_clip_thr,
+                )
+                .into_iter()
+                .map(|v| v * tau)
+                .collect();
+                let rt: Vec<f32> = (0..ext)
+                    .map(|d| {
+                        let b = &rel_bias[d * rel_len..(d + 1) * rel_len];
+                        rv.iter().zip(b).map(|(x, y)| x * y).sum::<f32>()
+                    })
+                    .collect();
+                let mut o = cref::rel_sink_attention(
+                    &qv,
+                    &k_head,
+                    &v_head,
+                    &rt,
+                    sinks[r * nh + h],
+                    pos_q,
+                    &pos_k,
+                    None,
+                );
+                let g_slice = &gate[(r * nh + h) * hd..(r * nh + h + 1) * hd];
+                for (oi, &gi) in o.iter_mut().zip(g_slice) {
+                    *oi /= 1.0 + (-gi).exp();
+                }
+                exp[(r * nh + h) * hd..(r * nh + h + 1) * hd].copy_from_slice(&o);
+            }
+        }
+        assert_close(&tout.to_f32().unwrap(), &exp, 5e-3, 5e-3);
+    }
+}
+
+#[test]
 fn attention_mu_split_matches_cpu_swa_and_global() {
     let ctx = ctx();
     if !ctx.matrix_units() {
@@ -3401,10 +3538,9 @@ fn sgemm_moe_m8_recovers_fp32_overflow() {
         assert_eq!(got_q8[r * qn], 0.0, "row {r} Q8_0 finite-operand overflow recovery failed");
     }
 
-    // Finite-operand NVFP4 K-step partial-sum overflow recovery on 32-row tile:
-    // K=128, scale=0x38 (0.5) & nibble=7 (12) -> w=6.0; x = 16x 2048.5 then
-    // 16x -2048.0 -> positive partial overflows FP16 (196656 > 65504) and FP32
-    // replay retains 6 * 16 * 0.5 = 48.0 (not 0.0 from FP16 rounding of 2048.5).
+    // NVFP4 FP16 operand overflow recovery on 32-row tile:
+    // K=128, scale=0x38 (0.5) & nibble=7 (12) -> w=6.0; x = [65536.0, -65537.0, 0...] ->
+    // 6.0 * (65536.0 - 65537.0) = -6.0 via FP32 replay (not NaN from FP16 overflow).
     let mut nv_raw = vec![0u8; qn * (qk / 64) * 36];
     nv_raw[0] = 0x38;
     nv_raw[1] = 0x38;
@@ -3414,10 +3550,8 @@ fn sgemm_moe_m8_recovers_fp32_overflow() {
     let w_nv = QWeight::from_bytes(&ctx, &nv_raw, GgmlType::Nvfp4, qk, qn).unwrap();
     let mut x_nv = vec![0.0f32; qrows * qk];
     for r in 0..qrows {
-        for c in 0..16 {
-            x_nv[r * qk + c] = 2048.5;
-            x_nv[r * qk + 16 + c] = -2048.0;
-        }
+        x_nv[r * qk] = 65536.0;
+        x_nv[r * qk + 1] = -65537.0;
     }
     let tx_nv = Tensor::from_f32(&ctx, &x_nv, &[qrows, qk]).unwrap();
     let y_nv = Tensor::zeros(&ctx, &[qrows, qn], DType::F32).unwrap();
@@ -3445,6 +3579,181 @@ fn sgemm_moe_m8_recovers_fp32_overflow() {
     });
     let got_nv = y_nv.to_f32().unwrap();
     for r in 0..qrows {
-        assert_eq!(got_nv[r * qn], 48.0, "row {r} NVFP4 partial-sum overflow recovery failed");
+        assert_eq!(got_nv[r * qn], -6.0, "row {r} NVFP4 operand overflow recovery failed");
     }
+}
+
+#[test]
+fn moe_grouped_sgemm_situ_f16_vec4_and_bf16_bm8_match_cpu() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_f16() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x1288_F164);
+    let (ne, k_exp, rows, h, ff) = (4usize, 2usize, 20usize, 320usize, 128usize);
+    let (beta, lb) = (4.0f32, 25.0f32);
+    let pairs = rows * k_exp;
+    for (gu_ty, dn_ty) in [
+        (GgmlType::Nvfp4, GgmlType::Nvfp4),
+        (GgmlType::Q8_0, GgmlType::Q8_0),
+    ] {
+        let gu_raw = random_moe_m8_blocks(&mut rng, gu_ty, ne * 2 * ff * h);
+        let dn_raw = random_moe_m8_blocks(&mut rng, dn_ty, ne * h * ff);
+        let mut gu_f32 = vec![0.0f32; ne * 2 * ff * h];
+        let mut dn_f32 = vec![0.0f32; ne * h * ff];
+        dequantize(gu_ty, &gu_raw, &mut gu_f32).unwrap();
+        dequantize(dn_ty, &dn_raw, &mut dn_f32).unwrap();
+        let w_gu = QWeight::from_bytes(&ctx, &gu_raw, gu_ty, h, ne * 2 * ff).unwrap();
+        let w_dn = QWeight::from_bytes(&ctx, &dn_raw, dn_ty, ff, ne * h).unwrap();
+
+        let x = f32s(&mut rng, rows * h, -0.5, 0.5);
+        let exp_ids: Vec<u32> = (0..pairs).map(|i| (i % ne) as u32).collect();
+        let exp_w: Vec<f32> = (0..pairs).map(|_| rng.gen_range(0.2..0.8)).collect();
+        let gu_sc = f32s(&mut rng, ne, 0.5, 1.5);
+        let dn_sc = f32s(&mut rng, ne, 0.5, 1.5);
+
+        let tx = Tensor::from_f32(&ctx, &x, &[rows, h]).unwrap();
+        let tids = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&exp_ids),
+            &[pairs],
+            DType::U32,
+        )
+        .unwrap();
+        let tw = Tensor::from_f32(&ctx, &exp_w, &[pairs]).unwrap();
+        let t_gsc = Tensor::from_f32(&ctx, &gu_sc, &[ne]).unwrap();
+        let t_dsc = Tensor::from_f32(&ctx, &dn_sc, &[ne]).unwrap();
+        let t_pairs = Tensor::zeros(&ctx, &[pairs], DType::U32).unwrap();
+        let max_tiles = pairs.div_ceil(32) + ne + 1;
+        let t_tiles = Tensor::zeros(&ctx, &[3 * max_tiles], DType::U32).unwrap();
+        let t_ntiles = Tensor::zeros(&ctx, &[12], DType::U32).unwrap();
+        let t_situ = Tensor::zeros(&ctx, &[pairs, ff], DType::F32).unwrap();
+        let t_down = Tensor::zeros(&ctx, &[pairs, h], DType::F32).unwrap();
+        let t_out = Tensor::zeros(&ctx, &[rows, h], DType::F32).unwrap();
+
+        run(&ctx, |p| {
+            moe_grouped_sgemm(
+                &ctx,
+                p,
+                &tx,
+                &w_gu,
+                Some(&t_gsc),
+                &w_dn,
+                Some(&t_dsc),
+                &tids,
+                &tw,
+                &t_pairs,
+                &t_tiles,
+                &t_ntiles,
+                &t_situ,
+                &t_down,
+                &t_out,
+                rows,
+                h,
+                ff,
+                ne,
+                k_exp,
+                beta,
+                lb,
+            )
+            .unwrap();
+        });
+
+        let hf = |v: f32| half::f16::from_f32(v.clamp(-65504.0, 65504.0)).to_f32();
+        let xh: Vec<f32> = x.iter().map(|&v| hf(v)).collect();
+        let guh: Vec<f32> = gu_f32.iter().map(|&v| hf(v)).collect();
+        let dnh: Vec<f32> = dn_f32.iter().map(|&v| hf(v)).collect();
+        let mut want = vec![0.0f32; rows * h];
+        for r in 0..rows {
+            let xr = &xh[r * h..(r + 1) * h];
+            for s in 0..k_exp {
+                let rk = r * k_exp + s;
+                let e = exp_ids[rk] as usize;
+                let mut mid = vec![0.0f32; ff];
+                for f in 0..ff {
+                    let g: f32 = guh[((e * 2 * ff + f) * h)..][..h]
+                        .iter()
+                        .zip(xr)
+                        .map(|(&a, &b)| a * b)
+                        .sum::<f32>()
+                        * gu_sc[e];
+                    let u: f32 = guh[((e * 2 * ff + ff + f) * h)..][..h]
+                        .iter()
+                        .zip(xr)
+                        .map(|(&a, &b)| a * b)
+                        .sum::<f32>()
+                        * gu_sc[e];
+                    let act = beta * (g / beta).tanh() / (1.0 + (-g).exp());
+                    let lin = lb * (u / lb).tanh();
+                    mid[f] = hf(act * lin);
+                }
+                let w_eff = exp_w[rk] * dn_sc[e];
+                for o in 0..h {
+                    let d: f32 = dnh[((e * h + o) * ff)..][..ff]
+                        .iter()
+                        .zip(&mid)
+                        .map(|(&a, &b)| a * b)
+                        .sum();
+                    want[r * h + o] += w_eff * d;
+                }
+            }
+        }
+        assert_close(&t_out.to_f32().unwrap(), &want, 2e-2, 2e-2);
+    }
+
+    // Dense BF16 native 8x8x8 cooperative-matrix GEMM (both wide and small tiles).
+    if ctx.matrix8_bf16() {
+        for (m, n, k) in [(37usize, 72usize, 128usize), (130, 2052, 128)] {
+            let x = f32s(&mut rng, m * k, -1.0, 1.0);
+            let w_raw = random_moe_m8_blocks(&mut rng, GgmlType::Bf16, n * k);
+            let mut w_f32 = vec![0.0f32; n * k];
+            dequantize(GgmlType::Bf16, &w_raw, &mut w_f32).unwrap();
+            let w = QWeight::from_bytes(&ctx, &w_raw, GgmlType::Bf16, k, n).unwrap();
+            let tx = Tensor::from_f32(&ctx, &x, &[m, k]).unwrap();
+            let ty = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+            run(&ctx, |p| {
+                crate::kernels::glm53::gemm_bf16_m8(&ctx, p, &w, &tx, &ty, m).unwrap()
+            });
+            let xb: Vec<f32> =
+                x.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect();
+            let mut want = vec![0.0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    want[r * n + c] = w_f32[c * k..(c + 1) * k]
+                        .iter()
+                        .zip(&xb[r * k..(r + 1) * k])
+                        .map(|(&a, &b)| a * b)
+                        .sum();
+                }
+            }
+            assert_close(&ty.to_f32().unwrap(), &want, 1e-2, 1e-2);
+        }
+    }
+}
+
+#[test]
+fn draft_head_q4_0_argmax_zero_weights_stay_exact() {
+    let ctx = MetalContext::new().unwrap();
+    // Two Q4_0 rows of K=32 with all packed nibbles == 8 (dequantized zero)
+    // and different scales (1.0 vs 2.0), plus cancelling activations with a
+    // tiny perturbation at index 4. Both rows must score exact 0.0 so greedy
+    // argmax selects row 0.
+    let mut raw = vec![0x88u8; 2 * 18];
+    raw[0..2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+    raw[18..20].copy_from_slice(&half::f16::from_f32(2.0).to_le_bytes());
+    let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q4_0, 32, 2).unwrap();
+    let mut x = vec![0.0f32; 32];
+    x[0] = 1.0;
+    x[4] = f32::from_bits(0x3300_0000); // 2^-25
+    x[16] = -1.0;
+    let tx = Tensor::from_f32(&ctx, &x, &[32]).unwrap();
+    let part_val = Tensor::zeros(&ctx, &[1], DType::F32).unwrap();
+    let part_idx = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
+    let out_tok = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
+    run(&ctx, |p| {
+        draft_head_q4_0_argmax(&ctx, p, &tx, &w, &part_val, &part_idx, &out_tok, 2)
+            .unwrap();
+    });
+    assert_eq!(part_val.to_f32().unwrap()[0], 0.0);
+    assert_eq!(out_tok.to_u32().unwrap()[0], 0);
 }

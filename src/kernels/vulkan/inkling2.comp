@@ -118,6 +118,10 @@
 #define LILY_PRECISE_ISOLATED
 #endif
 #include "common.glsl"
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer I2ROU32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer I2ROU32x4 { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer I2ROF32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer I2ROU64 { uint64_t v[]; };
 #ifdef INKLING2_NEEDS_QUANT
 #if !defined(KERNEL_inkling2_moe_gu_situ_iq2_xxs) && !defined(KERNEL_inkling2_moe_gu_m4_iq2_xxs)
 #define GLM53_NO_IQ2_XXS_DOT
@@ -188,6 +192,49 @@ void i2_nvfp4_decode_u2(uvec2 words, out vec4 w0, out vec4 w1, out vec4 w2, out 
     i2_nvfp4_decode_u1(words.y, w1, w3);
 }
 
+void i2_nvfp4_dot64_single(uint64_t w_blk, uint64_t x_blk, inout float acc) {
+    const uint sw = I2ROU32(w_blk).v[0];
+    vec4 wa, wb;
+    {
+        const uvec4 q0 = I2ROU32x4(w_blk + 4u).v[0];
+        {
+            const float d = i2_aos_ue4m3_x16k(sw);
+            i2_nvfp4_decode_u1(q0.x, wa, wb);
+            float s = dot(wa, I2ROF32x4(x_blk).v[0]) + dot(wb, I2ROF32x4(x_blk + 32u).v[0]);
+            i2_nvfp4_decode_u1(q0.y, wa, wb);
+            s += dot(wa, I2ROF32x4(x_blk + 16u).v[0]) + dot(wb, I2ROF32x4(x_blk + 48u).v[0]);
+            acc = fma(d, s, acc);
+        }
+        {
+            const float d = i2_aos_ue4m3_x16k(sw >> 8u);
+            i2_nvfp4_decode_u1(q0.z, wa, wb);
+            float s = dot(wa, I2ROF32x4(x_blk + 64u).v[0]) + dot(wb, I2ROF32x4(x_blk + 96u).v[0]);
+            i2_nvfp4_decode_u1(q0.w, wa, wb);
+            s += dot(wa, I2ROF32x4(x_blk + 80u).v[0]) + dot(wb, I2ROF32x4(x_blk + 112u).v[0]);
+            acc = fma(d, s, acc);
+        }
+    }
+    {
+        const uvec4 q1 = I2ROU32x4(w_blk + 20u).v[0];
+        {
+            const float d = i2_aos_ue4m3_x16k(sw >> 16u);
+            i2_nvfp4_decode_u1(q1.x, wa, wb);
+            float s = dot(wa, I2ROF32x4(x_blk + 128u).v[0]) + dot(wb, I2ROF32x4(x_blk + 160u).v[0]);
+            i2_nvfp4_decode_u1(q1.y, wa, wb);
+            s += dot(wa, I2ROF32x4(x_blk + 144u).v[0]) + dot(wb, I2ROF32x4(x_blk + 176u).v[0]);
+            acc = fma(d, s, acc);
+        }
+        {
+            const float d = i2_aos_ue4m3_x16k(sw >> 24u);
+            i2_nvfp4_decode_u1(q1.z, wa, wb);
+            float s = dot(wa, I2ROF32x4(x_blk + 192u).v[0]) + dot(wb, I2ROF32x4(x_blk + 224u).v[0]);
+            i2_nvfp4_decode_u1(q1.w, wa, wb);
+            s += dot(wa, I2ROF32x4(x_blk + 208u).v[0]) + dot(wb, I2ROF32x4(x_blk + 240u).v[0]);
+            acc = fma(d, s, acc);
+        }
+    }
+}
+
 void i2_nvfp4_dot_pair_ptr(uint64_t w0, uint64_t w1, bool has1, uint t, uint64_t xt, inout float k0, inout float k1) {
     const uint64_t off = uint64_t(t >> 1u) * 36u;
     const uint half_idx = t & 1u;
@@ -248,42 +295,42 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8P
 float i2_q8_dot_xv(uint64_t row, uint t, in vec4 xv[8]) {
     const uint64_t b = row + uint64_t(t) * 34u;
     const float d = unpackHalf2x16(uint(U16(b).v[0])).x;
-    vec4 w[8];
+    vec4 s = vec4(0.0);
     [[unroll]] for (uint h = 0u; h < 4u; h++) {
         const u16vec4 pairs = Q8Pairs(b + 2u).v[h];
         const uint p0 = uint(pairs.x), p1 = uint(pairs.y), p2 = uint(pairs.z), p3 = uint(pairs.w);
-        w[2u * h] = vec4(
+        const vec4 w0 = vec4(
             float(int(p0 << 24) >> 24), float(int(p0 << 16) >> 24),
             float(int(p1 << 24) >> 24), float(int(p1 << 16) >> 24)
         );
-        w[2u * h + 1u] = vec4(
+        const vec4 w1 = vec4(
             float(int(p2 << 24) >> 24), float(int(p2 << 16) >> 24),
             float(int(p3 << 24) >> 24), float(int(p3 << 16) >> 24)
         );
+        s = fma(w0, xv[2u * h], s);
+        s = fma(w1, xv[2u * h + 1u], s);
     }
-    float s = 0.0;
-    [[unroll]] for (uint q = 0u; q < 8u; q++) s += dot(w[q], xv[q]);
-    return d * s;
+    return d * ((s.x + s.y) + (s.z + s.w));
 }
 float i2_q8_dot_ptr(uint64_t row, uint t, uint64_t x) {
     const uint64_t b = row + uint64_t(t) * 34u;
     const float d = unpackHalf2x16(uint(U16(b).v[0])).x;
-    vec4 w[8];
+    vec4 s = vec4(0.0);
     [[unroll]] for (uint h = 0u; h < 4u; h++) {
         const u16vec4 pairs = Q8Pairs(b + 2u).v[h];
         const uint p0 = uint(pairs.x), p1 = uint(pairs.y), p2 = uint(pairs.z), p3 = uint(pairs.w);
-        w[2u * h] = vec4(
+        const vec4 w0 = vec4(
             float(int(p0 << 24) >> 24), float(int(p0 << 16) >> 24),
             float(int(p1 << 24) >> 24), float(int(p1 << 16) >> 24)
         );
-        w[2u * h + 1u] = vec4(
+        const vec4 w1 = vec4(
             float(int(p2 << 24) >> 24), float(int(p2 << 16) >> 24),
             float(int(p3 << 24) >> 24), float(int(p3 << 16) >> 24)
         );
+        s = fma(w0, F32x4(x + 32u * h).v[0], s);
+        s = fma(w1, F32x4(x + 32u * h + 16u).v[0], s);
     }
-    float s = 0.0;
-    [[unroll]] for (uint q = 0u; q < 8u; q++) s += dot(w[q], F32x4(x + 16u * q).v[0]);
-    return d * s;
+    return d * ((s.x + s.y) + (s.z + s.w));
 }
 void i2_q8_decode_raw(uint64_t row, uint t, out float d, out vec4 w[8]) {
     const uint64_t b = row + uint64_t(t) * 34u;
@@ -538,13 +585,13 @@ void main() {
 
     const uint H4 = H >> 2u;
     const bool in_bounds = tid < H4;
-    const vec4 q0 = in_bounds ? F32x4(queries).v[tid] : vec4(0.0);
+    const vec4 q0 = in_bounds ? I2ROF32x4(queries).v[tid] : vec4(0.0);
 
     vec4 sv[MX1_MAX];
     [[unroll]] for (uint s = 0u; s < MX1_MAX; s++) {
         if (s >= n_states) break;
-        const uint64_t st = U64(ptrs).v[s] + row_off;
-        const vec4 v = in_bounds ? F32x4(st).v[tid] : vec4(0.0);
+        const uint64_t st = I2ROU64(ptrs).v[s] + row_off;
+        const vec4 v = in_bounds ? I2ROF32x4(st).v[tid] : vec4(0.0);
         sv[s] = v;
         if (has_copy != 0u && s + 1u == n_states && in_bounds) {
             F32x4(copy_dst + row_off).v[tid] = v;
@@ -592,7 +639,7 @@ void main() {
         const float tot = subgroupAdd(lane < n_sg ? mx1_nsg[lane] : 0.0);
         const float inv = inversesqrt(tot / float(H) + norm_eps);
         if (in_bounds) {
-            const vec4 nv = a0 * inv * F32x4(norm_w).v[tid];
+            const vec4 nv = a0 * inv * I2ROF32x4(norm_w).v[tid];
             if (out_bf16 != 0u) U32x2(out_row).v[tid] = i2_bf16_words(nv);
             else F32x4(out_row).v[tid] = nv;
         }
@@ -1589,6 +1636,37 @@ void main() {
 }
 #endif
 
+// Vectorized SITU writing FP16 directly for FP16 cooperative-matrix down
+// projection when |beta * lb| guarantees the output fits in FP16 range.
+#ifdef KERNEL_inkling2_situ_f16
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer SituROF32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer SituWOU32x2 { uvec2 v[]; };
+void main() {
+    const uint i4 = gl_GlobalInvocationID.x;
+    const uint rk = gl_WorkGroupID.y;
+    const uint ff = arg_u32(4);
+    const uint i = 4u * i4;
+    if (i >= ff) return;
+    const float beta = arg_f32(5);
+    const float lb = arg_f32(6);
+    const uint has_scale = arg_u32(7);
+
+    float sc = 1.0;
+    if (has_scale != 0u) {
+        const uint e = RO_U32(arg(1)).v[rk];
+        sc = F32(arg(2)).v[e];
+    }
+    const uint64_t row = arg(0) + uint64_t(rk) * uint64_t(2u * ff) * 4u;
+    const vec4 gate = SituROF32x4(row + 4u * uint64_t(i)).v[0] * sc;
+    const vec4 up = SituROF32x4(row + 4u * uint64_t(ff + i)).v[0] * sc;
+    const vec4 act = beta * tanh(gate / beta) / (vec4(1.0) + exp(-gate));
+    const vec4 lin = lb > 0.0 ? lb * tanh(up / lb) : up;
+    const f16vec4 h = f16vec4(act * lin);
+    SituWOU32x2(arg(3) + 2u * (uint64_t(rk) * uint64_t(ff) + uint64_t(i))).v[0] =
+        uvec2(pack32(float16BitsToUint16(h.xy)), pack32(float16BitsToUint16(h.zw)));
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // 12. MoE weighted sum over K experts, with optional per-expert down_scale.
 // in: [rows, K, H], ids: [rows, K] u32, weights: [rows, K] f32, scale: [E] (0 if unused).
@@ -1636,6 +1714,51 @@ void main() {
         acc += w * F32(in_base).v[rk * H];
     }
     F32(arg(4)).v[r * H + i] = acc;
+}
+#endif
+
+#ifdef KERNEL_inkling2_moe_sum_vec4
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer MsROF32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer MsWOF32x4 { vec4 v[]; };
+shared float ms4_ew[16];
+
+void main() {
+    const uint i4 = gl_GlobalInvocationID.x;
+    const uint r = gl_WorkGroupID.y;
+    const uint H = arg_u32(5);
+    const uint K = arg_u32(6);
+    const uint has_scale = arg_u32(7);
+    if (K <= 16u) {
+        if (gl_LocalInvocationIndex < K) {
+            const uint rk = r * K + gl_LocalInvocationIndex;
+            float w = F32(arg(2)).v[rk];
+            if (has_scale != 0u) {
+                const uint e = RO_U32(arg(1)).v[rk];
+                w *= F32(arg(3)).v[e];
+            }
+            ms4_ew[gl_LocalInvocationIndex] = w;
+        }
+        barrier();
+    }
+    const uint h4 = H >> 2u;
+    if (i4 >= h4) return;
+    vec4 acc = vec4(0.0);
+    const uint64_t in_base = arg(0) + uint64_t(i4) * 16u;
+    for (uint k = 0u; k < K; k++) {
+        const uint rk = r * K + k;
+        float w;
+        if (K <= 16u) {
+            w = ms4_ew[k];
+        } else {
+            w = F32(arg(2)).v[rk];
+            if (has_scale != 0u) {
+                const uint e = RO_U32(arg(1)).v[rk];
+                w *= F32(arg(3)).v[e];
+            }
+        }
+        acc = fma(vec4(w), MsROF32x4(in_base + 16ul * uint64_t(rk) * uint64_t(h4)).v[0], acc);
+    }
+    MsWOF32x4(arg(4) + 16ul * (uint64_t(r) * uint64_t(h4) + uint64_t(i4))).v[0] = acc;
 }
 #endif
 
@@ -2472,6 +2595,51 @@ float gu_dot_task(uint64_t row, uint t, in vec4 xv[8], float xsum_in) {
 #endif
 }
 
+#if defined(KERNEL_inkling2_moe_gu_situ_nvfp4)
+void main() {
+    // 16 pairs/sg (2 lanes/pair) x 2 subgroups (64 threads/WG) = 32 pairs/WG:
+    // 2x grid occupancy (288 WGs at ff=1152, k=8) + single-pass gate+up over full
+    // 64-element NVFP4 blocks (1x X load, 36/2 = 18 exact waves).
+    const uint pair_in_sg = gl_SubgroupInvocationID >> 1u;
+    const uint lane_t = gl_SubgroupInvocationID & 1u;
+    const uint j = gl_WorkGroupID.x * 32u + gl_SubgroupID * 16u + pair_in_sg;
+    const uint rk = gl_WorkGroupID.y;
+    const uint ff = arg_u32(5);
+    if (j >= ff) return;
+    const uint KK = arg_u32(6);
+    const uint row_bytes = arg_u32(7);
+    const uint K_exp = arg_u32(8);
+    const uint x_idx = rk / K_exp;
+    const uint64_t x_row = arg(0) + uint64_t(x_idx) * uint64_t(KK) * 4u;
+
+    const uint e = U32(arg(2)).v[rk];
+    const uint64_t w_exp = arg(1) + uint64_t(e) * uint64_t(2u * ff) * uint64_t(row_bytes);
+    const uint64_t w_g = w_exp + uint64_t(j) * uint64_t(row_bytes);
+    const uint64_t w_u = w_exp + uint64_t(ff + j) * uint64_t(row_bytes);
+    const uint n_blks64 = KK >> 6u;
+
+    float ag = 0.0;
+    for (uint b = lane_t; b < n_blks64; b += 2u) {
+        i2_nvfp4_dot64_single(w_g + uint64_t(b) * 36u, x_row + uint64_t(b) * 256u, ag);
+    }
+    ag += subgroupShuffleXor(ag, 1u);
+    float au = 0.0;
+    for (uint b = lane_t; b < n_blks64; b += 2u) {
+        i2_nvfp4_dot64_single(w_u + uint64_t(b) * 36u, x_row + uint64_t(b) * 256u, au);
+    }
+    au += subgroupShuffleXor(au, 1u);
+    if (lane_t == 0u) {
+        const float beta = arg_f32(10);
+        const float lb = arg_f32(11);
+        const float sc = arg_u32(9) != 0u ? F32(arg(3)).v[e] : 1.0;
+        const float g0 = ag * sc;
+        const float u0 = au * sc;
+        const float a0 = beta * tanh(g0 / beta) / (1.0 + exp(-g0));
+        const float l0 = lb > 0.0 ? lb * tanh(u0 / lb) : u0;
+        F32(arg(4)).v[rk * ff + j] = a0 * l0;
+    }
+}
+#else
 void main() {
     // 4 groups of 8 lanes per subgroup, each group handles 2 (gate, up) pairs (j0, j1):
     // reuses xv[8] across 4 weight rows -> 2x fewer x loads, 72 / 8 = 9.0 exact waves!
@@ -2498,22 +2666,6 @@ void main() {
     const uint tasks = KK >> 5u;
 
     float ag0 = 0.0, au0 = 0.0, ag1 = 0.0, au1 = 0.0;
-#if defined(KERNEL_inkling2_moe_gu_situ_nvfp4)
-    for (uint t0 = 0u; t0 < tasks; t0 += 8u) {
-        const uint t = t0 + lane_t;
-        if (t < tasks) {
-            const uint64_t xt = x_row + uint64_t(t) * 128u;
-            i2_nvfp4_dot_pair_ptr(w_g0, w_g1, has1, t, xt, ag0, ag1);
-        }
-    }
-    for (uint t0 = 0u; t0 < tasks; t0 += 8u) {
-        const uint t = t0 + lane_t;
-        if (t < tasks) {
-            const uint64_t xt = x_row + uint64_t(t) * 128u;
-            i2_nvfp4_dot_pair_ptr(w_u0, w_u1, has1, t, xt, au0, au1);
-        }
-    }
-#else
     for (uint t0 = 0u; t0 < tasks; t0 += 8u) {
         const uint t = t0 + lane_t;
         if (t < tasks) {
@@ -2528,7 +2680,6 @@ void main() {
             }
         }
     }
-#endif
     ag0 = gu_group_sum8(ag0);
     au0 = gu_group_sum8(au0);
     if (has1) {
@@ -2553,6 +2704,7 @@ void main() {
         }
     }
 }
+#endif
 #endif
 #endif
 
@@ -2826,6 +2978,38 @@ void main() {
         if (n1 < H) ds_store_out(r, n1, H, acc1);
     }
 #else
+#if defined(KERNEL_inkling2_moe_down_sum_nvfp4)
+    if (K_exp == 8u) {
+        // Half-subgroup per output row: 2 subgroups (64 threads/WG) -> 4 rows/WG
+        // (2x grid occupancy: 576 WGs at H=2304, 2 lanes/expert x 18/2 = 9.0 exact 64-elem blocks).
+        const uint half_sg = gl_SubgroupInvocationID >> 4u;
+        const uint local16 = gl_SubgroupInvocationID & 15u;
+        const uint n = gl_WorkGroupID.x * 4u + gl_SubgroupID * 2u + half_sg;
+        const uint k = local16 >> 1u;
+        const uint lane_t = local16 & 1u;
+        const uint n_blks64 = KK >> 6u;
+        float acc = 0.0;
+        if (n < H) {
+            const uint e = ds_exp[k];
+            const float wk = ds_w[k];
+            const uint64_t w_row = arg(1) + (uint64_t(e) * uint64_t(H) + uint64_t(n)) * uint64_t(row_bytes);
+            const uint64_t x_row = arg(0) + uint64_t(r * 8u + k) * uint64_t(KK) * 4u;
+            float kacc = 0.0;
+            for (uint b = lane_t; b < n_blks64; b += 2u) {
+                i2_nvfp4_dot64_single(w_row + uint64_t(b) * 36u, x_row + uint64_t(b) * 256u, kacc);
+            }
+            acc = wk * kacc;
+        }
+        acc += subgroupShuffleXor(acc, 8u);
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 1u);
+        if (local16 == 0u && n < H) {
+            ds_store_out(r, n, H, acc);
+        }
+        return;
+    }
+#endif
     if (n0 >= H) return;
     const bool has1 = n1 < H;
     const uint tasks = KK >> 5u;
@@ -3579,44 +3763,30 @@ void main() {
     const float sc = arg_u32(11) != 0u ? F32(arg(5)).v[e] : 1.0;
 
 #if defined(KERNEL_inkling2_moe_gu_m4_nvfp4)
-    // Pure-ALU SWAR E2M1 + UE4M3 (zero shared LUT bank conflicts) + 2-pass gate-then-up
-    // (4 pairs/sg, 8 lanes/pair = 32 pairs/WG).
-    const uint pair_in_sg = gl_SubgroupInvocationID >> 3u;
-    const uint lane_t = gl_SubgroupInvocationID & 7u;
-    const uint pair_idx = gl_SubgroupID * 4u + pair_in_sg;
+    // Pure-ALU SWAR E2M1 + UE4M3 over full 64-element NVFP4 blocks: 16 pairs/sg (2 lanes/pair)
+    // x 2 subgroups (64 threads/WG) = 32 pairs/WG -> 36/2 = 18 exact waves, 1x sw load, 1 shuffle!
+    const uint pair_in_sg = gl_SubgroupInvocationID >> 1u;
+    const uint lane_t = gl_SubgroupInvocationID & 1u;
+    const uint pair_idx = gl_SubgroupID * 16u + pair_in_sg;
     const uint j = gl_WorkGroupID.x * 32u + pair_idx;
     if (j >= ff) return;
     const uint64_t w_gate = w_exp + uint64_t(j) * uint64_t(row_bytes);
     const uint64_t w_up = w_exp + uint64_t(ff + j) * uint64_t(row_bytes);
+    const uint n_blks64 = KK >> 6u;
 
     if (cnt == 1u) {
         const uint64_t xr0 = x_base + uint64_t(gum4_xoff[0]) * 4u;
         float g0 = 0.0;
-        [[dont_unroll]] for (uint pass = 0u; pass < 2u; pass++) {
-            const uint64_t w_row = pass == 0u ? w_gate : w_up;
-            float a0 = 0.0;
-            for (uint t = lane_t; t < tasks; t += 8u) {
-                const uint64_t bo = uint64_t(t >> 1u) * 36u;
-                const uint half_idx = t & 1u;
-                const uint s0 = 2u * half_idx;
-                const uint sw = U32(w_row + bo).v[0];
-                const uvec4 qv = U32x4(w_row + bo + 4u + 16u * half_idx).v[0];
-                const uint64_t toff = uint64_t(t) * 128u;
-                [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
-                    const float d = i2_aos_ue4m3_x16k(sw >> (8u * (s0 + sb)));
-                    const uint64_t p0 = xr0 + toff + 64u * sb;
-                    vec4 wa, wb;
-                    i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
-                    float s = dot(wa, F32x4(p0).v[0]) + dot(wb, F32x4(p0 + 32u).v[0]);
-                    i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
-                    s += dot(wa, F32x4(p0 + 16u).v[0]) + dot(wb, F32x4(p0 + 48u).v[0]);
-                    a0 += d * s;
-                }
-            }
-            a0 = gum4_sum8(a0);
-            if (pass == 0u) g0 = a0;
-            else if (lane_t == 0u) gum4_store(gum4_rks[0], ff, j, g0, a0, sc, beta, lb);
+        for (uint b = lane_t; b < n_blks64; b += 2u) {
+            i2_nvfp4_dot64_single(w_gate + uint64_t(b) * 36u, xr0 + uint64_t(b) * 256u, g0);
         }
+        g0 += subgroupShuffleXor(g0, 1u);
+        float u0 = 0.0;
+        for (uint b = lane_t; b < n_blks64; b += 2u) {
+            i2_nvfp4_dot64_single(w_up + uint64_t(b) * 36u, xr0 + uint64_t(b) * 256u, u0);
+        }
+        u0 += subgroupShuffleXor(u0, 1u);
+        if (lane_t == 0u) gum4_store(gum4_rks[0], ff, j, g0, u0, sc, beta, lb);
         return;
     } else if (cnt == 2u) {
         const uint64_t xr0 = x_base + uint64_t(gum4_xoff[0]) * 4u;
@@ -3625,30 +3795,31 @@ void main() {
         [[dont_unroll]] for (uint pass = 0u; pass < 2u; pass++) {
             const uint64_t w_row = pass == 0u ? w_gate : w_up;
             float a0 = 0.0, a1 = 0.0;
-            for (uint t = lane_t; t < tasks; t += 8u) {
-                const uint64_t bo = uint64_t(t >> 1u) * 36u;
-                const uint half_idx = t & 1u;
-                const uint s0 = 2u * half_idx;
-                const uint sw = U32(w_row + bo).v[0];
-                const uvec4 qv = U32x4(w_row + bo + 4u + 16u * half_idx).v[0];
-                const uint64_t toff = uint64_t(t) * 128u;
-                [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
-                    const uint64_t xo = toff + 64u * sb;
-                    const float d = i2_aos_ue4m3_x16k(sw >> (8u * (s0 + sb)));
-                    const uint64_t p0 = xr0 + xo;
-                    const uint64_t p1 = xr1 + xo;
-                    vec4 wa, wb;
-                    i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
-                    float s0v = dot(wa, F32x4(p0).v[0]) + dot(wb, F32x4(p0 + 32u).v[0]);
-                    float s1v = dot(wa, F32x4(p1).v[0]) + dot(wb, F32x4(p1 + 32u).v[0]);
-                    i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
-                    s0v += dot(wa, F32x4(p0 + 16u).v[0]) + dot(wb, F32x4(p0 + 48u).v[0]);
-                    s1v += dot(wa, F32x4(p1 + 16u).v[0]) + dot(wb, F32x4(p1 + 48u).v[0]);
-                    a0 += d * s0v;
-                    a1 += d * s1v;
+            for (uint b = lane_t; b < n_blks64; b += 2u) {
+                const uint64_t bo = uint64_t(b) * 36u;
+                const uint64_t xo = uint64_t(b) * 256u;
+                const uint sw = I2ROU32(w_row + bo).v[0];
+                [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) {
+                    const uvec4 qv = I2ROU32x4(w_row + bo + 4u + 16u * half_i).v[0];
+                    [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
+                        const uint s = 2u * half_i + sb;
+                        const float d = i2_aos_ue4m3_x16k(sw >> (8u * s));
+                        const uint64_t p0 = xr0 + xo + 64u * s;
+                        const uint64_t p1 = xr1 + xo + 64u * s;
+                        vec4 wa, wb;
+                        i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
+                        float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
+                        float s1v = dot(wa, I2ROF32x4(p1).v[0]) + dot(wb, I2ROF32x4(p1 + 32u).v[0]);
+                        i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
+                        s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
+                        s1v += dot(wa, I2ROF32x4(p1 + 16u).v[0]) + dot(wb, I2ROF32x4(p1 + 48u).v[0]);
+                        a0 = fma(d, s0v, a0);
+                        a1 = fma(d, s1v, a1);
+                    }
                 }
             }
-            a0 = gum4_sum8(a0); a1 = gum4_sum8(a1);
+            a0 += subgroupShuffleXor(a0, 1u);
+            a1 += subgroupShuffleXor(a1, 1u);
             if (pass == 0u) { g0 = a0; g1 = a1; }
             else if (lane_t == 0u) {
                 gum4_store(gum4_rks[0], ff, j, g0, a0, sc, beta, lb);
@@ -3664,34 +3835,36 @@ void main() {
         [[dont_unroll]] for (uint pass = 0u; pass < 2u; pass++) {
             const uint64_t w_row = pass == 0u ? w_gate : w_up;
             float a0 = 0.0, a1 = 0.0, a2 = 0.0;
-            for (uint t = lane_t; t < tasks; t += 8u) {
-                const uint64_t bo = uint64_t(t >> 1u) * 36u;
-                const uint half_idx = t & 1u;
-                const uint s0 = 2u * half_idx;
-                const uint sw = U32(w_row + bo).v[0];
-                const uvec4 qv = U32x4(w_row + bo + 4u + 16u * half_idx).v[0];
-                const uint64_t toff = uint64_t(t) * 128u;
-                [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
-                    const uint64_t xo = toff + 64u * sb;
-                    const float d = i2_aos_ue4m3_x16k(sw >> (8u * (s0 + sb)));
-                    const uint64_t p0 = xr0 + xo;
-                    const uint64_t p1 = xr1 + xo;
-                    const uint64_t p2 = xr2 + xo;
-                    vec4 wa, wb;
-                    i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
-                    float s0v = dot(wa, F32x4(p0).v[0]) + dot(wb, F32x4(p0 + 32u).v[0]);
-                    float s1v = dot(wa, F32x4(p1).v[0]) + dot(wb, F32x4(p1 + 32u).v[0]);
-                    float s2v = dot(wa, F32x4(p2).v[0]) + dot(wb, F32x4(p2 + 32u).v[0]);
-                    i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
-                    s0v += dot(wa, F32x4(p0 + 16u).v[0]) + dot(wb, F32x4(p0 + 48u).v[0]);
-                    s1v += dot(wa, F32x4(p1 + 16u).v[0]) + dot(wb, F32x4(p1 + 48u).v[0]);
-                    s2v += dot(wa, F32x4(p2 + 16u).v[0]) + dot(wb, F32x4(p2 + 48u).v[0]);
-                    a0 += d * s0v;
-                    a1 += d * s1v;
-                    a2 += d * s2v;
+            for (uint b = lane_t; b < n_blks64; b += 2u) {
+                const uint64_t bo = uint64_t(b) * 36u;
+                const uint64_t xo = uint64_t(b) * 256u;
+                const uint sw = I2ROU32(w_row + bo).v[0];
+                [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) {
+                    const uvec4 qv = I2ROU32x4(w_row + bo + 4u + 16u * half_i).v[0];
+                    [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
+                        const uint s = 2u * half_i + sb;
+                        const float d = i2_aos_ue4m3_x16k(sw >> (8u * s));
+                        const uint64_t p0 = xr0 + xo + 64u * s;
+                        const uint64_t p1 = xr1 + xo + 64u * s;
+                        const uint64_t p2 = xr2 + xo + 64u * s;
+                        vec4 wa, wb;
+                        i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
+                        float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
+                        float s1v = dot(wa, I2ROF32x4(p1).v[0]) + dot(wb, I2ROF32x4(p1 + 32u).v[0]);
+                        float s2v = dot(wa, I2ROF32x4(p2).v[0]) + dot(wb, I2ROF32x4(p2 + 32u).v[0]);
+                        i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
+                        s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
+                        s1v += dot(wa, I2ROF32x4(p1 + 16u).v[0]) + dot(wb, I2ROF32x4(p1 + 48u).v[0]);
+                        s2v += dot(wa, I2ROF32x4(p2 + 16u).v[0]) + dot(wb, I2ROF32x4(p2 + 48u).v[0]);
+                        a0 = fma(d, s0v, a0);
+                        a1 = fma(d, s1v, a1);
+                        a2 = fma(d, s2v, a2);
+                    }
                 }
             }
-            a0 = gum4_sum8(a0); a1 = gum4_sum8(a1); a2 = gum4_sum8(a2);
+            a0 += subgroupShuffleXor(a0, 1u);
+            a1 += subgroupShuffleXor(a1, 1u);
+            a2 += subgroupShuffleXor(a2, 1u);
             if (pass == 0u) { g0 = a0; g1 = a1; g2 = a2; }
             else if (lane_t == 0u) {
                 gum4_store(gum4_rks[0], ff, j, g0, a0, sc, beta, lb);
@@ -3709,38 +3882,41 @@ void main() {
         [[dont_unroll]] for (uint pass = 0u; pass < 2u; pass++) {
             const uint64_t w_row = pass == 0u ? w_gate : w_up;
             float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-            for (uint t = lane_t; t < tasks; t += 8u) {
-                const uint64_t bo = uint64_t(t >> 1u) * 36u;
-                const uint half_idx = t & 1u;
-                const uint s0 = 2u * half_idx;
-                const uint sw = U32(w_row + bo).v[0];
-                const uvec4 qv = U32x4(w_row + bo + 4u + 16u * half_idx).v[0];
-                const uint64_t toff = uint64_t(t) * 128u;
-                [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
-                    const uint64_t xo = toff + 64u * sb;
-                    const float d = i2_aos_ue4m3_x16k(sw >> (8u * (s0 + sb)));
-                    const uint64_t p0 = xr0 + xo;
-                    const uint64_t p1 = xr1 + xo;
-                    const uint64_t p2 = xr2 + xo;
-                    const uint64_t p3 = xr3 + xo;
-                    vec4 wa, wb;
-                    i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
-                    float s0v = dot(wa, F32x4(p0).v[0]) + dot(wb, F32x4(p0 + 32u).v[0]);
-                    float s1v = dot(wa, F32x4(p1).v[0]) + dot(wb, F32x4(p1 + 32u).v[0]);
-                    float s2v = dot(wa, F32x4(p2).v[0]) + dot(wb, F32x4(p2 + 32u).v[0]);
-                    float s3v = dot(wa, F32x4(p3).v[0]) + dot(wb, F32x4(p3 + 32u).v[0]);
-                    i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
-                    s0v += dot(wa, F32x4(p0 + 16u).v[0]) + dot(wb, F32x4(p0 + 48u).v[0]);
-                    s1v += dot(wa, F32x4(p1 + 16u).v[0]) + dot(wb, F32x4(p1 + 48u).v[0]);
-                    s2v += dot(wa, F32x4(p2 + 16u).v[0]) + dot(wb, F32x4(p2 + 48u).v[0]);
-                    s3v += dot(wa, F32x4(p3 + 16u).v[0]) + dot(wb, F32x4(p3 + 48u).v[0]);
-                    a0 += d * s0v;
-                    a1 += d * s1v;
-                    a2 += d * s2v;
-                    a3 += d * s3v;
+            for (uint b = lane_t; b < n_blks64; b += 2u) {
+                const uint64_t bo = uint64_t(b) * 36u;
+                const uint64_t xo = uint64_t(b) * 256u;
+                const uint sw = I2ROU32(w_row + bo).v[0];
+                [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) {
+                    const uvec4 qv = I2ROU32x4(w_row + bo + 4u + 16u * half_i).v[0];
+                    [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
+                        const uint s = 2u * half_i + sb;
+                        const float d = i2_aos_ue4m3_x16k(sw >> (8u * s));
+                        const uint64_t p0 = xr0 + xo + 64u * s;
+                        const uint64_t p1 = xr1 + xo + 64u * s;
+                        const uint64_t p2 = xr2 + xo + 64u * s;
+                        const uint64_t p3 = xr3 + xo + 64u * s;
+                        vec4 wa, wb;
+                        i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
+                        float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
+                        float s1v = dot(wa, I2ROF32x4(p1).v[0]) + dot(wb, I2ROF32x4(p1 + 32u).v[0]);
+                        float s2v = dot(wa, I2ROF32x4(p2).v[0]) + dot(wb, I2ROF32x4(p2 + 32u).v[0]);
+                        float s3v = dot(wa, I2ROF32x4(p3).v[0]) + dot(wb, I2ROF32x4(p3 + 32u).v[0]);
+                        i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
+                        s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
+                        s1v += dot(wa, I2ROF32x4(p1 + 16u).v[0]) + dot(wb, I2ROF32x4(p1 + 48u).v[0]);
+                        s2v += dot(wa, I2ROF32x4(p2 + 16u).v[0]) + dot(wb, I2ROF32x4(p2 + 48u).v[0]);
+                        s3v += dot(wa, I2ROF32x4(p3 + 16u).v[0]) + dot(wb, I2ROF32x4(p3 + 48u).v[0]);
+                        a0 = fma(d, s0v, a0);
+                        a1 = fma(d, s1v, a1);
+                        a2 = fma(d, s2v, a2);
+                        a3 = fma(d, s3v, a3);
+                    }
                 }
             }
-            a0 = gum4_sum8(a0); a1 = gum4_sum8(a1); a2 = gum4_sum8(a2); a3 = gum4_sum8(a3);
+            a0 += subgroupShuffleXor(a0, 1u);
+            a1 += subgroupShuffleXor(a1, 1u);
+            a2 += subgroupShuffleXor(a2, 1u);
+            a3 += subgroupShuffleXor(a3, 1u);
             if (pass == 0u) { g0 = a0; g1 = a1; g2 = a2; g3 = a3; }
             else if (lane_t == 0u) {
                 gum4_store(gum4_rks[0], ff, j, g0, a0, sc, beta, lb);
@@ -3754,29 +3930,29 @@ void main() {
         [[dont_unroll]] for (uint pass = 0u; pass < 2u; pass++) {
             const uint64_t w_row = pass == 0u ? w_gate : w_up;
             float a[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-            for (uint t = lane_t; t < tasks; t += 8u) {
-                const uint64_t bo = uint64_t(t >> 1u) * 36u;
-                const uint half_idx = t & 1u;
-                const uint s0 = 2u * half_idx;
-                const uint sw = U32(w_row + bo).v[0];
-                const uvec4 qv = U32x4(w_row + bo + 4u + 16u * half_idx).v[0];
-                const uint64_t toff = uint64_t(t) * 128u;
-                [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
-                    const uint64_t xo = toff + 64u * sb;
-                    const float d = i2_aos_ue4m3_x16k(sw >> (8u * (s0 + sb)));
-                    vec4 w0, w1, w2, w3;
-                    i2_nvfp4_decode_u2(sb == 0u ? qv.xy : qv.zw, w0, w1, w2, w3);
-                    [[unroll]] for (uint m = 0u; m < 8u; m++) {
-                        if (m >= cnt) break;
-                        const uint64_t p = x_base + uint64_t(gum4_xoff[m]) * 4u + xo;
-                        a[m] += d * (dot(w0, F32x4(p).v[0]) + dot(w1, F32x4(p + 16u).v[0])
-                                   + dot(w2, F32x4(p + 32u).v[0]) + dot(w3, F32x4(p + 48u).v[0]));
+            for (uint b = lane_t; b < n_blks64; b += 2u) {
+                const uint64_t bo = uint64_t(b) * 36u;
+                const uint64_t xo = uint64_t(b) * 256u;
+                const uint sw = I2ROU32(w_row + bo).v[0];
+                [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) {
+                    const uvec4 qv = I2ROU32x4(w_row + bo + 4u + 16u * half_i).v[0];
+                    [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
+                        const uint s = 2u * half_i + sb;
+                        const float d = i2_aos_ue4m3_x16k(sw >> (8u * s));
+                        vec4 w0, w1, w2, w3;
+                        i2_nvfp4_decode_u2(sb == 0u ? qv.xy : qv.zw, w0, w1, w2, w3);
+                        [[unroll]] for (uint m = 0u; m < 8u; m++) {
+                            if (m >= cnt) break;
+                            const uint64_t p = x_base + uint64_t(gum4_xoff[m]) * 4u + xo + 64u * s;
+                            a[m] = fma(d, dot(w0, I2ROF32x4(p).v[0]) + dot(w1, I2ROF32x4(p + 16u).v[0])
+                                        + dot(w2, I2ROF32x4(p + 32u).v[0]) + dot(w3, I2ROF32x4(p + 48u).v[0]), a[m]);
+                        }
                     }
                 }
             }
             [[unroll]] for (uint m = 0u; m < 8u; m++) {
                 if (m >= cnt) break;
-                a[m] = gum4_sum8(a[m]);
+                a[m] += subgroupShuffleXor(a[m], 1u);
             }
             if (lane_t == 0u) {
                 if (pass == 0u) {
@@ -4161,65 +4337,53 @@ void main() {
     const uint tasks = KK >> 5u;
 
 #if defined(KERNEL_inkling2_moe_down_m4_nvfp4)
-    // Pure-ALU SWAR E2M1 + UE4M3 (zero shared LUT bank conflicts), 4 rows/sg (8 lanes/row) = 32 rows/WG.
-    const uint row_in_sg = gl_SubgroupInvocationID >> 3u;
-    const uint lane_t = gl_SubgroupInvocationID & 7u;
-    const uint n = gl_WorkGroupID.x * 32u + gl_SubgroupID * 4u + row_in_sg;
+    // Pure-ALU SWAR E2M1 + UE4M3 over full 64-element NVFP4 blocks: 16 rows/sg (2 lanes/row)
+    // x 2 subgroups (64 threads/WG) = 32 rows/WG -> 18/2 = 9.0 exact waves, 1x sw load, 1 shuffle!
+    const uint row_in_sg = gl_SubgroupInvocationID >> 1u;
+    const uint lane_t = gl_SubgroupInvocationID & 1u;
+    const uint n = gl_WorkGroupID.x * 32u + gl_SubgroupID * 16u + row_in_sg;
     if (n >= H) return;
     const uint64_t w_row = arg(1) + (uint64_t(e) * uint64_t(H) + uint64_t(n)) * uint64_t(row_bytes);
+    const uint n_blks64 = KK >> 6u;
 
     if (cnt == 1u) {
         const uint64_t xr0 = x_base + uint64_t(dm4_xoff[0]) * 4u;
         float a0 = 0.0;
-        for (uint t = lane_t; t < tasks; t += 8u) {
-            const uint64_t bo = uint64_t(t >> 1u) * 36u;
-            const uint half_idx = t & 1u;
-            const uint s0 = 2u * half_idx;
-            const uint sw = U32(w_row + bo).v[0];
-            const uvec4 qv = U32x4(w_row + bo + 4u + 16u * half_idx).v[0];
-            const uint64_t toff = uint64_t(t) * 128u;
-            [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
-                const float d = i2_aos_ue4m3_x16k(sw >> (8u * (s0 + sb)));
-                const uint64_t p0 = xr0 + toff + 64u * sb;
-                vec4 wa, wb;
-                i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
-                float s = dot(wa, F32x4(p0).v[0]) + dot(wb, F32x4(p0 + 32u).v[0]);
-                i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
-                s += dot(wa, F32x4(p0 + 16u).v[0]) + dot(wb, F32x4(p0 + 48u).v[0]);
-                a0 += d * s;
-            }
+        for (uint b = lane_t; b < n_blks64; b += 2u) {
+            i2_nvfp4_dot64_single(w_row + uint64_t(b) * 36u, xr0 + uint64_t(b) * 256u, a0);
         }
-        a0 = dm4_sum8(a0);
+        a0 += subgroupShuffleXor(a0, 1u);
         if (lane_t == 0u) F32(arg(5)).v[dm4_rks[0] * H + n] = a0;
         return;
     } else if (cnt == 2u) {
         const uint64_t xr0 = x_base + uint64_t(dm4_xoff[0]) * 4u;
         const uint64_t xr1 = x_base + uint64_t(dm4_xoff[1]) * 4u;
         float a0 = 0.0, a1 = 0.0;
-        for (uint t = lane_t; t < tasks; t += 8u) {
-            const uint64_t bo = uint64_t(t >> 1u) * 36u;
-            const uint half_idx = t & 1u;
-            const uint s0 = 2u * half_idx;
-            const uint sw = U32(w_row + bo).v[0];
-            const uvec4 qv = U32x4(w_row + bo + 4u + 16u * half_idx).v[0];
-            const uint64_t toff = uint64_t(t) * 128u;
-            [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
-                const uint64_t xo = toff + 64u * sb;
-                const float d = i2_aos_ue4m3_x16k(sw >> (8u * (s0 + sb)));
-                const uint64_t p0 = xr0 + xo;
-                const uint64_t p1 = xr1 + xo;
+        for (uint b = lane_t; b < n_blks64; b += 2u) {
+            const uint64_t bo = uint64_t(b) * 36u;
+            const uint64_t xo = uint64_t(b) * 256u;
+            const uint sw = I2ROU32(w_row + bo).v[0];
+            const uvec4 q0 = I2ROU32x4(w_row + bo + 4u).v[0];
+            const uvec4 q1 = I2ROU32x4(w_row + bo + 20u).v[0];
+            [[unroll]] for (uint sb = 0u; sb < 4u; sb++) {
+                const float d = i2_aos_ue4m3_x16k(sw >> (8u * sb));
+                const uint64_t p0 = xr0 + xo + 64u * sb;
+                const uint64_t p1 = xr1 + xo + 64u * sb;
+                const uint w0 = sb == 0u ? q0.x : (sb == 1u ? q0.z : (sb == 2u ? q1.x : q1.z));
+                const uint w1 = sb == 0u ? q0.y : (sb == 1u ? q0.w : (sb == 2u ? q1.y : q1.w));
                 vec4 wa, wb;
-                i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
-                float s0v = dot(wa, F32x4(p0).v[0]) + dot(wb, F32x4(p0 + 32u).v[0]);
-                float s1v = dot(wa, F32x4(p1).v[0]) + dot(wb, F32x4(p1 + 32u).v[0]);
-                i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
-                s0v += dot(wa, F32x4(p0 + 16u).v[0]) + dot(wb, F32x4(p0 + 48u).v[0]);
-                s1v += dot(wa, F32x4(p1 + 16u).v[0]) + dot(wb, F32x4(p1 + 48u).v[0]);
-                a0 += d * s0v;
-                a1 += d * s1v;
+                i2_nvfp4_decode_u1(w0, wa, wb);
+                float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
+                float s1v = dot(wa, I2ROF32x4(p1).v[0]) + dot(wb, I2ROF32x4(p1 + 32u).v[0]);
+                i2_nvfp4_decode_u1(w1, wa, wb);
+                s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
+                s1v += dot(wa, I2ROF32x4(p1 + 16u).v[0]) + dot(wb, I2ROF32x4(p1 + 48u).v[0]);
+                a0 = fma(d, s0v, a0);
+                a1 = fma(d, s1v, a1);
             }
         }
-        a0 = dm4_sum8(a0); a1 = dm4_sum8(a1);
+        a0 += subgroupShuffleXor(a0, 1u);
+        a1 += subgroupShuffleXor(a1, 1u);
         if (lane_t == 0u) {
             F32(arg(5)).v[dm4_rks[0] * H + n] = a0;
             F32(arg(5)).v[dm4_rks[1] * H + n] = a1;
@@ -4230,34 +4394,36 @@ void main() {
         const uint64_t xr1 = x_base + uint64_t(dm4_xoff[1]) * 4u;
         const uint64_t xr2 = x_base + uint64_t(dm4_xoff[2]) * 4u;
         float a0 = 0.0, a1 = 0.0, a2 = 0.0;
-        for (uint t = lane_t; t < tasks; t += 8u) {
-            const uint64_t bo = uint64_t(t >> 1u) * 36u;
-            const uint half_idx = t & 1u;
-            const uint s0 = 2u * half_idx;
-            const uint sw = U32(w_row + bo).v[0];
-            const uvec4 qv = U32x4(w_row + bo + 4u + 16u * half_idx).v[0];
-            const uint64_t toff = uint64_t(t) * 128u;
-            [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
-                const uint64_t xo = toff + 64u * sb;
-                const float d = i2_aos_ue4m3_x16k(sw >> (8u * (s0 + sb)));
-                const uint64_t p0 = xr0 + xo;
-                const uint64_t p1 = xr1 + xo;
-                const uint64_t p2 = xr2 + xo;
+        for (uint b = lane_t; b < n_blks64; b += 2u) {
+            const uint64_t bo = uint64_t(b) * 36u;
+            const uint64_t xo = uint64_t(b) * 256u;
+            const uint sw = I2ROU32(w_row + bo).v[0];
+            const uvec4 q0 = I2ROU32x4(w_row + bo + 4u).v[0];
+            const uvec4 q1 = I2ROU32x4(w_row + bo + 20u).v[0];
+            [[unroll]] for (uint sb = 0u; sb < 4u; sb++) {
+                const float d = i2_aos_ue4m3_x16k(sw >> (8u * sb));
+                const uint64_t p0 = xr0 + xo + 64u * sb;
+                const uint64_t p1 = xr1 + xo + 64u * sb;
+                const uint64_t p2 = xr2 + xo + 64u * sb;
+                const uint w0 = sb == 0u ? q0.x : (sb == 1u ? q0.z : (sb == 2u ? q1.x : q1.z));
+                const uint w1 = sb == 0u ? q0.y : (sb == 1u ? q0.w : (sb == 2u ? q1.y : q1.w));
                 vec4 wa, wb;
-                i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
-                float s0v = dot(wa, F32x4(p0).v[0]) + dot(wb, F32x4(p0 + 32u).v[0]);
-                float s1v = dot(wa, F32x4(p1).v[0]) + dot(wb, F32x4(p1 + 32u).v[0]);
-                float s2v = dot(wa, F32x4(p2).v[0]) + dot(wb, F32x4(p2 + 32u).v[0]);
-                i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
-                s0v += dot(wa, F32x4(p0 + 16u).v[0]) + dot(wb, F32x4(p0 + 48u).v[0]);
-                s1v += dot(wa, F32x4(p1 + 16u).v[0]) + dot(wb, F32x4(p1 + 48u).v[0]);
-                s2v += dot(wa, F32x4(p2 + 16u).v[0]) + dot(wb, F32x4(p2 + 48u).v[0]);
-                a0 += d * s0v;
-                a1 += d * s1v;
-                a2 += d * s2v;
+                i2_nvfp4_decode_u1(w0, wa, wb);
+                float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
+                float s1v = dot(wa, I2ROF32x4(p1).v[0]) + dot(wb, I2ROF32x4(p1 + 32u).v[0]);
+                float s2v = dot(wa, I2ROF32x4(p2).v[0]) + dot(wb, I2ROF32x4(p2 + 32u).v[0]);
+                i2_nvfp4_decode_u1(w1, wa, wb);
+                s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
+                s1v += dot(wa, I2ROF32x4(p1 + 16u).v[0]) + dot(wb, I2ROF32x4(p1 + 48u).v[0]);
+                s2v += dot(wa, I2ROF32x4(p2 + 16u).v[0]) + dot(wb, I2ROF32x4(p2 + 48u).v[0]);
+                a0 = fma(d, s0v, a0);
+                a1 = fma(d, s1v, a1);
+                a2 = fma(d, s2v, a2);
             }
         }
-        a0 = dm4_sum8(a0); a1 = dm4_sum8(a1); a2 = dm4_sum8(a2);
+        a0 += subgroupShuffleXor(a0, 1u);
+        a1 += subgroupShuffleXor(a1, 1u);
+        a2 += subgroupShuffleXor(a2, 1u);
         if (lane_t == 0u) {
             F32(arg(5)).v[dm4_rks[0] * H + n] = a0;
             F32(arg(5)).v[dm4_rks[1] * H + n] = a1;
@@ -4270,38 +4436,41 @@ void main() {
         const uint64_t xr2 = x_base + uint64_t(dm4_xoff[2]) * 4u;
         const uint64_t xr3 = x_base + uint64_t(dm4_xoff[3]) * 4u;
         float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-        for (uint t = lane_t; t < tasks; t += 8u) {
-            const uint64_t bo = uint64_t(t >> 1u) * 36u;
-            const uint half_idx = t & 1u;
-            const uint s0 = 2u * half_idx;
-            const uint sw = U32(w_row + bo).v[0];
-            const uvec4 qv = U32x4(w_row + bo + 4u + 16u * half_idx).v[0];
-            const uint64_t toff = uint64_t(t) * 128u;
-            [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
-                const uint64_t xo = toff + 64u * sb;
-                const float d = i2_aos_ue4m3_x16k(sw >> (8u * (s0 + sb)));
-                const uint64_t p0 = xr0 + xo;
-                const uint64_t p1 = xr1 + xo;
-                const uint64_t p2 = xr2 + xo;
-                const uint64_t p3 = xr3 + xo;
+        for (uint b = lane_t; b < n_blks64; b += 2u) {
+            const uint64_t bo = uint64_t(b) * 36u;
+            const uint64_t xo = uint64_t(b) * 256u;
+            const uint sw = I2ROU32(w_row + bo).v[0];
+            const uvec4 q0 = I2ROU32x4(w_row + bo + 4u).v[0];
+            const uvec4 q1 = I2ROU32x4(w_row + bo + 20u).v[0];
+            [[unroll]] for (uint sb = 0u; sb < 4u; sb++) {
+                const float d = i2_aos_ue4m3_x16k(sw >> (8u * sb));
+                const uint64_t p0 = xr0 + xo + 64u * sb;
+                const uint64_t p1 = xr1 + xo + 64u * sb;
+                const uint64_t p2 = xr2 + xo + 64u * sb;
+                const uint64_t p3 = xr3 + xo + 64u * sb;
+                const uint w0 = sb == 0u ? q0.x : (sb == 1u ? q0.z : (sb == 2u ? q1.x : q1.z));
+                const uint w1 = sb == 0u ? q0.y : (sb == 1u ? q0.w : (sb == 2u ? q1.y : q1.w));
                 vec4 wa, wb;
-                i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
-                float s0v = dot(wa, F32x4(p0).v[0]) + dot(wb, F32x4(p0 + 32u).v[0]);
-                float s1v = dot(wa, F32x4(p1).v[0]) + dot(wb, F32x4(p1 + 32u).v[0]);
-                float s2v = dot(wa, F32x4(p2).v[0]) + dot(wb, F32x4(p2 + 32u).v[0]);
-                float s3v = dot(wa, F32x4(p3).v[0]) + dot(wb, F32x4(p3 + 32u).v[0]);
-                i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
-                s0v += dot(wa, F32x4(p0 + 16u).v[0]) + dot(wb, F32x4(p0 + 48u).v[0]);
-                s1v += dot(wa, F32x4(p1 + 16u).v[0]) + dot(wb, F32x4(p1 + 48u).v[0]);
-                s2v += dot(wa, F32x4(p2 + 16u).v[0]) + dot(wb, F32x4(p2 + 48u).v[0]);
-                s3v += dot(wa, F32x4(p3 + 16u).v[0]) + dot(wb, F32x4(p3 + 48u).v[0]);
-                a0 += d * s0v;
-                a1 += d * s1v;
-                a2 += d * s2v;
-                a3 += d * s3v;
+                i2_nvfp4_decode_u1(w0, wa, wb);
+                float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
+                float s1v = dot(wa, I2ROF32x4(p1).v[0]) + dot(wb, I2ROF32x4(p1 + 32u).v[0]);
+                float s2v = dot(wa, I2ROF32x4(p2).v[0]) + dot(wb, I2ROF32x4(p2 + 32u).v[0]);
+                float s3v = dot(wa, I2ROF32x4(p3).v[0]) + dot(wb, I2ROF32x4(p3 + 32u).v[0]);
+                i2_nvfp4_decode_u1(w1, wa, wb);
+                s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
+                s1v += dot(wa, I2ROF32x4(p1 + 16u).v[0]) + dot(wb, I2ROF32x4(p1 + 48u).v[0]);
+                s2v += dot(wa, I2ROF32x4(p2 + 16u).v[0]) + dot(wb, I2ROF32x4(p2 + 48u).v[0]);
+                s3v += dot(wa, I2ROF32x4(p3 + 16u).v[0]) + dot(wb, I2ROF32x4(p3 + 48u).v[0]);
+                a0 = fma(d, s0v, a0);
+                a1 = fma(d, s1v, a1);
+                a2 = fma(d, s2v, a2);
+                a3 = fma(d, s3v, a3);
             }
         }
-        a0 = dm4_sum8(a0); a1 = dm4_sum8(a1); a2 = dm4_sum8(a2); a3 = dm4_sum8(a3);
+        a0 += subgroupShuffleXor(a0, 1u);
+        a1 += subgroupShuffleXor(a1, 1u);
+        a2 += subgroupShuffleXor(a2, 1u);
+        a3 += subgroupShuffleXor(a3, 1u);
         if (lane_t == 0u) {
             F32(arg(5)).v[dm4_rks[0] * H + n] = a0;
             F32(arg(5)).v[dm4_rks[1] * H + n] = a1;
@@ -4311,29 +4480,28 @@ void main() {
         return;
     } else {
         float a[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        for (uint t = lane_t; t < tasks; t += 8u) {
-            const uint64_t bo = uint64_t(t >> 1u) * 36u;
-            const uint half_idx = t & 1u;
-            const uint s0 = 2u * half_idx;
-            const uint sw = U32(w_row + bo).v[0];
-            const uvec4 qv = U32x4(w_row + bo + 4u + 16u * half_idx).v[0];
-            const uint64_t toff = uint64_t(t) * 128u;
-            [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
-                const uint64_t xo = toff + 64u * sb;
-                const float d = i2_aos_ue4m3_x16k(sw >> (8u * (s0 + sb)));
+        for (uint b = lane_t; b < n_blks64; b += 2u) {
+            const uint64_t bo = uint64_t(b) * 36u;
+            const uint64_t xo = uint64_t(b) * 256u;
+            const uint sw = I2ROU32(w_row + bo).v[0];
+            const uvec4 q0 = I2ROU32x4(w_row + bo + 4u).v[0];
+            const uvec4 q1 = I2ROU32x4(w_row + bo + 20u).v[0];
+            [[unroll]] for (uint sb = 0u; sb < 4u; sb++) {
+                const float d = i2_aos_ue4m3_x16k(sw >> (8u * sb));
+                const uvec2 qw = sb == 0u ? q0.xy : (sb == 1u ? q0.zw : (sb == 2u ? q1.xy : q1.zw));
                 vec4 w0, w1, w2, w3;
-                i2_nvfp4_decode_u2(sb == 0u ? qv.xy : qv.zw, w0, w1, w2, w3);
+                i2_nvfp4_decode_u2(qw, w0, w1, w2, w3);
                 [[unroll]] for (uint m = 0u; m < 8u; m++) {
                     if (m >= cnt) break;
-                    const uint64_t p = x_base + uint64_t(dm4_xoff[m]) * 4u + xo;
-                    a[m] += d * (dot(w0, F32x4(p).v[0]) + dot(w1, F32x4(p + 16u).v[0])
-                               + dot(w2, F32x4(p + 32u).v[0]) + dot(w3, F32x4(p + 48u).v[0]));
+                    const uint64_t p = x_base + uint64_t(dm4_xoff[m]) * 4u + xo + 64u * sb;
+                    a[m] = fma(d, dot(w0, I2ROF32x4(p).v[0]) + dot(w1, I2ROF32x4(p + 16u).v[0])
+                                + dot(w2, I2ROF32x4(p + 32u).v[0]) + dot(w3, I2ROF32x4(p + 48u).v[0]), a[m]);
                 }
             }
         }
         [[unroll]] for (uint m = 0u; m < 8u; m++) {
             if (m >= cnt) break;
-            a[m] = dm4_sum8(a[m]);
+            a[m] += subgroupShuffleXor(a[m], 1u);
         }
         if (lane_t == 0u) {
             [[unroll]] for (uint m = 0u; m < 8u; m++) {
@@ -4344,27 +4512,28 @@ void main() {
         return;
     }
 #elif defined(KERNEL_inkling2_moe_down_m4_q8_0)
-    // 4 rows/sg (8 lanes/row) = 32 rows/WG: 8 x 34B = 272B coalesced bursts + 2x grid occupancy!
-    const uint row_in_sg = gl_SubgroupInvocationID >> 3u;
-    const uint lane_t = gl_SubgroupInvocationID & 7u;
-    const uint n = gl_WorkGroupID.x * 32u + gl_SubgroupID * 4u + row_in_sg;
+    // 8 rows/sg (4 lanes/row) x 4 subgroups (128 threads/WG) = 32 rows/WG:
+    // 36/4 = 9.0 exact waves (eliminates 4.5-wave tail stall at KK=1152)!
+    const uint row_in_sg = gl_SubgroupInvocationID >> 2u;
+    const uint lane_t = gl_SubgroupInvocationID & 3u;
+    const uint n = gl_WorkGroupID.x * 32u + gl_SubgroupID * 8u + row_in_sg;
     if (n >= H) return;
     const uint64_t w_row = arg(1) + (uint64_t(e) * uint64_t(H) + uint64_t(n)) * uint64_t(row_bytes);
 
     if (cnt == 1u) {
         const uint64_t xr0 = x_base + uint64_t(dm4_xoff[0]) * 4u;
         float a0 = 0.0;
-        for (uint t = lane_t; t < tasks; t += 8u) {
+        for (uint t = lane_t; t < tasks; t += 4u) {
             a0 += i2_q8_dot_ptr(w_row, t, xr0 + uint64_t(t) * 128u);
         }
-        a0 = dm4_sum8(a0);
+        a0 = dm4_sum4(a0);
         if (lane_t == 0u) F32(arg(5)).v[dm4_rks[0] * H + n] = a0;
         return;
     } else if (cnt == 2u) {
         const uint64_t xr0 = x_base + uint64_t(dm4_xoff[0]) * 4u;
         const uint64_t xr1 = x_base + uint64_t(dm4_xoff[1]) * 4u;
         float a0 = 0.0, a1 = 0.0;
-        for (uint t = lane_t; t < tasks; t += 8u) {
+        for (uint t = lane_t; t < tasks; t += 4u) {
             float d; vec4 w[8];
             i2_q8_decode_raw(w_row, t, d, w);
             float s0 = 0.0, s1 = 0.0;
@@ -4375,7 +4544,7 @@ void main() {
             }
             a0 += d * s0; a1 += d * s1;
         }
-        a0 = dm4_sum8(a0); a1 = dm4_sum8(a1);
+        a0 = dm4_sum4(a0); a1 = dm4_sum4(a1);
         if (lane_t == 0u) {
             F32(arg(5)).v[dm4_rks[0] * H + n] = a0;
             F32(arg(5)).v[dm4_rks[1] * H + n] = a1;
@@ -4383,7 +4552,7 @@ void main() {
         return;
     } else {
         float a[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        for (uint t = lane_t; t < tasks; t += 8u) {
+        for (uint t = lane_t; t < tasks; t += 4u) {
             float d; vec4 w[8];
             i2_q8_decode_raw(w_row, t, d, w);
             const uint64_t toff = uint64_t(t) * 128u;
@@ -4397,7 +4566,7 @@ void main() {
         }
         [[unroll]] for (uint m = 0u; m < 8u; m++) {
             if (m >= cnt) break;
-            a[m] = dm4_sum8(a[m]);
+            a[m] = dm4_sum4(a[m]);
         }
         if (lane_t == 0u) {
             [[unroll]] for (uint m = 0u; m < 8u; m++) {
@@ -6710,31 +6879,34 @@ void main() {
 // Params: 4 vocab, 5 K (multiple of 32), 6 row_bytes.
 #ifdef KERNEL_inkling2_draft_head_q4_0_argmax
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I2Q4Pairs { u16vec4 v[]; };
-shared float dhq4_bv[8];
-shared uint dhq4_bi[8];
+shared float dhq4_bv[4];
+shared uint dhq4_bi[4];
 
-float dhq4_dot_l8(uint64_t b, uint64_t xt) {
+float dhq4_dot_xv(uint64_t b, in vec4 xv[8]) {
     const float d = unpackHalf2x16(uint(U16(b).v[0])).x;
     const u16vec4 p0 = I2Q4Pairs(b + 2u).v[0];
     const u16vec4 p1 = I2Q4Pairs(b + 2u).v[1];
-    float s = 0.0;
-#define DHQ4_Q(w0, w1, qoff)                                                                  \
+    vec4 s = vec4(0.0);
+#define DHQ4_Q(w0, w1, q)                                                                     \
     {                                                                                         \
         const vec4 lo = vec4(float(int((w0) & 15u) - 8), float(int(((w0) >> 8u) & 15u) - 8),  \
                              float(int((w1) & 15u) - 8), float(int(((w1) >> 8u) & 15u) - 8)); \
         const vec4 hi = vec4(float(int(((w0) >> 4u) & 15u) - 8), float(int((w0) >> 12u) - 8), \
                              float(int(((w1) >> 4u) & 15u) - 8), float(int((w1) >> 12u) - 8)); \
-        s += dot(lo, F32x4(xt + (qoff)).v[0]) + dot(hi, F32x4(xt + (qoff) + 64u).v[0]);       \
+        s = fma(lo, xv[(q)], s);                                                              \
+        s = fma(hi, xv[(q) + 4u], s);                                                         \
     }
     DHQ4_Q(uint(p0.x), uint(p0.y), 0u)
-    DHQ4_Q(uint(p0.z), uint(p0.w), 16u)
-    DHQ4_Q(uint(p1.x), uint(p1.y), 32u)
-    DHQ4_Q(uint(p1.z), uint(p1.w), 48u)
+    DHQ4_Q(uint(p0.z), uint(p0.w), 1u)
+    DHQ4_Q(uint(p1.x), uint(p1.y), 2u)
+    DHQ4_Q(uint(p1.z), uint(p1.w), 3u)
 #undef DHQ4_Q
-    return d * s;
+    return d * ((s.x + s.y) + (s.z + s.w));
 }
 
 void main() {
+    // 128 threads (4 subgroups x 4 lane-groups x 2 weight rows = 32 rows/WG):
+    // shares X loads across 2 weight rows, keeps signed (q - 8) exact for zero weights.
     const uint wg = gl_WorkGroupID.x;
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
@@ -6747,20 +6919,42 @@ void main() {
     const uint64_t X = arg(0);
     const uint64_t W = arg(1);
 
-    const uint n = (wg * 8u + sg) * 4u + row_in_sg;
-    float acc = 0.0;
-    if (n < vocab) {
-        const uint64_t r_ptr = W + uint64_t(n) * uint64_t(row_bytes);
+    const uint n0 = ((wg * 4u + sg) * 4u + row_in_sg) * 2u;
+    const uint n1 = n0 + 1u;
+    const bool has0 = n0 < vocab;
+    const bool has1 = n1 < vocab;
+    float acc0 = 0.0, acc1 = 0.0;
+    if (has0) {
+        const uint64_t r0 = W + uint64_t(n0) * uint64_t(row_bytes);
+        const uint64_t r1 = W + uint64_t(has1 ? n1 : n0) * uint64_t(row_bytes);
         for (uint t = lane_t; t < tasks; t += 8u) {
-            acc += dhq4_dot_l8(r_ptr + uint64_t(t) * 18u, X + uint64_t(t) * 128u);
+            const uint64_t xt = X + uint64_t(t) * 128u;
+            vec4 xv[8];
+            [[unroll]] for (uint q = 0u; q < 8u; q++) {
+                xv[q] = F32x4(xt + 16u * q).v[0];
+            }
+            const uint64_t boff = uint64_t(t) * 18u;
+            acc0 += dhq4_dot_xv(r0 + boff, xv);
+            if (has1) acc1 += dhq4_dot_xv(r1 + boff, xv);
         }
     }
-    acc += subgroupShuffleXor(acc, 4u);
-    acc += subgroupShuffleXor(acc, 2u);
-    acc += subgroupShuffleXor(acc, 1u);
+    acc0 += subgroupShuffleXor(acc0, 4u);
+    acc0 += subgroupShuffleXor(acc0, 2u);
+    acc0 += subgroupShuffleXor(acc0, 1u);
+    acc1 += subgroupShuffleXor(acc1, 4u);
+    acc1 += subgroupShuffleXor(acc1, 2u);
+    acc1 += subgroupShuffleXor(acc1, 1u);
 
-    const float my_v = (lane_t == 0u && n < vocab) ? acc : (-1.0 / 0.0);
-    const uint my_i = (lane_t == 0u && n < vocab) ? n : 0xffffffffu;
+    float my_v = -1.0 / 0.0;
+    uint my_i = 0xffffffffu;
+    if (lane_t == 0u && has0) {
+        my_v = acc0;
+        my_i = n0;
+        if (has1 && acc1 > my_v) {
+            my_v = acc1;
+            my_i = n1;
+        }
+    }
     const float sv = subgroupMax(my_v);
     const uint si = subgroupMin(my_v == sv ? my_i : 0xffffffffu);
     if (lane == 0u) {
@@ -6769,8 +6963,8 @@ void main() {
     }
     barrier();
     if (sg == 0u) {
-        const float lv = lane < 8u ? dhq4_bv[lane] : (-1.0 / 0.0);
-        const uint li = lane < 8u ? dhq4_bi[lane] : 0xffffffffu;
+        const float lv = lane < 4u ? dhq4_bv[lane] : (-1.0 / 0.0);
+        const uint li = lane < 4u ? dhq4_bi[lane] : 0xffffffffu;
         const float mv = subgroupMax(lv);
         const uint mi = subgroupMin(lv == mv ? li : 0xffffffffu);
         if (lane == 0u) {

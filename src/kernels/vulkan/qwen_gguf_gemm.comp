@@ -41,7 +41,8 @@
 
 uint qgg_bf16_bits(float f) {
     const uint u = floatBitsToUint(f);
-    return (u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u;
+    const uint r = u + 0x7fffu + ((u >> 16u) & 1u);
+    return ((u & 0x7fffffffu) > 0x7f800000u ? (u | 0x00400000u) : r) >> 16u;
 }
 
 float qgg_silu_mul(float g, float u) {
@@ -189,7 +190,10 @@ float qgg_silu_mul(float g, float u) {
 #define GM_STEP 64u
 
 uint gm_pair(uint lo, uint hi) { return (lo >> 16u) | (hi & 0xffff0000u); }
-uint gm_round_w(float f) { return floatBitsToUint(f) + 0x8000u; }
+uint gm_pair_f(float lo, float hi) {
+    return pack32(u16vec2(bfloat16BitsToUintEXT(bf16_native(lo)),
+                          bfloat16BitsToUintEXT(bf16_native(hi))));
+}
 
 #ifdef GM_FAST_DECODE8
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer QggU16x4 { u16vec4 v[]; };
@@ -198,10 +202,10 @@ shared uvec4 gm_tile[2u * GM_STEP * 8u];
 #define GM_STORE_TILE(at, w)                                                                  \
     [[unroll]] for (uint i = 0u; i < 4u; i++) {                                               \
         gm_tile[(at) + 16u * i] = uvec4(                                                      \
-            gm_pair(gm_round_w(w[0][2u * i]), gm_round_w(w[1][2u * i])),                      \
-            gm_pair(gm_round_w(w[2u][2u * i]), gm_round_w(w[3u][2u * i])),                    \
-            gm_pair(gm_round_w(w[0][2u * i + 1u]), gm_round_w(w[1][2u * i + 1u])),            \
-            gm_pair(gm_round_w(w[2u][2u * i + 1u]), gm_round_w(w[3u][2u * i + 1u])));         \
+            gm_pair_f(w[0][2u * i], w[1][2u * i]),                                            \
+            gm_pair_f(w[2u][2u * i], w[3u][2u * i]),                                          \
+            gm_pair_f(w[0][2u * i + 1u], w[1][2u * i + 1u]),                                  \
+            gm_pair_f(w[2u][2u * i + 1u], w[3u][2u * i + 1u]));                               \
     }
 
 uvec4 gm_load_tile(uint idx) { return gm_tile[idx]; }
@@ -301,15 +305,22 @@ void gm_decode8(uint64_t row, uint k, out float w[8]) {
     const uint lshift = 4u * (q >> 1u), hshift = 2u * q;
     const u16vec4 lov = QggU16x4(ql).v[0];
     const u16vec4 hiv = QggU16x4(qh).v[0];
-    [[unroll]] for (uint i = 0u; i < 4u; i++) {
-        const uint lo = uint(lov[i]) >> lshift;
-        const uint hi = uint(hiv[i]) >> hshift;
-        [[unroll]] for (uint c2 = 0u; c2 < 2u; c2++) {
-            const uint c = ((lo >> (8u * c2)) & 0xfu) | (((hi >> (8u * c2)) & 3u) << 4u);
-            precise float v = s * float(int(c) - 32);
-            w[2u * i + c2] = v;
-        }
-    }
+    const uint lw0 = pack32(lov.xy) >> lshift;
+    const uint hw0 = pack32(hiv.xy) >> hshift;
+    const uint lw1 = pack32(lov.zw) >> lshift;
+    const uint hw1 = pack32(hiv.zw) >> hshift;
+    const uint c02 = (lw0 & 0x000f000fu) | ((hw0 & 0x00030003u) << 4u);
+    const uint c13 = ((lw0 >> 8u) & 0x000f000fu) | (((hw0 >> 8u) & 0x00030003u) << 4u);
+    const uint c46 = (lw1 & 0x000f000fu) | ((hw1 & 0x00030003u) << 4u);
+    const uint c57 = ((lw1 >> 8u) & 0x000f000fu) | (((hw1 >> 8u) & 0x00030003u) << 4u);
+    const f16vec2 f02 = uint16BitsToFloat16(unpack16(0x64006400u | c02)) - f16vec2(1056.0);
+    const f16vec2 f13 = uint16BitsToFloat16(unpack16(0x64006400u | c13)) - f16vec2(1056.0);
+    const f16vec2 f46 = uint16BitsToFloat16(unpack16(0x64006400u | c46)) - f16vec2(1056.0);
+    const f16vec2 f57 = uint16BitsToFloat16(unpack16(0x64006400u | c57)) - f16vec2(1056.0);
+    w[0] = s * float(f02.x); w[1] = s * float(f13.x);
+    w[2] = s * float(f02.y); w[3] = s * float(f13.y);
+    w[4] = s * float(f46.x); w[5] = s * float(f57.x);
+    w[6] = s * float(f46.y); w[7] = s * float(f57.y);
 #elif defined(GM_FAST_IQ4_NL)
     const uint64_t b = row + uint64_t(k >> 5u) * 18u;
     const float d = glm53_h2f(uint(U16(b).v[0]));
@@ -497,6 +508,49 @@ void main() {
             gm_tile[at + 32u] = uvec4(gm_pair(hi0.x, hi1.x), gm_pair(hi2.x, hi3.x), gm_pair(hi0.y, hi1.y), gm_pair(hi2.y, hi3.y));
             gm_tile[at + 48u] = uvec4(gm_pair(hi0.z, hi1.z), gm_pair(hi2.z, hi3.z), gm_pair(hi0.w, hi1.w), gm_pair(hi2.w, hi3.w));
         }
+#elif defined(GM_FAST_Q6_K)
+        {
+            const uint k_cur = k0 + 8u * k8;
+            const uint ts = k_cur >> 5u, o = (k_cur >> 3u) & 3u;
+            const uint n = (ts >> 2u) & 1u, q = ts & 3u;
+            const uint lshift = 4u * (q >> 1u), hshift = 2u * q;
+            const uint sc_sh = o < 2u ? 24u : 16u;
+            const uint sc_idx = 4u * n + q;
+            const uint64_t sb_off = uint64_t(ts >> 3u) * 210u;
+            const uint64_t ql_off = sb_off + 64u * n + 32u * (q & 1u) + 8u * o;
+            const uint64_t qh_off = sb_off + 128u + 32u * n + 8u * o;
+            uvec4 bf[4];
+            [[unroll]] for (uint r = 0u; r < 4u; r++) {
+                const float d = glm53_h2f(uint(U16(wr[r] + sb_off).v[104]));
+                const uint sw = uint(U16(wr[r] + sb_off + 192u).v[sc_idx]);
+                precise float s = d * float(int(sw << sc_sh) >> 24);
+                const u16vec4 lov = QggU16x4(wr[r] + ql_off).v[0];
+                const u16vec4 hiv = QggU16x4(wr[r] + qh_off).v[0];
+                const uint lw0 = pack32(lov.xy) >> lshift;
+                const uint hw0 = pack32(hiv.xy) >> hshift;
+                const uint lw1 = pack32(lov.zw) >> lshift;
+                const uint hw1 = pack32(hiv.zw) >> hshift;
+                const uint c02 = (lw0 & 0x000f000fu) | ((hw0 & 0x00030003u) << 4u);
+                const uint c13 = ((lw0 >> 8u) & 0x000f000fu) | (((hw0 >> 8u) & 0x00030003u) << 4u);
+                const uint c46 = (lw1 & 0x000f000fu) | ((hw1 & 0x00030003u) << 4u);
+                const uint c57 = ((lw1 >> 8u) & 0x000f000fu) | (((hw1 >> 8u) & 0x00030003u) << 4u);
+                const f16vec2 f02 = uint16BitsToFloat16(unpack16(0x64006400u | c02)) - f16vec2(1056.0);
+                const f16vec2 f13 = uint16BitsToFloat16(unpack16(0x64006400u | c13)) - f16vec2(1056.0);
+                const f16vec2 f46 = uint16BitsToFloat16(unpack16(0x64006400u | c46)) - f16vec2(1056.0);
+                const f16vec2 f57 = uint16BitsToFloat16(unpack16(0x64006400u | c57)) - f16vec2(1056.0);
+                const uvec4 lo = floatBitsToUint(vec4(float(f02.x), float(f13.x), float(f02.y), float(f13.y)) * s) + 0x8000u;
+                const uvec4 hi = floatBitsToUint(vec4(float(f46.x), float(f57.x), float(f46.y), float(f57.y)) * s) + 0x8000u;
+                bf[r] = uvec4(gm_pair(lo.x, lo.y), gm_pair(lo.z, lo.w), gm_pair(hi.x, hi.y), gm_pair(hi.z, hi.w));
+            }
+            const uint at = tile_at + 64u * k8 + quad;
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                gm_tile[at + 16u * i] = uvec4(
+                    (bf[0][i] & 0xffffu) | (bf[1][i] << 16u),
+                    (bf[2][i] & 0xffffu) | (bf[3][i] << 16u),
+                    (bf[0][i] >> 16u) | (bf[1][i] & 0xffff0000u),
+                    (bf[2][i] >> 16u) | (bf[3][i] & 0xffff0000u));
+            }
+        }
 #else
         {
             float w[4][8];
@@ -511,7 +565,7 @@ void main() {
             const uint base_kp = 16u * t_local;
             const uint comp = 2u * odd + half_q;
             [[unroll]] for (uint p = 0u; p < 16u; p++) {
-                const uint pair_k = gm_pair(gm_round_w(w[2u * p]), gm_round_w(w[2u * p + 1u]));
+                const uint pair_k = gm_pair_f(w[2u * p], w[2u * p + 1u]);
                 const uint peer_k = subgroupShuffleXor(pair_k, 1u);
                 const uint word = odd == 0u
                     ? ((pair_k & 0xffffu) | (peer_k << 16u))
@@ -528,17 +582,19 @@ void main() {
                 const uint b_at = tile_at + lane_at + kk * 8u;
                 uvec4 v[GM_SUB / 8u];
                 [[unroll]] for (uint h = 0u; h < GM_SUB / 8u; h++) v[h] = xa.v[a_at[h] + at];
-                const uvec4 b0 = gm_load_tile(b_at), b1 = gm_load_tile(b_at + 4u);
-                const uvec4 b2 = gm_load_tile(b_at + 8u), b3 = gm_load_tile(b_at + 12u);
+                const uvec4 b0 = gm_load_tile(b_at);
                 MatA ma[GM_SUB / 16u];
                 [[unroll]] for (uint i = 0u; i < GM_SUB / 16u; i++) {
                     MAT_A_OF_ROWS(ma[i], v[2u * i], v[2u * i + 1u], odd16)
                 }
                 MatB mb;
+                const uvec4 b1 = gm_load_tile(b_at + 4u);
                 MAT_OF_WORDS(mb, b0)
                 [[unroll]] for (uint i = 0u; i < GM_SUB / 16u; i++) acc[i][0] = coopMatMulAdd(ma[i], mb, acc[i][0]);
+                const uvec4 b2 = gm_load_tile(b_at + 8u);
                 MAT_OF_WORDS(mb, b1)
                 [[unroll]] for (uint i = 0u; i < GM_SUB / 16u; i++) acc[i][1] = coopMatMulAdd(ma[i], mb, acc[i][1]);
+                const uvec4 b3 = gm_load_tile(b_at + 12u);
                 MAT_OF_WORDS(mb, b2)
                 [[unroll]] for (uint i = 0u; i < GM_SUB / 16u; i++) acc[i][2] = coopMatMulAdd(ma[i], mb, acc[i][2]);
                 MAT_OF_WORDS(mb, b3)

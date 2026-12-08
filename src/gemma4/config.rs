@@ -26,9 +26,19 @@ pub struct Config {
     pub vocab: usize,
     /// The dense (shared) MLP's width.
     pub ff: usize,
+    /// Routed experts' FFN width (0 for dense variants such as E4B).
     pub ff_expert: usize,
+    /// Number of routed experts (0 for dense variants such as E4B).
     pub n_expert: usize,
+    /// Routed experts active per token (0 for dense variants).
     pub n_expert_used: usize,
+    /// Per-layer embedding width (`embedding_length_per_layer_input`, 0 when absent).
+    pub ple_dim: usize,
+    /// Trailing layers that reuse an earlier layer's KV cache (`attention.shared_kv_layers`).
+    pub shared_kv_layers: usize,
+    /// Per layer: index of the layer whose KV cache this layer reads (`il` when
+    /// `il < n_kv_layers()`, else the last KV-owning layer with the same SWA kind).
+    pub kv_source: Vec<usize>,
     pub n_head: usize,
     /// Per layer: sliding-window attention (else global).
     pub swa: Vec<bool>,
@@ -178,8 +188,7 @@ impl Config {
     /// The shape from a GGUF's metadata and the embedding's row count (the
     /// vocabulary; the tokenizer's list must have as many entries).
     /// Metadata lily's graph does not implement (RoPE scaling, attention
-    /// scaling, per-layer embeddings, shared KV layers) is refused rather
-    /// than ignored.
+    /// scaling) is refused rather than ignored.
     pub fn from_metadata(meta: &BTreeMap<String, Value>, vocab: u64) -> Result<Self> {
         let arch = meta.get("general.architecture").and_then(Value::as_str);
         ensure!(arch == Some(ARCH), "GGUF architecture {arch:?}, expected {ARCH:?}");
@@ -208,19 +217,47 @@ impl Config {
         }
         m.refuse_float("rope.scaling.factor", &[0.0, 1.0])?;
         m.refuse_float("attention.scale", &[0.0, 1.0])?;
-        m.refuse_int("embedding_length_per_layer_input", 0)?;
-        m.refuse_int("attention.shared_kv_layers", 0)?;
         m.refuse_float("expert_weights_scale", &[0.0, 1.0])?;
         // LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX.
         m.refuse_int("expert_gating_func", 1)?;
+        let ple_dim = m.u_or("embedding_length_per_layer_input", 1024, 0)?;
+        let shared_kv_layers = m.u_or("attention.shared_kv_layers", n_layer, 0)?;
+        ensure!(
+            shared_kv_layers < n_layer,
+            "{ARCH}.attention.shared_kv_layers {shared_kv_layers} >= block_count {n_layer}"
+        );
+        let n_kv = n_layer - shared_kv_layers;
+        let mut kv_source = Vec::with_capacity(n_layer);
+        for il in 0..n_layer {
+            if il < n_kv {
+                kv_source.push(il);
+            } else {
+                let src = (0..n_kv)
+                    .rev()
+                    .find(|&j| swa[j] == swa[il])
+                    .with_context(|| {
+                        format!(
+                            "layer {il}: no earlier KV layer with swa={}",
+                            swa[il]
+                        )
+                    })?;
+                kv_source.push(src);
+            }
+        }
+        let n_expert = m.u_or("expert_count", 1 << 12, 0)?;
+        let n_expert_used = m.u_or("expert_used_count", 1 << 12, 0)?;
+        let ff_expert = m.u_or("expert_feed_forward_length", 1 << 16, 0)?;
         let mut c = Self {
             n_layer,
             hidden: m.u("embedding_length", MAX_HIDDEN)?,
             vocab: vocab as usize,
             ff: m.u("feed_forward_length", 1 << 16)?,
-            ff_expert: m.u("expert_feed_forward_length", 1 << 16)?,
-            n_expert: m.u("expert_count", 1 << 12)?,
-            n_expert_used: m.u("expert_used_count", 1 << 12)?,
+            ff_expert,
+            n_expert,
+            n_expert_used,
+            ple_dim,
+            shared_kv_layers,
+            kv_source,
             n_head: m.u("attention.head_count", 1024)?,
             swa,
             n_head_kv,
@@ -269,6 +306,9 @@ impl Config {
             ff_expert: 704,
             n_expert: 128,
             n_expert_used: 8,
+            ple_dim: 0,
+            shared_kv_layers: 0,
+            kv_source: (0..30).collect(),
             n_head: 16,
             n_head_kv: swa.iter().map(|&s| if s { 8 } else { 2 }).collect(),
             swa,
@@ -287,18 +327,64 @@ impl Config {
         }
     }
 
+    /// Gemma 4 / MedGemma 2 E4B's shape (dense + PLE + 18 shared KV layers).
+    pub fn gemma4_e4b() -> Self {
+        let n_layer = 42;
+        let shared_kv_layers = 18;
+        let n_kv = n_layer - shared_kv_layers;
+        let swa: Vec<bool> = (0..n_layer).map(|il| il % 6 != 5).collect();
+        let kv_source = (0..n_layer)
+            .map(|il| if il < n_kv { il } else if swa[il] { 22 } else { 23 })
+            .collect();
+        Self {
+            n_layer,
+            hidden: 2560,
+            vocab: 262144,
+            ff: 10240,
+            ff_expert: 0,
+            n_expert: 0,
+            n_expert_used: 0,
+            ple_dim: 256,
+            shared_kv_layers,
+            kv_source,
+            n_head: 8,
+            n_head_kv: vec![2; n_layer],
+            swa,
+            head_dim: 512,
+            head_dim_swa: 256,
+            window: 512,
+            rope_base: 1e6,
+            rope_base_swa: 1e4,
+            rms_eps: 1e-6,
+            softcap: 30.0,
+            context_length: 131072,
+            bos: 2,
+            eos: 1,
+            k_rot: (0..n_layer).map(|il| if il % 6 != 5 { 128 } else { 256 }).collect(),
+        }
+    }
+
     /// The shapes the kernels take, checked before anything is mapped.
     pub fn validate(&self) -> Result<()> {
         ensure!(
             (1..=MAX_LAYERS).contains(&self.n_layer)
                 && self.swa.len() == self.n_layer
                 && self.n_head_kv.len() == self.n_layer
-                && self.k_rot.len() == self.n_layer,
-            "{} layers, {} sliding-window flags, {} KV head counts",
+                && self.k_rot.len() == self.n_layer
+                && self.kv_source.len() == self.n_layer,
+            "{} layers, {} sliding-window flags, {} KV head counts, {} kv_source entries",
             self.n_layer,
             self.swa.len(),
-            self.n_head_kv.len()
+            self.n_head_kv.len(),
+            self.kv_source.len()
         );
+        ensure!(
+            self.shared_kv_layers < self.n_layer,
+            "attention.shared_kv_layers {} >= block_count {}",
+            self.shared_kv_layers,
+            self.n_layer
+        );
+        let n_kv = self.n_kv_layers();
         for il in 0..self.n_layer {
             let half = self.head_dim_of(il) / 2;
             let r = self.k_rot[il];
@@ -306,6 +392,18 @@ impl Config {
                 r == half || (r > 0 && r < half && r.is_multiple_of(64)),
                 "layer {il}: a K cache of {r} RoPE pairs of {half}"
             );
+            let src = self.kv_source[il];
+            if il < n_kv {
+                ensure!(src == il, "layer {il}: kv_source {src} != {il}");
+            } else {
+                ensure!(
+                    src < n_kv
+                        && self.swa[src] == self.swa[il]
+                        && self.n_head_kv[src] == self.n_head_kv[il]
+                        && self.k_rot[src] == self.k_rot[il],
+                    "layer {il}: invalid shared KV source {src}"
+                );
+            }
         }
         ensure!(
             (1..=MAX_VOCAB).contains(&self.vocab),
@@ -322,28 +420,44 @@ impl Config {
             self.hidden
         );
         ensure!(
+            self.ple_dim == 0
+                || ((256..=1024).contains(&self.ple_dim)
+                    && self.ple_dim.is_multiple_of(256)),
+            "embedding_length_per_layer_input {} (lily takes 0 or multiples of 256 up to 1024)",
+            self.ple_dim
+        );
+        ensure!(
             self.ff > 0 && self.ff.is_multiple_of(64),
             "feed_forward_length {} (the prompt GEMM's down projection takes multiples of 64)",
             self.ff
         );
-        // The decode down kernel reads IQ4_NL in pairs of 32-value blocks,
-        // the grouped GEMMs 64-row tiles.
-        ensure!(
-            self.ff_expert > 0 && self.ff_expert.is_multiple_of(64),
-            "expert_feed_forward_length {} (lily takes multiples of 64)",
-            self.ff_expert
-        );
-        // The router: 8 experts a lane of one subgroup, at most 32 picks;
-        // the grouped experts take a power of two used.
-        ensure!(
-            (1..=256).contains(&self.n_expert)
-                && self.n_expert_used.is_power_of_two()
-                && self.n_expert_used <= 32
-                && self.n_expert_used <= self.n_expert,
-            "{} experts, {} used (lily takes a power of two up to 32 of at most 256)",
-            self.n_expert,
-            self.n_expert_used
-        );
+        if self.n_expert == 0 {
+            ensure!(
+                self.n_expert_used == 0 && self.ff_expert == 0,
+                "dense model (expert_count=0) with expert_used_count={} / expert_feed_forward_length={}",
+                self.n_expert_used,
+                self.ff_expert
+            );
+        } else {
+            // The decode down kernel reads IQ4_NL in pairs of 32-value blocks,
+            // the grouped GEMMs 64-row tiles.
+            ensure!(
+                self.ff_expert > 0 && self.ff_expert.is_multiple_of(64),
+                "expert_feed_forward_length {} (lily takes multiples of 64)",
+                self.ff_expert
+            );
+            // The router: 8 experts a lane of one subgroup, at most 32 picks;
+            // the grouped experts take a power of two used.
+            ensure!(
+                (1..=256).contains(&self.n_expert)
+                    && self.n_expert_used.is_power_of_two()
+                    && self.n_expert_used <= 32
+                    && self.n_expert_used <= self.n_expert,
+                "{} experts, {} used (lily takes a power of two up to 32 of at most 256)",
+                self.n_expert,
+                self.n_expert_used
+            );
+        }
         ensure!(
             [256, 512].contains(&self.head_dim)
                 && [256, 512].contains(&self.head_dim_swa),
@@ -364,7 +478,7 @@ impl Config {
             );
         }
         ensure!(
-            self.swa.iter().any(|&s| !s),
+            self.swa[..n_kv].iter().any(|&s| !s),
             "no global layer (the draft model and the head read the last one)"
         );
         ensure!(
@@ -397,6 +511,33 @@ impl Config {
             );
         }
         Ok(())
+    }
+
+    /// True when the model has routed MoE layers (26B-A4B); false for dense variants (E4B).
+    pub fn is_moe(&self) -> bool {
+        self.n_expert > 0
+    }
+
+    /// True when the model has Per-Layer Embeddings (E4B / E2B).
+    pub fn has_ple(&self) -> bool {
+        self.ple_dim > 0
+    }
+
+    /// Number of leading layers that own a KV cache (`n_layer - shared_kv_layers`).
+    pub fn n_kv_layers(&self) -> usize {
+        self.n_layer - self.shared_kv_layers
+    }
+
+    /// True when layer `il` computes and stores its own K/V cache.
+    pub fn has_kv(&self, il: usize) -> bool {
+        il < self.n_kv_layers()
+    }
+
+    /// True when vision image spans use non-causal attention on SWA layers
+    /// (`use_bidirectional_attention == "vision"` in Gemma 4 26B-A4B / 31B;
+    /// E2B/E4B are always causal).
+    pub fn vision_non_causal(&self) -> bool {
+        !self.has_ple() && self.hidden != 1536 && self.hidden != 2560
     }
 
     /// Head width of layer `il`.
@@ -449,13 +590,17 @@ fn k_rot_pairs(g: &Gguf, c: &Config) -> Result<Vec<usize>> {
         }
         _ => None,
     };
-    Ok((0..c.n_layer)
-        .map(|il| {
+    let mut out = Vec::with_capacity(c.n_layer);
+    for il in 0..c.n_layer {
+        if c.has_kv(il) {
             let own_v = g.tensor(&format!("blk.{il}.attn_v.weight")).is_some();
             let ff = ff.as_deref().filter(|_| !c.swa[il] && !own_v);
-            k_rot_of(c.head_dim_of(il), ff)
-        })
-        .collect())
+            out.push(k_rot_of(c.head_dim_of(il), ff));
+        } else {
+            out.push(out[c.kv_source[il]]);
+        }
+    }
+    Ok(out)
 }
 
 /// The RoPE pairs a K cache keeps for a head of `d` values: with `ff`, the

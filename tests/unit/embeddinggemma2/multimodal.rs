@@ -642,6 +642,13 @@ fn multimodal_vision_audio_video_and_text_end_to_end_matches_cpu() {
             ffn_up,
             ffn_down,
             ffn_post_norm,
+            q_clamp: ClipClamp::default(),
+            k_clamp: ClipClamp::default(),
+            v_clamp: ClipClamp::default(),
+            attn_out_clamp: ClipClamp::default(),
+            ffn_gate_clamp: ClipClamp::default(),
+            ffn_up_clamp: ClipClamp::default(),
+            ffn_down_clamp: ClipClamp::default(),
         });
         v_cpu_layers.push(CpuVisionLayer {
             ln1: c_ln1,

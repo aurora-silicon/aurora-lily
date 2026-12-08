@@ -45,8 +45,12 @@ impl ClipClamp {
                 info.dims
             );
             let vals = g.read_rows_f32(info, 0..1)?;
-            ensure!(vals.len() == 1 && vals[0].is_finite(), "{name} scalar not finite");
-            Ok(vals[0])
+            ensure!(vals.len() == 1 && !vals[0].is_nan(), "{name} scalar is NaN");
+            // Unclamped Gemma4ClippableLinear bounds are stored as +/-inf in
+            // some mmproj GGUFs (e.g. MedGemma 2 E4B audio layers); map them
+            // to +/-f32::MAX so `inp_active()` / `out_active()` treat them as
+            // no-ops.
+            Ok(vals[0].clamp(-f32::MAX, f32::MAX))
         };
         let c = Self {
             inp_min: read_scalar("input_min", -f32::MAX)?,
@@ -63,6 +67,18 @@ impl ClipClamp {
 
     pub fn same_inp(&self, other: &Self) -> bool {
         self.inp_min == other.inp_min && self.inp_max == other.inp_max
+    }
+
+    pub fn inp_active(&self) -> bool {
+        self.inp_min > -f32::MAX || self.inp_max < f32::MAX
+    }
+
+    pub fn out_active(&self) -> bool {
+        self.out_min > -f32::MAX || self.out_max < f32::MAX
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.inp_active() || self.out_active()
     }
 }
 
@@ -83,6 +99,10 @@ pub struct VisionConfig {
     pub rope_theta: f32,
     pub image_mean: [f32; 3],
     pub image_std: [f32; 3],
+    /// Whether the projector applies post-pool standardization
+    /// `(pooled - v.std_bias) * v.std_scale` before pre-projection RMSNorm
+    /// (MedGemma 2 / Gemma 4 26B-A4B vision tower).
+    pub has_std: bool,
 }
 
 impl VisionConfig {
@@ -111,7 +131,10 @@ impl VisionConfig {
 
         ensure!(n_head > 0 && hidden.is_multiple_of(n_head));
         let head_dim = hidden / n_head;
-        ensure!(head_dim == 64, "gemma4v head_dim {head_dim}, expected 64");
+        ensure!(
+            head_dim == 64 || head_dim == 72,
+            "gemma4v head_dim {head_dim}, expected 64 or 72"
+        );
         ensure!(
             proj_dim == text_hidden,
             "vision projection_dim {proj_dim} != text hidden {text_hidden}"
@@ -124,6 +147,7 @@ impl VisionConfig {
             pos.dims
         );
         let pos_size = pos.dims[1] as usize;
+        let has_std = g.tensor("v.std_bias").is_some() || g.tensor("v.std_scale").is_some();
 
         let c = Self {
             n_layer,
@@ -140,6 +164,7 @@ impl VisionConfig {
             rope_theta,
             image_mean,
             image_std,
+            has_std,
         };
         c.validate()?;
         Ok(c)
@@ -161,6 +186,7 @@ impl VisionConfig {
             rope_theta: 100.0,
             image_mean: [0.0, 0.0, 0.0],
             image_std: [1.0, 1.0, 1.0],
+            has_std: false,
         }
     }
 
@@ -176,11 +202,18 @@ impl VisionConfig {
             self.hidden
         );
         ensure!(
-            self.ff > 0 && self.ff.is_multiple_of(64),
-            "vision ff {} must be positive multiple of 64",
+            self.ff > 0 && self.ff.is_multiple_of(16),
+            "vision ff {} must be positive multiple of 16",
             self.ff
         );
-        ensure!(self.head_dim == 64 && self.n_head * 64 == self.hidden);
+        ensure!(
+            (self.head_dim == 64 || self.head_dim == 72)
+                && self.n_head * self.head_dim == self.hidden,
+            "gemma4v head_dim {} / n_head {} / hidden {}",
+            self.head_dim,
+            self.n_head,
+            self.hidden
+        );
         ensure!(self.patch_size == 16, "gemma4v patch_size {} != 16", self.patch_size);
         ensure!(self.merge_size > 0 && self.merge_size <= 8);
         ensure!(self.proj_dim > 0 && self.proj_dim.is_multiple_of(64));
@@ -210,6 +243,10 @@ impl VisionConfig {
             &[self.hidden, self.pos_size, 2],
             F32,
         )?;
+        if self.has_std {
+            check_tensor(g, "v.std_bias", &[self.hidden], F32)?;
+            check_tensor(g, "v.std_scale", &[self.hidden], F32)?;
+        }
         check_tensor(
             g,
             "mm.input_projection.weight",
@@ -558,7 +595,10 @@ pub fn find_mmproj_beside(
         let Ok(g) = Gguf::open(&p) else {
             continue;
         };
-        if MmProjConfig::from_gguf(&g, text_hidden).is_err() {
+        let Ok(cfg) = MmProjConfig::from_gguf(&g, text_hidden) else {
+            continue;
+        };
+        if cfg.validate_gguf(&g).is_err() {
             continue;
         }
         let fname =

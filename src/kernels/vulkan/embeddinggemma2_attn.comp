@@ -258,6 +258,316 @@ void main() {
 }
 #endif
 
+#if defined(KERNEL_eg2_attn_mu_72)
+#define AD 72u
+#define MatAh coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatBh coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatCf coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define BQ 32u
+#define BK 64u
+#define NEG_INF (-1.0 / 0.0)
+#define H_LO(w) uint16BitsToHalf(uint16_t(w))
+#define H_HI(w) uint16BitsToHalf(uint16_t((w) >> 16))
+#define LOG2E uintBitsToFloat(0x3fb8aa3bu)
+
+// Head-dim 72 packed FlashAttention (BQ = 32 x BK = 64, 4 subgroups = 128 threads):
+// - Dims 0..64 use the exact same MAT_K64 QK^T and 4-subgroup PV layout as head_dim=64.
+// - Dims 64..72 add one K-order tail block in QK^T (zero-padded cols 8..15) and one
+//   overlapping tail block (cols 56..72, keeping cols 64..72) on subgroups 0 and 1 in PV.
+shared uvec4 q_tile[2u * 4u * 32u];
+shared uvec4 q_tail[2u * 32u];
+shared vec4 s_tile[BQ * BK / 4u];
+shared f16vec4 p_tile[BQ * BK / 4u];
+shared float row_max[BQ], row_sum[BQ], row_alpha[BQ];
+shared int row_lo[BQ], row_hi[BQ];
+
+void main() {
+    const uint n_head = arg_u32(6);
+    const uint kvh = arg_u32(7);
+    const uint half_window = arg_u32(8);
+    const uint M = arg_u32(9);
+    const uint want_f32 = arg_u32(10);
+
+    const uint G = n_head / kvh;
+    const uint kv = gl_WorkGroupID.y;
+    const uint P0 = gl_WorkGroupID.x * BQ;
+    const uint rows = M * G;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    // 1. Dims 0..64 of Q in MAT_K64 order.
+    for (uint idx = tid; idx < 256u; idx += 128u) {
+        const uint qb = idx >> 7u;
+        const uint t = (idx >> 5u) & 3u;
+        const uint l = idx & 31u;
+        const uint r0 = (l & 6u) | ((l >> 1u) & 8u);
+        const uint half_ = l & 1u, odd = (l >> 3u) & 1u;
+        const uint d0 = 32u * half_ + 2u * t + odd;
+        uint w[4];
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            const uint P = min(P0 + 16u * qb + r0 + h, rows - 1u);
+            const uint row = P / G, head = kv * G + P % G;
+            U16 q16 = U16(arg(0) + 2u * ((uint64_t(row) * uint64_t(n_head) + uint64_t(head)) * 72u));
+            w[2u * h] = uint(q16.v[d0]) | (uint(q16.v[d0 + 8u]) << 16u);
+            w[2u * h + 1u] = uint(q16.v[d0 + 16u]) | (uint(q16.v[d0 + 24u]) << 16u);
+        }
+        q_tile[idx] = uvec4(w[0], w[1], w[2], w[3]);
+    }
+
+    // 2. Dims 64..72 of Q in K-order (cols 8..15 zeroed -> half_ == 1 lanes are 0).
+    if (tid < 64u) {
+        const uint qb = tid >> 5u;
+        const uint l = tid & 31u;
+        const uint half_ = l & 1u;
+        if (half_ != 0u) {
+            q_tail[tid] = uvec4(0u);
+        } else {
+            const uint r0 = (l & 6u) | ((l >> 1u) & 8u);
+            const uint odd = (l >> 3u) & 1u;
+            const uint d0 = 64u + odd;
+            uint w[4];
+            [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                const uint P = min(P0 + 16u * qb + r0 + h, rows - 1u);
+                const uint row = P / G, head = kv * G + P % G;
+                U16 q16 = U16(arg(0) + 2u * ((uint64_t(row) * uint64_t(n_head) + uint64_t(head)) * 72u));
+                w[2u * h] = uint(q16.v[d0]) | (uint(q16.v[d0 + 2u]) << 16u);
+                w[2u * h + 1u] = uint(q16.v[d0 + 4u]) | (uint(q16.v[d0 + 6u]) << 16u);
+            }
+            q_tail[tid] = uvec4(w[0], w[1], w[2], w[3]);
+        }
+    }
+
+    if (tid < BQ) {
+        row_max[tid] = NEG_INF;
+        row_sum[tid] = 0.0;
+        const uint P = P0 + tid;
+        if (P < rows) {
+            const uint r = P / G;
+            U32 bounds = U32(arg(3));
+            const int s_start = int(bounds.v[2u * r]);
+            const int s_end = int(bounds.v[2u * r + 1u]);
+            row_lo[tid] = half_window > 0u ? max(s_start, int(r) - int(half_window)) : s_start;
+            row_hi[tid] = half_window > 0u ? min(s_end, int(r) + int(half_window) + 1) : s_end;
+        } else {
+            row_lo[tid] = 0;
+            row_hi[tid] = 0;
+        }
+    }
+    barrier();
+
+    int tile_k_lo = int(M);
+    int tile_k_hi = 0;
+    [[unroll]] for (uint i = 0u; i < BQ; i++) {
+        if (row_lo[i] < row_hi[i]) {
+            tile_k_lo = min(tile_k_lo, row_lo[i]);
+            tile_k_hi = max(tile_k_hi, row_hi[i]);
+        }
+    }
+    const uint k_lo = uint(max(tile_k_lo, 0));
+    const uint k_end = uint(max(tile_k_hi, 0));
+
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint p_at = lane_row * 4u + 2u * mat_a_half() + mat_a_odd();
+    const uint rstride = kvh * AD;
+    const uint rstride8 = rstride / 8u;
+    U32x4 kc = U32x4(arg(1) + 2u * uint64_t(kv) * AD);
+    U32x2 vc = U32x2(arg(2) + 2u * uint64_t(kv) * AD);
+
+    MatCf acc0 = MatCf(0.0);
+    MatCf acc1 = MatCf(0.0);
+    MatCf acc_tail = MatCf(0.0);
+
+    const uint srow = tid >> 2u, sblk = tid & 3u;
+    const int s_lo = row_lo[srow];
+    const int s_hi = row_hi[srow];
+    const uint k_base_row = lane_row >> 1u;
+
+    for (uint k0 = k_lo; k0 < k_end; k0 += BK) {
+        const uint kb = k0 + 16u * sg;
+        if (kb < k_end) {
+            uint keys[4];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                keys[j] = min(kb + lane_col + j, M - 1u);
+            }
+            uvec4 kw[4];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                kw[j] = kc.v[keys[j] * rstride8 + k_base_row];
+            }
+            MatCf s0 = MatCf(0.0);
+            MatCf s1 = MatCf(0.0);
+            [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                const uvec4 qw0 = q_tile[32u * t + lane];
+                const uvec4 qw1 = q_tile[128u + 32u * t + lane];
+                MatAh a0, a1;
+                MatBh b;
+                a0[0] = H_LO(qw0[0]); a0[1] = H_HI(qw0[0]); a0[2] = H_LO(qw0[1]); a0[3] = H_HI(qw0[1]);
+                a0[4] = H_LO(qw0[2]); a0[5] = H_HI(qw0[2]); a0[6] = H_LO(qw0[3]); a0[7] = H_HI(qw0[3]);
+                a1[0] = H_LO(qw1[0]); a1[1] = H_HI(qw1[0]); a1[2] = H_LO(qw1[1]); a1[3] = H_HI(qw1[1]);
+                a1[4] = H_LO(qw1[2]); a1[5] = H_HI(qw1[2]); a1[6] = H_LO(qw1[3]); a1[7] = H_HI(qw1[3]);
+                b[0] = H_LO(kw[0][t]); b[1] = H_LO(kw[1][t]); b[2] = H_LO(kw[2][t]); b[3] = H_LO(kw[3][t]);
+                b[4] = H_HI(kw[0][t]); b[5] = H_HI(kw[1][t]); b[6] = H_HI(kw[2][t]); b[7] = H_HI(kw[3][t]);
+                s0 = coopMatMulAdd(a0, b, s0);
+                s1 = coopMatMulAdd(a1, b, s1);
+            }
+            // Tail block: dims 64..72 (8 values in the 9th uvec4 of each key row).
+            {
+                const uvec4 qt0 = q_tail[lane];
+                const uvec4 qt1 = q_tail[32u + lane];
+                MatAh a0t, a1t;
+                a0t[0] = H_LO(qt0[0]); a0t[1] = H_HI(qt0[0]); a0t[2] = H_LO(qt0[1]); a0t[3] = H_HI(qt0[1]);
+                a0t[4] = H_LO(qt0[2]); a0t[5] = H_HI(qt0[2]); a0t[6] = H_LO(qt0[3]); a0t[7] = H_HI(qt0[3]);
+                a1t[0] = H_LO(qt1[0]); a1t[1] = H_HI(qt1[0]); a1t[2] = H_LO(qt1[1]); a1t[3] = H_HI(qt1[1]);
+                a1t[4] = H_LO(qt1[2]); a1t[5] = H_HI(qt1[2]); a1t[6] = H_LO(qt1[3]); a1t[7] = H_HI(qt1[3]);
+                MatBh bt = MatBh(float16_t(0.0));
+                if (lane_row < 8u) {
+                    const uint pt = lane_row >> 1u;
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                        const uint pw = kc.v[keys[j] * rstride8 + 8u][pt];
+                        bt[j] = H_LO(pw);
+                        bt[4u + j] = H_HI(pw);
+                    }
+                }
+                s0 = coopMatMulAdd(a0t, bt, s0);
+                s1 = coopMatMulAdd(a1t, bt, s1);
+            }
+            coopMatStore(s0, s_tile, 4u * sg, BK / 4u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(s1, s_tile, 256u + 4u * sg, BK / 4u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+
+        {
+            const float prev = row_max[srow];
+            const int kfirst = int(k0 + 16u * sblk);
+            const uint sb = srow * (BK / 4u) + 4u * sblk;
+            const vec4 sv0 = s_tile[sb];
+            const vec4 sv1 = s_tile[sb + 1u];
+            const vec4 sv2 = s_tile[sb + 2u];
+            const vec4 sv3 = s_tile[sb + 3u];
+
+            float mx = prev;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                const int kp0 = kfirst + int(j);
+                if (kp0 >= s_lo && kp0 < s_hi) mx = max(mx, sv0[j]);
+                const int kp1 = kfirst + 4 + int(j);
+                if (kp1 >= s_lo && kp1 < s_hi) mx = max(mx, sv1[j]);
+                const int kp2 = kfirst + 8 + int(j);
+                if (kp2 >= s_lo && kp2 < s_hi) mx = max(mx, sv2[j]);
+                const int kp3 = kfirst + 12 + int(j);
+                if (kp3 >= s_lo && kp3 < s_hi) mx = max(mx, sv3[j]);
+            }
+            mx = max(mx, subgroupShuffleXor(mx, 1u));
+            mx = max(mx, subgroupShuffleXor(mx, 2u));
+
+            float p[16];
+            float psum = 0.0;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                const int kp0 = kfirst + int(j);
+                p[j] = (kp0 >= s_lo && kp0 < s_hi) ? exp2((sv0[j] - mx) * LOG2E) : 0.0;
+                const int kp1 = kfirst + 4 + int(j);
+                p[4u + j] = (kp1 >= s_lo && kp1 < s_hi) ? exp2((sv1[j] - mx) * LOG2E) : 0.0;
+                const int kp2 = kfirst + 8 + int(j);
+                p[8u + j] = (kp2 >= s_lo && kp2 < s_hi) ? exp2((sv2[j] - mx) * LOG2E) : 0.0;
+                const int kp3 = kfirst + 12 + int(j);
+                p[12u + j] = (kp3 >= s_lo && kp3 < s_hi) ? exp2((sv3[j] - mx) * LOG2E) : 0.0;
+                psum += (p[j] + p[4u + j]) + (p[8u + j] + p[12u + j]);
+            }
+            const uint qb = srow >> 4u;
+            const uint qrow = srow & 15u;
+            const uint p_idx = (qb * 4u + sblk) * 64u + qrow * 4u;
+            p_tile[p_idx + 0u] = f16vec4(vec4(p[0], p[2], p[4], p[6]));
+            p_tile[p_idx + 1u] = f16vec4(vec4(p[1], p[3], p[5], p[7]));
+            p_tile[p_idx + 2u] = f16vec4(vec4(p[8], p[10], p[12], p[14]));
+            p_tile[p_idx + 3u] = f16vec4(vec4(p[9], p[11], p[13], p[15]));
+
+            psum += subgroupShuffleXor(psum, 1u);
+            psum += subgroupShuffleXor(psum, 2u);
+            if (sblk == 0u) {
+                const float alpha = prev == NEG_INF ? 0.0 : exp2((prev - mx) * LOG2E);
+                row_sum[srow] = row_sum[srow] * alpha + psum;
+                row_max[srow] = mx;
+                row_alpha[srow] = alpha;
+            }
+        }
+        barrier();
+
+        {
+            const float a00 = row_alpha[lane_row], a01 = row_alpha[lane_row + 1u];
+            const float a10 = row_alpha[16u + lane_row], a11 = row_alpha[16u + lane_row + 1u];
+            [[unroll]] for (uint e = 0u; e < 4u; e++) { acc0[e] *= a00; acc1[e] *= a10; }
+            [[unroll]] for (uint e = 4u; e < 8u; e++) { acc0[e] *= a01; acc1[e] *= a11; }
+            if (sg < 2u) {
+                const float at0 = sg == 0u ? a00 : a10;
+                const float at1 = sg == 0u ? a01 : a11;
+                [[unroll]] for (uint e = 0u; e < 4u; e++) acc_tail[e] *= at0;
+                [[unroll]] for (uint e = 4u; e < 8u; e++) acc_tail[e] *= at1;
+            }
+        }
+        const uint dcol = 16u * sg + lane_col;
+        const uint dcol_t = 56u + lane_col;
+        for (uint b = 0u; b < 4u; b++) {
+            const uint key0 = k0 + 16u * b;
+            if (key0 >= k_end) break;
+            const uint k0_idx = min(key0 + lane_row, M - 1u);
+            const uint k1_idx = min(key0 + lane_row + 1u, M - 1u);
+            const uvec2 vw0 = vc.v[(k0_idx * rstride + dcol) / 4u];
+            const uvec2 vw1 = vc.v[(k1_idx * rstride + dcol) / 4u];
+            const f16vec4 pe00 = p_tile[p_at + 64u * b], pe01 = p_tile[p_at + 64u * b + 4u];
+            const f16vec4 pe10 = p_tile[256u + p_at + 64u * b], pe11 = p_tile[256u + p_at + 64u * b + 4u];
+            MatBh vb;
+            vb[0] = H_LO(vw0.x); vb[1] = H_HI(vw0.x); vb[2] = H_LO(vw0.y); vb[3] = H_HI(vw0.y);
+            vb[4] = H_LO(vw1.x); vb[5] = H_HI(vw1.x); vb[6] = H_LO(vw1.y); vb[7] = H_HI(vw1.y);
+            MatAh pa0, pa1;
+            pa0[0] = pe00[0]; pa0[1] = pe00[1]; pa0[2] = pe00[2]; pa0[3] = pe00[3];
+            pa0[4] = pe01[0]; pa0[5] = pe01[1]; pa0[6] = pe01[2]; pa0[7] = pe01[3];
+            pa1[0] = pe10[0]; pa1[1] = pe10[1]; pa1[2] = pe10[2]; pa1[3] = pe10[3];
+            pa1[4] = pe11[0]; pa1[5] = pe11[1]; pa1[6] = pe11[2]; pa1[7] = pe11[3];
+            acc0 = coopMatMulAdd(pa0, vb, acc0);
+            acc1 = coopMatMulAdd(pa1, vb, acc1);
+            if (sg < 2u) {
+                const uvec2 vwt0 = vc.v[(k0_idx * rstride + dcol_t) / 4u];
+                const uvec2 vwt1 = vc.v[(k1_idx * rstride + dcol_t) / 4u];
+                MatBh vbt;
+                vbt[0] = H_LO(vwt0.x); vbt[1] = H_HI(vwt0.x); vbt[2] = H_LO(vwt0.y); vbt[3] = H_HI(vwt0.y);
+                vbt[4] = H_LO(vwt1.x); vbt[5] = H_HI(vwt1.x); vbt[6] = H_LO(vwt1.y); vbt[7] = H_HI(vwt1.y);
+                if (sg == 0u) {
+                    acc_tail = coopMatMulAdd(pa0, vbt, acc_tail);
+                } else {
+                    acc_tail = coopMatMulAdd(pa1, vbt, acc_tail);
+                }
+            }
+        }
+        barrier();
+    }
+
+    const uint d = 16u * sg + lane_col;
+#define EG2_STORE_Q72(qb, acc, d_off)                                                            \
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {                                                  \
+        const uint r = 16u * (qb) + lane_row + h, P = P0 + r;                                    \
+        if (P < rows) {                                                                          \
+            const float rs = row_sum[r];                                                         \
+            const float inv = rs > 0.0 ? (1.0 / rs) : 0.0;                                       \
+            const uint row = P / G, head = kv * G + P % G;                                       \
+            const uint64_t out_off = (uint64_t(row) * uint64_t(n_head) + uint64_t(head)) * 72u;  \
+            vec4 v = vec4((acc)[4u * h], (acc)[4u * h + 1u], (acc)[4u * h + 2u], (acc)[4u * h + 3u]) * inv; \
+            if (want_f32 == 0u) {                                                                \
+                uint64_t o_addr = arg(4) + 2u * out_off;                                         \
+                MAT_STORE_HALF(o_addr, (d_off), v);                                              \
+            } else {                                                                             \
+                F32x4 O = F32x4(arg(5) + 4u * out_off);                                          \
+                O.v[(d_off) / 4u] = v;                                                           \
+            }                                                                                    \
+        }                                                                                        \
+    }
+    EG2_STORE_Q72(0u, acc0, d)
+    EG2_STORE_Q72(1u, acc1, d)
+    if (sg < 2u && lane_col >= 8u) {
+        const uint dt = 56u + lane_col; // 64 or 68
+        EG2_STORE_Q72(sg, acc_tail, dt)
+    }
+}
+#endif
+
 #if defined(KERNEL_eg2_attn_mu_256) || defined(KERNEL_eg2_attn_mu_512)
 #if defined(KERNEL_eg2_attn_mu_256)
 #define AD 256u

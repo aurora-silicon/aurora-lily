@@ -46,7 +46,8 @@
 #endif
 #if defined(KERNEL_gemma4_embed_q5_k) || defined(KERNEL_gemma4_embed_q6_k) || \
     defined(KERNEL_gemma4_moe_gate_up_q5_k) || defined(KERNEL_gemma4_moe_gate_up_q6_k) || \
-    defined(KERNEL_gemma4_moe_gate_up_iq2_s)
+    defined(KERNEL_gemma4_moe_gate_up_iq2_s) || defined(KERNEL_gemma4_moe_down_q5_0) || \
+    defined(KERNEL_gemma4_moe_down_q5_1)
 #define GLM53_EXT_TYPES
 #endif
 #include "common.glsl"
@@ -76,13 +77,16 @@ float gemma4_gelu(float x) {
 // 4 row_bytes, 5 scale.
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_gemma4_embed_q8_0) || defined(KERNEL_gemma4_embed_q5_k) || \
-    defined(KERNEL_gemma4_embed_q6_k) || defined(KERNEL_gemma4_embed_q4_k)
+    defined(KERNEL_gemma4_embed_q6_k) || defined(KERNEL_gemma4_embed_q4_k) || \
+    defined(KERNEL_gemma4_embed_bf16)
 #if defined(KERNEL_gemma4_embed_q8_0)
 #define EMBED_TYPE GLM53_Q8_0
 #elif defined(KERNEL_gemma4_embed_q5_k)
 #define EMBED_TYPE GLM53_Q5_K
 #elif defined(KERNEL_gemma4_embed_q6_k)
 #define EMBED_TYPE GLM53_Q6_K
+#elif defined(KERNEL_gemma4_embed_bf16)
+#define EMBED_TYPE GLM53_BF16
 #else
 #define EMBED_TYPE GLM53_Q4_K
 #endif
@@ -262,11 +266,15 @@ void main() {
     const uint window = arg_u32(10);
     const uint chunks = arg_u32(11);
     const uint k_rot = arg_u32(12);
+    const uint k_max = arg_u32(13);
     const uint c = gl_WorkGroupID.x, h0 = 2u * gl_WorkGroupID.y, i = gl_WorkGroupID.z;
     const uint kv = h0 / (H / kvh);
     const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID;
     const uint pos = pos0 + i;
     const uint lo = (window != 0u && pos + 1u > window) ? pos + 1u - window : 0u;
+    const uint hi_excl = k_max != 0u
+        ? (window != 0u ? min(k_max, pos + window) : k_max)
+        : (pos + 1u);
     vec4 q[2][G4_V4];
     g4_load_q(arg(0) + 4u * ((uint64_t(i) * H + h0) * G4_D), lane, q);
     // The lane's values and where its keys are.
@@ -287,7 +295,7 @@ void main() {
     [[unroll]] for (uint h = 0u; h < 2u; h++)
         [[unroll]] for (uint j = 0u; j < G4_V4; j++) acc[h][j] = vec4(0.0);
     const uint first = lo + 256u * c + 32u * sg;
-    const uint last = min(first + 32u, pos + 1u);
+    const uint last = min(first + 32u, hi_excl);
     // G4_U keys a step, their loads first, and one rescale of the running
     // sums a step; the slot walks the ring without a division; keys past
     // `last` read the last one and weigh nothing (attention_decode_timing,
@@ -391,6 +399,7 @@ void main() {
     const uint window = arg_u32(9);
     const uint m = arg_u32(10);
     const uint k_rot = arg_u32(11);
+    const uint k_max = arg_u32(12);
     const uint h0 = 2u * gl_WorkGroupID.y;
     const uint i = gl_WorkGroupID.x * 8u + gl_SubgroupID;
     if (i >= m) return;
@@ -398,6 +407,9 @@ void main() {
     const uint lane = gl_SubgroupInvocationID;
     const uint pos = pos0 + i;
     const uint lo = (window != 0u && pos + 1u > window) ? pos + 1u - window : 0u;
+    const uint hi_excl = k_max != 0u
+        ? (window != 0u ? min(k_max, pos + window) : k_max)
+        : (pos + 1u);
     vec4 q[2][G4_V4];
     g4_load_q(arg(0) + 4u * ((uint64_t(i) * H + h0) * G4_D), lane, q);
     // The lane's values and where its keys are (as in the decode kernel).
@@ -421,7 +433,7 @@ void main() {
 #else
 #define G4_U 2u
 #endif
-    const uint last = pos + 1u;
+    const uint last = hi_excl;
     uint slot = lo % ring;
     [[dont_unroll]] for (uint key = lo; key < last; key += G4_U) {
         vec4 kr[G4_U][G4_V4], vr[G4_U][G4_V4];
@@ -634,7 +646,8 @@ void main() {
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_gemma4_moe_gate_up_q8_0) || defined(KERNEL_gemma4_moe_gate_up_q5_k) || \
     defined(KERNEL_gemma4_moe_gate_up_q6_k) || defined(KERNEL_gemma4_moe_gate_up_iq2_xxs) || \
-    defined(KERNEL_gemma4_moe_gate_up_iq2_s) || defined(KERNEL_gemma4_moe_gate_up_q4_k)
+    defined(KERNEL_gemma4_moe_gate_up_iq2_s) || defined(KERNEL_gemma4_moe_gate_up_q4_k) || \
+    defined(KERNEL_gemma4_moe_gate_up_bf16)
 #if defined(KERNEL_gemma4_moe_gate_up_q8_0)
 #define MOE_TYPE GLM53_Q8_0
 #elif defined(KERNEL_gemma4_moe_gate_up_q5_k)
@@ -645,6 +658,8 @@ void main() {
 #define MOE_TYPE GLM53_IQ2_XXS
 #elif defined(KERNEL_gemma4_moe_gate_up_iq2_s)
 #define MOE_TYPE GLM53_IQ2_S
+#elif defined(KERNEL_gemma4_moe_gate_up_bf16)
+#define MOE_TYPE GLM53_BF16
 #else
 #define MOE_TYPE GLM53_Q4_K
 #endif
@@ -832,7 +847,17 @@ void main() {
 // with 2-byte loads and a select tree, 48.1 now; 77.1 at two rows, 87.0
 // at four; Q8_0 39.3 as below, 43.5 in the pair form).
 // ---------------------------------------------------------------------------
-#ifdef KERNEL_gemma4_moe_down_q8_0
+#if defined(KERNEL_gemma4_moe_down_q8_0) || defined(KERNEL_gemma4_moe_down_q5_0) || \
+    defined(KERNEL_gemma4_moe_down_q5_1) || defined(KERNEL_gemma4_moe_down_bf16)
+#if defined(KERNEL_gemma4_moe_down_q8_0)
+#define DOWN_TYPE GLM53_Q8_0
+#elif defined(KERNEL_gemma4_moe_down_q5_0)
+#define DOWN_TYPE GLM53_Q5_0
+#elif defined(KERNEL_gemma4_moe_down_q5_1)
+#define DOWN_TYPE GLM53_Q5_1
+#else
+#define DOWN_TYPE GLM53_BF16
+#endif
 void main() {
     const uint F = arg_u32(5);
     const uint H = arg_u32(6);
@@ -849,7 +874,7 @@ void main() {
         const uint e = U32(arg(2)).v[slot];
         const uint64_t row = arg(0) + (uint64_t(e) * H + r) * row_bytes;
         float w[32];
-        glm53_decode(GLM53_Q8_0, row, t, w);
+        glm53_decode(DOWN_TYPE, row, t, w);
         acc += F32(arg(3)).v[slot] * glm53_task_dot(w, arg(1) + 4u * (uint64_t(slot) * F + t * GLM53_TASK));
     }
     acc = subgroupAdd(acc);
@@ -1387,5 +1412,106 @@ void main() {
     const uint e = gl_GlobalInvocationID.x;
     const float c = arg_f32(1);
     F32(arg(0)).v[e] = c * gemma4_tanh(F32(arg(0)).v[e] / c);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Dense attention end + FFN input norm (Gemma 4 E4B / dense):
+// r = rmsnorm(a) * w_post + x; n1 = rmsnorm(r) * w_ffn.
+// Grid (m), n / 4 threads.
+// Buffers: 0 a, 1 w_post, 2 x, 3 r, 4 w_ffn, 5 n1. Params: 6 n, 7 eps.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_gemma4_post_attn_dense
+void main() {
+    const uint n = arg_u32(6);
+    const float eps = arg_f32(7);
+    const uint row = gl_WorkGroupID.x, e = gl_LocalInvocationIndex;
+    const uint64_t o = 16u * (uint64_t(row) * (n / 4u) + e);
+    const vec4 a = F32x4(arg(0) + o).v[0];
+    const vec4 r = a * gemma4_inv_rms(a, n, eps) * F32x4(arg(1)).v[e] + F32x4(arg(2) + o).v[0];
+    F32x4(arg(3) + o).v[0] = r;
+    F32x4(arg(5) + o).v[0] = r * gemma4_inv_rms(r, n, eps) * F32x4(arg(4)).v[e];
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Dense FFN residual before PLE: out = rmsnorm(f) * w + r.
+// Grid (m), n / 4 threads.
+// Buffers: 0 f, 1 w, 2 r, 3 out. Params: 4 n, 5 eps.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_gemma4_ffn_residual
+void main() {
+    const uint n = arg_u32(4);
+    const float eps = arg_f32(5);
+    const uint row = gl_WorkGroupID.x, e = gl_LocalInvocationIndex;
+    const uint64_t o = 16u * (uint64_t(row) * (n / 4u) + e);
+    const vec4 f = F32x4(arg(0) + o).v[0];
+    const vec4 y = f * gemma4_inv_rms(f, n, eps) * F32x4(arg(1)).v[e] + F32x4(arg(2) + o).v[0];
+    F32x4(arg(3) + o).v[0] = y;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Per-layer embedding combine + transpose (Gemma 4 E4B):
+// ple[il, row, d] = rmsnorm(ple_proj[row, il, :], eps_proj) * (proj_norm[d] / sqrt(2))
+//                 + ple_tok[row, il, d].
+// Grid (n_layer, m, 1), ple_dim / 4 threads (ple_dim multiple of 64, <= 1024).
+// Buffers: 0 ple_proj [m, n_layer * ple_dim], 1 ple_tok [m, n_layer * ple_dim],
+//          2 proj_norm [ple_dim], 3 ple_out [n_layer, m, ple_dim].
+// Params: 4 n_layer, 5 ple_dim, 6 m, 7 eps_proj (rms_eps * hidden).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_gemma4_ple_combine
+void main() {
+    const uint n_layer = arg_u32(4);
+    const uint ple_dim = arg_u32(5);
+    const uint m = arg_u32(6);
+    const float eps_proj = arg_f32(7);
+    const uint il = gl_WorkGroupID.x;
+    const uint row = gl_WorkGroupID.y;
+    const uint e = gl_LocalInvocationIndex;
+    const uint64_t src_off = 16u * ((uint64_t(row) * n_layer + il) * (ple_dim / 4u) + e);
+    const vec4 p = F32x4(arg(0) + src_off).v[0];
+    const vec4 t = F32x4(arg(1) + src_off).v[0];
+    const float inv = gemma4_inv_rms(p, ple_dim, eps_proj) * 0.7071067811865475;
+    const vec4 w = F32x4(arg(2)).v[e];
+    const uint64_t dst_off = 16u * ((uint64_t(il) * m + row) * (ple_dim / 4u) + e);
+    F32x4(arg(3) + dst_off).v[0] = p * inv * w + t;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// PLE gate activation and elementwise multiply in place:
+// g[i] = gelu(g[i]) * ple[i].
+// Grid::Threads (m * ple_dim). Buffers: 0 g (inout), 1 ple.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_gemma4_ple_gate_mul
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint i = gl_GlobalInvocationID.x;
+    F32(arg(0)).v[i] = gemma4_gelu(F32(arg(0)).v[i]) * F32(arg(1)).v[i];
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Scatter multimodal F32 soft tokens into x [m, hidden] (unscaled):
+// x[dst_rows[s], :] = soft[s, :].
+// Grid (n_soft, 1, 1), 128 threads.
+// Buffers: 0 soft [n_soft, H], 1 dst_rows (U32 [n_soft]), 2 x [m, H].
+// Params: 3 H, 4 n_soft.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_gemma4_scatter_soft
+void main() {
+    const uint s = gl_WorkGroupID.x;
+    const uint n_soft = arg_u32(4);
+    if (s >= n_soft) return;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint H = arg_u32(3);
+    const uint H4 = H >> 2u;
+    const uint dst_row = U32(arg(1)).v[s];
+    F32x4 src = F32x4(arg(0) + 4u * uint64_t(s) * uint64_t(H));
+    F32x4 dst = F32x4(arg(2) + 4u * uint64_t(dst_row) * uint64_t(H));
+    for (uint i = tid; i < H4; i += 128u) {
+        dst.v[i] = src.v[i];
+    }
 }
 #endif

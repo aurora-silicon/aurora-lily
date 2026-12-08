@@ -59,6 +59,27 @@ pub(crate) fn row_chunks(total: usize, max_chunk: usize) -> Vec<(usize, usize)> 
 /// 1024 rows against 256 (2026-11-15).
 pub const PREFILL_ROWS: usize = 1024;
 
+/// Maximum rows a single forward pass may take when a non-causal vision span
+/// runs as one chunk (`crate::embeddinggemma2::media::MAX_SOFT_TOKENS = 1120`).
+pub const MAX_RUN_ROWS: usize = crate::embeddinggemma2::media::MAX_SOFT_TOKENS;
+
+/// A contiguous run of multimodal soft tokens in a prompt (in full-prompt
+/// token coordinates).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaSpan {
+    pub start: usize,
+    pub len: usize,
+    /// Use non-causal SWA over this span when `cfg.vision_non_causal()` is true
+    /// (26B-A4B / 31B image spans; E4B/E2B and audio spans are always causal).
+    pub non_causal: bool,
+}
+
+impl MediaSpan {
+    pub fn end(&self) -> usize {
+        self.start + self.len
+    }
+}
+
 /// The rows a prompt run's K/V store and attention take at a time (in
 /// turn within each layer): the sliding-window layers' rings hold the
 /// window plus this many, whatever the run.
@@ -92,20 +113,7 @@ pub fn check_tokens(tokens: &[u32], vocab: usize) -> Result<()> {
     Ok(())
 }
 
-struct LayerW {
-    attn_norm: Tensor,
-    q: QWeight,
-    k: QWeight,
-    /// None: V is the K projection (`attention_k_eq_v`, the global layers).
-    v: Option<QWeight>,
-    o: QWeight,
-    q_norm: Tensor,
-    k_norm: Tensor,
-    post_attn_norm: Tensor,
-    ffn_norm: Tensor,
-    gate: QWeight,
-    up: QWeight,
-    down: QWeight,
+struct MoeLayerW {
     post_ffw_norm_1: Tensor,
     router: QWeight,
     /// `ffn_gate_inp.scale / sqrt(hidden)`: the router input's norm weight.
@@ -115,7 +123,39 @@ struct LayerW {
     down_exps: QWeight,
     down_scale: Tensor,
     post_ffw_norm_2: Tensor,
+}
+
+struct PleLayerW {
+    inp_gate: QWeight,
+    proj: QWeight,
+    post_norm: Tensor,
+}
+
+struct PleGlobalW {
+    tok_embd: QWeight,
+    model_proj: QWeight,
+    proj_norm: Tensor,
+}
+
+struct LayerW {
+    attn_norm: Tensor,
+    q: QWeight,
+    /// None when `!cfg.has_kv(il)` (shared KV layer).
+    k: Option<QWeight>,
+    /// None when V is the K projection (`attention_k_eq_v`) or shared KV layer.
+    v: Option<QWeight>,
+    o: QWeight,
+    q_norm: Tensor,
+    /// None when `!cfg.has_kv(il)`.
+    k_norm: Option<Tensor>,
+    post_attn_norm: Tensor,
+    ffn_norm: Tensor,
+    gate: QWeight,
+    up: QWeight,
+    down: QWeight,
+    moe: Option<MoeLayerW>,
     post_ffw_norm: Tensor,
+    ple: Option<PleLayerW>,
     out_scale: Tensor,
 }
 
@@ -127,10 +167,17 @@ pub struct Gemma4Model {
     layers: Vec<LayerW>,
     /// The token embedding, also the LM head (tied).
     embed: QWeight,
+    /// Per-layer embedding global weights (E4B / E2B).
+    ple: Option<PleGlobalW>,
     output_norm: Tensor,
     rope_freqs: Tensor,
     /// The draft model (`--mtp-drafts`), when one was found and loaded.
     pub draft: Option<super::draft::Gemma4Draft>,
+    /// Multimodal projector (`gemma4v` vision and/or `gemma4a` audio tower),
+    /// when loaded from a companion `mmproj` GGUF.
+    pub mmproj: Option<crate::embeddinggemma2::multimodal::MmProj>,
+    /// Slots allocated in each sliding-window layer's ring buffer.
+    pub swa_ring_slots: usize,
     /// Drafts a speculative step proposes.
     pub drafts: usize,
     /// Maximum rows a single verify pass and `Scratch` support on the exact
@@ -172,6 +219,40 @@ impl Gemma4Model {
         Self::load_locked(ctx, path, crate::instance::acquire)
     }
 
+    /// Opens and maps `path` plus an optional multimodal projector (`mmproj`).
+    /// When `load_mmproj` is true and `mmproj` is `None`, auto-discovers a
+    /// compatible `mmproj` GGUF beside `path`.
+    pub fn load_with_mmproj(
+        ctx: &MetalContext,
+        path: &Path,
+        mmproj: Option<&Path>,
+        load_mmproj: bool,
+    ) -> Result<Self> {
+        let mut model = Self::load(ctx, path)?;
+        if load_mmproj {
+            let mp = match mmproj {
+                Some(p) => Some(p.to_path_buf()),
+                None => crate::embeddinggemma2::mmproj::find_mmproj_beside(
+                    path,
+                    model.cfg.hidden,
+                )?,
+            };
+            if let Some(mp) = mp {
+                let mm = crate::embeddinggemma2::multimodal::MmProj::load(
+                    ctx,
+                    &mp,
+                    model.cfg.hidden,
+                )
+                .with_context(|| format!("loading mmproj {}", mp.display()))?;
+                mm.prewarm(ctx)?;
+                model.mmproj = Some(mm);
+                model.swa_ring_slots =
+                    ring_slots_for(&model.cfg, model.has_non_causal_vision());
+            }
+        }
+        Ok(model)
+    }
+
     pub(crate) fn load_locked(
         ctx: &MetalContext,
         path: &Path,
@@ -187,6 +268,7 @@ impl Gemma4Model {
         super::schema::validate_gguf(&super::schema::target(&cfg), &gguf)?;
         let mapped = Mapped::map(ctx, &gguf)?;
         let h = cfg.hidden;
+        let ones_scale = Tensor::from_f32(ctx, &[1.0], &[1])?;
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
             let n = |s: &str| format!("blk.{il}.{s}");
@@ -198,61 +280,108 @@ impl Gemma4Model {
                 Ok(t)
             };
             let d = cfg.head_dim_of(il);
+            let (k_w, v_w, k_norm) = if cfg.has_kv(il) {
+                (
+                    Some(q("attn_k.weight")?),
+                    if gguf.tensor(&n("attn_v.weight")).is_some() {
+                        Some(q("attn_v.weight")?)
+                    } else {
+                        None
+                    },
+                    Some(f("attn_k_norm.weight", d)?),
+                )
+            } else {
+                (None, None, None)
+            };
+            let moe = if cfg.is_moe() {
+                Some(MoeLayerW {
+                    post_ffw_norm_1: f("post_ffw_norm_1.weight", h)?,
+                    router: q("ffn_gate_inp.weight")?,
+                    router_w: {
+                        let s = f("ffn_gate_inp.scale", h)?.to_f32()?;
+                        let r = 1.0 / (h as f32).sqrt();
+                        let w: Vec<f32> = s.iter().map(|&v| v * r).collect();
+                        Tensor::from_f32(ctx, &w, &[h])?
+                    },
+                    pre_ffw_norm_2: f("pre_ffw_norm_2.weight", h)?,
+                    gate_up_exps: q("ffn_gate_up_exps.weight")?,
+                    down_exps: q("ffn_down_exps.weight")?,
+                    down_scale: f("ffn_down_exps.scale", cfg.n_expert)?,
+                    post_ffw_norm_2: f("post_ffw_norm_2.weight", h)?,
+                })
+            } else {
+                None
+            };
+            let ple = if cfg.has_ple() {
+                Some(PleLayerW {
+                    inp_gate: q("inp_gate.weight")?,
+                    proj: q("proj.weight")?,
+                    post_norm: f("post_norm.weight", h)?,
+                })
+            } else {
+                None
+            };
+            let out_scale = if gguf.tensor(&n("layer_output_scale.weight")).is_some() {
+                f("layer_output_scale.weight", 1)?
+            } else {
+                ones_scale.clone()
+            };
             let l = LayerW {
                 attn_norm: f("attn_norm.weight", h)?,
                 q: q("attn_q.weight")?,
-                k: q("attn_k.weight")?,
-                v: if gguf.tensor(&n("attn_v.weight")).is_some() {
-                    Some(q("attn_v.weight")?)
-                } else {
-                    None
-                },
+                k: k_w,
+                v: v_w,
                 o: q("attn_output.weight")?,
                 q_norm: f("attn_q_norm.weight", d)?,
-                k_norm: f("attn_k_norm.weight", d)?,
+                k_norm,
                 post_attn_norm: f("post_attention_norm.weight", h)?,
                 ffn_norm: f("ffn_norm.weight", h)?,
                 gate: q("ffn_gate.weight")?,
                 up: q("ffn_up.weight")?,
                 down: q("ffn_down.weight")?,
-                post_ffw_norm_1: f("post_ffw_norm_1.weight", h)?,
-                router: q("ffn_gate_inp.weight")?,
-                router_w: {
-                    let s = f("ffn_gate_inp.scale", h)?.to_f32()?;
-                    let r = 1.0 / (h as f32).sqrt();
-                    let w: Vec<f32> = s.iter().map(|&v| v * r).collect();
-                    Tensor::from_f32(ctx, &w, &[h])?
-                },
-                pre_ffw_norm_2: f("pre_ffw_norm_2.weight", h)?,
-                gate_up_exps: q("ffn_gate_up_exps.weight")?,
-                down_exps: q("ffn_down_exps.weight")?,
-                down_scale: f("ffn_down_exps.scale", cfg.n_expert)?,
-                post_ffw_norm_2: f("post_ffw_norm_2.weight", h)?,
+                moe,
                 post_ffw_norm: f("post_ffw_norm.weight", h)?,
-                out_scale: f("layer_output_scale.weight", 1)?,
+                ple,
+                out_scale,
             };
             layers.push(l);
         }
         // A G16 GPU (an M4) keeps its own Q5_K GEMVs (`gemv_g16.comp`).
-        let q8x = !ctx.g16()
+        // The int8 activation fast path is wired for the MoE graph's fused norms.
+        let q8x = cfg.is_moe()
+            && !ctx.g16()
             && layers.first().is_some_and(|l| l.q.ty == crate::gguf::GgmlType::Q5K);
         let q8x_experts = !ctx.g16()
             && layers
                 .first()
-                .is_some_and(|l| l.gate_up_exps.ty == crate::gguf::GgmlType::Q5K);
+                .and_then(|l| l.moe.as_ref())
+                .is_some_and(|m| m.gate_up_exps.ty == crate::gguf::GgmlType::Q5K);
         let embed = mapped.q("token_embd.weight")?;
+        let ple = if cfg.has_ple() {
+            Some(PleGlobalW {
+                tok_embd: mapped.q("per_layer_token_embd.weight")?,
+                model_proj: mapped.q("per_layer_model_proj.weight")?,
+                proj_norm: mapped.f32("per_layer_proj_norm.weight")?,
+            })
+        } else {
+            None
+        };
         let output_norm = mapped.f32("output_norm.weight")?;
         let rope_freqs = mapped.f32("rope_freqs.weight")?;
+        let swa_ring_slots = ring_slots(&cfg);
         Ok(Self {
             gguf,
             mapped,
             layers,
             embed,
+            ple,
             output_norm,
             rope_freqs,
             context_cap: cfg.context_length.min(MAX_SEQ),
             cfg,
             draft: None,
+            mmproj: None,
+            swa_ring_slots,
             drafts: 0,
             verify_max_rows: MAX_ROWS,
             draft_min_prob: 0.0,
@@ -265,9 +394,39 @@ impl Gemma4Model {
         })
     }
 
-    /// The buffers holding the mapped file.
+    /// Whether a vision tower is loaded on a model that runs non-causal SWA
+    /// attention across image spans (26B-A4B / 31B).
+    pub fn has_non_causal_vision(&self) -> bool {
+        self.cfg.vision_non_causal()
+            && self.mmproj.as_ref().is_some_and(|m| m.vision.is_some())
+    }
+
+    /// Loaded vision tower hyperparameters, if any.
+    pub fn vision_config(&self) -> Option<&crate::embeddinggemma2::mmproj::VisionConfig> {
+        self.mmproj.as_ref().and_then(|m| m.cfg.vision.as_ref())
+    }
+
+    /// Loaded audio tower hyperparameters, if any.
+    pub fn audio_config(&self) -> Option<&crate::embeddinggemma2::mmproj::AudioConfig> {
+        self.mmproj.as_ref().and_then(|m| m.cfg.audio.as_ref())
+    }
+
+    /// Maximum rows a single forward pass needs in `Scratch`.
+    pub fn max_run_rows(&self) -> usize {
+        if self.has_non_causal_vision() {
+            self.prefill_rows.max(MAX_RUN_ROWS)
+        } else {
+            self.prefill_rows.max(self.verify_max_rows)
+        }
+    }
+
+    /// The buffers holding the mapped file (and any loaded `mmproj` weights).
     pub fn weight_buffers(&self) -> Vec<Buffer> {
-        self.mapped.buffers()
+        let mut out = self.mapped.buffers();
+        if let Some(mm) = &self.mmproj {
+            out.extend(mm.weight_buffers());
+        }
+        out
     }
 
     /// The token embedding (also the head).
@@ -278,14 +437,16 @@ impl Gemma4Model {
     /// Layer `il`'s K norm weight (attention reads the keys its K cache
     /// leaves out as V times it).
     pub(crate) fn k_norm(&self, il: usize) -> &Tensor {
-        &self.layers[il].k_norm
+        self.layers[self.cfg.kv_source[il]]
+            .k_norm
+            .as_ref()
+            .expect("kv source layer has k_norm")
     }
 
     /// The layer whose caches the draft model's sliding-window (or global)
-    /// layers read: the target's last of that kind (llama.cpp's
-    /// `n_layer - 2` and `n_layer - 1` for Gemma 4).
+    /// layers read: the target's last KV-owning layer of that kind.
     pub(crate) fn shared_kv_layer(&self, swa: bool) -> Result<usize> {
-        (0..self.cfg.n_layer)
+        (0..self.cfg.n_kv_layers())
             .rev()
             .find(|&il| self.cfg.swa[il] == swa)
             .context("the target has no layer of the kind the draft model reads")
@@ -301,11 +462,12 @@ impl Gemma4Model {
         ctx: &MetalContext,
         capacity: usize,
     ) -> Result<Gemma4State> {
-        Gemma4State::new(
+        Gemma4State::new_with_ring(
             ctx,
             &self.cfg,
             capacity,
             capacity_cap_for(self.context_cap, self.verify_max_rows),
+            self.swa_ring_slots,
         )
     }
 
@@ -314,30 +476,56 @@ impl Gemma4Model {
             ctx,
             &self.cfg,
             capacity,
-            self.prefill_rows.max(self.verify_max_rows),
+            self.max_run_rows(),
             self.verify_max_rows,
         )
     }
 }
 
-/// Slots of a sliding-window layer's ring.
+/// Slots of a sliding-window layer's ring. Models with trailing shared-KV
+/// layers (E4B) keep `window + PREFILL_ROWS` slots so a full prefill chunk's
+/// K/V stays intact for trailing SWA layers that read the earlier ring.
 pub fn ring_slots(cfg: &Config) -> usize {
-    cfg.window + ATTN_ROWS
+    if cfg.shared_kv_layers > 0 {
+        cfg.window + PREFILL_ROWS
+    } else {
+        cfg.window + ATTN_ROWS
+    }
+}
+
+/// Ring slots accounting for non-causal vision spans (up to [`MAX_RUN_ROWS`]
+/// tokens) on models with `cfg.vision_non_causal()`.
+pub fn ring_slots_for(cfg: &Config, has_non_causal_vision: bool) -> usize {
+    if has_non_causal_vision && cfg.vision_non_causal() {
+        cfg.window + MAX_RUN_ROWS
+    } else {
+        ring_slots(cfg)
+    }
 }
 
 /// GPU bytes of one session's caches for `capacity` tokens (the global
 /// layers' f16 K and V), its sliding-window rings and the draft model's
 /// input, and `checkpoints` snapshots of the rings' windows and that input.
 pub fn session_bytes(cfg: &Config, capacity: usize, checkpoints: usize) -> u64 {
+    session_bytes_with_ring(cfg, capacity, checkpoints, ring_slots(cfg))
+}
+
+/// [`session_bytes`] with an explicit sliding-window ring slot count.
+pub fn session_bytes_with_ring(
+    cfg: &Config,
+    capacity: usize,
+    checkpoints: usize,
+    swa_ring_slots: usize,
+) -> u64 {
     let per_row = |swa: bool| -> usize {
-        (0..cfg.n_layer)
+        (0..cfg.n_kv_layers())
             .filter(|&il| cfg.swa[il] == swa)
             .map(|il| 2 * (cfg.k_cache_width(il) + cfg.kv_width(il)))
             .sum()
     };
     // Each snapshot also keeps the draft model's input (4 B a hidden value).
     (per_row(false) * capacity
-        + per_row(true) * (ring_slots(cfg) + checkpoints * cfg.window)
+        + per_row(true) * (swa_ring_slots + checkpoints * cfg.window)
         + 4 * cfg.hidden * (1 + checkpoints)) as u64
 }
 
@@ -346,12 +534,23 @@ pub fn session_bytes(cfg: &Config, capacity: usize, checkpoints: usize) -> u64 {
 /// layer's K and V that growth holds twice while it replaces them (the old
 /// ones are freed layer by layer, after the copy).
 pub fn session_peak(cfg: &Config, capacity: usize, checkpoints: usize) -> u64 {
-    let widest = (0..cfg.n_layer)
+    session_peak_with_ring(cfg, capacity, checkpoints, ring_slots(cfg))
+}
+
+/// [`session_peak`] with an explicit sliding-window ring slot count.
+pub fn session_peak_with_ring(
+    cfg: &Config,
+    capacity: usize,
+    checkpoints: usize,
+    swa_ring_slots: usize,
+) -> u64 {
+    let widest = (0..cfg.n_kv_layers())
         .filter(|&il| !cfg.swa[il])
         .map(|il| cfg.k_cache_width(il) + cfg.kv_width(il))
         .max()
         .unwrap_or(0);
-    session_bytes(cfg, capacity, checkpoints) + (2 * widest * capacity) as u64
+    session_bytes_with_ring(cfg, capacity, checkpoints, swa_ring_slots)
+        + (2 * widest * capacity) as u64
 }
 
 /// One layer's K and V caches, f16 `[slots][kv heads][head dim]` (K: the
@@ -391,14 +590,24 @@ impl Gemma4State {
         capacity: usize,
         max_capacity: usize,
     ) -> Result<Self> {
+        Self::new_with_ring(ctx, cfg, capacity, max_capacity, ring_slots(cfg))
+    }
+
+    pub fn new_with_ring(
+        ctx: &MetalContext,
+        cfg: &Config,
+        capacity: usize,
+        max_capacity: usize,
+        swa_ring_slots: usize,
+    ) -> Result<Self> {
         ensure!(
             capacity <= max_capacity && max_capacity <= capacity_cap(MAX_SEQ),
             "a session of {capacity} tokens exceeds the {max_capacity} rows this model serves"
         );
-        let layers = (0..cfg.n_layer)
+        let layers = (0..cfg.n_kv_layers())
             .map(|il| -> Result<LayerCache> {
                 let swa = cfg.swa[il];
-                let slots = if swa { ring_slots(cfg) } else { capacity };
+                let slots = if swa { swa_ring_slots } else { capacity };
                 Ok(LayerCache {
                     k: Tensor::zeros(
                         ctx,
@@ -428,6 +637,33 @@ impl Gemma4State {
         self.layers.iter().map(|l| l.k.byte_len() + l.v.byte_len()).sum::<usize>()
             + self.h_last.byte_len()
     }
+}
+
+struct MoeScratch {
+    rlogits: Tensor,
+    sel: Tensor,
+    rw: Tensor,
+    emid: Tensor,
+    /// A step's expert input (n2) and mid as f16 (the IQ2_XXS gate/up's
+    /// and the IQ4_NL down's pairings).
+    n2h: Tensor,
+    emid_h: Tensor,
+    moe_group: g4::MoeGroupScratch,
+}
+
+struct PleScratch {
+    /// U32[m]: per-row token IDs for `per_layer_token_embd` (0 for multimodal soft tokens).
+    pub(crate) tokens: Tensor,
+    /// F32[m * n_layer * ple_dim]: token PLE lookup output.
+    tok: Tensor,
+    /// F32[m * n_layer * ple_dim]: model projection output.
+    proj: Tensor,
+    /// F32[n_layer * m * ple_dim]: combined per-layer inputs, layer-major.
+    ple: Tensor,
+    /// F32[m * ple_dim]: per-layer gate projection / gated values.
+    g: Tensor,
+    /// F32[m * hidden]: per-layer projection back to hidden.
+    p: Tensor,
 }
 
 /// Per-step intermediates for up to `rows` rows (and up to `verify_rows`
@@ -466,15 +702,8 @@ pub struct Scratch {
     mid: Tensor,
     m1: Tensor,
     m2: Tensor,
-    rlogits: Tensor,
-    sel: Tensor,
-    rw: Tensor,
-    emid: Tensor,
-    /// A step's expert input (n2) and mid as f16 (the IQ2_XXS gate/up's
-    /// and the IQ4_NL down's pairings).
-    n2h: Tensor,
-    emid_h: Tensor,
-    moe_group: g4::MoeGroupScratch,
+    moe: Option<MoeScratch>,
+    ple: Option<PleScratch>,
     partial: Tensor,
     /// The partials' capacity in key chunks.
     chunks: usize,
@@ -489,7 +718,14 @@ pub struct Scratch {
     /// External `ContextCopy` drafts staged by `set_copy_draft_dists` for the
     /// immediately following `verify` pass under stochastic sampling.
     pub(crate) copy_drafts: Vec<u32>,
+    /// Lazy multimodal encoder workspaces and soft-token staging buffers
+    /// (allocated only when multimodal inputs are processed).
+    pub(crate) vision: Option<crate::embeddinggemma2::vision::VisionScratch>,
+    pub(crate) audio: Option<crate::embeddinggemma2::audio::AudioScratch>,
+    soft_buf: Option<Tensor>,
+    soft_rows: Option<Tensor>,
     vocab: usize,
+    hidden: usize,
 }
 
 /// The widest input a step's projections may take as int8 (a row of
@@ -531,7 +767,7 @@ impl Scratch {
             (MAX_ROWS..=WIDE_VERIFY_ROWS).contains(&verify_rows),
             "verify scratch of {verify_rows} rows"
         );
-        ensure!((verify_rows..=PREFILL_ROWS).contains(&rows), "runs of {rows} rows");
+        ensure!((verify_rows..=MAX_RUN_ROWS).contains(&rows), "runs of {rows} rows");
         let m = rows;
         let f = |n: usize| Tensor::zeros(ctx, &[n], DType::F32);
         let h = cfg.hidden;
@@ -548,14 +784,56 @@ impl Scratch {
         // output projection has read heads, and the next layer's q waits
         // for the experts (each ~0.1 MB a run row).
         let (qw, kvw) = (cfg.max_q_width(), cfg.max_kv_width());
-        let moe = g4::MoeGroupScratch::pool_len(m, cfg.n_expert_used, cfg.ff_expert, h);
-        let pool = f((3 * m * qw + 2 * m * kvw).max(moe))?;
+        let moe_pool = if cfg.is_moe() {
+            g4::MoeGroupScratch::pool_len(m, cfg.n_expert_used, cfg.ff_expert, h)
+        } else {
+            0
+        };
+        let pool = f((3 * m * qw + 2 * m * kvw).max(moe_pool))?;
         // Within a layer: h (its input) is dead from the projections to
         // the FFN's end, so it holds the attention output; n1 and t are
         // dead after the dense gate/up and the router read them, so they
         // hold the dense MLP's and the experts' outputs; GeGLU writes its
         // gate in place.
         let (hb, n1, t, g) = (f(m * h)?, f(m * h)?, f(m * h)?, f(m * cfg.ff)?);
+        let moe = if cfg.is_moe() {
+            Some(MoeScratch {
+                rlogits: f(m * cfg.n_expert)?,
+                sel: Tensor::zeros(ctx, &[m * cfg.n_expert_used], DType::U32)?,
+                rw: f(m * cfg.n_expert_used)?,
+                emid: f(verify_rows * cfg.n_expert_used * cfg.ff_expert)?,
+                n2h: Tensor::zeros(ctx, &[verify_rows * h], DType::F16)?,
+                emid_h: Tensor::zeros(
+                    ctx,
+                    &[verify_rows * cfg.n_expert_used * cfg.ff_expert],
+                    DType::F16,
+                )?,
+                moe_group: g4::MoeGroupScratch::in_pool(
+                    ctx,
+                    m,
+                    cfg.n_expert_used,
+                    cfg.n_expert,
+                    cfg.ff_expert,
+                    h,
+                    &pool,
+                )?,
+            })
+        } else {
+            None
+        };
+        let ple = if cfg.has_ple() {
+            let total = m * cfg.n_layer * cfg.ple_dim;
+            Some(PleScratch {
+                tokens: Tensor::zeros(ctx, &[m], DType::U32)?,
+                tok: f(total)?,
+                proj: f(total)?,
+                ple: f(total)?,
+                g: f(m * cfg.ple_dim)?,
+                p: f(m * h)?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             rows: m,
             verify_rows,
@@ -592,25 +870,8 @@ impl Scratch {
             m2: n1.clone(),
             n1,
             t,
-            rlogits: f(m * cfg.n_expert)?,
-            sel: Tensor::zeros(ctx, &[m * cfg.n_expert_used], DType::U32)?,
-            rw: f(m * cfg.n_expert_used)?,
-            emid: f(verify_rows * cfg.n_expert_used * cfg.ff_expert)?,
-            n2h: Tensor::zeros(ctx, &[verify_rows * h], DType::F16)?,
-            emid_h: Tensor::zeros(
-                ctx,
-                &[verify_rows * cfg.n_expert_used * cfg.ff_expert],
-                DType::F16,
-            )?,
-            moe_group: g4::MoeGroupScratch::in_pool(
-                ctx,
-                m,
-                cfg.n_expert_used,
-                cfg.n_expert,
-                cfg.ff_expert,
-                h,
-                &pool,
-            )?,
+            moe,
+            ple,
             partial: f(partial)?,
             chunks,
             logits,
@@ -618,7 +879,12 @@ impl Scratch {
             next_token: Tensor::zeros(ctx, &[2], DType::U32)?,
             draws: Tensor::zeros(ctx, &[verify_rows], DType::U32)?,
             copy_drafts: Vec::new(),
+            vision: None,
+            audio: None,
+            soft_buf: None,
+            soft_rows: None,
             vocab: cfg.vocab,
+            hidden: cfg.hidden,
         })
     }
 
@@ -633,6 +899,51 @@ impl Scratch {
         ensure!(tokens.len() <= self.rows, "a run of {} tokens", tokens.len());
         check_tokens(tokens, self.vocab)?;
         crate::glm53::model::write_words(&self.tokens, tokens)
+    }
+
+    /// Stages per-row PLE token overrides (0 on multimodal soft-token rows).
+    pub(crate) fn stage_ple_tokens(&self, tokens: &[u32]) -> Result<Option<&Tensor>> {
+        let Some(ple) = &self.ple else {
+            return Ok(None);
+        };
+        ensure!(tokens.len() <= self.rows, "PLE tokens of {} rows", tokens.len());
+        check_tokens(tokens, self.vocab)?;
+        crate::glm53::model::write_words(&ple.tokens, tokens)?;
+        Ok(Some(&ple.tokens))
+    }
+
+    /// Stages chunk-local multimodal soft-token embeddings (`[n_soft * hidden]`
+    /// F32) and destination row indices (`[n_soft]` U32), growing lazy buffers
+    /// as needed.
+    pub(crate) fn stage_soft(
+        &mut self,
+        ctx: &MetalContext,
+        soft_f32: &[f32],
+        rows: &[u32],
+    ) -> Result<()> {
+        let n_soft = rows.len();
+        ensure!(
+            soft_f32.len() == n_soft * self.hidden,
+            "soft_f32 len {} != {} * {}",
+            soft_f32.len(),
+            n_soft,
+            self.hidden
+        );
+        if n_soft == 0 {
+            return Ok(());
+        }
+        let need_f32 = soft_f32.len();
+        if self.soft_buf.as_ref().is_none_or(|t| t.numel() < need_f32) {
+            self.soft_buf = Some(Tensor::uninit(ctx, &[need_f32], DType::F32)?);
+        }
+        if self.soft_rows.as_ref().is_none_or(|t| t.numel() < n_soft) {
+            self.soft_rows = Some(Tensor::uninit(ctx, &[n_soft], DType::U32)?);
+        }
+        let sb = self.soft_buf.as_ref().expect("allocated above");
+        let sr = self.soft_rows.as_ref().expect("allocated above");
+        sb.view(0, &[need_f32])?.write_bytes(bytemuck::cast_slice(soft_f32))?;
+        sr.view(0, &[n_soft])?.write_bytes(bytemuck::cast_slice(rows))?;
+        Ok(())
     }
 
     /// The sampler's buffers.
@@ -808,10 +1119,40 @@ impl Gemma4Model {
         logits: Logits,
         tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
     ) -> Result<()> {
+        self.run_rows_ext(ctx, st, sc, m, logits, None, None, 0, tail)
+    }
+
+    /// Extended [`Self::run_rows`] with optional PLE token override, multimodal
+    /// soft-token scatter, and non-causal SWA `non_causal_k_max`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_rows_ext(
+        &self,
+        ctx: &MetalContext,
+        st: &Gemma4State,
+        sc: &Scratch,
+        m: usize,
+        logits: Logits,
+        ple_tokens: Option<&Tensor>,
+        soft: Option<(&Tensor, &Tensor, usize)>,
+        non_causal_k_max: usize,
+        tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
+    ) -> Result<()> {
         let n = self.cfg.n_layer;
         if m <= sc.verify_rows {
             let pass = self.begin(ctx)?;
-            self.encode_layers(ctx, &pass, st, sc, &sc.tokens, m, logits, 0..n)?;
+            self.encode_layers_ext(
+                ctx,
+                &pass,
+                st,
+                sc,
+                &sc.tokens,
+                ple_tokens,
+                soft,
+                m,
+                logits,
+                0..n,
+                non_causal_k_max,
+            )?;
             tail(&pass)?;
             return pass.commit_wait();
         }
@@ -820,7 +1161,19 @@ impl Gemma4Model {
         let mut tail = Some(tail);
         for il in 0..n {
             let pass = self.begin(ctx)?;
-            self.encode_layers(ctx, &pass, st, sc, &sc.tokens, m, logits, il..il + 1)?;
+            self.encode_layers_ext(
+                ctx,
+                &pass,
+                st,
+                sc,
+                &sc.tokens,
+                ple_tokens,
+                soft,
+                m,
+                logits,
+                il..il + 1,
+                non_causal_k_max,
+            )?;
             while pending.len() >= 2 {
                 pending.pop_front().expect("in flight").wait()?;
             }
@@ -852,6 +1205,27 @@ impl Gemma4Model {
         logits: Logits,
         layers: std::ops::Range<usize>,
     ) -> Result<()> {
+        self.encode_layers_ext(ctx, pass, st, sc, tokens, None, None, m, logits, layers, 0)
+    }
+
+    /// Extended [`Self::encode_layers`] supporting multimodal soft-token scatter,
+    /// per-layer embedding token overrides (`0` for soft-token rows), and
+    /// non-causal sliding-window attention (`non_causal_k_max > 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_layers_ext(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        st: &Gemma4State,
+        sc: &Scratch,
+        tokens: &Tensor,
+        ple_tokens: Option<&Tensor>,
+        soft: Option<(&Tensor, &Tensor, usize)>,
+        m: usize,
+        logits: Logits,
+        layers: std::ops::Range<usize>,
+        non_causal_k_max: usize,
+    ) -> Result<()> {
         let cfg = &self.cfg;
         let pos0 = st.pos;
         ensure!((1..=sc.rows).contains(&m), "step of {m} rows");
@@ -873,7 +1247,41 @@ impl Gemma4Model {
                 m,
                 (cfg.hidden as f32).sqrt(),
             )?;
+            if let Some((soft_f32, dst_rows, n_soft)) = soft
+                && n_soft > 0
+            {
+                pass.memory_barrier()?;
+                g4::scatter_soft(
+                    ctx,
+                    pass,
+                    soft_f32,
+                    dst_rows,
+                    &sc.x,
+                    cfg.hidden,
+                    n_soft,
+                )?;
+            }
             pass.memory_barrier()?;
+            if let (Some(ple_w), Some(ple_sc)) = (&self.ple, &sc.ple) {
+                let pt = ple_tokens.unwrap_or(tokens);
+                let tok_scale = (cfg.ple_dim as f32).sqrt() / std::f32::consts::SQRT_2;
+                g4::embed(ctx, pass, &ple_w.tok_embd, pt, &ple_sc.tok, m, tok_scale)?;
+                self.proj(ctx, pass, sc, &[(&ple_w.model_proj, &ple_sc.proj)], &sc.x, m)?;
+                pass.memory_barrier()?;
+                g4::ple_combine(
+                    ctx,
+                    pass,
+                    &ple_sc.proj,
+                    &ple_sc.tok,
+                    &ple_w.proj_norm,
+                    &ple_sc.ple,
+                    cfg.n_layer,
+                    cfg.ple_dim,
+                    m,
+                    cfg.rms_eps * cfg.hidden as f32,
+                )?;
+                pass.memory_barrier()?;
+            }
             // The first layer's input; each layer's FFN end writes the next
             // one's (and the last layer's the head's).
             let w = &self.layers[0].attn_norm;
@@ -892,7 +1300,7 @@ impl Gemma4Model {
             pass.memory_barrier()?;
         }
         for il in layers.clone() {
-            self.encode_layer(ctx, pass, st, sc, il, m)?;
+            self.encode_layer(ctx, pass, st, sc, il, m, non_causal_k_max)?;
         }
         if layers.end == cfg.n_layer {
             // The last row's hidden for the draft model, beside the head
@@ -914,14 +1322,17 @@ impl Gemma4Model {
         sc: &Scratch,
         il: usize,
         m: usize,
+        non_causal_k_max: usize,
     ) -> Result<()> {
         let cfg = &self.cfg;
         let l = &self.layers[il];
-        let c = &st.layers[il];
+        let kv_il = cfg.kv_source[il];
+        let c = &st.layers[kv_il];
+        let k_norm = self.layers[kv_il].k_norm.as_ref().expect("kv source has k_norm");
         let (h, eps) = (cfg.hidden, cfg.rms_eps);
         let pos0 = st.pos;
-        // Attention.
         let kw = cfg.kv_width(il);
+        let (qw, d) = (cfg.q_width(il), cfg.head_dim_of(il));
         // The producers of the Q5_K projections' inputs write them as int8
         // too (the layer's input norm, the attention's merge, the residual's
         // norms).
@@ -930,32 +1341,13 @@ impl Gemma4Model {
             (self.q8x_experts && m <= sc.verify_rows).then_some((&sc.eq8, &sc.eds));
         let xh = self.xh_experts
             && m <= sc.verify_rows
-            && l.gate_up_exps.ty == crate::gguf::GgmlType::Iq2Xxs
-            && l.down_exps.ty == crate::gguf::GgmlType::Iq4Nl;
+            && l.moe.as_ref().is_some_and(|mw| {
+                mw.gate_up_exps.ty == crate::gguf::GgmlType::Iq2Xxs
+                    && mw.down_exps.ty == crate::gguf::GgmlType::Iq4Nl
+            });
         let pre = q8.is_some();
-        match &l.v {
-            Some(v) => self.proj_q8(
-                ctx,
-                pass,
-                sc,
-                &[(&l.q, &sc.q), (&l.k, &sc.kv), (v, &sc.vraw)],
-                &sc.h,
-                m,
-                pre,
-            )?,
-            None => self.proj_q8(
-                ctx,
-                pass,
-                sc,
-                &[(&l.q, &sc.q), (&l.k, &sc.kv)],
-                &sc.h,
-                m,
-                pre,
-            )?,
-        }
-        pass.memory_barrier()?;
         let a = AttnShape {
-            head_dim: cfg.head_dim_of(il),
+            head_dim: d,
             heads: cfg.n_head,
             kv_heads: cfg.n_head_kv[il],
             ring: c.slots,
@@ -963,198 +1355,400 @@ impl Gemma4Model {
             k_cache: &c.k,
             v_cache: &c.v,
             k_rot: cfg.k_rot[il],
-            k_norm: &l.k_norm,
+            k_norm,
         };
-        // A prompt run's K/V store and attention in turns of ATTN_ROWS rows
-        // (a ring holds the window and one turn); its projections whole.
-        let (qw, d) = (cfg.q_width(il), cfg.head_dim_of(il));
+        let layer_k_max = if c.swa { non_causal_k_max } else { 0 };
         let turn = if m > sc.verify_rows { ATTN_ROWS } else { m };
-        for off in (0..m).step_by(turn) {
-            let n = turn.min(m - off);
-            let rows = |t: &Tensor, w: usize| t.view(off * w, &[n * w]);
-            let (q, qo, heads) =
-                (rows(&sc.q, qw)?, rows(&sc.qo, qw)?, rows(&sc.heads, qw)?);
-            let k_raw = rows(&sc.kv, kw)?;
-            let v_raw = if l.v.is_some() { rows(&sc.vraw, kw)? } else { k_raw.clone() };
-            g4::qkv(
+        if cfg.has_kv(il) {
+            let k_w = l.k.as_ref().expect("kv layer has k");
+            match &l.v {
+                Some(v) => self.proj_q8(
+                    ctx,
+                    pass,
+                    sc,
+                    &[(&l.q, &sc.q), (k_w, &sc.kv), (v, &sc.vraw)],
+                    &sc.h,
+                    m,
+                    pre,
+                )?,
+                None => self.proj_q8(
+                    ctx,
+                    pass,
+                    sc,
+                    &[(&l.q, &sc.q), (k_w, &sc.kv)],
+                    &sc.h,
+                    m,
+                    pre,
+                )?,
+            }
+            pass.memory_barrier()?;
+            if layer_k_max > 0 {
+                // Non-causal SWA span: store all m keys/values in the ring
+                // before running attention so queries see later keys in the span.
+                let q_all = sc.q.view(0, &[m * qw])?;
+                let qo_all = sc.qo.view(0, &[m * qw])?;
+                let k_all = sc.kv.view(0, &[m * kw])?;
+                let v_all =
+                    if l.v.is_some() { sc.vraw.view(0, &[m * kw])? } else { k_all.clone() };
+                g4::qkv(
+                    ctx,
+                    pass,
+                    &a,
+                    &q_all,
+                    &k_all,
+                    &v_all,
+                    kw,
+                    0,
+                    &l.q_norm,
+                    k_norm,
+                    (!c.swa).then_some(&self.rope_freqs),
+                    &qo_all,
+                    pos0,
+                    m,
+                    cfg.rope_base_of(il),
+                    eps,
+                )?;
+                pass.memory_barrier()?;
+                for off in (0..m).step_by(turn) {
+                    let n = turn.min(m - off);
+                    let qo = sc.qo.view(off * qw, &[n * qw])?;
+                    let heads = sc.heads.view(off * qw, &[n * qw])?;
+                    ensure!(
+                        n > sc.verify_rows
+                            || g4::attn_chunks_kmax(&a, pos0 + off, n, layer_k_max)
+                                <= sc.chunks,
+                        "attention past the scratch's {} chunks",
+                        sc.chunks
+                    );
+                    g4::attention_q8x_kmax(
+                        ctx,
+                        pass,
+                        &a,
+                        &qo,
+                        &sc.partial,
+                        &heads,
+                        pos0 + off,
+                        n,
+                        sc.verify_rows,
+                        q8,
+                        layer_k_max,
+                    )?;
+                    pass.memory_barrier()?;
+                }
+            } else {
+                // A prompt run's K/V store and attention in turns of ATTN_ROWS rows
+                // (a ring holds the window and one turn); its projections whole.
+                for off in (0..m).step_by(turn) {
+                    let n = turn.min(m - off);
+                    let rows = |t: &Tensor, w: usize| t.view(off * w, &[n * w]);
+                    let (q, qo, heads) =
+                        (rows(&sc.q, qw)?, rows(&sc.qo, qw)?, rows(&sc.heads, qw)?);
+                    let k_raw = rows(&sc.kv, kw)?;
+                    let v_raw =
+                        if l.v.is_some() { rows(&sc.vraw, kw)? } else { k_raw.clone() };
+                    g4::qkv(
+                        ctx,
+                        pass,
+                        &a,
+                        &q,
+                        &k_raw,
+                        &v_raw,
+                        kw,
+                        0,
+                        &l.q_norm,
+                        k_norm,
+                        (!c.swa).then_some(&self.rope_freqs),
+                        &qo,
+                        pos0 + off,
+                        n,
+                        cfg.rope_base_of(il),
+                        eps,
+                    )?;
+                    pass.memory_barrier()?;
+                    ensure!(
+                        n > sc.verify_rows
+                            || g4::attn_chunks(&a, pos0 + off, n) <= sc.chunks,
+                        "attention past the scratch's {} chunks",
+                        sc.chunks
+                    );
+                    debug_assert_eq!(qw, cfg.n_head * d);
+                    g4::attention_q8x(
+                        ctx,
+                        pass,
+                        &a,
+                        &qo,
+                        &sc.partial,
+                        &heads,
+                        pos0 + off,
+                        n,
+                        sc.verify_rows,
+                        q8,
+                    )?;
+                    pass.memory_barrier()?;
+                }
+            }
+        } else {
+            // Shared KV layer: project and rotate queries only, attending to
+            // the earlier layer's already-populated K/V cache.
+            self.proj_q8(ctx, pass, sc, &[(&l.q, &sc.q)], &sc.h, m, pre)?;
+            pass.memory_barrier()?;
+            let q_all = sc.q.view(0, &[m * qw])?;
+            let qo_all = sc.qo.view(0, &[m * qw])?;
+            g4::qkv_queries_batch(
                 ctx,
                 pass,
                 &a,
-                &q,
-                &k_raw,
-                &v_raw,
-                kw,
-                0,
+                &q_all,
                 &l.q_norm,
-                &l.k_norm,
                 (!c.swa).then_some(&self.rope_freqs),
-                &qo,
-                pos0 + off,
-                n,
+                &qo_all,
+                pos0,
+                m,
                 cfg.rope_base_of(il),
                 eps,
             )?;
             pass.memory_barrier()?;
-            ensure!(
-                n > sc.verify_rows || g4::attn_chunks(&a, pos0 + off, n) <= sc.chunks,
-                "attention past the scratch's {} chunks",
-                sc.chunks
-            );
-            debug_assert_eq!(qw, cfg.n_head * d);
-            g4::attention_q8x(
-                ctx,
-                pass,
-                &a,
-                &qo,
-                &sc.partial,
-                &heads,
-                pos0 + off,
-                n,
-                sc.verify_rows,
-                q8,
-            )?;
-            pass.memory_barrier()?;
+            for off in (0..m).step_by(turn) {
+                let n = turn.min(m - off);
+                let qo = sc.qo.view(off * qw, &[n * qw])?;
+                let heads = sc.heads.view(off * qw, &[n * qw])?;
+                ensure!(
+                    n > sc.verify_rows
+                        || g4::attn_chunks_kmax(&a, pos0 + off, n, layer_k_max)
+                            <= sc.chunks,
+                    "attention past the scratch's {} chunks",
+                    sc.chunks
+                );
+                g4::attention_q8x_kmax(
+                    ctx,
+                    pass,
+                    &a,
+                    &qo,
+                    &sc.partial,
+                    &heads,
+                    pos0 + off,
+                    n,
+                    sc.verify_rows,
+                    q8,
+                    layer_k_max,
+                )?;
+                pass.memory_barrier()?;
+            }
         }
         self.proj_q8(ctx, pass, sc, &[(&l.o, &sc.attn)], &sc.heads, m, pre)?;
         pass.memory_barrier()?;
-        // The residual, and the inputs of the dense MLP, the routed
-        // experts and the router.
-        g4::post_attn_q8x(
-            ctx,
-            pass,
-            &sc.attn,
-            &l.post_attn_norm,
-            &sc.x,
-            &sc.r,
-            [&l.ffn_norm, &l.pre_ffw_norm_2, &l.router_w],
-            [&sc.n1, &sc.n2, &sc.t],
-            m,
-            h,
-            eps,
-            [q8, q8e],
-            xh.then_some(&sc.n2h),
-        )?;
-        pass.memory_barrier()?;
-        self.proj_q8(
-            ctx,
-            pass,
-            sc,
-            &[(&l.gate, &sc.g), (&l.up, &sc.u)],
-            &sc.n1,
-            m,
-            pre,
-        )?;
-        // Prompt runs share `sc.xb` across `proj_q8` / `proj` when
-        // `gemm_bx_takes` converts the input to bfloat16; finish reading
-        // `sc.xb` in gate/up before the router projection overwrites it.
-        if m > MAX_ROWS || (self.q8x && l.router.ty == crate::gguf::GgmlType::Q5K) {
-            pass.memory_barrier()?;
-        }
-        self.proj(ctx, pass, sc, &[(&l.router, &sc.rlogits)], &sc.t, m)?;
-        pass.memory_barrier()?;
-        g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff)?;
-        g4::router(
-            ctx,
-            pass,
-            &sc.rlogits,
-            &l.down_scale,
-            &sc.sel,
-            &sc.rw,
-            m,
-            cfg.n_expert,
-            cfg.n_expert_used,
-        )?;
-        pass.memory_barrier()?;
-        self.proj(ctx, pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
-        if m > sc.verify_rows {
-            // A prompt run: grouped by expert on the matrix units.
-            g4::moe_grouped(
-                ctx,
-                pass,
-                &l.gate_up_exps,
-                &l.down_exps,
-                cfg.ff_expert,
-                &sc.n2,
-                &sc.sel,
-                &sc.rw,
-                &sc.m2,
-                &sc.moe_group,
-                m,
-                cfg.n_expert_used,
-                cfg.n_expert,
-            )?;
-        } else if xh {
-            g4::moe_gate_up_xh(
-                ctx,
-                pass,
-                &l.gate_up_exps,
-                cfg.ff_expert,
-                &sc.n2h,
-                &sc.sel,
-                &sc.emid,
-                &sc.emid_h,
-                m,
-                cfg.n_expert_used,
-            )?;
-            pass.memory_barrier()?;
-            g4::moe_down_xh(
-                ctx,
-                pass,
-                &l.down_exps,
-                h,
-                &sc.emid_h,
-                &sc.sel,
-                &sc.rw,
-                &sc.m2,
-                m,
-                cfg.n_expert_used,
-            )?;
-        } else {
-            g4::moe_gate_up_q8x(
-                ctx,
-                pass,
-                &l.gate_up_exps,
-                cfg.ff_expert,
-                &sc.n2,
-                &sc.sel,
-                &sc.emid,
-                m,
-                cfg.n_expert_used,
-                q8e,
-            )?;
-            pass.memory_barrier()?;
-            g4::moe_down(
-                ctx,
-                pass,
-                &l.down_exps,
-                h,
-                &sc.emid,
-                &sc.sel,
-                &sc.rw,
-                &sc.m2,
-                m,
-                cfg.n_expert_used,
-            )?;
-        }
-        pass.memory_barrier()?;
-        // The FFN's end, with the next layer's input norm (or the head's).
         let next = self.layers.get(il + 1).map_or(&self.output_norm, |n| &n.attn_norm);
-        g4::ffn_out_q8x(
-            ctx,
-            pass,
-            &sc.m1,
-            &sc.m2,
-            [&l.post_ffw_norm_1, &l.post_ffw_norm_2, &l.post_ffw_norm],
-            &sc.r,
-            &l.out_scale,
-            &sc.x,
-            Some((next, &sc.h)),
-            m,
-            h,
-            eps,
-            q8,
-        )?;
-        pass.memory_barrier()
+        if let (Some(mw), Some(ms)) = (&l.moe, &sc.moe) {
+            // MoE layer (26B-A4B): residual + dense MLP + routed experts in parallel.
+            g4::post_attn_q8x(
+                ctx,
+                pass,
+                &sc.attn,
+                &l.post_attn_norm,
+                &sc.x,
+                &sc.r,
+                [&l.ffn_norm, &mw.pre_ffw_norm_2, &mw.router_w],
+                [&sc.n1, &sc.n2, &sc.t],
+                m,
+                h,
+                eps,
+                [q8, q8e],
+                xh.then_some(&ms.n2h),
+            )?;
+            pass.memory_barrier()?;
+            self.proj_q8(
+                ctx,
+                pass,
+                sc,
+                &[(&l.gate, &sc.g), (&l.up, &sc.u)],
+                &sc.n1,
+                m,
+                pre,
+            )?;
+            // Prompt runs share `sc.xb` across `proj_q8` / `proj` when
+            // `gemm_bx_takes` converts the input to bfloat16; finish reading
+            // `sc.xb` in gate/up before the router projection overwrites it.
+            if m > MAX_ROWS || (self.q8x && mw.router.ty == crate::gguf::GgmlType::Q5K) {
+                pass.memory_barrier()?;
+            }
+            self.proj(ctx, pass, sc, &[(&mw.router, &ms.rlogits)], &sc.t, m)?;
+            pass.memory_barrier()?;
+            g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff)?;
+            g4::router(
+                ctx,
+                pass,
+                &ms.rlogits,
+                &mw.down_scale,
+                &ms.sel,
+                &ms.rw,
+                m,
+                cfg.n_expert,
+                cfg.n_expert_used,
+            )?;
+            pass.memory_barrier()?;
+            self.proj(ctx, pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
+            if m > sc.verify_rows {
+                // A prompt run: grouped by expert on the matrix units.
+                g4::moe_grouped(
+                    ctx,
+                    pass,
+                    &mw.gate_up_exps,
+                    &mw.down_exps,
+                    cfg.ff_expert,
+                    &sc.n2,
+                    &ms.sel,
+                    &ms.rw,
+                    &sc.m2,
+                    &ms.moe_group,
+                    m,
+                    cfg.n_expert_used,
+                    cfg.n_expert,
+                )?;
+            } else if xh {
+                g4::moe_gate_up_xh(
+                    ctx,
+                    pass,
+                    &mw.gate_up_exps,
+                    cfg.ff_expert,
+                    &ms.n2h,
+                    &ms.sel,
+                    &ms.emid,
+                    &ms.emid_h,
+                    m,
+                    cfg.n_expert_used,
+                )?;
+                pass.memory_barrier()?;
+                g4::moe_down_xh(
+                    ctx,
+                    pass,
+                    &mw.down_exps,
+                    h,
+                    &ms.emid_h,
+                    &ms.sel,
+                    &ms.rw,
+                    &sc.m2,
+                    m,
+                    cfg.n_expert_used,
+                )?;
+            } else {
+                g4::moe_gate_up_q8x(
+                    ctx,
+                    pass,
+                    &mw.gate_up_exps,
+                    cfg.ff_expert,
+                    &sc.n2,
+                    &ms.sel,
+                    &ms.emid,
+                    m,
+                    cfg.n_expert_used,
+                    q8e,
+                )?;
+                pass.memory_barrier()?;
+                g4::moe_down(
+                    ctx,
+                    pass,
+                    &mw.down_exps,
+                    h,
+                    &ms.emid,
+                    &ms.sel,
+                    &ms.rw,
+                    &sc.m2,
+                    m,
+                    cfg.n_expert_used,
+                )?;
+            }
+            pass.memory_barrier()?;
+            // The FFN's end, with the next layer's input norm (or the head's).
+            g4::ffn_out_q8x(
+                ctx,
+                pass,
+                &sc.m1,
+                &sc.m2,
+                [&mw.post_ffw_norm_1, &mw.post_ffw_norm_2, &l.post_ffw_norm],
+                &sc.r,
+                &l.out_scale,
+                &sc.x,
+                Some((next, &sc.h)),
+                m,
+                h,
+                eps,
+                q8,
+            )?;
+            pass.memory_barrier()
+        } else {
+            // Dense layer (E4B / 31B): attention residual + dense GeGLU MLP + optional PLE.
+            g4::post_attn_dense(
+                ctx,
+                pass,
+                &sc.attn,
+                &l.post_attn_norm,
+                &sc.x,
+                &sc.r,
+                &l.ffn_norm,
+                &sc.n1,
+                m,
+                h,
+                eps,
+            )?;
+            pass.memory_barrier()?;
+            self.proj(ctx, pass, sc, &[(&l.gate, &sc.g), (&l.up, &sc.u)], &sc.n1, m)?;
+            pass.memory_barrier()?;
+            g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff)?;
+            pass.memory_barrier()?;
+            self.proj(ctx, pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
+            pass.memory_barrier()?;
+            if let (Some(ple_l), Some(ple_sc)) = (&l.ple, &sc.ple) {
+                g4::ffn_residual(
+                    ctx,
+                    pass,
+                    &sc.m1,
+                    &l.post_ffw_norm,
+                    &sc.r,
+                    &sc.n2,
+                    m,
+                    h,
+                    eps,
+                )?;
+                pass.memory_barrier()?;
+                self.proj(ctx, pass, sc, &[(&ple_l.inp_gate, &ple_sc.g)], &sc.n2, m)?;
+                pass.memory_barrier()?;
+                let ple_il =
+                    ple_sc.ple.view(il * m * cfg.ple_dim, &[m * cfg.ple_dim])?;
+                g4::ple_gate_mul(ctx, pass, &ple_sc.g, &ple_il, m * cfg.ple_dim)?;
+                pass.memory_barrier()?;
+                self.proj(ctx, pass, sc, &[(&ple_l.proj, &ple_sc.p)], &ple_sc.g, m)?;
+                pass.memory_barrier()?;
+                g4::ffn_out1(
+                    ctx,
+                    pass,
+                    &ple_sc.p,
+                    &ple_l.post_norm,
+                    &sc.n2,
+                    &l.out_scale,
+                    &sc.x,
+                    Some((next, &sc.h)),
+                    m,
+                    h,
+                    eps,
+                )?;
+                pass.memory_barrier()
+            } else {
+                g4::ffn_out1(
+                    ctx,
+                    pass,
+                    &sc.m1,
+                    &l.post_ffw_norm,
+                    &sc.r,
+                    &l.out_scale,
+                    &sc.x,
+                    Some((next, &sc.h)),
+                    m,
+                    h,
+                    eps,
+                )?;
+                pass.memory_barrier()
+            }
+        }
     }
 
     fn encode_head(
@@ -1185,6 +1779,70 @@ impl Gemma4Model {
         Ok(())
     }
 
+    /// Encodes one or more preprocessed Gemma 4 vision inputs through the loaded
+    /// `gemma4v` vision tower, returning flat F32 soft tokens `[total_soft * hidden]`.
+    pub fn encode_vision(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Scratch,
+        inputs: &[&crate::embeddinggemma2::media::VisionInput],
+    ) -> Result<Vec<f32>> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mm = self
+            .mmproj
+            .as_ref()
+            .context("vision input provided, but no mmproj is loaded")?;
+        let tower = mm
+            .vision
+            .as_ref()
+            .context("loaded mmproj has no vision encoder")?;
+        let v_sc = match &mut sc.vision {
+            Some(s) => s,
+            None => sc.vision.insert(tower.new_scratch(
+                ctx,
+                crate::embeddinggemma2::vision::MAX_VISION_PATCHES.min(4096),
+            )?),
+        };
+        tower.encode_batch(ctx, v_sc, inputs)
+    }
+
+    /// Encodes one or more preprocessed Gemma 4 log-mel audio chunks through the
+    /// loaded `gemma4a` Conformer tower, returning flat F32 soft tokens
+    /// `[total_soft * hidden]`.
+    pub fn encode_audio(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Scratch,
+        chunks: &[crate::embeddinggemma2::media::AudioMelChunk],
+    ) -> Result<Vec<f32>> {
+        if chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mm = self
+            .mmproj
+            .as_ref()
+            .context("audio input provided, but no mmproj is loaded")?;
+        let tower = mm
+            .audio
+            .as_ref()
+            .context("loaded mmproj has no audio encoder")?;
+        let a_sc = match &mut sc.audio {
+            Some(s) => s,
+            None => sc.audio.insert(tower.new_scratch(
+                ctx,
+                crate::embeddinggemma2::audio::DEFAULT_AUDIO_MAX_FRAMES,
+            )?),
+        };
+        let mut out = Vec::new();
+        for chunk in chunks {
+            let emb = tower.encode_chunk(ctx, a_sc, chunk)?;
+            out.extend_from_slice(&emb);
+        }
+        Ok(out)
+    }
+
     /// Feeds a whole prompt in runs of `prefill_rows`, leaving the last
     /// row's logits.
     pub fn prefill(
@@ -1201,6 +1859,194 @@ impl Gemma4Model {
             self.forward(ctx, st, sc, chunk, l)
                 .with_context(|| format!("prefill run {i} at {}", st.pos))?;
         }
+        Ok(())
+    }
+
+    /// Feeds `tokens` starting at `st.pos`, scattering any intersecting
+    /// multimodal soft-token embeddings (`media`, in full-prompt coordinates)
+    /// into layer 0's residual, zeroing PLE token IDs on soft-token rows, and
+    /// running each non-causal image span (`span.non_causal && cfg.vision_non_causal()`)
+    /// as its own chunk with non-causal SWA attention.
+    ///
+    /// Stops before the next chunk if `stop()` returns true; returns the number
+    /// of tokens fed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_with_media(
+        &self,
+        ctx: &MetalContext,
+        st: &mut Gemma4State,
+        sc: &mut Scratch,
+        tokens: &[u32],
+        media: &[(MediaSpan, &[f32])],
+        want_last_logits: bool,
+        draw: Option<crate::engine::Draw<'_>>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        ensure!(!tokens.is_empty(), "empty prefill");
+        let pos0 = st.pos;
+        let end = pos0 + tokens.len();
+        let h = self.cfg.hidden;
+
+        // Collect and validate spans overlapping `pos0..end`.
+        let mut active: Vec<(MediaSpan, &[f32])> = media
+            .iter()
+            .copied()
+            .filter(|(sp, _)| sp.len > 0 && sp.end() > pos0 && sp.start < end)
+            .collect();
+        active.sort_by_key(|(sp, _)| sp.start);
+        for pair in active.windows(2) {
+            ensure!(
+                pair[0].0.end() <= pair[1].0.start,
+                "overlapping media spans {:?} and {:?}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+        for &(sp, embs) in &active {
+            ensure!(
+                embs.len() == sp.len * h,
+                "media span {:?} embeddings len {} != {} * {}",
+                sp,
+                embs.len(),
+                sp.len,
+                h
+            );
+        }
+
+        let use_non_causal = self.cfg.vision_non_causal();
+        let mut fed = 0usize;
+        let mut chunk_soft_f32: Vec<f32> = Vec::new();
+        let mut chunk_soft_rows: Vec<u32> = Vec::new();
+        let mut ple_toks: Vec<u32> = Vec::new();
+
+        while fed < tokens.len() {
+            if stop() {
+                return Ok(fed);
+            }
+            let cur = pos0 + fed;
+            let next_nc = if use_non_causal {
+                active.iter().map(|(sp, _)| *sp).find(|sp| sp.non_causal && sp.end() > cur)
+            } else {
+                None
+            };
+            let (m, non_causal_k_max) = match next_nc {
+                Some(nc) if cur < nc.start => {
+                    (self.prefill_rows.min(nc.start - cur), 0usize)
+                }
+                Some(nc) => {
+                    ensure!(
+                        cur == nc.start && nc.end() <= end,
+                        "non-causal media span {:?} cannot be split across prefill range {pos0}..{end} (at {cur})",
+                        nc
+                    );
+                    ensure!(
+                        nc.len <= sc.rows,
+                        "non-causal media span of {} tokens exceeds scratch rows {}",
+                        nc.len,
+                        sc.rows
+                    );
+                    (nc.len, nc.end())
+                }
+                None => (self.prefill_rows.min(end - cur), 0usize),
+            };
+
+            let chunk = &tokens[fed..fed + m];
+            let chunk_end = cur + m;
+            let last = fed + m == tokens.len();
+
+            chunk_soft_f32.clear();
+            chunk_soft_rows.clear();
+            for &(sp, embs) in &active {
+                if sp.end() <= cur || sp.start >= chunk_end {
+                    continue;
+                }
+                let ov_lo = sp.start.max(cur);
+                let ov_hi = sp.end().min(chunk_end);
+                for p in ov_lo..ov_hi {
+                    chunk_soft_rows.push((p - cur) as u32);
+                    let src = (p - sp.start) * h;
+                    chunk_soft_f32.extend_from_slice(&embs[src..src + h]);
+                }
+            }
+
+            sc.stage_tokens(chunk)?;
+            let n_soft = chunk_soft_rows.len();
+            if n_soft > 0 {
+                sc.stage_soft(ctx, &chunk_soft_f32, &chunk_soft_rows)?;
+            }
+            let use_ple_override = self.cfg.has_ple() && n_soft > 0;
+            if use_ple_override {
+                ple_toks.clear();
+                ple_toks.extend_from_slice(chunk);
+                for &r in &chunk_soft_rows {
+                    ple_toks[r as usize] = 0;
+                }
+                sc.stage_ple_tokens(&ple_toks)?;
+            }
+
+            let logits = if last && (want_last_logits || draw.is_some()) {
+                Logits::Last
+            } else {
+                Logits::None
+            };
+            let sc_ref: &Scratch = sc;
+            let ple_override = if use_ple_override {
+                sc_ref.ple.as_ref().map(|p| &p.tokens)
+            } else {
+                None
+            };
+            let soft_arg = if n_soft > 0 {
+                Some((
+                    sc_ref.soft_buf.as_ref().expect("soft_buf staged"),
+                    sc_ref.soft_rows.as_ref().expect("soft_rows staged"),
+                    n_soft,
+                ))
+            } else {
+                None
+            };
+
+            self.run_rows_ext(
+                ctx,
+                st,
+                sc_ref,
+                m,
+                logits,
+                ple_override,
+                soft_arg,
+                non_causal_k_max,
+                |pass| {
+                    if let (true, Some(d)) = (last, draw) {
+                        let out = sc_ref.next_token.view(0, &[1])?;
+                        crate::kernels::sample::sample_f32(
+                            ctx,
+                            pass,
+                            &sc_ref.logits_last,
+                            sc_ref.sampler(),
+                            d.params,
+                            d.step,
+                            &out,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
+            st.pos += m;
+            fed += m;
+        }
+        Ok(fed)
+    }
+
+    /// Feeds a full multimodal prompt, leaving the last row's logits in
+    /// `sc.logits_last`.
+    pub fn prefill_media_logits(
+        &self,
+        ctx: &MetalContext,
+        st: &mut Gemma4State,
+        sc: &mut Scratch,
+        tokens: &[u32],
+        media: &[(MediaSpan, &[f32])],
+    ) -> Result<()> {
+        self.prefill_with_media(ctx, st, sc, tokens, media, true, None, &|| false)?;
         Ok(())
     }
 }

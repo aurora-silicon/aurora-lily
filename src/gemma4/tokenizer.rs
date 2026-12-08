@@ -106,15 +106,15 @@ pub fn chat_template(g: &Gguf) -> Result<String> {
     Ok(t.to_string())
 }
 
-/// Turn-ending ids: `<turn|>` (the GGUF's EOS), `<eos>` and
-/// `<|tool_response>` (the model hands a tool call to the caller there),
-/// as the model's generation config lists them.
+/// Turn-ending ids: `<turn|>`, `<eos>`, `<|tool_response>` and the GGUF's
+/// `eos_token_id` (which is `<turn|>` in some Gemma 4 GGUFs and `<eos>` in
+/// ggml-org MedGemma 2 GGUFs).
 pub fn stop_ids(g: &Gguf) -> Result<Vec<u32>> {
     let tokens = strings(g, "tokenizer.ggml.tokens")?;
     let eos = g.u64("tokenizer.ggml.eos_token_id")? as usize;
     ensure!(eos < tokens.len(), "eos token {eos} outside the vocabulary");
     let mut out = vec![eos as u32];
-    for t in ["<eos>", "<|tool_response>"] {
+    for t in ["<turn|>", "<eos>", "<|tool_response>"] {
         let id = tokens
             .iter()
             .position(|x| x == t)
@@ -124,4 +124,35 @@ pub fn stop_ids(g: &Gguf) -> Result<Vec<u32>> {
         }
     }
     Ok(out)
+}
+
+/// Gemma 4 multimodal special token IDs read from `tokenizer.ggml.tokens`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaTokens {
+    pub boi: u32,
+    pub image: u32,
+    pub eoi: u32,
+    pub boa: u32,
+    pub audio: u32,
+    pub eoa: u32,
+}
+
+/// Looks up the Gemma 4 image and audio delimiter/placeholder token IDs in `g`.
+pub fn media_tokens(g: &Gguf) -> Result<MediaTokens> {
+    let tokens = strings(g, "tokenizer.ggml.tokens")?;
+    let find = |name: &str| -> Result<u32> {
+        tokens
+            .iter()
+            .position(|x| x == name)
+            .map(|i| i as u32)
+            .with_context(|| format!("GGUF vocabulary lacks {name}"))
+    };
+    Ok(MediaTokens {
+        boi: find("<|image>")?,
+        image: find("<|image|>")?,
+        eoi: find("<image|>")?,
+        boa: find("<|audio>")?,
+        audio: find("<|audio|>")?,
+        eoa: find("<audio|>")?,
+    })
 }

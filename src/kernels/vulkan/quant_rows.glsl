@@ -106,16 +106,16 @@ float qr_fold(float acc, float s, float qx, float b, float xs) {
 
 void main() {
     uint64_t codes = arg(0), scales_at = arg(1), biases_at = arg(2), c = arg(4);
-    U32x4 a = U32x4(arg(3));
-    uint K = arg_u32(QR_PARAMS), N = arg_u32(QR_PARAMS + 1), GS = arg_u32(QR_PARAMS + 2);
-    uint ls = arg_u32(QR_PARAMS + 3);
+    U32x4RO a = U32x4RO(arg(3));
+    uint K = arg_u32_ro(QR_PARAMS), N = arg_u32_ro(QR_PARAMS + 1), GS = arg_u32_ro(QR_PARAMS + 2);
+    uint ls = arg_u32_ro(QR_PARAMS + 3);
     uint lane = thread_index_in_simdgroup;
     uint set_in_sg = lane >> ls, sublane = lane & ((1u << ls) - 1u);
     uint sg = threadgroup_position_in_grid.x * (threads_per_threadgroup.x / 32) + simdgroup_index_in_threadgroup;
 #ifdef QR_SETS
     // The weight this subgroup belongs to: each takes the subgroups its rows
     // need, in order (a subgroup holds (32 >> ls) * QR_RR rows).
-    uint f32_mask = arg_u32(QR_PARAMS + 7);
+    uint f32_mask = arg_u32_ro(QR_PARAMS + 7);
     bool f32_out = (f32_mask & 1u) != 0u;
     uint sg_rows_log2 = 5u - ls + (QR_RR / 2);
     [[unroll]] for (uint s = 1; s < 4; ++s) {
@@ -126,18 +126,18 @@ void main() {
             scales_at = arg(2 + 4 * s);
             biases_at = arg(3 + 4 * s);
             c = arg(4 + 4 * s);
-            N = arg_u32(QR_PARAMS + 3 + s);
+            N = arg_u32_ro(QR_PARAMS + 3 + s);
             f32_out = (f32_mask >> s & 1u) != 0u;
         }
     }
 #endif
-    BF16 scales = BF16(scales_at), biases = BF16(biases_at);
+    BF16RO scales = BF16RO(scales_at), biases = BF16RO(biases_at);
     uint row0 = ((sg << (5u - ls)) + set_in_sg) * QR_RR;
     // Sets past N do nothing; the sums below cover the lanes that remain.
     if (row0 >= N) return;
     uint blocks = K >> QR_BLOCK_LOG2, gs_log2 = uint(findLSB(GS));
     uint gshift = gs_log2 - QR_BLOCK_LOG2, groups = K >> gs_log2;
-    U32x4 w = U32x4(codes + uint64_t(row0) * (blocks * 16));
+    U32x4RO w = U32x4RO(codes + uint64_t(row0) * (blocks * 16));
     // Rows past N repeat the last row (the loads stay in bounds) and are not
     // stored.
     uint woff[QR_RR], soff[QR_RR];

@@ -443,13 +443,14 @@ pub fn attention(
 
     let name = match head_dim {
         64 => "eg2_attn_mu_64",
+        72 => "eg2_attn_mu_72",
         256 => "eg2_attn_mu_256",
         512 => "eg2_attn_mu_512",
         other => anyhow::bail!("eg2 attention unsupported head_dim {other}"),
     };
     let g = n_head / kvh;
     let rows = m * g;
-    let bq = if head_dim == 64 { 32 } else { 16 };
+    let bq = if head_dim <= 72 { 32 } else { 16 };
     let p = ctx.pipeline(name, SOURCE_ATTN, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -532,6 +533,7 @@ pub fn attention_rows(
     ];
     let name = match head_dim {
         64 => "eg2_attn_scalar_64",
+        72 => "eg2_attn_scalar_72",
         256 => "eg2_attn_scalar_256",
         512 => "eg2_attn_scalar_512",
         other => anyhow::bail!("eg2 attention unsupported head_dim {other}"),
@@ -1027,6 +1029,41 @@ pub fn proj_sets(
         }
     }
 
+    // Unquantized F16/BF16/F32 with K % 16 == 0 and K % 64 != 0 (e.g. MedGemma 2
+    // 26B-A4B vision ffn_down with K = 4304 in F16).
+    if k16_takes(w0) {
+        let mu = ctx.matrix_units();
+        let name = match (mu, w0.ty) {
+            (true, GgmlType::F16) => "eg2_gemm_k16_f16",
+            (true, GgmlType::Bf16) => "eg2_gemm_k16_bf16",
+            (true, GgmlType::F32) => "eg2_gemm_k16_f32",
+            (false, GgmlType::F16) => "eg2_sgemm_k16_f16",
+            (false, GgmlType::Bf16) => "eg2_sgemm_k16_bf16",
+            (false, GgmlType::F32) => "eg2_sgemm_k16_f32",
+            _ => unreachable!(),
+        };
+        let src = if mu { SOURCE_GEMM } else { SOURCE };
+        let p = ctx.pipeline(name, src, MslVersion::V3_1)?;
+        for &(w, y) in sets {
+            check_f32(&[y], "eg2 k16 out")?;
+            ensure!(y.numel() >= m * w.rows);
+            let x = if mu { x_bf16 } else { x_f32 };
+            ensure!(x.numel() >= m * w.cols);
+            let (groups, tg) = if mu {
+                ((w.rows.div_ceil(64), m.div_ceil(32), 1), (64, 1, 1))
+            } else {
+                ((w.rows.div_ceil(16), m.div_ceil(16), 1), (256, 1, 1))
+            };
+            pass.dispatch_at(
+                &p,
+                &[x.binding(), w.t.binding(), y.binding()],
+                &[&u32_bytes(w.cols), &u32_bytes(w.rows), &u32_bytes(m)],
+                Grid::Threadgroups { groups, threadgroup: tg },
+            )?;
+        }
+        return Ok(());
+    }
+
     // Fallback: group by uniform type if m <= GEMV_MAX_ROWS, else gemm_bx / gemm.
     let gemv_takes = sets.iter().all(|(w, _)| gemv_takes_width(w.cols));
     if m <= glm53::GEMV_MAX_ROWS && gemv_takes {
@@ -1059,10 +1096,21 @@ pub fn proj_sets(
     Ok(())
 }
 
+/// Whether the dedicated `K % 16 == 0` F16/BF16/F32 GEMM handles weight `w`
+/// (widths not divisible by 64 that `glm53::gemm` rejects).
+pub(crate) fn k16_takes(w: &glm53::QWeight) -> bool {
+    matches!(w.ty, GgmlType::F16 | GgmlType::Bf16 | GgmlType::F32)
+        && w.cols.is_multiple_of(16)
+        && !w.cols.is_multiple_of(64)
+}
+
 /// Whether `glm53::gemv_sets` accepts a weight of width `cols`.
 /// A GEMV row is 32-value tasks, a power of two of them below 32: the vision
 /// tower's 768-wide rows are 24, so they take the GEMM instead.
 fn gemv_takes_width(cols: usize) -> bool {
+    if !cols.is_multiple_of(32) {
+        return false;
+    }
     let tasks = cols / 32;
     tasks >= 32 || tasks.is_power_of_two()
 }
@@ -1072,6 +1120,9 @@ fn gemv_takes_width(cols: usize) -> bool {
 pub fn needs_f32(w: &glm53::QWeight, m: usize, mu: bool) -> bool {
     if !mu {
         return true;
+    }
+    if k16_takes(w) {
+        return false;
     }
     if (w.ty == GgmlType::Bf16 && w.cols.is_multiple_of(64))
         || (w.ty == GgmlType::Q8_0 && w.cols.is_multiple_of(32))

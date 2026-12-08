@@ -1,7 +1,12 @@
 //! Runtime-compiled Metal kernels and Rust dispatch wrappers.
 
+#[cfg(target_os = "linux")]
+use anyhow::{Result, ensure};
+
 use crate::metal::Param;
 use crate::tensor::Tensor;
+#[cfg(target_os = "linux")]
+use crate::weights::QuantWeights;
 
 #[cfg(target_os = "linux")]
 pub mod ane;
@@ -35,6 +40,35 @@ pub fn u32_bytes(v: usize) -> [u8; 4] {
 
 pub fn f32_bytes(v: f32) -> [u8; 4] {
     v.to_ne_bytes()
+}
+
+/// Rejects byte-range overlap between two tensors on the same underlying
+/// buffer (including distinct imports of the same `dma-buf` or overlapping
+/// host mappings). Empty views never overlap. Vulkan kernels that declare
+/// read-only inputs with `readonly` (`NonWritable`) buffer references rely on
+/// writable outputs being disjoint.
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_disjoint(a: &Tensor, b: &Tensor, what: &str) -> Result<()> {
+    let (ab, ao) = a.binding();
+    let (bb, bo) = b.binding();
+    ensure!(
+        !ab.ranges_may_overlap(ao, a.byte_len(), bb, bo, b.byte_len()),
+        "{what} must not overlap"
+    );
+    Ok(())
+}
+
+/// Rejects byte-range overlap between any component of `w` (`codes`, `scales`,
+/// `biases`) and a writable output tensor `out`.
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_disjoint_quant(
+    w: &QuantWeights,
+    out: &Tensor,
+    what: &str,
+) -> Result<()> {
+    ensure_disjoint(&w.codes, out, what)?;
+    ensure_disjoint(&w.scales, out, what)?;
+    ensure_disjoint(&w.biases, out, what)
 }
 
 /// A kernel's `uint` argument: a host constant, or the first word of a U32

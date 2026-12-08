@@ -1222,6 +1222,11 @@ fn smallm_fused_kernels_match_reference_chain_bitwise() {
         (8, 64, 256, 128, 64, 3, 4, "random"),
         (8, 64, 256, 128, 64, 8, 1, "all_dup"),
         (8, 32, 64, 32, 32, 6, 8, "random"),
+        // Non-power-of-two quant groups exercise the Vulkan division fallback
+        // across wide-walk (K <= 512), mid-K (513..=1024), and large-K tiers.
+        (8, 192, 192, 64, 96, 3, 4, "random"),
+        (8, 576, 576, 64, 96, 3, 4, "random"),
+        (8, 1152, 576, 64, 96, 3, 4, "random"),
     ];
     for &(e, inter, k_in, h, gs, m, top_k, mode) in cases {
         let s = m * top_k;
@@ -1733,51 +1738,56 @@ fn moe_gather_chain_timing() {
 fn down_combine_variants_bit_identical() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(93);
-    let (e, inter, h, top_k, gs) = (128usize, 640usize, 2560usize, 10usize, 64usize);
-    let down = random_q4_stack(&ctx, &mut rng, e * h, inter, gs);
-    let shared_gate = Tensor::from_f32(&ctx, &[0.3], &[1]).expect("gate");
     // On Vulkan the shipped kernel is a form of its own and Metal's is
-    // `_sg4` (moe.comp).
+    // `_sg4` (moe.comp). Include a non-power-of-two quant group (gs=96) to
+    // cover the division fallback in both variants.
     let variants: &[&'static str] = if cfg!(target_os = "linux") {
         &["moe_gather_gemv_q4_down_combine", "moe_gather_gemv_q4_down_combine_sg4"]
     } else {
         &["moe_gather_gemv_q4_down_combine"]
     };
-    for trial in 0..3 {
-        let inp = smallm_inputs(&ctx, &mut rng, e, h, h, 1, top_k, "random");
-        let act = Tensor::from_f32_as_bf16(
-            &ctx,
-            &random_vec(&mut rng, top_k * inter, -2.0, 2.0),
-            &[top_k, inter],
-        )
-        .expect("act");
-        let run = |name: &'static str, shared: bool| -> Vec<u8> {
-            let out = Tensor::zeros(&ctx, &[h], DType::BF16).expect("out");
-            let pass = ctx.begin_concurrent().expect("pass");
-            moe_gather_gemv_down_combine_named(
+    let shared_gate = Tensor::from_f32(&ctx, &[0.3], &[1]).expect("gate");
+    for &(e, inter, h, top_k, gs, trials) in &[
+        (128usize, 640usize, 2560usize, 10usize, 64usize, 3usize),
+        (8usize, 576usize, 128usize, 4usize, 96usize, 2usize),
+    ] {
+        let down = random_q4_stack(&ctx, &mut rng, e * h, inter, gs);
+        for trial in 0..trials {
+            let inp = smallm_inputs(&ctx, &mut rng, e, h, h, 1, top_k, "random");
+            let act = Tensor::from_f32_as_bf16(
                 &ctx,
-                &pass,
-                name,
-                &down,
-                h,
-                &act,
-                &inp.indices,
-                &inp.scores,
-                if shared { Some((&inp.shared_out, &shared_gate)) } else { None },
-                &out,
+                &random_vec(&mut rng, top_k * inter, -2.0, 2.0),
+                &[top_k, inter],
             )
-            .expect("dispatch");
-            pass.commit_wait().expect("commit");
-            out.contents().to_vec()
-        };
-        for shared in [true, false] {
-            let want = run("moe_gather_gemv_q4_down_combine_sg1", shared);
-            for &name in variants {
-                let got = run(name, shared);
-                assert!(
-                    got == want,
-                    "trial {trial}, shared {shared}: {name} differs from the one-simdgroup form"
-                );
+            .expect("act");
+            let run = |name: &'static str, shared: bool| -> Vec<u8> {
+                let out = Tensor::zeros(&ctx, &[h], DType::BF16).expect("out");
+                let pass = ctx.begin_concurrent().expect("pass");
+                moe_gather_gemv_down_combine_named(
+                    &ctx,
+                    &pass,
+                    name,
+                    &down,
+                    h,
+                    &act,
+                    &inp.indices,
+                    &inp.scores,
+                    if shared { Some((&inp.shared_out, &shared_gate)) } else { None },
+                    &out,
+                )
+                .expect("dispatch");
+                pass.commit_wait().expect("commit");
+                out.contents().to_vec()
+            };
+            for shared in [true, false] {
+                let want = run("moe_gather_gemv_q4_down_combine_sg1", shared);
+                for &name in variants {
+                    let got = run(name, shared);
+                    assert!(
+                        got == want,
+                        "gs={gs} trial {trial}, shared {shared}: {name} differs from the one-simdgroup form"
+                    );
+                }
             }
         }
     }
@@ -1892,38 +1902,47 @@ fn subgroup_add_is_a_pairwise_tree() {
 fn gather_gate_up_matches_reference_form() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(97);
-    let (e, inter, h, top_k, gs) = (32usize, 640usize, 2560usize, 10usize, 64usize);
-    let gate = random_q4_stack(&ctx, &mut rng, e * inter, h, gs);
-    let up = random_q4_stack(&ctx, &mut rng, e * inter, h, gs);
-    for trial in 0..3 {
-        let inp = smallm_inputs(&ctx, &mut rng, e, h, h, 1, top_k, "random");
-        let x =
-            Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, h, -2.0, 2.0), &[h])
-                .expect("x");
-        let run = |name: &'static str| -> Vec<u8> {
-            let act = Tensor::zeros(&ctx, &[top_k, inter], DType::BF16).expect("act");
-            let pass = ctx.begin_concurrent().expect("pass");
-            moe_gather_gemv_gate_up_named(
+    for &(e, inter, h, top_k, gs, trials) in &[
+        (32usize, 640usize, 2560usize, 10usize, 64usize, 3usize),
+        // Non-power-of-two quant group covers the division fallback.
+        (8usize, 192usize, 192usize, 4usize, 96usize, 2usize),
+    ] {
+        let gate = random_q4_stack(&ctx, &mut rng, e * inter, h, gs);
+        let up = random_q4_stack(&ctx, &mut rng, e * inter, h, gs);
+        for trial in 0..trials {
+            let inp = smallm_inputs(&ctx, &mut rng, e, h, h, 1, top_k, "random");
+            let x = Tensor::from_f32_as_bf16(
                 &ctx,
-                &pass,
-                name,
-                &gate,
-                &up,
-                inter,
-                &x,
-                &inp.indices,
-                &act,
+                &random_vec(&mut rng, h, -2.0, 2.0),
+                &[h],
             )
-            .expect("dispatch");
-            pass.commit_wait().expect("commit");
-            act.contents().to_vec()
-        };
-        let want = run("moe_gather_gemv_q4_gate_up_ref");
-        let got = run("moe_gather_gemv_q4_gate_up");
-        assert!(
-            got == want,
-            "trial {trial}: the gate/up gather differs from its reference form"
-        );
+            .expect("x");
+            let run = |name: &'static str| -> Vec<u8> {
+                let act =
+                    Tensor::zeros(&ctx, &[top_k, inter], DType::BF16).expect("act");
+                let pass = ctx.begin_concurrent().expect("pass");
+                moe_gather_gemv_gate_up_named(
+                    &ctx,
+                    &pass,
+                    name,
+                    &gate,
+                    &up,
+                    inter,
+                    &x,
+                    &inp.indices,
+                    &act,
+                )
+                .expect("dispatch");
+                pass.commit_wait().expect("commit");
+                act.contents().to_vec()
+            };
+            let want = run("moe_gather_gemv_q4_gate_up_ref");
+            let got = run("moe_gather_gemv_q4_gate_up");
+            assert!(
+                got == want,
+                "gs={gs} trial {trial}: the gate/up gather differs from its reference form"
+            );
+        }
     }
 }
 

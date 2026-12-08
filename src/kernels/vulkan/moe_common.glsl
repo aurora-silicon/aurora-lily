@@ -55,10 +55,10 @@ vec4 bf16x8_hi(uvec4 x) {
 #define PSG MOE_SMALLM_DOWN_PSG
 shared float part[2 * MOE_MAX_K * R4];
 void main() {
-    uint K = arg_u32(9), GS = arg_u32(10), N = arg_u32(11), TOPK = arg_u32(12);
+    uint K = arg_u32_ro(9), GS = arg_u32_ro(10), N = arg_u32_ro(11), TOPK = arg_u32_ro(12);
     uint64_t codes = arg(0), scales_at = arg(1), biases_at = arg(2), x = arg(3);
-    U32 indices = U32(arg(4));
-    F32 scores = F32(arg(5));
+    U32RO indices = U32RO(arg(4));
+    F32RO scores = F32RO(arg(5));
     // The subgroup's own position (Metal: the thread index over and modulo 32).
     uint sgi = simdgroup_index_in_threadgroup, sl = thread_index_in_simdgroup;
     uint cg = sgi / PSG, pp = sgi % PSG;
@@ -72,11 +72,11 @@ void main() {
         // wrow.v[r4 * blocks + i], its group g scales.v[r4 * groups + g]. A
         // row number fits 32 bits (the offsets it scales to do not).
         uint grow = e * N + row0;
-        U32x2 wrow = U32x2(codes + 4 * (uint64_t(grow) * words));
-        BF16 scales = BF16(scales_at + 2 * (uint64_t(grow) * groups)), biases = BF16(biases_at + 2 * (uint64_t(grow) * groups));
+        U32x2RO wrow = U32x2RO(codes + 4 * (uint64_t(grow) * words));
+        BF16RO scales = BF16RO(scales_at + 2 * (uint64_t(grow) * groups)), biases = BF16RO(biases_at + 2 * (uint64_t(grow) * groups));
         precise float acc[R4];
         [[unroll]] for (uint r4 = 0; r4 < R4; ++r4) acc[r4] = 0.0;
-        U32x4 xv0 = U32x4(x + 2 * (uint64_t(pair) * K));
+        U32x4RO xv0 = U32x4RO(x + 2 * (uint64_t(pair) * K));
         for (uint i = sl; i < blocks; i += 32) {
             uint g = i / bpg;
             uvec2 w2[R4];

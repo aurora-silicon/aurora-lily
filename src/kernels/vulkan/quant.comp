@@ -61,10 +61,10 @@ float dot_word_q8(uint word, float s, float b, uvec2 xw) {
 
 void main() {
     uint64_t codes = arg(0), scales_at = arg(1), biases_at = arg(2), y = arg(4);
-    U32x4 xv = U32x4(arg(3));
+    U32x4RO xv = U32x4RO(arg(3));
     uint row = threadgroup_position_in_grid.x, lane = thread_index_in_threadgroup;
 #ifdef KERNEL_gemv_q8_sets
-    uint K = arg_u32(17), N = arg_u32(18), GS = arg_u32(19), f32_mask = arg_u32(24);
+    uint K = arg_u32_ro(17), N = arg_u32_ro(18), GS = arg_u32_ro(19), f32_mask = arg_u32_ro(24);
     bool f32_out = (f32_mask & 1u) != 0u;
     // The weight this row belongs to: each takes its N rows of the grid.
     [[unroll]] for (uint s = 1; s < 4; ++s) {
@@ -74,17 +74,17 @@ void main() {
             scales_at = arg(2 + 4 * s);
             biases_at = arg(3 + 4 * s);
             y = arg(4 + 4 * s);
-            N = arg_u32(20 + s);
+            N = arg_u32_ro(20 + s);
             f32_out = (f32_mask >> s & 1u) != 0u;
         }
     }
 #else
-    uint K = arg_u32(5), GS = arg_u32(6);
+    uint K = arg_u32_ro(5), GS = arg_u32_ro(6);
 #endif
-    BF16 scales = BF16(scales_at), biases = BF16(biases_at);
+    BF16RO scales = BF16RO(scales_at), biases = BF16RO(biases_at);
     uint words = K / 4, blocks = words / 4, gs_log2 = uint(findLSB(GS));
     uint gshift = gs_log2 - 4, groups = K >> gs_log2;
-    U32x4 wrow = U32x4(codes + uint64_t(row) * (4 * words));
+    U32x4RO wrow = U32x4RO(codes + uint64_t(row) * (4 * words));
     float sum = 0.0;
     for (uint i = lane; i < blocks; i += 32) {
         uint g = i >> gshift;

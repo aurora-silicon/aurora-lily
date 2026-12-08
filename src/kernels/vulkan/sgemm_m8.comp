@@ -34,7 +34,8 @@
 #endif
 #if defined(KERNEL_sgemm_nvfp4_m8) || defined(KERNEL_sgemm_mxfp4_m8) || \
     defined(KERNEL_sgemm_nvfp4_m8_small) || defined(KERNEL_sgemm_mxfp4_m8_small) || \
-    defined(KERNEL_sgemm_moe_nvfp4_m8) || defined(KERNEL_sgemm_moe_mxfp4_m8)
+    defined(KERNEL_sgemm_moe_nvfp4_m8) || defined(KERNEL_sgemm_moe_nvfp4_m8_x16) || \
+    defined(KERNEL_sgemm_moe_mxfp4_m8)
 #define GLM53_INKLING_TYPES
 #endif
 #include "common.glsl"
@@ -43,13 +44,36 @@
 #extension GL_KHR_memory_scope_semantics : require
 #pragma use_vulkan_memory_model
 
-#if defined(KERNEL_sgemm_bf16_m8) || defined(KERNEL_sgemm_bf16_m8_small) || defined(KERNEL_sgemm_moe_bf16_m8)
+#if defined(KERNEL_sgemm_bf16_bm8) || defined(KERNEL_sgemm_bf16_bm8_small)
 #define SGM8_BF16 1
+#define SGM8_BF16_MAT 1
 #define SGM8_GLM53_TYPE GLM53_BF16
-#elif defined(KERNEL_sgemm_q8_0_m8) || defined(KERNEL_sgemm_q8_0_m8_small) || defined(KERNEL_sgemm_moe_q8_0_m8)
+#if defined(KERNEL_sgemm_bf16_bm8_small)
+#define SGM8_SMALL 1
+#endif
+#elif defined(KERNEL_sgemm_moe_nvfp4_m8) || defined(KERNEL_sgemm_moe_nvfp4_m8_x16)
+#define SGM8_MOE 1
+#define SGM8_NVFP4 1
+#define SGM8_GLM53_TYPE GLM53_NVFP4
+#define SGM8_MOE_FAST_VEC 1
+#if defined(KERNEL_sgemm_moe_nvfp4_m8_x16)
+#define SGM8_X_F16 1
+#endif
+#elif defined(KERNEL_sgemm_moe_q8_0_m8) || defined(KERNEL_sgemm_moe_q8_0_m8_x16)
+#define SGM8_MOE 1
 #define SGM8_Q8_0 1
 #define SGM8_GLM53_TYPE GLM53_Q8_0
-#elif defined(KERNEL_sgemm_nvfp4_m8) || defined(KERNEL_sgemm_nvfp4_m8_small) || defined(KERNEL_sgemm_moe_nvfp4_m8)
+#define SGM8_MOE_FAST_VEC 1
+#if defined(KERNEL_sgemm_moe_q8_0_m8_x16)
+#define SGM8_X_F16 1
+#endif
+#elif defined(KERNEL_sgemm_bf16_m8) || defined(KERNEL_sgemm_bf16_m8_small) || defined(KERNEL_sgemm_moe_bf16_m8)
+#define SGM8_BF16 1
+#define SGM8_GLM53_TYPE GLM53_BF16
+#elif defined(KERNEL_sgemm_q8_0_m8) || defined(KERNEL_sgemm_q8_0_m8_small)
+#define SGM8_Q8_0 1
+#define SGM8_GLM53_TYPE GLM53_Q8_0
+#elif defined(KERNEL_sgemm_nvfp4_m8) || defined(KERNEL_sgemm_nvfp4_m8_small)
 #define SGM8_NVFP4 1
 #define SGM8_GLM53_TYPE GLM53_NVFP4
 #elif defined(KERNEL_sgemm_mxfp4_m8) || defined(KERNEL_sgemm_mxfp4_m8_small) || defined(KERNEL_sgemm_moe_mxfp4_m8)
@@ -89,11 +113,23 @@
 
 #ifdef SGM8_GLM53_TYPE
 
+#ifdef SGM8_BF16_MAT
+#extension GL_EXT_bfloat16 : require
+#define SGM8_ELEM bfloat16_t
+#else
+#define SGM8_ELEM float16_t
+#endif
+
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer SgM8U16x2 { u16vec2 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer SgM8U16x4 { u16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer SgM8ROU16 { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer SgM8ROU32x2 { uvec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer SgM8ROU32x4 { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer SgM8ROF32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer SgM8WOF32x2 { vec2 v[]; };
 
-#define MatA8 coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
-#define MatB8 coopmat<float16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define MatA8 coopmat<SGM8_ELEM, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define MatB8 coopmat<SGM8_ELEM, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
 #define MatC8 coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
 
 // 32 halfs = 64 bytes: 16-byte aligned for OpCooperativeMatrixLoadKHR and
@@ -116,12 +152,25 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer SgM
 #define SGM8_M_BLOCKS 4u
 #endif
 
-shared float16_t sgm8_x[SGM8_TM * SGM8_STRIDE];
-shared float16_t sgm8_w[SGM8_TN * SGM8_STRIDE];
+shared SGM8_ELEM sgm8_x[SGM8_TM * SGM8_STRIDE];
+shared SGM8_ELEM sgm8_w[SGM8_TN * SGM8_STRIDE];
 shared float sgm8_out[SGM8_SGS * 64u];
+#if defined(SGM8_MOE_FAST_VEC)
+#if !(defined(SGM8_NVFP4) && defined(SGM8_X_F16))
+shared uint sgm8_ovf;
+#endif
+#if defined(SGM8_Q8_0) && !defined(SGM8_X_F16)
+shared uint sgm8_max_w;
+shared uint sgm8_max_x;
+#endif
+#ifdef SGM8_NVFP4
+shared uint16_t sgm8_e4m3_lut[256];
+#endif
+#elif !defined(SGM8_BF16_MAT)
 shared uint sgm8_ovf;
 shared uint sgm8_max_w;
 shared uint sgm8_max_x;
+#endif
 
 #if defined(SGM8_NVFP4) || defined(SGM8_MXFP4)
 shared u16vec2 sgm8_fp4_lut[256];
@@ -134,6 +183,15 @@ uint16_t sgm8_e2m1_h(uint c) {
 void sgm8_init_lut() {
     const uint li = gl_LocalInvocationIndex;
     sgm8_fp4_lut[li] = u16vec2(sgm8_e2m1_h(li & 15u), sgm8_e2m1_h(li >> 4u));
+#if defined(SGM8_MOE_FAST_VEC) && defined(SGM8_NVFP4)
+    const uint sm = li & 0x7fu;
+    const float d = (li == 0x7fu)
+        ? 0.0
+        : ((sm < 8u)
+            ? float(sm) * uintBitsToFloat((127u - 10u) << 23u)
+            : uintBitsToFloat((sm + (119u << 3u)) << 20u));
+    sgm8_e4m3_lut[li] = float16BitsToUint16(float16_t(d));
+#endif
 #ifdef SGM8_SMALL
     sgm8_fp4_lut[li + 128u] = u16vec2(sgm8_e2m1_h((li + 128u) & 15u), sgm8_e2m1_h((li + 128u) >> 4u));
 #endif
@@ -169,6 +227,7 @@ uint sgm8_vec4_max_bits(vec4 v) {
     return max(max(ab.x, ab.y), max(ab.z, ab.w));
 }
 
+#if !defined(SGM8_MOE_FAST_VEC) && !defined(SGM8_BF16_MAT)
 void sgm8_store_w4(uint dst, f16vec4 h, inout float w2) {
     sgm8_w[dst + 0u] = h.x;
     sgm8_w[dst + 1u] = h.y;
@@ -370,15 +429,313 @@ void sgm8_decode16_store(uint64_t row, uint k0, uint kh, uint dst, inout uint ma
                                      max(sgm8_vec4_max_bits(f2), sgm8_vec4_max_bits(f3))));
 #endif
 }
+#endif
+
+#ifdef SGM8_MOE_FAST_VEC
+void sgm8_fast_store_x4(uint x_dst, f16vec4 hx) {
+    sgm8_x[x_dst + 0u] = hx.x;
+    sgm8_x[x_dst + 1u] = hx.y;
+    sgm8_x[x_dst + 2u] = hx.z;
+    sgm8_x[x_dst + 3u] = hx.w;
+}
+#ifdef SGM8_X_F16
+void sgm8_fast_load_x16(uint x_dst, uint64_t addr) {
+    const uvec2 xh = SgM8ROU32x2(addr).v[0];
+    const f16vec2 h0 = uint16BitsToFloat16(unpack16(xh.x));
+    const f16vec2 h1 = uint16BitsToFloat16(unpack16(xh.y));
+    sgm8_x[x_dst + 0u] = h0.x;
+    sgm8_x[x_dst + 1u] = h0.y;
+    sgm8_x[x_dst + 2u] = h1.x;
+    sgm8_x[x_dst + 3u] = h1.y;
+}
+#endif
+
+#ifdef SGM8_NVFP4
+void sgm8_nvfp4_fast_store(uint dst, float16_t dh, uvec2 qv) {
+    [[unroll]] for (uint q = 0u; q < 2u; q++) {
+        const uint word = qv[q];
+        const f16vec2 a0 = uint16BitsToFloat16(sgm8_fp4_lut[word & 255u]);
+        const f16vec2 a1 = uint16BitsToFloat16(sgm8_fp4_lut[(word >> 8u) & 255u]);
+        const f16vec2 a2 = uint16BitsToFloat16(sgm8_fp4_lut[(word >> 16u) & 255u]);
+        const f16vec2 a3 = uint16BitsToFloat16(sgm8_fp4_lut[word >> 24u]);
+        const f16vec4 hx = dh * f16vec4(a0.x, a1.x, a2.x, a3.x);
+        const f16vec4 hy = dh * f16vec4(a0.y, a1.y, a2.y, a3.y);
+        sgm8_w[dst + 4u * q + 0u] = hx.x;
+        sgm8_w[dst + 4u * q + 1u] = hx.y;
+        sgm8_w[dst + 4u * q + 2u] = hx.z;
+        sgm8_w[dst + 4u * q + 3u] = hx.w;
+        sgm8_w[dst + 8u + 4u * q + 0u] = hy.x;
+        sgm8_w[dst + 8u + 4u * q + 1u] = hy.y;
+        sgm8_w[dst + 8u + 4u * q + 2u] = hy.z;
+        sgm8_w[dst + 8u + 4u * q + 3u] = hy.w;
+    }
+}
+#endif
+#endif
 
 #ifdef SGM8_MOE
 uint64_t sgm8_moe_x_row(uint first, uint i, uint K, uint shift) {
-    return uint64_t(U32(arg(3)).v[first + i] >> shift) * uint64_t(K);
+    return uint64_t(RO_U32(arg(3)).v[first + i] >> shift) * uint64_t(K);
 }
 uint64_t sgm8_moe_y_row(uint first, uint i, uint N) {
-    return uint64_t(U32(arg(3)).v[first + i]) * uint64_t(N);
+    return uint64_t(RO_U32(arg(3)).v[first + i]) * uint64_t(N);
 }
 
+#ifdef SGM8_MOE_FAST_VEC
+void main() {
+    if (gl_WorkGroupID.y >= RO_U32(arg(5)).v[0]) return;
+    const uint expert = RO_U32(arg(4)).v[3u * gl_WorkGroupID.y];
+    const uint first = RO_U32(arg(4)).v[3u * gl_WorkGroupID.y + 1u];
+    const uint total_rows = RO_U32(arg(4)).v[3u * gl_WorkGroupID.y + 2u];
+    const uint N = arg_u32(6), K = arg_u32(7), row_bytes = arg_u32(8), shift = arg_u32(9);
+    const uint n0 = gl_WorkGroupID.x * SGM8_TN;
+    if (total_rows == 0u || n0 >= N) return;
+
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint tid = sg * 32u + lane;
+    sgm8_init_lut();
+    barrier();
+
+    const uint64_t W = arg(1)
+        + (uint64_t(expert) * uint64_t(N) + uint64_t(n0)) * uint64_t(row_bytes);
+    const uint64_t Y = arg(2);
+
+    const uint dr = tid >> 1u;
+    const uint kh = tid & 1u;
+    const uint64_t w_row = W + uint64_t(min(dr, N - 1u - n0)) * uint64_t(row_bytes);
+    const uint w_dst = dr * SGM8_STRIDE + 16u * kh;
+
+    // 256 threads load 32x32 X: 4 elements per thread.
+    const uint xm = tid >> 3u;
+    const uint xk = (tid & 7u) * 4u;
+    const uint x_dst = xm * SGM8_STRIDE + xk;
+
+    const uint sg_m = (sg >> 2u) * 16u;
+    const uint sg_n = (sg & 3u) * 32u;
+
+    for (uint chunk = 0u; chunk < total_rows; chunk += 32u) {
+#if !(defined(SGM8_NVFP4) && defined(SGM8_X_F16))
+        if (tid == 0u) {
+            sgm8_ovf = 0u;
+#if defined(SGM8_Q8_0) && !defined(SGM8_X_F16)
+            sgm8_max_w = 0u;
+            sgm8_max_x = 0u;
+#endif
+        }
+        barrier();
+#endif
+        const uint rows = min(32u, total_rows - chunk);
+        const uint c_first = first + chunk;
+#ifdef SGM8_X_F16
+        const uint64_t x_load = arg(0)
+            + 2u * (sgm8_moe_x_row(c_first, min(xm, rows - 1u), K, shift) + uint64_t(xk));
+#else
+        const uint64_t x_load = arg(0)
+            + 4u * (sgm8_moe_x_row(c_first, min(xm, rows - 1u), K, shift) + uint64_t(xk));
+#endif
+
+        MatC8 acc[2][4];
+        [[unroll]] for (uint i = 0u; i < 2u; i++)
+            [[unroll]] for (uint j = 0u; j < 4u; j++)
+                acc[i][j] = MatC8(0.0);
+
+#ifndef SGM8_X_F16
+        uint max_x_bits = 0u;
+#endif
+#ifdef SGM8_Q8_0
+#ifdef SGM8_X_F16
+        bool scale_oob = false;
+#else
+        uint max_w_bits = 0u;
+#endif
+#endif
+
+#ifdef SGM8_NVFP4
+        // K-step 64: one scale-word load per 64-element NVFP4 block, two 32-element MMA halves.
+        for (uint k0 = 0u; k0 < K; k0 += 64u) {
+            const uint64_t b = w_row + uint64_t(k0 >> 6u) * 36u;
+            const uint sw = RO_U32(b).v[0];
+            // Half 0 (k0)
+            {
+                const uvec2 q_lo = SgM8ROU32x2(b + 4u + 8u * kh).v[0];
+                sgm8_nvfp4_fast_store(w_dst, uint16BitsToFloat16(sgm8_e4m3_lut[(sw >> (8u * kh)) & 0xffu]), q_lo);
+#ifdef SGM8_X_F16
+                sgm8_fast_load_x16(x_dst, x_load + 2u * uint64_t(k0));
+#else
+                const vec4 fx0 = SgM8ROF32x4(x_load + 4u * uint64_t(k0)).v[0];
+                max_x_bits = max(max_x_bits, sgm8_vec4_max_bits(fx0));
+                sgm8_fast_store_x4(x_dst, f16vec4(fx0));
+#endif
+                barrier();
+                if (sg_m < rows) {
+                    [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                        MatA8 ma[2]; MatB8 mb[4];
+                        [[unroll]] for (uint i = 0u; i < 2u; i++)
+                            coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                        [[unroll]] for (uint j = 0u; j < 4u; j++)
+                            coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        [[unroll]] for (uint i = 0u; i < 2u; i++)
+                            [[unroll]] for (uint j = 0u; j < 4u; j++)
+                                acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                    }
+                }
+                barrier();
+            }
+            // Half 1 (k0 + 32)
+            {
+                const uvec2 q_hi = SgM8ROU32x2(b + 20u + 8u * kh).v[0];
+                sgm8_nvfp4_fast_store(w_dst, uint16BitsToFloat16(sgm8_e4m3_lut[(sw >> (16u + 8u * kh)) & 0xffu]), q_hi);
+#ifdef SGM8_X_F16
+                sgm8_fast_load_x16(x_dst, x_load + 2u * uint64_t(k0 + 32u));
+#else
+                const vec4 fx1 = SgM8ROF32x4(x_load + 4u * uint64_t(k0 + 32u)).v[0];
+                max_x_bits = max(max_x_bits, sgm8_vec4_max_bits(fx1));
+                sgm8_fast_store_x4(x_dst, f16vec4(fx1));
+#endif
+                barrier();
+                if (sg_m < rows) {
+                    [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                        MatA8 ma[2]; MatB8 mb[4];
+                        [[unroll]] for (uint i = 0u; i < 2u; i++)
+                            coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                        [[unroll]] for (uint j = 0u; j < 4u; j++)
+                            coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                        [[unroll]] for (uint i = 0u; i < 2u; i++)
+                            [[unroll]] for (uint j = 0u; j < 4u; j++)
+                                acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                    }
+                }
+                barrier();
+            }
+        }
+#elif defined(SGM8_Q8_0)
+        for (uint k0 = 0u; k0 < K; k0 += 32u) {
+            const uint64_t b = w_row + uint64_t(k0 >> 5u) * 34u;
+            const uint dbits = uint(SgM8ROU16(b).v[0]);
+            const f16vec2 d2 = f16vec2(uint16BitsToFloat16(uint16_t(dbits)));
+#ifdef SGM8_X_F16
+            scale_oob = scale_oob || ((dbits & 0x7fffu) > 0x5ffcu);
+#else
+            const float d = glm53_h2f(dbits);
+            max_w_bits = max(max_w_bits, (dbits & 0x7fffu) >= 0x7c00u
+                ? 0x7f800000u : (floatBitsToUint(abs(d) * 128.0) & 0x7fffffffu));
+#endif
+            [[unroll]] for (uint g = 0u; g < 2u; g++) {
+                const u16vec4 p = SgM8U16x4(b + 2u).v[2u * kh + g];
+                const uint pw0 = pack32(p.xy) ^ 0x80808080u;
+                const uint pw1 = pack32(p.zw) ^ 0x80808080u;
+                const f16vec2 h02 = (uint16BitsToFloat16(unpack16(0x64006400u | (pw0 & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
+                const f16vec2 h13 = (uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
+                const f16vec2 h46 = (uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
+                const f16vec2 h57 = (uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0)) * d2;
+                sgm8_w[w_dst + 8u * g + 0u] = h02.x;
+                sgm8_w[w_dst + 8u * g + 1u] = h13.x;
+                sgm8_w[w_dst + 8u * g + 2u] = h02.y;
+                sgm8_w[w_dst + 8u * g + 3u] = h13.y;
+                sgm8_w[w_dst + 8u * g + 4u] = h46.x;
+                sgm8_w[w_dst + 8u * g + 5u] = h57.x;
+                sgm8_w[w_dst + 8u * g + 6u] = h46.y;
+                sgm8_w[w_dst + 8u * g + 7u] = h57.y;
+            }
+#ifdef SGM8_X_F16
+            sgm8_fast_load_x16(x_dst, x_load + 2u * uint64_t(k0));
+#else
+            const vec4 fx = SgM8ROF32x4(x_load + 4u * uint64_t(k0)).v[0];
+            max_x_bits = max(max_x_bits, sgm8_vec4_max_bits(fx));
+            sgm8_fast_store_x4(x_dst, f16vec4(fx));
+#endif
+            barrier();
+            if (sg_m < rows) {
+                [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                    MatA8 ma[2]; MatB8 mb[4];
+                    [[unroll]] for (uint i = 0u; i < 2u; i++)
+                        coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint j = 0u; j < 4u; j++)
+                        coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    [[unroll]] for (uint i = 0u; i < 2u; i++)
+                        [[unroll]] for (uint j = 0u; j < 4u; j++)
+                            acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                }
+            }
+            barrier();
+        }
+#endif
+
+#if !(defined(SGM8_NVFP4) && defined(SGM8_X_F16))
+#if defined(SGM8_Q8_0) && defined(SGM8_X_F16)
+        if (scale_oob) atomicOr(sgm8_ovf, 1u);
+        barrier();
+        if (sgm8_ovf != 0u) {
+#elif defined(SGM8_Q8_0)
+        if (max_w_bits > 0x477fe000u || max_x_bits > 0x477fe000u) atomicOr(sgm8_ovf, 1u);
+        atomicMax(sgm8_max_w, max_w_bits);
+        atomicMax(sgm8_max_x, max_x_bits);
+        barrier();
+        if (sgm8_ovf != 0u || uintBitsToFloat(sgm8_max_w) * uintBitsToFloat(sgm8_max_x) * 32.0 > 65504.0) {
+#else
+        if (max_x_bits > 0x477fe000u) atomicOr(sgm8_ovf, 1u);
+        barrier();
+        if (sgm8_ovf != 0u) {
+#endif
+            const uint cols = min(SGM8_TN, N - n0);
+            for (uint idx = tid; idx < rows * cols; idx += 256u) {
+                const uint r = idx / cols;
+                const uint col = idx % cols;
+#ifdef SGM8_X_F16
+                const uint64_t xr = arg(0) + 2u * sgm8_moe_x_row(c_first, r, K, shift);
+#else
+                const uint64_t xr = arg(0) + 4u * sgm8_moe_x_row(c_first, r, K, shift);
+#endif
+                const uint64_t wr = W + uint64_t(col) * uint64_t(row_bytes);
+                float sum = 0.0;
+                for (uint k0 = 0u; k0 < K; k0 += 32u) {
+                    float w32[32];
+                    glm53_decode(SGM8_GLM53_TYPE, wr, k0 >> 5u, w32);
+                    for (uint q = 0u; q < 8u; q++) {
+#ifdef SGM8_X_F16
+                        const uvec2 xh = SgM8ROU32x2(xr + 2u * uint64_t(k0 + 4u * q)).v[0];
+                        const vec4 xv = vec4(unpackHalf2x16(xh.x), unpackHalf2x16(xh.y));
+#else
+                        const vec4 xv = SgM8ROF32x4(xr + 4u * uint64_t(k0 + 4u * q)).v[0];
+#endif
+                        sum = fma(w32[4u * q + 0u], xv.x, sum);
+                        sum = fma(w32[4u * q + 1u], xv.y, sum);
+                        sum = fma(w32[4u * q + 2u], xv.z, sum);
+                        sum = fma(w32[4u * q + 3u], xv.w, sum);
+                    }
+                }
+                F32(Y + 4u * (sgm8_moe_y_row(c_first, r, N) + uint64_t(n0 + col))).v[0] = sum;
+            }
+        } else
+#endif
+        if (sg_m < rows) {
+            const uint out_base = sg * 64u;
+            const uint e0 = 2u * lane;
+            const uint lr = e0 >> 3u, lc = e0 & 7u;
+            [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                const uint r = sg_m + 8u * i + lr;
+                const uint64_t yr = r < rows ? sgm8_moe_y_row(c_first, r, N) : 0ul;
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    coopMatStore(acc[i][j], sgm8_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                    const uint c0 = n0 + sg_n + 8u * j + lc;
+                    if (r < rows && c0 + 1u < N) {
+                        SgM8WOF32x2(Y + 4u * (yr + uint64_t(c0))).v[0] =
+                            vec2(sgm8_out[out_base + e0], sgm8_out[out_base + e0 + 1u]);
+                    } else if (r < rows && c0 < N) {
+                        F32(Y + 4u * (yr + uint64_t(c0))).v[0] = sgm8_out[out_base + e0];
+                    }
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                }
+            }
+        }
+        if (chunk + 32u < total_rows) barrier();
+    }
+}
+#else
 void main() {
     if (gl_WorkGroupID.y >= U32(arg(5)).v[0]) return;
     const uint expert = U32(arg(4)).v[3u * gl_WorkGroupID.y];
@@ -532,6 +889,142 @@ void main() {
             }
         }
         if (chunk + 32u < total_rows) barrier();
+    }
+}
+#endif
+#elif defined(SGM8_BF16_MAT)
+bfloat16_t sgm8_lo_bf16(uint w) { return uintBitsToBFloat16EXT(uint16_t(w)); }
+bfloat16_t sgm8_hi_bf16(uint w) { return uintBitsToBFloat16EXT(uint16_t(w >> 16u)); }
+uint sgm8_m0;
+uint64_t sgm8_x_row(uint i) {
+    return uint64_t(gl_WorkGroupID.z) * uint64_t(arg_u32(9)) + uint64_t(sgm8_m0 + i) * uint64_t(arg_u32(7));
+}
+uint64_t sgm8_y_row(uint i) {
+    return uint64_t(gl_WorkGroupID.z) * uint64_t(arg_u32(11)) + uint64_t(sgm8_m0 + i) * uint64_t(arg_u32(8));
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint M = arg_u32(3), N = arg_u32(4), K = arg_u32(5), row_bytes = arg_u32(6);
+    sgm8_m0 = gl_WorkGroupID.y * SGM8_TM;
+    const uint n0 = gl_WorkGroupID.x * SGM8_TN;
+    if (sgm8_m0 >= M || n0 >= N) return;
+    const uint rows = min(SGM8_TM, M - sgm8_m0);
+    const uint64_t W = arg(1)
+        + (uint64_t(gl_WorkGroupID.z) * uint64_t(arg_u32(10)) + uint64_t(n0)) * uint64_t(row_bytes);
+
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint dr = tid >> 1u;
+    const uint kh = tid & 1u;
+    const uint64_t w_row = W + uint64_t(min(dr, N - 1u - n0)) * uint64_t(row_bytes);
+    const uint w_dst = dr * SGM8_STRIDE + 16u * kh;
+
+    const uint xm = tid >> 2u;
+    const uint xk = (tid & 3u) * 8u;
+    const uint x_dst = xm * SGM8_STRIDE + xk;
+#ifdef SGM8_SMALL
+    const uint sg_m = (sg >> 1u) * 16u;
+    const uint sg_n = (sg & 1u) * 32u;
+#else
+    const uint sg_m = (sg >> 2u) * 32u;
+    const uint sg_n = (sg & 3u) * 32u;
+#endif
+    const uint64_t x_load = arg(0) + 4u * (sgm8_x_row(min(xm, rows - 1u)) + uint64_t(xk));
+
+    MatC8 acc[SGM8_M_BLOCKS][4];
+    [[unroll]] for (uint i = 0u; i < SGM8_M_BLOCKS; i++)
+        [[unroll]] for (uint j = 0u; j < 4u; j++)
+            acc[i][j] = MatC8(0.0);
+
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        const uint64_t p = w_row + 2u * uint64_t(k0 + 16u * kh);
+        const uvec4 v0 = SgM8ROU32x4(p).v[0];
+        const uvec4 v1 = SgM8ROU32x4(p + 16u).v[0];
+        sgm8_w[w_dst + 0u] = sgm8_lo_bf16(v0.x);
+        sgm8_w[w_dst + 1u] = sgm8_hi_bf16(v0.x);
+        sgm8_w[w_dst + 2u] = sgm8_lo_bf16(v0.y);
+        sgm8_w[w_dst + 3u] = sgm8_hi_bf16(v0.y);
+        sgm8_w[w_dst + 4u] = sgm8_lo_bf16(v0.z);
+        sgm8_w[w_dst + 5u] = sgm8_hi_bf16(v0.z);
+        sgm8_w[w_dst + 6u] = sgm8_lo_bf16(v0.w);
+        sgm8_w[w_dst + 7u] = sgm8_hi_bf16(v0.w);
+        sgm8_w[w_dst + 8u] = sgm8_lo_bf16(v1.x);
+        sgm8_w[w_dst + 9u] = sgm8_hi_bf16(v1.x);
+        sgm8_w[w_dst + 10u] = sgm8_lo_bf16(v1.y);
+        sgm8_w[w_dst + 11u] = sgm8_hi_bf16(v1.y);
+        sgm8_w[w_dst + 12u] = sgm8_lo_bf16(v1.z);
+        sgm8_w[w_dst + 13u] = sgm8_hi_bf16(v1.z);
+        sgm8_w[w_dst + 14u] = sgm8_lo_bf16(v1.w);
+        sgm8_w[w_dst + 15u] = sgm8_hi_bf16(v1.w);
+
+        const bf16vec4 bx0 = bf16_native(SgM8ROF32x4(x_load + 4u * uint64_t(k0)).v[0]);
+        const bf16vec4 bx1 = bf16_native(SgM8ROF32x4(x_load + 4u * uint64_t(k0 + 4u)).v[0]);
+        sgm8_x[x_dst + 0u] = bx0.x;
+        sgm8_x[x_dst + 1u] = bx0.y;
+        sgm8_x[x_dst + 2u] = bx0.z;
+        sgm8_x[x_dst + 3u] = bx0.w;
+        sgm8_x[x_dst + 4u] = bx1.x;
+        sgm8_x[x_dst + 5u] = bx1.y;
+        sgm8_x[x_dst + 6u] = bx1.z;
+        sgm8_x[x_dst + 7u] = bx1.w;
+        barrier();
+
+#ifdef SGM8_SMALL
+        if (sg_m < rows) {
+            [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                MatA8 ma[SGM8_M_BLOCKS]; MatB8 mb[4];
+                [[unroll]] for (uint i = 0u; i < SGM8_M_BLOCKS; i++)
+                    coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint j = 0u; j < 4u; j++)
+                    coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint i = 0u; i < SGM8_M_BLOCKS; i++)
+                    [[unroll]] for (uint j = 0u; j < 4u; j++)
+                        acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+            }
+        }
+#else
+        [[dont_unroll]] for (uint ks0 = 0u; ks0 < 32u; ks0 += 16u) {
+            [[unroll]] for (uint sub = 0u; sub < 16u; sub += 8u) {
+                const uint ks = ks0 + sub;
+                MatA8 ma[SGM8_M_BLOCKS]; MatB8 mb[4];
+                [[unroll]] for (uint i = 0u; i < SGM8_M_BLOCKS; i++)
+                    coopMatLoad(ma[i], sgm8_x, (sg_m + 8u * i) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint j = 0u; j < 4u; j++)
+                    coopMatLoad(mb[j], sgm8_w, (sg_n + 8u * j) * SGM8_STRIDE + ks, SGM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint i = 0u; i < SGM8_M_BLOCKS; i++)
+                    [[unroll]] for (uint j = 0u; j < 4u; j++)
+                        acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+            }
+        }
+#endif
+        barrier();
+    }
+
+    const uint64_t Y = arg(2);
+    if (sg_m < rows) {
+        const uint out_base = sg * 64u;
+        const uint e0 = 2u * lane;
+        const uint lr = e0 >> 3u, lc = e0 & 7u;
+        [[unroll]] for (uint i = 0u; i < SGM8_M_BLOCKS; i++) {
+            const uint r = sg_m + 8u * i + lr;
+            const uint64_t yr = r < rows ? sgm8_y_row(r) : 0ul;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                coopMatStore(acc[i][j], sgm8_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                const uint c0 = n0 + sg_n + 8u * j + lc;
+                if (r < rows && c0 + 1u < N) {
+                    SgM8WOF32x2(Y + 4u * (yr + uint64_t(c0))).v[0] =
+                        vec2(sgm8_out[out_base + e0], sgm8_out[out_base + e0 + 1u]);
+                } else if (r < rows && c0 < N) {
+                    F32(Y + 4u * (yr + uint64_t(c0))).v[0] = sgm8_out[out_base + e0];
+                }
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            }
+        }
     }
 }
 #else

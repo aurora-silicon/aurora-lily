@@ -104,6 +104,25 @@ pub fn hc_mix_bf16(
         mixed.numel() == rows * h && mixed.dtype() == DType::BF16,
         "mixed must be BF16 [rows, h]"
     );
+    if cfg!(target_os = "linux")
+        && h.is_multiple_of(8)
+        && up.binding().1.is_multiple_of(4)
+        && hn.binding().1.is_multiple_of(4)
+        && mixed.binding().1.is_multiple_of(4)
+    {
+        let h8 = h / 8;
+        let tg = if rows < 16 { 32 } else { TG };
+        let pipeline = ctx.pipeline("hc_mix_bf16_vec8", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[up.binding(), hn.binding(), mixed.binding()],
+            &[&u32_bytes(h), &u32_bytes(groups)],
+            Grid::Threads {
+                grid: (h8, rows, 1),
+                threadgroup: (tg.min(h8), 1, 1),
+            },
+        );
+    }
     let pipeline = ctx.pipeline("hc_mix_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -312,6 +331,28 @@ fn dispatch_read_down(
         Some(inject) => (inject, inj_out),
         None => (down, down_out),
     };
+    #[cfg(target_os = "linux")]
+    {
+        let mut outs = vec![down_out, inv_rms];
+        if inject.is_some() {
+            outs.push(inj_out);
+        }
+        if let Some(act) = act_out {
+            outs.push(act);
+        }
+        for out in outs {
+            crate::kernels::ensure_disjoint(hyper, out, "hc hyper/output")?;
+            crate::kernels::ensure_disjoint(w, out, "hc norm/output")?;
+            crate::kernels::ensure_disjoint_quant(down, out, "hc down weight/output")?;
+            if let Some(inj) = inject {
+                crate::kernels::ensure_disjoint_quant(
+                    inj,
+                    out,
+                    "hc inject weight/output",
+                )?;
+            }
+        }
+    }
     let mut buffers = vec![
         hyper.binding(),
         w.binding(),
@@ -603,6 +644,7 @@ fn dispatch_read_up_mix(
     // eight subgroups; the params are one struct.
     #[cfg(target_os = "linux")]
     {
+        crate::kernels::ensure_disjoint(down, mixed, "hc up activation/output")?;
         let gs = up.group_size;
         ensure!(gs.is_power_of_two(), "quant group {gs} is not a power of two");
         ensure!(

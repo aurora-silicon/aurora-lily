@@ -43,11 +43,10 @@
 // faster at every shape measured.
 #include "matmul.glsl"
 
-// Weights k .. k + 4 of four codes' floats q: bf16(q * s + b), rounded as
-// dequant_q*_bf16 rounds (bf16_weight), each bfloat in its word's high half.
-uvec4 qd_weights(vec4 q, float s, float b) {
-    uvec4 u = floatBitsToUint(q * s + b);
-    return u + 0x7FFFu + ((u >> 16) & 1u);
+// Weights k .. k + 4 of four codes' floats q: bf16(q * s + b) directly via
+// native f32 -> bf16 conversion (fuses FMA + narrowing on AGX3).
+bf16vec4 qd_weights(vec4 q, float s, float b) {
+    return bf16_native(q * s + b);
 }
 
 // The codes of multiply t of a group as four floats: from the lane's codes
@@ -160,9 +159,9 @@ void qd_store(uint64_t c, uint N, uint M, uint n, uint m, MatC acc) {
 #define QD_STEP(t)                                                                            \
     {                                                                                         \
         MatA ma;                                                                              \
-        uvec4 r0 = QD_W_ROW0(t), r1 = QD_W_ROW1(t);                                           \
-        ma[0] = MAT_HI(r0.x); ma[1] = MAT_HI(r0.y); ma[2] = MAT_HI(r0.z); ma[3] = MAT_HI(r0.w); \
-        ma[4] = MAT_HI(r1.x); ma[5] = MAT_HI(r1.y); ma[6] = MAT_HI(r1.z); ma[7] = MAT_HI(r1.w); \
+        bf16vec4 r0 = QD_W_ROW0(t), r1 = QD_W_ROW1(t);                                        \
+        ma[0] = r0.x; ma[1] = r0.y; ma[2] = r0.z; ma[3] = r0.w;                               \
+        ma[4] = r1.x; ma[5] = r1.y; ma[6] = r1.z; ma[7] = r1.w;                               \
         QD_EACH_B(QD_MUL_##t)                                                                 \
     }
 #define QD_STORE(b) qd_store(c, N, M, n0 + lane_row, m0 + 16 * (b) + lane_col, acc##b);
@@ -179,9 +178,9 @@ void qd_store(uint64_t c, uint N, uint M, uint n, uint m, MatC acc) {
 #define QD_MA(name, row0, row1)                                                               \
     MatA name;                                                                                \
     {                                                                                         \
-        uvec4 r0 = row0, r1 = row1;                                                           \
-        name[0] = MAT_HI(r0.x); name[1] = MAT_HI(r0.y); name[2] = MAT_HI(r0.z); name[3] = MAT_HI(r0.w); \
-        name[4] = MAT_HI(r1.x); name[5] = MAT_HI(r1.y); name[6] = MAT_HI(r1.z); name[7] = MAT_HI(r1.w); \
+        bf16vec4 r0 = row0, r1 = row1;                                                        \
+        name[0] = r0.x; name[1] = r0.y; name[2] = r0.z; name[3] = r0.w;                       \
+        name[4] = r1.x; name[5] = r1.y; name[6] = r1.z; name[7] = r1.w;                       \
     }
 #define QD_MUL1(b, t)                                                                         \
     {                                                                                         \

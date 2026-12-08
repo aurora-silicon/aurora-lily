@@ -3621,7 +3621,7 @@ impl Qwen4ExpModel {
                 && self.weights.layers[layer_index + 1].ple.is_none()
                 && s.expert_log.is_none()
                 && s.trunk_log.is_none();
-            self.block_batched(
+            pending_inject = self.block_batched(
                 ctx,
                 &pass,
                 layer_index,
@@ -3638,7 +3638,6 @@ impl Qwen4ExpModel {
                 pending_inject,
                 defer_inject,
             )?;
-            pending_inject = defer_inject;
             if !defer_inject {
                 // Keep this layer's routing (and, enabled, the predictions from
                 // its gate input) before the next layer overwrites both.
@@ -4092,6 +4091,7 @@ impl Qwen4ExpModel {
                 mlp_up: &ps.mlp_up,
                 mlp_act: &ps.mlp_act,
                 dequant: &s.dequant,
+                hc_inject: None,
             };
             if ane.has_shared_ffn(layer_index) && layer.ffn.expert_gate.gguf().is_some()
             {
@@ -4241,9 +4241,11 @@ impl Qwen4ExpModel {
         rope: Rope<'_>,
         mut pending_inject: bool,
         defer_inject: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
+        let fuse_epilogue = ps.m <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
+            && !crate::ablate::on(crate::ablate::Group::Inject);
         if let Some((w, p, pst)) = ple {
             if pending_inject {
                 hc_inject_bf16(ctx, pass, hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
@@ -4273,7 +4275,12 @@ impl Qwen4ExpModel {
             ps,
             pending_inject,
         )?;
-        match (&layer.mixer, lstate) {
+        let mixer_hc = fuse_epilogue.then_some(crate::kernels::qwen_gguf::HcInjectTarget {
+            hyper,
+            inj: &ps.hc.inj,
+            g,
+        });
+        let mixer_injected = match (&layer.mixer, lstate) {
             (Mixer::Gdn(w), LayerState::Gdn { state, conv_windows }) => {
                 self.gdn_batched(
                     ctx,
@@ -4285,22 +4292,29 @@ impl Qwen4ExpModel {
                     conv_windows,
                     conv_slot,
                     capture,
-                )?;
+                    mixer_hc,
+                )?
             }
             (
                 Mixer::Attn(w),
                 LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
-            ) => {
-                self.attn_batched(
-                    ctx, pass, w, s, ps, k_cache, v_cache, idx_keys, blk_keys, pos,
-                    rope,
-                )?;
-            }
+            ) => self.attn_batched(
+                ctx, pass, w, s, ps, k_cache, v_cache, idx_keys, blk_keys, pos, rope,
+                mixer_hc,
+            )?,
             _ => anyhow::bail!("layer/state kind mismatch"),
+        };
+        if mixer_injected {
+            pass.level_barrier(&[hyper])?;
+            self.hc_read_batched_after(ctx, pass, &layer.mlp_hc, hyper, s, ps, false)?;
+        } else {
+            pass.level_barrier(&[&ps.branch_out])?;
+            self.hc_read_batched_after(ctx, pass, &layer.mlp_hc, hyper, s, ps, true)?;
         }
-        pass.level_barrier(&[&ps.branch_out])?;
-        self.hc_read_batched_after(ctx, pass, &layer.mlp_hc, hyper, s, ps, true)?;
-        prefill_moe(
+        let moe_hc = (fuse_epilogue && s.expert_pred.is_none()).then_some(
+            crate::kernels::qwen_gguf::HcInjectTarget { hyper, inj: &ps.hc.inj, g },
+        );
+        let moe_injected = prefill_moe(
             ctx,
             pass,
             &moe_dims(cfg),
@@ -4313,16 +4327,21 @@ impl Qwen4ExpModel {
                 mlp_up: &ps.mlp_up,
                 mlp_act: &ps.mlp_act,
                 dequant: &s.dequant,
+                hc_inject: moe_hc,
             },
             &ps.moe,
         )?;
+        if moe_injected {
+            pass.level_barrier(&[hyper])?;
+            return Ok(false);
+        }
         pass.level_barrier(&[&ps.branch_out])?;
         self.encode_read_check(ctx, pass, s, layer_index, hyper, pos, ps.m, false)?;
         if !defer_inject {
             hc_inject_bf16(ctx, pass, hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
             pass.level_barrier(&[hyper])?;
         }
-        Ok(())
+        Ok(defer_inject)
     }
 
     /// `hyper` `[m, G*H]` → `ps.hc.mixed` `[m, H]` (and the write-gate logits
@@ -4583,8 +4602,29 @@ impl Qwen4ExpModel {
                 )?;
                 pass.level_barrier(&[&out.hn, &out.inj])?;
             }
-            project_mat(ctx, pass, &out.hn, &hc.down, &out.down, dequant)?;
-            pass.level_barrier(&[&out.down])?;
+            if let Some((down, _, _)) = hc.gguf_parts()
+                && m > crate::kernels::qwen_gguf::GEMV_MAX_ROWS
+                && !ctx.matrix_units()
+                && ctx.matrix8_bf16()
+                && std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED").is_none()
+                && matches!(
+                    down.ty,
+                    crate::gguf::GgmlType::Q8_0 | crate::gguf::GgmlType::Bf16
+                )
+                && down.cols.is_multiple_of(32)
+                && out.hn.binding().1.is_multiple_of(4)
+                && out.act.binding().1.is_multiple_of(4)
+            {
+                crate::kernels::qwen_gguf::hc_down_silu_prefill_m8(
+                    ctx, pass, &out.hn, down, &out.act, m, inv_g,
+                )?;
+                pass.level_barrier(&[&out.act])?;
+            } else {
+                project_mat(ctx, pass, &out.hn, &hc.down, &out.down, dequant)?;
+                pass.level_barrier(&[&out.down])?;
+                silu_scaled_bf16(ctx, pass, &out.down, &out.act, inv_g)?;
+                pass.level_barrier(&[&out.act])?;
+            }
         } else {
             if let Some(branch) = prev_branch {
                 hc_inject_bf16(ctx, pass, hyper, branch, &out.inj, h, g)?;
@@ -4607,6 +4647,8 @@ impl Qwen4ExpModel {
                 project_mat(ctx, pass, &out.hn, inject, &out.inj, dequant)?;
             }
             pass.level_barrier(&[&out.down, &out.inj])?;
+            silu_scaled_bf16(ctx, pass, &out.down, &out.act, inv_g)?;
+            pass.level_barrier(&[&out.act])?;
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -4632,24 +4674,62 @@ impl Qwen4ExpModel {
                 project_mat(ctx, pass, &out.hn, inject, &out.inj, dequant)?;
             }
             pass.level_barrier(&[&out.down, &out.inj])?;
+            silu_scaled_bf16(ctx, pass, &out.down, &out.act, inv_g)?;
+            pass.level_barrier(&[&out.act])?;
         }
-        silu_scaled_bf16(ctx, pass, &out.down, &out.act, inv_g)?;
-        pass.level_barrier(&[&out.act])?;
+        #[cfg(target_os = "linux")]
+        if m > crate::kernels::qwen_gguf::GEMV_MAX_ROWS
+            && !ctx.matrix_units()
+            && ctx.matrix8_bf16()
+            && std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED").is_none()
+            && let Some((_, up, _)) = hc.gguf_parts()
+            && matches!(
+                up.ty,
+                crate::gguf::GgmlType::Q8_0 | crate::gguf::GgmlType::Bf16
+            )
+            && g <= 4
+            && h.is_multiple_of(32)
+            && up.cols.is_multiple_of(32)
+            && out.act.binding().1.is_multiple_of(4)
+            && out.hn.binding().1.is_multiple_of(4)
+            && out.mixed.binding().1.is_multiple_of(4)
+        {
+            crate::kernels::qwen_gguf::hc_up_mix_prefill_m8(
+                ctx, pass, &out.act, up, &out.hn, &out.mixed, m, h, g,
+            )?;
+            return pass.level_barrier(&[&out.mixed]);
+        }
         #[cfg(target_os = "linux")]
         if m > crate::kernels::qwen_gguf::GEMV_MAX_ROWS
             && ctx.matrix_units()
             && std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED").is_none()
             && let Some((_, up, _)) = hc.gguf_parts()
-            && up.ty == crate::gguf::GgmlType::Bf16
-            && up.row_bytes == up.cols * 2
             && g <= 4
             && h.is_multiple_of(64)
             && up.cols.is_multiple_of(16)
         {
-            crate::kernels::qwen_gguf::hc_up_mix_prefill_bf16(
-                ctx, pass, &out.act, up, &out.hn, &out.mixed, m, h, g,
-            )?;
-            return pass.level_barrier(&[&out.mixed]);
+            if up.ty == crate::gguf::GgmlType::Bf16 && up.row_bytes == up.cols * 2 {
+                crate::kernels::qwen_gguf::hc_up_mix_prefill_bf16(
+                    ctx, pass, &out.act, up, &out.hn, &out.mixed, m, h, g,
+                )?;
+                return pass.level_barrier(&[&out.mixed]);
+            }
+            let elems = up.rows.saturating_mul(up.cols);
+            if dequant.dtype() == DType::BF16 && dequant.numel() >= elems {
+                let staged = dequant.view(0, &[up.rows, up.cols])?;
+                crate::kernels::qwen_gguf::dequant_bf16(ctx, pass, up, &staged)?;
+                pass.level_barrier(&[&staged])?;
+                let staged_w = crate::kernels::qwen_gguf::QWeight::new(
+                    staged,
+                    crate::gguf::GgmlType::Bf16,
+                    up.cols,
+                    up.rows,
+                )?;
+                crate::kernels::qwen_gguf::hc_up_mix_prefill_bf16(
+                    ctx, pass, &out.act, &staged_w, &out.hn, &out.mixed, m, h, g,
+                )?;
+                return pass.level_barrier(&[&out.mixed]);
+            }
         }
         project_mat(ctx, pass, &out.act, &hc.up, &out.up, dequant)?;
         pass.level_barrier(&[&out.up])?;
@@ -4736,6 +4816,49 @@ impl Qwen4ExpModel {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    fn project_branch_out(
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        x: &Tensor,
+        w: &crate::weights::LinearWeights,
+        branch_out: &Tensor,
+        dequant: Option<&Tensor>,
+        m: usize,
+        hc_inject: Option<crate::kernels::qwen_gguf::HcInjectTarget<'_>>,
+    ) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        if let Some(hc) = hc_inject
+            && let Some(g) = w.gguf()
+            && g.parts.len() == 1
+            && crate::kernels::qwen_gguf::gemv_q8_0_hc_inject_supported(
+                ctx,
+                &g.parts[0],
+                x,
+                m,
+                hc.g,
+            )
+        {
+            crate::kernels::qwen_gguf::gemv_q8_0_hc_inject(
+                ctx,
+                pass,
+                x,
+                &g.parts[0],
+                hc,
+                m,
+            )?;
+            return Ok(true);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = hc_inject;
+        match dequant {
+            Some(dq) => project_mat(ctx, pass, x, w, branch_out, dq)?,
+            None => linear_gemv(ctx, pass, w, x, branch_out)?,
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn gdn_batched(
         &self,
         ctx: &MetalContext,
@@ -4747,7 +4870,8 @@ impl Qwen4ExpModel {
         conv_windows: &[Tensor; 2],
         conv_slot: usize,
         capture: Option<&Capture>,
-    ) -> Result<()> {
+        hc_inject: Option<crate::kernels::qwen_gguf::HcInjectTarget<'_>>,
+    ) -> Result<bool> {
         project_stack_or_slices(
             ctx,
             pass,
@@ -4773,7 +4897,16 @@ impl Qwen4ExpModel {
             conv_slot,
             capture,
         )?;
-        project_mat(ctx, pass, &ps.gdn_gated, &w.out_proj, &ps.branch_out, &s.dequant)
+        Self::project_branch_out(
+            ctx,
+            pass,
+            &ps.gdn_gated,
+            &w.out_proj,
+            &ps.branch_out,
+            Some(&s.dequant),
+            ps.m,
+            hc_inject,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4878,7 +5011,8 @@ impl Qwen4ExpModel {
         blk_keys: &Tensor,
         pos: usize,
         rope: Rope<'_>,
-    ) -> Result<()> {
+        hc_inject: Option<crate::kernels::qwen_gguf::HcInjectTarget<'_>>,
+    ) -> Result<bool> {
         self.attn_batched_theta(
             ctx,
             pass,
@@ -4892,6 +5026,7 @@ impl Qwen4ExpModel {
             AttnPos::host(pos),
             self.config.rope_parameters.rope_theta,
             rope,
+            hc_inject,
         )
     }
 
@@ -4915,7 +5050,8 @@ impl Qwen4ExpModel {
         at: AttnPos<'_>,
         theta: f32,
         rope: Rope<'_>,
-    ) -> Result<()> {
+        hc_inject: Option<crate::kernels::qwen_gguf::HcInjectTarget<'_>>,
+    ) -> Result<bool> {
         // GGUF weights: the four projections in as few GEMVs as they allow.
         let grouped = crate::moe_ffn::gguf_project_sets(
             ctx,
@@ -4951,7 +5087,16 @@ impl Qwen4ExpModel {
         self.attn_batched_core(
             ctx, pass, w, ps, k_cache, v_cache, idx_keys, blk_keys, at, theta, rope,
         )?;
-        project_mat(ctx, pass, &ps.attn_gated, &w.o_proj, &ps.branch_out, &s.dequant)
+        Self::project_branch_out(
+            ctx,
+            pass,
+            &ps.attn_gated,
+            &w.o_proj,
+            &ps.branch_out,
+            Some(&s.dequant),
+            ps.m,
+            hc_inject,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5602,13 +5747,24 @@ impl Qwen4ExpModel {
             anyhow::bail!("draft head state is not attention")
         };
         self.hc_read_batched(ctx, pass, &mtp.layer.attn_hc, hyper, s, ps)?;
-        self.attn_batched_theta(
+        let mtp_fuse = ps.m <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE;
+        let mtp_hc = mtp_fuse.then_some(crate::kernels::qwen_gguf::HcInjectTarget {
+            hyper,
+            inj: &ps.hc.inj,
+            g,
+        });
+        let attn_injected = self.attn_batched_theta(
             ctx, pass, w, s, ps, k_cache, v_cache, idx_keys, blk_keys, pos0, theta,
-            rope,
+            rope, mtp_hc,
         )?;
-        pass.level_barrier(&[&ps.branch_out])?;
-        self.hc_read_batched_after(ctx, pass, &mtp.layer.mlp_hc, hyper, s, ps, true)?;
-        prefill_moe(
+        if attn_injected {
+            pass.level_barrier(&[hyper])?;
+            self.hc_read_batched_after(ctx, pass, &mtp.layer.mlp_hc, hyper, s, ps, false)?;
+        } else {
+            pass.level_barrier(&[&ps.branch_out])?;
+            self.hc_read_batched_after(ctx, pass, &mtp.layer.mlp_hc, hyper, s, ps, true)?;
+        }
+        let moe_injected = prefill_moe(
             ctx,
             pass,
             &moe_dims(cfg),
@@ -5621,12 +5777,17 @@ impl Qwen4ExpModel {
                 mlp_up: &ps.mlp_up,
                 mlp_act: &ps.mlp_act,
                 dequant: &s.dequant,
+                hc_inject: mtp_hc,
             },
             &ps.moe,
         )?;
-        pass.level_barrier(&[&ps.branch_out])?;
-        hc_inject_bf16(ctx, pass, hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
-        pass.level_barrier(&[hyper])
+        if moe_injected {
+            pass.level_barrier(&[hyper])
+        } else {
+            pass.level_barrier(&[&ps.branch_out])?;
+            hc_inject_bf16(ctx, pass, hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
+            pass.level_barrier(&[hyper])
+        }
     }
 
     /// The draft head's RoPE base (its own when the config declares one).
@@ -5910,7 +6071,14 @@ impl Qwen4ExpModel {
 
             self.hc_read_decode_after(ctx, pass, &layer.attn_hc, s, pending_inject)?;
             pending_inject = false;
-            match (&layer.mixer, lstate) {
+            let decode_hc = (!crate::ablate::on(crate::ablate::Group::Inject)).then_some(
+                crate::kernels::qwen_gguf::HcInjectTarget {
+                    hyper: &s.hyper,
+                    inj: &s.hc.inj,
+                    g,
+                },
+            );
+            let mixer_injected = match (&layer.mixer, lstate) {
                 (Mixer::Gdn(w), LayerState::Gdn { state, conv_windows }) => {
                     self.gdn_decode_branch(
                         ctx,
@@ -5919,44 +6087,55 @@ impl Qwen4ExpModel {
                         s,
                         state,
                         &conv_windows[conv_slot],
-                    )?;
+                        decode_hc,
+                    )?
                 }
                 (
                     Mixer::Attn(w),
                     LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
-                ) => {
-                    self.attn_decode_branch(
-                        ctx,
-                        pass,
-                        w,
-                        s,
-                        k_cache,
-                        v_cache,
-                        idx_keys,
-                        blk_keys,
-                        state.pos,
-                        state.rope_delta,
-                    )?;
-                }
-                _ => anyhow::bail!("layer/state kind mismatch"),
-            }
-            pass.level_barrier(&[&s.branch_out])?;
-            let defer_attn_inject = !crate::ablate::on(crate::ablate::Group::Inject)
-                && !crate::ablate::on(crate::ablate::Group::Hc)
-                && self.hc_read_fast_supported(
+                ) => self.attn_decode_branch(
                     ctx,
-                    &layer.mlp_hc,
-                    &s.hyper,
-                    &s.hc,
-                    Some(&s.branch_out),
-                );
-            if !defer_attn_inject && !crate::ablate::on(crate::ablate::Group::Inject) {
-                hc_inject_bf16(ctx, pass, &s.hyper, &s.branch_out, &s.hc.inj, h, g)?;
+                    pass,
+                    w,
+                    s,
+                    k_cache,
+                    v_cache,
+                    idx_keys,
+                    blk_keys,
+                    state.pos,
+                    state.rope_delta,
+                    decode_hc,
+                )?,
+                _ => anyhow::bail!("layer/state kind mismatch"),
+            };
+            let defer_attn_inject = if mixer_injected {
                 pass.level_barrier(&[&s.hyper])?;
-            }
+                false
+            } else {
+                pass.level_barrier(&[&s.branch_out])?;
+                let defer = !crate::ablate::on(crate::ablate::Group::Inject)
+                    && !crate::ablate::on(crate::ablate::Group::Hc)
+                    && self.hc_read_fast_supported(
+                        ctx,
+                        &layer.mlp_hc,
+                        &s.hyper,
+                        &s.hc,
+                        Some(&s.branch_out),
+                    );
+                if !defer && !crate::ablate::on(crate::ablate::Group::Inject) {
+                    hc_inject_bf16(ctx, pass, &s.hyper, &s.branch_out, &s.hc.inj, h, g)?;
+                    pass.level_barrier(&[&s.hyper])?;
+                }
+                defer
+            };
 
             self.hc_read_decode_after(ctx, pass, &layer.mlp_hc, s, defer_attn_inject)?;
-            decode_moe(
+            let moe_hc = (s.expert_pred.is_none()
+                && s.expert_log.is_none()
+                && s.trunk_log.is_none())
+                .then_some(decode_hc)
+                .flatten();
+            let moe_injected = decode_moe(
                 ctx,
                 pass,
                 &moe_dims(cfg),
@@ -5968,68 +6147,73 @@ impl Qwen4ExpModel {
                     mlp_gate: &s.mlp_gate,
                     mlp_up: &s.mlp_up,
                     mlp_act: &s.mlp_act,
+                    hc_inject: moe_hc,
                 },
                 &s.moe,
             )?;
-            pass.level_barrier(&[&s.branch_out])?;
-            self.encode_read_check(
-                ctx,
-                pass,
-                s,
-                layer_index,
-                &s.hyper,
-                state.pos,
-                1,
-                true,
-            )?;
-            let next_hc = if layer_index + 1 < self.weights.layers.len() {
-                self.weights.layers[layer_index + 1]
-                    .ple
-                    .is_none()
-                    .then_some(&self.weights.layers[layer_index + 1].attn_hc)
+            if moe_injected {
+                pass.level_barrier(&[&s.hyper])?;
             } else {
-                Some(&self.weights.final_mixer)
-            };
-            let defer_mlp_inject = !crate::ablate::on(crate::ablate::Group::Inject)
-                && !crate::ablate::on(crate::ablate::Group::Hc)
-                && s.expert_log.is_none()
-                && s.trunk_log.is_none()
-                && next_hc.is_some_and(|hc| {
-                    self.hc_read_fast_supported(
-                        ctx,
-                        hc,
-                        &s.hyper,
-                        &s.hc,
-                        Some(&s.branch_out),
-                    )
-                });
-            if defer_mlp_inject {
-                pending_inject = true;
-            } else {
-                if !crate::ablate::on(crate::ablate::Group::Inject) {
-                    hc_inject_bf16(
-                        ctx,
-                        pass,
-                        &s.hyper,
-                        &s.branch_out,
-                        &s.hc.inj,
-                        h,
-                        g,
-                    )?;
-                    pass.level_barrier(&[&s.hyper])?;
-                }
-                self.encode_routing_log(
+                pass.level_barrier(&[&s.branch_out])?;
+                self.encode_read_check(
                     ctx,
                     pass,
                     s,
                     layer_index,
-                    &s.hc.mixed,
                     &s.hyper,
-                    &s.moe.indices,
                     state.pos,
                     1,
                     true,
                 )?;
+                let next_hc = if layer_index + 1 < self.weights.layers.len() {
+                    self.weights.layers[layer_index + 1]
+                        .ple
+                        .is_none()
+                        .then_some(&self.weights.layers[layer_index + 1].attn_hc)
+                } else {
+                    Some(&self.weights.final_mixer)
+                };
+                let defer_mlp_inject = !crate::ablate::on(crate::ablate::Group::Inject)
+                    && !crate::ablate::on(crate::ablate::Group::Hc)
+                    && s.expert_log.is_none()
+                    && s.trunk_log.is_none()
+                    && next_hc.is_some_and(|hc| {
+                        self.hc_read_fast_supported(
+                            ctx,
+                            hc,
+                            &s.hyper,
+                            &s.hc,
+                            Some(&s.branch_out),
+                        )
+                    });
+                if defer_mlp_inject {
+                    pending_inject = true;
+                } else {
+                    if !crate::ablate::on(crate::ablate::Group::Inject) {
+                        hc_inject_bf16(
+                            ctx,
+                            pass,
+                            &s.hyper,
+                            &s.branch_out,
+                            &s.hc.inj,
+                            h,
+                            g,
+                        )?;
+                        pass.level_barrier(&[&s.hyper])?;
+                    }
+                    self.encode_routing_log(
+                        ctx,
+                        pass,
+                        s,
+                        layer_index,
+                        &s.hc.mixed,
+                        &s.hyper,
+                        &s.moe.indices,
+                        state.pos,
+                        1,
+                        true,
+                    )?;
+                }
             }
         }
 
@@ -6327,6 +6511,7 @@ impl Qwen4ExpModel {
         pass.level_barrier(&[&s.hyper, &pst.conv_windows[conv_slot]])
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gdn_decode_branch(
         &self,
         ctx: &MetalContext,
@@ -6335,13 +6520,14 @@ impl Qwen4ExpModel {
         s: &Scratch,
         gdn_state: &Tensor,
         conv_window: &Tensor,
-    ) -> Result<()> {
+        hc_inject: Option<crate::kernels::qwen_gguf::HcInjectTarget<'_>>,
+    ) -> Result<bool> {
         if !crate::ablate::on(crate::ablate::Group::GdnProj) {
             linear_gemv(ctx, pass, &w.in_proj, &s.hc.mixed, &s.gdn_in)?;
             pass.level_barrier(&[&s.gdn_in])?;
         }
         if crate::ablate::on(crate::ablate::Group::GdnStep) {
-            return Ok(());
+            return Ok(false);
         }
         #[cfg(target_os = "linux")]
         let did_fused_step = crate::kernels::gdn::gdn_step_conv_gated_fused(
@@ -6390,9 +6576,18 @@ impl Qwen4ExpModel {
             pass.level_barrier(&[&s.gdn_gated, gdn_state])?;
         }
         if crate::ablate::on(crate::ablate::Group::GdnProj) {
-            return Ok(());
+            return Ok(false);
         }
-        linear_gemv(ctx, pass, &w.out_proj, &s.gdn_gated, &s.branch_out)
+        Self::project_branch_out(
+            ctx,
+            pass,
+            &s.gdn_gated,
+            &w.out_proj,
+            &s.branch_out,
+            None,
+            1,
+            hc_inject,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6408,7 +6603,8 @@ impl Qwen4ExpModel {
         blk_keys: &Tensor,
         pos: usize,
         rope_delta: i64,
-    ) -> Result<()> {
+        hc_inject: Option<crate::kernels::qwen_gguf::HcInjectTarget<'_>>,
+    ) -> Result<bool> {
         let cfg = &self.config;
         let eps = cfg.rms_norm_eps;
         let rot = cfg.rotary_dim();
@@ -6424,7 +6620,7 @@ impl Qwen4ExpModel {
         );
 
         if crate::ablate::on(crate::ablate::Group::Attn) {
-            return Ok(());
+            return Ok(false);
         }
         linear_gemv_sets(
             ctx,
@@ -6575,7 +6771,16 @@ impl Qwen4ExpModel {
             )?;
         }
         pass.level_barrier(&[&s.attn_gated])?;
-        linear_gemv(ctx, pass, &w.o_proj, &s.attn_gated, &s.branch_out)
+        Self::project_branch_out(
+            ctx,
+            pass,
+            &s.attn_gated,
+            &w.o_proj,
+            &s.branch_out,
+            None,
+            1,
+            hc_inject,
+        )
     }
 }
 

@@ -123,9 +123,9 @@ pub fn vision_add_pos_norm(
 }
 
 /// Vision (`gemma4v`): per-head Q/K/V RMSNorm (`q_norm`, `k_norm`, unweighted for V) +
-/// 2D axial NeoX RoPE (`head_dim = 64`) -> F16 `[m, n_head, 64]`.
+/// 2D axial NeoX RoPE (`head_dim = 64` or `72`) -> F16 `[m, n_head, head_dim]`.
 #[allow(clippy::too_many_arguments)]
-pub fn vision_qkv_rope2d_64(
+pub fn vision_qkv_rope2d(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     q_f32: &Tensor,
@@ -140,6 +140,7 @@ pub fn vision_qkv_rope2d_64(
     k_f16: &Tensor,
     v_f16: &Tensor,
     n_head: usize,
+    head_dim: usize,
     m: usize,
     eps: f32,
 ) -> Result<()> {
@@ -149,7 +150,12 @@ pub fn vision_qkv_rope2d_64(
     check_f32(&[q_f32, k_f32, v_f32, q_norm, k_norm, inv_freq], "eg2_v rope2d f32")?;
     check_dtype(&[pos_x, pos_y], DType::U32, "eg2_v rope2d pos")?;
     check_dtype(&[q_f16, k_f16, v_f16], DType::F16, "eg2_v rope2d f16")?;
-    let need = m * n_head * 64;
+    let name = match head_dim {
+        64 => "eg2_v_qkv_rope2d_64",
+        72 => "eg2_v_qkv_rope2d_72",
+        other => anyhow::bail!("eg2_v rope2d unsupported head_dim {other}"),
+    };
+    let need = m * n_head * head_dim;
     ensure!(
         q_f32.numel() >= need
             && k_f32.numel() >= need
@@ -157,13 +163,13 @@ pub fn vision_qkv_rope2d_64(
             && q_f16.numel() >= need
             && k_f16.numel() >= need
             && v_f16.numel() >= need
-            && q_norm.numel() >= 64
-            && k_norm.numel() >= 64
-            && inv_freq.numel() >= 16
+            && q_norm.numel() >= head_dim
+            && k_norm.numel() >= head_dim
+            && inv_freq.numel() >= head_dim / 4
             && pos_x.numel() >= m
             && pos_y.numel() >= m
     );
-    let p = ctx.pipeline("eg2_v_qkv_rope2d_64", SOURCE, MslVersion::V3_1)?;
+    let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
         &[
@@ -184,16 +190,88 @@ pub fn vision_qkv_rope2d_64(
     )
 }
 
-/// Vision (`gemma4v`): packed multi-image `merge x merge` spatial avg pool,
-/// scale by `sqrt(H)`, and unweighted RMSNorm -> `out_bf16` (and optionally `out_f32`).
+/// Vision (`gemma4v`): per-head Q/K/V RMSNorm + 2D axial NeoX RoPE (`head_dim = 64`).
 #[allow(clippy::too_many_arguments)]
-pub fn vision_pool_norm(
+pub fn vision_qkv_rope2d_64(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q_f32: &Tensor,
+    k_f32: &Tensor,
+    v_f32: &Tensor,
+    q_norm: &Tensor,
+    k_norm: &Tensor,
+    inv_freq: &Tensor,
+    pos_x: &Tensor,
+    pos_y: &Tensor,
+    q_f16: &Tensor,
+    k_f16: &Tensor,
+    v_f16: &Tensor,
+    n_head: usize,
+    m: usize,
+    eps: f32,
+) -> Result<()> {
+    vision_qkv_rope2d(
+        ctx, pass, q_f32, k_f32, v_f32, q_norm, k_norm, inv_freq, pos_x, pos_y, q_f16,
+        k_f16, v_f16, n_head, 64, m, eps,
+    )
+}
+
+/// Elementwise F32 clamp to `[cmin, cmax]`, writing F32 and/or BF16 outputs
+/// (`Gemma4ClippableLinear`). `dst_f32` may alias `src_f32`.
+#[allow(clippy::too_many_arguments)]
+pub fn clamp_f32_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    src_f32: &Tensor,
+    dst_f32: Option<&Tensor>,
+    dst_bf16: Option<&Tensor>,
+    n: usize,
+    cmin: f32,
+    cmax: f32,
+) -> Result<()> {
+    if n == 0 || (dst_f32.is_none() && dst_bf16.is_none()) {
+        return Ok(());
+    }
+    check_f32(&[src_f32], "eg2 clamp src")?;
+    ensure!(src_f32.numel() >= n);
+    if let Some(f) = dst_f32 {
+        check_f32(&[f], "eg2 clamp dst_f32")?;
+        ensure!(f.numel() >= n);
+    }
+    if let Some(b) = dst_bf16 {
+        check_bf16(&[b], "eg2 clamp dst_bf16")?;
+        ensure!(b.numel() >= n);
+    }
+    let write_f32 = u32::from(dst_f32.is_some());
+    let write_bf16 = u32::from(dst_bf16.is_some());
+    let f32_ref = dst_f32.unwrap_or(src_f32);
+    let bf16_ref = dst_bf16.unwrap_or(src_f32);
+    let p = ctx.pipeline("eg2_clamp_f32_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[src_f32.binding(), f32_ref.binding(), bf16_ref.binding()],
+        &[
+            &f32_bytes(cmin),
+            &f32_bytes(cmax),
+            &write_f32.to_le_bytes(),
+            &write_bf16.to_le_bytes(),
+        ],
+        Grid::Threads { grid: (n, 1, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// Vision (`gemma4v`): packed multi-image `merge x merge` spatial avg pool,
+/// scale by `sqrt(H)`, optional `(pooled - std_bias) * std_scale`, and unweighted
+/// RMSNorm -> `out_bf16` (and optionally `out_f32`).
+#[allow(clippy::too_many_arguments)]
+pub fn vision_pool_norm_std(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     x_f32: &Tensor,
     pool_meta: &Tensor,
     out_bf16: &Tensor,
     out_f32: Option<&Tensor>,
+    std_bias_scale: Option<(&Tensor, &Tensor)>,
     h: usize,
     merge: usize,
     total_soft: usize,
@@ -209,16 +287,55 @@ pub fn vision_pool_norm(
         check_f32(&[f], "eg2_v pool out_f32")?;
         ensure!(f.numel() >= total_soft * h);
     }
+    if let Some((sb, ss)) = std_bias_scale {
+        check_f32(&[sb, ss], "eg2_v pool std")?;
+        ensure!(sb.numel() >= h && ss.numel() >= h);
+    }
     ensure!(h.is_multiple_of(4) && h > 0 && merge > 0);
     ensure!(pool_meta.numel() >= 4 * total_soft && out_bf16.numel() >= total_soft * h);
     let want_f32 = u32::from(out_f32.is_some());
+    let use_std = u32::from(std_bias_scale.is_some());
     let f32_ref = out_f32.unwrap_or(x_f32);
+    let (sb_ref, ss_ref) = std_bias_scale.unwrap_or((x_f32, x_f32));
     let p = ctx.pipeline("eg2_v_pool_norm", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
-        &[x_f32.binding(), pool_meta.binding(), out_bf16.binding(), f32_ref.binding()],
-        &[&u32_bytes(h), &u32_bytes(merge), &f32_bytes(eps), &want_f32.to_le_bytes()],
+        &[
+            x_f32.binding(),
+            pool_meta.binding(),
+            out_bf16.binding(),
+            f32_ref.binding(),
+            sb_ref.binding(),
+            ss_ref.binding(),
+        ],
+        &[
+            &u32_bytes(h),
+            &u32_bytes(merge),
+            &f32_bytes(eps),
+            &want_f32.to_le_bytes(),
+            &use_std.to_le_bytes(),
+        ],
         Grid::Threadgroups { groups: (total_soft, 1, 1), threadgroup: (128, 1, 1) },
+    )
+}
+
+/// Vision (`gemma4v`): packed multi-image `merge x merge` spatial avg pool,
+/// scale by `sqrt(H)`, and unweighted RMSNorm -> `out_bf16` (and optionally `out_f32`).
+#[allow(clippy::too_many_arguments)]
+pub fn vision_pool_norm(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x_f32: &Tensor,
+    pool_meta: &Tensor,
+    out_bf16: &Tensor,
+    out_f32: Option<&Tensor>,
+    h: usize,
+    merge: usize,
+    total_soft: usize,
+    eps: f32,
+) -> Result<()> {
+    vision_pool_norm_std(
+        ctx, pass, x_f32, pool_meta, out_bf16, out_f32, None, h, merge, total_soft, eps,
     )
 }
 

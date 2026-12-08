@@ -65,13 +65,26 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer RO
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer I32 { int v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32 { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer BF16RO { bfloat16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32RO { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32x2RO { uvec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32x4RO { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32RO { float v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
 
-// float to bfloat, rounded to nearest even as Metal's bfloat(f) is. The
-// driver's own conversion truncates (Vulkan leaves the rounding of a float
-// conversion to the implementation), so `bfloat16_t(f)` is this function
-// everywhere: the macro takes the constructor's place, the type's other
-// uses stay. A vector is `bf16(v)`; `bf16vec4(v)` of a vec4 would truncate.
+// Native hardware f32 -> bf16 conversion (OpFConvert, no rounding decoration).
+// Borealis lowers it to RNE (a single instruction on AGX3C, fusing with
+// add/mul/fma), flushing FP32 subnormals to zero. Use only in Borealis-layout
+// cooperative-matrix hot loops where inputs are finite normals; portable
+// shaders keep software RNE via bf16() below (RADV lowers untagged OpFConvert
+// to truncation).
+bfloat16_t bf16_native(float f) { return bfloat16_t(f); }
+bf16vec4 bf16_native(vec4 f) { return bf16vec4(f); }
+
+// float to bfloat, rounded to nearest even as Metal's bfloat(f) is. Vulkan
+// leaves untagged OpFConvert rounding implementation-defined (RADV truncates,
+// and hardware f2bf flushes FP32 subnormals), so portable shaders route
+// `bfloat16_t(f)` through this integer RNE helper. A vector is `bf16(v)`.
 bfloat16_t bf16(float f) {
     uint u = floatBitsToUint(f);
     uint r = u + 0x7FFFu + ((u >> 16) & 1u);
@@ -131,6 +144,11 @@ uint64_t arg(uint index) { return lily_dispatch.args[index]; }
 uint arg_u32(uint index) { return U32(lily_dispatch.args[index]).v[0]; }
 int arg_i32(uint index) { return int(arg_u32(index)); }
 float arg_f32(uint index) { return uintBitsToFloat(arg_u32(index)); }
+// Read-only variants for kernels whose Rust wrapper always supplies host
+// constants (never Arg::Gpu / Param::Gpu): SPIR-V NonWritable lets the
+// driver hoist the parameters and derived uniform math into the preamble.
+uint arg_u32_ro(uint index) { return U32RO(lily_dispatch.args[index]).v[0]; }
+float arg_f32_ro(uint index) { return uintBitsToFloat(arg_u32_ro(index)); }
 
 // Metal's dispatchThreads runs exactly the grid's threads; Vulkan runs whole
 // threadgroups. False for a thread past the grid of a Grid::Threads dispatch,

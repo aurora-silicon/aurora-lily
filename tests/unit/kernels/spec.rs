@@ -116,3 +116,39 @@ fn draft_gate_indirect_matches_thresholds() {
         );
     }
 }
+
+/// Both the vectorized `copy_row_u32x4` (multiple-of-4 words) and scalar
+/// `copy_row_u32` (non-multiple-of-4 words) paths copy exact row slices and
+/// leave `dst` untouched on out-of-range indices.
+#[test]
+fn copy_row_vec4_and_scalar_paths_match_exact_rows() {
+    let ctx = MetalContext::new().expect("metal context");
+    for words in [301usize, 4096usize] {
+        let rows = 3usize;
+        let src: Vec<u32> = (0..rows * words)
+            .map(|i| (i as u32).wrapping_mul(2654435761) ^ 0x5a5a)
+            .collect();
+        let src_t = Tensor::zeros(&ctx, &[rows, words], DType::U32).expect("src");
+        src_t.write_bytes(bytemuck::cast_slice(&src)).expect("write");
+        for row in [0usize, 2, 3] {
+            let dst = u32s(&ctx, &vec![0xdead_beef; words]);
+            let idx_t = u32s(&ctx, &[row as u32]);
+            let pass = ctx.begin().expect("pass");
+            copy_row(&ctx, &pass, &src_t, Arg::Gpu(&idx_t), &dst).expect("copy");
+            pass.commit_wait().expect("run");
+            let got = dst.to_u32().expect("dst");
+            if row < rows {
+                assert_eq!(
+                    got,
+                    src[row * words..(row + 1) * words],
+                    "words={words} row={row}"
+                );
+            } else {
+                assert!(
+                    got.iter().all(|&w| w == 0xdead_beef),
+                    "words={words} oob row={row}"
+                );
+            }
+        }
+    }
+}

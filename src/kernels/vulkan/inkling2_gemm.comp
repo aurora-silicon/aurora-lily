@@ -222,11 +222,14 @@ shared uvec4 gm_tile[2u * GM_STEP * 8u];
 
 uint i2_bf16_bits(float f) {
     const uint u = floatBitsToUint(f);
-    return (u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u;
+    const uint r = u + 0x7fffu + ((u >> 16u) & 1u);
+    return ((u & 0x7fffffffu) > 0x7f800000u ? (u | 0x00400000u) : r) >> 16u;
 }
 float i2_h2f(uint bits) { return unpackHalf2x16(bits).x; }
-uint gm_pair(uint lo, uint hi) { return (lo >> 16u) | (hi & 0xffff0000u); }
-uint gm_round_w(float f) { return floatBitsToUint(f) + 0x8000u; }
+uint gm_pair_f(float lo, float hi) {
+    return pack32(u16vec2(bfloat16BitsToUintEXT(bf16_native(lo)),
+                          bfloat16BitsToUintEXT(bf16_native(hi))));
+}
 float i2_tanh(float x) {
     const float t = exp(-2.0 * abs(x));
     const float r = (1.0 - t) / (1.0 + t);
@@ -252,10 +255,10 @@ float i2_gm_ue4m3_x32k(uint x) {
 #define GM_STORE_TILE(at, w)                                                                  \
     [[unroll]] for (uint i = 0u; i < 4u; i++) {                                               \
         gm_tile[(at) + 16u * i] = uvec4(                                                      \
-            gm_pair(gm_round_w(w[0][2u * i]), gm_round_w(w[1][2u * i])),                      \
-            gm_pair(gm_round_w(w[2][2u * i]), gm_round_w(w[3][2u * i])),                      \
-            gm_pair(gm_round_w(w[0][2u * i + 1u]), gm_round_w(w[1][2u * i + 1u])),            \
-            gm_pair(gm_round_w(w[2][2u * i + 1u]), gm_round_w(w[3][2u * i + 1u])));           \
+            gm_pair_f(w[0][2u * i], w[1][2u * i]),                                            \
+            gm_pair_f(w[2][2u * i], w[3][2u * i]),                                            \
+            gm_pair_f(w[0][2u * i + 1u], w[1][2u * i + 1u]),                                  \
+            gm_pair_f(w[2][2u * i + 1u], w[3][2u * i + 1u]));                                 \
     }
 
 // Decode 8 weights at k..k+8 (k a multiple of 8) of `row`.

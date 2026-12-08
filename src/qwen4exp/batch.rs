@@ -574,6 +574,7 @@ impl Qwen4ExpModel {
                     mlp_up: &ps.mlp_up,
                     mlp_act: &ps.mlp_act,
                     dequant: &s.dequant,
+                    hc_inject: None,
                 },
                 &ps.moe,
             )?;

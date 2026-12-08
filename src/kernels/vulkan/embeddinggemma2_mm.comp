@@ -224,12 +224,144 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
+// 3b. Vision (gemma4v): fused Q/K/V per-head RMSNorm + 2D Axial NeoX RoPE -> F16
+//     for head_dim = 72 (MedGemma 2 / Gemma 4 26B-A4B vision tower).
+//     Dims 0..36 use NeoX pair (i, i+18) with pos_x; dims 36..72 use (36+i, 54+i) with pos_y.
+// Grid (3 * n_head, M, 1), 32 threads (1 subgroup).
+// Buffers: 0 q_f32, 1 k_f32, 2 v_f32, 3 q_norm [72], 4 k_norm [72], 5 inv_freq [18],
+//          6 pos_x (U32 [M]), 7 pos_y (U32 [M]), 8 q_f16, 9 k_f16, 10 v_f16.
+// Params: 11 n_head, 12 eps (f32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_v_qkv_rope2d_72
+void main() {
+    const uint seg = gl_WorkGroupID.x;
+    const uint m = gl_WorkGroupID.y;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint n_head = arg_u32(11);
+    const float eps = arg_f32(12);
+
+    uint64_t src_addr;
+    uint64_t dst_addr;
+    uint64_t norm_addr = arg(3);
+    bool use_norm = true;
+    bool apply_rope = true;
+
+    if (seg < n_head) {
+        const uint h = seg;
+        const uint64_t off = (uint64_t(m) * uint64_t(n_head) + uint64_t(h)) * 72u;
+        src_addr = arg(0) + 4u * off;
+        dst_addr = arg(8) + 2u * off;
+    } else if (seg < 2u * n_head) {
+        const uint h = seg - n_head;
+        const uint64_t off = (uint64_t(m) * uint64_t(n_head) + uint64_t(h)) * 72u;
+        src_addr = arg(1) + 4u * off;
+        dst_addr = arg(9) + 2u * off;
+        norm_addr = arg(4);
+    } else {
+        const uint h = seg - 2u * n_head;
+        const uint64_t off = (uint64_t(m) * uint64_t(n_head) + uint64_t(h)) * 72u;
+        src_addr = arg(2) + 4u * off;
+        dst_addr = arg(10) + 2u * off;
+        use_norm = false;
+        apply_rope = false;
+    }
+
+    // 36 NeoX pairs across 32 lanes: all lanes take pair `lane`, lanes 0..3 also take `lane + 32`.
+    const uint ax0 = lane < 18u ? 0u : 1u;
+    const uint ix0 = ax0 == 0u ? lane : (lane - 18u);
+    const uint d0a = ax0 * 36u + ix0;
+    const uint d1a = d0a + 18u;
+
+    const bool has_b = lane < 4u;
+    const uint ix1 = lane + 14u; // (lane + 32) - 18, axis = 1 (Y)
+    const uint d0b = 36u + ix1;
+    const uint d1b = d0b + 18u;
+
+    F32 src = F32(src_addr);
+    float v0a = src.v[d0a];
+    float v1a = src.v[d1a];
+    float v0b = has_b ? src.v[d0b] : 0.0;
+    float v1b = has_b ? src.v[d1b] : 0.0;
+
+    const float sq = (v0a * v0a + v1a * v1a) + (v0b * v0b + v1b * v1b);
+    const float inv = inversesqrt(subgroupAdd(sq) / 72.0 + eps);
+    v0a *= inv;
+    v1a *= inv;
+    v0b *= inv;
+    v1b *= inv;
+
+    if (use_norm) {
+        F32 nw = F32(norm_addr);
+        v0a *= nw.v[d0a];
+        v1a *= nw.v[d1a];
+        if (has_b) {
+            v0b *= nw.v[d0b];
+            v1b *= nw.v[d1b];
+        }
+    }
+    if (apply_rope) {
+        const float px = float(U32(arg(6)).v[m]);
+        const float py = float(U32(arg(7)).v[m]);
+        F32 invf = F32(arg(5));
+        {
+            const float pos = ax0 == 0u ? px : py;
+            const float theta = pos * invf.v[ix0];
+            const float c = cos(theta);
+            const float s = sin(theta);
+            const float r0 = v0a * c - v1a * s;
+            const float r1 = v0a * s + v1a * c;
+            v0a = r0;
+            v1a = r1;
+        }
+        if (has_b) {
+            const float theta = py * invf.v[ix1];
+            const float c = cos(theta);
+            const float s = sin(theta);
+            const float r0 = v0b * c - v1b * s;
+            const float r1 = v0b * s + v1b * c;
+            v0b = r0;
+            v1b = r1;
+        }
+    }
+
+    U16 dst = U16(dst_addr);
+    dst.v[d0a] = uint16_t(g4_half(v0a));
+    dst.v[d1a] = uint16_t(g4_half(v1a));
+    if (has_b) {
+        dst.v[d0b] = uint16_t(g4_half(v0b));
+        dst.v[d1b] = uint16_t(g4_half(v1b));
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 3c. Generic elementwise F32 clamp -> F32 and/or BF16 (Gemma4ClippableLinear).
+// Grid: Threads (N, 1, 1), 256 threads.
+// Buffers: 0 src_f32 [N], 1 dst_f32 [N] (may alias src_f32), 2 dst_bf16 [N].
+// Params: 3 cmin (f32), 4 cmax (f32), 5 write_f32 (u32), 6 write_bf16 (u32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_clamp_f32_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint i = gl_GlobalInvocationID.x;
+    const float cmin = arg_f32(3);
+    const float cmax = arg_f32(4);
+    const uint write_f32 = arg_u32(5);
+    const uint write_bf16 = arg_u32(6);
+    const float v = clamp(F32(arg(0)).v[i], cmin, cmax);
+    if (write_f32 != 0u) F32(arg(1)).v[i] = v;
+    if (write_bf16 != 0u) U16(arg(2)).v[i] = bf16_bits(v);
+}
+#endif
+
+// ---------------------------------------------------------------------------
 // 4. Vision (gemma4v): packed multi-image 3x3 average pool, scale by sqrt(H),
-//    unweighted RMSNorm -> BF16 (and optionally F32).
+//    optional (pooled - std_bias) * std_scale, unweighted RMSNorm -> BF16 (and optionally F32).
 // Grid (total_soft, 1, 1), 128 threads.
 // Buffers: 0 x_f32 [total_patches, H], 1 pool_meta (U32 [4 * total_soft]),
-//          2 out_bf16 [total_soft, H], 3 out_f32 [total_soft, H].
-// Params: 4 H, 5 merge, 6 eps (f32), 7 want_f32 (u32).
+//          2 out_bf16 [total_soft, H], 3 out_f32 [total_soft, H],
+//          4 std_bias [H], 5 std_scale [H].
+// Params: 6 H, 7 merge, 8 eps (f32), 9 want_f32 (u32), 10 use_std (u32).
 // ---------------------------------------------------------------------------
 #ifdef KERNEL_eg2_v_pool_norm
 shared float vpn_partial[4];
@@ -240,10 +372,11 @@ void main() {
     const uint tid = gl_LocalInvocationIndex;
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
-    const uint H = arg_u32(4);
-    const uint merge = arg_u32(5);
-    const float eps = arg_f32(6);
-    const uint want_f32 = arg_u32(7);
+    const uint H = arg_u32(6);
+    const uint merge = arg_u32(7);
+    const float eps = arg_f32(8);
+    const uint want_f32 = arg_u32(9);
+    const uint use_std = arg_u32(10);
     const uint H4 = H >> 2u;
 
     U32 meta = U32(arg(1));
@@ -257,8 +390,10 @@ void main() {
     const uint64_t outb_addr = arg(2) + 2u * uint64_t(s) * uint64_t(H);
     const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
     F32x4 outf = F32x4(arg(3) + 4u * uint64_t(s) * uint64_t(H));
+    F32x4 std_b = F32x4(arg(4));
+    F32x4 std_s = F32x4(arg(5));
 
-    if (H4 == 192u) {
+    if (H4 == 192u && use_std == 0u) {
         vec4 s0 = vec4(0.0);
         vec4 s1 = vec4(0.0);
         for (uint dy = 0u; dy < merge; dy++) {
@@ -301,6 +436,9 @@ void main() {
             }
         }
         v *= scale;
+        if (use_std != 0u) {
+            v = (v - std_b.v[i]) * std_s.v[i];
+        }
         acc += dot(v, v);
     }
     acc = subgroupAdd(acc);
@@ -320,7 +458,11 @@ void main() {
                 v += src.v[(row_off + dx) * H4 + i];
             }
         }
-        const vec4 o = (v * scale) * inv;
+        v *= scale;
+        if (use_std != 0u) {
+            v = (v - std_b.v[i]) * std_s.v[i];
+        }
+        const vec4 o = v * inv;
         EG2_STORE_BF16_X4(outb_addr, b_aligned, i, o)
         if (want_f32 != 0u) outf.v[i] = o;
     }

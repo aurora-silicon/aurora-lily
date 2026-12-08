@@ -445,6 +445,14 @@ pub(super) fn response_body(c: Closing<'_>, collected: Collected) -> Value {
 
 // --- a request's way in ------------------------------------------------------
 
+/// Optional multimodal side-channel carried into [`PrefillChunks::prefill`].
+#[derive(Clone, Copy)]
+pub(super) enum PrefillMedia<'a> {
+    None,
+    Qwen4(&'a VisionInput<'a>),
+    Gemma4(&'a [(crate::gemma4::MediaSpan, &'a [f32])]),
+}
+
 /// How admission runs a request's prefill: [`Alone`] for one request at a
 /// time, the batch scheduler's `Interleaved` with batched decode steps of
 /// the requests already decoding between its chunks. Everything else about
@@ -457,7 +465,7 @@ pub(super) trait PrefillChunks<M: LanguageModel> {
         engine: &mut Engine<M>,
         session: &mut Session<M>,
         tokens: &[u32],
-        vision: Option<&VisionInput<'_>>,
+        media: PrefillMedia<'_>,
         stop: &dyn Fn() -> bool,
     ) -> Result<usize>;
 
@@ -510,20 +518,36 @@ impl<M: LanguageModel> PrefillChunks<M> for Alone {
         engine: &mut Engine<M>,
         session: &mut Session<M>,
         tokens: &[u32],
-        vision: Option<&VisionInput<'_>>,
+        media: PrefillMedia<'_>,
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
         let (board, chunk) =
             (engine.board.clone(), engine.model.prefill_chunk_tokens());
-        counted_prefill(&board, chunk, tokens.len(), stop, |stop| {
-            engine.model.prefill_until(
+        counted_prefill(&board, chunk, tokens.len(), stop, |stop| match media {
+            PrefillMedia::None => engine.model.prefill_until(
                 &engine.ctx,
                 &mut session.state,
                 &mut engine.scratch,
                 tokens,
-                vision,
+                None,
                 stop,
-            )
+            ),
+            PrefillMedia::Qwen4(vision) => engine.model.prefill_until(
+                &engine.ctx,
+                &mut session.state,
+                &mut engine.scratch,
+                tokens,
+                Some(vision),
+                stop,
+            ),
+            PrefillMedia::Gemma4(g4_media) => engine.model.prefill_until_media(
+                &engine.ctx,
+                &mut session.state,
+                &mut engine.scratch,
+                tokens,
+                g4_media,
+                stop,
+            ),
         })
     }
 
@@ -565,9 +589,28 @@ impl<M: LanguageModel> Engine<M> {
             return Err(ContextExceeded { prompt, context }.into());
         }
         let n = p.prompt.len();
-        let images: Vec<CachedImage> =
+        let mut images: Vec<CachedImage> =
             p.images.iter().map(|i| CachedImage::new(i.span, i.digest)).collect();
-        let image_tokens: usize = p.images.iter().map(|i| i.span.len).sum();
+        let mut image_tokens: usize = p.images.iter().map(|i| i.span.len).sum();
+        for item in &p.gemma4_media {
+            for (ci, sp) in item.spans.iter().enumerate() {
+                let (grid_h, grid_w) = match &item.payload {
+                    api::Gemma4MediaPayload::Image(v) => (v.grid_h, v.grid_w),
+                    api::Gemma4MediaPayload::Audio(_) => (0, ci),
+                };
+                images.push(CachedImage::new(
+                    crate::qwen4exp::ImageSpan {
+                        start: sp.start,
+                        len: sp.len,
+                        grid_h,
+                        grid_w,
+                    },
+                    item.digest,
+                ));
+                image_tokens += sp.len;
+            }
+        }
+        let media_count = p.images.len() + p.gemma4_media.len();
         // The diagnostics' samples: the engine thread's counters and the
         // system's paging counters, here, at the end of the prefill and at
         // the end of the decode (a few microseconds each).
@@ -631,8 +674,21 @@ impl<M: LanguageModel> Engine<M> {
                 encoded.push((k, rows));
             }
         }
+        let gemma4_encoded: Vec<(crate::gemma4::MediaSpan, Vec<f32>)> =
+            if p.gemma4_media.is_empty() {
+                Vec::new()
+            } else {
+                self.model
+                    .encode_gemma4_media(
+                        &self.ctx,
+                        &mut self.scratch,
+                        &p.gemma4_media,
+                        reused,
+                    )
+                    .context("multimodal tower")?
+            };
         let vision_secs = vision_started.elapsed().as_secs_f64();
-        let encoded_images = encoded.len();
+        let encoded_images = encoded.len() + gemma4_encoded.len();
         let embeds: Vec<ImageEmbeds<'_>> = encoded
             .iter()
             .map(|(k, rows)| ImageEmbeds { span: p.images[*k].span, rows })
@@ -640,6 +696,15 @@ impl<M: LanguageModel> Engine<M> {
         let vision = positions
             .as_ref()
             .map(|pos| VisionInput { positions: pos, images: &embeds });
+        let gemma4_refs: Vec<(crate::gemma4::MediaSpan, &[f32])> =
+            gemma4_encoded.iter().map(|(sp, v)| (*sp, v.as_slice())).collect();
+        let prefill_media = if !gemma4_refs.is_empty() {
+            PrefillMedia::Gemma4(&gemma4_refs)
+        } else if let Some(v) = vision.as_ref() {
+            PrefillMedia::Qwen4(v)
+        } else {
+            PrefillMedia::None
+        };
 
         // A shared prefix the cache could not resume from becomes a durable
         // disk entry: prefill up to the boundary, write the caches and the
@@ -684,7 +749,7 @@ impl<M: LanguageModel> Engine<M> {
                     self,
                     &mut session,
                     &p.prompt[prefilled..b],
-                    vision.as_ref(),
+                    prefill_media,
                     &stop,
                 )?;
             }
@@ -725,7 +790,7 @@ impl<M: LanguageModel> Engine<M> {
                     self,
                     &mut session,
                     &p.prompt[prefilled..n - 1],
-                    vision.as_ref(),
+                    prefill_media,
                     &stop,
                 )?;
             }
@@ -767,7 +832,7 @@ impl<M: LanguageModel> Engine<M> {
                 from_disk: acquired.from_disk,
                 durable,
                 durable_secs,
-                images: p.images.len(),
+                images: media_count,
                 images_decoded: p.images_decoded,
                 prepare_secs: p.prepare_secs,
                 image_tokens,
@@ -831,6 +896,8 @@ impl<M: LanguageModel> Engine<M> {
         // The last prompt token is fed by the generator through the text
         // prefill: it is text after every image, and the state's rope delta
         // places it. The image rows are no longer needed.
+        drop(gemma4_refs);
+        drop(gemma4_encoded);
         drop(embeds);
         drop(encoded);
         let checkpoint_started = Instant::now();
@@ -958,7 +1025,7 @@ impl<M: LanguageModel> Engine<M> {
             from_disk: acquired.from_disk,
             durable,
             durable_secs,
-            images: p.images.len(),
+            images: media_count,
             images_decoded: p.images_decoded,
             prepare_secs: p.prepare_secs,
             image_tokens,

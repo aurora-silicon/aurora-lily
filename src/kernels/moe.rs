@@ -268,6 +268,13 @@ pub fn moe_gather_gemv_gate_up_named(
         y.numel() == slots * n_per_expert && y.dtype() == DType::BF16,
         "y must be BF16 [{slots}, {n_per_expert}]"
     );
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernels::ensure_disjoint_quant(gate, y, "moe gate weight/output")?;
+        crate::kernels::ensure_disjoint_quant(up, y, "moe up weight/output")?;
+        crate::kernels::ensure_disjoint(x, y, "moe input/output")?;
+        crate::kernels::ensure_disjoint(indices, y, "moe indices/output")?;
+    }
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -413,6 +420,13 @@ pub fn moe_smallm_gate_up(
         y.numel() == s * n_per_expert && y.dtype() == DType::BF16,
         "y must be BF16 [{s}, {n_per_expert}]"
     );
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernels::ensure_disjoint_quant(gate, y, "moe gate weight/output")?;
+        crate::kernels::ensure_disjoint_quant(up, y, "moe up weight/output")?;
+        crate::kernels::ensure_disjoint(x, y, "moe input/output")?;
+        crate::kernels::ensure_disjoint(indices, y, "moe indices/output")?;
+    }
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -503,6 +517,13 @@ pub fn moe_smallm_down_combine(
         shared_gate.numel() == m && shared_gate.dtype() == DType::BF16,
         "shared_gate must be BF16 [{m}]"
     );
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernels::ensure_disjoint_quant(w, out, "moe down weight/output")?;
+        crate::kernels::ensure_disjoint(x, out, "moe input/output")?;
+        crate::kernels::ensure_disjoint(indices, out, "moe indices/output")?;
+        crate::kernels::ensure_disjoint(scores, out, "moe scores/output")?;
+    }
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -613,6 +634,13 @@ pub fn moe_gather_gemv_down_combine_named(
         Some((shared_out, gate)) => (shared_out, gate),
         None => (x, scores),
     };
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernels::ensure_disjoint_quant(w, out, "moe down weight/output")?;
+        crate::kernels::ensure_disjoint(x, out, "moe input/output")?;
+        crate::kernels::ensure_disjoint(indices, out, "moe indices/output")?;
+        crate::kernels::ensure_disjoint(scores, out, "moe scores/output")?;
+    }
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,

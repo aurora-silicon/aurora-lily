@@ -32,9 +32,15 @@ one beside its `.metal` before starting.
   Metal binds at `[[buffer(i)]]`: a `device T*` pointer (already at its
   offset), or the value of a `constant T&` param. A four-byte param (`uint`,
   `int`, `float`) is read with `arg_u32(i)`, `arg_i32(i)` or `arg_f32(i)`:
-  params always bind by address, and those helpers load through it. A
-  larger one (a `uint4`, a struct) is read through a buffer
-  reference at `arg(i)`. Read and write memory
+  params always bind by address, and those helpers load through it. For hot
+  kernels whose Rust wrapper always binds host-constant parameters (never
+  `Arg::Gpu` / `Param::Gpu`), `arg_u32_ro(i)` and `arg_f32_ro(i)` load
+  through `U32RO` (`readonly`, SPIR-V `NonWritable`) so the driver can hoist
+  them and derived uniform expressions into the shader preamble. Kernels
+  that use `readonly` data buffer references (`*RO`) must enforce input/output
+  disjointness in their Linux Rust wrappers (`ensure_disjoint`). A larger
+  param (a `uint4`, a struct) is read through a buffer reference at `arg(i)`.
+  Read and write memory
   through the buffer references of common.glsl: `BF16(arg(0)).v[i]`,
   `U32(address).v[i]`, `F32x4(...)`, ...; declare more where a kernel has a
   struct. All are `scalar` layout: fields at their C offsets (declare the

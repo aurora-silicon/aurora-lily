@@ -40,7 +40,8 @@
 // are finite).
 uint glm53_bf16_bits(float f) {
     const uint u = floatBitsToUint(f);
-    return (u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u;
+    const uint r = u + 0x7fffu + ((u >> 16u) & 1u);
+    return ((u & 0x7fffffffu) > 0x7f800000u ? (u | 0x00400000u) : r) >> 16u;
 }
 
 // glm53_gemm_q8_0_bx and glm53_gemm_q4_k_bx: the dense GEMM with X given
@@ -161,27 +162,21 @@ uint glm53_bf16_bits(float f) {
 // k + 1 of the tile's rows n .. n + 3 (quant_grouped.glsl's qg_tile).
 shared uvec4 gm_tile[2u * GM_STEP * 8u];
 
-uint gm_pair(uint lo, uint hi) { return (lo >> 16u) | (hi & 0xffff0000u); }
-uint gm_round(float f) {
-    const uint u = floatBitsToUint(f);
-    return u + 0x7fffu + ((u >> 16u) & 1u);
+uint gm_pair_f(float lo, float hi) {
+    return pack32(u16vec2(bfloat16BitsToUintEXT(bf16_native(lo)),
+                          bfloat16BitsToUintEXT(bf16_native(hi))));
 }
 
-// A weight to bfloat (in the high half), rounded to nearest with ties away
-// from zero: one add where ties to even takes three (the expert GEMMs
-// spent ~11% of their time on it at a 1K prompt's density; 2026-11-14).
-// The two differ only on exact ties.
-uint gm_round_w(float f) { return floatBitsToUint(f) + 0x8000u; }
-
 // A thread's share of a step's tile: weights k .. k + 8 of four rows
-// (decode8(row, k, w)), rounded and stored in the lanes' order at `at`.
+// (decode8(row, k, w)), rounded to nearest even via native f2bf and stored in
+// the lanes' order at `at`.
 #define GM_STORE_TILE(at, w)                                                                  \
     [[unroll]] for (uint i = 0u; i < 4u; i++) {                                               \
         gm_tile[(at) + 16u * i] = uvec4(                                                      \
-            gm_pair(gm_round_w(w[0][2u * i]), gm_round_w(w[1][2u * i])),                      \
-            gm_pair(gm_round_w(w[2][2u * i]), gm_round_w(w[3][2u * i])),                      \
-            gm_pair(gm_round_w(w[0][2u * i + 1u]), gm_round_w(w[1][2u * i + 1u])),            \
-            gm_pair(gm_round_w(w[2][2u * i + 1u]), gm_round_w(w[3][2u * i + 1u])));           \
+            gm_pair_f(w[0][2u * i], w[1][2u * i]),                                            \
+            gm_pair_f(w[2][2u * i], w[3][2u * i]),                                            \
+            gm_pair_f(w[0][2u * i + 1u], w[1][2u * i + 1u]),                                  \
+            gm_pair_f(w[2][2u * i + 1u], w[3][2u * i + 1u]));                                 \
     }
 #endif
 
@@ -391,8 +386,8 @@ void main() {
             // q / 2 of each pair of values.
             [[unroll]] for (uint i = 0u; i < 4u; i++) {
                 const uint at = tile_at + 64u * k8 + 16u * i + q / 2u;
-                gm_tile[at][q & 1u] = gm_pair(gm_round_w(w[0][2u * i]), gm_round_w(w[1][2u * i]));
-                gm_tile[at][2u + (q & 1u)] = gm_pair(gm_round_w(w[0][2u * i + 1u]), gm_round_w(w[1][2u * i + 1u]));
+                gm_tile[at][q & 1u] = gm_pair_f(w[0][2u * i], w[1][2u * i]);
+                gm_tile[at][2u + (q & 1u)] = gm_pair_f(w[0][2u * i + 1u], w[1][2u * i + 1u]);
             }
 #endif
         }
@@ -492,14 +487,14 @@ void main() {
                 MatA ma;
                 MatB mb;
                 // Element e of the lane's row is value 2 e + odd of the eight.
-                ma[0] = MAT_HI(gm_round(odd ? p0.y : p0.x));
-                ma[1] = MAT_HI(gm_round(odd ? p0.w : p0.z));
-                ma[2] = MAT_HI(gm_round(odd ? p1.y : p1.x));
-                ma[3] = MAT_HI(gm_round(odd ? p1.w : p1.z));
-                ma[4] = MAT_HI(gm_round(odd ? q0.y : q0.x));
-                ma[5] = MAT_HI(gm_round(odd ? q0.w : q0.z));
-                ma[6] = MAT_HI(gm_round(odd ? q1.y : q1.x));
-                ma[7] = MAT_HI(gm_round(odd ? q1.w : q1.z));
+                ma[0] = bf16_native(odd ? p0.y : p0.x);
+                ma[1] = bf16_native(odd ? p0.w : p0.z);
+                ma[2] = bf16_native(odd ? p1.y : p1.x);
+                ma[3] = bf16_native(odd ? p1.w : p1.z);
+                ma[4] = bf16_native(odd ? q0.y : q0.x);
+                ma[5] = bf16_native(odd ? q0.w : q0.z);
+                ma[6] = bf16_native(odd ? q1.y : q1.x);
+                ma[7] = bf16_native(odd ? q1.w : q1.z);
                 MAT_OF_WORDS(mb, b0)
                 acc0 = coopMatMulAdd(ma, mb, acc0);
                 MAT_OF_WORDS(mb, b1)

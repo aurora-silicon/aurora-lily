@@ -48,7 +48,7 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
                 let v = half::f16::from_f32(rng.gen_range(-0.1..0.1));
                 blk.copy_from_slice(&v.to_bits().to_le_bytes());
             }
-            GgmlType::I32 | GgmlType::Q5_1 | GgmlType::Iq1M => unreachable!(),
+            GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Iq1M => unreachable!(),
             GgmlType::Mxfp4 => blk[0] = rng.gen_range(118..124),
             GgmlType::Nvfp4 => {
                 for b in &mut blk[..4] {
@@ -111,8 +111,7 @@ fn gemv_and_gemm_match_cpu_for_inkling2_types() {
                 run(&ctx, |p| gemm(&ctx, p, &w, &tx, &y, m).unwrap());
                 let expected: Vec<f32> = if ctx.matrix_units() {
                     let bf = |v: f32| half::bf16::from_f32(v).to_f32();
-                    let bfw =
-                        |v: f32| f32::from_bits((v.to_bits() + 0x8000) & 0xffff_0000);
+                    let bfw = bf;
                     let xbf: Vec<f32> = x.iter().map(|&v| bf(v)).collect();
                     let wbf: Vec<f32> = cpu.w.iter().map(|&v| bfw(v)).collect();
                     let wbf_ref = wbf.as_slice();
@@ -218,10 +217,9 @@ fn gemv_and_gemm_match_cpu_for_gemma4_types() {
                 let tx = tensor(&ctx, &x);
                 let y = zeros(&ctx, m * rows);
                 run(&ctx, |p| gemm(&ctx, p, &w, &tx, &y, m).unwrap());
-                // Weights to nearest with ties away from zero (gm_round_w),
-                // activations to nearest even.
+                // Weights and activations rounded to nearest even (native f2bf).
                 let bf = |v: f32| half::bf16::from_f32(v).to_f32();
-                let bfw = |v: f32| f32::from_bits((v.to_bits() + 0x8000) & 0xffff_0000);
+                let bfw = bf;
                 let wb =
                     r::Mat { rows, cols, w: cpu.w.iter().map(|&v| bfw(v)).collect() };
                 let xb: Vec<f32> = x.iter().map(|&v| bf(v)).collect();

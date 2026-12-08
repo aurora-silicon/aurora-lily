@@ -22,15 +22,18 @@
 
 #define MatA_i8  coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define MatB_u8  coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatB_i8  coopmat<int8_t,  gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define MatC_i32 coopmat<int,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
 shared int8_t  probe_a[256];
 shared uint8_t probe_b[256];
+shared int8_t  probe_bs[256];
 shared int     probe_c[256];
 
-// Verifies at device init that 16x16x16 SINT8 x UINT8 -> SINT32 cooperative
-// matrix register layouts match `mat_lane_row/col/a_half/a_odd` and produce
-// exact integer dot products (rejecting drivers with a different lane layout).
+// Verifies at device init that 16x16x16 SINT8 x {UINT8,SINT8} -> SINT32
+// cooperative matrix register layouts match `mat_lane_row/col/a_half/a_odd`
+// and produce exact integer dot products (rejecting drivers with a different
+// lane layout).
 // Buffers: 0 ok_out (U32 [1]). Grid: 1 workgroup of 32 threads.
 void main() {
     uint lane = gl_SubgroupInvocationID;
@@ -40,6 +43,7 @@ void main() {
         // permutation (such as (k^8, n^8)) can alias and pass falsely.
         probe_a[idx] = int8_t(int(idx) - 128);
         probe_b[idx] = uint8_t(idx);
+        probe_bs[idx] = int8_t(int(idx ^ 0x55u) - 128);
     }
     barrier();
 
@@ -72,6 +76,18 @@ void main() {
         }
     }
 
+    MatB_i8 mbs_ref, mbs;
+    coopMatLoad(mbs_ref, probe_bs, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    ok = ok && (mbs_ref.length() == 8);
+    if (ok) {
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+            uint k = lr + (e >> 2u);
+            uint c = lc + (e & 3u);
+            mbs[e] = probe_bs[k * 16u + c];
+            ok = ok && (mbs[e] == mbs_ref[e]);
+        }
+    }
+
     // Uniform exit on layout mismatch so coopMatMulAdd never consumes a
     // partially initialized matrix.
     if (!subgroupAll(ok)) {
@@ -94,6 +110,23 @@ void main() {
                 ref += int(probe_a[r * 16u + k]) * int(probe_b[k * 16u + c]);
             }
             ok = ok && (mc[e] == ref) && (probe_c[r * 16u + c] == ref);
+        }
+    }
+    barrier();
+
+    MatC_i32 mcs = coopMatMulAdd(ma, mbs, MatC_i32(0));
+    ok = ok && (mcs.length() == 8);
+    coopMatStore(mcs, probe_c, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    if (ok) {
+        [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+            uint r = lr + (e >> 2u);
+            uint c = lc + (e & 3u);
+            int ref = 0;
+            for (uint k = 0u; k < 16u; ++k) {
+                ref += int(probe_a[r * 16u + k]) * int(probe_bs[k * 16u + c]);
+            }
+            ok = ok && (mcs[e] == ref) && (probe_c[r * 16u + c] == ref);
         }
     }
 

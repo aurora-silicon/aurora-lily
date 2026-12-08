@@ -10,4 +10,4 @@ pub mod schema;
 pub mod tokenizer;
 
 pub use config::Config;
-pub use model::{Gemma4Model, Gemma4State, Logits, Scratch};
+pub use model::{Gemma4Model, Gemma4State, Logits, MediaSpan, Scratch};

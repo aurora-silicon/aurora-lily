@@ -54,6 +54,7 @@ pub fn embed(
         GgmlType::Q5K => "gemma4_embed_q5_k",
         GgmlType::Q6K => "gemma4_embed_q6_k",
         GgmlType::Q4K => "gemma4_embed_q4_k",
+        GgmlType::Bf16 => "gemma4_embed_bf16",
         other => anyhow::bail!("no Gemma embedding over {other:?}"),
     };
     let tasks = table.cols / 32;
@@ -213,10 +214,11 @@ pub fn qkv(
     )
 }
 
-/// [`qkv`] of queries only (the draft model's, which reads the target's
-/// caches): per-head RMSNorm with `q_norm` and RoPE to `pos` of one row.
+/// [`qkv`] of queries only (the draft model's and KV-shared layers', which
+/// read another layer's caches): per-head RMSNorm with `q_norm` and RoPE of
+/// `m` rows at positions `pos0..`.
 #[allow(clippy::too_many_arguments)]
-pub fn qkv_queries(
+pub fn qkv_queries_batch(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     a: &AttnShape<'_>,
@@ -224,15 +226,15 @@ pub fn qkv_queries(
     q_norm: &Tensor,
     freq_factors: Option<&Tensor>,
     q_out: &Tensor,
-    pos: usize,
+    pos0: usize,
+    m: usize,
     base: f32,
     eps: f32,
 ) -> Result<()> {
-    ensure!(a.kv_heads == 0, "queries only");
     let d = a.head_dim;
     ensure!(d == 256 || d == 512, "head width {d}");
     check_f32(&[q, q_norm, q_out])?;
-    ensure!(q.numel() >= a.heads * d && q_out.numel() >= a.heads * d, "queries");
+    ensure!(q.numel() >= m * a.heads * d && q_out.numel() >= m * a.heads * d, "queries");
     let name = if d == 256 { "gemma4_qkv_256" } else { "gemma4_qkv_512" };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -252,25 +254,62 @@ pub fn qkv_queries(
             &u32_bytes(d),
             &u32_bytes(a.heads),
             &u32_bytes(0),
-            &u32_bytes(pos),
+            &u32_bytes(pos0),
             &u32_bytes(1),
             &f32_bytes(base),
             &u32_bytes(usize::from(freq_factors.is_some())),
             &f32_bytes(eps),
             &u32_bytes(0),
             &u32_bytes(0),
+            &u32_bytes(a.k_rot),
         ],
         Grid::Threadgroups {
-            groups: (a.heads.div_ceil(8), 1, 1),
+            groups: (a.heads.div_ceil(8), m, 1),
             threadgroup: (256, 1, 1),
         },
     )
 }
 
+/// [`qkv_queries_batch`] for one row (the draft model's).
+#[allow(clippy::too_many_arguments)]
+pub fn qkv_queries(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &AttnShape<'_>,
+    q: &Tensor,
+    q_norm: &Tensor,
+    freq_factors: Option<&Tensor>,
+    q_out: &Tensor,
+    pos: usize,
+    base: f32,
+    eps: f32,
+) -> Result<()> {
+    ensure!(a.kv_heads == 0, "queries only");
+    qkv_queries_batch(ctx, pass, a, q, q_norm, freq_factors, q_out, pos, 1, base, eps)
+}
+
 /// Chunks of keys the decode attention of rows at `pos0..pos0 + m` takes.
 pub fn attn_chunks(a: &AttnShape<'_>, pos0: usize, m: usize) -> usize {
-    let keys = pos0 + m;
-    let keys = if a.window > 0 { keys.min(a.window) } else { keys };
+    attn_chunks_kmax(a, pos0, m, 0)
+}
+
+/// [`attn_chunks`] with optional non-causal upper bound `k_max` (`0`: causal).
+pub fn attn_chunks_kmax(a: &AttnShape<'_>, pos0: usize, m: usize, k_max: usize) -> usize {
+    let hi = if k_max > 0 { k_max.max(pos0 + m) } else { pos0 + m };
+    let keys = if a.window > 0 {
+        // Non-causal row at pos0 can attend up to min(hi, pos0 + window),
+        // and back to pos0 + 1 - window -> at most 2 * window - 1 keys.
+        if k_max > 0 {
+            let max_span = hi.min(pos0 + m - 1 + a.window).saturating_sub(
+                if pos0 + 1 > a.window { pos0 + 1 - a.window } else { 0 },
+            );
+            max_span.max(1)
+        } else {
+            hi.min(a.window)
+        }
+    } else {
+        hi
+    };
     keys.div_ceil(ATTN_CHUNK)
 }
 
@@ -315,6 +354,26 @@ pub fn attention_q8x(
     small_rows: usize,
     q8: Option<(&Tensor, &Tensor)>,
 ) -> Result<()> {
+    attention_q8x_kmax(ctx, pass, a, q, partial, heads, pos0, m, small_rows, q8, 0)
+}
+
+/// [`attention_q8x`] with optional non-causal upper key bound `k_max`
+/// (`0` = causal; `> 0` = non-causal attention up to `k_max` exclusive,
+/// clamped to the sliding window when `a.window > 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_q8x_kmax(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &AttnShape<'_>,
+    q: &Tensor,
+    partial: &Tensor,
+    heads: &Tensor,
+    pos0: usize,
+    m: usize,
+    small_rows: usize,
+    q8: Option<(&Tensor, &Tensor)>,
+    k_max: usize,
+) -> Result<()> {
     check_f32(&[q, partial, heads])?;
     ensure!(q8.is_none() || m <= small_rows, "int8 heads of a prompt run");
     a.check_caches()?;
@@ -324,10 +383,12 @@ pub fn attention_q8x(
         "attention rows"
     );
     // Keys a row needs must still be in the cache.
+    let end_pos = k_max.max(pos0 + m);
     if a.window > 0 {
-        ensure!(a.ring >= a.window + m - 1, "ring of {} for {m} rows", a.ring);
+        let span = end_pos - pos0;
+        ensure!(a.ring >= a.window + span - 1, "ring of {} for {span} rows", a.ring);
     } else {
-        ensure!(a.ring >= pos0 + m, "cache of {} for position {}", a.ring, pos0 + m);
+        ensure!(a.ring >= end_pos, "cache of {} for position {}", a.ring, end_pos);
     }
     if m > small_rows {
         // On the matrix units (gemma4_attn.comp): sixteen rows of a KV
@@ -372,6 +433,7 @@ pub fn attention_q8x(
                 &u32_bytes(a.window),
                 &u32_bytes(m),
                 &u32_bytes(a.k_rot),
+                &u32_bytes(k_max),
             ],
             grid,
         );
@@ -384,7 +446,7 @@ pub fn attention_q8x(
         u32_bytes(a.ring),
         u32_bytes(a.window),
     ];
-    let chunks = attn_chunks(a, pos0, m);
+    let chunks = attn_chunks_kmax(a, pos0, m, k_max);
     // gemma4_attn_combine holds a row's chunk weights in threadgroup memory.
     ensure!(chunks <= 1024, "attention over {chunks} chunks");
     ensure!(
@@ -397,11 +459,11 @@ pub fn attention_q8x(
         SOURCE,
         MslVersion::V3_1,
     )?;
-    let (cb, kr) = (u32_bytes(chunks), u32_bytes(a.k_rot));
+    let (cb, kr, km) = (u32_bytes(chunks), u32_bytes(a.k_rot), u32_bytes(k_max));
     let params: Vec<&[u8]> = common
         .iter()
         .map(|b| b.as_slice())
-        .chain([cb.as_slice(), kr.as_slice()])
+        .chain([cb.as_slice(), kr.as_slice(), km.as_slice()])
         .collect();
     pass.dispatch_at(
         &pipeline,
@@ -537,6 +599,7 @@ pub fn moe_gate_up_q8x(
         GgmlType::Q4K => "gemma4_moe_gate_up_q4_k",
         GgmlType::Iq2Xxs => "gemma4_moe_gate_up_iq2_xxs",
         GgmlType::Iq2S => "gemma4_moe_gate_up_iq2_s",
+        GgmlType::Bf16 => "gemma4_moe_gate_up_bf16",
         other => anyhow::bail!("no Gemma expert gate/up over {other:?}"),
     };
     // On a G16 GPU (an M4) IQ2_XXS takes the G16 kernel.
@@ -595,6 +658,9 @@ pub fn moe_down(
     let name = match down.ty {
         GgmlType::Q8_0 => "gemma4_moe_down_q8_0",
         GgmlType::Iq4Nl => "gemma4_moe_down_iq4_nl",
+        GgmlType::Q5_0 => "gemma4_moe_down_q5_0",
+        GgmlType::Q5_1 => "gemma4_moe_down_q5_1",
+        GgmlType::Bf16 => "gemma4_moe_down_bf16",
         other => anyhow::bail!("no Gemma expert down over {other:?}"),
     };
     // IQ4_NL tasks are pairs of 32-value blocks read as 4-byte words.
@@ -887,13 +953,23 @@ pub fn moe_grouped(
                 (GgmlType::Iq2Xxs, true) => "gemma4_gemm_moe_iq2_xxs",
                 (GgmlType::Iq2S, true) => "gemma4_gemm_moe_iq2_s",
                 (GgmlType::Q5K, true) => "gemma4_gemm_moe_q5_k",
+                (GgmlType::Q6K, true) => "gemma4_gemm_moe_q6_k",
+                (GgmlType::Q4K, true) => "gemma4_gemm_moe_q4_k",
                 (GgmlType::Iq4Nl, true) => "gemma4_gemm_moe_iq4_nl",
+                (GgmlType::Q5_0, true) => "gemma4_gemm_moe_q5_0",
+                (GgmlType::Q5_1, true) => "gemma4_gemm_moe_q5_1",
                 (GgmlType::Q8_0, true) => "gemma4_gemm_moe_q8_0",
+                (GgmlType::Bf16, true) => "gemma4_gemm_moe_bf16",
                 (GgmlType::Iq2Xxs, false) => "sgemm_moe_iq2_xxs",
                 (GgmlType::Iq2S, false) => "sgemm_moe_iq2_s",
                 (GgmlType::Q5K, false) => "sgemm_moe_q5_k",
+                (GgmlType::Q6K, false) => "sgemm_moe_q6_k",
+                (GgmlType::Q4K, false) => "sgemm_moe_q4_k",
                 (GgmlType::Iq4Nl, false) => "sgemm_moe_iq4_nl",
+                (GgmlType::Q5_0, false) => "sgemm_moe_q5_0",
+                (GgmlType::Q5_1, false) => "sgemm_moe_q5_1",
                 (GgmlType::Q8_0, false) => "sgemm_moe_q8_0",
+                (GgmlType::Bf16, false) => "sgemm_moe_bf16",
                 (other, _) => anyhow::bail!("no grouped Gemma expert GEMM over {other:?}"),
             };
             let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
@@ -1255,6 +1331,165 @@ pub fn softcap(
         &[x.binding()],
         &[&f32_bytes(c)],
         Grid::Threads { grid: (n, 1, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// Dense attention end + FFN input norm: `r = rmsnorm(a) * w_post + x`,
+/// `n1 = rmsnorm(r) * w_ffn`.
+#[allow(clippy::too_many_arguments)]
+pub fn post_attn_dense(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    w_post: &Tensor,
+    x: &Tensor,
+    r: &Tensor,
+    w_ffn: &Tensor,
+    n1: &Tensor,
+    m: usize,
+    n: usize,
+    eps: f32,
+) -> Result<()> {
+    check_f32(&[a, w_post, x, r, w_ffn, n1])?;
+    ensure!(
+        a.numel() >= m * n && x.numel() >= m * n && r.numel() >= m * n && n1.numel() >= m * n,
+        "post_attn_dense of {m} x {n}"
+    );
+    let threads = row_threads(n)?;
+    let pipeline = ctx.pipeline("gemma4_post_attn_dense", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            a.binding(),
+            w_post.binding(),
+            x.binding(),
+            r.binding(),
+            w_ffn.binding(),
+            n1.binding(),
+        ],
+        &[&u32_bytes(n), &f32_bytes(eps)],
+        Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (threads, 1, 1) },
+    )
+}
+
+/// Dense FFN residual before PLE: `out = rmsnorm(f) * w + r`.
+#[allow(clippy::too_many_arguments)]
+pub fn ffn_residual(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    f: &Tensor,
+    w: &Tensor,
+    r: &Tensor,
+    out: &Tensor,
+    m: usize,
+    n: usize,
+    eps: f32,
+) -> Result<()> {
+    check_f32(&[f, w, r, out])?;
+    ensure!(
+        f.numel() >= m * n && r.numel() >= m * n && out.numel() >= m * n,
+        "ffn_residual of {m} x {n}"
+    );
+    let threads = row_threads(n)?;
+    let pipeline = ctx.pipeline("gemma4_ffn_residual", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[f.binding(), w.binding(), r.binding(), out.binding()],
+        &[&u32_bytes(n), &f32_bytes(eps)],
+        Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (threads, 1, 1) },
+    )
+}
+
+/// Per-layer embedding combine + transpose:
+/// `ple_out[il, row, d] = rmsnorm(ple_proj[row, il, :], eps_proj) * (proj_norm[d] / sqrt(2)) + ple_tok[row, il, d]`.
+#[allow(clippy::too_many_arguments)]
+pub fn ple_combine(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    ple_proj: &Tensor,
+    ple_tok: &Tensor,
+    proj_norm: &Tensor,
+    ple_out: &Tensor,
+    n_layer: usize,
+    ple_dim: usize,
+    m: usize,
+    eps_proj: f32,
+) -> Result<()> {
+    check_f32(&[ple_proj, ple_tok, proj_norm, ple_out])?;
+    ensure!(
+        ple_dim > 0 && ple_dim <= 1024 && ple_dim.is_multiple_of(4),
+        "ple_dim {ple_dim}"
+    );
+    let total = m * n_layer * ple_dim;
+    ensure!(
+        ple_proj.numel() >= total
+            && ple_tok.numel() >= total
+            && proj_norm.numel() >= ple_dim
+            && ple_out.numel() >= total,
+        "ple_combine buffers too small for {m} x {n_layer} x {ple_dim}"
+    );
+    let threads = row_threads(ple_dim)?;
+    let pipeline = ctx.pipeline("gemma4_ple_combine", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            ple_proj.binding(),
+            ple_tok.binding(),
+            proj_norm.binding(),
+            ple_out.binding(),
+        ],
+        &[
+            &u32_bytes(n_layer),
+            &u32_bytes(ple_dim),
+            &u32_bytes(m),
+            &f32_bytes(eps_proj),
+        ],
+        Grid::Threadgroups { groups: (n_layer, m, 1), threadgroup: (threads, 1, 1) },
+    )
+}
+
+/// In-place `g[i] = gelu(g[i]) * ple[i]` over `n` floats.
+pub fn ple_gate_mul(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    g: &Tensor,
+    ple: &Tensor,
+    n: usize,
+) -> Result<()> {
+    check_f32(&[g, ple])?;
+    ensure!(g.numel() >= n && ple.numel() >= n, "ple_gate_mul of {n}");
+    let pipeline = ctx.pipeline("gemma4_ple_gate_mul", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[g.binding(), ple.binding()],
+        &[],
+        Grid::Threads { grid: (n, 1, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
+/// Scatters F32 multimodal soft tokens `[n_soft, h]` into `x [m, h]` at `dst_rows`.
+#[allow(clippy::too_many_arguments)]
+pub fn scatter_soft(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    soft: &Tensor,
+    dst_rows: &Tensor,
+    x: &Tensor,
+    h: usize,
+    n_soft: usize,
+) -> Result<()> {
+    if n_soft == 0 {
+        return Ok(());
+    }
+    check_f32(&[soft, x])?;
+    ensure!(dst_rows.dtype() == DType::U32 && dst_rows.numel() >= n_soft);
+    ensure!(h > 0 && h.is_multiple_of(4) && soft.numel() >= n_soft * h);
+    let pipeline = ctx.pipeline("gemma4_scatter_soft", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[soft.binding(), dst_rows.binding(), x.binding()],
+        &[&u32_bytes(h), &u32_bytes(n_soft)],
+        Grid::Threadgroups { groups: (n_soft, 1, 1), threadgroup: (128, 1, 1) },
     )
 }
 
