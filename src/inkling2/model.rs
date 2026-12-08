@@ -1630,27 +1630,56 @@ impl Inkling2Model {
                             sc.attn_in[j].view(0, &[rows, h])?
                         };
                         let msg_j = sc.msg_out.view(j * row_elems, &[rows, h])?;
-                        ik::ctrl_concat_norm(
+                        let mut fused_down = false;
+                        #[cfg(target_os = "linux")]
+                        if ik::ctrl_down_prefill_bf16_m8_supported(
                             ctx,
-                            cp,
+                            &lc.ctrl[j].down,
                             &cur_j,
                             &msg_j,
-                            &sc.ctrl_cat,
-                            rows,
-                            h,
-                            1e-6,
-                        )?;
-                        cp.memory_barrier()?;
-                        linear_bx(
-                            ctx,
-                            cp,
-                            &lc.ctrl[j].down,
-                            &sc.ctrl_cat,
-                            sc.xb.as_ref(),
                             &sc.ctrl_mid,
                             rows,
-                        )?;
-                        cp.memory_barrier()?;
+                            h,
+                            rank,
+                        ) {
+                            ik::ctrl_down_prefill_bf16_m8(
+                                ctx,
+                                cp,
+                                &cur_j,
+                                &msg_j,
+                                &lc.ctrl[j].down,
+                                &sc.ctrl_mid,
+                                rows,
+                                h,
+                                rank,
+                                1e-6,
+                            )?;
+                            cp.memory_barrier()?;
+                            fused_down = true;
+                        }
+                        if !fused_down {
+                            ik::ctrl_concat_norm(
+                                ctx,
+                                cp,
+                                &cur_j,
+                                &msg_j,
+                                &sc.ctrl_cat,
+                                rows,
+                                h,
+                                1e-6,
+                            )?;
+                            cp.memory_barrier()?;
+                            linear_bx(
+                                ctx,
+                                cp,
+                                &lc.ctrl[j].down,
+                                &sc.ctrl_cat,
+                                sc.xb.as_ref(),
+                                &sc.ctrl_mid,
+                                rows,
+                            )?;
+                            cp.memory_barrier()?;
+                        }
                         linear_multi_bx(
                             ctx,
                             cp,
@@ -2781,27 +2810,56 @@ impl Inkling2Model {
                     )?;
                     cp.memory_barrier()?;
                 } else {
-                    ik::ctrl_concat_norm(
+                    let mut fused_down = false;
+                    #[cfg(target_os = "linux")]
+                    if ik::ctrl_down_prefill_bf16_m8_supported(
                         ctx,
-                        cp,
+                        &lc.ctrl[3].down,
                         &sc.ffn_normed,
                         &msg_ffn,
-                        &sc.ctrl_cat,
-                        rows,
-                        h,
-                        1e-6,
-                    )?;
-                    cp.memory_barrier()?;
-                    linear_bx(
-                        ctx,
-                        cp,
-                        &lc.ctrl[3].down,
-                        &sc.ctrl_cat,
-                        sc.xb.as_ref(),
                         &sc.ctrl_mid,
                         rows,
-                    )?;
-                    cp.memory_barrier()?;
+                        h,
+                        rank,
+                    ) {
+                        ik::ctrl_down_prefill_bf16_m8(
+                            ctx,
+                            cp,
+                            &sc.ffn_normed,
+                            &msg_ffn,
+                            &lc.ctrl[3].down,
+                            &sc.ctrl_mid,
+                            rows,
+                            h,
+                            rank,
+                            1e-6,
+                        )?;
+                        cp.memory_barrier()?;
+                        fused_down = true;
+                    }
+                    if !fused_down {
+                        ik::ctrl_concat_norm(
+                            ctx,
+                            cp,
+                            &sc.ffn_normed,
+                            &msg_ffn,
+                            &sc.ctrl_cat,
+                            rows,
+                            h,
+                            1e-6,
+                        )?;
+                        cp.memory_barrier()?;
+                        linear_bx(
+                            ctx,
+                            cp,
+                            &lc.ctrl[3].down,
+                            &sc.ctrl_cat,
+                            sc.xb.as_ref(),
+                            &sc.ctrl_mid,
+                            rows,
+                        )?;
+                        cp.memory_barrier()?;
+                    }
                     linear_multi_bx(
                         ctx,
                         cp,

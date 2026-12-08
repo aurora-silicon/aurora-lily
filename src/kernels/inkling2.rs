@@ -258,6 +258,101 @@ pub fn ctrl_concat_norm(
     )
 }
 
+/// Whether [`ctrl_down_prefill_bf16_m8`] can fuse `ctrl_concat_norm` and the
+/// BF16 `w_down` projection on 8x8x8 native BF16 cooperative matrices
+/// (`vulkan/inkling2_ctrl_down_m8.comp`).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn ctrl_down_prefill_bf16_m8_supported(
+    ctx: &MetalContext,
+    w_down: &QWeight,
+    cur: &Tensor,
+    msg: &Tensor,
+    mid: &Tensor,
+    rows: usize,
+    h: usize,
+    rank: usize,
+) -> bool {
+    !ctx.matrix_units()
+        && ctx.matrix8_bf16()
+        && ctx.max_workgroup_invocations() >= 256
+        && rows > 0
+        && h > 0
+        && h.is_multiple_of(64)
+        && rank > 0
+        && w_down.ty == GgmlType::Bf16
+        && w_down.rows == rank
+        && w_down.cols == h * 2
+        && w_down.row_bytes == h * 4
+        && cur.dtype() == DType::F32
+        && msg.dtype() == DType::F32
+        && mid.dtype() == DType::F32
+        && cur.binding().1.is_multiple_of(4)
+        && msg.binding().1.is_multiple_of(4)
+        && mid.binding().1.is_multiple_of(4)
+}
+
+/// Fused single-pass prefill loop controller concat-RMSNorm + BF16 `w_down`
+/// projection on 8x8x8 BF16 cooperative matrices (`inkling2_ctrl_down_prefill_bf16_m8`),
+/// eliminating the `[rows, 2 * h]` F32 `ctrl_cat` DRAM round-trip.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn ctrl_down_prefill_bf16_m8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    cur: &Tensor,
+    msg: &Tensor,
+    w_down: &QWeight,
+    mid: &Tensor,
+    rows: usize,
+    h: usize,
+    rank: usize,
+    eps: f32,
+) -> Result<()> {
+    ensure!(
+        ctrl_down_prefill_bf16_m8_supported(ctx, w_down, cur, msg, mid, rows, h, rank),
+        "ctrl_down_prefill_bf16_m8 unsupported shape/device"
+    );
+    let need_rh = rows
+        .checked_mul(h)
+        .ok_or_else(|| anyhow::anyhow!("ctrl_down_prefill_bf16_m8 rows*h overflow"))?;
+    let need_rr = rows
+        .checked_mul(rank)
+        .ok_or_else(|| anyhow::anyhow!("ctrl_down_prefill_bf16_m8 rows*rank overflow"))?;
+    let need_w = rank
+        .checked_mul(w_down.row_bytes)
+        .ok_or_else(|| anyhow::anyhow!("ctrl_down_prefill_bf16_m8 weight bytes overflow"))?;
+    ensure!(cur.numel() >= need_rh && msg.numel() >= need_rh);
+    ensure!(mid.numel() >= need_rr);
+    ensure!(w_down.t.byte_len() >= need_w);
+    ensure!(
+        u32::try_from(rows).is_ok()
+            && u32::try_from(h).is_ok()
+            && u32::try_from(rank).is_ok()
+            && u32::try_from(w_down.row_bytes).is_ok(),
+        "ctrl_down_prefill_bf16_m8 dimensions exceed u32"
+    );
+    crate::kernels::ensure_disjoint(mid, cur, "ctrl_down_prefill_bf16_m8 cur")?;
+    crate::kernels::ensure_disjoint(mid, msg, "ctrl_down_prefill_bf16_m8 msg")?;
+    crate::kernels::ensure_disjoint(mid, &w_down.t, "ctrl_down_prefill_bf16_m8 w_down")?;
+    let p = ctx.pipeline("inkling2_ctrl_down_prefill_bf16_m8", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[cur.binding(), msg.binding(), w_down.t.binding(), mid.binding()],
+        &[
+            &u32_bytes(rows),
+            &u32_bytes(h),
+            &u32_bytes(rank),
+            &u32_bytes(w_down.row_bytes),
+            &f32_bytes(eps),
+        ],
+        Grid::Threadgroups {
+            groups: (rank.div_ceil(64), rows.div_ceil(32), 1),
+            threadgroup: (256, 1, 1),
+        },
+    )
+}
+
 /// Fused F32/BF16 loop controller concat-norm + down-projection (`[rows, rank]`).
 /// Loads each `W_down` weight vector ONCE across all `rows <= 8` tokens.
 #[allow(clippy::too_many_arguments)]
@@ -1668,7 +1763,7 @@ fn attention_m8_inner(
     ensure!(
         !ctx.matrix_units()
             && ctx.matrix8_f16()
-            && ctx.max_workgroup_invocations() >= 128,
+            && ctx.max_workgroup_invocations() >= 256,
         "inkling2_attn_m8 requires 8x8x8 FP16 cooperative matrices and >= 128 workgroup invocations"
     );
     ensure!(!is_swa || slots >= 64, "inkling2_attn_m8 requires slots >= 64 for SWA");
