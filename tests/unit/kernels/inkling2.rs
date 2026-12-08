@@ -3901,3 +3901,142 @@ fn ctrl_down_prefill_bf16_m8_matches_unfused() {
         assert_close(&got, &unfused, tol, tol);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn moe_grouped_sgemm_gu_situ_m8_covers_narrow_multi_chunk_and_overflow() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_f16() || ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x6051_7008);
+    let (ne, k_exp, h, ff) = (4usize, 1usize, 256usize, 128usize);
+    let (beta, lb) = (4.0f32, 25.0f32);
+    // Assign uneven counts to the 4 experts so every chunk branch runs in one pass:
+    // e=0: 5 rows (tiny_m <= 8), e=1: 13 rows (narrow_m 9..16),
+    // e=2: 23 rows (17..32), e=3: 37 rows (> 32 multi-chunk when tile_rows=64).
+    let counts = [5usize, 13, 23, 37];
+    let rows: usize = counts.iter().sum();
+    let mut exp_ids = Vec::with_capacity(rows);
+    for (e, &c) in counts.iter().enumerate() {
+        exp_ids.extend(std::iter::repeat_n(e as u32, c));
+    }
+    let exp_w = vec![1.0f32; rows];
+    let tids = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&exp_ids), &[rows], DType::U32)
+        .unwrap();
+    let tw = Tensor::from_f32(&ctx, &exp_w, &[rows]).unwrap();
+
+    for (ty, with_scale, force_overflow, small_tiles) in [
+        (GgmlType::Nvfp4, true, false, false),
+        (GgmlType::Nvfp4, false, true, true),
+        (GgmlType::Q8_0, true, false, true),
+        (GgmlType::Q8_0, false, true, false),
+    ] {
+        let gu_raw = random_moe_m8_blocks(&mut rng, ty, ne * 2 * ff * h);
+        let dn_raw = random_moe_m8_blocks(&mut rng, ty, ne * h * ff);
+        let mut gu_f32 = vec![0.0f32; ne * 2 * ff * h];
+        let mut dn_f32 = vec![0.0f32; ne * h * ff];
+        dequantize(ty, &gu_raw, &mut gu_f32).unwrap();
+        dequantize(ty, &dn_raw, &mut dn_f32).unwrap();
+        let w_gu = QWeight::from_bytes(&ctx, &gu_raw, ty, h, ne * 2 * ff).unwrap();
+        let w_dn = QWeight::from_bytes(&ctx, &dn_raw, ty, ff, ne * h).unwrap();
+
+        let mut x = f32s(&mut rng, rows * h, -0.4, 0.4);
+        if force_overflow {
+            // Trigger FP16 range overflow on every row of e=0 and e=3 so every chunk
+            // of both experts deterministically exercises exact FP32 replay regardless
+            // of parallel glm53_moe_group bucketing order.
+            for r in 0..rows {
+                if exp_ids[r] == 0 || exp_ids[r] == 3 {
+                    x[r * h] = 80_000.0;
+                    x[r * h + 1] = -80_000.0;
+                }
+            }
+        }
+        let gu_sc = f32s(&mut rng, ne, 0.5, 1.5);
+        let tx = Tensor::from_f32(&ctx, &x, &[rows, h]).unwrap();
+        let t_gsc = Tensor::from_f32(&ctx, &gu_sc, &[ne]).unwrap();
+        let t_pairs = Tensor::zeros(&ctx, &[rows], DType::U32).unwrap();
+        // When small_tiles=true, cap tiles buffer below 3*(ceil(rows/32)+ne) so
+        // moe_grouped_sgemm selects tile_rows=64 and exercises >32 multi-chunking.
+        let tile_cap = if small_tiles {
+            rows.div_ceil(64) + ne
+        } else {
+            rows.div_ceil(32) + ne
+        };
+        let t_tiles = Tensor::zeros(&ctx, &[3 * tile_cap], DType::U32).unwrap();
+        let t_ntiles = Tensor::zeros(&ctx, &[12], DType::U32).unwrap();
+        let t_situ = Tensor::zeros(&ctx, &[rows, ff], DType::F32).unwrap();
+        let t_down = Tensor::zeros(&ctx, &[rows, h], DType::F32).unwrap();
+        let t_out = Tensor::zeros(&ctx, &[rows, h], DType::F32).unwrap();
+
+        run(&ctx, |p| {
+            moe_grouped_sgemm(
+                &ctx,
+                p,
+                &tx,
+                &w_gu,
+                with_scale.then_some(&t_gsc),
+                &w_dn,
+                None,
+                &tids,
+                &tw,
+                &t_pairs,
+                &t_tiles,
+                &t_ntiles,
+                &t_situ,
+                &t_down,
+                &t_out,
+                rows,
+                h,
+                ff,
+                ne,
+                k_exp,
+                beta,
+                lb,
+            )
+            .unwrap();
+        });
+
+        let hf = |v: f32| half::f16::from_f32(v.clamp(-65504.0, 65504.0)).to_f32();
+        let xh: Vec<f32> = x.iter().map(|&v| hf(v)).collect();
+        let guh: Vec<f32> = gu_f32.iter().map(|&v| hf(v)).collect();
+        let dnh: Vec<f32> = dn_f32.iter().map(|&v| hf(v)).collect();
+        let mut want = vec![0.0f32; rows * h];
+        for r in 0..rows {
+            let e = exp_ids[r] as usize;
+            let sc = if with_scale { gu_sc[e] } else { 1.0 };
+            let ovf_chunk = force_overflow && (e == 0 || e == 3);
+            let xr = if ovf_chunk { &x[r * h..(r + 1) * h] } else { &xh[r * h..(r + 1) * h] };
+            let gu_src = if ovf_chunk { &gu_f32 } else { &guh };
+            let mut mid = vec![0.0f32; ff];
+            for f in 0..ff {
+                let g: f32 = gu_src[((e * 2 * ff + f) * h)..][..h]
+                    .iter()
+                    .zip(xr)
+                    .map(|(&a, &b)| a * b)
+                    .sum::<f32>()
+                    * sc;
+                let u: f32 = gu_src[((e * 2 * ff + ff + f) * h)..][..h]
+                    .iter()
+                    .zip(xr)
+                    .map(|(&a, &b)| a * b)
+                    .sum::<f32>()
+                    * sc;
+                let act = beta * (g / beta).tanh() / (1.0 + (-g).exp());
+                let lin = lb * (u / lb).tanh();
+                mid[f] = half::f16::from_f32(act * lin).to_f32();
+            }
+            for o in 0..h {
+                want[r * h + o] = dnh[((e * h + o) * ff)..][..ff]
+                    .iter()
+                    .zip(&mid)
+                    .map(|(&a, &b)| a * b)
+                    .sum();
+            }
+        }
+        let got = t_out.to_f32().unwrap();
+        assert!(got.iter().all(|v| v.is_finite()), "non-finite output for {ty:?}");
+        assert_close(&got, &want, 2e-2, 2e-2);
+    }
+}

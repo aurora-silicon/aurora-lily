@@ -2284,6 +2284,15 @@ fn sgemm_moe_m8_x16_name(ty: GgmlType) -> Option<&'static str> {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn sgemm_moe_gu_situ_m8_name(ty: GgmlType) -> Option<&'static str> {
+    Some(match ty {
+        GgmlType::Nvfp4 => "sgemm_moe_gu_situ_nvfp4_m8",
+        GgmlType::Q8_0 => "sgemm_moe_gu_situ_q8_0_m8",
+        _ => return None,
+    })
+}
+
 /// Grouped MoE for prompt prefill on GPUs without 16x16 matrix units (Apple M4 / G16):
 /// groups routed pairs by expert with `glm53_moe_group` (32-row tiles when
 /// using 8x8x8 cooperative-matrix `_m8` kernels and `tiles` has capacity, else
@@ -2367,58 +2376,111 @@ pub fn moe_grouped_sgemm(
     )?;
     pass.memory_barrier()?;
 
-    let p_gu = ctx.pipeline(gu_name, SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &p_gu,
-        &[
-            x.binding(),
-            gate_up.t.binding(),
-            down_out.binding(),
-            pairs.binding(),
-            tiles.binding(),
-            tile_count.binding(),
-        ],
-        &[
-            &u32_bytes(2 * ff),
-            &u32_bytes(h),
-            &u32_bytes(gate_up.row_bytes),
-            &u32_bytes(k_exp.trailing_zeros() as usize),
-        ],
-        Grid::Threadgroups {
-            groups: ((2 * ff).div_ceil(128), max_tiles, 1),
-            threadgroup: (256, 1, 1),
-        },
-    )?;
-    pass.memory_barrier()?;
-
-    if use_situ_f16 {
-        situ_f16(
-            ctx,
-            pass,
-            down_out,
-            exp_ids,
-            gate_up_scale,
-            situ_out,
-            total_pairs,
-            ff,
-            beta,
-            linear_beta,
-        )?;
+    #[cfg(target_os = "linux")]
+    let fused_gu_situ = if use_situ_f16
+        && x.dtype() == DType::F32
+        && situ_out.binding().1.is_multiple_of(4)
+        && gate_up_scale.is_none_or(|s| s.dtype() == DType::F32 && s.numel() >= n_expert)
+        && crate::kernels::ensure_disjoint(situ_out, x, "moe_grouped_sgemm_gu_situ").is_ok()
+        && crate::kernels::ensure_disjoint(situ_out, &gate_up.t, "moe_grouped_sgemm_gu_situ")
+            .is_ok()
+        && crate::kernels::ensure_disjoint(situ_out, pairs, "moe_grouped_sgemm_gu_situ").is_ok()
+        && crate::kernels::ensure_disjoint(situ_out, tiles, "moe_grouped_sgemm_gu_situ").is_ok()
+        && crate::kernels::ensure_disjoint(situ_out, tile_count, "moe_grouped_sgemm_gu_situ")
+            .is_ok()
+        && gate_up_scale.is_none_or(|s| {
+            crate::kernels::ensure_disjoint(situ_out, s, "moe_grouped_sgemm_gu_situ").is_ok()
+        })
+    {
+        sgemm_moe_gu_situ_m8_name(gate_up.ty)
     } else {
-        situ(
-            ctx,
-            pass,
-            down_out,
-            exp_ids,
-            gate_up_scale,
-            situ_out,
-            total_pairs,
-            ff,
-            beta,
-            linear_beta,
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let fused_gu_situ: Option<&'static str> = None;
+
+    if let Some(gu_situ_name) = fused_gu_situ {
+        let p_gu = ctx.pipeline(gu_situ_name, SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &p_gu,
+            &[
+                x.binding(),
+                gate_up.t.binding(),
+                situ_out.binding(),
+                pairs.binding(),
+                tiles.binding(),
+                tile_count.binding(),
+                gate_up_scale.unwrap_or(x).binding(),
+            ],
+            &[
+                &u32_bytes(ff),
+                &u32_bytes(h),
+                &u32_bytes(gate_up.row_bytes),
+                &u32_bytes(k_exp.trailing_zeros() as usize),
+                &u32_bytes(usize::from(gate_up_scale.is_some())),
+                &f32_bytes(beta),
+                &f32_bytes(linear_beta),
+            ],
+            Grid::Threadgroups {
+                groups: (ff.div_ceil(64), max_tiles, 1),
+                threadgroup: (256, 1, 1),
+            },
         )?;
+        pass.memory_barrier()?;
+    } else {
+        let p_gu = ctx.pipeline(gu_name, SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &p_gu,
+            &[
+                x.binding(),
+                gate_up.t.binding(),
+                down_out.binding(),
+                pairs.binding(),
+                tiles.binding(),
+                tile_count.binding(),
+            ],
+            &[
+                &u32_bytes(2 * ff),
+                &u32_bytes(h),
+                &u32_bytes(gate_up.row_bytes),
+                &u32_bytes(k_exp.trailing_zeros() as usize),
+            ],
+            Grid::Threadgroups {
+                groups: ((2 * ff).div_ceil(128), max_tiles, 1),
+                threadgroup: (256, 1, 1),
+            },
+        )?;
+        pass.memory_barrier()?;
+
+        if use_situ_f16 {
+            situ_f16(
+                ctx,
+                pass,
+                down_out,
+                exp_ids,
+                gate_up_scale,
+                situ_out,
+                total_pairs,
+                ff,
+                beta,
+                linear_beta,
+            )?;
+        } else {
+            situ(
+                ctx,
+                pass,
+                down_out,
+                exp_ids,
+                gate_up_scale,
+                situ_out,
+                total_pairs,
+                ff,
+                beta,
+                linear_beta,
+            )?;
+        }
+        pass.memory_barrier()?;
     }
-    pass.memory_barrier()?;
 
     let p_dn = ctx.pipeline(dn_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
