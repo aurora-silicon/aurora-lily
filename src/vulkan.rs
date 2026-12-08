@@ -2046,13 +2046,21 @@ struct FileMapping {
 
 impl FileMapping {
     /// Maps `len` bytes of `file` at `offset`, both multiples of the page
-    /// size, and all of them inside the file.
+    /// size, covering only pages backed by the file (including a partial
+    /// final OS page at EOF, which the kernel zero-pads).
     fn new(file: &std::fs::File, offset: u64, len: usize) -> Result<Self> {
         use std::os::fd::AsRawFd;
+        let file_len = file.metadata()?.len();
+        // SAFETY: sysconf has no preconditions.
+        let sys_page = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as u64;
+        let mapped_limit = file_len
+            .checked_add(sys_page - 1)
+            .map(|v| v & !(sys_page - 1))
+            .ok_or_else(|| anyhow!("file length past 2^64"))?;
         let end = offset
             .checked_add(len as u64)
             .ok_or_else(|| anyhow!("mapping past 2^64"))?;
-        ensure!(end <= file.metadata()?.len(), "mapping past the end of the file");
+        ensure!(end <= mapped_limit, "mapping past the end of the file");
         // SAFETY: a new mapping the kernel places; checked below.
         let ptr = unsafe {
             libc::mmap(
@@ -3565,6 +3573,11 @@ impl MetalContext {
         let file = std::fs::File::open(path)
             .with_context(|| format!("opening {} for mapping", path.display()))?;
         if let Some(host) = &self.dev.host_import {
+            let file_len = file.metadata()?.len();
+            let req_end = offset
+                .checked_add(len as u64)
+                .ok_or_else(|| anyhow!("mapped buffer past 2^64"))?;
+            ensure!(req_end <= file_len, "mapping past the end of the file");
             // SAFETY: sysconf has no preconditions.
             let page = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize)
                 .max(host.alignment);

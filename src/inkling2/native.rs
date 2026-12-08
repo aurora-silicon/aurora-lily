@@ -899,6 +899,7 @@ pub(super) fn load_model(ctx: &MetalContext, dir: &Path) -> Result<Inkling2Model
         },
         memory_limit: None,
         fitted_context: None,
+        acquire_reserve: None,
         dspark: None,
         dflash2: None,
         drafts: 0,
