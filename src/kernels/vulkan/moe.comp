@@ -599,6 +599,8 @@ void main() {
     uint e = indices.v[p];
     uint row = tg.x * 2 + hr;
     uint pairs = K / 32, groups = K / GS, ppg = GS / 32;
+    bool ppg_pow2 = (ppg & (ppg - 1u)) == 0u;
+    uint ppg_sh = uint(findLSB(ppg));
     U32x4RO xw = U32x4RO(arg(6));
     uint64_t y = arg(8);
     // The row's place in the stacks as 32-bit indices from their starts (the
@@ -615,7 +617,7 @@ void main() {
     uint xrow = (p / TOPK) * (K / 8);
     precise float ag0 = 0.0, ag1 = 0.0, au0 = 0.0, au1 = 0.0;
     for (uint bp = g; bp < pairs; bp += 16) {
-        uint grp = sat + bp / ppg;
+        uint grp = sat + (ppg_pow2 ? (bp >> ppg_sh) : (bp / ppg));
         uvec4 gw = g_codes.v[wat + bp], uw = u_codes.v[wat + bp];
         float gs = float(g_scales.v[grp]), gb = float(g_biases.v[grp]);
         float us = float(u_scales.v[grp]), ub = float(u_biases.v[grp]);
@@ -662,11 +664,15 @@ void main() {
 // add in the expert-major GEMV's order (the gate/up kernel above): bit-
 // identical to the reference chain. 81 to 73 us per layer at m = 3, 39 to 30
 // at m = 1 (2026-11-10, smallm_moe_timing).
-#ifdef KERNEL_moe_smallm_q4_down_combine
+#if defined(KERNEL_moe_smallm_q4_down_combine) || defined(KERNEL_moe_smallm_q4_down_combine_hc_inject)
 #define SMALLM_DOWN_ROWS 8
 shared float part[MOE_MAX_K * SMALLM_DOWN_ROWS];
 void main() {
+#ifdef KERNEL_moe_smallm_q4_down_combine_hc_inject
+    uint K = arg_u32_ro(10), GS = arg_u32_ro(11), N = arg_u32_ro(12), TOPK = arg_u32_ro(13);
+#else
     uint K = arg_u32_ro(9), GS = arg_u32_ro(10), N = arg_u32_ro(11), TOPK = arg_u32_ro(12);
+#endif
     U32x4RO codes = U32x4RO(arg(0));
     BF16RO scales = BF16RO(arg(1)), biases = BF16RO(arg(2));
     U32x4RO xv = U32x4RO(arg(3));
@@ -726,10 +732,25 @@ void main() {
         uint r = lane;
         precise float combined = 0.0;
         for (uint k = 0; k < TOPK; ++k) combined += scores.v[row * TOPK + k] * part[k * SMALLM_DOWN_ROWS + r];
+        uint64_t at = uint64_t(2) * (uint64_t(row) * uint64_t(N) + uint64_t(row0 + r));
+#ifdef KERNEL_moe_smallm_q4_down_combine_hc_inject
+        precise float gsig = 1.0 / (1.0 + exp(-float(BF16RO(arg(7)).v[row])));
+        precise float v = float(bfloat16_t(combined)) + gsig * float(BF16RO(arg(6) + at).v[0]);
+        float bv = float(bfloat16_t(v));
+        uint G = arg_u32_ro(14);
+        float inv_g = arg_f32_ro(15);
+        BF16RO inj = BF16RO(arg(9) + uint64_t(2) * uint64_t(row) * uint64_t(G));
+        for (uint g = 0u; g < G; ++g) {
+            float logit = float(inj.v[g]) * inv_g;
+            float w_inj = 2.0 / (1.0 + exp(-logit));
+            uint64_t hp = arg(8) + uint64_t(2) * ((uint64_t(row) * uint64_t(G) + uint64_t(g)) * uint64_t(N) + uint64_t(row0 + r));
+            BF16(hp).v[0] = bfloat16_t(fma(bv, w_inj, float(BF16(hp).v[0])));
+        }
+#else
         precise float gsig = 1.0 / (1.0 + exp(-float(BF16(arg(7)).v[row])));
-        uint64_t at = 2 * (uint64_t(row) * N + row0 + r);
         precise float v = float(bfloat16_t(combined)) + gsig * float(BF16(arg(6) + at).v[0]);
         BF16(arg(8) + at).v[0] = bfloat16_t(v);
+#endif
     }
 }
 #endif

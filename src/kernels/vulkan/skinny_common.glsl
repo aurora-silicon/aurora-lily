@@ -30,7 +30,7 @@
 // (`dense_chain_timing`): the 4-bit GDN projections 81.1 to 69.1 us per
 // level (in, 24 MB) and 33.6 to 27.7 (out, 9 MB), the same bits.
 #define SKINNY_LOAD_ROWS(raw, at)                                                             \
-    [[unroll]] for (uint i = 0; i < MB; ++i) raw[i] = U32x4(a).v[(i * K + (at)) / 8];
+    [[unroll]] for (uint i = 0; i < MB; ++i) raw[i] = U32x4RO(a).v[(i * K + (at)) / 8];
 
 #ifdef SKINNY_STAGED
 #ifndef SKINNY_KC
@@ -177,7 +177,7 @@ float skinny_fold(bool sb, float s, float qx, float b, float xs, float acc) {
         }                                                                                     \
         if (NR * MB <= 8) {                                                                   \
             uvec4 w4[NR];                                                                     \
-            [[unroll]] for (uint r = 0; r < NR; ++r) w4[r] = U32x4(arg(0)).v[woff[r] / 4 + (blk)]; \
+            [[unroll]] for (uint r = 0; r < NR; ++r) w4[r] = U32x4RO(arg(0)).v[woff[r] / 4 + (blk)]; \
             [[unroll]] for (uint wi = 0; wi < 4; ++wi) {                                      \
                 uint wv[NR];                                                                  \
                 [[unroll]] for (uint r = 0; r < NR; ++r) wv[r] = w4[r][wi];                   \
@@ -192,11 +192,17 @@ float skinny_fold(bool sb, float s, float qx, float b, float xs, float acc) {
         }                                                                                     \
     }
 
+#ifdef SKINNY_HC_INJECT
+#define SKINNY_Q4_PARAMS 6
+#else
+#define SKINNY_Q4_PARAMS 5
+#endif
+
 void main() {
-    U32 codes = U32(arg(0));
-    BF16 scales = BF16(arg(1)), biases = BF16(arg(2));
+    U32RO codes = U32RO(arg(0));
+    BF16RO scales = BF16RO(arg(1)), biases = BF16RO(arg(2));
     uint64_t a = arg(3), c = arg(4);
-    uint K = arg_u32(5), N = arg_u32(6), GS = arg_u32(7);
+    uint K = arg_u32_ro(SKINNY_Q4_PARAMS), N = arg_u32_ro(SKINNY_Q4_PARAMS + 1), GS = arg_u32_ro(SKINNY_Q4_PARAMS + 2);
     uint lane = thread_index_in_simdgroup;
     uint row0 = (threadgroup_position_in_grid.x * (threads_per_threadgroup.x / 32) + simdgroup_index_in_threadgroup) * RR;
     if (row0 >= N) return; // whole subgroup
@@ -282,6 +288,22 @@ void main() {
         }
     }
     uint out_row = row0 + lane % RR;
-    if (lane < RR * MB && out_row < N) SKINNY_STORE(c, lane / RR, N, out_row, out_sum);
+    if (lane < RR * MB && out_row < N) {
+#ifdef SKINNY_HC_INJECT
+        uint row_m = lane / RR;
+        uint G = arg_u32_ro(SKINNY_Q4_PARAMS + 3);
+        float inv_g = arg_f32_ro(SKINNY_Q4_PARAMS + 4);
+        BF16RO inj = BF16RO(arg(5) + uint64_t(2) * uint64_t(row_m) * uint64_t(G));
+        float bv = float(bfloat16_t(out_sum));
+        for (uint g = 0u; g < G; ++g) {
+            float logit = float(inj.v[g]) * inv_g;
+            float weight = 2.0 / (1.0 + exp(-logit));
+            uint64_t hp = c + uint64_t(2) * ((uint64_t(row_m) * uint64_t(G) + uint64_t(g)) * uint64_t(N) + uint64_t(out_row));
+            BF16(hp).v[0] = bfloat16_t(fma(bv, weight, float(BF16(hp).v[0])));
+        }
+#else
+        SKINNY_STORE(c, lane / RR, N, out_row, out_sum);
+#endif
+    }
 }
 #endif

@@ -2067,3 +2067,113 @@ fn load_latency_probe() {
         }
     }
 }
+
+/// Fused small-M MoE down-combine + `hc_inject_bf16` epilogue (`m = 2..=4`)
+/// matches standalone `moe_smallm_down_combine` followed by `hc_inject_bf16`
+/// bit for bit across aligned and partial output tiles (`H = 256, 260`),
+/// power-of-two and non-power-of-two group sizes (`GS = 64, 96`), and
+/// near-cancellation residual values.
+#[cfg(target_os = "linux")]
+#[test]
+fn moe_down_combine_hc_inject_matches_unfused_bits() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(0x6d6f_6568);
+    let (e, g) = (16usize, 4usize);
+
+    for &(inter, h, top_k, gs) in
+        &[(640usize, 256usize, 10usize, 64usize), (576usize, 260usize, 4usize, 96usize)]
+    {
+        let down = random_q4_stack(&ctx, &mut rng, e * h, inter, gs);
+        for m in [2usize, 3, 4] {
+            let inp = smallm_inputs(&ctx, &mut rng, e, h, h, m, top_k, "random");
+            let s = m * top_k;
+            let ea = Tensor::from_f32_as_bf16(
+                &ctx,
+                &random_vec(&mut rng, s * inter, -1.5, 1.5),
+                &[s, inter],
+            )
+            .expect("ea");
+            let shared_out = Tensor::from_f32_as_bf16(
+                &ctx,
+                &random_vec(&mut rng, m * h, -1.5, 1.5),
+                &[m, h],
+            )
+            .expect("shared_out");
+            let shared_gate = Tensor::from_f32_as_bf16(
+                &ctx,
+                &random_vec(&mut rng, m, -1.0, 1.0),
+                &[m],
+            )
+            .expect("shared_gate");
+            let branch = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("branch");
+
+            // First compute the standalone branch output so we can plant exact
+            // near-cancellation values into `hyper` (sensitive to FMA vs split
+            // multiply-add rounding) alongside random entries.
+            let pass = ctx.begin().expect("pass");
+            moe_smallm_down_combine(
+                &ctx,
+                &pass,
+                &down,
+                h,
+                &ea,
+                &inp.indices,
+                &inp.scores,
+                &shared_out,
+                &shared_gate,
+                &branch,
+                top_k,
+            )
+            .expect("ref down");
+            pass.commit_wait().expect("commit ref");
+
+            let branch_f32 = branch.to_f32().expect("branch f32");
+            let mut hv = random_vec(&mut rng, m * g * h, -2.0, 2.0);
+            let iv = random_vec(&mut rng, m * g, -3.0, 3.0);
+            for row in 0..m {
+                for gg in 0..g {
+                    let logit =
+                        half::bf16::from_f32(iv[row * g + gg]).to_f32() / g as f32;
+                    let w = 2.0f32 / (1.0 + (-logit).exp());
+                    for col in 0..16.min(h) {
+                        hv[(row * g + gg) * h + col] = -branch_f32[row * h + col] * w;
+                    }
+                }
+            }
+            let inj = Tensor::from_f32_as_bf16(&ctx, &iv, &[m, g]).expect("inj");
+            let hyper_ref =
+                Tensor::from_f32_as_bf16(&ctx, &hv, &[m, g * h]).expect("href");
+            let hyper_got =
+                Tensor::from_f32_as_bf16(&ctx, &hv, &[m, g * h]).expect("hgot");
+
+            let pass = ctx.begin().expect("pass");
+            crate::kernels::hc::hc_inject_bf16(
+                &ctx, &pass, &hyper_ref, &branch, &inj, h, g,
+            )
+            .expect("ref inject");
+            moe_smallm_down_combine_hc_inject(
+                &ctx,
+                &pass,
+                &down,
+                h,
+                &ea,
+                &inp.indices,
+                &inp.scores,
+                &shared_out,
+                &shared_gate,
+                &hyper_got,
+                &inj,
+                g,
+                top_k,
+            )
+            .expect("fused down inject");
+            pass.commit_wait().expect("commit");
+
+            assert_eq!(
+                hyper_got.contents(),
+                hyper_ref.contents(),
+                "moe_smallm_down_combine_hc_inject inter={inter} h={h} gs={gs} m={m} differed from unfused"
+            );
+        }
+    }
+}
