@@ -453,8 +453,9 @@ with an external `DFlash2DraftModel` checkpoint such as
   selector-confidence gating (`gate_dflash2_proposals`) trims low-confidence
   verify rows when the trunk runs exact-F32 `m = 1..=8` G16 kernels
   (`LILY_DRAFT_GATE=0` disables); when active, `LanguageModel::self_gating_drafts`
-  skips outer `AdaptiveDepth` throttling so the block drafter always proposes at
-  `max_k` while the cumulative gate picks the optimal per-step verify depth.
+  skips outer `AdaptiveDepth` throttling so neural drafting steps propose at
+  `max_k` (outside verbatim `ContextCopy` streaks that skip neural drafting)
+  while the cumulative gate picks the per-step verify depth.
   All 11 custom GLSL kernels use `LILY_BF16_BITS` with zero `BFloat16TypeKHR`
   or `CooperativeMatrixKHR` capabilities.
 - **Platform & server notes:** Currently Linux Vulkan only (no Metal MSL
@@ -486,12 +487,12 @@ with an external `DFlash2DraftModel` checkpoint such as
     - `pp1024` greedy (`d=5`): DFlash2 **141.1–151.3 tok/s** (`70.8–76.7%` acc)
       vs Dec 7 MTP `137.2 tok/s` (**+2.8–10.3%**).
     - `pp4096` / `pp8192` chat summarization (summarizing the start of a 4K–8K
-      file evicted past DFlash2's trained `W = 2048` sliding window): DFlash2
-      `d=5` runs `129.3–130.2 tok/s` greedy (`103.2–112.4` sampled) vs Dec 7
-      MTP's full-context GDN state at `153.1–154.2 tok/s` greedy (`135.9–145.1`
-      sampled). Empirically extending `sliding_window` to `4096` or `8192`
-      reduces acceptance (`66.5% → 49.8% / 46.7%` at `pp4096`), confirming the
-      checkpoint is strictly trained for `W = 2048`.
+      file evicted past the checkpoint's configured `W = 2048` sliding window):
+      DFlash2 `d=5` runs `129.3–130.2 tok/s` greedy (`103.2–112.4` sampled) vs
+      Dec 7 MTP's full-context GDN state at `153.1–154.2 tok/s` greedy
+      (`135.9–145.1` sampled). Overriding `sliding_window` above the configured
+      `2048` to `4096` or `8192` reduced measured acceptance (`66.5% → 49.8% /
+      46.7%` at `pp4096`, `61.5% → 52.8% / 51.1%` at `pp8192`).
   - `lily-bench --dflash2 <DIR>` defaults `--drafts` to `5` (and rejects
     explicit `--drafts 0`); pass `--mtp-drafts` / `--drafts` explicitly to
     override depth.
