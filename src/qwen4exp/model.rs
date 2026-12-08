@@ -133,7 +133,14 @@ pub(super) enum BatchMode<'p> {
     /// draft head's catch-up over the chunk when the model has one. `vision`
     /// is set for a prompt with images: per-row rotary positions and the
     /// vision rows that replace the placeholders' embeddings.
-    Prefill { draw: Option<Draw<'p>>, vision: Option<&'p PrefillVision<'p>> },
+    Prefill {
+        draw: Option<Draw<'p>>,
+        vision: Option<&'p PrefillVision<'p>>,
+        /// Number of trailing rows of this chunk that still fall inside
+        /// DFlash2's sliding window at the end of the `prefill()` call (0 on
+        /// prefix chunks that will be evicted before generation begins).
+        dflash2_tail: usize,
+    },
     /// Speculative verification: a draw per row (`step0 + row` indexes the
     /// request's draws), recurrent states after each row recorded for
     /// rollback, no draft-head work (that follows once acceptance is known).
@@ -358,6 +365,10 @@ pub struct Qwen4ExpModel {
     /// Whether every trunk layer also stays on bit-exact `m = 1..=8` G16
     /// kernels (allowing automatic draft gating up to 7 drafts).
     pub(super) g16_wide_row_invariant: bool,
+    /// Whether every trunk layer stays on exact-F32 `m = 1..=8` G16 verify
+    /// kernels even on matrix-unit GPUs (M5 Max), allowing row-invariant
+    /// DFlash2 confidence gating up to 7 drafts.
+    pub(super) dflash2_wide_row_invariant: bool,
     /// The attention K/V caches' element format (`--kv-cache`); states and
     /// scratch made after [`Self::set_kv_format`] follow it.
     kv_format: KvFormat,
@@ -2039,8 +2050,10 @@ impl Qwen4ExpModel {
             .filter(|c| c.is_power_of_two() && (256..=PREFILL_CHUNK * 2).contains(c))
             .unwrap_or(PREFILL_CHUNK);
         let g16_row_invariant = crate::kernels::qwen_gguf::use_g16_moe(ctx);
-        let g16_wide_row_invariant =
-            g16_row_invariant && Self::trunk_wide_row_invariant(ctx, &config, &weights);
+        let wide_ok = crate::kernels::qwen_gguf::g16_verify_enabled()
+            && Self::trunk_wide_row_invariant(ctx, &config, &weights);
+        let g16_wide_row_invariant = g16_row_invariant && wide_ok;
+        let dflash2_wide_row_invariant = wide_ok;
         let spec_max_drafts = if let Some(df) = &weights.dflash2 {
             df.config.max_drafts().min(3)
         } else if weights.mtp.is_some() {
@@ -2064,6 +2077,7 @@ impl Qwen4ExpModel {
             verify_max_drafts,
             g16_row_invariant,
             g16_wide_row_invariant,
+            dflash2_wide_row_invariant,
             kv_format: kv_format_from_env()?.unwrap_or_default(),
             checkpoint_id,
             context_cap,
@@ -3026,6 +3040,11 @@ impl Qwen4ExpModel {
         // stacks use native grouped Q4 kernels and never dequant in full;
         // non-matrix-unit GGUF loads use fused sgemm and never stage either.
         let ple_embed = cfg.ple.as_ref().map_or(0, |p| p.embed_dim);
+        let dflash2_fc = self
+            .weights
+            .dflash2
+            .as_ref()
+            .map_or(0, |df| df.config.hidden_size * df.config.target_layer_ids.len() * df.config.hidden_size);
         let dequant_numel = if self.weights.lm_head.gguf().is_some()
             && crate::kernels::qwen_gguf::use_g16_kernels(ctx)
         {
@@ -3049,6 +3068,7 @@ impl Qwen4ExpModel {
                 (nh + 1) * INDEXER_D * h,
                 wide * ple_embed,
                 h * ple_embed,
+                dflash2_fc,
             ]
             .into_iter()
             .max()
@@ -3459,9 +3479,16 @@ impl Qwen4ExpModel {
                 }
                 None => None,
             };
+            let dflash2_tail = self.weights.dflash2.as_ref().map_or(0, |df| {
+                df.config
+                    .sliding_window
+                    .saturating_sub(remaining)
+                    .min(chunk.len())
+            });
             let mode = BatchMode::Prefill {
                 draw: if remaining == 0 { draw } else { None },
                 vision: chunk_vision.as_ref(),
+                dflash2_tail,
             };
             let started = std::time::Instant::now();
             #[cfg(target_os = "linux")]
@@ -3665,14 +3692,14 @@ impl Qwen4ExpModel {
 
         let mut gdn_index = 0usize;
         let mut pending_inject = false;
-        let dflash2_aux = match (&self.weights.dflash2, &s.dflash2) {
-            (Some(df), Some(dsc)) => {
-                if verify {
-                    Some((&dsc.aux_verify, 0usize, m))
-                } else {
-                    let tail = m.min(df.config.sliding_window);
-                    Some((&dsc.aux_prefill, m - tail, tail))
-                }
+        let dflash2_aux = match (&self.weights.dflash2, &s.dflash2, mode) {
+            (Some(_), Some(dsc), BatchMode::Verify { .. }) => {
+                Some((&dsc.aux_verify, 0usize, m))
+            }
+            (Some(_), Some(dsc), BatchMode::Prefill { dflash2_tail, .. })
+                if dflash2_tail > 0 =>
+            {
+                Some((&dsc.aux_prefill, m - dflash2_tail, dflash2_tail))
             }
             _ => None,
         };
@@ -3764,7 +3791,7 @@ impl Qwen4ExpModel {
         }
 
         match mode {
-            BatchMode::Prefill { draw, vision } => {
+            BatchMode::Prefill { draw, vision, dflash2_tail } => {
                 self.encode_hidden_log(ctx, &pass, s, ps, pos)?;
                 if let Some(draw) = draw {
                     // Only the last prompt token feeds decoding: pull its stream
@@ -3799,10 +3826,11 @@ impl Qwen4ExpModel {
                     let images = vision.map_or(&[][..], |v| v.images);
                     self.mtp_catch_up(ctx, &pass, mtp, mst, pos, s, ps, rope, images)?;
                 }
-                if let (Some(df), Some(dst), Some(dsc)) =
-                    (&self.weights.dflash2, &state.dflash2, &s.dflash2)
+                if dflash2_tail > 0
+                    && let (Some(df), Some(dst), Some(dsc)) =
+                        (&self.weights.dflash2, &state.dflash2, &s.dflash2)
                 {
-                    let tail = m.min(df.config.sliding_window);
+                    let tail = dflash2_tail.min(df.config.sliding_window).min(m);
                     pass.level_barrier(&[&dsc.aux_prefill])?;
                     df.materialize_ctx(
                         ctx,
@@ -3899,8 +3927,10 @@ impl Qwen4ExpModel {
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
         let pos = state.pos;
         let conv_slot = state.conv_slot;
-        let (draw, vision) = match mode {
-            BatchMode::Prefill { draw, vision } => (draw, vision),
+        let (draw, vision, dflash2_tail) = match mode {
+            BatchMode::Prefill { draw, vision, dflash2_tail } => {
+                (draw, vision, dflash2_tail)
+            }
             BatchMode::Verify { .. } => {
                 anyhow::bail!("run_prefill_ane called with BatchMode::Verify")
             }
@@ -3967,10 +3997,11 @@ impl Qwen4ExpModel {
                 pending_inject,
             )?;
             pending_inject = false;
-            if let (Some(df), Some(dsc)) = (&self.weights.dflash2, &s.dflash2)
+            if dflash2_tail > 0
+                && let (Some(df), Some(dsc)) = (&self.weights.dflash2, &s.dflash2)
                 && let Some(tap) = df.config.tap_index_for_trunk_layer(layer_index)
             {
-                let tail = m.min(df.config.sliding_window);
+                let tail = dflash2_tail.min(df.config.sliding_window).min(m);
                 let skip = m - tail;
                 crate::kernels::dflash2::pack_aux_bf16(
                     ctx,
@@ -4391,10 +4422,11 @@ impl Qwen4ExpModel {
             let images = vision.map_or(&[][..], |v| v.images);
             self.mtp_catch_up(ctx, &pass, mtp, mst, pos, s, ps, rope, images)?;
         }
-        if let (Some(df), Some(dst), Some(dsc)) =
-            (&self.weights.dflash2, &state.dflash2, &s.dflash2)
+        if dflash2_tail > 0
+            && let (Some(df), Some(dst), Some(dsc)) =
+                (&self.weights.dflash2, &state.dflash2, &s.dflash2)
         {
-            let tail = m.min(df.config.sliding_window);
+            let tail = dflash2_tail.min(df.config.sliding_window).min(m);
             pass.level_barrier(&[&dsc.aux_prefill])?;
             df.materialize_ctx(
                 ctx,
@@ -8064,6 +8096,12 @@ impl LanguageModel for Qwen4ExpModel {
             anyhow::anyhow!("set_copy_draft_dists without spec scratch")
         })?;
         sp.dists.write_point_mass(drafts)
+    }
+
+    fn reset_draft_rng(&self, state: &mut DecodeState) {
+        if let Some(dst) = &state.dflash2 {
+            dst.reset_rng();
+        }
     }
 
     fn draft_initial(

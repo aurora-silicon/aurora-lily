@@ -1102,6 +1102,15 @@ pub trait LanguageModel: Sized {
         anyhow::bail!("this model does not support sampled ContextCopy drafts")
     }
 
+    /// Resets per-generation speculative draft RNG state at the start of a new
+    /// generation ([`crate::generate::speculate_with`]), before any initial or
+    /// chained draft draw. Cached or checkpoint-restored sessions therefore
+    /// replay deterministically from counter 0 regardless of how many tokens
+    /// the first thinking-control action emitted, while mid-generation
+    /// restarts stay monotonic. Models without stateful draft RNG keep this
+    /// default no-op.
+    fn reset_draft_rng(&self, _state: &mut Self::State) {}
+
     /// The first proposals of a request: up to `drafts` tokens following
     /// `first`, the token the prefill drew, proposed under the request's
     /// sampler (`step0` is the draw index of the verify pass that will check

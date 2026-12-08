@@ -25,8 +25,8 @@ pub fn topk_part_wgs(vocab: usize) -> usize {
     vocab.div_ceil(TOPK_CHUNK).max(1)
 }
 
-/// Number of split-K chunks for [`attn_split_bf16`] given a sliding window.
-pub const ATTN_SPLIT_CHUNKS: usize = 8;
+/// Maximum split-K chunks for [`attn_bf16`] given a sliding window.
+pub const ATTN_SPLIT_CHUNKS: usize = 16;
 
 /// Packs `dst_rows` rows of `src` (`BF16 [src_rows, H]`, starting at
 /// `src_row_offset`) into slice `tap_idx` of `dst` (`BF16 [dst_rows, K * H]`).
@@ -165,6 +165,71 @@ pub fn grouped_conv_bf16(
             Param::U32(block_size as u32),
         ],
         Grid::Threads { grid: (h, rows, 1), threadgroup: (256.min(h), 1, 1) },
+    )
+}
+
+/// Fused side-1 grouped dynamic causal convolution + residual add (`x += conv`)
+/// + RMSNorm (`w_bias = 0`) into `out_norm`, for `h <= 2048`.
+#[allow(clippy::too_many_arguments)]
+pub fn conv_add_rmsnorm_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    y_in: &Tensor,
+    delta: &Tensor,
+    base: &Tensor,
+    x_res: &Tensor,
+    norm_w: &Tensor,
+    out_norm: &Tensor,
+    rows: usize,
+    h: usize,
+    group_size: usize,
+    taps: usize,
+    side: usize,
+    block_size: usize,
+    eps: f32,
+) -> Result<()> {
+    for t in [y_in, delta, base, x_res, norm_w, out_norm] {
+        ensure!(t.dtype() == DType::BF16, "conv_add_rmsnorm_bf16 expects BF16 tensors");
+    }
+    ensure!(
+        rows > 0
+            && h > 0
+            && h <= 2048
+            && group_size > 0
+            && h.is_multiple_of(group_size),
+        "invalid conv_add_rmsnorm dims rows={rows} h={h} group_size={group_size}"
+    );
+    ensure!(taps >= 1 && side <= 1 && block_size >= 1);
+    let num_groups = h / group_size;
+    ensure!(
+        y_in.numel() >= rows * h
+            && x_res.numel() >= rows * h
+            && out_norm.numel() >= rows * h
+            && norm_w.numel() >= h
+    );
+    ensure!(delta.numel() >= rows * 2 * taps * num_groups);
+    ensure!(base.numel() >= 2 * taps * h);
+    let p = ctx.pipeline("dflash2_conv_add_rmsnorm_bf16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &p,
+        &[
+            y_in.binding(),
+            delta.binding(),
+            base.binding(),
+            x_res.binding(),
+            norm_w.binding(),
+            out_norm.binding(),
+        ],
+        &[
+            Param::U32(h as u32),
+            Param::U32(num_groups as u32),
+            Param::U32(group_size as u32),
+            Param::U32(taps as u32),
+            Param::U32(side as u32),
+            Param::U32(block_size as u32),
+            Param::F32(eps),
+        ],
+        Grid::Threadgroups { groups: (1, rows, 1), threadgroup: (256, 1, 1) },
     )
 }
 
@@ -317,6 +382,7 @@ pub fn attn_bf16<'t>(
     let base_pos = base_pos.into();
     let scale = (128.0f32).powf(-0.5);
     let p_split = ctx.pipeline("dflash2_attn_split_bf16", SOURCE, MslVersion::V3_1)?;
+    let slot5 = if chunks == 1 { out.binding() } else { partial.binding() };
     pass.dispatch_with(
         &p_split,
         &[
@@ -325,7 +391,7 @@ pub fn attn_bf16<'t>(
             v_ring.binding(),
             k_blk.binding(),
             v_blk.binding(),
-            partial.binding(),
+            slot5,
         ],
         &[
             base_pos.param(),
@@ -337,8 +403,11 @@ pub fn attn_bf16<'t>(
             Param::U32(chunks as u32),
             Param::F32(scale),
         ],
-        Grid::Threadgroups { groups: (nq, rows, chunks), threadgroup: (32, 1, 1) },
+        Grid::Threadgroups { groups: (nkv, rows, chunks), threadgroup: (256, 1, 1) },
     )?;
+    if chunks == 1 {
+        return pass.level_barrier(&[out]);
+    }
     pass.level_barrier(&[partial])?;
     let p_comb = ctx.pipeline("dflash2_attn_combine_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(
@@ -351,6 +420,8 @@ pub fn attn_bf16<'t>(
 }
 
 /// Exact two-phase row-wise top-K (`K <= 16`) over `logits` (`F32 [rows, vocab]`).
+/// When `active_range` is `Some((low_end, high_start))`, skips the `-inf` gap
+/// `[low_end, high_start)` populated by the narrow LM head (`2.5×` fewer workgroups).
 /// Leaves `cand_vals` and `cand_ids` ordered on return.
 #[allow(clippy::too_many_arguments)]
 pub fn topk16_f32(
@@ -364,9 +435,19 @@ pub fn topk16_f32(
     rows: usize,
     vocab: usize,
     top_k: usize,
+    active_range: Option<(usize, usize)>,
 ) -> Result<()> {
     ensure!(rows > 0 && vocab >= top_k && (1..=16).contains(&top_k));
-    let part_wgs = topk_part_wgs(vocab);
+    let (low_end, high_start) = match active_range {
+        Some((lo, hi)) if lo <= hi && hi <= vocab => (lo, hi),
+        Some((lo, hi)) => {
+            anyhow::bail!("invalid topk16 active_range ({lo}, {hi}) for vocab={vocab}")
+        }
+        None => (vocab, vocab),
+    };
+    let low_wgs = low_end.div_ceil(TOPK_CHUNK);
+    let high_wgs = (vocab - high_start).div_ceil(TOPK_CHUNK);
+    let part_wgs = (low_wgs + high_wgs).max(1);
     let n_cand = part_wgs * top_k;
     ensure!(
         n_cand <= 2048,
@@ -382,7 +463,12 @@ pub fn topk16_f32(
     pass.dispatch_with(
         &p_part,
         &[logits.binding(), part_vals.binding(), part_ids.binding()],
-        &[Param::U32(vocab as u32), Param::U32(top_k as u32)],
+        &[
+            Param::U32(vocab as u32),
+            Param::U32(top_k as u32),
+            Param::U32(low_end as u32),
+            Param::U32(high_start as u32),
+        ],
         Grid::Threadgroups { groups: (part_wgs, rows, 1), threadgroup: (256, 1, 1) },
     )?;
     pass.level_barrier(&[part_vals, part_ids])?;
@@ -403,7 +489,8 @@ pub fn topk16_f32(
 }
 
 /// Bilinear candidate path selector and greedy/sampled Markov walk.
-/// Writes `out_tokens[0..num_pred]` and populates `dists` slots `0..num_pred`
+/// Writes `out_tokens[0..num_pred]`, `out_probs[0..num_pred]` (top-1 selector
+/// probability for `DRAFT_GATE`), and populates `dists` slots `0..num_pred`
 /// for exact Leviathan–Chen target verification.
 #[allow(clippy::too_many_arguments)]
 pub fn selector_bf16(
@@ -416,6 +503,7 @@ pub fn selector_bf16(
     succ_cb: &Tensor,
     block_ids: &Tensor,
     out_tokens: &Tensor,
+    out_probs: &Tensor,
     dists: &DraftDists,
     num_pred: usize,
     rank: usize,
@@ -446,6 +534,7 @@ pub fn selector_bf16(
     let vocab_size = u32::try_from(pred_cb.shape()[0])?;
     ensure!(block_ids.dtype() == DType::U32 && block_ids.numel() >= 1);
     ensure!(out_tokens.dtype() == DType::U32 && out_tokens.numel() >= num_pred);
+    ensure!(out_probs.dtype() == DType::F32 && out_probs.numel() >= num_pred);
     let (dist_ids, dist_probs, dist_counts) = dists.raw_buffers();
     ensure!(dist_counts.numel() >= num_pred);
 
@@ -465,6 +554,7 @@ pub fn selector_bf16(
             dist_ids.binding(),
             dist_probs.binding(),
             dist_counts.binding(),
+            out_probs.binding(),
         ],
         &[
             Param::U32(num_pred as u32),

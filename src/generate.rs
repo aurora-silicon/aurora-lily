@@ -368,6 +368,7 @@ fn speculate_checkpointed<M: LanguageModel>(
         .checked_sub(tokens.len() - 1)
         .ok_or_else(|| anyhow::anyhow!("speculation from a state behind its draws"))?;
     let (mut drafted, mut accepted) = (0usize, 0usize);
+    model.reset_draft_rng(state);
     let init_k = adaptive.depth();
     let mtp_init =
         model.draft_initial(ctx, state, scratch, last, init_k, params, tokens.len())?;

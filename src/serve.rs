@@ -1853,6 +1853,33 @@ fn warm_up<M: LanguageModel>(
             );
         }
     }
+    // Compile speculative drafting and verification pipelines at startup so
+    // the first live request does not absorb cold shader compilation.
+    if model.max_drafts() > 0 {
+        let warm_k = model.max_drafts().min(3);
+        let init_drafts = model.draft_initial(
+            ctx,
+            &mut state,
+            scratch,
+            1,
+            warm_k,
+            &greedy,
+            1,
+        )?;
+        if !init_drafts.is_empty() {
+            let (_sampled, pending) = model.verify(
+                ctx,
+                &mut state,
+                scratch,
+                1,
+                &init_drafts,
+                &greedy,
+                1,
+                warm_k,
+            )?;
+            model.finish_speculation(ctx, &mut state, scratch, 0, false, pending)?;
+        }
+    }
     let (built, build_secs) = ctx.build_stats();
     let prefill = crate::stats::counters().since(counters_before).prefill;
     let vm = crate::stats::vm_counters()

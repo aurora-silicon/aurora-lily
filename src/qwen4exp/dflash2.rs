@@ -29,7 +29,7 @@ use serde::Deserialize;
 use crate::gguf::GgmlType;
 use crate::kernels::dflash2 as kd;
 use crate::kernels::elementwise::{add_bf16, silu_mul_bf16};
-use crate::kernels::norm::{add_rmsnorm_bf16, rmsnorm_bf16};
+use crate::kernels::norm::rmsnorm_bf16;
 use crate::kernels::qwen_gguf::QWeight;
 use crate::kernels::sample::{DraftDists, SamplingParams, draft_step};
 use crate::kernels::{Arg, Pos};
@@ -331,12 +331,16 @@ impl DFlash2Config {
         let q8_elems_per_layer = q_w * h + 2 * kv_w * h + h * q_w + 3 * ff * h;
         let layer_linear_bytes =
             if pack_q8 { q8_elems_per_layer / 32 * 34 } else { q8_elems_per_layer * 2 };
-        let bf16_weights = (h * k_taps * h
-            + 2 * (self.vocab_size as u64) * (self.selector_rank as u64)
-            + (self.selector_rank as u64) * h
-            + layers * 2 * (conv_out * h + 2 * (self.conv_kernel_size as u64) * h))
+        let fc_elems = h * k_taps * h;
+        let conv_proj_elems = layers * 2 * conv_out * h;
+        let sel_proj_elems = (self.selector_rank as u64) * h;
+        let extra_q8_elems = fc_elems + conv_proj_elems + sel_proj_elems;
+        let extra_q8_bytes =
+            if pack_q8 { extra_q8_elems / 32 * 34 } else { extra_q8_elems * 2 };
+        let bf16_weights = (2 * (self.vocab_size as u64) * (self.selector_rank as u64)
+            + layers * 2 * 2 * (self.conv_kernel_size as u64) * h)
             * 2;
-        let weights = layers * layer_linear_bytes + bf16_weights;
+        let weights = layers * layer_linear_bytes + extra_q8_bytes + bf16_weights;
         let ctx_cap = (self.sliding_window.max(16)) as u64;
         let scratch = (ctx_cap * (k_taps * h + h + 2 * kv_w)) * 2
             + 2 * ((self.block_size - 1) as u64) * (self.vocab_size as u64) * 4
@@ -533,8 +537,7 @@ impl DFlash2Weights {
         let ff = cfg.intermediate_size;
         let conv_out = cfg.conv_proj_out();
 
-        // Keep `fc` in BF16 so `m > 8` prefill uses direct zero-dequant GEMM.
-        let fc = load_linear("fc.weight", h, k_taps * h, false)?;
+        let fc = load_linear("fc.weight", h, k_taps * h, true)?;
         let hidden_norm = load_bf16_tensor("hidden_norm.weight", &[h])?;
         let norm = load_bf16_tensor("norm.weight", &[h])?;
 
@@ -580,7 +583,7 @@ impl DFlash2Weights {
                     &format!("{p}.attention_conv.kernel_projection.weight"),
                     conv_out,
                     h,
-                    false,
+                    true,
                 )?,
             };
             let mlp_conv = DFlash2ConvWeights {
@@ -592,7 +595,7 @@ impl DFlash2Weights {
                     &format!("{p}.mlp_conv.kernel_projection.weight"),
                     conv_out,
                     h,
-                    false,
+                    true,
                 )?,
             };
             layers.push(DFlash2LayerWeights {
@@ -617,7 +620,7 @@ impl DFlash2Weights {
                 "candidate_selector.hidden_projection.weight",
                 cfg.selector_rank,
                 h,
-                false,
+                true,
             )?,
             predecessor_codebook: load_bf16_tensor(
                 "candidate_selector.predecessor_codebook",
@@ -696,31 +699,135 @@ impl DFlash2Weights {
         )?;
         pass.level_barrier(&[&ctx_h])?;
 
-        for (l, layer) in self.layers.iter().enumerate() {
-            let sets = [(&layer.k_proj, &k_tmp), (&layer.v_proj, &v_tmp)];
-            if !gguf_project_sets(ctx, pass, &ctx_h, &sets)? {
-                project_mat(ctx, pass, &ctx_h, &layer.k_proj, &k_tmp, dequant)?;
-                project_mat(ctx, pass, &ctx_h, &layer.v_proj, &v_tmp, dequant)?;
+        let n_layers = self.layers.len();
+        if max_rows <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
+            && max_rows * n_layers <= sc.ctx_cap
+        {
+            let mut k_slices = Vec::with_capacity(n_layers);
+            let mut v_slices = Vec::with_capacity(n_layers);
+            let layer_elems = max_rows * kv_w;
+            for l in 0..n_layers {
+                k_slices.push(sc.ctx_k.view(l * layer_elems, &[max_rows, kv_w])?);
+                v_slices.push(sc.ctx_v.view(l * layer_elems, &[max_rows, kv_w])?);
             }
-            pass.level_barrier(&[&k_tmp, &v_tmp])?;
-            kd::kv_scatter_ring_bf16(
-                ctx,
-                pass,
-                &k_tmp.view(0, &[max_rows, cfg.num_key_value_heads, cfg.head_dim])?,
-                &v_tmp.view(0, &[max_rows, cfg.num_key_value_heads, cfg.head_dim])?,
-                &layer.k_norm,
-                &state.k_rings[l],
-                &state.v_rings[l],
-                max_rows,
-                valid_rows,
-                pos0,
-                rope_delta,
-                cfg.num_key_value_heads,
-                cfg.ring_slots,
-                cfg.rms_norm_eps,
-                cfg.rope_theta,
-            )?;
-            pass.level_barrier(&[&state.k_rings[l], &state.v_rings[l]])?;
+            // Pair layers into 4-set GEMVs (reading `ctx_h` once per pair and
+            // saturating all GPU cores) with zero barriers between projections.
+            let mut l = 0;
+            while l < n_layers {
+                if l + 1 < n_layers {
+                    let sets = [
+                        (&self.layers[l].k_proj, &k_slices[l]),
+                        (&self.layers[l].v_proj, &v_slices[l]),
+                        (&self.layers[l + 1].k_proj, &k_slices[l + 1]),
+                        (&self.layers[l + 1].v_proj, &v_slices[l + 1]),
+                    ];
+                    if !gguf_project_sets(ctx, pass, &ctx_h, &sets)? {
+                        for idx in [l, l + 1] {
+                            let s2 = [
+                                (&self.layers[idx].k_proj, &k_slices[idx]),
+                                (&self.layers[idx].v_proj, &v_slices[idx]),
+                            ];
+                            if !gguf_project_sets(ctx, pass, &ctx_h, &s2)? {
+                                project_mat(
+                                    ctx,
+                                    pass,
+                                    &ctx_h,
+                                    &self.layers[idx].k_proj,
+                                    &k_slices[idx],
+                                    dequant,
+                                )?;
+                                project_mat(
+                                    ctx,
+                                    pass,
+                                    &ctx_h,
+                                    &self.layers[idx].v_proj,
+                                    &v_slices[idx],
+                                    dequant,
+                                )?;
+                            }
+                        }
+                    }
+                    l += 2;
+                } else {
+                    let s2 = [
+                        (&self.layers[l].k_proj, &k_slices[l]),
+                        (&self.layers[l].v_proj, &v_slices[l]),
+                    ];
+                    if !gguf_project_sets(ctx, pass, &ctx_h, &s2)? {
+                        project_mat(
+                            ctx,
+                            pass,
+                            &ctx_h,
+                            &self.layers[l].k_proj,
+                            &k_slices[l],
+                            dequant,
+                        )?;
+                        project_mat(
+                            ctx,
+                            pass,
+                            &ctx_h,
+                            &self.layers[l].v_proj,
+                            &v_slices[l],
+                            dequant,
+                        )?;
+                    }
+                    l += 1;
+                }
+            }
+            pass.level_barrier(&[&sc.ctx_k, &sc.ctx_v])?;
+            for (l, layer) in self.layers.iter().enumerate() {
+                kd::kv_scatter_ring_bf16(
+                    ctx,
+                    pass,
+                    &k_slices[l]
+                        .view(0, &[max_rows, cfg.num_key_value_heads, cfg.head_dim])?,
+                    &v_slices[l]
+                        .view(0, &[max_rows, cfg.num_key_value_heads, cfg.head_dim])?,
+                    &layer.k_norm,
+                    &state.k_rings[l],
+                    &state.v_rings[l],
+                    max_rows,
+                    valid_rows,
+                    pos0,
+                    rope_delta,
+                    cfg.num_key_value_heads,
+                    cfg.ring_slots,
+                    cfg.rms_norm_eps,
+                    cfg.rope_theta,
+                )?;
+            }
+            let ring_refs: Vec<&Tensor> =
+                state.k_rings.iter().chain(&state.v_rings).collect();
+            pass.level_barrier(&ring_refs)?;
+        } else {
+            for (l, layer) in self.layers.iter().enumerate() {
+                let sets = [(&layer.k_proj, &k_tmp), (&layer.v_proj, &v_tmp)];
+                if !gguf_project_sets(ctx, pass, &ctx_h, &sets)? {
+                    project_mat(ctx, pass, &ctx_h, &layer.k_proj, &k_tmp, dequant)?;
+                    project_mat(ctx, pass, &ctx_h, &layer.v_proj, &v_tmp, dequant)?;
+                }
+                pass.level_barrier(&[&k_tmp, &v_tmp])?;
+                kd::kv_scatter_ring_bf16(
+                    ctx,
+                    pass,
+                    &k_tmp
+                        .view(0, &[max_rows, cfg.num_key_value_heads, cfg.head_dim])?,
+                    &v_tmp
+                        .view(0, &[max_rows, cfg.num_key_value_heads, cfg.head_dim])?,
+                    &layer.k_norm,
+                    &state.k_rings[l],
+                    &state.v_rings[l],
+                    max_rows,
+                    valid_rows,
+                    pos0,
+                    rope_delta,
+                    cfg.num_key_value_heads,
+                    cfg.ring_slots,
+                    cfg.rms_norm_eps,
+                    cfg.rope_theta,
+                )?;
+                pass.level_barrier(&[&state.k_rings[l], &state.v_rings[l]])?;
+            }
         }
         let _ = (h, kv_w);
         Ok(())
@@ -749,6 +856,7 @@ impl DFlash2Weights {
         params: &SamplingParams,
         step0: usize,
         out_tokens: &Tensor,
+        out_probs: &Tensor,
         dists: &DraftDists,
         dequant: &Tensor,
     ) -> Result<()> {
@@ -843,8 +951,15 @@ impl DFlash2Weights {
             )?;
             pass.level_barrier(&[&q, &k])?;
 
-            // 3. Sliding-window + causal-block GQA attention
-            let chunks = if base_pos.max < 256 { 1 } else { kd::ATTN_SPLIT_CHUNKS };
+            // 3. Sliding-window + causal-block GQA attention (single-pass direct
+            // output for short context, 8/16 split-K chunks for longer windows).
+            let chunks = if base_pos.max < 256 {
+                1
+            } else if base_pos.max < 1024 {
+                8.min(kd::ATTN_SPLIT_CHUNKS)
+            } else {
+                kd::ATTN_SPLIT_CHUNKS
+            };
             kd::attn_bf16(
                 ctx,
                 pass,
@@ -864,37 +979,44 @@ impl DFlash2Weights {
                 chunks,
             )?;
 
-            // 4. o_proj + attention_conv finish + fused residual add & post_attention_layernorm
+            // 4. o_proj + fused (attention_conv finish + residual add + post_attention_layernorm)
             project_mat(ctx, pass, &attn_out, &layer.o_proj, &o_out, dequant)?;
             pass.level_barrier(&[&o_out])?;
-            kd::grouped_conv_bf16(
-                ctx,
-                pass,
-                &o_out,
-                &conv_delta,
-                &layer.attention_conv.base_kernel,
-                &x_conv,
-                block_len,
-                h,
-                cfg.conv_group_size,
-                cfg.conv_kernel_size,
-                1,
-                block_len,
-            )?;
-            pass.level_barrier(&[&x_conv])?;
-            if h == 2048 {
-                add_rmsnorm_bf16(
+            if h <= 2048 {
+                kd::conv_add_rmsnorm_bf16(
                     ctx,
                     pass,
+                    &o_out,
+                    &conv_delta,
+                    &layer.attention_conv.base_kernel,
                     &x,
-                    &x_conv,
                     &layer.post_attention_layernorm,
                     &x_norm,
+                    block_len,
+                    h,
+                    cfg.conv_group_size,
+                    cfg.conv_kernel_size,
+                    1,
+                    block_len,
                     cfg.rms_norm_eps,
-                    0.0,
                 )?;
                 pass.level_barrier(&[&x, &x_norm])?;
             } else {
+                kd::grouped_conv_bf16(
+                    ctx,
+                    pass,
+                    &o_out,
+                    &conv_delta,
+                    &layer.attention_conv.base_kernel,
+                    &x_conv,
+                    block_len,
+                    h,
+                    cfg.conv_group_size,
+                    cfg.conv_kernel_size,
+                    1,
+                    block_len,
+                )?;
+                pass.level_barrier(&[&x_conv])?;
                 add_bf16(ctx, pass, &x, &x_conv, &x)?;
                 pass.level_barrier(&[&x])?;
                 rmsnorm_bf16(
@@ -946,40 +1068,46 @@ impl DFlash2Weights {
             project_mat(ctx, pass, &mlp_act, &layer.down_proj, &mlp_out, dequant)?;
             pass.level_barrier(&[&mlp_out])?;
 
-            kd::grouped_conv_bf16(
-                ctx,
-                pass,
-                &mlp_out,
-                &conv_delta,
-                &layer.mlp_conv.base_kernel,
-                &x_conv,
-                block_len,
-                h,
-                cfg.conv_group_size,
-                cfg.conv_kernel_size,
-                1,
-                block_len,
-            )?;
-            pass.level_barrier(&[&x_conv])?;
-
             let next_norm = if l + 1 < self.layers.len() {
                 &self.layers[l + 1].input_layernorm
             } else {
                 &self.norm
             };
-            if h == 2048 {
-                add_rmsnorm_bf16(
+            if h <= 2048 {
+                kd::conv_add_rmsnorm_bf16(
                     ctx,
                     pass,
+                    &mlp_out,
+                    &conv_delta,
+                    &layer.mlp_conv.base_kernel,
                     &x,
-                    &x_conv,
                     next_norm,
                     &x_norm,
+                    block_len,
+                    h,
+                    cfg.conv_group_size,
+                    cfg.conv_kernel_size,
+                    1,
+                    block_len,
                     cfg.rms_norm_eps,
-                    0.0,
                 )?;
                 pass.level_barrier(&[&x, &x_norm])?;
             } else {
+                kd::grouped_conv_bf16(
+                    ctx,
+                    pass,
+                    &mlp_out,
+                    &conv_delta,
+                    &layer.mlp_conv.base_kernel,
+                    &x_conv,
+                    block_len,
+                    h,
+                    cfg.conv_group_size,
+                    cfg.conv_kernel_size,
+                    1,
+                    block_len,
+                )?;
+                pass.level_barrier(&[&x_conv])?;
                 add_bf16(ctx, pass, &x, &x_conv, &x)?;
                 pass.level_barrier(&[&x])?;
                 rmsnorm_bf16(ctx, pass, &x, next_norm, &x_norm, cfg.rms_norm_eps, 0.0)?;
@@ -991,7 +1119,7 @@ impl DFlash2Weights {
         let pred_hs = x_norm.view(h, &[num_pred, h])?;
         let h_proj = prefix_rows(&sc.h_proj, num_pred)?;
 
-        let pred_logits = if !wide_head
+        let (pred_logits, topk_active) = if !wide_head
             && let (Some(narrow_buf), Some(gguf)) =
                 (&sc.pred_logits_narrow, target_lm_head.gguf())
             && gguf.parts.len() == 1
@@ -1055,11 +1183,14 @@ impl DFlash2Weights {
                     )?;
                 }
             }
-            prefix_rows(narrow_buf, num_pred)?
+            (
+                prefix_rows(narrow_buf, num_pred)?,
+                Some((super::spec::DRAFT_LOW_ROWS, super::spec::DRAFT_SPECIAL_FROM)),
+            )
         } else {
             let full = prefix_rows(&sc.pred_logits, num_pred)?;
             project_mat(ctx, pass, &pred_hs, target_lm_head, &full, dequant)?;
-            full
+            (full, None)
         };
         project_mat(
             ctx,
@@ -1082,6 +1213,7 @@ impl DFlash2Weights {
             num_pred,
             cfg.vocab_size,
             cfg.selector_top_k,
+            topk_active,
         )?;
 
         let temp = if params.is_greedy() { 0.0 } else { params.temperature };
@@ -1095,6 +1227,7 @@ impl DFlash2Weights {
             &self.selector.successor_codebook,
             block_ids,
             out_tokens,
+            out_probs,
             dists,
             num_pred,
             cfg.selector_rank,
@@ -1108,7 +1241,7 @@ impl DFlash2Weights {
             params.seed,
             draft_step(step0),
         )?;
-        pass.level_barrier(&[out_tokens])
+        pass.level_barrier(&[out_tokens, out_probs])
     }
 }
 
