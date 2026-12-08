@@ -223,9 +223,10 @@ pub(crate) fn assemble_multimodal_sequences(
 ) -> Result<Vec<AssembledSequence>> {
     ensure!(!inputs.is_empty(), "empty multimodal embedding batch");
 
-    // 1. Collect all VisionInputs and run ONE packed ViT forward pass.
+    // 1. Collect all VisionInputs and AudioMelChunks across `inputs` so each
+    //    tower runs ONE packed GPU pass.
     let mut vision_refs: Vec<&VisionInput> = Vec::new();
-    let mut need_audio = false;
+    let mut audio_refs: Vec<&AudioMelChunk> = Vec::new();
     for inp in inputs {
         for part in &inp.parts {
             match part {
@@ -233,15 +234,17 @@ pub(crate) fn assemble_multimodal_sequences(
                 MultimodalPart::Image(v) => vision_refs.push(v),
                 MultimodalPart::Audio(chunks) => {
                     ensure!(!chunks.is_empty(), "audio part has 0 chunks");
-                    need_audio = true;
+                    for c in chunks {
+                        audio_refs.push(c);
+                    }
                 }
                 MultimodalPart::Video { decoded, .. } => {
                     ensure!(!decoded.frames.is_empty(), "video has 0 frames");
                     for f in &decoded.frames {
                         vision_refs.push(f);
                     }
-                    if !decoded.audio.is_empty() {
-                        need_audio = true;
+                    for ac in &decoded.audio {
+                        audio_refs.push(ac);
                     }
                 }
             }
@@ -265,18 +268,25 @@ pub(crate) fn assemble_multimodal_sequences(
         Vec::new()
     };
 
-    // 2. Validate audio tower & scratch upfront when any audio exists.
-    if need_audio {
+    // 2. Encode all audio chunks in one batched Conformer pass when any audio exists.
+    let audio_embs = if !audio_refs.is_empty() {
         let mm = mm.context("audio input provided, but no mmproj is loaded")?;
         let a_tower =
             mm.audio.as_ref().context("mmproj has no audio encoder for audio input")?;
-        if sc.audio.is_none() {
-            sc.audio = Some(a_tower.new_scratch(ctx, DEFAULT_AUDIO_MAX_FRAMES)?);
-        }
-    }
+        let a_sc = match &mut sc.audio {
+            Some(s) => s,
+            None => {
+                sc.audio.insert(a_tower.new_scratch(ctx, DEFAULT_AUDIO_MAX_FRAMES)?)
+            }
+        };
+        a_tower.encode_batch(ctx, a_sc, &audio_refs)?
+    } else {
+        Vec::new()
+    };
 
     let mmt = tok.mm_tokens();
     let mut v_cursor = 0usize;
+    let mut a_cursor = 0usize;
     let mut out = Vec::with_capacity(inputs.len());
 
     let push_image_span = |seq: &mut AssembledSequence,
@@ -301,24 +311,23 @@ pub(crate) fn assemble_multimodal_sequences(
         Ok(())
     };
 
-    let mut push_audio_chunk =
-        |seq: &mut AssembledSequence, chunk: &AudioMelChunk| -> Result<()> {
-            let a_tower =
-                mm.and_then(|m| m.audio.as_ref()).context("missing audio tower")?;
-            let a_sc = sc.audio.as_mut().context("missing audio scratch")?;
-            let emb = a_tower.encode_chunk(ctx, a_sc, chunk)?;
-            ensure!(emb.len().is_multiple_of(hidden));
-            let n_soft = emb.len() / hidden;
-            seq.tokens.push(mmt.boa);
-            for _ in 0..n_soft {
-                let row = u32::try_from(seq.tokens.len())?;
-                seq.tokens.push(mmt.audio);
-                seq.soft_rows.push(row);
-            }
-            seq.soft_tokens.extend_from_slice(&emb);
-            seq.tokens.push(mmt.eoa);
-            Ok(())
-        };
+    let mut push_audio_chunk = |seq: &mut AssembledSequence| -> Result<()> {
+        let emb = audio_embs
+            .get(a_cursor)
+            .context("audio soft token cursor out of bounds")?;
+        a_cursor += 1;
+        ensure!(emb.len().is_multiple_of(hidden));
+        let n_soft = emb.len() / hidden;
+        seq.tokens.push(mmt.boa);
+        for _ in 0..n_soft {
+            let row = u32::try_from(seq.tokens.len())?;
+            seq.tokens.push(mmt.audio);
+            seq.soft_rows.push(row);
+        }
+        seq.soft_tokens.extend_from_slice(emb);
+        seq.tokens.push(mmt.eoa);
+        Ok(())
+    };
 
     for inp in inputs {
         let mut seq = AssembledSequence::default();
@@ -339,8 +348,8 @@ pub(crate) fn assemble_multimodal_sequences(
                     )?;
                 }
                 MultimodalPart::Audio(chunks) => {
-                    for chunk in chunks {
-                        push_audio_chunk(&mut seq, chunk)?;
+                    for _ in chunks {
+                        push_audio_chunk(&mut seq)?;
                     }
                 }
                 MultimodalPart::Video { decoded, add_timestamps } => {
@@ -375,11 +384,11 @@ pub(crate) fn assemble_multimodal_sequences(
                             )?;
                         }
                     }
-                    for ac in &decoded.audio {
+                    for _ in &decoded.audio {
                         if *add_timestamps {
                             seq.tokens.extend(tok.encode_raw(" ")?);
                         }
-                        push_audio_chunk(&mut seq, ac)?;
+                        push_audio_chunk(&mut seq)?;
                     }
                 }
             }
@@ -394,6 +403,10 @@ pub(crate) fn assemble_multimodal_sequences(
     ensure!(
         v_cursor == vision_embs.len(),
         "unused vision soft tokens left after assembly"
+    );
+    ensure!(
+        a_cursor == audio_embs.len(),
+        "unused audio soft tokens left after assembly"
     );
     Ok(out)
 }

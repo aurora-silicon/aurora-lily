@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
 
 use super::config::Config;
 use super::multimodal::{
@@ -22,7 +23,16 @@ use crate::tensor::{DType, Tensor};
 /// whole sequences (keeping individual sequences intact).
 pub const MAX_PACK_TOKENS: usize = 4096;
 
-/// Short-pass command-buffer cutoff tuned on M5 Pro.
+/// Packed token cap on matrix-unit GPUs (M5 / NAX): halves pass submission
+/// overhead on large batches and boosts GEMM M-dimension utilization.
+pub const MAX_PACK_TOKENS_MU: usize = 8192;
+
+/// Maximum tokens packed into one GPU pass for `ctx`.
+pub fn max_pack_tokens(ctx: &MetalContext) -> usize {
+    if ctx.matrix_units() { MAX_PACK_TOKENS_MU } else { MAX_PACK_TOKENS }
+}
+
+/// Short-pass command-buffer cutoff tuned on non-MU GPUs.
 pub const SHORT_PASS_MAX_TOKENS: usize = 256;
 
 /// One transformer + PLE layer's weights on the GPU.
@@ -129,6 +139,8 @@ pub struct Scratch {
     positions: Tensor,
     seq_bounds: Tensor,
     seq_starts: Tensor,
+    attn_tiles_swa: Tensor,
+    attn_tiles_full: Tensor,
     soft_tokens: Tensor,
     soft_dst_rows: Tensor,
     x: Tensor,
@@ -158,6 +170,7 @@ pub struct Scratch {
     pooled_f32: Tensor,
     pooled_bf16: Tensor,
     raw_emb: Tensor,
+    i8_scratch: Option<Tensor>,
 }
 
 impl Scratch {
@@ -175,6 +188,17 @@ impl Scratch {
         let ple_w = cfg.ple_dim;
         let qw = cfg.max_q_width();
         let kvw = cfg.max_kv_width();
+        let mu = ctx.matrix_units();
+        // On matrix-unit GPUs, fused PLE-model-proj and BF16/INT8 GEMM/GeGLU/PLE
+        // paths never touch these F32 fallback buffers; keep 1-element dummies
+        // and grow them lazily only if a checkpoint falls back to F32 paths.
+        let opt_f32 = |shape: &[usize]| {
+            if mu {
+                Tensor::uninit(ctx, &[1], DType::F32)
+            } else {
+                Tensor::uninit(ctx, shape, DType::F32)
+            }
+        };
 
         Ok(Self {
             max_tokens: mt,
@@ -183,12 +207,14 @@ impl Scratch {
             positions: Tensor::uninit(ctx, &[mt], DType::U32)?,
             seq_bounds: Tensor::uninit(ctx, &[2 * mt], DType::U32)?,
             seq_starts: Tensor::uninit(ctx, &[mb + 1], DType::U32)?,
+            attn_tiles_swa: Tensor::uninit(ctx, &[4 * mt], DType::U32)?,
+            attn_tiles_full: Tensor::uninit(ctx, &[4 * mt], DType::U32)?,
             soft_tokens: Tensor::uninit(ctx, &[mt, h], DType::F32)?,
             soft_dst_rows: Tensor::uninit(ctx, &[mt], DType::U32)?,
             x: Tensor::uninit(ctx, &[mt, h], DType::F32)?,
             h_bf16: Tensor::uninit(ctx, &[mt, h], DType::BF16)?,
-            h_f32: Tensor::uninit(ctx, &[mt, h], DType::F32)?,
-            ple_raw: Tensor::uninit(ctx, &[mt, cfg.n_layer * ple_w], DType::F32)?,
+            h_f32: opt_f32(&[mt, h])?,
+            ple_raw: opt_f32(&[mt, cfg.n_layer * ple_w])?,
             ple: Tensor::uninit(ctx, &[cfg.n_layer, mt, ple_w], DType::F32)?,
             q_f32: Tensor::uninit(ctx, &[mt, qw], DType::F32)?,
             k_f32: Tensor::uninit(ctx, &[mt, kvw], DType::F32)?,
@@ -200,19 +226,147 @@ impl Scratch {
             heads_f32: Tensor::uninit(ctx, &[mt, qw], DType::F32)?,
             attn_out: Tensor::uninit(ctx, &[mt, h], DType::F32)?,
             mid_bf16: Tensor::uninit(ctx, &[mt, cfg.ff], DType::BF16)?,
-            mid_f32: Tensor::uninit(ctx, &[mt, cfg.ff], DType::F32)?,
-            gate_f32: Tensor::uninit(ctx, &[mt, cfg.ff], DType::F32)?,
-            up_f32: Tensor::uninit(ctx, &[mt, cfg.ff], DType::F32)?,
+            mid_f32: opt_f32(&[mt, cfg.ff])?,
+            gate_f32: opt_f32(&[mt, cfg.ff])?,
+            up_f32: opt_f32(&[mt, cfg.ff])?,
             ffn_out: Tensor::uninit(ctx, &[mt, h], DType::F32)?,
             g_ple_bf16: Tensor::uninit(ctx, &[mt, ple_w], DType::BF16)?,
-            g_ple_f32: Tensor::uninit(ctx, &[mt, ple_w], DType::F32)?,
-            ple_gate_f32: Tensor::uninit(ctx, &[mt, ple_w], DType::F32)?,
+            g_ple_f32: opt_f32(&[mt, ple_w])?,
+            ple_gate_f32: opt_f32(&[mt, ple_w])?,
             p_out: Tensor::uninit(ctx, &[mt, h], DType::F32)?,
             h_final: Tensor::uninit(ctx, &[mt, h], DType::F32)?,
             pooled_f32: Tensor::uninit(ctx, &[mb, h], DType::F32)?,
             pooled_bf16: Tensor::uninit(ctx, &[mb, h], DType::BF16)?,
             raw_emb: Tensor::uninit(ctx, &[mb, cfg.embd_out], DType::F32)?,
+            i8_scratch: None,
         })
+    }
+
+    fn ensure_i8_scratch(
+        &mut self,
+        ctx: &MetalContext,
+        cfg: &Config,
+        layers: &[LayerW],
+        m: usize,
+    ) -> Result<()> {
+        if !k::i8_enabled(ctx) || m <= 32 {
+            return Ok(());
+        }
+        let need_q8 = layers.iter().any(|l| {
+            [
+                l.q.ty,
+                l.attn_out.ty,
+                l.ffn_gate.ty,
+                l.ffn_down.ty,
+                l.inp_gate.ty,
+                l.proj.ty,
+            ]
+            .contains(&GgmlType::Q8_0)
+        });
+        if !need_q8 {
+            return Ok(());
+        }
+        let max_k = cfg.ff.max(cfg.max_q_width()).max(cfg.hidden).max(cfg.ple_dim);
+        let Some(need) = k::i8_scratch_bytes(self.max_tokens, max_k, false) else {
+            return Ok(());
+        };
+        if self.i8_scratch.as_ref().is_none_or(|t| t.byte_len() < need) {
+            self.i8_scratch =
+                Some(Tensor::uninit(ctx, &[need.div_ceil(4)], DType::U32)?);
+        }
+        Ok(())
+    }
+
+    fn ensure_ple_raw(&mut self, ctx: &MetalContext, cfg: &Config) -> Result<()> {
+        let need = self.max_tokens * cfg.n_layer * cfg.ple_dim;
+        if self.ple_raw.numel() < need {
+            self.ple_raw = Tensor::uninit(
+                ctx,
+                &[self.max_tokens, cfg.n_layer * cfg.ple_dim],
+                DType::F32,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn ensure_layer_fallbacks(
+        &mut self,
+        ctx: &MetalContext,
+        cfg: &Config,
+        layers: &[LayerW],
+        m: usize,
+        mu: bool,
+    ) -> Result<()> {
+        if !mu {
+            return Ok(());
+        }
+        let mut need_h = false;
+        let mut need_mid = false;
+        let mut need_ffn_scratch = false;
+        let mut need_g_ple = false;
+        let mut need_ple_scratch = false;
+        for l in layers {
+            if k::needs_f32(&l.q, m, mu)
+                || k::needs_f32(&l.k, m, mu)
+                || k::needs_f32(&l.v, m, mu)
+                || k::needs_f32(&l.ffn_gate, m, mu)
+                || k::needs_f32(&l.ffn_up, m, mu)
+            {
+                need_h = true;
+            }
+            let down_f32 = k::needs_f32(&l.ffn_down, m, mu);
+            if down_f32 {
+                need_mid = true;
+            }
+            let geglu_fused = !down_f32
+                && l.ffn_gate.ty == l.ffn_up.ty
+                && l.ffn_gate.row_bytes == l.ffn_up.row_bytes
+                && match l.ffn_gate.ty {
+                    GgmlType::Bf16 => l.ffn_gate.cols.is_multiple_of(64),
+                    GgmlType::Q8_0 => l.ffn_gate.cols.is_multiple_of(32),
+                    GgmlType::Q4K => l.ffn_gate.cols.is_multiple_of(256),
+                    _ => false,
+                };
+            if !geglu_fused {
+                need_ffn_scratch = true;
+            }
+            let ple_f32 = k::needs_f32(&l.proj, m, mu);
+            if ple_f32 {
+                need_g_ple = true;
+            }
+            let ple_fused = !ple_f32
+                && match l.inp_gate.ty {
+                    GgmlType::Bf16 => l.inp_gate.cols.is_multiple_of(64),
+                    GgmlType::Q8_0 => l.inp_gate.cols.is_multiple_of(32),
+                    GgmlType::Q4K => l.inp_gate.cols.is_multiple_of(256),
+                    _ => false,
+                };
+            if !ple_fused {
+                need_ple_scratch = true;
+            }
+        }
+        let mt = self.max_tokens;
+        if need_h && self.h_f32.numel() < mt * cfg.hidden {
+            self.h_f32 = Tensor::uninit(ctx, &[mt, cfg.hidden], DType::F32)?;
+        }
+        if need_mid && self.mid_f32.numel() < mt * cfg.ff {
+            self.mid_f32 = Tensor::uninit(ctx, &[mt, cfg.ff], DType::F32)?;
+        }
+        if need_ffn_scratch {
+            if self.gate_f32.numel() < mt * cfg.ff {
+                self.gate_f32 = Tensor::uninit(ctx, &[mt, cfg.ff], DType::F32)?;
+            }
+            if self.up_f32.numel() < mt * cfg.ff {
+                self.up_f32 = Tensor::uninit(ctx, &[mt, cfg.ff], DType::F32)?;
+            }
+        }
+        if need_g_ple && self.g_ple_f32.numel() < mt * cfg.ple_dim {
+            self.g_ple_f32 = Tensor::uninit(ctx, &[mt, cfg.ple_dim], DType::F32)?;
+        }
+        if need_ple_scratch && self.ple_gate_f32.numel() < mt * cfg.ple_dim {
+            self.ple_gate_f32 = Tensor::uninit(ctx, &[mt, cfg.ple_dim], DType::F32)?;
+        }
+        Ok(())
     }
 
     pub fn ensure_capacity(
@@ -408,7 +562,7 @@ impl EmbeddingGemma2Model {
             let _ = ctx.pipeline(emb_name, k::SOURCE, MslVersion::V3_1)?;
         }
         let (attn_src, s256, s512) = if ctx.matrix_units() {
-            (k::SOURCE_ATTN, "eg2_attn_mu_256", "eg2_attn_mu_512")
+            (k::SOURCE_ATTN, k::attention_mu_spec(256)?.0, k::attention_mu_spec(512)?.0)
         } else {
             (k::SOURCE, "eg2_attn_scalar_256", "eg2_attn_scalar_512")
         };
@@ -439,6 +593,18 @@ impl EmbeddingGemma2Model {
             )?;
         }
         if ctx.matrix_units() {
+            let use_i8 = k::i8_enabled(ctx);
+            if self.cfg.ple_dim == 512 {
+                let ple_mp_name = match self.per_layer_model_proj.ty {
+                    GgmlType::Bf16 => "eg2_ple_model_proj_bf16",
+                    GgmlType::Q8_0 => "eg2_ple_model_proj_q8_0",
+                    _ => "",
+                };
+                if !ple_mp_name.is_empty() {
+                    let _ =
+                        ctx.pipeline(ple_mp_name, k::SOURCE_GEMM, MslVersion::V3_1)?;
+                }
+            }
             let has_bf16 = self.layers.iter().any(|l| l.q.ty == GgmlType::Bf16)
                 || self.per_layer_model_proj.ty == GgmlType::Bf16;
             let has_q8 = self.layers.iter().any(|l| {
@@ -483,13 +649,26 @@ impl EmbeddingGemma2Model {
                 ] {
                     let _ = ctx.pipeline(name, k::SOURCE_GEMM, MslVersion::V3_1)?;
                 }
+                if use_i8 {
+                    for name in [
+                        "eg2_quant_bf16_to_i8_g32_b_m32",
+                        "eg2_i8_q8_0_sets_m64",
+                        "eg2_i8_geglu_q8_0_m32",
+                        "eg2_i8_ple_q8_0_m64",
+                    ] {
+                        let _ = ctx.pipeline(name, k::SOURCE_GEMM, MslVersion::V3_1)?;
+                    }
+                }
             }
             if has_q4k {
                 for name in [
-                    "eg2_gemm_q4_k_sets_m64",
+                    "eg2_cmat_q4_k_n16_sk4",
+                    "eg2_gemm_q4_k_sets_m16",
                     "eg2_gemm_q4_k_sets_m128",
-                    "eg2_gemm_geglu_q4_k_m64",
+                    "eg2_gemm_geglu_q4_k_sk4",
+                    "eg2_gemm_geglu_q4_k_m16",
                     "eg2_gemm_geglu_q4_k_m128",
+                    "eg2_gemm_ple_q4_k_sk4",
                     "eg2_gemm_ple_q4_k_m64",
                     "eg2_gemm_ple_q4_k_m128",
                 ] {
@@ -548,11 +727,46 @@ impl EmbeddingGemma2Model {
         let b = batch.batch_size;
         let mu = ctx.matrix_units();
         sc.ensure_capacity(ctx, cfg, m, b)?;
+        sc.ensure_layer_fallbacks(ctx, cfg, &self.layers, m, mu)?;
+        sc.ensure_i8_scratch(ctx, cfg, &self.layers, m)?;
 
         stage_u32(&sc.tokens, &batch.tokens)?;
         stage_u32(&sc.positions, &batch.positions)?;
         stage_u32(&sc.seq_bounds, &batch.seq_bounds)?;
         stage_u32(&sc.seq_starts, &batch.seq_starts)?;
+        let (swa_tt, n_tiles_swa, full_tt, n_tiles_full) = if mu {
+            let mut swa_tt = 0usize;
+            let mut full_tt = 0usize;
+            for il in 0..cfg.n_layer {
+                let tt = k::attention_tile_tokens(
+                    cfg.head_dim_of(il),
+                    cfg.n_head,
+                    cfg.n_head_kv[il],
+                )?;
+                if cfg.swa[il] {
+                    swa_tt = tt;
+                } else {
+                    full_tt = tt;
+                }
+            }
+            let n_swa = if swa_tt > 0 {
+                let t = k::build_attention_tiles(&batch.seq_starts, swa_tt);
+                stage_u32(&sc.attn_tiles_swa, &t)?;
+                t.len() / 4
+            } else {
+                0
+            };
+            let n_full = if full_tt > 0 {
+                let t = k::build_attention_tiles(&batch.seq_starts, full_tt);
+                stage_u32(&sc.attn_tiles_full, &t)?;
+                t.len() / 4
+            } else {
+                0
+            };
+            (swa_tt, n_swa, full_tt, n_full)
+        } else {
+            (0, 0, 0, 0)
+        };
         let n_soft = if let Some((vals, rows)) = soft {
             ensure!(
                 vals.len() == rows.len() * cfg.hidden,
@@ -573,7 +787,7 @@ impl EmbeddingGemma2Model {
         };
 
         let mut pass = ctx.begin_concurrent()?;
-        if m <= SHORT_PASS_MAX_TOKENS {
+        if m <= SHORT_PASS_MAX_TOKENS || (mu && m <= max_pack_tokens(ctx)) {
             pass.set_short();
         }
 
@@ -597,22 +811,12 @@ impl EmbeddingGemma2Model {
             pass.memory_barrier()?;
         }
 
-        // 2. Global PLE projection from combined embedding (`sc.x` / `sc.h_bf16`).
-        k::proj_sets(
+        // 2. Global PLE projection + 1/sqrt(H) + RMSNorm + transpose -> `sc.ple`.
+        let fused_ple = k::ple_model_proj(
             ctx,
             &pass,
-            &sc.x,
+            &self.per_layer_model_proj,
             &sc.h_bf16,
-            &[(&self.per_layer_model_proj, &sc.ple_raw)],
-            m,
-        )?;
-        pass.memory_barrier()?;
-
-        // 3. Concurrently normalize+transpose PLE and normalize layer 0 attention input.
-        k::ple_norm_transpose(
-            ctx,
-            &pass,
-            &sc.ple_raw,
             &self.per_layer_proj_norm,
             &sc.ple,
             cfg.n_layer,
@@ -621,6 +825,34 @@ impl EmbeddingGemma2Model {
             1.0 / sqrt_h,
             cfg.rms_eps,
         )?;
+        if fused_ple {
+            // `rmsnorm_to_bf16` below overwrites `sc.h_bf16`; wait for fused PLE to finish reading it.
+            pass.memory_barrier()?;
+        } else {
+            sc.ensure_ple_raw(ctx, cfg)?;
+            k::proj_sets(
+                ctx,
+                &pass,
+                &sc.x,
+                &sc.h_bf16,
+                &[(&self.per_layer_model_proj, &sc.ple_raw)],
+                m,
+            )?;
+            pass.memory_barrier()?;
+            // 3. Concurrently normalize+transpose PLE and normalize layer 0 attention input.
+            k::ple_norm_transpose(
+                ctx,
+                &pass,
+                &sc.ple_raw,
+                &self.per_layer_proj_norm,
+                &sc.ple,
+                cfg.n_layer,
+                cfg.ple_dim,
+                m,
+                1.0 / sqrt_h,
+                cfg.rms_eps,
+            )?;
+        }
         let qkv_f32_0 = {
             let l0 = &self.layers[0];
             k::needs_f32(&l0.q, m, mu)
@@ -660,13 +892,15 @@ impl EmbeddingGemma2Model {
             let heads_bf16 = sc.heads_bf16.view(0, &[m * qw])?;
             let heads_f32 = sc.heads_f32.view(0, &[m * qw])?;
 
-            k::proj_sets(
+            let i8_sc = sc.i8_scratch.as_ref();
+            k::proj_sets_i8(
                 ctx,
                 &pass,
                 &sc.h_f32,
                 &sc.h_bf16,
                 &[(&l.q, &q_f32), (&l.k, &k_f32), (&l.v, &v_f32)],
                 m,
+                i8_sc,
             )?;
             pass.memory_barrier()?;
 
@@ -692,13 +926,26 @@ impl EmbeddingGemma2Model {
             pass.memory_barrier()?;
 
             let attn_out_needs_f32 = k::needs_f32(&l.attn_out, m, mu);
-            pass = k::attention_jobs(
+            let attn_tiles = if mu {
+                let tt = k::attention_tile_tokens(head_dim, n_head, kvh)?;
+                if cfg.swa[il] && tt == swa_tt && n_tiles_swa > 0 {
+                    Some((&sc.attn_tiles_swa, n_tiles_swa))
+                } else if !cfg.swa[il] && tt == full_tt && n_tiles_full > 0 {
+                    Some((&sc.attn_tiles_full, n_tiles_full))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            pass = k::attention_jobs_tiled(
                 ctx,
                 pass,
                 &q_f16,
                 &k_f16,
                 &v_f16,
                 &sc.seq_bounds,
+                attn_tiles,
                 &heads_bf16,
                 attn_out_needs_f32.then_some(&heads_f32),
                 n_head,
@@ -709,13 +956,14 @@ impl EmbeddingGemma2Model {
             )?;
             pass.memory_barrier()?;
 
-            k::proj_sets(
+            k::proj_sets_i8(
                 ctx,
                 &pass,
                 &heads_f32,
                 &heads_bf16,
                 &[(&l.attn_out, &sc.attn_out)],
                 m,
+                i8_sc,
             )?;
             pass.memory_barrier()?;
 
@@ -737,7 +985,7 @@ impl EmbeddingGemma2Model {
             pass.memory_barrier()?;
 
             let down_needs_f32 = k::needs_f32(&l.ffn_down, m, mu);
-            k::geglu_proj(
+            k::geglu_proj_i8(
                 ctx,
                 &pass,
                 &l.ffn_gate,
@@ -749,16 +997,18 @@ impl EmbeddingGemma2Model {
                 &sc.gate_f32,
                 &sc.up_f32,
                 m,
+                i8_sc,
             )?;
             pass.memory_barrier()?;
 
-            k::proj_sets(
+            k::proj_sets_i8(
                 ctx,
                 &pass,
                 &sc.mid_f32,
                 &sc.mid_bf16,
                 &[(&l.ffn_down, &sc.ffn_out)],
                 m,
+                i8_sc,
             )?;
             pass.memory_barrier()?;
 
@@ -778,7 +1028,7 @@ impl EmbeddingGemma2Model {
 
             let ple_slice = sc.ple.view(il * m * cfg.ple_dim, &[m, cfg.ple_dim])?;
             let ple_proj_needs_f32 = k::needs_f32(&l.proj, m, mu);
-            k::ple_proj(
+            k::ple_proj_i8(
                 ctx,
                 &pass,
                 &l.inp_gate,
@@ -789,16 +1039,18 @@ impl EmbeddingGemma2Model {
                 ple_proj_needs_f32.then_some(&sc.g_ple_f32),
                 &sc.ple_gate_f32,
                 m,
+                i8_sc,
             )?;
             pass.memory_barrier()?;
 
-            k::proj_sets(
+            k::proj_sets_i8(
                 ctx,
                 &pass,
                 &sc.g_ple_f32,
                 &sc.g_ple_bf16,
                 &[(&l.proj, &sc.p_out)],
                 m,
+                i8_sc,
             )?;
             pass.memory_barrier()?;
 
@@ -901,6 +1153,7 @@ impl EmbeddingGemma2Model {
             return Ok(Vec::new());
         }
 
+        let pack_limit = max_pack_tokens(ctx);
         let mut all_embeddings = Vec::with_capacity(seqs.len());
         let mut idx = 0usize;
         while idx < seqs.len() {
@@ -908,12 +1161,12 @@ impl EmbeddingGemma2Model {
             let mut end = idx;
             while end < seqs.len() {
                 let len = seqs[end].len();
-                if end > idx && chunk_tokens + len > MAX_PACK_TOKENS {
+                if end > idx && chunk_tokens + len > pack_limit {
                     break;
                 }
                 chunk_tokens += len;
                 end += 1;
-                if chunk_tokens >= MAX_PACK_TOKENS {
+                if chunk_tokens >= pack_limit {
                     break;
                 }
             }
@@ -953,13 +1206,16 @@ impl EmbeddingGemma2Model {
             .tokenizer
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("EmbeddingGemma2Model has no tokenizer"))?;
-        let mut encoded = Vec::with_capacity(texts.len());
-        let mut prompt_tokens = 0usize;
-        for &t in texts {
-            let ids = tok.encode(t)?;
-            prompt_tokens += ids.len();
-            encoded.push(ids);
-        }
+        let encoded: Vec<Vec<u32>> = if texts.len() >= 8 {
+            texts.par_iter().map(|&t| tok.encode(t)).collect::<Result<Vec<_>>>()?
+        } else {
+            let mut out = Vec::with_capacity(texts.len());
+            for &t in texts {
+                out.push(tok.encode(t)?);
+            }
+            out
+        };
+        let prompt_tokens: usize = encoded.iter().map(Vec::len).sum();
         let slices: Vec<&[u32]> = encoded.iter().map(|v| v.as_slice()).collect();
         let embs = self.embed_token_batches(ctx, sc, &slices, dimensions, normalize)?;
         Ok((embs, prompt_tokens))
@@ -1005,18 +1261,19 @@ impl EmbeddingGemma2Model {
         let total_prompt_tokens: usize = assembled.iter().map(|s| s.tokens.len()).sum();
         let mut all_embeddings = Vec::with_capacity(assembled.len());
 
+        let pack_limit = max_pack_tokens(ctx);
         let mut idx = 0usize;
         while idx < assembled.len() {
             let mut chunk_tokens = 0usize;
             let mut end = idx;
             while end < assembled.len() {
                 let len = assembled[end].tokens.len();
-                if end > idx && chunk_tokens + len > MAX_PACK_TOKENS {
+                if end > idx && chunk_tokens + len > pack_limit {
                     break;
                 }
                 chunk_tokens += len;
                 end += 1;
-                if chunk_tokens >= MAX_PACK_TOKENS {
+                if chunk_tokens >= pack_limit {
                     break;
                 }
             }

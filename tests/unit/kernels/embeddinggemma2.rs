@@ -546,6 +546,22 @@ fn assert_gemm(
     }
 }
 
+fn assert_rms_close(got: &[f32], want: &[f32], rel: f64, label: &str) {
+    assert_eq!(got.len(), want.len());
+    assert!(got.iter().all(|v| v.is_finite()), "{label}: non-finite output");
+    let rms =
+        (got.iter().zip(want).map(|(&a, &b)| f64::from(a - b).powi(2)).sum::<f64>()
+            / got.len().max(1) as f64)
+            .sqrt();
+    let out_rms = (want.iter().map(|&a| f64::from(a).powi(2)).sum::<f64>()
+        / want.len().max(1) as f64)
+        .sqrt();
+    assert!(
+        rms <= rel * out_rms.max(1e-6),
+        "{label}: rms {rms:.6e} > {rel} * out_rms {out_rms:.6e}"
+    );
+}
+
 /// What a fused gate kernel multiplied. With matrix units the projection is
 /// inside it, so the reference's; without them it went through `scratch`, which
 /// is checked as a GEMM and then taken as the elementwise kernel's input.
@@ -645,50 +661,22 @@ fn gemm_sets_geglu_and_ple_match_cpu_at_route_boundaries() {
             .unwrap();
             pass.commit_wait().unwrap();
 
-            let (rw0, rw1, rw2, rwg, rwu, rwp) = if !ctx.matrix_units() {
-                (
-                    cw0.clone(),
-                    cw1.clone(),
-                    cw2.clone(),
-                    cwg.clone(),
-                    cwu.clone(),
-                    cwp.clone(),
-                )
-            } else if ty == GgmlType::Bf16 {
-                (
-                    bw0.clone(),
-                    bw1.clone(),
-                    bw2.clone(),
-                    bwg.clone(),
-                    bwu.clone(),
-                    bwp.clone(),
-                )
-            } else if ty == GgmlType::Q8_0 || m > glm53::GEMV_MAX_ROWS {
-                (
-                    gm_round_vec(&cw0),
-                    gm_round_vec(&cw1),
-                    gm_round_vec(&cw2),
-                    gm_round_vec(&cwg),
-                    gm_round_vec(&cwu),
-                    gm_round_vec(&cwp),
-                )
-            } else {
-                (
-                    cw0.clone(),
-                    cw1.clone(),
-                    cw2.clone(),
-                    cwg.clone(),
-                    cwu.clone(),
-                    cwp.clone(),
-                )
+            let ref_w = |cw: &[f32], bw: &[f32]| -> Vec<f32> {
+                if !ctx.matrix_units() {
+                    cw.to_vec()
+                } else if ty == GgmlType::Bf16 {
+                    bw.to_vec()
+                } else {
+                    gm_round_vec(cw)
+                }
             };
 
-            assert_gemm(&ctx, &y0, &rw0, &x_q, m, k, n0);
-            assert_gemm(&ctx, &y1, &rw1, &x_q, m, k, n1);
-            assert_gemm(&ctx, &y2, &rw2, &x_q, m, k, n2);
+            assert_gemm(&ctx, &y0, &ref_w(&cw0, &bw0), &x_q, m, k, n0);
+            assert_gemm(&ctx, &y1, &ref_w(&cw1, &bw1), &x_q, m, k, n1);
+            assert_gemm(&ctx, &y2, &ref_w(&cw2, &bw2), &x_q, m, k, n2);
 
-            let cg = projected(&ctx, &gg_s1, &rwg, &x_q, m, k, ff);
-            let cu = projected(&ctx, &gg_s2, &rwu, &x_q, m, k, ff);
+            let cg = projected(&ctx, &gg_s1, &ref_w(&cwg, &bwg), &x_q, m, k, ff);
+            let cu = projected(&ctx, &gg_s2, &ref_w(&cwu, &bwu), &x_q, m, k, ff);
             let exp_gg: Vec<f32> =
                 cg.iter().zip(&cu).map(|(&g, &u)| eg2_gelu_tanh(g) * u).collect();
             assert_close(
@@ -698,7 +686,7 @@ fn gemm_sets_geglu_and_ple_match_cpu_at_route_boundaries() {
                 2e-2,
             );
 
-            let cp = projected(&ctx, &ple_s, &rwp, &x_q, m, k, ple);
+            let cp = projected(&ctx, &ple_s, &ref_w(&cwp, &bwp), &x_q, m, k, ple);
             let exp_ple: Vec<f32> =
                 cp.iter().zip(&inp_ple).map(|(&g, &p)| eg2_gelu_tanh(g) * p).collect();
             assert_close(
@@ -709,8 +697,8 @@ fn gemm_sets_geglu_and_ple_match_cpu_at_route_boundaries() {
             );
         }
 
-        // Verify narrow multi-M-block Split-K (17..=32, total_n <= 1024) and M > 1024 m256 routing.
-        if matches!(ty, GgmlType::Bf16 | GgmlType::Q8_0) {
+        // Verify narrow multi-M-block Split-K (17..=32, total_n <= 1024) and M > 1024 routing.
+        if matches!(ty, GgmlType::Bf16 | GgmlType::Q8_0 | GgmlType::Q4K) {
             let m = 19usize;
             let x_f32 = f32s(&mut rng, m * k, -1.0, 1.0);
             let x_q = bf16_round_vec(&x_f32);
@@ -742,7 +730,6 @@ fn gemm_sets_geglu_and_ple_match_cpu_at_route_boundaries() {
             let mg = glm53::QWeight::from_bytes(&ctx, &mg_raw, ty, mk, mn).unwrap();
             let mu = glm53::QWeight::from_bytes(&ctx, &mu_raw, ty, mk, mn).unwrap();
             let mp = glm53::QWeight::from_bytes(&ctx, &mp_raw, ty, mk, mn).unwrap();
-            // The rounded operands are the matrix-unit paths'.
             let big = |w: &[f32]| {
                 if ctx.matrix_units() { gm_round_vec(w) } else { w.to_vec() }
             };
@@ -1163,4 +1150,399 @@ fn attention_jobs_split_matches_one_scalar_dispatch() {
     assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
     let (a, b) = (wb.to_f32().unwrap(), sb.to_f32().unwrap());
     assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+}
+
+#[test]
+fn build_attention_tiles_isolates_sequences_and_covers_all_tokens() {
+    let starts = [0u32, 1, 10, 27, 38, 107];
+    for tile_tokens in [1usize, 4, 8, 16, 32, 64] {
+        let tiles = build_attention_tiles(&starts, tile_tokens);
+        assert_eq!(tiles.len() % 4, 0);
+        let n_tiles = tiles.len() / 4;
+        assert!(n_tiles <= 107);
+        let mut covered = vec![0usize; 107];
+        for t in tiles.chunks_exact(4) {
+            let (qs, qe, ss, se) =
+                (t[0] as usize, t[1] as usize, t[2] as usize, t[3] as usize);
+            assert!(qs < qe && qe - qs <= tile_tokens);
+            assert!(ss <= qs && qe <= se);
+            assert!(
+                starts.windows(2).any(|w| w[0] as usize == ss && w[1] as usize == se)
+            );
+            for c in &mut covered[qs..qe] {
+                *c += 1;
+            }
+        }
+        assert!(covered.iter().all(|&c| c == 1));
+    }
+}
+
+#[test]
+fn attention_mu_all_variants_and_tiled_mode_match_cpu() {
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(42);
+
+    // Packed multi-sequence layout with both short ragged sequences and an interior
+    // sequence spanning multiple BK=64 and BK=128 tiles (lengths 1, 19, 273, 69 -> M=362).
+    let starts = [0u32, 1, 20, 293, 362];
+    let m = *starts.last().unwrap() as usize;
+    let mut bounds = Vec::with_capacity(2 * m);
+    for w in starts.windows(2) {
+        for _ in w[0]..w[1] {
+            bounds.push(w[0]);
+            bounds.push(w[1]);
+        }
+    }
+    let bounds_t = u32_tensor(&ctx, &bounds);
+
+    let cases: &[(usize, usize, usize, usize, &str, usize)] = &[
+        (4, 4, 64, 0, "eg2_attn_mu_64", 32),
+        (4, 4, 72, 0, "eg2_attn_mu_72", 32),
+        (4, 2, 256, 96, "eg2_attn_mu_256", 16),
+        (4, 1, 512, 0, "eg2_attn_mu_512", 16),
+    ];
+
+    for &(n_head, kvh, d, hw, kernel, bq) in cases {
+        let q = f32s(&mut rng, m * n_head * d, -0.35, 0.35);
+        let k = f32s(&mut rng, m * kvh * d, -0.35, 0.35);
+        let v = f32s(&mut rng, m * kvh * d, -0.35, 0.35);
+        let qt = f16_tensor(&ctx, &q, &[m, n_head, d]);
+        let kt = f16_tensor(&ctx, &k, &[m, kvh, d]);
+        let vt = f16_tensor(&ctx, &v, &[m, kvh, d]);
+        let cpu = eg2_attention(
+            &f16_round_vec(&q),
+            &f16_round_vec(&k),
+            &f16_round_vec(&v),
+            &bounds,
+            n_head,
+            kvh,
+            d,
+            hw,
+        );
+
+        let g = n_head / kvh;
+        let tiles = build_attention_tiles(&starts, bq / g);
+        let n_tiles = tiles.len() / 4;
+        let tiles_t = u32_tensor(&ctx, &tiles);
+
+        let ob_bounds = Tensor::zeros(&ctx, &[m, n_head, d], DType::BF16).unwrap();
+        let of_bounds = Tensor::zeros(&ctx, &[m, n_head, d], DType::F32).unwrap();
+        let ob_tiles = Tensor::zeros(&ctx, &[m, n_head, d], DType::BF16).unwrap();
+        let of_tiles = Tensor::zeros(&ctx, &[m, n_head, d], DType::F32).unwrap();
+
+        let pass = ctx.begin().unwrap();
+        attention_mu_dispatch(
+            &ctx,
+            &pass,
+            &qt,
+            &kt,
+            &vt,
+            &bounds_t,
+            None,
+            &ob_bounds,
+            Some(&of_bounds),
+            n_head,
+            kvh,
+            d,
+            hw,
+            m,
+            Some((kernel, bq)),
+        )
+        .unwrap();
+        attention_mu_dispatch(
+            &ctx,
+            &pass,
+            &qt,
+            &kt,
+            &vt,
+            &bounds_t,
+            None,
+            &ob_bounds,
+            None,
+            n_head,
+            kvh,
+            d,
+            hw,
+            m,
+            Some((kernel, bq)),
+        )
+        .unwrap();
+        attention_mu_dispatch(
+            &ctx,
+            &pass,
+            &qt,
+            &kt,
+            &vt,
+            &tiles_t,
+            Some(n_tiles),
+            &ob_tiles,
+            Some(&of_tiles),
+            n_head,
+            kvh,
+            d,
+            hw,
+            m,
+            Some((kernel, bq)),
+        )
+        .unwrap();
+        attention_mu_dispatch(
+            &ctx,
+            &pass,
+            &qt,
+            &kt,
+            &vt,
+            &tiles_t,
+            Some(n_tiles),
+            &ob_tiles,
+            None,
+            n_head,
+            kvh,
+            d,
+            hw,
+            m,
+            Some((kernel, bq)),
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+
+        assert_close(&of_bounds.to_f32().unwrap(), &cpu, 3e-3, 3e-3);
+        assert_close(&of_tiles.to_f32().unwrap(), &cpu, 3e-3, 3e-3);
+        assert_close(
+            &ob_bounds.to_f32().unwrap(),
+            &bf16_round_vec(&cpu),
+            1.5e-2,
+            1.5e-2,
+        );
+        assert_close(
+            &ob_tiles.to_f32().unwrap(),
+            &bf16_round_vec(&cpu),
+            1.5e-2,
+            1.5e-2,
+        );
+    }
+}
+
+#[test]
+fn ple_model_proj_matches_cpu_across_bf16_q8_0() {
+    let ctx = ctx();
+    if !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(41);
+    let (n_layer, ple_dim, k) = (3usize, 512usize, 512usize);
+    let inv_sqrt_h = 1.0 / (k as f32).sqrt();
+    let eps = 1e-6f32;
+    let norm_w = f32s(&mut rng, ple_dim, 0.5, 1.5);
+    let norm_w_t = Tensor::from_f32(&ctx, &norm_w, &[ple_dim]).unwrap();
+
+    for (ty, ms) in [
+        (GgmlType::Bf16, &[1usize, 17, 65][..]),
+        (GgmlType::Q8_0, &[1usize, 17, 64][..]),
+    ] {
+        let rows = n_layer * ple_dim;
+        let raw = random_blocks(&mut rng, ty, rows * k);
+        let w = glm53::QWeight::from_bytes(&ctx, &raw, ty, k, rows).unwrap();
+        let cw = deq(&raw, ty, rows * k);
+        let rw =
+            if ty == GgmlType::Bf16 { bf16_round_vec(&cw) } else { gm_round_vec(&cw) };
+
+        for &m in ms {
+            let x_q = bf16_round_vec(&f32s(&mut rng, m * k, -1.0, 1.0));
+            let xb_t = bf16_tensor(&ctx, &x_q, &[m, k]);
+            let ple_out =
+                Tensor::zeros(&ctx, &[n_layer, m, ple_dim], DType::F32).unwrap();
+
+            let pass = ctx.begin().unwrap();
+            let ran = ple_model_proj(
+                &ctx, &pass, &w, &xb_t, &norm_w_t, &ple_out, n_layer, ple_dim, m,
+                inv_sqrt_h, eps,
+            )
+            .unwrap();
+            assert!(ran, "expected fused ple_model_proj for {ty:?} m={m}");
+            pass.commit_wait().unwrap();
+
+            let raw_proj = matmul_f32(&rw, &x_q, m, k, rows);
+            let mut want = vec![0.0f32; n_layer * m * ple_dim];
+            for il in 0..n_layer {
+                for r in 0..m {
+                    let src = &raw_proj
+                        [r * rows + il * ple_dim..r * rows + (il + 1) * ple_dim];
+                    let scaled: Vec<f32> =
+                        src.iter().map(|&v| v * inv_sqrt_h).collect();
+                    let normed = eg2_rmsnorm_row(&scaled, Some(&norm_w), eps);
+                    let dst = (il * m + r) * ple_dim;
+                    want[dst..dst + ple_dim].copy_from_slice(&normed);
+                }
+            }
+            assert_close(&ple_out.to_f32().unwrap(), &want, 5e-3, 5e-3);
+        }
+    }
+
+    // Q5_K falls back cleanly to glm53::gemm_bx + ple_norm_transpose.
+    let rows = n_layer * ple_dim;
+    let raw_q5k = random_blocks(&mut rng, GgmlType::Q5K, rows * k);
+    let w_q5k =
+        glm53::QWeight::from_bytes(&ctx, &raw_q5k, GgmlType::Q5K, k, rows).unwrap();
+    let xb_t = bf16_tensor(&ctx, &vec![0.0f32; 16 * k], &[16, k]);
+    let ple_out = Tensor::zeros(&ctx, &[n_layer, 16, ple_dim], DType::F32).unwrap();
+    let pass = ctx.begin().unwrap();
+    let ran = ple_model_proj(
+        &ctx, &pass, &w_q5k, &xb_t, &norm_w_t, &ple_out, n_layer, ple_dim, 16,
+        inv_sqrt_h, eps,
+    )
+    .unwrap();
+    assert!(!ran, "Q5_K ple_model_proj should fall back to gemm_bx");
+    pass.commit_wait().unwrap();
+}
+
+#[test]
+fn i8_prequant_sets_geglu_ple_and_edge_cases_match_cpu() {
+    let ctx = ctx();
+    if !i8_enabled(&ctx) {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(43);
+    let (m, k, n0, n1, n2) = (67usize, 512usize, 514usize, 256usize, 128usize);
+    let need = i8_scratch_bytes(m, k, false).unwrap();
+    let i8_sc = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+    let i8_sc_ref = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+
+    let ty = GgmlType::Q8_0;
+    let r0 = random_blocks(&mut rng, ty, n0 * k);
+    let r1 = random_blocks(&mut rng, ty, n1 * k);
+    let r2 = random_blocks(&mut rng, ty, n2 * k);
+    let rg = random_blocks(&mut rng, ty, n1 * k);
+    let ru = random_blocks(&mut rng, ty, n1 * k);
+    let rp = random_blocks(&mut rng, ty, n1 * k);
+    let w0 = glm53::QWeight::from_bytes(&ctx, &r0, ty, k, n0).unwrap();
+    let w1 = glm53::QWeight::from_bytes(&ctx, &r1, ty, k, n1).unwrap();
+    let w2 = glm53::QWeight::from_bytes(&ctx, &r2, ty, k, n2).unwrap();
+    let wg = glm53::QWeight::from_bytes(&ctx, &rg, ty, k, n1).unwrap();
+    let wu = glm53::QWeight::from_bytes(&ctx, &ru, ty, k, n1).unwrap();
+    let wp = glm53::QWeight::from_bytes(&ctx, &rp, ty, k, n1).unwrap();
+    let cw0 = deq(&r0, ty, n0 * k);
+    let cw1 = deq(&r1, ty, n1 * k);
+    let cw2 = deq(&r2, ty, n2 * k);
+    let cwg = deq(&rg, ty, n1 * k);
+    let cwu = deq(&ru, ty, n1 * k);
+    let cwp = deq(&rp, ty, n1 * k);
+
+    // Mix normal rows, tiny subnormal row (~1e-38), and NaN/Inf lanes.
+    let mut x_q = bf16_round_vec(&f32s(&mut rng, m * k, -1.0, 1.0));
+    for (c, slot) in x_q.iter_mut().take(k).enumerate() {
+        *slot = half::bf16::from_f32(1.0e-38 * ((c % 7) as f32 - 3.0)).to_f32();
+    }
+    x_q[k] = f32::NAN;
+    x_q[k + 1] = f32::INFINITY;
+    x_q[k + 2] = f32::NEG_INFINITY;
+    let x_clean: Vec<f32> =
+        x_q.iter().map(|&v| if v.is_finite() { v } else { 0.0 }).collect();
+
+    let xf = Tensor::zeros(&ctx, &[1], DType::F32).unwrap();
+    let xb = bf16_tensor(&ctx, &x_q, &[m, k]);
+    let inp_ple = f32s(&mut rng, m * n1, -1.5, 1.5);
+    let inp_ple_t = Tensor::from_f32(&ctx, &inp_ple, &[m, n1]).unwrap();
+    let y0 = Tensor::zeros(&ctx, &[m, n0], DType::F32).unwrap();
+    let y1 = Tensor::zeros(&ctx, &[m, n1], DType::F32).unwrap();
+    let y2 = Tensor::zeros(&ctx, &[m, n2], DType::F32).unwrap();
+    let gg_out = Tensor::zeros(&ctx, &[m, n1], DType::BF16).unwrap();
+    let ple_out = Tensor::zeros(&ctx, &[m, n1], DType::BF16).unwrap();
+    let dummy = Tensor::zeros(&ctx, &[1], DType::F32).unwrap();
+
+    // Verify 0-SMEM `eg2_quant_bf16_to_i8_g32_b` and 16B-load `_m32` are bit-identical.
+    let (aq_ref, am_ref, qs_ref) =
+        i8_scratch_bindings(&i8_sc_ref, m, k, false).unwrap();
+    let q16_pipe = ctx
+        .pipeline("eg2_quant_bf16_to_i8_g32_b", SOURCE_GEMM, MslVersion::V3_1)
+        .unwrap();
+    let pass = ctx.begin().unwrap();
+    pass.dispatch_at(
+        &q16_pipe,
+        &[xb.binding(), aq_ref, am_ref, qs_ref],
+        &[&u32_bytes(m), &u32_bytes(k), &u32_bytes(0)],
+        Grid::Threadgroups {
+            groups: (k / 32, m.div_ceil(16), 1),
+            threadgroup: (128, 1, 1),
+        },
+    )
+    .unwrap();
+    proj_sets_i8(
+        &ctx,
+        &pass,
+        &xf,
+        &xb,
+        &[(&w0, &y0), (&w1, &y1), (&w2, &y2)],
+        m,
+        Some(&i8_sc),
+    )
+    .unwrap();
+    pass.memory_barrier().unwrap();
+    geglu_proj_i8(
+        &ctx,
+        &pass,
+        &wg,
+        &wu,
+        &xf,
+        &xb,
+        &gg_out,
+        None,
+        &dummy,
+        &dummy,
+        m,
+        Some(&i8_sc),
+    )
+    .unwrap();
+    pass.memory_barrier().unwrap();
+    ple_proj_i8(
+        &ctx,
+        &pass,
+        &wp,
+        &xf,
+        &xb,
+        &inp_ple_t,
+        &ple_out,
+        None,
+        &dummy,
+        m,
+        Some(&i8_sc),
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+
+    assert_eq!(
+        i8_sc.to_u32().unwrap(),
+        i8_sc_ref.to_u32().unwrap(),
+        "eg2_quant_bf16_to_i8_g32_b and _m32 diverged"
+    );
+
+    let g0 = y0.to_f32().unwrap();
+    assert_rms_close(&g0, &matmul_f32(&cw0, &x_clean, m, k, n0), 1.2e-2, "i8 y0");
+    // Verify row 0 (subnormal ~1e-38) was preserved by the 2^64 prescale guard.
+    assert!(g0[..n0].iter().any(|&v| v != 0.0), "subnormal row zeroed for Q8_0");
+    assert_rms_close(
+        &y1.to_f32().unwrap(),
+        &matmul_f32(&cw1, &x_clean, m, k, n1),
+        1.2e-2,
+        "i8 y1",
+    );
+    assert_rms_close(
+        &y2.to_f32().unwrap(),
+        &matmul_f32(&cw2, &x_clean, m, k, n2),
+        1.2e-2,
+        "i8 y2",
+    );
+
+    let cg = matmul_f32(&cwg, &x_clean, m, k, n1);
+    let cu = matmul_f32(&cwu, &x_clean, m, k, n1);
+    let exp_gg: Vec<f32> =
+        cg.iter().zip(&cu).map(|(&g, &u)| eg2_gelu_tanh(g) * u).collect();
+    assert_rms_close(&gg_out.to_f32().unwrap(), &exp_gg, 2e-2, "i8 geglu");
+
+    let cp = matmul_f32(&cwp, &x_clean, m, k, n1);
+    let exp_ple: Vec<f32> =
+        cp.iter().zip(&inp_ple).map(|(&g, &p)| eg2_gelu_tanh(g) * p).collect();
+    assert_rms_close(&ple_out.to_f32().unwrap(), &exp_ple, 2e-2, "i8 ple");
 }

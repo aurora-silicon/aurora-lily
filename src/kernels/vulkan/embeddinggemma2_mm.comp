@@ -1,9 +1,12 @@
 #version 460
 // EmbeddingGemma 2 multimodal kernels: soft-token scatter, vision (gemma4v),
 // and audio Conformer (gemma4a) (`src/kernels/embeddinggemma2_mm.rs`).
-#define GLM53_EXT_TYPES
+#define LILY_PRECISE_ISOLATED
 #include "common.glsl"
 #include "gemma4_half.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16RO { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32x4RO { vec4 v[]; };
 
 // BF16 is written as its 16 bits (common.glsl, `bf16_bits`), never through the
 // bfloat type: a GPU without matrix units does not enable that type, and one
@@ -33,6 +36,10 @@ float eg2_silu(float x) {
     return x / (1.0 + exp(-clamp(x, -80.0, 80.0)));
 }
 
+vec4 eg2_silu4(vec4 x) {
+    return x / (vec4(1.0) + exp(-clamp(x, vec4(-80.0), vec4(80.0))));
+}
+
 // ---------------------------------------------------------------------------
 // 1. Overwrite soft-token rows in packed x_f32 [M, H] and x_bf16 [M, H].
 // Grid (n_soft, 1, 1), 128 threads.
@@ -43,14 +50,14 @@ float eg2_silu(float x) {
 #ifdef KERNEL_eg2_scatter_soft_tokens
 void main() {
     const uint s = gl_WorkGroupID.x;
-    const uint n_soft = arg_u32(5);
+    const uint n_soft = arg_u32_ro(5);
     if (s >= n_soft) return;
     const uint tid = gl_LocalInvocationIndex;
-    const uint H = arg_u32(4);
+    const uint H = arg_u32_ro(4);
     const uint H4 = H >> 2u;
-    const uint dst_row = U32(arg(1)).v[s];
+    const uint dst_row = U32RO(arg(1)).v[s];
 
-    F32x4 src = F32x4(arg(0) + 4u * uint64_t(s) * uint64_t(H));
+    F32x4RO src = F32x4RO(arg(0) + 4u * uint64_t(s) * uint64_t(H));
     F32x4 xf = F32x4(arg(2) + 4u * uint64_t(dst_row) * uint64_t(H));
     const uint64_t outb_addr = arg(3) + 2u * uint64_t(dst_row) * uint64_t(H);
     const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
@@ -81,19 +88,19 @@ void main() {
     const uint tid = gl_LocalInvocationIndex;
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
-    const uint H = arg_u32(7);
-    const uint pos_size = arg_u32(8);
-    const float eps = arg_f32(9);
-    const uint want_f32 = arg_u32(10);
+    const uint H = arg_u32_ro(7);
+    const uint pos_size = arg_u32_ro(8);
+    const float eps = arg_f32_ro(9);
+    const uint want_f32 = arg_u32_ro(10);
     const uint H4 = H >> 2u;
 
-    const uint px = min(U32(arg(2)).v[r], pos_size - 1u);
-    const uint py = min(U32(arg(3)).v[r], pos_size - 1u);
+    const uint px = min(U32RO(arg(2)).v[r], pos_size - 1u);
+    const uint py = min(U32RO(arg(3)).v[r], pos_size - 1u);
 
     F32x4 x = F32x4(arg(0) + 4u * uint64_t(r) * uint64_t(H));
-    F32x4 tx = F32x4(arg(1) + 4u * uint64_t(px) * uint64_t(H));
-    F32x4 ty = F32x4(arg(1) + 4u * (uint64_t(pos_size) + uint64_t(py)) * uint64_t(H));
-    F32x4 nw = F32x4(arg(4));
+    F32x4RO tx = F32x4RO(arg(1) + 4u * uint64_t(px) * uint64_t(H));
+    F32x4RO ty = F32x4RO(arg(1) + 4u * (uint64_t(pos_size) + uint64_t(py)) * uint64_t(H));
+    F32x4RO nw = F32x4RO(arg(4));
     const uint64_t outb_addr = arg(5) + 2u * uint64_t(r) * uint64_t(H);
     const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
     F32x4 outf = F32x4(arg(6) + 4u * uint64_t(r) * uint64_t(H));
@@ -101,8 +108,9 @@ void main() {
     if (H4 == 192u) {
         const vec4 v0 = x.v[tid] + tx.v[tid] + ty.v[tid];
         x.v[tid] = v0;
+        const bool hi = tid < 64u;
         vec4 v1 = vec4(0.0);
-        if (tid < 64u) {
+        if (hi) {
             v1 = x.v[tid + 128u] + tx.v[tid + 128u] + ty.v[tid + 128u];
             x.v[tid + 128u] = v1;
         }
@@ -118,10 +126,46 @@ void main() {
         const vec4 o0 = (v0 * inv) * nw.v[tid];
         EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, o0)
         if (want_f32 != 0u) outf.v[tid] = o0;
-        if (tid < 64u) {
+        if (hi) {
             const vec4 o1 = (v1 * inv) * nw.v[tid + 128u];
             EG2_STORE_BF16_X4(outb_addr, b_aligned, tid + 128u, o1)
             if (want_f32 != 0u) outf.v[tid + 128u] = o1;
+        }
+        return;
+    }
+
+    if (H4 == 288u) {
+        const vec4 v0 = x.v[tid] + tx.v[tid] + ty.v[tid];
+        const vec4 v1 = x.v[tid + 128u] + tx.v[tid + 128u] + ty.v[tid + 128u];
+        x.v[tid] = v0;
+        x.v[tid + 128u] = v1;
+        const bool hi = tid < 32u;
+        vec4 v2 = vec4(0.0);
+        if (hi) {
+            v2 = x.v[tid + 256u] + tx.v[tid + 256u] + ty.v[tid + 256u];
+            x.v[tid + 256u] = v2;
+        }
+        float acc = subgroupAdd(dot(v0, v0) + dot(v1, v1) + dot(v2, v2));
+        if (lane == 0u) vp_partial[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            float tot = vp_partial[0] + vp_partial[1] + vp_partial[2] + vp_partial[3];
+            vp_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        const float inv = vp_inv;
+        const vec4 o0 = (v0 * inv) * nw.v[tid];
+        const vec4 o1 = (v1 * inv) * nw.v[tid + 128u];
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, o0)
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid + 128u, o1)
+        if (want_f32 != 0u) {
+            outf.v[tid] = o0;
+            outf.v[tid + 128u] = o1;
+        }
+        if (hi) {
+            const vec4 o2 = (v2 * inv) * nw.v[tid + 256u];
+            EG2_STORE_BF16_X4(outb_addr, b_aligned, tid + 256u, o2)
+            if (want_f32 != 0u) outf.v[tid + 256u] = o2;
         }
         return;
     }
@@ -152,74 +196,100 @@ void main() {
 // ---------------------------------------------------------------------------
 // 3. Vision (gemma4v): fused Q/K/V per-head RMSNorm + 2D Axial NeoX RoPE -> F16.
 //    Dims 0..32 use NeoX pair (i, i+16) with pos_x; dims 32..64 use (32+i, 48+i) with pos_y.
-// Grid (3 * n_head, M, 1), 32 threads (1 subgroup).
+//    4 heads per 32-thread subgroup (8 lanes/head), 16-byte F32x4 loads, 8-byte U32x2 stores,
+//    8-lane subgroupShuffleXor reduction, zero shared memory and zero barriers.
+// Grid (ceil(3 * n_head / 4), M, 1), 32 threads (1 subgroup).
 // Buffers: 0 q_f32, 1 k_f32, 2 v_f32, 3 q_norm [64], 4 k_norm [64], 5 inv_freq [16],
 //          6 pos_x (U32 [M]), 7 pos_y (U32 [M]), 8 q_f16, 9 k_f16, 10 v_f16.
 // Params: 11 n_head, 12 eps (f32).
 // ---------------------------------------------------------------------------
 #ifdef KERNEL_eg2_v_qkv_rope2d_64
 void main() {
-    const uint seg = gl_WorkGroupID.x;
-    const uint m = gl_WorkGroupID.y;
     const uint lane = gl_SubgroupInvocationID;
-    const uint n_head = arg_u32(11);
-    const float eps = arg_f32(12);
+    const uint m = gl_WorkGroupID.y;
+    const uint n_head = arg_u32_ro(11);
+    const float eps = arg_f32_ro(12);
 
-    const uint axis = lane >> 4u;
-    const uint idx = lane & 15u;
-    const uint d0 = axis * 32u + idx;
-    const uint d1 = d0 + 16u;
+    const uint seg = gl_WorkGroupID.x * 4u + (lane >> 3u);
+    const bool in_bounds = seg < 3u * n_head;
+    const uint hlane = lane & 7u;
+    const uint axis = hlane >> 2u;
+    const uint v4 = hlane & 3u;
+    const uint d0_4 = axis * 8u + v4;
+    const uint d1_4 = d0_4 + 4u;
 
-    uint64_t src_addr;
-    uint64_t dst_addr;
+    uint64_t src_addr = arg(0);
+    uint64_t dst_addr = arg(8);
     uint64_t norm_addr = arg(3);
     bool use_norm = true;
     bool apply_rope = true;
 
-    if (seg < n_head) {
-        const uint h = seg;
-        const uint64_t off = (uint64_t(m) * uint64_t(n_head) + uint64_t(h)) * 64u;
-        src_addr = arg(0) + 4u * off;
-        dst_addr = arg(8) + 2u * off;
-    } else if (seg < 2u * n_head) {
-        const uint h = seg - n_head;
-        const uint64_t off = (uint64_t(m) * uint64_t(n_head) + uint64_t(h)) * 64u;
-        src_addr = arg(1) + 4u * off;
-        dst_addr = arg(9) + 2u * off;
-        norm_addr = arg(4);
-    } else {
-        const uint h = seg - 2u * n_head;
-        const uint64_t off = (uint64_t(m) * uint64_t(n_head) + uint64_t(h)) * 64u;
-        src_addr = arg(2) + 4u * off;
-        dst_addr = arg(10) + 2u * off;
-        use_norm = false;
-        apply_rope = false;
+    if (in_bounds) {
+        if (seg < n_head) {
+            const uint h = seg;
+            const uint64_t off = (uint64_t(m) * uint64_t(n_head) + uint64_t(h)) * 64u;
+            src_addr = arg(0) + 4u * off;
+            dst_addr = arg(8) + 2u * off;
+        } else if (seg < 2u * n_head) {
+            const uint h = seg - n_head;
+            const uint64_t off = (uint64_t(m) * uint64_t(n_head) + uint64_t(h)) * 64u;
+            src_addr = arg(1) + 4u * off;
+            dst_addr = arg(9) + 2u * off;
+            norm_addr = arg(4);
+        } else {
+            const uint h = seg - 2u * n_head;
+            const uint64_t off = (uint64_t(m) * uint64_t(n_head) + uint64_t(h)) * 64u;
+            src_addr = arg(2) + 4u * off;
+            dst_addr = arg(10) + 2u * off;
+            use_norm = false;
+            apply_rope = false;
+        }
     }
 
-    F32 src = F32(src_addr);
-    float v0 = src.v[d0];
-    float v1 = src.v[d1];
-    const float inv = inversesqrt(subgroupAdd(v0 * v0 + v1 * v1) / 64.0 + eps);
+    vec4 v0 = vec4(0.0);
+    vec4 v1 = vec4(0.0);
+    if (in_bounds) {
+        F32x4RO src = F32x4RO(src_addr);
+        v0 = src.v[d0_4];
+        v1 = src.v[d1_4];
+    }
+
+    float sq = dot(v0, v0) + dot(v1, v1);
+    sq += subgroupShuffleXor(sq, 1u);
+    sq += subgroupShuffleXor(sq, 2u);
+    sq += subgroupShuffleXor(sq, 4u);
+
+    if (!in_bounds) return;
+
+    const float inv = inversesqrt(sq / 64.0 + eps);
     v0 *= inv;
     v1 *= inv;
+
     if (use_norm) {
-        F32 nw = F32(norm_addr);
-        v0 *= nw.v[d0];
-        v1 *= nw.v[d1];
+        F32x4RO nw = F32x4RO(norm_addr);
+        v0 *= nw.v[d0_4];
+        v1 *= nw.v[d1_4];
     }
     if (apply_rope) {
-        const float pos = float(U32(arg(axis == 0u ? 6u : 7u)).v[m]);
-        const float theta = pos * F32(arg(5)).v[idx];
-        const float c = cos(theta);
-        const float s = sin(theta);
-        const float r0 = v0 * c - v1 * s;
-        const float r1 = v0 * s + v1 * c;
+        const float pos = float(U32RO(arg(axis == 0u ? 6u : 7u)).v[m]);
+        const vec4 theta = pos * F32x4RO(arg(5)).v[v4];
+        const vec4 c = cos(theta);
+        const vec4 s = sin(theta);
+        const vec4 r0 = v0 * c - v1 * s;
+        const vec4 r1 = v0 * s + v1 * c;
         v0 = r0;
         v1 = r1;
     }
-    U16 dst = U16(dst_addr);
-    dst.v[d0] = uint16_t(g4_half(v0));
-    dst.v[d1] = uint16_t(g4_half(v1));
+
+    U32x2 dst = U32x2(dst_addr);
+    dst.v[d0_4] = uvec2(
+        g4_half(v0.x) | (g4_half(v0.y) << 16u),
+        g4_half(v0.z) | (g4_half(v0.w) << 16u)
+    );
+    dst.v[d1_4] = uvec2(
+        g4_half(v1.x) | (g4_half(v1.y) << 16u),
+        g4_half(v1.z) | (g4_half(v1.w) << 16u)
+    );
 }
 #endif
 
@@ -237,8 +307,8 @@ void main() {
     const uint seg = gl_WorkGroupID.x;
     const uint m = gl_WorkGroupID.y;
     const uint lane = gl_SubgroupInvocationID;
-    const uint n_head = arg_u32(11);
-    const float eps = arg_f32(12);
+    const uint n_head = arg_u32_ro(11);
+    const float eps = arg_f32_ro(12);
 
     uint64_t src_addr;
     uint64_t dst_addr;
@@ -277,7 +347,7 @@ void main() {
     const uint d0b = 36u + ix1;
     const uint d1b = d0b + 18u;
 
-    F32 src = F32(src_addr);
+    F32RO src = F32RO(src_addr);
     float v0a = src.v[d0a];
     float v1a = src.v[d1a];
     float v0b = has_b ? src.v[d0b] : 0.0;
@@ -291,7 +361,7 @@ void main() {
     v1b *= inv;
 
     if (use_norm) {
-        F32 nw = F32(norm_addr);
+        F32RO nw = F32RO(norm_addr);
         v0a *= nw.v[d0a];
         v1a *= nw.v[d1a];
         if (has_b) {
@@ -300,9 +370,9 @@ void main() {
         }
     }
     if (apply_rope) {
-        const float px = float(U32(arg(6)).v[m]);
-        const float py = float(U32(arg(7)).v[m]);
-        F32 invf = F32(arg(5));
+        const float px = float(U32RO(arg(6)).v[m]);
+        const float py = float(U32RO(arg(7)).v[m]);
+        F32RO invf = F32RO(arg(5));
         {
             const float pos = ax0 == 0u ? px : py;
             const float theta = pos * invf.v[ix0];
@@ -336,18 +406,29 @@ void main() {
 
 // ---------------------------------------------------------------------------
 // 3c. Generic elementwise F32 clamp -> F32 and/or BF16 (Gemma4ClippableLinear).
-// Grid: Threads (N, 1, 1), 256 threads.
+// Grid: Threads (N / 4, 1, 1) when vec4_mode != 0, else (N, 1, 1), 256 threads.
 // Buffers: 0 src_f32 [N], 1 dst_f32 [N] (may alias src_f32), 2 dst_bf16 [N].
-// Params: 3 cmin (f32), 4 cmax (f32), 5 write_f32 (u32), 6 write_bf16 (u32).
+// Params: 3 cmin (f32), 4 cmax (f32), 5 write_f32 (u32), 6 write_bf16 (u32),
+//         7 vec4_mode (u32).
 // ---------------------------------------------------------------------------
 #ifdef KERNEL_eg2_clamp_f32_bf16
 void main() {
     if (!LILY_THREAD_IN_GRID) return;
     const uint i = gl_GlobalInvocationID.x;
-    const float cmin = arg_f32(3);
-    const float cmax = arg_f32(4);
-    const uint write_f32 = arg_u32(5);
-    const uint write_bf16 = arg_u32(6);
+    const float cmin = arg_f32_ro(3);
+    const float cmax = arg_f32_ro(4);
+    const uint write_f32 = arg_u32_ro(5);
+    const uint write_bf16 = arg_u32_ro(6);
+    const uint vec4_mode = arg_u32_ro(7);
+    if (vec4_mode != 0u) {
+        const vec4 v = clamp(F32x4(arg(0)).v[i], vec4(cmin), vec4(cmax));
+        if (write_f32 != 0u) F32x4(arg(1)).v[i] = v;
+        if (write_bf16 != 0u) {
+            const uint64_t outb = arg(2);
+            EG2_STORE_BF16_X4(outb, (outb & 3ul) == 0ul, i, v)
+        }
+        return;
+    }
     const float v = clamp(F32(arg(0)).v[i], cmin, cmax);
     if (write_f32 != 0u) F32(arg(1)).v[i] = v;
     if (write_bf16 != 0u) U16(arg(2)).v[i] = bf16_bits(v);
@@ -372,40 +453,45 @@ void main() {
     const uint tid = gl_LocalInvocationIndex;
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
-    const uint H = arg_u32(6);
-    const uint merge = arg_u32(7);
-    const float eps = arg_f32(8);
-    const uint want_f32 = arg_u32(9);
-    const uint use_std = arg_u32(10);
+    const uint H = arg_u32_ro(6);
+    const uint merge = arg_u32_ro(7);
+    const float eps = arg_f32_ro(8);
+    const uint want_f32 = arg_u32_ro(9);
+    const uint use_std = arg_u32_ro(10);
     const uint H4 = H >> 2u;
 
-    U32 meta = U32(arg(1));
+    U32RO meta = U32RO(arg(1));
     const uint patch_base = meta.v[4u * s];
     const uint grid_w = meta.v[4u * s + 1u];
     const uint ox = meta.v[4u * s + 2u];
     const uint oy = meta.v[4u * s + 3u];
     const float scale = sqrt(float(H)) / float(merge * merge);
 
-    F32x4 src = F32x4(arg(0));
+    F32x4RO src = F32x4RO(arg(0));
     const uint64_t outb_addr = arg(2) + 2u * uint64_t(s) * uint64_t(H);
     const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
     F32x4 outf = F32x4(arg(3) + 4u * uint64_t(s) * uint64_t(H));
-    F32x4 std_b = F32x4(arg(4));
-    F32x4 std_s = F32x4(arg(5));
+    F32x4RO std_b = F32x4RO(arg(4));
+    F32x4RO std_s = F32x4RO(arg(5));
 
-    if (H4 == 192u && use_std == 0u) {
+    if (H4 == 192u) {
         vec4 s0 = vec4(0.0);
         vec4 s1 = vec4(0.0);
+        const bool hi = tid < 64u;
         for (uint dy = 0u; dy < merge; dy++) {
             const uint row_off = patch_base + (oy * merge + dy) * grid_w + ox * merge;
             for (uint dx = 0u; dx < merge; dx++) {
                 const uint base4 = (row_off + dx) * H4;
                 s0 += src.v[base4 + tid];
-                if (tid < 64u) s1 += src.v[base4 + tid + 128u];
+                if (hi) s1 += src.v[base4 + tid + 128u];
             }
         }
         s0 *= scale;
         s1 *= scale;
+        if (use_std != 0u) {
+            s0 = (s0 - std_b.v[tid]) * std_s.v[tid];
+            if (hi) s1 = (s1 - std_b.v[tid + 128u]) * std_s.v[tid + 128u];
+        }
         float acc = subgroupAdd(dot(s0, s0) + dot(s1, s1));
         if (lane == 0u) vpn_partial[sg] = acc;
         barrier();
@@ -418,10 +504,57 @@ void main() {
         const vec4 o0 = s0 * inv;
         EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, o0)
         if (want_f32 != 0u) outf.v[tid] = o0;
-        if (tid < 64u) {
+        if (hi) {
             const vec4 o1 = s1 * inv;
             EG2_STORE_BF16_X4(outb_addr, b_aligned, tid + 128u, o1)
             if (want_f32 != 0u) outf.v[tid + 128u] = o1;
+        }
+        return;
+    }
+
+    if (H4 == 288u) {
+        vec4 s0 = vec4(0.0);
+        vec4 s1 = vec4(0.0);
+        vec4 s2 = vec4(0.0);
+        const bool hi = tid < 32u;
+        for (uint dy = 0u; dy < merge; dy++) {
+            const uint row_off = patch_base + (oy * merge + dy) * grid_w + ox * merge;
+            for (uint dx = 0u; dx < merge; dx++) {
+                const uint base4 = (row_off + dx) * H4;
+                s0 += src.v[base4 + tid];
+                s1 += src.v[base4 + tid + 128u];
+                if (hi) s2 += src.v[base4 + tid + 256u];
+            }
+        }
+        s0 *= scale;
+        s1 *= scale;
+        s2 *= scale;
+        if (use_std != 0u) {
+            s0 = (s0 - std_b.v[tid]) * std_s.v[tid];
+            s1 = (s1 - std_b.v[tid + 128u]) * std_s.v[tid + 128u];
+            if (hi) s2 = (s2 - std_b.v[tid + 256u]) * std_s.v[tid + 256u];
+        }
+        float acc = subgroupAdd(dot(s0, s0) + dot(s1, s1) + dot(s2, s2));
+        if (lane == 0u) vpn_partial[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            float tot = vpn_partial[0] + vpn_partial[1] + vpn_partial[2] + vpn_partial[3];
+            vpn_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        const float inv = vpn_inv;
+        const vec4 o0 = s0 * inv;
+        const vec4 o1 = s1 * inv;
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, o0)
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid + 128u, o1)
+        if (want_f32 != 0u) {
+            outf.v[tid] = o0;
+            outf.v[tid + 128u] = o1;
+        }
+        if (hi) {
+            const vec4 o2 = s2 * inv;
+            EG2_STORE_BF16_X4(outb_addr, b_aligned, tid + 256u, o2)
+            if (want_f32 != 0u) outf.v[tid + 256u] = o2;
         }
         return;
     }
@@ -472,6 +605,7 @@ void main() {
 // ---------------------------------------------------------------------------
 // 5. Audio (gemma4a): SSCP 3x3 stride-2 pad-1 Conv2D + per-channel mean-subtracted
 //    LayerNorm (weight only, no bias) + ReLU -> F32 (and optionally BF16).
+//    Raw GGUF weight layout [C_out, C_in, 3, 3].
 // Grid (F_out, T_out, 1), 128 threads.
 // Buffers: 0 x_f32 [T_in, F_in, C_in], 1 conv_w [C_out, C_in, 3, 3], 2 norm_w [C_out],
 //          3 out_f32 [T_out, F_out, C_out], 4 out_bf16 [T_out, F_out, C_out].
@@ -490,16 +624,16 @@ void main() {
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
 
-    const uint T_in = arg_u32(5);
-    const uint F_in = arg_u32(6);
-    const uint C_in = arg_u32(7);
-    const uint C_out = arg_u32(8);
-    const float eps = arg_f32(9);
-    const uint want_bf16 = arg_u32(10);
+    const uint T_in = arg_u32_ro(5);
+    const uint F_in = arg_u32_ro(6);
+    const uint C_in = arg_u32_ro(7);
+    const uint C_out = arg_u32_ro(8);
+    const float eps = arg_f32_ro(9);
+    const uint want_bf16 = arg_u32_ro(10);
     const uint F_out = (F_in - 1u) / 2u + 1u;
 
-    F32 xin = F32(arg(0));
-    F32 cw = F32(arg(1));
+    F32RO xin = F32RO(arg(0));
+    F32RO cw = F32RO(arg(1));
     float acc = 0.0;
 
     if (C_in == 1u) {
@@ -571,7 +705,7 @@ void main() {
     barrier();
 
     if (tid < C_out) {
-        const float nw = F32(arg(2)).v[tid];
+        const float nw = F32RO(arg(2)).v[tid];
         const float val = max(diff * sscp_inv * nw, 0.0);
         const uint64_t out_off = (uint64_t(ot) * uint64_t(F_out) + uint64_t(of)) * uint64_t(C_out) + uint64_t(tid);
         F32(arg(3) + 4u * out_off).v[0] = val;
@@ -584,9 +718,7 @@ void main() {
 
 // ---------------------------------------------------------------------------
 // 5b. Audio (gemma4a): barrier-free subgroup-parallel SSCP Conv2D + LayerNorm
-//     + ReLU for C_out == 32 and C_in <= 128 (C_in % 4 == 0). Each subgroup
-//     processes 1 (of, ot) output pixel, reading vec4 channels coalesced and
-//     broadcasting within the subgroup.
+//     + ReLU for C_out == 32 and C_in <= 128 (C_in % 4 == 0). Raw weight layout.
 // Grid (ceil(F_out / 4), T_out, 1), 128 threads (4 subgroups).
 // ---------------------------------------------------------------------------
 #ifdef KERNEL_eg2_a_sscp_conv2d_g32
@@ -595,18 +727,18 @@ void main() {
     const uint ot = gl_WorkGroupID.y;
     const uint lane = gl_SubgroupInvocationID;
 
-    const uint T_in = arg_u32(5);
-    const uint F_in = arg_u32(6);
-    const uint C_in = arg_u32(7);
-    const uint C_out = arg_u32(8);
-    const float eps = arg_f32(9);
-    const uint want_bf16 = arg_u32(10);
+    const uint T_in = arg_u32_ro(5);
+    const uint F_in = arg_u32_ro(6);
+    const uint C_in = arg_u32_ro(7);
+    const uint C_out = arg_u32_ro(8);
+    const float eps = arg_f32_ro(9);
+    const uint want_bf16 = arg_u32_ro(10);
     const uint F_out = (F_in - 1u) / 2u + 1u;
     if (of >= F_out) return;
 
     const uint C4 = C_in >> 2u;
-    F32x4 xin4 = F32x4(arg(0));
-    F32 cw = F32(arg(1));
+    F32x4RO xin4 = F32x4RO(arg(0));
+    F32RO cw = F32RO(arg(1));
     float acc = 0.0;
     const uint w_ch_base = (lane * C_in) * 9u;
 
@@ -633,12 +765,164 @@ void main() {
     const float mean = subgroupAdd(acc) / float(C_out);
     const float diff = acc - mean;
     const float inv = inversesqrt(subgroupAdd(diff * diff) / float(C_out) + eps);
-    const float nw = F32(arg(2)).v[lane];
+    const float nw = F32RO(arg(2)).v[lane];
     const float val = max(diff * inv * nw, 0.0);
     const uint64_t out_off = (uint64_t(ot) * uint64_t(F_out) + uint64_t(of)) * uint64_t(C_out) + uint64_t(lane);
     F32(arg(3) + 4u * out_off).v[0] = val;
     if (want_bf16 != 0u) {
         U16(arg(4) + 2u * out_off).v[0] = bf16_bits(val);
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 5c. Audio (gemma4a): coalesced SSCP Conv0 (C_in == 1, C_out <= 128) reading
+//     repacked weights [9, C_out] and staging the 3x3 mel patch once in smem.
+// Grid (F_out, T_out, 1), 128 threads.
+// Buffers: 0 x_f32 [T_in, F_in], 1 conv0_w_packed [9, C_out], 2 norm_w [C_out],
+//          3 out_f32 [T_out, F_out, C_out], 4 out_bf16 [T_out, F_out, C_out].
+// Params: 5 T_in, 6 F_in, 7 C_out, 8 eps (f32), 9 want_bf16 (u32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_a_sscp_conv2d_packed_c1
+shared float sscp0_mel9[9];
+shared float sscp0_partial[4];
+shared float sscp0_mean;
+shared float sscp0_inv;
+
+void main() {
+    const uint of = gl_WorkGroupID.x;
+    const uint ot = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint T_in = arg_u32_ro(5);
+    const uint F_in = arg_u32_ro(6);
+    const uint C_out = arg_u32_ro(7);
+    const float eps = arg_f32_ro(8);
+    const uint want_bf16 = arg_u32_ro(9);
+    const uint F_out = (F_in - 1u) / 2u + 1u;
+
+    if (tid < 9u) {
+        const uint kt = tid / 3u;
+        const uint kf = tid % 3u;
+        const int ti = int(2u * ot) - 1 + int(kt);
+        const int fi = int(2u * of) - 1 + int(kf);
+        sscp0_mel9[tid] = (ti >= 0 && ti < int(T_in) && fi >= 0 && fi < int(F_in))
+            ? F32RO(arg(0)).v[uint(ti) * F_in + uint(fi)]
+            : 0.0;
+    }
+    barrier();
+
+    float acc = 0.0;
+    if (tid < C_out) {
+        F32RO cw = F32RO(arg(1));
+        [[unroll]] for (uint k = 0u; k < 9u; k++) {
+            acc += sscp0_mel9[k] * cw.v[k * C_out + tid];
+        }
+    }
+
+    const float active_v = (tid < C_out) ? acc : 0.0;
+    const float psum = subgroupAdd(active_v);
+    if (lane == 0u) sscp0_partial[sg] = psum;
+    barrier();
+    if (tid == 0u) {
+        const float tot = sscp0_partial[0] + sscp0_partial[1] + sscp0_partial[2] + sscp0_partial[3];
+        sscp0_mean = tot / float(C_out);
+    }
+    barrier();
+
+    const float diff = (tid < C_out) ? (acc - sscp0_mean) : 0.0;
+    const float psq = subgroupAdd(diff * diff);
+    if (lane == 0u) sscp0_partial[sg] = psq;
+    barrier();
+    if (tid == 0u) {
+        const float tot = sscp0_partial[0] + sscp0_partial[1] + sscp0_partial[2] + sscp0_partial[3];
+        sscp0_inv = inversesqrt(tot / float(C_out) + eps);
+    }
+    barrier();
+
+    if (tid < C_out) {
+        const float nw = F32RO(arg(2)).v[tid];
+        const float val = max(diff * sscp0_inv * nw, 0.0);
+        const uint64_t out_off = (uint64_t(ot) * uint64_t(F_out) + uint64_t(of)) * uint64_t(C_out);
+        F32(arg(3) + 4u * out_off).v[tid] = val;
+        if (want_bf16 != 0u) {
+            U16(arg(4) + 2u * out_off).v[tid] = bf16_bits(val);
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 5d. Audio (gemma4a): coalesced barrier-free SSCP Conv1 (C_out == 32,
+//     C_in <= 128, C_in % 4 == 0) reading repacked weights [9, C_in, 32]
+//     with contiguous 128-byte loads across all 32 lanes and optional F32 write.
+// Grid (ceil(F_out / 4), T_out, 1), 128 threads (4 subgroups).
+// Buffers: 0 x_f32 [T_in, F_in, C_in], 1 conv1_w_packed [9, C_in, 32], 2 norm_w [32],
+//          3 out_f32 [T_out, F_out, 32], 4 out_bf16 [T_out, F_out, 32].
+// Params: 5 T_in, 6 F_in, 7 C_in, 8 eps (f32), 9 want_f32 (u32), 10 want_bf16 (u32).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_a_sscp_conv2d_packed_g32
+void main() {
+    const uint of = 4u * gl_WorkGroupID.x + gl_SubgroupID;
+    const uint ot = gl_WorkGroupID.y;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint T_in = arg_u32_ro(5);
+    const uint F_in = arg_u32_ro(6);
+    const uint C_in = arg_u32_ro(7);
+    const float eps = arg_f32_ro(8);
+    const uint want_f32 = arg_u32_ro(9);
+    const uint want_bf16 = arg_u32_ro(10);
+    const uint F_out = (F_in - 1u) / 2u + 1u;
+    if (of >= F_out) return;
+
+    const uint C4 = C_in >> 2u;
+    F32x4RO xin4 = F32x4RO(arg(0));
+    F32RO cw = F32RO(arg(1));
+    float acc = 0.0;
+
+    for (uint kt = 0u; kt < 3u; kt++) {
+        const int ti = int(2u * ot) - 1 + int(kt);
+        if (ti < 0 || ti >= int(T_in)) continue;
+        for (uint kf = 0u; kf < 3u; kf++) {
+            const int fi = int(2u * of) - 1 + int(kf);
+            if (fi < 0 || fi >= int(F_in)) continue;
+            const uint px_off = (uint(ti) * F_in + uint(fi)) * C4;
+            const vec4 x_my = (lane < C4) ? xin4.v[px_off + lane] : vec4(0.0);
+            const uint w_k_base = (kt * 3u + kf) * C_in * 32u + lane;
+            for (uint g = 0u; g < C4; g++) {
+                const vec4 xv = subgroupBroadcast(x_my, g);
+                const uint wb = w_k_base + (g * 4u) * 32u;
+                acc += xv.x * cw.v[wb]
+                    + xv.y * cw.v[wb + 32u]
+                    + xv.z * cw.v[wb + 64u]
+                    + xv.w * cw.v[wb + 96u];
+            }
+        }
+    }
+
+    const float mean = subgroupAdd(acc) * (1.0 / 32.0);
+    const float diff = acc - mean;
+    const float inv = inversesqrt(subgroupAdd(diff * diff) * (1.0 / 32.0) + eps);
+    const float nw = F32RO(arg(2)).v[lane];
+    const float val = max(diff * inv * nw, 0.0);
+    const uint64_t out_off = (uint64_t(ot) * uint64_t(F_out) + uint64_t(of)) * 32u;
+    if (want_f32 != 0u) {
+        F32(arg(3) + 4u * out_off).v[lane] = val;
+    }
+    if (want_bf16 != 0u) {
+        const uint b0 = uint(bf16_bits(val));
+        const uint b1 = subgroupShuffleXor(b0, 1u);
+        const uint64_t outb_addr = arg(4) + 2u * out_off;
+        if ((outb_addr & 3ul) == 0ul) {
+            if ((lane & 1u) == 0u) {
+                U32(outb_addr).v[lane >> 1u] = b0 | (b1 << 16u);
+            }
+        } else {
+            U16(outb_addr).v[lane] = uint16_t(b0);
+        }
     }
 }
 #endif
@@ -658,16 +942,16 @@ void main() {
     const uint tid = gl_LocalInvocationIndex;
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
-    const uint H = arg_u32(4);
-    const float eps = arg_f32(5);
-    const float cmin = arg_f32(6);
-    const float cmax = arg_f32(7);
-    const uint use_w = arg_u32(8);
-    const uint want_f32 = arg_u32(9);
+    const uint H = arg_u32_ro(4);
+    const float eps = arg_f32_ro(5);
+    const float cmin = arg_f32_ro(6);
+    const float cmax = arg_f32_ro(7);
+    const uint use_w = arg_u32_ro(8);
+    const uint want_f32 = arg_u32_ro(9);
     const uint H4 = H >> 2u;
 
-    F32x4 x = F32x4(arg(0) + 4u * uint64_t(r) * uint64_t(H));
-    F32x4 w = F32x4(arg(1));
+    F32x4RO x = F32x4RO(arg(0) + 4u * uint64_t(r) * uint64_t(H));
+    F32x4RO w = F32x4RO(arg(1));
     const uint64_t outb_addr = arg(2) + 2u * uint64_t(r) * uint64_t(H);
     const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
     F32x4 outf = F32x4(arg(3) + 4u * uint64_t(r) * uint64_t(H));
@@ -728,7 +1012,7 @@ void main() {
 // ---------------------------------------------------------------------------
 // 7. Audio (gemma4a): clamp(silu(clamp(x, out_min, out_max)), inp_min, inp_max)
 //    -> out_bf16 (and optionally out_f32).
-// Grid::Threads (D, M, 1), 256 threads.
+// Grid::Threads (D / 4, M, 1) when D % 4 == 0, else (D, M, 1), 256 threads.
 // Buffers: 0 x_f32, 1 out_bf16, 2 out_f32.
 // Params: 3 D, 4 M, 5 out_min, 6 out_max, 7 inp_min, 8 inp_max, 9 want_f32.
 // ---------------------------------------------------------------------------
@@ -737,11 +1021,26 @@ void main() {
     if (!LILY_THREAD_IN_GRID) return;
     const uint col = gl_GlobalInvocationID.x;
     const uint row = gl_GlobalInvocationID.y;
-    const uint D = arg_u32(3);
-    const uint want_f32 = arg_u32(9);
+    const uint D = arg_u32_ro(3);
+    const float out_min = arg_f32_ro(5);
+    const float out_max = arg_f32_ro(6);
+    const float inp_min = arg_f32_ro(7);
+    const float inp_max = arg_f32_ro(8);
+    const uint want_f32 = arg_u32_ro(9);
+
+    if ((D & 3u) == 0u && lily_dispatch.grid.x == (D >> 2u)) {
+        const uint64_t row_off = uint64_t(row) * uint64_t(D);
+        vec4 v = clamp(F32x4RO(arg(0) + 4u * row_off).v[col], vec4(out_min), vec4(out_max));
+        v = clamp(eg2_silu4(v), vec4(inp_min), vec4(inp_max));
+        const uint64_t outb = arg(1) + 2u * row_off;
+        EG2_STORE_BF16_X4(outb, (outb & 3ul) == 0ul, col, v)
+        if (want_f32 != 0u) F32x4(arg(2) + 4u * row_off).v[col] = v;
+        return;
+    }
+
     const uint64_t idx = uint64_t(row) * uint64_t(D) + uint64_t(col);
-    float v = clamp(F32(arg(0) + 4u * idx).v[0], arg_f32(5), arg_f32(6));
-    v = clamp(eg2_silu(v), arg_f32(7), arg_f32(8));
+    float v = clamp(F32RO(arg(0) + 4u * idx).v[0], out_min, out_max);
+    v = clamp(eg2_silu(v), inp_min, inp_max);
     U16(arg(1) + 2u * idx).v[0] = bf16_bits(v);
     if (want_f32 != 0u) F32(arg(2) + 4u * idx).v[0] = v;
 }
@@ -764,19 +1063,19 @@ void main() {
     const uint tid = gl_LocalInvocationIndex;
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
-    const uint H = arg_u32(5);
-    const float eps = arg_f32(6);
-    const float sub_min = arg_f32(7);
-    const float sub_max = arg_f32(8);
-    const float res_scale = arg_f32(9);
-    const uint use_post = arg_u32(10);
-    const uint use_out = arg_u32(11);
-    const uint want_bf16 = arg_u32(12);
+    const uint H = arg_u32_ro(5);
+    const float eps = arg_f32_ro(6);
+    const float sub_min = arg_f32_ro(7);
+    const float sub_max = arg_f32_ro(8);
+    const float res_scale = arg_f32_ro(9);
+    const uint use_post = arg_u32_ro(10);
+    const uint use_out = arg_u32_ro(11);
+    const uint want_bf16 = arg_u32_ro(12);
     const uint H4 = H >> 2u;
 
-    F32x4 sub = F32x4(arg(0) + 4u * uint64_t(r) * uint64_t(H));
-    F32x4 pw = F32x4(arg(1));
-    F32x4 ow = F32x4(arg(2));
+    F32x4RO sub = F32x4RO(arg(0) + 4u * uint64_t(r) * uint64_t(H));
+    F32x4RO pw = F32x4RO(arg(1));
+    F32x4RO ow = F32x4RO(arg(2));
     F32x4 x = F32x4(arg(3) + 4u * uint64_t(r) * uint64_t(H));
     const uint64_t outb_addr = arg(4) + 2u * uint64_t(r) * uint64_t(H);
     const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
@@ -871,8 +1170,166 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
+// 8b. Audio (gemma4a): FUSED sub-layer clamp + optional post_norm + scaled residual
+//     add + optional output RMSNorm (ln2) -> x_f32 (inout) PLUS next sub-layer's
+//     RMSNorm(next_w) + [next_min, next_max] clamp -> out_bf16 (+ optional out_f32).
+//     Eliminates 47 dispatches + 47 barriers per 12-layer Conformer pass.
+// Grid (M, 1, 1), 128 threads.
+// Buffers: 0 sub_f32, 1 post_w, 2 out_w, 3 x_f32 (inout), 4 next_w,
+//          5 out_bf16, 6 out_f32.
+// Params: 7 H, 8 eps, 9 sub_min, 10 sub_max, 11 res_scale,
+//         12 use_post, 13 use_out, 14 next_min, 15 next_max, 16 want_f32.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_a_post_res_norm_clamp
+shared float apnc_partial[4];
+shared float apnc_inv;
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint H = arg_u32_ro(7);
+    const float eps = arg_f32_ro(8);
+    const float sub_min = arg_f32_ro(9);
+    const float sub_max = arg_f32_ro(10);
+    const float res_scale = arg_f32_ro(11);
+    const uint use_post = arg_u32_ro(12);
+    const uint use_out = arg_u32_ro(13);
+    const float next_min = arg_f32_ro(14);
+    const float next_max = arg_f32_ro(15);
+    const uint want_f32 = arg_u32_ro(16);
+    const uint H4 = H >> 2u;
+
+    F32x4RO sub = F32x4RO(arg(0) + 4u * uint64_t(r) * uint64_t(H));
+    F32x4RO pw = F32x4RO(arg(1));
+    F32x4RO ow = F32x4RO(arg(2));
+    F32x4 x = F32x4(arg(3) + 4u * uint64_t(r) * uint64_t(H));
+    F32x4RO nw = F32x4RO(arg(4));
+    const uint64_t outb_addr = arg(5) + 2u * uint64_t(r) * uint64_t(H);
+    const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
+    F32x4 outf = F32x4(arg(6) + 4u * uint64_t(r) * uint64_t(H));
+
+    if (H4 == 256u) {
+        vec4 s0 = clamp(sub.v[tid], vec4(sub_min), vec4(sub_max));
+        vec4 s1 = clamp(sub.v[tid + 128u], vec4(sub_min), vec4(sub_max));
+        if (use_post != 0u) {
+            const float acc = subgroupAdd(dot(s0, s0) + dot(s1, s1));
+            if (lane == 0u) apnc_partial[sg] = acc;
+            barrier();
+            if (tid == 0u) {
+                const float tot = apnc_partial[0] + apnc_partial[1] + apnc_partial[2] + apnc_partial[3];
+                apnc_inv = inversesqrt(tot / float(H) + eps);
+            }
+            barrier();
+            const float inv1 = apnc_inv;
+            s0 = (s0 * inv1) * pw.v[tid];
+            s1 = (s1 * inv1) * pw.v[tid + 128u];
+        }
+        vec4 res0 = x.v[tid] + res_scale * s0;
+        vec4 res1 = x.v[tid + 128u] + res_scale * s1;
+        {
+            const float acc2 = subgroupAdd(dot(res0, res0) + dot(res1, res1));
+            if (lane == 0u) apnc_partial[sg] = acc2;
+            barrier();
+            if (tid == 0u) {
+                const float tot = apnc_partial[0] + apnc_partial[1] + apnc_partial[2] + apnc_partial[3];
+                apnc_inv = inversesqrt(tot / float(H) + eps);
+            }
+            barrier();
+        }
+        float inv3 = apnc_inv;
+        if (use_out != 0u) {
+            res0 = (res0 * inv3) * ow.v[tid];
+            res1 = (res1 * inv3) * ow.v[tid + 128u];
+            const float acc3 = subgroupAdd(dot(res0, res0) + dot(res1, res1));
+            if (lane == 0u) apnc_partial[sg] = acc3;
+            barrier();
+            if (tid == 0u) {
+                const float tot = apnc_partial[0] + apnc_partial[1] + apnc_partial[2] + apnc_partial[3];
+                apnc_inv = inversesqrt(tot / float(H) + eps);
+            }
+            barrier();
+            inv3 = apnc_inv;
+        }
+        x.v[tid] = res0;
+        x.v[tid + 128u] = res1;
+        const vec4 nxt0 = clamp((res0 * inv3) * nw.v[tid], vec4(next_min), vec4(next_max));
+        const vec4 nxt1 = clamp((res1 * inv3) * nw.v[tid + 128u], vec4(next_min), vec4(next_max));
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, nxt0)
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid + 128u, nxt1)
+        if (want_f32 != 0u) {
+            outf.v[tid] = nxt0;
+            outf.v[tid + 128u] = nxt1;
+        }
+        return;
+    }
+
+    float inv1 = 1.0;
+    if (use_post != 0u) {
+        float acc = 0.0;
+        for (uint i = tid; i < H4; i += 128u) {
+            const vec4 v = clamp(sub.v[i], vec4(sub_min), vec4(sub_max));
+            acc += dot(v, v);
+        }
+        acc = subgroupAdd(acc);
+        if (lane == 0u) apnc_partial[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            const float tot = apnc_partial[0] + apnc_partial[1] + apnc_partial[2] + apnc_partial[3];
+            apnc_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        inv1 = apnc_inv;
+    }
+
+    float acc2 = 0.0;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 v = clamp(sub.v[i], vec4(sub_min), vec4(sub_max));
+        if (use_post != 0u) v = (v * inv1) * pw.v[i];
+        const vec4 res = x.v[i] + res_scale * v;
+        x.v[i] = res;
+        acc2 += dot(res, res);
+    }
+    acc2 = subgroupAdd(acc2);
+    if (lane == 0u) apnc_partial[sg] = acc2;
+    barrier();
+    if (tid == 0u) {
+        const float tot = apnc_partial[0] + apnc_partial[1] + apnc_partial[2] + apnc_partial[3];
+        apnc_inv = inversesqrt(tot / float(H) + eps);
+    }
+    barrier();
+    float inv3 = apnc_inv;
+
+    if (use_out != 0u) {
+        float acc3 = 0.0;
+        for (uint i = tid; i < H4; i += 128u) {
+            const vec4 o = (x.v[i] * inv3) * ow.v[i];
+            x.v[i] = o;
+            acc3 += dot(o, o);
+        }
+        acc3 = subgroupAdd(acc3);
+        if (lane == 0u) apnc_partial[sg] = acc3;
+        barrier();
+        if (tid == 0u) {
+            const float tot = apnc_partial[0] + apnc_partial[1] + apnc_partial[2] + apnc_partial[3];
+            apnc_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        inv3 = apnc_inv;
+    }
+
+    for (uint i = tid; i < H4; i += 128u) {
+        const vec4 nxt = clamp((x.v[i] * inv3) * nw.v[i], vec4(next_min), vec4(next_max));
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, i, nxt)
+        if (want_f32 != 0u) outf.v[i] = nxt;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
 // 9. Audio (gemma4a): clamped GLU over [M, 2*H] -> [M, H] F32.
-// Grid::Threads (H, M, 1), 256 threads.
+// Grid::Threads (H / 4, M, 1) when H % 4 == 0, else (H, M, 1), 256 threads.
 // Buffers: 0 x_f32 [M, 2*H], 1 out_f32 [M, H].
 // Params: 2 H, 3 M, 4 cmin (f32), 5 cmax (f32).
 // ---------------------------------------------------------------------------
@@ -881,12 +1338,20 @@ void main() {
     if (!LILY_THREAD_IN_GRID) return;
     const uint col = gl_GlobalInvocationID.x;
     const uint row = gl_GlobalInvocationID.y;
-    const uint H = arg_u32(2);
-    const float cmin = arg_f32(4);
-    const float cmax = arg_f32(5);
+    const uint H = arg_u32_ro(2);
+    const float cmin = arg_f32_ro(4);
+    const float cmax = arg_f32_ro(5);
+    if ((H & 3u) == 0u && lily_dispatch.grid.x == (H >> 2u)) {
+        const uint64_t row2 = uint64_t(row) * uint64_t(2u * H);
+        const vec4 a = clamp(F32x4RO(arg(0) + 4u * row2).v[col], vec4(cmin), vec4(cmax));
+        const vec4 b = clamp(F32x4RO(arg(0) + 4u * (row2 + uint64_t(H))).v[col], vec4(cmin), vec4(cmax));
+        const vec4 gate = vec4(1.0) / (vec4(1.0) + exp(-clamp(b, vec4(-80.0), vec4(80.0))));
+        F32x4(arg(1) + 4u * uint64_t(row) * uint64_t(H)).v[col] = a * gate;
+        return;
+    }
     const uint64_t row2 = uint64_t(row) * uint64_t(2u * H) + uint64_t(col);
-    const float a = clamp(F32(arg(0) + 4u * row2).v[0], cmin, cmax);
-    const float b = clamp(F32(arg(0) + 4u * (row2 + uint64_t(H))).v[0], cmin, cmax);
+    const float a = clamp(F32RO(arg(0) + 4u * row2).v[0], cmin, cmax);
+    const float b = clamp(F32RO(arg(0) + 4u * (row2 + uint64_t(H))).v[0], cmin, cmax);
     const float gate = 1.0 / (1.0 + exp(-clamp(b, -80.0, 80.0)));
     F32(arg(1) + 4u * (uint64_t(row) * uint64_t(H) + uint64_t(col))).v[0] = a * gate;
 }
@@ -895,8 +1360,9 @@ void main() {
 // ---------------------------------------------------------------------------
 // 10. Audio (gemma4a): causal depthwise Conv1D (k=5, left-pad 4 zeros)
 //     followed by RMSNorm(norm_conv_w) + SiLU + clamp -> BF16 (+ F32).
+//     Raw GGUF weight layout [H, 5].
 // Grid (M, 1, 1), 128 threads.
-// Buffers: 0 x_f32 [M, H], 1 conv_w [5, H] (stride 5 per channel),
+// Buffers: 0 x_f32 [M, H], 1 conv_w [H, 5] (stride 5 per channel),
 //          2 norm_w [H], 3 out_bf16, 4 out_f32.
 // Params: 5 H, 6 M, 7 eps, 8 inp_min, 9 inp_max, 10 want_f32.
 // ---------------------------------------------------------------------------
@@ -904,7 +1370,7 @@ void main() {
 shared float cdw_partial[4];
 shared float cdw_inv;
 
-vec4 cdw_conv5_vec4(F32x4 x, F32 w, uint H4, uint t, uint i) {
+vec4 cdw_conv5_vec4(F32x4RO x, F32RO w, uint H4, uint t, uint i) {
     vec4 acc = vec4(0.0);
     const uint c = 4u * i;
     [[unroll]] for (uint j = 0u; j < 5u; j++) {
@@ -928,16 +1394,16 @@ void main() {
     const uint tid = gl_LocalInvocationIndex;
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
-    const uint H = arg_u32(5);
-    const float eps = arg_f32(7);
-    const float inp_min = arg_f32(8);
-    const float inp_max = arg_f32(9);
-    const uint want_f32 = arg_u32(10);
+    const uint H = arg_u32_ro(5);
+    const float eps = arg_f32_ro(7);
+    const float inp_min = arg_f32_ro(8);
+    const float inp_max = arg_f32_ro(9);
+    const uint want_f32 = arg_u32_ro(10);
     const uint H4 = H >> 2u;
 
-    F32x4 x = F32x4(arg(0));
-    F32 cw = F32(arg(1));
-    F32x4 nw = F32x4(arg(2));
+    F32x4RO x = F32x4RO(arg(0));
+    F32RO cw = F32RO(arg(1));
+    F32x4RO nw = F32x4RO(arg(2));
     const uint64_t outb_addr = arg(3) + 2u * uint64_t(t) * uint64_t(H);
     const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
     F32x4 outf = F32x4(arg(4) + 4u * uint64_t(t) * uint64_t(H));
@@ -954,12 +1420,8 @@ void main() {
         }
         barrier();
         const float inv = cdw_inv;
-        vec4 o0 = (y0 * inv) * nw.v[tid];
-        vec4 o1 = (y1 * inv) * nw.v[tid + 128u];
-        o0 = vec4(eg2_silu(o0.x), eg2_silu(o0.y), eg2_silu(o0.z), eg2_silu(o0.w));
-        o1 = vec4(eg2_silu(o1.x), eg2_silu(o1.y), eg2_silu(o1.z), eg2_silu(o1.w));
-        o0 = clamp(o0, vec4(inp_min), vec4(inp_max));
-        o1 = clamp(o1, vec4(inp_min), vec4(inp_max));
+        vec4 o0 = clamp(eg2_silu4((y0 * inv) * nw.v[tid]), vec4(inp_min), vec4(inp_max));
+        vec4 o1 = clamp(eg2_silu4((y1 * inv) * nw.v[tid + 128u]), vec4(inp_min), vec4(inp_max));
         EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, o0)
         EG2_STORE_BF16_X4(outb_addr, b_aligned, tid + 128u, o1)
         if (want_f32 != 0u) {
@@ -984,9 +1446,103 @@ void main() {
     barrier();
     const float inv = cdw_inv;
     for (uint i = tid; i < H4; i += 128u) {
-        vec4 o = (cdw_conv5_vec4(x, cw, H4, t, i) * inv) * nw.v[i];
-        o = vec4(eg2_silu(o.x), eg2_silu(o.y), eg2_silu(o.z), eg2_silu(o.w));
-        o = clamp(o, vec4(inp_min), vec4(inp_max));
+        vec4 o = clamp(eg2_silu4((cdw_conv5_vec4(x, cw, H4, t, i) * inv) * nw.v[i]), vec4(inp_min), vec4(inp_max));
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, i, o)
+        if (want_f32 != 0u) outf.v[i] = o;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 10b. Audio (gemma4a): coalesced causal depthwise Conv1D (k=5) reading
+//      transposed weights conv_dw_t [5, H] as F32x4RO, with optional per-frame
+//      chunk_starts [M] for packed multi-chunk batching.
+// Grid (M, 1, 1), 128 threads.
+// Buffers: 0 x_f32 [M, H], 1 conv_dw_t [5, H], 2 norm_w [H],
+//          3 out_bf16, 4 out_f32, 5 chunk_starts (U32 [M]).
+// Params: 6 H, 7 M, 8 eps, 9 inp_min, 10 inp_max, 11 want_f32, 12 use_bounds.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_a_conv_dw5_t_norm_silu
+shared float cdwt_partial[4];
+shared float cdwt_inv;
+
+vec4 cdwt_conv5_vec4(F32x4RO x, F32x4RO w, uint H4, uint t, uint t_start, uint i) {
+    vec4 acc = vec4(0.0);
+    const int ti = int(t);
+    const int ts = int(t_start);
+    [[unroll]] for (uint j = 0u; j < 5u; j++) {
+        const int k = ti + int(j) - 4;
+        if (k >= ts) {
+            acc += x.v[uint(k) * H4 + i] * w.v[j * H4 + i];
+        }
+    }
+    return acc;
+}
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint H = arg_u32_ro(6);
+    const float eps = arg_f32_ro(8);
+    const float inp_min = arg_f32_ro(9);
+    const float inp_max = arg_f32_ro(10);
+    const uint want_f32 = arg_u32_ro(11);
+    const uint use_bounds = arg_u32_ro(12);
+    const uint H4 = H >> 2u;
+    const uint t_start = (use_bounds != 0u) ? U32RO(arg(5)).v[t] : 0u;
+
+    F32x4RO x = F32x4RO(arg(0));
+    F32x4RO cw = F32x4RO(arg(1));
+    F32x4RO nw = F32x4RO(arg(2));
+    const uint64_t outb_addr = arg(3) + 2u * uint64_t(t) * uint64_t(H);
+    const bool b_aligned = (H & 3u) == 0u && (outb_addr & 3ul) == 0ul;
+    F32x4 outf = F32x4(arg(4) + 4u * uint64_t(t) * uint64_t(H));
+
+    if (H4 == 256u) {
+        const vec4 y0 = cdwt_conv5_vec4(x, cw, H4, t, t_start, tid);
+        const vec4 y1 = cdwt_conv5_vec4(x, cw, H4, t, t_start, tid + 128u);
+        const float acc = subgroupAdd(dot(y0, y0) + dot(y1, y1));
+        if (lane == 0u) cdwt_partial[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            const float tot = cdwt_partial[0] + cdwt_partial[1] + cdwt_partial[2] + cdwt_partial[3];
+            cdwt_inv = inversesqrt(tot / float(H) + eps);
+        }
+        barrier();
+        const float inv = cdwt_inv;
+        vec4 o0 = clamp(eg2_silu4((y0 * inv) * nw.v[tid]), vec4(inp_min), vec4(inp_max));
+        vec4 o1 = clamp(eg2_silu4((y1 * inv) * nw.v[tid + 128u]), vec4(inp_min), vec4(inp_max));
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, o0)
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid + 128u, o1)
+        if (want_f32 != 0u) {
+            outf.v[tid] = o0;
+            outf.v[tid + 128u] = o1;
+        }
+        return;
+    }
+
+    float acc = 0.0;
+    for (uint i = tid; i < H4; i += 128u) {
+        const vec4 y = cdwt_conv5_vec4(x, cw, H4, t, t_start, i);
+        acc += dot(y, y);
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) cdwt_partial[sg] = acc;
+    barrier();
+    if (tid == 0u) {
+        const float tot = cdwt_partial[0] + cdwt_partial[1] + cdwt_partial[2] + cdwt_partial[3];
+        cdwt_inv = inversesqrt(tot / float(H) + eps);
+    }
+    barrier();
+    const float inv = cdwt_inv;
+    for (uint i = tid; i < H4; i += 128u) {
+        vec4 o = clamp(
+            eg2_silu4((cdwt_conv5_vec4(x, cw, H4, t, t_start, i) * inv) * nw.v[i]),
+            vec4(inp_min),
+            vec4(inp_max)
+        );
         EG2_STORE_BF16_X4(outb_addr, b_aligned, i, o)
         if (want_f32 != 0u) outf.v[i] = o;
     }
@@ -996,50 +1552,55 @@ void main() {
 // ---------------------------------------------------------------------------
 // 11. Audio (gemma4a): fused local causal RPE self-attention (head_dim = 128,
 //     window 0 <= t - k < max_past, softcap = 50.0, per-dim Q scale, K scale,
-//     Q/K/V output clamps and attn_out input clamp).
+//     Q/K/V output clamps and attn_out input clamp), with optional per-frame
+//     chunk_starts [M] for packed multi-chunk batching. Zero shared memory.
 // Grid (M, n_head, 1), 32 threads (1 subgroup per (t, head), 4 dims/lane).
 // Buffers: 0 q_f32, 1 k_f32, 2 v_f32, 3 rpe_k_f32 [max_past+1, n_head*128],
-//          4 per_dim_scale [128], 5 out_bf16, 6 out_f32.
-// Params: 7 n_head, 8 max_past, 9 q_scale, 10 k_scale, 11 softcap,
-//         12 q_min, 13 q_max, 14 k_min, 15 k_max, 16 v_min, 17 v_max,
-//         18 o_min, 19 o_max, 20 want_f32.
+//          4 per_dim_scale [128], 5 out_bf16, 6 out_f32, 7 chunk_starts (U32 [M]).
+// Params: 8 n_head, 9 max_past, 10 q_scale, 11 k_scale, 12 softcap,
+//         13 q_min, 14 q_max, 15 k_min, 16 k_max, 17 v_min, 18 v_max,
+//         19 o_min, 20 o_max, 21 want_f32, 22 use_bounds.
 // ---------------------------------------------------------------------------
 #ifdef KERNEL_eg2_a_attn_rpe_128
 void main() {
     const uint t = gl_WorkGroupID.x;
     const uint h = gl_WorkGroupID.y;
     const uint lane = gl_SubgroupInvocationID;
-    const uint n_head = arg_u32(7);
-    const uint max_past = arg_u32(8);
-    const float q_scale = arg_f32(9);
-    const float k_scale = arg_f32(10);
-    const float softcap = arg_f32(11);
-    const vec4 qmin = vec4(arg_f32(12));
-    const vec4 qmax = vec4(arg_f32(13));
-    const vec4 kmin = vec4(arg_f32(14));
-    const vec4 kmax = vec4(arg_f32(15));
-    const vec4 vmin = vec4(arg_f32(16));
-    const vec4 vmax = vec4(arg_f32(17));
-    const vec4 omin = vec4(arg_f32(18));
-    const vec4 omax = vec4(arg_f32(19));
-    const uint want_f32 = arg_u32(20);
+    const uint n_head = arg_u32_ro(8);
+    const uint max_past = arg_u32_ro(9);
+    const float q_scale = arg_f32_ro(10);
+    const float k_scale = arg_f32_ro(11);
+    const float softcap = arg_f32_ro(12);
+    const vec4 qmin = vec4(arg_f32_ro(13));
+    const vec4 qmax = vec4(arg_f32_ro(14));
+    const vec4 kmin = vec4(arg_f32_ro(15));
+    const vec4 kmax = vec4(arg_f32_ro(16));
+    const vec4 vmin = vec4(arg_f32_ro(17));
+    const vec4 vmax = vec4(arg_f32_ro(18));
+    const vec4 omin = vec4(arg_f32_ro(19));
+    const vec4 omax = vec4(arg_f32_ro(20));
+    const uint want_f32 = arg_u32_ro(21);
+    const uint use_bounds = arg_u32_ro(22);
 
     const uint H4 = n_head * 32u;
     const uint h4 = h * 32u + lane;
-    F32x4 qbuf = F32x4(arg(0));
-    F32x4 kbuf = F32x4(arg(1));
-    F32x4 vbuf = F32x4(arg(2));
-    F32x4 rbuf = F32x4(arg(3));
-    F32x4 pds = F32x4(arg(4));
+    F32x4RO qbuf = F32x4RO(arg(0));
+    F32x4RO kbuf = F32x4RO(arg(1));
+    F32x4RO vbuf = F32x4RO(arg(2));
+    F32x4RO rbuf = F32x4RO(arg(3));
+    F32x4RO pds = F32x4RO(arg(4));
 
     const vec4 qv = clamp(qbuf.v[t * H4 + h4], qmin, qmax) * (q_scale * pds.v[lane]);
 
-    const uint k_lo = (t + 1u > max_past) ? (t + 1u - max_past) : 0u;
+    const uint t_start = (use_bounds != 0u) ? U32RO(arg(7)).v[t] : 0u;
+    const uint k_lo_raw = (t + 1u > max_past) ? (t + 1u - max_past) : 0u;
+    const uint k_lo = max(k_lo_raw, t_start);
     const uint k_hi = t;
 
     vec4 acc = vec4(0.0);
     float mx = -1.0 / 0.0;
     float sum = 0.0;
+    const float LOG2E = 1.4426950408889634;
 
     for (uint k = k_lo; k <= k_hi; k++) {
         const uint d = t - k;
@@ -1049,8 +1610,8 @@ void main() {
         sc = softcap * eg2_tanh_safe(sc / softcap);
 
         const float new_mx = max(mx, sc);
-        const float alpha = mx == (-1.0 / 0.0) ? 0.0 : exp(mx - new_mx);
-        const float p = exp(sc - new_mx);
+        const float alpha = mx == (-1.0 / 0.0) ? 0.0 : exp2((mx - new_mx) * LOG2E);
+        const float p = exp2((sc - new_mx) * LOG2E);
         sum = sum * alpha + p;
         mx = new_mx;
 
@@ -1084,16 +1645,43 @@ void main() {
     const uint tid = gl_LocalInvocationIndex;
     const uint sg = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
-    const uint D = arg_u32(4);
-    const float eps = arg_f32(5);
-    const uint want_f32 = arg_u32(6);
+    const uint D = arg_u32_ro(4);
+    const float eps = arg_f32_ro(5);
+    const uint want_f32 = arg_u32_ro(6);
     const uint D4 = D >> 2u;
 
-    F32x4 x = F32x4(arg(0) + 4u * uint64_t(r) * uint64_t(D));
-    F32x4 b = F32x4(arg(1));
+    F32x4RO x = F32x4RO(arg(0) + 4u * uint64_t(r) * uint64_t(D));
+    F32x4RO b = F32x4RO(arg(1));
     const uint64_t outb_addr = arg(2) + 2u * uint64_t(r) * uint64_t(D);
     const bool b_aligned = (D & 3u) == 0u && (outb_addr & 3ul) == 0ul;
     F32x4 outf = F32x4(arg(3) + 4u * uint64_t(r) * uint64_t(D));
+
+    if (D4 == 384u) {
+        const vec4 v0 = x.v[tid] + b.v[tid];
+        const vec4 v1 = x.v[tid + 128u] + b.v[tid + 128u];
+        const vec4 v2 = x.v[tid + 256u] + b.v[tid + 256u];
+        const float acc = subgroupAdd(dot(v0, v0) + dot(v1, v1) + dot(v2, v2));
+        if (lane == 0u) abr_partial[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            const float tot = abr_partial[0] + abr_partial[1] + abr_partial[2] + abr_partial[3];
+            abr_inv = inversesqrt(tot / float(D) + eps);
+        }
+        barrier();
+        const float inv = abr_inv;
+        const vec4 o0 = v0 * inv;
+        const vec4 o1 = v1 * inv;
+        const vec4 o2 = v2 * inv;
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid, o0)
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid + 128u, o1)
+        EG2_STORE_BF16_X4(outb_addr, b_aligned, tid + 256u, o2)
+        if (want_f32 != 0u) {
+            outf.v[tid] = o0;
+            outf.v[tid + 128u] = o1;
+            outf.v[tid + 256u] = o2;
+        }
+        return;
+    }
 
     float acc = 0.0;
     for (uint i = tid; i < D4; i += 128u) {

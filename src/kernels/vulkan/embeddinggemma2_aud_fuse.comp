@@ -1,0 +1,415 @@
+#version 460
+// EmbeddingGemma 2 Audio Conformer (`gemma4a`) fused BF16 cooperative-matrix
+// epilogue kernels (`src/kernels/embeddinggemma2_mm.rs`):
+//   1. `eg2_a_ffn_up_silu_bf16_{m16,m64}`:
+//      ffn_up BF16 GEMM + clamp(silu(clamp(acc, out_clamp)), inp_clamp) -> BF16
+//   2. `eg2_a_conv_pw1_glu_bf16_{m16,m64}`:
+//      conv_pw1 split [W_a; W_b] BF16 GEMM + clamp(a) * sigmoid(clamp(b)) -> F32
+//
+// Zero shared memory, zero barriers, software-pipelined MAT_K64 inner loops.
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+#include "matmul.glsl"
+
+// 8-wide N-strip L2 tile swizzle (gemm.comp): keeps 8 consecutive weight column
+// tiles L2-resident while walking M instead of sweeping all N on every M strip.
+#define AUD_SWIZZLE_8(tx, ty)                                                                \
+    uint tx = gl_WorkGroupID.x;                                                              \
+    uint ty = gl_WorkGroupID.y;                                                              \
+    {                                                                                        \
+        const uint num_x = gl_NumWorkGroups.x;                                               \
+        const uint num_y = gl_NumWorkGroups.y;                                               \
+        if (num_x >= 8u && num_y >= 8u && num_y <= (0xffffffffu / num_x)) {                  \
+            const uint SW = 8u;                                                              \
+            const uint linear = ty * num_x + tx;                                             \
+            const uint strip_size = SW * num_y;                                              \
+            const uint strip = linear / strip_size;                                          \
+            const uint rem = linear - strip * strip_size;                                    \
+            const uint strip_w = min(SW, num_x - strip * SW);                                \
+            ty = rem / strip_w;                                                              \
+            tx = strip * SW + (rem - ty * strip_w);                                          \
+        }                                                                                    \
+    }
+
+vec4 aud_silu4(vec4 x) {
+    return x / (vec4(1.0) + exp(-clamp(x, vec4(-80.0), vec4(80.0))));
+}
+
+vec4 aud_sigmoid4(vec4 x) {
+    return vec4(1.0) / (vec4(1.0) + exp(-clamp(x, vec4(-80.0), vec4(80.0))));
+}
+
+#define AUD_A_LOAD(m, at0, at1)                                                              \
+    uvec4 m##00 = aw.v[at0], m##01 = aw.v[(at0) + 1], m##02 = aw.v[(at0) + 2], m##03 = aw.v[(at0) + 3]; \
+    uvec4 m##10 = aw.v[at1], m##11 = aw.v[(at1) + 1], m##12 = aw.v[(at1) + 2], m##13 = aw.v[(at1) + 3];
+#define AUD_A_BLOCK(m, v)                                                                    \
+    MatA m##0, m##1, m##2, m##3;                                                             \
+    MAT_K64_A(m##0, m##1, m##2, m##3, v##00, v##01, v##02, v##03, v##10, v##11, v##12, v##13, odd16)
+#define AUD_K64_STEP(acc, ma_t, w, t)                                                        \
+    MAT_K64_B(mb, t, w##0, w##1, w##2, w##3)                                                 \
+    acc = coopMatMulAdd(ma_t, mb, acc);
+#define AUD_K64_MUL1(acc, ma, w)                                                             \
+    AUD_K64_STEP(acc, ma##0, w, 0)                                                           \
+    AUD_K64_STEP(acc, ma##1, w, 1)                                                           \
+    AUD_K64_STEP(acc, ma##2, w, 2)                                                           \
+    AUD_K64_STEP(acc, ma##3, w, 3)
+#define AUD_K64_MUL2(acc0, acc1, ma, mc, w)                                                  \
+    {                                                                                        \
+        MAT_K64_B(mb, 0, w##0, w##1, w##2, w##3)                                             \
+        acc0 = coopMatMulAdd(ma##0, mb, acc0);                                               \
+        acc1 = coopMatMulAdd(mc##0, mb, acc1);                                               \
+    }                                                                                        \
+    {                                                                                        \
+        MAT_K64_B(mb, 1, w##0, w##1, w##2, w##3)                                             \
+        acc0 = coopMatMulAdd(ma##1, mb, acc0);                                               \
+        acc1 = coopMatMulAdd(mc##1, mb, acc1);                                               \
+    }                                                                                        \
+    {                                                                                        \
+        MAT_K64_B(mb, 2, w##0, w##1, w##2, w##3)                                             \
+        acc0 = coopMatMulAdd(ma##2, mb, acc0);                                               \
+        acc1 = coopMatMulAdd(mc##2, mb, acc1);                                               \
+    }                                                                                        \
+    {                                                                                        \
+        MAT_K64_B(mb, 3, w##0, w##1, w##2, w##3)                                             \
+        acc0 = coopMatMulAdd(ma##3, mb, acc0);                                               \
+        acc1 = coopMatMulAdd(mc##3, mb, acc1);                                               \
+    }
+
+#define AUD_STORE_BF16_VEC4(vec_val, C_addr, row, col, N)                                    \
+    if ((N & 3u) == 0u && ((C_addr) & 3ul) == 0ul) {                                         \
+        MAT_STORE_HALF(C_addr, (row) * (N) + (col), vec_val);                                \
+    } else {                                                                                 \
+        for (uint j = 0u; j < 4u && (col) + j < (N); ++j)                                    \
+            BF16(C_addr).v[(row) * (N) + (col) + j] = bf16(vec_val[j]);                      \
+    }
+
+#define AUD_STORE_F32_VEC4(vec_val, Y_addr, row, col, N)                                     \
+    if ((N & 3u) == 0u && ((Y_addr) & 3ul) == 0ul) {                                         \
+        F32x4(Y_addr).v[((row) * (N) + (col)) >> 2u] = (vec_val);                            \
+    } else {                                                                                 \
+        for (uint j = 0u; j < 4u && (col) + j < (N); ++j)                                    \
+            F32(Y_addr).v[(row) * (N) + (col) + j] = (vec_val)[j];                           \
+    }
+
+// ---------------------------------------------------------------------------
+// 1a. Audio FFN-up BF16 GEMM + clamp(silu(clamp(acc, out_clamp)), inp_clamp) -> BF16
+//     Small-M (M <= 64): 16x32 tile (1 subgroup = 32 threads), zero smem, zero barriers.
+// Grid: (ceil(N / 32), ceil(M / 16), 1), 32 threads.
+// Buffers: 0 X (BF16 [M, K]), 1 W (BF16 [N, K]), 2 out_bf16 (BF16 [M, N]).
+// Params:  3 K, 4 N, 5 M, 6 out_min, 7 out_max, 8 inp_min, 9 inp_max.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_a_ffn_up_silu_bf16_m16
+#define AF16_STORE(acc, c)                                                                   \
+    if ((c) < N) {                                                                           \
+        for (uint h = 0u; h < 2u; ++h) {                                                     \
+            const uint row = row0 + lane_row + h;                                            \
+            if (row < M) {                                                                   \
+                vec4 v = clamp(                                                              \
+                    vec4(acc[4u * h], acc[4u * h + 1u], acc[4u * h + 2u], acc[4u * h + 3u]), \
+                    out_min,                                                                 \
+                    out_max                                                                  \
+                );                                                                           \
+                v = clamp(aud_silu4(v), inp_min, inp_max);                                   \
+                AUD_STORE_BF16_VEC4(v, C_addr, row, c, N)                                    \
+            }                                                                                \
+        }                                                                                    \
+    }
+
+void main() {
+    const uint K = arg_u32_ro(3), N = arg_u32_ro(4), M = arg_u32_ro(5);
+    const uint col0 = gl_WorkGroupID.x * 32u;
+    const uint row0 = gl_WorkGroupID.y * 16u;
+    if (col0 >= N || row0 >= M) return;
+
+    const vec4 out_min = vec4(arg_f32_ro(6));
+    const vec4 out_max = vec4(arg_f32_ro(7));
+    const vec4 inp_min = vec4(arg_f32_ro(8));
+    const vec4 inp_max = vec4(arg_f32_ro(9));
+
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    U32x4RO aw = U32x4RO(arg(0));
+    U32x4RO bw = U32x4RO(arg(1));
+    const uint a00 = min(row0 + lane_row, M - 1u) * K8 + 4u * mat_a_half();
+    const uint a01 = min(row0 + lane_row + 1u, M - 1u) * K8 + 4u * mat_a_half();
+    const uint b_vec = lane_row >> 1u;
+    const uint b_col = col0 + lane_col;
+
+    uint br0[4], br1[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        br0[j] = min(b_col + j, N - 1u) * K8 + b_vec;
+        br1[j] = min(b_col + 16u + j, N - 1u) * K8 + b_vec;
+    }
+
+    MatC acc0 = MatC(0.0), acc1 = MatC(0.0);
+    for (uint g = 0u; g < K8; g += 8u) {
+        AUD_A_LOAD(va, a00 + g, a01 + g)
+        uvec4 w00 = bw.v[br0[0] + g], w01 = bw.v[br0[1] + g], w02 = bw.v[br0[2] + g], w03 = bw.v[br0[3] + g];
+        AUD_A_BLOCK(ma, va)
+        uvec4 w10 = bw.v[br1[0] + g], w11 = bw.v[br1[1] + g], w12 = bw.v[br1[2] + g], w13 = bw.v[br1[3] + g];
+        MatB mb;
+        AUD_K64_MUL1(acc0, ma, w0)
+        AUD_K64_MUL1(acc1, ma, w1)
+    }
+
+    const uint64_t C_addr = arg(2);
+    AF16_STORE(acc0, col0 + lane_col)
+    AF16_STORE(acc1, col0 + 16u + lane_col)
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 1b. Audio FFN-up BF16 GEMM + clamp(silu(clamp(acc, out_clamp)), inp_clamp) -> BF16
+//     Large-M (M > 64): 64x64 tile (2 subgroups = 64 threads), pipelined MAT_K64.
+// Grid: (ceil(N / 64), ceil(M / 64), 1), 64 threads.
+// Buffers: 0 X (BF16 [M, K]), 1 W (BF16 [N, K]), 2 out_bf16 (BF16 [M, N]).
+// Params:  3 K, 4 N, 5 M, 6 out_min, 7 out_max, 8 inp_min, 9 inp_max.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_a_ffn_up_silu_bf16_m64
+#define AF64_B_LOAD(bb, at)                                                                  \
+    uvec4 w##bb##0 = bw.v[at(bb, 0)], w##bb##1 = bw.v[at(bb, 1)], w##bb##2 = bw.v[at(bb, 2)], w##bb##3 = bw.v[at(bb, 3)];
+#define AF64_B_STEP(bb, t)                                                                   \
+    MAT_K64_B(mb, t, w##bb##0, w##bb##1, w##bb##2, w##bb##3)                                 \
+    acc0##bb = coopMatMulAdd(ma##t, mb, acc0##bb);                                           \
+    acc1##bb = coopMatMulAdd(mc##t, mb, acc1##bb);
+#define AF64_B_BLOCK(bb) AF64_B_STEP(bb, 0) AF64_B_STEP(bb, 1) AF64_B_STEP(bb, 2) AF64_B_STEP(bb, 3)
+#define AF64_GROUP(at)                                                                       \
+    {                                                                                        \
+        AUD_A_LOAD(va, a00 + g, a01 + g)                                                     \
+        AUD_A_BLOCK(ma, va)                                                                  \
+        AUD_A_LOAD(vc, a10 + g, a11 + g)                                                     \
+        AF64_B_LOAD(0, at)                                                                   \
+        AUD_A_BLOCK(mc, vc)                                                                  \
+        MatB mb;                                                                             \
+        AF64_B_LOAD(1, at) AF64_B_BLOCK(0)                                                   \
+        AF64_B_LOAD(2, at) AF64_B_BLOCK(1)                                                   \
+        AF64_B_LOAD(3, at) AF64_B_BLOCK(2)                                                   \
+        AF64_B_BLOCK(3)                                                                      \
+    }
+#define AF64_B_INSIDE(bb, j) (b_at + g + (16u * bb + j) * K8)
+#define AF64_B_CLAMPED(bb, j) (min(b_col + (16u * bb + j), N - 1u) * K8 + b_vec + g)
+#define AF64_STORE(acc, i, bb)                                                               \
+    {                                                                                        \
+        const uint c = col0 + 16u * (bb) + lane_col;                                         \
+        if (c < N) {                                                                         \
+            for (uint h = 0u; h < 2u; ++h) {                                                 \
+                const uint r = row0 + 16u * (i) + lane_row + h;                              \
+                if (r < M) {                                                                 \
+                    vec4 v = clamp(                                                          \
+                        vec4(acc[4u * h], acc[4u * h + 1u], acc[4u * h + 2u], acc[4u * h + 3u]), \
+                        out_min,                                                             \
+                        out_max                                                              \
+                    );                                                                       \
+                    v = clamp(aud_silu4(v), inp_min, inp_max);                               \
+                    AUD_STORE_BF16_VEC4(v, C_addr, r, c, N)                                  \
+                }                                                                            \
+            }                                                                                \
+        }                                                                                    \
+    }
+
+void main() {
+    AUD_SWIZZLE_8(tile_x, tile_y)
+    const uint K = arg_u32_ro(3), N = arg_u32_ro(4), M = arg_u32_ro(5);
+    const uint col0 = tile_x * 64u;
+    const uint row0 = tile_y * 64u + 32u * gl_SubgroupID;
+    if (col0 >= N || row0 >= M) return;
+
+    const vec4 out_min = vec4(arg_f32_ro(6));
+    const vec4 out_max = vec4(arg_f32_ro(7));
+    const vec4 inp_min = vec4(arg_f32_ro(8));
+    const vec4 inp_max = vec4(arg_f32_ro(9));
+
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    U32x4RO aw = U32x4RO(arg(0));
+    U32x4RO bw = U32x4RO(arg(1));
+
+    const uint a_row = row0 + lane_row, a_vec = 4u * mat_a_half();
+    const uint a00 = min(a_row, M - 1u) * K8 + a_vec;
+    const uint a01 = min(a_row + 1u, M - 1u) * K8 + a_vec;
+    const uint a10 = min(a_row + 16u, M - 1u) * K8 + a_vec;
+    const uint a11 = min(a_row + 17u, M - 1u) * K8 + a_vec;
+    const uint b_col = col0 + lane_col, b_vec = lane_row >> 1u;
+    const uint b_at = b_col * K8 + b_vec;
+
+    MatC acc00 = MatC(0.0), acc01 = MatC(0.0), acc02 = MatC(0.0), acc03 = MatC(0.0);
+    MatC acc10 = MatC(0.0), acc11 = MatC(0.0), acc12 = MatC(0.0), acc13 = MatC(0.0);
+
+    if (col0 + 64u <= N) {
+        for (uint g = 0u; g < K8; g += 8u) AF64_GROUP(AF64_B_INSIDE)
+    } else {
+        for (uint g = 0u; g < K8; g += 8u) AF64_GROUP(AF64_B_CLAMPED)
+    }
+
+    const uint64_t C_addr = arg(2);
+    AF64_STORE(acc00, 0u, 0u) AF64_STORE(acc01, 0u, 1u)
+    AF64_STORE(acc02, 0u, 2u) AF64_STORE(acc03, 0u, 3u)
+    AF64_STORE(acc10, 1u, 0u) AF64_STORE(acc11, 1u, 1u)
+    AF64_STORE(acc12, 1u, 2u) AF64_STORE(acc13, 1u, 3u)
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 2a. Audio conv_pw1 BF16 split GEMM + clamped GLU -> F32 [M, N] (N = H).
+//     W_pw1 [2*N, K] is read as W_a = W_pw1[0..N] and W_b = W_pw1[N..2*N].
+//     Small-M (M <= 64): 32x16 tile (1 subgroup = 32 threads), zero smem, zero barriers.
+// Grid: (ceil(N / 16), ceil(M / 32), 1), 32 threads.
+// Buffers: 0 X (BF16 [M, K]), 1 W_pw1 (BF16 [2*N, K]), 2 out_f32 (F32 [M, N]).
+// Params:  3 K, 4 N, 5 M, 6 cmin, 7 cmax.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_a_conv_pw1_glu_bf16_m16
+void main() {
+    const uint K = arg_u32_ro(3), N = arg_u32_ro(4), M = arg_u32_ro(5);
+    const uint col0 = gl_WorkGroupID.x * 16u;
+    const uint row0 = gl_WorkGroupID.y * 32u;
+    if (col0 >= N || row0 >= M) return;
+
+    const vec4 cmin = vec4(arg_f32_ro(6));
+    const vec4 cmax = vec4(arg_f32_ro(7));
+
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    U32x4RO aw = U32x4RO(arg(0));
+    U32x4RO gw = U32x4RO(arg(1));
+    U32x4RO uw = U32x4RO(arg(1) + uint64_t(N) * uint64_t(K) * 2ul);
+
+    const uint a_vec = 4u * mat_a_half();
+    const uint a00 = min(row0 + lane_row, M - 1u) * K8 + a_vec;
+    const uint a01 = min(row0 + lane_row + 1u, M - 1u) * K8 + a_vec;
+    const uint a10 = min(row0 + 16u + lane_row, M - 1u) * K8 + a_vec;
+    const uint a11 = min(row0 + 17u + lane_row, M - 1u) * K8 + a_vec;
+    const uint b_vec = lane_row >> 1u;
+    const uint b_col = col0 + lane_col;
+    uint wr[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) wr[j] = min(b_col + j, N - 1u) * K8 + b_vec;
+
+    MatC aa0 = MatC(0.0), aa1 = MatC(0.0), bb0 = MatC(0.0), bb1 = MatC(0.0);
+    for (uint g = 0u; g < K8; g += 8u) {
+        AUD_A_LOAD(va, a00 + g, a01 + g)
+        AUD_A_BLOCK(ma, va)
+        AUD_A_LOAD(vc, a10 + g, a11 + g)
+        uvec4 g0 = gw.v[wr[0] + g], g1 = gw.v[wr[1] + g], g2 = gw.v[wr[2] + g], g3 = gw.v[wr[3] + g];
+        AUD_A_BLOCK(mc, vc)
+        uvec4 u0 = uw.v[wr[0] + g], u1 = uw.v[wr[1] + g], u2 = uw.v[wr[2] + g], u3 = uw.v[wr[3] + g];
+        MatB mb;
+        AUD_K64_MUL2(aa0, aa1, ma, mc, g)
+        AUD_K64_MUL2(bb0, bb1, ma, mc, u)
+    }
+
+    const uint64_t Y_addr = arg(2);
+    const uint col = col0 + lane_col;
+    if (col < N) {
+        for (uint h = 0u; h < 2u; h++) {
+            const uint r0 = row0 + lane_row + h;
+            if (r0 < M) {
+                vec4 av = clamp(vec4(aa0[4u * h], aa0[4u * h + 1u], aa0[4u * h + 2u], aa0[4u * h + 3u]), cmin, cmax);
+                vec4 bv = clamp(vec4(bb0[4u * h], bb0[4u * h + 1u], bb0[4u * h + 2u], bb0[4u * h + 3u]), cmin, cmax);
+                AUD_STORE_F32_VEC4(av * aud_sigmoid4(bv), Y_addr, r0, col, N)
+            }
+            const uint r1 = row0 + 16u + lane_row + h;
+            if (r1 < M) {
+                vec4 av = clamp(vec4(aa1[4u * h], aa1[4u * h + 1u], aa1[4u * h + 2u], aa1[4u * h + 3u]), cmin, cmax);
+                vec4 bv = clamp(vec4(bb1[4u * h], bb1[4u * h + 1u], bb1[4u * h + 2u], bb1[4u * h + 3u]), cmin, cmax);
+                AUD_STORE_F32_VEC4(av * aud_sigmoid4(bv), Y_addr, r1, col, N)
+            }
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 2b. Audio conv_pw1 BF16 split GEMM + clamped GLU -> F32 [M, N] (N = H).
+//     Large-M (M > 64): 64x32 tile (2 subgroups = 64 threads, 8 accumulators/sg),
+//     software-pipelined MAT_K64, zero smem, zero barriers.
+// Grid: (ceil(N / 32), ceil(M / 64), 1), 64 threads.
+// Buffers: 0 X (BF16 [M, K]), 1 W_pw1 (BF16 [2*N, K]), 2 out_f32 (F32 [M, N]).
+// Params:  3 K, 4 N, 5 M, 6 cmin, 7 cmax.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_eg2_a_conv_pw1_glu_bf16_m64
+#define AG64_STEP(acc0, acc1, ma, mc, w, t)                                                  \
+    MAT_K64_B(mb, t, w##0, w##1, w##2, w##3)                                                 \
+    acc0 = coopMatMulAdd(ma##t, mb, acc0);                                                   \
+    acc1 = coopMatMulAdd(mc##t, mb, acc1);
+#define AG64_BLOCK(acc0, acc1, w)                                                            \
+    AG64_STEP(acc0, acc1, ma, mc, w, 0)                                                      \
+    AG64_STEP(acc0, acc1, ma, mc, w, 1)                                                      \
+    AG64_STEP(acc0, acc1, ma, mc, w, 2)                                                      \
+    AG64_STEP(acc0, acc1, ma, mc, w, 3)
+#define AG64_W_LOAD(buf, w, at, bb)                                                          \
+    uvec4 w##0 = buf.v[at(bb, 0u)], w##1 = buf.v[at(bb, 1u)],                                \
+          w##2 = buf.v[at(bb, 2u)], w##3 = buf.v[at(bb, 3u)];
+#define AG64_GROUP(at)                                                                       \
+    {                                                                                        \
+        AUD_A_LOAD(va, a00 + g, a01 + g)                                                     \
+        AUD_A_BLOCK(ma, va)                                                                  \
+        AUD_A_LOAD(vc, a10 + g, a11 + g)                                                     \
+        AG64_W_LOAD(gw, g0, at, 0u)                                                          \
+        AUD_A_BLOCK(mc, vc)                                                                  \
+        MatB mb;                                                                             \
+        AG64_W_LOAD(gw, g1, at, 1u) AG64_BLOCK(aa00, aa10, g0)                               \
+        AG64_W_LOAD(uw, u0, at, 0u) AG64_BLOCK(aa01, aa11, g1)                               \
+        AG64_W_LOAD(uw, u1, at, 1u) AG64_BLOCK(bb00, bb10, u0)                               \
+        AG64_BLOCK(bb01, bb11, u1)                                                           \
+    }
+#define AG64_INSIDE(bb, j) (b_at + g + (16u * (bb) + (j)) * K8)
+#define AG64_CLAMPED(bb, j) (min(b_col + (16u * (bb) + (j)), N - 1u) * K8 + b_vec + g)
+#define AG64_STORE(aa, bb, i, col)                                                           \
+    for (uint h = 0u; h < 2u; h++) {                                                         \
+        const uint row = row0 + 16u * (i) + lane_row + h;                                    \
+        if (row < M) {                                                                       \
+            vec4 av = clamp(vec4(aa[4u * h], aa[4u * h + 1u], aa[4u * h + 2u], aa[4u * h + 3u]), cmin, cmax); \
+            vec4 bv = clamp(vec4(bb[4u * h], bb[4u * h + 1u], bb[4u * h + 2u], bb[4u * h + 3u]), cmin, cmax); \
+            AUD_STORE_F32_VEC4(av * aud_sigmoid4(bv), Y_addr, row, col, N)                   \
+        }                                                                                    \
+    }
+
+void main() {
+    AUD_SWIZZLE_8(tile_x, tile_y)
+    const uint K = arg_u32_ro(3), N = arg_u32_ro(4), M = arg_u32_ro(5);
+    const uint col0 = tile_x * 32u;
+    const uint row0 = tile_y * 64u + 32u * gl_SubgroupID;
+    if (col0 >= N || row0 >= M) return;
+
+    const vec4 cmin = vec4(arg_f32_ro(6));
+    const vec4 cmax = vec4(arg_f32_ro(7));
+
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint K8 = K >> 3u;
+    U32x4RO aw = U32x4RO(arg(0));
+    U32x4RO gw = U32x4RO(arg(1));
+    U32x4RO uw = U32x4RO(arg(1) + uint64_t(N) * uint64_t(K) * 2ul);
+
+    const uint a_row = row0 + lane_row, a_vec = 4u * mat_a_half();
+    const uint a00 = min(a_row, M - 1u) * K8 + a_vec;
+    const uint a01 = min(a_row + 1u, M - 1u) * K8 + a_vec;
+    const uint a10 = min(a_row + 16u, M - 1u) * K8 + a_vec;
+    const uint a11 = min(a_row + 17u, M - 1u) * K8 + a_vec;
+    const uint b_col = col0 + lane_col, b_vec = lane_row >> 1u;
+    const uint b_at = b_col * K8 + b_vec;
+
+    MatC aa00 = MatC(0.0), aa01 = MatC(0.0), aa10 = MatC(0.0), aa11 = MatC(0.0);
+    MatC bb00 = MatC(0.0), bb01 = MatC(0.0), bb10 = MatC(0.0), bb11 = MatC(0.0);
+
+    if (col0 + 32u <= N) {
+        for (uint g = 0u; g < K8; g += 8u) AG64_GROUP(AG64_INSIDE)
+    } else {
+        for (uint g = 0u; g < K8; g += 8u) AG64_GROUP(AG64_CLAMPED)
+    }
+
+    const uint64_t Y_addr = arg(2);
+    const uint c0 = col0 + lane_col;
+    const uint c1 = col0 + 16u + lane_col;
+    if (c0 < N) {
+        AG64_STORE(aa00, bb00, 0u, c0)
+        AG64_STORE(aa10, bb10, 1u, c0)
+    }
+    if (c1 < N) {
+        AG64_STORE(aa01, bb01, 0u, c1)
+        AG64_STORE(aa11, bb11, 1u, c1)
+    }
+}
+#endif
