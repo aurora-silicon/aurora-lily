@@ -3760,6 +3760,72 @@ fn draft_head_q4_0_argmax_zero_weights_stay_exact() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn ctrl_blend_prefill_bf16_m8_matches_unfused() {
+    let ctx = ctx();
+    if ctx.matrix_units() || !ctx.matrix8_bf16() || ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(4242);
+    for (rows, h, rank, in_place) in [
+        (37usize, 131usize, 64usize, false),
+        (37, 131, 64, true),
+        (65, 256, 64, false),
+        (65, 256, 64, true),
+    ] {
+        let cur = f32s(&mut rng, rows * h, -1.5, 1.5);
+        let msg = f32s(&mut rng, rows * h, -1.5, 1.5);
+        let mid = f32s(&mut rng, rows * rank, -1.0, 1.0);
+        let wg_raw = random_moe_m8_blocks(&mut rng, GgmlType::Bf16, h * rank);
+        let wf_raw = random_moe_m8_blocks(&mut rng, GgmlType::Bf16, h * rank);
+        let wg = QWeight::from_bytes(&ctx, &wg_raw, GgmlType::Bf16, rank, h).unwrap();
+        let wf = QWeight::from_bytes(&ctx, &wf_raw, GgmlType::Bf16, rank, h).unwrap();
+
+        let t_cur_ref = Tensor::from_f32(&ctx, &cur, &[rows, h]).unwrap();
+        let t_msg = Tensor::from_f32(&ctx, &msg, &[rows, h]).unwrap();
+        let t_mid = Tensor::from_f32(&ctx, &mid, &[rows, rank]).unwrap();
+        let t_gain = Tensor::zeros(&ctx, &[rows, h], DType::F32).unwrap();
+        let t_forget = Tensor::zeros(&ctx, &[rows, h], DType::F32).unwrap();
+        let t_out_ref = Tensor::zeros(&ctx, &[rows, h], DType::F32).unwrap();
+
+        run(&ctx, |p| {
+            crate::kernels::glm53::gemm_bf16_m8(&ctx, p, &wg, &t_mid, &t_gain, rows).unwrap();
+            crate::kernels::glm53::gemm_bf16_m8(&ctx, p, &wf, &t_mid, &t_forget, rows).unwrap();
+            p.memory_barrier().unwrap();
+            ctrl_blend(&ctx, p, &t_cur_ref, &t_msg, &t_gain, &t_forget, &t_out_ref, rows * h)
+                .unwrap();
+        });
+
+        let t_cur = Tensor::from_f32(&ctx, &cur, &[rows, h]).unwrap();
+        let t_out = Tensor::zeros(&ctx, &[rows, h], DType::F32).unwrap();
+        assert!(ctrl_blend_prefill_bf16_m8_supported(
+            &ctx,
+            &wg,
+            &wf,
+            &t_cur,
+            &t_msg,
+            &t_mid,
+            if in_place { &t_cur } else { &t_out },
+            rows,
+            h,
+            rank,
+        ));
+        run(&ctx, |p| {
+            let dst = if in_place { &t_cur } else { &t_out };
+            ctrl_blend_prefill_bf16_m8(&ctx, p, &t_cur, &t_msg, &t_mid, &wg, &wf, dst, rows, h, rank)
+                .unwrap();
+        });
+        let got = if in_place {
+            t_cur.to_f32().unwrap()
+        } else {
+            t_out.to_f32().unwrap()
+        };
+        let want = t_out_ref.to_f32().unwrap();
+        assert_close(&got, &want, 1e-4, 1e-4);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn ctrl_down_prefill_bf16_m8_matches_unfused() {
     let ctx = ctx();
     if ctx.matrix_units() || !ctx.matrix8_bf16() || ctx.max_workgroup_invocations() < 256 {

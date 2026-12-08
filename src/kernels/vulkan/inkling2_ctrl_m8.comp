@@ -1,0 +1,158 @@
+#version 460
+// Inkling 2 Mini fused prefill loop-controller gain/forget BF16 GEMM + blend
+// on GPUs exposing subgroup 8x8x8 {BF16, BF16, F32} cooperative matrices
+// without 16x16 matrix units (`src/kernels/inkling2.rs` `ctrl_blend_prefill_bf16_m8`).
+//
+// Fuses `gain = mid * w_gain^T`, `forget = mid * w_forget^T`, and
+// `out = (1 - tanh(forget)) * cur + tanh(gain) * msg` into one dispatch,
+// eliminating both `[rows, H]` F32 intermediate buffers (ctrl_gain, ctrl_forget)
+// and 2 dispatches + 1 barrier per controller call.
+//
+// Tile: 32 M-rows x 64 N-cols, K step 32, 256 threads (8 subgroups in 4(M) x 2(N),
+// 8x32 = 1x4 8x8 blocks per subgroup; 14.0 KiB shared memory <= 16 KiB).
+// Grid: (ceil(H/64), ceil(M/32), 1), threadgroup: (256, 1, 1).
+// Buffers: 0 cur [M, H] f32, 1 msg [M, H] f32, 2 mid [M, R] f32,
+//          3 w_gain [H, R] bf16, 4 w_forget [H, R] bf16, 5 out [M, H] f32.
+// Params: 6 M, 7 H, 8 R (multiple of 32), 9 w_row_bytes.
+// Note: `out` may alias `cur` (FFN controller updates `sc.ffn_normed` in place),
+// so `cur` and `out` use non-readonly buffer references.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_bfloat16 : require
+#pragma use_vulkan_memory_model
+
+#ifdef KERNEL_inkling2_ctrl_blend_prefill_bf16_m8
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer CbROF32x4 { vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer CbROU32x4 { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer CbF32x2 { vec2 v[]; };
+
+#define MatA8 coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define MatB8 coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define MatC8 coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+
+bfloat16_t cb_lo_bf16(uint w) { return uintBitsToBFloat16EXT(uint16_t(w)); }
+bfloat16_t cb_hi_bf16(uint w) { return uintBitsToBFloat16EXT(uint16_t(w >> 16u)); }
+
+shared bfloat16_t cb_x[32u * 32u];
+shared bfloat16_t cb_wg[64u * 32u];
+shared bfloat16_t cb_wf[64u * 32u];
+shared float cb_out_g[8u * 64u];
+shared float cb_out_f[8u * 64u];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint M = arg_u32(6);
+    const uint H = arg_u32(7);
+    const uint R = arg_u32(8);
+    const uint w_row_bytes = arg_u32(9);
+    const uint m0 = gl_WorkGroupID.y * 32u;
+    const uint n0 = gl_WorkGroupID.x * 64u;
+    if (m0 >= M || n0 >= H) return;
+    const uint rows = min(32u, M - m0);
+
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    // 8 subgroups in 4(M) x 2(N): each computes an 8x32 sub-tile (1x4 8x8 blocks).
+    const uint sg_m = (sg >> 1u) * 8u;
+    const uint sg_n = (sg & 1u) * 32u;
+
+    // 256 threads load 32x32 mid (4 F32/thread) and 64x32 wg, wf (8 BF16/thread each).
+    const uint xm = tid >> 3u;
+    const uint xk = (tid & 7u) * 4u;
+    const uint x_dst = xm * 32u + xk;
+    const uint64_t x_load = arg(2) + 4u * (uint64_t(m0 + min(xm, rows - 1u)) * uint64_t(R) + uint64_t(xk));
+
+    const uint dr = tid >> 2u;
+    const uint wk = (tid & 3u) * 8u;
+    const uint w_dst = dr * 32u + wk;
+    const uint64_t w_off = uint64_t(n0 + min(dr, H - 1u - n0)) * uint64_t(w_row_bytes) + 2u * uint64_t(wk);
+    const uint64_t wg_load = arg(3) + w_off;
+    const uint64_t wf_load = arg(4) + w_off;
+
+    MatC8 acc_g[4];
+    MatC8 acc_f[4];
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        acc_g[j] = MatC8(0.0);
+        acc_f[j] = MatC8(0.0);
+    }
+
+    for (uint k0 = 0u; k0 < R; k0 += 32u) {
+        const bf16vec4 bx = bf16_native(CbROF32x4(x_load + 4u * uint64_t(k0)).v[0]);
+        cb_x[x_dst + 0u] = bx.x;
+        cb_x[x_dst + 1u] = bx.y;
+        cb_x[x_dst + 2u] = bx.z;
+        cb_x[x_dst + 3u] = bx.w;
+
+        const uvec4 vg = CbROU32x4(wg_load + 2u * uint64_t(k0)).v[0];
+        cb_wg[w_dst + 0u] = cb_lo_bf16(vg.x); cb_wg[w_dst + 1u] = cb_hi_bf16(vg.x);
+        cb_wg[w_dst + 2u] = cb_lo_bf16(vg.y); cb_wg[w_dst + 3u] = cb_hi_bf16(vg.y);
+        cb_wg[w_dst + 4u] = cb_lo_bf16(vg.z); cb_wg[w_dst + 5u] = cb_hi_bf16(vg.z);
+        cb_wg[w_dst + 6u] = cb_lo_bf16(vg.w); cb_wg[w_dst + 7u] = cb_hi_bf16(vg.w);
+
+        const uvec4 vf = CbROU32x4(wf_load + 2u * uint64_t(k0)).v[0];
+        cb_wf[w_dst + 0u] = cb_lo_bf16(vf.x); cb_wf[w_dst + 1u] = cb_hi_bf16(vf.x);
+        cb_wf[w_dst + 2u] = cb_lo_bf16(vf.y); cb_wf[w_dst + 3u] = cb_hi_bf16(vf.y);
+        cb_wf[w_dst + 4u] = cb_lo_bf16(vf.z); cb_wf[w_dst + 5u] = cb_hi_bf16(vf.z);
+        cb_wf[w_dst + 6u] = cb_lo_bf16(vf.w); cb_wf[w_dst + 7u] = cb_hi_bf16(vf.w);
+        barrier();
+
+        if (sg_m < rows) {
+            [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                MatA8 ma;
+                MatB8 mbg[4];
+                MatB8 mbf[4];
+                coopMatLoad(ma, cb_x, sg_m * 32u + ks, 32u, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    coopMatLoad(mbg[j], cb_wg, (sg_n + 8u * j) * 32u + ks, 32u, gl_CooperativeMatrixLayoutColumnMajor);
+                }
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    acc_g[j] = coopMatMulAdd(ma, mbg[j], acc_g[j]);
+                }
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    coopMatLoad(mbf[j], cb_wf, (sg_n + 8u * j) * 32u + ks, 32u, gl_CooperativeMatrixLayoutColumnMajor);
+                }
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    acc_f[j] = coopMatMulAdd(ma, mbf[j], acc_f[j]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (sg_m >= rows) return;
+    const uint out_base = sg * 64u;
+    const uint e0 = 2u * lane;
+    const uint lr = e0 >> 3u;
+    const uint lc0 = e0 & 7u;
+    const uint r = sg_m + lr;
+    const uint64_t row_off = 4u * uint64_t(m0 + r) * uint64_t(H);
+    const uint64_t cur_row = arg(0) + row_off;
+    const uint64_t msg_row = arg(1) + row_off;
+    const uint64_t out_row = arg(5) + row_off;
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        coopMatStore(acc_g[j], cb_out_g, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc_f[j], cb_out_f, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                       gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        const uint c0 = n0 + sg_n + 8u * j + lc0;
+        if (r < rows && c0 < H) {
+            if (c0 + 1u < H) {
+                const vec2 g2 = tanh(vec2(cb_out_g[out_base + e0], cb_out_g[out_base + e0 + 1u]));
+                const vec2 f2 = tanh(vec2(cb_out_f[out_base + e0], cb_out_f[out_base + e0 + 1u]));
+                const vec2 cv = CbF32x2(cur_row + 4u * uint64_t(c0)).v[0];
+                const vec2 mv = CbF32x2(msg_row + 4u * uint64_t(c0)).v[0];
+                CbF32x2(out_row + 4u * uint64_t(c0)).v[0] = (vec2(1.0) - f2) * cv + g2 * mv;
+            } else {
+                const float g = tanh(cb_out_g[out_base + e0]);
+                const float f = tanh(cb_out_f[out_base + e0]);
+                const float cv = F32(cur_row + 4u * uint64_t(c0)).v[0];
+                const float mv = F32(msg_row + 4u * uint64_t(c0)).v[0];
+                F32(out_row + 4u * uint64_t(c0)).v[0] = (1.0 - f) * cv + g * mv;
+            }
+        }
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                       gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    }
+}
+#endif

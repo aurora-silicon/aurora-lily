@@ -694,29 +694,122 @@ void main() {
             acc[i][j] = MatC8(0.0);
 
 #ifdef QSM8_BF16_MAT
+#ifdef QSM8_M64
+    const bool narrow_m = rows <= 32u;
+#else
+    const bool narrow_m = rows <= 16u;
+    const bool tiny_m = rows <= 8u;
+#endif
+    const uint eff_sg_m = narrow_m ? 0u : sg_m;
+    const uint eff_sg_n = narrow_m ? (sg * 16u) : sg_n;
 #ifndef QSM8_BF16
     bool tile_oob = false;
 #endif
-    for (uint k0 = 0u; k0 < K; k0 += 32u) {
-#ifndef QSM8_BF16
-        tile_oob = tile_oob || qsm8_decode16_store(w_row, k0, kh, w_dst);
+    if (narrow_m) {
+        // Utilize all 8 subgroups across N (1x8: 16 N-cols/sg instead of 2x4)
+        // when the tile fits in the lower half of M. Only rows read by
+        // coopMatLoad (multiple of 8) are loaded into qsm8_x.
+#ifdef QSM8_M64
+        const uint x_load_lim = 32u;
 #else
-        qsm8_decode16_store(w_row, k0, kh, w_dst);
+        const uint x_load_lim = tiny_m ? 8u : 16u;
+#endif
+        for (uint k0 = 0u; k0 < K; k0 += 32u) {
+#ifndef QSM8_BF16
+            tile_oob = tile_oob || qsm8_decode16_store(w_row, k0, kh, w_dst);
+#else
+            qsm8_decode16_store(w_row, k0, kh, w_dst);
+#endif
+            if (xm < x_load_lim) {
+#ifdef QSM8_M64
+                const uvec4 xv = U32x4(x_load + 2u * uint64_t(k0)).v[0];
+                qsm8_x[x_dst + 0u] = qsm8_lo(xv.x); qsm8_x[x_dst + 1u] = qsm8_hi(xv.x);
+                qsm8_x[x_dst + 2u] = qsm8_lo(xv.y); qsm8_x[x_dst + 3u] = qsm8_hi(xv.y);
+                qsm8_x[x_dst + 4u] = qsm8_lo(xv.z); qsm8_x[x_dst + 5u] = qsm8_hi(xv.z);
+                qsm8_x[x_dst + 6u] = qsm8_lo(xv.w); qsm8_x[x_dst + 7u] = qsm8_hi(xv.w);
+#else
+                const uvec2 xv = U32x2(x_load + 2u * uint64_t(k0)).v[0];
+                qsm8_x[x_dst + 0u] = qsm8_lo(xv.x); qsm8_x[x_dst + 1u] = qsm8_hi(xv.x);
+                qsm8_x[x_dst + 2u] = qsm8_lo(xv.y); qsm8_x[x_dst + 3u] = qsm8_hi(xv.y);
+#endif
+            }
+            barrier();
+#ifdef QSM8_M64
+            [[dont_unroll]] for (uint ks0 = 0u; ks0 < 32u; ks0 += 16u) {
+                [[unroll]] for (uint sub = 0u; sub < 16u; sub += 8u) {
+                    const uint ks = ks0 + sub;
+                    MatA8 ma[4];
+                    MatB8 mb[2];
+                    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                        coopMatLoad(ma[i], qsm8_x, (8u * i) * QSM8_STRIDE + ks,
+                                    QSM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                    [[unroll]] for (uint j = 0u; j < 2u; j++) {
+                        coopMatLoad(mb[j], qsm8_w, (eff_sg_n + 8u * j) * QSM8_STRIDE + ks,
+                                    QSM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    }
+                    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                        [[unroll]] for (uint j = 0u; j < 2u; j++) {
+                            acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                        }
+                    }
+                }
+            }
+#else
+            if (tiny_m) {
+                [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                    MatA8 ma0;
+                    MatB8 mb[2];
+                    coopMatLoad(ma0, qsm8_x, ks, QSM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    [[unroll]] for (uint j = 0u; j < 2u; j++) {
+                        coopMatLoad(mb[j], qsm8_w, (eff_sg_n + 8u * j) * QSM8_STRIDE + ks,
+                                    QSM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    }
+                    [[unroll]] for (uint j = 0u; j < 2u; j++) {
+                        acc[0][j] = coopMatMulAdd(ma0, mb[j], acc[0][j]);
+                    }
+                }
+            } else {
+                [[unroll]] for (uint ks = 0u; ks < 32u; ks += 8u) {
+                    MatA8 ma[2];
+                    MatB8 mb[2];
+                    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                        coopMatLoad(ma[i], qsm8_x, (8u * i) * QSM8_STRIDE + ks,
+                                    QSM8_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                    [[unroll]] for (uint j = 0u; j < 2u; j++) {
+                        coopMatLoad(mb[j], qsm8_w, (eff_sg_n + 8u * j) * QSM8_STRIDE + ks,
+                                    QSM8_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                    }
+                    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                        [[unroll]] for (uint j = 0u; j < 2u; j++) {
+                            acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                        }
+                    }
+                }
+            }
+#endif
+            barrier();
+        }
+    } else {
+        for (uint k0 = 0u; k0 < K; k0 += 32u) {
+#ifndef QSM8_BF16
+            tile_oob = tile_oob || qsm8_decode16_store(w_row, k0, kh, w_dst);
+#else
+            qsm8_decode16_store(w_row, k0, kh, w_dst);
 #endif
 #ifdef QSM8_M64
-        const uvec4 xv = U32x4(x_load + 2u * uint64_t(k0)).v[0];
-        qsm8_x[x_dst + 0u] = qsm8_lo(xv.x); qsm8_x[x_dst + 1u] = qsm8_hi(xv.x);
-        qsm8_x[x_dst + 2u] = qsm8_lo(xv.y); qsm8_x[x_dst + 3u] = qsm8_hi(xv.y);
-        qsm8_x[x_dst + 4u] = qsm8_lo(xv.z); qsm8_x[x_dst + 5u] = qsm8_hi(xv.z);
-        qsm8_x[x_dst + 6u] = qsm8_lo(xv.w); qsm8_x[x_dst + 7u] = qsm8_hi(xv.w);
+            const uvec4 xv = U32x4(x_load + 2u * uint64_t(k0)).v[0];
+            qsm8_x[x_dst + 0u] = qsm8_lo(xv.x); qsm8_x[x_dst + 1u] = qsm8_hi(xv.x);
+            qsm8_x[x_dst + 2u] = qsm8_lo(xv.y); qsm8_x[x_dst + 3u] = qsm8_hi(xv.y);
+            qsm8_x[x_dst + 4u] = qsm8_lo(xv.z); qsm8_x[x_dst + 5u] = qsm8_hi(xv.z);
+            qsm8_x[x_dst + 6u] = qsm8_lo(xv.w); qsm8_x[x_dst + 7u] = qsm8_hi(xv.w);
 #else
-        const uvec2 xv = U32x2(x_load + 2u * uint64_t(k0)).v[0];
-        qsm8_x[x_dst + 0u] = qsm8_lo(xv.x); qsm8_x[x_dst + 1u] = qsm8_hi(xv.x);
-        qsm8_x[x_dst + 2u] = qsm8_lo(xv.y); qsm8_x[x_dst + 3u] = qsm8_hi(xv.y);
+            const uvec2 xv = U32x2(x_load + 2u * uint64_t(k0)).v[0];
+            qsm8_x[x_dst + 0u] = qsm8_lo(xv.x); qsm8_x[x_dst + 1u] = qsm8_hi(xv.x);
+            qsm8_x[x_dst + 2u] = qsm8_lo(xv.y); qsm8_x[x_dst + 3u] = qsm8_hi(xv.y);
 #endif
-        barrier();
-
-        if (sg_m < rows) {
+            barrier();
 #ifdef QSM8_M64
             [[dont_unroll]] for (uint ks0 = 0u; ks0 < 32u; ks0 += 16u) {
                 [[unroll]] for (uint sub = 0u; sub < 16u; sub += 8u) {
@@ -757,8 +850,8 @@ void main() {
                 }
             }
 #endif
+            barrier();
         }
-        barrier();
     }
 
 #ifndef QSM8_BF16
@@ -869,6 +962,38 @@ void main() {
     }
 #endif
 
+#ifdef QSM8_BF16_MAT
+    const uint out_sg_m = eff_sg_m;
+    const uint out_sg_n = eff_sg_n;
+    const uint j_lim = narrow_m ? 2u : 4u;
+    if (out_sg_m >= rows) return;
+    const uint out_base = sg * 64u;
+    const uint e0 = 2u * lane;
+    const uint lr = e0 >> 3u, lc0 = e0 & 7u;
+    const uint e1 = e0 + 1u;
+    [[unroll]] for (uint i = 0u; i < QSM8_M_BLOCKS; i++) {
+        if (out_sg_m + 8u * i < rows) {
+            const uint r = out_sg_m + 8u * i + lr;
+            const uint64_t yr = r < rows ? qsm8_y_row(r) : 0ul;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                if (j < j_lim) {
+                    coopMatStore(acc[i][j], qsm8_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                    const uint c0 = n0 + out_sg_n + 8u * j + lc0;
+                    if (r < rows && c0 < N) {
+                        qsm8_store_out(arg(2) + 2u * (yr + uint64_t(c0)), qsm8_out[out_base + e0]);
+                        if (c0 + 1u < N) {
+                            qsm8_store_out(arg(2) + 2u * (yr + uint64_t(c0 + 1u)), qsm8_out[out_base + e1]);
+                        }
+                    }
+                    controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                                   gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                }
+            }
+        }
+    }
+#else
     if (sg_m >= rows) return;
     const uint out_base = sg * 64u;
     const uint e0 = 2u * lane;
@@ -892,5 +1017,6 @@ void main() {
                            gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
         }
     }
+#endif
 }
 #endif

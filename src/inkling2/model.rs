@@ -1680,29 +1680,61 @@ impl Inkling2Model {
                             )?;
                             cp.memory_barrier()?;
                         }
-                        linear_multi_bx(
+                        let mut fused_blend = false;
+                        #[cfg(target_os = "linux")]
+                        if ik::ctrl_blend_prefill_bf16_m8_supported(
                             ctx,
-                            cp,
-                            &sc.ctrl_mid,
-                            sc.xb.as_ref(),
-                            &[
-                                (&lc.ctrl[j].gain, &sc.ctrl_gain),
-                                (&lc.ctrl[j].forget, &sc.ctrl_forget),
-                            ],
-                            rows,
-                        )?;
-                        cp.memory_barrier()?;
-                        ik::ctrl_blend(
-                            ctx,
-                            cp,
+                            &lc.ctrl[j].gain,
+                            &lc.ctrl[j].forget,
                             &cur_j,
                             &msg_j,
-                            &sc.ctrl_gain,
-                            &sc.ctrl_forget,
+                            &sc.ctrl_mid,
                             &sc.attn_in[j],
-                            row_elems,
-                        )?;
-                        cp.memory_barrier()?;
+                            rows,
+                            h,
+                            rank,
+                        ) {
+                            ik::ctrl_blend_prefill_bf16_m8(
+                                ctx,
+                                cp,
+                                &cur_j,
+                                &msg_j,
+                                &sc.ctrl_mid,
+                                &lc.ctrl[j].gain,
+                                &lc.ctrl[j].forget,
+                                &sc.attn_in[j],
+                                rows,
+                                h,
+                                rank,
+                            )?;
+                            cp.memory_barrier()?;
+                            fused_blend = true;
+                        }
+                        if !fused_blend {
+                            linear_multi_bx(
+                                ctx,
+                                cp,
+                                &sc.ctrl_mid,
+                                sc.xb.as_ref(),
+                                &[
+                                    (&lc.ctrl[j].gain, &sc.ctrl_gain),
+                                    (&lc.ctrl[j].forget, &sc.ctrl_forget),
+                                ],
+                                rows,
+                            )?;
+                            cp.memory_barrier()?;
+                            ik::ctrl_blend(
+                                ctx,
+                                cp,
+                                &cur_j,
+                                &msg_j,
+                                &sc.ctrl_gain,
+                                &sc.ctrl_forget,
+                                &sc.attn_in[j],
+                                row_elems,
+                            )?;
+                            cp.memory_barrier()?;
+                        }
                     }
                 }
             }
@@ -2860,29 +2892,61 @@ impl Inkling2Model {
                         )?;
                         cp.memory_barrier()?;
                     }
-                    linear_multi_bx(
+                    let mut fused_blend = false;
+                    #[cfg(target_os = "linux")]
+                    if ik::ctrl_blend_prefill_bf16_m8_supported(
                         ctx,
-                        cp,
-                        &sc.ctrl_mid,
-                        sc.xb.as_ref(),
-                        &[
-                            (&lc.ctrl[3].gain, &sc.ctrl_gain),
-                            (&lc.ctrl[3].forget, &sc.ctrl_forget),
-                        ],
-                        rows,
-                    )?;
-                    cp.memory_barrier()?;
-                    ik::ctrl_blend(
-                        ctx,
-                        cp,
+                        &lc.ctrl[3].gain,
+                        &lc.ctrl[3].forget,
                         &sc.ffn_normed,
                         &msg_ffn,
-                        &sc.ctrl_gain,
-                        &sc.ctrl_forget,
+                        &sc.ctrl_mid,
                         &sc.ffn_normed,
-                        row_elems,
-                    )?;
-                    cp.memory_barrier()?;
+                        rows,
+                        h,
+                        rank,
+                    ) {
+                        ik::ctrl_blend_prefill_bf16_m8(
+                            ctx,
+                            cp,
+                            &sc.ffn_normed,
+                            &msg_ffn,
+                            &sc.ctrl_mid,
+                            &lc.ctrl[3].gain,
+                            &lc.ctrl[3].forget,
+                            &sc.ffn_normed,
+                            rows,
+                            h,
+                            rank,
+                        )?;
+                        cp.memory_barrier()?;
+                        fused_blend = true;
+                    }
+                    if !fused_blend {
+                        linear_multi_bx(
+                            ctx,
+                            cp,
+                            &sc.ctrl_mid,
+                            sc.xb.as_ref(),
+                            &[
+                                (&lc.ctrl[3].gain, &sc.ctrl_gain),
+                                (&lc.ctrl[3].forget, &sc.ctrl_forget),
+                            ],
+                            rows,
+                        )?;
+                        cp.memory_barrier()?;
+                        ik::ctrl_blend(
+                            ctx,
+                            cp,
+                            &sc.ffn_normed,
+                            &msg_ffn,
+                            &sc.ctrl_gain,
+                            &sc.ctrl_forget,
+                            &sc.ffn_normed,
+                            row_elems,
+                        )?;
+                        cp.memory_barrier()?;
+                    }
                 }
             }
 
