@@ -144,6 +144,7 @@ pub struct Inkling2State {
     pub id: u64,
     pub pos: usize,
     pub capacity: usize,
+    pub max_capacity: usize,
     pub slots: Vec<SlotCache>,
     pub dspark: Option<DsparkState>,
     pub dflash2: Option<crate::dflash2::DFlash2State>,
@@ -831,6 +832,33 @@ impl Inkling2Model {
         target + dspark
     }
 
+    /// Bytes per row of the widest global K+V pair (target or DSpark), which
+    /// `ensure_capacity` transiently holds twice while resizing layer by layer.
+    pub fn widest_global_kv_bytes_per_token(&self) -> usize {
+        let target = (0..self.cfg.n_visits)
+            .filter_map(|slot| {
+                let p = self.cfg.phys_of_slot(slot);
+                (!self.cfg.swa[p]).then(|| 2 * 2 * self.cfg.kv_width(p))
+            })
+            .max()
+            .unwrap_or(0);
+        let dspark = self
+            .dspark
+            .as_ref()
+            .map_or(0, |ds| 2 * 2 * ds.cfg.n_head_kv * ds.cfg.head_dim);
+        target.max(dspark)
+    }
+
+    /// Peak GPU bytes one session holds on its way to `capacity` rows with
+    /// `checkpoints` snapshots, including the single global K+V layer pair
+    /// transiently held twice during `ensure_capacity`.
+    pub fn session_peak(&self, capacity: usize, checkpoints: usize) -> u64 {
+        let per_tok = self.bytes_per_token() as u64;
+        let rec = self.recurrent_bytes() as u64;
+        let resize = self.widest_global_kv_bytes_per_token() as u64;
+        rec * (1 + checkpoints as u64) + capacity as u64 * (per_tok + resize)
+    }
+
     /// Fixed recurrent bytes per session (SWA KV rings + all 48 short-conv states + DSpark f_rnn_last).
     pub fn recurrent_bytes(&self) -> usize {
         let hist_len = self.cfg.sconv_l_cache - 1;
@@ -859,7 +887,8 @@ impl Inkling2Model {
         ctx: &MetalContext,
         capacity: usize,
     ) -> Result<Inkling2State> {
-        let cap = capacity.clamp(64, MAX_SEQ);
+        let max_cap = self.fitted_context.map(capacity_cap).unwrap_or(MAX_SEQ).max(64);
+        let cap = capacity.clamp(64, max_cap);
         let hist_len = self.cfg.sconv_l_cache - 1;
         let swa_slots = self.cfg.window + ATTN_ROWS;
         let mut slots = Vec::with_capacity(self.cfg.n_visits);
@@ -898,9 +927,10 @@ impl Inkling2Model {
             id: NEXT_STATE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             pos: 0,
             capacity: cap,
+            max_capacity: max_cap,
             slots,
             dspark: match &self.dspark {
-                Some(d) => Some(DsparkState::new(ctx, &d.cfg, cap)?),
+                Some(d) => Some(DsparkState::new(ctx, &d.cfg, cap, max_cap)?),
                 None => None,
             },
             dflash2,

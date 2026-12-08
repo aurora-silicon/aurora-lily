@@ -231,6 +231,7 @@ fn probe<M: LanguageModel>(cli: &Cli) -> Result<Record> {
 
 /// Exits 75 when another lily instance holds the lock (`lily::instance`).
 fn main() -> std::process::ExitCode {
+    lily::init_vulkan_env();
     lily::instance::exit_code(run())
 }
 

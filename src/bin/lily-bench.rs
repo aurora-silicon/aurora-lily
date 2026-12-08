@@ -215,6 +215,7 @@ fn fnv1a(tokens: &[u32]) -> u64 {
 
 /// Exits 75 when another lily instance holds the lock (`lily::instance`).
 fn main() -> std::process::ExitCode {
+    lily::init_vulkan_env();
     lily::instance::exit_code(run())
 }
 
