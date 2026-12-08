@@ -266,6 +266,7 @@ pub fn speculate<M: LanguageModel>(
     is_stop: &dyn Fn(u32) -> bool,
     on_token: &mut dyn FnMut(u32) -> Result<bool>,
 ) -> Result<Speculated> {
+    model.reset_draft_rng(state);
     speculate_checkpointed(
         ctx, model, state, scratch, params, drafts, max_tokens, tokens, None, is_stop,
         None, None, on_token,
@@ -288,6 +289,7 @@ pub fn speculate_with_prompt<M: LanguageModel>(
     is_stop: &dyn Fn(u32) -> bool,
     on_token: &mut dyn FnMut(u32) -> Result<bool>,
 ) -> Result<Speculated> {
+    model.reset_draft_rng(state);
     speculate_checkpointed(
         ctx,
         model,
@@ -368,7 +370,6 @@ fn speculate_checkpointed<M: LanguageModel>(
         .checked_sub(tokens.len() - 1)
         .ok_or_else(|| anyhow::anyhow!("speculation from a state behind its draws"))?;
     let (mut drafted, mut accepted) = (0usize, 0usize);
-    model.reset_draft_rng(state);
     let init_k = adaptive.depth();
     let mtp_init =
         model.draft_initial(ctx, state, scratch, last, init_k, params, tokens.len())?;
@@ -652,6 +653,7 @@ impl Generator {
     ) -> Result<u32> {
         ensure!(!prompt_ids.is_empty(), "empty prompt");
         scratch.begin_request();
+        model.reset_draft_rng(state);
         model.prefill(
             ctx,
             state,

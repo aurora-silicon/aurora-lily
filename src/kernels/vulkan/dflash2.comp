@@ -383,7 +383,7 @@ void main() {
                     tile_m = max(tile_m, s);
                 }
                 const float new_m = max(m_max, tile_m);
-                const float alpha = (m_max > -1e37) ? exp(m_max - new_m) : 0.0;
+                const float alpha = (l_sum > 0.0) ? exp(m_max - new_m) : 0.0;
                 ov *= alpha;
                 l_sum *= alpha;
                 for (uint t = 0u; t < cnt; ++t) {
@@ -704,11 +704,15 @@ void main() {
             }
             const float tr = subgroupAdd(acc);
             if (lane == 0u) {
-                float u = cand_vals.v[e * top_k + c] * output_mult;
-                if (softcap > 0.0) {
-                    u = tanh(u / softcap) * softcap;
+                if (cid_ok) {
+                    float u = cand_vals.v[e * top_k + c] * output_mult;
+                    if (softcap > 0.0) {
+                        u = tanh(u / softcap) * softcap;
+                    }
+                    sel_scores[c] = u + tr;
+                } else {
+                    sel_scores[c] = -1.0 / 0.0;
                 }
-                sel_scores[c] = u + tr;
             }
         }
         barrier();

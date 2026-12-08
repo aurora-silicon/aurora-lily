@@ -215,6 +215,7 @@ fn synthetic_state(
         ],
     };
     DecodeState {
+        id: 0,
         pos: 0,
         rope_delta: 0,
         capacity,

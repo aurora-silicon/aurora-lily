@@ -641,6 +641,16 @@ impl DFlash2Weights {
         );
         let buffers = recording.finish();
 
+        // Pre-warm the split-K combine pipeline alongside load so the first
+        // long-context (`pos >= 256`) request pays zero cold compile latency
+        // even though server `warm_up` runs at `pos < 256` (single-pass).
+        #[cfg(target_os = "linux")]
+        let _ = ctx.pipeline(
+            "dflash2_attn_combine_bf16",
+            "",
+            crate::metal::MslVersion::V3_1,
+        )?;
+
         Ok(Self {
             config: cfg,
             fc,

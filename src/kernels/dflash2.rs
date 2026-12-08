@@ -445,6 +445,10 @@ pub fn topk16_f32(
         }
         None => (vocab, vocab),
     };
+    ensure!(
+        low_end + (vocab - high_start) >= top_k,
+        "topk16 active_range ({low_end}, {high_start}) for vocab={vocab} has fewer than top_k={top_k} active ids"
+    );
     let low_wgs = low_end.div_ceil(TOPK_CHUNK);
     let high_wgs = (vocab - high_start).div_ceil(TOPK_CHUNK);
     let part_wgs = (low_wgs + high_wgs).max(1);

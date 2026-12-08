@@ -1182,12 +1182,12 @@ impl Qwen4ExpModel {
                 {
                     if let LayerState::Gdn { state: st, conv_windows } = lstate {
                         let (mb, mo) = sp.mid[idx].binding();
-                        let (sb, so) = st.binding();
+                        let (_, so) = st.binding();
                         let (xb, xo) = sp.conv_in[idx].binding();
                         let (_, w0o) = conv_windows[0].binding();
                         let (_, w1o) = conv_windows[1].binding();
                         if idx == 0 {
-                            tag = (sb.address() + so as u64)
+                            tag = state.id
                                 ^ (mb.address() + mo as u64).rotate_left(17);
                         }
                         if !mo.is_multiple_of(16)

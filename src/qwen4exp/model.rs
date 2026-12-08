@@ -457,6 +457,10 @@ impl PleState {
 }
 
 pub struct DecodeState {
+    /// Unique monotonic allocation id for this `DecodeState` (never reused
+    /// across freed GPU buffers, preventing ABA aliasing in batched rollback
+    /// pointer caches).
+    pub(super) id: u64,
     pub pos: usize,
     /// What every token fed from now on adds to its sequence index to get
     /// its rotary position on all three axes (VISION.md `rope_deltas`): 0
@@ -2099,7 +2103,10 @@ impl Qwen4ExpModel {
             GEMV_MAX_ROWS_WIDE, gemv_supports_wide, moe_verify_grouped_supports,
         };
         use crate::weights::LinearWeights;
-        if !ctx.shader_int8() || cfg.hc_count > 4 {
+        if !ctx.shader_int8()
+            || cfg.hc_count > 4
+            || std::env::var_os("LILY_QWEN_HC_UNFUSED").is_some()
+        {
             return false;
         }
         let h = cfg.hidden_size;
@@ -2479,7 +2486,11 @@ impl Qwen4ExpModel {
             .as_ref()
             .map(|df| super::dflash2::DFlash2State::new(ctx, &df.config))
             .transpose()?;
+        static NEXT_STATE_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_STATE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(DecodeState {
+            id,
             pos: 0,
             rope_delta: 0,
             capacity,
@@ -3479,11 +3490,20 @@ impl Qwen4ExpModel {
                 }
                 None => None,
             };
+            // Interruptible prefills (e.g. live server) may cancel at any chunk
+            // boundary and publish that prefix as a resumable session, so keep
+            // the trailing sliding window materialized at every chunk when
+            // `stop` is present. Non-interruptible prefills can skip prefix
+            // chunks that will be evicted before generation begins.
             let dflash2_tail = self.weights.dflash2.as_ref().map_or(0, |df| {
-                df.config
-                    .sliding_window
-                    .saturating_sub(remaining)
-                    .min(chunk.len())
+                if stop.is_some() {
+                    chunk.len().min(df.config.sliding_window)
+                } else {
+                    df.config
+                        .sliding_window
+                        .saturating_sub(remaining)
+                        .min(chunk.len())
+                }
             });
             let mode = BatchMode::Prefill {
                 draw: if remaining == 0 { draw } else { None },

@@ -1103,10 +1103,12 @@ pub trait LanguageModel: Sized {
     }
 
     /// Resets per-generation speculative draft RNG state at the start of a new
-    /// generation ([`crate::generate::speculate_with`]), before any initial or
-    /// chained draft draw. Cached or checkpoint-restored sessions therefore
-    /// replay deterministically from counter 0 regardless of how many tokens
-    /// the first thinking-control action emitted, while mid-generation
+    /// request ([`crate::generate::Generator::begin`] or standalone
+    /// [`crate::generate::speculate`] / [`crate::generate::speculate_with_prompt`]),
+    /// before any initial or chained draft draw. Cached or checkpoint-restored
+    /// sessions therefore replay deterministically from counter 0 regardless of
+    /// how many tokens an initial thinking-control action emits, while
+    /// mid-generation resumes ([`crate::generate::Generator::resume`]) and
     /// restarts stay monotonic. Models without stateful draft RNG keep this
     /// default no-op.
     fn reset_draft_rng(&self, _state: &mut Self::State) {}
