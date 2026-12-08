@@ -1102,6 +1102,14 @@ pub trait LanguageModel: Sized {
         anyhow::bail!("this model does not support sampled ContextCopy drafts")
     }
 
+    /// Whether this model already adapts verify depth per step from draft
+    /// confidence (e.g. DFlash2 cumulative-probability gating), so speculative
+    /// generation should draft at `max_k` instead of double-throttling the
+    /// draft block with `AdaptiveDepth`.
+    fn self_gating_drafts(&self, _drafts: usize) -> bool {
+        false
+    }
+
     /// Resets per-generation speculative draft RNG state at the start of a new
     /// request ([`crate::generate::Generator::begin`] or standalone
     /// [`crate::generate::speculate`] / [`crate::generate::speculate_with_prompt`]),

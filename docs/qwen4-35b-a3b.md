@@ -452,41 +452,46 @@ with an external `DFlash2DraftModel` checkpoint such as
   `topk16_f32` skips the `-inf` gap (`49` vs `122` workgroups). Cumulative
   selector-confidence gating (`gate_dflash2_proposals`) trims low-confidence
   verify rows when the trunk runs exact-F32 `m = 1..=8` G16 kernels
-  (`LILY_DRAFT_GATE=0` disables). All 11 custom GLSL kernels use
-  `LILY_BF16_BITS` with zero `BFloat16TypeKHR` or `CooperativeMatrixKHR`
-  capabilities.
+  (`LILY_DRAFT_GATE=0` disables); when active, `LanguageModel::self_gating_drafts`
+  skips outer `AdaptiveDepth` throttling so the block drafter always proposes at
+  `max_k` while the cumulative gate picks the optimal per-step verify depth.
+  All 11 custom GLSL kernels use `LILY_BF16_BITS` with zero `BFloat16TypeKHR`
+  or `CooperativeMatrixKHR` capabilities.
 - **Platform & server notes:** Currently Linux Vulkan only (no Metal MSL
   shaders yet; macOS rejects `--dflash2` at load time). Sessions with DFlash2
   do not persist to the disk tier and serve single-stream (`--max-batch` is
   clamped to 1) while the sliding KV ring is active.
 - **Measured on `ewb-m5` (16" M5 Max 128 GB, Linux `7.3.0-daily8+`, `UD-Q8_K_XL`
-  with Dec 7 grafted MTP, 2026-12-08, rebased on `7d12e07`, real defaults:
-  `DRAFT_GATE` + `AdaptiveDepth` + `ContextCopy` ON, fans maxed):**
-  - GSM8K 73p/512d greedy (`d=5`): **171.8 tok/s** (`72.0%` acc; `176.0 tok/s`
-    with fixed `chain=5` + cumulative gate) vs **156.9 tok/s** Dec 7 MTP
-    (**+9.5%**) and **86.6 tok/s** plain decode (**1.98×**); exact greedy
-    digest match (`4fc4dcfb0aee8fae`).
-  - Coding chat (Rust LRU) 61p/512d (`d=5`): **138.7 tok/s** greedy (`66.2%`
-    acc) vs **132.3 tok/s** Dec 7 MTP (**+4.8%**, exact digest
-    `7890cc57bf3bfb0d`); **136.5 tok/s** sampled (`T=1.0, top_k=20, top_p=0.95`,
-    `66.6%` acc) vs **127.7 tok/s** Dec 7 MTP (**+6.9%**).
+  with Dec 7 grafted MTP, 2026-12-08, rebased on `7d12e07`, stock defaults:
+  `DRAFT_GATE` + `self_gating_drafts` + `ContextCopy` ON, fans maxed):**
+  - GSM8K 73p/512d greedy (`d=5`): **173.1–173.2 tok/s** (`71.0%` acc) vs
+    **155.2–156.5 tok/s** Dec 7 MTP (**+10.6–11.6%**) and **86.6 tok/s** plain
+    decode (**2.00×**); exact greedy digest match (`4fc4dcfb0aee8fae`).
+  - Coding chat (Rust LRU) 61p/512d (`d=5`): **140.9–141.0 tok/s** greedy
+    (`64.8%` acc) vs **127.7–132.2 tok/s** Dec 7 MTP (**+6.6–10.4%**, exact
+    digest `7890cc57bf3bfb0d`); **151.6 tok/s** sampled (`T=1.0, top_k=20,
+    top_p=0.95`, `70.5%` acc) vs **122.6 tok/s** Dec 7 MTP (**+23.7%**).
+  - Fixed-prompt Python summarization/continuation (`lily-bench`, `d=5`, greedy,
+    bit-identical digests):
+    - `1024p/128d` (`SUM1K`): **173.9 tok/s** (`79.6%` acc) vs **156.3 tok/s**
+      Dec 7 MTP (**+11.3%**).
+    - `8192p/128d` raw continuation (`PY8K`): **199.6 tok/s** (`82.4%` acc,
+      digest `ca47cea135eb91b8`) vs **178.2 tok/s** Dec 7 MTP (**+12.0%**),
+      with `5,080` vs `5,041 tok/s` prefill (evicted prefix chunks skipped).
+    - `7000p/128d` (`SUM8K`): **161.1 tok/s** (`75.0%` acc) vs **161.8 tok/s**
+      Dec 7 MTP (within 0.4%).
   - Exact-oMLX `code_python.txt` live HTTP benchmark (`max_tokens=128`,
-    `ignore_eos=true`, fresh UUID prefixes, 2 interleaved rounds / 4 repeats
-    per cell across `1K / 4K / 8K`, real server defaults):
-    - `pp1024` greedy (`d=5`): DFlash2 **147.6 tok/s** (peak `153.3`, `76.1%`
-      acc) vs Dec 7 MTP `141.3 tok/s` (**+4.5%**); `pp1024` sampled: `132.2`
-      (`d=3`) / `128.4 tok/s` (`d=5`) vs `137.3` Dec 7 MTP.
-    - `pp4096` / `pp8192` chat summarization (exceeding DFlash2's 2048-token
-      sliding window): DFlash2 `d=5` runs `132.9` greedy / `120.5 tok/s`
-      sampled at `pp4096` (`119.9` greedy / `112.0` sampled with `d=3` at
-      `pp8192`), while Dec 7 MTP's full-context GDN state holds `150.0` /
-      `141.6 tok/s` greedy (`141.6` / `145.8` sampled). Prefill on `pp8192`
-      skips evicted prefix chunks (`4,975` vs `4,944 tok/s` MTP).
-    - Raw `code_python.txt` continuation (`lily-bench`, `8192p/128d` greedy,
-      attending inside the 2048-token window): DFlash2 `d=5` reaches
-      **174.0 tok/s** default (`84.0%` acc; **196.5 tok/s** with fixed
-      `chain=5` + cumulative gate) with bit-exact parity (`ca47cea135eb91b8`)
-      and `5,080 tok/s` prefill vs `5,041 tok/s` MTP.
+    `ignore_eos=true`, fresh UUID prefixes, `1K / 4K / 8K`, stock server
+    defaults):
+    - `pp1024` greedy (`d=5`): DFlash2 **141.1–151.3 tok/s** (`70.8–76.7%` acc)
+      vs Dec 7 MTP `137.2 tok/s` (**+2.8–10.3%**).
+    - `pp4096` / `pp8192` chat summarization (summarizing the start of a 4K–8K
+      file evicted past DFlash2's trained `W = 2048` sliding window): DFlash2
+      `d=5` runs `129.3–130.2 tok/s` greedy (`103.2–112.4` sampled) vs Dec 7
+      MTP's full-context GDN state at `153.1–154.2 tok/s` greedy (`135.9–145.1`
+      sampled). Empirically extending `sliding_window` to `4096` or `8192`
+      reduces acceptance (`66.5% → 49.8% / 46.7%` at `pp4096`), confirming the
+      checkpoint is strictly trained for `W = 2048`.
   - `lily-bench --dflash2 <DIR>` defaults `--drafts` to `5` (and rejects
     explicit `--drafts 0`); pass `--mtp-drafts` / `--drafts` explicitly to
     override depth.

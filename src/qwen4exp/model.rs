@@ -8118,6 +8118,10 @@ impl LanguageModel for Qwen4ExpModel {
         sp.dists.write_point_mass(drafts)
     }
 
+    fn self_gating_drafts(&self, drafts: usize) -> bool {
+        self.weights.dflash2.is_some() && self.draft_gated(drafts)
+    }
+
     fn reset_draft_rng(&self, state: &mut DecodeState) {
         if let Some(dst) = &state.dflash2 {
             dst.reset_rng();

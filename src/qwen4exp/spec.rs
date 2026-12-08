@@ -300,7 +300,7 @@ impl Qwen4ExpModel {
     /// when every trunk layer stays on exact-F32 `m = 1..=8` kernels
     /// (`g16_wide_row_invariant`).
     /// `LILY_DRAFT_GATE=force` overrides this check on Linux for benchmarking.
-    fn draft_gated(&self, drafts: usize) -> bool {
+    pub(super) fn draft_gated(&self, drafts: usize) -> bool {
         if std::env::var("LILY_DRAFT_GATE").is_ok_and(|v| v == "force") {
             return cfg!(target_os = "linux");
         }
