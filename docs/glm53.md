@@ -51,6 +51,18 @@ template are read from it).
 - One model on the machine at a time: the GLM loader takes the instance lock
   (`src/instance.rs`) before mapping anything, like every other loader, and
   GLM and Qwen3.8-Flash-Next do not fit in 128 GB together.
+- `--dflash2 <DIR>` (or `LILY_DFLASH2=<DIR>`): loads a bidirectional
+  `DFlash2DraftModel` checkpoint such as `incoai/GLM-5.3-Flash-DFlash2`
+  (2.18 GB on disk; 1.23 GB resident after `Q8_0` weight packing, plus
+  0.36 GB for the `Q4_0` draft head). Captures the 4-stream hyper-connection
+  mean at trunk layers `[5, 14, 24, 33, 42]`, runs the 5-layer bidirectional
+  sliding-window (`W = 2048`) drafter (`src/dflash2.rs`) with cumulative
+  selector-confidence gating (`gate_dflash2_proposals`), and falls back
+  reactively to the built-in `blk.45` MTP head past the 2K sliding window
+  (`LILY_DFLASH2_HYBRID=0` disables hybrid fallback). Measured on the M5 Max
+  (2026-12-08, `code_python.txt` 3-trial HTTP median, fans maxed): **57.2
+  tok/s** at 1K greedy (`d=5`, vs 52.1 MTP, +9.8%) and **48.0 tok/s** at 4K
+  sampled `T=1.0` (`d=4`, vs 46.3 MTP, +3.7%).
 
 On the M5 Max a long compute command holds other GPU clients back until it
 ends; a per-layer prefill pass processing 1 024 rows is one, and without

@@ -89,15 +89,96 @@ fn parses_radixark_qwen4_dflash2_config() {
     assert_eq!(cfg.conv_proj_out(), 512);
     assert_eq!(cfg.mask_token_id, 248_077);
     // Tap l is captured as the mixed attention input entering trunk layer l + 1.
-    assert_eq!(cfg.tap_index_for_trunk_layer(19), None);
-    assert_eq!(cfg.tap_index_for_trunk_layer(20), Some(0));
-    assert_eq!(cfg.tap_index_for_trunk_layer(24), Some(1));
-    assert_eq!(cfg.tap_index_for_trunk_layer(28), Some(2));
-    assert_eq!(cfg.tap_index_for_trunk_layer(32), Some(3));
-    assert_eq!(cfg.tap_index_for_trunk_layer(36), Some(4));
-    assert_eq!(cfg.tap_index_for_trunk_layer(37), None);
+    assert!(!cfg.uses_hc_mean_capture());
+    assert_eq!(cfg.attn_block_len(3), 4);
+    assert_eq!(cfg.tap_index_at_layer_entry(19), None);
+    assert_eq!(cfg.tap_index_at_layer_entry(20), Some(0));
+    assert_eq!(cfg.tap_index_at_layer_entry(24), Some(1));
+    assert_eq!(cfg.tap_index_at_layer_entry(28), Some(2));
+    assert_eq!(cfg.tap_index_at_layer_entry(32), Some(3));
+    assert_eq!(cfg.tap_index_at_layer_entry(36), Some(4));
+    assert_eq!(cfg.tap_index_at_layer_entry(37), None);
+    assert_eq!(cfg.tap_index_at_layer_exit(19), None);
     assert_eq!(cfg.ring_bytes().unwrap(), 20 * 1024 * 1024);
     assert!(cfg.approx_fixed_bytes(true).unwrap() > 500 * 1024 * 1024);
+}
+
+#[test]
+fn parses_incoai_qwen38_and_glm53_bidirectional_dflash2_configs() {
+    let qwen38_json = br#"{
+        "architectures": ["DFlash2DraftModel"],
+        "block_size": 8,
+        "dflash_config": {
+            "block_size": 8,
+            "conv_group_size": 16,
+            "conv_kernel_size": 2,
+            "final_logit_softcapping": null,
+            "mask_token_id": 248077,
+            "output_multiplier": 1.0,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+            "target_layer_ids": [5, 15, 25, 35, 45]
+        },
+        "head_dim": 128,
+        "hidden_size": 2560,
+        "intermediate_size": 7680,
+        "is_causal": false,
+        "num_attention_heads": 32,
+        "num_hidden_layers": 5,
+        "num_key_value_heads": 8,
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 1.0 },
+        "sliding_window": 2048,
+        "use_gemma_norm": false,
+        "vocab_size": 248320
+    }"#;
+    let q38_target = DFlash2TargetInfo {
+        hidden_size: 2560,
+        vocab_size: 248_320,
+        num_hidden_layers: 48,
+    };
+    let q38 = DFlash2Config::from_json(qwen38_json, q38_target).expect("parse qwen38");
+    assert!(!q38.is_causal);
+    assert!(q38.uses_hc_mean_capture());
+    assert_eq!(q38.rope_theta, 10_000.0);
+    assert_eq!(q38.attn_block_len(1), 8);
+    assert_eq!(q38.attn_block_len(5), 8);
+    assert_eq!(q38.tap_index_at_layer_entry(6), None);
+    assert_eq!(q38.tap_index_at_layer_exit(5), Some(0));
+    assert_eq!(q38.tap_index_at_layer_exit(45), Some(4));
+
+    let glm_json = br#"{
+        "architectures": ["DFlash2DraftModel"],
+        "block_size": 8,
+        "dflash_config": {
+            "block_size": 8,
+            "conv_group_size": 16,
+            "conv_kernel_size": 2,
+            "mask_token_id": 154856,
+            "output_multiplier": 1.0,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+            "target_layer_ids": [5, 14, 24, 33, 42]
+        },
+        "head_dim": 128,
+        "hidden_size": 4096,
+        "intermediate_size": 12288,
+        "is_causal": false,
+        "num_attention_heads": 32,
+        "num_hidden_layers": 5,
+        "num_key_value_heads": 8,
+        "rms_norm_eps": 1e-5,
+        "rope_parameters": { "rope_theta": 10000 },
+        "sliding_window": 2048,
+        "vocab_size": 154880
+    }"#;
+    let glm_target = crate::glm53::Config::glm53_flash();
+    let glm = DFlash2Config::from_json(glm_json, &glm_target).expect("parse glm53");
+    assert!(!glm.is_causal);
+    assert!(glm.uses_hc_mean_capture());
+    assert_eq!(glm.rope_theta, 10_000.0);
+    assert!((glm.rms_norm_eps - 1e-5).abs() < 1e-9);
+    assert_eq!(glm.tap_index_at_layer_exit(42), Some(4));
 }
 
 #[test]
@@ -210,7 +291,8 @@ fn hybrid_drafter_stays_on_dflash2_within_window_or_high_acc() {
     assert_eq!(h.active(), DrafterKind::DFlash2);
     // Inside the 2048-token window, even low acceptance never triggers MTP.
     for step in 0..20 {
-        let got = h.observe(1024 + step * 2, DrafterKind::DFlash2, 5, 5, 0, 20.0, false);
+        let got =
+            h.observe(1024 + step * 2, DrafterKind::DFlash2, 5, 5, 0, 20.0, false);
         assert_eq!(got, DrafterKind::DFlash2);
     }
     // Past the window with a brief 2-step zero dip after a strong start
@@ -223,7 +305,8 @@ fn hybrid_drafter_stays_on_dflash2_within_window_or_high_acc() {
     // A 1-draft request at 100% acceptance never trips the depth-scaled trigger.
     let mut h1 = HybridDrafter::new(2048);
     for step in 0..20 {
-        let got = h1.observe(4096 + step * 2, DrafterKind::DFlash2, 1, 1, 1, 16.0, false);
+        let got =
+            h1.observe(4096 + step * 2, DrafterKind::DFlash2, 1, 1, 1, 16.0, false);
         assert_eq!(got, DrafterKind::DFlash2);
     }
 }
@@ -328,4 +411,31 @@ fn dflash2_rng_namespace_is_disjoint_from_target_and_mtp() {
         assert_ne!(df2, mtp);
         assert_ne!(mtp, target);
     }
+}
+
+#[test]
+fn gate_dflash2_proposals_with_cost_handles_allow_zero_and_steep_slope() {
+    let toks = vec![10, 20, 30, 40, 50];
+    // Steep m=1->2 jump (1.32x) with allow_zero drops low-confidence slot 0.
+    let dropped = gate_dflash2_proposals_with_cost(
+        toks.clone(),
+        &[0.20, 0.90, 0.90],
+        1.32,
+        0.16,
+        true,
+    );
+    assert!(dropped.is_empty());
+    // High confidence keeps the full prefix even with steeper slope.
+    let high = gate_dflash2_proposals_with_cost(
+        toks.clone(),
+        &[0.98, 0.96, 0.95, 0.94, 0.92],
+        1.32,
+        0.16,
+        true,
+    );
+    assert_eq!(high.len(), 5);
+    // Without allow_zero, always keeps at least 1 draft.
+    let keep1 =
+        gate_dflash2_proposals_with_cost(toks, &[0.20, 0.20, 0.20], 1.32, 0.24, false);
+    assert_eq!(keep1.len(), 1);
 }

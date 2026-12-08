@@ -1,23 +1,29 @@
-//! DFlash2 parallel block-diffusion speculative drafter for Qwen4-35B-A3B
-//! (`RadixArk/Qwen4-35B-A3B-Dflash2`, `architectures: ["DFlash2DraftModel"]`).
+//! DFlash2 parallel block-diffusion speculative drafter shared across models
+//! (`RadixArk/Qwen4-35B-A3B-Dflash2`, `incoai/Qwen3.8-Flash-Next-DFlash2`,
+//! `incoai/GLM-5.3-Flash-DFlash2`; `architectures: ["DFlash2DraftModel"]`).
 //!
 //! Architecture summary (matching SGLang `srt/models/dflash.py` at commit
 //! `c19e9c7d` and oMLX `v0.8.6rc1` PRs `#5941` / `#6059`):
-//! - Taps `K = 5` target hidden states (`target_layer_ids = [19, 23, 27, 31, 35]`).
-//!   On Qwen4's 4-stream hyper-connection trunk, each tap `l` is the already-
-//!   computed `[m, H]` mixed attention input (`attn_hc`) entering layer `l + 1`
-//!   (layers `20, 24, 28, 32, 36`).
+//! - Taps `K = 5` target hidden states (`target_layer_ids`).
+//!   - Causal checkpoints (`is_causal: true`, e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`)
+//!     tap the already-computed `[m, H]` mixed attention input (`attn_hc`)
+//!     entering layer `l + 1`.
+//!   - Bidirectional checkpoints (`is_causal: false`, e.g.
+//!     `incoai/Qwen3.8-Flash-Next-DFlash2` and `incoai/GLM-5.3-Flash-DFlash2`)
+//!     tap the completed 0-based layer `l` output contracted across hyper-connection
+//!     streams (`hidden_states.unflatten(-1, (hc_count, H)).mean(dim=-2)`).
 //! - Context materialization projects concatenated `[N, K * H]` taps through
 //!   `hidden_norm(fc(aux))` and writes `k_proj`/`v_proj` + `k_norm` + NeoX RoPE
 //!   straight into a 5-layer power-of-two sliding KV ring (`RING_SLOTS = 4096`,
 //!   `sliding_window = 2048`). Prompt prefill never runs the 5 draft layers; it
 //!   only materializes the last `<= 2048` tokens of the prompt.
 //! - Parallel block drafting feeds `[anchor, mask_id, ..., mask_id]` (`block_len`
-//!   in `2..=block_size`, causal invariance means leading positions do not depend
-//!   on later ones) through the target's `embed_tokens`, 5 causal GQA + SwiGLU
-//!   layers wrapped with 2-tap grouped causal dynamic convolutions, final `norm`,
-//!   the target's `lm_head`, exact row-wise top-16, and the rank-256 bilinear
-//!   Markov candidate selector — all in one GPU pass with zero CPU round-trips.
+//!   in `2..=block_size` for causal checkpoints, or always full `block_size` for
+//!   bidirectional checkpoints since block attention is not prefix-invariant)
+//!   through the target's `embed_tokens`, 5 GQA + SwiGLU layers wrapped with
+//!   2-tap grouped causal dynamic convolutions, final `norm`, the target's
+//!   `lm_head`, exact row-wise top-16, and the rank-256 bilinear Markov
+//!   candidate selector — all in one GPU pass with zero CPU round-trips.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -39,7 +45,33 @@ use crate::safetensors::{Checkpoint, SafetensorsDType};
 use crate::tensor::{DType, Tensor};
 use crate::weights::{GgufLinear, LinearWeights};
 
-use super::config::Qwen4ExpConfig;
+/// Target model geometry checked when validating a DFlash2 checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DFlash2TargetInfo {
+    pub hidden_size: usize,
+    pub vocab_size: usize,
+    pub num_hidden_layers: usize,
+}
+
+impl From<&crate::qwen4exp::config::Qwen4ExpConfig> for DFlash2TargetInfo {
+    fn from(c: &crate::qwen4exp::config::Qwen4ExpConfig) -> Self {
+        Self {
+            hidden_size: c.hidden_size,
+            vocab_size: c.vocab_size,
+            num_hidden_layers: c.num_hidden_layers,
+        }
+    }
+}
+
+impl From<&crate::glm53::Config> for DFlash2TargetInfo {
+    fn from(c: &crate::glm53::Config) -> Self {
+        Self {
+            hidden_size: c.hidden,
+            vocab_size: c.vocab,
+            num_hidden_layers: c.n_trunk,
+        }
+    }
+}
 
 /// Maximum DFlash2 block size supported (`anchor + up to 15 proposals`).
 pub const MAX_BLOCK_SIZE: usize = 16;
@@ -87,6 +119,14 @@ fn default_one() -> f32 {
 }
 
 #[derive(Deserialize)]
+struct RopeParametersJson {
+    #[serde(default)]
+    rope_theta: Option<f32>,
+    #[serde(default)]
+    partial_rotary_factor: Option<f32>,
+}
+
+#[derive(Deserialize)]
 struct ConfigJson {
     #[serde(default)]
     architectures: Vec<String>,
@@ -106,10 +146,12 @@ struct ConfigJson {
     is_causal: bool,
     #[serde(default = "default_window")]
     sliding_window: usize,
-    #[serde(default = "default_theta")]
-    rope_theta: f32,
-    #[serde(default = "default_one")]
-    partial_rotary_factor: f32,
+    #[serde(default)]
+    rope_theta: Option<f32>,
+    #[serde(default)]
+    rope_parameters: Option<RopeParametersJson>,
+    #[serde(default)]
+    partial_rotary_factor: Option<f32>,
     #[serde(default)]
     block_size: Option<usize>,
     dflash_config: DFlashSubConfigJson,
@@ -157,14 +199,18 @@ pub struct DFlash2Config {
 }
 
 impl DFlash2Config {
-    pub fn from_dir(dir: &Path, target: &Qwen4ExpConfig) -> Result<Self> {
+    pub fn from_dir(dir: &Path, target: impl Into<DFlash2TargetInfo>) -> Result<Self> {
         let path = dir.join("config.json");
         let bytes = std::fs::read(&path)
             .with_context(|| format!("reading DFlash2 {}", path.display()))?;
         Self::from_json(&bytes, target)
     }
 
-    pub fn from_json(bytes: &[u8], target: &Qwen4ExpConfig) -> Result<Self> {
+    pub fn from_json(
+        bytes: &[u8],
+        target: impl Into<DFlash2TargetInfo>,
+    ) -> Result<Self> {
+        let target = target.into();
         let raw: ConfigJson =
             serde_json::from_slice(bytes).context("parsing DFlash2 config.json")?;
         if !raw.architectures.is_empty() {
@@ -175,11 +221,23 @@ impl DFlash2Config {
             );
         }
         ensure!(!raw.use_gemma_norm, "DFlash2 use_gemma_norm=true is not supported");
-        ensure!(raw.is_causal, "only causal DFlash2 checkpoints are supported");
+        let rope_theta = raw
+            .rope_theta
+            .or_else(|| raw.rope_parameters.as_ref().and_then(|rp| rp.rope_theta))
+            .unwrap_or_else(default_theta);
         ensure!(
-            (raw.partial_rotary_factor - 1.0).abs() < 1e-6,
-            "DFlash2 partial_rotary_factor={} != 1.0",
-            raw.partial_rotary_factor
+            rope_theta.is_finite() && rope_theta > 0.0,
+            "invalid DFlash2 rope_theta={rope_theta}"
+        );
+        let partial_rotary_factor = raw
+            .partial_rotary_factor
+            .or_else(|| {
+                raw.rope_parameters.as_ref().and_then(|rp| rp.partial_rotary_factor)
+            })
+            .unwrap_or(1.0);
+        ensure!(
+            (partial_rotary_factor - 1.0).abs() < 1e-6,
+            "DFlash2 partial_rotary_factor={partial_rotary_factor} != 1.0"
         );
         ensure!(
             raw.hidden_size == target.hidden_size,
@@ -218,15 +276,17 @@ impl DFlash2Config {
             anyhow::anyhow!("DFlash2 config missing target_layer_ids")
         })?;
         let mut seen_taps = HashSet::with_capacity(target_layer_ids.len());
+        let tap_upper = if raw.is_causal {
+            target.num_hidden_layers.saturating_sub(1)
+        } else {
+            target.num_hidden_layers
+        };
         ensure!(
             !target_layer_ids.is_empty()
-                && target_layer_ids.iter().all(|&l| {
-                    seen_taps.insert(l)
-                        && l.checked_add(1)
-                            .is_some_and(|next| next < target.num_hidden_layers)
-                }),
-            "DFlash2 target_layer_ids {target_layer_ids:?} must be unique and < {} - 1",
-            target.num_hidden_layers
+                && target_layer_ids
+                    .iter()
+                    .all(|&l| seen_taps.insert(l) && l < tap_upper),
+            "DFlash2 target_layer_ids {target_layer_ids:?} must be unique and < {tap_upper}"
         );
         ensure!(
             (dc.mask_token_id as usize) < raw.vocab_size,
@@ -270,7 +330,7 @@ impl DFlash2Config {
             is_causal: raw.is_causal,
             sliding_window: raw.sliding_window,
             ring_slots,
-            rope_theta: raw.rope_theta,
+            rope_theta,
             block_size,
             target_layer_ids,
             mask_token_id: dc.mask_token_id,
@@ -288,13 +348,43 @@ impl DFlash2Config {
         self.block_size - 1
     }
 
+    /// Number of block rows the 5 transformer layers must process to predict
+    /// `num_pred` tokens: `num_pred + 1` when `is_causal` (prefix-invariant),
+    /// or full `block_size` when bidirectional (`!is_causal`).
+    pub fn attn_block_len(&self, num_pred: usize) -> usize {
+        if self.is_causal { num_pred + 1 } else { self.block_size }
+    }
+
+    /// Whether this checkpoint expects completed layer `l` outputs averaged
+    /// across hyper-connection streams (`incoai` bidirectional checkpoints)
+    /// rather than `attn_hc`'s mixed input entering layer `l + 1` (`RadixArk`
+    /// causal Qwen4 checkpoints).
+    pub fn uses_hc_mean_capture(&self) -> bool {
+        !self.is_causal
+    }
+
     /// Trunk layer index `layer_index` -> tap slice index `0..K` when this
     /// layer's mixed attention input (after optional PLE) feeds DFlash2's
-    /// auxiliary features (matches oMLX's Qwen4 MoE capture).
-    pub fn tap_index_for_trunk_layer(&self, layer_index: usize) -> Option<usize> {
+    /// auxiliary features (`is_causal` checkpoints, matching oMLX's Qwen4 MoE
+    /// capture).
+    pub fn tap_index_at_layer_entry(&self, layer_index: usize) -> Option<usize> {
+        if self.uses_hc_mean_capture() {
+            return None;
+        }
         layer_index
             .checked_sub(1)
             .and_then(|prev| self.target_layer_ids.iter().position(|&t| t == prev))
+    }
+
+    /// Trunk layer index `layer_index` -> tap slice index `0..K` when this
+    /// completed layer's contracted HC stream mean feeds DFlash2's auxiliary
+    /// features (`!is_causal` checkpoints, matching `incoai`'s Qwen3.8 and
+    /// GLM-5.3 capture patches).
+    pub fn tap_index_at_layer_exit(&self, layer_index: usize) -> Option<usize> {
+        if !self.uses_hc_mean_capture() {
+            return None;
+        }
+        self.target_layer_ids.iter().position(|&t| t == layer_index)
     }
 
     pub fn conv_num_groups(&self) -> usize {
@@ -352,8 +442,7 @@ impl DFlash2Config {
 }
 
 /// Whether DFlash2 packs layer dense projections (`q/k/v/o/gate/up/down`) to
-/// `Q8_0` on load. Enabled by default (211 MiB smaller, faster, matching
-/// acceptance); set `LILY_DFLASH2_Q8=0` to keep BF16.
+/// `Q8_0` on load. Enabled by default; set `LILY_DFLASH2_Q8=0` to keep BF16.
 pub fn dflash2_pack_q8_env() -> bool {
     std::env::var("LILY_DFLASH2_Q8").map_or(true, |v| v != "0")
 }
@@ -364,11 +453,56 @@ pub fn dflash2_dir_from_env() -> Option<PathBuf> {
 }
 
 /// Whether unconstrained loads with `--dflash2` keep the checkpoint's built-in
-/// full-context MTP head (`blk.40`) resident for reactive fallback when
-/// generation recalls context evicted past DFlash2's sliding window.
-/// Enabled by default; set `LILY_DFLASH2_HYBRID=0` to skip loading `blk.40`.
+/// full-context MTP head resident for reactive fallback when generation recalls
+/// context evicted past DFlash2's sliding window.
+/// Enabled by default; set `LILY_DFLASH2_HYBRID=0` to disable hybrid fallback.
 pub fn dflash2_hybrid_env() -> bool {
     std::env::var("LILY_DFLASH2_HYBRID").map_or(true, |v| v != "0")
+}
+
+/// Truncates a DFlash2 proposal sequence (`tokens`, paired with top-1 selector
+/// softmax probabilities `probs`) to the prefix maximizing expected emitted
+/// tokens per verify step (`exp_tok / cost(k)`).
+///
+/// `cost(0) = 1.0`, `cost(1) = first_step_cost`, and
+/// `cost(k) = first_step_cost + marginal_slope * (k - 1)` for `k >= 1`. When
+/// `allow_zero` is `true`, low-confidence steps where `exp_tok(1) / cost(1) < 1.0`
+/// drop to `0` proposals to avoid paying a steep `m = 1 -> 2` verify jump.
+pub fn gate_dflash2_proposals_with_cost(
+    mut tokens: Vec<u32>,
+    probs: &[f32],
+    first_step_cost: f32,
+    marginal_slope: f32,
+    allow_zero: bool,
+) -> Vec<u32> {
+    if tokens.is_empty() || probs.is_empty() || (!allow_zero && tokens.len() <= 1) {
+        return tokens;
+    }
+    const CAL: f32 = 0.85;
+    let n = tokens.len().min(probs.len());
+    let mut cum_p = 1.0f32;
+    let mut exp_tok = 1.0f32;
+    let mut best_k = if allow_zero { 0usize } else { 1usize };
+    let mut best_score = if allow_zero { 1.0f32 } else { 0.0f32 };
+    for (i, &p) in probs[..n].iter().enumerate() {
+        let k = i + 1;
+        cum_p *= (p.clamp(0.0, 1.0) * CAL).min(1.0);
+        exp_tok += cum_p;
+        let cost = first_step_cost + marginal_slope * ((k - 1) as f32);
+        let score = exp_tok / cost;
+        if (!allow_zero && k == 1) || score > best_score {
+            best_score = score;
+            best_k = k;
+        }
+    }
+    tokens.truncate(best_k);
+    tokens
+}
+
+/// Default DFlash2 proposal gate (`SLOPE = 0.16`, `min_k = 1`), tuned for
+/// models with low `m = 1 -> 2` verify jump (`Qwen4-35B-A3B`).
+pub fn gate_dflash2_proposals(tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
+    gate_dflash2_proposals_with_cost(tokens, probs, 1.16, 0.16, false)
 }
 
 /// Active speculative drafter when both DFlash2 and full-context MTP (`blk.40`)
@@ -708,6 +842,22 @@ fn quantize_bf16_to_q8_0(src_bytes: &[u8], rows: usize, cols: usize) -> Vec<u8> 
     out
 }
 
+/// Dispatches one or more DFlash2 `LinearWeights` projections sharing input `a`.
+fn dflash2_project_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    sets: &[(&LinearWeights, &Tensor)],
+    dequant: &Tensor,
+) -> Result<()> {
+    if !gguf_project_sets(ctx, pass, a, sets)? {
+        for &(w, out) in sets {
+            project_mat(ctx, pass, a, w, out, dequant)?;
+        }
+    }
+    Ok(())
+}
+
 impl DFlash2Weights {
     /// Loads a `DFlash2DraftModel` checkpoint directory (`config.json` +
     /// `model.safetensors`). Every tensor in the file must be consumed.
@@ -716,7 +866,7 @@ impl DFlash2Weights {
     pub fn load(
         ctx: &MetalContext,
         dir: &Path,
-        target: &Qwen4ExpConfig,
+        target: impl Into<DFlash2TargetInfo>,
     ) -> Result<Self> {
         let cfg = DFlash2Config::from_dir(dir, target)?;
         let ckpt = Checkpoint::open(dir).with_context(|| {
@@ -1102,44 +1252,34 @@ impl DFlash2Weights {
         Ok(())
     }
 
-    /// Runs the 5-layer causal DFlash2 block (`block_len` in `2..=block_size`),
-    /// projects the `block_len - 1` mask rows through `target_lm_head` and
-    /// `candidate_selector.hidden_projection`, selects top-K candidates, and
-    /// walks the bilinear Markov selector into `out_tokens` + `dists`.
-    ///
-    /// Expects `sc.x[0..block_len]` to already hold the target embeddings of
-    /// `block_ids[0..block_len]` (`[anchor, mask_id, ..., mask_id]`).
+    /// Runs the 5-layer DFlash2 transformer body over `attn_len = cfg.attn_block_len(num_pred)`
+    /// rows (expects `sc.x[0..attn_len]` to already hold the target embeddings
+    /// of `[anchor, mask_id, ..., mask_id]`) and returns the `num_pred`
+    /// prediction hidden states (`BF16 [num_pred, H]`, slots `1..=num_pred`)
+    /// after final RMSNorm.
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_draft_block<'t>(
+    pub fn encode_draft_block_body<'t>(
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
         state: &DFlash2State,
         sc: &DFlash2Scratch,
-        target_lm_head: &LinearWeights,
-        wide_head: bool,
-        block_ids: &Tensor,
         base_pos: Pos<'t>,
         rope_delta: i64,
-        block_len: usize,
-        params: &SamplingParams,
-        step0: usize,
-        out_tokens: &Tensor,
-        out_probs: &Tensor,
-        dists: &DraftDists,
+        num_pred: usize,
         dequant: &Tensor,
-    ) -> Result<()> {
+    ) -> Result<Tensor> {
         let cfg = &self.config;
         ensure!(
-            (2..=cfg.block_size).contains(&block_len),
-            "DFlash2 block_len={block_len} outside 2..={}",
-            cfg.block_size
+            (1..=cfg.max_drafts()).contains(&num_pred),
+            "DFlash2 num_pred={num_pred} outside 1..={}",
+            cfg.max_drafts()
         );
+        let block_len = cfg.attn_block_len(num_pred);
         let h = cfg.hidden_size;
         let nq = cfg.num_attention_heads;
         let nkv = cfg.num_key_value_heads;
         let hd = cfg.head_dim;
-        let num_pred = block_len - 1;
 
         let x = prefix_rows(&sc.x, block_len)?;
         let x_norm = prefix_rows(&sc.x_norm, block_len)?;
@@ -1169,12 +1309,11 @@ impl DFlash2Weights {
 
         for (l, layer) in self.layers.iter().enumerate() {
             // 1. Attention dynamic conv prepare
-            project_mat(
+            dflash2_project_sets(
                 ctx,
                 pass,
                 &x_norm,
-                &layer.attention_conv.kernel_projection,
-                &conv_delta,
+                &[(&layer.attention_conv.kernel_projection, &conv_delta)],
                 dequant,
             )?;
             pass.level_barrier(&[&conv_delta])?;
@@ -1197,11 +1336,7 @@ impl DFlash2Weights {
             // 2. Q/K/V projections + QK-norm + NeoX RoPE
             let qkv_sets =
                 [(&layer.q_proj, &q), (&layer.k_proj, &k), (&layer.v_proj, &v)];
-            if !gguf_project_sets(ctx, pass, &x_conv, &qkv_sets)? {
-                project_mat(ctx, pass, &x_conv, &layer.q_proj, &q, dequant)?;
-                project_mat(ctx, pass, &x_conv, &layer.k_proj, &k, dequant)?;
-                project_mat(ctx, pass, &x_conv, &layer.v_proj, &v, dequant)?;
-            }
+            dflash2_project_sets(ctx, pass, &x_conv, &qkv_sets, dequant)?;
             pass.level_barrier(&[&q, &k, &v])?;
             kd::qk_norm_rope_bf16(
                 ctx,
@@ -1220,8 +1355,9 @@ impl DFlash2Weights {
             )?;
             pass.level_barrier(&[&q, &k])?;
 
-            // 3. Sliding-window + causal-block GQA attention (single-pass direct
-            // output for short context, 8/16 split-K chunks for longer windows).
+            // 3. Sliding-window + causal or bidirectional block GQA attention
+            // (single-pass direct output for short context, 8/16 split-K chunks
+            // for longer windows).
             let chunks = if base_pos.max < 256 {
                 1
             } else if base_pos.max < 1024 {
@@ -1246,12 +1382,19 @@ impl DFlash2Weights {
                 cfg.ring_slots,
                 cfg.sliding_window,
                 chunks,
+                cfg.is_causal,
             )?;
 
             // 4. o_proj + fused (attention_conv finish + residual add + post_attention_layernorm)
-            project_mat(ctx, pass, &attn_out, &layer.o_proj, &o_out, dequant)?;
+            dflash2_project_sets(
+                ctx,
+                pass,
+                &attn_out,
+                &[(&layer.o_proj, &o_out)],
+                dequant,
+            )?;
             pass.level_barrier(&[&o_out])?;
-            if h <= 2048 {
+            if h <= 4096 {
                 kd::conv_add_rmsnorm_bf16(
                     ctx,
                     pass,
@@ -1301,12 +1444,11 @@ impl DFlash2Weights {
             }
 
             // 5. MLP dynamic conv prepare + SwiGLU MLP + conv finish
-            project_mat(
+            dflash2_project_sets(
                 ctx,
                 pass,
                 &x_norm,
-                &layer.mlp_conv.kernel_projection,
-                &conv_delta,
+                &[(&layer.mlp_conv.kernel_projection, &conv_delta)],
                 dequant,
             )?;
             pass.level_barrier(&[&conv_delta])?;
@@ -1327,14 +1469,17 @@ impl DFlash2Weights {
             pass.level_barrier(&[&x_conv])?;
 
             let gu_sets = [(&layer.gate_proj, &mlp_gate), (&layer.up_proj, &mlp_up)];
-            if !gguf_project_sets(ctx, pass, &x_conv, &gu_sets)? {
-                project_mat(ctx, pass, &x_conv, &layer.gate_proj, &mlp_gate, dequant)?;
-                project_mat(ctx, pass, &x_conv, &layer.up_proj, &mlp_up, dequant)?;
-            }
+            dflash2_project_sets(ctx, pass, &x_conv, &gu_sets, dequant)?;
             pass.level_barrier(&[&mlp_gate, &mlp_up])?;
             silu_mul_bf16(ctx, pass, &mlp_gate, &mlp_up, &mlp_act)?;
             pass.level_barrier(&[&mlp_act])?;
-            project_mat(ctx, pass, &mlp_act, &layer.down_proj, &mlp_out, dequant)?;
+            dflash2_project_sets(
+                ctx,
+                pass,
+                &mlp_act,
+                &[(&layer.down_proj, &mlp_out)],
+                dequant,
+            )?;
             pass.level_barrier(&[&mlp_out])?;
 
             let next_norm = if l + 1 < self.layers.len() {
@@ -1342,7 +1487,7 @@ impl DFlash2Weights {
             } else {
                 &self.norm
             };
-            if h <= 2048 {
+            if h <= 4096 {
                 kd::conv_add_rmsnorm_bf16(
                     ctx,
                     pass,
@@ -1384,97 +1529,47 @@ impl DFlash2Weights {
             }
         }
 
-        // Prediction rows are slots 1..block_len (slot 0 is the anchor token).
-        let pred_hs = x_norm.view(h, &[num_pred, h])?;
-        let h_proj = prefix_rows(&sc.h_proj, num_pred)?;
+        // Prediction rows are slots 1..=num_pred (slot 0 is the anchor token).
+        x_norm.view(h, &[num_pred, h])
+    }
 
-        let (pred_logits, topk_active) = if !wide_head
-            && let (Some(narrow_buf), Some(gguf)) =
-                (&sc.pred_logits_narrow, target_lm_head.gguf())
-            && gguf.parts.len() == 1
-        {
-            let p = &gguf.parts[0];
-            let vocab = cfg.vocab_size;
-            let low_rows = super::spec::DRAFT_LOW_ROWS;
-            let spec_from = super::spec::DRAFT_SPECIAL_FROM;
-            let spec_rows = vocab - spec_from;
-            let mut low_w = p.clone();
-            low_w.t = p.t.view(0, &[low_rows * p.row_bytes])?;
-            low_w.rows = low_rows;
-            let mut spec_w = p.clone();
-            spec_w.t = p.t.view(spec_from * p.row_bytes, &[spec_rows * p.row_bytes])?;
-            spec_w.rows = spec_rows;
-            let wide_ok = num_pred <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS
-                || (num_pred <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
-                    && crate::kernels::qwen_gguf::gemv_supports_wide(
-                        ctx, p.ty, p.cols, low_w.rows, num_pred,
-                    )
-                    && crate::kernels::qwen_gguf::gemv_supports_wide(
-                        ctx,
-                        p.ty,
-                        p.cols,
-                        spec_w.rows,
-                        num_pred,
-                    ));
-            if wide_ok {
-                let y_low = narrow_buf.view(0, &[narrow_buf.numel()])?;
-                let y_spec =
-                    narrow_buf.view(spec_from, &[narrow_buf.numel() - spec_from])?;
-                crate::kernels::qwen_gguf::gemv_sets(
-                    ctx,
-                    pass,
-                    &pred_hs,
-                    &[(&low_w, &y_low), (&spec_w, &y_spec)],
-                    num_pred,
-                    h,
-                    Some(vocab),
-                )?;
-            } else {
-                for r in (0..num_pred).step_by(crate::kernels::qwen_gguf::GEMV_MAX_ROWS)
-                {
-                    let rows =
-                        (num_pred - r).min(crate::kernels::qwen_gguf::GEMV_MAX_ROWS);
-                    let a_r = pred_hs.view(r * h, &[rows, h])?;
-                    let base = r * vocab;
-                    let y_low = narrow_buf.view(base, &[narrow_buf.numel() - base])?;
-                    let y_spec = narrow_buf.view(
-                        base + spec_from,
-                        &[narrow_buf.numel() - base - spec_from],
-                    )?;
-                    crate::kernels::qwen_gguf::gemv_sets(
-                        ctx,
-                        pass,
-                        &a_r,
-                        &[(&low_w, &y_low), (&spec_w, &y_spec)],
-                        rows,
-                        h,
-                        Some(vocab),
-                    )?;
-                }
-            }
-            (
-                prefix_rows(narrow_buf, num_pred)?,
-                Some((super::spec::DRAFT_LOW_ROWS, super::spec::DRAFT_SPECIAL_FROM)),
-            )
-        } else {
-            let full = prefix_rows(&sc.pred_logits, num_pred)?;
-            project_mat(ctx, pass, &pred_hs, target_lm_head, &full, dequant)?;
-            (full, None)
-        };
+    /// Runs `candidate_selector.hidden_projection`, exact row-wise `topk16_f32`
+    /// over already-projected `pred_logits`, and the bilinear Markov selector
+    /// into `out_tokens`, `out_probs`, and `dists`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_draft_block_tail(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &DFlash2Scratch,
+        pred_hs: &Tensor,
+        pred_logits: &Tensor,
+        topk_layout: kd::TopkLayout,
+        block_ids: &Tensor,
+        num_pred: usize,
+        params: &SamplingParams,
+        step0: usize,
+        out_tokens: &Tensor,
+        out_probs: &Tensor,
+        dists: &DraftDists,
+        dequant: &Tensor,
+    ) -> Result<()> {
+        let cfg = &self.config;
+        let h_proj = prefix_rows(&sc.h_proj, num_pred)?;
         project_mat(
             ctx,
             pass,
-            &pred_hs,
+            pred_hs,
             &self.selector.hidden_projection,
             &h_proj,
             dequant,
         )?;
-        pass.level_barrier(&[&pred_logits, &h_proj])?;
+        pass.level_barrier(&[pred_logits, &h_proj])?;
 
         kd::topk16_f32(
             ctx,
             pass,
-            &pred_logits,
+            pred_logits,
             &sc.topk_part_vals,
             &sc.topk_part_ids,
             &sc.cand_vals,
@@ -1482,13 +1577,13 @@ impl DFlash2Weights {
             num_pred,
             cfg.vocab_size,
             cfg.selector_top_k,
-            topk_active,
+            topk_layout,
         )?;
 
         // Use bit 31 (`0x8000_0000`) on top of `draft_step` (`0x4000_0000`) so
         // DFlash2's proposal RNG namespace (`0xC000_0000..=0xFFFF_FFFF`) is
         // strictly disjoint from both target draws (`0x0000_0000..=0x3FFF_FFFF`)
-        // and `blk.40` MTP draws (`0x4000_0000..=0x7FFF_FFFF`) in hybrid mode.
+        // and built-in MTP draws (`0x4000_0000..=0x7FFF_FFFF`) in hybrid mode.
         let dflash2_rng_step = draft_step(step0) | 0x8000_0000;
         let temp = if params.is_greedy() { 0.0 } else { params.temperature };
         kd::selector_bf16(
@@ -1516,6 +1611,157 @@ impl DFlash2Weights {
             dflash2_rng_step,
         )?;
         pass.level_barrier(&[out_tokens, out_probs])
+    }
+
+    /// Runs the 5-layer DFlash2 block for `num_pred` proposals (`1..=max_drafts()`),
+    /// projects `pred_hs` through `target_lm_head` (narrow when allowed) and
+    /// `candidate_selector.hidden_projection`, selects top-K candidates, and
+    /// walks the bilinear Markov selector into `out_tokens` + `dists`.
+    ///
+    /// Expects `sc.x[0..cfg.attn_block_len(num_pred)]` to already hold the
+    /// target embeddings of `[anchor, mask_id, ..., mask_id]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_draft_block<'t>(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        state: &DFlash2State,
+        sc: &DFlash2Scratch,
+        target_lm_head: &LinearWeights,
+        wide_head: bool,
+        block_ids: &Tensor,
+        base_pos: Pos<'t>,
+        rope_delta: i64,
+        num_pred: usize,
+        params: &SamplingParams,
+        step0: usize,
+        out_tokens: &Tensor,
+        out_probs: &Tensor,
+        dists: &DraftDists,
+        dequant: &Tensor,
+    ) -> Result<()> {
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        let vocab = cfg.vocab_size;
+        let pred_hs = self.encode_draft_block_body(
+            ctx, pass, state, sc, base_pos, rope_delta, num_pred, dequant,
+        )?;
+
+        let (pred_logits, topk_layout) = if !wide_head
+            && let Some((low_rows, spec_from)) = sc.narrow_range
+        {
+            let spec_rows = vocab - spec_from;
+            if let (Some(narrow_buf), Some(gguf)) =
+                (&sc.pred_logits_narrow, target_lm_head.gguf())
+                && gguf.parts.len() == 1
+            {
+                let p = &gguf.parts[0];
+                let mut low_w = p.clone();
+                low_w.t = p.t.view(0, &[low_rows * p.row_bytes])?;
+                low_w.rows = low_rows;
+                let mut spec_w = p.clone();
+                spec_w.t =
+                    p.t.view(spec_from * p.row_bytes, &[spec_rows * p.row_bytes])?;
+                spec_w.rows = spec_rows;
+                let wide_ok = num_pred <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS
+                    || (num_pred <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
+                        && crate::kernels::qwen_gguf::gemv_supports_wide(
+                            ctx, p.ty, p.cols, low_w.rows, num_pred,
+                        )
+                        && crate::kernels::qwen_gguf::gemv_supports_wide(
+                            ctx,
+                            p.ty,
+                            p.cols,
+                            spec_w.rows,
+                            num_pred,
+                        ));
+                if wide_ok {
+                    let y_low = narrow_buf.view(0, &[narrow_buf.numel()])?;
+                    let y_spec = narrow_buf
+                        .view(spec_from, &[narrow_buf.numel() - spec_from])?;
+                    crate::kernels::qwen_gguf::gemv_sets(
+                        ctx,
+                        pass,
+                        &pred_hs,
+                        &[(&low_w, &y_low), (&spec_w, &y_spec)],
+                        num_pred,
+                        h,
+                        Some(vocab),
+                    )?;
+                } else {
+                    for r in
+                        (0..num_pred).step_by(crate::kernels::qwen_gguf::GEMV_MAX_ROWS)
+                    {
+                        let rows = (num_pred - r)
+                            .min(crate::kernels::qwen_gguf::GEMV_MAX_ROWS);
+                        let a_r = pred_hs.view(r * h, &[rows, h])?;
+                        let base = r * vocab;
+                        let y_low =
+                            narrow_buf.view(base, &[narrow_buf.numel() - base])?;
+                        let y_spec = narrow_buf.view(
+                            base + spec_from,
+                            &[narrow_buf.numel() - base - spec_from],
+                        )?;
+                        crate::kernels::qwen_gguf::gemv_sets(
+                            ctx,
+                            pass,
+                            &a_r,
+                            &[(&low_w, &y_low), (&spec_w, &y_spec)],
+                            rows,
+                            h,
+                            Some(vocab),
+                        )?;
+                    }
+                }
+                (
+                    prefix_rows(narrow_buf, num_pred)?,
+                    kd::TopkLayout::StridedNarrow {
+                        low_end: low_rows,
+                        high_start: spec_from,
+                    },
+                )
+            } else if let LinearWeights::Affine(q) = target_lm_head {
+                let low_w = LinearWeights::Affine(q.view_rows(0, low_rows)?);
+                let spec_w = LinearWeights::Affine(q.view_rows(spec_from, spec_rows)?);
+                let low_out = sc.pred_logits.view(0, &[num_pred, low_rows])?;
+                let spec_out =
+                    sc.pred_logits.view(num_pred * low_rows, &[num_pred, spec_rows])?;
+                project_mat(ctx, pass, &pred_hs, &low_w, &low_out, dequant)?;
+                project_mat(ctx, pass, &pred_hs, &spec_w, &spec_out, dequant)?;
+                (
+                    sc.pred_logits.view(0, &[num_pred * (low_rows + spec_rows)])?,
+                    kd::TopkLayout::CompactNarrow {
+                        low_end: low_rows,
+                        high_start: spec_from,
+                    },
+                )
+            } else {
+                let full = prefix_rows(&sc.pred_logits, num_pred)?;
+                project_mat(ctx, pass, &pred_hs, target_lm_head, &full, dequant)?;
+                (full, kd::TopkLayout::Full)
+            }
+        } else {
+            let full = prefix_rows(&sc.pred_logits, num_pred)?;
+            project_mat(ctx, pass, &pred_hs, target_lm_head, &full, dequant)?;
+            (full, kd::TopkLayout::Full)
+        };
+
+        self.encode_draft_block_tail(
+            ctx,
+            pass,
+            sc,
+            &pred_hs,
+            &pred_logits,
+            topk_layout,
+            block_ids,
+            num_pred,
+            params,
+            step0,
+            out_tokens,
+            out_probs,
+            dists,
+            dequant,
+        )
     }
 }
 
@@ -1700,9 +1946,12 @@ pub struct DFlash2Scratch {
     pub mlp_out: Tensor,
     pub h_proj: Tensor,
     pub pred_logits: Tensor,
-    /// F32 `[max_pred, vocab]` initialized to `-inf` for narrow LM-head
-    /// projections (`DRAFT_LOW_ROWS` + `DRAFT_SPECIAL_FROM`), leaving excluded
-    /// ids at `-inf` permanently so `topk16_f32` returns true full-vocab ids.
+    /// Optional `(low_rows, special_from)` narrow vocabulary split for models
+    /// whose target LM head skips an unused middle vocabulary range.
+    pub narrow_range: Option<(usize, usize)>,
+    /// F32 `[max_pred, vocab]` initialized to `-inf` for strided GGUF narrow
+    /// LM-head projections, leaving excluded ids at `-inf` permanently so
+    /// `topk16_f32` returns true full-vocab ids.
     pub pred_logits_narrow: Option<Tensor>,
     pub topk_part_vals: Tensor,
     pub topk_part_ids: Tensor,
@@ -1715,6 +1964,7 @@ impl DFlash2Scratch {
         ctx: &MetalContext,
         cfg: &DFlash2Config,
         max_verify_rows: usize,
+        narrow_range: Option<(usize, usize)>,
     ) -> Result<Self> {
         let h = cfg.hidden_size;
         let k_taps = cfg.target_layer_ids.len();
@@ -1756,8 +2006,9 @@ impl DFlash2Scratch {
             mlp_out: Tensor::zeros(ctx, &[b, h], bf)?,
             h_proj: Tensor::zeros(ctx, &[max_pred, cfg.selector_rank], bf)?,
             pred_logits: Tensor::zeros(ctx, &[max_pred, cfg.vocab_size], DType::F32)?,
-            pred_logits_narrow: (cfg.vocab_size == super::spec::QWEN38_VOCAB)
-                .then(|| {
+            narrow_range,
+            pred_logits_narrow: narrow_range
+                .map(|_| {
                     Tensor::from_f32(
                         ctx,
                         &vec![f32::NEG_INFINITY; max_pred * cfg.vocab_size],
@@ -1782,5 +2033,5 @@ impl DFlash2Scratch {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/qwen4exp/dflash2.rs"]
+#[path = "../tests/unit/dflash2.rs"]
 mod tests;
