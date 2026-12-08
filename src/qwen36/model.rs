@@ -609,12 +609,23 @@ impl Qwen36Model {
         checkpoints: usize,
     ) -> Result<usize> {
         let room = limit.saturating_sub(allocated);
-        let per_token =
-            self.session_bytes(4, 0).saturating_sub(self.session_bytes(0, 0)) / 4;
-        let fixed = self.session_bytes(0, checkpoints);
-        let rows = room.saturating_sub(fixed) / per_token.max(1);
-        let context = (rows as usize).saturating_sub(LOOKAHEAD) / 4 * 4;
-        let context = context.min(self.cfg.context_length).min(attn::MAX_SEQ);
+        let max_ctx = self.cfg.context_length.min(attn::MAX_SEQ) / 4 * 4;
+        // Binary search directly against `session_bytes(capacity_cap(ctx), checkpoints)`
+        // so non-linear capacity steps (e.g. DFlash full-attention rings doubling
+        // at 8,161+ rows across the live state and checkpoints) are accounted for
+        // exactly.
+        let mut lo = 0usize;
+        let mut hi = max_ctx / 4;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let ctx_cand = mid * 4;
+            if self.session_bytes(capacity_cap(ctx_cand), checkpoints) <= room {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let context = lo * 4;
         ensure!(
             context >= 4096,
             "--memory-limit-gb {:.1} leaves {:.2} GB after {:.1} GB of weights and scratch: a context \

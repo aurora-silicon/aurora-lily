@@ -171,14 +171,17 @@ impl DecodeStateApi for Qwen36State {
     }
 
     fn ensure_capacity(&mut self, ctx: &MetalContext, tokens: usize) -> Result<()> {
-        if tokens <= self.capacity {
-            return Ok(());
-        }
         ensure!(
             tokens <= self.max_capacity,
             "a session of {tokens} tokens exceeds the {} rows this model serves",
             self.max_capacity
         );
+        if let Some(dst) = &mut self.dflash2 {
+            dst.ensure_full_capacity_for_pos(ctx, tokens, self.pos)?;
+        }
+        if tokens <= self.capacity {
+            return Ok(());
+        }
         let capacity = grown_capacity(self.capacity, tokens, self.max_capacity);
         let rows =
             self.pos.max(self.mtp.as_ref().map_or(0, |m| m.pos)).min(self.capacity);
@@ -265,9 +268,10 @@ impl DecodeStateApi for Qwen36State {
         for (dst, src) in caches(self).into_iter().zip(caches(from)) {
             copy_cache_rows(src, dst, tokens);
         }
-        if let (Some(dst), Some(src)) = (&mut self.dflash2, &from.dflash2) {
-            dst.copy_from(ctx, src)?;
-        }
+        // Do not copy `from.dflash2` here: `copy_prefix_from` is followed by
+        // `restore(snapshot)`, which installs the checkpoint's DFlash2 rings
+        // directly; copying `from`'s live rings first would unnecessarily grow
+        // full-attention buffers to `from`'s live capacity before `restore`.
         if let Some(h) = &mut self.hybrid {
             h.reset_for_generation();
             if let Some(src_h) = &from.hybrid {
@@ -760,8 +764,15 @@ impl LanguageModel for Qwen36Model {
             state.last_mtp_drafts.clear();
             return Ok(Vec::new());
         }
+        let use_df2 = state.use_dflash2();
+        state.last_draft_dflash2 = use_df2;
+        let max_for_drafter = if use_df2 {
+            self.max_drafts()
+        } else {
+            super::model::MTP_MAX_DRAFTS.min(self.max_drafts())
+        };
         let room = state.max_capacity.saturating_sub(p + 2);
-        let limit = drafts.min(self.max_drafts()).min(room);
+        let limit = drafts.min(max_for_drafter).min(room);
         if limit == 0 {
             state.last_mtp_drafts.clear();
             return Ok(Vec::new());
@@ -773,8 +784,6 @@ impl LanguageModel for Qwen36Model {
         }
         state.draft_vocab.note(p, &[first]);
         let wide = state.draft_vocab.wide(p + 1);
-        let use_df2 = state.use_dflash2();
-        state.last_draft_dflash2 = use_df2;
         if use_df2 {
             let df = self.dflash2.as_ref().expect("checked");
             let dst = state.dflash2.as_ref().expect("checked");
@@ -812,6 +821,11 @@ impl LanguageModel for Qwen36Model {
         self.encode_mtp_hidden_into(
             ctx, &pass, st, sc, &token, &hin, p, 1, 1, &sc.mtp_hn,
         )?;
+        // In hybrid mode, allocate MTP proposal RNG indices from the same
+        // monotonic counter used by `finish_speculation` so a decode-checkpoint
+        // restart can never collide with an earlier or later hybrid MTP draw.
+        let mtp_step0 =
+            st.dflash2.as_ref().map_or(step0, |dst| dst.next_rng_step(limit));
         self.encode_mtp_chain(
             ctx,
             &pass,
@@ -822,7 +836,7 @@ impl LanguageModel for Qwen36Model {
             limit,
             wide,
             params,
-            step0,
+            mtp_step0,
         )?;
         pass.commit_wait()?;
         if let Some(m) = &mut state.mtp {
