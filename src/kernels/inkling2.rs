@@ -797,6 +797,119 @@ pub fn ctrl_blend(
     )
 }
 
+/// Whether [`ctrl_blend_prefill_bf16_m8`] can fuse `gain = mid * w_gain^T`,
+/// `forget = mid * w_forget^T`, and `out = (1 - tanh(forget)) * cur + tanh(gain) * msg`
+/// on 8x8x8 BF16 cooperative matrices (`vulkan/inkling2_ctrl_m8.comp`).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn ctrl_blend_prefill_bf16_m8_supported(
+    ctx: &MetalContext,
+    w_gain: &QWeight,
+    w_forget: &QWeight,
+    cur: &Tensor,
+    msg: &Tensor,
+    mid: &Tensor,
+    out: &Tensor,
+    rows: usize,
+    h: usize,
+    rank: usize,
+) -> bool {
+    !ctx.matrix_units()
+        && ctx.matrix8_bf16()
+        && ctx.max_workgroup_invocations() >= 256
+        && rows > 0
+        && h > 0
+        && rank > 0
+        && rank.is_multiple_of(32)
+        && w_gain.ty == GgmlType::Bf16
+        && w_forget.ty == GgmlType::Bf16
+        && w_gain.rows == h
+        && w_forget.rows == h
+        && w_gain.cols == rank
+        && w_forget.cols == rank
+        && w_gain.row_bytes == rank * 2
+        && w_forget.row_bytes == rank * 2
+        && cur.dtype() == DType::F32
+        && msg.dtype() == DType::F32
+        && mid.dtype() == DType::F32
+        && out.dtype() == DType::F32
+        && cur.binding().1.is_multiple_of(4)
+        && msg.binding().1.is_multiple_of(4)
+        && mid.binding().1.is_multiple_of(4)
+        && out.binding().1.is_multiple_of(4)
+}
+
+/// Fused prefill loop controller gain+forget BF16 GEMM + tanh blend on 8x8x8
+/// BF16 cooperative matrices (`inkling2_ctrl_blend_prefill_bf16_m8`), skipping
+/// both `[rows, h]` F32 intermediates (`ctrl_gain`, `ctrl_forget`).
+/// `out` may alias `cur` (in-place update).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn ctrl_blend_prefill_bf16_m8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    cur: &Tensor,
+    msg: &Tensor,
+    mid: &Tensor,
+    w_gain: &QWeight,
+    w_forget: &QWeight,
+    out: &Tensor,
+    rows: usize,
+    h: usize,
+    rank: usize,
+) -> Result<()> {
+    ensure!(
+        ctrl_blend_prefill_bf16_m8_supported(
+            ctx, w_gain, w_forget, cur, msg, mid, out, rows, h, rank
+        ),
+        "ctrl_blend_prefill_bf16_m8 unsupported shape/device"
+    );
+    let need_rh = rows
+        .checked_mul(h)
+        .ok_or_else(|| anyhow::anyhow!("ctrl_blend_prefill_bf16_m8 rows*h overflow"))?;
+    let need_rr = rows
+        .checked_mul(rank)
+        .ok_or_else(|| anyhow::anyhow!("ctrl_blend_prefill_bf16_m8 rows*rank overflow"))?;
+    let need_w = h
+        .checked_mul(w_gain.row_bytes)
+        .ok_or_else(|| anyhow::anyhow!("ctrl_blend_prefill_bf16_m8 weight bytes overflow"))?;
+    ensure!(cur.numel() >= need_rh && msg.numel() >= need_rh && out.numel() >= need_rh);
+    ensure!(mid.numel() >= need_rr);
+    ensure!(w_gain.t.byte_len() >= need_w && w_forget.t.byte_len() >= need_w);
+    ensure!(
+        u32::try_from(rows).is_ok()
+            && u32::try_from(h).is_ok()
+            && u32::try_from(rank).is_ok()
+            && u32::try_from(w_gain.row_bytes).is_ok(),
+        "ctrl_blend_prefill_bf16_m8 dimensions exceed u32"
+    );
+    crate::kernels::ensure_disjoint(out, mid, "ctrl_blend_prefill_bf16_m8 mid")?;
+    crate::kernels::ensure_disjoint(out, &w_gain.t, "ctrl_blend_prefill_bf16_m8 w_gain")?;
+    crate::kernels::ensure_disjoint(out, &w_forget.t, "ctrl_blend_prefill_bf16_m8 w_forget")?;
+    let p = ctx.pipeline("inkling2_ctrl_blend_prefill_bf16_m8", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[
+            cur.binding(),
+            msg.binding(),
+            mid.binding(),
+            w_gain.t.binding(),
+            w_forget.t.binding(),
+            out.binding(),
+        ],
+        &[
+            &u32_bytes(rows),
+            &u32_bytes(h),
+            &u32_bytes(rank),
+            &u32_bytes(w_gain.row_bytes),
+        ],
+        Grid::Threadgroups {
+            groups: (h.div_ceil(64), rows.div_ceil(32), 1),
+            threadgroup: (256, 1, 1),
+        },
+    )
+}
+
 /// Causal short convolution with residual, optional dynamic per-head taps,
 /// and in-place history update (`[channels, n_conv - 1]`).
 #[allow(clippy::too_many_arguments)]
