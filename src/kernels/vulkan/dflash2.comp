@@ -37,8 +37,11 @@ void main() {
     const uint mask_id = arg_u32(3);
     const uint block_len = arg_u32(4);
     const uint from_draws = arg_u32(5);
+    const uint draws_len = arg_u32(6);
     if (i >= block_len) return;
-    const uint anchor = (from_draws != 0u) ? U32(arg(0)).v[anchor_or_idx] : anchor_or_idx;
+    const uint anchor = (from_draws != 0u)
+        ? ((anchor_or_idx < draws_len) ? U32(arg(0)).v[anchor_or_idx] : mask_id)
+        : anchor_or_idx;
     U32(arg(1)).v[i] = (i == 0u) ? anchor : mask_id;
 }
 #endif
@@ -539,6 +542,7 @@ void main() {
     const uint seed_hi = arg_u32(17);
     const uint step0 = arg_u32(18);
     const uint dist_stride = arg_u32(19);
+    const uint vocab_size = arg_u32(20);
 
     if (tid == 0u) {
         sel_prev_tok = block_ids.v[0];
@@ -547,20 +551,24 @@ void main() {
 
     for (uint e = 0u; e < num_pred; ++e) {
         const uint prev_tok = sel_prev_tok;
-        U16 pred_row = U16(pred_cb_base + 2ul * uint64_t(prev_tok) * uint64_t(rank));
+        const bool prev_ok = prev_tok < vocab_size;
+        U16 pred_row = U16(pred_cb_base + 2ul * uint64_t(prev_ok ? prev_tok : 0u) * uint64_t(rank));
         U16 hp_row = U16(h_proj_base + 2ul * uint64_t(e) * uint64_t(rank));
         for (uint i = tid; i < rank; i += 256u) {
-            sel_pred[i] = bf16_value(pred_row.v[i]) * bf16_value(hp_row.v[i]);
+            sel_pred[i] = prev_ok ? (bf16_value(pred_row.v[i]) * bf16_value(hp_row.v[i])) : 0.0;
         }
         barrier();
 
         // 8 subgroups score up to 32 candidates (stride 8 across subgroups).
         for (uint c = sg; c < top_k; c += 8u) {
             const uint cid = cand_ids.v[e * top_k + c];
-            U16 succ_row = U16(succ_cb_base + 2ul * uint64_t(cid) * uint64_t(rank));
+            const bool cid_ok = cid < vocab_size;
+            U16 succ_row = U16(succ_cb_base + 2ul * uint64_t(cid_ok ? cid : 0u) * uint64_t(rank));
             float acc = 0.0;
-            for (uint i = lane; i < rank; i += 32u) {
-                acc += sel_pred[i] * bf16_value(succ_row.v[i]);
+            if (cid_ok) {
+                for (uint i = lane; i < rank; i += 32u) {
+                    acc += sel_pred[i] * bf16_value(succ_row.v[i]);
+                }
             }
             const float tr = subgroupAdd(acc);
             if (lane == 0u) {

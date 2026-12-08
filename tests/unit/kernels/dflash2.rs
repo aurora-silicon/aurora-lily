@@ -1,5 +1,8 @@
 //! Unit tests for DFlash2 GPU kernels (`src/kernels/dflash2.rs` /
 //! `vulkan/dflash2.comp`) checked against exact f32 CPU references.
+//! Currently Linux Vulkan only (no Metal MSL shaders).
+
+#![cfg(target_os = "linux")]
 
 use half::bf16;
 
@@ -329,8 +332,8 @@ fn dflash2_ring_kv_and_attention_match_cpu_ref() {
                 scores.push(dot * scale);
                 vs.push(&cpu_v[t][kv * hd..(kv + 1) * hd]);
             }
-            for j in 0..=r {
-                let kvec = &cpu_kb[j][kv * hd..(kv + 1) * hd];
+            for (j, kb_row) in cpu_kb.iter().enumerate().take(r + 1) {
+                let kvec = &kb_row[kv * hd..(kv + 1) * hd];
                 let dot: f32 = qv.iter().zip(kvec).map(|(a, b)| a * b).sum();
                 scores.push(dot * scale);
                 let off = (j * nkv + kv) * hd;

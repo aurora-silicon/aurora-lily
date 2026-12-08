@@ -282,7 +282,8 @@ fn the_gguf_identity_follows_the_file_and_the_ngram_checkpoint() {
     let n = 1 << 18;
     let id = |name: &str, ngram: Option<&Path>, mmproj: Option<&str>| {
         let mm = mmproj.map(|m| Gguf::open(&dir.join(m)).unwrap());
-        gguf_identity(&Gguf::open(&dir.join(name)).unwrap(), ngram, mm.as_ref()).unwrap()
+        gguf_identity(&Gguf::open(&dir.join(name)).unwrap(), ngram, mm.as_ref())
+            .unwrap()
     };
     one_tensor_gguf(&dir.join("a.gguf"), b't', n, |i| i as f32);
     std::fs::copy(dir.join("a.gguf"), dir.join("copy.gguf")).unwrap();

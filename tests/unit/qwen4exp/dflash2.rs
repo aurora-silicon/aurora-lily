@@ -96,6 +96,62 @@ fn parses_radixark_qwen4_dflash2_config() {
     assert_eq!(cfg.tap_index_for_trunk_layer(32), Some(3));
     assert_eq!(cfg.tap_index_for_trunk_layer(36), Some(4));
     assert_eq!(cfg.tap_index_for_trunk_layer(37), None);
+    assert_eq!(cfg.ring_bytes().unwrap(), 20 * 1024 * 1024);
+    assert!(cfg.approx_fixed_bytes(true).unwrap() > 500 * 1024 * 1024);
+}
+
+#[test]
+fn rejects_zero_layers_and_duplicate_taps() {
+    let target = dummy_qwen4_config();
+    let zero_layers = br#"{
+        "architectures": ["DFlash2DraftModel"],
+        "block_size": 8,
+        "dflash_config": {
+            "block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2,
+            "mask_token_id": 248077, "selector_rank": 256, "selector_top_k": 16,
+            "target_layer_ids": [19]
+        },
+        "head_dim": 128, "hidden_size": 2048, "intermediate_size": 6144,
+        "is_causal": true, "num_attention_heads": 16, "num_hidden_layers": 0,
+        "num_key_value_heads": 2, "partial_rotary_factor": 1.0,
+        "rms_norm_eps": 1e-6, "rope_theta": 10000000.0, "sliding_window": 2048,
+        "use_gemma_norm": false, "vocab_size": 248320
+    }"#;
+    assert!(DFlash2Config::from_json(zero_layers, &target).is_err());
+
+    let dup_taps = br#"{
+        "architectures": ["DFlash2DraftModel"],
+        "block_size": 8,
+        "dflash_config": {
+            "block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2,
+            "mask_token_id": 248077, "selector_rank": 256, "selector_top_k": 16,
+            "target_layer_ids": [19, 23, 19]
+        },
+        "head_dim": 128, "hidden_size": 2048, "intermediate_size": 6144,
+        "is_causal": true, "num_attention_heads": 16, "num_hidden_layers": 5,
+        "num_key_value_heads": 2, "partial_rotary_factor": 1.0,
+        "rms_norm_eps": 1e-6, "rope_theta": 10000000.0, "sliding_window": 2048,
+        "use_gemma_norm": false, "vocab_size": 248320
+    }"#;
+    assert!(DFlash2Config::from_json(dup_taps, &target).is_err());
+}
+
+#[test]
+fn rng_counter_is_monotonic_across_calls() {
+    let state = DFlash2State {
+        k_rings: Vec::new(),
+        v_rings: Vec::new(),
+        ring_slots: 4096,
+        window: 2048,
+        rng_counter: std::cell::Cell::new(0),
+    };
+    let a = state.next_rng_step(3);
+    let b = state.next_rng_step(5);
+    let c = state.next_rng_step(1);
+    assert_eq!((a, b, c), (0, 3, 8));
+    assert_eq!(state.next_rng_step(2), 9);
+    state.reset();
+    assert_eq!(state.next_rng_step(4), 0);
 }
 
 #[test]

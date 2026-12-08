@@ -443,27 +443,52 @@ with an external `DFlash2DraftModel` checkpoint such as
   followed by target `lm_head`, exact row-wise top-16, and the rank-256 bilinear
   Markov candidate selector (supporting both greedy and exact Leviathan–Chen
   `T > 0` speculative sampling).
-- **Footprint & quantization:** `753.7 MiB` resident in BF16 (skipping `blk.40`
-  saves ~1 GB vs MTP), or `542.8 MiB` with `LILY_DFLASH2_Q8=1` (packs layer
-  dense weights to `Q8_0` on load). All 10 custom GLSL kernels use
-  `LILY_BF16_BITS` with zero `BFloat16TypeKHR` or `CooperativeMatrixKHR`
-  capabilities.
+- **Footprint & quantization:** `542.8 MiB` resident by default (packs layer
+  dense weights to `Q8_0` on load; skips `blk.40` to save ~1.2 GB vs MTP), or
+  `753.7 MiB` in BF16 with `LILY_DFLASH2_Q8=0`. Draft `lm_head` uses the narrow
+  98K head (`DRAFT_LOW_ROWS` + special tokens, widening automatically via
+  `DraftVocab` on non-ASCII tokens; `LILY_DRAFT_HEAD=full` disables). All 10
+  custom GLSL kernels use `LILY_BF16_BITS` with zero `BFloat16TypeKHR` or
+  `CooperativeMatrixKHR` capabilities.
+- **Platform & server notes:** Currently Linux Vulkan only (no Metal MSL
+  shaders yet; macOS rejects `--dflash2` at load time). Sessions with DFlash2
+  do not persist to the disk tier and serve single-stream (`--max-batch` is
+  clamped to 1) while the sliding KV ring is active.
 - **Measured on `ewb-m5` (16" M5 Max 128 GB, Linux `7.3.0-daily8+`, `UD-Q8_K_XL`
-  with Dec 7 grafted MTP, 2026-12-07, interleaved 2 rounds, fans maxed):**
-  - GSM8K 73p/512d greedy (`d=5`): **170.4 tok/s** (`Q8_0`, 60.6% acc) /
-    **169.5 tok/s** (`BF16`, 61.3% acc) vs **144.9 tok/s** (Dec 7 MTP `d=5`,
-    +17.6%) and **86.6 tok/s** plain decode (**1.97×**); exact greedy digest
-    match (`5ea5071e753b59d9`).
-  - GSM8K 73p/512d sampled (`T=1.0, top_k=20, top_p=0.95`, `d=5`): **180.0 tok/s**
-    (`Q8_0`, 67.5% acc, AL = 4.38) vs **127.7 tok/s** (Dec 7 MTP `d=5`, **+41.0%**).
-  - Coding chat 61p/512d greedy (`d=5`): **112.4 tok/s** (`Q8_0`) vs **107.4 tok/s**
-    (Dec 7 MTP `d=5`, +4.7%); at `d=3`, Dec 7 MTP's higher 3-token acceptance
-    still edges out (`127.1` vs `124.5 tok/s`), exact digest match (`8dcfbb96ae77efe0`).
-  - Draft pass cost: `~3.3–3.75 ms` for `block_size = 6..8` (only `0.54 ms`
-    across all 10 custom DFlash2 kernels combined).
+  with Dec 7 grafted MTP, 2026-12-07, 2-round interleaved means, fans maxed):**
+  - GSM8K 73p/512d greedy (`d=5`): **173.3 tok/s** (peak `173.9`, default `Q8_0`
+    + narrow 98K LM head, 60.6% acc) vs **171.3 tok/s** (full LM head) vs
+    **144.9 tok/s** (Dec 7 MTP `d=5`, **+19.6%**) and **86.6 tok/s** plain
+    decode (**2.00×**); exact greedy digest match (`5ea5071e753b59d9`).
+  - Coding chat 61p/512d greedy: at `d=3`, **125.7 tok/s** (default narrow head,
+    47.9% acc) vs **122.7 tok/s** (full head, **+2.5%**) vs **120.9 tok/s**
+    (Dec 7 MTP `d=3`, **+4.0%**); at `d=5`, **118.2 tok/s** (narrow head, 35.4%
+    acc) vs **116.0 tok/s** (full head, **+1.9%**) vs **107.7 tok/s** (Dec 7 MTP
+    `d=5`, **+9.7%**); exact greedy digest match (`da5613ecff327f0e`).
+  - Sampled decode (`T=1.0, top_k=20, top_p=0.95`, `d=5`, `--seed 42`):
+    **150.0 tok/s** on GSM8K 73p/512d (deterministic across rounds,
+    `0490d2fd4980125b`, 51.1% acc, monotonic per-request draft RNG counter)
+    with exact Leviathan–Chen target verification.
+  - Exact-oMLX `code_python.txt` live HTTP benchmark (`max_tokens=128`,
+    `ignore_eos=true`, fresh UUID prefixes, 4 interleaved repeats/cell across
+    `1K / 4K / 8K`, plain `82.6–84.8 tok/s`, rebased on `6bfd13a`):
+    at `pp1024` greedy, DFlash2 `d=5` leads Dec 7 MTP `d=5` (**130.8** vs
+    `124.3 tok/s`, **+5.2%**, `40.0%` acc); at `pp4096` and `pp8192` uninstructed
+    chat-wrapped Python snippets (beyond DFlash2's 2048-token sliding window),
+    DFlash2 `d=5` runs `109.3` / `92.5 tok/s` greedy (`113.7` / `94.5` sampled)
+    while Dec 7 MTP's full-context state holds `124.6` / `115.0 tok/s` greedy
+    (`134.4` / `137.9` sampled). On raw `code_python.txt` continuation
+    (`lily-bench`, `128d` greedy), DFlash2 `d=5` reaches **174.1 tok/s** at
+    `2100p` (`62.6%` acc) and **185.1 tok/s** at `8192p` (`68.3%` acc) with
+    zero prefill overhead (`5,206 tok/s` at 4K, `5,058 tok/s` at 8K) and
+    bit-exact 128-token greedy parity with MTP `d=5` at all five lengths
+    (`1024, 2000, 2100, 4096, 8192`).
+  - Draft pass cost (`d=5`, `block_size=6`): **`2.89 ms`** with narrow LM head
+    vs **`3.49 ms`** with full head (**-17.2%**; LM head `1.004 → 0.402 ms`,
+    **2.50×** faster; all 10 custom DFlash2 kernels combined take `0.54 ms`).
 
 ```sh
-LILY_DFLASH2_Q8=1 ./target/release/lily \
+./target/release/lily \
   --model ~/models/Qwen4-35B-A3B-GGUF/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
   --dflash2 ~/models/Qwen4-35B-A3B-Dflash2 \
   --mtp-drafts 5

@@ -1914,6 +1914,22 @@ impl Qwen4ExpModel {
         } else {
             None
         };
+        #[cfg(not(target_os = "linux"))]
+        if dflash2_dir.is_some() {
+            anyhow::bail!(
+                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
+            );
+        }
+        let dflash2_budget = match &dflash2_dir {
+            Some(df_dir) => {
+                let df_cfg = super::dflash2::DFlash2Config::from_dir(df_dir, &config)?;
+                let fixed =
+                    df_cfg.approx_fixed_bytes(super::dflash2::dflash2_pack_q8_env())?;
+                let ring = df_cfg.ring_bytes()?;
+                Some((fixed, ring))
+            }
+            None => None,
+        };
         let load_mtp = with_mtp && dflash2_dir.is_none();
         let mut weights = if gguf_file {
             let working_set = ctx.recommended_working_set() as u64;
@@ -1965,7 +1981,7 @@ impl Qwen4ExpModel {
                 mmproj_path.as_deref(),
                 effective_limit,
                 session_context,
-                dflash2_dir.is_some(),
+                dflash2_budget,
             )?
         } else {
             weights::load(
@@ -1985,7 +2001,7 @@ impl Qwen4ExpModel {
         };
         if let Some(df_dir) = dflash2_dir {
             let df = super::dflash2::DFlash2Weights::load(ctx, &df_dir, &config)?;
-            let q8 = std::env::var("LILY_DFLASH2_Q8").is_ok_and(|v| v == "1");
+            let q8 = super::dflash2::dflash2_pack_q8_env();
             eprintln!(
                 "qwen4 dflash2: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB) from {}",
                 df.config.num_hidden_layers,
@@ -2182,9 +2198,24 @@ impl Qwen4ExpModel {
         checkpoints: usize,
     ) -> Result<usize> {
         let mtp = self.weights.mtp.is_some();
+        let df_ring_total = match &self.weights.dflash2 {
+            Some(df) => {
+                df.config.ring_bytes()?.checked_mul(1 + checkpoints as u64).ok_or_else(
+                    || anyhow::anyhow!("DFlash2 session ring bytes overflow"),
+                )?
+            }
+            None => 0,
+        };
         let peak = |model: &Self, context: usize| -> Result<u64> {
             let capacity = (context + LOOKAHEAD).min(MAX_SEQ);
-            session_peak(&model.config, mtp, model.kv_format, capacity, checkpoints)
+            Ok(session_peak(
+                &model.config,
+                mtp,
+                model.kv_format,
+                capacity,
+                checkpoints,
+            )?
+            .saturating_add(df_ring_total))
         };
         let fits = |model: &Self, context: usize, allocated: u64| -> Result<bool> {
             Ok(allocated + peak(model, context)? <= limit)
@@ -2203,7 +2234,7 @@ impl Qwen4ExpModel {
                 mtp,
                 model.kv_format,
                 model.context_cap,
-                limit.saturating_sub(allocated),
+                limit.saturating_sub(allocated).saturating_sub(df_ring_total),
                 checkpoints,
             )
         };
@@ -3782,7 +3813,7 @@ impl Qwen4ExpModel {
                         tail,
                         Arg::Const(tail),
                         pos + m - tail,
-                        state.rope_delta,
+                        0,
                         &s.dequant,
                     )?;
                 }
@@ -6476,7 +6507,7 @@ impl Qwen4ExpModel {
                 1,
                 Arg::Const(1),
                 state.pos,
-                state.rope_delta,
+                0,
                 &s.dequant,
             )?;
         }
@@ -7384,6 +7415,10 @@ impl DecodeStateApi for DecodeState {
 
     fn live_layout(&self) -> Result<Vec<Segment>> {
         ensure!(self.spec.is_none(), "a speculative step is still pending");
+        ensure!(
+            self.dflash2.is_none(),
+            "sessions with DFlash2 do not persist to the disk tier"
+        );
         let slot = self.conv_slot;
         Ok(recurrent_layout(
             self.pos,
@@ -7678,17 +7713,11 @@ impl LanguageModel for Qwen4ExpModel {
             checkpoints,
         )
         .ok()?;
-        let df_ring = self.weights.dflash2.as_ref().map_or(0u64, |df| {
-            let c = &df.config;
-            // K + V BF16 rings: num_layers * 2 * ring_slots * nkv * head_dim * 2 bytes.
-            (c.num_hidden_layers
-                * 2
-                * c.ring_slots
-                * c.num_key_value_heads
-                * c.head_dim
-                * 2) as u64
-        });
-        Some(base + df_ring * (1 + checkpoints as u64))
+        let df_ring = match &self.weights.dflash2 {
+            Some(df) => df.config.ring_bytes().ok()?,
+            None => 0,
+        };
+        base.checked_add(df_ring.checked_mul(1 + checkpoints as u64)?)
     }
 
     fn vision_tower(&self) -> Option<VisionTower> {

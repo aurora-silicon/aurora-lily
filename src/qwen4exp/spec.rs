@@ -392,34 +392,72 @@ impl Qwen4ExpModel {
         }
         state.conv_slot = 1 - state.conv_slot;
         // The draft pass follows on the queue; the GPU reads the accepted
-        // count itself.
-        let draft_pass = if self.weights.dflash2.is_some() {
-            self.encode_dflash2_selected(
-                ctx,
-                state,
-                s,
-                pos_before,
-                m,
-                chain,
-                params,
-                step0 + m,
-            )?
+        // count itself. Under paged embeddings, only break pipelining to page
+        // the exact anchor row when `draft_vocab` is already wide (active
+        // CJK/non-ASCII text outside `[0, DRAFT_LOW_ROWS) ∪ [DRAFT_SPECIAL_FROM, ..)`),
+        // keeping zero-bubble verify→draft overlap for narrow-vocab text.
+        let (done, sampled, draft) = if let (Some(df), Some(paged)) =
+            (&self.weights.dflash2, &self.weights.embed_paged)
+            && state.draft_vocab.wide(pos_before)
+        {
+            mark("committed");
+            let done = committed.wait_retain_polled()?;
+            let sampled =
+                s.spec.as_ref().expect("spec scratch").verify_tokens.to_u32()?[..m]
+                    .to_vec();
+            if chain > 0 {
+                let gpu_accepted = sampled
+                    .iter()
+                    .zip(&tokens[1..])
+                    .take_while(|(draw, draft)| draw == draft)
+                    .count();
+                let dsc = s
+                    .dflash2
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
+                let block_len = chain + 1;
+                let mut block_ids_host = vec![df.config.mask_token_id; block_len];
+                block_ids_host[0] = sampled[gpu_accepted];
+                dsc.block_ids
+                    .view(0, &[block_len])?
+                    .write_bytes(bytemuck::cast_slice(&block_ids_host))?;
+                paged.fill(
+                    &block_ids_host,
+                    &dsc.x.view(0, &[block_len, self.config.hidden_size])?,
+                )?;
+            }
+            let draft = self
+                .encode_dflash2_selected(
+                    ctx, state, s, pos_before, m, chain, params, true,
+                )?
+                .commit()?;
+            (done, sampled, draft)
         } else {
-            self.encode_draft_selected(
-                ctx,
-                state,
-                s,
-                pos_before,
-                pending,
-                m,
-                chain,
-                params,
-                step0 + m,
-            )?
+            let draft_pass = if self.weights.dflash2.is_some() {
+                self.encode_dflash2_selected(
+                    ctx, state, s, pos_before, m, chain, params, false,
+                )?
+            } else {
+                self.encode_draft_selected(
+                    ctx,
+                    state,
+                    s,
+                    pos_before,
+                    pending,
+                    m,
+                    chain,
+                    params,
+                    step0 + m,
+                )?
+            };
+            let draft = draft_pass.commit()?;
+            mark("committed");
+            let done = committed.wait_retain_polled()?;
+            let sampled =
+                s.spec.as_ref().expect("spec scratch").verify_tokens.to_u32()?[..m]
+                    .to_vec();
+            (done, sampled, draft)
         };
-        let draft = draft_pass.commit()?;
-        mark("committed");
-        let done = committed.wait_retain_polled()?;
         let verify_gpu_end = if profiling() {
             let t = done.timing()?;
             let gap = DRAFT_GPU_END
@@ -435,9 +473,6 @@ impl Qwen4ExpModel {
         } else {
             None
         };
-        let sampled = s.spec.as_ref().expect("spec scratch").verify_tokens.to_u32()?
-            [..m]
-            .to_vec();
         mark("verified");
         state.spec = Some(SpecPending {
             pos_before,
@@ -946,13 +981,13 @@ impl Qwen4ExpModel {
             "draft_initial during a pending speculative step"
         );
         ensure!(state.pos > 0, "draft_initial before any token was fed");
+        state.draft_vocab.note(state.pos, &[first]);
         if self.weights.dflash2.is_some() {
             return self
                 .draft_initial_dflash2(ctx, state, s, first, drafts, params, step0);
         }
         let wide = self.config.hc_width();
         let drafts = drafts.min(self.max_drafts());
-        state.draft_vocab.note(state.pos, &[first]);
         self.ensure_room(ctx, state, s, 1 + drafts)?;
         let hidden = state
             .mtp
@@ -1776,18 +1811,21 @@ impl Qwen4ExpModel {
             )?;
             pass.level_barrier(&[&dsc.x])?;
         }
+        let rng_step = dst.next_rng_step(drafts);
+        let _ = step0;
         df.encode_draft_block(
             ctx,
             &pass,
             dst,
             dsc,
             &self.weights.lm_head,
+            self.draft_wide(state),
             &dsc.block_ids,
             Pos::host(state.pos),
-            state.rope_delta,
+            0,
             block_len,
             params,
-            step0,
+            rng_step,
             &sp.draft_tokens,
             &sp.dists,
             &s.dequant,
@@ -1822,7 +1860,7 @@ impl Qwen4ExpModel {
         m: usize,
         chain: usize,
         params: &SamplingParams,
-        draw0: usize,
+        x_pre_staged: bool,
     ) -> Result<EncodedPass<'a>> {
         let cfg = &self.config;
         let h = cfg.hidden_size;
@@ -1921,42 +1959,46 @@ impl Qwen4ExpModel {
             m,
             Arg::Gpu(&keep_rows),
             pos0,
-            state.rope_delta,
+            0,
             &s.dequant,
         )?;
 
         if let Some(pos_word) = slot0_pos {
             let block_len = chain + 1;
-            crate::kernels::dflash2::fill_block_ids_u32(
-                ctx,
-                &pass,
-                Some(&draws),
-                &dsc.block_ids,
-                Arg::Gpu(&accepted),
-                df.config.mask_token_id,
-                block_len,
-            )?;
-            pass.level_barrier(&[&dsc.block_ids])?;
-            self.embed_draft_rows(
-                ctx,
-                &pass,
-                &dsc.block_ids.view(0, &[block_len])?,
-                &dsc.x.view(0, &[block_len, h])?,
-            )?;
-            pass.level_barrier(&[&dsc.x])?;
+            if !x_pre_staged {
+                crate::kernels::dflash2::fill_block_ids_u32(
+                    ctx,
+                    &pass,
+                    Some(&draws),
+                    &dsc.block_ids,
+                    Arg::Gpu(&accepted),
+                    df.config.mask_token_id,
+                    block_len,
+                )?;
+                pass.level_barrier(&[&dsc.block_ids])?;
+                self.embed_draft_rows(
+                    ctx,
+                    &pass,
+                    &dsc.block_ids.view(0, &[block_len])?,
+                    &dsc.x.view(0, &[block_len, h])?,
+                )?;
+                pass.level_barrier(&[&dsc.x])?;
+            }
             let base_pos = Pos::gpu(&pos_word, pos0 + 1, pos0 + m);
+            let rng_step = dst.next_rng_step(chain);
             df.encode_draft_block(
                 ctx,
                 &pass,
                 dst,
                 dsc,
                 &self.weights.lm_head,
+                self.draft_wide(state),
                 &dsc.block_ids,
                 base_pos,
-                state.rope_delta,
+                0,
                 block_len,
                 params,
-                draw0,
+                rng_step,
                 &sp.draft_tokens,
                 &sp.dists,
                 &s.dequant,

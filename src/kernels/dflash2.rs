@@ -89,12 +89,15 @@ pub fn fill_block_ids_u32<'t>(
 ) -> Result<()> {
     ensure!(out_ids.dtype() == DType::U32 && out_ids.numel() >= block_len);
     ensure!(block_len >= 2, "DFlash2 block_len must be >= 2");
-    let (draws_buf, from_draws) = match draws {
+    let (draws_buf, from_draws, draws_len) = match draws {
         Some(d) => {
-            ensure!(d.dtype() == DType::U32, "draws must be U32");
-            (d, 1u32)
+            ensure!(
+                d.dtype() == DType::U32 && d.numel() > 0,
+                "draws must be non-empty U32"
+            );
+            (d, 1u32, u32::try_from(d.numel())?)
         }
-        None => (out_ids, 0u32),
+        None => (out_ids, 0u32, 0u32),
     };
     let anchor_or_idx = anchor_or_idx.into();
     let p = ctx.pipeline("dflash2_fill_block_ids_u32", SOURCE, MslVersion::V3_1)?;
@@ -104,8 +107,9 @@ pub fn fill_block_ids_u32<'t>(
         &[
             anchor_or_idx.param(),
             Param::U32(mask_id),
-            Param::U32(block_len as u32),
+            Param::U32(u32::try_from(block_len)?),
             Param::U32(from_draws),
+            Param::U32(draws_len),
         ],
         Grid::Threads { grid: (block_len, 1, 1), threadgroup: (block_len, 1, 1) },
     )
@@ -187,7 +191,11 @@ pub fn kv_scatter_ring_bf16<'t>(
     theta: f32,
 ) -> Result<()> {
     ensure!(ring_slots.is_power_of_two() && ring_slots > 0);
-    ensure!(max_rows > 0 && nkv > 0);
+    ensure!(
+        max_rows > 0 && max_rows <= ring_slots && nkv > 0,
+        "kv_scatter_ring_bf16 invalid max_rows={max_rows} ring_slots={ring_slots} nkv={nkv}"
+    );
+    let pos0_u32 = u32::try_from(pos0)?;
     for t in [k_in, v_in, k_norm, k_ring, v_ring] {
         ensure!(t.dtype() == DType::BF16, "kv_scatter_ring_bf16 expects BF16");
     }
@@ -213,7 +221,7 @@ pub fn kv_scatter_ring_bf16<'t>(
         ],
         &[
             valid_rows.param(),
-            Param::U32(pos0 as u32),
+            Param::U32(pos0_u32),
             Param::Bytes(&delta_bytes),
             Param::U32(nkv as u32),
             Param::U32((ring_slots - 1) as u32),
@@ -297,7 +305,15 @@ pub fn attn_bf16<'t>(
     ensure!(
         partial.dtype() == DType::F32 && partial.numel() >= rows * nq * chunks * 130
     );
-    ensure!(out.numel() >= rows * nq * 128);
+    ensure!(
+        q.numel() >= rows * nq * 128
+            && k_ring.numel() >= ring_slots * nkv * 128
+            && v_ring.numel() >= ring_slots * nkv * 128
+            && k_blk.numel() >= rows * nkv * 128
+            && v_blk.numel() >= rows * nkv * 128
+            && out.numel() >= rows * nq * 128,
+        "attn_bf16 tensor size mismatch"
+    );
     let base_pos = base_pos.into();
     let scale = (128.0f32).powf(-0.5);
     let p_split = ctx.pipeline("dflash2_attn_split_bf16", SOURCE, MslVersion::V3_1)?;
@@ -415,6 +431,16 @@ pub fn selector_bf16(
     ensure!(cand_vals.dtype() == DType::F32 && cand_vals.numel() >= num_pred * top_k);
     ensure!(h_proj.dtype() == DType::BF16 && h_proj.numel() >= num_pred * rank);
     ensure!(pred_cb.dtype() == DType::BF16 && succ_cb.dtype() == DType::BF16);
+    ensure!(
+        pred_cb.shape().len() == 2
+            && succ_cb.shape() == pred_cb.shape()
+            && pred_cb.shape()[0] > 0
+            && pred_cb.shape()[1] == rank,
+        "selector codebooks must both be [vocab, {rank}], got {:?} and {:?}",
+        pred_cb.shape(),
+        succ_cb.shape()
+    );
+    let vocab_size = u32::try_from(pred_cb.shape()[0])?;
     ensure!(block_ids.dtype() == DType::U32 && block_ids.numel() >= 1);
     ensure!(out_tokens.dtype() == DType::U32 && out_tokens.numel() >= num_pred);
     let (dist_ids, dist_probs, dist_counts) = dists.raw_buffers();
@@ -448,6 +474,7 @@ pub fn selector_bf16(
             Param::U32(seed_hi),
             Param::U32(step0 as u32),
             Param::U32(SAMPLE_K_CAP as u32),
+            Param::U32(vocab_size),
         ],
         Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
     )

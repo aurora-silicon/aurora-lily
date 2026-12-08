@@ -233,15 +233,16 @@ struct Cli {
     #[arg(long)]
     ngram_lock: bool,
 
-    /// Draft tokens per step for speculative decoding with the checkpoint's
-    /// multi-token-prediction head (Qwen3.8-Flash-Next conversions that
-    /// include it); 0 turns the head off.
+    /// Draft tokens per step for speculative decoding (applies to the
+    /// checkpoint's built-in MTP head or to `--dflash2` when loaded); 0 turns
+    /// speculative drafting off.
     #[arg(long, default_value_t = 2)]
     mtp_drafts: usize,
 
     /// Optional DFlash2 parallel block-diffusion draft checkpoint directory
     /// (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`), replacing the checkpoint's
-    /// built-in MTP head on Qwen4-35B-A3B (default: `LILY_DFLASH2`).
+    /// built-in MTP head on Qwen4-35B-A3B (Linux Vulkan only; default:
+    /// `LILY_DFLASH2`). Disables disk-tier persistence and continuous batching.
     #[arg(long)]
     dflash2: Option<PathBuf>,
 
