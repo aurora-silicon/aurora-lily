@@ -2633,46 +2633,16 @@ impl Inkling2Model {
             let ane_wo_done = false;
 
             let cp = fp.as_pass();
-            if ane_wo_done {
-                // ANE wo + concurrent GPU tail slice already ended with a memory barrier.
-            } else if use_wo_bf16 {
-                let wo_x = sc.xb.as_ref().unwrap().view(0, &[rows, q_w])?;
-                k::gemv_cmat_bf16_sets_x3(
-                    ctx,
-                    cp,
-                    [&wo_x, &wo_x, &wo_x],
-                    &[(&layer.wo, &sc.wo_out, 0)],
-                    rows,
-                )?;
-                cp.memory_barrier()?;
-            } else {
-                linear_bx(ctx, cp, &layer.wo, &sc.attn_out, xb, &sc.wo_out, rows)?;
-                cp.memory_barrier()?;
-            }
             let attn_res =
                 if plan.block_save_idx.is_none() { Some(&sc.inp_sa) } else { None };
-            if parallel_sconv {
-                ik::short_conv_prefill(
-                    ctx,
-                    cp,
-                    &sc.wo_out,
+            #[cfg(target_os = "linux")]
+            let wo_sconv_fused = !ane_wo_done
+                && !use_wo_bf16
+                && !parallel_sconv
+                && ik::wo_sconv4_bf16_supported(
+                    &layer.wo,
+                    &sc.attn_out,
                     &layer.attn_post_conv,
-                    None,
-                    &slot_cache.attn_hist,
-                    &sc.cur,
-                    attn_res,
-                    rows,
-                    h,
-                    self.cfg.sconv_l_cache,
-                    0,
-                )?;
-            } else {
-                ik::short_conv_fused(
-                    ctx,
-                    cp,
-                    &sc.wo_out,
-                    &layer.attn_post_conv,
-                    None,
                     &slot_cache.attn_hist,
                     &sc.cur,
                     tr.map(|t| &t[2]),
@@ -2680,8 +2650,74 @@ impl Inkling2Model {
                     rows,
                     h,
                     self.cfg.sconv_l_cache,
-                    0,
+                );
+            #[cfg(not(target_os = "linux"))]
+            let wo_sconv_fused = false;
+
+            if wo_sconv_fused {
+                #[cfg(target_os = "linux")]
+                ik::wo_sconv4_bf16(
+                    ctx,
+                    cp,
+                    &sc.attn_out,
+                    &layer.wo,
+                    &layer.attn_post_conv,
+                    &slot_cache.attn_hist,
+                    &sc.cur,
+                    tr.map(|t| &t[2]),
+                    attn_res,
+                    rows,
+                    h,
                 )?;
+            } else {
+                if ane_wo_done {
+                    // ANE wo + concurrent GPU tail slice already ended with a memory barrier.
+                } else if use_wo_bf16 {
+                    let wo_x = sc.xb.as_ref().unwrap().view(0, &[rows, q_w])?;
+                    k::gemv_cmat_bf16_sets_x3(
+                        ctx,
+                        cp,
+                        [&wo_x, &wo_x, &wo_x],
+                        &[(&layer.wo, &sc.wo_out, 0)],
+                        rows,
+                    )?;
+                    cp.memory_barrier()?;
+                } else {
+                    linear_bx(ctx, cp, &layer.wo, &sc.attn_out, xb, &sc.wo_out, rows)?;
+                    cp.memory_barrier()?;
+                }
+                if parallel_sconv {
+                    ik::short_conv_prefill(
+                        ctx,
+                        cp,
+                        &sc.wo_out,
+                        &layer.attn_post_conv,
+                        None,
+                        &slot_cache.attn_hist,
+                        &sc.cur,
+                        attn_res,
+                        rows,
+                        h,
+                        self.cfg.sconv_l_cache,
+                        0,
+                    )?;
+                } else {
+                    ik::short_conv_fused(
+                        ctx,
+                        cp,
+                        &sc.wo_out,
+                        &layer.attn_post_conv,
+                        None,
+                        &slot_cache.attn_hist,
+                        &sc.cur,
+                        tr.map(|t| &t[2]),
+                        attn_res,
+                        rows,
+                        h,
+                        self.cfg.sconv_l_cache,
+                        0,
+                    )?;
+                }
             }
             if let Some(b_idx) = plan.block_save_idx {
                 ik::copy_f32(ctx, cp, &sc.inp_sa, &sc.block_bufs[b_idx], row_elems)?;

@@ -1099,6 +1099,141 @@ pub fn short_conv_traced(
     )
 }
 
+/// Whether [`wo_sconv4_bf16`] can run for this attention output projection and
+/// post-attention static short convolution (`rows in 1..=8`, `n_conv == 4`,
+/// BF16 weights with `K % 8 == 0`, F32 activations/outputs/history).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn wo_sconv4_bf16_supported(
+    w: &QWeight,
+    x: &Tensor,
+    conv_w: &Tensor,
+    history: &Tensor,
+    y: &Tensor,
+    trace: Option<&Tensor>,
+    residual: Option<&Tensor>,
+    rows: usize,
+    channels: usize,
+    n_conv: usize,
+) -> bool {
+    (1..=8).contains(&rows)
+        && n_conv == 4
+        && channels > 0
+        && w.ty == GgmlType::Bf16
+        && w.rows == channels
+        && w.cols > 0
+        && w.cols.is_multiple_of(8)
+        && w.row_bytes >= w.cols * 2
+        && w.row_bytes.is_multiple_of(4)
+        && w.t.binding().1.is_multiple_of(4)
+        && x.dtype() == DType::F32
+        && x.binding().1.is_multiple_of(4)
+        && conv_w.dtype() == DType::F32
+        && conv_w.binding().1.is_multiple_of(4)
+        && history.dtype() == DType::F32
+        && y.dtype() == DType::F32
+        && trace.is_none_or(|t| t.dtype() == DType::F32)
+        && residual.is_none_or(|r| r.dtype() == DType::F32)
+        && u32::try_from(channels).is_ok()
+        && u32::try_from(w.cols).is_ok()
+        && u32::try_from(w.row_bytes).is_ok()
+}
+
+/// Fused attention output BF16 GEMV + static post-attention `short_conv_4`
+/// (+ optional residual add + optional history trace) for `rows in 1..=8`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn wo_sconv4_bf16(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    w: &QWeight,
+    conv_w: &Tensor,
+    history: &Tensor,
+    y: &Tensor,
+    trace: Option<&Tensor>,
+    residual: Option<&Tensor>,
+    rows: usize,
+    channels: usize,
+) -> Result<()> {
+    ensure!(
+        wo_sconv4_bf16_supported(w, x, conv_w, history, y, trace, residual, rows, channels, 4),
+        "wo_sconv4_bf16 unsupported shape/dtype"
+    );
+    let need_x = rows
+        .checked_mul(w.cols)
+        .ok_or_else(|| anyhow::anyhow!("wo_sconv4_bf16 rows*K overflow"))?;
+    let need_y = rows
+        .checked_mul(channels)
+        .ok_or_else(|| anyhow::anyhow!("wo_sconv4_bf16 rows*H overflow"))?;
+    let need_w = channels
+        .checked_mul(w.row_bytes)
+        .ok_or_else(|| anyhow::anyhow!("wo_sconv4_bf16 weight bytes overflow"))?;
+    let need_cw = channels
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("wo_sconv4_bf16 conv_w overflow"))?;
+    let need_hist = channels
+        .checked_mul(3)
+        .ok_or_else(|| anyhow::anyhow!("wo_sconv4_bf16 history overflow"))?;
+    ensure!(x.numel() >= need_x, "wo_sconv4_bf16 x too small");
+    ensure!(w.t.byte_len() >= need_w, "wo_sconv4_bf16 w too small");
+    ensure!(conv_w.numel() >= need_cw, "wo_sconv4_bf16 conv_w too small");
+    ensure!(history.numel() >= need_hist, "wo_sconv4_bf16 history too small");
+    ensure!(y.numel() >= need_y, "wo_sconv4_bf16 y too small");
+    if let Some(t) = trace {
+        let need_tr = (2 + rows)
+            .checked_mul(channels)
+            .ok_or_else(|| anyhow::anyhow!("wo_sconv4_bf16 trace overflow"))?;
+        ensure!(t.numel() >= need_tr, "wo_sconv4_bf16 trace too small");
+    }
+    if let Some(r) = residual {
+        ensure!(r.numel() >= need_y, "wo_sconv4_bf16 residual too small");
+    }
+    // Enforce disjointness between writable outputs and `readonly` inputs (`x`, `w`, `conv_w`).
+    for (label, out) in [("y", y), ("history", history)]
+        .into_iter()
+        .chain(trace.map(|t| ("trace", t)))
+    {
+        crate::kernels::ensure_disjoint(out, x, &format!("wo_sconv4_bf16 {label}/x"))?;
+        crate::kernels::ensure_disjoint(out, &w.t, &format!("wo_sconv4_bf16 {label}/w"))?;
+        crate::kernels::ensure_disjoint(out, conv_w, &format!("wo_sconv4_bf16 {label}/conv_w"))?;
+    }
+    const NAMES: [&str; 8] = [
+        "inkling2_wo_sconv4_bf16_m1",
+        "inkling2_wo_sconv4_bf16_m2",
+        "inkling2_wo_sconv4_bf16_m3",
+        "inkling2_wo_sconv4_bf16_m4",
+        "inkling2_wo_sconv4_bf16_m5",
+        "inkling2_wo_sconv4_bf16_m6",
+        "inkling2_wo_sconv4_bf16_m7",
+        "inkling2_wo_sconv4_bf16_m8",
+    ];
+    let p = ctx.pipeline(NAMES[rows - 1], SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[
+            x.binding(),
+            w.t.binding(),
+            conv_w.binding(),
+            history.binding(),
+            y.binding(),
+            trace.unwrap_or(history).binding(),
+            residual.unwrap_or(y).binding(),
+        ],
+        &[
+            &u32_bytes(channels),
+            &u32_bytes(w.cols),
+            &u32_bytes(w.row_bytes),
+            &u32_bytes(usize::from(trace.is_some())),
+            &u32_bytes(usize::from(residual.is_some())),
+        ],
+        Grid::Threadgroups {
+            groups: (channels.div_ceil(16), 1, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )
+}
+
 /// Store f32 K and V (`[rows, kv_width]`) into f16 KV cache.
 #[allow(clippy::too_many_arguments)]
 pub fn kv_store(
