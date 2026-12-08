@@ -102,7 +102,10 @@ impl Qwen4ExpModel {
     /// it, nor under a fitted `--memory-limit-gb`, whose fit is one session
     /// and has no room for the batch scratch.
     pub(super) fn batch_rows(&self) -> usize {
-        if self.expert_cache_stats().is_some() || self.acquire_reserve.is_some() {
+        if self.expert_cache_stats().is_some()
+            || self.acquire_reserve.is_some()
+            || self.weights.dflash2.is_some()
+        {
             0
         } else {
             HC_FUSED_MAX_ROWS

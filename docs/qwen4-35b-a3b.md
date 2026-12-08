@@ -426,3 +426,107 @@ non-matrix-unit path) on 2026-12-03:
   acceptance, matching `--mtp-drafts 0` on greedy generation); `mmproj-BF16.gguf`
   auto-discovers and loads (0.89 GB, 27 blocks) and encodes 256×256 images in
   ~20 ms on GPU.
+
+## DFlash2 parallel block-diffusion drafter
+
+Pass `--dflash2 <DIR>` (or set `LILY_DFLASH2=<DIR>`) to `lily` or `lily-bench`
+to run an external `DFlash2DraftModel` checkpoint such as
+[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+on Qwen4-35B-A3B (`src/qwen4exp/dflash2.rs`, `src/kernels/dflash2.rs`,
+`src/kernels/vulkan/dflash2.comp`). Under a memory limit (e.g. 16–32 GB Macs or
+`--memory-limit-gb`) or with `LILY_DFLASH2_HYBRID=0`, `--dflash2` replaces the
+checkpoint's built-in `blk.40` MTP head (`1.72 GB`) to save `~1.2 GB`. On
+unconstrained loads (e.g. 64–128 GB Macs), `blk.40` stays resident alongside
+DFlash2 for reactive hybrid fallback when generation recalls prompt context
+evicted past DFlash2's 2,048-token sliding window:
+
+- **Architecture:** 5 causal sliding-window (`W = 2048`, 4096-slot power-of-two
+  KV ring, 20.0 MiB/session) GQA + SwiGLU layers wrapped with 2-tap grouped
+  dynamic causal convolutions, tapping the trunk's mixed attention inputs
+  entering layers `[20, 24, 28, 32, 36]` (`target_layer_ids = [19, 23, 27, 31, 35]`),
+  followed by target `lm_head`, exact row-wise top-16, and the rank-256 bilinear
+  Markov candidate selector (supporting both greedy and exact Leviathan–Chen
+  `T > 0` speculative sampling with a bit-31 RNG namespace disjoint from target
+  and `blk.40` MTP draws).
+- **Hybrid DFlash2 ↔ MTP switching (`HybridDrafter`):** On unconstrained loads
+  when `blk.40` is present (`LILY_DFLASH2_HYBRID=0` disables), prefill populates
+  both `mtp_catch_up` and DFlash2's trailing 2K ring, and each verify step
+  keeps the inactive drafter's cache warm (`mtp_block_caches`, ~0.13 ms/step
+  while DFlash2 drafts; `materialize_ctx` while MTP drafts). Every generation
+  starts on DFlash2 and stays on DFlash2 while `pos <= 2048`. Past `pos = 2048`,
+  if DFlash2's rolling accepted drafts/step drops below `1.35` over ≥8 neural
+  steps (`DECAY = 0.88`), the switcher probes `blk.40` MTP for 6 steps and
+  locks onto whichever drafter achieves higher measured `tok/s` (≥3% win) with
+  a 24-step cooldown. Plain-decode (`--drafts 0`) stretches invalidate `blk.40`
+  fallback on that state until reset.
+- **Footprint & quantization:** `514.2 MiB` resident for DFlash2 by default
+  (packs layer dense weights, `fc`, `conv.kernel_projection`, and
+  `selector.hidden_projection` to `Q8_0` on load; `753.7 MiB` in BF16 with
+  `LILY_DFLASH2_Q8=0`), plus `1.72 GB` for `blk.40` when hybrid mode is active.
+  Draft `lm_head` uses the narrow 98K head (`DRAFT_LOW_ROWS` + special tokens,
+  widening automatically via `DraftVocab` on non-ASCII tokens;
+  `LILY_DRAFT_HEAD=full` disables), and `topk16_f32` skips the `-inf` gap
+  (`49` vs `122` workgroups). Cumulative selector-confidence gating
+  (`gate_dflash2_proposals`) trims low-confidence verify rows when the trunk
+  runs exact-F32 `m = 1..=8` G16 kernels (`LILY_DRAFT_GATE=0` disables); when
+  active, `LanguageModel::self_gating_drafts` skips outer `AdaptiveDepth`
+  throttling so neural drafting steps propose at `max_k` (outside verbatim
+  `ContextCopy` streaks that skip neural drafting) while the cumulative gate
+  picks the per-step verify depth. All 11 custom GLSL kernels use
+  `LILY_BF16_BITS` with zero `BFloat16TypeKHR` or `CooperativeMatrixKHR`
+  capabilities.
+- **Platform & server notes:** Currently Linux Vulkan only (no Metal MSL
+  shaders yet; macOS rejects `--dflash2` at load time). Sessions with DFlash2
+  do not persist to the disk tier and serve single-stream (`--max-batch` is
+  clamped to 1) while the sliding KV ring is active.
+- **Measured on `ewb-m5` (16" M5 Max 128 GB, Linux `7.3.0-daily8+`, `UD-Q8_K_XL`
+  with Dec 7 grafted MTP, 2026-12-08, rebased on `7d12e07`, stock defaults:
+  `DRAFT_GATE` + `self_gating_drafts` + `ContextCopy` + hybrid MTP ON, fans
+  maxed):**
+  - GSM8K 73p/512d greedy (`d=5`): **170.9 tok/s** hybrid (**173.3 tok/s** pure
+    DFlash2, `71.0%` acc) vs **155.8 tok/s** Dec 7 MTP (**+9.7–11.2%**) and
+    **86.6 tok/s** plain decode (**1.97–2.00×**); exact greedy digest match
+    (`4fc4dcfb0aee8fae`).
+  - Coding chat (Rust LRU) 61p/512d (`d=5`, pure DFlash2): **141.1 tok/s**
+    greedy (`64.8%` acc) vs **130.7 tok/s** Dec 7 MTP (**+8.0%**, exact digest
+    `7890cc57bf3bfb0d`); **151.6 tok/s** sampled (`T=1.0, top_k=20,
+    top_p=0.95`, `70.5%` acc) vs **122.6 tok/s** Dec 7 MTP (**+23.7%**).
+  - Fixed-prompt Python continuation (`lily-bench`, `d=5`, greedy, bit-exact):
+    - `1024p/128d` (`SUM1K`): **173.9 tok/s** (`79.6%` acc) vs **156.3 tok/s**
+      Dec 7 MTP (**+11.3%**).
+    - `8192p/128d` raw continuation (`PY8K`): **197.8 tok/s** hybrid / **198.0**
+      pure DFlash2 (`82.4%` acc, digest `ca47cea135eb91b8`) vs **178.6 tok/s**
+      Dec 7 MTP (**+10.8%**, zero false switch).
+  - Exact-oMLX `code_python.txt` live HTTP benchmark (`max_tokens=128`,
+    `ignore_eos=true`, fresh UUID prefixes, `1K / 4K / 8K`, stock server
+    defaults):
+    - `pp1024` (`d=5`): hybrid **167.2** greedy / **171.2** sampled tok/s
+      (pure DFlash2 `176.6` / `152.3`) vs Dec 7 MTP `144.9` / `152.6` tok/s
+      (**+15.4% / +12.2%**).
+    - `pp8192` greedy (`d=5`): hybrid **149.7 tok/s** (pure DFlash2 `144.9`)
+      vs Dec 7 MTP `145.4 tok/s` (**+3.0%**).
+    - Identical-prompt 256-token `pp4096` / `pp8192` chat summarization
+      (evicted prefix recall, bit-exact SHA-256 across all 3 modes including
+      mid-generation DFlash2 ↔ MTP transitions): hybrid recovers **`143.6 → 152.5 tok/s`**
+      on `pp4096 top0` (`157.2` MTP), **`153.4`** on `pp4096 off50k` (`151.2`
+      MTP), and **`133.8 → 145.5 tok/s`** on `pp8192 off50k` (`147.0` MTP).
+      Overriding `sliding_window` above the configured `2048` to `4096` or
+      `8192` reduced measured acceptance (`66.5% → 49.8% / 46.7%` at `pp4096`,
+      `61.5% → 52.8% / 51.1%` at `pp8192`), which is why hybrid fallback to
+      full-context QSA `blk.40` is used instead.
+  - `lily-bench --dflash2 <DIR>` defaults `--drafts` to `5` (and rejects
+    explicit `--drafts 0`); pass `--mtp-drafts` / `--drafts` explicitly to
+    override depth.
+  - Draft pass cost at `pp4096` (full 2048-token sliding ring, batched
+    3-dispatch rollback, GQA-8 shared-KV tiled attention, fused
+    `conv_add_rmsnorm`, concurrent 5-layer `materialize_ctx`, narrow 98K LM
+    head + gap-skipping `topk16`): **`2.28 ms`** (`92` dispatches) at `m=6`,
+    **`1.85 ms`** at `m=4`, **`1.46 ms`** at `m=2` (down from `2.89 ms` /
+    `162` dispatches at `61p`).
+
+```sh
+./target/release/lily \
+  --model ~/models/Qwen4-35B-A3B-GGUF/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
+  --dflash2 ~/models/Qwen4-35B-A3B-Dflash2 \
+  --mtp-drafts 5
+```

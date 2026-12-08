@@ -46,8 +46,12 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     ngram_preload: bool,
     /// Draft tokens per step: measures speculative decoding through the
-    /// checkpoint's draft head instead of the pipelined one-token loop.
-    #[arg(long, default_value_t = 0)]
+    /// checkpoint's draft head (or `--dflash2`) instead of the pipelined
+    /// one-token loop. Defaults to 0, or 5 when `--dflash2` / `LILY_DFLASH2`
+    /// is set.
+    #[arg(long = "drafts")]
+    drafts_arg: Option<usize>,
+    #[arg(skip)]
     drafts: usize,
     /// Element format of the attention K/V caches (`bf16` or `q8`).
     #[arg(long, default_value = "q8")]
@@ -114,6 +118,12 @@ struct Cli {
     /// With `--tail-len`: the chunks measured.
     #[arg(long, default_value_t = 5)]
     tails: usize,
+    /// Optional DFlash2 parallel block-diffusion draft checkpoint directory
+    /// (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`) for Qwen4-35B-A3B (default:
+    /// `LILY_DFLASH2`; keeps `blk.40` MTP resident for hybrid fallback on
+    /// unconstrained loads unless `LILY_DFLASH2_HYBRID=0`).
+    #[arg(long)]
+    dflash2: Option<PathBuf>,
     #[arg(long)]
     json_out: PathBuf,
 }
@@ -206,7 +216,17 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    let dflash2_active = cli.dflash2.is_some()
+        || std::env::var_os("LILY_DFLASH2").is_some_and(|v| !v.is_empty());
+    cli.drafts = match cli.drafts_arg {
+        Some(0) if cli.dflash2.is_some() => {
+            anyhow::bail!("--dflash2 requires a nonzero --drafts count")
+        }
+        Some(n) => n,
+        None if dflash2_active => 5,
+        None => 0,
+    };
     if let Some(tail) = cli.tail_len {
         // Before the model loads: a bad length fails as an argument error.
         tail_total(&cli, tail)?;
@@ -474,6 +494,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
         &cli.model,
         &LoadOptions {
             mtp_drafts: cli.drafts,
+            dflash2: cli.dflash2.clone(),
             memory_limit: lily::engine::memory_limit_bytes(
                 cli.memory_limit_gb,
                 cli.memory_gb,

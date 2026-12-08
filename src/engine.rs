@@ -387,6 +387,10 @@ pub struct LoadOptions {
     /// EmbeddingGemma 2). `None` auto-discovers beside the model when
     /// `vision == VisionMode::Auto`.
     pub mmproj: Option<std::path::PathBuf>,
+    /// Optional DFlash2 parallel block-diffusion draft checkpoint directory
+    /// (`--dflash2`; `LILY_DFLASH2` when `None`), replacing the checkpoint's
+    /// built-in MTP head on Qwen4-35B-A3B.
+    pub dflash2: Option<std::path::PathBuf>,
     /// Snapshots one server session may hold: its prompt checkpoints, plus
     /// its decode checkpoints when those are on. Gemma 4 fits the context
     /// of `memory_limit` around them; `None` (the bench, the tools) means
@@ -1097,6 +1101,40 @@ pub trait LanguageModel: Sized {
     ) -> Result<()> {
         anyhow::bail!("this model does not support sampled ContextCopy drafts")
     }
+
+    /// Whether this model currently adapts verify depth per step from draft
+    /// confidence (e.g. DFlash2 cumulative-probability gating), so speculative
+    /// generation should draft at `max_k` instead of double-throttling the
+    /// draft block with `AdaptiveDepth`.
+    fn self_gating_drafts(&self, _state: &Self::State, _drafts: usize) -> bool {
+        false
+    }
+
+    /// Optional per-step telemetry hook called after each completed speculative
+    /// step (`proposed` drafts verified, `accepted` confirmed, taking `step_ms`
+    /// milliseconds; `from_copy` distinguishes context-copy steps). Used by
+    /// hybrid DFlash2/MTP sessions to switch drafters reactively.
+    fn observe_spec_step(
+        &self,
+        _state: &mut Self::State,
+        _max_drafts: usize,
+        _proposed: usize,
+        _accepted: usize,
+        _step_ms: f64,
+        _from_copy: bool,
+    ) {
+    }
+
+    /// Resets per-generation speculative draft RNG state at the start of a new
+    /// request ([`crate::generate::Generator::begin`] or standalone
+    /// [`crate::generate::speculate`] / [`crate::generate::speculate_with_prompt`]),
+    /// before any initial or chained draft draw. Cached or checkpoint-restored
+    /// sessions therefore replay deterministically from counter 0 regardless of
+    /// how many tokens an initial thinking-control action emits, while
+    /// mid-generation resumes ([`crate::generate::Generator::resume`]) and
+    /// restarts stay monotonic. Models without stateful draft RNG keep this
+    /// default no-op.
+    fn reset_draft_rng(&self, _state: &mut Self::State) {}
 
     /// The first proposals of a request: up to `drafts` tokens following
     /// `first`, the token the prefill drew, proposed under the request's

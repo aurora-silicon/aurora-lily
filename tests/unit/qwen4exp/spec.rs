@@ -402,3 +402,19 @@ fn the_draft_vocabulary_ignores_how_the_prompt_was_fed() {
     plain.note(0, &[5, 248_044, 98_303]);
     assert!(!plain.wide(3));
 }
+
+#[test]
+fn gate_dflash2_proposals_scales_with_cumulative_confidence() {
+    let toks = vec![10, 20, 30, 40, 50];
+    // High confidence across all 5 slots keeps the full chain.
+    assert_eq!(
+        gate_dflash2_proposals(toks.clone(), &[0.99, 0.98, 0.97, 0.96, 0.95]),
+        toks
+    );
+    // Mid-chain drop truncates where expected tokens/ms peaks.
+    let mid = gate_dflash2_proposals(toks.clone(), &[0.95, 0.90, 0.25, 0.90, 0.90]);
+    assert_eq!(mid, vec![10, 20]);
+    // Low confidence from slot 0 still keeps at least 1 proposal.
+    let low = gate_dflash2_proposals(toks.clone(), &[0.20, 0.20, 0.20, 0.20, 0.20]);
+    assert_eq!(low, vec![10]);
+}

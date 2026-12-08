@@ -8,6 +8,7 @@
 pub mod ane_prefill;
 pub mod cache_replay;
 pub mod config;
+pub mod dflash2;
 pub mod embed;
 pub mod expert_cache;
 pub mod expert_prefetch;

@@ -304,6 +304,9 @@ pub struct ServeOptions {
     pub ngram_lock: bool,
     /// Draft tokens per speculative step (0 disables the draft head).
     pub mtp_drafts: usize,
+    /// Optional DFlash2 parallel block-diffusion draft checkpoint directory
+    /// (`--dflash2`; `LILY_DFLASH2` when `None`).
+    pub dflash2: Option<std::path::PathBuf>,
     /// The most the process should take, in bytes (`--memory-limit-gb`;
     /// `None`: planned from the machine's memory alone).
     pub memory_limit: Option<u64>,
@@ -1068,6 +1071,7 @@ impl<M: LanguageModel> Engine<M> {
                 ngram_storage: options.ngram_storage,
                 ngram_checkpoint: options.ngram_checkpoint.clone(),
                 mmproj: options.mmproj.clone(),
+                dflash2: options.dflash2.clone(),
                 mtp_drafts: options.mtp_drafts,
                 vision: options.vision,
                 expert_slots: None,
@@ -1847,6 +1851,33 @@ fn warm_up<M: LanguageModel>(
                  reserve is off by that much",
                 with_one - live
             );
+        }
+    }
+    // Compile speculative drafting and verification pipelines at startup so
+    // the first live request does not absorb cold shader compilation.
+    if model.max_drafts() > 0 {
+        let warm_k = model.max_drafts().min(3);
+        let init_drafts = model.draft_initial(
+            ctx,
+            &mut state,
+            scratch,
+            1,
+            warm_k,
+            &greedy,
+            1,
+        )?;
+        if !init_drafts.is_empty() {
+            let (_sampled, pending) = model.verify(
+                ctx,
+                &mut state,
+                scratch,
+                1,
+                &init_drafts,
+                &greedy,
+                1,
+                warm_k,
+            )?;
+            model.finish_speculation(ctx, &mut state, scratch, 0, false, pending)?;
         }
     }
     let (built, build_secs) = ctx.build_stats();

@@ -2129,12 +2129,14 @@ pub fn load(
     mmproj_path: Option<&Path>,
     memory_limit: Option<u64>,
     session_context: Option<SessionContext>,
+    dflash2_budget: Option<(u64, u64)>,
 ) -> Result<ModelWeights> {
     crate::instance::acquire()?;
     let recording = ctx.record_buffers()?;
     let g = Gguf::open(path)?;
     validate_schema(&g, config, with_mtp)?;
     let loads_mtp = with_mtp && config.mtp.is_some();
+    let loads_draft_embed = loads_mtp || dflash2_budget.is_some();
     let first_unused = config.num_hidden_layers + usize::from(loads_mtp);
     // The n-gram table source is checked before anything is mapped.
     let mut table = match &config.ple {
@@ -2153,15 +2155,19 @@ pub fn load(
 
     // Reserve room for at least a usable session alongside resident weights
     // and the expert slab so `fit_context` succeeds with comfortable context.
+    let dflash2_fixed_bytes = dflash2_budget.map_or(0u64, |(fixed, _)| fixed);
+    let dflash2_ring_bytes = dflash2_budget.map_or(0u64, |(_, ring)| ring);
+    let default_checkpoints = crate::serve::CHECKPOINTS_PER_SESSION
+        + crate::serve::DECODE_CHECKPOINTS_PER_SESSION;
     let default_session_ctx = 16384.min(config.max_position_embeddings);
     let default_session = super::model::session_bytes(
         config,
         loads_mtp,
         crate::kernels::attention::KvFormat::Q8,
         default_session_ctx,
-        crate::serve::CHECKPOINTS_PER_SESSION
-            + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
-    )?;
+        default_checkpoints,
+    )?
+    .saturating_add(dflash2_ring_bytes.saturating_mul(1 + default_checkpoints as u64));
     let plan_session = match session_context {
         Some(s) => super::model::session_bytes(
             config,
@@ -2170,6 +2176,7 @@ pub fn load(
             s.max_seq,
             s.checkpoints,
         )?
+        .saturating_add(dflash2_ring_bytes.saturating_mul(1 + s.checkpoints as u64))
         .min(default_session.max(512 << 20)),
         None => default_session,
     };
@@ -2192,8 +2199,9 @@ pub fn load(
         .unwrap_or(0);
     let scratch_reserve = gguf_scratch_reserve(config, ctx.matrix_units());
     let base_resident_bytes =
-        gguf_resident_bytes(&g, config, first_unused, paged, loads_mtp)
-            .saturating_add(vision_bytes);
+        gguf_resident_bytes(&g, config, first_unused, paged, loads_draft_embed)
+            .saturating_add(vision_bytes)
+            .saturating_add(dflash2_fixed_bytes);
 
     // Load ANE prefill programs before planning/allocating the GGUF expert
     // slab so imported ANE dma-buf surfaces are accounted for in both the
@@ -2587,7 +2595,7 @@ pub fn load(
         // The draft head's resident rows (its narrow LM head's ids), only
         // when it is loaded: nothing else reads them. Without it
         // `embed_tokens` holds no rows at all.
-        let parts = if loads_mtp {
+        let parts = if loads_draft_embed {
             let (low, spec) =
                 (super::spec::DRAFT_LOW_ROWS, super::spec::DRAFT_SPECIAL_FROM);
             let mut rows = table.read_rows(0, low)?;
@@ -2649,6 +2657,7 @@ pub fn load(
         final_mixer,
         layers,
         mtp,
+        dflash2: None,
         vision,
         expert_cache,
         #[cfg(target_os = "linux")]

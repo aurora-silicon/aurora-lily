@@ -266,6 +266,7 @@ pub fn speculate<M: LanguageModel>(
     is_stop: &dyn Fn(u32) -> bool,
     on_token: &mut dyn FnMut(u32) -> Result<bool>,
 ) -> Result<Speculated> {
+    model.reset_draft_rng(state);
     speculate_checkpointed(
         ctx, model, state, scratch, params, drafts, max_tokens, tokens, None, is_stop,
         None, None, on_token,
@@ -288,6 +289,7 @@ pub fn speculate_with_prompt<M: LanguageModel>(
     is_stop: &dyn Fn(u32) -> bool,
     on_token: &mut dyn FnMut(u32) -> Result<bool>,
 ) -> Result<Speculated> {
+    model.reset_draft_rng(state);
     speculate_checkpointed(
         ctx,
         model,
@@ -368,7 +370,8 @@ fn speculate_checkpointed<M: LanguageModel>(
         .checked_sub(tokens.len() - 1)
         .ok_or_else(|| anyhow::anyhow!("speculation from a state behind its draws"))?;
     let (mut drafted, mut accepted) = (0usize, 0usize);
-    let init_k = adaptive.depth();
+    let mut proposals_self_gated = model.self_gating_drafts(state, max_k);
+    let init_k = if proposals_self_gated { max_k } else { adaptive.depth() };
     let mtp_init =
         model.draft_initial(ctx, state, scratch, last, init_k, params, tokens.len())?;
     let (mut proposals, mut used_copy) = copy_drafter.merge_with_alpha(
@@ -385,8 +388,11 @@ fn speculate_checkpointed<M: LanguageModel>(
         if used_copy && !greedy {
             model.set_copy_draft_dists(scratch, &proposals)?;
         }
+        let next_self_gated = model.self_gating_drafts(state, max_k);
         let next_k = if used_copy && copy_drafter.in_verbatim_streak() {
             0
+        } else if next_self_gated {
+            max_k
         } else {
             adaptive.depth()
         };
@@ -471,7 +477,8 @@ fn speculate_checkpointed<M: LanguageModel>(
             }
             copy_drafter.ingest(&group);
             let last = *tokens.last().expect("an inserted group is never empty");
-            let k = adaptive.depth();
+            proposals_self_gated = model.self_gating_drafts(state, max_k);
+            let k = if proposals_self_gated { max_k } else { adaptive.depth() };
             let mtp = model.draft_initial(
                 ctx,
                 state,
@@ -508,11 +515,27 @@ fn speculate_checkpointed<M: LanguageModel>(
                     model
                         .finish_speculation(ctx, state, scratch, kept, false, draft)?;
                     let step_ms = step_started.elapsed().as_secs_f64() * 1e3;
-                    let k = if !used_copy {
-                        adaptive.observe(proposed_len, kept, step_ms)
-                    } else {
-                        adaptive.depth()
-                    };
+                    if !used_copy {
+                        if proposals_self_gated {
+                            adaptive.observe_alpha_only(proposed_len, kept, false);
+                        } else {
+                            adaptive.observe(proposed_len, kept, step_ms);
+                        }
+                    }
+                    model.observe_spec_step(
+                        state,
+                        max_k,
+                        proposed_len,
+                        kept,
+                        step_ms,
+                        used_copy,
+                    );
+                    let now_self_gated = model.self_gating_drafts(state, max_k);
+                    if proposals_self_gated && !now_self_gated {
+                        adaptive.reset_for_drafter_switch();
+                    }
+                    proposals_self_gated = now_self_gated;
+                    let k = if proposals_self_gated { max_k } else { adaptive.depth() };
                     ensure!(
                         state.pos() == rest,
                         "speculation came to rest at {} instead of {rest}",
@@ -543,9 +566,29 @@ fn speculate_checkpointed<M: LanguageModel>(
                     model.finish_speculation(ctx, state, scratch, kept, true, draft)?;
                 let step_ms = step_started.elapsed().as_secs_f64() * 1e3;
                 if !used_copy {
-                    adaptive.observe(proposed_len, kept, step_ms);
+                    if proposals_self_gated {
+                        adaptive.observe_alpha_only(proposed_len, kept, false);
+                    } else {
+                        adaptive.observe(proposed_len, kept, step_ms);
+                    }
                 }
-                let target_k = adaptive.depth();
+                model.observe_spec_step(
+                    state,
+                    max_k,
+                    proposed_len,
+                    kept,
+                    step_ms,
+                    used_copy,
+                );
+                let now_self_gated = model.self_gating_drafts(state, max_k);
+                if next_self_gated && !now_self_gated {
+                    adaptive.reset_for_drafter_switch();
+                }
+                // `mtp` was drafted by `verify`'s follow-up pass (`next_self_gated`);
+                // if `next_k == 0` falls through to `draft_initial` below, re-read
+                // the updated drafter state for `fresh`.
+                let mut next_proposals_self_gated = next_self_gated;
+                let target_k = if now_self_gated { max_k } else { adaptive.depth() };
                 let (next_proposals, next_used_copy) = copy_drafter.merge_with_alpha(
                     &mtp,
                     target_k,
@@ -554,18 +597,21 @@ fn speculate_checkpointed<M: LanguageModel>(
                     greedy,
                 );
                 if next_k == 0 && next_proposals.is_empty() {
+                    next_proposals_self_gated = model.self_gating_drafts(state, max_k);
+                    let fresh_k =
+                        if next_proposals_self_gated { max_k } else { adaptive.depth() };
                     let fresh = model.draft_initial(
                         ctx,
                         state,
                         scratch,
                         sampled[kept],
-                        target_k,
+                        fresh_k,
                         params,
                         tokens.len(),
                     )?;
                     (proposals, used_copy) = copy_drafter.merge_with_alpha(
                         &fresh,
-                        target_k,
+                        fresh_k,
                         max_copy,
                         adaptive.alpha(),
                         greedy,
@@ -573,6 +619,7 @@ fn speculate_checkpointed<M: LanguageModel>(
                 } else {
                     (proposals, used_copy) = (next_proposals, next_used_copy);
                 }
+                proposals_self_gated = next_proposals_self_gated;
             }
         }
     }
@@ -651,6 +698,7 @@ impl Generator {
     ) -> Result<u32> {
         ensure!(!prompt_ids.is_empty(), "empty prompt");
         scratch.begin_request();
+        model.reset_draft_rng(state);
         model.prefill(
             ctx,
             state,

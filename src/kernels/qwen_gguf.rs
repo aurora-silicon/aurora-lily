@@ -35,6 +35,12 @@ fn g16_kernels_enabled() -> bool {
         .get_or_init(|| std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0"))
 }
 
+/// Whether the exact-F32 G16 verify kernels (`qg_g16_gemv_*` and
+/// `qg_g16_moe_*`) are enabled regardless of matrix-unit availability.
+pub(crate) fn g16_verify_enabled() -> bool {
+    g16_kernels_enabled() && !old_moe()
+}
+
 /// Whether the G16 MoE kernels (gather, verify-grouped, and row-invariant
 /// draft gating) are active: requires [`use_g16_kernels`] and not
 /// `LILY_QG_MOE=old`.

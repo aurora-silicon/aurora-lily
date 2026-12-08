@@ -162,11 +162,43 @@ pub(super) fn draft_gate_env() -> bool {
         && std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0")
 }
 
-/// The proposals the gate keeps of `tokens` drawn with `probs`.
+/// The proposals the gate keeps of `tokens` drawn with `probs` (MTP head).
 fn gate_proposals(mut tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
     let keep =
         probs.iter().zip(DRAFT_MIN_PROB).take_while(|(p, min)| **p >= *min).count();
     tokens.truncate(keep);
+    tokens
+}
+
+/// Optimal per-step verify truncation for DFlash2 using cumulative selector
+/// confidence `cum_p[j] = prod_{i<=j} (0.85 * probs[i])` against the measured
+/// linear verify cost `1 + 0.16 * k` (`m = 2..=6` on M5 Max Qwen4: 15.3, 17.4,
+/// 19.5, 21.9, 24.0 ms). Unlike MTP's full-vocab softmax, DFlash2's selector
+/// normalizes over the top-K candidates (`K = 16`), so the `0.85` calibration
+/// factor maps top-K peakedness to expected target acceptance while cumulative
+/// probability accounts for chain rejection before slot `j`.
+fn gate_dflash2_proposals(mut tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
+    if tokens.len() <= 1 || probs.is_empty() {
+        return tokens;
+    }
+    const CAL: f32 = 0.85;
+    const SLOPE: f32 = 0.16;
+    let n = tokens.len().min(probs.len());
+    let mut cum_p = 1.0f32;
+    let mut exp_tok = 1.0f32;
+    let mut best_k = 1usize;
+    let mut best_score = 0.0f32;
+    for (i, &p) in probs[..n].iter().enumerate() {
+        let k = i + 1;
+        cum_p *= (p.clamp(0.0, 1.0) * CAL).min(1.0);
+        exp_tok += cum_p;
+        let score = exp_tok / (1.0 + SLOPE * (k as f32));
+        if k == 1 || score > best_score {
+            best_score = score;
+            best_k = k;
+        }
+    }
+    tokens.truncate(best_k);
     tokens
 }
 
@@ -268,9 +300,25 @@ impl Qwen4ExpModel {
     /// when every trunk layer stays on exact-F32 `m = 1..=8` kernels
     /// (`g16_wide_row_invariant`).
     /// `LILY_DRAFT_GATE=force` overrides this check on Linux for benchmarking.
-    fn draft_gated(&self, drafts: usize) -> bool {
+    /// Whether the draft gate drops proposals for the selected drafter
+    /// (`use_dflash2 = true` for DFlash2 cumulative gating, `false` for `blk.40`
+    /// MTP `DRAFT_MIN_PROB` gating).
+    /// `LILY_DRAFT_GATE=force` overrides this check on Linux for benchmarking.
+    pub(super) fn draft_gated_for(&self, drafts: usize, use_dflash2: bool) -> bool {
         if std::env::var("LILY_DRAFT_GATE").is_ok_and(|v| v == "force") {
             return cfg!(target_os = "linux");
+        }
+        if use_dflash2 {
+            let max_rows = if self.dflash2_wide_row_invariant {
+                crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
+            } else {
+                super::model::GATED_PREFILL_ROWS
+            };
+            return self.draft_gate
+                && drafts < max_rows
+                && (self.config.gguf_down_cols.is_none()
+                    || self.g16_row_invariant
+                    || self.dflash2_wide_row_invariant);
         }
         let max_rows = if self.g16_wide_row_invariant {
             crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
@@ -280,6 +328,10 @@ impl Qwen4ExpModel {
         self.draft_gate
             && drafts < max_rows
             && (self.config.gguf_down_cols.is_none() || self.g16_row_invariant)
+    }
+
+    fn has_drafter(&self) -> bool {
+        self.weights.mtp.is_some() || self.weights.dflash2.is_some()
     }
 
     /// Whether drafts from `state` take the draft head's whole LM head.
@@ -295,15 +347,15 @@ impl Qwen4ExpModel {
         self.draft_gate = gate && cfg!(target_os = "linux");
     }
 
-    /// Neural MTP draft tokens per step, or 0 without the head.
+    /// Neural draft tokens per step (MTP or DFlash2), or 0 without a drafter.
     pub fn max_drafts(&self) -> usize {
-        if self.weights.mtp.is_some() { self.spec_max_drafts } else { 0 }
+        if self.has_drafter() { self.spec_max_drafts } else { 0 }
     }
 
     /// Maximum draft tokens a single `verify` pass accepts (widens to 15 on
     /// full-resident machines for 16-row `ContextCopy` windows).
     pub fn verify_max_drafts(&self) -> usize {
-        if self.weights.mtp.is_some() { self.verify_max_drafts } else { 0 }
+        if self.has_drafter() { self.verify_max_drafts } else { 0 }
     }
 
     /// Makes room for a verify pass of `m` rows plus the draft pass after it.
@@ -338,10 +390,7 @@ impl Qwen4ExpModel {
             "{} drafts exceed {verify_limit}",
             drafts.len()
         );
-        ensure!(
-            s.spec.is_some() && self.weights.mtp.is_some(),
-            "verify without a draft head"
-        );
+        ensure!(s.spec.is_some() && self.has_drafter(), "verify without a draft head");
         mark("verify");
         let mut tokens = Vec::with_capacity(drafts.len() + 1);
         tokens.push(pending);
@@ -388,22 +437,79 @@ impl Qwen4ExpModel {
         }
         state.conv_slot = 1 - state.conv_slot;
         // The draft pass follows on the queue; the GPU reads the accepted
-        // count itself.
-        let draft = self
-            .encode_draft_selected(
-                ctx,
-                state,
-                s,
-                pos_before,
-                pending,
-                m,
-                chain,
-                params,
-                step0 + m,
-            )?
-            .commit()?;
-        mark("committed");
-        let done = committed.wait_retain_polled()?;
+        // count itself. Under paged embeddings, only break pipelining to page
+        // the exact anchor row when `draft_vocab` is already wide (active
+        // CJK/non-ASCII text outside `[0, DRAFT_LOW_ROWS) ∪ [DRAFT_SPECIAL_FROM, ..)`),
+        // keeping zero-bubble verify→draft overlap for narrow-vocab text.
+        let verified_dflash2 = state.last_draft_dflash2;
+        let drafted_dflash2 = state.use_dflash2();
+        let (done, sampled, draft) = if drafted_dflash2
+            && let (Some(df), Some(paged)) =
+                (&self.weights.dflash2, &self.weights.embed_paged)
+            && state.draft_vocab.wide(pos_before)
+        {
+            mark("committed");
+            let done = committed.wait_retain_polled()?;
+            let sampled =
+                s.spec.as_ref().expect("spec scratch").verify_tokens.to_u32()?[..m]
+                    .to_vec();
+            if chain > 0 {
+                let gpu_accepted = sampled
+                    .iter()
+                    .zip(&tokens[1..])
+                    .take_while(|(draw, draft)| draw == draft)
+                    .count();
+                let dsc = s
+                    .dflash2
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
+                let block_len = chain + 1;
+                let mut block_ids_host = vec![df.config.mask_token_id; block_len];
+                block_ids_host[0] = sampled[gpu_accepted];
+                dsc.block_ids
+                    .view(0, &[block_len])?
+                    .write_bytes(bytemuck::cast_slice(&block_ids_host))?;
+                paged.fill(
+                    &block_ids_host,
+                    &dsc.x.view(0, &[block_len, self.config.hidden_size])?,
+                )?;
+            }
+            let draft = self
+                .encode_dflash2_selected(
+                    ctx, state, s, pos_before, pending, m, chain, params, true,
+                )?
+                .commit()?;
+            (done, sampled, draft)
+        } else {
+            let draft_pass = if drafted_dflash2 {
+                self.encode_dflash2_selected(
+                    ctx, state, s, pos_before, pending, m, chain, params, false,
+                )?
+            } else {
+                let mtp_draw0 = match &state.hybrid {
+                    Some(h) => h.next_mtp_rng_step(chain),
+                    None => step0 + m,
+                };
+                self.encode_draft_selected(
+                    ctx,
+                    state,
+                    s,
+                    pos_before,
+                    pending,
+                    m,
+                    chain,
+                    params,
+                    mtp_draw0,
+                )?
+            };
+            let draft = draft_pass.commit()?;
+            mark("committed");
+            let done = committed.wait_retain_polled()?;
+            let sampled =
+                s.spec.as_ref().expect("spec scratch").verify_tokens.to_u32()?[..m]
+                    .to_vec();
+            (done, sampled, draft)
+        };
         let verify_gpu_end = if profiling() {
             let t = done.timing()?;
             let gap = DRAFT_GPU_END
@@ -419,9 +525,6 @@ impl Qwen4ExpModel {
         } else {
             None
         };
-        let sampled = s.spec.as_ref().expect("spec scratch").verify_tokens.to_u32()?
-            [..m]
-            .to_vec();
         mark("verified");
         state.spec = Some(SpecPending {
             pos_before,
@@ -430,6 +533,8 @@ impl Qwen4ExpModel {
             sampled: sampled.clone(),
             uses_penalties: params.uses_penalties(),
             chain,
+            verified_dflash2,
+            drafted_dflash2,
             verify_gpu_end,
         });
         Ok((sampled, draft))
@@ -476,6 +581,8 @@ impl Qwen4ExpModel {
         // rejected rows' draws. (The running draft pass never touches the
         // counts: its draws are greedy.)
         state.pos = pending.pos_before + accepted + 1;
+        state.last_verified_dflash2 = pending.verified_dflash2;
+        state.last_draft_dflash2 = pending.drafted_dflash2;
         if let (Some(pst), Some(before)) = (&mut state.ple, pending.hist_before) {
             pst.hist = NgramHasher::advance(before, &pending.tokens[..=accepted]);
         }
@@ -494,29 +601,35 @@ impl Qwen4ExpModel {
                 // The draft pass rolled back to the GPU's count; roll back
                 // further to the engine's.
                 let s = &*s;
-                let capacity = s
-                    .prefill
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
-                let wide = self.config.hc_width();
-                let hidden = capacity.hyper.view(0, &[1, wide])?;
-                let keep = capacity.hyper.view(accepted * wide, &[wide])?;
-                self.encode_draft(
-                    ctx,
-                    state,
-                    s,
-                    &hidden,
-                    0,
-                    0,
-                    pending.pos_before,
-                    Some(&keep),
-                    Some((accepted, m)),
-                    0,
-                    &SamplingParams::greedy(),
-                    0,
-                )?
-                .commit()?
-                .wait()?;
+                if pending.drafted_dflash2 || self.weights.mtp.is_none() {
+                    self.encode_trunk_rollback_only(ctx, state, s, accepted, m)?
+                        .commit()?
+                        .wait()?;
+                } else {
+                    let capacity = s
+                        .prefill
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+                    let wide = self.config.hc_width();
+                    let hidden = capacity.hyper.view(0, &[1, wide])?;
+                    let keep = capacity.hyper.view(accepted * wide, &[wide])?;
+                    self.encode_draft(
+                        ctx,
+                        state,
+                        s,
+                        &hidden,
+                        0,
+                        0,
+                        pending.pos_before,
+                        Some(&keep),
+                        Some((accepted, m)),
+                        0,
+                        &SamplingParams::greedy(),
+                        0,
+                    )?
+                    .commit()?
+                    .wait()?;
+                }
             }
             Vec::new()
         } else {
@@ -531,7 +644,16 @@ impl Qwen4ExpModel {
                 Vec::new()
             } else {
                 #[cfg(target_os = "linux")]
-                self.encode_verify_ahead(ctx, state, s, chain, accepted + 1, &draft)?;
+                self.encode_verify_ahead(
+                    ctx,
+                    state,
+                    s,
+                    chain,
+                    accepted + 1,
+                    m,
+                    pending.drafted_dflash2,
+                    &draft,
+                )?;
                 self.collect_drafts(s, draft, chain, &pending)?
             }
         };
@@ -580,6 +702,7 @@ impl Qwen4ExpModel {
     /// it also pre-encodes the shorter row counts while `draft` is still
     /// running so gated steps avoid a synchronous host-encoding stall.
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     fn encode_verify_ahead(
         &self,
         ctx: &MetalContext,
@@ -587,6 +710,8 @@ impl Qwen4ExpModel {
         s: &Scratch,
         chain: usize,
         fed: usize,
+        prev_m: usize,
+        drafted_dflash2: bool,
         draft: &PendingPass<'_>,
     ) -> Result<()> {
         mark("ahead");
@@ -603,24 +728,31 @@ impl Qwen4ExpModel {
             return Ok(());
         }
         let step0 = step0 + fed;
-        let gated = self.draft_gated(chain);
+        let gated = self.draft_gated_for(chain, drafted_dflash2);
         let has_cache = self.weights.expert_cache.is_some();
         let mut encoded_list = Vec::with_capacity(if gated && !has_cache { chain } else { 1 });
         // With an expert cache, pre-encode at most one pass so FIFO cache
         // requests stay ordered (dropped passes cancel cleanly on abandon);
         // gated runs most often verify m=2 when chain > 1. Without a cache,
-        // pre-encode full `1 + chain` first plus shorter gated `m` values while
-        // the GPU draft pass is still busy.
+        // pre-encode the previous step's `m` first (when gated) followed by
+        // `max_m` and the remaining shorter `m` values while the GPU draft pass
+        // is still busy.
         let mut order = Vec::with_capacity(if has_cache { 1 } else { chain });
         if has_cache {
             order.push(if gated && chain > 1 { 2 } else { max_m });
-        } else {
-            order.push(max_m);
-            if gated {
-                for m in 2..max_m {
+        } else if gated {
+            let preferred = prev_m.clamp(2, max_m);
+            order.push(preferred);
+            if max_m != preferred {
+                order.push(max_m);
+            }
+            for m in (2..max_m).rev() {
+                if m != preferred {
                     order.push(m);
                 }
             }
+        } else {
+            order.push(max_m);
         }
         for (idx, m) in order.into_iter().enumerate() {
             if idx > 0 && draft.is_done() {
@@ -924,9 +1056,15 @@ impl Qwen4ExpModel {
             "draft_initial during a pending speculative step"
         );
         ensure!(state.pos > 0, "draft_initial before any token was fed");
+        state.draft_vocab.note(state.pos, &[first]);
+        let use_dflash2 = state.use_dflash2();
+        state.last_draft_dflash2 = use_dflash2;
+        if use_dflash2 {
+            return self
+                .draft_initial_dflash2(ctx, state, s, first, drafts, params, step0);
+        }
         let wide = self.config.hc_width();
         let drafts = drafts.min(self.max_drafts());
-        state.draft_vocab.note(state.pos, &[first]);
         self.ensure_room(ctx, state, s, 1 + drafts)?;
         let hidden = state
             .mtp
@@ -934,6 +1072,10 @@ impl Qwen4ExpModel {
             .ok_or_else(|| anyhow::anyhow!("no draft head state"))?
             .hidden
             .view(0, &[1, wide])?;
+        let mtp_draw0 = match &state.hybrid {
+            Some(h) => h.next_mtp_rng_step(drafts),
+            None => step0,
+        };
         let encoded = self.encode_draft(
             ctx,
             state,
@@ -946,7 +1088,7 @@ impl Qwen4ExpModel {
             None,
             drafts,
             params,
-            step0,
+            mtp_draw0,
         )?;
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
         sp.mtp_ids.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[first]))?;
@@ -968,7 +1110,7 @@ impl Qwen4ExpModel {
             return Ok(Vec::new());
         }
         let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
-        if !self.draft_gated(drafts) {
+        if !self.draft_gated_for(drafts, false) {
             return Ok(tokens);
         }
         Ok(gate_proposals(tokens, &sp.draft_probs.to_f32()?[..drafts]))
@@ -1004,10 +1146,192 @@ impl Qwen4ExpModel {
         }
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
         let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
-        if !self.draft_gated(drafts) {
+        if !self.draft_gated_for(drafts, pending.drafted_dflash2) {
             return Ok(tokens);
         }
-        Ok(gate_proposals(tokens, &sp.draft_probs.to_f32()?[..drafts]))
+        let probs = sp.draft_probs.to_f32()?;
+        if pending.drafted_dflash2 {
+            Ok(gate_dflash2_proposals(tokens, &probs[..drafts]))
+        } else {
+            Ok(gate_proposals(tokens, &probs[..drafts]))
+        }
+    }
+
+    /// Rolls back trunk GDN and PLE recurrent states to the GPU-selected
+    /// `accepted` / `keep_rows` prefix (`m > 1`). Uses the 2-dispatch batched
+    /// pointer-table kernels on Linux Vulkan (`copy_row_batched` +
+    /// `conv_window_rollback_batched_if_lt`), falling back to per-layer
+    /// dispatches otherwise. Does not insert a trailing barrier so callers
+    /// with disjoint downstream work (such as DFlash2 `materialize_ctx`) can
+    /// overlap it with the rollback.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_trunk_rollback_selected(
+        &self,
+        ctx: &MetalContext,
+        pass: &crate::metal::ComputePass<'_>,
+        state: &DecodeState,
+        sp: &super::model::SpecScratch,
+        m: usize,
+        accepted: &Tensor,
+        keep_rows: &Tensor,
+    ) -> Result<()> {
+        if m <= 1 {
+            return Ok(());
+        }
+        let cfg = &self.config;
+        let heads = cfg.linear_num_value_heads;
+        let per_state = heads * GDN_HEAD_DIM * GDN_HEAD_DIM;
+        #[cfg(target_os = "linux")]
+        let batched_done = {
+            let gdn_count = sp.mid.len();
+            let words = state
+                .layers
+                .iter()
+                .find_map(|l| match l {
+                    LayerState::Gdn { state: st, .. } => Some(st.byte_len() / 4),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let conv_c = cfg.gdn_conv_channels();
+            let conv_s = cfg.linear_conv_kernel_dim.saturating_sub(1);
+            if gdn_count > 0 && words.is_multiple_of(4) && conv_c.is_multiple_of(4) {
+                let mut tag = 0u64;
+                let mut align_ok = true;
+                for (idx, lstate) in state
+                    .layers
+                    .iter()
+                    .filter(|l| matches!(l, LayerState::Gdn { .. }))
+                    .enumerate()
+                {
+                    if let LayerState::Gdn { state: st, conv_windows } = lstate {
+                        let (mb, mo) = sp.mid[idx].binding();
+                        let (_, so) = st.binding();
+                        let (xb, xo) = sp.conv_in[idx].binding();
+                        let (_, w0o) = conv_windows[0].binding();
+                        let (_, w1o) = conv_windows[1].binding();
+                        if idx == 0 {
+                            tag = state.id
+                                ^ (mb.address() + mo as u64).rotate_left(17);
+                        }
+                        if !mo.is_multiple_of(16)
+                            || !so.is_multiple_of(16)
+                            || !xo.is_multiple_of(4)
+                            || !w0o.is_multiple_of(4)
+                            || !w1o.is_multiple_of(4)
+                            || conv_windows[0].shape() != [conv_c, conv_s]
+                        {
+                            align_ok = false;
+                            break;
+                        }
+                        let _ = xb;
+                    }
+                }
+                if align_ok {
+                    if sp
+                        .rollback_ptrs_tag
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        != tag
+                    {
+                        let mut copy_addrs = Vec::with_capacity(gdn_count * 2);
+                        let mut conv_addrs = [
+                            Vec::with_capacity(gdn_count * 3),
+                            Vec::with_capacity(gdn_count * 3),
+                        ];
+                        let mut gi = 0usize;
+                        for lstate in &state.layers {
+                            if let LayerState::Gdn { state: st, conv_windows } = lstate {
+                                let (mb, mo) = sp.mid[gi].binding();
+                                let (sb, so) = st.binding();
+                                copy_addrs.push(mb.address() + mo as u64);
+                                copy_addrs.push(sb.address() + so as u64);
+                                let (xb, xo) = sp.conv_in[gi].binding();
+                                let x_addr = xb.address() + xo as u64;
+                                let (w0b, w0o) = conv_windows[0].binding();
+                                let (w1b, w1o) = conv_windows[1].binding();
+                                let w0_addr = w0b.address() + w0o as u64;
+                                let w1_addr = w1b.address() + w1o as u64;
+                                // slot = 0 reads win[1], writes win[0]
+                                conv_addrs[0].push(w1_addr);
+                                conv_addrs[0].push(x_addr);
+                                conv_addrs[0].push(w0_addr);
+                                // slot = 1 reads win[0], writes win[1]
+                                conv_addrs[1].push(w0_addr);
+                                conv_addrs[1].push(x_addr);
+                                conv_addrs[1].push(w1_addr);
+                                gi += 1;
+                            }
+                        }
+                        sp.rollback_copy_ptrs
+                            .write_bytes(bytemuck::cast_slice(&copy_addrs))?;
+                        sp.rollback_conv_ptrs[0]
+                            .write_bytes(bytemuck::cast_slice(&conv_addrs[0]))?;
+                        sp.rollback_conv_ptrs[1]
+                            .write_bytes(bytemuck::cast_slice(&conv_addrs[1]))?;
+                        sp.rollback_ptrs_tag
+                            .store(tag, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    crate::kernels::spec::copy_row_batched(
+                        ctx,
+                        pass,
+                        &sp.rollback_copy_ptrs,
+                        gdn_count,
+                        words,
+                        m - 1,
+                        Arg::Gpu(accepted),
+                    )?;
+                    crate::kernels::gdn::conv_window_rollback_batched_if_lt(
+                        ctx,
+                        pass,
+                        &sp.rollback_conv_ptrs[state.conv_slot],
+                        gdn_count,
+                        conv_c,
+                        conv_s,
+                        Pos::gpu(keep_rows, 1, m),
+                        m,
+                    )?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let batched_done = false;
+        if !batched_done {
+            let mut gdn_index = 0usize;
+            for lstate in &state.layers {
+                if let LayerState::Gdn { state: st, conv_windows } = lstate {
+                    let mid = sp.mid[gdn_index].view(0, &[m - 1, per_state])?;
+                    copy_row(ctx, pass, &mid, Arg::Gpu(accepted), st)?;
+                    let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
+                    conv_window_rollback_if_lt(
+                        ctx,
+                        pass,
+                        &conv_windows[1 - state.conv_slot],
+                        &x,
+                        &conv_windows[state.conv_slot],
+                        Pos::gpu(keep_rows, 1, m),
+                        m,
+                    )?;
+                    gdn_index += 1;
+                }
+            }
+        }
+        if let (Some(pst), Some(x)) = (&state.ple, &sp.ple_conv_in) {
+            let x = prefix_rows(x, m)?;
+            conv_window_rollback_if_lt(
+                ctx,
+                pass,
+                &pst.conv_windows[1 - state.conv_slot],
+                &x,
+                &pst.conv_windows[state.conv_slot],
+                Pos::gpu(keep_rows, 1, m),
+                m,
+            )?;
+        }
+        Ok(())
     }
 
     /// Encodes the draft pass that follows a verify pass of `m` rows at
@@ -1091,159 +1415,30 @@ impl Qwen4ExpModel {
         // not exist) and the conv rewind keeping all m rows reproduces the
         // window the verify pass wrote.
         if m > 1 {
-            let heads = cfg.linear_num_value_heads;
-            let per_state = heads * GDN_HEAD_DIM * GDN_HEAD_DIM;
-            #[cfg(target_os = "linux")]
-            let batched_done = {
-                let gdn_count = sp.mid.len();
-                let words = state
-                    .layers
-                    .iter()
-                    .find_map(|l| match l {
-                        LayerState::Gdn { state: st, .. } => Some(st.byte_len() / 4),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-                let conv_c = cfg.gdn_conv_channels();
-                let conv_s = cfg.linear_conv_kernel_dim.saturating_sub(1);
-                if gdn_count > 0 && words.is_multiple_of(4) && conv_c.is_multiple_of(4) {
-                    let mut tag = 0u64;
-                    let mut align_ok = true;
-                    for (idx, lstate) in state
-                        .layers
-                        .iter()
-                        .filter(|l| matches!(l, LayerState::Gdn { .. }))
-                        .enumerate()
-                    {
-                        if let LayerState::Gdn { state: st, conv_windows } = lstate {
-                            let (mb, mo) = sp.mid[idx].binding();
-                            let (sb, so) = st.binding();
-                            let (xb, xo) = sp.conv_in[idx].binding();
-                            let (_, w0o) = conv_windows[0].binding();
-                            let (_, w1o) = conv_windows[1].binding();
-                            if idx == 0 {
-                                tag = (sb.address() + so as u64)
-                                    ^ (mb.address() + mo as u64).rotate_left(17);
-                            }
-                            if !mo.is_multiple_of(16)
-                                || !so.is_multiple_of(16)
-                                || !xo.is_multiple_of(4)
-                                || !w0o.is_multiple_of(4)
-                                || !w1o.is_multiple_of(4)
-                                || conv_windows[0].shape() != [conv_c, conv_s]
-                            {
-                                align_ok = false;
-                                break;
-                            }
-                            let _ = xb;
-                        }
-                    }
-                    if align_ok {
-                        if sp
-                            .rollback_ptrs_tag
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                            != tag
-                        {
-                            let mut copy_addrs = Vec::with_capacity(gdn_count * 2);
-                            let mut conv_addrs = [
-                                Vec::with_capacity(gdn_count * 3),
-                                Vec::with_capacity(gdn_count * 3),
-                            ];
-                            let mut gi = 0usize;
-                            for lstate in &state.layers {
-                                if let LayerState::Gdn { state: st, conv_windows } = lstate {
-                                    let (mb, mo) = sp.mid[gi].binding();
-                                    let (sb, so) = st.binding();
-                                    copy_addrs.push(mb.address() + mo as u64);
-                                    copy_addrs.push(sb.address() + so as u64);
-                                    let (xb, xo) = sp.conv_in[gi].binding();
-                                    let x_addr = xb.address() + xo as u64;
-                                    let (w0b, w0o) = conv_windows[0].binding();
-                                    let (w1b, w1o) = conv_windows[1].binding();
-                                    let w0_addr = w0b.address() + w0o as u64;
-                                    let w1_addr = w1b.address() + w1o as u64;
-                                    // slot = 0 reads win[1], writes win[0]
-                                    conv_addrs[0].push(w1_addr);
-                                    conv_addrs[0].push(x_addr);
-                                    conv_addrs[0].push(w0_addr);
-                                    // slot = 1 reads win[0], writes win[1]
-                                    conv_addrs[1].push(w0_addr);
-                                    conv_addrs[1].push(x_addr);
-                                    conv_addrs[1].push(w1_addr);
-                                    gi += 1;
-                                }
-                            }
-                            sp.rollback_copy_ptrs
-                                .write_bytes(bytemuck::cast_slice(&copy_addrs))?;
-                            sp.rollback_conv_ptrs[0]
-                                .write_bytes(bytemuck::cast_slice(&conv_addrs[0]))?;
-                            sp.rollback_conv_ptrs[1]
-                                .write_bytes(bytemuck::cast_slice(&conv_addrs[1]))?;
-                            sp.rollback_ptrs_tag
-                                .store(tag, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        crate::kernels::spec::copy_row_batched(
-                            ctx,
-                            &pass,
-                            &sp.rollback_copy_ptrs,
-                            gdn_count,
-                            words,
-                            m - 1,
-                            Arg::Gpu(&accepted),
-                        )?;
-                        crate::kernels::gdn::conv_window_rollback_batched_if_lt(
-                            ctx,
-                            &pass,
-                            &sp.rollback_conv_ptrs[state.conv_slot],
-                            gdn_count,
-                            conv_c,
-                            conv_s,
-                            Pos::gpu(&keep_rows, 1, m),
-                            m,
-                        )?;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            };
-            #[cfg(not(target_os = "linux"))]
-            let batched_done = false;
-            if !batched_done {
-                let mut gdn_index = 0usize;
-                for lstate in &state.layers {
-                    if let LayerState::Gdn { state: st, conv_windows } = lstate {
-                        let mid = sp.mid[gdn_index].view(0, &[m - 1, per_state])?;
-                        copy_row(ctx, &pass, &mid, Arg::Gpu(&accepted), st)?;
-                        let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
-                        conv_window_rollback_if_lt(
-                            ctx,
-                            &pass,
-                            &conv_windows[1 - state.conv_slot],
-                            &x,
-                            &conv_windows[state.conv_slot],
-                            Pos::gpu(&keep_rows, 1, m),
-                            m,
-                        )?;
-                        gdn_index += 1;
-                    }
-                }
-            }
-            if let (Some(pst), Some(x)) = (&state.ple, &sp.ple_conv_in) {
-                let x = prefix_rows(x, m)?;
-                conv_window_rollback_if_lt(
-                    ctx,
-                    &pass,
-                    &pst.conv_windows[1 - state.conv_slot],
-                    &x,
-                    &pst.conv_windows[state.conv_slot],
-                    Pos::gpu(&keep_rows, 1, m),
-                    m,
-                )?;
-            }
+            self.encode_trunk_rollback_selected(
+                ctx, &pass, state, sp, m, &accepted, &keep_rows,
+            )?;
             pass.level_barrier(&[])?;
+        }
+        // In hybrid mode (both DFlash2 and `blk.40` MTP loaded), keep
+        // DFlash2's sliding KV ring synchronized on accepted verify rows while
+        // MTP drafts so switching back to DFlash2 is seamless.
+        if let (Some(df), Some(dst), Some(dsc)) =
+            (&self.weights.dflash2, &state.dflash2, &s.dflash2)
+        {
+            df.materialize_ctx(
+                ctx,
+                &pass,
+                dst,
+                dsc,
+                &dsc.aux_verify,
+                m,
+                Arg::Gpu(&keep_rows),
+                pos0,
+                0,
+                &s.dequant,
+            )?;
+            pass.level_barrier(&[&s.dequant])?;
         }
 
         // With a paged embedding the head's row before this pass pairs its
@@ -1323,7 +1518,7 @@ impl Qwen4ExpModel {
             pass.level_barrier(&[&sp.chain_in])?;
             let ps1 = capacity.rows(1)?;
             let head_params = draft_params(params);
-            let gated = self.draft_gated(chain);
+            let gated = self.draft_gated_for(chain, false);
             let mut last = sp.chain_in.view(0, &[1, wide])?;
             #[cfg(target_os = "linux")]
             let full_step_gate = gated && chain >= 3;
@@ -1643,7 +1838,7 @@ impl Qwen4ExpModel {
                 for i in 0..drafts {
                     // Head: mixer over the last residual row, the head's LM
                     // head (the trunk's, or its 4-bit copy), argmax.
-                    let gated = self.draft_gated(drafts);
+                    let gated = self.draft_gated_for(drafts, false);
                     self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
                     let logits = self.draft_head_logits(
                         ctx,
@@ -1689,6 +1884,371 @@ impl Qwen4ExpModel {
                     }
                 }
             }
+        }
+        s.sync.signal_done(&pass)?;
+        pass.end()
+    }
+
+    /// Initial DFlash2 draft block right after prefill: context KV for
+    /// `0..state.pos` is already materialized, so feed `[first, MASK, ...]`
+    /// starting at `state.pos` to propose `drafts` tokens at
+    /// `state.pos + 1 ..= state.pos + drafts`.
+    #[allow(clippy::too_many_arguments)]
+    fn draft_initial_dflash2(
+        &self,
+        ctx: &MetalContext,
+        state: &mut DecodeState,
+        s: &mut Scratch,
+        first: u32,
+        drafts: usize,
+        params: &SamplingParams,
+        _step0: usize,
+    ) -> Result<Vec<u32>> {
+        let drafts = drafts.min(self.max_drafts());
+        if drafts == 0 {
+            return Ok(Vec::new());
+        }
+        self.ensure_room(ctx, state, s, 1 + drafts)?;
+        let df = self
+            .weights
+            .dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no DFlash2 weights"))?;
+        let dst = state
+            .dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no DFlash2 state"))?;
+        let dsc =
+            s.dflash2.as_ref().ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
+        let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        let h = self.config.hidden_size;
+        let block_len = drafts + 1;
+        let mut block_ids_host = vec![df.config.mask_token_id; block_len];
+        block_ids_host[0] = first;
+        dsc.block_ids
+            .view(0, &[block_len])?
+            .write_bytes(bytemuck::cast_slice(&block_ids_host))?;
+        if let Some(paged) = &self.weights.embed_paged {
+            paged.fill(&block_ids_host, &dsc.x.view(0, &[block_len, h])?)?;
+        }
+        if self.weights.mtp.is_some() && state.mtp.is_some() {
+            sp.mtp_ids.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[first]))?;
+            self.stage_draft_rows(s, &[first])?;
+        }
+
+        let pass = ctx.begin_concurrent()?;
+        pass.set_label("dflash2_initial");
+        #[cfg(target_os = "linux")]
+        pass.set_short();
+        if self.weights.embed_paged.is_none() {
+            self.embed_draft_rows(
+                ctx,
+                &pass,
+                &dsc.block_ids.view(0, &[block_len])?,
+                &dsc.x.view(0, &[block_len, h])?,
+            )?;
+            pass.level_barrier(&[&dsc.x])?;
+        }
+        let rng_step = dst.next_rng_step(drafts);
+        df.encode_draft_block(
+            ctx,
+            &pass,
+            dst,
+            dsc,
+            &self.weights.lm_head,
+            self.draft_wide(state),
+            &dsc.block_ids,
+            Pos::host(state.pos),
+            0,
+            block_len,
+            params,
+            rng_step,
+            &sp.draft_tokens,
+            &sp.draft_probs,
+            &sp.dists,
+            &s.dequant,
+        )?;
+        // In hybrid mode, also write `blk.40`'s cache row at `state.pos - 1`
+        // pairing `mst.hidden` with `first` so `MtpState` stays bit-identical
+        // to standalone MTP if the session switches to MTP later.
+        if let (Some(mtp), Some(mst)) = (&self.weights.mtp, &state.mtp) {
+            let capacity = s
+                .prefill
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+            let wide = self.config.hc_width();
+            pass.level_barrier(&[&s.dequant])?;
+            self.mtp_block_caches(
+                ctx,
+                &pass,
+                mtp,
+                mst,
+                &mst.hidden.view(0, &[1, wide])?,
+                &sp.mtp_ids.view(0, &[1])?,
+                state.pos - 1,
+                s,
+                &capacity.rows(1)?,
+                Rope::Delta(state.rope_delta),
+                &[],
+                self.weights.embed_paged.is_some(),
+            )?;
+        }
+        s.sync.signal_done(&pass)?;
+        let done = pass.end()?.commit()?.wait_retain_polled()?;
+        if profiling() {
+            let t = done.timing()?;
+            eprintln!(
+                "profile dflash2 initial drafts={drafts}: gpu {:.2} ms",
+                (t.gpu_end_secs - t.gpu_start_secs) * 1e3
+            );
+            if let Ok(mut g) = DRAFT_GPU_END.lock() {
+                *g = Some(t.gpu_end_secs);
+            }
+        }
+        let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
+        if !self.draft_gated_for(drafts, true) {
+            return Ok(tokens);
+        }
+        Ok(gate_dflash2_proposals(tokens, &sp.draft_probs.to_f32()?[..drafts]))
+    }
+
+    /// GPU-selected DFlash2 draft pass queued directly behind a verify pass:
+    /// decides `accepted` on GPU (`spec_accept`), rolls back trunk GDN/PLE
+    /// recurrent state, materializes the accepted verified rows' auxiliary
+    /// hidden states into the 5-layer sliding KV ring, and (when `chain > 0`)
+    /// runs one parallel causal DFlash2 block for `chain` new proposals.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_dflash2_selected<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &DecodeState,
+        s: &Scratch,
+        pos0: usize,
+        pending: u32,
+        m: usize,
+        chain: usize,
+        params: &SamplingParams,
+        x_pre_staged: bool,
+    ) -> Result<EncodedPass<'a>> {
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        let ratio = cfg.indexer.compress_ratio;
+        let df = self
+            .weights
+            .dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no DFlash2 weights"))?;
+        let dst = state
+            .dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no DFlash2 state"))?;
+        let dsc =
+            s.dflash2.as_ref().ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
+        let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        let capacity = s
+            .prefill
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+        let verify_limit = self.verify_max_drafts();
+        let chain_limit = self.max_drafts();
+        ensure!(
+            (1..=verify_limit + 1).contains(&m) && chain <= chain_limit,
+            "dflash2 pass for {m} rows and {chain} proposals"
+        );
+        ensure!(
+            pos0 + m + chain <= state.capacity(),
+            "no room for the DFlash2 draft block"
+        );
+        let ctrl = &sp.ctrl;
+        let accepted = ctrl_word(ctrl, SLOT_ACCEPTED)?;
+        let keep_rows = ctrl_word(ctrl, SLOT_KEEP)?;
+        let slot0_pos =
+            if chain > 0 { Some(ctrl_word(ctrl, slot_pos(0))?) } else { None };
+
+        let pass = ctx.begin_concurrent()?;
+        pass.set_label("dflash2_draft");
+        #[cfg(target_os = "linux")]
+        pass.set_short();
+        let draws = sp.verify_tokens.view(0, &[m])?;
+        spec_accept(
+            ctx,
+            &pass,
+            &draws,
+            &capacity.ids.view(0, &[m])?,
+            ctrl,
+            pos0,
+            ratio,
+            chain,
+        )?;
+        pass.level_barrier(&[ctrl])?;
+
+        // Roll back trunk GDN and PLE recurrent states to the accepted prefix
+        // using the batched 2-dispatch kernels. No trailing barrier is needed
+        // before `materialize_ctx` because trunk recurrent buffers are
+        // disjoint from DFlash2's scratch and sliding KV ring; `signal_done`
+        // at the end of the pass orders everything before the next verify pass.
+        self.encode_trunk_rollback_selected(
+            ctx, &pass, state, sp, m, &accepted, &keep_rows,
+        )?;
+
+        // Materialize accepted verify rows into the 5-layer DFlash2 KV ring.
+        df.materialize_ctx(
+            ctx,
+            &pass,
+            dst,
+            dsc,
+            &dsc.aux_verify,
+            m,
+            Arg::Gpu(&keep_rows),
+            pos0,
+            0,
+            &s.dequant,
+        )?;
+
+        if let Some(pos_word) = slot0_pos {
+            let block_len = chain + 1;
+            if !x_pre_staged {
+                crate::kernels::dflash2::fill_block_ids_u32(
+                    ctx,
+                    &pass,
+                    Some(&draws),
+                    &dsc.block_ids,
+                    Arg::Gpu(&accepted),
+                    df.config.mask_token_id,
+                    block_len,
+                )?;
+                pass.level_barrier(&[&dsc.block_ids])?;
+                self.embed_draft_rows(
+                    ctx,
+                    &pass,
+                    &dsc.block_ids.view(0, &[block_len])?,
+                    &dsc.x.view(0, &[block_len, h])?,
+                )?;
+                pass.level_barrier(&[&dsc.x])?;
+            }
+            let base_pos = Pos::gpu(&pos_word, pos0 + 1, pos0 + m);
+            let rng_step = dst.next_rng_step(chain);
+            df.encode_draft_block(
+                ctx,
+                &pass,
+                dst,
+                dsc,
+                &self.weights.lm_head,
+                self.draft_wide(state),
+                &dsc.block_ids,
+                base_pos,
+                0,
+                block_len,
+                params,
+                rng_step,
+                &sp.draft_tokens,
+                &sp.draft_probs,
+                &sp.dists,
+                &s.dequant,
+            )?;
+        }
+        // In hybrid mode, keep `blk.40` MTP's KV + indexer caches and `hidden`
+        // synchronized with `mtp_block_caches` (no query, attention, o_proj,
+        // MoE, or LM head) so switching to MTP incurs zero catch-up stall.
+        if let (Some(mtp), Some(mst)) = (&self.weights.mtp, &state.mtp) {
+            let wide = cfg.hc_width();
+            let rope = Rope::Delta(state.rope_delta);
+            let x_staged = self.weights.embed_paged.is_some();
+            pass.level_barrier(&[&s.dequant])?;
+            if x_staged && !in_narrow_head(pending) {
+                ensure!(pos0 > 0, "a verify pass at position 0");
+                self.mtp_block_caches(
+                    ctx,
+                    &pass,
+                    mtp,
+                    mst,
+                    &mst.hidden.view(0, &[1, wide])?,
+                    &capacity.ids.view(0, &[1])?,
+                    pos0 - 1,
+                    s,
+                    &capacity.rows(1)?,
+                    rope,
+                    &[],
+                    true,
+                )?;
+                pass.level_barrier(&[])?;
+            }
+            let hidden = capacity.hyper.view(0, &[m, wide])?;
+            copy_row(ctx, &pass, &hidden, Arg::Gpu(&accepted), &mst.hidden)?;
+            let ps = capacity.rows(m)?;
+            if x_staged {
+                self.embed_draws_staged(
+                    ctx,
+                    &pass,
+                    &draws,
+                    &capacity.ids.view(0, &[m])?,
+                    &ps,
+                )?;
+            }
+            self.mtp_block_caches(
+                ctx, &pass, mtp, mst, &hidden, &draws, pos0, s, &ps, rope, &[], x_staged,
+            )?;
+        }
+        s.sync.signal_done(&pass)?;
+        pass.end()
+    }
+
+    /// Host-driven rollback of trunk GDN and PLE recurrent states to `accepted`
+    /// of `m` verified rows when a DFlash2 generation stops on a token before
+    /// the GPU-accepted prefix.
+    fn encode_trunk_rollback_only<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &DecodeState,
+        s: &Scratch,
+        accepted: usize,
+        m: usize,
+    ) -> Result<EncodedPass<'a>> {
+        let cfg = &self.config;
+        let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        let pass = ctx.begin_concurrent()?;
+        pass.set_label("dflash2_rollback");
+        #[cfg(target_os = "linux")]
+        pass.set_short();
+        let heads = cfg.linear_num_value_heads;
+        let per_state = heads * GDN_HEAD_DIM * GDN_HEAD_DIM;
+        let mut gdn_index = 0usize;
+        for lstate in &state.layers {
+            if let LayerState::Gdn { state: st, conv_windows } = lstate {
+                let mid = sp.mid[gdn_index]
+                    .view(accepted * per_state, &[heads, GDN_HEAD_DIM, GDN_HEAD_DIM])?;
+                copy_words(ctx, &pass, &mid, st)?;
+                let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
+                conv_window_rollback(
+                    ctx,
+                    &pass,
+                    &conv_windows[1 - state.conv_slot],
+                    &x,
+                    &conv_windows[state.conv_slot],
+                    accepted + 1,
+                )?;
+                gdn_index += 1;
+            }
+        }
+        if let (Some(pst), Some(x)) = (&state.ple, &sp.ple_conv_in) {
+            let x = prefix_rows(x, m)?;
+            conv_window_rollback(
+                ctx,
+                &pass,
+                &pst.conv_windows[1 - state.conv_slot],
+                &x,
+                &pst.conv_windows[state.conv_slot],
+                accepted + 1,
+            )?;
+        }
+        if let Some(mst) = &state.mtp {
+            let capacity = s
+                .prefill
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+            let wide = cfg.hc_width();
+            let keep = capacity.hyper.view(accepted * wide, &[wide])?;
+            copy_words(ctx, &pass, &keep, &mst.hidden)?;
         }
         s.sync.signal_done(&pass)?;
         pass.end()
