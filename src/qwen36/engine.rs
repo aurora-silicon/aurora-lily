@@ -573,7 +573,7 @@ impl LanguageModel for Qwen36Model {
         model.draft_min_prob = DRAFT_MIN_PROB;
         model.memory_limit = options.memory_limit;
         if model.memory_limit.is_some() {
-            model.prefill_rows = PREFILL_ROWS_LIMITED;
+            model.prefill_rows = limited_prefill_rows(model.prefill_rows);
         }
         let dflash2_dir = if options.mtp_drafts > 0 {
             options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
@@ -1347,6 +1347,12 @@ impl LanguageModel for Qwen36Model {
         )?;
         pass.end()
     }
+}
+
+/// Caps `prefill_rows` for `--memory-limit-gb` without raising it above a
+/// smaller model cap (such as H16 ANE `chunk_m = 256`).
+fn limited_prefill_rows(current: usize) -> usize {
+    current.min(PREFILL_ROWS_LIMITED)
 }
 
 #[cfg(test)]
