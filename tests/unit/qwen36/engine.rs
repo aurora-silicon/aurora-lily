@@ -16,6 +16,16 @@ use crate::qwen36::model::{
 };
 
 #[test]
+fn memory_limit_never_raises_ane_prefill_rows() {
+    // Plain GPU prefill (2048 rows) steps down to PREFILL_ROWS_LIMITED (1024).
+    assert_eq!(limited_prefill_rows(2048), PREFILL_ROWS_LIMITED);
+    // H16 ANE prefill (chunk_m = 256) must keep its smaller chunk size so
+    // prompts > 256 tokens stay on the ANE and scratch stays small.
+    assert_eq!(limited_prefill_rows(256), 256);
+    assert_eq!(limited_prefill_rows(PREFILL_ROWS_LIMITED), PREFILL_ROWS_LIMITED);
+}
+
+#[test]
 fn growth_doubles_up_to_the_cap() {
     // Past half the kernel's limit the next growth is the limit, not twice.
     assert_eq!(grown_capacity(150_004, 150_005, MAX_SEQ), MAX_SEQ);
