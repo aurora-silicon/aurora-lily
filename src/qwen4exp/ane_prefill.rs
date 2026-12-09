@@ -611,9 +611,10 @@ impl Qwen4AnePrefill {
             } else if left_subs == 1 {
                 gpu_rem
             } else {
-                // Align GPU row slices to 32 rows for optimal coopmat tiles.
+                // Align GPU row slices to 64 rows to match the 64x128 wide
+                // cooperative-matrix tile height without half-empty tail tiles.
                 let raw = gpu_rem.div_ceil(left_subs);
-                raw.div_ceil(32).saturating_mul(32).min(gpu_rem)
+                raw.div_ceil(64).saturating_mul(64).min(gpu_rem)
             };
             let slice_start = m_ane + gpu_done;
             gpu_done += slice_rows;
@@ -689,7 +690,7 @@ impl Qwen4AnePrefill {
                 gpu_rem
             } else {
                 let raw = gpu_rem.div_ceil(left_subs);
-                raw.div_ceil(32).saturating_mul(32).min(gpu_rem)
+                raw.div_ceil(64).saturating_mul(64).min(gpu_rem)
             };
             let slice_start = m_ane + gpu_done;
             gpu_done += slice_rows;

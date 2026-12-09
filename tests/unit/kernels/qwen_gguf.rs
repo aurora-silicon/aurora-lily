@@ -5978,6 +5978,77 @@ fn moe_grouped_sgemm_bm8_64_covers_all_types_skipped_expert_and_overflow() {
     }
 }
 
+#[test]
+fn moe_grouped_sgemm_routed_with_steps_matches_bm8_64() {
+    let ctx = ctx();
+    if ctx.matrix_units()
+        || !ctx.matrix8_f16()
+        || !ctx.matrix8_bf16()
+        || ctx.max_workgroup_invocations() < 256
+    {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x51e7_64b8_u64);
+    let (m, used, experts, ff, hidden) = (70usize, 2usize, 2usize, 256usize, 256usize);
+    let pairs = m * used; // 140 >= 48 * 2 -> selects 64-row _bm8_64 path
+    let (_, tx) = bf16_input(&ctx, &mut rng, m * hidden);
+    let sel: Vec<u32> = (0..pairs).map(|i| ((i * 7 + 1) % experts) as u32).collect();
+    let tsel = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[pairs], DType::U32).unwrap();
+
+    for (gu_ty, dn_ty) in [
+        (GgmlType::Iq4Xs, GgmlType::Q4K),
+        (GgmlType::Q8_0, GgmlType::Q8_0),
+    ] {
+        let g_raw = random_blocks(&mut rng, gu_ty, experts * ff * hidden);
+        let u_raw = random_blocks(&mut rng, gu_ty, experts * ff * hidden);
+        let d_raw = random_blocks(&mut rng, dn_ty, experts * hidden * ff);
+        let wg = QWeight::from_bytes(&ctx, &g_raw, gu_ty, hidden, experts * ff).unwrap();
+        let wu = QWeight::from_bytes(&ctx, &u_raw, gu_ty, hidden, experts * ff).unwrap();
+        let wd = QWeight::from_bytes(&ctx, &d_raw, dn_ty, ff, experts * hidden).unwrap();
+
+        let sc_ref = MoeGroupScratch::new(&ctx, pairs, experts, ff, hidden).unwrap();
+        run(&ctx, |p| {
+            moe_grouped_sgemm_routed(
+                &ctx, p, &wg, &wu, &wd, ff, hidden, &tx, &tsel, &sc_ref, None, m, used, experts,
+            )
+            .unwrap();
+        });
+        let want_down = sc_ref.down.to_f32().unwrap();
+
+        let sc_step = MoeGroupScratch::new(&ctx, pairs, experts, ff, hidden).unwrap();
+        let mut stages = 0usize;
+        let pass = ctx.begin().unwrap();
+        let pass = moe_grouped_sgemm_routed_with_steps(
+            &ctx,
+            pass,
+            &wg,
+            &wu,
+            &wd,
+            ff,
+            hidden,
+            &tx,
+            &tsel,
+            &sc_step,
+            None,
+            m,
+            used,
+            experts,
+            |p| {
+                stages += 1;
+                Ok(p)
+            },
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        assert_eq!(stages, 3, "expected 3 stage callbacks for ({gu_ty:?}/{dn_ty:?})");
+        assert_eq!(
+            sc_step.down.to_f32().unwrap(),
+            want_down,
+            "routed_with_steps must match routed on 64-row _bm8_64 ({gu_ty:?}/{dn_ty:?})"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn quantize_affine_q4_g64_roundtrips_all_supported_types() {

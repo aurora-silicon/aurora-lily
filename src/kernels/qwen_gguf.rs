@@ -1918,17 +1918,25 @@ pub fn moe_grouped_sgemm_routed_with_steps<'a>(
         sc.down.numel(),
         pairs
     );
-    const TILE_ROWS: usize = 32;
+    let can_m8 = !ctx.matrix_units()
+        && ctx.matrix8_f16()
+        && ctx.max_workgroup_invocations() >= 256;
+    let can_bm8 = can_m8 && ctx.matrix8_bf16();
+    let use_tile_64 = can_bm8
+        && experts.checked_mul(48).is_some_and(|t| pairs >= t)
+        && sgemm_moe_gate_up_bm8_name(gate.ty, true).is_some()
+        && sgemm_moe_down_bm8_name(down.ty, true).is_some();
+    let tile_rows = if use_tile_64 { 64 } else { 32 };
     dispatch_moe_group(
-        ctx, &pass, sel, sc, slot_of, pairs, experts, n_slots, TILE_ROWS, 1024, false,
+        ctx, &pass, sel, sc, slot_of, pairs, experts, n_slots, tile_rows, 1024, false,
     )?;
     pass.memory_barrier()?;
     pass = on_stage(pass)?;
-    let max_tiles = pairs.div_ceil(TILE_ROWS) + experts;
-    let can_m8 = !ctx.matrix_units() && ctx.matrix8_f16();
-    let gu_name = can_m8
-        .then(|| sgemm_moe_gate_up_m8_name(gate.ty))
+    let max_tiles = pairs.div_ceil(tile_rows) + experts;
+    let gu_name = use_tile_64
+        .then(|| sgemm_moe_gate_up_bm8_name(gate.ty, true))
         .flatten()
+        .or_else(|| can_m8.then(|| sgemm_moe_gate_up_m8_name(gate.ty)).flatten())
         .or_else(|| sgemm_moe_gate_up_name(gate.ty))
         .ok_or_else(|| {
             anyhow::anyhow!("no sgemm grouped gate/up over {:?}", gate.ty)
@@ -1988,9 +1996,10 @@ pub fn moe_grouped_sgemm_routed_with_steps<'a>(
     )?;
     pass.memory_barrier()?;
     pass = on_stage(pass)?;
-    let down_name = can_m8
-        .then(|| sgemm_moe_down_m8_name(down.ty))
+    let down_name = use_tile_64
+        .then(|| sgemm_moe_down_bm8_name(down.ty, true))
         .flatten()
+        .or_else(|| can_m8.then(|| sgemm_moe_down_m8_name(down.ty)).flatten())
         .or_else(|| sgemm_moe_down_name(down.ty))
         .ok_or_else(|| anyhow::anyhow!("no sgemm grouped down over {:?}", down.ty))?;
     let down_k = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;
