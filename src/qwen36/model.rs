@@ -656,6 +656,20 @@ impl Qwen36Model {
         verify_scratch_rows(self.has_drafter(), self.verify_max_drafts)
     }
 
+    /// Kernel-side ANE resident memory held outside Vulkan's
+    /// `current_allocated()` (compiled programs, non-imported regions, and
+    /// replay snapshots).
+    pub fn ane_non_vulkan_bytes(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            self.ane_ffn.as_ref().map_or(0, |a| a.non_vulkan_resident_bytes())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
     pub fn new_scratch(&self, ctx: &MetalContext) -> Result<Scratch> {
         Scratch::new_with_dflash2(
             ctx,

@@ -2183,6 +2183,11 @@ impl GpuBuffer {
         self.len
     }
 
+    /// Backing bytes accounted against [`Device::current_allocated`].
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved
+    }
+
     /// The handle that keeps this buffer's memory resident, when the device
     /// can (VK_EXT_pageable_device_local_memory).
     pub fn residency(&self) -> Option<Residency> {

@@ -26,6 +26,19 @@ fn memory_limit_never_raises_ane_prefill_rows() {
 }
 
 #[test]
+fn scratch_max_rows_covers_verify_rows_when_prefill_rows_is_smaller() {
+    let ctx = MetalContext::new().unwrap();
+    let cfg = small();
+    // Simulate a small LILY_ANE_PREFILL_M=4 override paired with wide verify
+    // (8 rows = pending + 7 drafts): Scratch allocates rows.max(verify_rows)
+    // and exposes max_rows = 8 so verify steps are admitted.
+    let sc = Scratch::new(&ctx, &cfg, 4, false, 8, true).unwrap();
+    assert_eq!(sc.verify_rows, 8);
+    assert_eq!(sc.max_rows, 8);
+    assert!(sc.stage_tokens(&[1, 2, 3, 4, 5, 6, 7, 8]).is_ok());
+}
+
+#[test]
 fn growth_doubles_up_to_the_cap() {
     // Past half the kernel's limit the next growth is the limit, not twice.
     assert_eq!(grown_capacity(150_004, 150_005, MAX_SEQ), MAX_SEQ);

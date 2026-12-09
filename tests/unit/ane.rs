@@ -309,3 +309,18 @@ fn mmap_retry_times_out_on_persistent_eagain() {
     assert_eq!(err.kind(), ErrorKind::WouldBlock);
     assert!(attempts >= 2);
 }
+
+#[test]
+fn hwx_kernel_resident_bytes_counts_snapshot_segments_and_aux() {
+    let hwx = build_synthetic_hwx(7, &[9, 5, 2, 1], true, true);
+    let sec = build_sections_from_hwx(&hwx).unwrap();
+    // Snapshot (<16 KiB -> 0x4000)
+    // + segments: __TEXT (0x4000), __in0 (0x4000), __out0 (0x8000),
+    //   __KERN_0 (0x4000), __DATA (0x10000) = 0x24000
+    // + 4 aux sections (4 * 0x4000 = 0x10000)
+    // = 0x38000 total; subtracting imported dma-buf surfaces (0x4000 + 0x8000)
+    // leaves 0x2c000 outside Vulkan.
+    let total = hwx_kernel_resident_bytes(&hwx, &sec).unwrap();
+    assert_eq!(total, 0x38000);
+    assert_eq!(total.saturating_sub(0x4000 + 0x8000), 0x2c000);
+}

@@ -985,6 +985,70 @@ impl Drop for AneSurfaceMapping {
     }
 }
 
+/// Kernel-side resident memory held by a loaded H16/H17 `.hwx` program in bytes.
+///
+/// Mirrors `ane_h16_load_plan_create` + `h16_program_map` in `drivers/accel/ane/`:
+/// the driver keeps the authenticated HWX replay snapshot (`p->snapshot`), maps
+/// every non-empty `LC_SEGMENT_64` region rounded up to 16 KiB (`SZ_16K`), and
+/// allocates four 16 KiB-aligned aux buffers (`GENERIC`, `OPERATION`, `PROCEDURE`,
+/// `TEXT_PROPERTIES`). Callers that export surfaces as `dma-buf`s and import them
+/// into Vulkan subtract the imported surface `reserved_bytes` to avoid double
+/// counting with `ctx.current_allocated()`.
+pub fn hwx_kernel_resident_bytes(hwx: &[u8], sections: &HwxSections) -> Result<usize> {
+    const ANE_PAGE: usize = 16384;
+    ensure!(hwx.len() >= 32, "HWX too small ({} < 32 bytes)", hwx.len());
+    let ncmds = read_u32_le(hwx, 0x10)?;
+    let sizeofcmds = read_u32_le(hwx, 0x14)? as usize;
+    let cmd_end = 32usize
+        .checked_add(sizeofcmds)
+        .ok_or_else(|| anyhow!("HWX sizeofcmds overflow"))?;
+    ensure!(cmd_end <= hwx.len(), "HWX load commands exceed file length");
+
+    let mut total = hwx
+        .len()
+        .checked_next_multiple_of(ANE_PAGE)
+        .ok_or_else(|| anyhow!("HWX snapshot size overflow"))?;
+    let mut cursor = 32usize;
+    for ci in 0..ncmds {
+        ensure!(cursor + 8 <= cmd_end, "truncated HWX load command {ci}");
+        let cmd = read_u32_le(hwx, cursor)?;
+        let cmdsize = read_u32_le(hwx, cursor + 4)? as usize;
+        ensure!(
+            cmdsize >= 8 && cursor.checked_add(cmdsize).is_some_and(|e| e <= cmd_end),
+            "invalid cmdsize {cmdsize} at {cursor:#x}"
+        );
+        if cmd == HWX_LC_SEGMENT_64 {
+            ensure!(cmdsize >= 72, "LC_SEGMENT_64 cmdsize {cmdsize} < 72");
+            let vmsize = usize::try_from(read_u64_le(hwx, cursor + 0x20)?)
+                .context("HWX segment vmsize exceeds usize")?;
+            if vmsize > 0 {
+                let alloc = vmsize
+                    .checked_next_multiple_of(ANE_PAGE)
+                    .ok_or_else(|| anyhow!("HWX segment allocation overflow"))?;
+                total = total
+                    .checked_add(alloc)
+                    .ok_or_else(|| anyhow!("HWX resident size overflow"))?;
+            }
+        }
+        cursor += cmdsize;
+    }
+    for aux in [
+        sections.generic.len(),
+        sections.operation.len(),
+        sections.procedure.len(),
+        sections.text_properties.len(),
+    ] {
+        let alloc = aux
+            .max(1)
+            .checked_next_multiple_of(ANE_PAGE)
+            .ok_or_else(|| anyhow!("HWX aux allocation overflow"))?;
+        total = total
+            .checked_add(alloc)
+            .ok_or_else(|| anyhow!("HWX resident size overflow"))?;
+    }
+    Ok(total)
+}
+
 /// A loaded ABI v3 ANE program bound to one open `/dev/accel/accel*` file descriptor.
 ///
 /// Closing/dropping the handle terminates and unloads the program on the engine.
@@ -992,6 +1056,7 @@ pub struct AneH16Program {
     file: File,
     info: AneDeviceInfo,
     surfaces: Vec<AneSurfaceDesc>,
+    kernel_resident_bytes: usize,
     mapped_mask: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -1083,10 +1148,13 @@ impl AneH16Program {
             });
         }
 
+        let kernel_resident_bytes = hwx_kernel_resident_bytes(hwx, sec)?;
+
         Ok(Self {
             file,
             info,
             surfaces,
+            kernel_resident_bytes,
             mapped_mask: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
@@ -1097,6 +1165,12 @@ impl AneH16Program {
 
     pub fn surfaces(&self) -> &[AneSurfaceDesc] {
         &self.surfaces
+    }
+
+    /// Total kernel-side resident bytes held by this loaded program (retained
+    /// HWX replay snapshot + 16 KiB-aligned mapped segments + aux sections).
+    pub fn kernel_resident_bytes(&self) -> usize {
+        self.kernel_resident_bytes
     }
 
     /// Maps surface `index` into this process's address space (`DRM_ANE_H16_MMAP_OFFSET`).
