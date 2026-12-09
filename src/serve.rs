@@ -1557,7 +1557,7 @@ impl<M: LanguageModel> Engine<M> {
         if let Some(mut preload) = preload {
             preload.stop();
         }
-        let resident = ctx.current_allocated();
+        let resident = ctx.current_allocated() + model.extra_resident_bytes();
         // A faulted queue cannot run the snapshot blits, and what its last
         // command buffers left in the caches is not trustworthy either: the
         // sessions are dropped and clients re-prefill (the disk tier's

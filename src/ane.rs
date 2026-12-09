@@ -1019,9 +1019,11 @@ pub fn hwx_kernel_resident_bytes(hwx: &[u8], sections: &HwxSections) -> Result<u
         );
         if cmd == HWX_LC_SEGMENT_64 {
             ensure!(cmdsize >= 72, "LC_SEGMENT_64 cmdsize {cmdsize} < 72");
+            let segname = read_fixed_ascii(hwx, cursor + 8, 16)?;
             let vmsize = usize::try_from(read_u64_le(hwx, cursor + 0x20)?)
                 .context("HWX segment vmsize exceeds usize")?;
-            if vmsize > 0 {
+            // The kernel HWX parser skips the unmapped `__PAGEZERO` guard.
+            if vmsize > 0 && segname != "__PAGEZERO" {
                 let alloc = vmsize
                     .checked_next_multiple_of(ANE_PAGE)
                     .ok_or_else(|| anyhow!("HWX segment allocation overflow"))?;
