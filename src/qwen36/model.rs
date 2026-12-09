@@ -945,6 +945,8 @@ pub struct Scratch {
     hbuf: Tensor,
     /// `[rows][2 hidden]`: normed embedding | normed hidden.
     cat: Tensor,
+    /// Maximum rows per step this scratch holds (`rows.max(verify_rows)`).
+    pub(super) max_rows: usize,
     /// Maximum decode/verify rows this scratch holds (`>= MAX_ROWS`; up to
     /// `WIDE_MAX_DRAFTS + 1` on `>= 48 GiB` full-resident devices).
     pub(super) verify_rows: usize,
@@ -1120,6 +1122,7 @@ impl Scratch {
             hidden_norm: f(verify_rows * h)?,
             hbuf: f((r + 1) * h)?,
             cat: f(r * 2 * h)?,
+            max_rows: r,
             verify_rows,
             copy_drafts: Vec::new(),
             mtp_hn: f(verify_rows * h)?,
@@ -1206,7 +1209,7 @@ impl Qwen36Model {
         logits: Logits,
     ) -> Result<()> {
         let m = tokens.len();
-        ensure!((1..=self.prefill_rows).contains(&m), "forward of {m} rows");
+        ensure!((1..=sc.max_rows).contains(&m), "forward of {m} rows");
         ensure!(st.pos + m <= st.capacity, "state capacity {}", st.capacity);
         check_tokens(tokens, self.cfg.vocab)?;
         sc.stage_tokens(tokens)?;
@@ -1264,7 +1267,7 @@ impl Qwen36Model {
         tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
     ) -> Result<()> {
         let n = self.cfg.n_layer;
-        ensure!((1..=self.prefill_rows).contains(&m), "step of {m} rows");
+        ensure!((1..=sc.max_rows).contains(&m), "step of {m} rows");
         ensure!(logits != Logits::All || m <= sc.verify_rows, "logits of {m} rows");
         ensure!(st.pos + m <= st.capacity, "state capacity {}", st.capacity);
         #[cfg(target_os = "linux")]
@@ -1343,7 +1346,7 @@ impl Qwen36Model {
         let cfg = &self.cfg;
         let n = cfg.n_layer;
         let fuse = self.fuse_norm();
-        ensure!((1..=self.prefill_rows).contains(&m), "step of {m} rows");
+        ensure!((1..=sc.max_rows).contains(&m), "step of {m} rows");
         ensure!(st.pos + m <= st.capacity, "state capacity {}", st.capacity);
 
         let mut ring =
@@ -1784,7 +1787,7 @@ impl Qwen36Model {
         dflash2_aux: Option<(&Tensor, usize, usize)>,
     ) -> Result<()> {
         let cfg = &self.cfg;
-        ensure!((1..=self.prefill_rows).contains(&m), "step of {m} rows");
+        ensure!((1..=sc.max_rows).contains(&m), "step of {m} rows");
         ensure!(logits != Logits::All || m <= sc.verify_rows, "logits of {m} rows");
         ensure!(st.pos + m <= st.capacity, "state capacity {}", st.capacity);
         ensure!(layers.end <= cfg.n_layer, "layers {layers:?}");
@@ -2226,7 +2229,7 @@ impl Qwen36Model {
             self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP head loaded"))?;
         ensure!(keep <= m.min(sc.verify_rows), "{keep} hiddens of {m} MTP pairs");
         let ms = st.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP state"))?;
-        ensure!((1..=self.prefill_rows).contains(&m), "MTP over {m} pairs");
+        ensure!((1..=sc.max_rows).contains(&m), "MTP over {m} pairs");
         ensure!(pos0 + m <= st.capacity, "MTP rows past the state's capacity");
         k::embed(ctx, pass, &self.embed, tokens, &sc.xn, m)?;
         pass.memory_barrier()?;
