@@ -717,6 +717,13 @@ pub trait LanguageModel: Sized {
         0
     }
 
+    /// Bytes of pinned non-Vulkan accelerator memory held outside
+    /// `ctx.current_allocated()` (for example, Linux H16 ANE compiled programs
+    /// and replay snapshots); 0 when none are loaded.
+    fn extra_resident_bytes(&self) -> usize {
+        0
+    }
+
     /// The GPU buffers that hold the model's weights (the vision tower's and
     /// the draft head's included), without an expert cache's slab and slot
     /// tables, weights served from the page cache, or anything allocated

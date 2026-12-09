@@ -471,6 +471,19 @@ impl AneLinear {
         self.out_channels
     }
 
+    /// Kernel-side ANE memory held by this program outside Vulkan's
+    /// `current_allocated()` (subtracts surfaces imported via `dma-buf` so
+    /// they are not double-counted).
+    pub fn non_vulkan_resident_bytes(&self) -> usize {
+        let imported = match &self.backend {
+            AneLinearBackend::DmaBufSync { in_gpu, out_gpu, .. } => {
+                in_gpu.reserved_bytes() + out_gpu.reserved_bytes()
+            }
+            AneLinearBackend::MmapInPlace { .. } => 0,
+        };
+        self.prog.kernel_resident_bytes().saturating_sub(imported)
+    }
+
     /// Bytes of Borealis GPU memory imported for this program's input and
     /// output `dma-buf` surfaces (`0` in `MmapInPlace` mode).
     pub fn surface_bytes(&self) -> usize {
@@ -1947,11 +1960,21 @@ impl AneDenseFfn {
             }
         }
 
+        let loaded = Self {
+            chunk_m,
+            min_rows,
+            hidden,
+            ff,
+            quant,
+            dmabuf_sync,
+            ffn_layers,
+            mixer_layers,
+        };
         let mode_label = if dmabuf_sync { "dmabuf+sync_fd" } else { "mmap-in-place" };
         eprintln!(
             "ane_ffn: loaded {}/{} FFN layers ({} fused subgraphs), {}/{} mixer layers ({} mixer projs) on {} \
-             ({}, {}, {}, chunk_m={}, min_rows={}) in {:.2}s",
-            ffn_layers.len(),
+             ({}, {}, {}, chunk_m={}, min_rows={}, {:.2} GB outside Vulkan) in {:.2}s",
+            loaded.ffn_layers.len(),
             n_layer,
             fused_ffn_layers,
             mixer_loaded_layers,
@@ -1963,18 +1986,45 @@ impl AneDenseFfn {
             mode_label,
             chunk_m,
             min_rows,
+            loaded.non_vulkan_resident_bytes() as f64 / 1e9,
             t0.elapsed().as_secs_f64(),
         );
-        Ok(Some(Self {
-            chunk_m,
-            min_rows,
-            hidden,
-            ff,
-            quant,
-            dmabuf_sync,
-            ffn_layers,
-            mixer_layers,
-        }))
+        Ok(Some(loaded))
+    }
+
+    /// Total kernel-side ANE memory held by all loaded FFN and mixer programs
+    /// outside Vulkan's `current_allocated()`.
+    pub fn non_vulkan_resident_bytes(&self) -> usize {
+        let ffn_bytes: usize = self
+            .ffn_layers
+            .iter()
+            .map(|cell| match &*cell.borrow() {
+                AneFfnLayer::FusedSubgraph(lin) => lin.non_vulkan_resident_bytes(),
+                AneFfnLayer::Split { gate_up, down } => {
+                    let gu = match gate_up {
+                        GateUpProj::Fused(lin) => lin.non_vulkan_resident_bytes(),
+                        GateUpProj::Split { gate, up } => {
+                            gate.non_vulkan_resident_bytes()
+                                + up.non_vulkan_resident_bytes()
+                        }
+                    };
+                    gu + down.non_vulkan_resident_bytes()
+                }
+            })
+            .sum();
+        let mixer_bytes: usize = self
+            .mixer_layers
+            .iter()
+            .filter_map(|opt| opt.as_ref())
+            .map(|cell| {
+                let m = cell.borrow();
+                m.in_proj.as_ref().map_or(0, AneLinear::non_vulkan_resident_bytes)
+                    + m.out_proj
+                        .as_ref()
+                        .map_or(0, AneLinear::non_vulkan_resident_bytes)
+            })
+            .sum();
+        ffn_bytes + mixer_bytes
     }
 
     #[allow(clippy::too_many_arguments)]

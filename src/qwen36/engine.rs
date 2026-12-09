@@ -643,20 +643,28 @@ impl LanguageModel for Qwen36Model {
         model.draft_depth = draft_depth;
         model.verify_max_drafts = verify_max_drafts;
         if let Some(limit) = model.memory_limit {
-            // The weights and a scratch as the server allocates it (made
-            // here once to measure it), then the longest context whose
+            // The weights, scratch (made here once to measure it), and any
+            // non-Vulkan ANE kernel memory, then the longest context whose
             // session fits the rest: the server caps --max-seq there.
             let before = ctx.current_allocated();
             let probe = Qwen36Model::new_scratch(&model, ctx)?;
             let scratch = ctx.current_allocated().saturating_sub(before);
             drop(probe);
-            let allocated = before + scratch;
-            let checkpoints = crate::serve::CHECKPOINTS_PER_SESSION
-                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION;
+            let ane = model.ane_non_vulkan_bytes();
+            let allocated = before + scratch + ane;
+            let checkpoints = options.session_checkpoints.unwrap_or(
+                crate::serve::CHECKPOINTS_PER_SESSION
+                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+            );
             let context = model.fit_context(limit, allocated as u64, checkpoints)?;
+            let ane_note = if ane > 0 {
+                format!(" (including {:.2} GB ANE outside Vulkan)", ane as f64 / 1e9)
+            } else {
+                String::new()
+            };
             eprintln!(
                 "{arch}: --memory-limit-gb {:.1} ({:.1} GB) leaves {:.2} GB after {:.1} GB of weights and \
-                 scratch: contexts of up to {context} tokens (one session of {:.2} GB with \
+                 scratch{ane_note}: contexts of up to {context} tokens (one session of {:.2} GB with \
                  {checkpoints} snapshots); --max-seq is capped there",
                 limit as f64 / (1u64 << 30) as f64,
                 limit as f64 / 1e9,
@@ -1231,6 +1239,10 @@ impl LanguageModel for Qwen36Model {
 
     fn memory_limit(&self) -> Option<u64> {
         self.memory_limit
+    }
+
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane_non_vulkan_bytes()
     }
 
     fn kv_format(&self) -> crate::kernels::attention::KvFormat {

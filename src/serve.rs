@@ -1131,16 +1131,23 @@ impl<M: LanguageModel> Engine<M> {
             );
         }
         let tower = model.vision_tower();
+        let extra = model.extra_resident_bytes();
+        let loaded_resident = ctx.current_allocated() + extra;
         eprintln!(
-            "loaded {} in {:.1}s ({:.1} GB resident{}){}",
+            "loaded {} in {:.1}s ({:.1} GB resident{}{}){}",
             model_id::<M>(),
             started.elapsed().as_secs_f64(),
-            ctx.current_allocated() as f64 / 1e9,
+            loaded_resident as f64 / 1e9,
             match tower {
                 Some(VisionTower::Loaded { bytes, .. }) => {
                     format!(", {:.2} GB of it the vision tower", bytes as f64 / 1e9)
                 }
                 _ => String::new(),
+            },
+            if extra > 0 {
+                format!(", {:.2} GB ANE outside Vulkan", extra as f64 / 1e9)
+            } else {
+                String::new()
             },
             if drafts > 0 {
                 format!(", speculative decoding with {drafts} drafts per step")
@@ -1228,7 +1235,7 @@ impl<M: LanguageModel> Engine<M> {
         let mut scratch = model.new_scratch_with_capacity(&ctx, max_seq)?;
         warm_up(&ctx, &model, &mut scratch)?;
 
-        let allocated = ctx.current_allocated();
+        let allocated = ctx.current_allocated() + model.extra_resident_bytes();
         let working_set = ctx.recommended_working_set();
         let paged = model.paged_storage_bytes();
         let gb = |bytes: usize| bytes as f64 / 1e9;
@@ -1445,8 +1452,9 @@ impl<M: LanguageModel> Engine<M> {
         let preload_fits = |table_bytes: u64| {
             const RESERVE: u64 = 12 << 30;
             crate::qwen4exp::weights::physical_memory().is_none_or(|ram| {
-                ram.saturating_sub(ctx.current_allocated() as u64)
-                    >= table_bytes + RESERVE
+                ram.saturating_sub(
+                    (ctx.current_allocated() + model.extra_resident_bytes()) as u64,
+                ) >= table_bytes + RESERVE
             })
         };
         let preload = match model.paged_table() {
