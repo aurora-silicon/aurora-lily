@@ -459,23 +459,39 @@ impl ExpertCache {
         store: &GgufExpertStore,
         bucket_slots: &[usize],
     ) -> Result<Self> {
+        Self::new_gguf_in(ctx, store, bucket_slots, false)
+    }
+
+    /// Like [`Self::new_gguf`], placing the expert slabs in GPU-addressable
+    /// host-visible system RAM when `host_spill` is true on a discrete GPU
+    /// (slot lookup tables remain in VRAM).
+    pub fn new_gguf_in(
+        ctx: &MetalContext,
+        store: &GgufExpertStore,
+        bucket_slots: &[usize],
+        host_spill: bool,
+    ) -> Result<Self> {
         ensure!(
             bucket_slots.len() == store.buckets().len(),
             "bucket slot count {} != {} GGUF buckets",
             bucket_slots.len(),
             store.buckets().len()
         );
+        let alloc_slab = |len: usize| -> Result<Tensor> {
+            if host_spill {
+                Tensor::zeros_host(ctx, &[len], DType::I8)
+            } else {
+                Tensor::zeros(ctx, &[len], DType::I8)
+            }
+        };
         let (inter, hidden) = (store.inter(), store.hidden());
         let mut buckets = Vec::with_capacity(bucket_slots.len());
         let mut total_slots = 0usize;
         for (spec, &n_slots) in store.buckets().iter().zip(bucket_slots) {
             ensure!(n_slots > 0, "every GGUF expert bucket needs at least one slot");
-            let gate_buf =
-                Tensor::zeros(ctx, &[n_slots * spec.region_lens[0]], DType::I8)?;
-            let up_buf =
-                Tensor::zeros(ctx, &[n_slots * spec.region_lens[1]], DType::I8)?;
-            let down_buf =
-                Tensor::zeros(ctx, &[n_slots * spec.region_lens[2]], DType::I8)?;
+            let gate_buf = alloc_slab(n_slots * spec.region_lens[0])?;
+            let up_buf = alloc_slab(n_slots * spec.region_lens[1])?;
+            let down_buf = alloc_slab(n_slots * spec.region_lens[2])?;
             let gate =
                 QWeight::new(gate_buf, spec.gate_ty, spec.gate_cols, n_slots * inter)?;
             let up = QWeight::new(up_buf, spec.up_ty, spec.gate_cols, n_slots * inter)?;

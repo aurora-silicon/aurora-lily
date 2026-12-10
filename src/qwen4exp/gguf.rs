@@ -638,6 +638,14 @@ impl Mapped {
     /// expert tensors (when `skip_trunk_experts` is `Some(trunk_layers)`), and
     /// the blocks from `first_unused` on (the draft head when it is not
     /// loaded, or the layers `LILY_QWEN_LAYERS` leaves out).
+    ///
+    /// On discrete GPUs where the full model exceeds VRAM, `host_expert_from`
+    /// places trunk routed expert tensors for layers `>= host_expert_from` in
+    /// GPU-addressable host-visible system RAM (and `host_dense_from` spills
+    /// mapped dense tensors for layers `>= host_dense_from` if even dense
+    /// weights exceed VRAM), keeping hot dense layers, activations, and KV
+    /// caches in `DEVICE_LOCAL` VRAM.
+    #[allow(clippy::too_many_arguments)]
     fn map(
         ctx: &MetalContext,
         g: &Gguf,
@@ -645,17 +653,24 @@ impl Mapped {
         first_unused: usize,
         skip_embed: bool,
         skip_trunk_experts: Option<usize>,
+        host_expert_from: Option<usize>,
+        host_dense_from: Option<usize>,
+        trunk_layers: usize,
     ) -> Result<Self> {
         let block_index = |name: &str| {
             name.strip_prefix("blk.")
                 .and_then(|r| r.split('.').next())
                 .and_then(|n| n.parse::<usize>().ok())
         };
+        let is_trunk_expert = |name: &str| {
+            block_index(name).is_some_and(|il| il < trunk_layers)
+                && GGUF_REGION_NAMES.iter().any(|suffix| name.ends_with(suffix))
+        };
         let unused =
             |name: &str| block_index(name).is_some_and(|il| il >= first_unused);
         let cached_expert = |name: &str| {
-            let Some(trunk_layers) = skip_trunk_experts else { return false };
-            block_index(name).is_some_and(|il| il < trunk_layers)
+            let Some(cached_trunk) = skip_trunk_experts else { return false };
+            block_index(name).is_some_and(|il| il < cached_trunk)
                 && GGUF_REGION_NAMES.iter().any(|suffix| name.ends_with(suffix))
         };
         let skip = |t: &TensorInfo| {
@@ -664,6 +679,15 @@ impl Mapped {
                 || COPIED.iter().any(|c| t.name.ends_with(c))
                 || unused(&t.name)
                 || cached_expert(&t.name)
+        };
+        let host_spill = |t: &TensorInfo| -> bool {
+            if is_trunk_expert(&t.name) {
+                return host_expert_from.is_some_and(|from| {
+                    block_index(&t.name).is_some_and(|il| il >= from)
+                });
+            }
+            host_dense_from
+                .is_some_and(|from| block_index(&t.name).is_some_and(|il| il >= from))
         };
         let mut order: Vec<&TensorInfo> = g.tensors.iter().collect();
         order.sort_by_key(|t| t.offset);
@@ -674,19 +698,25 @@ impl Mapped {
                 i += 1;
                 continue;
             }
+            let spill = host_spill(order[i]);
             let start = order[i].offset;
             let mut end = start + order[i].bytes;
             let mut j = i + 1;
             while j < order.len()
                 && !skip(order[j])
+                && host_spill(order[j]) == spill
                 && order[j].offset + order[j].bytes - start <= REGION_BYTES
             {
                 end = order[j].offset + order[j].bytes;
                 j += 1;
             }
-            let (buf, inner) = ctx
-                .new_buffer_mapped(path, start, usize::try_from(end - start)?)
-                .with_context(|| format!("mapping {} bytes at {start}", end - start))?;
+            let len = usize::try_from(end - start)?;
+            let (buf, inner) = if spill {
+                ctx.new_buffer_mapped_host(path, start, len)
+            } else {
+                ctx.new_buffer_mapped(path, start, len)
+            }
+            .with_context(|| format!("mapping {} bytes at {start}", end - start))?;
             for t in &order[i..j] {
                 let at = inner + usize::try_from(t.offset - start)?;
                 tensors.insert(t.name.clone(), (buf.clone(), at, (*t).clone()));
@@ -1986,6 +2016,134 @@ fn probe_gpu_headroom(ctx: &MetalContext, bytes: u64) -> Result<()> {
     Ok(())
 }
 
+/// Plans VRAM vs host-visible system RAM placement for discrete GPUs whose
+/// `DEVICE_LOCAL` VRAM heap cannot hold the entire GGUF alongside scratch and
+/// a working session. Keeps dense weights, LM head, MTP, scratch, and session
+/// KV/GDN caches in VRAM first, places as many leading trunk routed-expert
+/// layers as fit in remaining VRAM, and spills the rest (plus `mmproj` when
+/// VRAM is tight) into GPU-addressable host-visible system RAM over PCIe.
+#[derive(Clone, Copy, Debug, Default)]
+struct DiscreteVramPlan {
+    /// Place `mmproj` vision weights in host-visible system RAM.
+    vision_host: bool,
+    /// Trunk layers `>= host_expert_from` place their routed experts in
+    /// host-visible system RAM (`None` keeps all mapped experts in VRAM).
+    host_expert_from: Option<usize>,
+    /// Fallback when even dense weights + scratch + session exceed VRAM:
+    /// mapped dense tensors for layers `>= host_dense_from` spill to host RAM.
+    host_dense_from: Option<usize>,
+    /// Place `ExpertCache` slabs (when SSD streaming is also active) in
+    /// host-visible system RAM instead of VRAM.
+    expert_slab_host: bool,
+    /// Usable VRAM budget planned against (bytes).
+    vram_budget: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_discrete_vram_placement(
+    ctx: &MetalContext,
+    g: &Gguf,
+    config: &Qwen4ExpConfig,
+    non_vision_resident_bytes: u64,
+    vision_bytes: u64,
+    scratch_reserve: u64,
+    plan_session: u64,
+    expert_slab_bytes: Option<u64>,
+) -> DiscreteVramPlan {
+    if !ctx.has_host_spill_memory() {
+        return DiscreteVramPlan::default();
+    }
+    let trunk = config.num_hidden_layers;
+    let vram_budget = (ctx.vram_working_set() as u64)
+        .saturating_sub(super::model::GPU_WORKING_SET_HEADROOM);
+    let mut layer_exp_bytes = vec![0u64; trunk];
+    let mut layer_mapped_dense_bytes = vec![0u64; trunk];
+    for t in &g.tensors {
+        let Some(il) = t
+            .name
+            .strip_prefix("blk.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|n| n.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        if il >= trunk {
+            continue;
+        }
+        if GGUF_REGION_NAMES.iter().any(|s| t.name.ends_with(s)) {
+            layer_exp_bytes[il] = layer_exp_bytes[il].saturating_add(t.bytes);
+        } else if !COPIED.iter().any(|c| t.name.ends_with(c)) {
+            layer_mapped_dense_bytes[il] =
+                layer_mapped_dense_bytes[il].saturating_add(t.bytes);
+        }
+    }
+    let total_exp_bytes: u64 = layer_exp_bytes.iter().sum();
+    let vram_fixed = non_vision_resident_bytes
+        .saturating_add(scratch_reserve)
+        .saturating_add(plan_session);
+    let needed_with_all = vram_fixed
+        .saturating_add(vision_bytes)
+        .saturating_add(expert_slab_bytes.unwrap_or(total_exp_bytes));
+    if needed_with_all <= vram_budget {
+        return DiscreteVramPlan { vram_budget, ..DiscreteVramPlan::default() };
+    }
+    // VRAM cannot hold everything: keep `mmproj` in host-visible system RAM so
+    // rare image encoding does not crowd out hot text-generation weights/KV.
+    let vision_host = vision_bytes > 0;
+    // If even dense weights + scratch + session exceed VRAM, spill trailing
+    // layers' mapped dense tensors until they fit.
+    let mut host_dense_from = None;
+    let mut vram_used = vram_fixed;
+    if vram_used > vram_budget {
+        for il in (0..trunk).rev() {
+            if vram_used <= vram_budget {
+                break;
+            }
+            vram_used = vram_used.saturating_sub(layer_mapped_dense_bytes[il]);
+            host_dense_from = Some(il);
+        }
+    }
+    let vram_spare = vram_budget.saturating_sub(vram_used);
+    if let Some(slab_bytes) = expert_slab_bytes {
+        let expert_slab_host = slab_bytes > vram_spare;
+        return DiscreteVramPlan {
+            vision_host,
+            host_expert_from: None,
+            host_dense_from,
+            expert_slab_host,
+            vram_budget,
+        };
+    }
+    // Resident trunk experts: fit as many leading layers as stay within
+    // `vram_spare`, or honor `LILY_VRAM_EXPERT_LAYERS=<n>` when set.
+    let vram_layers = if let Some(n) = std::env::var("LILY_VRAM_EXPERT_LAYERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        n.min(trunk)
+    } else {
+        let mut acc = 0u64;
+        let mut count = 0usize;
+        for &b in &layer_exp_bytes {
+            if acc.saturating_add(b) <= vram_spare {
+                acc = acc.saturating_add(b);
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        count
+    };
+    let host_expert_from = (vram_layers < trunk).then_some(vram_layers);
+    DiscreteVramPlan {
+        vision_host,
+        host_expert_from,
+        host_dense_from,
+        expert_slab_host: false,
+        vram_budget,
+    }
+}
+
 /// Allocates a GGUF `ExpertCache` for `bucket_slots` and verifies that
 /// `probe_bytes` of remaining GPU headroom fits alongside it. When the first
 /// attempt hits a tighter runtime GPU limit (for example an unconfigured
@@ -1998,9 +2156,10 @@ fn alloc_gguf_cache_dynamic(
     initial_buckets: Vec<usize>,
     probe_bytes: u64,
     allow_shrink: bool,
+    host_spill: bool,
 ) -> Result<(ExpertCache, Vec<usize>, bool)> {
     let try_alloc = |buckets: &[usize]| -> Result<ExpertCache> {
-        let cache = ExpertCache::new_gguf(ctx, store, buckets)?;
+        let cache = ExpertCache::new_gguf_in(ctx, store, buckets, host_spill)?;
         if probe_bytes > 0 {
             probe_gpu_headroom(ctx, probe_bytes)?;
         }
@@ -2198,10 +2357,10 @@ pub fn load(
         })
         .unwrap_or(0);
     let scratch_reserve = gguf_scratch_reserve(config, ctx.matrix_units());
-    let base_resident_bytes =
+    let non_vision_resident_bytes =
         gguf_resident_bytes(&g, config, first_unused, paged, loads_draft_embed)
-            .saturating_add(vision_bytes)
             .saturating_add(dflash2_fixed_bytes);
+    let base_resident_bytes = non_vision_resident_bytes.saturating_add(vision_bytes);
 
     // Load ANE prefill programs before planning/allocating the GGUF expert
     // slab so imported ANE dma-buf surfaces are accounted for in both the
@@ -2344,24 +2503,61 @@ pub fn load(
         Err(e) => return Err(e),
     };
 
+    // Plan VRAM vs host-visible system RAM placement on discrete GPUs once we
+    // know whether trunk experts are fully resident or SSD-streamed.
+    let planned_slab_bytes =
+        |p: &Option<(GgufExpertStore, Vec<usize>)>| -> Option<u64> {
+            p.as_ref().map(|(store, buckets)| {
+                buckets
+                    .iter()
+                    .zip(store.buckets())
+                    .map(|(&n, b)| n as u64 * b.slice_bytes() as u64)
+                    .sum()
+            })
+        };
+    let mut vram_plan = plan_discrete_vram_placement(
+        ctx,
+        &g,
+        config,
+        non_vision_resident_bytes,
+        vision_bytes,
+        scratch_reserve,
+        plan_session,
+        planned_slab_bytes(&planned),
+    );
+
     // Map resident weights first so the dynamic expert-slab probe (or the
     // resident minimum-context headroom check when auto-ANE is active) sees
     // the real GPU allocation headroom. If automatic ANE surfaces crowd out
     // resident weights or their minimum context reserve, drop ANE and retry
     // mapping on GPU alone.
     let map_with_optional_headroom = |skip: Option<usize>,
-                                      check_resident_headroom: bool|
+                                      check_resident_headroom: bool,
+                                      vp: DiscreteVramPlan|
      -> Result<(
         Mapped,
         Option<Box<super::vision_weights::VisionWeights>>,
         u64,
     )> {
         let before = ctx.current_allocated() as u64;
-        let mapped = Mapped::map(ctx, &g, path, first_unused, paged, skip)?;
+        let mapped = Mapped::map(
+            ctx,
+            &g,
+            path,
+            first_unused,
+            paged,
+            skip,
+            vp.host_expert_from,
+            vp.host_dense_from,
+            config.num_hidden_layers,
+        )?;
         let vision = match mmproj.as_ref() {
-            Some((mm, v)) => {
-                Some(Box::new(super::vision_weights::load_gguf(ctx, mm, v)?))
-            }
+            Some((mm, v)) => Some(Box::new(super::vision_weights::load_gguf_in(
+                ctx,
+                mm,
+                v,
+                vp.vision_host,
+            )?)),
             None => None,
         };
         let used = (ctx.current_allocated() as u64).saturating_sub(before);
@@ -2383,6 +2579,7 @@ pub fn load(
     let (mapped, vision, mapped_bytes) = match map_with_optional_headroom(
         skip_trunk_experts,
         check_resident_headroom,
+        vram_plan,
     ) {
         Ok(res) => res,
         #[cfg(target_os = "linux")]
@@ -2393,12 +2590,45 @@ pub fn load(
             ane_prefill = None;
             resident_bytes = base_resident_bytes;
             planned = plan_buckets(resident_bytes)?;
+            vram_plan = plan_discrete_vram_placement(
+                ctx,
+                &g,
+                config,
+                non_vision_resident_bytes,
+                vision_bytes,
+                scratch_reserve,
+                plan_session,
+                planned_slab_bytes(&planned),
+            );
             let retry_skip = planned.as_ref().map(|_| config.num_hidden_layers);
-            map_with_optional_headroom(retry_skip, false)?
+            map_with_optional_headroom(retry_skip, false, vram_plan)?
         }
         Err(e) => return Err(e),
     };
     let remaining_resident = base_resident_bytes.saturating_sub(mapped_bytes);
+    if ctx.has_host_spill_memory()
+        && (vram_plan.host_expert_from.is_some()
+            || vram_plan.vision_host
+            || vram_plan.host_dense_from.is_some()
+            || vram_plan.expert_slab_host)
+    {
+        const GB: f64 = (1u64 << 30) as f64;
+        let vram_exp_layers =
+            vram_plan.host_expert_from.unwrap_or(config.num_hidden_layers);
+        let host_exp_layers = config.num_hidden_layers.saturating_sub(vram_exp_layers);
+        eprintln!(
+            "qwen4 (hybrid VRAM+RAM on {}): VRAM {:.2}/{:.2} GiB (dense + {}/{} routed-expert layers), host RAM {:.2} GiB ({} expert layers{}{})",
+            ctx.device_name(),
+            ctx.vram_allocated() as f64 / GB,
+            vram_plan.vram_budget as f64 / GB,
+            if planned.is_some() { 0 } else { vram_exp_layers },
+            config.num_hidden_layers,
+            ctx.host_allocated() as f64 / GB,
+            if planned.is_some() { 0 } else { host_exp_layers },
+            if vram_plan.vision_host { " + vision" } else { "" },
+            if vram_plan.expert_slab_host { " + expert cache slab" } else { "" },
+        );
+    }
 
     let mut effective_limit = memory_limit;
     let expert_cache = match planned {
@@ -2413,6 +2643,7 @@ pub fn load(
                 initial_buckets,
                 probe_bytes,
                 allow_shrink,
+                vram_plan.expert_slab_host,
             ) {
                 Ok(res) => res,
                 #[cfg(target_os = "linux")]
@@ -2444,6 +2675,7 @@ pub fn load(
                         retry_buckets,
                         probe_bytes,
                         allow_shrink,
+                        vram_plan.expert_slab_host,
                     )?
                 }
                 Err(e) => return Err(e),

@@ -2002,11 +2002,21 @@ impl Qwen4ExpModel {
                     {
                         file_bytes = file_bytes.saturating_add(meta.len());
                     }
-                    let ram = machine_memory.or_else(weights::physical_memory);
+                    let vram_extra =
+                        if ctx.has_host_spill_memory() && machine_memory.is_none() {
+                            (ctx.vram_working_set() as u64)
+                                .saturating_sub(GPU_WORKING_SET_HEADROOM)
+                        } else {
+                            0
+                        };
+                    let ram = machine_memory
+                        .or_else(weights::physical_memory)
+                        .map(|r| r.saturating_add(vram_extra));
                     let avail = machine_memory
                         .is_none()
                         .then(weights::available_memory)
-                        .flatten();
+                        .flatten()
+                        .map(|a| a.saturating_add(vram_extra));
                     let aurora_cap = machine_memory
                         .is_none()
                         .then(weights::aurora_gpu_budget)
@@ -2276,6 +2286,16 @@ impl Qwen4ExpModel {
             }
             None => 0,
         };
+        let vram_limit = ctx.has_host_spill_memory().then(|| {
+            (ctx.vram_working_set() as u64).saturating_sub(GPU_WORKING_SET_HEADROOM)
+        });
+        let remaining_for_session = |total_alloc: u64, vram_alloc: u64| -> u64 {
+            let total_rem = limit.saturating_sub(total_alloc);
+            match vram_limit {
+                Some(vl) => total_rem.min(vl.saturating_sub(vram_alloc)),
+                None => total_rem,
+            }
+        };
         let peak = |model: &Self, context: usize| -> Result<u64> {
             let capacity = (context + LOOKAHEAD).min(MAX_SEQ);
             Ok(session_peak(
@@ -2287,37 +2307,48 @@ impl Qwen4ExpModel {
             )?
             .saturating_add(df_ring_total))
         };
-        let fits = |model: &Self, context: usize, allocated: u64| -> Result<bool> {
-            Ok(allocated + peak(model, context)? <= limit)
+        let fits = |model: &Self,
+                    context: usize,
+                    total_alloc: u64,
+                    vram_alloc: u64|
+         -> Result<bool> {
+            Ok(peak(model, context)? <= remaining_for_session(total_alloc, vram_alloc))
         };
         self.prefill_upfront = true;
-        let measure = |model: &Self, capacity: usize| -> Result<u64> {
-            let before = ctx.current_allocated();
+        let measure = |model: &Self, capacity: usize| -> Result<(u64, u64)> {
+            let before_total = ctx.current_allocated();
+            let before_vram = ctx.vram_allocated();
             let s = model.new_scratch_with_capacity(ctx, capacity)?;
-            let scratch = ctx.current_allocated().saturating_sub(before);
+            let scratch_total = ctx.current_allocated().saturating_sub(before_total);
+            let scratch_vram = ctx.vram_allocated().saturating_sub(before_vram);
             drop(s);
-            Ok((before + scratch) as u64)
+            Ok((
+                (before_total + scratch_total) as u64,
+                (before_vram + scratch_vram) as u64,
+            ))
         };
-        let longest = |model: &Self, allocated: u64| -> Result<usize> {
-            longest_context(
-                &model.config,
-                mtp,
-                model.kv_format,
-                model.context_cap,
-                limit.saturating_sub(allocated).saturating_sub(df_ring_total),
-                checkpoints,
-            )
-        };
+        let longest =
+            |model: &Self, total_alloc: u64, vram_alloc: u64| -> Result<usize> {
+                longest_context(
+                    &model.config,
+                    mtp,
+                    model.kv_format,
+                    model.context_cap,
+                    remaining_for_session(total_alloc, vram_alloc).saturating_sub(df_ring_total),
+                    checkpoints,
+                )
+            };
         // The prefill chunk's scratch (about 0.55 GB per 1024 rows) against
         // the context: a smaller chunk where the full one leaves less than
         // 32K tokens (of capacity: the context and its lookahead), or fails to
         // allocate on a tight GPU heap.
-        let (mut allocated, mut context);
+        let (mut allocated, mut vram_allocated, mut context);
         loop {
             match measure(self, self.context_cap.min(32768)) {
-                Ok(a) => {
-                    allocated = a;
-                    context = longest(self, allocated)?;
+                Ok((tot, vram)) => {
+                    allocated = tot;
+                    vram_allocated = vram;
+                    context = longest(self, allocated, vram_allocated)?;
                     if context + LOOKAHEAD >= 32768 || self.prefill_chunk <= 512 {
                         break;
                     }
@@ -2331,15 +2362,17 @@ impl Qwen4ExpModel {
         // The scratch grows a little with the capacity: measured again at
         // the context found.
         if context > 32768 {
-            allocated = measure(self, context)?;
-            context = longest(self, allocated)?;
+            let (tot, vram) = measure(self, context)?;
+            allocated = tot;
+            vram_allocated = vram;
+            context = longest(self, allocated, vram_allocated)?;
         }
         ensure!(
-            context > 4096 || fits(self, context, allocated)?,
+            context > 4096 || fits(self, context, allocated, vram_allocated)?,
             "--memory-limit-gb {:.1} leaves {:.2} GB after {:.1} GB of weights and scratch: not \
              even a 4096-token session fits",
             limit as f64 / (1u64 << 30) as f64,
-            limit.saturating_sub(allocated) as f64 / 1e9,
+            remaining_for_session(allocated, vram_allocated) as f64 / 1e9,
             allocated as f64 / 1e9
         );
         self.context_cap = context;
