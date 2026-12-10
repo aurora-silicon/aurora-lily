@@ -945,21 +945,10 @@ pub fn moe_grouped_slotted(
     let pairs = m * used;
     let mu = ctx.matrix_units();
     let can_m8 = !mu && ctx.matrix8_f16();
-    let m8_name = |ty: GgmlType| -> Option<&'static str> {
-        Some(match ty {
-            GgmlType::Iq2Xxs => "sgemm_moe_iq2_xxs_m8",
-            GgmlType::Iq2S => "sgemm_moe_iq2_s_m8",
-            GgmlType::Q5K => "sgemm_moe_q5_k_m8",
-            GgmlType::Q6K => "sgemm_moe_q6_k_m8",
-            GgmlType::Q4K => "sgemm_moe_q4_k_m8",
-            GgmlType::Iq4Nl => "sgemm_moe_iq4_nl_m8",
-            GgmlType::Q8_0 => "sgemm_moe_q8_0_m8",
-            GgmlType::Bf16 => "sgemm_moe_bf16_m8",
-            _ => return None,
-        })
-    };
-    let gu_m8 = can_m8.then(|| m8_name(gate_up.ty)).flatten();
-    let dn_m8 = can_m8.then(|| m8_name(down.ty)).flatten();
+    let gu_m8 =
+        can_m8.then(|| crate::kernels::inkling2::sgemm_moe_m8_name(gate_up.ty)).flatten();
+    let dn_m8 =
+        can_m8.then(|| crate::kernels::inkling2::sgemm_moe_m8_name(down.ty)).flatten();
     let tiles_32 = pairs.div_ceil(32) + experts;
     let tile_rows =
         if gu_m8.is_some() && dn_m8.is_some() && sc.tiles.numel() >= 3 * tiles_32 {
@@ -1045,7 +1034,9 @@ pub fn moe_grouped_slotted(
                 (GgmlType::Q5_1, false) => "sgemm_moe_q5_1",
                 (GgmlType::Q8_0, false) => "sgemm_moe_q8_0",
                 (GgmlType::Bf16, false) => "sgemm_moe_bf16",
-                (other, _) => anyhow::bail!("no grouped Gemma expert GEMM over {other:?}"),
+                (other, _) => {
+                    anyhow::bail!("no grouped Gemma expert GEMM over {other:?}")
+                }
             }
         };
         let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;

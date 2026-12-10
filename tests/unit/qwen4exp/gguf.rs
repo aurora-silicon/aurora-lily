@@ -1153,7 +1153,7 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
 
     let mut cache = ExpertCache::new_gguf(&ctx, &store, &bucket_slots).unwrap();
     let ranking = UsageRanking::uniform(layers, experts);
-    cache.fill_and_serve_gguf(store, &ranking, used, 0.1, 500, true, None).unwrap();
+    cache.fill_and_serve_gguf(store, &ranking, used, Some(0.1), 500, true, None).unwrap();
     let link = cache.link();
 
     let mut rand_f32 = |n: usize| -> Vec<f32> {
@@ -1355,7 +1355,7 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
                 store_check,
                 &short_ranking,
                 used,
-                0.25,
+                Some(0.25),
                 1000,
                 false,
                 None

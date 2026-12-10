@@ -2478,7 +2478,7 @@ pub fn sgemm_moe_name(ty: GgmlType) -> Option<&'static str> {
 
 /// Whether `sgemm_m8.comp`'s grouped 8x8x8 FP16 cooperative-matrix MoE kernel
 /// supports weights of `ty`.
-fn sgemm_moe_m8_name(ty: GgmlType) -> Option<&'static str> {
+pub(crate) fn sgemm_moe_m8_name(ty: GgmlType) -> Option<&'static str> {
     Some(match ty {
         GgmlType::Q8_0 => "sgemm_moe_q8_0_m8",
         GgmlType::Q4K => "sgemm_moe_q4_k_m8",
