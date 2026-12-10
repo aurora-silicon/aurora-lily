@@ -587,8 +587,13 @@ impl LanguageModel for Qwen36Model {
             );
         }
         if let Some(df_dir) = &dflash2_dir {
-            let df = crate::dflash2::DFlash2Weights::load(ctx, df_dir, &model.cfg)?;
-            let q8 = crate::dflash2::dflash2_pack_q8_env();
+            let pack = crate::dflash2::resolve_dflash2_pack(model.memory_limit.is_some());
+            let df = crate::dflash2::DFlash2Weights::load_with_pack(
+                ctx,
+                df_dir,
+                &model.cfg,
+                pack,
+            )?;
             let load_hybrid_mtp =
                 model.memory_limit.is_none() && crate::dflash2::dflash2_hybrid_env();
             if load_hybrid_mtp && let Some(p) = model.find_mtp(path)? {
@@ -605,7 +610,7 @@ impl LanguageModel for Qwen36Model {
                 df.config.num_hidden_layers,
                 df.config.block_size,
                 df.config.sliding_window,
-                if q8 { "Q8_0" } else { "BF16" },
+                pack.label(),
                 df.bytes as f64 / (1024.0 * 1024.0),
                 df_dir.display(),
             );

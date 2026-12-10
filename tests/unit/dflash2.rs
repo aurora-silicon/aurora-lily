@@ -100,7 +100,10 @@ fn parses_radixark_qwen4_dflash2_config() {
     assert_eq!(cfg.tap_index_at_layer_entry(37), None);
     assert_eq!(cfg.tap_index_at_layer_exit(19), None);
     assert_eq!(cfg.ring_bytes().unwrap(), 20 * 1024 * 1024);
-    assert!(cfg.approx_fixed_bytes(true).unwrap() > 500 * 1024 * 1024);
+    let q8_bytes = cfg.approx_fixed_bytes(DFlash2Pack::Q8_0).unwrap();
+    let q4_bytes = cfg.approx_fixed_bytes(DFlash2Pack::Q4K).unwrap();
+    assert!(q8_bytes > 500 * 1024 * 1024);
+    assert!(q4_bytes < q8_bytes, "Q4_K ({q4_bytes}) should be smaller than Q8_0 ({q8_bytes})");
 }
 
 #[test]
@@ -537,4 +540,59 @@ fn gate_dflash2_proposals_with_cost_handles_allow_zero_and_steep_slope() {
     let keep1 =
         gate_dflash2_proposals_with_cost(toks, &[0.20, 0.20, 0.20], 1.32, 0.24, false);
     assert_eq!(keep1.len(), 1);
+}
+
+#[test]
+fn quantize_bf16_to_q4_k_round_trips_and_pack_resolution() {
+    let rows = 4usize;
+    let cols = 512usize;
+    let mut bf16_vals = Vec::with_capacity(rows * cols);
+    let mut x = 0x1234_5678_9abc_def0u64;
+    for r in 0..rows {
+        for c in 0..cols {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // Mix signed ranges and an all-zero sub-block to cover zero scales.
+            let f = if r == 3 && c < 64 {
+                0.0
+            } else {
+                let u = ((x as u32) as f32 / u32::MAX as f32) * 2.0 - 1.0;
+                u * (0.2 + 0.5 * (r as f32))
+            };
+            bf16_vals.push(half::bf16::from_f32(f).to_bits());
+        }
+    }
+    let q4 = quantize_bf16_to_q4_k(bytemuck::cast_slice(&bf16_vals), rows, cols);
+    assert_eq!(q4.len(), rows * (cols / 256) * 144);
+    let mut deq = vec![0.0f32; rows * cols];
+    crate::gguf::dequantize(crate::gguf::GgmlType::Q4K, &q4, &mut deq).unwrap();
+
+    let mut sq_err = 0.0f64;
+    let mut sq_ref = 0.0f64;
+    let mut max_err = 0.0f32;
+    for (i, &bits) in bf16_vals.iter().enumerate() {
+        let want = half::bf16::from_bits(bits).to_f32();
+        let got = deq[i];
+        let err = (got - want).abs();
+        max_err = max_err.max(err);
+        sq_err += f64::from(err) * f64::from(err);
+        sq_ref += f64::from(want) * f64::from(want);
+        if i >= 3 * cols && i < 3 * cols + 64 {
+            assert_eq!(got, 0.0, "all-zero sub-block must dequantize to 0.0");
+        }
+    }
+    let rel_rmse = (sq_err / sq_ref).sqrt();
+    assert!(
+        rel_rmse < 0.08,
+        "Q4_K relative RMSE too high: {rel_rmse:.4} (max_err={max_err:.4})"
+    );
+
+    assert_eq!(resolve_dflash2_pack_from(None, None, false), DFlash2Pack::Q8_0);
+    assert_eq!(resolve_dflash2_pack_from(None, None, true), DFlash2Pack::Q4K);
+    assert_eq!(resolve_dflash2_pack_from(Some("q4"), None, false), DFlash2Pack::Q4K);
+    assert_eq!(resolve_dflash2_pack_from(Some("q8"), None, true), DFlash2Pack::Q8_0);
+    assert_eq!(resolve_dflash2_pack_from(Some("bf16"), None, true), DFlash2Pack::Bf16);
+    assert_eq!(resolve_dflash2_pack_from(None, Some("0"), true), DFlash2Pack::Bf16);
+    assert_eq!(resolve_dflash2_pack_from(None, Some("1"), true), DFlash2Pack::Q8_0);
 }
