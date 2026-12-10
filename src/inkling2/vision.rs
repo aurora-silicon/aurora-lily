@@ -154,6 +154,7 @@ struct AneVisionBlock {
 #[cfg(target_os = "linux")]
 struct AneVisionAccel {
     chunk_m: usize,
+    non_vulkan_bytes: usize,
     blocks: Vec<Option<std::cell::RefCell<AneVisionBlock>>>,
     projector: Option<std::cell::RefCell<AneGeluMlp>>,
 }
@@ -511,18 +512,37 @@ impl AneVisionAccel {
             return Ok(None);
         }
 
+        let mlp_non_vk = |m: &AneGeluMlp| match m {
+            AneGeluMlp::Fused(lin) => lin.non_vulkan_resident_bytes(),
+            AneGeluMlp::Pair(a, b) => {
+                a.non_vulkan_resident_bytes() + b.non_vulkan_resident_bytes()
+            }
+        };
+        let non_vulkan_bytes: usize = ane_blocks
+            .iter()
+            .filter_map(|b| b.as_ref())
+            .map(|cell| {
+                let blk = cell.borrow();
+                blk.qkv.as_ref().map_or(0, AneLinear::non_vulkan_resident_bytes)
+                    + blk.wo.as_ref().map_or(0, AneLinear::non_vulkan_resident_bytes)
+                    + blk.ff_mlp.as_ref().map_or(0, mlp_non_vk)
+            })
+            .sum::<usize>()
+            + projector.as_ref().map_or(0, |p| mlp_non_vk(&p.borrow()));
+
         let mode = if dmabuf_sync { "dmabuf+sync_fd" } else { "mmap-in-place" };
         eprintln!(
             "ane_vision: loaded {loaded_blocks}/{} ViT blocks + projector={} ({loaded_projs} projs) \
-             on {} ({}, {}, {mode}, chunk_m={chunk_m}) in {:.2}s",
+             on {} ({}, {}, {mode}, chunk_m={chunk_m}, non_vk={:.0} MiB) in {:.2}s",
             cfg.n_layer,
             projector.is_some(),
             dev.path.display(),
             dev.chip_name(),
             quant.name(),
+            non_vulkan_bytes as f64 / (1u64 << 20) as f64,
             t0.elapsed().as_secs_f64(),
         );
-        Ok(Some(Self { chunk_m, blocks: ane_blocks, projector }))
+        Ok(Some(Self { chunk_m, non_vulkan_bytes, blocks: ane_blocks, projector }))
     }
 
     fn run_qkv(
@@ -869,6 +889,19 @@ fn gelu_erf(x: f32) -> f32 {
 }
 
 impl Inkling2Vision {
+    /// Kernel-side ANE memory held by this vision tower outside Vulkan's
+    /// `current_allocated()`.
+    pub fn ane_non_vulkan_bytes(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            self.ane.as_ref().map_or(0, |a| a.non_vulkan_bytes)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
     pub fn load(ctx: &MetalContext, path: &Path, text_hidden: usize) -> Result<Self> {
         let g = Gguf::open(path)?;
         let cfg = VisionConfig::from_gguf(&g, text_hidden)?;

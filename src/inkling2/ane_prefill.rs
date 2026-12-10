@@ -29,8 +29,8 @@ use super::model::LayerW;
 use crate::ane::{DRM_ANE_ABI_V3, probe_devices};
 use crate::ane_ffn::{
     AneLinear, AneQuant, DEFAULT_MIN_ROWS, PendingRing, SEM_RING_SLOTS,
-    compile_weights_with_bias, parse_prefill_env_with_default,
-    resolve_prefill_config_with_default,
+    compile_weights_with_bias, estimate_linear_resident_bytes,
+    parse_prefill_env_with_default, resolve_prefill_config_with_default,
 };
 use crate::ane_hwx::AneTarget;
 use crate::kernels::glm53::QWeight;
@@ -47,11 +47,12 @@ pub const INKLING2_ANE_DEFAULT_CHUNK_M: usize = 1024;
 /// saving 25% of `wo` surface memory vs `1024`).
 pub const INKLING2_ANE_DEFAULT_WO_CHUNK_M: usize = 768;
 
-/// Compact spatial widths used when `--memory-limit-gb` leaves less than 600 MiB
-/// of ANE surface headroom (halves surface footprint from ~585 MiB to ~292 MiB).
+/// Compact spatial widths used when `--memory-limit-gb` leaves less than 2 GiB
+/// of total ANE resident headroom (halves surface footprint from ~585 MiB to
+/// ~292 MiB so more physical layers fit within the total RAM cap).
 const INKLING2_ANE_COMPACT_CHUNK_M: usize = 512;
 const INKLING2_ANE_COMPACT_WO_CHUNK_M: usize = 384;
-const INKLING2_ANE_WIDE_SURFACE_THRESHOLD: u64 = 600 << 20;
+const INKLING2_ANE_WIDE_RESIDENT_THRESHOLD: u64 = 2048 << 20;
 
 /// Physical layers compiled in parallel per batch.
 const COMPILE_BATCH_LAYERS: usize = 4;
@@ -104,21 +105,33 @@ pub struct Inkling2AnePrefill {
     pub quant: AneQuant,
     pub dmabuf_sync: bool,
     pub surface_bytes: u64,
+    pub non_vulkan_bytes: u64,
+    pub total_resident_bytes: u64,
     layers: Vec<Option<RefCell<Inkling2AneLayer>>>,
 }
 
 impl Inkling2AnePrefill {
+    /// Kernel-side ANE memory held outside Vulkan's `current_allocated()`.
+    pub fn non_vulkan_resident_bytes(&self) -> usize {
+        self.non_vulkan_bytes as usize
+    }
+
     /// Probes `/dev/accel` + Borealis external-interop capabilities and
     /// compiles/loads Inkling 2 Mini's 24 physical layers' dense attention
     /// projections onto ANE. Honors `LILY_ANE_PREFILL` (`0`/`off`, `int8`,
     /// `int4`, `fp16`, `all`, etc.), `LILY_ANE_PREFILL_MIXER`,
     /// `LILY_ANE_PREFILL_M`, `LILY_ANE_PREFILL_MIN_ROWS`,
     /// `LILY_ANE_PREFILL_LAYERS`, and `LILY_ANE_NO_DMABUF`.
+    ///
+    /// When `max_ane_bytes` is `Some(cap)`, caps total physical ANE resident
+    /// memory (both Vulkan-imported `dma-buf` surfaces and non-Vulkan kernel
+    /// HWX/snapshot allocations) to `cap` so memory-limited machines stay
+    /// inside `--memory-limit-gb`.
     pub(super) fn maybe_load(
         ctx: &MetalContext,
         cfg: &Config,
         model_layers: &[LayerW],
-        max_surface_bytes: Option<u64>,
+        max_ane_bytes: Option<u64>,
     ) -> Result<Option<Self>> {
         let env_prefill = std::env::var("LILY_ANE_PREFILL").ok();
         let env_mixer = std::env::var("LILY_ANE_PREFILL_MIXER").ok();
@@ -191,16 +204,16 @@ impl Inkling2AnePrefill {
             .ok()
             .and_then(|v| v.parse::<usize>().ok());
         let max_layers = explicit_layers.unwrap_or(n_phys).min(n_phys);
-        let max_surface_bytes =
-            if explicit_layers.is_some() { None } else { max_surface_bytes };
+        let max_ane_bytes =
+            if explicit_layers.is_some() { None } else { max_ane_bytes };
 
         let explicit_chunk_m = std::env::var("LILY_ANE_PREFILL_M")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0);
         let wide_surfaces = dmabuf_sync
-            && max_surface_bytes
-                .is_none_or(|cap| cap >= INKLING2_ANE_WIDE_SURFACE_THRESHOLD);
+            && max_ane_bytes
+                .is_none_or(|cap| cap >= INKLING2_ANE_WIDE_RESIDENT_THRESHOLD);
         let chunk_m = explicit_chunk_m.unwrap_or(if wide_surfaces {
             INKLING2_ANE_DEFAULT_CHUNK_M
         } else {
@@ -227,32 +240,34 @@ impl Inkling2AnePrefill {
         let mut layers: Vec<Option<RefCell<Inkling2AneLayer>>> =
             (0..n_phys).map(|_| None).collect();
         let mut total_surface_bytes = 0u64;
+        let mut total_non_vulkan_bytes = 0u64;
+        let mut total_resident_bytes = 0u64;
         let mut total_hwx_bytes = 0u64;
         let mut loaded_layers = 0usize;
         let mut loaded_projs = 0usize;
         let mut stopped = false;
 
-        let est_surface_bytes = |in_c: usize, out_c: usize, cm: usize| -> u64 {
-            if !dmabuf_sync {
-                return 0;
-            }
-            (crate::ane_hwx::surface_alloc_bytes(in_c, cm) as u64).saturating_add(
-                crate::ane_hwx::surface_alloc_bytes(out_c, cm) as u64,
-            )
+        // Under a memory cap, compile one physical layer at a time so peak
+        // transient f32 dequant + HWX compiler buffers stay ~85 MiB instead of
+        // ~400-600 MiB on 16 GB devices.
+        let batch_layers = if max_ane_bytes.is_some() { 1 } else { COMPILE_BATCH_LAYERS };
+
+        let est_proj_bytes = |in_c: usize, out_c: usize, cm: usize| -> u64 {
+            estimate_linear_resident_bytes(quant, in_c, out_c, cm)
         };
 
-        for batch_start in (0..max_layers).step_by(COMPILE_BATCH_LAYERS) {
+        for batch_start in (0..max_layers).step_by(batch_layers) {
             if stopped {
                 break;
             }
             let first_qw = cfg.n_head[batch_start] * cfg.head_dim;
-            let first_min = est_surface_bytes(h, 2 * first_qw, chunk_m);
-            if let Some(cap) = max_surface_bytes
-                && total_surface_bytes.saturating_add(first_min) > cap
+            let first_min = est_proj_bytes(h, 2 * first_qw, chunk_m);
+            if let Some(cap) = max_ane_bytes
+                && total_resident_bytes.saturating_add(first_min) > cap
             {
-                if total_surface_bytes > 0 {
+                if total_resident_bytes > 0 {
                     eprintln!(
-                        "inkling2 ane: reached surface budget ({:.0} MiB) before physical layer {batch_start}; remaining layers stay on GPU",
+                        "inkling2 ane: reached total ANE budget ({:.0} MiB) before physical layer {batch_start}; remaining layers stay on GPU",
                         cap as f64 / (1u64 << 20) as f64
                     );
                 }
@@ -260,19 +275,18 @@ impl Inkling2AnePrefill {
             }
 
             let mut batch_end = batch_start;
-            let mut planned_surf = total_surface_bytes;
-            while batch_end < max_layers
-                && batch_end - batch_start < COMPILE_BATCH_LAYERS
-            {
+            let mut planned_bytes = total_resident_bytes;
+            while batch_end < max_layers && batch_end - batch_start < batch_layers {
                 let qw = cfg.n_head[batch_end] * cfg.head_dim;
-                let qg_est = est_surface_bytes(h, 2 * qw, chunk_m);
-                if let Some(cap) = max_surface_bytes
-                    && planned_surf.saturating_add(qg_est) > cap
+                let qg_est = est_proj_bytes(h, 2 * qw, chunk_m);
+                if let Some(cap) = max_ane_bytes
+                    && planned_bytes.saturating_add(qg_est) > cap
                 {
                     break;
                 }
-                let wo_est = est_surface_bytes(qw, h, wo_chunk_m);
-                planned_surf = planned_surf.saturating_add(qg_est).saturating_add(wo_est);
+                let wo_est = est_proj_bytes(qw, h, wo_chunk_m);
+                planned_bytes =
+                    planned_bytes.saturating_add(qg_est).saturating_add(wo_est);
                 batch_end += 1;
             }
             if batch_end == batch_start {
@@ -351,13 +365,13 @@ impl Inkling2AnePrefill {
                 }
                 let mut l = Inkling2AneLayer { q_gate: None, wo: None };
                 if let Some((hwx, in_c, out_c)) = item.q_gate {
-                    let est = est_surface_bytes(in_c, out_c, chunk_m);
-                    if let Some(cap) = max_surface_bytes
-                        && total_surface_bytes.saturating_add(est) > cap
+                    let est = est_proj_bytes(in_c, out_c, chunk_m);
+                    if let Some(cap) = max_ane_bytes
+                        && total_resident_bytes.saturating_add(est) > cap
                     {
                         stopped = true;
                         eprintln!(
-                            "inkling2 ane: reached surface budget ({:.0} MiB) at physical layer {} (q_gate); remaining layers stay on GPU",
+                            "inkling2 ane: reached total ANE budget ({:.0} MiB) at physical layer {} (q_gate); remaining layers stay on GPU",
                             cap as f64 / (1u64 << 20) as f64,
                             item.ip
                         );
@@ -373,10 +387,26 @@ impl Inkling2AnePrefill {
                             dmabuf_sync,
                         ) {
                             Ok(lin) => {
-                                total_hwx_bytes += hwx_len;
-                                total_surface_bytes += lin.surface_bytes() as u64;
-                                loaded_projs += 1;
-                                l.q_gate = Some(lin);
+                                let actual = lin.total_resident_bytes() as u64;
+                                if let Some(cap) = max_ane_bytes
+                                    && total_resident_bytes.saturating_add(actual) > cap
+                                {
+                                    eprintln!(
+                                        "inkling2 ane: reached total ANE budget ({:.0} MiB) at physical layer {} (q_gate); remaining layers stay on GPU",
+                                        cap as f64 / (1u64 << 20) as f64,
+                                        item.ip
+                                    );
+                                    drop(lin);
+                                    stopped = true;
+                                } else {
+                                    total_hwx_bytes += hwx_len;
+                                    total_surface_bytes += lin.surface_bytes() as u64;
+                                    total_non_vulkan_bytes +=
+                                        lin.non_vulkan_resident_bytes() as u64;
+                                    total_resident_bytes += actual;
+                                    loaded_projs += 1;
+                                    l.q_gate = Some(lin);
+                                }
                             }
                             Err(e) => {
                                 stopped = true;
@@ -391,13 +421,13 @@ impl Inkling2AnePrefill {
                 if !stopped
                     && let Some((hwx, in_c, out_c)) = item.wo
                 {
-                    let est = est_surface_bytes(in_c, out_c, wo_chunk_m);
-                    if let Some(cap) = max_surface_bytes
-                        && total_surface_bytes.saturating_add(est) > cap
+                    let est = est_proj_bytes(in_c, out_c, wo_chunk_m);
+                    if let Some(cap) = max_ane_bytes
+                        && total_resident_bytes.saturating_add(est) > cap
                     {
                         stopped = true;
                         eprintln!(
-                            "inkling2 ane: reached surface budget ({:.0} MiB) at physical layer {} (wo); remaining layers stay on GPU",
+                            "inkling2 ane: reached total ANE budget ({:.0} MiB) at physical layer {} (wo); remaining layers stay on GPU",
                             cap as f64 / (1u64 << 20) as f64,
                             item.ip
                         );
@@ -413,10 +443,26 @@ impl Inkling2AnePrefill {
                             dmabuf_sync,
                         ) {
                             Ok(lin) => {
-                                total_hwx_bytes += hwx_len;
-                                total_surface_bytes += lin.surface_bytes() as u64;
-                                loaded_projs += 1;
-                                l.wo = Some(lin);
+                                let actual = lin.total_resident_bytes() as u64;
+                                if let Some(cap) = max_ane_bytes
+                                    && total_resident_bytes.saturating_add(actual) > cap
+                                {
+                                    eprintln!(
+                                        "inkling2 ane: reached total ANE budget ({:.0} MiB) at physical layer {} (wo); remaining layers stay on GPU",
+                                        cap as f64 / (1u64 << 20) as f64,
+                                        item.ip
+                                    );
+                                    drop(lin);
+                                    stopped = true;
+                                } else {
+                                    total_hwx_bytes += hwx_len;
+                                    total_surface_bytes += lin.surface_bytes() as u64;
+                                    total_non_vulkan_bytes +=
+                                        lin.non_vulkan_resident_bytes() as u64;
+                                    total_resident_bytes += actual;
+                                    loaded_projs += 1;
+                                    l.wo = Some(lin);
+                                }
                             }
                             Err(e) => {
                                 stopped = true;
@@ -440,13 +486,14 @@ impl Inkling2AnePrefill {
         }
         let mode = if dmabuf_sync { "dmabuf+sync_fd" } else { "mmap-in-place" };
         eprintln!(
-            "inkling2 ane: loaded {loaded_layers}/{n_phys} physical layers ({loaded_projs} projs, reused across {} visits) on {} ({}, {}, {mode}, chunk_m={chunk_m}/{wo_chunk_m}, min_rows={min_rows}, hwx={:.0} MiB, surfaces={:.0} MiB) in {:.2}s",
+            "inkling2 ane: loaded {loaded_layers}/{n_phys} physical layers ({loaded_projs} projs, reused across {} visits) on {} ({}, {}, {mode}, chunk_m={chunk_m}/{wo_chunk_m}, min_rows={min_rows}, hwx={:.0} MiB, surfaces={:.0} MiB, non_vk={:.0} MiB) in {:.2}s",
             cfg.n_visits,
             dev_path.display(),
             dev.chip_name(),
             quant.name(),
             total_hwx_bytes as f64 / (1u64 << 20) as f64,
             total_surface_bytes as f64 / (1u64 << 20) as f64,
+            total_non_vulkan_bytes as f64 / (1u64 << 20) as f64,
             t0.elapsed().as_secs_f64(),
         );
         Ok(Some(Self {
@@ -456,6 +503,8 @@ impl Inkling2AnePrefill {
             quant,
             dmabuf_sync,
             surface_bytes: total_surface_bytes,
+            non_vulkan_bytes: total_non_vulkan_bytes,
+            total_resident_bytes,
             layers,
         }))
     }
