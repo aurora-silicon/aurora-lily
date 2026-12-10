@@ -476,6 +476,11 @@ pub struct SlotPolicy {
     /// `[slot]` -> tick of the last lookup that touched it; `None` since the
     /// initial fill.
     last_used: Vec<Option<u64>>,
+    /// `[slot]` -> whether the slot was filled by a prefill miss and has not
+    /// been hit by a decode step since. Prefill scans evict these MRU before
+    /// touching decode-hot slots, and decode misses reclaim them before
+    /// evicting decode-hot slots.
+    from_prefill: Vec<bool>,
     /// Every unpinned slot's [`Self::victim_key`], so a miss finds its
     /// victim in the order the eviction rule ranks them without scanning
     /// the slots.
@@ -531,6 +536,7 @@ impl SlotPolicy {
             slot_of: vec![Self::NONE; layers * experts],
             slice_in: vec![None; n_slots],
             last_used: vec![None; n_slots],
+            from_prefill: vec![false; n_slots],
             victims: BTreeSet::new(),
         };
         for (slot, &(layer, expert)) in ranked.iter().take(n_slots).enumerate() {
@@ -580,6 +586,7 @@ impl SlotPolicy {
         self.slot_of[layer * self.experts + expert] = Self::NONE;
         self.update(s, |p| {
             p.slice_in[s] = None;
+            p.from_prefill[s] = false;
             if p.is_pinned[s] {
                 p.is_pinned[s] = false;
                 p.pinned -= 1;
@@ -623,12 +630,55 @@ impl SlotPolicy {
     /// assigns the expert to it and updates the mirrors. `tick` must not
     /// decrease between calls.
     pub fn lookup(&mut self, layer: usize, expert: usize, tick: u64) -> Lookup {
+        self.lookup_for(layer, expert, tick, true)
+    }
+
+    /// Stamps `expert` of `layer` if resident and returns whether it hit.
+    /// A decode hit promotes a prefill-filled slot out of the prefill scan
+    /// pool; a prefill hit leaves decode-hot slots protected.
+    pub fn touch_hit(
+        &mut self,
+        layer: usize,
+        expert: usize,
+        tick: u64,
+        decode: bool,
+    ) -> bool {
+        let Some(slot) = self.slot_of(layer, expert) else {
+            return false;
+        };
+        let s = slot as usize;
+        self.update(s, |p| {
+            p.last_used[s] = Some(tick);
+            if decode {
+                p.from_prefill[s] = false;
+            }
+        });
+        true
+    }
+
+    /// Like [`Self::lookup`], distinguishing decode (`decode = true`, LRU
+    /// eviction) from prefill scans (`decode = false`, scan-resistant MRU
+    /// eviction so sequential layer sweeps and looped transformers reuse a
+    /// rolling prefill window instead of evicting earlier layers and
+    /// decode-hot working sets).
+    pub fn lookup_for(
+        &mut self,
+        layer: usize,
+        expert: usize,
+        tick: u64,
+        decode: bool,
+    ) -> Lookup {
         if let Some(slot) = self.slot_of(layer, expert) {
             let s = slot as usize;
-            self.update(s, |p| p.last_used[s] = Some(tick));
+            self.update(s, |p| {
+                p.last_used[s] = Some(tick);
+                if decode {
+                    p.from_prefill[s] = false;
+                }
+            });
             return Lookup::Hit(slot);
         }
-        self.take_slot(layer, expert, tick, None)
+        self.take_slot(layer, expert, tick, None, decode)
     }
 
     /// A prefetch's [`Self::lookup`] of `expert` of `layer`, which must not
@@ -644,7 +694,7 @@ impl SlotPolicy {
         busy_from: u64,
     ) -> Lookup {
         debug_assert!(self.slot_of(layer, expert).is_none());
-        self.take_slot(layer, expert, tick, Some(busy_from))
+        self.take_slot(layer, expert, tick, Some(busy_from), true)
     }
 
     /// Assigns a victim slot to `expert` of `layer`, stamped `tick`: one not
@@ -655,17 +705,42 @@ impl SlotPolicy {
         expert: usize,
         tick: u64,
         busy_from: Option<u64>,
+        decode: bool,
     ) -> Lookup {
-        // Slots used at `tick` (or `busy_from` and later) rank last among the
-        // filled ones, so this stops within a few keys.
         let free = |used: Option<u64>| {
             used != Some(tick) && busy_from.is_none_or(|b| used.is_none_or(|t| t < b))
         };
-        let victim = self
-            .victims
-            .iter()
-            .map(|&key| self.slot_of_key(key))
-            .find(|&s| free(self.last_used[s]));
+        let victim = if decode {
+            // Decode (LRU): empty (0), untouched (1), oldest prefill-only (2),
+            // then oldest decode-hot (3).
+            self.victims
+                .iter()
+                .map(|&key| self.slot_of_key(key))
+                .find(|&s| free(self.last_used[s]))
+        } else {
+            // Prefill scan (MRU): empty (0) or untouched (1) first, then MRU
+            // among prefill-only slots (2) so consecutive prefill layers reuse
+            // the same rolling window, falling back to MRU among class 3.
+            self.victims
+                .iter()
+                .take_while(|&&(class, _, _)| class < 2)
+                .map(|&key| self.slot_of_key(key))
+                .find(|&s| free(self.last_used[s]))
+                .or_else(|| {
+                    self.victims
+                        .range((2u8, 0u64, 0u32)..(3u8, 0u64, 0u32))
+                        .rev()
+                        .map(|&key| self.slot_of_key(key))
+                        .find(|&s| free(self.last_used[s]))
+                })
+                .or_else(|| {
+                    self.victims
+                        .range((3u8, 0u64, 0u32)..)
+                        .rev()
+                        .map(|&key| self.slot_of_key(key))
+                        .find(|&s| free(self.last_used[s]))
+                })
+        };
         let Some(slot) = victim else {
             return Lookup::Full;
         };
@@ -676,20 +751,24 @@ impl SlotPolicy {
         self.update(slot, |p| {
             p.assign(slot, layer, expert);
             p.last_used[slot] = Some(tick);
+            p.from_prefill[slot] = !decode;
         });
         Lookup::Miss { slot: slot as u32, evicted }
     }
 
-    /// Where `slot` ranks as a victim, lowest first: an empty slot (lowest
-    /// slot first), then one untouched since the initial fill (highest slot,
-    /// the worst ranked, first), then by the tick of its last use (lowest
-    /// slot on ties). Keys are distinct per slot.
+    /// Where `slot` ranks as a victim, lowest first: an empty slot (class 0,
+    /// lowest slot first), then one untouched since the initial fill (class 1,
+    /// highest slot — worst ranked — first), then prefill-only slots (class 2,
+    /// by tick), then decode-hot slots (class 3, by tick). Keys are distinct
+    /// per slot.
     fn victim_key(&self, slot: usize) -> (u8, u64, u32) {
         let n = self.n_slots();
         match (self.slice_in[slot], self.last_used[slot]) {
             (None, _) => (0, 0, slot as u32),
             (Some(_), None) => (1, 0, (n - slot) as u32),
-            (Some(_), Some(t)) => (2, t, slot as u32),
+            (Some(_), Some(t)) => {
+                (if self.from_prefill[slot] { 2 } else { 3 }, t, slot as u32)
+            }
         }
     }
 
