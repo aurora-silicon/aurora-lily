@@ -160,6 +160,56 @@ pub fn resolve_prefill_config(
     resolve_prefill_config_with_default(prefill, mixer, auto_supported, AneQuant::Int4)
 }
 
+/// Conservative pre-compile estimate of total physical ANE resident bytes
+/// (input/output surfaces plus mapped `__KERN_0` weights and retained `.hwx`
+/// replay snapshot) for a single linear projection `[out_c, in_c]` at spatial
+/// width `chunk_m`.
+pub fn estimate_linear_resident_bytes(
+    quant: AneQuant,
+    in_c: usize,
+    out_c: usize,
+    chunk_m: usize,
+) -> u64 {
+    const ANE_PAGE: u64 = 16384;
+    let surfaces = (crate::ane_hwx::surface_alloc_bytes(in_c, chunk_m) as u64)
+        .saturating_add(crate::ane_hwx::surface_alloc_bytes(out_c, chunk_m) as u64);
+    let elems = (in_c as u64).saturating_mul(out_c as u64);
+    let weight_bytes = match quant {
+        AneQuant::Int4 => elems.div_ceil(2).saturating_add((out_c as u64) * 2),
+        AneQuant::Int8 => elems.saturating_add((out_c as u64) * 2),
+        AneQuant::Fp16 => elems.saturating_mul(2),
+    };
+    let aligned_w = weight_bytes.next_multiple_of(ANE_PAGE);
+    // Kernel retains both the mapped `__KERN_0` segment and the full `.hwx`
+    // replay snapshot, plus text + 4x16 KiB aux buffers (~192 KiB).
+    surfaces.saturating_add(aligned_w.saturating_mul(2)).saturating_add(192 << 10)
+}
+
+/// Conservative pre-compile estimate of total physical ANE resident bytes for
+/// a fused gated FFN subgraph (`gate`, `up`, `down`: `hidden -> ff -> hidden`)
+/// at spatial width `chunk_m`.
+pub fn estimate_gated_ffn_resident_bytes(
+    quant: AneQuant,
+    hidden: usize,
+    ff: usize,
+    chunk_m: usize,
+) -> u64 {
+    const ANE_PAGE: u64 = 16384;
+    let surfaces = (crate::ane_hwx::surface_alloc_bytes(hidden, chunk_m) as u64)
+        .saturating_mul(2)
+        .saturating_add(crate::ane_hwx::surface_alloc_bytes(ff, chunk_m) as u64);
+    let elems = (hidden as u64).saturating_mul(ff as u64).saturating_mul(3);
+    let scales =
+        ((ff as u64).saturating_mul(2).saturating_add(hidden as u64)).saturating_mul(2);
+    let weight_bytes = match quant {
+        AneQuant::Int4 => elems.div_ceil(2).saturating_add(scales),
+        AneQuant::Int8 => elems.saturating_add(scales),
+        AneQuant::Fp16 => elems.saturating_mul(2),
+    };
+    let aligned_w = weight_bytes.next_multiple_of(ANE_PAGE);
+    surfaces.saturating_add(aligned_w.saturating_mul(2)).saturating_add(256 << 10)
+}
+
 /// Timeout when draining an accepted ANE `sync_file` completion handle.
 const ANE_SYNC_WAIT_MS: i32 = 30_000;
 
@@ -482,6 +532,19 @@ impl AneLinear {
             AneLinearBackend::MmapInPlace { .. } => 0,
         };
         self.prog.kernel_resident_bytes().saturating_sub(imported)
+    }
+
+    /// Total physical memory held by this program across both Vulkan-imported
+    /// `dma-buf` surfaces and kernel-side ANE allocations (`hwx` segments,
+    /// aux buffers, and retained replay snapshot).
+    pub fn total_resident_bytes(&self) -> usize {
+        let imported = match &self.backend {
+            AneLinearBackend::DmaBufSync { in_gpu, out_gpu, .. } => {
+                in_gpu.reserved_bytes() + out_gpu.reserved_bytes()
+            }
+            AneLinearBackend::MmapInPlace { .. } => 0,
+        };
+        self.prog.kernel_resident_bytes().max(imported)
     }
 
     /// Bytes of Borealis GPU memory imported for this program's input and

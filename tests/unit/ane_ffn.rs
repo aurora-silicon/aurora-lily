@@ -258,3 +258,45 @@ fn resolve_prefill_config_auto_enables_and_respects_overrides() {
         Some(AnePrefillConfig { quant: AneQuant::Int4, enable_mixer: true })
     );
 }
+
+#[test]
+fn resident_byte_estimates_track_compiled_hwx_kernel_footprint() {
+    use crate::ane::{build_sections_from_hwx, hwx_kernel_resident_bytes};
+
+    // Single linear projection across Int4 / Int8 / Fp16 (representative Inkling2/Qwen4 shape).
+    let (m, k, n) = (512usize, 1024usize, 2048usize);
+    let w = vec![0.01f32; n * k];
+    for quant in [AneQuant::Int4, AneQuant::Int8, AneQuant::Fp16] {
+        let hwx = compile_weights_with_bias(DRM_ANE_CHIP_H16, quant, m, k, n, &w, None)
+            .expect("compile linear");
+        let sections = build_sections_from_hwx(&hwx).expect("sections");
+        let actual =
+            hwx_kernel_resident_bytes(&hwx, &sections).expect("resident") as u64;
+        let est = estimate_linear_resident_bytes(quant, k, n, m);
+        let diff = est.abs_diff(actual);
+        assert!(
+            diff * 10 <= actual,
+            "linear {quant:?} estimate {est} drifted >10% from actual {actual}"
+        );
+    }
+
+    // Fused SwiGLU FFN subgraph across Int4 / Int8 (Qwen4 shared-expert shape).
+    let (m, h, ff) = (512usize, 1024usize, 512usize);
+    let g = vec![0.01f32; ff * h];
+    let u = vec![0.02f32; ff * h];
+    let d = vec![0.01f32; h * ff];
+    for quant in [AneQuant::Int4, AneQuant::Int8] {
+        let hwx =
+            compile_swiglu_ffn_weights(DRM_ANE_CHIP_H16, quant, m, h, ff, &g, &u, &d)
+                .expect("compile swiglu");
+        let sections = build_sections_from_hwx(&hwx).expect("sections");
+        let actual =
+            hwx_kernel_resident_bytes(&hwx, &sections).expect("resident") as u64;
+        let est = estimate_gated_ffn_resident_bytes(quant, h, ff, m);
+        let diff = est.abs_diff(actual);
+        assert!(
+            diff * 10 <= actual,
+            "swiglu {quant:?} estimate {est} drifted >10% from actual {actual}"
+        );
+    }
+}

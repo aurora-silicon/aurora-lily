@@ -2254,6 +2254,21 @@ impl Qwen4ExpModel {
         true
     }
 
+    /// Kernel-side ANE memory held outside Vulkan's `current_allocated()`.
+    pub fn ane_non_vulkan_bytes(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            self.weights
+                .ane_prefill
+                .as_ref()
+                .map_or(0, |a| a.non_vulkan_resident_bytes())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
     /// Under `--memory-limit-gb` (a GGUF load: there is no expert cache to
     /// plan): the longest context whose session, with the server's
     /// checkpoints, growth to its full capacity and the speculative
@@ -2296,7 +2311,8 @@ impl Qwen4ExpModel {
             let s = model.new_scratch_with_capacity(ctx, capacity)?;
             let scratch = ctx.current_allocated().saturating_sub(before);
             drop(s);
-            Ok((before + scratch) as u64)
+            let ane = model.ane_non_vulkan_bytes();
+            Ok((before + scratch + ane) as u64)
         };
         let longest = |model: &Self, allocated: u64| -> Result<usize> {
             longest_context(
@@ -7954,6 +7970,10 @@ impl LanguageModel for Qwen4ExpModel {
 
     fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
         self.weights.buffers.clone()
+    }
+
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane_non_vulkan_bytes()
     }
 
     fn planned_memory(&self) -> Option<u64> {

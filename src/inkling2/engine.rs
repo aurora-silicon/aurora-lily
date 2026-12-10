@@ -439,27 +439,37 @@ impl LanguageModel for Inkling2Model {
         }
 
         // Load optional ANE prefill projections for the 24 physical layers
-        // (reused across all 48 visits), respecting `--memory-limit-gb` so
-        // tight-memory loads preserve scratch and KV-cache headroom.
+        // (reused across all 48 visits), respecting `--memory-limit-gb` across
+        // total ANE resident memory (Vulkan surfaces + non-Vulkan kernel HWX
+        // segments and replay snapshots) so tight-memory loads preserve scratch
+        // and KV-cache headroom.
+        #[cfg(target_os = "linux")]
+        let ane_auto = std::env::var("LILY_ANE_PREFILL").is_err();
         #[cfg(target_os = "linux")]
         {
             let checkpoints = options.session_checkpoints.unwrap_or(
                 crate::serve::CHECKPOINTS_PER_SESSION
                     + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
             );
-            let max_ane_surface_bytes = model.memory_limit.map(|limit| {
-                let used = ctx.current_allocated() as u64;
+            let max_ane_bytes = model.memory_limit.map(|limit| {
+                let used = (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
                 let min_session = model.recurrent_bytes() as u64
                     * (1 + checkpoints as u64)
                     + 512 * model.bytes_per_token() as u64;
-                let spare = limit.saturating_sub(used.saturating_add(min_session));
-                (spare / 4).min(640 << 20)
+                // Reserve ~512 MiB for prefill scratch and KV headroom past 512
+                // tokens before allocating half of the remaining spare budget to
+                // ANE (capped at 2 GiB total resident).
+                let min_scratch = 512u64 << 20;
+                let spare = limit.saturating_sub(
+                    used.saturating_add(min_session).saturating_add(min_scratch),
+                );
+                (spare / 2).min(2048 << 20)
             });
             model.ane = match super::ane_prefill::Inkling2AnePrefill::maybe_load(
                 ctx,
                 &model.cfg,
                 &model.layers,
-                max_ane_surface_bytes,
+                max_ane_bytes,
             ) {
                 Ok(a) => a,
                 Err(e) => {
@@ -471,31 +481,54 @@ impl LanguageModel for Inkling2Model {
             };
         }
 
-        // Fit prompt chunk size and max context under `--memory-limit-gb`.
+        // Fit prompt chunk size and max context under `--memory-limit-gb`,
+        // accounting for both Vulkan allocations and non-Vulkan ANE kernel RAM.
         if let Some(limit) = model.memory_limit {
-            let before = ctx.current_allocated();
             let checkpoints = options.session_checkpoints.unwrap_or(
                 crate::serve::CHECKPOINTS_PER_SESSION
                     + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
             );
             let start_rows = model.prefill_rows;
-            let (rows, allocated, ctx_len) = select_prefill_rows_for_limit(
-                start_rows,
-                limit,
-                |rows| {
-                    let probe = model.new_scratch(ctx, rows)?;
-                    let scratch_bytes = ctx.current_allocated().saturating_sub(before);
-                    drop(probe);
-                    Ok((before + scratch_bytes) as u64)
-                },
-                |allocated| model.fit_context(limit, allocated, checkpoints),
-            )?;
+            let fit_for_model = |m: &Inkling2Model| -> Result<(usize, u64, usize)> {
+                let before = ctx.current_allocated();
+                let ane = m.ane_non_vulkan_bytes();
+                select_prefill_rows_for_limit(
+                    start_rows,
+                    limit,
+                    |rows| {
+                        let probe = m.new_scratch(ctx, rows)?;
+                        let scratch_bytes =
+                            ctx.current_allocated().saturating_sub(before);
+                        drop(probe);
+                        Ok((before + scratch_bytes + ane) as u64)
+                    },
+                    |allocated| m.fit_context(limit, allocated, checkpoints),
+                )
+            };
+            let (rows, allocated, ctx_len) = match fit_for_model(&model) {
+                Ok(fit) => fit,
+                #[cfg(target_os = "linux")]
+                Err(e) if ane_auto && model.ane.is_some() => {
+                    eprintln!(
+                        "inkling2 ane: dropping auto-enabled ANE programs ({e:#}) and retrying fit on GPU"
+                    );
+                    model.ane = None;
+                    fit_for_model(&model)?
+                }
+                Err(e) => return Err(e),
+            };
             model.prefill_rows = rows;
             model.fitted_context = Some(ctx_len);
             model.acquire_reserve =
                 Some(model.session_peak(capacity_cap(ctx_len), checkpoints));
+            let ane = model.ane_non_vulkan_bytes();
+            let ane_note = if ane > 0 {
+                format!(" (including {:.2} GB ANE outside Vulkan)", ane as f64 / 1e9)
+            } else {
+                String::new()
+            };
             eprintln!(
-                "inkling2: --memory-limit-gb {:.1} ({:.2} GB) leaves {:.2} GB after {:.2} GB weights+scratch: \
+                "inkling2: --memory-limit-gb {:.1} ({:.2} GB) leaves {:.2} GB after {:.2} GB weights+scratch{ane_note}: \
                  up to {ctx_len} tokens ({checkpoints} snapshots), prompt runs of {rows} rows",
                 limit as f64 / (1u64 << 30) as f64,
                 limit as f64 / 1e9,
@@ -525,6 +558,10 @@ impl LanguageModel for Inkling2Model {
 
     fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
         Inkling2Model::weight_buffers(self)
+    }
+
+    fn extra_resident_bytes(&self) -> usize {
+        Inkling2Model::ane_non_vulkan_bytes(self)
     }
 
     fn memory_limit(&self) -> Option<u64> {

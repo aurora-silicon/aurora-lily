@@ -812,6 +812,17 @@ impl Inkling2Model {
         bufs
     }
 
+    /// Kernel-side ANE memory held outside Vulkan's `current_allocated()` across
+    /// text prefill and vision ANE programs.
+    pub fn ane_non_vulkan_bytes(&self) -> usize {
+        let vision = self.vision.as_ref().map_or(0, |v| v.ane_non_vulkan_bytes());
+        #[cfg(target_os = "linux")]
+        let text = self.ane.as_ref().map_or(0, |a| a.non_vulkan_resident_bytes());
+        #[cfg(not(target_os = "linux"))]
+        let text = 0;
+        text.saturating_add(vision)
+    }
+
     /// Output projection for DSpark speculative drafting (fast Q4_0 copy when
     /// available; verification always uses exact `self.output`).
     pub fn draft_output_head(&self) -> &QWeight {
