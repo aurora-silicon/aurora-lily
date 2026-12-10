@@ -464,12 +464,17 @@ impl LanguageModel for Glm53Model {
             );
         }
         if let Some(df_dir) = dflash2_dir {
-            let df = crate::dflash2::DFlash2Weights::load(ctx, &df_dir, &model.cfg)?;
+            let pack = crate::dflash2::resolve_dflash2_pack(options.memory_limit.is_some());
+            let df = crate::dflash2::DFlash2Weights::load_with_pack(
+                ctx,
+                &df_dir,
+                &model.cfg,
+                pack,
+            )?;
             ensure!(
                 df.config.uses_hc_mean_capture(),
                 "glm53 --dflash2 supports only bidirectional (is_causal=false) HC-mean checkpoints"
             );
-            let q8 = crate::dflash2::dflash2_pack_q8_env();
             let hybrid = crate::dflash2::dflash2_hybrid_env();
             let hybrid_note = if hybrid { ", hybrid MTP fallback enabled" } else { "" };
             eprintln!(
@@ -477,7 +482,7 @@ impl LanguageModel for Glm53Model {
                 df.config.num_hidden_layers,
                 df.config.block_size,
                 df.config.sliding_window,
-                if q8 { "Q8_0" } else { "BF16" },
+                pack.label(),
                 df.bytes as f64 / (1024.0 * 1024.0),
                 df_dir.display(),
             );

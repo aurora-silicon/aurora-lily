@@ -455,7 +455,13 @@ impl LanguageModel for Inkling2Model {
             );
         }
         if let Some(df_dir) = &dflash2_dir {
-            let df = crate::dflash2::DFlash2Weights::load(ctx, df_dir, &model.cfg)?;
+            let pack = crate::dflash2::resolve_dflash2_pack(model.memory_limit.is_some());
+            let df = crate::dflash2::DFlash2Weights::load_with_pack(
+                ctx,
+                df_dir,
+                &model.cfg,
+                pack,
+            )?;
             // Inkling 2 Mini's target attention is mostly SWA-2048, so DFlash2's
             // 2048-token window outperforms DSpark across 1K (+17%), 4K (+28%
             // greedy / +35% sampled), and 8K (+100% greedy / +22% sampled) while
@@ -474,7 +480,6 @@ impl LanguageModel for Inkling2Model {
                 );
                 model.dspark = Some(d);
             }
-            let q8 = crate::dflash2::dflash2_pack_q8_env();
             let hybrid_note = if model.dspark.is_some() {
                 ", hybrid DSpark fallback enabled"
             } else {
@@ -485,7 +490,7 @@ impl LanguageModel for Inkling2Model {
                 df.config.num_hidden_layers,
                 df.config.block_size,
                 df.config.sliding_window,
-                if q8 { "Q8_0" } else { "BF16" },
+                pack.label(),
                 df.bytes as f64 / (1024.0 * 1024.0),
                 df_dir.display(),
             );

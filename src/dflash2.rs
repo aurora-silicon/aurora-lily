@@ -578,9 +578,72 @@ impl DFlash2Config {
             .ok_or_else(|| anyhow::anyhow!("DFlash2 ring byte size overflow"))
     }
 
+}
+
+/// Quantization format used when packing DFlash2 dense projections on load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DFlash2Pack {
+    Bf16,
+    Q8_0,
+    Q4K,
+}
+
+impl DFlash2Pack {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bf16 => "BF16",
+            Self::Q8_0 => "Q8_0",
+            Self::Q4K => "Q4_K",
+        }
+    }
+
+    fn linear_bytes(self, elems: u64) -> u64 {
+        match self {
+            Self::Bf16 => elems * 2,
+            Self::Q8_0 => elems / 32 * 34,
+            Self::Q4K => elems / 256 * 144,
+        }
+    }
+}
+
+/// Resolves the DFlash2 weight packing format for a load.
+///
+/// Honors `LILY_DFLASH2_PACK` (`q4`/`q4_k`, `q8`/`q8_0`, `bf16`/`0`), then
+/// legacy `LILY_DFLASH2_Q8` (`0` -> `BF16`, `1` -> `Q8_0`). Otherwise defaults
+/// to `Q4_K` under memory-constrained loads (`--memory-limit-gb` or auto low-RAM
+/// limit, returning ~280 MiB to the expert slab and halving draft bandwidth)
+/// and `Q8_0` when unconstrained.
+pub fn resolve_dflash2_pack(constrained: bool) -> DFlash2Pack {
+    resolve_dflash2_pack_from(
+        std::env::var("LILY_DFLASH2_PACK").ok().as_deref(),
+        std::env::var("LILY_DFLASH2_Q8").ok().as_deref(),
+        constrained,
+    )
+}
+
+fn resolve_dflash2_pack_from(
+    pack_env: Option<&str>,
+    q8_env: Option<&str>,
+    constrained: bool,
+) -> DFlash2Pack {
+    if let Some(v) = pack_env {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "q4" | "q4_k" | "q4k" => return DFlash2Pack::Q4K,
+            "q8" | "q8_0" | "q80" => return DFlash2Pack::Q8_0,
+            "bf16" | "0" | "off" | "none" => return DFlash2Pack::Bf16,
+            _ => {}
+        }
+    }
+    if let Some(v) = q8_env {
+        return if v == "0" { DFlash2Pack::Bf16 } else { DFlash2Pack::Q8_0 };
+    }
+    if constrained { DFlash2Pack::Q4K } else { DFlash2Pack::Q8_0 }
+}
+
+impl DFlash2Config {
     /// Approximate fixed GPU footprint (weights + per-engine scratch) used by
     /// the GGUF memory planner before weights are loaded.
-    pub fn approx_fixed_bytes(&self, pack_q8: bool) -> Result<u64> {
+    pub fn approx_fixed_bytes(&self, pack: DFlash2Pack) -> Result<u64> {
         let h = self.hidden_size as u64;
         let k_taps = self.target_layer_ids.len() as u64;
         let q_w = (self.num_attention_heads * self.head_dim) as u64;
@@ -589,14 +652,12 @@ impl DFlash2Config {
         let conv_out = self.conv_proj_out() as u64;
         let layers = self.num_hidden_layers as u64;
         let q8_elems_per_layer = q_w * h + 2 * kv_w * h + h * q_w + 3 * ff * h;
-        let layer_linear_bytes =
-            if pack_q8 { q8_elems_per_layer / 32 * 34 } else { q8_elems_per_layer * 2 };
+        let layer_linear_bytes = pack.linear_bytes(q8_elems_per_layer);
         let fc_elems = h * k_taps * h;
         let conv_proj_elems = layers * 2 * conv_out * h;
         let sel_proj_elems = (self.selector_rank as u64) * h;
         let extra_q8_elems = fc_elems + conv_proj_elems + sel_proj_elems;
-        let extra_q8_bytes =
-            if pack_q8 { extra_q8_elems / 32 * 34 } else { extra_q8_elems * 2 };
+        let extra_q8_bytes = pack.linear_bytes(extra_q8_elems);
         let bf16_weights = (2 * (self.vocab_size as u64) * (self.selector_rank as u64)
             + layers * 2 * 2 * (self.conv_kernel_size as u64) * h)
             * 2;
@@ -1016,6 +1077,98 @@ pub(crate) fn quantize_bf16_to_q8_0(
     out
 }
 
+/// Quantizes row-major BF16 `[rows, cols]` (`cols % 256 == 0`) into GGML
+/// `Q4_K` super-blocks (144 bytes per 256 elements: f16 d, f16 dmin, 12 bytes
+/// of 6-bit sub-block scales/mins, 128 bytes of 4-bit nibbles).
+pub(crate) fn quantize_bf16_to_q4_k(
+    src_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Vec<u8> {
+    use rayon::prelude::*;
+    assert!(cols.is_multiple_of(256));
+    let n_blocks = cols / 256;
+    let row_bytes = n_blocks * 144;
+    let src_u16: &[u16] = bytemuck::cast_slice(src_bytes);
+    let mut out = vec![0u8; rows * row_bytes];
+    out.par_chunks_mut(row_bytes).enumerate().for_each(|(r, dst_row)| {
+        let row = &src_u16[r * cols..(r + 1) * cols];
+        for b in 0..n_blocks {
+            let block = &row[b * 256..(b + 1) * 256];
+            let mut vals = [[0.0f32; 32]; 8];
+            let mut scales_f = [0.0f32; 8];
+            let mut mins_f = [0.0f32; 8];
+            let mut max_scale = 0.0f32;
+            let mut max_min = 0.0f32;
+            for j in 0..8 {
+                let mut min_v = 0.0f32;
+                let mut max_v = 0.0f32;
+                for l in 0..32 {
+                    let f = bf16::from_bits(block[j * 32 + l]).to_f32();
+                    vals[j][l] = f;
+                    if f < min_v {
+                        min_v = f;
+                    }
+                    if f > max_v {
+                        max_v = f;
+                    }
+                }
+                let sf = (max_v - min_v) / 15.0;
+                let mf = -min_v;
+                scales_f[j] = sf;
+                mins_f[j] = mf;
+                max_scale = max_scale.max(sf);
+                max_min = max_min.max(mf);
+            }
+            let d_h = half::f16::from_f32(max_scale / 63.0);
+            let dmin_h = half::f16::from_f32(max_min / 63.0);
+            let d = d_h.to_f32();
+            let dmin = dmin_h.to_f32();
+            let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+            let inv_dmin = if dmin > 0.0 { 1.0 / dmin } else { 0.0 };
+
+            let off = b * 144;
+            dst_row[off..off + 2].copy_from_slice(&d_h.to_bits().to_le_bytes());
+            dst_row[off + 2..off + 4].copy_from_slice(&dmin_h.to_bits().to_le_bytes());
+
+            let mut sc = [0u8; 8];
+            let mut mn = [0u8; 8];
+            for j in 0..8 {
+                sc[j] = (scales_f[j] * inv_d).round().clamp(0.0, 63.0) as u8;
+                mn[j] = (mins_f[j] * inv_dmin).round().clamp(0.0, 63.0) as u8;
+            }
+            let sb = &mut dst_row[off + 4..off + 16];
+            for j in 0..4 {
+                sb[j] = sc[j] & 63;
+                sb[j + 4] = mn[j] & 63;
+            }
+            for j in 4..8 {
+                sb[j + 4] = (sc[j] & 0xf) | ((mn[j] & 0xf) << 4);
+                sb[j - 4] |= (sc[j] >> 4) << 6;
+                sb[j] |= (mn[j] >> 4) << 6;
+            }
+
+            let qs = &mut dst_row[off + 16..off + 144];
+            for j in 0..8 {
+                let scale = d * f32::from(sc[j]);
+                let minv = dmin * f32::from(mn[j]);
+                let inv_s = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                let q_off = (j >> 1) * 32;
+                let shift = (j & 1) * 4;
+                for l in 0..32 {
+                    let q = ((vals[j][l] + minv) * inv_s).round().clamp(0.0, 15.0) as u8;
+                    if shift == 0 {
+                        qs[q_off + l] = q;
+                    } else {
+                        qs[q_off + l] |= q << 4;
+                    }
+                }
+            }
+        }
+    });
+    out
+}
+
 /// Dispatches one or more DFlash2 `LinearWeights` projections sharing input `a`.
 fn dflash2_project_sets(
     ctx: &MetalContext,
@@ -1034,19 +1187,28 @@ fn dflash2_project_sets(
 
 impl DFlash2Weights {
     /// Loads a `DFlash2DraftModel` checkpoint directory (`config.json` +
-    /// `model.safetensors`). Every tensor in the file must be consumed.
-    /// Set `LILY_DFLASH2_Q8=1` to pack layer dense projections (`q/k/v/o/gate/up/down`)
-    /// to `Q8_0` on load (halving per-step draft weight bandwidth).
+    /// `model.safetensors`) with the default unconstrained packing format.
     pub fn load(
         ctx: &MetalContext,
         dir: &Path,
         target: impl Into<DFlash2TargetInfo>,
     ) -> Result<Self> {
+        Self::load_with_pack(ctx, dir, target, resolve_dflash2_pack(false))
+    }
+
+    /// Loads a `DFlash2DraftModel` checkpoint directory (`config.json` +
+    /// `model.safetensors`), packing dense linear projections to `pack`
+    /// (`Q4_K` for memory-constrained loads, `Q8_0` by default, or `BF16`).
+    pub fn load_with_pack(
+        ctx: &MetalContext,
+        dir: &Path,
+        target: impl Into<DFlash2TargetInfo>,
+        pack: DFlash2Pack,
+    ) -> Result<Self> {
         let cfg = DFlash2Config::from_dir(dir, target)?;
         let ckpt = Checkpoint::open(dir).with_context(|| {
             format!("opening DFlash2 safetensors in {}", dir.display())
         })?;
-        let pack_q8 = dflash2_pack_q8_env();
 
         let recording = ctx.record_buffers()?;
         let consumed = std::cell::RefCell::new(HashSet::<String>::new());
@@ -1102,9 +1264,18 @@ impl DFlash2Weights {
                 meta.shape
             );
             let raw = ckpt.read(&name)?;
-            let qw = if allow_q8 && pack_q8 && cols.is_multiple_of(32) {
-                let q8 = quantize_bf16_to_q8_0(&raw, rows, cols);
-                QWeight::from_bytes(ctx, &q8, GgmlType::Q8_0, cols, rows)?
+            let qw = if allow_q8 {
+                match pack {
+                    DFlash2Pack::Q4K if cols.is_multiple_of(256) => {
+                        let q4 = quantize_bf16_to_q4_k(&raw, rows, cols);
+                        QWeight::from_bytes(ctx, &q4, GgmlType::Q4K, cols, rows)?
+                    }
+                    DFlash2Pack::Q4K | DFlash2Pack::Q8_0 if cols.is_multiple_of(32) => {
+                        let q8 = quantize_bf16_to_q8_0(&raw, rows, cols);
+                        QWeight::from_bytes(ctx, &q8, GgmlType::Q8_0, cols, rows)?
+                    }
+                    _ => QWeight::from_bytes(ctx, &raw, GgmlType::Bf16, cols, rows)?,
+                }
             } else {
                 QWeight::from_bytes(ctx, &raw, GgmlType::Bf16, cols, rows)?
             };
