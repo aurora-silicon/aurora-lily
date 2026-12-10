@@ -51,6 +51,143 @@ pub fn moe_router_topk(
     )
 }
 
+/// Fused decode router top-k (E <= 256) + shared-expert `silu(gate) * up -> act`
+/// in a single 256-thread workgroup (subgroup 0 selects experts while subgroups
+/// 1..7 compute `silu_mul_bf16` in parallel). Returns `Ok(true)` if dispatched.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_router_topk_silu_fused(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    logits: &Tensor,
+    indices: &Tensor,
+    scores: &Tensor,
+    gate: &Tensor,
+    up: &Tensor,
+    act: &Tensor,
+    renorm: bool,
+) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let e = logits.numel();
+        let k = indices.numel();
+        let n = act.numel();
+        if e <= 256
+            && k <= ROUTER_MAX_K
+            && k <= e
+            && n > 0
+            && logits.dtype() == DType::F32
+            && indices.dtype() == DType::U32
+            && scores.dtype() == DType::F32
+            && gate.dtype() == DType::BF16
+            && up.dtype() == DType::BF16
+            && act.dtype() == DType::BF16
+            && gate.numel() == n
+            && up.numel() == n
+            && ctx.max_workgroup_invocations() >= 256
+        {
+            let pipeline =
+                ctx.pipeline("moe_router_topk_e8_silu", SOURCE, MslVersion::V3_1)?;
+            pass.dispatch_at(
+                &pipeline,
+                &[
+                    logits.binding(),
+                    indices.binding(),
+                    scores.binding(),
+                    gate.binding(),
+                    up.binding(),
+                    act.binding(),
+                ],
+                &[
+                    &u32_bytes(e),
+                    &u32_bytes(k),
+                    &u32_bytes(renorm as usize),
+                    &u32_bytes(n),
+                ],
+                Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ctx, pass, logits, indices, scores, gate, up, act, renorm);
+        Ok(false)
+    }
+}
+
+/// Fused multi-row router top-k (E <= 256) + shared-expert `silu(gate) * up -> act`
+/// in one `(m, 1, 1)` x `256` dispatch. Returns `Ok(true)` if dispatched.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_router_topk_rows_silu_fused(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    logits: &Tensor,
+    indices: &Tensor,
+    scores: &Tensor,
+    gate: &Tensor,
+    up: &Tensor,
+    act: &Tensor,
+    renorm: bool,
+) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        if logits.shape().len() != 2
+            || gate.shape().len() != 2
+            || up.shape().len() != 2
+            || act.shape().len() != 2
+        {
+            return Ok(false);
+        }
+        let (m, e) = (logits.shape()[0], logits.shape()[1]);
+        let k = indices.shape()[1];
+        let n = act.shape()[1];
+        if m > 0
+            && e <= 256
+            && k <= ROUTER_MAX_K
+            && k <= e
+            && n > 0
+            && logits.dtype() == DType::BF16
+            && indices.dtype() == DType::U32
+            && scores.dtype() == DType::F32
+            && gate.dtype() == DType::BF16
+            && up.dtype() == DType::BF16
+            && act.dtype() == DType::BF16
+            && gate.shape() == [m, n]
+            && up.shape() == [m, n]
+            && ctx.max_workgroup_invocations() >= 256
+        {
+            let pipeline =
+                ctx.pipeline("moe_router_topk_rows_e8_silu", SOURCE, MslVersion::V3_1)?;
+            pass.dispatch_at(
+                &pipeline,
+                &[
+                    logits.binding(),
+                    indices.binding(),
+                    scores.binding(),
+                    gate.binding(),
+                    up.binding(),
+                    act.binding(),
+                ],
+                &[
+                    &u32_bytes(e),
+                    &u32_bytes(k),
+                    &u32_bytes(renorm as usize),
+                    &u32_bytes(n),
+                ],
+                Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (256, 1, 1) },
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ctx, pass, logits, indices, scores, gate, up, act, renorm);
+        Ok(false)
+    }
+}
+
 /// The router kernel instantiated for `e` logits: one simdgroup selects, each
 /// lane holding `EPL` experts in registers (`E <= 32 * EPL`).
 fn router_kernel(e: usize, rows: bool) -> Result<&'static str> {
@@ -131,6 +268,13 @@ pub fn moe_gather_gemv_gate_up_named(
         y.numel() == slots * n_per_expert && y.dtype() == DType::BF16,
         "y must be BF16 [{slots}, {n_per_expert}]"
     );
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernels::ensure_disjoint_quant(gate, y, "moe gate weight/output")?;
+        crate::kernels::ensure_disjoint_quant(up, y, "moe up weight/output")?;
+        crate::kernels::ensure_disjoint(x, y, "moe input/output")?;
+        crate::kernels::ensure_disjoint(indices, y, "moe indices/output")?;
+    }
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -276,6 +420,13 @@ pub fn moe_smallm_gate_up(
         y.numel() == s * n_per_expert && y.dtype() == DType::BF16,
         "y must be BF16 [{s}, {n_per_expert}]"
     );
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernels::ensure_disjoint_quant(gate, y, "moe gate weight/output")?;
+        crate::kernels::ensure_disjoint_quant(up, y, "moe up weight/output")?;
+        crate::kernels::ensure_disjoint(x, y, "moe input/output")?;
+        crate::kernels::ensure_disjoint(indices, y, "moe indices/output")?;
+    }
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -366,6 +517,13 @@ pub fn moe_smallm_down_combine(
         shared_gate.numel() == m && shared_gate.dtype() == DType::BF16,
         "shared_gate must be BF16 [{m}]"
     );
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernels::ensure_disjoint_quant(w, out, "moe down weight/output")?;
+        crate::kernels::ensure_disjoint(x, out, "moe input/output")?;
+        crate::kernels::ensure_disjoint(indices, out, "moe indices/output")?;
+        crate::kernels::ensure_disjoint(scores, out, "moe scores/output")?;
+    }
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -391,6 +549,127 @@ pub fn moe_smallm_down_combine(
                 groups: (h / (2 * r4), m, 1),
                 threadgroup: (64 * MOE_SMALLM_DOWN_PSG, 1, 1),
             }
+        },
+    )
+}
+
+/// Whether [`moe_smallm_down_combine_hc_inject`] supports this down weight,
+/// batch size `m`, and hyper-connection stream count (Vulkan `513 <= K <= 1024`,
+/// `2 <= m <= 4`, Q4, `g > 0`).
+#[cfg(target_os = "linux")]
+pub fn moe_smallm_down_combine_hc_inject_supported(
+    w: &QuantWeights,
+    h: usize,
+    m: usize,
+    g: usize,
+) -> bool {
+    (2..=4).contains(&m)
+        && g > 0
+        && u32::try_from(g).is_ok()
+        && u32::try_from(h).is_ok()
+        && u32::try_from(w.group_size).is_ok()
+        && m.checked_mul(g).and_then(|mg| mg.checked_mul(h)).is_some()
+        && w.bits == 4
+        && (513..=1024).contains(&w.in_features())
+        && check_vulkan_smallm_offsets(w).is_ok()
+}
+
+/// Fused small-M MoE down projection + combine + gated shared add +
+/// `hc_inject_bf16` epilogue, bit-identical to [`moe_smallm_down_combine`]
+/// followed by `hc_inject_bf16`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_smallm_down_combine_hc_inject(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QuantWeights,
+    h: usize,
+    x: &Tensor,
+    indices: &Tensor,
+    scores: &Tensor,
+    shared_out: &Tensor,
+    shared_gate: &Tensor,
+    hyper: &Tensor,
+    inj: &Tensor,
+    g: usize,
+    top_k: usize,
+) -> Result<()> {
+    use anyhow::Context as _;
+
+    let (k_in, m, s) = check_smallm(w, h, indices, top_k, 1)?;
+    ensure!(
+        moe_smallm_down_combine_hc_inject_supported(w, h, m, g),
+        "moe_smallm_down_combine_hc_inject unsupported for m={m} g={g}"
+    );
+    let k_u32 = u32::try_from(k_in).context("k_in exceeds u32")?;
+    let gs_u32 = u32::try_from(w.group_size).context("group_size exceeds u32")?;
+    let h_u32 = u32::try_from(h).context("h exceeds u32")?;
+    let top_k_u32 = u32::try_from(top_k).context("top_k exceeds u32")?;
+    let g_u32 = u32::try_from(g).context("g exceeds u32")?;
+    let x_elems = s.checked_mul(k_in).context("x element count overflow")?;
+    let shared_elems = m.checked_mul(h).context("shared_out element count overflow")?;
+    let inj_elems = m.checked_mul(g).context("inj element count overflow")?;
+    let hyper_elems =
+        inj_elems.checked_mul(h).context("hyper element count overflow")?;
+    ensure!(
+        x.numel() == x_elems && x.dtype() == DType::BF16,
+        "x must be BF16 [{s}, {k_in}]"
+    );
+    ensure!(
+        scores.numel() == s && scores.dtype() == DType::F32,
+        "scores must be F32 [{m}, {top_k}]"
+    );
+    ensure!(
+        shared_out.numel() == shared_elems && shared_out.dtype() == DType::BF16,
+        "shared_out must be BF16 [{m}, {h}]"
+    );
+    ensure!(
+        shared_gate.numel() == m && shared_gate.dtype() == DType::BF16,
+        "shared_gate must be BF16 [{m}]"
+    );
+    ensure!(
+        hyper.numel() == hyper_elems && hyper.dtype() == DType::BF16,
+        "hyper must be BF16 [{m}, {g} * {h}]"
+    );
+    ensure!(
+        inj.numel() == inj_elems && inj.dtype() == DType::BF16,
+        "inj must be BF16 [{m}, {g}]"
+    );
+    crate::kernels::ensure_disjoint_quant(w, hyper, "moe down weight/hyper")?;
+    crate::kernels::ensure_disjoint(x, hyper, "moe input/hyper")?;
+    crate::kernels::ensure_disjoint(indices, hyper, "moe indices/hyper")?;
+    crate::kernels::ensure_disjoint(scores, hyper, "moe scores/hyper")?;
+    crate::kernels::ensure_disjoint(shared_out, hyper, "moe shared_out/hyper")?;
+    crate::kernels::ensure_disjoint(shared_gate, hyper, "moe shared_gate/hyper")?;
+    crate::kernels::ensure_disjoint(inj, hyper, "moe inj/hyper")?;
+    let inv_g = 1.0f32 / g as f32;
+    let pipeline =
+        ctx.pipeline("moe_smallm_q4_down_combine_hc_inject", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            w.codes.binding(),
+            w.scales.binding(),
+            w.biases.binding(),
+            x.binding(),
+            indices.binding(),
+            scores.binding(),
+            shared_out.binding(),
+            shared_gate.binding(),
+            hyper.binding(),
+            inj.binding(),
+        ],
+        &[
+            &k_u32.to_ne_bytes(),
+            &gs_u32.to_ne_bytes(),
+            &h_u32.to_ne_bytes(),
+            &top_k_u32.to_ne_bytes(),
+            &g_u32.to_ne_bytes(),
+            &inv_g.to_ne_bytes(),
+        ],
+        Grid::Threadgroups {
+            groups: (h.div_ceil(VULKAN_SMALLM_DOWN_ROWS), m, 1),
+            threadgroup: (32 * top_k, 1, 1),
         },
     )
 }
@@ -476,6 +755,13 @@ pub fn moe_gather_gemv_down_combine_named(
         Some((shared_out, gate)) => (shared_out, gate),
         None => (x, scores),
     };
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernels::ensure_disjoint_quant(w, out, "moe down weight/output")?;
+        crate::kernels::ensure_disjoint(x, out, "moe input/output")?;
+        crate::kernels::ensure_disjoint(indices, out, "moe indices/output")?;
+        crate::kernels::ensure_disjoint(scores, out, "moe scores/output")?;
+    }
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,

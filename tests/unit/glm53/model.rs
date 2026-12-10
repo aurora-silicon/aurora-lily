@@ -406,8 +406,126 @@ fn scratch_staging_fits_every_caller() {
     }
     assert!(sc.stage_tokens(&vec![0; PREFILL_ROWS + 1]).is_err());
     sc.stage_mtp_token(42).unwrap();
-    assert_eq!(sc.mtp_io.to_u32().unwrap(), [42, 0]);
+    let mtp_io = sc.mtp_io.to_u32().unwrap();
+    assert_eq!(mtp_io.len(), 1 + MAX_DRAFTS);
+    assert_eq!(mtp_io[0], 42);
+    assert!(mtp_io[1..].iter().all(|&v| v == 0));
+    assert_eq!(sc.mtp_prob.numel(), MAX_DRAFTS);
+    assert!(sc.draft_dists.slot(MAX_DRAFTS - 1).is_ok());
     assert!(sc.next_token.numel() >= 2);
+}
+
+/// Exhaustively checks the DSA incomplete-pool tail reconstruction plan across
+/// every `(pos0, rows, accepted)` partial-rollback combination so every slot
+/// in `0..new_pos % 4` maps to its exact pre-verify or verify-row source
+/// without off-by-one or out-of-bounds indexing.
+#[test]
+fn dsa_tail_plan_covers_all_pool_offsets_and_rollbacks() {
+    assert_eq!(MAX_VERIFY_ROWS, 8);
+    assert_eq!(MAX_DRAFTS, 7);
+    assert_eq!(MAX_ROWS, MAX_VERIFY_ROWS);
+    for pos0 in 0..16usize {
+        for rows in 2..=MAX_VERIFY_ROWS {
+            for accepted in 0..rows - 1 {
+                let new_pos = pos0 + 1 + accepted;
+                let plan = dsa_tail_plan(pos0, new_pos);
+                let rem = new_pos % 4;
+                assert_eq!(plan.len(), rem, "pos0={pos0} rows={rows} acc={accepted}");
+                let pool_start = (new_pos / 4) * 4;
+                for (r, &src) in plan.iter().enumerate() {
+                    let p = pool_start + r;
+                    assert!(p < new_pos);
+                    match src {
+                        DsaTailSource::PreVerify(slot) => {
+                            assert!(p < pos0);
+                            assert_eq!(slot, r);
+                            assert_eq!(pos0 / 4, new_pos / 4);
+                        }
+                        DsaTailSource::VerifyRow(row) => {
+                            assert!(p >= pos0);
+                            assert_eq!(pos0 + row, p);
+                            assert!(row <= accepted);
+                            assert!(row < rows - 1);
+                            assert!(row < MAX_DRAFTS);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Chained MTP selection rows attend `first..=(p + j)` for every chain step
+/// `j` in `0..count`, pad unused slots with `u32::MAX`, and clamp to `limit`
+/// when a long run crosses the dense window boundary.
+#[test]
+fn mtp_sel_rows_chains_dense_window_across_steps() {
+    let limit = 2051usize;
+    let s = limit.next_multiple_of(8);
+    // Fresh chain (`mtp_min = None`) starting at position 10.
+    let rows = mtp_sel_rows(None, 10, MAX_DRAFTS, limit);
+    assert_eq!(rows.len(), MAX_DRAFTS * s);
+    for j in 0..MAX_DRAFTS {
+        let slot = &rows[j * s..(j + 1) * s];
+        let expected: Vec<u32> = (10..=(10 + j) as u32).collect();
+        assert_eq!(&slot[..expected.len()], &expected[..]);
+        assert!(slot[expected.len()..].iter().all(|&v| v == u32::MAX));
+    }
+    // Continuing an existing run (`mtp_min = Some(5)`) from position 8.
+    let rows = mtp_sel_rows(Some(5), 8, 4, limit);
+    for j in 0..4 {
+        let slot = &rows[j * s..(j + 1) * s];
+        let expected: Vec<u32> = (5..=(8 + j) as u32).collect();
+        assert_eq!(&slot[..expected.len()], &expected[..]);
+        assert!(slot[expected.len()..].iter().all(|&v| v == u32::MAX));
+    }
+    // Crossing the dense window limit clamps the oldest attended position.
+    let p = limit - 2;
+    let rows = mtp_sel_rows(Some(0), p, 5, limit);
+    for j in 0..5 {
+        let pj = p + j;
+        let first = (pj + 1).saturating_sub(limit);
+        let slot = &rows[j * s..(j + 1) * s];
+        let len = pj + 1 - first;
+        assert!(len <= limit);
+        assert_eq!(slot[0], first as u32);
+        assert_eq!(slot[len - 1], pj as u32);
+        assert!(slot[len..].iter().all(|&v| v == u32::MAX));
+    }
+}
+
+/// Greedy chained proposal filtering gates slot 0 on `min_prob` (0.30 default),
+/// keeps chained slots `j >= 1` while `cum_prob >= 0.12` and `p >= 0.20`, and
+/// keeps the full chain under stochastic sampling for exact Leviathan-Chen
+/// speculative verification.
+#[test]
+fn filter_proposals_gates_cumulative_greedy_and_keeps_stochastic() {
+    use super::super::engine::filter_proposals;
+    let ids = [10, 20, 30, 40];
+    let probs = [0.8, 0.5, 0.5, 0.9];
+    // Cumulative products: 0.80, 0.40, 0.20, 0.18; all slots >= 0.20 and
+    // chained cumulative products >= 0.12, so all 4 stay kept.
+    assert_eq!(filter_proposals(&ids, &probs, 0.3, false), vec![10, 20, 30, 40]);
+    // Chained cumulative drop below 0.12 cuts at slot 2 (0.8 * 0.5 * 0.25 = 0.10).
+    assert_eq!(
+        filter_proposals(&ids, &[0.8, 0.5, 0.25, 0.9], 0.3, false),
+        vec![10, 20]
+    );
+    // Low-confidence per-slot tail (p = 0.18 < 0.20) drops even when
+    // cum_prob = 0.9 * 0.18 = 0.162 >= 0.12.
+    assert_eq!(filter_proposals(&ids, &[0.9, 0.18, 0.9, 0.9], 0.3, false), vec![10]);
+    // Slot 0 keeps the stricter 0.30 gate.
+    assert_eq!(
+        filter_proposals(&ids, &[0.25, 0.99, 0.99, 0.99], 0.3, false),
+        Vec::<u32>::new()
+    );
+    // Threshold disabled (0.0) keeps even low-probability tails.
+    assert_eq!(
+        filter_proposals(&ids, &[0.1, 0.1, 0.1, 0.1], 0.0, false),
+        vec![10, 20, 30, 40]
+    );
+    assert_eq!(filter_proposals(&ids, &probs, 1.5, false), Vec::<u32>::new());
+    assert_eq!(filter_proposals(&ids, &probs, 1.5, true), vec![10, 20, 30, 40]);
 }
 
 /// The engine's whole speculative cycle on the published file, after a

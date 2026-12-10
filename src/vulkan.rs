@@ -372,7 +372,7 @@ include!("gpu_stats.rs");
 /// two command buffers holds the second back about 0.2 ms (which is why
 /// only a pass's ends are stamped unless asked): wall times under it are
 /// close to, not exactly, production's. The kernel driver's own trace
-/// events (`asahi_g17_complete`) carry every job's start and end without
+/// events (`aurora_g17_complete`) carry every job's start and end without
 /// that cost, and its `seq` is the queue serial here.
 ///
 /// Events, as `secs kind label pass a b`:
@@ -575,6 +575,24 @@ fn matrix16(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> bool {
     })
 }
 
+/// Whether a device's cooperative matrix shapes include the unsaturated
+/// subgroup 16 x 16 x 16 SINT8 x UINT8 -> SINT32 and SINT8 x SINT8 -> SINT32
+/// products.
+fn matrix16_int8(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> bool {
+    use vk::ComponentTypeKHR as T;
+    let has = |b_type| {
+        props.iter().any(|p| {
+            (p.m_size, p.n_size, p.k_size) == (16, 16, 16)
+                && p.a_type == T::SINT8
+                && p.b_type == b_type
+                && (p.c_type, p.result_type) == (T::SINT32, T::SINT32)
+                && p.scope == vk::ScopeKHR::SUBGROUP
+                && p.saturating_accumulation == vk::FALSE
+        })
+    };
+    has(T::UINT8) && has(T::SINT8)
+}
+
 /// Whether a device's cooperative matrix shapes include the subgroup
 /// 8 x 8 x 8 bfloat product summed in f32 (supported on non-matrix-unit
 /// Apple Silicon GPUs via Borealis).
@@ -650,6 +668,39 @@ fn spirv_needs_matrix16(words: &[u32]) -> bool {
             let rows = consts.get(&words[at + 4]).copied().unwrap_or(0);
             let cols = consts.get(&words[at + 5]).copied().unwrap_or(0);
             if rows > 8 || cols > 8 {
+                return true;
+            }
+        }
+        at += count;
+    }
+    false
+}
+
+/// Whether a SPIR-V module declares any 16x16 (rows or cols > 8)
+/// `OpTypeCooperativeMatrixKHR` with an 8-bit integer component type.
+fn spirv_needs_matrix16_int8(words: &[u32]) -> bool {
+    let mut consts = HashMap::new();
+    let mut int8_types = std::collections::HashSet::new();
+    let mut at = 5usize;
+    while at < words.len() {
+        let first = words[at];
+        let count = (first >> 16) as usize;
+        let op = first & 0xffff;
+        if count == 0 || at + count > words.len() {
+            break;
+        }
+        // OpTypeInt (21): id, width, signedness.
+        if op == 21 && count == 4 && words[at + 2] == 8 {
+            int8_types.insert(words[at + 1]);
+        } else if op == 43 && count == 4 {
+            // OpConstant (43) with a single 32-bit literal word.
+            consts.insert(words[at + 2], words[at + 3]);
+        } else if op == 4456 && count >= 7 {
+            // OpTypeCooperativeMatrixKHR: id, component, scope, rows, cols, use.
+            let comp = words[at + 2];
+            let rows = consts.get(&words[at + 4]).copied().unwrap_or(0);
+            let cols = consts.get(&words[at + 5]).copied().unwrap_or(0);
+            if int8_types.contains(&comp) && (rows > 8 || cols > 8) {
                 return true;
             }
         }
@@ -744,6 +795,14 @@ struct Dev {
     /// enabled with 16x16x16 shapes: the 16x16 matrix-unit kernels (`_nax`,
     /// `_mu`) need both.
     matrix_units: bool,
+    /// Whether the device advertises unsaturated subgroup 16x16x16
+    /// SINT8 x UINT8 -> SINT32 cooperative matrices plus the 8-bit storage and
+    /// subgroup features the INT8 grouped kernels require.
+    matrix16_int8_hw: bool,
+    /// Whether `matrix16_int8_hw` is true and the startup layout probe
+    /// confirmed the driver's cooperative-matrix lane layout matches
+    /// `matmul.glsl`.
+    matrix16_int8: AtomicBool,
     /// Whether VK_KHR_cooperative_matrix and VK_KHR_shader_bfloat16 are
     /// enabled with subgroup 8x8x8 BF16 -> F32 shapes (`_m8` kernels).
     matrix8_bf16: bool,
@@ -757,9 +816,13 @@ struct Dev {
     /// per-element operations are enabled (the operations on a matrix in
     /// registers that the `_cm2` kernels use).
     cooperative_matrix_register_ops: bool,
-    /// Whether the GPU is an Apple G16 (the M4's, "Apple M4 (G16G B0)"):
-    /// its decode GEMVs take the G16 kernels (`gemv_g16.comp`).
+    /// Whether the GPU is an Apple G13..G16 (M1..M4: no matrix units, 32-wide
+    /// subgroups): its decode GEMVs take the G16 kernels (`gemv_g16.comp`).
     g16: bool,
+    /// Whether the GPU is an Apple G13 (M1): its smaller register file prefers
+    /// `sgemm_*_m8_small` (32x64, 128 threads, 8 MatC8 accumulators/subgroup)
+    /// over the 64x128 16-accumulator tile (+33% prefill on M1 Air, 2026-12-06).
+    prefer_small_m8: bool,
     /// Whether every pipeline requests 32-lane subgroups. The kernels are
     /// written for 32 lanes, the only width Apple's GPUs have; a device
     /// that defaults to another width (RADV runs RDNA compute in wave64) but
@@ -926,11 +989,12 @@ unsafe fn pick_physical_device(
     let mut candidates = Vec::with_capacity(devices.len());
     for &dev in devices {
         // SAFETY: caller guarantees valid instance and device handles.
-        let (props, mem, queues) = unsafe {
+        let (props, mem, queues, features) = unsafe {
             (
                 instance.get_physical_device_properties(dev),
                 instance.get_physical_device_memory_properties(dev),
                 instance.get_physical_device_queue_family_properties(dev),
+                instance.get_physical_device_features(dev),
             )
         };
         let name = props
@@ -950,7 +1014,8 @@ unsafe fn pick_physical_device(
             .map(|i| mem.memory_heaps[i as usize].size)
             .max()
             .unwrap_or(0);
-        candidates.push((name, props.device_type, vram, has_compute && has_mem));
+        let has_integers = features.shader_int64 == vk::TRUE && features.shader_int16 == vk::TRUE;
+        candidates.push((name, props.device_type, vram, has_compute && has_mem && has_integers));
     }
     let selector = std::env::var("LILY_VK_DEVICE").ok();
     let idx = select_physical_device_index(&candidates, selector.as_deref())?;
@@ -995,6 +1060,8 @@ impl Dev {
             let has_bf16_ext = has(BFLOAT16_EXTENSION);
             let want_matrix_units =
                 has_cmat_ext && has_bf16_ext && matrix16(&coop_props);
+            let want_matrix16_int8 =
+                want_matrix_units && matrix16_int8(&coop_props);
             let want_matrix8_bf16 =
                 has_cmat_ext && has_bf16_ext && matrix8_bf16(&coop_props);
             let want_matrix8_f16 = has_cmat_ext && matrix8_f16(&coop_props);
@@ -1098,6 +1165,7 @@ impl Dev {
             let mut v12_vulkan_memory_model = false;
             let mut v12_shader_float16 = false;
             let mut shader_int8 = false;
+            let mut storage_buffer8_bit_access = false;
             let mut next = features.p_next.cast::<vk::BaseOutStructure>();
             while !next.is_null() {
                 if (*next).s_type
@@ -1108,6 +1176,8 @@ impl Dev {
                         (*v12_ptr).vulkan_memory_model == vk::TRUE;
                     v12_shader_float16 = (*v12_ptr).shader_float16 == vk::TRUE;
                     shader_int8 = (*v12_ptr).shader_int8 == vk::TRUE;
+                    storage_buffer8_bit_access =
+                        (*v12_ptr).storage_buffer8_bit_access == vk::TRUE;
                     (*v12_ptr).buffer_device_address_capture_replay = vk::FALSE;
                     (*v12_ptr).buffer_device_address_multi_device = vk::FALSE;
                     found = true;
@@ -1127,6 +1197,8 @@ impl Dev {
                 && bfloat.shader_bfloat16_cooperative_matrix == vk::TRUE;
             let matrix_units =
                 want_matrix_units && coop_ok && bf16_ok && v12_vulkan_memory_model;
+            let matrix16_int8_features =
+                want_matrix16_int8 && matrix_units && shader_int8 && storage_buffer8_bit_access;
             let matrix8_bf16 =
                 want_matrix8_bf16 && coop_ok && bf16_ok && v12_vulkan_memory_model;
             let matrix8_f16 = want_matrix8_f16
@@ -1390,11 +1462,14 @@ impl Dev {
             let priority = prioritize.then(|| {
                 ash::ext::pageable_device_local_memory::Device::new(&instance, &device)
             });
-            let g16 = instance
-                .get_physical_device_properties(physical)
-                .device_name_as_c_str()
-                .is_ok_and(|name| name.to_bytes().windows(4).any(|w| w == b"(G16"))
+            let dev_props = instance.get_physical_device_properties(physical);
+            let dev_name_bytes =
+                dev_props.device_name_as_c_str().map(|n| n.to_bytes()).unwrap_or(&[]);
+            let g16 = dev_name_bytes
+                .windows(4)
+                .any(|w| matches!(w, b"(G13" | b"(G14" | b"(G15" | b"(G16"))
                 && std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0");
+            let prefer_small_m8 = dev_name_bytes.windows(4).any(|w| w == b"(G13");
             let calibrated = calibrate.then(|| {
                 ash::khr::calibrated_timestamps::Device::new(&instance, &device)
             });
@@ -1455,6 +1530,11 @@ impl Dev {
                     vk::SubgroupFeatureFlags::ARITHMETIC
                         | vk::SubgroupFeatureFlags::VOTE,
                 );
+            let matrix16_int8_hw = matrix16_int8_features
+                && subgroup_arithmetic_vote
+                && v11_props
+                    .subgroup_supported_operations
+                    .contains(vk::SubgroupFeatureFlags::SHUFFLE);
 
             let iq_luts = match IqLuts::new(&device, memory_type) {
                 Ok(luts) => luts,
@@ -1496,11 +1576,14 @@ impl Dev {
                 queue_unconfirmed: AtomicBool::new(false),
                 priority,
                 matrix_units,
+                matrix16_int8_hw,
+                matrix16_int8: AtomicBool::new(false),
                 matrix8_bf16,
                 matrix8_f16,
                 shader_int8,
                 cooperative_matrix_register_ops,
                 g16,
+                prefer_small_m8,
                 subgroup32,
                 calibrated,
                 max_workgroup_invocations,
@@ -1562,6 +1645,9 @@ impl Dev {
             && spirv_needs_matrix16(&words)
         {
             bail!("kernel '{name}' needs 16x16 matrix units, which this GPU lacks");
+        }
+        if !self.matrix16_int8_hw && spirv_needs_matrix16_int8(&words) {
+            bail!("kernel '{name}' needs 16x16 INT8 matrix units, which this GPU lacks");
         }
         // SAFETY: `words` is a SPIR-V module.
         let module = unsafe {
@@ -1745,6 +1831,7 @@ impl Dev {
                 in_vram,
                 address,
                 file: None,
+                dmabuf_id: None,
                 kept: Arc::new(AtomicBool::new(false)),
             }))
         }
@@ -1866,6 +1953,7 @@ impl Dev {
                 in_vram,
                 address,
                 file,
+                dmabuf_id: None,
                 kept: Arc::new(AtomicBool::new(false)),
             }))
         }
@@ -1972,6 +2060,15 @@ impl Dev {
                 }
             };
             let fd = OwnedFd::from_raw_fd(fd_raw);
+            let dmabuf_id = match fd_identity(fd.as_raw_fd()) {
+                Ok(id) => id,
+                Err(e) => {
+                    self.device.unmap_memory(memory);
+                    self.device.destroy_buffer(buffer, None);
+                    self.device.free_memory(memory, None);
+                    return Err(e);
+                }
+            };
             if zero {
                 core::ptr::write_bytes(ptr.as_ptr().cast::<u8>(), 0, len);
             }
@@ -1992,6 +2089,7 @@ impl Dev {
                 in_vram: true,
                 address,
                 file: None,
+                dmabuf_id: Some(dmabuf_id),
                 kept: Arc::new(AtomicBool::new(false)),
             });
             Ok((buf, fd))
@@ -2021,6 +2119,7 @@ impl Dev {
         );
         let fns = &ext.fns;
         ensure!(len > 0, "importing a zero-byte dma-buf");
+        let dmabuf_id = fd_identity(fd.as_raw_fd())?;
         // SAFETY: `lseek(..., 0, SEEK_END)` on a Linux dma-buf returns its exact byte size.
         let dmabuf_size = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END) };
         let alloc_size = if dmabuf_size > 0 {
@@ -2140,10 +2239,28 @@ impl Dev {
                 in_vram: true,
                 address,
                 file: None,
+                dmabuf_id: Some(dmabuf_id),
                 kept: Arc::new(AtomicBool::new(false)),
             }))
         }
     }
+}
+
+/// Returns the kernel `(st_dev, st_ino)` identity of a Linux `dma-buf` fd so
+/// distinct `GpuBuffer` handles imported from the same underlying `dma-buf`
+/// can still be recognized as sharing backing storage.
+fn fd_identity(fd: std::os::fd::RawFd) -> Result<(u64, u64)> {
+    let mut st = core::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `st` is valid for writes and `fd` is an open file descriptor.
+    let rc = unsafe { libc::fstat(fd, st.as_mut_ptr()) };
+    ensure!(
+        rc == 0,
+        "fstat(dma-buf fd {fd}) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `fstat` succeeded and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    Ok((st.st_dev, st.st_ino))
 }
 
 /// A read-only shared mapping of part of a file, which a buffer over it
@@ -2155,13 +2272,21 @@ struct FileMapping {
 
 impl FileMapping {
     /// Maps `len` bytes of `file` at `offset`, both multiples of the page
-    /// size, and all of them inside the file.
+    /// size, covering only pages backed by the file (including a partial
+    /// final OS page at EOF, which the kernel zero-pads).
     fn new(file: &std::fs::File, offset: u64, len: usize) -> Result<Self> {
         use std::os::fd::AsRawFd;
+        let file_len = file.metadata()?.len();
+        // SAFETY: sysconf has no preconditions.
+        let sys_page = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as u64;
+        let mapped_limit = file_len
+            .checked_add(sys_page - 1)
+            .map(|v| v & !(sys_page - 1))
+            .ok_or_else(|| anyhow!("file length past 2^64"))?;
         let end = offset
             .checked_add(len as u64)
             .ok_or_else(|| anyhow!("mapping past 2^64"))?;
-        ensure!(end <= file.metadata()?.len(), "mapping past the end of the file");
+        ensure!(end <= mapped_limit, "mapping past the end of the file");
         // SAFETY: a new mapping the kernel places; checked below.
         let ptr = unsafe {
             libc::mmap(
@@ -2224,11 +2349,45 @@ pub struct GpuBuffer {
     address: u64,
     /// The file mapping the buffer is made over, unmapped after it.
     file: Option<FileMapping>,
+    /// Kernel `(st_dev, st_ino)` of an exported or imported `dma-buf` backing.
+    dmabuf_id: Option<(u64, u64)>,
     /// Whether [`Residency::keep`] last kept the memory resident.
     kept: Arc<AtomicBool>,
 }
 
 impl GpuBuffer {
+    /// Returns whether two byte ranges `[ao, ao + a_len)` in `self` and
+    /// `[bo, bo + b_len)` in `other` can alias the same underlying memory,
+    /// including distinct `GpuBuffer` handles backed by the same `dma-buf`
+    /// or overlapping host mappings. Empty ranges never overlap.
+    pub(crate) fn ranges_may_overlap(
+        &self,
+        ao: usize,
+        a_len: usize,
+        other: &Self,
+        bo: usize,
+        b_len: usize,
+    ) -> bool {
+        if a_len == 0 || b_len == 0 {
+            return false;
+        }
+        let same_backing = std::ptr::eq(self, other)
+            || (self.dmabuf_id.is_some() && self.dmabuf_id == other.dmabuf_id);
+        if same_backing
+            && ao < bo.saturating_add(b_len)
+            && bo < ao.saturating_add(a_len)
+        {
+            return true;
+        }
+        if let (Some(ap), Some(bp)) = (self.ptr, other.ptr) {
+            let a0 = (ap.as_ptr() as usize).saturating_add(ao);
+            let b0 = (bp.as_ptr() as usize).saturating_add(bo);
+            if a0 < b0.saturating_add(b_len) && b0 < a0.saturating_add(a_len) {
+                return true;
+            }
+        }
+        false
+    }
     /// The buffer's address on the GPU.
     pub fn address(&self) -> u64 {
         self.address
@@ -2255,6 +2414,11 @@ impl GpuBuffer {
     /// The buffer's size in bytes, as requested.
     pub fn length(&self) -> usize {
         self.len
+    }
+
+    /// Backing bytes accounted against [`Device::current_allocated`].
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved
     }
 
     /// The handle that keeps this buffer's memory resident, when the device
@@ -3498,10 +3662,45 @@ impl MetalContext {
             batch,
             recorded: RefCell::new(None),
         };
+        if ctx.dev.matrix16_int8_hw {
+            let ok = ctx.probe_matrix16_int8_layout();
+            ctx.dev.matrix16_int8.store(ok, Ordering::Relaxed);
+        }
         if profile && stamps.is_none() {
             ctx.calibrate_profile()?;
         }
         Ok(ctx)
+    }
+
+    /// Runs a 1-subgroup compute probe verifying that the device's 16x16x16
+    /// SINT8 x UINT8 -> SINT32 cooperative-matrix register layout matches
+    /// `matmul.glsl` (rejecting drivers such as RADV with a different lane
+    /// layout instead of silently producing wrong GEMM results).
+    fn probe_matrix16_int8_layout(&self) -> bool {
+        let before = self.profile.then(profile::take);
+        let run = || -> Result<bool> {
+            let kernel = self.pipeline("cmat_i8_layout_probe", "", MslVersion::V4_0)?;
+            let out = self.dev.new_buffer(4, true)?;
+            let pass = self.begin()?;
+            pass.dispatch_at(
+                &kernel,
+                &[(&out, 0)],
+                &[],
+                Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (32, 1, 1) },
+            )?;
+            pass.commit_wait()?;
+            // SAFETY: `out` is a 4-byte host-coherent buffer after wait.
+            let ok = unsafe { out.contents().as_ptr().cast::<u32>().read() };
+            Ok(ok == 1)
+        };
+        let ok = run().unwrap_or(false);
+        if let Some(prev) = before {
+            let _ = profile::take();
+            for pass in prev {
+                profile::record(pass);
+            }
+        }
+        ok
     }
 
     /// Measures what the profile's one-dispatch command buffers cost beside
@@ -3667,6 +3866,11 @@ impl MetalContext {
             && !host_spill
             && let Some(host) = &self.dev.host_import
         {
+            let file_len = file.metadata()?.len();
+            let req_end = offset
+                .checked_add(len as u64)
+                .ok_or_else(|| anyhow!("mapped buffer past 2^64"))?;
+            ensure!(req_end <= file_len, "mapping past the end of the file");
             // SAFETY: sysconf has no preconditions.
             let page = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize)
                 .max(host.alignment);
@@ -3721,7 +3925,12 @@ impl MetalContext {
     ///
     /// # Safety
     ///
-    /// As on Metal.
+    /// As on Metal. In addition, the imported range must not alias the same
+    /// underlying physical memory as another live buffer through a separate
+    /// virtual mapping (e.g. a second `MAP_SHARED` mapping, including one
+    /// created via `new_buffer_mapped`) when one is passed as a `readonly`
+    /// input and the other as a writable output in the same dispatch,
+    /// regardless of which buffer is the output.
     pub unsafe fn new_buffer_no_copy(
         &self,
         ptr: NonNull<c_void>,
@@ -3827,6 +4036,13 @@ impl MetalContext {
         self.dev.matrix_units
     }
 
+    /// Whether the device supports subgroup 16x16x16 unsaturated
+    /// SINT8 x UINT8 -> SINT32 cooperative matrices (`iGeMM16x16x16`) with a
+    /// verified `matmul.glsl` register layout.
+    pub fn matrix16_int8(&self) -> bool {
+        self.dev.matrix16_int8.load(Ordering::Relaxed)
+    }
+
     /// Whether the device supports subgroup 8x8x8 BF16 -> F32 cooperative
     /// matrices (VK_KHR_cooperative_matrix + VK_KHR_shader_bfloat16).
     pub fn matrix8_bf16(&self) -> bool {
@@ -3867,10 +4083,16 @@ impl MetalContext {
         self.dev.cooperative_matrix_register_ops
     }
 
-    /// Whether the GPU is an Apple G16 (an M4): the decode GEMVs of some
+    /// Whether the GPU is an Apple G13..G16 (M1..M4): the decode GEMVs of some
     /// types take kernels tuned for it (`LILY_G16_KERNELS=0` turns them off).
     pub fn g16(&self) -> bool {
         self.dev.g16
+    }
+
+    /// Whether the GPU prefers the smaller 32x64 cooperative-matrix prefill tile
+    /// (`sgemm_*_m8_small`, 128 threads): true on Apple G13 (M1).
+    pub fn prefer_small_m8(&self) -> bool {
+        self.dev.prefer_small_m8
     }
 
     /// Whether kernel `name` was built into the crate (one that needs a
@@ -3945,6 +4167,7 @@ impl MetalContext {
             short: Cell::new(false),
             slot: RefCell::new(slot),
             on_abandon: RefCell::new(AbandonHooks::default()),
+            indirect_gate: RefCell::new(None),
             trace,
             trace_ns: Cell::new((0, 0)),
         })
@@ -4336,6 +4559,13 @@ impl Drop for AbandonHooks {
     }
 }
 
+struct IndirectGate {
+    buf: vk::Buffer,
+    offset: usize,
+    cap: usize,
+    specs: Vec<[u32; 3]>,
+}
+
 /// A batch of GPU work.
 pub struct ComputePass<'a> {
     ctx: &'a MetalContext,
@@ -4353,6 +4583,11 @@ pub struct ComputePass<'a> {
     short: Cell<bool>,
     slot: RefCell<Slot>,
     on_abandon: RefCell<AbandonHooks>,
+    /// Optional scoped indirect-dispatch gate: redirects every subsequent
+    /// [`Self::dispatch_with`] to `vkCmdDispatchIndirect` at consecutive
+    /// 12-byte slots of `buf` and records each dispatch's `(gx, gy, gz)` for
+    /// the caller to write into the gate spec table before commit.
+    indirect_gate: RefCell<Option<IndirectGate>>,
     /// The pass's number in the trace, and the nanoseconds its encoding
     /// spent in the driver's recording calls and in `dispatch_with`.
     trace: u64,
@@ -4582,6 +4817,41 @@ impl<'a> ComputePass<'a> {
         self.label.set(label);
     }
 
+    /// Starts an indirect-dispatch gated region backed by `cap` consecutive
+    /// 3-word `[gx, gy, gz]` command slots at `indirect`. Every subsequent
+    /// [`Self::dispatch_with`] / [`Self::dispatch_at`] emits
+    /// `vkCmdDispatchIndirect` from the next slot and records its host grid
+    /// triple, returned by [`Self::end_indirect_gate`].
+    pub fn begin_indirect_gate(
+        &self,
+        indirect: (&GpuBuffer, usize),
+        cap: usize,
+    ) -> Result<()> {
+        ensure!(
+            self.indirect_gate.borrow().is_none(),
+            "nested indirect gate region"
+        );
+        ensure!(
+            indirect.1.is_multiple_of(4) && indirect.1 + cap * 12 <= indirect.0.length(),
+            "indirect gate buffer too small for {cap} slots at byte {} (len {})",
+            indirect.1,
+            indirect.0.length()
+        );
+        *self.indirect_gate.borrow_mut() = Some(IndirectGate {
+            buf: indirect.0.buffer,
+            offset: indirect.1,
+            cap,
+            specs: Vec::with_capacity(cap.min(64)),
+        });
+        Ok(())
+    }
+
+    /// Ends the active indirect-dispatch gated region and returns the recorded
+    /// `[gx, gy, gz]` triples in dispatch order.
+    pub fn end_indirect_gate(&self) -> Vec<[u32; 3]> {
+        self.indirect_gate.borrow_mut().take().map_or_else(Vec::new, |g| g.specs)
+    }
+
     /// Encodes one kernel dispatch with a byte offset per buffer binding.
     /// Every param is a host constant; see [`Self::dispatch_with`].
     pub fn dispatch_at(
@@ -4685,6 +4955,25 @@ impl<'a> ComputePass<'a> {
             push[PUSH_HEADER..PUSH_HEADER + 8 * bound]
                 .copy_from_slice(bytemuck::cast_slice(&table[..bound]));
             let push = &push[..PUSH_HEADER + 8 * bound];
+            let gate_slot = {
+                let mut gate_opt = self.indirect_gate.borrow_mut();
+                if let Some(gate) = gate_opt.as_mut() {
+                    ensure!(
+                        gate.specs.len() < gate.cap,
+                        "indirect gate exceeded {} slots",
+                        gate.cap
+                    );
+                    let slot = gate.specs.len();
+                    gate.specs.push([
+                        groups.0 as u32,
+                        groups.1 as u32,
+                        groups.2 as u32,
+                    ]);
+                    Some((gate.buf, (gate.offset + slot * 12) as u64))
+                } else {
+                    None
+                }
+            };
             let recording = tracing.then(Instant::now);
             // SAFETY: the command buffer is recording; the pipeline and its
             // layout are the device's.
@@ -4704,12 +4993,16 @@ impl<'a> ComputePass<'a> {
                     0,
                     push,
                 );
-                device.cmd_dispatch(
-                    seg.cmd,
-                    groups.0 as u32,
-                    groups.1 as u32,
-                    groups.2 as u32,
-                );
+                if let Some((ind_buf, ind_off)) = gate_slot {
+                    device.cmd_dispatch_indirect(seg.cmd, ind_buf, ind_off);
+                } else {
+                    device.cmd_dispatch(
+                        seg.cmd,
+                        groups.0 as u32,
+                        groups.1 as u32,
+                        groups.2 as u32,
+                    );
+                }
             }
             if serial {
                 barrier(device, seg.cmd);
@@ -5328,6 +5621,15 @@ impl<'a> PendingPass<'a> {
     /// watcher's signal wakes the waiting thread.
     pub fn wait_polled(self) -> Result<()> {
         self.wait_retain_polled().map(|_| ())
+    }
+
+    /// Whether this pass's completion event has already been signaled.
+    pub fn is_done(&self) -> bool {
+        let (event, value) = match &self.done {
+            Some((event, value)) => (event, *value),
+            None => (&self.ctx.fence, self.fence_value),
+        };
+        event.signaled_value() >= value || self.ctx.fault.is_set()
     }
 
     /// [`Self::wait_polled`], keeping the pass's feedback like

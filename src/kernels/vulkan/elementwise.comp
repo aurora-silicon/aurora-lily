@@ -11,6 +11,33 @@ void main() {
 }
 #endif
 
+// Vectorized word copy (4 x uvec4 = 64 bytes/thread) for 16-byte-aligned
+// buffers whose word count is a multiple of 4.
+#ifdef KERNEL_copy_u32x4
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint vec4s = arg_u32(2);
+    const uint base = 4u * thread_position_in_grid.x;
+    if (base >= vec4s) return;
+    U32x4 src = U32x4(arg(0));
+    U32x4 dst = U32x4(arg(1));
+    if (base + 3u < vec4s) {
+        const uvec4 v0 = src.v[base];
+        const uvec4 v1 = src.v[base + 1u];
+        const uvec4 v2 = src.v[base + 2u];
+        const uvec4 v3 = src.v[base + 3u];
+        dst.v[base] = v0;
+        dst.v[base + 1u] = v1;
+        dst.v[base + 2u] = v2;
+        dst.v[base + 3u] = v3;
+    } else {
+        for (uint k = 0u; k < 4u && base + k < vec4s; ++k) {
+            dst.v[base + k] = src.v[base + k];
+        }
+    }
+}
+#endif
+
 // XOR of every word of `src` into out[0] (one atomic per subgroup).
 #ifdef KERNEL_checksum_u32
 void main() {

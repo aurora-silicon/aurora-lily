@@ -26,6 +26,7 @@ pub enum GgmlType {
     F32 = 0,
     F16 = 1,
     Q4_0 = 2,
+    Q5_0 = 6,
     Q5_1 = 7,
     Q8_0 = 8,
     Q2K = 10,
@@ -54,6 +55,7 @@ impl GgmlType {
             0 => Self::F32,
             1 => Self::F16,
             2 => Self::Q4_0,
+            6 => Self::Q5_0,
             7 => Self::Q5_1,
             8 => Self::Q8_0,
             10 => Self::Q2K,
@@ -81,7 +83,12 @@ impl GgmlType {
     pub fn block_values(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::Bf16 | Self::I32 => 1,
-            Self::Q4_0 | Self::Q5_1 | Self::Q8_0 | Self::Iq4Nl | Self::Mxfp4 => 32,
+            Self::Q4_0
+            | Self::Q5_0
+            | Self::Q5_1
+            | Self::Q8_0
+            | Self::Iq4Nl
+            | Self::Mxfp4 => 32,
             Self::Nvfp4 | Self::Q2_0 => 64,
             Self::Q2K
             | Self::Q4K
@@ -103,6 +110,7 @@ impl GgmlType {
             Self::F32 | Self::I32 => 4,
             Self::F16 | Self::Bf16 => 2,
             Self::Q4_0 | Self::Iq4Nl | Self::Q2_0 => 18,
+            Self::Q5_0 => 22,
             Self::Q5_1 => 24,
             Self::Q8_0 => 34,
             Self::Q2K => 84,
@@ -138,6 +146,7 @@ impl GgmlType {
             Self::F32 => "F32",
             Self::F16 => "F16",
             Self::Q4_0 => "Q4_0",
+            Self::Q5_0 => "Q5_0",
             Self::Q5_1 => "Q5_1",
             Self::Q8_0 => "Q8_0",
             Self::Q2K => "Q2_K",
@@ -647,6 +656,7 @@ pub fn dequantize(ty: GgmlType, raw: &[u8], out: &mut [f32]) -> Result<()> {
             }
             GgmlType::F16 => dst[0] = f16_at(blk, 0),
             GgmlType::Bf16 => dst[0] = bf16::from_bits(le_u16(blk, 0)).to_f32(),
+            GgmlType::Q5_0 => dequant_q5_0(blk, dst),
             GgmlType::Q5_1 => dequant_q5_1(blk, dst),
             GgmlType::Q8_0 => dequant_q8_0(blk, dst),
             GgmlType::Q4K => dequant_q4_k(blk, dst),
@@ -816,6 +826,23 @@ fn dequant_iq1_m(b: &[u8], out: &mut [f32]) {
                 out[base + j] = dl * (f32::from(grid[j] as i8) + delta);
             }
         }
+    }
+}
+
+/// Q5_0: f16 d, 4 bytes of 5th bits (`qh`), 16 bytes of low nibbles (22 bytes).
+/// Value `j` (`0..16`) takes `(low_nibble | (bit j of qh << 4)) - 16`;
+/// value `j + 16` takes `(high_nibble | (bit j+16 of qh << 4)) - 16`.
+fn dequant_q5_0(b: &[u8], out: &mut [f32]) {
+    let d = f16_at(b, 0);
+    let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+    let qs = &b[6..22];
+    for j in 0..16 {
+        let xh0 = (((qh >> j) & 1) << 4) as i32;
+        let xh1 = (((qh >> (j + 16)) & 1) << 4) as i32;
+        let x0 = (i32::from(qs[j] & 0xf) | xh0) - 16;
+        let x1 = (i32::from(qs[j] >> 4) | xh1) - 16;
+        out[j] = (x0 as f32) * d;
+        out[j + 16] = (x1 as f32) * d;
     }
 }
 

@@ -10,8 +10,33 @@ use crate::kernels::sample::SamplingParams;
 use crate::metal::MetalContext;
 use crate::qwen36::Config;
 use crate::qwen36::model::{
-    LayerState, Logits, Qwen36Model, Qwen36State, Scratch, capacity_cap,
+    LayerState, Logits, MAX_ROWS, MTP_MAX_DRAFTS, Qwen36Model, Qwen36State, Scratch,
+    WIDE_MAX_DRAFTS, WIDE_MIN_WORKING_SET, capacity_cap, plan_draft_limits, row_chunks,
+    use_narrow_gemv, verify_scratch_rows,
 };
+
+#[test]
+fn memory_limit_never_raises_ane_prefill_rows() {
+    // Plain GPU prefill (2048 rows) steps down to PREFILL_ROWS_LIMITED (1024).
+    assert_eq!(limited_prefill_rows(2048), PREFILL_ROWS_LIMITED);
+    // H16 ANE prefill (chunk_m = 256) must keep its smaller chunk size so
+    // prompts > 256 tokens stay on the ANE and scratch stays small.
+    assert_eq!(limited_prefill_rows(256), 256);
+    assert_eq!(limited_prefill_rows(PREFILL_ROWS_LIMITED), PREFILL_ROWS_LIMITED);
+}
+
+#[test]
+fn scratch_max_rows_covers_verify_rows_when_prefill_rows_is_smaller() {
+    let ctx = MetalContext::new().unwrap();
+    let cfg = small();
+    // Simulate a small LILY_ANE_PREFILL_M=4 override paired with wide verify
+    // (8 rows = pending + 7 drafts): Scratch allocates rows.max(verify_rows)
+    // and exposes max_rows = 8 so verify steps are admitted.
+    let sc = Scratch::new(&ctx, &cfg, 4, false, 8, true).unwrap();
+    assert_eq!(sc.verify_rows, 8);
+    assert_eq!(sc.max_rows, 8);
+    assert!(sc.stage_tokens(&[1, 2, 3, 4, 5, 6, 7, 8]).is_ok());
+}
 
 #[test]
 fn growth_doubles_up_to_the_cap() {
@@ -42,6 +67,125 @@ fn drafts_stop_short_of_the_last_rows() {
     assert_eq!(mtp_pairs(998, 1, true, 1000), (1, false));
     assert_eq!(mtp_pairs(10, 1, false, 1000), (1, false));
     assert_eq!(mtp_pairs(10, 0, false, 1000), (0, false));
+}
+
+#[test]
+fn wide_verify_memory_gating() {
+    const GIB: u64 = 1u64 << 30;
+    // Without an MTP head or with 0 requested drafts, speculation stays off
+    // and scratch stays at MAX_ROWS (4).
+    assert_eq!(plan_draft_limits(false, 7, None, 128 * GIB), (0, 0));
+    assert_eq!(plan_draft_limits(true, 0, None, 128 * GIB), (0, 0));
+    assert_eq!(verify_scratch_rows(false, WIDE_MAX_DRAFTS), MAX_ROWS);
+
+    // 16–32 GB Macs (< 48 GiB) keep default mtp_drafts = 3 at 4 verify rows
+    // (zero extra scratch RAM).
+    for ws in [16 * GIB, 24 * GIB, 32 * GIB, WIDE_MIN_WORKING_SET - 1] {
+        assert_eq!(plan_draft_limits(true, 3, None, ws), (3, 3));
+        assert_eq!(verify_scratch_rows(true, 3), MAX_ROWS);
+        assert_eq!(plan_draft_limits(true, 1, None, ws), (1, 1));
+        assert_eq!(verify_scratch_rows(true, 1), MAX_ROWS);
+    }
+
+    // Full-resident >= 48 GiB devices widen verify_max_drafts to 15 (16 rows)
+    // while capping neural MTP chaining at MTP_MAX_DRAFTS (7).
+    for ws in [WIDE_MIN_WORKING_SET, 64 * GIB, 128 * GIB] {
+        assert_eq!(plan_draft_limits(true, 3, None, ws), (3, WIDE_MAX_DRAFTS));
+        assert_eq!(
+            plan_draft_limits(true, 7, None, ws),
+            (MTP_MAX_DRAFTS, WIDE_MAX_DRAFTS)
+        );
+        assert_eq!(
+            plan_draft_limits(true, 15, None, ws),
+            (MTP_MAX_DRAFTS, WIDE_MAX_DRAFTS)
+        );
+        assert_eq!(plan_draft_limits(true, 1, None, ws), (1, WIDE_MAX_DRAFTS));
+        assert_eq!(verify_scratch_rows(true, WIDE_MAX_DRAFTS), WIDE_MAX_DRAFTS + 1);
+    }
+
+    // An explicit --memory-limit-gb disables automatic widening even on
+    // >= 48 GiB machines.
+    assert_eq!(plan_draft_limits(true, 3, Some(24 * GIB), 128 * GIB), (3, 3));
+    assert_eq!(plan_draft_limits(true, 7, Some(24 * GIB), 128 * GIB), (7, 7));
+}
+
+#[test]
+fn gemv_row_chunks_cover_wide_verify_windows() {
+    for max_chunk in [MAX_ROWS, crate::kernels::glm53::GEMV_MAX_ROWS_WIDE] {
+        for m in 1..=(WIDE_MAX_DRAFTS + 1) {
+            let chunks: Vec<(usize, usize)> = row_chunks(m, max_chunk).collect();
+            assert!(!chunks.is_empty());
+            if m <= max_chunk {
+                assert_eq!(chunks, vec![(0, m)]);
+            }
+            let mut cursor = 0;
+            for (off, count) in chunks {
+                assert_eq!(off, cursor);
+                assert!((1..=max_chunk).contains(&count));
+                cursor += count;
+            }
+            assert_eq!(cursor, m);
+        }
+    }
+    assert_eq!(row_chunks(16, 8).collect::<Vec<_>>(), vec![(0, 8), (8, 8)]);
+    assert_eq!(row_chunks(15, 8).collect::<Vec<_>>(), vec![(0, 8), (8, 7)]);
+    assert_eq!(
+        row_chunks(16, 4).collect::<Vec<_>>(),
+        vec![(0, 4), (4, 4), (8, 4), (12, 4)]
+    );
+}
+
+#[test]
+fn wide_gemv_routing_uses_eight_row_kernels_above_four_rows() {
+    use crate::gguf::GgmlType;
+    use crate::kernels::glm53::{GEMV_MAX_ROWS, GEMV_MAX_ROWS_WIDE, gemv_max_rows};
+    for ty in [
+        GgmlType::Q8_0,
+        GgmlType::F16,
+        GgmlType::Bf16,
+        GgmlType::F32,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+        GgmlType::Q2K,
+        GgmlType::Iq2Xxs,
+    ] {
+        assert_eq!(gemv_max_rows(ty), GEMV_MAX_ROWS_WIDE, "{ty:?}");
+        for m in 1..=MAX_ROWS {
+            assert!(use_narrow_gemv(m, ty), "{ty:?} m={m}");
+        }
+        for m in (MAX_ROWS + 1)..=(WIDE_MAX_DRAFTS + 1) {
+            assert!(!use_narrow_gemv(m, ty), "{ty:?} m={m}");
+        }
+    }
+    for ty in [GgmlType::Q4_0, GgmlType::Iq4Nl, GgmlType::Iq2S] {
+        assert_eq!(gemv_max_rows(ty), GEMV_MAX_ROWS, "{ty:?}");
+        for m in 1..=(WIDE_MAX_DRAFTS + 1) {
+            assert!(use_narrow_gemv(m, ty), "{ty:?} m={m}");
+        }
+    }
+}
+
+#[test]
+fn sampled_spec_uses_mtp_or_staged_copy_drafts_only() {
+    let mtp = [10, 20, 30];
+    let copy: Vec<u32> = (100..115).collect();
+    // Greedy never uses speculative sampling.
+    assert!(!use_spec_sampling(false, &mtp, &mtp, &[]));
+    assert!(!use_spec_sampling(false, &copy, &[], &copy));
+    // Empty drafts never use speculative sampling.
+    assert!(!use_spec_sampling(true, &[], &mtp, &copy));
+    // Exact or prefix match against MTP drafts.
+    assert!(use_spec_sampling(true, &mtp, &mtp, &[]));
+    assert!(use_spec_sampling(true, &mtp[..2], &mtp, &[]));
+    // Exact or clamped prefix match against staged ContextCopy drafts (wider
+    // than or disjoint from MTP drafts).
+    assert!(use_spec_sampling(true, &copy, &mtp, &copy));
+    assert!(use_spec_sampling(true, &copy[..5], &[], &copy));
+    // Unstaged synthetic drafts (not matching MTP or copy) fall back to plain
+    // sampling so forced-reject tests stay bit-identical to plain sampling.
+    assert!(!use_spec_sampling(true, &[11], &mtp, &[]));
+    assert!(!use_spec_sampling(true, &[10, 20, 30, 40], &mtp, &[]));
 }
 
 /// A small Qwen3.6 shape (one attention layer, small GDN) for state tests.
@@ -522,8 +666,13 @@ fn forced_draft_outcomes_follow_plain_decoding() {
     }
     model.draft_min_prob = 0.0;
 
-    // Sampled with penalties: the forced cycle draws what plain sampling
-    // with the same seed draws (discarded draws leave no counts behind).
+    // Sampled with penalties:
+    // 1. With synthetic forced-reject/suppress drafts (`use_spec == false`),
+    //    draws match plain sampling bit-for-bit (discarded draws leave no
+    //    penalty counts behind).
+    // 2. With genuine MTP drafts (`use_spec == true`), Leviathan-Chen
+    //    speculative sampling is deterministic for a fixed seed and exercises
+    //    accepted, rejected, and suppressed outcomes.
     let sampled = SamplingParams {
         temperature: 0.8,
         top_k: 40,
@@ -538,7 +687,8 @@ fn forced_draft_outcomes_follow_plain_decoding() {
     let plain = plain_sampled(&model, &ctx, &mut st, &mut sc, first, n, &sampled);
     let first2 = prefill(&model, &mut st, &mut sc, &sampled);
     assert_eq!(first, first2, "the prefill's sampled draw repeats");
-    let f = speculate_forced(
+    let synth_plan = |s: usize| [Force::Reject, Force::Suppress][s % 2];
+    let f_synth = speculate_forced(
         &model,
         &ctx,
         &mut st,
@@ -546,13 +696,49 @@ fn forced_draft_outcomes_follow_plain_decoding() {
         first,
         n,
         &sampled,
+        &synth_plan,
+        &[6],
+        false,
+    );
+    let k = f_synth.tokens.len().min(plain.len());
+    assert_eq!(
+        &f_synth.tokens[..k],
+        &plain[..k],
+        "synthetic forced sampled speculation leaves no penalty counts behind"
+    );
+    assert!(f_synth.rejected >= 1 && f_synth.suppressed >= 1);
+
+    let first_lc1 = prefill(&model, &mut st, &mut sc, &sampled);
+    let f_lc1 = speculate_forced(
+        &model,
+        &ctx,
+        &mut st,
+        &mut sc,
+        first_lc1,
+        n,
+        &sampled,
         &plan,
         &[6],
         false,
     );
-    let k = f.tokens.len().min(plain.len());
-    assert_eq!(&f.tokens[..k], &plain[..k], "forced sampled speculation");
-    assert!(f.rejected >= 1 && f.suppressed >= 1);
+    let first_lc2 = prefill(&model, &mut st, &mut sc, &sampled);
+    let f_lc2 = speculate_forced(
+        &model,
+        &ctx,
+        &mut st,
+        &mut sc,
+        first_lc2,
+        n,
+        &sampled,
+        &plan,
+        &[6],
+        false,
+    );
+    assert_eq!(
+        f_lc1.tokens, f_lc2.tokens,
+        "Leviathan-Chen sampled speculation is deterministic for a fixed seed"
+    );
+    assert!(f_lc1.rejected >= 1 && f_lc1.suppressed >= 1);
 }
 
 /// Stop after every possible prefix of a four-row verify, including the two

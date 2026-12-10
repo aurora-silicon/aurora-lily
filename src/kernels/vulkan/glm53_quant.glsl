@@ -26,6 +26,7 @@ float glm53_precise_mul(float a, float b) {
 #define GLM53_F32 0u
 #define GLM53_F16 1u
 #define GLM53_Q4_0 2u
+#define GLM53_Q5_0 6u
 #define GLM53_Q5_1 7u
 #define GLM53_Q8_0 8u
 #define GLM53_Q2_K 10u
@@ -516,6 +517,30 @@ void glm53_decode_iq1_m(uint64_t row, uint t, out float w[32]) {
     }
 }
 
+#endif
+
+#if defined(GLM53_EXT_TYPES) || defined(GLM53_INKLING_TYPES)
+// --- Q5_0: f16 d, 4 bytes of 5th bits (qh), 16 nibble bytes (22-byte
+// blocks, 2-byte aligned). ---
+void glm53_decode_q5_0(uint64_t row, uint t, out float w[32]) {
+    const uint64_t b = row + uint64_t(t) * 22u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const uint qh = uint(U16(b + 2u).v[0]) | (uint(U16(b + 2u).v[1]) << 16u);
+    [[unroll]] for (uint h = 0u; h < 8u; h++) {
+        const uint pair = uint(U16(b + 6u).v[h]);
+        [[unroll]] for (uint k = 0u; k < 2u; k++) {
+            const uint j = 2u * h + k;
+            const uint byte = (pair >> (8u * k)) & 0xffu;
+            const int x0 = int((byte & 0xfu) | (((qh >> j) & 1u) << 4u)) - 16;
+            const int x1 = int((byte >> 4u) | (((qh >> (j + 16u)) & 1u) << 4u)) - 16;
+            GLM53_PRECISE_MUL(p0, float(x0), d);
+            GLM53_PRECISE_MUL(p1, float(x1), d);
+            w[j] = p0;
+            w[j + 16u] = p1;
+        }
+    }
+}
+
 // --- Q5_1: f16 d, f16 m, 4 bytes of 5th bits (qh), 16 nibble bytes (24-byte
 // blocks, 8-byte aligned). ---
 void glm53_decode_q5_1(uint64_t row, uint t, out float w[32]) {
@@ -583,6 +608,10 @@ void glm53_decode(uint ty, uint64_t row, uint t, out float w[32]) {
     else if (ty == GLM53_IQ4_NL) glm53_decode_iq4_nl(row, t, w);
     else if (ty == GLM53_IQ2_S) glm53_decode_iq2_s(row, t, w);
 #endif
+#if defined(GLM53_EXT_TYPES) || defined(GLM53_INKLING_TYPES)
+    else if (ty == GLM53_Q5_0) glm53_decode_q5_0(row, t, w);
+    else if (ty == GLM53_Q5_1) glm53_decode_q5_1(row, t, w);
+#endif
 #ifdef GLM53_INKLING_TYPES
     else if (ty == GLM53_MXFP4) glm53_decode_mxfp4(row, t, w);
     else if (ty == GLM53_NVFP4) glm53_decode_nvfp4(row, t, w);
@@ -591,7 +620,6 @@ void glm53_decode(uint ty, uint64_t row, uint t, out float w[32]) {
     else if (ty == GLM53_IQ3_XXS) glm53_decode_iq3_xxs(row, t, w);
     else if (ty == GLM53_IQ1_S) glm53_decode_iq1_s(row, t, w);
     else if (ty == GLM53_IQ1_M) glm53_decode_iq1_m(row, t, w);
-    else if (ty == GLM53_Q5_1) glm53_decode_q5_1(row, t, w);
     else if (ty == GLM53_IQ4_XS) glm53_decode_iq4_xs(row, t, w);
 #endif
     else if (ty == GLM53_Q2_K) glm53_decode_q2_k(row, t, w);

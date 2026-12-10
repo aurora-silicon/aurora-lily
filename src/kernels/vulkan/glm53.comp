@@ -15,10 +15,18 @@
     defined(KERNEL_glm53_gemv_q5_k_m2) || \
     defined(KERNEL_glm53_gemv_q5_k_m3) || \
     defined(KERNEL_glm53_gemv_q5_k_m4) || \
+    defined(KERNEL_glm53_gemv_q5_k_m5) || \
+    defined(KERNEL_glm53_gemv_q5_k_m6) || \
+    defined(KERNEL_glm53_gemv_q5_k_m7) || \
+    defined(KERNEL_glm53_gemv_q5_k_m8) || \
     defined(KERNEL_glm53_gemv_q6_k_m1) || \
     defined(KERNEL_glm53_gemv_q6_k_m2) || \
     defined(KERNEL_glm53_gemv_q6_k_m3) || \
     defined(KERNEL_glm53_gemv_q6_k_m4) || \
+    defined(KERNEL_glm53_gemv_q6_k_m5) || \
+    defined(KERNEL_glm53_gemv_q6_k_m6) || \
+    defined(KERNEL_glm53_gemv_q6_k_m7) || \
+    defined(KERNEL_glm53_gemv_q6_k_m8) || \
     defined(KERNEL_glm53_gemv_iq4_nl_m1) || \
     defined(KERNEL_glm53_gemv_iq4_nl_m2) || \
     defined(KERNEL_glm53_gemv_iq4_nl_m3) || \
@@ -95,19 +103,27 @@ float glm53_group_sum(float v, uint width) {
 #define GEMV_Q8_0 1
 #elif defined(KERNEL_glm53_gemv_q4_k_m1) || defined(KERNEL_glm53_gemv_q4_k_m1_r2) || \
     defined(KERNEL_glm53_gemv_q4_k_m2) || \
-    defined(KERNEL_glm53_gemv_q4_k_m3) || defined(KERNEL_glm53_gemv_q4_k_m4)
+    defined(KERNEL_glm53_gemv_q4_k_m3) || defined(KERNEL_glm53_gemv_q4_k_m4) || \
+    defined(KERNEL_glm53_gemv_q4_k_m5) || defined(KERNEL_glm53_gemv_q4_k_m6) || \
+    defined(KERNEL_glm53_gemv_q4_k_m7) || defined(KERNEL_glm53_gemv_q4_k_m8)
 #define GEMV_TYPE GLM53_Q4_K
 #ifdef KERNEL_glm53_gemv_q4_k_m1_r2
 #define GEMV_R2 1
 #endif
 #elif defined(KERNEL_glm53_gemv_q2_k_m1) || \
     defined(KERNEL_glm53_gemv_q2_k_m2) || \
-    defined(KERNEL_glm53_gemv_q2_k_m3) || defined(KERNEL_glm53_gemv_q2_k_m4)
+    defined(KERNEL_glm53_gemv_q2_k_m3) || defined(KERNEL_glm53_gemv_q2_k_m4) || \
+    defined(KERNEL_glm53_gemv_q2_k_m5) || defined(KERNEL_glm53_gemv_q2_k_m6) || \
+    defined(KERNEL_glm53_gemv_q2_k_m7) || defined(KERNEL_glm53_gemv_q2_k_m8)
 #define GEMV_TYPE GLM53_Q2_K
 #elif defined(KERNEL_glm53_gemv_iq2_xxs_m1) || \
     defined(KERNEL_glm53_gemv_iq2_xxs_m2) || \
     defined(KERNEL_glm53_gemv_iq2_xxs_m3) || \
-    defined(KERNEL_glm53_gemv_iq2_xxs_m4)
+    defined(KERNEL_glm53_gemv_iq2_xxs_m4) || \
+    defined(KERNEL_glm53_gemv_iq2_xxs_m5) || \
+    defined(KERNEL_glm53_gemv_iq2_xxs_m6) || \
+    defined(KERNEL_glm53_gemv_iq2_xxs_m7) || \
+    defined(KERNEL_glm53_gemv_iq2_xxs_m8)
 #define GEMV_TYPE GLM53_IQ2_XXS
 #elif defined(KERNEL_glm53_gemv_bf16_m1) || defined(KERNEL_glm53_gemv_bf16_m1_r2) || \
     defined(KERNEL_glm53_gemv_bf16_m2) || \
@@ -137,7 +153,9 @@ float glm53_group_sum(float v, uint width) {
 #define GEMV_TYPE GLM53_Q4_0
 #elif defined(KERNEL_glm53_gemv_q5_k_m1) || defined(KERNEL_glm53_gemv_q5_k_m1_r2) || \
     defined(KERNEL_glm53_gemv_q5_k_m2) || \
-    defined(KERNEL_glm53_gemv_q5_k_m3) || defined(KERNEL_glm53_gemv_q5_k_m4)
+    defined(KERNEL_glm53_gemv_q5_k_m3) || defined(KERNEL_glm53_gemv_q5_k_m4) || \
+    defined(KERNEL_glm53_gemv_q5_k_m5) || defined(KERNEL_glm53_gemv_q5_k_m6) || \
+    defined(KERNEL_glm53_gemv_q5_k_m7) || defined(KERNEL_glm53_gemv_q5_k_m8)
 #define GEMV_TYPE GLM53_Q5_K
 #define GEMV_Q5_K 1
 #ifdef KERNEL_glm53_gemv_q5_k_m1_r2
@@ -148,7 +166,9 @@ float glm53_group_sum(float v, uint width) {
 #endif
 #elif defined(KERNEL_glm53_gemv_q6_k_m1) || \
     defined(KERNEL_glm53_gemv_q6_k_m2) || \
-    defined(KERNEL_glm53_gemv_q6_k_m3) || defined(KERNEL_glm53_gemv_q6_k_m4)
+    defined(KERNEL_glm53_gemv_q6_k_m3) || defined(KERNEL_glm53_gemv_q6_k_m4) || \
+    defined(KERNEL_glm53_gemv_q6_k_m5) || defined(KERNEL_glm53_gemv_q6_k_m6) || \
+    defined(KERNEL_glm53_gemv_q6_k_m7) || defined(KERNEL_glm53_gemv_q6_k_m8)
 #define GEMV_TYPE GLM53_Q6_K
 #elif defined(KERNEL_glm53_gemv_iq4_nl_m1) || \
     defined(KERNEL_glm53_gemv_iq4_nl_m2) || \
@@ -246,22 +266,35 @@ float glm53_group_sum(float v, uint width) {
     defined(KERNEL_glm53_gemv_iq3_xxs_m4) || defined(KERNEL_glm53_gemv_iq1_s_m4) || \
     defined(KERNEL_glm53_gemv_iq4_xs_m4)
 #define GEMV_M 4u
-// Five to eight rows (verify passes and draft blocks): Q8_0, F16, BF16, F32;
-// the rows past four take accumulators acc4 .. acc7.
+// Five to eight rows (verify passes and draft blocks): Q8_0, F16, BF16, F32,
+// Q4_K, Q5_K, Q6_K, Q2_K, IQ2_XXS; the rows past four take accumulators
+// acc4 .. acc7.
 #elif defined(KERNEL_glm53_gemv_q8_0_m5) || defined(KERNEL_glm53_gemv_f16_m5) || \
-    defined(KERNEL_glm53_gemv_bf16_m5) || defined(KERNEL_glm53_gemv_f32_m5)
+    defined(KERNEL_glm53_gemv_bf16_m5) || defined(KERNEL_glm53_gemv_f32_m5) || \
+    defined(KERNEL_glm53_gemv_q4_k_m5) || defined(KERNEL_glm53_gemv_q5_k_m5) || \
+    defined(KERNEL_glm53_gemv_q6_k_m5) || defined(KERNEL_glm53_gemv_q2_k_m5) || \
+    defined(KERNEL_glm53_gemv_iq2_xxs_m5)
 #define GEMV_M 5u
 #define GEMV_WIDE 1
 #elif defined(KERNEL_glm53_gemv_q8_0_m6) || defined(KERNEL_glm53_gemv_f16_m6) || \
-    defined(KERNEL_glm53_gemv_bf16_m6) || defined(KERNEL_glm53_gemv_f32_m6)
+    defined(KERNEL_glm53_gemv_bf16_m6) || defined(KERNEL_glm53_gemv_f32_m6) || \
+    defined(KERNEL_glm53_gemv_q4_k_m6) || defined(KERNEL_glm53_gemv_q5_k_m6) || \
+    defined(KERNEL_glm53_gemv_q6_k_m6) || defined(KERNEL_glm53_gemv_q2_k_m6) || \
+    defined(KERNEL_glm53_gemv_iq2_xxs_m6)
 #define GEMV_M 6u
 #define GEMV_WIDE 1
 #elif defined(KERNEL_glm53_gemv_q8_0_m7) || defined(KERNEL_glm53_gemv_f16_m7) || \
-    defined(KERNEL_glm53_gemv_bf16_m7) || defined(KERNEL_glm53_gemv_f32_m7)
+    defined(KERNEL_glm53_gemv_bf16_m7) || defined(KERNEL_glm53_gemv_f32_m7) || \
+    defined(KERNEL_glm53_gemv_q4_k_m7) || defined(KERNEL_glm53_gemv_q5_k_m7) || \
+    defined(KERNEL_glm53_gemv_q6_k_m7) || defined(KERNEL_glm53_gemv_q2_k_m7) || \
+    defined(KERNEL_glm53_gemv_iq2_xxs_m7)
 #define GEMV_M 7u
 #define GEMV_WIDE 1
 #elif defined(KERNEL_glm53_gemv_q8_0_m8) || defined(KERNEL_glm53_gemv_f16_m8) || \
-    defined(KERNEL_glm53_gemv_bf16_m8) || defined(KERNEL_glm53_gemv_f32_m8)
+    defined(KERNEL_glm53_gemv_bf16_m8) || defined(KERNEL_glm53_gemv_f32_m8) || \
+    defined(KERNEL_glm53_gemv_q4_k_m8) || defined(KERNEL_glm53_gemv_q5_k_m8) || \
+    defined(KERNEL_glm53_gemv_q6_k_m8) || defined(KERNEL_glm53_gemv_q2_k_m8) || \
+    defined(KERNEL_glm53_gemv_iq2_xxs_m8)
 #define GEMV_M 8u
 #define GEMV_WIDE 1
 #endif
@@ -435,6 +468,24 @@ void main() {
             r = glm53_task_dot_sum(q, xt + 12u * uint64_t(x_row_stride));
             acc3 += scale * r.x - minv * r.y;
         }
+#ifdef GEMV_WIDE
+        if (m > 4u) {
+            r = glm53_task_dot_sum(q, xt + 16u * uint64_t(x_row_stride));
+            acc4 += scale * r.x - minv * r.y;
+        }
+        if (m > 5u) {
+            r = glm53_task_dot_sum(q, xt + 20u * uint64_t(x_row_stride));
+            acc5 += scale * r.x - minv * r.y;
+        }
+        if (m > 6u) {
+            r = glm53_task_dot_sum(q, xt + 24u * uint64_t(x_row_stride));
+            acc6 += scale * r.x - minv * r.y;
+        }
+        if (m > 7u) {
+            r = glm53_task_dot_sum(q, xt + 28u * uint64_t(x_row_stride));
+            acc7 += scale * r.x - minv * r.y;
+        }
+#endif
 #endif
     }
 #elif defined(GEMV_BF16)

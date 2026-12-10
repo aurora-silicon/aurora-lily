@@ -72,13 +72,25 @@ fn tensors_of_another_arrangement_or_type_are_refused() {
         err(&|m| m.get_mut("blk.0.ffn_down_exps.weight").unwrap().1 = GgmlType::Q5K);
     assert!(e.contains("Q5K"), "{e}");
     let e =
-        err(&|m| m.get_mut("blk.0.ffn_gate_up_exps.weight").unwrap().1 = GgmlType::Q6K);
-    assert!(e.contains("Q6K"), "{e}");
+        err(&|m| m.get_mut("blk.0.ffn_gate_up_exps.weight").unwrap().1 = GgmlType::Q5_0);
+    assert!(e.contains("Q5_0"), "{e}");
     let e =
         err(&|m| m.get_mut("blk.0.ffn_gate_inp.weight").unwrap().1 = GgmlType::Q8_0);
     assert!(e.contains("ffn_gate_inp"), "{e}");
     let e = err(&|m| m.get_mut("token_embd.weight").unwrap().1 = GgmlType::Iq2Xxs);
     assert!(e.contains("token_embd"), "{e}");
+    // ggml-org MedGemma 2 26B Q4_K_M / Q6_K / BF16 expert types pass.
+    for (gu, dn) in [
+        (GgmlType::Q4K, GgmlType::Q5_0),
+        (GgmlType::Q6K, GgmlType::Q8_0),
+        (GgmlType::Q4K, GgmlType::Q5_1),
+        (GgmlType::Bf16, GgmlType::Bf16),
+    ] {
+        let mut m = published(&cfg);
+        m.get_mut("blk.0.ffn_gate_up_exps.weight").unwrap().1 = gu;
+        m.get_mut("blk.0.ffn_down_exps.weight").unwrap().1 = dn;
+        check(&m, &cfg).unwrap();
+    }
     // A sliding-window layer must have its V projection; a global one may.
     let e = err(&|m| {
         m.remove("blk.0.attn_v.weight");
@@ -87,6 +99,28 @@ fn tensors_of_another_arrangement_or_type_are_refused() {
     let mut m = published(&cfg);
     m.insert("blk.5.attn_v.weight".into(), (vec![2816, 1024], GgmlType::Q8_0));
     check(&m, &cfg).unwrap();
+}
+
+#[test]
+fn e4b_dense_ple_shared_kv_schema_passes() {
+    let cfg = Config::gemma4_e4b();
+    let expect = target(&cfg);
+    let mut m: Table = expect
+        .iter()
+        .filter(|x| !x.optional)
+        .map(|x| (x.name.clone(), (x.dims.clone(), x.types[0])))
+        .collect();
+    assert_eq!(m["per_layer_token_embd.weight"].0, vec![10752, 262144]);
+    assert_eq!(m["per_layer_model_proj.weight"].0, vec![2560, 10752]);
+    assert_eq!(m["per_layer_proj_norm.weight"].0, vec![256]);
+    assert_eq!(m["blk.0.inp_gate.weight"].0, vec![2560, 256]);
+    assert_eq!(m["blk.0.proj.weight"].0, vec![256, 2560]);
+    assert!(m.contains_key("blk.23.attn_k.weight"));
+    assert!(!m.contains_key("blk.24.attn_k.weight"));
+    assert!(!m.contains_key("blk.0.ffn_gate_up_exps.weight"));
+    // Unused trailing attn_k quantized to Q4_0 in ggml-org GGUF is ignored.
+    m.insert("blk.24.attn_k.weight".into(), (vec![2560, 512], GgmlType::Q4_0));
+    validate(&expect, |n| m.get(n).cloned()).unwrap();
 }
 
 #[test]

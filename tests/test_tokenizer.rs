@@ -577,6 +577,8 @@ fn images() -> ImagePolicy {
     ImagePolicy {
         limits: ImageLimits::default(),
         available: Ok(()),
+        audio_available: Err("off".to_owned()),
+        mode: lily::serve::api::MediaMode::Qwen4,
         memo: Arc::default(),
     }
 }

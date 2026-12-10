@@ -45,6 +45,7 @@ fn run(
         max_tokens,
         sampling: params,
         stop_tokens: &[],
+        ignore_eos: false,
         drafts,
         thinking: None,
     };
@@ -227,6 +228,7 @@ fn persisted_session_continues_like_the_original() -> Result<()> {
         max_tokens: 24,
         sampling: &greedy,
         stop_tokens: &[],
+        ignore_eos: false,
         drafts: 2,
         thinking: None,
     };
@@ -355,6 +357,7 @@ fn a_checkpoint_inside_an_entry_longer_than_the_restoring_state_restores_exactly
         max_tokens: 16,
         sampling: &greedy,
         stop_tokens: &[],
+        ignore_eos: false,
         drafts: 2,
         thinking: None,
     };
@@ -407,6 +410,7 @@ fn plain_decoding_grows_the_caches_across_a_capacity_step() -> Result<()> {
         max_tokens: 64,
         sampling: &params,
         stop_tokens: &[],
+        ignore_eos: false,
         drafts: 0,
         thinking: None,
     };
@@ -460,6 +464,7 @@ fn decode_checkpoints_change_no_token() -> Result<()> {
             max_tokens,
             sampling: &greedy,
             stop_tokens: &[],
+            ignore_eos: false,
             drafts,
             thinking: None,
         };
@@ -578,6 +583,7 @@ fn controlled_run_stopping(
         max_tokens,
         sampling: &greedy,
         stop_tokens: stops,
+        ignore_eos: false,
         drafts,
         thinking,
     };

@@ -122,6 +122,25 @@ fn dispatch_bf16_nt(
         );
     }
     let _ = allow_regroup;
+    #[cfg(target_os = "linux")]
+    if ctx.matrix_units()
+        && m <= 16
+        && k.is_multiple_of(64)
+        && a_bind.1.is_multiple_of(4)
+        && b_bind.1.is_multiple_of(4)
+    {
+        let pipeline =
+            ctx.pipeline("gemm_bf16_nt_nax_m16", SOURCE, nax_version(ctx)?)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[a_bind, b_bind, c_bind],
+            &[&u32_bytes(k), &u32_bytes(n), &u32_bytes(m)],
+            Grid::Threadgroups {
+                groups: (n.div_ceil(32), 1, 1),
+                threadgroup: (32, 1, 1),
+            },
+        );
+    }
     let (pipeline, tg, m_tile) = if cfg!(target_os = "linux") && !ctx.matrix_units() {
         if ctx.matrix8_bf16() {
             (ctx.pipeline("gemm_bf16_nt_m8", SOURCE, MslVersion::V3_1)?, 128, 64)

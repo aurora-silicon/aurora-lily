@@ -1,6 +1,52 @@
 use super::*;
-use crate::deepseek4::model::Logits;
+use crate::deepseek4::model::{
+    EXACT_ROWS, Logits, WIDE_VERIFY_MIN_RAM, WIDE_VERIFY_ROWS, row_chunks,
+    verify_rows_for, wide_verify_ok,
+};
 use crate::kernels::deepseek4 as d;
+
+#[test]
+fn wide_verify_gates_on_ram_and_memory_limit() {
+    const GIB: u64 = 1u64 << 30;
+    assert_eq!(WIDE_VERIFY_MIN_RAM, 48 * GIB);
+    assert_eq!(EXACT_ROWS, 8);
+    assert_eq!(WIDE_VERIFY_ROWS, 16);
+
+    assert!(!wide_verify_ok(None, 16 * GIB));
+    assert!(!wide_verify_ok(None, 32 * GIB));
+    assert!(!wide_verify_ok(None, 48 * GIB - 1));
+    assert!(wide_verify_ok(None, 48 * GIB));
+    assert!(wide_verify_ok(None, 128 * GIB));
+    assert!(!wide_verify_ok(Some(24 * GIB), 128 * GIB));
+    assert!(!wide_verify_ok(Some(64 * GIB), 128 * GIB));
+
+    assert_eq!(verify_rows_for(false), EXACT_ROWS);
+    assert_eq!(verify_rows_for(true), WIDE_VERIFY_ROWS);
+}
+
+#[test]
+fn row_chunks_partition_wide_verify_rows_exact() {
+    assert_eq!(row_chunks(16, 4), vec![(0, 4), (4, 4), (8, 4), (12, 4)]);
+    assert_eq!(row_chunks(16, 8), vec![(0, 8), (8, 8)]);
+    assert_eq!(row_chunks(15, d::ATTEND_MU_ABOVE), vec![(0, 8), (8, 7)]);
+    assert_eq!(row_chunks(9, d::ATTEND_MU_ABOVE), vec![(0, 8), (8, 1)]);
+    for total in 1..=WIDE_VERIFY_ROWS {
+        for max_chunk in [4, 8] {
+            let chunks = row_chunks(total, max_chunk);
+            assert!(!chunks.is_empty());
+            let mut cursor = 0usize;
+            for (i, &(off, len)) in chunks.iter().enumerate() {
+                assert_eq!(off, cursor, "total={total} max_chunk={max_chunk}");
+                assert!((1..=max_chunk).contains(&len));
+                if i + 1 < chunks.len() {
+                    assert_eq!(len, max_chunk);
+                }
+                cursor += len;
+            }
+            assert_eq!(cursor, total);
+        }
+    }
+}
 
 /// Loads the published file (without DSpark) for the real-weight tests.
 fn real_model(ctx: &MetalContext) -> Ds4Model {

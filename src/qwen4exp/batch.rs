@@ -102,7 +102,10 @@ impl Qwen4ExpModel {
     /// it, nor under a fitted `--memory-limit-gb`, whose fit is one session
     /// and has no room for the batch scratch.
     pub(super) fn batch_rows(&self) -> usize {
-        if self.expert_cache_stats().is_some() || self.acquire_reserve.is_some() {
+        if self.expert_cache_stats().is_some()
+            || self.acquire_reserve.is_some()
+            || self.weights.dflash2.is_some()
+        {
             0
         } else {
             HC_FUSED_MAX_ROWS
@@ -531,8 +534,15 @@ impl Qwen4ExpModel {
                 self.ple_rows(ctx, pass, w, p, rows, &ps.hyper, s)?;
             }
             self.hc_read_batched(ctx, pass, &layer.attn_hc, &ps.hyper, s, ps)?;
-            match &layer.mixer {
-                Mixer::Gdn(w) => self.gdn_rows(ctx, pass, w, li, rows, s, ps)?,
+            let attn_hc = Some(crate::kernels::qwen_gguf::HcInjectTarget {
+                hyper: &ps.hyper,
+                inj: &ps.hc.inj,
+                g,
+            });
+            let attn_injected = match &layer.mixer {
+                Mixer::Gdn(w) => {
+                    self.gdn_rows(ctx, pass, w, li, rows, s, ps, attn_hc)?
+                }
                 Mixer::Attn(w) => {
                     let attn = rows
                         .iter()
@@ -553,15 +563,25 @@ impl Qwen4ExpModel {
                         s,
                         ps,
                         bs,
-                    )?;
+                        attn_hc,
+                    )?
                 }
+            };
+            if attn_injected {
+                pass.level_barrier(&[&ps.hyper])?;
+            } else {
+                pass.level_barrier(&[&ps.branch_out])?;
+                hc_inject_bf16(ctx, pass, &ps.hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
+                pass.level_barrier(&[&ps.hyper])?;
             }
-            pass.level_barrier(&[&ps.branch_out])?;
-            hc_inject_bf16(ctx, pass, &ps.hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
-            pass.level_barrier(&[&ps.hyper])?;
 
             self.hc_read_batched(ctx, pass, &layer.mlp_hc, &ps.hyper, s, ps)?;
-            prefill_moe(
+            let moe_hc = Some(crate::kernels::qwen_gguf::HcInjectTarget {
+                hyper: &ps.hyper,
+                inj: &ps.hc.inj,
+                g,
+            });
+            let moe_injected = prefill_moe(
                 ctx,
                 pass,
                 &moe_dims(cfg),
@@ -574,12 +594,17 @@ impl Qwen4ExpModel {
                     mlp_up: &ps.mlp_up,
                     mlp_act: &ps.mlp_act,
                     dequant: &s.dequant,
+                    hc_inject: moe_hc,
                 },
                 &ps.moe,
             )?;
-            pass.level_barrier(&[&ps.branch_out])?;
-            hc_inject_bf16(ctx, pass, &ps.hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
-            pass.level_barrier(&[&ps.hyper])?;
+            if moe_injected {
+                pass.level_barrier(&[&ps.hyper])?;
+            } else {
+                pass.level_barrier(&[&ps.branch_out])?;
+                hc_inject_bf16(ctx, pass, &ps.hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
+                pass.level_barrier(&[&ps.hyper])?;
+            }
         }
 
         // The LM head over every row, then each row's draw with its own
@@ -708,7 +733,8 @@ impl Qwen4ExpModel {
         rows: &[BatchRow<'_, DecodeState>],
         s: &Scratch,
         ps: &PrefillScratch,
-    ) -> Result<()> {
+        hc_inject: Option<crate::kernels::qwen_gguf::HcInjectTarget<'_>>,
+    ) -> Result<bool> {
         let cfg = &self.config;
         let c = cfg.gdn_conv_channels();
         let heads = cfg.linear_num_value_heads;
@@ -740,38 +766,100 @@ impl Qwen4ExpModel {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        for (r, (_, window)) in states.iter().enumerate() {
-            conv1d_step(
+        #[cfg(target_os = "linux")]
+        let did_fused_step = if let Some((state0, window0)) = states.first() {
+            let ok = crate::kernels::gdn::gdn_step_conv_gated_fused(
                 ctx,
                 pass,
-                window,
-                &ps.qkv.view(r * c, &[c])?,
+                &ps.qkv.view(0, &[c])?,
+                window0,
                 &w.conv_w,
-                &ps.qkv_conv.view(r * c, &[c])?,
-            )?;
-        }
-        pass.level_barrier(&[&ps.qkv_conv])?;
-        for (r, (state, _)) in states.iter().enumerate() {
-            gdn_step_gated_fused(
-                ctx,
-                pass,
-                &ps.qkv_conv.view(r * c, &[c])?,
-                &ps.a.view(r * heads, &[heads])?,
-                &ps.b.view(r * heads, &[heads])?,
+                &ps.a.view(0, &[heads])?,
+                &ps.b.view(0, &[heads])?,
                 &w.a_log,
                 &w.dt_bias,
-                state,
-                &ps.z.view(r * dim_v, &[dim_v])?,
+                state0,
+                &ps.z.view(0, &[dim_v])?,
                 &w.norm_w,
-                &ps.gdn_gated.view(r * dim_v, &[dim_v])?,
+                &ps.gdn_gated.view(0, &[dim_v])?,
                 self.gdn_scale,
                 cfg.linear_num_key_heads,
                 cfg.rms_norm_eps,
                 self.gdn_gate,
             )?;
+            if ok {
+                for (r, (state, window)) in states.iter().enumerate().skip(1) {
+                    let row_ok = crate::kernels::gdn::gdn_step_conv_gated_fused(
+                        ctx,
+                        pass,
+                        &ps.qkv.view(r * c, &[c])?,
+                        window,
+                        &w.conv_w,
+                        &ps.a.view(r * heads, &[heads])?,
+                        &ps.b.view(r * heads, &[heads])?,
+                        &w.a_log,
+                        &w.dt_bias,
+                        state,
+                        &ps.z.view(r * dim_v, &[dim_v])?,
+                        &w.norm_w,
+                        &ps.gdn_gated.view(r * dim_v, &[dim_v])?,
+                        self.gdn_scale,
+                        cfg.linear_num_key_heads,
+                        cfg.rms_norm_eps,
+                        self.gdn_gate,
+                    )?;
+                    ensure!(row_ok, "gdn_step_conv_gated_fused disagreed on row {r}");
+                }
+            }
+            ok
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let did_fused_step = false;
+        if !did_fused_step {
+            for (r, (_, window)) in states.iter().enumerate() {
+                conv1d_step(
+                    ctx,
+                    pass,
+                    window,
+                    &ps.qkv.view(r * c, &[c])?,
+                    &w.conv_w,
+                    &ps.qkv_conv.view(r * c, &[c])?,
+                )?;
+            }
+            pass.level_barrier(&[&ps.qkv_conv])?;
+            for (r, (state, _)) in states.iter().enumerate() {
+                gdn_step_gated_fused(
+                    ctx,
+                    pass,
+                    &ps.qkv_conv.view(r * c, &[c])?,
+                    &ps.a.view(r * heads, &[heads])?,
+                    &ps.b.view(r * heads, &[heads])?,
+                    &w.a_log,
+                    &w.dt_bias,
+                    state,
+                    &ps.z.view(r * dim_v, &[dim_v])?,
+                    &w.norm_w,
+                    &ps.gdn_gated.view(r * dim_v, &[dim_v])?,
+                    self.gdn_scale,
+                    cfg.linear_num_key_heads,
+                    cfg.rms_norm_eps,
+                    self.gdn_gate,
+                )?;
+            }
         }
         pass.level_barrier(&[&ps.gdn_gated])?;
-        project_mat(ctx, pass, &ps.gdn_gated, &w.out_proj, &ps.branch_out, &s.dequant)
+        Self::project_branch_out(
+            ctx,
+            pass,
+            &ps.gdn_gated,
+            &w.out_proj,
+            &ps.branch_out,
+            Some(&s.dequant),
+            rows.len(),
+            hc_inject,
+        )
     }
 
     /// An attention layer over the rows (the trunk's, or the draft head's
@@ -792,7 +880,8 @@ impl Qwen4ExpModel {
         s: &Scratch,
         ps: &PrefillScratch,
         bs: &BatchScratch,
-    ) -> Result<()> {
+        hc_inject: Option<crate::kernels::qwen_gguf::HcInjectTarget<'_>>,
+    ) -> Result<bool> {
         let cfg = &self.config;
         let eps = cfg.rms_norm_eps;
         let rot = cfg.rotary_dim();
@@ -804,23 +893,36 @@ impl Qwen4ExpModel {
         let qk_width = (nh + 1) * INDEXER_D;
         ensure!(rows.len() <= bs.rows.len(), "more attention rows than batch scratch");
 
-        project_stack_or_slices(
+        let grouped = crate::moe_ffn::gguf_project_sets(
             ctx,
             pass,
             &ps.hc.mixed,
-            &w.qkv_proj,
-            &ps.stack,
-            [(&w.q_proj, &ps.qg), (&w.k_proj, &ps.k_new), (&w.v_proj, &ps.v_new)],
-            &s.dequant,
+            &[
+                (&w.q_proj, &ps.qg),
+                (&w.k_proj, &ps.k_new),
+                (&w.v_proj, &ps.v_new),
+                (&w.indexer.qk_proj, &ps.idx_qk),
+            ],
         )?;
-        project_mat(
-            ctx,
-            pass,
-            &ps.hc.mixed,
-            &w.indexer.qk_proj,
-            &ps.idx_qk,
-            &s.dequant,
-        )?;
+        if !grouped {
+            project_stack_or_slices(
+                ctx,
+                pass,
+                &ps.hc.mixed,
+                &w.qkv_proj,
+                &ps.stack,
+                [(&w.q_proj, &ps.qg), (&w.k_proj, &ps.k_new), (&w.v_proj, &ps.v_new)],
+                &s.dequant,
+            )?;
+            project_mat(
+                ctx,
+                pass,
+                &ps.hc.mixed,
+                &w.indexer.qk_proj,
+                &ps.idx_qk,
+                &s.dequant,
+            )?;
+        }
         pass.level_barrier(&[&ps.qg, &ps.k_new, &ps.v_new, &ps.idx_qk])?;
 
         // Row views of the batched buffers, in the decode step's shapes.
@@ -836,52 +938,83 @@ impl Qwen4ExpModel {
                 a.pos,
                 a.rope_delta
             );
-            q_norm_rope_split_decode(
+            let qg_r = ps.qg.view(r * nq * 2 * hd, &[nq, 2 * hd])?;
+            let q_r = q(r)?;
+            let gate_r = ps.gate.view(r * nq * hd, &[nq, hd])?;
+            let k_r = ps.k_new.view(r * nkv * hd, &[nkv, hd])?;
+            let v_r = ps.v_new.view(r * nkv * hd, &[nkv, hd])?;
+            let idx_qk_r = idx_qk(r)?;
+            let idx_q_r = idx_q(r)?;
+            #[cfg(target_os = "linux")]
+            let did_fused_prep = crate::kernels::attention::attn_qkv_qsa_prep_q8(
                 ctx,
                 pass,
-                &ps.qg.view(r * nq * 2 * hd, &[nq, 2 * hd])?,
+                &qg_r,
                 &w.q_norm,
-                &q(r)?,
-                &ps.gate.view(r * nq * hd, &[nq, hd])?,
-                rot,
-                a.pos,
-                theta,
-                eps,
-                a.rope_delta,
-            )?;
-            k_norm_rope_scatter_decode(
-                ctx,
-                pass,
-                &ps.k_new.view(r * nkv * hd, &[nkv, hd])?,
+                &q_r,
+                &gate_r,
+                &k_r,
                 &w.k_norm,
                 a.k_cache,
-                rot,
-                a.pos,
-                theta,
-                eps,
-                a.rope_delta,
-            )?;
-            scatter_kv(
-                ctx,
-                pass,
+                &v_r,
                 a.v_cache,
-                &ps.v_new.view(r * nkv * hd, &[nkv, hd])?,
-                a.pos,
-            )?;
-            qsa::qsa_prep_q(
-                ctx,
-                pass,
-                &idx_qk(r)?,
+                &idx_qk_r,
                 &w.indexer.q_norm,
-                &idx_q(r)?,
+                &idx_q_r,
+                a.idx_keys,
+                nq,
                 nh,
                 rot,
                 a.pos,
+                1,
                 theta,
                 eps,
-                Rope::Delta(a.rope_delta),
+                a.rope_delta,
             )?;
-            qsa::qsa_scatter_keys(ctx, pass, &idx_qk(r)?, a.idx_keys, nh, a.pos)?;
+            #[cfg(not(target_os = "linux"))]
+            let did_fused_prep = false;
+            if !did_fused_prep {
+                q_norm_rope_split_decode(
+                    ctx,
+                    pass,
+                    &qg_r,
+                    &w.q_norm,
+                    &q_r,
+                    &gate_r,
+                    rot,
+                    a.pos,
+                    theta,
+                    eps,
+                    a.rope_delta,
+                )?;
+                k_norm_rope_scatter_decode(
+                    ctx,
+                    pass,
+                    &k_r,
+                    &w.k_norm,
+                    a.k_cache,
+                    rot,
+                    a.pos,
+                    theta,
+                    eps,
+                    a.rope_delta,
+                )?;
+                scatter_kv(ctx, pass, a.v_cache, &v_r, a.pos)?;
+                qsa::qsa_prep_q(
+                    ctx,
+                    pass,
+                    &idx_qk_r,
+                    &w.indexer.q_norm,
+                    &idx_q_r,
+                    nh,
+                    rot,
+                    a.pos,
+                    theta,
+                    eps,
+                    Rope::Delta(a.rope_delta),
+                )?;
+                qsa::qsa_scatter_keys(ctx, pass, &idx_qk_r, a.idx_keys, nh, a.pos)?;
+            }
         }
         pass.level_barrier(&[&ps.q, &ps.gate, &ps.idx_q])?;
 
@@ -985,7 +1118,16 @@ impl Qwen4ExpModel {
         pass.level_barrier(&[&ps.attn_o])?;
         sigmoid_mul_bf16(ctx, pass, &ps.gate, &ps.attn_o, &ps.attn_gated)?;
         pass.level_barrier(&[&ps.attn_gated])?;
-        project_mat(ctx, pass, &ps.attn_gated, &w.o_proj, &ps.branch_out, &s.dequant)
+        Self::project_branch_out(
+            ctx,
+            pass,
+            &ps.attn_gated,
+            &w.o_proj,
+            &ps.branch_out,
+            Some(&s.dequant),
+            rows.len(),
+            hc_inject,
+        )
     }
 
     /// The cache writes of [`Self::attn_rows`] (the draft head's catch-up),

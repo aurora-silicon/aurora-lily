@@ -99,6 +99,14 @@ impl MoeTile {
             Self::T64Sg4 => "gemm_q4_nt_nax_grouped_t64x4",
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn nax_i8_kernel(self) -> &'static str {
+        match self {
+            Self::T32Sg4 => "gemm_q4_nt_nax_i8_grouped_t32x4",
+            Self::T64Sg4 => "gemm_q4_nt_nax_i8_grouped_t64x4",
+        }
+    }
 }
 
 /// Row count at which grouped Q4 GEMM switches to the 64x4 tile.
@@ -204,12 +212,17 @@ pub fn gemv_quant(
     let (n, k) = check_quant(w)?;
     ensure!(x.numel() == k, "x numel {} != K {k}", x.numel());
     ensure!(y.numel() == n, "y numel {} != N {n}", y.numel());
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernels::ensure_disjoint_quant(w, y, "gemv weight/output")?;
+        crate::kernels::ensure_disjoint(x, y, "gemv input/output")?;
+    }
     // Vulkan: the 4-bit GEMVs are the raw-code projection body at one
     // activation row (`vulkan/quant_rows.glsl`), with its params and grid.
     #[cfg(target_os = "linux")]
     {
         if w.bits == 4 {
-            return gemv_q4_rows(ctx, pass, w, x, y, n, k);
+            return gemv_q4_rows(ctx, pass, w, x, y, n, k, None);
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -252,6 +265,7 @@ fn gemv_q4_rows(
     y: &Tensor,
     n: usize,
     k: usize,
+    indirect: Option<&Tensor>,
 ) -> Result<()> {
     let (lanes_log2, rows) = rows_layout(w);
     let fn_name = match (y.dtype(), rows) {
@@ -262,7 +276,73 @@ fn gemv_q4_rows(
         _ => anyhow::bail!("gemv output must be BF16 or F32"),
     };
     let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
+    let bindings = [
+        w.codes.binding(),
+        w.scales.binding(),
+        w.biases.binding(),
+        x.binding(),
+        y.binding(),
+    ];
+    let p_k = u32_bytes(k);
+    let p_n = u32_bytes(n);
+    let p_gs = u32_bytes(w.group_size);
+    let p_ls = u32_bytes(lanes_log2);
+    let params: [&[u8]; 4] = [&p_k, &p_n, &p_gs, &p_ls];
+    let grid = rows_grid(n, lanes_log2, rows);
+    if let Some(ind) = indirect {
+        let Grid::Threadgroups { groups, threadgroup } = grid else {
+            unreachable!("rows_grid always returns Threadgroups");
+        };
+        return pass.dispatch_indirect_at(
+            &pipeline,
+            &bindings,
+            &params,
+            ind.binding(),
+            groups,
+            threadgroup,
+        );
+    }
+    pass.dispatch_at(&pipeline, &bindings, &params, grid)
+}
+
+/// Workgroup count on the X axis for [`gemv_quant_indirect`].
+#[cfg(target_os = "linux")]
+pub fn gemv_quant_groups_x(w: &QuantWeights) -> Result<usize> {
+    let (n, _) = check_quant(w)?;
+    if w.bits == 4 {
+        let (lanes_log2, rows) = rows_layout(w);
+        let Grid::Threadgroups { groups, .. } = rows_grid(n, lanes_log2, rows) else {
+            unreachable!();
+        };
+        Ok(groups.0)
+    } else {
+        Ok(n)
+    }
+}
+
+/// Single-row affine GEMV dispatched via a GPU indirect command buffer.
+#[cfg(target_os = "linux")]
+pub fn gemv_quant_indirect(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QuantWeights,
+    x: &Tensor,
+    y: &Tensor,
+    indirect: &Tensor,
+) -> Result<()> {
+    let (n, k) = check_quant(w)?;
+    ensure!(x.numel() == k, "x numel {} != K {k}", x.numel());
+    ensure!(y.numel() == n, "y numel {} != N {n}", y.numel());
+    if w.bits == 4 {
+        return gemv_q4_rows(ctx, pass, w, x, y, n, k, Some(indirect));
+    }
+    let fn_name = match y.dtype() {
+        DType::BF16 => "gemv_q8_bf16",
+        DType::F32 => "gemv_q8_bf16_f32out",
+        _ => anyhow::bail!("gemv output must be BF16 or F32"),
+    };
+    let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_indirect_at(
         &pipeline,
         &[
             w.codes.binding(),
@@ -271,13 +351,10 @@ fn gemv_q4_rows(
             x.binding(),
             y.binding(),
         ],
-        &[
-            &u32_bytes(k),
-            &u32_bytes(n),
-            &u32_bytes(w.group_size),
-            &u32_bytes(lanes_log2),
-        ],
-        rows_grid(n, lanes_log2, rows),
+        &[&u32_bytes(k), &u32_bytes(w.group_size)],
+        indirect.binding(),
+        (n, 1, 1),
+        (32, 1, 1),
     )
 }
 
@@ -308,7 +385,7 @@ pub fn gemv_quant_sets(
         for group in same.chunks(if fused { SETS_MAX } else { 1 }) {
             match group {
                 [(w, y)] => gemv_quant(ctx, pass, w, x, y)?,
-                _ => gemv_sets_dispatch(ctx, pass, x, group)?,
+                _ => gemv_sets_dispatch(ctx, pass, x, group, None)?,
             }
         }
     }
@@ -358,6 +435,10 @@ pub(crate) fn sets_dispatch_args<'a>(
             matches!(c.dtype(), DType::BF16 | DType::F32),
             "projection output must be BF16 or F32"
         );
+        crate::kernels::ensure_disjoint(a, c, "projection input/output")?;
+        for (ow, _) in sets {
+            crate::kernels::ensure_disjoint_quant(ow, c, "projection weight/output")?;
+        }
         code_bytes += n * k * bits / 8;
         ns[s] = n as u32;
         f32_mask |= u32::from(c.dtype() == DType::F32) << s;
@@ -405,6 +486,7 @@ fn gemv_sets_dispatch(
     pass: &ComputePass<'_>,
     x: &Tensor,
     sets: &[(&QuantWeights, &Tensor)],
+    indirect: Option<&Tensor>,
 ) -> Result<()> {
     let (k, bits) = (sets[0].0.in_features(), sets[0].0.bits);
     ensure!(x.numel() == k, "x numel {} != K {k}", x.numel());
@@ -427,7 +509,49 @@ fn gemv_sets_dispatch(
     let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
     let params = params.map(u32::to_ne_bytes);
     let params: Vec<&[u8]> = params.iter().map(|p| &p[..]).collect();
+    if let Some(ind) = indirect {
+        let Grid::Threadgroups { groups, threadgroup } = grid else {
+            unreachable!("sets_dispatch_args always returns Threadgroups");
+        };
+        return pass.dispatch_indirect_at(
+            &pipeline,
+            &buffers,
+            &params,
+            ind.binding(),
+            groups,
+            threadgroup,
+        );
+    }
     pass.dispatch_at(&pipeline, &buffers, &params, grid)
+}
+
+/// Workgroup count on the X axis for a homogeneous single-dispatch
+/// [`gemv_quant_sets_indirect`] call (up to `SETS_MAX` weights of identical
+/// `bits`, `in_features`, and `group_size`).
+#[cfg(target_os = "linux")]
+pub fn gemv_quant_sets_groups_x(
+    x: &Tensor,
+    sets: &[(&QuantWeights, &Tensor)],
+) -> Result<usize> {
+    let bits = sets[0].0.bits;
+    let layout = (bits == 8).then_some((5, 1));
+    let (_, _, _, grid) = sets_dispatch_args(x, sets, layout)?;
+    let Grid::Threadgroups { groups, .. } = grid else {
+        unreachable!();
+    };
+    Ok(groups.0)
+}
+
+/// Multi-weight affine GEMV dispatched via a GPU indirect command buffer.
+#[cfg(target_os = "linux")]
+pub fn gemv_quant_sets_indirect(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    sets: &[(&QuantWeights, &Tensor)],
+    indirect: &Tensor,
+) -> Result<()> {
+    gemv_sets_dispatch(ctx, pass, x, sets, Some(indirect))
 }
 
 /// Writes `out[N, K] = dequant(W)` in bf16.
@@ -677,6 +801,204 @@ pub fn gemm_q4_grouped_nt(
             w.scales.binding(),
             w.biases.binding(),
             a.binding(),
+            c.binding(),
+            blocks.binding(),
+        ],
+        &[&u32_bytes(k), &u32_bytes(n), &u32_bytes(w.group_size)],
+        Grid::Threadgroups {
+            groups: (n_blocks, 1, 1),
+            threadgroup: (32 * tile.simdgroups(), 1, 1),
+        },
+    )
+}
+
+/// Whether the opt-in INT8/UINT8 16x16x16 cooperative-matrix grouped Q4 MoE
+/// prefill path is enabled for this context. Requires both verified hardware
+/// support (`ctx.matrix16_int8()`) and `LILY_INT8_MOE=1` (off by default so
+/// the standard path remains bit-exact BF16).
+#[cfg(target_os = "linux")]
+pub fn int8_moe_enabled(ctx: &MetalContext) -> bool {
+    ctx.matrix16_int8() && std::env::var_os("LILY_INT8_MOE").as_deref() == Some("1".as_ref())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn int8_moe_enabled(_ctx: &MetalContext) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+type BufferBinding<'a> = (&'a crate::metal::GpuBuffer, usize);
+
+/// Row-stride per Z workgroup slice for INT8 quantizers (well below Vulkan's
+/// 65,535 `maxComputeWorkGroupCount[1]` limit, covering up to 2.1B slots).
+#[cfg(target_os = "linux")]
+const I8_QUANT_GRID_Y_STRIDE: usize = 32_768;
+
+/// Splits a packed INT8-activation buffer (`>= s * k * 5 / 4` bytes) into its
+/// `(aq, meta)` GPU bindings: `s * k` bytes of `MAT_I8_G32` codes followed by
+/// `s * (k / 32) * 8` bytes of `vec2(sx, xsum)` metadata.
+#[cfg(target_os = "linux")]
+fn i8_g32_bindings(
+    packed: &Tensor,
+    s: usize,
+    k: usize,
+) -> Result<(BufferBinding<'_>, BufferBinding<'_>)> {
+    ensure!(k.is_multiple_of(64), "INT8 g32 activations require K % 64 == 0 (got {k})");
+    let aq_bytes = s.checked_mul(k).ok_or_else(|| anyhow::anyhow!("aq_bytes overflow"))?;
+    let meta_bytes = (aq_bytes / 32) * 8;
+    let total = aq_bytes + meta_bytes;
+    ensure!(
+        packed.byte_len() >= total,
+        "INT8 g32 buffer holds {} bytes, needs {total} for [{s}, {k}]",
+        packed.byte_len()
+    );
+    let (buf, off) = packed.binding();
+    ensure!(off.is_multiple_of(8), "INT8 g32 buffer offset {off} not 8-byte aligned");
+    Ok(((buf, off), (buf, off + aq_bytes)))
+}
+
+#[cfg(target_os = "linux")]
+fn i8_quant_grid(s: usize, k: usize) -> Grid {
+    // 128 threads = 4 subgroups x 4 groups/subgroup = 16 groups (512 elems) per TG.
+    Grid::Threadgroups {
+        groups: (
+            (k / 32).div_ceil(16),
+            s.min(I8_QUANT_GRID_Y_STRIDE),
+            s.div_ceil(I8_QUANT_GRID_Y_STRIDE),
+        ),
+        threadgroup: (128, 1, 1),
+    }
+}
+
+/// Quantizes BF16 `x [s, k]` into packed `MAT_I8_G32` codes + `(sx, xsum)`
+/// metadata inside `out` (`>= s * k * 5 / 4` bytes).
+#[cfg(target_os = "linux")]
+pub fn quant_bf16_to_i8_g32(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    ensure!(x.dtype() == DType::BF16 && x.shape().len() == 2, "x must be 2D BF16");
+    let (s, k) = (x.shape()[0], x.shape()[1]);
+    if s == 0 {
+        return Ok(());
+    }
+    let (aq, meta) = i8_g32_bindings(out, s, k)?;
+    let pipeline = ctx.pipeline("quant_bf16_to_i8_g32", SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[x.binding(), aq, meta],
+        &[&u32_bytes(s), &u32_bytes(k)],
+        i8_quant_grid(s, k),
+    )
+}
+
+/// Fused gather (`x[ids[r]]`) + per-32 INT8 quantization into `out`.
+#[cfg(target_os = "linux")]
+pub fn gather_quant_i8_g32(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    ids: &Tensor,
+    out: &Tensor,
+    s: usize,
+    k: usize,
+) -> Result<()> {
+    ensure!(x.dtype() == DType::BF16 && ids.dtype() == DType::U32, "bad dtypes");
+    ensure!(
+        x.shape().len() == 2 && x.shape()[1] == k,
+        "gather_quant_i8_g32 expects 2D x with cols={k}, got {:?}",
+        x.shape()
+    );
+    ensure!(
+        ids.numel() >= s,
+        "gather_quant_i8_g32 ids has {} entries, needs at least {s}",
+        ids.numel()
+    );
+    if s == 0 {
+        return Ok(());
+    }
+    let (aq, meta) = i8_g32_bindings(out, s, k)?;
+    let pipeline = ctx.pipeline("gather_quant_i8_g32", SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[x.binding(), ids.binding(), aq, meta],
+        &[&u32_bytes(s), &u32_bytes(k)],
+        i8_quant_grid(s, k),
+    )
+}
+
+/// Fused `silu(gate) * up` + per-32 INT8 quantization into `out`.
+#[cfg(target_os = "linux")]
+pub fn silu_mul_quant_i8_g32(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &Tensor,
+    up: &Tensor,
+    out: &Tensor,
+    s: usize,
+    k: usize,
+) -> Result<()> {
+    ensure!(gate.dtype() == DType::BF16 && up.dtype() == DType::BF16, "bad dtypes");
+    ensure!(
+        gate.shape() == [s, k] && up.shape() == [s, k],
+        "silu_mul_quant_i8_g32 expects [{s}, {k}] gate/up, got {:?} and {:?}",
+        gate.shape(),
+        up.shape()
+    );
+    if s == 0 {
+        return Ok(());
+    }
+    let (aq, meta) = i8_g32_bindings(out, s, k)?;
+    let pipeline = ctx.pipeline("silu_mul_quant_i8_g32", SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[gate.binding(), up.binding(), aq, meta],
+        &[&u32_bytes(s), &u32_bytes(k)],
+        i8_quant_grid(s, k),
+    )
+}
+
+/// Block-mapped grouped Q4 GEMM using 16x16x16 `SINT8 x UINT8 -> SINT32`
+/// cooperative matrices over packed `MAT_I8_G32` activations in `a_packed`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_q4_grouped_i8_nt(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a_packed: &Tensor,
+    s: usize,
+    w: &QuantWeights,
+    c: &Tensor,
+    blocks: &Tensor,
+    n_blocks: usize,
+    tile: MoeTile,
+) -> Result<()> {
+    let (_, k) = check_quant(w)?;
+    ensure!(
+        ctx.matrix16_int8(),
+        "grouped INT8 GEMM requires 16x16x16 INT8/UINT8 cooperative matrices"
+    );
+    ensure!(
+        w.bits == 4 && w.group_size == 64 && k.is_multiple_of(64),
+        "grouped INT8 GEMM needs 4-bit group-64 weights and K % 64 == 0"
+    );
+    let n = c.shape()[1];
+    ensure!(c.shape() == [s, n], "C shape {:?} != [{s}, {n}]", c.shape());
+    ensure!(n.is_multiple_of(64), "grouped INT8 GEMM needs N % 64 == 0 (got {n})");
+    ensure!(blocks.dtype() == DType::U32, "block map must be U32");
+    ensure!(blocks.numel() >= n_blocks * 4 && n_blocks > 0, "bad block map");
+    let (aq, meta) = i8_g32_bindings(a_packed, s, k)?;
+    let pipeline = ctx.pipeline(tile.nax_i8_kernel(), SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            w.codes.binding(),
+            w.scales.binding(),
+            w.biases.binding(),
+            aq,
+            meta,
             c.binding(),
             blocks.binding(),
         ],

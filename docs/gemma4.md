@@ -1,9 +1,18 @@
-# Gemma 4 26B-A4B
+# Gemma 4 & MedGemma 2
 
-lily serves Gemma 4 26B-A4B (25.2B parameters, about 3.8B active: 30
-layers, 128 routed experts top 8 plus a dense MLP in every layer) from the
-published GGUF files, loaded as they are, on the Linux/Vulkan backend. The
-implementation follows llama.cpp's (MIT, credited in `NOTICE`), which is
+lily serves Gemma 4 and MedGemma 2 models from published GGUF files on the
+Linux/Vulkan backend:
+
+- **Gemma 4 26B-A4B / MedGemma 2 26B-A4B** (`25.2B` total, `3.8B` active: 30
+  layers, 128 routed experts top 8 plus dense MLP, 256K context, optional
+  `gemma4v` vision tower with `head_dim=72`, post-pool `v.std_bias`/`v.std_scale`,
+  and non-causal SWA attention over image spans).
+- **MedGemma 2 E4B / Gemma 4 E4B** (dense 42 layers, Per-Layer Embeddings with
+  `ple_dim=256`, 18 trailing shared-KV layers over 24 KV-owning layers, 128K
+  context, optional `gemma4v` vision tower with `head_dim=64` + `gemma4a`
+  Conformer audio tower).
+
+The implementation follows llama.cpp's (MIT, credited in `NOTICE`), which is
 also the reference lily's results are checked against.
 
 ## Files for 16 GB and 32 GB machines
@@ -28,12 +37,14 @@ continued in a chat turn, against 0.220/0.352 for bartowski's IQ2_S and
 0.324/0.484 for IQ2_XXS; UD-Q5_K_M 0.0036/0.017. The Q8_0 file (26.8 GB)
 does not fit 24 GB, nor does UD-Q6_K at 32K.
 
-Block types: UD-IQ2_M has Q5_K, Q6_K and Q8_0 (attention, dense MLP,
-embedding), IQ2_XXS and one layer of IQ2_S (routed gate/up), IQ4_NL (routed
-down); UD-Q5_K_M is Q8_0 but for its Q5_K routed gate/up. Q4_0 (the draft
-model below) also loads. Other Gemma 4 26B-A4B files load when every tensor
-is one of the types the kernels read; Gemma 4's other sizes (per-layer
-embeddings, shared KV layers) are refused.
+Block types: dense projections and embeddings accept `Q8_0`, `Q6_K`, `Q5_K`,
+`Q4_K`, `Q5_0`, `Q5_1`, `Q4_0`, `Q4_1`, `IQ4_NL`, `IQ4_XS`, `F16`, and `BF16`;
+routed experts additionally accept `IQ2_XXS`, `IQ2_S`, `Q4_K`, `Q5_K`, `Q6_K`,
+`Q5_0`, `Q5_1`, `Q8_0`, `IQ4_NL`, `Q4_0`, `F16`, and `BF16` (covering Unsloth
+UD quants as well as standard `Q4_K_M`, `Q5_K_M`, `Q6_K`, and `Q8_0` files).
+Companion multimodal projectors (`mmproj-*.gguf` with `gemma4v` vision and/or
+`gemma4a` audio towers) are auto-discovered beside the model GGUF or passed
+explicitly with `--mmproj <PATH>` (disabled with `--vision off`).
 
 ## Running it
 
@@ -150,5 +161,28 @@ configuration decodes at 124 tok/s (116 after the 4.9K-token prompt, which
 prefills at 2520 tok/s); the 32 GB one at 140 to 164 tok/s with 66 to 84% of
 the drafts accepted, its 4.9K-token prompt at 3270 tok/s.
 
-Not done: Metal kernels; batching of decode steps across sessions; vision
-and audio towers.
+## MedGemma 2 Benchmarks (Linux Vulkan)
+
+Measured with `lily-gemma4 bench --n 128 --runs 2`, `lily-gemma4 mem --ctx 8192 --checkpoints 1`,
+and `lily` HTTP serving (`--mtp-drafts 0`):
+
+| Metric | MedGemma 2 E4B (`Q4_K_M` + `mmproj Q8_0`) | MedGemma 2 26B-A4B (`Q4_K_M` + `mmproj Q8_0`) |
+|---|---|---|
+| Memory (8K ctx, 1 ckpt, text / +mmproj) | 6.23 / 6.80 GB | 17.22 / 18.23 GB |
+| Prefill 1K / 4K / 16K tokens | 2421 / 2328 / 1969 tok/s | 2468 / 2340 / 1956 tok/s |
+| Decode, plain (1K / 4K / 16K ctx) | 63.3 / 62.3 / 57.2 tok/s (15.4 / 15.8 / 17.2 ms) | 65.3 / 63.9 / 59.4 tok/s (15.1 / 15.4 / 16.5 ms) |
+| Vision tower: 256×256 (81 tok) / 1024×1024 (441 tok) | 33.6 ms / 144.5 ms | 70.0 ms / 359.7 ms |
+| Audio tower: 4s (88 tok) / 15s (375 tok) | 13.3 ms / 16.8 ms | — (vision-only mmproj) |
+| HTTP decode (post-image/audio) | 66.1–66.7 tok/s | 67.9–70.1 tok/s |
+| KL divergence vs `llama.cpp` (`llama_score`) | 0.00062 (100% top-1) | 0.00538 (100% top-1) |
+
+- Multimodal (`/v1/chat/completions` and `lily-gemma4 chat --image ... --audio ...`):
+  when a companion `mmproj` GGUF is present (or passed via `--mmproj`), `lily`
+  accepts OpenAI `image_url` / `input_image` data URIs (`gemma4v` dynamic
+  resolution, 70–1120 soft tokens) and, on E4B checkpoints with an audio tower,
+  `input_audio` / `audio_url` payloads (`gemma4a` 16 kHz log-mel Conformer,
+  30s chunking). On 26B-A4B, sliding-window layers run non-causal attention
+  within each image span while global layers remain causal; E4B and audio spans
+  remain causal and zero per-layer embedding token IDs on soft-token rows.
+
+Not done: Metal kernels; batching of decode steps across sessions; video input.

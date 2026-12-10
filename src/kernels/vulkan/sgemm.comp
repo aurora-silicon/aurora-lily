@@ -17,7 +17,8 @@
 #if defined(KERNEL_sgemm_q4_0) || defined(KERNEL_sgemm_q5_k) || defined(KERNEL_sgemm_q6_k) || \
     defined(KERNEL_sgemm_iq4_nl) || defined(KERNEL_sgemm_iq2_s) || \
     defined(KERNEL_sgemm_moe_iq2_s) || defined(KERNEL_sgemm_moe_q5_k) || \
-    defined(KERNEL_sgemm_moe_iq4_nl) || defined(KERNEL_sgemm_moe_q6_k)
+    defined(KERNEL_sgemm_moe_iq4_nl) || defined(KERNEL_sgemm_moe_q6_k) || \
+    defined(KERNEL_sgemm_moe_q5_0) || defined(KERNEL_sgemm_moe_q5_1)
 #define GLM53_EXT_TYPES
 #endif
 #if defined(KERNEL_sgemm_mxfp4) || defined(KERNEL_sgemm_nvfp4) || \
@@ -37,6 +38,10 @@
 #define SG_TYPE GLM53_Q8_0
 #elif defined(KERNEL_sgemm_q4_0)
 #define SG_TYPE GLM53_Q4_0
+#elif defined(KERNEL_sgemm_moe_q5_0)
+#define SG_TYPE GLM53_Q5_0
+#elif defined(KERNEL_sgemm_moe_q5_1)
+#define SG_TYPE GLM53_Q5_1
 #elif defined(KERNEL_sgemm_q4_k) || defined(KERNEL_sgemm_moe_q4_k)
 #define SG_TYPE GLM53_Q4_K
 #elif defined(KERNEL_sgemm_q5_k) || defined(KERNEL_sgemm_moe_q5_k)
@@ -80,7 +85,8 @@
     defined(KERNEL_sgemm_moe_q2_0) || defined(KERNEL_sgemm_moe_iq2_xs) || \
     defined(KERNEL_sgemm_moe_iq3_xxs) || defined(KERNEL_sgemm_moe_iq1_s) || \
     defined(KERNEL_sgemm_moe_iq4_xs) || defined(KERNEL_sgemm_moe_q4_k) || \
-    defined(KERNEL_sgemm_moe_q6_k) || defined(KERNEL_sgemm_moe_q2_k)
+    defined(KERNEL_sgemm_moe_q6_k) || defined(KERNEL_sgemm_moe_q2_k) || \
+    defined(KERNEL_sgemm_moe_q5_0) || defined(KERNEL_sgemm_moe_q5_1)
 #define SG_MOE
 #endif
 

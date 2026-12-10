@@ -178,6 +178,308 @@ fn gemm_q4_grouped_matches_cpu() {
     }
 }
 
+/// INT8/UINT8 16x16x16 cooperative-matrix grouped Q4 GEMM vs exact CPU
+/// dequantized reference (and vs quantized-activation CPU reference).
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_q4_grouped_i8_matches_cpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(37);
+    for (k, n_per) in [(64, 64), (2048, 64), (512, 128)] {
+        for tile in [MoeTile::T32Sg4, MoeTile::T64Sg4] {
+            let counts = [0usize, 3, 32, 33, 72];
+            let e = counts.len();
+            let s: usize = counts.iter().sum();
+            let a: Vec<f32> = (0..s * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let (w, w_deq) = random_quant(&ctx, &mut rng, e * n_per, k);
+
+            let mut blocks: Vec<u32> = Vec::new();
+            let mut base = 0u32;
+            for (expert, &t) in counts.iter().enumerate() {
+                for m0 in (0..t as u32).step_by(tile.rows()) {
+                    for n0 in (0..n_per as u32).step_by(64) {
+                        blocks.extend_from_slice(&[
+                            base + m0,
+                            (expert * n_per) as u32 + n0,
+                            n0,
+                            base + t as u32,
+                        ]);
+                    }
+                }
+                base += t as u32;
+            }
+
+            let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[s, k]).expect("a");
+            let ta_i8 = Tensor::zeros(&ctx, &[s, k], DType::BF16).expect("a_i8");
+            let tc = Tensor::zeros(&ctx, &[s, n_per], DType::BF16).expect("c");
+            let tblocks = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&blocks),
+                &[blocks.len()],
+                DType::U32,
+            )
+            .expect("blocks");
+
+            let pass = ctx.begin().expect("pass");
+            quant_bf16_to_i8_g32(&ctx, &pass, &ta, &ta_i8).expect("quant a");
+            pass.level_barrier(&[&ta_i8]).expect("barrier");
+            gemm_q4_grouped_i8_nt(
+                &ctx,
+                &pass,
+                &ta_i8,
+                s,
+                &w,
+                &tc,
+                &tblocks,
+                blocks.len() / 4,
+                tile,
+            )
+            .expect("i8 grouped gemm");
+            pass.commit_wait().expect("commit");
+
+            // Verify the GPU quantizer's packed MAT_I8_G32 codes and (sx, xsum)
+            // metadata against the CPU reference (exact off .5 ties, +/-1 max on
+            // exact .5 ties from GPU 127.0/amax rounding), then compare the INT8
+            // GEMM output against the exact dot product of those quantized
+            // activations to tight BF16 ULP tolerance.
+            let ar = cpu_ref::round_bf16(&a);
+            let raw_i8 = ta_i8.contents();
+            let aq_bytes = s * k;
+            let groups = k / 32;
+            let mut ar_q_gpu = vec![0f32; s * k];
+            for r in 0..s {
+                for g in 0..groups {
+                    let meta_off = aq_bytes + (r * groups + g) * 8;
+                    let sx_gpu = f32::from_le_bytes(
+                        raw_i8[meta_off..meta_off + 4].try_into().unwrap(),
+                    );
+                    let xsum_gpu = f32::from_le_bytes(
+                        raw_i8[meta_off + 4..meta_off + 8].try_into().unwrap(),
+                    );
+                    let sl = &ar[r * k + g * 32..r * k + (g + 1) * 32];
+                    let amax = sl.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                    let sx_cpu = amax / 127.0;
+                    let inv_cpu = if amax > 1e-30 { 127.0 / amax } else { 0.0 };
+                    assert!(
+                        (sx_gpu - sx_cpu).abs() <= 1e-6 * amax.max(1.0),
+                        "sx mismatch r={r} g={g}: gpu={sx_gpu} cpu={sx_cpu}"
+                    );
+                    let mut qsum_gpu = 0i32;
+                    for j in 0..32 {
+                        let step = j / 16;
+                        let in16 = j % 16;
+                        let a_half = in16 / 8;
+                        let in8 = in16 % 8;
+                        let a_odd = in8 & 1;
+                        let elem = in8 / 2;
+                        let pair_idx = 2 * a_odd + a_half;
+                        let word_idx = pair_idx * 2 + step;
+                        let byte_off = r * k + g * 32 + word_idx * 4 + elem;
+                        let q_gpu = raw_i8[byte_off] as i8;
+                        let scaled = sl[j] * inv_cpu;
+                        let q_cpu = scaled.round_ties_even().clamp(-127.0, 127.0) as i8;
+                        let diff = (q_gpu as i32 - q_cpu as i32).abs();
+                        assert!(
+                            diff <= 1,
+                            "q mismatch r={r} g={g} j={j}: gpu={q_gpu} cpu={q_cpu} scaled={scaled}"
+                        );
+                        if (scaled - scaled.floor() - 0.5).abs() > 1e-3 {
+                            assert_eq!(
+                                q_gpu, q_cpu,
+                                "non-tie q mismatch r={r} g={g} j={j}: gpu={q_gpu} cpu={q_cpu} scaled={scaled}"
+                            );
+                        }
+                        qsum_gpu += q_gpu as i32;
+                        ar_q_gpu[r * k + g * 32 + j] = (q_gpu as f32) * sx_gpu;
+                    }
+                    let exp_xsum = qsum_gpu as f32;
+                    assert_eq!(
+                        xsum_gpu, exp_xsum,
+                        "qsum mismatch r={r} g={g}: gpu={xsum_gpu} exp={exp_xsum}"
+                    );
+                }
+            }
+            let mut expected = vec![0f32; s * n_per];
+            let mut base = 0usize;
+            for (expert, &t) in counts.iter().enumerate() {
+                if t == 0 {
+                    continue;
+                }
+                let sub = cpu_ref::gemm_nt(
+                    &ar_q_gpu[base * k..(base + t) * k],
+                    &w_deq[expert * n_per * k..(expert + 1) * n_per * k],
+                    t,
+                    k,
+                    n_per,
+                );
+                expected[base * n_per..(base + t) * n_per].copy_from_slice(&sub);
+                base += t;
+            }
+            // Consistent quantized xsum = sx * sum(q) makes the INT8 GEMM match
+            // dot(ar_q_gpu, w_deq) down to BF16 output rounding.
+            cpu_ref::assert_close(&tc.to_f32().expect("read"), &expected, 1e-2, 5e-3);
+        }
+    }
+
+    // Zero-weight affine cancellation: scale=1, bias=-15, code=15 decodes every
+    // weight to 0.0. Even with activations `[1.0, 1/256, 0, ...]` where 1/256
+    // rounds to 0 in INT8, using quantized xsum = sx * sum(q) must cancel to
+    // exact 0.0 (and NaN/Inf/subnormal inputs must stay finite, not NaN).
+    let (s_z, k_z, n_z) = (4usize, 64usize, 64usize);
+    let mut a_z = vec![0.0f32; s_z * k_z];
+    a_z[0] = 1.0;
+    a_z[1] = 1.0 / 256.0;
+    a_z[k_z] = f32::NAN;
+    a_z[k_z + 1] = f32::INFINITY;
+    a_z[k_z + 2] = f32::NEG_INFINITY;
+    a_z[2 * k_z] = f32::from_bits(1); // subnormal
+    let codes_z = vec![0xffff_ffffu32; n_z * (k_z / 8)];
+    let scales_z = vec![1.0f32; n_z * (k_z / 64)];
+    let biases_z = vec![-15.0f32; n_z * (k_z / 64)];
+    let w_z = QuantWeights {
+        codes: Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&codes_z),
+            &[n_z, k_z / 8],
+            DType::U32,
+        )
+        .expect("codes_z"),
+        scales: Tensor::from_f32_as_bf16(&ctx, &scales_z, &[n_z, k_z / 64])
+            .expect("scales_z"),
+        biases: Tensor::from_f32_as_bf16(&ctx, &biases_z, &[n_z, k_z / 64])
+            .expect("biases_z"),
+        bits: 4,
+        group_size: 64,
+    };
+    let blocks_z: [u32; 4] = [0, 0, 0, s_z as u32];
+    let ta_z = Tensor::from_f32_as_bf16(&ctx, &a_z, &[s_z, k_z]).expect("ta_z");
+    let ta_z_i8 = Tensor::zeros(&ctx, &[s_z, k_z], DType::BF16).expect("ta_z_i8");
+    let tc_z = Tensor::zeros(&ctx, &[s_z, n_z], DType::BF16).expect("tc_z");
+    let tblocks_z = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&blocks_z),
+        &[blocks_z.len()],
+        DType::U32,
+    )
+    .expect("tblocks_z");
+    let pass = ctx.begin().expect("pass_z");
+    quant_bf16_to_i8_g32(&ctx, &pass, &ta_z, &ta_z_i8).expect("quant_z");
+    pass.level_barrier(&[&ta_z_i8]).expect("barrier_z");
+    gemm_q4_grouped_i8_nt(
+        &ctx,
+        &pass,
+        &ta_z_i8,
+        s_z,
+        &w_z,
+        &tc_z,
+        &tblocks_z,
+        1,
+        MoeTile::T32Sg4,
+    )
+    .expect("gemm_z");
+    pass.commit_wait().expect("commit_z");
+    let got_z = tc_z.to_f32().expect("read_z");
+    for (idx, &v) in got_z.iter().enumerate() {
+        assert!(v == 0.0, "zero-weight cancellation failed at {idx}: got {v}");
+    }
+
+    // Fused gather_quant_i8_g32 and silu_mul_quant_i8_g32 vs standalone
+    // quant_bf16_to_i8_g32 on CPU-gathered / CPU-SiLU-multiplied inputs.
+    {
+        let (m_src, s_g, k_g) = (8usize, 12usize, 128usize);
+        let src: Vec<f32> = (0..m_src * k_g).map(|_| rng.gen_range(-1.5f32..1.5)).collect();
+        let ids: Vec<u32> = (0..s_g).map(|i| ((i * 5 + 3) % m_src) as u32).collect();
+        let mut gathered = vec![0f32; s_g * k_g];
+        for (r, &id) in ids.iter().enumerate() {
+            gathered[r * k_g..(r + 1) * k_g]
+                .copy_from_slice(&src[id as usize * k_g..(id as usize + 1) * k_g]);
+        }
+        let t_src = Tensor::from_f32_as_bf16(&ctx, &src, &[m_src, k_g]).expect("t_src");
+        let t_ids = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[s_g], DType::U32)
+            .expect("t_ids");
+        let t_gath = Tensor::from_f32_as_bf16(&ctx, &gathered, &[s_g, k_g]).expect("t_gath");
+        let out_fused = Tensor::zeros(&ctx, &[s_g, k_g], DType::BF16).expect("out_fused");
+        let out_ref = Tensor::zeros(&ctx, &[s_g, k_g], DType::BF16).expect("out_ref");
+        let pass = ctx.begin().expect("pass_g");
+        gather_quant_i8_g32(&ctx, &pass, &t_src, &t_ids, &out_fused, s_g, k_g)
+            .expect("gather_quant");
+        quant_bf16_to_i8_g32(&ctx, &pass, &t_gath, &out_ref).expect("quant_ref");
+        pass.commit_wait().expect("commit_g");
+        let payload = s_g * k_g + s_g * (k_g / 32) * 8;
+        assert_eq!(
+            &out_fused.contents()[..payload],
+            &out_ref.contents()[..payload],
+            "gather_quant_i8_g32 differed from gather + quant_bf16_to_i8_g32"
+        );
+
+        let gate: Vec<f32> = (0..s_g * k_g).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let up: Vec<f32> = (0..s_g * k_g).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let gate_r = cpu_ref::round_bf16(&gate);
+        let up_r = cpu_ref::round_bf16(&up);
+        let silu_cpu: Vec<f32> = gate_r
+            .iter()
+            .zip(&up_r)
+            .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+            .collect();
+        let t_gate = Tensor::from_f32_as_bf16(&ctx, &gate, &[s_g, k_g]).expect("t_gate");
+        let t_up = Tensor::from_f32_as_bf16(&ctx, &up, &[s_g, k_g]).expect("t_up");
+        let out_silu = Tensor::zeros(&ctx, &[s_g, k_g], DType::BF16).expect("out_silu");
+        let pass = ctx.begin().expect("pass_s");
+        silu_mul_quant_i8_g32(&ctx, &pass, &t_gate, &t_up, &out_silu, s_g, k_g)
+            .expect("silu_quant");
+        pass.commit_wait().expect("commit_s");
+        let raw_s = out_silu.contents();
+        for r in 0..s_g {
+            for g in 0..(k_g / 32) {
+                let meta_off = s_g * k_g + (r * (k_g / 32) + g) * 8;
+                let sx_gpu = f32::from_le_bytes(raw_s[meta_off..meta_off + 4].try_into().unwrap());
+                let sl = &silu_cpu[r * k_g + g * 32..r * k_g + (g + 1) * 32];
+                let amax = sl.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                assert!(
+                    (sx_gpu - amax / 127.0).abs() <= 1e-4 * amax.max(1.0),
+                    "silu_mul_quant sx mismatch r={r} g={g}: gpu={sx_gpu} cpu={}",
+                    amax / 127.0
+                );
+            }
+        }
+    }
+
+    // Large routed slot count (> 32,768) exercises the Z grid split with nonzero
+    // rows on both sides of the 32,767 boundary.
+    let s_big = 33_000usize;
+    let k_big = 64usize;
+    let mut a_big = vec![0.0f32; s_big * k_big];
+    for &row in &[0usize, 32_767, 32_768, s_big - 1] {
+        a_big[row * k_big] = 1.0 + (row % 7) as f32;
+        a_big[row * k_big + 32] = -2.0;
+    }
+    let ta_big = Tensor::from_f32_as_bf16(&ctx, &a_big, &[s_big, k_big]).expect("ta_big");
+    let ta_big_i8 = Tensor::zeros(&ctx, &[s_big, k_big], DType::BF16).expect("ta_big_i8");
+    let pass = ctx.begin().expect("pass_big");
+    quant_bf16_to_i8_g32(&ctx, &pass, &ta_big, &ta_big_i8).expect("quant_big");
+    pass.commit_wait().expect("commit_big");
+    let raw_big = ta_big_i8.contents();
+    let aq_big_bytes = s_big * k_big;
+    for &row in &[0usize, 32_767, 32_768, s_big - 1] {
+        let val0 = 1.0 + (row % 7) as f32;
+        // Group 0: elem 0 is +val0 (amax = val0 -> q[0] = +127, qsum = 127).
+        assert_eq!(raw_big[row * k_big] as i8, 127, "row {row} g0 code[0]");
+        let m0 = aq_big_bytes + (row * 2) * 8;
+        let sx0 = f32::from_le_bytes(raw_big[m0..m0 + 4].try_into().unwrap());
+        let qs0 = f32::from_le_bytes(raw_big[m0 + 4..m0 + 8].try_into().unwrap());
+        assert!((sx0 - val0 / 127.0).abs() <= 1e-5, "row {row} g0 sx={sx0}");
+        assert_eq!(qs0, 127.0, "row {row} g0 qsum={qs0}");
+        // Group 1: elem 0 is -2.0 (amax = 2.0 -> q[0] = -127, qsum = -127).
+        assert_eq!(raw_big[row * k_big + 32] as i8, -127, "row {row} g1 code[0]");
+        let m1 = m0 + 8;
+        let qs1 = f32::from_le_bytes(raw_big[m1 + 4..m1 + 8].try_into().unwrap());
+        assert_eq!(qs1, -127.0, "row {row} g1 qsum={qs1}");
+    }
+}
+
 /// Host block map at row-tile height `t`, mirroring the production
 /// router exactly: each expert emits ceil(r/t) fixed-height tiles (the
 /// last m_end-clipped at the expert boundary) x n_per/64 column tiles,
@@ -720,6 +1022,26 @@ fn gather_kernels_match_dequant() {
             );
         }
     }
+}
+
+/// Vulkan GEMV kernels declare their weight and activation inputs `readonly`
+/// (`NonWritable`), so the Rust wrapper must reject an output that overlaps
+/// either the activation vector or a weight component.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemv_quant_rejects_aliased_output() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(19);
+    let (w, _) = random_quant_q8(&ctx, &mut rng, 1, GROUP_SIZE);
+    let x = Tensor::zeros(&ctx, &[GROUP_SIZE], DType::BF16).expect("x");
+    let y_from_x = x.view(0, &[1]).expect("view x");
+    let y_from_scales = w.scales.view(0, &[1]).expect("view scales");
+    let pass = ctx.begin().expect("pass");
+    assert!(gemv_quant(&ctx, &pass, &w, &x, &y_from_x).is_err());
+    assert!(gemv_quant(&ctx, &pass, &w, &x, &y_from_scales).is_err());
+    // Empty views inside another tensor must not be treated as overlapping.
+    let empty_in_x = x.view(4, &[0]).expect("empty view");
+    assert!(crate::kernels::ensure_disjoint(&empty_in_x, &x, "empty").is_ok());
 }
 
 /// Effective bandwidth of the dense Q4 GEMV alone: eight distinct 144 MiB

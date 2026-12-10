@@ -215,6 +215,7 @@ fn synthetic_state(
         ],
     };
     DecodeState {
+        id: 0,
         pos: 0,
         rope_delta: 0,
         capacity,
@@ -225,6 +226,10 @@ fn synthetic_state(
             layer: attn(),
             hidden: Tensor::zeros(ctx, &[8], DType::BF16).expect("hidden"),
         }),
+        dflash2: None,
+        hybrid: None,
+        last_draft_dflash2: false,
+        last_verified_dflash2: false,
         spec: None,
         #[cfg(target_os = "linux")]
         ahead: Default::default(),

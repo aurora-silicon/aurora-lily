@@ -64,13 +64,11 @@ shared uvec4 qg_tile[2 * QG_STEP * 8];
 // and it has to compile. The dequantization is qg_dequant.
 void qg_store_word(uint word, float s, float b, uint at) {}
 
-// bf16_weight's rounding (quant_common.glsl) with the bfloat left in the
-// word's high half, and two such bfloats as one word of the tile.
-uvec4 qg_round(vec4 w) {
-    uvec4 u = floatBitsToUint(w);
-    return u + 0x7FFFu + ((u >> 16) & 1u);
+// Pack two bfloat16 values into one 32-bit word via pack32 (coalesced in RA
+// with zero shift/mask instructions).
+uint qg_pair(bfloat16_t first, bfloat16_t second) {
+    return pack32(u16vec2(bfloat16BitsToUintEXT(first), bfloat16BitsToUintEXT(second)));
 }
-uint qg_pair(uint first, uint second) { return (first >> 16) | (second & 0xFFFF0000u); }
 
 // Thread t dequantizes weights k0 + 8 (t / 16) .. + 8, one code word, of the
 // tile's weight rows 4 (t % 16) .. + 4 into four vectors of the tile at
@@ -89,8 +87,8 @@ void qg_dequant(uint64_t codes, BF16 scales, BF16 biases, uint words, uint group
     uvec4 word = uvec4(code.v[c], code.v[c + words], code.v[c + 2 * words], code.v[c + 3 * words]);
     uint at = tile_at + (k - k0) * 8 + quad;
     [[unroll]] for (uint i = 0; i < 4; ++i) {
-        uvec4 w0 = qg_round(vec4((word >> (8 * i)) & 0xFu) * s + b);
-        uvec4 w1 = qg_round(vec4((word >> (8 * i + 4)) & 0xFu) * s + b);
+        bf16vec4 w0 = bf16_native(vec4((word >> (8 * i)) & 0xFu) * s + b);
+        bf16vec4 w1 = bf16_native(vec4((word >> (8 * i + 4)) & 0xFu) * s + b);
         qg_tile[at + 16 * i] =
             uvec4(qg_pair(w0.x, w0.y), qg_pair(w0.z, w0.w), qg_pair(w1.x, w1.y), qg_pair(w1.z, w1.w));
     }

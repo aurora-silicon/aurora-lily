@@ -104,6 +104,25 @@ pub fn hc_mix_bf16(
         mixed.numel() == rows * h && mixed.dtype() == DType::BF16,
         "mixed must be BF16 [rows, h]"
     );
+    if cfg!(target_os = "linux")
+        && h.is_multiple_of(8)
+        && up.binding().1.is_multiple_of(4)
+        && hn.binding().1.is_multiple_of(4)
+        && mixed.binding().1.is_multiple_of(4)
+    {
+        let h8 = h / 8;
+        let tg = if rows < 16 { 32 } else { TG };
+        let pipeline = ctx.pipeline("hc_mix_bf16_vec8", SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[up.binding(), hn.binding(), mixed.binding()],
+            &[&u32_bytes(h), &u32_bytes(groups)],
+            Grid::Threads {
+                grid: (h8, rows, 1),
+                threadgroup: (tg.min(h8), 1, 1),
+            },
+        );
+    }
     let pipeline = ctx.pipeline("hc_mix_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -134,12 +153,13 @@ pub fn hc_inject_bf16(
     );
     let inv_g = 1.0 / groups as f32;
     if cfg!(target_os = "linux")
-        && rows >= 16
+        && rows >= 2
         && h.is_multiple_of(8)
         && hyper.binding().1.is_multiple_of(4)
         && branch.binding().1.is_multiple_of(4)
     {
         let cols8 = groups * (h / 8);
+        let tg = if rows < 16 { 32 } else { TG };
         let pipeline = ctx.pipeline("hc_inject_bf16_vec8", SOURCE, MslVersion::V3_1)?;
         return pass.dispatch_at(
             &pipeline,
@@ -147,7 +167,7 @@ pub fn hc_inject_bf16(
             &[&u32_bytes(h), &u32_bytes(groups), &inv_g.to_ne_bytes()],
             Grid::Threads {
                 grid: (cols8, rows, 1),
-                threadgroup: (TG.min(cols8), 1, 1),
+                threadgroup: (tg.min(cols8), 1, 1),
             },
         );
     }
@@ -311,6 +331,28 @@ fn dispatch_read_down(
         Some(inject) => (inject, inj_out),
         None => (down, down_out),
     };
+    #[cfg(target_os = "linux")]
+    {
+        let mut outs = vec![down_out, inv_rms];
+        if inject.is_some() {
+            outs.push(inj_out);
+        }
+        if let Some(act) = act_out {
+            outs.push(act);
+        }
+        for out in outs {
+            crate::kernels::ensure_disjoint(hyper, out, "hc hyper/output")?;
+            crate::kernels::ensure_disjoint(w, out, "hc norm/output")?;
+            crate::kernels::ensure_disjoint_quant(down, out, "hc down weight/output")?;
+            if let Some(inj) = inject {
+                crate::kernels::ensure_disjoint_quant(
+                    inj,
+                    out,
+                    "hc inject weight/output",
+                )?;
+            }
+        }
+    }
     let mut buffers = vec![
         hyper.binding(),
         w.binding(),
@@ -602,6 +644,7 @@ fn dispatch_read_up_mix(
     // eight subgroups; the params are one struct.
     #[cfg(target_os = "linux")]
     {
+        crate::kernels::ensure_disjoint(down, mixed, "hc up activation/output")?;
         let gs = up.group_size;
         ensure!(gs.is_power_of_two(), "quant group {gs} is not a power of two");
         ensure!(
@@ -756,6 +799,131 @@ pub fn hc_read_up_mix_q8_rows(
     dispatch_read_up_mix(
         ctx, pass, name, up, act, hyper, w, inv_rms, mixed, h, groups, rows, false,
         w_bias,
+    )
+}
+
+/// Whether [`hc_read_up_mix_fast_q8_g4`] can run this batched read-gate up +
+/// mix (`G == 4`, `2 <= rows <= 4`, Q8 `up`, `R > 0`, `R % 64 == 0`,
+/// `GS >= 16` power of two, 4-byte aligned `act`).
+#[cfg(target_os = "linux")]
+pub fn hc_read_up_mix_fast_supported(
+    up: &QuantWeights,
+    act: &Tensor,
+    h: usize,
+    groups: usize,
+    rows: usize,
+) -> bool {
+    groups == 4
+        && (2..=4).contains(&rows)
+        && h > 0
+        && h.checked_add(8).is_some_and(|v| u32::try_from(v).is_ok())
+        && u32::try_from(up.in_features()).is_ok()
+        && u32::try_from(up.group_size).is_ok()
+        && up.bits == 8
+        && check_quant(up).is_ok()
+        && groups.checked_mul(h) == Some(up.out_features())
+        && rows.checked_mul(up.out_features()).is_some()
+        && rows.checked_mul(up.in_features()).is_some()
+        && up.in_features() > 0
+        && up.in_features().is_multiple_of(64)
+        && up.group_size >= 16
+        && up.group_size.is_power_of_two()
+        && act.binding().1.is_multiple_of(4)
+}
+
+/// Zero-shared-memory, zero-barrier Q8 up-projection + read-gate mix for
+/// `G == 4` and `2 <= rows <= 4` precomputed activation rows (`out.act`).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn hc_read_up_mix_fast_q8_g4(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    up: &QuantWeights,
+    act: &Tensor,
+    hyper: &Tensor,
+    w: &Tensor,
+    inv_rms: &Tensor,
+    mixed: &Tensor,
+    h: usize,
+    rows: usize,
+    w_bias: f32,
+) -> Result<()> {
+    use anyhow::Context as _;
+
+    let groups = 4usize;
+    ensure!(
+        hc_read_up_mix_fast_supported(up, act, h, groups, rows),
+        "hc_read_up_mix_fast_q8_g4 unsupported for rows={rows} h={h}"
+    );
+    let r = up.in_features();
+    let h_u32 = u32::try_from(h).context("h exceeds u32")?;
+    let r_u32 = u32::try_from(r).context("r exceeds u32")?;
+    let gs_u32 = u32::try_from(up.group_size).context("group_size exceeds u32")?;
+    let k_wide = groups.checked_mul(h).context("k_wide overflow")?;
+    let act_elems = rows.checked_mul(r).context("act element count overflow")?;
+    let hyper_elems =
+        rows.checked_mul(k_wide).context("hyper element count overflow")?;
+    let inv_elems =
+        rows.checked_mul(groups).context("inv_rms element count overflow")?;
+    let mixed_elems = rows.checked_mul(h).context("mixed element count overflow")?;
+    check_hc_q8(up, k_wide, r, "read-gate up weight")?;
+    ensure!(
+        act.numel() == act_elems && act.dtype() == DType::BF16,
+        "up activation must be BF16 [{rows}, {r}]"
+    );
+    ensure!(
+        hyper.numel() == hyper_elems && hyper.dtype() == DType::BF16,
+        "hyper must be BF16 [{rows}, {k_wide}]"
+    );
+    ensure!(
+        w.numel() == k_wide && w.dtype() == DType::BF16,
+        "norm weight must be BF16 [{k_wide}]"
+    );
+    ensure!(
+        inv_rms.numel() == inv_elems && inv_rms.dtype() == DType::F32,
+        "inv_rms must be F32 [{rows}, {groups}]"
+    );
+    ensure!(
+        mixed.numel() == mixed_elems && mixed.dtype() == DType::BF16,
+        "mixed must be BF16 [{rows}, {h}]"
+    );
+    crate::kernels::ensure_disjoint_quant(up, mixed, "hc fast up weight/output")?;
+    crate::kernels::ensure_disjoint(act, mixed, "hc fast up act/output")?;
+    crate::kernels::ensure_disjoint(hyper, mixed, "hc fast up hyper/output")?;
+    crate::kernels::ensure_disjoint(w, mixed, "hc fast up norm/output")?;
+    crate::kernels::ensure_disjoint(inv_rms, mixed, "hc fast up inv_rms/output")?;
+
+    let name = match rows {
+        2 => "hc_up_mix_fast_q8_g4_m2",
+        3 => "hc_up_mix_fast_q8_g4_m3",
+        4 => "hc_up_mix_fast_q8_g4_m4",
+        _ => unreachable!(),
+    };
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    let sgs_per_tg = 4usize;
+    let cols_per_tg = 2 * sgs_per_tg;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            up.codes.binding(),
+            up.scales.binding(),
+            up.biases.binding(),
+            act.binding(),
+            hyper.binding(),
+            w.binding(),
+            inv_rms.binding(),
+            mixed.binding(),
+        ],
+        &[
+            &h_u32.to_ne_bytes(),
+            &r_u32.to_ne_bytes(),
+            &gs_u32.to_ne_bytes(),
+            &w_bias.to_ne_bytes(),
+        ],
+        Grid::Threadgroups {
+            groups: (h.div_ceil(cols_per_tg), 1, 1),
+            threadgroup: (32 * sgs_per_tg, 1, 1),
+        },
     )
 }
 

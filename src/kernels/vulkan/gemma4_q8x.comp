@@ -1,5 +1,5 @@
 #version 460
-// Gemma 4's Q5_K GEMVs of one to four rows
+// Gemma 4's Q5_K GEMVs of one to eight rows
 // over activations quantized to int8 per 32 values (llama.cpp's q8_1: a
 // scale and the codes' sum), with integer products: a task's dot is
 // dx (scale sum(c q) - min sum(q)). The Q5_K GEMV over f32 activations
@@ -53,6 +53,14 @@ void main() {
 #define G8_M 3u
 #elif defined(KERNEL_gemma4_gemv_q5_k_q8x_m4)
 #define G8_M 4u
+#elif defined(KERNEL_gemma4_gemv_q5_k_q8x_m5)
+#define G8_M 5u
+#elif defined(KERNEL_gemma4_gemv_q5_k_q8x_m6)
+#define G8_M 6u
+#elif defined(KERNEL_gemma4_gemv_q5_k_q8x_m7)
+#define G8_M 7u
+#elif defined(KERNEL_gemma4_gemv_q5_k_q8x_m8)
+#define G8_M 8u
 #endif
 #ifdef G8_M
 void main() {
@@ -75,6 +83,7 @@ void main() {
     U32x4 xq = U32x4(arg(0));
     F32 ds = F32(arg(1));
     const uint tasks = K / 32u;
+    const uint k16 = K >> 4u;
     float acc[G8_M];
     [[unroll]] for (uint i = 0u; i < G8_M; i++) acc[i] = 0.0;
     for (uint t = lane; t < tasks; t += 32u) {
@@ -85,13 +94,6 @@ void main() {
         const uvec4 qb = U32x4(b + 64u + (j >> 1u) * 32u).v[0];
         const uvec4 ha = U32x4(b + 16u).v[0];
         const uvec4 hb = U32x4(b + 32u).v[0];
-        uvec4 x0[G8_M], x1[G8_M];
-        vec2 dsx[G8_M];
-        [[unroll]] for (uint i = 0u; i < G8_M; i++) {
-            x0[i] = xq.v[(i * K) / 16u + 2u * t];
-            x1[i] = xq.v[(i * K) / 16u + 2u * t + 1u];
-            dsx[i] = vec2(ds.v[2u * (i * tasks + t)], ds.v[2u * (i * tasks + t) + 1u]);
-        }
         const uvec3 sw = hd.yzw;
         #define K5_BYTE(i) ((sw[(i) >> 2u] >> (8u * ((i) & 3u))) & 0xffu)
         uint sc, mn;
@@ -106,21 +108,28 @@ void main() {
         const float scale = glm53_h2f(hd.x & 0xffffu) * float(sc);
         const float minv = glm53_h2f(hd.x >> 16u) * float(mn);
         const uint shift = (j & 1u) * 4u;
-        int isum[G8_M];
-        [[unroll]] for (uint i = 0u; i < G8_M; i++) isum[i] = 0;
+        // Unpack the 32-weight Q5_K sub-block once into 8 packed words plus
+        // scale and min (10 live regs), then stream one activation row at a
+        // time so m = 5..8 avoids holding uvec4 x0[8], x1[8] simultaneously.
+        uint c4[8];
         [[unroll]] for (uint c = 0u; c < 8u; c++) {
             const uint word = (c < 4u ? qa[c] : qb[c - 4u]) >> shift;
             const uint hw = (c < 4u ? ha[c] : hb[c - 4u]) >> j;
-            const uint c4 = (word & 0x0f0f0f0fu) | ((hw & 0x01010101u) << 4u);
-            [[unroll]] for (uint i = 0u; i < G8_M; i++) {
-                const uint xw = c < 4u ? x0[i][c] : x1[i][c - 4u];
-                [[unroll]] for (uint k = 0u; k < 4u; k++) {
-                    isum[i] += int((c4 >> (8u * k)) & 0xffu) * (int(xw << (24u - 8u * k)) >> 24);
-                }
-            }
+            c4[c] = (word & 0x0f0f0f0fu) | ((hw & 0x01010101u) << 4u);
         }
         [[unroll]] for (uint i = 0u; i < G8_M; i++) {
-            acc[i] += dsx[i].x * (scale * float(isum[i]) - minv * dsx[i].y);
+            const uvec4 x0 = xq.v[i * k16 + 2u * t];
+            const uvec4 x1 = xq.v[i * k16 + 2u * t + 1u];
+            const vec2 dsx = vec2(ds.v[2u * (i * tasks + t)], ds.v[2u * (i * tasks + t) + 1u]);
+            int isum = 0;
+            [[unroll]] for (uint c = 0u; c < 8u; c++) {
+                const uint xw = c < 4u ? x0[c] : x1[c - 4u];
+                const uint cw = c4[c];
+                [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                    isum += int((cw >> (8u * k)) & 0xffu) * (int(xw << (24u - 8u * k)) >> 24);
+                }
+            }
+            acc[i] += dsx.x * (scale * float(isum) - minv * dsx.y);
         }
     }
     [[unroll]] for (uint i = 0u; i < G8_M; i++) {

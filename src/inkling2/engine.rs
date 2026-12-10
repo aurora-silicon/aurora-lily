@@ -12,7 +12,9 @@ use super::model::{
 use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
 };
-use crate::kernels::sample::{SamplingParams, sample_f32};
+use crate::kernels::sample::{
+    SamplingParams, sample_f32, sample_f32_dyn, sample_spec_f32,
+};
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::tensor::{DType, Tensor};
 
@@ -28,14 +30,15 @@ pub(super) fn host_copy(src: &Tensor, dst: &Tensor, bytes: usize) {
 }
 
 /// Recurrent state snapshot at one position: all 40 SWA KV rings, all 48
-/// short-convolution states (K, V, attn_post, ffn_post), and DSpark's recurrent
-/// state (`f_rnn_last` + `pos`).
+/// short-convolution states (K, V, attn_post, ffn_post), DSpark's recurrent
+/// state (`f_rnn_last` + `pos`), and any DFlash2 KV rings.
 pub struct Inkling2Snapshot {
     pos: usize,
     swa_kv: Vec<(Tensor, Tensor)>,
     sconv: Vec<[Tensor; 4]>,
     dspark_f_rnn: Option<Tensor>,
     dspark_pos: usize,
+    dflash2: Option<crate::dflash2::DFlash2Snapshot>,
 }
 
 impl SnapshotApi for Inkling2Snapshot {
@@ -49,7 +52,8 @@ impl SnapshotApi for Inkling2Snapshot {
         let sc: usize =
             self.sconv.iter().flat_map(|a| a.iter()).map(Tensor::byte_len).sum();
         let ds = self.dspark_f_rnn.as_ref().map_or(0, Tensor::byte_len);
-        kv + sc + ds
+        let df2 = self.dflash2.as_ref().map_or(0, |d| d.bytes());
+        kv + sc + ds + df2
     }
 }
 
@@ -62,6 +66,9 @@ impl DecodeStateApi for Inkling2State {
 
     fn advance(&mut self, n: usize) {
         self.pos += n;
+        if let Some(h) = &self.hybrid {
+            h.invalidate_mtp();
+        }
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -74,6 +81,15 @@ impl DecodeStateApi for Inkling2State {
         if let Some(ds) = &mut self.dspark {
             ds.reset();
         }
+        if let Some(d) = &self.dflash2 {
+            d.reset();
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset();
+        }
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
+        self.last_dflash2_drafts.clear();
         Ok(())
     }
 
@@ -85,10 +101,14 @@ impl DecodeStateApi for Inkling2State {
         if tokens <= self.capacity {
             return Ok(());
         }
-        ensure!(tokens <= MAX_SEQ, "context {tokens} exceeds {MAX_SEQ}");
+        ensure!(
+            tokens <= self.max_capacity,
+            "context {tokens} exceeds {}",
+            self.max_capacity
+        );
         let mut new_cap = self.capacity.max(64);
         while new_cap < tokens {
-            new_cap = (new_cap * 2).min(MAX_SEQ);
+            new_cap = (new_cap * 2).min(self.max_capacity);
         }
         for s in &mut self.slots {
             if s.swa {
@@ -131,7 +151,8 @@ impl DecodeStateApi for Inkling2State {
                 + ds.v_ctx.iter().map(Tensor::byte_len).sum::<usize>()
                 + ds.f_rnn_last.byte_len()
         });
-        slots_bytes + ds_bytes
+        let df2_bytes = self.dflash2.as_ref().map_or(0, |d| d.bytes());
+        slots_bytes + ds_bytes + df2_bytes
     }
 
     fn snapshot(&self, ctx: &MetalContext) -> Result<Inkling2Snapshot> {
@@ -165,10 +186,18 @@ impl DecodeStateApi for Inkling2State {
             }
             None => (None, 0),
         };
-        Ok(Inkling2Snapshot { pos: self.pos, swa_kv, sconv, dspark_f_rnn, dspark_pos })
+        let dflash2 = self.dflash2.as_ref().map(|d| d.snapshot(ctx)).transpose()?;
+        Ok(Inkling2Snapshot {
+            pos: self.pos,
+            swa_kv,
+            sconv,
+            dspark_f_rnn,
+            dspark_pos,
+            dflash2,
+        })
     }
 
-    fn restore(&mut self, _ctx: &MetalContext, snap: &Inkling2Snapshot) -> Result<()> {
+    fn restore(&mut self, ctx: &MetalContext, snap: &Inkling2Snapshot) -> Result<()> {
         let mut swa_i = 0;
         for (i, s) in self.slots.iter_mut().enumerate() {
             if s.swa {
@@ -188,7 +217,16 @@ impl DecodeStateApi for Inkling2State {
             host_copy(f_src, &ds.f_rnn_last, f_src.byte_len());
             ds.pos = snap.dspark_pos;
         }
+        if let (Some(dst), Some(df_snap)) = (&mut self.dflash2, &snap.dflash2) {
+            dst.restore(ctx, df_snap)?;
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset_for_generation();
+        }
         self.pos = snap.pos;
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
+        self.last_dflash2_drafts.clear();
         Ok(())
     }
 
@@ -221,10 +259,26 @@ impl DecodeStateApi for Inkling2State {
                     host_copy(&src_ds.v_ctx[l], &dst_ds.v_ctx[l], bytes);
                 }
             }
-            host_copy(&src_ds.f_rnn_last, &dst_ds.f_rnn_last, src_ds.f_rnn_last.byte_len());
+            host_copy(
+                &src_ds.f_rnn_last,
+                &dst_ds.f_rnn_last,
+                src_ds.f_rnn_last.byte_len(),
+            );
             dst_ds.pos = ds_tokens;
         }
+        if let (Some(dst_df), Some(src_df)) = (&mut self.dflash2, &from.dflash2) {
+            dst_df.copy_from(ctx, src_df)?;
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset_for_generation();
+            if let Some(src_h) = &from.hybrid {
+                h.set_mtp_valid(src_h.mtp_valid());
+            }
+        }
         self.pos = tokens;
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
+        self.last_dflash2_drafts.clear();
         Ok(())
     }
 }
@@ -252,7 +306,7 @@ impl Inkling2Model {
         base_allocated: u64,
         checkpoints: usize,
     ) -> Result<usize> {
-        let per_tok = self.bytes_per_token() as u64;
+        let per_tok = (self.bytes_per_token() + self.widest_global_kv_bytes_per_token()) as u64;
         let rec = self.recurrent_bytes() as u64;
         let fixed = base_allocated + rec * (1 + checkpoints as u64);
         ensure!(
@@ -263,7 +317,11 @@ impl Inkling2Model {
         );
         let room = limit - fixed;
         let max_toks = if per_tok > 0 {
-            ((room / per_tok) as usize).min(MAX_SEQ).min(self.cfg.context_length)
+            let max_cap = (room / per_tok) as usize;
+            max_cap
+                .saturating_sub(super::model::LOOKAHEAD)
+                .min(MAX_SEQ)
+                .min(self.cfg.context_length)
         } else {
             MAX_SEQ.min(self.cfg.context_length)
         };
@@ -286,8 +344,73 @@ impl LanguageModel for Inkling2Model {
         let mut model = Inkling2Model::load(ctx, path)?;
         model.memory_limit = options.memory_limit;
 
-        // Optional DSpark speculative drafter beside the GGUF or inside the native dir.
-        if options.mtp_drafts > 0
+        // Optional external DFlash2 parallel block-diffusion drafter (`--dflash2`
+        // / `LILY_DFLASH2`, e.g. `incoai/Inkling-2-Mini-DFlash2`), plus optional
+        // bundled DSpark (`mtp.safetensors`) for hybrid fallback past 2K.
+        let dflash2_dir = if options.mtp_drafts > 0 {
+            options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        if dflash2_dir.is_some() {
+            anyhow::bail!(
+                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
+            );
+        }
+        if let Some(df_dir) = &dflash2_dir {
+            let df = crate::dflash2::DFlash2Weights::load(ctx, df_dir, &model.cfg)?;
+            // Inkling 2 Mini's target attention is mostly SWA-2048, so DFlash2's
+            // 2048-token window outperforms DSpark across 1K (+17%), 4K (+28%
+            // greedy / +35% sampled), and 8K (+100% greedy / +22% sampled) while
+            // avoiding DSpark's 0.61 GB weights and per-step `inject_gpu` pass.
+            // Keep hybrid DSpark fallback opt-in (`LILY_DFLASH2_HYBRID=1`).
+            let load_hybrid_dspark = model.memory_limit.is_none()
+                && std::env::var("LILY_DFLASH2_HYBRID").is_ok_and(|v| v == "1");
+            if load_hybrid_dspark
+                && let Some(dp) = super::dspark::find_beside(path, &model.cfg)?
+            {
+                let d = super::dspark::Inkling2Dspark::load(ctx, &dp, &model.cfg)?;
+                eprintln!(
+                    "inkling2 dspark: {} ({:.2} GB, hybrid fallback)",
+                    dp.display(),
+                    d.bytes as f64 / 1e9
+                );
+                model.dspark = Some(d);
+            }
+            let q8 = crate::dflash2::dflash2_pack_q8_env();
+            let hybrid_note = if model.dspark.is_some() {
+                ", hybrid DSpark fallback enabled"
+            } else {
+                ""
+            };
+            eprintln!(
+                "inkling2 dflash2: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB{hybrid_note}) from {}",
+                df.config.num_hidden_layers,
+                df.config.block_size,
+                df.config.sliding_window,
+                if q8 { "Q8_0" } else { "BF16" },
+                df.bytes as f64 / (1024.0 * 1024.0),
+                df_dir.display(),
+            );
+            model.drafts = options
+                .mtp_drafts
+                .clamp(1, df.config.max_drafts().min(super::dspark::MAX_DRAFTS));
+            model.dflash2 = Some(Box::new(df));
+            if model.output.ty == crate::gguf::GgmlType::Bf16 {
+                // Full-resident DFlash2 prefers Q8_0 over Q4_0 for the draft LM
+                // head: `qwen_gguf::gemv_sets` runs all `m=1..=7` draft rows in
+                // one single-read INT8 G16 pass directly from BF16 `pred_hs`
+                // (~4× faster than splitting Q4_0 into two m<=4 passes) with
+                // higher logit precision. Under `--memory-limit-gb`, stay with
+                // the smaller Q4_0 copy.
+                model.draft_output = Some(if model.memory_limit.is_none() {
+                    super::native::quantize_bf16_to_q8_0(ctx, &model.output)?
+                } else {
+                    super::native::quantize_bf16_to_q4_0(ctx, &model.output)?
+                });
+            }
+        } else if options.mtp_drafts > 0
             && let Some(dp) = super::dspark::find_beside(path, &model.cfg)?
         {
             let d = super::dspark::Inkling2Dspark::load(ctx, &dp, &model.cfg)?;
@@ -301,9 +424,51 @@ impl LanguageModel for Inkling2Model {
             // When the main LM head is BF16 (~926 MB), build a compact Q4_0 copy
             // for DSpark drafting only; verification still uses exact BF16.
             if model.output.ty == crate::gguf::GgmlType::Bf16 {
-                model.draft_output =
-                    Some(super::native::quantize_bf16_to_q4_0(ctx, &model.output)?);
+                // Full-resident DFlash2 prefers Q8_0 over Q4_0 for the draft LM
+                // head: `qwen_gguf::gemv_sets` runs all `m=1..=7` draft rows in
+                // one single-read INT8 G16 pass directly from BF16 `pred_hs`
+                // (~4× faster than splitting Q4_0 into two m<=4 passes) with
+                // higher logit precision. Under `--memory-limit-gb`, stay with
+                // the smaller Q4_0 copy.
+                model.draft_output = Some(if model.memory_limit.is_none() {
+                    super::native::quantize_bf16_to_q8_0(ctx, &model.output)?
+                } else {
+                    super::native::quantize_bf16_to_q4_0(ctx, &model.output)?
+                });
             }
+        }
+
+        // Load optional ANE prefill projections for the 24 physical layers
+        // (reused across all 48 visits), respecting `--memory-limit-gb` so
+        // tight-memory loads preserve scratch and KV-cache headroom.
+        #[cfg(target_os = "linux")]
+        {
+            let checkpoints = options.session_checkpoints.unwrap_or(
+                crate::serve::CHECKPOINTS_PER_SESSION
+                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+            );
+            let max_ane_surface_bytes = model.memory_limit.map(|limit| {
+                let used = ctx.current_allocated() as u64;
+                let min_session = model.recurrent_bytes() as u64
+                    * (1 + checkpoints as u64)
+                    + 512 * model.bytes_per_token() as u64;
+                let spare = limit.saturating_sub(used.saturating_add(min_session));
+                (spare / 4).min(640 << 20)
+            });
+            model.ane = match super::ane_prefill::Inkling2AnePrefill::maybe_load(
+                ctx,
+                &model.cfg,
+                &model.layers,
+                max_ane_surface_bytes,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!(
+                        "inkling2 ane: initialization failed ({e:#}); falling back to GPU prefill"
+                    );
+                    None
+                }
+            };
         }
 
         // Fit prompt chunk size and max context under `--memory-limit-gb`.
@@ -313,32 +478,22 @@ impl LanguageModel for Inkling2Model {
                 crate::serve::CHECKPOINTS_PER_SESSION
                     + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
             );
-            let mut chosen = None;
             let start_rows = model.prefill_rows;
-            for rows in [1024, 512, 256, 128, 64, 32] {
-                if rows > start_rows {
-                    continue;
-                }
-                model.prefill_rows = rows;
-                let probe = model.new_scratch(ctx, rows)?;
-                let scratch_bytes = ctx.current_allocated().saturating_sub(before);
-                drop(probe);
-                let allocated = (before + scratch_bytes) as u64;
-                if let Ok(ctx_len) = model.fit_context(limit, allocated, checkpoints) {
-                    chosen = Some((rows, allocated, ctx_len));
-                    if ctx_len >= 8192 {
-                        break;
-                    }
-                }
-            }
-            let (rows, allocated, ctx_len) = chosen.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "inkling2: weights and scratch exceed --memory-limit-gb {:.1}",
-                    limit as f64 / (1u64 << 30) as f64
-                )
-            })?;
+            let (rows, allocated, ctx_len) = select_prefill_rows_for_limit(
+                start_rows,
+                limit,
+                |rows| {
+                    let probe = model.new_scratch(ctx, rows)?;
+                    let scratch_bytes = ctx.current_allocated().saturating_sub(before);
+                    drop(probe);
+                    Ok((before + scratch_bytes) as u64)
+                },
+                |allocated| model.fit_context(limit, allocated, checkpoints),
+            )?;
             model.prefill_rows = rows;
             model.fitted_context = Some(ctx_len);
+            model.acquire_reserve =
+                Some(model.session_peak(capacity_cap(ctx_len), checkpoints));
             eprintln!(
                 "inkling2: --memory-limit-gb {:.1} ({:.2} GB) leaves {:.2} GB after {:.2} GB weights+scratch: \
                  up to {ctx_len} tokens ({checkpoints} snapshots), prompt runs of {rows} rows",
@@ -374,6 +529,10 @@ impl LanguageModel for Inkling2Model {
 
     fn memory_limit(&self) -> Option<u64> {
         self.memory_limit
+    }
+
+    fn acquire_reserve(&self) -> Option<u64> {
+        self.acquire_reserve
     }
 
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
@@ -415,26 +574,47 @@ impl LanguageModel for Inkling2Model {
             let is_last = off + chunk == tokens.len();
             scratch.stage_tokens(&tokens[off..off + chunk])?;
             let has_ds = self.dspark.is_some();
+            let df_aux =
+                scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_prefill, 0usize, chunk));
+            self.forward_rows_prefill_with_aux(
+                ctx,
+                state,
+                scratch,
+                chunk,
+                false,
+                is_last && draw.is_some(),
+                has_ds,
+                df_aux,
+            )?;
+            if let (Some(df), Some(dst), Some(dsc)) =
+                (&self.dflash2, &state.dflash2, &scratch.dflash2)
             {
                 let cp = ctx.begin_concurrent()?;
-                self.encode_forward_rows(
+                df.materialize_ctx(
                     ctx,
                     &cp,
-                    state,
-                    scratch,
+                    dst,
+                    dsc,
+                    &dsc.aux_prefill,
                     chunk,
-                    None,
-                    false,
-                    is_last && draw.is_some(),
-                    has_ds,
-                    false,
+                    crate::kernels::Arg::Const(chunk),
+                    state.pos,
+                    0,
+                    &scratch.dflash2_dequant,
                 )?;
                 cp.commit_wait()?;
             }
             if let (Some(ds), Some(ds_state), Some(cap_buf)) =
                 (&self.dspark, &mut state.dspark, &scratch.dspark_cap)
             {
-                ds.inject_gpu(ctx, ds_state, cap_buf, scratch.max_rows, chunk, state.pos)?;
+                ds.inject_gpu(
+                    ctx,
+                    ds_state,
+                    cap_buf,
+                    scratch.max_rows,
+                    chunk,
+                    state.pos,
+                )?;
             }
             state.pos += chunk;
             off += chunk;
@@ -479,7 +659,8 @@ impl LanguageModel for Inkling2Model {
         #[cfg(target_os = "linux")]
         cp.set_short();
         let tok_in = scratch.next_token.view(slot_in, &[1])?;
-        self.encode_forward_rows(
+        let df_aux = scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, 1));
+        self.encode_forward_rows_dyn_with_aux(
             ctx,
             &cp,
             state,
@@ -490,7 +671,25 @@ impl LanguageModel for Inkling2Model {
             true,
             false,
             false,
+            None,
+            df_aux,
         )?;
+        if let (Some(df), Some(dst), Some(dsc)) =
+            (&self.dflash2, &state.dflash2, &scratch.dflash2)
+        {
+            df.materialize_ctx(
+                ctx,
+                &cp,
+                dst,
+                dsc,
+                &dsc.aux_verify,
+                1,
+                crate::kernels::Arg::Const(1),
+                state.pos,
+                0,
+                &scratch.dflash2_dequant,
+            )?;
+        }
         cp.memory_barrier()?;
         let out = scratch.next_token.view(slot_out, &[1])?;
         sample_f32(
@@ -506,7 +705,52 @@ impl LanguageModel for Inkling2Model {
     }
 
     fn max_drafts(&self) -> usize {
-        if self.dspark.is_some() { self.drafts } else { 0 }
+        if self.dspark.is_some() || self.dflash2.is_some() { self.drafts } else { 0 }
+    }
+
+    fn reset_draft_rng(&self, state: &mut Inkling2State) {
+        if let Some(d) = &state.dflash2 {
+            d.reset_rng();
+        }
+        if let Some(h) = &mut state.hybrid {
+            h.reset_for_generation();
+        }
+        state.last_draft_dflash2 = state.use_dflash2();
+        state.last_verified_dflash2 = state.last_draft_dflash2;
+        state.last_dflash2_drafts.clear();
+    }
+
+    fn self_gating_drafts(&self, state: &Inkling2State, _drafts: usize) -> bool {
+        state.use_dflash2()
+            && std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0")
+    }
+
+    fn observe_spec_step(
+        &self,
+        state: &mut Inkling2State,
+        max_drafts: usize,
+        proposed: usize,
+        accepted: usize,
+        step_ms: f64,
+        from_copy: bool,
+    ) {
+        let Some(h) = &mut state.hybrid else {
+            return;
+        };
+        let verified_kind = if state.last_verified_dflash2 {
+            crate::dflash2::DrafterKind::DFlash2
+        } else {
+            crate::dflash2::DrafterKind::Mtp
+        };
+        h.observe(
+            state.pos,
+            verified_kind,
+            max_drafts,
+            proposed,
+            accepted,
+            step_ms,
+            from_copy,
+        );
     }
 
     fn draft_initial(
@@ -516,9 +760,39 @@ impl LanguageModel for Inkling2Model {
         scratch: &mut Scratch,
         first: u32,
         drafts: usize,
-        _params: &SamplingParams,
+        params: &SamplingParams,
         _step0: usize,
     ) -> Result<Vec<u32>> {
+        if drafts == 0 {
+            state.last_dflash2_drafts.clear();
+            return Ok(Vec::new());
+        }
+        let use_df2 = state.use_dflash2();
+        state.last_draft_dflash2 = use_df2;
+        if use_df2 {
+            let (Some(df), Some(dst), Some(dsc), Some(vs)) =
+                (&self.dflash2, &state.dflash2, &scratch.dflash2, &scratch.verify)
+            else {
+                return Ok(Vec::new());
+            };
+            check_tokens(&[first], self.cfg.vocab_unpadded)?;
+            let limit = drafts.min(df.config.max_drafts()).min(vs.max_rows - 1);
+            let attn_len = df.config.attn_block_len(limit);
+            let mut block_ids = vec![df.config.mask_token_id; attn_len];
+            block_ids[0] = first;
+            dsc.block_ids
+                .view(0, &[attn_len])?
+                .write_bytes(bytemuck::cast_slice(&block_ids))?;
+            let rng_step = dst.next_rng_step(limit);
+            let cp = ctx.begin_concurrent()?;
+            #[cfg(target_os = "linux")]
+            cp.set_short();
+            self.encode_dflash2_draft(
+                ctx, &cp, dst, dsc, scratch, vs, state.pos, limit, params, rng_step,
+            )?;
+            cp.commit_wait()?;
+            return self.collect_dflash2_proposals(state, vs, limit);
+        }
         let (Some(ds), Some(ds_state)) = (&self.dspark, &state.dspark) else {
             return Ok(Vec::new());
         };
@@ -588,17 +862,25 @@ impl LanguageModel for Inkling2Model {
         // Update cached GPU short-conv rollback pointer table if session buffers changed.
         let n_entries = state.slots.len() * 4;
         let max_hist_floats = self.cfg.hidden.max(
-            (0..self.cfg.n_phys).map(|p| self.cfg.kv_width(p)).max().unwrap_or(self.cfg.hidden),
+            (0..self.cfg.n_phys)
+                .map(|p| self.cfg.kv_width(p))
+                .max()
+                .unwrap_or(self.cfg.hidden),
         ) * (self.cfg.sconv_l_cache - 1);
         {
             let vs_mut = scratch
                 .verify
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
-            ensure!(rows <= vs_mut.max_rows, "verify rows {rows} > {}", vs_mut.max_rows);
+            ensure!(
+                rows <= vs_mut.max_rows,
+                "verify rows {rows} > {}",
+                vs_mut.max_rows
+            );
             let cur_key = (
                 state.id,
-                vs_mut.trace[0][0].buffer().address() + vs_mut.trace[0][0].binding().1 as u64,
+                vs_mut.trace[0][0].buffer().address()
+                    + vs_mut.trace[0][0].binding().1 as u64,
             );
             if vs_mut.rb_key != cur_key {
                 let mut entries: Vec<u64> = Vec::with_capacity(n_entries * 3);
@@ -613,8 +895,10 @@ impl LanguageModel for Inkling2Model {
                         (&tr[3], &sc_slot.ffn_hist, h_c),
                     ];
                     for (t_src, h_dst, c_dim) in pairs {
-                        entries.push(t_src.buffer().address() + t_src.binding().1 as u64);
-                        entries.push(h_dst.buffer().address() + h_dst.binding().1 as u64);
+                        entries
+                            .push(t_src.buffer().address() + t_src.binding().1 as u64);
+                        entries
+                            .push(h_dst.buffer().address() + h_dst.binding().1 as u64);
                         entries.push(c_dim);
                     }
                 }
@@ -628,18 +912,32 @@ impl LanguageModel for Inkling2Model {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
 
-        let can_fast_spec = next_drafts > 0
+        let can_fast_spec = self.dflash2.is_none()
+            && next_drafts > 0
             && self.dspark.as_ref().is_some_and(|ds| ds.cfg.head_dim == 128)
             && state.dspark.is_some()
             && scratch.dspark_cap.is_some();
-        let greedy = params.is_greedy() && !params.uses_penalties();
+        let no_penalties = !params.uses_penalties();
+        let use_df2_spec = !params.is_greedy()
+            && !params.uses_penalties()
+            && state.last_draft_dflash2
+            && !drafts.is_empty()
+            && drafts.len() <= state.last_dflash2_drafts.len()
+            && drafts == &state.last_dflash2_drafts[..drafts.len()];
         let can_dyn = can_fast_spec
-            && greedy
+            && no_penalties
             && self.can_use_dyn_pos_verify(ctx, state, rows, pos_before);
 
+        let greedy = params.is_greedy() && no_penalties;
         scratch.stage_tokens(&tokens)?;
         if can_dyn {
             vs.pos_gpu.write_bytes(bytemuck::cast_slice(&[pos_before as u32]))?;
+            if !greedy {
+                let steps: Vec<u32> = (0..rows).map(|r| (step0 + r) as u32).collect();
+                vs.step_gpu
+                    .view(0, &[rows])?
+                    .write_bytes(bytemuck::cast_slice(&steps))?;
+            }
         }
 
         #[cfg(target_os = "linux")]
@@ -648,6 +946,9 @@ impl LanguageModel for Inkling2Model {
                 .layers
                 .iter()
                 .any(|l| l.attn_rel_bias.ty == crate::gguf::GgmlType::F32);
+
+        #[cfg(target_os = "linux")]
+        let cur_sample_key = super::model::VerifySampleKey::from_params(params);
 
         #[cfg(target_os = "linux")]
         let (cur_rb_key, cur_kv_key, cur_global_grid, cur_swa_grid, cur_dspark_grids) = {
@@ -688,6 +989,7 @@ impl LanguageModel for Inkling2Model {
                 Some(a)
                     if a.rows == rows
                         && a.next_drafts == next_drafts
+                        && a.sample_key == cur_sample_key
                         && a.rb_key == cur_rb_key
                         && a.kv_key == cur_kv_key
                         && a.global_grid == cur_global_grid
@@ -735,6 +1037,7 @@ impl LanguageModel for Inkling2Model {
                     next_drafts,
                     can_fast_spec,
                     can_dyn,
+                    use_df2_spec,
                     n_entries,
                     max_hist_floats,
                 )?;
@@ -775,6 +1078,7 @@ impl LanguageModel for Inkling2Model {
                     next_drafts,
                     true,
                     true,
+                    false,
                     n_entries,
                     max_hist_floats,
                 )?;
@@ -799,6 +1103,7 @@ impl LanguageModel for Inkling2Model {
                         pass: detached,
                         rows,
                         next_drafts,
+                        sample_key: cur_sample_key,
                         rb_key: cur_rb_key,
                         kv_key: cur_kv_key,
                         global_grid: next_global_grid,
@@ -817,11 +1122,8 @@ impl LanguageModel for Inkling2Model {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
         let draws = vs.draws_gpu.to_u32()?[..rows].to_vec();
-        let spec_fast_accepted = if can_fast_spec {
-            Some(vs.spec_meta.to_u32()?[0] as usize)
-        } else {
-            None
-        };
+        let spec_fast_accepted =
+            if can_fast_spec { Some(vs.spec_meta.to_u32()?[0] as usize) } else { None };
 
         if let Some(vs_mut) = scratch.verify.as_mut() {
             vs_mut.pending = Some(super::model::VerifyPending {
@@ -830,6 +1132,9 @@ impl LanguageModel for Inkling2Model {
                 draws: draws.clone(),
                 next_drafts,
                 spec_fast_accepted,
+                verified_dflash2: state.last_draft_dflash2,
+                params: *params,
+                step0,
             });
         }
         state.pos = pos_before + rows;
@@ -852,7 +1157,13 @@ impl LanguageModel for Inkling2Model {
             .and_then(|v| v.pending.take())
             .ok_or_else(|| anyhow::anyhow!("finish_speculation without verify"))?;
         let kept = 1 + accepted;
-        ensure!(kept <= pending.rows, "finish_speculation kept {kept} > {}", pending.rows);
+        ensure!(
+            kept <= pending.rows,
+            "finish_speculation kept {kept} > {}",
+            pending.rows
+        );
+        state.last_verified_dflash2 = pending.verified_dflash2;
+        state.last_dflash2_drafts.clear();
 
         // Fast path: `verify()` already ran GPU rollback, DSpark inject, and DSpark propose
         // inside its single command buffer for this exact `accepted` count!
@@ -890,69 +1201,150 @@ impl LanguageModel for Inkling2Model {
             }
         }
         state.pos = pending.pos_before + kept;
+        for &token in &pending.draws[accepted + 1..] {
+            scratch.sampler.uncount(token);
+        }
 
-        // Inject accepted target features into DSpark GPU KV + propose next drafts
-        // ALL IN ONE SINGLE GPU COMMAND BUFFER (zero CPU round-trips!).
-        if let (Some(ds), Some(ds_state), Some(cap_buf)) =
-            (&self.dspark, &mut state.dspark, &scratch.dspark_cap)
-        {
+        let use_df2 = state.use_dflash2();
+        state.last_draft_dflash2 = use_df2;
+        let has_df2 = self.dflash2.is_some()
+            && state.dflash2.is_some()
+            && scratch.dflash2.is_some();
+        let has_ds = self.dspark.is_some()
+            && state.dspark.is_some()
+            && scratch.dspark_cap.is_some();
+        let do_propose = propose && pending.next_drafts > 0;
+        if let Some(ds_state) = &mut state.dspark {
             ds_state.ensure_capacity(ctx, pending.pos_before + kept)?;
-            let do_propose = propose && pending.next_drafts > 0;
-            if do_propose {
-                let anchor = pending.draws[accepted];
-                check_tokens(&[anchor], self.cfg.vocab_unpadded)?;
+        }
+        let mut df2_limit = 0usize;
+        if do_propose {
+            let anchor = pending.draws[accepted];
+            check_tokens(&[anchor], self.cfg.vocab_unpadded)?;
+            if use_df2 && has_df2 {
+                let df = self.dflash2.as_ref().expect("checked");
+                let dsc = scratch.dflash2.as_ref().expect("checked");
+                let vs = scratch
+                    .verify
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
+                df2_limit = pending
+                    .next_drafts
+                    .min(df.config.max_drafts())
+                    .min(vs.max_rows - 1);
+                let attn_len = df.config.attn_block_len(df2_limit);
+                let mut block_ids = vec![df.config.mask_token_id; attn_len];
+                block_ids[0] = anchor;
+                dsc.block_ids
+                    .view(0, &[attn_len])?
+                    .write_bytes(bytemuck::cast_slice(&block_ids))?;
+            } else if has_ds {
+                let ds = self.dspark.as_ref().expect("checked");
                 scratch.stage_tokens(&[anchor])?;
                 ds.prepare_propose(anchor)?;
             }
+        }
+
+        let ds_drafts = if self.dflash2.is_some() {
+            pending.next_drafts.min(4)
+        } else {
+            pending.next_drafts
+        };
+        if has_df2 || has_ds {
             let cp = ctx.begin_concurrent()?;
             #[cfg(target_os = "linux")]
             cp.set_short();
-            ds.encode_inject(
-                ctx,
-                &cp,
-                ds_state,
-                cap_buf,
-                scratch.max_rows,
-                kept,
-                pending.pos_before,
-            )?;
-            if do_propose {
-                cp.memory_barrier()?;
-                let anchor_embd = scratch.logits_raw.view(0, &[self.cfg.hidden])?;
-                crate::kernels::inkling2::embed(
+            if let (Some(df), Some(dst), Some(dsc)) =
+                (&self.dflash2, &state.dflash2, &scratch.dflash2)
+            {
+                df.materialize_ctx(
                     ctx,
                     &cp,
-                    &scratch.ids,
-                    &self.tok_embd,
-                    &anchor_embd,
-                    1,
+                    dst,
+                    dsc,
+                    &dsc.aux_verify,
+                    kept,
+                    crate::kernels::Arg::Const(kept),
+                    pending.pos_before,
+                    0,
+                    &scratch.dflash2_dequant,
                 )?;
-                cp.memory_barrier()?;
-                crate::kernels::inkling2::rms_norm(
-                    ctx,
-                    &cp,
-                    &anchor_embd,
-                    Some(&self.tok_norm),
-                    &anchor_embd,
-                    1,
-                    self.cfg.hidden,
-                    self.cfg.rms_eps,
-                )?;
-                cp.memory_barrier()?;
-                ds.encode_propose(
+            }
+            if let (Some(ds), Some(ds_state), Some(cap_buf)) =
+                (&self.dspark, &mut state.dspark, &scratch.dspark_cap)
+            {
+                ds.encode_inject(
                     ctx,
                     &cp,
                     ds_state,
-                    &anchor_embd,
-                    self.draft_output_head(),
-                    self.cfg.vocab_unpadded,
-                    state.pos,
-                    pending.next_drafts,
+                    cap_buf,
+                    scratch.max_rows,
+                    kept,
+                    pending.pos_before,
                 )?;
+            }
+            if do_propose {
+                if use_df2 && df2_limit > 0 {
+                    let dst = state.dflash2.as_ref().expect("checked");
+                    let dsc = scratch.dflash2.as_ref().expect("checked");
+                    let vs = scratch.verify.as_ref().expect("checked");
+                    let rng_step = dst.next_rng_step(df2_limit);
+                    self.encode_dflash2_draft(
+                        ctx,
+                        &cp,
+                        dst,
+                        dsc,
+                        scratch,
+                        vs,
+                        state.pos,
+                        df2_limit,
+                        &pending.params,
+                        rng_step,
+                    )?;
+                } else if let (Some(ds), Some(ds_state)) = (&self.dspark, &state.dspark)
+                {
+                    cp.memory_barrier()?;
+                    let anchor_embd = scratch.logits_raw.view(0, &[self.cfg.hidden])?;
+                    crate::kernels::inkling2::embed(
+                        ctx,
+                        &cp,
+                        &scratch.ids,
+                        &self.tok_embd,
+                        &anchor_embd,
+                        1,
+                    )?;
+                    cp.memory_barrier()?;
+                    crate::kernels::inkling2::rms_norm(
+                        ctx,
+                        &cp,
+                        &anchor_embd,
+                        Some(&self.tok_norm),
+                        &anchor_embd,
+                        1,
+                        self.cfg.hidden,
+                        self.cfg.rms_eps,
+                    )?;
+                    cp.memory_barrier()?;
+                    ds.encode_propose(
+                        ctx,
+                        &cp,
+                        ds_state,
+                        &anchor_embd,
+                        self.draft_output_head(),
+                        self.cfg.vocab_unpadded,
+                        state.pos,
+                        ds_drafts,
+                    )?;
+                }
             }
             cp.commit_wait()?;
             if do_propose {
-                return ds.read_drafts(pending.next_drafts);
+                if use_df2 && df2_limit > 0 {
+                    let vs = scratch.verify.as_ref().expect("checked");
+                    return self.collect_dflash2_proposals(state, vs, df2_limit);
+                } else if let Some(ds) = &self.dspark {
+                    return ds.read_drafts(ds_drafts);
+                }
             }
         }
         Ok(Vec::new())
@@ -960,6 +1352,39 @@ impl LanguageModel for Inkling2Model {
 }
 
 impl Inkling2Model {
+    fn collect_dflash2_proposals(
+        &self,
+        state: &mut Inkling2State,
+        vs: &super::model::VerifyScratch,
+        limit: usize,
+    ) -> Result<Vec<u32>> {
+        if limit == 0 {
+            state.last_dflash2_drafts.clear();
+            return Ok(Vec::new());
+        }
+        let ids = vs.dflash2_tokens.to_u32()?;
+        let probs = vs.dflash2_probs.to_f32()?;
+        let raw = ids[..limit].to_vec();
+        let gate_on = std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0");
+        let kept = if gate_on {
+            // Inkling 2 Mini's looped grouped-MoE + BQ=8 Split-K verify has a
+            // flatter marginal cost per extra draft (~0.07× base step) than
+            // 256-expert MoE models (~0.16×), so use a calibrated slope.
+            crate::dflash2::gate_dflash2_proposals_with_cost(
+                raw,
+                &probs[..limit],
+                1.07,
+                0.07,
+                false,
+            )
+        } else {
+            raw
+        };
+        state.last_dflash2_drafts.clear();
+        state.last_dflash2_drafts.extend_from_slice(&kept);
+        Ok(kept)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_verify_body(
         &self,
@@ -975,11 +1400,14 @@ impl Inkling2Model {
         next_drafts: usize,
         can_fast_spec: bool,
         use_dyn_pos: bool,
+        use_spec: bool,
         n_entries: usize,
         max_hist_floats: usize,
     ) -> Result<()> {
         let pos_gpu = use_dyn_pos.then_some((&vs.pos_gpu, pos_est));
-        self.encode_forward_rows_dyn(
+        let df_aux =
+            scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, rows));
+        self.encode_forward_rows_dyn_with_aux(
             ctx,
             cp,
             state,
@@ -991,6 +1419,7 @@ impl Inkling2Model {
             self.dspark.is_some(),
             true,
             pos_gpu,
+            df_aux,
         )?;
         cp.memory_barrier()?;
         let vocab = self.cfg.vocab_unpadded;
@@ -1009,7 +1438,43 @@ impl Inkling2Model {
             for r in 0..rows {
                 let row_logits = vs.logits.view(r * vocab, &[vocab])?;
                 let out = vs.draws_gpu.view(r, &[1])?;
-                sample_f32(ctx, cp, &row_logits, &scratch.sampler, params, step0 + r, &out)?;
+                if use_spec && r + 1 < rows {
+                    let dist = vs.draft_dists.slot(r)?;
+                    let draft_tok = scratch.ids.view(1 + r, &[1])?;
+                    sample_spec_f32(
+                        ctx,
+                        cp,
+                        &row_logits,
+                        &scratch.sampler,
+                        params,
+                        step0 + r,
+                        &dist,
+                        &draft_tok,
+                        &out,
+                    )?;
+                } else if use_dyn_pos {
+                    let step_slot = vs.step_gpu.view(r, &[1])?;
+                    let (sb, so) = step_slot.binding();
+                    sample_f32_dyn(
+                        ctx,
+                        cp,
+                        &row_logits,
+                        &scratch.sampler,
+                        params,
+                        crate::metal::Param::Gpu(sb, so),
+                        &out,
+                    )?;
+                } else {
+                    sample_f32(
+                        ctx,
+                        cp,
+                        &row_logits,
+                        &scratch.sampler,
+                        params,
+                        step0 + r,
+                        &out,
+                    )?;
+                }
                 if r + 1 < rows {
                     cp.memory_barrier()?;
                 }
@@ -1096,5 +1561,116 @@ impl Inkling2Model {
             )?;
         }
         Ok(())
+    }
+}
+
+fn is_out_of_device_memory(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let msg = cause.to_string();
+        msg.contains("ERROR_OUT_OF_DEVICE_MEMORY")
+            || msg.contains("ERROR_OUT_OF_HOST_MEMORY")
+            || msg.contains("failed to allocate")
+    })
+}
+
+fn select_prefill_rows_for_limit<FProbe, FFit>(
+    start_rows: usize,
+    limit: u64,
+    mut probe_allocated: FProbe,
+    mut fit_context: FFit,
+) -> Result<(usize, u64, usize)>
+where
+    FProbe: FnMut(usize) -> Result<u64>,
+    FFit: FnMut(u64) -> Result<usize>,
+{
+    let mut chosen = None;
+    let mut last_oom = None;
+    for rows in [1024, 512, 256, 128, 64, 32] {
+        if rows > start_rows {
+            continue;
+        }
+        let allocated = match probe_allocated(rows) {
+            Ok(bytes) => bytes,
+            Err(err) if is_out_of_device_memory(&err) => {
+                last_oom = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        if let Ok(ctx_len) = fit_context(allocated) {
+            chosen = Some((rows, allocated, ctx_len));
+            if ctx_len >= 8192 {
+                break;
+            }
+        }
+    }
+    if let Some(found) = chosen {
+        return Ok(found);
+    }
+    if let Some(err) = last_oom {
+        return Err(err.context(format!(
+            "inkling2: weights and scratch exceed --memory-limit-gb {:.1}",
+            limit as f64 / (1u64 << 30) as f64
+        )));
+    }
+    anyhow::bail!(
+        "inkling2: weights and scratch exceed --memory-limit-gb {:.1}",
+        limit as f64 / (1u64 << 30) as f64
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_prefill_rows_steps_down_on_out_of_device_memory() {
+        let mut tried = Vec::new();
+        let (rows, alloc, ctx_len) = select_prefill_rows_for_limit(
+            1024,
+            24u64 << 30,
+            |r| {
+                tried.push(r);
+                if r > 256 {
+                    anyhow::bail!(
+                        "failed to allocate {r}-row scratch buffer: ERROR_OUT_OF_DEVICE_MEMORY"
+                    );
+                }
+                Ok(20u64 << 30)
+            },
+            |_alloc| Ok(32768),
+        )
+        .expect("should step down past OOM probes to 256");
+        assert_eq!(tried, vec![1024, 512, 256]);
+        assert_eq!((rows, alloc, ctx_len), (256, 20u64 << 30, 32768));
+    }
+
+    #[test]
+    fn select_prefill_rows_propagates_non_oom_probe_errors() {
+        let err = select_prefill_rows_for_limit(
+            1024,
+            24u64 << 30,
+            |_r| anyhow::bail!("unexpected pipeline init failure"),
+            |_alloc| Ok(32768),
+        )
+        .expect_err("non-OOM probe error should not be swallowed");
+        assert!(err.to_string().contains("unexpected pipeline init failure"));
+    }
+
+    #[test]
+    fn select_prefill_rows_reports_error_when_all_candidates_oom() {
+        let mut tried = Vec::new();
+        let err = select_prefill_rows_for_limit(
+            1024,
+            20u64 << 30,
+            |r| {
+                tried.push(r);
+                anyhow::bail!("failed to allocate buffer: ERROR_OUT_OF_DEVICE_MEMORY");
+            },
+            |_alloc| Ok(8192),
+        )
+        .expect_err("all candidates OOM should fail");
+        assert_eq!(tried, vec![1024, 512, 256, 128, 64, 32]);
+        assert!(format!("{err:#}").contains("ERROR_OUT_OF_DEVICE_MEMORY"));
     }
 }

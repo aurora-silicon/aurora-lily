@@ -255,3 +255,94 @@ fn build_sections_rejects_bad_magic_and_missing_kernel_binding() {
     let err = build_sections_from_hwx(&unbound).unwrap_err();
     assert!(format!("{err:#}").contains("__KERN_0"));
 }
+
+#[test]
+fn mmap_retry_recovers_after_eagain_and_eintr() {
+    let mut attempts = 0usize;
+    let res = retry_mmap_on_eagain(
+        Duration::from_millis(200),
+        Duration::from_millis(1),
+        Duration::from_millis(4),
+        || {
+            attempts += 1;
+            match attempts {
+                1 | 2 => Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+                3 => Err(std::io::Error::from_raw_os_error(libc::EINTR)),
+                _ => Ok(0x1234usize),
+            }
+        },
+    );
+    assert_eq!(res.unwrap(), 0x1234);
+    assert_eq!(attempts, 4);
+}
+
+#[test]
+fn mmap_retry_propagates_non_retryable_error_immediately() {
+    let mut attempts = 0usize;
+    let err = retry_mmap_on_eagain::<usize, _>(
+        Duration::from_secs(1),
+        Duration::from_millis(1),
+        Duration::from_millis(4),
+        || {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+    assert_eq!(attempts, 1);
+}
+
+#[test]
+fn mmap_retry_times_out_on_persistent_eagain() {
+    let mut attempts = 0usize;
+    let err = retry_mmap_on_eagain::<usize, _>(
+        Duration::from_millis(15),
+        Duration::from_millis(1),
+        Duration::from_millis(4),
+        || {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::WouldBlock);
+    assert!(attempts >= 2);
+}
+
+#[test]
+fn hwx_kernel_resident_bytes_counts_snapshot_segments_and_aux() {
+    let hwx = build_synthetic_hwx(7, &[9, 5, 2, 1], true, true);
+    let sec = build_sections_from_hwx(&hwx).unwrap();
+    // Snapshot (<16 KiB -> 0x4000)
+    // + segments: __TEXT (0x4000), __in0 (0x4000), __out0 (0x8000),
+    //   __KERN_0 (0x4000), __DATA (0x10000) = 0x24000
+    // + 4 aux sections (4 * 0x4000 = 0x10000)
+    // = 0x38000 total; subtracting imported dma-buf surfaces (0x4000 + 0x8000)
+    // leaves 0x2c000 outside Vulkan.
+    let total = hwx_kernel_resident_bytes(&hwx, &sec).unwrap();
+    assert_eq!(total, 0x38000);
+    assert_eq!(total.saturating_sub(0x4000 + 0x8000), 0x2c000);
+
+    // An unmapped __PAGEZERO guard segment must not add to the estimate.
+    let mut with_pz = Vec::new();
+    let ncmds = read_u32_le(&hwx, 0x10).unwrap();
+    let sizeofcmds = read_u32_le(&hwx, 0x14).unwrap() as usize;
+    with_pz.extend_from_slice(&hwx[..32]);
+    put_u32_le(&mut with_pz, 0x10, ncmds + 1);
+    put_u32_le(&mut with_pz, 0x14, (sizeofcmds + 72) as u32);
+    // Insert a 72-byte __PAGEZERO LC_SEGMENT_64 (nsects=0, vmsize=0x4000).
+    push_u32(&mut with_pz, HWX_LC_SEGMENT_64);
+    push_u32(&mut with_pz, 72);
+    push_fixed_str(&mut with_pz, "__PAGEZERO", 16);
+    push_u64(&mut with_pz, 0);
+    push_u64(&mut with_pz, 0x4000);
+    push_u64(&mut with_pz, 0);
+    push_u64(&mut with_pz, 0);
+    push_u32(&mut with_pz, 0);
+    push_u32(&mut with_pz, 0);
+    push_u32(&mut with_pz, 0);
+    push_u32(&mut with_pz, 0);
+    with_pz.extend_from_slice(&hwx[32..]);
+    assert_eq!(hwx_kernel_resident_bytes(&with_pz, &sec).unwrap(), total);
+}

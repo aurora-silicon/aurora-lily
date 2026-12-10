@@ -192,10 +192,11 @@ fn semantics_the_graph_lacks_are_refused() {
         ("gemma4.rope.scaling.type", Value::Str("yarn".into())),
         ("gemma4.rope.scaling.factor", Value::F32(4.0)),
         ("gemma4.attention.scale", Value::F32(0.1)),
-        ("gemma4.embedding_length_per_layer_input", Value::U32(256)),
-        ("gemma4.attention.shared_kv_layers", Value::U32(10)),
         ("gemma4.expert_weights_scale", Value::F32(2.5)),
         ("gemma4.expert_gating_func", Value::U32(2)),
+        // Unsupported PLE width (not a multiple of 256) and shared KV >= block_count.
+        ("gemma4.embedding_length_per_layer_input", Value::U32(128)),
+        ("gemma4.attention.shared_kv_layers", Value::U32(30)),
     ] {
         let e = err(&with(k, v), VOCAB);
         assert!(e.contains(k.trim_start_matches("gemma4.")), "{k}: {e}");
@@ -210,6 +211,54 @@ fn semantics_the_graph_lacks_are_refused() {
     ] {
         assert!(Config::from_metadata(&with(k, v), VOCAB).is_ok(), "{k}");
     }
+}
+
+#[test]
+fn e4b_dense_ple_shared_kv_header_parses() {
+    let mut m = BTreeMap::new();
+    let mut put = |k: &str, v: Value| {
+        m.insert(k.to_string(), v);
+    };
+    put("general.architecture", Value::Str("gemma4".into()));
+    for (k, v) in [
+        ("block_count", 42u32),
+        ("context_length", 131072),
+        ("embedding_length", 2560),
+        ("feed_forward_length", 10240),
+        ("attention.head_count", 8),
+        ("attention.head_count_kv", 2),
+        ("attention.key_length", 512),
+        ("attention.value_length", 512),
+        ("attention.key_length_swa", 256),
+        ("attention.value_length_swa", 256),
+        ("attention.sliding_window", 512),
+        ("attention.shared_kv_layers", 18),
+        ("embedding_length_per_layer_input", 256),
+        ("rope.dimension_count", 512),
+        ("rope.dimension_count_swa", 256),
+    ] {
+        put(&format!("gemma4.{k}"), Value::U32(v));
+    }
+    put("gemma4.rope.freq_base", Value::F32(1e6));
+    put("gemma4.rope.freq_base_swa", Value::F32(1e4));
+    put("gemma4.attention.layer_norm_rms_epsilon", Value::F32(1e-6));
+    put("gemma4.final_logit_softcapping", Value::F32(30.0));
+    put(
+        "gemma4.attention.sliding_window_pattern",
+        Value::Array((0..42).map(|il| Value::Bool(il % 6 != 5)).collect()),
+    );
+    put("tokenizer.ggml.bos_token_id", Value::U32(2));
+    put("tokenizer.ggml.eos_token_id", Value::U32(1));
+    let c = Config::from_metadata(&m, VOCAB).unwrap();
+    let want = Config::gemma4_e4b();
+    assert_eq!(format!("{c:?}"), format!("{want:?}"));
+    assert!(!c.is_moe());
+    assert!(c.has_ple());
+    assert_eq!(c.n_kv_layers(), 24);
+    assert!(!c.vision_non_causal());
+    assert_eq!(c.kv_source[24], 22);
+    assert_eq!(c.kv_source[29], 23);
+    assert_eq!(c.kv_source[41], 23);
 }
 
 /// The published files' global layers keep 64 of 256 RoPE pairs in their

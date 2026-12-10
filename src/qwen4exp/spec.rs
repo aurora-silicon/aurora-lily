@@ -38,7 +38,9 @@ use anyhow::{Result, ensure};
 
 use crate::engine::DecodeStateApi;
 use crate::kernels::elementwise::copy_words;
-use crate::kernels::gdn::{GDN_HEAD_DIM, conv_window_rollback};
+use crate::kernels::gdn::{
+    GDN_HEAD_DIM, conv_window_rollback, conv_window_rollback_if_lt,
+};
 use crate::kernels::sample::{
     SamplingParams, draft_params, draft_step, sample_draft_f32, sample_draft_prob_f32,
 };
@@ -78,9 +80,9 @@ static DRAFT_GPU_END: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None
 /// greedy output is unchanged; under a sampler, speculative sampling still
 /// draws from the trunk's distribution, but with other proposals a given
 /// seed may draw other tokens.
-pub(super) const DRAFT_LOW_ROWS: usize = 98_304;
-pub(super) const DRAFT_SPECIAL_FROM: usize = 248_044;
-pub(super) const QWEN38_VOCAB: usize = 248_320;
+pub(crate) const DRAFT_LOW_ROWS: usize = 98_304;
+pub(crate) const DRAFT_SPECIAL_FROM: usize = 248_044;
+pub(crate) const QWEN38_VOCAB: usize = 248_320;
 /// Positions after a fed token outside the narrow head during which drafts
 /// take the whole LM head: text in another script keeps drafting at full
 /// acceptance.
@@ -92,7 +94,7 @@ pub(super) fn has_narrow_head(cfg: &super::config::Qwen4ExpConfig) -> bool {
 }
 
 /// `LILY_DRAFT_HEAD=full`: the draft head always takes the whole LM head.
-pub(super) fn narrow_head_env() -> bool {
+pub(crate) fn narrow_head_env() -> bool {
     !std::env::var("LILY_DRAFT_HEAD").is_ok_and(|v| v == "full")
 }
 
@@ -152,7 +154,8 @@ impl DraftVocab {
 /// step verifying fewer rows may draw other tokens for a given seed. Chosen
 /// on logged (confidence, accepted) steps of both checkpoints over prose,
 /// code and Italian, 2026-11-15 (`lily-wt/night/q38.md`).
-const DRAFT_MIN_PROB: [f32; MAX_DRAFTS] = [0.0, 0.4, 0.3];
+const DRAFT_MIN_PROB: [f32; MAX_DRAFTS] =
+    [0.0, 0.4, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3];
 
 /// `LILY_DRAFT_GATE=0` verifies every proposal. Linux only: the confidence
 /// kernels exist only in GLSL.
@@ -161,13 +164,23 @@ pub(super) fn draft_gate_env() -> bool {
         && std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0")
 }
 
-/// The proposals the gate keeps of `tokens` drawn with `probs`.
+/// The proposals the gate keeps of `tokens` drawn with `probs` (MTP head).
 fn gate_proposals(mut tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
     let keep =
         probs.iter().zip(DRAFT_MIN_PROB).take_while(|(p, min)| **p >= *min).count();
     tokens.truncate(keep);
     tokens
 }
+
+/// Optimal per-step verify truncation for DFlash2 using cumulative selector
+/// confidence `cum_p[j] = prod_{i<=j} (0.85 * probs[i])` against the measured
+/// linear verify cost `1 + 0.16 * k` (`m = 2..=6` on M5 Max Qwen4: 15.3, 17.4,
+/// 19.5, 21.9, 24.0 ms). Unlike MTP's full-vocab softmax, DFlash2's selector
+/// normalizes over the top-K candidates (`K = 16`), so the `0.85` calibration
+/// factor maps top-K peakedness to expected target acceptance while cumulative
+/// probability accounts for chain rejection before slot `j`.
+#[cfg(test)]
+use super::dflash2::gate_dflash2_proposals;
 
 /// Proposal `i`'s draw from the head's `logits` into the spec scratch, with
 /// its probability when the step is `gated`.
@@ -256,18 +269,51 @@ pub(super) struct VerifyAhead {
 pub(super) struct SpecAhead {
     /// The sampling and the draw index of the verify pass in flight.
     drawn: Option<(SamplingParams, usize)>,
-    verify: Option<VerifyAhead>,
+    verify: Vec<VerifyAhead>,
 }
 
 impl Qwen4ExpModel {
     /// Whether the draft gate drops proposals ([`DRAFT_MIN_PROB`]): on lily's
     /// own checkpoints and on non-matrix-unit G16 GGUF kernels, whose verify
-    /// passes of one to four rows compute every row bit-identically (the gate
-    /// leaves greedy output unchanged). Disabled on legacy GGUF GEMVs whose
-    /// per-row-count rounding can differ across `m = 1..=4`.
-    fn draft_gated(&self) -> bool {
+    /// passes compute every row bit-identically (the gate leaves greedy output
+    /// unchanged). Extends to `1 + drafts <= GEMV_MAX_ROWS_WIDE` (`drafts <= 7`)
+    /// when every trunk layer stays on exact-F32 `m = 1..=8` kernels
+    /// (`g16_wide_row_invariant`).
+    /// `LILY_DRAFT_GATE=force` overrides this check on Linux for benchmarking.
+    /// Whether the draft gate drops proposals for the selected drafter
+    /// (`use_dflash2 = true` for DFlash2 cumulative gating, `false` for `blk.40`
+    /// MTP `DRAFT_MIN_PROB` gating).
+    /// `LILY_DRAFT_GATE=force` overrides this check on Linux for benchmarking.
+    pub(super) fn draft_gated_for(&self, drafts: usize, use_dflash2: bool) -> bool {
+        if std::env::var("LILY_DRAFT_GATE").is_ok_and(|v| v == "force") {
+            return cfg!(target_os = "linux");
+        }
+        if use_dflash2 {
+            let max_rows = if self.dflash2_wide_row_invariant
+                || self.config.gguf_down_cols.is_none()
+            {
+                crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
+            } else {
+                super::model::GATED_PREFILL_ROWS
+            };
+            return self.draft_gate
+                && drafts < max_rows
+                && (self.config.gguf_down_cols.is_none()
+                    || self.g16_row_invariant
+                    || self.dflash2_wide_row_invariant);
+        }
+        let max_rows = if self.g16_wide_row_invariant {
+            crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
+        } else {
+            super::model::GATED_PREFILL_ROWS
+        };
         self.draft_gate
+            && drafts < max_rows
             && (self.config.gguf_down_cols.is_none() || self.g16_row_invariant)
+    }
+
+    fn has_drafter(&self) -> bool {
+        self.weights.mtp.is_some() || self.weights.dflash2.is_some()
     }
 
     /// Whether drafts from `state` take the draft head's whole LM head.
@@ -283,9 +329,15 @@ impl Qwen4ExpModel {
         self.draft_gate = gate && cfg!(target_os = "linux");
     }
 
-    /// Draft tokens per step, or 0 without the head.
+    /// Neural draft tokens per step (MTP or DFlash2), or 0 without a drafter.
     pub fn max_drafts(&self) -> usize {
-        if self.weights.mtp.is_some() { MAX_DRAFTS } else { 0 }
+        if self.has_drafter() { self.spec_max_drafts } else { 0 }
+    }
+
+    /// Maximum draft tokens a single `verify` pass accepts (widens to 15 on
+    /// full-resident machines for 16-row `ContextCopy` windows).
+    pub fn verify_max_drafts(&self) -> usize {
+        if self.has_drafter() { self.verify_max_drafts } else { 0 }
     }
 
     /// Makes room for a verify pass of `m` rows plus the draft pass after it.
@@ -296,7 +348,7 @@ impl Qwen4ExpModel {
         s: &mut Scratch,
         m: usize,
     ) -> Result<()> {
-        state.ensure_capacity(ctx, state.pos + m + MAX_DRAFTS)?;
+        state.ensure_capacity(ctx, state.pos + m + self.verify_max_drafts())?;
         self.ensure_prefill_scratch(ctx, s, m)
     }
 
@@ -314,21 +366,19 @@ impl Qwen4ExpModel {
         next_drafts: usize,
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
         ensure!(state.spec.is_none(), "verify while a speculative step is pending");
+        let verify_limit = self.verify_max_drafts();
         ensure!(
-            drafts.len() <= MAX_DRAFTS,
-            "{} drafts exceed {MAX_DRAFTS}",
+            drafts.len() <= verify_limit,
+            "{} drafts exceed {verify_limit}",
             drafts.len()
         );
-        ensure!(
-            s.spec.is_some() && self.weights.mtp.is_some(),
-            "verify without a draft head"
-        );
+        ensure!(s.spec.is_some() && self.has_drafter(), "verify without a draft head");
         mark("verify");
         let mut tokens = Vec::with_capacity(drafts.len() + 1);
         tokens.push(pending);
         tokens.extend_from_slice(drafts);
         let m = tokens.len();
-        let chain = next_drafts.min(MAX_DRAFTS);
+        let chain = next_drafts.min(self.max_drafts());
         // Room for this pass and the draft pass behind it (its chain rows);
         // nothing runs, so the caches can grow.
         self.ensure_room(ctx, state, s, m)?;
@@ -369,22 +419,71 @@ impl Qwen4ExpModel {
         }
         state.conv_slot = 1 - state.conv_slot;
         // The draft pass follows on the queue; the GPU reads the accepted
-        // count itself.
-        let draft = self
-            .encode_draft_selected(
-                ctx,
-                state,
-                s,
-                pos_before,
-                pending,
-                m,
-                chain,
-                params,
-                step0 + m,
-            )?
-            .commit()?;
-        mark("committed");
-        let done = committed.wait_retain_polled()?;
+        // count itself. Under paged embeddings, only break pipelining to page
+        // the exact anchor row when `draft_vocab` is already wide (active
+        // CJK/non-ASCII text outside `[0, DRAFT_LOW_ROWS) ∪ [DRAFT_SPECIAL_FROM, ..)`),
+        // keeping zero-bubble verify→draft overlap for narrow-vocab text.
+        let verified_dflash2 = state.last_draft_dflash2;
+        let drafted_dflash2 = state.use_dflash2();
+        let (done, sampled, draft) = if drafted_dflash2
+            && let (Some(df), Some(paged)) =
+                (&self.weights.dflash2, &self.weights.embed_paged)
+            && state.draft_vocab.wide(pos_before)
+        {
+            mark("committed");
+            let done = committed.wait_retain_polled()?;
+            let sampled =
+                s.spec.as_ref().expect("spec scratch").verify_tokens.to_u32()?[..m]
+                    .to_vec();
+            if chain > 0 {
+                let gpu_accepted = sampled
+                    .iter()
+                    .zip(&tokens[1..])
+                    .take_while(|(draw, draft)| draw == draft)
+                    .count();
+                let dsc = s
+                    .dflash2
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
+                let block_len = df.config.attn_block_len(chain);
+                let mut block_ids_host = vec![df.config.mask_token_id; block_len];
+                block_ids_host[0] = sampled[gpu_accepted];
+                dsc.block_ids
+                    .view(0, &[block_len])?
+                    .write_bytes(bytemuck::cast_slice(&block_ids_host))?;
+                paged.fill(
+                    &block_ids_host,
+                    &dsc.x.view(0, &[block_len, self.config.hidden_size])?,
+                )?;
+            }
+            let draft = self
+                .encode_dflash2_selected(
+                    ctx, state, s, pos_before, pending, m, chain, params, true,
+                )?
+                .commit()?;
+            (done, sampled, draft)
+        } else {
+            let draft_pass = if drafted_dflash2 {
+                self.encode_dflash2_selected(
+                    ctx, state, s, pos_before, pending, m, chain, params, false,
+                )?
+            } else {
+                let mtp_draw0 = match &state.hybrid {
+                    Some(h) => h.next_mtp_rng_step(chain),
+                    None => step0 + m,
+                };
+                self.encode_draft_selected(
+                    ctx, state, s, pos_before, pending, m, chain, params, mtp_draw0,
+                )?
+            };
+            let draft = draft_pass.commit()?;
+            mark("committed");
+            let done = committed.wait_retain_polled()?;
+            let sampled =
+                s.spec.as_ref().expect("spec scratch").verify_tokens.to_u32()?[..m]
+                    .to_vec();
+            (done, sampled, draft)
+        };
         let verify_gpu_end = if profiling() {
             let t = done.timing()?;
             let gap = DRAFT_GPU_END
@@ -400,9 +499,6 @@ impl Qwen4ExpModel {
         } else {
             None
         };
-        let sampled = s.spec.as_ref().expect("spec scratch").verify_tokens.to_u32()?
-            [..m]
-            .to_vec();
         mark("verified");
         state.spec = Some(SpecPending {
             pos_before,
@@ -411,6 +507,8 @@ impl Qwen4ExpModel {
             sampled: sampled.clone(),
             uses_penalties: params.uses_penalties(),
             chain,
+            verified_dflash2,
+            drafted_dflash2,
             verify_gpu_end,
         });
         Ok((sampled, draft))
@@ -457,6 +555,8 @@ impl Qwen4ExpModel {
         // rejected rows' draws. (The running draft pass never touches the
         // counts: its draws are greedy.)
         state.pos = pending.pos_before + accepted + 1;
+        state.last_verified_dflash2 = pending.verified_dflash2;
+        state.last_draft_dflash2 = pending.drafted_dflash2;
         if let (Some(pst), Some(before)) = (&mut state.ple, pending.hist_before) {
             pst.hist = NgramHasher::advance(before, &pending.tokens[..=accepted]);
         }
@@ -475,29 +575,35 @@ impl Qwen4ExpModel {
                 // The draft pass rolled back to the GPU's count; roll back
                 // further to the engine's.
                 let s = &*s;
-                let capacity = s
-                    .prefill
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
-                let wide = self.config.hc_width();
-                let hidden = capacity.hyper.view(0, &[1, wide])?;
-                let keep = capacity.hyper.view(accepted * wide, &[wide])?;
-                self.encode_draft(
-                    ctx,
-                    state,
-                    s,
-                    &hidden,
-                    0,
-                    0,
-                    pending.pos_before,
-                    Some(&keep),
-                    Some((accepted, m)),
-                    0,
-                    &SamplingParams::greedy(),
-                    0,
-                )?
-                .commit()?
-                .wait()?;
+                if pending.drafted_dflash2 || self.weights.mtp.is_none() {
+                    self.encode_trunk_rollback_only(ctx, state, s, accepted, m)?
+                        .commit()?
+                        .wait()?;
+                } else {
+                    let capacity = s
+                        .prefill
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+                    let wide = self.config.hc_width();
+                    let hidden = capacity.hyper.view(0, &[1, wide])?;
+                    let keep = capacity.hyper.view(accepted * wide, &[wide])?;
+                    self.encode_draft(
+                        ctx,
+                        state,
+                        s,
+                        &hidden,
+                        0,
+                        0,
+                        pending.pos_before,
+                        Some(&keep),
+                        Some((accepted, m)),
+                        0,
+                        &SamplingParams::greedy(),
+                        0,
+                    )?
+                    .commit()?
+                    .wait()?;
+                }
             }
             Vec::new()
         } else {
@@ -505,10 +611,25 @@ impl Qwen4ExpModel {
                 accepted == gpu_accepted,
                 "the step continues past a row the GPU did not confirm"
             );
-            ensure!(chain > 0, "the draft pass proposed nothing to verify next");
-            #[cfg(target_os = "linux")]
-            self.encode_verify_ahead(ctx, state, s, 1 + chain, accepted + 1)?;
-            self.collect_drafts(s, draft, chain, &pending)?
+            if chain == 0 {
+                // Verbatim ContextCopy streak skipped neural MTP chaining while
+                // still running rollback and MTP catch-up on the GPU.
+                self.collect_drafts(s, draft, 0, &pending)?;
+                Vec::new()
+            } else {
+                #[cfg(target_os = "linux")]
+                self.encode_verify_ahead(
+                    ctx,
+                    state,
+                    s,
+                    chain,
+                    accepted + 1,
+                    m,
+                    pending.drafted_dflash2,
+                    &draft,
+                )?;
+                self.collect_drafts(s, draft, chain, &pending)?
+            }
         };
         mark("finished");
         if profiling() {
@@ -533,62 +654,109 @@ impl Qwen4ExpModel {
         step0: usize,
     ) -> Result<Option<EncodedPass<'a>>> {
         state.ahead.drawn = Some((*params, step0));
-        let Some(ahead) = state.ahead.verify.take() else { return Ok(None) };
-        let same = ahead.pos == state.pos
-            && ahead.conv_slot == state.conv_slot
-            && ahead.m == m
-            && ahead.params == *params
-            && ahead.step0 == step0
-            && ahead.begun == ctx.passes_begun();
-        if same { ahead.pass.attach(ctx).map(Some) } else { Ok(None) }
+        let cached = std::mem::take(&mut state.ahead.verify);
+        let begun_now = ctx.passes_begun();
+        for ahead in cached {
+            let same = ahead.pos == state.pos
+                && ahead.conv_slot == state.conv_slot
+                && ahead.m == m
+                && ahead.params == *params
+                && ahead.step0 == step0
+                && ahead.begun == begun_now;
+            if same {
+                return ahead.pass.attach(ctx).map(Some);
+            }
+        }
+        Ok(None)
     }
 
-    /// Encodes the verify pass of the next step, `m` rows at the state's
-    /// position (already rolled back to the accepted prefix), `fed` draws
-    /// after the last one's first, and keeps it in the state for
-    /// [`Self::verify`]. The draft pass may be running: nothing here writes
-    /// a buffer, and the state and the scratch must already have room, or
-    /// nothing is encoded. Neither under the expert cache, where encoding a
-    /// pass asks for its experts, nor in the per-kernel profile.
+    /// Encodes the verify pass(es) of the next step while the draft pass runs
+    /// on the GPU. For ungated runs this encodes `m = 1 + chain`; when draft
+    /// confidence gating can shorten the next verify pass (`m = 2..=1+chain`),
+    /// it also pre-encodes the shorter row counts while `draft` is still
+    /// running so gated steps avoid a synchronous host-encoding stall.
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     fn encode_verify_ahead(
         &self,
         ctx: &MetalContext,
         state: &mut DecodeState,
         s: &Scratch,
-        m: usize,
+        chain: usize,
         fed: usize,
+        prev_m: usize,
+        drafted_dflash2: bool,
+        draft: &PendingPass<'_>,
     ) -> Result<()> {
         mark("ahead");
-        state.ahead.verify = None;
+        state.ahead.verify.clear();
         let Some((params, step0)) = state.ahead.drawn.take() else { return Ok(()) };
-        if self.weights.expert_cache.is_some() || ctx.profiling() {
+        if ctx.profiling() {
             return Ok(());
         }
+        let max_m = 1 + chain;
         let Some(capacity) = s.prefill.as_ref() else { return Ok(()) };
-        if capacity.m < m || state.pos + m + MAX_DRAFTS > state.capacity() {
+        if capacity.m < max_m
+            || state.pos + max_m + self.verify_max_drafts() > state.capacity()
+        {
             return Ok(());
         }
         let step0 = step0 + fed;
-        let ps = capacity.rows(m)?;
-        let pass = self
-            .encode_batch(
-                ctx,
-                state,
-                s,
-                &ps,
-                BatchMode::Verify { params: &params, step0 },
-            )?
-            .detach();
-        state.ahead.verify = Some(VerifyAhead {
-            pass,
-            pos: state.pos,
-            conv_slot: state.conv_slot,
-            m,
-            params,
-            step0,
-            begun: ctx.passes_begun(),
-        });
+        let gated = self.draft_gated_for(chain, drafted_dflash2);
+        let has_cache = self.weights.expert_cache.is_some();
+        let mut encoded_list =
+            Vec::with_capacity(if gated && !has_cache { chain } else { 1 });
+        // With an expert cache, pre-encode at most one pass so FIFO cache
+        // requests stay ordered (dropped passes cancel cleanly on abandon);
+        // gated runs most often verify m=2 when chain > 1. Without a cache,
+        // pre-encode the previous step's `m` first (when gated) followed by
+        // `max_m` and the remaining shorter `m` values while the GPU draft pass
+        // is still busy.
+        let mut order = Vec::with_capacity(if has_cache { 1 } else { chain });
+        if has_cache {
+            order.push(if gated && chain > 1 { 2 } else { max_m });
+        } else if gated {
+            let preferred = prev_m.clamp(2, max_m);
+            order.push(preferred);
+            if max_m != preferred {
+                order.push(max_m);
+            }
+            for m in (2..max_m).rev() {
+                if m != preferred {
+                    order.push(m);
+                }
+            }
+        } else {
+            order.push(max_m);
+        }
+        for (idx, m) in order.into_iter().enumerate() {
+            if idx > 0 && draft.is_done() {
+                break;
+            }
+            let ps = capacity.rows(m)?;
+            let pass = self
+                .encode_batch(
+                    ctx,
+                    state,
+                    s,
+                    &ps,
+                    BatchMode::Verify { params: &params, step0 },
+                )?
+                .detach();
+            encoded_list.push((m, pass));
+        }
+        let begun = ctx.passes_begun();
+        for (m, pass) in encoded_list {
+            state.ahead.verify.push(VerifyAhead {
+                pass,
+                pos: state.pos,
+                conv_slot: state.conv_slot,
+                m,
+                params,
+                step0,
+                begun,
+            });
+        }
         mark("aheaded");
         Ok(())
     }
@@ -607,13 +775,118 @@ impl Qwen4ExpModel {
         sp: &super::model::SpecScratch,
         s: &Scratch,
         wide: bool,
+        gate_step: Option<usize>,
     ) -> Result<Tensor> {
         let vocab = self.config.vocab_size;
         let head = mtp.head(&self.weights.lm_head);
         let narrow = sp.draft_logits.as_ref().filter(|_| !wide);
         let Some(out) = narrow else {
             let logits = sp.logits.view(0, &[1, vocab])?;
-            project_mat(ctx, pass, x, head, &logits, &s.dequant)?;
+            #[cfg(target_os = "linux")]
+            if let Some(step) = gate_step {
+                let ind = sp.draft_indirect.view(step * 3, &[3])?;
+                let x1 = x.view(0, &[x.numel()])?;
+                let out1 = logits.view(0, &[vocab])?;
+                match head {
+                    LinearWeights::Affine(q) => {
+                        let fast_q4 = q.bits == 4
+                            && q.group_size == 64
+                            && q.in_features().is_multiple_of(64)
+                            && x1.binding().1.is_multiple_of(16);
+                        let gx = if fast_q4 {
+                            crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets_groups_x(
+                                &[(q, &out1)],
+                            )
+                        } else {
+                            crate::kernels::quant::gemv_quant_groups_x(q)?
+                        };
+                        crate::kernels::spec::spec_draft_gate_indirect(
+                            ctx,
+                            pass,
+                            &sp.draft_probs,
+                            step,
+                            gx,
+                            DRAFT_MIN_PROB[1],
+                            DRAFT_MIN_PROB[2],
+                            &ind,
+                        )?;
+                        pass.level_barrier(&[&sp.draft_indirect])?;
+                        if fast_q4 {
+                            crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets_indirect(
+                                ctx,
+                                pass,
+                                &x1,
+                                &[(q, &out1)],
+                                &ind,
+                            )?;
+                        } else {
+                            crate::kernels::quant::gemv_quant_indirect(
+                                ctx, pass, q, &x1, &out1, &ind,
+                            )?;
+                        }
+                        pass.level_barrier(&[&logits])?;
+                        return logits.view(0, &[vocab]);
+                    }
+                    LinearWeights::Gguf(g) if g.parts.len() == 1 => {
+                        let p = &g.parts[0];
+                        let gx = crate::kernels::qwen_gguf::gemv_sets_groups_x(
+                            ctx,
+                            x,
+                            &[(p, &logits)],
+                            1,
+                            p.cols,
+                        )?;
+                        crate::kernels::spec::spec_draft_gate_indirect(
+                            ctx,
+                            pass,
+                            &sp.draft_probs,
+                            step,
+                            gx,
+                            DRAFT_MIN_PROB[1],
+                            DRAFT_MIN_PROB[2],
+                            &ind,
+                        )?;
+                        pass.level_barrier(&[&sp.draft_indirect])?;
+                        crate::kernels::qwen_gguf::gemv_sets_indirect(
+                            ctx,
+                            pass,
+                            x,
+                            &[(p, &logits)],
+                            1,
+                            p.cols,
+                            None,
+                            &ind,
+                        )?;
+                        pass.level_barrier(&[&logits])?;
+                        return logits.view(0, &[vocab]);
+                    }
+                    _ => {}
+                }
+            }
+            let _ = gate_step;
+            if let LinearWeights::Affine(q) = head {
+                let x1 = x.view(0, &[x.numel()])?;
+                let out1 = logits.view(0, &[vocab])?;
+                #[cfg(target_os = "linux")]
+                if q.bits == 4
+                    && q.group_size == 64
+                    && q.in_features().is_multiple_of(64)
+                    && x1.binding().1.is_multiple_of(16)
+                {
+                    crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets(
+                        ctx,
+                        pass,
+                        &x1,
+                        &[(q, &out1)],
+                    )?;
+                } else {
+                    crate::kernels::quant::gemv_quant(ctx, pass, q, &x1, &out1)?;
+                }
+                #[cfg(not(target_os = "linux"))]
+                crate::kernels::quant::gemv_quant(ctx, pass, q, &x1, &out1)?;
+            } else {
+                project_mat(ctx, pass, x, head, &logits, &s.dequant)?;
+            }
             pass.level_barrier(&[&logits])?;
             return logits.view(0, &[vocab]);
         };
@@ -624,7 +897,108 @@ impl Qwen4ExpModel {
             out.view(DRAFT_SPECIAL_FROM, &[1, vocab - DRAFT_SPECIAL_FROM])?;
         match (&low, &special) {
             // One dispatch: the GEMV takes both row ranges as sets.
+            (LinearWeights::Affine(l), LinearWeights::Affine(h)) => {
+                let x1 = x.view(0, &[x.numel()])?;
+                let low1 = out.view(0, &[DRAFT_LOW_ROWS])?;
+                let spec1 =
+                    out.view(DRAFT_SPECIAL_FROM, &[vocab - DRAFT_SPECIAL_FROM])?;
+                let pairs = [(l, &low1), (h, &spec1)];
+                #[cfg(target_os = "linux")]
+                {
+                    let fast_q4 = l.bits == 4
+                        && l.group_size == 64
+                        && h.bits == 4
+                        && h.group_size == 64
+                        && l.in_features().is_multiple_of(64)
+                        && x1.binding().1.is_multiple_of(16);
+                    if let Some(step) = gate_step {
+                        let ind = sp.draft_indirect.view(step * 3, &[3])?;
+                        let gx = if fast_q4 {
+                            crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets_groups_x(
+                                &pairs,
+                            )
+                        } else {
+                            crate::kernels::quant::gemv_quant_sets_groups_x(
+                                &x1, &pairs,
+                            )?
+                        };
+                        crate::kernels::spec::spec_draft_gate_indirect(
+                            ctx,
+                            pass,
+                            &sp.draft_probs,
+                            step,
+                            gx,
+                            DRAFT_MIN_PROB[1],
+                            DRAFT_MIN_PROB[2],
+                            &ind,
+                        )?;
+                        pass.level_barrier(&[&sp.draft_indirect])?;
+                        if fast_q4 {
+                            crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets_indirect(
+                                ctx, pass, &x1, &pairs, &ind,
+                            )?;
+                        } else {
+                            crate::kernels::quant::gemv_quant_sets_indirect(
+                                ctx, pass, &x1, &pairs, &ind,
+                            )?;
+                        }
+                    } else if fast_q4 {
+                        crate::kernels::qwen_gguf::gemv_affine_q4_g64_sets(
+                            ctx, pass, &x1, &pairs,
+                        )?;
+                    } else {
+                        crate::kernels::quant::gemv_quant_sets(ctx, pass, &x1, &pairs)?;
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                crate::kernels::quant::gemv_quant_sets(ctx, pass, &x1, &pairs)?;
+            }
             (LinearWeights::Gguf(l), LinearWeights::Gguf(h)) => {
+                #[cfg(target_os = "linux")]
+                if let Some(step) = gate_step
+                    && l.parts.len() == 1
+                    && h.parts.len() == 1
+                {
+                    let ind = sp.draft_indirect.view(step * 3, &[3])?;
+                    let pairs = [(&l.parts[0], &low_out), (&h.parts[0], &special_out)];
+                    let gx = crate::kernels::qwen_gguf::gemv_sets_groups_x(
+                        ctx,
+                        x,
+                        &pairs,
+                        1,
+                        l.parts[0].cols,
+                    )?;
+                    crate::kernels::spec::spec_draft_gate_indirect(
+                        ctx,
+                        pass,
+                        &sp.draft_probs,
+                        step,
+                        gx,
+                        DRAFT_MIN_PROB[1],
+                        DRAFT_MIN_PROB[2],
+                        &ind,
+                    )?;
+                    pass.level_barrier(&[&sp.draft_indirect])?;
+                    crate::kernels::qwen_gguf::gemv_sets_indirect(
+                        ctx,
+                        pass,
+                        x,
+                        &pairs,
+                        1,
+                        l.parts[0].cols,
+                        None,
+                        &ind,
+                    )?;
+                } else {
+                    crate::moe_ffn::gguf_gemv_sets(
+                        ctx,
+                        pass,
+                        x,
+                        &[(l, &low_out), (h, &special_out)],
+                        1,
+                    )?;
+                }
+                #[cfg(not(target_os = "linux"))]
                 crate::moe_ffn::gguf_gemv_sets(
                     ctx,
                     pass,
@@ -659,9 +1033,15 @@ impl Qwen4ExpModel {
             "draft_initial during a pending speculative step"
         );
         ensure!(state.pos > 0, "draft_initial before any token was fed");
-        let wide = self.config.hc_width();
-        let drafts = drafts.min(MAX_DRAFTS);
         state.draft_vocab.note(state.pos, &[first]);
+        let use_dflash2 = state.use_dflash2();
+        state.last_draft_dflash2 = use_dflash2;
+        if use_dflash2 {
+            return self
+                .draft_initial_dflash2(ctx, state, s, first, drafts, params, step0);
+        }
+        let wide = self.config.hc_width();
+        let drafts = drafts.min(self.max_drafts());
         self.ensure_room(ctx, state, s, 1 + drafts)?;
         let hidden = state
             .mtp
@@ -669,6 +1049,10 @@ impl Qwen4ExpModel {
             .ok_or_else(|| anyhow::anyhow!("no draft head state"))?
             .hidden
             .view(0, &[1, wide])?;
+        let mtp_draw0 = match &state.hybrid {
+            Some(h) => h.next_mtp_rng_step(drafts),
+            None => step0,
+        };
         let encoded = self.encode_draft(
             ctx,
             state,
@@ -681,7 +1065,7 @@ impl Qwen4ExpModel {
             None,
             drafts,
             params,
-            step0,
+            mtp_draw0,
         )?;
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
         sp.mtp_ids.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[first]))?;
@@ -703,7 +1087,7 @@ impl Qwen4ExpModel {
             return Ok(Vec::new());
         }
         let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
-        if !self.draft_gated() {
+        if !self.draft_gated_for(drafts, false) {
             return Ok(tokens);
         }
         Ok(gate_proposals(tokens, &sp.draft_probs.to_f32()?[..drafts]))
@@ -739,10 +1123,201 @@ impl Qwen4ExpModel {
         }
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
         let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
-        if !self.draft_gated() {
+        if !self.draft_gated_for(drafts, pending.drafted_dflash2) {
             return Ok(tokens);
         }
-        Ok(gate_proposals(tokens, &sp.draft_probs.to_f32()?[..drafts]))
+        let probs = sp.draft_probs.to_f32()?;
+        if pending.drafted_dflash2 {
+            let (first_cost, slope) = if self.config.num_experts >= 512 {
+                (1.32, 0.24)
+            } else {
+                (1.16, 0.16)
+            };
+            Ok(super::dflash2::gate_dflash2_proposals_with_cost(
+                tokens,
+                &probs[..drafts],
+                first_cost,
+                slope,
+                false,
+            ))
+        } else {
+            Ok(gate_proposals(tokens, &probs[..drafts]))
+        }
+    }
+
+    /// Rolls back trunk GDN and PLE recurrent states to the GPU-selected
+    /// `accepted` / `keep_rows` prefix (`m > 1`). Uses the 2-dispatch batched
+    /// pointer-table kernels on Linux Vulkan (`copy_row_batched` +
+    /// `conv_window_rollback_batched_if_lt`), falling back to per-layer
+    /// dispatches otherwise. Does not insert a trailing barrier so callers
+    /// with disjoint downstream work (such as DFlash2 `materialize_ctx`) can
+    /// overlap it with the rollback.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_trunk_rollback_selected(
+        &self,
+        ctx: &MetalContext,
+        pass: &crate::metal::ComputePass<'_>,
+        state: &DecodeState,
+        sp: &super::model::SpecScratch,
+        m: usize,
+        accepted: &Tensor,
+        keep_rows: &Tensor,
+    ) -> Result<()> {
+        if m <= 1 {
+            return Ok(());
+        }
+        let cfg = &self.config;
+        let heads = cfg.linear_num_value_heads;
+        let per_state = heads * GDN_HEAD_DIM * GDN_HEAD_DIM;
+        #[cfg(target_os = "linux")]
+        let batched_done = {
+            let gdn_count = sp.mid.len();
+            let words = state
+                .layers
+                .iter()
+                .find_map(|l| match l {
+                    LayerState::Gdn { state: st, .. } => Some(st.byte_len() / 4),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let conv_c = cfg.gdn_conv_channels();
+            let conv_s = cfg.linear_conv_kernel_dim.saturating_sub(1);
+            if gdn_count > 0 && words.is_multiple_of(4) && conv_c.is_multiple_of(4) {
+                let mut tag = 0u64;
+                let mut align_ok = true;
+                for (idx, lstate) in state
+                    .layers
+                    .iter()
+                    .filter(|l| matches!(l, LayerState::Gdn { .. }))
+                    .enumerate()
+                {
+                    if let LayerState::Gdn { state: st, conv_windows } = lstate {
+                        let (mb, mo) = sp.mid[idx].binding();
+                        let (_, so) = st.binding();
+                        let (xb, xo) = sp.conv_in[idx].binding();
+                        let (_, w0o) = conv_windows[0].binding();
+                        let (_, w1o) = conv_windows[1].binding();
+                        if idx == 0 {
+                            tag = state.id ^ (mb.address() + mo as u64).rotate_left(17);
+                        }
+                        if !mo.is_multiple_of(16)
+                            || !so.is_multiple_of(16)
+                            || !xo.is_multiple_of(4)
+                            || !w0o.is_multiple_of(4)
+                            || !w1o.is_multiple_of(4)
+                            || conv_windows[0].shape() != [conv_c, conv_s]
+                        {
+                            align_ok = false;
+                            break;
+                        }
+                        let _ = xb;
+                    }
+                }
+                if align_ok {
+                    if sp.rollback_ptrs_tag.load(std::sync::atomic::Ordering::Relaxed)
+                        != tag
+                    {
+                        let mut copy_addrs = Vec::with_capacity(gdn_count * 2);
+                        let mut conv_addrs = [
+                            Vec::with_capacity(gdn_count * 3),
+                            Vec::with_capacity(gdn_count * 3),
+                        ];
+                        let mut gi = 0usize;
+                        for lstate in &state.layers {
+                            if let LayerState::Gdn { state: st, conv_windows } = lstate
+                            {
+                                let (mb, mo) = sp.mid[gi].binding();
+                                let (sb, so) = st.binding();
+                                copy_addrs.push(mb.address() + mo as u64);
+                                copy_addrs.push(sb.address() + so as u64);
+                                let (xb, xo) = sp.conv_in[gi].binding();
+                                let x_addr = xb.address() + xo as u64;
+                                let (w0b, w0o) = conv_windows[0].binding();
+                                let (w1b, w1o) = conv_windows[1].binding();
+                                let w0_addr = w0b.address() + w0o as u64;
+                                let w1_addr = w1b.address() + w1o as u64;
+                                // slot = 0 reads win[1], writes win[0]
+                                conv_addrs[0].push(w1_addr);
+                                conv_addrs[0].push(x_addr);
+                                conv_addrs[0].push(w0_addr);
+                                // slot = 1 reads win[0], writes win[1]
+                                conv_addrs[1].push(w0_addr);
+                                conv_addrs[1].push(x_addr);
+                                conv_addrs[1].push(w1_addr);
+                                gi += 1;
+                            }
+                        }
+                        sp.rollback_copy_ptrs
+                            .write_bytes(bytemuck::cast_slice(&copy_addrs))?;
+                        sp.rollback_conv_ptrs[0]
+                            .write_bytes(bytemuck::cast_slice(&conv_addrs[0]))?;
+                        sp.rollback_conv_ptrs[1]
+                            .write_bytes(bytemuck::cast_slice(&conv_addrs[1]))?;
+                        sp.rollback_ptrs_tag
+                            .store(tag, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    crate::kernels::spec::copy_row_batched(
+                        ctx,
+                        pass,
+                        &sp.rollback_copy_ptrs,
+                        gdn_count,
+                        words,
+                        m - 1,
+                        Arg::Gpu(accepted),
+                    )?;
+                    crate::kernels::gdn::conv_window_rollback_batched_if_lt(
+                        ctx,
+                        pass,
+                        &sp.rollback_conv_ptrs[state.conv_slot],
+                        gdn_count,
+                        conv_c,
+                        conv_s,
+                        Pos::gpu(keep_rows, 1, m),
+                        m,
+                    )?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let batched_done = false;
+        if !batched_done {
+            let mut gdn_index = 0usize;
+            for lstate in &state.layers {
+                if let LayerState::Gdn { state: st, conv_windows } = lstate {
+                    let mid = sp.mid[gdn_index].view(0, &[m - 1, per_state])?;
+                    copy_row(ctx, pass, &mid, Arg::Gpu(accepted), st)?;
+                    let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
+                    conv_window_rollback_if_lt(
+                        ctx,
+                        pass,
+                        &conv_windows[1 - state.conv_slot],
+                        &x,
+                        &conv_windows[state.conv_slot],
+                        Pos::gpu(keep_rows, 1, m),
+                        m,
+                    )?;
+                    gdn_index += 1;
+                }
+            }
+        }
+        if let (Some(pst), Some(x)) = (&state.ple, &sp.ple_conv_in) {
+            let x = prefix_rows(x, m)?;
+            conv_window_rollback_if_lt(
+                ctx,
+                pass,
+                &pst.conv_windows[1 - state.conv_slot],
+                &x,
+                &pst.conv_windows[state.conv_slot],
+                Pos::gpu(keep_rows, 1, m),
+                m,
+            )?;
+        }
+        Ok(())
     }
 
     /// Encodes the draft pass that follows a verify pass of `m` rows at
@@ -781,8 +1356,10 @@ impl Qwen4ExpModel {
             .prefill
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+        let verify_limit = self.verify_max_drafts();
+        let chain_limit = self.max_drafts();
         ensure!(
-            (1..=MAX_DRAFTS + 1).contains(&m) && chain <= MAX_DRAFTS,
+            (1..=verify_limit + 1).contains(&m) && chain <= chain_limit,
             "draft pass for {m} rows and {chain} proposals"
         );
         ensure!(
@@ -824,37 +1401,30 @@ impl Qwen4ExpModel {
         // not exist) and the conv rewind keeping all m rows reproduces the
         // window the verify pass wrote.
         if m > 1 {
-            let heads = cfg.linear_num_value_heads;
-            let per_state = heads * GDN_HEAD_DIM * GDN_HEAD_DIM;
-            let mut gdn_index = 0usize;
-            for lstate in &state.layers {
-                if let LayerState::Gdn { state: st, conv_windows } = lstate {
-                    let mid = sp.mid[gdn_index].view(0, &[m - 1, per_state])?;
-                    copy_row(ctx, &pass, &mid, Arg::Gpu(&accepted), st)?;
-                    let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
-                    conv_window_rollback(
-                        ctx,
-                        &pass,
-                        &conv_windows[1 - state.conv_slot],
-                        &x,
-                        &conv_windows[state.conv_slot],
-                        Pos::gpu(&keep_rows, 1, m),
-                    )?;
-                    gdn_index += 1;
-                }
-            }
-            if let (Some(pst), Some(x)) = (&state.ple, &sp.ple_conv_in) {
-                let x = prefix_rows(x, m)?;
-                conv_window_rollback(
-                    ctx,
-                    &pass,
-                    &pst.conv_windows[1 - state.conv_slot],
-                    &x,
-                    &pst.conv_windows[state.conv_slot],
-                    Pos::gpu(&keep_rows, 1, m),
-                )?;
-            }
+            self.encode_trunk_rollback_selected(
+                ctx, &pass, state, sp, m, &accepted, &keep_rows,
+            )?;
             pass.level_barrier(&[])?;
+        }
+        // In hybrid mode (both DFlash2 and `blk.40` MTP loaded), keep
+        // DFlash2's sliding KV ring synchronized on accepted verify rows while
+        // MTP drafts so switching back to DFlash2 is seamless.
+        if let (Some(df), Some(dst), Some(dsc)) =
+            (&self.weights.dflash2, &state.dflash2, &s.dflash2)
+        {
+            df.materialize_ctx(
+                ctx,
+                &pass,
+                dst,
+                dsc,
+                &dsc.aux_verify,
+                m,
+                Arg::Gpu(&keep_rows),
+                pos0,
+                0,
+                &s.dequant,
+            )?;
+            pass.level_barrier(&[&s.dequant])?;
         }
 
         // With a paged embedding the head's row before this pass pairs its
@@ -934,47 +1504,51 @@ impl Qwen4ExpModel {
             pass.level_barrier(&[&sp.chain_in])?;
             let ps1 = capacity.rows(1)?;
             let head_params = draft_params(params);
+            let gated = self.draft_gated_for(chain, false);
             let mut last = sp.chain_in.view(0, &[1, wide])?;
-            for (i, (pos, block, count)) in chain_words.iter().enumerate() {
-                // Head: mixer over the last residual row, the head's LM head
-                // (the trunk's, or its 4-bit copy), argmax.
-                self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
-                let logits = self.draft_head_logits(
-                    ctx,
-                    &pass,
-                    mtp,
-                    &ps1.hc.mixed,
-                    sp,
-                    s,
-                    self.draft_wide(state),
-                )?;
-                let out = sp.draft_tokens.view(i, &[1])?;
-                draft_draw(
-                    ctx,
-                    &pass,
-                    &logits,
-                    s,
-                    sp,
-                    &head_params,
-                    draft_step(draw0 + i),
-                    i,
-                    self.draft_gated(),
-                )?;
-                pass.level_barrier(&[&sp.draft_tokens])?;
-                if i + 1 < chain {
-                    // Chain: the head's own residual stands in for the trunk
-                    // hidden of the token it just proposed, at position
-                    // pos0 + accepted + 1 + i (the GPU knows which).
-                    let at =
-                        AttnPos::gpu(pos, pos0 + 1 + i, pos0 + m + i, block, count);
+            #[cfg(target_os = "linux")]
+            let full_step_gate = gated && chain >= 3;
+            #[cfg(not(target_os = "linux"))]
+            let full_step_gate = false;
+            if full_step_gate {
+                #[cfg(target_os = "linux")]
+                {
+                    const GATE_SLOTS: usize = 96;
+                    // Step 0: always runs ungated (proposal 0 is always verified).
+                    self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
+                    let logits0 = self.draft_head_logits(
+                        ctx,
+                        &pass,
+                        mtp,
+                        &ps1.hc.mixed,
+                        sp,
+                        s,
+                        self.draft_wide(state),
+                        None,
+                    )?;
+                    let out0 = sp.draft_tokens.view(0, &[1])?;
+                    draft_draw(
+                        ctx,
+                        &pass,
+                        &logits0,
+                        s,
+                        sp,
+                        &head_params,
+                        draft_step(draw0),
+                        0,
+                        true,
+                    )?;
+                    pass.level_barrier(&[&sp.draft_tokens])?;
+                    let (pos0_w, blk0_w, cnt0_w) = &chain_words[0];
+                    let at0 = AttnPos::gpu(pos0_w, pos0 + 1, pos0 + m, blk0_w, cnt0_w);
                     self.mtp_block(
                         ctx,
                         &pass,
                         mtp,
                         mst,
                         &last,
-                        &out,
-                        at,
+                        &out0,
+                        at0,
                         s,
                         &ps1,
                         rope,
@@ -982,6 +1556,170 @@ impl Qwen4ExpModel {
                         false,
                     )?;
                     last = hyper.view(0, &[1, wide])?;
+
+                    // Step 1: always runs ungated; writes draft_probs[1] which
+                    // decides whether steps 2..chain survive.
+                    self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
+                    let logits1 = self.draft_head_logits(
+                        ctx,
+                        &pass,
+                        mtp,
+                        &ps1.hc.mixed,
+                        sp,
+                        s,
+                        self.draft_wide(state),
+                        None,
+                    )?;
+                    let out1 = sp.draft_tokens.view(1, &[1])?;
+                    draft_draw(
+                        ctx,
+                        &pass,
+                        &logits1,
+                        s,
+                        sp,
+                        &head_params,
+                        draft_step(draw0 + 1),
+                        1,
+                        true,
+                    )?;
+                    pass.level_barrier(&[&sp.draft_tokens, &sp.draft_probs])?;
+
+                    // Steps i = 2..chain: each gated step bundles mtp_block(i-1)
+                    // + hc_read(i) + draft_head_logits(i) + draft_draw(i) behind
+                    // one spec_draft_gate_many dispatch so dead chain steps
+                    // execute zero GPU work.
+                    let mut prev_out = out1;
+                    for i in 2..chain {
+                        let spec_slice = sp
+                            .draft_gate_specs
+                            .view(i * GATE_SLOTS * 3, &[GATE_SLOTS * 3])?;
+                        let ind_slice = sp
+                            .draft_gate_ind
+                            .view(i * GATE_SLOTS * 3, &[GATE_SLOTS * 3])?;
+                        crate::kernels::spec::spec_draft_gate_many(
+                            ctx,
+                            &pass,
+                            &sp.draft_probs,
+                            &spec_slice,
+                            &ind_slice,
+                            i,
+                            GATE_SLOTS,
+                            DRAFT_MIN_PROB[1],
+                            DRAFT_MIN_PROB[2],
+                        )?;
+                        pass.memory_barrier_indirect()?;
+                        pass.begin_indirect_gate(ind_slice.binding(), GATE_SLOTS)?;
+
+                        let (p_pos, p_blk, p_cnt) = &chain_words[i - 1];
+                        let at = AttnPos::gpu(
+                            p_pos,
+                            pos0 + i,
+                            pos0 + m + (i - 1),
+                            p_blk,
+                            p_cnt,
+                        );
+                        self.mtp_block(
+                            ctx,
+                            &pass,
+                            mtp,
+                            mst,
+                            &last,
+                            &prev_out,
+                            at,
+                            s,
+                            &ps1,
+                            rope,
+                            &[],
+                            false,
+                        )?;
+                        last = hyper.view(0, &[1, wide])?;
+                        self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
+                        let logits = self.draft_head_logits(
+                            ctx,
+                            &pass,
+                            mtp,
+                            &ps1.hc.mixed,
+                            sp,
+                            s,
+                            self.draft_wide(state),
+                            None,
+                        )?;
+                        let out = sp.draft_tokens.view(i, &[1])?;
+                        draft_draw(
+                            ctx,
+                            &pass,
+                            &logits,
+                            s,
+                            sp,
+                            &head_params,
+                            draft_step(draw0 + i),
+                            i,
+                            true,
+                        )?;
+                        pass.level_barrier(&[&sp.draft_tokens, &sp.draft_probs])?;
+
+                        let recorded = pass.end_indirect_gate();
+                        ensure!(
+                            recorded.len() <= GATE_SLOTS,
+                            "draft chain step {i} used {} dispatches (max {GATE_SLOTS})",
+                            recorded.len()
+                        );
+                        let mut padded = vec![[0u32, 1u32, 1u32]; GATE_SLOTS];
+                        padded[..recorded.len()].copy_from_slice(&recorded);
+                        spec_slice.write_bytes(bytemuck::cast_slice(&padded))?;
+                        prev_out = out;
+                    }
+                }
+            } else {
+                for (i, (pos, block, count)) in chain_words.iter().enumerate() {
+                    // Head: mixer over the last residual row, the head's LM head
+                    // (the trunk's, or its 4-bit copy), argmax.
+                    self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
+                    let logits = self.draft_head_logits(
+                        ctx,
+                        &pass,
+                        mtp,
+                        &ps1.hc.mixed,
+                        sp,
+                        s,
+                        self.draft_wide(state),
+                        (gated && i >= 2).then_some(i),
+                    )?;
+                    let out = sp.draft_tokens.view(i, &[1])?;
+                    draft_draw(
+                        ctx,
+                        &pass,
+                        &logits,
+                        s,
+                        sp,
+                        &head_params,
+                        draft_step(draw0 + i),
+                        i,
+                        gated,
+                    )?;
+                    pass.level_barrier(&[&sp.draft_tokens])?;
+                    if i + 1 < chain {
+                        // Chain: the head's own residual stands in for the trunk
+                        // hidden of the token it just proposed, at position
+                        // pos0 + accepted + 1 + i (the GPU knows which).
+                        let at =
+                            AttnPos::gpu(pos, pos0 + 1 + i, pos0 + m + i, block, count);
+                        self.mtp_block(
+                            ctx,
+                            &pass,
+                            mtp,
+                            mst,
+                            &last,
+                            &out,
+                            at,
+                            s,
+                            &ps1,
+                            rope,
+                            &[],
+                            false,
+                        )?;
+                        last = hyper.view(0, &[1, wide])?;
+                    }
                 }
             }
         }
@@ -1031,7 +1769,7 @@ impl Qwen4ExpModel {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
         let head_params = draft_params(params);
-        ensure!(rows <= MAX_DRAFTS + 1, "too many catch-up rows");
+        ensure!(rows <= self.verify_max_drafts() + 1, "too many catch-up rows");
         ensure!(
             drafts == 0 || chain_row < rows,
             "drafts need a catch-up row to follow"
@@ -1106,6 +1844,7 @@ impl Qwen4ExpModel {
                 for i in 0..drafts {
                     // Head: mixer over the last residual row, the head's LM
                     // head (the trunk's, or its 4-bit copy), argmax.
+                    let gated = self.draft_gated_for(drafts, false);
                     self.hc_read_batched(ctx, &pass, &mtp.mixer, &last, s, &ps1)?;
                     let logits = self.draft_head_logits(
                         ctx,
@@ -1115,6 +1854,7 @@ impl Qwen4ExpModel {
                         sp,
                         s,
                         self.draft_wide(state),
+                        (gated && i >= 2).then_some(i),
                     )?;
                     let out = sp.draft_tokens.view(i, &[1])?;
                     draft_draw(
@@ -1126,7 +1866,7 @@ impl Qwen4ExpModel {
                         &head_params,
                         draft_step(draw0 + i),
                         i,
-                        self.draft_gated(),
+                        gated,
                     )?;
                     pass.level_barrier(&[&sp.draft_tokens])?;
                     if i + 1 < drafts {
@@ -1150,6 +1890,390 @@ impl Qwen4ExpModel {
                     }
                 }
             }
+        }
+        s.sync.signal_done(&pass)?;
+        pass.end()
+    }
+
+    /// Initial DFlash2 draft block right after prefill: context KV for
+    /// `0..state.pos` is already materialized, so feed `[first, MASK, ...]`
+    /// starting at `state.pos` to propose `drafts` tokens at
+    /// `state.pos + 1 ..= state.pos + drafts`.
+    #[allow(clippy::too_many_arguments)]
+    fn draft_initial_dflash2(
+        &self,
+        ctx: &MetalContext,
+        state: &mut DecodeState,
+        s: &mut Scratch,
+        first: u32,
+        drafts: usize,
+        params: &SamplingParams,
+        _step0: usize,
+    ) -> Result<Vec<u32>> {
+        let drafts = drafts.min(self.max_drafts());
+        if drafts == 0 {
+            return Ok(Vec::new());
+        }
+        self.ensure_room(ctx, state, s, 1 + drafts)?;
+        let df = self
+            .weights
+            .dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no DFlash2 weights"))?;
+        let dst = state
+            .dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no DFlash2 state"))?;
+        let dsc =
+            s.dflash2.as_ref().ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
+        let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        let h = self.config.hidden_size;
+        let block_len = df.config.attn_block_len(drafts);
+        let mut block_ids_host = vec![df.config.mask_token_id; block_len];
+        block_ids_host[0] = first;
+        dsc.block_ids
+            .view(0, &[block_len])?
+            .write_bytes(bytemuck::cast_slice(&block_ids_host))?;
+        if let Some(paged) = &self.weights.embed_paged {
+            paged.fill(&block_ids_host, &dsc.x.view(0, &[block_len, h])?)?;
+        }
+        if self.weights.mtp.is_some() && state.mtp.is_some() {
+            sp.mtp_ids.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[first]))?;
+            self.stage_draft_rows(s, &[first])?;
+        }
+
+        let pass = ctx.begin_concurrent()?;
+        pass.set_label("dflash2_initial");
+        #[cfg(target_os = "linux")]
+        pass.set_short();
+        if self.weights.embed_paged.is_none() {
+            self.embed_draft_rows(
+                ctx,
+                &pass,
+                &dsc.block_ids.view(0, &[block_len])?,
+                &dsc.x.view(0, &[block_len, h])?,
+            )?;
+            pass.level_barrier(&[&dsc.x])?;
+        }
+        let rng_step = dst.next_rng_step(drafts);
+        df.encode_draft_block(
+            ctx,
+            &pass,
+            dst,
+            dsc,
+            &self.weights.lm_head,
+            self.draft_wide(state),
+            &dsc.block_ids,
+            Pos::host(state.pos),
+            0,
+            drafts,
+            params,
+            rng_step,
+            &sp.draft_tokens,
+            &sp.draft_probs,
+            &sp.dists,
+            &s.dequant,
+        )?;
+        // In hybrid mode, also write `blk.40`'s cache row at `state.pos - 1`
+        // pairing `mst.hidden` with `first` so `MtpState` stays bit-identical
+        // to standalone MTP if the session switches to MTP later.
+        if let (Some(mtp), Some(mst)) = (&self.weights.mtp, &state.mtp) {
+            let capacity = s
+                .prefill
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+            let wide = self.config.hc_width();
+            pass.level_barrier(&[&s.dequant])?;
+            self.mtp_block_caches(
+                ctx,
+                &pass,
+                mtp,
+                mst,
+                &mst.hidden.view(0, &[1, wide])?,
+                &sp.mtp_ids.view(0, &[1])?,
+                state.pos - 1,
+                s,
+                &capacity.rows(1)?,
+                Rope::Delta(state.rope_delta),
+                &[],
+                self.weights.embed_paged.is_some(),
+            )?;
+        }
+        s.sync.signal_done(&pass)?;
+        let done = pass.end()?.commit()?.wait_retain_polled()?;
+        if profiling() {
+            let t = done.timing()?;
+            eprintln!(
+                "profile dflash2 initial drafts={drafts}: gpu {:.2} ms",
+                (t.gpu_end_secs - t.gpu_start_secs) * 1e3
+            );
+            if let Ok(mut g) = DRAFT_GPU_END.lock() {
+                *g = Some(t.gpu_end_secs);
+            }
+        }
+        let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
+        if !self.draft_gated_for(drafts, true) {
+            return Ok(tokens);
+        }
+        let (first_cost, slope) =
+            if self.config.num_experts >= 512 { (1.32, 0.24) } else { (1.16, 0.16) };
+        Ok(super::dflash2::gate_dflash2_proposals_with_cost(
+            tokens,
+            &sp.draft_probs.to_f32()?[..drafts],
+            first_cost,
+            slope,
+            false,
+        ))
+    }
+
+    /// GPU-selected DFlash2 draft pass queued directly behind a verify pass:
+    /// decides `accepted` on GPU (`spec_accept`), rolls back trunk GDN/PLE
+    /// recurrent state, materializes the accepted verified rows' auxiliary
+    /// hidden states into the 5-layer sliding KV ring, and (when `chain > 0`)
+    /// runs one parallel causal DFlash2 block for `chain` new proposals.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_dflash2_selected<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &DecodeState,
+        s: &Scratch,
+        pos0: usize,
+        pending: u32,
+        m: usize,
+        chain: usize,
+        params: &SamplingParams,
+        x_pre_staged: bool,
+    ) -> Result<EncodedPass<'a>> {
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        let ratio = cfg.indexer.compress_ratio;
+        let df = self
+            .weights
+            .dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no DFlash2 weights"))?;
+        let dst = state
+            .dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no DFlash2 state"))?;
+        let dsc =
+            s.dflash2.as_ref().ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
+        let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        let capacity = s
+            .prefill
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+        let verify_limit = self.verify_max_drafts();
+        let chain_limit = self.max_drafts();
+        ensure!(
+            (1..=verify_limit + 1).contains(&m) && chain <= chain_limit,
+            "dflash2 pass for {m} rows and {chain} proposals"
+        );
+        ensure!(
+            pos0 + m + chain <= state.capacity(),
+            "no room for the DFlash2 draft block"
+        );
+        let ctrl = &sp.ctrl;
+        let accepted = ctrl_word(ctrl, SLOT_ACCEPTED)?;
+        let keep_rows = ctrl_word(ctrl, SLOT_KEEP)?;
+        let slot0_pos =
+            if chain > 0 { Some(ctrl_word(ctrl, slot_pos(0))?) } else { None };
+
+        let pass = ctx.begin_concurrent()?;
+        pass.set_label("dflash2_draft");
+        #[cfg(target_os = "linux")]
+        pass.set_short();
+        let draws = sp.verify_tokens.view(0, &[m])?;
+        spec_accept(
+            ctx,
+            &pass,
+            &draws,
+            &capacity.ids.view(0, &[m])?,
+            ctrl,
+            pos0,
+            ratio,
+            chain,
+        )?;
+        pass.level_barrier(&[ctrl])?;
+
+        // Roll back trunk GDN and PLE recurrent states to the accepted prefix
+        // using the batched 2-dispatch kernels. No trailing barrier is needed
+        // before `materialize_ctx` because trunk recurrent buffers are
+        // disjoint from DFlash2's scratch and sliding KV ring; `signal_done`
+        // at the end of the pass orders everything before the next verify pass.
+        self.encode_trunk_rollback_selected(
+            ctx, &pass, state, sp, m, &accepted, &keep_rows,
+        )?;
+
+        // Materialize accepted verify rows into the 5-layer DFlash2 KV ring.
+        df.materialize_ctx(
+            ctx,
+            &pass,
+            dst,
+            dsc,
+            &dsc.aux_verify,
+            m,
+            Arg::Gpu(&keep_rows),
+            pos0,
+            0,
+            &s.dequant,
+        )?;
+
+        if let Some(pos_word) = slot0_pos {
+            let block_len = df.config.attn_block_len(chain);
+            if !x_pre_staged {
+                crate::kernels::dflash2::fill_block_ids_u32(
+                    ctx,
+                    &pass,
+                    Some(&draws),
+                    &dsc.block_ids,
+                    Arg::Gpu(&accepted),
+                    df.config.mask_token_id,
+                    block_len,
+                )?;
+                pass.level_barrier(&[&dsc.block_ids])?;
+                self.embed_draft_rows(
+                    ctx,
+                    &pass,
+                    &dsc.block_ids.view(0, &[block_len])?,
+                    &dsc.x.view(0, &[block_len, h])?,
+                )?;
+                pass.level_barrier(&[&dsc.x])?;
+            }
+            let base_pos = Pos::gpu(&pos_word, pos0 + 1, pos0 + m);
+            let rng_step = dst.next_rng_step(chain);
+            df.encode_draft_block(
+                ctx,
+                &pass,
+                dst,
+                dsc,
+                &self.weights.lm_head,
+                self.draft_wide(state),
+                &dsc.block_ids,
+                base_pos,
+                0,
+                chain,
+                params,
+                rng_step,
+                &sp.draft_tokens,
+                &sp.draft_probs,
+                &sp.dists,
+                &s.dequant,
+            )?;
+        }
+        // In hybrid mode, keep `blk.40` MTP's KV + indexer caches and `hidden`
+        // synchronized with `mtp_block_caches` (no query, attention, o_proj,
+        // MoE, or LM head) so switching to MTP incurs zero catch-up stall.
+        if let (Some(mtp), Some(mst)) = (&self.weights.mtp, &state.mtp) {
+            let wide = cfg.hc_width();
+            let rope = Rope::Delta(state.rope_delta);
+            let x_staged = self.weights.embed_paged.is_some();
+            pass.level_barrier(&[&s.dequant])?;
+            if x_staged && !in_narrow_head(pending) {
+                ensure!(pos0 > 0, "a verify pass at position 0");
+                self.mtp_block_caches(
+                    ctx,
+                    &pass,
+                    mtp,
+                    mst,
+                    &mst.hidden.view(0, &[1, wide])?,
+                    &capacity.ids.view(0, &[1])?,
+                    pos0 - 1,
+                    s,
+                    &capacity.rows(1)?,
+                    rope,
+                    &[],
+                    true,
+                )?;
+                pass.level_barrier(&[])?;
+            }
+            let hidden = capacity.hyper.view(0, &[m, wide])?;
+            copy_row(ctx, &pass, &hidden, Arg::Gpu(&accepted), &mst.hidden)?;
+            let ps = capacity.rows(m)?;
+            if x_staged {
+                self.embed_draws_staged(
+                    ctx,
+                    &pass,
+                    &draws,
+                    &capacity.ids.view(0, &[m])?,
+                    &ps,
+                )?;
+            }
+            self.mtp_block_caches(
+                ctx,
+                &pass,
+                mtp,
+                mst,
+                &hidden,
+                &draws,
+                pos0,
+                s,
+                &ps,
+                rope,
+                &[],
+                x_staged,
+            )?;
+        }
+        s.sync.signal_done(&pass)?;
+        pass.end()
+    }
+
+    /// Host-driven rollback of trunk GDN and PLE recurrent states to `accepted`
+    /// of `m` verified rows when a DFlash2 generation stops on a token before
+    /// the GPU-accepted prefix.
+    fn encode_trunk_rollback_only<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &DecodeState,
+        s: &Scratch,
+        accepted: usize,
+        m: usize,
+    ) -> Result<EncodedPass<'a>> {
+        let cfg = &self.config;
+        let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        let pass = ctx.begin_concurrent()?;
+        pass.set_label("dflash2_rollback");
+        #[cfg(target_os = "linux")]
+        pass.set_short();
+        let heads = cfg.linear_num_value_heads;
+        let per_state = heads * GDN_HEAD_DIM * GDN_HEAD_DIM;
+        let mut gdn_index = 0usize;
+        for lstate in &state.layers {
+            if let LayerState::Gdn { state: st, conv_windows } = lstate {
+                let mid = sp.mid[gdn_index]
+                    .view(accepted * per_state, &[heads, GDN_HEAD_DIM, GDN_HEAD_DIM])?;
+                copy_words(ctx, &pass, &mid, st)?;
+                let x = prefix_rows(&sp.conv_in[gdn_index], m)?;
+                conv_window_rollback(
+                    ctx,
+                    &pass,
+                    &conv_windows[1 - state.conv_slot],
+                    &x,
+                    &conv_windows[state.conv_slot],
+                    accepted + 1,
+                )?;
+                gdn_index += 1;
+            }
+        }
+        if let (Some(pst), Some(x)) = (&state.ple, &sp.ple_conv_in) {
+            let x = prefix_rows(x, m)?;
+            conv_window_rollback(
+                ctx,
+                &pass,
+                &pst.conv_windows[1 - state.conv_slot],
+                &x,
+                &pst.conv_windows[state.conv_slot],
+                accepted + 1,
+            )?;
+        }
+        if let Some(mst) = &state.mtp {
+            let capacity = s
+                .prefill
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
+            let wide = cfg.hc_width();
+            let keep = capacity.hyper.view(accepted * wide, &[wide])?;
+            copy_words(ctx, &pass, &keep, &mst.hidden)?;
         }
         s.sync.signal_done(&pass)?;
         pass.end()

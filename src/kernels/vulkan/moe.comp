@@ -19,7 +19,8 @@
 // ---- Router top-k ----------------------------------------------------------
 // moe_router_topk_e<EPL>: F32 logits [E], one threadgroup.
 // moe_router_topk_rows_e<EPL>: BF16 logits [m, E], one threadgroup per row.
-#if defined(KERNEL_moe_router_topk_e8) || defined(KERNEL_moe_router_topk_rows_e8)
+#if defined(KERNEL_moe_router_topk_e8) || defined(KERNEL_moe_router_topk_rows_e8) || \
+    defined(KERNEL_moe_router_topk_e8_silu) || defined(KERNEL_moe_router_topk_rows_e8_silu)
 #define EPL 8
 #endif
 #if defined(KERNEL_moe_router_topk_e16) || defined(KERNEL_moe_router_topk_rows_e16)
@@ -29,15 +30,23 @@
 #define EPL 32
 #endif
 #ifdef EPL
-#if defined(KERNEL_moe_router_topk_rows_e8) || defined(KERNEL_moe_router_topk_rows_e16) || defined(KERNEL_moe_router_topk_rows_e32)
+#if defined(KERNEL_moe_router_topk_rows_e8) || defined(KERNEL_moe_router_topk_rows_e16) || \
+    defined(KERNEL_moe_router_topk_rows_e32) || defined(KERNEL_moe_router_topk_rows_e8_silu)
 #define ROUTER_ROWS
+#endif
+#if defined(KERNEL_moe_router_topk_e8_silu) || defined(KERNEL_moe_router_topk_rows_e8_silu)
+#define ROUTER_SILU
 #endif
 shared float probs[MOE_MAX_E];
 shared float red[32];
 shared float sel_exp[MOE_ROUTER_MAX_K];
 
 void main() {
+#ifdef ROUTER_SILU
+    uint E = arg_u32(6), K = arg_u32(7), renorm = arg_u32(8);
+#else
     uint E = arg_u32(3), K = arg_u32(4), renorm = arg_u32(5);
+#endif
     uint tid = thread_index_in_threadgroup, tg_size = threads_per_threadgroup.x;
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
 #ifdef ROUTER_ROWS
@@ -61,7 +70,28 @@ void main() {
     uint base = lane * EPL;
     float v[EPL];
     if (renorm != 0) {
-        if (sg != 0) return;
+        if (sg != 0) {
+#ifdef ROUTER_SILU
+            const uint silu_n = arg_u32(9);
+#ifdef ROUTER_ROWS
+            const uint64_t g_at = arg(3) + 2u * row * uint64_t(silu_n);
+            const uint64_t u_at = arg(4) + 2u * row * uint64_t(silu_n);
+            const uint64_t a_at = arg(5) + 2u * row * uint64_t(silu_n);
+#else
+            const uint64_t g_at = arg(3);
+            const uint64_t u_at = arg(4);
+            const uint64_t a_at = arg(5);
+#endif
+            U16 g_buf = U16(g_at), u_buf = U16(u_at), a_buf = U16(a_at);
+            const uint workers = tg_size - 32u;
+            for (uint j = tid - 32u; j < silu_n; j += workers) {
+                const float gv = bf16_value(g_buf.v[j]);
+                const float sv = gv / (1.0 + exp(-gv));
+                a_buf.v[j] = bf16_bits(sv * bf16_value(u_buf.v[j]));
+            }
+#endif
+            return;
+        }
         if (E == 32 * EPL) {
 #ifdef ROUTER_ROWS
             U32x4 wide = U32x4(logits_at);
@@ -122,7 +152,28 @@ void main() {
             probs[i] = p;
         }
         barrier();
-        if (sg != 0) return;
+        if (sg != 0) {
+#ifdef ROUTER_SILU
+            const uint silu_n = arg_u32(9);
+#ifdef ROUTER_ROWS
+            const uint64_t g_at = arg(3) + 2u * row * uint64_t(silu_n);
+            const uint64_t u_at = arg(4) + 2u * row * uint64_t(silu_n);
+            const uint64_t a_at = arg(5) + 2u * row * uint64_t(silu_n);
+#else
+            const uint64_t g_at = arg(3);
+            const uint64_t u_at = arg(4);
+            const uint64_t a_at = arg(5);
+#endif
+            U16 g_buf = U16(g_at), u_buf = U16(u_at), a_buf = U16(a_at);
+            const uint workers = tg_size - 32u;
+            for (uint j = tid - 32u; j < silu_n; j += workers) {
+                const float gv = bf16_value(g_buf.v[j]);
+                const float sv = gv / (1.0 + exp(-gv));
+                a_buf.v[j] = bf16_bits(sv * bf16_value(u_buf.v[j]));
+            }
+#endif
+            return;
+        }
         [[unroll]] for (uint j = 0; j < EPL; ++j) {
             v[j] = MOE_NAN;
             if (base + j < E) v[j] = probs[base + j];
@@ -173,18 +224,18 @@ void main() {
 // Fuses selected-expert gate/up projections and writes SwiGLU output.
 #ifdef KERNEL_moe_gather_gemv_q4_gate_up
 void main() {
-    uint K = arg_u32(9), GS = arg_u32(10), N = arg_u32(11);
+    uint K = arg_u32_ro(9), GS = arg_u32_ro(10), N = arg_u32_ro(11);
     uint row = threadgroup_position_in_grid.x, slot = threadgroup_position_in_grid.y;
     uint lane = thread_index_in_simdgroup;
     // A row number fits 32 bits (the offsets it scales to do not).
-    uint grow = U32(arg(7)).v[slot] * N + row;
+    uint grow = U32RO(arg(7)).v[slot] * N + row;
     uint words = K / 8, blocks = words / 4, bpg = GS / 32, groups = K / GS;
     uint64_t wrow = 4 * (uint64_t(grow) * words), srow = 2 * (uint64_t(grow) * groups);
-    U32x4 gate_wrow = U32x4(arg(0) + wrow);
-    U32x4 up_wrow = U32x4(arg(3) + wrow);
-    BF16 gate_scales = BF16(arg(1) + srow), gate_biases = BF16(arg(2) + srow);
-    BF16 up_scales = BF16(arg(4) + srow), up_biases = BF16(arg(5) + srow);
-    U32x4 xv = U32x4(arg(6));
+    U32x4RO gate_wrow = U32x4RO(arg(0) + wrow);
+    U32x4RO up_wrow = U32x4RO(arg(3) + wrow);
+    BF16RO gate_scales = BF16RO(arg(1) + srow), gate_biases = BF16RO(arg(2) + srow);
+    BF16RO up_scales = BF16RO(arg(4) + srow), up_biases = BF16RO(arg(5) + srow);
+    U32x4RO xv = U32x4RO(arg(6));
     float gate_sum = 0.0;
     float up_sum = 0.0;
     for (uint i = lane; i < blocks; i += 32) {
@@ -242,11 +293,11 @@ void main() {
 shared float xchg[SG * ROWS * STRIDE];
 #endif
 void main() {
-    uint K = arg_u32(9), GS = arg_u32(10), H = arg_u32(11), S = arg_u32(12), has_shared = arg_u32(13);
+    uint K = arg_u32_ro(9), GS = arg_u32_ro(10), H = arg_u32_ro(11), S = arg_u32_ro(12), has_shared = arg_u32_ro(13);
     // Every argument is read once, here: nothing hoists a load out of a loop.
     uint64_t codes = arg(0), scales_at = arg(1), biases_at = arg(2), x = arg(3);
-    U32 indices = U32(arg(4));
-    F32 scores = F32(arg(5));
+    U32RO indices = U32RO(arg(4));
+    F32RO scores = F32RO(arg(5));
     uint group = threadgroup_position_in_grid.x;
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
     uint hlane = lane % LANES;
@@ -257,9 +308,9 @@ void main() {
     for (uint slot = sg; slot < S; slot += SG) {
         // A row number fits 32 bits (the offsets it scales to do not).
         uint grow = indices.v[slot] * H + row;
-        U32x4 wrow = U32x4(codes + 4 * (uint64_t(grow) * words));
-        BF16 scales = BF16(scales_at + 2 * (uint64_t(grow) * groups)), biases = BF16(biases_at + 2 * (uint64_t(grow) * groups));
-        U32x4 xv = U32x4(x + 2 * (uint64_t(slot) * K));
+        U32x4RO wrow = U32x4RO(codes + 4 * (uint64_t(grow) * words));
+        BF16RO scales = BF16RO(scales_at + 2 * (uint64_t(grow) * groups)), biases = BF16RO(biases_at + 2 * (uint64_t(grow) * groups));
+        U32x4RO xv = U32x4RO(x + 2 * (uint64_t(slot) * K));
         precise float sum = 0.0;
         for (uint i = hlane; i < blocks; i += LANES) {
             uint g = i / bpg;
@@ -336,11 +387,11 @@ void main() {
 #define DOWN_ROWS 16
 shared float xchg[MOE_MAX_K * DOWN_ROWS];
 void main() {
-    uint K = arg_u32(9), GS = arg_u32(10), H = arg_u32(11), S = arg_u32(12), has_shared = arg_u32(13);
+    uint K = arg_u32_ro(9), GS = arg_u32_ro(10), H = arg_u32_ro(11), S = arg_u32_ro(12), has_shared = arg_u32_ro(13);
     uint64_t codes = arg(0), scales_at = arg(1), biases_at = arg(2);
-    U32x4 xv = U32x4(arg(3));
-    U32 indices = U32(arg(4));
-    F32 scores = F32(arg(5));
+    U32x4RO xv = U32x4RO(arg(3));
+    U32RO indices = U32RO(arg(4));
+    F32RO scores = F32RO(arg(5));
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
     uint nsg = threads_per_threadgroup.x / 32;
     uint row0 = threadgroup_position_in_grid.x * DOWN_ROWS;
@@ -352,7 +403,7 @@ void main() {
     // A lane past the row's blocks reads block 0 and adds nothing.
     bool on = i < blocks;
     i = on ? i : 0;
-    uint g = i / bpg;
+    uint g = (bpg & (bpg - 1u)) == 0u ? (i >> uint(findLSB(bpg))) : (i / bpg);
     for (uint slot = sg; slot < S; slot += nsg) {
         vec4 xlo[4], xhi[4];
         precise float xs = 0.0;
@@ -365,8 +416,8 @@ void main() {
         // The expert's rows from row0 are consecutive. A row number fits 32
         // bits (the offsets it scales to do not).
         uint grow = indices.v[slot] * H + row0;
-        U32x4 wrow = U32x4(codes + 16 * (uint64_t(grow) * blocks));
-        BF16 scales = BF16(scales_at + 2 * (uint64_t(grow) * groups)), biases = BF16(biases_at + 2 * (uint64_t(grow) * groups));
+        U32x4RO wrow = U32x4RO(codes + 16 * (uint64_t(grow) * blocks));
+        BF16RO scales = BF16RO(scales_at + 2 * (uint64_t(grow) * groups)), biases = BF16RO(biases_at + 2 * (uint64_t(grow) * groups));
         for (uint r = 0; r < nrows; ++r) {
             uvec4 w4 = wrow.v[r * blocks + i];
             float scale = float(scales.v[r * groups + g]);
@@ -408,7 +459,7 @@ void main() {
 #ifdef MAXR
 shared uint tg_pairs[MOE_SMALLM_MAX_S];
 void main() {
-    uint K = arg_u32(9), GS = arg_u32(10), N = arg_u32(11), S = arg_u32(12), TOPK = arg_u32(13);
+    uint K = arg_u32_ro(9), GS = arg_u32_ro(10), N = arg_u32_ro(11), S = arg_u32_ro(12), TOPK = arg_u32_ro(13);
     U32 indices = U32(arg(7));
     uvec2 tg = threadgroup_position_in_grid.xy;
     uint lane = thread_index_in_threadgroup;
@@ -445,16 +496,16 @@ void main() {
     uint sg = simdgroup_index_in_threadgroup, sl = thread_index_in_simdgroup;
     uint row0 = (tg.x * 2 + sg) * R4;
     uint words = K / 8, blocks = K / 16, bpg = GS / 16, groups = K / GS;
-    U32x4 xw = U32x4(arg(6));
+    U32x4RO xw = U32x4RO(arg(6));
     uint64_t y = arg(8);
     // The expert's R4 rows from row0 are consecutive: row r4's block i is
     // wrow.v[r4 * blocks + i], its group g scales.v[r4 * groups + g]. A row
     // number fits 32 bits (the offsets it scales to do not).
     uint grow = e * N + row0;
     uint64_t wrow = 4 * (uint64_t(grow) * words), srow = 2 * (uint64_t(grow) * groups);
-    U32x2 g_wrow = U32x2(arg(0) + wrow), u_wrow = U32x2(arg(3) + wrow);
-    BF16 g_scales = BF16(arg(1) + srow), g_biases = BF16(arg(2) + srow);
-    BF16 u_scales = BF16(arg(4) + srow), u_biases = BF16(arg(5) + srow);
+    U32x2RO g_wrow = U32x2RO(arg(0) + wrow), u_wrow = U32x2RO(arg(3) + wrow);
+    BF16RO g_scales = BF16RO(arg(1) + srow), g_biases = BF16RO(arg(2) + srow);
+    BF16RO u_scales = BF16RO(arg(4) + srow), u_biases = BF16RO(arg(5) + srow);
     precise float acc_g[MAXR][R4];
     precise float acc_u[MAXR][R4];
     [[unroll]] for (uint ri = 0; ri < MAXR; ++ri) {
@@ -540,15 +591,17 @@ void main() {
 // 105.6 to 103.4, one row 42.7 to 41.3 (2026-11-11, smallm_verify_timing).
 #if defined(KERNEL_moe_smallm_q4_gate_up_r4) || defined(KERNEL_moe_smallm_q4_gate_up_r8)
 void main() {
-    uint K = arg_u32(9), GS = arg_u32(10), N = arg_u32(11), TOPK = arg_u32(13);
-    U32 indices = U32(arg(7));
+    uint K = arg_u32_ro(9), GS = arg_u32_ro(10), N = arg_u32_ro(11), TOPK = arg_u32_ro(13);
+    U32RO indices = U32RO(arg(7));
     uvec2 tg = threadgroup_position_in_grid.xy;
     uint lane = thread_index_in_simdgroup, hr = lane >> 4, g = lane & 15u;
     uint p = tg.y;
     uint e = indices.v[p];
     uint row = tg.x * 2 + hr;
     uint pairs = K / 32, groups = K / GS, ppg = GS / 32;
-    U32x4 xw = U32x4(arg(6));
+    bool ppg_pow2 = (ppg & (ppg - 1u)) == 0u;
+    uint ppg_sh = uint(findLSB(ppg));
+    U32x4RO xw = U32x4RO(arg(6));
     uint64_t y = arg(8);
     // The row's place in the stacks as 32-bit indices from their starts (the
     // wrapper holds a stack under 4 GB): six row addresses a thread would
@@ -557,14 +610,14 @@ void main() {
     // smallm_verify_timing).
     uint grow = e * N + row;
     uint wat = grow * pairs, sat = grow * groups;
-    U32x4 g_codes = U32x4(arg(0)), u_codes = U32x4(arg(3));
-    BF16 g_scales = BF16(arg(1)), g_biases = BF16(arg(2));
-    BF16 u_scales = BF16(arg(4)), u_biases = BF16(arg(5));
+    U32x4RO g_codes = U32x4RO(arg(0)), u_codes = U32x4RO(arg(3));
+    BF16RO g_scales = BF16RO(arg(1)), g_biases = BF16RO(arg(2));
+    BF16RO u_scales = BF16RO(arg(4)), u_biases = BF16RO(arg(5));
     // The pair's token row in x, in the 16-byte loads the walk reads.
     uint xrow = (p / TOPK) * (K / 8);
     precise float ag0 = 0.0, ag1 = 0.0, au0 = 0.0, au1 = 0.0;
     for (uint bp = g; bp < pairs; bp += 16) {
-        uint grp = sat + bp / ppg;
+        uint grp = sat + (ppg_pow2 ? (bp >> ppg_sh) : (bp / ppg));
         uvec4 gw = g_codes.v[wat + bp], uw = u_codes.v[wat + bp];
         float gs = float(g_scales.v[grp]), gb = float(g_biases.v[grp]);
         float us = float(u_scales.v[grp]), ub = float(u_biases.v[grp]);
@@ -611,16 +664,20 @@ void main() {
 // add in the expert-major GEMV's order (the gate/up kernel above): bit-
 // identical to the reference chain. 81 to 73 us per layer at m = 3, 39 to 30
 // at m = 1 (2026-11-10, smallm_moe_timing).
-#ifdef KERNEL_moe_smallm_q4_down_combine
+#if defined(KERNEL_moe_smallm_q4_down_combine) || defined(KERNEL_moe_smallm_q4_down_combine_hc_inject)
 #define SMALLM_DOWN_ROWS 8
 shared float part[MOE_MAX_K * SMALLM_DOWN_ROWS];
 void main() {
-    uint K = arg_u32(9), GS = arg_u32(10), N = arg_u32(11), TOPK = arg_u32(12);
-    U32x4 codes = U32x4(arg(0));
-    BF16 scales = BF16(arg(1)), biases = BF16(arg(2));
-    U32x4 xv = U32x4(arg(3));
-    U32 indices = U32(arg(4));
-    F32 scores = F32(arg(5));
+#ifdef KERNEL_moe_smallm_q4_down_combine_hc_inject
+    uint K = arg_u32_ro(10), GS = arg_u32_ro(11), N = arg_u32_ro(12), TOPK = arg_u32_ro(13);
+#else
+    uint K = arg_u32_ro(9), GS = arg_u32_ro(10), N = arg_u32_ro(11), TOPK = arg_u32_ro(12);
+#endif
+    U32x4RO codes = U32x4RO(arg(0));
+    BF16RO scales = BF16RO(arg(1)), biases = BF16RO(arg(2));
+    U32x4RO xv = U32x4RO(arg(3));
+    U32RO indices = U32RO(arg(4));
+    F32RO scores = F32RO(arg(5));
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
     uint nsg = threads_per_threadgroup.x / 32;
     uint row = threadgroup_position_in_grid.y;
@@ -631,7 +688,7 @@ void main() {
     // A lane past the row's blocks reads the first and adds nothing.
     bool on = lane < pairs;
     uint bp = on ? lane : 0;
-    uint grp = bp / ppg;
+    uint grp = (ppg & (ppg - 1u)) == 0u ? (bp >> uint(findLSB(ppg))) : (bp / ppg);
     for (uint k = sg; k < TOPK; k += nsg) {
         uint pair = row * TOPK + k;
         uint xat = pair * (K / 8) + 4 * bp;
@@ -675,10 +732,25 @@ void main() {
         uint r = lane;
         precise float combined = 0.0;
         for (uint k = 0; k < TOPK; ++k) combined += scores.v[row * TOPK + k] * part[k * SMALLM_DOWN_ROWS + r];
+        uint64_t at = uint64_t(2) * (uint64_t(row) * uint64_t(N) + uint64_t(row0 + r));
+#ifdef KERNEL_moe_smallm_q4_down_combine_hc_inject
+        precise float gsig = 1.0 / (1.0 + exp(-float(BF16RO(arg(7)).v[row])));
+        precise float v = float(bfloat16_t(combined)) + gsig * float(BF16RO(arg(6) + at).v[0]);
+        float bv = float(bfloat16_t(v));
+        uint G = arg_u32_ro(14);
+        float inv_g = arg_f32_ro(15);
+        BF16RO inj = BF16RO(arg(9) + uint64_t(2) * uint64_t(row) * uint64_t(G));
+        for (uint g = 0u; g < G; ++g) {
+            float logit = float(inj.v[g]) * inv_g;
+            float w_inj = 2.0 / (1.0 + exp(-logit));
+            uint64_t hp = arg(8) + uint64_t(2) * ((uint64_t(row) * uint64_t(G) + uint64_t(g)) * uint64_t(N) + uint64_t(row0 + r));
+            BF16(hp).v[0] = bfloat16_t(fma(bv, w_inj, float(BF16(hp).v[0])));
+        }
+#else
         precise float gsig = 1.0 / (1.0 + exp(-float(BF16(arg(7)).v[row])));
-        uint64_t at = 2 * (uint64_t(row) * N + row0 + r);
         precise float v = float(bfloat16_t(combined)) + gsig * float(BF16(arg(6) + at).v[0]);
         BF16(arg(8) + at).v[0] = bfloat16_t(v);
+#endif
     }
 }
 #endif

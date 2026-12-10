@@ -1,0 +1,653 @@
+#version 460
+// M5-family (16x16x16 SINT8 x SINT8 -> SINT32 cooperative-matrix) direct
+// zero-shared-memory Q8_0 GEMM, multi-set GEMM, fused GeGLU, and fused PLE
+// kernels for EmbeddingGemma 2 (modeled on qwen_gguf_i8.comp: 175 GPRs,
+// 576 threads/core, 0:0 spills, 0 SMEM, 0 barriers in GEMM).
+//
+// - eg2_quant_bf16_to_i8_g32_b: 0-SMEM, 0-barrier per-32 BF16 -> MatB_i8
+//   quantizer, Grid (K/32, ceil(M/16), 1), tg (128, 1, 1) (ABI-compatible
+//   for Vision/Audio callers).
+// - eg2_quant_bf16_to_i8_g32_b_m32: 16-byte U32x4RO load, 0-SMEM, 0-barrier,
+//   100%-active-lane quantizer, Grid (K/32, ceil(M/32), 1), tg (128, 1, 1).
+// - eg2_i8_q8_0_sets_m64: 64 N x 64 M multi-set (1..3) F32 GEMM.
+// - eg2_i8_geglu_q8_0_m32: 64 N x 32 M fused GeGLU -> BF16 (32 acc regs).
+// - eg2_i8_ple_q8_0_m64: 64 N x 64 M fused PLE -> BF16 (32 acc regs).
+#define LILY_PRECISE_ISOLATED
+#define GLM53_NO_IQ2_XXS_DOT
+#include "common.glsl"
+#include "matmul.glsl"
+#include "glm53_quant.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Eg2I8U16RO { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Eg2I8U16x4RO { u16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Eg2I8F32x2RO { vec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Eg2I8F32x4RO { vec4 v[]; };
+
+#define MatA_i8  coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatB_i8  coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatC_i32 coopmat<int,    gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+#define MAT_I8_OF_VEC2(m, v)                                                                  \
+    {                                                                                         \
+        uvec2 bv = v;                                                                         \
+        i8vec4 b0 = i8vec4(unpack8(bv.x));                                                    \
+        i8vec4 b1 = i8vec4(unpack8(bv.y));                                                    \
+        m[0] = b0.x; m[1] = b0.y; m[2] = b0.z; m[3] = b0.w;                                   \
+        m[4] = b1.x; m[5] = b1.y; m[6] = b1.z; m[7] = b1.w;                                   \
+    }
+
+#if defined(KERNEL_eg2_quant_bf16_to_i8_g32_b) || defined(KERNEL_eg2_quant_bf16_to_i8_g32_b_m32)
+vec4 eg2_q8b_bf4(uvec2 p) {
+    return vec4(
+        uintBitsToFloat(p.x << 16u),
+        uintBitsToFloat(p.x & 0xffff0000u),
+        uintBitsToFloat(p.y << 16u),
+        uintBitsToFloat(p.y & 0xffff0000u)
+    );
+}
+#endif
+
+// ===========================================================================
+// 1a. Zero-SMEM, zero-barrier per-32 BF16 -> MatB_i8 quantizer (16 rows/WG)
+// ===========================================================================
+// Buffers: 0 X (BF16 [M, K]), 1 aq_b (U32x2), 2 am_b (F32), 3 qs_b (F32).
+// Params:  4 M, 5 K (multiple of 32), 6 want_qsum (0 = Q8_0, 1 = Q4_K).
+// Grid: (K / 32, ceil(M / 16), 1), threadgroup (128, 1, 1).
+#ifdef KERNEL_eg2_quant_bf16_to_i8_g32_b
+void main() {
+    const uint M = arg_u32_ro(4), K = arg_u32_ro(5), want_qsum = arg_u32_ro(6);
+    const uint g32 = gl_WorkGroupID.x;
+    const uint m_blk = gl_WorkGroupID.y;
+    const uint K32 = K >> 5u;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row_in_sg = lane >> 3u;
+    const uint sub = lane & 7u;
+    const uint row_local = sg * 4u + row_in_sg;
+    const uint m_row = m_blk * 16u + row_local;
+    const uint tile_idx = m_blk * K32 + g32;
+
+    vec4 vf = vec4(0.0);
+    if (m_row < M) {
+        const uint64_t row_ptr = arg(0) + 2u * (uint64_t(m_row) * uint64_t(K) + uint64_t(g32) * 32u);
+        vec4 v;
+        if ((row_ptr & 3ul) == 0ul) {
+            v = eg2_q8b_bf4(U32x2RO(row_ptr).v[sub]);
+        } else {
+            Eg2I8U16RO u = Eg2I8U16RO(row_ptr);
+            const uint at = sub * 4u;
+            const uint w0 = uint(u.v[at]) | (uint(u.v[at + 1u]) << 16u);
+            const uint w1 = uint(u.v[at + 2u]) | (uint(u.v[at + 3u]) << 16u);
+            v = eg2_q8b_bf4(uvec2(w0, w1));
+        }
+        const bvec4 fin = bvec4(!isnan(v.x) && !isinf(v.x), !isnan(v.y) && !isinf(v.y),
+                                !isnan(v.z) && !isinf(v.z), !isnan(v.w) && !isinf(v.w));
+        vf = mix(vec4(0.0), v, fin);
+    }
+
+    const vec4 av = abs(vf);
+    float amax = max(max(av.x, av.y), max(av.z, av.w));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+    float sx = 0.0;
+    ivec4 q = ivec4(0);
+    if (amax > 0.0 && !isinf(amax)) {
+        sx = amax;
+        if (amax >= 1.0e-35) {
+            const float inv = 127.0 / amax;
+            q = ivec4(roundEven(clamp(vf * inv, -127.0, 127.0)));
+        } else {
+            // Tiny / subnormal BF16 groups (2^-133 .. ~1e-35): prescale by 2^64.
+            const float PRESCALE = 18446744073709551616.0;
+            const float inv = 127.0 / (amax * PRESCALE);
+            q = ivec4(roundEven(clamp((vf * PRESCALE) * inv, -127.0, 127.0)));
+        }
+    }
+    if (sub == 0u) {
+        F32(arg(2)).v[tile_idx * 16u + row_local] = sx;
+    }
+    if (want_qsum != 0u) {
+        int qsum = q.x + q.y + q.z + q.w;
+        qsum += subgroupShuffleXor(qsum, 1u);
+        qsum += subgroupShuffleXor(qsum, 2u);
+        qsum += subgroupShuffleXor(qsum, 4u);
+        if (sub == 0u) {
+            F32(arg(3)).v[tile_idx * 16u + row_local] = float(qsum);
+        }
+    }
+
+    // 4x4 byte transpose within each subgroup (0 SMEM, 0 barriers, all 4 SGs write).
+    const uint w = pack32(i8vec4(q));
+    const uint lo16 = w & 0xffffu;
+    const uint hi16 = w >> 16u;
+    const bool odd_r = (row_in_sg & 1u) != 0u;
+    const uint recv1 = subgroupShuffleXor(odd_r ? lo16 : hi16, 8u);
+    const uint a16 = odd_r ? recv1 : lo16;
+    const uint b16 = odd_r ? hi16 : recv1;
+    const uint ab_k0 = (a16 & 0xffu) | ((b16 & 0xffu) << 8u);
+    const uint ab_k1 = ((a16 >> 8u) & 0xffu) | (b16 & 0xff00u);
+    const uint peer_k0 = subgroupShuffleXor(ab_k0, 16u);
+    const uint peer_k1 = subgroupShuffleXor(ab_k1, 16u);
+    if (row_in_sg < 2u) {
+        const uint col_k0 = ab_k0 | (peer_k0 << 16u);
+        const uint col_k1 = ab_k1 | (peer_k1 << 16u);
+        const uint kh = sub >> 2u;
+        const uint kp8 = ((sub & 3u) << 1u) | row_in_sg;
+        const uint lane_out = ((kp8 & 3u) << 1u) | ((kp8 & 4u) << 2u) | (sg & 1u) | ((sg & 2u) << 2u);
+        U32x2(arg(1)).v[tile_idx * 64u + kh * 32u + lane_out] = uvec2(col_k0, col_k1);
+    }
+}
+#endif
+
+// ===========================================================================
+// 1b. High-BW 16-byte load, 0-SMEM, 0-barrier, 100%-active quantizer (32 rows/WG)
+// ===========================================================================
+// Buffers: 0 X (BF16 [M, K]), 1 aq_b (U32x2), 2 am_b (F32).
+// Params:  3 M, 4 K (multiple of 32).
+// Grid: (K / 32, ceil(M / 32), 1), threadgroup (128, 1, 1).
+#ifdef KERNEL_eg2_quant_bf16_to_i8_g32_b_m32
+void main() {
+    const uint M = arg_u32_ro(3), K = arg_u32_ro(4);
+    const uint M16 = (M + 15u) >> 4u;
+    const uint sg = gl_SubgroupID;
+    const uint m_blk = gl_WorkGroupID.y * 2u + (sg >> 1u);
+    if (m_blk >= M16) return;
+
+    const uint g32 = gl_WorkGroupID.x;
+    const uint K32 = K >> 5u;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint quad_in_blk = ((sg & 1u) << 1u) | (lane >> 4u);
+    const uint row_in_quad = (lane >> 2u) & 3u;
+    const uint sub4 = lane & 3u;
+    const uint row_local = (quad_in_blk << 2u) | row_in_quad;
+    const uint m_row = m_blk * 16u + row_local;
+    const uint tile_idx = m_blk * K32 + g32;
+
+    vec4 vf0 = vec4(0.0), vf1 = vec4(0.0);
+    if (m_row < M) {
+        const uint64_t row_ptr = arg(0) + 2u * (uint64_t(m_row) * uint64_t(K) + uint64_t(g32) * 32u);
+        vec4 v0, v1;
+        if ((row_ptr & 3ul) == 0ul) {
+            const uvec4 raw = U32x4RO(row_ptr).v[sub4];
+            v0 = eg2_q8b_bf4(raw.xy);
+            v1 = eg2_q8b_bf4(raw.zw);
+        } else {
+            Eg2I8U16RO u = Eg2I8U16RO(row_ptr);
+            const uint at = sub4 * 8u;
+            v0 = eg2_q8b_bf4(uvec2(
+                uint(u.v[at])      | (uint(u.v[at + 1u]) << 16u),
+                uint(u.v[at + 2u]) | (uint(u.v[at + 3u]) << 16u)
+            ));
+            v1 = eg2_q8b_bf4(uvec2(
+                uint(u.v[at + 4u]) | (uint(u.v[at + 5u]) << 16u),
+                uint(u.v[at + 6u]) | (uint(u.v[at + 7u]) << 16u)
+            ));
+        }
+        const bvec4 fin0 = bvec4(!isnan(v0.x) && !isinf(v0.x), !isnan(v0.y) && !isinf(v0.y),
+                                 !isnan(v0.z) && !isinf(v0.z), !isnan(v0.w) && !isinf(v0.w));
+        const bvec4 fin1 = bvec4(!isnan(v1.x) && !isinf(v1.x), !isnan(v1.y) && !isinf(v1.y),
+                                 !isnan(v1.z) && !isinf(v1.z), !isnan(v1.w) && !isinf(v1.w));
+        vf0 = mix(vec4(0.0), v0, fin0);
+        vf1 = mix(vec4(0.0), v1, fin1);
+    }
+
+    const vec4 av = max(abs(vf0), abs(vf1));
+    float amax = max(max(av.x, av.y), max(av.z, av.w));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+
+    float sx = 0.0;
+    ivec4 q0 = ivec4(0), q1 = ivec4(0);
+    if (amax > 0.0 && !isinf(amax)) {
+        sx = amax;
+        if (amax >= 1.0e-35) {
+            const float inv = 127.0 / amax;
+            q0 = ivec4(roundEven(clamp(vf0 * inv, -127.0, 127.0)));
+            q1 = ivec4(roundEven(clamp(vf1 * inv, -127.0, 127.0)));
+        } else {
+            const float PRESCALE = 18446744073709551616.0;
+            const float inv = 127.0 / (amax * PRESCALE);
+            q0 = ivec4(roundEven(clamp((vf0 * PRESCALE) * inv, -127.0, 127.0)));
+            q1 = ivec4(roundEven(clamp((vf1 * PRESCALE) * inv, -127.0, 127.0)));
+        }
+    }
+    if (sub4 == 0u) {
+        F32(arg(2)).v[tile_idx * 16u + row_local] = sx;
+    }
+
+    // 4x4 byte transpose for q0 (emitted by row_in_quad 0,1) and q1 (emitted by row_in_quad 2,3).
+    const bool odd_r = (row_in_quad & 1u) != 0u;
+    const uint w0 = pack32(i8vec4(q0));
+    const uint lo0 = w0 & 0xffffu, hi0 = w0 >> 16u;
+    const uint r0 = subgroupShuffleXor(odd_r ? lo0 : hi0, 4u);
+    const uint a0 = odd_r ? r0 : lo0, b0 = odd_r ? hi0 : r0;
+    const uint ab0_k0 = (a0 & 0xffu) | ((b0 & 0xffu) << 8u);
+    const uint ab0_k1 = ((a0 >> 8u) & 0xffu) | (b0 & 0xff00u);
+    const uint p0_k0 = subgroupShuffleXor(ab0_k0, 8u);
+    const uint p0_k1 = subgroupShuffleXor(ab0_k1, 8u);
+
+    const uint w1 = pack32(i8vec4(q1));
+    const uint lo1 = w1 & 0xffffu, hi1 = w1 >> 16u;
+    const uint r1 = subgroupShuffleXor(odd_r ? lo1 : hi1, 4u);
+    const uint a1 = odd_r ? r1 : lo1, b1 = odd_r ? hi1 : r1;
+    const uint ab1_k0 = (a1 & 0xffu) | ((b1 & 0xffu) << 8u);
+    const uint ab1_k1 = ((a1 >> 8u) & 0xffu) | (b1 & 0xff00u);
+    const uint p1_k0 = subgroupShuffleXor(ab1_k0, 8u);
+    const uint p1_k1 = subgroupShuffleXor(ab1_k1, 8u);
+
+    const bool lo_half = row_in_quad < 2u;
+    const uint out_k0 = lo_half ? (ab0_k0 | (p0_k0 << 16u)) : (p1_k0 | (ab1_k0 << 16u));
+    const uint out_k1 = lo_half ? (ab0_k1 | (p0_k1 << 16u)) : (p1_k1 | (ab1_k1 << 16u));
+    const uint kh = sub4 >> 1u;
+    const uint kp8 = ((sub4 & 1u) << 2u) | row_in_quad;
+    const uint lane_out = ((kp8 & 3u) << 1u) | ((kp8 & 4u) << 2u)
+                        | (quad_in_blk & 1u) | ((quad_in_blk & 2u) << 2u);
+    U32x2(arg(1)).v[tile_idx * 64u + kh * 32u + lane_out] = uvec2(out_k0, out_k1);
+}
+#endif
+
+// ===========================================================================
+// 2. Shared helpers for zero-SMEM, zero-barrier direct Q8_0 INT8 GEMM / GeGLU / PLE
+// ===========================================================================
+#if defined(KERNEL_eg2_i8_q8_0_sets_m64) || defined(KERNEL_eg2_i8_geglu_q8_0_m32) || \
+    defined(KERNEL_eg2_i8_ple_q8_0_m64)
+
+// Parameter-only precise product so tiny BF16 scales (down to 2^-133) do not
+// underflow by contracting `sx * d` before multiplying by `ia`.
+vec4 eg2_i8_pmul4(float s, vec4 v) {
+    precise vec4 r = s * v;
+    return r;
+}
+
+float eg2_i8_gelu_tanh(float x) {
+    float x3 = x * x * x;
+    float u = 0.7978845608028654 * (x + 0.044715 * x3);
+    float t = u > 10.0 ? 1.0 : (u < -10.0 ? -1.0 : tanh(u));
+    return 0.5 * x * (1.0 + t);
+}
+
+#define EG2_I8_SWIZZLE_8(tx, ty)                                                             \
+    uint tx = gl_WorkGroupID.x;                                                              \
+    uint ty = gl_WorkGroupID.y;                                                              \
+    {                                                                                        \
+        const uint num_x = gl_NumWorkGroups.x;                                               \
+        const uint num_y = gl_NumWorkGroups.y;                                               \
+        if (num_x > 8u && num_y >= 8u && num_y <= (0xffffffffu / num_x)) {                   \
+            const uint SW = 8u;                                                              \
+            const uint linear = ty * num_x + tx;                                             \
+            const uint strip_size = SW * num_y;                                              \
+            const uint strip = linear / strip_size;                                          \
+            const uint rem = linear - strip * strip_size;                                    \
+            const uint strip_w = min(SW, num_x - strip * SW);                                \
+            ty = rem / strip_w;                                                              \
+            tx = strip * SW + (rem - ty * strip_w);                                          \
+        }                                                                                    \
+    }
+
+void eg2_i8_store_f32_block(uint64_t Y_addr, uint M, uint N,
+                            uint n_out, uint m_out, vec4 a0, vec4 a1) {
+    if (n_out >= N) return;
+    const bool pairs = (n_out + 1u < N) && ((N & 1u) == 0u) && ((Y_addr & 3ul) == 0ul);
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        if (m_out + j >= M) break;
+        const uint64_t at = uint64_t(m_out + j) * uint64_t(N) + uint64_t(n_out);
+        if (pairs) {
+            U32x2(Y_addr + 4u * at).v[0] = uvec2(floatBitsToUint(a0[j]), floatBitsToUint(a1[j]));
+        } else {
+            F32(Y_addr + 4u * at).v[0] = a0[j];
+            if (n_out + 1u < N) {
+                F32(Y_addr + 4u * at + 4u).v[0] = a1[j];
+            }
+        }
+    }
+}
+
+void eg2_i8_store_bf16_block(uint64_t C_addr, uint M, uint N,
+                             uint n_out, uint m_out, vec4 v0, vec4 v1) {
+    if (n_out >= N) return;
+    const bool pairs = (n_out + 1u < N) && ((N & 1u) == 0u) && ((C_addr & 3ul) == 0ul);
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        if (m_out + j >= M) break;
+        const uint64_t at = uint64_t(m_out + j) * uint64_t(N) + uint64_t(n_out);
+        const uint16_t b0 = bf16_bits(v0[j]);
+        const uint16_t b1 = bf16_bits(v1[j]);
+        if (pairs) {
+            U32(C_addr + 2u * at).v[0] = uint(b0) | (uint(b1) << 16u);
+        } else {
+            U16(C_addr + 2u * at).v[0] = b0;
+            if (n_out + 1u < N) {
+                U16(C_addr + 2u * at + 2u).v[0] = b1;
+            }
+        }
+    }
+}
+
+#define EG2_I8_RESOLVE_SET_ARG(base_arg, raw_wg, wg, set_idx, N) \
+    uint wg = (raw_wg);                                          \
+    uint set_idx = 0u;                                           \
+    uint N = arg_u32_ro(base_arg);                               \
+    [[unroll]] for (uint s = 0u; s < 2u; s++) {                  \
+        const uint g = (N + 63u) >> 6u;                          \
+        if (set_idx == s && wg >= g) {                           \
+            wg -= g;                                             \
+            set_idx = s + 1u;                                    \
+            N = arg_u32_ro((base_arg) + 1u + s);                 \
+        }                                                        \
+    }
+#endif
+
+// ===========================================================================
+// 3. Q8_0 Direct Zero-SMEM Multi-Set (1..3) F32 GEMM (64 N x 64 M, 128 thr)
+// ===========================================================================
+// Buffers: 0 aq_b, 1 am_b, 2 W0, 3 W1, 4 W2, 5 Y0, 6 Y1, 7 Y2.
+// Params:  8 K, 9 M, 10 row_bytes, 11 N0, 12 N1, 13 N2.
+#ifdef KERNEL_eg2_i8_q8_0_sets_m64
+void main() {
+    EG2_I8_SWIZZLE_8(tile_x, tile_y)
+    EG2_I8_RESOLVE_SET_ARG(11u, tile_x, wg, set, N)
+    const uint K = arg_u32_ro(8), M = arg_u32_ro(9), row_bytes = arg_u32_ro(10);
+    const uint n0 = wg * 64u + 16u * gl_SubgroupID;
+    const uint m0 = tile_y * 64u;
+    if (n0 >= N || m0 >= M) return;
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint lr = mat_lane_row(), lc = mat_lane_col();
+    const uint q_off0 = 2u + 8u * mat_a_half();
+    const uint16_t shift_ao = uint16_t(8u * mat_a_odd());
+
+    const uint64_t W_base = arg(2u + set);
+    const uint64_t wr0 = W_base + uint64_t(min(n0 + lr, N - 1u)) * uint64_t(row_bytes);
+    const uint64_t wr1 = W_base + uint64_t(min(n0 + lr + 1u, N - 1u)) * uint64_t(row_bytes);
+
+    const uint K32 = K >> 5u;
+    const uint M16 = (M + 15u) >> 4u;
+    const uint mb0 = min(tile_y * 4u,      M16 - 1u) * K32;
+    const uint mb1 = min(tile_y * 4u + 1u, M16 - 1u) * K32;
+    const uint mb2 = min(tile_y * 4u + 2u, M16 - 1u) * K32;
+    const uint mb3 = min(tile_y * 4u + 3u, M16 - 1u) * K32;
+
+    U32x2RO aq_b = U32x2RO(arg(0));
+    Eg2I8F32x4RO am_b = Eg2I8F32x4RO(arg(1));
+    const uint lc4 = lc >> 2u;
+
+    vec4 acc0[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+    vec4 acc1[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+
+#define Q8S_STEP(idx, mb_base)                                                                \
+    {                                                                                         \
+        const uint t_idx = (mb_base) + g32;                                                   \
+        const uvec2 bv0 = aq_b.v[t_idx * 64u + lane];                                         \
+        const uvec2 bv1 = aq_b.v[t_idx * 64u + 32u + lane];                                   \
+        const vec4  sx  = am_b.v[t_idx * 4u + lc4];                                           \
+        MatB_i8 mb_lo, mb_hi;                                                                 \
+        MAT_I8_OF_VEC2(mb_lo, bv0)                                                            \
+        MAT_I8_OF_VEC2(mb_hi, bv1)                                                            \
+        MatC_i32 ia = MatC_i32(0);                                                            \
+        ia = coopMatMulAdd(ma0, mb_lo, ia);                                                   \
+        ia = coopMatMulAdd(ma1, mb_hi, ia);                                                   \
+        acc0[idx] = fma(sx, eg2_i8_pmul4(d0, vec4(ia[0], ia[1], ia[2], ia[3])), acc0[idx]);   \
+        acc1[idx] = fma(sx, eg2_i8_pmul4(d1, vec4(ia[4], ia[5], ia[6], ia[7])), acc1[idx]);   \
+    }
+
+    for (uint g32 = 0u; g32 < K32; ++g32) {
+        const uint64_t boff = uint64_t(g32) * 34u;
+        const uint64_t b0 = wr0 + boff;
+        const uint64_t b1 = wr1 + boff;
+        const uint16_t d0_h = Eg2I8U16RO(b0).v[0];
+        const uint16_t d1_h = Eg2I8U16RO(b1).v[0];
+        const u16vec4 q00 = Eg2I8U16x4RO(b0 + q_off0).v[0];
+        const u16vec4 q01 = Eg2I8U16x4RO(b0 + q_off0 + 16u).v[0];
+        const u16vec4 q10 = Eg2I8U16x4RO(b1 + q_off0).v[0];
+        const u16vec4 q11 = Eg2I8U16x4RO(b1 + q_off0 + 16u).v[0];
+
+        const float d0 = glm53_h2f(uint(d0_h)) * (1.0 / 127.0);
+        const float d1 = glm53_h2f(uint(d1_h)) * (1.0 / 127.0);
+        const i8vec4 v00 = i8vec4(q00 >> shift_ao);
+        const i8vec4 v01 = i8vec4(q01 >> shift_ao);
+        const i8vec4 v10 = i8vec4(q10 >> shift_ao);
+        const i8vec4 v11 = i8vec4(q11 >> shift_ao);
+        MatA_i8 ma0, ma1;
+        ma0[0] = v00.x; ma0[1] = v00.y; ma0[2] = v00.z; ma0[3] = v00.w;
+        ma0[4] = v10.x; ma0[5] = v10.y; ma0[6] = v10.z; ma0[7] = v10.w;
+        ma1[0] = v01.x; ma1[1] = v01.y; ma1[2] = v01.z; ma1[3] = v01.w;
+        ma1[4] = v11.x; ma1[5] = v11.y; ma1[6] = v11.z; ma1[7] = v11.w;
+
+        Q8S_STEP(0u, mb0)
+        Q8S_STEP(1u, mb1)
+        Q8S_STEP(2u, mb2)
+        Q8S_STEP(3u, mb3)
+    }
+#undef Q8S_STEP
+
+    const uint64_t Y_addr = arg(5u + set);
+    [[unroll]] for (uint mb = 0u; mb < 4u; ++mb) {
+        eg2_i8_store_f32_block(Y_addr, M, N, n0 + lr, m0 + 16u * mb + lc, acc0[mb], acc1[mb]);
+    }
+}
+#endif
+
+// ===========================================================================
+// 4. Q8_0 Direct Zero-SMEM Fused GeGLU -> BF16 (64 N x 32 M, 128 thr, 32 acc)
+// ===========================================================================
+// Buffers: 0 aq_b, 1 am_b, 2 W_gate, 3 W_up, 4 out_bf16.
+// Params:  5 K, 6 N (ff), 7 M, 8 row_bytes.
+#ifdef KERNEL_eg2_i8_geglu_q8_0_m32
+void main() {
+    EG2_I8_SWIZZLE_8(tile_x, tile_y)
+    const uint K = arg_u32_ro(5), N = arg_u32_ro(6), M = arg_u32_ro(7), row_bytes = arg_u32_ro(8);
+    const uint n0 = tile_x * 64u + 16u * gl_SubgroupID;
+    const uint m0 = tile_y * 32u;
+    if (n0 >= N || m0 >= M) return;
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint lr = mat_lane_row(), lc = mat_lane_col();
+    const uint q_off0 = 2u + 8u * mat_a_half();
+    const uint16_t shift_ao = uint16_t(8u * mat_a_odd());
+
+    const uint64_t nr0_off = uint64_t(min(n0 + lr, N - 1u)) * uint64_t(row_bytes);
+    const uint64_t nr1_off = uint64_t(min(n0 + lr + 1u, N - 1u)) * uint64_t(row_bytes);
+    const uint64_t wg0 = arg(2) + nr0_off;
+    const uint64_t wg1 = arg(2) + nr1_off;
+    const uint64_t wu0 = arg(3) + nr0_off;
+    const uint64_t wu1 = arg(3) + nr1_off;
+
+    const uint K32 = K >> 5u;
+    const uint M16 = (M + 15u) >> 4u;
+    const uint mb0 = min(tile_y * 2u,      M16 - 1u) * K32;
+    const uint mb1 = min(tile_y * 2u + 1u, M16 - 1u) * K32;
+
+    U32x2RO aq_b = U32x2RO(arg(0));
+    Eg2I8F32x4RO am_b = Eg2I8F32x4RO(arg(1));
+    const uint lc4 = lc >> 2u;
+
+    vec4 g0[2] = vec4[2](vec4(0.0), vec4(0.0));
+    vec4 g1[2] = vec4[2](vec4(0.0), vec4(0.0));
+    vec4 u0[2] = vec4[2](vec4(0.0), vec4(0.0));
+    vec4 u1[2] = vec4[2](vec4(0.0), vec4(0.0));
+
+    for (uint g32 = 0u; g32 < K32; ++g32) {
+        const uint t0 = mb0 + g32;
+        const uint t1 = mb1 + g32;
+        const uvec2 bv0_lo = aq_b.v[t0 * 64u + lane];
+        const uvec2 bv0_hi = aq_b.v[t0 * 64u + 32u + lane];
+        const vec4  sx0    = am_b.v[t0 * 4u + lc4];
+        const uvec2 bv1_lo = aq_b.v[t1 * 64u + lane];
+        const uvec2 bv1_hi = aq_b.v[t1 * 64u + 32u + lane];
+        const vec4  sx1    = am_b.v[t1 * 4u + lc4];
+
+        MatB_i8 b0_lo, b0_hi, b1_lo, b1_hi;
+        MAT_I8_OF_VEC2(b0_lo, bv0_lo)
+        MAT_I8_OF_VEC2(b0_hi, bv0_hi)
+        MAT_I8_OF_VEC2(b1_lo, bv1_lo)
+        MAT_I8_OF_VEC2(b1_hi, bv1_hi)
+
+        const uint64_t boff = uint64_t(g32) * 34u;
+        {
+            const uint64_t p0 = wg0 + boff, p1 = wg1 + boff;
+            const float d0 = glm53_h2f(uint(Eg2I8U16RO(p0).v[0])) * (1.0 / 127.0);
+            const float d1 = glm53_h2f(uint(Eg2I8U16RO(p1).v[0])) * (1.0 / 127.0);
+            const i8vec4 v00 = i8vec4(Eg2I8U16x4RO(p0 + q_off0).v[0] >> shift_ao);
+            const i8vec4 v01 = i8vec4(Eg2I8U16x4RO(p0 + q_off0 + 16u).v[0] >> shift_ao);
+            const i8vec4 v10 = i8vec4(Eg2I8U16x4RO(p1 + q_off0).v[0] >> shift_ao);
+            const i8vec4 v11 = i8vec4(Eg2I8U16x4RO(p1 + q_off0 + 16u).v[0] >> shift_ao);
+            MatA_i8 ma0, ma1;
+            ma0[0] = v00.x; ma0[1] = v00.y; ma0[2] = v00.z; ma0[3] = v00.w;
+            ma0[4] = v10.x; ma0[5] = v10.y; ma0[6] = v10.z; ma0[7] = v10.w;
+            ma1[0] = v01.x; ma1[1] = v01.y; ma1[2] = v01.z; ma1[3] = v01.w;
+            ma1[4] = v11.x; ma1[5] = v11.y; ma1[6] = v11.z; ma1[7] = v11.w;
+
+            MatC_i32 ia0 = MatC_i32(0);
+            ia0 = coopMatMulAdd(ma0, b0_lo, ia0);
+            ia0 = coopMatMulAdd(ma1, b0_hi, ia0);
+            g0[0] = fma(sx0, eg2_i8_pmul4(d0, vec4(ia0[0], ia0[1], ia0[2], ia0[3])), g0[0]);
+            g1[0] = fma(sx0, eg2_i8_pmul4(d1, vec4(ia0[4], ia0[5], ia0[6], ia0[7])), g1[0]);
+
+            MatC_i32 ia1 = MatC_i32(0);
+            ia1 = coopMatMulAdd(ma0, b1_lo, ia1);
+            ia1 = coopMatMulAdd(ma1, b1_hi, ia1);
+            g0[1] = fma(sx1, eg2_i8_pmul4(d0, vec4(ia1[0], ia1[1], ia1[2], ia1[3])), g0[1]);
+            g1[1] = fma(sx1, eg2_i8_pmul4(d1, vec4(ia1[4], ia1[5], ia1[6], ia1[7])), g1[1]);
+        }
+        {
+            const uint64_t p0 = wu0 + boff, p1 = wu1 + boff;
+            const float d0 = glm53_h2f(uint(Eg2I8U16RO(p0).v[0])) * (1.0 / 127.0);
+            const float d1 = glm53_h2f(uint(Eg2I8U16RO(p1).v[0])) * (1.0 / 127.0);
+            const i8vec4 v00 = i8vec4(Eg2I8U16x4RO(p0 + q_off0).v[0] >> shift_ao);
+            const i8vec4 v01 = i8vec4(Eg2I8U16x4RO(p0 + q_off0 + 16u).v[0] >> shift_ao);
+            const i8vec4 v10 = i8vec4(Eg2I8U16x4RO(p1 + q_off0).v[0] >> shift_ao);
+            const i8vec4 v11 = i8vec4(Eg2I8U16x4RO(p1 + q_off0 + 16u).v[0] >> shift_ao);
+            MatA_i8 ma0, ma1;
+            ma0[0] = v00.x; ma0[1] = v00.y; ma0[2] = v00.z; ma0[3] = v00.w;
+            ma0[4] = v10.x; ma0[5] = v10.y; ma0[6] = v10.z; ma0[7] = v10.w;
+            ma1[0] = v01.x; ma1[1] = v01.y; ma1[2] = v01.z; ma1[3] = v01.w;
+            ma1[4] = v11.x; ma1[5] = v11.y; ma1[6] = v11.z; ma1[7] = v11.w;
+
+            MatC_i32 ia0 = MatC_i32(0);
+            ia0 = coopMatMulAdd(ma0, b0_lo, ia0);
+            ia0 = coopMatMulAdd(ma1, b0_hi, ia0);
+            u0[0] = fma(sx0, eg2_i8_pmul4(d0, vec4(ia0[0], ia0[1], ia0[2], ia0[3])), u0[0]);
+            u1[0] = fma(sx0, eg2_i8_pmul4(d1, vec4(ia0[4], ia0[5], ia0[6], ia0[7])), u1[0]);
+
+            MatC_i32 ia1 = MatC_i32(0);
+            ia1 = coopMatMulAdd(ma0, b1_lo, ia1);
+            ia1 = coopMatMulAdd(ma1, b1_hi, ia1);
+            u0[1] = fma(sx1, eg2_i8_pmul4(d0, vec4(ia1[0], ia1[1], ia1[2], ia1[3])), u0[1]);
+            u1[1] = fma(sx1, eg2_i8_pmul4(d1, vec4(ia1[4], ia1[5], ia1[6], ia1[7])), u1[1]);
+        }
+    }
+
+    const uint64_t C_addr = arg(4);
+    [[unroll]] for (uint mb = 0u; mb < 2u; ++mb) {
+        const vec4 y0 = vec4(eg2_i8_gelu_tanh(g0[mb].x), eg2_i8_gelu_tanh(g0[mb].y),
+                             eg2_i8_gelu_tanh(g0[mb].z), eg2_i8_gelu_tanh(g0[mb].w)) * u0[mb];
+        const vec4 y1 = vec4(eg2_i8_gelu_tanh(g1[mb].x), eg2_i8_gelu_tanh(g1[mb].y),
+                             eg2_i8_gelu_tanh(g1[mb].z), eg2_i8_gelu_tanh(g1[mb].w)) * u1[mb];
+        eg2_i8_store_bf16_block(C_addr, M, N, n0 + lr, m0 + 16u * mb + lc, y0, y1);
+    }
+}
+#endif
+
+// ===========================================================================
+// 5. Q8_0 Direct Zero-SMEM Fused PLE -> BF16 (64 N x 64 M, 128 thr)
+// ===========================================================================
+// Buffers: 0 aq_b, 1 am_b, 2 W_inp_gate, 3 inp_ple (F32), 4 out_bf16.
+// Params:  5 K, 6 N (ple), 7 M, 8 row_bytes.
+#ifdef KERNEL_eg2_i8_ple_q8_0_m64
+void main() {
+    EG2_I8_SWIZZLE_8(tile_x, tile_y)
+    const uint K = arg_u32_ro(5), N = arg_u32_ro(6), M = arg_u32_ro(7), row_bytes = arg_u32_ro(8);
+    const uint n0 = tile_x * 64u + 16u * gl_SubgroupID;
+    const uint m0 = tile_y * 64u;
+    if (n0 >= N || m0 >= M) return;
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint lr = mat_lane_row(), lc = mat_lane_col();
+    const uint q_off0 = 2u + 8u * mat_a_half();
+    const uint16_t shift_ao = uint16_t(8u * mat_a_odd());
+
+    const uint64_t W_base = arg(2);
+    const uint64_t wr0 = W_base + uint64_t(min(n0 + lr, N - 1u)) * uint64_t(row_bytes);
+    const uint64_t wr1 = W_base + uint64_t(min(n0 + lr + 1u, N - 1u)) * uint64_t(row_bytes);
+
+    const uint K32 = K >> 5u;
+    const uint M16 = (M + 15u) >> 4u;
+    const uint mb0 = min(tile_y * 4u,      M16 - 1u) * K32;
+    const uint mb1 = min(tile_y * 4u + 1u, M16 - 1u) * K32;
+    const uint mb2 = min(tile_y * 4u + 2u, M16 - 1u) * K32;
+    const uint mb3 = min(tile_y * 4u + 3u, M16 - 1u) * K32;
+
+    U32x2RO aq_b = U32x2RO(arg(0));
+    Eg2I8F32x4RO am_b = Eg2I8F32x4RO(arg(1));
+    const uint lc4 = lc >> 2u;
+
+    vec4 acc0[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+    vec4 acc1[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+
+#define Q8P_STEP(idx, mb_base)                                                                \
+    {                                                                                         \
+        const uint t_idx = (mb_base) + g32;                                                   \
+        const uvec2 bv0 = aq_b.v[t_idx * 64u + lane];                                         \
+        const uvec2 bv1 = aq_b.v[t_idx * 64u + 32u + lane];                                   \
+        const vec4  sx  = am_b.v[t_idx * 4u + lc4];                                           \
+        MatB_i8 mb_lo, mb_hi;                                                                 \
+        MAT_I8_OF_VEC2(mb_lo, bv0)                                                            \
+        MAT_I8_OF_VEC2(mb_hi, bv1)                                                            \
+        MatC_i32 ia = MatC_i32(0);                                                            \
+        ia = coopMatMulAdd(ma0, mb_lo, ia);                                                   \
+        ia = coopMatMulAdd(ma1, mb_hi, ia);                                                   \
+        acc0[idx] = fma(sx, eg2_i8_pmul4(d0, vec4(ia[0], ia[1], ia[2], ia[3])), acc0[idx]);   \
+        acc1[idx] = fma(sx, eg2_i8_pmul4(d1, vec4(ia[4], ia[5], ia[6], ia[7])), acc1[idx]);   \
+    }
+
+    for (uint g32 = 0u; g32 < K32; ++g32) {
+        const uint64_t boff = uint64_t(g32) * 34u;
+        const uint64_t b0 = wr0 + boff, b1 = wr1 + boff;
+        const float d0 = glm53_h2f(uint(Eg2I8U16RO(b0).v[0])) * (1.0 / 127.0);
+        const float d1 = glm53_h2f(uint(Eg2I8U16RO(b1).v[0])) * (1.0 / 127.0);
+        const i8vec4 v00 = i8vec4(Eg2I8U16x4RO(b0 + q_off0).v[0] >> shift_ao);
+        const i8vec4 v01 = i8vec4(Eg2I8U16x4RO(b0 + q_off0 + 16u).v[0] >> shift_ao);
+        const i8vec4 v10 = i8vec4(Eg2I8U16x4RO(b1 + q_off0).v[0] >> shift_ao);
+        const i8vec4 v11 = i8vec4(Eg2I8U16x4RO(b1 + q_off0 + 16u).v[0] >> shift_ao);
+        MatA_i8 ma0, ma1;
+        ma0[0] = v00.x; ma0[1] = v00.y; ma0[2] = v00.z; ma0[3] = v00.w;
+        ma0[4] = v10.x; ma0[5] = v10.y; ma0[6] = v10.z; ma0[7] = v10.w;
+        ma1[0] = v01.x; ma1[1] = v01.y; ma1[2] = v01.z; ma1[3] = v01.w;
+        ma1[4] = v11.x; ma1[5] = v11.y; ma1[6] = v11.z; ma1[7] = v11.w;
+
+        Q8P_STEP(0u, mb0)
+        Q8P_STEP(1u, mb1)
+        Q8P_STEP(2u, mb2)
+        Q8P_STEP(3u, mb3)
+    }
+#undef Q8P_STEP
+
+    const uint64_t P_addr = arg(3);
+    const uint64_t C_addr = arg(4);
+    const uint n_out = n0 + lr;
+    const bool p_pairs = (n_out + 1u < N) && ((N & 1u) == 0u) && ((P_addr & 3ul) == 0ul);
+    [[unroll]] for (uint mb = 0u; mb < 4u; ++mb) {
+        const uint m_out = m0 + 16u * mb + lc;
+        vec4 p0 = vec4(0.0), p1 = vec4(0.0);
+        if (n_out < N) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                if (m_out + j < M) {
+                    const uint64_t at = uint64_t(m_out + j) * uint64_t(N) + uint64_t(n_out);
+                    if (p_pairs) {
+                        const vec2 pv = Eg2I8F32x2RO(P_addr + 4u * at).v[0];
+                        p0[j] = pv.x; p1[j] = pv.y;
+                    } else {
+                        p0[j] = F32RO(P_addr + 4u * at).v[0];
+                        if (n_out + 1u < N) p1[j] = F32RO(P_addr + 4u * at + 4u).v[0];
+                    }
+                }
+            }
+        }
+        const vec4 y0 = vec4(eg2_i8_gelu_tanh(acc0[mb].x), eg2_i8_gelu_tanh(acc0[mb].y),
+                             eg2_i8_gelu_tanh(acc0[mb].z), eg2_i8_gelu_tanh(acc0[mb].w)) * p0;
+        const vec4 y1 = vec4(eg2_i8_gelu_tanh(acc1[mb].x), eg2_i8_gelu_tanh(acc1[mb].y),
+                             eg2_i8_gelu_tanh(acc1[mb].z), eg2_i8_gelu_tanh(acc1[mb].w)) * p1;
+        eg2_i8_store_bf16_block(C_addr, M, N, n_out, m_out, y0, y1);
+    }
+}
+#endif

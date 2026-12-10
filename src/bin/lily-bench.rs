@@ -10,7 +10,6 @@ use lily::engine::{
     BatchRow, DecodeStateApi, Draw, LanguageModel, LoadOptions, RowsStepPhases,
     RowsStepTiming, ScratchApi,
 };
-use lily::generate::speculate;
 use lily::kernels::attention::MAX_SEQ;
 use lily::kernels::sample::SamplingParams;
 use lily::metal::MetalContext;
@@ -47,8 +46,12 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     ngram_preload: bool,
     /// Draft tokens per step: measures speculative decoding through the
-    /// checkpoint's draft head instead of the pipelined one-token loop.
-    #[arg(long, default_value_t = 0)]
+    /// checkpoint's draft head (or `--dflash2`) instead of the pipelined
+    /// one-token loop. Defaults to 0, or 5 when `--dflash2` / `LILY_DFLASH2`
+    /// is set.
+    #[arg(long = "drafts")]
+    drafts_arg: Option<usize>,
+    #[arg(skip)]
     drafts: usize,
     /// Element format of the attention K/V caches (`bf16` or `q8`).
     #[arg(long, default_value = "q8")]
@@ -115,6 +118,15 @@ struct Cli {
     /// With `--tail-len`: the chunks measured.
     #[arg(long, default_value_t = 5)]
     tails: usize,
+    /// Optional DFlash / DFlash2 parallel block-diffusion draft checkpoint
+    /// directory (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`,
+    /// `incoai/Qwen3.8-Flash-Next-DFlash2`, `incoai/GLM-5.3-Flash-DFlash2`,
+    /// `incoai/Inkling-2-Mini-DFlash2`, or `z-lab/Qwen3.5-{4B,9B}-DFlash`)
+    /// (default: `LILY_DFLASH2`; keeps the checkpoint's built-in MTP / DSpark
+    /// head resident for hybrid fallback on unconstrained loads unless
+    /// `LILY_DFLASH2_HYBRID=0`).
+    #[arg(long)]
+    dflash2: Option<PathBuf>,
     #[arg(long)]
     json_out: PathBuf,
 }
@@ -203,11 +215,22 @@ fn fnv1a(tokens: &[u32]) -> u64 {
 
 /// Exits 75 when another lily instance holds the lock (`lily::instance`).
 fn main() -> std::process::ExitCode {
+    lily::init_vulkan_env();
     lily::instance::exit_code(run())
 }
 
 fn run() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    let dflash2_active = cli.dflash2.is_some()
+        || std::env::var_os("LILY_DFLASH2").is_some_and(|v| !v.is_empty());
+    cli.drafts = match cli.drafts_arg {
+        Some(0) if cli.dflash2.is_some() => {
+            anyhow::bail!("--dflash2 requires a nonzero --drafts count")
+        }
+        Some(n) => n,
+        None if dflash2_active => 5,
+        None => 0,
+    };
     if let Some(tail) = cli.tail_len {
         // Before the model loads: a bad length fails as an argument error.
         tail_total(&cli, tail)?;
@@ -475,6 +498,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
         &cli.model,
         &LoadOptions {
             mtp_drafts: cli.drafts,
+            dflash2: cli.dflash2.clone(),
             memory_limit: lily::engine::memory_limit_bytes(
                 cli.memory_limit_gb,
                 cli.memory_gb,
@@ -775,7 +799,9 @@ fn tail_total(cli: &Cli, tail: usize) -> Result<usize> {
         .and_then(|chunks| chunks.checked_mul(tail))
         .and_then(|chunks| chunks.checked_add(cli.prompt_len))
         .filter(|&total| total < MAX_SEQ);
-    total.ok_or_else(|| anyhow::anyhow!("context and tails exceed the model window {MAX_SEQ}"))
+    total.ok_or_else(|| {
+        anyhow::anyhow!("context and tails exceed the model window {MAX_SEQ}")
+    })
 }
 
 /// [`Cli::tail_len`]: the prefill of `tail`-token chunks after a
@@ -793,7 +819,13 @@ fn bench_tail<M: LanguageModel>(
     let mut scratch = model.new_scratch_with_capacity(ctx, total + 1)?;
     let mut state = model.new_state(ctx, total + 1)?;
     let started = Instant::now();
-    model.prefill(ctx, &mut state, &mut scratch, &tokens[..cli.prompt_len], Some(draw(0)))?;
+    model.prefill(
+        ctx,
+        &mut state,
+        &mut scratch,
+        &tokens[..cli.prompt_len],
+        Some(draw(0)),
+    )?;
     let context_secs = started.elapsed().as_secs_f64();
     if ctx.profiling() {
         profile::take();
@@ -842,7 +874,10 @@ fn bench_speculative<M: LanguageModel>(
     model: &M,
 ) -> Result<()> {
     ensure!(model.max_drafts() > 0, "this checkpoint has no draft head");
-    let max_seq = cli.prompt_len + cli.decode_steps + 2 * cli.drafts + 2;
+    let max_seq = cli.prompt_len
+        + cli.decode_steps
+        + 2 * cli.drafts.max(model.max_copy_drafts())
+        + 2;
     let vocab = u32::try_from(model.vocab_size())?;
     let prompt = prompt_tokens(cli, vocab)?;
     let warm_prompt = warmup_tokens(cli, vocab, &prompt)?;
@@ -859,7 +894,7 @@ fn bench_speculative<M: LanguageModel>(
             let cache_after_prefill = model.expert_cache_stats();
             let mut tokens = vec![first];
             let decode_start = Instant::now();
-            let outcome = speculate(
+            let outcome = lily::generate::speculate_with_prompt(
                 ctx,
                 model,
                 &mut state,
@@ -868,6 +903,7 @@ fn bench_speculative<M: LanguageModel>(
                 cli.drafts,
                 steps + 1,
                 &mut tokens,
+                prompt,
                 &never_stop,
                 &mut |_| Ok(true),
             )?;

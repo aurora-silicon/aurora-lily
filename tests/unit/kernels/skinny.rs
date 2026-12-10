@@ -2393,3 +2393,114 @@ fn stack_slices_match_the_fused_stack_bits() {
         }
     }
 }
+
+/// Fused affine Q4/Q8 projection + `hc_inject_bf16` epilogue (`m = 2..=4`)
+/// matches standalone `gemm_skinny_q{4,8}_nt` followed by `hc_inject_bf16`
+/// bit for bit across aligned and odd widths (`N = 256, 259`) and
+/// near-cancellation residual values.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_skinny_quant_hc_inject_matches_unfused_bits() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(0x736b_696e);
+    let g = 4usize;
+    let mut saw_q8_r1 = false;
+    let mut saw_q8_r2 = false;
+    // Include (8, 2561, 1280) (> 3 MiB code bytes) to exercise both Q8_R1 and
+    // two-rows-per-lane Q8 variants with an odd output tail.
+    for &(bits, n, k) in &[
+        (4usize, 256usize, 640usize),
+        (4, 259, 640),
+        (8, 256, 640),
+        (8, 259, 640),
+        (8, 2561, 1280),
+    ] {
+        let w = if bits == 4 {
+            random_quant(&ctx, &mut rng, n, k, GROUP_SIZE).0
+        } else {
+            let q = random_quant_bits(&ctx, &mut rng, n, k, GROUP_SIZE, 8);
+            match crate::kernels::quant::rows_layout(&q).1 {
+                1 => saw_q8_r1 = true,
+                2 => saw_q8_r2 = true,
+                other => panic!("unexpected rows_layout {other}"),
+            }
+            q
+        };
+        for m in 2..=4 {
+            let av = random_vec(&mut rng, m * k);
+            let a = Tensor::from_f32_as_bf16(&ctx, &av, &[m, k]).expect("a");
+            let branch = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("branch");
+
+            let pass = ctx.begin().expect("pass");
+            if bits == 4 {
+                gemm_skinny_q4_nt(&ctx, &pass, &a, &w, &branch).expect("ref q4");
+            } else {
+                gemm_skinny_q8_nt(&ctx, &pass, &a, &w, &branch).expect("ref q8");
+            }
+            pass.commit_wait().expect("commit ref");
+
+            let branch_f32 = branch.to_f32().expect("branch f32");
+            let mut hv = random_vec(&mut rng, m * g * n);
+            let iv = random_vec(&mut rng, m * g);
+            for row in 0..m {
+                for gg in 0..g {
+                    let logit = bf16::from_f32(iv[row * g + gg]).to_f32() / g as f32;
+                    let wt = 2.0f32 / (1.0 + (-logit).exp());
+                    for col in 0..16.min(n) {
+                        hv[(row * g + gg) * n + col] = -branch_f32[row * n + col] * wt;
+                    }
+                }
+            }
+            let inj = Tensor::from_f32_as_bf16(&ctx, &iv, &[m, g]).expect("inj");
+            let hyper_ref =
+                Tensor::from_f32_as_bf16(&ctx, &hv, &[m, g * n]).expect("href");
+            let hyper_got =
+                Tensor::from_f32_as_bf16(&ctx, &hv, &[m, g * n]).expect("hgot");
+
+            let pass = ctx.begin().expect("pass");
+            crate::kernels::hc::hc_inject_bf16(
+                &ctx, &pass, &hyper_ref, &branch, &inj, n, g,
+            )
+            .expect("ref inject");
+            gemm_skinny_quant_hc_inject(&ctx, &pass, &a, &w, &hyper_got, &inj, m, g)
+                .expect("fused inject");
+            pass.commit_wait().expect("commit");
+
+            assert_eq!(
+                hyper_got.contents(),
+                hyper_ref.contents(),
+                "q{bits} n={n} m={m} hc_inject differed from unfused"
+            );
+        }
+    }
+    assert!(saw_q8_r1 && saw_q8_r2, "expected both 1-row and 2-row Q8 skinny variants");
+
+    // A Q4 weight view at a 4-byte (non-16-byte) offset works in unfused
+    // `gemm_skinny_q4_nt` but must be rejected by both the fused predicate and
+    // wrapper so callers fall back cleanly instead of failing inside dispatch.
+    let (n, k, m) = (64usize, 128usize, 2usize);
+    let words = k / 8;
+    let base_codes = Tensor::zeros(&ctx, &[n * words + 1], DType::U32).expect("codes");
+    let unaligned_codes = base_codes.view(1, &[n, words]).expect("4-byte view");
+    assert_eq!(unaligned_codes.binding().1, 4);
+    let w_unaligned = QuantWeights {
+        codes: unaligned_codes,
+        scales: Tensor::zeros(&ctx, &[n, k / GROUP_SIZE], DType::BF16).expect("s"),
+        biases: Tensor::zeros(&ctx, &[n, k / GROUP_SIZE], DType::BF16).expect("b"),
+        group_size: GROUP_SIZE,
+        bits: 4,
+    };
+    let a = Tensor::zeros(&ctx, &[m, k], DType::BF16).expect("a");
+    let hyper = Tensor::zeros(&ctx, &[m, g * n], DType::BF16).expect("hyper");
+    let inj = Tensor::zeros(&ctx, &[m, g], DType::BF16).expect("inj");
+    let branch = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("branch");
+    assert!(!gemm_skinny_quant_hc_inject_supported(&w_unaligned, &a, m, g));
+    let pass = ctx.begin().expect("pass");
+    assert!(
+        gemm_skinny_quant_hc_inject(&ctx, &pass, &a, &w_unaligned, &hyper, &inj, m, g)
+            .is_err()
+    );
+    gemm_skinny_q4_nt(&ctx, &pass, &a, &w_unaligned, &branch)
+        .expect("unfused fallback");
+    pass.commit_wait().expect("commit fallback");
+}

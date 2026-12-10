@@ -414,6 +414,10 @@ fn physical_device_selection_prefers_discrete_gpu_and_honors_override() {
     assert!(select_physical_device_index(&devs, Some("99")).is_err());
     assert!(select_physical_device_index(&devs, Some("nonexistent")).is_err());
 
+    let mut ineligible_discrete = devs.clone();
+    ineligible_discrete[1].3 = false;
+    assert_eq!(select_physical_device_index(&ineligible_discrete, None).unwrap(), 0);
+
     // Single integrated GPU still selects index 0.
     let single =
         vec![(String::from("Apple M4"), Ty::INTEGRATED_GPU, 16u64 << 30, true)];

@@ -12,6 +12,56 @@ fn the_cap_leaves_room_for_a_verify_pass() {
     assert_eq!(capacity_cap(8192), 8192 + LOOKAHEAD);
     assert_eq!(capacity_cap(MAX_SEQ), MAX_SEQ);
     assert_eq!(capacity_cap(MAX_SEQ - 2), MAX_SEQ);
+    assert_eq!(capacity_cap_for(8192, WIDE_VERIFY_ROWS), 8192 + WIDE_VERIFY_ROWS);
+    assert_eq!(capacity_cap_for(MAX_SEQ - 4, WIDE_VERIFY_ROWS), MAX_SEQ);
+}
+
+#[test]
+fn wide_verify_gates_on_ram_and_memory_limit() {
+    use crate::gemma4::draft::{MAX_DRAFTS, MTP_MAX_DRAFTS, WIDE_MAX_DRAFTS};
+    use crate::gemma4::model::WIDE_VERIFY_MIN_RAM;
+    const GIB: u64 = 1u64 << 30;
+    assert_eq!(WIDE_VERIFY_MIN_RAM, 48 * GIB);
+    assert_eq!(MTP_MAX_DRAFTS, 7);
+    assert_eq!(WIDE_MAX_DRAFTS, 15);
+
+    assert!(!wide_verify_ok(None, 16 * GIB));
+    assert!(!wide_verify_ok(None, 32 * GIB));
+    assert!(!wide_verify_ok(None, 48 * GIB - 1));
+    assert!(wide_verify_ok(None, 48 * GIB));
+    assert!(wide_verify_ok(None, 128 * GIB));
+    // Any explicit memory limit keeps narrow 4-row scratch.
+    assert!(!wide_verify_ok(Some(16 * GIB), 128 * GIB));
+    assert!(!wide_verify_ok(Some(64 * GIB), 128 * GIB));
+
+    assert_eq!(draft_caps(false), (MAX_DRAFTS, MAX_ROWS));
+    assert_eq!(draft_caps(true), (MTP_MAX_DRAFTS, WIDE_VERIFY_ROWS));
+}
+
+#[test]
+fn row_chunks_partition_wide_verify_rows_exact() {
+    use crate::gemma4::model::row_chunks;
+    assert_eq!(row_chunks(16, 4), vec![(0, 4), (4, 4), (8, 4), (12, 4)]);
+    assert_eq!(row_chunks(16, 8), vec![(0, 8), (8, 8)]);
+    assert_eq!(row_chunks(13, 4), vec![(0, 4), (4, 4), (8, 4), (12, 1)]);
+    assert_eq!(row_chunks(7, 4), vec![(0, 4), (4, 3)]);
+    assert_eq!(row_chunks(7, 8), vec![(0, 7)]);
+    for total in 1..=WIDE_VERIFY_ROWS {
+        for max_chunk in [4, 8] {
+            let chunks = row_chunks(total, max_chunk);
+            assert!(!chunks.is_empty());
+            let mut cursor = 0usize;
+            for (i, &(off, len)) in chunks.iter().enumerate() {
+                assert_eq!(off, cursor, "total={total} max_chunk={max_chunk}");
+                assert!((1..=max_chunk).contains(&len));
+                if i + 1 < chunks.len() {
+                    assert_eq!(len, max_chunk);
+                }
+                cursor += len;
+            }
+            assert_eq!(cursor, total);
+        }
+    }
 }
 
 #[test]
@@ -40,6 +90,7 @@ fn small() -> Config {
     c.swa = vec![true, false];
     c.n_head_kv = vec![8, 2];
     c.k_rot = vec![128, 64];
+    c.kv_source = vec![0, 1];
     c.window = 64;
     c
 }
@@ -118,6 +169,51 @@ fn staged_tokens_are_checked_against_the_vocabulary() {
     assert!(sc.stage_tokens(&[1, 2, 999]).is_ok());
     assert!(sc.stage_tokens(&[1, 1000]).is_err());
     assert!(sc.stage_tokens(&vec![1; PREFILL_ROWS + 1]).is_err());
+}
+
+#[test]
+fn wide_verify_scratch_sizes_match_row_ceiling() {
+    let ctx = MetalContext::new().unwrap();
+    let mut cfg = small();
+    cfg.vocab = 1024;
+    cfg.n_expert = 8;
+    let narrow = Scratch::new_with_verify(&ctx, &cfg, 64, 256, MAX_ROWS).unwrap();
+    let wide = Scratch::new_with_verify(&ctx, &cfg, 64, 256, WIDE_VERIFY_ROWS).unwrap();
+    assert_eq!(narrow.verify_rows(), MAX_ROWS);
+    assert_eq!(wide.verify_rows(), WIDE_VERIFY_ROWS);
+    assert_eq!(narrow.logits.numel(), MAX_ROWS * cfg.vocab);
+    assert_eq!(wide.logits.numel(), WIDE_VERIFY_ROWS * cfg.vocab);
+    assert_eq!(narrow.draws.numel(), MAX_ROWS);
+    assert_eq!(wide.draws.numel(), WIDE_VERIFY_ROWS);
+    let (w, n_codes, n_ds) = narrow.q8_buffers();
+    let (_, w_codes, w_ds) = wide.q8_buffers();
+    assert_eq!(n_codes, MAX_ROWS * w);
+    assert_eq!(w_codes, WIDE_VERIFY_ROWS * w);
+    assert_eq!(n_ds, MAX_ROWS * w.div_ceil(32) * 2);
+    assert_eq!(w_ds, WIDE_VERIFY_ROWS * w.div_ceil(32) * 2);
+    assert!(Scratch::new_with_verify(&ctx, &cfg, 64, 256, MAX_ROWS - 1).is_err());
+    assert!(
+        Scratch::new_with_verify(&ctx, &cfg, 64, 256, WIDE_VERIFY_ROWS + 1).is_err()
+    );
+}
+
+#[test]
+fn non_causal_vision_ring_slots_match_state_allocation() {
+    use crate::gemma4::model::{
+        MAX_RUN_ROWS, ring_slots_for, session_bytes_with_ring, session_peak_with_ring,
+    };
+    let ctx = MetalContext::new().unwrap();
+    let cfg = small();
+    assert!(cfg.vision_non_causal());
+    let ring = ring_slots_for(&cfg, true);
+    assert_eq!(ring, cfg.window + MAX_RUN_ROWS);
+    let st = Gemma4State::new_with_ring(&ctx, &cfg, 32, 128, ring).unwrap();
+    assert_eq!(st.bytes() as u64, session_bytes_with_ring(&cfg, 32, 0, ring));
+    assert!(session_peak_with_ring(&cfg, 32, 1, ring) > st.bytes() as u64);
+
+    let e4b = Config::gemma4_e4b();
+    assert!(!e4b.vision_non_causal());
+    assert_eq!(ring_slots_for(&e4b, true), e4b.window + PREFILL_ROWS);
 }
 
 // ---------------------------------------------------------------------------
@@ -354,7 +450,11 @@ fn prompt_runs_agree_at_every_boundary() {
                 model.forward(&ctx, &mut st, &sc, &[last], Logits::Last).unwrap();
                 plain.push(argmax(&sc.logits_last.to_f32().unwrap()));
             }
-            let tail = if len > rows && len % rows <= MAX_ROWS { len % rows } else { 0 };
+            let tail = if len > rows && len % rows <= model.verify_max_rows() {
+                len % rows
+            } else {
+                0
+            };
             match reference.get(&tail) {
                 None => {
                     reference.insert(tail, (plain.clone(), logits));

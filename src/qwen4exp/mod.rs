@@ -8,6 +8,7 @@
 pub mod ane_prefill;
 pub mod cache_replay;
 pub mod config;
+pub use crate::dflash2;
 pub mod embed;
 pub mod expert_cache;
 pub mod expert_prefetch;
@@ -20,7 +21,7 @@ pub mod ngram;
 pub mod positions;
 pub mod probe;
 pub mod route_predict;
-mod spec;
+pub(crate) mod spec;
 pub mod tokenizer;
 pub mod vision;
 pub mod vision_weights;

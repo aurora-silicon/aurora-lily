@@ -26,7 +26,8 @@ use anyhow::{Result, ensure};
 
 use crate::chat::Conversation;
 use crate::engine::{DecodeStateApi, Draw, LanguageModel, ScratchApi};
-use crate::kernels::sample::SamplingParams;
+use crate::kernels::sample::{SamplingParams, samples};
+use crate::spec_control::{AdaptiveDepth, ContextCopy};
 
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::thinking::{Action, ThinkingControl};
@@ -65,6 +66,10 @@ pub struct GenerateOptions<'a> {
     pub sampling: &'a SamplingParams,
     /// Ids that end the generation, in addition to the tokenizer's.
     pub stop_tokens: &'a [u32],
+    /// Ignore the model/tokenizer EOS stop tokens (`Generator::stop_tokens`)
+    /// and keep decoding until `max_tokens`, a caller stop token in
+    /// `stop_tokens`, or the callback stops the generation.
+    pub ignore_eos: bool,
     /// Draft tokens per speculative step (capped by the model; `0` decodes
     /// one token per step).
     pub drafts: usize,
@@ -261,9 +266,44 @@ pub fn speculate<M: LanguageModel>(
     is_stop: &dyn Fn(u32) -> bool,
     on_token: &mut dyn FnMut(u32) -> Result<bool>,
 ) -> Result<Speculated> {
+    model.reset_draft_rng(state);
     speculate_checkpointed(
-        ctx, model, state, scratch, params, drafts, max_tokens, tokens, is_stop, None,
-        None, on_token,
+        ctx, model, state, scratch, params, drafts, max_tokens, tokens, None, is_stop,
+        None, None, on_token,
+    )
+}
+
+/// [`speculate`] seeded with `prompt_tokens` for zero-compute context-copy
+/// n-gram suffix drafting on edit-heavy and repetitive turns.
+#[allow(clippy::too_many_arguments)]
+pub fn speculate_with_prompt<M: LanguageModel>(
+    ctx: &MetalContext,
+    model: &M,
+    state: &mut M::State,
+    scratch: &mut M::Scratch,
+    params: &SamplingParams,
+    drafts: usize,
+    max_tokens: usize,
+    tokens: &mut Vec<u32>,
+    prompt_tokens: &[u32],
+    is_stop: &dyn Fn(u32) -> bool,
+    on_token: &mut dyn FnMut(u32) -> Result<bool>,
+) -> Result<Speculated> {
+    model.reset_draft_rng(state);
+    speculate_checkpointed(
+        ctx,
+        model,
+        state,
+        scratch,
+        params,
+        drafts,
+        max_tokens,
+        tokens,
+        Some(prompt_tokens),
+        is_stop,
+        None,
+        None,
+        on_token,
     )
 }
 
@@ -297,12 +337,28 @@ fn speculate_checkpointed<M: LanguageModel>(
     drafts: usize,
     max_tokens: usize,
     tokens: &mut Vec<u32>,
+    prompt_tokens: Option<&[u32]>,
     is_stop: &dyn Fn(u32) -> bool,
     mut checkpoints: Option<&mut dyn DecodeCheckpointer<M::State>>,
     thinking: Option<&ThinkingHook<'_>>,
     on_token: &mut dyn FnMut(u32) -> Result<bool>,
 ) -> Result<Speculated> {
-    let k = drafts.min(model.max_drafts()).max(1);
+    let max_k = drafts.min(model.max_drafts()).max(1);
+    let max_copy = if model.max_copy_drafts() > model.max_drafts() {
+        model.max_copy_drafts().max(max_k)
+    } else {
+        max_k
+    };
+    let mut adaptive = AdaptiveDepth::from_env(max_k);
+    let greedy = !samples(params);
+    let allow_copy = crate::spec_control::context_copy_env()
+        && (greedy || model.supports_sampled_copy());
+    let wide_copy = max_copy > crate::spec_control::NARROW_COPY;
+    let mut copy_drafter = ContextCopy::with_wide_window(allow_copy, wide_copy);
+    if let Some(prompt) = prompt_tokens {
+        copy_drafter.ingest(prompt);
+    }
+    copy_drafter.ingest(tokens);
     // The last drawn token is the one not yet fed: the prefill's draw for a
     // new request, or where a resumed request left off.
     let last =
@@ -314,16 +370,38 @@ fn speculate_checkpointed<M: LanguageModel>(
         .checked_sub(tokens.len() - 1)
         .ok_or_else(|| anyhow::anyhow!("speculation from a state behind its draws"))?;
     let (mut drafted, mut accepted) = (0usize, 0usize);
-    let mut proposals =
-        model.draft_initial(ctx, state, scratch, last, k, params, tokens.len())?;
+    let mut proposals_self_gated = model.self_gating_drafts(state, max_k);
+    let init_k = if proposals_self_gated { max_k } else { adaptive.depth() };
+    let mtp_init =
+        model.draft_initial(ctx, state, scratch, last, init_k, params, tokens.len())?;
+    let (mut proposals, mut used_copy) = copy_drafter.merge_with_alpha(
+        &mtp_init,
+        init_k,
+        max_copy,
+        adaptive.alpha(),
+        greedy,
+    );
     loop {
+        let step_started = std::time::Instant::now();
         let pending = *tokens.last().expect("tokens is never empty");
         let step0 = tokens.len();
-        let (sampled, draft) =
-            model.verify(ctx, state, scratch, pending, &proposals, params, step0, k)?;
+        if used_copy && !greedy {
+            model.set_copy_draft_dists(scratch, &proposals)?;
+        }
+        let next_self_gated = model.self_gating_drafts(state, max_k);
+        let next_k = if used_copy && copy_drafter.in_verbatim_streak() {
+            0
+        } else if next_self_gated {
+            max_k
+        } else {
+            adaptive.depth()
+        };
+        let (sampled, draft) = model
+            .verify(ctx, state, scratch, pending, &proposals, params, step0, next_k)?;
         if std::env::var_os("LILY_TRACE_SPEC").is_some() {
+            let props: &[u32] = &proposals;
             eprintln!(
-                "trace step0={step0} pending={pending} proposals={proposals:?} sampled={sampled:?}"
+                "trace step0={step0} pending={pending} k={next_k} copy={used_copy} proposals={props:?} sampled={sampled:?}"
             );
         }
         // Row j confirms draft j when its draw equals it; the first row that
@@ -372,7 +450,8 @@ fn speculate_checkpointed<M: LanguageModel>(
                 break;
             }
         }
-        drafted += proposals.len();
+        let proposed_len = proposals.len();
+        drafted += proposed_len;
         accepted += kept;
         if std::env::var_os("LILY_PROFILE").is_some() {
             eprintln!(
@@ -396,8 +475,11 @@ fn speculate_checkpointed<M: LanguageModel>(
             {
                 c.take(ctx, &*state)?;
             }
+            copy_drafter.ingest(&group);
             let last = *tokens.last().expect("an inserted group is never empty");
-            proposals = model.draft_initial(
+            proposals_self_gated = model.self_gating_drafts(state, max_k);
+            let k = if proposals_self_gated { max_k } else { adaptive.depth() };
+            let mtp = model.draft_initial(
                 ctx,
                 state,
                 scratch,
@@ -406,6 +488,13 @@ fn speculate_checkpointed<M: LanguageModel>(
                 params,
                 tokens.len(),
             )?;
+            (proposals, used_copy) = copy_drafter.merge_with_alpha(
+                &mtp,
+                k,
+                max_copy,
+                adaptive.alpha(),
+                greedy,
+            );
             continue;
         }
         match finish {
@@ -415,9 +504,38 @@ fn speculate_checkpointed<M: LanguageModel>(
             }
             None => {
                 let rest = base + tokens.len() - 1;
+                copy_drafter.ingest(&sampled[..=kept]);
+                copy_drafter.note_outcome_with_mtp(
+                    used_copy,
+                    proposed_len,
+                    kept,
+                    adaptive.alpha(),
+                );
                 if checkpoints.as_mut().is_some_and(|c| c.due(rest)) {
                     model
                         .finish_speculation(ctx, state, scratch, kept, false, draft)?;
+                    let step_ms = step_started.elapsed().as_secs_f64() * 1e3;
+                    if !used_copy {
+                        if proposals_self_gated {
+                            adaptive.observe_alpha_only(proposed_len, kept, false);
+                        } else {
+                            adaptive.observe(proposed_len, kept, step_ms);
+                        }
+                    }
+                    model.observe_spec_step(
+                        state,
+                        max_k,
+                        proposed_len,
+                        kept,
+                        step_ms,
+                        used_copy,
+                    );
+                    let now_self_gated = model.self_gating_drafts(state, max_k);
+                    if proposals_self_gated && !now_self_gated {
+                        adaptive.reset_for_drafter_switch();
+                    }
+                    proposals_self_gated = now_self_gated;
+                    let k = if proposals_self_gated { max_k } else { adaptive.depth() };
                     ensure!(
                         state.pos() == rest,
                         "speculation came to rest at {} instead of {rest}",
@@ -426,7 +544,7 @@ fn speculate_checkpointed<M: LanguageModel>(
                     if let Some(c) = checkpoints.as_mut() {
                         c.take(ctx, &*state)?;
                     }
-                    proposals = model.draft_initial(
+                    let mtp = model.draft_initial(
                         ctx,
                         state,
                         scratch,
@@ -435,10 +553,73 @@ fn speculate_checkpointed<M: LanguageModel>(
                         params,
                         tokens.len(),
                     )?;
+                    (proposals, used_copy) = copy_drafter.merge_with_alpha(
+                        &mtp,
+                        k,
+                        max_copy,
+                        adaptive.alpha(),
+                        greedy,
+                    );
                     continue;
                 }
-                proposals =
+                let mtp =
                     model.finish_speculation(ctx, state, scratch, kept, true, draft)?;
+                let step_ms = step_started.elapsed().as_secs_f64() * 1e3;
+                if !used_copy {
+                    if proposals_self_gated {
+                        adaptive.observe_alpha_only(proposed_len, kept, false);
+                    } else {
+                        adaptive.observe(proposed_len, kept, step_ms);
+                    }
+                }
+                model.observe_spec_step(
+                    state,
+                    max_k,
+                    proposed_len,
+                    kept,
+                    step_ms,
+                    used_copy,
+                );
+                let now_self_gated = model.self_gating_drafts(state, max_k);
+                if next_self_gated && !now_self_gated {
+                    adaptive.reset_for_drafter_switch();
+                }
+                // `mtp` was drafted by `verify`'s follow-up pass (`next_self_gated`);
+                // if `next_k == 0` falls through to `draft_initial` below, re-read
+                // the updated drafter state for `fresh`.
+                let mut next_proposals_self_gated = next_self_gated;
+                let target_k = if now_self_gated { max_k } else { adaptive.depth() };
+                let (next_proposals, next_used_copy) = copy_drafter.merge_with_alpha(
+                    &mtp,
+                    target_k,
+                    max_copy,
+                    adaptive.alpha(),
+                    greedy,
+                );
+                if next_k == 0 && next_proposals.is_empty() {
+                    next_proposals_self_gated = model.self_gating_drafts(state, max_k);
+                    let fresh_k =
+                        if next_proposals_self_gated { max_k } else { adaptive.depth() };
+                    let fresh = model.draft_initial(
+                        ctx,
+                        state,
+                        scratch,
+                        sampled[kept],
+                        fresh_k,
+                        params,
+                        tokens.len(),
+                    )?;
+                    (proposals, used_copy) = copy_drafter.merge_with_alpha(
+                        &fresh,
+                        fresh_k,
+                        max_copy,
+                        adaptive.alpha(),
+                        greedy,
+                    );
+                } else {
+                    (proposals, used_copy) = (next_proposals, next_used_copy);
+                }
+                proposals_self_gated = next_proposals_self_gated;
             }
         }
     }
@@ -487,7 +668,8 @@ impl Generator {
 
     /// Whether `token` ends a generation under `options`.
     pub fn is_stop(&self, token: u32, options: &GenerateOptions<'_>) -> bool {
-        self.stop_tokens.contains(&token) || options.stop_tokens.contains(&token)
+        (!options.ignore_eos && self.stop_tokens.contains(&token))
+            || options.stop_tokens.contains(&token)
     }
 
     /// The thinking control of `options` with this tokenizer, if it has one.
@@ -516,6 +698,7 @@ impl Generator {
     ) -> Result<u32> {
         ensure!(!prompt_ids.is_empty(), "empty prompt");
         scratch.begin_request();
+        model.reset_draft_rng(state);
         model.prefill(
             ctx,
             state,
@@ -601,12 +784,13 @@ impl Generator {
         let finish = match end {
             Some(end) => end,
             None => {
-                let resumed = self.resume(
+                let resumed = self.resume_with_prompt(
                     ctx,
                     model,
                     state,
                     scratch,
                     &mut tokens,
+                    Some(prompt_ids),
                     options,
                     checkpoints,
                     on_token,
@@ -651,6 +835,34 @@ impl Generator {
         checkpoints: Option<&mut dyn DecodeCheckpointer<M::State>>,
         on_token: &mut dyn FnMut(u32) -> Result<bool>,
     ) -> Result<Resumed> {
+        self.resume_with_prompt(
+            ctx,
+            model,
+            state,
+            scratch,
+            tokens,
+            None,
+            options,
+            checkpoints,
+            on_token,
+        )
+    }
+
+    /// [`Self::resume`] with optional prompt token history to seed context-copy
+    /// n-gram suffix drafting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_with_prompt<M: LanguageModel>(
+        &self,
+        ctx: &MetalContext,
+        model: &M,
+        state: &mut M::State,
+        scratch: &mut M::Scratch,
+        tokens: &mut Vec<u32>,
+        prompt_tokens: Option<&[u32]>,
+        options: &GenerateOptions<'_>,
+        checkpoints: Option<&mut dyn DecodeCheckpointer<M::State>>,
+        on_token: &mut dyn FnMut(u32) -> Result<bool>,
+    ) -> Result<Resumed> {
         ensure!(!tokens.is_empty(), "a generation resumes after a draw");
         if tokens.len() >= options.max_tokens {
             return Ok(Resumed {
@@ -672,6 +884,7 @@ impl Generator {
                 options.drafts,
                 options.max_tokens,
                 tokens,
+                prompt_tokens,
                 &is_stop,
                 checkpoints,
                 hook.as_ref(),
@@ -771,8 +984,7 @@ impl Generator {
         parked_draw: &mut Option<u32>,
     ) -> Result<LoopExit> {
         let params = options.sampling;
-        let is_stop =
-            |t: u32| self.stop_tokens.contains(&t) || options.stop_tokens.contains(&t);
+        let is_stop = |t: u32| self.is_stop(t, options);
         let read_slot = |slot: usize| -> Result<u32> {
             Ok(scratch.next_token().view(slot, &[1])?.to_u32()?[0])
         };

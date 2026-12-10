@@ -34,6 +34,15 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   `--mtp-drafts 3` (up to 7). When the main LM head is BF16, lily builds a
   compact 261 MB `Q4_0` copy used only for DSpark drafting while keeping exact
   BF16 `output.weight` for speculative verification.
+- **DFlash2 parallel block-diffusion drafter** (`--dflash2` / `LILY_DFLASH2`):
+  [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)
+  (5-layer bidirectional block-diffusion drafter with `block_size=8`, 2048-token
+  sliding window, `final_logit_softcapping=30.0` with `after_correction` Markov
+  selector, quantized to Q8_0 on load, ~594 MiB). Taps the same 4 logical visit
+  points as DSpark (`[5, 23, 41, 48]`), pairs with a single-pass wide `Q8_0`
+  draft LM head on full-resident native loads (`--mtp-drafts 7`), and
+  outperforms DSpark across 1K, 4K, and 8K context with 128/128 bit-exact greedy
+  parity (hybrid DSpark fallback stays opt-in via `LILY_DFLASH2_HYBRID=1`).
 - **Vision tower** (`mmproj`): `src/inkling2/vision.rs` implements the
   `inkling2v` ViT + projector (`mmproj-F16.gguf` / `mmproj-BF16.gguf` /
   `mmproj-Inkling-2-Mini-Q8_0.gguf`); HTTP image-request routing for 20x20
@@ -51,6 +60,10 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
 ./target/release/lily --model ~/models/Inkling-2-Mini-IQ4_NL.gguf \
   --memory-limit-gb 22 --mtp-drafts 3 --decode-checkpoint-tokens 0 \
   --pin-weights off
+
+# 32 GB / 64 GB / 128 GB: native Thinking Machines HF directory (NVFP4 + MXFP8 + BF16 + DFlash2)
+./target/release/lily --model ~/models/Inkling-2-Mini-native \
+  --dflash2 ~/models/Inkling-2-Mini-DFlash2 --mtp-drafts 7 --pin-weights off
 
 # 32 GB / 64 GB / 128 GB: native Thinking Machines HF directory (NVFP4 + MXFP8 + BF16 + mtp.safetensors)
 ./target/release/lily --model ~/models/Inkling-2-Mini-native \
@@ -94,6 +107,18 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
 
 ### M5 Max (128 GB `j716c`, Linux / Borealis, matrix units)
 
+- Native `thinkingmachines/Inkling-2-Mini` + `incoai/Inkling-2-Mini-DFlash2`
+  (`--dflash2 ~/models/Inkling-2-Mini-DFlash2 --mtp-drafts 7`, exact oMLX
+  `code_python.txt` raw continuation, 3-trial medians, max fans, 2026-12-08,
+  128/128 bit-exact greedy parity vs plain & DSpark):
+  - **1K**: **104.1 tok/s** greedy (`109.1` peak, +17.1% vs same-session DSpark
+    `88.9`) / **88.8 tok/s** sampled (`93.4` peak, +11.6% vs DSpark `79.6`).
+  - **4K**: **133.7 tok/s** greedy (`135.4` peak, +27.6% vs same-session DSpark
+    `104.8`) / **120.0 tok/s** sampled (`169.1` peak, +34.8% vs DSpark `89.0`),
+    4K PP **2,595 tok/s**.
+  - **8K**: **150.0 tok/s** greedy (`159.4` peak, 2.00× vs same-session DSpark
+    `74.9`) / **144.6 tok/s** sampled (`155.0` peak, +22.2% vs DSpark `118.3`),
+    8K PP **2,629 tok/s**.
 - Native `thinkingmachines/Inkling-2-Mini` (19.9 GB resident, 4.1 s load,
   bundled `mtp.safetensors` + Q4_0 draft LM head):
   - **Prefill**: **2,420 tok/s** at 1,024 tokens, **2,361 tok/s** at 4,096 tokens

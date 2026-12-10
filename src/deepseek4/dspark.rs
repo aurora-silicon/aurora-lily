@@ -234,7 +234,8 @@ impl Ds4Model {
             return Ok(());
         };
         let cfg = &self.cfg;
-        self.proj(ctx, pass, &[(&ds.main_proj, &dsc.mainx)], &dsc.feat, rows)?;
+        let exact = sc.verify_rows();
+        self.proj(ctx, pass, &[(&ds.main_proj, &dsc.mainx)], &dsc.feat, rows, exact)?;
         pass.memory_barrier()?;
         k::rmsnorm(
             ctx,
@@ -248,7 +249,7 @@ impl Ds4Model {
         )?;
         pass.memory_barrier()?;
         for (s, l) in ds.stages.iter().enumerate() {
-            self.proj(ctx, pass, &[(&l.kv, &dsc.kv)], &dsc.mainx, rows)?;
+            self.proj(ctx, pass, &[(&l.kv, &dsc.kv)], &dsc.mainx, rows, exact)?;
             pass.memory_barrier()?;
             k::rmsnorm(
                 ctx,
@@ -383,11 +384,12 @@ impl Ds4Model {
         }
         k::hc_post(ctx, &pass, &sc.h, &sc.ffn_out, &sc.split, &sc.h, n, cfg.hidden)?;
         pass.memory_barrier()?;
+        let exact = sc.verify_rows();
         // The final collapse (its output, before the norm, feeds the
         // confidence head) and the model's head.
         k::rmsnorm(ctx, &pass, &sc.h, None, &sc.flat, n, cfg.hc_dim(), cfg.rms_eps)?;
         pass.memory_barrier()?;
-        self.proj(ctx, &pass, &[(&ds.hc_head.fn_w, &sc.opre)], &sc.flat, n)?;
+        self.proj(ctx, &pass, &[(&ds.hc_head.fn_w, &sc.opre)], &sc.flat, n, exact)?;
         pass.memory_barrier()?;
         d::out_collapse(
             ctx,
@@ -413,7 +415,14 @@ impl Ds4Model {
             cfg.rms_eps,
         )?;
         pass.memory_barrier()?;
-        self.proj(ctx, &pass, &[(&self.output, &sc.logits)], &sc.hidden_norm, n)?;
+        self.proj(
+            ctx,
+            &pass,
+            &[(&self.output, &sc.logits)],
+            &sc.hidden_norm,
+            n,
+            exact,
+        )?;
         pass.memory_barrier()?;
         // Draft by draft: the Markov term of the previous token, the
         // confidence, the argmax.
@@ -463,7 +472,8 @@ impl Ds4Model {
         lo: usize,
     ) -> Result<()> {
         let cfg = &self.cfg;
-        self.proj(ctx, pass, &[(&l.q_a, &sc.qr), (&l.kv, &sc.kv)], &sc.xn, n)?;
+        let exact = sc.verify_rows();
+        self.proj(ctx, pass, &[(&l.q_a, &sc.qr), (&l.kv, &sc.kv)], &sc.xn, n, exact)?;
         pass.memory_barrier()?;
         k::rmsnorm(
             ctx,
@@ -486,7 +496,7 @@ impl Ds4Model {
             cfg.rms_eps,
         )?;
         pass.memory_barrier()?;
-        self.proj(ctx, pass, &[(&l.q_b, &sc.q)], &sc.qr, n)?;
+        self.proj(ctx, pass, &[(&l.q_b, &sc.q)], &sc.qr, n, exact)?;
         d::kv_store(ctx, pass, &sc.kv, &sc.kv_run, table, pos0, n)?;
         pass.memory_barrier()?;
         // The query norm and RoPE and the output's inverse RoPE in the

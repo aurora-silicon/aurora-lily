@@ -17,13 +17,25 @@ const SOURCE: &str = "";
 /// Rows of activations a GEMV takes at once.
 pub const GEMV_MAX_ROWS: usize = 4;
 
-/// Rows a Q8_0 or F16 GEMV takes at once (DeepSeek V4's verify passes and
-/// draft blocks); other types take [`GEMV_MAX_ROWS`].
+/// Rows a wide GEMV takes at once (single weight read for verify passes and
+/// draft blocks up to 8 rows: Q8_0, F16, BF16, F32, Q4_K, Q5_K, Q6_K, Q2_K,
+/// IQ2_XXS); other types take [`GEMV_MAX_ROWS`].
 pub const GEMV_MAX_ROWS_WIDE: usize = 8;
 
 /// Rows a GEMV over weights of `ty` takes at once.
 pub fn gemv_max_rows(ty: GgmlType) -> usize {
-    if matches!(ty, GgmlType::Q8_0 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::F32) {
+    if matches!(
+        ty,
+        GgmlType::Q8_0
+            | GgmlType::F16
+            | GgmlType::Bf16
+            | GgmlType::F32
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::Q2K
+            | GgmlType::Iq2Xxs
+    ) {
         GEMV_MAX_ROWS_WIDE
     } else {
         GEMV_MAX_ROWS
@@ -116,8 +128,8 @@ fn gemv_r2_name(m: usize) -> Result<&'static str> {
     Ok(NAMES[m - 1])
 }
 
-/// The GEMV kernel of a type and row count (`m` in 1..=4: the count is a
-/// compile-time constant of each kernel).
+/// The GEMV kernel of a type and row count (`m` in 1..=gemv_max_rows(ty): the
+/// count is a compile-time constant of each kernel).
 fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
     macro_rules! rows {
         ($t:literal) => {
@@ -126,6 +138,16 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
                 concat!("glm53_gemv_", $t, "_m2"),
                 concat!("glm53_gemv_", $t, "_m3"),
                 concat!("glm53_gemv_", $t, "_m4"),
+            ]
+        };
+    }
+    macro_rules! wide_rows {
+        ($t:literal) => {
+            [
+                concat!("glm53_gemv_", $t, "_m5"),
+                concat!("glm53_gemv_", $t, "_m6"),
+                concat!("glm53_gemv_", $t, "_m7"),
+                concat!("glm53_gemv_", $t, "_m8"),
             ]
         };
     }
@@ -151,31 +173,16 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
         rows!("iq4_xs"),
     ];
     if m > GEMV_MAX_ROWS {
-        const WIDE: [[&str; 4]; 4] = [
-            [
-                "glm53_gemv_q8_0_m5",
-                "glm53_gemv_q8_0_m6",
-                "glm53_gemv_q8_0_m7",
-                "glm53_gemv_q8_0_m8",
-            ],
-            [
-                "glm53_gemv_f16_m5",
-                "glm53_gemv_f16_m6",
-                "glm53_gemv_f16_m7",
-                "glm53_gemv_f16_m8",
-            ],
-            [
-                "glm53_gemv_bf16_m5",
-                "glm53_gemv_bf16_m6",
-                "glm53_gemv_bf16_m7",
-                "glm53_gemv_bf16_m8",
-            ],
-            [
-                "glm53_gemv_f32_m5",
-                "glm53_gemv_f32_m6",
-                "glm53_gemv_f32_m7",
-                "glm53_gemv_f32_m8",
-            ],
+        const WIDE: [[&str; 4]; 9] = [
+            wide_rows!("q8_0"),
+            wide_rows!("f16"),
+            wide_rows!("bf16"),
+            wide_rows!("f32"),
+            wide_rows!("q4_k"),
+            wide_rows!("q5_k"),
+            wide_rows!("q6_k"),
+            wide_rows!("q2_k"),
+            wide_rows!("iq2_xxs"),
         ];
         ensure!(m <= gemv_max_rows(ty), "GEMV of {m} rows over {ty:?}");
         let t = match ty {
@@ -183,6 +190,11 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
             GgmlType::F16 => 1,
             GgmlType::Bf16 => 2,
             GgmlType::F32 => 3,
+            GgmlType::Q4K => 4,
+            GgmlType::Q5K => 5,
+            GgmlType::Q6K => 6,
+            GgmlType::Q2K => 7,
+            GgmlType::Iq2Xxs => 8,
             _ => unreachable!(),
         };
         return Ok(WIDE[t][m - GEMV_MAX_ROWS - 1]);
@@ -196,7 +208,7 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
         GgmlType::Bf16 => 4,
         GgmlType::F32 => 5,
         GgmlType::F16 => 6,
-        GgmlType::I32 | GgmlType::Q5_1 | GgmlType::Iq1M => {
+        GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Iq1M => {
             anyhow::bail!("no GEMV over {ty:?}")
         }
         GgmlType::Q4_0 => 7,
@@ -238,8 +250,8 @@ fn g16_gemv_name(
                 "g16_gemv_q4_k_m3",
                 "g16_gemv_q4_k_m4",
             ],
-            32,
-            256,
+            64,
+            128,
         ),
         GgmlType::Q5K if cols.is_multiple_of(256) => (
             [
@@ -249,7 +261,7 @@ fn g16_gemv_name(
                 "g16_gemv_q5_k_m4",
             ],
             32,
-            256,
+            128,
         ),
         GgmlType::Q6K if cols.is_multiple_of(256) => (
             [
@@ -259,7 +271,17 @@ fn g16_gemv_name(
                 "g16_gemv_q6_k_m4",
             ],
             32,
-            256,
+            128,
+        ),
+        GgmlType::Q4_0 if cols >= 1024 && cols.is_multiple_of(32) => (
+            [
+                "g16_gemv_q4_0_m1",
+                "g16_gemv_q4_0_m2",
+                "g16_gemv_q4_0_m3",
+                "g16_gemv_q4_0_m4",
+            ],
+            64,
+            128,
         ),
         GgmlType::Q8_0 if cols >= 1024 && cols.is_multiple_of(32) => (
             [
@@ -269,7 +291,7 @@ fn g16_gemv_name(
                 "g16_gemv_q8_0_m4",
             ],
             32,
-            256,
+            128,
         ),
         _ => return None,
     };
@@ -760,8 +782,9 @@ fn gemv_dispatch(
             Grid::Threadgroups { groups: (w.rows, m, 1), threadgroup: (96, 1, 1) },
         );
     }
-    // Wide G16 Q8_0 dispatches (m in 5..=8, e.g. Inkling 2 with 4..7 drafts)
-    // chunk into <= 4 rows so they use the exact same G16 summation order as m=1.
+    // Wide G16 dispatches (m in 5..=8 for types with G16 m1..m4 kernels:
+    // Q4_K, Q5_K, Q6_K, Q8_0) chunk into <= 4 rows so they use the exact
+    // same G16 summation order as m=1.
     if m > GEMV_MAX_ROWS
         && g16_gemv_name(ctx, w0.ty, w0.cols, 1, max_rows, l.x_group, l.x_row_stride)
             .is_some()
@@ -969,7 +992,8 @@ pub fn gemm_with(
 ) -> Result<()> {
     check_f32(&[x])?;
     if !ctx.matrix_units() {
-        let small = n.div_ceil(128) * m.div_ceil(64) * l.batches < 32;
+        let small =
+            ctx.prefer_small_m8() || n.div_ceil(128) * m.div_ceil(64) * l.batches < 32;
         if ctx.matrix8_f16()
             && let Some(m8) = sgemm_m8_name(w.ty, small)
         {
@@ -992,6 +1016,39 @@ pub fn gemm_with(
         );
     }
     gemm_any(ctx, pass, w, x, y, m, n, l, gemm_name(w.ty)?, (64, 64), 128)
+}
+
+/// Dense BF16 prefill GEMM using native 8x8x8 BF16 cooperative matrices
+/// (`sgemm_bf16_bm8` / `sgemm_bf16_bm8_small`) when the device exposes
+/// `matrix8_bf16()` without 16x16 matrix units, falling back to [`gemm`].
+pub fn gemm_bf16_m8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &QWeight,
+    x: &Tensor,
+    y: &Tensor,
+    m: usize,
+) -> Result<()> {
+    if !ctx.matrix_units() && ctx.matrix8_bf16() && w.ty == GgmlType::Bf16 {
+        check_f32(&[x])?;
+        let n = w.rows;
+        let l = GemmLayout {
+            ldx: w.cols,
+            ldy: n,
+            batches: 1,
+            x_batch: 0,
+            w_batch: 0,
+            y_batch: 0,
+        };
+        let small = ctx.prefer_small_m8() || n.div_ceil(128) * m.div_ceil(64) < 32;
+        let (name, tile, threads) = if small {
+            ("sgemm_bf16_bm8_small", (32, 64), 128)
+        } else {
+            ("sgemm_bf16_bm8", (64, 128), 256)
+        };
+        return gemm_any(ctx, pass, w, x, y, m, n, l, name, tile, threads);
+    }
+    gemm(ctx, pass, w, x, y, m)
 }
 
 /// Cooperative-matrix 8x8x8 FP16 -> F32 dense prefill GEMM (`sgemm_m8.comp`).

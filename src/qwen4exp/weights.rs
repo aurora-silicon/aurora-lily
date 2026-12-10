@@ -70,7 +70,7 @@ impl HcWeights {
             }
         }
         let down = one(&self.down)?;
-        if !matches!(down.ty, GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0) {
+        if !matches!(down.ty, GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0 | GgmlType::Q5K) {
             return None;
         }
         let up = one(&self.up)?;
@@ -224,6 +224,9 @@ pub struct ModelWeights {
     pub layers: Vec<LayerWeights>,
     /// The draft head, when the checkpoint has it and the caller wanted it.
     pub mtp: Option<Box<MtpWeights>>,
+    /// Optional external DFlash2 parallel block-diffusion drafter
+    /// (`--dflash2` / `LILY_DFLASH2`), replacing `mtp` when loaded.
+    pub dflash2: Option<Box<super::dflash2::DFlash2Weights>>,
     /// The vision tower, when the checkpoint has it and the caller wanted it.
     pub vision: Option<Box<VisionWeights>>,
     /// The expert cache when the experts are served from a slab of slots
@@ -1183,6 +1186,7 @@ pub fn load(
         final_mixer,
         layers,
         mtp,
+        dflash2: None,
         vision,
         expert_cache,
         #[cfg(target_os = "linux")]

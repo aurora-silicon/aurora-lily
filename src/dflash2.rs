@@ -1,0 +1,2394 @@
+//! DFlash2 parallel block-diffusion speculative drafter shared across models
+//! (`RadixArk/Qwen4-35B-A3B-Dflash2`, `incoai/Qwen3.8-Flash-Next-DFlash2`,
+//! `incoai/GLM-5.3-Flash-DFlash2`; `architectures: ["DFlash2DraftModel"]`).
+//!
+//! Architecture summary (matching SGLang `srt/models/dflash.py` at commit
+//! `c19e9c7d` and oMLX `v0.8.6rc1` PRs `#5941` / `#6059`):
+//! - Taps `K = 5` target hidden states (`target_layer_ids`).
+//!   - Causal checkpoints (`is_causal: true`, e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`)
+//!     tap the already-computed `[m, H]` mixed attention input (`attn_hc`)
+//!     entering layer `l + 1`.
+//!   - Bidirectional checkpoints (`is_causal: false`, e.g.
+//!     `incoai/Qwen3.8-Flash-Next-DFlash2` and `incoai/GLM-5.3-Flash-DFlash2`)
+//!     tap the completed 0-based layer `l` output contracted across hyper-connection
+//!     streams (`hidden_states.unflatten(-1, (hc_count, H)).mean(dim=-2)`).
+//! - Context materialization projects concatenated `[N, K * H]` taps through
+//!   `hidden_norm(fc(aux))` and writes `k_proj`/`v_proj` + `k_norm` + NeoX RoPE
+//!   straight into a 5-layer power-of-two sliding KV ring (`RING_SLOTS = 4096`,
+//!   `sliding_window = 2048`). Prompt prefill never runs the 5 draft layers; it
+//!   only materializes the last `<= 2048` tokens of the prompt.
+//! - Parallel block drafting feeds `[anchor, mask_id, ..., mask_id]` (`block_len`
+//!   in `2..=block_size` for causal checkpoints, or always full `block_size` for
+//!   bidirectional checkpoints since block attention is not prefix-invariant)
+//!   through the target's `embed_tokens`, 5 GQA + SwiGLU layers wrapped with
+//!   2-tap grouped causal dynamic convolutions, final `norm`, the target's
+//!   `lm_head`, exact row-wise top-16, and the rank-256 bilinear Markov
+//!   candidate selector — all in one GPU pass with zero CPU round-trips.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, ensure};
+use half::bf16;
+use serde::Deserialize;
+
+use crate::gguf::GgmlType;
+use crate::kernels::dflash2 as kd;
+use crate::kernels::elementwise::{add_bf16, silu_mul_bf16};
+use crate::kernels::norm::rmsnorm_bf16;
+use crate::kernels::qwen_gguf::QWeight;
+use crate::kernels::sample::{DraftDists, SamplingParams, draft_step};
+use crate::kernels::{Arg, Pos};
+use crate::metal::{BlitCopy, Buffer, ComputePass, MetalContext};
+use crate::moe_ffn::{gguf_project_sets, prefix_rows, project_mat};
+use crate::safetensors::{Checkpoint, SafetensorsDType};
+use crate::tensor::{DType, Tensor};
+use crate::weights::{GgufLinear, LinearWeights};
+
+/// Target model geometry checked when validating a DFlash / DFlash2 checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DFlash2TargetInfo {
+    pub hidden_size: usize,
+    /// Storage row count of the target `lm_head` (and selector codebooks when
+    /// padded, e.g. 201,024 on Inkling 2 Mini).
+    pub vocab_size: usize,
+    /// Real unpadded vocabulary size (`<= vocab_size`; e.g. 200,064 on Inkling 2
+    /// Mini, equal to `vocab_size` on Qwen / GLM). Top-k selection never scores
+    /// padded ids `>= valid_vocab_size`.
+    pub valid_vocab_size: usize,
+    pub num_hidden_layers: usize,
+    /// Whether `target_layer_ids` may include `num_hidden_layers` to tap the
+    /// post-final-norm state (true for Inkling 2 Mini's `[5, 23, 41, 48]`).
+    pub allow_final_norm_tap: bool,
+}
+
+impl From<&crate::qwen4exp::config::Qwen4ExpConfig> for DFlash2TargetInfo {
+    fn from(c: &crate::qwen4exp::config::Qwen4ExpConfig) -> Self {
+        Self {
+            hidden_size: c.hidden_size,
+            vocab_size: c.vocab_size,
+            valid_vocab_size: c.vocab_size,
+            num_hidden_layers: c.num_hidden_layers,
+            allow_final_norm_tap: false,
+        }
+    }
+}
+
+impl From<&crate::glm53::Config> for DFlash2TargetInfo {
+    fn from(c: &crate::glm53::Config) -> Self {
+        Self {
+            hidden_size: c.hidden,
+            vocab_size: c.vocab,
+            valid_vocab_size: c.vocab,
+            num_hidden_layers: c.n_trunk,
+            allow_final_norm_tap: false,
+        }
+    }
+}
+
+impl From<&crate::qwen36::Config> for DFlash2TargetInfo {
+    fn from(c: &crate::qwen36::Config) -> Self {
+        Self {
+            hidden_size: c.hidden,
+            vocab_size: c.vocab,
+            valid_vocab_size: c.vocab,
+            num_hidden_layers: c.n_layer,
+            allow_final_norm_tap: false,
+        }
+    }
+}
+
+impl From<&crate::inkling2::Config> for DFlash2TargetInfo {
+    fn from(c: &crate::inkling2::Config) -> Self {
+        Self {
+            hidden_size: c.hidden,
+            vocab_size: c.vocab_padded,
+            valid_vocab_size: c.vocab_unpadded,
+            num_hidden_layers: c.n_visits,
+            allow_final_norm_tap: true,
+        }
+    }
+}
+
+/// Maximum DFlash2 block size supported (`anchor + up to 15 proposals`).
+pub const MAX_BLOCK_SIZE: usize = 16;
+
+/// Power-of-two sliding KV ring capacity (`>= sliding_window + 32`).
+/// Keeping `ring_slots >= 2 * window` guarantees speculative writes up to 16
+/// rows past the accepted prefix never alias live window entries at `pos - window`.
+pub fn ring_slots_for_window(window: usize) -> Result<usize> {
+    window.checked_add(32).and_then(usize::checked_next_power_of_two).ok_or_else(|| {
+        anyhow::anyhow!("DFlash2 sliding_window={window} overflows ring size")
+    })
+}
+
+/// When `final_logit_softcapping > 0`, controls whether softcapping applies
+/// to unary logits before adding the bilinear Markov correction (default) or
+/// to the combined edge score after adding the correction (`Inkling-2-Mini`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoftcapMode {
+    BeforeCorrection,
+    AfterCorrection,
+}
+
+#[derive(Deserialize)]
+struct DFlashSubConfigJson {
+    #[serde(default)]
+    block_size: Option<usize>,
+    #[serde(default)]
+    target_layer_ids: Option<Vec<usize>>,
+    mask_token_id: u32,
+    #[serde(default)]
+    conv_kernel_size: Option<usize>,
+    #[serde(default)]
+    conv_group_size: Option<usize>,
+    #[serde(default)]
+    selector_rank: Option<usize>,
+    #[serde(default = "default_top_k")]
+    selector_top_k: usize,
+    #[serde(default = "default_one")]
+    output_multiplier: f32,
+    #[serde(default)]
+    final_logit_softcapping: Option<f32>,
+    #[serde(default)]
+    selector_softcap_mode: Option<String>,
+}
+
+fn default_top_k() -> usize {
+    16
+}
+fn default_one() -> f32 {
+    1.0
+}
+
+#[derive(Deserialize)]
+struct RopeParametersJson {
+    #[serde(default)]
+    rope_theta: Option<f32>,
+    #[serde(default)]
+    partial_rotary_factor: Option<f32>,
+}
+
+#[derive(Deserialize)]
+struct ConfigJson {
+    #[serde(default)]
+    architectures: Vec<String>,
+    hidden_size: usize,
+    vocab_size: usize,
+    num_hidden_layers: usize,
+    intermediate_size: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    #[serde(default)]
+    head_dim: Option<usize>,
+    #[serde(default = "default_eps")]
+    rms_norm_eps: f32,
+    #[serde(default)]
+    use_gemma_norm: bool,
+    #[serde(default)]
+    is_causal: Option<bool>,
+    #[serde(default)]
+    layer_types: Option<Vec<String>>,
+    #[serde(default)]
+    sliding_window: Option<usize>,
+    #[serde(default)]
+    rope_theta: Option<f32>,
+    #[serde(default)]
+    rope_parameters: Option<RopeParametersJson>,
+    #[serde(default)]
+    partial_rotary_factor: Option<f32>,
+    #[serde(default)]
+    block_size: Option<usize>,
+    dflash_config: DFlashSubConfigJson,
+}
+
+fn default_eps() -> f32 {
+    1e-6
+}
+fn default_window() -> usize {
+    2048
+}
+fn default_theta() -> f32 {
+    10_000_000.0
+}
+
+/// Validated DFlash / DFlash2 draft model configuration parsed from `config.json`.
+#[derive(Clone, Debug)]
+pub struct DFlash2Config {
+    /// True for `DFlash2DraftModel` (dynamic convs + Markov selector), false
+    /// for `DFlashDraftModel` (v1 block diffusion).
+    pub is_v2: bool,
+    pub hidden_size: usize,
+    pub vocab_size: usize,
+    pub valid_vocab_size: usize,
+    pub num_hidden_layers: usize,
+    pub intermediate_size: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub rms_norm_eps: f32,
+    /// True when every draft layer is causal (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`).
+    pub is_causal: bool,
+    /// Per-layer causality (`layer_types` + optional `is_causal` override,
+    /// matching `z-lab/dflash/main/dflash/model.py`).
+    pub layer_is_causal: Vec<bool>,
+    /// Per-layer sliding window (`None` = full attention).
+    pub layer_sliding_window: Vec<Option<usize>>,
+    pub sliding_window: usize,
+    pub ring_slots: usize,
+    pub rope_theta: f32,
+    pub block_size: usize,
+    /// Target trunk layer outputs tapped (0-based).
+    pub target_layer_ids: Vec<usize>,
+    pub mask_token_id: u32,
+    /// `0` for DFlash v1 (no dynamic convolutions); `>= 1` for DFlash2.
+    pub conv_kernel_size: usize,
+    pub conv_group_size: usize,
+    /// `0` for DFlash v1 (no bilinear Markov selector); `> 0` for DFlash2.
+    pub selector_rank: usize,
+    pub selector_top_k: usize,
+    pub output_multiplier: f32,
+    pub final_logit_softcapping: f32,
+    pub softcap_mode: SoftcapMode,
+}
+
+impl DFlash2Config {
+    pub fn from_dir(dir: &Path, target: impl Into<DFlash2TargetInfo>) -> Result<Self> {
+        let path = dir.join("config.json");
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("reading DFlash2 {}", path.display()))?;
+        Self::from_json(&bytes, target)
+    }
+
+    pub fn from_json(
+        bytes: &[u8],
+        target: impl Into<DFlash2TargetInfo>,
+    ) -> Result<Self> {
+        let target = target.into();
+        let raw: ConfigJson =
+            serde_json::from_slice(bytes).context("parsing DFlash2 config.json")?;
+        let is_v2 = if raw.architectures.is_empty() {
+            raw.dflash_config.selector_rank.is_some()
+        } else if raw.architectures.iter().any(|a| a == "DFlash2DraftModel") {
+            true
+        } else if raw.architectures.iter().any(|a| a == "DFlashDraftModel") {
+            false
+        } else {
+            anyhow::bail!(
+                "unsupported DFlash architectures {:?} (expected DFlash2DraftModel or DFlashDraftModel)",
+                raw.architectures
+            );
+        };
+        ensure!(!raw.use_gemma_norm, "DFlash2 use_gemma_norm=true is not supported");
+        let rope_theta = raw
+            .rope_theta
+            .or_else(|| raw.rope_parameters.as_ref().and_then(|rp| rp.rope_theta))
+            .unwrap_or_else(default_theta);
+        ensure!(
+            rope_theta.is_finite() && rope_theta > 0.0,
+            "invalid DFlash2 rope_theta={rope_theta}"
+        );
+        let partial_rotary_factor = raw
+            .partial_rotary_factor
+            .or_else(|| {
+                raw.rope_parameters.as_ref().and_then(|rp| rp.partial_rotary_factor)
+            })
+            .unwrap_or(1.0);
+        ensure!(
+            (partial_rotary_factor - 1.0).abs() < 1e-6,
+            "DFlash2 partial_rotary_factor={partial_rotary_factor} != 1.0"
+        );
+        ensure!(
+            raw.hidden_size == target.hidden_size,
+            "DFlash2 hidden_size {} != target {}",
+            raw.hidden_size,
+            target.hidden_size
+        );
+        ensure!(
+            raw.vocab_size == target.vocab_size,
+            "DFlash2 vocab_size {} != target {}",
+            raw.vocab_size,
+            target.vocab_size
+        );
+        ensure!(
+            target.valid_vocab_size > 0 && target.valid_vocab_size <= target.vocab_size,
+            "invalid valid_vocab_size {} for vocab_size {}",
+            target.valid_vocab_size,
+            target.vocab_size
+        );
+        ensure!(
+            raw.num_hidden_layers > 0,
+            "DFlash2 num_hidden_layers must be positive"
+        );
+        let head_dim =
+            raw.head_dim.unwrap_or(raw.hidden_size / raw.num_attention_heads.max(1));
+        ensure!(head_dim == 128, "DFlash2 requires head_dim=128, got {head_dim}");
+        ensure!(
+            raw.num_attention_heads > 0
+                && raw.num_key_value_heads > 0
+                && raw.num_attention_heads.is_multiple_of(raw.num_key_value_heads),
+            "invalid DFlash2 head counts {}/{}",
+            raw.num_attention_heads,
+            raw.num_key_value_heads
+        );
+        let dc = raw.dflash_config;
+        let block_size =
+            dc.block_size.or(raw.block_size).unwrap_or(if is_v2 { 8 } else { 16 });
+        ensure!(
+            (2..=MAX_BLOCK_SIZE).contains(&block_size),
+            "DFlash2 block_size={block_size} out of 2..={MAX_BLOCK_SIZE}"
+        );
+        let sliding_window = raw.sliding_window.unwrap_or_else(default_window);
+        ensure!(
+            sliding_window >= block_size,
+            "DFlash2 sliding_window={sliding_window} must be >= block_size={block_size}"
+        );
+        let (layer_is_causal, layer_sliding_window) = if let Some(lt) = &raw.layer_types
+        {
+            ensure!(
+                lt.len() == raw.num_hidden_layers,
+                "DFlash layer_types length {} != num_hidden_layers {}",
+                lt.len(),
+                raw.num_hidden_layers
+            );
+            let mut lc = Vec::with_capacity(lt.len());
+            let mut lw = Vec::with_capacity(lt.len());
+            for t in lt {
+                let is_sliding = match t.as_str() {
+                    "sliding_attention" => true,
+                    "full_attention" => false,
+                    other => anyhow::bail!("unsupported DFlash layer_type {other:?}"),
+                };
+                lc.push(raw.is_causal.unwrap_or(is_sliding));
+                lw.push(if is_sliding { Some(sliding_window) } else { None });
+            }
+            (lc, lw)
+        } else {
+            let causal = raw.is_causal.unwrap_or(is_v2);
+            let win = if is_v2 || raw.sliding_window.is_some() {
+                Some(sliding_window)
+            } else {
+                None
+            };
+            (vec![causal; raw.num_hidden_layers], vec![win; raw.num_hidden_layers])
+        };
+        let is_causal = layer_is_causal.iter().all(|&c| c);
+
+        let target_layer_ids = dc.target_layer_ids.ok_or_else(|| {
+            anyhow::anyhow!("DFlash2 config missing target_layer_ids")
+        })?;
+        let mut seen_taps = HashSet::with_capacity(target_layer_ids.len());
+        let tap_upper = if target.allow_final_norm_tap {
+            target.num_hidden_layers + 1
+        } else if is_v2 && is_causal {
+            target.num_hidden_layers.saturating_sub(1)
+        } else {
+            target.num_hidden_layers
+        };
+        ensure!(
+            !target_layer_ids.is_empty()
+                && target_layer_ids
+                    .iter()
+                    .all(|&l| seen_taps.insert(l) && l < tap_upper),
+            "DFlash2 target_layer_ids {target_layer_ids:?} must be unique and < {tap_upper}"
+        );
+        ensure!(
+            (dc.mask_token_id as usize) < raw.vocab_size,
+            "DFlash2 mask_token_id {} >= vocab_size {}",
+            dc.mask_token_id,
+            raw.vocab_size
+        );
+        let conv_kernel_size = dc.conv_kernel_size.unwrap_or(if is_v2 { 2 } else { 0 });
+        let conv_group_size =
+            if conv_kernel_size > 0 { dc.conv_group_size.unwrap_or(16) } else { 0 };
+        if conv_kernel_size > 0 {
+            ensure!(
+                conv_group_size > 0 && raw.hidden_size.is_multiple_of(conv_group_size),
+                "invalid DFlash2 conv params kernel={conv_kernel_size} group={conv_group_size}"
+            );
+        }
+        let selector_rank = if is_v2 {
+            dc.selector_rank.ok_or_else(|| {
+                anyhow::anyhow!("DFlash2DraftModel config missing selector_rank")
+            })?
+        } else {
+            dc.selector_rank.unwrap_or(0)
+        };
+        if is_v2 {
+            ensure!(
+                selector_rank > 0 && selector_rank <= 512,
+                "DFlash2 selector_rank={selector_rank} out of 1..=512"
+            );
+        } else {
+            ensure!(
+                selector_rank <= 512,
+                "DFlash selector_rank={selector_rank} out of 0..=512"
+            );
+        }
+        ensure!(
+            (1..=16).contains(&dc.selector_top_k),
+            "DFlash2 selector_top_k={} out of 1..=16",
+            dc.selector_top_k
+        );
+        let softcap_mode = match dc.selector_softcap_mode.as_deref() {
+            None | Some("before_correction") => SoftcapMode::BeforeCorrection,
+            Some("after_correction") => SoftcapMode::AfterCorrection,
+            Some(other) => {
+                anyhow::bail!("unsupported selector_softcap_mode {other:?}")
+            }
+        };
+        let ring_slots = ring_slots_for_window(sliding_window)?;
+        Ok(Self {
+            is_v2,
+            hidden_size: raw.hidden_size,
+            vocab_size: raw.vocab_size,
+            valid_vocab_size: target.valid_vocab_size,
+            num_hidden_layers: raw.num_hidden_layers,
+            intermediate_size: raw.intermediate_size,
+            num_attention_heads: raw.num_attention_heads,
+            num_key_value_heads: raw.num_key_value_heads,
+            head_dim,
+            rms_norm_eps: raw.rms_norm_eps,
+            is_causal,
+            layer_is_causal,
+            layer_sliding_window,
+            sliding_window,
+            ring_slots,
+            rope_theta,
+            block_size,
+            target_layer_ids,
+            mask_token_id: dc.mask_token_id,
+            conv_kernel_size,
+            conv_group_size,
+            selector_rank,
+            selector_top_k: dc.selector_top_k,
+            output_multiplier: dc.output_multiplier,
+            final_logit_softcapping: dc.final_logit_softcapping.unwrap_or(0.0),
+            softcap_mode,
+        })
+    }
+
+    /// True if this checkpoint has a DFlash2 bilinear Markov candidate selector.
+    pub fn has_selector(&self) -> bool {
+        self.selector_rank > 0
+    }
+
+    /// True if this checkpoint has DFlash2 dynamic causal convolutions.
+    pub fn has_conv(&self) -> bool {
+        self.conv_kernel_size > 0
+    }
+
+    /// True if any draft layer uses full (unbounded) attention rather than a
+    /// fixed sliding window (e.g. layer 5 of `z-lab/Qwen3.5-{4B,9B}-DFlash`).
+    pub fn has_full_attention(&self) -> bool {
+        self.layer_sliding_window.iter().any(Option::is_none)
+    }
+
+    /// Maximum draft proposals this checkpoint can emit per step (`block_size - 1`).
+    pub fn max_drafts(&self) -> usize {
+        self.block_size - 1
+    }
+
+    /// Number of block rows the draft transformer layers must process to
+    /// predict `num_pred` tokens: full `block_size` for bidirectional DFlash2
+    /// checkpoints trained at fixed block width (`incoai` checkpoints), or
+    /// `num_pred + 1` for causal DFlash2 and variable-block DFlash v1
+    /// (`z-lab/Qwen3.5-{4B,9B}-DFlash`).
+    pub fn attn_block_len(&self, num_pred: usize) -> usize {
+        if self.is_v2 && !self.is_causal {
+            self.block_size
+        } else {
+            (num_pred + 1).min(self.block_size)
+        }
+    }
+
+    /// Whether this checkpoint expects completed layer `l` outputs averaged
+    /// across hyper-connection streams (`incoai` bidirectional DFlash2
+    /// checkpoints) rather than `attn_hc`'s mixed input entering layer `l + 1`.
+    pub fn uses_hc_mean_capture(&self) -> bool {
+        self.is_v2 && !self.is_causal
+    }
+
+    /// Trunk layer index `layer_index` -> tap slice index `0..K` when this
+    /// layer's mixed attention input (after optional PLE) feeds DFlash2's
+    /// auxiliary features (`is_causal` checkpoints, matching oMLX's Qwen4 MoE
+    /// capture).
+    pub fn tap_index_at_layer_entry(&self, layer_index: usize) -> Option<usize> {
+        if self.uses_hc_mean_capture() {
+            return None;
+        }
+        layer_index
+            .checked_sub(1)
+            .and_then(|prev| self.target_layer_ids.iter().position(|&t| t == prev))
+    }
+
+    /// Trunk layer index `layer_index` -> tap slice index `0..K` when this
+    /// completed layer's contracted HC stream mean feeds DFlash2's auxiliary
+    /// features (`!is_causal` DFlash2 checkpoints, matching `incoai`'s Qwen3.8
+    /// and GLM-5.3 capture patches).
+    pub fn tap_index_at_layer_exit(&self, layer_index: usize) -> Option<usize> {
+        if !self.uses_hc_mean_capture() {
+            return None;
+        }
+        self.target_layer_ids.iter().position(|&t| t == layer_index)
+    }
+
+    /// Recommended `BF16` element count for a `dequant` / INT8 scratch tensor
+    /// passed to `materialize_ctx` and `encode_draft_block_body`.
+    pub fn dequant_scratch_elems(&self, max_prefill_rows: usize) -> usize {
+        let k_fc = self.target_layer_ids.len() * self.hidden_size;
+        let max_k = k_fc
+            .max(self.intermediate_size)
+            .max(self.num_attention_heads * self.head_dim);
+        // `gemm_q8_0_i8_scratch_bytes(m, k)` needs ~m*k + overhead bytes
+        // (~m*k/2 + m*16 BF16 elements); keep >= 16M BF16 (32 MiB) or exact fit.
+        #[cfg(target_os = "linux")]
+        let i8_bytes = crate::kernels::qwen_gguf::gemm_q8_0_i8_scratch_bytes(
+            max_prefill_rows.max(self.block_size),
+            max_k,
+        )
+        .unwrap_or(0);
+        #[cfg(not(target_os = "linux"))]
+        let i8_bytes = 0usize;
+        (i8_bytes.div_ceil(2)).max(64 * 1024)
+    }
+
+    pub fn conv_num_groups(&self) -> usize {
+        if self.conv_group_size == 0 {
+            0
+        } else {
+            self.hidden_size / self.conv_group_size
+        }
+    }
+
+    pub fn conv_proj_out(&self) -> usize {
+        2 * self.conv_kernel_size * self.conv_num_groups()
+    }
+
+    /// Checked total byte footprint of one session's DFlash2 sliding KV ring
+    /// (all layers, K + V, BF16). Used consistently by state accounting,
+    /// `fit_context`, GGUF memory planning, and `LanguageModel::session_bytes`.
+    pub fn ring_bytes(&self) -> Result<u64> {
+        (self.num_hidden_layers as u64)
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(self.ring_slots as u64))
+            .and_then(|v| v.checked_mul(self.num_key_value_heads as u64))
+            .and_then(|v| v.checked_mul(self.head_dim as u64))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| anyhow::anyhow!("DFlash2 ring byte size overflow"))
+    }
+
+    /// Approximate fixed GPU footprint (weights + per-engine scratch) used by
+    /// the GGUF memory planner before weights are loaded.
+    pub fn approx_fixed_bytes(&self, pack_q8: bool) -> Result<u64> {
+        let h = self.hidden_size as u64;
+        let k_taps = self.target_layer_ids.len() as u64;
+        let q_w = (self.num_attention_heads * self.head_dim) as u64;
+        let kv_w = (self.num_key_value_heads * self.head_dim) as u64;
+        let ff = self.intermediate_size as u64;
+        let conv_out = self.conv_proj_out() as u64;
+        let layers = self.num_hidden_layers as u64;
+        let q8_elems_per_layer = q_w * h + 2 * kv_w * h + h * q_w + 3 * ff * h;
+        let layer_linear_bytes =
+            if pack_q8 { q8_elems_per_layer / 32 * 34 } else { q8_elems_per_layer * 2 };
+        let fc_elems = h * k_taps * h;
+        let conv_proj_elems = layers * 2 * conv_out * h;
+        let sel_proj_elems = (self.selector_rank as u64) * h;
+        let extra_q8_elems = fc_elems + conv_proj_elems + sel_proj_elems;
+        let extra_q8_bytes =
+            if pack_q8 { extra_q8_elems / 32 * 34 } else { extra_q8_elems * 2 };
+        let bf16_weights = (2 * (self.vocab_size as u64) * (self.selector_rank as u64)
+            + layers * 2 * 2 * (self.conv_kernel_size as u64) * h)
+            * 2;
+        let weights = layers * layer_linear_bytes + extra_q8_bytes + bf16_weights;
+        let ctx_cap = (self.sliding_window.max(16)) as u64;
+        let scratch = (ctx_cap * (k_taps * h + h + 2 * kv_w)) * 2
+            + 2 * ((self.block_size - 1) as u64) * (self.vocab_size as u64) * 4
+            + (16 << 20);
+        weights
+            .checked_add(scratch)
+            .ok_or_else(|| anyhow::anyhow!("DFlash2 fixed footprint overflow"))
+    }
+}
+
+/// Whether DFlash2 packs layer dense projections (`q/k/v/o/gate/up/down`) to
+/// `Q8_0` on load. Enabled by default; set `LILY_DFLASH2_Q8=0` to keep BF16.
+pub fn dflash2_pack_q8_env() -> bool {
+    std::env::var("LILY_DFLASH2_Q8").map_or(true, |v| v != "0")
+}
+
+/// Optional auto-discovery of a DFlash2 directory from `LILY_DFLASH2`.
+pub fn dflash2_dir_from_env() -> Option<PathBuf> {
+    std::env::var_os("LILY_DFLASH2").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Whether unconstrained loads with `--dflash2` keep the checkpoint's built-in
+/// full-context MTP head resident for reactive fallback when generation recalls
+/// context evicted past DFlash2's sliding window.
+/// Enabled by default; set `LILY_DFLASH2_HYBRID=0` to disable hybrid fallback.
+pub fn dflash2_hybrid_env() -> bool {
+    std::env::var("LILY_DFLASH2_HYBRID").map_or(true, |v| v != "0")
+}
+
+/// Truncates a DFlash2 proposal sequence (`tokens`, paired with top-1 selector
+/// softmax probabilities `probs`) to the prefix maximizing expected emitted
+/// tokens per verify step (`exp_tok / cost(k)`).
+///
+/// `cost(0) = 1.0`, `cost(1) = first_step_cost`, and
+/// `cost(k) = first_step_cost + marginal_slope * (k - 1)` for `k >= 1`. When
+/// `allow_zero` is `true`, low-confidence steps where `exp_tok(1) / cost(1) < 1.0`
+/// drop to `0` proposals to avoid paying a steep `m = 1 -> 2` verify jump.
+pub fn gate_dflash2_proposals_with_cost(
+    mut tokens: Vec<u32>,
+    probs: &[f32],
+    first_step_cost: f32,
+    marginal_slope: f32,
+    allow_zero: bool,
+) -> Vec<u32> {
+    if tokens.is_empty() || probs.is_empty() || (!allow_zero && tokens.len() <= 1) {
+        return tokens;
+    }
+    const CAL: f32 = 0.85;
+    let n = tokens.len().min(probs.len());
+    let mut cum_p = 1.0f32;
+    let mut exp_tok = 1.0f32;
+    let mut best_k = if allow_zero { 0usize } else { 1usize };
+    let mut best_score = if allow_zero { 1.0f32 } else { 0.0f32 };
+    for (i, &p) in probs[..n].iter().enumerate() {
+        let k = i + 1;
+        cum_p *= (p.clamp(0.0, 1.0) * CAL).min(1.0);
+        exp_tok += cum_p;
+        let cost = first_step_cost + marginal_slope * ((k - 1) as f32);
+        let score = exp_tok / cost;
+        if (!allow_zero && k == 1) || score > best_score {
+            best_score = score;
+            best_k = k;
+        }
+    }
+    tokens.truncate(best_k);
+    tokens
+}
+
+/// Default DFlash2 proposal gate (`SLOPE = 0.16`, `min_k = 1`), tuned for
+/// models with low `m = 1 -> 2` verify jump (`Qwen4-35B-A3B`).
+pub fn gate_dflash2_proposals(tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
+    gate_dflash2_proposals_with_cost(tokens, probs, 1.16, 0.16, false)
+}
+
+/// Active speculative drafter when both DFlash2 and full-context MTP (`blk.40`)
+/// are loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrafterKind {
+    DFlash2,
+    Mtp,
+}
+
+impl DrafterKind {
+    pub fn other(self) -> Self {
+        match self {
+            Self::DFlash2 => Self::Mtp,
+            Self::Mtp => Self::DFlash2,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum HybridMode {
+    Locked {
+        steps: usize,
+        ewma_acc: f64,
+        ewma_tok: f64,
+        ewma_ms: f64,
+        ewma_w: f64,
+        cooldown: usize,
+    },
+    Probing {
+        baseline_tps: f64,
+        steps: usize,
+        tok_sum: usize,
+        ms_sum: f64,
+        acc_sum: usize,
+    },
+}
+
+/// Reactive per-session drafter selector between DFlash2 (fast inside its
+/// `sliding_window`, e.g. 2048 tokens) and the checkpoint's full-context MTP
+/// layer (`blk.40`, higher acceptance when recalling evicted prompt prefix).
+///
+/// Starts on DFlash2. While `pos <= window`, stays on DFlash2 with zero
+/// switching overhead. Past `window`, if rolling accepted drafts per neural
+/// step drops below [`Self::TRIGGER_ACC_PER_STEP`], probes the alternate
+/// drafter for [`Self::PROBE_STEPS`] steps and locks onto whichever delivers
+/// higher measured `tok/s` with hysteresis cooldown.
+#[derive(Clone, Debug)]
+pub struct HybridDrafter {
+    active: DrafterKind,
+    window: usize,
+    /// `false` if this session executed a plain-decode (`drafts = 0`) stretch
+    /// that advanced DFlash2's ring without updating `blk.40` MTP's caches;
+    /// while `false`, the switcher stays permanently on DFlash2 until reset.
+    mtp_valid: std::cell::Cell<bool>,
+    /// Monotonic proposal RNG counter for `blk.40` MTP drafts in hybrid mode so
+    /// varying verify widths across DFlash2 <-> MTP handoffs never reuse a draw
+    /// index inside MTP's `0x4000_0000..=0x7FFF_FFFF` RNG namespace.
+    mtp_rng_counter: std::cell::Cell<u32>,
+    mode: HybridMode,
+}
+
+impl HybridDrafter {
+    const DECAY: f64 = 0.88;
+    const MIN_DECIDE_STEPS: usize = 8;
+    const PROBE_STEPS: usize = 6;
+    const TRIGGER_ACC_PER_STEP: f64 = 1.35;
+    const TRIGGER_FRAC_OF_MAX_DRAFTS: f64 = 0.65;
+    const WIN_RATIO: f64 = 1.03;
+    const COOLDOWN_STEPS: usize = 24;
+
+    pub fn new(window: usize) -> Self {
+        Self {
+            active: DrafterKind::DFlash2,
+            window,
+            mtp_valid: std::cell::Cell::new(true),
+            mtp_rng_counter: std::cell::Cell::new(0),
+            mode: Self::fresh_locked(0),
+        }
+    }
+
+    /// Allocates `count` fresh MTP proposal RNG slots monotonically within a
+    /// hybrid generation so shrinking verify widths across DFlash2 -> MTP
+    /// handoffs never reuse a proposal draw.
+    pub fn next_mtp_rng_step(&self, count: usize) -> usize {
+        let cur = self.mtp_rng_counter.get();
+        let next = cur.wrapping_add(count as u32) & 0x3FFF_FFFF;
+        self.mtp_rng_counter.set(next);
+        cur as usize
+    }
+
+    fn fresh_locked(cooldown: usize) -> HybridMode {
+        HybridMode::Locked {
+            steps: 0,
+            ewma_acc: 0.0,
+            ewma_tok: 0.0,
+            ewma_ms: 0.0,
+            ewma_w: 0.0,
+            cooldown,
+        }
+    }
+
+    pub fn active(&self) -> DrafterKind {
+        if !self.mtp_valid.get() {
+            return DrafterKind::DFlash2;
+        }
+        self.active
+    }
+
+    pub fn mtp_valid(&self) -> bool {
+        self.mtp_valid.get()
+    }
+
+    pub fn set_mtp_valid(&self, valid: bool) {
+        self.mtp_valid.set(valid);
+    }
+
+    /// Marks `blk.40` MTP caches stale after a plain-decode (`drafts = 0`)
+    /// step so subsequent speculative resumes stay on DFlash2.
+    pub fn invalidate_mtp(&self) {
+        self.mtp_valid.set(false);
+    }
+
+    pub fn reset(&mut self) {
+        self.active = DrafterKind::DFlash2;
+        self.mtp_valid.set(true);
+        self.mtp_rng_counter.set(0);
+        self.mode = Self::fresh_locked(0);
+    }
+
+    /// Resets switching state at the start of a new generation on an existing
+    /// prefix-cached session while preserving `mtp_valid`.
+    pub fn reset_for_generation(&mut self) {
+        self.active = DrafterKind::DFlash2;
+        self.mtp_rng_counter.set(0);
+        self.mode = Self::fresh_locked(0);
+    }
+
+    /// Observes one completed speculative verify step whose proposals were
+    /// produced by `verified` (`max_drafts` is the configured ceiling;
+    /// `from_copy` excludes context-copy steps). Returns the active drafter to
+    /// queue for the next verify step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe(
+        &mut self,
+        pos: usize,
+        verified: DrafterKind,
+        max_drafts: usize,
+        proposed: usize,
+        accepted: usize,
+        step_ms: f64,
+        from_copy: bool,
+    ) -> DrafterKind {
+        if !self.mtp_valid.get() {
+            self.active = DrafterKind::DFlash2;
+            return DrafterKind::DFlash2;
+        }
+        if from_copy || proposed == 0 || !step_ms.is_finite() || step_ms <= 0.01 {
+            return self.active;
+        }
+        // Skip the 1-step pipeline handoff whose verified proposals came from
+        // the previous drafter so probe metrics are never cross-contaminated.
+        if verified != self.active {
+            return self.active;
+        }
+        if pos <= self.window && self.active == DrafterKind::DFlash2 {
+            return self.active;
+        }
+        let trigger = Self::TRIGGER_ACC_PER_STEP
+            .min(Self::TRIGGER_FRAC_OF_MAX_DRAFTS * max_drafts.max(1) as f64);
+        let emitted = (accepted + 1) as f64;
+        match &mut self.mode {
+            HybridMode::Locked {
+                steps,
+                ewma_acc,
+                ewma_tok,
+                ewma_ms,
+                ewma_w,
+                cooldown,
+            } => {
+                *ewma_acc = Self::DECAY * *ewma_acc + accepted as f64;
+                *ewma_tok = Self::DECAY * *ewma_tok + emitted;
+                *ewma_ms = Self::DECAY * *ewma_ms + step_ms;
+                *ewma_w = Self::DECAY * *ewma_w + 1.0;
+                *steps += 1;
+                if *cooldown > 0 {
+                    *cooldown -= 1;
+                    return self.active;
+                }
+                if *steps >= Self::MIN_DECIDE_STEPS {
+                    let mean_acc = *ewma_acc / ewma_w.max(1e-6);
+                    if mean_acc < trigger {
+                        let baseline_tps = (*ewma_tok / ewma_ms.max(1e-3)) * 1000.0;
+                        let next = self.active.other();
+                        if std::env::var_os("LILY_TRACE_SPEC").is_some()
+                            || std::env::var_os("LILY_PROFILE").is_some()
+                        {
+                            eprintln!(
+                                "hybrid drafter: pos={pos} {:?} acc/step={mean_acc:.2} ({baseline_tps:.1} tok/s) -> probing {:?}",
+                                self.active, next
+                            );
+                        }
+                        self.active = next;
+                        self.mode = HybridMode::Probing {
+                            baseline_tps,
+                            steps: 0,
+                            tok_sum: 0,
+                            ms_sum: 0.0,
+                            acc_sum: 0,
+                        };
+                    }
+                }
+            }
+            HybridMode::Probing { baseline_tps, steps, tok_sum, ms_sum, acc_sum } => {
+                *steps += 1;
+                *tok_sum += accepted + 1;
+                *ms_sum += step_ms;
+                *acc_sum += accepted;
+                if *steps >= Self::PROBE_STEPS {
+                    let probe_tps = (*tok_sum as f64 / ms_sum.max(1e-3)) * 1000.0;
+                    let won = probe_tps >= *baseline_tps * Self::WIN_RATIO;
+                    if std::env::var_os("LILY_TRACE_SPEC").is_some()
+                        || std::env::var_os("LILY_PROFILE").is_some()
+                    {
+                        eprintln!(
+                            "hybrid drafter: probe {:?} {:.1} tok/s vs baseline {:.1} tok/s -> {}",
+                            self.active,
+                            probe_tps,
+                            *baseline_tps,
+                            if won { "keep" } else { "revert" }
+                        );
+                    }
+                    if won {
+                        let n = *steps as f64;
+                        self.mode = HybridMode::Locked {
+                            steps: 1,
+                            ewma_acc: *acc_sum as f64 / n,
+                            ewma_tok: *tok_sum as f64 / n,
+                            ewma_ms: *ms_sum / n,
+                            ewma_w: 1.0,
+                            cooldown: Self::COOLDOWN_STEPS,
+                        };
+                    } else {
+                        self.active = self.active.other();
+                        self.mode = Self::fresh_locked(Self::COOLDOWN_STEPS);
+                    }
+                }
+            }
+        }
+        self.active
+    }
+}
+
+/// One grouped dynamic convolution's weights (`attention_conv` or `mlp_conv`).
+pub struct DFlash2ConvWeights {
+    /// BF16 `[2, taps, H]`: base depthwise tap weights (input side 0, output side 1).
+    pub base_kernel: Tensor,
+    /// `[2 * taps * num_groups, H]` linear projection producing per-group deltas.
+    pub kernel_projection: LinearWeights,
+}
+
+/// One DFlash / DFlash2 decoder layer's weights.
+pub struct DFlash2LayerWeights {
+    pub input_layernorm: Tensor,
+    pub post_attention_layernorm: Tensor,
+    pub q_norm: Tensor,
+    pub k_norm: Tensor,
+    pub q_proj: LinearWeights,
+    pub k_proj: LinearWeights,
+    pub v_proj: LinearWeights,
+    pub o_proj: LinearWeights,
+    pub gate_proj: LinearWeights,
+    pub up_proj: LinearWeights,
+    pub down_proj: LinearWeights,
+    pub attention_conv: Option<DFlash2ConvWeights>,
+    pub mlp_conv: Option<DFlash2ConvWeights>,
+}
+
+/// Candidate path selector weights (`candidate_selector.*`).
+pub struct DFlash2SelectorWeights {
+    /// `[rank, H]` linear projection of draft hidden states.
+    pub hidden_projection: LinearWeights,
+    /// BF16 `[vocab, rank]` predecessor codebook.
+    pub predecessor_codebook: Tensor,
+    /// BF16 `[vocab, rank]` successor codebook.
+    pub successor_codebook: Tensor,
+}
+
+/// Full DFlash / DFlash2 draft model weights resident on the GPU.
+pub struct DFlash2Weights {
+    pub config: DFlash2Config,
+    /// `[H, K * H]` feature fusion projection.
+    pub fc: LinearWeights,
+    /// BF16 `[H]` RMSNorm after `fc`.
+    pub hidden_norm: Tensor,
+    pub layers: Vec<DFlash2LayerWeights>,
+    /// BF16 `[H]` final RMSNorm.
+    pub norm: Tensor,
+    pub selector: Option<DFlash2SelectorWeights>,
+    /// Resident GPU buffers allocated by this loader (for memory accounting / pinning).
+    pub buffers: Vec<Buffer>,
+    /// Total weight bytes resident on GPU.
+    pub bytes: usize,
+}
+
+/// Quantizes row-major BF16 `[rows, cols]` (`cols % 32 == 0`) into GGML `Q8_0`
+/// blocks (34 bytes per 32 elements: f16 scale + 32 i8 values).
+pub(crate) fn quantize_bf16_to_q8_0(
+    src_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Vec<u8> {
+    use rayon::prelude::*;
+    assert!(cols.is_multiple_of(32));
+    let n_blocks = cols / 32;
+    let row_bytes = n_blocks * 34;
+    let src_u16: &[u16] = bytemuck::cast_slice(src_bytes);
+    let mut out = vec![0u8; rows * row_bytes];
+    out.par_chunks_mut(row_bytes).enumerate().for_each(|(r, dst_row)| {
+        let row = &src_u16[r * cols..(r + 1) * cols];
+        for b in 0..n_blocks {
+            let block = &row[b * 32..(b + 1) * 32];
+            let mut vals = [0.0f32; 32];
+            let mut amax = 0.0f32;
+            for i in 0..32 {
+                let f = bf16::from_bits(block[i]).to_f32();
+                vals[i] = f;
+                amax = amax.max(f.abs());
+            }
+            let d = amax / 127.0;
+            let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+            let off = b * 34;
+            dst_row[off..off + 2]
+                .copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+            for i in 0..32 {
+                let q = (vals[i] * inv_d).round().clamp(-127.0, 127.0) as i8;
+                dst_row[off + 2 + i] = q as u8;
+            }
+        }
+    });
+    out
+}
+
+/// Dispatches one or more DFlash2 `LinearWeights` projections sharing input `a`.
+fn dflash2_project_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    sets: &[(&LinearWeights, &Tensor)],
+    dequant: &Tensor,
+) -> Result<()> {
+    if !gguf_project_sets(ctx, pass, a, sets)? {
+        for &(w, out) in sets {
+            project_mat(ctx, pass, a, w, out, dequant)?;
+        }
+    }
+    Ok(())
+}
+
+impl DFlash2Weights {
+    /// Loads a `DFlash2DraftModel` checkpoint directory (`config.json` +
+    /// `model.safetensors`). Every tensor in the file must be consumed.
+    /// Set `LILY_DFLASH2_Q8=1` to pack layer dense projections (`q/k/v/o/gate/up/down`)
+    /// to `Q8_0` on load (halving per-step draft weight bandwidth).
+    pub fn load(
+        ctx: &MetalContext,
+        dir: &Path,
+        target: impl Into<DFlash2TargetInfo>,
+    ) -> Result<Self> {
+        let cfg = DFlash2Config::from_dir(dir, target)?;
+        let ckpt = Checkpoint::open(dir).with_context(|| {
+            format!("opening DFlash2 safetensors in {}", dir.display())
+        })?;
+        let pack_q8 = dflash2_pack_q8_env();
+
+        let recording = ctx.record_buffers()?;
+        let consumed = std::cell::RefCell::new(HashSet::<String>::new());
+        let bytes = std::cell::Cell::new(0usize);
+
+        let resolve_name = |base: &str| -> Result<String> {
+            if ckpt.meta(base).is_some() {
+                return Ok(base.to_string());
+            }
+            let prefixed = format!("model.{base}");
+            if ckpt.meta(&prefixed).is_some() {
+                return Ok(prefixed);
+            }
+            anyhow::bail!("DFlash2 checkpoint missing tensor {base}");
+        };
+
+        let load_bf16_tensor =
+            |base: &str, expected_shape: &[usize]| -> Result<Tensor> {
+                let name = resolve_name(base)?;
+                let meta = ckpt.meta(&name).expect("checked");
+                ensure!(
+                    meta.dtype == SafetensorsDType::BF16,
+                    "DFlash2 tensor {name} has dtype {:?}, expected BF16",
+                    meta.dtype
+                );
+                ensure!(
+                    meta.shape == expected_shape,
+                    "DFlash2 tensor {name} shape {:?} != expected {expected_shape:?}",
+                    meta.shape
+                );
+                let raw = ckpt.read(&name)?;
+                let t = Tensor::from_bytes(ctx, &raw, expected_shape, DType::BF16)?;
+                bytes.set(bytes.get() + t.byte_len());
+                consumed.borrow_mut().insert(name);
+                Ok(t)
+            };
+
+        let load_linear = |base: &str,
+                           rows: usize,
+                           cols: usize,
+                           allow_q8: bool|
+         -> Result<LinearWeights> {
+            let name = resolve_name(base)?;
+            let meta = ckpt.meta(&name).expect("checked");
+            ensure!(
+                meta.dtype == SafetensorsDType::BF16,
+                "DFlash2 linear {name} has dtype {:?}, expected BF16",
+                meta.dtype
+            );
+            ensure!(
+                meta.shape == [rows, cols],
+                "DFlash2 linear {name} shape {:?} != [{rows}, {cols}]",
+                meta.shape
+            );
+            let raw = ckpt.read(&name)?;
+            let qw = if allow_q8 && pack_q8 && cols.is_multiple_of(32) {
+                let q8 = quantize_bf16_to_q8_0(&raw, rows, cols);
+                QWeight::from_bytes(ctx, &q8, GgmlType::Q8_0, cols, rows)?
+            } else {
+                QWeight::from_bytes(ctx, &raw, GgmlType::Bf16, cols, rows)?
+            };
+            bytes.set(bytes.get() + qw.t.byte_len());
+            consumed.borrow_mut().insert(name);
+            Ok(LinearWeights::Gguf(GgufLinear { parts: vec![qw] }))
+        };
+
+        let h = cfg.hidden_size;
+        let k_taps = cfg.target_layer_ids.len();
+        let q_w = cfg.num_attention_heads * cfg.head_dim;
+        let kv_w = cfg.num_key_value_heads * cfg.head_dim;
+        let ff = cfg.intermediate_size;
+        let conv_out = cfg.conv_proj_out();
+
+        let fc = load_linear("fc.weight", h, k_taps * h, true)?;
+        let hidden_norm = load_bf16_tensor("hidden_norm.weight", &[h])?;
+        let norm = load_bf16_tensor("norm.weight", &[h])?;
+
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for i in 0..cfg.num_hidden_layers {
+            let p = format!("layers.{i}");
+            let input_layernorm =
+                load_bf16_tensor(&format!("{p}.input_layernorm.weight"), &[h])?;
+            let post_attention_layernorm = load_bf16_tensor(
+                &format!("{p}.post_attention_layernorm.weight"),
+                &[h],
+            )?;
+            let q_norm = load_bf16_tensor(
+                &format!("{p}.self_attn.q_norm.weight"),
+                &[cfg.head_dim],
+            )?;
+            let k_norm = load_bf16_tensor(
+                &format!("{p}.self_attn.k_norm.weight"),
+                &[cfg.head_dim],
+            )?;
+            let q_proj =
+                load_linear(&format!("{p}.self_attn.q_proj.weight"), q_w, h, true)?;
+            // Keep k_proj/v_proj in BF16 when pack_q8 is off; when pack_q8 is on,
+            // prefill chunks <= 2048 fit easily in `dequant` (256 * 2048 = 0.5M).
+            let k_proj =
+                load_linear(&format!("{p}.self_attn.k_proj.weight"), kv_w, h, true)?;
+            let v_proj =
+                load_linear(&format!("{p}.self_attn.v_proj.weight"), kv_w, h, true)?;
+            let o_proj =
+                load_linear(&format!("{p}.self_attn.o_proj.weight"), h, q_w, true)?;
+            let gate_proj =
+                load_linear(&format!("{p}.mlp.gate_proj.weight"), ff, h, true)?;
+            let up_proj = load_linear(&format!("{p}.mlp.up_proj.weight"), ff, h, true)?;
+            let down_proj =
+                load_linear(&format!("{p}.mlp.down_proj.weight"), h, ff, true)?;
+
+            let (attention_conv, mlp_conv) = if cfg.has_conv() {
+                (
+                    Some(DFlash2ConvWeights {
+                        base_kernel: load_bf16_tensor(
+                            &format!("{p}.attention_conv.base_kernel"),
+                            &[2, cfg.conv_kernel_size, h],
+                        )?,
+                        kernel_projection: load_linear(
+                            &format!("{p}.attention_conv.kernel_projection.weight"),
+                            conv_out,
+                            h,
+                            true,
+                        )?,
+                    }),
+                    Some(DFlash2ConvWeights {
+                        base_kernel: load_bf16_tensor(
+                            &format!("{p}.mlp_conv.base_kernel"),
+                            &[2, cfg.conv_kernel_size, h],
+                        )?,
+                        kernel_projection: load_linear(
+                            &format!("{p}.mlp_conv.kernel_projection.weight"),
+                            conv_out,
+                            h,
+                            true,
+                        )?,
+                    }),
+                )
+            } else {
+                (None, None)
+            };
+            layers.push(DFlash2LayerWeights {
+                input_layernorm,
+                post_attention_layernorm,
+                q_norm,
+                k_norm,
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                gate_proj,
+                up_proj,
+                down_proj,
+                attention_conv,
+                mlp_conv,
+            });
+        }
+
+        let selector = if cfg.has_selector() {
+            Some(DFlash2SelectorWeights {
+                hidden_projection: load_linear(
+                    "candidate_selector.hidden_projection.weight",
+                    cfg.selector_rank,
+                    h,
+                    true,
+                )?,
+                predecessor_codebook: load_bf16_tensor(
+                    "candidate_selector.predecessor_codebook",
+                    &[cfg.vocab_size, cfg.selector_rank],
+                )?,
+                successor_codebook: load_bf16_tensor(
+                    "candidate_selector.successor_codebook",
+                    &[cfg.vocab_size, cfg.selector_rank],
+                )?,
+            })
+        } else {
+            None
+        };
+
+        let consumed = consumed.into_inner();
+        let unconsumed: Vec<&str> =
+            ckpt.names().filter(|n| !consumed.contains(*n)).collect();
+        ensure!(
+            unconsumed.is_empty(),
+            "DFlash2 checkpoint has unconsumed tensors: {unconsumed:?}"
+        );
+        let buffers = recording.finish();
+
+        // Pre-warm the split-K combine pipeline alongside load so the first
+        // long-context (`pos >= 256`) request pays zero cold compile latency
+        // even though server `warm_up` runs at `pos < 256` (single-pass).
+        #[cfg(target_os = "linux")]
+        let _ = ctx.pipeline(
+            "dflash2_attn_combine_bf16",
+            "",
+            crate::metal::MslVersion::V3_1,
+        )?;
+
+        Ok(Self {
+            config: cfg,
+            fc,
+            hidden_norm,
+            layers,
+            norm,
+            selector,
+            buffers,
+            bytes: bytes.get(),
+        })
+    }
+
+    /// Materializes `max_rows` rows of auxiliary features `aux`
+    /// (`BF16 [max_rows, K * H]`) into the 5-layer sliding KV ring at
+    /// positions `pos0 .. pos0 + valid_rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn materialize_ctx<'t>(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        state: &DFlash2State,
+        sc: &DFlash2Scratch,
+        aux: &Tensor,
+        max_rows: usize,
+        valid_rows: impl Into<Arg<'t>>,
+        pos0: usize,
+        rope_delta: i64,
+        dequant: &Tensor,
+    ) -> Result<()> {
+        let cfg = &self.config;
+        let valid_rows = valid_rows.into();
+        let h = cfg.hidden_size;
+        let kv_w = cfg.num_key_value_heads * cfg.head_dim;
+
+        // Chunk by `sc.ctx_cap` if a caller ever passes more than `sliding_window` rows.
+        ensure!(
+            max_rows <= sc.ctx_cap,
+            "materialize_ctx max_rows={max_rows} > scratch ctx_cap={}",
+            sc.ctx_cap
+        );
+        let aux_rows = prefix_rows(aux, max_rows)?;
+        let ctx_h = prefix_rows(&sc.ctx_hidden, max_rows)?;
+        let k_tmp = prefix_rows(&sc.ctx_k, max_rows)?;
+        let v_tmp = prefix_rows(&sc.ctx_v, max_rows)?;
+
+        project_mat(ctx, pass, &aux_rows, &self.fc, &ctx_h, dequant)?;
+        pass.level_barrier(&[&ctx_h])?;
+        rmsnorm_bf16(
+            ctx,
+            pass,
+            &ctx_h,
+            &self.hidden_norm,
+            &ctx_h,
+            cfg.rms_norm_eps,
+            0.0,
+        )?;
+        pass.level_barrier(&[&ctx_h])?;
+
+        let n_layers = self.layers.len();
+        if max_rows <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
+            && max_rows * n_layers <= sc.ctx_cap
+        {
+            let mut k_slices = Vec::with_capacity(n_layers);
+            let mut v_slices = Vec::with_capacity(n_layers);
+            let layer_elems = max_rows * kv_w;
+            for l in 0..n_layers {
+                k_slices.push(sc.ctx_k.view(l * layer_elems, &[max_rows, kv_w])?);
+                v_slices.push(sc.ctx_v.view(l * layer_elems, &[max_rows, kv_w])?);
+            }
+            // Pair layers into 4-set GEMVs (reading `ctx_h` once per pair and
+            // saturating all GPU cores) with zero barriers between projections.
+            let mut l = 0;
+            while l < n_layers {
+                if l + 1 < n_layers {
+                    let sets = [
+                        (&self.layers[l].k_proj, &k_slices[l]),
+                        (&self.layers[l].v_proj, &v_slices[l]),
+                        (&self.layers[l + 1].k_proj, &k_slices[l + 1]),
+                        (&self.layers[l + 1].v_proj, &v_slices[l + 1]),
+                    ];
+                    if !gguf_project_sets(ctx, pass, &ctx_h, &sets)? {
+                        for idx in [l, l + 1] {
+                            let s2 = [
+                                (&self.layers[idx].k_proj, &k_slices[idx]),
+                                (&self.layers[idx].v_proj, &v_slices[idx]),
+                            ];
+                            if !gguf_project_sets(ctx, pass, &ctx_h, &s2)? {
+                                project_mat(
+                                    ctx,
+                                    pass,
+                                    &ctx_h,
+                                    &self.layers[idx].k_proj,
+                                    &k_slices[idx],
+                                    dequant,
+                                )?;
+                                project_mat(
+                                    ctx,
+                                    pass,
+                                    &ctx_h,
+                                    &self.layers[idx].v_proj,
+                                    &v_slices[idx],
+                                    dequant,
+                                )?;
+                            }
+                        }
+                    }
+                    l += 2;
+                } else {
+                    let s2 = [
+                        (&self.layers[l].k_proj, &k_slices[l]),
+                        (&self.layers[l].v_proj, &v_slices[l]),
+                    ];
+                    if !gguf_project_sets(ctx, pass, &ctx_h, &s2)? {
+                        project_mat(
+                            ctx,
+                            pass,
+                            &ctx_h,
+                            &self.layers[l].k_proj,
+                            &k_slices[l],
+                            dequant,
+                        )?;
+                        project_mat(
+                            ctx,
+                            pass,
+                            &ctx_h,
+                            &self.layers[l].v_proj,
+                            &v_slices[l],
+                            dequant,
+                        )?;
+                    }
+                    l += 1;
+                }
+            }
+            pass.level_barrier(&[&sc.ctx_k, &sc.ctx_v])?;
+            for (l, layer) in self.layers.iter().enumerate() {
+                kd::kv_scatter_ring_bf16(
+                    ctx,
+                    pass,
+                    &k_slices[l]
+                        .view(0, &[max_rows, cfg.num_key_value_heads, cfg.head_dim])?,
+                    &v_slices[l]
+                        .view(0, &[max_rows, cfg.num_key_value_heads, cfg.head_dim])?,
+                    &layer.k_norm,
+                    &state.k_rings[l],
+                    &state.v_rings[l],
+                    max_rows,
+                    valid_rows,
+                    pos0,
+                    rope_delta,
+                    cfg.num_key_value_heads,
+                    state.layer_ring_slots[l],
+                    cfg.rms_norm_eps,
+                    cfg.rope_theta,
+                )?;
+            }
+            let ring_refs: Vec<&Tensor> =
+                state.k_rings.iter().chain(&state.v_rings).collect();
+            pass.level_barrier(&ring_refs)?;
+        } else {
+            for (l, layer) in self.layers.iter().enumerate() {
+                let sets = [(&layer.k_proj, &k_tmp), (&layer.v_proj, &v_tmp)];
+                if !gguf_project_sets(ctx, pass, &ctx_h, &sets)? {
+                    project_mat(ctx, pass, &ctx_h, &layer.k_proj, &k_tmp, dequant)?;
+                    project_mat(ctx, pass, &ctx_h, &layer.v_proj, &v_tmp, dequant)?;
+                }
+                pass.level_barrier(&[&k_tmp, &v_tmp])?;
+                kd::kv_scatter_ring_bf16(
+                    ctx,
+                    pass,
+                    &k_tmp
+                        .view(0, &[max_rows, cfg.num_key_value_heads, cfg.head_dim])?,
+                    &v_tmp
+                        .view(0, &[max_rows, cfg.num_key_value_heads, cfg.head_dim])?,
+                    &layer.k_norm,
+                    &state.k_rings[l],
+                    &state.v_rings[l],
+                    max_rows,
+                    valid_rows,
+                    pos0,
+                    rope_delta,
+                    cfg.num_key_value_heads,
+                    state.layer_ring_slots[l],
+                    cfg.rms_norm_eps,
+                    cfg.rope_theta,
+                )?;
+                pass.level_barrier(&[&state.k_rings[l], &state.v_rings[l]])?;
+            }
+        }
+        let _ = (h, kv_w);
+        Ok(())
+    }
+
+    /// Runs the 5-layer DFlash2 transformer body over `attn_len = cfg.attn_block_len(num_pred)`
+    /// rows (expects `sc.x[0..attn_len]` to already hold the target embeddings
+    /// of `[anchor, mask_id, ..., mask_id]`) and returns the `num_pred`
+    /// prediction hidden states (`BF16 [num_pred, H]`, slots `1..=num_pred`)
+    /// after final RMSNorm.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_draft_block_body<'t>(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        state: &DFlash2State,
+        sc: &DFlash2Scratch,
+        base_pos: Pos<'t>,
+        rope_delta: i64,
+        num_pred: usize,
+        dequant: &Tensor,
+    ) -> Result<Tensor> {
+        let cfg = &self.config;
+        ensure!(
+            (1..=cfg.max_drafts()).contains(&num_pred),
+            "DFlash2 num_pred={num_pred} outside 1..={}",
+            cfg.max_drafts()
+        );
+        let block_len = cfg.attn_block_len(num_pred);
+        let h = cfg.hidden_size;
+        let nq = cfg.num_attention_heads;
+        let nkv = cfg.num_key_value_heads;
+        let hd = cfg.head_dim;
+
+        let x = prefix_rows(&sc.x, block_len)?;
+        let x_norm = prefix_rows(&sc.x_norm, block_len)?;
+        let x_conv = prefix_rows(&sc.x_conv, block_len)?;
+        let conv_delta = prefix_rows(&sc.conv_delta, block_len)?;
+        let q = prefix_rows(&sc.q, block_len)?;
+        let k = prefix_rows(&sc.k, block_len)?;
+        let v = prefix_rows(&sc.v, block_len)?;
+        let attn_out = prefix_rows(&sc.attn_out, block_len)?;
+        let o_out = prefix_rows(&sc.o_out, block_len)?;
+        let mlp_gate = prefix_rows(&sc.mlp_gate, block_len)?;
+        let mlp_up = prefix_rows(&sc.mlp_up, block_len)?;
+        let mlp_act = prefix_rows(&sc.mlp_act, block_len)?;
+        let mlp_out = prefix_rows(&sc.mlp_out, block_len)?;
+
+        // Initial input_layernorm for layer 0.
+        rmsnorm_bf16(
+            ctx,
+            pass,
+            &x,
+            &self.layers[0].input_layernorm,
+            &x_norm,
+            cfg.rms_norm_eps,
+            0.0,
+        )?;
+        pass.level_barrier(&[&x_norm])?;
+
+        for (l, layer) in self.layers.iter().enumerate() {
+            // 1. Optional attention dynamic conv prepare (DFlash2 only).
+            let qkv_in = if let Some(aconv) = &layer.attention_conv {
+                dflash2_project_sets(
+                    ctx,
+                    pass,
+                    &x_norm,
+                    &[(&aconv.kernel_projection, &conv_delta)],
+                    dequant,
+                )?;
+                pass.level_barrier(&[&conv_delta])?;
+                kd::grouped_conv_bf16(
+                    ctx,
+                    pass,
+                    &x_norm,
+                    &conv_delta,
+                    &aconv.base_kernel,
+                    &x_conv,
+                    block_len,
+                    h,
+                    cfg.conv_group_size,
+                    cfg.conv_kernel_size,
+                    0,
+                    block_len,
+                )?;
+                pass.level_barrier(&[&x_conv])?;
+                &x_conv
+            } else {
+                &x_norm
+            };
+
+            // 2. Q/K/V projections + QK-norm + NeoX RoPE
+            let qkv_sets =
+                [(&layer.q_proj, &q), (&layer.k_proj, &k), (&layer.v_proj, &v)];
+            dflash2_project_sets(ctx, pass, qkv_in, &qkv_sets, dequant)?;
+            pass.level_barrier(&[&q, &k, &v])?;
+            kd::qk_norm_rope_bf16(
+                ctx,
+                pass,
+                &q.view(0, &[block_len, nq, hd])?,
+                &k.view(0, &[block_len, nkv, hd])?,
+                &layer.q_norm,
+                &layer.k_norm,
+                block_len,
+                base_pos,
+                rope_delta,
+                nq,
+                nkv,
+                cfg.rms_norm_eps,
+                cfg.rope_theta,
+            )?;
+            pass.level_barrier(&[&q, &k])?;
+
+            // 3. Per-layer sliding-window or full-attention GQA (causal or bidirectional).
+            let layer_ring = state.layer_ring_slots[l];
+            let layer_window = cfg.layer_sliding_window[l]
+                .unwrap_or_else(|| layer_ring.saturating_sub(cfg.block_size));
+            let chunks = if base_pos.max < 256 {
+                1
+            } else if base_pos.max < 1024 {
+                8.min(kd::ATTN_SPLIT_CHUNKS)
+            } else {
+                kd::ATTN_SPLIT_CHUNKS
+            };
+            kd::attn_bf16(
+                ctx,
+                pass,
+                &q.view(0, &[block_len, nq, hd])?,
+                &state.k_rings[l],
+                &state.v_rings[l],
+                &k.view(0, &[block_len, nkv, hd])?,
+                &v.view(0, &[block_len, nkv, hd])?,
+                &sc.attn_partial,
+                &attn_out.view(0, &[block_len, nq, hd])?,
+                block_len,
+                base_pos,
+                nq,
+                nkv,
+                layer_ring,
+                layer_window,
+                chunks,
+                cfg.layer_is_causal[l],
+            )?;
+
+            // 4. o_proj + optional attention_conv finish + residual add + post_attention_layernorm
+            dflash2_project_sets(
+                ctx,
+                pass,
+                &attn_out,
+                &[(&layer.o_proj, &o_out)],
+                dequant,
+            )?;
+            pass.level_barrier(&[&o_out])?;
+            if let Some(aconv) = &layer.attention_conv {
+                if h <= 4096 {
+                    kd::conv_add_rmsnorm_bf16(
+                        ctx,
+                        pass,
+                        &o_out,
+                        &conv_delta,
+                        &aconv.base_kernel,
+                        &x,
+                        &layer.post_attention_layernorm,
+                        &x_norm,
+                        block_len,
+                        h,
+                        cfg.conv_group_size,
+                        cfg.conv_kernel_size,
+                        1,
+                        block_len,
+                        cfg.rms_norm_eps,
+                    )?;
+                    pass.level_barrier(&[&x, &x_norm])?;
+                } else {
+                    kd::grouped_conv_bf16(
+                        ctx,
+                        pass,
+                        &o_out,
+                        &conv_delta,
+                        &aconv.base_kernel,
+                        &x_conv,
+                        block_len,
+                        h,
+                        cfg.conv_group_size,
+                        cfg.conv_kernel_size,
+                        1,
+                        block_len,
+                    )?;
+                    pass.level_barrier(&[&x_conv])?;
+                    add_bf16(ctx, pass, &x, &x_conv, &x)?;
+                    pass.level_barrier(&[&x])?;
+                    rmsnorm_bf16(
+                        ctx,
+                        pass,
+                        &x,
+                        &layer.post_attention_layernorm,
+                        &x_norm,
+                        cfg.rms_norm_eps,
+                        0.0,
+                    )?;
+                    pass.level_barrier(&[&x_norm])?;
+                }
+            } else {
+                add_bf16(ctx, pass, &x, &o_out, &x)?;
+                pass.level_barrier(&[&x])?;
+                rmsnorm_bf16(
+                    ctx,
+                    pass,
+                    &x,
+                    &layer.post_attention_layernorm,
+                    &x_norm,
+                    cfg.rms_norm_eps,
+                    0.0,
+                )?;
+                pass.level_barrier(&[&x_norm])?;
+            }
+
+            // 5. Optional MLP dynamic conv prepare + SwiGLU MLP + residual add + next norm
+            let mlp_in = if let Some(mconv) = &layer.mlp_conv {
+                dflash2_project_sets(
+                    ctx,
+                    pass,
+                    &x_norm,
+                    &[(&mconv.kernel_projection, &conv_delta)],
+                    dequant,
+                )?;
+                pass.level_barrier(&[&conv_delta])?;
+                kd::grouped_conv_bf16(
+                    ctx,
+                    pass,
+                    &x_norm,
+                    &conv_delta,
+                    &mconv.base_kernel,
+                    &x_conv,
+                    block_len,
+                    h,
+                    cfg.conv_group_size,
+                    cfg.conv_kernel_size,
+                    0,
+                    block_len,
+                )?;
+                pass.level_barrier(&[&x_conv])?;
+                &x_conv
+            } else {
+                &x_norm
+            };
+
+            let gu_sets = [(&layer.gate_proj, &mlp_gate), (&layer.up_proj, &mlp_up)];
+            dflash2_project_sets(ctx, pass, mlp_in, &gu_sets, dequant)?;
+            pass.level_barrier(&[&mlp_gate, &mlp_up])?;
+            silu_mul_bf16(ctx, pass, &mlp_gate, &mlp_up, &mlp_act)?;
+            pass.level_barrier(&[&mlp_act])?;
+            dflash2_project_sets(
+                ctx,
+                pass,
+                &mlp_act,
+                &[(&layer.down_proj, &mlp_out)],
+                dequant,
+            )?;
+            pass.level_barrier(&[&mlp_out])?;
+
+            let next_norm = if l + 1 < self.layers.len() {
+                &self.layers[l + 1].input_layernorm
+            } else {
+                &self.norm
+            };
+            if let Some(mconv) = &layer.mlp_conv {
+                if h <= 4096 {
+                    kd::conv_add_rmsnorm_bf16(
+                        ctx,
+                        pass,
+                        &mlp_out,
+                        &conv_delta,
+                        &mconv.base_kernel,
+                        &x,
+                        next_norm,
+                        &x_norm,
+                        block_len,
+                        h,
+                        cfg.conv_group_size,
+                        cfg.conv_kernel_size,
+                        1,
+                        block_len,
+                        cfg.rms_norm_eps,
+                    )?;
+                    pass.level_barrier(&[&x, &x_norm])?;
+                } else {
+                    kd::grouped_conv_bf16(
+                        ctx,
+                        pass,
+                        &mlp_out,
+                        &conv_delta,
+                        &mconv.base_kernel,
+                        &x_conv,
+                        block_len,
+                        h,
+                        cfg.conv_group_size,
+                        cfg.conv_kernel_size,
+                        1,
+                        block_len,
+                    )?;
+                    pass.level_barrier(&[&x_conv])?;
+                    add_bf16(ctx, pass, &x, &x_conv, &x)?;
+                    pass.level_barrier(&[&x])?;
+                    rmsnorm_bf16(
+                        ctx,
+                        pass,
+                        &x,
+                        next_norm,
+                        &x_norm,
+                        cfg.rms_norm_eps,
+                        0.0,
+                    )?;
+                    pass.level_barrier(&[&x_norm])?;
+                }
+            } else {
+                add_bf16(ctx, pass, &x, &mlp_out, &x)?;
+                pass.level_barrier(&[&x])?;
+                rmsnorm_bf16(ctx, pass, &x, next_norm, &x_norm, cfg.rms_norm_eps, 0.0)?;
+                pass.level_barrier(&[&x_norm])?;
+            }
+        }
+
+        // Prediction rows are slots 1..=num_pred (slot 0 is the anchor token).
+        x_norm.view(h, &[num_pred, h])
+    }
+
+    /// Runs `candidate_selector.hidden_projection`, exact row-wise `topk16_f32`
+    /// over already-projected `pred_logits`, and the bilinear Markov selector
+    /// into `out_tokens`, `out_probs`, and `dists`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_draft_block_tail(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &DFlash2Scratch,
+        pred_hs: &Tensor,
+        pred_logits: &Tensor,
+        topk_layout: kd::TopkLayout,
+        block_ids: &Tensor,
+        num_pred: usize,
+        params: &SamplingParams,
+        step0: usize,
+        out_tokens: &Tensor,
+        out_probs: &Tensor,
+        dists: &DraftDists,
+        dequant: &Tensor,
+    ) -> Result<()> {
+        let cfg = &self.config;
+        let h_proj_opt = if let Some(sel) = &self.selector {
+            let h_proj = prefix_rows(&sc.h_proj, num_pred)?;
+            project_mat(ctx, pass, pred_hs, &sel.hidden_projection, &h_proj, dequant)?;
+            pass.level_barrier(&[pred_logits, &h_proj])?;
+            Some(h_proj)
+        } else {
+            pass.level_barrier(&[pred_logits])?;
+            None
+        };
+
+        kd::topk16_f32(
+            ctx,
+            pass,
+            pred_logits,
+            &sc.topk_part_vals,
+            &sc.topk_part_ids,
+            &sc.cand_vals,
+            &sc.cand_ids,
+            num_pred,
+            cfg.valid_vocab_size,
+            cfg.selector_top_k,
+            topk_layout,
+        )?;
+
+        // Use bit 31 (`0x8000_0000`) on top of `draft_step` (`0x4000_0000`) so
+        // DFlash2's proposal RNG namespace (`0xC000_0000..=0xFFFF_FFFF`) is
+        // strictly disjoint from both target draws (`0x0000_0000..=0x3FFF_FFFF`)
+        // and built-in MTP draws (`0x4000_0000..=0x7FFF_FFFF`) in hybrid mode.
+        let dflash2_rng_step = draft_step(step0) | 0x8000_0000;
+        let temp = if params.is_greedy() { 0.0 } else { params.temperature };
+        let codebooks = match (&self.selector, &h_proj_opt) {
+            (Some(sel), Some(hp)) => {
+                Some((hp, &sel.predecessor_codebook, &sel.successor_codebook))
+            }
+            _ => None,
+        };
+        kd::selector_bf16(
+            ctx,
+            pass,
+            &sc.cand_ids,
+            &sc.cand_vals,
+            codebooks,
+            block_ids,
+            out_tokens,
+            out_probs,
+            dists,
+            num_pred,
+            cfg.valid_vocab_size,
+            cfg.selector_rank,
+            cfg.selector_top_k,
+            temp,
+            params.top_k,
+            params.top_p,
+            params.min_p,
+            cfg.output_multiplier,
+            cfg.final_logit_softcapping,
+            cfg.softcap_mode == SoftcapMode::AfterCorrection,
+            params.seed,
+            dflash2_rng_step,
+        )?;
+        pass.level_barrier(&[out_tokens, out_probs])
+    }
+
+    /// Runs the 5-layer DFlash2 block for `num_pred` proposals (`1..=max_drafts()`),
+    /// projects `pred_hs` through `target_lm_head` (narrow when allowed) and
+    /// `candidate_selector.hidden_projection`, selects top-K candidates, and
+    /// walks the bilinear Markov selector into `out_tokens` + `dists`.
+    ///
+    /// Expects `sc.x[0..cfg.attn_block_len(num_pred)]` to already hold the
+    /// target embeddings of `[anchor, mask_id, ..., mask_id]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_draft_block<'t>(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        state: &DFlash2State,
+        sc: &DFlash2Scratch,
+        target_lm_head: &LinearWeights,
+        wide_head: bool,
+        block_ids: &Tensor,
+        base_pos: Pos<'t>,
+        rope_delta: i64,
+        num_pred: usize,
+        params: &SamplingParams,
+        step0: usize,
+        out_tokens: &Tensor,
+        out_probs: &Tensor,
+        dists: &DraftDists,
+        dequant: &Tensor,
+    ) -> Result<()> {
+        let cfg = &self.config;
+        let h = cfg.hidden_size;
+        let vocab = cfg.vocab_size;
+        let pred_hs = self.encode_draft_block_body(
+            ctx, pass, state, sc, base_pos, rope_delta, num_pred, dequant,
+        )?;
+
+        let (pred_logits, topk_layout) = if !wide_head
+            && let Some((low_rows, spec_from)) = sc.narrow_range
+        {
+            let spec_rows = vocab - spec_from;
+            if let (Some(narrow_buf), Some(gguf)) =
+                (&sc.pred_logits_narrow, target_lm_head.gguf())
+                && gguf.parts.len() == 1
+            {
+                let p = &gguf.parts[0];
+                let mut low_w = p.clone();
+                low_w.t = p.t.view(0, &[low_rows * p.row_bytes])?;
+                low_w.rows = low_rows;
+                let mut spec_w = p.clone();
+                spec_w.t =
+                    p.t.view(spec_from * p.row_bytes, &[spec_rows * p.row_bytes])?;
+                spec_w.rows = spec_rows;
+                let wide_ok = num_pred <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS
+                    || (num_pred <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
+                        && crate::kernels::qwen_gguf::gemv_supports_wide(
+                            ctx, p.ty, p.cols, low_w.rows, num_pred,
+                        )
+                        && crate::kernels::qwen_gguf::gemv_supports_wide(
+                            ctx,
+                            p.ty,
+                            p.cols,
+                            spec_w.rows,
+                            num_pred,
+                        ));
+                if wide_ok {
+                    let y_low = narrow_buf.view(0, &[narrow_buf.numel()])?;
+                    let y_spec = narrow_buf
+                        .view(spec_from, &[narrow_buf.numel() - spec_from])?;
+                    crate::kernels::qwen_gguf::gemv_sets(
+                        ctx,
+                        pass,
+                        &pred_hs,
+                        &[(&low_w, &y_low), (&spec_w, &y_spec)],
+                        num_pred,
+                        h,
+                        Some(vocab),
+                    )?;
+                } else {
+                    for r in
+                        (0..num_pred).step_by(crate::kernels::qwen_gguf::GEMV_MAX_ROWS)
+                    {
+                        let rows = (num_pred - r)
+                            .min(crate::kernels::qwen_gguf::GEMV_MAX_ROWS);
+                        let a_r = pred_hs.view(r * h, &[rows, h])?;
+                        let base = r * vocab;
+                        let y_low =
+                            narrow_buf.view(base, &[narrow_buf.numel() - base])?;
+                        let y_spec = narrow_buf.view(
+                            base + spec_from,
+                            &[narrow_buf.numel() - base - spec_from],
+                        )?;
+                        crate::kernels::qwen_gguf::gemv_sets(
+                            ctx,
+                            pass,
+                            &a_r,
+                            &[(&low_w, &y_low), (&spec_w, &y_spec)],
+                            rows,
+                            h,
+                            Some(vocab),
+                        )?;
+                    }
+                }
+                (
+                    prefix_rows(narrow_buf, num_pred)?,
+                    kd::TopkLayout::StridedNarrow {
+                        low_end: low_rows,
+                        high_start: spec_from,
+                    },
+                )
+            } else if let LinearWeights::Affine(q) = target_lm_head {
+                let low_w = LinearWeights::Affine(q.view_rows(0, low_rows)?);
+                let spec_w = LinearWeights::Affine(q.view_rows(spec_from, spec_rows)?);
+                let low_out = sc.pred_logits.view(0, &[num_pred, low_rows])?;
+                let spec_out =
+                    sc.pred_logits.view(num_pred * low_rows, &[num_pred, spec_rows])?;
+                project_mat(ctx, pass, &pred_hs, &low_w, &low_out, dequant)?;
+                project_mat(ctx, pass, &pred_hs, &spec_w, &spec_out, dequant)?;
+                (
+                    sc.pred_logits.view(0, &[num_pred * (low_rows + spec_rows)])?,
+                    kd::TopkLayout::CompactNarrow {
+                        low_end: low_rows,
+                        high_start: spec_from,
+                    },
+                )
+            } else {
+                let full = prefix_rows(&sc.pred_logits, num_pred)?;
+                project_mat(ctx, pass, &pred_hs, target_lm_head, &full, dequant)?;
+                (full, kd::TopkLayout::Full)
+            }
+        } else {
+            let full = prefix_rows(&sc.pred_logits, num_pred)?;
+            project_mat(ctx, pass, &pred_hs, target_lm_head, &full, dequant)?;
+            (full, kd::TopkLayout::Full)
+        };
+
+        self.encode_draft_block_tail(
+            ctx,
+            pass,
+            sc,
+            &pred_hs,
+            &pred_logits,
+            topk_layout,
+            block_ids,
+            num_pred,
+            params,
+            step0,
+            out_tokens,
+            out_probs,
+            dists,
+            dequant,
+        )
+    }
+}
+
+/// Per-session DFlash / DFlash2 sliding (and optional full-attention) KV state.
+pub struct DFlash2State {
+    pub k_rings: Vec<Tensor>,
+    pub v_rings: Vec<Tensor>,
+    /// Power-of-two slot capacity per layer (`cfg.ring_slots` for sliding
+    /// layers; grows dynamically for `full_attention` layers).
+    pub layer_ring_slots: Vec<usize>,
+    /// True for each layer whose KV ring is full-attention (no sliding window).
+    layer_is_full: Vec<bool>,
+    num_key_value_heads: usize,
+    head_dim: usize,
+    pub ring_slots: usize,
+    pub window: usize,
+    /// Monotonic per-session draft RNG counter so rejected proposals,
+    /// checkpoint restores, and adaptive depth changes never reuse a uniform.
+    rng_counter: std::cell::Cell<u32>,
+}
+
+/// Snapshot of a DFlash / DFlash2 KV state for session checkpoints / rollbacks.
+pub struct DFlash2Snapshot {
+    k_rings: Vec<Tensor>,
+    v_rings: Vec<Tensor>,
+}
+
+impl DFlash2Snapshot {
+    pub fn bytes(&self) -> usize {
+        self.k_rings.iter().chain(&self.v_rings).map(Tensor::byte_len).sum()
+    }
+}
+
+impl DFlash2State {
+    pub fn new(ctx: &MetalContext, cfg: &DFlash2Config) -> Result<Self> {
+        Self::new_with_full_slots(ctx, cfg, cfg.ring_slots)
+    }
+
+    /// Allocates per-layer KV rings, sizing any `full_attention` layers to
+    /// `full_ring_slots` (rounded up to a power of two `>= cfg.ring_slots`).
+    pub fn new_with_full_slots(
+        ctx: &MetalContext,
+        cfg: &DFlash2Config,
+        full_ring_slots: usize,
+    ) -> Result<Self> {
+        let full_slots = full_ring_slots.max(cfg.ring_slots).next_power_of_two();
+        let mut k_rings = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut v_rings = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut layer_ring_slots = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut layer_is_full = Vec::with_capacity(cfg.num_hidden_layers);
+        for &win in &cfg.layer_sliding_window {
+            let slots = if win.is_some() { cfg.ring_slots } else { full_slots };
+            k_rings.push(Tensor::zeros(
+                ctx,
+                &[slots, cfg.num_key_value_heads, cfg.head_dim],
+                DType::BF16,
+            )?);
+            v_rings.push(Tensor::zeros(
+                ctx,
+                &[slots, cfg.num_key_value_heads, cfg.head_dim],
+                DType::BF16,
+            )?);
+            layer_ring_slots.push(slots);
+            layer_is_full.push(win.is_none());
+        }
+        Ok(Self {
+            k_rings,
+            v_rings,
+            layer_ring_slots,
+            layer_is_full,
+            num_key_value_heads: cfg.num_key_value_heads,
+            head_dim: cfg.head_dim,
+            ring_slots: cfg.ring_slots,
+            window: cfg.sliding_window,
+            rng_counter: std::cell::Cell::new(0),
+        })
+    }
+
+    /// Grows any `full_attention` layer KV buffer so `tokens` context positions
+    /// fit without wrapping, preserving existing entries `0..pos`.
+    pub fn ensure_full_capacity_for_pos(
+        &mut self,
+        ctx: &MetalContext,
+        tokens: usize,
+        pos: usize,
+    ) -> Result<()> {
+        if !self.layer_is_full.iter().any(|&f| f) {
+            return Ok(());
+        }
+        let need = ring_slots_for_window(tokens)?;
+        let row_bytes = self.num_key_value_heads * self.head_dim * 2;
+        let copy_len = pos * row_bytes;
+        for (l, &is_full) in self.layer_is_full.iter().enumerate() {
+            if !is_full || self.layer_ring_slots[l] >= need {
+                continue;
+            }
+            let nk = Tensor::zeros(
+                ctx,
+                &[need, self.num_key_value_heads, self.head_dim],
+                DType::BF16,
+            )?;
+            let nv = Tensor::zeros(
+                ctx,
+                &[need, self.num_key_value_heads, self.head_dim],
+                DType::BF16,
+            )?;
+            if copy_len > 0 {
+                let len = copy_len.min(self.k_rings[l].byte_len());
+                ctx.blit_copy(&[
+                    BlitCopy {
+                        src: &self.k_rings[l],
+                        src_offset: 0,
+                        dst: &nk,
+                        dst_offset: 0,
+                        len,
+                    },
+                    BlitCopy {
+                        src: &self.v_rings[l],
+                        src_offset: 0,
+                        dst: &nv,
+                        dst_offset: 0,
+                        len,
+                    },
+                ])?;
+            }
+            self.k_rings[l] = nk;
+            self.v_rings[l] = nv;
+            self.layer_ring_slots[l] = need;
+        }
+        Ok(())
+    }
+
+    /// Grows any `full_attention` layer KV buffer so `tokens` context positions
+    /// fit without wrapping, preserving existing entries `0..pos`.
+    pub fn ensure_full_capacity(
+        &mut self,
+        ctx: &MetalContext,
+        _cfg: &DFlash2Config,
+        tokens: usize,
+        pos: usize,
+    ) -> Result<()> {
+        self.ensure_full_capacity_for_pos(ctx, tokens, pos)
+    }
+
+    /// Resets the per-generation draft RNG counter at the start of a new
+    /// request (including prefix-cached / checkpoint-restored sessions) so
+    /// seeded replay matches a fresh session without rewinding mid-generation.
+    pub fn reset_rng(&self) {
+        self.rng_counter.set(0);
+    }
+
+    /// Allocates `count` fresh draft RNG step slots monotonically within a
+    /// generation without reusing any prior index across rejections,
+    /// mid-generation checkpoints, or adaptive depth changes.
+    pub fn next_rng_step(&self, count: usize) -> usize {
+        let cur = self.rng_counter.get();
+        let next = cur.wrapping_add(count as u32) & 0x3FFF_FFFF;
+        self.rng_counter.set(next);
+        cur as usize
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.k_rings.iter().chain(&self.v_rings).map(Tensor::byte_len).sum()
+    }
+
+    pub fn reset(&self) {
+        for t in self.k_rings.iter().chain(&self.v_rings) {
+            t.zero_fill();
+        }
+        self.rng_counter.set(0);
+    }
+
+    pub fn snapshot(&self, ctx: &MetalContext) -> Result<DFlash2Snapshot> {
+        let mut k_rings = Vec::with_capacity(self.k_rings.len());
+        let mut v_rings = Vec::with_capacity(self.v_rings.len());
+        for (k, v) in self.k_rings.iter().zip(&self.v_rings) {
+            k_rings.push(Tensor::zeros(ctx, k.shape(), DType::BF16)?);
+            v_rings.push(Tensor::zeros(ctx, v.shape(), DType::BF16)?);
+        }
+        let mut blits = Vec::with_capacity(self.k_rings.len() * 2);
+        for (src, dst) in self.k_rings.iter().zip(&k_rings) {
+            blits.push(BlitCopy {
+                src,
+                src_offset: 0,
+                dst,
+                dst_offset: 0,
+                len: src.byte_len(),
+            });
+        }
+        for (src, dst) in self.v_rings.iter().zip(&v_rings) {
+            blits.push(BlitCopy {
+                src,
+                src_offset: 0,
+                dst,
+                dst_offset: 0,
+                len: src.byte_len(),
+            });
+        }
+        ctx.blit_copy(&blits)?;
+        Ok(DFlash2Snapshot { k_rings, v_rings })
+    }
+
+    pub fn restore(
+        &mut self,
+        ctx: &MetalContext,
+        snap: &DFlash2Snapshot,
+    ) -> Result<()> {
+        for (l, src) in snap.k_rings.iter().enumerate() {
+            if self.k_rings[l].byte_len() != src.byte_len() {
+                self.k_rings[l] = Tensor::zeros(ctx, src.shape(), DType::BF16)?;
+                self.v_rings[l] = Tensor::zeros(ctx, src.shape(), DType::BF16)?;
+                self.layer_ring_slots[l] = src.shape()[0];
+            }
+        }
+        let mut blits = Vec::with_capacity(self.k_rings.len() * 2);
+        for (dst, src) in self.k_rings.iter().zip(&snap.k_rings) {
+            blits.push(BlitCopy {
+                src,
+                src_offset: 0,
+                dst,
+                dst_offset: 0,
+                len: src.byte_len(),
+            });
+        }
+        for (dst, src) in self.v_rings.iter().zip(&snap.v_rings) {
+            blits.push(BlitCopy {
+                src,
+                src_offset: 0,
+                dst,
+                dst_offset: 0,
+                len: src.byte_len(),
+            });
+        }
+        self.rng_counter.set(0);
+        ctx.blit_copy(&blits)
+    }
+
+    pub fn copy_from(&mut self, ctx: &MetalContext, from: &Self) -> Result<()> {
+        for (l, src) in from.k_rings.iter().enumerate() {
+            if self.k_rings[l].byte_len() < src.byte_len() {
+                self.k_rings[l] = Tensor::zeros(ctx, src.shape(), DType::BF16)?;
+                self.v_rings[l] = Tensor::zeros(ctx, src.shape(), DType::BF16)?;
+                self.layer_ring_slots[l] = src.shape()[0];
+            }
+        }
+        let mut blits = Vec::with_capacity(self.k_rings.len() * 2);
+        for (dst, src) in self.k_rings.iter().zip(&from.k_rings) {
+            blits.push(BlitCopy {
+                src,
+                src_offset: 0,
+                dst,
+                dst_offset: 0,
+                len: src.byte_len(),
+            });
+        }
+        for (dst, src) in self.v_rings.iter().zip(&from.v_rings) {
+            blits.push(BlitCopy {
+                src,
+                src_offset: 0,
+                dst,
+                dst_offset: 0,
+                len: src.byte_len(),
+            });
+        }
+        self.rng_counter.set(0);
+        ctx.blit_copy(&blits)
+    }
+}
+
+/// Pre-allocated per-engine GPU scratch for DFlash2 (zero per-step allocations).
+pub struct DFlash2Scratch {
+    pub ctx_cap: usize,
+    pub max_verify_rows: usize,
+    pub aux_prefill: Tensor,
+    pub aux_verify: Tensor,
+    pub ctx_hidden: Tensor,
+    pub ctx_k: Tensor,
+    pub ctx_v: Tensor,
+    pub block_ids: Tensor,
+    pub x: Tensor,
+    pub x_norm: Tensor,
+    pub x_conv: Tensor,
+    pub conv_delta: Tensor,
+    pub q: Tensor,
+    pub k: Tensor,
+    pub v: Tensor,
+    pub attn_partial: Tensor,
+    pub attn_out: Tensor,
+    pub o_out: Tensor,
+    pub mlp_gate: Tensor,
+    pub mlp_up: Tensor,
+    pub mlp_act: Tensor,
+    pub mlp_out: Tensor,
+    pub h_proj: Tensor,
+    pub pred_logits: Tensor,
+    /// Optional `(low_rows, special_from)` narrow vocabulary split for models
+    /// whose target LM head skips an unused middle vocabulary range.
+    pub narrow_range: Option<(usize, usize)>,
+    /// F32 `[max_pred, vocab]` initialized to `-inf` for strided GGUF narrow
+    /// LM-head projections, leaving excluded ids at `-inf` permanently so
+    /// `topk16_f32` returns true full-vocab ids.
+    pub pred_logits_narrow: Option<Tensor>,
+    pub topk_part_vals: Tensor,
+    pub topk_part_ids: Tensor,
+    pub cand_vals: Tensor,
+    pub cand_ids: Tensor,
+}
+
+impl DFlash2Scratch {
+    pub fn new(
+        ctx: &MetalContext,
+        cfg: &DFlash2Config,
+        max_verify_rows: usize,
+        narrow_range: Option<(usize, usize)>,
+    ) -> Result<Self> {
+        Self::new_with_prefill_cap(
+            ctx,
+            cfg,
+            cfg.sliding_window,
+            max_verify_rows,
+            narrow_range,
+        )
+    }
+
+    pub fn new_with_prefill_cap(
+        ctx: &MetalContext,
+        cfg: &DFlash2Config,
+        max_prefill_rows: usize,
+        max_verify_rows: usize,
+        narrow_range: Option<(usize, usize)>,
+    ) -> Result<Self> {
+        let h = cfg.hidden_size;
+        let k_taps = cfg.target_layer_ids.len();
+        let ctx_cap = max_prefill_rows.max(max_verify_rows);
+        let b = cfg.block_size;
+        let max_pred = b - 1;
+        let q_w = cfg.num_attention_heads * cfg.head_dim;
+        let kv_w = cfg.num_key_value_heads * cfg.head_dim;
+        let part_wgs = kd::topk_part_wgs(cfg.valid_vocab_size);
+        let top_k = cfg.selector_top_k;
+        let bf = DType::BF16;
+
+        Ok(Self {
+            ctx_cap,
+            max_verify_rows,
+            aux_prefill: Tensor::zeros(ctx, &[ctx_cap, k_taps * h], bf)?,
+            aux_verify: Tensor::zeros(ctx, &[max_verify_rows, k_taps * h], bf)?,
+            ctx_hidden: Tensor::zeros(ctx, &[ctx_cap, h], bf)?,
+            ctx_k: Tensor::zeros(ctx, &[ctx_cap, kv_w], bf)?,
+            ctx_v: Tensor::zeros(ctx, &[ctx_cap, kv_w], bf)?,
+            block_ids: Tensor::zeros(ctx, &[b], DType::U32)?,
+            x: Tensor::zeros(ctx, &[b, h], bf)?,
+            x_norm: Tensor::zeros(ctx, &[b, h], bf)?,
+            x_conv: Tensor::zeros(ctx, &[b, h], bf)?,
+            conv_delta: Tensor::zeros(ctx, &[b, cfg.conv_proj_out().max(1)], bf)?,
+            q: Tensor::zeros(ctx, &[b, q_w], bf)?,
+            k: Tensor::zeros(ctx, &[b, kv_w], bf)?,
+            v: Tensor::zeros(ctx, &[b, kv_w], bf)?,
+            attn_partial: Tensor::zeros(
+                ctx,
+                &[b, cfg.num_attention_heads, kd::ATTN_SPLIT_CHUNKS, 130],
+                DType::F32,
+            )?,
+            attn_out: Tensor::zeros(ctx, &[b, q_w], bf)?,
+            o_out: Tensor::zeros(ctx, &[b, h], bf)?,
+            mlp_gate: Tensor::zeros(ctx, &[b, cfg.intermediate_size], bf)?,
+            mlp_up: Tensor::zeros(ctx, &[b, cfg.intermediate_size], bf)?,
+            mlp_act: Tensor::zeros(ctx, &[b, cfg.intermediate_size], bf)?,
+            mlp_out: Tensor::zeros(ctx, &[b, h], bf)?,
+            h_proj: Tensor::zeros(ctx, &[max_pred, cfg.selector_rank.max(1)], bf)?,
+            pred_logits: Tensor::zeros(ctx, &[max_pred, cfg.vocab_size], DType::F32)?,
+            narrow_range,
+            pred_logits_narrow: narrow_range
+                .map(|_| {
+                    Tensor::from_f32(
+                        ctx,
+                        &vec![f32::NEG_INFINITY; max_pred * cfg.vocab_size],
+                        &[max_pred, cfg.vocab_size],
+                    )
+                })
+                .transpose()?,
+            topk_part_vals: Tensor::zeros(
+                ctx,
+                &[max_pred, part_wgs * top_k],
+                DType::F32,
+            )?,
+            topk_part_ids: Tensor::zeros(
+                ctx,
+                &[max_pred, part_wgs * top_k],
+                DType::U32,
+            )?,
+            cand_vals: Tensor::zeros(ctx, &[max_pred, top_k], DType::F32)?,
+            cand_ids: Tensor::zeros(ctx, &[max_pred, top_k], DType::U32)?,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/dflash2.rs"]
+mod tests;

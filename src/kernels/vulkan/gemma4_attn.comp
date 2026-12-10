@@ -71,6 +71,7 @@ void main() {
     const uint window = arg_u32(9);
     const uint m = arg_u32(10);
     const uint k_rot = arg_u32(11);
+    const uint k_max = arg_u32(12);
     const uint G = H / kvh;
     const uint kv = gl_WorkGroupID.y;
     const uint P0 = gl_WorkGroupID.x * BQ;
@@ -112,7 +113,7 @@ void main() {
     const uint first_pos = pos0 + P0 / G;
     const uint last_pos = pos0 + (min(P0 + BQ, rows) - 1u) / G;
     const uint k_lo = (window != 0u && first_pos + 1u > window) ? first_pos + 1u - window : 0u;
-    const uint k_end = last_pos + 1u;
+    const uint k_end = k_max != 0u ? max(last_pos + 1u, k_max) : (last_pos + 1u);
     barrier();
 
     const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
@@ -128,11 +129,15 @@ void main() {
     // The softmax's row and keys: thread tid takes row tid / 8, key block
     // tid % 8 of the tile.
     const uint srow = tid >> 3u, sblk = tid & 7u;
-    int s_pos, s_lo;
+    int s_hi, s_lo;
     {
         const uint P = P0 + srow;
-        s_pos = P < rows ? int(pos0 + P / G) : -1;
+        const int s_pos = P < rows ? int(pos0 + P / G) : -1;
         s_lo = (window != 0u && s_pos + 1 > int(window)) ? s_pos + 1 - int(window) : 0;
+        s_hi = (s_pos < 0) ? -1
+            : (k_max != 0u
+                ? (window != 0u ? min(int(k_max) - 1, s_pos + int(window) - 1) : int(k_max) - 1)
+                : s_pos);
     }
 
     for (uint k0 = k_lo; k0 < k_end; k0 += BK) {
@@ -187,14 +192,14 @@ void main() {
             float mx = prev;
             [[unroll]] for (uint j = 0u; j < 16u; j++) {
                 const int kp = kfirst + int(j);
-                if (kp >= s_lo && kp <= s_pos) mx = max(mx, sv[j / 4u][j % 4u]);
+                if (kp >= s_lo && kp <= s_hi) mx = max(mx, sv[j / 4u][j % 4u]);
             }
             [[unroll]] for (uint off = 1u; off < 8u; off <<= 1u) mx = max(mx, subgroupShuffleXor(mx, off));
             float p[16];
             float psum = 0.0;
             [[unroll]] for (uint j = 0u; j < 16u; j++) {
                 const int kp = kfirst + int(j);
-                p[j] = (kp >= s_lo && kp <= s_pos) ? exp(sv[j / 4u][j % 4u] - mx) : 0.0;
+                p[j] = (kp >= s_lo && kp <= s_hi) ? exp(sv[j / 4u][j % 4u] - mx) : 0.0;
                 psum += p[j];
             }
             [[unroll]] for (uint j = 0u; j < 4u; j++) {

@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 
 use crate::kernels::elementwise::{ARGMAX_GROUPS, argmax_f32};
 use crate::kernels::{f32_bytes, u32_bytes};
-use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
+use crate::metal::{ComputePass, Grid, MetalContext, MslVersion, Param};
 use crate::tensor::{DType, Tensor};
 
 const SOURCE: &str = include_str!("metal/sample.metal");
@@ -218,6 +218,34 @@ impl DraftDists {
             count: self.counts.view(i, &[1])?,
         })
     }
+
+    /// Raw GPU buffers `(ids, probs, counts)` for kernels (e.g. DFlash2's
+    /// selector) that populate slots `0..num_pred` directly on the GPU.
+    pub(crate) fn raw_buffers(&self) -> (&Tensor, &Tensor, &Tensor) {
+        (&self.ids, &self.probs, &self.counts)
+    }
+
+    /// Writes point-mass (`q(d) = 1.0`) draft distributions for `drafts` so
+    /// [`sample_spec_f32`] performs exact Leviathan–Chen speculative sampling
+    /// against deterministic external proposals (such as `ContextCopy`).
+    ///
+    /// Caller must ensure no GPU pass is concurrently reading or writing
+    /// `self` (e.g. after `finish_speculation` has waited on the draft pass).
+    pub fn write_point_mass(&self, drafts: &[u32]) -> Result<()> {
+        let cap = self.counts.numel();
+        ensure!(
+            drafts.len() <= cap,
+            "{} point-mass drafts exceed DraftDists capacity {cap}",
+            drafts.len()
+        );
+        for (i, &tok) in drafts.iter().enumerate() {
+            let slot = self.slot(i)?;
+            slot.ids.view(0, &[1])?.write_bytes(&tok.to_ne_bytes())?;
+            slot.probs.view(0, &[1])?.write_bytes(&1.0f32.to_ne_bytes())?;
+            slot.count.write_bytes(&1u32.to_ne_bytes())?;
+        }
+        Ok(())
+    }
 }
 
 /// The RNG index of the draft head's draw for the proposal that the
@@ -241,7 +269,7 @@ pub fn draft_params(params: &SamplingParams) -> SamplingParams {
 
 /// The sampler runs when the draw is not an exact argmax: sampling, or
 /// greedy with penalties (a top-1 draw over the penalised logits).
-fn samples(params: &SamplingParams) -> bool {
+pub(crate) fn samples(params: &SamplingParams) -> bool {
     !params.is_greedy() || params.uses_penalties()
 }
 
@@ -261,7 +289,7 @@ fn encode_draw(
     logits: &Tensor,
     scratch: &SamplerScratch,
     params: &SamplingParams,
-    step: usize,
+    step: Param<'_>,
     out: &Tensor,
     draw: Draw<'_>,
 ) -> Result<()> {
@@ -349,19 +377,19 @@ fn encode_draw(
     // constants (unused unless `mapped`).
     bindings.push(scratch.local_ids.binding());
     let select = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
+    pass.dispatch_with(
         &select,
         &bindings,
         &[
-            &f32_bytes(params.top_p),
-            &f32_bytes(params.min_p),
-            &u32_bytes(top_k),
-            &u32_bytes(select_v),
-            &u32_bytes((params.seed & 0xffff_ffff) as usize),
-            &u32_bytes((params.seed >> 32) as usize),
-            &u32_bytes(step),
-            &penalties,
-            &u32_bytes(mapped),
+            Param::F32(params.top_p),
+            Param::F32(params.min_p),
+            Param::U32(top_k as u32),
+            Param::U32(select_v as u32),
+            Param::U32((params.seed & 0xffff_ffff) as u32),
+            Param::U32((params.seed >> 32) as u32),
+            step,
+            Param::U32(u32::from(params.uses_penalties())),
+            Param::U32(mapped as u32),
         ],
         Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (TG, 1, 1) },
     )
@@ -383,6 +411,20 @@ pub fn sample_f32(
     scratch: &SamplerScratch,
     params: &SamplingParams,
     step: usize,
+    out: &Tensor,
+) -> Result<()> {
+    sample_f32_dyn(ctx, pass, logits, scratch, params, Param::U32(step as u32), out)
+}
+
+/// [`sample_f32`] with a dynamic RNG draw index (`Param::U32` or `Param::Gpu`),
+/// allowing pre-encoded command buffers to read the current step from GPU memory.
+pub fn sample_f32_dyn(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    logits: &Tensor,
+    scratch: &SamplerScratch,
+    params: &SamplingParams,
+    step: Param<'_>,
     out: &Tensor,
 ) -> Result<()> {
     if !samples(params) {
@@ -410,7 +452,16 @@ pub fn sample_draft_f32(
     if !samples(params) {
         return argmax_f32(ctx, pass, logits, &scratch.argmax_partials, out);
     }
-    encode_draw(ctx, pass, logits, scratch, params, step, out, Draw::Draft(dist))
+    encode_draw(
+        ctx,
+        pass,
+        logits,
+        scratch,
+        params,
+        Param::U32(step as u32),
+        out,
+        Draw::Draft(dist),
+    )
 }
 
 /// [`sample_draft_f32`] that also writes the proposal's probability under
@@ -442,7 +493,16 @@ pub fn sample_draft_prob_f32(
         );
     }
     crate::kernels::glm53::top_prob(ctx, pass, logits, prob, logits.numel())?;
-    encode_draw(ctx, pass, logits, scratch, params, step, out, Draw::Draft(dist))
+    encode_draw(
+        ctx,
+        pass,
+        logits,
+        scratch,
+        params,
+        Param::U32(step as u32),
+        out,
+        Draw::Draft(dist),
+    )
 }
 
 /// The verify pass's draw for a row whose proposal `draft` (U32 `[1]`) the
@@ -466,7 +526,16 @@ pub fn sample_spec_f32(
     if !samples(params) {
         return argmax_f32(ctx, pass, logits, &scratch.argmax_partials, out);
     }
-    encode_draw(ctx, pass, logits, scratch, params, step, out, Draw::Spec(dist, draft))
+    encode_draw(
+        ctx,
+        pass,
+        logits,
+        scratch,
+        params,
+        Param::U32(step as u32),
+        out,
+        Draw::Spec(dist, draft),
+    )
 }
 
 /// The kernel's uniform draw for `(seed, step)`, for tests and replay.

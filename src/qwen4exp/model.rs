@@ -27,7 +27,9 @@ use crate::kernels::attention::{
 };
 #[cfg(target_os = "linux")]
 use crate::kernels::attention::{
-    SDPA_ROWS_SPLIT_MAX_ROWS, sdpa_rows_split, sdpa_rows_split_scratch_numel,
+    SDPA_ROWS_SPLIT_MAX_ROWS, k_norm_rope_scatter_rows, q_norm_rope_split_rows,
+    sdpa_rows_split, sdpa_rows_split_q8, sdpa_rows_split_q8_scratch_numel,
+    sdpa_rows_split_scratch_numel,
 };
 use crate::kernels::elementwise::{
     add_bf16, copy_words, gather_row_bf16, sigmoid_mul_bf16,
@@ -89,18 +91,16 @@ const QSA_QUERY_BATCH: usize = 256;
 /// session's footprint follows its length.
 pub(crate) const CAPACITY_STEP: usize = 8192;
 
-/// Most draft tokens a speculative step may verify at once (the spec scratch
-/// is sized for it).
-pub const MAX_DRAFTS: usize = 3;
+/// Most draft tokens a speculative step may verify at once (up to 16 rows
+/// including the pending token, matching wide verbatim `ContextCopy` bursts;
+/// the spec scratch is sized dynamically to [`Qwen4ExpModel::verify_max_drafts`]).
+pub const MAX_DRAFTS: usize = 15;
 /// Prefill passes of more rows than this are gated
 /// ([`crate::metal::ComputePass::gate_host_waits`]); the others route as
-/// few experts per layer as a verify pass of [`MAX_DRAFTS`] + 1 rows, whose
-/// misses take well under the queue wait's time limit even when every one
-/// misses (`docs/low-ram-experts.md`, "Timed-out waits").
-const GATED_PREFILL_ROWS: usize = MAX_DRAFTS + 1;
-// Every verify pass (MAX_DRAFTS + 1 rows) and every draft-head batch takes
-// the fused hyper-connection read.
-const _: () = assert!(MAX_DRAFTS < HC_FUSED_MAX_ROWS);
+/// few experts per layer as a small verify pass whose misses take well under
+/// the queue wait's time limit even when every one misses
+/// (`docs/low-ram-experts.md`, "Timed-out waits").
+pub(super) const GATED_PREFILL_ROWS: usize = 4;
 
 /// How the batched (multi-row) graph is encoded: the serial encoder orders
 /// every dispatch implicitly; the concurrent one runs a dependency level's
@@ -133,7 +133,14 @@ pub(super) enum BatchMode<'p> {
     /// draft head's catch-up over the chunk when the model has one. `vision`
     /// is set for a prompt with images: per-row rotary positions and the
     /// vision rows that replace the placeholders' embeddings.
-    Prefill { draw: Option<Draw<'p>>, vision: Option<&'p PrefillVision<'p>> },
+    Prefill {
+        draw: Option<Draw<'p>>,
+        vision: Option<&'p PrefillVision<'p>>,
+        /// Number of trailing rows of this chunk that still fall inside
+        /// DFlash2's sliding window at the end of the `prefill()` call (0 on
+        /// prefix chunks that will be evicted before generation begins).
+        dflash2_tail: usize,
+    },
     /// Speculative verification: a draw per row (`step0 + row` indexes the
     /// request's draws), recurrent states after each row recorded for
     /// rollback, no draft-head work (that follows once acceptance is known).
@@ -343,10 +350,25 @@ pub struct Qwen4ExpModel {
     /// ([`Self::set_draft_policy`] for tests).
     pub(super) draft_narrow: bool,
     pub(super) draft_gate: bool,
+    /// Maximum neural MTP draft tokens chained per step (`0` without MTP,
+    /// default `3`, up to [`MAX_DRAFTS`] when requested).
+    pub(super) spec_max_drafts: usize,
+    /// Maximum total draft tokens a single `verify` pass and `SpecScratch`
+    /// support (`>= spec_max_drafts`; widens to [`MAX_DRAFTS`] = 15 on
+    /// full-resident >=48 GiB machines so `ContextCopy` can verify 16-row
+    /// verbatim windows without inflating 16 GB laptop scratch).
+    pub(super) verify_max_drafts: usize,
     /// Whether this device's GGUF verify kernels (`m = 1..=4`) are bit-exact
     /// row-count invariant (non-matrix-unit G16 kernels), allowing the draft
     /// gate to trim low-confidence proposals without changing greedy outputs.
     pub(super) g16_row_invariant: bool,
+    /// Whether every trunk layer also stays on bit-exact `m = 1..=8` G16
+    /// kernels (allowing automatic draft gating up to 7 drafts).
+    pub(super) g16_wide_row_invariant: bool,
+    /// Whether every trunk layer stays on exact-F32 `m = 1..=8` G16 verify
+    /// kernels even on matrix-unit GPUs (M5 Max), allowing row-invariant
+    /// DFlash2 confidence gating up to 7 drafts.
+    pub(super) dflash2_wide_row_invariant: bool,
     /// The attention K/V caches' element format (`--kv-cache`); states and
     /// scratch made after [`Self::set_kv_format`] follow it.
     kv_format: KvFormat,
@@ -420,6 +442,12 @@ pub(super) struct SpecPending {
     pub(super) uses_penalties: bool,
     /// Proposals the draft pass behind the verify pass chains.
     pub(super) chain: usize,
+    /// Whether the proposals verified by this pass came from DFlash2 (as
+    /// opposed to `blk.40` MTP).
+    pub(super) verified_dflash2: bool,
+    /// Whether the follow-up draft pass queued behind this verify pass ran
+    /// DFlash2 (as opposed to `blk.40` MTP).
+    pub(super) drafted_dflash2: bool,
     /// GPU end time of the verify pass (`LILY_PROFILE` only), for the gap to
     /// the draft pass.
     pub(super) verify_gpu_end: Option<f64>,
@@ -435,6 +463,10 @@ impl PleState {
 }
 
 pub struct DecodeState {
+    /// Unique monotonic allocation id for this `DecodeState` (never reused
+    /// across freed GPU buffers, preventing ABA aliasing in batched rollback
+    /// pointer caches).
+    pub(super) id: u64,
     pub pos: usize,
     /// What every token fed from now on adds to its sequence index to get
     /// its rotary position on all three axes (VISION.md `rope_deltas`): 0
@@ -453,6 +485,14 @@ pub struct DecodeState {
     pub(super) conv_slot: usize,
     pub(super) ple: Option<PleState>,
     pub(super) mtp: Option<MtpState>,
+    pub(super) dflash2: Option<super::dflash2::DFlash2State>,
+    /// Reactive drafter selector when both DFlash2 and full-context MTP
+    /// (`blk.40`) are loaded in the same session.
+    pub(super) hybrid: Option<super::dflash2::HybridDrafter>,
+    /// Which drafter produced the currently pending proposals (`true` = DFlash2).
+    pub(super) last_draft_dflash2: bool,
+    /// Which drafter produced the proposals verified by the last completed step.
+    pub(super) last_verified_dflash2: bool,
     pub(super) spec: Option<SpecPending>,
     /// The next verify pass encoded ahead and what it needs (`spec.rs`).
     #[cfg(target_os = "linux")]
@@ -475,6 +515,10 @@ pub struct Snapshot {
     gdn: Vec<(Tensor, Tensor)>,
     ple: Option<([u32; 2], Tensor)>,
     mtp_hidden: Option<Tensor>,
+    dflash2: Option<super::dflash2::DFlash2Snapshot>,
+    /// Whether `blk.40` MTP caches were kept valid up to `pos` (false if a
+    /// hybrid session ran plain decode `drafts = 0` before snapshotting).
+    hybrid_mtp_valid: bool,
     /// Which LM head the draft head takes from here (not in the persisted
     /// layout: a disk read takes [`super::spec::DraftVocab::after_disk_restore`]).
     draft_vocab: super::spec::DraftVocab,
@@ -489,9 +533,14 @@ impl SnapshotApi for Snapshot {
         self.gdn.iter().map(|(a, b)| a.byte_len() + b.byte_len()).sum::<usize>()
             + self.ple.as_ref().map_or(0, |(_, w)| w.byte_len())
             + self.mtp_hidden.as_ref().map_or(0, Tensor::byte_len)
+            + self.dflash2.as_ref().map_or(0, |d| d.bytes())
     }
 
     fn layout(&self) -> Result<Vec<Segment>> {
+        ensure!(
+            self.dflash2.is_none(),
+            "sessions with DFlash2 do not persist to the disk tier"
+        );
         Ok(recurrent_layout(
             self.pos,
             self.gdn.iter().map(|(state, window)| (state, window)),
@@ -778,6 +827,18 @@ impl DecodeState {
     /// Returns the state to position zero. KV and indexer caches need no
     /// clearing: rows past `pos` are never read and get overwritten. The GPU
     /// must be idle on this state's buffers.
+    /// Whether the active speculative drafter for this session is DFlash2
+    /// (`false` when only `blk.40` MTP is loaded or when a hybrid session has
+    /// switched to `blk.40` MTP).
+    pub(super) fn use_dflash2(&self) -> bool {
+        if self.dflash2.is_none() {
+            return false;
+        }
+        self.hybrid
+            .as_ref()
+            .is_none_or(|h| h.active() == super::dflash2::DrafterKind::DFlash2)
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         for lstate in &self.layers {
             if let LayerState::Gdn { state, conv_windows } = lstate {
@@ -792,6 +853,14 @@ impl DecodeState {
         if let Some(mtp) = &self.mtp {
             mtp.hidden.zero_fill();
         }
+        if let Some(df) = &self.dflash2 {
+            df.reset();
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset();
+        }
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
         self.spec = None;
         self.draft_vocab = Default::default();
         self.pos = 0;
@@ -927,7 +996,7 @@ impl QsaScratch {
             n_sel: Tensor::zeros(ctx, &[qb], DType::U32)?,
             partials: Tensor::zeros(ctx, &[slots * nq, cfg.head_dim], DType::F32)?,
             stats: Tensor::zeros(ctx, &[slots * nq, 2], DType::F32)?,
-            route: if ctx.matrix_units() {
+            route: if ctx.matrix_units() || qsa::qsa_attention_m8_supported(ctx) {
                 SparseAttnRoute::from_env()
             } else {
                 SparseAttnRoute::Split
@@ -1142,6 +1211,8 @@ pub struct Scratch {
     pub(super) prefill: Option<PrefillScratch>,
     /// Speculative-decoding intermediates (models with a draft head).
     pub(super) spec: Option<SpecScratch>,
+    /// DFlash2 parallel block-diffusion drafter scratch.
+    pub(super) dflash2: Option<super::dflash2::DFlash2Scratch>,
     /// Handshake for passes committed ahead of their host inputs.
     pub(super) sync: StepSync,
     /// The vision tower's intermediates, allocated by the first image and
@@ -1283,12 +1354,37 @@ pub(super) struct SpecScratch {
     /// U32 control block the GPU fills with the accepted count and what
     /// follows from it (`kernels::spec`), read by the draft pass's dispatches.
     pub(super) ctrl: Tensor,
+    /// U32 `[MAX_DRAFTS * 3]`: indirect dispatch commands for gated draft
+    /// chain LM-head projections (written on GPU when earlier proposals fell
+    /// below the confidence gate).
+    pub(super) draft_indirect: Tensor,
+    /// Host-written grid specs and GPU-written indirect command tables for
+    /// skipping entire dead speculative draft chain steps (`i >= 2`, up to
+    /// `DRAFT_GATE_SLOTS` dispatches per step).
+    #[cfg(target_os = "linux")]
+    pub(super) draft_gate_specs: Tensor,
+    #[cfg(target_os = "linux")]
+    pub(super) draft_gate_ind: Tensor,
+    /// Batched GDN rollback pointer tables (Linux): `(mid_addr, state_addr)`
+    /// pairs (`4 * gdn_layers` U32s) and per-`conv_slot` `(win_in, conv_in,
+    /// win_out)` triplets (`6 * gdn_layers` U32s), populated lazily per state.
+    #[cfg(target_os = "linux")]
+    pub(super) rollback_copy_ptrs: Tensor,
+    #[cfg(target_os = "linux")]
+    pub(super) rollback_conv_ptrs: [Tensor; 2],
+    #[cfg(target_os = "linux")]
+    pub(super) rollback_ptrs_tag: std::sync::atomic::AtomicU64,
     /// bf16 `[1, G*H]`: the head residual row the chain continues from.
     pub(super) chain_in: Tensor,
 }
 
 impl SpecScratch {
-    fn new(ctx: &MetalContext, cfg: &Qwen4ExpConfig) -> Result<Self> {
+    fn new(
+        ctx: &MetalContext,
+        cfg: &Qwen4ExpConfig,
+        max_drafts: usize,
+    ) -> Result<Self> {
+        let max_drafts = max_drafts.clamp(1, MAX_DRAFTS);
         let heads = cfg.linear_num_value_heads;
         let c = cfg.gdn_conv_channels();
         let gdn_layers = cfg
@@ -1296,13 +1392,13 @@ impl SpecScratch {
             .iter()
             .filter(|t| matches!(t, super::config::LayerType::LinearAttention))
             .count();
-        let rows = MAX_DRAFTS + 1;
+        let rows = max_drafts + 1;
         Ok(Self {
             mid: (0..gdn_layers)
                 .map(|_| {
                     Tensor::zeros(
                         ctx,
-                        &[MAX_DRAFTS, heads, GDN_HEAD_DIM, GDN_HEAD_DIM],
+                        &[max_drafts, heads, GDN_HEAD_DIM, GDN_HEAD_DIM],
                         GDN_STATE_DTYPE,
                     )
                 })
@@ -1325,17 +1421,35 @@ impl SpecScratch {
                     )
                 })
                 .transpose()?,
-            draft_probs: Tensor::zeros(ctx, &[MAX_DRAFTS], DType::F32)?,
+            draft_probs: Tensor::zeros(ctx, &[max_drafts], DType::F32)?,
             prob_sums: Tensor::zeros(
                 ctx,
                 &[crate::kernels::elementwise::ARGMAX_GROUPS],
                 DType::F32,
             )?,
             verify_tokens: Tensor::zeros(ctx, &[rows], DType::U32)?,
-            draft_tokens: Tensor::zeros(ctx, &[MAX_DRAFTS], DType::U32)?,
-            dists: DraftDists::new(ctx, MAX_DRAFTS)?,
+            draft_tokens: Tensor::zeros(ctx, &[max_drafts], DType::U32)?,
+            dists: DraftDists::new(ctx, max_drafts)?,
             mtp_ids: Tensor::zeros(ctx, &[rows], DType::U32)?,
-            ctrl: Tensor::zeros(ctx, &[ctrl_words(MAX_DRAFTS)], DType::U32)?,
+            ctrl: Tensor::zeros(ctx, &[ctrl_words(max_drafts)], DType::U32)?,
+            draft_indirect: Tensor::zeros(ctx, &[max_drafts * 3], DType::U32)?,
+            #[cfg(target_os = "linux")]
+            draft_gate_specs: Tensor::zeros(ctx, &[max_drafts * 96 * 3], DType::U32)?,
+            #[cfg(target_os = "linux")]
+            draft_gate_ind: Tensor::zeros(ctx, &[max_drafts * 96 * 3], DType::U32)?,
+            #[cfg(target_os = "linux")]
+            rollback_copy_ptrs: Tensor::zeros(
+                ctx,
+                &[(gdn_layers * 4).max(4)],
+                DType::U32,
+            )?,
+            #[cfg(target_os = "linux")]
+            rollback_conv_ptrs: [
+                Tensor::zeros(ctx, &[(gdn_layers * 6).max(6)], DType::U32)?,
+                Tensor::zeros(ctx, &[(gdn_layers * 6).max(6)], DType::U32)?,
+            ],
+            #[cfg(target_os = "linux")]
+            rollback_ptrs_tag: std::sync::atomic::AtomicU64::new(0),
             chain_in: Tensor::zeros(ctx, &[1, cfg.hc_width()], DType::BF16)?,
         })
     }
@@ -1489,6 +1603,7 @@ impl GdnStageScratch {
 }
 
 impl PrefillScratch {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: &MetalContext,
         cfg: &Qwen4ExpConfig,
@@ -1570,6 +1685,13 @@ impl PrefillScratch {
                         hd,
                         cfg.indexer.dense_limit() + SDPA_ROWS_SPLIT_MAX_ROWS,
                     )
+                } else if kv_format == KvFormat::Q8 {
+                    sdpa_rows_split_q8_scratch_numel(
+                        m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
+                        nq,
+                        hd,
+                        cfg.indexer.dense_limit() + SDPA_ROWS_SPLIT_MAX_ROWS,
+                    )
                 } else {
                     1
                 }],
@@ -1578,7 +1700,9 @@ impl PrefillScratch {
             kv_staging: match kv_format {
                 KvFormat::Bf16 => None,
                 KvFormat::Q8 => {
-                    let cap = if cfg!(target_os = "linux") && ctx.matrix_units() {
+                    let cap = if cfg!(target_os = "linux")
+                        && (ctx.matrix_units() || qsa::qsa_attention_m8_supported(ctx))
+                    {
                         max_seq.min(16384).max(cfg.indexer.dense_limit())
                     } else {
                         cfg.indexer.dense_limit()
@@ -1756,6 +1880,7 @@ impl Qwen4ExpModel {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -1777,6 +1902,7 @@ impl Qwen4ExpModel {
         session_context: Option<weights::SessionContext>,
         ngram_checkpoint: Option<&Path>,
         mmproj: Option<&Path>,
+        dflash2: Option<&Path>,
     ) -> Result<Self> {
         let gguf_file = super::gguf::is_qwen_gguf(dir.as_ref());
         // A GGUF's n-gram table and optional vision tower (`mmproj`) are
@@ -1835,9 +1961,30 @@ impl Qwen4ExpModel {
             "indexer head dim {} unsupported (kernels are compiled for {INDEXER_D})",
             config.indexer.head_dim
         );
-        let weights = if gguf_file {
+        let dflash2_dir = if with_mtp {
+            dflash2.map(Path::to_path_buf).or_else(super::dflash2::dflash2_dir_from_env)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        if dflash2_dir.is_some() {
+            anyhow::bail!(
+                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
+            );
+        }
+        let dflash2_budget = match &dflash2_dir {
+            Some(df_dir) => {
+                let df_cfg = super::dflash2::DFlash2Config::from_dir(df_dir, &config)?;
+                let fixed =
+                    df_cfg.approx_fixed_bytes(super::dflash2::dflash2_pack_q8_env())?;
+                let ring = df_cfg.ring_bytes()?;
+                Some((fixed, ring))
+            }
+            None => None,
+        };
+        let effective_limit = if gguf_file {
             let working_set = ctx.recommended_working_set() as u64;
-            let effective_limit = memory_limit
+            memory_limit
                 .map(|requested| {
                     #[cfg(target_os = "linux")]
                     {
@@ -1882,12 +2029,22 @@ impl Qwen4ExpModel {
                         aurora_cap,
                         machine_memory.is_some(),
                     )
-                });
+                })
+        } else {
+            memory_limit
+        };
+        let hybrid_mtp = with_mtp
+            && dflash2_dir.is_some()
+            && config.mtp.is_some()
+            && super::dflash2::dflash2_hybrid_env()
+            && effective_limit.is_none();
+        let load_mtp = with_mtp && (dflash2_dir.is_none() || hybrid_mtp);
+        let mut weights = if gguf_file {
             super::gguf::load(
                 ctx,
                 dir.as_ref(),
                 &config,
-                with_mtp,
+                load_mtp,
                 ngram_dir.as_deref(),
                 expert_slots,
                 expert_usage,
@@ -1895,6 +2052,7 @@ impl Qwen4ExpModel {
                 mmproj_path.as_deref(),
                 effective_limit,
                 session_context,
+                dflash2_budget,
             )?
         } else {
             weights::load(
@@ -1902,7 +2060,7 @@ impl Qwen4ExpModel {
                 &dir,
                 &config,
                 storage,
-                with_mtp,
+                load_mtp,
                 vision == VisionMode::Auto,
                 expert_slots,
                 expert_usage,
@@ -1912,6 +2070,26 @@ impl Qwen4ExpModel {
                 session_context,
             )?
         };
+        if let Some(df_dir) = dflash2_dir {
+            let df = super::dflash2::DFlash2Weights::load(ctx, &df_dir, &config)?;
+            let q8 = super::dflash2::dflash2_pack_q8_env();
+            let hybrid_note = if weights.mtp.is_some() {
+                ", hybrid MTP fallback enabled"
+            } else {
+                ""
+            };
+            eprintln!(
+                "qwen4 dflash2: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB{hybrid_note}) from {}",
+                df.config.num_hidden_layers,
+                df.config.block_size,
+                df.config.sliding_window,
+                if q8 { "Q8_0" } else { "BF16" },
+                df.bytes as f64 / (1024.0 * 1024.0),
+                df_dir.display(),
+            );
+            weights.buffers.extend(df.buffers.iter().cloned());
+            weights.dflash2 = Some(Box::new(df));
+        }
         let hasher = match &config.ple {
             Some(p) => Some(NgramHasher::new(
                 &p.layer_multipliers,
@@ -1936,6 +2114,19 @@ impl Qwen4ExpModel {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|c| c.is_power_of_two() && (256..=PREFILL_CHUNK * 2).contains(c))
             .unwrap_or(PREFILL_CHUNK);
+        let g16_row_invariant = crate::kernels::qwen_gguf::use_g16_moe(ctx);
+        let wide_ok = crate::kernels::qwen_gguf::g16_verify_enabled()
+            && Self::trunk_wide_row_invariant(ctx, &config, &weights);
+        let g16_wide_row_invariant = g16_row_invariant && wide_ok;
+        let dflash2_wide_row_invariant = wide_ok;
+        let spec_max_drafts = if let Some(df) = &weights.dflash2 {
+            df.config.max_drafts().min(3)
+        } else if weights.mtp.is_some() {
+            3
+        } else {
+            0
+        };
+        let verify_max_drafts = spec_max_drafts;
         Ok(Self {
             config,
             weights,
@@ -1947,13 +2138,130 @@ impl Qwen4ExpModel {
             ngram_ahead: true,
             draft_narrow: super::spec::narrow_head_env(),
             draft_gate: super::spec::draft_gate_env(),
-            g16_row_invariant: crate::kernels::qwen_gguf::use_g16_moe(ctx),
+            spec_max_drafts,
+            verify_max_drafts,
+            g16_row_invariant,
+            g16_wide_row_invariant,
+            dflash2_wide_row_invariant,
             kv_format: kv_format_from_env()?.unwrap_or_default(),
             checkpoint_id,
             context_cap,
             prefill_upfront: false,
             acquire_reserve: None,
         })
+    }
+
+    /// Whether every trunk layer's GGUF projections, hyper-connection reads,
+    /// and routed experts stay on exact-F32 `m = 1..=8` kernels, keeping
+    /// speculative verify bit-invariant across `m = 1..=GEMV_MAX_ROWS_WIDE`.
+    fn trunk_wide_row_invariant(
+        ctx: &MetalContext,
+        cfg: &Qwen4ExpConfig,
+        weights: &ModelWeights,
+    ) -> bool {
+        use crate::gguf::GgmlType;
+        use crate::kernels::qwen_gguf::{
+            GEMV_MAX_ROWS_WIDE, gemv_supports_wide, moe_verify_grouped_supports,
+        };
+        use crate::weights::LinearWeights;
+        if !ctx.shader_int8()
+            || cfg.hc_count > 4
+            || std::env::var_os("LILY_QWEN_HC_UNFUSED").is_some()
+        {
+            return false;
+        }
+        let h = cfg.hidden_size;
+        let inter = cfg.moe_intermediate_size;
+        let hc_ok = |hc: &HcWeights| -> bool {
+            let Some((down, up, _)) = hc.gguf_parts() else {
+                return false;
+            };
+            let up_align = match up.ty {
+                GgmlType::Bf16 => 8,
+                GgmlType::Q8_0 => 32,
+                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => 256,
+                _ => return false,
+            };
+            down.ty == GgmlType::Q8_0
+                && h.is_multiple_of(32)
+                && down.rows.is_multiple_of(up_align)
+        };
+        let lin_ok = |w: &LinearWeights| -> bool {
+            let Some(g) = w.gguf() else {
+                return false;
+            };
+            g.parts.iter().all(|p| {
+                gemv_supports_wide(ctx, p.ty, p.cols, p.rows, GEMV_MAX_ROWS_WIDE)
+            })
+        };
+        fn expert_one(
+            w: &LinearWeights,
+        ) -> Option<&crate::kernels::qwen_gguf::QWeight> {
+            match w.gguf() {
+                Some(g) if g.parts.len() == 1 => Some(&g.parts[0]),
+                _ => None,
+            }
+        }
+        if !hc_ok(&weights.final_mixer) || !lin_ok(&weights.lm_head) {
+            return false;
+        }
+        for layer in &weights.layers {
+            if !hc_ok(&layer.attn_hc) || !hc_ok(&layer.mlp_hc) {
+                return false;
+            }
+            if let Some(ple) = &layer.ple
+                && (!lin_ok(&ple.key_proj) || !lin_ok(&ple.value_proj))
+            {
+                return false;
+            }
+            let mixer_ok = match &layer.mixer {
+                Mixer::Gdn(g) => {
+                    lin_ok(&g.in_proj_qkv)
+                        && lin_ok(&g.in_proj_z)
+                        && lin_ok(&g.in_proj_a)
+                        && lin_ok(&g.in_proj_b)
+                        && lin_ok(&g.out_proj)
+                }
+                Mixer::Attn(a) => {
+                    lin_ok(&a.q_proj)
+                        && lin_ok(&a.k_proj)
+                        && lin_ok(&a.v_proj)
+                        && lin_ok(&a.o_proj)
+                        && lin_ok(&a.indexer.qk_proj)
+                }
+            };
+            if !mixer_ok {
+                return false;
+            }
+            let ffn = &layer.ffn;
+            if !lin_ok(&ffn.gate)
+                || !lin_ok(&ffn.shared_gate)
+                || !lin_ok(&ffn.shared.gate_proj)
+                || !lin_ok(&ffn.shared.up_proj)
+                || !lin_ok(&ffn.shared.down_proj)
+            {
+                return false;
+            }
+            let (Some(eg), Some(eu), Some(ed)) = (
+                expert_one(&ffn.expert_gate),
+                expert_one(&ffn.expert_up),
+                expert_one(&ffn.expert_down),
+            ) else {
+                return false;
+            };
+            if eg.ty != eu.ty {
+                return false;
+            }
+            let moe_ok = (moe_verify_grouped_supports(eg.ty, ed.ty)
+                && eg.cols.is_multiple_of(256)
+                && inter.is_multiple_of(256)
+                && ed.cols == inter)
+                || (eg.ty == GgmlType::Q8_0 && ed.ty == GgmlType::Q8_0 && inter == 512);
+            if !moe_ok {
+                return false;
+            }
+        }
+        true
     }
 
     /// Under `--memory-limit-gb` (a GGUF load: there is no expert cache to
@@ -1970,6 +2278,14 @@ impl Qwen4ExpModel {
         checkpoints: usize,
     ) -> Result<usize> {
         let mtp = self.weights.mtp.is_some();
+        let df_ring_total = match &self.weights.dflash2 {
+            Some(df) => {
+                df.config.ring_bytes()?.checked_mul(1 + checkpoints as u64).ok_or_else(
+                    || anyhow::anyhow!("DFlash2 session ring bytes overflow"),
+                )?
+            }
+            None => 0,
+        };
         let vram_limit = ctx.has_host_spill_memory().then(|| {
             (ctx.vram_working_set() as u64).saturating_sub(GPU_WORKING_SET_HEADROOM)
         });
@@ -1982,7 +2298,14 @@ impl Qwen4ExpModel {
         };
         let peak = |model: &Self, context: usize| -> Result<u64> {
             let capacity = (context + LOOKAHEAD).min(MAX_SEQ);
-            session_peak(&model.config, mtp, model.kv_format, capacity, checkpoints)
+            Ok(session_peak(
+                &model.config,
+                mtp,
+                model.kv_format,
+                capacity,
+                checkpoints,
+            )?
+            .saturating_add(df_ring_total))
         };
         let fits = |model: &Self,
                     context: usize,
@@ -2011,7 +2334,7 @@ impl Qwen4ExpModel {
                     mtp,
                     model.kv_format,
                     model.context_cap,
-                    remaining_for_session(total_alloc, vram_alloc),
+                    remaining_for_session(total_alloc, vram_alloc).saturating_sub(df_ring_total),
                     checkpoints,
                 )
             };
@@ -2096,6 +2419,11 @@ impl Qwen4ExpModel {
     /// Whether the draft head is loaded.
     pub fn has_mtp(&self) -> bool {
         self.weights.mtp.is_some()
+    }
+
+    /// Whether a DFlash2 drafter is loaded.
+    pub fn has_dflash2(&self) -> bool {
+        self.weights.dflash2.is_some()
     }
 
     /// Whether the vision tower is loaded.
@@ -2234,7 +2562,24 @@ impl Qwen4ExpModel {
             }),
             None => None,
         };
+        let dflash2 = self
+            .weights
+            .dflash2
+            .as_ref()
+            .map(|df| super::dflash2::DFlash2State::new(ctx, &df.config))
+            .transpose()?;
+        let hybrid = match (&self.weights.dflash2, &self.weights.mtp) {
+            (Some(df), Some(_)) => {
+                Some(super::dflash2::HybridDrafter::new(df.config.sliding_window))
+            }
+            _ => None,
+        };
+        let starts_dflash2 = dflash2.is_some();
+        static NEXT_STATE_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_STATE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(DecodeState {
+            id,
             pos: 0,
             rope_delta: 0,
             capacity,
@@ -2242,6 +2587,10 @@ impl Qwen4ExpModel {
             conv_slot: 0,
             ple,
             mtp,
+            dflash2,
+            hybrid,
+            last_draft_dflash2: starts_dflash2,
+            last_verified_dflash2: starts_dflash2,
             spec: None,
             #[cfg(target_os = "linux")]
             ahead: Default::default(),
@@ -2794,6 +3143,11 @@ impl Qwen4ExpModel {
         // stacks use native grouped Q4 kernels and never dequant in full;
         // non-matrix-unit GGUF loads use fused sgemm and never stage either.
         let ple_embed = cfg.ple.as_ref().map_or(0, |p| p.embed_dim);
+        let dflash2_fc = self.weights.dflash2.as_ref().map_or(0, |df| {
+            df.config.hidden_size
+                * df.config.target_layer_ids.len()
+                * df.config.hidden_size
+        });
         let dequant_numel = if self.weights.lm_head.gguf().is_some()
             && crate::kernels::qwen_gguf::use_g16_kernels(ctx)
         {
@@ -2817,6 +3171,7 @@ impl Qwen4ExpModel {
                 (nh + 1) * INDEXER_D * h,
                 wide * ple_embed,
                 h * ple_embed,
+                dflash2_fc,
             ]
             .into_iter()
             .max()
@@ -2874,11 +3229,26 @@ impl Qwen4ExpModel {
             hidden_log: None,
             trunk_log: None,
             batch: None,
-            spec: self
+            spec: (self.weights.mtp.is_some() || self.weights.dflash2.is_some())
+                .then(|| SpecScratch::new(ctx, cfg, self.verify_max_drafts))
+                .transpose()?,
+            dflash2: self
                 .weights
-                .mtp
+                .dflash2
                 .as_ref()
-                .map(|_| SpecScratch::new(ctx, cfg))
+                .map(|df| {
+                    let narrow = (df.config.vocab_size == super::spec::QWEN38_VOCAB)
+                        .then_some((
+                            super::spec::DRAFT_LOW_ROWS,
+                            super::spec::DRAFT_SPECIAL_FROM,
+                        ));
+                    super::dflash2::DFlash2Scratch::new(
+                        ctx,
+                        &df.config,
+                        self.verify_max_drafts + 1,
+                        narrow,
+                    )
+                })
                 .transpose()?,
         };
         // Under a memory limit the prefill scratch is there from the start,
@@ -3218,9 +3588,22 @@ impl Qwen4ExpModel {
                 }
                 None => None,
             };
+            // Interruptible prefills (e.g. live server) may cancel at any chunk
+            // boundary and publish that prefix as a resumable session, so keep
+            // the trailing sliding window materialized at every chunk when
+            // `stop` is present. Non-interruptible prefills can skip prefix
+            // chunks that will be evicted before generation begins.
+            let dflash2_tail = self.weights.dflash2.as_ref().map_or(0, |df| {
+                if stop.is_some() {
+                    chunk.len().min(df.config.sliding_window)
+                } else {
+                    df.config.sliding_window.saturating_sub(remaining).min(chunk.len())
+                }
+            });
             let mode = BatchMode::Prefill {
                 draw: if remaining == 0 { draw } else { None },
                 vision: chunk_vision.as_ref(),
+                dflash2_tail,
             };
             let started = std::time::Instant::now();
             #[cfg(target_os = "linux")]
@@ -3383,9 +3766,9 @@ impl Qwen4ExpModel {
         }
         if verify {
             ensure!(
-                m <= MAX_DRAFTS + 1,
+                m <= self.verify_max_drafts() + 1,
                 "verify batch of {m} rows exceeds {}",
-                MAX_DRAFTS + 1
+                self.verify_max_drafts() + 1
             );
             #[cfg(target_os = "linux")]
             pass.set_short();
@@ -3424,6 +3807,17 @@ impl Qwen4ExpModel {
 
         let mut gdn_index = 0usize;
         let mut pending_inject = false;
+        let dflash2_aux = match (&self.weights.dflash2, &s.dflash2, mode) {
+            (Some(_), Some(dsc), BatchMode::Verify { .. }) => {
+                Some((&dsc.aux_verify, 0usize, m))
+            }
+            (Some(_), Some(dsc), BatchMode::Prefill { dflash2_tail, .. })
+                if dflash2_tail > 0 =>
+            {
+                Some((&dsc.aux_prefill, m - dflash2_tail, dflash2_tail))
+            }
+            _ => None,
+        };
         for (layer_index, (layer, lstate)) in
             self.weights.layers.iter().zip(state.layers.iter()).enumerate()
         {
@@ -3470,11 +3864,16 @@ impl Qwen4ExpModel {
             if matches!(lstate, LayerState::Gdn { .. }) {
                 gdn_index += 1;
             }
+            let is_hc_mean_tap = dflash2_aux.is_some()
+                && self.weights.dflash2.as_ref().is_some_and(|df| {
+                    df.config.tap_index_at_layer_exit(layer_index).is_some()
+                });
             let defer_inject = layer_index + 1 < self.weights.layers.len()
                 && self.weights.layers[layer_index + 1].ple.is_none()
                 && s.expert_log.is_none()
-                && s.trunk_log.is_none();
-            self.block_batched(
+                && s.trunk_log.is_none()
+                && !is_hc_mean_tap;
+            pending_inject = self.block_batched(
                 ctx,
                 &pass,
                 layer_index,
@@ -3490,8 +3889,8 @@ impl Qwen4ExpModel {
                 rope,
                 pending_inject,
                 defer_inject,
+                dflash2_aux,
             )?;
-            pending_inject = defer_inject;
             if !defer_inject {
                 // Keep this layer's routing (and, enabled, the predictions from
                 // its gate input) before the next layer overwrites both.
@@ -3512,7 +3911,7 @@ impl Qwen4ExpModel {
         }
 
         match mode {
-            BatchMode::Prefill { draw, vision } => {
+            BatchMode::Prefill { draw, vision, dflash2_tail } => {
                 self.encode_hidden_log(ctx, &pass, s, ps, pos)?;
                 if let Some(draw) = draw {
                     // Only the last prompt token feeds decoding: pull its stream
@@ -3546,6 +3945,25 @@ impl Qwen4ExpModel {
                 if let (Some(mtp), Some(mst)) = (&self.weights.mtp, &state.mtp) {
                     let images = vision.map_or(&[][..], |v| v.images);
                     self.mtp_catch_up(ctx, &pass, mtp, mst, pos, s, ps, rope, images)?;
+                }
+                if dflash2_tail > 0
+                    && let (Some(df), Some(dst), Some(dsc)) =
+                        (&self.weights.dflash2, &state.dflash2, &s.dflash2)
+                {
+                    let tail = dflash2_tail.min(df.config.sliding_window).min(m);
+                    pass.level_barrier(&[&dsc.aux_prefill, &s.dequant])?;
+                    df.materialize_ctx(
+                        ctx,
+                        &pass,
+                        dst,
+                        dsc,
+                        &dsc.aux_prefill,
+                        tail,
+                        Arg::Const(tail),
+                        pos + m - tail,
+                        0,
+                        &s.dequant,
+                    )?;
                 }
             }
             BatchMode::Verify { params, step0 } => {
@@ -3629,8 +4047,10 @@ impl Qwen4ExpModel {
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
         let pos = state.pos;
         let conv_slot = state.conv_slot;
-        let (draw, vision) = match mode {
-            BatchMode::Prefill { draw, vision } => (draw, vision),
+        let (draw, vision, dflash2_tail) = match mode {
+            BatchMode::Prefill { draw, vision, dflash2_tail } => {
+                (draw, vision, dflash2_tail)
+            }
             BatchMode::Verify { .. } => {
                 anyhow::bail!("run_prefill_ane called with BatchMode::Verify")
             }
@@ -3697,12 +4117,31 @@ impl Qwen4ExpModel {
                 pending_inject,
             )?;
             pending_inject = false;
+            if dflash2_tail > 0
+                && let (Some(df), Some(dsc)) = (&self.weights.dflash2, &s.dflash2)
+                && let Some(tap) = df.config.tap_index_at_layer_entry(layer_index)
+            {
+                let tail = dflash2_tail.min(df.config.sliding_window).min(m);
+                let skip = m - tail;
+                crate::kernels::dflash2::pack_aux_bf16(
+                    ctx,
+                    &pass,
+                    &ps.hc.mixed,
+                    &dsc.aux_prefill,
+                    h,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    skip,
+                    tail,
+                )?;
+            }
             match (&layer.mixer, lstate) {
                 (Mixer::Gdn(w), LayerState::Gdn { state: gdn_st, conv_windows }) => {
                     if ane.has_mixer_in(layer_index) {
                         let qkv_w = cfg.gdn_conv_channels();
                         let z_w =
                             cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+                        let h = cfg.hidden_size;
                         pass = ane.run_mixer_in(
                             ctx,
                             pass,
@@ -3727,6 +4166,31 @@ impl Qwen4ExpModel {
                                     &ps.hc.mixed,
                                     &w.in_proj_b,
                                     &ps.b,
+                                    &s.dequant,
+                                )
+                            },
+                            |p, row_start, row_count| {
+                                let x_sl =
+                                    ps.hc.mixed.view(row_start * h, &[row_count, h])?;
+                                let qkv_sl = ps
+                                    .qkv
+                                    .view(row_start * qkv_w, &[row_count, qkv_w])?;
+                                let z_sl =
+                                    ps.z.view(row_start * z_w, &[row_count, z_w])?;
+                                project_mat(
+                                    ctx,
+                                    p,
+                                    &x_sl,
+                                    &w.in_proj_qkv,
+                                    &qkv_sl,
+                                    &s.dequant,
+                                )?;
+                                project_mat(
+                                    ctx,
+                                    p,
+                                    &x_sl,
+                                    &w.in_proj_z,
+                                    &z_sl,
                                     &s.dequant,
                                 )
                             },
@@ -3759,6 +4223,9 @@ impl Qwen4ExpModel {
                         None,
                     )?;
                     if ane.has_mixer_out(layer_index) {
+                        let gdn_inner =
+                            cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+                        let h = cfg.hidden_size;
                         pass = ane.run_mixer_out(
                             ctx,
                             pass,
@@ -3768,6 +4235,23 @@ impl Qwen4ExpModel {
                             &ps.gdn_gated,
                             &ps.branch_out,
                             m,
+                            |p, row_start, row_count| {
+                                let x_sl = ps.gdn_gated.view(
+                                    row_start * gdn_inner,
+                                    &[row_count, gdn_inner],
+                                )?;
+                                let out_sl = ps
+                                    .branch_out
+                                    .view(row_start * h, &[row_count, h])?;
+                                project_mat(
+                                    ctx,
+                                    p,
+                                    &x_sl,
+                                    &w.out_proj,
+                                    &out_sl,
+                                    &s.dequant,
+                                )
+                            },
                         )?;
                     } else {
                         project_mat(
@@ -3788,6 +4272,7 @@ impl Qwen4ExpModel {
                     if ane.has_mixer_in(layer_index) {
                         let qg_w = 2 * cfg.num_attention_heads * cfg.head_dim;
                         let kv_w = cfg.num_key_value_heads * cfg.head_dim;
+                        let h = cfg.hidden_size;
                         pass = ane.run_mixer_in(
                             ctx,
                             pass,
@@ -3810,6 +4295,25 @@ impl Qwen4ExpModel {
                                     &ps.idx_qk,
                                     &s.dequant,
                                 )
+                            },
+                            |p, row_start, row_count| {
+                                let x_sl =
+                                    ps.hc.mixed.view(row_start * h, &[row_count, h])?;
+                                let qg_sl =
+                                    ps.qg.view(row_start * qg_w, &[row_count, qg_w])?;
+                                let k_sl = ps
+                                    .k_new
+                                    .view(row_start * kv_w, &[row_count, kv_w])?;
+                                let v_sl = ps
+                                    .v_new
+                                    .view(row_start * kv_w, &[row_count, kv_w])?;
+                                project_mat(
+                                    ctx, p, &x_sl, &w.q_proj, &qg_sl, &s.dequant,
+                                )?;
+                                project_mat(
+                                    ctx, p, &x_sl, &w.k_proj, &k_sl, &s.dequant,
+                                )?;
+                                project_mat(ctx, p, &x_sl, &w.v_proj, &v_sl, &s.dequant)
                             },
                         )?;
                     } else {
@@ -3865,6 +4369,8 @@ impl Qwen4ExpModel {
                         rope,
                     )?;
                     if ane.has_mixer_out(layer_index) {
+                        let attn_hq = cfg.num_attention_heads * cfg.head_dim;
+                        let h = cfg.hidden_size;
                         pass = ane.run_mixer_out(
                             ctx,
                             pass,
@@ -3874,6 +4380,17 @@ impl Qwen4ExpModel {
                             &ps.attn_gated,
                             &ps.branch_out,
                             m,
+                            |p, row_start, row_count| {
+                                let x_sl = ps
+                                    .attn_gated
+                                    .view(row_start * attn_hq, &[row_count, attn_hq])?;
+                                let out_sl = ps
+                                    .branch_out
+                                    .view(row_start * h, &[row_count, h])?;
+                                project_mat(
+                                    ctx, p, &x_sl, &w.o_proj, &out_sl, &s.dequant,
+                                )
+                            },
                         )?;
                     } else {
                         project_mat(
@@ -3906,10 +4423,11 @@ impl Qwen4ExpModel {
                 mlp_up: &ps.mlp_up,
                 mlp_act: &ps.mlp_act,
                 dequant: &s.dequant,
+                hc_inject: None,
             };
             if ane.has_shared_ffn(layer_index) && layer.ffn.expert_gate.gguf().is_some()
             {
-                let (next_pass, shared_handle) = ane.kick_shared_ffn(
+                let (next_pass, shared_state) = ane.kick_shared_ffn(
                     ctx,
                     pass,
                     &mut ring,
@@ -3918,6 +4436,8 @@ impl Qwen4ExpModel {
                     &ps.hc.mixed,
                     m,
                 )?;
+                let shared_state_cell = std::cell::RefCell::new(shared_state);
+                let ring_cell = std::cell::RefCell::new(&mut ring);
                 pass = crate::moe_ffn::prefill_moe_ane_shared(
                     ctx,
                     next_pass,
@@ -3926,16 +4446,29 @@ impl Qwen4ExpModel {
                     &moe_io,
                     &ps.moe,
                     |p, shared_out| {
-                        ane.finish_shared_ffn(
+                        ane.advance_shared_ffn(
                             ctx,
                             p,
-                            &mut ring,
+                            *ring_cell.borrow_mut(),
                             |c| self.begin_batched(c, m),
                             layer_index,
                             &ps.hc.mixed,
                             shared_out,
                             m,
-                            shared_handle,
+                            &mut shared_state_cell.borrow_mut(),
+                        )
+                    },
+                    |p, shared_out| {
+                        ane.finish_shared_ffn(
+                            ctx,
+                            p,
+                            *ring_cell.borrow_mut(),
+                            |c| self.begin_batched(c, m),
+                            layer_index,
+                            &ps.hc.mixed,
+                            shared_out,
+                            m,
+                            &mut shared_state_cell.borrow_mut(),
                         )
                     },
                 )?;
@@ -3953,10 +4486,19 @@ impl Qwen4ExpModel {
                 ps.m,
                 false,
             )?;
+            let hc_mean_tap = (dflash2_tail > 0)
+                .then(|| {
+                    self.weights
+                        .dflash2
+                        .as_ref()
+                        .and_then(|df| df.config.tap_index_at_layer_exit(layer_index))
+                })
+                .flatten();
             let defer_inject = layer_index + 1 < self.weights.layers.len()
                 && self.weights.layers[layer_index + 1].ple.is_none()
                 && s.expert_log.is_none()
-                && s.trunk_log.is_none();
+                && s.trunk_log.is_none()
+                && hc_mean_tap.is_none();
             if defer_inject {
                 pending_inject = true;
             } else {
@@ -3970,6 +4512,25 @@ impl Qwen4ExpModel {
                     g,
                 )?;
                 pass.level_barrier(&[&ps.hyper])?;
+                if let (Some(tap), Some(df), Some(dsc)) =
+                    (hc_mean_tap, &self.weights.dflash2, &s.dflash2)
+                {
+                    let tail = dflash2_tail.min(df.config.sliding_window).min(m);
+                    let skip = m - tail;
+                    crate::kernels::dflash2::pack_aux_hc_mean_bf16(
+                        ctx,
+                        &pass,
+                        &ps.hyper,
+                        &dsc.aux_prefill,
+                        h,
+                        g,
+                        df.config.target_layer_ids.len(),
+                        tap,
+                        skip,
+                        tail,
+                    )?;
+                    pass.level_barrier(&[&dsc.aux_prefill])?;
+                }
                 self.encode_routing_log(
                     ctx,
                     &pass,
@@ -4009,6 +4570,25 @@ impl Qwen4ExpModel {
             let images = vision.map_or(&[][..], |v| v.images);
             self.mtp_catch_up(ctx, &pass, mtp, mst, pos, s, ps, rope, images)?;
         }
+        if dflash2_tail > 0
+            && let (Some(df), Some(dst), Some(dsc)) =
+                (&self.weights.dflash2, &state.dflash2, &s.dflash2)
+        {
+            let tail = dflash2_tail.min(df.config.sliding_window).min(m);
+            pass.level_barrier(&[&dsc.aux_prefill, &s.dequant])?;
+            df.materialize_ctx(
+                ctx,
+                &pass,
+                dst,
+                dsc,
+                &dsc.aux_prefill,
+                tail,
+                Arg::Const(tail),
+                pos + m - tail,
+                0,
+                &s.dequant,
+            )?;
+        }
         // Confirm all in-flight ANE completion fences before submitting the
         // final pass that depends on the last layer's ANE output semaphore so
         // an ANE timeout cannot fault the Vulkan queue watcher.
@@ -4040,9 +4620,12 @@ impl Qwen4ExpModel {
         rope: Rope<'_>,
         mut pending_inject: bool,
         defer_inject: bool,
-    ) -> Result<()> {
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
+    ) -> Result<bool> {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
+        let fuse_epilogue = ps.m <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
+            && !crate::ablate::on(crate::ablate::Group::Inject);
         if let Some((w, p, pst)) = ple {
             if pending_inject {
                 hc_inject_bf16(ctx, pass, hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
@@ -4072,9 +4655,31 @@ impl Qwen4ExpModel {
             ps,
             pending_inject,
         )?;
-        match (&layer.mixer, lstate) {
-            (Mixer::Gdn(w), LayerState::Gdn { state, conv_windows }) => {
-                self.gdn_batched(
+        if let (Some(df), Some((dst_aux, skip, count))) =
+            (&self.weights.dflash2, dflash2_aux)
+            && let Some(tap) = df.config.tap_index_at_layer_entry(layer_index)
+        {
+            crate::kernels::dflash2::pack_aux_bf16(
+                ctx,
+                pass,
+                &ps.hc.mixed,
+                dst_aux,
+                h,
+                df.config.target_layer_ids.len(),
+                tap,
+                skip,
+                count,
+            )?;
+        }
+        let mixer_hc =
+            fuse_epilogue.then_some(crate::kernels::qwen_gguf::HcInjectTarget {
+                hyper,
+                inj: &ps.hc.inj,
+                g,
+            });
+        let mixer_injected = match (&layer.mixer, lstate) {
+            (Mixer::Gdn(w), LayerState::Gdn { state, conv_windows }) => self
+                .gdn_batched(
                     ctx,
                     pass,
                     w,
@@ -4084,22 +4689,28 @@ impl Qwen4ExpModel {
                     conv_windows,
                     conv_slot,
                     capture,
-                )?;
-            }
+                    mixer_hc,
+                )?,
             (
                 Mixer::Attn(w),
                 LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
-            ) => {
-                self.attn_batched(
-                    ctx, pass, w, s, ps, k_cache, v_cache, idx_keys, blk_keys, pos,
-                    rope,
-                )?;
-            }
+            ) => self.attn_batched(
+                ctx, pass, w, s, ps, k_cache, v_cache, idx_keys, blk_keys, pos, rope,
+                mixer_hc,
+            )?,
             _ => anyhow::bail!("layer/state kind mismatch"),
+        };
+        if mixer_injected {
+            pass.level_barrier(&[hyper])?;
+            self.hc_read_batched_after(ctx, pass, &layer.mlp_hc, hyper, s, ps, false)?;
+        } else {
+            pass.level_barrier(&[&ps.branch_out])?;
+            self.hc_read_batched_after(ctx, pass, &layer.mlp_hc, hyper, s, ps, true)?;
         }
-        pass.level_barrier(&[&ps.branch_out])?;
-        self.hc_read_batched_after(ctx, pass, &layer.mlp_hc, hyper, s, ps, true)?;
-        prefill_moe(
+        let moe_hc = (fuse_epilogue && s.expert_pred.is_none()).then_some(
+            crate::kernels::qwen_gguf::HcInjectTarget { hyper, inj: &ps.hc.inj, g },
+        );
+        let moe_injected = prefill_moe(
             ctx,
             pass,
             &moe_dims(cfg),
@@ -4112,16 +4723,56 @@ impl Qwen4ExpModel {
                 mlp_up: &ps.mlp_up,
                 mlp_act: &ps.mlp_act,
                 dequant: &s.dequant,
+                hc_inject: moe_hc,
             },
             &ps.moe,
         )?;
+        let hc_mean_tap = dflash2_aux.and_then(|aux| {
+            self.weights.dflash2.as_ref().and_then(|df| {
+                df.config.tap_index_at_layer_exit(layer_index).map(|tap| (df, aux, tap))
+            })
+        });
+        if moe_injected {
+            pass.level_barrier(&[hyper])?;
+            if let Some((df, (dst_aux, skip, count), tap)) = hc_mean_tap {
+                crate::kernels::dflash2::pack_aux_hc_mean_bf16(
+                    ctx,
+                    pass,
+                    hyper,
+                    dst_aux,
+                    h,
+                    g,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    skip,
+                    count,
+                )?;
+                pass.level_barrier(&[dst_aux])?;
+            }
+            return Ok(false);
+        }
         pass.level_barrier(&[&ps.branch_out])?;
         self.encode_read_check(ctx, pass, s, layer_index, hyper, pos, ps.m, false)?;
         if !defer_inject {
             hc_inject_bf16(ctx, pass, hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
             pass.level_barrier(&[hyper])?;
+            if let Some((df, (dst_aux, skip, count), tap)) = hc_mean_tap {
+                crate::kernels::dflash2::pack_aux_hc_mean_bf16(
+                    ctx,
+                    pass,
+                    hyper,
+                    dst_aux,
+                    h,
+                    g,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    skip,
+                    count,
+                )?;
+                pass.level_barrier(&[dst_aux])?;
+            }
         }
-        Ok(())
+        Ok(defer_inject)
     }
 
     /// `hyper` `[m, G*H]` → `ps.hc.mixed` `[m, H]` (and the write-gate logits
@@ -4192,19 +4843,69 @@ impl Qwen4ExpModel {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
         // GGUF F16/BF16/Q8_0 down + F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K up mixers:
-        // fused read up to four rows (decode and verify passes).
+        // fast 3-dispatch Q8_0 path (parallel inject+RMSNorm -> fused down/silu
+        // -> fused up/mix over pre-normalized `out.hn`) when supported, else
+        // fused 2-dispatch read.
+        #[cfg(target_os = "linux")]
         if let Some((down, up, inject)) = hc.gguf_parts()
-            && m <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS
+            && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+            && (1..=crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE).contains(&m)
+            && crate::kernels::qwen_gguf::hc_read_fast_supports(
+                ctx, down, up, inject, h, g,
+            )
+            && hyper.binding().1.is_multiple_of(16)
+            && hc.norm.binding().1.is_multiple_of(16)
+            && out.hn.binding().1.is_multiple_of(16)
+            && prev_branch.is_none_or(|b| b.binding().1.is_multiple_of(16))
+        {
+            crate::kernels::qwen_gguf::hc_read_fast_q8_0(
+                ctx,
+                pass,
+                hyper,
+                prev_branch,
+                &hc.norm,
+                down,
+                inject,
+                up,
+                &out.hn,
+                &out.act,
+                &out.inj,
+                &out.mixed,
+                h,
+                g,
+                cfg.rms_norm_eps,
+                NORM_WEIGHT_BIAS,
+                m,
+            )?;
+            return pass.level_barrier(&[&out.mixed]);
+        }
+        if let Some((down, up, inject)) = hc.gguf_parts()
             && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
             && {
                 use crate::gguf::GgmlType;
+                let max_m = if down.ty == GgmlType::Q8_0
+                    && matches!(
+                        up.ty,
+                        GgmlType::Bf16
+                            | GgmlType::Q8_0
+                            | GgmlType::Q4K
+                            | GgmlType::Q5K
+                            | GgmlType::Q6K
+                    )
+                    && ctx.shader_int8()
+                {
+                    crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
+                } else {
+                    crate::kernels::qwen_gguf::GEMV_MAX_ROWS
+                };
                 let down_align = if down.ty == GgmlType::Q8_0 { 32 } else { 8 };
                 let up_align = match up.ty {
                     GgmlType::F16 | GgmlType::Bf16 => 8,
                     GgmlType::Q8_0 => 32,
                     _ => 256,
                 };
-                g <= 4
+                m <= max_m
+                    && g <= 4
                     && h.is_multiple_of(down_align)
                     && down.rows.is_multiple_of(up_align)
             }
@@ -4258,6 +4959,27 @@ impl Qwen4ExpModel {
                 NORM_WEIGHT_BIAS,
             )?;
             pass.level_barrier(&[&out.down, &out.inj, &out.inv_rms, &out.act])?;
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+                && crate::kernels::hc::hc_read_up_mix_fast_supported(
+                    up, &out.act, h, g, m,
+                )
+            {
+                crate::kernels::hc::hc_read_up_mix_fast_q8_g4(
+                    ctx,
+                    pass,
+                    up,
+                    &out.act,
+                    hyper,
+                    &hc.norm,
+                    &out.inv_rms,
+                    &out.mixed,
+                    h,
+                    m,
+                    NORM_WEIGHT_BIAS,
+                )?;
+                return pass.level_barrier(&[&out.mixed]);
+            }
             hc_read_up_mix_q8_rows(
                 ctx,
                 pass,
@@ -4334,8 +5056,29 @@ impl Qwen4ExpModel {
                 )?;
                 pass.level_barrier(&[&out.hn, &out.inj])?;
             }
-            project_mat(ctx, pass, &out.hn, &hc.down, &out.down, dequant)?;
-            pass.level_barrier(&[&out.down])?;
+            if let Some((down, _, _)) = hc.gguf_parts()
+                && m > crate::kernels::qwen_gguf::GEMV_MAX_ROWS
+                && !ctx.matrix_units()
+                && ctx.matrix8_bf16()
+                && std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED").is_none()
+                && matches!(
+                    down.ty,
+                    crate::gguf::GgmlType::Q8_0 | crate::gguf::GgmlType::Bf16
+                )
+                && down.cols.is_multiple_of(32)
+                && out.hn.binding().1.is_multiple_of(4)
+                && out.act.binding().1.is_multiple_of(4)
+            {
+                crate::kernels::qwen_gguf::hc_down_silu_prefill_m8(
+                    ctx, pass, &out.hn, down, &out.act, m, inv_g,
+                )?;
+                pass.level_barrier(&[&out.act])?;
+            } else {
+                project_mat(ctx, pass, &out.hn, &hc.down, &out.down, dequant)?;
+                pass.level_barrier(&[&out.down])?;
+                silu_scaled_bf16(ctx, pass, &out.down, &out.act, inv_g)?;
+                pass.level_barrier(&[&out.act])?;
+            }
         } else {
             if let Some(branch) = prev_branch {
                 hc_inject_bf16(ctx, pass, hyper, branch, &out.inj, h, g)?;
@@ -4358,6 +5101,8 @@ impl Qwen4ExpModel {
                 project_mat(ctx, pass, &out.hn, inject, &out.inj, dequant)?;
             }
             pass.level_barrier(&[&out.down, &out.inj])?;
+            silu_scaled_bf16(ctx, pass, &out.down, &out.act, inv_g)?;
+            pass.level_barrier(&[&out.act])?;
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -4383,24 +5128,62 @@ impl Qwen4ExpModel {
                 project_mat(ctx, pass, &out.hn, inject, &out.inj, dequant)?;
             }
             pass.level_barrier(&[&out.down, &out.inj])?;
+            silu_scaled_bf16(ctx, pass, &out.down, &out.act, inv_g)?;
+            pass.level_barrier(&[&out.act])?;
         }
-        silu_scaled_bf16(ctx, pass, &out.down, &out.act, inv_g)?;
-        pass.level_barrier(&[&out.act])?;
+        #[cfg(target_os = "linux")]
+        if m > crate::kernels::qwen_gguf::GEMV_MAX_ROWS
+            && !ctx.matrix_units()
+            && ctx.matrix8_bf16()
+            && std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED").is_none()
+            && let Some((_, up, _)) = hc.gguf_parts()
+            && matches!(
+                up.ty,
+                crate::gguf::GgmlType::Q8_0 | crate::gguf::GgmlType::Bf16
+            )
+            && g <= 4
+            && h.is_multiple_of(32)
+            && up.cols.is_multiple_of(32)
+            && out.act.binding().1.is_multiple_of(4)
+            && out.hn.binding().1.is_multiple_of(4)
+            && out.mixed.binding().1.is_multiple_of(4)
+        {
+            crate::kernels::qwen_gguf::hc_up_mix_prefill_m8(
+                ctx, pass, &out.act, up, &out.hn, &out.mixed, m, h, g,
+            )?;
+            return pass.level_barrier(&[&out.mixed]);
+        }
         #[cfg(target_os = "linux")]
         if m > crate::kernels::qwen_gguf::GEMV_MAX_ROWS
             && ctx.matrix_units()
             && std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED").is_none()
             && let Some((_, up, _)) = hc.gguf_parts()
-            && up.ty == crate::gguf::GgmlType::Bf16
-            && up.row_bytes == up.cols * 2
             && g <= 4
-            && h.is_multiple_of(32)
+            && h.is_multiple_of(64)
             && up.cols.is_multiple_of(16)
         {
-            crate::kernels::qwen_gguf::hc_up_mix_prefill_bf16(
-                ctx, pass, &out.act, up, &out.hn, &out.mixed, m, h, g,
-            )?;
-            return pass.level_barrier(&[&out.mixed]);
+            if up.ty == crate::gguf::GgmlType::Bf16 && up.row_bytes == up.cols * 2 {
+                crate::kernels::qwen_gguf::hc_up_mix_prefill_bf16(
+                    ctx, pass, &out.act, up, &out.hn, &out.mixed, m, h, g,
+                )?;
+                return pass.level_barrier(&[&out.mixed]);
+            }
+            let elems = up.rows.saturating_mul(up.cols);
+            if dequant.dtype() == DType::BF16 && dequant.numel() >= elems {
+                let staged = dequant.view(0, &[up.rows, up.cols])?;
+                crate::kernels::qwen_gguf::dequant_bf16(ctx, pass, up, &staged)?;
+                pass.level_barrier(&[&staged])?;
+                let staged_w = crate::kernels::qwen_gguf::QWeight::new(
+                    staged,
+                    crate::gguf::GgmlType::Bf16,
+                    up.cols,
+                    up.rows,
+                )?;
+                crate::kernels::qwen_gguf::hc_up_mix_prefill_bf16(
+                    ctx, pass, &out.act, &staged_w, &out.hn, &out.mixed, m, h, g,
+                )?;
+                return pass.level_barrier(&[&out.mixed]);
+            }
         }
         project_mat(ctx, pass, &out.act, &hc.up, &out.up, dequant)?;
         pass.level_barrier(&[&out.up])?;
@@ -4487,6 +5270,60 @@ impl Qwen4ExpModel {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn project_branch_out(
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        x: &Tensor,
+        w: &crate::weights::LinearWeights,
+        branch_out: &Tensor,
+        dequant: Option<&Tensor>,
+        m: usize,
+        hc_inject: Option<crate::kernels::qwen_gguf::HcInjectTarget<'_>>,
+    ) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        if let Some(hc) = hc_inject {
+            if let Some(g) = w.gguf()
+                && g.parts.len() == 1
+                && crate::kernels::qwen_gguf::gemv_q8_0_hc_inject_supported(
+                    ctx,
+                    &g.parts[0],
+                    x,
+                    m,
+                    hc.g,
+                )
+            {
+                crate::kernels::qwen_gguf::gemv_q8_0_hc_inject(
+                    ctx,
+                    pass,
+                    x,
+                    &g.parts[0],
+                    hc,
+                    m,
+                )?;
+                return Ok(true);
+            }
+            if std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+                && let Ok(aw) = w.affine()
+                && crate::kernels::skinny::gemm_skinny_quant_hc_inject_supported(
+                    aw, x, m, hc.g,
+                )
+            {
+                crate::kernels::skinny::gemm_skinny_quant_hc_inject(
+                    ctx, pass, x, aw, hc.hyper, hc.inj, m, hc.g,
+                )?;
+                return Ok(true);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = hc_inject;
+        match dequant {
+            Some(dq) => project_mat(ctx, pass, x, w, branch_out, dq)?,
+            None => linear_gemv(ctx, pass, w, x, branch_out)?,
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn gdn_batched(
         &self,
         ctx: &MetalContext,
@@ -4498,7 +5335,8 @@ impl Qwen4ExpModel {
         conv_windows: &[Tensor; 2],
         conv_slot: usize,
         capture: Option<&Capture>,
-    ) -> Result<()> {
+        hc_inject: Option<crate::kernels::qwen_gguf::HcInjectTarget<'_>>,
+    ) -> Result<bool> {
         project_stack_or_slices(
             ctx,
             pass,
@@ -4524,7 +5362,16 @@ impl Qwen4ExpModel {
             conv_slot,
             capture,
         )?;
-        project_mat(ctx, pass, &ps.gdn_gated, &w.out_proj, &ps.branch_out, &s.dequant)
+        Self::project_branch_out(
+            ctx,
+            pass,
+            &ps.gdn_gated,
+            &w.out_proj,
+            &ps.branch_out,
+            Some(&s.dequant),
+            ps.m,
+            hc_inject,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4540,6 +5387,38 @@ impl Qwen4ExpModel {
         capture: Option<&Capture>,
     ) -> Result<()> {
         let cfg = &self.config;
+        #[cfg(target_os = "linux")]
+        let did_fused_verify = crate::kernels::gdn::gdn_verify_conv_gated_fused(
+            ctx,
+            pass,
+            &ps.qkv,
+            &conv_windows[conv_slot],
+            &conv_windows[1 - conv_slot],
+            &w.conv_w,
+            &ps.a,
+            &ps.b,
+            &w.a_log,
+            &w.dt_bias,
+            gdn_state,
+            &ps.z,
+            &w.norm_w,
+            &ps.gdn_gated,
+            self.gdn_scale,
+            cfg.linear_num_key_heads,
+            capture.and_then(|c| c.mid.as_ref()),
+            capture.map(|c| &c.conv_in),
+            cfg.rms_norm_eps,
+            self.gdn_gate,
+        )?;
+        #[cfg(not(target_os = "linux"))]
+        let did_fused_verify = false;
+        if did_fused_verify {
+            return pass.level_barrier(&[
+                &ps.gdn_gated,
+                gdn_state,
+                &conv_windows[1 - conv_slot],
+            ]);
+        }
         if let Some(c) = capture {
             copy_words(ctx, pass, &ps.qkv, &c.conv_in)?;
         }
@@ -4597,7 +5476,8 @@ impl Qwen4ExpModel {
         blk_keys: &Tensor,
         pos: usize,
         rope: Rope<'_>,
-    ) -> Result<()> {
+        hc_inject: Option<crate::kernels::qwen_gguf::HcInjectTarget<'_>>,
+    ) -> Result<bool> {
         self.attn_batched_theta(
             ctx,
             pass,
@@ -4611,6 +5491,7 @@ impl Qwen4ExpModel {
             AttnPos::host(pos),
             self.config.rope_parameters.rope_theta,
             rope,
+            hc_inject,
         )
     }
 
@@ -4634,7 +5515,8 @@ impl Qwen4ExpModel {
         at: AttnPos<'_>,
         theta: f32,
         rope: Rope<'_>,
-    ) -> Result<()> {
+        hc_inject: Option<crate::kernels::qwen_gguf::HcInjectTarget<'_>>,
+    ) -> Result<bool> {
         // GGUF weights: the four projections in as few GEMVs as they allow.
         let grouped = crate::moe_ffn::gguf_project_sets(
             ctx,
@@ -4670,7 +5552,16 @@ impl Qwen4ExpModel {
         self.attn_batched_core(
             ctx, pass, w, ps, k_cache, v_cache, idx_keys, blk_keys, at, theta, rope,
         )?;
-        project_mat(ctx, pass, &ps.attn_gated, &w.o_proj, &ps.branch_out, &s.dequant)
+        Self::project_branch_out(
+            ctx,
+            pass,
+            &ps.attn_gated,
+            &w.o_proj,
+            &ps.branch_out,
+            Some(&s.dequant),
+            ps.m,
+            hc_inject,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4695,100 +5586,239 @@ impl Qwen4ExpModel {
         let idx = &cfg.indexer;
         let (nq, hd) = (cfg.num_attention_heads, cfg.head_dim);
         let pos = at.pos;
-        split_q_gate(ctx, pass, &ps.qg, &ps.q, &ps.gate)?;
-        rmsnorm_bf16(
-            ctx,
-            pass,
-            &ps.k_new,
-            &w.k_norm,
-            &ps.k_new,
-            eps,
-            NORM_WEIGHT_BIAS,
-        )?;
-        // Indexer: queries for this chunk, raw keys into the cache.
-        qsa::qsa_prep_q(
-            ctx,
-            pass,
-            &ps.idx_qk,
-            &w.indexer.q_norm,
-            &ps.idx_q,
-            idx.n_heads,
-            rot,
-            pos,
-            theta,
-            eps,
-            rope,
-        )?;
-        qsa::qsa_scatter_keys(ctx, pass, &ps.idx_qk, idx_keys, idx.n_heads, pos)?;
-        pass.level_barrier(&[&ps.q, &ps.gate, &ps.k_new, &ps.idx_q, idx_keys])?;
-        rmsnorm_bf16(ctx, pass, &ps.q, &w.q_norm, &ps.q, eps, NORM_WEIGHT_BIAS)?;
-        rope_neox(
-            ctx,
-            pass,
-            &ps.k_new,
-            cfg.num_key_value_heads,
-            rot,
-            pos,
-            theta,
-            rope,
-        )?;
-        // Block keys for every block this chunk completes.
         let ratio = idx.compress_ratio;
-        match (pos.arg, at.block) {
-            (Arg::Const(p), _) => {
-                let first_block = p / ratio;
-                let complete = (p + m) / ratio;
-                if complete > first_block {
-                    qsa::qsa_block_keys(
-                        ctx,
-                        pass,
-                        idx_keys,
-                        &w.indexer.k_norm,
-                        blk_keys,
-                        ratio,
-                        first_block,
-                        complete - first_block,
-                        rot,
-                        theta,
-                        eps,
-                        rope,
+        #[cfg(target_os = "linux")]
+        let fused_qk = hd == 256
+            && m <= 65535
+            && ctx.max_workgroup_invocations() >= 256
+            && matches!(rope, Rope::Delta(_))
+            && std::env::var_os("LILY_FUSED_QK_ROWS").is_none_or(|v| v != "0");
+        #[cfg(not(target_os = "linux"))]
+        let fused_qk = false;
+        if fused_qk {
+            #[cfg(target_os = "linux")]
+            let did_fused_all = if let Rope::Delta(delta) = rope {
+                crate::kernels::attention::attn_qkv_qsa_prep_q8(
+                    ctx,
+                    pass,
+                    &ps.qg,
+                    &w.q_norm,
+                    &ps.q,
+                    &ps.gate,
+                    &ps.k_new,
+                    &w.k_norm,
+                    k_cache,
+                    &ps.v_new,
+                    v_cache,
+                    &ps.idx_qk,
+                    &w.indexer.q_norm,
+                    &ps.idx_q,
+                    idx_keys,
+                    nq,
+                    idx.n_heads,
+                    rot,
+                    pos,
+                    m,
+                    theta,
+                    eps,
+                    delta,
+                )?
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "linux"))]
+            let did_fused_all = false;
+            if !did_fused_all {
+                #[cfg(target_os = "linux")]
+                if let Rope::Delta(delta) = rope {
+                    q_norm_rope_split_rows(
+                        ctx, pass, &ps.qg, &w.q_norm, &ps.q, &ps.gate, rot, pos, theta,
+                        eps, delta,
+                    )?;
+                    k_norm_rope_scatter_rows(
+                        ctx, pass, &ps.k_new, &w.k_norm, k_cache, rot, pos, theta, eps,
+                        delta,
                     )?;
                 }
+                scatter_kv(ctx, pass, v_cache, &ps.v_new, pos)?;
+                qsa::qsa_prep_q(
+                    ctx,
+                    pass,
+                    &ps.idx_qk,
+                    &w.indexer.q_norm,
+                    &ps.idx_q,
+                    idx.n_heads,
+                    rot,
+                    pos,
+                    theta,
+                    eps,
+                    rope,
+                )?;
+                qsa::qsa_scatter_keys(
+                    ctx,
+                    pass,
+                    &ps.idx_qk,
+                    idx_keys,
+                    idx.n_heads,
+                    pos,
+                )?;
             }
-            (Arg::Gpu(_), Some((block, count))) => {
-                // The GPU decided whether this row completes a block; the
-                // dispatch is sized for one block and gated by its count word.
-                ensure!(
-                    m == 1 && pos.max - pos.min < ratio,
-                    "a GPU-supplied position needs a single row within one indexer block"
-                );
-                let first_min = pos.min / ratio;
-                if (pos.max + 1) / ratio > first_min {
-                    qsa::qsa_block_keys(
-                        ctx,
-                        pass,
-                        idx_keys,
-                        &w.indexer.k_norm,
-                        blk_keys,
-                        ratio,
-                        Pos::gpu(block, first_min, pos.max / ratio),
-                        Pos::gpu(count, 0, 1),
-                        rot,
-                        theta,
-                        eps,
-                        rope,
-                    )?;
+            pass.level_barrier(&[
+                &ps.q,
+                &ps.gate,
+                &k_cache.values,
+                &v_cache.values,
+                &ps.idx_q,
+                idx_keys,
+            ])?;
+            let mut wrote_blocks = false;
+            match (pos.arg, at.block) {
+                (Arg::Const(p), _) => {
+                    let first_block = p / ratio;
+                    let complete = (p + m) / ratio;
+                    if complete > first_block {
+                        qsa::qsa_block_keys(
+                            ctx,
+                            pass,
+                            idx_keys,
+                            &w.indexer.k_norm,
+                            blk_keys,
+                            ratio,
+                            first_block,
+                            complete - first_block,
+                            rot,
+                            theta,
+                            eps,
+                            rope,
+                        )?;
+                        wrote_blocks = true;
+                    }
+                }
+                (Arg::Gpu(_), Some((block, count))) => {
+                    ensure!(m == 1, "a GPU-supplied position needs a single row");
+                    let first_min = pos.min / ratio;
+                    let completed_end = (pos.max + 1) / ratio;
+                    if completed_end > first_min {
+                        qsa::qsa_block_keys(
+                            ctx,
+                            pass,
+                            idx_keys,
+                            &w.indexer.k_norm,
+                            blk_keys,
+                            ratio,
+                            Pos::gpu(block, first_min, completed_end - 1),
+                            Pos::gpu(count, 0, 1),
+                            rot,
+                            theta,
+                            eps,
+                            rope,
+                        )?;
+                        wrote_blocks = true;
+                    }
+                }
+                (Arg::Gpu(_), None) => {
+                    anyhow::bail!("a GPU-supplied position needs its block words")
                 }
             }
-            (Arg::Gpu(_), None) => {
-                anyhow::bail!("a GPU-supplied position needs its block words")
+            if wrote_blocks {
+                pass.level_barrier(&[blk_keys])?;
             }
+        } else {
+            split_q_gate(ctx, pass, &ps.qg, &ps.q, &ps.gate)?;
+            rmsnorm_bf16(
+                ctx,
+                pass,
+                &ps.k_new,
+                &w.k_norm,
+                &ps.k_new,
+                eps,
+                NORM_WEIGHT_BIAS,
+            )?;
+            // Indexer: queries for this chunk, raw keys into the cache.
+            qsa::qsa_prep_q(
+                ctx,
+                pass,
+                &ps.idx_qk,
+                &w.indexer.q_norm,
+                &ps.idx_q,
+                idx.n_heads,
+                rot,
+                pos,
+                theta,
+                eps,
+                rope,
+            )?;
+            qsa::qsa_scatter_keys(ctx, pass, &ps.idx_qk, idx_keys, idx.n_heads, pos)?;
+            pass.level_barrier(&[&ps.q, &ps.gate, &ps.k_new, &ps.idx_q, idx_keys])?;
+            rmsnorm_bf16(ctx, pass, &ps.q, &w.q_norm, &ps.q, eps, NORM_WEIGHT_BIAS)?;
+            rope_neox(
+                ctx,
+                pass,
+                &ps.k_new,
+                cfg.num_key_value_heads,
+                rot,
+                pos,
+                theta,
+                rope,
+            )?;
+            // Block keys for every block this chunk completes.
+            match (pos.arg, at.block) {
+                (Arg::Const(p), _) => {
+                    let first_block = p / ratio;
+                    let complete = (p + m) / ratio;
+                    if complete > first_block {
+                        qsa::qsa_block_keys(
+                            ctx,
+                            pass,
+                            idx_keys,
+                            &w.indexer.k_norm,
+                            blk_keys,
+                            ratio,
+                            first_block,
+                            complete - first_block,
+                            rot,
+                            theta,
+                            eps,
+                            rope,
+                        )?;
+                    }
+                }
+                (Arg::Gpu(_), Some((block, count))) => {
+                    // The GPU decided whether this single row completes a block;
+                    // regardless of how many blocks [pos.min, pos.max] spans (e.g.
+                    // deeper speculative chains with drafts >= ratio), one row
+                    // completes at most one block and the dispatch is gated by
+                    // `count` (0 or 1).
+                    ensure!(m == 1, "a GPU-supplied position needs a single row");
+                    let first_min = pos.min / ratio;
+                    let completed_end = (pos.max + 1) / ratio;
+                    if completed_end > first_min {
+                        qsa::qsa_block_keys(
+                            ctx,
+                            pass,
+                            idx_keys,
+                            &w.indexer.k_norm,
+                            blk_keys,
+                            ratio,
+                            Pos::gpu(block, first_min, completed_end - 1),
+                            Pos::gpu(count, 0, 1),
+                            rot,
+                            theta,
+                            eps,
+                            rope,
+                        )?;
+                    }
+                }
+                (Arg::Gpu(_), None) => {
+                    anyhow::bail!("a GPU-supplied position needs its block words")
+                }
+            }
+            pass.level_barrier(&[&ps.q, &ps.k_new, blk_keys])?;
+            rope_neox(ctx, pass, &ps.q, nq, rot, pos, theta, rope)?;
+            scatter_kv(ctx, pass, k_cache, &ps.k_new, pos)?;
+            scatter_kv(ctx, pass, v_cache, &ps.v_new, pos)?;
+            pass.level_barrier(&[&ps.q, &k_cache.values, &v_cache.values])?;
         }
-        pass.level_barrier(&[&ps.q, &ps.k_new, blk_keys])?;
-        rope_neox(ctx, pass, &ps.q, nq, rot, pos, theta, rope)?;
-        scatter_kv(ctx, pass, k_cache, &ps.k_new, pos)?;
-        scatter_kv(ctx, pass, v_cache, &ps.v_new, pos)?;
-        pass.level_barrier(&[&ps.q, &k_cache.values, &v_cache.values])?;
         // The caches the dense kernel reads for a window of `len` rows: the
         // bf16 caches themselves, or a q8 cache's window staged as bf16 (the
         // tensor-op kernel takes bf16 device tensors only).
@@ -4834,11 +5864,49 @@ impl Qwen4ExpModel {
                 sdpa_prefill(ctx, pass, q, k, v, out, pos, self.attn_scale)
             };
 
+        let try_dense_split_q8 = |q: &Tensor, out: &Tensor| -> Result<bool> {
+            #[cfg(target_os = "linux")]
+            {
+                let q_rows = q.shape()[0];
+                if !ctx.matrix_units()
+                    && m <= SDPA_ROWS_SPLIT_MAX_ROWS
+                    && k_cache.scales.is_some()
+                    && q_rows <= SDPA_ROWS_SPLIT_MAX_ROWS
+                    && 32 * (nq / cfg.num_key_value_heads)
+                        <= ctx.max_workgroup_invocations()
+                    && ps.attn_rows_split.numel()
+                        >= sdpa_rows_split_q8_scratch_numel(
+                            q_rows,
+                            nq,
+                            hd,
+                            pos.max + q_rows,
+                        )
+                {
+                    sdpa_rows_split_q8(
+                        ctx,
+                        pass,
+                        q,
+                        k_cache,
+                        v_cache,
+                        out,
+                        pos,
+                        self.attn_scale,
+                        &ps.attn_rows_split,
+                    )?;
+                    return Ok(true);
+                }
+            }
+            let _ = (q, out);
+            Ok(false)
+        };
+
         if pos.max + m <= idx.dense_limit() {
             // Every query sees at most the budget: the selection is the whole
             // causal window, so the dense kernel is exact.
-            let (k_dense, v_dense) = dense_kv(pos.max + m)?;
-            dense_attn(&ps.q, k_dense, v_dense, &ps.attn_o)?;
+            if !try_dense_split_q8(&ps.q, &ps.attn_o)? {
+                let (k_dense, v_dense) = dense_kv(pos.max + m)?;
+                dense_attn(&ps.q, k_dense, v_dense, &ps.attn_o)?;
+            }
         } else {
             // Rows whose causal window still fits the budget select every
             // visible block, so the dense kernel is exact for them: the
@@ -4859,7 +5927,7 @@ impl Qwen4ExpModel {
             // verify/draft batches (`SparseAttnRoute::Split`) read Q8 directly and
             // must not pay the staging cost.
             let stage_sparse_bf16 = cfg!(target_os = "linux")
-                && ctx.matrix_units()
+                && (ctx.matrix_units() || qsa::qsa_attention_m8_supported(ctx))
                 && will_use_query
                 && ps
                     .kv_staging
@@ -4871,12 +5939,15 @@ impl Qwen4ExpModel {
             if dense_rows > 0 {
                 let q = ps.q.view(0, &[dense_rows, nq, hd])?;
                 let out = ps.attn_o.view(0, &[dense_rows, nq, hd])?;
-                let (k_dense, v_dense) = match staged_kv {
-                    Some(kv) => kv,
-                    None => dense_kv(pos.max + dense_rows)?,
-                };
-                dense_attn(&q, k_dense, v_dense, &out)?;
+                if staged_kv.is_some() || !try_dense_split_q8(&q, &out)? {
+                    let (k_dense, v_dense) = match staged_kv {
+                        Some(kv) => kv,
+                        None => dense_kv(pos.max + dense_rows)?,
+                    };
+                    dense_attn(&q, k_dense, v_dense, &out)?;
+                }
             }
+            let mut gated_in_place = false;
             let qb_cap = ps.qsa.n_sel.numel();
             for q0 in (dense_rows..m).step_by(qb_cap) {
                 let qb = qb_cap.min(m - q0);
@@ -4914,6 +5985,27 @@ impl Qwen4ExpModel {
                 )?;
                 pass.level_barrier(&[&ps.qsa.sel, &ps.qsa.n_sel])?;
                 match ps.qsa.route.for_rows(qb) {
+                    SparseAttnRoute::Split if dense_rows == 0 && qb == m => {
+                        qsa::qsa_attention_bf16_gated(
+                            ctx,
+                            pass,
+                            &q,
+                            k_cache,
+                            v_cache,
+                            &ps.qsa.sel,
+                            &ps.qsa.n_sel,
+                            &ps.gate,
+                            &ps.attn_gated,
+                            &out,
+                            &ps.qsa.split_scratch(),
+                            qb,
+                            idx.block_topk(),
+                            idx.compress_ratio,
+                            base,
+                            self.attn_scale,
+                        )?;
+                        gated_in_place = true;
+                    }
                     SparseAttnRoute::Split => qsa::qsa_attention(
                         ctx,
                         pass,
@@ -4946,6 +6038,27 @@ impl Qwen4ExpModel {
                             base,
                             self.attn_scale,
                         )?,
+                        None if !ctx.matrix_units()
+                            && k_cache.scales.is_some()
+                            && !ctx.shader_int8() =>
+                        {
+                            qsa::qsa_attention(
+                                ctx,
+                                pass,
+                                &q,
+                                k_cache,
+                                v_cache,
+                                &ps.qsa.sel,
+                                &ps.qsa.n_sel,
+                                &out,
+                                &ps.qsa.split_scratch(),
+                                qb,
+                                idx.block_topk(),
+                                idx.compress_ratio,
+                                base,
+                                self.attn_scale,
+                            )?
+                        }
                         None => qsa::qsa_attention_query(
                             ctx,
                             pass,
@@ -4964,7 +6077,12 @@ impl Qwen4ExpModel {
                     },
                 }
                 // The next sub-batch reuses the score and selection scratch.
-                pass.level_barrier(&[&out])?;
+                if q0 + qb < m {
+                    pass.level_barrier(&[&out])?;
+                }
+            }
+            if gated_in_place {
+                return pass.level_barrier(&[&ps.attn_gated]);
             }
         }
         pass.level_barrier(&[&ps.attn_o])?;
@@ -5101,15 +6219,40 @@ impl Qwen4ExpModel {
             anyhow::bail!("draft head state is not attention")
         };
         self.hc_read_batched(ctx, pass, &mtp.layer.attn_hc, hyper, s, ps)?;
-        self.attn_batched_theta(
+        let mtp_fuse = ps.m <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE;
+        let mtp_hc = mtp_fuse.then_some(crate::kernels::qwen_gguf::HcInjectTarget {
+            hyper,
+            inj: &ps.hc.inj,
+            g,
+        });
+        let attn_injected = self.attn_batched_theta(
             ctx, pass, w, s, ps, k_cache, v_cache, idx_keys, blk_keys, pos0, theta,
-            rope,
+            rope, mtp_hc,
         )?;
-        pass.level_barrier(&[&ps.branch_out])?;
-        hc_inject_bf16(ctx, pass, hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
-        pass.level_barrier(&[hyper])?;
-        self.hc_read_batched(ctx, pass, &mtp.layer.mlp_hc, hyper, s, ps)?;
-        prefill_moe(
+        if attn_injected {
+            pass.level_barrier(&[hyper])?;
+            self.hc_read_batched_after(
+                ctx,
+                pass,
+                &mtp.layer.mlp_hc,
+                hyper,
+                s,
+                ps,
+                false,
+            )?;
+        } else {
+            pass.level_barrier(&[&ps.branch_out])?;
+            self.hc_read_batched_after(
+                ctx,
+                pass,
+                &mtp.layer.mlp_hc,
+                hyper,
+                s,
+                ps,
+                true,
+            )?;
+        }
+        let moe_injected = prefill_moe(
             ctx,
             pass,
             &moe_dims(cfg),
@@ -5122,12 +6265,17 @@ impl Qwen4ExpModel {
                 mlp_up: &ps.mlp_up,
                 mlp_act: &ps.mlp_act,
                 dequant: &s.dequant,
+                hc_inject: mtp_hc,
             },
             &ps.moe,
         )?;
-        pass.level_barrier(&[&ps.branch_out])?;
-        hc_inject_bf16(ctx, pass, hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
-        pass.level_barrier(&[hyper])
+        if moe_injected {
+            pass.level_barrier(&[hyper])
+        } else {
+            pass.level_barrier(&[&ps.branch_out])?;
+            hc_inject_bf16(ctx, pass, hyper, &ps.branch_out, &ps.hc.inj, h, g)?;
+            pass.level_barrier(&[hyper])
+        }
     }
 
     /// The draft head's RoPE base (its own when the config declares one).
@@ -5391,6 +6539,7 @@ impl Qwen4ExpModel {
         hc_broadcast_bf16(ctx, pass, &s.x, &s.hyper, h, g)?;
         pass.level_barrier(&[&s.hyper])?;
 
+        let mut pending_inject = false;
         for (layer_index, (layer, lstate)) in
             self.weights.layers.iter().zip(state.layers.iter()).enumerate()
         {
@@ -5408,45 +6557,94 @@ impl Qwen4ExpModel {
                 }
             }
 
-            self.hc_read_decode(ctx, pass, &layer.attn_hc, s)?;
-            match (&layer.mixer, lstate) {
-                (Mixer::Gdn(w), LayerState::Gdn { state, conv_windows }) => {
-                    self.gdn_decode_branch(
+            self.hc_read_decode_after(ctx, pass, &layer.attn_hc, s, pending_inject)?;
+            pending_inject = false;
+            if let (Some(df), Some(dsc)) = (&self.weights.dflash2, &s.dflash2)
+                && let Some(tap) = df.config.tap_index_at_layer_entry(layer_index)
+            {
+                crate::kernels::dflash2::pack_aux_bf16(
+                    ctx,
+                    pass,
+                    &s.hc.mixed,
+                    &dsc.aux_verify,
+                    h,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    0,
+                    1,
+                )?;
+            }
+            let decode_hc = (!crate::ablate::on(crate::ablate::Group::Inject))
+                .then_some(crate::kernels::qwen_gguf::HcInjectTarget {
+                    hyper: &s.hyper,
+                    inj: &s.hc.inj,
+                    g,
+                });
+            let mixer_injected = match (&layer.mixer, lstate) {
+                (Mixer::Gdn(w), LayerState::Gdn { state, conv_windows }) => self
+                    .gdn_decode_branch(
                         ctx,
                         pass,
                         w,
                         s,
                         state,
                         &conv_windows[conv_slot],
-                    )?;
-                }
+                        decode_hc,
+                    )?,
                 (
                     Mixer::Attn(w),
                     LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
-                ) => {
-                    self.attn_decode_branch(
+                ) => self.attn_decode_branch(
+                    ctx,
+                    pass,
+                    w,
+                    s,
+                    k_cache,
+                    v_cache,
+                    idx_keys,
+                    blk_keys,
+                    state.pos,
+                    state.rope_delta,
+                    decode_hc,
+                )?,
+                _ => anyhow::bail!("layer/state kind mismatch"),
+            };
+            let defer_attn_inject = if mixer_injected {
+                pass.level_barrier(&[&s.hyper])?;
+                false
+            } else {
+                pass.level_barrier(&[&s.branch_out])?;
+                let defer = !crate::ablate::on(crate::ablate::Group::Inject)
+                    && !crate::ablate::on(crate::ablate::Group::Hc)
+                    && self.hc_read_fast_supported(
+                        ctx,
+                        &layer.mlp_hc,
+                        &s.hyper,
+                        &s.hc,
+                        Some(&s.branch_out),
+                    );
+                if !defer && !crate::ablate::on(crate::ablate::Group::Inject) {
+                    hc_inject_bf16(
                         ctx,
                         pass,
-                        w,
-                        s,
-                        k_cache,
-                        v_cache,
-                        idx_keys,
-                        blk_keys,
-                        state.pos,
-                        state.rope_delta,
+                        &s.hyper,
+                        &s.branch_out,
+                        &s.hc.inj,
+                        h,
+                        g,
                     )?;
+                    pass.level_barrier(&[&s.hyper])?;
                 }
-                _ => anyhow::bail!("layer/state kind mismatch"),
-            }
-            pass.level_barrier(&[&s.branch_out])?;
-            if !crate::ablate::on(crate::ablate::Group::Inject) {
-                hc_inject_bf16(ctx, pass, &s.hyper, &s.branch_out, &s.hc.inj, h, g)?;
-                pass.level_barrier(&[&s.hyper])?;
-            }
+                defer
+            };
 
-            self.hc_read_decode(ctx, pass, &layer.mlp_hc, s)?;
-            decode_moe(
+            self.hc_read_decode_after(ctx, pass, &layer.mlp_hc, s, defer_attn_inject)?;
+            let moe_hc = (s.expert_pred.is_none()
+                && s.expert_log.is_none()
+                && s.trunk_log.is_none())
+            .then_some(decode_hc)
+            .flatten();
+            let moe_injected = decode_moe(
                 ctx,
                 pass,
                 &moe_dims(cfg),
@@ -5458,39 +6656,121 @@ impl Qwen4ExpModel {
                     mlp_gate: &s.mlp_gate,
                     mlp_up: &s.mlp_up,
                     mlp_act: &s.mlp_act,
+                    hc_inject: moe_hc,
                 },
                 &s.moe,
             )?;
-            pass.level_barrier(&[&s.branch_out])?;
-            self.encode_read_check(
-                ctx,
-                pass,
-                s,
-                layer_index,
-                &s.hyper,
-                state.pos,
-                1,
-                true,
-            )?;
-            if !crate::ablate::on(crate::ablate::Group::Inject) {
-                hc_inject_bf16(ctx, pass, &s.hyper, &s.branch_out, &s.hc.inj, h, g)?;
+            let hc_mean_tap = s.dflash2.as_ref().and_then(|dsc| {
+                self.weights.dflash2.as_ref().and_then(|df| {
+                    df.config
+                        .tap_index_at_layer_exit(layer_index)
+                        .map(|tap| (df, dsc, tap))
+                })
+            });
+            if moe_injected {
                 pass.level_barrier(&[&s.hyper])?;
+                if let Some((df, dsc, tap)) = hc_mean_tap {
+                    crate::kernels::dflash2::pack_aux_hc_mean_bf16(
+                        ctx,
+                        pass,
+                        &s.hyper,
+                        &dsc.aux_verify,
+                        h,
+                        g,
+                        df.config.target_layer_ids.len(),
+                        tap,
+                        0,
+                        1,
+                    )?;
+                    pass.level_barrier(&[&dsc.aux_verify])?;
+                }
+            } else {
+                pass.level_barrier(&[&s.branch_out])?;
+                self.encode_read_check(
+                    ctx,
+                    pass,
+                    s,
+                    layer_index,
+                    &s.hyper,
+                    state.pos,
+                    1,
+                    true,
+                )?;
+                let next_hc = if layer_index + 1 < self.weights.layers.len() {
+                    self.weights.layers[layer_index + 1]
+                        .ple
+                        .is_none()
+                        .then_some(&self.weights.layers[layer_index + 1].attn_hc)
+                } else {
+                    Some(&self.weights.final_mixer)
+                };
+                let defer_mlp_inject = !crate::ablate::on(crate::ablate::Group::Inject)
+                    && !crate::ablate::on(crate::ablate::Group::Hc)
+                    && s.expert_log.is_none()
+                    && s.trunk_log.is_none()
+                    && hc_mean_tap.is_none()
+                    && next_hc.is_some_and(|hc| {
+                        self.hc_read_fast_supported(
+                            ctx,
+                            hc,
+                            &s.hyper,
+                            &s.hc,
+                            Some(&s.branch_out),
+                        )
+                    });
+                if defer_mlp_inject {
+                    pending_inject = true;
+                } else {
+                    if !crate::ablate::on(crate::ablate::Group::Inject) {
+                        hc_inject_bf16(
+                            ctx,
+                            pass,
+                            &s.hyper,
+                            &s.branch_out,
+                            &s.hc.inj,
+                            h,
+                            g,
+                        )?;
+                        pass.level_barrier(&[&s.hyper])?;
+                    }
+                    if let Some((df, dsc, tap)) = hc_mean_tap {
+                        crate::kernels::dflash2::pack_aux_hc_mean_bf16(
+                            ctx,
+                            pass,
+                            &s.hyper,
+                            &dsc.aux_verify,
+                            h,
+                            g,
+                            df.config.target_layer_ids.len(),
+                            tap,
+                            0,
+                            1,
+                        )?;
+                        pass.level_barrier(&[&dsc.aux_verify])?;
+                    }
+                    self.encode_routing_log(
+                        ctx,
+                        pass,
+                        s,
+                        layer_index,
+                        &s.hc.mixed,
+                        &s.hyper,
+                        &s.moe.indices,
+                        state.pos,
+                        1,
+                        true,
+                    )?;
+                }
             }
-            self.encode_routing_log(
-                ctx,
-                pass,
-                s,
-                layer_index,
-                &s.hc.mixed,
-                &s.hyper,
-                &s.moe.indices,
-                state.pos,
-                1,
-                true,
-            )?;
         }
 
-        self.hc_read_decode(ctx, pass, &self.weights.final_mixer, s)?;
+        self.hc_read_decode_after(
+            ctx,
+            pass,
+            &self.weights.final_mixer,
+            s,
+            pending_inject,
+        )?;
         if !crate::ablate::on(crate::ablate::Group::Head) {
             linear_gemv(ctx, pass, &self.weights.lm_head, &s.hc.mixed, &s.logits)?;
             pass.level_barrier(&[&s.logits])?;
@@ -5498,6 +6778,28 @@ impl Qwen4ExpModel {
         let out = s.next_token.view(slot_out, &[1])?;
         sample_f32(ctx, pass, &s.logits, &s.sampler, draw.params, draw.step, &out)?;
         pass.level_barrier(&[&s.next_token])?;
+        if let (Some(df), Some(dst), Some(dsc)) =
+            (&self.weights.dflash2, &state.dflash2, &s.dflash2)
+        {
+            // Plain decode does not update `blk.40` MTP's caches, so disable
+            // hybrid fallback to MTP on this state until reset/restored cleanly.
+            if let Some(h) = &state.hybrid {
+                h.invalidate_mtp();
+            }
+            pass.level_barrier(&[&dsc.aux_verify])?;
+            df.materialize_ctx(
+                ctx,
+                pass,
+                dst,
+                dsc,
+                &dsc.aux_verify,
+                1,
+                Arg::Const(1),
+                state.pos,
+                0,
+                &s.dequant,
+            )?;
+        }
         s.sync.signal_done(pass)
     }
 
@@ -5507,6 +6809,37 @@ impl Qwen4ExpModel {
     /// normalized stream in f32 where the batched path rounds it to bf16, so
     /// the two differ at bf16 rounding level. Leaves `mixed`/`inj` ordered
     /// for the caller.
+    fn hc_read_fast_supported(
+        &self,
+        ctx: &MetalContext,
+        hc: &HcWeights,
+        hyper: &Tensor,
+        out: &HcScratch,
+        prev_branch: Option<&Tensor>,
+    ) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let cfg = &self.config;
+            let (h, g) = (cfg.hidden_size, cfg.hc_count);
+            if let Some((down, up, inject)) = hc.gguf_parts()
+                && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+            {
+                return crate::kernels::qwen_gguf::hc_read_fast_supports(
+                    ctx, down, up, inject, h, g,
+                ) && hyper.binding().1.is_multiple_of(16)
+                    && hc.norm.binding().1.is_multiple_of(16)
+                    && out.hn.binding().1.is_multiple_of(16)
+                    && prev_branch.is_none_or(|b| b.binding().1.is_multiple_of(16));
+            }
+            false
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (ctx, hc, hyper, out, prev_branch);
+            false
+        }
+    }
+
     fn hc_read_decode(
         &self,
         ctx: &MetalContext,
@@ -5514,8 +6847,57 @@ impl Qwen4ExpModel {
         hc: &HcWeights,
         s: &Scratch,
     ) -> Result<()> {
+        self.hc_read_decode_after(ctx, pass, hc, s, false)
+    }
+
+    fn hc_read_decode_after(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        hc: &HcWeights,
+        s: &Scratch,
+        inject_branch: bool,
+    ) -> Result<()> {
         if crate::ablate::on(crate::ablate::Group::Hc) {
             return Ok(());
+        }
+        let prev = if inject_branch { Some(&s.branch_out) } else { None };
+        #[cfg(target_os = "linux")]
+        if self.hc_read_fast_supported(ctx, hc, &s.hyper, &s.hc, prev) {
+            let cfg = &self.config;
+            let (down, up, inject) = hc.gguf_parts().unwrap();
+            crate::kernels::qwen_gguf::hc_read_fast_q8_0(
+                ctx,
+                pass,
+                &s.hyper,
+                prev,
+                &hc.norm,
+                down,
+                inject,
+                up,
+                &s.hc.hn,
+                &s.hc.act,
+                &s.hc.inj,
+                &s.hc.mixed,
+                cfg.hidden_size,
+                cfg.hc_count,
+                cfg.rms_norm_eps,
+                NORM_WEIGHT_BIAS,
+                1,
+            )?;
+            return pass.level_barrier(&[&s.hc.mixed]);
+        }
+        if let Some(branch) = prev {
+            hc_inject_bf16(
+                ctx,
+                pass,
+                &s.hyper,
+                branch,
+                &s.hc.inj,
+                self.config.hidden_size,
+                self.config.hc_count,
+            )?;
+            pass.level_barrier(&[&s.hyper])?;
         }
         self.hc_read_one(ctx, pass, hc, &s.hyper, &s.hc)
     }
@@ -5638,6 +7020,25 @@ impl Qwen4ExpModel {
             &[(&w.key_proj, &p.key), (&w.value_proj, &p.value)],
         )?;
         pass.level_barrier(&[&p.key, &p.value])?;
+        if ple::ple_decode_fused_step(
+            ctx,
+            pass,
+            &p.key,
+            &w.norm_key,
+            &p.query_n,
+            &p.value,
+            &w.norm_conv,
+            &pst.conv_windows[conv_slot],
+            &w.conv_w,
+            &s.hyper,
+            h,
+            g,
+            ple.ngram_size,
+            eps,
+            NORM_WEIGHT_BIAS,
+        )? {
+            return pass.level_barrier(&[&s.hyper, &pst.conv_windows[conv_slot]]);
+        }
         rmsnorm_grouped_bf16(
             ctx,
             pass,
@@ -5679,6 +7080,7 @@ impl Qwen4ExpModel {
         pass.level_barrier(&[&s.hyper, &pst.conv_windows[conv_slot]])
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gdn_decode_branch(
         &self,
         ctx: &MetalContext,
@@ -5687,20 +7089,22 @@ impl Qwen4ExpModel {
         s: &Scratch,
         gdn_state: &Tensor,
         conv_window: &Tensor,
-    ) -> Result<()> {
+        hc_inject: Option<crate::kernels::qwen_gguf::HcInjectTarget<'_>>,
+    ) -> Result<bool> {
         if !crate::ablate::on(crate::ablate::Group::GdnProj) {
             linear_gemv(ctx, pass, &w.in_proj, &s.hc.mixed, &s.gdn_in)?;
             pass.level_barrier(&[&s.gdn_in])?;
         }
         if crate::ablate::on(crate::ablate::Group::GdnStep) {
-            return Ok(());
+            return Ok(false);
         }
-        conv1d_step(ctx, pass, conv_window, &s.qkv, &w.conv_w, &s.qkv_conv)?;
-        pass.level_barrier(&[&s.qkv_conv, conv_window])?;
-        gdn_step_gated_fused(
+        #[cfg(target_os = "linux")]
+        let did_fused_step = crate::kernels::gdn::gdn_step_conv_gated_fused(
             ctx,
             pass,
-            &s.qkv_conv,
+            &s.qkv,
+            conv_window,
+            &w.conv_w,
             &s.a,
             &s.b,
             &w.a_log,
@@ -5714,11 +7118,45 @@ impl Qwen4ExpModel {
             self.config.rms_norm_eps,
             self.gdn_gate,
         )?;
-        pass.level_barrier(&[&s.gdn_gated, gdn_state])?;
-        if crate::ablate::on(crate::ablate::Group::GdnProj) {
-            return Ok(());
+        #[cfg(not(target_os = "linux"))]
+        let did_fused_step = false;
+        if did_fused_step {
+            pass.level_barrier(&[&s.gdn_gated, gdn_state, conv_window])?;
+        } else {
+            conv1d_step(ctx, pass, conv_window, &s.qkv, &w.conv_w, &s.qkv_conv)?;
+            pass.level_barrier(&[&s.qkv_conv, conv_window])?;
+            gdn_step_gated_fused(
+                ctx,
+                pass,
+                &s.qkv_conv,
+                &s.a,
+                &s.b,
+                &w.a_log,
+                &w.dt_bias,
+                gdn_state,
+                &s.z,
+                &w.norm_w,
+                &s.gdn_gated,
+                self.gdn_scale,
+                self.config.linear_num_key_heads,
+                self.config.rms_norm_eps,
+                self.gdn_gate,
+            )?;
+            pass.level_barrier(&[&s.gdn_gated, gdn_state])?;
         }
-        linear_gemv(ctx, pass, &w.out_proj, &s.gdn_gated, &s.branch_out)
+        if crate::ablate::on(crate::ablate::Group::GdnProj) {
+            return Ok(false);
+        }
+        Self::project_branch_out(
+            ctx,
+            pass,
+            &s.gdn_gated,
+            &w.out_proj,
+            &s.branch_out,
+            None,
+            1,
+            hc_inject,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5734,7 +7172,8 @@ impl Qwen4ExpModel {
         blk_keys: &Tensor,
         pos: usize,
         rope_delta: i64,
-    ) -> Result<()> {
+        hc_inject: Option<crate::kernels::qwen_gguf::HcInjectTarget<'_>>,
+    ) -> Result<bool> {
         let cfg = &self.config;
         let eps = cfg.rms_norm_eps;
         let rot = cfg.rotary_dim();
@@ -5750,7 +7189,7 @@ impl Qwen4ExpModel {
         );
 
         if crate::ablate::on(crate::ablate::Group::Attn) {
-            return Ok(());
+            return Ok(false);
         }
         linear_gemv_sets(
             ctx,
@@ -5759,28 +7198,59 @@ impl Qwen4ExpModel {
             &[(&w.qkv_proj, &s.attn_qkv), (&w.indexer.qk_proj, &s.idx_qk)],
         )?;
         pass.level_barrier(&[&s.attn_qkv, &s.idx_qk])?;
-        q_norm_rope_split_decode(
-            ctx, pass, &s.qg, &w.q_norm, &s.q, &s.gate, rot, pos, theta, eps,
-            rope_delta,
-        )?;
-        k_norm_rope_scatter_decode(
-            ctx, pass, &s.k_new, &w.k_norm, k_cache, rot, pos, theta, eps, rope_delta,
-        )?;
-        scatter_kv(ctx, pass, v_cache, &s.v_new, pos)?;
-        qsa::qsa_prep_q(
+        #[cfg(target_os = "linux")]
+        let did_fused_prep = crate::kernels::attention::attn_qkv_qsa_prep_q8(
             ctx,
             pass,
+            &s.qg,
+            &w.q_norm,
+            &s.q,
+            &s.gate,
+            &s.k_new,
+            &w.k_norm,
+            k_cache,
+            &s.v_new,
+            v_cache,
             &s.idx_qk,
             &w.indexer.q_norm,
             &s.idx_q,
+            idx_keys,
+            cfg.num_attention_heads,
             idx.n_heads,
             rot,
             pos,
+            1,
             theta,
             eps,
-            Rope::Delta(rope_delta),
+            rope_delta,
         )?;
-        qsa::qsa_scatter_keys(ctx, pass, &s.idx_qk, idx_keys, idx.n_heads, pos)?;
+        #[cfg(not(target_os = "linux"))]
+        let did_fused_prep = false;
+        if !did_fused_prep {
+            q_norm_rope_split_decode(
+                ctx, pass, &s.qg, &w.q_norm, &s.q, &s.gate, rot, pos, theta, eps,
+                rope_delta,
+            )?;
+            k_norm_rope_scatter_decode(
+                ctx, pass, &s.k_new, &w.k_norm, k_cache, rot, pos, theta, eps,
+                rope_delta,
+            )?;
+            scatter_kv(ctx, pass, v_cache, &s.v_new, pos)?;
+            qsa::qsa_prep_q(
+                ctx,
+                pass,
+                &s.idx_qk,
+                &w.indexer.q_norm,
+                &s.idx_q,
+                idx.n_heads,
+                rot,
+                pos,
+                theta,
+                eps,
+                Rope::Delta(rope_delta),
+            )?;
+            qsa::qsa_scatter_keys(ctx, pass, &s.idx_qk, idx_keys, idx.n_heads, pos)?;
+        }
         pass.level_barrier(&[
             &s.q,
             &s.gate,
@@ -5811,12 +7281,14 @@ impl Qwen4ExpModel {
         }
 
         if len <= idx.dense_limit() {
-            crate::kernels::attention::sdpa_decode_split64(
+            crate::kernels::attention::sdpa_decode_split64_bf16_gated(
                 ctx,
                 pass,
                 &s.q,
                 k_cache,
                 v_cache,
+                &s.gate,
+                &s.attn_gated,
                 &s.attn_o,
                 len,
                 self.attn_scale,
@@ -5849,7 +7321,7 @@ impl Qwen4ExpModel {
                 idx.block_topk(),
             )?;
             pass.level_barrier(&[&s.qsa.sel, &s.qsa.n_sel])?;
-            qsa::qsa_attention(
+            qsa::qsa_attention_bf16_gated(
                 ctx,
                 pass,
                 &s.q,
@@ -5857,6 +7329,8 @@ impl Qwen4ExpModel {
                 v_cache,
                 &s.qsa.sel,
                 &s.qsa.n_sel,
+                &s.gate,
+                &s.attn_gated,
                 &s.attn_o,
                 &s.qsa.split_scratch(),
                 1,
@@ -5866,10 +7340,17 @@ impl Qwen4ExpModel {
                 self.attn_scale,
             )?;
         }
-        pass.level_barrier(&[&s.attn_o])?;
-        sigmoid_mul_bf16(ctx, pass, &s.gate, &s.attn_o, &s.attn_gated)?;
         pass.level_barrier(&[&s.attn_gated])?;
-        linear_gemv(ctx, pass, &w.o_proj, &s.attn_gated, &s.branch_out)
+        Self::project_branch_out(
+            ctx,
+            pass,
+            &s.attn_gated,
+            &w.o_proj,
+            &s.branch_out,
+            None,
+            1,
+            hc_inject,
+        )
     }
 }
 
@@ -6059,7 +7540,8 @@ impl DecodeStateApi for DecodeState {
             .sum();
         let ple = self.ple.as_ref().map_or(0, |p| 2 * p.conv_windows[0].byte_len());
         let mtp = self.mtp.as_ref().map_or(0, |m| m.hidden.byte_len());
-        recurrent + ple + mtp + self.cache_bytes(self.capacity)
+        let dflash2 = self.dflash2.as_ref().map_or(0, |d| d.bytes());
+        recurrent + ple + mtp + dflash2 + self.cache_bytes(self.capacity)
     }
 
     fn snapshot(&self, ctx: &MetalContext) -> Result<Snapshot> {
@@ -6086,11 +7568,15 @@ impl DecodeStateApi for DecodeState {
         }
         let ple = self.ple.as_ref().map(|p| (p.hist, next()));
         let mtp_hidden = self.mtp.as_ref().map(|_| next());
+        let dflash2 = self.dflash2.as_ref().map(|d| d.snapshot(ctx)).transpose()?;
+        let hybrid_mtp_valid = self.hybrid.as_ref().is_none_or(|h| h.mtp_valid());
         Ok(Snapshot {
             pos: self.pos,
             gdn,
             ple,
             mtp_hidden,
+            dflash2,
+            hybrid_mtp_valid,
             draft_vocab: self.draft_vocab.at(self.pos),
         })
     }
@@ -6154,6 +7640,17 @@ impl DecodeStateApi for DecodeState {
             _ => anyhow::bail!("snapshot draft-head state mismatch"),
         }
         ctx.blit_copy(&copies)?;
+        match (&mut self.dflash2, &snapshot.dflash2) {
+            (Some(dst), Some(snap)) => dst.restore(ctx, snap)?,
+            (None, None) => {}
+            _ => anyhow::bail!("snapshot DFlash2 state mismatch"),
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset();
+            h.set_mtp_valid(snapshot.hybrid_mtp_valid);
+        }
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
         self.pos = snapshot.pos;
         self.conv_slot = 0;
         self.spec = None;
@@ -6188,7 +7685,16 @@ impl DecodeStateApi for DecodeState {
             (None, None) => {}
             _ => anyhow::bail!("draft-head state mismatch between sessions"),
         }
-        ctx.blit_copy(&copies)
+        ctx.blit_copy(&copies)?;
+        match (&mut self.dflash2, &from.dflash2) {
+            (Some(dst), Some(src)) => dst.copy_from(ctx, src)?,
+            (None, None) => {}
+            _ => anyhow::bail!("DFlash2 state mismatch between sessions"),
+        }
+        if let (Some(dst), Some(src)) = (&self.hybrid, &from.hybrid) {
+            dst.set_mtp_valid(src.mtp_valid());
+        }
+        Ok(())
     }
 
     fn prefix_layout(&self, tokens: usize) -> Result<Vec<Segment>> {
@@ -6210,6 +7716,10 @@ impl DecodeStateApi for DecodeState {
 
     fn live_layout(&self) -> Result<Vec<Segment>> {
         ensure!(self.spec.is_none(), "a speculative step is still pending");
+        ensure!(
+            self.dflash2.is_none(),
+            "sessions with DFlash2 do not persist to the disk tier"
+        );
         let slot = self.conv_slot;
         Ok(recurrent_layout(
             self.pos,
@@ -6384,9 +7894,34 @@ impl LanguageModel for Qwen4ExpModel {
             session_context,
             options.ngram_checkpoint.as_deref(),
             options.mmproj.as_deref(),
+            options.dflash2.as_deref(),
         )
         .and_then(|mut model| {
             model.set_kv_format(kv_format);
+            if let Some(df) = &model.weights.dflash2 {
+                if options.mtp_drafts > 0 {
+                    model.spec_max_drafts =
+                        options.mtp_drafts.clamp(1, df.config.max_drafts());
+                    let wide_ok = model.weights.expert_cache.is_none()
+                        && model.weights.memory_limit.is_none()
+                        && (ctx.recommended_working_set() as u64) >= 48 * (1u64 << 30);
+                    model.verify_max_drafts = if wide_ok {
+                        MAX_DRAFTS
+                    } else {
+                        model.spec_max_drafts
+                    };
+                }
+            } else if model.weights.mtp.is_some() && options.mtp_drafts > 0 {
+                model.spec_max_drafts = options.mtp_drafts.clamp(3, MAX_DRAFTS);
+                let wide_ok = model.weights.expert_cache.is_none()
+                    && model.weights.memory_limit.is_none()
+                    && (ctx.recommended_working_set() as u64) >= 48 * (1u64 << 30);
+                model.verify_max_drafts = if wide_ok {
+                    MAX_DRAFTS
+                } else {
+                    model.spec_max_drafts
+                };
+            }
             // A GGUF load under an explicit or auto-derived memory limit fits
             // its context and prefill chunk to that budget (capped on Linux to
             // stay within Vulkan's GPU working set).
@@ -6471,14 +8006,19 @@ impl LanguageModel for Qwen4ExpModel {
     }
 
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
-        session_bytes(
+        let base = session_bytes(
             &self.config,
             self.weights.mtp.is_some(),
             self.kv_format,
             capacity,
             checkpoints,
         )
-        .ok()
+        .ok()?;
+        let df_ring = match &self.weights.dflash2 {
+            Some(df) => df.config.ring_bytes().ok()?,
+            None => 0,
+        };
+        base.checked_add(df_ring.checked_mul(1 + checkpoints as u64)?)
     }
 
     fn vision_tower(&self) -> Option<VisionTower> {
@@ -6508,6 +8048,9 @@ impl LanguageModel for Qwen4ExpModel {
     }
 
     fn persistence_format(&self) -> Option<String> {
+        if self.weights.dflash2.is_some() {
+            return None;
+        }
         let cfg = &self.config;
         // A q8 cache persists another layout than bf16 (the key of bf16
         // has no format part); the checkpoint's identity keeps two
@@ -6585,7 +8128,15 @@ impl LanguageModel for Qwen4ExpModel {
             None => None,
         };
         let draft_vocab = super::spec::DraftVocab::after_disk_restore(pos);
-        Ok(Snapshot { pos, gdn, ple, mtp_hidden, draft_vocab })
+        Ok(Snapshot {
+            pos,
+            gdn,
+            ple,
+            mtp_hidden,
+            dflash2: None,
+            hybrid_mtp_valid: true,
+            draft_vocab,
+        })
     }
 
     fn bytes_per_token(&self) -> usize {
@@ -6803,6 +8354,62 @@ impl LanguageModel for Qwen4ExpModel {
 
     fn max_drafts(&self) -> usize {
         Qwen4ExpModel::max_drafts(self)
+    }
+
+    fn max_copy_drafts(&self) -> usize {
+        Qwen4ExpModel::verify_max_drafts(self)
+    }
+
+    fn supports_sampled_copy(&self) -> bool {
+        self.weights.mtp.is_some() || self.weights.dflash2.is_some()
+    }
+
+    fn set_copy_draft_dists(
+        &self,
+        scratch: &mut Scratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        let sp = scratch.spec.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("set_copy_draft_dists without spec scratch")
+        })?;
+        sp.dists.write_point_mass(drafts)
+    }
+
+    fn self_gating_drafts(&self, state: &DecodeState, drafts: usize) -> bool {
+        state.use_dflash2() && self.draft_gated_for(drafts, true)
+    }
+
+    fn observe_spec_step(
+        &self,
+        state: &mut DecodeState,
+        max_drafts: usize,
+        proposed: usize,
+        accepted: usize,
+        step_ms: f64,
+        from_copy: bool,
+    ) {
+        let verified = if state.last_verified_dflash2 {
+            super::dflash2::DrafterKind::DFlash2
+        } else {
+            super::dflash2::DrafterKind::Mtp
+        };
+        let pos = state.pos;
+        if let Some(hybrid) = &mut state.hybrid {
+            hybrid.observe(
+                pos, verified, max_drafts, proposed, accepted, step_ms, from_copy,
+            );
+        }
+    }
+
+    fn reset_draft_rng(&self, state: &mut DecodeState) {
+        if let Some(dst) = &state.dflash2 {
+            dst.reset_rng();
+        }
+        if let Some(h) = &mut state.hybrid {
+            h.reset_for_generation();
+        }
+        state.last_draft_dflash2 = state.dflash2.is_some();
+        state.last_verified_dflash2 = state.dflash2.is_some();
     }
 
     fn draft_initial(

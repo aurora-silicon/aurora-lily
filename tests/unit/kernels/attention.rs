@@ -1666,6 +1666,84 @@ fn sdpa_prefill_tiled_matches_cpu_and_boundary() {
     check_sdpa_prefill_with(tiled, 129, 16, 2, 256, 256, 33, 108);
 }
 
+/// Split-K Q8 causal attention (`sdpa_rows_split_q8` +
+/// `sdpa_rows_split_combine_bits`) matches `kv_dequant_q8 + sdpa_prefill`
+/// across odd/even row counts, split boundaries (63/64/65), and multi-split
+/// contexts, including GPU-supplied positions.
+#[cfg(target_os = "linux")]
+#[test]
+fn sdpa_rows_split_q8_matches_prefill_across_rows_and_boundaries() {
+    let ctx = MetalContext::new().expect("metal context");
+    let (nq, kvh, d) = (16usize, 2usize, 256usize);
+    let scale = (d as f32).recip().sqrt();
+    let mut rng = StdRng::seed_from_u64(4242);
+    for &(m, base, max_seq) in &[
+        (1usize, 0usize, 64usize),
+        (2, 63, 128),
+        (3, 62, 128),
+        (4, 64, 128),
+        (5, 190, 256),
+        (8, 512, 520),
+    ] {
+        let len = base + m;
+        let q_f32 = cpu_ref::round_bf16(
+            &(0..m * nq * d).map(|_| rng.gen_range(-0.5f32..0.5)).collect::<Vec<_>>(),
+        );
+        let k_f32 = cpu_ref::round_bf16(
+            &(0..kvh * max_seq * d)
+                .map(|_| rng.gen_range(-0.5f32..0.5))
+                .collect::<Vec<_>>(),
+        );
+        let v_f32 = cpu_ref::round_bf16(
+            &(0..kvh * max_seq * d)
+                .map(|_| rng.gen_range(-0.5f32..0.5))
+                .collect::<Vec<_>>(),
+        );
+        let (k_q8, k_bf16) = q8_cache_of(&ctx, &k_f32, (kvh, max_seq, d), len);
+        let (v_q8, v_bf16) = q8_cache_of(&ctx, &v_f32, (kvh, max_seq, d), len);
+        let q = Tensor::from_f32_as_bf16(&ctx, &q_f32, &[m, nq, d]).expect("q");
+        let out_ref = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out_ref");
+        let out_q8 = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out_q8");
+        let scratch = Tensor::zeros(
+            &ctx,
+            &[sdpa_rows_split_q8_scratch_numel(m, nq, d, max_seq)],
+            DType::F32,
+        )
+        .expect("scratch");
+        let pos_buf =
+            Tensor::from_bytes(&ctx, &(base as u32).to_ne_bytes(), &[1], DType::U32)
+                .expect("pos");
+        let pass = ctx.begin().expect("pass");
+        sdpa_prefill(&ctx, &pass, &q, &k_bf16, &v_bf16, &out_ref, base, scale)
+            .expect("prefill");
+        sdpa_rows_split_q8(
+            &ctx,
+            &pass,
+            &q,
+            &k_q8,
+            &v_q8,
+            &out_q8,
+            Pos::gpu(&pos_buf, 0, max_seq - m),
+            scale,
+            &scratch,
+        )
+        .expect("split_q8");
+        pass.commit_wait().expect("commit");
+        let got = out_q8.to_f32().expect("got");
+        let exp = out_ref.to_f32().expect("exp");
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "m={m} base={base}: non-finite output"
+        );
+        let max_diff =
+            got.iter().zip(&exp).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 0.02,
+            "m={m} base={base}: max diff {max_diff} exceeds tolerance"
+        );
+    }
+}
+
 /// Cooperative-matrix 8x8x8 BF16 -> F32 causal prompt attention
 /// (`sdpa_prefill_m8`) against the CPU reference across partial/full tiles,
 /// group sizes 1..=8, nonzero bases, and exact cache fills.
@@ -1727,7 +1805,8 @@ fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
     {
         return;
     }
-    let (m, nq, kvh, d, max_seq, base_len) = (32usize, 4usize, 2usize, 256usize, 64usize, 16usize);
+    let (m, nq, kvh, d, max_seq, base_len) =
+        (32usize, 4usize, 2usize, 256usize, 64usize, 16usize);
     let scale = 1.0 / (d as f32).sqrt();
     let filled = base_len + m;
 
@@ -1738,7 +1817,8 @@ fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
     for h in 0..kvh {
         for pos in 0..filled {
             for i in 0..d {
-                v[(h * max_seq + pos) * d + i] = if (i & 1) == 0 { 131072.0 } else { -131072.0 };
+                v[(h * max_seq + pos) * d + i] =
+                    if (i & 1) == 0 { 131072.0 } else { -131072.0 };
             }
         }
     }
@@ -1747,13 +1827,26 @@ fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
     let tv = Tensor::from_f32_as_bf16(&ctx, &v, &[kvh, max_seq, d]).expect("v");
     let out = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out");
     let pass = ctx.begin().expect("pass");
-    sdpa_prefill_with(&ctx, &pass, SDPA_PREFILL_M8_KERNEL, &tq, &tk, &tv, &out, base_len.into(), scale)
-        .expect("sdpa_m8 overflow");
+    sdpa_prefill_with(
+        &ctx,
+        &pass,
+        SDPA_PREFILL_M8_KERNEL,
+        &tq,
+        &tk,
+        &tv,
+        &out,
+        base_len.into(),
+        scale,
+    )
+    .expect("sdpa_m8 overflow");
     pass.commit_wait().expect("commit");
     let got = out.to_f32().expect("read");
     for (idx, &val) in got.iter().enumerate() {
         let want = if (idx & 1) == 0 { 131072.0 } else { -131072.0 };
-        assert_eq!(val, want, "overflow fallback mismatch at {idx}: got {val}, want {want}");
+        assert_eq!(
+            val, want,
+            "overflow fallback mismatch at {idx}: got {val}, want {want}"
+        );
     }
 
     // Case 2: Uniformly subnormal-in-FP16 V = 1e-20 -> must not flush to 0.
@@ -1766,7 +1859,8 @@ fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
             }
         }
     }
-    let tv_tiny = Tensor::from_f32_as_bf16(&ctx, &v_tiny, &[kvh, max_seq, d]).expect("v_tiny");
+    let tv_tiny =
+        Tensor::from_f32_as_bf16(&ctx, &v_tiny, &[kvh, max_seq, d]).expect("v_tiny");
     let out_tiny = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out_tiny");
     let pass = ctx.begin().expect("pass");
     sdpa_prefill_with(
@@ -1807,14 +1901,18 @@ fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
     let tv3 = Tensor::from_f32_as_bf16(&ctx, &v3, &[kvh, max_seq3, d]).expect("v3");
     let out3 = Tensor::zeros(&ctx, &[m3, nq, d], DType::BF16).expect("out3");
     let pass = ctx.begin().expect("pass");
-    sdpa_prefill(&ctx, &pass, &tq3, &tk3, &tv3, &out3, base3, scale).expect("sdpa_prefill auto");
+    sdpa_prefill(&ctx, &pass, &tq3, &tk3, &tv3, &out3, base3, scale)
+        .expect("sdpa_prefill auto");
     pass.commit_wait().expect("commit");
     let got3 = out3.to_f32().expect("read3");
     // Earlier rows (0..m3 - 1) never attend to position base3 + m3 - 1 -> exact 1.0.
     for row in 0..m3 - 1 {
         let off = row * nq * d;
         for &val in &got3[off..off + nq * d] {
-            assert_eq!(val, 1.0, "future overflow row poisoned earlier row {row}: got {val}");
+            assert_eq!(
+                val, 1.0,
+                "future overflow row poisoned earlier row {row}: got {val}"
+            );
         }
     }
     // Last row attends equally to 255 ones and one 131072 -> (255 + 131072) / 256.
@@ -1840,15 +1938,32 @@ fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
     let tv4 = Tensor::from_f32_as_bf16(&ctx, &v4, &[kvh, max_seq, d]).expect("v4");
     let out4 = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out4");
     let pass = ctx.begin().expect("pass");
-    sdpa_prefill_with(&ctx, &pass, SDPA_PREFILL_M8_KERNEL, &tq, &tk, &tv4, &out4, base_len.into(), scale)
-        .expect("sdpa_m8 mixed range");
+    sdpa_prefill_with(
+        &ctx,
+        &pass,
+        SDPA_PREFILL_M8_KERNEL,
+        &tq,
+        &tk,
+        &tv4,
+        &out4,
+        base_len.into(),
+        scale,
+    )
+    .expect("sdpa_m8 mixed range");
     pass.commit_wait().expect("commit");
     let got4 = out4.to_f32().expect("read4");
     for row in 0..m {
         for h in 0..nq {
             let base_idx = (row * nq + h) * d;
-            assert_eq!(got4[base_idx], v_col0, "mixed-range col 0 flushed at row={row} h={h}");
-            assert_eq!(got4[base_idx + 1], 1.0, "mixed-range col 1 mismatch at row={row} h={h}");
+            assert_eq!(
+                got4[base_idx], v_col0,
+                "mixed-range col 0 flushed at row={row} h={h}"
+            );
+            assert_eq!(
+                got4[base_idx + 1],
+                1.0,
+                "mixed-range col 1 mismatch at row={row} h={h}"
+            );
         }
     }
 
@@ -1864,14 +1979,27 @@ fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
     let tv5 = Tensor::from_f32_as_bf16(&ctx, &v5, &[kvh, max_seq, d]).expect("v5");
     let out5 = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out5");
     let pass = ctx.begin().expect("pass");
-    sdpa_prefill_with(&ctx, &pass, SDPA_PREFILL_M8_KERNEL, &tq, &tk, &tv5, &out5, base_len.into(), scale)
-        .expect("sdpa_m8 masked future large V");
+    sdpa_prefill_with(
+        &ctx,
+        &pass,
+        SDPA_PREFILL_M8_KERNEL,
+        &tq,
+        &tk,
+        &tv5,
+        &out5,
+        base_len.into(),
+        scale,
+    )
+    .expect("sdpa_m8 masked future large V");
     pass.commit_wait().expect("commit");
     let got5 = out5.to_f32().expect("read5");
     for row in 0..m - 1 {
         let off = row * nq * d;
         for &val in &got5[off..off + nq * d] {
-            assert_eq!(val, v_past, "masked future V=1.0 perturbed row {row}: got {val:e}");
+            assert_eq!(
+                val, v_past,
+                "masked future V=1.0 perturbed row {row}: got {val:e}"
+            );
         }
     }
 
@@ -1896,8 +2024,18 @@ fn sdpa_prefill_m8_overflow_fallback_preserves_bf16_range() {
     let tv6 = Tensor::from_f32_as_bf16(&ctx, &v6, &[kvh, max_seq, d]).expect("v6");
     let out6 = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("out6");
     let pass = ctx.begin().expect("pass");
-    sdpa_prefill_with(&ctx, &pass, SDPA_PREFILL_M8_KERNEL, &tq6, &tk6, &tv6, &out6, base_len.into(), 1.0)
-        .expect("sdpa_m8 small Q large K");
+    sdpa_prefill_with(
+        &ctx,
+        &pass,
+        SDPA_PREFILL_M8_KERNEL,
+        &tq6,
+        &tk6,
+        &tv6,
+        &out6,
+        base_len.into(),
+        1.0,
+    )
+    .expect("sdpa_m8 small Q large K");
     pass.commit_wait().expect("commit");
     let got6 = out6.to_f32().expect("read6");
     // Even-count prefixes (base_len + row + 1 even -> row odd) have equal + and - keys:
@@ -2057,6 +2195,124 @@ fn sdpa_decode_split64_gated_matches_unfused_bitwise() {
     );
 }
 
+/// `sdpa_decode_split64_gated_batch` is bit-for-bit identical to the serial
+/// per-row `sdpa_decode_split64_gated` loop for both the parallel single-barrier
+/// path (`m * max_splits <= scratch_splits`) and the fallback path.
+#[cfg(target_os = "linux")]
+#[test]
+fn sdpa_decode_split64_gated_batch_matches_per_row_bitwise() {
+    let ctx = MetalContext::new().expect("metal context");
+    let (nq, kvh, d, max_seq) = (16usize, 4usize, 256usize, 1200usize);
+    let splits = sdpa_decode_scratch_splits(&ctx, nq, kvh, d);
+    let partials_big =
+        Tensor::zeros(&ctx, &[nq * splits * d], DType::F32).expect("p_big");
+    let stats_big = Tensor::zeros(&ctx, &[nq * splits * 2], DType::F32).expect("s_big");
+    // Small scratch forces the sequential fallback at longer contexts.
+    let small_splits = 20usize;
+    let partials_small =
+        Tensor::zeros(&ctx, &[nq * small_splits * d], DType::F32).expect("p_sm");
+    let stats_small =
+        Tensor::zeros(&ctx, &[nq * small_splits * 2], DType::F32).expect("s_sm");
+    let scale = 1.0 / (d as f32).sqrt();
+    for m in [2usize, 3, 4] {
+        for pos0 in [0usize, 62, 255, 1020] {
+            let mut rng = StdRng::seed_from_u64(900 + (m * 97 + pos0) as u64);
+            let q: Vec<f32> =
+                (0..m * nq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let k: Vec<f32> =
+                (0..kvh * max_seq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let v: Vec<f32> =
+                (0..kvh * max_seq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let qg: Vec<f32> =
+                (0..m * nq * 2 * d).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+            let tq = Tensor::from_f32_as_bf16(&ctx, &q, &[m, nq, d]).expect("q");
+            let kc = KvCache {
+                values: Tensor::from_f32_as_bf16(&ctx, &k, &[kvh, max_seq, d])
+                    .expect("k"),
+                scales: None,
+            };
+            let vc = KvCache {
+                values: Tensor::from_f32_as_bf16(&ctx, &v, &[kvh, max_seq, d])
+                    .expect("v"),
+                scales: None,
+            };
+            let tqg = Tensor::from_f32(&ctx, &qg, &[m * nq * 2 * d]).expect("qg");
+            let out_scr = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).expect("scr");
+            let y_serial = Tensor::zeros(&ctx, &[m * nq * d], DType::F32).expect("ys");
+            let y_batch = Tensor::zeros(&ctx, &[m * nq * d], DType::F32).expect("yb");
+            let y_fallback =
+                Tensor::zeros(&ctx, &[m * nq * d], DType::F32).expect("yf");
+
+            let pass = ctx.begin().expect("pass");
+            for r in 0..m {
+                let qr = tq.view(r * nq * d, &[nq, d]).expect("qr");
+                let qgr = tqg.view(r * 2 * nq * d, &[2 * nq * d]).expect("qgr");
+                let yr = y_serial.view(r * nq * d, &[nq * d]).expect("yr");
+                let or = out_scr.view(r * nq * d, &[nq, d]).expect("or");
+                sdpa_decode_split64_gated(
+                    &ctx,
+                    &pass,
+                    &qr,
+                    &kc.values,
+                    &vc.values,
+                    &qgr,
+                    &yr,
+                    &or,
+                    pos0 + r + 1,
+                    scale,
+                    (&partials_big, &stats_big),
+                )
+                .expect("serial");
+                if r + 1 < m {
+                    pass.memory_barrier().expect("barrier");
+                }
+            }
+            pass.memory_barrier().expect("barrier");
+            sdpa_decode_split64_gated_batch(
+                &ctx,
+                &pass,
+                &tq,
+                &kc,
+                &vc,
+                &tqg,
+                &y_batch,
+                &out_scr,
+                pos0,
+                m,
+                scale,
+                (&partials_big, &stats_big),
+            )
+            .expect("batch");
+            pass.memory_barrier().expect("barrier");
+            sdpa_decode_split64_gated_batch(
+                &ctx,
+                &pass,
+                &tq,
+                &kc,
+                &vc,
+                &tqg,
+                &y_fallback,
+                &out_scr,
+                pos0,
+                m,
+                scale,
+                (&partials_small, &stats_small),
+            )
+            .expect("fallback");
+            pass.commit_wait().expect("commit");
+
+            let s_bits: Vec<u32> =
+                y_serial.to_f32().unwrap().iter().map(|f| f.to_bits()).collect();
+            let b_bits: Vec<u32> =
+                y_batch.to_f32().unwrap().iter().map(|f| f.to_bits()).collect();
+            let f_bits: Vec<u32> =
+                y_fallback.to_f32().unwrap().iter().map(|f| f.to_bits()).collect();
+            assert_eq!(s_bits, b_bits, "parallel batch differed at m={m} pos0={pos0}");
+            assert_eq!(s_bits, f_bits, "fallback batch differed at m={m} pos0={pos0}");
+        }
+    }
+}
+
 /// Interleaved A/B timing of `sdpa_prefill_rows` (baseline) vs
 /// `sdpa_prefill_tiled` (new) across realistic Qwen3.5/3.6 prompt lengths.
 #[cfg(target_os = "linux")]
@@ -2142,6 +2398,210 @@ fn sdpa_prefill_tiled_vs_rows_timing() {
         eprintln!(
             "{label:28}: rows={rm:7.3} ms  tiled={tm:7.3} ms  speedup={:.2}x",
             rm / tm
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn attn_qkv_qsa_prep_q8_matches_unfused() {
+    let ctx = MetalContext::new().expect("metal context");
+    if ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let (nq, nkv, n_idx, d, idx_d, rot, max_seq) = (16usize, 2, 4, 256, 128, 64, 64);
+    let (theta, eps, rope_delta) = (10_000_000.0f32, 1e-6f32, 3i64);
+    let mut rng = StdRng::seed_from_u64(9003);
+
+    let q_norm = Tensor::from_f32_as_bf16(
+        &ctx,
+        &(0..d).map(|_| rng.gen_range(-0.5f32..0.5)).collect::<Vec<_>>(),
+        &[d],
+    )
+    .unwrap();
+    let k_norm = Tensor::from_f32_as_bf16(
+        &ctx,
+        &(0..d).map(|_| rng.gen_range(-0.5f32..0.5)).collect::<Vec<_>>(),
+        &[d],
+    )
+    .unwrap();
+    let idx_q_norm = Tensor::from_f32_as_bf16(
+        &ctx,
+        &(0..idx_d).map(|_| rng.gen_range(-0.5f32..0.5)).collect::<Vec<_>>(),
+        &[idx_d],
+    )
+    .unwrap();
+
+    for (m, pos) in [(1usize, 5usize), (4, 17)] {
+        let qg = Tensor::from_f32_as_bf16(
+            &ctx,
+            &(0..m * nq * 2 * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect::<Vec<_>>(),
+            &[m, nq, 2 * d],
+        )
+        .unwrap();
+        let k_new = Tensor::from_f32_as_bf16(
+            &ctx,
+            &(0..m * nkv * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect::<Vec<_>>(),
+            &[m, nkv, d],
+        )
+        .unwrap();
+        let v_new = Tensor::from_f32_as_bf16(
+            &ctx,
+            &(0..m * nkv * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect::<Vec<_>>(),
+            &[m, nkv, d],
+        )
+        .unwrap();
+        let idx_qk = Tensor::from_f32_as_bf16(
+            &ctx,
+            &(0..m * (n_idx + 1) * idx_d)
+                .map(|_| rng.gen_range(-1.0f32..1.0))
+                .collect::<Vec<_>>(),
+            &[m, (n_idx + 1) * idx_d],
+        )
+        .unwrap();
+
+        let q_ref = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let g_ref = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let kc_ref = KvCache::zeros(&ctx, KvFormat::Q8, nkv, max_seq, d).unwrap();
+        let vc_ref = KvCache::zeros(&ctx, KvFormat::Q8, nkv, max_seq, d).unwrap();
+        let iq_ref = Tensor::zeros(&ctx, &[m, n_idx, idx_d], DType::BF16).unwrap();
+        let ik_ref = Tensor::zeros(&ctx, &[max_seq, idx_d], DType::BF16).unwrap();
+
+        let q_fus = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let g_fus = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+        let kc_fus = KvCache::zeros(&ctx, KvFormat::Q8, nkv, max_seq, d).unwrap();
+        let vc_fus = KvCache::zeros(&ctx, KvFormat::Q8, nkv, max_seq, d).unwrap();
+        let iq_fus = Tensor::zeros(&ctx, &[m, n_idx, idx_d], DType::BF16).unwrap();
+        let ik_fus = Tensor::zeros(&ctx, &[max_seq, idx_d], DType::BF16).unwrap();
+
+        let pass = ctx.begin().unwrap();
+        q_norm_rope_split_rows(
+            &ctx, &pass, &qg, &q_norm, &q_ref, &g_ref, rot, pos, theta, eps, rope_delta,
+        )
+        .unwrap();
+        k_norm_rope_scatter_rows(
+            &ctx, &pass, &k_new, &k_norm, &kc_ref, rot, pos, theta, eps, rope_delta,
+        )
+        .unwrap();
+        scatter_kv(&ctx, &pass, &vc_ref, &v_new, pos).unwrap();
+        crate::kernels::qsa::qsa_prep_q(
+            &ctx,
+            &pass,
+            &idx_qk,
+            &idx_q_norm,
+            &iq_ref,
+            n_idx,
+            rot,
+            pos,
+            theta,
+            eps,
+            Rope::Delta(rope_delta),
+        )
+        .unwrap();
+        crate::kernels::qsa::qsa_scatter_keys(&ctx, &pass, &idx_qk, &ik_ref, n_idx, pos)
+            .unwrap();
+        let did = attn_qkv_qsa_prep_q8(
+            &ctx, &pass, &qg, &q_norm, &q_fus, &g_fus, &k_new, &k_norm, &kc_fus, &v_new,
+            &vc_fus, &idx_qk, &idx_q_norm, &iq_fus, &ik_fus, nq, n_idx, rot, pos, m,
+            theta, eps, rope_delta,
+        )
+        .unwrap();
+        assert!(did);
+        pass.commit_wait().unwrap();
+
+        assert_eq!(q_ref.contents(), q_fus.contents(), "m={m} q");
+        assert_eq!(g_ref.contents(), g_fus.contents(), "m={m} gate");
+        assert_eq!(kc_ref.values.contents(), kc_fus.values.contents(), "m={m} k vals");
+        assert_eq!(
+            kc_ref.scales.as_ref().unwrap().contents(),
+            kc_fus.scales.as_ref().unwrap().contents(),
+            "m={m} k scales"
+        );
+        assert_eq!(vc_ref.values.contents(), vc_fus.values.contents(), "m={m} v vals");
+        assert_eq!(
+            vc_ref.scales.as_ref().unwrap().contents(),
+            vc_fus.scales.as_ref().unwrap().contents(),
+            "m={m} v scales"
+        );
+        assert_eq!(iq_ref.contents(), iq_fus.contents(), "m={m} idx_q");
+        assert_eq!(ik_ref.contents(), ik_fus.contents(), "m={m} idx_keys");
+    }
+}
+
+#[test]
+fn sdpa_decode_single_q8_gate_matches_split_and_sigmoid() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(4242);
+    let (nq, kvh, d, cap) = (16usize, 2usize, 256usize, 260usize);
+    let splits = sdpa_split64_scratch_splits(cap);
+    let partials = Tensor::zeros(&ctx, &[nq * splits * d], DType::F32).unwrap();
+    let stats = Tensor::zeros(&ctx, &[nq * splits * 2], DType::F32).unwrap();
+    let scale = 1.0f32 / (d as f32).sqrt();
+
+    let kv: Vec<f32> = (0..cap * kvh * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let vv: Vec<f32> = (0..cap * kvh * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let qv: Vec<f32> = (0..nq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let gv: Vec<f32> = (0..nq * d).map(|_| rng.gen_range(-3.0f32..3.0)).collect();
+
+    let kc = KvCache::zeros(&ctx, KvFormat::Q8, kvh, cap, d).unwrap();
+    let vc = KvCache::zeros(&ctx, KvFormat::Q8, kvh, cap, d).unwrap();
+    let kt = Tensor::from_f32_as_bf16(&ctx, &kv, &[cap, kvh, d]).unwrap();
+    let vt = Tensor::from_f32_as_bf16(&ctx, &vv, &[cap, kvh, d]).unwrap();
+    let tq = Tensor::from_f32_as_bf16(&ctx, &qv, &[nq, d]).unwrap();
+    let tgate = Tensor::from_f32_as_bf16(&ctx, &gv, &[nq, d]).unwrap();
+    let pass = ctx.begin().unwrap();
+    scatter_kv(&ctx, &pass, &kc, &kt, 0).unwrap();
+    scatter_kv(&ctx, &pass, &vc, &vt, 0).unwrap();
+    pass.commit_wait().unwrap();
+
+    for len in [1usize, 7, 32, 64, 65, 128, 255, 256] {
+        let out_unfused_attn = Tensor::zeros(&ctx, &[nq * d], DType::BF16).unwrap();
+        let out_ref = Tensor::zeros(&ctx, &[nq * d], DType::BF16).unwrap();
+        let out_fused = Tensor::zeros(&ctx, &[nq * d], DType::BF16).unwrap();
+        let out_scratch = Tensor::zeros(&ctx, &[nq * d], DType::BF16).unwrap();
+        let pass = ctx.begin().unwrap();
+        sdpa_decode(
+            &ctx,
+            &pass,
+            &tq,
+            &kc,
+            &vc,
+            &out_unfused_attn,
+            len,
+            scale,
+            Some((&partials, &stats)),
+        )
+        .unwrap();
+        pass.level_barrier(&[&out_unfused_attn]).unwrap();
+        crate::kernels::elementwise::sigmoid_mul_bf16(
+            &ctx,
+            &pass,
+            &tgate,
+            &out_unfused_attn,
+            &out_ref,
+        )
+        .unwrap();
+        pass.level_barrier(&[&partials, &stats]).unwrap();
+        sdpa_decode_split64_bf16_gated(
+            &ctx,
+            &pass,
+            &tq,
+            &kc,
+            &vc,
+            &tgate,
+            &out_fused,
+            &out_scratch,
+            len,
+            scale,
+            (&partials, &stats),
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+
+        assert_eq!(
+            out_ref.contents(),
+            out_fused.contents(),
+            "len={len} single_q8_gate must match unfused sdpa_decode + sigmoid_mul_bf16 bit-for-bit"
         );
     }
 }

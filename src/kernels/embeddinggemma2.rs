@@ -31,6 +31,18 @@ fn check_bf16(ts: &[&Tensor], name: &str) -> Result<()> {
     check_dtype(ts, DType::BF16, name)
 }
 
+fn check_disjoint_ro(reads: &[&Tensor], writes: &[&Tensor], name: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    for r in reads {
+        for w in writes {
+            crate::kernels::ensure_disjoint(r, w, name)?;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (reads, writes, name);
+    Ok(())
+}
+
 fn embed_name(ty: GgmlType) -> Result<&'static str> {
     Ok(match ty {
         GgmlType::Bf16 => "eg2_embed_bf16",
@@ -69,6 +81,7 @@ pub fn embed(
     ensure!(
         tokens.numel() >= m && out_f32.numel() >= m * h && out_bf16.numel() >= m * h
     );
+    check_disjoint_ro(&[tokens, &table.t], &[out_f32, out_bf16], "eg2 embed")?;
     let p = ctx.pipeline(embed_name(table.ty)?, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -104,11 +117,14 @@ pub fn rmsnorm_to_bf16(
     if let Some(f) = out_f32 {
         check_f32(&[f], "eg2 rmsnorm out_f32")?;
         ensure!(f.numel() >= m * h);
+        check_disjoint_ro(&[x, w], &[out_bf16, f], "eg2 rmsnorm")?;
+    } else {
+        check_disjoint_ro(&[x, w], &[out_bf16], "eg2 rmsnorm")?;
     }
     ensure!(h.is_multiple_of(4) && h > 0, "eg2 rmsnorm width {h}");
     ensure!(x.numel() >= m * h && w.numel() >= h && out_bf16.numel() >= m * h);
     let want_f32 = u32::from(out_f32.is_some());
-    let f32_ref = out_f32.unwrap_or(x);
+    let f32_ref = out_f32.unwrap_or(out_bf16);
     let p = ctx.pipeline("eg2_rmsnorm_to_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -144,6 +160,7 @@ pub fn ple_norm_transpose(
             && ple_out.numel() >= total
             && norm_w.numel() >= ple_dim
     );
+    check_disjoint_ro(&[ple_raw, norm_w], &[ple_out], "eg2 ple_norm_transpose")?;
     let p = ctx.pipeline("eg2_ple_norm_transpose", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -205,6 +222,11 @@ pub fn qkv_rope(
             && inv_freq.numel() >= head_dim / 2
             && positions.numel() >= m
     );
+    check_disjoint_ro(
+        &[q_f32, k_f32, v_f32, q_norm, k_norm, inv_freq, positions],
+        &[q_f16, k_f16, v_f16],
+        "eg2 qkv_rope",
+    )?;
     let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -255,6 +277,59 @@ pub fn scalar_attention_job_rows(
     (rows / 8 * 8).max(8)
 }
 
+/// Matrix-unit FlashAttention kernel name and `BQ` tile height for `head_dim`.
+pub fn attention_mu_spec(head_dim: usize) -> Result<(&'static str, usize)> {
+    match head_dim {
+        64 => Ok(("eg2_attn_mu_64", 32)),
+        72 => Ok(("eg2_attn_mu_72", 32)),
+        256 => Ok(("eg2_attn_mu_256", 16)),
+        512 => Ok(("eg2_attn_mu_512", 16)),
+        other => anyhow::bail!("eg2 attention unsupported head_dim {other}"),
+    }
+}
+
+/// Maximum number of query tokens per per-sequence attention tile for `(head_dim, n_head, kvh)`.
+pub fn attention_tile_tokens(
+    head_dim: usize,
+    n_head: usize,
+    kvh: usize,
+) -> Result<usize> {
+    ensure!(kvh > 0 && n_head.is_multiple_of(kvh));
+    let g = n_head / kvh;
+    let (_, bq) = attention_mu_spec(head_dim)?;
+    ensure!(bq >= g, "eg2 attn BQ {bq} < G {g}");
+    Ok(bq / g)
+}
+
+/// Builds per-sequence tile descriptors `[q_start, q_end, seq_start, seq_end]`
+/// from packed sequence prefix offsets `seq_starts` (`len == batch_size + 1`).
+/// Each tile covers at most `tile_tokens` tokens of one sequence so workgroups
+/// never straddle packed sequence boundaries.
+pub fn build_attention_tiles(seq_starts: &[u32], tile_tokens: usize) -> Vec<u32> {
+    if seq_starts.len() < 2 || tile_tokens == 0 {
+        return Vec::new();
+    }
+    let total_tokens = seq_starts.last().copied().unwrap_or(0) as usize;
+    let mut tiles =
+        Vec::with_capacity(4 * (total_tokens.div_ceil(tile_tokens) + seq_starts.len()));
+    for win in seq_starts.windows(2) {
+        let s_start = win[0] as usize;
+        let s_end = win[1] as usize;
+        let mut q = s_start;
+        while q < s_end {
+            let q_end = (q + tile_tokens).min(s_end);
+            tiles.extend_from_slice(&[
+                q as u32,
+                q_end as u32,
+                s_start as u32,
+                s_end as u32,
+            ]);
+            q = q_end;
+        }
+    }
+    tiles
+}
+
 /// [`attention`] over all `m` rows, as GPU jobs that each stay inside
 /// [`SCALAR_ATTN_JOB_UNITS`] when the scalar kernel runs (no matrix units):
 /// the work before it is committed and waited for, every chunk of rows goes
@@ -277,6 +352,64 @@ pub fn attention_jobs<'c>(
     half_window: usize,
     m: usize,
 ) -> Result<ComputePass<'c>> {
+    attention_jobs_tiled(
+        ctx,
+        pass,
+        q_f16,
+        k_f16,
+        v_f16,
+        seq_bounds,
+        None,
+        out_bf16,
+        out_f32,
+        n_head,
+        kvh,
+        head_dim,
+        half_window,
+        m,
+    )
+}
+
+/// [`attention_jobs`] with optional per-sequence tile descriptors `(tiles, num_tiles)`
+/// for the matrix-unit path (falling back to `seq_bounds` on scalar / non-MU GPUs).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_jobs_tiled<'c>(
+    ctx: &'c MetalContext,
+    pass: ComputePass<'c>,
+    q_f16: &Tensor,
+    k_f16: &Tensor,
+    v_f16: &Tensor,
+    seq_bounds: &Tensor,
+    tiles: Option<(&Tensor, usize)>,
+    out_bf16: &Tensor,
+    out_f32: Option<&Tensor>,
+    n_head: usize,
+    kvh: usize,
+    head_dim: usize,
+    half_window: usize,
+    m: usize,
+) -> Result<ComputePass<'c>> {
+    if ctx.matrix_units()
+        && let Some((tiles_t, num_tiles)) = tiles
+    {
+        attention_tiled(
+            ctx,
+            &pass,
+            q_f16,
+            k_f16,
+            v_f16,
+            tiles_t,
+            num_tiles,
+            out_bf16,
+            out_f32,
+            n_head,
+            kvh,
+            head_dim,
+            half_window,
+            m,
+        )?;
+        return Ok(pass);
+    }
     attention_jobs_within(
         ctx,
         pass,
@@ -365,6 +498,141 @@ pub fn attention_jobs_within<'c>(
     ctx.begin_concurrent()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn attention_mu_dispatch(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q_f16: &Tensor,
+    k_f16: &Tensor,
+    v_f16: &Tensor,
+    meta: &Tensor,
+    tiles_count: Option<usize>,
+    out_bf16: &Tensor,
+    out_f32: Option<&Tensor>,
+    n_head: usize,
+    kvh: usize,
+    head_dim: usize,
+    half_window: usize,
+    m: usize,
+    kernel_override: Option<(&'static str, usize)>,
+) -> Result<()> {
+    check_dtype(&[q_f16, k_f16, v_f16], DType::F16, "eg2 attn qkv")?;
+    check_dtype(&[meta], DType::U32, "eg2 attn meta")?;
+    check_bf16(&[out_bf16], "eg2 attn out_bf16")?;
+    if let Some(f) = out_f32 {
+        check_f32(&[f], "eg2 attn out_f32")?;
+        ensure!(f.numel() >= m * n_head * head_dim);
+    }
+    ensure!(kvh > 0 && n_head.is_multiple_of(kvh));
+    let qn = m * n_head * head_dim;
+    let kvn = m * kvh * head_dim;
+    ensure!(
+        q_f16.numel() >= qn
+            && k_f16.numel() >= kvn
+            && v_f16.numel() >= kvn
+            && out_bf16.numel() >= qn
+    );
+    // Shaders read q/k/v/meta through `readonly` (`NonWritable`) buffer references.
+    crate::kernels::ensure_disjoint(q_f16, out_bf16, "eg2 attn q/out_bf16")?;
+    crate::kernels::ensure_disjoint(k_f16, out_bf16, "eg2 attn k/out_bf16")?;
+    crate::kernels::ensure_disjoint(v_f16, out_bf16, "eg2 attn v/out_bf16")?;
+    crate::kernels::ensure_disjoint(meta, out_bf16, "eg2 attn meta/out_bf16")?;
+    if let Some(f) = out_f32 {
+        crate::kernels::ensure_disjoint(q_f16, f, "eg2 attn q/out_f32")?;
+        crate::kernels::ensure_disjoint(k_f16, f, "eg2 attn k/out_f32")?;
+        crate::kernels::ensure_disjoint(v_f16, f, "eg2 attn v/out_f32")?;
+        crate::kernels::ensure_disjoint(meta, f, "eg2 attn meta/out_f32")?;
+    }
+
+    let (name, bq) = match kernel_override {
+        Some(spec) => spec,
+        None => attention_mu_spec(head_dim)?,
+    };
+    let g = n_head / kvh;
+    let (use_tiles, groups_x) = match tiles_count {
+        Some(num_tiles) => {
+            ensure!(num_tiles > 0, "eg2 attn tiled requires num_tiles > 0");
+            ensure!(meta.numel() >= 4 * num_tiles, "eg2 attn tiles buffer too small");
+            ensure!(bq >= g, "eg2 attn BQ {bq} < G {g}");
+            (1u32, num_tiles)
+        }
+        None => {
+            ensure!(meta.numel() >= 2 * m, "eg2 attn seq_bounds buffer too small");
+            let rows = m * g;
+            (0u32, rows.div_ceil(bq))
+        }
+    };
+
+    let want_f32 = u32::from(out_f32.is_some());
+    // Bind out_bf16 as the unused f32 slot so it never aliases a read-only input.
+    let f32_ref = out_f32.unwrap_or(out_bf16);
+    let bindings = [
+        q_f16.binding(),
+        k_f16.binding(),
+        v_f16.binding(),
+        meta.binding(),
+        out_bf16.binding(),
+        f32_ref.binding(),
+    ];
+    let nh_b = u32_bytes(n_head);
+    let kvh_b = u32_bytes(kvh);
+    let hw_b = u32_bytes(half_window);
+    let m_b = u32_bytes(m);
+    let want_b = want_f32.to_le_bytes();
+    let tiles_b = use_tiles.to_le_bytes();
+    let params: [&[u8]; 6] = [&nh_b, &kvh_b, &hw_b, &m_b, &want_b, &tiles_b];
+
+    let p = ctx.pipeline(name, SOURCE_ATTN, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &bindings,
+        &params,
+        Grid::Threadgroups { groups: (groups_x, kvh, 1), threadgroup: (128, 1, 1) },
+    )
+}
+
+/// Matrix-unit FlashAttention using per-sequence tile descriptors
+/// `tiles [num_tiles] uvec4(q_start, q_end, seq_start, seq_end)`.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_tiled(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q_f16: &Tensor,
+    k_f16: &Tensor,
+    v_f16: &Tensor,
+    tiles: &Tensor,
+    num_tiles: usize,
+    out_bf16: &Tensor,
+    out_f32: Option<&Tensor>,
+    n_head: usize,
+    kvh: usize,
+    head_dim: usize,
+    half_window: usize,
+    m: usize,
+) -> Result<()> {
+    if m == 0 {
+        return Ok(());
+    }
+    ensure!(ctx.matrix_units(), "eg2 attention_tiled requires matrix units");
+    attention_mu_dispatch(
+        ctx,
+        pass,
+        q_f16,
+        k_f16,
+        v_f16,
+        tiles,
+        Some(num_tiles),
+        out_bf16,
+        out_f32,
+        n_head,
+        kvh,
+        head_dim,
+        half_window,
+        m,
+        None,
+    )
+}
+
 /// Packed variable-length bidirectional sliding-window attention (F16 Q/K/V -> BF16 or F32 heads).
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
@@ -404,61 +672,22 @@ pub fn attention(
             0..m,
         );
     }
-    check_dtype(&[q_f16, k_f16, v_f16], DType::F16, "eg2 attn qkv")?;
-    check_dtype(&[seq_bounds], DType::U32, "eg2 attn bounds")?;
-    check_bf16(&[out_bf16], "eg2 attn out_bf16")?;
-    if let Some(f) = out_f32 {
-        check_f32(&[f], "eg2 attn out_f32")?;
-        ensure!(f.numel() >= m * n_head * head_dim);
-    }
-    ensure!(kvh > 0 && n_head.is_multiple_of(kvh));
-    let qn = m * n_head * head_dim;
-    let kvn = m * kvh * head_dim;
-    ensure!(
-        q_f16.numel() >= qn
-            && k_f16.numel() >= kvn
-            && v_f16.numel() >= kvn
-            && seq_bounds.numel() >= 2 * m
-            && out_bf16.numel() >= qn
-    );
-
-    let want_f32 = u32::from(out_f32.is_some());
-    let f32_ref = out_f32.unwrap_or(seq_bounds);
-    let bindings = [
-        q_f16.binding(),
-        k_f16.binding(),
-        v_f16.binding(),
-        seq_bounds.binding(),
-        out_bf16.binding(),
-        f32_ref.binding(),
-    ];
-    let hw_b = u32_bytes(half_window);
-    let params: [&[u8]; 5] = [
-        &u32_bytes(n_head),
-        &u32_bytes(kvh),
-        &hw_b,
-        &u32_bytes(m),
-        &want_f32.to_le_bytes(),
-    ];
-
-    let name = match head_dim {
-        64 => "eg2_attn_mu_64",
-        256 => "eg2_attn_mu_256",
-        512 => "eg2_attn_mu_512",
-        other => anyhow::bail!("eg2 attention unsupported head_dim {other}"),
-    };
-    let g = n_head / kvh;
-    let rows = m * g;
-    let bq = if head_dim == 64 { 32 } else { 16 };
-    let p = ctx.pipeline(name, SOURCE_ATTN, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &p,
-        &bindings,
-        &params,
-        Grid::Threadgroups {
-            groups: (rows.div_ceil(bq), kvh, 1),
-            threadgroup: (128, 1, 1),
-        },
+    attention_mu_dispatch(
+        ctx,
+        pass,
+        q_f16,
+        k_f16,
+        v_f16,
+        seq_bounds,
+        None,
+        out_bf16,
+        out_f32,
+        n_head,
+        kvh,
+        head_dim,
+        half_window,
+        m,
+        None,
     )
 }
 
@@ -532,6 +761,7 @@ pub fn attention_rows(
     ];
     let name = match head_dim {
         64 => "eg2_attn_scalar_64",
+        72 => "eg2_attn_scalar_72",
         256 => "eg2_attn_scalar_256",
         512 => "eg2_attn_scalar_512",
         other => anyhow::bail!("eg2 attention unsupported head_dim {other}"),
@@ -572,6 +802,17 @@ pub fn post_attn(
     if let Some(f) = ffn_in_f32 {
         check_f32(&[f], "eg2 post_attn f32")?;
         ensure!(f.numel() >= m * h);
+        check_disjoint_ro(
+            &[attn_out, post_attn_norm, ffn_norm],
+            &[x, ffn_in_bf16, f],
+            "eg2 post_attn",
+        )?;
+    } else {
+        check_disjoint_ro(
+            &[attn_out, post_attn_norm, ffn_norm],
+            &[x, ffn_in_bf16],
+            "eg2 post_attn",
+        )?;
     }
     ensure!(h.is_multiple_of(4) && h > 0);
     ensure!(
@@ -624,6 +865,7 @@ pub fn post_ffn(
             && x.numel() >= m * h
             && pe_in_bf16.numel() >= m * h
     );
+    check_disjoint_ro(&[ffn_out, post_ffw_norm], &[x, pe_in_bf16], "eg2 post_ffn")?;
     let p = ctx.pipeline("eg2_post_ffn", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -666,8 +908,20 @@ pub fn layer_out(
     if let Some(f) = out_f32 {
         check_f32(&[f], "eg2 layer_out f32")?;
         ensure!(f.numel() >= m * h);
+        let reads = [p_out, post_norm, out_scale, next_norm];
+        if final_layer {
+            check_disjoint_ro(&reads, &[x, f], "eg2 layer_out")?;
+        } else {
+            check_disjoint_ro(&reads, &[x, out_bf16, f], "eg2 layer_out")?;
+        }
     } else if final_layer {
         anyhow::bail!("eg2 layer_out requires out_f32 when final_layer is true");
+    } else {
+        check_disjoint_ro(
+            &[p_out, post_norm, out_scale, next_norm],
+            &[x, out_bf16],
+            "eg2 layer_out",
+        )?;
     }
     ensure!(h.is_multiple_of(4) && h > 0);
     ensure!(
@@ -722,18 +976,22 @@ pub fn geglu_bf16(
     if let Some(f) = out_f32 {
         check_f32(&[f], "eg2 geglu_bf16 out_f32")?;
         ensure!(f.numel() >= m * ff);
+        check_disjoint_ro(&[gate, up], &[out_bf16, f], "eg2 geglu_bf16")?;
+    } else {
+        check_disjoint_ro(&[gate, up], &[out_bf16], "eg2 geglu_bf16")?;
     }
     ensure!(
         gate.numel() >= m * ff && up.numel() >= m * ff && out_bf16.numel() >= m * ff
     );
     let want_f32 = u32::from(out_f32.is_some());
-    let f32_ref = out_f32.unwrap_or(gate);
+    let f32_ref = out_f32.unwrap_or(out_bf16);
+    let gx = if ff.is_multiple_of(4) { ff / 4 } else { ff };
     let p = ctx.pipeline("eg2_geglu_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
         &[gate.binding(), up.binding(), out_bf16.binding(), f32_ref.binding()],
         &[&u32_bytes(ff), &u32_bytes(m), &want_f32.to_le_bytes()],
-        Grid::Threads { grid: (ff, m, 1), threadgroup: (256, 1, 1) },
+        Grid::Threads { grid: (gx, m, 1), threadgroup: (256, 1, 1) },
     )
 }
 
@@ -757,6 +1015,9 @@ pub fn ple_gate_bf16(
     if let Some(f) = out_f32 {
         check_f32(&[f], "eg2 ple_gate_bf16 out_f32")?;
         ensure!(f.numel() >= m * ple_dim);
+        check_disjoint_ro(&[gate, inp_ple], &[out_bf16, f], "eg2 ple_gate_bf16")?;
+    } else {
+        check_disjoint_ro(&[gate, inp_ple], &[out_bf16], "eg2 ple_gate_bf16")?;
     }
     ensure!(
         gate.numel() >= m * ple_dim
@@ -764,13 +1025,14 @@ pub fn ple_gate_bf16(
             && out_bf16.numel() >= m * ple_dim
     );
     let want_f32 = u32::from(out_f32.is_some());
-    let f32_ref = out_f32.unwrap_or(gate);
+    let f32_ref = out_f32.unwrap_or(out_bf16);
+    let gx = if ple_dim.is_multiple_of(4) { ple_dim / 4 } else { ple_dim };
     let p = ctx.pipeline("eg2_ple_gate_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
         &[gate.binding(), inp_ple.binding(), out_bf16.binding(), f32_ref.binding()],
         &[&u32_bytes(ple_dim), &u32_bytes(m), &want_f32.to_le_bytes()],
-        Grid::Threads { grid: (ple_dim, m, 1), threadgroup: (256, 1, 1) },
+        Grid::Threads { grid: (gx, m, 1), threadgroup: (256, 1, 1) },
     )
 }
 
@@ -796,6 +1058,8 @@ pub fn mean_pool(
     ensure!(
         seq_starts.numel() > b && out_f32.numel() >= b * h && out_bf16.numel() >= b * h
     );
+    check_disjoint_ro(&[h_final, seq_starts], &[out_f32, out_bf16], "eg2 mean_pool")?;
+    let col_groups = if b < 16 && h.is_multiple_of(16) { h / 16 } else { 1 };
     let p = ctx.pipeline("eg2_mean_pool", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &p,
@@ -806,13 +1070,150 @@ pub fn mean_pool(
             out_bf16.binding(),
         ],
         &[&u32_bytes(h)],
-        Grid::Threadgroups { groups: (b, 1, 1), threadgroup: (128, 1, 1) },
+        Grid::Threadgroups { groups: (b, col_groups, 1), threadgroup: (128, 1, 1) },
     )
 }
 
 // ---------------------------------------------------------------------------
-// Specialized BF16 / Q8_0 cooperative-matrix GEMM & fused epilogue dispatch
+// Specialized BF16 / Q8_0 / Q4_K / Q5_K cooperative-matrix GEMM, M5 INT8
+// cooperative-matrix GEMM, and fused epilogue dispatch
 // ---------------------------------------------------------------------------
+
+/// Whether the M5 16x16x16 `SINT8 x SINT8 -> SINT32` pre-quantized direct
+/// cooperative-matrix GEMM, GeGLU, and PLE kernels are enabled
+/// (`ctx.matrix16_int8()`, opt-out via `LILY_EG2_NO_I8=1`).
+pub fn i8_enabled(ctx: &MetalContext) -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let disabled = *DISABLED.get_or_init(|| {
+        std::env::var_os("LILY_EG2_NO_I8").as_deref() == Some("1".as_ref())
+    });
+    !disabled && ctx.matrix16_int8()
+}
+
+/// Minimum scratch byte length needed by the pre-quantized INT8 GEMM/GeGLU/PLE
+/// kernels (`eg2_quant_bf16_to_i8_g32_b`) for `[m, k]` BF16 activations.
+/// Set `want_qsum = true` when any Q4_K weights will read this scratch.
+pub fn i8_scratch_bytes(m: usize, k: usize, want_qsum: bool) -> Option<usize> {
+    if !k.is_multiple_of(32) || m == 0 || k == 0 {
+        return None;
+    }
+    let m_pad = m.div_ceil(16).checked_mul(16)?;
+    let aq_bytes = m_pad.checked_mul(k)?;
+    let am_off = (aq_bytes.checked_add(255)?) & !255;
+    let am_bytes = m_pad.checked_mul(k / 32)?.checked_mul(4)?;
+    let end = am_off.checked_add(am_bytes)?;
+    if !want_qsum {
+        return Some(end);
+    }
+    let qs_off = (end.checked_add(255)?) & !255;
+    qs_off.checked_add(am_bytes)
+}
+
+type BufferBinding<'a> = (&'a crate::metal::GpuBuffer, usize);
+
+fn i8_scratch_bindings(
+    scratch: &Tensor,
+    m: usize,
+    k: usize,
+    want_qsum: bool,
+) -> Option<(BufferBinding<'_>, BufferBinding<'_>, BufferBinding<'_>)> {
+    let need = i8_scratch_bytes(m, k, want_qsum)?;
+    if scratch.byte_len() < need {
+        return None;
+    }
+    let m_pad = m.div_ceil(16) * 16;
+    let am_off = (m_pad * k + 255) & !255;
+    let am_bytes = m_pad * (k / 32) * 4;
+    let qs_off = if want_qsum { (am_off + am_bytes + 255) & !255 } else { am_off };
+    let (buf, base) = scratch.binding();
+    Some(((buf, base), (buf, base + am_off), (buf, base + qs_off)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_quant_i8_b<'a>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x_bf16: &Tensor,
+    scratch: &'a Tensor,
+    m: usize,
+    k: usize,
+) -> Result<(BufferBinding<'a>, BufferBinding<'a>)> {
+    let (aq_b, am_b, _) = i8_scratch_bindings(scratch, m, k, false)
+        .ok_or_else(|| anyhow::anyhow!("eg2 i8 scratch too small for {m}x{k}"))?;
+    #[cfg(target_os = "linux")]
+    crate::kernels::ensure_disjoint(x_bf16, scratch, "eg2 quant_i8 x/scratch")?;
+    let p =
+        ctx.pipeline("eg2_quant_bf16_to_i8_g32_b_m32", SOURCE_GEMM, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[x_bf16.binding(), aq_b, am_b],
+        &[&u32_bytes(m), &u32_bytes(k)],
+        Grid::Threadgroups {
+            groups: (k / 32, m.div_ceil(32), 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    Ok((aq_b, am_b))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_i8_sets_shader(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x_bf16: &Tensor,
+    scratch: &Tensor,
+    sets: &[(&glm53::QWeight, &Tensor)],
+    m: usize,
+) -> Result<()> {
+    ensure!((1..=3).contains(&sets.len()), "eg2 i8 sets len {}", sets.len());
+    let w0 = sets[0].0;
+    ensure!(w0.ty == GgmlType::Q8_0, "eg2 i8 sets expects Q8_0, got {:?}", w0.ty);
+    ensure!(x_bf16.numel() >= m * w0.cols);
+    let (aq_b, am_b) = dispatch_quant_i8_b(ctx, pass, x_bf16, scratch, m, w0.cols)?;
+
+    let y0b = sets[0].1.binding();
+    let mut w_binds = [w0.t.binding(); 3];
+    let mut y_binds = [y0b; 3];
+    let mut groups_x = 0usize;
+    let mut ns = [0usize; 3];
+    for (s, &(w, y)) in sets.iter().enumerate() {
+        ensure!(w.ty == w0.ty && w.cols == w0.cols && w.row_bytes == w0.row_bytes);
+        check_f32(&[y], "eg2 i8 sets out")?;
+        ensure!(y.numel() >= m * w.rows);
+        #[cfg(target_os = "linux")]
+        {
+            crate::kernels::ensure_disjoint(scratch, y, "eg2 i8 sets scratch/y")?;
+            crate::kernels::ensure_disjoint(&w.t, y, "eg2 i8 sets w/y")?;
+        }
+        w_binds[s] = w.t.binding();
+        y_binds[s] = y.binding();
+        ns[s] = w.rows;
+        groups_x += w.rows.div_ceil(64);
+    }
+    let params = [
+        &u32_bytes(w0.cols)[..],
+        &u32_bytes(m),
+        &u32_bytes(w0.row_bytes),
+        &u32_bytes(ns[0]),
+        &u32_bytes(ns[1]),
+        &u32_bytes(ns[2]),
+    ];
+    let grid = Grid::Threadgroups {
+        groups: (groups_x, m.div_ceil(64), 1),
+        threadgroup: (128, 1, 1),
+    };
+    let p = ctx.pipeline("eg2_i8_q8_0_sets_m64", SOURCE_GEMM, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[
+            aq_b, am_b, w_binds[0], w_binds[1], w_binds[2], y_binds[0], y_binds[1],
+            y_binds[2],
+        ],
+        &params,
+        grid,
+    )
+}
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_sets_shader(
@@ -828,6 +1229,7 @@ fn dispatch_sets_shader(
 ) -> Result<()> {
     ensure!((1..=3).contains(&sets.len()), "eg2 sets len {}", sets.len());
     let w0 = sets[0].0;
+    ensure!(x_bf16.numel() >= m * w0.cols);
     let x0b = x_bf16.binding();
     let y0b = sets[0].1.binding();
     let mut bindings =
@@ -838,6 +1240,11 @@ fn dispatch_sets_shader(
         ensure!(w.ty == w0.ty && w.cols == w0.cols && w.row_bytes == w0.row_bytes);
         check_f32(&[y], "eg2 sets out")?;
         ensure!(y.numel() >= m * w.rows);
+        #[cfg(target_os = "linux")]
+        {
+            crate::kernels::ensure_disjoint(x_bf16, y, "eg2 sets x/y")?;
+            crate::kernels::ensure_disjoint(&w.t, y, "eg2 sets w/y")?;
+        }
         bindings[1 + s] = w.t.binding();
         bindings[4 + s] = y.binding();
         ns[s] = w.rows;
@@ -868,6 +1275,20 @@ pub fn proj_sets(
     sets: &[(&glm53::QWeight, &Tensor)],
     m: usize,
 ) -> Result<()> {
+    proj_sets_i8(ctx, pass, x_f32, x_bf16, sets, m, None)
+}
+
+/// Like [`proj_sets`], using the M5 pre-quantized zero-SMEM INT8 cooperative-matrix
+/// kernels when `i8_enabled(ctx)` and `i8_scratch` has enough capacity.
+pub fn proj_sets_i8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x_f32: &Tensor,
+    x_bf16: &Tensor,
+    sets: &[(&glm53::QWeight, &Tensor)],
+    m: usize,
+    i8_scratch: Option<&Tensor>,
+) -> Result<()> {
     if m == 0 || sets.is_empty() {
         return Ok(());
     }
@@ -881,12 +1302,21 @@ pub fn proj_sets(
     // `needs_f32` said would be written for it.
     if !uniform {
         for set in sets {
-            proj_sets(ctx, pass, x_f32, x_bf16, std::slice::from_ref(set), m)?;
+            proj_sets_i8(
+                ctx,
+                pass,
+                x_f32,
+                x_bf16,
+                std::slice::from_ref(set),
+                m,
+                i8_scratch,
+            )?;
         }
         return Ok(());
     }
     if ctx.matrix_units() && sets.len() <= 3 && uniform {
         let total_n: usize = sets.iter().map(|(w, _)| w.rows).sum();
+        let use_i8 = i8_enabled(ctx);
         if w0.ty == GgmlType::Bf16 && w0.cols.is_multiple_of(64) {
             if m <= 16 {
                 let s3: Vec<_> = sets.iter().map(|&(w, y)| (w, y, 0u8)).collect();
@@ -909,7 +1339,7 @@ pub fn proj_sets(
                     m.div_ceil(16),
                     128,
                 );
-            } else if m <= 64 {
+            } else if m <= 64 || (m <= 128 && total_n <= 512) {
                 return dispatch_sets_shader(
                     ctx,
                     pass,
@@ -957,6 +1387,12 @@ pub fn proj_sets(
                     m.div_ceil(16),
                     128,
                 );
+            } else if use_i8
+                && (m > 64 || total_n >= 1024)
+                && let Some(sc) = i8_scratch
+                && i8_scratch_bindings(sc, m, w0.cols, false).is_some()
+            {
+                return dispatch_i8_sets_shader(ctx, pass, x_bf16, sc, sets, m);
             } else if m <= 64 {
                 return dispatch_sets_shader(
                     ctx,
@@ -995,21 +1431,30 @@ pub fn proj_sets(
                 );
             }
         }
-        if w0.ty == GgmlType::Q4K
-            && w0.cols.is_multiple_of(256)
-            && m > glm53::GEMV_MAX_ROWS
-        {
-            if m <= 64 {
+        if w0.ty == GgmlType::Q4K && w0.cols.is_multiple_of(256) {
+            if m <= 32 && (m <= 16 || total_n <= 1024) {
                 return dispatch_sets_shader(
                     ctx,
                     pass,
-                    "eg2_gemm_q4_k_sets_m64",
+                    "eg2_cmat_q4_k_n16_sk4",
                     x_bf16,
                     sets,
                     m,
-                    64,
-                    m.div_ceil(64),
+                    16,
+                    m.div_ceil(16),
                     128,
+                );
+            } else if m <= 64 {
+                return dispatch_sets_shader(
+                    ctx,
+                    pass,
+                    "eg2_gemm_q4_k_sets_m16",
+                    x_bf16,
+                    sets,
+                    m,
+                    32,
+                    m.div_ceil(16),
+                    32,
                 );
             } else {
                 return dispatch_sets_shader(
@@ -1025,11 +1470,68 @@ pub fn proj_sets(
                 );
             }
         }
+        if w0.ty == GgmlType::Q5K
+            && w0.cols.is_multiple_of(256)
+            && m > glm53::gemv_max_rows(w0.ty)
+            && m <= 128
+        {
+            return dispatch_sets_shader(
+                ctx,
+                pass,
+                "eg2_gemm_q5_k_sets_m64",
+                x_bf16,
+                sets,
+                m,
+                64,
+                m.div_ceil(64),
+                128,
+            );
+        }
     }
 
-    // Fallback: group by uniform type if m <= GEMV_MAX_ROWS, else gemm_bx / gemm.
+    // Unquantized F16/BF16/F32 with K % 16 == 0 and K % 64 != 0 (e.g. MedGemma 2
+    // 26B-A4B vision ffn_down with K = 4304 in F16).
+    if k16_takes(w0) {
+        let mu = ctx.matrix_units();
+        let name = match (mu, w0.ty) {
+            (true, GgmlType::F16) => "eg2_gemm_k16_f16",
+            (true, GgmlType::Bf16) => "eg2_gemm_k16_bf16",
+            (true, GgmlType::F32) => "eg2_gemm_k16_f32",
+            (false, GgmlType::F16) => "eg2_sgemm_k16_f16",
+            (false, GgmlType::Bf16) => "eg2_sgemm_k16_bf16",
+            (false, GgmlType::F32) => "eg2_sgemm_k16_f32",
+            _ => unreachable!(),
+        };
+        let src = if mu { SOURCE_GEMM } else { SOURCE };
+        let p = ctx.pipeline(name, src, MslVersion::V3_1)?;
+        for &(w, y) in sets {
+            check_f32(&[y], "eg2 k16 out")?;
+            ensure!(y.numel() >= m * w.rows);
+            let x = if mu { x_bf16 } else { x_f32 };
+            ensure!(x.numel() >= m * w.cols);
+            #[cfg(target_os = "linux")]
+            {
+                crate::kernels::ensure_disjoint(x, y, "eg2 k16 x/y")?;
+                crate::kernels::ensure_disjoint(&w.t, y, "eg2 k16 w/y")?;
+            }
+            let (groups, tg) = if mu {
+                ((w.rows.div_ceil(64), m.div_ceil(32), 1), (64, 1, 1))
+            } else {
+                ((w.rows.div_ceil(16), m.div_ceil(16), 1), (256, 1, 1))
+            };
+            pass.dispatch_at(
+                &p,
+                &[x.binding(), w.t.binding(), y.binding()],
+                &[&u32_bytes(w.cols), &u32_bytes(w.rows), &u32_bytes(m)],
+                Grid::Threadgroups { groups, threadgroup: tg },
+            )?;
+        }
+        return Ok(());
+    }
+
+    // Fallback: group by uniform type if m <= gemv_max_rows(ty), else gemm_bx / gemm.
     let gemv_takes = sets.iter().all(|(w, _)| gemv_takes_width(w.cols));
-    if m <= glm53::GEMV_MAX_ROWS && gemv_takes {
+    if m <= glm53::gemv_max_rows(w0.ty) && gemv_takes {
         let mut i = 0;
         while i < sets.len() {
             let ty = sets[i].0.ty;
@@ -1059,10 +1561,21 @@ pub fn proj_sets(
     Ok(())
 }
 
+/// Whether the dedicated `K % 16 == 0` F16/BF16/F32 GEMM handles weight `w`
+/// (widths not divisible by 64 that `glm53::gemm` rejects).
+pub(crate) fn k16_takes(w: &glm53::QWeight) -> bool {
+    matches!(w.ty, GgmlType::F16 | GgmlType::Bf16 | GgmlType::F32)
+        && w.cols.is_multiple_of(16)
+        && !w.cols.is_multiple_of(64)
+}
+
 /// Whether `glm53::gemv_sets` accepts a weight of width `cols`.
 /// A GEMV row is 32-value tasks, a power of two of them below 32: the vision
 /// tower's 768-wide rows are 24, so they take the GEMM instead.
 fn gemv_takes_width(cols: usize) -> bool {
+    if !cols.is_multiple_of(32) {
+        return false;
+    }
     let tasks = cols / 32;
     tasks >= 32 || tasks.is_power_of_two()
 }
@@ -1073,16 +1586,21 @@ pub fn needs_f32(w: &glm53::QWeight, m: usize, mu: bool) -> bool {
     if !mu {
         return true;
     }
+    if k16_takes(w) {
+        return false;
+    }
     if (w.ty == GgmlType::Bf16 && w.cols.is_multiple_of(64))
         || (w.ty == GgmlType::Q8_0 && w.cols.is_multiple_of(32))
+        || (w.ty == GgmlType::Q4K && w.cols.is_multiple_of(256))
     {
         return false;
     }
-    (m <= glm53::GEMV_MAX_ROWS && gemv_takes_width(w.cols)) || !glm53::gemm_bx_takes(w)
+    (m <= glm53::gemv_max_rows(w.ty) && gemv_takes_width(w.cols))
+        || !glm53::gemm_bx_takes(w)
 }
 
 /// Fused FFN `gelu_tanh(gate @ x) * (up @ x) -> out_bf16` (and optional `out_f32`).
-/// Uses fused GEMM on BF16/Q8_0 with MU when `out_f32` is not required, else
+/// Uses fused GEMM on BF16/Q8_0/Q4_K with MU when `out_f32` is not required, else
 /// separate projections + [`geglu_bf16`].
 #[allow(clippy::too_many_arguments)]
 pub fn geglu_proj(
@@ -1097,6 +1615,39 @@ pub fn geglu_proj(
     gate_scratch: &Tensor,
     up_scratch: &Tensor,
     m: usize,
+) -> Result<()> {
+    geglu_proj_i8(
+        ctx,
+        pass,
+        gate,
+        up,
+        x_f32,
+        x_bf16,
+        out_bf16,
+        out_f32,
+        gate_scratch,
+        up_scratch,
+        m,
+        None,
+    )
+}
+
+/// Like [`geglu_proj`], using the M5 pre-quantized zero-SMEM INT8 fused GeGLU
+/// kernel when `i8_enabled(ctx)` and `i8_scratch` has enough capacity.
+#[allow(clippy::too_many_arguments)]
+pub fn geglu_proj_i8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &glm53::QWeight,
+    up: &glm53::QWeight,
+    x_f32: &Tensor,
+    x_bf16: &Tensor,
+    out_bf16: &Tensor,
+    out_f32: Option<&Tensor>,
+    gate_scratch: &Tensor,
+    up_scratch: &Tensor,
+    m: usize,
+    i8_scratch: Option<&Tensor>,
 ) -> Result<()> {
     if m == 0 {
         return Ok(());
@@ -1113,6 +1664,50 @@ pub fn geglu_proj(
         && gate.ty == up.ty
         && gate.row_bytes == up.row_bytes
     {
+        if i8_enabled(ctx)
+            && gate.ty == GgmlType::Q8_0
+            && k.is_multiple_of(32)
+            && m > 32
+            && let Some(sc) = i8_scratch
+            && i8_scratch_bindings(sc, m, k, false).is_some()
+        {
+            let (aq_b, am_b) = dispatch_quant_i8_b(ctx, pass, x_bf16, sc, m, k)?;
+            #[cfg(target_os = "linux")]
+            {
+                crate::kernels::ensure_disjoint(
+                    sc,
+                    out_bf16,
+                    "eg2 i8 geglu scratch/out",
+                )?;
+                crate::kernels::ensure_disjoint(
+                    &gate.t,
+                    out_bf16,
+                    "eg2 i8 geglu gate/out",
+                )?;
+                crate::kernels::ensure_disjoint(
+                    &up.t,
+                    out_bf16,
+                    "eg2 i8 geglu up/out",
+                )?;
+            }
+            let p =
+                ctx.pipeline("eg2_i8_geglu_q8_0_m32", SOURCE_GEMM, MslVersion::V3_1)?;
+            return pass.dispatch_at(
+                &p,
+                &[aq_b, am_b, gate.t.binding(), up.t.binding(), out_bf16.binding()],
+                &[
+                    &u32_bytes(k),
+                    &u32_bytes(ff),
+                    &u32_bytes(m),
+                    &u32_bytes(gate.row_bytes),
+                ],
+                Grid::Threadgroups {
+                    groups: (ff.div_ceil(64), m.div_ceil(32), 1),
+                    threadgroup: (128, 1, 1),
+                },
+            );
+        }
+
         let spec = match gate.ty {
             GgmlType::Bf16 if k.is_multiple_of(64) => Some(if m <= 16 {
                 ("eg2_gemm_geglu_bf16_sk4", (ff.div_ceil(16), 1, 1), 128)
@@ -1128,24 +1723,26 @@ pub fn geglu_proj(
             } else {
                 ("eg2_gemm_geglu_q8_0_m128", (ff.div_ceil(32), m.div_ceil(128), 1), 128)
             }),
-            GgmlType::Q4K if k.is_multiple_of(256) && m > glm53::GEMV_MAX_ROWS => {
-                Some(if m <= 64 {
-                    (
-                        "eg2_gemm_geglu_q4_k_m64",
-                        (ff.div_ceil(32), m.div_ceil(64), 1),
-                        128,
-                    )
-                } else {
-                    (
-                        "eg2_gemm_geglu_q4_k_m128",
-                        (ff.div_ceil(32), m.div_ceil(128), 1),
-                        128,
-                    )
-                })
-            }
+            GgmlType::Q4K if k.is_multiple_of(256) => Some(if m <= 16 {
+                ("eg2_gemm_geglu_q4_k_sk4", (ff.div_ceil(16), 1, 1), 128)
+            } else if m <= 64 {
+                ("eg2_gemm_geglu_q4_k_m16", (ff.div_ceil(16), m.div_ceil(32), 1), 32)
+            } else {
+                ("eg2_gemm_geglu_q4_k_m128", (ff.div_ceil(32), m.div_ceil(128), 1), 128)
+            }),
             _ => None,
         };
         if let Some((name, groups, tg)) = spec {
+            #[cfg(target_os = "linux")]
+            {
+                crate::kernels::ensure_disjoint(x_bf16, out_bf16, "eg2 geglu x/out")?;
+                crate::kernels::ensure_disjoint(
+                    &gate.t,
+                    out_bf16,
+                    "eg2 geglu gate/out",
+                )?;
+                crate::kernels::ensure_disjoint(&up.t, out_bf16, "eg2 geglu up/out")?;
+            }
             let p = ctx.pipeline(name, SOURCE_GEMM, MslVersion::V3_1)?;
             return pass.dispatch_at(
                 &p,
@@ -1166,7 +1763,15 @@ pub fn geglu_proj(
         }
     }
 
-    proj_sets(ctx, pass, x_f32, x_bf16, &[(gate, gate_scratch), (up, up_scratch)], m)?;
+    proj_sets_i8(
+        ctx,
+        pass,
+        x_f32,
+        x_bf16,
+        &[(gate, gate_scratch), (up, up_scratch)],
+        m,
+        i8_scratch,
+    )?;
     pass.memory_barrier()?;
     geglu_bf16(ctx, pass, gate_scratch, up_scratch, out_bf16, out_f32, ff, m)
 }
@@ -1187,6 +1792,37 @@ pub fn ple_proj(
     gate_scratch: &Tensor,
     m: usize,
 ) -> Result<()> {
+    ple_proj_i8(
+        ctx,
+        pass,
+        inp_gate,
+        x_f32,
+        x_bf16,
+        inp_ple,
+        out_bf16,
+        out_f32,
+        gate_scratch,
+        m,
+        None,
+    )
+}
+
+/// Like [`ple_proj`], using the M5 pre-quantized zero-SMEM INT8 fused PLE
+/// kernel when `i8_enabled(ctx)` and `i8_scratch` has enough capacity.
+#[allow(clippy::too_many_arguments)]
+pub fn ple_proj_i8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    inp_gate: &glm53::QWeight,
+    x_f32: &Tensor,
+    x_bf16: &Tensor,
+    inp_ple: &Tensor,
+    out_bf16: &Tensor,
+    out_f32: Option<&Tensor>,
+    gate_scratch: &Tensor,
+    m: usize,
+    i8_scratch: Option<&Tensor>,
+) -> Result<()> {
     if m == 0 {
         return Ok(());
     }
@@ -1201,6 +1837,56 @@ pub fn ple_proj(
     );
 
     if out_f32.is_none() && ctx.matrix_units() {
+        if i8_enabled(ctx)
+            && inp_gate.ty == GgmlType::Q8_0
+            && k.is_multiple_of(32)
+            && m > 64
+            && let Some(sc) = i8_scratch
+            && i8_scratch_bindings(sc, m, k, false).is_some()
+        {
+            let (aq_b, am_b) = dispatch_quant_i8_b(ctx, pass, x_bf16, sc, m, k)?;
+            #[cfg(target_os = "linux")]
+            {
+                crate::kernels::ensure_disjoint(
+                    sc,
+                    out_bf16,
+                    "eg2 i8 ple scratch/out",
+                )?;
+                crate::kernels::ensure_disjoint(
+                    &inp_gate.t,
+                    out_bf16,
+                    "eg2 i8 ple w/out",
+                )?;
+                crate::kernels::ensure_disjoint(
+                    inp_ple,
+                    out_bf16,
+                    "eg2 i8 ple inp/out",
+                )?;
+            }
+            let p =
+                ctx.pipeline("eg2_i8_ple_q8_0_m64", SOURCE_GEMM, MslVersion::V3_1)?;
+            return pass.dispatch_at(
+                &p,
+                &[
+                    aq_b,
+                    am_b,
+                    inp_gate.t.binding(),
+                    inp_ple.binding(),
+                    out_bf16.binding(),
+                ],
+                &[
+                    &u32_bytes(k),
+                    &u32_bytes(ple),
+                    &u32_bytes(m),
+                    &u32_bytes(inp_gate.row_bytes),
+                ],
+                Grid::Threadgroups {
+                    groups: (ple.div_ceil(64), m.div_ceil(64), 1),
+                    threadgroup: (128, 1, 1),
+                },
+            );
+        }
+
         let spec = match inp_gate.ty {
             GgmlType::Bf16 if k.is_multiple_of(64) => Some(if m <= 32 {
                 ("eg2_gemm_ple_bf16_sk4", (ple.div_ceil(16), m.div_ceil(16), 1), 128)
@@ -1216,24 +1902,26 @@ pub fn ple_proj(
             } else {
                 ("eg2_gemm_ple_q8_0_m128", (ple.div_ceil(64), m.div_ceil(128), 1), 128)
             }),
-            GgmlType::Q4K if k.is_multiple_of(256) && m > glm53::GEMV_MAX_ROWS => {
-                Some(if m <= 64 {
-                    (
-                        "eg2_gemm_ple_q4_k_m64",
-                        (ple.div_ceil(64), m.div_ceil(64), 1),
-                        128,
-                    )
-                } else {
-                    (
-                        "eg2_gemm_ple_q4_k_m128",
-                        (ple.div_ceil(64), m.div_ceil(128), 1),
-                        128,
-                    )
-                })
-            }
+            GgmlType::Q4K if k.is_multiple_of(256) => Some(if m <= 32 {
+                ("eg2_gemm_ple_q4_k_sk4", (ple.div_ceil(16), m.div_ceil(16), 1), 128)
+            } else if m <= 64 {
+                ("eg2_gemm_ple_q4_k_m64", (ple.div_ceil(64), m.div_ceil(64), 1), 128)
+            } else {
+                ("eg2_gemm_ple_q4_k_m128", (ple.div_ceil(64), m.div_ceil(128), 1), 128)
+            }),
             _ => None,
         };
         if let Some((name, groups, tg)) = spec {
+            #[cfg(target_os = "linux")]
+            {
+                crate::kernels::ensure_disjoint(x_bf16, out_bf16, "eg2 ple x/out")?;
+                crate::kernels::ensure_disjoint(
+                    &inp_gate.t,
+                    out_bf16,
+                    "eg2 ple w/out",
+                )?;
+                crate::kernels::ensure_disjoint(inp_ple, out_bf16, "eg2 ple inp/out")?;
+            }
             let p = ctx.pipeline(name, SOURCE_GEMM, MslVersion::V3_1)?;
             return pass.dispatch_at(
                 &p,
@@ -1254,9 +1942,72 @@ pub fn ple_proj(
         }
     }
 
-    proj_sets(ctx, pass, x_f32, x_bf16, &[(inp_gate, gate_scratch)], m)?;
+    proj_sets_i8(ctx, pass, x_f32, x_bf16, &[(inp_gate, gate_scratch)], m, i8_scratch)?;
     pass.memory_barrier()?;
     ple_gate_bf16(ctx, pass, gate_scratch, inp_ple, out_bf16, out_f32, ple, m)
+}
+
+/// Fused `per_layer_model_proj` + `inv_sqrt_h` + `per_layer_proj_norm` +
+/// transpose into `[n_layer, m, 512]` F32 (eliminates `ple_raw` scratch and the
+/// separate `ple_norm_transpose` pass). Returns `Ok(true)` if dispatched, or
+/// `Ok(false)` when the caller should fall back to `proj_sets + ple_norm_transpose`.
+#[allow(clippy::too_many_arguments)]
+pub fn ple_model_proj(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    w: &glm53::QWeight,
+    x_bf16: &Tensor,
+    norm_w: &Tensor,
+    ple_out: &Tensor,
+    n_layer: usize,
+    ple_dim: usize,
+    m: usize,
+    inv_sqrt_h: f32,
+    eps: f32,
+) -> Result<bool> {
+    if m == 0 || n_layer == 0 {
+        return Ok(true);
+    }
+    if !ctx.matrix_units() || ple_dim != 512 || w.rows != n_layer * 512 {
+        return Ok(false);
+    }
+    let name = match w.ty {
+        GgmlType::Bf16 if w.cols.is_multiple_of(64) => "eg2_ple_model_proj_bf16",
+        GgmlType::Q8_0 if w.cols.is_multiple_of(32) && m <= 64 => {
+            "eg2_ple_model_proj_q8_0"
+        }
+        _ => return Ok(false),
+    };
+    check_bf16(&[x_bf16], "eg2 ple_mp x_bf16")?;
+    check_f32(&[norm_w, ple_out], "eg2 ple_mp f32")?;
+    ensure!(
+        x_bf16.numel() >= m * w.cols
+            && norm_w.numel() >= 512
+            && ple_out.numel() >= n_layer * m * 512
+    );
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernels::ensure_disjoint(x_bf16, ple_out, "eg2 ple_mp x/out")?;
+        crate::kernels::ensure_disjoint(&w.t, ple_out, "eg2 ple_mp w/out")?;
+        crate::kernels::ensure_disjoint(norm_w, ple_out, "eg2 ple_mp norm/out")?;
+    }
+    let p = ctx.pipeline(name, SOURCE_GEMM, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[x_bf16.binding(), w.t.binding(), norm_w.binding(), ple_out.binding()],
+        &[
+            &u32_bytes(w.cols),
+            &u32_bytes(m),
+            &u32_bytes(w.row_bytes),
+            &f32_bytes(inv_sqrt_h),
+            &f32_bytes(eps),
+        ],
+        Grid::Threadgroups {
+            groups: (n_layer, m.div_ceil(16), 1),
+            threadgroup: (256, 1, 1),
+        },
+    )?;
+    Ok(true)
 }
 
 #[cfg(test)]

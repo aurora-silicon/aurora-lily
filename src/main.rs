@@ -233,11 +233,22 @@ struct Cli {
     #[arg(long)]
     ngram_lock: bool,
 
-    /// Draft tokens per step for speculative decoding with the checkpoint's
-    /// multi-token-prediction head (Qwen3.8-Flash-Next conversions that
-    /// include it); 0 turns the head off.
+    /// Draft tokens per step for speculative decoding (applies to the
+    /// checkpoint's built-in MTP head or to `--dflash2` when loaded); 0 turns
+    /// speculative drafting off.
     #[arg(long, default_value_t = 2)]
     mtp_drafts: usize,
+
+    /// Optional DFlash / DFlash2 parallel block-diffusion draft checkpoint
+    /// directory (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`,
+    /// `incoai/Qwen3.8-Flash-Next-DFlash2`, `incoai/GLM-5.3-Flash-DFlash2`,
+    /// `incoai/Inkling-2-Mini-DFlash2`, or `z-lab/Qwen3.5-{4B,9B}-DFlash`)
+    /// (Linux Vulkan only; default: `LILY_DFLASH2`). On unconstrained loads,
+    /// keeps the checkpoint's built-in MTP / DSpark head resident for reactive
+    /// fallback past DFlash's sliding window (`LILY_DFLASH2_HYBRID=0` skips it
+    /// to save memory). Disables disk-tier persistence and continuous batching.
+    #[arg(long)]
+    dflash2: Option<PathBuf>,
 
     /// The most memory lily should take, in GB (default: what the machine
     /// leaves after a reserve of 12 GB, or a sixth of memory, for the OS,
@@ -473,6 +484,7 @@ fn flag_values(matches: &ArgMatches) -> Vec<FlagValue> {
 /// Exits 75 when another lily instance holds the lock (`lily::instance`), 1
 /// on any other error.
 fn main() -> std::process::ExitCode {
+    lily::init_vulkan_env();
     lily::instance::exit_code(run())
 }
 
@@ -498,6 +510,7 @@ fn run() -> Result<()> {
         ngram_preload: cli.ngram_preload,
         ngram_lock: cli.ngram_lock,
         mtp_drafts: cli.mtp_drafts,
+        dflash2: cli.dflash2,
         memory_limit: lily::engine::memory_limit_bytes(
             cli.memory_limit_gb,
             cli.memory_gb,

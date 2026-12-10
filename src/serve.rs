@@ -64,7 +64,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{
     self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, ensure};
@@ -304,6 +304,9 @@ pub struct ServeOptions {
     pub ngram_lock: bool,
     /// Draft tokens per speculative step (0 disables the draft head).
     pub mtp_drafts: usize,
+    /// Optional DFlash2 parallel block-diffusion draft checkpoint directory
+    /// (`--dflash2`; `LILY_DFLASH2` when `None`).
+    pub dflash2: Option<std::path::PathBuf>,
     /// The most the process should take, in bytes (`--memory-limit-gb`;
     /// `None`: planned from the machine's memory alone).
     pub memory_limit: Option<u64>,
@@ -1068,6 +1071,7 @@ impl<M: LanguageModel> Engine<M> {
                 ngram_storage: options.ngram_storage,
                 ngram_checkpoint: options.ngram_checkpoint.clone(),
                 mmproj: options.mmproj.clone(),
+                dflash2: options.dflash2.clone(),
                 mtp_drafts: options.mtp_drafts,
                 vision: options.vision,
                 expert_slots: None,
@@ -1127,16 +1131,23 @@ impl<M: LanguageModel> Engine<M> {
             );
         }
         let tower = model.vision_tower();
+        let extra = model.extra_resident_bytes();
+        let loaded_resident = ctx.current_allocated() + extra;
         eprintln!(
-            "loaded {} in {:.1}s ({:.1} GB resident{}){}",
+            "loaded {} in {:.1}s ({:.1} GB resident{}{}){}",
             model_id::<M>(),
             started.elapsed().as_secs_f64(),
-            ctx.current_allocated() as f64 / 1e9,
+            loaded_resident as f64 / 1e9,
             match tower {
                 Some(VisionTower::Loaded { bytes, .. }) => {
                     format!(", {:.2} GB of it the vision tower", bytes as f64 / 1e9)
                 }
                 _ => String::new(),
+            },
+            if extra > 0 {
+                format!(", {:.2} GB ANE outside Vulkan", extra as f64 / 1e9)
+            } else {
+                String::new()
             },
             if drafts > 0 {
                 format!(", speculative decoding with {drafts} drafts per step")
@@ -1153,6 +1164,24 @@ impl<M: LanguageModel> Engine<M> {
                             "loaded ({:.2} GB, {blocks} blocks)",
                             bytes as f64 / 1e9
                         )
+                    }
+                    VisionTower::Absent => "absent from the checkpoint".to_string(),
+                    VisionTower::Off => "off".to_string(),
+                }
+            );
+        }
+        if let Some(audio) = model.audio_tower() {
+            eprintln!(
+                "audio tower: {}",
+                match audio {
+                    VisionTower::Loaded { bytes, blocks } if bytes > 0 => {
+                        format!(
+                            "loaded ({:.2} GB, {blocks} blocks)",
+                            bytes as f64 / 1e9
+                        )
+                    }
+                    VisionTower::Loaded { blocks, .. } => {
+                        format!("loaded ({blocks} blocks)")
                     }
                     VisionTower::Absent => "absent from the checkpoint".to_string(),
                     VisionTower::Off => "off".to_string(),
@@ -1206,7 +1235,7 @@ impl<M: LanguageModel> Engine<M> {
         let mut scratch = model.new_scratch_with_capacity(&ctx, max_seq)?;
         warm_up(&ctx, &model, &mut scratch)?;
 
-        let allocated = ctx.current_allocated();
+        let allocated = ctx.current_allocated() + model.extra_resident_bytes();
         let working_set = ctx.recommended_working_set();
         let paged = model.paged_storage_bytes();
         let gb = |bytes: usize| bytes as f64 / 1e9;
@@ -1440,8 +1469,9 @@ impl<M: LanguageModel> Engine<M> {
         let preload_fits = |table_bytes: u64| {
             const RESERVE: u64 = 12 << 30;
             crate::qwen4exp::weights::physical_memory().is_none_or(|ram| {
-                ram.saturating_sub(ctx.current_allocated() as u64)
-                    >= table_bytes + RESERVE
+                ram.saturating_sub(
+                    (ctx.current_allocated() + model.extra_resident_bytes()) as u64,
+                ) >= table_bytes + RESERVE
             })
         };
         let preload = match model.paged_table() {
@@ -1544,7 +1574,7 @@ impl<M: LanguageModel> Engine<M> {
         if let Some(mut preload) = preload {
             preload.stop();
         }
-        let resident = ctx.current_allocated();
+        let resident = ctx.current_allocated() + model.extra_resident_bytes();
         // A faulted queue cannot run the snapshot blits, and what its last
         // command buffers left in the caches is not trustworthy either: the
         // sessions are dropped and clients re-prefill (the disk tier's
@@ -1650,6 +1680,7 @@ impl<M: LanguageModel> Engine<M> {
             max_tokens: p.max_tokens,
             sampling: &p.sampling,
             stop_tokens: &[],
+            ignore_eos: p.ignore_eos,
             drafts: *drafts,
             thinking: thinking.as_ref(),
         };
@@ -1847,6 +1878,33 @@ fn warm_up<M: LanguageModel>(
             );
         }
     }
+    // Compile speculative drafting and verification pipelines at startup so
+    // the first live request does not absorb cold shader compilation.
+    if model.max_drafts() > 0 {
+        let warm_k = model.max_drafts().min(3);
+        let init_drafts = model.draft_initial(
+            ctx,
+            &mut state,
+            scratch,
+            1,
+            warm_k,
+            &greedy,
+            1,
+        )?;
+        if !init_drafts.is_empty() {
+            let (_sampled, pending) = model.verify(
+                ctx,
+                &mut state,
+                scratch,
+                1,
+                &init_drafts,
+                &greedy,
+                1,
+                warm_k,
+            )?;
+            model.finish_speculation(ctx, &mut state, scratch, 0, false, pending)?;
+        }
+    }
     let (built, build_secs) = ctx.build_stats();
     let prefill = crate::stats::counters().since(counters_before).prefill;
     let vm = crate::stats::vm_counters()
@@ -2007,18 +2065,6 @@ fn checkpoint_has_vision_tower(
 /// the checkpoint. A request with an image is refused with the reason
 /// otherwise, and never reaches the engine.
 fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy> {
-    let available = if options.vision == VisionMode::Off {
-        ensure!(
-            options.mmproj.is_none(),
-            "--mmproj cannot be combined with --vision off"
-        );
-        Err("the vision tower is not loaded (--vision off)".to_owned())
-    } else if !checkpoint_has_vision_tower(model_dir, options.mmproj.as_deref())? {
-        Err("this checkpoint carries no vision tower; images are not supported"
-            .to_owned())
-    } else {
-        Ok(())
-    };
     ensure!(
         options.image_min_pixels > 0
             && options.image_min_pixels <= options.image_max_pixels,
@@ -2026,13 +2072,101 @@ fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy>
         options.image_min_pixels,
         options.image_max_pixels
     );
+    let limits = ImageLimits {
+        max_pixels: options.image_max_pixels,
+        min_pixels: options.image_min_pixels,
+        ..ImageLimits::default()
+    };
+    if options.vision == VisionMode::Off {
+        ensure!(
+            options.mmproj.is_none(),
+            "--mmproj cannot be combined with --vision off"
+        );
+    }
+
+    if crate::gguf::is_gguf(model_dir) {
+        let g = crate::gguf::Gguf::open(model_dir)?;
+        if g.architecture().ok() == Some(crate::gemma4::config::ARCH) {
+            let hidden = g
+                .u64(&format!("{}.embedding_length", crate::gemma4::config::ARCH))?
+                as usize;
+            if options.vision == VisionMode::Off {
+                return Ok(ImagePolicy {
+                    limits,
+                    available: Err(
+                        "the vision tower is not loaded (--vision off)".to_owned()
+                    ),
+                    audio_available: Err(
+                        "multimodal towers are not loaded (--vision off)".to_owned(),
+                    ),
+                    mode: api::MediaMode::Gemma4 { vision: None, audio: None },
+                    memo: Default::default(),
+                });
+            }
+            let mmproj_path = match options.mmproj.as_ref() {
+                Some(p) => Some(p.clone()),
+                None => crate::embeddinggemma2::mmproj::find_mmproj_beside(
+                    model_dir, hidden,
+                )?,
+            };
+            if let Some(p) = mmproj_path {
+                let mg = crate::gguf::Gguf::open(&p)
+                    .with_context(|| format!("opening mmproj {}", p.display()))?;
+                let mm_cfg = crate::embeddinggemma2::mmproj::MmProjConfig::from_gguf(
+                    &mg, hidden,
+                )?;
+                mm_cfg.validate_gguf(&mg)?;
+                let available = if mm_cfg.vision.is_some() {
+                    Ok(())
+                } else {
+                    Err("loaded mmproj carries no vision encoder".to_owned())
+                };
+                let audio_available = if mm_cfg.audio.is_some() {
+                    Ok(())
+                } else {
+                    Err("loaded mmproj carries no audio encoder".to_owned())
+                };
+                return Ok(ImagePolicy {
+                    limits,
+                    available,
+                    audio_available,
+                    mode: api::MediaMode::Gemma4 {
+                        vision: mm_cfg.vision.map(Box::new),
+                        audio: mm_cfg.audio.map(Box::new),
+                    },
+                    memo: Default::default(),
+                });
+            }
+            return Ok(ImagePolicy {
+                limits,
+                available: Err(
+                    "no companion mmproj GGUF found; images are not supported"
+                        .to_owned(),
+                ),
+                audio_available: Err(
+                    "no companion mmproj GGUF found; audio is not supported".to_owned(),
+                ),
+                mode: api::MediaMode::Gemma4 { vision: None, audio: None },
+                memo: Default::default(),
+            });
+        }
+    }
+
+    let available = if options.vision == VisionMode::Off {
+        Err("the vision tower is not loaded (--vision off)".to_owned())
+    } else if !checkpoint_has_vision_tower(model_dir, options.mmproj.as_deref())? {
+        Err("this checkpoint carries no vision tower; images are not supported"
+            .to_owned())
+    } else {
+        Ok(())
+    };
     Ok(ImagePolicy {
-        limits: ImageLimits {
-            max_pixels: options.image_max_pixels,
-            min_pixels: options.image_min_pixels,
-            ..ImageLimits::default()
-        },
+        limits,
         available,
+        audio_available: Err(
+            "this checkpoint carries no audio tower; audio is not supported".to_owned(),
+        ),
+        mode: api::MediaMode::Qwen4,
         memo: Default::default(),
     })
 }
@@ -2205,9 +2339,74 @@ enum EmbedCmd {
 type EmbedError = (u16, &'static str, String);
 type EmbedResult = std::result::Result<Vec<Vec<f32>>, EmbedError>;
 
+/// In-flight host memory cap across all queued and running decoded embedding
+/// media requests (~1 GiB, matching the single-request media token ceiling).
+const MAX_INFLIGHT_MEDIA_BYTES: usize = 1 << 30;
+
+/// Byte cap on decoded embedding media held between `prepare_embedding` and the
+/// engine finishing the batch. Keeps host memory bounded while letting CPU
+/// decode(N+1) overlap with GPU(N) and concurrent media requests batch cleanly.
+struct DecodedMediaBudget {
+    used: Mutex<usize>,
+    freed: Condvar,
+    limit: usize,
+}
+
+struct MediaMemHeld {
+    budget: Arc<DecodedMediaBudget>,
+    bytes: usize,
+}
+
+impl DecodedMediaBudget {
+    fn new(limit: usize) -> Self {
+        Self { used: Mutex::new(0), freed: Condvar::new(), limit }
+    }
+
+    fn acquire(
+        self: &Arc<Self>,
+        bytes: usize,
+        shutdown: &Shutdown,
+    ) -> Option<MediaMemHeld> {
+        if bytes == 0 {
+            return Some(MediaMemHeld { budget: Arc::clone(self), bytes: 0 });
+        }
+        let mut used = self.used.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if shutdown.requested() {
+                return None;
+            }
+            if *used == 0 || used.saturating_add(bytes) <= self.limit {
+                *used += bytes;
+                return Some(MediaMemHeld { budget: Arc::clone(self), bytes });
+            }
+            let (guard, _) = self
+                .freed
+                .wait_timeout(used, Duration::from_millis(50))
+                .unwrap_or_else(|p| p.into_inner());
+            used = guard;
+        }
+    }
+
+    fn wake(&self) {
+        self.freed.notify_all();
+    }
+}
+
+impl Drop for MediaMemHeld {
+    fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
+        let mut used = self.budget.used.lock().unwrap_or_else(|p| p.into_inner());
+        *used = used.saturating_sub(self.bytes);
+        self.budget.freed.notify_all();
+    }
+}
+
 struct EmbedJob {
     prepared: api::PreparedEmbedding,
     reply: Sender<EmbedResult>,
+    _media_mem: Option<MediaMemHeld>,
 }
 
 struct EmbedFront {
@@ -2224,11 +2423,12 @@ struct EmbedFront {
     api_key: Option<ApiKey>,
     max_body: usize,
     bodies: BodyBudget,
-    /// Held by a media request from decoding until the engine answers, so
-    /// one request's decoded media is in memory at a time.
-    // shortcut: media requests run one at a time, with only CPU time bounding
-    // a decode; budget decoded bytes instead if they need to overlap.
+    /// Serializes active CPU media decoding (which fans out across rayon and may
+    /// spawn ffmpeg), released immediately after `prepare_embedding` so CPU
+    /// decode(N+1) overlaps with GPU(N) while `decoded_media` bounds total
+    /// queued + active host memory.
     media: Mutex<()>,
+    decoded_media: Arc<DecodedMediaBudget>,
     /// The longest sequence the loaded model takes; the engine lowers it
     /// before it is ready.
     max_seq: Arc<AtomicUsize>,
@@ -2557,6 +2757,7 @@ fn run_embeddings(
                             batch_jobs.iter().map(|j| j.prepared.len()).sum();
                         let mut mm_inputs = Vec::with_capacity(total_seqs);
                         let mut meta = Vec::with_capacity(batch_jobs.len());
+                        let mut media_guards = Vec::with_capacity(batch_jobs.len());
                         for job in batch_jobs {
                             let count = job.prepared.len();
                             let dim = job.prepared.dimensions;
@@ -2567,10 +2768,15 @@ fn run_embeddings(
                                 mm_inputs.extend(inputs);
                             }
                             meta.push((count, dim, norm, job.reply));
+                            if let Some(guard) = job._media_mem {
+                                media_guards.push(guard);
+                            }
                         }
                         let res = model
                             .embed_multimodal(&ctx, &mut sc, &mm_inputs, None, false)
                             .map(|(vecs, _)| vecs);
+                        drop(mm_inputs);
+                        drop(media_guards);
                         (res, meta)
                     };
                     let profiles = crate::metal::profile::take();
@@ -2646,10 +2852,12 @@ fn run_embeddings(
             .context("spawning the embedding engine thread")?
     };
 
+    let decoded_media = Arc::new(DecodedMediaBudget::new(MAX_INFLIGHT_MEDIA_BYTES));
     {
         let shutdown = shutdown.clone();
         let lifecycle = lifecycle.clone();
         let jobs = jobs.clone();
+        let decoded_media = decoded_media.clone();
         signals.spawn_handler(move |signal| {
             if shutdown.requested() {
                 eprintln!("second {signal}: exiting now");
@@ -2659,6 +2867,7 @@ fn run_embeddings(
             eprintln!("{signal}: stopping embedding server");
             shutdown.requested.store(true, Ordering::Release);
             lifecycle.set(State::Stopping);
+            decoded_media.wake();
             let _ = jobs.try_send(EmbedCmd::Wake);
             let _ = TcpStream::connect_timeout(
                 &loopback_of(address),
@@ -2687,6 +2896,7 @@ fn run_embeddings(
         max_body,
         bodies: BodyBudget::new(max_body.saturating_mul(BODIES_IN_FLIGHT)),
         media: Mutex::new(()),
+        decoded_media,
         max_seq: max_seq.clone(),
     });
     for stream in listener.incoming() {
@@ -2726,32 +2936,46 @@ fn run_embeddings(
     Ok(())
 }
 
-/// Prepares the request and has the engine embed it. The media lock lives
-/// only here, so no client's reading of an answer holds it.
+/// Prepares the request and has the engine embed it. `front.media` is held only
+/// while decoding (`prepare_embedding`) and reserving space in `decoded_media`,
+/// then dropped before queueing and `rx.recv()` so CPU decode(N+1) overlaps
+/// with GPU(N) and concurrent media requests can batch cleanly.
 fn answer_embedding(
     front: &EmbedFront,
     request: &mut http::Request,
     held: BodyHeld<'_>,
 ) -> std::result::Result<Value, EmbedError> {
     let refused = |status, kind, why: &str| (status, kind, why.to_owned());
-    let mut media = None;
     let parsed = serde_json::from_slice::<api::EmbeddingRequest>(&request.body)
         .context("parsing the embedding request")
         .and_then(|r| {
-            media = r.may_decode_media().then(|| {
+            let _media = r.may_decode_media().then(|| {
                 front.media.lock().unwrap_or_else(|poison| poison.into_inner())
             });
             // A request that waited through a shutdown decodes nothing.
             ensure!(!front.shutdown.requested(), "the server is shutting down");
             let mut cfg = front.cfg.clone();
             cfg.context_length = front.max_seq.load(Ordering::Acquire);
-            api::prepare_embedding(r, &front.tokenizer, &cfg, &front.mm)
+            let prepared =
+                api::prepare_embedding(r, &front.tokenizer, &cfg, &front.mm)?;
+            let media_bytes = prepared.decoded_media_bytes();
+            let media_mem = if media_bytes > 0 {
+                Some(
+                    front
+                        .decoded_media
+                        .acquire(media_bytes, &front.shutdown)
+                        .context("the server is shutting down")?,
+                )
+            } else {
+                None
+            };
+            Ok((prepared, media_mem))
         });
     release_body(request, held);
     if front.shutdown.requested() {
         return Err(refused(503, "server_error", "the server is shutting down"));
     }
-    let prepared =
+    let (prepared, media_mem) =
         parsed.map_err(|error| (400, "invalid_request_error", format!("{error:#}")))?;
     let format = prepared.format;
     let prompt_tokens = prepared.prompt_tokens;
@@ -2762,9 +2986,11 @@ fn answer_embedding(
     if !front.queue.admit() {
         return Err(full());
     }
-    if let Err(error) =
-        front.jobs.try_send(EmbedCmd::Job(EmbedJob { prepared, reply: tx }))
-    {
+    if let Err(error) = front.jobs.try_send(EmbedCmd::Job(EmbedJob {
+        prepared,
+        reply: tx,
+        _media_mem: media_mem,
+    })) {
         front.queue.left();
         return Err(match error {
             TrySendError::Full(_) => full(),
@@ -3951,7 +4177,7 @@ fn send_dashboard(
 /// default 2 048-token image cap takes 288 MiB.
 fn max_request_bytes(max_seq: usize, images: &ImagePolicy) -> usize {
     use crate::qwen4exp::image::FACTOR;
-    if images.available.is_err() {
+    if images.available.is_err() && images.audio_available.is_err() {
         return BODY_BYTES_TEXT;
     }
     let tokens_per_image = (images.limits.max_pixels / (FACTOR * FACTOR)).max(1);

@@ -97,6 +97,8 @@ fn a_remembered_image_is_not_decoded_and_its_deferred_rows_match() {
     let policy = ImagePolicy {
         limits: ImageLimits::default(),
         available: Ok(()),
+        audio_available: Err("off".to_owned()),
+        mode: MediaMode::Qwen4,
         memo: Arc::default(),
     };
     let url = png_data_uri(7);
@@ -550,6 +552,58 @@ fn multimodal_embedding_requests_parse_preprocess_and_reject_unsafe_inputs() {
     .unwrap();
     let err = prepare_embedding(big_text, &tok, &cfg, &mm).unwrap_err();
     assert!(err.to_string().contains("total tokens"), "{err}");
+
+    // 7. Parallel `Many` tokenization (>= 8 items) matches sequential `Single` identically.
+    let texts: Vec<String> =
+        (0..24).map(|i| format!("sample item {i} hello")).collect();
+    let many_req: EmbeddingRequest =
+        serde_json::from_value(serde_json::json!({ "input": texts })).unwrap();
+    let many_prep = prepare_embedding(many_req, &tok, &cfg, &mm).unwrap();
+    assert_eq!(many_prep.decoded_media_bytes(), 0);
+    let PreparedEmbeddingKind::Tokens(many_seqs) = many_prep.kind else {
+        panic!("expected tokens");
+    };
+    assert_eq!(many_seqs.len(), texts.len());
+    let mut expected_total = 0usize;
+    for (text, got) in texts.iter().zip(&many_seqs) {
+        let single_req: EmbeddingRequest =
+            serde_json::from_value(serde_json::json!({ "input": text })).unwrap();
+        let single_prep = prepare_embedding(single_req, &tok, &cfg, &mm).unwrap();
+        let PreparedEmbeddingKind::Tokens(single_seqs) = single_prep.kind else {
+            panic!("expected single token seq");
+        };
+        assert_eq!(got, &single_seqs[0]);
+        expected_total += got.len();
+    }
+    assert_eq!(many_prep.prompt_tokens, expected_total);
+
+    // 8. Parallel `MixedBatch` reports non-zero decoded media bytes and preserves item order.
+    let batch_req: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+        "image_max_soft_tokens": 16,
+        "input": [
+            "first text",
+            [{"type": "image_url", "image_url": {"url": png_uri}}],
+            {"content": [{"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}]},
+            [{"type": "image_url", "image_url": {"url": png_uri}}],
+            "last text"
+        ]
+    }))
+    .unwrap();
+    let batch_prep = prepare_embedding(batch_req, &tok, &cfg, &mm).unwrap();
+    assert_eq!(batch_prep.len(), 5);
+    assert!(batch_prep.decoded_media_bytes() > 0);
+    let PreparedEmbeddingKind::Multimodal(batch_items) = batch_prep.kind else {
+        panic!("expected multimodal batch");
+    };
+    assert!(
+        matches!(batch_items[0].parts[0], MultimodalPart::Text(ref s) if s == "first text")
+    );
+    assert!(matches!(batch_items[1].parts[0], MultimodalPart::Image(_)));
+    assert!(matches!(batch_items[2].parts[0], MultimodalPart::Audio(_)));
+    assert!(matches!(batch_items[3].parts[0], MultimodalPart::Image(_)));
+    assert!(
+        matches!(batch_items[4].parts[0], MultimodalPart::Text(ref s) if s == "last text")
+    );
 }
 
 #[test]
@@ -686,4 +740,169 @@ fn qwen4_medium_effort_keeps_medium_budget_across_cli_request_and_kwargs() {
         ),
         (Some(16000), "xhigh".into())
     );
+}
+
+#[test]
+fn ignore_eos_defaults_to_false_and_propagates_on_chat_and_completions() {
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": {
+            "type": "WordLevel",
+            "vocab": {"a": 0, " ": 1},
+            "unk_token": " "
+        },
+        "pre_tokenizer": {
+            "type": "Split",
+            "pattern": {"Regex": "."},
+            "behavior": "Isolated",
+            "invert": false
+        },
+        "decoder": {"type": "Fuse"}
+    })
+    .to_string();
+    let inner = tokenizers::Tokenizer::from_bytes(tok_json.as_bytes()).unwrap();
+    let tok = Tokenizer::new(
+        inner,
+        &serde_json::Value::Null,
+        "{{ messages[0].content }}".into(),
+    )
+    .unwrap();
+    let defaults = Defaults {
+        sampling: SamplingParams::greedy(),
+        thinking: false,
+        reasoning_effort: None,
+        thinking_controls: ThinkingDefaults::default(),
+    };
+    let images = ImagePolicy::unavailable("none");
+
+    let chat_default: ChatRequest = serde_json::from_value(
+        serde_json::json!({"messages": [{"role": "user", "content": "a"}]}),
+    )
+    .unwrap();
+    assert!(
+        !prepare_chat(chat_default, &tok, &defaults, 4096, &images).unwrap().ignore_eos
+    );
+
+    let chat_true: ChatRequest = serde_json::from_value(serde_json::json!({
+        "messages": [{"role": "user", "content": "a"}],
+        "ignore_eos": true,
+    }))
+    .unwrap();
+    assert!(
+        prepare_chat(chat_true, &tok, &defaults, 4096, &images).unwrap().ignore_eos
+    );
+
+    let cmpl_default: CompletionRequest =
+        serde_json::from_value(serde_json::json!({"prompt": "a"})).unwrap();
+    assert!(
+        !prepare_completion(cmpl_default, &tok, &defaults, 4096).unwrap().ignore_eos
+    );
+
+    let cmpl_true: CompletionRequest =
+        serde_json::from_value(serde_json::json!({"prompt": "a", "ignore_eos": true}))
+            .unwrap();
+    assert!(prepare_completion(cmpl_true, &tok, &defaults, 4096).unwrap().ignore_eos);
+}
+
+#[test]
+fn gemma4_audio_parts_parse_and_expand_placeholders() {
+    let content: Content = serde_json::from_value(serde_json::json!([
+        {"type": "text", "text": "check "},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        {"type": "input_audio", "input_audio": {"data": "AQID", "format": "wav"}},
+        {"type": "audio_url", "audio_url": "data:audio/wav;base64,BAUG"},
+    ]))
+    .unwrap();
+    let items = content.into_items().unwrap();
+    assert_eq!(items.len(), 4);
+    assert!(
+        matches!(&items[1], ContentItem::Image(u) if u.starts_with("data:image/png"))
+    );
+    assert!(
+        matches!(&items[2], ContentItem::Audio { data, format } if data == "AQID" && format.as_deref() == Some("wav"))
+    );
+    assert!(
+        matches!(&items[3], ContentItem::Audio { data, format } if data.starts_with("data:audio/wav") && format.is_none())
+    );
+    let templ = template_content(items);
+    assert_eq!(
+        templ,
+        serde_json::json!([
+            {"type": "text", "text": "check "},
+            {"type": "image"},
+            {"type": "audio"},
+            {"type": "audio"},
+        ])
+    );
+
+    let ids = Gemma4PlaceholderIds {
+        boi: 100,
+        eoi: 101,
+        image_soft: 102,
+        boa: Some(200),
+        eoa: Some(201),
+        audio_soft: Some(202),
+        video_soft: Some(300),
+    };
+    let mut media = vec![
+        PreparedGemma4Media {
+            payload: Gemma4MediaPayload::Image(
+                crate::embeddinggemma2::media::VisionInput {
+                    patches: vec![0.0; 9 * 768],
+                    pos_x: vec![0; 9],
+                    pos_y: vec![0; 9],
+                    grid_w: 3,
+                    grid_h: 3,
+                    n_patches: 9,
+                    soft_tokens: 4,
+                },
+            ),
+            spans: Vec::new(),
+            digest: [1; 32],
+        },
+        PreparedGemma4Media {
+            payload: Gemma4MediaPayload::Audio(vec![
+                crate::embeddinggemma2::media::AudioMelChunk {
+                    data: vec![0.0; 128 * 16],
+                    n_frames: 16,
+                    n_mel: 128,
+                    n_out_tokens: 3,
+                },
+                crate::embeddinggemma2::media::AudioMelChunk {
+                    data: vec![0.0; 128 * 16],
+                    n_frames: 16,
+                    n_mel: 128,
+                    n_out_tokens: 2,
+                },
+            ]),
+            spans: Vec::new(),
+            digest: [2; 32],
+        },
+    ];
+    let expanded =
+        expand_gemma4_placeholders(&[1, 102, 2, 202, 3], &ids, &mut media).unwrap();
+    assert_eq!(
+        expanded,
+        vec![
+            1, 100, 102, 102, 102, 102, 101, 2, 200, 202, 202, 202, 201, 200, 202, 202,
+            201, 3
+        ]
+    );
+    assert_eq!(
+        media[0].spans,
+        vec![crate::gemma4::MediaSpan { start: 2, len: 4, non_causal: true }]
+    );
+    assert_eq!(
+        media[1].spans,
+        vec![
+            crate::gemma4::MediaSpan { start: 9, len: 3, non_causal: false },
+            crate::gemma4::MediaSpan { start: 14, len: 2, non_causal: false },
+        ]
+    );
+
+    // Stray delimiters and video markers are refused.
+    assert!(expand_gemma4_placeholders(&[1, 100, 2], &ids, &mut []).is_err());
+    assert!(expand_gemma4_placeholders(&[1, 200, 2], &ids, &mut []).is_err());
+    assert!(expand_gemma4_placeholders(&[1, 300, 2], &ids, &mut []).is_err());
+    assert!(expand_gemma4_placeholders(&[1, 102, 2], &ids, &mut []).is_err());
 }

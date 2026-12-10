@@ -387,6 +387,10 @@ pub struct LoadOptions {
     /// EmbeddingGemma 2). `None` auto-discovers beside the model when
     /// `vision == VisionMode::Auto`.
     pub mmproj: Option<std::path::PathBuf>,
+    /// Optional DFlash2 parallel block-diffusion draft checkpoint directory
+    /// (`--dflash2`; `LILY_DFLASH2` when `None`), replacing the checkpoint's
+    /// built-in MTP head on Qwen4-35B-A3B.
+    pub dflash2: Option<std::path::PathBuf>,
     /// Snapshots one server session may hold: its prompt checkpoints, plus
     /// its decode checkpoints when those are on. Gemma 4 fits the context
     /// of `memory_limit` around them; `None` (the bench, the tools) means
@@ -713,6 +717,13 @@ pub trait LanguageModel: Sized {
         0
     }
 
+    /// Bytes of pinned non-Vulkan accelerator memory held outside
+    /// `ctx.current_allocated()` (for example, Linux H16 ANE compiled programs
+    /// and replay snapshots); 0 when none are loaded.
+    fn extra_resident_bytes(&self) -> usize {
+        0
+    }
+
     /// The GPU buffers that hold the model's weights (the vision tower's and
     /// the draft head's included), without an expert cache's slab and slot
     /// tables, weights served from the page cache, or anything allocated
@@ -762,6 +773,12 @@ pub trait LanguageModel: Sized {
     /// The vision tower's fate at load; `None` for architectures whose
     /// checkpoints lily reads text-only.
     fn vision_tower(&self) -> Option<VisionTower> {
+        None
+    }
+
+    /// The audio tower's fate at load; `None` for architectures without an
+    /// audio encoder.
+    fn audio_tower(&self) -> Option<VisionTower> {
         None
     }
 
@@ -844,6 +861,35 @@ pub trait LanguageModel: Sized {
     ) -> Result<Tensor> {
         let _ = (ctx, scratch, pixels, grid_h, grid_w);
         anyhow::bail!("this model has no vision tower loaded")
+    }
+
+    /// Encodes uncached Gemma 4 multimodal items (images and/or audio clips)
+    /// whose prompt spans extend past `reused`, returning `(span, f32_embeds)`
+    /// pairs ready for [`Self::prefill_until_media`].
+    fn encode_gemma4_media(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Self::Scratch,
+        media: &[crate::serve::api::PreparedGemma4Media],
+        reused: usize,
+    ) -> Result<Vec<(crate::gemma4::MediaSpan, Vec<f32>)>> {
+        let _ = (ctx, scratch, media, reused);
+        anyhow::bail!("this model has no Gemma 4 multimodal towers loaded")
+    }
+
+    /// [`Self::prefill_until`] for a Gemma 4 multimodal prompt carrying
+    /// soft-token embedding spans (`media`, in full-prompt coordinates).
+    fn prefill_until_media(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Self::State,
+        scratch: &mut Self::Scratch,
+        tokens: &[u32],
+        media: &[(crate::gemma4::MediaSpan, &[f32])],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        let _ = (ctx, state, scratch, tokens, media, stop);
+        anyhow::bail!("this model has no Gemma 4 multimodal prefill")
     }
 
     /// Host work for the step that consumes `token` at the current position
@@ -1037,6 +1083,65 @@ pub trait LanguageModel: Sized {
     fn max_drafts(&self) -> usize {
         0
     }
+
+    /// Maximum draft tokens a single [`Self::verify`] call accepts when a
+    /// zero-compute proposer (`ContextCopy`) supplies a verbatim suffix burst.
+    /// Defaults to [`Self::max_drafts`]; models with wide verify windows (e.g.
+    /// 16-row Qwen4-Exp) may exceed the neural MTP chain depth.
+    fn max_copy_drafts(&self) -> usize {
+        self.max_drafts()
+    }
+
+    /// Whether [`Self::set_copy_draft_dists`] can populate point-mass draft
+    /// distributions (`q(d) = 1.0`) for exact sampled `ContextCopy`.
+    fn supports_sampled_copy(&self) -> bool {
+        false
+    }
+
+    /// Writes point-mass (`q(d) = 1.0`) distributions for `drafts` into
+    /// `scratch` before [`Self::verify`] checks external (`ContextCopy`)
+    /// proposals under a non-greedy sampler.
+    fn set_copy_draft_dists(
+        &self,
+        _scratch: &mut Self::Scratch,
+        _drafts: &[u32],
+    ) -> Result<()> {
+        anyhow::bail!("this model does not support sampled ContextCopy drafts")
+    }
+
+    /// Whether this model currently adapts verify depth per step from draft
+    /// confidence (e.g. DFlash2 cumulative-probability gating), so speculative
+    /// generation should draft at `max_k` instead of double-throttling the
+    /// draft block with `AdaptiveDepth`.
+    fn self_gating_drafts(&self, _state: &Self::State, _drafts: usize) -> bool {
+        false
+    }
+
+    /// Optional per-step telemetry hook called after each completed speculative
+    /// step (`proposed` drafts verified, `accepted` confirmed, taking `step_ms`
+    /// milliseconds; `from_copy` distinguishes context-copy steps). Used by
+    /// hybrid DFlash2/MTP sessions to switch drafters reactively.
+    fn observe_spec_step(
+        &self,
+        _state: &mut Self::State,
+        _max_drafts: usize,
+        _proposed: usize,
+        _accepted: usize,
+        _step_ms: f64,
+        _from_copy: bool,
+    ) {
+    }
+
+    /// Resets per-generation speculative draft RNG state at the start of a new
+    /// request ([`crate::generate::Generator::begin`] or standalone
+    /// [`crate::generate::speculate`] / [`crate::generate::speculate_with_prompt`]),
+    /// before any initial or chained draft draw. Cached or checkpoint-restored
+    /// sessions therefore replay deterministically from counter 0 regardless of
+    /// how many tokens an initial thinking-control action emits, while
+    /// mid-generation resumes ([`crate::generate::Generator::resume`]) and
+    /// restarts stay monotonic. Models without stateful draft RNG keep this
+    /// default no-op.
+    fn reset_draft_rng(&self, _state: &mut Self::State) {}
 
     /// The first proposals of a request: up to `drafts` tokens following
     /// `first`, the token the prefill drew, proposed under the request's

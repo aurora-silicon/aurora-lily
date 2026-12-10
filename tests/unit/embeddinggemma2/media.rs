@@ -342,3 +342,221 @@ fn float_wav_rejects_non_finite_samples() {
         assert!(err.to_string().contains("not finite"), "{err}");
     }
 }
+
+fn reference_log_mel_f64(samples: &[f32], cfg: &AudioConfig) -> Vec<AudioMelChunk> {
+    let chunk_samples = 30usize * cfg.sample_rate;
+    let n_fft = cfg.n_fft;
+    let n_fft_bins = n_fft / 2 + 1;
+    let win_len = cfg.window_len;
+    let hop = cfg.hop_len;
+    let mut hann = vec![0.0f32; n_fft];
+    for (i, w) in hann[..win_len].iter_mut().enumerate() {
+        *w = 0.5
+            - 0.5
+                * ((2.0 * std::f64::consts::PI * i as f64) / win_len as f64).cos()
+                    as f32;
+    }
+    let filters = build_htk_mel_filterbank(
+        cfg.n_mel,
+        n_fft,
+        cfg.sample_rate as f64,
+        0.0,
+        0.5 * cfg.sample_rate as f64,
+    );
+    let mut chunks = Vec::new();
+    for off in (0..samples.len()).step_by(chunk_samples) {
+        let chunk = &samples[off..(off + chunk_samples).min(samples.len())];
+        let pad_left = win_len / 2;
+        let n_with_left = chunk.len() + pad_left;
+        if n_with_left < win_len + 1 {
+            continue;
+        }
+        let pt_frames = (n_with_left - (win_len + 1)) / hop + 1;
+        if pt_frames == 0 {
+            continue;
+        }
+        let n_padded_needed = (pt_frames - 1) * hop + n_fft;
+        let total_len =
+            pad_left + chunk.len().max(n_padded_needed.saturating_sub(pad_left));
+        let mut padded = vec![0.0f32; total_len];
+        padded[pad_left..pad_left + chunk.len()].copy_from_slice(chunk);
+
+        let mut data = vec![0.0f32; pt_frames * cfg.n_mel];
+        let mut re = vec![0.0f64; n_fft];
+        let mut im = vec![0.0f64; n_fft];
+        let mut mag = vec![0.0f64; n_fft_bins];
+        for t in 0..pt_frames {
+            let base = t * hop;
+            for i in 0..n_fft {
+                re[i] = f64::from(padded[base + i]) * f64::from(hann[i]);
+                im[i] = 0.0;
+            }
+            fft_radix2_inplace(&mut re, &mut im);
+            for (k, m_slot) in mag.iter_mut().enumerate() {
+                *m_slot = (re[k] * re[k] + im[k] * im[k]).sqrt();
+            }
+            let out_row = &mut data[t * cfg.n_mel..(t + 1) * cfg.n_mel];
+            for (m, dst) in out_row.iter_mut().enumerate() {
+                let filt = &filters[m * n_fft_bins..(m + 1) * n_fft_bins];
+                let mut acc = 0.0f64;
+                for k in 0..n_fft_bins {
+                    acc += mag[k] * f64::from(filt[k]);
+                }
+                *dst = acc.max(f64::from(cfg.mel_floor)).ln() as f32;
+            }
+        }
+        let n_out_tokens = sscp_output_frames(pt_frames).min(cfg.audio_seq_length);
+        chunks.push(AudioMelChunk {
+            data,
+            n_frames: pt_frames,
+            n_mel: cfg.n_mel,
+            n_out_tokens,
+        });
+    }
+    chunks
+}
+
+fn reference_resample_lanczos(
+    samples: &[f32],
+    src_rate: u32,
+    dst_rate: u32,
+) -> Vec<f32> {
+    if samples.is_empty() || src_rate == dst_rate {
+        return samples.to_vec();
+    }
+    const A: i32 = 3;
+    let ratio = f64::from(dst_rate) / f64::from(src_rate);
+    let out_len = ((samples.len() as f64) * ratio).round().max(1.0) as usize;
+    let filter_scale = ratio.min(1.0);
+    let radius = (f64::from(A) / filter_scale).ceil() as isize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let center = (i as f64) / ratio;
+        let k0 = center.floor() as isize;
+        let mut acc = 0.0f64;
+        let mut wsum = 0.0f64;
+        for k in (k0 - radius)..=(k0 + radius) {
+            if k < 0 || k >= samples.len() as isize {
+                continue;
+            }
+            let x = (center - k as f64) * filter_scale;
+            let w = if x.abs() < 1e-12 {
+                1.0
+            } else if x.abs() < f64::from(A) {
+                let px = std::f64::consts::PI * x;
+                let pax = px / f64::from(A);
+                (px.sin() / px) * (pax.sin() / pax)
+            } else {
+                0.0
+            };
+            acc += f64::from(samples[k as usize]) * w;
+            wsum += w;
+        }
+        out.push(if wsum > 0.0 { (acc / wsum) as f32 } else { 0.0 });
+    }
+    out
+}
+
+fn synthetic_waveform(len: usize, sample_rate: f64) -> Vec<f32> {
+    let mut state = 0x1234_5678u32;
+    (0..len)
+        .map(|i| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = ((state >> 8) as f64 / (1u32 << 24) as f64) * 2.0 - 1.0;
+            let t = i as f64 / sample_rate;
+            (0.45 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()
+                + 0.25 * (2.0 * std::f64::consts::PI * 2317.0 * t).cos()
+                + 0.15 * noise) as f32
+        })
+        .collect()
+}
+
+#[test]
+fn log_mel_packed_sparse_matches_f64_reference() {
+    let cfg = AudioConfig::embeddinggemma_2();
+    // Covers serial (<64 frames), parallel (>=64 frames), and multi-chunk (>30s).
+    for n_samples in [4_800usize, 32_000, 30 * 16_000 + 8_000] {
+        let pcm = synthetic_waveform(n_samples, 16_000.0);
+        let got = compute_gemma4a_log_mel(&pcm, &cfg).unwrap();
+        let want = reference_log_mel_f64(&pcm, &cfg);
+        assert_eq!(got.len(), want.len(), "chunk count for {n_samples} samples");
+        let mut max_diff = 0.0f32;
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!(
+                (g.n_frames, g.n_mel, g.n_out_tokens),
+                (w.n_frames, w.n_mel, w.n_out_tokens)
+            );
+            for (&a, &b) in g.data.iter().zip(&w.data) {
+                max_diff = max_diff.max((a - b).abs());
+            }
+        }
+        assert!(
+            max_diff < 1e-6,
+            "n_samples={n_samples}: log-mel max_diff={max_diff:.3e} exceeds 1e-6"
+        );
+    }
+}
+
+#[test]
+fn polyphase_lanczos_matches_direct_reference() {
+    let cases = [
+        (48_000u32, 16_000u32, 600usize),
+        (48_000, 16_000, 16_000),
+        (44_100, 16_000, 600),
+        (44_100, 16_000, 14_700),
+        (32_000, 16_000, 10_000),
+        (24_000, 16_000, 9_000),
+        (22_050, 16_000, 8_000),
+        (8_000, 16_000, 3_000),
+        (44_101, 16_000, 14_000), // arbitrary non-compact ratio fallback
+    ];
+    for (src_sr, dst_sr, len) in cases {
+        let pcm = synthetic_waveform(len, f64::from(src_sr));
+        let got = resample_sinc_lanczos(&pcm, src_sr, dst_sr);
+        let want = reference_resample_lanczos(&pcm, src_sr, dst_sr);
+        assert_eq!(got.len(), want.len(), "{src_sr}->{dst_sr} len={len}");
+        let mut max_diff = 0.0f32;
+        for (&a, &b) in got.iter().zip(&want) {
+            max_diff = max_diff.max((a - b).abs());
+        }
+        assert!(
+            max_diff < 1e-6,
+            "{src_sr}->{dst_sr} len={len}: resample max_diff={max_diff:.3e} exceeds 1e-6"
+        );
+    }
+}
+
+#[test]
+fn parallel_patchify_and_identity_path_are_bit_exact() {
+    let cfg = VisionConfig::embeddinggemma_2();
+    let (w, h) = (384usize, 288usize); // 24x18 = 432 patches (>= 256 parallel threshold)
+    let raw: Vec<u8> = (0..w * h * 3).map(|i| ((i * 37 + 13) % 256) as u8).collect();
+    let rgb = RgbImage::new(w, h, raw).unwrap();
+    // Exact 48 soft tokens keeps 384x288 identity size without resizing.
+    let vis = preprocess_image_rgb(&rgb, &cfg, 48, None).unwrap();
+    assert_eq!(
+        (vis.grid_w, vis.grid_h, vis.n_patches, vis.soft_tokens),
+        (24, 18, 432, 48)
+    );
+    let ps = cfg.patch_size;
+    for py in 0..vis.grid_h {
+        for px in 0..vis.grid_w {
+            let p_idx = py * vis.grid_w + px;
+            assert_eq!(vis.pos_x[p_idx], px as u32);
+            assert_eq!(vis.pos_y[p_idx], py as u32);
+            let dst = &vis.patches[p_idx * 768..(p_idx + 1) * 768];
+            for ky in 0..ps {
+                for kx in 0..ps {
+                    let s = &rgb.data[((py * ps + ky) * w + px * ps + kx) * 3..];
+                    let off = ky * ps + kx;
+                    for c in 0..3 {
+                        let scale = 2.0 / (255.0 * cfg.image_std[c]);
+                        let bias = -2.0 * cfg.image_mean[c] / cfg.image_std[c] - 1.0;
+                        let expect = f32::from(s[c]) * scale + bias;
+                        assert_eq!(dst[c * ps * ps + off], expect);
+                    }
+                }
+            }
+        }
+    }
+}

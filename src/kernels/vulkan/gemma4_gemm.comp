@@ -6,7 +6,8 @@
 // fused gate/up output, and the routed sum. The pairs and tiles come from
 // glm53_moe_group, the bfloat input from glm53_to_bf16.
 #if defined(KERNEL_gemma4_gemm_moe_iq2_s) || defined(KERNEL_gemma4_gemm_moe_q5_k) || \
-    defined(KERNEL_gemma4_gemm_moe_iq4_nl)
+    defined(KERNEL_gemma4_gemm_moe_iq4_nl) || defined(KERNEL_gemma4_gemm_moe_q6_k) || \
+    defined(KERNEL_gemma4_gemm_moe_q5_0) || defined(KERNEL_gemma4_gemm_moe_q5_1)
 #define GLM53_EXT_TYPES
 #endif
 #include "common.glsl"
@@ -15,7 +16,8 @@
 
 uint g4_bf16_bits(float f) {
     const uint u = floatBitsToUint(f);
-    return (u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u;
+    const uint r = u + 0x7fffu + ((u >> 16u) & 1u);
+    return ((u & 0x7fffffffu) > 0x7f800000u ? (u | 0x00400000u) : r) >> 16u;
 }
 
 // ---------------------------------------------------------------------------
@@ -32,21 +34,25 @@ uint g4_bf16_bits(float f) {
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_gemma4_gemm_moe_iq2_xxs) || defined(KERNEL_gemma4_gemm_moe_iq2_s) || \
     defined(KERNEL_gemma4_gemm_moe_q5_k) || defined(KERNEL_gemma4_gemm_moe_iq4_nl) || \
-    defined(KERNEL_gemma4_gemm_moe_q8_0)
+    defined(KERNEL_gemma4_gemm_moe_q8_0) || defined(KERNEL_gemma4_gemm_moe_q4_k) || \
+    defined(KERNEL_gemma4_gemm_moe_q6_k) || defined(KERNEL_gemma4_gemm_moe_q5_0) || \
+    defined(KERNEL_gemma4_gemm_moe_q5_1) || defined(KERNEL_gemma4_gemm_moe_bf16)
 #define GM_STEP 64u
 #define GM_SUB 16u
 shared uvec4 gm_tile[2u * GM_STEP * 8u];
 
-uint gm_pair(uint lo, uint hi) { return (lo >> 16u) | (hi & 0xffff0000u); }
-uint gm_round_w(float f) { return floatBitsToUint(f) + 0x8000u; }
+uint gm_pair_f(float lo, float hi) {
+    return pack32(u16vec2(bfloat16BitsToUintEXT(bf16_native(lo)),
+                          bfloat16BitsToUintEXT(bf16_native(hi))));
+}
 
 #define GM_STORE_TILE(at, w)                                                                  \
     [[unroll]] for (uint i = 0u; i < 4u; i++) {                                               \
         gm_tile[(at) + 16u * i] = uvec4(                                                      \
-            gm_pair(gm_round_w(w[0][2u * i]), gm_round_w(w[1][2u * i])),                      \
-            gm_pair(gm_round_w(w[2][2u * i]), gm_round_w(w[3][2u * i])),                      \
-            gm_pair(gm_round_w(w[0][2u * i + 1u]), gm_round_w(w[1][2u * i + 1u])),            \
-            gm_pair(gm_round_w(w[2][2u * i + 1u]), gm_round_w(w[3][2u * i + 1u])));           \
+            gm_pair_f(w[0][2u * i], w[1][2u * i]),                                            \
+            gm_pair_f(w[2][2u * i], w[3][2u * i]),                                            \
+            gm_pair_f(w[0][2u * i + 1u], w[1][2u * i + 1u]),                                  \
+            gm_pair_f(w[2][2u * i + 1u], w[3][2u * i + 1u]));                                 \
     }
 
 // Weights k .. k + 8 (k a multiple of 8) of `row`, as glm53_decode gives
@@ -102,6 +108,69 @@ void gm_decode8(uint64_t row, uint k, out float w[8]) {
     [[unroll]] for (uint i = 0u; i < 8u; i++) {
         const uint c = ((q[i >> 2u] >> (8u * (i & 3u))) & 0xfu) | (((h[i >> 2u] >> (8u * (i & 3u))) & 1u) << 4u);
         w[i] = scale * float(c) - minv;
+    }
+#elif defined(KERNEL_gemma4_gemm_moe_q4_k)
+    const uint64_t b = row + uint64_t(k >> 8u) * 144u;
+    const uint j = (k >> 5u) & 7u;
+    const vec2 factors = glm53_q4k_factors(b, j);
+    const uvec2 q = U32x2(b + 16u + 32u * (j >> 1u) + (k & 31u)).v[0] >> (4u * (j & 1u));
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        w[i] = factors.x * float((q[i >> 2u] >> (8u * (i & 3u))) & 15u) - factors.y;
+    }
+#elif defined(KERNEL_gemma4_gemm_moe_q6_k)
+    const uint64_t b = row + uint64_t(k >> 8u) * 210u;
+    const uint t = (k >> 5u) & 7u;
+    const uint n = t >> 2u, q = t & 3u;
+    const uint l = k & 31u;
+    const float d = glm53_h2f(uint(U16(b).v[104]));
+    const uint sw = uint(U16(b + 192u).v[4u * n + q]);
+    const float s = d * float(int(sw << (l < 16u ? 24u : 16u)) >> 24);
+    const uint64_t ql = b + 64u * n + 32u * (q & 1u) + l;
+    const uint64_t qh = b + 128u + 32u * n + l;
+    const uint lshift = 4u * (q >> 1u), hshift = 2u * q;
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        const uint lo = uint(U16(ql).v[i]) >> lshift;
+        const uint hi = uint(U16(qh).v[i]) >> hshift;
+        const uint c0 = (lo & 0xfu) | ((hi & 3u) << 4u);
+        const uint c1 = ((lo >> 8u) & 0xfu) | (((hi >> 8u) & 3u) << 4u);
+        w[2u * i] = s * float(int(c0) - 32);
+        w[2u * i + 1u] = s * float(int(c1) - 32);
+    }
+#elif defined(KERNEL_gemma4_gemm_moe_q5_0)
+    const uint64_t b = row + uint64_t(k >> 5u) * 22u;
+    const float d = glm53_h2f(uint(U16(b).v[0]));
+    const uint qh = uint(U16(b + 2u).v[0]) | (uint(U16(b + 2u).v[1]) << 16u);
+    const uint j = k & 31u, at = j & 15u, shift = j < 16u ? 0u : 4u, hbit = j < 16u ? at : (16u + at);
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        const uint pair = uint(U16(b + 6u + at).v[i]);
+        const uint b0 = (pair >> shift) & 0xfu;
+        const uint b1 = (pair >> (8u + shift)) & 0xfu;
+        const int x0 = int(b0 | (((qh >> (hbit + 2u * i)) & 1u) << 4u)) - 16;
+        const int x1 = int(b1 | (((qh >> (hbit + 2u * i + 1u)) & 1u) << 4u)) - 16;
+        w[2u * i] = float(x0) * d;
+        w[2u * i + 1u] = float(x1) * d;
+    }
+#elif defined(KERNEL_gemma4_gemm_moe_q5_1)
+    const uint64_t b = row + uint64_t(k >> 5u) * 24u;
+    const uint dm = U32(b).v[0];
+    const float d = glm53_h2f(dm & 0xffffu);
+    const float mv = glm53_h2f(dm >> 16u);
+    const uint qh = U32(b + 4u).v[0];
+    const uint j = k & 31u, at = j & 15u, shift = j < 16u ? 0u : 4u, hbit = j < 16u ? at : (16u + at);
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        const uint pair = uint(U16(b + 8u + at).v[i]);
+        const uint b0 = (pair >> shift) & 0xfu;
+        const uint b1 = (pair >> (8u + shift)) & 0xfu;
+        const uint x0 = b0 | (((qh >> (hbit + 2u * i)) & 1u) << 4u);
+        const uint x1 = b1 | (((qh >> (hbit + 2u * i + 1u)) & 1u) << 4u);
+        w[2u * i] = float(x0) * d + mv;
+        w[2u * i + 1u] = float(x1) * d + mv;
+    }
+#elif defined(KERNEL_gemma4_gemm_moe_bf16)
+    const uvec4 v = U32x4(row + 2u * uint64_t(k)).v[0];
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        w[2u * i] = uintBitsToFloat(v[i] << 16u);
+        w[2u * i + 1u] = uintBitsToFloat(v[i] & 0xffff0000u);
     }
 #else
     // IQ2_S: values 8 l .. 8 l + 8 of group ib, as glm53_decode_iq2_s

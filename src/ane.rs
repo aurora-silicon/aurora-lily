@@ -20,9 +20,11 @@
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 
@@ -276,6 +278,47 @@ fn ioctl_ptr<T>(fd: i32, req: u64, arg: &mut T) -> Result<()> {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
+}
+
+/// Total wait budget when retrying `mmap()` after `-EAGAIN` (async engine wake,
+/// system sleep transition, or transient lock contention in `ane_h16_mmap`).
+const H16_MMAP_EAGAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const H16_MMAP_EAGAIN_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+const H16_MMAP_EAGAIN_MAX_BACKOFF: Duration = Duration::from_millis(10);
+
+fn retry_mmap_on_eagain<T, F>(
+    timeout: Duration,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut attempt: F,
+) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    let deadline = Instant::now() + timeout;
+    let mut backoff = initial_backoff.max(Duration::from_micros(1));
+    let cap = max_backoff.max(backoff);
+
+    loop {
+        match attempt() {
+            Ok(val) => return Ok(val),
+            Err(err) if err.kind() == ErrorKind::Interrupted => {
+                if Instant::now() >= deadline {
+                    return Err(err);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(err);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(backoff.min(remaining));
+                backoff = backoff.saturating_mul(2).min(cap);
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn page_size() -> Result<usize> {
@@ -942,6 +985,72 @@ impl Drop for AneSurfaceMapping {
     }
 }
 
+/// Kernel-side resident memory held by a loaded H16/H17 `.hwx` program in bytes.
+///
+/// Mirrors `ane_h16_load_plan_create` + `h16_program_map` in `drivers/accel/ane/`:
+/// the driver keeps the authenticated HWX replay snapshot (`p->snapshot`), maps
+/// every non-empty `LC_SEGMENT_64` region rounded up to 16 KiB (`SZ_16K`), and
+/// allocates four 16 KiB-aligned aux buffers (`GENERIC`, `OPERATION`, `PROCEDURE`,
+/// `TEXT_PROPERTIES`). Callers that export surfaces as `dma-buf`s and import them
+/// into Vulkan subtract the imported surface `reserved_bytes` to avoid double
+/// counting with `ctx.current_allocated()`.
+pub fn hwx_kernel_resident_bytes(hwx: &[u8], sections: &HwxSections) -> Result<usize> {
+    const ANE_PAGE: usize = 16384;
+    ensure!(hwx.len() >= 32, "HWX too small ({} < 32 bytes)", hwx.len());
+    let ncmds = read_u32_le(hwx, 0x10)?;
+    let sizeofcmds = read_u32_le(hwx, 0x14)? as usize;
+    let cmd_end = 32usize
+        .checked_add(sizeofcmds)
+        .ok_or_else(|| anyhow!("HWX sizeofcmds overflow"))?;
+    ensure!(cmd_end <= hwx.len(), "HWX load commands exceed file length");
+
+    let mut total = hwx
+        .len()
+        .checked_next_multiple_of(ANE_PAGE)
+        .ok_or_else(|| anyhow!("HWX snapshot size overflow"))?;
+    let mut cursor = 32usize;
+    for ci in 0..ncmds {
+        ensure!(cursor + 8 <= cmd_end, "truncated HWX load command {ci}");
+        let cmd = read_u32_le(hwx, cursor)?;
+        let cmdsize = read_u32_le(hwx, cursor + 4)? as usize;
+        ensure!(
+            cmdsize >= 8 && cursor.checked_add(cmdsize).is_some_and(|e| e <= cmd_end),
+            "invalid cmdsize {cmdsize} at {cursor:#x}"
+        );
+        if cmd == HWX_LC_SEGMENT_64 {
+            ensure!(cmdsize >= 72, "LC_SEGMENT_64 cmdsize {cmdsize} < 72");
+            let segname = read_fixed_ascii(hwx, cursor + 8, 16)?;
+            let vmsize = usize::try_from(read_u64_le(hwx, cursor + 0x20)?)
+                .context("HWX segment vmsize exceeds usize")?;
+            // The kernel HWX parser skips the unmapped `__PAGEZERO` guard.
+            if vmsize > 0 && segname != "__PAGEZERO" {
+                let alloc = vmsize
+                    .checked_next_multiple_of(ANE_PAGE)
+                    .ok_or_else(|| anyhow!("HWX segment allocation overflow"))?;
+                total = total
+                    .checked_add(alloc)
+                    .ok_or_else(|| anyhow!("HWX resident size overflow"))?;
+            }
+        }
+        cursor += cmdsize;
+    }
+    for aux in [
+        sections.generic.len(),
+        sections.operation.len(),
+        sections.procedure.len(),
+        sections.text_properties.len(),
+    ] {
+        let alloc = aux
+            .max(1)
+            .checked_next_multiple_of(ANE_PAGE)
+            .ok_or_else(|| anyhow!("HWX aux allocation overflow"))?;
+        total = total
+            .checked_add(alloc)
+            .ok_or_else(|| anyhow!("HWX resident size overflow"))?;
+    }
+    Ok(total)
+}
+
 /// A loaded ABI v3 ANE program bound to one open `/dev/accel/accel*` file descriptor.
 ///
 /// Closing/dropping the handle terminates and unloads the program on the engine.
@@ -949,6 +1058,7 @@ pub struct AneH16Program {
     file: File,
     info: AneDeviceInfo,
     surfaces: Vec<AneSurfaceDesc>,
+    kernel_resident_bytes: usize,
     mapped_mask: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -1040,10 +1150,13 @@ impl AneH16Program {
             });
         }
 
+        let kernel_resident_bytes = hwx_kernel_resident_bytes(hwx, sec)?;
+
         Ok(Self {
             file,
             info,
             surfaces,
+            kernel_resident_bytes,
             mapped_mask: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
@@ -1054,6 +1167,12 @@ impl AneH16Program {
 
     pub fn surfaces(&self) -> &[AneSurfaceDesc] {
         &self.surfaces
+    }
+
+    /// Total kernel-side resident bytes held by this loaded program (retained
+    /// HWX replay snapshot + 16 KiB-aligned mapped segments + aux sections).
+    pub fn kernel_resident_bytes(&self) -> usize {
+        self.kernel_resident_bytes
     }
 
     /// Maps surface `index` into this process's address space (`DRM_ANE_H16_MMAP_OFFSET`).
@@ -1099,25 +1218,44 @@ impl AneH16Program {
                 return Err(e.into());
             }
         };
-        // SAFETY: `self.file` is an open ABI v3 accel fd with a loaded program; offset matches
-        // `DRM_ANE_H16_MMAP_OFFSET(index)` and length is a whole-page multiple covering the surface.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                mapped_len,
-                prot,
-                libc::MAP_SHARED,
-                self.file.as_raw_fd(),
-                offset,
-            )
+        // `ane_h16_mmap` never blocks under the process `mmap_lock`; when the
+        // engine is parked it queues an asynchronous wake and returns `EAGAIN`,
+        // and during system sleep or lock contention it returns `EAGAIN`
+        // immediately. Retry `EAGAIN`/`EINTR` with bounded backoff outside
+        // `mmap_lock` so callers do not see spurious wake failures.
+        let ptr = match retry_mmap_on_eagain(
+            H16_MMAP_EAGAIN_TIMEOUT,
+            H16_MMAP_EAGAIN_INITIAL_BACKOFF,
+            H16_MMAP_EAGAIN_MAX_BACKOFF,
+            || {
+                // SAFETY: `self.file` is an open ABI v3 accel fd with a loaded program;
+                // offset matches `DRM_ANE_H16_MMAP_OFFSET(index)` and length is a
+                // whole-page multiple covering the surface.
+                let p = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        mapped_len,
+                        prot,
+                        libc::MAP_SHARED,
+                        self.file.as_raw_fd(),
+                        offset,
+                    )
+                };
+                if p == libc::MAP_FAILED {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(p)
+                }
+            },
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                self.mapped_mask.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
+                bail!(
+                    "mmap of ANE surface {index} ({mapped_len} bytes, offset {offset:#x}): {err}"
+                );
+            }
         };
-        if ptr == libc::MAP_FAILED {
-            self.mapped_mask.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);
-            bail!(
-                "mmap of ANE surface {index} ({mapped_len} bytes, offset {offset:#x}): {}",
-                std::io::Error::last_os_error()
-            );
-        }
         let Some(ptr) = NonNull::new(ptr) else {
             // SAFETY: null ptr check; no unmap needed.
             self.mapped_mask.fetch_and(!bit, std::sync::atomic::Ordering::AcqRel);

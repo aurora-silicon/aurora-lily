@@ -281,6 +281,11 @@ fn dispatch_q4_reg(
         n * (k / 8) <= u32::MAX as usize,
         "register-A q4 needs N * K / 8 < 2^32 (n = {n}, k = {k})"
     );
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernels::ensure_disjoint_quant(w, c, "skinny q4 weight/output")?;
+        crate::kernels::ensure_disjoint(a, c, "skinny q4 input/output")?;
+    }
     let names = if c.dtype() == DType::F32 { &Q4_REG_FNS_F32 } else { &Q4_REG_FNS };
     let pipeline = ctx.pipeline(names[m - 1], SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -310,6 +315,8 @@ fn dispatch_q8_reg(
     names: &[&'static str; REG_MAX_M],
     (m, k, n): (usize, usize, usize),
 ) -> Result<()> {
+    crate::kernels::ensure_disjoint_quant(w, c, "skinny weight/output")?;
+    crate::kernels::ensure_disjoint(a, c, "skinny input/output")?;
     let (lanes_log2, rows) = crate::kernels::quant::rows_layout(w);
     let rows = if c.dtype() == DType::F32 { 2 } else { rows };
     let name = if rows == 1 { Q8_REG_FNS_R1[m - 1] } else { names[m - 1] };
@@ -529,6 +536,162 @@ pub fn gemm_skinny_q4_nt(
         return dispatch_q4_reg(ctx, pass, a, w, c, dims);
     }
     dispatch_q4_staged(ctx, pass, a, w, c, dims)
+}
+
+#[cfg(target_os = "linux")]
+const Q4_HC_INJECT_FNS: [&str; 3] = [
+    "gemm_skinny_q4_hc_inject_m2",
+    "gemm_skinny_q4_hc_inject_m3",
+    "gemm_skinny_q4_hc_inject_m4",
+];
+#[cfg(target_os = "linux")]
+const Q8_HC_INJECT_FNS: [&str; 3] = [
+    "gemm_skinny_q8_hc_inject_m2",
+    "gemm_skinny_q8_hc_inject_m3",
+    "gemm_skinny_q8_hc_inject_m4",
+];
+#[cfg(target_os = "linux")]
+const Q8_HC_INJECT_FNS_R1: [&str; 3] = [
+    "gemm_skinny_q8_hc_inject_m2_r1",
+    "gemm_skinny_q8_hc_inject_m3_r1",
+    "gemm_skinny_q8_hc_inject_m4_r1",
+];
+
+/// Whether [`gemm_skinny_quant_hc_inject`] can compute `a[m, k] . w[n, k]^T`
+/// and fold the bf16 output directly into `hyper[m, g*n]` via `inj[m, g]`
+/// (`m = 2..=4`, matching `gemm_skinny_q{4,8}_nt` bit for bit).
+#[cfg(target_os = "linux")]
+pub fn gemm_skinny_quant_hc_inject_supported(
+    w: &QuantWeights,
+    a: &Tensor,
+    m: usize,
+    g: usize,
+) -> bool {
+    if !(2..=4).contains(&m)
+        || g == 0
+        || a.dtype() != DType::BF16
+        || !a.binding().1.is_multiple_of(4)
+    {
+        return false;
+    }
+    let Ok((n, k)) = crate::kernels::quant::check_quant(w) else {
+        return false;
+    };
+    if u32::try_from(g).is_err()
+        || n.checked_add(64).is_none_or(|v| u32::try_from(v).is_err())
+        || u32::try_from(k).is_err()
+        || u32::try_from(w.group_size).is_err()
+    {
+        return false;
+    }
+    if m.checked_mul(k).is_none_or(|v| v != a.numel() || v > u32::MAX as usize)
+        || n.checked_mul(k / w.group_size).is_none_or(|v| v > u32::MAX as usize)
+        || m.checked_mul(g).and_then(|mg| mg.checked_mul(n)).is_none()
+        || !w.group_size.is_power_of_two()
+    {
+        return false;
+    }
+    match w.bits {
+        4 => {
+            q4_block_walk_ok(k, w.group_size)
+                && n.checked_mul(k / 8).is_some_and(|v| v <= u32::MAX as usize)
+        }
+        8 => k.is_multiple_of(16) && w.group_size >= 16,
+        _ => false,
+    }
+}
+
+/// Fused affine Q4/Q8 projection + `hc_inject_bf16` epilogue for `m = 2..=4`,
+/// bit-identical to `gemm_skinny_q{4,8}_nt` followed by `hc_inject_bf16`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_skinny_quant_hc_inject(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    w: &QuantWeights,
+    hyper: &Tensor,
+    inj: &Tensor,
+    m: usize,
+    g: usize,
+) -> Result<()> {
+    use anyhow::Context as _;
+
+    ensure!(
+        gemm_skinny_quant_hc_inject_supported(w, a, m, g),
+        "gemm_skinny_quant_hc_inject unsupported for bits={} m={m} g={g}",
+        w.bits
+    );
+    let (n, k) = crate::kernels::quant::check_quant(w)?;
+    let k_u32 = u32::try_from(k).context("k exceeds u32")?;
+    let n_u32 = u32::try_from(n).context("n exceeds u32")?;
+    let gs_u32 = u32::try_from(w.group_size).context("group_size exceeds u32")?;
+    let g_u32 = u32::try_from(g).context("g exceeds u32")?;
+    let inj_elems = m.checked_mul(g).context("inj element count overflow")?;
+    let hyper_elems =
+        inj_elems.checked_mul(n).context("hyper element count overflow")?;
+    ensure!(
+        hyper.dtype() == DType::BF16 && hyper.numel() == hyper_elems,
+        "hyper must be BF16 [{m}, {g} * {n}]"
+    );
+    ensure!(
+        inj.dtype() == DType::BF16 && inj.numel() == inj_elems,
+        "inj must be BF16 [{m}, {g}]"
+    );
+    crate::kernels::ensure_disjoint_quant(w, hyper, "skinny hc_inject weight/hyper")?;
+    crate::kernels::ensure_disjoint(a, hyper, "skinny hc_inject input/hyper")?;
+    crate::kernels::ensure_disjoint(inj, hyper, "skinny hc_inject inj/hyper")?;
+
+    let inv_g = 1.0f32 / g as f32;
+    if w.bits == 4 {
+        let pipeline =
+            ctx.pipeline(Q4_HC_INJECT_FNS[m - 2], SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[
+                w.codes.binding(),
+                w.scales.binding(),
+                w.biases.binding(),
+                a.binding(),
+                hyper.binding(),
+                inj.binding(),
+            ],
+            &[
+                &k_u32.to_ne_bytes(),
+                &n_u32.to_ne_bytes(),
+                &gs_u32.to_ne_bytes(),
+                &g_u32.to_ne_bytes(),
+                &inv_g.to_ne_bytes(),
+            ],
+            reg_grid(n, REG_SIMDGROUPS_PER_TG, Q4_REG_ROWS_PER_SG[m - 1]),
+        );
+    }
+
+    let (lanes_log2, rows) = crate::kernels::quant::rows_layout(w);
+    let lanes_u32 = u32::try_from(lanes_log2).context("lanes_log2 exceeds u32")?;
+    let name =
+        if rows == 1 { Q8_HC_INJECT_FNS_R1[m - 2] } else { Q8_HC_INJECT_FNS[m - 2] };
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            w.codes.binding(),
+            w.scales.binding(),
+            w.biases.binding(),
+            a.binding(),
+            hyper.binding(),
+            inj.binding(),
+        ],
+        &[
+            &k_u32.to_ne_bytes(),
+            &n_u32.to_ne_bytes(),
+            &gs_u32.to_ne_bytes(),
+            &lanes_u32.to_ne_bytes(),
+            &g_u32.to_ne_bytes(),
+            &inv_g.to_ne_bytes(),
+        ],
+        crate::kernels::quant::rows_grid(n, lanes_log2, rows),
+    )
 }
 
 #[cfg(test)]

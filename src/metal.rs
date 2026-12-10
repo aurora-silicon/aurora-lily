@@ -490,6 +490,11 @@ impl MetalContext {
         true
     }
 
+    /// Subgroup 16x16x16 INT8/UINT8 cooperative matrices: Vulkan-only capability.
+    pub fn matrix16_int8(&self) -> bool {
+        false
+    }
+
     /// Subgroup 8x8x8 BF16 cooperative matrices: Vulkan-only capability.
     pub fn matrix8_bf16(&self) -> bool {
         false
@@ -520,9 +525,9 @@ impl MetalContext {
         true
     }
 
-    /// Whether the GPU is an Apple G16 (an M4) whose decode GEMVs take the
-    /// Vulkan G16 kernels (`gemv_g16.comp`): never on Metal, which keeps its
-    /// own kernels.
+    /// Whether the GPU is an Apple G13..G16 (M1..M4) whose decode GEMVs take
+    /// the Vulkan G16 kernels (`gemv_g16.comp`): never on Metal, which keeps
+    /// its own kernels.
     pub fn g16(&self) -> bool {
         false
     }
@@ -540,6 +545,12 @@ impl MetalContext {
     /// Always 0 on Metal's unified memory.
     pub fn host_spill_working_set(&self) -> usize {
         0
+    }
+
+    /// Whether the GPU prefers the smaller 32x64 Vulkan cooperative-matrix
+    /// prefill tile (`sgemm_*_m8_small`): never on Metal.
+    pub fn prefer_small_m8(&self) -> bool {
+        false
     }
 
     /// Metal's advice on how much this process may keep resident on the GPU

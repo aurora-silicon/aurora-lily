@@ -111,6 +111,36 @@ void main() {
 }
 #endif
 
+// Vectorized 8-bf16-per-thread hc_mix_bf16 for H % 8 == 0: 16-byte coalesced
+// loads/stores, bit-identical to hc_mix_bf16.
+#ifdef KERNEL_hc_mix_bf16_vec8
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint H = arg_u32(3), G = arg_u32(4);
+    uint h8 = H >> 3u;
+    uint i8 = thread_position_in_grid.x, r = thread_position_in_grid.y;
+    U32x4 up = U32x4(arg(0) + 2u * uint64_t(r) * uint64_t(G * H));
+    U32x4 hn = U32x4(arg(1) + 2u * uint64_t(r) * uint64_t(G * H));
+    precise vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
+    for (uint g = 0u; g < G; ++g) {
+        uint off = g * h8 + i8;
+        uvec4 uv = up.v[off];
+        uvec4 hv = hn.v[off];
+        vec4 lg0 = uintBitsToFloat(uvec4(uv.x << 16u, uv.x & 0xFFFF0000u, uv.y << 16u, uv.y & 0xFFFF0000u));
+        vec4 lg1 = uintBitsToFloat(uvec4(uv.z << 16u, uv.z & 0xFFFF0000u, uv.w << 16u, uv.w & 0xFFFF0000u));
+        vec4 hn0 = uintBitsToFloat(uvec4(hv.x << 16u, hv.x & 0xFFFF0000u, hv.y << 16u, hv.y & 0xFFFF0000u));
+        vec4 hn1 = uintBitsToFloat(uvec4(hv.z << 16u, hv.z & 0xFFFF0000u, hv.w << 16u, hv.w & 0xFFFF0000u));
+        vec4 g0 = vec4(1.0) / (vec4(1.0) + exp(-lg0));
+        vec4 g1 = vec4(1.0) / (vec4(1.0) + exp(-lg1));
+        acc0 = fma(g0, hn0, acc0);
+        acc1 = fma(g1, hn1, acc1);
+    }
+    float fg = float(G);
+    U32x4(arg(2) + 2u * uint64_t(r) * uint64_t(H)).v[i8] =
+        uvec4(hc_bf16x4(acc0 / fg), hc_bf16x4(acc1 / fg));
+}
+#endif
+
 #ifdef KERNEL_hc_inject_bf16
 void main() {
     if (!LILY_THREAD_IN_GRID) return;
@@ -118,10 +148,12 @@ void main() {
     float inv_g = arg_f32(5);
     uint col = thread_position_in_grid.x, r = thread_position_in_grid.y;
     uint g = col / H, i = col % H;
-    float logit = bf16_value(U16(arg(2)).v[r * G + g]) * inv_g;
+    uint64_t inj_row = arg(2) + uint64_t(2) * uint64_t(r) * uint64_t(G);
+    float logit = bf16_value(U16(inj_row).v[g]) * inv_g;
     float weight = 2.0 / (1.0 + exp(-logit));
-    U16 hyper = U16(arg(0) + 2 * uint64_t(r) * G * H);
-    hyper.v[col] = hc_bf16(bf16_value(hyper.v[col]) + bf16_value(U16(arg(1) + 2 * uint64_t(r) * H).v[i]) * weight);
+    U16 hyper = U16(arg(0) + uint64_t(2) * uint64_t(r) * uint64_t(G) * uint64_t(H));
+    float bv = bf16_value(U16(arg(1) + uint64_t(2) * uint64_t(r) * uint64_t(H)).v[i]);
+    hyper.v[col] = hc_bf16(fma(bv, weight, bf16_value(hyper.v[col])));
 }
 #endif
 
@@ -135,17 +167,18 @@ void main() {
     uint h8 = H >> 3u;
     uint col8 = thread_position_in_grid.x, r = thread_position_in_grid.y;
     uint g = col8 / h8, i8 = col8 % h8;
-    float logit = bf16_value(U16(arg(2)).v[r * G + g]) * inv_g;
+    uint64_t inj_row = arg(2) + uint64_t(2) * uint64_t(r) * uint64_t(G);
+    float logit = bf16_value(U16(inj_row).v[g]) * inv_g;
     float weight = 2.0 / (1.0 + exp(-logit));
-    U32x4 hyper = U32x4(arg(0) + 2u * uint64_t(r) * uint64_t(G * H));
-    U32x4 branch = U32x4(arg(1) + 2u * uint64_t(r) * uint64_t(H));
+    U32x4 hyper = U32x4(arg(0) + uint64_t(2) * uint64_t(r) * uint64_t(G) * uint64_t(H));
+    U32x4 branch = U32x4(arg(1) + uint64_t(2) * uint64_t(r) * uint64_t(H));
     uvec4 hv = hyper.v[col8];
     uvec4 bv = branch.v[i8];
     vec4 h0 = uintBitsToFloat(uvec4(hv.x << 16u, hv.x & 0xFFFF0000u, hv.y << 16u, hv.y & 0xFFFF0000u));
     vec4 h1 = uintBitsToFloat(uvec4(hv.z << 16u, hv.z & 0xFFFF0000u, hv.w << 16u, hv.w & 0xFFFF0000u));
     vec4 b0 = uintBitsToFloat(uvec4(bv.x << 16u, bv.x & 0xFFFF0000u, bv.y << 16u, bv.y & 0xFFFF0000u));
     vec4 b1 = uintBitsToFloat(uvec4(bv.z << 16u, bv.z & 0xFFFF0000u, bv.w << 16u, bv.w & 0xFFFF0000u));
-    hyper.v[col8] = uvec4(hc_bf16x4(h0 + b0 * weight), hc_bf16x4(h1 + b1 * weight));
+    hyper.v[col8] = uvec4(hc_bf16x4(fma(b0, vec4(weight), h0)), hc_bf16x4(fma(b1, vec4(weight), h1)));
 }
 #endif
 
@@ -191,7 +224,7 @@ void hc_widen_block(uvec4 a, uvec4 b, out vec4 v[4]) {
 // Needs `p` 4-byte aligned, which every caller's operand is (H and R are
 // multiples of 16).
 void hc_load_block(uint64_t p, uint i, out vec4 v[4]) {
-    U32x4 w = U32x4(p);
+    U32x4RO w = U32x4RO(p);
     hc_widen_block(w.v[2 * i], w.v[2 * i + 1], v);
 }
 
@@ -213,8 +246,8 @@ float hc_half(uvec4 w, uint at) {
 shared float part[HC_MAX_G];
 shared float rms[HC_MAX_G];
 void main() {
-    uint H = arg_u32(11), G = arg_u32(12), R = arg_u32(13), NI = arg_u32(14), GS = arg_u32(15);
-    float eps = arg_f32(16), w_bias = arg_f32(17);
+    uint H = arg_u32_ro(11), G = arg_u32_ro(12), R = arg_u32_ro(13), NI = arg_u32_ro(14), GS = arg_u32_ro(15);
+    float eps = arg_f32_ro(16), w_bias = arg_f32_ro(17);
     uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
     uint g = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
     if (row >= R + NI) return;  // whole threadgroup
@@ -225,9 +258,9 @@ void main() {
     uint bpg = GS / 16;
     uint groups = K / GS;
     uint stream_blocks = H / 16;
-    U32x4 wrow = U32x4(arg(is_inj ? 5 : 2) + 4 * uint64_t(r) * words);
-    BF16 scales = BF16(arg(is_inj ? 6 : 3) + 2 * (r * groups));
-    BF16 biases = BF16(arg(is_inj ? 7 : 4) + 2 * (r * groups));
+    U32x4RO wrow = U32x4RO(arg(is_inj ? 5 : 2) + 4 * uint64_t(r) * words);
+    BF16RO scales = BF16RO(arg(is_inj ? 6 : 3) + 2 * (r * groups));
+    BF16RO biases = BF16RO(arg(is_inj ? 7 : 4) + 2 * (r * groups));
 
     float acc_w = 0.0;
     float acc_x2 = 0.0;
@@ -307,8 +340,8 @@ void main() {
 shared float part[RPT * MB * HC_MAX_G];
 shared float rms[MB * HC_MAX_G];
 void main() {
-    uint H = arg_u32(12), G = arg_u32(13), R = arg_u32(14), NI = arg_u32(15), GS = arg_u32(16);
-    float eps = arg_f32(17), w_bias = arg_f32(18), inv_g = arg_f32(19);
+    uint H = arg_u32_ro(12), G = arg_u32_ro(13), R = arg_u32_ro(14), NI = arg_u32_ro(15), GS = arg_u32_ro(16);
+    float eps = arg_f32_ro(17), w_bias = arg_f32_ro(18), inv_g = arg_f32_ro(19);
     uint tid = thread_index_in_threadgroup;
     uint g = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
     uint row0 = threadgroup_position_in_grid.x * RPT;
@@ -320,15 +353,15 @@ void main() {
     uint stream_blocks = H / 16;
     // Row t of the threadgroup's (a row past the last runs on the last and
     // stores nothing).
-    U32x4 wrow[RPT];
-    BF16 scales[RPT], biases[RPT];
+    U32x4RO wrow[RPT];
+    BF16RO scales[RPT], biases[RPT];
     [[unroll]] for (uint t = 0; t < RPT; ++t) {
         uint row = min(row0 + t, R + NI - 1);
         bool is_down = row < R;
         uint r = is_down ? row : row - R;
-        wrow[t] = U32x4(arg(is_down ? 2 : 5) + 4 * uint64_t(r) * words);
-        scales[t] = BF16(arg(is_down ? 3 : 6) + 2 * (r * groups));
-        biases[t] = BF16(arg(is_down ? 4 : 7) + 2 * (r * groups));
+        wrow[t] = U32x4RO(arg(is_down ? 2 : 5) + 4 * uint64_t(r) * words);
+        scales[t] = BF16RO(arg(is_down ? 3 : 6) + 2 * (r * groups));
+        biases[t] = BF16RO(arg(is_down ? 4 : 7) + 2 * (r * groups));
     }
     float acc_w[RPT * MB];
     float acc_x2[MB];
@@ -782,6 +815,110 @@ void main() {
 #ifndef UP_DEBUG_TOTAL
         if (live && p == 0u && g == 0u) BF16(arg(7)).v[m * H + col] = bf16_rne(acc / float(GG));
 #endif
+    }
+}
+#endif
+
+// Zero-shared-memory, zero-barrier Q8 up-projection + read-gate mix for G = 4
+// streams and m = 2..=4 precomputed activation rows (R % 64 == 0, GS power of
+// two >= 16). Each quad of 4 lanes walks one (column, stream) weight row with
+// direct `U32x4RO` / `BF16RO` loads using a single accumulator register per row
+// (4 regs at m = 4), computes the gated norm on `p == 0` only, and mixes the 4
+// streams via 2 `subgroupShuffleXor`s. Keeping live registers to 1 acc/row
+// avoids an Apple AGX occupancy cliff: measured on M5 Max (Qwen3.8-Flash-Next
+// m = 4 verify, 96 dispatches, 2026-12-07), this runs in 1.53 ms vs 2.19 ms
+// for `hc_read_up_mix_q8_g4_m4_r5w` (-0.66 ms); a 3-reg/row pairwise turn-tree
+// rewrite regressed to 1.74 ms (+0.22 ms) and unrolling 5 turns regressed to
+// 2.14 ms (+0.61 ms).
+#if defined(KERNEL_hc_up_mix_fast_q8_g4_m2) || \
+    defined(KERNEL_hc_up_mix_fast_q8_g4_m3) || \
+    defined(KERNEL_hc_up_mix_fast_q8_g4_m4)
+#extension GL_KHR_shader_subgroup_clustered : require
+#ifdef KERNEL_hc_up_mix_fast_q8_g4_m2
+#define HCU_MB 2
+#elif defined(KERNEL_hc_up_mix_fast_q8_g4_m3)
+#define HCU_MB 3
+#else
+#define HCU_MB 4
+#endif
+
+void main() {
+    uint H = arg_u32_ro(8), R = arg_u32_ro(9), GS = arg_u32_ro(10);
+    float w_bias = arg_f32_ro(11);
+    uint lane = thread_index_in_simdgroup;
+    uint sg = threadgroup_position_in_grid.x * (threads_per_threadgroup.x / 32u)
+            + simdgroup_index_in_threadgroup;
+    uint c = lane >> 4u;            // 0..1 (2 output columns per subgroup)
+    uint g = (lane >> 2u) & 3u;     // 0..3 (4 streams per column)
+    uint p = lane & 3u;             // 0..3 (4 lanes per weight row)
+    uint col = sg * 2u + c;
+    bool live = col < H;
+    uint64_t wrow64 = live ? (uint64_t(g) * uint64_t(H) + uint64_t(col)) : uint64_t(0);
+
+    uint blocks = R >> 4u;          // uint4 blocks of 16 Q8 codes
+    uint gs_log2 = uint(findLSB(GS));
+    uint bshift = gs_log2 - 4u;
+    uint groups = R >> gs_log2;
+
+    U32x4RO codes = U32x4RO(arg(0) + uint64_t(16) * wrow64 * uint64_t(blocks));
+    BF16RO scales = BF16RO(arg(1) + uint64_t(2) * wrow64 * uint64_t(groups));
+    BF16RO biases = BF16RO(arg(2) + uint64_t(2) * wrow64 * uint64_t(groups));
+    uint64_t act_base = arg(3);
+
+    float acc[HCU_MB];
+    [[unroll]] for (uint m = 0u; m < HCU_MB; ++m) acc[m] = 0.0;
+
+    for (uint b = p; b < blocks; b += 4u) {
+        uvec4 w4 = codes.v[b];
+        uint qg = b >> bshift;
+        float s = float(scales.v[qg]);
+        float bi = float(biases.v[qg]);
+        vec4 q0 = hc_unpack_q8(w4.x), q1 = hc_unpack_q8(w4.y);
+        vec4 q2 = hc_unpack_q8(w4.z), q3 = hc_unpack_q8(w4.w);
+        [[unroll]] for (uint m = 0u; m < HCU_MB; ++m) {
+            U32x4RO act_row = U32x4RO(act_base + uint64_t(2) * uint64_t(m) * uint64_t(R));
+            uvec4 xa = act_row.v[2u * b], xb = act_row.v[2u * b + 1u];
+            vec4 x0 = vec4(
+                uintBitsToFloat(xa.x << 16u), uintBitsToFloat(xa.x & 0xFFFF0000u),
+                uintBitsToFloat(xa.y << 16u), uintBitsToFloat(xa.y & 0xFFFF0000u)
+            );
+            vec4 x1 = vec4(
+                uintBitsToFloat(xa.z << 16u), uintBitsToFloat(xa.z & 0xFFFF0000u),
+                uintBitsToFloat(xa.w << 16u), uintBitsToFloat(xa.w & 0xFFFF0000u)
+            );
+            vec4 x2 = vec4(
+                uintBitsToFloat(xb.x << 16u), uintBitsToFloat(xb.x & 0xFFFF0000u),
+                uintBitsToFloat(xb.y << 16u), uintBitsToFloat(xb.y & 0xFFFF0000u)
+            );
+            vec4 x3 = vec4(
+                uintBitsToFloat(xb.z << 16u), uintBitsToFloat(xb.z & 0xFFFF0000u),
+                uintBitsToFloat(xb.w << 16u), uintBitsToFloat(xb.w & 0xFFFF0000u)
+            );
+            float qx = dot(q0, x0) + dot(q1, x1) + dot(q2, x2) + dot(q3, x3);
+            float xs = dot(x0 + x1 + x2 + x3, vec4(1.0));
+            acc[m] += s * qx + bi * xs;
+        }
+    }
+
+    float gain = (p == 0u) ? (w_bias + float(BF16RO(arg(5) + uint64_t(2) * wrow64).v[0])) : 0.0;
+    uint64_t hyper_base = arg(4);
+    uint64_t mixed_base = arg(7);
+    F32RO inv_rms = F32RO(arg(6));
+    uint64_t k_wide64 = uint64_t(4) * uint64_t(H);
+    [[unroll]] for (uint m = 0u; m < HCU_MB; ++m) {
+        float total = subgroupClusteredAdd(acc[m], 4u);
+        float prod = 0.0;
+        if (p == 0u) {
+            float hv = float(BF16RO(hyper_base + uint64_t(2) * (uint64_t(m) * k_wide64 + wrow64)).v[0]);
+            float hn = float(bf16_rne(hv * inv_rms.v[m * 4u + g] * gain));
+            float logit = float(bf16_rne(total));
+            prod = (1.0 / (1.0 + exp(-logit))) * hn;
+        }
+        prod += subgroupShuffleXor(prod, 4u);
+        prod += subgroupShuffleXor(prod, 8u);
+        if (live && p == 0u && g == 0u) {
+            BF16(mixed_base + uint64_t(2) * (uint64_t(m) * uint64_t(H) + uint64_t(col))).v[0] = bf16_rne(prod * 0.25);
+        }
     }
 }
 #endif

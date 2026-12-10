@@ -14,15 +14,17 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 
 use super::mmproj::{AudioConfig, VisionConfig};
 pub use crate::qwen4exp::image::{ImageLimits, RgbImage};
-use crate::qwen4exp::image::{decode_image, resize_bicubic};
+use crate::qwen4exp::image::{decode_image, resize_bicubic_slice};
 
 /// Default visual soft-token budget per still image (`processor_config.json`).
 pub const DEFAULT_IMAGE_MAX_SOFT_TOKENS: usize = 280;
@@ -228,62 +230,101 @@ pub fn preprocess_image_rgb(
     max_soft_tokens: usize,
     min_soft_tokens: Option<usize>,
 ) -> Result<VisionInput> {
+    preprocess_image_rgb_slice(
+        &rgb.data,
+        rgb.width,
+        rgb.height,
+        cfg,
+        max_soft_tokens,
+        min_soft_tokens,
+    )
+}
+
+fn preprocess_image_rgb_slice(
+    src_data: &[u8],
+    src_w: usize,
+    src_h: usize,
+    cfg: &VisionConfig,
+    max_soft_tokens: usize,
+    min_soft_tokens: Option<usize>,
+) -> Result<VisionInput> {
     let (target_w, target_h) = match min_soft_tokens {
         Some(min_toks) => dyn_size_target(
-            rgb.height,
-            rgb.width,
+            src_h,
+            src_w,
             cfg.patch_size,
             cfg.merge_size,
             min_toks,
             max_soft_tokens,
         )?,
         None => aspect_ratio_preserving_size(
-            rgb.height,
-            rgb.width,
+            src_h,
+            src_w,
             cfg.patch_size,
             max_soft_tokens,
             cfg.merge_size,
         )?,
     };
-    let resized = resize_bicubic(rgb, target_w, target_h);
+    let resized_owned = if target_w == src_w && target_h == src_h {
+        None
+    } else {
+        Some(resize_bicubic_slice(src_data, src_w, src_h, target_w, target_h))
+    };
+    let pixels: &[u8] = match resized_owned.as_ref() {
+        Some(img) => &img.data,
+        None => src_data,
+    };
+
     let ps = cfg.patch_size;
+    let ps2 = ps * ps;
     let grid_w = target_w / ps;
     let grid_h = target_h / ps;
     let n_patches = grid_w * grid_h;
     let soft_tokens = n_patches / (cfg.merge_size * cfg.merge_size);
-    let patch_dim = 3 * ps * ps;
+    let patch_dim = 3 * ps2;
 
     let mut patches = vec![0.0f32; n_patches * patch_dim];
     let mut pos_x = Vec::with_capacity(n_patches);
     let mut pos_y = Vec::with_capacity(n_patches);
+    for py in 0..grid_h {
+        let y = py as u32;
+        for px in 0..grid_w {
+            pos_x.push(px as u32);
+            pos_y.push(y);
+        }
+    }
 
     // Precompute normalization scale and offset per RGB channel:
     // x_raw = (((u8 / 255.0) - mean) / std) * 2.0 - 1.0
-    let mut ch_scale = [0.0f32; 3];
-    let mut ch_bias = [0.0f32; 3];
-    for c in 0..3 {
-        ch_scale[c] = 2.0 / (255.0 * cfg.image_std[c]);
-        ch_bias[c] = -2.0 * cfg.image_mean[c] / cfg.image_std[c] - 1.0;
-    }
+    let s0 = 2.0 / (255.0 * cfg.image_std[0]);
+    let s1 = 2.0 / (255.0 * cfg.image_std[1]);
+    let s2 = 2.0 / (255.0 * cfg.image_std[2]);
+    let b0 = -2.0 * cfg.image_mean[0] / cfg.image_std[0] - 1.0;
+    let b1 = -2.0 * cfg.image_mean[1] / cfg.image_std[1] - 1.0;
+    let b2 = -2.0 * cfg.image_mean[2] / cfg.image_std[2] - 1.0;
 
-    for py in 0..grid_h {
+    let row_stride = grid_w * patch_dim;
+    let do_patch_row = |(py, dst_row): (usize, &mut [f32])| {
         for px in 0..grid_w {
-            let p_idx = py * grid_w + px;
-            pos_x.push(px as u32);
-            pos_y.push(py as u32);
-            let dst = &mut patches[p_idx * patch_dim..(p_idx + 1) * patch_dim];
+            let dst = &mut dst_row[px * patch_dim..(px + 1) * patch_dim];
+            let (dst_r, rest) = dst.split_at_mut(ps2);
+            let (dst_g, dst_b) = rest.split_at_mut(ps2);
             for ky in 0..ps {
                 let src_row =
-                    &resized.data[((py * ps + ky) * target_w + px * ps) * 3..];
-                for kx in 0..ps {
-                    let s = &src_row[kx * 3..kx * 3 + 3];
-                    let off = ky * ps + kx;
-                    dst[off] = f32::from(s[0]) * ch_scale[0] + ch_bias[0];
-                    dst[ps * ps + off] = f32::from(s[1]) * ch_scale[1] + ch_bias[1];
-                    dst[2 * ps * ps + off] = f32::from(s[2]) * ch_scale[2] + ch_bias[2];
+                    &pixels[((py * ps + ky) * target_w + px * ps) * 3..][..ps * 3];
+                let off = ky * ps;
+                for (kx, s) in src_row.chunks_exact(3).enumerate() {
+                    dst_r[off + kx] = f32::from(s[0]) * s0 + b0;
+                    dst_g[off + kx] = f32::from(s[1]) * s1 + b1;
+                    dst_b[off + kx] = f32::from(s[2]) * s2 + b2;
                 }
             }
         }
+    };
+    if n_patches >= 256 && grid_h >= 8 {
+        patches.par_chunks_exact_mut(row_stride).enumerate().for_each(do_patch_row);
+    } else {
+        patches.chunks_exact_mut(row_stride).enumerate().for_each(do_patch_row);
     }
 
     Ok(VisionInput { patches, pos_x, pos_y, grid_w, grid_h, n_patches, soft_tokens })
@@ -447,6 +488,10 @@ fn decode_wav_mono_16k(bytes: &[u8]) -> Result<Vec<f32>> {
             }
             out
         }
+        (1, 16) if ch == 1 => pcm
+            .chunks_exact(2)
+            .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) * (1.0 / 32768.0))
+            .collect(),
         (1, 16) => {
             let stride = ch * 2;
             let mut out = Vec::with_capacity(pcm.len() / stride);
@@ -532,41 +577,484 @@ fn ensure_audio_length(samples: usize, rate: usize) -> Result<()> {
     Ok(())
 }
 
+const LANCZOS_A: i32 = 3;
+/// Maximum polyphase period (`dst_rate / gcd(src_rate, dst_rate)`) that uses a
+/// precomputed FIR table (covers all standard rates 8k..384k -> 16k).
+const MAX_POLYPHASE_PHASES: usize = 1024;
+/// Minimum output sample count to fan out WAV resampling across rayon.
+const RESAMPLE_PAR_SAMPLES: usize = 4096;
+
+#[inline]
+fn lanczos_weight(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 1e-12 {
+        1.0
+    } else if ax < f64::from(LANCZOS_A) {
+        let px = std::f64::consts::PI * x;
+        let pax = px / f64::from(LANCZOS_A);
+        (px.sin() / px) * (pax.sin() / pax)
+    } else {
+        0.0
+    }
+}
+
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+struct PolyphaseLanczos {
+    p: u64,
+    q: u64,
+    radius: isize,
+    taps: usize,
+    /// `[q * taps]` pre-normalized weights (`w / wsum`) for interior samples.
+    w_norm: Vec<f64>,
+    /// `[q * taps]` raw weights for boundary samples where some taps are OOB.
+    w_raw: Vec<f64>,
+}
+
+impl PolyphaseLanczos {
+    fn new(src_rate: u32, dst_rate: u32) -> Self {
+        let g = gcd_u32(src_rate, dst_rate);
+        let p = u64::from(src_rate / g);
+        let q = u64::from(dst_rate / g);
+        let ratio = f64::from(dst_rate) / f64::from(src_rate);
+        let filter_scale = ratio.min(1.0);
+        let radius = (f64::from(LANCZOS_A) / filter_scale).ceil() as isize;
+        let taps = (2 * radius + 1) as usize;
+        let q_usize = q as usize;
+        let mut w_raw = vec![0.0f64; q_usize * taps];
+        let mut w_norm = vec![0.0f64; q_usize * taps];
+        for phase in 0..q_usize {
+            let frac = ((phase as u64 * p) % q) as f64 / (q as f64);
+            let raw_row = &mut w_raw[phase * taps..(phase + 1) * taps];
+            let norm_row = &mut w_norm[phase * taps..(phase + 1) * taps];
+            let mut wsum = 0.0f64;
+            for (t, slot) in raw_row.iter_mut().enumerate() {
+                let d = t as isize - radius;
+                let w = lanczos_weight((frac - d as f64) * filter_scale);
+                *slot = w;
+                wsum += w;
+            }
+            if wsum > 0.0 {
+                let inv = 1.0 / wsum;
+                for (n, &r) in norm_row.iter_mut().zip(raw_row.iter()) {
+                    *n = r * inv;
+                }
+            }
+        }
+        Self { p, q, radius, taps, w_norm, w_raw }
+    }
+
+    fn resample(&self, samples: &[f32], out_len: usize) -> Vec<f32> {
+        let n_in = samples.len() as isize;
+        let p = self.p;
+        let q = self.q;
+        let radius = self.radius;
+        let taps = self.taps;
+        let w_norm = &self.w_norm;
+        let w_raw = &self.w_raw;
+        let mut out = vec![0.0f32; out_len];
+
+        let fill_chunk = |base: usize, chunk: &mut [f32]| {
+            for (off, dst) in chunk.iter_mut().enumerate() {
+                let i = (base + off) as u64;
+                let num = i * p;
+                let k0 = (num / q) as isize;
+                let phase = (i % q) as usize;
+                let w_off = phase * taps;
+                if k0 >= radius && k0 + radius < n_in {
+                    let src = &samples[(k0 - radius) as usize..][..taps];
+                    let w = &w_norm[w_off..w_off + taps];
+                    let mut acc = 0.0f64;
+                    for (&s, &wt) in src.iter().zip(w) {
+                        acc += f64::from(s) * wt;
+                    }
+                    *dst = acc as f32;
+                } else {
+                    let start_d = (-radius).max(-k0);
+                    let end_d = radius.min(n_in - 1 - k0);
+                    let w = &w_raw[w_off..w_off + taps];
+                    let mut acc = 0.0f64;
+                    let mut wsum = 0.0f64;
+                    for d in start_d..=end_d {
+                        let wt = w[(d + radius) as usize];
+                        acc += f64::from(samples[(k0 + d) as usize]) * wt;
+                        wsum += wt;
+                    }
+                    *dst = if wsum > 0.0 { (acc / wsum) as f32 } else { 0.0 };
+                }
+            }
+        };
+
+        if out_len >= RESAMPLE_PAR_SAMPLES {
+            const CHUNK: usize = 2048;
+            out.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, chunk)| {
+                fill_chunk(ci * CHUNK, chunk);
+            });
+        } else {
+            fill_chunk(0, &mut out);
+        }
+        out
+    }
+}
+
+fn cached_polyphase(src_rate: u32, dst_rate: u32) -> Option<&'static PolyphaseLanczos> {
+    static P48K: OnceLock<PolyphaseLanczos> = OnceLock::new();
+    static P44K1: OnceLock<PolyphaseLanczos> = OnceLock::new();
+    static P32K: OnceLock<PolyphaseLanczos> = OnceLock::new();
+    static P24K: OnceLock<PolyphaseLanczos> = OnceLock::new();
+    match (src_rate, dst_rate) {
+        (48_000, 16_000) => {
+            Some(P48K.get_or_init(|| PolyphaseLanczos::new(48_000, 16_000)))
+        }
+        (44_100, 16_000) => {
+            Some(P44K1.get_or_init(|| PolyphaseLanczos::new(44_100, 16_000)))
+        }
+        (32_000, 16_000) => {
+            Some(P32K.get_or_init(|| PolyphaseLanczos::new(32_000, 16_000)))
+        }
+        (24_000, 16_000) => {
+            Some(P24K.get_or_init(|| PolyphaseLanczos::new(24_000, 16_000)))
+        }
+        _ => None,
+    }
+}
+
 fn resample_sinc_lanczos(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
     if samples.is_empty() || src_rate == dst_rate {
         return samples.to_vec();
     }
-    const A: i32 = 3;
     let ratio = f64::from(dst_rate) / f64::from(src_rate);
     let out_len = ((samples.len() as f64) * ratio).round().max(1.0) as usize;
+    if let Some(poly) = cached_polyphase(src_rate, dst_rate) {
+        return poly.resample(samples, out_len);
+    }
+    let q = (dst_rate / gcd_u32(src_rate, dst_rate)) as usize;
+    if q <= MAX_POLYPHASE_PHASES {
+        let poly = PolyphaseLanczos::new(src_rate, dst_rate);
+        return poly.resample(samples, out_len);
+    }
+
+    // General fallback for arbitrary non-compact rational ratios.
     let filter_scale = ratio.min(1.0);
-    let radius = (f64::from(A) / filter_scale).ceil() as isize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let center = (i as f64) / ratio;
-        let k0 = center.floor() as isize;
-        let mut acc = 0.0f64;
-        let mut wsum = 0.0f64;
-        for k in (k0 - radius)..=(k0 + radius) {
-            if k < 0 || k >= samples.len() as isize {
-                continue;
+    let radius = (f64::from(LANCZOS_A) / filter_scale).ceil() as isize;
+    let n_in = samples.len() as isize;
+    let mut out = vec![0.0f32; out_len];
+    let fill_chunk = |base: usize, chunk: &mut [f32]| {
+        for (off, dst) in chunk.iter_mut().enumerate() {
+            let i = base + off;
+            let center = (i as f64) / ratio;
+            let k0 = center.floor() as isize;
+            let k_lo = (k0 - radius).max(0);
+            let k_hi = (k0 + radius).min(n_in - 1);
+            let mut acc = 0.0f64;
+            let mut wsum = 0.0f64;
+            for k in k_lo..=k_hi {
+                let w = lanczos_weight((center - k as f64) * filter_scale);
+                acc += f64::from(samples[k as usize]) * w;
+                wsum += w;
             }
-            let x = (center - k as f64) * filter_scale;
-            let w = if x.abs() < 1e-12 {
-                1.0
-            } else if x.abs() < f64::from(A) {
-                let px = std::f64::consts::PI * x;
-                let pax = px / f64::from(A);
-                (px.sin() / px) * (pax.sin() / pax)
-            } else {
-                0.0
-            };
-            acc += f64::from(samples[k as usize]) * w;
-            wsum += w;
+            *dst = if wsum > 0.0 { (acc / wsum) as f32 } else { 0.0 };
         }
-        out.push(if wsum > 0.0 { (acc / wsum) as f32 } else { 0.0 });
+    };
+    if out_len >= RESAMPLE_PAR_SAMPLES {
+        const CHUNK: usize = 2048;
+        out.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, chunk)| {
+            fill_chunk(ci * CHUNK, chunk);
+        });
+    } else {
+        fill_chunk(0, &mut out);
     }
     out
+}
+
+/// Cached tables for Gemma 4 Audio log-mel spectrogram: periodic Hann window,
+/// packed N/2-point real-FFT bit-reversal + stage/unpack twiddles, and sparse
+/// HTK mel filterbank spans.
+struct MelPlan {
+    n_fft: usize,
+    win_len: usize,
+    /// `win_len` periodic Hann window values promoted from `f32` to `f64`.
+    hann: Vec<f64>,
+    /// Bit-reversal map for the packed `m = n_fft / 2` complex FFT.
+    bitrev: Vec<usize>,
+    /// Contiguous twiddles `(cos, sin)` for stages `len = 8, 16, ..., m`.
+    /// Stage with `half` occupies `half` entries starting at `half - 4`.
+    stage_tw_re: Vec<f64>,
+    stage_tw_im: Vec<f64>,
+    /// Real-FFT unpack twiddles `W_{n_fft}^k` for `k = 0..m/2`.
+    unpack_re: Vec<f64>,
+    unpack_im: Vec<f64>,
+    /// Per mel bin `m`: `(start_bin, weights_offset, len)` of contiguous nonzero
+    /// triangular HTK filterbank entries.
+    mel_bins: Vec<(usize, usize, usize)>,
+    mel_weights: Vec<f64>,
+}
+
+struct MelScratch {
+    zr: Vec<f64>,
+    zi: Vec<f64>,
+    mag: Vec<f64>,
+}
+
+impl MelScratch {
+    fn new(n_fft: usize) -> Self {
+        let m = n_fft / 2;
+        Self { zr: vec![0.0f64; m], zi: vec![0.0f64; m], mag: vec![0.0f64; m + 1] }
+    }
+}
+
+impl MelPlan {
+    fn new(sample_rate: usize, n_fft: usize, win_len: usize, n_mel: usize) -> Self {
+        let mut hann = Vec::with_capacity(win_len);
+        for i in 0..win_len {
+            let w = 0.5f32
+                - 0.5f32
+                    * ((2.0 * std::f64::consts::PI * i as f64) / win_len as f64).cos()
+                        as f32;
+            hann.push(f64::from(w));
+        }
+
+        let m = n_fft / 2;
+        let bits = m.trailing_zeros();
+        let bitrev: Vec<usize> =
+            (0..m).map(|i| i.reverse_bits() >> (usize::BITS - bits)).collect();
+
+        // Stages len = 8..=m (half = 4..=m/2): total twiddles = m - 4 (or 0 if m < 8).
+        let tw_len = m.saturating_sub(4);
+        let mut stage_tw_re = Vec::with_capacity(tw_len);
+        let mut stage_tw_im = Vec::with_capacity(tw_len);
+        let mut len = 8usize;
+        while len <= m {
+            let half = len >> 1;
+            let step = -2.0 * std::f64::consts::PI / (len as f64);
+            for k in 0..half {
+                let angle = step * (k as f64);
+                stage_tw_re.push(angle.cos());
+                stage_tw_im.push(angle.sin());
+            }
+            len <<= 1;
+        }
+
+        let half_m = m / 2;
+        let mut unpack_re = Vec::with_capacity(half_m);
+        let mut unpack_im = Vec::with_capacity(half_m);
+        let step_n = -2.0 * std::f64::consts::PI / (n_fft as f64);
+        for k in 0..half_m {
+            let angle = step_n * (k as f64);
+            unpack_re.push(angle.cos());
+            unpack_im.push(angle.sin());
+        }
+
+        let dense = build_htk_mel_filterbank(
+            n_mel,
+            n_fft,
+            sample_rate as f64,
+            0.0,
+            0.5 * sample_rate as f64,
+        );
+        let n_bins = n_fft / 2 + 1;
+        let mut mel_bins = Vec::with_capacity(n_mel);
+        let mut mel_weights = Vec::with_capacity(n_mel * 6);
+        for b in 0..n_mel {
+            let row = &dense[b * n_bins..(b + 1) * n_bins];
+            let first = row.iter().position(|&w| w != 0.0);
+            let last = row.iter().rposition(|&w| w != 0.0);
+            match (first, last) {
+                (Some(lo), Some(hi)) => {
+                    let off = mel_weights.len();
+                    for &w in &row[lo..=hi] {
+                        mel_weights.push(f64::from(w));
+                    }
+                    mel_bins.push((lo, off, hi - lo + 1));
+                }
+                _ => mel_bins.push((0, 0, 0)),
+            }
+        }
+
+        Self {
+            n_fft,
+            win_len,
+            hann,
+            bitrev,
+            stage_tw_re,
+            stage_tw_im,
+            unpack_re,
+            unpack_im,
+            mel_bins,
+            mel_weights,
+        }
+    }
+
+    /// Computes one log-mel frame directly from `chunk` (virtual left-pad `pad_left`
+    /// zeros) into `out_row`, reusing caller scratch buffers.
+    #[inline]
+    fn process_frame(
+        &self,
+        chunk: &[f32],
+        pad_left: usize,
+        base: usize,
+        mel_floor: f64,
+        scratch: &mut MelScratch,
+        out_row: &mut [f32],
+    ) {
+        let m = self.n_fft / 2;
+        let win_len = self.win_len;
+        let hann = &self.hann;
+        let bitrev = &self.bitrev;
+        let zr = &mut scratch.zr;
+        let zi = &mut scratch.zi;
+        let mag = &mut scratch.mag;
+
+        // Zero-fill packed buffer (elements >= win_len/2 stay zero-padded) and
+        // pack even/odd real samples directly into bit-reversed positions.
+        zr.fill(0.0);
+        zi.fill(0.0);
+        let win_pairs = win_len / 2;
+        if base >= pad_left && base - pad_left + win_len <= chunk.len() {
+            let src = &chunk[base - pad_left..base - pad_left + win_len];
+            for k in 0..win_pairs {
+                let br = bitrev[k];
+                zr[br] = f64::from(src[2 * k]) * hann[2 * k];
+                zi[br] = f64::from(src[2 * k + 1]) * hann[2 * k + 1];
+            }
+            if win_len & 1 != 0 {
+                let idx = win_len - 1;
+                zr[bitrev[win_pairs]] = f64::from(src[idx]) * hann[idx];
+            }
+        } else {
+            let sample_at = |i: usize| -> f64 {
+                let j = base + i;
+                if j >= pad_left && j - pad_left < chunk.len() {
+                    f64::from(chunk[j - pad_left])
+                } else {
+                    0.0
+                }
+            };
+            for k in 0..win_pairs {
+                let br = bitrev[k];
+                zr[br] = sample_at(2 * k) * hann[2 * k];
+                zi[br] = sample_at(2 * k + 1) * hann[2 * k + 1];
+            }
+            if win_len & 1 != 0 {
+                let idx = win_len - 1;
+                zr[bitrev[win_pairs]] = sample_at(idx) * hann[idx];
+            }
+        }
+
+        // Stage len = 2 (half = 1, twiddle = (1, 0)).
+        for start in (0..m).step_by(2) {
+            let u_r = zr[start];
+            let u_i = zi[start];
+            let v_r = zr[start + 1];
+            let v_i = zi[start + 1];
+            zr[start] = u_r + v_r;
+            zi[start] = u_i + v_i;
+            zr[start + 1] = u_r - v_r;
+            zi[start + 1] = u_i - v_i;
+        }
+
+        // Stage len = 4 (half = 2, twiddles = (1, 0) and (0, -1)).
+        if m >= 4 {
+            for start in (0..m).step_by(4) {
+                let u0_r = zr[start];
+                let u0_i = zi[start];
+                let v0_r = zr[start + 2];
+                let v0_i = zi[start + 2];
+                zr[start] = u0_r + v0_r;
+                zi[start] = u0_i + v0_i;
+                zr[start + 2] = u0_r - v0_r;
+                zi[start + 2] = u0_i - v0_i;
+
+                let u1_r = zr[start + 1];
+                let u1_i = zi[start + 1];
+                // Multiply by -i: (a + bi)(-i) = b - ai.
+                let v1_r = zi[start + 3];
+                let v1_i = -zr[start + 3];
+                zr[start + 1] = u1_r + v1_r;
+                zi[start + 1] = u1_i + v1_i;
+                zr[start + 3] = u1_r - v1_r;
+                zi[start + 3] = u1_i - v1_i;
+            }
+        }
+
+        // Stages len = 8..=m with cached twiddles.
+        let mut len = 8usize;
+        while len <= m {
+            let half = len >> 1;
+            let tw_off = half - 4;
+            let tw_r = &self.stage_tw_re[tw_off..tw_off + half];
+            let tw_i = &self.stage_tw_im[tw_off..tw_off + half];
+            for start in (0..m).step_by(len) {
+                for k in 0..half {
+                    let i0 = start + k;
+                    let i1 = i0 + half;
+                    let wr = tw_r[k];
+                    let wi = tw_i[k];
+                    let u_r = zr[i0];
+                    let u_i = zi[i0];
+                    let x_r = zr[i1];
+                    let x_i = zi[i1];
+                    let v_r = x_r * wr - x_i * wi;
+                    let v_i = x_r * wi + x_i * wr;
+                    zr[i0] = u_r + v_r;
+                    zi[i0] = u_i + v_i;
+                    zr[i1] = u_r - v_r;
+                    zi[i1] = u_i - v_i;
+                }
+            }
+            len <<= 1;
+        }
+
+        // Unpack M-point complex FFT into N/2 + 1 real-FFT magnitudes.
+        mag[0] = (zr[0] + zi[0]).abs();
+        mag[m] = (zr[0] - zi[0]).abs();
+        let half_m = m / 2;
+        mag[half_m] = (zr[half_m] * zr[half_m] + zi[half_m] * zi[half_m]).sqrt();
+        for k in 1..half_m {
+            let mk = m - k;
+            let a_r = zr[k];
+            let a_i = zi[k];
+            let b_r = zr[mk];
+            let b_i = zi[mk];
+            let e_r = 0.5 * (a_r + b_r);
+            let e_i = 0.5 * (a_i - b_i);
+            let o_r = 0.5 * (a_i + b_i);
+            let o_i = 0.5 * (b_r - a_r);
+            let wr = self.unpack_re[k];
+            let wi = self.unpack_im[k];
+            let t_r = wr * o_r - wi * o_i;
+            let t_i = wr * o_i + wi * o_r;
+            let xk_r = e_r + t_r;
+            let xk_i = e_i + t_i;
+            let xmk_r = e_r - t_r;
+            let xmk_i = e_i - t_i;
+            mag[k] = (xk_r * xk_r + xk_i * xk_i).sqrt();
+            mag[mk] = (xmk_r * xmk_r + xmk_i * xmk_i).sqrt();
+        }
+
+        // Sparse HTK mel projection (only nonzero triangular spans).
+        for (dst, &(start_k, w_off, w_len)) in out_row.iter_mut().zip(&self.mel_bins) {
+            let m_slice = &mag[start_k..start_k + w_len];
+            let w_slice = &self.mel_weights[w_off..w_off + w_len];
+            let mut acc = 0.0f64;
+            for (&mv, &wv) in m_slice.iter().zip(w_slice) {
+                acc += mv * wv;
+            }
+            *dst = acc.max(mel_floor).ln() as f32;
+        }
+    }
+}
+
+fn default_gemma4a_mel_plan() -> &'static MelPlan {
+    static PLAN: OnceLock<MelPlan> = OnceLock::new();
+    PLAN.get_or_init(|| MelPlan::new(16_000, 512, 320, 128))
 }
 
 /// Computes Gemma 4 Audio log-mel spectrogram chunks matching `llama.cpp`'s
@@ -580,32 +1068,28 @@ pub fn compute_gemma4a_log_mel(
     ensure!(!samples.is_empty(), "audio waveform is empty");
     let chunk_samples = 30usize * cfg.sample_rate;
     let n_fft = cfg.n_fft;
-    let n_fft_bins = n_fft / 2 + 1;
     let win_len = cfg.window_len;
     let hop = cfg.hop_len;
-    ensure!(n_fft.is_power_of_two() && n_fft >= win_len);
+    ensure!(n_fft.is_power_of_two() && n_fft >= 4 && n_fft >= win_len);
 
-    // Periodic Hann window zero-padded to n_fft (matches mtmd-audio.cpp:1665).
-    let mut hann = vec![0.0f32; n_fft];
-    for (i, w) in hann[..win_len].iter_mut().enumerate() {
-        *w = 0.5
-            - 0.5
-                * ((2.0 * std::f64::consts::PI * i as f64) / win_len as f64).cos()
-                    as f32;
-    }
+    let custom_plan;
+    let plan: &MelPlan = if cfg.sample_rate == 16_000
+        && n_fft == 512
+        && win_len == 320
+        && cfg.n_mel == 128
+    {
+        default_gemma4a_mel_plan()
+    } else {
+        custom_plan = MelPlan::new(cfg.sample_rate, n_fft, win_len, cfg.n_mel);
+        &custom_plan
+    };
 
-    let filters = build_htk_mel_filterbank(
-        cfg.n_mel,
-        n_fft,
-        cfg.sample_rate as f64,
-        0.0,
-        0.5 * cfg.sample_rate as f64,
-    );
+    let mel_floor = f64::from(cfg.mel_floor);
+    let pad_left = win_len / 2;
 
     let mut chunks = Vec::new();
     for off in (0..samples.len()).step_by(chunk_samples) {
         let chunk = &samples[off..(off + chunk_samples).min(samples.len())];
-        let pad_left = win_len / 2;
         let n_with_left = chunk.len() + pad_left;
         if n_with_left < win_len + 1 {
             continue;
@@ -614,35 +1098,40 @@ pub fn compute_gemma4a_log_mel(
         if pt_frames == 0 {
             continue;
         }
-        let n_padded_needed = (pt_frames - 1) * hop + n_fft;
-        let total_len =
-            pad_left + chunk.len().max(n_padded_needed.saturating_sub(pad_left));
-        let mut padded = vec![0.0f32; total_len];
-        padded[pad_left..pad_left + chunk.len()].copy_from_slice(chunk);
 
         let mut data = vec![0.0f32; pt_frames * cfg.n_mel];
-        let mut re = vec![0.0f64; n_fft];
-        let mut im = vec![0.0f64; n_fft];
-        let mut mag = vec![0.0f64; n_fft_bins];
-
-        for t in 0..pt_frames {
-            let base = t * hop;
-            for i in 0..n_fft {
-                re[i] = f64::from(padded[base + i]) * f64::from(hann[i]);
-                im[i] = 0.0;
-            }
-            fft_radix2_inplace(&mut re, &mut im);
-            for (k, m_slot) in mag.iter_mut().enumerate() {
-                *m_slot = (re[k] * re[k] + im[k] * im[k]).sqrt();
-            }
-            let out_row = &mut data[t * cfg.n_mel..(t + 1) * cfg.n_mel];
-            for (m, dst) in out_row.iter_mut().enumerate() {
-                let filt = &filters[m * n_fft_bins..(m + 1) * n_fft_bins];
-                let mut acc = 0.0f64;
-                for k in 0..n_fft_bins {
-                    acc += mag[k] * f64::from(filt[k]);
-                }
-                *dst = acc.max(f64::from(cfg.mel_floor)).ln() as f32;
+        if pt_frames >= 64 {
+            const BLOCK_FRAMES: usize = 16;
+            let block_elems = BLOCK_FRAMES * cfg.n_mel;
+            data.par_chunks_mut(block_elems).enumerate().for_each_init(
+                || MelScratch::new(n_fft),
+                |scratch, (bi, block_out)| {
+                    let t0 = bi * BLOCK_FRAMES;
+                    for (local_t, out_row) in
+                        block_out.chunks_exact_mut(cfg.n_mel).enumerate()
+                    {
+                        plan.process_frame(
+                            chunk,
+                            pad_left,
+                            (t0 + local_t) * hop,
+                            mel_floor,
+                            scratch,
+                            out_row,
+                        );
+                    }
+                },
+            );
+        } else {
+            let mut scratch = MelScratch::new(n_fft);
+            for (t, out_row) in data.chunks_exact_mut(cfg.n_mel).enumerate() {
+                plan.process_frame(
+                    chunk,
+                    pad_left,
+                    t * hop,
+                    mel_floor,
+                    &mut scratch,
+                    out_row,
+                );
             }
         }
 
@@ -934,80 +1423,108 @@ pub fn decode_video(
         });
 
     let frame_bytes = (width as usize) * (height as usize) * 3;
-    // When metadata lacks exact frame count or fps, extract directly at target fps up to cap.
-    let (timestamps_s, raw_rgb) = if nb_frames > 0 && src_fps > 0.0 {
-        let dur =
-            if duration_s > 0.0 { duration_s } else { nb_frames as f64 / src_fps };
-        let mut target_indices = sample_video_frame_indices(
-            nb_frames,
-            src_fps,
-            dur,
-            (opts.fps > 0.0).then_some(f64::from(opts.fps)),
-            Some(opts.max_frames),
-            opts.overflow,
-        )?;
-        // `select` emits a source frame once, so repeats would shift timestamps.
-        target_indices.dedup();
-        // `scale` holds every frame to the probed size: a stream may change
-        // resolution partway.
-        let select_expr =
-            format!("{},scale={width}:{height}", select_frames_expr(&target_indices));
-        let raw = run_ffmpeg_raw_frames(
-            &tmp.path,
-            &[
-                "-vf",
-                &select_expr,
-                "-fps_mode",
-                "passthrough",
-                "-frames:v",
-                &target_indices.len().to_string(),
-            ],
-            target_indices.len(),
-            frame_bytes,
-        )?;
-        let count = raw.len() / frame_bytes;
-        let ts: Vec<f32> = target_indices[..count]
-            .iter()
-            .map(|&idx| (idx as f64 / src_fps) as f32)
-            .collect();
-        (ts, raw)
-    } else {
-        let vf = format!("fps={},scale={width}:{height}", opts.fps.max(0.1));
-        let max_s = opts.max_frames.to_string();
-        let raw = run_ffmpeg_raw_frames(
-            &tmp.path,
-            &["-vf", &vf, "-frames:v", &max_s],
-            opts.max_frames,
-            frame_bytes,
-        )?;
-        let count = raw.len() / frame_bytes;
-        let ts: Vec<f32> = (0..count).map(|i| i as f32 / opts.fps.max(0.1)).collect();
-        (ts, raw)
-    };
-    let n_frames = raw_rgb.len() / frame_bytes;
-    ensure!(n_frames > 0, "ffmpeg decoded 0 video frames");
-
-    let mut frames = Vec::with_capacity(n_frames);
-    for chunk in raw_rgb.chunks_exact(frame_bytes) {
-        let rgb = RgbImage::new(width as usize, height as usize, chunk.to_vec())?;
-        frames.push(preprocess_image_rgb(
-            &rgb,
-            vcfg,
-            opts.max_soft_tokens_per_frame,
-            min_soft_tokens,
-        )?);
-    }
-
-    let audio = if opts.include_audio && has_audio {
-        if let Some(a) = acfg {
-            let pcm = run_ffmpeg_audio_path(&tmp.path)?;
-            if pcm.is_empty() { Vec::new() } else { compute_gemma4a_log_mel(&pcm, a)? }
+    let run_video = || -> Result<(Vec<f32>, Vec<VisionInput>)> {
+        // When metadata lacks exact frame count or fps, extract directly at target fps up to cap.
+        let (timestamps_s, raw_rgb) = if nb_frames > 0 && src_fps > 0.0 {
+            let dur =
+                if duration_s > 0.0 { duration_s } else { nb_frames as f64 / src_fps };
+            let mut target_indices = sample_video_frame_indices(
+                nb_frames,
+                src_fps,
+                dur,
+                (opts.fps > 0.0).then_some(f64::from(opts.fps)),
+                Some(opts.max_frames),
+                opts.overflow,
+            )?;
+            // `select` emits a source frame once, so repeats would shift timestamps.
+            target_indices.dedup();
+            // `scale` holds every frame to the probed size: a stream may change
+            // resolution partway.
+            let select_expr = format!(
+                "{},scale={width}:{height}",
+                select_frames_expr(&target_indices)
+            );
+            let raw = run_ffmpeg_raw_frames(
+                &tmp.path,
+                &[
+                    "-vf",
+                    &select_expr,
+                    "-fps_mode",
+                    "passthrough",
+                    "-frames:v",
+                    &target_indices.len().to_string(),
+                ],
+                target_indices.len(),
+                frame_bytes,
+            )?;
+            let count = raw.len() / frame_bytes;
+            let ts: Vec<f32> = target_indices[..count]
+                .iter()
+                .map(|&idx| (idx as f64 / src_fps) as f32)
+                .collect();
+            (ts, raw)
         } else {
-            Vec::new()
+            let vf = format!("fps={},scale={width}:{height}", opts.fps.max(0.1));
+            let max_s = opts.max_frames.to_string();
+            let raw = run_ffmpeg_raw_frames(
+                &tmp.path,
+                &["-vf", &vf, "-frames:v", &max_s],
+                opts.max_frames,
+                frame_bytes,
+            )?;
+            let count = raw.len() / frame_bytes;
+            let ts: Vec<f32> =
+                (0..count).map(|i| i as f32 / opts.fps.max(0.1)).collect();
+            (ts, raw)
+        };
+        let n_frames = raw_rgb.len() / frame_bytes;
+        ensure!(n_frames > 0, "ffmpeg decoded 0 video frames");
+
+        let frames = if n_frames > 1 {
+            raw_rgb
+                .par_chunks_exact(frame_bytes)
+                .map(|chunk| {
+                    preprocess_image_rgb_slice(
+                        chunk,
+                        width as usize,
+                        height as usize,
+                        vcfg,
+                        opts.max_soft_tokens_per_frame,
+                        min_soft_tokens,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            vec![preprocess_image_rgb_slice(
+                &raw_rgb[..frame_bytes],
+                width as usize,
+                height as usize,
+                vcfg,
+                opts.max_soft_tokens_per_frame,
+                min_soft_tokens,
+            )?]
+        };
+        Ok((timestamps_s, frames))
+    };
+
+    let (video_res, audio_res) = if opts.include_audio && has_audio {
+        if let Some(a) = acfg {
+            rayon::join(run_video, || -> Result<Vec<AudioMelChunk>> {
+                let pcm = run_ffmpeg_audio_path(&tmp.path)?;
+                if pcm.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    compute_gemma4a_log_mel(&pcm, a)
+                }
+            })
+        } else {
+            (run_video(), Ok(Vec::new()))
         }
     } else {
-        Vec::new()
+        (run_video(), Ok(Vec::new()))
     };
+    let (timestamps_s, frames) = video_res?;
+    let audio = audio_res?;
 
     let dur_out = if duration_s > 0.0 {
         duration_s as f32

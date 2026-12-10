@@ -447,10 +447,14 @@ fn image_parts_are_read_in_both_shapes_and_text_only_content_flattens_as_before(
     let missing: Content =
         serde_json::from_value(json!([{"type": "image_url"}])).unwrap();
     assert!(missing.into_items().unwrap_err().to_string().contains("has no image_url"));
-    let unknown: Content =
+    let missing_audio: Content =
         serde_json::from_value(json!([{"type": "input_audio", "text": "x"}])).unwrap();
+    let err = missing_audio.into_items().unwrap_err().to_string();
+    assert!(err.contains("has no input_audio"), "{err}");
+    let unknown: Content =
+        serde_json::from_value(json!([{"type": "video_url", "text": "x"}])).unwrap();
     let err = unknown.into_items().unwrap_err().to_string();
-    assert!(err.contains("\"input_audio\" is not supported"), "{err}");
+    assert!(err.contains("\"video_url\" is not supported"), "{err}");
 }
 
 #[test]
@@ -536,6 +540,7 @@ fn warm_up_on_load_and_reload() {
         kv_format: Default::default(),
         ngram_checkpoint: None,
         mmproj: None,
+        dflash2: None,
         session_checkpoints: None,
     };
     for round in ["load", "reload"] {
@@ -1213,6 +1218,8 @@ fn image_policy_for_test(available: bool) -> ImagePolicy {
     ImagePolicy {
         limits: ImageLimits::default(),
         available: if available { Ok(()) } else { Err("off".to_owned()) },
+        audio_available: Err("off".to_owned()),
+        mode: api::MediaMode::Qwen4,
         memo: Default::default(),
     }
 }
@@ -1467,4 +1474,62 @@ fn the_timings_of_every_client_answer_this_machine_only() {
     assert_eq!(status("/v1/timings", &local), Ok(()));
     assert!(is_api_route("/v1/embeddings"));
     assert_eq!(status("/v1/embeddings", &lan), Ok(()));
+}
+
+#[test]
+fn decoded_media_budget_bounds_inflight_and_wakes_on_drop_or_shutdown() {
+    let budget = Arc::new(DecodedMediaBudget::new(100));
+    let shutdown = Arc::new(Shutdown::default());
+
+    // Multiple requests fitting inside the limit acquire concurrently without blocking.
+    let g1 = budget.acquire(40, &shutdown).unwrap();
+    let g2 = budget.acquire(50, &shutdown).unwrap();
+
+    // A request pushing past `limit` blocks until a guard drops, then succeeds.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let b_clone = Arc::clone(&budget);
+    let s_clone = Arc::clone(&shutdown);
+    let t1 = std::thread::spawn(move || {
+        let _ = entered_tx.send(());
+        let g3 = b_clone.acquire(30, &s_clone);
+        let _ = done_tx.send(g3.is_some());
+    });
+    entered_rx.recv().unwrap();
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+        "acquire should block while 90 + 30 > 100"
+    );
+    drop(g1);
+    assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    t1.join().unwrap();
+
+    // Oversized single request (> limit) waits for `used == 0`, then succeeds without deadlocking.
+    let (done2_tx, done2_rx) = mpsc::channel();
+    let b_clone = Arc::clone(&budget);
+    let s_clone = Arc::clone(&shutdown);
+    let t2 = std::thread::spawn(move || {
+        let g_big = b_clone.acquire(250, &s_clone);
+        let _ = done2_tx.send(g_big.is_some());
+    });
+    assert!(done2_rx.recv_timeout(Duration::from_millis(40)).is_err());
+    drop(g2);
+    assert!(done2_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    t2.join().unwrap();
+
+    // Shutdown wakes blocked waiters and returns None.
+    let g_hold = budget.acquire(80, &shutdown).unwrap();
+    let (done3_tx, done3_rx) = mpsc::channel();
+    let b_clone = Arc::clone(&budget);
+    let s_clone = Arc::clone(&shutdown);
+    let t3 = std::thread::spawn(move || {
+        let res = b_clone.acquire(50, &s_clone);
+        let _ = done3_tx.send(res.is_none());
+    });
+    assert!(done3_rx.recv_timeout(Duration::from_millis(40)).is_err());
+    shutdown.requested.store(true, Ordering::Release);
+    budget.wake();
+    assert!(done3_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    t3.join().unwrap();
+    drop(g_hold);
 }

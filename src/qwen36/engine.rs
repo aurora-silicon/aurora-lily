@@ -12,8 +12,9 @@ use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
 };
 use crate::kernels::attention::KvCache;
-use crate::kernels::sample::{SamplingParams, sample_f32};
+use crate::kernels::sample::{SamplingParams, sample_f32, sample_spec_f32, samples};
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
+use crate::qwen4exp::spec::DraftVocab;
 use crate::tensor::Tensor;
 
 /// Copies `src`'s first `bytes` into `dst` through host memory (both
@@ -82,10 +83,13 @@ pub(crate) fn mtp_pairs(
     (want.min(room), propose && want <= room)
 }
 
-/// The recurrent part of a state: the GDN conv windows and states.
+/// The recurrent part of a state: the GDN conv windows and states (plus any
+/// DFlash / DFlash2 KV rings).
 pub struct Qwen36Snapshot {
     pos: usize,
     tensors: Vec<Tensor>,
+    draft_vocab: DraftVocab,
+    dflash2: Option<crate::dflash2::DFlash2Snapshot>,
 }
 
 impl SnapshotApi for Qwen36Snapshot {
@@ -94,7 +98,8 @@ impl SnapshotApi for Qwen36Snapshot {
     }
 
     fn bytes(&self) -> usize {
-        self.tensors.iter().map(Tensor::byte_len).sum()
+        self.tensors.iter().map(Tensor::byte_len).sum::<usize>()
+            + self.dflash2.as_ref().map_or(0, |d| d.bytes())
     }
 }
 
@@ -151,6 +156,9 @@ impl DecodeStateApi for Qwen36State {
 
     fn advance(&mut self, n: usize) {
         self.pos += n;
+        if let Some(h) = &self.hybrid {
+            h.invalidate_mtp();
+        }
     }
 
     fn reset(&mut self) -> Result<()> {
@@ -163,14 +171,17 @@ impl DecodeStateApi for Qwen36State {
     }
 
     fn ensure_capacity(&mut self, ctx: &MetalContext, tokens: usize) -> Result<()> {
-        if tokens <= self.capacity {
-            return Ok(());
-        }
         ensure!(
             tokens <= self.max_capacity,
             "a session of {tokens} tokens exceeds the {} rows this model serves",
             self.max_capacity
         );
+        if let Some(dst) = &mut self.dflash2 {
+            dst.ensure_full_capacity_for_pos(ctx, tokens, self.pos)?;
+        }
+        if tokens <= self.capacity {
+            return Ok(());
+        }
         let capacity = grown_capacity(self.capacity, tokens, self.max_capacity);
         let rows =
             self.pos.max(self.mtp.as_ref().map_or(0, |m| m.pos)).min(self.capacity);
@@ -202,6 +213,7 @@ impl DecodeStateApi for Qwen36State {
                 .mtp
                 .as_ref()
                 .map_or(0, |m| m.k.bytes() + m.v.bytes() + m.pending_h.byte_len())
+            + self.dflash2.as_ref().map_or(0, |d| d.bytes())
     }
 
     fn snapshot(&self, ctx: &MetalContext) -> Result<Qwen36Snapshot> {
@@ -209,22 +221,34 @@ impl DecodeStateApi for Qwen36State {
             .into_iter()
             .map(|t| clone_tensor(ctx, t))
             .collect::<Result<_>>()?;
-        Ok(Qwen36Snapshot { pos: self.pos, tensors })
+        let dflash2 = self.dflash2.as_ref().map(|d| d.snapshot(ctx)).transpose()?;
+        Ok(Qwen36Snapshot {
+            pos: self.pos,
+            tensors,
+            draft_vocab: self.draft_vocab.at(self.pos),
+            dflash2,
+        })
     }
 
-    fn restore(
-        &mut self,
-        _ctx: &MetalContext,
-        snapshot: &Qwen36Snapshot,
-    ) -> Result<()> {
+    fn restore(&mut self, ctx: &MetalContext, snapshot: &Qwen36Snapshot) -> Result<()> {
         ensure!(snapshot.pos <= self.capacity, "snapshot past the state's capacity");
         for (dst, src) in recurrent(self).into_iter().zip(&snapshot.tensors) {
             host_copy(src, dst, src.byte_len());
+        }
+        if let (Some(dst), Some(snap)) = (&mut self.dflash2, &snapshot.dflash2) {
+            dst.restore(ctx, snap)?;
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset_for_generation();
         }
         self.pos = snapshot.pos;
         if let Some(m) = &mut self.mtp {
             m.pos = snapshot.pos;
         }
+        self.draft_vocab = snapshot.draft_vocab;
+        self.last_mtp_drafts.clear();
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
         self.spec = None;
         Ok(())
     }
@@ -244,6 +268,21 @@ impl DecodeStateApi for Qwen36State {
         for (dst, src) in caches(self).into_iter().zip(caches(from)) {
             copy_cache_rows(src, dst, tokens);
         }
+        // Do not copy `from.dflash2` here: `copy_prefix_from` is followed by
+        // `restore(snapshot)`, which installs the checkpoint's DFlash2 rings
+        // directly; copying `from`'s live rings first would unnecessarily grow
+        // full-attention buffers to `from`'s live capacity before `restore`.
+        if let Some(h) = &mut self.hybrid {
+            h.reset_for_generation();
+            if let Some(src_h) = &from.hybrid {
+                h.set_mtp_valid(src_h.mtp_valid());
+            }
+        }
+        self.draft_vocab = from.draft_vocab.at(tokens);
+        self.last_mtp_drafts.clear();
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
+        self.spec = None;
         Ok(())
     }
 }
@@ -278,6 +317,14 @@ impl Qwen36Model {
         ensure!(!tokens.is_empty(), "empty prefill");
         super::model::check_tokens(tokens, self.cfg.vocab)?;
         state.ensure_capacity(ctx, state.pos + tokens.len())?;
+        if let (Some(df), Some(dst)) = (&self.dflash2, &mut state.dflash2) {
+            dst.ensure_full_capacity(
+                ctx,
+                &df.config,
+                state.pos + tokens.len(),
+                state.pos,
+            )?;
+        }
         let chunks: Vec<&[u32]> = tokens.chunks(self.prefill_rows).collect();
         let mut fed = 0;
         for (i, chunk) in chunks.iter().enumerate() {
@@ -297,31 +344,69 @@ impl Qwen36Model {
                     .view(0, &[self.cfg.hidden])?
                     .write_bytes(m.pending_h.contents())?;
             }
+            // Materialize every chunk into DFlash's KV rings: required for
+            // full-attention draft layers (Qwen3.5-4B/9B layer 5) and keeps
+            // cancelled prefills hole-free for sliding layers too.
+            let df_tail = self.dflash2.as_ref().map_or(0, |_| chunk.len());
+            let df_aux = (df_tail > 0)
+                .then(|| {
+                    sc.dflash2.as_ref().map(|dsc| (&dsc.aux_prefill, 0usize, df_tail))
+                })
+                .flatten();
             let pos0 = state.pos;
             let st: &Qwen36State = state;
-            self.run_rows(ctx, st, sc, chunk.len(), logits, None, |pass| {
-                if let (true, Some(d)) = (last, draw) {
-                    let out = sc.next_token.view(0, &[1])?;
-                    sample_f32(
-                        ctx,
-                        pass,
-                        &sc.logits_last,
-                        sc.sampler(),
-                        d.params,
-                        d.step,
-                        &out,
-                    )?;
-                }
-                if mtp {
-                    pass.memory_barrier()?;
-                    self.encode_mtp_prompt(ctx, pass, st, sc, pos0, chunk.len())?;
-                }
-                Ok(())
-            })?;
+            self.run_rows_with_aux(
+                ctx,
+                st,
+                sc,
+                chunk.len(),
+                logits,
+                None,
+                df_aux,
+                |pass| {
+                    if df_tail > 0
+                        && let (Some(df), Some(dst), Some(dsc)) =
+                            (&self.dflash2, &st.dflash2, &sc.dflash2)
+                    {
+                        df.materialize_ctx(
+                            ctx,
+                            pass,
+                            dst,
+                            dsc,
+                            &dsc.aux_prefill,
+                            df_tail,
+                            crate::kernels::Arg::Const(df_tail),
+                            pos0,
+                            0,
+                            &sc.dflash2_dequant,
+                        )?;
+                    }
+                    if let (true, Some(d)) = (last, draw) {
+                        let out = sc.next_token.view(0, &[1])?;
+                        sample_f32(
+                            ctx,
+                            pass,
+                            &sc.logits_last,
+                            sc.sampler(),
+                            d.params,
+                            d.step,
+                            &out,
+                        )?;
+                    }
+                    if mtp {
+                        pass.memory_barrier()?;
+                        self.encode_mtp_prompt(ctx, pass, st, sc, pos0, chunk.len())?;
+                    }
+                    Ok(())
+                },
+            )?;
             if let Some(m) = &mut state.mtp {
                 self.copy_row(Qwen36Model::hbuf(sc), chunk.len(), &m.pending_h)?;
                 m.pos = pos0 + chunk.len();
             }
+            state.draft_vocab.note(pos0, chunk);
+            state.last_mtp_drafts.clear();
+            scratch.copy_drafts.clear();
             state.pos += chunk.len();
             fed += chunk.len();
         }
@@ -329,53 +414,122 @@ impl Qwen36Model {
     }
 }
 
-/// A draft whose probability under the MTP head is below this is not
+/// A greedy draft whose probability under the MTP head is below this is not
 /// proposed (GLM's heuristic, `glm53::engine`): the raw MTP softmax at
 /// temperature 1, not a calibrated acceptance probability.
 const DRAFT_MIN_PROB: f32 = 0.3;
 
+/// Minimum cumulative probability `prod(p_0..=p_i)` for chained greedy
+/// proposals past the first token (default 0.55, overridable via
+/// `LILY_QWEN36_CHAIN_PROB`). Because token `i` is only reached if all earlier
+/// drafts are accepted, gating on the cumulative chain probability keeps
+/// high-confidence chains intact while pruning weak tail drafts that would
+/// otherwise inflate trunk verify cost.
+const DRAFT_CHAIN_MIN_PROB: f32 = 0.55;
+
+fn chain_min_prob() -> f32 {
+    static PROB: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *PROB.get_or_init(|| {
+        std::env::var("LILY_QWEN36_CHAIN_PROB")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+            .unwrap_or(DRAFT_CHAIN_MIN_PROB)
+    })
+}
+
+/// Whether `verify` runs exact Leviathan–Chen `sample_spec_f32` against the
+/// distributions in `Scratch::draft_dists`: true under stochastic sampling
+/// when `drafts` are either the last MTP proposals or `ContextCopy` proposals
+/// staged via [`LanguageModel::set_copy_draft_dists`].
+pub(crate) fn use_spec_sampling(
+    stochastic: bool,
+    drafts: &[u32],
+    last_mtp_drafts: &[u32],
+    copy_drafts: &[u32],
+) -> bool {
+    if !stochastic || drafts.is_empty() {
+        return false;
+    }
+    let is_mtp = drafts.len() <= last_mtp_drafts.len()
+        && drafts == &last_mtp_drafts[..drafts.len()];
+    let is_copy =
+        drafts.len() <= copy_drafts.len() && drafts == &copy_drafts[..drafts.len()];
+    is_mtp || is_copy
+}
+
 impl Qwen36Model {
-    /// Chain additional proposals from the head's own normed hidden row.
-    /// The next verify pass overwrites these provisional KV rows with the
-    /// verified pairs. Only verified pairs advance the saved head position.
-    fn proposals(
+    /// Collects the `limit` chained proposals written by [`Self::encode_mtp_chain`]
+    /// into `scratch.mtp_io[1..=limit]` and `scratch.mtp_prob[0..limit]`.
+    /// Under greedy decoding, gates slot 0 by `self.draft_min_prob` and later
+    /// slots by cumulative chain probability `prod(p_0..=p_i) >= chain_min_prob()`
+    /// so weak tail drafts do not inflate verify passes; under stochastic
+    /// sampling (`T > 0`), keeps the full chain so Leviathan-Chen speculative
+    /// sampling retains full distribution acceptance.
+    fn collect_proposals(
         &self,
-        ctx: &MetalContext,
         state: &mut Qwen36State,
         scratch: &Scratch,
-        mut row: usize,
+        limit: usize,
+        params: &SamplingParams,
+    ) -> Result<Vec<u32>> {
+        if limit == 0 {
+            state.last_mtp_drafts.clear();
+            return Ok(Vec::new());
+        }
+        let ids = scratch.mtp_io.to_u32()?;
+        let probs = scratch.mtp_prob.to_f32()?;
+        let stochastic = samples(params);
+        let chain_floor = chain_min_prob();
+        let mut result = Vec::with_capacity(limit);
+        let mut cum_prob = 1.0f32;
+        for i in 0..limit {
+            if !stochastic {
+                cum_prob *= probs[i];
+                let floor = if i == 0 { self.draft_min_prob } else { chain_floor };
+                if cum_prob < floor {
+                    break;
+                }
+            }
+            result.push(ids[1 + i]);
+        }
+        state.last_mtp_drafts.clear();
+        state.last_mtp_drafts.extend_from_slice(&result);
+        Ok(result)
+    }
+
+    fn collect_dflash2_proposals(
+        &self,
+        state: &mut Qwen36State,
+        scratch: &Scratch,
         limit: usize,
     ) -> Result<Vec<u32>> {
-        let room = state.max_capacity.saturating_sub(state.pos + 2);
-        let limit = limit.min(self.max_drafts()).min(room);
-        let mut result = Vec::with_capacity(limit);
-        while result.len() < limit {
-            let confidence = scratch.mtp_prob.to_f32()?[row];
-            if confidence < self.draft_min_prob {
-                break;
-            }
-            result.push(scratch.mtp_io.to_u32()?[1 + row]);
-            // Each extra token costs a serial head pass. Spend it only when
-            // the preceding draft is confident enough to reach that token.
-            if result.len() == limit || confidence < 0.85 {
-                break;
-            }
-            let next = state.mtp.as_ref().expect("loaded MTP head").pos;
-            let pos = next + result.len() - 1;
-            if result.len() == 1 {
-                // Grow before writing provisional rows: growth copies only
-                // committed KV rows through the head's saved position.
-                state.ensure_capacity(ctx, next + limit - 1)?;
-            }
-            let token = scratch.mtp_io.view(1 + row, &[1])?;
-            let hidden = self.cfg.hidden;
-            let hin = scratch.mtp_hn.view(row * hidden, &[hidden])?;
-            let pass = self.begin(ctx)?;
-            self.encode_mtp(ctx, &pass, state, scratch, &token, &hin, pos, 1, 1)?;
-            pass.commit_wait()?;
-            row = 0;
+        if limit == 0 {
+            state.last_mtp_drafts.clear();
+            return Ok(Vec::new());
         }
-        Ok(result)
+        let ids = scratch.mtp_io.to_u32()?;
+        let probs = scratch.mtp_prob.to_f32()?;
+        let raw: Vec<u32> = ids[1..=limit].to_vec();
+        let gate_on = std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0");
+        let kept = if gate_on {
+            // Dense qwen35 amortizes weight reads across verify rows cheaply
+            // (small marginal slope); MoE qwen35moe widens expert unions.
+            let (first_cost, slope) =
+                if self.cfg.is_moe() { (1.16, 0.16) } else { (1.06, 0.06) };
+            crate::dflash2::gate_dflash2_proposals_with_cost(
+                raw,
+                &probs[..limit],
+                first_cost,
+                slope,
+                false,
+            )
+        } else {
+            raw
+        };
+        state.last_mtp_drafts.clear();
+        state.last_mtp_drafts.extend_from_slice(&kept);
+        Ok(kept)
     }
 }
 
@@ -417,13 +571,46 @@ impl LanguageModel for Qwen36Model {
         // `qwen35` for the dense models).
         let arch = model.cfg.arch;
         model.draft_min_prob = DRAFT_MIN_PROB;
-        let max_depth = if model.cfg.is_moe() { 1 } else { super::model::MAX_ROWS - 1 };
-        model.draft_depth = options.mtp_drafts.min(max_depth);
         model.memory_limit = options.memory_limit;
         if model.memory_limit.is_some() {
-            model.prefill_rows = PREFILL_ROWS_LIMITED;
+            model.prefill_rows = limited_prefill_rows(model.prefill_rows);
         }
-        if options.mtp_drafts > 0 {
+        let dflash2_dir = if options.mtp_drafts > 0 {
+            options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        if dflash2_dir.is_some() {
+            anyhow::bail!(
+                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
+            );
+        }
+        if let Some(df_dir) = &dflash2_dir {
+            let df = crate::dflash2::DFlash2Weights::load(ctx, df_dir, &model.cfg)?;
+            let q8 = crate::dflash2::dflash2_pack_q8_env();
+            let load_hybrid_mtp =
+                model.memory_limit.is_none() && crate::dflash2::dflash2_hybrid_env();
+            if load_hybrid_mtp && let Some(p) = model.find_mtp(path)? {
+                model.load_mtp(ctx, &p)?;
+                eprintln!("{arch}: MTP head from {} (hybrid fallback)", p.display());
+            } else if std::env::var_os("LILY_NO_DRAFT_HEAD").is_none_or(|v| v == "0") {
+                let _ = model.build_draft_head(ctx);
+            }
+            let kind = if df.config.is_v2 { "dflash2" } else { "dflash" };
+            let hybrid_note =
+                if model.mtp.is_some() { ", hybrid MTP fallback enabled" } else { "" };
+            eprintln!(
+                "{arch} {kind}: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB{hybrid_note}) from {}",
+                df.config.num_hidden_layers,
+                df.config.block_size,
+                df.config.sliding_window,
+                if q8 { "Q8_0" } else { "BF16" },
+                df.bytes as f64 / (1024.0 * 1024.0),
+                df_dir.display(),
+            );
+            model.dflash2 = Some(Box::new(df));
+        } else if options.mtp_drafts > 0 {
             match model.find_mtp(path)? {
                 Some(p) => {
                     model.load_mtp(ctx, &p)?;
@@ -435,21 +622,49 @@ impl LanguageModel for Qwen36Model {
                 ),
             }
         }
+        let (draft_depth, verify_max_drafts) = if let Some(df) = &model.dflash2 {
+            let depth = options
+                .mtp_drafts
+                .clamp(1, df.config.max_drafts().min(super::model::WIDE_MAX_DRAFTS));
+            let wide_ok = model.memory_limit.is_none()
+                && ctx.recommended_working_set() as u64
+                    >= super::model::WIDE_MIN_WORKING_SET;
+            let vmax =
+                if wide_ok { super::model::WIDE_MAX_DRAFTS.max(depth) } else { depth };
+            (depth, vmax)
+        } else {
+            super::model::plan_draft_limits(
+                model.mtp.is_some(),
+                options.mtp_drafts,
+                model.memory_limit,
+                ctx.recommended_working_set() as u64,
+            )
+        };
+        model.draft_depth = draft_depth;
+        model.verify_max_drafts = verify_max_drafts;
         if let Some(limit) = model.memory_limit {
-            // The weights and a scratch as the server allocates it (made
-            // here once to measure it), then the longest context whose
+            // The weights, scratch (made here once to measure it), and any
+            // non-Vulkan ANE kernel memory, then the longest context whose
             // session fits the rest: the server caps --max-seq there.
             let before = ctx.current_allocated();
             let probe = Qwen36Model::new_scratch(&model, ctx)?;
             let scratch = ctx.current_allocated().saturating_sub(before);
             drop(probe);
-            let allocated = before + scratch;
-            let checkpoints = crate::serve::CHECKPOINTS_PER_SESSION
-                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION;
+            let ane = model.ane_non_vulkan_bytes();
+            let allocated = before + scratch + ane;
+            let checkpoints = options.session_checkpoints.unwrap_or(
+                crate::serve::CHECKPOINTS_PER_SESSION
+                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+            );
             let context = model.fit_context(limit, allocated as u64, checkpoints)?;
+            let ane_note = if ane > 0 {
+                format!(" (including {:.2} GB ANE outside Vulkan)", ane as f64 / 1e9)
+            } else {
+                String::new()
+            };
             eprintln!(
                 "{arch}: --memory-limit-gb {:.1} ({:.1} GB) leaves {:.2} GB after {:.1} GB of weights and \
-                 scratch: contexts of up to {context} tokens (one session of {:.2} GB with \
+                 scratch{ane_note}: contexts of up to {context} tokens (one session of {:.2} GB with \
                  {checkpoints} snapshots); --max-seq is capped there",
                 limit as f64 / (1u64 << 30) as f64,
                 limit as f64 / 1e9,
@@ -463,9 +678,80 @@ impl LanguageModel for Qwen36Model {
         Ok(model)
     }
 
-    /// Dense checkpoints can feed the MTP head recursively.
+    /// Both dense and MoE checkpoints can draft via built-in MTP or DFlash/DFlash2.
     fn max_drafts(&self) -> usize {
-        if self.mtp.is_some() { self.draft_depth } else { 0 }
+        if self.has_drafter() { self.draft_depth } else { 0 }
+    }
+
+    fn max_copy_drafts(&self) -> usize {
+        self.verify_max_drafts()
+    }
+
+    fn supports_sampled_copy(&self) -> bool {
+        self.has_drafter()
+    }
+
+    fn reset_draft_rng(&self, state: &mut Qwen36State) {
+        if let Some(d) = &state.dflash2 {
+            d.reset_rng();
+        }
+        if let Some(h) = &mut state.hybrid {
+            h.reset_for_generation();
+        }
+        state.last_draft_dflash2 = state.use_dflash2();
+        state.last_verified_dflash2 = state.last_draft_dflash2;
+    }
+
+    fn self_gating_drafts(&self, state: &Qwen36State, _drafts: usize) -> bool {
+        state.use_dflash2()
+            && std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0")
+    }
+
+    fn observe_spec_step(
+        &self,
+        state: &mut Qwen36State,
+        max_drafts: usize,
+        proposed: usize,
+        accepted: usize,
+        step_ms: f64,
+        from_copy: bool,
+    ) {
+        let Some(h) = &mut state.hybrid else {
+            return;
+        };
+        let verified_kind = if state.last_verified_dflash2 {
+            crate::dflash2::DrafterKind::DFlash2
+        } else {
+            crate::dflash2::DrafterKind::Mtp
+        };
+        h.observe(
+            state.pos,
+            verified_kind,
+            max_drafts,
+            proposed,
+            accepted,
+            step_ms,
+            from_copy,
+        );
+    }
+
+    fn set_copy_draft_dists(
+        &self,
+        scratch: &mut Scratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        ensure!(self.has_drafter(), "set_copy_draft_dists without a drafter");
+        ensure!(
+            drafts.len() <= self.verify_max_drafts(),
+            "{} ContextCopy drafts exceed verify limit {}",
+            drafts.len(),
+            self.verify_max_drafts()
+        );
+        super::model::check_tokens(drafts, self.cfg.vocab)?;
+        scratch.draft_dists.write_point_mass(drafts)?;
+        scratch.copy_drafts.clear();
+        scratch.copy_drafts.extend_from_slice(drafts);
+        Ok(())
     }
 
     fn draft_initial(
@@ -475,16 +761,58 @@ impl LanguageModel for Qwen36Model {
         scratch: &mut Scratch,
         first: u32,
         drafts: usize,
-        _params: &SamplingParams,
-        _step0: usize,
+        params: &SamplingParams,
+        step0: usize,
     ) -> Result<Vec<u32>> {
         super::model::check_tokens(&[first], self.cfg.vocab)?;
+        scratch.copy_drafts.clear();
         let p = state.pos;
-        if !draft_fits(p, state.max_capacity) {
+        if drafts == 0 || !draft_fits(p, state.max_capacity) {
             // The context's last rows: plain steps to the end.
+            state.last_mtp_drafts.clear();
             return Ok(Vec::new());
         }
-        state.ensure_capacity(ctx, p + 3)?;
+        let use_df2 = state.use_dflash2();
+        state.last_draft_dflash2 = use_df2;
+        let max_for_drafter = if use_df2 {
+            self.max_drafts()
+        } else {
+            super::model::MTP_MAX_DRAFTS.min(self.max_drafts())
+        };
+        let room = state.max_capacity.saturating_sub(p + 2);
+        let limit = drafts.min(max_for_drafter).min(room);
+        if limit == 0 {
+            state.last_mtp_drafts.clear();
+            return Ok(Vec::new());
+        }
+        let need_cap = (p + 1 + limit).max(p + 3).min(state.max_capacity);
+        state.ensure_capacity(ctx, need_cap)?;
+        if let (Some(df), Some(dst)) = (&self.dflash2, &mut state.dflash2) {
+            dst.ensure_full_capacity(ctx, &df.config, need_cap, p)?;
+        }
+        state.draft_vocab.note(p, &[first]);
+        let wide = state.draft_vocab.wide(p + 1);
+        if use_df2 {
+            let df = self.dflash2.as_ref().expect("checked");
+            let dst = state.dflash2.as_ref().expect("checked");
+            let dsc = scratch
+                .dflash2
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
+            let attn_len = df.config.attn_block_len(limit);
+            let mut block_ids = vec![df.config.mask_token_id; attn_len];
+            block_ids[0] = first;
+            dsc.block_ids
+                .view(0, &[attn_len])?
+                .write_bytes(bytemuck::cast_slice(&block_ids))?;
+            let rng_step = dst.next_rng_step(limit);
+            let pass = self.begin(ctx)?;
+            self.encode_dflash2_draft(
+                ctx, &pass, dst, dsc, scratch, p, limit, wide, params, rng_step,
+            )?;
+            pass.commit_wait()?;
+            return self.collect_dflash2_proposals(state, scratch, limit);
+        }
         let m = state.mtp.as_mut().ok_or_else(|| anyhow::anyhow!("no MTP state"))?;
         // The pair (hidden at p - 1, first) at head row p; a head that fell
         // behind (rows fed without it) resumes here.
@@ -498,12 +826,31 @@ impl LanguageModel for Qwen36Model {
         let pass = self.begin(ctx)?;
         let token = sc.mtp_io.view(0, &[1])?;
         let hin = Qwen36Model::hbuf(sc).view(0, &[self.cfg.hidden])?;
-        self.encode_mtp(ctx, &pass, st, sc, &token, &hin, p, 1, 1)?;
+        self.encode_mtp_hidden_into(
+            ctx, &pass, st, sc, &token, &hin, p, 1, 1, &sc.mtp_hn,
+        )?;
+        // In hybrid mode, allocate MTP proposal RNG indices from the same
+        // monotonic counter used by `finish_speculation` so a decode-checkpoint
+        // restart can never collide with an earlier or later hybrid MTP draw.
+        let mtp_step0 =
+            st.dflash2.as_ref().map_or(step0, |dst| dst.next_rng_step(limit));
+        self.encode_mtp_chain(
+            ctx,
+            &pass,
+            st,
+            sc,
+            0,
+            p + 1,
+            limit,
+            wide,
+            params,
+            mtp_step0,
+        )?;
         pass.commit_wait()?;
         if let Some(m) = &mut state.mtp {
             m.pos = p + 1;
         }
-        self.proposals(ctx, state, scratch, 0, drafts)
+        self.collect_proposals(state, scratch, limit, params)
     }
 
     fn verify<'a>(
@@ -517,13 +864,34 @@ impl LanguageModel for Qwen36Model {
         step0: usize,
         next_drafts: usize,
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
-        let rows = 1 + drafts.len();
-        ensure!(drafts.len() <= self.max_drafts(), "too many drafts: {}", drafts.len());
+        ensure!(
+            drafts.len() <= self.verify_max_drafts(),
+            "too many drafts: {} (max {})",
+            drafts.len(),
+            self.verify_max_drafts()
+        );
         ensure!(state.spec.is_none(), "a verify pass is already pending");
+        ensure!(
+            state.pos < state.max_capacity,
+            "a session of {} tokens exceeds the {} rows this model serves",
+            state.pos + 1,
+            state.max_capacity
+        );
+        let fit_drafts = drafts.len().min(state.max_capacity - state.pos - 1);
+        let drafts = &drafts[..fit_drafts];
+        let rows = 1 + drafts.len();
+        ensure!(
+            rows <= scratch.verify_rows,
+            "verify of {rows} rows exceeds scratch capacity {}",
+            scratch.verify_rows
+        );
         state.ensure_capacity(ctx, state.pos + rows)?;
         // And the head's row after them, where the context leaves one.
         let after = (state.pos + rows + 1).min(state.max_capacity);
         state.ensure_capacity(ctx, after)?;
+        if let (Some(df), Some(dst)) = (&self.dflash2, &mut state.dflash2) {
+            dst.ensure_full_capacity(ctx, &df.config, after, state.pos)?;
+        }
         super::model::check_tokens(&[pending], self.cfg.vocab)?;
         super::model::check_tokens(drafts, self.cfg.vocab)?;
         let toks: Vec<u32> =
@@ -534,28 +902,62 @@ impl LanguageModel for Qwen36Model {
         // draft is rejected.
         let snap = (rows > 1).then_some(0);
         let vocab = self.cfg.vocab;
+        // Exact Leviathan-Chen speculative sampling when `drafts` are either
+        // the MTP/DFlash proposals or `ContextCopy` proposals staged via
+        // `set_copy_draft_dists`, whose distributions live in `scratch.draft_dists`.
+        let use_spec = use_spec_sampling(
+            samples(params),
+            drafts,
+            &state.last_mtp_drafts,
+            &scratch.copy_drafts,
+        );
+        scratch.copy_drafts.clear();
         // With the head caught up (its row at the pending token written) and
-        // room for a row a pair, the head runs over every row's pair (hidden
-        // row r, draw r) in this pass, drafting from each: whichever count
-        // finish_speculation keeps, its draft is the head's output at that
-        // row (the head is causal; a rejected row's pair is rewritten before
-        // it is read). One pass a step where the head took a second.
-        let fold = state.mtp.as_ref().is_some_and(|m| m.pos == state.pos + 1)
+        // room for a row a pair, run the MTP transformer block over every
+        // row's pair (hidden row r, draw r) in this pass without running the
+        // LM head when MTP is the active drafter.
+        let fold = !state.use_dflash2()
+            && state.mtp.as_ref().is_some_and(|m| m.pos == state.pos + 1)
             && state.pos + 1 + rows <= state.capacity;
         let sc: &Scratch = scratch;
         let st: &Qwen36State = state;
         let h = self.cfg.hidden;
-        self.run_rows(ctx, st, sc, rows, Logits::All, snap, |pass| {
+        let df_aux = sc.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, rows));
+        self.run_rows_with_aux(ctx, st, sc, rows, Logits::All, snap, df_aux, |pass| {
             for r in 0..rows {
                 let logits = sc.logits.view(r * vocab, &[vocab])?;
                 let out = sc.draws.view(r, &[1])?;
-                sample_f32(ctx, pass, &logits, sc.sampler(), params, step0 + r, &out)?;
+                if use_spec && r < drafts.len() {
+                    let dist = sc.draft_dists.slot(r)?;
+                    let draft_tok = sc.spec_tokens.view(1 + r, &[1])?;
+                    sample_spec_f32(
+                        ctx,
+                        pass,
+                        &logits,
+                        sc.sampler(),
+                        params,
+                        step0 + r,
+                        &dist,
+                        &draft_tok,
+                        &out,
+                    )?;
+                } else {
+                    sample_f32(
+                        ctx,
+                        pass,
+                        &logits,
+                        sc.sampler(),
+                        params,
+                        step0 + r,
+                        &out,
+                    )?;
+                }
                 pass.memory_barrier()?;
             }
             if fold {
                 let tokens = sc.draws.view(0, &[rows])?;
                 let hin = sc.hidden_norm.view(0, &[rows * h])?;
-                self.encode_mtp(
+                self.encode_mtp_hidden_into(
                     ctx,
                     pass,
                     st,
@@ -565,6 +967,7 @@ impl LanguageModel for Qwen36Model {
                     st.pos + 1,
                     rows,
                     rows,
+                    &sc.mtp_hn,
                 )?;
             }
             Ok(())
@@ -572,13 +975,17 @@ impl LanguageModel for Qwen36Model {
         let draws = scratch.draws.to_u32()?[..rows].to_vec();
         state.spec = Some(super::model::VerifiedRows {
             pos: state.pos,
+            pending,
             rows,
             draws: draws.clone(),
             folded: fold,
             next_drafts,
+            params: *params,
+            step0,
+            verified_dflash2: state.last_draft_dflash2,
         });
         state.pos += rows;
-        Ok((draws, ctx.begin()?.commit()?))
+        Ok((draws, PendingPass::already_done(ctx)))
     }
 
     fn finish_speculation(
@@ -591,68 +998,219 @@ impl LanguageModel for Qwen36Model {
         draft: PendingPass<'_>,
     ) -> Result<Vec<u32>> {
         draft.wait()?;
-        let super::model::VerifiedRows { pos: pos0, rows, draws, folded, next_drafts } =
-            state
-                .spec
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
+        let super::model::VerifiedRows {
+            pos: pos0,
+            pending,
+            rows,
+            draws,
+            folded,
+            next_drafts,
+            params,
+            step0,
+            verified_dflash2,
+        } = state
+            .spec
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
         ensure!(accepted < rows, "{accepted} accepted of {} drafts", rows - 1);
         state.pos = pos0 + 1 + accepted;
+        state.last_verified_dflash2 = verified_dflash2;
+        state.draft_vocab.note(pos0 + 1, &draws[..=accepted]);
+        state.last_mtp_drafts.clear();
+        scratch.copy_drafts.clear();
+        let need_replay = accepted + 1 < rows && accepted > 0;
         if accepted + 1 < rows {
-            // Back to the state after row 0.
+            // Back to the state after row 0; any accepted prefix past row 0
+            // is replayed in the same pass as drafting below.
             state.take_gdn_snapshots();
-            if accepted > 0 {
-                // The snapshot is after the pending token. Rebuild the
-                // accepted prefix when a later draft was rejected.
-                self.replay_gdn(ctx, state, scratch, accepted)?;
-            }
         }
         for &token in &draws[accepted + 1..] {
             scratch.sampler().uncount(token);
         }
-        // The head's pairs of the kept rows: (hidden row r, draw r) at head
-        // row pos0 + 1 + r; with `propose` also the last draw's (the new
-        // pending token), whose greedy next token is the draft.
-        // No draft for the context's last rows ([`draft_fits`]).
-        let propose = propose && draft_fits(pos0 + 1 + accepted, state.max_capacity);
-        let (pairs, draft) = mtp_pairs(pos0, accepted, propose, state.capacity);
-        if pairs > 0 && !folded {
+        let use_df2 = state.use_dflash2();
+        state.last_draft_dflash2 = use_df2;
+        let has_df2 = self.dflash2.is_some()
+            && state.dflash2.is_some()
+            && scratch.dflash2.is_some();
+        let has_mtp = self.mtp.is_some() && state.mtp.is_some();
+
+        let propose = propose
+            && next_drafts > 0
+            && draft_fits(pos0 + 1 + accepted, state.max_capacity);
+        let (pairs, draft_ok) = mtp_pairs(pos0, accepted, propose, state.capacity);
+        let limit = if draft_ok {
+            let room = state.max_capacity.saturating_sub(state.pos + 2);
+            let cap = if use_df2 {
+                self.max_drafts()
+            } else {
+                self.max_drafts().min(super::model::MTP_MAX_DRAFTS)
+            };
+            next_drafts.min(cap).min(room)
+        } else {
+            0
+        };
+        let next_mtp_pos = pos0 + 1 + pairs;
+        if has_mtp && folded {
+            if let Some(m) = &mut state.mtp {
+                m.pos = next_mtp_pos;
+            }
+        }
+        if limit > 1 {
+            let grow_to = (next_mtp_pos + limit - 1).min(state.max_capacity);
+            state.ensure_capacity(ctx, grow_to)?;
+            if let (Some(df), Some(dst)) = (&self.dflash2, &mut state.dflash2) {
+                dst.ensure_full_capacity(ctx, &df.config, grow_to, state.pos)?;
+            }
+        }
+        let need_pending_mtp = has_mtp
+            && !folded
+            && state.mtp.as_ref().is_some_and(|m| m.pos == pos0)
+            && pos0 < state.capacity;
+        let need_mtp_hidden = has_mtp && pairs > 0 && !folded;
+        let need_mtp_chain = has_mtp && !use_df2 && limit > 0;
+        let need_df2_draft = has_df2 && use_df2 && limit > 0;
+        if need_pending_mtp {
+            let h = self.cfg.hidden;
+            crate::glm53::model::write_words(&scratch.tokens, &[pending])?;
+            if let Some(m) = &state.mtp {
+                Qwen36Model::hbuf(scratch)
+                    .view(0, &[h])?
+                    .write_bytes(m.pending_h.contents())?;
+            }
+        }
+        if need_df2_draft {
+            let df = self.dflash2.as_ref().expect("checked");
+            let dsc = scratch.dflash2.as_ref().expect("checked");
+            let attn_len = df.config.attn_block_len(limit);
+            let mut block_ids = vec![df.config.mask_token_id; attn_len];
+            block_ids[0] = draws[accepted];
+            dsc.block_ids
+                .view(0, &[attn_len])?
+                .write_bytes(bytemuck::cast_slice(&block_ids))?;
+        }
+        if need_replay
+            || has_df2
+            || need_pending_mtp
+            || need_mtp_hidden
+            || need_mtp_chain
+            || need_df2_draft
+        {
             let sc: &Scratch = scratch;
             let st: &Qwen36State = state;
             let h = self.cfg.hidden;
             let pass = self.begin(ctx)?;
-            let tokens = sc.draws.view(0, &[pairs])?;
-            let hin = sc.hidden_norm.view(0, &[pairs * h])?;
-            self.encode_mtp(
-                ctx,
-                &pass,
-                st,
-                sc,
-                &tokens,
-                &hin,
-                pos0 + 1,
-                pairs,
-                usize::from(draft),
-            )?;
+            if need_replay {
+                self.encode_replay_gdn(ctx, &pass, st, sc, accepted)?;
+                if has_df2
+                    || need_pending_mtp
+                    || need_mtp_hidden
+                    || need_mtp_chain
+                    || need_df2_draft
+                {
+                    pass.memory_barrier()?;
+                }
+            }
+            // Always materialize the `accepted + 1` accepted verified rows into
+            // DFlash's KV rings so prefix caching and hybrid handoffs stay exact.
+            if let (Some(df), Some(dst), Some(dsc)) =
+                (&self.dflash2, &st.dflash2, &sc.dflash2)
+            {
+                let keep = accepted + 1;
+                df.materialize_ctx(
+                    ctx,
+                    &pass,
+                    dst,
+                    dsc,
+                    &dsc.aux_verify,
+                    keep,
+                    crate::kernels::Arg::Const(keep),
+                    pos0,
+                    0,
+                    &sc.dflash2_dequant,
+                )?;
+            }
+            if need_pending_mtp {
+                let tok = sc.tokens.view(0, &[1])?;
+                let hin = Qwen36Model::hbuf(sc).view(0, &[h])?;
+                self.encode_mtp_hidden_into(
+                    ctx, &pass, st, sc, &tok, &hin, pos0, 1, 0, &sc.mtp_hn,
+                )?;
+                if need_mtp_hidden || need_mtp_chain {
+                    pass.memory_barrier()?;
+                }
+            }
+            if need_mtp_hidden {
+                let tokens = sc.draws.view(0, &[pairs])?;
+                let hin = sc.hidden_norm.view(0, &[pairs * h])?;
+                self.encode_mtp_hidden_into(
+                    ctx,
+                    &pass,
+                    st,
+                    sc,
+                    &tokens,
+                    &hin,
+                    pos0 + 1,
+                    pairs,
+                    usize::from(need_mtp_chain),
+                    &sc.mtp_hn,
+                )?;
+                if need_df2_draft {
+                    pass.memory_barrier()?;
+                }
+            }
+            if need_df2_draft {
+                let dst = st.dflash2.as_ref().expect("checked");
+                let dsc = sc.dflash2.as_ref().expect("checked");
+                let wide = st.draft_vocab.wide(st.pos);
+                let rng_step = dst.next_rng_step(limit);
+                self.encode_dflash2_draft(
+                    ctx,
+                    &pass,
+                    dst,
+                    dsc,
+                    sc,
+                    pos0 + accepted + 1,
+                    limit,
+                    wide,
+                    &params,
+                    rng_step,
+                )?;
+            } else if need_mtp_chain {
+                let row0 = if folded { accepted } else { 0 };
+                let wide = st.draft_vocab.wide(st.pos);
+                let chain_step0 = st
+                    .hybrid
+                    .as_ref()
+                    .map_or(step0 + accepted + 1, |h| h.next_mtp_rng_step(limit));
+                self.encode_mtp_chain(
+                    ctx,
+                    &pass,
+                    st,
+                    sc,
+                    row0,
+                    next_mtp_pos,
+                    limit,
+                    wide,
+                    &params,
+                    chain_step0,
+                )?;
+            }
             pass.commit_wait()?;
         }
-        let m = state.mtp.as_mut().ok_or_else(|| anyhow::anyhow!("no MTP state"))?;
-        m.pos = pos0 + 1 + pairs;
-        if !draft {
-            // At rest (or at the context's end): the next pair takes the
-            // last kept row's hidden state.
-            self.copy_row(&scratch.hidden_norm, accepted, &m.pending_h)?;
+        if let Some(m) = &mut state.mtp {
+            m.pos = next_mtp_pos;
+            if limit == 0 || use_df2 {
+                self.copy_row(&scratch.hidden_norm, accepted, &m.pending_h)?;
+            }
+        }
+        if limit == 0 {
             return Ok(Vec::new());
         }
-        // The draft of the last pair: the verify pass's row `accepted` when
-        // it ran the head, else this pass's only drafted row.
-        self.proposals(
-            ctx,
-            state,
-            scratch,
-            if folded { accepted } else { 0 },
-            next_drafts,
-        )
+        if use_df2 {
+            self.collect_dflash2_proposals(state, scratch, limit)
+        } else {
+            self.collect_proposals(state, scratch, limit, &params)
+        }
     }
 
     /// The file's context, or less: what the attention kernel or the
@@ -681,6 +1239,10 @@ impl LanguageModel for Qwen36Model {
 
     fn memory_limit(&self) -> Option<u64> {
         self.memory_limit
+    }
+
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane_non_vulkan_bytes()
     }
 
     fn kv_format(&self) -> crate::kernels::attention::KvFormat {
@@ -734,10 +1296,12 @@ impl LanguageModel for Qwen36Model {
 
     fn prepare_step_inputs(
         &self,
-        _state: &mut Qwen36State,
+        state: &mut Qwen36State,
         _scratch: &Scratch,
-        _token: u32,
+        token: u32,
     ) -> Result<()> {
+        state.draft_vocab.note(state.pos, &[token]);
+        state.last_mtp_drafts.clear();
         Ok(())
     }
 
@@ -754,7 +1318,8 @@ impl LanguageModel for Qwen36Model {
         let pass = self.begin(ctx)?;
         let token = scratch.next_token.view(slot_in, &[1])?;
         let n = self.cfg.n_layer;
-        self.encode_layers(
+        let df_aux = scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, 1));
+        self.encode_layers_with_aux(
             ctx,
             &pass,
             state,
@@ -764,7 +1329,24 @@ impl LanguageModel for Qwen36Model {
             Logits::Last,
             None,
             0..n,
+            df_aux,
         )?;
+        if let (Some(df), Some(dst), Some(dsc)) =
+            (&self.dflash2, &state.dflash2, &scratch.dflash2)
+        {
+            df.materialize_ctx(
+                ctx,
+                &pass,
+                dst,
+                dsc,
+                &dsc.aux_verify,
+                1,
+                crate::kernels::Arg::Const(1),
+                state.pos,
+                0,
+                &scratch.dflash2_dequant,
+            )?;
+        }
         let out = scratch.next_token.view(slot_out, &[1])?;
         sample_f32(
             ctx,
@@ -777,6 +1359,12 @@ impl LanguageModel for Qwen36Model {
         )?;
         pass.end()
     }
+}
+
+/// Caps `prefill_rows` for `--memory-limit-gb` without raising it above a
+/// smaller model cap (such as H16 ANE `chunk_m = 256`).
+fn limited_prefill_rows(current: usize) -> usize {
+    current.min(PREFILL_ROWS_LIMITED)
 }
 
 #[cfg(test)]

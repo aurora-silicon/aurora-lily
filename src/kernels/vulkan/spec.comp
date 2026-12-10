@@ -32,3 +32,123 @@ void main() {
     U32(arg(1)).v[gid] = U32(arg(0) + 4 * uint64_t(row) * words).v[gid];
 }
 #endif
+
+// Vectorized row copy (4 x uvec4 = 64 bytes/thread) for 16-byte-aligned rows
+// whose word count is a multiple of 4; nothing is written when row >= rows.
+#ifdef KERNEL_copy_row_u32x4
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint vec4s = arg_u32(2), rows = arg_u32(3), row = arg_u32(4);
+    if (row >= rows) return;
+    const uint base = 4u * thread_position_in_grid.x;
+    if (base >= vec4s) return;
+    U32x4 dst = U32x4(arg(1));
+    U32x4 src = U32x4(arg(0) + 16u * uint64_t(row) * uint64_t(vec4s));
+    if (base + 3u < vec4s) {
+        const uvec4 v0 = src.v[base];
+        const uvec4 v1 = src.v[base + 1u];
+        const uvec4 v2 = src.v[base + 2u];
+        const uvec4 v3 = src.v[base + 3u];
+        dst.v[base] = v0;
+        dst.v[base + 1u] = v1;
+        dst.v[base + 2u] = v2;
+        dst.v[base + 3u] = v3;
+    } else {
+        for (uint k = 0u; k < 4u && base + k < vec4s; ++k) {
+            dst.v[base + k] = src.v[base + k];
+        }
+    }
+}
+#endif
+
+// Batched vectorized row copy across `count` independent (src, dst) buffer
+// pairs stored as little-endian `(u32 lo, u32 hi)` device addresses in arg(0).
+// Eliminates per-layer dispatch launch overhead during speculative rollback.
+#ifdef KERNEL_copy_row_batched_u32x4
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint vec4s = arg_u32(1), rows = arg_u32(2), row = arg_u32(3), count = arg_u32(4);
+    if (row >= rows) return;
+    const uint idx = thread_position_in_grid.y;
+    if (idx >= count) return;
+    const uint base = 4u * thread_position_in_grid.x;
+    if (base >= vec4s) return;
+    const uvec2 sp = U32x2(arg(0)).v[2u * idx];
+    const uvec2 dp = U32x2(arg(0)).v[2u * idx + 1u];
+    const uint64_t src_addr = uint64_t(sp.x) | (uint64_t(sp.y) << 32u);
+    const uint64_t dst_addr = uint64_t(dp.x) | (uint64_t(dp.y) << 32u);
+    U32x4 dst = U32x4(dst_addr);
+    U32x4 src = U32x4(src_addr + 16u * uint64_t(row) * uint64_t(vec4s));
+    if (base + 3u < vec4s) {
+        const uvec4 v0 = src.v[base];
+        const uvec4 v1 = src.v[base + 1u];
+        const uvec4 v2 = src.v[base + 2u];
+        const uvec4 v3 = src.v[base + 3u];
+        dst.v[base] = v0;
+        dst.v[base + 1u] = v1;
+        dst.v[base + 2u] = v2;
+        dst.v[base + 3u] = v3;
+    } else {
+        for (uint k = 0u; k < 4u && base + k < vec4s; ++k) {
+            dst.v[base + k] = src.v[base + k];
+        }
+    }
+}
+#endif
+
+// Early-exit gate for speculative draft chain steps `step_i >= 2`: checks
+// `draft_probs[1..step_i]` against `(min_p1, min_p_rest)` and writes either
+// `(groups_x, 1, 1)` or `(0, 1, 1)` into an indirect dispatch command.
+#ifdef KERNEL_spec_draft_gate_indirect
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    if (thread_position_in_grid.x != 0u) return;
+    F32 probs = F32(arg(0));
+    U32 ind = U32(arg(1));
+    const uint step_i = arg_u32(2);
+    const uint groups_x = arg_u32(3);
+    const float min_p1 = arg_f32(4);
+    const float min_p_rest = arg_f32(5);
+    bool keep = true;
+    for (uint k = 1u; k < step_i; ++k) {
+        const float min_p = (k == 1u) ? min_p1 : min_p_rest;
+        if (!(probs.v[k] >= min_p)) {
+            keep = false;
+            break;
+        }
+    }
+    ind.v[0] = keep ? groups_x : 0u;
+    ind.v[1] = 1u;
+    ind.v[2] = 1u;
+}
+#endif
+
+// Batch early-exit gate for an entire speculative draft chain step `step_i >= 2`:
+// copies `count` `(gx, gy, gz)` triples from `specs` into `ind` when every
+// earlier proposal `1..step_i` met `(min_p1, min_p_rest)`, or zeroes every
+// `gx` to `(0, 1, 1)` so all dispatches in the dead chain step become no-ops.
+#ifdef KERNEL_spec_draft_gate_many
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint count = arg_u32(4);
+    if (tid >= count) return;
+    F32 probs = F32(arg(0));
+    U32 specs = U32(arg(1));
+    U32 ind = U32(arg(2));
+    const uint step_i = arg_u32(3);
+    const float min_p1 = arg_f32(5);
+    const float min_p_rest = arg_f32(6);
+    bool keep = true;
+    for (uint k = 1u; k < step_i; ++k) {
+        const float min_p = (k == 1u) ? min_p1 : min_p_rest;
+        if (!(probs.v[k] >= min_p)) {
+            keep = false;
+            break;
+        }
+    }
+    const uint base = 3u * tid;
+    ind.v[base] = keep ? specs.v[base] : 0u;
+    ind.v[base + 1u] = keep ? specs.v[base + 1u] : 1u;
+    ind.v[base + 2u] = keep ? specs.v[base + 2u] : 1u;
+}
+#endif

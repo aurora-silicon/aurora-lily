@@ -16,20 +16,32 @@ use std::path::Path;
 use anyhow::{Context as _, Result, ensure};
 
 use super::config::Config as TargetConfig;
-use super::model::{Gemma4Model, Gemma4State, MAX_ROWS, Scratch};
+use super::model::{Gemma4Model, Gemma4State, MAX_ROWS, Scratch, WIDE_VERIFY_ROWS};
 use crate::gguf::Gguf;
 use crate::glm53::model::Mapped;
 use crate::kernels::gemma4::{self as g4, AttnShape};
 use crate::kernels::glm53::{self as k, QWeight};
-use crate::kernels::sample::{SamplingParams, sample_f32};
+use crate::kernels::sample::{
+    DraftDist, DraftDists, SamplingParams, draft_params, draft_step,
+    sample_draft_prob_f32,
+};
 use crate::metal::{ComputePass, MetalContext};
 use crate::tensor::{DType, Tensor};
 
 /// The GGUF architecture name.
 pub const ARCH: &str = "gemma4-assistant";
 
-/// Drafts a pass proposes at most (a verify pass takes MAX_ROWS rows).
+/// Drafts a pass proposes at most on narrow-RAM / memory-limited devices (a
+/// narrow verify pass takes [`MAX_ROWS`] = 4 rows).
 pub const MAX_DRAFTS: usize = MAX_ROWS - 1;
+
+/// Maximum chained external drafts on full-resident `>= 48 GiB` devices (8
+/// rows including the pending token).
+pub const MTP_MAX_DRAFTS: usize = 7;
+
+/// Maximum total draft distributions kept for wide verify passes (up to 15
+/// `ContextCopy` drafts / 16 rows on full-resident `>= 48 GiB` devices).
+pub const WIDE_MAX_DRAFTS: usize = WIDE_VERIFY_ROWS - 1;
 
 struct LayerW {
     attn_norm: Tensor,
@@ -63,6 +75,8 @@ pub struct Gemma4Draft {
     embed: QWeight,
     output_norm: Tensor,
     rope_freqs: Tensor,
+    /// Maximum neural drafts `io`/`probs` are sized for (`MAX_DRAFTS..=MTP_MAX_DRAFTS`).
+    max_drafts: usize,
     sc: DraftScratch,
 }
 
@@ -84,10 +98,15 @@ struct DraftScratch {
     /// The next draft's h (post_projection).
     h_next: Tensor,
     logits: Tensor,
-    /// U32 [MAX_DRAFTS + 1]: the input token, then each draft.
+    /// U32 [max_drafts + 1]: the input token, then each draft.
     pub io: Tensor,
-    /// F32 [MAX_DRAFTS]: each draft's softmax probability.
+    /// F32 [max_drafts]: each draft's softmax probability.
     pub probs: Tensor,
+    /// Kept draft distributions for Leviathan-Chen speculative sampling
+    /// (sized to `verify_max_drafts`, up to [`WIDE_MAX_DRAFTS`]).
+    pub draft_dists: DraftDists,
+    /// Scratch for `argmax_prob_f32` during greedy drafting.
+    argmax_sums: Tensor,
 }
 
 /// The draft model beside `target_path`: a `gemma4-assistant` GGUF in the
@@ -229,12 +248,35 @@ impl DraftConfig {
 }
 
 impl Gemma4Draft {
-    /// Maps the draft model at `path` for `target`.
+    /// Maps the draft model at `path` for `target` with narrow [`MAX_DRAFTS`]
+    /// scratch capacity.
     pub fn load(
         ctx: &MetalContext,
         path: &Path,
         target: &TargetConfig,
     ) -> Result<Self> {
+        Self::load_with_capacity(ctx, path, target, MAX_DRAFTS, MAX_DRAFTS)
+    }
+
+    /// Maps the draft model at `path` for `target`, sizing neural draft
+    /// scratch for up to `max_drafts` (`1..=MTP_MAX_DRAFTS`) chained drafts
+    /// and [`DraftDists`] for up to `verify_max_drafts` (`max_drafts..=WIDE_MAX_DRAFTS`)
+    /// verify proposals (including wide `ContextCopy` bursts).
+    pub fn load_with_capacity(
+        ctx: &MetalContext,
+        path: &Path,
+        target: &TargetConfig,
+        max_drafts: usize,
+        verify_max_drafts: usize,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=MTP_MAX_DRAFTS).contains(&max_drafts),
+            "draft scratch for {max_drafts} chained drafts (max {MTP_MAX_DRAFTS})"
+        );
+        ensure!(
+            verify_max_drafts >= max_drafts && verify_max_drafts <= WIDE_MAX_DRAFTS,
+            "draft distributions for {verify_max_drafts} proposals (range {max_drafts}..={WIDE_MAX_DRAFTS})"
+        );
         let gguf = Gguf::open(path)?;
         let DraftConfig {
             n_layer,
@@ -297,8 +339,10 @@ impl Gemma4Draft {
             f: z(hidden)?,
             h_next: z(target.hidden)?,
             logits: z(target.vocab)?,
-            io: Tensor::zeros(ctx, &[MAX_DRAFTS + 1], DType::U32)?,
-            probs: z(MAX_DRAFTS)?,
+            io: Tensor::zeros(ctx, &[max_drafts + 1], DType::U32)?,
+            probs: z(max_drafts)?,
+            draft_dists: DraftDists::new(ctx, verify_max_drafts)?,
+            argmax_sums: z(crate::kernels::elementwise::ARGMAX_GROUPS)?,
         };
         Ok(Self {
             eps,
@@ -315,6 +359,7 @@ impl Gemma4Draft {
             embed,
             output_norm,
             rope_freqs,
+            max_drafts,
             sc,
         })
     }
@@ -322,6 +367,18 @@ impl Gemma4Draft {
     /// GPU bytes of the mapped file.
     pub fn bytes(&self) -> usize {
         self.mapped.buffers.iter().map(|b| b.length()).sum()
+    }
+
+    /// Kept distribution for draft `slot` (`0..verify_max_drafts`).
+    pub fn draft_dist(&self, slot: usize) -> Result<DraftDist> {
+        self.sc.draft_dists.slot(slot)
+    }
+
+    /// Writes point-mass (`q(d) = 1.0`) distributions for external
+    /// (`ContextCopy`) proposals into `draft_dists` so `verify` performs exact
+    /// Leviathan–Chen speculative sampling under stochastic decoding.
+    pub fn write_point_mass_dists(&self, drafts: &[u32]) -> Result<()> {
+        self.sc.draft_dists.write_point_mass(drafts)
     }
 
     /// Encodes `n` chained greedy drafts at the state's position `p`: the
@@ -340,7 +397,36 @@ impl Gemma4Draft {
         h: &Tensor,
         n: usize,
     ) -> Result<()> {
-        ensure!((1..=MAX_DRAFTS).contains(&n), "{n} drafts");
+        self.encode_with_params(
+            ctx,
+            pass,
+            target,
+            st,
+            tsc,
+            h,
+            n,
+            &SamplingParams::greedy(),
+            0,
+        )
+    }
+
+    /// Like [`Self::encode`], drawing proposals under `params` (starting at
+    /// `step0`) and exporting kept distributions for Leviathan-Chen
+    /// verification at `temperature > 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_with_params(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        target: &Gemma4Model,
+        st: &Gemma4State,
+        tsc: &Scratch,
+        h: &Tensor,
+        n: usize,
+        params: &SamplingParams,
+        step0: usize,
+    ) -> Result<()> {
+        ensure!((1..=self.max_drafts).contains(&n), "{n} drafts");
         ensure!(st.pos > 0, "drafting before any token was fed");
         let tc = &target.cfg;
         let th = tc.hidden;
@@ -349,7 +435,7 @@ impl Gemma4Draft {
         let e_part = sc.xh.view(0, &[th])?;
         let h_part = sc.xh.view(th, &[th])?;
         g4::copy(ctx, pass, h, &h_part, th)?;
-        let greedy = SamplingParams::greedy();
+        let head_params = draft_params(params);
         for d in 0..n {
             let token = sc.io.view(d, &[1])?;
             g4::embed(
@@ -372,8 +458,20 @@ impl Gemma4Draft {
             k::gemv(ctx, pass, &self.post_proj, &sc.hn, &sc.h_next, 1)?;
             pass.memory_barrier()?;
             let out = sc.io.view(d + 1, &[1])?;
-            sample_f32(ctx, pass, &sc.logits, tsc.sampler(), &greedy, 0, &out)?;
-            k::top_prob(ctx, pass, &sc.logits, &sc.probs.view(d, &[1])?, tc.vocab)?;
+            let prob = sc.probs.view(d, &[1])?;
+            let dist = sc.draft_dists.slot(d)?;
+            sample_draft_prob_f32(
+                ctx,
+                pass,
+                &sc.logits,
+                tsc.sampler(),
+                &head_params,
+                draft_step(step0 + d),
+                &out,
+                &dist,
+                &prob,
+                &sc.argmax_sums,
+            )?;
             g4::copy(ctx, pass, &sc.h_next, &h_part, th)?;
             pass.memory_barrier()?;
         }
@@ -450,7 +548,7 @@ impl Gemma4Draft {
             &sc.heads,
             p - 1,
             1,
-            MAX_ROWS,
+            tsc.verify_rows(),
         )?;
         pass.memory_barrier()?;
         k::gemv(ctx, pass, &l.o, &sc.heads, &sc.attn, 1)?;
@@ -499,6 +597,7 @@ impl Gemma4Draft {
 
     /// The drafts of the last pass and their probabilities. GPU idle.
     pub fn read(&self, n: usize) -> Result<(Vec<u32>, Vec<f32>)> {
+        ensure!(n <= self.max_drafts, "{n} drafts exceed {}", self.max_drafts);
         Ok((
             self.sc.io.to_u32()?[1..=n].to_vec(),
             self.sc.probs.to_f32()?[..n].to_vec(),

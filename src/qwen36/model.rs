@@ -21,12 +21,108 @@ use crate::glm53::model::Mapped;
 use crate::kernels::attention::{self as attn, KvCache, KvFormat};
 use crate::kernels::glm53::{self as g, QWeight};
 use crate::kernels::qwen36::{self as k, GdnParams, GdnSnapshot, GdnState};
-use crate::kernels::sample::SamplerScratch;
+use crate::kernels::sample::{
+    DraftDists, SamplerScratch, SamplingParams, draft_params, draft_step,
+    sample_draft_prob_f32,
+};
 use crate::metal::{Buffer, ComputePass, MetalContext};
+use crate::qwen4exp::spec::{
+    DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM, DraftVocab, QWEN38_VOCAB, narrow_head_env,
+};
 use crate::tensor::{DType, Tensor};
 
-/// Rows a decode/verify step takes (the GEMV's limit).
+/// Rows a decode/verify GEMV step takes without chunking (and the verify
+/// scratch ceiling on 16–32 GB devices for zero extra scratch RAM).
 pub const MAX_ROWS: usize = g::GEMV_MAX_ROWS;
+
+/// Maximum chained neural MTP drafts per step (`--mtp-drafts` up to 7,
+/// verifying 8 rows including the pending token).
+pub const MTP_MAX_DRAFTS: usize = 7;
+
+/// Maximum drafts verified in a single wide pass (16 rows including the
+/// pending token, matching wide verbatim `ContextCopy` bursts on full-resident
+/// `>= 48 GiB` devices).
+pub const WIDE_MAX_DRAFTS: usize = 15;
+
+/// Minimum GPU recommended working set (48 GiB) required to automatically
+/// widen `verify_max_drafts` to [`WIDE_MAX_DRAFTS`].
+pub const WIDE_MIN_WORKING_SET: u64 = 48 * (1u64 << 30);
+
+/// Plans `(draft_depth, verify_max_drafts)` for a loaded model given whether
+/// an MTP head is present, the requested `--mtp-drafts`, any
+/// `--memory-limit-gb` cap, and the device's recommended GPU working set.
+///
+/// Full-resident `>= 48 GiB` devices widen `verify_max_drafts` to
+/// [`WIDE_MAX_DRAFTS`] (`15`, 16 verify rows) so `ContextCopy` can verify wide
+/// verbatim bursts, while 16–32 GB devices and memory-limited loads keep
+/// `verify_max_drafts == draft_depth` (4 verify rows at default `mtp_drafts = 3`,
+/// allocating zero extra scratch memory).
+pub(crate) fn plan_draft_limits(
+    has_mtp: bool,
+    requested_drafts: usize,
+    memory_limit: Option<u64>,
+    working_set_bytes: u64,
+) -> (usize, usize) {
+    if !has_mtp || requested_drafts == 0 {
+        return (0, 0);
+    }
+    let draft_depth = requested_drafts.min(MTP_MAX_DRAFTS);
+    let wide_ok = memory_limit.is_none() && working_set_bytes >= WIDE_MIN_WORKING_SET;
+    let verify_max_drafts = if wide_ok { WIDE_MAX_DRAFTS } else { draft_depth };
+    (draft_depth, verify_max_drafts)
+}
+
+/// Verify-scratch row capacity for `verify_max_drafts` (always at least
+/// [`MAX_ROWS`] so `Logits::All` tools like `lily-qwen36` work without MTP).
+pub(crate) fn verify_scratch_rows(has_mtp: bool, verify_max_drafts: usize) -> usize {
+    if has_mtp { (verify_max_drafts + 1).max(MAX_ROWS) } else { MAX_ROWS }
+}
+
+/// Splits `m` rows into contiguous `(offset, count)` slices of at most
+/// `max_chunk` rows so wide verify passes stay on bit-exact GEMV kernels.
+pub(crate) fn row_chunks(
+    m: usize,
+    max_chunk: usize,
+) -> impl Iterator<Item = (usize, usize)> {
+    debug_assert!(max_chunk > 0);
+    (0..m).step_by(max_chunk).map(move |off| (off, (m - off).min(max_chunk)))
+}
+
+/// Whether `m` rows should use the 4-row K-split Qwen3.6 GEMVs
+/// (`gemv_q8_0_k4096` / `gemv_k2048`) rather than falling through to the
+/// single-read 8-row `glm53::gemv_sets` kernels (`gemv_sets_chunked`).
+pub(crate) fn use_narrow_gemv(m: usize, ty: GgmlType) -> bool {
+    m <= MAX_ROWS || g::gemv_max_rows(ty) <= MAX_ROWS
+}
+
+/// Runs `g::gemv_sets` over `m` rows, chunking into disjoint slices of at most
+/// `g::gemv_max_rows(ty)` rows when `m` exceeds the kernel's row ceiling so
+/// every row keeps bit-exact `m = 1` summation order.
+fn gemv_sets_chunked(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+) -> Result<()> {
+    ensure!(!sets.is_empty(), "GEMV of 0 sets");
+    let max_chunk = g::gemv_max_rows(sets[0].0.ty);
+    if m <= max_chunk {
+        return g::gemv_sets(ctx, pass, sets, x, m);
+    }
+    let cols = sets[0].0.cols;
+    for (off, chunk) in row_chunks(m, max_chunk) {
+        let xv = x.view(off * cols, &[chunk * cols])?;
+        let mut yvs = Vec::with_capacity(sets.len());
+        for &(w, y) in sets {
+            yvs.push(y.view(off * w.rows, &[chunk * w.rows])?);
+        }
+        let chunk_sets: Vec<(&QWeight, &Tensor)> =
+            sets.iter().zip(&yvs).map(|((w, _), yv)| (*w, yv)).collect();
+        g::gemv_sets(ctx, pass, &chunk_sets, &xv, chunk)?;
+    }
+    Ok(())
+}
 
 /// Rows a prompt step takes at most (projections on the matrix units):
 /// [`Qwen36Model::prefill_rows`] is this or [`PREFILL_ROWS_LIMITED`].
@@ -99,11 +195,18 @@ pub struct Qwen36Model {
     layers: Vec<LayerW>,
     embed: QWeight,
     output: QWeight,
+    /// Optional Q4_0 copy of a wide Q8_0 output head for MTP drafting only
+    /// ([`Self::build_draft_head`]); trunk verification always reads `output`
+    /// so greedy output stays bit-identical.
+    draft_head: Option<QWeight>,
     output_norm: Tensor,
     /// K/V cache element format.
     pub kv_format: KvFormat,
     /// The multi-token-prediction head, when loaded ([`Self::load_mtp`]).
     pub mtp: Option<MtpW>,
+    /// Optional external DFlash / DFlash2 parallel block-diffusion drafter
+    /// (`--dflash2` / `LILY_DFLASH2`).
+    pub dflash2: Option<Box<crate::dflash2::DFlash2Weights>>,
     /// `--memory-limit-gb`: what the server's session cache budget is
     /// capped to leave (the 32 GB tier runs with 24).
     pub memory_limit: Option<u64>,
@@ -112,8 +215,17 @@ pub struct Qwen36Model {
     pub context_cap: usize,
     /// A draft less probable than this under the MTP head is not proposed.
     pub draft_min_prob: f32,
-    /// Requested depth, capped to the number of drafts the verifier supports.
+    /// Whether MTP drafting uses the narrow 98.6k-row LM head view on
+    /// Qwen3.5/3.6's 248,320-token vocabulary (automatically falling back to
+    /// the full head for 96 positions whenever an out-of-range token is fed).
+    pub(super) draft_narrow: bool,
+    /// Requested neural MTP depth, capped to [`MTP_MAX_DRAFTS`].
     pub(super) draft_depth: usize,
+    /// Maximum total drafts a single `verify` pass and `Scratch` support
+    /// (`>= draft_depth`; widens to [`WIDE_MAX_DRAFTS`] on full-resident
+    /// `>= 48 GiB` devices so `ContextCopy` can verify 16-row verbatim bursts
+    /// without inflating 16–32 GB scratch).
+    pub(super) verify_max_drafts: usize,
     /// Rows a prompt step takes (and its scratch holds).
     pub prefill_rows: usize,
     /// Optional ANE-accelerated dense FFN layers for prefill (`LILY_ANE_PREFILL`).
@@ -228,6 +340,7 @@ impl Qwen36Model {
         };
         let output_norm = mapped.f32("output_norm.weight")?;
         let context_cap = cfg.context_length.min(attn::MAX_SEQ);
+        let draft_narrow = cfg.vocab == QWEN38_VOCAB && narrow_head_env();
         #[cfg(target_os = "linux")]
         let ane_ffn = if !cfg.is_moe() && !ctx.matrix_units() {
             match crate::ane_ffn::AneDenseFfn::maybe_load(ctx, &gguf, &cfg) {
@@ -253,13 +366,17 @@ impl Qwen36Model {
             layers,
             embed,
             output,
+            draft_head: None,
             output_norm,
             kv_format: KvFormat::Bf16,
             mtp: None,
+            dflash2: None,
             memory_limit: None,
             context_cap,
             draft_min_prob: 0.0,
+            draft_narrow,
             draft_depth: 1,
+            verify_max_drafts: 1,
             prefill_rows,
             #[cfg(target_os = "linux")]
             ane_ffn,
@@ -340,6 +457,50 @@ impl Qwen36Model {
             mapped,
             path: path.to_path_buf(),
         });
+        if std::env::var_os("LILY_NO_DRAFT_HEAD").is_none_or(|v| v == "0")
+            && self.output.ty == crate::gguf::GgmlType::Q8_0
+            && self.output.rows >= 65536
+        {
+            // Best-effort compact Q4_0 draft head (halves MTP LM-head DRAM
+            // traffic on large vocabularies; falls back to `self.output` if
+            // tight on GPU memory).
+            let _ = self.build_draft_head(ctx);
+        }
+        Ok(())
+    }
+
+    /// Requantizes a Q8_0 output head to Q4_0 for MTP draft proposals only.
+    /// Verification always runs against the exact `self.output`, so emitted
+    /// tokens are unchanged.
+    pub fn build_draft_head(&mut self, ctx: &MetalContext) -> Result<()> {
+        let w = &self.output;
+        if w.ty != crate::gguf::GgmlType::Q8_0 || !w.cols.is_multiple_of(32) {
+            return Ok(());
+        }
+        let src = w.t.contents();
+        let blocks = w.rows * w.cols / 32;
+        ensure!(src.len() >= blocks * 34, "Q8_0 head of {} bytes", src.len());
+        let mut dst = vec![0u8; blocks * 18];
+        let threads =
+            std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+        let per = blocks.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (t, out) in dst.chunks_mut(per * 18).enumerate() {
+                let src = &src[t * per * 34..];
+                scope.spawn(move || {
+                    for (b, o) in out.chunks_mut(18).enumerate() {
+                        crate::glm53::model::q8_0_to_q4_0(&src[b * 34..b * 34 + 34], o);
+                    }
+                });
+            }
+        });
+        self.draft_head = Some(QWeight::from_bytes(
+            ctx,
+            &dst,
+            crate::gguf::GgmlType::Q4_0,
+            w.cols,
+            w.rows,
+        )?);
         Ok(())
     }
 
@@ -349,6 +510,12 @@ impl Qwen36Model {
         if let Some(m) = &self.mtp {
             b.extend(m.mapped.buffers());
         }
+        if let Some(h) = &self.draft_head {
+            b.push(h.t.shared_buffer());
+        }
+        if let Some(df) = &self.dflash2 {
+            b.extend(df.buffers.iter().cloned());
+        }
         b
     }
 
@@ -357,22 +524,39 @@ impl Qwen36Model {
         ctx: &MetalContext,
         capacity: usize,
     ) -> Result<Qwen36State> {
-        Qwen36State::new(
+        let mut st = Qwen36State::new(
             ctx,
             &self.cfg,
             self.kv_format,
             capacity,
             capacity_cap(self.context_cap),
             self.mtp.is_some(),
-        )
+        )?;
+        if let Some(df) = &self.dflash2 {
+            let full_slots = if df.config.has_full_attention() {
+                crate::dflash2::ring_slots_for_window(
+                    capacity.max(df.config.sliding_window),
+                )?
+            } else {
+                df.config.ring_slots
+            };
+            st.dflash2 = Some(crate::dflash2::DFlash2State::new_with_full_slots(
+                ctx, &df.config, full_slots,
+            )?);
+            if self.mtp.is_some() && crate::dflash2::dflash2_hybrid_env() {
+                st.hybrid =
+                    Some(crate::dflash2::HybridDrafter::new(df.config.sliding_window));
+            }
+            st.last_draft_dflash2 = true;
+            st.last_verified_dflash2 = true;
+        }
+        Ok(st)
     }
 
     /// GPU bytes one session holds with caches for `capacity` tokens and
     /// `checkpoints` snapshots: the K/V rows (the trunk's attention layers'
     /// and the MTP head's), the GDN windows and states and their verify
-    /// alternates, the MTP pending row; a snapshot is the GDN windows and
-    /// states and the pending row. Matches `Qwen36State::bytes` and
-    /// `Qwen36Snapshot::bytes` (checked against a real state at warm-up).
+    /// alternates, the MTP pending row, and any DFlash KV rings.
     pub fn session_bytes(&self, capacity: usize, checkpoints: usize) -> u64 {
         let c = &self.cfg;
         let cap = capacity.next_multiple_of(4) as u64;
@@ -385,7 +569,32 @@ impl Qwen36Model {
             * 4
             * (3 * c.gdn_qkv() + c.gdn_v_heads * c.gdn_dim * c.gdn_dim) as u64;
         let pending = if mtp { 4 * c.hidden as u64 } else { 0 };
-        kv + 2 * gdn + pending + checkpoints as u64 * (gdn + pending)
+        let df_ring = self.dflash2.as_ref().map_or(0u64, |df| {
+            let full_slots = if df.config.has_full_attention() {
+                crate::dflash2::ring_slots_for_window(
+                    capacity.max(df.config.sliding_window),
+                )
+                .unwrap_or(df.config.ring_slots)
+            } else {
+                df.config.ring_slots
+            };
+            df.config
+                .layer_sliding_window
+                .iter()
+                .map(|w| {
+                    let slots =
+                        if w.is_some() { df.config.ring_slots } else { full_slots };
+                    2u64 * slots as u64
+                        * df.config.num_key_value_heads as u64
+                        * df.config.head_dim as u64
+                        * 2
+                })
+                .sum()
+        });
+        kv + 2 * gdn
+            + pending
+            + df_ring
+            + checkpoints as u64 * (gdn + pending + df_ring)
     }
 
     /// Under `--memory-limit-gb`: the longest context whose session (with
@@ -400,12 +609,23 @@ impl Qwen36Model {
         checkpoints: usize,
     ) -> Result<usize> {
         let room = limit.saturating_sub(allocated);
-        let per_token =
-            self.session_bytes(4, 0).saturating_sub(self.session_bytes(0, 0)) / 4;
-        let fixed = self.session_bytes(0, checkpoints);
-        let rows = room.saturating_sub(fixed) / per_token.max(1);
-        let context = (rows as usize).saturating_sub(LOOKAHEAD) / 4 * 4;
-        let context = context.min(self.cfg.context_length).min(attn::MAX_SEQ);
+        let max_ctx = self.cfg.context_length.min(attn::MAX_SEQ) / 4 * 4;
+        // Binary search directly against `session_bytes(capacity_cap(ctx), checkpoints)`
+        // so non-linear capacity steps (e.g. DFlash full-attention rings doubling
+        // at 8,161+ rows across the live state and checkpoints) are accounted for
+        // exactly.
+        let mut lo = 0usize;
+        let mut hi = max_ctx / 4;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let ctx_cand = mid * 4;
+            if self.session_bytes(capacity_cap(ctx_cand), checkpoints) <= room {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let context = lo * 4;
         ensure!(
             context >= 4096,
             "--memory-limit-gb {:.1} leaves {:.2} GB after {:.1} GB of weights and scratch: a context \
@@ -418,13 +638,47 @@ impl Qwen36Model {
         Ok(context)
     }
 
+    /// Whether either the built-in MTP head or an external DFlash/DFlash2
+    /// drafter is loaded.
+    pub fn has_drafter(&self) -> bool {
+        self.mtp.is_some() || self.dflash2.is_some()
+    }
+
+    /// Maximum total drafts a single `verify` pass accepts (widens to
+    /// [`WIDE_MAX_DRAFTS`] on full-resident `>= 48 GiB` devices with a drafter).
+    pub fn verify_max_drafts(&self) -> usize {
+        if self.has_drafter() { self.verify_max_drafts } else { 0 }
+    }
+
+    /// Verify-scratch row capacity (`pending` + drafts) allocated by
+    /// [`Self::new_scratch`].
+    pub fn verify_max_rows(&self) -> usize {
+        verify_scratch_rows(self.has_drafter(), self.verify_max_drafts)
+    }
+
+    /// Kernel-side ANE resident memory held outside Vulkan's
+    /// `current_allocated()` (compiled programs, non-imported regions, and
+    /// replay snapshots).
+    pub fn ane_non_vulkan_bytes(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            self.ane_ffn.as_ref().map_or(0, |a| a.non_vulkan_resident_bytes())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
     pub fn new_scratch(&self, ctx: &MetalContext) -> Result<Scratch> {
-        Scratch::new(
+        Scratch::new_with_dflash2(
             ctx,
             &self.cfg,
             self.prefill_rows,
             self.fused_experts(),
-            self.mtp.is_some() && self.draft_depth > 1,
+            self.verify_max_rows(),
+            self.has_drafter() && self.verify_max_drafts > 1,
+            self.dflash2.as_deref().map(|d| &d.config),
         )
     }
 
@@ -471,10 +725,14 @@ pub struct MtpState {
 
 pub(super) struct VerifiedRows {
     pub pos: usize,
+    pub pending: u32,
     pub rows: usize,
     pub draws: Vec<u32>,
     pub folded: bool,
     pub next_drafts: usize,
+    pub params: SamplingParams,
+    pub step0: usize,
+    pub verified_dflash2: bool,
 }
 
 /// A session: caches and recurrent state at position `pos`.
@@ -486,6 +744,18 @@ pub struct Qwen36State {
     pub max_capacity: usize,
     pub layers: Vec<LayerState>,
     pub mtp: Option<MtpState>,
+    /// Per-session DFlash / DFlash2 sliding (and optional full-attention) KV state.
+    pub dflash2: Option<crate::dflash2::DFlash2State>,
+    /// Reactive hybrid switcher between DFlash and built-in MTP when both are loaded.
+    pub hybrid: Option<crate::dflash2::HybridDrafter>,
+    pub(super) last_draft_dflash2: bool,
+    pub(super) last_verified_dflash2: bool,
+    /// Tracks whether recent tokens fall outside the narrow 98.6k draft head.
+    pub(super) draft_vocab: DraftVocab,
+    /// Last MTP/DFlash proposals whose kept distributions live in `Scratch::draft_dists`
+    /// (verified against incoming `drafts` so synthetic verify calls never read
+    /// stale distributions).
+    pub(super) last_mtp_drafts: Vec<u32>,
     /// A verify pass that fed rows from this position and the draws of its
     /// rows, and whether it also ran the MTP head over its rows' pairs (the
     /// next drafts in `mtp_io`), until `finish_speculation` decides what
@@ -555,7 +825,32 @@ impl Qwen36State {
         } else {
             None
         };
-        Ok(Self { pos: 0, capacity, max_capacity, layers, mtp, spec: None })
+        Ok(Self {
+            pos: 0,
+            capacity,
+            max_capacity,
+            layers,
+            mtp,
+            dflash2: None,
+            hybrid: None,
+            last_draft_dflash2: false,
+            last_verified_dflash2: false,
+            draft_vocab: DraftVocab::default(),
+            last_mtp_drafts: Vec::new(),
+            spec: None,
+        })
+    }
+
+    /// Whether the next speculative draft step uses DFlash/DFlash2 (`true`) or
+    /// the built-in MTP head (`false`).
+    pub(super) fn use_dflash2(&self) -> bool {
+        if self.dflash2.is_none() {
+            return false;
+        }
+        match &self.hybrid {
+            Some(h) => h.active() == crate::dflash2::DrafterKind::DFlash2,
+            None => true,
+        }
     }
 
     /// Zeroes the recurrent state and rewinds (GPU idle).
@@ -570,7 +865,17 @@ impl Qwen36State {
             m.pending_h.zero_fill();
             m.pos = 0;
         }
+        if let Some(d) = &self.dflash2 {
+            d.reset();
+        }
+        if let Some(h) = &mut self.hybrid {
+            h.reset();
+        }
         self.pos = 0;
+        self.last_draft_dflash2 = self.dflash2.is_some();
+        self.last_verified_dflash2 = self.dflash2.is_some();
+        self.draft_vocab = DraftVocab::default();
+        self.last_mtp_drafts.clear();
         self.spec = None;
     }
 
@@ -654,37 +959,83 @@ pub struct Scratch {
     hbuf: Tensor,
     /// `[rows][2 hidden]`: normed embedding | normed hidden.
     cat: Tensor,
-    /// The MTP head's normed last row.
+    /// Maximum rows per step this scratch holds (`rows.max(verify_rows)`).
+    pub(super) max_rows: usize,
+    /// Maximum decode/verify rows this scratch holds (`>= MAX_ROWS`; up to
+    /// `WIDE_MAX_DRAFTS + 1` on `>= 48 GiB` full-resident devices).
+    pub(super) verify_rows: usize,
+    /// External `ContextCopy` drafts whose point-mass distributions were
+    /// written into `draft_dists` via `set_copy_draft_dists`, consumed by the
+    /// next `verify` call.
+    pub(super) copy_drafts: Vec<u32>,
+    /// The MTP head's normed last rows (`[verify_rows][hidden]`).
     pub(super) mtp_hn: Tensor,
-    /// U32[1 + MAX_ROWS]: the MTP step's input token (0) and its greedy
-    /// drafts (1..), one a drafted row.
+    /// Single-row scratch for chained MTP draft hidden states so `mtp_hn` is
+    /// never clobbered mid-chain.
+    pub(super) mtp_hn_step: Tensor,
+    /// U32[1 + verify_rows]: the MTP step's input token (0) and its proposals
+    /// (1..), one per drafted row.
     pub mtp_io: Tensor,
-    /// F32[MAX_ROWS]: the drafts' probabilities under the MTP head.
+    /// F32[verify_rows]: the drafts' probabilities under the MTP head.
     pub mtp_prob: Tensor,
+    /// Kept draft distributions for Leviathan-Chen speculative sampling.
+    pub(super) draft_dists: DraftDists,
+    /// Scratch for `argmax_prob_f32` during greedy MTP drafting.
+    pub(super) draft_argmax_sums: Tensor,
+    /// F32[vocab] initialized once to `-inf` for the narrow 98.6k draft head.
+    pub(super) narrow_logits: Tensor,
     pub logits: Tensor,
     /// The last (or only) row's logits: `logits[0..vocab]`.
     pub logits_last: Tensor,
     sampler: SamplerScratch,
     /// U32[2]: the ping-pong slots the in-graph sampler draws into.
     pub next_token: Tensor,
-    /// U32[MAX_ROWS]: a verify pass's draws, one a row.
+    /// U32[verify_rows]: a verify pass's draws, one a row.
     pub draws: Tensor,
-    /// U32[MAX_ROWS]: tokens a verify pass feeds.
+    /// U32[verify_rows]: tokens a verify pass feeds.
     pub spec_tokens: Tensor,
     /// The chunked GDN's staging (`qkv`, `w`, `u`, `p`, `g`) for a prompt
     /// step's rows, when they reach [`k::GDN_CHUNK_MIN_ROWS`].
     gchunk: Option<[Tensor; 5]>,
+    /// Optional DFlash / DFlash2 scratch buffers (allocated only when loaded).
+    pub(super) dflash2: Option<crate::dflash2::DFlash2Scratch>,
+    pub(super) dflash2_dequant: Tensor,
+    pub(super) dflash2_embed_f32: Tensor,
+    pub(super) dflash2_pred_f32: Tensor,
 }
 
 impl Scratch {
+    #[allow(dead_code)]
     pub(crate) fn new(
         ctx: &MetalContext,
         cfg: &Config,
         rows: usize,
         fused_experts: bool,
+        verify_rows: usize,
         wide_verify: bool,
     ) -> Result<Self> {
-        let r = rows;
+        Self::new_with_dflash2(
+            ctx,
+            cfg,
+            rows,
+            fused_experts,
+            verify_rows,
+            wide_verify,
+            None,
+        )
+    }
+
+    pub(crate) fn new_with_dflash2(
+        ctx: &MetalContext,
+        cfg: &Config,
+        rows: usize,
+        fused_experts: bool,
+        verify_rows: usize,
+        wide_verify: bool,
+        dflash2_cfg: Option<&crate::dflash2::DFlash2Config>,
+    ) -> Result<Self> {
+        let verify_rows = verify_rows.max(MAX_ROWS);
+        let r = rows.max(verify_rows);
         let f = |n: usize| Tensor::zeros(ctx, &[n], DType::F32);
         let b = |n: usize| Tensor::zeros(ctx, &[n], DType::BF16);
         let u = |n: usize| Tensor::zeros(ctx, &[n], DType::U32);
@@ -711,7 +1062,11 @@ impl Scratch {
         // the buffer valid).
         let widest = [2 * h, inner, hq, ff_mlp].into_iter().max().unwrap_or(h);
         let xbf = if ctx.matrix_units() { r * widest } else { 2 };
-        let logits = f(MAX_ROWS * cfg.vocab)?;
+        let logits = f(verify_rows * cfg.vocab)?;
+        let narrow_logits =
+            Tensor::from_f32(ctx, &vec![f32::NEG_INFINITY; cfg.vocab], &[cfg.vocab])?;
+        let draft_dists = DraftDists::new(ctx, verify_rows.saturating_sub(1).max(1))?;
+        let draft_argmax_sums = f(crate::kernels::elementwise::ARGMAX_GROUPS)?;
         // The chunked GDN runs on the matrix units only (`k::gdn`).
         let gchunk = if r >= k::GDN_CHUNK_MIN_ROWS && ctx.matrix_units() {
             let shapes = k::gdn_chunk_shapes(r, cfg.gdn_k_heads, cfg.gdn_v_heads);
@@ -734,7 +1089,7 @@ impl Scratch {
                 .iter()
                 .map(|&recurrent| {
                     (wide_verify && recurrent)
-                        .then(|| GdnInputs::new(ctx, cfg, MAX_ROWS))
+                        .then(|| GdnInputs::new(ctx, cfg, verify_rows))
                         .transpose()
                 })
                 .collect::<Result<_>>()?,
@@ -778,17 +1133,38 @@ impl Scratch {
             sfu: f(r * ff_mlp)?,
             sfm: f(r * ff_mlp)?,
             sout: f(r * h)?,
-            hidden_norm: f(MAX_ROWS * h)?,
+            hidden_norm: f(verify_rows * h)?,
             hbuf: f((r + 1) * h)?,
             cat: f(r * 2 * h)?,
-            mtp_hn: f(MAX_ROWS * h)?,
-            mtp_io: u(1 + MAX_ROWS)?,
-            mtp_prob: f(MAX_ROWS)?,
+            max_rows: r,
+            verify_rows,
+            copy_drafts: Vec::new(),
+            mtp_hn: f(verify_rows * h)?,
+            mtp_hn_step: f(h)?,
+            mtp_io: u(1 + verify_rows)?,
+            mtp_prob: f(verify_rows)?,
+            draft_dists,
+            draft_argmax_sums,
+            narrow_logits,
             logits,
             sampler: SamplerScratch::new(ctx, cfg.vocab)?,
             next_token: u(2)?,
-            draws: u(MAX_ROWS)?,
-            spec_tokens: u(MAX_ROWS)?,
+            draws: u(verify_rows)?,
+            spec_tokens: u(verify_rows)?,
+            dflash2: dflash2_cfg
+                .map(|dc| {
+                    crate::dflash2::DFlash2Scratch::new_with_prefill_cap(
+                        ctx,
+                        dc,
+                        r,
+                        verify_rows,
+                        None,
+                    )
+                })
+                .transpose()?,
+            dflash2_dequant: b(dflash2_cfg.map_or(2, |dc| dc.dequant_scratch_elems(r)))?,
+            dflash2_embed_f32: f(dflash2_cfg.map_or(1, |dc| dc.block_size * h))?,
+            dflash2_pred_f32: f(dflash2_cfg.map_or(1, |dc| dc.block_size * h))?,
         })
     }
 
@@ -819,7 +1195,7 @@ pub enum Logits {
     None,
     /// The last row's, at `logits[0..vocab]`.
     Last,
-    /// Every row's, row `i` at `logits[i * vocab..]` (at most MAX_ROWS rows).
+    /// Every row's, row `i` at `logits[i * vocab..]` (at most `Scratch::verify_rows` rows).
     All,
 }
 
@@ -847,7 +1223,7 @@ impl Qwen36Model {
         logits: Logits,
     ) -> Result<()> {
         let m = tokens.len();
-        ensure!((1..=self.prefill_rows).contains(&m), "forward of {m} rows");
+        ensure!((1..=sc.max_rows).contains(&m), "forward of {m} rows");
         ensure!(st.pos + m <= st.capacity, "state capacity {}", st.capacity);
         check_tokens(tokens, self.cfg.vocab)?;
         sc.stage_tokens(tokens)?;
@@ -889,18 +1265,45 @@ impl Qwen36Model {
         snap: Option<usize>,
         tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
     ) -> Result<()> {
+        self.run_rows_with_aux(ctx, st, sc, m, logits, snap, None, tail)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_rows_with_aux(
+        &self,
+        ctx: &MetalContext,
+        st: &Qwen36State,
+        sc: &Scratch,
+        m: usize,
+        logits: Logits,
+        snap: Option<usize>,
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
+        tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
+    ) -> Result<()> {
         let n = self.cfg.n_layer;
-        ensure!((1..=self.prefill_rows).contains(&m), "step of {m} rows");
-        ensure!(logits != Logits::All || m <= MAX_ROWS, "logits of {m} rows");
+        ensure!((1..=sc.max_rows).contains(&m), "step of {m} rows");
+        ensure!(logits != Logits::All || m <= sc.verify_rows, "logits of {m} rows");
         ensure!(st.pos + m <= st.capacity, "state capacity {}", st.capacity);
         #[cfg(target_os = "linux")]
         if let Some(ane) = &self.ane_ffn
+            && logits != Logits::All
+            && snap.is_none()
             && m >= ane.min_rows
             && m <= ane.chunk_m
         {
-            return self.run_rows_ane_ffn(ctx, st, sc, ane, m, logits, snap, tail);
+            return self.run_rows_ane_ffn(
+                ctx,
+                st,
+                sc,
+                ane,
+                m,
+                logits,
+                snap,
+                dflash2_aux,
+                tail,
+            );
         }
-        let per_pass = if m <= MAX_ROWS { n } else { 4 };
+        let per_pass = if m <= sc.verify_rows { n } else { 4 };
         let mut pending: std::collections::VecDeque<crate::metal::PendingPass<'_>> =
             std::collections::VecDeque::new();
         let mut start = 0;
@@ -908,7 +1311,7 @@ impl Qwen36Model {
         while start < n {
             let end = (start + per_pass).min(n);
             let pass = self.begin(ctx)?;
-            self.encode_layers(
+            self.encode_layers_with_aux(
                 ctx,
                 &pass,
                 st,
@@ -918,6 +1321,7 @@ impl Qwen36Model {
                 logits,
                 snap,
                 start..end,
+                dflash2_aux,
             )?;
             while pending.len() >= 2 {
                 pending.pop_front().expect("in flight").wait()?;
@@ -950,12 +1354,13 @@ impl Qwen36Model {
         m: usize,
         logits: Logits,
         snap: Option<usize>,
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
         tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
     ) -> Result<()> {
         let cfg = &self.cfg;
         let n = cfg.n_layer;
         let fuse = self.fuse_norm();
-        ensure!((1..=self.prefill_rows).contains(&m), "step of {m} rows");
+        ensure!((1..=sc.max_rows).contains(&m), "step of {m} rows");
         ensure!(st.pos + m <= st.capacity, "state capacity {}", st.capacity);
 
         let mut ring =
@@ -1057,6 +1462,25 @@ impl Qwen36Model {
                 self.ffn(ctx, &pass, sc, &l.ffn, m, next_norm)?;
                 normed_for_next = next_norm.is_some();
             }
+            if let (Some(df), Some((dst_aux, skip, count))) =
+                (&self.dflash2, dflash2_aux)
+                && let Some(tap) =
+                    df.config.target_layer_ids.iter().position(|&t| t == il)
+            {
+                crate::kernels::dflash2::pack_aux_hc_mean_f32_bf16(
+                    ctx,
+                    &pass,
+                    &sc.x,
+                    dst_aux,
+                    cfg.hidden,
+                    1,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    skip,
+                    count,
+                )?;
+                pass.level_barrier(&[dst_aux])?;
+            }
         }
 
         self.encode_head(ctx, &pass, sc, m, logits)?;
@@ -1108,6 +1532,7 @@ impl Qwen36Model {
                         &sc.xn,
                         None,
                         m,
+                        sc.verify_rows,
                     )
                 },
             )?;
@@ -1125,6 +1550,7 @@ impl Qwen36Model {
                 &sc.xn,
                 xb,
                 m,
+                sc.verify_rows,
             )?;
             pass.memory_barrier()?;
         }
@@ -1196,7 +1622,7 @@ impl Qwen36Model {
             )?;
         } else {
             let xb = self.bf16_input(ctx, &pass, sc, &sc.y, cfg.gdn_inner(), m)?;
-            self.proj(ctx, &pass, &[(&w.out, &sc.mix)], &sc.y, xb, m)?;
+            self.proj(ctx, &pass, &[(&w.out, &sc.mix)], &sc.y, xb, m, sc.verify_rows)?;
             pass.memory_barrier()?;
         }
         Ok(pass)
@@ -1242,8 +1668,16 @@ impl Qwen36Model {
             )?;
         } else {
             let xb = self.bf16_input(ctx, &pass, sc, &sc.xn, cfg.hidden, m)?;
-            self.proj(ctx, &pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m)?;
-            self.proj(ctx, &pass, &[(&w.k, &sc.ak), (&w.v, &sc.av)], &sc.xn, xb, m)?;
+            self.proj(ctx, &pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m, sc.verify_rows)?;
+            self.proj(
+                ctx,
+                &pass,
+                &[(&w.k, &sc.ak), (&w.v, &sc.av)],
+                &sc.xn,
+                xb,
+                m,
+                sc.verify_rows,
+            )?;
             pass.memory_barrier()?;
         }
 
@@ -1275,7 +1709,7 @@ impl Qwen36Model {
         let scale = 1.0 / (d as f32).sqrt();
         let q = sc.qb.view(0, &[m, nq, d])?;
         let out = sc.attn.view(0, &[m, nq, d])?;
-        if m <= MAX_ROWS {
+        if m <= sc.verify_rows {
             for r in 0..m {
                 if r > 0 {
                     pass.memory_barrier()?;
@@ -1324,7 +1758,7 @@ impl Qwen36Model {
             )?;
         } else {
             let xb = self.bf16_input(ctx, &pass, sc, &sc.y, nq * d, m)?;
-            self.proj(ctx, &pass, &[(&w.o, &sc.mix)], &sc.y, xb, m)?;
+            self.proj(ctx, &pass, &[(&w.o, &sc.mix)], &sc.y, xb, m, sc.verify_rows)?;
             pass.memory_barrier()?;
         }
         Ok(pass)
@@ -1347,9 +1781,28 @@ impl Qwen36Model {
         snap: Option<usize>,
         layers: std::ops::Range<usize>,
     ) -> Result<()> {
+        self.encode_layers_with_aux(
+            ctx, pass, st, sc, tokens, m, logits, snap, layers, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_layers_with_aux(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        st: &Qwen36State,
+        sc: &Scratch,
+        tokens: &Tensor,
+        m: usize,
+        logits: Logits,
+        snap: Option<usize>,
+        layers: std::ops::Range<usize>,
+        dflash2_aux: Option<(&Tensor, usize, usize)>,
+    ) -> Result<()> {
         let cfg = &self.cfg;
-        ensure!((1..=self.prefill_rows).contains(&m), "step of {m} rows");
-        ensure!(logits != Logits::All || m <= MAX_ROWS, "logits of {m} rows");
+        ensure!((1..=sc.max_rows).contains(&m), "step of {m} rows");
+        ensure!(logits != Logits::All || m <= sc.verify_rows, "logits of {m} rows");
         ensure!(st.pos + m <= st.capacity, "state capacity {}", st.capacity);
         ensure!(layers.end <= cfg.n_layer, "layers {layers:?}");
         if layers.start == 0 {
@@ -1374,11 +1827,256 @@ impl Qwen36Model {
                 fuse && il > layers.start,
                 next,
             )?;
+            if let (Some(df), Some((dst_aux, skip, count))) =
+                (&self.dflash2, dflash2_aux)
+                && let Some(tap) =
+                    df.config.target_layer_ids.iter().position(|&t| t == il)
+            {
+                crate::kernels::dflash2::pack_aux_hc_mean_f32_bf16(
+                    ctx,
+                    pass,
+                    &sc.x,
+                    dst_aux,
+                    cfg.hidden,
+                    1,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    skip,
+                    count,
+                )?;
+                pass.level_barrier(&[dst_aux])?;
+            }
         }
         if layers.end < cfg.n_layer {
             return Ok(());
         }
         self.encode_head(ctx, pass, sc, m, logits)
+    }
+
+    /// Runs the DFlash / DFlash2 parallel block-diffusion drafter for `limit`
+    /// proposals (`1..=df.config.max_drafts()`), writing token ids into
+    /// `sc.mtp_io[1..=limit]`, top-1 probabilities into `sc.mtp_prob[0..limit]`,
+    /// and exact sparse distributions into `sc.draft_dists[0..limit]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_dflash2_draft(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        dst: &crate::dflash2::DFlash2State,
+        dsc: &crate::dflash2::DFlash2Scratch,
+        sc: &Scratch,
+        base_pos: usize,
+        limit: usize,
+        wide: bool,
+        params: &SamplingParams,
+        rng_step: usize,
+    ) -> Result<()> {
+        let df = self
+            .dflash2
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("encode_dflash2_draft without dflash2"))?;
+        let h = self.cfg.hidden;
+        let vocab = self.cfg.vocab;
+        let attn_len = df.config.attn_block_len(limit);
+        let blk_ids = dsc.block_ids.view(0, &[attn_len])?;
+        let emb_f32 = sc.dflash2_embed_f32.view(0, &[attn_len * h])?;
+        k::embed(ctx, pass, &self.embed, &blk_ids, &emb_f32, attn_len)?;
+        pass.memory_barrier()?;
+        let x_bf16 = dsc.x.view(0, &[attn_len, h])?;
+        crate::kernels::dflash2::extract_stream0_f32_bf16(
+            ctx, pass, &emb_f32, &x_bf16, attn_len, 1, h,
+        )?;
+        pass.level_barrier(&[&x_bf16])?;
+
+        let pred_hs = df.encode_draft_block_body(
+            ctx,
+            pass,
+            dst,
+            dsc,
+            crate::kernels::Pos::host(base_pos),
+            0,
+            limit,
+            &sc.dflash2_dequant,
+        )?;
+        let head = self.draft_head.as_ref().unwrap_or(&self.output);
+        let narrow = !wide && self.draft_narrow && vocab == QWEN38_VOCAB;
+        // Prefer single-pass INT8 G16 Q8_0 GEMV directly from BF16 `pred_hs`
+        // over `self.output` (500 GB/s in one pass for up to 8 draft rows)
+        // instead of casting to F32 and splitting `Q4_0` across two slower
+        // m<=4 passes (~4× faster draft LM head on Qwen3.5-4B/9B).
+        let use_q8_fast = self.output.ty == GgmlType::Q8_0
+            && self.output.rows == vocab
+            && h.is_multiple_of(32);
+        let (pred_logits, topk_layout) = if use_q8_fast && narrow {
+            let low_rows = DRAFT_LOW_ROWS;
+            let spec_from = DRAFT_SPECIAL_FROM;
+            let spec_rows = vocab - spec_from;
+            let low_w = QWeight {
+                t: self.output.t.view(0, &[low_rows * self.output.row_bytes])?,
+                ty: self.output.ty,
+                cols: self.output.cols,
+                rows: low_rows,
+                row_bytes: self.output.row_bytes,
+            };
+            let spec_w = QWeight {
+                t: self.output.t.view(
+                    spec_from * self.output.row_bytes,
+                    &[spec_rows * self.output.row_bytes],
+                )?,
+                ty: self.output.ty,
+                cols: self.output.cols,
+                rows: spec_rows,
+                row_bytes: self.output.row_bytes,
+            };
+            let max_wide = crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE;
+            let max_base = crate::kernels::qwen_gguf::GEMV_MAX_ROWS;
+            let probe_m = limit.min(max_wide);
+            let step = if probe_m > max_base
+                && crate::kernels::qwen_gguf::gemv_supports_wide(
+                    ctx,
+                    GgmlType::Q8_0,
+                    h,
+                    low_rows + spec_rows,
+                    probe_m,
+                ) {
+                max_wide
+            } else {
+                max_base
+            };
+            let total_elems = limit * vocab;
+            for r in (0..limit).step_by(step) {
+                let rows = (limit - r).min(step);
+                let a_r = pred_hs.view(r * h, &[rows, h])?;
+                let base = r * vocab;
+                let y_low = dsc.pred_logits.view(base, &[total_elems - base])?;
+                let y_spec = dsc
+                    .pred_logits
+                    .view(base + spec_from, &[total_elems - base - spec_from])?;
+                crate::kernels::qwen_gguf::gemv_sets(
+                    ctx,
+                    pass,
+                    &a_r,
+                    &[(&low_w, &y_low), (&spec_w, &y_spec)],
+                    rows,
+                    h,
+                    Some(vocab),
+                )?;
+            }
+            (
+                dsc.pred_logits.view(0, &[total_elems])?,
+                crate::kernels::dflash2::TopkLayout::StridedNarrow {
+                    low_end: low_rows,
+                    high_start: spec_from,
+                },
+            )
+        } else if use_q8_fast {
+            let max_wide = crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE;
+            let max_base = crate::kernels::qwen_gguf::GEMV_MAX_ROWS;
+            let probe_m = limit.min(max_wide);
+            let step = if probe_m > max_base
+                && crate::kernels::qwen_gguf::gemv_supports_wide(
+                    ctx,
+                    GgmlType::Q8_0,
+                    h,
+                    vocab,
+                    probe_m,
+                ) {
+                max_wide
+            } else {
+                max_base
+            };
+            for r in (0..limit).step_by(step) {
+                let rows = (limit - r).min(step);
+                let a_r = pred_hs.view(r * h, &[rows, h])?;
+                let y_r = dsc.pred_logits.view(r * vocab, &[rows * vocab])?;
+                crate::kernels::qwen_gguf::gemv_sets(
+                    ctx,
+                    pass,
+                    &a_r,
+                    &[(&self.output, &y_r)],
+                    rows,
+                    h,
+                    None,
+                )?;
+            }
+            (
+                dsc.pred_logits.view(0, &[limit * vocab])?,
+                crate::kernels::dflash2::TopkLayout::Full,
+            )
+        } else {
+            let pred_f32 = sc.dflash2_pred_f32.view(0, &[limit * h])?;
+            crate::kernels::dflash2::cast_bf16_to_f32(
+                ctx,
+                pass,
+                &pred_hs,
+                &pred_f32,
+                limit * h,
+            )?;
+            pass.memory_barrier()?;
+            if narrow && head.rows == vocab {
+                let low_rows = DRAFT_LOW_ROWS;
+                let spec_from = DRAFT_SPECIAL_FROM;
+                let spec_rows = vocab - spec_from;
+                let low_w = QWeight {
+                    t: head.t.view(0, &[low_rows * head.row_bytes])?,
+                    ty: head.ty,
+                    cols: head.cols,
+                    rows: low_rows,
+                    row_bytes: head.row_bytes,
+                };
+                let spec_w = QWeight {
+                    t: head.t.view(
+                        spec_from * head.row_bytes,
+                        &[spec_rows * head.row_bytes],
+                    )?,
+                    ty: head.ty,
+                    cols: head.cols,
+                    rows: spec_rows,
+                    row_bytes: head.row_bytes,
+                };
+                let low_out = dsc.pred_logits.view(0, &[limit * low_rows])?;
+                let spec_out =
+                    dsc.pred_logits.view(limit * low_rows, &[limit * spec_rows])?;
+                gemv_sets_chunked(ctx, pass, &[(&low_w, &low_out)], &pred_f32, limit)?;
+                gemv_sets_chunked(
+                    ctx,
+                    pass,
+                    &[(&spec_w, &spec_out)],
+                    &pred_f32,
+                    limit,
+                )?;
+                (
+                    dsc.pred_logits.view(0, &[limit * (low_rows + spec_rows)])?,
+                    crate::kernels::dflash2::TopkLayout::CompactNarrow {
+                        low_end: low_rows,
+                        high_start: spec_from,
+                    },
+                )
+            } else {
+                let full = dsc.pred_logits.view(0, &[limit * vocab])?;
+                gemv_sets_chunked(ctx, pass, &[(head, &full)], &pred_f32, limit)?;
+                (full, crate::kernels::dflash2::TopkLayout::Full)
+            }
+        };
+
+        let out_tokens = sc.mtp_io.view(1, &[limit])?;
+        let out_probs = sc.mtp_prob.view(0, &[limit])?;
+        df.encode_draft_block_tail(
+            ctx,
+            pass,
+            dsc,
+            &pred_hs,
+            &pred_logits,
+            topk_layout,
+            &dsc.block_ids,
+            limit,
+            params,
+            rng_step,
+            &out_tokens,
+            &out_probs,
+            &sc.draft_dists,
+            &sc.dflash2_dequant,
+        )
     }
 
     /// One block on `sc.x`'s `m` rows at positions `pos0..`: norm (unless
@@ -1467,6 +2165,185 @@ impl Qwen36Model {
         k::rmsnorm(ctx, pass, x, w, out, m, self.cfg.hidden, self.cfg.rms_eps)
     }
 
+    /// Projects one normed MTP hidden row (`[hidden]`) through the draft LM
+    /// head, taking the narrow 98.6k-row view when `!wide && self.draft_narrow`
+    /// (2.52x less DRAM bandwidth with zero extra weight memory) and falling
+    /// back to the full vocabulary otherwise.
+    fn draft_head_logits(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Scratch,
+        hn: &Tensor,
+        wide: bool,
+    ) -> Result<Tensor> {
+        let head = self.draft_head.as_ref().unwrap_or(&self.output);
+        if !wide && self.draft_narrow && head.rows == QWEN38_VOCAB {
+            let low_bytes = DRAFT_LOW_ROWS * head.row_bytes;
+            let spec_rows = QWEN38_VOCAB - DRAFT_SPECIAL_FROM;
+            let spec_off = DRAFT_SPECIAL_FROM * head.row_bytes;
+            let low = QWeight {
+                t: head.t.view(0, &[low_bytes])?,
+                ty: head.ty,
+                cols: head.cols,
+                rows: DRAFT_LOW_ROWS,
+                row_bytes: head.row_bytes,
+            };
+            let special = QWeight {
+                t: head.t.view(spec_off, &[spec_rows * head.row_bytes])?,
+                ty: head.ty,
+                cols: head.cols,
+                rows: spec_rows,
+                row_bytes: head.row_bytes,
+            };
+            let low_out = sc.narrow_logits.view(0, &[DRAFT_LOW_ROWS])?;
+            let spec_out = sc.narrow_logits.view(DRAFT_SPECIAL_FROM, &[spec_rows])?;
+            if k::gemv_q8_0_k4096_takes(head) {
+                k::gemv_q8_0_k4096(ctx, pass, &low, hn, &low_out, 1)?;
+                k::gemv_q8_0_k4096(ctx, pass, &special, hn, &spec_out, 1)?;
+            } else {
+                self.proj(
+                    ctx,
+                    pass,
+                    &[(&low, &low_out), (&special, &spec_out)],
+                    hn,
+                    None,
+                    1,
+                    sc.verify_rows,
+                )?;
+            }
+            pass.memory_barrier()?;
+            return Ok(sc.narrow_logits.clone());
+        }
+        let out = sc.logits.view(0, &[self.cfg.vocab])?;
+        self.proj(ctx, pass, &[(head, &out)], hn, None, 1, sc.verify_rows)?;
+        pass.memory_barrier()?;
+        Ok(out)
+    }
+
+    /// Runs the MTP block over `m` pairs without running the LM head: writes
+    /// K/V cache rows `pos0..pos0 + m` and, when `keep > 0`, norms the trailing
+    /// `keep` hidden rows into `hn_out[0..keep * hidden]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_mtp_hidden_into(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        st: &Qwen36State,
+        sc: &Scratch,
+        tokens: &Tensor,
+        hin: &Tensor,
+        pos0: usize,
+        m: usize,
+        keep: usize,
+        hn_out: &Tensor,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let w =
+            self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP head loaded"))?;
+        ensure!(keep <= m.min(sc.verify_rows), "{keep} hiddens of {m} MTP pairs");
+        let ms = st.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP state"))?;
+        ensure!((1..=sc.max_rows).contains(&m), "MTP over {m} pairs");
+        ensure!(pos0 + m <= st.capacity, "MTP rows past the state's capacity");
+        k::embed(ctx, pass, &self.embed, tokens, &sc.xn, m)?;
+        pass.memory_barrier()?;
+        k::mtp_cat(
+            ctx,
+            pass,
+            &sc.xn,
+            hin,
+            &w.enorm,
+            &w.hnorm,
+            &sc.cat,
+            m,
+            cfg.hidden,
+            cfg.rms_eps,
+        )?;
+        pass.memory_barrier()?;
+        let xb = self.bf16_input(ctx, pass, sc, &sc.cat, 2 * cfg.hidden, m)?;
+        self.proj(ctx, pass, &[(&w.eh_proj, &sc.x)], &sc.cat, xb, m, sc.verify_rows)?;
+        pass.memory_barrier()?;
+        let ls = LayerState::Attn { k: ms.k.clone(), v: ms.v.clone() };
+        self.encode_block(
+            ctx, pass, sc, &w.layer, None, &ls, pos0, None, m, false, None,
+        )?;
+        if keep == 0 {
+            return Ok(());
+        }
+        let h = cfg.hidden;
+        let x = sc.x.view((m - keep) * h, &[keep * h])?;
+        let dst = hn_out.view(0, &[keep * h])?;
+        self.rmsnorm(ctx, pass, &x, &w.head_norm, &dst, keep)?;
+        pass.memory_barrier()
+    }
+
+    /// Chains `limit` MTP proposals inside a single command buffer, starting
+    /// from the already-computed normed MTP hidden row `sc.mtp_hn[row0]`.
+    /// Writes token IDs to `sc.mtp_io[1..=limit]`, raw top probabilities to
+    /// `sc.mtp_prob[0..limit]`, and kept draft distributions to
+    /// `sc.draft_dists[0..limit]` for exact Leviathan-Chen verification.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_mtp_chain(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        st: &Qwen36State,
+        sc: &Scratch,
+        row0: usize,
+        next_pos: usize,
+        limit: usize,
+        wide: bool,
+        params: &SamplingParams,
+        step0: usize,
+    ) -> Result<()> {
+        if limit == 0 {
+            return Ok(());
+        }
+        let max_chain = MTP_MAX_DRAFTS.min(sc.verify_rows.saturating_sub(1));
+        ensure!(limit <= max_chain, "MTP chain of {limit} exceeds {max_chain}");
+        let h = self.cfg.hidden;
+        let head_params = draft_params(params);
+        for i in 0..limit {
+            let hn = if i == 0 {
+                sc.mtp_hn.view(row0 * h, &[h])?
+            } else {
+                sc.mtp_hn_step.clone()
+            };
+            let logits = self.draft_head_logits(ctx, pass, sc, &hn, wide)?;
+            let out = sc.mtp_io.view(1 + i, &[1])?;
+            let prob = sc.mtp_prob.view(i, &[1])?;
+            let dist = sc.draft_dists.slot(i)?;
+            sample_draft_prob_f32(
+                ctx,
+                pass,
+                &logits,
+                &sc.sampler,
+                &head_params,
+                draft_step(step0 + i),
+                &out,
+                &dist,
+                &prob,
+                &sc.draft_argmax_sums,
+            )?;
+            pass.memory_barrier()?;
+            if i + 1 < limit {
+                self.encode_mtp_hidden_into(
+                    ctx,
+                    pass,
+                    st,
+                    sc,
+                    &out,
+                    &hn,
+                    next_pos + i,
+                    1,
+                    1,
+                    &sc.mtp_hn_step,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// The MTP head over `m` pairs (llama.cpp's `graph_mtp`): pair `r` is
     /// token `tokens[r]` with the trunk's normed hidden row `hin[r]` (the row
     /// before the token's position), written to the head's cache row
@@ -1487,44 +2364,16 @@ impl Qwen36Model {
         m: usize,
         drafts: usize,
     ) -> Result<()> {
-        let cfg = &self.cfg;
-        let w =
-            self.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP head loaded"))?;
-        ensure!(drafts <= m.min(MAX_ROWS), "{drafts} drafts of {m} MTP pairs");
-        let ms = st.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP state"))?;
-        ensure!((1..=self.prefill_rows).contains(&m), "MTP over {m} pairs");
-        ensure!(pos0 + m <= st.capacity, "MTP rows past the state's capacity");
-        k::embed(ctx, pass, &self.embed, tokens, &sc.xn, m)?;
-        pass.memory_barrier()?;
-        k::mtp_cat(
-            ctx,
-            pass,
-            &sc.xn,
-            hin,
-            &w.enorm,
-            &w.hnorm,
-            &sc.cat,
-            m,
-            cfg.hidden,
-            cfg.rms_eps,
-        )?;
-        pass.memory_barrier()?;
-        let xb = self.bf16_input(ctx, pass, sc, &sc.cat, 2 * cfg.hidden, m)?;
-        self.proj(ctx, pass, &[(&w.eh_proj, &sc.x)], &sc.cat, xb, m)?;
-        pass.memory_barrier()?;
-        let ls = LayerState::Attn { k: ms.k.clone(), v: ms.v.clone() };
-        self.encode_block(
-            ctx, pass, sc, &w.layer, None, &ls, pos0, None, m, false, None,
+        self.encode_mtp_hidden_into(
+            ctx, pass, st, sc, tokens, hin, pos0, m, drafts, &sc.mtp_hn,
         )?;
         if drafts == 0 {
             return Ok(());
         }
-        let h = cfg.hidden;
-        let x = sc.x.view((m - drafts) * h, &[drafts * h])?;
-        let hn = sc.mtp_hn.view(0, &[drafts * h])?;
-        self.rmsnorm(ctx, pass, &x, &w.head_norm, &hn, drafts)?;
-        pass.memory_barrier()?;
-        self.proj(ctx, pass, &[(&self.output, &sc.logits)], &hn, None, drafts)?;
+        let cfg = &self.cfg;
+        let head = self.draft_head.as_ref().unwrap_or(&self.output);
+        let hn = sc.mtp_hn.view(0, &[drafts * cfg.hidden])?;
+        self.proj(ctx, pass, &[(head, &sc.logits)], &hn, None, drafts, sc.verify_rows)?;
         pass.memory_barrier()?;
         for j in 0..drafts {
             let logits = sc.logits.view(j * cfg.vocab, &[cfg.vocab])?;
@@ -1536,7 +2385,7 @@ impl Qwen36Model {
                 pass,
                 &logits,
                 &sc.sampler,
-                &crate::kernels::sample::SamplingParams::greedy(),
+                &SamplingParams::greedy(),
                 0,
                 &out,
             )?;
@@ -1605,13 +2454,16 @@ impl Qwen36Model {
             &sc.hidden_norm,
             None,
             rows,
+            sc.verify_rows,
         )?;
         pass.memory_barrier()
     }
 
-    /// Projections of `x`'s `m` rows: one GEMV dispatch for up to four
-    /// weights of a type at decode, a GEMM each for a prompt run (over `xb`,
-    /// `x` as bfloat, where the GEMM takes it).
+    /// Projections of `x`'s `m` rows: bit-exact GEMVs (chunked into disjoint
+    /// slices up to each kernel's row ceiling) for decode and verify runs
+    /// (`m <= verify_rows`), a GEMM each for a prompt run (over `xb`, `x` as
+    /// bfloat, where the GEMM takes it).
+    #[allow(clippy::too_many_arguments)]
     fn proj(
         &self,
         ctx: &MetalContext,
@@ -1620,15 +2472,49 @@ impl Qwen36Model {
         x: &Tensor,
         xb: Option<&Tensor>,
         m: usize,
+        verify_rows: usize,
     ) -> Result<()> {
-        if m <= MAX_ROWS && sets.len() == 1 && k::gemv_q8_0_k4096_takes(sets[0].0) {
-            return k::gemv_q8_0_k4096(ctx, pass, sets[0].0, x, sets[0].1, m);
-        }
-        if m <= MAX_ROWS && sets.iter().all(|(w, _)| k::gemv_k2048_takes(w)) {
-            return k::gemv_k2048(ctx, pass, sets, x, m);
-        }
-        if m <= MAX_ROWS {
-            return g::gemv_sets(ctx, pass, sets, x, m);
+        ensure!(!sets.is_empty(), "projection of 0 sets");
+        if m <= verify_rows {
+            // The K-split Q8_0/F32 GEMVs only cover 1..=4 rows; for m > 4 over
+            // weight types with 8-row single-read GEMV kernels, fall through to
+            // `gemv_sets_chunked` so m = 5..8 reads weights once and m = 9..16
+            // reads them twice instead of four times.
+            if sets.len() == 1
+                && k::gemv_q8_0_k4096_takes(sets[0].0)
+                && use_narrow_gemv(m, sets[0].0.ty)
+            {
+                let (w, y) = sets[0];
+                if m <= MAX_ROWS {
+                    return k::gemv_q8_0_k4096(ctx, pass, w, x, y, m);
+                }
+                for (off, chunk) in row_chunks(m, MAX_ROWS) {
+                    let xv = x.view(off * w.cols, &[chunk * w.cols])?;
+                    let yv = y.view(off * w.rows, &[chunk * w.rows])?;
+                    k::gemv_q8_0_k4096(ctx, pass, w, &xv, &yv, chunk)?;
+                }
+                return Ok(());
+            }
+            if sets.iter().all(|(w, _)| k::gemv_k2048_takes(w))
+                && sets.iter().any(|(w, _)| use_narrow_gemv(m, w.ty))
+            {
+                if m <= MAX_ROWS {
+                    return k::gemv_k2048(ctx, pass, sets, x, m);
+                }
+                let cols = sets[0].0.cols;
+                for (off, chunk) in row_chunks(m, MAX_ROWS) {
+                    let xv = x.view(off * cols, &[chunk * cols])?;
+                    let mut yvs = Vec::with_capacity(sets.len());
+                    for &(w, y) in sets {
+                        yvs.push(y.view(off * w.rows, &[chunk * w.rows])?);
+                    }
+                    let chunk_sets: Vec<(&QWeight, &Tensor)> =
+                        sets.iter().zip(&yvs).map(|((w, _), yv)| (*w, yv)).collect();
+                    k::gemv_k2048(ctx, pass, &chunk_sets, &xv, chunk)?;
+                }
+                return Ok(());
+            }
+            return gemv_sets_chunked(ctx, pass, sets, x, m);
         }
         for &(w, y) in sets {
             match xb {
@@ -1654,7 +2540,7 @@ impl Qwen36Model {
         width: usize,
         m: usize,
     ) -> Result<Option<&'s Tensor>> {
-        if m <= MAX_ROWS || !ctx.matrix_units() {
+        if m <= sc.verify_rows || !ctx.matrix_units() {
             return Ok(None);
         }
         g::to_bf16(ctx, pass, x, &sc.xbf, m * width)?;
@@ -1688,6 +2574,7 @@ impl Qwen36Model {
             &sc.xn,
             xb,
             m,
+            sc.verify_rows,
         )?;
         pass.memory_barrier()?;
         let p = GdnParams {
@@ -1748,21 +2635,20 @@ impl Qwen36Model {
             k::gdn_conv_window(ctx, pass, &p, st, snap, &input.qkv, m)?;
         }
         let xb = self.bf16_input(ctx, pass, sc, &sc.y, cfg.gdn_inner(), m)?;
-        self.proj(ctx, pass, &[(&w.out, &sc.mix)], &sc.y, xb, m)?;
+        self.proj(ctx, pass, &[(&w.out, &sc.mix)], &sc.y, xb, m, sc.verify_rows)?;
         pass.memory_barrier()
     }
 
-    /// Restore the accepted rows after swapping in the row-zero snapshot.
-    /// KV rows are already in place. Only the recurrent state and its
-    /// convolution window need updating, using the original verify inputs.
-    pub(super) fn replay_gdn(
+    /// Encodes GDN replay of `rows` accepted rows into `pass` after swapping
+    /// in the row-zero snapshot (zero extra submit/wait round-trip).
+    pub(super) fn encode_replay_gdn(
         &self,
         ctx: &MetalContext,
+        pass: &ComputePass<'_>,
         st: &Qwen36State,
         sc: &Scratch,
         rows: usize,
     ) -> Result<()> {
-        let pass = self.begin(ctx)?;
         let cfg = &self.cfg;
         for ((layer, state), input) in
             self.layers.iter().zip(&st.layers).zip(&sc.replay)
@@ -1787,25 +2673,49 @@ impl Qwen36Model {
                 norm: &w.norm,
             };
             let state = GdnState { conv, s };
-            k::gdn_step(
-                ctx,
-                &pass,
-                &p,
-                &state,
-                None,
-                &qkv,
-                &ga,
-                &gb,
-                &z,
-                &sc.y,
-                rows,
-                cfg.gdn_k_heads,
-                cfg.rms_eps,
-            )?;
-            pass.memory_barrier()?;
-            k::gdn_conv_window(ctx, &pass, &p, &state, None, &qkv, rows)?;
+            if rows <= MAX_ROWS {
+                k::gdn_step(
+                    ctx,
+                    pass,
+                    &p,
+                    &state,
+                    None,
+                    &qkv,
+                    &ga,
+                    &gb,
+                    &z,
+                    &sc.y,
+                    rows,
+                    cfg.gdn_k_heads,
+                    cfg.rms_eps,
+                )?;
+                pass.memory_barrier()?;
+                k::gdn_conv_window(ctx, pass, &p, &state, None, &qkv, rows)?;
+            } else {
+                // Wide replay (`rows > 4`): `k::gdn` without `chunk` runs the
+                // bit-identical token-serial conv + scan + output path and
+                // updates the conv window in place.
+                k::gdn(
+                    ctx,
+                    pass,
+                    &p,
+                    &state,
+                    None,
+                    None,
+                    &qkv,
+                    &ga,
+                    &gb,
+                    &z,
+                    &sc.c,
+                    &sc.o,
+                    &sc.y,
+                    rows,
+                    cfg.gdn_k_heads,
+                    cfg.rms_eps,
+                )?;
+                pass.memory_barrier()?;
+            }
         }
-        pass.commit_wait()?;
         Ok(())
     }
 
@@ -1824,8 +2734,16 @@ impl Qwen36Model {
         let cfg = &self.cfg;
         let (nq, nkv, d) = (cfg.n_head, cfg.n_head_kv, cfg.head_dim);
         let xb = self.bf16_input(ctx, pass, sc, &sc.xn, cfg.hidden, m)?;
-        self.proj(ctx, pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m)?;
-        self.proj(ctx, pass, &[(&w.k, &sc.ak), (&w.v, &sc.av)], &sc.xn, xb, m)?;
+        self.proj(ctx, pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m, sc.verify_rows)?;
+        self.proj(
+            ctx,
+            pass,
+            &[(&w.k, &sc.ak), (&w.v, &sc.av)],
+            &sc.xn,
+            xb,
+            m,
+            sc.verify_rows,
+        )?;
         pass.memory_barrier()?;
         k::attn_prep(
             ctx,
@@ -1855,34 +2773,24 @@ impl Qwen36Model {
         let scale = 1.0 / (d as f32).sqrt();
         let q = sc.qb.view(0, &[m, nq, d])?;
         let out = sc.attn.view(0, &[m, nq, d])?;
-        if m <= MAX_ROWS {
-            // Decode and verify rows through the decode kernel, row by row
-            // (a verify row then attends as a decode step would: the prompt
-            // kernel rounds in another order, and speculation parted from
-            // plain greedy decoding at near ties). The output gate folds into
-            // the split combine pass, bit-identical to `attn_gate`.
-            for r in 0..m {
-                if r > 0 {
-                    pass.memory_barrier()?;
-                }
-                let qr = sc.qb.view(r * nq * d, &[nq, d])?;
-                let qgr = sc.qg.view(r * nq * 2 * d, &[nq * 2 * d])?;
-                let yr = sc.y.view(r * nq * d, &[nq * d])?;
-                let or = sc.attn.view(r * nq * d, &[nq, d])?;
-                attn::sdpa_decode_split64_gated(
-                    ctx,
-                    pass,
-                    &qr,
-                    kc,
-                    vc,
-                    &qgr,
-                    &yr,
-                    &or,
-                    pos0 + r + 1,
-                    scale,
-                    (&sc.split_partials, &sc.split_stats),
-                )?;
-            }
+        if m <= sc.verify_rows {
+            // Decode and verify rows through the decode kernel (batched
+            // concurrently behind one barrier when scratch permits; bit-exact
+            // with per-row decode so speculation matches plain greedy).
+            attn::sdpa_decode_split64_gated_batch(
+                ctx,
+                pass,
+                &q,
+                kc,
+                vc,
+                &sc.qg,
+                &sc.y,
+                &out,
+                pos0,
+                m,
+                scale,
+                (&sc.split_partials, &sc.split_stats),
+            )?;
         } else {
             ensure!(
                 self.kv_format == KvFormat::Bf16,
@@ -1896,7 +2804,7 @@ impl Qwen36Model {
         }
         pass.memory_barrier()?;
         let xb = self.bf16_input(ctx, pass, sc, &sc.y, nq * d, m)?;
-        self.proj(ctx, pass, &[(&w.o, &sc.mix)], &sc.y, xb, m)?;
+        self.proj(ctx, pass, &[(&w.o, &sc.mix)], &sc.y, xb, m, sc.verify_rows)?;
         pass.memory_barrier()
     }
 
@@ -1933,12 +2841,20 @@ impl Qwen36Model {
         let cfg = &self.cfg;
         let ff = cfg.ff_dense;
         let xb = self.bf16_input(ctx, pass, sc, &sc.xn, cfg.hidden, m)?;
-        self.proj(ctx, pass, &[(gate, &sc.sfg), (up, &sc.sfu)], &sc.xn, xb, m)?;
+        self.proj(
+            ctx,
+            pass,
+            &[(gate, &sc.sfg), (up, &sc.sfu)],
+            &sc.xn,
+            xb,
+            m,
+            sc.verify_rows,
+        )?;
         pass.memory_barrier()?;
         g::swiglu(ctx, pass, &sc.sfg, &sc.sfu, &sc.sfm, m * ff, 0.0)?;
         pass.memory_barrier()?;
         let xb = self.bf16_input(ctx, pass, sc, &sc.sfm, ff, m)?;
-        self.proj(ctx, pass, &[(down, &sc.sout)], &sc.sfm, xb, m)?;
+        self.proj(ctx, pass, &[(down, &sc.sout)], &sc.sfm, xb, m, sc.verify_rows)?;
         pass.memory_barrier()?;
         match next_norm {
             Some(w) => k::residual_norm(
@@ -1976,9 +2892,9 @@ impl Qwen36Model {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("a MoE step without the MoE scratch"))?;
         let xb = self.bf16_input(ctx, pass, sc, &sc.xn, cfg.hidden, m)?;
-        if m <= MAX_ROWS {
+        if m <= sc.verify_rows {
             let sets = [(&f.router, &sc.rlogits), (&f.sh_gate_inp, &sc.shg)];
-            g::gemv_sets(ctx, pass, &sets, &sc.xn, m)?;
+            gemv_sets_chunked(ctx, pass, &sets, &sc.xn, m)?;
         } else {
             k::router_logits(
                 ctx,
@@ -1998,6 +2914,7 @@ impl Qwen36Model {
             &sc.xn,
             xb,
             m,
+            sc.verify_rows,
         )?;
         pass.memory_barrier()?;
         if cfg.n_expert == 256 && used == 8 {
@@ -2007,11 +2924,19 @@ impl Qwen36Model {
         }
         g::swiglu(ctx, pass, &sc.sfg, &sc.sfu, &sc.sfm, m * cfg.ff_shared, 0.0)?;
         pass.memory_barrier()?;
-        if m > MAX_ROWS {
+        if m > sc.verify_rows {
             // A prompt run: the gated shared expert, then the routed experts
             // grouped by expert on the matrix units add their sum to it.
             let xb = self.bf16_input(ctx, pass, sc, &sc.sfm, cfg.ff_shared, m)?;
-            self.proj(ctx, pass, &[(&f.sh_down, &sc.sout)], &sc.sfm, xb, m)?;
+            self.proj(
+                ctx,
+                pass,
+                &[(&f.sh_down, &sc.sout)],
+                &sc.sfm,
+                xb,
+                m,
+                sc.verify_rows,
+            )?;
             pass.memory_barrier()?;
             k::shared_gate(ctx, pass, &sc.sout, &sc.shg, &sc.moe_out, m, cfg.hidden)?;
             pass.memory_barrier()?;
@@ -2066,7 +2991,15 @@ impl Qwen36Model {
             used,
         )?;
         let xb = self.bf16_input(ctx, pass, sc, &sc.sfm, cfg.ff_shared, m)?;
-        self.proj(ctx, pass, &[(&f.sh_down, &sc.sout)], &sc.sfm, xb, m)?;
+        self.proj(
+            ctx,
+            pass,
+            &[(&f.sh_down, &sc.sout)],
+            &sc.sfm,
+            xb,
+            m,
+            sc.verify_rows,
+        )?;
         pass.memory_barrier()?;
         k::moe_down(
             ctx,
