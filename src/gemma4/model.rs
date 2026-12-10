@@ -121,6 +121,12 @@ struct MoeLayerW {
     pre_ffw_norm_2: Tensor,
     gate_up_exps: QWeight,
     down_exps: QWeight,
+    /// Expert-cache slot table (`U32 [n_expert]`) when streaming experts from
+    /// SSD (`None` when all experts are resident in GPU memory).
+    slot_of: Option<Tensor>,
+    /// Number of expert slots present in `gate_up_exps` / `down_exps`
+    /// (`cfg.n_expert` when resident, bucket `n_slots` when streaming).
+    n_slots: usize,
     down_scale: Tensor,
     post_ffw_norm_2: Tensor,
 }
@@ -137,22 +143,22 @@ struct PleGlobalW {
     proj_norm: Tensor,
 }
 
-struct LayerW {
+pub(super) struct LayerW {
     attn_norm: Tensor,
-    q: QWeight,
+    pub(super) q: QWeight,
     /// None when `!cfg.has_kv(il)` (shared KV layer).
-    k: Option<QWeight>,
+    pub(super) k: Option<QWeight>,
     /// None when V is the K projection (`attention_k_eq_v`) or shared KV layer.
-    v: Option<QWeight>,
-    o: QWeight,
+    pub(super) v: Option<QWeight>,
+    pub(super) o: QWeight,
     q_norm: Tensor,
     /// None when `!cfg.has_kv(il)`.
     k_norm: Option<Tensor>,
     post_attn_norm: Tensor,
     ffn_norm: Tensor,
-    gate: QWeight,
-    up: QWeight,
-    down: QWeight,
+    pub(super) gate: QWeight,
+    pub(super) up: QWeight,
+    pub(super) down: QWeight,
     moe: Option<MoeLayerW>,
     post_ffw_norm: Tensor,
     ple: Option<PleLayerW>,
@@ -164,7 +170,7 @@ pub struct Gemma4Model {
     pub cfg: Config,
     pub gguf: Gguf,
     mapped: Mapped,
-    layers: Vec<LayerW>,
+    pub(super) layers: Vec<LayerW>,
     /// The token embedding, also the LM head (tied).
     embed: QWeight,
     /// Per-layer embedding global weights (E4B / E2B).
@@ -210,6 +216,19 @@ pub struct Gemma4Model {
     /// What the session store keeps free for the request's session under a
     /// fitted `--memory-limit-gb`: the session's peak at the fitted context.
     pub acquire_reserve: Option<u64>,
+    /// Optional SSD expert cache for low-RAM machines whose memory limit cannot
+    /// hold all routed experts resident.
+    pub(crate) expert_cache: Option<crate::qwen4exp::expert_cache::ExpertCache>,
+    /// Optional H16/H17 ANE prefill accelerator for dense GeGLU and attention
+    /// projections on Linux non-matrix-unit Apple Silicon GPUs.
+    #[cfg(target_os = "linux")]
+    pub(crate) ane: Option<super::ane_prefill::Gemma4AnePrefill>,
+}
+
+/// Returns true for routed expert weight tensors that can be streamed from SSD
+/// through an [`crate::qwen4exp::expert_cache::ExpertCache`].
+pub(crate) fn is_routed_expert_tensor(name: &str) -> bool {
+    name.ends_with(".ffn_gate_up_exps.weight") || name.ends_with(".ffn_down_exps.weight")
 }
 
 impl Gemma4Model {
@@ -258,6 +277,15 @@ impl Gemma4Model {
         path: &Path,
         lock: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
+        Self::load_locked_with_mapped(ctx, path, lock, false)
+    }
+
+    pub(crate) fn load_locked_with_mapped(
+        ctx: &MetalContext,
+        path: &Path,
+        lock: impl FnOnce() -> Result<()>,
+        skip_routed_experts: bool,
+    ) -> Result<Self> {
         lock()?;
         let gguf = Gguf::open(path)?;
         let cfg = Config::from_gguf(&gguf)?;
@@ -266,9 +294,19 @@ impl Gemma4Model {
             "an untied output.weight (lily ties the head to token_embd as Gemma does)"
         );
         super::schema::validate_gguf(&super::schema::target(&cfg), &gguf)?;
-        let mapped = Mapped::map(ctx, &gguf)?;
+        let mapped = if skip_routed_experts && cfg.is_moe() {
+            Mapped::map_only(ctx, &gguf, |t| !is_routed_expert_tensor(&t.name))?
+        } else {
+            Mapped::map(ctx, &gguf)?
+        };
         let h = cfg.hidden;
         let ones_scale = Tensor::from_f32(ctx, &[1.0], &[1])?;
+        // Placeholder tiny 1-byte tensor used only when `skip_routed_experts` is
+        // true; replaced with the ExpertCache slab views before any pass runs.
+        let placeholder_q = |ty: crate::gguf::GgmlType, cols: usize| -> Result<QWeight> {
+            let t = Tensor::zeros(ctx, &[1], DType::I8)?;
+            Ok(QWeight { t, ty, cols, rows: 0, row_bytes: 0 })
+        };
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
             let n = |s: &str| format!("blk.{il}.{s}");
@@ -294,6 +332,16 @@ impl Gemma4Model {
                 (None, None, None)
             };
             let moe = if cfg.is_moe() {
+                let (gate_up_exps, down_exps) = if skip_routed_experts {
+                    let gu_info = gguf.require(&n("ffn_gate_up_exps.weight"))?;
+                    let dn_info = gguf.require(&n("ffn_down_exps.weight"))?;
+                    (
+                        placeholder_q(gu_info.ty, gu_info.row_len())?,
+                        placeholder_q(dn_info.ty, dn_info.row_len())?,
+                    )
+                } else {
+                    (q("ffn_gate_up_exps.weight")?, q("ffn_down_exps.weight")?)
+                };
                 Some(MoeLayerW {
                     post_ffw_norm_1: f("post_ffw_norm_1.weight", h)?,
                     router: q("ffn_gate_inp.weight")?,
@@ -304,8 +352,10 @@ impl Gemma4Model {
                         Tensor::from_f32(ctx, &w, &[h])?
                     },
                     pre_ffw_norm_2: f("pre_ffw_norm_2.weight", h)?,
-                    gate_up_exps: q("ffn_gate_up_exps.weight")?,
-                    down_exps: q("ffn_down_exps.weight")?,
+                    gate_up_exps,
+                    down_exps,
+                    slot_of: None,
+                    n_slots: cfg.n_expert,
                     down_scale: f("ffn_down_exps.scale", cfg.n_expert)?,
                     post_ffw_norm_2: f("post_ffw_norm_2.weight", h)?,
                 })
@@ -391,7 +441,43 @@ impl Gemma4Model {
             q8x,
             q8x_experts,
             xh_experts: !ctx.g16(),
+            expert_cache: None,
+            #[cfg(target_os = "linux")]
+            ane: None,
         })
+    }
+
+    /// Kernel-side ANE memory held outside Vulkan's `current_allocated()`.
+    pub fn ane_non_vulkan_bytes(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            self.ane.as_ref().map_or(0, |a| a.non_vulkan_resident_bytes())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
+    /// Attaches a running GGUF [`crate::qwen4exp::expert_cache::ExpertCache`]
+    /// and binds every MoE layer's `gate_up_exps` / `down_exps` views and
+    /// `slot_of` tables to its bucket slabs.
+    pub(crate) fn attach_expert_cache(
+        &mut self,
+        cache: crate::qwen4exp::expert_cache::ExpertCache,
+    ) -> Result<()> {
+        for (il, l) in self.layers.iter_mut().enumerate() {
+            let Some(mw) = l.moe.as_mut() else {
+                continue;
+            };
+            let (gu, dn, slot_of, n_slots) = cache.gguf_fused_layer_weights(il)?;
+            mw.gate_up_exps = gu;
+            mw.down_exps = dn;
+            mw.slot_of = Some(slot_of);
+            mw.n_slots = n_slots;
+        }
+        self.expert_cache = Some(cache);
+        Ok(())
     }
 
     /// Whether a vision tower is loaded on a model that runs non-causal SWA
@@ -642,6 +728,8 @@ impl Gemma4State {
 struct MoeScratch {
     rlogits: Tensor,
     sel: Tensor,
+    /// Expert-cache remapped slot ids (`U32 [verify_rows * n_expert_used]`).
+    slots: Tensor,
     rw: Tensor,
     emid: Tensor,
     /// A step's expert input (n2) and mid as f16 (the IQ2_XXS gate/up's
@@ -800,6 +888,11 @@ impl Scratch {
             Some(MoeScratch {
                 rlogits: f(m * cfg.n_expert)?,
                 sel: Tensor::zeros(ctx, &[m * cfg.n_expert_used], DType::U32)?,
+                slots: Tensor::zeros(
+                    ctx,
+                    &[verify_rows * cfg.n_expert_used],
+                    DType::U32,
+                )?,
                 rw: f(m * cfg.n_expert_used)?,
                 emid: f(verify_rows * cfg.n_expert_used * cfg.ff_expert)?,
                 n2h: Tensor::zeros(ctx, &[verify_rows * h], DType::F16)?,
@@ -1138,30 +1231,65 @@ impl Gemma4Model {
         tail: impl FnOnce(&ComputePass<'_>) -> Result<()>,
     ) -> Result<()> {
         let n = self.cfg.n_layer;
+        if let Some(cache) = &self.expert_cache {
+            cache.link().set_position((m <= sc.verify_rows).then_some(st.pos));
+        }
         if m <= sc.verify_rows {
             let pass = self.begin(ctx)?;
-            self.encode_layers_ext(
-                ctx,
-                &pass,
-                st,
-                sc,
-                &sc.tokens,
-                ple_tokens,
-                soft,
-                m,
-                logits,
-                0..n,
-                non_causal_k_max,
-            )?;
-            tail(&pass)?;
-            return pass.commit_wait();
+            let first_seq = self.expert_cache.as_ref().map(|c| c.link().last_seq() + 1);
+            let res = (|| -> Result<()> {
+                self.encode_layers_ext(
+                    ctx,
+                    &pass,
+                    st,
+                    sc,
+                    &sc.tokens,
+                    ple_tokens,
+                    soft,
+                    m,
+                    logits,
+                    0..n,
+                    non_causal_k_max,
+                )?;
+                tail(&pass)?;
+                Ok(())
+            })();
+            let queued = first_seq
+                .and_then(|s| self.expert_cache.as_ref()?.link().queued_since(s));
+            res?;
+            let pending = pass.commit()?;
+            if let Some(q) = queued {
+                q.keep();
+            }
+            return pending.wait();
         }
         let mut pending: std::collections::VecDeque<crate::metal::PendingPass<'_>> =
             std::collections::VecDeque::new();
         let mut tail = Some(tail);
+        #[cfg(target_os = "linux")]
+        if let Some(ane) = &self.ane
+            && m >= ane.min_rows
+        {
+            return self.run_rows_ext_ane(
+                ctx,
+                ane,
+                st,
+                sc,
+                m,
+                logits,
+                ple_tokens,
+                soft,
+                non_causal_k_max,
+                tail.take().expect("tail runs once"),
+            );
+        }
         for il in 0..n {
             let pass = self.begin(ctx)?;
-            self.encode_layers_ext(
+            if self.expert_cache.is_some() {
+                pass.gate_host_waits();
+            }
+            let first_seq = self.expert_cache.as_ref().map(|c| c.link().last_seq() + 1);
+            let res = self.encode_layers_ext(
                 ctx,
                 &pass,
                 st,
@@ -1173,15 +1301,26 @@ impl Gemma4Model {
                 logits,
                 il..il + 1,
                 non_causal_k_max,
-            )?;
+            );
+            let queued = first_seq
+                .and_then(|s| self.expert_cache.as_ref()?.link().queued_since(s));
+            res?;
             while pending.len() >= 2 {
                 pending.pop_front().expect("in flight").wait()?;
             }
             if il + 1 == n {
                 (tail.take().expect("tail runs once"))(&pass)?;
-                pass.commit_wait()?;
+                let p = pass.commit()?;
+                if let Some(q) = queued {
+                    q.keep();
+                }
+                p.wait()?;
             } else {
-                pending.push_back(pass.commit()?);
+                let p = pass.commit()?;
+                if let Some(q) = queued {
+                    q.keep();
+                }
+                pending.push_back(p);
             }
         }
         for p in pending {
@@ -1556,40 +1695,86 @@ impl Gemma4Model {
                 xh.then_some(&ms.n2h),
             )?;
             pass.memory_barrier()?;
-            self.proj_q8(
-                ctx,
-                pass,
-                sc,
-                &[(&l.gate, &sc.g), (&l.up, &sc.u)],
-                &sc.n1,
-                m,
-                pre,
-            )?;
-            // Prompt runs share `sc.xb` across `proj_q8` / `proj` when
-            // `gemm_bx_takes` converts the input to bfloat16; finish reading
-            // `sc.xb` in gate/up before the router projection overwrites it.
-            if m > MAX_ROWS || (self.q8x && mw.router.ty == crate::gguf::GgmlType::Q5K) {
+            // When streaming experts from SSD, run the tiny router projection
+            // first and signal `routed` immediately so the host SSD read threads
+            // fetch missed experts in parallel while the GPU executes the dense
+            // GeGLU MLP (`gate`, `up`, `geglu`, `down`).
+            let cached_seq = if let Some(cache) = &self.expert_cache
+                && mw.slot_of.is_some()
+            {
+                self.proj(ctx, pass, sc, &[(&mw.router, &ms.rlogits)], &sc.t, m)?;
                 pass.memory_barrier()?;
+                g4::router(
+                    ctx,
+                    pass,
+                    &ms.rlogits,
+                    &mw.down_scale,
+                    &ms.sel,
+                    &ms.rw,
+                    m,
+                    cfg.n_expert,
+                    cfg.n_expert_used,
+                )?;
+                let link = cache.link();
+                let seq = link.enqueue(il, &ms.sel, m * cfg.n_expert_used);
+                pass.signal_event(&link.routed, seq)?;
+                self.proj_q8(
+                    ctx,
+                    pass,
+                    sc,
+                    &[(&l.gate, &sc.g), (&l.up, &sc.u)],
+                    &sc.n1,
+                    m,
+                    pre,
+                )?;
+                pass.memory_barrier()?;
+                g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff)?;
+                pass.memory_barrier()?;
+                self.proj(ctx, pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
+                Some((link, seq))
+            } else {
+                self.proj_q8(
+                    ctx,
+                    pass,
+                    sc,
+                    &[(&l.gate, &sc.g), (&l.up, &sc.u)],
+                    &sc.n1,
+                    m,
+                    pre,
+                )?;
+                // Prompt runs share `sc.xb` across `proj_q8` / `proj` when
+                // `gemm_bx_takes` converts the input to bfloat16; finish reading
+                // `sc.xb` in gate/up before the router projection overwrites it.
+                if m > MAX_ROWS
+                    || (self.q8x && mw.router.ty == crate::gguf::GgmlType::Q5K)
+                {
+                    pass.memory_barrier()?;
+                }
+                self.proj(ctx, pass, sc, &[(&mw.router, &ms.rlogits)], &sc.t, m)?;
+                pass.memory_barrier()?;
+                g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff)?;
+                g4::router(
+                    ctx,
+                    pass,
+                    &ms.rlogits,
+                    &mw.down_scale,
+                    &ms.sel,
+                    &ms.rw,
+                    m,
+                    cfg.n_expert,
+                    cfg.n_expert_used,
+                )?;
+                pass.memory_barrier()?;
+                self.proj(ctx, pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
+                None
+            };
+            if let Some((link, seq)) = cached_seq {
+                pass.wait_event(&link.ready, seq)?;
             }
-            self.proj(ctx, pass, sc, &[(&mw.router, &ms.rlogits)], &sc.t, m)?;
-            pass.memory_barrier()?;
-            g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff)?;
-            g4::router(
-                ctx,
-                pass,
-                &ms.rlogits,
-                &mw.down_scale,
-                &ms.sel,
-                &ms.rw,
-                m,
-                cfg.n_expert,
-                cfg.n_expert_used,
-            )?;
-            pass.memory_barrier()?;
-            self.proj(ctx, pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
             if m > sc.verify_rows {
-                // A prompt run: grouped by expert on the matrix units.
-                g4::moe_grouped(
+                // A prompt run: grouped by expert on the matrix units (or SGEMM).
+                let slot_arg = mw.slot_of.as_ref().map(|t| (t, mw.n_slots));
+                g4::moe_grouped_slotted(
                     ctx,
                     pass,
                     &mw.gate_up_exps,
@@ -1600,62 +1785,79 @@ impl Gemma4Model {
                     &ms.rw,
                     &sc.m2,
                     &ms.moe_group,
+                    slot_arg,
                     m,
                     cfg.n_expert_used,
                     cfg.n_expert,
                 )?;
-            } else if xh {
-                g4::moe_gate_up_xh(
-                    ctx,
-                    pass,
-                    &mw.gate_up_exps,
-                    cfg.ff_expert,
-                    &ms.n2h,
-                    &ms.sel,
-                    &ms.emid,
-                    &ms.emid_h,
-                    m,
-                    cfg.n_expert_used,
-                )?;
-                pass.memory_barrier()?;
-                g4::moe_down_xh(
-                    ctx,
-                    pass,
-                    &mw.down_exps,
-                    h,
-                    &ms.emid_h,
-                    &ms.sel,
-                    &ms.rw,
-                    &sc.m2,
-                    m,
-                    cfg.n_expert_used,
-                )?;
             } else {
-                g4::moe_gate_up_q8x(
-                    ctx,
-                    pass,
-                    &mw.gate_up_exps,
-                    cfg.ff_expert,
-                    &sc.n2,
-                    &ms.sel,
-                    &ms.emid,
-                    m,
-                    cfg.n_expert_used,
-                    q8e,
-                )?;
-                pass.memory_barrier()?;
-                g4::moe_down(
-                    ctx,
-                    pass,
-                    &mw.down_exps,
-                    h,
-                    &ms.emid,
-                    &ms.sel,
-                    &ms.rw,
-                    &sc.m2,
-                    m,
-                    cfg.n_expert_used,
-                )?;
+                let sel_eff = if let Some(slot_of) = &mw.slot_of {
+                    crate::kernels::moe::moe_remap_slots(
+                        ctx,
+                        pass,
+                        &ms.sel,
+                        slot_of,
+                        &ms.slots,
+                        m * cfg.n_expert_used,
+                    )?;
+                    pass.memory_barrier()?;
+                    &ms.slots
+                } else {
+                    &ms.sel
+                };
+                if xh {
+                    g4::moe_gate_up_xh(
+                        ctx,
+                        pass,
+                        &mw.gate_up_exps,
+                        cfg.ff_expert,
+                        &ms.n2h,
+                        sel_eff,
+                        &ms.emid,
+                        &ms.emid_h,
+                        m,
+                        cfg.n_expert_used,
+                    )?;
+                    pass.memory_barrier()?;
+                    g4::moe_down_xh(
+                        ctx,
+                        pass,
+                        &mw.down_exps,
+                        h,
+                        &ms.emid_h,
+                        sel_eff,
+                        &ms.rw,
+                        &sc.m2,
+                        m,
+                        cfg.n_expert_used,
+                    )?;
+                } else {
+                    g4::moe_gate_up_q8x(
+                        ctx,
+                        pass,
+                        &mw.gate_up_exps,
+                        cfg.ff_expert,
+                        &sc.n2,
+                        sel_eff,
+                        &ms.emid,
+                        m,
+                        cfg.n_expert_used,
+                        q8e,
+                    )?;
+                    pass.memory_barrier()?;
+                    g4::moe_down(
+                        ctx,
+                        pass,
+                        &mw.down_exps,
+                        h,
+                        &ms.emid,
+                        sel_eff,
+                        &ms.rw,
+                        &sc.m2,
+                        m,
+                        cfg.n_expert_used,
+                    )?;
+                }
             }
             pass.memory_barrier()?;
             // The FFN's end, with the next layer's input norm (or the head's).
@@ -1748,6 +1950,686 @@ impl Gemma4Model {
                 )?;
                 pass.memory_barrier()
             }
+        }
+    }
+
+    /// Runs a prompt prefill chunk (`m > sc.verify_rows && m >= ane.min_rows`)
+    /// with Linux H16/H17 ANE offloading of dense GeGLU MLPs (overlapping GPU
+    /// routed MoE and SSD expert reads) and attention Q/K/O projections.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_rows_ext_ane<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        ane: &super::ane_prefill::Gemma4AnePrefill,
+        st: &Gemma4State,
+        sc: &Scratch,
+        m: usize,
+        logits: Logits,
+        ple_tokens: Option<&Tensor>,
+        soft: Option<(&Tensor, &Tensor, usize)>,
+        non_causal_k_max: usize,
+        tail: impl FnOnce(&ComputePass<'a>) -> Result<()>,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let n = cfg.n_layer;
+        let pos0 = st.pos;
+        ensure!((1..=sc.rows).contains(&m), "step of {m} rows");
+        ensure!(logits != Logits::All || m <= sc.verify_rows, "logits of {m} rows");
+        ensure!(
+            pos0 + m <= st.capacity,
+            "state capacity {} for position {}",
+            st.capacity,
+            pos0 + m
+        );
+
+        let gated = self.expert_cache.is_some();
+        let begin_pass = |c: &'a MetalContext| -> Result<ComputePass<'a>> {
+            let p = self.begin(c)?;
+            if gated {
+                p.gate_host_waits();
+            }
+            Ok(p)
+        };
+        let mut ring =
+            crate::ane_ffn::PendingRing::new(crate::ane_ffn::DEFAULT_PENDING_RING);
+        let mut pass = begin_pass(ctx)?;
+
+        // Embed + optional multimodal soft scatter + optional PLE + layer 0 norm.
+        g4::embed(
+            ctx,
+            &pass,
+            &self.embed,
+            &sc.tokens,
+            &sc.x,
+            m,
+            (cfg.hidden as f32).sqrt(),
+        )?;
+        if let Some((soft_f32, dst_rows, n_soft)) = soft
+            && n_soft > 0
+        {
+            pass.memory_barrier()?;
+            g4::scatter_soft(
+                ctx,
+                &pass,
+                soft_f32,
+                dst_rows,
+                &sc.x,
+                cfg.hidden,
+                n_soft,
+            )?;
+        }
+        pass.memory_barrier()?;
+        if let (Some(ple_w), Some(ple_sc)) = (&self.ple, &sc.ple) {
+            let pt = ple_tokens.unwrap_or(&sc.tokens);
+            let tok_scale = (cfg.ple_dim as f32).sqrt() / std::f32::consts::SQRT_2;
+            g4::embed(ctx, &pass, &ple_w.tok_embd, pt, &ple_sc.tok, m, tok_scale)?;
+            self.proj(ctx, &pass, sc, &[(&ple_w.model_proj, &ple_sc.proj)], &sc.x, m)?;
+            pass.memory_barrier()?;
+            g4::ple_combine(
+                ctx,
+                &pass,
+                &ple_sc.proj,
+                &ple_sc.tok,
+                &ple_w.proj_norm,
+                &ple_sc.ple,
+                cfg.n_layer,
+                cfg.ple_dim,
+                m,
+                cfg.rms_eps * cfg.hidden as f32,
+            )?;
+            pass.memory_barrier()?;
+        }
+        g4::rmsnorm_q8x(
+            ctx,
+            &pass,
+            &sc.x,
+            &self.layers[0].attn_norm,
+            &sc.h,
+            m,
+            cfg.hidden,
+            cfg.rms_eps,
+            None,
+        )?;
+        pass.memory_barrier()?;
+
+        for il in 0..n {
+            let (next_pass, queued) = self.encode_layer_ane(
+                ctx,
+                ane,
+                pass,
+                &mut ring,
+                &begin_pass,
+                st,
+                sc,
+                il,
+                m,
+                non_causal_k_max,
+            )?;
+            pass = next_pass;
+            if il + 1 < n {
+                ring.push(pass.commit()?)?;
+                if let Some(q) = queued {
+                    q.keep();
+                }
+                pass = begin_pass(ctx)?;
+            } else {
+                g4::copy(ctx, &pass, &sc.h_row(m - 1, cfg.hidden)?, &st.h_last, cfg.hidden)?;
+                self.encode_head(ctx, &pass, sc, m, logits)?;
+                tail(&pass)?;
+                ring.push(pass.commit()?)?;
+                if let Some(q) = queued {
+                    q.keep();
+                }
+                return ring.wait_all();
+            }
+        }
+        ring.wait_all()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn encode_layer_ane<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        ane: &super::ane_prefill::Gemma4AnePrefill,
+        mut pass: ComputePass<'a>,
+        ring: &mut crate::ane_ffn::PendingRing<'a>,
+        begin_pass: &impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        st: &Gemma4State,
+        sc: &Scratch,
+        il: usize,
+        m: usize,
+        non_causal_k_max: usize,
+    ) -> Result<(ComputePass<'a>, Option<crate::qwen4exp::expert_cache::QueuedRequests>)> {
+        let cfg = &self.cfg;
+        let l = &self.layers[il];
+        let kv_il = cfg.kv_source[il];
+        let c = &st.layers[kv_il];
+        let k_norm = self.layers[kv_il].k_norm.as_ref().expect("kv source has k_norm");
+        let (h, eps) = (cfg.hidden, cfg.rms_eps);
+        let pos0 = st.pos;
+        let kw = cfg.kv_width(il);
+        let (qw, d) = (cfg.q_width(il), cfg.head_dim_of(il));
+        let a = AttnShape {
+            head_dim: d,
+            heads: cfg.n_head,
+            kv_heads: cfg.n_head_kv[il],
+            ring: c.slots,
+            window: if c.swa { cfg.window } else { 0 },
+            k_cache: &c.k,
+            v_cache: &c.v,
+            k_rot: cfg.k_rot[il],
+            k_norm,
+        };
+        let layer_k_max = if c.swa { non_causal_k_max } else { 0 };
+        let turn = ATTN_ROWS;
+
+        // 1. Attention Q/K/V projections (ANE + concurrent GPU V or K overlap).
+        if cfg.has_kv(il) {
+            let k_w = l.k.as_ref().expect("kv layer has k");
+            if ane.has_qk(il) {
+                let fused_k = ane.qk_is_fused_k(il) && l.v.is_some();
+                if fused_k {
+                    let v_w = l.v.as_ref().expect("fused_k implies v");
+                    pass = ane.run_qk(
+                        ctx,
+                        pass,
+                        ring,
+                        begin_pass,
+                        il,
+                        &sc.h,
+                        &sc.q,
+                        Some(&sc.kv),
+                        qw,
+                        kw,
+                        m,
+                        |p, sub, _| {
+                            if sub == 0 {
+                                self.proj(ctx, p, sc, &[(v_w, &sc.vraw)], &sc.h, m)?;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                } else {
+                    // Global layer (k == v) or unfused: ANE computes Q while GPU
+                    // computes K (and V if present).
+                    pass = ane.run_qk(
+                        ctx,
+                        pass,
+                        ring,
+                        begin_pass,
+                        il,
+                        &sc.h,
+                        &sc.q,
+                        None,
+                        qw,
+                        kw,
+                        m,
+                        |p, sub, _| {
+                            if sub == 0 {
+                                match &l.v {
+                                    Some(v_w) => self.proj(
+                                        ctx,
+                                        p,
+                                        sc,
+                                        &[(k_w, &sc.kv), (v_w, &sc.vraw)],
+                                        &sc.h,
+                                        m,
+                                    )?,
+                                    None => self.proj(
+                                        ctx,
+                                        p,
+                                        sc,
+                                        &[(k_w, &sc.kv)],
+                                        &sc.h,
+                                        m,
+                                    )?,
+                                }
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
+            } else {
+                match &l.v {
+                    Some(v) => self.proj(
+                        ctx,
+                        &pass,
+                        sc,
+                        &[(&l.q, &sc.q), (k_w, &sc.kv), (v, &sc.vraw)],
+                        &sc.h,
+                        m,
+                    )?,
+                    None => self.proj(
+                        ctx,
+                        &pass,
+                        sc,
+                        &[(&l.q, &sc.q), (k_w, &sc.kv)],
+                        &sc.h,
+                        m,
+                    )?,
+                }
+                pass.memory_barrier()?;
+            }
+
+            if layer_k_max > 0 {
+                let q_all = sc.q.view(0, &[m * qw])?;
+                let qo_all = sc.qo.view(0, &[m * qw])?;
+                let k_all = sc.kv.view(0, &[m * kw])?;
+                let v_all =
+                    if l.v.is_some() { sc.vraw.view(0, &[m * kw])? } else { k_all.clone() };
+                g4::qkv(
+                    ctx,
+                    &pass,
+                    &a,
+                    &q_all,
+                    &k_all,
+                    &v_all,
+                    kw,
+                    0,
+                    &l.q_norm,
+                    k_norm,
+                    (!c.swa).then_some(&self.rope_freqs),
+                    &qo_all,
+                    pos0,
+                    m,
+                    cfg.rope_base_of(il),
+                    eps,
+                )?;
+                pass.memory_barrier()?;
+                for off in (0..m).step_by(turn) {
+                    let n = turn.min(m - off);
+                    let qo = sc.qo.view(off * qw, &[n * qw])?;
+                    let heads = sc.heads.view(off * qw, &[n * qw])?;
+                    g4::attention_q8x_kmax(
+                        ctx,
+                        &pass,
+                        &a,
+                        &qo,
+                        &sc.partial,
+                        &heads,
+                        pos0 + off,
+                        n,
+                        sc.verify_rows,
+                        None,
+                        layer_k_max,
+                    )?;
+                    pass.memory_barrier()?;
+                }
+            } else {
+                for off in (0..m).step_by(turn) {
+                    let n = turn.min(m - off);
+                    let rows = |t: &Tensor, w: usize| t.view(off * w, &[n * w]);
+                    let (q, qo, heads) =
+                        (rows(&sc.q, qw)?, rows(&sc.qo, qw)?, rows(&sc.heads, qw)?);
+                    let k_raw = rows(&sc.kv, kw)?;
+                    let v_raw =
+                        if l.v.is_some() { rows(&sc.vraw, kw)? } else { k_raw.clone() };
+                    g4::qkv(
+                        ctx,
+                        &pass,
+                        &a,
+                        &q,
+                        &k_raw,
+                        &v_raw,
+                        kw,
+                        0,
+                        &l.q_norm,
+                        k_norm,
+                        (!c.swa).then_some(&self.rope_freqs),
+                        &qo,
+                        pos0 + off,
+                        n,
+                        cfg.rope_base_of(il),
+                        eps,
+                    )?;
+                    pass.memory_barrier()?;
+                    g4::attention_q8x(
+                        ctx,
+                        &pass,
+                        &a,
+                        &qo,
+                        &sc.partial,
+                        &heads,
+                        pos0 + off,
+                        n,
+                        sc.verify_rows,
+                        None,
+                    )?;
+                    pass.memory_barrier()?;
+                }
+            }
+        } else {
+            if ane.has_qk(il) {
+                pass = ane.run_qk(
+                    ctx,
+                    pass,
+                    ring,
+                    begin_pass,
+                    il,
+                    &sc.h,
+                    &sc.q,
+                    None,
+                    qw,
+                    kw,
+                    m,
+                    |_, _, _| Ok(()),
+                )?;
+            } else {
+                self.proj(ctx, &pass, sc, &[(&l.q, &sc.q)], &sc.h, m)?;
+                pass.memory_barrier()?;
+            }
+            let q_all = sc.q.view(0, &[m * qw])?;
+            let qo_all = sc.qo.view(0, &[m * qw])?;
+            g4::qkv_queries_batch(
+                ctx,
+                &pass,
+                &a,
+                &q_all,
+                &l.q_norm,
+                (!c.swa).then_some(&self.rope_freqs),
+                &qo_all,
+                pos0,
+                m,
+                cfg.rope_base_of(il),
+                eps,
+            )?;
+            pass.memory_barrier()?;
+            for off in (0..m).step_by(turn) {
+                let n = turn.min(m - off);
+                let qo = sc.qo.view(off * qw, &[n * qw])?;
+                let heads = sc.heads.view(off * qw, &[n * qw])?;
+                g4::attention_q8x_kmax(
+                    ctx,
+                    &pass,
+                    &a,
+                    &qo,
+                    &sc.partial,
+                    &heads,
+                    pos0 + off,
+                    n,
+                    sc.verify_rows,
+                    None,
+                    layer_k_max,
+                )?;
+                pass.memory_barrier()?;
+            }
+        }
+
+        // 2. Attention output projection (75% ANE / 25% GPU row split).
+        if ane.has_o(il) {
+            pass = ane.run_o(
+                ctx,
+                pass,
+                ring,
+                begin_pass,
+                il,
+                &sc.heads,
+                &sc.attn,
+                m,
+                |p, start, srows| {
+                    let x_sub = sc.heads.view(start * qw, &[srows * qw])?;
+                    let y_sub = sc.attn.view(start * h, &[srows * h])?;
+                    self.proj(ctx, p, sc, &[(&l.o, &y_sub)], &x_sub, srows)
+                },
+            )?;
+        } else {
+            self.proj(ctx, &pass, sc, &[(&l.o, &sc.attn)], &sc.heads, m)?;
+            pass.memory_barrier()?;
+        }
+
+        // 3. FFN sublayer: MoE (overlapped ANE dense GeGLU + GPU routed MoE) or dense.
+        let next = self.layers.get(il + 1).map_or(&self.output_norm, |n| &n.attn_norm);
+        if let (Some(mw), Some(ms)) = (&l.moe, &sc.moe) {
+            g4::post_attn_q8x(
+                ctx,
+                &pass,
+                &sc.attn,
+                &l.post_attn_norm,
+                &sc.x,
+                &sc.r,
+                [&l.ffn_norm, &mw.pre_ffw_norm_2, &mw.router_w],
+                [&sc.n1, &sc.n2, &sc.t],
+                m,
+                h,
+                eps,
+                [None, None],
+                None,
+            )?;
+            pass.memory_barrier()?;
+
+            let mut queued: Option<crate::qwen4exp::expert_cache::QueuedRequests> = None;
+            if ane.has_dense_ffn(il) {
+                // Kick fused GeGLU MLP (`2816 -> 2112 -> 2816`) onto ANE so it
+                // runs 100% concurrently with GPU router, SSD expert reads, and
+                // `moe_grouped_slotted`.
+                let (p_moe, ffn_state) =
+                    ane.kick_dense_ffn(ctx, pass, ring, begin_pass, il, &sc.n1, m)?;
+                pass = p_moe;
+
+                self.proj(ctx, &pass, sc, &[(&mw.router, &ms.rlogits)], &sc.t, m)?;
+                pass.memory_barrier()?;
+                g4::router(
+                    ctx,
+                    &pass,
+                    &ms.rlogits,
+                    &mw.down_scale,
+                    &ms.sel,
+                    &ms.rw,
+                    m,
+                    cfg.n_expert,
+                    cfg.n_expert_used,
+                )?;
+                pass.memory_barrier()?;
+                if let Some(cache) = &self.expert_cache
+                    && mw.slot_of.is_some()
+                {
+                    let link = cache.link();
+                    let first_seq = link.last_seq() + 1;
+                    let seq = link.enqueue(il, &ms.sel, m * cfg.n_expert_used);
+                    queued = link.queued_since(first_seq);
+                    pass.signal_event(&link.routed, seq)?;
+                    pass.wait_event(&link.ready, seq)?;
+                }
+                let slot_arg = mw.slot_of.as_ref().map(|t| (t, mw.n_slots));
+                g4::moe_grouped_slotted(
+                    ctx,
+                    &pass,
+                    &mw.gate_up_exps,
+                    &mw.down_exps,
+                    cfg.ff_expert,
+                    &sc.n2,
+                    &ms.sel,
+                    &ms.rw,
+                    &sc.m2,
+                    &ms.moe_group,
+                    slot_arg,
+                    m,
+                    cfg.n_expert_used,
+                    cfg.n_expert,
+                )?;
+                let (first_cm, total_m) =
+                    ane.unpack_dense_ffn(ctx, &pass, il, &sc.m1, ffn_state)?;
+                if first_cm < total_m {
+                    // Commit the pass carrying `signal_event(routed)` /
+                    // `wait_event(ready)` and keep its queued request before
+                    // `run_dense_ffn_tail` starts new sub-chunk passes.
+                    ring.push(pass.commit()?)?;
+                    if let Some(q) = queued.take() {
+                        q.keep();
+                    }
+                    pass = begin_pass(ctx)?;
+                    pass = ane.run_dense_ffn_tail(
+                        ctx, pass, ring, begin_pass, il, &sc.n1, &sc.m1, first_cm, total_m,
+                    )?;
+                }
+            } else {
+                // Fallback for layers whose dense_ffn stayed on GPU.
+                self.proj(ctx, &pass, sc, &[(&mw.router, &ms.rlogits)], &sc.t, m)?;
+                pass.memory_barrier()?;
+                g4::router(
+                    ctx,
+                    &pass,
+                    &ms.rlogits,
+                    &mw.down_scale,
+                    &ms.sel,
+                    &ms.rw,
+                    m,
+                    cfg.n_expert,
+                    cfg.n_expert_used,
+                )?;
+                let cached_seq = if let Some(cache) = &self.expert_cache
+                    && mw.slot_of.is_some()
+                {
+                    let link = cache.link();
+                    let first_seq = link.last_seq() + 1;
+                    let seq = link.enqueue(il, &ms.sel, m * cfg.n_expert_used);
+                    queued = link.queued_since(first_seq);
+                    pass.signal_event(&link.routed, seq)?;
+                    Some((link, seq))
+                } else {
+                    pass.memory_barrier()?;
+                    None
+                };
+                self.proj(
+                    ctx,
+                    &pass,
+                    sc,
+                    &[(&l.gate, &sc.g), (&l.up, &sc.u)],
+                    &sc.n1,
+                    m,
+                )?;
+                pass.memory_barrier()?;
+                g4::geglu(ctx, &pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff)?;
+                pass.memory_barrier()?;
+                self.proj(ctx, &pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
+                if let Some((link, seq)) = cached_seq {
+                    pass.wait_event(&link.ready, seq)?;
+                }
+                let slot_arg = mw.slot_of.as_ref().map(|t| (t, mw.n_slots));
+                g4::moe_grouped_slotted(
+                    ctx,
+                    &pass,
+                    &mw.gate_up_exps,
+                    &mw.down_exps,
+                    cfg.ff_expert,
+                    &sc.n2,
+                    &ms.sel,
+                    &ms.rw,
+                    &sc.m2,
+                    &ms.moe_group,
+                    slot_arg,
+                    m,
+                    cfg.n_expert_used,
+                    cfg.n_expert,
+                )?;
+                pass.memory_barrier()?;
+            }
+
+            g4::ffn_out_q8x(
+                ctx,
+                &pass,
+                &sc.m1,
+                &sc.m2,
+                [&mw.post_ffw_norm_1, &mw.post_ffw_norm_2, &l.post_ffw_norm],
+                &sc.r,
+                &l.out_scale,
+                &sc.x,
+                Some((next, &sc.h)),
+                m,
+                h,
+                eps,
+                None,
+            )?;
+            pass.memory_barrier()?;
+            Ok((pass, queued))
+        } else {
+            g4::post_attn_dense(
+                ctx,
+                &pass,
+                &sc.attn,
+                &l.post_attn_norm,
+                &sc.x,
+                &sc.r,
+                &l.ffn_norm,
+                &sc.n1,
+                m,
+                h,
+                eps,
+            )?;
+            pass.memory_barrier()?;
+            if ane.has_dense_ffn(il) {
+                pass = ane.run_dense_ffn(
+                    ctx, pass, ring, begin_pass, il, &sc.n1, &sc.m1, m,
+                )?;
+            } else {
+                self.proj(
+                    ctx,
+                    &pass,
+                    sc,
+                    &[(&l.gate, &sc.g), (&l.up, &sc.u)],
+                    &sc.n1,
+                    m,
+                )?;
+                pass.memory_barrier()?;
+                g4::geglu(ctx, &pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff)?;
+                pass.memory_barrier()?;
+                self.proj(ctx, &pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
+                pass.memory_barrier()?;
+            }
+            if let (Some(ple_l), Some(ple_sc)) = (&l.ple, &sc.ple) {
+                g4::ffn_residual(
+                    ctx,
+                    &pass,
+                    &sc.m1,
+                    &l.post_ffw_norm,
+                    &sc.r,
+                    &sc.n2,
+                    m,
+                    h,
+                    eps,
+                )?;
+                pass.memory_barrier()?;
+                self.proj(ctx, &pass, sc, &[(&ple_l.inp_gate, &ple_sc.g)], &sc.n2, m)?;
+                pass.memory_barrier()?;
+                let ple_il =
+                    ple_sc.ple.view(il * m * cfg.ple_dim, &[m * cfg.ple_dim])?;
+                g4::ple_gate_mul(ctx, &pass, &ple_sc.g, &ple_il, m * cfg.ple_dim)?;
+                pass.memory_barrier()?;
+                self.proj(ctx, &pass, sc, &[(&ple_l.proj, &ple_sc.p)], &ple_sc.g, m)?;
+                pass.memory_barrier()?;
+                g4::ffn_out1(
+                    ctx,
+                    &pass,
+                    &ple_sc.p,
+                    &ple_l.post_norm,
+                    &sc.n2,
+                    &l.out_scale,
+                    &sc.x,
+                    Some((next, &sc.h)),
+                    m,
+                    h,
+                    eps,
+                )?;
+                pass.memory_barrier()?;
+            } else {
+                g4::ffn_out1(
+                    ctx,
+                    &pass,
+                    &sc.m1,
+                    &l.post_ffw_norm,
+                    &sc.r,
+                    &l.out_scale,
+                    &sc.x,
+                    Some((next, &sc.h)),
+                    m,
+                    h,
+                    eps,
+                )?;
+                pass.memory_barrier()?;
+            }
+            Ok((pass, None))
         }
     }
 

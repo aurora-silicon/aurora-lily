@@ -2561,7 +2561,8 @@ void main() {
     if (lane_t == 0u) {
         const float beta = arg_f32(10);
         const float lb = arg_f32(11);
-        const float sc = arg_u32(9) != 0u ? F32(arg(3)).v[e] : 1.0;
+        const uint sm = arg_u32(9);
+        const float sc = sm == 2u ? F32(arg(3)).v[rk] : (sm != 0u ? F32(arg(3)).v[e] : 1.0);
         if (j0 < ff) {
             const float g0 = ag0 * sc;
             const float u0 = au0 * sc;
@@ -2631,7 +2632,8 @@ void main() {
     if (lane_t == 0u) {
         const float beta = arg_f32(10);
         const float lb = arg_f32(11);
-        const float sc = arg_u32(9) != 0u ? F32(arg(3)).v[e] : 1.0;
+        const uint sm = arg_u32(9);
+        const float sc = sm == 2u ? F32(arg(3)).v[rk] : (sm != 0u ? F32(arg(3)).v[e] : 1.0);
         const float g0 = ag * sc;
         const float u0 = au * sc;
         const float a0 = beta * tanh(g0 / beta) / (1.0 + exp(-g0));
@@ -2689,7 +2691,8 @@ void main() {
     if (lane_t == 0u) {
         const float beta = arg_f32(10);
         const float lb = arg_f32(11);
-        const float sc = arg_u32(9) != 0u ? F32(arg(3)).v[e] : 1.0;
+        const uint sm = arg_u32(9);
+        const float sc = sm == 2u ? F32(arg(3)).v[rk] : (sm != 0u ? F32(arg(3)).v[e] : 1.0);
         const float g0 = ag0 * sc;
         const float u0 = au0 * sc;
         const float a0 = beta * tanh(g0 / beta) / (1.0 + exp(-g0));
@@ -2920,7 +2923,8 @@ void main() {
         const uint k = gl_LocalInvocationIndex;
         const uint e = U32(arg(2)).v[r * K_exp + k];
         float w = F32(arg(3)).v[r * K_exp + k];
-        if (has_scale != 0u) w *= F32(arg(4)).v[e];
+        if (has_scale == 2u) w *= F32(arg(4)).v[r * K_exp + k];
+        else if (has_scale != 0u) w *= F32(arg(4)).v[e];
         ds_exp[k] = e;
         ds_w[k] = w;
     }
@@ -3087,7 +3091,8 @@ void main() {
         const uint k = gl_LocalInvocationIndex;
         const uint e = U32(arg(2)).v[r * K_exp + k];
         float w = F32(arg(3)).v[r * K_exp + k];
-        if (has_scale != 0u) w *= F32(arg(4)).v[e];
+        if (has_scale == 2u) w *= F32(arg(4)).v[r * K_exp + k];
+        else if (has_scale != 0u) w *= F32(arg(4)).v[e];
         ds_exp[k] = e;
         ds_w[k] = w;
     }
@@ -8156,5 +8161,20 @@ void main() {
             wo_sconv4_epilogue(n0 + 1u, H, has_trace, has_res, conv_w, h_buf, y_buf, t_buf, r_buf, a1);
         }
     }
+}
+#endif
+
+// Remaps `n` expert ids through `slot_of` into `out_slots` and optionally
+// gathers per-assignment `gu_scale[e]` / `dn_scale[e]` for SSD-streamed MoE.
+#ifdef KERNEL_inkling2_moe_remap_scales
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint n = arg_u32(7);
+    if (i >= n) return;
+    const uint e = U32(arg(0)).v[i];
+    U32(arg(4)).v[i] = U32(arg(1)).v[e];
+    if (arg_u32(8) != 0u) F32(arg(5)).v[i] = F32(arg(2)).v[e];
+    if (arg_u32(9) != 0u) F32(arg(6)).v[i] = F32(arg(3)).v[e];
 }
 #endif

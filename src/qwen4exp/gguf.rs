@@ -2482,7 +2482,7 @@ pub fn load(
                 slab_bytes as f64 / GB,
                 trunk_exps as f64 / GB,
             );
-            let nocache = std::env::var("LILY_EXPERT_NOCACHE").is_ok_and(|v| v == "1");
+            let nocache = GgufExpertStore::resolve_nocache(memory_limit.is_some());
             if nocache {
                 store.set_nocache(true)?;
             }

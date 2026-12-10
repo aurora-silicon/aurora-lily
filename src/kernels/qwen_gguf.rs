@@ -1447,6 +1447,57 @@ pub fn moe_grouped_supports(gate: GgmlType, down: GgmlType) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Groups `pairs` routed expert ids in `sel` (`0..experts`) into `(slot_id,
+/// first_pair, count)` tiles of at most `cap` pairs, remapping each expert id
+/// through `slot_of[e]` into an expert-cache slab of `n_slots` slots.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_group_slots_raw(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sel: &Tensor,
+    pairs_out: &Tensor,
+    tiles_out: &Tensor,
+    tile_count_out: &Tensor,
+    slot_of: &Tensor,
+    pairs: usize,
+    experts: usize,
+    n_slots: usize,
+    cap: usize,
+) -> Result<()> {
+    ensure!(
+        slot_of.dtype() == DType::U32 && slot_of.numel() >= experts,
+        "grouped MoE slot table of {:?} len {} < {experts}",
+        slot_of.dtype(),
+        slot_of.numel()
+    );
+    let group_wg = if pairs <= 32 {
+        32
+    } else if pairs <= 64 {
+        64
+    } else {
+        ctx.max_workgroup_invocations().min(1024)
+    };
+    let name = if pairs <= 64 { "qg_moe_group_slots_small" } else { "qg_moe_group_slots" };
+    let group = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &group,
+        &[
+            sel.binding(),
+            pairs_out.binding(),
+            tiles_out.binding(),
+            tile_count_out.binding(),
+            slot_of.binding(),
+        ],
+        &[
+            &u32_bytes(pairs),
+            &u32_bytes(experts),
+            &u32_bytes(cap),
+            &u32_bytes(n_slots),
+        ],
+        Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (group_wg, 1, 1) },
+    )
+}
+
 fn dispatch_moe_group(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
