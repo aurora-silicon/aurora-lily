@@ -1069,15 +1069,18 @@ pub fn load(
             // Without a usage prior (`ranking.is_uniform()`), pinning arbitrary
             // low expert IDs starves decode LRU, so default to 1.0 (all LRU).
             // `LILY_EXPERT_LRU_SHARE` overrides the share for measurement.
-            let lru_share = match std::env::var("LILY_EXPERT_LRU_SHARE")
+            let lru_share_env = std::env::var("LILY_EXPERT_LRU_SHARE")
                 .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-            {
-                Some(req) => SlotPolicy::lru_share_for(req, e, n_slots),
-                None if ranking.is_uniform() && n_slots < layers * e => 1.0,
-                None => SlotPolicy::lru_share_for(0.1, e, n_slots),
-            };
+                .and_then(|v| v.parse::<f64>().ok());
+            let lru_share = native_lru_share(
+                lru_share_env,
+                ranking.is_uniform(),
+                n_slots,
+                layers,
+                e,
+            );
             let policy = SlotPolicy::new(n_slots, layers, e, &ranking, lru_share)?;
+            let pinned_slots = policy.pinned();
             let mut cache = ExpertCache::new(
                 ctx,
                 n_slots,
@@ -1093,7 +1096,13 @@ pub fn load(
                 usage
                     .as_ref()
                     .map_or("uniform".to_string(), |p| p.display().to_string()),
-                if adapt { "on" } else { "off (LILY_EXPERT_ADAPT=0)" },
+                if !adapt {
+                    "off (LILY_EXPERT_ADAPT=0)"
+                } else if pinned_slots == 0 {
+                    "off (no pinned slots)"
+                } else {
+                    "on"
+                },
                 if half_life == 0 {
                     "off".to_string()
                 } else {
@@ -1201,6 +1210,25 @@ pub fn load(
         }),
         session_reserve,
     })
+}
+
+/// LRU share for the native [`ExpertCache`]: honors an explicit
+/// `LILY_EXPERT_LRU_SHARE` override; otherwise defaults to `1.0` (all LRU, no
+/// arbitrary pinned slots) when the usage ranking is uniform and the slab is
+/// partial, or [`SlotPolicy::lru_share_for`] with `0.1` when a ranked prior is
+/// present.
+pub(crate) fn native_lru_share(
+    requested: Option<f64>,
+    uniform: bool,
+    n_slots: usize,
+    layers: usize,
+    experts: usize,
+) -> f64 {
+    match requested {
+        Some(req) => SlotPolicy::lru_share_for(req, experts, n_slots),
+        None if uniform && n_slots < layers * experts => 1.0,
+        None => SlotPolicy::lru_share_for(0.1, experts, n_slots),
+    }
 }
 
 #[cfg(test)]

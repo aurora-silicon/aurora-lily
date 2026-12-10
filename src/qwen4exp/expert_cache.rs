@@ -778,7 +778,7 @@ impl ExpertCache {
         store: GgufExpertStore,
         ranking: &UsageRanking,
         top_k: usize,
-        lru_share_req: f64,
+        lru_share_req: Option<f64>,
         half_life: u64,
         adapt: bool,
         usage_out: Option<PathBuf>,
@@ -895,13 +895,13 @@ impl ExpertCache {
 }
 
 /// Safe LRU share for one GGUF quant-type bucket: `0.0` when every expert in
-/// the bucket fits resident; `1.0` when the usage ranking is uniform (no prior
-/// data, so pinning arbitrary expert IDs would waste slab capacity and starve
-/// decode LRU); otherwise at least `experts` LRU slots (so a full prefill
-/// layer routing all `experts` never returns `Lookup::Full`), preferring
-/// `SlotPolicy::lru_share_for` when larger.
+/// the bucket fits resident; `1.0` when no explicit `requested` share is set
+/// and the usage ranking is uniform (no prior data, so pinning arbitrary expert
+/// IDs would waste slab capacity and starve decode LRU); otherwise at least
+/// `experts` LRU slots (so a full prefill layer routing all `experts` never
+/// returns `Lookup::Full`), preferring `SlotPolicy::lru_share_for` when larger.
 fn gguf_bucket_lru_share(
-    requested: f64,
+    requested: Option<f64>,
     experts: usize,
     n_slots: usize,
     bucket_layers: usize,
@@ -910,10 +910,10 @@ fn gguf_bucket_lru_share(
     if n_slots >= bucket_layers * experts {
         return 0.0;
     }
-    if uniform {
+    if requested.is_none() && uniform {
         return 1.0;
     }
-    let base = SlotPolicy::lru_share_for(requested, experts, n_slots);
+    let base = SlotPolicy::lru_share_for(requested.unwrap_or(0.1), experts, n_slots);
     let safe_min = ((experts as f64 + 0.5) / n_slots as f64).min(1.0);
     base.max(safe_min)
 }

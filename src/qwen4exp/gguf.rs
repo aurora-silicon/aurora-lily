@@ -2543,8 +2543,7 @@ pub fn load(
                 .unwrap_or(LiveUsage::HALF_LIFE_TOKENS);
             let lru_share = std::env::var("LILY_EXPERT_LRU_SHARE")
                 .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(0.1);
+                .and_then(|v| v.parse::<f64>().ok());
             cache.fill_and_serve_gguf(
                 store,
                 &ranking,

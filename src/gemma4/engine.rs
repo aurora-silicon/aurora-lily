@@ -800,10 +800,23 @@ impl LanguageModel for Gemma4Model {
                 .sum();
             let total_slots: usize = bucket_slots.iter().sum();
             let total_exps = store.layers() * store.experts();
+            let usage_out = std::env::var_os("LILY_EXPERT_USAGE_OUT")
+                .map(std::path::PathBuf::from)
+                .or_else(|| options.expert_usage_out.clone());
             let usage_env =
                 std::env::var_os("LILY_EXPERT_USAGE").map(std::path::PathBuf::from);
-            let usage_explicit = usage_env.is_some() || options.expert_usage.is_some();
-            let usage_path = usage_env.or_else(|| options.expert_usage.clone());
+            let (usage_path, usage_explicit) = match usage_env
+                .or_else(|| options.expert_usage.clone())
+            {
+                Some(p) => (Some(p), true),
+                None => (
+                    usage_out.clone().filter(|p| p.exists()).or_else(|| {
+                        let next_to_it = path.parent()?.join("expert-usage.json");
+                        next_to_it.exists().then_some(next_to_it)
+                    }),
+                    false,
+                ),
+            };
             let ranking = match &usage_path {
                 Some(p) => {
                     let loaded = crate::qwen4exp::expert_store::UsageRanking::load(p)?;
@@ -839,8 +852,7 @@ impl LanguageModel for Gemma4Model {
                 .unwrap_or(crate::qwen4exp::expert_store::LiveUsage::HALF_LIFE_TOKENS);
             let lru_share = std::env::var("LILY_EXPERT_LRU_SHARE")
                 .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(0.1);
+                .and_then(|v| v.parse::<f64>().ok());
             let mut cache =
                 crate::qwen4exp::expert_cache::ExpertCache::new_gguf(
                     ctx,
@@ -854,7 +866,7 @@ impl LanguageModel for Gemma4Model {
                 lru_share,
                 half_life,
                 adapt,
-                options.expert_usage_out.clone(),
+                usage_out,
             )?;
             eprintln!(
                 "gemma4 expert cache: {total_slots}/{total_exps} slots ({:.1}% resident, {:.2} GiB slab)",

@@ -135,10 +135,14 @@ scratch, caches and pipelines); a 64 GB machine therefore gets about
    queue wait still blocked 4 s after its submission ("Timed-out waits in
    long prefill passes" below).
 3. **Placement by usage.** The ranking from `lily-experts` (`expert-usage.
-   json` next to the checkpoint, or `LILY_EXPERT_USAGE`; uniform without
-   one) pins the top slices; an LRU region (10% by default, at least a
-   layer's worth, `LILY_EXPERT_LRU_SHARE`) takes the cold ones, never
-   evicting a slot used at the current sequence number. Misses are read
+   json` next to the checkpoint, persisted usage from `expert_usage_out`, or
+   `LILY_EXPERT_USAGE`) pins the top slices; an LRU region (10% by default,
+   at least a layer's worth, overridable via `LILY_EXPERT_LRU_SHARE`) takes
+   the cold ones, never evicting a slot used at the current sequence number.
+   Without a usage ranking (uniform counts) on a partially resident slab,
+   pinning arbitrary low expert IDs starves decode LRU, so the loader
+   defaults to an all-LRU slab (`lru_share = 1.0`) unless
+   `LILY_EXPERT_LRU_SHARE` is set explicitly. Misses are read
    with positioned reads straight into the slot, each expert's nine
    regions spread over a pool of 16 threads started with the cache
    (rayon) and the service thread, which reads too ("The read threads"
