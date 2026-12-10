@@ -1647,14 +1647,20 @@ pub(crate) fn look_up(
     if let Some(pf) = prefetcher.as_deref_mut() {
         pf.before_lookups(layer, ids, policy);
     }
-    // TODO: hits are stamped in id order, so an earlier miss can evict a
-    // resident expert this request routes later, which then misses too;
-    // stamping the hits first would avoid it. Measured in replay: 0.2% of
-    // prefill misses, decode unchanged (2026-10-10), so left as is.
+    // Stamp all hits in `ids` first so a miss earlier in the same layer can
+    // never evict another resident expert routed by this same layer (essential
+    // under prefill MRU eviction).
     for &e in ids {
         let expert = e as usize;
         usage.record(layer, expert, decode);
-        match policy.lookup(layer, expert, seq) {
+        policy.touch_hit(layer, expert, seq, decode);
+    }
+    for &e in ids {
+        let expert = e as usize;
+        if policy.slot_of(layer, expert).is_some() {
+            continue;
+        }
+        match policy.lookup_for(layer, expert, seq, decode) {
             Lookup::Hit(_) => {}
             Lookup::Miss { slot, evicted: taken } => {
                 if let Some((l, x)) = taken {
