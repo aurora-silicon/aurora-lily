@@ -464,8 +464,11 @@ evicted past DFlash2's 2,048-token sliding window:
   fallback on that state until reset.
 - **Footprint & quantization:** `514.2 MiB` resident for DFlash2 by default
   (packs layer dense weights, `fc`, `conv.kernel_projection`, and
-  `selector.hidden_projection` to `Q8_0` on load; `753.7 MiB` in BF16 with
-  `LILY_DFLASH2_Q8=0`), plus `1.72 GB` for `blk.40` when hybrid mode is active.
+  `selector.hidden_projection` to `Q8_0` on load; under `--memory-limit-gb`
+  or auto low-RAM limits on non-matrix-unit GPUs, defaults to `Q4_K` to
+  return ~190–280 MiB to the expert slab; overridable with
+  `LILY_DFLASH2_PACK=q4|q8|bf16` or legacy `LILY_DFLASH2_Q8=0` for `753.7 MiB`
+  BF16), plus `1.72 GB` for `blk.40` when hybrid mode is active.
   Draft `lm_head` uses the narrow 98K head (`DRAFT_LOW_ROWS` + special tokens,
   widening automatically via `DraftVocab` on non-ASCII tokens;
   `LILY_DRAFT_HEAD=full` disables), and `topk16_f32` skips the `-inf` gap

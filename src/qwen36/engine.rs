@@ -587,7 +587,9 @@ impl LanguageModel for Qwen36Model {
             );
         }
         if let Some(df_dir) = &dflash2_dir {
-            let pack = crate::dflash2::resolve_dflash2_pack(model.memory_limit.is_some());
+            let pack = crate::dflash2::resolve_dflash2_pack(
+                model.memory_limit.is_some() && !ctx.matrix_units(),
+            );
             let df = crate::dflash2::DFlash2Weights::load_with_pack(
                 ctx,
                 df_dir,

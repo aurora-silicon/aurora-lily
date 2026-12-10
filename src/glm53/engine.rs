@@ -464,12 +464,11 @@ impl LanguageModel for Glm53Model {
             );
         }
         if let Some(df_dir) = dflash2_dir {
-            let pack = crate::dflash2::resolve_dflash2_pack(options.memory_limit.is_some());
+            let pack = crate::dflash2::resolve_dflash2_pack(
+                options.memory_limit.is_some() && !ctx.matrix_units(),
+            );
             let df = crate::dflash2::DFlash2Weights::load_with_pack(
-                ctx,
-                &df_dir,
-                &model.cfg,
-                pack,
+                ctx, &df_dir, &model.cfg, pack,
             )?;
             ensure!(
                 df.config.uses_hc_mean_capture(),

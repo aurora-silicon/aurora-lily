@@ -2013,8 +2013,9 @@ impl Qwen4ExpModel {
         } else {
             memory_limit
         };
-        let dflash2_pack =
-            super::dflash2::resolve_dflash2_pack(effective_limit.is_some());
+        let dflash2_pack = super::dflash2::resolve_dflash2_pack(
+            effective_limit.is_some() && !ctx.matrix_units(),
+        );
         let dflash2_budget = match &dflash2_dir {
             Some(df_dir) => {
                 let df_cfg = super::dflash2::DFlash2Config::from_dir(df_dir, &config)?;
