@@ -487,7 +487,7 @@ impl LanguageModel for Gemma4Model {
         // and the GGUF file won't fit comfortably in live available RAM / GPU
         // working set (matching `qwen4exp`), and cap explicit limits on Linux
         // to the GPU heap working set.
-        let effective_limit = {
+        let mut effective_limit = {
             let working_set = ctx.recommended_working_set() as u64;
             options
                 .memory_limit
@@ -521,21 +521,14 @@ impl LanguageModel for Gemma4Model {
                     )
                 })
         };
-        if options.memory_limit.is_none()
-            && let Some(limit) = effective_limit
-        {
-            eprintln!(
-                "gemma4: auto memory limit {:.1} GiB ({:.1} GB) from available RAM / GPU working set",
-                limit as f64 / (1u64 << 30) as f64,
-                limit as f64 / 1e9,
-            );
-        }
 
         // Decide before mapping whether a MoE checkpoint needs SSD expert
         // streaming (`--expert-slots` / `LILY_EXPERT_SLOTS`, or an explicit or
         // auto-derived memory limit too tight to hold all routed experts
         // resident alongside non-expert weights, scratch, and a minimum
-        // 4096-token session). Skip the extra GGUF open on unconstrained runs.
+        // 4096-token session). Dense checkpoints cannot stream experts, so an
+        // auto-derived limit is dropped for them (explicit `--memory-limit-gb`
+        // still applies). Skip the extra GGUF open on unconstrained runs.
         let stream_store = if explicit_slots.is_some() || effective_limit.is_some() {
             let probe_gguf = crate::gguf::Gguf::open(path)?;
             let probe_cfg = super::config::Config::from_gguf(&probe_gguf)?;
@@ -573,11 +566,23 @@ impl LanguageModel for Gemma4Model {
                     });
                 if need_streaming { Some(store) } else { None }
             } else {
+                if options.memory_limit.is_none() {
+                    effective_limit = None;
+                }
                 None
             }
         } else {
             None
         };
+        if options.memory_limit.is_none()
+            && let Some(limit) = effective_limit
+        {
+            eprintln!(
+                "gemma4: auto memory limit {:.1} GiB ({:.1} GB) from available RAM / GPU working set",
+                limit as f64 / (1u64 << 30) as f64,
+                limit as f64 / 1e9,
+            );
+        }
 
         let mut model = if stream_store.is_some() {
             let mut m = Gemma4Model::load_locked_with_mapped(
