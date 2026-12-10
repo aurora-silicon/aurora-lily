@@ -142,12 +142,12 @@ scratch, caches and pipelines); a 64 GB machine therefore gets about
    Without a usage ranking (uniform counts) on a partially resident slab,
    pinning arbitrary low expert IDs starves decode LRU, so the loader
    defaults to an all-LRU slab (`lru_share = 1.0`) unless
-   `LILY_EXPERT_LRU_SHARE` is set explicitly. Prefill scans use MRU eviction
-   (preferring prefill-loaded slots before decode-hot ones) so sequential
-   layer sweeps and looped models recycle a rolling window instead of
-   evicting earlier layers or multi-turn decode working sets; decode misses
-   reclaim prefill-only slots LRU before touching decode-hot slots. Misses
-   are read
+   `LILY_EXPERT_LRU_SHARE` is set explicitly. Prefill scans evict prefill-
+   loaded slots MRU (and fall back to LRU among decode-hot slots) so
+   sequential layer sweeps and looped models recycle a rolling window
+   instead of evicting earlier layers or hot multi-turn decode working sets;
+   decode misses reclaim prefill-only slots LRU before touching decode-hot
+   slots. Misses are read
    with positioned reads straight into the slot, each expert's nine
    regions spread over a pool of 16 threads started with the cache
    (rayon) and the service thread, which reads too ("The read threads"

@@ -446,14 +446,14 @@ fn prefill_scan_mru_preserves_early_layers_and_decode_working_set() {
             tick += 1;
         }
     }
-    // Layers 0 and 1 (8 slices) stayed resident across pass 1 -> <= 8 misses
-    // on pass 2 (pure LRU would have 16).
-    assert_eq!(pass2_misses, 8, "pass 2 misses should be 8, got {pass2_misses}");
+    // With 12/16 slots (75% resident), MRU prefill hits 3 of 4 layers on pass
+    // 2 (the theoretical optimum: only 4 misses vs 16 under pure LRU).
+    assert_eq!(pass2_misses, 4, "pass 2 misses should be 4, got {pass2_misses}");
 
     // Multi-turn decode protection: mark 2 decode-hot experts per layer (8
     // total) via decode lookups, then run a full prefill scan across all 4
-    // layers. At least 6 of the 8 decode-hot experts survive untouched because
-    // the prefill scan recycles its own class-2 prefill slots.
+    // layers. All 8 decode-hot experts survive untouched because the prefill
+    // scan recycles its own class-2 prefill slots.
     for _ in 0..3 {
         for layer in 0..4 {
             for e in 0..2 {
@@ -484,4 +484,22 @@ fn prefill_scan_mru_preserves_early_layers_and_decode_working_set() {
         surviving_hot, 8,
         "all 8 decode-hot experts should survive a full prefill scan"
     );
+
+    // Class-3 fallback: fill all 12 slots with decode-hot experts (ticks
+    // 100..112), then miss once in prefill. It must evict the oldest class-3
+    // expert (tick 100), not the hottest/newest one (tick 111).
+    let mut p2 = SlotPolicy::new(12, 4, 4, &r, 1.0).unwrap();
+    let mut t = 100u64;
+    for l in 0..3 {
+        for e in 0..4 {
+            let _ = p2.lookup_for(l, e, t, true);
+            t += 1;
+        }
+    }
+    let evicted = match p2.lookup_for(3, 0, t, false) {
+        Lookup::Miss { evicted, .. } => evicted,
+        other => panic!("expected miss, got {other:?}"),
+    };
+    assert_eq!(evicted, Some((0, 0)), "class-3 fallback must evict oldest (0,0)");
+    assert!(p2.slot_of(2, 3).is_some(), "newest decode-hot (2,3) must survive");
 }
