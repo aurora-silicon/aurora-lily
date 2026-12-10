@@ -103,7 +103,10 @@ fn parses_radixark_qwen4_dflash2_config() {
     let q8_bytes = cfg.approx_fixed_bytes(DFlash2Pack::Q8_0).unwrap();
     let q4_bytes = cfg.approx_fixed_bytes(DFlash2Pack::Q4K).unwrap();
     assert!(q8_bytes > 500 * 1024 * 1024);
-    assert!(q4_bytes < q8_bytes, "Q4_K ({q4_bytes}) should be smaller than Q8_0 ({q8_bytes})");
+    assert!(
+        q4_bytes < q8_bytes,
+        "Q4_K ({q4_bytes}) should be smaller than Q8_0 ({q8_bytes})"
+    );
 }
 
 #[test]
@@ -543,7 +546,7 @@ fn gate_dflash2_proposals_with_cost_handles_allow_zero_and_steep_slope() {
 }
 
 #[test]
-fn quantize_bf16_to_q4_k_round_trips_and_pack_resolution() {
+fn quantize_bf16_to_q4_k_round_trips_and_handles_edge_blocks() {
     let rows = 4usize;
     let cols = 512usize;
     let mut bf16_vals = Vec::with_capacity(rows * cols);
@@ -553,9 +556,15 @@ fn quantize_bf16_to_q4_k_round_trips_and_pack_resolution() {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            // Mix signed ranges and an all-zero sub-block to cover zero scales.
-            let f = if r == 3 && c < 64 {
+            let f = if r == 3 && c < 256 {
+                // Entire all-zero super-block (d == 0, dmin == 0).
                 0.0
+            } else if r == 3 && c < 288 {
+                // All-positive sub-block (dmin == 0 for this sub-block).
+                0.05 + ((x as u32) as f32 / u32::MAX as f32) * 0.4
+            } else if r == 3 && c < 320 {
+                // All-negative sub-block.
+                -(0.05 + ((x as u32) as f32 / u32::MAX as f32) * 0.4)
             } else {
                 let u = ((x as u32) as f32 / u32::MAX as f32) * 2.0 - 1.0;
                 u * (0.2 + 0.5 * (r as f32))
@@ -578,8 +587,8 @@ fn quantize_bf16_to_q4_k_round_trips_and_pack_resolution() {
         max_err = max_err.max(err);
         sq_err += f64::from(err) * f64::from(err);
         sq_ref += f64::from(want) * f64::from(want);
-        if i >= 3 * cols && i < 3 * cols + 64 {
-            assert_eq!(got, 0.0, "all-zero sub-block must dequantize to 0.0");
+        if i >= 3 * cols && i < 3 * cols + 256 {
+            assert_eq!(got, 0.0, "all-zero super-block must dequantize to 0.0");
         }
     }
     let rel_rmse = (sq_err / sq_ref).sqrt();
@@ -587,7 +596,10 @@ fn quantize_bf16_to_q4_k_round_trips_and_pack_resolution() {
         rel_rmse < 0.08,
         "Q4_K relative RMSE too high: {rel_rmse:.4} (max_err={max_err:.4})"
     );
+}
 
+#[test]
+fn resolve_dflash2_pack_precedence() {
     assert_eq!(resolve_dflash2_pack_from(None, None, false), DFlash2Pack::Q8_0);
     assert_eq!(resolve_dflash2_pack_from(None, None, true), DFlash2Pack::Q4K);
     assert_eq!(resolve_dflash2_pack_from(Some("q4"), None, false), DFlash2Pack::Q4K);

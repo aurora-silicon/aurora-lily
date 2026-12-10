@@ -597,47 +597,53 @@ impl DFlash2Pack {
         }
     }
 
-    fn linear_bytes(self, elems: u64) -> u64 {
-        match self {
-            Self::Bf16 => elems * 2,
-            Self::Q8_0 => elems / 32 * 34,
-            Self::Q4K => elems / 256 * 144,
-        }
+    fn linear_bytes(self, rows: u64, cols: u64) -> u64 {
+        let row_bytes = match self {
+            Self::Q4K if cols.is_multiple_of(256) => cols / 256 * 144,
+            Self::Q4K | Self::Q8_0 if cols.is_multiple_of(32) => cols / 32 * 34,
+            _ => cols * 2,
+        };
+        rows * row_bytes
     }
 }
 
 /// Resolves the DFlash2 weight packing format for a load.
 ///
-/// Honors `LILY_DFLASH2_PACK` (`q4`/`q4_k`, `q8`/`q8_0`, `bf16`/`0`), then
-/// legacy `LILY_DFLASH2_Q8` (`0` -> `BF16`, `1` -> `Q8_0`). Otherwise defaults
-/// to `Q4_K` under memory-constrained loads (`--memory-limit-gb` or auto low-RAM
-/// limit, returning ~280 MiB to the expert slab and halving draft bandwidth)
-/// and `Q8_0` when unconstrained.
-pub fn resolve_dflash2_pack(constrained: bool) -> DFlash2Pack {
+/// Honors `LILY_DFLASH2_PACK` (`q4`/`q4_k`, `q8`/`q8_0`, `bf16`), then legacy
+/// `LILY_DFLASH2_Q8` (`0` -> `BF16`, `1` -> `Q8_0`). Otherwise defaults to
+/// `Q4_K` under memory-constrained loads on non-matrix-unit GPUs (returning
+/// ~190–280 MiB to the expert slab and halving draft bandwidth; matrix-unit
+/// GPUs stay on `Q8_0` so prefill keeps the fast INT8 GEMM path) and `Q8_0`
+/// when unconstrained.
+pub fn resolve_dflash2_pack(constrained_non_mu: bool) -> DFlash2Pack {
     resolve_dflash2_pack_from(
         std::env::var("LILY_DFLASH2_PACK").ok().as_deref(),
         std::env::var("LILY_DFLASH2_Q8").ok().as_deref(),
-        constrained,
+        constrained_non_mu,
     )
 }
 
 fn resolve_dflash2_pack_from(
     pack_env: Option<&str>,
     q8_env: Option<&str>,
-    constrained: bool,
+    constrained_non_mu: bool,
 ) -> DFlash2Pack {
     if let Some(v) = pack_env {
         match v.trim().to_ascii_lowercase().as_str() {
             "q4" | "q4_k" | "q4k" => return DFlash2Pack::Q4K,
             "q8" | "q8_0" | "q80" => return DFlash2Pack::Q8_0,
-            "bf16" | "0" | "off" | "none" => return DFlash2Pack::Bf16,
-            _ => {}
+            "bf16" | "off" | "none" => return DFlash2Pack::Bf16,
+            other => {
+                eprintln!(
+                    "dflash2: ignoring unknown LILY_DFLASH2_PACK={other:?} (expected q4, q8, or bf16)"
+                );
+            }
         }
     }
     if let Some(v) = q8_env {
-        return if v == "0" { DFlash2Pack::Bf16 } else { DFlash2Pack::Q8_0 };
+        return if v.trim() == "0" { DFlash2Pack::Bf16 } else { DFlash2Pack::Q8_0 };
     }
-    if constrained { DFlash2Pack::Q4K } else { DFlash2Pack::Q8_0 }
+    if constrained_non_mu { DFlash2Pack::Q4K } else { DFlash2Pack::Q8_0 }
 }
 
 impl DFlash2Config {
@@ -651,17 +657,18 @@ impl DFlash2Config {
         let ff = self.intermediate_size as u64;
         let conv_out = self.conv_proj_out() as u64;
         let layers = self.num_hidden_layers as u64;
-        let q8_elems_per_layer = q_w * h + 2 * kv_w * h + h * q_w + 3 * ff * h;
-        let layer_linear_bytes = pack.linear_bytes(q8_elems_per_layer);
-        let fc_elems = h * k_taps * h;
-        let conv_proj_elems = layers * 2 * conv_out * h;
-        let sel_proj_elems = (self.selector_rank as u64) * h;
-        let extra_q8_elems = fc_elems + conv_proj_elems + sel_proj_elems;
-        let extra_q8_bytes = pack.linear_bytes(extra_q8_elems);
+        let layer_linear_bytes = pack.linear_bytes(q_w, h)
+            + 2 * pack.linear_bytes(kv_w, h)
+            + pack.linear_bytes(h, q_w)
+            + 2 * pack.linear_bytes(ff, h)
+            + pack.linear_bytes(h, ff);
+        let extra_linear_bytes = pack.linear_bytes(h, k_taps * h)
+            + layers * 2 * pack.linear_bytes(conv_out, h)
+            + pack.linear_bytes(self.selector_rank as u64, h);
         let bf16_weights = (2 * (self.vocab_size as u64) * (self.selector_rank as u64)
             + layers * 2 * 2 * (self.conv_kernel_size as u64) * h)
             * 2;
-        let weights = layers * layer_linear_bytes + extra_q8_bytes + bf16_weights;
+        let weights = layers * layer_linear_bytes + extra_linear_bytes + bf16_weights;
         let ctx_cap = (self.sliding_window.max(16)) as u64;
         let scratch = (ctx_cap * (k_taps * h + h + 2 * kv_w)) * 2
             + 2 * ((self.block_size - 1) as u64) * (self.vocab_size as u64) * 4
@@ -1156,7 +1163,8 @@ pub(crate) fn quantize_bf16_to_q4_k(
                 let q_off = (j >> 1) * 32;
                 let shift = (j & 1) * 4;
                 for l in 0..32 {
-                    let q = ((vals[j][l] + minv) * inv_s).round().clamp(0.0, 15.0) as u8;
+                    let q =
+                        ((vals[j][l] + minv) * inv_s).round().clamp(0.0, 15.0) as u8;
                     if shift == 0 {
                         qs[q_off + l] = q;
                     } else {
@@ -1314,7 +1322,7 @@ impl DFlash2Weights {
             )?;
             let q_proj =
                 load_linear(&format!("{p}.self_attn.q_proj.weight"), q_w, h, true)?;
-            // Keep k_proj/v_proj in BF16 when pack_q8 is off; when pack_q8 is on,
+            // Keep k_proj/v_proj in BF16 when pack == Bf16; when quantized,
             // prefill chunks <= 2048 fit easily in `dequant` (256 * 2048 = 0.5M).
             let k_proj =
                 load_linear(&format!("{p}.self_attn.k_proj.weight"), kv_w, h, true)?;
