@@ -1066,15 +1066,17 @@ pub fn load(
             );
             // The LRU region must hold a whole layer's routing (prefill
             // routes every expert of a layer) plus a decode step's.
+            // Without a usage prior (`ranking.is_uniform()`), pinning arbitrary
+            // low expert IDs starves decode LRU, so default to 1.0 (all LRU).
             // `LILY_EXPERT_LRU_SHARE` overrides the share for measurement.
-            let lru_share = SlotPolicy::lru_share_for(
-                std::env::var("LILY_EXPERT_LRU_SHARE")
-                    .ok()
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(0.1),
-                e,
-                n_slots,
-            );
+            let lru_share = match std::env::var("LILY_EXPERT_LRU_SHARE")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+            {
+                Some(req) => SlotPolicy::lru_share_for(req, e, n_slots),
+                None if ranking.is_uniform() && n_slots < layers * e => 1.0,
+                None => SlotPolicy::lru_share_for(0.1, e, n_slots),
+            };
             let policy = SlotPolicy::new(n_slots, layers, e, &ranking, lru_share)?;
             let mut cache = ExpertCache::new(
                 ctx,
