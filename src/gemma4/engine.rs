@@ -473,18 +473,155 @@ impl LanguageModel for Gemma4Model {
             options.mmproj.is_none() || options.vision != VisionMode::Off,
             "--mmproj cannot be combined with --vision off"
         );
-        let mut model = Gemma4Model::load_with_mmproj(
-            ctx,
-            path,
-            options.mmproj.as_deref(),
-            options.vision != VisionMode::Off,
-        )?;
-        model.memory_limit = options.memory_limit;
-        if options.mtp_drafts > 0 {
-            let wide_ok = wide_verify_ok(
-                model.memory_limit,
-                ctx.recommended_working_set() as u64,
+        let checkpoints = options.session_checkpoints.unwrap_or(
+            crate::serve::CHECKPOINTS_PER_SESSION
+                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+        );
+        let explicit_slots = std::env::var("LILY_EXPERT_SLOTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .or(options.expert_slots);
+
+        // Derive an automatic memory limit when `--memory-limit-gb` is omitted
+        // and the GGUF file won't fit comfortably in live available RAM / GPU
+        // working set (matching `qwen4exp`), and cap explicit limits on Linux
+        // to the GPU heap working set.
+        let effective_limit = {
+            let working_set = ctx.recommended_working_set() as u64;
+            options
+                .memory_limit
+                .map(|requested| {
+                    #[cfg(target_os = "linux")]
+                    {
+                        crate::qwen4exp::model::cap_limit_to_working_set(
+                            requested,
+                            working_set,
+                        )
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        requested
+                    }
+                })
+                .or_else(|| {
+                    let mut file_bytes = std::fs::metadata(path).ok()?.len();
+                    if let Some(mp) = options.mmproj.as_deref()
+                        && let Ok(meta) = std::fs::metadata(mp)
+                    {
+                        file_bytes = file_bytes.saturating_add(meta.len());
+                    }
+                    crate::qwen4exp::model::auto_gguf_memory_limit(
+                        file_bytes,
+                        crate::qwen4exp::weights::physical_memory(),
+                        crate::qwen4exp::weights::available_memory(),
+                        working_set,
+                        crate::qwen4exp::weights::aurora_gpu_budget(),
+                        false,
+                    )
+                })
+        };
+        if options.memory_limit.is_none()
+            && let Some(limit) = effective_limit
+        {
+            eprintln!(
+                "gemma4: auto memory limit {:.1} GiB ({:.1} GB) from available RAM / GPU working set",
+                limit as f64 / (1u64 << 30) as f64,
+                limit as f64 / 1e9,
             );
+        }
+
+        // Decide before mapping whether a MoE checkpoint needs SSD expert
+        // streaming (`--expert-slots` / `LILY_EXPERT_SLOTS`, or an explicit or
+        // auto-derived memory limit too tight to hold all routed experts
+        // resident alongside non-expert weights, scratch, and a minimum
+        // 4096-token session).
+        let probe_gguf = crate::gguf::Gguf::open(path)?;
+        let probe_cfg = super::config::Config::from_gguf(&probe_gguf)?;
+        let stream_store = if probe_cfg.is_moe()
+            && (explicit_slots.is_some() || effective_limit.is_some())
+        {
+            let store =
+                crate::qwen4exp::expert_store::GgufExpertStore::open_fused_gate_up(
+                    &probe_gguf,
+                    probe_cfg.n_layer,
+                    probe_cfg.n_expert,
+                    probe_cfg.ff_expert,
+                    probe_cfg.hidden,
+                )?;
+            let non_expert_bytes: u64 = probe_gguf
+                .tensors
+                .iter()
+                .filter(|t| !super::model::is_routed_expert_tensor(&t.name))
+                .map(|t| t.bytes)
+                .sum();
+            let swa_est = super::model::ring_slots(&probe_cfg);
+            let min_session = super::model::session_peak_with_ring(
+                &probe_cfg,
+                capacity_cap(4096),
+                checkpoints,
+                swa_est,
+            )
+            .saturating_add(4096u64.saturating_mul(partial_bytes_per_token(&probe_cfg)));
+            let min_scratch = (256u64 << 20).saturating_add(PASS_ARENAS as u64);
+            let need_streaming = explicit_slots.is_some()
+                || effective_limit.is_some_and(|limit| {
+                    non_expert_bytes
+                        .saturating_add(store.total_expert_bytes())
+                        .saturating_add(min_scratch)
+                        .saturating_add(min_session)
+                        > limit
+                });
+            if need_streaming { Some(store) } else { None }
+        } else {
+            None
+        };
+        drop(probe_gguf);
+
+        let mut model = if stream_store.is_some() {
+            let mut m = Gemma4Model::load_locked_with_mapped(
+                ctx,
+                path,
+                crate::instance::acquire,
+                true,
+            )?;
+            if options.vision != VisionMode::Off {
+                let mp = match options.mmproj.as_deref() {
+                    Some(p) => Some(p.to_path_buf()),
+                    None => crate::embeddinggemma2::mmproj::find_mmproj_beside(
+                        path,
+                        m.cfg.hidden,
+                    )?,
+                };
+                if let Some(mp) = mp {
+                    let mm = crate::embeddinggemma2::multimodal::MmProj::load(
+                        ctx,
+                        &mp,
+                        m.cfg.hidden,
+                    )?;
+                    mm.prewarm(ctx)?;
+                    m.mmproj = Some(mm);
+                    m.swa_ring_slots = super::model::ring_slots_for(
+                        &m.cfg,
+                        m.has_non_causal_vision(),
+                    );
+                }
+            }
+            m
+        } else {
+            Gemma4Model::load_with_mmproj(
+                ctx,
+                path,
+                options.mmproj.as_deref(),
+                options.vision != VisionMode::Off,
+            )?
+        };
+        model.memory_limit = effective_limit;
+        if options.mtp_drafts > 0 {
+            let wide_ok = stream_store.is_none()
+                && wide_verify_ok(
+                    model.memory_limit,
+                    ctx.recommended_working_set() as u64,
+                );
             let (draft_cap, verify_rows) = draft_caps(wide_ok);
             match super::draft::find_beside(path, model.cfg.hidden)? {
                 Some(dp) => {
@@ -513,39 +650,259 @@ impl LanguageModel for Gemma4Model {
                 ),
             }
         }
+        // Load optional H16/H17 ANE prefill accelerator before sizing the SSD
+        // expert slab so total ANE resident RAM (Vulkan surfaces + non-Vulkan
+        // kernel HWX/snapshot memory) is accounted cleanly against
+        // `--memory-limit-gb`.
+        #[cfg(target_os = "linux")]
+        let ane_auto = std::env::var("LILY_ANE_PREFILL").is_err();
+        #[cfg(target_os = "linux")]
+        {
+            let skip_auto_ane = ane_auto
+                && stream_store.as_ref().is_some_and(|store| {
+                    let Some(limit) = model.memory_limit else {
+                        return false;
+                    };
+                    let used = ctx.current_allocated() as u64;
+                    let min_session = model
+                        .session_peak(capacity_cap(4096), checkpoints)
+                        .saturating_add(
+                            4096u64.saturating_mul(partial_bytes_per_token(&model.cfg)),
+                        );
+                    let min_scratch = (384u64 << 20).saturating_add(PASS_ARENAS as u64);
+                    let avail = limit.saturating_sub(
+                        used.saturating_add(min_scratch).saturating_add(min_session),
+                    );
+                    // Under tight SSD expert streaming (< 75% of routed experts
+                    // fit resident), stealing RAM from the GPU expert slab for
+                    // ANE increases SSD misses on both prefill and decode while
+                    // Borealis already hides the dense GeGLU MLP behind SSD
+                    // expert reads. Keep the full headroom for resident experts
+                    // unless the user explicitly sets `LILY_ANE_PREFILL`.
+                    avail.saturating_mul(4) < store.total_expert_bytes().saturating_mul(3)
+                });
+            if skip_auto_ane {
+                eprintln!(
+                    "gemma4 ane: skipped under tight SSD expert streaming (<75% resident); set LILY_ANE_PREFILL to force"
+                );
+            } else {
+                let max_ane_bytes = model.memory_limit.map(|limit| {
+                    let used = ctx.current_allocated() as u64;
+                    let min_session = model
+                        .session_peak(capacity_cap(4096), checkpoints)
+                        .saturating_add(
+                            4096u64.saturating_mul(partial_bytes_per_token(&model.cfg)),
+                        );
+                    let min_scratch = (384u64 << 20).saturating_add(PASS_ARENAS as u64);
+                    let min_slab = stream_store
+                        .as_ref()
+                        .map_or(0u64, |s| s.min_slab_bytes());
+                    let spare = limit.saturating_sub(
+                        used.saturating_add(min_scratch)
+                            .saturating_add(min_session)
+                            .saturating_add(min_slab),
+                    );
+                    if stream_store.is_some() {
+                        // Streaming experts with explicit ANE or high residency:
+                        // cap ANE at 1/3 of spare headroom (up to 1.5 GiB).
+                        (spare / 3).min(1536 << 20)
+                    } else {
+                        (spare / 2).min(2560 << 20)
+                    }
+                });
+                model.ane = match super::ane_prefill::Gemma4AnePrefill::maybe_load(
+                    ctx,
+                    &model.cfg,
+                    &model.layers,
+                    max_ane_bytes,
+                ) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!(
+                            "gemma4 ane: initialization failed ({e:#}); falling back to GPU prefill"
+                        );
+                        None
+                    }
+                };
+            }
+        }
+
+        if let Some(store) = stream_store {
+            if crate::qwen4exp::expert_store::GgufExpertStore::resolve_nocache(
+                model.memory_limit.is_some(),
+            ) {
+                store.set_nocache(true)?;
+            }
+            let bucket_slots = if let Some(n) = explicit_slots {
+                store.split_slots_for_total(n)?
+            } else {
+                let limit = model.memory_limit.expect("streaming without slots needs limit");
+                let used = (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
+                // Measure 1024-row and 512-row scratch footprints before sizing
+                // the GPU expert slab. Keeping 1024-row prefill chunks cuts SSD
+                // expert sweeps per prompt by 33-50% for only ~180 MiB of extra
+                // scratch (~90 expert slots), so prefer 1024 rows whenever the
+                // remaining slab still fits comfortably.
+                let probe_scratch = |m: &mut Gemma4Model, rows: usize| -> Result<u64> {
+                    let before_sc = ctx.current_allocated();
+                    m.prefill_rows = rows;
+                    let probe_sc = m.new_scratch(ctx, 1)?;
+                    let est = ctx.current_allocated().saturating_sub(before_sc) as u64;
+                    drop(probe_sc);
+                    m.prefill_rows = PREFILL_ROWS;
+                    Ok(est)
+                };
+                let scratch_full = probe_scratch(&mut model, PREFILL_ROWS)?;
+                let scratch_half = probe_scratch(&mut model, PREFILL_ROWS / 2)?;
+
+                let target_ctx = options
+                    .session_context
+                    .map_or(8192, |s| s.max_seq)
+                    .clamp(4096, 16384);
+                let session_for = |ctx_len: usize| -> u64 {
+                    model
+                        .session_peak(capacity_cap(ctx_len), checkpoints)
+                        .saturating_add(
+                            (ctx_len as u64)
+                                .saturating_mul(partial_bytes_per_token(&model.cfg)),
+                        )
+                };
+                let fixed_for = |scratch_est: u64, ctx_len: usize| -> u64 {
+                    used.saturating_add(scratch_est)
+                        .saturating_add(PASS_ARENAS as u64)
+                        .saturating_add(session_for(ctx_len))
+                };
+                let budget_full = limit.saturating_sub(fixed_for(scratch_full, target_ctx));
+                let budget_half = limit.saturating_sub(fixed_for(scratch_half, target_ctx));
+                let slab_budget = if budget_full >= store.min_slab_bytes() {
+                    budget_full
+                } else if budget_half >= store.min_slab_bytes() {
+                    budget_half
+                } else {
+                    limit.saturating_sub(fixed_for(scratch_half, 4096))
+                };
+                store.split_slots_for_budget(slab_budget)?
+            };
+            let slab_bytes: u64 = bucket_slots
+                .iter()
+                .zip(store.buckets())
+                .map(|(&s, b)| s as u64 * b.slice_bytes() as u64)
+                .sum();
+            let total_slots: usize = bucket_slots.iter().sum();
+            let total_exps = store.layers() * store.experts();
+            let usage_env =
+                std::env::var_os("LILY_EXPERT_USAGE").map(std::path::PathBuf::from);
+            let usage_explicit = usage_env.is_some() || options.expert_usage.is_some();
+            let usage_path = usage_env.or_else(|| options.expert_usage.clone());
+            let ranking = match &usage_path {
+                Some(p) => {
+                    let loaded = crate::qwen4exp::expert_store::UsageRanking::load(p)?;
+                    if loaded.layers == model.cfg.n_layer
+                        && loaded.experts == model.cfg.n_expert
+                    {
+                        loaded
+                    } else if usage_explicit {
+                        anyhow::bail!(
+                            "expert usage {} ({} layers, {} experts) does not match gemma4 ({} layers, {} experts)",
+                            p.display(),
+                            loaded.layers,
+                            loaded.experts,
+                            model.cfg.n_layer,
+                            model.cfg.n_expert
+                        );
+                    } else {
+                        crate::qwen4exp::expert_store::UsageRanking::uniform(
+                            model.cfg.n_layer,
+                            model.cfg.n_expert,
+                        )
+                    }
+                }
+                None => crate::qwen4exp::expert_store::UsageRanking::uniform(
+                    model.cfg.n_layer,
+                    model.cfg.n_expert,
+                ),
+            };
+            let adapt = std::env::var("LILY_EXPERT_ADAPT").map_or(true, |v| v != "0");
+            let half_life = std::env::var("LILY_EXPERT_HALF_LIFE")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(crate::qwen4exp::expert_store::LiveUsage::HALF_LIFE_TOKENS);
+            let lru_share = std::env::var("LILY_EXPERT_LRU_SHARE")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.1);
+            let mut cache =
+                crate::qwen4exp::expert_cache::ExpertCache::new_gguf(
+                    ctx,
+                    &store,
+                    &bucket_slots,
+                )?;
+            cache.fill_and_serve_gguf(
+                store,
+                &ranking,
+                model.cfg.n_expert_used,
+                lru_share,
+                half_life,
+                adapt,
+                options.expert_usage_out.clone(),
+            )?;
+            eprintln!(
+                "gemma4 expert cache: {total_slots}/{total_exps} slots ({:.1}% resident, {:.2} GiB slab)",
+                100.0 * total_slots as f64 / total_exps.max(1) as f64,
+                slab_bytes as f64 / (1u64 << 30) as f64,
+            );
+            model.attach_expert_cache(cache)?;
+        }
         if let Some(limit) = model.memory_limit {
             // The weights, a scratch as the server allocates it (made here
             // once to measure it; its attention partials grow with the
-            // context, which fit_context counts per token) and the passes'
-            // argument arenas, then the longest context whose session fits
-            // the rest: the server caps --max-seq there.
-            let before = ctx.current_allocated();
-            let checkpoints = options.session_checkpoints.unwrap_or(
-                crate::serve::CHECKPOINTS_PER_SESSION
-                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
-            );
-            // The run size (choose_prompt_run): scratch grows ~0.3 MB a
-            // run row, and longer runs prefill faster (PREFILL_ROWS).
-            let mut fits = Vec::new();
-            for rows in [PREFILL_ROWS, PREFILL_ROWS / 2, PREFILL_ROWS / 4] {
-                model.prefill_rows = rows;
-                let probe = model.new_scratch(ctx, 1)?;
-                let scratch = ctx.current_allocated().saturating_sub(before);
-                drop(probe);
-                let allocated = before + scratch + PASS_ARENAS;
-                let context =
-                    model.fit_context(limit, allocated as u64, checkpoints).ok();
-                fits.push((rows, allocated, context));
-            }
-            let contexts: Vec<(usize, Option<usize>)> =
-                fits.iter().map(|&(rows, _, c)| (rows, c)).collect();
-            let pick = choose_prompt_run(&contexts).unwrap_or(fits.len() - 1);
-            let (rows, allocated, _) = fits[pick];
-            model.prefill_rows = rows;
-            let context = model.fit_context(limit, allocated as u64, checkpoints)?;
+            // context, which fit_context counts per token), any non-Vulkan ANE
+            // kernel memory, and the passes' argument arenas, then the longest
+            // context whose session fits the rest: the server caps --max-seq
+            // there.
+            let fit_for_model = |m: &mut Gemma4Model| -> Result<(usize, usize, usize)> {
+                let before = ctx.current_allocated();
+                let ane = m.ane_non_vulkan_bytes();
+                let mut fits = Vec::new();
+                for rows in [PREFILL_ROWS, PREFILL_ROWS / 2, PREFILL_ROWS / 4] {
+                    m.prefill_rows = rows;
+                    let probe = m.new_scratch(ctx, 1)?;
+                    let scratch = ctx.current_allocated().saturating_sub(before);
+                    drop(probe);
+                    let allocated = before + scratch + PASS_ARENAS + ane;
+                    let context =
+                        m.fit_context(limit, allocated as u64, checkpoints).ok();
+                    fits.push((rows, allocated, context));
+                }
+                let contexts: Vec<(usize, Option<usize>)> =
+                    fits.iter().map(|&(rows, _, c)| (rows, c)).collect();
+                let pick = choose_prompt_run(&contexts).unwrap_or(fits.len() - 1);
+                let (rows, allocated, _) = fits[pick];
+                m.prefill_rows = rows;
+                let context = m.fit_context(limit, allocated as u64, checkpoints)?;
+                Ok((rows, allocated, context))
+            };
+            let (rows, allocated, context) = match fit_for_model(&mut model) {
+                Ok(fit) => fit,
+                #[cfg(target_os = "linux")]
+                Err(e) if ane_auto && model.ane.is_some() => {
+                    eprintln!(
+                        "gemma4 ane: dropping auto-enabled ANE programs ({e:#}) and retrying fit on GPU"
+                    );
+                    model.ane = None;
+                    fit_for_model(&mut model)?
+                }
+                Err(e) => return Err(e),
+            };
+            let ane = model.ane_non_vulkan_bytes();
+            let ane_note = if ane > 0 {
+                format!(" (including {:.2} GB ANE outside Vulkan)", ane as f64 / 1e9)
+            } else {
+                String::new()
+            };
             eprintln!(
                 "gemma4: --memory-limit-gb {:.1} ({:.1} GB) leaves {:.2} GB after {:.1} GB of weights and \
-                 scratch: contexts of up to {context} tokens (one session of at most {:.2} GB with \
+                 scratch{ane_note}: contexts of up to {context} tokens (one session of at most {:.2} GB with \
                  {checkpoints} snapshots), prompt runs of {rows} rows; --max-seq is capped there",
                 limit as f64 / (1u64 << 30) as f64,
                 limit as f64 / 1e9,
@@ -555,6 +912,10 @@ impl LanguageModel for Gemma4Model {
             );
         }
         Ok(model)
+    }
+
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane_non_vulkan_bytes()
     }
 
     fn max_drafts(&self) -> usize {
@@ -940,29 +1301,42 @@ impl LanguageModel for Gemma4Model {
         draw: Draw<'_>,
     ) -> Result<EncodedPass<'a>> {
         ensure!(state.pos < state.capacity, "decode step past the state's capacity");
+        if let Some(cache) = &self.expert_cache {
+            cache.link().set_position(Some(state.pos));
+        }
         let pass = self.begin(ctx)?;
+        let first_seq = self.expert_cache.as_ref().map(|c| c.link().last_seq() + 1);
         let token = scratch.next_token.view(slot_in, &[1])?;
-        self.encode_layers(
-            ctx,
-            &pass,
-            state,
-            scratch,
-            &token,
-            1,
-            Logits::Last,
-            0..self.cfg.n_layer,
-        )?;
-        let out = scratch.next_token.view(slot_out, &[1])?;
-        sample_f32(
-            ctx,
-            &pass,
-            &scratch.logits_last,
-            scratch.sampler(),
-            draw.params,
-            draw.step,
-            &out,
-        )?;
-        pass.end()
+        let res = (|| -> Result<EncodedPass<'a>> {
+            self.encode_layers(
+                ctx,
+                &pass,
+                state,
+                scratch,
+                &token,
+                1,
+                Logits::Last,
+                0..self.cfg.n_layer,
+            )?;
+            let out = scratch.next_token.view(slot_out, &[1])?;
+            sample_f32(
+                ctx,
+                &pass,
+                &scratch.logits_last,
+                scratch.sampler(),
+                draw.params,
+                draw.step,
+                &out,
+            )?;
+            pass.end()
+        })();
+        let queued = first_seq
+            .and_then(|s| self.expert_cache.as_ref()?.link().queued_since(s));
+        let encoded = res?;
+        if let Some(q) = queued {
+            q.keep();
+        }
+        Ok(encoded)
     }
 }
 

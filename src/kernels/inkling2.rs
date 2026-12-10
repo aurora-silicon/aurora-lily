@@ -2288,23 +2288,104 @@ pub fn moe_grouped_mu(
     linear_beta: f32,
     force_r128: Option<bool>,
 ) -> Result<()> {
+    moe_grouped_mu_slotted(
+        ctx,
+        pass,
+        x,
+        xb,
+        gate_up,
+        gate_up_scale,
+        down,
+        down_scale,
+        exp_ids,
+        exp_w,
+        pairs,
+        tiles,
+        tile_count,
+        mid_bf16,
+        down_out,
+        moe_out,
+        None,
+        rows,
+        h,
+        ff,
+        n_expert,
+        k_exp,
+        beta,
+        linear_beta,
+        force_r128,
+    )
+}
+
+/// Same as [`moe_grouped_mu`], with optional `(slot_of, n_slots)` remapping
+/// for SSD-streamed expert slabs (`ExpertCache`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_mu_slotted(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    xb: &Tensor,
+    gate_up: &QWeight,
+    gate_up_scale: Option<&Tensor>,
+    down: &QWeight,
+    down_scale: Option<&Tensor>,
+    exp_ids: &Tensor,
+    exp_w: &Tensor,
+    pairs: &Tensor,
+    tiles: &Tensor,
+    tile_count: &Tensor,
+    mid_bf16: &Tensor,
+    down_out: &Tensor,
+    moe_out: &Tensor,
+    slot_of: Option<(&Tensor, usize)>,
+    rows: usize,
+    h: usize,
+    ff: usize,
+    n_expert: usize,
+    k_exp: usize,
+    beta: f32,
+    linear_beta: f32,
+    force_r128: Option<bool>,
+) -> Result<()> {
     ensure!(ctx.matrix_units(), "moe_grouped_mu requires matrix units");
     ensure!(
         h.is_multiple_of(64) && ff.is_multiple_of(64),
         "moe_grouped_mu requires H={h} and ff={ff} multiples of 64"
     );
+    if slot_of.is_some() {
+        ensure!(
+            gate_up_scale.is_none() && down_scale.is_none(),
+            "moe_grouped_mu_slotted does not support per-expert scale tensors"
+        );
+    }
     let total_pairs = rows * k_exp;
     let r128 = force_r128.unwrap_or(total_pairs >= 48 * n_expert);
     let tile_rows = if r128 { 128 } else { 64 };
     let max_tiles = total_pairs.div_ceil(tile_rows) + n_expert;
 
-    let group = ctx.pipeline("glm53_moe_group", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &group,
-        &[exp_ids.binding(), pairs.binding(), tiles.binding(), tile_count.binding()],
-        &[&u32_bytes(total_pairs), &u32_bytes(n_expert), &u32_bytes(tile_rows)],
-        Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (1024, 1, 1) },
-    )?;
+    if let Some((slot_of_t, n_slots)) = slot_of {
+        crate::kernels::qwen_gguf::moe_group_slots_raw(
+            ctx,
+            pass,
+            exp_ids,
+            pairs,
+            tiles,
+            tile_count,
+            slot_of_t,
+            total_pairs,
+            n_expert,
+            n_slots,
+            tile_rows,
+        )?;
+    } else {
+        let group = ctx.pipeline("glm53_moe_group", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &group,
+            &[exp_ids.binding(), pairs.binding(), tiles.binding(), tile_count.binding()],
+            &[&u32_bytes(total_pairs), &u32_bytes(n_expert), &u32_bytes(tile_rows)],
+            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (1024, 1, 1) },
+        )?;
+    }
     crate::kernels::glm53::to_bf16(ctx, pass, x, xb, rows * h)?;
     pass.memory_barrier()?;
 
@@ -2460,6 +2541,61 @@ pub fn moe_grouped_sgemm(
     beta: f32,
     linear_beta: f32,
 ) -> Result<()> {
+    moe_grouped_sgemm_slotted(
+        ctx,
+        pass,
+        x,
+        gate_up,
+        gate_up_scale,
+        down,
+        down_scale,
+        exp_ids,
+        exp_w,
+        pairs,
+        tiles,
+        tile_count,
+        situ_out,
+        down_out,
+        moe_out,
+        None,
+        rows,
+        h,
+        ff,
+        n_expert,
+        k_exp,
+        beta,
+        linear_beta,
+    )
+}
+
+/// Same as [`moe_grouped_sgemm`], with optional `(slot_of, n_slots)` remapping
+/// for SSD-streamed expert slabs (`ExpertCache`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_sgemm_slotted(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    gate_up: &QWeight,
+    gate_up_scale: Option<&Tensor>,
+    down: &QWeight,
+    down_scale: Option<&Tensor>,
+    exp_ids: &Tensor,
+    exp_w: &Tensor,
+    pairs: &Tensor,
+    tiles: &Tensor,
+    tile_count: &Tensor,
+    situ_out: &Tensor,
+    down_out: &Tensor,
+    moe_out: &Tensor,
+    slot_of: Option<(&Tensor, usize)>,
+    rows: usize,
+    h: usize,
+    ff: usize,
+    n_expert: usize,
+    k_exp: usize,
+    beta: f32,
+    linear_beta: f32,
+) -> Result<()> {
     ensure!(
         h.is_multiple_of(64)
             && ff.is_multiple_of(64)
@@ -2502,17 +2638,34 @@ pub fn moe_grouped_sgemm(
         };
     let max_tiles = total_pairs.div_ceil(tile_rows) + n_expert;
 
-    let group = ctx.pipeline("glm53_moe_group", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &group,
-        &[exp_ids.binding(), pairs.binding(), tiles.binding(), tile_count.binding()],
-        &[&u32_bytes(total_pairs), &u32_bytes(n_expert), &u32_bytes(tile_rows)],
-        Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (1024, 1, 1) },
-    )?;
+    if let Some((slot_of_t, n_slots)) = slot_of {
+        crate::kernels::qwen_gguf::moe_group_slots_raw(
+            ctx,
+            pass,
+            exp_ids,
+            pairs,
+            tiles,
+            tile_count,
+            slot_of_t,
+            total_pairs,
+            n_expert,
+            n_slots,
+            tile_rows,
+        )?;
+    } else {
+        let group = ctx.pipeline("glm53_moe_group", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &group,
+            &[exp_ids.binding(), pairs.binding(), tiles.binding(), tile_count.binding()],
+            &[&u32_bytes(total_pairs), &u32_bytes(n_expert), &u32_bytes(tile_rows)],
+            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (1024, 1, 1) },
+        )?;
+    }
     pass.memory_barrier()?;
 
     #[cfg(target_os = "linux")]
     let fused_gu_situ = if use_situ_f16
+        && !(slot_of.is_some() && gate_up_scale.is_some())
         && x.dtype() == DType::F32
         && situ_out.binding().1.is_multiple_of(4)
         && gate_up_scale.is_none_or(|s| s.dtype() == DType::F32 && s.numel() >= n_expert)
@@ -4616,6 +4769,43 @@ fn moe_down_sum_name(ty: GgmlType) -> Result<&'static str> {
     })
 }
 
+/// Remaps `n` routed expert ids through `slot_of` into `out_slots` and
+/// optionally gathers per-assignment `gu_scale[e]` and `dn_scale[e]` into
+/// `out_gu_sc` / `out_dn_sc` for SSD-streamed MoE decode/verify.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_remap_slots_scales(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    exp_ids: &Tensor,
+    slot_of: &Tensor,
+    gu_scale: Option<&Tensor>,
+    dn_scale: Option<&Tensor>,
+    out_slots: &Tensor,
+    out_gu_sc: &Tensor,
+    out_dn_sc: &Tensor,
+    n: usize,
+) -> Result<()> {
+    let p = ctx.pipeline("inkling2_moe_remap_scales", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &[
+            exp_ids.binding(),
+            slot_of.binding(),
+            gu_scale.unwrap_or(out_gu_sc).binding(),
+            dn_scale.unwrap_or(out_dn_sc).binding(),
+            out_slots.binding(),
+            out_gu_sc.binding(),
+            out_dn_sc.binding(),
+        ],
+        &[
+            &u32_bytes(n),
+            &u32_bytes(usize::from(gu_scale.is_some())),
+            &u32_bytes(usize::from(dn_scale.is_some())),
+        ],
+        Grid::Threadgroups { groups: (n.div_ceil(64), 1, 1), threadgroup: (64, 1, 1) },
+    )
+}
+
 /// Fused MoE gate+up projection + SITU activation + optional per-expert scale.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_gate_up_situ(
@@ -4632,11 +4822,37 @@ pub fn moe_gate_up_situ(
     beta: f32,
     linear_beta: f32,
 ) -> Result<()> {
+    moe_gate_up_situ_ex(
+        ctx, pass, x, w, exp_ids, exp_scale, false, y, rows_k, ff, k_exp, beta, linear_beta,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gate_up_situ_ex(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    w: &QWeight,
+    exp_ids: &Tensor,
+    exp_scale: Option<&Tensor>,
+    per_rk_scale: bool,
+    y: &Tensor,
+    rows_k: usize,
+    ff: usize,
+    k_exp: usize,
+    beta: f32,
+    linear_beta: f32,
+) -> Result<()> {
     let p = ctx.pipeline(moe_gu_situ_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
     let (gx, tg) = if w.ty == GgmlType::Nvfp4 {
         (ff.div_ceil(32), 64)
     } else {
         (ff.div_ceil(64), 256)
+    };
+    let scale_mode = match (exp_scale.is_some(), per_rk_scale) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
     };
     pass.dispatch_at(
         &p,
@@ -4652,7 +4868,7 @@ pub fn moe_gate_up_situ(
             &u32_bytes(w.cols),
             &u32_bytes(w.row_bytes),
             &u32_bytes(k_exp),
-            &u32_bytes(usize::from(exp_scale.is_some())),
+            &u32_bytes(scale_mode),
             &f32_bytes(beta),
             &f32_bytes(linear_beta),
         ],
@@ -4678,9 +4894,9 @@ pub fn moe_down_sum(
     k_exp: usize,
     h: usize,
 ) -> Result<()> {
-    moe_down_sum_sconv4(
-        ctx, pass, situ_out, w, exp_ids, exp_w, exp_scale, moe_out, None, rows, k_exp,
-        h,
+    moe_down_sum_sconv4_ex(
+        ctx, pass, situ_out, w, exp_ids, exp_w, exp_scale, false, moe_out, None, rows,
+        k_exp, h,
     )
 }
 
@@ -4701,6 +4917,28 @@ pub fn moe_down_sum_sconv4(
     k_exp: usize,
     h: usize,
 ) -> Result<()> {
+    moe_down_sum_sconv4_ex(
+        ctx, pass, situ_out, w, exp_ids, exp_w, exp_scale, false, out, sconv4, rows,
+        k_exp, h,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_sum_sconv4_ex(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    situ_out: &Tensor,
+    w: &QWeight,
+    exp_ids: &Tensor,
+    exp_w: &Tensor,
+    exp_scale: Option<&Tensor>,
+    per_rk_scale: bool,
+    out: &Tensor,
+    sconv4: Option<(&Tensor, &Tensor, &Tensor)>,
+    rows: usize,
+    k_exp: usize,
+    h: usize,
+) -> Result<()> {
     if sconv4.is_some() {
         ensure!(rows == 1, "moe_down_sum_sconv4 fused epilogue requires rows == 1");
     }
@@ -4711,6 +4949,11 @@ pub fn moe_down_sum_sconv4(
         (h.div_ceil(8), 128)
     } else {
         (h.div_ceil(8), 256)
+    };
+    let scale_mode = match (exp_scale.is_some(), per_rk_scale) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
     };
     let (conv_w, hist, residual, has_sconv4) = match sconv4 {
         Some((cw, hi, res)) => (cw, hi, res, 1usize),
@@ -4734,7 +4977,7 @@ pub fn moe_down_sum_sconv4(
             &u32_bytes(w.cols),
             &u32_bytes(w.row_bytes),
             &u32_bytes(k_exp),
-            &u32_bytes(usize::from(exp_scale.is_some())),
+            &u32_bytes(scale_mode),
             &u32_bytes(has_sconv4),
         ],
         Grid::Threadgroups {

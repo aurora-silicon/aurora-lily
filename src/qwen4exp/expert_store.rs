@@ -1032,6 +1032,97 @@ impl GgufExpertStore {
         })
     }
 
+    /// Opens `g`'s file for positioned reads of every MoE layer's fused
+    /// `blk.{L}.ffn_gate_up_exps.weight` (region 0) and
+    /// `blk.{L}.ffn_down_exps.weight` (region 2), leaving region 1 empty
+    /// (`region_lens[1] == 0`). Used by 2-tensor GGUF MoEs such as Gemma 4
+    /// 26B-A4B and Inkling 2 Mini.
+    pub fn open_fused_gate_up(
+        g: &Gguf,
+        layers: usize,
+        experts: usize,
+        inter: usize,
+        hidden: usize,
+    ) -> Result<Self> {
+        ensure!(layers > 0 && experts > 0, "GGUF expert store needs layers and experts");
+        let file = File::open(&g.path)
+            .with_context(|| format!("opening {}", g.path.display()))?;
+        let mut tensors = Vec::with_capacity(layers);
+        let mut buckets: Vec<GgufBucketSpec> = Vec::new();
+        let mut layer_bucket = Vec::with_capacity(layers);
+
+        for layer in 0..layers {
+            let gu_name = format!("blk.{layer}.ffn_gate_up_exps.weight");
+            let dn_name = format!("blk.{layer}.ffn_down_exps.weight");
+            let gate_up = g.require(&gu_name)?;
+            let down = g.require(&dn_name)?;
+            ensure!(
+                gate_up.row_len() == hidden && gate_up.rows() == experts * 2 * inter,
+                "layer {layer}: unexpected gate_up expert shape [{}, {}] (expected [{}, {hidden}])",
+                gate_up.rows(),
+                gate_up.row_len(),
+                experts * 2 * inter,
+            );
+            ensure!(
+                down.row_len() == inter && down.rows() == experts * hidden,
+                "layer {layer}: unexpected down expert shape [{}, {}] (expected [{}, {inter}])",
+                down.rows(),
+                down.row_len(),
+                experts * hidden,
+            );
+            let gate_up_pe = 2 * inter * gate_up.row_bytes();
+            let down_pe = hidden * down.row_bytes();
+            ensure!(
+                gate_up.bytes == (experts * gate_up_pe) as u64
+                    && down.bytes == (experts * down_pe) as u64,
+                "layer {layer}: fused expert tensor byte size mismatch"
+            );
+            tensors.push([
+                GgufTensorLoc { start: gate_up.offset, per_expert: gate_up_pe },
+                GgufTensorLoc { start: 0, per_expert: 0 },
+                GgufTensorLoc { start: down.offset, per_expert: down_pe },
+            ]);
+            let b = match buckets.iter().position(|spec| {
+                spec.gate_ty == gate_up.ty
+                    && spec.down_ty == down.ty
+                    && spec.gate_cols == gate_up.row_len()
+                    && spec.down_cols == down.row_len()
+                    && spec.region_lens[1] == 0
+            }) {
+                Some(idx) => idx,
+                None => {
+                    let idx = buckets.len();
+                    buckets.push(GgufBucketSpec {
+                        gate_ty: gate_up.ty,
+                        up_ty: gate_up.ty,
+                        down_ty: down.ty,
+                        gate_cols: gate_up.row_len(),
+                        down_cols: down.row_len(),
+                        region_lens: [gate_up_pe, 0, down_pe],
+                        layers: Vec::new(),
+                    });
+                    idx
+                }
+            };
+            let local_layer = buckets[b].layers.len();
+            buckets[b].layers.push(layer);
+            layer_bucket.push((b, local_layer));
+        }
+
+        Ok(Self {
+            path: g.path.clone(),
+            file,
+            tensors,
+            buckets,
+            layer_bucket,
+            experts,
+            inter,
+            hidden,
+            #[cfg(target_os = "linux")]
+            nocache: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
     pub fn layers(&self) -> usize {
         self.tensors.len()
     }
@@ -1086,6 +1177,26 @@ impl GgufExpertStore {
         Ok(())
     }
 
+    /// Whether page-cache bypassing (`nocache`) is currently enabled.
+    #[cfg(target_os = "linux")]
+    pub fn is_nocache(&self) -> bool {
+        self.nocache.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Resolves whether GGUF expert streaming should bypass the OS page cache.
+    ///
+    /// Explicit `LILY_EXPERT_NOCACHE` (`1`/`0`) always wins. On Linux under
+    /// `--memory-limit-gb`, defaults to `true` (`POSIX_FADV_RANDOM` +
+    /// `POSIX_FADV_DONTNEED`) so streamed expert reads do not bloat the page
+    /// cache on top of the pinned GPU slab and push the desktop into swap.
+    pub fn resolve_nocache(has_memory_limit: bool) -> bool {
+        match std::env::var("LILY_EXPERT_NOCACHE").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => cfg!(target_os = "linux") && has_memory_limit,
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn set_nocache(&self, on: bool) -> Result<()> {
         use std::os::fd::AsRawFd as _;
@@ -1118,6 +1229,10 @@ impl GgufExpertStore {
             self.experts
         );
         let loc = self.tensors[layer][r];
+        if loc.per_expert == 0 {
+            ensure!(dst.is_empty(), "non-empty destination for empty region {r}");
+            return Ok(());
+        }
         ensure!(
             dst.len() == loc.per_expert,
             "destination for layer {layer} expert {expert} {} is {} bytes, region is {}",

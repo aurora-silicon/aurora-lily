@@ -914,6 +914,31 @@ pub fn moe_grouped(
     used: usize,
     experts: usize,
 ) -> Result<()> {
+    moe_grouped_slotted(
+        ctx, pass, gate_up, down, ff, x, sel, weights, out, sc, None, m, used, experts,
+    )
+}
+
+/// Like [`moe_grouped`], with an optional `(slot_of, n_slots)` expert-cache
+/// remapping table so `gate_up` and `down` can live in a shared slab of
+/// `n_slots` slots while `sel` carries global expert ids `0..experts`.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_slotted(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate_up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    weights: &Tensor,
+    out: &Tensor,
+    sc: &MoeGroupScratch,
+    slot_of: Option<(&Tensor, usize)>,
+    m: usize,
+    used: usize,
+    experts: usize,
+) -> Result<()> {
     check_f32(&[x, weights, out])?;
     let hidden = gate_up.cols;
     let pairs = m * used;
@@ -923,25 +948,43 @@ pub fn moe_grouped(
         "grouped MoE scratch"
     );
     ensure!(used.is_power_of_two(), "experts used {used}");
+    let expected_slots = slot_of.map_or(experts, |(_, n_slots)| n_slots);
     ensure!(
         hidden.is_multiple_of(64)
             && ff.is_multiple_of(64)
+            && gate_up.rows == expected_slots * 2 * ff
             && down.cols == ff
-            && down.rows == experts * hidden,
-        "grouped experts of {ff} x {hidden}"
+            && down.rows == expected_slots * hidden,
+        "grouped experts of {ff} x {hidden} (expected {expected_slots} slots)"
     );
-    let group = ctx.pipeline("glm53_moe_group", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &group,
-        &[
-            sel.binding(),
-            sc.pairs.binding(),
-            sc.tiles.binding(),
-            sc.tile_count.binding(),
-        ],
-        &[&u32_bytes(pairs), &u32_bytes(experts), &u32_bytes(64)],
-        Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (1024, 1, 1) },
-    )?;
+    if let Some((table, n_slots)) = slot_of {
+        crate::kernels::qwen_gguf::moe_group_slots_raw(
+            ctx,
+            pass,
+            sel,
+            &sc.pairs,
+            &sc.tiles,
+            &sc.tile_count,
+            table,
+            pairs,
+            experts,
+            n_slots,
+            64,
+        )?;
+    } else {
+        let group = ctx.pipeline("glm53_moe_group", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &group,
+            &[
+                sel.binding(),
+                sc.pairs.binding(),
+                sc.tiles.binding(),
+                sc.tile_count.binding(),
+            ],
+            &[&u32_bytes(pairs), &u32_bytes(experts), &u32_bytes(64)],
+            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (1024, 1, 1) },
+        )?;
+    }
     if mu {
         crate::kernels::glm53::to_bf16(ctx, pass, x, &sc.xb, m * hidden)?;
     }

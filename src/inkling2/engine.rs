@@ -341,8 +341,99 @@ impl LanguageModel for Inkling2Model {
     const MODEL_ID: &'static str = "inkling-2-mini";
 
     fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
-        let mut model = Inkling2Model::load(ctx, path)?;
-        model.memory_limit = options.memory_limit;
+        let explicit_slots = std::env::var("LILY_EXPERT_SLOTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .or(options.expert_slots);
+        let checkpoints = options.session_checkpoints.unwrap_or(
+            crate::serve::CHECKPOINTS_PER_SESSION
+                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+        );
+
+        // Derive an automatic memory limit when `--memory-limit-gb` is omitted
+        // and the GGUF file won't fit comfortably in live available RAM / GPU
+        // working set (matching `qwen4exp`), and cap explicit limits on Linux
+        // to the GPU heap working set.
+        let effective_limit = if !path.is_dir() {
+            let working_set = ctx.recommended_working_set() as u64;
+            options
+                .memory_limit
+                .map(|requested| {
+                    #[cfg(target_os = "linux")]
+                    {
+                        crate::qwen4exp::model::cap_limit_to_working_set(
+                            requested,
+                            working_set,
+                        )
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        requested
+                    }
+                })
+                .or_else(|| {
+                    let file_bytes = std::fs::metadata(path).ok()?.len();
+                    crate::qwen4exp::model::auto_gguf_memory_limit(
+                        file_bytes,
+                        crate::qwen4exp::weights::physical_memory(),
+                        crate::qwen4exp::weights::available_memory(),
+                        working_set,
+                        crate::qwen4exp::weights::aurora_gpu_budget(),
+                        false,
+                    )
+                })
+        } else {
+            options.memory_limit
+        };
+        if options.memory_limit.is_none()
+            && let Some(limit) = effective_limit
+        {
+            eprintln!(
+                "inkling2: auto memory limit {:.1} GiB ({:.1} GB) from available RAM / GPU working set",
+                limit as f64 / (1u64 << 30) as f64,
+                limit as f64 / 1e9,
+            );
+        }
+
+        // Decide before mapping the GGUF whether routed experts should stream
+        // from SSD via `ExpertCache` (2-tensor fused gate+up + down layout),
+        // skipping the 7.9+ GB routed-expert tensors from the GPU mmap so
+        // 9-10 GB checkpoints fit on 16 GB laptops alongside a live desktop.
+        let mut stream_store: Option<crate::qwen4exp::expert_store::GgufExpertStore> =
+            None;
+        if !path.is_dir() && (explicit_slots.is_some() || effective_limit.is_some()) {
+            let g = crate::gguf::Gguf::open(path)?;
+            let cfg = super::config::Config::from_gguf(&g)?;
+            if cfg.n_expert > 0 {
+                let store = crate::qwen4exp::expert_store::GgufExpertStore::open_fused_gate_up(
+                    &g,
+                    cfg.n_phys,
+                    cfg.n_expert,
+                    cfg.ff_expert,
+                    cfg.hidden,
+                )?;
+                let want_stream = if explicit_slots.is_some() {
+                    true
+                } else if let Some(limit) = effective_limit {
+                    let all_bytes: u64 = g.tensors.iter().map(|t| t.bytes).sum();
+                    let min_overhead = 512u64 << 20;
+                    all_bytes.saturating_add(min_overhead) > limit
+                } else {
+                    false
+                };
+                if want_stream {
+                    stream_store = Some(store);
+                }
+            }
+        }
+
+        let mut model = if stream_store.is_some() {
+            Inkling2Model::load_gguf_with_mapped(ctx, path, true)?
+        } else {
+            Inkling2Model::load(ctx, path)?
+        };
+        model.memory_limit = effective_limit;
 
         // Optional external DFlash2 parallel block-diffusion drafter (`--dflash2`
         // / `LILY_DFLASH2`, e.g. `incoai/Inkling-2-Mini-DFlash2`), plus optional
@@ -447,38 +538,184 @@ impl LanguageModel for Inkling2Model {
         let ane_auto = std::env::var("LILY_ANE_PREFILL").is_err();
         #[cfg(target_os = "linux")]
         {
-            let checkpoints = options.session_checkpoints.unwrap_or(
-                crate::serve::CHECKPOINTS_PER_SESSION
-                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
-            );
-            let max_ane_bytes = model.memory_limit.map(|limit| {
-                let used = (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
-                let min_session = model.recurrent_bytes() as u64
-                    * (1 + checkpoints as u64)
-                    + 512 * model.bytes_per_token() as u64;
-                // Reserve ~512 MiB for prefill scratch and KV headroom past 512
-                // tokens before allocating half of the remaining spare budget to
-                // ANE (capped at 2 GiB total resident).
-                let min_scratch = 512u64 << 20;
-                let spare = limit.saturating_sub(
-                    used.saturating_add(min_session).saturating_add(min_scratch),
-                );
-                (spare / 2).min(2048 << 20)
-            });
-            model.ane = match super::ane_prefill::Inkling2AnePrefill::maybe_load(
-                ctx,
-                &model.cfg,
-                &model.layers,
-                max_ane_bytes,
-            ) {
-                Ok(a) => a,
-                Err(e) => {
-                    eprintln!(
-                        "inkling2 ane: initialization failed ({e:#}); falling back to GPU prefill"
+            let skip_auto_ane = ane_auto
+                && stream_store.as_ref().is_some_and(|store| {
+                    let Some(limit) = model.memory_limit else {
+                        return false;
+                    };
+                    let used = (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
+                    let min_session = model.recurrent_bytes() as u64
+                        * (1 + checkpoints as u64)
+                        + 4096 * model.bytes_per_token() as u64;
+                    let min_scratch = 512u64 << 20;
+                    let avail = limit.saturating_sub(
+                        used.saturating_add(min_session).saturating_add(min_scratch),
                     );
-                    None
-                }
+                    // Under tight SSD expert streaming (< 75% of physical
+                    // experts fit resident), preserve the full headroom for
+                    // resident GPU experts rather than stealing slab slots for
+                    // automatic ANE prefill.
+                    avail.saturating_mul(4) < store.total_expert_bytes().saturating_mul(3)
+                });
+            if skip_auto_ane {
+                eprintln!(
+                    "inkling2 ane: skipped under tight SSD expert streaming (<75% resident); set LILY_ANE_PREFILL to force"
+                );
+            } else {
+                let max_ane_bytes = model.memory_limit.map(|limit| {
+                    let used = (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
+                    let min_session = model.recurrent_bytes() as u64
+                        * (1 + checkpoints as u64)
+                        + 512 * model.bytes_per_token() as u64;
+                    let min_scratch = 512u64 << 20;
+                    let min_slab = stream_store
+                        .as_ref()
+                        .map_or(0u64, |s| s.min_slab_bytes());
+                    let spare = limit.saturating_sub(
+                        used.saturating_add(min_session)
+                            .saturating_add(min_scratch)
+                            .saturating_add(min_slab),
+                    );
+                    if stream_store.is_some() {
+                        (spare / 3).min(1536 << 20)
+                    } else {
+                        (spare / 2).min(2048 << 20)
+                    }
+                });
+                model.ane = match super::ane_prefill::Inkling2AnePrefill::maybe_load(
+                    ctx,
+                    &model.cfg,
+                    &model.layers,
+                    max_ane_bytes,
+                ) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!(
+                            "inkling2 ane: initialization failed ({e:#}); falling back to GPU prefill"
+                        );
+                        None
+                    }
+                };
+            }
+        }
+
+        if let Some(store) = stream_store {
+            if crate::qwen4exp::expert_store::GgufExpertStore::resolve_nocache(
+                model.memory_limit.is_some(),
+            ) {
+                store.set_nocache(true)?;
+            }
+            let bucket_slots = if let Some(n) = explicit_slots {
+                store.split_slots_for_total(n)?
+            } else {
+                let limit = model.memory_limit.expect("streaming without slots needs limit");
+                let used = (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
+                let probe_scratch = |m: &Inkling2Model, rows: usize| -> Result<u64> {
+                    let before_sc = ctx.current_allocated();
+                    let probe_sc = m.new_scratch(ctx, rows)?;
+                    let est = ctx.current_allocated().saturating_sub(before_sc) as u64;
+                    drop(probe_sc);
+                    Ok(est)
+                };
+                let full_rows = model.prefill_rows;
+                let half_rows = (full_rows / 2).max(256);
+                let scratch_full = probe_scratch(&model, full_rows)?;
+                let scratch_half = if half_rows < full_rows {
+                    probe_scratch(&model, half_rows)?
+                } else {
+                    scratch_full
+                };
+                let target_ctx = options
+                    .session_context
+                    .map_or(8192, |s| s.max_seq)
+                    .clamp(4096, 16384);
+                let session_for = |ctx_len: usize| -> u64 {
+                    model.session_peak(capacity_cap(ctx_len), checkpoints)
+                };
+                let fixed_for = |scratch_est: u64, ctx_len: usize| -> u64 {
+                    used.saturating_add(scratch_est)
+                        .saturating_add(session_for(ctx_len))
+                };
+                let budget_full = limit.saturating_sub(fixed_for(scratch_full, target_ctx));
+                let budget_half = limit.saturating_sub(fixed_for(scratch_half, target_ctx));
+                let slab_budget = if budget_full >= store.min_slab_bytes() {
+                    budget_full
+                } else if budget_half >= store.min_slab_bytes() {
+                    budget_half
+                } else {
+                    limit.saturating_sub(fixed_for(scratch_half, 4096))
+                };
+                store.split_slots_for_budget(slab_budget)?
             };
+            let slab_bytes: u64 = bucket_slots
+                .iter()
+                .zip(store.buckets())
+                .map(|(&s, b)| s as u64 * b.slice_bytes() as u64)
+                .sum();
+            let total_slots: usize = bucket_slots.iter().sum();
+            let total_exps = store.layers() * store.experts();
+            let usage_env =
+                std::env::var_os("LILY_EXPERT_USAGE").map(std::path::PathBuf::from);
+            let usage_explicit = usage_env.is_some() || options.expert_usage.is_some();
+            let usage_path = usage_env.or_else(|| options.expert_usage.clone());
+            let ranking = match &usage_path {
+                Some(p) => {
+                    let loaded = crate::qwen4exp::expert_store::UsageRanking::load(p)?;
+                    if loaded.layers == model.cfg.n_phys
+                        && loaded.experts == model.cfg.n_expert
+                    {
+                        loaded
+                    } else if usage_explicit {
+                        anyhow::bail!(
+                            "expert usage {} ({} layers, {} experts) does not match inkling2 ({} physical layers, {} experts)",
+                            p.display(),
+                            loaded.layers,
+                            loaded.experts,
+                            model.cfg.n_phys,
+                            model.cfg.n_expert
+                        );
+                    } else {
+                        crate::qwen4exp::expert_store::UsageRanking::uniform(
+                            model.cfg.n_phys,
+                            model.cfg.n_expert,
+                        )
+                    }
+                }
+                None => crate::qwen4exp::expert_store::UsageRanking::uniform(
+                    model.cfg.n_phys,
+                    model.cfg.n_expert,
+                ),
+            };
+            let adapt = std::env::var("LILY_EXPERT_ADAPT").map_or(true, |v| v != "0");
+            let half_life = std::env::var("LILY_EXPERT_HALF_LIFE")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(crate::qwen4exp::expert_store::LiveUsage::HALF_LIFE_TOKENS);
+            let lru_share = std::env::var("LILY_EXPERT_LRU_SHARE")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.1);
+            let mut cache =
+                crate::qwen4exp::expert_cache::ExpertCache::new_gguf(
+                    ctx,
+                    &store,
+                    &bucket_slots,
+                )?;
+            cache.fill_and_serve_gguf(
+                store,
+                &ranking,
+                model.cfg.n_expert_used,
+                lru_share,
+                half_life,
+                adapt,
+                options.expert_usage_out.clone(),
+            )?;
+            eprintln!(
+                "inkling2 expert cache: {total_slots}/{total_exps} physical slots ({:.1}% resident, {:.2} GiB slab)",
+                100.0 * total_slots as f64 / total_exps.max(1) as f64,
+                slab_bytes as f64 / (1u64 << 30) as f64,
+            );
+            model.attach_expert_cache(cache)?;
         }
 
         // Fit prompt chunk size and max context under `--memory-limit-gb`,
@@ -692,53 +929,66 @@ impl LanguageModel for Inkling2Model {
         slot_out: usize,
         draw: Draw<'_>,
     ) -> Result<EncodedPass<'a>> {
+        if let Some(cache) = &self.expert_cache {
+            cache.link().set_position(Some(state.pos));
+        }
         let cp = ctx.begin_concurrent()?;
         #[cfg(target_os = "linux")]
         cp.set_short();
+        let first_seq = self.expert_cache.as_ref().map(|c| c.link().last_seq() + 1);
         let tok_in = scratch.next_token.view(slot_in, &[1])?;
         let df_aux = scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, 1));
-        self.encode_forward_rows_dyn_with_aux(
-            ctx,
-            &cp,
-            state,
-            scratch,
-            1,
-            Some(&tok_in),
-            false,
-            true,
-            false,
-            false,
-            None,
-            df_aux,
-        )?;
-        if let (Some(df), Some(dst), Some(dsc)) =
-            (&self.dflash2, &state.dflash2, &scratch.dflash2)
-        {
-            df.materialize_ctx(
+        let res = (|| -> Result<EncodedPass<'a>> {
+            self.encode_forward_rows_dyn_with_aux(
                 ctx,
                 &cp,
-                dst,
-                dsc,
-                &dsc.aux_verify,
+                state,
+                scratch,
                 1,
-                crate::kernels::Arg::Const(1),
-                state.pos,
-                0,
-                &scratch.dflash2_dequant,
+                Some(&tok_in),
+                false,
+                true,
+                false,
+                false,
+                None,
+                df_aux,
             )?;
+            if let (Some(df), Some(dst), Some(dsc)) =
+                (&self.dflash2, &state.dflash2, &scratch.dflash2)
+            {
+                df.materialize_ctx(
+                    ctx,
+                    &cp,
+                    dst,
+                    dsc,
+                    &dsc.aux_verify,
+                    1,
+                    crate::kernels::Arg::Const(1),
+                    state.pos,
+                    0,
+                    &scratch.dflash2_dequant,
+                )?;
+            }
+            cp.memory_barrier()?;
+            let out = scratch.next_token.view(slot_out, &[1])?;
+            sample_f32(
+                ctx,
+                &cp,
+                &scratch.logits,
+                &scratch.sampler,
+                draw.params,
+                draw.step,
+                &out,
+            )?;
+            cp.end()
+        })();
+        let queued = first_seq
+            .and_then(|s| self.expert_cache.as_ref()?.link().queued_since(s));
+        let encoded = res?;
+        if let Some(q) = queued {
+            q.keep();
         }
-        cp.memory_barrier()?;
-        let out = scratch.next_token.view(slot_out, &[1])?;
-        sample_f32(
-            ctx,
-            &cp,
-            &scratch.logits,
-            &scratch.sampler,
-            draw.params,
-            draw.step,
-            &out,
-        )?;
-        cp.end()
+        Ok(encoded)
     }
 
     fn max_drafts(&self) -> usize {
@@ -1020,7 +1270,7 @@ impl LanguageModel for Inkling2Model {
         };
 
         #[cfg(target_os = "linux")]
-        let ahead_pass = if can_dyn {
+        let ahead_pass = if can_dyn && self.expert_cache.is_none() {
             let ahead = scratch.verify.as_mut().and_then(|v| v.ahead.take());
             match ahead {
                 Some(a)
@@ -1058,10 +1308,15 @@ impl LanguageModel for Inkling2Model {
                     .verify
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
+                if let Some(cache) = &self.expert_cache {
+                    cache.link().set_position(Some(pos_before));
+                }
                 let cp = ctx.begin_concurrent()?;
                 #[cfg(target_os = "linux")]
                 cp.set_short();
-                self.encode_verify_body(
+                let first_seq =
+                    self.expert_cache.as_ref().map(|c| c.link().last_seq() + 1);
+                let res = self.encode_verify_body(
                     ctx,
                     &cp,
                     state,
@@ -1077,8 +1332,15 @@ impl LanguageModel for Inkling2Model {
                     use_df2_spec,
                     n_entries,
                     max_hist_floats,
-                )?;
-                cp.commit()?
+                );
+                let queued = first_seq
+                    .and_then(|s| self.expert_cache.as_ref()?.link().queued_since(s));
+                res?;
+                let pending = cp.commit()?;
+                if let Some(q) = queued {
+                    q.keep();
+                }
+                pending
             }
         };
 
@@ -1086,6 +1348,7 @@ impl LanguageModel for Inkling2Model {
         // with this step's ~32 ms GPU execution so the next submission starts immediately!
         #[cfg(target_os = "linux")]
         if can_dyn
+            && self.expert_cache.is_none()
             && !ctx.profiling()
             && let (Some(ds), Some(ds_state)) = (&self.dspark, &state.dspark)
         {

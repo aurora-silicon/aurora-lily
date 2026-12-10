@@ -299,4 +299,21 @@ fn resident_byte_estimates_track_compiled_hwx_kernel_footprint() {
             "swiglu {quant:?} estimate {est} drifted >10% from actual {actual}"
         );
     }
+
+    // Fused GeGLU FFN subgraph (Gemma 4 dense shared MLP shape) compiles cleanly
+    // across Int4 / Int8 and matches the same resident-byte estimator.
+    for quant in [AneQuant::Int4, AneQuant::Int8] {
+        let hwx =
+            compile_geglu_ffn_weights(DRM_ANE_CHIP_H16, quant, m, h, ff, &g, &u, &d)
+                .expect("compile geglu");
+        let sections = build_sections_from_hwx(&hwx).expect("sections");
+        let actual =
+            hwx_kernel_resident_bytes(&hwx, &sections).expect("resident") as u64;
+        let est = estimate_gated_ffn_resident_bytes(quant, h, ff, m);
+        let diff = est.abs_diff(actual);
+        assert!(
+            diff * 10 <= actual,
+            "geglu {quant:?} estimate {est} drifted >10% from actual {actual}"
+        );
+    }
 }
