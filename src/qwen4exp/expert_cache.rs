@@ -473,7 +473,8 @@ impl ExpertCache {
         for (spec, &n_slots) in store.buckets().iter().zip(bucket_slots) {
             ensure!(n_slots > 0, "every GGUF expert bucket needs at least one slot");
             let fused_gate_up = spec.region_lens[1] == 0;
-            let gate_rows = if fused_gate_up { n_slots * 2 * inter } else { n_slots * inter };
+            let gate_rows =
+                if fused_gate_up { n_slots * 2 * inter } else { n_slots * inter };
             let gate_buf =
                 Tensor::zeros(ctx, &[n_slots * spec.region_lens[0]], DType::I8)?;
             let up = if fused_gate_up {
@@ -481,17 +482,11 @@ impl ExpertCache {
             } else {
                 let up_buf =
                     Tensor::zeros(ctx, &[n_slots * spec.region_lens[1]], DType::I8)?;
-                Some(QWeight::new(
-                    up_buf,
-                    spec.up_ty,
-                    spec.gate_cols,
-                    n_slots * inter,
-                )?)
+                Some(QWeight::new(up_buf, spec.up_ty, spec.gate_cols, n_slots * inter)?)
             };
             let down_buf =
                 Tensor::zeros(ctx, &[n_slots * spec.region_lens[2]], DType::I8)?;
-            let gate =
-                QWeight::new(gate_buf, spec.gate_ty, spec.gate_cols, gate_rows)?;
+            let gate = QWeight::new(gate_buf, spec.gate_ty, spec.gate_cols, gate_rows)?;
             let down =
                 QWeight::new(down_buf, spec.down_ty, spec.down_cols, n_slots * hidden)?;
             buckets.push(GgufBucketSlab {
@@ -825,6 +820,7 @@ impl ExpertCache {
                 experts,
                 bucket.n_slots,
                 bucket.layers.len(),
+                sub_ranking.is_uniform(),
             );
             let policy = SlotPolicy::new(
                 bucket.n_slots,
@@ -899,17 +895,23 @@ impl ExpertCache {
 }
 
 /// Safe LRU share for one GGUF quant-type bucket: `0.0` when every expert in
-/// the bucket fits resident; otherwise at least `experts` LRU slots (so a full
-/// prefill layer routing all `experts` never returns `Lookup::Full`), preferring
+/// the bucket fits resident; `1.0` when the usage ranking is uniform (no prior
+/// data, so pinning arbitrary expert IDs would waste slab capacity and starve
+/// decode LRU); otherwise at least `experts` LRU slots (so a full prefill
+/// layer routing all `experts` never returns `Lookup::Full`), preferring
 /// `SlotPolicy::lru_share_for` when larger.
 fn gguf_bucket_lru_share(
     requested: f64,
     experts: usize,
     n_slots: usize,
     bucket_layers: usize,
+    uniform: bool,
 ) -> f64 {
     if n_slots >= bucket_layers * experts {
         return 0.0;
+    }
+    if uniform {
+        return 1.0;
     }
     let base = SlotPolicy::lru_share_for(requested, experts, n_slots);
     let safe_min = ((experts as f64 + 0.5) / n_slots as f64).min(1.0);

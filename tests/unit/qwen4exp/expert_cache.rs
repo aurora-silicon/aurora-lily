@@ -307,3 +307,24 @@ fn a_warm_pass_nobody_releases_ends_at_its_cap() {
     );
     assert!(times[times.len() / 2] < 20.0, "{times:?}");
 }
+
+#[test]
+fn uniform_ranking_uses_full_lru_and_ranked_keeps_pinned() {
+    use super::{UsageRanking, gguf_bucket_lru_share};
+
+    let uniform = UsageRanking::uniform(4, 128);
+    assert!(uniform.is_uniform());
+    let mut ranked = UsageRanking::uniform(4, 128);
+    ranked.counts[0][0] = 100;
+    assert!(!ranked.is_uniform());
+
+    // Fully resident bucket pins everything regardless of ranking.
+    assert_eq!(gguf_bucket_lru_share(0.1, 128, 512, 4, true), 0.0);
+    assert_eq!(gguf_bucket_lru_share(0.1, 128, 512, 4, false), 0.0);
+
+    // Partial bucket with no usage prior keeps all slots in LRU.
+    assert_eq!(gguf_bucket_lru_share(0.1, 128, 256, 4, true), 1.0);
+    // Partial bucket with a real usage ranking preserves pinned slots.
+    let ranked_share = gguf_bucket_lru_share(0.1, 128, 2048, 29, false);
+    assert!((ranked_share - 0.1).abs() < 1e-6, "got {ranked_share}");
+}

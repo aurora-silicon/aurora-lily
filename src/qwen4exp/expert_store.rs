@@ -372,6 +372,18 @@ impl UsageRanking {
         Self { layers, experts, counts: vec![vec![0; experts]; layers] }
     }
 
+    /// Whether every slice carries the same count (no usage information, as
+    /// produced by [`Self::uniform`]). Pinning arbitrary slots from a uniform
+    /// ranking wastes slab capacity on unranked expert IDs; callers with a
+    /// uniform prior should keep unpinned LRU slots instead.
+    pub fn is_uniform(&self) -> bool {
+        let mut iter = self.counts.iter().flatten().copied();
+        let Some(first) = iter.next() else {
+            return true;
+        };
+        iter.all(|c| c == first)
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             self.counts.len() == self.layers
@@ -1044,7 +1056,10 @@ impl GgufExpertStore {
         inter: usize,
         hidden: usize,
     ) -> Result<Self> {
-        ensure!(layers > 0 && experts > 0, "GGUF expert store needs layers and experts");
+        ensure!(
+            layers > 0 && experts > 0,
+            "GGUF expert store needs layers and experts"
+        );
         let file = File::open(&g.path)
             .with_context(|| format!("opening {}", g.path.display()))?;
         let mut tensors = Vec::with_capacity(layers);
