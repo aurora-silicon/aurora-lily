@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::model::{
     Inkling2Model, Inkling2State, MAX_SEQ, Scratch, capacity_cap, check_tokens,
@@ -417,7 +417,12 @@ impl LanguageModel for Inkling2Model {
                     true
                 } else if let Some(limit) = effective_limit {
                     let all_bytes: u64 = g.tensors.iter().map(|t| t.bytes).sum();
-                    let min_overhead = 512u64 << 20;
+                    let min_session = super::model::session_peak_for_cfg(
+                        &cfg,
+                        capacity_cap(4096),
+                        checkpoints,
+                    );
+                    let min_overhead = (256u64 << 20).saturating_add(min_session);
                     all_bytes.saturating_add(min_overhead) > limit
                 } else {
                     false
@@ -601,14 +606,16 @@ impl LanguageModel for Inkling2Model {
 
         if let Some(store) = stream_store {
             if crate::qwen4exp::expert_store::GgufExpertStore::resolve_nocache(
-                model.memory_limit.is_some(),
+                model.memory_limit,
             ) {
                 store.set_nocache(true)?;
             }
             let bucket_slots = if let Some(n) = explicit_slots {
                 store.split_slots_for_total(n)?
             } else {
-                let limit = model.memory_limit.expect("streaming without slots needs limit");
+                let limit = model
+                    .memory_limit
+                    .context("streaming without --expert-slots requires a memory limit")?;
                 let used = (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
                 let probe_scratch = |m: &Inkling2Model, rows: usize| -> Result<u64> {
                     let before_sc = ctx.current_allocated();
@@ -935,7 +942,6 @@ impl LanguageModel for Inkling2Model {
         let cp = ctx.begin_concurrent()?;
         #[cfg(target_os = "linux")]
         cp.set_short();
-        let first_seq = self.expert_cache.as_ref().map(|c| c.link().last_seq() + 1);
         let tok_in = scratch.next_token.view(slot_in, &[1])?;
         let df_aux = scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, 1));
         let res = (|| -> Result<EncodedPass<'a>> {
@@ -982,13 +988,7 @@ impl LanguageModel for Inkling2Model {
             )?;
             cp.end()
         })();
-        let queued = first_seq
-            .and_then(|s| self.expert_cache.as_ref()?.link().queued_since(s));
-        let encoded = res?;
-        if let Some(q) = queued {
-            q.keep();
-        }
-        Ok(encoded)
+        res
     }
 
     fn max_drafts(&self) -> usize {
@@ -1314,9 +1314,7 @@ impl LanguageModel for Inkling2Model {
                 let cp = ctx.begin_concurrent()?;
                 #[cfg(target_os = "linux")]
                 cp.set_short();
-                let first_seq =
-                    self.expert_cache.as_ref().map(|c| c.link().last_seq() + 1);
-                let res = self.encode_verify_body(
+                self.encode_verify_body(
                     ctx,
                     &cp,
                     state,
@@ -1332,15 +1330,8 @@ impl LanguageModel for Inkling2Model {
                     use_df2_spec,
                     n_entries,
                     max_hist_floats,
-                );
-                let queued = first_seq
-                    .and_then(|s| self.expert_cache.as_ref()?.link().queued_since(s));
-                res?;
-                let pending = cp.commit()?;
-                if let Some(q) = queued {
-                    q.keep();
-                }
-                pending
+                )?;
+                cp.commit()?
             }
         };
 

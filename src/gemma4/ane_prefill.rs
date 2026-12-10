@@ -19,7 +19,7 @@
 //!      (`2048 x 2816`, 25%) concurrently.
 //!    - Global layers (`k == v`, `v.is_none()`): `q` (`8192 x 2816`, 89%) on
 //!      ANE while Borealis computes `k` (`1024 x 2816`, 11%) concurrently.
-//!    - Shared-KV layers: `q` split 75% ANE / 25% GPU by rows.
+//!    - Shared-KV layers: `q` runs on ANE.
 //! 3. **Attention Output (`attn_o`)**: split ~75% ANE / ~25% GPU by rows
 //!    (`o_chunk_m = 384`, so 512 rows -> 384 ANE + 128 GPU in a single ANE
 //!    launch), with the GPU tail slice running concurrently inside
@@ -887,15 +887,5 @@ fn o_ane_rows_for(dmabuf_sync: bool, o_chunk_m: usize, m: usize) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::o_ane_rows_for;
-
-    #[test]
-    fn o_ane_rows_splits_75_25_for_dmabuf_chunks() {
-        assert_eq!(o_ane_rows_for(false, 384, 512), 512);
-        assert_eq!(o_ane_rows_for(true, 384, 64), 64);
-        assert_eq!(o_ane_rows_for(true, 384, 256), 192);
-        assert_eq!(o_ane_rows_for(true, 384, 512), 384);
-        assert_eq!(o_ane_rows_for(true, 384, 1024), 768);
-    }
-}
+#[path = "../../tests/unit/gemma4_ane_prefill.rs"]
+mod tests;

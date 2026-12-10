@@ -984,18 +984,7 @@ impl Inkling2Model {
 
     /// Fixed recurrent bytes per session (SWA KV rings + all 48 short-conv states + DSpark f_rnn_last).
     pub fn recurrent_bytes(&self) -> usize {
-        let hist_len = self.cfg.sconv_l_cache - 1;
-        let swa_slots = self.cfg.window + ATTN_ROWS;
-        let target: usize = (0..self.cfg.n_visits)
-            .map(|slot| {
-                let p = self.cfg.phys_of_slot(slot);
-                let kw = self.cfg.kv_width(p);
-                let h = self.cfg.hidden;
-                let sconv = 4 * hist_len * (2 * kw + 2 * h);
-                let ring = if self.cfg.swa[p] { 2 * 2 * swa_slots * kw } else { 0 };
-                sconv + ring
-            })
-            .sum();
+        let target = recurrent_bytes_for_cfg(&self.cfg);
         let dspark = self.dspark.as_ref().map_or(0, |ds| ds.cfg.hidden * 4);
         let dflash2 = self
             .dflash2
@@ -1578,8 +1567,6 @@ impl Inkling2Model {
 
         let gated = self.expert_cache.is_some();
         for (visit_idx, &(slot, ip, pass_idx)) in self.schedule.iter().enumerate() {
-            let mut visit_queued: Option<crate::qwen4exp::expert_cache::QueuedRequests> =
-                None;
             let cp = fp.as_pass();
             let plan = &sc.visit_plans[visit_idx];
 
@@ -3341,7 +3328,10 @@ impl Inkling2Model {
             }
 
             let rows_k = rows * self.cfg.n_expert_used;
+            let slotted_with_scales = layer.slot_of.is_some()
+                && (layer.gate_up_scale.is_some() || layer.down_scale.is_some());
             let use_moe_mu = rows > ATTN_SPLIT_MAX_ROWS
+                && !slotted_with_scales
                 && ctx.matrix_units()
                 && h.is_multiple_of(64)
                 && self.cfg.ff_expert.is_multiple_of(64)
@@ -3425,11 +3415,8 @@ impl Inkling2Model {
                         && layer.slot_of.is_some()
                     {
                         let link = cache.link();
-                        let first_seq = link.last_seq() + 1;
                         let seq = link.enqueue(ip, &sc.exp_ids, rows_k);
-                        if fp.is_owned() {
-                            visit_queued = link.queued_since(first_seq);
-                        }
+                        cp.on_abandon(link.canceller(seq));
                         cp.signal_event(&link.routed, seq)?;
                         cp.wait_event(&link.ready, seq)?;
                     }
@@ -3442,12 +3429,16 @@ impl Inkling2Model {
                 || (layer.slot_of.is_some() && !use_moe_mu && !use_moe_sgemm);
             if use_scalar_moe {
                 let (exp_for_weights, gu_scale_arg, dn_scale_arg, per_rk_scale) =
-                    if let (Some(slot_of), Some(moe_slots), Some(gu_rk), Some(dn_rk)) = (
-                        &layer.slot_of,
-                        &sc.moe_slots,
-                        &sc.moe_gu_scale_rk,
-                        &sc.moe_dn_scale_rk,
-                    ) {
+                    if let Some(slot_of) = &layer.slot_of {
+                        let (Some(moe_slots), Some(gu_rk), Some(dn_rk)) = (
+                            &sc.moe_slots,
+                            &sc.moe_gu_scale_rk,
+                            &sc.moe_dn_scale_rk,
+                        ) else {
+                            anyhow::bail!(
+                                "inkling2: expert cache attached without slotted MoE scratch buffers"
+                            );
+                        };
                         ik::moe_remap_slots_scales(
                             ctx,
                             cp,
@@ -3732,11 +3723,7 @@ impl Inkling2Model {
                 }
             }
             if gated && fp.is_owned() {
-                fp.commit_and_begin(ctx, true, || {
-                    if let Some(q) = visit_queued.take() {
-                        q.keep();
-                    }
-                })?;
+                fp.commit_and_begin(ctx, true, || {})?;
             }
         }
 
@@ -4387,6 +4374,45 @@ impl Inkling2Model {
         }
         Ok(())
     }
+}
+
+pub(crate) fn recurrent_bytes_for_cfg(cfg: &Config) -> usize {
+    let hist_len = cfg.sconv_l_cache - 1;
+    let swa_slots = cfg.window + ATTN_ROWS;
+    (0..cfg.n_visits)
+        .map(|slot| {
+            let p = cfg.phys_of_slot(slot);
+            let kw = cfg.kv_width(p);
+            let h = cfg.hidden;
+            let sconv = 4 * hist_len * (2 * kw + 2 * h);
+            let ring = if cfg.swa[p] { 2 * 2 * swa_slots * kw } else { 0 };
+            sconv + ring
+        })
+        .sum()
+}
+
+/// Config-only estimate of [`Inkling2Model::session_peak`] (target layers
+/// without drafters) used before mapping weights to decide SSD streaming.
+pub(crate) fn session_peak_for_cfg(
+    cfg: &Config,
+    capacity: usize,
+    checkpoints: usize,
+) -> u64 {
+    let per_tok: u64 = (0..cfg.n_visits)
+        .map(|slot| {
+            let p = cfg.phys_of_slot(slot);
+            if cfg.swa[p] { 0u64 } else { (2 * 2 * cfg.kv_width(p)) as u64 }
+        })
+        .sum();
+    let resize: u64 = (0..cfg.n_visits)
+        .filter_map(|slot| {
+            let p = cfg.phys_of_slot(slot);
+            (!cfg.swa[p]).then(|| (2 * 2 * cfg.kv_width(p)) as u64)
+        })
+        .max()
+        .unwrap_or(0);
+    let rec = recurrent_bytes_for_cfg(cfg) as u64;
+    rec * (1 + checkpoints as u64) + capacity as u64 * (per_tok + resize)
 }
 
 #[cfg(test)]

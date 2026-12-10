@@ -558,12 +558,17 @@ impl Gemma4Model {
     }
 
     pub fn new_scratch(&self, ctx: &MetalContext, capacity: usize) -> Result<Scratch> {
-        Scratch::new_with_verify(
+        #[cfg(target_os = "linux")]
+        let separate_m2 = self.ane.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let separate_m2 = false;
+        Scratch::new_with_verify_and_m2(
             ctx,
             &self.cfg,
             capacity,
             self.max_run_rows(),
             self.verify_max_rows,
+            separate_m2,
         )
     }
 }
@@ -839,7 +844,7 @@ impl Scratch {
         capacity: usize,
         rows: usize,
     ) -> Result<Self> {
-        Self::new_with_verify(ctx, cfg, capacity, rows, MAX_ROWS)
+        Self::new_with_verify_and_m2(ctx, cfg, capacity, rows, MAX_ROWS, false)
     }
 
     /// Scratch for states of up to `capacity` tokens, runs of up to `rows`
@@ -850,6 +855,20 @@ impl Scratch {
         capacity: usize,
         rows: usize,
         verify_rows: usize,
+    ) -> Result<Self> {
+        Self::new_with_verify_and_m2(ctx, cfg, capacity, rows, verify_rows, false)
+    }
+
+    /// Like [`Self::new_with_verify`], optionally giving `m2` its own buffer
+    /// (instead of aliasing `n1`) when dense ANE FFN tail sub-chunks read `n1`
+    /// after `moe_grouped_slotted` writes `m2`.
+    pub fn new_with_verify_and_m2(
+        ctx: &MetalContext,
+        cfg: &Config,
+        capacity: usize,
+        rows: usize,
+        verify_rows: usize,
+        separate_m2: bool,
     ) -> Result<Self> {
         ensure!(
             (MAX_ROWS..=WIDE_VERIFY_ROWS).contains(&verify_rows),
@@ -960,7 +979,11 @@ impl Scratch {
             mid: g.clone(),
             g,
             m1: t.clone(),
-            m2: n1.clone(),
+            // When dense ANE FFN is active on chunks > ANE chunk_m (e.g. 1024
+            // rows with 512-row ANE), `run_dense_ffn_tail` reads `n1` rows
+            // `chunk_m..m` after `moe_grouped_slotted` writes `m2`, so keep
+            // `m2` disjoint from `n1`. Non-ANE runs keep the zero-cost alias.
+            m2: if separate_m2 { f(m * h)? } else { n1.clone() },
             n1,
             t,
             moe,
@@ -1236,32 +1259,21 @@ impl Gemma4Model {
         }
         if m <= sc.verify_rows {
             let pass = self.begin(ctx)?;
-            let first_seq = self.expert_cache.as_ref().map(|c| c.link().last_seq() + 1);
-            let res = (|| -> Result<()> {
-                self.encode_layers_ext(
-                    ctx,
-                    &pass,
-                    st,
-                    sc,
-                    &sc.tokens,
-                    ple_tokens,
-                    soft,
-                    m,
-                    logits,
-                    0..n,
-                    non_causal_k_max,
-                )?;
-                tail(&pass)?;
-                Ok(())
-            })();
-            let queued = first_seq
-                .and_then(|s| self.expert_cache.as_ref()?.link().queued_since(s));
-            res?;
-            let pending = pass.commit()?;
-            if let Some(q) = queued {
-                q.keep();
-            }
-            return pending.wait();
+            self.encode_layers_ext(
+                ctx,
+                &pass,
+                st,
+                sc,
+                &sc.tokens,
+                ple_tokens,
+                soft,
+                m,
+                logits,
+                0..n,
+                non_causal_k_max,
+            )?;
+            tail(&pass)?;
+            return pass.commit()?.wait();
         }
         let mut pending: std::collections::VecDeque<crate::metal::PendingPass<'_>> =
             std::collections::VecDeque::new();
@@ -1288,8 +1300,7 @@ impl Gemma4Model {
             if self.expert_cache.is_some() {
                 pass.gate_host_waits();
             }
-            let first_seq = self.expert_cache.as_ref().map(|c| c.link().last_seq() + 1);
-            let res = self.encode_layers_ext(
+            self.encode_layers_ext(
                 ctx,
                 &pass,
                 st,
@@ -1301,26 +1312,15 @@ impl Gemma4Model {
                 logits,
                 il..il + 1,
                 non_causal_k_max,
-            );
-            let queued = first_seq
-                .and_then(|s| self.expert_cache.as_ref()?.link().queued_since(s));
-            res?;
+            )?;
             while pending.len() >= 2 {
                 pending.pop_front().expect("in flight").wait()?;
             }
             if il + 1 == n {
                 (tail.take().expect("tail runs once"))(&pass)?;
-                let p = pass.commit()?;
-                if let Some(q) = queued {
-                    q.keep();
-                }
-                p.wait()?;
+                pass.commit()?.wait()?;
             } else {
-                let p = pass.commit()?;
-                if let Some(q) = queued {
-                    q.keep();
-                }
-                pending.push_back(p);
+                pending.push_back(pass.commit()?);
             }
         }
         for p in pending {
@@ -1717,6 +1717,7 @@ impl Gemma4Model {
                 )?;
                 let link = cache.link();
                 let seq = link.enqueue(il, &ms.sel, m * cfg.n_expert_used);
+                pass.on_abandon(link.canceller(seq));
                 pass.signal_event(&link.routed, seq)?;
                 self.proj_q8(
                     ctx,
@@ -2054,7 +2055,7 @@ impl Gemma4Model {
         pass.memory_barrier()?;
 
         for il in 0..n {
-            let (next_pass, queued) = self.encode_layer_ane(
+            pass = self.encode_layer_ane(
                 ctx,
                 ane,
                 pass,
@@ -2066,21 +2067,14 @@ impl Gemma4Model {
                 m,
                 non_causal_k_max,
             )?;
-            pass = next_pass;
             if il + 1 < n {
                 ring.push(pass.commit()?)?;
-                if let Some(q) = queued {
-                    q.keep();
-                }
                 pass = begin_pass(ctx)?;
             } else {
                 g4::copy(ctx, &pass, &sc.h_row(m - 1, cfg.hidden)?, &st.h_last, cfg.hidden)?;
                 self.encode_head(ctx, &pass, sc, m, logits)?;
                 tail(&pass)?;
                 ring.push(pass.commit()?)?;
-                if let Some(q) = queued {
-                    q.keep();
-                }
                 return ring.wait_all();
             }
         }
@@ -2101,7 +2095,7 @@ impl Gemma4Model {
         il: usize,
         m: usize,
         non_causal_k_max: usize,
-    ) -> Result<(ComputePass<'a>, Option<crate::qwen4exp::expert_cache::QueuedRequests>)> {
+    ) -> Result<ComputePass<'a>> {
         let cfg = &self.cfg;
         let l = &self.layers[il];
         let kv_il = cfg.kv_source[il];
@@ -2242,6 +2236,13 @@ impl Gemma4Model {
                     let n = turn.min(m - off);
                     let qo = sc.qo.view(off * qw, &[n * qw])?;
                     let heads = sc.heads.view(off * qw, &[n * qw])?;
+                    ensure!(
+                        n > sc.verify_rows
+                            || g4::attn_chunks_kmax(&a, pos0 + off, n, layer_k_max)
+                                <= sc.chunks,
+                        "attention past the scratch's {} chunks",
+                        sc.chunks
+                    );
                     g4::attention_q8x_kmax(
                         ctx,
                         &pass,
@@ -2285,6 +2286,12 @@ impl Gemma4Model {
                         eps,
                     )?;
                     pass.memory_barrier()?;
+                    ensure!(
+                        n > sc.verify_rows
+                            || g4::attn_chunks(&a, pos0 + off, n) <= sc.chunks,
+                        "attention past the scratch's {} chunks",
+                        sc.chunks
+                    );
                     g4::attention_q8x(
                         ctx,
                         &pass,
@@ -2340,6 +2347,13 @@ impl Gemma4Model {
                 let n = turn.min(m - off);
                 let qo = sc.qo.view(off * qw, &[n * qw])?;
                 let heads = sc.heads.view(off * qw, &[n * qw])?;
+                ensure!(
+                    n > sc.verify_rows
+                        || g4::attn_chunks_kmax(&a, pos0 + off, n, layer_k_max)
+                            <= sc.chunks,
+                    "attention past the scratch's {} chunks",
+                    sc.chunks
+                );
                 g4::attention_q8x_kmax(
                     ctx,
                     &pass,
@@ -2399,7 +2413,6 @@ impl Gemma4Model {
             )?;
             pass.memory_barrier()?;
 
-            let mut queued: Option<crate::qwen4exp::expert_cache::QueuedRequests> = None;
             if ane.has_dense_ffn(il) {
                 // Kick fused GeGLU MLP (`2816 -> 2112 -> 2816`) onto ANE so it
                 // runs 100% concurrently with GPU router, SSD expert reads, and
@@ -2426,9 +2439,8 @@ impl Gemma4Model {
                     && mw.slot_of.is_some()
                 {
                     let link = cache.link();
-                    let first_seq = link.last_seq() + 1;
                     let seq = link.enqueue(il, &ms.sel, m * cfg.n_expert_used);
-                    queued = link.queued_since(first_seq);
+                    pass.on_abandon(link.canceller(seq));
                     pass.signal_event(&link.routed, seq)?;
                     pass.wait_event(&link.ready, seq)?;
                 }
@@ -2453,12 +2465,9 @@ impl Gemma4Model {
                     ane.unpack_dense_ffn(ctx, &pass, il, &sc.m1, ffn_state)?;
                 if first_cm < total_m {
                     // Commit the pass carrying `signal_event(routed)` /
-                    // `wait_event(ready)` and keep its queued request before
-                    // `run_dense_ffn_tail` starts new sub-chunk passes.
+                    // `wait_event(ready)` before `run_dense_ffn_tail` starts
+                    // new sub-chunk passes (`on_abandon` disarms on commit).
                     ring.push(pass.commit()?)?;
-                    if let Some(q) = queued.take() {
-                        q.keep();
-                    }
                     pass = begin_pass(ctx)?;
                     pass = ane.run_dense_ffn_tail(
                         ctx, pass, ring, begin_pass, il, &sc.n1, &sc.m1, first_cm, total_m,
@@ -2483,9 +2492,8 @@ impl Gemma4Model {
                     && mw.slot_of.is_some()
                 {
                     let link = cache.link();
-                    let first_seq = link.last_seq() + 1;
                     let seq = link.enqueue(il, &ms.sel, m * cfg.n_expert_used);
-                    queued = link.queued_since(first_seq);
+                    pass.on_abandon(link.canceller(seq));
                     pass.signal_event(&link.routed, seq)?;
                     Some((link, seq))
                 } else {
@@ -2543,7 +2551,7 @@ impl Gemma4Model {
                 None,
             )?;
             pass.memory_barrier()?;
-            Ok((pass, queued))
+            Ok(pass)
         } else {
             g4::post_attn_dense(
                 ctx,
@@ -2629,7 +2637,7 @@ impl Gemma4Model {
                 )?;
                 pass.memory_barrier()?;
             }
-            Ok((pass, None))
+            Ok(pass)
         }
     }
 
