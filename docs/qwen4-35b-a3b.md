@@ -88,10 +88,11 @@ prefill offload** (`src/qwen4exp/ane_prefill.rs`) engages automatically in
 `int8` precision (`chunk_m = 512`, `min_rows = 32`): GDN `[qkv; z]` + `out_proj`,
 attention `[q; k; v]` + `o_proj` (overlapping GPU `in_proj_a`/`in_proj_b` and
 `indexer.qk_proj`), and fused SwiGLU shared-expert FFNs (overlapping GPU routed
-MoE). When all trunk experts fit resident, ANE loads up to `1 GiB` of imported
-`dma-buf` surfaces (all 40/40 layers); when SSD expert streaming is active, ANE
-caps automatic surfaces to `min(spare / 8, 512 MiB)` (~22/40 layers on 16 GB
-M4 Air) to preserve decode expert cache hit rate. Override with
+MoE). When all trunk experts fit resident, ANE caps total physical ANE resident
+memory (both Vulkan-imported `dma-buf` surfaces and non-Vulkan kernel HWX/snapshot
+allocations) to spare headroom above resident experts (up to `4 GiB`); when SSD
+expert streaming is active, ANE caps total resident memory to
+`min(spare / 4, 1.5 GiB)` to preserve decode expert cache hit rate. Override with
 `LILY_ANE_PREFILL=0|all:int8|all:int4|all:fp16`, `LILY_ANE_PREFILL_MIXER=0|1`,
 `LILY_ANE_PREFILL_SHARED=0|1`, `LILY_ANE_PREFILL_M=<rows>`,
 `LILY_ANE_PREFILL_MIN_ROWS=<rows>`, `LILY_ANE_PREFILL_LAYERS=<n>`, or

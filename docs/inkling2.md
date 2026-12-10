@@ -85,7 +85,11 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   state, looped core), `dspark` (3-layer DFlare drafter + `rnn_hidden` Markov
   head), `vision` (23-layer `inkling2v` ViT with 2D RoPE, LayerScale, 2x2 merge
   + GELU-ERF projector), `tokenizer` (GPT-4o / o200k BPE + chat template),
-  `engine` (`LanguageModel` + `--memory-limit-gb` fit).
+  `engine` (`LanguageModel`, auto memory limit, 2-tensor GGUF SSD expert
+  streaming with per-expert `.scale` remapping, and `--memory-limit-gb` fit;
+  on tight-RAM Linux laptops, streamed reads default to `POSIX_FADV_DONTNEED`
+  and auto-ANE skips below 75% expert residency unless `LILY_ANE_PREFILL` is
+  set).
 - `src/kernels/inkling2.rs`, `src/kernels/vulkan/inkling2.comp`,
   `src/kernels/vulkan/inkling2_attn.comp`, and `src/kernels/vulkan/inkling2_gemm.comp`:
   RMSNorm, per-head L2 clip with log-scale `tau`, vectorized block

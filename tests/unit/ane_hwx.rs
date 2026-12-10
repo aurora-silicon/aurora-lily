@@ -889,3 +889,52 @@ fn compile_gelu_mlp_vit_and_projector_shapes() {
         }
     }
 }
+
+#[test]
+fn gelu_tanh_lut_matches_f32_reference_and_geglu_compiles() {
+    let lut = build_lut_table(LutKind::GeluTanh);
+    assert_eq!(lut.len(), 128);
+    let read_f16 = |idx: usize| -> f32 {
+        let bits = u16::from_le_bytes([lut[2 * idx], lut[2 * idx + 1]]);
+        half::f16::from_bits(bits).to_f32()
+    };
+    assert_eq!(read_f16(0), -4.0);
+    assert!(read_f16(1).is_infinite() && read_f16(1).is_sign_positive());
+    assert_eq!(read_f16(2), 0.0);
+    // 33 knots at u = -4.0, -3.75, ..., +4.0.
+    let sqrt_2_over_pi = (2.0f64 / std::f64::consts::PI).sqrt();
+    for i in 0..33 {
+        let u = (i as f64 - 16.0) / 4.0;
+        let want = (0.5
+            * u
+            * (1.0 + (sqrt_2_over_pi * (u + 0.044715 * u * u * u)).tanh())) as f32;
+        let got = read_f16(4 + i);
+        let tol = 1e-3f32.max(want.abs() * 2e-3);
+        assert!(
+            (got - want).abs() <= tol,
+            "GeluTanh LUT knot {i} (u={u}): got {got}, want {want}"
+        );
+    }
+
+    // Smoke-test fused GeGLU subgraph compilation on H16 (M4).
+    let (m, h, ff) = (64usize, 128usize, 256usize);
+    let gate_codes = vec![1i8; ff * h];
+    let up_codes = vec![-1i8; ff * h];
+    let down_codes = vec![2i8; h * ff];
+    let s_ff = vec![0.02f32; ff];
+    let s_h = vec![0.02f32; h];
+    let compiled = compile_geglu_ffn(
+        16,
+        m,
+        h,
+        ff,
+        WeightMatrix::Int4 { codes: &gate_codes, scales: &s_ff, bias: None },
+        WeightMatrix::Int4 { codes: &up_codes, scales: &s_ff, bias: None },
+        WeightMatrix::Int4 { codes: &down_codes, scales: &s_h, bias: None },
+    )
+    .unwrap();
+    assert_eq!(compiled.target, AneTarget::H16);
+    assert_eq!(compiled.quant, LinearQuant::Int4);
+    assert!(compiled.task_count <= MAX_SPLIT_TASKS);
+    validate_hwx_like_kernel(&compiled.hwx, AneTarget::H16);
+}

@@ -1183,18 +1183,45 @@ impl GgufExpertStore {
         self.nocache.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Resolves whether GGUF expert streaming should bypass the OS page cache.
+    /// Pure policy helper for [`Self::resolve_nocache`].
     ///
-    /// Explicit `LILY_EXPERT_NOCACHE` (`1`/`0`) always wins. On Linux under
-    /// `--memory-limit-gb`, defaults to `true` (`POSIX_FADV_RANDOM` +
-    /// `POSIX_FADV_DONTNEED`) so streamed expert reads do not bloat the page
-    /// cache on top of the pinned GPU slab and push the desktop into swap.
-    pub fn resolve_nocache(has_memory_limit: bool) -> bool {
-        match std::env::var("LILY_EXPERT_NOCACHE").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => cfg!(target_os = "linux") && has_memory_limit,
+    /// Explicit `LILY_EXPERT_NOCACHE` (`"1"`/`"0"`) always wins. Otherwise, on
+    /// Linux with a memory limit, enable `nocache` (`POSIX_FADV_RANDOM` +
+    /// `POSIX_FADV_DONTNEED`) only when host physical RAM leaves less than
+    /// 16 GiB above `memory_limit` (tight-RAM laptops such as 16-24 GB M4 Air
+    /// where a multi-GiB page cache copy competes directly with the GPU slab).
+    /// Larger machines (64-128 GB) running simulated `--memory-limit-gb`
+    /// benchmarks keep the kernel page cache warm.
+    pub fn resolve_nocache_for(
+        env_override: Option<&str>,
+        is_linux: bool,
+        memory_limit: Option<u64>,
+        physical_ram: Option<u64>,
+    ) -> bool {
+        const TIGHT_HOST_HEADROOM: u64 = 16 << 30;
+        match env_override {
+            Some("1") => true,
+            Some("0") => false,
+            _ => {
+                is_linux
+                    && memory_limit.is_some_and(|limit| {
+                        physical_ram.is_none_or(|ram| {
+                            ram.saturating_sub(limit) < TIGHT_HOST_HEADROOM
+                        })
+                    })
+            }
         }
+    }
+
+    /// Resolves whether GGUF expert streaming should bypass the OS page cache.
+    pub fn resolve_nocache(memory_limit: Option<u64>) -> bool {
+        let env = std::env::var("LILY_EXPERT_NOCACHE").ok();
+        Self::resolve_nocache_for(
+            env.as_deref(),
+            cfg!(target_os = "linux"),
+            memory_limit,
+            super::weights::physical_memory(),
+        )
     }
 
     #[cfg(target_os = "linux")]

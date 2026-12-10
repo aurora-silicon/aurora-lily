@@ -1971,16 +1971,6 @@ unsafe fn load_gguf_initial(
     if entries.is_empty() {
         return Ok(());
     }
-    // On Linux, drop initial-fill GGUF pages from the kernel page cache
-    // immediately after copying them into the pinned GPU slab: keeping a
-    // second multi-GiB copy of GPU-resident experts in page cache starves
-    // DRM/shmem allocations and pushes desktop memory into swap.
-    #[cfg(target_os = "linux")]
-    let prev_nocache = store.is_nocache();
-    #[cfg(target_os = "linux")]
-    if !prev_nocache {
-        let _ = store.set_nocache(true);
-    }
     let read = |k: usize| -> Result<()> {
         let i = k / GGUF_REGIONS;
         let r = k % GGUF_REGIONS;
@@ -1998,12 +1988,7 @@ unsafe fn load_gguf_initial(
         };
         store.read_region(layer, expert, r, dst)
     };
-    let res = run_claimed(pool, entries.len() * GGUF_REGIONS, read);
-    #[cfg(target_os = "linux")]
-    if !prev_nocache {
-        let _ = store.set_nocache(false);
-    }
-    res?;
+    run_claimed(pool, entries.len() * GGUF_REGIONS, read)?;
     for &(_, slot, layer, expert) in entries {
         // SAFETY: shared-storage U32 [E] table.
         unsafe { set_entry(tables, experts, layer, expert, slot) };

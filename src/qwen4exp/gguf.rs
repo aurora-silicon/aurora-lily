@@ -2250,11 +2250,10 @@ pub fn load(
                     Some((spare / 4).min(1536 << 20))
                 }
             }
-        } else if ane_auto {
-            // Even on an unplanned resident load, cap automatic ANE total
-            // resident memory to 4 GiB so it stays bounded before the probe.
-            Some(4096 << 20)
         } else {
+            // Unconstrained load on large-RAM machines: leave ANE uncapped so
+            // compilation stays parallel across layers and full mixer+shared
+            // int8 loads are not trimmed at 4 GiB.
             None
         };
         match super::ane_prefill::Qwen4AnePrefill::maybe_load(
@@ -2482,7 +2481,7 @@ pub fn load(
                 slab_bytes as f64 / GB,
                 trunk_exps as f64 / GB,
             );
-            let nocache = GgufExpertStore::resolve_nocache(memory_limit.is_some());
+            let nocache = GgufExpertStore::resolve_nocache(memory_limit);
             if nocache {
                 store.set_nocache(true)?;
             }

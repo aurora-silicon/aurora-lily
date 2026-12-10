@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::model::{
     Gemma4Model, Gemma4State, LOOKAHEAD, LayerCache, Logits, MAX_ROWS, MAX_SEQ,
@@ -480,6 +480,7 @@ impl LanguageModel for Gemma4Model {
         let explicit_slots = std::env::var("LILY_EXPERT_SLOTS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
             .or(options.expert_slots);
 
         // Derive an automatic memory limit when `--memory-limit-gb` is omitted
@@ -534,48 +535,49 @@ impl LanguageModel for Gemma4Model {
         // streaming (`--expert-slots` / `LILY_EXPERT_SLOTS`, or an explicit or
         // auto-derived memory limit too tight to hold all routed experts
         // resident alongside non-expert weights, scratch, and a minimum
-        // 4096-token session).
-        let probe_gguf = crate::gguf::Gguf::open(path)?;
-        let probe_cfg = super::config::Config::from_gguf(&probe_gguf)?;
-        let stream_store = if probe_cfg.is_moe()
-            && (explicit_slots.is_some() || effective_limit.is_some())
-        {
-            let store =
-                crate::qwen4exp::expert_store::GgufExpertStore::open_fused_gate_up(
-                    &probe_gguf,
-                    probe_cfg.n_layer,
-                    probe_cfg.n_expert,
-                    probe_cfg.ff_expert,
-                    probe_cfg.hidden,
-                )?;
-            let non_expert_bytes: u64 = probe_gguf
-                .tensors
-                .iter()
-                .filter(|t| !super::model::is_routed_expert_tensor(&t.name))
-                .map(|t| t.bytes)
-                .sum();
-            let swa_est = super::model::ring_slots(&probe_cfg);
-            let min_session = super::model::session_peak_with_ring(
-                &probe_cfg,
-                capacity_cap(4096),
-                checkpoints,
-                swa_est,
-            )
-            .saturating_add(4096u64.saturating_mul(partial_bytes_per_token(&probe_cfg)));
-            let min_scratch = (256u64 << 20).saturating_add(PASS_ARENAS as u64);
-            let need_streaming = explicit_slots.is_some()
-                || effective_limit.is_some_and(|limit| {
-                    non_expert_bytes
-                        .saturating_add(store.total_expert_bytes())
-                        .saturating_add(min_scratch)
-                        .saturating_add(min_session)
-                        > limit
-                });
-            if need_streaming { Some(store) } else { None }
+        // 4096-token session). Skip the extra GGUF open on unconstrained runs.
+        let stream_store = if explicit_slots.is_some() || effective_limit.is_some() {
+            let probe_gguf = crate::gguf::Gguf::open(path)?;
+            let probe_cfg = super::config::Config::from_gguf(&probe_gguf)?;
+            if probe_cfg.is_moe() {
+                let store =
+                    crate::qwen4exp::expert_store::GgufExpertStore::open_fused_gate_up(
+                        &probe_gguf,
+                        probe_cfg.n_layer,
+                        probe_cfg.n_expert,
+                        probe_cfg.ff_expert,
+                        probe_cfg.hidden,
+                    )?;
+                let non_expert_bytes: u64 = probe_gguf
+                    .tensors
+                    .iter()
+                    .filter(|t| !super::model::is_routed_expert_tensor(&t.name))
+                    .map(|t| t.bytes)
+                    .sum();
+                let swa_est = super::model::ring_slots(&probe_cfg);
+                let min_session = super::model::session_peak_with_ring(
+                    &probe_cfg,
+                    capacity_cap(4096),
+                    checkpoints,
+                    swa_est,
+                )
+                .saturating_add(4096u64.saturating_mul(partial_bytes_per_token(&probe_cfg)));
+                let min_scratch = (256u64 << 20).saturating_add(PASS_ARENAS as u64);
+                let need_streaming = explicit_slots.is_some()
+                    || effective_limit.is_some_and(|limit| {
+                        non_expert_bytes
+                            .saturating_add(store.total_expert_bytes())
+                            .saturating_add(min_scratch)
+                            .saturating_add(min_session)
+                            > limit
+                    });
+                if need_streaming { Some(store) } else { None }
+            } else {
+                None
+            }
         } else {
             None
         };
-        drop(probe_gguf);
 
         let mut model = if stream_store.is_some() {
             let mut m = Gemma4Model::load_locked_with_mapped(
@@ -597,7 +599,8 @@ impl LanguageModel for Gemma4Model {
                         ctx,
                         &mp,
                         m.cfg.hidden,
-                    )?;
+                    )
+                    .with_context(|| format!("loading mmproj {}", mp.display()))?;
                     mm.prewarm(ctx)?;
                     m.mmproj = Some(mm);
                     m.swa_ring_slots = super::model::ring_slots_for(
@@ -729,20 +732,22 @@ impl LanguageModel for Gemma4Model {
 
         if let Some(store) = stream_store {
             if crate::qwen4exp::expert_store::GgufExpertStore::resolve_nocache(
-                model.memory_limit.is_some(),
+                model.memory_limit,
             ) {
                 store.set_nocache(true)?;
             }
             let bucket_slots = if let Some(n) = explicit_slots {
                 store.split_slots_for_total(n)?
             } else {
-                let limit = model.memory_limit.expect("streaming without slots needs limit");
+                let limit = model
+                    .memory_limit
+                    .context("streaming without --expert-slots requires a memory limit")?;
                 let used = (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
                 // Measure 1024-row and 512-row scratch footprints before sizing
-                // the GPU expert slab. Keeping 1024-row prefill chunks cuts SSD
-                // expert sweeps per prompt by 33-50% for only ~180 MiB of extra
-                // scratch (~90 expert slots), so prefer 1024 rows whenever the
-                // remaining slab still fits comfortably.
+                // the GPU expert slab. On M4 Air (2026-12-09), 1024-row prefill
+                // chunks cut SSD expert sweeps per 1.6K prompt by 33-50% (+30%
+                // prefill tok/s) for ~180 MiB of extra scratch (~90 slots), so
+                // prefer 1024 rows whenever `budget_full >= store.min_slab_bytes()`.
                 let probe_scratch = |m: &mut Gemma4Model, rows: usize| -> Result<u64> {
                     let before_sc = ctx.current_allocated();
                     m.prefill_rows = rows;
@@ -1305,7 +1310,6 @@ impl LanguageModel for Gemma4Model {
             cache.link().set_position(Some(state.pos));
         }
         let pass = self.begin(ctx)?;
-        let first_seq = self.expert_cache.as_ref().map(|c| c.link().last_seq() + 1);
         let token = scratch.next_token.view(slot_in, &[1])?;
         let res = (|| -> Result<EncodedPass<'a>> {
             self.encode_layers(
@@ -1330,13 +1334,7 @@ impl LanguageModel for Gemma4Model {
             )?;
             pass.end()
         })();
-        let queued = first_seq
-            .and_then(|s| self.expert_cache.as_ref()?.link().queued_since(s));
-        let encoded = res?;
-        if let Some(q) = queued {
-            q.keep();
-        }
-        Ok(encoded)
+        res
     }
 }
 
