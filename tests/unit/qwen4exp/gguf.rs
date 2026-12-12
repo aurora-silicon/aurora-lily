@@ -907,7 +907,7 @@ fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
     // MemAvailable (more than half of RAM), and the loader's dynamic slab probe
     // adapts only if a kernel refuses allocation at runtime.
     let stock_txt = "user_committed 2483760312\nlimit 0\nclient_limit 0\n";
-    assert_eq!(parse_aurora_gpu_budget(stock_txt), None);
+    assert_eq!(parse_aurora_gpu_budget(stock_txt, None), None);
     let m4_stock = auto_gguf_memory_limit(
         10_810_000_000,
         Some(15_824_384 * 1024),
@@ -920,12 +920,12 @@ fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
     // Nonzero explicit aurora limit subtracts already-committed GPU memory.
     let explicit_txt =
         "user_committed 2000000000\nlimit 13000000000\nclient_limit 13000000000\n";
-    assert_eq!(parse_aurora_gpu_budget(explicit_txt), Some(11_000_000_000));
+    assert_eq!(parse_aurora_gpu_budget(explicit_txt, None), Some(11_000_000_000));
 
     // Exhausted aurora global budget (`user_committed >= limit`) is preserved as
     // `Some(0)` rather than discarded.
     let exhausted_txt = "user_committed 8000000000\nlimit 7500000000\nclient_limit 0\n";
-    assert_eq!(parse_aurora_gpu_budget(exhausted_txt), Some(0));
+    assert_eq!(parse_aurora_gpu_budget(exhausted_txt, None), Some(0));
     assert_eq!(
         auto_gguf_memory_limit(
             10_810_000_000,
@@ -994,6 +994,90 @@ fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
         true,
     );
     assert_eq!(sim_16, Some(12 * GIB));
+}
+
+/// The kernel's per-client unreclaimable share (half of RAM by default) caps
+/// the whole load only where it bounds every object: on GPUs without idle VM
+/// reclaim, where Borealis's heap and budget are the share, and with the stock
+/// driver, which admits half of RAM. With idle reclaim (G17) and a driver that
+/// admits more, the budget is above the share and only host/available/heap
+/// limits remain.
+#[test]
+fn aurora_unreclaimable_share_caps_the_load_only_when_the_driver_does() {
+    use crate::qwen4exp::model::auto_gguf_memory_limit;
+    use crate::qwen4exp::weights::parse_aurora_gpu_budget;
+
+    const MIB: u64 = 1 << 20;
+    // `gpu_memory` of a 32 GB M5 MacBook Air on 7.3.0 (2026-12-13).
+    let m5 = "user_committed 917417472\nuser_resident 915418624\n\
+              kernel_resident 61423616\nlimit 0\nclient_limit 0\nrefused 8\n\
+              user_kept 0\nheld_limit 15947677696\nuser_unreclaimable 574975488\n\
+              unreclaimable_limit 21369888112\n\
+              client_unreclaimable_limit 15947677696\n";
+    const SHARE: u64 = 15_947_677_696;
+    // Its Borealis heapBudget with the stock driver (half of RAM as the driver
+    // counts it, rounded down to a MiB) and with `heap_memory_percent=0.84`.
+    const STOCK_BUDGET: u64 = 15_946_743_808;
+    const RAISED_BUDGET: u64 = 21_011_365_888;
+
+    // No driver budget (Metal, or no VK_EXT_memory_budget): the share.
+    assert_eq!(parse_aurora_gpu_budget(m5, None), Some(SHARE));
+    // The stock driver admits no more than the share: it still counts, also
+    // when the two RAM totals put the driver's half up to the margin above it.
+    assert_eq!(parse_aurora_gpu_budget(m5, Some(STOCK_BUDGET)), Some(SHARE));
+    assert_eq!(parse_aurora_gpu_budget(m5, Some(SHARE + 256 * MIB)), Some(SHARE));
+    // A driver that admits more: the share is left out, and nothing else here
+    // is an explicit limit.
+    assert_eq!(parse_aurora_gpu_budget(m5, Some(RAISED_BUDGET)), None);
+    // Borealis's budget follows free memory (about 0.9 x 0.84 of what is
+    // available above its reserve at 0.84): with 19 GB available it is about
+    // 13.5 GB, below the share, which counts again as on main.
+    assert_eq!(parse_aurora_gpu_budget(m5, Some(13_500_000_000)), Some(SHARE));
+
+    // Explicit limits still count above any budget: `client_limit`, and
+    // `limit` less what is committed.
+    let client = "limit 0\nclient_limit 13000000000\n\
+                  client_unreclaimable_limit 15947677696\n";
+    assert_eq!(
+        parse_aurora_gpu_budget(client, Some(RAISED_BUDGET)),
+        Some(13_000_000_000)
+    );
+    let device = "user_committed 1000000000\nlimit 18000000000\nclient_limit 0\n\
+                  client_unreclaimable_limit 15947677696\n";
+    assert_eq!(
+        parse_aurora_gpu_budget(device, Some(RAISED_BUDGET)),
+        Some(17_000_000_000)
+    );
+
+    // A 16 GB GPU without idle reclaim: the kernel exports the share, so
+    // Borealis's heap and budget are at most the share, which counts.
+    let m1 = "user_committed 0\nlimit 0\nclient_limit 0\n\
+              unreclaimable_limit 10865344512\nclient_unreclaimable_limit 8107589632\n";
+    assert_eq!(parse_aurora_gpu_budget(m1, Some(8_107_589_632)), Some(8_107_589_632));
+    assert_eq!(parse_aurora_gpu_budget(m1, Some(7_000_000_000)), Some(8_107_589_632));
+
+    // Qwen4-35B-A3B UD-IQ4_XS (first file 20.52 GB) on the 32 GB M5 with
+    // 28.86 GB available: the stock driver keeps the 14.48 GiB fit; with the
+    // raised heap (24.95 GiB) the fit is 75% of RAM, as on other 32 GB Macs.
+    let ram = 31_894_536_192;
+    let stock = auto_gguf_memory_limit(
+        20_516_282_464,
+        Some(ram),
+        Some(28_864_000_000),
+        31_894_536_192,
+        parse_aurora_gpu_budget(m5, Some(STOCK_BUDGET)),
+        false,
+    );
+    assert_eq!(stock, Some(SHARE - 384 * MIB));
+    let raised = auto_gguf_memory_limit(
+        20_516_282_464,
+        Some(ram),
+        Some(28_864_000_000),
+        26_791_116_800,
+        parse_aurora_gpu_budget(m5, Some(RAISED_BUDGET)),
+        false,
+    );
+    assert_eq!(raised, Some(ram - ram / 4));
 }
 
 /// End-to-end GPU test of GGUF SSD expert streaming across heterogeneous quant

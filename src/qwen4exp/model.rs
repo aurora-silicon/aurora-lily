@@ -1999,7 +1999,7 @@ impl Qwen4ExpModel {
                         .flatten();
                     let aurora_cap = machine_memory
                         .is_none()
-                        .then(weights::aurora_gpu_budget)
+                        .then(|| weights::aurora_gpu_budget(ctx.heap_budget()))
                         .flatten();
                     auto_gguf_memory_limit(
                         file_bytes,

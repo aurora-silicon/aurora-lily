@@ -467,6 +467,16 @@ pub(crate) fn available_memory() -> Option<u64> {
     None
 }
 
+/// How far the driver's `heapBudget` must exceed the kernel's per-client
+/// unreclaimable share before [`parse_aurora_gpu_budget`] reads it as "the
+/// share does not bound the whole load". The stock driver admits half of RAM
+/// as it counts RAM now, rounded down to a MiB, and the default share is half
+/// of RAM as the kernel counted it when the module loaded: the two differ by
+/// the little the RAM total moves after boot (the driver's half was 0.9 MB
+/// below the share on a 32 GB M5, 2026-12-13), in either direction. A driver
+/// that admits more (`heap_memory_percent`) is gigabytes above it.
+const DRIVER_BUDGET_MARGIN: u64 = 256 << 20;
+
 /// Parses an Apple Silicon `aurora` DRM `gpu_memory` sysfs snapshot into the
 /// explicit byte cap available to a new Vulkan client when the kernel reports
 /// a nonzero `limit`, `client_limit`, or `client_unreclaimable_limit`.
@@ -474,7 +484,27 @@ pub(crate) fn available_memory() -> Option<u64> {
 /// callers never artificially cap themselves to half of RAM on kernels that
 /// allow more; if a kernel enforces a tighter implicit cap at runtime, the
 /// GGUF loader's dynamic slab probe detects and adapts to it directly.
-pub(crate) fn parse_aurora_gpu_budget(text: &str) -> Option<u64> {
+///
+/// `limit` (less what is already committed) and `client_limit` bound every
+/// object and always count. `client_unreclaimable_limit` (by default half of
+/// RAM) bounds every object only on GPUs without idle VM reclaim. With idle
+/// reclaim (`DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM`, G17) it bounds only what
+/// reclaim can never release: host-memory imports such as the mapped GGUF
+/// ([`MetalContext::new_buffer_mapped`] reads the rest into device memory when
+/// an import is refused), shareable and kernel objects. The kernel tells the
+/// driver which applies through the limits it exports (`GET_PARAMS`): this
+/// share without idle reclaim, none by default with it. Borealis sizes its heap
+/// and its admission limit from those, and its `heapBudget`
+/// (`driver_budget`, [`MetalContext::heap_budget`]) never exceeds the
+/// admission limit. A `driver_budget` clearly above the share (by more than
+/// [`DRIVER_BUDGET_MARGIN`]) therefore means the share is not a cap on the
+/// whole load, and it is left out. Without one, or up to the share and the
+/// margin (GPUs without idle reclaim, and the stock driver, which still admits
+/// half of RAM when the kernel exports no limit), the share counts as before.
+pub(crate) fn parse_aurora_gpu_budget(
+    text: &str,
+    driver_budget: Option<u64>,
+) -> Option<u64> {
     let mut limit = 0u64;
     let mut client_limit = 0u64;
     let mut unreclaim_limit = 0u64;
@@ -495,6 +525,13 @@ pub(crate) fn parse_aurora_gpu_budget(text: &str) -> Option<u64> {
             _ => {}
         }
     }
+    if unreclaim_limit > 0
+        && driver_budget.is_some_and(|budget| {
+            budget > unreclaim_limit.saturating_add(DRIVER_BUDGET_MARGIN)
+        })
+    {
+        unreclaim_limit = 0;
+    }
     let mut cap: Option<u64> = None;
     for v in [client_limit, unreclaim_limit] {
         if v > 0 {
@@ -509,9 +546,9 @@ pub(crate) fn parse_aurora_gpu_budget(text: &str) -> Option<u64> {
 }
 
 /// Reads the Apple Silicon `aurora` DRM explicit GPU memory cap on Linux, if
-/// nonzero.
+/// nonzero, given the driver's `heapBudget` ([`parse_aurora_gpu_budget`]).
 #[cfg(target_os = "linux")]
-pub(crate) fn aurora_gpu_budget() -> Option<u64> {
+pub(crate) fn aurora_gpu_budget(driver_budget: Option<u64>) -> Option<u64> {
     let entries = std::fs::read_dir("/sys/class/drm").ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -525,15 +562,24 @@ pub(crate) fn aurora_gpu_budget() -> Option<u64> {
         else {
             continue;
         };
-        if let Some(cap) = parse_aurora_gpu_budget(&text) {
-            return Some(cap);
+        let cap = parse_aurora_gpu_budget(&text, driver_budget);
+        if cap != parse_aurora_gpu_budget(&text, None) {
+            eprintln!(
+                "aurora: the driver's heap budget ({:.2} GiB) is above the kernel's \
+                 per-client limit on pinned memory: that limit bounds host-memory \
+                 imports here, not the memory limit",
+                driver_budget.unwrap_or(0) as f64 / (1u64 << 30) as f64
+            );
+        }
+        if cap.is_some() {
+            return cap;
         }
     }
     None
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn aurora_gpu_budget() -> Option<u64> {
+pub(crate) fn aurora_gpu_budget(_driver_budget: Option<u64>) -> Option<u64> {
     None
 }
 

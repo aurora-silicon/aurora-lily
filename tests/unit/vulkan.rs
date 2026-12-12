@@ -380,6 +380,24 @@ client_unreclaimable_limit 8107589632
     assert_eq!(parse_aurora_gpu_memory_limit(unlimited), None);
 }
 
+/// Host-memory imports stop at the kernel's per-client limit less the
+/// headroom, so a large GGUF load reads the rest instead of importing until
+/// the kernel refuses.
+#[test]
+fn import_fits_stops_imports_at_the_limit() {
+    const GIB: u64 = 1 << 30;
+    // `aurora_import_limit` on a 32 GB M5: the 15 947 677 696-byte share less
+    // the headroom.
+    let limit = Some(15_947_677_696 - IMPORT_HEADROOM);
+    assert!(import_fits(0, GIB, limit));
+    assert!(import_fits(13 * GIB, GIB, limit));
+    assert!(!import_fits(14 * GIB, GIB, limit));
+    assert!(import_fits(0, 15_947_677_696 - IMPORT_HEADROOM, limit));
+    assert!(!import_fits(1, 15_947_677_696 - IMPORT_HEADROOM, limit));
+    // No limit known: every import is tried.
+    assert!(import_fits(u64::MAX, GIB, None));
+}
+
 #[test]
 fn spirv_needs_matrix16_distinguishes_8x8_and_16x16_kernels() {
     let words = |name: &str| {

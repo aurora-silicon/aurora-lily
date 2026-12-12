@@ -518,6 +518,13 @@ impl MetalContext {
         self.device.recommendedMaxWorkingSetSize() as usize
     }
 
+    /// The driver's estimate of how much of the heap this process can
+    /// allocate now: Metal has none beyond
+    /// [`Self::recommended_working_set`].
+    pub fn heap_budget(&self) -> Option<u64> {
+        None
+    }
+
     /// Bytes currently allocated on the device by this process.
     pub fn current_allocated(&self) -> usize {
         self.device.currentAllocatedSize()

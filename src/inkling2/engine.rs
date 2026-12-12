@@ -379,7 +379,7 @@ impl LanguageModel for Inkling2Model {
                         crate::qwen4exp::weights::physical_memory(),
                         crate::qwen4exp::weights::available_memory(),
                         working_set,
-                        crate::qwen4exp::weights::aurora_gpu_budget(),
+                        crate::qwen4exp::weights::aurora_gpu_budget(ctx.heap_budget()),
                         false,
                     )
                 })
