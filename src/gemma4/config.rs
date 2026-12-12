@@ -577,7 +577,8 @@ impl Config {
         self.ff[il]
     }
 
-    /// The widest dense MLP (the scratch's gate, up and int8 rows).
+    /// The widest dense MLP (the scratch's gate, up, int8 and bfloat16
+    /// input rows hold a row of it).
     pub fn max_ff(&self) -> usize {
         self.ff.iter().copied().max().unwrap_or(0)
     }

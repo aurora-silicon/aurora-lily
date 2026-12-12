@@ -327,6 +327,16 @@ fn e2b_per_layer_ff_header_parses() {
     odd.insert("gemma4.feed_forward_length".into(), Value::Array(widths));
     let e = err(&odd, VOCAB);
     assert!(e.contains("layer 20") && e.contains("multiples of 64"), "{e}");
+
+    // validate() itself (configs built in code skip the reader's checks).
+    let mut c = Config::gemma4_e4b();
+    c.ff.pop();
+    let e = format!("{:#}", c.validate().unwrap_err());
+    assert!(e.contains("41 feed_forward_length entries"), "{e}");
+    let mut c = Config::gemma4_e4b();
+    c.ff[3] = 0;
+    let e = format!("{:#}", c.validate().unwrap_err());
+    assert!(e.contains("layer 3: feed_forward_length 0"), "{e}");
 }
 
 /// The published files' global layers keep 64 of 256 RoPE pairs in their

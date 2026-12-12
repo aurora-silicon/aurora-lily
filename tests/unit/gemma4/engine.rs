@@ -91,6 +91,7 @@ fn small() -> Config {
     c.n_head_kv = vec![8, 2];
     c.k_rot = vec![128, 64];
     c.kv_source = vec![0, 1];
+    c.ff = vec![2112; 2];
     c.window = 64;
     c
 }
@@ -105,8 +106,12 @@ fn int8_scratch_holds_every_eligible_input() {
     let mut narrow_q = small();
     narrow_q.n_head = 2;
     assert!(narrow_q.hidden > narrow_q.max_q_width());
+    // Widths that differ by layer (as E2B's): the rows must hold the
+    // widest, not layer 0's.
     let mut wide_ff = small();
-    wide_ff.ff = vec![3 * wide_ff.hidden; wide_ff.n_layer];
+    wide_ff.ff = vec![wide_ff.hidden, 3 * wide_ff.hidden];
+    small().validate().unwrap();
+    wide_ff.validate().unwrap();
     for cfg in [small(), narrow_q, wide_ff] {
         let sc = Scratch::new(&ctx, &cfg, 16, MAX_ROWS).unwrap();
         let (w, codes, ds) = sc.q8_buffers();

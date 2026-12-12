@@ -1879,7 +1879,7 @@ impl Gemma4Model {
             )?;
             pass.memory_barrier()
         } else {
-            // Dense layer (E4B / 31B): attention residual + dense GeGLU MLP + optional PLE.
+            // Dense layer (E2B / E4B / 31B): attention residual + dense GeGLU MLP + optional PLE.
             g4::post_attn_dense(
                 ctx,
                 pass,

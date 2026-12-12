@@ -123,6 +123,29 @@ fn e4b_dense_ple_shared_kv_schema_passes() {
     validate(&expect, |n| m.get(n).cloned()).unwrap();
 }
 
+/// One MLP width a layer (E2B's form): each layer's gate, up and down are
+/// checked against its own width.
+#[test]
+fn per_layer_mlp_widths_are_checked_per_layer() {
+    let mut cfg = Config::gemma4_e4b();
+    cfg.ff = (0..cfg.n_layer).map(|il| if il < 24 { 6144 } else { 12288 }).collect();
+    cfg.validate().unwrap();
+    let expect = target(&cfg);
+    let mut m: Table = expect
+        .iter()
+        .filter(|x| !x.optional)
+        .map(|x| (x.name.clone(), (x.dims.clone(), x.types[0])))
+        .collect();
+    assert_eq!(m["blk.0.ffn_gate.weight"].0, vec![2560, 6144]);
+    assert_eq!(m["blk.23.ffn_up.weight"].0, vec![2560, 6144]);
+    assert_eq!(m["blk.24.ffn_gate.weight"].0, vec![2560, 12288]);
+    assert_eq!(m["blk.41.ffn_down.weight"].0, vec![12288, 2560]);
+    validate(&expect, |n| m.get(n).cloned()).unwrap();
+    // A layer whose tensors have another layer's width is refused.
+    m.get_mut("blk.0.ffn_down.weight").unwrap().0 = vec![12288, 2560];
+    assert!(validate(&expect, |n| m.get(n).cloned()).is_err());
+}
+
 #[test]
 fn the_draft_models_tensors_are_checked_too() {
     let cfg = Config::gemma4_26b_a4b();

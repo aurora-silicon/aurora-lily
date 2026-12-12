@@ -805,7 +805,7 @@ impl Gemma4AnePrefill {
     }
 
     /// Runs layer `il`'s dense GeGLU MLP synchronously on ANE (used on dense
-    /// Gemma 4 E4B / 31B layers that have no parallel routed MoE).
+    /// Gemma 4 E2B / E4B / 31B layers that have no parallel routed MoE).
     #[allow(clippy::too_many_arguments)]
     pub fn run_dense_ffn<'a>(
         &self,

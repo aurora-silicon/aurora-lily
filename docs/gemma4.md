@@ -14,7 +14,11 @@ Linux/Vulkan backend:
 - **Gemma 4 E2B** (dense 35 layers, Per-Layer Embeddings with `ple_dim=256`,
   20 trailing shared-KV layers over 15 KV-owning layers, one KV head, 128K
   context). Its `feed_forward_length` is a list, one MLP width a layer:
-  6144 in the KV-owning layers, 12288 in the shared-KV ones.
+  6144 in the KV-owning layers, 12288 in the shared-KV ones. Text only so
+  far: on unsloth's Q4_K_M, against llama.cpp on the same file and tokens
+  (600 tokens of human text continued in a model turn), mean NLL 3.025
+  (llama.cpp 3.024), KL divergence 0.011, 95% top-1 agreement (M5,
+  2026-12-13); the vision and audio towers are not checked.
 
 The implementation follows llama.cpp's (MIT, credited in `NOTICE`), which is
 also the reference lily's results are checked against.
