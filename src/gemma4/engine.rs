@@ -446,6 +446,26 @@ pub(crate) fn draft_caps(wide_ok: bool) -> (usize, usize) {
     }
 }
 
+/// The served id of a Gemma 4 file from its `general.name`, per-layer
+/// embedding width and layer count. The PLE models are told apart by their
+/// layer count, as llama.cpp does (35 layers E2B, 42 E4B).
+pub(crate) fn served_id_of(name: &str, ple_dim: u64, block_count: u64) -> &'static str {
+    let is_med = name.to_ascii_lowercase().contains("medgemma");
+    if ple_dim > 0 {
+        if is_med {
+            "medgemma-2-e4b-it"
+        } else if block_count == 35 {
+            "gemma-4-e2b"
+        } else {
+            "gemma-4-e4b"
+        }
+    } else if is_med {
+        "medgemma-2-26b-a4b-it"
+    } else {
+        <Gemma4Model as LanguageModel>::MODEL_ID
+    }
+}
+
 impl LanguageModel for Gemma4Model {
     type State = Gemma4State;
     type Scratch = Scratch;
@@ -456,16 +476,11 @@ impl LanguageModel for Gemma4Model {
         let Ok(g) = crate::gguf::Gguf::open(path) else {
             return Self::MODEL_ID;
         };
-        let name = g.str("general.name").unwrap_or("").to_ascii_lowercase();
-        let ple_dim = g.u64("gemma4.embedding_length_per_layer_input").unwrap_or(0);
-        let is_med = name.contains("medgemma");
-        if ple_dim > 0 {
-            if is_med { "medgemma-2-e4b-it" } else { "gemma-4-e4b" }
-        } else if is_med {
-            "medgemma-2-26b-a4b-it"
-        } else {
-            Self::MODEL_ID
-        }
+        served_id_of(
+            g.str("general.name").unwrap_or(""),
+            g.u64("gemma4.embedding_length_per_layer_input").unwrap_or(0),
+            g.u64("gemma4.block_count").unwrap_or(0),
+        )
     }
 
     fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {

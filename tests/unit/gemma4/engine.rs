@@ -83,6 +83,17 @@ fn token_ids_past_the_vocabulary_are_refused() {
     assert!(check_tokens(&[u32::MAX], 262144).is_err());
 }
 
+/// Served ids: the PLE models by layer count (E2B 35, E4B 42), MedGemma by
+/// name, the rest 26B-A4B's.
+#[test]
+fn served_ids_tell_e2b_from_e4b() {
+    assert_eq!(served_id_of("Gemma-4-E2B-It", 256, 35), "gemma-4-e2b");
+    assert_eq!(served_id_of("Gemma-4-E4B-It", 256, 42), "gemma-4-e4b");
+    assert_eq!(served_id_of("MedGemma-2-E4B-It", 256, 42), "medgemma-2-e4b-it");
+    assert_eq!(served_id_of("MedGemma-2-26B-A4B-It", 0, 30), "medgemma-2-26b-a4b-it");
+    assert_eq!(served_id_of("Gemma-4-26B-A4B-It", 0, 30), "gemma-4-26b-a4b");
+}
+
 /// A small Gemma shape (two layers, one global) for state tests.
 fn small() -> Config {
     let mut c = Config::gemma4_26b_a4b();
