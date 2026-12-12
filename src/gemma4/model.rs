@@ -824,9 +824,9 @@ pub struct Scratch {
 /// The widest input a step's projections may take as int8 (a row of
 /// [`Scratch`]'s int8 buffers): the layer's input and the residual's norms
 /// (hidden), the attention's heads (the query width) and the dense MLP's
-/// down projection's (ff).
+/// down projection's (the widest layer's ff).
 pub(crate) fn q8_width(cfg: &Config) -> usize {
-    cfg.hidden.max(cfg.max_q_width()).max(cfg.ff)
+    cfg.hidden.max(cfg.max_q_width()).max(cfg.max_ff())
 }
 
 impl Scratch {
@@ -902,7 +902,7 @@ impl Scratch {
         // dead after the dense gate/up and the router read them, so they
         // hold the dense MLP's and the experts' outputs; GeGLU writes its
         // gate in place.
-        let (hb, n1, t, g) = (f(m * h)?, f(m * h)?, f(m * h)?, f(m * cfg.ff)?);
+        let (hb, n1, t, g) = (f(m * h)?, f(m * h)?, f(m * h)?, f(m * cfg.max_ff())?);
         let moe = if cfg.is_moe() {
             Some(MoeScratch {
                 rlogits: f(m * cfg.n_expert)?,
@@ -961,7 +961,7 @@ impl Scratch {
             xb: Tensor::zeros(
                 ctx,
                 &[if ctx.matrix_units() {
-                    m * cfg.max_q_width().max(cfg.ff).max(h)
+                    m * cfg.max_q_width().max(cfg.max_ff()).max(h)
                 } else {
                     2
                 }],
@@ -975,7 +975,7 @@ impl Scratch {
             attn: hb,
             r: f(m * h)?,
             n2: f(m * h)?,
-            u: f(m * cfg.ff)?,
+            u: f(m * cfg.max_ff())?,
             mid: g.clone(),
             g,
             m1: t.clone(),
@@ -1729,7 +1729,7 @@ impl Gemma4Model {
                     pre,
                 )?;
                 pass.memory_barrier()?;
-                g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff)?;
+                g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff_of(il))?;
                 pass.memory_barrier()?;
                 self.proj(ctx, pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
                 Some((link, seq))
@@ -1753,7 +1753,7 @@ impl Gemma4Model {
                 }
                 self.proj(ctx, pass, sc, &[(&mw.router, &ms.rlogits)], &sc.t, m)?;
                 pass.memory_barrier()?;
-                g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff)?;
+                g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff_of(il))?;
                 g4::router(
                     ctx,
                     pass,
@@ -1896,7 +1896,7 @@ impl Gemma4Model {
             pass.memory_barrier()?;
             self.proj(ctx, pass, sc, &[(&l.gate, &sc.g), (&l.up, &sc.u)], &sc.n1, m)?;
             pass.memory_barrier()?;
-            g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff)?;
+            g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff_of(il))?;
             pass.memory_barrier()?;
             self.proj(ctx, pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
             pass.memory_barrier()?;
@@ -2509,7 +2509,7 @@ impl Gemma4Model {
                     m,
                 )?;
                 pass.memory_barrier()?;
-                g4::geglu(ctx, &pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff)?;
+                g4::geglu(ctx, &pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff_of(il))?;
                 pass.memory_barrier()?;
                 self.proj(ctx, &pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
                 if let Some((link, seq)) = cached_seq {
@@ -2581,7 +2581,7 @@ impl Gemma4Model {
                     m,
                 )?;
                 pass.memory_barrier()?;
-                g4::geglu(ctx, &pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff)?;
+                g4::geglu(ctx, &pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff_of(il))?;
                 pass.memory_barrier()?;
                 self.proj(ctx, &pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
                 pass.memory_barrier()?;

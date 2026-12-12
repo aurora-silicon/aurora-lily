@@ -106,12 +106,12 @@ fn int8_scratch_holds_every_eligible_input() {
     narrow_q.n_head = 2;
     assert!(narrow_q.hidden > narrow_q.max_q_width());
     let mut wide_ff = small();
-    wide_ff.ff = 3 * wide_ff.hidden;
+    wide_ff.ff = vec![3 * wide_ff.hidden; wide_ff.n_layer];
     for cfg in [small(), narrow_q, wide_ff] {
         let sc = Scratch::new(&ctx, &cfg, 16, MAX_ROWS).unwrap();
         let (w, codes, ds) = sc.q8_buffers();
         let widths = (0..cfg.n_layer).map(|il| cfg.q_width(il));
-        for need in widths.chain([cfg.hidden, cfg.ff]) {
+        for need in widths.chain([cfg.hidden]).chain(cfg.ff.iter().copied()) {
             assert!(w >= need, "int8 rows of {w} for an input of {need}");
         }
         assert!(codes >= MAX_ROWS * w && ds >= MAX_ROWS * w.div_ceil(32) * 2);

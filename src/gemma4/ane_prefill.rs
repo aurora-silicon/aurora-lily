@@ -241,7 +241,6 @@ impl Gemma4AnePrefill {
         let chip = dev.chip_family;
         let dev_path: &Path = &dev.path;
         let h = cfg.hidden;
-        let ff = cfg.ff;
 
         struct LoadBudget {
             max_ane_bytes: Option<u64>,
@@ -332,11 +331,14 @@ impl Gemma4AnePrefill {
         // overlaps 100% concurrently with GPU router + SSD expert streaming +
         // routed MoE, giving the highest speedup per byte of ANE RAM.
         if enable_dense {
-            let dense_est = estimate_gated_ffn_resident_bytes(quant, h, ff, chunk_m);
             for (il, lw) in model_layers.iter().enumerate().take(max_layers) {
                 if budget.hit {
                     break;
                 }
+                // E2B's layers differ in width (Config::ff).
+                let ff = cfg.ff_of(il);
+                let dense_est =
+                    estimate_gated_ffn_resident_bytes(quant, h, ff, chunk_m);
                 if !budget.fits_est(dense_est) {
                     if let Some(cap) = budget.max_ane_bytes
                         && budget.resident_bytes > 0

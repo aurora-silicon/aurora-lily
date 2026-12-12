@@ -11,6 +11,10 @@ Linux/Vulkan backend:
   `ple_dim=256`, 18 trailing shared-KV layers over 24 KV-owning layers, 128K
   context, optional `gemma4v` vision tower with `head_dim=64` + `gemma4a`
   Conformer audio tower).
+- **Gemma 4 E2B** (dense 35 layers, Per-Layer Embeddings with `ple_dim=256`,
+  20 trailing shared-KV layers over 15 KV-owning layers, one KV head, 128K
+  context). Its `feed_forward_length` is a list, one MLP width a layer:
+  6144 in the KV-owning layers, 12288 in the shared-KV ones.
 
 The implementation follows llama.cpp's (MIT, credited in `NOTICE`), which is
 also the reference lily's results are checked against.
