@@ -4,9 +4,9 @@
 // scale and the codes' sum), with integer products: a task's dot is
 // dx (scale sum(c q) - min sum(q)). The Q5_K GEMV over f32 activations
 // is bound by its instructions (extract, convert, FMA and the x sum a
-// weight); here a weight is an extract, a sign extract and an integer
-// multiply-add, the x sum comes with the codes, and x is a quarter of
-// the bytes.
+// weight); here a weight is an extract and half of an integer multiply
+// (two byte products a 32-bit multiply, gemma4_gemv_q5_k_q8x), the x sum
+// comes with the codes, and x is a quarter of the bytes.
 #define GLM53_EXT_TYPES
 #include "common.glsl"
 #include "glm53_quant.glsl"
@@ -108,26 +108,46 @@ void main() {
         const float scale = glm53_h2f(hd.x & 0xffffu) * float(sc);
         const float minv = glm53_h2f(hd.x >> 16u) * float(mn);
         const uint shift = (j & 1u) * 4u;
-        // Unpack the 32-weight Q5_K sub-block once into 8 packed words plus
-        // scale and min (10 live regs), then stream one activation row at a
-        // time so m = 5..8 avoids holding uvec4 x0[8], x1[8] simultaneously.
-        uint c4[8];
+        // Unpack the 32-weight Q5_K sub-block once, then stream one
+        // activation row at a time so m = 5..8 avoids holding uvec4 x0[8],
+        // x1[8] simultaneously. A 32-bit multiply takes two byte products:
+        // with x = x0 + x1 2^16 and the codes' lanes swapped, c = c1 + c0 2^16,
+        // bits 16..31 of x c are x0 c0 + x1 c1 and bits 0..15 the cross term
+        // x0 c1. The codes are 5-bit and the activations go unsigned
+        // (q + 128 <= 255), so a byte product is below 2^13: four multiplies
+        // (eight products) fit the upper half and their cross terms the lower
+        // half, with no carry between them. sum c q = sum c (q + 128) -
+        // 128 sum c is then the integer a multiply a byte gives, so every
+        // result is too (int8_gemv_packed_products_are_exact), with half the
+        // multiplies and none of the sign extracts a row; the codes are split
+        // once for all m rows.
+        uint ce[8], co[8];
+        uint cs = 0u;
         [[unroll]] for (uint c = 0u; c < 8u; c++) {
             const uint word = (c < 4u ? qa[c] : qb[c - 4u]) >> shift;
             const uint hw = (c < 4u ? ha[c] : hb[c - 4u]) >> j;
-            c4[c] = (word & 0x0f0f0f0fu) | ((hw & 0x01010101u) << 4u);
+            const uint c4 = (word & 0x0f0f0f0fu) | ((hw & 0x01010101u) << 4u);
+            // Bytes of at most 31: eight words add bytewise without a carry.
+            cs += c4;
+            const uint r = (c4 << 16u) | (c4 >> 16u);
+            ce[c] = r & 0x00ff00ffu;
+            co[c] = (r >> 8u) & 0x00ff00ffu;
         }
+        cs = (cs & 0x00ff00ffu) + ((cs >> 8u) & 0x00ff00ffu);
+        const int csum = int((cs & 0xffffu) + (cs >> 16u));
         [[unroll]] for (uint i = 0u; i < G8_M; i++) {
             const uvec4 x0 = xq.v[i * k16 + 2u * t];
             const uvec4 x1 = xq.v[i * k16 + 2u * t + 1u];
             const vec2 dsx = vec2(ds.v[2u * (i * tasks + t)], ds.v[2u * (i * tasks + t) + 1u]);
-            int isum = 0;
-            [[unroll]] for (uint c = 0u; c < 8u; c++) {
-                const uint xw = c < 4u ? x0[c] : x1[c - 4u];
-                const uint cw = c4[c];
-                [[unroll]] for (uint k = 0u; k < 4u; k++) {
-                    isum += int((cw >> (8u * k)) & 0xffu) * (int(xw << (24u - 8u * k)) >> 24);
+            int isum = -128 * csum;
+            [[unroll]] for (uint c = 0u; c < 8u; c += 2u) {
+                uint part = 0u;
+                [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                    const uint xw = (c + h < 4u ? x0[c + h] : x1[c + h - 4u]) ^ 0x80808080u;
+                    part += ce[c + h] * (xw & 0x00ff00ffu);
+                    part += co[c + h] * ((xw >> 8u) & 0x00ff00ffu);
                 }
+                isum += int(part >> 16u);
             }
             acc[i] += dsx.x * (scale * float(isum) - minv * dsx.y);
         }

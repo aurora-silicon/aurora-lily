@@ -135,7 +135,13 @@ GEMV and GEMM of `kernels/glm53` with Gemma's block types added.
 A decode step is one pass: GGUF GEMVs for the projections, per-head norms
 and RoPE with the K/V store, attention over 256-key chunks (two query heads
 a subgroup, four keys a step), the router, the routed experts (a subgroup a
-row), and row kernels that fuse the norms around each sublayer. A prompt
+row), and row kernels that fuse the norms around each sublayer. The Q5_K
+projections of a step or a verify pass of up to eight rows take their
+activations as int8 (`gemma4_q8x.comp`) and multiply in integers, two byte
+products a 32-bit multiply: the same results bit for bit as a multiply a
+byte, its three-row dispatches (the verify pass of two drafts) 30% faster
+and served decode with two drafts 6.7% (geometric mean of seven requests,
+55.0 to 58.7 tok/s; MacBook Air M5, 2026-12-12). A prompt
 runs in passes of up to 1024 rows: bfloat-input GEMMs on the matrix units,
 the routed experts grouped by expert on the matrix units, and flash
 attention on the matrix units (`gemma4_attn.comp`: 16 rows of a KV head's
