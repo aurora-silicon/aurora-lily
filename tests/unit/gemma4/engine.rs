@@ -488,3 +488,91 @@ fn prompt_runs_agree_at_every_boundary() {
     }
     assert!(partial_steps > 0, "no verify pass kept rows below its last");
 }
+
+/// A snapshot taken back from the rings is the one [`DecodeStateApi::snapshot`]
+/// took when the state was there, as long as the rings still hold that
+/// window and this state wrote it; otherwise there is none.
+#[test]
+fn a_snapshot_taken_back_from_the_rings_is_the_one_taken_there() {
+    use super::{ring_holds, rings};
+    let ctx = MetalContext::new().unwrap();
+    let cfg = small();
+    let mut st = Gemma4State::new(&ctx, &cfg, 16, 4096).unwrap();
+    let (window, slots) = (st.window, rings(&st)[0].1);
+    assert!(slots > window, "rings of {slots} for a window of {window}");
+    let ring_bytes = |t: &Tensor| -> Vec<u8> {
+        // SAFETY: host-visible buffers, the GPU idle on them.
+        unsafe { std::slice::from_raw_parts(t.contents_ptr(), t.byte_len()).to_vec() }
+    };
+    // "Feeds" position `q`: a pattern of its own into slot `q % slots` of
+    // every ring, as a pass writes its rows' K and V.
+    let feed = |st: &mut Gemma4State, q: usize| {
+        for (r, (ring, slots, per_slot)) in rings(st).into_iter().enumerate() {
+            let at = (q % slots) * per_slot;
+            for b in 0..per_slot {
+                // SAFETY: inside the ring (slot < slots); GPU idle.
+                unsafe {
+                    *ring.contents_ptr().add(at + b) = (q * 31 + r * 7 + b) as u8;
+                }
+            }
+        }
+        st.pos = q + 1;
+    };
+    let same = |a: &Gemma4Snapshot, b: &Gemma4Snapshot| {
+        assert_eq!(a.pos(), b.pos());
+        for (x, y) in a.tensors.iter().zip(&b.tensors) {
+            assert_eq!(ring_bytes(x), ring_bytes(y), "at {}", a.pos());
+        }
+    };
+    // The window of the position furthest back wraps around the rings' end.
+    let total = 4 * slots - window / 2;
+    let back = slots - window;
+    let at_end = total - back;
+    assert!((at_end - window) % slots + window > slots);
+    let taken = [at_end, total - back / 2, total - 1, total];
+    let mut want = Vec::new();
+    for q in 0..total {
+        feed(&mut st, q);
+        if taken.contains(&st.pos) {
+            want.push(st.snapshot(&ctx).unwrap());
+        }
+    }
+    for w in &want {
+        let got = st.snapshot_at(&ctx, w.pos(), 0).unwrap().expect("within the rings");
+        same(&got, w);
+    }
+    // One further back the window has been overwritten; a state restored
+    // past the position never wrote it.
+    assert!(st.snapshot_at(&ctx, at_end - 1, 0).unwrap().is_none());
+    assert!(st.snapshot_at(&ctx, at_end, at_end + 1).unwrap().is_none());
+    assert!(st.snapshot_at(&ctx, total + 1, 0).unwrap().is_none());
+    // At the current position, fed from there, it is the ordinary snapshot.
+    let now = st.snapshot_at(&ctx, total, total).unwrap().expect("at rest");
+    same(&now, &st.snapshot(&ctx).unwrap());
+
+    // Early positions, a window shorter than the rings' before it.
+    let mut st = Gemma4State::new(&ctx, &cfg, 16, 4096).unwrap();
+    let mut want = Vec::new();
+    for q in 0..slots + 3 {
+        feed(&mut st, q);
+        if [window / 2, window + 3].contains(&st.pos) {
+            want.push(st.snapshot(&ctx).unwrap());
+        }
+    }
+    assert!(st.snapshot_at(&ctx, window / 2, 0).unwrap().is_none());
+    let got = st.snapshot_at(&ctx, window + 3, 0).unwrap().expect("within the rings");
+    same(&got, &want[1]);
+    let mut young = Gemma4State::new(&ctx, &cfg, 16, 4096).unwrap();
+    for q in 0..window {
+        feed(&mut young, q);
+    }
+    let got =
+        young.snapshot_at(&ctx, window / 2, 0).unwrap().expect("within the rings");
+    same(&got, &want[0]);
+
+    assert!(ring_holds(1000, 0, 1000 - back, window, slots));
+    assert!(!ring_holds(1000, 0, 999 - back, window, slots));
+    assert!(ring_holds(40, 0, 10, window, slots));
+    assert!(!ring_holds(40, 11, 10, window, slots));
+    assert!(!ring_holds(40, 0, 41, window, slots));
+}
