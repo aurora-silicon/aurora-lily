@@ -945,16 +945,20 @@ whole conversation again. So the chat API renders the conversation a second
 time with a reply and another user turn appended and counts the prompt's
 tokens after the last special token the two renders share
 (`ChatPrompt::reply_suffix`: 6 for Gemma 4, 0 where the reply continues the
-generation prompt). The text between two special tokens is encoded on its
+generation prompt). Only a cut inside the generation prompt counts: a
+template that renders an earlier turn differently once another follows
+(drops its reasoning, moves the tool list) parts from the prompt before it,
+and keeps the `prompt_len - 1` checkpoint. The text between two special tokens is encoded on its
 own, so the ids up to that token are the same in both. The request's
 checkpoint goes there instead of `prompt_len - 1`, and its answer starts
 there, so the follow-up resumes at the header and cuts the session back in
 place (below). The prefill still runs to `prompt_len - 1` in the same chunks,
 so the first turn's numerics do not change: the checkpoint is taken from the
-sliding-window rings, which keep 256 positions beyond the window
+sliding-window rings, which keep at least 256 positions beyond the window
 (`DecodeStateApi::snapshot_at`). A model whose state keeps no such history (a
 recurrent state) takes it at the prompt end as before. A repeat of the same
-prompt feeds the header's few tokens again. On a MacBook Air M5 (UD-IQ2_M,
+prompt feeds the header's few tokens again (on the M5 below, 74 to 76 ms of
+prefill instead of 4 to 5 ms, the same answer). On a MacBook Air M5 (UD-IQ2_M,
 two drafts, 2026-12-12, three interleaved rounds) three follow-ups to a
 1 020-token first turn prefilled in 0.17 to 0.23 s instead of 1.1 to 1.3 s,
 to a 4 602-token one in 0.19 to 0.25 s instead of 4.4 to 4.7 s; the first
@@ -1144,7 +1148,8 @@ same, so the format tag does not change.
 
 ### Durable prefix entries
 
-Checkpoints sit at `prompt_len - 1` of served prompts, which is always past
+Checkpoints sit at `prompt_len - 1` of served prompts (or at their
+generation header a few tokens before), which is always past
 the point where two fresh agent runs diverge: both send the same preamble
 (system prompt, tool schemas, instructions files) and differ from the user's
 message on. The second run therefore shares 20 000 tokens with the first and

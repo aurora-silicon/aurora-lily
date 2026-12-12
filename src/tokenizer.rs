@@ -117,7 +117,8 @@ pub struct ChatPrompt {
     /// when the follow-up continues the whole prompt (the reply begins
     /// where the generation prompt ends), else the ids from the start of
     /// the text segment where the two renders part, which is the
-    /// generation header. Gemma 4 without thinking ends the prompt with an
+    /// generation header (0 too when they part before the generation
+    /// prompt, at an earlier turn the template renders anew). Gemma 4 without thinking ends the prompt with an
     /// empty thought channel that its history never writes, so a follow-up
     /// leaves the prompt after `<|turn>`, 6 ids before its end.
     pub reply_suffix: usize,
@@ -373,7 +374,7 @@ impl Tokenizer {
     /// to special tokens. A chat prompt is encoded with
     /// [`Self::encode_chat`], which tells them apart.
     pub fn render(&self, chat: &ChatRender<'_>) -> Result<String> {
-        self.render_template("chat", chat)
+        self.render_template("chat", chat, true)
     }
 
     /// Renders and encodes a chat prompt so that only what the template
@@ -403,37 +404,60 @@ impl Tokenizer {
     /// as `<think>` and `<tool_call>` as before). The session cache's exact
     /// prefixes and the golden prompts depend on that.
     pub fn encode_chat(&self, chat: &ChatRender<'_>) -> Result<Vec<u32>> {
-        self.encode_marked(&self.render_marked(chat)?)
+        self.encode_marked(&self.render_marked(chat, true)?)
     }
 
     /// [`Self::encode_chat`], and where a follow-up request leaves the
-    /// prompt ([`ChatPrompt::reply_suffix`]). The follow-up is the same
-    /// conversation with a reply and another user turn after it, rendered
-    /// through the marked template too: up to the last special-token mark
-    /// the two renders share, their ids are the same, because the text
-    /// between two marks is encoded on its own. A conversation the
-    /// template refuses to continue that way has no suffix.
+    /// prompt ([`ChatPrompt::reply_suffix`]).
     pub fn encode_chat_prompt(&self, chat: &ChatRender<'_>) -> Result<ChatPrompt> {
-        let marked = self.render_marked(chat)?;
+        let marked = self.render_marked(chat, true)?;
         let ids = self.encode_marked(&marked)?;
-        let mut messages = chat.messages.to_vec();
-        messages.push(serde_json::json!({ "role": "assistant", "content": "x" }));
-        messages.push(serde_json::json!({ "role": "user", "content": "x" }));
-        let reply_suffix = match self
-            .render_marked(&ChatRender { messages: &messages, ..*chat })
-        {
-            Ok(follow_up) => {
-                let cut = shared_mark_end(&marked, &follow_up);
-                let tail = self.encode_marked(&marked[cut..])?;
-                if tail.is_empty() || !ids.ends_with(&tail) { 0 } else { tail.len() }
-            }
-            Err(_) => 0,
-        };
+        let reply_suffix = self.reply_suffix(chat, &marked, &ids)?;
         Ok(ChatPrompt { ids, reply_suffix })
     }
 
-    /// The marked template's render of `chat`, request text escaped.
-    fn render_marked(&self, chat: &ChatRender<'_>) -> Result<String> {
+    /// How many of the last `ids` (the encoding of `marked`, the prompt's
+    /// render) a follow-up's prompt does not repeat. The follow-up is the
+    /// same conversation with a reply and another user turn after it,
+    /// rendered through the marked template too: up to the last
+    /// special-token mark the two renders share, their ids are the same,
+    /// because the text between two marks is encoded on its own. Only a cut
+    /// inside the generation prompt (what `add_generation_prompt` appends to
+    /// the conversation) counts: a template that renders earlier turns
+    /// differently once another turn follows (drops their reasoning, moves
+    /// the tool list) parts from the prompt earlier, and a checkpoint there
+    /// would cost the prompt end's for nothing. 0 for those, and for a
+    /// conversation the template refuses to render either way.
+    fn reply_suffix(
+        &self,
+        chat: &ChatRender<'_>,
+        marked: &str,
+        ids: &[u32],
+    ) -> Result<usize> {
+        let mut messages = chat.messages.to_vec();
+        messages.push(serde_json::json!({ "role": "assistant", "content": "x" }));
+        messages.push(serde_json::json!({ "role": "user", "content": "x" }));
+        let follow_up = ChatRender { messages: &messages, ..*chat };
+        let (Ok(history), Ok(follow_up)) =
+            (self.render_marked(chat, false), self.render_marked(&follow_up, true))
+        else {
+            return Ok(0);
+        };
+        let cut = shared_mark_end(marked, &follow_up);
+        if !marked.starts_with(&history) || cut < history.len() {
+            return Ok(0);
+        }
+        let tail = self.encode_marked(&marked[cut..])?;
+        Ok(if tail.is_empty() || !ids.ends_with(&tail) { 0 } else { tail.len() })
+    }
+
+    /// The marked template's render of `chat`, request text escaped, with
+    /// or without the generation prompt.
+    fn render_marked(
+        &self,
+        chat: &ChatRender<'_>,
+        add_generation_prompt: bool,
+    ) -> Result<String> {
         let messages: Vec<serde_json::Value> =
             chat.messages.iter().map(escape_marks).collect();
         let tools: Option<Vec<serde_json::Value>> =
@@ -441,6 +465,7 @@ impl Tokenizer {
         self.render_template(
             MARKED_TEMPLATE,
             &ChatRender { messages: &messages, tools: tools.as_deref(), ..*chat },
+            add_generation_prompt,
         )
     }
 
@@ -495,7 +520,12 @@ impl Tokenizer {
     }
 
     /// Renders `chat` through the compiled template `name`.
-    fn render_template(&self, name: &str, chat: &ChatRender<'_>) -> Result<String> {
+    fn render_template(
+        &self,
+        name: &str,
+        chat: &ChatRender<'_>,
+        add_generation_prompt: bool,
+    ) -> Result<String> {
         if chat.messages.is_empty() {
             bail!("empty conversation");
         }
@@ -503,7 +533,7 @@ impl Tokenizer {
         let mut ctx = minijinja::value::Value::from_serialize(serde_json::json!({
             "messages": chat.messages,
             "tools": chat.tools,
-            "add_generation_prompt": true,
+            "add_generation_prompt": add_generation_prompt,
             "enable_thinking": chat.enable_thinking,
         }));
         // Only pass the optional knobs when set, so the template's own
@@ -757,9 +787,6 @@ fn mark_specials(template: &str, specials: &[(String, u32)]) -> String {
     out
 }
 
-/// `value` with every `MARK_OPEN` in its strings, keys included, escaped as
-/// `MARK_OPEN MARK_CLOSE`, so request text never spells a mark. A value
-/// without one comes back unchanged.
 /// The byte offset in `prompt` just past the last special-token mark that
 /// it shares with `other` (0 when they share none), parsing marks as
 /// [`Tokenizer::encode_marked`] does: an escaped `MARK_OPEN` is text, and a
@@ -795,6 +822,9 @@ fn shared_mark_end(prompt: &str, other: &str) -> usize {
     end
 }
 
+/// `value` with every `MARK_OPEN` in its strings, keys included, escaped as
+/// `MARK_OPEN MARK_CLOSE`, so request text never spells a mark. A value
+/// without one comes back unchanged.
 fn escape_marks(value: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value as Json;
     let escape = |s: &str| {

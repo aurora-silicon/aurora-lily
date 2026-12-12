@@ -8,7 +8,9 @@
 //! `prompt_len - 1` so at least one token is fed to produce logits.
 //!
 //! Checkpoints come from two places. Every request takes one at the end of
-//! its prefill (`prompt_len - 1`); a session keeps the newest few of those.
+//! its prefill (`prompt_len - 1`, or the generation header a few tokens
+//! before it where a follow-up renders the reply's opener anew,
+//! `Session::set_answer_start`); a session keeps the newest few of those.
 //! And a long generation takes **decode checkpoints** every so many tokens
 //! ([`DecodeCheckpoints`]), because the next prompt can diverge inside it: a
 //! client that sends the answer back as text gets it re-tokenized, and where
@@ -21,9 +23,10 @@
 //!
 //! Extending the live end reuses the session in place. So does a resume
 //! behind the live end that discards only what the session's latest request
-//! generated (the resume lies at or past that request's prompt end): the
-//! client re-sent the same conversation with the answer tokenized
-//! differently, and the old tail is never resumed again, so the session is
+//! generated (the resume lies at or past that request's prompt-end
+//! checkpoint): the client re-sent the same conversation with the answer
+//! tokenized differently (or its opener rendered anew), and the old tail is
+//! never resumed again, so the session is
 //! **cut back** to the
 //! checkpoint (`Session::cut_back`) instead of copied. Anything else forks:
 //! the per-token caches up to the resume position are copied into a fresh
@@ -567,11 +570,15 @@ pub struct Session<M: LanguageModel> {
     /// position it resumed at. Everything past it is that request's prompt
     /// extension and the tokens it generated.
     request_start: usize,
-    /// Where the latest request's answer began: its prompt end checkpoint
-    /// (the prompt minus the token the generator feeds). Everything past it
-    /// is what the model generated, the only part a client re-sends
-    /// re-tokenized; a prompt that resumes at or after it cuts back.
+    /// Where the latest request's answer began: its prompt-end checkpoint
+    /// (the prompt minus the token the generator feeds, or the generation
+    /// header before it, [`Self::set_answer_start`]). Everything past it is
+    /// what the model generated, and the header a follow-up renders anew:
+    /// the only part a client re-sends differently; a prompt that resumes at
+    /// or after it cuts back.
     answer_start: usize,
+    /// The latest request's prompt length.
+    prompt_end: usize,
     cache_key: Option<String>,
     last_used: u64,
     /// What the disk tier holds of this session as it is now.
@@ -608,6 +615,7 @@ impl<M: LanguageModel> Session<M> {
             checkpoints: Vec::new(),
             request_start: 0,
             answer_start: 0,
+            prompt_end: 0,
             cache_key: None,
             last_used: 0,
             disk: DiskCopy::None,
@@ -783,6 +791,11 @@ pub struct Acquired<M: LanguageModel> {
     /// [`DIVERGENT_TAIL_TOKENS`]), for the divergence diagnostic. Empty when
     /// nothing agreed.
     pub divergent_tail: Vec<u32>,
+    /// The prompt parted from the session it cut back inside that lineage's
+    /// generation header (resumed at its header checkpoint, agreed short of
+    /// its prompt end): a template that renders the reply's opener anew in
+    /// every follow-up, not a divergence worth a line of prompt text.
+    pub in_reply_header: bool,
     /// What making room for the session cost (part of the session phase).
     pub evictions: Evictions,
 }
@@ -953,6 +966,7 @@ impl<M: LanguageModel> Acquired<M> {
             from_disk: None,
             agreement: 0,
             divergent_tail: Vec::new(),
+            in_reply_header: false,
             evictions: Evictions::default(),
         }
     }
@@ -1241,8 +1255,15 @@ impl<M: LanguageModel> SessionStore<M> {
         self.keep_reserve(ctx);
         debug_assert!(acquired.reused <= agreement, "resumed past the agreement");
         // Whatever the request appends lies past where it resumed.
+        // Cut back to the generation header the lineage's latest request
+        // checkpointed, the prompt parts from it before that request's
+        // prompt end: the template's own re-render of the reply's opener.
+        acquired.in_reply_header = acquired.cut_back.is_some()
+            && acquired.reused == acquired.session.answer_start
+            && agreement < acquired.session.prompt_end;
         acquired.session.request_start = acquired.reused;
         acquired.session.answer_start = prompt.len().saturating_sub(1);
+        acquired.session.prompt_end = prompt.len();
         acquired.agreement = agreement;
         acquired.divergent_tail = divergent_tail;
         acquired.evictions = std::mem::take(&mut self.evictions);
@@ -1331,13 +1352,14 @@ impl<M: LanguageModel> SessionStore<M> {
 
         if resume_at >= self.entries[index].answer_start {
             // Everything the prompt discards is what the session's latest
-            // request generated: the client re-sent that conversation with
-            // its answer tokenized differently, and the lineage it replaces is
-            // never resumed again. Rewind in place rather than copy. Measured
-            // from the answer, not from where the request resumed: a second
-            // conversation that shares only the first one's resumed prefix (a
-            // durable preamble) must fork, or it would discard the first
-            // one's whole prompt.
+            // request generated (and its generation header): the client
+            // re-sent that conversation with its answer tokenized
+            // differently, or its opener rendered anew, and the lineage it
+            // replaces is never resumed again. Rewind in place rather than
+            // copy. Measured from the answer, not from where the request
+            // resumed: a second conversation that shares only the first one's
+            // resumed prefix (a durable preamble) must fork, or it would
+            // discard the first one's whole prompt.
             let mut session = self.entries.swap_remove(index);
             let dropped = session.tokens.len() - resume_at;
             session.cut_back(ctx, resume_at)?;

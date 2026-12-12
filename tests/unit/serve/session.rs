@@ -708,6 +708,8 @@ mod store {
                 assert_eq!(acquired.reused, 0);
             }
             assert_eq!(acquired.agreement, r + 1);
+            // The seam is the template's, not worth the divergence log.
+            assert_eq!(acquired.in_reply_header, at_header);
             drop(acquired);
             store.drop_all();
         }

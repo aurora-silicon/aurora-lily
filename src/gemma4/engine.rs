@@ -195,9 +195,9 @@ impl DecodeStateApi for Gemma4State {
         self.ring_snapshot(ctx, self.pos)
     }
 
-    /// The rings keep `slots - window` positions beyond the window
-    /// ([`ATTN_ROWS`](super::model::ATTN_ROWS), or a prefill run with
-    /// non-causal vision), so a
+    /// The rings keep `slots - window` positions beyond the window (at
+    /// least [`ATTN_ROWS`](super::model::ATTN_ROWS), more where a prefill
+    /// runs longer chunks or non-causal vision), so a
     /// position that many tokens back still has its whole window in them,
     /// provided this state wrote it: a restore brings back only the window
     /// below the position it restores to, so the slots below that hold
@@ -221,6 +221,10 @@ impl DecodeStateApi for Gemma4State {
             return Ok(None);
         }
         self.ring_snapshot(ctx, pos).map(Some)
+    }
+
+    fn can_snapshot_at(&self) -> bool {
+        true
     }
 
     fn restore(

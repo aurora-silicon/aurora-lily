@@ -128,7 +128,7 @@ const THINK: u32 = 266;
 const TOY_TEMPLATE: &str = "{%- for m in messages %}<|im_start|>{{ m.role }}\n\
      {{ m.content }}{% for c in m.tool_calls or [] %}<tool_call>\n<function={{ c.name }}>\n\
      {{ c.arguments | tojson }}\n</function>{% endfor %}<|im_end|>\n{% endfor %}\
-     <|im_start|>assistant\n<think>{{ '\\n' }}";
+     {% if add_generation_prompt %}<|im_start|>assistant\n<think>{{ '\\n' }}{% endif %}";
 
 fn added(id: u32, content: &str, special: bool, lstrip: bool) -> serde_json::Value {
     serde_json::json!({"id": id, "content": content, "single_word": false,
@@ -468,8 +468,9 @@ fn strip_generation_tags_preserves_whitespace_trim_markers() {
 #[test]
 fn a_follow_up_leaves_the_prompt_at_its_generation_header() {
     let template = "{%- for m in messages %}<|im_start|>{{ m.role }}\n\
-         {{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n\
-         {% if not enable_thinking %}<|image_pad|>thought\n<|image_pad|>{% endif %}";
+         {{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}\
+         <|im_start|>assistant\n{% if not enable_thinking %}<|image_pad|>thought\n\
+         <|image_pad|>{% endif %}{% endif %}";
     let tok =
         Tokenizer::new(toy().inner, &serde_json::Value::Null, template.to_owned())
             .unwrap();
@@ -495,6 +496,27 @@ fn a_follow_up_leaves_the_prompt_at_its_generation_header() {
     let p = tok.encode_chat_prompt(&chat(&messages)).unwrap();
     assert_eq!(p.reply_suffix, after_opener(&p.ids));
     assert_eq!(count(&p.ids[p.ids.len() - p.reply_suffix..], THINK), 1);
+}
+
+/// A template that renders the last turn differently once another follows
+/// parts from the follow-up before the generation prompt: no suffix, the
+/// checkpoint stays at the prompt end.
+#[test]
+fn a_follow_up_that_renders_an_earlier_turn_anew_leaves_no_suffix() {
+    let template = "{%- for m in messages %}<|im_start|>{{ m.role }}\n\
+         {% if loop.last %}now: {% endif %}{{ m.content }}<|im_end|>\n{% endfor %}\
+         {% if add_generation_prompt %}<|im_start|>assistant\n<|image_pad|>{% endif %}";
+    let tok =
+        Tokenizer::new(toy().inner, &serde_json::Value::Null, template.to_owned())
+            .unwrap();
+    let messages = [
+        serde_json::json!({"role": "user", "content": "hello"}),
+        serde_json::json!({"role": "assistant", "content": "hi"}),
+        serde_json::json!({"role": "user", "content": "more"}),
+    ];
+    let p = tok.encode_chat_prompt(&chat(&messages)).unwrap();
+    assert_eq!(p.ids, tok.encode_chat(&chat(&messages)).unwrap());
+    assert_eq!(p.reply_suffix, 0);
 }
 
 /// The shared prefix ends after the last whole mark the two renders share:

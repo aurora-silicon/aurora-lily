@@ -220,6 +220,14 @@ pub trait DecodeStateApi: Sized {
         Ok(None)
     }
 
+    /// Whether [`Self::snapshot_at`] can return a snapshot at all. The
+    /// session cache decides where a prompt's checkpoint goes, and prunes
+    /// for it, before it takes the snapshot; a state that never takes one
+    /// back keeps its checkpoint at the prompt end.
+    fn can_snapshot_at(&self) -> bool {
+        false
+    }
+
     /// Rewinds to `snapshot`'s position: recurrent state from the snapshot,
     /// per-token caches kept (they are valid up to that position). GPU idle.
     fn restore(&mut self, ctx: &MetalContext, snapshot: &Self::Snapshot) -> Result<()>;
