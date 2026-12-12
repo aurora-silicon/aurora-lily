@@ -1819,6 +1819,147 @@ fn q5_k_values(raw: &[u8]) -> Vec<f32> {
     out
 }
 
+/// gemma4_gemv_q5_k_q8x's packed products (two byte products a 32-bit
+/// multiply, the activations offset to unsigned) give the integer a
+/// multiply a byte gives, for every 5-bit code and int8 code (-128
+/// included, though quant_q8x never writes it), so the kernel's results are
+/// those of the bytewise loop bit for bit. The arithmetic is the shader's,
+/// in wrapping u32.
+#[test]
+fn int8_gemv_packed_products_are_exact() {
+    // A task's 32 codes as the shader holds them: eight words of four
+    // bytes, codes (0..=31) and activations (int8).
+    fn packed(c4: &[u32; 8], x: &[u32; 8]) -> i32 {
+        let (mut ce, mut co, mut cs) = ([0u32; 8], [0u32; 8], 0u32);
+        for c in 0..8 {
+            cs = cs.wrapping_add(c4[c]);
+            let r = c4[c].rotate_left(16);
+            ce[c] = r & 0x00ff_00ff;
+            co[c] = (r >> 8) & 0x00ff_00ff;
+        }
+        cs = (cs & 0x00ff_00ff) + ((cs >> 8) & 0x00ff_00ff);
+        let mut isum = -128 * ((cs & 0xffff) + (cs >> 16)) as i32;
+        for c in (0..8).step_by(2) {
+            let mut part = 0u32;
+            for h in 0..2 {
+                let xw = x[c + h] ^ 0x8080_8080;
+                part = part.wrapping_add(ce[c + h].wrapping_mul(xw & 0x00ff_00ff));
+                part =
+                    part.wrapping_add(co[c + h].wrapping_mul((xw >> 8) & 0x00ff_00ff));
+            }
+            isum += (part >> 16) as i32;
+        }
+        isum
+    }
+    fn bytewise(c4: &[u32; 8], x: &[u32; 8]) -> i32 {
+        (0..32)
+            .map(|e| {
+                let (w, k) = (e / 4, 8 * (e % 4));
+                ((c4[w] >> k) & 0xff) as i32 * ((x[w] >> k) as u8 as i8) as i32
+            })
+            .sum()
+    }
+    let word = |b: [u8; 4]| u32::from_le_bytes(b);
+    // The extremes in every position: 31 against 127, -127 and -128, then
+    // mixed signs.
+    for (cb, xb) in [(31u8, 127u8), (31, 0x81), (31, 0x80), (31, 0), (0, 0x80)] {
+        let (c4, x) = ([word([cb; 4]); 8], [word([xb; 4]); 8]);
+        assert_eq!(packed(&c4, &x), bytewise(&c4, &x), "{cb} {xb:#x}");
+    }
+    let mut rng = StdRng::seed_from_u64(85);
+    for _ in 0..200_000 {
+        let c4: [u32; 8] = std::array::from_fn(|_| {
+            word(std::array::from_fn(|_| {
+                if rng.gen_bool(0.2) { 31 } else { rng.gen_range(0..32) }
+            }))
+        });
+        let x: [u32; 8] = std::array::from_fn(|_| {
+            word(std::array::from_fn(|_| match rng.gen_range(0..8) {
+                0 => 0x7f,
+                1 => 0x81,
+                2 => 0x80,
+                _ => rng.r#gen::<u8>(),
+            }))
+        });
+        assert_eq!(packed(&c4, &x), bytewise(&c4, &x));
+    }
+}
+
+/// The int8 GEMV on the GPU gives the exact integer dot product of the
+/// codes, bit for bit, for one to eight rows: unit scales and no mins (d 1,
+/// dmin 0, every sub-block scale 1) and activations that are integers with
+/// 127 or -127 in every block of 32 (quant scale 1) leave nothing for the
+/// float arithmetic to round (every partial sum is an integer below 2^24),
+/// so any slip in the packed byte products shows. Codes and activations
+/// lean on the extremes (31, 127, -127).
+#[test]
+fn int8_gemv_gives_exact_integer_products() {
+    use crate::kernels::glm53::GEMV_MAX_ROWS_WIDE;
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(86);
+    let (rows, cols) = (77, 2816);
+    let codes: Vec<u8> = (0..rows * cols)
+        .map(|_| if rng.gen_bool(0.3) { 31 } else { rng.gen_range(0..32) })
+        .collect();
+    let mut raw = Vec::with_capacity(rows * cols / 256 * 176);
+    for block in codes.as_chunks::<256>().0 {
+        raw.extend_from_slice(&f16::from_f32(1.0).to_bits().to_le_bytes());
+        raw.extend_from_slice(&[0, 0]);
+        raw.extend_from_slice(&[1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1]);
+        let (mut qh, mut qs) = ([0u8; 32], [0u8; 128]);
+        for (e, &c) in block.iter().enumerate() {
+            let (j, l) = (e / 32, e % 32);
+            qs[j / 2 * 32 + l] |= (c & 0xf) << (4 * (j % 2));
+            qh[l] |= (c >> 4) << j;
+        }
+        raw.extend_from_slice(&qh);
+        raw.extend_from_slice(&qs);
+    }
+    let decoded = q5_k_values(&raw);
+    assert!(decoded.iter().zip(&codes).all(|(&v, &c)| v == c as f32), "encoding");
+    let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q5K, cols, rows).unwrap();
+    let m_max = GEMV_MAX_ROWS_WIDE;
+    let xv: Vec<f32> = (0..m_max * cols)
+        .map(|e| match (e % 32 == rng.gen_range(0..32), rng.gen_range(0..6)) {
+            (true, _) | (_, 0) => 127.0,
+            (_, 1) => -127.0,
+            _ => rng.gen_range(-127..=127) as f32,
+        })
+        .collect();
+    for (b, block) in xv.as_chunks::<32>().0.iter().enumerate() {
+        if !block.iter().any(|v| v.abs() == 127.0) {
+            panic!("block {b} has no extreme");
+        }
+    }
+    let x = tensor(&ctx, &xv);
+    for m in 1..=m_max {
+        let q = Tensor::zeros(&ctx, &[m * cols], DType::I8).unwrap();
+        let ds = zeros(&ctx, m * cols / 16);
+        let y = zeros(&ctx, m * rows);
+        run(&ctx, |p| {
+            quant_q8x(&ctx, p, &x, &q, &ds, m, cols).unwrap();
+            p.memory_barrier().unwrap();
+            gemv_q5_k_q8x(&ctx, p, &[(&w, &y)], &q, &ds, m).unwrap();
+        });
+        let d = ds.to_f32().unwrap();
+        assert!(d.iter().step_by(2).all(|&d| d == 1.0), "m {m}: quant scale 1");
+        let got = y.to_f32().unwrap();
+        for i in 0..m {
+            for n in 0..rows {
+                let want: i64 = (0..cols)
+                    .map(|e| codes[n * cols + e] as i64 * xv[i * cols + e] as i64)
+                    .sum();
+                assert_eq!(
+                    got[i * rows + n].to_bits(),
+                    (want as f32).to_bits(),
+                    "m {m} row {i} output {n}: {} against {want}",
+                    got[i * rows + n]
+                );
+            }
+        }
+    }
+}
+
 /// The int8 GEMV with two to four sets of distinct row counts (each ending
 /// in a partial group of eight rows) equals one dispatch per set, bit for
 /// bit, and the products of the codes with independently decoded Q5_K
