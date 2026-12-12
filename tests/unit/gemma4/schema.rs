@@ -127,12 +127,37 @@ fn e4b_dense_ple_shared_kv_schema_passes() {
 fn the_draft_models_tensors_are_checked_too() {
     let cfg = Config::gemma4_26b_a4b();
     let swa = [true, true, true, false];
-    let expect = draft(&cfg, 1024, 8192, &swa);
+    let expect = draft(&cfg, 1024, 8192, 16, &swa);
     let mut m: Table =
         expect.iter().map(|x| (x.name.clone(), (x.dims.clone(), x.types[0]))).collect();
     assert_eq!(m["nextn.pre_projection.weight"].0, vec![5632, 1024]);
     assert_eq!(m["blk.3.attn_q.weight"].0, vec![1024, 8192]);
     validate(&expect, |n| m.get(n).cloned()).unwrap();
     m.get_mut("nextn.post_projection.weight").unwrap().0 = vec![2816, 1024];
+    assert!(validate(&expect, |n| m.get(n).cloned()).is_err());
+}
+
+/// E4B's draft model has 4 query heads to the target's 8: its q and o
+/// projections are sized by its own heads (the published
+/// `mtp-gemma-4-E4B-it.gguf` shapes).
+#[test]
+fn a_draft_model_with_fewer_heads_than_the_target_is_checked_by_its_own() {
+    let cfg = Config::gemma4_e4b();
+    let swa = [true, true, true, false];
+    let expect = draft(&cfg, 256, 2048, 4, &swa);
+    let mut m: Table =
+        expect.iter().map(|x| (x.name.clone(), (x.dims.clone(), x.types[0]))).collect();
+    assert_eq!(m["nextn.pre_projection.weight"].0, vec![5120, 256]);
+    assert_eq!(m["blk.0.attn_q.weight"].0, vec![256, 1024]);
+    assert_eq!(m["blk.0.attn_output.weight"].0, vec![1024, 256]);
+    assert_eq!(m["blk.3.attn_q.weight"].0, vec![256, 2048]);
+    assert_eq!(m["blk.3.attn_output.weight"].0, vec![2048, 256]);
+    assert_eq!(m["blk.3.attn_q_norm.weight"].0, vec![512]);
+    assert_eq!(m["nextn.post_projection.weight"].0, vec![256, 2560]);
+    assert_eq!(m["token_embd.weight"].0, vec![256, 262144]);
+    assert_eq!(m["rope_freqs.weight"].0, vec![256]);
+    validate(&expect, |n| m.get(n).cloned()).unwrap();
+    // A q projection for the target's 8 heads is refused.
+    m.get_mut("blk.0.attn_q.weight").unwrap().0 = vec![256, 2048];
     assert!(validate(&expect, |n| m.get(n).cloned()).is_err());
 }

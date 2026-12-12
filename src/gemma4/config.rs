@@ -533,6 +533,12 @@ impl Config {
         il < self.n_kv_layers()
     }
 
+    /// The layer whose caches a draft model's sliding-window (or global)
+    /// layers read: the last KV-owning layer of that kind, if any.
+    pub fn last_kv_layer(&self, swa: bool) -> Option<usize> {
+        (0..self.n_kv_layers()).rev().find(|&il| self.swa[il] == swa)
+    }
+
     /// True when vision image spans use non-causal attention on SWA layers
     /// (`use_bidirectional_attention == "vision"` in Gemma 4 26B-A4B / 31B;
     /// E2B/E4B are always causal).
