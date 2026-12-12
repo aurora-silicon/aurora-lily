@@ -109,6 +109,20 @@ pub struct ChatRender<'a> {
     pub preserve_thinking: Option<bool>,
 }
 
+/// A chat prompt's ids and how a follow-up request continues them
+/// ([`Tokenizer::encode_chat_prompt`]).
+pub struct ChatPrompt {
+    pub ids: Vec<u32>,
+    /// How many of the last `ids` a follow-up's prompt does not repeat: 0
+    /// when the follow-up continues the whole prompt (the reply begins
+    /// where the generation prompt ends), else the ids from the start of
+    /// the text segment where the two renders part, which is the
+    /// generation header. Gemma 4 without thinking ends the prompt with an
+    /// empty thought channel that its history never writes, so a follow-up
+    /// leaves the prompt after `<|turn>`, 6 ids before its end.
+    pub reply_suffix: usize,
+}
+
 impl Tokenizer {
     /// Loads `tokenizer.json` and the chat template from a checkpoint
     /// directory.
@@ -386,15 +400,45 @@ impl Tokenizer {
     /// as `<think>` and `<tool_call>` as before). The session cache's exact
     /// prefixes and the golden prompts depend on that.
     pub fn encode_chat(&self, chat: &ChatRender<'_>) -> Result<Vec<u32>> {
+        self.encode_marked(&self.render_marked(chat)?)
+    }
+
+    /// [`Self::encode_chat`], and where a follow-up request leaves the
+    /// prompt ([`ChatPrompt::reply_suffix`]). The follow-up is the same
+    /// conversation with a reply and another user turn after it, rendered
+    /// through the marked template too: up to the last special-token mark
+    /// the two renders share, their ids are the same, because the text
+    /// between two marks is encoded on its own. A conversation the
+    /// template refuses to continue that way has no suffix.
+    pub fn encode_chat_prompt(&self, chat: &ChatRender<'_>) -> Result<ChatPrompt> {
+        let marked = self.render_marked(chat)?;
+        let ids = self.encode_marked(&marked)?;
+        let mut messages = chat.messages.to_vec();
+        messages.push(serde_json::json!({ "role": "assistant", "content": "x" }));
+        messages.push(serde_json::json!({ "role": "user", "content": "x" }));
+        let reply_suffix = match self
+            .render_marked(&ChatRender { messages: &messages, ..*chat })
+        {
+            Ok(follow_up) => {
+                let cut = shared_mark_end(&marked, &follow_up);
+                let tail = self.encode_marked(&marked[cut..])?;
+                if tail.is_empty() || !ids.ends_with(&tail) { 0 } else { tail.len() }
+            }
+            Err(_) => 0,
+        };
+        Ok(ChatPrompt { ids, reply_suffix })
+    }
+
+    /// The marked template's render of `chat`, request text escaped.
+    fn render_marked(&self, chat: &ChatRender<'_>) -> Result<String> {
         let messages: Vec<serde_json::Value> =
             chat.messages.iter().map(escape_marks).collect();
         let tools: Option<Vec<serde_json::Value>> =
             chat.tools.map(|tools| tools.iter().map(escape_marks).collect());
-        let marked = self.render_template(
+        self.render_template(
             MARKED_TEMPLATE,
             &ChatRender { messages: &messages, tools: tools.as_deref(), ..*chat },
-        )?;
-        self.encode_marked(&marked)
+        )
     }
 
     /// The ids of a render of the marked template: each mark is its special
@@ -713,6 +757,41 @@ fn mark_specials(template: &str, specials: &[(String, u32)]) -> String {
 /// `value` with every `MARK_OPEN` in its strings, keys included, escaped as
 /// `MARK_OPEN MARK_CLOSE`, so request text never spells a mark. A value
 /// without one comes back unchanged.
+/// The byte offset in `prompt` just past the last special-token mark that
+/// it shares with `other` (0 when they share none), parsing marks as
+/// [`Tokenizer::encode_marked`] does: an escaped `MARK_OPEN` is text, and a
+/// mark the shared prefix cuts through does not count. `prompt` when it is
+/// a prefix of `other` in full.
+fn shared_mark_end(prompt: &str, other: &str) -> usize {
+    let shared = prompt
+        .char_indices()
+        .zip(other.chars())
+        .find(|&((_, a), b)| a != b)
+        .map_or(prompt.len().min(other.len()), |((at, _), _)| at);
+    if shared == prompt.len() {
+        return shared;
+    }
+    let prefix = &prompt[..shared];
+    let mut end = 0;
+    let mut rest = prefix;
+    while let Some(at) = rest.find(MARK_OPEN) {
+        let after = &rest[at + MARK_OPEN.len_utf8()..];
+        if let Some(tail) = after.strip_prefix(MARK_CLOSE) {
+            rest = tail;
+            continue;
+        }
+        let digits = after.find(|c: char| !c.is_ascii_digit()).unwrap_or(after.len());
+        match after[digits..].strip_prefix(MARK_CLOSE) {
+            Some(tail) if digits > 0 => {
+                end = prefix.len() - tail.len();
+                rest = tail;
+            }
+            _ => break,
+        }
+    }
+    end
+}
+
 fn escape_marks(value: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value as Json;
     let escape = |s: &str| {
