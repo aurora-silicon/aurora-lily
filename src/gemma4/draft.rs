@@ -189,8 +189,12 @@ impl DraftConfig {
             m.u("attention.shared_kv_layers", 64)? == n_layer,
             "the draft model keeps K/V of its own (lily reads the target's)"
         );
+        // The draft's heads attend over the target's K/V heads and fill the
+        // target's attention partials, so they may be fewer than the
+        // target's (E4B's draft model: 4 over the target's 8), but at most
+        // as many; the group check is below, once the layer kinds are known.
         ensure!(
-            heads == target.n_head,
+            heads > 0 && heads <= target.n_head,
             "draft heads {heads}, target {}",
             target.n_head
         );
@@ -221,10 +225,24 @@ impl DraftConfig {
         m.refuse_float("rope.scaling.factor", &[0.0, 1.0])?;
         m.refuse_float("attention.scale", &[0.0, 1.0])?;
         for kind in [true, false] {
+            if !swa.contains(&kind) {
+                continue;
+            }
+            let name = if kind { "sliding-window" } else { "global" };
             ensure!(
-                !swa.contains(&kind) || target.swa.contains(&kind),
-                "the draft model reads a {} layer the target lacks",
-                if kind { "sliding-window" } else { "global" }
+                target.swa.contains(&kind),
+                "the draft model reads a {name} layer the target lacks"
+            );
+            let tl = target
+                .last_kv_layer(kind)
+                .with_context(|| format!("the target owns no {name} K/V cache"))?;
+            // The attention kernels take two query heads of a K/V head at a
+            // time (`AttnShape::name`).
+            let kv = target.n_head_kv[tl];
+            ensure!(
+                kv > 0 && heads.is_multiple_of(kv) && (heads / kv).is_multiple_of(2),
+                "draft heads {heads} over the target's {kv} {name} K/V heads \
+                 (lily takes an even number a K/V head)"
             );
         }
         let eps = m.f("attention.layer_norm_rms_epsilon")?;
@@ -291,7 +309,7 @@ impl Gemma4Draft {
             rope_base_swa,
         } = DraftConfig::from_metadata(&gguf.metadata, target)?;
         super::schema::validate_gguf(
-            &super::schema::draft(target, hidden, ff, &swa),
+            &super::schema::draft(target, hidden, ff, heads, &swa),
             &gguf,
         )?;
         let mapped = Mapped::map(ctx, &gguf)?;

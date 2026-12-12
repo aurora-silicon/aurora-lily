@@ -1,6 +1,7 @@
-//! The draft model's metadata: the published header parses; widths,
-//! rotary dimensions and attention kinds lily's graph does not run, and
-//! wrongly typed keys, are refused before anything is mapped.
+//! The draft model's metadata: the published headers (26B-A4B's and
+//! E4B's) parse; widths, rotary dimensions, head groups and attention kinds
+//! lily's graph does not run, and wrongly typed keys, are refused before
+//! anything is mapped.
 
 use std::collections::BTreeMap;
 
@@ -41,6 +42,22 @@ fn published() -> BTreeMap<String, Value> {
     m
 }
 
+/// The metadata of Gemma 4 E4B's draft model: 4 query heads over the
+/// target's 2 K/V heads (the target has 8), a 256-wide residual.
+fn published_e4b() -> BTreeMap<String, Value> {
+    let mut m = published();
+    for (k, v) in [
+        ("embedding_length", 256u32),
+        ("embedding_length_out", 2560),
+        ("feed_forward_length", 2048),
+        ("attention.head_count", 4),
+        ("attention.sliding_window", 512),
+    ] {
+        m.insert(format!("{ARCH}.{k}"), Value::U32(v));
+    }
+    m
+}
+
 fn with(k: &str, v: Value) -> BTreeMap<String, Value> {
     let mut m = published();
     m.insert(format!("{ARCH}.{k}"), v);
@@ -65,6 +82,39 @@ fn the_published_draft_header_parses() {
     let mut m = published();
     m.remove(&format!("{ARCH}.rope.dimension_count_swa"));
     DraftConfig::from_metadata(&m, &target).unwrap();
+}
+
+#[test]
+fn a_draft_model_with_fewer_heads_than_the_target_parses() {
+    let target = TargetConfig::gemma4_e4b();
+    let c = DraftConfig::from_metadata(&published_e4b(), &target).unwrap();
+    assert_eq!((c.n_layer, c.hidden, c.ff, c.heads), (4, 256, 2048, 4));
+    assert_eq!((c.head_dim, c.head_dim_swa), (512, 256));
+    // 26B-A4B's draft model reads 16 heads over 8 (sliding-window) and 2
+    // (global) K/V heads; 8 heads would leave one a K/V head.
+    let target = TargetConfig::gemma4_26b_a4b();
+    DraftConfig::from_metadata(&published(), &target).unwrap();
+}
+
+#[test]
+fn draft_head_groups_the_attention_kernels_do_not_run_are_refused() {
+    let e4b = TargetConfig::gemma4_e4b();
+    let a26 = TargetConfig::gemma4_26b_a4b();
+    let cases: [(&TargetConfig, BTreeMap<String, Value>, u32, &str); 5] = [
+        // More heads than the target's partials hold.
+        (&e4b, published_e4b(), 16, "draft heads 16, target 8"),
+        (&a26, published(), 32, "draft heads 32, target 16"),
+        // One or three query heads a K/V head (two at a time in the kernels).
+        (&e4b, published_e4b(), 2, "over the target's 2"),
+        (&e4b, published_e4b(), 6, "over the target's 2"),
+        // Not a multiple of the 26B's 8 sliding-window K/V heads.
+        (&a26, published(), 12, "over the target's 8 sliding-window"),
+    ];
+    for (target, mut m, heads, want) in cases {
+        m.insert(format!("{ARCH}.attention.head_count"), Value::U32(heads));
+        let e = err(&m, target);
+        assert!(e.contains(want), "{heads} heads: {e}");
+    }
 }
 
 #[test]
