@@ -89,6 +89,7 @@ fn token_ids_past_the_vocabulary_are_refused() {
 fn served_ids_tell_e2b_from_e4b() {
     assert_eq!(served_id_of("Gemma-4-E2B-It", 256, 35), "gemma-4-e2b");
     assert_eq!(served_id_of("Gemma-4-E4B-It", 256, 42), "gemma-4-e4b");
+    assert_eq!(served_id_of("", 256, 0), "gemma-4-e4b");
     assert_eq!(served_id_of("MedGemma-2-E4B-It", 256, 42), "medgemma-2-e4b-it");
     assert_eq!(served_id_of("MedGemma-2-26B-A4B-It", 0, 30), "medgemma-2-26b-a4b-it");
     assert_eq!(served_id_of("Gemma-4-26B-A4B-It", 0, 30), "gemma-4-26b-a4b");

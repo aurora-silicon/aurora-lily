@@ -448,7 +448,9 @@ pub(crate) fn draft_caps(wide_ok: bool) -> (usize, usize) {
 
 /// The served id of a Gemma 4 file from its `general.name`, per-layer
 /// embedding width and layer count. The PLE models are told apart by their
-/// layer count, as llama.cpp does (35 layers E2B, 42 E4B).
+/// layer count, as llama.cpp does (35 layers E2B, 42 E4B); any other count
+/// keeps the E4B id it had before E2B loaded. MedGemma 2 has one PLE model
+/// (E4B), so its name alone decides.
 pub(crate) fn served_id_of(name: &str, ple_dim: u64, block_count: u64) -> &'static str {
     let is_med = name.to_ascii_lowercase().contains("medgemma");
     if ple_dim > 0 {

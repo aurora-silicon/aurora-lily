@@ -11,9 +11,9 @@ Linux/Vulkan backend:
   `ple_dim=256`, 18 trailing shared-KV layers over 24 KV-owning layers, 128K
   context, optional `gemma4v` vision tower with `head_dim=64` + `gemma4a`
   Conformer audio tower).
-- **Gemma 4 E2B** (dense 35 layers, Per-Layer Embeddings with `ple_dim=256`,
-  20 trailing shared-KV layers over 15 KV-owning layers, one KV head, 128K
-  context). Its `feed_forward_length` is a list, one MLP width a layer:
+- **Gemma 4 E2B** (served as `gemma-4-e2b`; dense 35 layers, Per-Layer
+  Embeddings with `ple_dim=256`, 20 trailing shared-KV layers over 15
+  KV-owning layers, one KV head, 128K context). Its `feed_forward_length` is a list, one MLP width a layer:
   6144 in the KV-owning layers, 12288 in the shared-KV ones. Text only so
   far: on unsloth's Q4_K_M, against llama.cpp on the same file and tokens
   (600 tokens of human text continued in a model turn), mean NLL 3.025
