@@ -318,3 +318,22 @@ fn config_validation_bounds_the_k_cache_pairs() {
         assert!(c.validate().is_err(), "k_rot {bad}");
     }
 }
+
+/// The layers whose caches the draft model reads: each kind's last
+/// KV-owning layer (E4B's 40 and 41 share 22's and 23's caches).
+#[test]
+fn the_draft_model_reads_each_kinds_last_kv_owning_layer() {
+    let e4b = Config::gemma4_e4b();
+    assert_eq!(
+        (e4b.last_kv_layer(true), e4b.last_kv_layer(false)),
+        (Some(22), Some(23))
+    );
+    let a26 = Config::gemma4_26b_a4b();
+    assert_eq!(
+        (a26.last_kv_layer(true), a26.last_kv_layer(false)),
+        (Some(28), Some(29))
+    );
+    let mut global = Config::gemma4_26b_a4b();
+    global.swa = vec![false; global.n_layer];
+    assert_eq!(global.last_kv_layer(true), None);
+}

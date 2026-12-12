@@ -96,7 +96,13 @@ the weights are mapped read-only from the page cache.
 - `--mtp-drafts N` (N <= 3): speculative decoding with Gemma's draft model,
   the `gemma4-assistant` GGUF lily looks for beside the model
   (`mtp-gemma-4-26B-A4B-it.gguf` from the same repository, Q8_0, 0.45 GB, or
-  ggml-org's `mtp-gemma-4-26B-A4B-it-Q4_0.gguf`, 0.24 GB). Drafts are greedy
+  ggml-org's `mtp-gemma-4-26B-A4B-it-Q4_0.gguf`, 0.24 GB; for E4B,
+  `mtp-gemma-4-E4B-it.gguf`, Q8_0, 0.08 GB). A draft model may have fewer
+  query heads than the target as long as each K/V head it reads gets an even
+  number of them (E4B's has 4 over the target's 2; the target has 8). Beside
+  E4B Q4_K_M, the default two drafts made served greedy decode 32.8% faster
+  on a MacBook Air M5 (37.6 to 49.9 tok/s, the geometric mean of seven
+  requests; three drafts: 30.9%; 2026-12-12). Drafts are greedy
   and proposed while the draft model's probability of them is at least 0.3;
   the verify pass draws under the request's sampler. The default is on;
   on 16 GB the Q4_0 draft model costs 15K tokens of context (22.7K to 7.9K),

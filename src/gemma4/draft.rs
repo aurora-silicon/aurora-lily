@@ -1,6 +1,6 @@
 //! Gemma 4's draft model (`gemma4-assistant` GGUF, "MTP" in the published
-//! files): four small layers (hidden 1024) that read the target's caches
-//! instead of keeping their own. The graph is llama.cpp's
+//! files): four small layers (hidden 1024 for 26B-A4B, 256 for E4B) that
+//! read the target's caches instead of keeping their own. The graph is llama.cpp's
 //! (`src/models/gemma4-assistant.cpp`, MIT) and its drafting loop
 //! (`common/speculative.cpp`, shared memory): a draft from token `t` at
 //! position `p` takes `concat(embed_target(t) * sqrt(2816), h)`, `h` the
@@ -141,8 +141,9 @@ pub fn find_beside(
 /// The draft model's shape from its metadata (`gemma4-assistant.*`),
 /// checked against its target's and against what lily's graph runs: the
 /// target's head widths and window, whole-head RoPE, values as wide as the
-/// keys, no RoPE or attention scaling, and a target layer of each
-/// attention kind it reads.
+/// keys, no RoPE or attention scaling, a target layer of each attention
+/// kind it reads, and query heads the attention kernels group over that
+/// layer's K/V heads.
 #[derive(Clone, Debug)]
 pub struct DraftConfig {
     pub n_layer: usize,
@@ -189,10 +190,12 @@ impl DraftConfig {
             m.u("attention.shared_kv_layers", 64)? == n_layer,
             "the draft model keeps K/V of its own (lily reads the target's)"
         );
-        // The draft's heads attend over the target's K/V heads and fill the
-        // target's attention partials, so they may be fewer than the
-        // target's (E4B's draft model: 4 over the target's 8), but at most
-        // as many; the group check is below, once the layer kinds are known.
+        // The draft's heads need not match the target's (E4B's draft model
+        // has 4, the target 8); what the kernels need is the group check
+        // below, once the layer kinds are known. The draft borrows the
+        // target's attention partials (sized for its heads and verify rows,
+        // re-checked at dispatch), so at most the target's heads is a
+        // conservative bound that keeps one draft row inside them.
         ensure!(
             heads > 0 && heads <= target.n_head,
             "draft heads {heads}, target {}",
@@ -229,13 +232,11 @@ impl DraftConfig {
                 continue;
             }
             let name = if kind { "sliding-window" } else { "global" };
-            ensure!(
-                target.swa.contains(&kind),
-                "the draft model reads a {name} layer the target lacks"
-            );
-            let tl = target
-                .last_kv_layer(kind)
-                .with_context(|| format!("the target owns no {name} K/V cache"))?;
+            // A validated target's shared layers read a KV-owning layer of
+            // their own kind, so a kind it has has such a layer.
+            let tl = target.last_kv_layer(kind).with_context(|| {
+                format!("the draft model reads a {name} layer the target lacks")
+            })?;
             // The attention kernels take two query heads of a K/V head at a
             // time (`AttnShape::name`).
             let kv = target.n_head_kv[tl];

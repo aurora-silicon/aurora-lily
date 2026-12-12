@@ -151,7 +151,11 @@ fn a_draft_model_with_fewer_heads_than_the_target_is_checked_by_its_own() {
     assert_eq!(m["blk.0.attn_q.weight"].0, vec![256, 1024]);
     assert_eq!(m["blk.0.attn_output.weight"].0, vec![1024, 256]);
     assert_eq!(m["blk.3.attn_q.weight"].0, vec![256, 2048]);
+    assert_eq!(m["blk.3.attn_output.weight"].0, vec![2048, 256]);
     assert_eq!(m["blk.3.attn_q_norm.weight"].0, vec![512]);
+    assert_eq!(m["nextn.post_projection.weight"].0, vec![256, 2560]);
+    assert_eq!(m["token_embd.weight"].0, vec![256, 262144]);
+    assert_eq!(m["rope_freqs.weight"].0, vec![256]);
     validate(&expect, |n| m.get(n).cloned()).unwrap();
     // A q projection for the target's 8 heads is refused.
     m.get_mut("blk.0.attn_q.weight").unwrap().0 = vec![256, 2048];

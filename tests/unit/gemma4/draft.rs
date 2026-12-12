@@ -90,18 +90,23 @@ fn a_draft_model_with_fewer_heads_than_the_target_parses() {
     let c = DraftConfig::from_metadata(&published_e4b(), &target).unwrap();
     assert_eq!((c.n_layer, c.hidden, c.ff, c.heads), (4, 256, 2048, 4));
     assert_eq!((c.head_dim, c.head_dim_swa), (512, 256));
-    // 26B-A4B's draft model reads 16 heads over 8 (sliding-window) and 2
-    // (global) K/V heads; 8 heads would leave one a K/V head.
-    let target = TargetConfig::gemma4_26b_a4b();
-    DraftConfig::from_metadata(&published(), &target).unwrap();
 }
 
 #[test]
 fn draft_head_groups_the_attention_kernels_do_not_run_are_refused() {
     let e4b = TargetConfig::gemma4_e4b();
     let a26 = TargetConfig::gemma4_26b_a4b();
-    let cases: [(&TargetConfig, BTreeMap<String, Value>, u32, &str); 5] = [
-        // More heads than the target's partials hold.
+    // A target whose sliding-window K/V heads take the draft's 4 but whose
+    // global ones (4 here) leave one query head each.
+    let mut wide_global = TargetConfig::gemma4_e4b();
+    for (il, kv) in wide_global.n_head_kv.iter_mut().enumerate() {
+        if !wide_global.swa[il] {
+            *kv = 4;
+        }
+    }
+    let cases: [(&TargetConfig, BTreeMap<String, Value>, u32, &str); 7] = [
+        // No heads, or more than the target's (the bound on the partials).
+        (&e4b, published_e4b(), 0, "draft heads 0, target 8"),
         (&e4b, published_e4b(), 16, "draft heads 16, target 8"),
         (&a26, published(), 32, "draft heads 32, target 16"),
         // One or three query heads a K/V head (two at a time in the kernels).
@@ -109,6 +114,7 @@ fn draft_head_groups_the_attention_kernels_do_not_run_are_refused() {
         (&e4b, published_e4b(), 6, "over the target's 2"),
         // Not a multiple of the 26B's 8 sliding-window K/V heads.
         (&a26, published(), 12, "over the target's 8 sliding-window"),
+        (&wide_global, published_e4b(), 4, "over the target's 4 global"),
     ];
     for (target, mut m, heads, want) in cases {
         m.insert(format!("{ARCH}.attention.head_count"), Value::U32(heads));
@@ -129,7 +135,8 @@ fn draft_metadata_lilys_graph_does_not_run_is_refused() {
         ("attention.value_length_swa", Value::Str("256".into()), "not a non-negative"),
         ("rope.dimension_count", Value::F32(512.0), "not a non-negative"),
         ("attention.key_length", Value::U32(256), "head widths"),
-        ("attention.head_count", Value::U32(8), "draft heads"),
+        // One query head a K/V head over the 26B's 8 sliding-window heads.
+        ("attention.head_count", Value::U32(8), "over the target's 8 sliding-window"),
         ("rope.scaling.factor", Value::F32(8.0), "rope.scaling.factor"),
     ];
     for (k, v, want) in cases {
