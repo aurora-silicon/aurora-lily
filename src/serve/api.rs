@@ -1058,6 +1058,11 @@ pub struct Prepared {
     /// Wall time of parsing and preparing the request on the connection
     /// thread, images included (set by the caller, for the log).
     pub prepare_secs: f64,
+    /// How many of the prompt's last tokens a follow-up's prompt does not
+    /// repeat ([`crate::tokenizer::ChatPrompt::reply_suffix`]): the engine
+    /// takes the prompt's checkpoint before them. 0 for completions, whose
+    /// follow-ups the client renders.
+    pub reply_suffix: usize,
 }
 
 /// The completion budget a request gets.
@@ -1444,8 +1449,8 @@ pub fn prepare_chat(
     // Message text is encoded as text: a special token's spelling in it (a
     // model answer quoting `<|image_pad|>`, a tool result writing
     // `<|im_end|>`) never becomes the special token.
-    let mut prompt = tokenizer
-        .encode_chat(&ChatRender {
+    let rendered = tokenizer
+        .encode_chat_prompt(&ChatRender {
             messages: &messages,
             tools: tools_json.as_deref(),
             enable_thinking,
@@ -1453,6 +1458,10 @@ pub fn prepare_chat(
             preserve_thinking,
         })
         .context("rendering the chat template")?;
+    // Counted from the end: the media placeholders expanded below all lie
+    // before it (the engine checks that again).
+    let reply_suffix = rendered.reply_suffix;
+    let mut prompt = rendered.ids;
     match &images.mode {
         MediaMode::Qwen4 => match PlaceholderIds::from_tokenizer(tokenizer) {
             Some(ids) if grids.is_empty() => check_placeholders(&prompt, &ids, 0)?,
@@ -1517,6 +1526,7 @@ pub fn prepare_chat(
         gemma4_media,
         images_decoded,
         prepare_secs: 0.0,
+        reply_suffix,
     })
 }
 
@@ -1580,6 +1590,7 @@ pub fn prepare_completion(
         gemma4_media: Vec::new(),
         images_decoded: 0,
         prepare_secs: 0.0,
+        reply_suffix: 0,
     })
 }
 

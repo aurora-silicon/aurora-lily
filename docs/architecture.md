@@ -935,6 +935,31 @@ resumable. The position is `prompt_len - 1` and not `prompt_len` because an
 identical prompt, a regeneration, must still feed one token to produce
 logits.
 
+**The generation header.** A chat template can open the reply with text its
+history never writes. Gemma 4 without thinking ends the generation prompt
+with an empty thought channel (`<|turn>model\n<|channel>thought\n<channel|>`)
+and renders an earlier answer as `<|turn>model\n` and the bare text, so a
+follow-up leaves the prompt 4 tokens before its end, below the
+`prompt_len - 1` checkpoint, and resumed nothing: every turn prefilled the
+whole conversation again. So the chat API renders the conversation a second
+time with a reply and another user turn appended and counts the prompt's
+tokens after the last special token the two renders share
+(`ChatPrompt::reply_suffix`: 6 for Gemma 4, 0 where the reply continues the
+generation prompt). The text between two special tokens is encoded on its
+own, so the ids up to that token are the same in both. The request's
+checkpoint goes there instead of `prompt_len - 1`, and its answer starts
+there, so the follow-up resumes at the header and cuts the session back in
+place (below). The prefill still runs to `prompt_len - 1` in the same chunks,
+so the first turn's numerics do not change: the checkpoint is taken from the
+sliding-window rings, which keep 256 positions beyond the window
+(`DecodeStateApi::snapshot_at`). A model whose state keeps no such history (a
+recurrent state) takes it at the prompt end as before. A repeat of the same
+prompt feeds the header's few tokens again. On a MacBook Air M5 (UD-IQ2_M,
+two drafts, 2026-12-12, three interleaved rounds) three follow-ups to a
+1 020-token first turn prefilled in 0.17 to 0.23 s instead of 1.1 to 1.3 s,
+to a 4 602-token one in 0.19 to 0.25 s instead of 4.4 to 4.7 s; the first
+turn's answers did not change.
+
 **Decode checkpoints.** The next prompt can diverge inside the answer the
 session just generated. A client such as opencode sends the answer back as
 text, lily tokenizes it canonically, and where the model had sampled a
@@ -1001,7 +1026,8 @@ into its own state, the tokens, image spans and checkpoints past it are
 dropped, and the per-token caches stay (valid up to the position, overwritten
 past it). Nothing is copied or allocated; the state keeps its capacity, so the
 budget sees no new bytes. Each session records where its most recent
-request's answer began (its prompt end checkpoint, `prompt - 1`), and the
+request's answer began (its prompt end checkpoint, `prompt - 1`, or the
+generation header's), and the
 rule is `resume >= that position`; a resume further back forks exactly as
 before. The rule is measured from the answer, not from where the request
 resumed: a second conversation that shares only the first one's resumed

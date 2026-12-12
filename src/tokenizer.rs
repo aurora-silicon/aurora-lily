@@ -167,9 +167,12 @@ impl Tokenizer {
 
     /// GLM's, DeepSeek V4's or Gemma 4's tokenizer and template from a GGUF
     /// file's metadata (`crate::glm53::tokenizer`, `crate::deepseek4::tokenizer`,
-    /// `crate::gemma4::tokenizer`; Qwen3.6's below). The template renders an empty reasoning
-    /// block into earlier assistant turns itself, so lily's nothink rewrite
-    /// of history is off.
+    /// `crate::gemma4::tokenizer`; Qwen3.6's below). lily's nothink rewrite
+    /// of history is off for them. Gemma 4's template (unsloth's
+    /// `gemma-4-26B-A4B-it` GGUF) strips the thought channel from earlier
+    /// turns, the empty one included, which no rewrite of the content can
+    /// bring back; the server takes the follow-up's checkpoint before the
+    /// channel instead ([`ChatPrompt::reply_suffix`]).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn from_gguf(path: &Path) -> Result<Self> {
         let g = crate::gguf::Gguf::open(path)?;

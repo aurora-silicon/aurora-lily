@@ -656,18 +656,18 @@ impl<M: LanguageModel> Session<M> {
         Ok(())
     }
 
-    /// Before a request takes its prompt-end checkpoint at the state's
-    /// position: drops now what the request's release would drop, so that
-    /// the new snapshot never sits beside one more than the store keeps.
-    /// That is every decode checkpoint at or before where the request began
-    /// (all the earlier turns' ones; the release keeps only the request's
-    /// own), and the oldest prompt-end checkpoints beyond `max - 1` (`max`
-    /// when one is held at the position already). Returns whether the
-    /// checkpoint is still to be taken.
-    pub fn prepare_prompt_checkpoint(&mut self, max: usize) -> bool {
+    /// Before a request takes its prompt-end checkpoint at `pos` (the
+    /// state's position, or the generation header behind it, see
+    /// [`Self::set_answer_start`]): drops now what the request's release
+    /// would drop, so that the new snapshot never sits beside one more than
+    /// the store keeps. That is every decode checkpoint at or before where
+    /// the request began (all the earlier turns' ones; the release keeps
+    /// only the request's own), and the oldest prompt-end checkpoints beyond
+    /// `max - 1` (`max` when one is held at the position already). Returns
+    /// whether the checkpoint is still to be taken.
+    pub fn prepare_prompt_checkpoint(&mut self, max: usize, pos: usize) -> bool {
         let start = self.request_start;
         self.checkpoints.retain(|c| !c.decode || c.pos() > start);
-        let pos = self.state.pos();
         let held = self.checkpoints.iter().any(|c| c.pos() == pos);
         keep_newest(
             &mut self.checkpoints,
@@ -675,6 +675,18 @@ impl<M: LanguageModel> Session<M> {
             max.saturating_sub(usize::from(!held)),
         );
         !held
+    }
+
+    /// Where the request's answer begins, when its prompt-end checkpoint is
+    /// not at the last prompt token but at the generation header before it:
+    /// a template that opens the reply with text its history never repeats
+    /// (Gemma 4 without thinking writes an empty thought channel after
+    /// `<|turn>model`, which earlier turns leave out) re-renders everything
+    /// from there differently in the follow-up, like a re-tokenized answer.
+    /// The follow-up resumes at that checkpoint and, being at or past the
+    /// answer's start, cuts the session back in place instead of forking it.
+    pub fn set_answer_start(&mut self, pos: usize) {
+        self.answer_start = pos;
     }
 
     fn insert_checkpoint(&mut self, checkpoint: Checkpoint<SnapshotOf<M>>) {

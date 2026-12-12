@@ -644,6 +644,75 @@ mod store {
         assert_eq!(state.recurrent, expected.recurrent);
     }
 
+    /// A chat template that opens the reply with text its history never
+    /// writes (Gemma 4 without thinking): the follow-up leaves the prompt at
+    /// the generation header. With the prompt's checkpoint there and the
+    /// answer starting there, the follow-up resumes at the header and cuts
+    /// the session back in place; with the checkpoint at the prompt end it
+    /// resumes nothing.
+    #[test]
+    fn a_follow_up_that_leaves_the_prompt_at_its_header_resumes_and_cuts_back_there() {
+        for at_header in [true, false] {
+            let ctx = MetalContext::new().expect("metal");
+            let mut store = SessionStore::<Model>::new(1 << 40, 16, 3);
+            let history = prompt(1, 120);
+            // `<|turn>` then `model\n<|channel>thought\n<channel|>`.
+            let opener = prompt(50, 1);
+            let header = prompt(51, 5);
+            let first = [&history[..], &opener, &header].concat();
+            let n = first.len();
+            let r = n - header.len();
+            let mut acquired =
+                store.acquire(&ctx, &Model, &first, &[], None).expect("acquire");
+            let mut session = std::mem::replace(
+                &mut acquired.session,
+                super::super::Session::new(
+                    State { data: vec![], recurrent: 0, capacity: 0 },
+                    Lineage { id: 0, created_ms: 0 },
+                ),
+            );
+            // What the engine's `snapshot_at` gives: the state at the header.
+            session.state.feed(&first[..r]);
+            let back = session.state.snapshot(&ctx).expect("snapshot");
+            session.state.feed(&first[r..n - 1]);
+            let at = if at_header { r } else { n - 1 };
+            assert!(session.prepare_prompt_checkpoint(store.max_checkpoints(), at));
+            if at_header {
+                session.add_checkpoint(back);
+                session.set_answer_start(r);
+            } else {
+                let snapshot = session.state.snapshot(&ctx).expect("snapshot");
+                session.add_checkpoint(snapshot);
+            }
+            session.state.feed(&first[n - 1..]);
+            let answer = prompt(60, 40);
+            session.state.feed(&answer[..answer.len() - 1]);
+            session.tokens.extend_from_slice(&first);
+            session.tokens.extend_from_slice(&answer[..answer.len() - 1]);
+            store.release(&ctx, session, &[], None);
+
+            // The follow-up: history, `<|turn>`, `model\n` and the answer
+            // without the empty channel, then the next user turn.
+            let follow_up =
+                [&history[..], &opener, &header[..1], &answer, &prompt(70, 30)]
+                    .concat();
+            let acquired =
+                store.acquire(&ctx, &Model, &follow_up, &[], None).expect("acquire");
+            if at_header {
+                assert_eq!(acquired.reused, r);
+                assert!(!acquired.forked);
+                assert_eq!(acquired.cut_back, Some(n + answer.len() - 1 - r));
+                assert_holds(&acquired.session.state, &first[..r]);
+                assert_eq!(store.len(), 0, "rewound in place, nothing else resident");
+            } else {
+                assert_eq!(acquired.reused, 0);
+            }
+            assert_eq!(acquired.agreement, r + 1);
+            drop(acquired);
+            store.drop_all();
+        }
+    }
+
     /// A conversation extended over several requests, each generating past
     /// several decode intervals: the snapshots its session holds at any
     /// allocation never exceed the prompt-end checkpoints the store keeps
@@ -672,7 +741,7 @@ mod store {
                     ),
                 );
                 session.state.feed(&convo[reused..n - 1]);
-                if session.prepare_prompt_checkpoint(store.max_checkpoints()) {
+                if session.prepare_prompt_checkpoint(store.max_checkpoints(), n - 1) {
                     peak = peak.max(session.checkpoints.len() + 1);
                     let snapshot = session.state.snapshot(&ctx).expect("snapshot");
                     session.add_checkpoint(snapshot);

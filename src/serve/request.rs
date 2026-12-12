@@ -40,7 +40,7 @@ use super::{
     Collected, Engine, Job, Sink, call_id, chunk, describe_reuse, error_json, now,
     print_kernel_profile, response_id, text_chunk, user_turn_opener,
 };
-use crate::engine::{DecodeStateApi, LanguageModel};
+use crate::engine::{DecodeStateApi, LanguageModel, SnapshotApi};
 use crate::generate::{FinishReason, Generator};
 use crate::qwen4exp::{ImageEmbeds, VisionInput, positions_for_prompt};
 use crate::stats::{Counters, TaskMemory, VmCounters};
@@ -901,12 +901,41 @@ impl<M: LanguageModel> Engine<M> {
         drop(embeds);
         drop(encoded);
         let checkpoint_started = Instant::now();
+        // A chat template that opens the reply with text its history never
+        // repeats (Gemma 4 without thinking: an empty thought channel after
+        // `<|turn>model`) makes every follow-up leave this prompt at the
+        // generation header, before the last token: a checkpoint at the
+        // prompt end would never be resumed, and the follow-up would prefill
+        // the whole conversation again. The checkpoint goes to the header
+        // instead, taken from what the state still holds there (a model
+        // that keeps no history takes it at the prompt end as before). A
+        // repeat of this prompt then feeds the header's few tokens again.
+        // Only a header this request fed and that lies past every image.
+        let header = n
+            .checked_sub(p.reply_suffix)
+            .filter(|&r| p.reply_suffix > 1 && r >= reused.max(1))
+            .filter(|&r| images.iter().all(|i| i.end() <= r));
         // What the release would prune goes first: the request never holds
         // more snapshots than the store keeps.
-        if session.prepare_prompt_checkpoint(self.sessions.max_checkpoints()) {
-            let snapshot = session.state.snapshot(&self.ctx)?;
+        let max_checkpoints = self.sessions.max_checkpoints();
+        let answer_start = if session
+            .prepare_prompt_checkpoint(max_checkpoints, header.unwrap_or(n - 1))
+        {
+            let at_header = match header {
+                Some(r) => session.state.snapshot_at(&self.ctx, r, reused)?,
+                None => None,
+            };
+            let snapshot = match at_header {
+                Some(snapshot) => snapshot,
+                None => session.state.snapshot(&self.ctx)?,
+            };
+            let at = snapshot.pos();
             session.add_checkpoint(snapshot);
-        }
+            at
+        } else {
+            header.unwrap_or(n - 1)
+        };
+        session.set_answer_start(answer_start);
         let checkpoint_secs = checkpoint_started.elapsed().as_secs_f64();
         let prefix_secs = started.elapsed().as_secs_f64();
         let counters_prefill = crate::stats::counters();
