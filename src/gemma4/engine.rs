@@ -93,6 +93,46 @@ fn ring_ranges(lo: usize, pos: usize, slots: usize) -> Vec<(usize, usize)> {
     }
 }
 
+/// Whether a ring of `slots` in a state at `cur`, fed by this state from
+/// `fed_from` on, still holds the `window` positions below `pos`: the
+/// latest `slots` positions are in the ring, and those this state wrote are
+/// from `fed_from - window` on (a restore at `fed_from` wrote that window,
+/// the feeds since the rest).
+pub(crate) fn ring_holds(
+    cur: usize,
+    fed_from: usize,
+    pos: usize,
+    window: usize,
+    slots: usize,
+) -> bool {
+    let lo = pos.saturating_sub(window);
+    fed_from <= pos && pos <= cur && cur - lo <= slots
+}
+
+impl Gemma4State {
+    /// The rings' `window` positions below `pos` (fewer at the start) in a
+    /// snapshot, `h_last` as it is now; the caller checked the rings hold
+    /// them ([`ring_holds`]).
+    fn ring_snapshot(&self, ctx: &MetalContext, pos: usize) -> Result<Gemma4Snapshot> {
+        let lo = pos.saturating_sub(self.window);
+        let mut tensors = Vec::new();
+        for (ring, slots, per_slot) in rings(self) {
+            // A fixed size (the window's), whatever the position: the
+            // server sizes checkpoints from the shapes.
+            let t = Tensor::zeros(ctx, &[self.window * per_slot / 2], DType::F16)?;
+            let mut at = 0;
+            for (start, count) in ring_ranges(lo, pos, slots) {
+                host_copy_at(ring, start * per_slot, &t, at, count * per_slot);
+                at += count * per_slot;
+            }
+            tensors.push(t);
+        }
+        let h_last = Tensor::zeros(ctx, &[self.h_last.numel()], DType::F32)?;
+        host_copy(&self.h_last, &h_last, h_last.byte_len());
+        Ok(Gemma4Snapshot { pos, tensors, h_last })
+    }
+}
+
 impl DecodeStateApi for Gemma4State {
     type Snapshot = Gemma4Snapshot;
 
@@ -152,22 +192,39 @@ impl DecodeStateApi for Gemma4State {
     }
 
     fn snapshot(&self, ctx: &MetalContext) -> Result<Gemma4Snapshot> {
-        let lo = self.pos.saturating_sub(self.window);
-        let mut tensors = Vec::new();
-        for (ring, slots, per_slot) in rings(self) {
-            // A fixed size (the window's), whatever the position: the
-            // server sizes checkpoints from the shapes.
-            let t = Tensor::zeros(ctx, &[self.window * per_slot / 2], DType::F16)?;
-            let mut at = 0;
-            for (start, count) in ring_ranges(lo, self.pos, slots) {
-                host_copy_at(ring, start * per_slot, &t, at, count * per_slot);
-                at += count * per_slot;
-            }
-            tensors.push(t);
+        self.ring_snapshot(ctx, self.pos)
+    }
+
+    /// The rings keep `slots - window` positions beyond the window (at
+    /// least [`ATTN_ROWS`](super::model::ATTN_ROWS), more where a prefill
+    /// runs longer chunks or non-causal vision), so a
+    /// position that many tokens back still has its whole window in them,
+    /// provided this state wrote it: a restore brings back only the window
+    /// below the position it restores to, so the slots below that hold
+    /// another lineage's rows ([`ring_holds`]).
+    ///
+    /// `h_last` is the current one, not the one at `pos`, which no pass
+    /// kept. Nothing reads it there: a resumed prompt feeds at least its
+    /// last token, and every pass rewrites `h_last` before a draft reads it.
+    /// A caller that drafted straight after a restore here would get other
+    /// drafts, never other verified tokens.
+    fn snapshot_at(
+        &self,
+        ctx: &MetalContext,
+        pos: usize,
+        fed_from: usize,
+    ) -> Result<Option<Gemma4Snapshot>> {
+        let held = rings(self).iter().all(|&(_, slots, _)| {
+            ring_holds(self.pos, fed_from, pos, self.window, slots)
+        });
+        if !held {
+            return Ok(None);
         }
-        let h_last = Tensor::zeros(ctx, &[self.h_last.numel()], DType::F32)?;
-        host_copy(&self.h_last, &h_last, h_last.byte_len());
-        Ok(Gemma4Snapshot { pos: self.pos, tensors, h_last })
+        self.ring_snapshot(ctx, pos).map(Some)
+    }
+
+    fn can_snapshot_at(&self) -> bool {
+        true
     }
 
     fn restore(

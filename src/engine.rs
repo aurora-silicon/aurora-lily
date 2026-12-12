@@ -201,6 +201,33 @@ pub trait DecodeStateApi: Sized {
     /// Copies the recurrent state at the current position. GPU idle.
     fn snapshot(&self, ctx: &MetalContext) -> Result<Self::Snapshot>;
 
+    /// The snapshot [`Self::snapshot`] would have taken at `pos`, a few
+    /// tokens behind the current position, made from what the state still
+    /// holds; `None` when it holds too little. `fed_from` is where the
+    /// caller began feeding this state: the position it was restored,
+    /// forked or created at, everything from there to the current position
+    /// fed since. The session cache takes a chat prompt's checkpoint where a
+    /// follow-up's re-rendered history leaves the prompt (the generation
+    /// header), without stopping the prefill there. The default, for state
+    /// that keeps no history (a recurrent state), is `None`. GPU idle.
+    fn snapshot_at(
+        &self,
+        ctx: &MetalContext,
+        pos: usize,
+        fed_from: usize,
+    ) -> Result<Option<Self::Snapshot>> {
+        let _ = (ctx, pos, fed_from);
+        Ok(None)
+    }
+
+    /// Whether [`Self::snapshot_at`] can return a snapshot at all. The
+    /// session cache decides where a prompt's checkpoint goes, and prunes
+    /// for it, before it takes the snapshot; a state that never takes one
+    /// back keeps its checkpoint at the prompt end.
+    fn can_snapshot_at(&self) -> bool {
+        false
+    }
+
     /// Rewinds to `snapshot`'s position: recurrent state from the snapshot,
     /// per-token caches kept (they are valid up to that position). GPU idle.
     fn restore(&mut self, ctx: &MetalContext, snapshot: &Self::Snapshot) -> Result<()>;
