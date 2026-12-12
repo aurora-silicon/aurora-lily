@@ -477,6 +477,44 @@ pub(crate) fn available_memory() -> Option<u64> {
 /// that admits more (`heap_memory_percent`) is gigabytes above it.
 const DRIVER_BUDGET_MARGIN: u64 = 256 << 20;
 
+/// Room kept below the Apple Silicon `aurora` kernel's per-client limits for
+/// what they count besides the weights: the queues' kernel objects, the
+/// small charge each bound object (`GEM_BIND_OBJECT`) makes against the
+/// unreclaimable limit, GPU page tables (about 12 MiB for a 20 GB load) and
+/// the driver's shareable objects, plus whatever another thread allocates
+/// between a check and the allocation it admits (the checks reserve
+/// nothing). Used by the automatic GGUF memory limit
+/// (`model::auto_gguf_memory_limit`) and by the host-memory import limit
+/// ([`MetalContext::new_buffer_mapped`] on Linux).
+pub(crate) const AURORA_HEADROOM: u64 = 384 << 20;
+
+/// Reads one `key value` line of an `aurora` DRM `gpu_memory` sysfs snapshot.
+fn gpu_memory_value(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        (parts.next() == Some(key)).then(|| parts.next()?.parse().ok()).flatten()
+    })
+}
+
+/// Whether the `aurora` kernel's per-client unreclaimable share
+/// (`client_unreclaimable_limit`) leaves device memory alone for this
+/// process, given its `gpu_memory` snapshot. It does when the GPU's VMs have
+/// idle reclaim: the kernel then admits device memory against the reclaimable
+/// limits only, and the share bounds what reclaim can never release
+/// (host-memory imports, shareable and kernel objects). Two things say so:
+///
+/// - `pageable` ([`MetalContext::pages_device_memory`]): the device exposes
+///   VK_EXT_pageable_device_local_memory. Borealis advertises it only when
+///   the kernel gives it residency control (`DRM_ASAHI_FEATURE_GEM_RESIDENCY`),
+///   which the kernel reports only for the GPUs whose user VMs have the
+///   residency gate idle reclaim works through (G17).
+/// - `held_limit` is nonzero: the kernel reclaims idle memory past that
+///   ceiling (`DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM`). At 0 it reclaims nothing
+///   and exports the share to the driver as its limit.
+pub(crate) fn share_spares_device_memory(text: &str, pageable: bool) -> bool {
+    pageable && gpu_memory_value(text, "held_limit").is_some_and(|held| held > 0)
+}
+
 /// Parses an Apple Silicon `aurora` DRM `gpu_memory` sysfs snapshot into the
 /// explicit byte cap available to a new Vulkan client when the kernel reports
 /// a nonzero `limit`, `client_limit`, or `client_unreclaimable_limit`.
@@ -487,23 +525,26 @@ const DRIVER_BUDGET_MARGIN: u64 = 256 << 20;
 ///
 /// `limit` (less what is already committed) and `client_limit` bound every
 /// object and always count. `client_unreclaimable_limit` (by default half of
-/// RAM) bounds every object only on GPUs without idle VM reclaim. With idle
-/// reclaim (`DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM`, G17) it bounds only what
-/// reclaim can never release: host-memory imports such as the mapped GGUF
-/// ([`MetalContext::new_buffer_mapped`] reads the rest into device memory when
-/// an import is refused), shareable and kernel objects. The kernel tells the
-/// driver which applies through the limits it exports (`GET_PARAMS`): this
-/// share without idle reclaim, none by default with it. Borealis sizes its heap
-/// and its admission limit from those, and its `heapBudget`
-/// (`driver_budget`, [`MetalContext::heap_budget`]) never exceeds the
-/// admission limit. A `driver_budget` clearly above the share (by more than
-/// [`DRIVER_BUDGET_MARGIN`]) therefore means the share is not a cap on the
-/// whole load, and it is left out. Without one, or up to the share and the
-/// margin (GPUs without idle reclaim, and the stock driver, which still admits
-/// half of RAM when the kernel exports no limit), the share counts as before.
+/// RAM) bounds every object only on GPUs without idle VM reclaim
+/// ([`share_spares_device_memory`], which `pageable` feeds). With idle reclaim
+/// it bounds only host-memory imports such as the mapped GGUF
+/// ([`MetalContext::new_buffer_mapped`] reads the rest into device memory
+/// once imports reach it), shareable and kernel objects, and the limit on
+/// device memory is the driver's: Borealis sizes its heap and its admission
+/// limit from the limits the kernel exports (none by default with idle
+/// reclaim, so half of RAM, or `heap_memory_percent` of it), and its
+/// `heapBudget` (`driver_budget`, [`MetalContext::heap_budget`]) never
+/// exceeds that admission limit. With idle reclaim and a `driver_budget`
+/// clearly above the share (by more than [`DRIVER_BUDGET_MARGIN`]) the share
+/// is therefore left out. In every other case it counts as before: GPUs
+/// without idle reclaim, whatever their driver reports (an older Borealis or
+/// a `BRL_SYSMEM` override can report a heap above the share the kernel
+/// enforces); no budget; and the stock driver, whose half of RAM is the share
+/// to within the margin.
 pub(crate) fn parse_aurora_gpu_budget(
     text: &str,
     driver_budget: Option<u64>,
+    pageable: bool,
 ) -> Option<u64> {
     let mut limit = 0u64;
     let mut client_limit = 0u64;
@@ -526,6 +567,7 @@ pub(crate) fn parse_aurora_gpu_budget(
         }
     }
     if unreclaim_limit > 0
+        && share_spares_device_memory(text, pageable)
         && driver_budget.is_some_and(|budget| {
             budget > unreclaim_limit.saturating_add(DRIVER_BUDGET_MARGIN)
         })
@@ -546,10 +588,15 @@ pub(crate) fn parse_aurora_gpu_budget(
 }
 
 /// Reads the Apple Silicon `aurora` DRM explicit GPU memory cap on Linux, if
-/// nonzero, given the driver's `heapBudget` ([`parse_aurora_gpu_budget`]).
+/// nonzero, for a load on `ctx` ([`parse_aurora_gpu_budget`]). Says on stderr
+/// when the driver's `heapBudget` is above the kernel's per-client
+/// unreclaimable share: whether the share is left out, and why not if not.
 #[cfg(target_os = "linux")]
-pub(crate) fn aurora_gpu_budget(driver_budget: Option<u64>) -> Option<u64> {
+pub(crate) fn aurora_gpu_budget(ctx: &MetalContext) -> Option<u64> {
+    const GIB: f64 = (1u64 << 30) as f64;
     let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    let budget = ctx.heap_budget();
+    let pageable = ctx.pages_device_memory();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -562,14 +609,25 @@ pub(crate) fn aurora_gpu_budget(driver_budget: Option<u64>) -> Option<u64> {
         else {
             continue;
         };
-        let cap = parse_aurora_gpu_budget(&text, driver_budget);
-        if cap != parse_aurora_gpu_budget(&text, None) {
-            eprintln!(
-                "aurora: the driver's heap budget ({:.2} GiB) is above the kernel's \
-                 per-client limit on pinned memory: that limit bounds host-memory \
-                 imports here, not the memory limit",
-                driver_budget.unwrap_or(0) as f64 / (1u64 << 30) as f64
-            );
+        let cap = parse_aurora_gpu_budget(&text, budget, pageable);
+        let share = gpu_memory_value(&text, "client_unreclaimable_limit").unwrap_or(0);
+        if let Some(budget) = budget.filter(|&b| share > 0 && b > share) {
+            let (budget_gib, share_gib) = (budget as f64 / GIB, share as f64 / GIB);
+            if cap != parse_aurora_gpu_budget(&text, None, false) {
+                eprintln!(
+                    "aurora: memory limit without the kernel's per-client \
+                     unreclaimable limit ({share_gib:.2} GiB): this GPU reclaims idle \
+                     memory, so that limit bounds host-memory imports, not device \
+                     memory, and the driver's heap budget is {budget_gib:.2} GiB"
+                );
+            } else if !share_spares_device_memory(&text, pageable) {
+                eprintln!(
+                    "aurora: the driver's heap budget ({budget_gib:.2} GiB) is above \
+                     the kernel's per-client unreclaimable limit ({share_gib:.2} GiB), \
+                     which bounds all GPU memory here (no idle reclaim): it stays in \
+                     the memory limit"
+                );
+            }
         }
         if cap.is_some() {
             return cap;
@@ -579,7 +637,7 @@ pub(crate) fn aurora_gpu_budget(driver_budget: Option<u64>) -> Option<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn aurora_gpu_budget(_driver_budget: Option<u64>) -> Option<u64> {
+pub(crate) fn aurora_gpu_budget(_ctx: &MetalContext) -> Option<u64> {
     None
 }
 

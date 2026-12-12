@@ -744,8 +744,9 @@ struct Dev {
     /// Signalled to `n` by the `n`th command buffer submitted.
     completed: vk::Semaphore,
     memory_type: u32,
-    /// The heap `memory_type` belongs to, and its size.
+    /// The heap `memory_type` belongs to.
     heap_index: u32,
+    /// The size of that heap.
     heap_bytes: u64,
     /// VK_EXT_memory_budget, when the device has it: the driver's estimate
     /// of how much of the heap this process can allocate now
@@ -785,6 +786,9 @@ struct Dev {
     /// VK_EXT_pageable_device_local_memory, when the device has it: memory
     /// priority 1.0 keeps a buffer's memory resident.
     priority: Option<ash::ext::pageable_device_local_memory::Device>,
+    /// Whether the device exposes VK_EXT_pageable_device_local_memory
+    /// ([`MetalContext::pages_device_memory`]), enabled or not.
+    pageable_memory: bool,
     /// Whether VK_KHR_cooperative_matrix and VK_KHR_shader_bfloat16 are
     /// enabled with 16x16x16 shapes: the 16x16 matrix-unit kernels (`_nax`,
     /// `_mu`) need both.
@@ -1141,6 +1145,7 @@ impl Dev {
                 && cooperative2.per_element_operations == vk::TRUE;
             let import = has(ash::ext::external_memory_host::NAME);
             let memory_budget = has(ash::ext::memory_budget::NAME);
+            let pageable_memory = has(ash::ext::pageable_device_local_memory::NAME);
             let has_dma_buf = has(ash::khr::external_memory_fd::NAME)
                 && has(ash::ext::external_memory_dma_buf::NAME);
             let queue_family_foreign = has(ash::ext::queue_family_foreign::NAME);
@@ -1406,6 +1411,7 @@ impl Dev {
                 ext_wait_in_flight: AtomicUsize::new(0),
                 queue_unconfirmed: AtomicBool::new(false),
                 priority,
+                pageable_memory,
                 matrix_units,
                 matrix16_int8_hw,
                 matrix16_int8: AtomicBool::new(false),
@@ -1594,6 +1600,7 @@ impl Dev {
                         && let Some(hint) = aurora_mem_limit_hint(
                             self.allocated.load(Ordering::Relaxed),
                             len,
+                            self.pageable_memory,
                         )
                     {
                         bail!("failed to allocate {len}-byte buffer: {e} ({hint})");
@@ -3647,9 +3654,10 @@ impl MetalContext {
                 }
             } else if trace {
                 eprintln!(
-                    "mapped buffer of {}: reading instead: {size} more bytes of host \
-                     memory would pass the {} bytes the kernel lets this process pin \
-                     ({imported} imported)",
+                    "mapped buffer of {}: reading instead: importing {size} more bytes \
+                     of host memory ({imported} imported) would pass {} bytes, the \
+                     kernel's per-client limit on unreclaimable memory for this device \
+                     file less headroom",
                     path.display(),
                     self.dev.import_limit.unwrap_or(0)
                 );
@@ -3963,6 +3971,16 @@ impl MetalContext {
         }
         let index = self.dev.heap_index as usize;
         budget.heap_budget.get(index).copied().filter(|&b| b > 0)
+    }
+
+    /// Whether the device can page device memory out
+    /// (VK_EXT_pageable_device_local_memory). Borealis exposes it only when
+    /// the `aurora` kernel gives it residency control, which the kernel does
+    /// only for GPUs whose VMs have idle reclaim (G17): on those, the kernel's
+    /// per-client unreclaimable limit does not bound device memory
+    /// (`qwen4exp::weights::share_spares_device_memory`).
+    pub fn pages_device_memory(&self) -> bool {
+        self.dev.pageable_memory
     }
 
     /// Bytes currently allocated on the device by this process.
@@ -5420,16 +5438,19 @@ const FAULT_POLL_MS: u64 = 50;
 /// checks of the pass's done signal.
 pub const POLL_INTERVAL: Duration = Duration::from_micros(20);
 
-/// Parses the smallest nonzero per-client byte limit (`client_limit` or
-/// `client_unreclaimable_limit`) from an `aurora` DRM `gpu_memory` sysfs file.
-fn parse_aurora_gpu_memory_limit(text: &str) -> Option<u64> {
+/// Parses the smallest nonzero per-client byte limit from an `aurora` DRM
+/// `gpu_memory` sysfs file: `client_limit` or, when `share` is set,
+/// `client_unreclaimable_limit`.
+fn parse_aurora_gpu_memory_limit(text: &str, share: bool) -> Option<u64> {
     let mut best: Option<u64> = None;
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         let (Some(key), Some(val)) = (parts.next(), parts.next()) else {
             continue;
         };
-        if matches!(key, "client_limit" | "client_unreclaimable_limit")
+        let counts =
+            key == "client_limit" || (share && key == "client_unreclaimable_limit");
+        if counts
             && let Ok(bytes) = val.parse::<u64>()
             && bytes > 0
         {
@@ -5439,17 +5460,12 @@ fn parse_aurora_gpu_memory_limit(text: &str) -> Option<u64> {
     best
 }
 
-/// Room [`aurora_import_limit`] leaves below the kernel's per-client limit
-/// for what that limit counts besides host-memory imports: the queues' kernel
-/// objects, bind records and the driver's shareable objects (a few MiB here).
-/// The same headroom the automatic GGUF memory limit keeps below it
-/// (`qwen4exp::model::auto_gguf_memory_limit`).
-const IMPORT_HEADROOM: u64 = 384 << 20;
-
 /// How much host memory this process may import before the Apple Silicon
 /// `aurora` kernel refuses the import (VK_EXT_external_memory_host, which the
 /// kernel pins as `GEM_USERPTR`): its per-client limit
-/// ([`parse_aurora_gpu_memory_limit`]) less [`IMPORT_HEADROOM`]. On GPUs with
+/// ([`parse_aurora_gpu_memory_limit`]) less
+/// [`AURORA_HEADROOM`](crate::qwen4exp::weights::AURORA_HEADROOM). The limit
+/// is per open DRM file, and this process imports through one. On GPUs with
 /// idle VM reclaim (G17) `client_unreclaimable_limit` bounds only memory
 /// reclaim cannot release, such as these imports, and not device memory, so a
 /// GGUF load larger than it maps up to here and reads the rest
@@ -5469,8 +5485,10 @@ fn aurora_import_limit() -> Option<u64> {
         else {
             continue;
         };
-        if let Some(limit) = parse_aurora_gpu_memory_limit(&text) {
-            return Some(limit.saturating_sub(IMPORT_HEADROOM));
+        if let Some(limit) = parse_aurora_gpu_memory_limit(&text, true) {
+            return Some(
+                limit.saturating_sub(crate::qwen4exp::weights::AURORA_HEADROOM),
+            );
         }
     }
     None
@@ -5483,9 +5501,17 @@ fn import_fits(imported: u64, size: u64, limit: Option<u64>) -> bool {
 }
 
 /// When `vkAllocateMemory` fails with `ERROR_OUT_OF_DEVICE_MEMORY` on an
-/// Apple Silicon `aurora` kernel whose per-client unreclaimable limit is
-/// below the process's requested total, returns an actionable sysfs hint.
-fn aurora_mem_limit_hint(allocated: usize, requested: usize) -> Option<String> {
+/// Apple Silicon `aurora` kernel whose per-client limit is below the
+/// process's requested total, returns an actionable sysfs hint. The
+/// unreclaimable limit counts only where it bounds device memory: not on a
+/// device that pages it out (`pageable`) with idle reclaim
+/// (`qwen4exp::weights::share_spares_device_memory`), where the driver's own
+/// limit refused the allocation.
+fn aurora_mem_limit_hint(
+    allocated: usize,
+    requested: usize,
+    pageable: bool,
+) -> Option<String> {
     let entries = std::fs::read_dir("/sys/class/drm").ok()?;
     let need = (allocated as u64).saturating_add(requested as u64);
     for entry in entries.flatten() {
@@ -5500,7 +5526,9 @@ fn aurora_mem_limit_hint(allocated: usize, requested: usize) -> Option<String> {
         let Ok(text) = std::fs::read_to_string(dev.join("gpu_memory")) else {
             continue;
         };
-        let Some(limit) = parse_aurora_gpu_memory_limit(&text) else {
+        let share =
+            !crate::qwen4exp::weights::share_spares_device_memory(&text, pageable);
+        let Some(limit) = parse_aurora_gpu_memory_limit(&text, share) else {
             continue;
         };
         if need > limit {

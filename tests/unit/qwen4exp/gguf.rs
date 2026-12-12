@@ -907,7 +907,7 @@ fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
     // MemAvailable (more than half of RAM), and the loader's dynamic slab probe
     // adapts only if a kernel refuses allocation at runtime.
     let stock_txt = "user_committed 2483760312\nlimit 0\nclient_limit 0\n";
-    assert_eq!(parse_aurora_gpu_budget(stock_txt, None), None);
+    assert_eq!(parse_aurora_gpu_budget(stock_txt, None, false), None);
     let m4_stock = auto_gguf_memory_limit(
         10_810_000_000,
         Some(15_824_384 * 1024),
@@ -920,12 +920,15 @@ fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
     // Nonzero explicit aurora limit subtracts already-committed GPU memory.
     let explicit_txt =
         "user_committed 2000000000\nlimit 13000000000\nclient_limit 13000000000\n";
-    assert_eq!(parse_aurora_gpu_budget(explicit_txt, None), Some(11_000_000_000));
+    assert_eq!(
+        parse_aurora_gpu_budget(explicit_txt, None, false),
+        Some(11_000_000_000)
+    );
 
     // Exhausted aurora global budget (`user_committed >= limit`) is preserved as
     // `Some(0)` rather than discarded.
     let exhausted_txt = "user_committed 8000000000\nlimit 7500000000\nclient_limit 0\n";
-    assert_eq!(parse_aurora_gpu_budget(exhausted_txt, None), Some(0));
+    assert_eq!(parse_aurora_gpu_budget(exhausted_txt, None, false), Some(0));
     assert_eq!(
         auto_gguf_memory_limit(
             10_810_000_000,
@@ -1021,40 +1024,54 @@ fn aurora_unreclaimable_share_caps_the_load_only_when_the_driver_does() {
     const RAISED_BUDGET: u64 = 21_011_365_888;
 
     // No driver budget (Metal, or no VK_EXT_memory_budget): the share.
-    assert_eq!(parse_aurora_gpu_budget(m5, None), Some(SHARE));
+    assert_eq!(parse_aurora_gpu_budget(m5, None, true), Some(SHARE));
     // The stock driver admits no more than the share: it still counts, also
     // when the two RAM totals put the driver's half up to the margin above it.
-    assert_eq!(parse_aurora_gpu_budget(m5, Some(STOCK_BUDGET)), Some(SHARE));
-    assert_eq!(parse_aurora_gpu_budget(m5, Some(SHARE + 256 * MIB)), Some(SHARE));
-    // A driver that admits more: the share is left out, and nothing else here
-    // is an explicit limit.
-    assert_eq!(parse_aurora_gpu_budget(m5, Some(RAISED_BUDGET)), None);
+    assert_eq!(parse_aurora_gpu_budget(m5, Some(STOCK_BUDGET), true), Some(SHARE));
+    assert_eq!(parse_aurora_gpu_budget(m5, Some(SHARE + 256 * MIB), true), Some(SHARE));
+    // A driver that admits more on a GPU with idle reclaim: the share is left
+    // out, and nothing else here is an explicit limit.
+    assert_eq!(parse_aurora_gpu_budget(m5, Some(SHARE + 256 * MIB + 1), true), None);
+    assert_eq!(parse_aurora_gpu_budget(m5, Some(RAISED_BUDGET), true), None);
     // Borealis's budget follows free memory (about 0.9 x 0.84 of what is
     // available above its reserve at 0.84): with 19 GB available it is about
     // 13.5 GB, below the share, which counts again as on main.
-    assert_eq!(parse_aurora_gpu_budget(m5, Some(13_500_000_000)), Some(SHARE));
-
-    // Explicit limits still count above any budget: `client_limit`, and
-    // `limit` less what is committed.
-    let client = "limit 0\nclient_limit 13000000000\n\
-                  client_unreclaimable_limit 15947677696\n";
+    assert_eq!(parse_aurora_gpu_budget(m5, Some(13_500_000_000), true), Some(SHARE));
+    // The same raised budget where the share bounds all GPU memory: a device
+    // that does not page device memory out (no idle reclaim: an older Borealis
+    // or a `BRL_SYSMEM` override can still report a heap above the share), or
+    // a kernel with idle reclaim off (`held_limit 0`).
+    assert_eq!(parse_aurora_gpu_budget(m5, Some(RAISED_BUDGET), false), Some(SHARE));
+    let unheld = m5.replace("held_limit 15947677696", "held_limit 0");
     assert_eq!(
-        parse_aurora_gpu_budget(client, Some(RAISED_BUDGET)),
-        Some(13_000_000_000)
+        parse_aurora_gpu_budget(&unheld, Some(RAISED_BUDGET), true),
+        Some(SHARE)
     );
-    let device = "user_committed 1000000000\nlimit 18000000000\nclient_limit 0\n\
+    let no_held = m5.replace("held_limit 15947677696\n", "");
+    assert_eq!(
+        parse_aurora_gpu_budget(&no_held, Some(RAISED_BUDGET), true),
+        Some(SHARE)
+    );
+
+    // `client_limit` still counts above any budget.
+    let client = "limit 0\nclient_limit 13000000000\nheld_limit 15947677696\n\
                   client_unreclaimable_limit 15947677696\n";
     assert_eq!(
-        parse_aurora_gpu_budget(device, Some(RAISED_BUDGET)),
-        Some(17_000_000_000)
+        parse_aurora_gpu_budget(client, Some(RAISED_BUDGET), true),
+        Some(13_000_000_000)
     );
 
     // A 16 GB GPU without idle reclaim: the kernel exports the share, so
-    // Borealis's heap and budget are at most the share, which counts.
-    let m1 = "user_committed 0\nlimit 0\nclient_limit 0\n\
+    // Borealis's heap and budget are at most the share, which counts; so it
+    // does when a driver reports more.
+    let m1 = "user_committed 0\nlimit 0\nclient_limit 0\nheld_limit 8107589632\n\
               unreclaimable_limit 10865344512\nclient_unreclaimable_limit 8107589632\n";
-    assert_eq!(parse_aurora_gpu_budget(m1, Some(8_107_589_632)), Some(8_107_589_632));
-    assert_eq!(parse_aurora_gpu_budget(m1, Some(7_000_000_000)), Some(8_107_589_632));
+    for budget in [7_000_000_000, 8_107_589_632, 12_000_000_000] {
+        assert_eq!(
+            parse_aurora_gpu_budget(m1, Some(budget), false),
+            Some(8_107_589_632)
+        );
+    }
 
     // Qwen4-35B-A3B UD-IQ4_XS (first file 20.52 GB) on the 32 GB M5 with
     // 28.86 GB available: the stock driver keeps the 14.48 GiB fit; with the
@@ -1065,7 +1082,7 @@ fn aurora_unreclaimable_share_caps_the_load_only_when_the_driver_does() {
         Some(ram),
         Some(28_864_000_000),
         31_894_536_192,
-        parse_aurora_gpu_budget(m5, Some(STOCK_BUDGET)),
+        parse_aurora_gpu_budget(m5, Some(STOCK_BUDGET), true),
         false,
     );
     assert_eq!(stock, Some(SHARE - 384 * MIB));
@@ -1074,7 +1091,7 @@ fn aurora_unreclaimable_share_caps_the_load_only_when_the_driver_does() {
         Some(ram),
         Some(28_864_000_000),
         26_791_116_800,
-        parse_aurora_gpu_budget(m5, Some(RAISED_BUDGET)),
+        parse_aurora_gpu_budget(m5, Some(RAISED_BUDGET), true),
         false,
     );
     assert_eq!(raised, Some(ram - ram / 4));
