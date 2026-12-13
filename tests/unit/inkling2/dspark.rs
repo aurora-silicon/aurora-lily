@@ -1,8 +1,9 @@
 //! DSpark GGUF layouts: the lily layout and the llama.cpp mainline layout of the same
 //! drafter parse to the same config, files that are neither (or that `load` would
-//! refuse) are refused while `find_beside` chooses, the load-time conversions of the
-//! mainline tensors (mask rows, fusion rows) are exact, and the mainline draft head
-//! (`unembed(h) + markov_w2(z) + b`) gives the logits of the unfolded head.
+//! refuse) are refused while `find_beside` chooses, `load` takes every file
+//! `from_gguf` accepts, the load-time conversions of the mainline tensors (mask rows,
+//! fusion rows) are exact, and the mainline draft head (`unembed(h) + markov_w2(z) +
+//! b`) gives the logits of the unfolded head.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -22,22 +23,35 @@ enum Kv {
     Bs(Vec<bool>),
 }
 
-/// One F32 tensor of a synthetic file: name, ggml dims, values (empty = zeros).
+/// One tensor of a synthetic file: name, ggml dims, F32 values (empty = zeros), and
+/// whether it is stored as Q4_0 zeros (the draft layers' weights, to keep files small).
 struct T {
     name: String,
     dims: Vec<u64>,
     data: Vec<f32>,
+    q4: bool,
 }
 
 fn t(name: impl Into<String>, dims: &[u64]) -> T {
-    T { name: name.into(), dims: dims.to_vec(), data: Vec::new() }
+    T { name: name.into(), dims: dims.to_vec(), data: Vec::new(), q4: false }
 }
 
 fn t_data(name: impl Into<String>, data: Vec<f32>) -> T {
-    T { name: name.into(), dims: vec![data.len() as u64], data }
+    T { name: name.into(), dims: vec![data.len() as u64], data, q4: false }
 }
 
-/// A GGUF v3 file with `kv` metadata and F32 tensors.
+/// A weight matrix stored as Q4_0 zeros.
+fn w(name: impl Into<String>, dims: &[u64]) -> T {
+    T { q4: true, ..t(name, dims) }
+}
+
+/// The same tensors with every weight stored as F32 (a larger file, as a BF16 drafter
+/// is larger than a Q8_0 one).
+fn wide(tensors: Vec<T>) -> Vec<T> {
+    tensors.into_iter().map(|x| T { q4: false, ..x }).collect()
+}
+
+/// A GGUF v3 file with `kv` metadata and F32 or Q4_0 tensors.
 fn gguf(kv: &[(&str, Kv)], tensors: &[T]) -> Vec<u8> {
     let mut f = Vec::from(&b"GGUF"[..]);
     f.extend(3u32.to_le_bytes());
@@ -92,10 +106,17 @@ fn gguf(kv: &[(&str, Kv)], tensors: &[T]) -> Vec<u8> {
         for d in &tensor.dims {
             f.extend(d.to_le_bytes());
         }
-        f.extend(0u32.to_le_bytes()); // F32
+        let n = tensor.dims.iter().product::<u64>();
+        let bytes = if tensor.q4 {
+            assert!(tensor.data.is_empty() && tensor.dims[0].is_multiple_of(32));
+            f.extend(2u32.to_le_bytes()); // Q4_0: 18 bytes a block of 32
+            n / 32 * 18
+        } else {
+            f.extend(0u32.to_le_bytes()); // F32
+            n * 4
+        };
         f.extend(offset.to_le_bytes());
         offsets.push(offset);
-        let bytes = tensor.dims.iter().product::<u64>() * 4;
         offset = (offset + bytes).next_multiple_of(32);
     }
     f.resize(f.len().next_multiple_of(32), 0);
@@ -110,10 +131,14 @@ fn gguf(kv: &[(&str, Kv)], tensors: &[T]) -> Vec<u8> {
     f
 }
 
-// The published drafter's shapes, with a small Markov rank and vocabulary so the
-// synthetic files stay small: hidden 2304, 3 layers, 4 target layers, rank 8,
-// vocabulary 1002 of 1024 padded rows.
+// The published drafter's shapes, with 2 query heads over 1 K/V head, an MLP width of
+// 64, a small Markov rank and vocabulary so the synthetic files stay small: hidden
+// 2304, 3 layers, 4 target layers, rank 8, vocabulary 1002 of 1024 padded rows.
 const H: u64 = 2304;
+const HEAD_DIM: u64 = 128;
+const N_HEAD: u64 = 2;
+const N_HEAD_KV: u64 = 1;
+const FF: u64 = 64;
 const RANK: u64 = 8;
 const N_LAYER: usize = 3;
 const NT: usize = 4;
@@ -130,10 +155,10 @@ fn dflash_kv(
         ("general.architecture", Kv::S("dflash")),
         ("dflash.block_count", Kv::U(N_LAYER as u32)),
         ("dflash.embedding_length", Kv::U(H as u32)),
-        ("dflash.feed_forward_length", Kv::U(9216)),
-        ("dflash.attention.head_count", Kv::U(24)),
-        ("dflash.attention.head_count_kv", Kv::U(8)),
-        ("dflash.attention.key_length", Kv::U(128)),
+        ("dflash.feed_forward_length", Kv::U(FF as u32)),
+        ("dflash.attention.head_count", Kv::U(N_HEAD as u32)),
+        ("dflash.attention.head_count_kv", Kv::U(N_HEAD_KV as u32)),
+        ("dflash.attention.key_length", Kv::U(HEAD_DIM as u32)),
         ("dflash.rope.freq_base", Kv::F(1_000_000.0)),
         ("dflash.attention.layer_norm_rms_epsilon", Kv::F(1e-6)),
         ("dflash.block_size", Kv::U(8)),
@@ -148,41 +173,58 @@ fn dflash_kv(
     kv
 }
 
-/// The Markov-head tensors both layouts share.
-fn common_tensors() -> Vec<T> {
-    vec![
+/// The tensors both layouts share: the draft layers (`ctx_norm` is the layout's name
+/// of the context norm), the final norm and the Markov head's input side.
+fn common_tensors(ctx_norm: &str) -> Vec<T> {
+    let (q, kv) = (N_HEAD * HEAD_DIM, N_HEAD_KV * HEAD_DIM);
+    let mut v = vec![
         t("markov_w1.weight", &[RANK, VOCAB_PADDED]),
         t("joint_proj.weight", &[2 * RANK + 2 * H, 3 * RANK]),
         t("joint_proj.bias", &[3 * RANK]),
         t("output_norm.weight", &[H]),
-    ]
+    ];
+    for il in 0..N_LAYER {
+        let n = |s: &str| format!("blk.{il}.{s}");
+        v.extend([
+            t(n("attn_norm.weight"), &[H]),
+            t(n("ffn_norm.weight"), &[H]),
+            t(n(ctx_norm), &[H]),
+            t(n("attn_q_norm.weight"), &[HEAD_DIM]),
+            t(n("attn_k_norm.weight"), &[HEAD_DIM]),
+            t(n("attn_k_ctx_norm.weight"), &[HEAD_DIM]),
+            w(n("attn_q.weight"), &[H, q]),
+            w(n("attn_k.weight"), &[H, kv]),
+            w(n("attn_v.weight"), &[H, kv]),
+            w(n("attn_output.weight"), &[q, H]),
+            w(n("attn_k_ctx.weight"), &[H, kv]),
+            w(n("attn_v_ctx.weight"), &[H, kv]),
+            w(n("ffn_gate.weight"), &[H, FF]),
+            w(n("ffn_up.weight"), &[H, FF]),
+            w(n("ffn_down.weight"), &[FF, H]),
+        ]);
+    }
+    v
 }
 
 fn lily_tensors() -> Vec<T> {
-    let mut v = common_tensors();
+    let mut v = common_tensors("dflare_norm.weight");
     v.push(t("mask_embd.weight", &[H]));
     v.push(t("dspark_norm.weight", &[H]));
     v.push(t("dspark_hidden_out.weight", &[RANK, H]));
     v.push(t("dspark_hidden_out.bias", &[H]));
     v.push(t("dspark_fuse.weight", &[NT as u64, N_LAYER as u64 + 1]));
-    for il in 0..N_LAYER {
-        v.push(t(format!("blk.{il}.dflare_norm.weight"), &[H]));
-    }
     v
 }
 
 /// The mainline layout with `markov_w2` of `w2_rows` rows.
 fn mainline_tensors(w2_rows: u64) -> Vec<T> {
-    let mut v = common_tensors();
+    let mut v = common_tensors("ctx_norm.weight");
     v.push(t("mask_embd.weight", &[H, 7]));
     v.push(t("markov_ctx_norm.weight", &[H]));
     v.push(t("markov_w2.weight", &[RANK, w2_rows]));
     v.push(t("markov_w2.bias", &[w2_rows]));
     for row in 0..=N_LAYER {
         v.push(t_data(mix_name(row, N_LAYER), vec![0.25; NT]));
-    }
-    for il in 0..N_LAYER {
-        v.push(t(format!("blk.{il}.ctx_norm.weight"), &[H]));
     }
     v
 }
@@ -349,6 +391,50 @@ fn files_load_would_refuse_are_refused_while_choosing() {
     );
 }
 
+/// Every tensor `load` reads is checked while choosing: without any one of them (but
+/// the optional `markov_w2.bias`), `from_gguf` refuses the file and names the tensor.
+/// With `files_from_gguf_accepts_load` (`load` takes the complete files) this covers
+/// every tensor `load` needs.
+#[test]
+fn every_tensor_load_reads_is_checked_while_choosing() {
+    let layouts: [(&str, Vec<(&str, Kv)>, fn() -> Vec<T>); 2] = [
+        ("lily", dflash_kv(Some(1024), vec![]), lily_tensors),
+        ("mainline", mainline_kv(Some(1025)), || mainline_tensors(VOCAB)),
+    ];
+    for (tag, kv, tensors) in &layouts {
+        parse(tag, kv, &tensors()).expect(tag);
+        for name in tensors().iter().map(|x| x.name.clone()) {
+            if name == "markov_w2.bias" {
+                continue;
+            }
+            let mut without = tensors();
+            without.retain(|x| x.name != name);
+            let msg = format!("{:#}", parse(tag, kv, &without).expect_err(&name));
+            assert!(msg.contains(&name), "{tag} without {name}: {msg}");
+        }
+    }
+    // Wrong shapes of the draft layers' tensors.
+    let refused = |name: &str, dims: &[u64]| {
+        let mut tensors = mainline_tensors(VOCAB);
+        let x = tensors.iter_mut().find(|x| x.name == name).expect(name);
+        x.dims = dims.to_vec();
+        let r = parse("shape", &mainline_kv(Some(1025)), &tensors);
+        let msg = format!("{:#}", r.expect_err(name));
+        assert!(msg.contains(name), "{name}: {msg}");
+    };
+    let q = N_HEAD * HEAD_DIM;
+    refused("blk.1.attn_q.weight", &[q, H]);
+    refused("blk.0.attn_k_ctx.weight", &[H, q]);
+    refused("blk.2.attn_output.weight", &[H, q]);
+    refused("blk.0.ffn_down.weight", &[H, FF]);
+    refused("blk.1.ffn_gate.weight", &[H, 2 * FF]);
+    refused("blk.2.attn_k_norm.weight", &[H]);
+    refused("blk.0.ffn_norm.weight", &[HEAD_DIM]);
+    refused("output_norm.weight", &[H, 2]);
+}
+
+/// The review case: a smaller file `load` would refuse (here without `output_norm` or
+/// with a reduced vocabulary) must not displace a working, larger drafter.
 #[test]
 fn find_beside_skips_a_refused_drafter_for_the_next() {
     let dir = temp_dir("beside");
@@ -357,15 +443,49 @@ fn find_beside_skips_a_refused_drafter_for_the_next() {
     std::fs::write(&model, gguf(&model_kv, &[t("token_embd.weight", &[H, 4])]))
         .expect("write");
     let kv = mainline_kv(Some(1025));
-    // The reduced-vocabulary file is the smaller one.
-    std::fs::write(dir.join("dspark-d2t.gguf"), gguf(&kv, &mainline_tensors(500)))
-        .expect("write");
+    let d2t = gguf(&kv, &mainline_tensors(500));
+    let mut no_out = mainline_tensors(VOCAB);
+    no_out.retain(|x| x.name != "output_norm.weight");
+    let no_out = gguf(&kv, &no_out);
+    // The working drafter is the old layout with F32 weights, the largest file.
+    let good_bytes = gguf(&dflash_kv(Some(1024), vec![]), &wide(lily_tensors()));
+    assert!(d2t.len() < good_bytes.len() && no_out.len() < good_bytes.len());
+    std::fs::write(dir.join("dspark-d2t.gguf"), d2t).expect("write");
+    std::fs::write(dir.join("dspark-Inkling-2-Mini-Q8_0.gguf"), no_out).expect("write");
     std::fs::create_dir_all(dir.join("dspark")).expect("mkdir");
-    let good = dir.join("dspark").join("dspark-Inkling-2-Mini-Q8_0.gguf");
-    std::fs::write(&good, gguf(&kv, &mainline_tensors(VOCAB))).expect("write");
+    let good = dir.join("dspark").join("dspark-Inkling-2-Mini-BF16.gguf");
+    std::fs::write(&good, good_bytes).expect("write");
     let found = find_beside(&model, &target());
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(found.unwrap(), Some(good));
+}
+
+/// `load` takes the complete files of both layouts (and a mainline file without the
+/// optional `markov_w2.bias`), so it needs no tensor the synthetic files lack.
+#[test]
+fn files_from_gguf_accepts_load() {
+    let ctx = MetalContext::new().expect("GPU context");
+    let mut no_bias = mainline_tensors(VOCAB);
+    no_bias.retain(|x| x.name != "markov_w2.bias");
+    let files = [
+        ("lily", dflash_kv(Some(1024), vec![]), lily_tensors(), false),
+        ("mainline", mainline_kv(Some(1025)), mainline_tensors(VOCAB), true),
+        ("nobias", mainline_kv(Some(1025)), no_bias, true),
+    ];
+    for (tag, kv, tensors, vocab_head) in files {
+        let dir = temp_dir(tag);
+        let p = dir.join("dspark.gguf");
+        std::fs::write(&p, gguf(&kv, &tensors)).expect("write");
+        let r = Inkling2Dspark::load(&ctx, &p, &target());
+        let _ = std::fs::remove_dir_all(&dir);
+        let d = r.unwrap_or_else(|e| panic!("{tag}: {e:#}"));
+        assert_eq!(d.layers.len(), N_LAYER, "{tag}");
+        assert_eq!(
+            matches!(d.markov_out, MarkovOut::Vocab { .. }),
+            vocab_head,
+            "{tag}"
+        );
+    }
 }
 
 #[test]

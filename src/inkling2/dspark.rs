@@ -12,7 +12,8 @@
 //!
 //! Two GGUF layouts of the same drafter load (`GgufLayout`). The lily layout
 //! (`dspark_hidden_out`, `dspark_fuse`, padded `markov_w1`) is what
-//! `unsloth/Inkling-2-Mini-GGUF` published first and keeps in `Old_Support/`. Since
+//! `unsloth/Inkling-2-Mini-GGUF` published first and keeps as the root's
+//! `dspark-Inkling-2-Mini-Q8_0_Old.gguf` and in `Old_Support/`. Since
 //! 2026-11-23 the repository's root `dspark-Inkling-2-Mini-Q8_0.gguf` and
 //! `Mainline_Support/` hold the llama.cpp mainline layout written by
 //! `conversion/inkling2.py`: the same draft layers byte for byte, `dspark_fuse` stored
@@ -260,7 +261,7 @@ impl DsparkConfig {
             final_logit_softcapping,
         };
         cfg.validate(target)?;
-        check_markov_tensors(g, layout, &cfg, target)?;
+        check_tensors(g, layout, &cfg, target)?;
         Ok(cfg)
     }
 
@@ -413,11 +414,13 @@ fn mix_name(row: usize, n_layer: usize) -> String {
     }
 }
 
-/// Checks the tensors whose names, shapes or values differ between the layouts while
-/// `find_beside` chooses a file, so a file that `load` would refuse gets a "skipping"
-/// line and the next candidate is used instead of stopping the model load. Reads only
-/// the small mask and fusion tensors.
-fn check_markov_tensors(
+/// Checks every tensor `Inkling2Dspark::load` reads, with its shape, while
+/// `find_beside` chooses a file. A file that `load` would refuse then gets a
+/// "skipping" line and the next candidate is used: a smaller incomplete file (one
+/// without `output_norm` or a layer weight, say) must not displace a working drafter
+/// and stop the model load. Shapes are GGUF dims (input first). Reads only the small
+/// mask and fusion tensors for their values.
+fn check_tensors(
     g: &Gguf,
     layout: GgufLayout,
     cfg: &DsparkConfig,
@@ -430,8 +433,47 @@ fn check_markov_tensors(
             .clone())
     };
     let numel = |name: &str| -> Result<u64> { Ok(dims(name)?.iter().product()) };
+    let want = |name: &str, expected: [u64; 2]| -> Result<()> {
+        let got = dims(name)?;
+        ensure!(got == expected, "DSpark {name} is {got:?}, expected {expected:?}");
+        Ok(())
+    };
     let (r, h) = (cfg.markov_rank as u64, cfg.hidden as u64);
     let (nt, vocab) = (cfg.target_layers.len(), target.vocab_unpadded as u64);
+    let hd = cfg.head_dim as u64;
+    let (q, kv) = (cfg.n_head as u64 * hd, cfg.n_head_kv as u64 * hd);
+    let ff = cfg.ff as u64;
+
+    // The draft layers and the final norm, the same in both layouts but for the name
+    // of the context norm.
+    ensure!(
+        numel("output_norm.weight")? == h,
+        "DSpark output_norm.weight is not [{h}]"
+    );
+    for il in 0..cfg.n_layer {
+        let n = |s: &str| format!("blk.{il}.{s}");
+        for (s, len) in [
+            ("attn_norm.weight", h),
+            ("ffn_norm.weight", h),
+            (layout.ctx_norm_name(), h),
+            ("attn_q_norm.weight", hd),
+            ("attn_k_norm.weight", hd),
+            ("attn_k_ctx_norm.weight", hd),
+        ] {
+            let name = n(s);
+            ensure!(numel(&name)? == len, "DSpark {name} is not [{len}]");
+        }
+        want(&n("attn_q.weight"), [h, q])?;
+        for s in
+            ["attn_k.weight", "attn_v.weight", "attn_k_ctx.weight", "attn_v_ctx.weight"]
+        {
+            want(&n(s), [h, kv])?;
+        }
+        want(&n("attn_output.weight"), [q, h])?;
+        want(&n("ffn_gate.weight"), [h, ff])?;
+        want(&n("ffn_up.weight"), [h, ff])?;
+        want(&n("ffn_down.weight"), [ff, h])?;
+    }
 
     // The Markov head embeds the previous draft token with `markov_w1`; the embed
     // kernel clamps the token id, so a short table would silently read a wrong row.
@@ -455,10 +497,6 @@ fn check_markov_tensors(
     single_mask_row(read_f32_tensor(g, "mask_embd.weight")?, cfg.hidden)?;
     let norm = layout.markov_ctx_norm_name();
     ensure!(numel(norm)? == h, "DSpark {norm} is not [{h}]");
-    for il in 0..cfg.n_layer {
-        let name = format!("blk.{il}.{}", layout.ctx_norm_name());
-        ensure!(numel(&name)? == h, "DSpark {name} is not [{h}]");
-    }
     match layout {
         GgufLayout::Lily => {
             let ho = dims("dspark_hidden_out.weight")?;
@@ -748,8 +786,8 @@ impl Inkling2Dspark {
         let markov_w1 = mapped.q("markov_w1.weight")?;
         let joint_proj = mapped.q("joint_proj.weight")?;
         let joint_proj_b = load_f32_gpu(ctx, &g, "joint_proj.bias")?;
-        // Shapes and the mask and fusion values were checked by `from_gguf`
-        // (`check_markov_tensors`) before `find_beside` chose this file.
+        // Every tensor read below, its shape and the mask and fusion values were
+        // checked by `from_gguf` (`check_tensors`) before `find_beside` chose this file.
         let markov_out = match layout {
             GgufLayout::Lily => MarkovOut::Hidden {
                 w: mapped.q("dspark_hidden_out.weight")?,

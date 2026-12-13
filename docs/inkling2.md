@@ -33,16 +33,16 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   2026-11-23 the repository root's `dspark-Inkling-2-Mini-Q8_0.gguf` (0.50 GB,
   also in `Mainline_Support/`) is the llama.cpp mainline layout, which folds the
   drafter's `hidden_out` into the unembedding (`markov_w2`); the earlier layout
-  is `Old_Support/dspark-Inkling-2-Mini-Q8_0.gguf_file` (0.40 GB) and
-  `dspark/dspark-Inkling-2-Mini-BF16.gguf` (0.65 GB). Renamed to `.gguf`, the
-  old Q8_0 has the root file's name, so put it in a `dspark/` folder beside the
-  model (or give it another name). lily takes the smallest drafter that loads
-  from the model's folder and `dspark/`: the old Q8_0, then the mainline Q8_0,
-  then the BF16. The layouts differ only in where the Markov correction meets
-  the quantized LM head, so they accept the same drafts up to near-ties; the
-  mainline file costs one more GEMV per draft (3.0 ms more per step at
-  `--mtp-drafts 3` on a base M5 MacBook Air, 2026-12-13). A `dflash` GGUF that
-  does not load is named on stderr rather than skipped silently. Enabled with
+  is the root's `dspark-Inkling-2-Mini-Q8_0_Old.gguf` (0.40 GB, the same file
+  as `Old_Support/dspark-Inkling-2-Mini-Q8_0.gguf_file`) and
+  `dspark/dspark-Inkling-2-Mini-BF16.gguf` (0.65 GB). lily takes the smallest
+  drafter that loads from the model's folder and `dspark/`: the old Q8_0, then
+  the mainline Q8_0, then a BF16. The layouts differ only in where the Markov
+  correction meets the quantized LM head, so they accept the same drafts up to
+  near-ties; the mainline file costs one more GEMV per draft (about 3 ms more
+  per step at `--mtp-drafts 3` on a base M5 MacBook Air, 2026-12-13). A
+  `dflash` GGUF that does not load is named on stderr rather than skipped
+  silently. Enabled with
   `--mtp-drafts 3` (up to 7). When the main LM head is BF16, lily builds a
   compact 261 MB `Q4_0` copy used only for DSpark drafting while keeping exact
   BF16 `output.weight` for speculative verification.
