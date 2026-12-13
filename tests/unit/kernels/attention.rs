@@ -366,22 +366,24 @@ fn check_sdpa_prefill(
     base_len: usize,
     seed: u64,
 ) {
-    check_sdpa_prefill_with(
-        SDPA_PREFILL_KERNEL,
-        m,
-        nq,
-        kvh,
-        d,
-        max_seq,
-        base_len,
-        seed,
-    );
-    // And the kernel sdpa_prefill dispatches on this device, if another.
+    // Always check the selected route. Force the other matrix kernel
+    // only on devices that can use its register layout.
     let ctx = MetalContext::new().expect("metal context");
     let chosen = sdpa_prefill_kernel(&ctx);
+    let check_matrix = ctx.matrix_units() && chosen != SDPA_PREFILL_KERNEL;
     drop(ctx);
-    if chosen != SDPA_PREFILL_KERNEL {
-        check_sdpa_prefill_with(chosen, m, nq, kvh, d, max_seq, base_len, seed);
+    check_sdpa_prefill_with(chosen, m, nq, kvh, d, max_seq, base_len, seed);
+    if check_matrix {
+        check_sdpa_prefill_with(
+            SDPA_PREFILL_KERNEL,
+            m,
+            nq,
+            kvh,
+            d,
+            max_seq,
+            base_len,
+            seed,
+        );
     }
 }
 
@@ -487,10 +489,11 @@ fn check_sdpa_prefill_with(
 
 #[test]
 fn sdpa_prefill_matches_cpu_causal() {
-    // Every case runs the flash kernel, which is compiled for FA_D, so
-    // the head dim is fixed and the cases vary what the tiling has to get
-    // right: tile-edge query rows, key tiles crossing the causal diagonal,
-    // and a base_len that misaligns the key tiling.
+    // With one key, every head must return all 256 values, including
+    // the half that would be lost with the wrong matrix register layout.
+    check_sdpa_prefill(1, 16, 2, FA_D, 64, 0, 21);
+    // Tile-edge rows, key tiles crossing the causal diagonal and a base
+    // that misaligns the key tiling.
     check_sdpa_prefill(6, 4, 2, FA_D, 64, 9, 22);
     check_sdpa_prefill(16, 8, 2, 256, 64, 0, 23);
     check_sdpa_prefill(40, 4, 2, 256, 128, 9, 24);
@@ -508,6 +511,10 @@ const SDPA_ROWS_SPLIT: &str = "sdpa_rows_split";
 #[cfg(target_os = "linux")]
 #[test]
 fn sdpa_rows_split_matches_cpu_causal() {
+    if !MetalContext::new().expect("metal context").matrix_units() {
+        eprintln!("skipping matrix-only split attention without its lane layout");
+        return;
+    }
     check_sdpa_prefill_with(SDPA_ROWS_SPLIT, 3, 4, 2, FA_D, 64, 9, 41);
     check_sdpa_prefill_with(SDPA_ROWS_SPLIT, 1, 8, 2, FA_D, 512, 300, 42);
     check_sdpa_prefill_with(SDPA_ROWS_SPLIT, 3, 24, 2, FA_D, 1280, 1097, 43);
@@ -529,6 +536,10 @@ const SDPA_PREFILL_FIRST_PORT: &str = "sdpa_prefill_nax_qdev128_ref";
 #[test]
 fn sdpa_prefill_bit_identical_to_first_port() {
     let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix_units() {
+        eprintln!("skipping the two matrix-only kernels without their lane layout");
+        return;
+    }
     let mut rng = StdRng::seed_from_u64(31);
     let d = FA_D;
     for (m, nq, kvh, max_seq, base_len) in [

@@ -3306,6 +3306,9 @@ fn watch(
 }
 
 pub struct MetalContext {
+    /// The exposed 16x16 products also match the register layout used by
+    /// the shaders. Module creation itself only needs device support.
+    matrix_layout: bool,
     dev: Arc<Dev>,
     pool: Rc<Pool>,
     /// Completion counter: the watcher raises it to a pass's value once the
@@ -3398,7 +3401,8 @@ impl MetalContext {
         ];
         let batch = env_usize("LILY_VK_BATCH")
             .map_or((SERIAL_BATCH, CONCURRENT_BATCH), |v| (v, v));
-        let ctx = Self {
+        let mut ctx = Self {
+            matrix_layout: false,
             pool: Rc::new(Pool {
                 dev: dev.clone(),
                 free: RefCell::new(Vec::new()),
@@ -3420,8 +3424,11 @@ impl MetalContext {
             batch,
             recorded: RefCell::new(None),
         };
-        if ctx.dev.matrix16_int8_hw {
-            let ok = ctx.probe_matrix16_int8_layout();
+        ctx.matrix_layout = ctx.dev.matrix_units
+            && ctx.subgroup_arithmetic_vote()
+            && ctx.probe_matrix16_layout("cmat_bf16_layout_probe");
+        if ctx.matrix_layout && ctx.dev.matrix16_int8_hw {
+            let ok = ctx.probe_matrix16_layout("cmat_i8_layout_probe");
             ctx.dev.matrix16_int8.store(ok, Ordering::Relaxed);
         }
         if profile && stamps.is_none() {
@@ -3430,14 +3437,12 @@ impl MetalContext {
         Ok(ctx)
     }
 
-    /// Runs a 1-subgroup compute probe verifying that the device's 16x16x16
-    /// SINT8 x UINT8 -> SINT32 cooperative-matrix register layout matches
-    /// `matmul.glsl` (rejecting drivers such as RADV with a different lane
-    /// layout instead of silently producing wrong GEMM results).
-    fn probe_matrix16_int8_layout(&self) -> bool {
+    /// Check the lane coordinates against cooperative loads once at startup.
+    /// Two drivers exposing the same shapes can distribute elements differently.
+    fn probe_matrix16_layout(&self, name: &'static str) -> bool {
         let before = self.profile.then(profile::take);
         let run = || -> Result<bool> {
-            let kernel = self.pipeline("cmat_i8_layout_probe", "", MslVersion::V4_0)?;
+            let kernel = self.pipeline(name, "", MslVersion::V4_0)?;
             let out = self.dev.new_buffer(4, true)?;
             let pass = self.begin()?;
             pass.dispatch_at(
@@ -3742,10 +3747,10 @@ impl MetalContext {
         self.dev.priority.is_some()
     }
 
-    /// Whether the device has 16x16x16 matrix units (VK_KHR_cooperative_matrix
-    /// with bfloat): without them 16x16 matrix kernels cannot run.
+    /// Whether the device supports the 16x16x16 products and the BF16
+    /// register layout the matrix kernels use for their loads and stores.
     pub fn matrix_units(&self) -> bool {
-        self.dev.matrix_units
+        self.matrix_layout
     }
 
     /// Whether the device supports subgroup 16x16x16 unsaturated
