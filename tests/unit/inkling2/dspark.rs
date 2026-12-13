@@ -877,10 +877,12 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
 /// Q8_0 and Q4_0 are also a BF16 head's drafting copies; BF16 for completeness) at
 /// the size of a real vocabulary (from 32768 rows some types take other one-row
 /// kernels), the count measured on fixed inputs must hold on random ones:
-/// `unembed_slots` with that count gives the one-row bits at 2, 3 and 7 slots. And it
-/// must not be too low: one row more than measured differs on random inputs too (or
-/// cannot run). The counts are printed; they can differ between GPUs. Types not
-/// listed (IQ quants, Q5_0) are measured the same way at load.
+/// `unembed_slots` with that count gives the one-row bits at 2, 3 and 7 slots, and so
+/// do GEMVs of fewer rows over 7 slots (each at its offset, the last one shorter), the
+/// way more drafts than the count are unembedded. And it must not be too low: one row
+/// more than measured differs on random inputs too (or cannot run). The counts are
+/// printed; they can differ between GPUs. Types not listed (IQ quants, Q5_0) are
+/// measured the same way at load.
 #[test]
 fn measured_batching_gives_the_one_row_bits() {
     let ctx = MetalContext::new().expect("GPU context");
@@ -928,6 +930,19 @@ fn measured_batching_gives_the_one_row_bits() {
             let d = differ(&got, slots);
             ok &= d == 0;
             line += &format!(" {slots} slots: {d} differ;");
+        }
+        for per_gemv in 2..exact {
+            let got = Tensor::zeros(&ctx, &[MAX_DRAFTS * vocab], DType::F32).unwrap();
+            let pass = ctx.begin().unwrap();
+            let xs = tx.view(0, &[MAX_DRAFTS, h]).unwrap();
+            Inkling2Dspark::unembed_slots(
+                &ctx, &pass, &w, &xs, &got, MAX_DRAFTS, per_gemv,
+            )
+            .unwrap();
+            pass.commit_wait().unwrap();
+            let d = differ(&got, MAX_DRAFTS);
+            ok &= d == 0;
+            line += &format!(" {MAX_DRAFTS} slots in GEMVs of {per_gemv}: {d} differ;");
         }
         if exact < MAX_DRAFTS {
             let m = exact + 1;
