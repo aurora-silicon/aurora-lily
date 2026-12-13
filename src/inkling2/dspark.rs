@@ -983,7 +983,7 @@ impl Inkling2Dspark {
 
     /// The most rows `m <= slots` for which `dispatch_linear` over `2..=m` rows of
     /// `head` gives every row the bits of the one-row call, on fixed inputs in
-    /// [-1, 1); 1 when two rows already differ.
+    /// [-1, 1); 1 when two rows already differ or a GEMV of two rows cannot run.
     fn batched_rows_exact(
         ctx: &MetalContext,
         head: &QWeight,
