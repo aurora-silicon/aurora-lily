@@ -233,11 +233,10 @@ struct Cli {
     #[arg(long)]
     ngram_lock: bool,
 
-    /// Draft tokens per step for speculative decoding (applies to the
-    /// checkpoint's built-in MTP head or to `--dflash2` when loaded); 0 turns
-    /// speculative drafting off. Defaults to 3 for fully resident Qwen4-35B-A3B
-    /// Q8 GGUF with Q8 KV, wide verification and compatible 16x16 matrix
-    /// kernels on Linux, 2 otherwise.
+    /// Maximum speculative drafts per step (native MTP or --dflash2).
+    /// Zero disables drafting. Linux automatically adapts up to 7 on
+    /// fully resident Qwen4-35B-A3B Q8 GGUF with Q8 KV, wide verification
+    /// and compatible 16x16 matrix kernels. Other models default to 2.
     #[arg(long)]
     mtp_drafts: Option<usize>,
 
@@ -570,7 +569,7 @@ mod tests {
     fn mtp_drafts_distinguishes_auto_from_an_explicit_cap() {
         let cli = Cli::try_parse_from(["lily", "--model", "m"]).expect("parse");
         assert_eq!(cli.mtp_drafts, None);
-        for cap in ["0", "1", "2", "3", "5"] {
+        for cap in ["0", "1", "2", "3", "5", "7"] {
             let cli =
                 Cli::try_parse_from(["lily", "--model", "m", "--mtp-drafts", cap])
                     .expect("parse");

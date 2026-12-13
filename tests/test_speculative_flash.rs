@@ -67,7 +67,7 @@ fn run(
 /// several tokens later after rollback.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires LILY_QWEN4_GGUF with Q8_K_XL weights and matrix units"]
+#[ignore = "requires resident LILY_QWEN4_GGUF Q8_K_XL, Q8 KV, 48 GiB GPU working set, matrix units and adaptive depth"]
 fn qwen4_gguf_greedy_verify_matches_plain_decode() -> Result<()> {
     let path = std::env::var("LILY_QWEN4_GGUF")?;
     let dir = Path::new(&path);
@@ -76,9 +76,11 @@ fn qwen4_gguf_greedy_verify_matches_plain_decode() -> Result<()> {
     let model = <Qwen4ExpModel as LanguageModel>::load(
         &ctx,
         dir,
-        &LoadOptions { mtp_drafts: 5, ..LoadOptions::default() },
+        &LoadOptions { mtp_drafts: 2, ..LoadOptions::default() },
     )?;
-    assert_eq!(model.default_mtp_drafts(&ctx), 3);
+    let cap = model.default_mtp_drafts(&ctx);
+    assert_eq!(cap, 7);
+    assert!(model.max_drafts() >= cap);
     let generator = Generator::from_model_dir(dir)?;
     let text = generator.tokenizer().encode(include_str!("../README.md"))?;
     let vocab = model.vocab_size() as u32;
@@ -89,7 +91,7 @@ fn qwen4_gguf_greedy_verify_matches_plain_decode() -> Result<()> {
         [&synthetic[..], &text[..128], &text[..253], &text[..2048], &text[..4096]]
     {
         let (plain, _, _) = run(&ctx, &model, &generator, input, &params, 0, 32)?;
-        for drafts in [3, 5] {
+        for drafts in [3, 5, cap] {
             let (tokens, proposed, _) =
                 run(&ctx, &model, &generator, input, &params, drafts, 32)?;
             assert!(proposed > 0, "no drafts were proposed");

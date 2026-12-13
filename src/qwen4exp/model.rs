@@ -350,8 +350,10 @@ pub struct Qwen4ExpModel {
     /// ([`Self::set_draft_policy`] for tests).
     pub(super) draft_narrow: bool,
     pub(super) draft_gate: bool,
-    /// Maximum neural MTP draft tokens chained per step (`0` without MTP,
-    /// default `3`, up to [`MAX_DRAFTS`] when requested).
+    /// Server cap chosen after the weights and verify window are known.
+    #[cfg(target_os = "linux")]
+    default_drafts: usize,
+    /// Maximum neural chain supported, independent of a lower request cap.
     pub(super) spec_max_drafts: usize,
     /// Maximum total draft tokens a single `verify` pass and `SpecScratch`
     /// support (`>= spec_max_drafts`; widens to [`MAX_DRAFTS`] = 15 on
@@ -362,13 +364,13 @@ pub struct Qwen4ExpModel {
     /// row-count invariant (non-matrix-unit G16 kernels), allowing the draft
     /// gate to trim low-confidence proposals without changing greedy outputs.
     pub(super) g16_row_invariant: bool,
-    /// Whether every trunk layer also stays on bit-exact `m = 1..=8` G16
-    /// kernels (allowing automatic draft gating up to 7 drafts).
-    pub(super) g16_wide_row_invariant: bool,
+    /// Whether native MTP may use the wide confidence gate. Matrix kernels
+    /// opt in only for the resident Q8 route after loading.
+    pub(super) mtp_wide_row_invariant: bool,
     /// Whether every trunk layer stays on exact-F32 `m = 1..=8` G16 verify
     /// kernels even on matrix-unit GPUs (M5 Max), allowing row-invariant
     /// DFlash2 confidence gating up to 7 drafts.
-    pub(super) dflash2_wide_row_invariant: bool,
+    pub(super) wide_row_invariant: bool,
     /// The attention K/V caches' element format (`--kv-cache`); states and
     /// scratch made after [`Self::set_kv_format`] follow it.
     kv_format: KvFormat,
@@ -2137,8 +2139,7 @@ impl Qwen4ExpModel {
         let g16_row_invariant = crate::kernels::qwen_gguf::use_g16_moe(ctx);
         let wide_ok = crate::kernels::qwen_gguf::g16_verify_enabled()
             && Self::trunk_wide_row_invariant(ctx, &config, &weights);
-        let g16_wide_row_invariant = g16_row_invariant && wide_ok;
-        let dflash2_wide_row_invariant = wide_ok;
+        let mtp_wide_row_invariant = g16_row_invariant && wide_ok;
         let spec_max_drafts = if let Some(df) = &weights.dflash2 {
             df.config.max_drafts().min(3)
         } else if weights.mtp.is_some() {
@@ -2158,17 +2159,63 @@ impl Qwen4ExpModel {
             ngram_ahead: true,
             draft_narrow: super::spec::narrow_head_env(),
             draft_gate: super::spec::draft_gate_env(),
+            #[cfg(target_os = "linux")]
+            default_drafts: 2,
             spec_max_drafts,
             verify_max_drafts,
             g16_row_invariant,
-            g16_wide_row_invariant,
-            dflash2_wide_row_invariant,
+            mtp_wide_row_invariant,
+            wide_row_invariant: wide_ok,
             kv_format: kv_format_from_env()?.unwrap_or_default(),
             checkpoint_id,
             context_cap,
             prefill_upfront: false,
             acquire_reserve: None,
         })
+    }
+
+    /// Resolve the server default once, after KV format and scratch sizing.
+    /// The request still applies any explicit cap, including zero.
+    #[cfg(target_os = "linux")]
+    fn configure_draft_depth(&mut self, ctx: &MetalContext) {
+        let resident_q8 = ctx.matrix_units()
+            && self.config.hidden_size == 2048
+            && self.weights.layers.len() == 40
+            && self.weights.mtp.is_some()
+            && self.weights.expert_cache.is_none()
+            && self.weights.memory_limit.is_none()
+            && self.kv_format() == KvFormat::Q8
+            && self.verify_max_drafts == MAX_DRAFTS
+            && self.weights.layers.iter().all(|layer| {
+                let f = &layer.ffn;
+                [&f.expert_gate, &f.expert_up, &f.expert_down].iter().all(|w| {
+                    w.gguf().is_some_and(|g| {
+                        g.parts.len() == 1
+                            && g.parts[0].ty == crate::gguf::GgmlType::Q8_0
+                    })
+                })
+            });
+        if !resident_q8 {
+            return;
+        }
+        if self.weights.dflash2.is_none() {
+            self.default_drafts = 3;
+        }
+        if !self.wide_row_invariant || !crate::spec_control::adaptive_depth_env() {
+            return;
+        }
+
+        // The pending token occupies one row. The full verify window already
+        // reserves scratch for longer ContextCopy spans, even if the loader
+        // was given the conservative two-draft startup value.
+        let wide = crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE - 1;
+        self.default_drafts = match &self.weights.dflash2 {
+            Some(df) if self.draft_gate => wide.min(df.config.max_drafts()),
+            Some(_) => return,
+            None => wide,
+        };
+        self.mtp_wide_row_invariant = true;
+        self.spec_max_drafts = self.spec_max_drafts.max(self.default_drafts);
     }
 
     /// Whether every trunk layer's GGUF projections, hyper-connection reads,
@@ -7975,6 +8022,8 @@ impl LanguageModel for Qwen4ExpModel {
                     model.spec_max_drafts
                 };
             }
+            #[cfg(target_os = "linux")]
+            model.configure_draft_depth(ctx);
             // A GGUF load under an explicit or auto-derived memory limit fits
             // its context and prefill chunk to that budget (capped on Linux to
             // stay within Vulkan's GPU working set).
@@ -8410,28 +8459,8 @@ impl LanguageModel for Qwen4ExpModel {
     }
 
     #[cfg(target_os = "linux")]
-    fn default_mtp_drafts(&self, ctx: &MetalContext) -> usize {
-        // The loader already reserves at least three neural drafts. Limit
-        // the higher cap to the wide, fully resident 35B Q8 configuration.
-        let native_q8 = ctx.matrix_units()
-            && self.config.hidden_size == 2048
-            && self.weights.layers.len() == 40
-            && self.weights.mtp.is_some()
-            && self.weights.dflash2.is_none()
-            && self.weights.expert_cache.is_none()
-            && self.weights.memory_limit.is_none()
-            && self.kv_format() == KvFormat::Q8
-            && self.verify_max_drafts == MAX_DRAFTS
-            && self.weights.layers.iter().all(|layer| {
-                let f = &layer.ffn;
-                [&f.expert_gate, &f.expert_up, &f.expert_down].iter().all(|w| {
-                    w.gguf().is_some_and(|g| {
-                        g.parts.len() == 1
-                            && g.parts[0].ty == crate::gguf::GgmlType::Q8_0
-                    })
-                })
-            });
-        if native_q8 { 3 } else { 2 }
+    fn default_mtp_drafts(&self, _ctx: &MetalContext) -> usize {
+        self.default_drafts
     }
 
     fn max_drafts(&self) -> usize {

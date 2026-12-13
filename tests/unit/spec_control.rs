@@ -27,6 +27,29 @@ fn adaptive_depth_ramps_up_on_high_acceptance_and_down_on_misses() {
 }
 
 #[test]
+fn wide_mtp_restarts_conservatively_after_a_hybrid_switch() {
+    let mut ctrl = AdaptiveDepth::new(7, true);
+    assert_eq!(ctrl.depth(), 3);
+    for _ in 0..12 {
+        let k = ctrl.depth();
+        ctrl.observe(k, k, 12.0 + 1.7 * k as f64);
+    }
+    assert_eq!(ctrl.depth(), 7);
+    for _ in 0..4 {
+        let k = ctrl.depth();
+        ctrl.observe(k, 0, 12.0 + 1.7 * k as f64);
+    }
+    assert_eq!(ctrl.depth(), 1);
+
+    // DFlash2 manages its own width. Returning to native MTP should
+    // discard both the cold streak and the previous chain timings.
+    ctrl.observe_alpha_only(7, 0, false);
+    ctrl.reset_for_drafter_switch();
+    assert_eq!(ctrl.depth(), 3);
+    assert_eq!(ctrl.estimated_ms(7), AdaptiveDepth::new(7, true).estimated_ms(7));
+}
+
+#[test]
 fn adaptive_depth_respects_steep_hardware_cost_slope() {
     let mut ctrl = AdaptiveDepth::new(5, true);
     // Simulate a bandwidth/compute-tight device where each extra draft costs +45%.

@@ -708,7 +708,7 @@ decode across rows, preserving each query's causal length and reduction
 order even when the batch crosses a split boundary.
 
 The checkpoint test `qwen4_gguf_greedy_verify_matches_plain_decode` compares
-three and five drafts with plain decode on Q8_K_XL. Other weight formats,
+caps of three, five and seven drafts with plain Q8_K_XL decode. Other weights,
 kernel routes or batch widths can still break near-ties differently when
 their reductions differ.
 
