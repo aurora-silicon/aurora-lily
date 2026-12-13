@@ -2111,10 +2111,10 @@ fn router_bucket_and_argmax_spec_accept_match_cpu() {
 /// `router_bucket` places each expert's entries in entry order, as the CPU
 /// stable counting sort [`cref::moe_bucket`] does, on every run. It used to
 /// place them with an atomic cursor, so the order inside a tile followed
-/// subgroup timing; `moe_gu_m4` can give a row other bits in another slot of
-/// its tile, so the same verify rows changed from run to run. The bias puts a
-/// few experts in every row, so their tiles hold one entry from each row; the
-/// repeats give an order that depends on timing the chance to show.
+/// subgroup timing, and `moe_gu_m4` rounds a row differently in different
+/// slots of a tile, so the same verify rows changed from run to run. The bias
+/// puts a few experts in every row, so their tiles hold one entry from each
+/// row; the repeats let an order that depends on timing show up.
 #[test]
 fn router_bucket_places_entries_in_entry_order() {
     const REPEATS: usize = 64;

@@ -534,9 +534,9 @@ fn router_bf16_and_bucket_bf16_match_unfused_and_each_other() {
     );
 }
 
-/// `router_bucket_bf16` places each expert's entries in entry order, like
-/// `router_bucket` (the CPU stable counting sort [`cref::moe_bucket`]), on
-/// every run. The bias puts a few experts in every row.
+/// `router_bucket_bf16` places each expert's entries in entry order on every
+/// run, as the CPU stable counting sort [`cref::moe_bucket`] does and as
+/// `router_bucket` does. The bias puts a few experts in every row.
 #[test]
 fn router_bucket_bf16_places_entries_in_entry_order() {
     const REPEATS: usize = 32;
@@ -554,6 +554,7 @@ fn router_bucket_bf16_places_entries_in_entry_order() {
         for rows in [2usize, 5, 8] {
             if ik::router_bucket_bf16_supported(&ctx, &qw, rows, h, e, k_exp).is_none()
             {
+                eprintln!("skipping: this GPU does not run router_bucket_bf16");
                 return;
             }
             let rows_k = rows * k_exp;

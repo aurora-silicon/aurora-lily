@@ -6363,11 +6363,12 @@ void main() {
 // 32. Fused MoE router + expert bucketing (`rows <= 8`, `E <= 256`, `K <= 16`).
 // Eliminates 48 dispatches and 48 barriers per verify pass!
 // Each expert's entries go to `sorted_rk` in entry order (`row * K + k`), as a
-// stable counting sort would place them: an entry's slot is the number of
-// earlier entries routed to the same expert. With an atomic cursor the order
-// inside a tile followed subgroup timing, and as `moe_gu_m4` can give a row
-// other bits in another slot of its tile, the same verify rows changed from
-// run to run.
+// stable counting sort would place them: an entry's position within its
+// expert's range is the number of earlier entries routed to the same expert,
+// counted in `rb_eid` (all rows * K entries; the host's rows <= 8 and K <= 16
+// keep that within its 128). With an atomic cursor the order inside a tile
+// followed subgroup timing, and `moe_gu_m4` rounds a row differently in
+// different slots of a tile, so the same verify rows changed from run to run.
 // Grid: (1, 1, 1), 256 threads (8 subgroups).
 // Buffers: 0 logits, 1 bias, 2 out_ids, 3 out_w, 4 sorted_rk, 5 tiles, 6 n_tiles.
 // Params: 7 rows, 8 E, 9 K, 10 has_bias, 11 route_scale.
@@ -7747,7 +7748,8 @@ void main() {
 //     Loads W_router ONCE across all `rows` tokens using 512-element K tiles
 //     (exact 8-lane butterfly order matching inkling2_router_bf16).
 //     Eliminates 48 dispatches & 48 barriers per verify step.
-//     Places each expert's entries in entry order, like kernel 32.
+//     Places each expert's entries in entry order, like kernel 32 (all
+//     rows * K <= 128 entries in `rbb_eid`).
 // Grid: (1, 1, 1), tg in {512, 1024} threads (64 or 128 8-lane expert groups).
 // Buffers: 0 x ([rows, H]), 1 w_router ([E, H] BF16), 2 bias ([E]),
 //          3 exp_ids, 4 exp_w, 5 sorted_rk, 6 tiles, 7 n_tiles.
