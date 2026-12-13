@@ -549,7 +549,8 @@ impl LanguageModel for Inkling2Model {
             match d.measure_batched_unembed(ctx, head)? {
                 Some(0) => eprintln!(
                     "inkling2 dspark: unembedding the draft slots one at a time: a GEMV of \
-                     several rows of the {} draft head rounds differently on this GPU",
+                     several rows of the {} draft head rounds differently on this GPU, or \
+                     the measurement could not run",
                     head.ty.name()
                 ),
                 Some(n) => eprintln!(

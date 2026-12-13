@@ -1014,8 +1014,8 @@ impl Inkling2Dspark {
             let (xm, ym) = (x.view(0, &[m, h])?, many.view(0, &[m, n])?);
             Self::dispatch_linear(ctx, &pass, head, &xm, &ym, m)?;
             pass.commit_wait()?;
-            let got = many.to_f32()?;
-            Ok(got[..m * n].iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()))
+            let got = ym.to_f32()?;
+            Ok(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()))
         };
         let mut exact = 1;
         for m in 2..=slots {
