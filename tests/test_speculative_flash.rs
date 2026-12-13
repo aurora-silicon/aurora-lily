@@ -61,6 +61,43 @@ fn run(
     Ok((g.tokens, g.drafted, g.accepted))
 }
 
+/// Compare each verify width against the single-token trunk.
+/// The generated prefix crosses both the single/split and dense/sparse
+/// attention boundaries. A mismatch on an accepted row can first appear
+/// several tokens later after rollback.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires LILY_QWEN4_GGUF with Q8_K_XL weights and matrix units"]
+fn qwen4_gguf_greedy_verify_matches_plain_decode() -> Result<()> {
+    let path = std::env::var("LILY_QWEN4_GGUF")?;
+    let dir = Path::new(&path);
+    let ctx = MetalContext::new()?;
+    assert!(ctx.matrix_units());
+    let model = <Qwen4ExpModel as LanguageModel>::load(
+        &ctx,
+        dir,
+        &LoadOptions { mtp_drafts: 5, ..LoadOptions::default() },
+    )?;
+    let generator = Generator::from_model_dir(dir)?;
+    let text = generator.tokenizer().encode(include_str!("../README.md"))?;
+    let vocab = model.vocab_size() as u32;
+    let synthetic: Vec<_> =
+        (0..512u32).map(|i| i.wrapping_mul(2_654_435_761) % vocab).collect();
+    let params = SamplingParams::greedy();
+    for input in
+        [&synthetic[..], &text[..128], &text[..253], &text[..2048], &text[..4096]]
+    {
+        let (plain, _, _) = run(&ctx, &model, &generator, input, &params, 0, 32)?;
+        for drafts in [3, 5] {
+            let (tokens, proposed, _) =
+                run(&ctx, &model, &generator, input, &params, drafts, 32)?;
+            assert!(proposed > 0, "no drafts were proposed");
+            assert_eq!(tokens, plain, "prompt={} drafts={drafts}", input.len());
+        }
+    }
+    Ok(())
+}
+
 /// Every draft count yields the same tokens (each emitted token is the
 /// trunk's own draw for its prefix; drafts only decide how many rows a pass
 /// confirms), under greedy and under seeded sampling. Seeded sampling runs

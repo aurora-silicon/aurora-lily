@@ -15,7 +15,7 @@
 
 #if defined(KERNEL_gdn_step_gated) || defined(KERNEL_gdn_step_gated_coalesced) || \
     defined(KERNEL_gdn_step_conv_gated_coalesced) || \
-    defined(KERNEL_gdn_verify_conv_gated_coalesced) || \
+    defined(KERNEL_gdn_verify_conv_gated_coalesced) || defined(KERNEL_gdn_verify_conv_gated_decode) || \
     defined(KERNEL_gated_rmsnorm_bf16) || \
     defined(KERNEL_gated_rmsnorm_bf16_sg128) || defined(KERNEL_gated_rmsnorm_bf16_sg)
 float gate_activation(float gate, uint gate_act) {
@@ -268,7 +268,9 @@ void main() {
 
     float kv_p = 0.0;
     [[unroll]] for (uint i = 0u; i < 32u; ++i) {
-        const float sv = s[i] * decay;
+        // Round the decayed state once before it feeds both the dot
+        // product and the update, just as in the multi-row scan.
+        precise float sv = s[i] * decay;
         s[i] = sv;
         kv_p += (k_norm_sc[k_base + i] * inv_k) * sv;
     }
@@ -322,7 +324,7 @@ void main() {
 // Params: 14 scale, 15 M, 16 H, 17 vpk, 18 mid_count, 19 eps, 20 gate_act_flags.
 // Bit 16 of gate_act_flags requests writing raw `qkv_in` into `conv_in_out`
 // (eliminating the separate `copy_words(&ps.qkv, &c.conv_in)` dispatch).
-#ifdef KERNEL_gdn_verify_conv_gated_coalesced
+#if defined(KERNEL_gdn_verify_conv_gated_coalesced) || defined(KERNEL_gdn_verify_conv_gated_decode)
 shared uint16_t q_norm_vc[16][DIM];
 shared uint16_t k_norm_vc[16][DIM];
 shared uint16_t v_conv_vc[16][DIM];
@@ -467,6 +469,7 @@ void main() {
     [[unroll]] for (uint i = 0u; i < 32u; ++i) s[i] = st.v[i * DIM];
     barrier();
 
+#ifndef KERNEL_gdn_verify_conv_gated_decode
     if (tid < DIM) {
         for (uint tr = 0u; tr < M; ++tr) {
             const float tq = (part_q_vc[tr][0] + part_q_vc[tr][1]) + (part_q_vc[tr][2] + part_q_vc[tr][3]);
@@ -482,15 +485,25 @@ void main() {
         }
     }
     barrier();
+#endif
 
     for (uint tr = 0u; tr < M; ++tr) {
+#ifdef KERNEL_gdn_verify_conv_gated_decode
+        // Match the single-token step. Only the convolution output is BF16.
+        const float tq = (part_q_vc[tr][0] + part_q_vc[tr][1]) + (part_q_vc[tr][2] + part_q_vc[tr][3]);
+        const float tk = (part_k_vc[tr][0] + part_k_vc[tr][1]) + (part_k_vc[tr][2] + part_k_vc[tr][3]);
+        const float inv_q = (1.0 / max(sqrt(tq), 1e-12)) * scale;
+        const float inv_k = 1.0 / max(sqrt(tk), 1e-12);
+#else
+        const float inv_q = 1.0, inv_k = 1.0;
+#endif
         const float decay = decay_vc[tr];
         const float beta = beta_vc[tr];
         float kv_p = 0.0;
         [[unroll]] for (uint i = 0u; i < 32u; ++i) {
-            const float sv = s[i] * decay;
+            precise float sv = s[i] * decay;
             s[i] = sv;
-            kv_p += bf16_value(k_norm_vc[tr][k_base + i]) * sv;
+            kv_p += (bf16_value(k_norm_vc[tr][k_base + i]) * inv_k) * sv;
         }
         red_vc[k_qtr][dv] = kv_p;
         barrier();
@@ -499,9 +512,9 @@ void main() {
         const float v_new = (bf16_value(v_conv_vc[tr][dv]) - kv_all) * beta;
         float o_p = 0.0;
         [[unroll]] for (uint i = 0u; i < 32u; ++i) {
-            const float sv = s[i] + bf16_value(k_norm_vc[tr][k_base + i]) * v_new;
+            const float sv = s[i] + (bf16_value(k_norm_vc[tr][k_base + i]) * inv_k) * v_new;
             s[i] = sv;
-            o_p += bf16_value(q_norm_vc[tr][k_base + i]) * sv;
+            o_p += (bf16_value(q_norm_vc[tr][k_base + i]) * inv_q) * sv;
         }
         if (tr < mid_count) {
             F32 md = F32(arg(12) + 4u * (uint64_t(tr) * uint64_t(H) * (DIM * DIM) + row_base));

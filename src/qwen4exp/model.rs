@@ -1326,6 +1326,9 @@ pub(super) struct TrunkLog {
 /// What a verify pass records so a draft pass can roll the recurrent state
 /// back to the accepted prefix, plus the draft head's small buffers.
 pub(super) struct SpecScratch {
+    // The GGUF decode path projects both gates into F32. Preserve that
+    // precision during verification without widening the prompt scratch.
+    verify_gates: Option<(Tensor, Tensor)>,
     /// Per GDN layer: F32 `[MAX_DRAFTS, H, 128, 128]`, the state after each
     /// verified row but the last.
     pub(super) mid: Vec<Tensor>,
@@ -1394,6 +1397,14 @@ impl SpecScratch {
             .count();
         let rows = max_drafts + 1;
         Ok(Self {
+            verify_gates: if cfg!(target_os = "linux") && cfg.gguf_down_cols.is_some() {
+                Some((
+                    Tensor::zeros(ctx, &[rows, cfg.num_experts], DType::F32)?,
+                    Tensor::zeros(ctx, &[rows], DType::F32)?,
+                ))
+            } else {
+                None
+            },
             mid: (0..gdn_layers)
                 .map(|_| {
                     Tensor::zeros(
@@ -1487,6 +1498,7 @@ impl<'t> AttnPos<'t> {
 /// Batched prefill intermediates at a capacity that only grows; each chunk
 /// uses exact row-prefix views.
 pub(super) struct PrefillScratch {
+    verify: bool,
     pub(super) m: usize,
     pub(super) ids: Tensor,
     x: Tensor,
@@ -1627,6 +1639,7 @@ impl PrefillScratch {
         let nh = cfg.indexer.n_heads;
         let bf = DType::BF16;
         Ok(Self {
+            verify: false,
             m,
             ids: Tensor::zeros(ctx, &[m], DType::U32)?,
             x: Tensor::zeros(ctx, &[m, h], bf)?,
@@ -1678,15 +1691,17 @@ impl PrefillScratch {
             #[cfg(target_os = "linux")]
             attn_rows_split: Tensor::zeros(
                 ctx,
-                &[if ctx.matrix_units() {
-                    sdpa_rows_split_scratch_numel(
+                &[if kv_format == KvFormat::Q8 {
+                    // Q8 verification uses decode's 64-key splits, which
+                    // also cover the prefill kernel's 128-key tiles.
+                    sdpa_rows_split_q8_scratch_numel(
                         m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
                         nq,
                         hd,
                         cfg.indexer.dense_limit() + SDPA_ROWS_SPLIT_MAX_ROWS,
                     )
-                } else if kv_format == KvFormat::Q8 {
-                    sdpa_rows_split_q8_scratch_numel(
+                } else if ctx.matrix_units() {
+                    sdpa_rows_split_scratch_numel(
                         m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
                         nq,
                         hd,
@@ -1731,11 +1746,23 @@ impl PrefillScratch {
         Ok(chunk)
     }
 
+    pub(super) fn for_verify(mut self, s: &Scratch) -> Result<Self> {
+        self.verify = true;
+        if let Some((router, gate)) =
+            s.spec.as_ref().and_then(|sp| sp.verify_gates.as_ref())
+        {
+            self.moe.router_logits = prefix_rows(router, self.m)?;
+            self.moe.shared_gate = prefix_rows(gate, self.m)?;
+        }
+        Ok(self)
+    }
+
     /// Row-prefix views for `m` rows without touching the ids.
     pub(super) fn rows(&self, m: usize) -> Result<Self> {
         ensure!(m <= self.m, "chunk of {m} tokens exceeds scratch capacity {}", self.m);
         let ids = prefix_rows(&self.ids, m)?;
         Ok(Self {
+            verify: false,
             m,
             ids,
             x: prefix_rows(&self.x, m)?,
@@ -5396,6 +5423,7 @@ impl Qwen4ExpModel {
             cfg.linear_num_key_heads,
             capture.and_then(|c| c.mid.as_ref()),
             capture.map(|c| &c.conv_in),
+            capture.is_some(),
             cfg.rms_norm_eps,
             self.gdn_gate,
         )?;
@@ -5889,6 +5917,41 @@ impl Qwen4ExpModel {
             Ok(false)
         };
 
+        // A verification pass may straddle the dense/sparse boundary.
+        // Match the decode kernel for each prefix and gate each row once.
+        let dense_rows = idx.dense_limit().saturating_sub(pos.max).min(m);
+        #[cfg(target_os = "linux")]
+        let dense_gated = if ps.verify
+            && ctx.matrix_units()
+            && dense_rows > 0
+            && k_cache.scales.is_some()
+            && hd == 256
+            && ctx.max_workgroup_invocations() >= 256
+            && pos.max + dense_rows < crate::kernels::attention::GQA_FOLD_MIN_CONTEXT
+            && let Arg::Const(base) = pos.arg
+        {
+            crate::kernels::attention::sdpa_verify_q8_gated(
+                ctx,
+                pass,
+                &prefix_rows(&ps.q, dense_rows)?,
+                k_cache,
+                v_cache,
+                &prefix_rows(&ps.gate, dense_rows)?,
+                &prefix_rows(&ps.attn_gated, dense_rows)?,
+                base,
+                self.attn_scale,
+                &ps.attn_rows_split,
+            )?;
+            if dense_rows == m {
+                return pass.level_barrier(&[&ps.attn_gated]);
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let dense_gated = false;
+
         if pos.max + m <= idx.dense_limit() {
             // Every query sees at most the budget: the selection is the whole
             // causal window, so the dense kernel is exact.
@@ -5901,7 +5964,6 @@ impl Qwen4ExpModel {
             // visible block, so the dense kernel is exact for them: the
             // chunk's prefix up to the dense limit (empty when the chunk
             // starts past it). The rest goes through the indexer.
-            let dense_rows = idx.dense_limit().saturating_sub(pos.max).min(m);
             let sparse_rows = m.saturating_sub(dense_rows);
             let will_use_query = sparse_rows > 0
                 && matches!(
@@ -5925,7 +5987,7 @@ impl Qwen4ExpModel {
                 && std::env::var_os("LILY_QSA_STAGE_BF16").is_none_or(|v| v != "0");
             let staged_kv: Option<(&Tensor, &Tensor)> =
                 if stage_sparse_bf16 { Some(dense_kv(pos.max + m)?) } else { None };
-            if dense_rows > 0 {
+            if dense_rows > 0 && !dense_gated {
                 let q = ps.q.view(0, &[dense_rows, nq, hd])?;
                 let out = ps.attn_o.view(0, &[dense_rows, nq, hd])?;
                 if staged_kv.is_some() || !try_dense_split_q8(&q, &out)? {
@@ -5974,7 +6036,9 @@ impl Qwen4ExpModel {
                 )?;
                 pass.level_barrier(&[&ps.qsa.sel, &ps.qsa.n_sel])?;
                 match ps.qsa.route.for_rows(qb) {
-                    SparseAttnRoute::Split if dense_rows == 0 && qb == m => {
+                    SparseAttnRoute::Split
+                        if dense_gated || (dense_rows == 0 && qb == m) =>
+                    {
                         qsa::qsa_attention_bf16_gated(
                             ctx,
                             pass,
@@ -5983,8 +6047,8 @@ impl Qwen4ExpModel {
                             v_cache,
                             &ps.qsa.sel,
                             &ps.qsa.n_sel,
-                            &ps.gate,
-                            &ps.attn_gated,
+                            &ps.gate.view(q0 * nq * hd, &[qb, nq, hd])?,
+                            &ps.attn_gated.view(q0 * nq * hd, &[qb, nq, hd])?,
                             &out,
                             &ps.qsa.split_scratch(),
                             qb,

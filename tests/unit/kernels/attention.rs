@@ -2605,3 +2605,61 @@ fn sdpa_decode_single_q8_gate_matches_split_and_sigmoid() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sdpa_verify_q8_matches_decode_bitwise() {
+    let ctx = MetalContext::new().unwrap();
+    if ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(713);
+    let (nq, kvh, d, cap, m) = (16usize, 2usize, 256usize, 524usize, 6usize);
+    let mut data =
+        |len| (0..len).map(|_| rng.gen_range(-1.0f32..1.0)).collect::<Vec<_>>();
+    let (k, _) = q8_cache_of(&ctx, &data(kvh * cap * d), (kvh, cap, d), cap);
+    let (v, _) = q8_cache_of(&ctx, &data(kvh * cap * d), (kvh, cap, d), cap);
+    let q = Tensor::from_f32_as_bf16(&ctx, &data(m * nq * d), &[m, nq, d]).unwrap();
+    let gate = Tensor::from_f32_as_bf16(&ctx, &data(m * nq * d), &[m, nq, d]).unwrap();
+    let out = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+    let scratch = Tensor::zeros(
+        &ctx,
+        &[sdpa_rows_split_q8_scratch_numel(m, nq, d, cap)],
+        DType::F32,
+    )
+    .unwrap();
+    let n = nq * cap.div_ceil(SDPA_SPLIT64);
+    let partials = Tensor::zeros(&ctx, &[n * d], DType::F32).unwrap();
+    let stats = Tensor::zeros(&ctx, &[n * 2], DType::F32).unwrap();
+    let tmp = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+    let step = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+    let scale = (d as f32).sqrt().recip();
+    for pos in [0, 128, 253, 256, 316, 510, 512] {
+        let pass = ctx.begin().unwrap();
+        sdpa_verify_q8_gated(
+            &ctx, &pass, &q, &k, &v, &gate, &out, pos, scale, &scratch,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        for r in 0..m {
+            let row = |t: &Tensor| t.view(r * nq * d, &[nq, d]).unwrap();
+            let pass = ctx.begin().unwrap();
+            sdpa_decode_split64_bf16_gated(
+                &ctx,
+                &pass,
+                &row(&q),
+                &k,
+                &v,
+                &row(&gate),
+                &step,
+                &tmp,
+                pos + r + 1,
+                scale,
+                (&partials, &stats),
+            )
+            .unwrap();
+            pass.commit_wait().unwrap();
+            assert!(row(&out).contents() == step.contents(), "pos={pos} row={r}");
+        }
+    }
+}
