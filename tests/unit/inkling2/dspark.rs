@@ -878,11 +878,11 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
 /// the size of a real vocabulary (from 32768 rows some types take other one-row
 /// kernels), the count measured on fixed inputs must hold on random ones:
 /// `unembed_slots` with that count gives the one-row bits at 2, 3 and 7 slots, and so
-/// do GEMVs of fewer rows over 7 slots (each at its offset, the last one shorter), the
-/// way more drafts than the count are unembedded. And it must not be too low: one row
-/// more than measured differs on random inputs too (or cannot run). The counts are
-/// printed; they can differ between GPUs. Types not listed (IQ quants, Q5_0) are
-/// measured the same way at load.
+/// do GEMVs of fewer rows over 7 slots (each at its offset, the last one shorter), as
+/// a GPU that measures fewer rows than its drafts runs them. And it must not be too
+/// low: one row more than measured differs on random inputs too (or cannot run). The
+/// counts are printed; they can differ between GPUs. Types not listed (IQ quants,
+/// Q5_0) are measured the same way at load.
 #[test]
 fn measured_batching_gives_the_one_row_bits() {
     let ctx = MetalContext::new().expect("GPU context");
