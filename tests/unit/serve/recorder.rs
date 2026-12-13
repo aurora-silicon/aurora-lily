@@ -1682,7 +1682,8 @@ fn the_recorders_cadence_follows_the_engine_the_page_and_the_sampler() {
     assert!(recording.next_sample(None) <= Instant::now(), "the first at once");
     // The first load has not finished: busy.
     assert_eq!(every(&recording), SAMPLE_EVERY);
-    let loaded = Loaded { max_batch: 1, weights_bytes: 0, ngram: None };
+    let loaded =
+        Loaded { default_mtp_drafts: 2, max_batch: 1, weights_bytes: 0, ngram: None };
     board.loaded(loaded.clone());
     assert_eq!(every(&recording), SAMPLE_EVERY, "loaded");
     board.unloaded(StoreView::default());

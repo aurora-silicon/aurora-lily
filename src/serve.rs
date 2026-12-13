@@ -302,8 +302,8 @@ pub struct ServeOptions {
     pub ngram_preload: bool,
     /// Pin the preloaded table in memory (`mlock`).
     pub ngram_lock: bool,
-    /// Draft tokens per speculative step (0 disables the draft head).
-    pub mtp_drafts: usize,
+    /// Draft cap, chosen by the loaded model if omitted. Zero disables MTP.
+    pub mtp_drafts: Option<usize>,
     /// Optional DFlash2 parallel block-diffusion draft checkpoint directory
     /// (`--dflash2`; `LILY_DFLASH2` when `None`).
     pub dflash2: Option<std::path::PathBuf>,
@@ -1072,7 +1072,7 @@ impl<M: LanguageModel> Engine<M> {
                 ngram_checkpoint: options.ngram_checkpoint.clone(),
                 mmproj: options.mmproj.clone(),
                 dflash2: options.dflash2.clone(),
-                mtp_drafts: options.mtp_drafts,
+                mtp_drafts: options.mtp_drafts.unwrap_or(2),
                 vision: options.vision,
                 expert_slots: None,
                 expert_usage: None,
@@ -1107,7 +1107,9 @@ impl<M: LanguageModel> Engine<M> {
             options.max_batch,
             model.cache_budget_floor(),
         )?;
-        let drafts = options.mtp_drafts.min(model.max_drafts());
+        let default_mtp_drafts = model.default_mtp_drafts(&ctx);
+        let drafts =
+            options.mtp_drafts.unwrap_or(default_mtp_drafts).min(model.max_drafts());
         let requested_batch = options.max_batch.unwrap_or(DEFAULT_MAX_BATCH);
         let max_batch = requested_batch.clamp(1, model.max_batch_rows().max(1));
         if requested_batch > 1 && max_batch == 1 {
@@ -1497,6 +1499,7 @@ impl<M: LanguageModel> Engine<M> {
             _ => None,
         };
         board.loaded(dashboard::Loaded {
+            default_mtp_drafts,
             max_batch,
             weights_bytes: pin_bytes,
             ngram: model.ngram_table_bytes().map(|bytes| dashboard::NgramFacts {

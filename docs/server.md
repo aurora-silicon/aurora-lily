@@ -383,6 +383,17 @@ each request allocates (other sessions spill to the disk tier first). The n-gram
 the GPU allocated, cannot hold the table and a 12 GB reserve; `--ngram-lock`
 preloads regardless.
 
+### Speculative depth
+
+On Linux the server defaults to an adaptive cap of three native MTP drafts
+for fully resident Qwen4-35B-A3B GGUF with Q8_0 routed experts, Q8 KV,
+compatible 16×16 matrix kernels, and the wide verification window (at
+least 48 GiB of GPU working set). Other
+configurations, including DFlash2 and memory-limited loads, still default
+to two. An explicit `--mtp-drafts` takes precedence. Use `--mtp-drafts 2`
+for the previous cap or `--mtp-drafts 0` to disable drafting. ContextCopy
+can still propose longer verbatim matches within the verification window.
+
 ## Thinking
 
 Thinking is on by default. `reasoning_effort` (`none`, `low`, `medium`,

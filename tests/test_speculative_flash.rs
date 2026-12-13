@@ -78,6 +78,7 @@ fn qwen4_gguf_greedy_verify_matches_plain_decode() -> Result<()> {
         dir,
         &LoadOptions { mtp_drafts: 5, ..LoadOptions::default() },
     )?;
+    assert_eq!(model.default_mtp_drafts(&ctx), 3);
     let generator = Generator::from_model_dir(dir)?;
     let text = generator.tokenizer().encode(include_str!("../README.md"))?;
     let vocab = model.vocab_size() as u32;

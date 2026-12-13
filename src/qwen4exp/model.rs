@@ -8412,6 +8412,31 @@ impl LanguageModel for Qwen4ExpModel {
         scratch.sync.release()
     }
 
+    #[cfg(target_os = "linux")]
+    fn default_mtp_drafts(&self, ctx: &MetalContext) -> usize {
+        // The loader already reserves at least three neural drafts. Limit
+        // the higher cap to the wide, fully resident 35B Q8 configuration.
+        let native_q8 = ctx.matrix_units()
+            && self.config.hidden_size == 2048
+            && self.weights.layers.len() == 40
+            && self.weights.mtp.is_some()
+            && self.weights.dflash2.is_none()
+            && self.weights.expert_cache.is_none()
+            && self.weights.memory_limit.is_none()
+            && self.kv_format() == KvFormat::Q8
+            && self.verify_max_drafts == MAX_DRAFTS
+            && self.weights.layers.iter().all(|layer| {
+                let f = &layer.ffn;
+                [&f.expert_gate, &f.expert_up, &f.expert_down].iter().all(|w| {
+                    w.gguf().is_some_and(|g| {
+                        g.parts.len() == 1
+                            && g.parts[0].ty == crate::gguf::GgmlType::Q8_0
+                    })
+                })
+            });
+        if native_q8 { 3 } else { 2 }
+    }
+
     fn max_drafts(&self) -> usize {
         Qwen4ExpModel::max_drafts(self)
     }
