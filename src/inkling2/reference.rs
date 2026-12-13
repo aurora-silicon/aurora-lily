@@ -194,6 +194,29 @@ pub fn moe_route(
     (ids, weights)
 }
 
+/// Expert bucketing for the grouped MoE kernels: the indices of the routed
+/// entries `ids` (`rows * top_k`, entry `row * top_k + k`) grouped by expert
+/// `0..n_expert`, each expert's entries in entry order (a stable counting
+/// sort), and the tiles `[expert, start, count, 0]` of at most `tile` entries
+/// that cover each expert's group in turn.
+pub fn moe_bucket(
+    ids: &[u32],
+    n_expert: usize,
+    tile: usize,
+) -> (Vec<u32>, Vec<[u32; 4]>) {
+    let mut sorted = Vec::with_capacity(ids.len());
+    let mut tiles = Vec::new();
+    for e in 0..n_expert as u32 {
+        let start = sorted.len();
+        sorted.extend((0..ids.len() as u32).filter(|&i| ids[i as usize] == e));
+        let count = sorted.len() - start;
+        for off in (0..count).step_by(tile) {
+            tiles.push([e, (start + off) as u32, (count - off).min(tile) as u32, 0]);
+        }
+    }
+    (sorted, tiles)
+}
+
 /// Relative-position bias attention with zero attention sink (no RoPE):
 /// For a single query head `q` (`[head_dim]`) at position `pos_q` attending to
 /// `n_kv` keys/values at positions `pos_k[0..n_kv]`:
