@@ -20,9 +20,11 @@
 //! (`ctx_norm`, `markov_ctx_norm`), `mask_embd` repeated once per draft slot, the
 //! sliding window written as `window + 1` (llama.cpp's mask convention), and
 //! `hidden_out` folded into the target unembedding (`markov_w2 = unembed @ hidden_out`,
-//! `markov_w2.bias = unembed @ hidden_out.bias`). The fold changes only where the Markov
+//! `markov_w2.bias = unembed @ hidden_out.bias`). The fold moves where the Markov
 //! correction is added: `unembed(h + hidden_out(z) + b) = unembed(h) + markov_w2(z) +
-//! markov_w2.bias` (`MarkovOut`).
+//! markov_w2.bias` (`MarkovOut`), exactly for an unquantized unembedding. With lily's
+//! quantized heads the correction no longer passes through the head's quantization,
+//! which can move a near-tie draft token; verification is unaffected.
 
 use std::path::{Path, PathBuf};
 
@@ -192,8 +194,11 @@ impl DsparkConfig {
         let rope_theta = g.f32("dflash.rope.freq_base").unwrap_or(1_000_000.0);
         let rms_eps = g.f32("dflash.attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
         let block_size = g.u64("dflash.block_size").unwrap_or(8) as usize;
-        let window =
-            layout.window(g.u64("dflash.attention.sliding_window").unwrap_or(1024));
+        // The default is lily's window; only a stored value is in the layout's convention.
+        let window = g
+            .u64("dflash.attention.sliding_window")
+            .map(|w| layout.window(w))
+            .unwrap_or(1024);
         let final_logit_softcapping = g
             .f32("dflash.final_logit_softcapping")
             .unwrap_or(target.final_logit_softcapping);
@@ -255,6 +260,7 @@ impl DsparkConfig {
             final_logit_softcapping,
         };
         cfg.validate(target)?;
+        check_markov_tensors(g, layout, &cfg, target)?;
         Ok(cfg)
     }
 
@@ -397,10 +403,110 @@ impl DsparkConfig {
     }
 }
 
+/// The mainline layout's fusion row `row`: one per draft layer, then the Markov head's
+/// (the lily layout's last `dspark_fuse` row).
+fn mix_name(row: usize, n_layer: usize) -> String {
+    if row == n_layer {
+        "markov_ctx_mix.weight".to_string()
+    } else {
+        format!("blk.{row}.ctx_mix.weight")
+    }
+}
+
+/// Checks the tensors whose names, shapes or values differ between the layouts while
+/// `find_beside` chooses a file, so a file that `load` would refuse gets a "skipping"
+/// line and the next candidate is used instead of stopping the model load. Reads only
+/// the small mask and fusion tensors.
+fn check_markov_tensors(
+    g: &Gguf,
+    layout: GgufLayout,
+    cfg: &DsparkConfig,
+    target: &Config,
+) -> Result<()> {
+    let dims = |name: &str| -> Result<Vec<u64>> {
+        Ok(g.tensor(name)
+            .with_context(|| format!("DSpark missing {name}"))?
+            .dims
+            .clone())
+    };
+    let numel = |name: &str| -> Result<u64> { Ok(dims(name)?.iter().product()) };
+    let (r, h) = (cfg.markov_rank as u64, cfg.hidden as u64);
+    let (nt, vocab) = (cfg.target_layers.len(), target.vocab_unpadded as u64);
+
+    // The Markov head embeds the previous draft token with `markov_w1`; the embed
+    // kernel clamps the token id, so a short table would silently read a wrong row.
+    let w1 = dims("markov_w1.weight")?;
+    ensure!(
+        w1.len() == 2 && w1[1] >= vocab,
+        "DSpark markov_w1 is {w1:?}, expected [{r}, >= {vocab}]"
+    );
+    let jp = dims("joint_proj.weight")?;
+    ensure!(
+        jp == [2 * r + 2 * h, 3 * r],
+        "DSpark joint_proj is {jp:?}, expected [{}, {}] (state, w1, hidden, context)",
+        2 * r + 2 * h,
+        3 * r
+    );
+    ensure!(
+        numel("joint_proj.bias")? == 3 * r,
+        "DSpark joint_proj.bias is not [{}]",
+        3 * r
+    );
+    single_mask_row(read_f32_tensor(g, "mask_embd.weight")?, cfg.hidden)?;
+    let norm = layout.markov_ctx_norm_name();
+    ensure!(numel(norm)? == h, "DSpark {norm} is not [{h}]");
+    for il in 0..cfg.n_layer {
+        let name = format!("blk.{il}.{}", layout.ctx_norm_name());
+        ensure!(numel(&name)? == h, "DSpark {name} is not [{h}]");
+    }
+    match layout {
+        GgufLayout::Lily => {
+            let ho = dims("dspark_hidden_out.weight")?;
+            ensure!(
+                ho == [r, h],
+                "DSpark dspark_hidden_out is {ho:?}, expected [{r}, {h}]"
+            );
+            ensure!(
+                numel("dspark_hidden_out.bias")? == h,
+                "DSpark dspark_hidden_out.bias is not [{h}]"
+            );
+            let fuse = numel("dspark_fuse.weight")?;
+            let want = ((cfg.n_layer + 1) * nt) as u64;
+            ensure!(
+                fuse == want,
+                "DSpark dspark_fuse has {fuse} values, expected {want}"
+            );
+        }
+        GgufLayout::Mainline => {
+            // A reduced draft vocabulary (`d2t`) would need a scatter into the target
+            // rows; only the full unpadded vocabulary is implemented.
+            let w2 = dims("markov_w2.weight")?;
+            ensure!(
+                w2 == [r, vocab],
+                "DSpark markov_w2 is {w2:?}, expected [{r}, {vocab}] (a reduced draft \
+                 vocabulary is not supported)"
+            );
+            if g.tensor("markov_w2.bias").is_some() {
+                ensure!(
+                    numel("markov_w2.bias")? == vocab,
+                    "DSpark markov_w2.bias is not [{vocab}]"
+                );
+            }
+            for row in 0..=cfg.n_layer {
+                let name = mix_name(row, cfg.n_layer);
+                check_mix_row(&name, &read_f32_tensor(g, &name)?, nt)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Finds a DSpark drafter next to `model_path`:
 /// - For a native HF safetensors directory, looks for `mtp.safetensors` inside it.
-/// - For a GGUF file, looks for `dspark-Inkling-2-Mini-*.gguf` (preferring Q8_0 over BF16),
-///   in either GGUF layout (`GgufLayout`).
+/// - For a GGUF file, takes the smallest `dflash` GGUF in its folder or the `dspark/`
+///   subfolder that passes `DsparkConfig::from_gguf`, in either layout (`GgufLayout`):
+///   a Q8_0 drafter before a BF16 one, and the old-layout Q8_0 (0.40 GB) before the
+///   mainline Q8_0 (0.50 GB).
 pub fn find_beside(model_path: &Path, target: &Config) -> Result<Option<PathBuf>> {
     if model_path.is_dir() {
         let mtp = model_path.join("mtp.safetensors");
@@ -409,11 +515,11 @@ pub fn find_beside(model_path: &Path, target: &Config) -> Result<Option<PathBuf>
         }
         return Ok(None);
     }
-    let Some(dir) = model_path.parent() else {
+    let Some(dirs) = beside_dirs(model_path) else {
         return Ok(None);
     };
     let mut candidates = Vec::new();
-    for search_dir in [dir.to_path_buf(), dir.join("dspark")] {
+    for search_dir in dirs {
         let Ok(entries) = std::fs::read_dir(&search_dir) else {
             continue;
         };
@@ -441,6 +547,14 @@ pub fn find_beside(model_path: &Path, target: &Config) -> Result<Option<PathBuf>
     }
     candidates.sort_by_key(|(_, sz)| *sz);
     Ok(candidates.into_iter().next().map(|(p, _)| p))
+}
+
+/// The folders `find_beside` searches: the model's folder and its `dspark/` subfolder.
+/// A bare file name has an empty `parent()`, which `read_dir` refuses: use `.`.
+fn beside_dirs(model_path: &Path) -> Option<[PathBuf; 2]> {
+    let dir = model_path.parent()?;
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    Some([dir.to_path_buf(), dir.join("dspark")])
 }
 
 /// One DFlare draft layer's weights (100% GPU weights + GPU norms).
@@ -517,8 +631,9 @@ pub(super) enum MarkovOut {
     Hidden { w: QWeight, b: Tensor },
     /// Mainline layout: `logits = unembed(h) + markov_w2(z) + b` over the unpadded
     /// vocabulary. `logits` is the `[vocab_unpadded]` scratch for `markov_w2(z)`.
-    /// One BF16 `[vocab, rank]` GEMV more per draft slot than `Hidden`
-    /// (102 MB at rank 256), the price of the fold.
+    /// Costs one `[vocab, rank]` GEMV more per draft slot than `Hidden` (102 MB of
+    /// BF16 at rank 256), and the unembedding cannot use the fused
+    /// `draft_head_*_argmax` kernels of Q4_0 and Q2_K heads.
     Vocab { w: QWeight, b: Tensor, logits: Tensor },
 }
 
@@ -633,14 +748,8 @@ impl Inkling2Dspark {
         let markov_w1 = mapped.q("markov_w1.weight")?;
         let joint_proj = mapped.q("joint_proj.weight")?;
         let joint_proj_b = load_f32_gpu(ctx, &g, "joint_proj.bias")?;
-        ensure!(
-            joint_proj.cols == 2 * rank + 2 * h && joint_proj.rows == 3 * rank,
-            "DSpark joint_proj is [{}, {}], expected [{}, {}] (state, w1, hidden, context)",
-            joint_proj.rows,
-            joint_proj.cols,
-            3 * rank,
-            2 * rank + 2 * h
-        );
+        // Shapes and the mask and fusion values were checked by `from_gguf`
+        // (`check_markov_tensors`) before `find_beside` chose this file.
         let markov_out = match layout {
             GgufLayout::Lily => MarkovOut::Hidden {
                 w: mapped.q("dspark_hidden_out.weight")?,
@@ -648,25 +757,11 @@ impl Inkling2Dspark {
             },
             GgufLayout::Mainline => {
                 let w = mapped.q("markov_w2.weight")?;
-                // A reduced draft vocabulary (`d2t`) would need a scatter into the
-                // target rows; only the full unpadded vocabulary is implemented.
-                ensure!(
-                    w.cols == rank && w.rows == target.vocab_unpadded,
-                    "DSpark markov_w2 is [{}, {}], expected [{}, {rank}]",
-                    w.rows,
-                    w.cols,
-                    target.vocab_unpadded
-                );
                 let b = if g.tensor("markov_w2.bias").is_some() {
                     read_f32_tensor(&g, "markov_w2.bias")?
                 } else {
                     vec![0.0; w.rows]
                 };
-                ensure!(
-                    b.len() == w.rows,
-                    "DSpark markov_w2.bias has {} values",
-                    b.len()
-                );
                 let b = Tensor::from_f32(ctx, &b, &[w.rows])?;
                 let logits = Tensor::zeros(ctx, &[w.rows], DType::F32)?;
                 MarkovOut::Vocab { w, b, logits }
@@ -676,28 +771,13 @@ impl Inkling2Dspark {
         let nt = cfg.target_layers.len();
         let fuse_flat = match layout {
             GgufLayout::Lily => {
-                let fuse_raw = read_f32_tensor(&g, "dspark_fuse.weight")?;
-                ensure!(
-                    fuse_raw.len() == (cfg.n_layer + 1) * nt,
-                    "dspark_fuse.weight len {} != {}*{nt}",
-                    fuse_raw.len(),
-                    cfg.n_layer + 1
-                );
-                softmax_rows(&fuse_raw, nt)
+                softmax_rows(&read_f32_tensor(&g, "dspark_fuse.weight")?, nt)
             }
             GgufLayout::Mainline => {
-                // Already softmaxed by the converter: one row per draft layer, then
-                // the Markov head's row (the lily layout's last `dspark_fuse` row).
+                // Already softmaxed by the converter (`mix_name`).
                 let mut flat = Vec::with_capacity((cfg.n_layer + 1) * nt);
                 for row in 0..=cfg.n_layer {
-                    let name = if row == cfg.n_layer {
-                        "markov_ctx_mix.weight".to_string()
-                    } else {
-                        format!("blk.{row}.ctx_mix.weight")
-                    };
-                    let w = read_f32_tensor(&g, &name)?;
-                    check_mix_row(&name, &w, nt)?;
-                    flat.extend_from_slice(&w);
+                    flat.extend(read_f32_tensor(&g, &mix_name(row, cfg.n_layer))?);
                 }
                 flat
             }
@@ -827,6 +907,34 @@ impl Inkling2Dspark {
         } else {
             k::gemm(ctx, pass, w, x, y, rows)
         }
+    }
+
+    /// One mainline draft slot's head: `unembed(h)` into `logits_raw` and
+    /// `markov_w2(z)` into `markov`, their sum with the bias in place over the first
+    /// `vocab` entries of `logits_raw`, then the greedy argmax into `out_tok`.
+    #[allow(clippy::too_many_arguments)]
+    fn vocab_head(
+        ctx: &MetalContext,
+        pass: &crate::metal::ComputePass<'_>,
+        unembed: &QWeight,
+        h: &Tensor,
+        w2: &QWeight,
+        b: &Tensor,
+        z: &Tensor,
+        markov: &Tensor,
+        logits_raw: &Tensor,
+        vocab: usize,
+        sampler: &SamplerScratch,
+        out_tok: &Tensor,
+    ) -> Result<()> {
+        // unembed(h) and markov_w2(z) are independent: one stage, then the sum.
+        Self::dispatch_linear(ctx, pass, unembed, h, logits_raw, 1)?;
+        Self::dispatch_linear(ctx, pass, w2, z, markov, 1)?;
+        pass.memory_barrier()?;
+        let logits = logits_raw.view(0, &[vocab])?;
+        ik::add3(ctx, pass, &logits, markov, b, &logits, vocab)?;
+        pass.memory_barrier()?;
+        sample_f32(ctx, pass, &logits, sampler, &SamplingParams::greedy(), 0, out_tok)
     }
 
     fn dispatch_linear2(
@@ -1509,35 +1617,18 @@ impl Inkling2Dspark {
             }
 
             if let MarkovOut::Vocab { w, b, logits } = &self.markov_out {
-                // unembed(h) and markov_w2(z) are independent: one stage, then the sum
-                // over the unpadded vocabulary in place and the greedy argmax.
-                Self::dispatch_linear(
+                Self::vocab_head(
                     ctx,
                     pass,
                     target_output,
                     &h_slot,
-                    &sc.logits_raw,
-                    1,
-                )?;
-                Self::dispatch_linear(ctx, pass, w, &sc.latent, logits, 1)?;
-                pass.memory_barrier()?;
-                ik::add3(
-                    ctx,
-                    pass,
-                    &logits_unpadded,
-                    logits,
+                    w,
                     b,
-                    &logits_unpadded,
+                    &sc.latent,
+                    logits,
+                    &sc.logits_raw,
                     vocab_unpadded,
-                )?;
-                pass.memory_barrier()?;
-                sample_f32(
-                    ctx,
-                    pass,
-                    &logits_unpadded,
                     &sc.sampler,
-                    &greedy,
-                    0,
                     &out_tok_v,
                 )?;
             } else if target_output.ty == crate::gguf::GgmlType::Q4_0
@@ -1580,15 +1671,7 @@ impl Inkling2Dspark {
                     1,
                 )?;
                 pass.memory_barrier()?;
-                sample_f32(
-                    ctx,
-                    pass,
-                    &logits_unpadded,
-                    &sc.sampler,
-                    &greedy,
-                    0,
-                    &out_tok_v,
-                )?;
+                sample_f32(ctx, pass, &logits_unpadded, &sc.sampler, &greedy, 0, &out_tok_v)?;
             }
             if slot + 1 < block {
                 pass.memory_barrier()?;
