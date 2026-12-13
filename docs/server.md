@@ -411,13 +411,16 @@ propose longer verbatim matches within the verification window.
 Where the model's verify pass can take a step without drafts and keep the
 drafter's context (Inkling 2 with DSpark), the adaptive depth can also drop
 to zero: plain one-row steps, when the measured step times say drafting at
-the current acceptance emits fewer tokens per second. A plain step measures
-no acceptance, so after 16 plain steps it drafts again for four steps; each
-such probe that ends back at zero doubles the interval, up to 128 steps.
-On a base M5 MacBook Air with Inkling 2 Mini, a plain step costs 30 ms
-and a step with three drafts 68 ms (`lily-inkling2 profile`, 2026-12-14);
-one draft at about 43 ms then loses below an acceptance of about 0.4. Where an extra verify row costs little, plain
-steps never win and the depth stays between one and the ceiling.
+the current acceptance emits fewer tokens per second, both by the depth
+choice's acceptance estimate and by a slower one. A plain step measures no
+acceptance, so after 16 plain steps it drafts again for four steps; each
+such probe that ends back at zero doubles the interval, up to 64 steps. On
+a base M5 MacBook Air with Inkling 2 Mini, served steps took 32.4 ms plain,
+47.5 ms with one draft and 57.7 ms with two (2026-12-14), so one draft
+loses below an acceptance of about 0.47. Where an extra verify row costs
+little, a plain step can win only a near-tie within the timing noise. Plain
+steps need a ceiling of two drafts or more: at `--mtp-drafts 1` the depth
+does not adapt.
 
 ## Thinking
 

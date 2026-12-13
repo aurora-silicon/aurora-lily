@@ -31,13 +31,28 @@ pub fn context_copy_env() -> bool {
         .is_ok_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "OFF" | "FALSE"))
 }
 
-/// Plain steps between two probes of drafting at the start of a plain stretch.
+/// Plain steps between two probes of drafting at the start of a plain stretch,
+/// and the fewest timed plain steps before their measured cost may end one.
 const PLAIN_INTERVAL_MIN: usize = 16;
-/// The longest interval: each probe that ends back at depth 0 doubles it.
-const PLAIN_INTERVAL_MAX: usize = 128;
-/// Drafting steps a probe takes before depth 0 may be chosen again: enough for
-/// the acceptance estimate, frozen during plain steps, to follow the text.
+/// The longest interval: each probe that ends back at depth 0 doubles it. A
+/// stretch cannot see the text turn predictable before its probe, so this caps
+/// what such a turn costs. In simulations with the base M5's step times
+/// (`tests/unit/spec_control.rs`), the 300 steps after a turn from an
+/// acceptance of 0.15 to 0.85 lost 1.2% in the median with 64 and 3.9% with
+/// 128, which gained one point on the low-acceptance text.
+const PLAIN_INTERVAL_MAX: usize = 64;
+/// Drafting steps a probe takes before depth 0 may be chosen again.
 const PROBE_STEPS: usize = 4;
+/// Weight, in trials, the frozen acceptance estimate keeps when a probe
+/// starts, so that the probe's own steps decide: at the full weight (about six
+/// trials) four steps moved the estimate only half way to the new text.
+const PROBE_PRIOR_TRIALS: f64 = 2.0;
+/// Decay of the slow acceptance estimate that must also favour depth 0 before
+/// a plain stretch starts. A stretch lasts at least [`PLAIN_INTERVAL_MIN`]
+/// steps, so it is decided over a similar window (about 33 trials) rather than
+/// the six or so of the depth choice: alone, that one's chance dips cost 2.8%
+/// at an acceptance of 0.6 in the same simulations with 4% timing noise.
+const LONG_DECAY: f64 = 0.97;
 
 /// Per-sequence cost-aware adaptive draft-depth controller.
 ///
@@ -54,17 +69,19 @@ const PROBE_STEPS: usize = 4;
 /// immediately.
 ///
 /// With plain steps allowed, depth 0 competes on the same expected-TPS terms
-/// (one token per plain step) and must beat every drafting depth by the 2%
-/// margin; once there, a measured plain step that drafting beats ends it. Its
-/// cost is the measured plain step once there is one, and before that a linear
-/// extrapolation from the two lowest measured depths. Going from depth 0 to 1
-/// also adds the drafter's own pass, which the extrapolation leaves in, so it
-/// lies above the real plain step. Where an extra verify row costs 5% of a
-/// step, depth 0 would need an acceptance below 0.032, under the estimate's
-/// 0.05 floor, so such a GPU never takes a plain step. A plain step measures
-/// no acceptance: after [`PLAIN_INTERVAL_MIN`] plain steps the controller
-/// drafts again for [`PROBE_STEPS`] steps, and each probe that ends back at 0
-/// doubles the interval, up to [`PLAIN_INTERVAL_MAX`].
+/// (one token per plain step). It must beat every drafting depth by the 2%
+/// margin under both the acceptance estimate and a slower one
+/// ([`LONG_DECAY`]). Its cost is the measured plain step once there is one,
+/// and before that the line through the two lowest measured depths continued
+/// to depth 0, but no less than the lower depth's time per verify row. Where
+/// an extra verify row costs 5% of a step, depth 0 wins only below an
+/// acceptance of about 0.03, where the two are within the timing noise; with
+/// exact timings the estimate's 0.05 floor keeps it out altogether. A plain
+/// step measures no acceptance: after [`PLAIN_INTERVAL_MIN`] plain steps the
+/// controller drafts again for [`PROBE_STEPS`] steps, and each probe that ends
+/// back at 0 doubles the interval, up to [`PLAIN_INTERVAL_MAX`]. A stretch
+/// also ends once its measured plain steps, at least [`PLAIN_INTERVAL_MIN`]
+/// of them, are slower than drafting by the margin.
 #[derive(Clone, Debug)]
 pub struct AdaptiveDepth {
     enabled: bool,
@@ -84,6 +101,11 @@ pub struct AdaptiveDepth {
     mtp_alpha: f64,
     mtp_ewma_acc: f64,
     mtp_ewma_trials: f64,
+    /// A slower acceptance estimate over the same steps as `alpha`
+    /// ([`LONG_DECAY`]), which must also favour depth 0 before a plain stretch.
+    long_alpha: f64,
+    long_ewma_acc: f64,
+    long_ewma_trials: f64,
     step_ms: Vec<Option<f64>>,
     /// Marginal fractional cost per additional draft token relative to a
     /// 1-draft step, refined online as multiple depths are observed.
@@ -122,6 +144,9 @@ impl AdaptiveDepth {
             mtp_alpha: 0.78,
             mtp_ewma_acc: 3.12,
             mtp_ewma_trials: 4.0,
+            long_alpha: 0.78,
+            long_ewma_acc: 3.12,
+            long_ewma_trials: 4.0,
             step_ms: vec![None; max_drafts + 1],
             slope: 0.12,
             steps_since_change: 0,
@@ -178,7 +203,9 @@ impl AdaptiveDepth {
     }
 
     /// Estimated wall-clock step time (ms) at depth `k`, using the measured
-    /// EWMA if available or scaling from the nearest measured depth via `slope`.
+    /// EWMA if available or scaling from the nearest measured drafting depth via
+    /// `slope`; depth 0 (a plain step) uses [`Self::plain_ms`] and is infinite
+    /// before two drafting depths have been timed.
     pub fn estimated_ms(&self, k: usize) -> f64 {
         if let Some(Some(ms)) = self.step_ms.get(k) {
             return *ms;
@@ -206,8 +233,10 @@ impl AdaptiveDepth {
     }
 
     /// Estimated plain step time (ms): the measured one, else the line through
-    /// the two lowest measured drafting depths continued to depth 0. `None`
-    /// before two drafting depths have been timed.
+    /// the two lowest measured drafting depths continued to depth 0, but no
+    /// less than the lower depth's time per verify row (a cold first sample
+    /// can tilt the line toward zero). `None` before two drafting depths have
+    /// been timed.
     fn plain_ms(&self) -> Option<f64> {
         if let Some(ms) = self.step_ms[0] {
             return Some(ms);
@@ -221,12 +250,25 @@ impl AdaptiveDepth {
         let (k1, t1) = measured.next()?;
         let (k2, t2) = measured.next()?;
         let per_draft = (t2 - t1) / (k2 - k1);
-        Some((t1 - k1 * per_draft).max(0.05))
+        Some((t1 - k1 * per_draft).max(t1 / (k1 + 1.0)))
     }
 
     /// Expected tokens per millisecond at depth `k` (one token per plain step).
     fn expected_tps(&self, k: usize) -> f64 {
-        Self::expected_tokens(k, self.alpha) / self.estimated_ms(k)
+        self.expected_tps_at(k, self.alpha)
+    }
+
+    /// Expected tokens per millisecond at depth `k` for acceptance `alpha`.
+    fn expected_tps_at(&self, k: usize, alpha: f64) -> f64 {
+        Self::expected_tokens(k, alpha) / self.estimated_ms(k)
+    }
+
+    /// The best expected tokens per millisecond of any drafting depth under
+    /// either acceptance estimate.
+    fn drafting_tps(&self) -> f64 {
+        (self.min_drafts..=self.max_drafts)
+            .flat_map(|k| [self.expected_tps(k), self.expected_tps_at(k, self.long_alpha)])
+            .fold(0.0, f64::max)
     }
 
     /// Records one completed speculative step (`proposed` drafts verified,
@@ -256,8 +298,24 @@ impl AdaptiveDepth {
         if proposed == 0 {
             return;
         }
+        self.update_acceptance(proposed, accepted, from_copy);
+    }
+
+    /// Updates the acceptance estimates for one step of `proposed` drafts with
+    /// `accepted` confirmed and returns both clamped to `max_drafts`.
+    fn update_acceptance(
+        &mut self,
+        proposed: usize,
+        accepted: usize,
+        from_copy: bool,
+    ) -> (usize, usize) {
         let proposed_clamped = proposed.min(self.max_drafts);
         let accepted = accepted.min(proposed_clamped);
+        // Exact truncated-geometric MLE (Wald's identity): every conditionally
+        // tested position is an independent Bernoulli(alpha) trial (`accepted +
+        // 1` trials on a rejection, `proposed_clamped` trials on a full-chain
+        // acceptance), so `ewma_acc / ewma_trials` converges unbiasedly to true
+        // `alpha` at any k.
         let trials = if accepted < proposed_clamped {
             (accepted + 1) as f64
         } else {
@@ -267,11 +325,31 @@ impl AdaptiveDepth {
         self.ewma_acc = DECAY * self.ewma_acc + accepted as f64;
         self.ewma_trials = DECAY * self.ewma_trials + trials;
         self.alpha = (self.ewma_acc / self.ewma_trials.max(1e-6)).clamp(0.05, 0.99);
+        self.long_ewma_acc = LONG_DECAY * self.long_ewma_acc + accepted as f64;
+        self.long_ewma_trials = LONG_DECAY * self.long_ewma_trials + trials;
+        self.long_alpha =
+            (self.long_ewma_acc / self.long_ewma_trials.max(1e-6)).clamp(0.05, 0.99);
         if !from_copy {
             self.mtp_ewma_acc = DECAY * self.mtp_ewma_acc + accepted as f64;
             self.mtp_ewma_trials = DECAY * self.mtp_ewma_trials + trials;
             self.mtp_alpha =
                 (self.mtp_ewma_acc / self.mtp_ewma_trials.max(1e-6)).clamp(0.05, 0.99);
+        }
+        (proposed_clamped, accepted)
+    }
+
+    /// Folds one step time into the EWMA of depth `k` (ignoring outliers above
+    /// 4x the estimate).
+    fn record_ms(&mut self, k: usize, step_ms: f64) {
+        if step_ms.is_finite() && step_ms > 0.01 {
+            let slot = &mut self.step_ms[k];
+            match slot {
+                Some(prev) => {
+                    let clamped = step_ms.min(*prev * 4.0);
+                    *prev = 0.75 * *prev + 0.25 * clamped;
+                }
+                None => *slot = Some(step_ms),
+            }
         }
     }
 
@@ -292,29 +370,9 @@ impl AdaptiveDepth {
             }
             return self.current;
         }
-        let proposed_clamped = proposed.min(self.max_drafts);
-        let accepted = accepted.min(proposed_clamped);
-
-        // 1. Update per-token geometric acceptance via exact truncated-geometric
-        // MLE (Wald's identity): every conditionally tested position is an
-        // independent Bernoulli(alpha) trial (`accepted + 1` trials on a
-        // rejection, `proposed_clamped` trials on a full-chain acceptance), so
-        // `ewma_acc / ewma_trials` converges unbiasedly to true `alpha` at any k.
-        let trials = if accepted < proposed_clamped {
-            (accepted + 1) as f64
-        } else {
-            proposed_clamped as f64
-        };
-        const DECAY: f64 = 0.84;
-        self.ewma_acc = DECAY * self.ewma_acc + accepted as f64;
-        self.ewma_trials = DECAY * self.ewma_trials + trials;
-        self.alpha = (self.ewma_acc / self.ewma_trials.max(1e-6)).clamp(0.05, 0.99);
-        if !from_copy {
-            self.mtp_ewma_acc = DECAY * self.mtp_ewma_acc + accepted as f64;
-            self.mtp_ewma_trials = DECAY * self.mtp_ewma_trials + trials;
-            self.mtp_alpha =
-                (self.mtp_ewma_acc / self.mtp_ewma_trials.max(1e-6)).clamp(0.05, 0.99);
-        }
+        // 1. Update per-token geometric acceptance.
+        let (proposed_clamped, accepted) =
+            self.update_acceptance(proposed, accepted, from_copy);
 
         if !self.enabled {
             return self.current;
@@ -322,14 +380,7 @@ impl AdaptiveDepth {
 
         // 2. Update per-depth step latency EWMA (ignoring outliers > 4x anchor).
         if step_ms.is_finite() && step_ms > 0.01 {
-            let slot = &mut self.step_ms[proposed_clamped];
-            match slot {
-                Some(prev) => {
-                    let clamped = step_ms.min(*prev * 4.0);
-                    *prev = 0.75 * *prev + 0.25 * clamped;
-                }
-                None => *slot = Some(step_ms),
-            }
+            self.record_ms(proposed_clamped, step_ms);
             self.update_slope();
         }
 
@@ -380,7 +431,7 @@ impl AdaptiveDepth {
 
         // 4. Pick the depth maximizing expected tokens per second. Depth 0, when
         // plain steps are allowed and no probe is running, must beat every
-        // drafting depth by the same 2% margin.
+        // drafting depth by the same 2% margin under both acceptance estimates.
         let mut best_k = self.current;
         let cur_tps = self.expected_tps(self.current);
         let mut best_tps = cur_tps;
@@ -393,7 +444,7 @@ impl AdaptiveDepth {
         }
         if self.plain && self.probe_left == 0 {
             let plain_tps = self.expected_tps(0);
-            if plain_tps > best_tps * 1.02 {
+            if plain_tps > best_tps.max(self.drafting_tps()) * 1.02 {
                 best_tps = plain_tps;
                 best_k = 0;
             }
@@ -419,37 +470,38 @@ impl AdaptiveDepth {
         self.current
     }
 
-    /// One plain step at depth 0: times it, returns to drafting at once if the
-    /// measured step makes drafting faster after all, and otherwise starts a
-    /// probe after the interval.
+    /// One plain step at depth 0: times it and starts a probe after the
+    /// interval, or once at least [`PLAIN_INTERVAL_MIN`] measured plain steps
+    /// make drafting faster by the margin after all (one slow first step must
+    /// not end plain steps for the rest of the request).
     fn observe_plain(&mut self, step_ms: f64) {
-        if step_ms.is_finite() && step_ms > 0.01 {
-            let slot = &mut self.step_ms[0];
-            match slot {
-                Some(prev) => {
-                    let clamped = step_ms.min(*prev * 4.0);
-                    *prev = 0.75 * *prev + 0.25 * clamped;
-                }
-                None => *slot = Some(step_ms),
-            }
-        }
+        self.record_ms(0, step_ms);
         self.plain_steps += 1;
-        let plain_tps = self.expected_tps(0);
-        let drafting_tps = (self.min_drafts..=self.max_drafts)
-            .map(|k| self.expected_tps(k))
-            .fold(0.0, f64::max);
-        if drafting_tps > plain_tps {
+        let slower = self.plain_steps >= PLAIN_INTERVAL_MIN
+            && self.drafting_tps() > self.expected_tps(0) * 1.02;
+        if slower {
             self.plain_interval = PLAIN_INTERVAL_MIN;
         } else if self.plain_steps < self.plain_interval {
             return;
         } else {
             self.plain_interval = (self.plain_interval * 2).min(PLAIN_INTERVAL_MAX);
         }
-        self.current = 1;
+        self.current = self.min_drafts;
         self.probe_left = PROBE_STEPS;
         self.steps_since_change = 0;
         self.zero_streak = 0;
         self.full_streak = 0;
+        // Let the probe's own steps decide: keep the frozen estimates' value
+        // but only a weight of `PROBE_PRIOR_TRIALS` trials.
+        for (acc, trials) in [
+            (&mut self.ewma_acc, &mut self.ewma_trials),
+            (&mut self.mtp_ewma_acc, &mut self.mtp_ewma_trials),
+        ] {
+            if *trials > PROBE_PRIOR_TRIALS {
+                *acc *= PROBE_PRIOR_TRIALS / *trials;
+                *trials = PROBE_PRIOR_TRIALS;
+            }
+        }
     }
 
     fn update_slope(&mut self) {

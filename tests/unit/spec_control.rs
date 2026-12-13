@@ -211,31 +211,90 @@ fn next_unit(x: &mut u64) -> f64 {
     (*x >> 11) as f64 / (1u64 << 53) as f64
 }
 
+/// Seeds for the simulations, spread over the state space (the first draws
+/// from a small seed are all near zero).
+fn seeds(n: u64) -> impl Iterator<Item = u64> {
+    (1..=n).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+/// The depth, tokens and milliseconds of every simulated step.
+struct Run {
+    depths: Vec<usize>,
+    tokens: Vec<f64>,
+    ms: Vec<f64>,
+}
+
+impl Run {
+    /// Tokens per millisecond over `steps`.
+    fn rate(&self, steps: std::ops::Range<usize>) -> f64 {
+        self.tokens[steps.clone()].iter().sum::<f64>() / self.ms[steps].iter().sum::<f64>()
+    }
+
+    /// The share of `steps` that were plain.
+    fn plain_share(&self, steps: std::ops::Range<usize>) -> f64 {
+        let n = steps.len() as f64;
+        self.depths[steps].iter().filter(|&&k| k == 0).count() as f64 / n
+    }
+}
+
 /// Runs `steps` steps of `ctrl`: each draft is accepted with probability
 /// `p(step)` until the first miss, and a step at depth `k` takes `ms(k)`.
-/// Returns the tokens emitted, the milliseconds spent and the depth of every
-/// step.
 fn simulate(
     ctrl: &mut AdaptiveDepth,
     steps: usize,
     seed: u64,
     p: impl Fn(usize) -> f64,
-    ms: impl Fn(usize) -> f64,
-) -> (f64, f64, Vec<usize>) {
-    let (mut x, mut tokens, mut total) = (seed, 0.0, 0.0);
-    let mut depths = Vec::with_capacity(steps);
+    mut ms: impl FnMut(usize) -> f64,
+) -> Run {
+    let mut x = seed;
+    let mut run = Run { depths: vec![], tokens: vec![], ms: vec![] };
     for step in 0..steps {
         let k = ctrl.depth();
-        depths.push(k);
         let mut accepted = 0;
         while accepted < k && next_unit(&mut x) < p(step) {
             accepted += 1;
         }
-        tokens += (accepted + 1) as f64;
-        total += ms(k);
-        ctrl.observe(k, accepted, ms(k));
+        let t = ms(k);
+        run.depths.push(k);
+        run.tokens.push((accepted + 1) as f64);
+        run.ms.push(t);
+        ctrl.observe(k, accepted, t);
     }
-    (tokens, total, depths)
+    run
+}
+
+/// Step times `ms(k)` with uniform noise of up to `spread` (a fraction) either
+/// way, from a stream of their own so the acceptance draws stay `seed`'s.
+fn noisy(ms: impl Fn(usize) -> f64, seed: u64, spread: f64) -> impl FnMut(usize) -> f64 {
+    let mut x = seed ^ 0xD1B5_4A32_D192_ED03;
+    move |k| ms(k) * (1.0 + spread * (2.0 * next_unit(&mut x) - 1.0))
+}
+
+/// For each of `n` seeds, sorted: tokens per millisecond with plain steps
+/// allowed over tokens per millisecond without, at ceiling `max`.
+fn plain_gains(
+    n: u64,
+    max: usize,
+    steps: usize,
+    p: impl Fn(usize) -> f64 + Copy,
+    ms: impl Fn(usize) -> f64 + Copy,
+    spread: f64,
+) -> Vec<f64> {
+    let mut gains: Vec<f64> = seeds(n)
+        .map(|seed| {
+            let mut without = AdaptiveDepth::new(max, true);
+            let mut with = AdaptiveDepth::new(max, true).with_plain_steps(true);
+            let a = simulate(&mut without, steps, seed, p, noisy(ms, seed, spread));
+            let b = simulate(&mut with, steps, seed, p, noisy(ms, seed, spread));
+            b.rate(0..steps) / a.rate(0..steps)
+        })
+        .collect();
+    gains.sort_by(f64::total_cmp);
+    gains
+}
+
+fn median(sorted: &[f64]) -> f64 {
+    sorted[sorted.len() / 2]
 }
 
 /// Step times on a GPU where an extra verify row costs 5% of a step (plain
@@ -244,13 +303,12 @@ fn cheap_rows_ms(k: usize) -> f64 {
     10.0 * (0.95 + 0.05 * k as f64)
 }
 
-/// Step times on a base M5 (G17G) with Inkling 2 Mini UD-Q2_K_XL and its
-/// mainline DSpark drafter: `lily-inkling2 profile` measured a plain one-row
-/// step at 30.3 ms and a step with three drafts (four verify rows, DSpark
-/// inject and propose) at 68.1 ms on 2026-12-14; one and two drafts are
-/// interpolated between them.
+/// Step times at depths 0 to 3 on a base M5 (G17G) with Inkling 2 Mini
+/// UD-Q2_K_XL and its mainline DSpark drafter: served, with the depth pinned
+/// by an experiment-only build and context copies off, decode time over steps,
+/// the median over seven requests (2026-12-14).
 fn base_m5_ms(k: usize) -> f64 {
-    [30.3, 42.9, 55.5, 68.1][k.min(3)]
+    [32.4, 47.5, 57.7, 72.8][k.min(3)]
 }
 
 #[test]
@@ -259,62 +317,105 @@ fn plain_steps_change_nothing_where_extra_rows_are_cheap() {
     // drafts almost never match, so the acceptance estimate reaches its floor.
     let p = |step: usize| if (step / 200).is_multiple_of(2) { 0.8 } else { 0.01 };
     for max in [2, 3, 7] {
-        let mut without = AdaptiveDepth::new(max, true);
-        let mut with = AdaptiveDepth::new(max, true).with_plain_steps(true);
-        let (_, _, a) = simulate(&mut without, 2000, 7, p, cheap_rows_ms);
-        let (_, _, b) = simulate(&mut with, 2000, 7, p, cheap_rows_ms);
-        assert_eq!(a, b, "max {max}: allowing plain steps changed the depths");
-        assert!(b.iter().all(|&k| k >= 1), "max {max}: a plain step was taken");
+        for seed in seeds(20) {
+            let mut without = AdaptiveDepth::new(max, true);
+            let mut with = AdaptiveDepth::new(max, true).with_plain_steps(true);
+            let a = simulate(&mut without, 2000, seed, p, cheap_rows_ms);
+            let b = simulate(&mut with, 2000, seed, p, cheap_rows_ms);
+            assert_eq!(a.depths, b.depths, "max {max}: allowing plain steps changed the depths");
+        }
     }
+    // With noisy step times a plain step can win a near-tie, at no real cost.
+    let gains = plain_gains(20, 3, 2000, p, cheap_rows_ms, 0.03);
+    eprintln!("cheap rows, 3% noise: gain min {:.4} median {:.4}", gains[0], median(&gains));
+    assert!(median(&gains) > 0.995 && gains[0] > 0.97, "{gains:?}");
 }
 
 #[test]
 fn plain_steps_win_low_acceptance_where_verify_rows_are_expensive() {
-    // Acceptance 0.19, as on low-acceptance prose with DSpark: one draft
-    // emits 1.19 tokens in 42.9 ms, a plain step 1 token in 30.3 ms.
-    let p = |_: usize| 0.19;
-    let mut without = AdaptiveDepth::new(2, true);
-    let mut with = AdaptiveDepth::new(2, true).with_plain_steps(true);
-    let (t0, ms0, _) = simulate(&mut without, 3000, 11, p, base_m5_ms);
-    let (t1, ms1, depths) = simulate(&mut with, 3000, 11, p, base_m5_ms);
-    let (before, after) = (t0 / ms0, t1 / ms1);
-    let plain = depths.iter().filter(|&&k| k == 0).count();
-    assert!(
-        after > before * 1.15,
-        "tokens/s {:.2} with plain steps against {:.2} without",
-        after * 1e3,
-        before * 1e3
-    );
-    // Probes are bounded: at most 4 drafting steps per 16 to 128 plain ones.
-    assert!(plain * 10 > depths.len() * 9, "{plain} plain steps of {}", depths.len());
+    // Acceptance 0.19, as on low-acceptance prose with DSpark.
+    for (max, spread) in [(2, 0.0), (3, 0.0), (2, 0.04)] {
+        let gains = plain_gains(20, max, 3000, |_| 0.19, base_m5_ms, spread);
+        eprintln!(
+            "max {max}, noise {spread}: gain min {:.3} median {:.3}",
+            gains[0],
+            median(&gains)
+        );
+        assert!(gains[0] > 1.15, "max {max}, noise {spread}: {gains:?}");
+    }
+    // Probes are bounded: 4 drafting steps per 16 to 64 plain ones.
+    for seed in seeds(20) {
+        let mut ctrl = AdaptiveDepth::new(2, true).with_plain_steps(true);
+        let run = simulate(&mut ctrl, 3000, seed, |_| 0.19, base_m5_ms);
+        assert!(run.plain_share(0..3000) > 0.85, "{}", run.plain_share(0..3000));
+    }
+}
+
+#[test]
+fn plain_steps_cost_nothing_at_middle_acceptance() {
+    // Where drafting wins, chance dips of the acceptance estimate must not
+    // start plain stretches (the slow estimate has to agree).
+    for p in [0.4, 0.6, 0.85] {
+        let gains = plain_gains(20, 2, 2000, move |_| p, base_m5_ms, 0.04);
+        eprintln!("acceptance {p}: gain min {:.4} median {:.4}", gains[0], median(&gains));
+        assert!(gains[0] > 0.98, "acceptance {p}: {gains:?}");
+    }
 }
 
 #[test]
 fn plain_steps_return_to_drafting_when_the_text_turns_predictable() {
     // 600 steps at acceptance 0.15, then predictable text at 0.85.
     let p = |step: usize| if step < 600 { 0.15 } else { 0.85 };
-    let mut ctrl = AdaptiveDepth::new(3, true).with_plain_steps(true);
-    let (_, _, depths) = simulate(&mut ctrl, 900, 3, p, base_m5_ms);
-    assert!(depths[..600].contains(&0), "never took a plain step at 0.15");
-    // The next probe comes within the longest interval, and the probe's four
-    // drafting steps lift the frozen acceptance estimate enough to stay.
-    let back = depths[600..].iter().position(|&k| k >= 1).expect("drafting resumed");
-    assert!(back <= 128, "drafting resumed {back} steps into predictable text");
-    let tail = &depths[600 + back + 20..];
-    assert!(tail.iter().all(|&k| k >= 1), "plain steps in predictable text");
-    // The plain-step budget did not cost the predictable stretch its depth.
-    assert!(tail.iter().filter(|&&k| k >= 2).count() * 2 > tail.len());
+    let mut tail_ratios = vec![];
+    for seed in seeds(50) {
+        let mut with = AdaptiveDepth::new(3, true).with_plain_steps(true);
+        let mut without = AdaptiveDepth::new(3, true);
+        let b = simulate(&mut with, 900, seed, p, base_m5_ms);
+        let a = simulate(&mut without, 900, seed, p, base_m5_ms);
+        assert!(b.plain_share(0..600) > 0.5, "too few plain steps at 0.15");
+        // The next probe comes within the longest interval.
+        let back = b.depths[600..].iter().position(|&k| k >= 1).expect("drafting resumed");
+        assert!(back <= PLAIN_INTERVAL_MAX, "drafting resumed {back} steps into predictable text");
+        tail_ratios.push(b.rate(600..900) / a.rate(600..900));
+    }
+    // Plain steps there cost only the wait for the probe and the probes that
+    // fail by chance.
+    tail_ratios.sort_by(f64::total_cmp);
+    eprintln!(
+        "after the turn: tokens/ms ratio min {:.3} median {:.3}",
+        tail_ratios[0],
+        median(&tail_ratios)
+    );
+    assert!(median(&tail_ratios) > 0.97 && tail_ratios[0] > 0.85, "{tail_ratios:?}");
+}
+
+#[test]
+fn a_slow_first_plain_step_does_not_end_plain_steps() {
+    for seed in seeds(20) {
+        let mut first = true;
+        let ms = |k: usize| {
+            if k == 0 && first {
+                first = false;
+                2.0 * base_m5_ms(0)
+            } else {
+                base_m5_ms(k)
+            }
+        };
+        let mut ctrl = AdaptiveDepth::new(2, true).with_plain_steps(true);
+        let run = simulate(&mut ctrl, 2000, seed, |_| 0.19, ms);
+        assert!(run.plain_share(0..2000) > 0.85, "{}", run.plain_share(0..2000));
+    }
 }
 
 #[test]
 fn plain_steps_need_an_enabled_controller_and_survive_a_drafter_switch() {
     let p = |_: usize| 0.05;
     let mut disabled = AdaptiveDepth::new(3, false).with_plain_steps(true);
-    let (_, _, depths) = simulate(&mut disabled, 300, 5, p, base_m5_ms);
-    assert!(depths.iter().all(|&k| k == 3));
+    let run = simulate(&mut disabled, 300, 5, p, base_m5_ms);
+    assert!(run.depths.iter().all(|&k| k == 3));
 
     let mut ctrl = AdaptiveDepth::new(3, true).with_plain_steps(true);
     ctrl.reset_for_drafter_switch();
-    let (_, _, depths) = simulate(&mut ctrl, 300, 5, p, base_m5_ms);
-    assert!(depths.contains(&0), "the reset dropped plain steps");
+    let run = simulate(&mut ctrl, 300, 5, p, base_m5_ms);
+    assert!(run.depths.contains(&0), "the reset dropped plain steps");
 }
