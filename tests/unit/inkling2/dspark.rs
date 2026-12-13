@@ -765,9 +765,18 @@ fn vocab_head_matches_the_unfolded_head() {
     let logits_raw = Tensor::zeros(&ctx, &[slots * padded], DType::F32).unwrap();
     let sampler = SamplerScratch::new(&ctx, vocab).unwrap();
     let out_tok = Tensor::zeros(&ctx, &[slots], DType::U32).unwrap();
-    let pass = ctx.begin().unwrap();
-    Inkling2Dspark::unembed_slots(&ctx, &pass, &unembed_w, &tx, &logits_raw, slots)
-        .unwrap();
+    // A concurrent pass, as the draft loop's: only the barriers order the stages.
+    let pass = ctx.begin_concurrent().unwrap();
+    Inkling2Dspark::unembed_slots(
+        &ctx,
+        &pass,
+        &unembed_w,
+        &tx,
+        &logits_raw,
+        slots,
+        true,
+    )
+    .unwrap();
     for (s, z) in tz.iter().enumerate() {
         let logits = logits_raw.view(s * padded, &[vocab]).unwrap();
         let tok = out_tok.view(s, &[1]).unwrap();
@@ -794,10 +803,12 @@ fn vocab_head_matches_the_unfolded_head() {
     // A scratch too small for the slots is refused, not overrun.
     let small = Tensor::zeros(&ctx, &[padded], DType::F32).unwrap();
     let pass = ctx.begin().unwrap();
-    assert!(
-        Inkling2Dspark::unembed_slots(&ctx, &pass, &unembed_w, &tx, &small, slots)
-            .is_err()
-    );
+    for batched in [true, false] {
+        let r = Inkling2Dspark::unembed_slots(
+            &ctx, &pass, &unembed_w, &tx, &small, slots, batched,
+        );
+        assert!(r.is_err());
+    }
     pass.commit_wait().unwrap();
 }
 
@@ -832,17 +843,18 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
     b
 }
 
-/// `unembed_slots` unembeds every draft slot in one GEMV where the slot loop ran one
-/// a slot. Each slot's logits must be bit-identical to that one-row GEMV, so the
-/// batched head proposes the same drafts: the batched types (`rows_round_as_one`) in
-/// one dispatch, Q4_0 (the copy of a BF16 head) a row at a time, at 3 slots
-/// (`--mtp-drafts 3`) and 7 (the most). The test also runs the batched GEMV for
-/// Q4_0 and fails when it rounds as one row, so the list does not miss it.
+/// `measure_batched_unembed` decides from this GPU whether one GEMV may unembed the
+/// draft slots: each row must carry the bits of a one-row GEMV, so the batching does
+/// not change the drafts. For every head type a drafting model can have, at the size
+/// of a real vocabulary (from 32768 rows some types take other one-row kernels), the
+/// count measured on fixed inputs must hold on random ones: `unembed_slots` as `draft`
+/// calls it gives the one-row bits at 2, 3 and 7 slots. The counts are printed: they
+/// can differ between GPUs.
 #[test]
-fn unembed_slots_rows_equal_one_row_gemvs() {
+fn measured_batching_gives_the_one_row_bits() {
     let ctx = MetalContext::new().expect("GPU context");
     let mut rng = StdRng::seed_from_u64(0x5107);
-    let (h, vocab) = (2304usize, 1024usize);
+    let (h, vocab) = (2304usize, 33792usize);
     let types = [
         GgmlType::Q4K,
         GgmlType::Q5K,
@@ -857,39 +869,53 @@ fn unembed_slots_rows_equal_one_row_gemvs() {
     for ty in types {
         let raw = random_blocks(&mut rng, ty, vocab * h);
         let w = QWeight::from_bytes(&ctx, &raw, ty, h, vocab).unwrap();
-        for slots in [3usize, 7] {
+        let exact = Inkling2Dspark::batched_rows_exact(&ctx, &w, MAX_DRAFTS).unwrap();
+        let measured = BatchedUnembed { ty, rows: vocab, cols: h, max_rows: exact };
+        let mut line = format!("{ty:?}: one GEMV for up to {exact} rows;");
+        for slots in [2usize, 3, 7] {
             let x: Vec<f32> =
                 (0..slots * h).map(|_| rng.gen_range(-1.0..1.0)).collect();
             let tx = Tensor::from_f32(&ctx, &x, &[slots, h]).unwrap();
-            let [got, single, all] = std::array::from_fn(|_| {
+            let [got, single] = std::array::from_fn(|_| {
                 Tensor::zeros(&ctx, &[slots * vocab], DType::F32).unwrap()
             });
+            let batched = measured.covers(&w, slots);
             let pass = ctx.begin().unwrap();
-            Inkling2Dspark::unembed_slots(&ctx, &pass, &w, &tx, &got, slots).unwrap();
+            Inkling2Dspark::unembed_slots(&ctx, &pass, &w, &tx, &got, slots, batched)
+                .unwrap();
             for s in 0..slots {
                 let xs = tx.view(s * h, &[h]).unwrap();
                 let ys = single.view(s * vocab, &[vocab]).unwrap();
                 Inkling2Dspark::dispatch_linear(&ctx, &pass, &w, &xs, &ys, 1).unwrap();
             }
-            Inkling2Dspark::dispatch_linear(&ctx, &pass, &w, &tx, &all, slots).unwrap();
             pass.commit_wait().unwrap();
-            let one = single.to_f32().unwrap();
-            let differ = |t: &Tensor| {
-                let v = t.to_f32().unwrap();
-                v.iter().zip(&one).filter(|(p, q)| p.to_bits() != q.to_bits()).count()
-            };
-            let (got_differ, all_differ) = (differ(&got), differ(&all));
-            let batched = Inkling2Dspark::rows_round_as_one(ty);
-            ok &= got_differ == 0 && (all_differ == 0) == batched;
-            report.push(format!(
-                "{ty:?} x{slots}: unembed_slots ({}) {got_differ} of {} differ, \
-                 the GEMV of {slots} rows {all_differ}",
-                if batched { "batched" } else { "a row at a time" },
-                one.len()
-            ));
+            let (a, b) = (got.to_f32().unwrap(), single.to_f32().unwrap());
+            let differ =
+                a.iter().zip(&b).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+            ok &= differ == 0;
+            let how = if batched { "one GEMV" } else { "a row each" };
+            line += &format!(" {slots} slots ({how}): {differ} differ;");
         }
+        report.push(line);
     }
     let report = report.join("\n");
     eprintln!("{report}");
     assert!(ok, "{report}");
+}
+
+/// The measured count applies to the measured head only, from 2 rows up to it.
+#[test]
+fn batched_unembed_covers_only_the_measured_head() {
+    let ctx = MetalContext::new().expect("GPU context");
+    let q4k = vec![0u8; 1024 * 144];
+    let w = QWeight::from_bytes(&ctx, &q4k, GgmlType::Q4K, 256, 1024).unwrap();
+    let b = BatchedUnembed { ty: GgmlType::Q4K, rows: 1024, cols: 256, max_rows: 4 };
+    assert!(!b.covers(&w, 1));
+    assert!(b.covers(&w, 2) && b.covers(&w, 4));
+    assert!(!b.covers(&w, 5));
+    let other = QWeight::from_bytes(&ctx, &q4k, GgmlType::Q4K, 512, 512).unwrap();
+    assert!(!b.covers(&other, 2));
+    let q8 = vec![0u8; 1024 * 8 * 34];
+    let other = QWeight::from_bytes(&ctx, &q8, GgmlType::Q8_0, 256, 1024).unwrap();
+    assert!(!b.covers(&other, 2));
 }

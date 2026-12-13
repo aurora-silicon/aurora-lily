@@ -541,6 +541,25 @@ impl LanguageModel for Inkling2Model {
             }
         }
 
+        // With the draft head chosen (a BF16 head's copy above), a mainline-layout
+        // DSpark drafter measures whether one GEMV of it may unembed all draft slots.
+        if let Some(d) = model.dspark.as_mut() {
+            let head = model.draft_output.as_ref().map_or(&model.output, |(q, _)| q);
+            match d.measure_batched_unembed(ctx, head)? {
+                Some(0) => eprintln!(
+                    "inkling2 dspark: unembedding the draft slots one at a time: a GEMV of \
+                     several rows of the {:?} draft head rounds differently on this GPU",
+                    head.ty
+                ),
+                Some(n) => eprintln!(
+                    "inkling2 dspark: unembedding up to {n} draft slots in one GEMV of the \
+                     {:?} draft head",
+                    head.ty
+                ),
+                None => {}
+            }
+        }
+
         // Load optional ANE prefill projections for the 24 physical layers
         // (reused across all 48 visits), respecting `--memory-limit-gb` across
         // total ANE resident memory (Vulkan surfaces + non-Vulkan kernel HWX

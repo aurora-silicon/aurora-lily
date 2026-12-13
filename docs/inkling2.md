@@ -39,13 +39,17 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   drafter that loads from the model's folder and `dspark/`: the old Q8_0, then
   the mainline Q8_0, then a BF16. The layouts differ only in where the Markov
   correction meets the quantized LM head, so they accept the same drafts up to
-  near-ties. The mainline file adds one `[vocab, rank]` GEMV per draft but
-  unembeds all drafts in one GEMV, so a draft step costs about the same with
-  either file (9.7 against 9.5 ms at `--mtp-drafts 3` on a base M5 MacBook Air,
+  near-ties. The mainline file adds one `[vocab, rank]` GEMV per draft, but its
+  drafts do not depend on each other before the LM head, so lily unembeds them
+  in one GEMV of the draft head where that gives each draft the same bits as
+  one at a time; it measures this at load and says so on stderr. With the
+  published Q4_K head on a base M5 MacBook Air a draft step then costs about
+  the same with either file (9.7 against 9.5 ms at `--mtp-drafts 3`,
   2026-12-13). A `dflash` GGUF that does not load is named on stderr rather
-  than skipped silently. Enabled with `--mtp-drafts 3` (up to 7). When the main LM head is BF16, lily builds a
-  compact 261 MB `Q4_0` copy used only for DSpark drafting while keeping exact
-  BF16 `output.weight` for speculative verification.
+  than skipped silently. Enabled with `--mtp-drafts 3` (up to 7). When the
+  main LM head is BF16, lily drafts with a Q8_0 copy of it (Q4_0 under
+  `--memory-limit-gb`) while keeping exact BF16 `output.weight` for
+  speculative verification.
 - **DFlash2 parallel block-diffusion drafter** (`--dflash2` / `LILY_DFLASH2`):
   [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)
   (5-layer bidirectional block-diffusion drafter with `block_size=8`, 2048-token

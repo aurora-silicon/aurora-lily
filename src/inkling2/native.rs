@@ -1084,6 +1084,7 @@ pub(super) fn load_dspark(
         markov_out: super::dspark::MarkovOut::Hidden { w: hidden_out, b: hidden_out_b },
         layers,
         scratch,
+        batched_unembed: None,
     })
 }
 
