@@ -1078,6 +1078,12 @@ pub trait LanguageModel: Sized {
 
     // --- speculative decoding (models with a draft head) ------------------
 
+    /// Server cap when no `--mtp-drafts` was given. The model can choose
+    /// once it knows the resident weights and verification scratch budget.
+    fn default_mtp_drafts(&self, _ctx: &MetalContext) -> usize {
+        2
+    }
+
     /// Draft tokens per step the model can propose; `0` when it has no draft
     /// head loaded, in which case the remaining methods are never called.
     fn max_drafts(&self) -> usize {

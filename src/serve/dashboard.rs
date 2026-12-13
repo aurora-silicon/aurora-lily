@@ -216,6 +216,8 @@ pub struct NgramFacts {
 /// What a load settled that the dashboard shows.
 #[derive(Debug, Clone)]
 pub struct Loaded {
+    /// The model's MTP cap without a command-line override.
+    pub default_mtp_drafts: usize,
     /// Requests decoding together at most (`--max-batch` capped by the
     /// model).
     pub max_batch: usize,
@@ -1443,6 +1445,15 @@ impl Dashboard {
     /// editable: their writes answer 503 saying why.
     pub fn settings(&self) -> SettingsResponse {
         let mut settings = self.config.runtime.overlay(&self.config.settings);
+        if let Some(loaded) = &lock(&self.board.activity).last_loaded
+            && let Some(cap) = settings.iter_mut().find(|s| s.name == "mtp_drafts")
+        {
+            cap.default =
+                Some(contract::SettingValue::Int(loaded.default_mtp_drafts as u64));
+            if cap.flag_value.is_none() {
+                cap.value.clone_from(&cap.default);
+            }
+        }
         if self.recorder.status().state == contract::RecorderState::Off {
             for s in settings.iter_mut().filter(|s| s.editable) {
                 s.editable = false;
