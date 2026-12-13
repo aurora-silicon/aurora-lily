@@ -699,10 +699,18 @@ therefore a token the trunk itself drew, and the output does not depend on
 the draft count at all. What the draft count changes is only how many rows a
 pass confirms.
 
-The outputs can still differ from the single-token decode graph on near-ties,
-because the batched projections reduce in a different order. One such
-divergence was found at a logit gap of 0.03 in 160 tokens. Both are valid
-roundings of the same model.
+For Qwen4 GGUF on Vulkan, verification keeps the router logits and shared
+expert gate in F32. The fused GDN scan uses the single-token step's F32
+normalization and rounds the decayed state once before both uses. This
+rounding also applies to plain decode, so a greedy continuation can change
+across versions. On matrix-unit GPUs the dense Q8 attention path batches
+decode across rows, preserving each query's causal length and reduction
+order even when the batch crosses a split boundary.
+
+The checkpoint test `qwen4_gguf_greedy_verify_matches_plain_decode` compares
+three and five drafts with plain decode on Q8_K_XL. Other weight formats,
+kernel routes or batch widths can still break near-ties differently when
+their reductions differ.
 
 **Accept and draft.** The draft pass is encoded once per step and committed
 directly behind the verify pass, before the host knows anything. Its first

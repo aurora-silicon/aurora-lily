@@ -890,6 +890,17 @@ void main() {
 }
 #endif
 
+// Verification batches the decode kernels across the Z dimension.
+// Keep the single-row shader free of grid-size loads.
+#ifdef KERNEL_sdpa_verify_single_q8_gate
+#define KERNEL_sdpa_decode_single_q8_gate
+#define Q8_VERIFY_ROWS
+#endif
+#ifdef KERNEL_sdpa_verify_split64_q8
+#define KERNEL_sdpa_decode_split64_q8
+#define Q8_VERIFY_ROWS
+#endif
+
 // Split-K decode emits local softmax statistics and weighted-V partials.
 // sdpa_decode_split64_bf16 (Qwen3.6's decode) takes splits of 64 keys: a
 // split's subgroups walk 8 keys each where 256 make them walk 32 rounds of
@@ -1072,9 +1083,17 @@ void main() {
     uint tid = thread_index_in_threadgroup;
     uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
 
+#ifdef Q8_VERIFY_ROWS
+    // Q, partials, stats and gate flatten [row, head]. All rows read the
+    // same KV heads, with each row limited to its own causal prefix.
+    uint row = gl_WorkGroupID.z;
+    uint hq = row * gl_NumWorkGroups.x + tg.x;
+    len -= gl_NumWorkGroups.z - 1u - row;
+#else
     uint hq = tg.x;
+#endif
     uint groups = D / KV_Q8_GROUP;
-    uint64_t head_row = uint64_t(hq / group) * max_seq;
+    uint64_t head_row = uint64_t(tg.x / group) * max_seq;
     // This lane's eight bytes of a head's row t: k_head.v[t * D / 8].
     U32x2 k_head = U32x2(arg(1) + head_row * D + lane * 8);
     U32x2 v_head = U32x2(arg(3) + head_row * D + lane * 8);

@@ -2147,6 +2147,7 @@ fn gdn_verify_conv_gated_fused_matches_unfused() {
             hk,
             Some(&mid_fus),
             Some(&conv_in_fus),
+            false,
             eps,
             GdnGate::Sigmoid,
         )
@@ -2159,5 +2160,114 @@ fn gdn_verify_conv_gated_fused_matches_unfused() {
         cpu_ref::assert_close(&out_fus.to_f32().unwrap(), &out_ref.to_f32().unwrap(), 2e-2, 2e-2);
         cpu_ref::assert_close(&st_fus.to_f32().unwrap(), &st_ref.to_f32().unwrap(), 1e-4, 1e-4);
         cpu_ref::assert_close(&mid_fus.to_f32().unwrap(), &mid_ref.to_f32().unwrap(), 1e-4, 1e-4);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gdn_verify_matches_decode_and_rollback_bitwise() {
+    let ctx = MetalContext::new().expect("metal context");
+    if ctx.max_workgroup_invocations() < 1024 {
+        return;
+    }
+    let (hk, h, dim) = (4usize, 8usize, GDN_HEAD_DIM);
+    let c = (2 * hk + h) * dim;
+    let scale = (dim as f32).sqrt().recip();
+    let eps = 1e-6f32;
+    let mut rng = StdRng::seed_from_u64(9003);
+
+    let conv_w = random_vec(&mut rng, 4 * c, -0.5, 0.5);
+    let win_init = random_vec(&mut rng, 3 * c, -0.5, 0.5);
+    let state_init = random_vec(&mut rng, h * dim * dim, -0.1, 0.1);
+    let a_log = random_vec(&mut rng, h, -1.0, 0.5);
+    let dt_bias = random_vec(&mut rng, h, -0.5, 0.5);
+    let norm_w = random_vec(&mut rng, dim, 0.5, 1.5);
+
+    let t_cw = Tensor::from_f32_as_bf16(&ctx, &conv_w, &[4, c]).unwrap();
+    let t_alog = Tensor::from_f32(&ctx, &a_log, &[h]).unwrap();
+    let t_dt = Tensor::from_f32_as_bf16(&ctx, &dt_bias, &[h]).unwrap();
+    let t_nw = Tensor::from_f32(&ctx, &norm_w, &[dim]).unwrap();
+
+    for m in [1usize, 2, 4, 6, 8, 16] {
+        let qkv = random_vec(&mut rng, m * c, -0.5, 0.5);
+        let a = random_vec(&mut rng, m * h, -1.0, 1.0);
+        let b = random_vec(&mut rng, m * h, -1.0, 1.0);
+        let z = random_vec(&mut rng, m * h * dim, -1.0, 1.0);
+        let t_qkv = Tensor::from_f32_as_bf16(&ctx, &qkv, &[m, c]).unwrap();
+        let t_a = Tensor::from_f32_as_bf16(&ctx, &a, &[m, h]).unwrap();
+        let t_b = Tensor::from_f32_as_bf16(&ctx, &b, &[m, h]).unwrap();
+        let t_z = Tensor::from_f32_as_bf16(&ctx, &z, &[m, h, dim]).unwrap();
+
+        let win_in = Tensor::from_f32_as_bf16(&ctx, &win_init, &[c, 3]).unwrap();
+        let win = Tensor::from_f32_as_bf16(&ctx, &win_init, &[c, 3]).unwrap();
+        let win_out = Tensor::zeros(&ctx, &[c, 3], DType::BF16).unwrap();
+        let st = Tensor::from_f32(&ctx, &state_init, &[h, dim, dim]).unwrap();
+        let verify_st = Tensor::from_f32(&ctx, &state_init, &[h, dim, dim]).unwrap();
+        let mid = Tensor::zeros(&ctx, &[m - 1, h, dim, dim], DType::F32).unwrap();
+        let out = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).unwrap();
+        let step = Tensor::zeros(&ctx, &[h, dim], DType::BF16).unwrap();
+        let pass = ctx.begin().unwrap();
+        assert!(
+            gdn_verify_conv_gated_fused(
+                &ctx,
+                &pass,
+                &t_qkv,
+                &win_in,
+                &win_out,
+                &t_cw,
+                &t_a,
+                &t_b,
+                &t_alog,
+                &t_dt,
+                &verify_st,
+                &t_z,
+                &t_nw,
+                &out,
+                scale,
+                hk,
+                Some(&mid),
+                None,
+                true,
+                eps,
+                GdnGate::Sigmoid,
+            )
+            .unwrap()
+        );
+        pass.commit_wait().unwrap();
+        for r in 0..m {
+            let row = |t: &Tensor, n| t.view(r * n, &[n]).unwrap();
+            let pass = ctx.begin().unwrap();
+            assert!(
+                gdn_step_conv_gated_fused(
+                    &ctx,
+                    &pass,
+                    &row(&t_qkv, c),
+                    &win,
+                    &t_cw,
+                    &row(&t_a, h),
+                    &row(&t_b, h),
+                    &t_alog,
+                    &t_dt,
+                    &st,
+                    &row(&t_z, h * dim),
+                    &t_nw,
+                    &step,
+                    scale,
+                    hk,
+                    eps,
+                    GdnGate::Sigmoid,
+                )
+                .unwrap()
+            );
+            pass.commit_wait().unwrap();
+            let saved =
+                if r + 1 == m { verify_st.clone() } else { row(&mid, h * dim * dim) };
+            assert!(saved.contents() == st.contents(), "state m={m} row={r}");
+            assert!(
+                row(&out, h * dim).contents() == step.contents(),
+                "output m={m} row={r}"
+            );
+        }
+        assert!(win_out.contents() == win.contents(), "window m={m}");
     }
 }

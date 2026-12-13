@@ -130,12 +130,13 @@ fn matrix_unit_kernels_are_refused_without_matrix_units() {
             spirv_capabilities(&words).any(|c| NEEDS_BFLOAT16.contains(&c));
         let needs_cmat =
             spirv_capabilities(&words).any(|c| c == CAP_COOPERATIVE_MATRIX);
-        let unsupported = (needs_bf16 && !ctx.matrix_units() && !ctx.matrix8_bf16())
+        let unsupported = (needs_bf16 && !ctx.dev.matrix_units && !ctx.matrix8_bf16())
             || (needs_cmat
-                && !ctx.matrix_units()
+                && !ctx.dev.matrix_units
                 && !ctx.matrix8_bf16()
                 && !ctx.matrix8_f16())
-            || (!ctx.matrix_units()
+            || (!ctx.dev.matrix16_int8_hw && spirv_needs_matrix16_int8(&words))
+            || (!ctx.dev.matrix_units
                 && (ctx.matrix8_bf16() || ctx.matrix8_f16())
                 && spirv_needs_matrix16(&words));
         let module = ctx.dev.module(name);
@@ -149,8 +150,8 @@ fn matrix_unit_kernels_are_refused_without_matrix_units() {
 }
 
 /// Matrix units need the 16 x 16 x 16 f16 and bfloat products summed in
-/// f32 and the bfloat one summed in bfloat: an M5's shapes have them, an
-/// M4's 8 x 8 ones do not.
+/// f32 and the bfloat one summed in bfloat. Shapes alone do not tell us
+/// whether the register layout matches.
 #[test]
 fn matrix16_needs_every_16x16_product() {
     use vk::ComponentTypeKHR as T;

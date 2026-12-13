@@ -271,3 +271,40 @@ void qg_fill(uint64_t codes, BF16 scales, BF16 biases, uint words, uint groups, 
     defined(KERNEL_gemm_q4_nt_nax_i8_grouped_t64x4)
 #include "quant_grouped_i8.glsl"
 #endif
+
+#ifdef KERNEL_cmat_bf16_layout_probe
+#extension GL_KHR_shader_subgroup_vote : require
+#include "matmul.glsl"
+
+// A driver can implement a 16x16 product with four 8x8 tiles. Check all
+// three lane maps before using the manual loads and stores in matmul.glsl.
+// Every index in 0..255 is exactly representable in BF16.
+shared bfloat16_t probe_input[256];
+shared float probe_acc[256];
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    for (uint i = lane; i < 256; i += 32) {
+        probe_input[i] = bfloat16_t(float(i));
+        probe_acc[i] = float(i);
+    }
+    barrier();
+    MatA a;
+    MatB b;
+    MatC c;
+    coopMatLoad(a, probe_input, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, probe_input, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(c, probe_acc, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    bool ok = a.length() == 8 && b.length() == 8 && c.length() == 8;
+    if (ok) {
+        [[unroll]] for (uint e = 0; e < 8; ++e) {
+            uint base = 16 * mat_row(e);
+            ok = ok && float(a[e]) == float(base + mat_a_col(e))
+                    && float(b[e]) == float(base + mat_col(e))
+                    && c[e] == float(base + mat_col(e));
+        }
+    }
+    bool match_layout = subgroupAll(ok);
+    if (lane == 0) U32(arg(0)).v[0] = match_layout ? 1u : 0u;
+}
+#endif

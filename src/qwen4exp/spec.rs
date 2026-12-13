@@ -386,7 +386,7 @@ impl Qwen4ExpModel {
         let capacity = s.prefill.as_ref().expect("prefill scratch just ensured");
         // The token-dependent inputs, ids and n-gram rows, are written before
         // the pass is encoded and committed whole.
-        let ps = capacity.chunk(&tokens)?;
+        let ps = capacity.chunk(&tokens)?.for_verify(s)?;
         let ple_w = self.weights.layers.iter().find_map(|l| l.ple.as_deref());
         mark("stage");
         if let (Some(w), Some(p), Some(pst)) = (ple_w, &ps.ple, &state.ple) {
@@ -733,7 +733,7 @@ impl Qwen4ExpModel {
             if idx > 0 && draft.is_done() {
                 break;
             }
-            let ps = capacity.rows(m)?;
+            let ps = capacity.rows(m)?.for_verify(s)?;
             let pass = self
                 .encode_batch(
                     ctx,

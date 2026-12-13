@@ -366,22 +366,24 @@ fn check_sdpa_prefill(
     base_len: usize,
     seed: u64,
 ) {
-    check_sdpa_prefill_with(
-        SDPA_PREFILL_KERNEL,
-        m,
-        nq,
-        kvh,
-        d,
-        max_seq,
-        base_len,
-        seed,
-    );
-    // And the kernel sdpa_prefill dispatches on this device, if another.
+    // Always check the selected route. Force the other matrix kernel
+    // only on devices that can use its register layout.
     let ctx = MetalContext::new().expect("metal context");
     let chosen = sdpa_prefill_kernel(&ctx);
+    let check_matrix = ctx.matrix_units() && chosen != SDPA_PREFILL_KERNEL;
     drop(ctx);
-    if chosen != SDPA_PREFILL_KERNEL {
-        check_sdpa_prefill_with(chosen, m, nq, kvh, d, max_seq, base_len, seed);
+    check_sdpa_prefill_with(chosen, m, nq, kvh, d, max_seq, base_len, seed);
+    if check_matrix {
+        check_sdpa_prefill_with(
+            SDPA_PREFILL_KERNEL,
+            m,
+            nq,
+            kvh,
+            d,
+            max_seq,
+            base_len,
+            seed,
+        );
     }
 }
 
@@ -487,10 +489,11 @@ fn check_sdpa_prefill_with(
 
 #[test]
 fn sdpa_prefill_matches_cpu_causal() {
-    // Every case runs the flash kernel, which is compiled for FA_D, so
-    // the head dim is fixed and the cases vary what the tiling has to get
-    // right: tile-edge query rows, key tiles crossing the causal diagonal,
-    // and a base_len that misaligns the key tiling.
+    // With one key, every head must return all 256 values, including
+    // the half that would be lost with the wrong matrix register layout.
+    check_sdpa_prefill(1, 16, 2, FA_D, 64, 0, 21);
+    // Tile-edge rows, key tiles crossing the causal diagonal and a base
+    // that misaligns the key tiling.
     check_sdpa_prefill(6, 4, 2, FA_D, 64, 9, 22);
     check_sdpa_prefill(16, 8, 2, 256, 64, 0, 23);
     check_sdpa_prefill(40, 4, 2, 256, 128, 9, 24);
@@ -508,6 +511,10 @@ const SDPA_ROWS_SPLIT: &str = "sdpa_rows_split";
 #[cfg(target_os = "linux")]
 #[test]
 fn sdpa_rows_split_matches_cpu_causal() {
+    if !MetalContext::new().expect("metal context").matrix_units() {
+        eprintln!("skipping matrix-only split attention without its lane layout");
+        return;
+    }
     check_sdpa_prefill_with(SDPA_ROWS_SPLIT, 3, 4, 2, FA_D, 64, 9, 41);
     check_sdpa_prefill_with(SDPA_ROWS_SPLIT, 1, 8, 2, FA_D, 512, 300, 42);
     check_sdpa_prefill_with(SDPA_ROWS_SPLIT, 3, 24, 2, FA_D, 1280, 1097, 43);
@@ -529,6 +536,10 @@ const SDPA_PREFILL_FIRST_PORT: &str = "sdpa_prefill_nax_qdev128_ref";
 #[test]
 fn sdpa_prefill_bit_identical_to_first_port() {
     let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix_units() {
+        eprintln!("skipping the two matrix-only kernels without their lane layout");
+        return;
+    }
     let mut rng = StdRng::seed_from_u64(31);
     let d = FA_D;
     for (m, nq, kvh, max_seq, base_len) in [
@@ -2603,5 +2614,93 @@ fn sdpa_decode_single_q8_gate_matches_split_and_sigmoid() {
             out_fused.contents(),
             "len={len} single_q8_gate must match unfused sdpa_decode + sigmoid_mul_bf16 bit-for-bit"
         );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sdpa_verify_q8_matches_individual_rows_bitwise() {
+    let ctx = MetalContext::new().unwrap();
+    if ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(713);
+    let (nq, kvh, d, cap, m) = (16usize, 2usize, 256usize, 524usize, 6usize);
+    let mut data =
+        |len| (0..len).map(|_| rng.gen_range(-1.0f32..1.0)).collect::<Vec<_>>();
+    let (k, _) = q8_cache_of(&ctx, &data(kvh * cap * d), (kvh, cap, d), cap);
+    let (v, _) = q8_cache_of(&ctx, &data(kvh * cap * d), (kvh, cap, d), cap);
+    let q = Tensor::from_f32_as_bf16(&ctx, &data(m * nq * d), &[m, nq, d]).unwrap();
+    let gate = Tensor::from_f32_as_bf16(&ctx, &data(m * nq * d), &[m, nq, d]).unwrap();
+    let out = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16).unwrap();
+    let scratch = Tensor::zeros(
+        &ctx,
+        &[sdpa_rows_split_q8_scratch_numel(m, nq, d, cap)],
+        DType::F32,
+    )
+    .unwrap();
+    let n = nq * cap.div_ceil(SDPA_SPLIT64);
+    let partials = Tensor::zeros(&ctx, &[n * d], DType::F32).unwrap();
+    let stats = Tensor::zeros(&ctx, &[n * 2], DType::F32).unwrap();
+    let tmp = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+    let step = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
+    let scale = (d as f32).sqrt().recip();
+    // Exercise the model's route. Matrix units replace BF16 staging with
+    // gated decode. Other devices already read Q8 via the rows kernel.
+    let run = |q: &Tensor, gate: &Tensor, out: &Tensor, pos: usize| {
+        let pass = ctx.begin().unwrap();
+        if !ctx.matrix_units() {
+            sdpa_rows_split_q8(&ctx, &pass, q, &k, &v, out, pos, scale, &scratch)
+                .unwrap();
+        } else if q.shape()[0] == 1 {
+            sdpa_decode_split64_bf16_gated(
+                &ctx,
+                &pass,
+                q,
+                &k,
+                &v,
+                gate,
+                out,
+                &tmp,
+                pos + 1,
+                scale,
+                (&partials, &stats),
+            )
+            .unwrap();
+        } else {
+            sdpa_verify_q8_gated(
+                &ctx, &pass, q, &k, &v, gate, out, pos, scale, &scratch,
+            )
+            .unwrap();
+        }
+        pass.commit_wait().unwrap();
+    };
+    for pos in [0, 128, 253, 256, 316, 510, 512] {
+        run(&q, &gate, &out, pos);
+        for r in 0..m {
+            let row = |t: &Tensor| t.view(r * nq * d, &[1, nq, d]).unwrap();
+            let qr = row(&q);
+            let gr = row(&gate);
+            run(&qr, &gr, &step, pos + r);
+            assert!(row(&out).contents() == step.contents(), "pos={pos} row={r}");
+
+            let want =
+                q8_decode_ref(&qr.to_f32().unwrap(), &k, &v, nq, pos + r + 1, scale);
+            let top = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            // Allow both BF16 roundings (attention and gate) plus the
+            // same reduction error floor as the split decode reference.
+            let gates = gr.to_f32().unwrap();
+            for ((got, mut w), g) in
+                step.to_f32().unwrap().into_iter().zip(want).zip(gates)
+            {
+                if ctx.matrix_units() {
+                    w /= 1.0 + (-g).exp();
+                }
+                assert!(
+                    (got - w).abs() <= w.abs() / 128.0 + top / 4096.0,
+                    "pos={pos} row={r}: {got} vs {w}"
+                );
+            }
+        }
     }
 }
