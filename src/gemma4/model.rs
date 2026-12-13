@@ -532,9 +532,8 @@ impl Gemma4Model {
     /// The layer whose caches the draft model's sliding-window (or global)
     /// layers read: the target's last KV-owning layer of that kind.
     pub(crate) fn shared_kv_layer(&self, swa: bool) -> Result<usize> {
-        (0..self.cfg.n_kv_layers())
-            .rev()
-            .find(|&il| self.cfg.swa[il] == swa)
+        self.cfg
+            .last_kv_layer(swa)
             .context("the target has no layer of the kind the draft model reads")
     }
 

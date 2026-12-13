@@ -85,8 +85,7 @@ fn rope(v: &mut [f32], pos: usize, base: f32, ff: Option<&[f32]>) {
     }
 }
 
-/// qkv then attention (decode or prompt path) against the CPU, rows at
-/// positions pos0.. with the earlier positions filled by a first call.
+/// [`attention_case_heads`] with the target's 16 query heads.
 fn attention_case(
     d: usize,
     kvh: usize,
@@ -95,9 +94,23 @@ fn attention_case(
     m: usize,
     global: bool,
 ) {
+    attention_case_heads(16, d, kvh, window, pos0, m, global);
+}
+
+/// qkv then attention (decode or prompt path) against the CPU, `heads`
+/// query heads over `kvh` K/V heads, rows at positions pos0.. with the
+/// earlier positions filled by a first call.
+fn attention_case_heads(
+    heads: usize,
+    d: usize,
+    kvh: usize,
+    window: usize,
+    pos0: usize,
+    m: usize,
+    global: bool,
+) {
     let ctx = ctx();
-    let mut rng = StdRng::seed_from_u64((d * 7 + m * 13 + pos0) as u64);
-    let heads = 16;
+    let mut rng = StdRng::seed_from_u64((d * 7 + m * 13 + pos0 + heads) as u64);
     let eps = 1e-6;
     let base = if global { 1e6 } else { 1e4 };
     let total = pos0 + m;
@@ -231,6 +244,17 @@ fn attention_decode_matches_cpu() {
     attention_case(256, 8, 40, 300, 3, false);
     attention_case(512, 2, 0, 600, 4, true);
     attention_case(512, 2, 0, 0, 1, true);
+}
+
+/// The draft model's decode attention with fewer heads than the target:
+/// E4B's draft model has 4 query heads over the target's 2 K/V heads, at
+/// both head widths (its sliding-window layers read a 512-token window, the
+/// mask one less), one row.
+#[test]
+fn attention_decode_with_the_e4b_draft_models_heads_matches_cpu() {
+    attention_case_heads(4, 256, 2, 511, 600, 1, false);
+    attention_case_heads(4, 512, 2, 0, 600, 1, true);
+    attention_case_heads(4, 512, 2, 0, 0, 1, true);
 }
 
 #[test]
