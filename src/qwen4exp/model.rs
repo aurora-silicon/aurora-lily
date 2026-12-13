@@ -5919,6 +5919,9 @@ impl Qwen4ExpModel {
 
         // A verification pass may straddle the dense/sparse boundary.
         // Match the decode kernel for each prefix and gate each row once.
+        // With a gated dense prefix, at most MAX_DRAFTS sparse rows
+        // remain. They must use Split so they too are gated in place.
+        const { assert!(MAX_DRAFTS < qsa::QSA_QUERY_MIN_ROWS) };
         let dense_rows = idx.dense_limit().saturating_sub(pos.max).min(m);
         #[cfg(target_os = "linux")]
         let dense_gated = if ps.verify

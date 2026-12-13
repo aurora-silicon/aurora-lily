@@ -2182,21 +2182,28 @@ fn moe_down_combine_hc_inject_matches_unfused_bits() {
 #[test]
 fn router_verify_f32_matches_decode_bitwise() {
     let ctx = MetalContext::new().unwrap();
-    let (m, e, k) = (6, 256, 8);
+    for e in [256, 512, 1024] {
+        check_router_verify_f32(&ctx, e);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_router_verify_f32(ctx: &MetalContext, e: usize) {
+    let (m, k) = (6, 8);
     // Adjacent logits would tie if rounded to BF16 before top-k.
     let data: Vec<_> =
         (0..m * e).map(|i| 1.0 + ((i * 17) % 257) as f32 * 1e-5).collect();
-    let logits = Tensor::from_f32(&ctx, &data, &[m, e]).unwrap();
-    let ids = Tensor::zeros(&ctx, &[m, k], DType::U32).unwrap();
-    let scores = Tensor::zeros(&ctx, &[m, k], DType::F32).unwrap();
-    let ref_ids = Tensor::zeros(&ctx, &[m, k], DType::U32).unwrap();
-    let ref_scores = Tensor::zeros(&ctx, &[m, k], DType::F32).unwrap();
+    let logits = Tensor::from_f32(ctx, &data, &[m, e]).unwrap();
+    let ids = Tensor::zeros(ctx, &[m, k], DType::U32).unwrap();
+    let scores = Tensor::zeros(ctx, &[m, k], DType::F32).unwrap();
+    let ref_ids = Tensor::zeros(ctx, &[m, k], DType::U32).unwrap();
+    let ref_scores = Tensor::zeros(ctx, &[m, k], DType::F32).unwrap();
     let values: Vec<_> = (0..m * e).map(|i| i as f32 / (m * e) as f32).collect();
-    let x = Tensor::from_f32_as_bf16(&ctx, &values, &[m, e]).unwrap();
-    let act = Tensor::zeros(&ctx, &[m, e], DType::BF16).unwrap();
-    let ref_act = Tensor::zeros(&ctx, &[m, e], DType::BF16).unwrap();
+    let x = Tensor::from_f32_as_bf16(ctx, &values, &[m, e]).unwrap();
+    let act = Tensor::zeros(ctx, &[m, e], DType::BF16).unwrap();
+    let ref_act = Tensor::zeros(ctx, &[m, e], DType::BF16).unwrap();
     for fused in [false, true] {
-        if fused && ctx.max_workgroup_invocations() < 256 {
+        if fused && (e > 256 || ctx.max_workgroup_invocations() < 256) {
             continue;
         }
         for renorm in [true, false] {
@@ -2204,12 +2211,12 @@ fn router_verify_f32_matches_decode_bitwise() {
             if fused {
                 assert!(
                     moe_router_topk_rows_silu_fused(
-                        &ctx, &pass, &logits, &ids, &scores, &x, &x, &act, renorm,
+                        ctx, &pass, &logits, &ids, &scores, &x, &x, &act, renorm,
                     )
                     .unwrap()
                 );
             } else {
-                moe_router_topk_rows(&ctx, &pass, &logits, &ids, &scores, renorm)
+                moe_router_topk_rows(ctx, &pass, &logits, &ids, &scores, renorm)
                     .unwrap();
             }
             for r in 0..m {
@@ -2220,7 +2227,7 @@ fn router_verify_f32_matches_decode_bitwise() {
                     let xr = row(&x, e);
                     assert!(
                         moe_router_topk_silu_fused(
-                            &ctx,
+                            ctx,
                             &pass,
                             &l,
                             &i,
@@ -2233,7 +2240,7 @@ fn router_verify_f32_matches_decode_bitwise() {
                         .unwrap()
                     );
                 } else {
-                    moe_router_topk(&ctx, &pass, &l, &i, &s, renorm).unwrap();
+                    moe_router_topk(ctx, &pass, &l, &i, &s, renorm).unwrap();
                 }
             }
             pass.commit_wait().unwrap();

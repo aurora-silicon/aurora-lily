@@ -2608,7 +2608,7 @@ fn sdpa_decode_single_q8_gate_matches_split_and_sigmoid() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn sdpa_verify_q8_matches_decode_bitwise() {
+fn sdpa_verify_q8_matches_individual_rows_bitwise() {
     let ctx = MetalContext::new().unwrap();
     if ctx.max_workgroup_invocations() < 256 {
         return;
@@ -2634,32 +2634,62 @@ fn sdpa_verify_q8_matches_decode_bitwise() {
     let tmp = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
     let step = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
     let scale = (d as f32).sqrt().recip();
-    for pos in [0, 128, 253, 256, 316, 510, 512] {
+    // Exercise the model's route. Matrix units replace BF16 staging with
+    // gated decode. Other devices already read Q8 via the rows kernel.
+    let run = |q: &Tensor, gate: &Tensor, out: &Tensor, pos: usize| {
         let pass = ctx.begin().unwrap();
-        sdpa_verify_q8_gated(
-            &ctx, &pass, &q, &k, &v, &gate, &out, pos, scale, &scratch,
-        )
-        .unwrap();
-        pass.commit_wait().unwrap();
-        for r in 0..m {
-            let row = |t: &Tensor| t.view(r * nq * d, &[nq, d]).unwrap();
-            let pass = ctx.begin().unwrap();
+        if !ctx.matrix_units() {
+            sdpa_rows_split_q8(&ctx, &pass, q, &k, &v, out, pos, scale, &scratch)
+                .unwrap();
+        } else if q.shape()[0] == 1 {
             sdpa_decode_split64_bf16_gated(
                 &ctx,
                 &pass,
-                &row(&q),
+                q,
                 &k,
                 &v,
-                &row(&gate),
-                &step,
+                gate,
+                out,
                 &tmp,
-                pos + r + 1,
+                pos + 1,
                 scale,
                 (&partials, &stats),
             )
             .unwrap();
-            pass.commit_wait().unwrap();
+        } else {
+            sdpa_verify_q8_gated(
+                &ctx, &pass, q, &k, &v, gate, out, pos, scale, &scratch,
+            )
+            .unwrap();
+        }
+        pass.commit_wait().unwrap();
+    };
+    for pos in [0, 128, 253, 256, 316, 510, 512] {
+        run(&q, &gate, &out, pos);
+        for r in 0..m {
+            let row = |t: &Tensor| t.view(r * nq * d, &[1, nq, d]).unwrap();
+            let qr = row(&q);
+            let gr = row(&gate);
+            run(&qr, &gr, &step, pos + r);
             assert!(row(&out).contents() == step.contents(), "pos={pos} row={r}");
+
+            let want =
+                q8_decode_ref(&qr.to_f32().unwrap(), &k, &v, nq, pos + r + 1, scale);
+            let top = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            // Allow both BF16 roundings (attention and gate) plus the
+            // same reduction error floor as the split decode reference.
+            let gates = gr.to_f32().unwrap();
+            for ((got, mut w), g) in
+                step.to_f32().unwrap().into_iter().zip(want).zip(gates)
+            {
+                if ctx.matrix_units() {
+                    w /= 1.0 + (-g).exp();
+                }
+                assert!(
+                    (got - w).abs() <= w.abs() / 128.0 + top / 4096.0,
+                    "pos={pos} row={r}: {got} vs {w}"
+                );
+            }
         }
     }
 }

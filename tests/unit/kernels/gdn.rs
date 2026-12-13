@@ -2188,7 +2188,7 @@ fn gdn_verify_matches_decode_and_rollback_bitwise() {
     let t_dt = Tensor::from_f32_as_bf16(&ctx, &dt_bias, &[h]).unwrap();
     let t_nw = Tensor::from_f32(&ctx, &norm_w, &[dim]).unwrap();
 
-    for m in [1usize, 2, 4, 6, 8] {
+    for m in [1usize, 2, 4, 6, 8, 16] {
         let qkv = random_vec(&mut rng, m * c, -0.5, 0.5);
         let a = random_vec(&mut rng, m * h, -1.0, 1.0);
         let b = random_vec(&mut rng, m * h, -1.0, 1.0);
