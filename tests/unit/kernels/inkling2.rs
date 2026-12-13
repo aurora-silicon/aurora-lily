@@ -2108,6 +2108,96 @@ fn router_bucket_and_argmax_spec_accept_match_cpu() {
     assert!(rnn.to_f32().unwrap().iter().all(|&v| v == 0.0));
 }
 
+/// `router_bucket` places each expert's entries in entry order, as the CPU
+/// stable counting sort [`cref::moe_bucket`] does, on every run. It used to
+/// place them with an atomic cursor, so the order inside a tile followed
+/// subgroup timing; `moe_gu_m4` can give a row other bits in another slot of
+/// its tile, so the same verify rows changed from run to run. The bias puts a
+/// few experts in every row, so their tiles hold one entry from each row; the
+/// repeats give an order that depends on timing the chance to show.
+#[test]
+fn router_bucket_places_entries_in_entry_order() {
+    const REPEATS: usize = 64;
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(4243);
+    let (mut report, mut total) = (String::new(), 0);
+    // The kernel scores up to 128 experts in 4 values per lane and up to 256
+    // in 8: one size for each.
+    for (n_exp, top_k) in [(64usize, 8usize), (256, 16)] {
+        let mut bias = f32s(&mut rng, n_exp, -0.05, 0.05);
+        for b in &mut bias[..top_k / 2] {
+            *b += 2.0;
+        }
+        let tb = Tensor::from_f32(&ctx, &bias, &[n_exp]).unwrap();
+        for rows in [2usize, 5, 8] {
+            let rows_k = rows * top_k;
+            let logits = f32s(&mut rng, rows * n_exp, -3.0, 3.0);
+            let tl = Tensor::from_f32(&ctx, &logits, &[rows, n_exp]).unwrap();
+            let (mut out_of_order, mut other_entries) = (0, 0);
+            for _ in 0..REPEATS {
+                let ids = Tensor::zeros(&ctx, &[rows_k], DType::U32).unwrap();
+                let w = Tensor::zeros(&ctx, &[rows_k], DType::F32).unwrap();
+                let rk = Tensor::zeros(&ctx, &[rows_k], DType::U32).unwrap();
+                let tiles = Tensor::zeros(&ctx, &[rows_k * 4], DType::U32).unwrap();
+                let nt = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
+                run(&ctx, |p| {
+                    router_bucket(
+                        &ctx,
+                        p,
+                        &tl,
+                        Some(&tb),
+                        &ids,
+                        &w,
+                        &rk,
+                        &tiles,
+                        &nt,
+                        rows,
+                        n_exp,
+                        top_k,
+                        8.0,
+                    )
+                    .unwrap();
+                });
+                let (want_rk, want_tiles) =
+                    cref::moe_bucket(&ids.to_u32().unwrap(), n_exp, 8);
+                let n_tiles = nt.to_u32().unwrap()[0] as usize;
+                assert_eq!(
+                    n_tiles,
+                    want_tiles.len(),
+                    "E={n_exp} K={top_k} rows={rows}"
+                );
+                assert_eq!(
+                    tiles.to_u32().unwrap()[..n_tiles * 4],
+                    want_tiles.concat(),
+                    "E={n_exp} K={top_k} rows={rows}"
+                );
+                let got_rk = rk.to_u32().unwrap();
+                if got_rk != want_rk {
+                    // Each tile with the reference's entries in another order,
+                    // or a tile with an entry missing or doubled.
+                    let same_entries = want_tiles.iter().all(|t| {
+                        let span = t[1] as usize..(t[1] + t[2]) as usize;
+                        let mut got = got_rk[span.clone()].to_vec();
+                        got.sort_unstable();
+                        got == want_rk[span]
+                    });
+                    if same_entries {
+                        out_of_order += 1;
+                    } else {
+                        other_entries += 1;
+                    }
+                }
+            }
+            total += out_of_order + other_entries;
+            report += &format!(
+                " E={n_exp} K={top_k} rows={rows}: {out_of_order} reordered, {other_entries} other entries of {REPEATS};"
+            );
+        }
+    }
+    println!("router_bucket runs out of entry order:{report}");
+    assert_eq!(total, 0, "runs out of entry order:{report}");
+}
+
 #[test]
 fn router_bucket_indirect_matches_direct_dispatch() {
     use crate::inkling2::native::repack_nvfp4_experts;

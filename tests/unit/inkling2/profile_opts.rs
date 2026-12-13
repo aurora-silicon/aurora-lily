@@ -534,6 +534,99 @@ fn router_bf16_and_bucket_bf16_match_unfused_and_each_other() {
     );
 }
 
+/// `router_bucket_bf16` places each expert's entries in entry order, like
+/// `router_bucket` (the CPU stable counting sort [`cref::moe_bucket`]), on
+/// every run. The bias puts a few experts in every row.
+#[test]
+fn router_bucket_bf16_places_entries_in_entry_order() {
+    const REPEATS: usize = 32;
+    let Some(ctx) = try_ctx() else { return };
+    let mut rng = StdRng::seed_from_u64(705);
+    let h = 768usize;
+    let (mut report, mut total) = (String::new(), 0);
+    for (e, k_exp) in [(128usize, 8usize), (256, 16)] {
+        let qw = bf16_qw(&ctx, &f32s(&mut rng, e * h, -0.2, 0.2), e, h);
+        let mut bias = f32s(&mut rng, e, -0.05, 0.05);
+        for b in &mut bias[..k_exp / 2] {
+            *b += 2.0;
+        }
+        let tbias = Tensor::from_f32(&ctx, &bias, &[e]).unwrap();
+        for rows in [2usize, 5, 8] {
+            if ik::router_bucket_bf16_supported(&ctx, &qw, rows, h, e, k_exp).is_none()
+            {
+                return;
+            }
+            let rows_k = rows * k_exp;
+            let tx = Tensor::from_f32(
+                &ctx,
+                &f32s(&mut rng, rows * h, -1.0, 1.0),
+                &[rows, h],
+            )
+            .unwrap();
+            let (mut out_of_order, mut other_entries) = (0, 0);
+            for _ in 0..REPEATS {
+                let ids = Tensor::zeros(&ctx, &[rows_k], DType::U32).unwrap();
+                let w = Tensor::zeros(&ctx, &[rows_k], DType::F32).unwrap();
+                let rk = Tensor::zeros(&ctx, &[rows_k], DType::U32).unwrap();
+                let tiles = Tensor::zeros(&ctx, &[rows_k * 4], DType::U32).unwrap();
+                let nt = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
+                run(&ctx, |p| {
+                    ik::router_bucket_bf16_ex(
+                        &ctx,
+                        p,
+                        &tx,
+                        &qw,
+                        Some(&tbias),
+                        &ids,
+                        &w,
+                        &rk,
+                        &tiles,
+                        &nt,
+                        rows,
+                        h,
+                        e,
+                        k_exp,
+                        8.0,
+                        None,
+                    )
+                    .unwrap();
+                });
+                let (want_rk, want_tiles) =
+                    cref::moe_bucket(&ids.to_u32().unwrap(), e, 8);
+                let n_tiles = nt.to_u32().unwrap()[0] as usize;
+                assert_eq!(n_tiles, want_tiles.len(), "E={e} K={k_exp} rows={rows}");
+                assert_eq!(
+                    tiles.to_u32().unwrap()[..n_tiles * 4],
+                    want_tiles.concat(),
+                    "E={e} K={k_exp} rows={rows}"
+                );
+                let got_rk = rk.to_u32().unwrap();
+                if got_rk != want_rk {
+                    // Each tile with the reference's entries in another order,
+                    // or a tile with an entry missing or doubled.
+                    let same_entries = want_tiles.iter().all(|t| {
+                        let span = t[1] as usize..(t[1] + t[2]) as usize;
+                        let mut got = got_rk[span.clone()].to_vec();
+                        got.sort_unstable();
+                        got == want_rk[span]
+                    });
+                    if same_entries {
+                        out_of_order += 1;
+                    } else {
+                        other_entries += 1;
+                    }
+                }
+            }
+            total += out_of_order + other_entries;
+            report += &format!(
+                " E={e} K={k_exp} rows={rows}: {out_of_order} reordered, {other_entries} other entries of {REPEATS};"
+            );
+        }
+    }
+    println!("router_bucket_bf16 runs out of entry order:{report}");
+    assert_eq!(total, 0, "runs out of entry order:{report}");
+}
+
 #[test]
 fn moe_down_sum_sconv4_matches_unfused_exact() {
     let Some(ctx) = try_ctx() else { return };
