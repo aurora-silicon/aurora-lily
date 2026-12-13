@@ -39,11 +39,11 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   drafter that loads from the model's folder and `dspark/`: the old Q8_0, then
   the mainline Q8_0, then a BF16. The layouts differ only in where the Markov
   correction meets the quantized LM head, so they accept the same drafts up to
-  near-ties; the mainline file costs one more GEMV per draft (about 3 ms more
-  per step at `--mtp-drafts 3` on a base M5 MacBook Air, 2026-12-13). A
-  `dflash` GGUF that does not load is named on stderr rather than skipped
-  silently. Enabled with
-  `--mtp-drafts 3` (up to 7). When the main LM head is BF16, lily builds a
+  near-ties. The mainline file adds one `[vocab, rank]` GEMV per draft but
+  unembeds all drafts in one GEMV, so a draft step costs about the same with
+  either file (9.7 against 9.5 ms at `--mtp-drafts 3` on a base M5 MacBook Air,
+  2026-12-13). A `dflash` GGUF that does not load is named on stderr rather
+  than skipped silently. Enabled with `--mtp-drafts 3` (up to 7). When the main LM head is BF16, lily builds a
   compact 261 MB `Q4_0` copy used only for DSpark drafting while keeping exact
   BF16 `output.weight` for speculative verification.
 - **DFlash2 parallel block-diffusion drafter** (`--dflash2` / `LILY_DFLASH2`):
