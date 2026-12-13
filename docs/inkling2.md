@@ -29,8 +29,17 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
 
 - **DSpark speculative drafter**: `mtp.safetensors` (0.61 GB, bundled in
   `thinkingmachines/Inkling-2-Mini`) or GGUF drafters from
-  `unsloth/Inkling-2-Mini-GGUF` (`dspark-Inkling-2-Mini-Q8_0.gguf`, 0.40 GB,
-  default, or `dspark/dspark-Inkling-2-Mini-BF16.gguf`, 0.65 GB). Enabled with
+  `unsloth/Inkling-2-Mini-GGUF`, in either of its two GGUF layouts. Since
+  2026-11-23 the repository root's `dspark-Inkling-2-Mini-Q8_0.gguf` (0.50 GB,
+  also in `Mainline_Support/`) is the llama.cpp mainline layout, which folds the
+  drafter's `hidden_out` into the unembedding (`markov_w2`); the earlier layout
+  is `Old_Support/dspark-Inkling-2-Mini-Q8_0.gguf_file` (0.40 GB, rename it to
+  `.gguf`) and `dspark/dspark-Inkling-2-Mini-BF16.gguf` (0.65 GB). Both draft
+  the same tokens up to rounding; the mainline file costs one more BF16 GEMV per
+  draft (3.0 ms more per step at `--mtp-drafts 3` on a base M5 MacBook Air,
+  2026-12-13), so with both beside the model lily takes the smaller old-layout
+  file. A `dflash` GGUF that does not load is named on stderr rather than
+  skipped silently. Enabled with
   `--mtp-drafts 3` (up to 7). When the main LM head is BF16, lily builds a
   compact 261 MB `Q4_0` copy used only for DSpark drafting while keeping exact
   BF16 `output.weight` for speculative verification.
