@@ -24,8 +24,10 @@ pub struct Config {
     pub n_layer: usize,
     pub hidden: usize,
     pub vocab: usize,
-    /// The dense (shared) MLP's width.
-    pub ff: usize,
+    /// Per layer: the dense (shared) MLP's width. E2B declares one a layer
+    /// (`feed_forward_length` an array: 6144 for layers 0-14, 12288 for the
+    /// shared-KV layers 15-34); the others one for every layer.
+    pub ff: Vec<usize>,
     /// Routed experts' FFN width (0 for dense variants such as E4B).
     pub ff_expert: usize,
     /// Number of routed experts (0 for dense variants such as E4B).
@@ -251,7 +253,7 @@ impl Config {
             n_layer,
             hidden: m.u("embedding_length", MAX_HIDDEN)?,
             vocab: vocab as usize,
-            ff: m.u("feed_forward_length", 1 << 16)?,
+            ff: m.per_layer("feed_forward_length", n_layer, 1 << 16)?,
             ff_expert,
             n_expert,
             n_expert_used,
@@ -302,7 +304,7 @@ impl Config {
             n_layer: 30,
             hidden: 2816,
             vocab: 262144,
-            ff: 2112,
+            ff: vec![2112; 30],
             ff_expert: 704,
             n_expert: 128,
             n_expert_used: 8,
@@ -340,7 +342,7 @@ impl Config {
             n_layer,
             hidden: 2560,
             vocab: 262144,
-            ff: 10240,
+            ff: vec![10240; n_layer],
             ff_expert: 0,
             n_expert: 0,
             n_expert_used: 0,
@@ -371,12 +373,15 @@ impl Config {
                 && self.swa.len() == self.n_layer
                 && self.n_head_kv.len() == self.n_layer
                 && self.k_rot.len() == self.n_layer
-                && self.kv_source.len() == self.n_layer,
-            "{} layers, {} sliding-window flags, {} KV head counts, {} kv_source entries",
+                && self.kv_source.len() == self.n_layer
+                && self.ff.len() == self.n_layer,
+            "{} layers, {} sliding-window flags, {} KV head counts, {} kv_source entries, \
+             {} feed_forward_length entries",
             self.n_layer,
             self.swa.len(),
             self.n_head_kv.len(),
-            self.kv_source.len()
+            self.kv_source.len(),
+            self.ff.len()
         );
         ensure!(
             self.shared_kv_layers < self.n_layer,
@@ -426,11 +431,12 @@ impl Config {
             "embedding_length_per_layer_input {} (lily takes 0 or multiples of 256 up to 1024)",
             self.ple_dim
         );
-        ensure!(
-            self.ff > 0 && self.ff.is_multiple_of(64),
-            "feed_forward_length {} (the prompt GEMM's down projection takes multiples of 64)",
-            self.ff
-        );
+        for (il, &ff) in self.ff.iter().enumerate() {
+            ensure!(
+                ff > 0 && ff.is_multiple_of(64),
+                "layer {il}: feed_forward_length {ff} (the prompt GEMM's down projection takes multiples of 64)"
+            );
+        }
         if self.n_expert == 0 {
             ensure!(
                 self.n_expert_used == 0 && self.ff_expert == 0,
@@ -564,6 +570,17 @@ impl Config {
     /// keys, [`Config::k_rot`]).
     pub fn k_cache_width(&self, il: usize) -> usize {
         self.n_head_kv[il] * 2 * self.k_rot[il]
+    }
+
+    /// The dense MLP's width in layer `il`.
+    pub fn ff_of(&self, il: usize) -> usize {
+        self.ff[il]
+    }
+
+    /// The widest dense MLP (the scratch's gate, up, int8 and bfloat16
+    /// input rows hold a row of it).
+    pub fn max_ff(&self) -> usize {
+        self.ff.iter().copied().max().unwrap_or(0)
     }
 
     /// The widest query projection.

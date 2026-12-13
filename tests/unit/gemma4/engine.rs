@@ -83,6 +83,18 @@ fn token_ids_past_the_vocabulary_are_refused() {
     assert!(check_tokens(&[u32::MAX], 262144).is_err());
 }
 
+/// Served ids: the PLE models by layer count (E2B 35, E4B 42), MedGemma by
+/// name, the rest 26B-A4B's.
+#[test]
+fn served_ids_tell_e2b_from_e4b() {
+    assert_eq!(served_id_of("Gemma-4-E2B-It", 256, 35), "gemma-4-e2b");
+    assert_eq!(served_id_of("Gemma-4-E4B-It", 256, 42), "gemma-4-e4b");
+    assert_eq!(served_id_of("", 256, 0), "gemma-4-e4b");
+    assert_eq!(served_id_of("MedGemma-2-E4B-It", 256, 42), "medgemma-2-e4b-it");
+    assert_eq!(served_id_of("MedGemma-2-26B-A4B-It", 0, 30), "medgemma-2-26b-a4b-it");
+    assert_eq!(served_id_of("Gemma-4-26B-A4B-It", 0, 30), "gemma-4-26b-a4b");
+}
+
 /// A small Gemma shape (two layers, one global) for state tests.
 fn small() -> Config {
     let mut c = Config::gemma4_26b_a4b();
@@ -91,6 +103,7 @@ fn small() -> Config {
     c.n_head_kv = vec![8, 2];
     c.k_rot = vec![128, 64];
     c.kv_source = vec![0, 1];
+    c.ff = vec![2112; 2];
     c.window = 64;
     c
 }
@@ -105,13 +118,17 @@ fn int8_scratch_holds_every_eligible_input() {
     let mut narrow_q = small();
     narrow_q.n_head = 2;
     assert!(narrow_q.hidden > narrow_q.max_q_width());
+    // Widths that differ by layer (as E2B's): the rows must hold the
+    // widest, not layer 0's.
     let mut wide_ff = small();
-    wide_ff.ff = 3 * wide_ff.hidden;
+    wide_ff.ff = vec![wide_ff.hidden, 3 * wide_ff.hidden];
+    small().validate().unwrap();
+    wide_ff.validate().unwrap();
     for cfg in [small(), narrow_q, wide_ff] {
         let sc = Scratch::new(&ctx, &cfg, 16, MAX_ROWS).unwrap();
         let (w, codes, ds) = sc.q8_buffers();
         let widths = (0..cfg.n_layer).map(|il| cfg.q_width(il));
-        for need in widths.chain([cfg.hidden, cfg.ff]) {
+        for need in widths.chain([cfg.hidden]).chain(cfg.ff.iter().copied()) {
             assert!(w >= need, "int8 rows of {w} for an input of {need}");
         }
         assert!(codes >= MAX_ROWS * w && ds >= MAX_ROWS * w.div_ceil(32) * 2);
