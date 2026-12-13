@@ -28,8 +28,8 @@
 //! which can move a near-tie draft token; verification is unaffected. Since
 //! `unembed(h)` then no longer depends on the Markov chain, every slot's row is
 //! unembedded before the slot loop (`unembed_slots`): in one GEMV, reading the head
-//! once a step instead of once per slot, where this GPU gives each row the bits of a
-//! one-row GEMV of the draft head (measured at load, `measure_batched_unembed`).
+//! once a step instead of once per slot, as far as this GPU gives each row the bits
+//! of a one-row GEMV of the draft head (measured at load, `measure_batched_unembed`).
 
 use std::path::{Path, PathBuf};
 
@@ -680,11 +680,14 @@ pub(super) struct BatchedUnembed {
 }
 
 impl BatchedUnembed {
-    /// Whether `slots` rows of `head` may go in one GEMV: the measured head, and no
-    /// more rows than were measured.
-    pub(super) fn covers(&self, head: &QWeight, slots: usize) -> bool {
-        (self.ty, self.rows, self.cols) == (head.ty, head.rows, head.cols)
-            && (2..=self.max_rows).contains(&slots)
+    /// How many rows of `head` one GEMV may take: the measured count for the
+    /// measured head, 1 for any other.
+    pub(super) fn rows_per_gemv(&self, head: &QWeight) -> usize {
+        if (self.ty, self.rows, self.cols) == (head.ty, head.rows, head.cols) {
+            self.max_rows
+        } else {
+            1
+        }
     }
 }
 
@@ -952,8 +955,8 @@ impl Inkling2Dspark {
     /// with the batching. Whether it does depends on the kernel `dispatch_linear`
     /// takes, and that on the GPU (matrix units, the G16 kernels), the head's type
     /// and size and the row count; so it is measured on the head itself, once at
-    /// load: 13 GEMVs of the head at 7 slots. `None` for the lily layout, else the
-    /// most slots one GEMV unembeds (0: one at a time).
+    /// load: at most 13 GEMVs of the head at 7 slots. `None` for the lily layout,
+    /// else the most rows one GEMV takes (0: one at a time).
     pub fn measure_batched_unembed(
         &mut self,
         ctx: &MetalContext,
@@ -964,7 +967,9 @@ impl Inkling2Dspark {
             return Ok(None);
         }
         let slots = (self.scratch.max_block - 1).min(MAX_DRAFTS);
-        let max_rows = Self::batched_rows_exact(ctx, head, slots)?;
+        // The measurement only decides the batching: if it cannot run, the drafts
+        // take one-row GEMVs as before, and their own errors surface there.
+        let max_rows = Self::batched_rows_exact(ctx, head, slots).unwrap_or(1);
         if max_rows >= 2 {
             self.batched_unembed = Some(BatchedUnembed {
                 ty: head.ty,
@@ -1001,14 +1006,20 @@ impl Inkling2Dspark {
         }
         pass.commit_wait()?;
         let want = one.to_f32()?;
-        let mut exact = 1;
-        for m in 2..=slots {
+        // A GEMV of several rows that cannot run here (a kernel this build lacks, a
+        // width the GEMM refuses) ends the measurement like one that rounds
+        // differently: the drafts then take one-row GEMVs, which ran above.
+        let rows_match = |m: usize| -> Result<bool> {
             let pass = ctx.begin()?;
             let (xm, ym) = (x.view(0, &[m, h])?, many.view(0, &[m, n])?);
             Self::dispatch_linear(ctx, &pass, head, &xm, &ym, m)?;
             pass.commit_wait()?;
             let got = many.to_f32()?;
-            if got[..m * n].iter().zip(&want).any(|(a, b)| a.to_bits() != b.to_bits()) {
+            Ok(got[..m * n].iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()))
+        };
+        let mut exact = 1;
+        for m in 2..=slots {
+            if !rows_match(m).unwrap_or(false) {
                 break;
             }
             exact = m;
@@ -1060,9 +1071,9 @@ impl Inkling2Dspark {
     /// The mainline layout's `unembed(h)` for every draft slot: `hidden` holds the
     /// `rows` slots' rows, `logits_raw` gets `rows` rows of `unembed.rows` logits
     /// (`vocab_head` adds the rest). The rows do not depend on the Markov chain, so
-    /// with `batched` one GEMV over all of them reads the head once a step instead of
-    /// once per slot; `draft` sets it where `measure_batched_unembed` found the same
-    /// bits as one row at a time, so the drafts are the same either way.
+    /// GEMVs of up to `per_gemv` rows read the head once per GEMV instead of once
+    /// per slot; `draft` takes the count `measure_batched_unembed` found to give the
+    /// bits of one-row GEMVs (1 elsewhere), so the drafts are the same either way.
     fn unembed_slots(
         ctx: &MetalContext,
         pass: &crate::metal::ComputePass<'_>,
@@ -1070,7 +1081,7 @@ impl Inkling2Dspark {
         hidden: &Tensor,
         logits_raw: &Tensor,
         rows: usize,
-        batched: bool,
+        per_gemv: usize,
     ) -> Result<()> {
         ensure!(
             rows * unembed.rows <= logits_raw.numel(),
@@ -1078,14 +1089,13 @@ impl Inkling2Dspark {
             logits_raw.numel(),
             rows * unembed.rows
         );
-        if batched {
-            let out = logits_raw.view(0, &[rows, unembed.rows])?;
-            return Self::dispatch_linear(ctx, pass, unembed, hidden, &out, rows);
-        }
-        for r in 0..rows {
-            let x = hidden.view(r * unembed.cols, &[unembed.cols])?;
-            let y = logits_raw.view(r * unembed.rows, &[unembed.rows])?;
-            Self::dispatch_linear(ctx, pass, unembed, &x, &y, 1)?;
+        let (n, h) = (unembed.rows, unembed.cols);
+        let per_gemv = per_gemv.max(1);
+        for off in (0..rows).step_by(per_gemv) {
+            let m = per_gemv.min(rows - off);
+            let x = hidden.view(off * h, &[m, h])?;
+            let y = logits_raw.view(off * n, &[m, n])?;
+            Self::dispatch_linear(ctx, pass, unembed, &x, &y, m)?;
         }
         Ok(())
     }
@@ -1726,9 +1736,8 @@ impl Inkling2Dspark {
         let rnn_alt = sc.joint_out.view(0, &[rank])?;
         if block > 1 && matches!(self.markov_out, MarkovOut::Vocab { .. }) {
             let drafts = sc.hidden_norm.view(h, &[block - 1, h])?;
-            let batched = self
-                .batched_unembed
-                .is_some_and(|b| b.covers(target_output, block - 1));
+            let per_gemv =
+                self.batched_unembed.map_or(1, |b| b.rows_per_gemv(target_output));
             Self::unembed_slots(
                 ctx,
                 pass,
@@ -1736,7 +1745,7 @@ impl Inkling2Dspark {
                 &drafts,
                 &sc.logits_raw,
                 block - 1,
-                batched,
+                per_gemv,
             )?;
         }
         for slot in 1..block {

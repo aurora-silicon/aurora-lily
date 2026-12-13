@@ -602,13 +602,41 @@ fn load_takes_every_file_from_gguf_accepts() {
         std::fs::write(&p, gguf(&kv, &tensors)).expect("write");
         let r = Inkling2Dspark::load(&ctx, &p, &target());
         let _ = std::fs::remove_dir_all(&dir);
-        let d = r.unwrap_or_else(|e| panic!("{tag}: {e:#}"));
+        let mut d = r.unwrap_or_else(|e| panic!("{tag}: {e:#}"));
         assert_eq!(d.layers.len(), N_LAYER, "{tag}");
         assert_eq!(
             matches!(d.markov_out, MarkovOut::Vocab { .. }),
             vocab_head,
             "{tag}"
         );
+        // The engine's measurement after load: none for the lily layout; for the
+        // mainline layout the count `batched_rows_exact` finds for this head (one
+        // row at a time kept as no batching).
+        let mut rng = StdRng::seed_from_u64(0x1d);
+        let (h, n) = (H as usize, target().vocab_padded);
+        let raw = random_blocks(&mut rng, GgmlType::Bf16, n * h);
+        let head = QWeight::from_bytes(&ctx, &raw, GgmlType::Bf16, h, n).unwrap();
+        let got = d.measure_batched_unembed(&ctx, &head).unwrap();
+        if !vocab_head {
+            assert_eq!(got, None, "{tag}");
+            assert!(d.batched_unembed.is_none(), "{tag}");
+            continue;
+        }
+        let slots = (d.scratch.max_block - 1).min(MAX_DRAFTS);
+        let exact = Inkling2Dspark::batched_rows_exact(&ctx, &head, slots).unwrap();
+        eprintln!("{tag}: GEMVs of up to {exact} rows of a BF16 head of {n} x {h}");
+        let want = if exact >= 2 { exact } else { 0 };
+        assert_eq!(got, Some(want), "{tag}");
+        assert_eq!(
+            d.batched_unembed.map_or(1, |b| b.rows_per_gemv(&head)),
+            exact.max(1)
+        );
+        // A head whose GEMV cannot run here (Q8_0 rows of 320 values) measures as no
+        // batching instead of stopping the load.
+        let raw = random_blocks(&mut rng, GgmlType::Q8_0, n * h);
+        let q8 = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, h, n).unwrap();
+        assert_eq!(d.measure_batched_unembed(&ctx, &q8).unwrap(), Some(0), "{tag}");
+        assert!(d.batched_unembed.is_none(), "{tag}");
     }
 }
 
@@ -774,7 +802,7 @@ fn vocab_head_matches_the_unfolded_head() {
         &tx,
         &logits_raw,
         slots,
-        true,
+        slots,
     )
     .unwrap();
     for (s, z) in tz.iter().enumerate() {
@@ -803,9 +831,9 @@ fn vocab_head_matches_the_unfolded_head() {
     // A scratch too small for the slots is refused, not overrun.
     let small = Tensor::zeros(&ctx, &[padded], DType::F32).unwrap();
     let pass = ctx.begin().unwrap();
-    for batched in [true, false] {
+    for per_gemv in [slots, 1] {
         let r = Inkling2Dspark::unembed_slots(
-            &ctx, &pass, &unembed_w, &tx, &small, slots, batched,
+            &ctx, &pass, &unembed_w, &tx, &small, slots, per_gemv,
         );
         assert!(r.is_err());
     }
@@ -843,13 +871,16 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
     b
 }
 
-/// `measure_batched_unembed` decides from this GPU whether one GEMV may unembed the
-/// draft slots: each row must carry the bits of a one-row GEMV, so the batching does
-/// not change the drafts. For every head type a drafting model can have, at the size
-/// of a real vocabulary (from 32768 rows some types take other one-row kernels), the
-/// count measured on fixed inputs must hold on random ones: `unembed_slots` as `draft`
-/// calls it gives the one-row bits at 2, 3 and 7 slots. The counts are printed: they
-/// can differ between GPUs.
+/// `measure_batched_unembed` decides from this GPU how many draft slots one GEMV may
+/// unembed: each row must carry the bits of a one-row GEMV, so the batching does not
+/// change the drafts. For the draft head types (Q4_K, Q5_K, Q6_K, Q8_0 and Q2_K heads;
+/// Q8_0 and Q4_0 are also a BF16 head's drafting copies; BF16 for completeness) at
+/// the size of a real vocabulary (from 32768 rows some types take other one-row
+/// kernels), the count measured on fixed inputs must hold on random ones:
+/// `unembed_slots` with that count gives the one-row bits at 2, 3 and 7 slots. And it
+/// must not be too low: one row more than measured differs on random inputs too (or
+/// cannot run). The counts are printed; they can differ between GPUs. Types not
+/// listed (IQ quants, Q5_0) are measured the same way at load.
 #[test]
 fn measured_batching_gives_the_one_row_bits() {
     let ctx = MetalContext::new().expect("GPU context");
@@ -870,31 +901,45 @@ fn measured_batching_gives_the_one_row_bits() {
         let raw = random_blocks(&mut rng, ty, vocab * h);
         let w = QWeight::from_bytes(&ctx, &raw, ty, h, vocab).unwrap();
         let exact = Inkling2Dspark::batched_rows_exact(&ctx, &w, MAX_DRAFTS).unwrap();
-        let measured = BatchedUnembed { ty, rows: vocab, cols: h, max_rows: exact };
-        let mut line = format!("{ty:?}: one GEMV for up to {exact} rows;");
+        let mut line = format!("{ty:?}: GEMVs of up to {exact} rows;");
+        let x: Vec<f32> =
+            (0..MAX_DRAFTS * h).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let tx = Tensor::from_f32(&ctx, &x, &[MAX_DRAFTS, h]).unwrap();
+        let single = Tensor::zeros(&ctx, &[MAX_DRAFTS * vocab], DType::F32).unwrap();
+        let pass = ctx.begin().unwrap();
+        for s in 0..MAX_DRAFTS {
+            let xs = tx.view(s * h, &[h]).unwrap();
+            let ys = single.view(s * vocab, &[vocab]).unwrap();
+            Inkling2Dspark::dispatch_linear(&ctx, &pass, &w, &xs, &ys, 1).unwrap();
+        }
+        pass.commit_wait().unwrap();
+        let one = single.to_f32().unwrap();
+        let differ = |t: &Tensor, rows: usize| {
+            let v = t.to_f32().unwrap();
+            (0..rows * vocab).filter(|&i| v[i].to_bits() != one[i].to_bits()).count()
+        };
         for slots in [2usize, 3, 7] {
-            let x: Vec<f32> =
-                (0..slots * h).map(|_| rng.gen_range(-1.0..1.0)).collect();
-            let tx = Tensor::from_f32(&ctx, &x, &[slots, h]).unwrap();
-            let [got, single] = std::array::from_fn(|_| {
-                Tensor::zeros(&ctx, &[slots * vocab], DType::F32).unwrap()
-            });
-            let batched = measured.covers(&w, slots);
+            let got = Tensor::zeros(&ctx, &[slots * vocab], DType::F32).unwrap();
             let pass = ctx.begin().unwrap();
-            Inkling2Dspark::unembed_slots(&ctx, &pass, &w, &tx, &got, slots, batched)
+            let xs = tx.view(0, &[slots, h]).unwrap();
+            Inkling2Dspark::unembed_slots(&ctx, &pass, &w, &xs, &got, slots, exact)
                 .unwrap();
-            for s in 0..slots {
-                let xs = tx.view(s * h, &[h]).unwrap();
-                let ys = single.view(s * vocab, &[vocab]).unwrap();
-                Inkling2Dspark::dispatch_linear(&ctx, &pass, &w, &xs, &ys, 1).unwrap();
-            }
             pass.commit_wait().unwrap();
-            let (a, b) = (got.to_f32().unwrap(), single.to_f32().unwrap());
-            let differ =
-                a.iter().zip(&b).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
-            ok &= differ == 0;
-            let how = if batched { "one GEMV" } else { "a row each" };
-            line += &format!(" {slots} slots ({how}): {differ} differ;");
+            let d = differ(&got, slots);
+            ok &= d == 0;
+            line += &format!(" {slots} slots: {d} differ;");
+        }
+        if exact < MAX_DRAFTS {
+            let m = exact + 1;
+            let all = Tensor::zeros(&ctx, &[m * vocab], DType::F32).unwrap();
+            let pass = ctx.begin().unwrap();
+            let xs = tx.view(0, &[m, h]).unwrap();
+            let ran =
+                Inkling2Dspark::dispatch_linear(&ctx, &pass, &w, &xs, &all, m).is_ok();
+            pass.commit_wait().unwrap();
+            let d = if ran { differ(&all, m) } else { usize::MAX };
+            ok &= d > 0;
+            line += &format!(" one GEMV of {m} rows: {d} differ;");
         }
         report.push(line);
     }
@@ -903,19 +948,17 @@ fn measured_batching_gives_the_one_row_bits() {
     assert!(ok, "{report}");
 }
 
-/// The measured count applies to the measured head only, from 2 rows up to it.
+/// The measured count applies to the measured head only.
 #[test]
-fn batched_unembed_covers_only_the_measured_head() {
+fn batched_unembed_counts_only_for_the_measured_head() {
     let ctx = MetalContext::new().expect("GPU context");
     let q4k = vec![0u8; 1024 * 144];
     let w = QWeight::from_bytes(&ctx, &q4k, GgmlType::Q4K, 256, 1024).unwrap();
     let b = BatchedUnembed { ty: GgmlType::Q4K, rows: 1024, cols: 256, max_rows: 4 };
-    assert!(!b.covers(&w, 1));
-    assert!(b.covers(&w, 2) && b.covers(&w, 4));
-    assert!(!b.covers(&w, 5));
+    assert_eq!(b.rows_per_gemv(&w), 4);
     let other = QWeight::from_bytes(&ctx, &q4k, GgmlType::Q4K, 512, 512).unwrap();
-    assert!(!b.covers(&other, 2));
+    assert_eq!(b.rows_per_gemv(&other), 1);
     let q8 = vec![0u8; 1024 * 8 * 34];
     let other = QWeight::from_bytes(&ctx, &q8, GgmlType::Q8_0, 256, 1024).unwrap();
-    assert!(!b.covers(&other, 2));
+    assert_eq!(b.rows_per_gemv(&other), 1);
 }
