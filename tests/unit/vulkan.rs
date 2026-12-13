@@ -372,13 +372,36 @@ client_limit 0
 unreclaimable_limit 10865344512
 client_unreclaimable_limit 8107589632
 ";
-    assert_eq!(parse_aurora_gpu_memory_limit(sample), Some(8_107_589_632));
+    assert_eq!(parse_aurora_gpu_memory_limit(sample, true), Some(8_107_589_632));
 
     let both = "client_limit 12000000000\nclient_unreclaimable_limit 8107589632\n";
-    assert_eq!(parse_aurora_gpu_memory_limit(both), Some(8_107_589_632));
+    assert_eq!(parse_aurora_gpu_memory_limit(both, true), Some(8_107_589_632));
+    // Where the unreclaimable limit does not bound device memory (idle
+    // reclaim), only `client_limit` counts.
+    assert_eq!(parse_aurora_gpu_memory_limit(both, false), Some(12_000_000_000));
+    assert_eq!(parse_aurora_gpu_memory_limit(sample, false), None);
 
     let unlimited = "client_limit 0\nclient_unreclaimable_limit 0\n";
-    assert_eq!(parse_aurora_gpu_memory_limit(unlimited), None);
+    assert_eq!(parse_aurora_gpu_memory_limit(unlimited, true), None);
+}
+
+/// Host-memory imports stop at the kernel's per-client limit less the
+/// headroom, so a large GGUF load reads the rest instead of importing until
+/// the kernel refuses.
+#[test]
+fn import_fits_stops_imports_at_the_limit() {
+    use crate::qwen4exp::weights::AURORA_HEADROOM;
+    const GIB: u64 = 1 << 30;
+    // `aurora_import_limit` on a 32 GB M5: the 15 947 677 696-byte share less
+    // the headroom.
+    let limit = Some(15_947_677_696 - AURORA_HEADROOM);
+    assert!(import_fits(0, GIB, limit));
+    assert!(import_fits(13 * GIB, GIB, limit));
+    assert!(!import_fits(14 * GIB, GIB, limit));
+    assert!(import_fits(0, 15_947_677_696 - AURORA_HEADROOM, limit));
+    assert!(!import_fits(1, 15_947_677_696 - AURORA_HEADROOM, limit));
+    // No limit known: every import is tried.
+    assert!(import_fits(u64::MAX, GIB, None));
 }
 
 #[test]

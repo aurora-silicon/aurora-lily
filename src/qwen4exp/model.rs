@@ -1865,9 +1865,6 @@ pub(crate) fn auto_gguf_memory_limit(
     // Keep 1.5 GB below Vulkan's recommended working set and below live
     // MemAvailable for the compositor, OS, and NVMe page cache.
     const GPU_HEADROOM: u64 = 1_500_000_000;
-    // Keep 384 MiB below the aurora kernel's per-client/unreclaimable GPU cap
-    // for driver/pipeline allocations.
-    const AURORA_HEADROOM: u64 = 384 << 20;
     const MAX_HOST_RESERVE: u64 = 16 << 30;
 
     let host_cap =
@@ -1885,7 +1882,7 @@ pub(crate) fn auto_gguf_memory_limit(
     let aurora_cap = (!simulated_memory)
         .then_some(aurora_gpu_budget)
         .flatten()
-        .map(|c| c.saturating_sub(AURORA_HEADROOM));
+        .map(|c| c.saturating_sub(weights::AURORA_HEADROOM));
     let budget =
         [host_cap, avail_cap, gpu_cap, aurora_cap].into_iter().flatten().min()?;
     (file_bytes.saturating_add(UNCONSTRAINED_OVERHEAD) > budget).then_some(budget)
@@ -2026,7 +2023,7 @@ impl Qwen4ExpModel {
                         .flatten();
                     let aurora_cap = machine_memory
                         .is_none()
-                        .then(weights::aurora_gpu_budget)
+                        .then(|| weights::aurora_gpu_budget(ctx))
                         .flatten();
                     auto_gguf_memory_limit(
                         file_bytes,

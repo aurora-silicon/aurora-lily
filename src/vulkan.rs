@@ -744,11 +744,23 @@ struct Dev {
     /// Signalled to `n` by the `n`th command buffer submitted.
     completed: vk::Semaphore,
     memory_type: u32,
+    /// The heap `memory_type` belongs to.
+    heap_index: u32,
+    /// The size of that heap.
     heap_bytes: u64,
+    /// VK_EXT_memory_budget, when the device has it: the driver's estimate
+    /// of how much of the heap this process can allocate now
+    /// ([`MetalContext::heap_budget`]).
+    memory_budget: bool,
     modules: Mutex<HashMap<&'static str, vk::ShaderModule>>,
     pipelines: Mutex<HashMap<(&'static str, [u32; 3]), vk::Pipeline>>,
     allocated: AtomicUsize,
     allocations: AtomicUsize,
+    /// Bytes of host memory that live buffers import (`import_host`).
+    imported: AtomicUsize,
+    /// How much host memory [`MetalContext::new_buffer_mapped`] imports
+    /// before it reads instead ([`aurora_import_limit`]); `None`: no limit.
+    import_limit: Option<u64>,
     /// VK_EXT_external_memory_host, when the device has it: buffers over host
     /// memory, without a copy.
     host_import: Option<HostImport>,
@@ -774,6 +786,9 @@ struct Dev {
     /// VK_EXT_pageable_device_local_memory, when the device has it: memory
     /// priority 1.0 keeps a buffer's memory resident.
     priority: Option<ash::ext::pageable_device_local_memory::Device>,
+    /// Whether the device exposes VK_EXT_pageable_device_local_memory
+    /// ([`MetalContext::pages_device_memory`]), enabled or not.
+    pageable_memory: bool,
     /// Whether VK_KHR_cooperative_matrix and VK_KHR_shader_bfloat16 are
     /// enabled with 16x16x16 shapes: the 16x16 matrix-unit kernels (`_nax`,
     /// `_mu`) need both.
@@ -1129,6 +1144,8 @@ impl Dev {
                 && cooperative2.reductions == vk::TRUE
                 && cooperative2.per_element_operations == vk::TRUE;
             let import = has(ash::ext::external_memory_host::NAME);
+            let memory_budget = has(ash::ext::memory_budget::NAME);
+            let pageable_memory = has(ash::ext::pageable_device_local_memory::NAME);
             let has_dma_buf = has(ash::khr::external_memory_fd::NAME)
                 && has(ash::ext::external_memory_dma_buf::NAME);
             let queue_family_foreign = has(ash::ext::queue_family_foreign::NAME);
@@ -1150,6 +1167,9 @@ impl Dev {
             }
             if import {
                 names.push(ash::ext::external_memory_host::NAME.as_ptr());
+            }
+            if memory_budget {
+                names.push(ash::ext::memory_budget::NAME.as_ptr());
             }
             if has_dma_buf {
                 names.push(ash::khr::external_memory_fd::NAME.as_ptr());
@@ -1375,11 +1395,15 @@ impl Dev {
                 layout,
                 completed,
                 memory_type,
+                heap_index: heap,
                 heap_bytes,
+                memory_budget,
                 modules: Mutex::new(HashMap::new()),
                 pipelines: Mutex::new(HashMap::new()),
                 allocated: AtomicUsize::new(0),
                 allocations: AtomicUsize::new(0),
+                imported: AtomicUsize::new(0),
+                import_limit: aurora_import_limit(),
                 host_import,
                 dma_buf,
                 queue_family_foreign,
@@ -1387,6 +1411,7 @@ impl Dev {
                 ext_wait_in_flight: AtomicUsize::new(0),
                 queue_unconfirmed: AtomicBool::new(false),
                 priority,
+                pageable_memory,
                 matrix_units,
                 matrix16_int8_hw,
                 matrix16_int8: AtomicBool::new(false),
@@ -1575,6 +1600,7 @@ impl Dev {
                         && let Some(hint) = aurora_mem_limit_hint(
                             self.allocated.load(Ordering::Relaxed),
                             len,
+                            self.pageable_memory,
                         )
                     {
                         bail!("failed to allocate {len}-byte buffer: {e} ({hint})");
@@ -1619,6 +1645,7 @@ impl Dev {
                 file: None,
                 dmabuf_id: None,
                 kept: Arc::new(AtomicBool::new(false)),
+                imported: 0,
             }))
         }
     }
@@ -1723,6 +1750,7 @@ impl Dev {
             );
             self.allocated.fetch_add(size as usize, Ordering::Relaxed);
             self.allocations.fetch_add(1, Ordering::Relaxed);
+            self.imported.fetch_add(size as usize, Ordering::Relaxed);
             Ok(Rc::new(GpuBuffer {
                 dev: self.clone(),
                 buffer,
@@ -1734,6 +1762,7 @@ impl Dev {
                 file,
                 dmabuf_id: None,
                 kept: Arc::new(AtomicBool::new(false)),
+                imported: size as usize,
             }))
         }
     }
@@ -1867,6 +1896,7 @@ impl Dev {
                 file: None,
                 dmabuf_id: Some(dmabuf_id),
                 kept: Arc::new(AtomicBool::new(false)),
+                imported: 0,
             });
             Ok((buf, fd))
         }
@@ -2015,6 +2045,7 @@ impl Dev {
                 file: None,
                 dmabuf_id: Some(dmabuf_id),
                 kept: Arc::new(AtomicBool::new(false)),
+                imported: 0,
             }))
         }
     }
@@ -2126,6 +2157,9 @@ pub struct GpuBuffer {
     dmabuf_id: Option<(u64, u64)>,
     /// Whether [`Residency::keep`] last kept the memory resident.
     kept: Arc<AtomicBool>,
+    /// Bytes of host memory the buffer imports, counted in `Dev::imported`
+    /// while it lives; 0 for device memory.
+    imported: usize,
 }
 
 impl GpuBuffer {
@@ -2224,6 +2258,7 @@ impl Drop for GpuBuffer {
         self.file = None;
         self.dev.allocated.fetch_sub(self.reserved, Ordering::Relaxed);
         self.dev.allocations.fetch_sub(1, Ordering::Relaxed);
+        self.dev.imported.fetch_sub(self.imported, Ordering::Relaxed);
     }
 }
 
@@ -3593,27 +3628,44 @@ impl MetalContext {
                 .max(host.alignment);
             let base = offset - offset % page as u64;
             let inner = usize::try_from(offset - base)?;
-            let mapped =
-                FileMapping::new(&file, base, (inner + len).next_multiple_of(page))
-                    .and_then(|mapping| {
-                        // SAFETY: the buffer owns the mapping it is made over.
-                        unsafe {
-                            self.dev.import_host(
-                                mapping.ptr,
-                                inner + len,
-                                Some(mapping),
-                            )
-                        }
-                    });
-            match mapped {
-                Ok(buf) => return Ok((buf, inner)),
-                Err(e) if std::env::var_os("LILY_TRACE_MAPPED").is_some() => {
-                    eprintln!(
-                        "mapped buffer of {}: reading instead: {e:#}",
-                        path.display()
-                    );
+            let trace = std::env::var_os("LILY_TRACE_MAPPED").is_some();
+            let size = (inner + len).next_multiple_of(host.alignment) as u64;
+            let imported = self.dev.imported.load(Ordering::Relaxed) as u64;
+            // A check, not a reservation: an import made meanwhile on another
+            // thread can pass it, and the kernel's refusal then falls back to
+            // reading as before.
+            if import_fits(imported, size, self.dev.import_limit) {
+                let mapped =
+                    FileMapping::new(&file, base, (inner + len).next_multiple_of(page))
+                        .and_then(|mapping| {
+                            // SAFETY: the buffer owns the mapping it is made over.
+                            unsafe {
+                                self.dev.import_host(
+                                    mapping.ptr,
+                                    inner + len,
+                                    Some(mapping),
+                                )
+                            }
+                        });
+                match mapped {
+                    Ok(buf) => return Ok((buf, inner)),
+                    Err(e) if trace => {
+                        eprintln!(
+                            "mapped buffer of {}: reading instead: {e:#}",
+                            path.display()
+                        );
+                    }
+                    Err(_) => {}
                 }
-                Err(_) => {}
+            } else if trace {
+                eprintln!(
+                    "mapped buffer of {}: reading instead: importing {size} more bytes \
+                     of host memory ({imported} imported) would pass {} bytes, the \
+                     kernel's per-client limit on unreclaimable memory for this device \
+                     file less headroom",
+                    path.display(),
+                    self.dev.import_limit.unwrap_or(0)
+                );
             }
         }
         // SAFETY: sysconf has no preconditions.
@@ -3899,6 +3951,41 @@ impl MetalContext {
     /// kernel's per-client limit, or `heap_memory_percent` of RAM).
     pub fn recommended_working_set(&self) -> usize {
         self.dev.heap_bytes as usize
+    }
+
+    /// The driver's estimate of how much of the heap this process can
+    /// allocate now, what it holds included (VK_EXT_memory_budget
+    /// `heapBudget`), or `None` without the extension. Unlike the heap size it
+    /// follows free memory and the driver's own admission limit: Borealis
+    /// never reports more than it lets the process allocate.
+    pub fn heap_budget(&self) -> Option<u64> {
+        if !self.dev.memory_budget {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties =
+            vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: the instance and physical device live as long as `dev`, and
+        // the device reports VK_EXT_memory_budget, so the chained structure is
+        // one it fills in.
+        unsafe {
+            self.dev.instance.get_physical_device_memory_properties2(
+                self.dev.physical,
+                &mut properties,
+            );
+        }
+        let index = self.dev.heap_index as usize;
+        budget.heap_budget.get(index).copied().filter(|&b| b > 0)
+    }
+
+    /// Whether the device can page device memory out
+    /// (VK_EXT_pageable_device_local_memory). Borealis exposes it only when
+    /// the `aurora` kernel gives it residency control, which the kernel does
+    /// only for GPUs whose VMs have idle reclaim (G17): on those, the kernel's
+    /// per-client unreclaimable limit does not bound device memory
+    /// (`qwen4exp::weights::share_spares_device_memory`).
+    pub fn pages_device_memory(&self) -> bool {
+        self.dev.pageable_memory
     }
 
     /// Bytes currently allocated on the device by this process.
@@ -5356,16 +5443,19 @@ const FAULT_POLL_MS: u64 = 50;
 /// checks of the pass's done signal.
 pub const POLL_INTERVAL: Duration = Duration::from_micros(20);
 
-/// Parses the smallest nonzero per-client byte limit (`client_limit` or
-/// `client_unreclaimable_limit`) from an `aurora` DRM `gpu_memory` sysfs file.
-fn parse_aurora_gpu_memory_limit(text: &str) -> Option<u64> {
+/// Parses the smallest nonzero per-client byte limit from an `aurora` DRM
+/// `gpu_memory` sysfs file: `client_limit` or, when `share` is set,
+/// `client_unreclaimable_limit`.
+fn parse_aurora_gpu_memory_limit(text: &str, share: bool) -> Option<u64> {
     let mut best: Option<u64> = None;
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         let (Some(key), Some(val)) = (parts.next(), parts.next()) else {
             continue;
         };
-        if matches!(key, "client_limit" | "client_unreclaimable_limit")
+        let counts =
+            key == "client_limit" || (share && key == "client_unreclaimable_limit");
+        if counts
             && let Ok(bytes) = val.parse::<u64>()
             && bytes > 0
         {
@@ -5375,10 +5465,58 @@ fn parse_aurora_gpu_memory_limit(text: &str) -> Option<u64> {
     best
 }
 
+/// How much host memory this process may import before the Apple Silicon
+/// `aurora` kernel refuses the import (VK_EXT_external_memory_host, which the
+/// kernel pins as `GEM_USERPTR`): its per-client limit
+/// ([`parse_aurora_gpu_memory_limit`]) less
+/// [`AURORA_HEADROOM`](crate::qwen4exp::weights::AURORA_HEADROOM). The limit
+/// is per open DRM file, and this process imports through one. On GPUs with
+/// idle VM reclaim (G17) `client_unreclaimable_limit` bounds only memory
+/// reclaim cannot release, such as these imports, and not device memory, so a
+/// GGUF load larger than it maps up to here and reads the rest
+/// ([`MetalContext::new_buffer_mapped`]) instead of importing until refused.
+/// `None` without an `aurora` kernel or a limit.
+fn aurora_import_limit() -> Option<u64> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("card") || name_str.contains('-') {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path().join("device/gpu_memory"))
+        else {
+            continue;
+        };
+        if let Some(limit) = parse_aurora_gpu_memory_limit(&text, true) {
+            return Some(
+                limit.saturating_sub(crate::qwen4exp::weights::AURORA_HEADROOM),
+            );
+        }
+    }
+    None
+}
+
+/// Whether importing `size` more bytes of host memory, with `imported` bytes
+/// imported already, stays within `limit` ([`aurora_import_limit`]).
+fn import_fits(imported: u64, size: u64, limit: Option<u64>) -> bool {
+    limit.is_none_or(|limit| imported.saturating_add(size) <= limit)
+}
+
 /// When `vkAllocateMemory` fails with `ERROR_OUT_OF_DEVICE_MEMORY` on an
-/// Apple Silicon `aurora` kernel whose per-client unreclaimable limit is
-/// below the process's requested total, returns an actionable sysfs hint.
-fn aurora_mem_limit_hint(allocated: usize, requested: usize) -> Option<String> {
+/// Apple Silicon `aurora` kernel whose per-client limit is below the
+/// process's requested total, returns an actionable sysfs hint. The
+/// unreclaimable limit counts only where it bounds device memory: not on a
+/// device that pages it out (`pageable`) with idle reclaim
+/// (`qwen4exp::weights::share_spares_device_memory`), where the driver's own
+/// limit refused the allocation.
+fn aurora_mem_limit_hint(
+    allocated: usize,
+    requested: usize,
+    pageable: bool,
+) -> Option<String> {
     let entries = std::fs::read_dir("/sys/class/drm").ok()?;
     let need = (allocated as u64).saturating_add(requested as u64);
     for entry in entries.flatten() {
@@ -5393,7 +5531,9 @@ fn aurora_mem_limit_hint(allocated: usize, requested: usize) -> Option<String> {
         let Ok(text) = std::fs::read_to_string(dev.join("gpu_memory")) else {
             continue;
         };
-        let Some(limit) = parse_aurora_gpu_memory_limit(&text) else {
+        let share =
+            !crate::qwen4exp::weights::share_spares_device_memory(&text, pageable);
+        let Some(limit) = parse_aurora_gpu_memory_limit(&text, share) else {
             continue;
         };
         if need > limit {
