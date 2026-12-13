@@ -37,7 +37,7 @@ use crate::ane::{
     sync_file_is_signaled, sync_file_wait_and_check,
 };
 use crate::ane_hwx::{
-    AneTarget, WeightMatrix, compile_gelu_mlp, compile_linear_fp16,
+    AneTarget, WeightMatrix, compile_geglu_ffn, compile_gelu_mlp, compile_linear_fp16,
     compile_linear_int4, compile_linear_int8, compile_swiglu_ffn,
     quantize_weights_per_channel_int4, quantize_weights_per_channel_int8,
     surface_row_stride,
@@ -158,6 +158,56 @@ pub fn resolve_prefill_config(
     auto_supported: bool,
 ) -> Option<AnePrefillConfig> {
     resolve_prefill_config_with_default(prefill, mixer, auto_supported, AneQuant::Int4)
+}
+
+/// Conservative pre-compile estimate of total physical ANE resident bytes
+/// (input/output surfaces plus mapped `__KERN_0` weights and retained `.hwx`
+/// replay snapshot) for a single linear projection `[out_c, in_c]` at spatial
+/// width `chunk_m`.
+pub fn estimate_linear_resident_bytes(
+    quant: AneQuant,
+    in_c: usize,
+    out_c: usize,
+    chunk_m: usize,
+) -> u64 {
+    const ANE_PAGE: u64 = 16384;
+    let surfaces = (crate::ane_hwx::surface_alloc_bytes(in_c, chunk_m) as u64)
+        .saturating_add(crate::ane_hwx::surface_alloc_bytes(out_c, chunk_m) as u64);
+    let elems = (in_c as u64).saturating_mul(out_c as u64);
+    let weight_bytes = match quant {
+        AneQuant::Int4 => elems.div_ceil(2).saturating_add((out_c as u64) * 2),
+        AneQuant::Int8 => elems.saturating_add((out_c as u64) * 2),
+        AneQuant::Fp16 => elems.saturating_mul(2),
+    };
+    let aligned_w = weight_bytes.next_multiple_of(ANE_PAGE);
+    // Kernel retains both the mapped `__KERN_0` segment and the full `.hwx`
+    // replay snapshot, plus text + 4x16 KiB aux buffers (~192 KiB).
+    surfaces.saturating_add(aligned_w.saturating_mul(2)).saturating_add(192 << 10)
+}
+
+/// Conservative pre-compile estimate of total physical ANE resident bytes for
+/// a fused gated FFN subgraph (`gate`, `up`, `down`: `hidden -> ff -> hidden`)
+/// at spatial width `chunk_m`.
+pub fn estimate_gated_ffn_resident_bytes(
+    quant: AneQuant,
+    hidden: usize,
+    ff: usize,
+    chunk_m: usize,
+) -> u64 {
+    const ANE_PAGE: u64 = 16384;
+    let surfaces = (crate::ane_hwx::surface_alloc_bytes(hidden, chunk_m) as u64)
+        .saturating_mul(2)
+        .saturating_add(crate::ane_hwx::surface_alloc_bytes(ff, chunk_m) as u64);
+    let elems = (hidden as u64).saturating_mul(ff as u64).saturating_mul(3);
+    let scales =
+        ((ff as u64).saturating_mul(2).saturating_add(hidden as u64)).saturating_mul(2);
+    let weight_bytes = match quant {
+        AneQuant::Int4 => elems.div_ceil(2).saturating_add(scales),
+        AneQuant::Int8 => elems.saturating_add(scales),
+        AneQuant::Fp16 => elems.saturating_mul(2),
+    };
+    let aligned_w = weight_bytes.next_multiple_of(ANE_PAGE);
+    surfaces.saturating_add(aligned_w.saturating_mul(2)).saturating_add(256 << 10)
 }
 
 /// Timeout when draining an accepted ANE `sync_file` completion handle.
@@ -482,6 +532,19 @@ impl AneLinear {
             AneLinearBackend::MmapInPlace { .. } => 0,
         };
         self.prog.kernel_resident_bytes().saturating_sub(imported)
+    }
+
+    /// Total physical memory held by this program across both Vulkan-imported
+    /// `dma-buf` surfaces and kernel-side ANE allocations (`hwx` segments,
+    /// aux buffers, and retained replay snapshot).
+    pub fn total_resident_bytes(&self) -> usize {
+        let imported = match &self.backend {
+            AneLinearBackend::DmaBufSync { in_gpu, out_gpu, .. } => {
+                in_gpu.reserved_bytes() + out_gpu.reserved_bytes()
+            }
+            AneLinearBackend::MmapInPlace { .. } => 0,
+        };
+        self.prog.kernel_resident_bytes().max(imported)
     }
 
     /// Bytes of Borealis GPU memory imported for this program's input and
@@ -1095,6 +1158,151 @@ impl AneLinear {
         }
     }
 
+    /// Two-phase F32 ANE launch (phase 1): packs `input` (`[m, in_channels]`
+    /// F32) and submits this program to ANE, returning a fresh GPU
+    /// `ComputePass` on which independent GPU work (such as Gemma 4 MoE routing
+    /// and routed experts) can run concurrently.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kick_f32<'a>(
+        &mut self,
+        ctx: &'a MetalContext,
+        pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        input: &Tensor,
+        m: usize,
+    ) -> Result<(ComputePass<'a>, AneKickHandle)> {
+        ensure!(
+            m > 0 && m <= self.chunk_m,
+            "ANE F32 kick rows {m} outside compiled 1..={}",
+            self.chunk_m
+        );
+        ensure!(input.dtype() == DType::F32, "ANE F32 input must be F32");
+        let need_in =
+            m.checked_mul(self.in_channels).context("ANE F32 input overflow")?;
+        ensure!(
+            input.numel() >= need_in,
+            "ANE F32 input has {} elems, need {need_in}",
+            input.numel()
+        );
+        self.ensure_healthy()?;
+        match &mut self.backend {
+            AneLinearBackend::DmaBufSync { in_gpu, sems, in_foreign, .. } => {
+                let sem_slot = sems.alloc_slot();
+                let (sem_gpu_to_ane, sem_ane_to_gpu) = sems.pair(sem_slot);
+                if *in_foreign {
+                    pass.external_buffer_acquire(in_gpu)?;
+                }
+                ane_k::pack_f32_to_f16(
+                    ctx,
+                    &pass,
+                    input,
+                    in_gpu,
+                    m,
+                    self.in_channels,
+                    self.in_stride,
+                )?;
+                pass.external_buffer_release(in_gpu)?;
+                pass.signal_external_semaphore(sem_gpu_to_ane)?;
+                let pending = pass.commit()?;
+                *in_foreign = true;
+                let handoff = (|| -> Result<()> {
+                    pending.wait_submitted()?;
+                    let in_fd = sem_gpu_to_ane.export_sync_file()?;
+                    let out_fd =
+                        self.prog.exec_sync(in_fd.as_ref(), true)?.ok_or_else(
+                            || anyhow!("H16_EXEC_SYNC returned no out_fence"),
+                        )?;
+                    let out_fd = ring
+                        .track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
+                    sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
+                    Ok(())
+                })();
+                if let Err(e) = handoff {
+                    self.quarantined.store(true, Ordering::Release);
+                    let _ = ring.push(pending);
+                    return Err(e);
+                }
+                ring.push(pending)?;
+                Ok((begin_pass(ctx)?, AneKickHandle { m, sem_slot }))
+            }
+            AneLinearBackend::MmapInPlace { in_map, .. } => {
+                pass.commit_wait()?;
+                let in_f32 = read_tensor_f32_prefix(input, need_in)?;
+                // SAFETY: GPU pass finished and ANE is idle on `self.prog`.
+                pack_f32_to_fp16_surface(
+                    &in_f32,
+                    m,
+                    self.in_channels,
+                    self.in_stride,
+                    unsafe { in_map.as_mut_slice()? },
+                )?;
+                self.prog.exec_in_place()?;
+                Ok((begin_pass(ctx)?, AneKickHandle { m, sem_slot: 0 }))
+            }
+        }
+    }
+
+    /// Two-phase F32 ANE launch (phase 2): consumes the [`AneKickHandle`]
+    /// from [`Self::kick_f32`], waits for the ANE completion fence, and unpacks
+    /// the output surface into F32 `dst`.
+    pub fn finish_f32(
+        &mut self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        dst: &Tensor,
+        handle: AneKickHandle,
+    ) -> Result<()> {
+        let m = handle.m;
+        let sem_slot = handle.sem_slot;
+        ensure!(
+            m > 0 && m <= self.chunk_m,
+            "ANE F32 finish rows {m} outside compiled 1..={}",
+            self.chunk_m
+        );
+        ensure!(dst.dtype() == DType::F32, "ANE F32 finish expects F32 dst");
+        let need_out =
+            m.checked_mul(self.out_channels).context("ANE F32 output overflow")?;
+        ensure!(
+            dst.numel() >= need_out,
+            "ANE F32 finish dst has {} elems, need {need_out}",
+            dst.numel()
+        );
+        self.ensure_healthy()?;
+        match &mut self.backend {
+            AneLinearBackend::DmaBufSync { out_gpu, sems, .. } => {
+                let (_, sem_ane_to_gpu) = sems.pair(sem_slot);
+                pass.wait_external_semaphore(sem_ane_to_gpu)?;
+                pass.external_buffer_acquire(out_gpu)?;
+                ane_k::unpack_f16_to_f32(
+                    ctx,
+                    pass,
+                    out_gpu,
+                    self.out_stride,
+                    0,
+                    dst,
+                    m,
+                    self.out_channels,
+                )?;
+                pass.external_buffer_release(out_gpu)?;
+                pass.memory_barrier()
+            }
+            AneLinearBackend::MmapInPlace { out_map, .. } => {
+                let mut dst_f32 = vec![0.0f32; need_out];
+                // SAFETY: `exec_in_place` already completed in `kick_f32`.
+                unpack_fp16_surface_slice_to_f32(
+                    unsafe { out_map.as_slice() },
+                    self.out_stride,
+                    0,
+                    m,
+                    self.out_channels,
+                    &mut dst_f32,
+                )?;
+                write_tensor_f32_prefix(dst, &dst_f32)
+            }
+        }
+    }
+
     /// Runs `[total_m, in_channels] -> [total_m, out_channels]` directly over
     /// row-major BF16 GPU tensors in chunks of at most `chunk_m`, chaining
     /// Borealis <-> ANE in-kernel via `dma-buf` + `SYNC_FD`.
@@ -1429,28 +1637,65 @@ pub fn compile_swiglu_ffn_weights(
     up_f32: &[f32],
     down_f32: &[f32],
 ) -> Result<Vec<u8>> {
+    compile_gated_ffn_weights(
+        chip, quant, m, hidden, ff, gate_f32, up_f32, down_f32, false,
+    )
+}
+
+/// Compiles a full dense GeGLU FFN (`gate`, `up`, `down` with tanh-GELU) into
+/// a single multi-op ABI v3 `.hwx` subgraph program.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_geglu_ffn_weights(
+    chip: u32,
+    quant: AneQuant,
+    m: usize,
+    hidden: usize,
+    ff: usize,
+    gate_f32: &[f32],
+    up_f32: &[f32],
+    down_f32: &[f32],
+) -> Result<Vec<u8>> {
+    compile_gated_ffn_weights(
+        chip, quant, m, hidden, ff, gate_f32, up_f32, down_f32, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_gated_ffn_weights(
+    chip: u32,
+    quant: AneQuant,
+    m: usize,
+    hidden: usize,
+    ff: usize,
+    gate_f32: &[f32],
+    up_f32: &[f32],
+    down_f32: &[f32],
+    geglu: bool,
+) -> Result<Vec<u8>> {
+    let kind = if geglu { "GeGLU" } else { "SwiGLU" };
     ensure!(
         m > 0 && hidden > 0 && ff > 0,
-        "SwiGLU FFN dimensions must be non-zero (m={m}, hidden={hidden}, ff={ff})"
+        "{kind} FFN dimensions must be non-zero (m={m}, hidden={hidden}, ff={ff})"
     );
     let expected = ff
         .checked_mul(hidden)
-        .ok_or_else(|| anyhow!("SwiGLU FFN weight size overflow ({ff} x {hidden})"))?;
+        .ok_or_else(|| anyhow!("{kind} FFN weight size overflow ({ff} x {hidden})"))?;
     ensure!(
         gate_f32.len() == expected
             && up_f32.len() == expected
             && down_f32.len() == expected,
-        "SwiGLU FFN weight len mismatch (gate={}, up={}, down={}, expected={expected})",
+        "{kind} FFN weight len mismatch (gate={}, up={}, down={}, expected={expected})",
         gate_f32.len(),
         up_f32.len(),
         down_f32.len(),
     );
+    let compile = if geglu { compile_geglu_ffn } else { compile_swiglu_ffn };
     let compiled = match quant {
         AneQuant::Int4 => {
             let (g_c, g_s) = quantize_weights_per_channel_int4(gate_f32, ff, hidden)?;
             let (u_c, u_s) = quantize_weights_per_channel_int4(up_f32, ff, hidden)?;
             let (d_c, d_s) = quantize_weights_per_channel_int4(down_f32, hidden, ff)?;
-            compile_swiglu_ffn(
+            compile(
                 chip,
                 m,
                 hidden,
@@ -1464,7 +1709,7 @@ pub fn compile_swiglu_ffn_weights(
             let (g_c, g_s) = quantize_weights_per_channel_int8(gate_f32, ff, hidden)?;
             let (u_c, u_s) = quantize_weights_per_channel_int8(up_f32, ff, hidden)?;
             let (d_c, d_s) = quantize_weights_per_channel_int8(down_f32, hidden, ff)?;
-            compile_swiglu_ffn(
+            compile(
                 chip,
                 m,
                 hidden,
@@ -1481,7 +1726,7 @@ pub fn compile_swiglu_ffn_weights(
                 up_f32.par_iter().map(|&v| f16::from_f32(v).to_bits()).collect();
             let d_f16: Vec<u16> =
                 down_f32.par_iter().map(|&v| f16::from_f32(v).to_bits()).collect();
-            compile_swiglu_ffn(
+            compile(
                 chip,
                 m,
                 hidden,

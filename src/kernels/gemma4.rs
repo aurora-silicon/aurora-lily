@@ -866,7 +866,8 @@ impl MoeGroupScratch {
         pool: &Tensor,
     ) -> Result<Self> {
         let pairs = rows * used;
-        let max_tiles = pairs.div_ceil(64) + experts;
+        let tile_rows = if !ctx.matrix_units() && ctx.matrix8_f16() { 32 } else { 64 };
+        let max_tiles = pairs.div_ceil(tile_rows) + experts;
         ensure!(
             pool.dtype() == DType::F32 && pool.numel() >= Self::pool_len(rows, used, ff, hidden),
             "grouped MoE pool of {}",
@@ -914,42 +915,105 @@ pub fn moe_grouped(
     used: usize,
     experts: usize,
 ) -> Result<()> {
+    moe_grouped_slotted(
+        ctx, pass, gate_up, down, ff, x, sel, weights, out, sc, None, m, used, experts,
+    )
+}
+
+/// Like [`moe_grouped`], with an optional `(slot_of, n_slots)` expert-cache
+/// remapping table so `gate_up` and `down` can live in a shared slab of
+/// `n_slots` slots while `sel` carries global expert ids `0..experts`.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_slotted(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate_up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    weights: &Tensor,
+    out: &Tensor,
+    sc: &MoeGroupScratch,
+    slot_of: Option<(&Tensor, usize)>,
+    m: usize,
+    used: usize,
+    experts: usize,
+) -> Result<()> {
     check_f32(&[x, weights, out])?;
     let hidden = gate_up.cols;
     let pairs = m * used;
     let mu = ctx.matrix_units();
+    let can_m8 = !mu && ctx.matrix8_f16();
+    let gu_m8 =
+        can_m8.then(|| crate::kernels::inkling2::sgemm_moe_m8_name(gate_up.ty)).flatten();
+    let dn_m8 =
+        can_m8.then(|| crate::kernels::inkling2::sgemm_moe_m8_name(down.ty)).flatten();
+    let tiles_32 = pairs.div_ceil(32) + experts;
+    let tile_rows =
+        if gu_m8.is_some() && dn_m8.is_some() && sc.tiles.numel() >= 3 * tiles_32 {
+            32
+        } else {
+            64
+        };
     ensure!(
         sc.pairs.numel() >= pairs && (!mu || sc.xb.numel() >= m * hidden),
         "grouped MoE scratch"
     );
     ensure!(used.is_power_of_two(), "experts used {used}");
+    let expected_slots = slot_of.map_or(experts, |(_, n_slots)| n_slots);
     ensure!(
         hidden.is_multiple_of(64)
             && ff.is_multiple_of(64)
+            && gate_up.rows == expected_slots * 2 * ff
             && down.cols == ff
-            && down.rows == experts * hidden,
-        "grouped experts of {ff} x {hidden}"
+            && down.rows == expected_slots * hidden,
+        "grouped experts of {ff} x {hidden} (expected {expected_slots} slots)"
     );
-    let group = ctx.pipeline("glm53_moe_group", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &group,
-        &[
-            sel.binding(),
-            sc.pairs.binding(),
-            sc.tiles.binding(),
-            sc.tile_count.binding(),
-        ],
-        &[&u32_bytes(pairs), &u32_bytes(experts), &u32_bytes(64)],
-        Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (1024, 1, 1) },
-    )?;
+    if let Some((table, n_slots)) = slot_of {
+        crate::kernels::qwen_gguf::moe_group_slots_raw(
+            ctx,
+            pass,
+            sel,
+            &sc.pairs,
+            &sc.tiles,
+            &sc.tile_count,
+            table,
+            pairs,
+            experts,
+            n_slots,
+            tile_rows,
+        )?;
+    } else {
+        let group = ctx.pipeline("glm53_moe_group", SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &group,
+            &[
+                sel.binding(),
+                sc.pairs.binding(),
+                sc.tiles.binding(),
+                sc.tile_count.binding(),
+            ],
+            &[&u32_bytes(pairs), &u32_bytes(experts), &u32_bytes(tile_rows)],
+            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (1024, 1, 1) },
+        )?;
+    }
     if mu {
         crate::kernels::glm53::to_bf16(ctx, pass, x, &sc.xb, m * hidden)?;
     }
     pass.memory_barrier()?;
-    let max_tiles = pairs.div_ceil(64) + experts;
-    let gemm =
-        |w: &QWeight, x: &Tensor, y: &Tensor, n: usize, x_shift: usize| -> Result<()> {
-            let name = match (w.ty, mu) {
+    let max_tiles = pairs.div_ceil(tile_rows) + experts;
+    let gemm = |w: &QWeight,
+                x: &Tensor,
+                y: &Tensor,
+                n: usize,
+                x_shift: usize,
+                m8: Option<&'static str>|
+     -> Result<()> {
+        let name = if let Some(name) = m8 {
+            name
+        } else {
+            match (w.ty, mu) {
                 (GgmlType::Iq2Xxs, true) => "gemma4_gemm_moe_iq2_xxs",
                 (GgmlType::Iq2S, true) => "gemma4_gemm_moe_iq2_s",
                 (GgmlType::Q5K, true) => "gemma4_gemm_moe_q5_k",
@@ -970,33 +1034,36 @@ pub fn moe_grouped(
                 (GgmlType::Q5_1, false) => "sgemm_moe_q5_1",
                 (GgmlType::Q8_0, false) => "sgemm_moe_q8_0",
                 (GgmlType::Bf16, false) => "sgemm_moe_bf16",
-                (other, _) => anyhow::bail!("no grouped Gemma expert GEMM over {other:?}"),
-            };
-            let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
-            pass.dispatch_at(
-                &pipeline,
-                &[
-                    x.binding(),
-                    w.t.binding(),
-                    y.binding(),
-                    sc.pairs.binding(),
-                    sc.tiles.binding(),
-                    sc.tile_count.binding(),
-                ],
-                &[
-                    &u32_bytes(n),
-                    &u32_bytes(w.cols),
-                    &u32_bytes(w.row_bytes),
-                    &u32_bytes(x_shift),
-                ],
-                Grid::Threadgroups {
-                    groups: (n.div_ceil(if mu { 64 } else { 128 }), max_tiles, 1),
-                    threadgroup: (if mu { 128 } else { 256 }, 1, 1),
-                },
-            )
+                (other, _) => {
+                    anyhow::bail!("no grouped Gemma expert GEMM over {other:?}")
+                }
+            }
         };
+        let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &pipeline,
+            &[
+                x.binding(),
+                w.t.binding(),
+                y.binding(),
+                sc.pairs.binding(),
+                sc.tiles.binding(),
+                sc.tile_count.binding(),
+            ],
+            &[
+                &u32_bytes(n),
+                &u32_bytes(w.cols),
+                &u32_bytes(w.row_bytes),
+                &u32_bytes(x_shift),
+            ],
+            Grid::Threadgroups {
+                groups: (n.div_ceil(if mu { 64 } else { 128 }), max_tiles, 1),
+                threadgroup: (if mu { 128 } else { 256 }, 1, 1),
+            },
+        )
+    };
     let xin = if mu { &sc.xb } else { x };
-    gemm(gate_up, xin, &sc.gate_up, 2 * ff, used.trailing_zeros() as usize)?;
+    gemm(gate_up, xin, &sc.gate_up, 2 * ff, used.trailing_zeros() as usize, gu_m8)?;
     pass.memory_barrier()?;
     let geglu = ctx.pipeline(
         if mu { "gemma4_moe_geglu" } else { "gemma4_moe_geglu_f32" },
@@ -1010,7 +1077,7 @@ pub fn moe_grouped(
         Grid::Threads { grid: (ff, pairs, 1), threadgroup: (64, 1, 1) },
     )?;
     pass.memory_barrier()?;
-    gemm(down, &sc.mid, &sc.down, hidden, 0)?;
+    gemm(down, &sc.mid, &sc.down, hidden, 0, dn_m8)?;
     pass.memory_barrier()?;
     let combine = ctx.pipeline("gemma4_moe_combine", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(

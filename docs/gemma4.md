@@ -66,7 +66,18 @@ lily --model ~/models/gemma-4-26B-A4B-it-UD-Q5_K_M.gguf --memory-limit-gb 22 \
 Run with `hk_host_memory_read_only=true hk_host_memory_import_read_only=true`:
 the weights are mapped read-only from the page cache.
 
-- `--memory-limit-gb` (GiB): at load lily measures the weights and the
+- `--memory-limit-gb` (GiB): when omitted on 16–32 GB machines, lily derives
+  an automatic memory limit from physical RAM, live `MemAvailable`, Vulkan
+  working set, and any `aurora` DRM cap. For MoE checkpoints (`26B-A4B`) whose
+  routed experts do not fit alongside weights, scratch, and a minimum 4K
+  session, 2-tensor GGUF SSD expert streaming engages automatically (with
+  `POSIX_FADV_RANDOM` + `POSIX_FADV_DONTNEED` on tight-RAM Linux laptops;
+  override via `LILY_EXPERT_NOCACHE=0|1` or `--expert-slots` /
+  `LILY_EXPERT_SLOTS`). On Linux machines without GPU matrix units exposing
+  ABI v3 ANE (`/dev/accel/accel*`), dense shared GeGLU + attention prefill
+  offload (`src/gemma4/ane_prefill.rs`) is supported via `LILY_ANE_PREFILL`
+  and skipped automatically when SSD expert residency is below 75% so ANE
+  does not evict decode expert slots. At load lily measures the weights and the
   scratch and fits the longest context whose session at its largest (the
   caches at the full context, the session's snapshots, growth) fits the
   rest; the server caps `--max-seq` there, answers a longer prompt with a

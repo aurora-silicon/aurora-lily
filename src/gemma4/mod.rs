@@ -2,6 +2,8 @@
 //! The graph follows llama.cpp's (MIT, `src/models/gemma4.cpp`); lily loads
 //! the published GGUF files as they are.
 
+#[cfg(target_os = "linux")]
+pub mod ane_prefill;
 pub mod config;
 pub mod draft;
 pub mod engine;

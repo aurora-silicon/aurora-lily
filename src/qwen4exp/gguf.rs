@@ -2369,7 +2369,7 @@ pub fn load(
     let ane_auto = std::env::var_os("LILY_ANE_PREFILL").is_none();
     #[cfg(target_os = "linux")]
     let mut ane_prefill = {
-        let max_ane_surface_bytes = if let Some(limit) = memory_limit {
+        let max_ane_bytes = if let Some(limit) = memory_limit {
             let store = GgufExpertStore::open(&g, config)?;
             let fixed = base_resident_bytes
                 .saturating_add(scratch_reserve)
@@ -2384,41 +2384,42 @@ pub fn load(
                     .map(|(&s, b)| s as u64 * b.slice_bytes() as u64)
                     .sum();
                 Some(
-                    limit.saturating_sub(fixed.saturating_add(req_slab)).min(512 << 20),
+                    limit
+                        .saturating_sub(fixed.saturating_add(req_slab))
+                        .min(4096 << 20),
                 )
             } else {
                 let all_experts = store.total_expert_bytes();
                 if fixed.saturating_add(all_experts) <= limit {
-                    // All experts fit resident: cap ANE surfaces to spare headroom
-                    // above all resident experts (at most 1280 MiB so 40/40 mixer
-                    // layers at chunk_m=512 + shared_ffn at chunk_m=1024 fit) so
-                    // ANE never pushes a resident model into SSD expert streaming.
+                    // All experts fit resident: cap total ANE resident memory
+                    // (Vulkan surfaces + non-Vulkan kernel HWX/snapshot) to
+                    // spare headroom above all resident experts (at most 4 GiB)
+                    // so ANE never pushes a resident model into SSD streaming.
                     Some(
                         limit
                             .saturating_sub(fixed.saturating_add(all_experts))
-                            .min(1280 << 20),
+                            .min(4096 << 20),
                     )
                 } else {
-                    // Streaming experts from SSD: cap ANE surfaces to 1/8 of the
-                    // slab headroom (at most 512 MiB) so prefill gets ANE
-                    // acceleration without evicting too many decode experts.
+                    // Streaming experts from SSD: cap total ANE resident memory
+                    // to 1/4 of slab headroom (at most 1.5 GiB) so prefill gets
+                    // ANE acceleration without evicting too many decode experts.
                     let spare = limit
                         .saturating_sub(fixed.saturating_add(store.min_slab_bytes()));
-                    Some((spare / 8).min(512 << 20))
+                    Some((spare / 4).min(1536 << 20))
                 }
             }
-        } else if ane_auto {
-            // Even on an unplanned resident load, cap automatic ANE surface
-            // imports to 1280 MiB so they stay bounded before the headroom probe.
-            Some(1280 << 20)
         } else {
+            // Unconstrained load on large-RAM machines: leave ANE uncapped so
+            // compilation stays parallel across layers and full mixer+shared
+            // int8 loads are not trimmed at 4 GiB.
             None
         };
         match super::ane_prefill::Qwen4AnePrefill::maybe_load(
             ctx,
             &g,
             config,
-            max_ane_surface_bytes,
+            max_ane_bytes,
         ) {
             Ok(a) => a,
             Err(e) => {
@@ -2430,9 +2431,9 @@ pub fn load(
         }
     };
     #[cfg(target_os = "linux")]
-    let ane_surface_bytes = ane_prefill.as_ref().map_or(0u64, |a| a.surface_bytes);
+    let ane_total_bytes = ane_prefill.as_ref().map_or(0u64, |a| a.total_resident_bytes);
     #[cfg(not(target_os = "linux"))]
-    let ane_surface_bytes = 0u64;
+    let ane_total_bytes = 0u64;
     #[cfg(target_os = "linux")]
     let mut allow_draft_head = if loads_mtp
         && let Ok(t) = g.require("output.weight")
@@ -2469,7 +2470,7 @@ pub fn load(
     #[cfg(not(target_os = "linux"))]
     let draft_head_bytes = 0u64;
     let base_resident_bytes = base_resident_bytes.saturating_add(draft_head_bytes);
-    let mut resident_bytes = base_resident_bytes.saturating_add(ane_surface_bytes);
+    let mut resident_bytes = base_resident_bytes.saturating_add(ane_total_bytes);
 
     let plan_buckets =
         |res_bytes: u64| -> Result<Option<(GgufExpertStore, Vec<usize>)>> {
@@ -2712,7 +2713,7 @@ pub fn load(
                 slab_bytes as f64 / GB,
                 trunk_exps as f64 / GB,
             );
-            let nocache = std::env::var("LILY_EXPERT_NOCACHE").is_ok_and(|v| v == "1");
+            let nocache = GgufExpertStore::resolve_nocache(memory_limit);
             if nocache {
                 store.set_nocache(true)?;
             }
@@ -2774,8 +2775,7 @@ pub fn load(
                 .unwrap_or(LiveUsage::HALF_LIFE_TOKENS);
             let lru_share = std::env::var("LILY_EXPERT_LRU_SHARE")
                 .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(0.1);
+                .and_then(|v| v.parse::<f64>().ok());
             cache.fill_and_serve_gguf(
                 store,
                 &ranking,

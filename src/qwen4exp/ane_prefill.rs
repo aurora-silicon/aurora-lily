@@ -31,6 +31,7 @@ use crate::ane::{DRM_ANE_ABI_V3, probe_devices};
 use crate::ane_ffn::{
     AneKickHandle, AneLinear, AneQuant, DEFAULT_MIN_ROWS, PendingRing, SEM_RING_SLOTS,
     compile_swiglu_ffn_weights, compile_weights_with_bias,
+    estimate_gated_ffn_resident_bytes, estimate_linear_resident_bytes,
     parse_prefill_env_with_default, resolve_prefill_config_with_default,
 };
 use crate::ane_hwx::AneTarget;
@@ -76,6 +77,8 @@ pub struct Qwen4AnePrefill {
     pub quant: AneQuant,
     pub dmabuf_sync: bool,
     pub surface_bytes: u64,
+    pub non_vulkan_bytes: u64,
+    pub total_resident_bytes: u64,
     layers: Vec<Option<RefCell<Qwen4AneLayer>>>,
 }
 
@@ -89,6 +92,11 @@ pub struct SharedFfnState {
 }
 
 impl Qwen4AnePrefill {
+    /// Kernel-side ANE memory held outside Vulkan's `current_allocated()`.
+    pub fn non_vulkan_resident_bytes(&self) -> usize {
+        self.non_vulkan_bytes as usize
+    }
+
     /// Probes `/dev/accel` + Borealis capabilities and compiles/loads Qwen4
     /// dense prefill projections onto ANE. Honors `LILY_ANE_PREFILL`
     /// (`0`/`off` disables, `int4`/`int8`/`fp16`/`all`/`all:int4`/etc.),
@@ -96,14 +104,16 @@ impl Qwen4AnePrefill {
     /// `LILY_ANE_PREFILL_M`, `LILY_ANE_PREFILL_MIN_ROWS`,
     /// `LILY_ANE_PREFILL_LAYERS`, and `LILY_ANE_NO_DMABUF`.
     ///
-    /// When `max_surface_bytes` is `Some(cap)`, stops loading further ANE
-    /// programs once imported `dma-buf` surfaces would exceed `cap` so memory-
-    /// constrained systems keep headroom for the GGUF expert cache and session.
+    /// When `max_ane_bytes` is `Some(cap)`, stops loading further ANE programs
+    /// once total physical ANE resident memory (Vulkan-imported `dma-buf`
+    /// surfaces plus non-Vulkan kernel HWX/snapshot allocations) would exceed
+    /// `cap` so memory-constrained systems keep headroom for the GGUF expert
+    /// cache and session.
     pub fn maybe_load(
         ctx: &MetalContext,
         g: &Gguf,
         cfg: &Qwen4ExpConfig,
-        max_surface_bytes: Option<u64>,
+        max_ane_bytes: Option<u64>,
     ) -> Result<Option<Self>> {
         let env_prefill = std::env::var("LILY_ANE_PREFILL").ok();
         let env_mixer = std::env::var("LILY_ANE_PREFILL_MIXER").ok();
@@ -191,15 +201,15 @@ impl Qwen4AnePrefill {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0);
         let chunk_m = explicit_chunk_m.unwrap_or(QWEN4_ANE_DEFAULT_CHUNK_M);
-        // When surface headroom permits (>= 1120 MiB resident budget) and the
-        // caller did not pin `LILY_ANE_PREFILL_M`, compile shared_ffn at
-        // 1024 rows (`320 MiB` total for 40 layers vs `160 MiB` at 512) so a
-        // 4096-row prefill chunk splits into exactly 4 sub-chunks that overlap
-        // 100% with the 4 GPU MoE stages (router+group, gate, up, down).
+        // When total ANE resident headroom permits (>= 4 GiB, covering all 40
+        // mixer layers + 1024-row shared FFN subgraphs + kernel HWX snapshots)
+        // and the caller did not pin `LILY_ANE_PREFILL_M`, compile shared_ffn
+        // at 1024 rows so a 4096-row prefill chunk splits into 4 sub-chunks
+        // that overlap 100% with the 4 GPU MoE stages.
         let shared_chunk_m = if explicit_chunk_m.is_none()
             && dmabuf_sync
             && chunk_m == QWEN4_ANE_DEFAULT_CHUNK_M
-            && max_surface_bytes.is_none_or(|cap| cap >= (1120u64 << 20))
+            && max_ane_bytes.is_none_or(|cap| cap >= (4096u64 << 20))
         {
             chunk_m * 2
         } else {
@@ -216,10 +226,10 @@ impl Qwen4AnePrefill {
             .and_then(|v| v.parse::<usize>().ok());
         let max_layers = explicit_layers.unwrap_or(n_layer).min(n_layer);
         // Honor an explicit `LILY_ANE_PREFILL_LAYERS` override over the
-        // automatic surface budget so power users and benchmarks can pin a
+        // automatic ANE memory budget so power users and benchmarks can pin a
         // specific layer count.
-        let max_surface_bytes =
-            if explicit_layers.is_some() { None } else { max_surface_bytes };
+        let max_ane_bytes =
+            if explicit_layers.is_some() { None } else { max_ane_bytes };
 
         let t0 = Instant::now();
         let chip = dev.chip_family;
@@ -237,69 +247,62 @@ impl Qwen4AnePrefill {
         let mut layers: Vec<Option<RefCell<Qwen4AneLayer>>> =
             (0..n_layer).map(|_| None).collect();
         let mut total_surface_bytes = 0u64;
+        let mut total_non_vulkan_bytes = 0u64;
+        let mut total_resident_bytes = 0u64;
         let mut total_hwx_bytes = 0u64;
         let mut mixer_loaded_layers = 0usize;
         let mut mixer_loaded_projs = 0usize;
         let mut shared_loaded_layers = 0usize;
         let mut stopped = false;
 
-        // Estimate 16 KiB-rounded imported surface bytes per surface (matching
-        // `ane_hwx::surface_alloc_bytes`) to check the budget before compiling
-        // or calling `load_hwx`.
-        let est_surface_bytes = |in_c: usize, out_c: usize, cm: usize| -> u64 {
-            if !dmabuf_sync {
-                return 0;
-            }
-            (crate::ane_hwx::surface_alloc_bytes(in_c, cm) as u64).saturating_add(
-                crate::ane_hwx::surface_alloc_bytes(out_c, cm) as u64,
-            )
+        let batch_layers = if max_ane_bytes.is_some() { 1 } else { COMPILE_BATCH_LAYERS };
+
+        let est_lin_bytes = |in_c: usize, out_c: usize, cm: usize| -> u64 {
+            estimate_linear_resident_bytes(quant, in_c, out_c, cm)
         };
-        let layer_min_surface_bytes = |il: usize| -> u64 {
+        let est_shared_bytes = |cm: usize| -> u64 {
+            estimate_gated_ffn_resident_bytes(quant, h, fs, cm)
+        };
+        let layer_min_resident_bytes = |il: usize| -> u64 {
             let kind = cfg.layer_types[il];
             if enable_mixer {
                 match kind {
-                    LayerType::LinearAttention => {
-                        est_surface_bytes(h, gdn_in_out, chunk_m)
-                    }
-                    LayerType::FullAttention => {
-                        est_surface_bytes(h, attn_qkv_out, chunk_m)
-                    }
+                    LayerType::LinearAttention => est_lin_bytes(h, gdn_in_out, chunk_m),
+                    LayerType::FullAttention => est_lin_bytes(h, attn_qkv_out, chunk_m),
                 }
             } else if enable_shared {
-                est_surface_bytes(h, h, shared_chunk_m)
+                est_shared_bytes(shared_chunk_m)
             } else {
                 0
             }
         };
 
-        for batch_start in (0..max_layers).step_by(COMPILE_BATCH_LAYERS) {
+        for batch_start in (0..max_layers).step_by(batch_layers) {
             if stopped {
                 break;
             }
-            if let Some(cap) = max_surface_bytes
-                && total_surface_bytes
-                    .saturating_add(layer_min_surface_bytes(batch_start))
+            if let Some(cap) = max_ane_bytes
+                && total_resident_bytes
+                    .saturating_add(layer_min_resident_bytes(batch_start))
                     > cap
             {
-                if total_surface_bytes > 0 {
+                if total_resident_bytes > 0 {
                     eprintln!(
-                        "qwen4 ane: reached surface budget ({:.0} MiB) before layer {batch_start}; remaining layers stay on GPU",
+                        "qwen4 ane: reached total ANE budget ({:.0} MiB) before layer {batch_start}; remaining layers stay on GPU",
                         cap as f64 / (1u64 << 20) as f64
                     );
                 }
                 break;
             }
             // Only compile layers whose first projection can still fit within
-            // the remaining surface budget so we never compile a batch we cannot
-            // afford to load.
+            // the remaining total ANE budget so we never compile a batch we
+            // cannot afford to load.
             let mut batch_end = batch_start;
-            let mut planned_surf = total_surface_bytes;
-            while batch_end < max_layers
-                && batch_end - batch_start < COMPILE_BATCH_LAYERS
-            {
-                let first_est = layer_min_surface_bytes(batch_end);
-                if let Some(cap) = max_surface_bytes
-                    && planned_surf.saturating_add(first_est) > cap
+            let mut planned_bytes = total_resident_bytes;
+            while batch_end < max_layers && batch_end - batch_start < batch_layers {
+                let first_est = layer_min_resident_bytes(batch_end);
+                if let Some(cap) = max_ane_bytes
+                    && planned_bytes.saturating_add(first_est) > cap
                 {
                     break;
                 }
@@ -307,23 +310,23 @@ impl Qwen4AnePrefill {
                 let layer_est = (if enable_mixer {
                     match kind {
                         LayerType::LinearAttention => {
-                            est_surface_bytes(h, gdn_in_out, chunk_m)
-                                .saturating_add(est_surface_bytes(gdn_inner, h, chunk_m))
+                            est_lin_bytes(h, gdn_in_out, chunk_m)
+                                .saturating_add(est_lin_bytes(gdn_inner, h, chunk_m))
                         }
                         LayerType::FullAttention => {
-                            est_surface_bytes(h, attn_qkv_out, chunk_m)
-                                .saturating_add(est_surface_bytes(attn_hq, h, chunk_m))
+                            est_lin_bytes(h, attn_qkv_out, chunk_m)
+                                .saturating_add(est_lin_bytes(attn_hq, h, chunk_m))
                         }
                     }
                 } else {
                     0
                 })
                 .saturating_add(if enable_shared {
-                    est_surface_bytes(h, h, shared_chunk_m)
+                    est_shared_bytes(shared_chunk_m)
                 } else {
                     0
                 });
-                planned_surf = planned_surf.saturating_add(layer_est);
+                planned_bytes = planned_bytes.saturating_add(layer_est);
                 batch_end += 1;
             }
             if batch_end == batch_start {
@@ -424,18 +427,18 @@ impl Qwen4AnePrefill {
                 let il = item.il;
                 let mut load_one = |spec: Option<(Vec<u8>, usize, usize)>,
                                     cm: usize,
+                                    est: u64,
                                     label: &str|
                  -> Option<AneLinear> {
                     if stopped {
                         return None;
                     }
                     let (hwx, in_c, out_c) = spec?;
-                    let est = est_surface_bytes(in_c, out_c, cm);
-                    if let Some(cap) = max_surface_bytes
-                        && total_surface_bytes.saturating_add(est) > cap
+                    if let Some(cap) = max_ane_bytes
+                        && total_resident_bytes.saturating_add(est) > cap
                     {
                         eprintln!(
-                            "qwen4 ane: reached surface budget ({:.0} MiB) at layer {il} ({label}); remaining layers stay on GPU",
+                            "qwen4 ane: reached total ANE budget ({:.0} MiB) at layer {il} ({label}); remaining layers stay on GPU",
                             cap as f64 / (1u64 << 20) as f64
                         );
                         stopped = true;
@@ -451,12 +454,12 @@ impl Qwen4AnePrefill {
                         dmabuf_sync,
                     ) {
                         Ok(lin) => {
-                            let actual = lin.surface_bytes() as u64;
-                            if let Some(cap) = max_surface_bytes
-                                && total_surface_bytes.saturating_add(actual) > cap
+                            let actual = lin.total_resident_bytes() as u64;
+                            if let Some(cap) = max_ane_bytes
+                                && total_resident_bytes.saturating_add(actual) > cap
                             {
                                 eprintln!(
-                                    "qwen4 ane: reached surface budget ({:.0} MiB) at layer {il} ({label}); remaining layers stay on GPU",
+                                    "qwen4 ane: reached total ANE budget ({:.0} MiB) at layer {il} ({label}); remaining layers stay on GPU",
                                     cap as f64 / (1u64 << 20) as f64
                                 );
                                 drop(lin);
@@ -465,8 +468,12 @@ impl Qwen4AnePrefill {
                             }
                             total_hwx_bytes =
                                 total_hwx_bytes.saturating_add(hwx.len() as u64);
-                            total_surface_bytes =
-                                total_surface_bytes.saturating_add(actual);
+                            total_surface_bytes = total_surface_bytes
+                                .saturating_add(lin.surface_bytes() as u64);
+                            total_non_vulkan_bytes = total_non_vulkan_bytes
+                                .saturating_add(lin.non_vulkan_resident_bytes() as u64);
+                            total_resident_bytes =
+                                total_resident_bytes.saturating_add(actual);
                             Some(lin)
                         }
                         Err(e) => {
@@ -479,9 +486,24 @@ impl Qwen4AnePrefill {
                     }
                 };
 
-                let mixer_in = load_one(item.mixer_in, chunk_m, "mixer_in");
-                let mixer_out = load_one(item.mixer_out, chunk_m, "mixer_out");
-                let shared_ffn = load_one(item.shared_ffn, shared_chunk_m, "shared_ffn");
+                let (min_est, mout_est) = match cfg.layer_types[il] {
+                    LayerType::LinearAttention => (
+                        est_lin_bytes(h, gdn_in_out, chunk_m),
+                        est_lin_bytes(gdn_inner, h, chunk_m),
+                    ),
+                    LayerType::FullAttention => (
+                        est_lin_bytes(h, attn_qkv_out, chunk_m),
+                        est_lin_bytes(attn_hq, h, chunk_m),
+                    ),
+                };
+                let mixer_in = load_one(item.mixer_in, chunk_m, min_est, "mixer_in");
+                let mixer_out = load_one(item.mixer_out, chunk_m, mout_est, "mixer_out");
+                let shared_ffn = load_one(
+                    item.shared_ffn,
+                    shared_chunk_m,
+                    est_shared_bytes(shared_chunk_m),
+                    "shared_ffn",
+                );
 
                 let m_count =
                     usize::from(mixer_in.is_some()) + usize::from(mixer_out.is_some());
@@ -510,7 +532,7 @@ impl Qwen4AnePrefill {
         eprintln!(
             "qwen4 ane: loaded {mixer_loaded_layers}/{n_layer} mixer layers ({mixer_loaded_projs} projs) + \
              {shared_loaded_layers}/{n_layer} shared-expert subgraphs on {} ({}, {}, {}, chunk_m={}/{}, min_rows={}, \
-             hwx={:.0} MiB, surfaces={:.0} MiB) in {:.2}s",
+             hwx={:.0} MiB, surfaces={:.0} MiB, non_vk={:.0} MiB) in {:.2}s",
             dev.path.display(),
             dev.chip_name(),
             quant.name(),
@@ -520,6 +542,7 @@ impl Qwen4AnePrefill {
             min_rows,
             total_hwx_bytes as f64 / (1u64 << 20) as f64,
             total_surface_bytes as f64 / (1u64 << 20) as f64,
+            total_non_vulkan_bytes as f64 / (1u64 << 20) as f64,
             t0.elapsed().as_secs_f64(),
         );
         Ok(Some(Self {
@@ -529,6 +552,8 @@ impl Qwen4AnePrefill {
             quant,
             dmabuf_sync,
             surface_bytes: total_surface_bytes,
+            non_vulkan_bytes: total_non_vulkan_bytes,
+            total_resident_bytes,
             layers,
         }))
     }

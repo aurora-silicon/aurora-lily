@@ -94,6 +94,12 @@ pub(super) struct LayerW {
     pub(super) gate_up_scale: Option<Tensor>,
     pub(super) down_exps: QWeight,
     pub(super) down_scale: Option<Tensor>,
+    /// Optional per-expert -> slab-slot lookup table (`U32 [n_expert]`) when
+    /// routed experts stream from SSD via [`Inkling2Model::expert_cache`].
+    pub(super) slot_of: Option<Tensor>,
+    /// Number of expert slots present in `gate_up_exps` / `down_exps`
+    /// (`cfg.n_expert` when resident; the bucket slab size when streaming).
+    pub(super) n_slots: usize,
     pub(super) loop_core: Option<LoopCoreW>,
 }
 
@@ -123,6 +129,10 @@ pub struct Inkling2Model {
     pub dflash2: Option<Box<crate::dflash2::DFlash2Weights>>,
     pub drafts: usize,
     pub vision: Option<Inkling2Vision>,
+    /// Optional SSD-backed routed-expert cache (2-tensor GGUF mode) when the
+    /// full MoE weights do not fit in `--memory-limit-gb` or `--expert-slots`
+    /// is set.
+    pub(crate) expert_cache: Option<crate::qwen4exp::expert_cache::ExpertCache>,
     #[cfg(target_os = "linux")]
     pub ane: Option<super::ane_prefill::Inkling2AnePrefill>,
 }
@@ -317,6 +327,12 @@ pub struct Scratch {
     ffn_normed: Tensor,   // [max_rows, H]
     router_logits: Tensor, // [max_rows, E]
     exp_ids: Tensor,      // U32 [max_rows * K]
+    /// Remapped slab-slot indices (`U32 [max_rows * K]`) and gathered
+    /// per-assignment expert scales (`F32 [max_rows * K]`) for scalar/verify
+    /// MoE when routed experts stream from SSD.
+    moe_slots: Option<Tensor>,
+    moe_gu_scale_rk: Option<Tensor>,
+    moe_dn_scale_rk: Option<Tensor>,
     exp_w: Tensor,        // F32 [max_rows * K]
     sorted_rk: Tensor,    // U32 [max_rows * K]
     moe_tiles: Tensor,    // U32 [max_rows * K * 4]
@@ -528,22 +544,68 @@ enum ForwardPass<'a, 'b> {
         pass: Option<ComputePass<'a>>,
         ring: &'b mut crate::ane_ffn::PendingRing<'a>,
     },
+    #[cfg(not(target_os = "linux"))]
+    Owned {
+        pass: Option<ComputePass<'a>>,
+        pending: &'b mut std::collections::VecDeque<crate::metal::PendingPass<'a>>,
+    },
 }
 
 impl<'a> ForwardPass<'a, '_> {
     fn as_pass(&self) -> &ComputePass<'a> {
         match self {
             Self::Borrowed(p) => p,
-            #[cfg(target_os = "linux")]
             Self::Owned { pass, .. } => {
                 pass.as_ref().expect("ForwardPass::Owned missing active pass")
             }
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn is_owned(&self) -> bool {
         matches!(self, Self::Owned { .. })
+    }
+
+    /// Commits the current pass into the in-flight pipeline, invokes
+    /// `on_committed` immediately after commit (e.g. to keep queued expert
+    /// cache waits), and opens a fresh pass for the next visit.
+    fn commit_and_begin(
+        &mut self,
+        ctx: &'a MetalContext,
+        gate_host_waits: bool,
+        on_committed: impl FnOnce(),
+    ) -> Result<()> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Owned { pass, ring } => {
+                let p = pass.take().expect("ForwardPass::Owned missing active pass");
+                let pending = p.commit()?;
+                on_committed();
+                ring.push(pending)?;
+                let next = ctx.begin_concurrent()?;
+                if gate_host_waits {
+                    next.gate_host_waits();
+                }
+                *pass = Some(next);
+                Ok(())
+            }
+            #[cfg(not(target_os = "linux"))]
+            Self::Owned { pass, pending } => {
+                let p = pass.take().expect("ForwardPass::Owned missing active pass");
+                while pending.len() >= 2 {
+                    pending.pop_front().expect("in flight").wait()?;
+                }
+                let p_done = p.commit()?;
+                on_committed();
+                pending.push_back(p_done);
+                let next = ctx.begin_concurrent()?;
+                if gate_host_waits {
+                    next.gate_host_waits();
+                }
+                *pass = Some(next);
+                Ok(())
+            }
+            Self::Borrowed(_) => Ok(()),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -565,7 +627,6 @@ impl<'a> ForwardPass<'a, '_> {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn into_owned(self) -> ComputePass<'a> {
         match self {
             Self::Owned { pass, .. } => {
@@ -576,19 +637,31 @@ impl<'a> ForwardPass<'a, '_> {
     }
 }
 
+pub(crate) fn is_routed_expert_tensor(name: &str) -> bool {
+    name.ends_with(".ffn_gate_up_exps.weight") || name.ends_with(".ffn_down_exps.weight")
+}
+
 impl Inkling2Model {
     pub fn load(ctx: &MetalContext, path: &Path) -> Result<Self> {
         if path.is_dir() {
             return super::native::load_model(ctx, path);
         }
-        Self::load_gguf(ctx, path)
+        Self::load_gguf_with_mapped(ctx, path, false)
     }
 
-    fn load_gguf(ctx: &MetalContext, path: &Path) -> Result<Self> {
+    pub(crate) fn load_gguf_with_mapped(
+        ctx: &MetalContext,
+        path: &Path,
+        skip_routed_experts: bool,
+    ) -> Result<Self> {
         let g = Gguf::open(path)?;
         let cfg = Config::from_gguf(&g)?;
         super::schema::validate(&g, &cfg)?;
-        let mapped = Mapped::map(ctx, &g)?;
+        let mapped = if skip_routed_experts {
+            Mapped::map_only(ctx, &g, |t| !is_routed_expert_tensor(&t.name))?
+        } else {
+            Mapped::map(ctx, &g)?
+        };
 
         let tok_embd = view_qweight(&mapped, &g, "token_embd.weight")?;
         let tok_norm = view_f32(&mapped, &g, "token_embd_norm.weight")?;
@@ -697,6 +770,24 @@ impl Inkling2Model {
                 None
             };
 
+            let (gate_up_exps, down_exps) = if skip_routed_experts {
+                let gu_info = g.require(&n("ffn_gate_up_exps.weight"))?;
+                let dn_info = g.require(&n("ffn_down_exps.weight"))?;
+                let make_placeholder = |info: &crate::gguf::TensorInfo| QWeight {
+                    t: tok_embd.t.clone(),
+                    ty: info.ty,
+                    rows: info.rows(),
+                    cols: info.row_len(),
+                    row_bytes: info.row_bytes(),
+                };
+                (make_placeholder(gu_info), make_placeholder(dn_info))
+            } else {
+                (
+                    view_qweight(&mapped, &g, &n("ffn_gate_up_exps.weight"))?,
+                    view_qweight(&mapped, &g, &n("ffn_down_exps.weight"))?,
+                )
+            };
+
             layers.push(LayerW {
                 is_swa,
                 attn_norm: if is_swa {
@@ -756,18 +847,20 @@ impl Inkling2Model {
                 } else {
                     None
                 },
-                gate_up_exps: view_qweight(&mapped, &g, &n("ffn_gate_up_exps.weight"))?,
+                gate_up_exps,
                 gate_up_scale: if g.tensor(&n("ffn_gate_up_exps.scale")).is_some() {
                     Some(view_f32(&mapped, &g, &n("ffn_gate_up_exps.scale"))?)
                 } else {
                     None
                 },
-                down_exps: view_qweight(&mapped, &g, &n("ffn_down_exps.weight"))?,
+                down_exps,
                 down_scale: if g.tensor(&n("ffn_down_exps.scale")).is_some() {
                     Some(view_f32(&mapped, &g, &n("ffn_down_exps.scale"))?)
                 } else {
                     None
                 },
+                slot_of: None,
+                n_slots: cfg.n_expert,
                 loop_core,
             });
         }
@@ -796,9 +889,28 @@ impl Inkling2Model {
             dflash2: None,
             drafts: 0,
             vision: None,
+            expert_cache: None,
             #[cfg(target_os = "linux")]
             ane: None,
         })
+    }
+
+    /// Attaches a 2-tensor GGUF [`crate::qwen4exp::expert_cache::ExpertCache`]
+    /// and binds every physical layer's `gate_up_exps` / `down_exps` views and
+    /// `slot_of` lookup table to the cache's GPU bucket slabs.
+    pub(crate) fn attach_expert_cache(
+        &mut self,
+        cache: crate::qwen4exp::expert_cache::ExpertCache,
+    ) -> Result<()> {
+        for (il, layer) in self.layers.iter_mut().enumerate() {
+            let (gu, dn, slot_of, n_slots) = cache.gguf_fused_layer_weights(il)?;
+            layer.gate_up_exps = gu;
+            layer.down_exps = dn;
+            layer.slot_of = Some(slot_of);
+            layer.n_slots = n_slots;
+        }
+        self.expert_cache = Some(cache);
+        Ok(())
     }
 
     pub fn weight_buffers(&self) -> Vec<Buffer> {
@@ -810,6 +922,17 @@ impl Inkling2Model {
             bufs.extend(df.buffers.iter().cloned());
         }
         bufs
+    }
+
+    /// Kernel-side ANE memory held outside Vulkan's `current_allocated()` across
+    /// text prefill and vision ANE programs.
+    pub fn ane_non_vulkan_bytes(&self) -> usize {
+        let vision = self.vision.as_ref().map_or(0, |v| v.ane_non_vulkan_bytes());
+        #[cfg(target_os = "linux")]
+        let text = self.ane.as_ref().map_or(0, |a| a.non_vulkan_resident_bytes());
+        #[cfg(not(target_os = "linux"))]
+        let text = 0;
+        text.saturating_add(vision)
     }
 
     /// Output projection for DSpark speculative drafting (fast Q4_0 copy when
@@ -861,18 +984,7 @@ impl Inkling2Model {
 
     /// Fixed recurrent bytes per session (SWA KV rings + all 48 short-conv states + DSpark f_rnn_last).
     pub fn recurrent_bytes(&self) -> usize {
-        let hist_len = self.cfg.sconv_l_cache - 1;
-        let swa_slots = self.cfg.window + ATTN_ROWS;
-        let target: usize = (0..self.cfg.n_visits)
-            .map(|slot| {
-                let p = self.cfg.phys_of_slot(slot);
-                let kw = self.cfg.kv_width(p);
-                let h = self.cfg.hidden;
-                let sconv = 4 * hist_len * (2 * kw + 2 * h);
-                let ring = if self.cfg.swa[p] { 2 * 2 * swa_slots * kw } else { 0 };
-                sconv + ring
-            })
-            .sum();
+        let target = recurrent_bytes_for_cfg(&self.cfg);
         let dspark = self.dspark.as_ref().map_or(0, |ds| ds.cfg.hidden * 4);
         let dflash2 = self
             .dflash2
@@ -1193,6 +1305,21 @@ impl Inkling2Model {
             ffn_normed: Tensor::zeros(ctx, &[r, h], DType::F32)?,
             router_logits: Tensor::zeros(ctx, &[r, self.cfg.n_expert], DType::F32)?,
             exp_ids: Tensor::zeros(ctx, &[r * k_exp], DType::U32)?,
+            moe_slots: self
+                .expert_cache
+                .is_some()
+                .then(|| Tensor::zeros(ctx, &[r * k_exp], DType::U32))
+                .transpose()?,
+            moe_gu_scale_rk: self
+                .expert_cache
+                .is_some()
+                .then(|| Tensor::zeros(ctx, &[r * k_exp], DType::F32))
+                .transpose()?,
+            moe_dn_scale_rk: self
+                .expert_cache
+                .is_some()
+                .then(|| Tensor::zeros(ctx, &[r * k_exp], DType::F32))
+                .transpose()?,
             exp_w: Tensor::zeros(ctx, &[r * k_exp], DType::F32)?,
             sorted_rk: Tensor::zeros(ctx, &[r * k_exp], DType::U32)?,
             moe_tiles: Tensor::zeros(ctx, &[r * k_exp * 4], DType::U32)?,
@@ -1438,6 +1565,7 @@ impl Inkling2Model {
         let target_layers: &[usize] =
             self.dspark.as_ref().map_or(&[], |d| d.cfg.target_layers.as_slice());
 
+        let gated = self.expert_cache.is_some();
         for (visit_idx, &(slot, ip, pass_idx)) in self.schedule.iter().enumerate() {
             let cp = fp.as_pass();
             let plan = &sc.visit_plans[visit_idx];
@@ -2020,7 +2148,13 @@ impl Inkling2Model {
                         ctx,
                         pass,
                         ring,
-                        |c| c.begin_concurrent(),
+                        |c| {
+                            let p = c.begin_concurrent()?;
+                            if gated {
+                                p.gate_host_waits();
+                            }
+                            Ok(p)
+                        },
                         ip,
                         inp_q,
                         &sc.q,
@@ -2799,7 +2933,13 @@ impl Inkling2Model {
                         ctx,
                         pass,
                         ring,
-                        |c| c.begin_concurrent(),
+                        |c| {
+                            let p = c.begin_concurrent()?;
+                            if gated {
+                                p.gate_host_waits();
+                            }
+                            Ok(p)
+                        },
                         ip,
                         &sc.attn_out,
                         &sc.wo_out,
@@ -3188,7 +3328,10 @@ impl Inkling2Model {
             }
 
             let rows_k = rows * self.cfg.n_expert_used;
+            let slotted_with_scales = layer.slot_of.is_some()
+                && (layer.gate_up_scale.is_some() || layer.down_scale.is_some());
             let use_moe_mu = rows > ATTN_SPLIT_MAX_ROWS
+                && !slotted_with_scales
                 && ctx.matrix_units()
                 && h.is_multiple_of(64)
                 && self.cfg.ff_expert.is_multiple_of(64)
@@ -3206,6 +3349,7 @@ impl Inkling2Model {
                 && ik::sgemm_moe_name(layer.down_exps.ty).is_some();
             let fused_router_bucket = (2..=8).contains(&rows)
                 && !use_moe_mu
+                && layer.slot_of.is_none()
                 && self.cfg.n_expert <= 256
                 && self.cfg.n_expert_used <= 16;
 
@@ -3267,19 +3411,69 @@ impl Inkling2Model {
                         self.cfg.route_scale,
                     )?;
                     cp.memory_barrier()?;
+                    if let Some(cache) = &self.expert_cache
+                        && layer.slot_of.is_some()
+                    {
+                        let link = cache.link();
+                        let seq = link.enqueue(ip, &sc.exp_ids, rows_k);
+                        cp.on_abandon(link.canceller(seq));
+                        cp.signal_event(&link.routed, seq)?;
+                        cp.wait_event(&link.ready, seq)?;
+                    }
                 }
             }
 
             let fuse_decode_sconv4 =
                 rows == 1 && self.cfg.sconv_l_cache == 4 && tr.is_none();
-            if rows == 1 {
-                ik::moe_gate_up_situ(
+            let use_scalar_moe = rows == 1
+                || (layer.slot_of.is_some() && !use_moe_mu && !use_moe_sgemm);
+            if use_scalar_moe {
+                let (exp_for_weights, gu_scale_arg, dn_scale_arg, per_rk_scale) =
+                    if let Some(slot_of) = &layer.slot_of {
+                        let (Some(moe_slots), Some(gu_rk), Some(dn_rk)) = (
+                            &sc.moe_slots,
+                            &sc.moe_gu_scale_rk,
+                            &sc.moe_dn_scale_rk,
+                        ) else {
+                            anyhow::bail!(
+                                "inkling2: expert cache attached without slotted MoE scratch buffers"
+                            );
+                        };
+                        ik::moe_remap_slots_scales(
+                            ctx,
+                            cp,
+                            &sc.exp_ids,
+                            slot_of,
+                            layer.gate_up_scale.as_ref(),
+                            layer.down_scale.as_ref(),
+                            moe_slots,
+                            gu_rk,
+                            dn_rk,
+                            rows_k,
+                        )?;
+                        cp.memory_barrier()?;
+                        (
+                            moe_slots,
+                            layer.gate_up_scale.as_ref().map(|_| gu_rk),
+                            layer.down_scale.as_ref().map(|_| dn_rk),
+                            true,
+                        )
+                    } else {
+                        (
+                            &sc.exp_ids,
+                            layer.gate_up_scale.as_ref(),
+                            layer.down_scale.as_ref(),
+                            false,
+                        )
+                    };
+                ik::moe_gate_up_situ_ex(
                     ctx,
                     cp,
                     &sc.ffn_normed,
                     &layer.gate_up_exps,
-                    &sc.exp_ids,
-                    layer.gate_up_scale.as_ref(),
+                    exp_for_weights,
+                    gu_scale_arg,
+                    per_rk_scale,
                     &sc.situ_out,
                     rows_k,
                     self.cfg.ff_expert,
@@ -3289,14 +3483,15 @@ impl Inkling2Model {
                 )?;
                 cp.memory_barrier()?;
                 if fuse_decode_sconv4 {
-                    ik::moe_down_sum_sconv4(
+                    ik::moe_down_sum_sconv4_ex(
                         ctx,
                         cp,
                         &sc.situ_out,
                         &layer.down_exps,
-                        &sc.exp_ids,
+                        exp_for_weights,
                         &sc.exp_w,
-                        layer.down_scale.as_ref(),
+                        dn_scale_arg,
+                        per_rk_scale,
                         &sc.cur,
                         Some((&layer.ffn_post_conv, &slot_cache.ffn_hist, &sc.ffn_inp)),
                         1,
@@ -3305,15 +3500,17 @@ impl Inkling2Model {
                     )?;
                     cp.memory_barrier()?;
                 } else {
-                    ik::moe_down_sum(
+                    ik::moe_down_sum_sconv4_ex(
                         ctx,
                         cp,
                         &sc.situ_out,
                         &layer.down_exps,
-                        &sc.exp_ids,
+                        exp_for_weights,
                         &sc.exp_w,
-                        layer.down_scale.as_ref(),
+                        dn_scale_arg,
+                        per_rk_scale,
                         &sc.moe_out,
+                        None,
                         rows,
                         self.cfg.n_expert_used,
                         h,
@@ -3327,7 +3524,8 @@ impl Inkling2Model {
                 )
             {
                 // Cooperative-matrix grouped MoE for prompt prefill.
-                ik::moe_grouped_mu(
+                let slot_arg = layer.slot_of.as_ref().map(|t| (t, layer.n_slots));
+                ik::moe_grouped_mu_slotted(
                     ctx,
                     cp,
                     &sc.ffn_normed,
@@ -3344,6 +3542,7 @@ impl Inkling2Model {
                     mid_bf16,
                     &sc.down_out,
                     &sc.moe_out,
+                    slot_arg,
                     rows,
                     h,
                     self.cfg.ff_expert,
@@ -3355,7 +3554,8 @@ impl Inkling2Model {
                 )?;
             } else if use_moe_sgemm && let Some(gtiles) = sc.moe_group_tiles.as_ref() {
                 // FP16-tiled SGEMM grouped MoE for prompt prefill on GPUs without 16x16 matrix units.
-                ik::moe_grouped_sgemm(
+                let slot_arg = layer.slot_of.as_ref().map(|t| (t, layer.n_slots));
+                ik::moe_grouped_sgemm_slotted(
                     ctx,
                     cp,
                     &sc.ffn_normed,
@@ -3371,6 +3571,7 @@ impl Inkling2Model {
                     &sc.situ_out,
                     &sc.down_out,
                     &sc.moe_out,
+                    slot_arg,
                     rows,
                     h,
                     self.cfg.ff_expert,
@@ -3467,9 +3668,13 @@ impl Inkling2Model {
                 }
             }
             let skip_ffn_sconv = fuse_decode_sconv4
-                || (rows >= 2 && !use_moe_mu && !use_moe_sgemm && !parallel_sconv);
+                || (!use_scalar_moe
+                    && rows >= 2
+                    && !use_moe_mu
+                    && !use_moe_sgemm
+                    && !parallel_sconv);
             if !skip_ffn_sconv {
-                if rows == 1 || use_moe_mu || use_moe_sgemm {
+                if use_scalar_moe || use_moe_mu || use_moe_sgemm {
                     cp.memory_barrier()?;
                 }
                 if parallel_sconv {
@@ -3516,6 +3721,9 @@ impl Inkling2Model {
                     )?;
                     cp.memory_barrier()?;
                 }
+            }
+            if gated && fp.is_owned() {
+                fp.commit_and_begin(ctx, true, || {})?;
             }
         }
 
@@ -3688,7 +3896,13 @@ impl Inkling2Model {
         capture_dspark: bool,
         dflash2_aux: Option<(&Tensor, usize, usize)>,
     ) -> Result<()> {
+        if let Some(cache) = &self.expert_cache {
+            cache.link().set_position((rows <= ATTN_SPLIT_MAX_ROWS).then_some(state.pos));
+        }
         let cp = ctx.begin_concurrent()?;
+        if self.expert_cache.is_some() {
+            cp.gate_host_waits();
+        }
         #[cfg(target_os = "linux")]
         let mut ring = crate::ane_ffn::PendingRing::new(
             crate::ane_ffn::SEM_RING_SLOTS.saturating_sub(3).max(1),
@@ -3696,7 +3910,10 @@ impl Inkling2Model {
         #[cfg(target_os = "linux")]
         let mut fp = ForwardPass::Owned { pass: Some(cp), ring: &mut ring };
         #[cfg(not(target_os = "linux"))]
-        let mut fp = ForwardPass::Borrowed(&cp);
+        let mut pending: std::collections::VecDeque<crate::metal::PendingPass<'_>> =
+            std::collections::VecDeque::new();
+        #[cfg(not(target_os = "linux"))]
+        let mut fp = ForwardPass::Owned { pass: Some(cp), pending: &mut pending };
         self.encode_forward_rows_pass(
             ctx,
             &mut fp,
@@ -3711,14 +3928,14 @@ impl Inkling2Model {
             None,
             dflash2_aux,
         )?;
+        let pass = fp.into_owned();
         #[cfg(target_os = "linux")]
-        {
-            let pass = fp.into_owned();
-            ring.drain()?;
-            pass.commit_wait()?;
-        }
+        ring.drain()?;
         #[cfg(not(target_os = "linux"))]
-        cp.commit_wait()?;
+        for p in pending {
+            p.wait()?;
+        }
+        pass.commit_wait()?;
         Ok(())
     }
 
@@ -4157,6 +4374,45 @@ impl Inkling2Model {
         }
         Ok(())
     }
+}
+
+pub(crate) fn recurrent_bytes_for_cfg(cfg: &Config) -> usize {
+    let hist_len = cfg.sconv_l_cache - 1;
+    let swa_slots = cfg.window + ATTN_ROWS;
+    (0..cfg.n_visits)
+        .map(|slot| {
+            let p = cfg.phys_of_slot(slot);
+            let kw = cfg.kv_width(p);
+            let h = cfg.hidden;
+            let sconv = 4 * hist_len * (2 * kw + 2 * h);
+            let ring = if cfg.swa[p] { 2 * 2 * swa_slots * kw } else { 0 };
+            sconv + ring
+        })
+        .sum()
+}
+
+/// Config-only estimate of [`Inkling2Model::session_peak`] (target layers
+/// without drafters) used before mapping weights to decide SSD streaming.
+pub(crate) fn session_peak_for_cfg(
+    cfg: &Config,
+    capacity: usize,
+    checkpoints: usize,
+) -> u64 {
+    let per_tok: u64 = (0..cfg.n_visits)
+        .map(|slot| {
+            let p = cfg.phys_of_slot(slot);
+            if cfg.swa[p] { 0u64 } else { (2 * 2 * cfg.kv_width(p)) as u64 }
+        })
+        .sum();
+    let resize: u64 = (0..cfg.n_visits)
+        .filter_map(|slot| {
+            let p = cfg.phys_of_slot(slot);
+            (!cfg.swa[p]).then(|| (2 * 2 * cfg.kv_width(p)) as u64)
+        })
+        .max()
+        .unwrap_or(0);
+    let rec = recurrent_bytes_for_cfg(cfg) as u64;
+    rec * (1 + checkpoints as u64) + capacity as u64 * (per_tok + resize)
 }
 
 #[cfg(test)]

@@ -876,6 +876,8 @@ pub(super) fn load_model(ctx: &MetalContext, dir: &Path) -> Result<Inkling2Model
             gate_up_scale,
             down_exps,
             down_scale,
+            slot_of: None,
+            n_slots: cfg.n_expert,
             loop_core,
         });
     }
@@ -904,6 +906,7 @@ pub(super) fn load_model(ctx: &MetalContext, dir: &Path) -> Result<Inkling2Model
         dflash2: None,
         drafts: 0,
         vision: None,
+        expert_cache: None,
         #[cfg(target_os = "linux")]
         ane: None,
     })

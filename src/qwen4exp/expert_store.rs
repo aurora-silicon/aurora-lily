@@ -372,6 +372,18 @@ impl UsageRanking {
         Self { layers, experts, counts: vec![vec![0; experts]; layers] }
     }
 
+    /// Whether every slice carries the same count (no usage information, as
+    /// produced by [`Self::uniform`]). Pinning arbitrary slots from a uniform
+    /// ranking wastes slab capacity on unranked expert IDs; callers with a
+    /// uniform prior should keep unpinned LRU slots instead.
+    pub fn is_uniform(&self) -> bool {
+        let mut iter = self.counts.iter().flatten().copied();
+        let Some(first) = iter.next() else {
+            return true;
+        };
+        iter.all(|c| c == first)
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             self.counts.len() == self.layers
@@ -464,6 +476,11 @@ pub struct SlotPolicy {
     /// `[slot]` -> tick of the last lookup that touched it; `None` since the
     /// initial fill.
     last_used: Vec<Option<u64>>,
+    /// `[slot]` -> whether the slot was filled by a prefill miss and has not
+    /// been hit by a decode step since. Prefill scans evict these MRU before
+    /// touching decode-hot slots, and decode misses reclaim them before
+    /// evicting decode-hot slots.
+    from_prefill: Vec<bool>,
     /// Every unpinned slot's [`Self::victim_key`], so a miss finds its
     /// victim in the order the eviction rule ranks them without scanning
     /// the slots.
@@ -519,6 +536,10 @@ impl SlotPolicy {
             slot_of: vec![Self::NONE; layers * experts],
             slice_in: vec![None; n_slots],
             last_used: vec![None; n_slots],
+            // Start as `true` so initial-fill slots touched only by prefill
+            // land in class 2 (MRU-recycled) while decode hits promote them
+            // to class 3 (decode-hot).
+            from_prefill: vec![true; n_slots],
             victims: BTreeSet::new(),
         };
         for (slot, &(layer, expert)) in ranked.iter().take(n_slots).enumerate() {
@@ -568,6 +589,7 @@ impl SlotPolicy {
         self.slot_of[layer * self.experts + expert] = Self::NONE;
         self.update(s, |p| {
             p.slice_in[s] = None;
+            p.from_prefill[s] = true;
             if p.is_pinned[s] {
                 p.is_pinned[s] = false;
                 p.pinned -= 1;
@@ -604,19 +626,62 @@ impl SlotPolicy {
             .filter_map(|(slot, held)| held.map(|(l, e)| (slot as u32, l, e)))
     }
 
-    /// Resolves `expert` of `layer` for the step `tick`. A hit stamps the
-    /// slot; a miss takes an LRU slot not used at `tick`, preferring an
-    /// empty one, then one untouched since the initial fill (worst-ranked
-    /// first), then the one with the oldest stamp (lowest slot on ties),
-    /// assigns the expert to it and updates the mirrors. `tick` must not
+    /// Resolves `expert` of `layer` for a decode step `tick`. A hit stamps the
+    /// slot and promotes it to decode-hot (class 3); a miss takes an LRU slot
+    /// not used at `tick`, preferring empty (class 0), untouched since initial
+    /// fill (class 1, worst-ranked first), oldest prefill-only (class 2), then
+    /// oldest decode-hot (class 3, lowest slot on ties). `tick` must not
     /// decrease between calls.
     pub fn lookup(&mut self, layer: usize, expert: usize, tick: u64) -> Lookup {
+        self.lookup_for(layer, expert, tick, true)
+    }
+
+    /// Stamps `expert` of `layer` if resident and returns whether it hit.
+    /// A decode hit promotes a prefill-filled slot out of the prefill scan
+    /// pool; a prefill hit leaves decode-hot slots protected.
+    pub fn touch_hit(
+        &mut self,
+        layer: usize,
+        expert: usize,
+        tick: u64,
+        decode: bool,
+    ) -> bool {
+        let Some(slot) = self.slot_of(layer, expert) else {
+            return false;
+        };
+        let s = slot as usize;
+        self.update(s, |p| {
+            p.last_used[s] = Some(tick);
+            if decode {
+                p.from_prefill[s] = false;
+            }
+        });
+        true
+    }
+
+    /// Like [`Self::lookup`], distinguishing decode (`decode = true`, LRU
+    /// eviction) from prefill scans (`decode = false`, scan-resistant MRU
+    /// eviction so sequential layer sweeps and looped transformers reuse a
+    /// rolling prefill window instead of evicting earlier layers and
+    /// decode-hot working sets).
+    pub fn lookup_for(
+        &mut self,
+        layer: usize,
+        expert: usize,
+        tick: u64,
+        decode: bool,
+    ) -> Lookup {
         if let Some(slot) = self.slot_of(layer, expert) {
             let s = slot as usize;
-            self.update(s, |p| p.last_used[s] = Some(tick));
+            self.update(s, |p| {
+                p.last_used[s] = Some(tick);
+                if decode {
+                    p.from_prefill[s] = false;
+                }
+            });
             return Lookup::Hit(slot);
         }
-        self.take_slot(layer, expert, tick, None)
+        self.take_slot(layer, expert, tick, None, decode)
     }
 
     /// A prefetch's [`Self::lookup`] of `expert` of `layer`, which must not
@@ -632,7 +697,7 @@ impl SlotPolicy {
         busy_from: u64,
     ) -> Lookup {
         debug_assert!(self.slot_of(layer, expert).is_none());
-        self.take_slot(layer, expert, tick, Some(busy_from))
+        self.take_slot(layer, expert, tick, Some(busy_from), true)
     }
 
     /// Assigns a victim slot to `expert` of `layer`, stamped `tick`: one not
@@ -643,17 +708,43 @@ impl SlotPolicy {
         expert: usize,
         tick: u64,
         busy_from: Option<u64>,
+        decode: bool,
     ) -> Lookup {
-        // Slots used at `tick` (or `busy_from` and later) rank last among the
-        // filled ones, so this stops within a few keys.
         let free = |used: Option<u64>| {
             used != Some(tick) && busy_from.is_none_or(|b| used.is_none_or(|t| t < b))
         };
-        let victim = self
-            .victims
-            .iter()
-            .map(|&key| self.slot_of_key(key))
-            .find(|&s| free(self.last_used[s]));
+        let victim = if decode {
+            // Decode (LRU): empty (0), untouched (1), oldest prefill-only (2),
+            // then oldest decode-hot (3).
+            self.victims
+                .iter()
+                .map(|&key| self.slot_of_key(key))
+                .find(|&s| free(self.last_used[s]))
+        } else {
+            // Prefill scan: empty (0) or untouched (1) first; then O(log n)
+            // MRU among prefill-only slots (class 2) with stamp < tick so
+            // consecutive prefill layers recycle a rolling window; falling
+            // back to O(log n) LRU among decode-hot slots (class 3) so the
+            // coldest decode experts are evicted before the hottest ones.
+            debug_assert!(busy_from.is_none());
+            self.victims
+                .iter()
+                .take_while(|&&(class, _, _)| class < 2)
+                .map(|&key| self.slot_of_key(key))
+                .next()
+                .or_else(|| {
+                    self.victims
+                        .range((2u8, 0u64, 0u32)..(2u8, tick, 0u32))
+                        .next_back()
+                        .map(|&key| self.slot_of_key(key))
+                })
+                .or_else(|| {
+                    self.victims
+                        .range((3u8, 0u64, 0u32)..(3u8, tick, 0u32))
+                        .next()
+                        .map(|&key| self.slot_of_key(key))
+                })
+        };
         let Some(slot) = victim else {
             return Lookup::Full;
         };
@@ -664,20 +755,24 @@ impl SlotPolicy {
         self.update(slot, |p| {
             p.assign(slot, layer, expert);
             p.last_used[slot] = Some(tick);
+            p.from_prefill[slot] = !decode;
         });
         Lookup::Miss { slot: slot as u32, evicted }
     }
 
-    /// Where `slot` ranks as a victim, lowest first: an empty slot (lowest
-    /// slot first), then one untouched since the initial fill (highest slot,
-    /// the worst ranked, first), then by the tick of its last use (lowest
-    /// slot on ties). Keys are distinct per slot.
+    /// Where `slot` ranks as a victim, lowest first: an empty slot (class 0,
+    /// lowest slot first), then one untouched since the initial fill (class 1,
+    /// highest slot — worst ranked — first), then prefill-only slots (class 2,
+    /// by tick), then decode-hot slots (class 3, by tick). Keys are distinct
+    /// per slot.
     fn victim_key(&self, slot: usize) -> (u8, u64, u32) {
         let n = self.n_slots();
         match (self.slice_in[slot], self.last_used[slot]) {
             (None, _) => (0, 0, slot as u32),
             (Some(_), None) => (1, 0, (n - slot) as u32),
-            (Some(_), Some(t)) => (2, t, slot as u32),
+            (Some(_), Some(t)) => {
+                (if self.from_prefill[slot] { 2 } else { 3 }, t, slot as u32)
+            }
         }
     }
 
@@ -1032,6 +1127,100 @@ impl GgufExpertStore {
         })
     }
 
+    /// Opens `g`'s file for positioned reads of every MoE layer's fused
+    /// `blk.{L}.ffn_gate_up_exps.weight` (region 0) and
+    /// `blk.{L}.ffn_down_exps.weight` (region 2), leaving region 1 empty
+    /// (`region_lens[1] == 0`). Used by 2-tensor GGUF MoEs such as Gemma 4
+    /// 26B-A4B and Inkling 2 Mini.
+    pub fn open_fused_gate_up(
+        g: &Gguf,
+        layers: usize,
+        experts: usize,
+        inter: usize,
+        hidden: usize,
+    ) -> Result<Self> {
+        ensure!(
+            layers > 0 && experts > 0,
+            "GGUF expert store needs layers and experts"
+        );
+        let file = File::open(&g.path)
+            .with_context(|| format!("opening {}", g.path.display()))?;
+        let mut tensors = Vec::with_capacity(layers);
+        let mut buckets: Vec<GgufBucketSpec> = Vec::new();
+        let mut layer_bucket = Vec::with_capacity(layers);
+
+        for layer in 0..layers {
+            let gu_name = format!("blk.{layer}.ffn_gate_up_exps.weight");
+            let dn_name = format!("blk.{layer}.ffn_down_exps.weight");
+            let gate_up = g.require(&gu_name)?;
+            let down = g.require(&dn_name)?;
+            ensure!(
+                gate_up.row_len() == hidden && gate_up.rows() == experts * 2 * inter,
+                "layer {layer}: unexpected gate_up expert shape [{}, {}] (expected [{}, {hidden}])",
+                gate_up.rows(),
+                gate_up.row_len(),
+                experts * 2 * inter,
+            );
+            ensure!(
+                down.row_len() == inter && down.rows() == experts * hidden,
+                "layer {layer}: unexpected down expert shape [{}, {}] (expected [{}, {inter}])",
+                down.rows(),
+                down.row_len(),
+                experts * hidden,
+            );
+            let gate_up_pe = 2 * inter * gate_up.row_bytes();
+            let down_pe = hidden * down.row_bytes();
+            ensure!(
+                gate_up.bytes == (experts * gate_up_pe) as u64
+                    && down.bytes == (experts * down_pe) as u64,
+                "layer {layer}: fused expert tensor byte size mismatch"
+            );
+            tensors.push([
+                GgufTensorLoc { start: gate_up.offset, per_expert: gate_up_pe },
+                GgufTensorLoc { start: 0, per_expert: 0 },
+                GgufTensorLoc { start: down.offset, per_expert: down_pe },
+            ]);
+            let b = match buckets.iter().position(|spec| {
+                spec.gate_ty == gate_up.ty
+                    && spec.down_ty == down.ty
+                    && spec.gate_cols == gate_up.row_len()
+                    && spec.down_cols == down.row_len()
+                    && spec.region_lens[1] == 0
+            }) {
+                Some(idx) => idx,
+                None => {
+                    let idx = buckets.len();
+                    buckets.push(GgufBucketSpec {
+                        gate_ty: gate_up.ty,
+                        up_ty: gate_up.ty,
+                        down_ty: down.ty,
+                        gate_cols: gate_up.row_len(),
+                        down_cols: down.row_len(),
+                        region_lens: [gate_up_pe, 0, down_pe],
+                        layers: Vec::new(),
+                    });
+                    idx
+                }
+            };
+            let local_layer = buckets[b].layers.len();
+            buckets[b].layers.push(layer);
+            layer_bucket.push((b, local_layer));
+        }
+
+        Ok(Self {
+            path: g.path.clone(),
+            file,
+            tensors,
+            buckets,
+            layer_bucket,
+            experts,
+            inter,
+            hidden,
+            #[cfg(target_os = "linux")]
+            nocache: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
     pub fn layers(&self) -> usize {
         self.tensors.len()
     }
@@ -1086,6 +1275,53 @@ impl GgufExpertStore {
         Ok(())
     }
 
+    /// Whether page-cache bypassing (`nocache`) is currently enabled.
+    #[cfg(target_os = "linux")]
+    pub fn is_nocache(&self) -> bool {
+        self.nocache.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Pure policy helper for [`Self::resolve_nocache`].
+    ///
+    /// Explicit `LILY_EXPERT_NOCACHE` (`"1"`/`"0"`) always wins. Otherwise, on
+    /// Linux with a memory limit, enable `nocache` (`POSIX_FADV_RANDOM` +
+    /// `POSIX_FADV_DONTNEED`) only when host physical RAM leaves less than
+    /// 16 GiB above `memory_limit` (tight-RAM laptops such as 16-24 GB M4 Air
+    /// where a multi-GiB page cache copy competes directly with the GPU slab).
+    /// Larger machines (64-128 GB) running simulated `--memory-limit-gb`
+    /// benchmarks keep the kernel page cache warm.
+    pub fn resolve_nocache_for(
+        env_override: Option<&str>,
+        is_linux: bool,
+        memory_limit: Option<u64>,
+        physical_ram: Option<u64>,
+    ) -> bool {
+        const TIGHT_HOST_HEADROOM: u64 = 16 << 30;
+        match env_override {
+            Some("1") => true,
+            Some("0") => false,
+            _ => {
+                is_linux
+                    && memory_limit.is_some_and(|limit| {
+                        physical_ram.is_none_or(|ram| {
+                            ram.saturating_sub(limit) < TIGHT_HOST_HEADROOM
+                        })
+                    })
+            }
+        }
+    }
+
+    /// Resolves whether GGUF expert streaming should bypass the OS page cache.
+    pub fn resolve_nocache(memory_limit: Option<u64>) -> bool {
+        let env = std::env::var("LILY_EXPERT_NOCACHE").ok();
+        Self::resolve_nocache_for(
+            env.as_deref(),
+            cfg!(target_os = "linux"),
+            memory_limit,
+            super::weights::physical_memory(),
+        )
+    }
+
     #[cfg(target_os = "linux")]
     pub fn set_nocache(&self, on: bool) -> Result<()> {
         use std::os::fd::AsRawFd as _;
@@ -1118,6 +1354,10 @@ impl GgufExpertStore {
             self.experts
         );
         let loc = self.tensors[layer][r];
+        if loc.per_expert == 0 {
+            ensure!(dst.is_empty(), "non-empty destination for empty region {r}");
+            return Ok(());
+        }
         ensure!(
             dst.len() == loc.per_expert,
             "destination for layer {layer} expert {expert} {} is {} bytes, region is {}",

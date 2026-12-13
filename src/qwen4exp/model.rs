@@ -1972,16 +1972,6 @@ impl Qwen4ExpModel {
                 "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
             );
         }
-        let dflash2_budget = match &dflash2_dir {
-            Some(df_dir) => {
-                let df_cfg = super::dflash2::DFlash2Config::from_dir(df_dir, &config)?;
-                let fixed =
-                    df_cfg.approx_fixed_bytes(super::dflash2::dflash2_pack_q8_env())?;
-                let ring = df_cfg.ring_bytes()?;
-                Some((fixed, ring))
-            }
-            None => None,
-        };
         let effective_limit = if gguf_file {
             let working_set = ctx.recommended_working_set() as u64;
             memory_limit
@@ -2033,6 +2023,18 @@ impl Qwen4ExpModel {
         } else {
             memory_limit
         };
+        let dflash2_pack = super::dflash2::resolve_dflash2_pack(
+            effective_limit.is_some() && !ctx.matrix_units(),
+        );
+        let dflash2_budget = match &dflash2_dir {
+            Some(df_dir) => {
+                let df_cfg = super::dflash2::DFlash2Config::from_dir(df_dir, &config)?;
+                let fixed = df_cfg.approx_fixed_bytes(dflash2_pack)?;
+                let ring = df_cfg.ring_bytes()?;
+                Some((fixed, ring))
+            }
+            None => None,
+        };
         let hybrid_mtp = with_mtp
             && dflash2_dir.is_some()
             && config.mtp.is_some()
@@ -2071,8 +2073,12 @@ impl Qwen4ExpModel {
             )?
         };
         if let Some(df_dir) = dflash2_dir {
-            let df = super::dflash2::DFlash2Weights::load(ctx, &df_dir, &config)?;
-            let q8 = super::dflash2::dflash2_pack_q8_env();
+            let df = super::dflash2::DFlash2Weights::load_with_pack(
+                ctx,
+                &df_dir,
+                &config,
+                dflash2_pack,
+            )?;
             let hybrid_note = if weights.mtp.is_some() {
                 ", hybrid MTP fallback enabled"
             } else {
@@ -2083,7 +2089,7 @@ impl Qwen4ExpModel {
                 df.config.num_hidden_layers,
                 df.config.block_size,
                 df.config.sliding_window,
-                if q8 { "Q8_0" } else { "BF16" },
+                dflash2_pack.label(),
                 df.bytes as f64 / (1024.0 * 1024.0),
                 df_dir.display(),
             );
@@ -2264,6 +2270,21 @@ impl Qwen4ExpModel {
         true
     }
 
+    /// Kernel-side ANE memory held outside Vulkan's `current_allocated()`.
+    pub fn ane_non_vulkan_bytes(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            self.weights
+                .ane_prefill
+                .as_ref()
+                .map_or(0, |a| a.non_vulkan_resident_bytes())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
     /// Under `--memory-limit-gb` (a GGUF load: there is no expert cache to
     /// plan): the longest context whose session, with the server's
     /// checkpoints, growth to its full capacity and the speculative
@@ -2322,8 +2343,9 @@ impl Qwen4ExpModel {
             let scratch_total = ctx.current_allocated().saturating_sub(before_total);
             let scratch_vram = ctx.vram_allocated().saturating_sub(before_vram);
             drop(s);
+            let ane = model.ane_non_vulkan_bytes();
             Ok((
-                (before_total + scratch_total) as u64,
+                (before_total + scratch_total + ane) as u64,
                 (before_vram + scratch_vram) as u64,
             ))
         };
@@ -7987,6 +8009,10 @@ impl LanguageModel for Qwen4ExpModel {
 
     fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
         self.weights.buffers.clone()
+    }
+
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane_non_vulkan_bytes()
     }
 
     fn planned_memory(&self) -> Option<u64> {

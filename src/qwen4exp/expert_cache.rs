@@ -321,9 +321,11 @@ struct GgufSlabPointers {
 
 /// One GGUF quant-type bucket's GPU slab (shared by every trunk MoE layer in
 /// `layers`, all of which share the same `(gate_ty, up_ty, down_ty, cols)`).
+/// When `up` is `None` (`region_lens[1] == 0`), `gate` holds fused
+/// `ffn_gate_up_exps` (`n_slots * 2 * inter` rows).
 struct GgufBucketSlab {
     gate: QWeight,
-    up: QWeight,
+    up: Option<QWeight>,
     down: QWeight,
     n_slots: usize,
     layers: Vec<usize>,
@@ -335,7 +337,7 @@ impl GgufBucketSlab {
         GgufSlabPointers {
             regions: [
                 self.gate.t.contents_ptr() as usize,
-                self.up.t.contents_ptr() as usize,
+                self.up.as_ref().map_or(0, |u| u.t.contents_ptr() as usize),
                 self.down.t.contents_ptr() as usize,
             ],
             lens: self.region_lens,
@@ -489,12 +491,18 @@ impl ExpertCache {
         let mut total_slots = 0usize;
         for (spec, &n_slots) in store.buckets().iter().zip(bucket_slots) {
             ensure!(n_slots > 0, "every GGUF expert bucket needs at least one slot");
+            let fused_gate_up = spec.region_lens[1] == 0;
+            let gate_rows =
+                if fused_gate_up { n_slots * 2 * inter } else { n_slots * inter };
             let gate_buf = alloc_slab(n_slots * spec.region_lens[0])?;
-            let up_buf = alloc_slab(n_slots * spec.region_lens[1])?;
+            let up = if fused_gate_up {
+                None
+            } else {
+                let up_buf = alloc_slab(n_slots * spec.region_lens[1])?;
+                Some(QWeight::new(up_buf, spec.up_ty, spec.gate_cols, n_slots * inter)?)
+            };
             let down_buf = alloc_slab(n_slots * spec.region_lens[2])?;
-            let gate =
-                QWeight::new(gate_buf, spec.gate_ty, spec.gate_cols, n_slots * inter)?;
-            let up = QWeight::new(up_buf, spec.up_ty, spec.gate_cols, n_slots * inter)?;
+            let gate = QWeight::new(gate_buf, spec.gate_ty, spec.gate_cols, gate_rows)?;
             let down =
                 QWeight::new(down_buf, spec.down_ty, spec.down_cols, n_slots * hidden)?;
             buckets.push(GgufBucketSlab {
@@ -549,7 +557,11 @@ impl ExpertCache {
                 .collect(),
             CacheSlab::Gguf { buckets, .. } => buckets
                 .iter()
-                .flat_map(|b| [&b.gate.t, &b.up.t, &b.down.t])
+                .flat_map(|b| {
+                    [Some(&b.gate.t), b.up.as_ref().map(|u| &u.t), Some(&b.down.t)]
+                        .into_iter()
+                        .flatten()
+                })
                 .map(|t| t.binding().0.address())
                 .collect(),
         };
@@ -610,11 +622,52 @@ impl ExpertCache {
         let view_q = |q: &QWeight| -> Result<QWeight> {
             QWeight::new(q.t.view(0, q.t.shape())?, q.ty, q.cols, q.rows)
         };
+        let up = bucket
+            .up
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("layer {layer} uses fused gate_up slab"))?;
         Ok((
             view_q(&bucket.gate)?,
-            view_q(&bucket.up)?,
+            view_q(up)?,
             view_q(&bucket.down)?,
             self.slot_of[layer].view(0, &[self.experts])?,
+        ))
+    }
+
+    /// Layer `layer`'s view of a fused 2-tensor (`gate_up`, `down`) GGUF
+    /// bucket slab: `(gate_up, down, slot_of, n_slots)`.
+    pub fn gguf_fused_layer_weights(
+        &self,
+        layer: usize,
+    ) -> Result<(
+        crate::kernels::glm53::QWeight,
+        crate::kernels::glm53::QWeight,
+        Tensor,
+        usize,
+    )> {
+        ensure!(layer < self.slot_of.len(), "layer {layer} has no slot table");
+        let CacheSlab::Gguf { buckets, layer_bucket } = &self.slab else {
+            anyhow::bail!("gguf_fused_layer_weights requires a GGUF expert cache");
+        };
+        let (b, _) = layer_bucket[layer];
+        let bucket = &buckets[b];
+        ensure!(
+            bucket.up.is_none(),
+            "layer {layer} uses split gate/up slab, not fused gate_up"
+        );
+        let view_glm = |q: &QWeight| -> Result<crate::kernels::glm53::QWeight> {
+            crate::kernels::glm53::QWeight::new(
+                q.t.view(0, q.t.shape())?,
+                q.ty,
+                q.cols,
+                q.rows,
+            )
+        };
+        Ok((
+            view_glm(&bucket.gate)?,
+            view_glm(&bucket.down)?,
+            self.slot_of[layer].view(0, &[self.experts])?,
+            bucket.n_slots,
         ))
     }
 
@@ -741,7 +794,7 @@ impl ExpertCache {
         store: GgufExpertStore,
         ranking: &UsageRanking,
         top_k: usize,
-        lru_share_req: f64,
+        lru_share_req: Option<f64>,
         half_life: u64,
         adapt: bool,
         usage_out: Option<PathBuf>,
@@ -783,6 +836,7 @@ impl ExpertCache {
                 experts,
                 bucket.n_slots,
                 bucket.layers.len(),
+                sub_ranking.is_uniform(),
             );
             let policy = SlotPolicy::new(
                 bucket.n_slots,
@@ -857,19 +911,25 @@ impl ExpertCache {
 }
 
 /// Safe LRU share for one GGUF quant-type bucket: `0.0` when every expert in
-/// the bucket fits resident; otherwise at least `experts` LRU slots (so a full
-/// prefill layer routing all `experts` never returns `Lookup::Full`), preferring
-/// `SlotPolicy::lru_share_for` when larger.
+/// the bucket fits resident; `1.0` when no explicit `requested` share is set
+/// and the usage ranking is uniform (no prior data, so pinning arbitrary expert
+/// IDs would waste slab capacity and starve decode LRU); otherwise at least
+/// `experts` LRU slots (so a full prefill layer routing all `experts` never
+/// returns `Lookup::Full`), preferring `SlotPolicy::lru_share_for` when larger.
 fn gguf_bucket_lru_share(
-    requested: f64,
+    requested: Option<f64>,
     experts: usize,
     n_slots: usize,
     bucket_layers: usize,
+    uniform: bool,
 ) -> f64 {
     if n_slots >= bucket_layers * experts {
         return 0.0;
     }
-    let base = SlotPolicy::lru_share_for(requested, experts, n_slots);
+    if requested.is_none() && uniform {
+        return 1.0;
+    }
+    let base = SlotPolicy::lru_share_for(requested.unwrap_or(0.1), experts, n_slots);
     let safe_min = ((experts as f64 + 0.5) / n_slots as f64).min(1.0);
     base.max(safe_min)
 }
@@ -1603,14 +1663,20 @@ pub(crate) fn look_up(
     if let Some(pf) = prefetcher.as_deref_mut() {
         pf.before_lookups(layer, ids, policy);
     }
-    // TODO: hits are stamped in id order, so an earlier miss can evict a
-    // resident expert this request routes later, which then misses too;
-    // stamping the hits first would avoid it. Measured in replay: 0.2% of
-    // prefill misses, decode unchanged (2026-10-10), so left as is.
+    // Stamp all hits in `ids` first so a miss earlier in the same layer can
+    // never evict another resident expert routed by this same layer (essential
+    // under prefill MRU eviction).
     for &e in ids {
         let expert = e as usize;
         usage.record(layer, expert, decode);
-        match policy.lookup(layer, expert, seq) {
+        policy.touch_hit(layer, expert, seq, decode);
+    }
+    for &e in ids {
+        let expert = e as usize;
+        if policy.slot_of(layer, expert).is_some() {
+            continue;
+        }
+        match policy.lookup_for(layer, expert, seq, decode) {
             Lookup::Hit(_) => {}
             Lookup::Miss { slot, evicted: taken } => {
                 if let Some((l, x)) = taken {
@@ -1934,6 +2000,9 @@ unsafe fn load_gguf_initial(
         let r = k % GGUF_REGIONS;
         let (b, slot, layer, expert) = entries[i];
         let slab = &slabs[b];
+        if slab.lens[r] == 0 {
+            return Ok(());
+        }
         // SAFETY: distinct (bucket, slot, region) per task, no GPU reader.
         let dst = unsafe {
             core::slice::from_raw_parts_mut(
@@ -1981,6 +2050,9 @@ unsafe fn load_gguf_slots(
             (k / GGUF_REGIONS, k % GGUF_REGIONS)
         };
         let (slot, local_l, expert) = entries[i];
+        if slab.lens[r] == 0 {
+            return Ok(());
+        }
         let global_l = bucket_layers[local_l];
         // SAFETY: distinct (slot, region) per task, GPU stalled at wait_event.
         let dst = unsafe {

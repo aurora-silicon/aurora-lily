@@ -2928,6 +2928,7 @@ fn compile_linear_quant(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LutKind {
     Gelu,
+    GeluTanh,
     Silu,
 }
 
@@ -2961,6 +2962,27 @@ pub fn build_lut_table(kind: LutKind) -> [u8; LUT_TABLE_BYTES] {
             for i in 0..33 {
                 let u = (i as f64 - 16.0) / 4.0;
                 let y = 0.5 * u * (1.0 + erf_approx_f64(u * inv_sqrt2));
+                words[4 + i] = float_to_f16_canonical_zero(y);
+            }
+            words[37] = F16_POS_ZERO; // ls
+            words[38] = F16_POS_ZERO; // li
+            words[39] = F16_POS_ONE; // rs
+            words[40] = F16_POS_ZERO; // ri
+            words[41] = 2; // k
+            words[42] = 0x0011; // mode
+        }
+        LutKind::GeluTanh => {
+            // PyTorch / Gemma tanh-approximation GELU (`ggml_gelu_f32`).
+            const SQRT_2_OVER_PI: f64 = 0.79788456080286535587989211986876;
+            words[0] = float_to_f16_canonical_zero(-4.0); // lo
+            words[1] = F16_POS_INF; // hi
+            words[2] = F16_POS_ZERO; // outLo
+            words[3] = F16_POS_INF; // outHi
+            for i in 0..33 {
+                let u = (i as f64 - 16.0) / 4.0;
+                let y = 0.5
+                    * u
+                    * (1.0 + (SQRT_2_OVER_PI * u * (1.0 + 0.044715 * u * u)).tanh());
                 words[4 + i] = float_to_f16_canonical_zero(y);
             }
             words[37] = F16_POS_ZERO; // ls
@@ -5747,14 +5769,43 @@ pub fn compile_swiglu_ffn(
     up: WeightMatrix<'_>,
     down: WeightMatrix<'_>,
 ) -> Result<CompiledSubgraph> {
+    compile_gated_ffn(target_chip, m, hidden, ff, gate, up, down, LutKind::Silu)
+}
+
+/// Compiles a full dense GeGLU FFN subgraph (`Y = (GELU_tanh(X @ W_gate^T) *
+/// (X @ W_up^T)) @ W_down^T`) into a single ABI v3 `.hwx` program.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_geglu_ffn(
+    target_chip: u32,
+    m: usize,
+    hidden: usize,
+    ff: usize,
+    gate: WeightMatrix<'_>,
+    up: WeightMatrix<'_>,
+    down: WeightMatrix<'_>,
+) -> Result<CompiledSubgraph> {
+    compile_gated_ffn(target_chip, m, hidden, ff, gate, up, down, LutKind::GeluTanh)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_gated_ffn(
+    target_chip: u32,
+    m: usize,
+    hidden: usize,
+    ff: usize,
+    gate: WeightMatrix<'_>,
+    up: WeightMatrix<'_>,
+    down: WeightMatrix<'_>,
+    act: LutKind,
+) -> Result<CompiledSubgraph> {
     let target = AneTarget::from_chip_family(target_chip)?;
     ensure!(
         gate.quant() == up.quant() && up.quant() == down.quant(),
-        "compile_swiglu_ffn requires matching weight quantizations"
+        "compile_gated_ffn requires matching weight quantizations"
     );
-    gate.validate(ff, hidden, "swiglu.gate")?;
-    up.validate(ff, hidden, "swiglu.up")?;
-    down.validate(hidden, ff, "swiglu.down")?;
+    gate.validate(ff, hidden, "gated_ffn.gate")?;
+    up.validate(ff, hidden, "gated_ffn.up")?;
+    down.validate(hidden, ff, "gated_ffn.down")?;
     validate_conv1x1_shape(Conv1x1Shape { h: 1, w: m, cin: hidden, cout: ff })?;
     validate_conv1x1_shape(Conv1x1Shape { h: 1, w: m, cin: ff, cout: hidden })?;
 
@@ -5776,7 +5827,7 @@ pub fn compile_swiglu_ffn(
         down_slices.len(),
     )?;
 
-    let silu_lut = build_lut_table(LutKind::Silu);
+    let silu_lut = build_lut_table(act);
     let mut kern_buf = Vec::new();
     let silu_lut_off = if !is_fp16 {
         let off = kern_buf.len();

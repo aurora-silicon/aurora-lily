@@ -3256,7 +3256,12 @@ fn random_moe_m8_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8
                 put_f16(blk, 2, rng.gen_range(0.001..0.01));
             }
             GgmlType::Q6K => put_f16(blk, 208, rng.gen_range(0.0001..0.001)),
-            GgmlType::Iq4Nl => put_f16(blk, 0, rng.gen_range(0.001..0.01)),
+            GgmlType::Iq4Nl
+            | GgmlType::Iq2Xxs
+            | GgmlType::Iq2S
+            | GgmlType::Iq2Xs
+            | GgmlType::Iq1S
+            | GgmlType::Q2_0 => put_f16(blk, 0, rng.gen_range(0.001..0.01)),
             GgmlType::Mxfp4 => blk[0] = rng.gen_range(118..124),
             GgmlType::Nvfp4 => {
                 for byte in &mut blk[..4] {
@@ -3284,13 +3289,16 @@ fn moe_grouped_sgemm_m8_matches_cpu_for_32_and_64_row_tiles() {
     let (beta, lb) = (2.0f32, 0.0f32);
     // Exercises partial N % 128 != 0 (down output H = 320 / 576), both 32-row
     // tiles and 64-row fallback chunking (66 routed pairs to expert 0), and all
-    // 8 supported sgemm_moe_*_m8 quant types.
+    // 13 supported sgemm_moe_*_m8 quant types.
     for (gu_ty, dn_ty, h, ff) in [
         (GgmlType::Nvfp4, GgmlType::Nvfp4, 320usize, 128usize),
         (GgmlType::Mxfp4, GgmlType::Q8_0, 320, 128),
         (GgmlType::Q4K, GgmlType::Bf16, 512, 256),
         (GgmlType::Q5K, GgmlType::Q6K, 512, 256),
         (GgmlType::Iq4Nl, GgmlType::Bf16, 320, 128),
+        (GgmlType::Iq2Xxs, GgmlType::Iq2S, 512, 256),
+        (GgmlType::Iq2Xs, GgmlType::Iq1S, 512, 256),
+        (GgmlType::Q2_0, GgmlType::Q2_0, 320, 128),
     ] {
         let gu_raw = random_moe_m8_blocks(&mut rng, gu_ty, ne * 2 * ff * h);
         let dn_raw = random_moe_m8_blocks(&mut rng, dn_ty, ne * h * ff);

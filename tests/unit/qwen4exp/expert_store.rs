@@ -415,3 +415,91 @@ fn misses_pick_the_full_scan_victim_through_swaps_and_forgets() {
     }
     assert!(misses > 100, "the walk should miss often ({misses})");
 }
+
+#[test]
+fn prefill_scan_mru_preserves_early_layers_and_decode_working_set() {
+    // 4 layers x 4 experts = 16 slices, 12 unpinned slots (75% resident).
+    // A sequential scan over layers 0..4 repeated twice would miss 100% of
+    // pass 2 under pure LRU; MRU prefill keeps layers 0..2 resident and
+    // recycles one 4-slot window for layers 2..4.
+    let r = UsageRanking::uniform(4, 4);
+    let mut p = SlotPolicy::new(12, 4, 4, &r, 1.0).unwrap();
+    let mut tick = 1u64;
+    let mut pass2_misses = 0usize;
+    for pass in 0..2 {
+        for layer in 0..4 {
+            for e in 0..4 {
+                p.touch_hit(layer, e, tick, false);
+            }
+            for e in 0..4 {
+                if p.slot_of(layer, e).is_none() {
+                    match p.lookup_for(layer, e, tick, false) {
+                        Lookup::Miss { .. } => {
+                            if pass == 1 {
+                                pass2_misses += 1;
+                            }
+                        }
+                        other => panic!("unexpected {other:?}"),
+                    }
+                }
+            }
+            tick += 1;
+        }
+    }
+    // With 12/16 slots (75% resident), MRU prefill hits 3 of 4 layers on pass
+    // 2 (the theoretical optimum: only 4 misses vs 16 under pure LRU).
+    assert_eq!(pass2_misses, 4, "pass 2 misses should be 4, got {pass2_misses}");
+
+    // Multi-turn decode protection: mark 2 decode-hot experts per layer (8
+    // total) via decode lookups, then run a full prefill scan across all 4
+    // layers. All 8 decode-hot experts survive untouched because the prefill
+    // scan recycles its own class-2 prefill slots.
+    for _ in 0..3 {
+        for layer in 0..4 {
+            for e in 0..2 {
+                let _ = p.lookup_for(layer, e, tick, true);
+            }
+            tick += 1;
+        }
+    }
+    for layer in 0..4 {
+        for e in 0..4 {
+            p.touch_hit(layer, e, tick, false);
+        }
+        for e in 0..4 {
+            if p.slot_of(layer, e).is_none() {
+                assert!(matches!(
+                    p.lookup_for(layer, e, tick, false),
+                    Lookup::Miss { .. }
+                ));
+            }
+        }
+        tick += 1;
+    }
+    let surviving_hot: usize = (0..4)
+        .flat_map(|l| (0..2).map(move |e| (l, e)))
+        .filter(|&(l, e)| p.slot_of(l, e).is_some())
+        .count();
+    assert_eq!(
+        surviving_hot, 8,
+        "all 8 decode-hot experts should survive a full prefill scan"
+    );
+
+    // Class-3 fallback: fill all 12 slots with decode-hot experts (ticks
+    // 100..112), then miss once in prefill. It must evict the oldest class-3
+    // expert (tick 100), not the hottest/newest one (tick 111).
+    let mut p2 = SlotPolicy::new(12, 4, 4, &r, 1.0).unwrap();
+    let mut t = 100u64;
+    for l in 0..3 {
+        for e in 0..4 {
+            let _ = p2.lookup_for(l, e, t, true);
+            t += 1;
+        }
+    }
+    let evicted = match p2.lookup_for(3, 0, t, false) {
+        Lookup::Miss { evicted, .. } => evicted,
+        other => panic!("expected miss, got {other:?}"),
+    };
+    assert_eq!(evicted, Some((0, 0)), "class-3 fallback must evict oldest (0,0)");
+    assert!(p2.slot_of(2, 3).is_some(), "newest decode-hot (2,3) must survive");
+}

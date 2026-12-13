@@ -88,10 +88,11 @@ prefill offload** (`src/qwen4exp/ane_prefill.rs`) engages automatically in
 `int8` precision (`chunk_m = 512`, `min_rows = 32`): GDN `[qkv; z]` + `out_proj`,
 attention `[q; k; v]` + `o_proj` (overlapping GPU `in_proj_a`/`in_proj_b` and
 `indexer.qk_proj`), and fused SwiGLU shared-expert FFNs (overlapping GPU routed
-MoE). When all trunk experts fit resident, ANE loads up to `1 GiB` of imported
-`dma-buf` surfaces (all 40/40 layers); when SSD expert streaming is active, ANE
-caps automatic surfaces to `min(spare / 8, 512 MiB)` (~22/40 layers on 16 GB
-M4 Air) to preserve decode expert cache hit rate. Override with
+MoE). When all trunk experts fit resident, ANE caps total physical ANE resident
+memory (both Vulkan-imported `dma-buf` surfaces and non-Vulkan kernel HWX/snapshot
+allocations) to spare headroom above resident experts (up to `4 GiB`); when SSD
+expert streaming is active, ANE caps total resident memory to
+`min(spare / 4, 1.5 GiB)` to preserve decode expert cache hit rate. Override with
 `LILY_ANE_PREFILL=0|all:int8|all:int4|all:fp16`, `LILY_ANE_PREFILL_MIXER=0|1`,
 `LILY_ANE_PREFILL_SHARED=0|1`, `LILY_ANE_PREFILL_M=<rows>`,
 `LILY_ANE_PREFILL_MIN_ROWS=<rows>`, `LILY_ANE_PREFILL_LAYERS=<n>`, or
@@ -463,8 +464,11 @@ evicted past DFlash2's 2,048-token sliding window:
   fallback on that state until reset.
 - **Footprint & quantization:** `514.2 MiB` resident for DFlash2 by default
   (packs layer dense weights, `fc`, `conv.kernel_projection`, and
-  `selector.hidden_projection` to `Q8_0` on load; `753.7 MiB` in BF16 with
-  `LILY_DFLASH2_Q8=0`), plus `1.72 GB` for `blk.40` when hybrid mode is active.
+  `selector.hidden_projection` to `Q8_0` on load; under `--memory-limit-gb`
+  or auto low-RAM limits on non-matrix-unit GPUs, defaults to `Q4_K` to
+  return ~190–280 MiB to the expert slab; overridable with
+  `LILY_DFLASH2_PACK=q4|q8|bf16` or legacy `LILY_DFLASH2_Q8=0` for `753.7 MiB`
+  BF16), plus `1.72 GB` for `blk.40` when hybrid mode is active.
   Draft `lm_head` uses the narrow 98K head (`DRAFT_LOW_ROWS` + special tokens,
   widening automatically via `DraftVocab` on non-ASCII tokens;
   `LILY_DRAFT_HEAD=full` disables), and `topk16_f32` skips the `-inf` gap

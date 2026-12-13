@@ -60,6 +60,10 @@ impl Mapped {
         g: &Gguf,
         keep: impl Fn(&TensorInfo) -> bool,
     ) -> Result<Self> {
+        /// Break mapped regions across skipped gaps larger than 1 MiB (e.g.,
+        /// skipped routed-expert tensors when streaming experts from SSD) so
+        /// filtered-out ranges are not pinned into GPU memory.
+        const MAX_MAPPED_GAP: u64 = 1 << 20;
         let mut order: Vec<&TensorInfo> =
             g.tensors.iter().filter(|t| keep(t)).collect();
         order.sort_by_key(|t| t.offset);
@@ -71,6 +75,7 @@ impl Mapped {
             let mut end = start + order[i].bytes;
             let mut j = i + 1;
             while j < order.len()
+                && order[j].offset.saturating_sub(end) <= MAX_MAPPED_GAP
                 && order[j].offset + order[j].bytes - start <= REGION_BYTES
             {
                 end = order[j].offset + order[j].bytes;
