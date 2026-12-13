@@ -779,6 +779,9 @@ impl Inkling2Dspark {
         let h = cfg.hidden;
         let rank = cfg.markov_rank;
 
+        // `from_gguf` (`check_tensors`) checked that every tensor read here exists with
+        // its shape, and the mask and the mainline fusion values, before `find_beside`
+        // chose this file.
         let output_norm = load_f32_gpu(ctx, &g, "output_norm.weight")?;
         let mask_row = single_mask_row(read_f32_tensor(&g, "mask_embd.weight")?, h)?;
         let mask_embd = Tensor::from_f32(ctx, &mask_row, &[h])?;
@@ -786,8 +789,6 @@ impl Inkling2Dspark {
         let markov_w1 = mapped.q("markov_w1.weight")?;
         let joint_proj = mapped.q("joint_proj.weight")?;
         let joint_proj_b = load_f32_gpu(ctx, &g, "joint_proj.bias")?;
-        // Every tensor read below, its shape and the mask and fusion values were
-        // checked by `from_gguf` (`check_tensors`) before `find_beside` chose this file.
         let markov_out = match layout {
             GgufLayout::Lily => MarkovOut::Hidden {
                 w: mapped.q("dspark_hidden_out.weight")?,

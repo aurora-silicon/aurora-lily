@@ -53,6 +53,39 @@ fn wide(tensors: Vec<T>) -> Vec<T> {
 
 /// A GGUF v3 file with `kv` metadata and F32 or Q4_0 tensors.
 fn gguf(kv: &[(&str, Kv)], tensors: &[T]) -> Vec<u8> {
+    let (mut f, offsets, data_len) = gguf_header(kv, tensors);
+    let data_start = f.len();
+    f.resize(data_start + data_len as usize, 0);
+    for (tensor, off) in tensors.iter().zip(offsets) {
+        let at = data_start + off as usize;
+        for (i, v) in tensor.data.iter().enumerate() {
+            f[at + 4 * i..at + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    f
+}
+
+/// The same file written sparse: the header and the tensors with values, the rest a
+/// hole (`set_len`), so files with the published drafter's shapes cost no memory.
+fn write_sparse(path: &Path, kv: &[(&str, Kv)], tensors: &[T]) {
+    use std::io::{Seek, SeekFrom, Write};
+    let (header, offsets, data_len) = gguf_header(kv, tensors);
+    let mut f = std::fs::File::create(path).expect("create");
+    f.write_all(&header).expect("write");
+    for (tensor, off) in tensors.iter().zip(offsets) {
+        if !tensor.data.is_empty() {
+            let bytes: Vec<u8> =
+                tensor.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            f.seek(SeekFrom::Start(header.len() as u64 + off)).expect("seek");
+            f.write_all(&bytes).expect("write");
+        }
+    }
+    f.set_len(header.len() as u64 + data_len).expect("set_len");
+}
+
+/// The header up to the data (padded to 32 bytes), each tensor's data offset, and the
+/// data's length.
+fn gguf_header(kv: &[(&str, Kv)], tensors: &[T]) -> (Vec<u8>, Vec<u64>, u64) {
     let mut f = Vec::from(&b"GGUF"[..]);
     f.extend(3u32.to_le_bytes());
     f.extend((tensors.len() as u64).to_le_bytes());
@@ -120,44 +153,71 @@ fn gguf(kv: &[(&str, Kv)], tensors: &[T]) -> Vec<u8> {
         offset = (offset + bytes).next_multiple_of(32);
     }
     f.resize(f.len().next_multiple_of(32), 0);
-    let data_start = f.len();
-    f.resize(data_start + offset as usize, 0);
-    for (tensor, off) in tensors.iter().zip(offsets) {
-        let at = data_start + off as usize;
-        for (i, v) in tensor.data.iter().enumerate() {
-            f[at + 4 * i..at + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
-        }
-    }
-    f
+    (f, offsets, offset)
 }
 
-// The published drafter's shapes, with 2 query heads over 1 K/V head, an MLP width of
-// 64, a small Markov rank and vocabulary so the synthetic files stay small: hidden
-// 2304, 3 layers, 4 target layers, rank 8, vocabulary 1002 of 1024 padded rows.
-const H: u64 = 2304;
+/// A drafter's shapes: hidden, head count, K/V heads, MLP width, Markov rank, and the
+/// target's vocabulary (unpadded, padded). Head size 128, 3 layers, 4 target layers.
+struct Shape {
+    h: u64,
+    n_head: u64,
+    n_head_kv: u64,
+    ff: u64,
+    rank: u64,
+    vocab: u64,
+    padded: u64,
+}
+
+/// The shapes of the synthetic files: small, with every width different (hidden 320,
+/// q 512, k/v 256, head 128, MLP 64) so a check that mixes two of them fails.
+const SMALL: Shape = Shape {
+    h: 320,
+    n_head: 4,
+    n_head_kv: 2,
+    ff: 64,
+    rank: 8,
+    vocab: 1002,
+    padded: 1024,
+};
+/// `unsloth/Inkling-2-Mini-GGUF`'s drafter and target (`published_shapes_pass`).
+const PUBLISHED: Shape = Shape {
+    h: 2304,
+    n_head: 24,
+    n_head_kv: 8,
+    ff: 9216,
+    rank: 256,
+    vocab: 200058,
+    padded: 201024,
+};
+const H: u64 = SMALL.h;
 const HEAD_DIM: u64 = 128;
-const N_HEAD: u64 = 2;
-const N_HEAD_KV: u64 = 1;
-const FF: u64 = 64;
-const RANK: u64 = 8;
+const RANK: u64 = SMALL.rank;
 const N_LAYER: usize = 3;
 const NT: usize = 4;
-const VOCAB: u64 = 1002;
-const VOCAB_PADDED: u64 = 1024;
+const VOCAB: u64 = SMALL.vocab;
+const VOCAB_PADDED: u64 = SMALL.padded;
 
-/// The published drafter's metadata; `window` as stored in the file, `None` leaves the
-/// key out.
+/// The published drafter's metadata with the small shapes; `window` as stored in the
+/// file, `None` leaves the key out.
 fn dflash_kv(
+    window: Option<u32>,
+    extra: Vec<(&'static str, Kv)>,
+) -> Vec<(&'static str, Kv)> {
+    dflash_kv_of(&SMALL, window, extra)
+}
+
+fn dflash_kv_of(
+    d: &Shape,
     window: Option<u32>,
     extra: Vec<(&'static str, Kv)>,
 ) -> Vec<(&'static str, Kv)> {
     let mut kv = vec![
         ("general.architecture", Kv::S("dflash")),
         ("dflash.block_count", Kv::U(N_LAYER as u32)),
-        ("dflash.embedding_length", Kv::U(H as u32)),
-        ("dflash.feed_forward_length", Kv::U(FF as u32)),
-        ("dflash.attention.head_count", Kv::U(N_HEAD as u32)),
-        ("dflash.attention.head_count_kv", Kv::U(N_HEAD_KV as u32)),
+        ("dflash.embedding_length", Kv::U(d.h as u32)),
+        ("dflash.feed_forward_length", Kv::U(d.ff as u32)),
+        ("dflash.attention.head_count", Kv::U(d.n_head as u32)),
+        ("dflash.attention.head_count_kv", Kv::U(d.n_head_kv as u32)),
         ("dflash.attention.key_length", Kv::U(HEAD_DIM as u32)),
         ("dflash.rope.freq_base", Kv::F(1_000_000.0)),
         ("dflash.attention.layer_norm_rms_epsilon", Kv::F(1e-6)),
@@ -175,53 +235,66 @@ fn dflash_kv(
 
 /// The tensors both layouts share: the draft layers (`ctx_norm` is the layout's name
 /// of the context norm), the final norm and the Markov head's input side.
-fn common_tensors(ctx_norm: &str) -> Vec<T> {
-    let (q, kv) = (N_HEAD * HEAD_DIM, N_HEAD_KV * HEAD_DIM);
+fn common_tensors(d: &Shape, ctx_norm: &str, w1_rows: u64) -> Vec<T> {
+    let (h, ff, r) = (d.h, d.ff, d.rank);
+    let (q, kv) = (d.n_head * HEAD_DIM, d.n_head_kv * HEAD_DIM);
     let mut v = vec![
-        t("markov_w1.weight", &[RANK, VOCAB_PADDED]),
-        t("joint_proj.weight", &[2 * RANK + 2 * H, 3 * RANK]),
-        t("joint_proj.bias", &[3 * RANK]),
-        t("output_norm.weight", &[H]),
+        t("markov_w1.weight", &[r, w1_rows]),
+        t("joint_proj.weight", &[2 * r + 2 * h, 3 * r]),
+        t("joint_proj.bias", &[3 * r]),
+        t("output_norm.weight", &[h]),
     ];
     for il in 0..N_LAYER {
         let n = |s: &str| format!("blk.{il}.{s}");
         v.extend([
-            t(n("attn_norm.weight"), &[H]),
-            t(n("ffn_norm.weight"), &[H]),
-            t(n(ctx_norm), &[H]),
+            t(n("attn_norm.weight"), &[h]),
+            t(n("ffn_norm.weight"), &[h]),
+            t(n(ctx_norm), &[h]),
             t(n("attn_q_norm.weight"), &[HEAD_DIM]),
             t(n("attn_k_norm.weight"), &[HEAD_DIM]),
             t(n("attn_k_ctx_norm.weight"), &[HEAD_DIM]),
-            w(n("attn_q.weight"), &[H, q]),
-            w(n("attn_k.weight"), &[H, kv]),
-            w(n("attn_v.weight"), &[H, kv]),
-            w(n("attn_output.weight"), &[q, H]),
-            w(n("attn_k_ctx.weight"), &[H, kv]),
-            w(n("attn_v_ctx.weight"), &[H, kv]),
-            w(n("ffn_gate.weight"), &[H, FF]),
-            w(n("ffn_up.weight"), &[H, FF]),
-            w(n("ffn_down.weight"), &[FF, H]),
+            w(n("attn_q.weight"), &[h, q]),
+            w(n("attn_k.weight"), &[h, kv]),
+            w(n("attn_v.weight"), &[h, kv]),
+            w(n("attn_output.weight"), &[q, h]),
+            w(n("attn_k_ctx.weight"), &[h, kv]),
+            w(n("attn_v_ctx.weight"), &[h, kv]),
+            w(n("ffn_gate.weight"), &[h, ff]),
+            w(n("ffn_up.weight"), &[h, ff]),
+            w(n("ffn_down.weight"), &[ff, h]),
         ]);
     }
     v
 }
 
 fn lily_tensors() -> Vec<T> {
-    let mut v = common_tensors("dflare_norm.weight");
-    v.push(t("mask_embd.weight", &[H]));
-    v.push(t("dspark_norm.weight", &[H]));
-    v.push(t("dspark_hidden_out.weight", &[RANK, H]));
-    v.push(t("dspark_hidden_out.bias", &[H]));
+    lily_tensors_of(&SMALL)
+}
+
+/// The lily layout: `markov_w1` over the padded vocabulary, as published.
+fn lily_tensors_of(d: &Shape) -> Vec<T> {
+    let (h, r) = (d.h, d.rank);
+    let mut v = common_tensors(d, "dflare_norm.weight", d.padded);
+    v.push(t("mask_embd.weight", &[h]));
+    v.push(t("dspark_norm.weight", &[h]));
+    v.push(t("dspark_hidden_out.weight", &[r, h]));
+    v.push(t("dspark_hidden_out.bias", &[h]));
     v.push(t("dspark_fuse.weight", &[NT as u64, N_LAYER as u64 + 1]));
     v
 }
 
 /// The mainline layout with `markov_w2` of `w2_rows` rows.
 fn mainline_tensors(w2_rows: u64) -> Vec<T> {
-    let mut v = common_tensors("ctx_norm.weight");
-    v.push(t("mask_embd.weight", &[H, 7]));
-    v.push(t("markov_ctx_norm.weight", &[H]));
-    v.push(t("markov_w2.weight", &[RANK, w2_rows]));
+    mainline_tensors_of(&SMALL, w2_rows)
+}
+
+/// The mainline layout: `markov_w1` over the unpadded vocabulary, as published.
+fn mainline_tensors_of(d: &Shape, w2_rows: u64) -> Vec<T> {
+    let (h, r) = (d.h, d.rank);
+    let mut v = common_tensors(d, "ctx_norm.weight", d.vocab);
+    v.push(t("mask_embd.weight", &[h, 7]));
+    v.push(t("markov_ctx_norm.weight", &[h]));
+    v.push(t("markov_w2.weight", &[r, w2_rows]));
     v.push(t("markov_w2.bias", &[w2_rows]));
     for row in 0..=N_LAYER {
         v.push(t_data(mix_name(row, N_LAYER), vec![0.25; NT]));
@@ -240,12 +313,16 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn target() -> Config {
+    target_of(&SMALL)
+}
+
+fn target_of(d: &Shape) -> Config {
     let json = serde_json::json!({
         "model_type": "inkling2_loop",
         "num_hidden_layers": 24,
-        "hidden_size": H,
-        "vocab_size": VOCAB_PADDED,
-        "unpadded_vocab_size": VOCAB,
+        "hidden_size": d.h,
+        "vocab_size": d.padded,
+        "unpadded_vocab_size": d.vocab,
         "eos_token_id": 1000,
         "pad_token_id": 999,
         "num_attention_heads": 24,
@@ -391,13 +468,16 @@ fn files_load_would_refuse_are_refused_while_choosing() {
     );
 }
 
+/// A layout's tag, metadata and tensors.
+type Layout = (&'static str, Vec<(&'static str, Kv)>, fn() -> Vec<T>);
+
 /// Every tensor `load` reads is checked while choosing: without any one of them (but
 /// the optional `markov_w2.bias`), `from_gguf` refuses the file and names the tensor.
-/// With `files_from_gguf_accepts_load` (`load` takes the complete files) this covers
+/// With `load_takes_every_file_from_gguf_accepts` (the complete files load) this covers
 /// every tensor `load` needs.
 #[test]
 fn every_tensor_load_reads_is_checked_while_choosing() {
-    let layouts: [(&str, Vec<(&str, Kv)>, fn() -> Vec<T>); 2] = [
+    let layouts: [Layout; 2] = [
         ("lily", dflash_kv(Some(1024), vec![]), lily_tensors),
         ("mainline", mainline_kv(Some(1025)), || mainline_tensors(VOCAB)),
     ];
@@ -413,24 +493,68 @@ fn every_tensor_load_reads_is_checked_while_choosing() {
             assert!(msg.contains(&name), "{tag} without {name}: {msg}");
         }
     }
-    // Wrong shapes of the draft layers' tensors.
-    let refused = |name: &str, dims: &[u64]| {
-        let mut tensors = mainline_tensors(VOCAB);
-        let x = tensors.iter_mut().find(|x| x.name == name).expect(name);
-        x.dims = dims.to_vec();
-        let r = parse("shape", &mainline_kv(Some(1025)), &tensors);
-        let msg = format!("{:#}", r.expect_err(name));
-        assert!(msg.contains(name), "{name}: {msg}");
+    // Wrong shapes: every draft-layer weight transposed (its two widths differ, as
+    // every width of the small shapes does), every layer norm with the other norm
+    // length, in both layouts.
+    for (tag, kv, tensors) in &layouts {
+        for (i, x) in tensors().iter().enumerate() {
+            let dims: Vec<u64> = match x.dims[..] {
+                [a, b] if x.q4 => vec![b, a],
+                [n] if x.name.starts_with("blk.") => {
+                    vec![if n == HEAD_DIM { H } else { HEAD_DIM }]
+                }
+                _ => continue,
+            };
+            let mut wrong = tensors();
+            wrong[i].dims = dims;
+            let r = parse(tag, kv, &wrong);
+            let msg = format!("{:#}", r.expect_err(&x.name));
+            assert!(msg.contains(&x.name), "{tag} {}: {msg}", x.name);
+        }
+    }
+    let mut tensors = mainline_tensors(VOCAB);
+    tensors.iter_mut().find(|x| x.name == "output_norm.weight").unwrap().dims =
+        vec![H, 2];
+    let r = parse("outnorm", &mainline_kv(Some(1025)), &tensors);
+    assert!(format!("{:#}", r.unwrap_err()).contains("output_norm.weight"));
+}
+
+/// The checks take the published drafter's shapes (hidden 2304, 24 heads over 8 K/V
+/// heads, head 128, MLP 9216, rank 256, vocabulary 200058 of 201024) in both layouts,
+/// and still refuse a transposed weight. The files are sparse: `from_gguf` reads only
+/// the mask and fusion rows.
+#[test]
+fn published_shapes_pass_the_checks() {
+    let target = target_of(&PUBLISHED);
+    let check = |tag: &str, kv: &[(&str, Kv)], tensors: &[T]| {
+        let dir = temp_dir(tag);
+        let p = dir.join("dspark.gguf");
+        write_sparse(&p, kv, tensors);
+        let r = Gguf::open(&p).and_then(|g| DsparkConfig::from_gguf(&g, &target));
+        let _ = std::fs::remove_dir_all(&dir);
+        r
     };
-    let q = N_HEAD * HEAD_DIM;
-    refused("blk.1.attn_q.weight", &[q, H]);
-    refused("blk.0.attn_k_ctx.weight", &[H, q]);
-    refused("blk.2.attn_output.weight", &[H, q]);
-    refused("blk.0.ffn_down.weight", &[H, FF]);
-    refused("blk.1.ffn_gate.weight", &[H, 2 * FF]);
-    refused("blk.2.attn_k_norm.weight", &[H]);
-    refused("blk.0.ffn_norm.weight", &[HEAD_DIM]);
-    refused("output_norm.weight", &[H, 2]);
+    let lily_kv = dflash_kv_of(&PUBLISHED, Some(1024), vec![]);
+    let main_kv = dflash_kv_of(
+        &PUBLISHED,
+        Some(1025),
+        vec![("dflash.has_markov_context", Kv::B(true))],
+    );
+    let lily = check("pub-lily", &lily_kv, &lily_tensors_of(&PUBLISHED)).unwrap();
+    let main =
+        check("pub-main", &main_kv, &mainline_tensors_of(&PUBLISHED, PUBLISHED.vocab))
+            .unwrap();
+    assert_eq!(format!("{lily:?}"), format!("{main:?}"));
+    assert_eq!(
+        (lily.n_head, lily.n_head_kv, lily.ff, lily.markov_rank),
+        (24, 8, 9216, 256)
+    );
+
+    let mut wrong = mainline_tensors_of(&PUBLISHED, PUBLISHED.vocab);
+    let x = wrong.iter_mut().find(|x| x.name == "blk.1.attn_k_ctx.weight").unwrap();
+    x.dims.reverse();
+    let msg = format!("{:#}", check("pub-wrong", &main_kv, &wrong).unwrap_err());
+    assert!(msg.contains("blk.1.attn_k_ctx.weight"), "{msg}");
 }
 
 /// The review case: a smaller file `load` would refuse (here without `output_norm` or
@@ -463,7 +587,7 @@ fn find_beside_skips_a_refused_drafter_for_the_next() {
 /// `load` takes the complete files of both layouts (and a mainline file without the
 /// optional `markov_w2.bias`), so it needs no tensor the synthetic files lack.
 #[test]
-fn files_from_gguf_accepts_load() {
+fn load_takes_every_file_from_gguf_accepts() {
     let ctx = MetalContext::new().expect("GPU context");
     let mut no_bias = mainline_tensors(VOCAB);
     no_bias.retain(|x| x.name != "markov_w2.bias");
