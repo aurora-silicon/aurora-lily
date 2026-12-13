@@ -46,10 +46,12 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   published Q4_K head on a base M5 MacBook Air a draft step then costs about
   the same with either file (9.6 against 9.5 to 9.7 ms at `--mtp-drafts 3`,
   2026-12-13). A `dflash` GGUF that does not load is named on stderr rather
-  than skipped silently. Enabled with `--mtp-drafts 3` (up to 7). When the
-  main LM head is BF16, lily drafts with a Q8_0 copy of it (Q4_0 under a
-  memory limit, `--memory-limit-gb` or the automatic one) while keeping exact
-  BF16 `output.weight` for speculative verification.
+  than skipped silently. Enabled with `--mtp-drafts 3` (up to 7). The server's
+  adaptive depth may also take plain steps without drafts where DSpark's
+  acceptance is too low to pay for its verify rows (`docs/server.md`,
+  "Speculative depth"). When the main LM head is BF16, lily drafts with a Q8_0
+  copy of it (Q4_0 under a memory limit, `--memory-limit-gb` or the automatic
+  one) while keeping exact BF16 `output.weight` for speculative verification.
 - **DFlash2 parallel block-diffusion drafter** (`--dflash2` / `LILY_DFLASH2`):
   [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)
   (5-layer bidirectional block-diffusion drafter with `block_size=8`, 2048-token

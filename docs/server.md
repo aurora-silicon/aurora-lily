@@ -408,6 +408,17 @@ disables confidence trimming and keeps the DFlash2 default at two.
 Memory-limited loads and other models default to two. ContextCopy can still
 propose longer verbatim matches within the verification window.
 
+Where the model's verify pass can take a step without drafts and keep the
+drafter's context (Inkling 2 with DSpark), the adaptive depth can also drop
+to zero: plain one-row steps, when the measured step times say drafting at
+the current acceptance emits fewer tokens per second. A plain step measures
+no acceptance, so after 16 plain steps it drafts again for four steps; each
+such probe that ends back at zero doubles the interval, up to 128 steps.
+On a base M5 MacBook Air with Inkling 2 Mini, a plain step costs 30 ms
+and a step with three drafts 68 ms (`lily-inkling2 profile`, 2026-12-14);
+one draft at about 43 ms then loses below an acceptance of about 0.4. Where an extra verify row costs little, plain
+steps never win and the depth stays between one and the ceiling.
+
 ## Thinking
 
 Thinking is on by default. `reasoning_effort` (`none`, `low`, `medium`,

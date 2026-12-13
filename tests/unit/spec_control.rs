@@ -202,3 +202,119 @@ fn context_copy_sampled_ignores_short_fourgram() {
     assert!(!used);
     assert_eq!(kept, vec![5, 99]);
 }
+
+/// A fixed-seed xorshift draw in `[0, 1)` for the depth simulations.
+fn next_unit(x: &mut u64) -> f64 {
+    *x ^= *x << 13;
+    *x ^= *x >> 7;
+    *x ^= *x << 17;
+    (*x >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Runs `steps` steps of `ctrl`: each draft is accepted with probability
+/// `p(step)` until the first miss, and a step at depth `k` takes `ms(k)`.
+/// Returns the tokens emitted, the milliseconds spent and the depth of every
+/// step.
+fn simulate(
+    ctrl: &mut AdaptiveDepth,
+    steps: usize,
+    seed: u64,
+    p: impl Fn(usize) -> f64,
+    ms: impl Fn(usize) -> f64,
+) -> (f64, f64, Vec<usize>) {
+    let (mut x, mut tokens, mut total) = (seed, 0.0, 0.0);
+    let mut depths = Vec::with_capacity(steps);
+    for step in 0..steps {
+        let k = ctrl.depth();
+        depths.push(k);
+        let mut accepted = 0;
+        while accepted < k && next_unit(&mut x) < p(step) {
+            accepted += 1;
+        }
+        tokens += (accepted + 1) as f64;
+        total += ms(k);
+        ctrl.observe(k, accepted, ms(k));
+    }
+    (tokens, total, depths)
+}
+
+/// Step times on a GPU where an extra verify row costs 5% of a step (plain
+/// steps one row cheaper still).
+fn cheap_rows_ms(k: usize) -> f64 {
+    10.0 * (0.95 + 0.05 * k as f64)
+}
+
+/// Step times on a base M5 (G17G) with Inkling 2 Mini UD-Q2_K_XL and its
+/// mainline DSpark drafter: `lily-inkling2 profile` measured a plain one-row
+/// step at 30.3 ms and a step with three drafts (four verify rows, DSpark
+/// inject and propose) at 68.1 ms on 2026-12-14; one and two drafts are
+/// interpolated between them.
+fn base_m5_ms(k: usize) -> f64 {
+    [30.3, 42.9, 55.5, 68.1][k.min(3)]
+}
+
+#[test]
+fn plain_steps_change_nothing_where_extra_rows_are_cheap() {
+    // Stretches of 200 steps alternate between predictable text and text the
+    // drafts almost never match, so the acceptance estimate reaches its floor.
+    let p = |step: usize| if (step / 200).is_multiple_of(2) { 0.8 } else { 0.01 };
+    for max in [2, 3, 7] {
+        let mut without = AdaptiveDepth::new(max, true);
+        let mut with = AdaptiveDepth::new(max, true).with_plain_steps(true);
+        let (_, _, a) = simulate(&mut without, 2000, 7, p, cheap_rows_ms);
+        let (_, _, b) = simulate(&mut with, 2000, 7, p, cheap_rows_ms);
+        assert_eq!(a, b, "max {max}: allowing plain steps changed the depths");
+        assert!(b.iter().all(|&k| k >= 1), "max {max}: a plain step was taken");
+    }
+}
+
+#[test]
+fn plain_steps_win_low_acceptance_where_verify_rows_are_expensive() {
+    // Acceptance 0.19, as on low-acceptance prose with DSpark: one draft
+    // emits 1.19 tokens in 42.9 ms, a plain step 1 token in 30.3 ms.
+    let p = |_: usize| 0.19;
+    let mut without = AdaptiveDepth::new(2, true);
+    let mut with = AdaptiveDepth::new(2, true).with_plain_steps(true);
+    let (t0, ms0, _) = simulate(&mut without, 3000, 11, p, base_m5_ms);
+    let (t1, ms1, depths) = simulate(&mut with, 3000, 11, p, base_m5_ms);
+    let (before, after) = (t0 / ms0, t1 / ms1);
+    let plain = depths.iter().filter(|&&k| k == 0).count();
+    assert!(
+        after > before * 1.15,
+        "tokens/s {:.2} with plain steps against {:.2} without",
+        after * 1e3,
+        before * 1e3
+    );
+    // Probes are bounded: at most 4 drafting steps per 16 to 128 plain ones.
+    assert!(plain * 10 > depths.len() * 9, "{plain} plain steps of {}", depths.len());
+}
+
+#[test]
+fn plain_steps_return_to_drafting_when_the_text_turns_predictable() {
+    // 600 steps at acceptance 0.15, then predictable text at 0.85.
+    let p = |step: usize| if step < 600 { 0.15 } else { 0.85 };
+    let mut ctrl = AdaptiveDepth::new(3, true).with_plain_steps(true);
+    let (_, _, depths) = simulate(&mut ctrl, 900, 3, p, base_m5_ms);
+    assert!(depths[..600].contains(&0), "never took a plain step at 0.15");
+    // The next probe comes within the longest interval, and the probe's four
+    // drafting steps lift the frozen acceptance estimate enough to stay.
+    let back = depths[600..].iter().position(|&k| k >= 1).expect("drafting resumed");
+    assert!(back <= 128, "drafting resumed {back} steps into predictable text");
+    let tail = &depths[600 + back + 20..];
+    assert!(tail.iter().all(|&k| k >= 1), "plain steps in predictable text");
+    // The plain-step budget did not cost the predictable stretch its depth.
+    assert!(tail.iter().filter(|&&k| k >= 2).count() * 2 > tail.len());
+}
+
+#[test]
+fn plain_steps_need_an_enabled_controller_and_survive_a_drafter_switch() {
+    let p = |_: usize| 0.05;
+    let mut disabled = AdaptiveDepth::new(3, false).with_plain_steps(true);
+    let (_, _, depths) = simulate(&mut disabled, 300, 5, p, base_m5_ms);
+    assert!(depths.iter().all(|&k| k == 3));
+
+    let mut ctrl = AdaptiveDepth::new(3, true).with_plain_steps(true);
+    ctrl.reset_for_drafter_switch();
+    let (_, _, depths) = simulate(&mut ctrl, 300, 5, p, base_m5_ms);
+    assert!(depths.contains(&0), "the reset dropped plain steps");
+}

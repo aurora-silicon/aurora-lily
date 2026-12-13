@@ -349,7 +349,8 @@ fn speculate_checkpointed<M: LanguageModel>(
     } else {
         max_k
     };
-    let mut adaptive = AdaptiveDepth::from_env(max_k);
+    let mut adaptive =
+        AdaptiveDepth::from_env(max_k).with_plain_steps(model.verifies_plain_steps());
     let greedy = !samples(params);
     let allow_copy = crate::spec_control::context_copy_env()
         && (greedy || model.supports_sampled_copy());

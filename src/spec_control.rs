@@ -10,6 +10,9 @@
 //!   `1..=max_drafts` from a geometric-truncation acceptance EWMA and online
 //!   per-depth wall-clock timings, automatically scaling up on predictable
 //!   code/JSON and throttling down on high-entropy prose or tighter hardware.
+//!   Where the model allows it ([`AdaptiveDepth::with_plain_steps`]), depth 0
+//!   (a plain one-row step) is one of the choices: on a GPU where each verify
+//!   row is expensive, drafting at low acceptance costs more than it gains.
 //! - [`ContextCopy`] maintains a compact two-way rolling 3-gram/4-gram suffix
 //!   table over the prompt and generated tokens, proposing verbatim
 //!   continuations on edit-heavy or repetitive turns at zero GPU draft cost.
@@ -28,6 +31,14 @@ pub fn context_copy_env() -> bool {
         .is_ok_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "OFF" | "FALSE"))
 }
 
+/// Plain steps between two probes of drafting at the start of a plain stretch.
+const PLAIN_INTERVAL_MIN: usize = 16;
+/// The longest interval: each probe that ends back at depth 0 doubles it.
+const PLAIN_INTERVAL_MAX: usize = 128;
+/// Drafting steps a probe takes before depth 0 may be chosen again: enough for
+/// the acceptance estimate, frozen during plain steps, to follow the text.
+const PROBE_STEPS: usize = 4;
+
 /// Per-sequence cost-aware adaptive draft-depth controller.
 ///
 /// Tracks:
@@ -41,6 +52,19 @@ pub fn context_copy_env() -> bool {
 /// `VerifyAhead` command-buffer caching stays hot, while consecutive full-chain
 /// acceptances probe upward and consecutive zero-accept steps step down
 /// immediately.
+///
+/// With plain steps allowed, depth 0 competes on the same expected-TPS terms
+/// (one token per plain step) and must beat every drafting depth by the 2%
+/// margin; once there, a measured plain step that drafting beats ends it. Its
+/// cost is the measured plain step once there is one, and before that a linear
+/// extrapolation from the two lowest measured depths. Going from depth 0 to 1
+/// also adds the drafter's own pass, which the extrapolation leaves in, so it
+/// lies above the real plain step. Where an extra verify row costs 5% of a
+/// step, depth 0 would need an acceptance below 0.032, under the estimate's
+/// 0.05 floor, so such a GPU never takes a plain step. A plain step measures
+/// no acceptance: after [`PLAIN_INTERVAL_MIN`] plain steps the controller
+/// drafts again for [`PROBE_STEPS`] steps, and each probe that ends back at 0
+/// doubles the interval, up to [`PLAIN_INTERVAL_MAX`].
 #[derive(Clone, Debug)]
 pub struct AdaptiveDepth {
     enabled: bool,
@@ -67,6 +91,15 @@ pub struct AdaptiveDepth {
     steps_since_change: usize,
     zero_streak: usize,
     full_streak: usize,
+    /// Whether depth 0 (a plain step without drafts) is one of the choices.
+    plain: bool,
+    /// Plain steps since the controller last drafted, and how many it takes
+    /// before the next probe.
+    plain_steps: usize,
+    plain_interval: usize,
+    /// Drafting steps left in the current probe, during which depth 0 is not
+    /// chosen.
+    probe_left: usize,
 }
 
 impl AdaptiveDepth {
@@ -94,7 +127,21 @@ impl AdaptiveDepth {
             steps_since_change: 0,
             zero_streak: 0,
             full_streak: 0,
+            plain: false,
+            plain_steps: 0,
+            plain_interval: PLAIN_INTERVAL_MIN,
+            probe_left: 0,
         }
+    }
+
+    /// Lets the controller choose depth 0, a plain step without drafts, where
+    /// drafting is expected to emit fewer tokens per second. Only for models
+    /// whose `verify` takes such a step and keeps the drafter's context
+    /// ([`crate::engine::LanguageModel::verifies_plain_steps`]); no effect when
+    /// the controller is disabled.
+    pub fn with_plain_steps(mut self, plain: bool) -> Self {
+        self.plain = plain && self.enabled;
+        self
     }
 
     /// Creates a controller honoring `LILY_ADAPTIVE_DEPTH`.
@@ -102,7 +149,8 @@ impl AdaptiveDepth {
         Self::new(max_drafts, adaptive_depth_env())
     }
 
-    /// Currently active draft depth (`1..=max_drafts`).
+    /// Currently active draft depth (`1..=max_drafts`, or 0 for a plain step
+    /// when [`Self::with_plain_steps`] allows it).
     pub fn depth(&self) -> usize {
         self.current
     }
@@ -135,11 +183,16 @@ impl AdaptiveDepth {
         if let Some(Some(ms)) = self.step_ms.get(k) {
             return *ms;
         }
-        // Find nearest measured depth as anchor.
+        if k == 0 {
+            return self.plain_ms().unwrap_or(f64::INFINITY);
+        }
+        // Find nearest measured drafting depth as anchor (a plain step does not
+        // follow the per-draft slope).
         let anchor = self
             .step_ms
             .iter()
             .enumerate()
+            .skip(1)
             .filter_map(|(i, v)| v.map(|ms| (i, ms)))
             .min_by_key(|&(i, _)| i.abs_diff(k));
         match anchor {
@@ -150,6 +203,30 @@ impl AdaptiveDepth {
             }
             None => 1.0 + self.slope * k.saturating_sub(1) as f64,
         }
+    }
+
+    /// Estimated plain step time (ms): the measured one, else the line through
+    /// the two lowest measured drafting depths continued to depth 0. `None`
+    /// before two drafting depths have been timed.
+    fn plain_ms(&self) -> Option<f64> {
+        if let Some(ms) = self.step_ms[0] {
+            return Some(ms);
+        }
+        let mut measured = self
+            .step_ms
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(k, v)| v.map(|ms| (k as f64, ms)));
+        let (k1, t1) = measured.next()?;
+        let (k2, t2) = measured.next()?;
+        let per_draft = (t2 - t1) / (k2 - k1);
+        Some((t1 - k1 * per_draft).max(0.05))
+    }
+
+    /// Expected tokens per millisecond at depth `k` (one token per plain step).
+    fn expected_tps(&self, k: usize) -> f64 {
+        Self::expected_tokens(k, self.alpha) / self.estimated_ms(k)
     }
 
     /// Records one completed speculative step (`proposed` drafts verified,
@@ -164,7 +241,7 @@ impl AdaptiveDepth {
     /// an adaptive-depth drafter (MTP) so a DFlash2 low-acceptance stretch does
     /// not bias MTP's initial probe depth.
     pub fn reset_for_drafter_switch(&mut self) {
-        *self = Self::new(self.max_drafts, self.enabled);
+        *self = Self::new(self.max_drafts, self.enabled).with_plain_steps(self.plain);
     }
 
     /// Updates only the per-token acceptance estimates (`alpha` / `mtp_alpha`)
@@ -210,6 +287,9 @@ impl AdaptiveDepth {
         from_copy: bool,
     ) -> usize {
         if proposed == 0 {
+            if self.plain && self.current == 0 {
+                self.observe_plain(step_ms);
+            }
             return self.current;
         }
         let proposed_clamped = proposed.min(self.max_drafts);
@@ -255,6 +335,9 @@ impl AdaptiveDepth {
 
         // 3. Track streaks for fast step-down and upward exploration.
         self.steps_since_change += 1;
+        if self.probe_left > 0 {
+            self.probe_left -= 1;
+        }
         if accepted == 0 {
             self.zero_streak += 1;
             self.full_streak = 0;
@@ -295,16 +378,24 @@ impl AdaptiveDepth {
             return self.current;
         }
 
-        // 4. Pick the depth maximizing expected tokens per second.
+        // 4. Pick the depth maximizing expected tokens per second. Depth 0, when
+        // plain steps are allowed and no probe is running, must beat every
+        // drafting depth by the same 2% margin.
         let mut best_k = self.current;
-        let cur_tps = Self::expected_tokens(self.current, self.alpha)
-            / self.estimated_ms(self.current);
+        let cur_tps = self.expected_tps(self.current);
         let mut best_tps = cur_tps;
         for k in self.min_drafts..=self.max_drafts {
-            let tps = Self::expected_tokens(k, self.alpha) / self.estimated_ms(k);
+            let tps = self.expected_tps(k);
             if tps > best_tps {
                 best_tps = tps;
                 best_k = k;
+            }
+        }
+        if self.plain && self.probe_left == 0 {
+            let plain_tps = self.expected_tps(0);
+            if plain_tps > best_tps * 1.02 {
+                best_tps = plain_tps;
+                best_k = 0;
             }
         }
         // Require a 2% expected-TPS margin to avoid oscillating between neighbors.
@@ -317,8 +408,48 @@ impl AdaptiveDepth {
                 best_k
             };
             self.steps_since_change = 0;
+            if self.current == 0 {
+                self.plain_steps = 0;
+            }
+        } else if self.plain && self.probe_left == 0 && self.plain_steps > 0 {
+            // A probe that keeps drafting ends the plain stretch.
+            self.plain_steps = 0;
+            self.plain_interval = PLAIN_INTERVAL_MIN;
         }
         self.current
+    }
+
+    /// One plain step at depth 0: times it, returns to drafting at once if the
+    /// measured step makes drafting faster after all, and otherwise starts a
+    /// probe after the interval.
+    fn observe_plain(&mut self, step_ms: f64) {
+        if step_ms.is_finite() && step_ms > 0.01 {
+            let slot = &mut self.step_ms[0];
+            match slot {
+                Some(prev) => {
+                    let clamped = step_ms.min(*prev * 4.0);
+                    *prev = 0.75 * *prev + 0.25 * clamped;
+                }
+                None => *slot = Some(step_ms),
+            }
+        }
+        self.plain_steps += 1;
+        let plain_tps = self.expected_tps(0);
+        let drafting_tps = (self.min_drafts..=self.max_drafts)
+            .map(|k| self.expected_tps(k))
+            .fold(0.0, f64::max);
+        if drafting_tps > plain_tps {
+            self.plain_interval = PLAIN_INTERVAL_MIN;
+        } else if self.plain_steps < self.plain_interval {
+            return;
+        } else {
+            self.plain_interval = (self.plain_interval * 2).min(PLAIN_INTERVAL_MAX);
+        }
+        self.current = 1;
+        self.probe_left = PROBE_STEPS;
+        self.steps_since_change = 0;
+        self.zero_streak = 0;
+        self.full_streak = 0;
     }
 
     fn update_slope(&mut self) {

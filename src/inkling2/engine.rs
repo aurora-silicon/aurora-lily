@@ -1035,6 +1035,14 @@ impl LanguageModel for Inkling2Model {
         if self.dspark.is_some() || self.dflash2.is_some() { self.drafts } else { 0 }
     }
 
+    /// A verify with no drafts is a one-row pass whose hidden state
+    /// `finish_speculation` injects into DSpark like any kept row, so DSpark's
+    /// context stays whole across plain steps. DFlash2 gates its own width and
+    /// is left out.
+    fn verifies_plain_steps(&self) -> bool {
+        self.dspark.is_some() && self.dflash2.is_none()
+    }
+
     fn reset_draft_rng(&self, state: &mut Inkling2State) {
         if let Some(d) = &state.dflash2 {
             d.reset_rng();
