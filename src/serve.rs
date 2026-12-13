@@ -1152,7 +1152,7 @@ impl<M: LanguageModel> Engine<M> {
                 String::new()
             },
             if drafts > 0 {
-                format!(", speculative decoding with {drafts} drafts per step")
+                format!(", speculative decoding with up to {drafts} drafts per step")
             } else {
                 String::new()
             }

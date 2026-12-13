@@ -304,7 +304,7 @@ fn dashboard() -> (Arc<Board>, Dashboard) {
 
 #[test]
 fn loaded_mtp_default_preserves_the_command_line_override() {
-    for given in [None, Some("0"), Some("2")] {
+    for given in [None, Some("0"), Some("2"), Some("3"), Some("5")] {
         let mut cfg = config();
         cfg.settings = settings::build(
             &[settings::FlagValue {
@@ -317,7 +317,7 @@ fn loaded_mtp_default_preserves_the_command_line_override() {
         let board = Arc::new(Board::default());
         let dash = Dashboard::new(board.clone(), cfg);
         board.loaded(Loaded {
-            default_mtp_drafts: 3,
+            default_mtp_drafts: 7,
             max_batch: 1,
             weights_bytes: 0,
             ngram: None,
@@ -328,8 +328,8 @@ fn loaded_mtp_default_preserves_the_command_line_override() {
             .into_iter()
             .find(|s| s.name == "mtp_drafts")
             .expect("MTP setting");
-        assert_eq!(cap.default, Some(contract::SettingValue::Int(3)));
-        let expected = given.unwrap_or("3").parse().expect("number");
+        assert_eq!(cap.default, Some(contract::SettingValue::Int(7)));
+        let expected = given.unwrap_or("7").parse().expect("number");
         assert_eq!(cap.value, Some(contract::SettingValue::Int(expected)));
     }
 }

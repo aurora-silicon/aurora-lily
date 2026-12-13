@@ -385,14 +385,28 @@ preloads regardless.
 
 ### Speculative depth
 
-On Linux the server defaults to an adaptive cap of three native MTP drafts
-for fully resident Qwen4-35B-A3B GGUF with Q8_0 routed experts, Q8 KV,
-compatible 16×16 matrix kernels, and the wide verification window (at
-least 48 GiB of GPU working set). Other
-configurations, including DFlash2 and memory-limited loads, still default
-to two. An explicit `--mtp-drafts` takes precedence. Use `--mtp-drafts 2`
-for the previous cap or `--mtp-drafts 0` to disable drafting. ContextCopy
-can still propose longer verbatim matches within the verification window.
+On Linux, fully resident Qwen4-35B-A3B GGUF with Q8_0 routed experts,
+Q8 KV, compatible 16×16 matrix kernels and a wide verification window
+(at least 48 GiB of GPU working set) can use up to seven neural drafts.
+Native MTP starts each request at three and adjusts between one and seven
+using recent acceptance and measured step times. Two consecutive misses
+halve the depth. Long runs of accepted drafts let it try wider steps.
+The confidence gate can shorten an individual chain before verification.
+These wider defaults require the trunk to support the same calculations
+at every verification width from one to eight rows.
+
+If you supply a DFlash2 checkpoint and both heads fit, DFlash2 can trim
+its proposals using confidence within the same ceiling, limited by its
+block size. Past its sliding window, low acceptance triggers a timed
+probe of native MTP. DFlash2 stays opt-in because it disables continuous
+batching and disk persistence.
+
+An explicit `--mtp-drafts` sets the ceiling. Use `--mtp-drafts 0` to turn
+drafting off. With `LILY_ADAPTIVE_DEPTH=0`, the default remains three for
+the native configuration above and two for DFlash2. `LILY_DRAFT_GATE=0`
+disables confidence trimming and keeps the DFlash2 default at two.
+Memory-limited loads and other models default to two. ContextCopy can still
+propose longer verbatim matches within the verification window.
 
 ## Thinking
 
