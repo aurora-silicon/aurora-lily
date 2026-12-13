@@ -611,9 +611,11 @@ fn load_takes_every_file_from_gguf_accepts() {
         );
         // The engine's measurement after load: none for the lily layout; for the
         // mainline layout the count `batched_rows_exact` finds for this head (one
-        // row at a time kept as no batching).
+        // row at a time kept as no batching). The head is 256 values wide, a width
+        // the GEMV takes with and without matrix units; without them it refuses
+        // the drafter's 320, so `batched_rows_exact` would fail on such a GPU.
         let mut rng = StdRng::seed_from_u64(0x1d);
-        let (h, n) = (H as usize, target().vocab_padded);
+        let (h, n) = (256, target().vocab_padded);
         let raw = random_blocks(&mut rng, GgmlType::Bf16, n * h);
         let head = QWeight::from_bytes(&ctx, &raw, GgmlType::Bf16, h, n).unwrap();
         let got = d.measure_batched_unembed(&ctx, &head).unwrap();
@@ -631,8 +633,9 @@ fn load_takes_every_file_from_gguf_accepts() {
             d.batched_unembed.map_or(1, |b| b.rows_per_gemv(&head)),
             exact.max(1)
         );
-        // A head whose GEMV cannot run here (Q8_0 rows of 320 values) measures as no
-        // batching instead of stopping the load.
+        // A head whose GEMV cannot run on any GPU (Q8_0 rows of the drafter's 320
+        // values) measures as no batching instead of stopping the load.
+        let h = H as usize;
         let raw = random_blocks(&mut rng, GgmlType::Q8_0, n * h);
         let q8 = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, h, n).unwrap();
         assert_eq!(d.measure_batched_unembed(&ctx, &q8).unwrap(), Some(0), "{tag}");
