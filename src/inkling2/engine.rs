@@ -524,8 +524,9 @@ impl LanguageModel for Inkling2Model {
             );
             model.drafts = options.mtp_drafts.min(super::dspark::MAX_DRAFTS);
             model.dspark = Some(d);
-            // When the main LM head is BF16 (~926 MB), build a compact Q4_0 copy
-            // for DSpark drafting only; verification still uses exact BF16.
+            // When the main LM head is BF16 (~926 MB), build a Q8_0 copy (Q4_0
+            // under a memory limit) for DSpark drafting only; verification still
+            // uses exact BF16.
             if model.output.ty == crate::gguf::GgmlType::Bf16 {
                 // Full-resident DFlash2 prefers Q8_0 over Q4_0 for the draft LM
                 // head: `qwen_gguf::gemv_sets` runs all `m=1..=7` draft rows in
@@ -538,6 +539,26 @@ impl LanguageModel for Inkling2Model {
                 } else {
                     super::native::quantize_bf16_to_q4_0(ctx, &model.output)?
                 });
+            }
+        }
+
+        // With the draft head chosen (a BF16 head's copy above), a mainline-layout
+        // DSpark drafter measures whether one GEMV of it may unembed all draft slots.
+        if let Some(d) = model.dspark.as_mut() {
+            let head = model.draft_output.as_ref().map_or(&model.output, |(q, _)| q);
+            match d.measure_batched_unembed(ctx, head)? {
+                Some(0) => eprintln!(
+                    "inkling2 dspark: unembedding the draft slots one at a time: a GEMV of \
+                     several rows of the {} draft head rounds differently on this GPU, or \
+                     the measurement could not run",
+                    head.ty.name()
+                ),
+                Some(n) => eprintln!(
+                    "inkling2 dspark: unembedding the draft slots in GEMVs of up to {n} rows \
+                     of the {} draft head",
+                    head.ty.name()
+                ),
+                None => {}
             }
         }
 

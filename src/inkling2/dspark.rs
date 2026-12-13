@@ -25,7 +25,11 @@
 //! correction is added: `unembed(h + hidden_out(z) + b) = unembed(h) + markov_w2(z) +
 //! markov_w2.bias` (`MarkovOut`), exactly for an unquantized unembedding. With lily's
 //! quantized heads the correction no longer passes through the head's quantization,
-//! which can move a near-tie draft token; verification is unaffected.
+//! which can move a near-tie draft token; verification is unaffected. Since
+//! `unembed(h)` then no longer depends on the Markov chain, every slot's row is
+//! unembedded before the slot loop (`unembed_slots`): in one GEMV, reading the head
+//! once a step instead of once per slot, as far as this GPU gives each row the bits
+//! of a one-row GEMV of the draft head (measured at load, `measure_batched_unembed`).
 
 use std::path::{Path, PathBuf};
 
@@ -637,7 +641,7 @@ pub(super) struct DsparkScratch {
     pub(super) latent: Tensor,       // F32 [1, rank]
     pub(super) corr: Tensor,         // F32 [1, hidden]
     pub(super) combined: Tensor,     // F32 [1, hidden]
-    pub(super) logits_raw: Tensor,     // F32 [vocab_padded]
+    pub(super) logits_raw: Tensor, // F32 [vocab_padded] ([max_block - 1, vocab_padded] for `Vocab`)
     pub(super) draft_part_val: Tensor, // F32 [160]
     pub(super) draft_part_idx: Tensor, // U32 [160]
     pub(super) best_toks: Tensor,      // U32 [max_block] (slot 0 = anchor, 1..block = drafts)
@@ -660,6 +664,31 @@ pub struct Inkling2Dspark {
     pub(super) markov_out: MarkovOut,
     pub layers: Vec<DsparkLayerW>,
     pub(super) scratch: DsparkScratch,
+    /// The draft head `unembed_slots` may unembed several slots of in one GEMV
+    /// (`measure_batched_unembed`); `None` unembeds them one at a time.
+    pub(super) batched_unembed: Option<BatchedUnembed>,
+}
+
+/// A draft head measured by `Inkling2Dspark::measure_batched_unembed`: its type and
+/// shape, and the most rows one GEMV of it gives the bits of one-row GEMVs for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BatchedUnembed {
+    pub(super) ty: crate::gguf::GgmlType,
+    pub(super) rows: usize,
+    pub(super) cols: usize,
+    pub(super) max_rows: usize,
+}
+
+impl BatchedUnembed {
+    /// How many rows of `head` one GEMV may take: the measured count for the
+    /// measured head, 1 for any other.
+    pub(super) fn rows_per_gemv(&self, head: &QWeight) -> usize {
+        if (self.ty, self.rows, self.cols) == (head.ty, head.rows, head.cols) {
+            self.max_rows
+        } else {
+            1
+        }
+    }
 }
 
 /// How the Markov head's latent `z` reaches a draft slot's logits.
@@ -669,9 +698,12 @@ pub(super) enum MarkovOut {
     Hidden { w: QWeight, b: Tensor },
     /// Mainline layout: `logits = unembed(h) + markov_w2(z) + b` over the unpadded
     /// vocabulary. `logits` is the `[vocab_unpadded]` scratch for `markov_w2(z)`.
-    /// Costs one `[vocab, rank]` GEMV more per draft slot than `Hidden` (102 MB of
-    /// BF16 at rank 256), and the unembedding cannot use the fused
-    /// `draft_head_*_argmax` kernels of Q4_0 and Q2_K heads.
+    /// Costs one `[vocab, rank]` GEMV per draft slot (102 MB of BF16 at rank 256),
+    /// and the unembedding cannot use the fused `draft_head_*_argmax` kernels of
+    /// Q4_0 and Q2_K heads. It saves the other way: `unembed(h)` does not depend on
+    /// `z`, so one GEMV can unembed every slot's row (`unembed_slots`), where `Hidden`
+    /// reads the head once per slot. With a Q4_K head on a base M5 a draft step then
+    /// costs about the same with either layout (`docs/inkling2.md`).
     Vocab { w: QWeight, b: Tensor, logits: Tensor },
 }
 
@@ -846,6 +878,11 @@ impl Inkling2Dspark {
         }
 
         let max_block = cfg.block_size.max(8);
+        // The mainline layout unembeds every draft slot's row at once (`draft`).
+        let logit_rows = match markov_out {
+            MarkovOut::Vocab { .. } => max_block - 1,
+            MarkovOut::Hidden { .. } => 1,
+        };
         let qw = cfg.n_head * cfg.head_dim;
         let kw = cfg.n_head_kv * cfg.head_dim;
         let nl = cfg.n_layer.max(1);
@@ -875,7 +912,11 @@ impl Inkling2Dspark {
             latent: Tensor::zeros(ctx, &[1, rank], DType::F32)?,
             corr: Tensor::zeros(ctx, &[1, h], DType::F32)?,
             combined: Tensor::zeros(ctx, &[1, h], DType::F32)?,
-            logits_raw: Tensor::zeros(ctx, &[target.vocab_padded], DType::F32)?,
+            logits_raw: Tensor::zeros(
+                ctx,
+                &[logit_rows * target.vocab_padded],
+                DType::F32,
+            )?,
             draft_part_val: Tensor::zeros(
                 ctx,
                 &[target.vocab_unpadded.div_ceil(32).max(1)],
@@ -904,7 +945,86 @@ impl Inkling2Dspark {
             markov_out,
             layers,
             scratch,
+            batched_unembed: None,
         })
+    }
+
+    /// For a mainline-layout drafter, measures how many draft slots one GEMV of the
+    /// draft `head` may unembed, and keeps it for `draft`. Each row of a GEMV over
+    /// several rows must carry the bits of a one-row GEMV, or the drafts would change
+    /// with the batching. Whether it does depends on the kernel `dispatch_linear`
+    /// takes, and that on the GPU (matrix units, the G16 kernels), the head's type
+    /// and size and the row count; so it is measured on the head itself, once at
+    /// load: at most 13 GEMVs of the head at 7 slots. `None` for the lily layout,
+    /// else the most rows one GEMV takes (0: one at a time).
+    pub fn measure_batched_unembed(
+        &mut self,
+        ctx: &MetalContext,
+        head: &QWeight,
+    ) -> Result<Option<usize>> {
+        self.batched_unembed = None;
+        if !matches!(self.markov_out, MarkovOut::Vocab { .. }) {
+            return Ok(None);
+        }
+        let slots = (self.scratch.max_block - 1).min(MAX_DRAFTS);
+        // The measurement only decides the batching: if it cannot run, the drafts
+        // take one-row GEMVs as before, and their own errors surface there.
+        let max_rows = Self::batched_rows_exact(ctx, head, slots).unwrap_or(1);
+        if max_rows >= 2 {
+            self.batched_unembed = Some(BatchedUnembed {
+                ty: head.ty,
+                rows: head.rows,
+                cols: head.cols,
+                max_rows,
+            });
+        }
+        Ok(Some(if max_rows >= 2 { max_rows } else { 0 }))
+    }
+
+    /// The most rows `m <= slots` for which `dispatch_linear` over `2..=m` rows of
+    /// `head` gives every row the bits of the one-row call, on fixed inputs in
+    /// [-1, 1); 1 when two rows already differ or a GEMV of two rows cannot run.
+    fn batched_rows_exact(
+        ctx: &MetalContext,
+        head: &QWeight,
+        slots: usize,
+    ) -> Result<usize> {
+        if slots < 2 {
+            return Ok(1);
+        }
+        let (n, h) = (head.rows, head.cols);
+        let x: Vec<f32> = (0..slots * h)
+            .map(|i| ((i as f64 * 0.618_033_988_749_895).fract() * 2.0 - 1.0) as f32)
+            .collect();
+        let x = Tensor::from_f32(ctx, &x, &[slots, h])?;
+        let one = Tensor::zeros(ctx, &[slots * n], DType::F32)?;
+        let many = Tensor::zeros(ctx, &[slots * n], DType::F32)?;
+        let pass = ctx.begin()?;
+        for r in 0..slots {
+            let (xr, yr) = (x.view(r * h, &[h])?, one.view(r * n, &[n])?);
+            Self::dispatch_linear(ctx, &pass, head, &xr, &yr, 1)?;
+        }
+        pass.commit_wait()?;
+        let want = one.to_f32()?;
+        // A GEMV of several rows that cannot run here (a kernel this build lacks, a
+        // width the GEMM refuses) ends the measurement like one that rounds
+        // differently: the drafts then take one-row GEMVs, which ran above.
+        let rows_match = |m: usize| -> Result<bool> {
+            let pass = ctx.begin()?;
+            let (xm, ym) = (x.view(0, &[m, h])?, many.view(0, &[m, n])?);
+            Self::dispatch_linear(ctx, &pass, head, &xm, &ym, m)?;
+            pass.commit_wait()?;
+            let got = ym.to_f32()?;
+            Ok(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()))
+        };
+        let mut exact = 1;
+        for m in 2..=slots {
+            if !rows_match(m).unwrap_or(false) {
+                break;
+            }
+            exact = m;
+        }
+        Ok(exact)
     }
 
     fn use_cmat_q4_0(ctx: &MetalContext, ws: &[&QWeight], rows: usize) -> bool {
@@ -948,32 +1068,60 @@ impl Inkling2Dspark {
         }
     }
 
-    /// One mainline draft slot's head: `unembed(h)` into `logits_raw` and
-    /// `markov_w2(z)` into `markov`, their sum with the bias in place over the first
-    /// `vocab` entries of `logits_raw`, then the greedy argmax into `out_tok`.
+    /// The mainline layout's `unembed(h)` for every draft slot: `hidden` holds the
+    /// `rows` slots' rows, `logits_raw` gets `rows` rows of `unembed.rows` logits
+    /// (`vocab_head` adds the rest). The rows do not depend on the Markov chain, so
+    /// GEMVs of up to `per_gemv` rows read the head once per GEMV instead of once
+    /// per slot; `draft` takes the count `measure_batched_unembed` found to give the
+    /// bits of one-row GEMVs (1 elsewhere), so the drafts are the same either way.
+    fn unembed_slots(
+        ctx: &MetalContext,
+        pass: &crate::metal::ComputePass<'_>,
+        unembed: &QWeight,
+        hidden: &Tensor,
+        logits_raw: &Tensor,
+        rows: usize,
+        per_gemv: usize,
+    ) -> Result<()> {
+        ensure!(
+            rows * unembed.rows <= logits_raw.numel(),
+            "DSpark logits scratch holds {} values, {rows} slots need {}",
+            logits_raw.numel(),
+            rows * unembed.rows
+        );
+        let (n, h) = (unembed.rows, unembed.cols);
+        let per_gemv = per_gemv.max(1);
+        for off in (0..rows).step_by(per_gemv) {
+            let m = per_gemv.min(rows - off);
+            let x = hidden.view(off * h, &[m, h])?;
+            let y = logits_raw.view(off * n, &[m, n])?;
+            Self::dispatch_linear(ctx, pass, unembed, &x, &y, m)?;
+        }
+        Ok(())
+    }
+
+    /// One mainline draft slot's head after `unembed_slots`: `markov_w2(z)` into
+    /// `markov`, its sum with `unembed(h)` and the bias in place over the slot's `vocab`
+    /// logits, then the greedy argmax into `out_tok`.
     #[allow(clippy::too_many_arguments)]
     fn vocab_head(
         ctx: &MetalContext,
         pass: &crate::metal::ComputePass<'_>,
-        unembed: &QWeight,
-        h: &Tensor,
         w2: &QWeight,
         b: &Tensor,
         z: &Tensor,
         markov: &Tensor,
-        logits_raw: &Tensor,
+        logits: &Tensor,
         vocab: usize,
         sampler: &SamplerScratch,
         out_tok: &Tensor,
     ) -> Result<()> {
-        // unembed(h) and markov_w2(z) are independent: one stage, then the sum.
-        Self::dispatch_linear(ctx, pass, unembed, h, logits_raw, 1)?;
         Self::dispatch_linear(ctx, pass, w2, z, markov, 1)?;
+        // Also orders `unembed_slots`, dispatched before the slot loop.
         pass.memory_barrier()?;
-        let logits = logits_raw.view(0, &[vocab])?;
-        ik::add3(ctx, pass, &logits, markov, b, &logits, vocab)?;
+        ik::add3(ctx, pass, logits, markov, b, logits, vocab)?;
         pass.memory_barrier()?;
-        sample_f32(ctx, pass, &logits, sampler, &SamplingParams::greedy(), 0, out_tok)
+        sample_f32(ctx, pass, logits, sampler, &SamplingParams::greedy(), 0, out_tok)
     }
 
     fn dispatch_linear2(
@@ -1586,6 +1734,20 @@ impl Inkling2Dspark {
         let greedy = SamplingParams::greedy();
 
         let rnn_alt = sc.joint_out.view(0, &[rank])?;
+        if block > 1 && matches!(self.markov_out, MarkovOut::Vocab { .. }) {
+            let drafts = sc.hidden_norm.view(h, &[block - 1, h])?;
+            let per_gemv =
+                self.batched_unembed.map_or(1, |b| b.rows_per_gemv(target_output));
+            Self::unembed_slots(
+                ctx,
+                pass,
+                target_output,
+                &drafts,
+                &sc.logits_raw,
+                block - 1,
+                per_gemv,
+            )?;
+        }
         for slot in 1..block {
             let prev_tok_v = sc.best_toks.view(slot - 1, &[1])?;
             let out_tok_v = sc.best_toks.view(slot, &[1])?;
@@ -1656,16 +1818,17 @@ impl Inkling2Dspark {
             }
 
             if let MarkovOut::Vocab { w, b, logits } = &self.markov_out {
+                let slot_logits = sc
+                    .logits_raw
+                    .view((slot - 1) * target_output.rows, &[vocab_unpadded])?;
                 Self::vocab_head(
                     ctx,
                     pass,
-                    target_output,
-                    &h_slot,
                     w,
                     b,
                     &sc.latent,
                     logits,
-                    &sc.logits_raw,
+                    &slot_logits,
                     vocab_unpadded,
                     &sc.sampler,
                     &out_tok_v,
