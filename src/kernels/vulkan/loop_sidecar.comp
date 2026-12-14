@@ -1,0 +1,358 @@
+#version 460
+// Kernels for Adaptive-Looped-Qwen4-35B-A3B sidecar:
+//   - PreFoldedFourStreamEntry (prep + combine around BF16 GEMMs)
+//   - PreFoldedGroupedCrossPassMixer (norm + combine around BF16 GEMMs)
+//   - 4-stream HC syndrome for adaptive early exit
+//   - Per-row adaptive exit selection for batched passes
+#include "common.glsl"
+
+#define TG 256
+
+#ifdef KERNEL_loop_entry_prep
+shared float s_part_s[TG / 32];
+shared float s_part_a[TG / 32];
+shared float s_part_ns[TG / 32];
+shared float s_inv_rms_s;
+shared float s_rms_a;
+shared float s_inv_rms_a;
+shared float s_hat_scale;
+
+void main() {
+    uint H = arg_u32_ro(8);
+    uint G = arg_u32_ro(9);
+    float eps = arg_f32_ro(10);
+    uint mul_ref_rms = arg_u32_ro(11);
+
+    uint seg = threadgroup_position_in_grid.x;
+    uint tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    uint n_sg = gl_NumSubgroups;
+
+    uint row = seg / G;
+    uint g = seg % G;
+    uint64_t off = uint64_t(seg) * uint64_t(H);
+    uint64_t woff = uint64_t(g) * uint64_t(H);
+    uint64_t cat_s_off = (uint64_t(row) * uint64_t(2u * G) + uint64_t(g)) * uint64_t(H);
+    uint64_t cat_a_off = (uint64_t(row) * uint64_t(2u * G) + uint64_t(G + g)) * uint64_t(H);
+
+    U16 anchor = U16(arg(0) + 2u * off);
+    U16 s_prev = U16(arg(1) + 2u * off);
+    F32RO norm_s_w = F32RO(arg(2) + 4u * woff);
+    F32RO norm_a_w = F32RO(arg(3) + 4u * woff);
+    F32RO gs_tanh = F32RO(arg(4) + 4u * woff);
+    U16 cat_s = U16(arg(5) + 2u * cat_s_off);
+    U16 cat_a = U16(arg(5) + 2u * cat_a_off);
+    F32 base_out = F32(arg(6) + 4u * off);
+    F32 ref_rms_out = F32(arg(7));
+
+    float sum_s2 = 0.0;
+    float sum_a2 = 0.0;
+    for (uint i = tid; i < H; i += TG) {
+        float sf = bf16_value(s_prev.v[i]);
+        float af = bf16_value(anchor.v[i]);
+        sum_s2 += sf * sf;
+        sum_a2 += af * af;
+    }
+    sum_s2 = subgroupAdd(sum_s2);
+    sum_a2 = subgroupAdd(sum_a2);
+    if (lane == 0u) {
+        s_part_s[sg] = sum_s2;
+        s_part_a[sg] = sum_a2;
+    }
+    barrier();
+    if (tid == 0u) {
+        float tot_s = 0.0;
+        float tot_a = 0.0;
+        for (uint i = 0u; i < n_sg; ++i) {
+            tot_s += s_part_s[i];
+            tot_a += s_part_a[i];
+        }
+        float inv_H = 1.0 / float(H);
+        s_inv_rms_s = inversesqrt(tot_s * inv_H + eps);
+        float rms_a = sqrt(tot_a * inv_H + eps);
+        s_rms_a = rms_a;
+        s_inv_rms_a = 1.0 / rms_a;
+        ref_rms_out.v[seg] = rms_a;
+    }
+    barrier();
+
+    float inv_s = s_inv_rms_s;
+    float inv_a = s_inv_rms_a;
+    float sum_ns2 = 0.0;
+    for (uint i = tid; i < H; i += TG) {
+        float sf = bf16_value(s_prev.v[i]);
+        float af = bf16_value(anchor.v[i]);
+        float ns_i = (sf * inv_s) * norm_s_w.v[i];
+        float na_i = (af * inv_a) * norm_a_w.v[i];
+        cat_s.v[i] = bf16_bits(ns_i);
+        cat_a.v[i] = bf16_bits(na_i);
+        sum_ns2 += ns_i * ns_i;
+    }
+    if (mul_ref_rms == 0u) {
+        sum_ns2 = subgroupAdd(sum_ns2);
+        if (lane == 0u) s_part_ns[sg] = sum_ns2;
+        barrier();
+        if (tid == 0u) {
+            float tot_ns = 0.0;
+            for (uint i = 0u; i < n_sg; ++i) tot_ns += s_part_ns[i];
+            s_hat_scale = s_rms_a * inversesqrt(tot_ns / float(H) + eps);
+        }
+        barrier();
+    } else {
+        if (tid == 0u) s_hat_scale = s_rms_a;
+        barrier();
+    }
+
+    float scale = s_hat_scale;
+    for (uint i = tid; i < H; i += TG) {
+        float sf = bf16_value(s_prev.v[i]);
+        float af = bf16_value(anchor.v[i]);
+        float ns_i = (sf * inv_s) * norm_s_w.v[i];
+        float s_hat_i = ns_i * scale;
+        base_out.v[i] = af + gs_tanh.v[i] * (s_hat_i - af);
+    }
+}
+#endif
+
+#ifdef KERNEL_loop_entry_combine
+shared float s_part_d[TG / 32];
+shared float s_scale;
+
+void main() {
+    uint H = arg_u32_ro(5);
+    uint G = arg_u32_ro(6);
+    float eps = arg_f32_ro(7);
+    uint delta_rms_match = arg_u32_ro(8);
+
+    uint seg = threadgroup_position_in_grid.x;
+    uint tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    uint n_sg = gl_NumSubgroups;
+
+    uint g = seg % G;
+    uint64_t off = uint64_t(seg) * uint64_t(H);
+    uint64_t woff = uint64_t(g) * uint64_t(H);
+
+    F32RO base_in = F32RO(arg(0) + 4u * off);
+    U16 delta_in = U16(arg(1) + 2u * off);
+    F32RO ref_rms = F32RO(arg(2));
+    F32RO gm_eff = F32RO(arg(3) + 4u * woff);
+    U16 out_ = U16(arg(4) + 2u * off);
+
+    if (delta_rms_match != 0u) {
+        float sum_d2 = 0.0;
+        for (uint i = tid; i < H; i += TG) {
+            float d = bf16_value(delta_in.v[i]);
+            sum_d2 += d * d;
+        }
+        sum_d2 = subgroupAdd(sum_d2);
+        if (lane == 0u) s_part_d[sg] = sum_d2;
+        barrier();
+        if (tid == 0u) {
+            float tot_d = 0.0;
+            for (uint i = 0u; i < n_sg; ++i) tot_d += s_part_d[i];
+            s_scale = ref_rms.v[seg] * inversesqrt(tot_d / float(H) + eps);
+        }
+        barrier();
+    } else {
+        if (tid == 0u) s_scale = 1.0;
+        barrier();
+    }
+
+    float scale = s_scale;
+    for (uint i = tid; i < H; i += TG) {
+        float d = bf16_value(delta_in.v[i]) * scale;
+        out_.v[i] = bf16_bits(base_in.v[i] + gm_eff.v[i] * d);
+    }
+}
+#endif
+
+#ifdef KERNEL_loop_mixer_norm
+shared float s_part_m[TG / 32];
+shared float s_inv_rms;
+
+void main() {
+    uint H = arg_u32_ro(3);
+    uint G = arg_u32_ro(4);
+    float eps = arg_f32_ro(5);
+
+    uint seg = threadgroup_position_in_grid.x;
+    uint tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    uint n_sg = gl_NumSubgroups;
+
+    uint g = seg % G;
+    uint64_t off = uint64_t(seg) * uint64_t(H);
+    uint64_t woff = uint64_t(g) * uint64_t(H);
+
+    U16 m_prev = U16(arg(0) + 2u * off);
+    F32RO norm_w = F32RO(arg(1) + 4u * woff);
+    U16 u_out = U16(arg(2) + 2u * off);
+
+    float sum2 = 0.0;
+    for (uint i = tid; i < H; i += TG) {
+        float v = bf16_value(m_prev.v[i]);
+        sum2 += v * v;
+    }
+    sum2 = subgroupAdd(sum2);
+    if (lane == 0u) s_part_m[sg] = sum2;
+    barrier();
+    if (tid == 0u) {
+        float tot = 0.0;
+        for (uint i = 0u; i < n_sg; ++i) tot += s_part_m[i];
+        s_inv_rms = inversesqrt(tot / float(H) + eps);
+    }
+    barrier();
+
+    float ir = s_inv_rms;
+    for (uint i = tid; i < H; i += TG) {
+        u_out.v[i] = bf16_bits((bf16_value(m_prev.v[i]) * ir) * norm_w.v[i]);
+    }
+}
+#endif
+
+#ifdef KERNEL_loop_mixer_combine
+shared float s_part_x[TG / 32];
+shared float s_part_d[TG / 32];
+shared float s_scale;
+
+void main() {
+    uint H = arg_u32_ro(4);
+    uint G = arg_u32_ro(5);
+    float eps = arg_f32_ro(6);
+    uint delta_rms_match = arg_u32_ro(7);
+
+    uint seg = threadgroup_position_in_grid.x;
+    uint tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    uint n_sg = gl_NumSubgroups;
+
+    uint g = seg % G;
+    uint64_t off = uint64_t(seg) * uint64_t(H);
+    uint64_t woff = uint64_t(g) * uint64_t(H);
+
+    U16 x = U16(arg(0) + 2u * off);
+    U16 delta = U16(arg(1) + 2u * off);
+    F32RO dk_eff = F32RO(arg(2) + 4u * woff);
+    F32RO g_eff = F32RO(arg(3) + 4u * woff);
+
+    if (delta_rms_match != 0u) {
+        float sum_x2 = 0.0;
+        float sum_d2 = 0.0;
+        for (uint i = tid; i < H; i += TG) {
+            float xf = bf16_value(x.v[i]);
+            float df = bf16_value(delta.v[i]);
+            sum_x2 += xf * xf;
+            sum_d2 += df * df;
+        }
+        sum_x2 = subgroupAdd(sum_x2);
+        sum_d2 = subgroupAdd(sum_d2);
+        if (lane == 0u) {
+            s_part_x[sg] = sum_x2;
+            s_part_d[sg] = sum_d2;
+        }
+        barrier();
+        if (tid == 0u) {
+            float tot_x = 0.0;
+            float tot_d = 0.0;
+            for (uint i = 0u; i < n_sg; ++i) {
+                tot_x += s_part_x[i];
+                tot_d += s_part_d[i];
+            }
+            float inv_H = 1.0 / float(H);
+            s_scale = sqrt(tot_x * inv_H + eps) * inversesqrt(tot_d * inv_H + eps);
+        }
+        barrier();
+    } else {
+        if (tid == 0u) s_scale = 1.0;
+        barrier();
+    }
+
+    float scale = s_scale;
+    for (uint i = tid; i < H; i += TG) {
+        float xf = bf16_value(x.v[i]);
+        float df = bf16_value(delta.v[i]) * scale;
+        x.v[i] = bf16_bits(xf + dk_eff.v[i] * xf + g_eff.v[i] * df);
+    }
+}
+#endif
+
+#ifdef KERNEL_loop_hc_syndrome
+shared float s_part[TG / 32];
+shared float s_inv_norm[8];
+
+void main() {
+    uint H = arg_u32_ro(2);
+    uint G = arg_u32_ro(3);
+
+    uint row = threadgroup_position_in_grid.x;
+    uint tid = thread_index_in_threadgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    uint n_sg = gl_NumSubgroups;
+
+    uint64_t row_addr = arg(0) + 2u * uint64_t(row) * uint64_t(G) * uint64_t(H);
+    F32 syn_out = F32(arg(1));
+
+    for (uint g = 0u; g < G; ++g) {
+        U16 xg = U16(row_addr + 2u * uint64_t(g) * uint64_t(H));
+        float acc = 0.0;
+        for (uint i = tid; i < H; i += TG) {
+            float v = bf16_value(xg.v[i]);
+            acc += v * v;
+        }
+        acc = subgroupAdd(acc);
+        if (lane == 0u) s_part[sg] = acc;
+        barrier();
+        if (tid == 0u) {
+            float tot = 0.0;
+            for (uint i = 0u; i < n_sg; ++i) tot += s_part[i];
+            s_inv_norm[g] = 1.0 / (sqrt(tot) + 1e-8);
+        }
+        barrier();
+    }
+
+    float sum_u2 = 0.0;
+    for (uint i = tid; i < H; i += TG) {
+        float s_i = 0.0;
+        for (uint g = 0u; g < G; ++g) {
+            U16 xg = U16(row_addr + 2u * uint64_t(g) * uint64_t(H));
+            s_i += bf16_value(xg.v[i]) * s_inv_norm[g];
+        }
+        sum_u2 += s_i * s_i;
+    }
+    sum_u2 = subgroupAdd(sum_u2);
+    if (lane == 0u) s_part[sg] = sum_u2;
+    barrier();
+    if (tid == 0u) {
+        float tot = 0.0;
+        for (uint i = 0u; i < n_sg; ++i) tot += s_part[i];
+        float fg = float(G);
+        syn_out.v[row] = fg - tot / fg;
+    }
+}
+#endif
+
+#ifdef KERNEL_loop_select_rows
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint col = thread_position_in_grid.x;
+    uint row = thread_position_in_grid.y;
+    uint W = arg_u32_ro(4);
+    float tau1 = arg_f32_ro(5);
+    float tau2 = arg_f32_ro(6);
+    uint mode = arg_u32_ro(7);
+
+    float s1 = F32RO(arg(2)).v[row];
+    float s2 = F32RO(arg(3)).v[row];
+    bool take = (mode == 0u) ? (s1 > tau1) : !(s1 > tau1 && s2 > tau2);
+    if (take) {
+        uint64_t row_off = 2u * uint64_t(row) * uint64_t(W);
+        U16(arg(0) + row_off).v[col] = U16(arg(1) + row_off).v[col];
+    }
+}
+#endif

@@ -16,6 +16,7 @@ pub mod expert_replay;
 pub mod expert_store;
 pub mod gguf;
 pub mod image;
+pub mod loop_sidecar;
 pub mod model;
 pub mod ngram;
 pub mod positions;

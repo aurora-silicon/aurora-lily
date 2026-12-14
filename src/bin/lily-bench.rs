@@ -127,6 +127,15 @@ struct Cli {
     /// `LILY_DFLASH2_HYBRID=0`).
     #[arg(long)]
     dflash2: Option<PathBuf>,
+    /// Optional Adaptive-Looped-Qwen4 sidecar (`loop_sidecar.safetensors` or dir).
+    #[arg(long)]
+    loop_sidecar: Option<PathBuf>,
+    /// Override loop passes `T` (`1..=4`) when `--loop-sidecar` is set.
+    #[arg(long)]
+    loop_passes: Option<usize>,
+    /// Override adaptive early-exit (`true`/`false`) when `--loop-sidecar` is set.
+    #[arg(long)]
+    loop_adaptive: Option<bool>,
     #[arg(long)]
     json_out: PathBuf,
 }
@@ -499,6 +508,15 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
         &LoadOptions {
             mtp_drafts: cli.drafts,
             dflash2: cli.dflash2.clone(),
+            loop_sidecar: cli.loop_sidecar.clone().map(|path| {
+                lily::qwen4exp::loop_sidecar::LoopSidecarOptions {
+                    path,
+                    num_passes: cli.loop_passes,
+                    adaptive: cli.loop_adaptive,
+                    tau_p1: None,
+                    tau_p2: None,
+                }
+            }),
             memory_limit: lily::engine::memory_limit_bytes(
                 cli.memory_limit_gb,
                 cli.memory_gb,

@@ -307,6 +307,9 @@ pub struct ServeOptions {
     /// Optional DFlash2 parallel block-diffusion draft checkpoint directory
     /// (`--dflash2`; `LILY_DFLASH2` when `None`).
     pub dflash2: Option<std::path::PathBuf>,
+    /// Optional Adaptive-Looped-Qwen4 core sidecar (`--loop-sidecar`;
+    /// `LILY_LOOP_SIDECAR` when `None`).
+    pub loop_sidecar: Option<crate::qwen4exp::loop_sidecar::LoopSidecarOptions>,
     /// The most the process should take, in bytes (`--memory-limit-gb`;
     /// `None`: planned from the machine's memory alone).
     pub memory_limit: Option<u64>,
@@ -1064,6 +1067,11 @@ impl<M: LanguageModel> Engine<M> {
             MetalContext::new()?
         };
         let started = Instant::now();
+        let loop_sidecar = match &options.loop_sidecar {
+            Some(o) => Some(o.clone()),
+            None => crate::qwen4exp::loop_sidecar::LoopSidecarOptions::from_env()?,
+        };
+        let default_load_mtp = if loop_sidecar.is_some() { 0 } else { 2 };
         let model = M::load(
             &ctx,
             model_dir,
@@ -1072,7 +1080,8 @@ impl<M: LanguageModel> Engine<M> {
                 ngram_checkpoint: options.ngram_checkpoint.clone(),
                 mmproj: options.mmproj.clone(),
                 dflash2: options.dflash2.clone(),
-                mtp_drafts: options.mtp_drafts.unwrap_or(2),
+                loop_sidecar,
+                mtp_drafts: options.mtp_drafts.unwrap_or(default_load_mtp),
                 vision: options.vision,
                 expert_slots: None,
                 expert_usage: None,
