@@ -251,6 +251,30 @@ struct Cli {
     #[arg(long)]
     dflash2: Option<PathBuf>,
 
+    /// Optional Adaptive-Looped-Qwen4 sidecar (`loop_sidecar.safetensors` or
+    /// directory containing it; default: `LILY_LOOP_SIDECAR`). Enables looped
+    /// core execution with `commit_p1` KV/GDN cache semantics and defaults to
+    /// adaptive early-exit (`T=3`) with `--mtp-drafts 0`.
+    #[arg(long)]
+    loop_sidecar: Option<PathBuf>,
+
+    /// Override total loop passes `T` (`1..=4`) when `--loop-sidecar` is set.
+    #[arg(long)]
+    loop_passes: Option<usize>,
+
+    /// Enable 4-stream HC syndrome adaptive early-exit when `--loop-sidecar`
+    /// runs with `T=3` (default: `true`).
+    #[arg(long)]
+    loop_adaptive: Option<bool>,
+
+    /// Override pass-1 adaptive early-exit syndrome threshold `tau_p1`.
+    #[arg(long)]
+    loop_tau_p1: Option<f32>,
+
+    /// Override pass-2 adaptive early-exit syndrome threshold `tau_p2`.
+    #[arg(long)]
+    loop_tau_p2: Option<f32>,
+
     /// The most memory lily should take, in GB (default: what the machine
     /// leaves after a reserve of 12 GB, or a sixth of memory, for the OS,
     /// other apps and the page cache). It can only lower that, never give
@@ -512,6 +536,13 @@ fn run() -> Result<()> {
         ngram_lock: cli.ngram_lock,
         mtp_drafts: cli.mtp_drafts,
         dflash2: cli.dflash2,
+        loop_sidecar: lily::qwen4exp::loop_sidecar::LoopSidecarOptions::from_cli_and_env(
+            cli.loop_sidecar,
+            cli.loop_passes,
+            cli.loop_adaptive,
+            cli.loop_tau_p1,
+            cli.loop_tau_p2,
+        )?,
         memory_limit: lily::engine::memory_limit_bytes(
             cli.memory_limit_gb,
             cli.memory_gb,

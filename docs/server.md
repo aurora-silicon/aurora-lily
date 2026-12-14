@@ -401,6 +401,12 @@ block size. Past its sliding window, low acceptance triggers a timed
 probe of native MTP. DFlash2 stays opt-in because it disables continuous
 batching and disk persistence.
 
+On Qwen4-35B-A3B, `--loop-sidecar <path>` (`LILY_LOOP_SIDECAR`;
+[qwen4-35b-a3b.md](qwen4-35b-a3b.md)) loads an Adaptive-Looped-Qwen4 core
+sidecar (`--loop-passes`, `--loop-adaptive`, `--loop-tau-p1`, `--loop-tau-p2`),
+defaults `--mtp-drafts` to `0`, disables continuous batching, and isolates
+disk-tier sessions by sidecar identity.
+
 An explicit `--mtp-drafts` sets the ceiling. Use `--mtp-drafts 0` to turn
 drafting off. With `LILY_ADAPTIVE_DEPTH=0`, the default remains three for
 the native configuration above and two for DFlash2. `LILY_DRAFT_GATE=0`

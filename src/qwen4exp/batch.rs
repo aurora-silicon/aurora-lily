@@ -105,6 +105,7 @@ impl Qwen4ExpModel {
         if self.expert_cache_stats().is_some()
             || self.acquire_reserve.is_some()
             || self.weights.dflash2.is_some()
+            || self.weights.loop_sidecar.is_some()
         {
             0
         } else {

@@ -418,6 +418,9 @@ pub struct LoadOptions {
     /// (`--dflash2`; `LILY_DFLASH2` when `None`), replacing the checkpoint's
     /// built-in MTP head on Qwen4-35B-A3B.
     pub dflash2: Option<std::path::PathBuf>,
+    /// Optional Adaptive-Looped-Qwen4 core sidecar (`--loop-sidecar`;
+    /// `LILY_LOOP_SIDECAR` when `None`).
+    pub loop_sidecar: Option<crate::qwen4exp::loop_sidecar::LoopSidecarOptions>,
     /// Snapshots one server session may hold: its prompt checkpoints, plus
     /// its decode checkpoints when those are on. Gemma 4 fits the context
     /// of `memory_limit` around them; `None` (the bench, the tools) means
@@ -949,6 +952,30 @@ pub trait LanguageModel: Sized {
     /// and blocks on the GPU until [`Self::release_parked`].
     fn supports_parking(&self) -> bool {
         false
+    }
+
+    /// Whether [`Self::run_adaptive_decode_step`] drives single-token decode
+    /// with dynamic multi-pass early exit (disabling decode-ahead encoding).
+    fn uses_adaptive_decode(&self) -> bool {
+        false
+    }
+
+    /// Runs one adaptive multi-pass decode step (`prepare_step_inputs`, early
+    /// core pass(es) with host-checked exit condition, then coda + sampling
+    /// committed as the returned `PendingPass`, advancing `state` by 1).
+    /// Returns `Ok(None)` for models without adaptive decode.
+    #[allow(clippy::too_many_arguments)]
+    fn run_adaptive_decode_step<'a>(
+        &self,
+        _ctx: &'a MetalContext,
+        _state: &mut Self::State,
+        _scratch: &Self::Scratch,
+        _slot_in: usize,
+        _slot_out: usize,
+        _token: u32,
+        _draw: Draw<'_>,
+    ) -> Result<Option<PendingPass<'a>>> {
+        Ok(None)
     }
 
     /// Like [`Self::encode_decode_step`], but meant to be committed right

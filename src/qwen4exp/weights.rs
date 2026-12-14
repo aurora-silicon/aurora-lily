@@ -227,6 +227,9 @@ pub struct ModelWeights {
     /// Optional external DFlash2 parallel block-diffusion drafter
     /// (`--dflash2` / `LILY_DFLASH2`), replacing `mtp` when loaded.
     pub dflash2: Option<Box<super::dflash2::DFlash2Weights>>,
+    /// Optional Adaptive-Looped-Qwen4 core sidecar (`--loop-sidecar` /
+    /// `LILY_LOOP_SIDECAR`).
+    pub loop_sidecar: Option<Box<super::loop_sidecar::LoopSidecarWeights>>,
     /// The vision tower, when the checkpoint has it and the caller wanted it.
     pub vision: Option<Box<VisionWeights>>,
     /// The expert cache when the experts are served from a slab of slots
@@ -1302,6 +1305,7 @@ pub fn load(
         layers,
         mtp,
         dflash2: None,
+        loop_sidecar: None,
         vision,
         expert_cache,
         #[cfg(target_os = "linux")]

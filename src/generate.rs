@@ -990,6 +990,7 @@ impl Generator {
             Ok(scratch.next_token().view(slot, &[1])?.to_u32()?[0])
         };
         let parking = model.supports_parking();
+        let adaptive_decode = model.uses_adaptive_decode();
         // The slot holding the next step's input token.
         let mut slot_in = 0usize;
         // A step encoded ahead of time (reads `slot_in`, writes the other
@@ -1040,21 +1041,36 @@ impl Generator {
                     pass
                 }
                 None => {
-                    let encoded = match ahead.take() {
-                        Some(pass) => pass,
-                        None => model.encode_decode_step(
+                    if adaptive_decode
+                        && ahead.is_none()
+                        && let Some(pass) = model.run_adaptive_decode_step(
                             ctx,
                             state,
                             scratch,
                             slot_in,
                             1 - slot_in,
+                            input,
                             Draw { params, step },
-                        )?,
-                    };
-                    model.prepare_step_inputs(state, scratch, input)?;
-                    let pass = encoded.commit()?;
-                    state.advance(1);
-                    pass
+                        )?
+                    {
+                        pass
+                    } else {
+                        let encoded = match ahead.take() {
+                            Some(pass) => pass,
+                            None => model.encode_decode_step(
+                                ctx,
+                                state,
+                                scratch,
+                                slot_in,
+                                1 - slot_in,
+                                Draw { params, step },
+                            )?,
+                        };
+                        model.prepare_step_inputs(state, scratch, input)?;
+                        let pass = encoded.commit()?;
+                        state.advance(1);
+                        pass
+                    }
                 }
             };
             // Encode the following step while this one runs, when there will
@@ -1067,7 +1083,8 @@ impl Generator {
             let pos = state.pos();
             let rest_due = checkpoints.as_mut().is_some_and(|c| c.due(pos))
                 || thinking.is_some_and(ThinkingHook::may_act_next);
-            if tokens.len() + 1 < options.max_tokens
+            if !adaptive_decode
+                && tokens.len() + 1 < options.max_tokens
                 && state.pos() + 1 < state.capacity()
                 && !rest_due
             {
