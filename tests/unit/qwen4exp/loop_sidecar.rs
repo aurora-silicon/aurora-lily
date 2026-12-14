@@ -2,22 +2,34 @@ use super::*;
 use crate::kernels::loop_sidecar::{loop_hc_syndrome, loop_select_rows};
 
 fn hc_syndrome_cpu(x: &[f32], g: usize, h: usize) -> f32 {
-    let mut s_vec = vec![0.0f32; h];
+    let mut u = vec![0.0f32; g * h];
+    let mut mean = vec![0.0f32; h];
     for s in 0..g {
         let stream = &x[s * h..(s + 1) * h];
         let norm = stream.iter().map(|&v| v * v).sum::<f32>().sqrt();
         let inv = 1.0 / (norm + 1e-8);
         for d in 0..h {
-            s_vec[d] += stream[d] * inv;
+            let val = stream[d] * inv;
+            u[s * h + d] = val;
+            mean[d] += val;
         }
     }
-    let s2: f32 = s_vec.iter().map(|&v| v * v).sum();
-    g as f32 - s2 / g as f32
+    for m in &mut mean {
+        *m /= g as f32;
+    }
+    let mut syn = 0.0f32;
+    for s in 0..g {
+        for (d, &md) in mean.iter().enumerate() {
+            let diff = u[s * h + d] - md;
+            syn += diff * diff;
+        }
+    }
+    syn
 }
 
 #[test]
 fn hc_syndrome_matches_analytical_bounds() {
-    // Identical streams: u_0 = u_1 = u_2 = u_3 => ||sum u||^2 = 16 => syn = 4 - 16/4 = 0.
+    // Identical streams: u_0 = u_1 = u_2 = u_3 => syn = 0.
     let mut same = vec![0.0f32; 4 * 8];
     for s in 0..4 {
         same[s * 8] = 3.5;
@@ -26,7 +38,12 @@ fn hc_syndrome_matches_analytical_bounds() {
     let syn_same = hc_syndrome_cpu(&same, 4, 8);
     assert!(syn_same.abs() < 1e-5, "identical streams syn={syn_same}");
 
-    // Four mutually orthogonal unit streams: ||sum u||^2 = 4 => syn = 4 - 4/4 = 3.0.
+    // All-zero streams: u_s = 0 => syn = 0 (no catastrophic cancellation).
+    let zero = vec![0.0f32; 4 * 8];
+    let syn_zero = hc_syndrome_cpu(&zero, 4, 8);
+    assert!(syn_zero.abs() < 1e-6, "zero streams syn={syn_zero}");
+
+    // Four mutually orthogonal unit streams: syn = 3.0.
     let mut ortho = vec![0.0f32; 4 * 8];
     for s in 0..4 {
         ortho[s * 8 + s] = 2.0;
@@ -42,6 +59,19 @@ fn hc_syndrome_matches_analytical_bounds() {
     cancel[24 + 1] = -1.0;
     let syn_cancel = hc_syndrome_cpu(&cancel, 4, 8);
     assert!((syn_cancel - 4.0).abs() < 1e-5, "cancelling streams syn={syn_cancel}");
+}
+
+#[test]
+fn resolve_sidecar_paths_rejects_non_safetensors_file() {
+    let dir = std::env::temp_dir()
+        .join(format!("lily_loop_sidecar_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let json_path = dir.join("loop_sidecar.json");
+    std::fs::write(&json_path, "{}").expect("write json");
+    let err = resolve_sidecar_paths(&json_path).unwrap_err();
+    assert!(err.to_string().contains(".safetensors"), "unexpected error: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -147,8 +177,9 @@ fn gpu_loop_sidecar_kernels_match_reference() {
     let (rows, g, h, rank) = (4usize, 4usize, 256usize, 64usize);
     let w = g * h;
 
-    // 1. HC syndrome + select_rows
-    let x_raw = bf16_round(&det_vec(rows * w, 1, 2.0));
+    // 1. HC syndrome + select_rows (include an all-zero row to guard against cancellation)
+    let mut x_raw = bf16_round(&det_vec(rows * w, 1, 2.0));
+    x_raw[(rows - 1) * w..rows * w].fill(0.0);
     let x_gpu = Tensor::from_f32_as_bf16(&ctx, &x_raw, &[rows, w]).expect("x");
     let syn_gpu = Tensor::zeros(&ctx, &[rows], DType::F32).expect("syn");
     {

@@ -1739,6 +1739,7 @@ impl PrefillScratch {
             },
             embed,
             loop_prefill: loop_sidecar
+                .filter(|sc| sc.num_passes > 1)
                 .map(|sc| super::loop_sidecar::LoopPrefillScratch::new(ctx, cfg, sc, kv_format, m))
                 .transpose()?,
         })
@@ -2135,6 +2136,16 @@ impl Qwen4ExpModel {
         };
         if let Some(ref opts) = loop_opts {
             let sc = super::loop_sidecar::LoopSidecarWeights::load(ctx, &config, opts)?;
+            if sc.num_passes > 1 {
+                ensure!(
+                    weights.dflash2.is_none(),
+                    "--loop-sidecar (num_passes > 1) cannot be combined with --dflash2 / LILY_DFLASH2"
+                );
+                ensure!(
+                    !with_mtp,
+                    "--loop-sidecar (num_passes > 1) cannot be combined with speculative decoding (--mtp-drafts > 0)"
+                );
+            }
             eprintln!(
                 "qwen4 loop: loaded core [{}..{}) T={}, adaptive={}, tau=({:.3}, {:.3}), {:.1} MiB from {}",
                 sc.config.core_start,
@@ -3362,6 +3373,7 @@ impl Qwen4ExpModel {
                 .weights
                 .loop_sidecar
                 .as_deref()
+                .filter(|sc| sc.num_passes > 1)
                 .map(|sc| {
                     super::loop_sidecar::LoopDecodeScratch::new(
                         ctx,
@@ -4064,7 +4076,7 @@ impl Qwen4ExpModel {
                     run_batch_layer(lid, gdn_i, true, pending_inject, lid + 1 < cs)?;
             }
             copy_words(ctx, &pass, &ps.hyper, &lp.anchor_h)?;
-            pass.level_barrier(&[&lp.anchor_h])?;
+            pass.level_barrier(&[&lp.anchor_h, &ps.hyper])?;
             sidecar.snapshot_pre_prefill(ctx, &pass, &state.layers, lp)?;
 
             // Core Pass 0 (commit_p1 permanent KV / GDN state)
@@ -4073,6 +4085,7 @@ impl Qwen4ExpModel {
                 pending_inject =
                     run_batch_layer(lid, gdn_i, true, pending_inject, lid + 1 < ce)?;
             }
+            sidecar.barrier_core_state(&pass, &state.layers, 1 - conv_slot, true)?;
             sidecar.snapshot_p1_prefill(
                 ctx,
                 &pass,
@@ -4087,9 +4100,9 @@ impl Qwen4ExpModel {
             if sidecar.adaptive {
                 copy_words(ctx, &pass, &ps.hyper, &lp.out_h)?;
                 loop_hc_syndrome(ctx, &pass, &ps.hyper, &lp.syn1, m, h, g)?;
-                pass.level_barrier(&[&lp.s_prev, &lp.out_h, &lp.syn1])?;
+                pass.level_barrier(&[&lp.s_prev, &lp.out_h, &lp.syn1, &ps.hyper])?;
             } else {
-                pass.level_barrier(&[&lp.s_prev])?;
+                pass.level_barrier(&[&lp.s_prev, &ps.hyper])?;
             }
 
             // Extra core passes p = 1..T
@@ -4126,6 +4139,7 @@ impl Qwen4ExpModel {
                     pending_inject =
                         run_batch_layer(lid, None, false, pending_inject, allow_defer)?;
                 }
+                sidecar.barrier_core_state(&pass, &state.layers, 1 - conv_slot, true)?;
                 if sidecar.adaptive {
                     if pass_idx == 0 {
                         copy_words(ctx, &pass, &ps.hyper, &lp.s_prev)?;
@@ -4143,7 +4157,12 @@ impl Qwen4ExpModel {
                             sidecar.tau_p2,
                             0,
                         )?;
-                        pass.level_barrier(&[&lp.s_prev, &lp.syn2, &lp.out_h])?;
+                        pass.level_barrier(&[
+                            &lp.s_prev,
+                            &lp.syn2,
+                            &lp.out_h,
+                            &ps.hyper,
+                        ])?;
                     } else {
                         loop_select_rows(
                             ctx,
@@ -4158,11 +4177,11 @@ impl Qwen4ExpModel {
                             sidecar.tau_p2,
                             1,
                         )?;
-                        pass.level_barrier(&[&ps.hyper])?;
+                        pass.level_barrier(&[&ps.hyper, &lp.out_h])?;
                     }
                 } else if pass_idx + 1 < extra {
                     copy_words(ctx, &pass, &ps.hyper, &lp.s_prev)?;
-                    pass.level_barrier(&[&lp.s_prev])?;
+                    pass.level_barrier(&[&lp.s_prev, &ps.hyper])?;
                 }
             }
             sidecar.restore_p1_prefill(
@@ -6845,6 +6864,7 @@ impl Qwen4ExpModel {
         park: Option<u64>,
         mut pending_inject: bool,
         allow_defer_next: bool,
+        record_logs: bool,
     ) -> Result<bool> {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
@@ -6868,7 +6888,8 @@ impl Qwen4ExpModel {
 
         self.hc_read_decode_after(ctx, pass, &layer.attn_hc, s, pending_inject)?;
         pending_inject = false;
-        if let (Some(df), Some(dsc)) = (&self.weights.dflash2, &s.dflash2)
+        if record_logs
+            && let (Some(df), Some(dsc)) = (&self.weights.dflash2, &s.dflash2)
             && let Some(tap) = df.config.tap_index_at_layer_entry(layer_index)
         {
             crate::kernels::dflash2::pack_aux_bf16(
@@ -6941,9 +6962,10 @@ impl Qwen4ExpModel {
         };
 
         self.hc_read_decode_after(ctx, pass, &layer.mlp_hc, s, defer_attn_inject)?;
-        let moe_hc = (s.expert_pred.is_none()
-            && s.expert_log.is_none()
-            && s.trunk_log.is_none())
+        let moe_hc = (!record_logs
+            || (s.expert_pred.is_none()
+                && s.expert_log.is_none()
+                && s.trunk_log.is_none()))
         .then_some(decode_hc)
         .flatten();
         let moe_injected = decode_moe(
@@ -6962,13 +6984,15 @@ impl Qwen4ExpModel {
             },
             &s.moe,
         )?;
-        let hc_mean_tap = s.dflash2.as_ref().and_then(|dsc| {
-            self.weights.dflash2.as_ref().and_then(|df| {
-                df.config
-                    .tap_index_at_layer_exit(layer_index)
-                    .map(|tap| (df, dsc, tap))
+        let hc_mean_tap = record_logs.then(|| {
+            s.dflash2.as_ref().and_then(|dsc| {
+                self.weights.dflash2.as_ref().and_then(|df| {
+                    df.config
+                        .tap_index_at_layer_exit(layer_index)
+                        .map(|tap| (df, dsc, tap))
+                })
             })
-        });
+        }).flatten();
         if moe_injected {
             pass.level_barrier(&[&s.hyper])?;
             if let Some((df, dsc, tap)) = hc_mean_tap {
@@ -6988,16 +7012,18 @@ impl Qwen4ExpModel {
             }
         } else {
             pass.level_barrier(&[&s.branch_out])?;
-            self.encode_read_check(
-                ctx,
-                pass,
-                s,
-                layer_index,
-                &s.hyper,
-                state.pos,
-                1,
-                true,
-            )?;
+            if record_logs {
+                self.encode_read_check(
+                    ctx,
+                    pass,
+                    s,
+                    layer_index,
+                    &s.hyper,
+                    state.pos,
+                    1,
+                    true,
+                )?;
+            }
             let next_hc = if layer_index + 1 < self.weights.layers.len() {
                 self.weights.layers[layer_index + 1]
                     .ple
@@ -7009,8 +7035,7 @@ impl Qwen4ExpModel {
             let defer_mlp_inject = allow_defer_next
                 && !crate::ablate::on(crate::ablate::Group::Inject)
                 && !crate::ablate::on(crate::ablate::Group::Hc)
-                && s.expert_log.is_none()
-                && s.trunk_log.is_none()
+                && (!record_logs || (s.expert_log.is_none() && s.trunk_log.is_none()))
                 && hc_mean_tap.is_none()
                 && next_hc.is_some_and(|hc| {
                     self.hc_read_fast_supported(
@@ -7043,18 +7068,20 @@ impl Qwen4ExpModel {
                     )?;
                     pass.level_barrier(&[&dsc.aux_verify])?;
                 }
-                self.encode_routing_log(
-                    ctx,
-                    pass,
-                    s,
-                    layer_index,
-                    &s.hc.mixed,
-                    &s.hyper,
-                    &s.moe.indices,
-                    state.pos,
-                    1,
-                    true,
-                )?;
+                if record_logs {
+                    self.encode_routing_log(
+                        ctx,
+                        pass,
+                        s,
+                        layer_index,
+                        &s.hc.mixed,
+                        &s.hyper,
+                        &s.moe.indices,
+                        state.pos,
+                        1,
+                        true,
+                    )?;
+                }
             }
         }
         Ok(pending_inject)
@@ -7183,10 +7210,11 @@ impl Qwen4ExpModel {
                     park,
                     pending_inject,
                     lid + 1 < cs,
+                    true,
                 )?;
             }
             copy_words(ctx, pass, &s.hyper, &ld.anchor_h)?;
-            pass.level_barrier(&[&ld.anchor_h])?;
+            pass.level_barrier(&[&ld.anchor_h, &s.hyper])?;
             sidecar.snapshot_pre_decode(ctx, pass, &state.layers, conv_slot, ld)?;
 
             for lid in cs..ce {
@@ -7199,8 +7227,10 @@ impl Qwen4ExpModel {
                     None,
                     pending_inject,
                     lid + 1 < ce,
+                    true,
                 )?;
             }
+            sidecar.barrier_core_state(pass, &state.layers, conv_slot, true)?;
             sidecar.snapshot_p1_decode(
                 ctx,
                 pass,
@@ -7214,9 +7244,9 @@ impl Qwen4ExpModel {
             if sidecar.adaptive {
                 copy_words(ctx, pass, &s.hyper, &ld.out_h)?;
                 loop_hc_syndrome(ctx, pass, &s.hyper, &ld.syn1, 1, h, g)?;
-                pass.level_barrier(&[&ld.s_prev, &ld.out_h, &ld.syn1])?;
+                pass.level_barrier(&[&ld.s_prev, &ld.out_h, &ld.syn1, &s.hyper])?;
             } else {
-                pass.level_barrier(&[&ld.s_prev])?;
+                pass.level_barrier(&[&ld.s_prev, &s.hyper])?;
             }
 
             let extra = sidecar.num_passes - 1;
@@ -7258,8 +7288,10 @@ impl Qwen4ExpModel {
                         None,
                         pending_inject,
                         allow_defer,
+                        false,
                     )?;
                 }
+                sidecar.barrier_core_state(pass, &state.layers, conv_slot, true)?;
                 if sidecar.adaptive {
                     if pass_idx == 0 {
                         copy_words(ctx, pass, &s.hyper, &ld.s_prev)?;
@@ -7277,7 +7309,12 @@ impl Qwen4ExpModel {
                             sidecar.tau_p2,
                             0,
                         )?;
-                        pass.level_barrier(&[&ld.s_prev, &ld.syn2, &ld.out_h])?;
+                        pass.level_barrier(&[
+                            &ld.s_prev,
+                            &ld.syn2,
+                            &ld.out_h,
+                            &s.hyper,
+                        ])?;
                     } else {
                         loop_select_rows(
                             ctx,
@@ -7292,11 +7329,11 @@ impl Qwen4ExpModel {
                             sidecar.tau_p2,
                             1,
                         )?;
-                        pass.level_barrier(&[&s.hyper])?;
+                        pass.level_barrier(&[&s.hyper, &ld.out_h])?;
                     }
                 } else if pass_idx + 1 < extra {
                     copy_words(ctx, pass, &s.hyper, &ld.s_prev)?;
-                    pass.level_barrier(&[&ld.s_prev])?;
+                    pass.level_barrier(&[&ld.s_prev, &s.hyper])?;
                 }
             }
             sidecar.restore_p1_decode(
@@ -7318,6 +7355,7 @@ impl Qwen4ExpModel {
                     None,
                     pending_inject,
                     true,
+                    true,
                 )?;
             }
         } else {
@@ -7330,6 +7368,7 @@ impl Qwen4ExpModel {
                     lid,
                     park,
                     pending_inject,
+                    true,
                     true,
                 )?;
             }
@@ -7390,10 +7429,11 @@ impl Qwen4ExpModel {
                     None,
                     pending,
                     lid + 1 < cs,
+                    true,
                 )?;
             }
             copy_words(ctx, &pass, &s.hyper, &ld.anchor_h)?;
-            pass.level_barrier(&[&ld.anchor_h])?;
+            pass.level_barrier(&[&ld.anchor_h, &s.hyper])?;
             sidecar.snapshot_pre_decode(ctx, &pass, &state.layers, conv_slot, ld)?;
             for lid in cs..ce {
                 pending = self.encode_decode_layer(
@@ -7405,10 +7445,11 @@ impl Qwen4ExpModel {
                     None,
                     pending,
                     lid + 1 < ce,
+                    true,
                 )?;
             }
             loop_hc_syndrome(ctx, &pass, &s.hyper, &ld.syn1, 1, h, g)?;
-            pass.level_barrier(&[&ld.syn1])?;
+            pass.level_barrier(&[&ld.syn1, &s.hyper])?;
             pass.end()?.commit()?.wait_polled()?;
         }
 
@@ -7428,6 +7469,7 @@ impl Qwen4ExpModel {
                     None,
                     pending,
                     true,
+                    true,
                 )?;
             }
             self.encode_decode_head(ctx, &pass, state, s, slot_out, draw, pending)?;
@@ -7441,7 +7483,7 @@ impl Qwen4ExpModel {
             let pass = ctx.begin_concurrent()?;
             pass.set_label("decode-loop-p2");
             copy_words(ctx, &pass, &s.hyper, &ld.s_prev)?;
-            pass.level_barrier(&[&ld.s_prev])?;
+            pass.level_barrier(&[&ld.s_prev, &s.hyper])?;
             sidecar.snapshot_p1_decode(
                 ctx,
                 &pass,
@@ -7488,10 +7530,11 @@ impl Qwen4ExpModel {
                     None,
                     pending,
                     allow_defer,
+                    false,
                 )?;
             }
             loop_hc_syndrome(ctx, &pass, &s.hyper, &ld.syn2, 1, h, g)?;
-            pass.level_barrier(&[&ld.syn2])?;
+            pass.level_barrier(&[&ld.syn2, &s.hyper])?;
             pass.end()?.commit()?.wait_polled()?;
         }
 
@@ -7520,6 +7563,7 @@ impl Qwen4ExpModel {
                     None,
                     pending,
                     true,
+                    true,
                 )?;
             }
             self.encode_decode_head(ctx, &pass, state, s, slot_out, draw, pending)?;
@@ -7533,7 +7577,7 @@ impl Qwen4ExpModel {
         let pass = ctx.begin_concurrent()?;
         pass.set_label("decode-loop-p3-coda");
         copy_words(ctx, &pass, &s.hyper, &ld.s_prev)?;
-        pass.level_barrier(&[&ld.s_prev])?;
+        pass.level_barrier(&[&ld.s_prev, &s.hyper])?;
         sidecar.restore_pre_decode(ctx, &pass, &state.layers, conv_slot, ld)?;
         sidecar.apply_entry(
             ctx,
@@ -7571,8 +7615,10 @@ impl Qwen4ExpModel {
                 None,
                 pending,
                 allow_defer,
+                false,
             )?;
         }
+        sidecar.barrier_core_state(&pass, &state.layers, conv_slot, true)?;
         sidecar.restore_p1_decode(
             ctx,
             &pass,
@@ -7591,6 +7637,7 @@ impl Qwen4ExpModel {
                 lid,
                 None,
                 pending,
+                true,
                 true,
             )?;
         }

@@ -508,15 +508,13 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
         &LoadOptions {
             mtp_drafts: cli.drafts,
             dflash2: cli.dflash2.clone(),
-            loop_sidecar: cli.loop_sidecar.clone().map(|path| {
-                lily::qwen4exp::loop_sidecar::LoopSidecarOptions {
-                    path,
-                    num_passes: cli.loop_passes,
-                    adaptive: cli.loop_adaptive,
-                    tau_p1: None,
-                    tau_p2: None,
-                }
-            }),
+            loop_sidecar: lily::qwen4exp::loop_sidecar::LoopSidecarOptions::from_cli_and_env(
+                cli.loop_sidecar.clone(),
+                cli.loop_passes,
+                cli.loop_adaptive,
+                None,
+                None,
+            )?,
             memory_limit: lily::engine::memory_limit_bytes(
                 cli.memory_limit_gb,
                 cli.memory_gb,

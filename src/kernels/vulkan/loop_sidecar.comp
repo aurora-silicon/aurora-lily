@@ -7,11 +7,13 @@
 #include "common.glsl"
 
 #define TG 256
+// Safe upper bound on subgroups per 256-thread workgroup for any subgroup size >= 4.
+#define MAX_SG (TG / 4)
 
 #ifdef KERNEL_loop_entry_prep
-shared float s_part_s[TG / 32];
-shared float s_part_a[TG / 32];
-shared float s_part_ns[TG / 32];
+shared float s_part_s[MAX_SG];
+shared float s_part_a[MAX_SG];
+shared float s_part_ns[MAX_SG];
 shared float s_inv_rms_s;
 shared float s_rms_a;
 shared float s_inv_rms_a;
@@ -89,6 +91,7 @@ void main() {
         cat_a.v[i] = bf16_bits(na_i);
         sum_ns2 += ns_i * ns_i;
     }
+    float scale;
     if (mul_ref_rms == 0u) {
         sum_ns2 = subgroupAdd(sum_ns2);
         if (lane == 0u) s_part_ns[sg] = sum_ns2;
@@ -99,12 +102,11 @@ void main() {
             s_hat_scale = s_rms_a * inversesqrt(tot_ns / float(H) + eps);
         }
         barrier();
+        scale = s_hat_scale;
     } else {
-        if (tid == 0u) s_hat_scale = s_rms_a;
-        barrier();
+        scale = s_rms_a;
     }
 
-    float scale = s_hat_scale;
     for (uint i = tid; i < H; i += TG) {
         float sf = bf16_value(s_prev.v[i]);
         float af = bf16_value(anchor.v[i]);
@@ -116,7 +118,7 @@ void main() {
 #endif
 
 #ifdef KERNEL_loop_entry_combine
-shared float s_part_d[TG / 32];
+shared float s_part_d[MAX_SG];
 shared float s_scale;
 
 void main() {
@@ -141,6 +143,7 @@ void main() {
     F32RO gm_eff = F32RO(arg(3) + 4u * woff);
     U16 out_ = U16(arg(4) + 2u * off);
 
+    float scale = 1.0;
     if (delta_rms_match != 0u) {
         float sum_d2 = 0.0;
         for (uint i = tid; i < H; i += TG) {
@@ -156,12 +159,9 @@ void main() {
             s_scale = ref_rms.v[seg] * inversesqrt(tot_d / float(H) + eps);
         }
         barrier();
-    } else {
-        if (tid == 0u) s_scale = 1.0;
-        barrier();
+        scale = s_scale;
     }
 
-    float scale = s_scale;
     for (uint i = tid; i < H; i += TG) {
         float d = bf16_value(delta_in.v[i]) * scale;
         out_.v[i] = bf16_bits(base_in.v[i] + gm_eff.v[i] * d);
@@ -170,7 +170,7 @@ void main() {
 #endif
 
 #ifdef KERNEL_loop_mixer_norm
-shared float s_part_m[TG / 32];
+shared float s_part_m[MAX_SG];
 shared float s_inv_rms;
 
 void main() {
@@ -215,8 +215,8 @@ void main() {
 #endif
 
 #ifdef KERNEL_loop_mixer_combine
-shared float s_part_x[TG / 32];
-shared float s_part_d[TG / 32];
+shared float s_part_x[MAX_SG];
+shared float s_part_d[MAX_SG];
 shared float s_scale;
 
 void main() {
@@ -240,6 +240,7 @@ void main() {
     F32RO dk_eff = F32RO(arg(2) + 4u * woff);
     F32RO g_eff = F32RO(arg(3) + 4u * woff);
 
+    float scale = 1.0;
     if (delta_rms_match != 0u) {
         float sum_x2 = 0.0;
         float sum_d2 = 0.0;
@@ -267,12 +268,9 @@ void main() {
             s_scale = sqrt(tot_x * inv_H + eps) * inversesqrt(tot_d * inv_H + eps);
         }
         barrier();
-    } else {
-        if (tid == 0u) s_scale = 1.0;
-        barrier();
+        scale = s_scale;
     }
 
-    float scale = s_scale;
     for (uint i = tid; i < H; i += TG) {
         float xf = bf16_value(x.v[i]);
         float df = bf16_value(delta.v[i]) * scale;
@@ -282,7 +280,7 @@ void main() {
 #endif
 
 #ifdef KERNEL_loop_hc_syndrome
-shared float s_part[TG / 32];
+shared float s_part[MAX_SG];
 shared float s_inv_norm[8];
 
 void main() {
@@ -316,23 +314,32 @@ void main() {
         barrier();
     }
 
-    float sum_u2 = 0.0;
+    // Compute sum_g ||u_g - mean(u)||_2^2 directly to avoid catastrophic cancellation
+    // near zero and return 0 for all-zero streams.
+    float inv_fg = 1.0 / float(G);
+    float sum_var = 0.0;
     for (uint i = tid; i < H; i += TG) {
+        float u[8];
         float s_i = 0.0;
         for (uint g = 0u; g < G; ++g) {
             U16 xg = U16(row_addr + 2u * uint64_t(g) * uint64_t(H));
-            s_i += bf16_value(xg.v[i]) * s_inv_norm[g];
+            float ug = bf16_value(xg.v[i]) * s_inv_norm[g];
+            u[g] = ug;
+            s_i += ug;
         }
-        sum_u2 += s_i * s_i;
+        float mean_u = s_i * inv_fg;
+        for (uint g = 0u; g < G; ++g) {
+            float diff = u[g] - mean_u;
+            sum_var += diff * diff;
+        }
     }
-    sum_u2 = subgroupAdd(sum_u2);
-    if (lane == 0u) s_part[sg] = sum_u2;
+    sum_var = subgroupAdd(sum_var);
+    if (lane == 0u) s_part[sg] = sum_var;
     barrier();
     if (tid == 0u) {
         float tot = 0.0;
         for (uint i = 0u; i < n_sg; ++i) tot += s_part[i];
-        float fg = float(G);
-        syn_out.v[row] = fg - tot / fg;
+        syn_out.v[row] = tot;
     }
 }
 #endif
@@ -348,8 +355,9 @@ void main() {
     uint mode = arg_u32_ro(7);
 
     float s1 = F32RO(arg(2)).v[row];
-    float s2 = F32RO(arg(3)).v[row];
-    bool take = (mode == 0u) ? (s1 > tau1) : !(s1 > tau1 && s2 > tau2);
+    bool take = (mode == 0u)
+        ? (s1 > tau1)
+        : !(s1 > tau1 && F32RO(arg(3)).v[row] > tau2);
     if (take) {
         uint64_t row_off = 2u * uint64_t(row) * uint64_t(W);
         U16(arg(0) + row_off).v[col] = U16(arg(1) + row_off).v[col];

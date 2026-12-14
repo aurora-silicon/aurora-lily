@@ -32,6 +32,7 @@ pub fn loop_entry_prep(
 ) -> Result<()> {
     let w = g * h;
     ensure!(rows > 0 && h > 0 && g > 0, "empty loop_entry_prep");
+    ensure!(eps.is_finite() && eps > 0.0, "invalid eps {eps}");
     ensure!(
         anchor.dtype() == DType::BF16 && anchor.numel() == rows * w,
         "anchor shape/dtype mismatch"
@@ -103,6 +104,7 @@ pub fn loop_entry_combine(
 ) -> Result<()> {
     let w = g * h;
     ensure!(rows > 0 && h > 0 && g > 0, "empty loop_entry_combine");
+    ensure!(eps.is_finite() && eps > 0.0, "invalid eps {eps}");
     ensure!(
         base_in.dtype() == DType::F32 && base_in.numel() == rows * w,
         "base_in mismatch"
@@ -152,6 +154,7 @@ pub fn loop_mixer_norm(
 ) -> Result<()> {
     let w = g * h;
     ensure!(rows > 0 && h > 0 && g > 0, "empty loop_mixer_norm");
+    ensure!(eps.is_finite() && eps > 0.0, "invalid eps {eps}");
     ensure!(
         m_prev.dtype() == DType::BF16 && m_prev.numel() == rows * w,
         "m_prev mismatch"
@@ -188,6 +191,7 @@ pub fn loop_mixer_combine(
 ) -> Result<()> {
     let w = g * h;
     ensure!(rows > 0 && h > 0 && g > 0, "empty loop_mixer_combine");
+    ensure!(eps.is_finite() && eps > 0.0, "invalid eps {eps}");
     ensure!(x.dtype() == DType::BF16 && x.numel() == rows * w, "x mismatch");
     ensure!(
         delta.dtype() == DType::BF16 && delta.numel() == rows * w,
@@ -253,20 +257,37 @@ pub fn loop_select_rows(
     mode: u32,
 ) -> Result<()> {
     ensure!(rows > 0 && width > 0, "empty loop_select_rows");
+    ensure!(mode <= 1, "invalid loop_select_rows mode {mode}");
+    ensure!(!tau1.is_nan() && !tau2.is_nan(), "NaN threshold in loop_select_rows");
     ensure!(dst.dtype() == DType::BF16 && dst.numel() == rows * width, "dst mismatch");
     ensure!(src.dtype() == DType::BF16 && src.numel() == rows * width, "src mismatch");
     ensure!(syn1.dtype() == DType::F32 && syn1.numel() == rows, "syn1 mismatch");
     ensure!(syn2.dtype() == DType::F32 && syn2.numel() == rows, "syn2 mismatch");
     let pipeline = ctx.pipeline("loop_select_rows", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &pipeline,
-        &[dst.binding(), src.binding(), syn1.binding(), syn2.binding()],
-        &[
-            &u32_bytes(width),
-            &f32_bytes(tau1),
-            &f32_bytes(tau2),
-            &u32_bytes(mode as usize),
-        ],
-        Grid::Threads { grid: (width, rows, 1), threadgroup: (TG.min(width), 1, 1) },
-    )
+    // Vulkan minimum maxComputeWorkGroupCount[1] is 65535.
+    const MAX_Y_ROWS: usize = 65535;
+    let mut r0 = 0usize;
+    while r0 < rows {
+        let chunk = (rows - r0).min(MAX_Y_ROWS);
+        let d_view = dst.view(r0 * width, &[chunk, width])?;
+        let s_view = src.view(r0 * width, &[chunk, width])?;
+        let s1_view = syn1.view(r0, &[chunk])?;
+        let s2_view = syn2.view(r0, &[chunk])?;
+        pass.dispatch_at(
+            &pipeline,
+            &[d_view.binding(), s_view.binding(), s1_view.binding(), s2_view.binding()],
+            &[
+                &u32_bytes(width),
+                &f32_bytes(tau1),
+                &f32_bytes(tau2),
+                &u32_bytes(mode as usize),
+            ],
+            Grid::Threads {
+                grid: (width, chunk, 1),
+                threadgroup: (TG.min(width), 1, 1),
+            },
+        )?;
+        r0 += chunk;
+    }
+    Ok(())
 }

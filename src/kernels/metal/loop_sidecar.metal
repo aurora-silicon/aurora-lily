@@ -3,6 +3,7 @@
 using namespace metal;
 
 #define TG 256
+#define MAX_SG (TG / 8)
 
 kernel void loop_entry_prep(device const bfloat* anchor      [[buffer(0)]],
                             device const bfloat* s_prev      [[buffer(1)]],
@@ -19,10 +20,11 @@ kernel void loop_entry_prep(device const bfloat* anchor      [[buffer(0)]],
                             uint seg  [[threadgroup_position_in_grid]],
                             uint tid  [[thread_index_in_threadgroup]],
                             uint sg   [[simdgroup_index_in_threadgroup]],
-                            uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float part_s[TG / 32];
-    threadgroup float part_a[TG / 32];
-    threadgroup float part_ns[TG / 32];
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint n_sg [[simdgroups_per_threadgroup]]) {
+    threadgroup float part_s[MAX_SG];
+    threadgroup float part_a[MAX_SG];
+    threadgroup float part_ns[MAX_SG];
     threadgroup float inv_rms_s;
     threadgroup float rms_a;
     threadgroup float inv_rms_a;
@@ -52,7 +54,7 @@ kernel void loop_entry_prep(device const bfloat* anchor      [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
         float tot_s = 0.0f, tot_a = 0.0f;
-        for (uint i = 0; i < TG / 32; ++i) {
+        for (uint i = 0; i < n_sg; ++i) {
             tot_s += part_s[i];
             tot_a += part_a[i];
         }
@@ -74,26 +76,27 @@ kernel void loop_entry_prep(device const bfloat* anchor      [[buffer(0)]],
         cat_out[cat_a_off + i] = bfloat(na_i);
         sum_ns2 += ns_i * ns_i;
     }
+    float scale;
     if (mul_ref_rms == 0) {
         sum_ns2 = simd_sum(sum_ns2);
         if (lane == 0) part_ns[sg] = sum_ns2;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {
             float tot_ns = 0.0f;
-            for (uint i = 0; i < TG / 32; ++i) tot_ns += part_ns[i];
+            for (uint i = 0; i < n_sg; ++i) tot_ns += part_ns[i];
             hat_scale = rms_a * rsqrt(tot_ns / float(H) + eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        scale = hat_scale;
     } else {
-        if (tid == 0) hat_scale = rms_a;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        scale = rms_a;
     }
 
     for (uint i = tid; i < H; i += TG) {
         float sf = float(s_prev[off + i]);
         float af = float(anchor[off + i]);
         float ns_i = (sf * inv_rms_s) * norm_s_w[woff + i];
-        base_out[off + i] = af + gs_tanh[woff + i] * (ns_i * hat_scale - af);
+        base_out[off + i] = af + gs_tanh[woff + i] * (ns_i * scale - af);
     }
 }
 
@@ -109,14 +112,16 @@ kernel void loop_entry_combine(device const float*  base_in         [[buffer(0)]
                                uint seg  [[threadgroup_position_in_grid]],
                                uint tid  [[thread_index_in_threadgroup]],
                                uint sg   [[simdgroup_index_in_threadgroup]],
-                               uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float part_d[TG / 32];
-    threadgroup float scale;
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint n_sg [[simdgroups_per_threadgroup]]) {
+    threadgroup float part_d[MAX_SG];
+    threadgroup float scale_s;
 
     const uint g = seg % G;
     const ulong off = (ulong)seg * H;
     const ulong woff = (ulong)g * H;
 
+    float scale = 1.0f;
     if (delta_rms_match != 0) {
         float sum_d2 = 0.0f;
         for (uint i = tid; i < H; i += TG) {
@@ -128,13 +133,11 @@ kernel void loop_entry_combine(device const float*  base_in         [[buffer(0)]
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {
             float tot_d = 0.0f;
-            for (uint i = 0; i < TG / 32; ++i) tot_d += part_d[i];
-            scale = ref_rms[seg] * rsqrt(tot_d / float(H) + eps);
+            for (uint i = 0; i < n_sg; ++i) tot_d += part_d[i];
+            scale_s = ref_rms[seg] * rsqrt(tot_d / float(H) + eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-    } else {
-        if (tid == 0) scale = 1.0f;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        scale = scale_s;
     }
 
     for (uint i = tid; i < H; i += TG) {
@@ -152,8 +155,9 @@ kernel void loop_mixer_norm(device const bfloat* m_prev [[buffer(0)]],
                             uint seg  [[threadgroup_position_in_grid]],
                             uint tid  [[thread_index_in_threadgroup]],
                             uint sg   [[simdgroup_index_in_threadgroup]],
-                            uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float part[TG / 32];
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint n_sg [[simdgroups_per_threadgroup]]) {
+    threadgroup float part[MAX_SG];
     threadgroup float inv_rms;
 
     const uint g = seg % G;
@@ -170,7 +174,7 @@ kernel void loop_mixer_norm(device const bfloat* m_prev [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
         float tot = 0.0f;
-        for (uint i = 0; i < TG / 32; ++i) tot += part[i];
+        for (uint i = 0; i < n_sg; ++i) tot += part[i];
         inv_rms = rsqrt(tot / float(H) + eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -191,15 +195,17 @@ kernel void loop_mixer_combine(device bfloat*       x               [[buffer(0)]
                                uint seg  [[threadgroup_position_in_grid]],
                                uint tid  [[thread_index_in_threadgroup]],
                                uint sg   [[simdgroup_index_in_threadgroup]],
-                               uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float part_x[TG / 32];
-    threadgroup float part_d[TG / 32];
-    threadgroup float scale;
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint n_sg [[simdgroups_per_threadgroup]]) {
+    threadgroup float part_x[MAX_SG];
+    threadgroup float part_d[MAX_SG];
+    threadgroup float scale_s;
 
     const uint g = seg % G;
     const ulong off = (ulong)seg * H;
     const ulong woff = (ulong)g * H;
 
+    float scale = 1.0f;
     if (delta_rms_match != 0) {
         float sum_x2 = 0.0f, sum_d2 = 0.0f;
         for (uint i = tid; i < H; i += TG) {
@@ -217,17 +223,15 @@ kernel void loop_mixer_combine(device bfloat*       x               [[buffer(0)]
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {
             float tot_x = 0.0f, tot_d = 0.0f;
-            for (uint i = 0; i < TG / 32; ++i) {
+            for (uint i = 0; i < n_sg; ++i) {
                 tot_x += part_x[i];
                 tot_d += part_d[i];
             }
             float inv_H = 1.0f / float(H);
-            scale = sqrt(tot_x * inv_H + eps) * rsqrt(tot_d * inv_H + eps);
+            scale_s = sqrt(tot_x * inv_H + eps) * rsqrt(tot_d * inv_H + eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-    } else {
-        if (tid == 0) scale = 1.0f;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        scale = scale_s;
     }
 
     for (uint i = tid; i < H; i += TG) {
@@ -244,8 +248,9 @@ kernel void loop_hc_syndrome(device const bfloat* x       [[buffer(0)]],
                              uint row  [[threadgroup_position_in_grid]],
                              uint tid  [[thread_index_in_threadgroup]],
                              uint sg   [[simdgroup_index_in_threadgroup]],
-                             uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float part[TG / 32];
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint n_sg [[simdgroups_per_threadgroup]]) {
+    threadgroup float part[MAX_SG];
     threadgroup float inv_norm[8];
 
     const ulong base = (ulong)row * G * H;
@@ -260,28 +265,35 @@ kernel void loop_hc_syndrome(device const bfloat* x       [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {
             float tot = 0.0f;
-            for (uint i = 0; i < TG / 32; ++i) tot += part[i];
+            for (uint i = 0; i < n_sg; ++i) tot += part[i];
             inv_norm[g] = 1.0f / (sqrt(tot) + 1e-8f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    float sum_u2 = 0.0f;
+    float inv_fg = 1.0f / float(G);
+    float sum_var = 0.0f;
     for (uint i = tid; i < H; i += TG) {
+        float u[8];
         float s_i = 0.0f;
         for (uint g = 0; g < G; ++g) {
-            s_i += float(x[base + (ulong)g * H + i]) * inv_norm[g];
+            float ug = float(x[base + (ulong)g * H + i]) * inv_norm[g];
+            u[g] = ug;
+            s_i += ug;
         }
-        sum_u2 += s_i * s_i;
+        float mean_u = s_i * inv_fg;
+        for (uint g = 0; g < G; ++g) {
+            float diff = u[g] - mean_u;
+            sum_var += diff * diff;
+        }
     }
-    sum_u2 = simd_sum(sum_u2);
-    if (lane == 0) part[sg] = sum_u2;
+    sum_var = simd_sum(sum_var);
+    if (lane == 0) part[sg] = sum_var;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
         float tot = 0.0f;
-        for (uint i = 0; i < TG / 32; ++i) tot += part[i];
-        float fg = float(G);
-        syn_out[row] = fg - tot / fg;
+        for (uint i = 0; i < n_sg; ++i) tot += part[i];
+        syn_out[row] = tot;
     }
 }
 
@@ -296,9 +308,11 @@ kernel void loop_select_rows(device bfloat*       dst  [[buffer(0)]],
                              uint2 gid [[thread_position_in_grid]]) {
     const uint col = gid.x;
     const uint row = gid.y;
+    if (col >= W) return;
     const float s1 = syn1[row];
-    const float s2 = syn2[row];
-    const bool take = (mode == 0) ? (s1 > tau1) : !(s1 > tau1 && s2 > tau2);
+    const bool take = (mode == 0)
+        ? (s1 > tau1)
+        : !(s1 > tau1 && syn2[row] > tau2);
     if (take) {
         const ulong idx = (ulong)row * W + col;
         dst[idx] = src[idx];

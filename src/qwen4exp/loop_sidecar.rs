@@ -67,6 +67,29 @@ pub struct LoopSidecarOptions {
 }
 
 impl LoopSidecarOptions {
+    /// Merges explicit CLI options with `LILY_LOOP_*` environment variables
+    /// (CLI flags override env vars even when the sidecar path comes from
+    /// `LILY_LOOP_SIDECAR`).
+    pub fn from_cli_and_env(
+        path: Option<PathBuf>,
+        num_passes: Option<usize>,
+        adaptive: Option<bool>,
+        tau_p1: Option<f32>,
+        tau_p2: Option<f32>,
+    ) -> Result<Option<Self>> {
+        let env = Self::from_env()?;
+        let Some(path) = path.or_else(|| env.as_ref().map(|e| e.path.clone())) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            path,
+            num_passes: num_passes.or_else(|| env.as_ref().and_then(|e| e.num_passes)),
+            adaptive: adaptive.or_else(|| env.as_ref().and_then(|e| e.adaptive)),
+            tau_p1: tau_p1.or_else(|| env.as_ref().and_then(|e| e.tau_p1)),
+            tau_p2: tau_p2.or_else(|| env.as_ref().and_then(|e| e.tau_p2)),
+        }))
+    }
+
     /// Reads sidecar options from environment variables when no explicit CLI
     /// path was supplied (`LILY_LOOP_SIDECAR`, `LILY_LOOP_PASSES`,
     /// `LILY_LOOP_ADAPTIVE`, `LILY_LOOP_TAU_P1`, `LILY_LOOP_TAU_P2`).
@@ -603,6 +626,11 @@ impl LoopPrefillScratch {
 
 fn resolve_sidecar_paths(path: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
     if path.is_file() {
+        ensure!(
+            path.extension().and_then(|s| s.to_str()) == Some("safetensors"),
+            "loop sidecar file must have a .safetensors extension: {}",
+            path.display()
+        );
         let json = path.with_extension("json");
         return Ok((path.to_path_buf(), json.is_file().then_some(json)));
     }
@@ -617,7 +645,10 @@ fn resolve_sidecar_paths(path: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
         let mut sfs: Vec<PathBuf> = std::fs::read_dir(path)
             .with_context(|| format!("reading loop sidecar dir {}", path.display()))?
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("safetensors")
+            })
             .collect();
         sfs.sort();
         ensure!(
@@ -724,20 +755,13 @@ fn prefold_gate(
 
 fn fnv1a_identity(
     ckpt_path: &Path,
+    json_path: Option<&Path>,
     num_passes: usize,
     adaptive: bool,
     tau_p1: f32,
     tau_p2: f32,
 ) -> Result<String> {
-    let mut file = std::fs::File::open(ckpt_path)
-        .with_context(|| format!("opening {}", ckpt_path.display()))?;
-    let file_len = file.metadata()?.len();
-    let mut hdr_len_bytes = [0u8; 8];
     use std::io::Read as _;
-    file.read_exact(&mut hdr_len_bytes)?;
-    let hdr_len = u64::from_le_bytes(hdr_len_bytes).min(16 << 20) as usize;
-    let mut hdr = vec![0u8; hdr_len];
-    file.read_exact(&mut hdr)?;
     let mut h = 0xcbf29ce484222325u64;
     let mut mix = |bytes: &[u8]| {
         for &b in bytes {
@@ -745,12 +769,37 @@ fn fnv1a_identity(
             h = h.wrapping_mul(0x100000001b3);
         }
     };
+    let mut file = std::fs::File::open(ckpt_path)
+        .with_context(|| format!("opening {}", ckpt_path.display()))?;
+    let file_len = file.metadata()?.len();
     mix(&file_len.to_le_bytes());
-    mix(&hdr);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("reading {}", ckpt_path.display()))?;
+        if n == 0 {
+            break;
+        }
+        mix(&buf[..n]);
+    }
+    match json_path {
+        Some(jp) => {
+            mix(&[1u8]);
+            let bytes = std::fs::read(jp)
+                .with_context(|| format!("reading {}", jp.display()))?;
+            mix(&(bytes.len() as u64).to_le_bytes());
+            mix(&bytes);
+        }
+        None => mix(&[0u8]),
+    }
     mix(&(num_passes as u64).to_le_bytes());
     mix(&[u8::from(adaptive)]);
-    mix(&tau_p1.to_bits().to_le_bytes());
-    mix(&tau_p2.to_bits().to_le_bytes());
+    if adaptive {
+        let canon = |v: f32| if v == 0.0 { 0.0f32 } else { v };
+        mix(&canon(tau_p1).to_bits().to_le_bytes());
+        mix(&canon(tau_p2).to_bits().to_le_bytes());
+    }
     Ok(format!("{h:016x}-t{num_passes}-{}", if adaptive { "adp" } else { "fix" }))
 }
 
@@ -770,10 +819,25 @@ impl LoopSidecarWeights {
             (1..=4).contains(&num_passes),
             "unsupported loop num_passes {num_passes} (expected 1..=4)"
         );
-        let adaptive = opts.adaptive.unwrap_or(true) && num_passes == 3;
+        if opts.adaptive == Some(true) {
+            ensure!(
+                num_passes == 3,
+                "adaptive early-exit requires num_passes == 3 (got {num_passes})"
+            );
+        }
+        let adaptive = opts.adaptive.unwrap_or(num_passes == 3);
         let tau_p1 = opts.tau_p1.unwrap_or(DEFAULT_TAU_P1);
         let tau_p2 = opts.tau_p2.unwrap_or(DEFAULT_TAU_P2);
-
+        ensure!(
+            tau_p1.is_finite() && tau_p2.is_finite(),
+            "loop adaptive thresholds must be finite (tau_p1={tau_p1}, tau_p2={tau_p2})"
+        );
+        ensure!(
+            (1..=8).contains(&cfg.hc_count) && cfg.hidden_size > 0,
+            "loop sidecar dims out of shader bounds (hc={}, h={})",
+            cfg.hc_count,
+            cfg.hidden_size
+        );
         ensure!(
             cfg.hc_count == model_cfg.hc_count
                 && cfg.hidden_size == model_cfg.hidden_size,
@@ -784,9 +848,10 @@ impl LoopSidecarWeights {
             model_cfg.hidden_size
         );
         ensure!(
-            cfg.core_start < cfg.core_end
+            cfg.core_start >= 2
+                && cfg.core_start < cfg.core_end
                 && cfg.core_end <= model_cfg.num_hidden_layers,
-            "loop core [{}..{}) out of range for {} layers",
+            "loop core [{}..{}) out of range for {} layers (core_start must be >= 2)",
             cfg.core_start,
             cfg.core_end,
             model_cfg.num_hidden_layers
@@ -989,7 +1054,14 @@ impl LoopSidecarWeights {
 
         let buffers = recording.finish();
         let bytes = buffers.iter().map(|b| b.length()).sum();
-        let identity = fnv1a_identity(&st_path, num_passes, adaptive, tau_p1, tau_p2)?;
+        let identity = fnv1a_identity(
+            &st_path,
+            json_path.as_deref(),
+            num_passes,
+            adaptive,
+            tau_p1,
+            tau_p2,
+        )?;
 
         Ok(Self {
             config: cfg,
@@ -1107,7 +1179,14 @@ impl LoopSidecarWeights {
                 LOOP_RMS_EPS,
                 self.config.delta_rms_match,
             )?;
-            pass.level_barrier(&[&dst_strip])?;
+            pass.level_barrier(&[
+                &dst_strip,
+                &cat_strip,
+                &base_strip,
+                &ref_rms_strip,
+                &hid_strip,
+                &delta_strip,
+            ])?;
             r0 += chunk;
         }
         Ok(())
@@ -1188,13 +1267,41 @@ impl LoopSidecarWeights {
                 LOOP_RMS_EPS,
                 self.config.delta_rms_match,
             )?;
-            pass.level_barrier(&[&x_strip])?;
+            pass.level_barrier(&[&x_strip, &u_strip, &hid_strip, &delta_strip])?;
             r0 += chunk;
         }
         Ok(())
     }
 
     // --- commit_p1 state snapshot / restore ---------------------------------
+
+    /// Barriers all core GDN (and optionally QSA attention) cache/state buffers
+    /// before snapshot or restore copies so concurrent encoders never race on
+    /// per-layer state written during the preceding core pass.
+    pub(super) fn barrier_core_state(
+        &self,
+        pass: &ComputePass<'_>,
+        layers: &[LayerState],
+        conv_slot: usize,
+        include_qsa: bool,
+    ) -> Result<()> {
+        let cap = self.core_gdn_layers.len() * 2
+            + if include_qsa { self.core_attn_layers.len() * 6 } else { 0 };
+        let mut barriers: Vec<&Tensor> = Vec::with_capacity(cap);
+        for &lid in &self.core_gdn_layers {
+            let LayerState::Gdn { state, conv_windows } = &layers[lid] else {
+                bail!("expected GDN state at core layer {lid}");
+            };
+            barriers.push(state);
+            barriers.push(&conv_windows[conv_slot]);
+        }
+        if include_qsa {
+            for &lid in &self.core_attn_layers {
+                push_qsa_layer_barriers(&mut barriers, &layers[lid])?;
+            }
+        }
+        pass.level_barrier(&barriers)
+    }
 
     pub(super) fn snapshot_pre_decode(
         &self,
@@ -1204,17 +1311,17 @@ impl LoopSidecarWeights {
         conv_slot: usize,
         ds: &LoopDecodeScratch,
     ) -> Result<()> {
+        let mut barriers: Vec<&Tensor> = Vec::with_capacity(ds.pre_gdn.len() * 4);
         for (&lid, (snap_s, snap_c)) in self.core_gdn_layers.iter().zip(&ds.pre_gdn) {
             let LayerState::Gdn { state, conv_windows } = &layers[lid] else {
                 bail!("expected GDN state at core layer {lid}");
             };
             copy_words(ctx, pass, state, snap_s)?;
             copy_words(ctx, pass, &conv_windows[conv_slot], snap_c)?;
-        }
-        let mut barriers: Vec<&Tensor> = Vec::with_capacity(ds.pre_gdn.len() * 2);
-        for (a, b) in &ds.pre_gdn {
-            barriers.push(a);
-            barriers.push(b);
+            barriers.push(snap_s);
+            barriers.push(snap_c);
+            barriers.push(state);
+            barriers.push(&conv_windows[conv_slot]);
         }
         pass.level_barrier(&barriers)
     }
@@ -1227,7 +1334,7 @@ impl LoopSidecarWeights {
         conv_slot: usize,
         ds: &LoopDecodeScratch,
     ) -> Result<()> {
-        let mut barriers: Vec<&Tensor> = Vec::with_capacity(ds.pre_gdn.len() * 2);
+        let mut barriers: Vec<&Tensor> = Vec::with_capacity(ds.pre_gdn.len() * 4);
         for (&lid, (snap_s, snap_c)) in self.core_gdn_layers.iter().zip(&ds.pre_gdn) {
             let LayerState::Gdn { state, conv_windows } = &layers[lid] else {
                 bail!("expected GDN state at core layer {lid}");
@@ -1236,6 +1343,8 @@ impl LoopSidecarWeights {
             copy_words(ctx, pass, snap_c, &conv_windows[conv_slot])?;
             barriers.push(state);
             barriers.push(&conv_windows[conv_slot]);
+            barriers.push(snap_s);
+            barriers.push(snap_c);
         }
         pass.level_barrier(&barriers)
     }
@@ -1252,7 +1361,7 @@ impl LoopSidecarWeights {
         ds: &LoopDecodeScratch,
     ) -> Result<()> {
         let mut barriers: Vec<&Tensor> =
-            Vec::with_capacity(ds.p1_gdn.len() * 2 + ds.p1_qsa.len() * 6);
+            Vec::with_capacity(ds.p1_gdn.len() * 4 + ds.p1_qsa.len() * 12);
         for (&lid, (snap_s, snap_c)) in self.core_gdn_layers.iter().zip(&ds.p1_gdn) {
             let LayerState::Gdn { state, conv_windows } = &layers[lid] else {
                 bail!("expected GDN state at core layer {lid}");
@@ -1261,19 +1370,13 @@ impl LoopSidecarWeights {
             copy_words(ctx, pass, &conv_windows[conv_slot], snap_c)?;
             barriers.push(snap_s);
             barriers.push(snap_c);
+            barriers.push(state);
+            barriers.push(&conv_windows[conv_slot]);
         }
         for (&lid, snap) in self.core_attn_layers.iter().zip(&ds.p1_qsa) {
             copy_qsa_layer(ctx, pass, &layers[lid], snap, pos, 1, ratio, true)?;
-            barriers.push(&snap.k_vals);
-            if let Some(s) = &snap.k_scales {
-                barriers.push(s);
-            }
-            barriers.push(&snap.v_vals);
-            if let Some(s) = &snap.v_scales {
-                barriers.push(s);
-            }
-            barriers.push(&snap.idx_keys);
-            barriers.push(&snap.blk_keys);
+            push_qsa_snap_barriers(&mut barriers, snap);
+            push_qsa_layer_barriers(&mut barriers, &layers[lid])?;
         }
         pass.level_barrier(&barriers)
     }
@@ -1290,7 +1393,7 @@ impl LoopSidecarWeights {
         ds: &LoopDecodeScratch,
     ) -> Result<()> {
         let mut barriers: Vec<&Tensor> =
-            Vec::with_capacity(ds.p1_gdn.len() * 2 + ds.p1_qsa.len() * 6);
+            Vec::with_capacity(ds.p1_gdn.len() * 4 + ds.p1_qsa.len() * 12);
         for (&lid, (snap_s, snap_c)) in self.core_gdn_layers.iter().zip(&ds.p1_gdn) {
             let LayerState::Gdn { state, conv_windows } = &layers[lid] else {
                 bail!("expected GDN state at core layer {lid}");
@@ -1299,24 +1402,13 @@ impl LoopSidecarWeights {
             copy_words(ctx, pass, snap_c, &conv_windows[conv_slot])?;
             barriers.push(state);
             barriers.push(&conv_windows[conv_slot]);
+            barriers.push(snap_s);
+            barriers.push(snap_c);
         }
         for (&lid, snap) in self.core_attn_layers.iter().zip(&ds.p1_qsa) {
             copy_qsa_layer(ctx, pass, &layers[lid], snap, pos, 1, ratio, false)?;
-            let LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys } =
-                &layers[lid]
-            else {
-                bail!("expected Attn state at core layer {lid}");
-            };
-            barriers.push(&k_cache.values);
-            if let Some(s) = &k_cache.scales {
-                barriers.push(s);
-            }
-            barriers.push(&v_cache.values);
-            if let Some(s) = &v_cache.scales {
-                barriers.push(s);
-            }
-            barriers.push(idx_keys);
-            barriers.push(blk_keys);
+            push_qsa_layer_barriers(&mut barriers, &layers[lid])?;
+            push_qsa_snap_barriers(&mut barriers, snap);
         }
         pass.level_barrier(&barriers)
     }
@@ -1328,13 +1420,14 @@ impl LoopSidecarWeights {
         layers: &[LayerState],
         ps: &LoopPrefillScratch,
     ) -> Result<()> {
-        let mut barriers: Vec<&Tensor> = Vec::with_capacity(ps.pre_gdn_state.len());
+        let mut barriers: Vec<&Tensor> = Vec::with_capacity(ps.pre_gdn_state.len() * 2);
         for (&lid, snap_s) in self.core_gdn_layers.iter().zip(&ps.pre_gdn_state) {
             let LayerState::Gdn { state, .. } = &layers[lid] else {
                 bail!("expected GDN state at core layer {lid}");
             };
             copy_words(ctx, pass, state, snap_s)?;
             barriers.push(snap_s);
+            barriers.push(state);
         }
         pass.level_barrier(&barriers)
     }
@@ -1346,13 +1439,14 @@ impl LoopSidecarWeights {
         layers: &[LayerState],
         ps: &LoopPrefillScratch,
     ) -> Result<()> {
-        let mut barriers: Vec<&Tensor> = Vec::with_capacity(ps.pre_gdn_state.len());
+        let mut barriers: Vec<&Tensor> = Vec::with_capacity(ps.pre_gdn_state.len() * 2);
         for (&lid, snap_s) in self.core_gdn_layers.iter().zip(&ps.pre_gdn_state) {
             let LayerState::Gdn { state, .. } = &layers[lid] else {
                 bail!("expected GDN state at core layer {lid}");
             };
             copy_words(ctx, pass, snap_s, state)?;
             barriers.push(state);
+            barriers.push(snap_s);
         }
         pass.level_barrier(&barriers)
     }
@@ -1374,7 +1468,7 @@ impl LoopSidecarWeights {
         // after the pass completes).
         let out_slot = 1 - conv_slot;
         let mut barriers: Vec<&Tensor> =
-            Vec::with_capacity(ps.p1_gdn.len() * 2 + ps.p1_qsa.len() * 6);
+            Vec::with_capacity(ps.p1_gdn.len() * 4 + ps.p1_qsa.len() * 12);
         for (&lid, (snap_s, snap_c)) in self.core_gdn_layers.iter().zip(&ps.p1_gdn) {
             let LayerState::Gdn { state, conv_windows } = &layers[lid] else {
                 bail!("expected GDN state at core layer {lid}");
@@ -1383,19 +1477,13 @@ impl LoopSidecarWeights {
             copy_words(ctx, pass, &conv_windows[out_slot], snap_c)?;
             barriers.push(snap_s);
             barriers.push(snap_c);
+            barriers.push(state);
+            barriers.push(&conv_windows[out_slot]);
         }
         for (&lid, snap) in self.core_attn_layers.iter().zip(&ps.p1_qsa) {
             copy_qsa_layer(ctx, pass, &layers[lid], snap, pos, m, ratio, true)?;
-            barriers.push(&snap.k_vals);
-            if let Some(s) = &snap.k_scales {
-                barriers.push(s);
-            }
-            barriers.push(&snap.v_vals);
-            if let Some(s) = &snap.v_scales {
-                barriers.push(s);
-            }
-            barriers.push(&snap.idx_keys);
-            barriers.push(&snap.blk_keys);
+            push_qsa_snap_barriers(&mut barriers, snap);
+            push_qsa_layer_barriers(&mut barriers, &layers[lid])?;
         }
         pass.level_barrier(&barriers)
     }
@@ -1414,7 +1502,7 @@ impl LoopSidecarWeights {
     ) -> Result<()> {
         let out_slot = 1 - conv_slot;
         let mut barriers: Vec<&Tensor> =
-            Vec::with_capacity(ps.p1_gdn.len() * 2 + ps.p1_qsa.len() * 6);
+            Vec::with_capacity(ps.p1_gdn.len() * 4 + ps.p1_qsa.len() * 12);
         for (&lid, (snap_s, snap_c)) in self.core_gdn_layers.iter().zip(&ps.p1_gdn) {
             let LayerState::Gdn { state, conv_windows } = &layers[lid] else {
                 bail!("expected GDN state at core layer {lid}");
@@ -1423,27 +1511,49 @@ impl LoopSidecarWeights {
             copy_words(ctx, pass, snap_c, &conv_windows[out_slot])?;
             barriers.push(state);
             barriers.push(&conv_windows[out_slot]);
+            barriers.push(snap_s);
+            barriers.push(snap_c);
         }
         for (&lid, snap) in self.core_attn_layers.iter().zip(&ps.p1_qsa) {
             copy_qsa_layer(ctx, pass, &layers[lid], snap, pos, m, ratio, false)?;
-            let LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys } =
-                &layers[lid]
-            else {
-                bail!("expected Attn state at core layer {lid}");
-            };
-            barriers.push(&k_cache.values);
-            if let Some(s) = &k_cache.scales {
-                barriers.push(s);
-            }
-            barriers.push(&v_cache.values);
-            if let Some(s) = &v_cache.scales {
-                barriers.push(s);
-            }
-            barriers.push(idx_keys);
-            barriers.push(blk_keys);
+            push_qsa_layer_barriers(&mut barriers, &layers[lid])?;
+            push_qsa_snap_barriers(&mut barriers, snap);
         }
         pass.level_barrier(&barriers)
     }
+}
+
+fn push_qsa_snap_barriers<'a>(barriers: &mut Vec<&'a Tensor>, snap: &'a QsaLayerSnap) {
+    barriers.push(&snap.k_vals);
+    if let Some(s) = &snap.k_scales {
+        barriers.push(s);
+    }
+    barriers.push(&snap.v_vals);
+    if let Some(s) = &snap.v_scales {
+        barriers.push(s);
+    }
+    barriers.push(&snap.idx_keys);
+    barriers.push(&snap.blk_keys);
+}
+
+fn push_qsa_layer_barriers<'a>(
+    barriers: &mut Vec<&'a Tensor>,
+    lstate: &'a LayerState,
+) -> Result<()> {
+    let LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys } = lstate else {
+        bail!("expected Attn state at core layer");
+    };
+    barriers.push(&k_cache.values);
+    if let Some(s) = &k_cache.scales {
+        barriers.push(s);
+    }
+    barriers.push(&v_cache.values);
+    if let Some(s) = &v_cache.scales {
+        barriers.push(s);
+    }
+    barriers.push(idx_keys);
+    barriers.push(blk_keys);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1467,6 +1577,11 @@ fn copy_qsa_layer(
     );
     let m_cap = snap.k_vals.shape()[1];
     ensure!(m <= m_cap, "QSA snap rows {m} exceed capacity {m_cap}");
+    ensure!(
+        pos + m <= cap,
+        "QSA snap range [{pos}..{}) exceeds cache cap {cap}",
+        pos + m
+    );
     let copy_dir = |cache_v: &Tensor, snap_v: &Tensor| -> Result<()> {
         if to_snap {
             copy_words(ctx, pass, cache_v, snap_v)
@@ -1506,6 +1621,11 @@ fn copy_qsa_layer(
     let complete = (pos + m) / ratio;
     let n_blk = complete.saturating_sub(first_blk);
     if n_blk > 0 {
+        ensure!(
+            n_blk <= snap.blk_keys.shape()[0],
+            "QSA snap blocks {n_blk} exceed capacity {}",
+            snap.blk_keys.shape()[0]
+        );
         copy_dir(
             &blk_keys.view(first_blk * INDEXER_D, &[n_blk, INDEXER_D])?,
             &snap.blk_keys.view(0, &[n_blk, INDEXER_D])?,

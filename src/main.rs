@@ -536,15 +536,13 @@ fn run() -> Result<()> {
         ngram_lock: cli.ngram_lock,
         mtp_drafts: cli.mtp_drafts,
         dflash2: cli.dflash2,
-        loop_sidecar: cli.loop_sidecar.map(|path| {
-            lily::qwen4exp::loop_sidecar::LoopSidecarOptions {
-                path,
-                num_passes: cli.loop_passes,
-                adaptive: cli.loop_adaptive,
-                tau_p1: cli.loop_tau_p1,
-                tau_p2: cli.loop_tau_p2,
-            }
-        }),
+        loop_sidecar: lily::qwen4exp::loop_sidecar::LoopSidecarOptions::from_cli_and_env(
+            cli.loop_sidecar,
+            cli.loop_passes,
+            cli.loop_adaptive,
+            cli.loop_tau_p1,
+            cli.loop_tau_p2,
+        )?,
         memory_limit: lily::engine::memory_limit_bytes(
             cli.memory_limit_gb,
             cli.memory_gb,
