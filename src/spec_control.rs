@@ -36,8 +36,9 @@ pub fn context_copy_env() -> bool {
 const PLAIN_INTERVAL_MIN: usize = 16;
 /// The longest interval: each probe that ends back at depth 0 doubles it. A
 /// stretch cannot see the text turn predictable before its probe, so this caps
-/// what such a turn costs. In simulations with the base M5's step times
-/// (`tests/unit/spec_control.rs`), the 300 steps after a turn from an
+/// what such a turn costs. In simulations of this controller with the base
+/// M5's step times (as in `tests/unit/spec_control.rs`), the 300 steps after a
+/// turn from an
 /// acceptance of 0.15 to 0.85 lost 1.2% in the median with 64 and 3.9% with
 /// 128, which gained one point on the low-acceptance text.
 const PLAIN_INTERVAL_MAX: usize = 64;
@@ -49,9 +50,10 @@ const PROBE_STEPS: usize = 4;
 const PROBE_PRIOR_TRIALS: f64 = 2.0;
 /// Decay of the slow acceptance estimate that must also favour depth 0 before
 /// a plain stretch starts. A stretch lasts at least [`PLAIN_INTERVAL_MIN`]
-/// steps, so it is decided over a similar window (about 33 trials) rather than
-/// the six or so of the depth choice: alone, that one's chance dips cost 2.8%
-/// at an acceptance of 0.6 in the same simulations with 4% timing noise.
+/// steps, so it is decided over a similar window (about 33 trials, which are
+/// steps at depth 1) rather than the six or so of the depth choice: alone,
+/// that one's chance dips cost 2.8% at an acceptance of 0.6 in the same
+/// simulations with 4% timing noise.
 const LONG_DECAY: f64 = 0.97;
 
 /// Per-sequence cost-aware adaptive draft-depth controller.
@@ -115,8 +117,8 @@ pub struct AdaptiveDepth {
     full_streak: usize,
     /// Whether depth 0 (a plain step without drafts) is one of the choices.
     plain: bool,
-    /// Plain steps since the controller last drafted, and how many it takes
-    /// before the next probe.
+    /// Plain steps in the current plain stretch (or in the last one, while
+    /// its probe runs), and how many a stretch takes before its probe.
     plain_steps: usize,
     plain_interval: usize,
     /// Drafting steps left in the current probe, during which depth 0 is not
@@ -267,7 +269,9 @@ impl AdaptiveDepth {
     /// either acceptance estimate.
     fn drafting_tps(&self) -> f64 {
         (self.min_drafts..=self.max_drafts)
-            .flat_map(|k| [self.expected_tps(k), self.expected_tps_at(k, self.long_alpha)])
+            .flat_map(|k| {
+                [self.expected_tps(k), self.expected_tps_at(k, self.long_alpha)]
+            })
             .fold(0.0, f64::max)
     }
 
@@ -286,8 +290,9 @@ impl AdaptiveDepth {
         *self = Self::new(self.max_drafts, self.enabled).with_plain_steps(self.plain);
     }
 
-    /// Updates only the per-token acceptance estimates (`alpha` / `mtp_alpha`)
-    /// for [`ContextCopy`] without mutating adaptive depth or latency state
+    /// Updates only the per-token acceptance estimates (`alpha`, its slower
+    /// twin and `mtp_alpha`) for [`ContextCopy`] without mutating adaptive
+    /// depth or latency state
     /// (used while a self-gating drafter such as DFlash2 manages verify depth).
     pub fn observe_alpha_only(
         &mut self,
@@ -462,8 +467,14 @@ impl AdaptiveDepth {
             if self.current == 0 {
                 self.plain_steps = 0;
             }
-        } else if self.plain && self.probe_left == 0 && self.plain_steps > 0 {
-            // A probe that keeps drafting ends the plain stretch.
+        }
+        // A probe that ends drafting, at its own depth or another, ends the
+        // plain stretch.
+        if self.plain
+            && self.probe_left == 0
+            && self.plain_steps > 0
+            && self.current != 0
+        {
             self.plain_steps = 0;
             self.plain_interval = PLAIN_INTERVAL_MIN;
         }
