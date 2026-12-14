@@ -202,3 +202,288 @@ fn context_copy_sampled_ignores_short_fourgram() {
     assert!(!used);
     assert_eq!(kept, vec![5, 99]);
 }
+
+/// A fixed-seed xorshift draw in `[0, 1)` for the depth simulations.
+fn next_unit(x: &mut u64) -> f64 {
+    *x ^= *x << 13;
+    *x ^= *x >> 7;
+    *x ^= *x << 17;
+    (*x >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Seeds for the simulations, spread over the state space (the first draws
+/// from a small seed are all near zero).
+fn seeds(n: u64) -> impl Iterator<Item = u64> {
+    (1..=n).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+/// The depth, tokens and milliseconds of every simulated step.
+struct Run {
+    depths: Vec<usize>,
+    tokens: Vec<f64>,
+    ms: Vec<f64>,
+}
+
+impl Run {
+    /// Tokens per millisecond over `steps`.
+    fn rate(&self, steps: std::ops::Range<usize>) -> f64 {
+        self.tokens[steps.clone()].iter().sum::<f64>()
+            / self.ms[steps].iter().sum::<f64>()
+    }
+
+    /// The share of `steps` that were plain.
+    fn plain_share(&self, steps: std::ops::Range<usize>) -> f64 {
+        let n = steps.len() as f64;
+        self.depths[steps].iter().filter(|&&k| k == 0).count() as f64 / n
+    }
+}
+
+/// Runs `steps` steps of `ctrl`: each draft is accepted with probability
+/// `p(step)` until the first miss, and a step at depth `k` takes `ms(k)`.
+fn simulate(
+    ctrl: &mut AdaptiveDepth,
+    steps: usize,
+    seed: u64,
+    p: impl Fn(usize) -> f64,
+    mut ms: impl FnMut(usize) -> f64,
+) -> Run {
+    let mut x = seed;
+    let mut run = Run { depths: vec![], tokens: vec![], ms: vec![] };
+    for step in 0..steps {
+        let k = ctrl.depth();
+        let mut accepted = 0;
+        while accepted < k && next_unit(&mut x) < p(step) {
+            accepted += 1;
+        }
+        let t = ms(k);
+        run.depths.push(k);
+        run.tokens.push((accepted + 1) as f64);
+        run.ms.push(t);
+        ctrl.observe(k, accepted, t);
+    }
+    run
+}
+
+/// Step times `ms(k)` with uniform noise of up to `spread` (a fraction) either
+/// way, from a stream of their own so the acceptance draws stay `seed`'s.
+fn noisy(
+    ms: impl Fn(usize) -> f64,
+    seed: u64,
+    spread: f64,
+) -> impl FnMut(usize) -> f64 {
+    let mut x = seed ^ 0xD1B5_4A32_D192_ED03;
+    move |k| ms(k) * (1.0 + spread * (2.0 * next_unit(&mut x) - 1.0))
+}
+
+/// For each of `n` seeds, sorted: tokens per millisecond with plain steps
+/// allowed over tokens per millisecond without, at ceiling `max`.
+fn plain_gains(
+    n: u64,
+    max: usize,
+    steps: usize,
+    p: impl Fn(usize) -> f64 + Copy,
+    ms: impl Fn(usize) -> f64 + Copy,
+    spread: f64,
+) -> Vec<f64> {
+    let mut gains: Vec<f64> = seeds(n)
+        .map(|seed| {
+            let mut without = AdaptiveDepth::new(max, true);
+            let mut with = AdaptiveDepth::new(max, true).with_plain_steps(true);
+            let a = simulate(&mut without, steps, seed, p, noisy(ms, seed, spread));
+            let b = simulate(&mut with, steps, seed, p, noisy(ms, seed, spread));
+            b.rate(0..steps) / a.rate(0..steps)
+        })
+        .collect();
+    gains.sort_by(f64::total_cmp);
+    gains
+}
+
+fn median(sorted: &[f64]) -> f64 {
+    sorted[sorted.len() / 2]
+}
+
+/// Step times on a GPU where an extra verify row costs 5% of a step (plain
+/// steps one row cheaper still).
+fn cheap_rows_ms(k: usize) -> f64 {
+    10.0 * (0.95 + 0.05 * k as f64)
+}
+
+/// Step times at depths 0 to 3 on a base M5 (G17G) with Inkling 2 Mini
+/// UD-Q2_K_XL and its mainline DSpark drafter: served, with the depth pinned
+/// by an experiment-only build and context copies off, decode time over steps,
+/// the median over seven requests (2026-12-14).
+fn base_m5_ms(k: usize) -> f64 {
+    [32.4, 47.5, 57.7, 72.8][k.min(3)]
+}
+
+#[test]
+fn plain_steps_change_nothing_where_extra_rows_are_cheap() {
+    // Stretches of 200 steps alternate between predictable text and text the
+    // drafts almost never match, so the acceptance estimate reaches its floor.
+    let p = |step: usize| if (step / 200).is_multiple_of(2) { 0.8 } else { 0.01 };
+    for max in [2, 3, 7] {
+        for seed in seeds(20) {
+            let mut without = AdaptiveDepth::new(max, true);
+            let mut with = AdaptiveDepth::new(max, true).with_plain_steps(true);
+            let a = simulate(&mut without, 2000, seed, p, cheap_rows_ms);
+            let b = simulate(&mut with, 2000, seed, p, cheap_rows_ms);
+            assert_eq!(
+                a.depths, b.depths,
+                "max {max}: allowing plain steps changed the depths"
+            );
+        }
+    }
+    // With noisy step times a plain step can win a near-tie, at no real cost.
+    let gains = plain_gains(20, 3, 2000, p, cheap_rows_ms, 0.03);
+    eprintln!(
+        "cheap rows, 3% noise: gain min {:.4} median {:.4}",
+        gains[0],
+        median(&gains)
+    );
+    assert!(median(&gains) > 0.995 && gains[0] > 0.97, "{gains:?}");
+}
+
+#[test]
+fn plain_steps_win_low_acceptance_where_verify_rows_are_expensive() {
+    // Acceptance 0.19, as on low-acceptance prose with DSpark.
+    for (max, spread) in [(2, 0.0), (3, 0.0), (2, 0.04)] {
+        let gains = plain_gains(20, max, 3000, |_| 0.19, base_m5_ms, spread);
+        eprintln!(
+            "max {max}, noise {spread}: gain min {:.3} median {:.3}",
+            gains[0],
+            median(&gains)
+        );
+        assert!(gains[0] > 1.15, "max {max}, noise {spread}: {gains:?}");
+    }
+    // Probes are bounded: 4 drafting steps per 16 to 64 plain ones.
+    for seed in seeds(20) {
+        let mut ctrl = AdaptiveDepth::new(2, true).with_plain_steps(true);
+        let run = simulate(&mut ctrl, 3000, seed, |_| 0.19, base_m5_ms);
+        assert!(run.plain_share(0..3000) > 0.85, "{}", run.plain_share(0..3000));
+    }
+}
+
+#[test]
+fn plain_steps_cost_nothing_at_middle_acceptance() {
+    // Where drafting wins, chance dips of the acceptance estimate must not
+    // start plain stretches (the slow estimate has to agree).
+    for p in [0.4, 0.6, 0.85] {
+        let gains = plain_gains(20, 2, 2000, move |_| p, base_m5_ms, 0.04);
+        eprintln!(
+            "acceptance {p}: gain min {:.4} median {:.4}",
+            gains[0],
+            median(&gains)
+        );
+        assert!(gains[0] > 0.98, "acceptance {p}: {gains:?}");
+    }
+}
+
+#[test]
+fn plain_steps_return_to_drafting_when_the_text_turns_predictable() {
+    // 600 steps at acceptance 0.15, then predictable text at 0.85.
+    let p = |step: usize| if step < 600 { 0.15 } else { 0.85 };
+    let mut tail_ratios = vec![];
+    for seed in seeds(50) {
+        let mut with = AdaptiveDepth::new(3, true).with_plain_steps(true);
+        let mut without = AdaptiveDepth::new(3, true);
+        let b = simulate(&mut with, 900, seed, p, base_m5_ms);
+        let a = simulate(&mut without, 900, seed, p, base_m5_ms);
+        assert!(b.plain_share(0..600) > 0.5, "too few plain steps at 0.15");
+        // The next probe comes within the longest interval.
+        let back =
+            b.depths[600..].iter().position(|&k| k >= 1).expect("drafting resumed");
+        assert!(
+            back <= PLAIN_INTERVAL_MAX,
+            "drafting resumed {back} steps into predictable text"
+        );
+        tail_ratios.push(b.rate(600..900) / a.rate(600..900));
+    }
+    // Plain steps there cost only the wait for the probe and the probes that
+    // fail by chance.
+    tail_ratios.sort_by(f64::total_cmp);
+    eprintln!(
+        "after the turn: tokens/ms ratio min {:.3} median {:.3}",
+        tail_ratios[0],
+        median(&tail_ratios)
+    );
+    assert!(median(&tail_ratios) > 0.97 && tail_ratios[0] > 0.8, "{tail_ratios:?}");
+}
+
+#[test]
+fn a_slow_first_plain_step_does_not_end_plain_steps() {
+    for seed in seeds(20) {
+        let mut first = true;
+        let ms = |k: usize| {
+            if k == 0 && first {
+                first = false;
+                2.0 * base_m5_ms(0)
+            } else {
+                base_m5_ms(k)
+            }
+        };
+        let mut ctrl = AdaptiveDepth::new(2, true).with_plain_steps(true);
+        let run = simulate(&mut ctrl, 2000, seed, |_| 0.19, ms);
+        assert!(run.plain_share(0..2000) > 0.8, "{}", run.plain_share(0..2000));
+    }
+}
+
+#[test]
+fn plain_steps_need_an_enabled_controller_and_survive_a_drafter_switch() {
+    let p = |_: usize| 0.05;
+    let mut disabled = AdaptiveDepth::new(3, false).with_plain_steps(true);
+    let run = simulate(&mut disabled, 300, 5, p, base_m5_ms);
+    assert!(run.depths.iter().all(|&k| k == 3));
+
+    let mut ctrl = AdaptiveDepth::new(3, true).with_plain_steps(true);
+    ctrl.reset_for_drafter_switch();
+    let run = simulate(&mut ctrl, 300, 5, p, base_m5_ms);
+    assert!(run.depths.contains(&0), "the reset dropped plain steps");
+}
+
+#[test]
+fn a_probe_lets_its_own_steps_decide() {
+    // Plain steps at a low acceptance, until the controller probes.
+    let mut ctrl = AdaptiveDepth::new(2, true).with_plain_steps(true);
+    let mut x = seeds(1).next().expect("a seed");
+    let mut steps = 0;
+    while ctrl.depth() != 0 || steps < 40 {
+        let k = ctrl.depth();
+        let mut accepted = 0;
+        while accepted < k && next_unit(&mut x) < 0.15 {
+            accepted += 1;
+        }
+        ctrl.observe(k, accepted, base_m5_ms(k));
+        steps += 1;
+        assert!(steps < 1000, "never took a plain step");
+    }
+    let frozen = ctrl.alpha();
+    while ctrl.depth() == 0 {
+        ctrl.observe(0, 0, base_m5_ms(0));
+    }
+    // Four drafting steps that keep every draft: at the frozen estimate's full
+    // weight (about six trials) the estimate would end near 0.6.
+    for _ in 0..4 {
+        let k = ctrl.depth();
+        ctrl.observe(k, k, base_m5_ms(k));
+    }
+    assert!(ctrl.alpha() > 0.7, "estimate {:.3} from {frozen:.3}", ctrl.alpha());
+}
+
+#[test]
+fn the_plain_estimate_extends_the_two_lowest_depths_above_a_floor() {
+    let mut ctrl = AdaptiveDepth::new(3, true).with_plain_steps(true);
+    assert!(ctrl.estimated_ms(0).is_infinite(), "an estimate from nothing");
+    ctrl.observe(1, 0, 47.5);
+    ctrl.observe(2, 0, 57.7);
+    assert!((ctrl.estimated_ms(0) - 37.3).abs() < 1e-9, "{}", ctrl.estimated_ms(0));
+    // A slow first step at depth 3 tilts the line below zero; the estimate
+    // keeps the cost of one of depth 1's two rows.
+    let mut ctrl = AdaptiveDepth::new(3, true).with_plain_steps(true);
+    ctrl.observe(1, 0, 47.5);
+    ctrl.observe(3, 0, 200.0);
+    assert!(
+        (ctrl.estimated_ms(0) - 47.5 / 2.0).abs() < 1e-9,
+        "{}",
+        ctrl.estimated_ms(0)
+    );
+}

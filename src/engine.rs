@@ -1131,6 +1131,14 @@ pub trait LanguageModel: Sized {
         false
     }
 
+    /// Whether [`Self::verify`] with no drafts and `next_drafts == 0` runs a
+    /// plain one-row step that keeps the drafter's context as a drafting step
+    /// does, so that `AdaptiveDepth` may choose depth 0 where drafting costs
+    /// more than it gains ([`crate::spec_control::AdaptiveDepth::with_plain_steps`]).
+    fn verifies_plain_steps(&self) -> bool {
+        false
+    }
+
     /// Writes point-mass (`q(d) = 1.0`) distributions for `drafts` into
     /// `scratch` before [`Self::verify`] checks external (`ContextCopy`)
     /// proposals under a non-greedy sampler.
