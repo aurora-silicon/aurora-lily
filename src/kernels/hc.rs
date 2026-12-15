@@ -458,7 +458,7 @@ pub fn hc_read_down_q8(
     )
 }
 
-/// [`hc_read_down_q8`] over `rows <= HC_FUSED_MAX_ROWS` rows at once:
+/// [`hc_read_down_q8`] over up to four rows (eight with Vulkan fast up):
 /// `hyper` is `[rows, groups*h]`, `down_out` `[rows, lowrank]`, `inj_out`
 /// `[rows, G]`, `inv_rms` F32 `[rows, groups]`; `act_out` (`[rows, lowrank]`)
 /// additionally receives `silu(down / groups)` (`silu_scaled_bf16`'s value)
@@ -492,7 +492,15 @@ pub fn hc_read_down_q8_rows(
         2 => "hc_read_down_q8_m2",
         3 => "hc_read_down_q8_m3",
         4 => "hc_read_down_q8_m4",
-        _ => anyhow::bail!("rows {rows} outside 1..={HC_FUSED_MAX_ROWS}"),
+        #[cfg(target_os = "linux")]
+        5 => "hc_read_down_q8_m5",
+        #[cfg(target_os = "linux")]
+        6 => "hc_read_down_q8_m6",
+        #[cfg(target_os = "linux")]
+        7 => "hc_read_down_q8_m7",
+        #[cfg(target_os = "linux")]
+        8 => "hc_read_down_q8_m8",
+        _ => anyhow::bail!("unsupported fused down row count {rows}"),
     };
     let dims = check_read_down(
         hyper, w, down, inject, down_out, inj_out, inv_rms, h, groups, rows,
@@ -802,8 +810,20 @@ pub fn hc_read_up_mix_q8_rows(
     )
 }
 
+/// Validate the fixed weight layout before enabling wide affine verification.
+#[cfg(target_os = "linux")]
+pub(crate) fn wide_up_weight_supported(up: &QuantWeights, h: usize) -> bool {
+    up.bits == 8
+        && check_quant(up).is_ok()
+        && h.checked_mul(4) == Some(up.out_features())
+        && up.in_features() > 0
+        && up.in_features().is_multiple_of(64)
+        && up.group_size >= 16
+        && up.group_size.is_power_of_two()
+}
+
 /// Whether [`hc_read_up_mix_fast_q8_g4`] can run this batched read-gate up +
-/// mix (`G == 4`, `2 <= rows <= 4`, Q8 `up`, `R > 0`, `R % 64 == 0`,
+/// mix (`G == 4`, `2 <= rows <= 8`, Q8 `up`, `R > 0`, `R % 64 == 0`,
 /// `GS >= 16` power of two, 4-byte aligned `act`).
 #[cfg(target_os = "linux")]
 pub fn hc_read_up_mix_fast_supported(
@@ -814,25 +834,19 @@ pub fn hc_read_up_mix_fast_supported(
     rows: usize,
 ) -> bool {
     groups == 4
-        && (2..=4).contains(&rows)
+        && (2..=8).contains(&rows)
         && h > 0
         && h.checked_add(8).is_some_and(|v| u32::try_from(v).is_ok())
         && u32::try_from(up.in_features()).is_ok()
         && u32::try_from(up.group_size).is_ok()
-        && up.bits == 8
-        && check_quant(up).is_ok()
-        && groups.checked_mul(h) == Some(up.out_features())
+        && wide_up_weight_supported(up, h)
         && rows.checked_mul(up.out_features()).is_some()
         && rows.checked_mul(up.in_features()).is_some()
-        && up.in_features() > 0
-        && up.in_features().is_multiple_of(64)
-        && up.group_size >= 16
-        && up.group_size.is_power_of_two()
         && act.binding().1.is_multiple_of(4)
 }
 
 /// Zero-shared-memory, zero-barrier Q8 up-projection + read-gate mix for
-/// `G == 4` and `2 <= rows <= 4` precomputed activation rows (`out.act`).
+/// `G == 4` and `2 <= rows <= 8` precomputed activation rows (`out.act`).
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn hc_read_up_mix_fast_q8_g4(
@@ -897,6 +911,10 @@ pub fn hc_read_up_mix_fast_q8_g4(
         2 => "hc_up_mix_fast_q8_g4_m2",
         3 => "hc_up_mix_fast_q8_g4_m3",
         4 => "hc_up_mix_fast_q8_g4_m4",
+        5 => "hc_up_mix_fast_q8_g4_m5",
+        6 => "hc_up_mix_fast_q8_g4_m6",
+        7 => "hc_up_mix_fast_q8_g4_m7",
+        8 => "hc_up_mix_fast_q8_g4_m8",
         _ => unreachable!(),
     };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
