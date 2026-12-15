@@ -9282,6 +9282,10 @@ impl LanguageModel for Qwen4ExpModel {
         Qwen4ExpModel::max_drafts(self)
     }
 
+    fn serial_draft_ramp(&self) -> bool {
+        self.mtp_wide_row_invariant && self.config.gguf_down_cols.is_none()
+    }
+
     fn max_copy_drafts(&self) -> usize {
         // Longer verbatim matches would leave the row-invariant Q4
         // verification kernels, even when neural drafts are capped.
