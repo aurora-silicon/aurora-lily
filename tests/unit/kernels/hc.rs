@@ -2034,3 +2034,122 @@ fn hc_read_up_mix_fast_matches_reference() {
         }
     }
 }
+
+/// Each wider verification row must feed exactly the same BF16 values
+/// back into the next layer as the short, two-row verification kernel.
+#[cfg(target_os = "linux")]
+#[test]
+fn hc_wide_verify_matches_two_rows() {
+    let ctx = MetalContext::new().unwrap();
+    let mut rng = StdRng::seed_from_u64(0x77696465);
+    let (h, g, r) = (2560, 4, 320);
+    let k = g * h;
+    let (down, down_deq) = random_q8(&ctx, &mut rng, r, k);
+    let (up, up_deq) = random_q8(&ctx, &mut rng, k, r);
+    let (inj, inj_deq) = random_q8(&ctx, &mut rng, g, k);
+    let norm =
+        Tensor::from_f32_as_bf16(&ctx, &random(&mut rng, k, -0.5, 0.5), &[k]).unwrap();
+    let hyper =
+        Tensor::from_f32_as_bf16(&ctx, &random(&mut rng, 8 * k, -3.0, 3.0), &[8, k])
+            .unwrap();
+    let run = |start: usize, m: usize| {
+        let x = hyper.view(start * k, &[m, k]).unwrap();
+        let bf = |n| Tensor::zeros(&ctx, &[m, n], DType::BF16).unwrap();
+        let (logits, gate, act, mixed) = (bf(r), bf(g), bf(r), bf(h));
+        let rms = Tensor::zeros(&ctx, &[m, g], DType::F32).unwrap();
+        let pass = ctx.begin().unwrap();
+        hc_read_down_q8_rows(
+            &ctx,
+            &pass,
+            &x,
+            &norm,
+            &down,
+            Some(&inj),
+            &logits,
+            &gate,
+            &rms,
+            &act,
+            h,
+            g,
+            1e-6,
+            1.0,
+        )
+        .unwrap();
+        pass.level_barrier(&[&logits, &gate, &rms, &act]).unwrap();
+        hc_read_up_mix_fast_q8_g4(
+            &ctx, &pass, &up, &act, &x, &norm, &rms, &mixed, h, m, 1.0,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        [logits, gate, rms, act, mixed]
+    };
+    assert!(!hc_read_up_mix_fast_supported(&up, &hyper, h, g, 9));
+    // Check the wide results against the same f32 CPU chain as decode.
+    // Keep the down projection in f32 and round the normalized stream
+    // only on the mix path.
+    let [logits, gate, invs, _, mixed] = run(0, 8);
+    let gain = norm.to_f32().unwrap();
+    let x = hyper.to_f32().unwrap();
+    for (j, row) in x.chunks_exact(k).enumerate() {
+        let inv: Vec<_> = row
+            .chunks_exact(h)
+            .map(|seg| {
+                (seg.iter().map(|v| v * v).sum::<f32>() / h as f32 + 1e-6)
+                    .sqrt()
+                    .recip()
+            })
+            .collect();
+        let hn: Vec<_> = row
+            .iter()
+            .zip(&gain)
+            .enumerate()
+            .map(|(i, (a, b))| a * inv[i / h] * (1.0 + b))
+            .collect();
+        let d = cpu_ref::round_bf16(&cpu_ref::gemm_nt(&hn, &down_deq, 1, k, r));
+        let write = cpu_ref::gemm_nt(&hn, &inj_deq, 1, k, g);
+        let act = cpu_ref::round_bf16(
+            &d.iter().map(|v| cpu_ref::silu(v / g as f32)).collect::<Vec<_>>(),
+        );
+        let up_logits = cpu_ref::round_bf16(&cpu_ref::gemm_nt(&act, &up_deq, 1, r, k));
+        let normalized = cpu_ref::round_bf16(&hn);
+        let want: Vec<_> = (0..h)
+            .map(|col| {
+                (0..g)
+                    .map(|s| {
+                        let i = s * h + col;
+                        sigmoid(up_logits[i]) * normalized[i]
+                    })
+                    .sum::<f32>()
+                    / g as f32
+            })
+            .collect();
+        cpu_ref::assert_close(
+            &invs.to_f32().unwrap()[j * g..(j + 1) * g],
+            &inv,
+            1e-6,
+            1e-5,
+        );
+        for (tensor, expected) in [(&logits, &d), (&gate, &write), (&mixed, &want)] {
+            let n = expected.len();
+            cpu_ref::assert_close(
+                &tensor.to_f32().unwrap()[j * n..(j + 1) * n],
+                expected,
+                1e-2 * rms(expected),
+                1e-2,
+            );
+        }
+    }
+    let reference: Vec<_> = (0..8).step_by(2).map(|i| run(i, 2)).collect();
+    for m in 3..=8 {
+        for (i, t) in run(0, m).iter().enumerate() {
+            let want: Vec<u8> = reference
+                .iter()
+                .flat_map(|pair| pair[i].raw_bytes().iter().copied())
+                .collect();
+            assert!(
+                t.raw_bytes() == &want[..t.raw_bytes().len()],
+                "row-dependent tensor {i} at m={m}"
+            );
+        }
+    }
+}

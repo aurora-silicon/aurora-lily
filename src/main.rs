@@ -235,8 +235,8 @@ struct Cli {
 
     /// Maximum speculative drafts per step (native MTP or --dflash2).
     /// Zero disables drafting. Linux automatically adapts up to 7 on
-    /// fully resident Qwen4-35B-A3B Q8 GGUF with Q8 KV, wide verification
-    /// and compatible 16x16 matrix kernels. Other models default to 2.
+    /// compatible fully resident Qwen4-35B-A3B Q8 GGUF and Qwen3.8-Flash-Next
+    /// affine Q4 models with Q8 KV, wide verification and matrix kernels.
     #[arg(long)]
     mtp_drafts: Option<usize>,
 

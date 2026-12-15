@@ -90,6 +90,7 @@ pub struct AdaptiveDepth {
     min_drafts: usize,
     max_drafts: usize,
     current: usize,
+    serial_ramp: bool,
     alpha: f64,
     /// Discounted cumulative accepted tokens and conditional Bernoulli trials
     /// (`accepted + 1` on rejection, `proposed` on full-chain acceptance). By
@@ -140,6 +141,7 @@ impl AdaptiveDepth {
             min_drafts: 1,
             max_drafts,
             current,
+            serial_ramp: false,
             alpha: 0.78,
             ewma_acc: 3.12,
             ewma_trials: 4.0,
@@ -168,6 +170,14 @@ impl AdaptiveDepth {
     /// the controller is disabled.
     pub fn with_plain_steps(mut self, plain: bool) -> Self {
         self.plain = plain && self.enabled;
+        self
+    }
+
+    pub(crate) fn with_serial_ramp(mut self, enabled: bool) -> Self {
+        self.serial_ramp = enabled && self.enabled && self.max_drafts > 2;
+        if self.serial_ramp {
+            self.current = 2;
+        }
         self
     }
 
@@ -287,7 +297,9 @@ impl AdaptiveDepth {
     /// an adaptive-depth drafter (MTP) so a DFlash2 low-acceptance stretch does
     /// not bias MTP's initial probe depth.
     pub fn reset_for_drafter_switch(&mut self) {
-        *self = Self::new(self.max_drafts, self.enabled).with_plain_steps(self.plain);
+        *self = Self::new(self.max_drafts, self.enabled)
+            .with_plain_steps(self.plain)
+            .with_serial_ramp(self.serial_ramp);
     }
 
     /// Updates only the per-token acceptance estimates (`alpha`, its slower
@@ -405,6 +417,15 @@ impl AdaptiveDepth {
             self.full_streak = 0;
         }
 
+        // Serial MTP pays an indirect launch chain even when confidence
+        // cuts it short. Judge the proposals actually verified, since
+        // the chain prepared in parallel may already be longer.
+        if self.serial_ramp && self.current > 2 && accepted < proposed_clamped {
+            self.current = 2;
+            self.steps_since_change = 0;
+            return self.current;
+        }
+
         // Fast downward protection when high-entropy text causes back-to-back misses.
         if self.zero_streak >= 2 && self.current > self.min_drafts {
             self.current = (self.current / 2).max(self.min_drafts);
@@ -453,6 +474,13 @@ impl AdaptiveDepth {
                 best_tps = plain_tps;
                 best_k = 0;
             }
+        }
+        if self.serial_ramp
+            && best_k > 2
+            && best_k > self.current
+            && self.full_streak < 2
+        {
+            return self.current;
         }
         // Require a 2% expected-TPS margin to avoid oscillating between neighbors.
         if best_k != self.current && best_tps > cur_tps * 1.02 {

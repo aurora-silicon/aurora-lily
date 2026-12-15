@@ -487,3 +487,25 @@ fn the_plain_estimate_extends_the_two_lowest_depths_above_a_floor() {
         ctrl.estimated_ms(0)
     );
 }
+
+#[test]
+fn serial_ramp_requires_full_acceptance_beyond_two() {
+    let mut ctrl = AdaptiveDepth::new(7, true).with_serial_ramp(true);
+    assert_eq!(ctrl.depth(), 2);
+    for _ in 0..8 {
+        ctrl.observe(2, 1, 10.0);
+        assert!(ctrl.depth() <= 2);
+    }
+    for _ in 0..24 {
+        let k = ctrl.depth();
+        ctrl.observe(k, k, 10.0 + k as f64 * 0.25);
+    }
+    assert_eq!(ctrl.depth(), 7);
+    // An in-flight two-draft chain was launched before the increase.
+    assert!(ctrl.observe(2, 2, 10.5) > 2);
+    assert_eq!(ctrl.observe(3, 1, 12.0), 2);
+    ctrl.reset_for_drafter_switch();
+    assert_eq!(ctrl.depth(), 2);
+    let fixed = AdaptiveDepth::new(7, false).with_serial_ramp(true);
+    assert_eq!(fixed.depth(), 7);
+}

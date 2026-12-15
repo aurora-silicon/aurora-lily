@@ -320,6 +320,14 @@ void main() {
 #define MB 3
 #elif defined(KERNEL_hc_read_down_q8_m4)
 #define MB 4
+#elif defined(KERNEL_hc_read_down_q8_m5)
+#define MB 5
+#elif defined(KERNEL_hc_read_down_q8_m6)
+#define MB 6
+#elif defined(KERNEL_hc_read_down_q8_m7)
+#define MB 7
+#elif defined(KERNEL_hc_read_down_q8_m8)
+#define MB 8
 #elif defined(KERNEL_hc_read_down_q8_m3_t1)
 // The Metal layout, one row a threadgroup, for `hc_read_rows_chain_timing`.
 #define MB 3
@@ -820,7 +828,7 @@ void main() {
 #endif
 
 // Zero-shared-memory, zero-barrier Q8 up-projection + read-gate mix for G = 4
-// streams and m = 2..=4 precomputed activation rows (R % 64 == 0, GS power of
+// streams and m = 2..=8 precomputed activation rows (R % 64 == 0, GS power of
 // two >= 16). Each quad of 4 lanes walks one (column, stream) weight row with
 // direct `U32x4RO` / `BF16RO` loads using a single accumulator register per row
 // (4 regs at m = 4), computes the gated norm on `p == 0` only, and mixes the 4
@@ -832,14 +840,26 @@ void main() {
 // 2.14 ms (+0.61 ms).
 #if defined(KERNEL_hc_up_mix_fast_q8_g4_m2) || \
     defined(KERNEL_hc_up_mix_fast_q8_g4_m3) || \
-    defined(KERNEL_hc_up_mix_fast_q8_g4_m4)
+    defined(KERNEL_hc_up_mix_fast_q8_g4_m4) || \
+    defined(KERNEL_hc_up_mix_fast_q8_g4_m5) || \
+    defined(KERNEL_hc_up_mix_fast_q8_g4_m6) || \
+    defined(KERNEL_hc_up_mix_fast_q8_g4_m7) || \
+    defined(KERNEL_hc_up_mix_fast_q8_g4_m8)
 #extension GL_KHR_shader_subgroup_clustered : require
 #ifdef KERNEL_hc_up_mix_fast_q8_g4_m2
 #define HCU_MB 2
 #elif defined(KERNEL_hc_up_mix_fast_q8_g4_m3)
 #define HCU_MB 3
-#else
+#elif defined(KERNEL_hc_up_mix_fast_q8_g4_m4)
 #define HCU_MB 4
+#elif defined(KERNEL_hc_up_mix_fast_q8_g4_m5)
+#define HCU_MB 5
+#elif defined(KERNEL_hc_up_mix_fast_q8_g4_m6)
+#define HCU_MB 6
+#elif defined(KERNEL_hc_up_mix_fast_q8_g4_m7)
+#define HCU_MB 7
+#else
+#define HCU_MB 8
 #endif
 
 void main() {

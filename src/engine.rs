@@ -1138,6 +1138,12 @@ pub trait LanguageModel: Sized {
         2
     }
 
+    /// Require consecutive successful proposals before growing an expensive
+    /// serial draft chain beyond two tokens.
+    fn serial_draft_ramp(&self) -> bool {
+        false
+    }
+
     /// Draft tokens per step the model can propose; `0` when it has no draft
     /// head loaded, in which case the remaining methods are never called.
     fn max_drafts(&self) -> usize {

@@ -366,7 +366,7 @@ pub struct Qwen4ExpModel {
     /// gate to trim low-confidence proposals without changing greedy outputs.
     pub(super) g16_row_invariant: bool,
     /// Whether native MTP may use the wide confidence gate. Matrix kernels
-    /// opt in only for the resident Q8 route after loading.
+    /// opt in only for compatible resident layouts after loading.
     pub(super) mtp_wide_row_invariant: bool,
     /// Whether every trunk layer stays on exact-F32 `m = 1..=8` G16 verify
     /// kernels even on matrix-unit GPUs (M5 Max), allowing row-invariant
@@ -1114,9 +1114,9 @@ impl PleScratch {
 
 /// Hyper-connection read intermediates for `rows` tokens. The fused decode
 /// read (`hc_read_decode`) only touches `down`, `inj`, `inv_rms` and
-/// `mixed`; the fused small-batch read (`hc_read_batched`, up to
-/// `HC_FUSED_MAX_ROWS` rows) also writes `act`; the unfused batched read of
-/// larger chunks writes every buffer.
+/// `mixed`. The fused small-batch read also writes `act`, including for
+/// up to eight rows of compatible Vulkan verification. The unfused batched
+/// read writes every buffer.
 pub(super) struct HcScratch {
     /// `[rows, G*H]` normed streams.
     pub(super) hn: Tensor,
@@ -2237,14 +2237,52 @@ impl Qwen4ExpModel {
             self.default_drafts = 0;
             return;
         }
-        let resident_q8 = ctx.matrix_units()
-            && self.config.hidden_size == 2048
-            && self.weights.layers.len() == 40
+        let resident = ctx.matrix_units()
             && self.weights.mtp.is_some()
             && self.weights.expert_cache.is_none()
             && self.weights.memory_limit.is_none()
             && self.kv_format() == KvFormat::Q8
-            && self.verify_max_drafts == MAX_DRAFTS
+            && self.verify_max_drafts == MAX_DRAFTS;
+        if !resident {
+            return;
+        }
+        // The affine trunk needs the same Q8 read-gate reduction at every
+        // verification width, including the final mixer. Prompt prefill
+        // and draft-head catch-up keep their existing kernel selection.
+        let affine = self.config.gguf_down_cols.is_none()
+            && self.config.hc_count == 4
+            && self.config.hidden_size == 2560
+            && self.weights.layers.len() == 48
+            && self.draft_gate
+            && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+            && self.weights.layers.iter().all(|layer| {
+                let f = &layer.ffn;
+                [&f.expert_gate, &f.expert_up, &f.expert_down].iter().all(|w| {
+                    w.affine().is_ok_and(|a| a.bits == 4 && a.group_size == 64)
+                })
+            })
+            && self
+                .weights
+                .layers
+                .iter()
+                .flat_map(|l| [&l.attn_hc, &l.mlp_hc])
+                .chain([&self.weights.final_mixer])
+                .all(|hc| {
+                    hc.affine().is_some_and(|(d, u, i)| {
+                        fused_read_supported(
+                            d,
+                            u,
+                            i,
+                            self.config.hidden_size,
+                            self.config.hc_count,
+                        ) && crate::kernels::hc::wide_up_weight_supported(
+                            u,
+                            self.config.hidden_size,
+                        )
+                    })
+                });
+        let resident_q8 = self.config.hidden_size == 2048
+            && self.weights.layers.len() == 40
             && self.weights.layers.iter().all(|layer| {
                 let f = &layer.ffn;
                 [&f.expert_gate, &f.expert_up, &f.expert_down].iter().all(|w| {
@@ -2254,13 +2292,15 @@ impl Qwen4ExpModel {
                     })
                 })
             });
-        if !resident_q8 {
+        if !resident_q8 && !affine {
             return;
         }
-        if self.weights.dflash2.is_none() {
+        if resident_q8 && self.weights.dflash2.is_none() {
             self.default_drafts = 3;
         }
-        if !self.wide_row_invariant || !crate::spec_control::adaptive_depth_env() {
+        if !(affine || self.wide_row_invariant)
+            || !crate::spec_control::adaptive_depth_env()
+        {
             return;
         }
 
@@ -5084,11 +5124,10 @@ impl Qwen4ExpModel {
     }
 
     /// `hyper` `[m, G*H]` → `ps.hc.mixed` `[m, H]` (and the write-gate logits
-    /// when the block has an inject weight). Up to `HC_FUSED_MAX_ROWS` rows
-    /// (the verify pass, the draft head) take the two fused kernels of the
-    /// decode read, so those rows compute the read exactly as decode does;
-    /// larger chunks (prefill) take the six-kernel skinny/GEMM chain. Leaves
-    /// `mixed`/`inj` ordered.
+    /// when the block has an inject weight). The fused affine read supports
+    /// up to `HC_FUSED_MAX_ROWS` rows, or eight for compatible Vulkan
+    /// verification. Larger affine batches use the skinny/GEMM chain.
+    /// Leaves `mixed`/`inj` ordered.
     pub(super) fn hc_read_batched(
         &self,
         ctx: &MetalContext,
@@ -5098,9 +5137,7 @@ impl Qwen4ExpModel {
         s: &Scratch,
         ps: &PrefillScratch,
     ) -> Result<()> {
-        self.hc_read_rows_with_inject(
-            ctx, pass, hc, hyper, &ps.hc, ps.m, &s.dequant, None,
-        )
+        self.hc_read_batched_after(ctx, pass, hc, hyper, s, ps, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5116,7 +5153,7 @@ impl Qwen4ExpModel {
     ) -> Result<()> {
         let prev = if inject_branch { Some(&ps.branch_out) } else { None };
         self.hc_read_rows_with_inject(
-            ctx, pass, hc, hyper, &ps.hc, ps.m, &s.dequant, prev,
+            ctx, pass, hc, hyper, &ps.hc, ps.m, &s.dequant, prev, ps.verify,
         )
     }
 
@@ -5133,7 +5170,9 @@ impl Qwen4ExpModel {
         m: usize,
         dequant: &Tensor,
     ) -> Result<()> {
-        self.hc_read_rows_with_inject(ctx, pass, hc, hyper, out, m, dequant, None)
+        self.hc_read_rows_with_inject(
+            ctx, pass, hc, hyper, out, m, dequant, None, false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5147,6 +5186,7 @@ impl Qwen4ExpModel {
         m: usize,
         dequant: &Tensor,
         prev_branch: Option<&Tensor>,
+        verify: bool,
     ) -> Result<()> {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
@@ -5242,8 +5282,14 @@ impl Qwen4ExpModel {
             )?;
             return pass.level_barrier(&[&out.mixed]);
         }
+        // The wide fast-up shader reads act directly, so no additional
+        // shared-memory staging is needed for verification rows 5..=8.
+        let wide = cfg!(target_os = "linux")
+            && verify
+            && self.mtp_wide_row_invariant
+            && m <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE;
         if let Some((down, up, inject)) = hc.affine()
-            && m <= HC_FUSED_MAX_ROWS
+            && (m <= HC_FUSED_MAX_ROWS || wide)
             && fused_read_supported(down, up, inject, h, g)
         {
             if let Some(branch) = prev_branch {
@@ -5268,10 +5314,11 @@ impl Qwen4ExpModel {
             )?;
             pass.level_barrier(&[&out.down, &out.inj, &out.inv_rms, &out.act])?;
             #[cfg(target_os = "linux")]
-            if std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
-                && crate::kernels::hc::hc_read_up_mix_fast_supported(
-                    up, &out.act, h, g, m,
-                )
+            if (wide && m > HC_FUSED_MAX_ROWS)
+                || std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+                    && crate::kernels::hc::hc_read_up_mix_fast_supported(
+                        up, &out.act, h, g, m,
+                    )
             {
                 crate::kernels::hc::hc_read_up_mix_fast_q8_g4(
                     ctx,
@@ -9234,7 +9281,17 @@ impl LanguageModel for Qwen4ExpModel {
         Qwen4ExpModel::max_drafts(self)
     }
 
+    fn serial_draft_ramp(&self) -> bool {
+        self.mtp_wide_row_invariant && self.config.gguf_down_cols.is_none()
+    }
+
     fn max_copy_drafts(&self) -> usize {
+        // Keep automatic copies inside the fused Q4 verification window.
+        // When this equals the neural maximum, both follow the request cap.
+        #[cfg(target_os = "linux")]
+        if self.mtp_wide_row_invariant && self.config.gguf_down_cols.is_none() {
+            return self.verify_max_drafts().min(crate::spec_control::NARROW_COPY);
+        }
         Qwen4ExpModel::verify_max_drafts(self)
     }
 
