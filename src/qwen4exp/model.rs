@@ -1114,9 +1114,9 @@ impl PleScratch {
 
 /// Hyper-connection read intermediates for `rows` tokens. The fused decode
 /// read (`hc_read_decode`) only touches `down`, `inj`, `inv_rms` and
-/// `mixed`; the fused small-batch read (`hc_read_batched`, up to
-/// `HC_FUSED_MAX_ROWS` rows) also writes `act`; the unfused batched read of
-/// larger chunks writes every buffer.
+/// `mixed`. The fused small-batch read also writes `act`, including for
+/// up to eight rows of compatible Vulkan verification. The unfused batched
+/// read writes every buffer.
 pub(super) struct HcScratch {
     /// `[rows, G*H]` normed streams.
     pub(super) hn: Tensor,
@@ -5124,11 +5124,10 @@ impl Qwen4ExpModel {
     }
 
     /// `hyper` `[m, G*H]` → `ps.hc.mixed` `[m, H]` (and the write-gate logits
-    /// when the block has an inject weight). Up to `HC_FUSED_MAX_ROWS` rows
-    /// (the verify pass, the draft head) take the two fused kernels of the
-    /// decode read, so those rows compute the read exactly as decode does;
-    /// larger chunks (prefill) take the six-kernel skinny/GEMM chain. Leaves
-    /// `mixed`/`inj` ordered.
+    /// when the block has an inject weight). The fused affine read supports
+    /// up to `HC_FUSED_MAX_ROWS` rows, or eight for compatible Vulkan
+    /// verification. Larger affine batches use the skinny/GEMM chain.
+    /// Leaves `mixed`/`inj` ordered.
     pub(super) fn hc_read_batched(
         &self,
         ctx: &MetalContext,
@@ -9287,8 +9286,8 @@ impl LanguageModel for Qwen4ExpModel {
     }
 
     fn max_copy_drafts(&self) -> usize {
-        // Longer verbatim matches would leave the row-invariant Q4
-        // verification kernels, even when neural drafts are capped.
+        // Keep automatic copies inside the fused Q4 verification window.
+        // When this equals the neural maximum, both follow the request cap.
         #[cfg(target_os = "linux")]
         if self.mtp_wide_row_invariant && self.config.gguf_down_cols.is_none() {
             return self.verify_max_drafts().min(crate::spec_control::NARROW_COPY);

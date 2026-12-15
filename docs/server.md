@@ -395,6 +395,14 @@ The confidence gate can shorten an individual chain before verification.
 These wider defaults require the trunk to support the same calculations
 at every verification width from one to eight rows.
 
+On Linux, fully resident Qwen3.8-Flash-Next with 48 layers, affine Q4
+experts (group size 64), compatible Q8 hyper-connection weights, Q8 KV
+and matrix units can also use up to seven drafts. Native MTP starts at
+two, grows beyond two after consecutive fully accepted chains and returns
+to two when a longer step rejects a proposal. The controller judges the
+chain it just verified, even if it has already requested a longer one.
+This also applies when DFlash2 hands off to native MTP.
+
 If you supply a DFlash2 checkpoint and both heads fit, DFlash2 can trim
 its proposals using confidence within the same ceiling, limited by its
 block size. Past its sliding window, low acceptance triggers a timed
@@ -409,10 +417,16 @@ disk-tier sessions by sidecar identity.
 
 An explicit `--mtp-drafts` sets the ceiling. Use `--mtp-drafts 0` to turn
 drafting off. With `LILY_ADAPTIVE_DEPTH=0`, the default remains three for
-the native configuration above and two for DFlash2. `LILY_DRAFT_GATE=0`
-disables confidence trimming and keeps the DFlash2 default at two.
-Memory-limited loads and other models default to two. ContextCopy can still
-propose longer verbatim matches within the verification window.
+native Qwen4 GGUF and two for Flash Q4 and DFlash2. `LILY_DRAFT_GATE=0`
+disables confidence trimming and keeps the Flash Q4 and DFlash2 defaults
+at two. Memory-limited loads and other models default to two.
+
+ContextCopy can propose longer verbatim matches within the verification
+window. On the seven-draft Flash Q4 path, the pending token and up to
+seven proposals fit the same eight-row fused calculation. Lowering the
+ceiling to two also limits copies to two on this path. This can slow long
+verbatim runs. Explicit ceilings above seven can switch to a different
+reduction and change greedy output.
 
 Where the model's verify pass can take a step without drafts and keep the
 drafter's context (Inkling 2 with DSpark), the adaptive depth can also drop
