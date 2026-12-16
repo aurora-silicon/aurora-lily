@@ -85,16 +85,19 @@ token embeddings and fitting the context and prefill chunk to what remains.
 On Linux machines without GPU matrix units that expose a healthy ABI v3 ANE
 node (`/dev/accel/accel*`, H16/H17) with `dma-buf` + `SYNC_FD` interop, **ANE
 prefill offload** (`src/qwen4exp/ane_prefill.rs`) engages automatically in
-`int8` precision (`chunk_m = 512`, `min_rows = 32`): GDN `[qkv; z]` + `out_proj`,
+`int8` precision (`chunk_m = 512`, `min_rows = 32`; on matrix-unit GPUs it stays
+opt-in and defaults `min_rows = 256` to avoid padding overhead on short prompts):
+GDN `[qkv; z]` + `out_proj`,
 attention `[q; k; v]` + `o_proj` (overlapping GPU `in_proj_a`/`in_proj_b` and
 `indexer.qk_proj`), and fused SwiGLU shared-expert FFNs (overlapping GPU routed
-MoE). When all trunk experts fit resident, ANE caps total physical ANE resident
+MoE on both non-matrix-unit and cooperative-matrix GPUs). When all trunk experts fit resident, ANE caps total physical ANE resident
 memory (both Vulkan-imported `dma-buf` surfaces and non-Vulkan kernel HWX/snapshot
 allocations) to spare headroom above resident experts (up to `4 GiB`); when SSD
 expert streaming is active, ANE caps total resident memory to
 `min(spare / 4, 1.5 GiB)` to preserve decode expert cache hit rate. Override with
 `LILY_ANE_PREFILL=0|all:int8|all:int4|all:fp16`, `LILY_ANE_PREFILL_MIXER=0|1`,
 `LILY_ANE_PREFILL_SHARED=0|1`, `LILY_ANE_PREFILL_M=<rows>`,
+`LILY_ANE_PREFILL_SHARED_M=<rows>`,
 `LILY_ANE_PREFILL_MIN_ROWS=<rows>`, `LILY_ANE_PREFILL_LAYERS=<n>`, or
 `LILY_ANE_NO_DMABUF=1` (disables auto-selection on its own; pair with an
 explicit `LILY_ANE_PREFILL=all:int8` to force the CPU `mmap` fallback).
@@ -194,9 +197,14 @@ the base weights (`src/qwen4exp/loop_sidecar.rs`, `src/kernels/loop_sidecar.rs`,
   `--loop-passes`, and `--loop-adaptive`.
 - **Defaults and isolation**: enabling a sidecar defaults `--mtp-drafts` to `0`
   (plain decode, no speculative drafting), disables continuous batching
-  (single-request decode), disables ANE prefill offload, and folds the sidecar
-  header hash and loop parameters into the checkpoint identity so disk-tier
-  prefix caches stay isolated from plain Qwen4 sessions.
+  (single-request decode), and folds the sidecar header hash and loop parameters
+  into the checkpoint identity so disk-tier prefix caches stay isolated from
+  plain Qwen4 sessions. On Linux with ANE prefill enabled, `run_prefill_ane`
+  executes the full `commit_p1` looped core (including `WorkspaceEntry`,
+  `CrossPassMixer`, and adaptive early-exit row selection) and prioritizes the
+  looped core layers (`L12..L27`) first when loading under a partial
+  `LILY_ANE_PREFILL_LAYERS` or memory cap so every loaded ANE layer is reused
+  across all `T` core passes.
 
 ```sh
 ./target/release/lily \
@@ -328,6 +336,30 @@ A/B against `a0f418a`: 16L resident prefill `508.9 → 531.2 tok/s` (**+4.4%**,
 prefill (**+7.5%**) / `25.0 → 25.3` plain (`29.4 → 31.2` `--drafts 2`,
 **+6.2%**) decode with bit-exact digest `8cc496bad5e6bca6`. Full 40-layer
 headless M4 Air numbers are pending.
+
+## Performance (M5 Air, 32 GB, Adaptive-Looped Qwen4)
+
+Measured 2026-12-16 on a 32 GB M5 MacBook Air (J813, Apple G17G 10-core fanless
+GPU with 16×16 BF16 cooperative-matrix units, 153 GB/s unified memory, H17 ANE
+`/dev/accel/accel0` ABI v3, Mesa Borealis) running `UD-IQ4_XS` with
+`loop_sidecar.safetensors` (`T = 3`, `adaptive = true`, core `L12..L27`,
+`--memory-limit-gb 24.4`, 100% resident experts, 2-round interleaved `4096p/16d`
+A/B, bit-exact 16-token digest `ffc5f284171a2caa`):
+
+| Config (`4096p`, looped `T=3`) | ANE RAM (`surfaces + non_vk`) | `4096p` Prefill (2-round mean) | vs GPU `c1024` | vs GPU `c2048` | `lily-probe --follow` (17 steps vs GPU BF16) |
+|---|---:|---:|---:|---:|---|
+| GPU-only `LILY_PREFILL_CHUNK=1024` | 0 | 450.7 tok/s (`9.09 s`) | baseline | — | Reference |
+| GPU-only `LILY_PREFILL_CHUNK=2048` | 0 | **544.3 tok/s** (`7.53 s`) | **+20.8%** | baseline | Bit-exact (`r128` 128-row MoE tiles) |
+| ANE 16L core (`L12..27`), `all:fp16`, `M=704`, `c2048` | 2.66 GiB (`552 + 2168 MiB`) | **566.7 tok/s** (`7.23 s`) | **+25.7%** | **+4.1%** | **17/17 exact**, step-0 `max\|ΔL\|` `0.421`, mean KL `4.16e-3` |
+| ANE 16L core (`L12..27`), `all:int8`, `M=704`, `c2048` (warm A/B) | 1.61 GiB | **555.7 tok/s** vs `524.7` (`c2048`) / `432.0` (`c1024`) | **+28.6%** | **+5.9%** | **17/17 exact**, step-0 `max\|ΔL\|` `1.556`, mean KL `3.15e-2` |
+
+At `1024p` (`LILY_PREFILL_CHUNK=1024`), 16L core `all:int8` (`M=640`) lifts
+prefill from `470.8` to **`522.6 tok/s`** (**+11.0%**; 40L reaches `552.0 tok/s`,
+**+17.2%**). On `ctx.matrix_units()` GPUs, `prefill_moe_ane_shared` dispatches
+cooperative-matrix `moe_grouped_routed_with_steps` (overlapping ANE `shared_ffn`
+sub-chunks across grouping, `gate_up`, and `down`), and `min_rows` defaults to
+`256` so short prompts stay on GPU. ANE remains opt-in on `ctx.matrix_units()`
+GPUs so wider M5 Pro/Max GPUs keep their GPU-only default.
 
 ## Performance (M5 Max, 128 GB)
 

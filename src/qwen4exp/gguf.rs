@@ -2130,6 +2130,7 @@ pub fn load(
     memory_limit: Option<u64>,
     session_context: Option<SessionContext>,
     dflash2_budget: Option<(u64, u64)>,
+    loop_core: Option<(usize, usize)>,
 ) -> Result<ModelWeights> {
     crate::instance::acquire()?;
     let recording = ctx.record_buffers()?;
@@ -2206,6 +2207,8 @@ pub fn load(
     // Load ANE prefill programs before planning/allocating the GGUF expert
     // slab so imported ANE dma-buf surfaces are accounted for in both the
     // memory target and the runtime GPU headroom probe.
+    #[cfg(not(target_os = "linux"))]
+    let _ = loop_core;
     #[cfg(target_os = "linux")]
     let ane_auto = std::env::var_os("LILY_ANE_PREFILL").is_none();
     #[cfg(target_os = "linux")]
@@ -2261,6 +2264,7 @@ pub fn load(
             &g,
             config,
             max_ane_bytes,
+            loop_core,
         ) {
             Ok(a) => a,
             Err(e) => {

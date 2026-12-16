@@ -2052,6 +2052,48 @@ pub(crate) fn prefill_moe_ane_shared<'a>(
         )?;
         return Ok(pass);
     }
+    if let Some(sc) = &ms.gguf
+        && ctx.matrix_units()
+        && m >= GGUF_GROUPED_MIN_ROWS
+        && qwen_gguf::moe_grouped_supports(gate.ty, down.ty)
+        && gate.cols.is_multiple_of(64)
+        && down.cols.is_multiple_of(64)
+        && down.cols == sc.down_cols()
+        && inter.is_multiple_of(32)
+        && dims.hidden.is_multiple_of(64)
+    {
+        pass = qwen_gguf::moe_grouped_routed_with_steps(
+            ctx,
+            pass,
+            gate,
+            up,
+            down,
+            inter,
+            dims.hidden,
+            io.x,
+            &ms.indices,
+            sc,
+            moe_w.slot_of.as_ref(),
+            m,
+            k,
+            dims.num_experts,
+            |p| advance_shared(p, &ms.shared_out),
+        )?;
+        pass = finish_shared(pass, &ms.shared_out)?;
+        pass.level_barrier(&[&sc.down, &ms.shared_out])?;
+        qwen_gguf::moe_combine(
+            ctx,
+            &pass,
+            sc,
+            &ms.scores,
+            qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate },
+            io.out,
+            m,
+            k,
+            dims.hidden,
+        )?;
+        return Ok(pass);
+    }
     let slots = match &moe_w.slot_of {
         Some(table) => {
             moe::moe_remap_slots(ctx, &pass, &ms.indices, table, &ms.slots, m * k)?;
