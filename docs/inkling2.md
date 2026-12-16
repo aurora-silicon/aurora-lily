@@ -29,11 +29,29 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
 
 - **DSpark speculative drafter**: `mtp.safetensors` (0.61 GB, bundled in
   `thinkingmachines/Inkling-2-Mini`) or GGUF drafters from
-  `unsloth/Inkling-2-Mini-GGUF` (`dspark-Inkling-2-Mini-Q8_0.gguf`, 0.40 GB,
-  default, or `dspark/dspark-Inkling-2-Mini-BF16.gguf`, 0.65 GB). Enabled with
-  `--mtp-drafts 3` (up to 7). When the main LM head is BF16, lily builds a
-  compact 261 MB `Q4_0` copy used only for DSpark drafting while keeping exact
-  BF16 `output.weight` for speculative verification.
+  `unsloth/Inkling-2-Mini-GGUF`, in either of its two GGUF layouts. Since
+  2026-11-23 the repository root's `dspark-Inkling-2-Mini-Q8_0.gguf` (0.50 GB,
+  also in `Mainline_Support/`) is the llama.cpp mainline layout, which folds the
+  drafter's `hidden_out` into the unembedding (`markov_w2`); the earlier layout
+  is the root's `dspark-Inkling-2-Mini-Q8_0_Old.gguf` (0.40 GB, the same file
+  as `Old_Support/dspark-Inkling-2-Mini-Q8_0.gguf_file`) and
+  `dspark/dspark-Inkling-2-Mini-BF16.gguf` (0.65 GB). lily takes the smallest
+  drafter that loads from the model's folder and `dspark/`: the old Q8_0, then
+  the mainline Q8_0, then a BF16. The layouts differ only in where the Markov
+  correction meets the quantized LM head, so they accept the same drafts up to
+  near-ties. The mainline file adds one `[vocab, rank]` GEMV per draft, but its
+  drafts do not depend on each other before the LM head, so lily unembeds them
+  in one GEMV of the draft head where that gives each draft the same bits as
+  one at a time; it measures this at load and says so on stderr. With the
+  published Q4_K head on a base M5 MacBook Air a draft step then costs about
+  the same with either file (9.6 against 9.5 to 9.7 ms at `--mtp-drafts 3`,
+  2026-12-13). A `dflash` GGUF that does not load is named on stderr rather
+  than skipped silently. Enabled with `--mtp-drafts 3` (up to 7). The server's
+  adaptive depth may also take plain steps without drafts where DSpark's
+  acceptance is too low to pay for its verify rows (`docs/server.md`,
+  "Speculative depth"). When the main LM head is BF16, lily drafts with a Q8_0
+  copy of it (Q4_0 under a memory limit, `--memory-limit-gb` or the automatic
+  one) while keeping exact BF16 `output.weight` for speculative verification.
 - **DFlash2 parallel block-diffusion drafter** (`--dflash2` / `LILY_DFLASH2`):
   [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)
   (5-layer bidirectional block-diffusion drafter with `block_size=8`, 2048-token

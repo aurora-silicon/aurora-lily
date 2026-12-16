@@ -302,11 +302,14 @@ pub struct ServeOptions {
     pub ngram_preload: bool,
     /// Pin the preloaded table in memory (`mlock`).
     pub ngram_lock: bool,
-    /// Draft tokens per speculative step (0 disables the draft head).
-    pub mtp_drafts: usize,
+    /// Draft cap, chosen by the loaded model if omitted. Zero disables MTP.
+    pub mtp_drafts: Option<usize>,
     /// Optional DFlash2 parallel block-diffusion draft checkpoint directory
     /// (`--dflash2`; `LILY_DFLASH2` when `None`).
     pub dflash2: Option<std::path::PathBuf>,
+    /// Optional Adaptive-Looped-Qwen4 core sidecar (`--loop-sidecar`;
+    /// `LILY_LOOP_SIDECAR` when `None`).
+    pub loop_sidecar: Option<crate::qwen4exp::loop_sidecar::LoopSidecarOptions>,
     /// The most the process should take, in bytes (`--memory-limit-gb`;
     /// `None`: planned from the machine's memory alone).
     pub memory_limit: Option<u64>,
@@ -1064,6 +1067,11 @@ impl<M: LanguageModel> Engine<M> {
             MetalContext::new()?
         };
         let started = Instant::now();
+        let loop_sidecar = match &options.loop_sidecar {
+            Some(o) => Some(o.clone()),
+            None => crate::qwen4exp::loop_sidecar::LoopSidecarOptions::from_env()?,
+        };
+        let default_load_mtp = if loop_sidecar.is_some() { 0 } else { 2 };
         let model = M::load(
             &ctx,
             model_dir,
@@ -1072,7 +1080,8 @@ impl<M: LanguageModel> Engine<M> {
                 ngram_checkpoint: options.ngram_checkpoint.clone(),
                 mmproj: options.mmproj.clone(),
                 dflash2: options.dflash2.clone(),
-                mtp_drafts: options.mtp_drafts,
+                loop_sidecar,
+                mtp_drafts: options.mtp_drafts.unwrap_or(default_load_mtp),
                 vision: options.vision,
                 expert_slots: None,
                 expert_usage: None,
@@ -1107,7 +1116,9 @@ impl<M: LanguageModel> Engine<M> {
             options.max_batch,
             model.cache_budget_floor(),
         )?;
-        let drafts = options.mtp_drafts.min(model.max_drafts());
+        let default_mtp_drafts = model.default_mtp_drafts(&ctx);
+        let drafts =
+            options.mtp_drafts.unwrap_or(default_mtp_drafts).min(model.max_drafts());
         let requested_batch = options.max_batch.unwrap_or(DEFAULT_MAX_BATCH);
         let max_batch = requested_batch.clamp(1, model.max_batch_rows().max(1));
         if requested_batch > 1 && max_batch == 1 {
@@ -1150,7 +1161,7 @@ impl<M: LanguageModel> Engine<M> {
                 String::new()
             },
             if drafts > 0 {
-                format!(", speculative decoding with {drafts} drafts per step")
+                format!(", speculative decoding with up to {drafts} drafts per step")
             } else {
                 String::new()
             }
@@ -1514,6 +1525,7 @@ impl<M: LanguageModel> Engine<M> {
             _ => None,
         };
         board.loaded(dashboard::Loaded {
+            default_mtp_drafts,
             max_batch,
             weights_bytes: pin_bytes,
             ngram: model.ngram_table_bytes().map(|bytes| dashboard::NgramFacts {

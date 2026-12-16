@@ -110,9 +110,9 @@ pub fn target(cfg: &Config) -> Vec<Expect> {
             t(n("attn_output.weight"), &[qw, h], DENSE_TYPES),
             t(n("post_attention_norm.weight"), &[h], F32),
             t(n("ffn_norm.weight"), &[h], F32),
-            t(n("ffn_gate.weight"), &[h, cfg.ff], DENSE_TYPES),
-            t(n("ffn_up.weight"), &[h, cfg.ff], DENSE_TYPES),
-            t(n("ffn_down.weight"), &[cfg.ff, h], DENSE_TYPES),
+            t(n("ffn_gate.weight"), &[h, cfg.ff_of(il)], DENSE_TYPES),
+            t(n("ffn_up.weight"), &[h, cfg.ff_of(il)], DENSE_TYPES),
+            t(n("ffn_down.weight"), &[cfg.ff_of(il), h], DENSE_TYPES),
         ]);
         if cfg.is_moe() {
             out.extend([
@@ -142,10 +142,16 @@ pub fn target(cfg: &Config) -> Vec<Expect> {
     out
 }
 
-/// The draft model's tensors (`swa`: its layers' kinds; its head widths
-/// are the target's).
-pub fn draft(target: &Config, hidden: usize, ff: usize, swa: &[bool]) -> Vec<Expect> {
-    let heads = target.n_head;
+/// The draft model's tensors (`heads`: its query heads, which may be fewer
+/// than the target's; `swa`: its layers' kinds; its head widths are the
+/// target's).
+pub fn draft(
+    target: &Config,
+    hidden: usize,
+    ff: usize,
+    heads: usize,
+    swa: &[bool],
+) -> Vec<Expect> {
     let mut out = vec![
         t("token_embd.weight".into(), &[hidden, target.vocab], DENSE_TYPES),
         t("output_norm.weight".into(), &[hidden], F32),

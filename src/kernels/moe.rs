@@ -147,7 +147,7 @@ pub fn moe_router_topk_rows_silu_fused(
             && k <= ROUTER_MAX_K
             && k <= e
             && n > 0
-            && logits.dtype() == DType::BF16
+            && matches!(logits.dtype(), DType::BF16 | DType::F32)
             && indices.dtype() == DType::U32
             && scores.dtype() == DType::F32
             && gate.dtype() == DType::BF16
@@ -157,8 +157,12 @@ pub fn moe_router_topk_rows_silu_fused(
             && up.shape() == [m, n]
             && ctx.max_workgroup_invocations() >= 256
         {
-            let pipeline =
-                ctx.pipeline("moe_router_topk_rows_e8_silu", SOURCE, MslVersion::V3_1)?;
+            let kernel = if logits.dtype() == DType::F32 {
+                "moe_router_topk_e8_silu"
+            } else {
+                "moe_router_topk_rows_e8_silu"
+            };
+            let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
             pass.dispatch_at(
                 &pipeline,
                 &[
@@ -806,7 +810,7 @@ fn down_combine_grid(name: &str, h: usize) -> Grid {
     Grid::Threadgroups { groups: (h / 2, 1, 1), threadgroup: (32 * sgs, 1, 1) }
 }
 
-/// Routes each BF16 `[m, E]` row into indices and F32 scores.
+/// Routes each BF16 (or Vulkan F32) `[m, E]` row into indices and F32 scores.
 pub fn moe_router_topk_rows(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -817,7 +821,12 @@ pub fn moe_router_topk_rows(
 ) -> Result<()> {
     ensure!(logits.shape().len() == 2, "logits must be [m, E]");
     let (m, e) = (logits.shape()[0], logits.shape()[1]);
-    ensure!(e <= MAX_E && logits.dtype() == DType::BF16, "logits must be BF16 [m, E]");
+    let bf16 = logits.dtype() == DType::BF16;
+    ensure!(
+        e <= MAX_E
+            && (bf16 || (cfg!(target_os = "linux") && logits.dtype() == DType::F32)),
+        "unsupported router logits"
+    );
     ensure!(
         indices.dtype() == DType::U32 && indices.numel().is_multiple_of(m),
         "indices must be U32 [m, k]"
@@ -828,7 +837,7 @@ pub fn moe_router_topk_rows(
         scores.numel() == m * k && scores.dtype() == DType::F32,
         "scores must be F32 [m, k]"
     );
-    let pipeline = ctx.pipeline(router_kernel(e, true)?, SOURCE, MslVersion::V3_1)?;
+    let pipeline = ctx.pipeline(router_kernel(e, bf16)?, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[logits.binding(), indices.binding(), scores.binding()],

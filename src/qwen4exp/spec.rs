@@ -273,13 +273,6 @@ pub(super) struct SpecAhead {
 }
 
 impl Qwen4ExpModel {
-    /// Whether the draft gate drops proposals ([`DRAFT_MIN_PROB`]): on lily's
-    /// own checkpoints and on non-matrix-unit G16 GGUF kernels, whose verify
-    /// passes compute every row bit-identically (the gate leaves greedy output
-    /// unchanged). Extends to `1 + drafts <= GEMV_MAX_ROWS_WIDE` (`drafts <= 7`)
-    /// when every trunk layer stays on exact-F32 `m = 1..=8` kernels
-    /// (`g16_wide_row_invariant`).
-    /// `LILY_DRAFT_GATE=force` overrides this check on Linux for benchmarking.
     /// Whether the draft gate drops proposals for the selected drafter
     /// (`use_dflash2 = true` for DFlash2 cumulative gating, `false` for `blk.40`
     /// MTP `DRAFT_MIN_PROB` gating).
@@ -288,27 +281,19 @@ impl Qwen4ExpModel {
         if std::env::var("LILY_DRAFT_GATE").is_ok_and(|v| v == "force") {
             return cfg!(target_os = "linux");
         }
-        if use_dflash2 {
-            let max_rows = if self.dflash2_wide_row_invariant
-                || self.config.gguf_down_cols.is_none()
-            {
-                crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
-            } else {
-                super::model::GATED_PREFILL_ROWS
-            };
-            return self.draft_gate
-                && drafts < max_rows
-                && (self.config.gguf_down_cols.is_none()
-                    || self.g16_row_invariant
-                    || self.dflash2_wide_row_invariant);
-        }
-        let max_rows = if self.g16_wide_row_invariant {
-            crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
+        // Gating changes the number of verified rows. Only trim where the
+        // trunk computes the same result at every possible shorter width.
+        let wide = if use_dflash2 {
+            self.wide_row_invariant || self.config.gguf_down_cols.is_none()
         } else {
-            super::model::GATED_PREFILL_ROWS
+            self.mtp_wide_row_invariant
         };
+        if wide {
+            return self.draft_gate
+                && drafts < crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE;
+        }
         self.draft_gate
-            && drafts < max_rows
+            && drafts < super::model::GATED_PREFILL_ROWS
             && (self.config.gguf_down_cols.is_none() || self.g16_row_invariant)
     }
 
@@ -386,7 +371,7 @@ impl Qwen4ExpModel {
         let capacity = s.prefill.as_ref().expect("prefill scratch just ensured");
         // The token-dependent inputs, ids and n-gram rows, are written before
         // the pass is encoded and committed whole.
-        let ps = capacity.chunk(&tokens)?;
+        let ps = capacity.chunk(&tokens)?.for_verify(s)?;
         let ple_w = self.weights.layers.iter().find_map(|l| l.ple.as_deref());
         mark("stage");
         if let (Some(w), Some(p), Some(pst)) = (ple_w, &ps.ple, &state.ple) {
@@ -733,7 +718,7 @@ impl Qwen4ExpModel {
             if idx > 0 && draft.is_done() {
                 break;
             }
-            let ps = capacity.rows(m)?;
+            let ps = capacity.rows(m)?.for_verify(s)?;
             let pass = self
                 .encode_batch(
                     ctx,

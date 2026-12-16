@@ -2890,6 +2890,7 @@ pub fn load(
         layers,
         mtp,
         dflash2: None,
+        loop_sidecar: None,
         vision,
         expert_cache,
         #[cfg(target_os = "linux")]

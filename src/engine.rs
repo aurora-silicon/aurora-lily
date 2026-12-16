@@ -201,6 +201,33 @@ pub trait DecodeStateApi: Sized {
     /// Copies the recurrent state at the current position. GPU idle.
     fn snapshot(&self, ctx: &MetalContext) -> Result<Self::Snapshot>;
 
+    /// The snapshot [`Self::snapshot`] would have taken at `pos`, a few
+    /// tokens behind the current position, made from what the state still
+    /// holds; `None` when it holds too little. `fed_from` is where the
+    /// caller began feeding this state: the position it was restored,
+    /// forked or created at, everything from there to the current position
+    /// fed since. The session cache takes a chat prompt's checkpoint where a
+    /// follow-up's re-rendered history leaves the prompt (the generation
+    /// header), without stopping the prefill there. The default, for state
+    /// that keeps no history (a recurrent state), is `None`. GPU idle.
+    fn snapshot_at(
+        &self,
+        ctx: &MetalContext,
+        pos: usize,
+        fed_from: usize,
+    ) -> Result<Option<Self::Snapshot>> {
+        let _ = (ctx, pos, fed_from);
+        Ok(None)
+    }
+
+    /// Whether [`Self::snapshot_at`] can return a snapshot at all. The
+    /// session cache decides where a prompt's checkpoint goes, and prunes
+    /// for it, before it takes the snapshot; a state that never takes one
+    /// back keeps its checkpoint at the prompt end.
+    fn can_snapshot_at(&self) -> bool {
+        false
+    }
+
     /// Rewinds to `snapshot`'s position: recurrent state from the snapshot,
     /// per-token caches kept (they are valid up to that position). GPU idle.
     fn restore(&mut self, ctx: &MetalContext, snapshot: &Self::Snapshot) -> Result<()>;
@@ -391,6 +418,9 @@ pub struct LoadOptions {
     /// (`--dflash2`; `LILY_DFLASH2` when `None`), replacing the checkpoint's
     /// built-in MTP head on Qwen4-35B-A3B.
     pub dflash2: Option<std::path::PathBuf>,
+    /// Optional Adaptive-Looped-Qwen4 core sidecar (`--loop-sidecar`;
+    /// `LILY_LOOP_SIDECAR` when `None`).
+    pub loop_sidecar: Option<crate::qwen4exp::loop_sidecar::LoopSidecarOptions>,
     /// Snapshots one server session may hold: its prompt checkpoints, plus
     /// its decode checkpoints when those are on. Gemma 4 fits the context
     /// of `memory_limit` around them; `None` (the bench, the tools) means
@@ -924,6 +954,30 @@ pub trait LanguageModel: Sized {
         false
     }
 
+    /// Whether [`Self::run_adaptive_decode_step`] drives single-token decode
+    /// with dynamic multi-pass early exit (disabling decode-ahead encoding).
+    fn uses_adaptive_decode(&self) -> bool {
+        false
+    }
+
+    /// Runs one adaptive multi-pass decode step (`prepare_step_inputs`, early
+    /// core pass(es) with host-checked exit condition, then coda + sampling
+    /// committed as the returned `PendingPass`, advancing `state` by 1).
+    /// Returns `Ok(None)` for models without adaptive decode.
+    #[allow(clippy::too_many_arguments)]
+    fn run_adaptive_decode_step<'a>(
+        &self,
+        _ctx: &'a MetalContext,
+        _state: &mut Self::State,
+        _scratch: &Self::Scratch,
+        _slot_in: usize,
+        _slot_out: usize,
+        _token: u32,
+        _draw: Draw<'_>,
+    ) -> Result<Option<PendingPass<'a>>> {
+        Ok(None)
+    }
+
     /// Like [`Self::encode_decode_step`], but meant to be committed right
     /// away: the pass parks on the GPU where it first reads what
     /// [`Self::prepare_step_inputs`] stages, until [`Self::release_parked`].
@@ -1078,6 +1132,18 @@ pub trait LanguageModel: Sized {
 
     // --- speculative decoding (models with a draft head) ------------------
 
+    /// Server cap when no `--mtp-drafts` was given. The model can choose
+    /// once it knows the resident weights and verification scratch budget.
+    fn default_mtp_drafts(&self, _ctx: &MetalContext) -> usize {
+        2
+    }
+
+    /// Require consecutive successful proposals before growing an expensive
+    /// serial draft chain beyond two tokens.
+    fn serial_draft_ramp(&self) -> bool {
+        false
+    }
+
     /// Draft tokens per step the model can propose; `0` when it has no draft
     /// head loaded, in which case the remaining methods are never called.
     fn max_drafts(&self) -> usize {
@@ -1095,6 +1161,14 @@ pub trait LanguageModel: Sized {
     /// Whether [`Self::set_copy_draft_dists`] can populate point-mass draft
     /// distributions (`q(d) = 1.0`) for exact sampled `ContextCopy`.
     fn supports_sampled_copy(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Self::verify`] with no drafts and `next_drafts == 0` runs a
+    /// plain one-row step that keeps the drafter's context as a drafting step
+    /// does, so that `AdaptiveDepth` may choose depth 0 where drafting costs
+    /// more than it gains ([`crate::spec_control::AdaptiveDepth::with_plain_steps`]).
+    fn verifies_plain_steps(&self) -> bool {
         false
     }
 

@@ -11,6 +11,14 @@ Linux/Vulkan backend:
   `ple_dim=256`, 18 trailing shared-KV layers over 24 KV-owning layers, 128K
   context, optional `gemma4v` vision tower with `head_dim=64` + `gemma4a`
   Conformer audio tower).
+- **Gemma 4 E2B** (served as `gemma-4-e2b`; dense 35 layers, Per-Layer
+  Embeddings with `ple_dim=256`, 20 trailing shared-KV layers over 15
+  KV-owning layers, one KV head, 128K context). Its `feed_forward_length` is a list, one MLP width a layer:
+  6144 in the KV-owning layers, 12288 in the shared-KV ones. Text only so
+  far: on unsloth's Q4_K_M, against llama.cpp on the same file and tokens
+  (600 tokens of human text continued in a model turn), mean NLL 3.025
+  (llama.cpp 3.024), KL divergence 0.011, 95% top-1 agreement (M5,
+  2026-12-13); the vision and audio towers are not checked.
 
 The implementation follows llama.cpp's (MIT, credited in `NOTICE`), which is
 also the reference lily's results are checked against.
@@ -96,7 +104,13 @@ the weights are mapped read-only from the page cache.
 - `--mtp-drafts N` (N <= 3): speculative decoding with Gemma's draft model,
   the `gemma4-assistant` GGUF lily looks for beside the model
   (`mtp-gemma-4-26B-A4B-it.gguf` from the same repository, Q8_0, 0.45 GB, or
-  ggml-org's `mtp-gemma-4-26B-A4B-it-Q4_0.gguf`, 0.24 GB). Drafts are greedy
+  ggml-org's `mtp-gemma-4-26B-A4B-it-Q4_0.gguf`, 0.24 GB; for E4B,
+  `mtp-gemma-4-E4B-it.gguf`, Q8_0, 0.08 GB). A draft model may have fewer
+  query heads than the target as long as each K/V head it reads gets an even
+  number of them (E4B's has 4 over the target's 2; the target has 8). Beside
+  E4B Q4_K_M, the default two drafts made served greedy decode 32.8% faster
+  on a MacBook Air M5 (37.6 to 49.9 tok/s, the geometric mean of seven
+  requests; three drafts: 30.9%; 2026-12-12). Drafts are greedy
   and proposed while the draft model's probability of them is at least 0.3;
   the verify pass draws under the request's sampler. The default is on;
   on 16 GB the Q4_0 draft model costs 15K tokens of context (22.7K to 7.9K),
@@ -135,7 +149,15 @@ GEMV and GEMM of `kernels/glm53` with Gemma's block types added.
 A decode step is one pass: GGUF GEMVs for the projections, per-head norms
 and RoPE with the K/V store, attention over 256-key chunks (two query heads
 a subgroup, four keys a step), the router, the routed experts (a subgroup a
-row), and row kernels that fuse the norms around each sublayer. A prompt
+row), and row kernels that fuse the norms around each sublayer. In a MoE checkpoint
+whose projections are Q5_K, on a GPU outside the G16 kernel set (M1 to M4,
+G13 to G16, keep `gemv_g16.comp`), the projections of a step or a verify
+pass of up to eight rows take their activations as int8 (`gemma4_q8x.comp`)
+and multiply in integers, two byte products a 32-bit multiply: the same
+results bit for bit as a multiply a byte, its three-row dispatches (the
+verify pass of two drafts) in 30% less time and served decode with two
+drafts 6.8% faster (geometric mean of seven requests, 55.2 to 59.0 tok/s;
+8.9% with a fixed draft depth; UD-IQ2_M on a MacBook Air M5, 2026-12-12). A prompt
 runs in passes of up to 1024 rows: bfloat-input GEMMs on the matrix units,
 the routed experts grouped by expert on the matrix units, and flash
 attention on the matrix units (`gemma4_attn.comp`: 16 rows of a KV head's

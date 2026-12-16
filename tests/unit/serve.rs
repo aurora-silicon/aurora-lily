@@ -541,6 +541,7 @@ fn warm_up_on_load_and_reload() {
         ngram_checkpoint: None,
         mmproj: None,
         dflash2: None,
+        loop_sidecar: None,
         session_checkpoints: None,
     };
     for round in ["load", "reload"] {

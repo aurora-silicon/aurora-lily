@@ -233,11 +233,12 @@ struct Cli {
     #[arg(long)]
     ngram_lock: bool,
 
-    /// Draft tokens per step for speculative decoding (applies to the
-    /// checkpoint's built-in MTP head or to `--dflash2` when loaded); 0 turns
-    /// speculative drafting off.
-    #[arg(long, default_value_t = 2)]
-    mtp_drafts: usize,
+    /// Maximum speculative drafts per step (native MTP or --dflash2).
+    /// Zero disables drafting. Linux automatically adapts up to 7 on
+    /// compatible fully resident Qwen4-35B-A3B Q8 GGUF and Qwen3.8-Flash-Next
+    /// affine Q4 models with Q8 KV, wide verification and matrix kernels.
+    #[arg(long)]
+    mtp_drafts: Option<usize>,
 
     /// Optional DFlash / DFlash2 parallel block-diffusion draft checkpoint
     /// directory (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`,
@@ -249,6 +250,30 @@ struct Cli {
     /// to save memory). Disables disk-tier persistence and continuous batching.
     #[arg(long)]
     dflash2: Option<PathBuf>,
+
+    /// Optional Adaptive-Looped-Qwen4 sidecar (`loop_sidecar.safetensors` or
+    /// directory containing it; default: `LILY_LOOP_SIDECAR`). Enables looped
+    /// core execution with `commit_p1` KV/GDN cache semantics and defaults to
+    /// adaptive early-exit (`T=3`) with `--mtp-drafts 0`.
+    #[arg(long)]
+    loop_sidecar: Option<PathBuf>,
+
+    /// Override total loop passes `T` (`1..=4`) when `--loop-sidecar` is set.
+    #[arg(long)]
+    loop_passes: Option<usize>,
+
+    /// Enable 4-stream HC syndrome adaptive early-exit when `--loop-sidecar`
+    /// runs with `T=3` (default: `true`).
+    #[arg(long)]
+    loop_adaptive: Option<bool>,
+
+    /// Override pass-1 adaptive early-exit syndrome threshold `tau_p1`.
+    #[arg(long)]
+    loop_tau_p1: Option<f32>,
+
+    /// Override pass-2 adaptive early-exit syndrome threshold `tau_p2`.
+    #[arg(long)]
+    loop_tau_p2: Option<f32>,
 
     /// The most memory lily should take, in GB (default: what the machine
     /// leaves after a reserve of 12 GB, or a sixth of memory, for the OS,
@@ -511,6 +536,13 @@ fn run() -> Result<()> {
         ngram_lock: cli.ngram_lock,
         mtp_drafts: cli.mtp_drafts,
         dflash2: cli.dflash2,
+        loop_sidecar: lily::qwen4exp::loop_sidecar::LoopSidecarOptions::from_cli_and_env(
+            cli.loop_sidecar,
+            cli.loop_passes,
+            cli.loop_adaptive,
+            cli.loop_tau_p1,
+            cli.loop_tau_p2,
+        )?,
         memory_limit: lily::engine::memory_limit_bytes(
             cli.memory_limit_gb,
             cli.memory_gb,
@@ -563,6 +595,18 @@ fn run() -> Result<()> {
 mod tests {
     use super::*;
     use lily::kernels::attention::KvFormat;
+
+    #[test]
+    fn mtp_drafts_distinguishes_auto_from_an_explicit_cap() {
+        let cli = Cli::try_parse_from(["lily", "--model", "m"]).expect("parse");
+        assert_eq!(cli.mtp_drafts, None);
+        for cap in ["0", "1", "2", "3", "5", "7"] {
+            let cli =
+                Cli::try_parse_from(["lily", "--model", "m", "--mtp-drafts", cap])
+                    .expect("parse");
+            assert_eq!(cli.mtp_drafts, Some(cap.parse().expect("cap")));
+        }
+    }
 
     /// `--kv-cache` and `--max-batch` stay unset unless given, so the server
     /// tells an explicit value (which may refuse to start) from the default.

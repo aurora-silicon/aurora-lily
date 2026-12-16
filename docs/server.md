@@ -383,6 +383,65 @@ each request allocates (other sessions spill to the disk tier first). The n-gram
 the GPU allocated, cannot hold the table and a 12 GB reserve; `--ngram-lock`
 preloads regardless.
 
+### Speculative depth
+
+On Linux, fully resident Qwen4-35B-A3B GGUF with Q8_0 routed experts,
+Q8 KV, compatible 16×16 matrix kernels and a wide verification window
+(at least 48 GiB of GPU working set) can use up to seven neural drafts.
+Native MTP starts each request at three and adjusts between one and seven
+using recent acceptance and measured step times. Two consecutive misses
+halve the depth. Long runs of accepted drafts let it try wider steps.
+The confidence gate can shorten an individual chain before verification.
+These wider defaults require the trunk to support the same calculations
+at every verification width from one to eight rows.
+
+On Linux, fully resident Qwen3.8-Flash-Next with 48 layers, affine Q4
+experts (group size 64), compatible Q8 hyper-connection weights, Q8 KV
+and matrix units can also use up to seven drafts. Native MTP starts at
+two, grows beyond two after consecutive fully accepted chains and returns
+to two when a longer step rejects a proposal. The controller judges the
+chain it just verified, even if it has already requested a longer one.
+This also applies when DFlash2 hands off to native MTP.
+
+If you supply a DFlash2 checkpoint and both heads fit, DFlash2 can trim
+its proposals using confidence within the same ceiling, limited by its
+block size. Past its sliding window, low acceptance triggers a timed
+probe of native MTP. DFlash2 stays opt-in because it disables continuous
+batching and disk persistence.
+
+On Qwen4-35B-A3B, `--loop-sidecar <path>` (`LILY_LOOP_SIDECAR`;
+[qwen4-35b-a3b.md](qwen4-35b-a3b.md)) loads an Adaptive-Looped-Qwen4 core
+sidecar (`--loop-passes`, `--loop-adaptive`, `--loop-tau-p1`, `--loop-tau-p2`),
+defaults `--mtp-drafts` to `0`, disables continuous batching, and isolates
+disk-tier sessions by sidecar identity.
+
+An explicit `--mtp-drafts` sets the ceiling. Use `--mtp-drafts 0` to turn
+drafting off. With `LILY_ADAPTIVE_DEPTH=0`, the default remains three for
+native Qwen4 GGUF and two for Flash Q4 and DFlash2. `LILY_DRAFT_GATE=0`
+disables confidence trimming and keeps the Flash Q4 and DFlash2 defaults
+at two. Memory-limited loads and other models default to two.
+
+ContextCopy can propose longer verbatim matches within the verification
+window. On the seven-draft Flash Q4 path, the pending token and up to
+seven proposals fit the same eight-row fused calculation. Lowering the
+ceiling to two also limits copies to two on this path. This can slow long
+verbatim runs. Explicit ceilings above seven can switch to a different
+reduction and change greedy output.
+
+Where the model's verify pass can take a step without drafts and keep the
+drafter's context (Inkling 2 with DSpark), the adaptive depth can also drop
+to zero: plain one-row steps, when the measured step times say drafting at
+the current acceptance emits fewer tokens per second, both by the depth
+choice's acceptance estimate and by a slower one. A plain step measures no
+acceptance, so after 16 plain steps it drafts again for four steps; each
+such probe that ends back at zero doubles the interval, up to 64 steps. On
+a base M5 MacBook Air with Inkling 2 Mini, served steps took 32.4 ms plain,
+47.5 ms with one draft and 57.7 ms with two (2026-12-14), so one draft
+loses below an acceptance of about 0.47. Where an extra verify row costs
+little, a plain step can win only a near-tie within the timing noise. Plain
+steps need a ceiling of two drafts or more: at `--mtp-drafts 1` the depth
+does not adapt.
+
 ## Thinking
 
 Thinking is on by default. `reasoning_effort` (`none`, `low`, `medium`,

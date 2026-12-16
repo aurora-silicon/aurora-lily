@@ -61,6 +61,86 @@ fn run(
     Ok((g.tokens, g.drafted, g.accepted))
 }
 
+/// Compare each verify width against the single-token trunk.
+/// The generated prefix crosses both the single/split and dense/sparse
+/// attention boundaries. A mismatch on an accepted row can first appear
+/// several tokens later after rollback.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires resident LILY_QWEN4_GGUF Q8_K_XL, Q8 KV, 48 GiB GPU working set, matrix units and adaptive depth"]
+fn qwen4_gguf_greedy_verify_matches_plain_decode() -> Result<()> {
+    let path = std::env::var("LILY_QWEN4_GGUF")?;
+    let dir = Path::new(&path);
+    let ctx = MetalContext::new()?;
+    assert!(ctx.matrix_units());
+    let model = <Qwen4ExpModel as LanguageModel>::load(
+        &ctx,
+        dir,
+        &LoadOptions { mtp_drafts: 2, ..LoadOptions::default() },
+    )?;
+    let cap = model.default_mtp_drafts(&ctx);
+    assert_eq!(cap, 7);
+    assert!(model.max_drafts() >= cap);
+    let generator = Generator::from_model_dir(dir)?;
+    let text = generator.tokenizer().encode(include_str!("../README.md"))?;
+    let vocab = model.vocab_size() as u32;
+    let synthetic: Vec<_> =
+        (0..512u32).map(|i| i.wrapping_mul(2_654_435_761) % vocab).collect();
+    let params = SamplingParams::greedy();
+    for input in
+        [&synthetic[..], &text[..128], &text[..253], &text[..2048], &text[..4096]]
+    {
+        let (plain, _, _) = run(&ctx, &model, &generator, input, &params, 0, 32)?;
+        for drafts in [3, 5, cap] {
+            let (tokens, proposed, _) =
+                run(&ctx, &model, &generator, input, &params, drafts, 32)?;
+            assert!(proposed > 0, "no drafts were proposed");
+            assert_eq!(tokens, plain, "prompt={} drafts={drafts}", input.len());
+        }
+    }
+    Ok(())
+}
+
+/// On the resident affine Q4 checkpoint, startup reserves enough room
+/// for wide verification even with the conservative loader hint. Compare
+/// dynamic caps against the existing two-draft path, including near the
+/// dense-to-sparse attention boundary.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires resident 48-layer LILY_MODEL_DIR_FLASH Q4, matrix units and Q8 KV"]
+fn flash_next_wide_agrees_with_short_verification() -> Result<()> {
+    let path = model_dir()?;
+    let dir = Path::new(&path);
+    let ctx = MetalContext::new()?;
+    let model = <Qwen4ExpModel as LanguageModel>::load(
+        &ctx,
+        dir,
+        &LoadOptions {
+            mtp_drafts: 2,
+            kv_format: lily::kernels::attention::KvFormat::Q8,
+            ..LoadOptions::default()
+        },
+    )?;
+    let cap = model.default_mtp_drafts(&ctx);
+    assert_eq!(cap, 7);
+    assert_eq!(model.max_copy_drafts(), cap);
+    assert!(model.max_drafts() >= cap);
+    let generator = Generator::from_model_dir(dir)?;
+    let text = generator.tokenizer().encode(include_str!("../README.md"))?;
+    let params = SamplingParams::greedy();
+    for len in [128, 1024, 2048, 4096] {
+        let input = &text[..len];
+        let (reference, _, _) = run(&ctx, &model, &generator, input, &params, 2, 96)?;
+        for drafts in [4, 5, cap] {
+            let (tokens, proposed, _) =
+                run(&ctx, &model, &generator, input, &params, drafts, 96)?;
+            assert!(proposed > 0);
+            assert!(tokens == reference, "different greedy tokens at {len}/{drafts}");
+        }
+    }
+    Ok(())
+}
+
 /// Every draft count yields the same tokens (each emitted token is the
 /// trunk's own draw for its prefix; drafts only decide how many rows a pass
 /// confirms), under greedy and under seeded sampling. Seeded sampling runs

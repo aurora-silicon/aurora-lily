@@ -40,7 +40,7 @@ use super::{
     Collected, Engine, Job, Sink, call_id, chunk, describe_reuse, error_json, now,
     print_kernel_profile, response_id, text_chunk, user_turn_opener,
 };
-use crate::engine::{DecodeStateApi, LanguageModel};
+use crate::engine::{DecodeStateApi, LanguageModel, SnapshotApi};
 use crate::generate::{FinishReason, Generator};
 use crate::qwen4exp::{ImageEmbeds, VisionInput, positions_for_prompt};
 use crate::stats::{Counters, TaskMemory, VmCounters};
@@ -195,6 +195,31 @@ pub(super) fn describe_store<M: LanguageModel>(sessions: &SessionStore<M>) -> St
         sessions.budget_bytes(),
         sessions.disk().map(|d| (d.len(), d.used_bytes())),
     )
+}
+
+/// Where an `n`-token chat prompt's checkpoint goes when it is not the
+/// prompt end: the generation header, `reply_suffix` tokens before the end
+/// ([`crate::tokenizer::ChatPrompt::reply_suffix`]). A chat template that
+/// opens the reply with text its history never repeats (Gemma 4 without
+/// thinking: an empty thought channel after `<|turn>model`) makes every
+/// follow-up leave the prompt there, before the last token: a checkpoint at
+/// the prompt end would never be resumed, and the follow-up would prefill
+/// the whole conversation again. The state takes the snapshot back from
+/// what it still holds, so only a state that can (`can_snapshot_at`), and
+/// only a header this request fed (at or past `reused`, where it resumed,
+/// and never position 0) that lies past every image (`last_image_end`). A
+/// repeat of the prompt then feeds the header's few tokens again. `None`
+/// keeps the checkpoint at the prompt end.
+fn header_checkpoint(
+    n: usize,
+    reply_suffix: usize,
+    reused: usize,
+    last_image_end: usize,
+    can_snapshot_at: bool,
+) -> Option<usize> {
+    n.checked_sub(reply_suffix).filter(|&r| {
+        can_snapshot_at && reply_suffix > 1 && r >= reused.max(1) && r >= last_image_end
+    })
 }
 
 fn from_disk(from_disk: Option<Duration>) -> String {
@@ -901,12 +926,36 @@ impl<M: LanguageModel> Engine<M> {
         drop(embeds);
         drop(encoded);
         let checkpoint_started = Instant::now();
+        // The checkpoint goes to the generation header when follow-ups
+        // leave the prompt there (`header_checkpoint`).
+        let header = header_checkpoint(
+            n,
+            p.reply_suffix,
+            reused,
+            images.iter().map(|i| i.end()).max().unwrap_or(0),
+            session.state.can_snapshot_at(),
+        );
         // What the release would prune goes first: the request never holds
         // more snapshots than the store keeps.
-        if session.prepare_prompt_checkpoint(self.sessions.max_checkpoints()) {
-            let snapshot = session.state.snapshot(&self.ctx)?;
+        let max_checkpoints = self.sessions.max_checkpoints();
+        let answer_start = if session
+            .prepare_prompt_checkpoint(max_checkpoints, header.unwrap_or(n - 1))
+        {
+            let at_header = match header {
+                Some(r) => session.state.snapshot_at(&self.ctx, r, reused)?,
+                None => None,
+            };
+            let snapshot = match at_header {
+                Some(snapshot) => snapshot,
+                None => session.state.snapshot(&self.ctx)?,
+            };
+            let at = snapshot.pos();
             session.add_checkpoint(snapshot);
-        }
+            at
+        } else {
+            header.unwrap_or(n - 1)
+        };
+        session.set_answer_start(answer_start);
         let checkpoint_secs = checkpoint_started.elapsed().as_secs_f64();
         let prefix_secs = started.elapsed().as_secs_f64();
         let counters_prefill = crate::stats::counters();
@@ -920,11 +969,14 @@ impl<M: LanguageModel> Engine<M> {
         // short fork inside one conversation (a re-rendered tool call, a
         // re-tokenized answer) is exactly what this line should surface.
         // An ordinary hit (`agreement == reused`) diverges too, at the user's
-        // message, and says nothing worth a line of prompt text in the log.
+        // message, and says nothing worth a line of prompt text in the log;
+        // nor does a hit at a generation header, which the follow-up renders
+        // anew by design (`Acquired::in_reply_header`).
         if min_tokens > 0
             && agreement >= min_tokens
             && agreement > reused
             && agreement < n - 1
+            && !acquired.in_reply_header
         {
             let tokenizer = generator.tokenizer();
             let text = |ids: &[u32]| {

@@ -143,7 +143,19 @@ loading `UD-IQ1_M` (10.81 GB) with
 `echo 84 | sudo tee /sys/class/drm/card*/device/gpu_mem_limit_pct` (or
 persistently via `options aurora mem_limit_pct=84 client_mem_limit_pct=84` in
 `/etc/modprobe.d/`); if an allocation hits that cap, lily prints the exact
-sysfs path in the error message.
+sysfs path in the error message. On G17 (M5) kernels with idle VM reclaim
+(Borealis then exposes `VK_EXT_pageable_device_local_memory`, and
+`held_limit` in `gpu_memory` is nonzero) the same 50% cap bounds only memory
+reclaim cannot release, such as the GGUF pages lily imports from the page
+cache, not GPU memory. When Borealis also reports a heap budget above the cap
+(`heap_memory_percent=0.84`), the automatic limit leaves it out, lily imports
+up to the cap less 384 MiB and reads the rest of the file into GPU memory:
+22.3 GiB instead of 14.5 GiB on a 32 GB M5, all experts resident with
+`UD-IQ4_XS`. The stock driver admits half of RAM, so there the cap still
+applies, as it does on GPUs without idle reclaim. Borealis's budget follows
+free memory: at 0.84 it is above the cap only while more than about 70% of
+RAM is available on a 32 GB Mac (about 75% on 16 GB), and on a busier desktop
+the limit stays at the cap.
 
 ### Vision (`mmproj`)
 
@@ -154,6 +166,43 @@ same folder as the model GGUF or in its parent directory (matching Unsloth's rep
 layout) and lily loads it automatically (preferring `BF16 > F16 > F32`), or pass
 `--mmproj <PATH>` explicitly. Pass `--vision off` to skip loading the vision
 tower and reclaim 0.90 GB of GPU memory on tight tiers.
+
+### Adaptive-Looped-Qwen4 sidecar
+
+lily supports the [`rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`](https://huggingface.co/rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B)
+looped-core sidecar (`loop_sidecar.safetensors` + `loop_sidecar.json`, ~24.9 MiB)
+on top of any standard Qwen4-35B-A3B GGUF without re-quantizing or modifying
+the base weights (`src/qwen4exp/loop_sidecar.rs`, `src/kernels/loop_sidecar.rs`,
+`src/kernels/vulkan/loop_sidecar.comp`, `src/kernels/metal/loop_sidecar.metal`):
+
+- **Execution model**: shares the frozen base weights across `T` passes over
+  the core block (`L12..L28`), injecting `WorkspaceEntry` at core entry (`L12`)
+  and `CrossPassMixer` before `L15, L19, L23, L27` on passes `p >= 1`. KV and
+  GDN states follow `commit_p1`: pass 0 writes the permanent cache and state,
+  extra passes run against the pre-core GDN state, and the pass-0 caches/state
+  are restored before the coda (`L28..L39`).
+- **Adaptive early-exit**: at `T = 3` (the default), the 4-stream
+  hyper-connection unit-residual syndrome at `L27` selects per token whether to
+  exit after pass 1 (`syn1 <= tau_p1`), pass 2 (`syn2 <= tau_p2`), or run pass
+  3. Decode exits early without running skipped passes; prefill selects per-row
+  outputs across the chunk.
+- **Flags and env vars**: pass `--loop-sidecar <FILE_OR_DIR>` (or
+  `LILY_LOOP_SIDECAR`), with optional `--loop-passes <1..=4>`
+  (`LILY_LOOP_PASSES`), `--loop-adaptive <true|false>` (`LILY_LOOP_ADAPTIVE`),
+  `--loop-tau-p1 <F32>` (`LILY_LOOP_TAU_P1`), and `--loop-tau-p2 <F32>`
+  (`LILY_LOOP_TAU_P2`). `lily-bench` also accepts `--loop-sidecar`,
+  `--loop-passes`, and `--loop-adaptive`.
+- **Defaults and isolation**: enabling a sidecar defaults `--mtp-drafts` to `0`
+  (plain decode, no speculative drafting), disables continuous batching
+  (single-request decode), disables ANE prefill offload, and folds the sidecar
+  header hash and loop parameters into the checkpoint identity so disk-tier
+  prefix caches stay isolated from plain Qwen4 sessions.
+
+```sh
+./target/release/lily \
+  --model ~/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --loop-sidecar ~/models/Adaptive-Looped-Qwen4-35B-A3B/loop_sidecar.safetensors
+```
 
 ## Loader notes
 

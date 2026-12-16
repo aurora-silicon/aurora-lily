@@ -2277,6 +2277,11 @@ fn gemv_sets_match_single_gemvs() {
             .zip(rows)
             .map(|(raw, r)| QWeight::from_bytes(&ctx, raw, ty, cols, r).unwrap())
             .collect();
+        let cpus: Vec<r::Mat> = raws
+            .iter()
+            .zip(rows)
+            .map(|(raw, r)| mat(ty, raw, r, cols))
+            .collect();
         for m in [1, 3] {
             let x = f32s(&mut rng, m * cols, -1.0, 1.0);
             let tx = tensor(&ctx, &x);
@@ -2290,9 +2295,63 @@ fn gemv_sets_match_single_gemvs() {
                     gemv(&ctx, p, w, &tx, y, m).unwrap();
                 }
             });
-            for (a, b) in ys.iter().zip(&singles) {
-                assert_eq!(a.to_f32().unwrap(), b.to_f32().unwrap(), "{ty:?} m={m}");
+            for ((a, b), cpu) in ys.iter().zip(&singles).zip(&cpus) {
+                let a = a.to_f32().unwrap();
+                let b = b.to_f32().unwrap();
+                let expected: Vec<f32> =
+                    (0..m).flat_map(|i| cpu.mv(&x[i * cols..(i + 1) * cols])).collect();
+                assert_close(&a, &expected, 1e-4, 1e-4);
+                assert_close(&b, &expected, 1e-4, 1e-4);
+                if ty == GgmlType::Bf16 {
+                    // Single-set narrow BF16 (rows <= 256, m <= 8) takes
+                    // glm53_gemv_bf16_narrow (3 subgroups/row summed in shared
+                    // memory), whereas gemv_sets takes glm53_gemv_bf16_m* (1
+                    // subgroup/row). Both reduce the same BF16*f32 products in
+                    // different f32 orders, so they can differ by a few ULPs.
+                    assert_close(&a, &b, 1e-5, 1e-5);
+                } else {
+                    assert_eq!(a, b, "{ty:?} m={m}");
+                }
             }
+        }
+    }
+
+    // Above the narrow BF16 threshold (rows > 256, total_rows < 1024), both
+    // gemv_sets and single gemv dispatch the same kernel and reduction order.
+    let wide_rows = [264usize, 300];
+    let wide_raws: Vec<Vec<u8>> = wide_rows
+        .iter()
+        .map(|&r| random_blocks(&mut rng, GgmlType::Bf16, r * cols))
+        .collect();
+    let wide_ws: Vec<QWeight> = wide_raws
+        .iter()
+        .zip(wide_rows)
+        .map(|(raw, r)| QWeight::from_bytes(&ctx, raw, GgmlType::Bf16, cols, r).unwrap())
+        .collect();
+    let wide_cpus: Vec<r::Mat> = wide_raws
+        .iter()
+        .zip(wide_rows)
+        .map(|(raw, r)| mat(GgmlType::Bf16, raw, r, cols))
+        .collect();
+    for m in [1, 3] {
+        let x = f32s(&mut rng, m * cols, -1.0, 1.0);
+        let tx = tensor(&ctx, &x);
+        let ys: Vec<Tensor> = wide_rows.iter().map(|&r| zeros(&ctx, m * r)).collect();
+        let singles: Vec<Tensor> = wide_rows.iter().map(|&r| zeros(&ctx, m * r)).collect();
+        let sets: Vec<(&QWeight, &Tensor)> = wide_ws.iter().zip(&ys).collect();
+        run(&ctx, |p| {
+            gemv_sets(&ctx, p, &sets, &tx, m).unwrap();
+            for (w, y) in wide_ws.iter().zip(&singles) {
+                gemv(&ctx, p, w, &tx, y, m).unwrap();
+            }
+        });
+        for ((a, b), cpu) in ys.iter().zip(&singles).zip(&wide_cpus) {
+            let a = a.to_f32().unwrap();
+            let b = b.to_f32().unwrap();
+            let expected: Vec<f32> =
+                (0..m).flat_map(|i| cpu.mv(&x[i * cols..(i + 1) * cols])).collect();
+            assert_close(&a, &expected, 1e-4, 1e-4);
+            assert_eq!(a, b, "wide Bf16 m={m}");
         }
     }
 }

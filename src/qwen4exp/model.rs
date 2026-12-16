@@ -44,6 +44,7 @@ use crate::kernels::hc::{
     hc_mix_bf16, hc_read_down_q8, hc_read_down_q8_rows, hc_read_up_mix_q8,
     hc_read_up_mix_q8_rows, rmsnorm_grouped_bf16, silu_scaled_bf16,
 };
+use crate::kernels::loop_sidecar::{loop_hc_syndrome, loop_select_rows};
 use crate::kernels::moe::ROUTER_MAX_K;
 use crate::kernels::norm::rmsnorm_bf16;
 use crate::kernels::ple;
@@ -350,8 +351,10 @@ pub struct Qwen4ExpModel {
     /// ([`Self::set_draft_policy`] for tests).
     pub(super) draft_narrow: bool,
     pub(super) draft_gate: bool,
-    /// Maximum neural MTP draft tokens chained per step (`0` without MTP,
-    /// default `3`, up to [`MAX_DRAFTS`] when requested).
+    /// Server cap chosen after the weights and verify window are known.
+    #[cfg(target_os = "linux")]
+    default_drafts: usize,
+    /// Maximum neural chain supported, independent of a lower request cap.
     pub(super) spec_max_drafts: usize,
     /// Maximum total draft tokens a single `verify` pass and `SpecScratch`
     /// support (`>= spec_max_drafts`; widens to [`MAX_DRAFTS`] = 15 on
@@ -362,13 +365,13 @@ pub struct Qwen4ExpModel {
     /// row-count invariant (non-matrix-unit G16 kernels), allowing the draft
     /// gate to trim low-confidence proposals without changing greedy outputs.
     pub(super) g16_row_invariant: bool,
-    /// Whether every trunk layer also stays on bit-exact `m = 1..=8` G16
-    /// kernels (allowing automatic draft gating up to 7 drafts).
-    pub(super) g16_wide_row_invariant: bool,
+    /// Whether native MTP may use the wide confidence gate. Matrix kernels
+    /// opt in only for compatible resident layouts after loading.
+    pub(super) mtp_wide_row_invariant: bool,
     /// Whether every trunk layer stays on exact-F32 `m = 1..=8` G16 verify
     /// kernels even on matrix-unit GPUs (M5 Max), allowing row-invariant
     /// DFlash2 confidence gating up to 7 drafts.
-    pub(super) dflash2_wide_row_invariant: bool,
+    pub(super) wide_row_invariant: bool,
     /// The attention K/V caches' element format (`--kv-cache`); states and
     /// scratch made after [`Self::set_kv_format`] follow it.
     kv_format: KvFormat,
@@ -1111,9 +1114,9 @@ impl PleScratch {
 
 /// Hyper-connection read intermediates for `rows` tokens. The fused decode
 /// read (`hc_read_decode`) only touches `down`, `inj`, `inv_rms` and
-/// `mixed`; the fused small-batch read (`hc_read_batched`, up to
-/// `HC_FUSED_MAX_ROWS` rows) also writes `act`; the unfused batched read of
-/// larger chunks writes every buffer.
+/// `mixed`. The fused small-batch read also writes `act`, including for
+/// up to eight rows of compatible Vulkan verification. The unfused batched
+/// read writes every buffer.
 pub(super) struct HcScratch {
     /// `[rows, G*H]` normed streams.
     pub(super) hn: Tensor,
@@ -1213,6 +1216,8 @@ pub struct Scratch {
     pub(super) spec: Option<SpecScratch>,
     /// DFlash2 parallel block-diffusion drafter scratch.
     pub(super) dflash2: Option<super::dflash2::DFlash2Scratch>,
+    /// Adaptive-Looped-Qwen4 decode-side scratch (`m = 1`).
+    pub(super) loop_decode: Option<super::loop_sidecar::LoopDecodeScratch>,
     /// Handshake for passes committed ahead of their host inputs.
     pub(super) sync: StepSync,
     /// The vision tower's intermediates, allocated by the first image and
@@ -1326,6 +1331,9 @@ pub(super) struct TrunkLog {
 /// What a verify pass records so a draft pass can roll the recurrent state
 /// back to the accepted prefix, plus the draft head's small buffers.
 pub(super) struct SpecScratch {
+    // The GGUF decode path projects both gates into F32. Preserve that
+    // precision during verification without widening the prompt scratch.
+    verify_gates: Option<(Tensor, Tensor)>,
     /// Per GDN layer: F32 `[MAX_DRAFTS, H, 128, 128]`, the state after each
     /// verified row but the last.
     pub(super) mid: Vec<Tensor>,
@@ -1394,6 +1402,14 @@ impl SpecScratch {
             .count();
         let rows = max_drafts + 1;
         Ok(Self {
+            verify_gates: if cfg!(target_os = "linux") && cfg.gguf_down_cols.is_some() {
+                Some((
+                    Tensor::zeros(ctx, &[rows, cfg.num_experts], DType::F32)?,
+                    Tensor::zeros(ctx, &[rows], DType::F32)?,
+                ))
+            } else {
+                None
+            },
             mid: (0..gdn_layers)
                 .map(|_| {
                     Tensor::zeros(
@@ -1487,6 +1503,7 @@ impl<'t> AttnPos<'t> {
 /// Batched prefill intermediates at a capacity that only grows; each chunk
 /// uses exact row-prefix views.
 pub(super) struct PrefillScratch {
+    verify: bool,
     pub(super) m: usize,
     pub(super) ids: Tensor,
     x: Tensor,
@@ -1537,6 +1554,8 @@ pub(super) struct PrefillScratch {
     /// The paged token embedding (`super::embed`): [`Self::chunk`] stages a
     /// chunk's rows into `x` from it.
     embed: Option<std::sync::Arc<super::embed::PagedEmbed>>,
+    /// Adaptive-Looped-Qwen4 prefill/verify scratch (`m <= prefill_chunk`).
+    pub(super) loop_prefill: Option<super::loop_sidecar::LoopPrefillScratch>,
 }
 
 struct GdnStageScratch {
@@ -1613,6 +1632,7 @@ impl PrefillScratch {
         with_mtp: bool,
         kv_format: KvFormat,
         embed: Option<std::sync::Arc<super::embed::PagedEmbed>>,
+        loop_sidecar: Option<&super::loop_sidecar::LoopSidecarWeights>,
     ) -> Result<Self> {
         ensure!(capacity > 0, "prefill scratch capacity must be nonzero");
         let m = capacity;
@@ -1627,6 +1647,7 @@ impl PrefillScratch {
         let nh = cfg.indexer.n_heads;
         let bf = DType::BF16;
         Ok(Self {
+            verify: false,
             m,
             ids: Tensor::zeros(ctx, &[m], DType::U32)?,
             x: Tensor::zeros(ctx, &[m, h], bf)?,
@@ -1678,15 +1699,17 @@ impl PrefillScratch {
             #[cfg(target_os = "linux")]
             attn_rows_split: Tensor::zeros(
                 ctx,
-                &[if ctx.matrix_units() {
-                    sdpa_rows_split_scratch_numel(
+                &[if kv_format == KvFormat::Q8 {
+                    // Q8 verification uses decode's 64-key splits, which
+                    // also cover the prefill kernel's 128-key tiles.
+                    sdpa_rows_split_q8_scratch_numel(
                         m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
                         nq,
                         hd,
                         cfg.indexer.dense_limit() + SDPA_ROWS_SPLIT_MAX_ROWS,
                     )
-                } else if kv_format == KvFormat::Q8 {
-                    sdpa_rows_split_q8_scratch_numel(
+                } else if ctx.matrix_units() {
+                    sdpa_rows_split_scratch_numel(
                         m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
                         nq,
                         hd,
@@ -1715,6 +1738,10 @@ impl PrefillScratch {
                 }
             },
             embed,
+            loop_prefill: loop_sidecar
+                .filter(|sc| sc.num_passes > 1)
+                .map(|sc| super::loop_sidecar::LoopPrefillScratch::new(ctx, cfg, sc, kv_format, m))
+                .transpose()?,
         })
     }
 
@@ -1731,11 +1758,23 @@ impl PrefillScratch {
         Ok(chunk)
     }
 
+    pub(super) fn for_verify(mut self, s: &Scratch) -> Result<Self> {
+        self.verify = true;
+        if let Some((router, gate)) =
+            s.spec.as_ref().and_then(|sp| sp.verify_gates.as_ref())
+        {
+            self.moe.router_logits = prefix_rows(router, self.m)?;
+            self.moe.shared_gate = prefix_rows(gate, self.m)?;
+        }
+        Ok(self)
+    }
+
     /// Row-prefix views for `m` rows without touching the ids.
     pub(super) fn rows(&self, m: usize) -> Result<Self> {
         ensure!(m <= self.m, "chunk of {m} tokens exceeds scratch capacity {}", self.m);
         let ids = prefix_rows(&self.ids, m)?;
         Ok(Self {
+            verify: false,
             m,
             ids,
             x: prefix_rows(&self.x, m)?,
@@ -1803,6 +1842,11 @@ impl PrefillScratch {
                 })
                 .transpose()?,
             embed: self.embed.clone(),
+            loop_prefill: self
+                .loop_prefill
+                .as_ref()
+                .map(|lp| lp.rows(m))
+                .transpose()?,
         })
     }
 }
@@ -1838,9 +1882,6 @@ pub(crate) fn auto_gguf_memory_limit(
     // Keep 1.5 GB below Vulkan's recommended working set and below live
     // MemAvailable for the compositor, OS, and NVMe page cache.
     const GPU_HEADROOM: u64 = 1_500_000_000;
-    // Keep 384 MiB below the aurora kernel's per-client/unreclaimable GPU cap
-    // for driver/pipeline allocations.
-    const AURORA_HEADROOM: u64 = 384 << 20;
     const MAX_HOST_RESERVE: u64 = 16 << 30;
 
     let host_cap =
@@ -1858,7 +1899,7 @@ pub(crate) fn auto_gguf_memory_limit(
     let aurora_cap = (!simulated_memory)
         .then_some(aurora_gpu_budget)
         .flatten()
-        .map(|c| c.saturating_sub(AURORA_HEADROOM));
+        .map(|c| c.saturating_sub(weights::AURORA_HEADROOM));
     let budget =
         [host_cap, avail_cap, gpu_cap, aurora_cap].into_iter().flatten().min()?;
     (file_bytes.saturating_add(UNCONSTRAINED_OVERHEAD) > budget).then_some(budget)
@@ -1872,6 +1913,7 @@ impl Qwen4ExpModel {
             NgramStorage::default(),
             true,
             VisionMode::Auto,
+            None,
             None,
             None,
             None,
@@ -1903,6 +1945,7 @@ impl Qwen4ExpModel {
         ngram_checkpoint: Option<&Path>,
         mmproj: Option<&Path>,
         dflash2: Option<&Path>,
+        loop_sidecar: Option<&super::loop_sidecar::LoopSidecarOptions>,
     ) -> Result<Self> {
         let gguf_file = super::gguf::is_qwen_gguf(dir.as_ref());
         // A GGUF's n-gram table and optional vision tower (`mmproj`) are
@@ -2009,7 +2052,7 @@ impl Qwen4ExpModel {
                         .map(|a| a.saturating_add(vram_extra));
                     let aurora_cap = machine_memory
                         .is_none()
-                        .then(weights::aurora_gpu_budget)
+                        .then(|| weights::aurora_gpu_budget(ctx))
                         .flatten();
                     auto_gguf_memory_limit(
                         file_bytes,
@@ -2096,6 +2139,42 @@ impl Qwen4ExpModel {
             weights.buffers.extend(df.buffers.iter().cloned());
             weights.dflash2 = Some(Box::new(df));
         }
+        let mut checkpoint_id = checkpoint_id;
+        let loop_opts = match loop_sidecar {
+            Some(o) => Some(o.clone()),
+            None => super::loop_sidecar::LoopSidecarOptions::from_env()?,
+        };
+        if let Some(ref opts) = loop_opts {
+            let sc = super::loop_sidecar::LoopSidecarWeights::load(ctx, &config, opts)?;
+            if sc.num_passes > 1 {
+                ensure!(
+                    weights.dflash2.is_none(),
+                    "--loop-sidecar (num_passes > 1) cannot be combined with --dflash2 / LILY_DFLASH2"
+                );
+                ensure!(
+                    !with_mtp,
+                    "--loop-sidecar (num_passes > 1) cannot be combined with speculative decoding (--mtp-drafts > 0)"
+                );
+            }
+            eprintln!(
+                "qwen4 loop: loaded core [{}..{}) T={}, adaptive={}, tau=({:.3}, {:.3}), {:.1} MiB from {}",
+                sc.config.core_start,
+                sc.config.core_end,
+                sc.num_passes,
+                sc.adaptive,
+                sc.tau_p1,
+                sc.tau_p2,
+                sc.bytes as f64 / (1024.0 * 1024.0),
+                sc.path.display(),
+            );
+            checkpoint_id = format!("{checkpoint_id};loop={}", sc.identity);
+            weights.buffers.extend(sc.buffers.iter().cloned());
+            #[cfg(target_os = "linux")]
+            {
+                weights.ane_prefill = None;
+            }
+            weights.loop_sidecar = Some(Box::new(sc));
+        }
         let hasher = match &config.ple {
             Some(p) => Some(NgramHasher::new(
                 &p.layer_multipliers,
@@ -2123,8 +2202,7 @@ impl Qwen4ExpModel {
         let g16_row_invariant = crate::kernels::qwen_gguf::use_g16_moe(ctx);
         let wide_ok = crate::kernels::qwen_gguf::g16_verify_enabled()
             && Self::trunk_wide_row_invariant(ctx, &config, &weights);
-        let g16_wide_row_invariant = g16_row_invariant && wide_ok;
-        let dflash2_wide_row_invariant = wide_ok;
+        let mtp_wide_row_invariant = g16_row_invariant && wide_ok;
         let spec_max_drafts = if let Some(df) = &weights.dflash2 {
             df.config.max_drafts().min(3)
         } else if weights.mtp.is_some() {
@@ -2132,6 +2210,8 @@ impl Qwen4ExpModel {
         } else {
             0
         };
+        #[cfg(target_os = "linux")]
+        let default_drafts = if weights.loop_sidecar.is_some() { 0 } else { 2 };
         let verify_max_drafts = spec_max_drafts;
         Ok(Self {
             config,
@@ -2144,17 +2224,107 @@ impl Qwen4ExpModel {
             ngram_ahead: true,
             draft_narrow: super::spec::narrow_head_env(),
             draft_gate: super::spec::draft_gate_env(),
+            #[cfg(target_os = "linux")]
+            default_drafts,
             spec_max_drafts,
             verify_max_drafts,
             g16_row_invariant,
-            g16_wide_row_invariant,
-            dflash2_wide_row_invariant,
+            mtp_wide_row_invariant,
+            wide_row_invariant: wide_ok,
             kv_format: kv_format_from_env()?.unwrap_or_default(),
             checkpoint_id,
             context_cap,
             prefill_upfront: false,
             acquire_reserve: None,
         })
+    }
+
+    /// Resolve the server default once, after KV format and scratch sizing.
+    /// The request still applies any explicit cap, including zero.
+    #[cfg(target_os = "linux")]
+    fn configure_draft_depth(&mut self, ctx: &MetalContext) {
+        if self.weights.loop_sidecar.is_some() {
+            self.default_drafts = 0;
+            return;
+        }
+        let resident = ctx.matrix_units()
+            && self.weights.mtp.is_some()
+            && self.weights.expert_cache.is_none()
+            && self.weights.memory_limit.is_none()
+            && self.kv_format() == KvFormat::Q8
+            && self.verify_max_drafts == MAX_DRAFTS;
+        if !resident {
+            return;
+        }
+        // The affine trunk needs the same Q8 read-gate reduction at every
+        // verification width, including the final mixer. Prompt prefill
+        // and draft-head catch-up keep their existing kernel selection.
+        let affine = self.config.gguf_down_cols.is_none()
+            && self.config.hc_count == 4
+            && self.config.hidden_size == 2560
+            && self.weights.layers.len() == 48
+            && self.draft_gate
+            && std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+            && self.weights.layers.iter().all(|layer| {
+                let f = &layer.ffn;
+                [&f.expert_gate, &f.expert_up, &f.expert_down].iter().all(|w| {
+                    w.affine().is_ok_and(|a| a.bits == 4 && a.group_size == 64)
+                })
+            })
+            && self
+                .weights
+                .layers
+                .iter()
+                .flat_map(|l| [&l.attn_hc, &l.mlp_hc])
+                .chain([&self.weights.final_mixer])
+                .all(|hc| {
+                    hc.affine().is_some_and(|(d, u, i)| {
+                        fused_read_supported(
+                            d,
+                            u,
+                            i,
+                            self.config.hidden_size,
+                            self.config.hc_count,
+                        ) && crate::kernels::hc::wide_up_weight_supported(
+                            u,
+                            self.config.hidden_size,
+                        )
+                    })
+                });
+        let resident_q8 = self.config.hidden_size == 2048
+            && self.weights.layers.len() == 40
+            && self.weights.layers.iter().all(|layer| {
+                let f = &layer.ffn;
+                [&f.expert_gate, &f.expert_up, &f.expert_down].iter().all(|w| {
+                    w.gguf().is_some_and(|g| {
+                        g.parts.len() == 1
+                            && g.parts[0].ty == crate::gguf::GgmlType::Q8_0
+                    })
+                })
+            });
+        if !resident_q8 && !affine {
+            return;
+        }
+        if resident_q8 && self.weights.dflash2.is_none() {
+            self.default_drafts = 3;
+        }
+        if !(affine || self.wide_row_invariant)
+            || !crate::spec_control::adaptive_depth_env()
+        {
+            return;
+        }
+
+        // The pending token occupies one row. The full verify window already
+        // reserves scratch for longer ContextCopy spans, even if the loader
+        // was given the conservative two-draft startup value.
+        let wide = crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE - 1;
+        self.default_drafts = match &self.weights.dflash2 {
+            Some(df) if self.draft_gate => wide.min(df.config.max_drafts()),
+            Some(_) => return,
+            None => wide,
+        };
+        self.mtp_wide_row_invariant = true;
+        self.spec_max_drafts = self.spec_max_drafts.max(self.default_drafts);
     }
 
     /// Whether every trunk layer's GGUF projections, hyper-connection reads,
@@ -3272,6 +3442,20 @@ impl Qwen4ExpModel {
                     )
                 })
                 .transpose()?,
+            loop_decode: self
+                .weights
+                .loop_sidecar
+                .as_deref()
+                .filter(|sc| sc.num_passes > 1)
+                .map(|sc| {
+                    super::loop_sidecar::LoopDecodeScratch::new(
+                        ctx,
+                        cfg,
+                        sc,
+                        self.kv_format,
+                    )
+                })
+                .transpose()?,
         };
         // Under a memory limit the prefill scratch is there from the start,
         // at its full chunk, so what the server sees allocated after its
@@ -3303,6 +3487,7 @@ impl Qwen4ExpModel {
                 self.weights.mtp.is_some(),
                 self.kv_format,
                 self.weights.embed_paged.clone(),
+                self.weights.loop_sidecar.as_deref(),
             )?);
         }
         Ok(())
@@ -3828,7 +4013,15 @@ impl Qwen4ExpModel {
         pass.level_barrier(&[&ps.hyper])?;
 
         let mut gdn_index = 0usize;
-        let mut pending_inject = false;
+        let mut gdn_idx_of = Vec::with_capacity(self.weights.layers.len());
+        for lstate in &state.layers {
+            if matches!(lstate, LayerState::Gdn { .. }) {
+                gdn_idx_of.push(Some(gdn_index));
+                gdn_index += 1;
+            } else {
+                gdn_idx_of.push(None);
+            }
+        }
         let dflash2_aux = match (&self.weights.dflash2, &s.dflash2, mode) {
             (Some(_), Some(dsc), BatchMode::Verify { .. }) => {
                 Some((&dsc.aux_verify, 0usize, m))
@@ -3840,62 +4033,69 @@ impl Qwen4ExpModel {
             }
             _ => None,
         };
-        for (layer_index, (layer, lstate)) in
-            self.weights.layers.iter().zip(state.layers.iter()).enumerate()
-        {
+        let run_batch_layer = |layer_index: usize,
+                               capture_gdn: Option<usize>,
+                               record_capture: bool,
+                               pending_inject: bool,
+                               allow_defer_next: bool|
+         -> Result<bool> {
+            let layer = &self.weights.layers[layer_index];
+            let lstate = &state.layers[layer_index];
             let ple = match (&layer.ple, &ps.ple, &state.ple) {
                 (Some(w), Some(p), Some(pst)) => Some((w.as_ref(), p, pst)),
                 _ => None,
             };
-            let capture = match (spec, lstate) {
-                (Some(sp), LayerState::Gdn { .. }) => {
-                    let mid = (m > 1)
-                        .then(|| {
-                            sp.mid[gdn_index].view(
-                                0,
-                                &[
-                                    m - 1,
-                                    cfg.linear_num_value_heads,
-                                    GDN_HEAD_DIM,
-                                    GDN_HEAD_DIM,
-                                ],
-                            )
+            let capture = if record_capture {
+                match (spec, lstate, capture_gdn) {
+                    (Some(sp), LayerState::Gdn { .. }, Some(gi)) => {
+                        let mid = (m > 1)
+                            .then(|| {
+                                sp.mid[gi].view(
+                                    0,
+                                    &[
+                                        m - 1,
+                                        cfg.linear_num_value_heads,
+                                        GDN_HEAD_DIM,
+                                        GDN_HEAD_DIM,
+                                    ],
+                                )
+                            })
+                            .transpose()?;
+                        Some(Capture {
+                            mid,
+                            conv_in: prefix_rows(&sp.conv_in[gi], m)?,
+                            ple_conv_in: sp
+                                .ple_conv_in
+                                .as_ref()
+                                .map(|t| prefix_rows(t, m))
+                                .transpose()?,
                         })
-                        .transpose()?;
-                    Some(Capture {
-                        mid,
-                        conv_in: prefix_rows(&sp.conv_in[gdn_index], m)?,
+                    }
+                    (Some(sp), LayerState::Attn { .. }, _) => Some(Capture {
+                        mid: None,
+                        conv_in: prefix_rows(&sp.conv_in[0], 0)?,
                         ple_conv_in: sp
                             .ple_conv_in
                             .as_ref()
                             .map(|t| prefix_rows(t, m))
                             .transpose()?,
-                    })
+                    }),
+                    _ => None,
                 }
-                (Some(sp), LayerState::Attn { .. }) => Some(Capture {
-                    mid: None,
-                    conv_in: prefix_rows(&sp.conv_in[0], 0)?,
-                    ple_conv_in: sp
-                        .ple_conv_in
-                        .as_ref()
-                        .map(|t| prefix_rows(t, m))
-                        .transpose()?,
-                }),
-                _ => None,
+            } else {
+                None
             };
-            if matches!(lstate, LayerState::Gdn { .. }) {
-                gdn_index += 1;
-            }
             let is_hc_mean_tap = dflash2_aux.is_some()
                 && self.weights.dflash2.as_ref().is_some_and(|df| {
                     df.config.tap_index_at_layer_exit(layer_index).is_some()
                 });
-            let defer_inject = layer_index + 1 < self.weights.layers.len()
+            let defer_inject = allow_defer_next
+                && layer_index + 1 < self.weights.layers.len()
                 && self.weights.layers[layer_index + 1].ple.is_none()
                 && s.expert_log.is_none()
                 && s.trunk_log.is_none()
                 && !is_hc_mean_tap;
-            pending_inject = self.block_batched(
+            let next_pending = self.block_batched(
                 ctx,
                 &pass,
                 layer_index,
@@ -3929,6 +4129,165 @@ impl Qwen4ExpModel {
                     false,
                 )?;
                 self.encode_trunk_log(ctx, &pass, s, ps, layer_index, pos)?;
+            }
+            Ok(next_pending)
+        };
+
+        let mut pending_inject = false;
+        let num_layers = self.weights.layers.len();
+        if let Some(sidecar) =
+            self.weights.loop_sidecar.as_deref().filter(|sc| sc.num_passes > 1)
+        {
+            let lp = ps.loop_prefill.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("loop_prefill scratch missing for looped batch")
+            })?;
+            let (cs, ce) = (sidecar.config.core_start, sidecar.config.core_end);
+            let ratio = cfg.indexer.compress_ratio;
+            // Pre-core [0..cs)
+            for (lid, &gdn_i) in gdn_idx_of[..cs].iter().enumerate() {
+                pending_inject =
+                    run_batch_layer(lid, gdn_i, true, pending_inject, lid + 1 < cs)?;
+            }
+            copy_words(ctx, &pass, &ps.hyper, &lp.anchor_h)?;
+            pass.level_barrier(&[&lp.anchor_h, &ps.hyper])?;
+            sidecar.snapshot_pre_prefill(ctx, &pass, &state.layers, lp)?;
+
+            // Core Pass 0 (commit_p1 permanent KV / GDN state)
+            for (off, &gdn_i) in gdn_idx_of[cs..ce].iter().enumerate() {
+                let lid = cs + off;
+                pending_inject =
+                    run_batch_layer(lid, gdn_i, true, pending_inject, lid + 1 < ce)?;
+            }
+            sidecar.barrier_core_state(&pass, &state.layers, 1 - conv_slot, true)?;
+            sidecar.snapshot_p1_prefill(
+                ctx,
+                &pass,
+                &state.layers,
+                conv_slot,
+                pos,
+                m,
+                ratio,
+                lp,
+            )?;
+            copy_words(ctx, &pass, &ps.hyper, &lp.s_prev)?;
+            if sidecar.adaptive {
+                copy_words(ctx, &pass, &ps.hyper, &lp.out_h)?;
+                loop_hc_syndrome(ctx, &pass, &ps.hyper, &lp.syn1, m, h, g)?;
+                pass.level_barrier(&[&lp.s_prev, &lp.out_h, &lp.syn1, &ps.hyper])?;
+            } else {
+                pass.level_barrier(&[&lp.s_prev, &ps.hyper])?;
+            }
+
+            // Extra core passes p = 1..T
+            let extra = sidecar.num_passes - 1;
+            let work = lp.work_bufs();
+            for pass_idx in 0..extra {
+                sidecar.restore_pre_prefill(ctx, &pass, &state.layers, lp)?;
+                sidecar.apply_entry(
+                    ctx,
+                    &pass,
+                    pass_idx,
+                    &lp.anchor_h,
+                    &lp.s_prev,
+                    &ps.hyper,
+                    &work,
+                    m,
+                    true,
+                )?;
+                for lid in cs..ce {
+                    if sidecar.has_mixer(lid) {
+                        sidecar.apply_mixer(
+                            ctx,
+                            &pass,
+                            pass_idx,
+                            lid,
+                            &ps.hyper,
+                            &lp.s_prev,
+                            &work,
+                            m,
+                            true,
+                        )?;
+                    }
+                    let allow_defer = lid + 1 < ce && !sidecar.has_mixer(lid + 1);
+                    pending_inject =
+                        run_batch_layer(lid, None, false, pending_inject, allow_defer)?;
+                }
+                sidecar.barrier_core_state(&pass, &state.layers, 1 - conv_slot, true)?;
+                if sidecar.adaptive {
+                    if pass_idx == 0 {
+                        copy_words(ctx, &pass, &ps.hyper, &lp.s_prev)?;
+                        loop_hc_syndrome(ctx, &pass, &ps.hyper, &lp.syn2, m, h, g)?;
+                        loop_select_rows(
+                            ctx,
+                            &pass,
+                            &lp.out_h,
+                            &ps.hyper,
+                            &lp.syn1,
+                            &lp.syn1,
+                            m,
+                            g * h,
+                            sidecar.tau_p1,
+                            sidecar.tau_p2,
+                            0,
+                        )?;
+                        pass.level_barrier(&[
+                            &lp.s_prev,
+                            &lp.syn2,
+                            &lp.out_h,
+                            &ps.hyper,
+                        ])?;
+                    } else {
+                        loop_select_rows(
+                            ctx,
+                            &pass,
+                            &ps.hyper,
+                            &lp.out_h,
+                            &lp.syn1,
+                            &lp.syn2,
+                            m,
+                            g * h,
+                            sidecar.tau_p1,
+                            sidecar.tau_p2,
+                            1,
+                        )?;
+                        pass.level_barrier(&[&ps.hyper, &lp.out_h])?;
+                    }
+                } else if pass_idx + 1 < extra {
+                    copy_words(ctx, &pass, &ps.hyper, &lp.s_prev)?;
+                    pass.level_barrier(&[&lp.s_prev, &ps.hyper])?;
+                }
+            }
+            sidecar.restore_p1_prefill(
+                ctx,
+                &pass,
+                &state.layers,
+                conv_slot,
+                pos,
+                m,
+                ratio,
+                lp,
+            )?;
+
+            // Coda [ce..num_layers)
+            for (off, &gdn_i) in gdn_idx_of[ce..num_layers].iter().enumerate() {
+                let lid = ce + off;
+                pending_inject = run_batch_layer(
+                    lid,
+                    gdn_i,
+                    true,
+                    pending_inject,
+                    lid + 1 < num_layers,
+                )?;
+            }
+        } else {
+            for (lid, &gdn_i) in gdn_idx_of[..num_layers].iter().enumerate() {
+                pending_inject = run_batch_layer(
+                    lid,
+                    gdn_i,
+                    true,
+                    pending_inject,
+                    lid + 1 < num_layers,
+                )?;
             }
         }
 
@@ -4798,11 +5157,10 @@ impl Qwen4ExpModel {
     }
 
     /// `hyper` `[m, G*H]` → `ps.hc.mixed` `[m, H]` (and the write-gate logits
-    /// when the block has an inject weight). Up to `HC_FUSED_MAX_ROWS` rows
-    /// (the verify pass, the draft head) take the two fused kernels of the
-    /// decode read, so those rows compute the read exactly as decode does;
-    /// larger chunks (prefill) take the six-kernel skinny/GEMM chain. Leaves
-    /// `mixed`/`inj` ordered.
+    /// when the block has an inject weight). The fused affine read supports
+    /// up to `HC_FUSED_MAX_ROWS` rows, or eight for compatible Vulkan
+    /// verification. Larger affine batches use the skinny/GEMM chain.
+    /// Leaves `mixed`/`inj` ordered.
     pub(super) fn hc_read_batched(
         &self,
         ctx: &MetalContext,
@@ -4812,9 +5170,7 @@ impl Qwen4ExpModel {
         s: &Scratch,
         ps: &PrefillScratch,
     ) -> Result<()> {
-        self.hc_read_rows_with_inject(
-            ctx, pass, hc, hyper, &ps.hc, ps.m, &s.dequant, None,
-        )
+        self.hc_read_batched_after(ctx, pass, hc, hyper, s, ps, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4830,7 +5186,7 @@ impl Qwen4ExpModel {
     ) -> Result<()> {
         let prev = if inject_branch { Some(&ps.branch_out) } else { None };
         self.hc_read_rows_with_inject(
-            ctx, pass, hc, hyper, &ps.hc, ps.m, &s.dequant, prev,
+            ctx, pass, hc, hyper, &ps.hc, ps.m, &s.dequant, prev, ps.verify,
         )
     }
 
@@ -4847,7 +5203,9 @@ impl Qwen4ExpModel {
         m: usize,
         dequant: &Tensor,
     ) -> Result<()> {
-        self.hc_read_rows_with_inject(ctx, pass, hc, hyper, out, m, dequant, None)
+        self.hc_read_rows_with_inject(
+            ctx, pass, hc, hyper, out, m, dequant, None, false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4861,6 +5219,7 @@ impl Qwen4ExpModel {
         m: usize,
         dequant: &Tensor,
         prev_branch: Option<&Tensor>,
+        verify: bool,
     ) -> Result<()> {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
@@ -4956,8 +5315,14 @@ impl Qwen4ExpModel {
             )?;
             return pass.level_barrier(&[&out.mixed]);
         }
+        // The wide fast-up shader reads act directly, so no additional
+        // shared-memory staging is needed for verification rows 5..=8.
+        let wide = cfg!(target_os = "linux")
+            && verify
+            && self.mtp_wide_row_invariant
+            && m <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE;
         if let Some((down, up, inject)) = hc.affine()
-            && m <= HC_FUSED_MAX_ROWS
+            && (m <= HC_FUSED_MAX_ROWS || wide)
             && fused_read_supported(down, up, inject, h, g)
         {
             if let Some(branch) = prev_branch {
@@ -4982,10 +5347,11 @@ impl Qwen4ExpModel {
             )?;
             pass.level_barrier(&[&out.down, &out.inj, &out.inv_rms, &out.act])?;
             #[cfg(target_os = "linux")]
-            if std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
-                && crate::kernels::hc::hc_read_up_mix_fast_supported(
-                    up, &out.act, h, g, m,
-                )
+            if (wide && m > HC_FUSED_MAX_ROWS)
+                || std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
+                    && crate::kernels::hc::hc_read_up_mix_fast_supported(
+                        up, &out.act, h, g, m,
+                    )
             {
                 crate::kernels::hc::hc_read_up_mix_fast_q8_g4(
                     ctx,
@@ -5429,6 +5795,7 @@ impl Qwen4ExpModel {
             cfg.linear_num_key_heads,
             capture.and_then(|c| c.mid.as_ref()),
             capture.map(|c| &c.conv_in),
+            capture.is_some(),
             cfg.rms_norm_eps,
             self.gdn_gate,
         )?;
@@ -5922,6 +6289,44 @@ impl Qwen4ExpModel {
             Ok(false)
         };
 
+        // A verification pass may straddle the dense/sparse boundary.
+        // Match the decode kernel for each prefix and gate each row once.
+        // With a gated dense prefix, at most MAX_DRAFTS sparse rows
+        // remain. They must use Split so they too are gated in place.
+        const { assert!(MAX_DRAFTS < qsa::QSA_QUERY_MIN_ROWS) };
+        let dense_rows = idx.dense_limit().saturating_sub(pos.max).min(m);
+        #[cfg(target_os = "linux")]
+        let dense_gated = if ps.verify
+            && ctx.matrix_units()
+            && dense_rows > 0
+            && k_cache.scales.is_some()
+            && hd == 256
+            && ctx.max_workgroup_invocations() >= 256
+            && pos.max + dense_rows < crate::kernels::attention::GQA_FOLD_MIN_CONTEXT
+            && let Arg::Const(base) = pos.arg
+        {
+            crate::kernels::attention::sdpa_verify_q8_gated(
+                ctx,
+                pass,
+                &prefix_rows(&ps.q, dense_rows)?,
+                k_cache,
+                v_cache,
+                &prefix_rows(&ps.gate, dense_rows)?,
+                &prefix_rows(&ps.attn_gated, dense_rows)?,
+                base,
+                self.attn_scale,
+                &ps.attn_rows_split,
+            )?;
+            if dense_rows == m {
+                return pass.level_barrier(&[&ps.attn_gated]);
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let dense_gated = false;
+
         if pos.max + m <= idx.dense_limit() {
             // Every query sees at most the budget: the selection is the whole
             // causal window, so the dense kernel is exact.
@@ -5934,7 +6339,6 @@ impl Qwen4ExpModel {
             // visible block, so the dense kernel is exact for them: the
             // chunk's prefix up to the dense limit (empty when the chunk
             // starts past it). The rest goes through the indexer.
-            let dense_rows = idx.dense_limit().saturating_sub(pos.max).min(m);
             let sparse_rows = m.saturating_sub(dense_rows);
             let will_use_query = sparse_rows > 0
                 && matches!(
@@ -5958,7 +6362,7 @@ impl Qwen4ExpModel {
                 && std::env::var_os("LILY_QSA_STAGE_BF16").is_none_or(|v| v != "0");
             let staged_kv: Option<(&Tensor, &Tensor)> =
                 if stage_sparse_bf16 { Some(dense_kv(pos.max + m)?) } else { None };
-            if dense_rows > 0 {
+            if dense_rows > 0 && !dense_gated {
                 let q = ps.q.view(0, &[dense_rows, nq, hd])?;
                 let out = ps.attn_o.view(0, &[dense_rows, nq, hd])?;
                 if staged_kv.is_some() || !try_dense_split_q8(&q, &out)? {
@@ -6007,7 +6411,9 @@ impl Qwen4ExpModel {
                 )?;
                 pass.level_barrier(&[&ps.qsa.sel, &ps.qsa.n_sel])?;
                 match ps.qsa.route.for_rows(qb) {
-                    SparseAttnRoute::Split if dense_rows == 0 && qb == m => {
+                    SparseAttnRoute::Split
+                        if dense_gated || (dense_rows == 0 && qb == m) =>
+                    {
                         qsa::qsa_attention_bf16_gated(
                             ctx,
                             pass,
@@ -6016,8 +6422,8 @@ impl Qwen4ExpModel {
                             v_cache,
                             &ps.qsa.sel,
                             &ps.qsa.n_sel,
-                            &ps.gate,
-                            &ps.attn_gated,
+                            &ps.gate.view(q0 * nq * hd, &[qb, nq, hd])?,
+                            &ps.attn_gated.view(q0 * nq * hd, &[qb, nq, hd])?,
                             &out,
                             &ps.qsa.split_scratch(),
                             qb,
@@ -6526,171 +6932,207 @@ impl Qwen4ExpModel {
     /// Encodes one concurrent-dispatch decode graph at `state.pos`. The
     /// concurrent encoder has no implicit dispatch ordering: `level_barrier`
     /// marks every true inter-level data edge.
+    /// Encodes one trunk decoder layer for single-token decode.
     #[allow(clippy::too_many_arguments)]
-    fn encode_decode_graph(
+    fn encode_decode_layer(
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
         state: &DecodeState,
         s: &Scratch,
-        slot_in: usize,
-        slot_out: usize,
-        draw: Draw<'_>,
+        layer_index: usize,
         park: Option<u64>,
-    ) -> Result<()> {
-        ensure!(state.pos < state.capacity, "sequence full ({})", state.capacity);
+        mut pending_inject: bool,
+        allow_defer_next: bool,
+        record_logs: bool,
+    ) -> Result<bool> {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
         let conv_slot = state.conv_slot;
-        self.set_cache_position(Some(state.pos));
+        let layer = &self.weights.layers[layer_index];
+        let lstate = &state.layers[layer_index];
 
-        let ids = s.next_token.view(slot_in, &[1])?;
-        match &s.embed_row {
-            // A paged embedding: the host stages the token's row once it has
-            // read the token, so a parked step waits for its release here,
-            // before the first level, rather than before the n-gram gather.
-            Some(row) => {
-                if let Some(value) = park {
-                    s.sync.encode_wait(pass, value)?;
-                }
-                copy_words(ctx, pass, row, &s.x)?;
-            }
-            None => embed_rows(ctx, pass, &self.weights.embed_tokens, &ids, &s.x)?,
-        }
-        pass.level_barrier(&[&s.x])?;
-        hc_broadcast_bf16(ctx, pass, &s.x, &s.hyper, h, g)?;
-        pass.level_barrier(&[&s.hyper])?;
-
-        let mut pending_inject = false;
-        for (layer_index, (layer, lstate)) in
-            self.weights.layers.iter().zip(state.layers.iter()).enumerate()
+        if let (Some(ple_w), Some(ple_s), Some(pst)) =
+            (&layer.ple, &s.ple, &state.ple)
         {
-            if let (Some(ple_w), Some(ple_s), Some(pst)) =
-                (&layer.ple, &s.ple, &state.ple)
-            {
-                if let Some(value) = park.filter(|_| s.embed_row.is_none()) {
-                    // First use of host-staged data: the n-gram rows. The
-                    // embedding and the layers above ran while the host
-                    // read the token and staged them.
-                    s.sync.encode_wait(pass, value)?;
-                }
-                if !crate::ablate::on(crate::ablate::Group::Ple) {
-                    self.ple_decode(ctx, pass, ple_w, ple_s, pst, conv_slot, s)?;
-                }
+            if let Some(value) = park.filter(|_| s.embed_row.is_none()) {
+                // First use of host-staged data: the n-gram rows. The
+                // embedding and the layers above ran while the host
+                // read the token and staged them.
+                s.sync.encode_wait(pass, value)?;
             }
+            if !crate::ablate::on(crate::ablate::Group::Ple) {
+                self.ple_decode(ctx, pass, ple_w, ple_s, pst, conv_slot, s)?;
+            }
+        }
 
-            self.hc_read_decode_after(ctx, pass, &layer.attn_hc, s, pending_inject)?;
-            pending_inject = false;
-            if let (Some(df), Some(dsc)) = (&self.weights.dflash2, &s.dflash2)
-                && let Some(tap) = df.config.tap_index_at_layer_entry(layer_index)
-            {
-                crate::kernels::dflash2::pack_aux_bf16(
-                    ctx,
-                    pass,
-                    &s.hc.mixed,
-                    &dsc.aux_verify,
-                    h,
-                    df.config.target_layer_ids.len(),
-                    tap,
-                    0,
-                    1,
-                )?;
-            }
-            let decode_hc = (!crate::ablate::on(crate::ablate::Group::Inject))
-                .then_some(crate::kernels::qwen_gguf::HcInjectTarget {
-                    hyper: &s.hyper,
-                    inj: &s.hc.inj,
-                    g,
-                });
-            let mixer_injected = match (&layer.mixer, lstate) {
-                (Mixer::Gdn(w), LayerState::Gdn { state, conv_windows }) => self
-                    .gdn_decode_branch(
-                        ctx,
-                        pass,
-                        w,
-                        s,
-                        state,
-                        &conv_windows[conv_slot],
-                        decode_hc,
-                    )?,
-                (
-                    Mixer::Attn(w),
-                    LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
-                ) => self.attn_decode_branch(
+        self.hc_read_decode_after(ctx, pass, &layer.attn_hc, s, pending_inject)?;
+        pending_inject = false;
+        if record_logs
+            && let (Some(df), Some(dsc)) = (&self.weights.dflash2, &s.dflash2)
+            && let Some(tap) = df.config.tap_index_at_layer_entry(layer_index)
+        {
+            crate::kernels::dflash2::pack_aux_bf16(
+                ctx,
+                pass,
+                &s.hc.mixed,
+                &dsc.aux_verify,
+                h,
+                df.config.target_layer_ids.len(),
+                tap,
+                0,
+                1,
+            )?;
+        }
+        let decode_hc = (!crate::ablate::on(crate::ablate::Group::Inject)).then_some(
+            crate::kernels::qwen_gguf::HcInjectTarget {
+                hyper: &s.hyper,
+                inj: &s.hc.inj,
+                g,
+            },
+        );
+        let mixer_injected = match (&layer.mixer, lstate) {
+            (Mixer::Gdn(w), LayerState::Gdn { state, conv_windows }) => self
+                .gdn_decode_branch(
                     ctx,
                     pass,
                     w,
                     s,
-                    k_cache,
-                    v_cache,
-                    idx_keys,
-                    blk_keys,
-                    state.pos,
-                    state.rope_delta,
+                    state,
+                    &conv_windows[conv_slot],
                     decode_hc,
                 )?,
-                _ => anyhow::bail!("layer/state kind mismatch"),
-            };
-            let defer_attn_inject = if mixer_injected {
-                pass.level_barrier(&[&s.hyper])?;
-                false
-            } else {
-                pass.level_barrier(&[&s.branch_out])?;
-                let defer = !crate::ablate::on(crate::ablate::Group::Inject)
-                    && !crate::ablate::on(crate::ablate::Group::Hc)
-                    && self.hc_read_fast_supported(
-                        ctx,
-                        &layer.mlp_hc,
-                        &s.hyper,
-                        &s.hc,
-                        Some(&s.branch_out),
-                    );
-                if !defer && !crate::ablate::on(crate::ablate::Group::Inject) {
-                    hc_inject_bf16(
-                        ctx,
-                        pass,
-                        &s.hyper,
-                        &s.branch_out,
-                        &s.hc.inj,
-                        h,
-                        g,
-                    )?;
-                    pass.level_barrier(&[&s.hyper])?;
-                }
-                defer
-            };
-
-            self.hc_read_decode_after(ctx, pass, &layer.mlp_hc, s, defer_attn_inject)?;
-            let moe_hc = (s.expert_pred.is_none()
-                && s.expert_log.is_none()
-                && s.trunk_log.is_none())
-            .then_some(decode_hc)
-            .flatten();
-            let moe_injected = decode_moe(
+            (
+                Mixer::Attn(w),
+                LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
+            ) => self.attn_decode_branch(
                 ctx,
                 pass,
-                &moe_dims(cfg),
-                &layer.ffn,
-                &DecodeMoeIo {
-                    x: &s.hc.mixed,
-                    out: &s.branch_out,
-                    mlp_gu: &s.mlp_gu,
-                    mlp_gate: &s.mlp_gate,
-                    mlp_up: &s.mlp_up,
-                    mlp_act: &s.mlp_act,
-                    hc_inject: moe_hc,
-                },
-                &s.moe,
-            )?;
-            let hc_mean_tap = s.dflash2.as_ref().and_then(|dsc| {
+                w,
+                s,
+                k_cache,
+                v_cache,
+                idx_keys,
+                blk_keys,
+                state.pos,
+                state.rope_delta,
+                decode_hc,
+            )?,
+            _ => anyhow::bail!("layer/state kind mismatch"),
+        };
+        let defer_attn_inject = if mixer_injected {
+            pass.level_barrier(&[&s.hyper])?;
+            false
+        } else {
+            pass.level_barrier(&[&s.branch_out])?;
+            let defer = !crate::ablate::on(crate::ablate::Group::Inject)
+                && !crate::ablate::on(crate::ablate::Group::Hc)
+                && self.hc_read_fast_supported(
+                    ctx,
+                    &layer.mlp_hc,
+                    &s.hyper,
+                    &s.hc,
+                    Some(&s.branch_out),
+                );
+            if !defer && !crate::ablate::on(crate::ablate::Group::Inject) {
+                hc_inject_bf16(ctx, pass, &s.hyper, &s.branch_out, &s.hc.inj, h, g)?;
+                pass.level_barrier(&[&s.hyper])?;
+            }
+            defer
+        };
+
+        self.hc_read_decode_after(ctx, pass, &layer.mlp_hc, s, defer_attn_inject)?;
+        let moe_hc = (!record_logs
+            || (s.expert_pred.is_none()
+                && s.expert_log.is_none()
+                && s.trunk_log.is_none()))
+        .then_some(decode_hc)
+        .flatten();
+        let moe_injected = decode_moe(
+            ctx,
+            pass,
+            &moe_dims(cfg),
+            &layer.ffn,
+            &DecodeMoeIo {
+                x: &s.hc.mixed,
+                out: &s.branch_out,
+                mlp_gu: &s.mlp_gu,
+                mlp_gate: &s.mlp_gate,
+                mlp_up: &s.mlp_up,
+                mlp_act: &s.mlp_act,
+                hc_inject: moe_hc,
+            },
+            &s.moe,
+        )?;
+        let hc_mean_tap = record_logs.then(|| {
+            s.dflash2.as_ref().and_then(|dsc| {
                 self.weights.dflash2.as_ref().and_then(|df| {
                     df.config
                         .tap_index_at_layer_exit(layer_index)
                         .map(|tap| (df, dsc, tap))
                 })
-            });
-            if moe_injected {
-                pass.level_barrier(&[&s.hyper])?;
+            })
+        }).flatten();
+        if moe_injected {
+            pass.level_barrier(&[&s.hyper])?;
+            if let Some((df, dsc, tap)) = hc_mean_tap {
+                crate::kernels::dflash2::pack_aux_hc_mean_bf16(
+                    ctx,
+                    pass,
+                    &s.hyper,
+                    &dsc.aux_verify,
+                    h,
+                    g,
+                    df.config.target_layer_ids.len(),
+                    tap,
+                    0,
+                    1,
+                )?;
+                pass.level_barrier(&[&dsc.aux_verify])?;
+            }
+        } else {
+            pass.level_barrier(&[&s.branch_out])?;
+            if record_logs {
+                self.encode_read_check(
+                    ctx,
+                    pass,
+                    s,
+                    layer_index,
+                    &s.hyper,
+                    state.pos,
+                    1,
+                    true,
+                )?;
+            }
+            let next_hc = if layer_index + 1 < self.weights.layers.len() {
+                self.weights.layers[layer_index + 1]
+                    .ple
+                    .is_none()
+                    .then_some(&self.weights.layers[layer_index + 1].attn_hc)
+            } else {
+                Some(&self.weights.final_mixer)
+            };
+            let defer_mlp_inject = allow_defer_next
+                && !crate::ablate::on(crate::ablate::Group::Inject)
+                && !crate::ablate::on(crate::ablate::Group::Hc)
+                && (!record_logs || (s.expert_log.is_none() && s.trunk_log.is_none()))
+                && hc_mean_tap.is_none()
+                && next_hc.is_some_and(|hc| {
+                    self.hc_read_fast_supported(
+                        ctx,
+                        hc,
+                        &s.hyper,
+                        &s.hc,
+                        Some(&s.branch_out),
+                    )
+                });
+            if defer_mlp_inject {
+                pending_inject = true;
+            } else {
+                if !crate::ablate::on(crate::ablate::Group::Inject) {
+                    hc_inject_bf16(ctx, pass, &s.hyper, &s.branch_out, &s.hc.inj, h, g)?;
+                    pass.level_barrier(&[&s.hyper])?;
+                }
                 if let Some((df, dsc, tap)) = hc_mean_tap {
                     crate::kernels::dflash2::pack_aux_hc_mean_bf16(
                         ctx,
@@ -6706,70 +7148,7 @@ impl Qwen4ExpModel {
                     )?;
                     pass.level_barrier(&[&dsc.aux_verify])?;
                 }
-            } else {
-                pass.level_barrier(&[&s.branch_out])?;
-                self.encode_read_check(
-                    ctx,
-                    pass,
-                    s,
-                    layer_index,
-                    &s.hyper,
-                    state.pos,
-                    1,
-                    true,
-                )?;
-                let next_hc = if layer_index + 1 < self.weights.layers.len() {
-                    self.weights.layers[layer_index + 1]
-                        .ple
-                        .is_none()
-                        .then_some(&self.weights.layers[layer_index + 1].attn_hc)
-                } else {
-                    Some(&self.weights.final_mixer)
-                };
-                let defer_mlp_inject = !crate::ablate::on(crate::ablate::Group::Inject)
-                    && !crate::ablate::on(crate::ablate::Group::Hc)
-                    && s.expert_log.is_none()
-                    && s.trunk_log.is_none()
-                    && hc_mean_tap.is_none()
-                    && next_hc.is_some_and(|hc| {
-                        self.hc_read_fast_supported(
-                            ctx,
-                            hc,
-                            &s.hyper,
-                            &s.hc,
-                            Some(&s.branch_out),
-                        )
-                    });
-                if defer_mlp_inject {
-                    pending_inject = true;
-                } else {
-                    if !crate::ablate::on(crate::ablate::Group::Inject) {
-                        hc_inject_bf16(
-                            ctx,
-                            pass,
-                            &s.hyper,
-                            &s.branch_out,
-                            &s.hc.inj,
-                            h,
-                            g,
-                        )?;
-                        pass.level_barrier(&[&s.hyper])?;
-                    }
-                    if let Some((df, dsc, tap)) = hc_mean_tap {
-                        crate::kernels::dflash2::pack_aux_hc_mean_bf16(
-                            ctx,
-                            pass,
-                            &s.hyper,
-                            &dsc.aux_verify,
-                            h,
-                            g,
-                            df.config.target_layer_ids.len(),
-                            tap,
-                            0,
-                            1,
-                        )?;
-                        pass.level_barrier(&[&dsc.aux_verify])?;
-                    }
+                if record_logs {
                     self.encode_routing_log(
                         ctx,
                         pass,
@@ -6785,7 +7164,51 @@ impl Qwen4ExpModel {
                 }
             }
         }
+        Ok(pending_inject)
+    }
 
+    /// Encodes the token embedding + 4-stream HC broadcast for one decode step.
+    fn encode_decode_embed(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        s: &Scratch,
+        slot_in: usize,
+        park: Option<u64>,
+    ) -> Result<()> {
+        let cfg = &self.config;
+        let (h, g) = (cfg.hidden_size, cfg.hc_count);
+        let ids = s.next_token.view(slot_in, &[1])?;
+        match &s.embed_row {
+            // A paged embedding: the host stages the token's row once it has
+            // read the token, so a parked step waits for its release here,
+            // before the first level, rather than before the n-gram gather.
+            Some(row) => {
+                if let Some(value) = park {
+                    s.sync.encode_wait(pass, value)?;
+                }
+                copy_words(ctx, pass, row, &s.x)?;
+            }
+            None => embed_rows(ctx, pass, &self.weights.embed_tokens, &ids, &s.x)?,
+        }
+        pass.level_barrier(&[&s.x])?;
+        hc_broadcast_bf16(ctx, pass, &s.x, &s.hyper, h, g)?;
+        pass.level_barrier(&[&s.hyper])
+    }
+
+    /// Encodes the final mixer, LM head, sampling, and completion signal for
+    /// one decode step.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_decode_head(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        state: &DecodeState,
+        s: &Scratch,
+        slot_out: usize,
+        draw: Draw<'_>,
+        pending_inject: bool,
+    ) -> Result<()> {
         self.hc_read_decode_after(
             ctx,
             pass,
@@ -6823,6 +7246,485 @@ impl Qwen4ExpModel {
             )?;
         }
         s.sync.signal_done(pass)
+    }
+
+    /// Encodes the full single-token decode graph into one compute pass (used
+    /// for unlooped decode, fixed-depth looped decode, warm-up, and probes).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_decode_graph(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        state: &DecodeState,
+        s: &Scratch,
+        slot_in: usize,
+        slot_out: usize,
+        draw: Draw<'_>,
+        park: Option<u64>,
+    ) -> Result<()> {
+        ensure!(state.pos < state.capacity, "sequence full ({})", state.capacity);
+        let cfg = &self.config;
+        let (h, g) = (cfg.hidden_size, cfg.hc_count);
+        let conv_slot = state.conv_slot;
+        self.set_cache_position(Some(state.pos));
+
+        self.encode_decode_embed(ctx, pass, s, slot_in, park)?;
+
+        let mut pending_inject = false;
+        let num_layers = self.weights.layers.len();
+        if let Some(sidecar) =
+            self.weights.loop_sidecar.as_deref().filter(|sc| sc.num_passes > 1)
+        {
+            let ld = s.loop_decode.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("loop_decode scratch missing for looped decode")
+            })?;
+            let (cs, ce) = (sidecar.config.core_start, sidecar.config.core_end);
+            let ratio = cfg.indexer.compress_ratio;
+            for lid in 0..cs {
+                pending_inject = self.encode_decode_layer(
+                    ctx,
+                    pass,
+                    state,
+                    s,
+                    lid,
+                    park,
+                    pending_inject,
+                    lid + 1 < cs,
+                    true,
+                )?;
+            }
+            copy_words(ctx, pass, &s.hyper, &ld.anchor_h)?;
+            pass.level_barrier(&[&ld.anchor_h, &s.hyper])?;
+            sidecar.snapshot_pre_decode(ctx, pass, &state.layers, conv_slot, ld)?;
+
+            for lid in cs..ce {
+                pending_inject = self.encode_decode_layer(
+                    ctx,
+                    pass,
+                    state,
+                    s,
+                    lid,
+                    None,
+                    pending_inject,
+                    lid + 1 < ce,
+                    true,
+                )?;
+            }
+            sidecar.barrier_core_state(pass, &state.layers, conv_slot, true)?;
+            sidecar.snapshot_p1_decode(
+                ctx,
+                pass,
+                &state.layers,
+                conv_slot,
+                state.pos,
+                ratio,
+                ld,
+            )?;
+            copy_words(ctx, pass, &s.hyper, &ld.s_prev)?;
+            if sidecar.adaptive {
+                copy_words(ctx, pass, &s.hyper, &ld.out_h)?;
+                loop_hc_syndrome(ctx, pass, &s.hyper, &ld.syn1, 1, h, g)?;
+                pass.level_barrier(&[&ld.s_prev, &ld.out_h, &ld.syn1, &s.hyper])?;
+            } else {
+                pass.level_barrier(&[&ld.s_prev, &s.hyper])?;
+            }
+
+            let extra = sidecar.num_passes - 1;
+            let work = ld.work_bufs();
+            for pass_idx in 0..extra {
+                sidecar.restore_pre_decode(ctx, pass, &state.layers, conv_slot, ld)?;
+                sidecar.apply_entry(
+                    ctx,
+                    pass,
+                    pass_idx,
+                    &ld.anchor_h,
+                    &ld.s_prev,
+                    &s.hyper,
+                    &work,
+                    1,
+                    false,
+                )?;
+                for lid in cs..ce {
+                    if sidecar.has_mixer(lid) {
+                        sidecar.apply_mixer(
+                            ctx,
+                            pass,
+                            pass_idx,
+                            lid,
+                            &s.hyper,
+                            &ld.s_prev,
+                            &work,
+                            1,
+                            false,
+                        )?;
+                    }
+                    let allow_defer = lid + 1 < ce && !sidecar.has_mixer(lid + 1);
+                    pending_inject = self.encode_decode_layer(
+                        ctx,
+                        pass,
+                        state,
+                        s,
+                        lid,
+                        None,
+                        pending_inject,
+                        allow_defer,
+                        false,
+                    )?;
+                }
+                sidecar.barrier_core_state(pass, &state.layers, conv_slot, true)?;
+                if sidecar.adaptive {
+                    if pass_idx == 0 {
+                        copy_words(ctx, pass, &s.hyper, &ld.s_prev)?;
+                        loop_hc_syndrome(ctx, pass, &s.hyper, &ld.syn2, 1, h, g)?;
+                        loop_select_rows(
+                            ctx,
+                            pass,
+                            &ld.out_h,
+                            &s.hyper,
+                            &ld.syn1,
+                            &ld.syn1,
+                            1,
+                            g * h,
+                            sidecar.tau_p1,
+                            sidecar.tau_p2,
+                            0,
+                        )?;
+                        pass.level_barrier(&[
+                            &ld.s_prev,
+                            &ld.syn2,
+                            &ld.out_h,
+                            &s.hyper,
+                        ])?;
+                    } else {
+                        loop_select_rows(
+                            ctx,
+                            pass,
+                            &s.hyper,
+                            &ld.out_h,
+                            &ld.syn1,
+                            &ld.syn2,
+                            1,
+                            g * h,
+                            sidecar.tau_p1,
+                            sidecar.tau_p2,
+                            1,
+                        )?;
+                        pass.level_barrier(&[&s.hyper, &ld.out_h])?;
+                    }
+                } else if pass_idx + 1 < extra {
+                    copy_words(ctx, pass, &s.hyper, &ld.s_prev)?;
+                    pass.level_barrier(&[&ld.s_prev, &s.hyper])?;
+                }
+            }
+            sidecar.restore_p1_decode(
+                ctx,
+                pass,
+                &state.layers,
+                conv_slot,
+                state.pos,
+                ratio,
+                ld,
+            )?;
+            for lid in ce..num_layers {
+                pending_inject = self.encode_decode_layer(
+                    ctx,
+                    pass,
+                    state,
+                    s,
+                    lid,
+                    None,
+                    pending_inject,
+                    true,
+                    true,
+                )?;
+            }
+        } else {
+            for lid in 0..num_layers {
+                pending_inject = self.encode_decode_layer(
+                    ctx,
+                    pass,
+                    state,
+                    s,
+                    lid,
+                    park,
+                    pending_inject,
+                    true,
+                    true,
+                )?;
+            }
+        }
+
+        self.encode_decode_head(ctx, pass, state, s, slot_out, draw, pending_inject)
+    }
+
+    /// True early-exit adaptive decode step for `Adaptive-Looped-Qwen4`
+    /// (`adaptive && T == 3`): stops after Pass 1 (`syn1 <= tau_p1`, skipping
+    /// both extra passes and Pass-1 cache snapshots) or Pass 2 (`syn2 <= tau_p2`,
+    /// skipping Pass 3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_adaptive_decode_step<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &mut DecodeState,
+        s: &Scratch,
+        slot_in: usize,
+        slot_out: usize,
+        token: u32,
+        draw: Draw<'_>,
+    ) -> Result<Option<PendingPass<'a>>> {
+        let Some(sidecar) =
+            self.weights.loop_sidecar.as_deref().filter(|sc| sc.uses_adaptive_decode())
+        else {
+            return Ok(None);
+        };
+        ensure!(state.spec.is_none(), "decode step during a pending speculative step");
+        ensure!(state.pos < state.capacity, "sequence full ({})", state.capacity);
+        let ld = s.loop_decode.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("loop_decode scratch missing for adaptive decode")
+        })?;
+
+        self.prepare_step_inputs(state, s, token)?;
+        let cfg = &self.config;
+        let (h, g) = (cfg.hidden_size, cfg.hc_count);
+        let (cs, ce) = (sidecar.config.core_start, sidecar.config.core_end);
+        let num_layers = self.weights.layers.len();
+        let conv_slot = state.conv_slot;
+        let ratio = cfg.indexer.compress_ratio;
+        let work = ld.work_bufs();
+        self.set_cache_position(Some(state.pos));
+
+        // Pass A: embed + pre-core + core Pass 0 + syndrome 1.
+        {
+            let pass = ctx.begin_concurrent()?;
+            pass.set_label("decode-loop-p1");
+            self.encode_decode_embed(ctx, &pass, s, slot_in, None)?;
+            let mut pending = false;
+            for lid in 0..cs {
+                pending = self.encode_decode_layer(
+                    ctx,
+                    &pass,
+                    state,
+                    s,
+                    lid,
+                    None,
+                    pending,
+                    lid + 1 < cs,
+                    true,
+                )?;
+            }
+            copy_words(ctx, &pass, &s.hyper, &ld.anchor_h)?;
+            pass.level_barrier(&[&ld.anchor_h, &s.hyper])?;
+            sidecar.snapshot_pre_decode(ctx, &pass, &state.layers, conv_slot, ld)?;
+            for lid in cs..ce {
+                pending = self.encode_decode_layer(
+                    ctx,
+                    &pass,
+                    state,
+                    s,
+                    lid,
+                    None,
+                    pending,
+                    lid + 1 < ce,
+                    true,
+                )?;
+            }
+            loop_hc_syndrome(ctx, &pass, &s.hyper, &ld.syn1, 1, h, g)?;
+            pass.level_barrier(&[&ld.syn1, &s.hyper])?;
+            pass.end()?.commit()?.wait_polled()?;
+        }
+
+        let syn1 = ld.syn1.to_f32()?[0];
+        if syn1 <= sidecar.tau_p1 {
+            sidecar.stats.record(1);
+            let pass = ctx.begin_concurrent()?;
+            pass.set_label("decode-loop-coda-p1");
+            let mut pending = false;
+            for lid in ce..num_layers {
+                pending = self.encode_decode_layer(
+                    ctx,
+                    &pass,
+                    state,
+                    s,
+                    lid,
+                    None,
+                    pending,
+                    true,
+                    true,
+                )?;
+            }
+            self.encode_decode_head(ctx, &pass, state, s, slot_out, draw, pending)?;
+            let committed = pass.end()?.commit()?;
+            state.advance(1);
+            return Ok(Some(committed));
+        }
+
+        // Pass B: snapshot commit_p1 + restore pre-core + Entry(0) + core Pass 1 + syndrome 2.
+        {
+            let pass = ctx.begin_concurrent()?;
+            pass.set_label("decode-loop-p2");
+            copy_words(ctx, &pass, &s.hyper, &ld.s_prev)?;
+            pass.level_barrier(&[&ld.s_prev, &s.hyper])?;
+            sidecar.snapshot_p1_decode(
+                ctx,
+                &pass,
+                &state.layers,
+                conv_slot,
+                state.pos,
+                ratio,
+                ld,
+            )?;
+            sidecar.restore_pre_decode(ctx, &pass, &state.layers, conv_slot, ld)?;
+            sidecar.apply_entry(
+                ctx,
+                &pass,
+                0,
+                &ld.anchor_h,
+                &ld.s_prev,
+                &s.hyper,
+                &work,
+                1,
+                false,
+            )?;
+            let mut pending = false;
+            for lid in cs..ce {
+                if sidecar.has_mixer(lid) {
+                    sidecar.apply_mixer(
+                        ctx,
+                        &pass,
+                        0,
+                        lid,
+                        &s.hyper,
+                        &ld.s_prev,
+                        &work,
+                        1,
+                        false,
+                    )?;
+                }
+                let allow_defer = lid + 1 < ce && !sidecar.has_mixer(lid + 1);
+                pending = self.encode_decode_layer(
+                    ctx,
+                    &pass,
+                    state,
+                    s,
+                    lid,
+                    None,
+                    pending,
+                    allow_defer,
+                    false,
+                )?;
+            }
+            loop_hc_syndrome(ctx, &pass, &s.hyper, &ld.syn2, 1, h, g)?;
+            pass.level_barrier(&[&ld.syn2, &s.hyper])?;
+            pass.end()?.commit()?.wait_polled()?;
+        }
+
+        let syn2 = ld.syn2.to_f32()?[0];
+        if syn2 <= sidecar.tau_p2 {
+            sidecar.stats.record(2);
+            let pass = ctx.begin_concurrent()?;
+            pass.set_label("decode-loop-coda-p2");
+            sidecar.restore_p1_decode(
+                ctx,
+                &pass,
+                &state.layers,
+                conv_slot,
+                state.pos,
+                ratio,
+                ld,
+            )?;
+            let mut pending = false;
+            for lid in ce..num_layers {
+                pending = self.encode_decode_layer(
+                    ctx,
+                    &pass,
+                    state,
+                    s,
+                    lid,
+                    None,
+                    pending,
+                    true,
+                    true,
+                )?;
+            }
+            self.encode_decode_head(ctx, &pass, state, s, slot_out, draw, pending)?;
+            let committed = pass.end()?.commit()?;
+            state.advance(1);
+            return Ok(Some(committed));
+        }
+
+        // Pass C + Coda: restore pre-core + Entry(1) + core Pass 2 + restore commit_p1 + coda.
+        sidecar.stats.record(3);
+        let pass = ctx.begin_concurrent()?;
+        pass.set_label("decode-loop-p3-coda");
+        copy_words(ctx, &pass, &s.hyper, &ld.s_prev)?;
+        pass.level_barrier(&[&ld.s_prev, &s.hyper])?;
+        sidecar.restore_pre_decode(ctx, &pass, &state.layers, conv_slot, ld)?;
+        sidecar.apply_entry(
+            ctx,
+            &pass,
+            1,
+            &ld.anchor_h,
+            &ld.s_prev,
+            &s.hyper,
+            &work,
+            1,
+            false,
+        )?;
+        let mut pending = false;
+        for lid in cs..ce {
+            if sidecar.has_mixer(lid) {
+                sidecar.apply_mixer(
+                    ctx,
+                    &pass,
+                    1,
+                    lid,
+                    &s.hyper,
+                    &ld.s_prev,
+                    &work,
+                    1,
+                    false,
+                )?;
+            }
+            let allow_defer = lid + 1 < ce && !sidecar.has_mixer(lid + 1);
+            pending = self.encode_decode_layer(
+                ctx,
+                &pass,
+                state,
+                s,
+                lid,
+                None,
+                pending,
+                allow_defer,
+                false,
+            )?;
+        }
+        sidecar.barrier_core_state(&pass, &state.layers, conv_slot, true)?;
+        sidecar.restore_p1_decode(
+            ctx,
+            &pass,
+            &state.layers,
+            conv_slot,
+            state.pos,
+            ratio,
+            ld,
+        )?;
+        for lid in ce..num_layers {
+            pending = self.encode_decode_layer(
+                ctx,
+                &pass,
+                state,
+                s,
+                lid,
+                None,
+                pending,
+                true,
+                true,
+            )?;
+        }
+        self.encode_decode_head(ctx, &pass, state, s, slot_out, draw, pending)?;
+        let committed = pass.end()?.commit()?;
+        state.advance(1);
+        Ok(Some(committed))
     }
 
     /// Single-row hyper-connection read: `s.hyper` → `s.hc.mixed` (+ `inj`).
@@ -7917,6 +8819,7 @@ impl LanguageModel for Qwen4ExpModel {
             options.ngram_checkpoint.as_deref(),
             options.mmproj.as_deref(),
             options.dflash2.as_deref(),
+            options.loop_sidecar.as_ref(),
         )
         .and_then(|mut model| {
             model.set_kv_format(kv_format);
@@ -7944,6 +8847,8 @@ impl LanguageModel for Qwen4ExpModel {
                     model.spec_max_drafts
                 };
             }
+            #[cfg(target_os = "linux")]
+            model.configure_draft_depth(ctx);
             // A GGUF load under an explicit or auto-derived memory limit fits
             // its context and prefill chunk to that budget (capped on Linux to
             // stay within Vulkan's GPU working set).
@@ -8286,7 +9191,29 @@ impl LanguageModel for Qwen4ExpModel {
     }
 
     fn supports_parking(&self) -> bool {
-        true
+        !self.uses_adaptive_decode()
+    }
+
+    fn uses_adaptive_decode(&self) -> bool {
+        self.weights
+            .loop_sidecar
+            .as_deref()
+            .is_some_and(super::loop_sidecar::LoopSidecarWeights::uses_adaptive_decode)
+    }
+
+    fn run_adaptive_decode_step<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &mut DecodeState,
+        scratch: &Scratch,
+        slot_in: usize,
+        slot_out: usize,
+        token: u32,
+        draw: Draw<'_>,
+    ) -> Result<Option<PendingPass<'a>>> {
+        Qwen4ExpModel::run_adaptive_decode_step(
+            self, ctx, state, scratch, slot_in, slot_out, token, draw,
+        )
     }
 
     fn encode_parked_step<'a>(
@@ -8378,11 +9305,26 @@ impl LanguageModel for Qwen4ExpModel {
         scratch.sync.release()
     }
 
+    #[cfg(target_os = "linux")]
+    fn default_mtp_drafts(&self, _ctx: &MetalContext) -> usize {
+        self.default_drafts
+    }
+
     fn max_drafts(&self) -> usize {
         Qwen4ExpModel::max_drafts(self)
     }
 
+    fn serial_draft_ramp(&self) -> bool {
+        self.mtp_wide_row_invariant && self.config.gguf_down_cols.is_none()
+    }
+
     fn max_copy_drafts(&self) -> usize {
+        // Keep automatic copies inside the fused Q4 verification window.
+        // When this equals the neural maximum, both follow the request cap.
+        #[cfg(target_os = "linux")]
+        if self.mtp_wide_row_invariant && self.config.gguf_down_cols.is_none() {
+            return self.verify_max_drafts().min(crate::spec_control::NARROW_COPY);
+        }
         Qwen4ExpModel::verify_max_drafts(self)
     }
 

@@ -93,6 +93,46 @@ fn ring_ranges(lo: usize, pos: usize, slots: usize) -> Vec<(usize, usize)> {
     }
 }
 
+/// Whether a ring of `slots` in a state at `cur`, fed by this state from
+/// `fed_from` on, still holds the `window` positions below `pos`: the
+/// latest `slots` positions are in the ring, and those this state wrote are
+/// from `fed_from - window` on (a restore at `fed_from` wrote that window,
+/// the feeds since the rest).
+pub(crate) fn ring_holds(
+    cur: usize,
+    fed_from: usize,
+    pos: usize,
+    window: usize,
+    slots: usize,
+) -> bool {
+    let lo = pos.saturating_sub(window);
+    fed_from <= pos && pos <= cur && cur - lo <= slots
+}
+
+impl Gemma4State {
+    /// The rings' `window` positions below `pos` (fewer at the start) in a
+    /// snapshot, `h_last` as it is now; the caller checked the rings hold
+    /// them ([`ring_holds`]).
+    fn ring_snapshot(&self, ctx: &MetalContext, pos: usize) -> Result<Gemma4Snapshot> {
+        let lo = pos.saturating_sub(self.window);
+        let mut tensors = Vec::new();
+        for (ring, slots, per_slot) in rings(self) {
+            // A fixed size (the window's), whatever the position: the
+            // server sizes checkpoints from the shapes.
+            let t = Tensor::zeros(ctx, &[self.window * per_slot / 2], DType::F16)?;
+            let mut at = 0;
+            for (start, count) in ring_ranges(lo, pos, slots) {
+                host_copy_at(ring, start * per_slot, &t, at, count * per_slot);
+                at += count * per_slot;
+            }
+            tensors.push(t);
+        }
+        let h_last = Tensor::zeros(ctx, &[self.h_last.numel()], DType::F32)?;
+        host_copy(&self.h_last, &h_last, h_last.byte_len());
+        Ok(Gemma4Snapshot { pos, tensors, h_last })
+    }
+}
+
 impl DecodeStateApi for Gemma4State {
     type Snapshot = Gemma4Snapshot;
 
@@ -152,22 +192,39 @@ impl DecodeStateApi for Gemma4State {
     }
 
     fn snapshot(&self, ctx: &MetalContext) -> Result<Gemma4Snapshot> {
-        let lo = self.pos.saturating_sub(self.window);
-        let mut tensors = Vec::new();
-        for (ring, slots, per_slot) in rings(self) {
-            // A fixed size (the window's), whatever the position: the
-            // server sizes checkpoints from the shapes.
-            let t = Tensor::zeros(ctx, &[self.window * per_slot / 2], DType::F16)?;
-            let mut at = 0;
-            for (start, count) in ring_ranges(lo, self.pos, slots) {
-                host_copy_at(ring, start * per_slot, &t, at, count * per_slot);
-                at += count * per_slot;
-            }
-            tensors.push(t);
+        self.ring_snapshot(ctx, self.pos)
+    }
+
+    /// The rings keep `slots - window` positions beyond the window (at
+    /// least [`ATTN_ROWS`](super::model::ATTN_ROWS), more where a prefill
+    /// runs longer chunks or non-causal vision), so a
+    /// position that many tokens back still has its whole window in them,
+    /// provided this state wrote it: a restore brings back only the window
+    /// below the position it restores to, so the slots below that hold
+    /// another lineage's rows ([`ring_holds`]).
+    ///
+    /// `h_last` is the current one, not the one at `pos`, which no pass
+    /// kept. Nothing reads it there: a resumed prompt feeds at least its
+    /// last token, and every pass rewrites `h_last` before a draft reads it.
+    /// A caller that drafted straight after a restore here would get other
+    /// drafts, never other verified tokens.
+    fn snapshot_at(
+        &self,
+        ctx: &MetalContext,
+        pos: usize,
+        fed_from: usize,
+    ) -> Result<Option<Gemma4Snapshot>> {
+        let held = rings(self).iter().all(|&(_, slots, _)| {
+            ring_holds(self.pos, fed_from, pos, self.window, slots)
+        });
+        if !held {
+            return Ok(None);
         }
-        let h_last = Tensor::zeros(ctx, &[self.h_last.numel()], DType::F32)?;
-        host_copy(&self.h_last, &h_last, h_last.byte_len());
-        Ok(Gemma4Snapshot { pos: self.pos, tensors, h_last })
+        self.ring_snapshot(ctx, pos).map(Some)
+    }
+
+    fn can_snapshot_at(&self) -> bool {
+        true
     }
 
     fn restore(
@@ -446,6 +503,28 @@ pub(crate) fn draft_caps(wide_ok: bool) -> (usize, usize) {
     }
 }
 
+/// The served id of a Gemma 4 file from its `general.name`, per-layer
+/// embedding width and layer count. The PLE models are told apart by their
+/// layer count, as llama.cpp does (35 layers E2B, 42 E4B); any other count
+/// keeps the E4B id it had before E2B loaded. MedGemma 2 has one PLE model
+/// (E4B), so its name alone decides.
+pub(crate) fn served_id_of(name: &str, ple_dim: u64, block_count: u64) -> &'static str {
+    let is_med = name.to_ascii_lowercase().contains("medgemma");
+    if ple_dim > 0 {
+        if is_med {
+            "medgemma-2-e4b-it"
+        } else if block_count == 35 {
+            "gemma-4-e2b"
+        } else {
+            "gemma-4-e4b"
+        }
+    } else if is_med {
+        "medgemma-2-26b-a4b-it"
+    } else {
+        <Gemma4Model as LanguageModel>::MODEL_ID
+    }
+}
+
 impl LanguageModel for Gemma4Model {
     type State = Gemma4State;
     type Scratch = Scratch;
@@ -456,16 +535,11 @@ impl LanguageModel for Gemma4Model {
         let Ok(g) = crate::gguf::Gguf::open(path) else {
             return Self::MODEL_ID;
         };
-        let name = g.str("general.name").unwrap_or("").to_ascii_lowercase();
-        let ple_dim = g.u64("gemma4.embedding_length_per_layer_input").unwrap_or(0);
-        let is_med = name.contains("medgemma");
-        if ple_dim > 0 {
-            if is_med { "medgemma-2-e4b-it" } else { "gemma-4-e4b" }
-        } else if is_med {
-            "medgemma-2-26b-a4b-it"
-        } else {
-            Self::MODEL_ID
-        }
+        served_id_of(
+            g.str("general.name").unwrap_or(""),
+            g.u64("gemma4.embedding_length_per_layer_input").unwrap_or(0),
+            g.u64("gemma4.block_count").unwrap_or(0),
+        )
     }
 
     fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
@@ -516,7 +590,7 @@ impl LanguageModel for Gemma4Model {
                         crate::qwen4exp::weights::physical_memory(),
                         crate::qwen4exp::weights::available_memory(),
                         working_set,
-                        crate::qwen4exp::weights::aurora_gpu_budget(),
+                        crate::qwen4exp::weights::aurora_gpu_budget(ctx),
                         false,
                     )
                 })

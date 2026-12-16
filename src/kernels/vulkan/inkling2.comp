@@ -6362,6 +6362,13 @@ void main() {
 // ---------------------------------------------------------------------------
 // 32. Fused MoE router + expert bucketing (`rows <= 8`, `E <= 256`, `K <= 16`).
 // Eliminates 48 dispatches and 48 barriers per verify pass!
+// Each expert's entries go to `sorted_rk` in entry order (`row * K + k`), as a
+// stable counting sort would place them: an entry's position within its
+// expert's range is the number of earlier entries routed to the same expert,
+// counted in `rb_eid` (all rows * K entries; the host's rows <= 8 and K <= 16
+// keep that within its 128). With an atomic cursor the order inside a tile
+// followed subgroup timing, and `moe_gu_m4` rounds a row differently in
+// different slots of a tile, so the same verify rows changed from run to run.
 // Grid: (1, 1, 1), 256 threads (8 subgroups).
 // Buffers: 0 logits, 1 bias, 2 out_ids, 3 out_w, 4 sorted_rk, 5 tiles, 6 n_tiles.
 // Params: 7 rows, 8 E, 9 K, 10 has_bias, 11 route_scale.
@@ -6369,10 +6376,10 @@ void main() {
 #ifdef KERNEL_inkling2_router_bucket
 shared uint rb_counts[256];
 shared uint rb_offsets[256];
-shared uint rb_cursor[256];
 shared uint rb_tile_offs[256];
 shared uint rb_sg_c[8];
 shared uint rb_sg_t[8];
+shared uint rb_eid[128];
 
 void main() {
     const uint tid = gl_LocalInvocationIndex;
@@ -6476,6 +6483,7 @@ void main() {
             const float inv = route_scale / max(wsum, 1e-20);
             U32(arg(2)).v[sg * K + lane] = my_e;
             F32(arg(3)).v[sg * K + lane] = my_w * inv;
+            rb_eid[sg * K + lane] = my_e;
             atomicAdd(rb_counts[my_e], 1u);
         }
     }
@@ -6503,7 +6511,6 @@ void main() {
         const uint off = base_c + ex_c;
         const uint toff = base_t + ex_t;
         rb_offsets[tid] = off;
-        rb_cursor[tid] = off;
         rb_tile_offs[tid] = toff;
     }
     if (tid == 0u) {
@@ -6522,8 +6529,10 @@ void main() {
     barrier();
 
     if (sg < rows && lane < K) {
-        const uint pos = atomicAdd(rb_cursor[my_e], 1u);
-        U32(arg(4)).v[pos] = sg * K + lane;
+        const uint idx = sg * K + lane;
+        uint rank = 0u;
+        for (uint j = 0u; j < idx; j++) rank += rb_eid[j] == my_e ? 1u : 0u;
+        U32(arg(4)).v[rb_offsets[my_e] + rank] = idx;
     }
     if (tid < E) {
         const uint c = rb_counts[tid];
@@ -7739,6 +7748,8 @@ void main() {
 //     Loads W_router ONCE across all `rows` tokens using 512-element K tiles
 //     (exact 8-lane butterfly order matching inkling2_router_bf16).
 //     Eliminates 48 dispatches & 48 barriers per verify step.
+//     Places each expert's entries in entry order, like kernel 32 (all
+//     rows * K <= 128 entries in `rbb_eid`).
 // Grid: (1, 1, 1), tg in {512, 1024} threads (64 or 128 8-lane expert groups).
 // Buffers: 0 x ([rows, H]), 1 w_router ([E, H] BF16), 2 bias ([E]),
 //          3 exp_ids, 4 exp_w, 5 sorted_rk, 6 tiles, 7 n_tiles.
@@ -7750,10 +7761,10 @@ shared float rbb_x[8 * 512];
 shared float rbb_logits[8 * 256];
 shared uint rbb_counts[256];
 shared uint rbb_offsets[256];
-shared uint rbb_cursor[256];
 shared uint rbb_tile_offs[256];
 shared uint rbb_sg_c[8];
 shared uint rbb_sg_t[8];
+shared uint rbb_eid[128];
 
 void main() {
     const uint tid = gl_LocalInvocationIndex;
@@ -7960,6 +7971,7 @@ void main() {
             const float inv = route_scale / max(wsum, 1e-20);
             U32(arg(3)).v[sg * K + lane] = my_e;
             F32(arg(4)).v[sg * K + lane] = my_w * inv;
+            rbb_eid[sg * K + lane] = my_e;
             atomicAdd(rbb_counts[my_e], 1u);
         }
     }
@@ -7990,7 +8002,6 @@ void main() {
             const uint off = base_c + ex_c;
             const uint toff = base_t + ex_t;
             rbb_offsets[tid] = off;
-            rbb_cursor[tid] = off;
             rbb_tile_offs[tid] = toff;
         }
         if (tid == 0u) {
@@ -8010,8 +8021,10 @@ void main() {
     barrier();
 
     if (sg < rows && lane < K) {
-        const uint pos = atomicAdd(rbb_cursor[my_e], 1u);
-        U32(arg(5)).v[pos] = sg * K + lane;
+        const uint idx = sg * K + lane;
+        uint rank = 0u;
+        for (uint j = 0u; j < idx; j++) rank += rbb_eid[j] == my_e ? 1u : 0u;
+        U32(arg(5)).v[rbb_offsets[my_e] + rank] = idx;
     }
     if (tid < E) {
         const uint c = rbb_counts[tid];

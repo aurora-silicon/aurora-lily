@@ -1659,6 +1659,140 @@ pub fn sdpa_decode_split64<'c>(
     )
 }
 
+/// A run of causal queries sharing the decode kernel and split count.
+/// `len` includes the last row. The grid's Z dimension indexes the rows.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn sdpa_decode_q8_gated_rows(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k: Kv<'_>,
+    v: Kv<'_>,
+    gate: &Tensor,
+    gated_out: &Tensor,
+    len: usize,
+    rows: usize,
+    scale: f32,
+    split_scratch: (&Tensor, &Tensor),
+) -> Result<()> {
+    let (kvh, max_seq, d) = k.shape();
+    let nq = q.numel() / (rows * d);
+    if len <= SDPA_SPLIT {
+        let name = if rows == 1 {
+            "sdpa_decode_single_q8_gate"
+        } else {
+            "sdpa_verify_single_q8_gate"
+        };
+        let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &p,
+            &[
+                q.binding(),
+                k.values.binding(),
+                k.scales()?.binding(),
+                v.values.binding(),
+                v.scales()?.binding(),
+                gate.binding(),
+                gated_out.binding(),
+            ],
+            &[
+                &u32_bytes(d),
+                &u32_bytes(max_seq),
+                &u32_bytes(len),
+                &u32_bytes(nq / kvh),
+                &scale.to_ne_bytes(),
+            ],
+            Grid::Threadgroups { groups: (nq, 1, rows), threadgroup: (256, 1, 1) },
+        );
+    }
+    sdpa_decode_q8_split_inner(
+        ctx,
+        pass,
+        q,
+        k,
+        v,
+        gated_out,
+        Some(gate),
+        len,
+        rows,
+        scale,
+        split_scratch,
+        SDPA_SPLIT64,
+        if rows == 1 { "sdpa_decode_split64_q8" } else { "sdpa_verify_split64_q8" },
+    )
+}
+
+/// Verify with the same Q8 dequantization, reduction order and gate as
+/// single-token decode. Split a batch only where decode changes its tiling.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_verify_q8_gated<'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_cache: impl Into<Kv<'c>>,
+    gate: &Tensor,
+    out: &Tensor,
+    pos: usize,
+    scale: f32,
+    scratch: &Tensor,
+) -> Result<()> {
+    let (k, v) = (k_cache.into(), v_cache.into());
+    let (kvh, max_seq, d) = k.shape();
+    ensure!(
+        Kv::pair_format(&k, &v)? == KvFormat::Q8 && d == 256,
+        "expected Q8 KV with D=256"
+    );
+    ensure!(q.shape().len() == 3 && q.shape()[2] == d, "expected [M, NQ, D]");
+    let (m, nq) = (q.shape()[0], q.shape()[1]);
+    ensure!(
+        m > 0
+            && kvh > 0
+            && nq.is_multiple_of(kvh)
+            && pos + m <= max_seq
+            && pos + m < GQA_FOLD_MIN_CONTEXT,
+        "invalid Q8 verify dimensions"
+    );
+    ensure!(
+        [q, gate, out]
+            .iter()
+            .all(|t| t.dtype() == DType::BF16 && t.numel() == m * nq * d),
+        "expected BF16 Q/gate/output"
+    );
+    let mut start = 0;
+    let mut offset = 0;
+    while start < m {
+        let first = pos + start + 1;
+        let limit = SDPA_SPLIT.max(first.next_multiple_of(SDPA_SPLIT64));
+        let rows = (limit - first + 1).min(m - start);
+        let len = pos + start + rows;
+        let n =
+            if len <= SDPA_SPLIT { 0 } else { rows * nq * len.div_ceil(SDPA_SPLIT64) };
+        let view = |t: &Tensor| t.view(start * nq * d, &[rows, nq, d]);
+        sdpa_decode_q8_gated_rows(
+            ctx,
+            pass,
+            &view(q)?,
+            k,
+            v,
+            &view(gate)?,
+            &view(out)?,
+            len,
+            rows,
+            scale,
+            (
+                &scratch.view(offset, &[n * d])?,
+                &scratch.view(offset + n * d, &[n * 2])?,
+            ),
+        )?;
+        start += rows;
+        offset += n * (d + 2);
+    }
+    Ok(())
+}
+
 /// [`sdpa_decode_split64`] with Qwen4's BF16 output gate
 /// `bf16(bf16(attn) / (1 + exp(-bf16(gate))))` folded into the split-combine
 /// dispatch (`sdpa_decode_combine_bf16_gate[_bits]`), writing directly to
@@ -1706,48 +1840,23 @@ pub fn sdpa_decode_split64_bf16_gated<'c>(
         let splits = len.div_ceil(SDPA_SPLIT64);
         let fits =
             partials.numel() >= nq * splits * d && stats.numel() >= nq * splits * 2;
-        if format == KvFormat::Q8 && len <= SDPA_SPLIT && d == 256 {
-            let p = ctx.pipeline("sdpa_decode_single_q8_gate", SOURCE, MslVersion::V3_1)?;
-            return pass.dispatch_at(
-                &p,
-                &[
-                    q.binding(),
-                    k_kv.values.binding(),
-                    k_kv.scales()?.binding(),
-                    v_kv.values.binding(),
-                    v_kv.scales()?.binding(),
-                    gate.binding(),
-                    gated_out.binding(),
-                ],
-                &[
-                    &u32_bytes(d),
-                    &u32_bytes(max_seq),
-                    &u32_bytes(len),
-                    &u32_bytes(nq / kvh),
-                    &scale.to_ne_bytes(),
-                ],
-                Grid::Threadgroups { groups: (nq, 1, 1), threadgroup: (256, 1, 1) },
-            );
-        }
         if format == KvFormat::Q8
-            && len > SDPA_SPLIT64
-            && fits
             && d == 256
             && len < GQA_FOLD_MIN_CONTEXT
+            && (len <= SDPA_SPLIT || fits)
         {
-            return sdpa_decode_q8_split_inner(
+            return sdpa_decode_q8_gated_rows(
                 ctx,
                 pass,
                 q,
                 k_kv,
                 v_kv,
+                gate,
                 gated_out,
-                Some(gate),
                 len,
+                1,
                 scale,
                 split_scratch,
-                SDPA_SPLIT64,
-                "sdpa_decode_split64_q8",
             );
         }
         let short = len <= SDPA_SPLIT64 && bfloat_kernels(ctx);
@@ -2121,6 +2230,7 @@ fn sdpa_decode_q8_split(
         out,
         None,
         len,
+        1,
         scale,
         split_scratch,
         split,
@@ -2138,6 +2248,7 @@ fn sdpa_decode_q8_split_inner(
     out: &Tensor,
     bf16_gate: Option<&Tensor>,
     len: usize,
+    rows: usize,
     scale: f32,
     (partials, stats): (&Tensor, &Tensor),
     split: usize,
@@ -2177,10 +2288,13 @@ fn sdpa_decode_q8_split_inner(
             &u32_bytes(max_seq),
             &u32_bytes(len),
             &u32_bytes(splits),
-            &u32_bytes(nq / kvh),
+            &u32_bytes(nq / rows / kvh),
             &scale.to_ne_bytes(),
         ],
-        Grid::Threadgroups { groups: (nq, splits, 1), threadgroup: (256, 1, 1) },
+        Grid::Threadgroups {
+            groups: (nq / rows, splits, rows),
+            threadgroup: (256, 1, 1),
+        },
     )?;
     pass.level_barrier(&[partials, stats])?;
     if let Some(gate) = bf16_gate {

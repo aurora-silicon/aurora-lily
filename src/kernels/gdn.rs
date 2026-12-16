@@ -238,8 +238,10 @@ pub fn gdn_step_conv_gated_fused(
 }
 
 /// Fused `conv1d_prefill` (KD = 4, double-buffered `win_in -> win_out`) +
-/// coalesced multi-token GDN verify scan (`1 <= M <= 8`) with coalesced
-/// mid-state snapshots + fused gated RMSNorm on Linux Vulkan.
+/// coalesced multi-token GDN verify scan (`1 <= M <= 16`) with coalesced
+/// mid-state snapshots + fused gated RMSNorm on Linux Vulkan. With
+/// `decode_precision`, match the fused decode step's F32 Q/K normalization
+/// on configurations that use it. Prompt prefill retains the BF16 scan.
 /// Returns `Ok(false)` when unsupported so the caller falls back to the
 /// separate dispatches.
 #[cfg(target_os = "linux")]
@@ -263,6 +265,7 @@ pub fn gdn_verify_conv_gated_fused(
     num_k_heads: usize,
     mid: Option<&Tensor>,
     conv_in_out: Option<&Tensor>,
+    decode_precision: bool,
     eps: f32,
     gate_act: GdnGate,
 ) -> Result<bool> {
@@ -327,8 +330,16 @@ pub fn gdn_verify_conv_gated_fused(
         }
         None => 0,
     };
-    let pipeline =
-        ctx.pipeline("gdn_verify_conv_gated_coalesced", SOURCE, MslVersion::V3_1)?;
+    let kernel = if decode_precision
+        && vpk == 2
+        && ctx.max_workgroup_invocations() >= 1024
+        && !old_gdn_step()
+    {
+        "gdn_verify_conv_gated_decode"
+    } else {
+        "gdn_verify_conv_gated_coalesced"
+    };
+    let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[

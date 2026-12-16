@@ -22,6 +22,7 @@ pub mod gemma4;
 pub mod glm53;
 pub mod hc;
 pub mod inkling2;
+pub mod loop_sidecar;
 pub mod mistral_embed;
 pub mod moe;
 pub mod norm;

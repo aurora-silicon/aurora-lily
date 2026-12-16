@@ -261,6 +261,84 @@ fn e4b_dense_ple_shared_kv_header_parses() {
     assert_eq!(c.kv_source[41], 23);
 }
 
+/// Gemma 4 E2B (unsloth gemma-4-E2B-it GGUF header): one MLP width a
+/// layer, the 20 shared-KV layers twice as wide as the 15 that own a cache.
+#[test]
+fn e2b_per_layer_ff_header_parses() {
+    let mut m = BTreeMap::new();
+    let mut put = |k: &str, v: Value| {
+        m.insert(k.to_string(), v);
+    };
+    put("general.architecture", Value::Str("gemma4".into()));
+    for (k, v) in [
+        ("block_count", 35u32),
+        ("context_length", 131072),
+        ("embedding_length", 1536),
+        ("attention.head_count", 8),
+        ("attention.head_count_kv", 1),
+        ("attention.key_length", 512),
+        ("attention.value_length", 512),
+        ("attention.key_length_swa", 256),
+        ("attention.value_length_swa", 256),
+        ("attention.sliding_window", 512),
+        ("attention.shared_kv_layers", 20),
+        ("embedding_length_per_layer_input", 256),
+        ("rope.dimension_count", 512),
+        ("rope.dimension_count_swa", 256),
+    ] {
+        put(&format!("gemma4.{k}"), Value::U32(v));
+    }
+    let ff: Vec<usize> = (0..35).map(|il| if il < 15 { 6144 } else { 12288 }).collect();
+    put(
+        "gemma4.feed_forward_length",
+        Value::Array(ff.iter().map(|&w| Value::U32(w as u32)).collect()),
+    );
+    put("gemma4.rope.freq_base", Value::F32(1e6));
+    put("gemma4.rope.freq_base_swa", Value::F32(1e4));
+    put("gemma4.attention.layer_norm_rms_epsilon", Value::F32(1e-6));
+    put("gemma4.final_logit_softcapping", Value::F32(30.0));
+    put(
+        "gemma4.attention.sliding_window_pattern",
+        Value::Array((0..35).map(|il| Value::Bool(il % 5 != 4)).collect()),
+    );
+    put("tokenizer.ggml.bos_token_id", Value::U32(2));
+    put("tokenizer.ggml.eos_token_id", Value::U32(106));
+    let c = Config::from_metadata(&m, VOCAB).unwrap();
+    assert_eq!(c.ff, ff);
+    assert_eq!(
+        (c.ff_of(0), c.ff_of(14), c.ff_of(15), c.ff_of(34)),
+        (6144, 6144, 12288, 12288)
+    );
+    assert_eq!(c.max_ff(), 12288);
+    assert!(!c.is_moe() && c.has_ple());
+    assert_eq!(c.n_kv_layers(), 15);
+    assert_eq!((c.kv_source[15], c.kv_source[19], c.kv_source[34]), (13, 14, 14));
+
+    // A list of another length, and one entry the GEMM does not take.
+    let mut short = m.clone();
+    short.insert(
+        "gemma4.feed_forward_length".into(),
+        Value::Array(vec![Value::U32(6144); 34]),
+    );
+    assert!(err(&short, VOCAB).contains("34 entries"), "{}", err(&short, VOCAB));
+    let mut odd = m.clone();
+    let mut widths: Vec<Value> = ff.iter().map(|&w| Value::U32(w as u32)).collect();
+    widths[20] = Value::U32(12300);
+    odd.insert("gemma4.feed_forward_length".into(), Value::Array(widths));
+    let e = err(&odd, VOCAB);
+    assert!(e.contains("layer 20") && e.contains("multiples of 64"), "{e}");
+
+    // validate() itself (configs built in code skip the reader's checks).
+    let mut c = Config::gemma4_e4b();
+    c.ff.pop();
+    let e = format!("{:#}", c.validate().unwrap_err());
+    assert!(e.contains("41 feed_forward_length entries"), "{e}");
+    let mut c = Config::gemma4_e4b();
+    c.ff[3] = 0;
+    let e = format!("{:#}", c.validate().unwrap_err());
+    assert!(e.contains("layer 3: feed_forward_length 0"), "{e}");
+}
+
 /// The published files' global layers keep 64 of 256 RoPE pairs in their
 /// K caches (V is their K projection, the pairs from 64 on do not turn);
 /// the sliding-window layers whole heads.
@@ -317,4 +395,23 @@ fn config_validation_bounds_the_k_cache_pairs() {
         c.k_rot[5] = bad;
         assert!(c.validate().is_err(), "k_rot {bad}");
     }
+}
+
+/// The layers whose caches the draft model reads: each kind's last
+/// KV-owning layer (E4B's 40 and 41 share 22's and 23's caches).
+#[test]
+fn the_draft_model_reads_each_kinds_last_kv_owning_layer() {
+    let e4b = Config::gemma4_e4b();
+    assert_eq!(
+        (e4b.last_kv_layer(true), e4b.last_kv_layer(false)),
+        (Some(22), Some(23))
+    );
+    let a26 = Config::gemma4_26b_a4b();
+    assert_eq!(
+        (a26.last_kv_layer(true), a26.last_kv_layer(false)),
+        (Some(28), Some(29))
+    );
+    let mut global = Config::gemma4_26b_a4b();
+    global.swa = vec![false; global.n_layer];
+    assert_eq!(global.last_kv_layer(true), None);
 }

@@ -302,6 +302,38 @@ fn dashboard() -> (Arc<Board>, Dashboard) {
     (board.clone(), Dashboard::new(board, config()))
 }
 
+#[test]
+fn loaded_mtp_default_preserves_the_command_line_override() {
+    for given in [None, Some("0"), Some("2"), Some("3"), Some("5")] {
+        let mut cfg = config();
+        cfg.settings = settings::build(
+            &[settings::FlagValue {
+                name: "mtp_drafts".into(),
+                given: given.map(str::to_owned),
+                default: None,
+            }],
+            &[],
+        );
+        let board = Arc::new(Board::default());
+        let dash = Dashboard::new(board.clone(), cfg);
+        board.loaded(Loaded {
+            default_mtp_drafts: 7,
+            max_batch: 1,
+            weights_bytes: 0,
+            ngram: None,
+        });
+        let cap = dash
+            .settings()
+            .settings
+            .into_iter()
+            .find(|s| s.name == "mtp_drafts")
+            .expect("MTP setting");
+        assert_eq!(cap.default, Some(contract::SettingValue::Int(7)));
+        let expected = given.unwrap_or("7").parse().expect("number");
+        assert_eq!(cap.value, Some(contract::SettingValue::Int(expected)));
+    }
+}
+
 const READY: EngineNow = EngineNow { state: State::Ready, waiting: 0 };
 const LOCAL: Connection = Connection {
     peer: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000)),
@@ -1172,10 +1204,20 @@ fn before_the_first_load_the_cache_shows_the_command_lines_limits() {
 fn the_ngram_tier_follows_the_loaded_table() {
     let (board, d) = dashboard();
     assert_eq!(d.status(READY).tiers.ngram, None, "nothing loaded");
-    board.loaded(Loaded { max_batch: 4, weights_bytes: 1, ngram: None });
+    board.loaded(Loaded {
+        default_mtp_drafts: 2,
+        max_batch: 4,
+        weights_bytes: 1,
+        ngram: None,
+    });
     assert_eq!(d.status(READY).tiers.ngram, None, "a model without a table");
     let resident = NgramFacts { bytes: 30 << 30, paged: None };
-    board.loaded(Loaded { max_batch: 4, weights_bytes: 1, ngram: Some(resident) });
+    board.loaded(Loaded {
+        default_mtp_drafts: 2,
+        max_batch: 4,
+        weights_bytes: 1,
+        ngram: Some(resident),
+    });
     assert_eq!(
         d.status(READY).tiers.ngram,
         Some(NgramTier { bytes: 30 << 30, resident_share: 1.0 }),
@@ -1184,7 +1226,12 @@ fn the_ngram_tier_follows_the_loaded_table() {
     // A measurement belongs to the load it was taken in.
     let gone = || Some(NgramFacts { bytes: 100, paged: Some(Weak::new()) });
     lock(&d.meter).ngram = Some((board_loads(&board), Instant::now(), 0.5));
-    board.loaded(Loaded { max_batch: 4, weights_bytes: 1, ngram: gone() });
+    board.loaded(Loaded {
+        default_mtp_drafts: 2,
+        max_batch: 4,
+        weights_bytes: 1,
+        ngram: gone(),
+    });
     assert_eq!(
         d.status(READY).tiers.ngram.map(|n| n.resident_share),
         Some(0.0),
@@ -1228,7 +1275,12 @@ fn the_status_maps_the_lifecycle_and_holds_the_pin_only_while_idle() {
     assert_eq!((status.machine.power, status.machine.gpu_active), (None, None));
     assert!(status.machine.ram_total_bytes.is_some_and(|t| t > 0));
 
-    board.loaded(Loaded { max_batch: 1, weights_bytes: 42, ngram: None });
+    board.loaded(Loaded {
+        default_mtp_drafts: 2,
+        max_batch: 1,
+        weights_bytes: 42,
+        ngram: None,
+    });
     board.pin_mirror().store(true, Ordering::Release);
     board.closed(None, Instant::now());
     let status = d.status(READY);
@@ -2242,7 +2294,12 @@ fn what_the_server_builds_has_the_fixtures_shape() {
         }
     }
     let (board, d) = dashboard();
-    board.loaded(Loaded { max_batch: 4, weights_bytes: 1, ngram: None });
+    board.loaded(Loaded {
+        default_mtp_drafts: 2,
+        max_batch: 4,
+        weights_bytes: 1,
+        ngram: None,
+    });
     let served = serde_json::to_value(d.status(READY)).expect("json");
     let made = serde_json::to_value(unloaded_status()).expect("json");
     let (mut a, mut b) = (Vec::new(), Vec::new());

@@ -83,6 +83,18 @@ fn token_ids_past_the_vocabulary_are_refused() {
     assert!(check_tokens(&[u32::MAX], 262144).is_err());
 }
 
+/// Served ids: the PLE models by layer count (E2B 35, E4B 42), MedGemma by
+/// name, the rest 26B-A4B's.
+#[test]
+fn served_ids_tell_e2b_from_e4b() {
+    assert_eq!(served_id_of("Gemma-4-E2B-It", 256, 35), "gemma-4-e2b");
+    assert_eq!(served_id_of("Gemma-4-E4B-It", 256, 42), "gemma-4-e4b");
+    assert_eq!(served_id_of("", 256, 0), "gemma-4-e4b");
+    assert_eq!(served_id_of("MedGemma-2-E4B-It", 256, 42), "medgemma-2-e4b-it");
+    assert_eq!(served_id_of("MedGemma-2-26B-A4B-It", 0, 30), "medgemma-2-26b-a4b-it");
+    assert_eq!(served_id_of("Gemma-4-26B-A4B-It", 0, 30), "gemma-4-26b-a4b");
+}
+
 /// A small Gemma shape (two layers, one global) for state tests.
 fn small() -> Config {
     let mut c = Config::gemma4_26b_a4b();
@@ -91,6 +103,7 @@ fn small() -> Config {
     c.n_head_kv = vec![8, 2];
     c.k_rot = vec![128, 64];
     c.kv_source = vec![0, 1];
+    c.ff = vec![2112; 2];
     c.window = 64;
     c
 }
@@ -105,13 +118,17 @@ fn int8_scratch_holds_every_eligible_input() {
     let mut narrow_q = small();
     narrow_q.n_head = 2;
     assert!(narrow_q.hidden > narrow_q.max_q_width());
+    // Widths that differ by layer (as E2B's): the rows must hold the
+    // widest, not layer 0's.
     let mut wide_ff = small();
-    wide_ff.ff = 3 * wide_ff.hidden;
+    wide_ff.ff = vec![wide_ff.hidden, 3 * wide_ff.hidden];
+    small().validate().unwrap();
+    wide_ff.validate().unwrap();
     for cfg in [small(), narrow_q, wide_ff] {
         let sc = Scratch::new(&ctx, &cfg, 16, MAX_ROWS).unwrap();
         let (w, codes, ds) = sc.q8_buffers();
         let widths = (0..cfg.n_layer).map(|il| cfg.q_width(il));
-        for need in widths.chain([cfg.hidden, cfg.ff]) {
+        for need in widths.chain([cfg.hidden]).chain(cfg.ff.iter().copied()) {
             assert!(w >= need, "int8 rows of {w} for an input of {need}");
         }
         assert!(codes >= MAX_ROWS * w && ds >= MAX_ROWS * w.div_ceil(32) * 2);
@@ -487,4 +504,92 @@ fn prompt_runs_agree_at_every_boundary() {
         }
     }
     assert!(partial_steps > 0, "no verify pass kept rows below its last");
+}
+
+/// A snapshot taken back from the rings is the one [`DecodeStateApi::snapshot`]
+/// took when the state was there, as long as the rings still hold that
+/// window and this state wrote it; otherwise there is none.
+#[test]
+fn a_snapshot_taken_back_from_the_rings_is_the_one_taken_there() {
+    use super::{ring_holds, rings};
+    let ctx = MetalContext::new().unwrap();
+    let cfg = small();
+    let mut st = Gemma4State::new(&ctx, &cfg, 16, 4096).unwrap();
+    let (window, slots) = (st.window, rings(&st)[0].1);
+    assert!(slots > window, "rings of {slots} for a window of {window}");
+    let ring_bytes = |t: &Tensor| -> Vec<u8> {
+        // SAFETY: host-visible buffers, the GPU idle on them.
+        unsafe { std::slice::from_raw_parts(t.contents_ptr(), t.byte_len()).to_vec() }
+    };
+    // "Feeds" position `q`: a pattern of its own into slot `q % slots` of
+    // every ring, as a pass writes its rows' K and V.
+    let feed = |st: &mut Gemma4State, q: usize| {
+        for (r, (ring, slots, per_slot)) in rings(st).into_iter().enumerate() {
+            let at = (q % slots) * per_slot;
+            for b in 0..per_slot {
+                // SAFETY: inside the ring (slot < slots); GPU idle.
+                unsafe {
+                    *ring.contents_ptr().add(at + b) = (q * 31 + r * 7 + b) as u8;
+                }
+            }
+        }
+        st.pos = q + 1;
+    };
+    let same = |a: &Gemma4Snapshot, b: &Gemma4Snapshot| {
+        assert_eq!(a.pos(), b.pos());
+        for (x, y) in a.tensors.iter().zip(&b.tensors) {
+            assert_eq!(ring_bytes(x), ring_bytes(y), "at {}", a.pos());
+        }
+    };
+    // The window of the position furthest back wraps around the rings' end.
+    let total = 4 * slots - window / 2;
+    let back = slots - window;
+    let at_end = total - back;
+    assert!((at_end - window) % slots + window > slots);
+    let taken = [at_end, total - back / 2, total - 1, total];
+    let mut want = Vec::new();
+    for q in 0..total {
+        feed(&mut st, q);
+        if taken.contains(&st.pos) {
+            want.push(st.snapshot(&ctx).unwrap());
+        }
+    }
+    for w in &want {
+        let got = st.snapshot_at(&ctx, w.pos(), 0).unwrap().expect("within the rings");
+        same(&got, w);
+    }
+    // One further back the window has been overwritten; a state restored
+    // past the position never wrote it.
+    assert!(st.snapshot_at(&ctx, at_end - 1, 0).unwrap().is_none());
+    assert!(st.snapshot_at(&ctx, at_end, at_end + 1).unwrap().is_none());
+    assert!(st.snapshot_at(&ctx, total + 1, 0).unwrap().is_none());
+    // At the current position, fed from there, it is the ordinary snapshot.
+    let now = st.snapshot_at(&ctx, total, total).unwrap().expect("at rest");
+    same(&now, &st.snapshot(&ctx).unwrap());
+
+    // Early positions, a window shorter than the rings' before it.
+    let mut st = Gemma4State::new(&ctx, &cfg, 16, 4096).unwrap();
+    let mut want = Vec::new();
+    for q in 0..slots + 3 {
+        feed(&mut st, q);
+        if [window / 2, window + 3].contains(&st.pos) {
+            want.push(st.snapshot(&ctx).unwrap());
+        }
+    }
+    assert!(st.snapshot_at(&ctx, window / 2, 0).unwrap().is_none());
+    let got = st.snapshot_at(&ctx, window + 3, 0).unwrap().expect("within the rings");
+    same(&got, &want[1]);
+    let mut young = Gemma4State::new(&ctx, &cfg, 16, 4096).unwrap();
+    for q in 0..window {
+        feed(&mut young, q);
+    }
+    let got =
+        young.snapshot_at(&ctx, window / 2, 0).unwrap().expect("within the rings");
+    same(&got, &want[0]);
+
+    assert!(ring_holds(1000, 0, 1000 - back, window, slots));
+    assert!(!ring_holds(1000, 0, 999 - back, window, slots));
+    assert!(ring_holds(40, 0, 10, window, slots));
+    assert!(!ring_holds(40, 11, 10, window, slots));
+    assert!(!ring_holds(40, 0, 41, window, slots));
 }

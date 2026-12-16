@@ -825,3 +825,21 @@ fn a_prefill_is_counted_chunk_by_chunk_as_the_next_chunk_is_asked_for() {
     .expect("prefill");
     assert_eq!(board.token_counts().1, 10);
 }
+
+/// The generation header takes the checkpoint only where the state can
+/// snapshot back to it, the request fed it, it is not position 0 and every
+/// image ends at or before it; a suffix of 0 or 1 is the prompt end anyway.
+#[test]
+fn the_checkpoint_goes_to_the_generation_header_only_when_it_can() {
+    // 100 tokens, a 6-token header from 94, resumed at 40, no image.
+    assert_eq!(header_checkpoint(100, 6, 40, 0, true), Some(94));
+    assert_eq!(header_checkpoint(100, 6, 40, 0, false), None, "no snapshot back");
+    assert_eq!(header_checkpoint(100, 0, 40, 0, true), None, "reply continues");
+    assert_eq!(header_checkpoint(100, 1, 40, 0, true), None, "the prompt end");
+    assert_eq!(header_checkpoint(100, 6, 94, 0, true), Some(94), "resumed there");
+    assert_eq!(header_checkpoint(100, 6, 95, 0, true), None, "not fed here");
+    assert_eq!(header_checkpoint(100, 6, 40, 94, true), Some(94), "image before");
+    assert_eq!(header_checkpoint(100, 6, 40, 95, true), None, "image after");
+    assert_eq!(header_checkpoint(6, 6, 0, 0, true), None, "position 0");
+    assert_eq!(header_checkpoint(5, 6, 0, 0, true), None, "longer than the prompt");
+}

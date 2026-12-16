@@ -1081,10 +1081,10 @@ pub(super) fn load_dspark(
         markov_w1,
         joint_proj,
         joint_proj_b,
-        hidden_out,
-        hidden_out_b,
+        markov_out: super::dspark::MarkovOut::Hidden { w: hidden_out, b: hidden_out_b },
         layers,
         scratch,
+        batched_unembed: None,
     })
 }
 

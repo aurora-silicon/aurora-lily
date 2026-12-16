@@ -15,7 +15,7 @@
 
 #if defined(KERNEL_gdn_step_gated) || defined(KERNEL_gdn_step_gated_coalesced) || \
     defined(KERNEL_gdn_step_conv_gated_coalesced) || \
-    defined(KERNEL_gdn_verify_conv_gated_coalesced) || \
+    defined(KERNEL_gdn_verify_conv_gated_coalesced) || defined(KERNEL_gdn_verify_conv_gated_decode) || \
     defined(KERNEL_gated_rmsnorm_bf16) || \
     defined(KERNEL_gated_rmsnorm_bf16_sg128) || defined(KERNEL_gated_rmsnorm_bf16_sg)
 float gate_activation(float gate, uint gate_act) {
@@ -68,7 +68,11 @@ shared float k_norm_c[DIM];
 shared float part_q_c[DIM / 32];
 shared float part_k_c[DIM / 32];
 shared float gates_c[4];
-shared float red_c[4][DIM];
+// All four K quarters read the KV sum. A faster subgroup can finish its
+// output dot product while another still reads the KV partials. Keep the
+// two reductions separate here and in the fused step and verify kernels.
+shared float out_part_c[4][DIM];
+shared float kv_part_c[4][DIM];
 shared float norm_part_c[DIM / 32];
 shared float inv_rms_c;
 void main() {
@@ -129,10 +133,11 @@ void main() {
         s[i] = sv;
         kv_p += k_norm_c[k_base + i] * sv;
     }
-    red_c[k_qtr][dv] = kv_p;
+    kv_part_c[k_qtr][dv] = kv_p;
     barrier();
 
-    const float kv_all = (red_c[0][dv] + red_c[1][dv]) + (red_c[2][dv] + red_c[3][dv]);
+    const float kv_all = (kv_part_c[0][dv] + kv_part_c[1][dv]) +
+        (kv_part_c[2][dv] + kv_part_c[3][dv]);
     const float v_in = bf16_value(U16(arg(2)).v[h * DIM + dv]);
     const float v_new = (v_in - kv_all) * beta;
     float o_p = 0.0;
@@ -141,12 +146,13 @@ void main() {
         st.v[i * DIM] = sv;
         o_p += q_norm_c[k_base + i] * sv;
     }
-    red_c[k_qtr][dv] = o_p;
+    out_part_c[k_qtr][dv] = o_p;
     barrier();
 
     float rv = 0.0;
     if (tid < DIM) {
-        const float o = (red_c[0][tid] + red_c[1][tid]) + (red_c[2][tid] + red_c[3][tid]);
+        const float o = (out_part_c[0][tid] + out_part_c[1][tid]) +
+            (out_part_c[2][tid] + out_part_c[3][tid]);
         rv = bf16_value(bf16_bits(o));
         const float ss = subgroupAdd(rv * rv);
         if (lane == 0u) norm_part_c[sg] = ss;
@@ -182,7 +188,8 @@ shared float v_conv_sc[2][DIM];
 shared float part_q_sc[DIM / 32];
 shared float part_k_sc[DIM / 32];
 shared float gates_sc[6];
-shared float red_sc[2][4][DIM];
+shared float out_part_sc[2][4][DIM];
+shared float kv_part_sc[2][4][DIM];
 shared float norm_part_sc[2][DIM / 32];
 shared float inv_rms_sc[2];
 
@@ -268,15 +275,17 @@ void main() {
 
     float kv_p = 0.0;
     [[unroll]] for (uint i = 0u; i < 32u; ++i) {
-        const float sv = s[i] * decay;
+        // Round the decayed state once before it feeds both the dot
+        // product and the update, just as in the multi-row scan.
+        precise float sv = s[i] * decay;
         s[i] = sv;
         kv_p += (k_norm_sc[k_base + i] * inv_k) * sv;
     }
-    red_sc[sub_h][k_qtr][dv] = kv_p;
+    kv_part_sc[sub_h][k_qtr][dv] = kv_p;
     barrier();
 
-    const float kv_all = (red_sc[sub_h][0][dv] + red_sc[sub_h][1][dv]) +
-                         (red_sc[sub_h][2][dv] + red_sc[sub_h][3][dv]);
+    const float kv_all = (kv_part_sc[sub_h][0][dv] + kv_part_sc[sub_h][1][dv]) +
+                         (kv_part_sc[sub_h][2][dv] + kv_part_sc[sub_h][3][dv]);
     const float v_new = (v_conv_sc[sub_h][dv] - kv_all) * beta;
     float o_p = 0.0;
     [[unroll]] for (uint i = 0u; i < 32u; ++i) {
@@ -284,15 +293,15 @@ void main() {
         st.v[i * DIM] = sv;
         o_p += (q_norm_sc[k_base + i] * inv_q_scale) * sv;
     }
-    red_sc[sub_h][k_qtr][dv] = o_p;
+    out_part_sc[sub_h][k_qtr][dv] = o_p;
     barrier();
 
     float rv = 0.0;
     if (tid < 2u * DIM) {
         const uint vh = tid >> 7u;
         const uint d = tid & (DIM - 1u);
-        const float o = (red_sc[vh][0][d] + red_sc[vh][1][d]) +
-                        (red_sc[vh][2][d] + red_sc[vh][3][d]);
+        const float o = (out_part_sc[vh][0][d] + out_part_sc[vh][1][d]) +
+                        (out_part_sc[vh][2][d] + out_part_sc[vh][3][d]);
         rv = bf16_value(bf16_bits(o));
         const float ss = subgroupAdd(rv * rv);
         if (lane == 0u) norm_part_sc[vh][sg & 3u] = ss;
@@ -322,11 +331,14 @@ void main() {
 // Params: 14 scale, 15 M, 16 H, 17 vpk, 18 mid_count, 19 eps, 20 gate_act_flags.
 // Bit 16 of gate_act_flags requests writing raw `qkv_in` into `conv_in_out`
 // (eliminating the separate `copy_words(&ps.qkv, &c.conv_in)` dispatch).
-#ifdef KERNEL_gdn_verify_conv_gated_coalesced
+#if defined(KERNEL_gdn_verify_conv_gated_coalesced) || defined(KERNEL_gdn_verify_conv_gated_decode)
 shared uint16_t q_norm_vc[16][DIM];
 shared uint16_t k_norm_vc[16][DIM];
 shared uint16_t v_conv_vc[16][DIM];
-shared float red_vc[4][DIM];
+// The barrier between rows protects reuse across tokens. Within a row,
+// the output partials must not overwrite another subgroup's KV inputs.
+shared float out_part_vc[4][DIM];
+shared float kv_part_vc[4][DIM];
 shared uint16_t o_raw_vc[16][DIM];
 shared float part_q_vc[16][DIM / 32];
 shared float part_k_vc[16][DIM / 32];
@@ -467,6 +479,7 @@ void main() {
     [[unroll]] for (uint i = 0u; i < 32u; ++i) s[i] = st.v[i * DIM];
     barrier();
 
+#ifndef KERNEL_gdn_verify_conv_gated_decode
     if (tid < DIM) {
         for (uint tr = 0u; tr < M; ++tr) {
             const float tq = (part_q_vc[tr][0] + part_q_vc[tr][1]) + (part_q_vc[tr][2] + part_q_vc[tr][3]);
@@ -482,36 +495,48 @@ void main() {
         }
     }
     barrier();
+#endif
 
     for (uint tr = 0u; tr < M; ++tr) {
+#ifdef KERNEL_gdn_verify_conv_gated_decode
+        // Match the single-token step. Only the convolution output is BF16.
+        const float tq = (part_q_vc[tr][0] + part_q_vc[tr][1]) + (part_q_vc[tr][2] + part_q_vc[tr][3]);
+        const float tk = (part_k_vc[tr][0] + part_k_vc[tr][1]) + (part_k_vc[tr][2] + part_k_vc[tr][3]);
+        const float inv_q = (1.0 / max(sqrt(tq), 1e-12)) * scale;
+        const float inv_k = 1.0 / max(sqrt(tk), 1e-12);
+#else
+        const float inv_q = 1.0, inv_k = 1.0;
+#endif
         const float decay = decay_vc[tr];
         const float beta = beta_vc[tr];
         float kv_p = 0.0;
         [[unroll]] for (uint i = 0u; i < 32u; ++i) {
-            const float sv = s[i] * decay;
+            precise float sv = s[i] * decay;
             s[i] = sv;
-            kv_p += bf16_value(k_norm_vc[tr][k_base + i]) * sv;
+            kv_p += (bf16_value(k_norm_vc[tr][k_base + i]) * inv_k) * sv;
         }
-        red_vc[k_qtr][dv] = kv_p;
+        kv_part_vc[k_qtr][dv] = kv_p;
         barrier();
 
-        const float kv_all = (red_vc[0][dv] + red_vc[1][dv]) + (red_vc[2][dv] + red_vc[3][dv]);
+        const float kv_all = (kv_part_vc[0][dv] + kv_part_vc[1][dv]) +
+            (kv_part_vc[2][dv] + kv_part_vc[3][dv]);
         const float v_new = (bf16_value(v_conv_vc[tr][dv]) - kv_all) * beta;
         float o_p = 0.0;
         [[unroll]] for (uint i = 0u; i < 32u; ++i) {
-            const float sv = s[i] + bf16_value(k_norm_vc[tr][k_base + i]) * v_new;
+            const float sv = s[i] + (bf16_value(k_norm_vc[tr][k_base + i]) * inv_k) * v_new;
             s[i] = sv;
-            o_p += bf16_value(q_norm_vc[tr][k_base + i]) * sv;
+            o_p += (bf16_value(q_norm_vc[tr][k_base + i]) * inv_q) * sv;
         }
         if (tr < mid_count) {
             F32 md = F32(arg(12) + 4u * (uint64_t(tr) * uint64_t(H) * (DIM * DIM) + row_base));
             [[unroll]] for (uint i = 0u; i < 32u; ++i) md.v[i * DIM] = s[i];
         }
-        red_vc[k_qtr][dv] = o_p;
+        out_part_vc[k_qtr][dv] = o_p;
         barrier();
 
         if (tid < DIM) {
-            const float o = (red_vc[0][tid] + red_vc[1][tid]) + (red_vc[2][tid] + red_vc[3][tid]);
+            const float o = (out_part_vc[0][tid] + out_part_vc[1][tid]) +
+                (out_part_vc[2][tid] + out_part_vc[3][tid]);
             const uint16_t ob = bf16_bits(o);
             o_raw_vc[tr][tid] = ob;
             const float rv = bf16_value(ob);
