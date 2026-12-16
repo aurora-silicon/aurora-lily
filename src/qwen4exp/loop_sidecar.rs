@@ -139,6 +139,32 @@ impl LoopSidecarOptions {
             tau_p2,
         }))
     }
+
+    /// Peeks the looped core layer range `[core_start, core_end)` from the
+    /// sidecar JSON metadata before loading base GGUF weights, returning `None`
+    /// when `num_passes <= 1`.
+    pub fn peek_core_range(
+        &self,
+        num_hidden_layers: usize,
+    ) -> Result<Option<(usize, usize)>> {
+        let (_st_path, json_path) = resolve_sidecar_paths(&self.path)?;
+        let cfg = match &json_path {
+            Some(jp) => LoopConfig::from_json_path(jp)?,
+            None => LoopConfig::default(),
+        };
+        let num_passes = self.num_passes.unwrap_or(cfg.num_passes);
+        if num_passes <= 1 {
+            return Ok(None);
+        }
+        if cfg.core_start >= 2
+            && cfg.core_start < cfg.core_end
+            && cfg.core_end <= num_hidden_layers
+        {
+            Ok(Some((cfg.core_start, cfg.core_end)))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 fn parse_bool_env(v: &str) -> Result<bool> {

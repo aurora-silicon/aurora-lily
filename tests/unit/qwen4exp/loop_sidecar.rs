@@ -403,3 +403,46 @@ fn gpu_loop_sidecar_kernels_match_reference() {
         "loop_sidecar GPU parity ok: entry max_err={max_entry_err:.5}, mixer max_err={max_mix_err:.5}"
     );
 }
+
+#[test]
+fn peek_core_range_reads_sidecar_metadata_and_respects_pass_count() {
+    let dir = std::env::temp_dir()
+        .join(format!("lily_loop_peek_core_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let st_path = dir.join("loop_sidecar.safetensors");
+    let json_path = dir.join("loop_sidecar.json");
+    std::fs::write(&st_path, b"").expect("write dummy safetensors");
+    std::fs::write(
+        &json_path,
+        r#"{"loop_config":{"core_start":12,"core_end":28,"num_passes":3}}"#,
+    )
+    .expect("write json");
+
+    let mut opts = LoopSidecarOptions {
+        path: st_path.clone(),
+        num_passes: None,
+        adaptive: None,
+        tau_p1: None,
+        tau_p2: None,
+    };
+    assert_eq!(opts.peek_core_range(40).expect("peek"), Some((12, 28)));
+
+    // Single pass disables core looping.
+    opts.num_passes = Some(1);
+    assert_eq!(opts.peek_core_range(40).expect("peek p1"), None);
+
+    // Out-of-range core_end returns None.
+    opts.num_passes = Some(3);
+    assert_eq!(opts.peek_core_range(20).expect("peek oob"), None);
+
+    // core_start < 2 (invalid for LoopSidecarWeights::load) returns None.
+    std::fs::write(
+        &json_path,
+        r#"{"loop_config":{"core_start":1,"core_end":28,"num_passes":3}}"#,
+    )
+    .expect("write invalid start json");
+    assert_eq!(opts.peek_core_range(40).expect("peek low start"), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

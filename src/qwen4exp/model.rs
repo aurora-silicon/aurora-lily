@@ -2068,6 +2068,14 @@ impl Qwen4ExpModel {
             }
             None => None,
         };
+        let loop_opts = match loop_sidecar {
+            Some(o) => Some(o.clone()),
+            None => super::loop_sidecar::LoopSidecarOptions::from_env()?,
+        };
+        let loop_core = match &loop_opts {
+            Some(opts) => opts.peek_core_range(config.num_hidden_layers)?,
+            None => None,
+        };
         let hybrid_mtp = with_mtp
             && dflash2_dir.is_some()
             && config.mtp.is_some()
@@ -2088,6 +2096,7 @@ impl Qwen4ExpModel {
                 effective_limit,
                 session_context,
                 dflash2_budget,
+                loop_core,
             )?
         } else {
             weights::load(
@@ -2130,10 +2139,6 @@ impl Qwen4ExpModel {
             weights.dflash2 = Some(Box::new(df));
         }
         let mut checkpoint_id = checkpoint_id;
-        let loop_opts = match loop_sidecar {
-            Some(o) => Some(o.clone()),
-            None => super::loop_sidecar::LoopSidecarOptions::from_env()?,
-        };
         if let Some(ref opts) = loop_opts {
             let sc = super::loop_sidecar::LoopSidecarWeights::load(ctx, &config, opts)?;
             if sc.num_passes > 1 {
@@ -2159,10 +2164,6 @@ impl Qwen4ExpModel {
             );
             checkpoint_id = format!("{checkpoint_id};loop={}", sc.identity);
             weights.buffers.extend(sc.buffers.iter().cloned());
-            #[cfg(target_os = "linux")]
-            {
-                weights.ane_prefill = None;
-            }
             weights.loop_sidecar = Some(Box::new(sc));
         }
         let hasher = match &config.ple {
@@ -4380,9 +4381,9 @@ impl Qwen4ExpModel {
     /// ANE in-kernel via `dma-buf` + `SYNC_FD` fences through `PendingRing`.
     #[cfg(target_os = "linux")]
     #[allow(clippy::too_many_arguments)]
-    fn run_prefill_ane(
+    fn run_prefill_ane<'a>(
         &self,
-        ctx: &MetalContext,
+        ctx: &'a MetalContext,
         state: &DecodeState,
         s: &Scratch,
         ps: &PrefillScratch,
@@ -4428,10 +4429,14 @@ impl Qwen4ExpModel {
         hc_broadcast_bf16(ctx, &pass, &ps.x, &ps.hyper, h, g)?;
         pass.level_barrier(&[&ps.hyper])?;
 
-        let mut pending_inject = false;
-        for (layer_index, (layer, lstate)) in
-            self.weights.layers.iter().zip(state.layers.iter()).enumerate()
-        {
+        let run_ane_layer = |mut pass: ComputePass<'a>,
+                             ring: &mut crate::ane_ffn::PendingRing<'a>,
+                             layer_index: usize,
+                             mut pending_inject: bool,
+                             allow_defer_next: bool|
+         -> Result<(ComputePass<'a>, bool)> {
+            let layer = &self.weights.layers[layer_index];
+            let lstate = &state.layers[layer_index];
             let ple = match (&layer.ple, &ps.ple, &state.ple) {
                 (Some(w), Some(p), Some(pst)) => Some((w.as_ref(), p, pst)),
                 _ => None,
@@ -4464,7 +4469,6 @@ impl Qwen4ExpModel {
                 ps,
                 pending_inject,
             )?;
-            pending_inject = false;
             if dflash2_tail > 0
                 && let (Some(df), Some(dsc)) = (&self.weights.dflash2, &s.dflash2)
                 && let Some(tap) = df.config.tap_index_at_layer_entry(layer_index)
@@ -4493,7 +4497,7 @@ impl Qwen4ExpModel {
                         pass = ane.run_mixer_in(
                             ctx,
                             pass,
-                            &mut ring,
+                            ring,
                             |c| self.begin_batched(c, m),
                             layer_index,
                             &ps.hc.mixed,
@@ -4577,7 +4581,7 @@ impl Qwen4ExpModel {
                         pass = ane.run_mixer_out(
                             ctx,
                             pass,
-                            &mut ring,
+                            ring,
                             |c| self.begin_batched(c, m),
                             layer_index,
                             &ps.gdn_gated,
@@ -4624,7 +4628,7 @@ impl Qwen4ExpModel {
                         pass = ane.run_mixer_in(
                             ctx,
                             pass,
-                            &mut ring,
+                            ring,
                             |c| self.begin_batched(c, m),
                             layer_index,
                             &ps.hc.mixed,
@@ -4722,7 +4726,7 @@ impl Qwen4ExpModel {
                         pass = ane.run_mixer_out(
                             ctx,
                             pass,
-                            &mut ring,
+                            ring,
                             |c| self.begin_batched(c, m),
                             layer_index,
                             &ps.attn_gated,
@@ -4778,14 +4782,14 @@ impl Qwen4ExpModel {
                 let (next_pass, shared_state) = ane.kick_shared_ffn(
                     ctx,
                     pass,
-                    &mut ring,
+                    ring,
                     |c| self.begin_batched(c, m),
                     layer_index,
                     &ps.hc.mixed,
                     m,
                 )?;
                 let shared_state_cell = std::cell::RefCell::new(shared_state);
-                let ring_cell = std::cell::RefCell::new(&mut ring);
+                let ring_cell = std::cell::RefCell::new(ring);
                 pass = crate::moe_ffn::prefill_moe_ane_shared(
                     ctx,
                     next_pass,
@@ -4842,13 +4846,14 @@ impl Qwen4ExpModel {
                         .and_then(|df| df.config.tap_index_at_layer_exit(layer_index))
                 })
                 .flatten();
-            let defer_inject = layer_index + 1 < self.weights.layers.len()
+            let defer_inject = allow_defer_next
+                && layer_index + 1 < self.weights.layers.len()
                 && self.weights.layers[layer_index + 1].ple.is_none()
                 && s.expert_log.is_none()
                 && s.trunk_log.is_none()
                 && hc_mean_tap.is_none();
             if defer_inject {
-                pending_inject = true;
+                Ok((pass, true))
             } else {
                 hc_inject_bf16(
                     ctx,
@@ -4892,6 +4897,163 @@ impl Qwen4ExpModel {
                     false,
                 )?;
                 self.encode_trunk_log(ctx, &pass, s, ps, layer_index, pos)?;
+                Ok((pass, false))
+            }
+        };
+
+        let mut pending_inject = false;
+        let num_layers = self.weights.layers.len();
+        if let Some(sidecar) =
+            self.weights.loop_sidecar.as_deref().filter(|sc| sc.num_passes > 1)
+        {
+            let lp = ps.loop_prefill.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("loop_prefill scratch missing for looped ANE prefill")
+            })?;
+            let (cs, ce) = (sidecar.config.core_start, sidecar.config.core_end);
+            let ratio = cfg.indexer.compress_ratio;
+            // Pre-core [0..cs)
+            for lid in 0..cs {
+                (pass, pending_inject) =
+                    run_ane_layer(pass, &mut ring, lid, pending_inject, lid + 1 < cs)?;
+            }
+            copy_words(ctx, &pass, &ps.hyper, &lp.anchor_h)?;
+            pass.level_barrier(&[&lp.anchor_h, &ps.hyper])?;
+            sidecar.snapshot_pre_prefill(ctx, &pass, &state.layers, lp)?;
+
+            // Core Pass 0 (commit_p1 permanent KV / GDN state)
+            for lid in cs..ce {
+                (pass, pending_inject) =
+                    run_ane_layer(pass, &mut ring, lid, pending_inject, lid + 1 < ce)?;
+            }
+            sidecar.barrier_core_state(&pass, &state.layers, 1 - conv_slot, true)?;
+            sidecar.snapshot_p1_prefill(
+                ctx,
+                &pass,
+                &state.layers,
+                conv_slot,
+                pos,
+                m,
+                ratio,
+                lp,
+            )?;
+            copy_words(ctx, &pass, &ps.hyper, &lp.s_prev)?;
+            if sidecar.adaptive {
+                copy_words(ctx, &pass, &ps.hyper, &lp.out_h)?;
+                loop_hc_syndrome(ctx, &pass, &ps.hyper, &lp.syn1, m, h, g)?;
+                pass.level_barrier(&[&lp.s_prev, &lp.out_h, &lp.syn1, &ps.hyper])?;
+            } else {
+                pass.level_barrier(&[&lp.s_prev, &ps.hyper])?;
+            }
+
+            // Extra core passes p = 1..T
+            let extra = sidecar.num_passes - 1;
+            let work = lp.work_bufs();
+            for pass_idx in 0..extra {
+                sidecar.restore_pre_prefill(ctx, &pass, &state.layers, lp)?;
+                sidecar.apply_entry(
+                    ctx,
+                    &pass,
+                    pass_idx,
+                    &lp.anchor_h,
+                    &lp.s_prev,
+                    &ps.hyper,
+                    &work,
+                    m,
+                    true,
+                )?;
+                for lid in cs..ce {
+                    if sidecar.has_mixer(lid) {
+                        sidecar.apply_mixer(
+                            ctx,
+                            &pass,
+                            pass_idx,
+                            lid,
+                            &ps.hyper,
+                            &lp.s_prev,
+                            &work,
+                            m,
+                            true,
+                        )?;
+                    }
+                    let allow_defer = lid + 1 < ce && !sidecar.has_mixer(lid + 1);
+                    (pass, pending_inject) =
+                        run_ane_layer(pass, &mut ring, lid, pending_inject, allow_defer)?;
+                }
+                sidecar.barrier_core_state(&pass, &state.layers, 1 - conv_slot, true)?;
+                if sidecar.adaptive {
+                    if pass_idx == 0 {
+                        copy_words(ctx, &pass, &ps.hyper, &lp.s_prev)?;
+                        loop_hc_syndrome(ctx, &pass, &ps.hyper, &lp.syn2, m, h, g)?;
+                        loop_select_rows(
+                            ctx,
+                            &pass,
+                            &lp.out_h,
+                            &ps.hyper,
+                            &lp.syn1,
+                            &lp.syn1,
+                            m,
+                            g * h,
+                            sidecar.tau_p1,
+                            sidecar.tau_p2,
+                            0,
+                        )?;
+                        pass.level_barrier(&[
+                            &lp.s_prev,
+                            &lp.syn2,
+                            &lp.out_h,
+                            &ps.hyper,
+                        ])?;
+                    } else {
+                        loop_select_rows(
+                            ctx,
+                            &pass,
+                            &ps.hyper,
+                            &lp.out_h,
+                            &lp.syn1,
+                            &lp.syn2,
+                            m,
+                            g * h,
+                            sidecar.tau_p1,
+                            sidecar.tau_p2,
+                            1,
+                        )?;
+                        pass.level_barrier(&[&ps.hyper, &lp.out_h])?;
+                    }
+                } else if pass_idx + 1 < extra {
+                    copy_words(ctx, &pass, &ps.hyper, &lp.s_prev)?;
+                    pass.level_barrier(&[&lp.s_prev, &ps.hyper])?;
+                }
+            }
+            sidecar.restore_p1_prefill(
+                ctx,
+                &pass,
+                &state.layers,
+                conv_slot,
+                pos,
+                m,
+                ratio,
+                lp,
+            )?;
+
+            // Coda [ce..num_layers)
+            for lid in ce..num_layers {
+                (pass, pending_inject) = run_ane_layer(
+                    pass,
+                    &mut ring,
+                    lid,
+                    pending_inject,
+                    lid + 1 < num_layers,
+                )?;
+            }
+        } else {
+            for lid in 0..num_layers {
+                (pass, pending_inject) = run_ane_layer(
+                    pass,
+                    &mut ring,
+                    lid,
+                    pending_inject,
+                    lid + 1 < num_layers,
+                )?;
             }
         }
 

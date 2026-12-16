@@ -1643,6 +1643,40 @@ pub fn moe_grouped(
     used: usize,
     experts: usize,
 ) -> Result<()> {
+    let (pairs, n_slots, r128) = validate_moe_grouped_routed(
+        gate, up, down, ff, hidden, x, sel, sc, slot_of, m, used, experts,
+    )?;
+    let tile_rows = if r128 { 128 } else { 64 };
+    dispatch_moe_group(
+        ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, tile_rows, 1024, true,
+    )?;
+    pass.memory_barrier()?;
+    let max_tiles = pairs.div_ceil(tile_rows) + experts;
+    dispatch_moe_grouped_gate_up(
+        ctx, pass, gate, up, down, ff, x, sc, used, max_tiles, r128,
+    )?;
+    pass.memory_barrier()?;
+    dispatch_moe_grouped_down(ctx, pass, down, hidden, sc, max_tiles, r128)?;
+    pass.memory_barrier()?;
+    moe_combine(ctx, pass, sc, scores, shared, out, m, used, hidden)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_moe_grouped_routed(
+    gate: &QWeight,
+    up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    sc: &MoeGroupScratch,
+    slot_of: Option<&Tensor>,
+    m: usize,
+    used: usize,
+    experts: usize,
+) -> Result<(usize, usize, bool)> {
+    ensure!(m > 0 && used > 0, "grouped MoE needs m > 0 and used > 0");
     ensure!(
         gate.ty == up.ty,
         "grouped Qwen gate ({:?}) and up ({:?}) differ",
@@ -1677,6 +1711,10 @@ pub fn moe_grouped(
         "grouped MoE input"
     );
     ensure!(
+        sel.dtype() == DType::U32 && sel.numel() >= pairs,
+        "grouped MoE expert indices"
+    );
+    ensure!(
         down.cols == sc.down_cols && sc.act.numel() >= pairs * down.cols,
         "grouped MoE activations: down.cols {} != scratch down_cols {}",
         down.cols,
@@ -1688,19 +1726,26 @@ pub fn moe_grouped(
         sc.down.numel(),
         pairs
     );
-    ensure!(
-        out.dtype() == DType::BF16 && out.numel() >= m * hidden,
-        "grouped MoE output"
-    );
     // Tiles of up to 128 rows once an expert averages 48 pairs or more
     // (GLM's rule; the sums are the same either way).
     let r128 = pairs >= 48 * experts;
-    let tile_rows = if r128 { 128 } else { 64 };
-    dispatch_moe_group(
-        ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, tile_rows, 1024, true,
-    )?;
-    pass.memory_barrier()?;
-    let max_tiles = pairs.div_ceil(tile_rows) + experts;
+    Ok((pairs, n_slots, r128))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_moe_grouped_gate_up(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &QWeight,
+    up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    x: &Tensor,
+    sc: &MoeGroupScratch,
+    used: usize,
+    max_tiles: usize,
+    r128: bool,
+) -> Result<()> {
     let gu_name = grouped_gate_up_name(gate.ty, r128)
         .ok_or_else(|| anyhow::anyhow!("no grouped Qwen gate/up over {:?}", gate.ty))?;
     let gate_up = ctx.pipeline(gu_name, SOURCE, MslVersion::V3_1)?;
@@ -1727,8 +1772,19 @@ pub fn moe_grouped(
             groups: (ff / 32, max_tiles, 1),
             threadgroup: (128, 1, 1),
         },
-    )?;
-    pass.memory_barrier()?;
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_moe_grouped_down(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    down: &QWeight,
+    hidden: usize,
+    sc: &MoeGroupScratch,
+    max_tiles: usize,
+    r128: bool,
+) -> Result<()> {
     let down_name = grouped_down_name(down.ty, r128)
         .ok_or_else(|| anyhow::anyhow!("no grouped Qwen down over {:?}", down.ty))?;
     let down_k = ctx.pipeline(down_name, SOURCE, MslVersion::V3_1)?;
@@ -1754,9 +1810,48 @@ pub fn moe_grouped(
             groups: (hidden / 64, max_tiles, 1),
             threadgroup: (128, 1, 1),
         },
+    )
+}
+
+/// Matrix-unit (`ctx.matrix_units()`) grouped MoE routed pass with stage
+/// callbacks between grouping, gate_up, and down so an in-flight ANE shared
+/// expert can overlap and step sub-chunks concurrently on M5-class GPUs.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_routed_with_steps<'a>(
+    ctx: &'a MetalContext,
+    mut pass: ComputePass<'a>,
+    gate: &QWeight,
+    up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    sc: &MoeGroupScratch,
+    slot_of: Option<&Tensor>,
+    m: usize,
+    used: usize,
+    experts: usize,
+    mut on_stage: impl FnMut(ComputePass<'a>) -> Result<ComputePass<'a>>,
+) -> Result<ComputePass<'a>> {
+    let (pairs, n_slots, r128) = validate_moe_grouped_routed(
+        gate, up, down, ff, hidden, x, sel, sc, slot_of, m, used, experts,
+    )?;
+    let tile_rows = if r128 { 128 } else { 64 };
+    dispatch_moe_group(
+        ctx, &pass, sel, sc, slot_of, pairs, experts, n_slots, tile_rows, 1024, true,
     )?;
     pass.memory_barrier()?;
-    dispatch_moe_combine(ctx, pass, sc, scores, shared, out, m, used, hidden)
+    pass = on_stage(pass)?;
+    let max_tiles = pairs.div_ceil(tile_rows) + experts;
+    dispatch_moe_grouped_gate_up(
+        ctx, &pass, gate, up, down, ff, x, sc, used, max_tiles, r128,
+    )?;
+    pass.memory_barrier()?;
+    pass = on_stage(pass)?;
+    dispatch_moe_grouped_down(ctx, &pass, down, hidden, sc, max_tiles, r128)?;
+    Ok(pass)
 }
 
 fn sgemm_moe_gate_up_name(ty: GgmlType) -> Option<&'static str> {

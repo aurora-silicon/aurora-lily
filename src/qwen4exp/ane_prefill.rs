@@ -15,8 +15,10 @@
 //! 3. **Shared Expert SwiGLU FFN** (all 40 layers): compiled into a single
 //!    fused SwiGLU `.hwx` subgraph (`2048 -> 512 -> 2048`) and launched via
 //!    [`AneLinear::kick_bf16`] before MoE routing so ANE executes the shared
-//!    expert concurrently with GPU `moe_grouped_sgemm` routed experts, then
-//!    joined via [`AneLinear::finish_bf16`] right before `qg_moe_combine`.
+//!    expert concurrently with GPU routed experts (`moe_grouped_sgemm` on
+//!    non-matrix-unit GPUs or `moe_grouped_routed_with_steps` on matrix-unit
+//!    GPUs), then joined via [`AneLinear::finish_bf16`] right before
+//!    `qg_moe_combine`.
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -43,6 +45,11 @@ use crate::tensor::Tensor;
 /// 512-token prefill sweet spot on H16 with zero internal sub-chunk
 /// `commit_wait` stalls while supporting larger chunks via sub-chunking).
 pub const QWEN4_ANE_DEFAULT_CHUNK_M: usize = 512;
+
+/// Default minimum prefill rows before routing dense layers to ANE on GPUs
+/// with native matrix units (`ctx.matrix_units()`): short prompts suffer from
+/// padding overhead on wide ANE spatial chunks and stay faster on GPU.
+pub const MATRIX_UNITS_DEFAULT_MIN_ROWS: usize = 256;
 
 /// Layers compiled in parallel per batch (bounds peak temporary F32 dequant +
 /// regroup buffers to ~512 MiB on 35B GDN layers while keeping load fast).
@@ -76,6 +83,7 @@ pub struct Qwen4AnePrefill {
     pub min_rows: usize,
     pub quant: AneQuant,
     pub dmabuf_sync: bool,
+    matrix_units: bool,
     pub surface_bytes: u64,
     pub non_vulkan_bytes: u64,
     pub total_resident_bytes: u64,
@@ -101,8 +109,13 @@ impl Qwen4AnePrefill {
     /// dense prefill projections onto ANE. Honors `LILY_ANE_PREFILL`
     /// (`0`/`off` disables, `int4`/`int8`/`fp16`/`all`/`all:int4`/etc.),
     /// `LILY_ANE_PREFILL_MIXER`, `LILY_ANE_PREFILL_SHARED`,
-    /// `LILY_ANE_PREFILL_M`, `LILY_ANE_PREFILL_MIN_ROWS`,
-    /// `LILY_ANE_PREFILL_LAYERS`, and `LILY_ANE_NO_DMABUF`.
+    /// `LILY_ANE_PREFILL_M`, `LILY_ANE_PREFILL_SHARED_M`,
+    /// `LILY_ANE_PREFILL_MIN_ROWS`, `LILY_ANE_PREFILL_LAYERS`, and
+    /// `LILY_ANE_NO_DMABUF`.
+    ///
+    /// When `loop_core` is `Some((core_start, core_end))`, loads looped core
+    /// layers first so partial ANE layer budgets prioritize layers executed on
+    /// every core pass.
     ///
     /// When `max_ane_bytes` is `Some(cap)`, stops loading further ANE programs
     /// once total physical ANE resident memory (Vulkan-imported `dma-buf`
@@ -114,6 +127,7 @@ impl Qwen4AnePrefill {
         g: &Gguf,
         cfg: &Qwen4ExpConfig,
         max_ane_bytes: Option<u64>,
+        loop_core: Option<(usize, usize)>,
     ) -> Result<Option<Self>> {
         let env_prefill = std::env::var("LILY_ANE_PREFILL").ok();
         let env_mixer = std::env::var("LILY_ANE_PREFILL_MIXER").ok();
@@ -201,25 +215,23 @@ impl Qwen4AnePrefill {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0);
         let chunk_m = explicit_chunk_m.unwrap_or(QWEN4_ANE_DEFAULT_CHUNK_M);
-        // When total ANE resident headroom permits (>= 4 GiB, covering all 40
-        // mixer layers + 1024-row shared FFN subgraphs + kernel HWX snapshots)
-        // and the caller did not pin `LILY_ANE_PREFILL_M`, compile shared_ffn
-        // at 1024 rows so a 4096-row prefill chunk splits into 4 sub-chunks
-        // that overlap 100% with the 4 GPU MoE stages.
-        let shared_chunk_m = if explicit_chunk_m.is_none()
-            && dmabuf_sync
-            && chunk_m == QWEN4_ANE_DEFAULT_CHUNK_M
-            && max_ane_bytes.is_none_or(|cap| cap >= (4096u64 << 20))
-        {
-            chunk_m * 2
-        } else {
-            chunk_m
-        };
+        let explicit_shared_m = std::env::var("LILY_ANE_PREFILL_SHARED_M")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0);
+        let shared_chunk_m = resolve_shared_chunk_m(
+            explicit_shared_m,
+            explicit_chunk_m,
+            dmabuf_sync,
+            ctx.matrix_units(),
+            chunk_m,
+            max_ane_bytes,
+        );
         let min_rows = std::env::var("LILY_ANE_PREFILL_MIN_ROWS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_MIN_ROWS);
+            .unwrap_or_else(|| default_min_rows_for(ctx.matrix_units()));
         let n_layer = cfg.num_hidden_layers;
         let explicit_layers = std::env::var("LILY_ANE_PREFILL_LAYERS")
             .ok()
@@ -277,18 +289,20 @@ impl Qwen4AnePrefill {
             }
         };
 
-        for batch_start in (0..max_layers).step_by(batch_layers) {
+        let layer_order = build_layer_order(n_layer, max_layers, loop_core);
+        for batch_start in (0..layer_order.len()).step_by(batch_layers) {
             if stopped {
                 break;
             }
+            let first_il = layer_order[batch_start];
             if let Some(cap) = max_ane_bytes
                 && total_resident_bytes
-                    .saturating_add(layer_min_resident_bytes(batch_start))
+                    .saturating_add(layer_min_resident_bytes(first_il))
                     > cap
             {
                 if total_resident_bytes > 0 {
                     eprintln!(
-                        "qwen4 ane: reached total ANE budget ({:.0} MiB) before layer {batch_start}; remaining layers stay on GPU",
+                        "qwen4 ane: reached total ANE budget ({:.0} MiB) before layer {first_il}; remaining layers stay on GPU",
                         cap as f64 / (1u64 << 20) as f64
                     );
                 }
@@ -299,14 +313,17 @@ impl Qwen4AnePrefill {
             // cannot afford to load.
             let mut batch_end = batch_start;
             let mut planned_bytes = total_resident_bytes;
-            while batch_end < max_layers && batch_end - batch_start < batch_layers {
-                let first_est = layer_min_resident_bytes(batch_end);
+            while batch_end < layer_order.len()
+                && batch_end - batch_start < batch_layers
+            {
+                let il = layer_order[batch_end];
+                let first_est = layer_min_resident_bytes(il);
                 if let Some(cap) = max_ane_bytes
                     && planned_bytes.saturating_add(first_est) > cap
                 {
                     break;
                 }
-                let kind = cfg.layer_types[batch_end];
+                let kind = cfg.layer_types[il];
                 let layer_est = (if enable_mixer {
                     match kind {
                         LayerType::LinearAttention => {
@@ -332,8 +349,9 @@ impl Qwen4AnePrefill {
             if batch_end == batch_start {
                 break;
             }
-            let compiled: Vec<CompiledLayerHwx> = (batch_start..batch_end)
-                .into_par_iter()
+            let compiled: Vec<CompiledLayerHwx> = layer_order[batch_start..batch_end]
+                .par_iter()
+                .copied()
                 .map(|il| {
                     let kind = cfg.layer_types[il];
                     let (mixer_in, mixer_out) = if enable_mixer {
@@ -551,6 +569,7 @@ impl Qwen4AnePrefill {
             min_rows,
             quant,
             dmabuf_sync,
+            matrix_units: ctx.matrix_units(),
             surface_bytes: total_surface_bytes,
             non_vulkan_bytes: total_non_vulkan_bytes,
             total_resident_bytes,
@@ -576,11 +595,11 @@ impl Qwen4AnePrefill {
         })
     }
 
-    /// Splits multi-subchunk dense mixer projections (`m >= 4 * chunk_m`) so
-    /// ANE runs ~75% of rows (rounded to whole `chunk_m` sub-chunks) while the
-    /// GPU runs the remaining ~25% concurrently inside `while_ane_runs`.
+    /// Splits multi-subchunk dense mixer projections so ANE runs the bulk of
+    /// rows while the GPU runs the remaining tail concurrently inside
+    /// `while_ane_runs`.
     fn mixer_ane_rows(&self, m: usize) -> usize {
-        mixer_ane_rows_for(self.dmabuf_sync, self.chunk_m, m)
+        mixer_ane_rows_for(self.dmabuf_sync, self.matrix_units, self.chunk_m, m)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -803,7 +822,9 @@ impl Qwen4AnePrefill {
         if next_off >= m {
             return Ok(pass);
         }
-        let handle = state.handle.take().unwrap();
+        let Some(handle) = state.handle.take() else {
+            return Ok(pass);
+        };
         let cell = self
             .layers
             .get(il)
@@ -831,8 +852,8 @@ impl Qwen4AnePrefill {
     }
 
     /// Waits for layer `il`'s last in-flight shared-expert ANE fence, unpacks
-    /// it into `shared_out`, and pipelines any remaining sub-chunks
-    /// (`m > 4 * shared_chunk_m`) before returning the active GPU pass.
+    /// it into `shared_out`, and pipelines any remaining sub-chunks (beyond the
+    /// initial kick + MoE stage advances) before returning the active GPU pass.
     #[allow(clippy::too_many_arguments)]
     pub fn finish_shared_ffn<'a>(
         &self,
@@ -916,48 +937,263 @@ fn retire_subchunk<'a>(
     begin_pass(ctx)
 }
 
+fn default_min_rows_for(matrix_units: bool) -> usize {
+    if matrix_units { MATRIX_UNITS_DEFAULT_MIN_ROWS } else { DEFAULT_MIN_ROWS }
+}
+
+/// Resolves the spatial width for the fused shared-expert SwiGLU FFN program.
+/// On non-matrix-unit GPUs, upgrades the default 512-row program to 1024 rows
+/// when ANE headroom is at least 4 GiB (matching the 4 GPU MoE stages at 4K).
+/// On matrix-unit GPUs (opt-in ANE), upgrades `512..1024` programs to 1024 rows
+/// once ANE headroom is at least 1 GiB so 1K/2K chunks overlap in 1–2 launches.
+fn resolve_shared_chunk_m(
+    explicit_shared_m: Option<usize>,
+    explicit_chunk_m: Option<usize>,
+    dmabuf_sync: bool,
+    matrix_units: bool,
+    chunk_m: usize,
+    max_ane_bytes: Option<u64>,
+) -> usize {
+    if let Some(sm) = explicit_shared_m {
+        return sm;
+    }
+    if !dmabuf_sync {
+        return chunk_m;
+    }
+    if matrix_units {
+        if (QWEN4_ANE_DEFAULT_CHUNK_M..1024).contains(&chunk_m)
+            && max_ane_bytes.is_none_or(|cap| cap >= (1024u64 << 20))
+        {
+            return 1024;
+        }
+        return chunk_m;
+    }
+    if explicit_chunk_m.is_none()
+        && chunk_m == QWEN4_ANE_DEFAULT_CHUNK_M
+        && max_ane_bytes.is_none_or(|cap| cap >= (4096u64 << 20))
+    {
+        chunk_m * 2
+    } else {
+        chunk_m
+    }
+}
+
+/// Builds the layer load order up to `max_layers`. When a looped core range
+/// `[core_start, core_end)` is active, core layers come first so every loaded
+/// MB of ANE weights is reused across all `T` core passes per prefill chunk.
+fn build_layer_order(
+    n_layer: usize,
+    max_layers: usize,
+    loop_core: Option<(usize, usize)>,
+) -> Vec<usize> {
+    let limit = max_layers.min(n_layer);
+    if let Some((cs, ce)) = loop_core
+        && cs < ce
+        && ce <= n_layer
+    {
+        (cs..ce).chain(0..cs).chain(ce..n_layer).take(limit).collect()
+    } else {
+        (0..limit).collect()
+    }
+}
+
 /// Computes how many rows of an `m`-row dense mixer projection stay on ANE
 /// (as a whole multiple of `chunk_m`) when `dmabuf_sync` is active, leaving
 /// ~25% (`(total_chunks + 2) / 4` chunks of `chunk_m`, starting at 2 chunks)
-/// to run concurrently on the GPU inside `while_ane_runs`.
-fn mixer_ane_rows_for(dmabuf_sync: bool, chunk_m: usize, m: usize) -> usize {
+/// to run concurrently on the GPU inside `while_ane_runs`. On matrix-unit GPUs,
+/// also overlaps a single `chunk_m` ANE launch with a >=64-row GPU tail and
+/// drops small (<= `chunk_m / 2`) non-multiple ANE tails onto 64-row-aligned
+/// GPU slices.
+fn mixer_ane_rows_for(
+    dmabuf_sync: bool,
+    matrix_units: bool,
+    chunk_m: usize,
+    m: usize,
+) -> usize {
     if !dmabuf_sync || chunk_m == 0 {
         return m;
     }
     let total_chunks = m / chunk_m;
-    let gpu_chunks = (total_chunks + 2) / 4;
+    if matrix_units && total_chunks == 1 && m > chunk_m && m - chunk_m >= 64 {
+        return chunk_m;
+    }
+    let gpu_chunks = total_chunks.saturating_add(2) / 4;
     if gpu_chunks == 0 || gpu_chunks >= total_chunks {
         return m;
+    }
+    if matrix_units {
+        let ane_whole = (total_chunks - gpu_chunks) * chunk_m;
+        if m - ane_whole >= 64
+            && (m - ane_whole).is_multiple_of(64)
+            && !m.is_multiple_of(chunk_m)
+            && (m % chunk_m) <= chunk_m / 2
+        {
+            return ane_whole;
+        }
     }
     m - gpu_chunks * chunk_m
 }
 
 #[cfg(test)]
 mod tests {
-    use super::mixer_ane_rows_for;
+    use super::{
+        MATRIX_UNITS_DEFAULT_MIN_ROWS, QWEN4_ANE_DEFAULT_CHUNK_M, build_layer_order,
+        default_min_rows_for, mixer_ane_rows_for, resolve_shared_chunk_m,
+    };
+    use crate::ane_ffn::DEFAULT_MIN_ROWS;
+
+    #[test]
+    fn default_min_rows_raises_threshold_for_matrix_unit_gpus() {
+        assert_eq!(default_min_rows_for(false), DEFAULT_MIN_ROWS);
+        assert_eq!(default_min_rows_for(true), MATRIX_UNITS_DEFAULT_MIN_ROWS);
+    }
+
+    #[test]
+    fn resolve_shared_chunk_m_respects_budget_and_matrix_units() {
+        // Non-matrix-unit GPUs keep the 4 GiB headroom threshold.
+        assert_eq!(
+            resolve_shared_chunk_m(
+                None,
+                None,
+                true,
+                false,
+                QWEN4_ANE_DEFAULT_CHUNK_M,
+                Some(4096 << 20),
+            ),
+            1024
+        );
+        assert_eq!(
+            resolve_shared_chunk_m(
+                None,
+                None,
+                true,
+                false,
+                QWEN4_ANE_DEFAULT_CHUNK_M,
+                Some(1536 << 20),
+            ),
+            512
+        );
+        // Matrix-unit GPUs upgrade 512..1024 to 1024 at >= 1 GiB headroom.
+        assert_eq!(
+            resolve_shared_chunk_m(
+                None,
+                None,
+                true,
+                true,
+                QWEN4_ANE_DEFAULT_CHUNK_M,
+                Some(1024 << 20),
+            ),
+            1024
+        );
+        assert_eq!(
+            resolve_shared_chunk_m(
+                None,
+                Some(512),
+                true,
+                true,
+                512,
+                Some(1024 << 20),
+            ),
+            1024
+        );
+        assert_eq!(
+            resolve_shared_chunk_m(
+                None,
+                Some(704),
+                true,
+                true,
+                704,
+                Some(2048 << 20),
+            ),
+            1024
+        );
+        assert_eq!(
+            resolve_shared_chunk_m(
+                None,
+                Some(704),
+                true,
+                true,
+                704,
+                Some(512 << 20),
+            ),
+            704
+        );
+        assert_eq!(
+            resolve_shared_chunk_m(
+                Some(512),
+                Some(704),
+                true,
+                true,
+                704,
+                Some(2048 << 20),
+            ),
+            512
+        );
+        assert_eq!(
+            resolve_shared_chunk_m(
+                None,
+                Some(704),
+                false,
+                true,
+                704,
+                Some(2048 << 20),
+            ),
+            704
+        );
+    }
+
+    #[test]
+    fn build_layer_order_prioritizes_loop_core() {
+        assert_eq!(build_layer_order(6, 6, None), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(build_layer_order(6, 4, Some((2, 5))), vec![2, 3, 4, 0]);
+        assert_eq!(build_layer_order(6, 6, Some((2, 5))), vec![2, 3, 4, 0, 1, 5]);
+        assert_eq!(build_layer_order(6, 4, Some((4, 4))), vec![0, 1, 2, 3]);
+        assert_eq!(build_layer_order(6, 4, Some((2, 9))), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn mixer_ane_rows_splits_single_chunk_and_tail_only_on_matrix_units() {
+        // Matrix-unit GPUs overlap a single chunk_m launch with a >=64-row GPU tail.
+        assert_eq!(mixer_ane_rows_for(true, true, 640, 1024), 640);
+        assert_eq!(mixer_ane_rows_for(true, true, 704, 1024), 704);
+        assert_eq!(mixer_ane_rows_for(true, true, 768, 1024), 768);
+        assert_eq!(mixer_ane_rows_for(true, true, 1024, 1024), 1024);
+        assert_eq!(mixer_ane_rows_for(true, true, 992, 1024), 1024);
+        // 2048 with chunk_m=640 drops the small 128-row 3rd ANE tail onto the
+        // 64-row-aligned GPU slice (1280 ANE = 2x640, 768 GPU); chunk_m=704
+        // keeps 2 near-full ANE sub-chunks (704+640=1344 ANE, 704 GPU).
+        assert_eq!(mixer_ane_rows_for(true, true, 640, 2048), 1280);
+        assert_eq!(mixer_ane_rows_for(true, true, 704, 2048), 1344);
+
+        // Non-matrix-unit GPUs keep single-chunk remainders and small tails on ANE.
+        assert_eq!(mixer_ane_rows_for(true, false, 640, 1024), 1024);
+        assert_eq!(mixer_ane_rows_for(true, false, 640, 2048), 1408);
+    }
 
     #[test]
     fn mixer_ane_rows_splits_75_25_only_for_large_dmabuf_chunks() {
-        // Non-dmabuf (CPU mmap fallback) never splits onto GPU.
-        assert_eq!(mixer_ane_rows_for(false, 512, 4096), 4096);
-        assert_eq!(mixer_ane_rows_for(false, 512, 2048), 2048);
+        for matrix_units in [false, true] {
+            // Non-dmabuf (CPU mmap fallback) never splits onto GPU.
+            assert_eq!(mixer_ane_rows_for(false, matrix_units, 512, 4096), 4096);
+            assert_eq!(mixer_ane_rows_for(false, matrix_units, 512, 2048), 2048);
 
-        // Below 2 * chunk_m, all rows stay on ANE (single ANE launch).
-        assert_eq!(mixer_ane_rows_for(true, 512, 1), 1);
-        assert_eq!(mixer_ane_rows_for(true, 512, 512), 512);
+            // Below 2 * chunk_m, all rows stay on ANE (single ANE launch).
+            assert_eq!(mixer_ane_rows_for(true, matrix_units, 512, 1), 1);
+            assert_eq!(mixer_ane_rows_for(true, matrix_units, 512, 512), 512);
 
-        // At >= 2 * chunk_m, offload `(total_chunks + 2) / 4` whole chunks to
-        // GPU so 1K/1.5K/2K/4K prefills overlap GPU GEMM with ANE launches.
-        assert_eq!(mixer_ane_rows_for(true, 512, 1024), 512);
-        assert_eq!(mixer_ane_rows_for(true, 512, 1536), 1024);
-        assert_eq!(mixer_ane_rows_for(true, 512, 2048), 1536);
-        assert_eq!(mixer_ane_rows_for(true, 512, 2560), 2048);
-        assert_eq!(mixer_ane_rows_for(true, 512, 3072), 2048);
-        assert_eq!(mixer_ane_rows_for(true, 512, 4096), 3072);
-        assert_eq!(mixer_ane_rows_for(true, 512, 8192), 6144);
+            // At >= 2 * chunk_m, offload `(total_chunks + 2) / 4` whole chunks to
+            // GPU so 1K/1.5K/2K/4K prefills overlap GPU GEMM with ANE launches.
+            assert_eq!(mixer_ane_rows_for(true, matrix_units, 512, 1024), 512);
+            assert_eq!(mixer_ane_rows_for(true, matrix_units, 512, 1536), 1024);
+            assert_eq!(mixer_ane_rows_for(true, matrix_units, 512, 2048), 1536);
+            assert_eq!(mixer_ane_rows_for(true, matrix_units, 512, 2560), 2048);
+            assert_eq!(mixer_ane_rows_for(true, matrix_units, 512, 3072), 2048);
+            assert_eq!(mixer_ane_rows_for(true, matrix_units, 512, 4096), 3072);
+            assert_eq!(mixer_ane_rows_for(true, matrix_units, 512, 8192), 6144);
 
-        // Non-multiple tail rows keep the remainder on ANE's last sub-chunk
-        // while still assigning `total_chunks / 4` whole chunks to GPU.
-        assert_eq!(mixer_ane_rows_for(true, 512, 2100), 1588);
+            // Non-multiple tail rows keep the remainder on ANE's last sub-chunk
+            // while still assigning `(total_chunks + 2) / 4` whole chunks to GPU.
+            assert_eq!(mixer_ane_rows_for(true, matrix_units, 512, 2100), 1588);
+        }
     }
 }
