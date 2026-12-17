@@ -2198,7 +2198,16 @@ pub fn load(
                 .sum()
         })
         .unwrap_or(0);
-    let scratch_reserve = gguf_scratch_reserve(config, ctx.matrix_units());
+    let loop_kv_format = session_context
+        .map_or(crate::kernels::attention::KvFormat::Q8, |s| s.kv_format);
+    let loop_sidecar_reserve = super::loop_sidecar::loop_sidecar_budget_bytes(
+        config,
+        loop_core,
+        512,
+        loop_kv_format,
+    );
+    let scratch_reserve = gguf_scratch_reserve(config, ctx.matrix_units())
+        .saturating_add(loop_sidecar_reserve);
     let base_resident_bytes =
         gguf_resident_bytes(&g, config, first_unused, paged, loads_draft_embed)
             .saturating_add(vision_bytes)
@@ -2207,8 +2216,6 @@ pub fn load(
     // Load ANE prefill programs before planning/allocating the GGUF expert
     // slab so imported ANE dma-buf surfaces are accounted for in both the
     // memory target and the runtime GPU headroom probe.
-    #[cfg(not(target_os = "linux"))]
-    let _ = loop_core;
     #[cfg(target_os = "linux")]
     let ane_auto = std::env::var_os("LILY_ANE_PREFILL").is_none();
     #[cfg(target_os = "linux")]

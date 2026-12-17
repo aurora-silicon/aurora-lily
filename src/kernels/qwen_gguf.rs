@@ -1646,6 +1646,10 @@ pub fn moe_grouped(
     let (pairs, n_slots, r128) = validate_moe_grouped_routed(
         gate, up, down, ff, hidden, x, sel, sc, slot_of, m, used, experts,
     )?;
+    ensure!(
+        out.dtype() == DType::BF16 && out.numel() >= m * hidden,
+        "grouped MoE output"
+    );
     let tile_rows = if r128 { 128 } else { 64 };
     dispatch_moe_group(
         ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, tile_rows, 1024, true,

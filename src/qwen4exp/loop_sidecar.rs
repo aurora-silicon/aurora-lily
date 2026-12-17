@@ -650,6 +650,154 @@ impl LoopPrefillScratch {
     }
 }
 
+fn qsa_layer_snap_bytes(
+    cfg: &Qwen4ExpConfig,
+    kv_format: KvFormat,
+    m_cap: usize,
+) -> u64 {
+    let kvh = cfg.num_key_value_heads as u64;
+    let hd = cfg.head_dim as u64;
+    let m = m_cap as u64;
+    let ratio = cfg.indexer.compress_ratio.max(1);
+    let max_blks = (m_cap.div_ceil(ratio) + 1) as u64;
+    let kv = match kv_format {
+        KvFormat::Bf16 => kvh
+            .saturating_mul(m)
+            .saturating_mul(hd)
+            .saturating_mul(DType::BF16.size() as u64)
+            .saturating_mul(2),
+        KvFormat::Q8 => {
+            let groups = (cfg.head_dim / KV_Q8_GROUP) as u64;
+            let vals = kvh
+                .saturating_mul(m)
+                .saturating_mul(hd)
+                .saturating_mul(DType::I8.size() as u64);
+            let scales = kvh
+                .saturating_mul(m)
+                .saturating_mul(groups)
+                .saturating_mul(DType::F16.size() as u64);
+            vals.saturating_add(scales).saturating_mul(2)
+        }
+    };
+    let idx_keys =
+        m.saturating_mul(INDEXER_D as u64).saturating_mul(DType::BF16.size() as u64);
+    let blk_keys = max_blks
+        .saturating_mul(INDEXER_D as u64)
+        .saturating_mul(DType::BF16.size() as u64);
+    kv.saturating_add(idx_keys).saturating_add(blk_keys)
+}
+
+/// Estimates the GPU memory footprint of [`LoopSidecarWeights`],
+/// [`LoopDecodeScratch`], and [`LoopPrefillScratch`] for a looped core
+/// `[core_start, core_end)` at `prefill_chunk` tokens and `kv_format`.
+///
+/// Mirrors the tensor allocations in [`LoopSidecarWeights::load`],
+/// [`LoopDecodeScratch::new`], and [`LoopPrefillScratch::new`] so GGUF budget
+/// planning reserves sidecar weights and scratch before sizing ANE programs
+/// and the expert cache slab.
+pub(super) fn loop_sidecar_budget_bytes(
+    cfg: &Qwen4ExpConfig,
+    loop_core: Option<(usize, usize)>,
+    prefill_chunk: usize,
+    kv_format: KvFormat,
+) -> u64 {
+    let Some((core_start, core_end)) = loop_core else {
+        return 0;
+    };
+    if core_start >= core_end || core_end > cfg.num_hidden_layers {
+        return 0;
+    }
+
+    let loop_cfg = LoopConfig::default();
+    let g = cfg.hc_count as u64;
+    let w = cfg.hc_width() as u64;
+    let entry_rank = loop_cfg.entry_rank as u64;
+    let mixer_rank = loop_cfg.mixer_rank as u64;
+    let rank = entry_rank.max(mixer_rank);
+    let extra_passes = loop_cfg.num_passes.saturating_sub(1) as u64;
+
+    let mut core_gdn = 0u64;
+    let mut core_attn = 0u64;
+    for &lt in &cfg.layer_types[core_start..core_end] {
+        match lt {
+            LayerType::LinearAttention => core_gdn += 1,
+            LayerType::FullAttention => core_attn += 1,
+        }
+    }
+    let n_mixers = (loop_cfg.mixer_layers.len() as u64).max(core_attn);
+
+    let f32_b = DType::F32.size() as u64;
+    let bf16_b = DType::BF16.size() as u64;
+
+    // 1. LoopSidecarWeights: WorkspaceEntry + CrossPassMixers.
+    let entry_weights = w
+        .saturating_mul(2)
+        .saturating_mul(f32_b)
+        .saturating_add(
+            entry_rank.saturating_mul(w).saturating_mul(3).saturating_mul(bf16_b),
+        )
+        .saturating_add(
+            extra_passes.saturating_mul(2).saturating_mul(w).saturating_mul(f32_b),
+        );
+    let one_mixer_weights = w
+        .saturating_mul(f32_b)
+        .saturating_add(
+            mixer_rank.saturating_mul(w).saturating_mul(2).saturating_mul(bf16_b),
+        )
+        .saturating_add(
+            extra_passes.saturating_mul(2).saturating_mul(w).saturating_mul(f32_b),
+        );
+    let weights_bytes =
+        entry_weights.saturating_add(one_mixer_weights.saturating_mul(n_mixers));
+
+    // Shared per-layer GDN recurrent state + conv window footprint.
+    let gdn_state = (cfg.linear_num_value_heads as u64)
+        .saturating_mul(GDN_HEAD_DIM as u64)
+        .saturating_mul(GDN_HEAD_DIM as u64)
+        .saturating_mul(GDN_STATE_DTYPE.size() as u64);
+    let gdn_conv = (cfg.gdn_conv_channels() as u64)
+        .saturating_mul(cfg.linear_conv_kernel_dim.saturating_sub(1) as u64)
+        .saturating_mul(bf16_b);
+
+    // 2. LoopDecodeScratch (m = 1): work tensors + pre_gdn + p1_gdn + p1_qsa.
+    let decode_work = w
+        .saturating_mul(6)
+        .saturating_mul(bf16_b)
+        .saturating_add(w.saturating_mul(f32_b))
+        .saturating_add(g.saturating_mul(f32_b))
+        .saturating_add(rank.saturating_mul(bf16_b))
+        .saturating_add(2 * f32_b);
+    let decode_gdn =
+        core_gdn.saturating_mul(gdn_state.saturating_add(gdn_conv)).saturating_mul(2);
+    let decode_qsa = core_attn.saturating_mul(qsa_layer_snap_bytes(cfg, kv_format, 1));
+    let decode_bytes =
+        decode_work.saturating_add(decode_gdn).saturating_add(decode_qsa);
+
+    // 3. LoopPrefillScratch (m = prefill_chunk): chunk/strip tensors +
+    //    pre_gdn_state + p1_gdn + p1_qsa.
+    let m = prefill_chunk as u64;
+    let strip = prefill_chunk.min(LOOP_STRIP_ROWS) as u64;
+    let prefill_work = m
+        .saturating_mul(w)
+        .saturating_mul(3)
+        .saturating_mul(bf16_b)
+        .saturating_add(
+            strip.saturating_mul(w).saturating_mul(3).saturating_mul(bf16_b),
+        )
+        .saturating_add(strip.saturating_mul(w).saturating_mul(f32_b))
+        .saturating_add(strip.saturating_mul(g).saturating_mul(f32_b))
+        .saturating_add(strip.saturating_mul(rank).saturating_mul(bf16_b))
+        .saturating_add(m.saturating_mul(2).saturating_mul(f32_b));
+    let prefill_gdn =
+        core_gdn.saturating_mul(gdn_state.saturating_mul(2).saturating_add(gdn_conv));
+    let prefill_qsa =
+        core_attn.saturating_mul(qsa_layer_snap_bytes(cfg, kv_format, prefill_chunk));
+    let prefill_bytes =
+        prefill_work.saturating_add(prefill_gdn).saturating_add(prefill_qsa);
+
+    weights_bytes.saturating_add(decode_bytes).saturating_add(prefill_bytes)
+}
+
 fn resolve_sidecar_paths(path: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
     if path.is_file() {
         ensure!(

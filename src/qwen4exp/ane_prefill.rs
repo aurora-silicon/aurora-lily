@@ -219,6 +219,16 @@ impl Qwen4AnePrefill {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0);
+        let n_layer = cfg.num_hidden_layers;
+        let explicit_layers = std::env::var("LILY_ANE_PREFILL_LAYERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        let max_layers = explicit_layers.unwrap_or(n_layer).min(n_layer);
+        // Honor an explicit `LILY_ANE_PREFILL_LAYERS` override over the
+        // automatic ANE memory budget before resolving `shared_chunk_m` so
+        // power users and benchmarks pinning a layer count also get the
+        // uncapped 1024-row shared FFN chunk size.
+        let max_ane_bytes = effective_max_ane_bytes(explicit_layers, max_ane_bytes);
         let shared_chunk_m = resolve_shared_chunk_m(
             explicit_shared_m,
             explicit_chunk_m,
@@ -232,16 +242,6 @@ impl Qwen4AnePrefill {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or_else(|| default_min_rows_for(ctx.matrix_units()));
-        let n_layer = cfg.num_hidden_layers;
-        let explicit_layers = std::env::var("LILY_ANE_PREFILL_LAYERS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok());
-        let max_layers = explicit_layers.unwrap_or(n_layer).min(n_layer);
-        // Honor an explicit `LILY_ANE_PREFILL_LAYERS` override over the
-        // automatic ANE memory budget so power users and benchmarks can pin a
-        // specific layer count.
-        let max_ane_bytes =
-            if explicit_layers.is_some() { None } else { max_ane_bytes };
 
         let t0 = Instant::now();
         let chip = dev.chip_family;
@@ -496,7 +496,7 @@ impl Qwen4AnePrefill {
                         }
                         Err(e) => {
                             eprintln!(
-                                "qwen4 ane: stopped loading at layer {il}/{max_layers} ({label}): {e:#}"
+                                "qwen4 ane: stopped loading at layer {il}/{n_layer} ({label}): {e:#}"
                             );
                             stopped = true;
                             None
@@ -941,6 +941,15 @@ fn default_min_rows_for(matrix_units: bool) -> usize {
     if matrix_units { MATRIX_UNITS_DEFAULT_MIN_ROWS } else { DEFAULT_MIN_ROWS }
 }
 
+/// Clears the automatic ANE memory budget when `LILY_ANE_PREFILL_LAYERS` pins
+/// an explicit layer count.
+fn effective_max_ane_bytes(
+    explicit_layers: Option<usize>,
+    max_ane_bytes: Option<u64>,
+) -> Option<u64> {
+    if explicit_layers.is_some() { None } else { max_ane_bytes }
+}
+
 /// Resolves the spatial width for the fused shared-expert SwiGLU FFN program.
 /// On non-matrix-unit GPUs, upgrades the default 512-row program to 1024 rows
 /// when ANE headroom is at least 4 GiB (matching the 4 GPU MoE stages at 4K).
@@ -1038,7 +1047,8 @@ fn mixer_ane_rows_for(
 mod tests {
     use super::{
         MATRIX_UNITS_DEFAULT_MIN_ROWS, QWEN4_ANE_DEFAULT_CHUNK_M, build_layer_order,
-        default_min_rows_for, mixer_ane_rows_for, resolve_shared_chunk_m,
+        default_min_rows_for, effective_max_ane_bytes, mixer_ane_rows_for,
+        resolve_shared_chunk_m,
     };
     use crate::ane_ffn::DEFAULT_MIN_ROWS;
 
@@ -1140,6 +1150,27 @@ mod tests {
             ),
             704
         );
+
+        // Explicit LILY_ANE_PREFILL_LAYERS clears the automatic budget cap before
+        // resolve_shared_chunk_m, so tight budgets still upgrade shared_chunk_m to 1024.
+        let uncapped = effective_max_ane_bytes(Some(16), Some(512 << 20));
+        assert_eq!(uncapped, None);
+        assert_eq!(
+            resolve_shared_chunk_m(
+                None,
+                None,
+                true,
+                false,
+                QWEN4_ANE_DEFAULT_CHUNK_M,
+                uncapped,
+            ),
+            1024
+        );
+        assert_eq!(
+            resolve_shared_chunk_m(None, Some(704), true, true, 704, uncapped),
+            1024
+        );
+        assert_eq!(effective_max_ane_bytes(None, Some(512 << 20)), Some(512 << 20));
     }
 
     #[test]
