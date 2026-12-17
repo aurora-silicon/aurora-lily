@@ -29,26 +29,36 @@ void main() {
 }
 #endif
 
-#ifdef KERNEL_nano_linear8
-// Reuse one dense weight fetch across eight prompt rows. Inactive
-// accumulators alias the last valid row only for reads on a short tail.
+// Specialize the short verification widths. A dynamic accumulator array
+// can spill even when only two rows are live. The output head spans grid Y.
+#if defined(KERNEL_nano_linear2)
+#define BATCH 2
+#elif defined(KERNEL_nano_linear3)
+#define BATCH 3
+#elif defined(KERNEL_nano_linear4)
+#define BATCH 4
+#elif defined(KERNEL_nano_linear8)
+#define BATCH 8
+#endif
+#ifdef BATCH
 void main() {
-    uint row = ROW, k = arg_u32_ro(3), rows = arg_u32_ro(5);
-    float acc[8];
-    for (uint r = 0; r < 8; r++)
+    uint row = ROW + gl_WorkGroupID.y * 131072u, k = arg_u32_ro(3), rows = arg_u32_ro(5);
+    float acc[BATCH];
+    for (uint r = 0; r < BATCH; r++)
         acc[r] = 0;
     for (uint j = LANE; j < k / 4; j += 32) {
         uvec2 w = U32x2(arg(0)).v[row * (k / 4) + j];
         vec4 v = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
-        [[unroll]] for (uint r = 0; r < 8; r++) {
+        [[unroll]] for (uint r = 0; r < BATCH; r++) {
             uint base = min(r, rows - 1) * (k / 4);
             acc[r] += dot(v, F32x4(arg(1)).v[base + j]);
         }
     }
-    for (uint r = 0; r < rows; r++) {
+    [[unroll]] for (uint r = 0; r < BATCH; r++) {
+        if (r >= rows) break;
         float y = subgroupAdd(acc[r]);
         if (LANE == 0)
-            F(2, r * gl_NumWorkGroups.x * 4 + row) = arg_u32_ro(4) != 0 ? relu2(y) : y;
+            F(2, r * gl_NumWorkGroups.x * gl_NumWorkGroups.y * 4 + row) = arg_u32_ro(4) != 0 ? relu2(y) : y;
     }
 }
 #endif
@@ -68,7 +78,7 @@ void main() {
 }
 #endif
 
-#if defined(KERNEL_nano_read) || defined(KERNEL_nano_norm)
+#if defined(KERNEL_nano_read) || defined(KERNEL_nano_norm) || defined(KERNEL_nano_mtp_input)
 shared float sums[8];
 float total(float x) {
     x = subgroupAdd(x);
@@ -82,7 +92,24 @@ float total(float x) {
     return r;
 }
 void main() {
-#ifdef KERNEL_nano_read
+#ifdef KERNEL_nano_mtp_input
+    // The draft consumes (embedding[t+1], target[t]). On the first
+    // row the previous hidden state can belong to another prompt chunk.
+    bool embed = gl_WorkGroupID.x == 0;
+    uint index = TOKEN + arg_u32_ro(7);
+    float sum = 0, x[12];
+    for (uint j = 0; j < 12; j++) {
+        uint i = TID + j * 256;
+        x[j] = embed ? B(0, U32(arg(1)).v[TOKEN] * 3072u + i)
+                     : (index == 0 ? F(2,i) : F(3,(index-1)*3072+i));
+        sum += x[j] * x[j];
+    }
+    float scale = inversesqrt(total(sum) / 3072.0 + 1e-5);
+    for (uint j = 0; j < 12; j++) {
+        uint i = TID + j * 256;
+        R(6,gl_WorkGroupID.x * 3072+i,6144) = x[j]*scale*(embed ? B(4,i) : B(5,i));
+    }
+#elif defined(KERNEL_nano_read)
     float a = logistic(B(1, 0)), b = logistic(B(1, 1)), c = logistic(B(1, 2));
     float sum = 0, x[12];
     for (uint j = 0; j < 12; j++) {
@@ -127,30 +154,47 @@ void main() {
 }
 #endif
 
-#ifdef KERNEL_nano_conv
+// Only verification needs intermediate states. The last row stays in
+// the live session, so a full acceptance never needs a restore.
+#if defined(KERNEL_nano_conv) || defined(KERNEL_nano_conv_verify)
+#ifdef KERNEL_nano_conv_verify
+#define CONV_ROWS arg_u32_ro(4)
+#else
+#define CONV_ROWS arg_u32_ro(3)
+#endif
 void main() {
     uint i = gl_GlobalInvocationID.x;
     vec3 hist = vec3(F(2, i * 3), F(2, i * 3 + 1), F(2, i * 3 + 2));
     vec4 w = vec4(B(1, i * 4), B(1, i * 4 + 1), B(1, i * 4 + 2), B(1, i * 4 + 3));
-    for (uint r = 0; r < arg_u32_ro(3); r++) {
+    for (uint r = 0; r < CONV_ROWS; r++) {
         uint j = r * gl_NumWorkGroups.x * 256 + i;
         float x = F(0, j);
         float sum = dot(vec4(hist, x), w);
         hist = vec3(hist.yz, x);
         F(0, j) = sum * logistic(sum);
+#ifdef KERNEL_nano_conv_verify
+        if (r + 1 < CONV_ROWS)
+            for (uint h = 0; h < 3; h++)
+                F(3,r * arg_u32_ro(5) + i * 3 + h) = hist[h];
+#endif
     }
     for (uint j = 0; j < 3; j++)
         F(2, i * 3 + j) = hist[j];
 }
 #endif
 
-#ifdef KERNEL_nano_gdp
+#if defined(KERNEL_nano_gdp) || defined(KERNEL_nano_gdp_verify)
+#ifdef KERNEL_nano_gdp_verify
+#define GDP_ROWS arg_u32_ro(11)
+#else
+#define GDP_ROWS arg_u32_ro(10)
+#endif
 // One subgroup owns a full state row. Only the first of the three
 // Householder steps decays it; the query reads after the third update.
 void main() {
     uint row = ROW, h = row / 64, j = row % 64;
     vec4 state = F32x4(arg(8)).v[row * 32 + LANE];
-    for (uint r = 0; r < arg_u32_ro(10); r++) {
+    for (uint r = 0; r < GDP_ROWS; r++) {
         float dt = F(4, r * 24 + h) + B(6, h);
         float decay = exp(-exp(B(5, h)) * (max(dt, 0.0) + log(1.0 + exp(-abs(dt)))));
         state *= decay;
@@ -161,6 +205,10 @@ void main() {
             float delta = F(2, s * 64 + j) - subgroupAdd(dot(k, state));
             state += k * (logistic(F(3, s)) * delta);
         }
+#ifdef KERNEL_nano_gdp_verify
+        if (r + 1 < GDP_ROWS)
+            F32x4(arg(10)).v[r * (arg_u32_ro(12)/4) + row*32 + LANE] = state;
+#endif
         vec4 q = F32x4(arg(0)).v[(r * 24 + h) * 32 + LANE];
         float y = subgroupAdd(dot(state, q)) * inversesqrt((subgroupAdd(dot(q, q)) + 1e-6) * 128.0);
         if (LANE == 0) {
@@ -218,10 +266,9 @@ void main() {
 #ifdef KERNEL_nano_expert
 // E2M1 low nibble first, one biased exponent per 32 consecutive weights.
 vec4 fp4(uvec4 v) {
-    uvec4 m = v & 7u;
-    vec4 mag = uintBitsToFloat(((m >> 1u) + 126u) << 23u | ((m & 1u) << 22u));
-    mag = mix(mag, vec4(m) * 0.5, lessThan(m, uvec4(2)));
-    return mix(mag, -mag, notEqual(v & 8u, uvec4(0)));
+    // Twice the eight E2M1 magnitudes fit in one word, low nibble first.
+    uvec4 mag = (uvec4(0xc8643210u) >> ((v & 7u) * 4u)) & 15u;
+    return uintBitsToFloat(floatBitsToUint(vec4(mag) * 0.5) | ((v & 8u) << 28u));
 }
 void main() {
     uint slot = TOKEN * 10 + gl_WorkGroupID.y, k = arg_u32_ro(5);
@@ -381,5 +428,56 @@ void main() {
     for (uint j = 0; j < len; j++)
         y += probs[j] * F(2, position(j, n) * 256 + TID);
     R(4, h * 256 + TID, 4096) = y / denom;
+}
+#endif
+
+// Single-stream residual connections in the MTP block.
+#ifdef KERNEL_nano_mtp_add
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    F(0,i) += F(1,i) + (arg_u32_ro(3) != 0 ? F(2,i) : 0.0);
+}
+#endif
+
+// The drafter reads the vocabulary once per proposal. Pack only this
+// projection. Each lane owns 32 values striped across a 1024-wide tile
+// so that both the weights and the activations have contiguous loads.
+#if defined(KERNEL_nano_pack_draft) || defined(KERNEL_nano_draft)
+void main() {
+    uint row = ROW + gl_WorkGroupID.y * 131072u;
+    float sum = 0;
+    for (uint t = 0; t < 3; t++) {
+        uint block = (row * 3 + t) * 32 + LANE;
+#ifdef KERNEL_nano_pack_draft
+        vec4 v[8];
+        float peak = 0;
+        [[unroll]] for (uint j = 0; j < 8; j++) {
+            uvec2 w = U32x2(arg(0)).v[(row * 3 + t) * 256 + 32 * j + LANE];
+            v[j] = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
+            vec4 a = abs(v[j]);
+            peak = max(peak, max(max(a.x, a.y), max(a.z, a.w)));
+        }
+        float scale = peak / 7.0;
+        float inv = peak == 0 ? 0 : 7.0 / peak;
+        uvec4 codes = uvec4(0);
+        [[unroll]] for (uint j = 0; j < 8; j++)
+            codes |= uvec4(ivec4(roundEven(v[j] * inv)) + 8) << (j * 4);
+        U32x4(arg(1)).v[block] = codes;
+        F(2, block) = scale;
+#else
+        uvec4 codes = U32x4(arg(0)).v[block];
+        float dot32 = 0;
+        [[unroll]] for (uint j = 0; j < 8; j++) {
+            vec4 w = vec4((codes >> (j * 4)) & 15u) - 8.0;
+            dot32 += dot(w, F32x4(arg(2)).v[t * 256 + 32 * j + LANE]);
+        }
+        sum += dot32 * F(1, block);
+#endif
+    }
+#ifdef KERNEL_nano_draft
+    sum = subgroupAdd(sum);
+    if (LANE == 0)
+        F(3, row) = sum;
+#endif
 }
 #endif

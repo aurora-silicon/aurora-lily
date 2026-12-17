@@ -390,6 +390,11 @@ preloads regardless.
 
 ### Speculative depth
 
+On Linux, [Mistral 5 Nano](mistral5.md) defaults to up to two native
+MTP drafts when the target and draft layers fit in memory together.
+Use `--mtp-drafts 3` for a higher ceiling. Streaming the experts disables
+MTP. The verifier always uses the original BF16 vocabulary projection.
+
 On Linux, fully resident Qwen4-35B-A3B GGUF with Q8_0 routed experts,
 Q8 KV, compatible 16×16 matrix kernels and a wide verification window
 (at least 48 GiB of GPU working set) can use up to seven neural drafts.

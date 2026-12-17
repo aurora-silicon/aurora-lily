@@ -47,14 +47,16 @@ pub(super) enum Mixer {
 }
 pub(super) struct Attention {
     pub conn: Connection,
+    pub proj: Projections,
+    pub mixer: Mixer,
+}
+pub(super) struct Projections {
     pub q: Tensor,
     pub k: Tensor,
     pub v: Tensor,
     pub out: Tensor,
-    pub mixer: Mixer,
 }
 pub(super) struct Routed {
-    pub shortcut: Read,
     pub gate: Tensor,
     pub bias: Tensor,
     pub down: Tensor,
@@ -66,13 +68,30 @@ pub(super) struct Ffn {
     pub conn: Connection,
     pub w1: Tensor,
     pub w2: Tensor,
-    pub routed: Option<Routed>,
+    pub routed: Option<(Read, Routed)>,
 }
 pub(super) struct Block {
     pub attention: Option<Attention>,
     pub ffn: Option<Ffn>,
 }
+/// The draft block has one residual stream and no GDP. It shares the
+/// embedding and output tables with the target.
+pub(super) struct Mtp {
+    pub norm_e: Tensor,
+    pub norm_h: Tensor,
+    pub linear: Tensor,
+    pub attention_norm: Tensor,
+    pub proj: Projections,
+    pub indexer: Indexer,
+    pub shortcut_norm: Tensor,
+    pub routed: Routed,
+    pub ffn_norm: Tensor,
+    pub w1: Tensor,
+    pub w2: Tensor,
+    pub norm: Tensor,
+}
 pub(super) struct Weights {
+    pub mtp: Option<Mtp>,
     pub embedding: Tensor,
     pub blocks: Vec<Block>,
     pub readout: Read,
@@ -111,8 +130,7 @@ impl Loader<'_> {
                 .bf(&format!("{p}_connection.writer.discount.retention_logit"), &[3])?,
         })
     }
-    fn attention(&self, i: usize, gdp: bool) -> Result<Attention> {
-        let p = format!("layers.{i}.attention");
+    fn projections(&self, p: &str, gdp: bool) -> Result<(Projections, Mixer)> {
         let get = |n: &str, s: &[usize]| self.bf(&format!("{p}.{n}"), s);
         let linear = |n: &str, rows| get(&format!("{n}.weight"), &[rows, 3072]);
         let norm = |n: &str, d| -> Result<_> {
@@ -146,13 +164,65 @@ impl Loader<'_> {
                 k_norm: norm("k_norm", 128)?,
             })
         };
-        Ok(Attention {
-            conn: self.conn(&p)?,
-            q: linear("wq", q)?,
-            k: linear("wk", k)?,
-            v: linear("wv", v)?,
-            out: get("wo.weight", &[3072, out])?,
+        Ok((
+            Projections {
+                q: linear("wq", q)?,
+                k: linear("wk", k)?,
+                v: linear("wv", v)?,
+                out: get("wo.weight", &[3072, out])?,
+            },
             mixer,
+        ))
+    }
+    fn attention(&self, i: usize, gdp: bool) -> Result<Attention> {
+        let p = format!("layers.{i}.attention");
+        let (proj, mixer) = self.projections(&p, gdp)?;
+        Ok(Attention { conn: self.conn(&p)?, proj, mixer })
+    }
+    fn mtp(&self) -> Result<Mtp> {
+        let p = "mtp_layers.0";
+        let norm = |name: &str| self.bf(&format!("{name}.weight"), &[3072]);
+        let (proj, Mixer::Sparse(indexer)) =
+            self.projections("mtp_layers.0.attention", false)?
+        else {
+            anyhow::bail!("expected a sparse MTP mixer");
+        };
+        Ok(Mtp {
+            norm_e: norm("mtp_norm_e")?,
+            norm_h: norm("mtp_norm_h")?,
+            linear: self.bf("mtp_linear.weight", &[3072, 6144])?,
+            attention_norm: norm("mtp_layers.0.attention_norm")?,
+            proj,
+            indexer,
+            shortcut_norm: norm("mtp_layers.0.shortcut_moe_pre_norm")?,
+            routed: self.routed(p, 512, None)?,
+            ffn_norm: norm("mtp_layers.0.ffn_norm")?,
+            w1: self.bf("mtp_layers.0.shared_experts.w1.weight", &[4096, 3072])?,
+            w2: self.bf("mtp_layers.0.shared_experts.w2.weight", &[3072, 4096])?,
+            norm: norm("mtp_norm")?,
+        })
+    }
+    fn routed(
+        &self,
+        p: &str,
+        slots: usize,
+        staging: Option<&[Tensor; 4]>,
+    ) -> Result<Routed> {
+        let get = |n: &str, s: &[usize]| self.bf(&format!("{p}.{n}"), s);
+        let bias = format!("{p}.router_biases");
+        self.tensor(&bias, &[512], Kind::F32)?;
+        Ok(Routed {
+            gate: get("gate.weight", &[512, 3072])?,
+            bias: Tensor::from_bytes(
+                self.ctx,
+                &self.ck.read(&bias)?,
+                &[512],
+                DType::F32,
+            )?,
+            down: get("routed_expert_down_proj.weight", &[768, 3072])?,
+            norm: get("routed_expert_norm.weight", &[768])?,
+            up: get("routed_expert_up_proj.weight", &[3072, 768])?,
+            bank: Bank::load(self, p, slots, staging)?,
         })
     }
     fn ffn(
@@ -165,25 +235,13 @@ impl Loader<'_> {
         let p = format!("layers.{i}");
         let get = |n: &str, s: &[usize]| self.bf(&format!("{p}.{n}"), s);
         let routed = if moe {
-            let bias = format!("{p}.router_biases");
-            self.tensor(&bias, &[512], Kind::F32)?;
-            Some(Routed {
-                shortcut: Read {
+            Some((
+                Read {
                     mix: get("shortcut_moe_reader.read_logit", &[3])?,
                     norm: get("shortcut_moe_pre_norm.weight", &[3072])?,
                 },
-                gate: get("gate.weight", &[512, 3072])?,
-                bias: Tensor::from_bytes(
-                    self.ctx,
-                    &self.ck.read(&bias)?,
-                    &[512],
-                    DType::F32,
-                )?,
-                down: get("routed_expert_down_proj.weight", &[768, 3072])?,
-                norm: get("routed_expert_norm.weight", &[768])?,
-                up: get("routed_expert_up_proj.weight", &[3072, 768])?,
-                bank: Bank::load(self, &p, slots, staging)?,
-            })
+                self.routed(&p, slots, staging)?,
+            ))
         } else {
             None
         };
@@ -350,7 +408,12 @@ impl Bank {
 }
 
 impl Weights {
-    pub fn load(ctx: &MetalContext, dir: &Path, placement: Placement) -> Result<Self> {
+    pub fn load(
+        ctx: &MetalContext,
+        dir: &Path,
+        placement: Placement,
+        mtp: bool,
+    ) -> Result<Self> {
         let l = Loader {
             ctx,
             ck: Checkpoint::open_index(dir, "consolidated.safetensors.index.json")?,
@@ -376,6 +439,7 @@ impl Weights {
         }
         Ok(Self {
             blocks,
+            mtp: mtp.then(|| l.mtp()).transpose()?,
             embedding: l.bf("tok_embeddings.weight", &[VOCAB, 3072])?,
             output: l.bf("output.weight", &[VOCAB, 3072])?,
             readout: Read {

@@ -3,25 +3,38 @@
 //! expert IDs visible before reusing the previous layer's staging buffers.
 
 use super::{CONTEXT, ROWS, VOCAB, weights::*};
+mod spec;
 use crate::{
     engine::{
         DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, Segment,
         SnapshotApi,
     },
-    kernels::sample::{SamplerScratch, sample_f32},
-    metal::{Buffer, ComputePass, EncodedPass, Grid, MetalContext, MslVersion, Param},
+    kernels::sample::{SamplerScratch, SamplingParams, sample_f32},
+    metal::{
+        Buffer, ComputePass, EncodedPass, Grid, MetalContext, MslVersion, Param,
+        PendingPass,
+    },
     tensor::{DType, Tensor},
 };
 use anyhow::{Result, ensure};
+use spec::{DraftHead, MAX_DRAFTS, MtpScratch, Verified};
 use std::{io::Read as IoRead, path::Path};
 
 const GDP_WORDS: usize = 24 * 64 * 128 + 3 * (3072 + 9216 + 4608);
 const RECURRENT: usize = 32 * GDP_WORDS;
 const KV_WIDTHS: [usize; 3] = [256, 256, 128];
-const TOKEN_BYTES: usize = 8 * (256 + 256 + 128) * 4;
+const LAYER_BYTES: usize = (256 + 256 + 128) * 4;
+const TOKEN_BYTES: usize = 8 * LAYER_BYTES;
+
+// MTP key j consumes token j+1. A prefix of length n contains n-1
+// such pairs. Never persist a speculative entry just past that prefix.
+fn kv_len(j: usize, tokens: usize) -> usize {
+    tokens.saturating_sub(usize::from(j >= 24)) * KV_WIDTHS[j % 3]
+}
 
 pub struct Nano {
     w: Weights,
+    draft_head: Option<DraftHead>,
     placement: Placement,
     buffers: Vec<Buffer>,
     limit: Option<u64>,
@@ -34,6 +47,7 @@ pub struct State {
     max_cap: usize,
     recurrent: Tensor,
     kv: Vec<Tensor>,
+    verified: Option<Verified>,
 }
 pub struct Snapshot {
     pos: usize,
@@ -73,11 +87,12 @@ impl DecodeStateApi for State {
     }
     fn reset(&mut self) -> Result<()> {
         self.recurrent.zero_fill();
+        self.verified = None;
         self.pos = 0;
         Ok(())
     }
     fn bytes(&self) -> usize {
-        self.recurrent.byte_len() + TOKEN_BYTES * self.cap
+        self.recurrent.byte_len() + self.kv.len() / 3 * LAYER_BYTES * self.cap
     }
     fn ensure_capacity(&mut self, ctx: &MetalContext, n: usize) -> Result<()> {
         if n <= self.cap {
@@ -90,11 +105,12 @@ impl DecodeStateApi for State {
         );
         let cap = n.max(2 * self.cap).min(self.max_cap);
         let mut kv = Vec::new();
-        for j in 0..24 {
+        let count = if self.recurrent.numel() > RECURRENT { 27 } else { 24 };
+        for j in 0..count {
             let width = KV_WIDTHS[j % 3];
             let buf = f32s(ctx, width * cap)?;
             if self.pos > 0 {
-                copy(&buf, &self.kv[j], self.pos * width)?;
+                copy(&buf, &self.kv[j], kv_len(j, self.pos))?;
             }
             kv.push(buf);
         }
@@ -108,7 +124,7 @@ impl DecodeStateApi for State {
             recurrent: Tensor::from_bytes(
                 ctx,
                 self.recurrent.contents(),
-                &[RECURRENT],
+                &[self.recurrent.numel()],
                 DType::F32,
             )?,
         })
@@ -116,6 +132,7 @@ impl DecodeStateApi for State {
     fn restore(&mut self, _: &MetalContext, s: &Snapshot) -> Result<()> {
         ensure!(s.pos <= self.cap, "snapshot exceeds cache");
         self.recurrent.write_bytes(s.recurrent.contents())?;
+        self.verified = None;
         self.pos = s.pos;
         Ok(())
     }
@@ -128,7 +145,7 @@ impl DecodeStateApi for State {
         self.kv
             .iter()
             .enumerate()
-            .map(|(i, t)| Ok(Segment::tensor(&t.view(0, &[n * KV_WIDTHS[i % 3]])?)))
+            .map(|(i, t)| Ok(Segment::tensor(&t.view(0, &[kv_len(i, n)])?)))
             .collect()
     }
 
@@ -142,9 +159,9 @@ impl DecodeStateApi for State {
         ensure!(n <= written && written <= CONTEXT, "invalid Nano prefix length");
         self.ensure_capacity(ctx, n)?;
         for (i, t) in self.kv.iter().enumerate() {
-            let width = KV_WIDTHS[i % 3];
-            t.view(0, &[n * width])?.fill_from(r)?;
-            let tail = ((written - n) * width * 4) as u64;
+            let len = kv_len(i, n);
+            t.view(0, &[len])?.fill_from(r)?;
+            let tail = ((kv_len(i, written) - len) * 4) as u64;
             let skipped = std::io::copy(&mut r.take(tail), &mut std::io::sink())?;
             ensure!(skipped == tail, "truncated Nano prefix");
         }
@@ -161,7 +178,7 @@ impl DecodeStateApi for State {
         self.ensure_capacity(ctx, n)?;
         if n > 0 {
             for (j, (to, from)) in self.kv.iter().zip(&src.kv).enumerate() {
-                copy(to, from, n * KV_WIDTHS[j % 3])?;
+                copy(to, from, kv_len(j, n))?;
             }
         }
         Ok(())
@@ -172,6 +189,7 @@ fn copy(dst: &Tensor, src: &Tensor, n: usize) -> Result<()> {
 }
 
 pub struct Scratch {
+    spec: Option<MtpScratch>,
     next: Tensor,
     inputs: Tensor,
     logits: Tensor,
@@ -216,7 +234,6 @@ impl LanguageModel for Nano {
     type Scratch = Scratch;
     const MODEL_ID: &'static str = "mistral-5-nano";
     fn load(ctx: &MetalContext, dir: &Path, o: &LoadOptions) -> Result<Self> {
-        super::config(dir)?;
         crate::instance::acquire()?;
         ensure!(
             o.mmproj.is_none() && o.dflash2.is_none() && o.loop_sidecar.is_none(),
@@ -258,6 +275,21 @@ impl LanguageModel for Nano {
             "Mistral 5 Nano: BF16 and MXFP4, experts {placement:?}, prefill {} rows",
             placement.rows()
         );
+        // The extra resident bank, projections, three rollback rows and
+        // logits occupy under 2.1 GB. Never evict the target for a drafter.
+        let mtp_fixed = (3072 * 4 * (1 + checkpoints)) as u64;
+        let mtp_state = mtp_fixed + (requested * LAYER_BYTES) as u64;
+        let mtp_budget = 60_300_000_000 + session + mtp_state;
+        let mtp = o.mtp_drafts > 0
+            && placement == Placement::Resident
+            && budget >= mtp_budget;
+        super::check_config(dir, mtp)?;
+        if o.mtp_drafts > 0 {
+            eprintln!(
+                "Mistral 5 Nano MTP: {}",
+                if mtp { "resident" } else { "off (memory budget)" }
+            );
+        }
         let mut hash = crate::sha256::Sha256::new();
         for name in
             ["params.json", "consolidated.safetensors.index.json", "tekken.json"]
@@ -266,14 +298,38 @@ impl LanguageModel for Nano {
         }
         let format =
             format!("mistral5-nano-f32-v1-{}", crate::sha256::hex(&hash.finish()));
+        let format = if mtp { format!("{format}-mtp-v1") } else { format };
         let recording = ctx.record_buffers()?;
-        let w = Weights::load(ctx, dir, placement)?;
+        let w = Weights::load(ctx, dir, placement, mtp)?;
+        let draft_head = if mtp
+            && budget >= mtp_budget + DraftHead::BYTES
+            && std::env::var_os("LILY_NANO_BF16_DRAFT").is_none()
+        {
+            eprintln!("Mistral 5 Nano MTP: Q4 draft projection");
+            Some(DraftHead::pack(ctx, &w.output)?)
+        } else {
+            None
+        };
         let buffers = recording.finish();
-        let available =
-            budget.saturating_sub(ctx.current_allocated() as u64 + fixed + (64 << 20));
-        let context = CONTEXT.min((available / TOKEN_BYTES as u64) as usize);
+        let available = budget.saturating_sub(
+            ctx.current_allocated() as u64
+                + fixed
+                + if mtp { (192 << 20) + mtp_fixed } else { 64 << 20 },
+        );
+        let context = CONTEXT.min(
+            (available / (TOKEN_BYTES + usize::from(mtp) * LAYER_BYTES) as u64)
+                as usize,
+        );
         ensure!(context >= 4, "no room for a Nano session");
-        Ok(Self { w, placement, buffers, limit: o.memory_limit, context, format })
+        Ok(Self {
+            w,
+            draft_head,
+            placement,
+            buffers,
+            limit: o.memory_limit,
+            context,
+            format,
+        })
     }
     fn weight_buffers(&self) -> Vec<Buffer> {
         self.buffers.clone()
@@ -296,15 +352,18 @@ impl LanguageModel for Nano {
         r.read_exact(&mut bytes)?;
         let pos = usize::try_from(u64::from_le_bytes(bytes))?;
         ensure!(pos <= CONTEXT, "invalid Nano snapshot position");
-        let recurrent = f32s(ctx, RECURRENT)?;
+        let recurrent = f32s(ctx, self.state_words())?;
         recurrent.fill_from(r)?;
         Ok(Snapshot { pos, recurrent })
     }
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
-        Some((capacity * TOKEN_BYTES + (1 + checkpoints) * RECURRENT * 4) as u64)
+        Some(
+            (capacity * self.bytes_per_token()
+                + (1 + checkpoints) * self.state_words() * 4) as u64,
+        )
     }
     fn cache_budget_floor(&self) -> Option<usize> {
-        Some(2 * RECURRENT * 4 + 4096 * TOKEN_BYTES)
+        Some(2 * self.state_words() * 4 + 4096 * self.bytes_per_token())
     }
     fn eos_token_ids(&self) -> Vec<u32> {
         vec![2]
@@ -316,10 +375,65 @@ impl LanguageModel for Nano {
         "f32"
     }
     fn bytes_per_token(&self) -> usize {
-        TOKEN_BYTES
+        TOKEN_BYTES + usize::from(self.w.mtp.is_some()) * LAYER_BYTES
     }
     fn default_mtp_drafts(&self, _: &MetalContext) -> usize {
-        0
+        self.max_drafts().min(2)
+    }
+    fn max_drafts(&self) -> usize {
+        if self.w.mtp.is_some() { MAX_DRAFTS } else { 0 }
+    }
+    fn serial_draft_ramp(&self) -> bool {
+        true
+    }
+    fn verifies_plain_steps(&self) -> bool {
+        true
+    }
+    fn draft_initial(
+        &self,
+        ctx: &MetalContext,
+        state: &mut State,
+        scratch: &mut Scratch,
+        first: u32,
+        drafts: usize,
+        params: &SamplingParams,
+        step0: usize,
+    ) -> Result<Vec<u32>> {
+        self.propose(ctx, state, scratch, first, drafts, params, step0)
+    }
+    fn verify<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &mut State,
+        scratch: &mut Scratch,
+        pending: u32,
+        drafts: &[u32],
+        params: &SamplingParams,
+        step0: usize,
+        next_drafts: usize,
+    ) -> Result<(Vec<u32>, PendingPass<'a>)> {
+        self.verify_rows(
+            ctx,
+            state,
+            scratch,
+            pending,
+            drafts,
+            params,
+            step0,
+            next_drafts,
+        )
+    }
+    fn finish_speculation(
+        &self,
+        ctx: &MetalContext,
+        state: &mut State,
+        scratch: &mut Scratch,
+        accepted: usize,
+        propose: bool,
+        draft: PendingPass<'_>,
+    ) -> Result<Vec<u32>> {
+        draft.wait()?;
+        self.finish_rows(ctx, state, scratch, accepted, propose)
     }
     // A streaming step submits intermediate passes. Never encode it ahead
     // of the previous draw or across a checkpoint boundary.
@@ -331,7 +445,8 @@ impl LanguageModel for Nano {
             pos: 0,
             cap: 0,
             max_cap: self.context,
-            recurrent: Tensor::zeros(ctx, &[RECURRENT], DType::F32)?,
+            recurrent: Tensor::zeros(ctx, &[self.state_words()], DType::F32)?,
+            verified: None,
             kv: Vec::new(),
         };
         state.ensure_capacity(ctx, capacity.max(1))?;
@@ -345,6 +460,7 @@ impl LanguageModel for Nano {
         let f = |n| f32s(ctx, ROWS * n);
         let u = |n| Tensor::zeros(ctx, &[n], DType::U32);
         Ok(Scratch {
+            spec: self.w.mtp.as_ref().map(|_| MtpScratch::new(ctx)).transpose()?,
             next: u(2)?,
             inputs: u(ROWS)?,
             logits: f32s(ctx, VOCAB)?,
@@ -481,7 +597,13 @@ impl Graph<'_> {
             "invalid Nano projection"
         );
         self.dispatch(
-            if self.rows == 1 { "nano_linear" } else { "nano_linear8" },
+            match self.rows {
+                1 => "nano_linear",
+                2 => "nano_linear2",
+                3 => "nano_linear3",
+                4 => "nano_linear4",
+                _ => "nano_linear8",
+            },
             &[w, x, y],
             &[k, activate as usize, self.rows],
             (n.min(131072) / 4, n.div_ceil(131072), 1),
@@ -500,46 +622,67 @@ impl Graph<'_> {
             256,
         )
     }
-    fn gdp(&self, s: &Scratch, g: &Gdp, state: &Tensor, slot: usize) -> Result<()> {
+    fn gdp(
+        &self,
+        s: &Scratch,
+        g: &Gdp,
+        state: &Tensor,
+        slot: usize,
+        replay: Option<&Tensor>,
+    ) -> Result<()> {
         let offset = slot * GDP_WORDS;
         let mut history = offset + 24 * 64 * 128;
         for (x, w) in [&s.q, &s.k, &s.v].into_iter().zip(&g.conv) {
             let n = w.shape()[0];
-            self.dispatch(
-                "nano_conv",
-                &[x, w, &state.view(history, &[n * 3])?],
-                &[self.rows],
-                (n / 256, 1, 1),
-                256,
-            )?;
+            let hist = state.view(history, &[n * 3])?;
+            let grid = (n / 256, 1, 1);
+            if let Some(buf) = replay {
+                let checkpoints =
+                    buf.view(history, &[(self.rows - 2) * RECURRENT + n * 3])?;
+                self.dispatch(
+                    "nano_conv_verify",
+                    &[x, w, &hist, &checkpoints],
+                    &[self.rows, RECURRENT],
+                    grid,
+                    256,
+                )?;
+            } else {
+                self.dispatch("nano_conv", &[x, w, &hist], &[self.rows], grid, 256)?;
+            }
             history += n * 3;
         }
         self.linear(&g.gate, &s.x, &s.gate, false)?;
         self.linear(&g.beta, &s.x, &s.beta, false)?;
         self.linear(&g.decay, &s.x, &s.decay, false)?;
         let matrix = state.view(offset, &[24 * 64 * 128])?;
-        self.dispatch(
-            "nano_gdp",
-            &[
-                &s.q, &s.k, &s.v, &s.beta, &s.decay, &g.a, &g.dt, &s.gate, &matrix,
-                &s.mixed,
-            ],
-            &[self.rows],
-            (384, 1, 1),
-            128,
-        )?;
+        let mut tensors = [
+            &s.q, &s.k, &s.v, &s.beta, &s.decay, &g.a, &g.dt, &s.gate, &matrix,
+            &s.mixed, &matrix,
+        ];
+        if let Some(buf) = replay {
+            let checkpoints =
+                buf.view(offset, &[(self.rows - 2) * RECURRENT + matrix.numel()])?;
+            tensors[10] = &checkpoints;
+            self.dispatch(
+                "nano_gdp_verify",
+                &tensors,
+                &[self.rows, RECURRENT],
+                (384, 1, 1),
+                128,
+            )?;
+        } else {
+            self.dispatch("nano_gdp", &tensors[..10], &[self.rows], (384, 1, 1), 128)?;
+        }
         self.run("nano_gate_norm", &[&s.mixed, &g.norm], &[], (24, 1), 32)
     }
-    fn sparse(
+    fn append_kv(
         &self,
         s: &Scratch,
         idx: &Indexer,
-        state: &State,
-        slot: usize,
-        a: &Attention,
+        kv: &[Tensor],
+        pos: usize,
+        a: &Projections,
     ) -> Result<()> {
-        let pos = state.pos;
-        let kv = &state.kv[slot * 3..];
         self.linear(&a.k, &s.x, &kv[0].view(pos * 256, &[self.rows * 256])?, false)?;
         self.linear(&a.v, &s.x, &kv[1].view(pos * 256, &[self.rows * 256])?, false)?;
         self.linear(&idx.k, &s.x, &s.ik, false)?;
@@ -555,6 +698,17 @@ impl Graph<'_> {
             (1, 1),
             256,
         )?;
+        Ok(())
+    }
+    fn sparse(
+        &self,
+        s: &Scratch,
+        idx: &Indexer,
+        kv: &[Tensor],
+        pos: usize,
+        a: &Projections,
+    ) -> Result<()> {
+        self.append_kv(s, idx, kv, pos, a)?;
         if pos + self.rows > 2048 {
             self.run(
                 "nano_norm",
@@ -636,6 +790,10 @@ impl Graph<'_> {
     }
 }
 impl Nano {
+    fn state_words(&self) -> usize {
+        RECURRENT + usize::from(self.w.mtp.is_some()) * 3072
+    }
+
     fn encode<'a>(
         &self,
         ctx: &'a MetalContext,
@@ -644,50 +802,13 @@ impl Nano {
         token: &Tensor,
         draw: Option<(usize, Draw<'_>)>,
     ) -> Result<EncodedPass<'a>> {
-        ensure!(
-            (1..=ROWS).contains(&token.numel())
-                && state.pos + token.numel() <= state.cap,
-            "Nano cache exhausted"
-        );
-        let mut g = Graph { ctx, pass: ctx.begin()?, rows: token.numel() };
-        g.run("nano_embed", &[&self.w.embedding, token, &s.wide], &[], (12, 1), 256)?;
-        let (mut recurrent, mut sparse) = (0, 0);
-        for b in &self.w.blocks {
-            let routed = b.ffn.as_ref().and_then(|f| f.routed.as_ref());
-            if let Some(r) = routed {
-                g.read(s, &r.shortcut, &s.shortcut)?;
-            }
-            if let Some(a) = &b.attention {
-                g.read(s, &a.conn.read, &s.x)?;
-                g.linear(&a.q, &s.x, &s.q, false)?;
-                match &a.mixer {
-                    Mixer::Gdp(m) => {
-                        g.linear(&a.k, &s.x, &s.k, false)?;
-                        g.linear(&a.v, &s.x, &s.v, false)?;
-                        g.gdp(s, m, &state.recurrent, recurrent)?;
-                        recurrent += 1;
-                    }
-                    Mixer::Sparse(m) => {
-                        g.sparse(s, m, state, sparse, a)?;
-                        sparse += 1;
-                    }
-                }
-                g.linear(&a.out, &s.mixed, &s.update, false)?;
-                g.write(s, &a.conn, false)?;
-            }
-            if let Some(f) = &b.ffn {
-                if let Some(r) = routed {
-                    g.route(s, r, self.placement != Placement::Resident)?;
-                }
-                g.read(s, &f.conn.read, &s.x)?;
-                g.linear(&f.w1, &s.x, &s.mid, true)?;
-                g.linear(&f.w2, &s.mid, &s.update, false)?;
-                g.write(s, &f.conn, routed.is_some())?;
-            }
+        let mut g = self.target(ctx, state, s, token, None)?;
+        if draw.is_some() || self.w.mtp.is_some() {
+            g.read(s, &self.w.readout, &s.x)?;
         }
         if let Some((slot, d)) = draw {
-            g.read(s, &self.w.readout, &s.x)?;
             let last = s.x.view((g.rows - 1) * 3072, &[3072])?;
+            let rows = g.rows;
             g.rows = 1;
             g.linear(&self.w.output, &last, &s.logits, false)?;
             sample_f32(
@@ -699,8 +820,63 @@ impl Nano {
                 d.step,
                 &s.next.view(slot, &[1])?,
             )?;
+            g.rows = rows;
+        }
+        if let Some(m) = &self.w.mtp {
+            g.catch_up(m, &self.w.embedding, state, s, token, &s.x)?;
         }
         g.pass.end()
+    }
+    fn target<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &State,
+        s: &Scratch,
+        token: &Tensor,
+        replay: Option<&Tensor>,
+    ) -> Result<Graph<'a>> {
+        ensure!(
+            (1..=ROWS).contains(&token.numel())
+                && state.pos + token.numel() <= state.cap,
+            "Nano cache exhausted"
+        );
+        let mut g = Graph { ctx, pass: ctx.begin()?, rows: token.numel() };
+        g.run("nano_embed", &[&self.w.embedding, token, &s.wide], &[], (12, 1), 256)?;
+        let (mut recurrent, mut sparse) = (0, 0);
+        for b in &self.w.blocks {
+            let routed = b.ffn.as_ref().and_then(|f| f.routed.as_ref());
+            if let Some((read, _)) = routed {
+                g.read(s, read, &s.shortcut)?;
+            }
+            if let Some(a) = &b.attention {
+                g.read(s, &a.conn.read, &s.x)?;
+                g.linear(&a.proj.q, &s.x, &s.q, false)?;
+                match &a.mixer {
+                    Mixer::Gdp(m) => {
+                        g.linear(&a.proj.k, &s.x, &s.k, false)?;
+                        g.linear(&a.proj.v, &s.x, &s.v, false)?;
+                        g.gdp(s, m, &state.recurrent, recurrent, replay)?;
+                        recurrent += 1;
+                    }
+                    Mixer::Sparse(m) => {
+                        g.sparse(s, m, &state.kv[sparse * 3..], state.pos, &a.proj)?;
+                        sparse += 1;
+                    }
+                }
+                g.linear(&a.proj.out, &s.mixed, &s.update, false)?;
+                g.write(s, &a.conn, false)?;
+            }
+            if let Some(f) = &b.ffn {
+                if let Some((_, r)) = routed {
+                    g.route(s, r, self.placement != Placement::Resident)?;
+                }
+                g.read(s, &f.conn.read, &s.x)?;
+                g.linear(&f.w1, &s.x, &s.mid, true)?;
+                g.linear(&f.w2, &s.mid, &s.update, false)?;
+                g.write(s, &f.conn, routed.is_some())?;
+            }
+        }
+        Ok(g)
     }
 }
 

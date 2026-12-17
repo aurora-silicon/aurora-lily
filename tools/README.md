@@ -297,7 +297,9 @@ Linux NumPy reference for [Mistral 5 Nano](../docs/mistral5.md). Takes
 a native checkpoint directory and a JSON list of token IDs or a
 `lily-probe` record. With a record it checks the GPU's top logits at each
 step, feeding the probe's chosen token. The CPU reads just the routed
-experts and holds Lily's instance lock. Keep the prompt short.
+experts and holds Lily's instance lock. With a token list, add
+`--drafts 3` to print the greedy chain from the original BF16 MTP head.
+Keep the prompt short.
 
 ## reference/mistral_embed_reference.py
 
