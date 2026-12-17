@@ -54,13 +54,96 @@ token for keys, values and indexer keys. A checkpoint copies only the
 recurrent state.
 
 This implementation covers single-sequence text generation, streaming,
-tools and session reuse in memory and on disk. Prefill processes up to eight
-tokens together. Streamed experts shared by several rows in the chunk
-are read just once. The server caps context at 262,144 tokens. Start with
-short prompts. Vision, batched decode and the Flash variant are
+tools and session reuse in memory and on disk. GPU prefill normally
+processes up to eight tokens together. Streamed experts shared by several
+rows in the chunk are read just once. The server caps context at 262,144
+tokens. Start with short prompts. Vision, batched decode and the Flash variant are
 unsupported. The graph uses float32 caches regardless of `--kv-cache`.
 It uses BF16 dense weights directly, with float32 accumulation and no
 runtime FP8 rounding. Expect differences from the NVIDIA FP8 path.
+
+## ANE prefill
+
+On a Linux system with a supported ANE, try FP16 prefill with the resident
+checkpoint. Lily compiles the selected GDP projections at startup.
+
+```sh
+LILY_ANE_PREFILL=fp16 ./target/release/lily --model "$model" \
+  --bind 127.0.0.1:8080 --stats-db off
+```
+
+Look for `Nano ANE: 8 GDP programs` in the startup log. Each program
+projects the same input to queries, keys, values and output gates. While
+it runs, Borealis evaluates the routed experts from the pre-attention
+residual. The recurrent updates and sparse attention stay on the GPU.
+Only prompt processing uses the ANE. Short tails, decoding, MTP proposals
+and verification use the original GPU weights.
+
+The loader requires Linux ANE ABI v3 with DMA-BUF and sync file support.
+It reserves space for the requested context and speculation before adding
+programs. It selects up to eight routed GDP layers, starting at the
+output end to limit how far FP16 differences propagate. A smaller
+budget can reduce this count. With streamed experts, no compatible ANE
+or insufficient memory, Lily keeps GPU prefill. An execution error fails
+the request because the recurrent state may already have advanced.
+
+The ANE uses FP16 activations and its own FP16 copy of the projection
+weights. Eight layers require about 1.8 GB of memory outside Vulkan.
+Rounding can change routing, logits and generated tokens. Disk sessions
+are separated by precision, layer count and chunk settings.
+
+- `LILY_ANE_PREFILL=0` keeps all operations on the GPU.
+- `LILY_ANE_PREFILL_M` sets the ANE chunk width (default 128).
+  `LILY_ANE_PREFILL_MIN_ROWS` sets the smallest eligible chunk (default 32).
+- `LILY_ANE_PREFILL_LAYERS` can lower the eight-layer cap.
+- For a GPU-only control at the same width, set `LILY_ANE_PREFILL=0` and
+  `LILY_PREFILL_CHUNK=128`. Both width settings take powers of two from
+  8 through 256. The ANE minimum must fit the selected width.
+
+To compare the final distributions with GPU-only prefill, including the
+transition to sparse attention, run the checkpoint test on an idle machine.
+
+```sh
+LILY_MISTRAL5_DIR="$model" LILY_ANE_PREFILL=fp16 cargo test --release \
+  --locked --lib nano_ane_matches_gpu_prefill -- --ignored --nocapture
+```
+
+### M5 Max measurements
+
+On 17 December 2026 the 128 GB M5 Max ran Linux 7.3.0 with Borealis,
+mains power and maximum fans. Each row is the median of three warmed
+runs interleaved across the same binary. The workload used the first
+1,024 tokens of the Python reference followed by 64 greedy decode steps
+with adaptive MTP. All nine runs generated the same 64 tokens.
+
+| Prefill | Prompt tokens/s (range) | Prompt time | Decode tokens/s |
+| --- | ---: | ---: | ---: |
+| GPU, 8 rows | 189.9 (189.7–190.1) | 5.392 s | 66.3 |
+| GPU, 128 rows | 224.6 (224.4–224.6) | 4.560 s | 66.3 |
+| GPU + ANE, 128 rows | 235.9 (235.8–236.0) | 4.341 s | 65.2 |
+
+Wider GPU batches saved 832 ms. The ANE saved another 219 ms at the
+same width. The difference in decode speed falls within normal run
+variation. The ANE setup took 1.7–1.9 seconds once per model load, so
+a warm server benefits more than a single short request.
+
+```sh
+for mode in 0:8 0:128 fp16:128; do
+  width=${mode#*:}
+  LILY_ANE_PREFILL=${mode%:*} LILY_PREFILL_CHUNK="$width" \
+    LILY_ANE_PREFILL_M="$width" ./target/release/lily-bench \
+    --model "$model" --prompt-text tools/reference/mistral5_reference.py \
+    --prompt-len 1024 --decode-steps 64 --drafts 3 --json-out "nano-$mode.json"
+done
+```
+
+The GPU-only paths produced identical logits and MTP proposals on
+129- and 2,051-token inputs. With the last eight routed GDP projections
+on the ANE, the top token stayed the same and KL divergence from the
+GPU distribution was 0.000003 and 0.000010 respectively. An earlier
+experiment using the first twelve GDP layers changed the top token on
+the longer input (KL 1.296). This is why Lily limits the offload to late
+layers and leaves it opt-in.
 
 ## Multi-token prediction
 
@@ -108,7 +191,7 @@ The target always uses the checkpoint's BF16 projection. Set
 After reserving the session and draft projection, Lily allows 480 MiB
 of extra scratch for a 16-row verifier or 160 MiB for eight rows. With
 less room it uses the original four rows. One row holds the pending
-token. The prompt chunk stays at eight rows on the resident path.
+token. The prompt chunk width is independent of the verification width.
 
 To compare fixed depths, use a real text file with at least 256 tokens.
 The JSON reports include generated token IDs and the speculative runs
@@ -145,5 +228,5 @@ printf '[1,36]\n' > /tmp/nano-ids.json
   --max-tokens 1 --out /tmp/nano-probe.json
 .venv/bin/python tools/reference/mistral5_reference.py "$model" /tmp/nano-probe.json
 .venv/bin/python tools/reference/mistral5_reference.py "$model" /tmp/nano-ids.json --drafts 3
-LILY_MISTRAL5_DIR="$model" cargo test --locked --lib mistral5 -- --ignored --test-threads=1
+LILY_MISTRAL5_DIR="$model" cargo test --locked --lib mistral5 -- --ignored --test-threads=1 --skip nano_ane_matches_gpu_prefill
 ```

@@ -3,7 +3,9 @@
 //! expert IDs visible before reusing the previous layer's staging buffers.
 
 use super::{CONTEXT, ROWS, VOCAB, weights::*};
+mod ane;
 mod spec;
+use crate::ane_ffn::{DEFAULT_PENDING_RING, PendingRing};
 use crate::{
     engine::{
         DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, Segment,
@@ -34,6 +36,8 @@ fn kv_len(j: usize, tokens: usize) -> usize {
 
 pub struct Nano {
     w: Weights,
+    ane: Option<ane::Prefill>,
+    prefill_rows: usize,
     draft_head: Option<DraftHead>,
     draft_gate: bool,
     copy_limit: usize,
@@ -273,10 +277,7 @@ impl LanguageModel for Nano {
             .or(o.expert_slots)
             .unwrap_or(fit);
         let placement = Placement::plan(slots.min(fit))?;
-        eprintln!(
-            "Mistral 5 Nano: BF16 and MXFP4, experts {placement:?}, prefill {} rows",
-            placement.rows()
-        );
+        eprintln!("Mistral 5 Nano: BF16 and MXFP4, experts {placement:?}");
         // The extra resident bank, projections, three rollback rows and
         // logits occupy under 2.1 GB. Never evict the target for a drafter.
         let mtp_fixed = (3072 * 4 * (1 + checkpoints)) as u64;
@@ -300,7 +301,7 @@ impl LanguageModel for Nano {
         }
         let format =
             format!("mistral5-nano-f32-v1-{}", crate::sha256::hex(&hash.finish()));
-        let format = if mtp { format!("{format}-mtp-v1") } else { format };
+        let mut format = if mtp { format!("{format}-mtp-v1") } else { format };
         let recording = ctx.record_buffers()?;
         let w = Weights::load(ctx, dir, placement, mtp)?;
         let draft_head = if mtp
@@ -331,12 +332,32 @@ impl LanguageModel for Nano {
             );
         }
         let buffers = recording.finish();
-        let available = budget.saturating_sub(
-            ctx.current_allocated() as u64
-                + fixed
-                + spec::extra_scratch(copy_limit)
-                + if mtp { (192 << 20) + mtp_fixed } else { 64 << 20 },
-        );
+        // Do not trade away the requested session, MTP or the copy window
+        // for optional prefill buffers. The score array alone is 4 MiB/row.
+        let reserve = fixed
+            + spec::extra_scratch(copy_limit)
+            + if mtp { (192 << 20) + mtp_fixed } else { 64 << 20 };
+        let free = budget.saturating_sub(ctx.current_allocated() as u64 + reserve);
+        let session_bytes =
+            (requested.max(4) * (TOKEN_BYTES + usize::from(mtp) * LAYER_BYTES)) as u64;
+        let spare = free.saturating_sub(session_bytes);
+        // Imported surfaces consume GPU heap. Kernel-side program weights
+        // count against physical RAM and any explicit process limit only.
+        let host_spare = o
+            .memory_limit
+            .unwrap_or(u64::MAX)
+            .saturating_sub(ctx.current_allocated() as u64 + reserve + session_bytes);
+        let (prefill_rows, ane) =
+            ane::plan(ctx, &w, placement, spare, host_spare, reserve + session_bytes);
+        let scratch = ane::extra_scratch(prefill_rows);
+        let extra = ane.as_ref().map_or(0, |a| a.non_vulkan);
+        if let Some(a) = &ane {
+            format.push_str(&a.cache_tag);
+        }
+        eprintln!("Mistral 5 Nano: prefill {prefill_rows} rows");
+        let available = budget
+            .min(o.memory_limit.unwrap_or(u64::MAX).saturating_sub(extra as u64))
+            .saturating_sub(ctx.current_allocated() as u64 + reserve + scratch);
         let context = CONTEXT.min(
             (available / (TOKEN_BYTES + usize::from(mtp) * LAYER_BYTES) as u64)
                 as usize,
@@ -344,6 +365,8 @@ impl LanguageModel for Nano {
         ensure!(context >= 4, "no room for a Nano session");
         Ok(Self {
             w,
+            ane,
+            prefill_rows,
             draft_head,
             draft_gate,
             copy_limit,
@@ -356,6 +379,9 @@ impl LanguageModel for Nano {
     }
     fn weight_buffers(&self) -> Vec<Buffer> {
         self.buffers.clone()
+    }
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane.as_ref().map_or(0, |a| a.non_vulkan)
     }
     fn memory_limit(&self) -> Option<u64> {
         self.limit
@@ -500,7 +526,7 @@ impl LanguageModel for Nano {
         ctx: &MetalContext,
         _: usize,
     ) -> Result<Scratch> {
-        let rows = ROWS.max(self.copy_limit + 1);
+        let rows = ROWS.max(self.copy_limit + 1).max(self.prefill_rows);
         let f = |n| f32s(ctx, rows * n);
         let u = |n| Tensor::zeros(ctx, &[n], DType::U32);
         Ok(Scratch {
@@ -508,7 +534,7 @@ impl LanguageModel for Nano {
                 .w
                 .mtp
                 .as_ref()
-                .map(|_| MtpScratch::new(ctx, self.copy_limit))
+                .map(|_| MtpScratch::new(ctx, self.copy_limit, self.prefill_rows))
                 .transpose()?,
             next: u(2)?,
             inputs: u(rows)?,
@@ -552,19 +578,27 @@ impl LanguageModel for Nano {
             "token outside Nano vocabulary"
         );
         state.ensure_capacity(ctx, state.pos + tokens.len())?;
-        let mut chunks = tokens.chunks(self.placement.rows()).peekable();
+        let mut chunks = tokens.chunks(self.prefill_rows).peekable();
         while let Some(chunk) = chunks.next() {
             let input = s.inputs.view(0, &[chunk.len()])?;
             input.write_bytes(bytemuck::cast_slice(chunk))?;
             let sample =
                 if chunks.peek().is_none() { draw.map(|d| (0, d)) } else { None };
-            self.encode(ctx, state, s, &input, sample)?.commit()?.wait()?;
+            if self.ane.as_ref().is_some_and(|a| chunk.len() >= a.min_rows) {
+                let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+                let pass =
+                    self.encode(ctx, state, s, &input, sample, Some(&mut ring))?;
+                ring.push(pass.commit()?)?;
+                ring.wait_all()?;
+            } else {
+                self.encode(ctx, state, s, &input, sample, None)?.commit()?.wait()?;
+            }
             state.advance(chunk.len());
         }
         Ok(())
     }
     fn prefill_chunk_tokens(&self) -> Option<usize> {
-        Some(self.placement.rows())
+        Some(self.prefill_rows)
     }
     fn prefill_until(
         &self,
@@ -577,9 +611,9 @@ impl LanguageModel for Nano {
     ) -> Result<usize> {
         ensure!(vision.is_none(), "Mistral 5 Nano supports text only");
         state.ensure_capacity(ctx, state.pos + tokens.len())?;
-        for (i, chunk) in tokens.chunks(self.placement.rows()).enumerate() {
+        for (i, chunk) in tokens.chunks(self.prefill_rows).enumerate() {
             if stop() {
-                return Ok(i * self.placement.rows());
+                return Ok(i * self.prefill_rows);
             }
             self.prefill(ctx, state, s, chunk, None)?;
         }
@@ -598,7 +632,14 @@ impl LanguageModel for Nano {
         output: usize,
         draw: Draw<'_>,
     ) -> Result<EncodedPass<'a>> {
-        self.encode(ctx, state, s, &s.next.view(input, &[1])?, Some((output, draw)))
+        self.encode(
+            ctx,
+            state,
+            s,
+            &s.next.view(input, &[1])?,
+            Some((output, draw)),
+            None,
+        )
     }
 }
 
@@ -639,7 +680,7 @@ impl Graph<'_> {
     fn linear(&self, w: &Tensor, x: &Tensor, y: &Tensor, activate: bool) -> Result<()> {
         let (n, k) = (w.shape()[0], w.shape()[1]);
         ensure!(
-            (1..=16).contains(&self.rows)
+            (1..=ane::MAX_ROWS).contains(&self.rows)
                 && x.numel() >= k * self.rows
                 && y.numel() >= n * self.rows
                 && n.is_multiple_of(4)
@@ -653,11 +694,16 @@ impl Graph<'_> {
                 3 => "nano_linear3",
                 4 => "nano_linear4",
                 5..=8 => "nano_linear8",
-                _ => "nano_linear16",
+                9..=16 => "nano_linear16",
+                _ => "nano_linear_wide",
             },
             &[w, x, y],
             &[k, activate as usize, self.rows],
-            (n.min(131072) / 4, n.div_ceil(131072), 1),
+            (
+                n.min(131072) / 4,
+                n.div_ceil(131072),
+                if self.rows > 16 { self.rows.div_ceil(8) } else { 1 },
+            ),
             128,
         )
     }
@@ -702,7 +748,6 @@ impl Graph<'_> {
             }
             history += n * 3;
         }
-        self.linear(&g.gate, &s.x, &s.gate, false)?;
         self.linear(&g.beta, &s.x, &s.beta, false)?;
         self.linear(&g.decay, &s.x, &s.decay, false)?;
         let matrix = state.view(offset, &[24 * 64 * 128])?;
@@ -852,8 +897,9 @@ impl Nano {
         s: &Scratch,
         token: &Tensor,
         draw: Option<(usize, Draw<'_>)>,
+        ring: Option<&mut PendingRing<'a>>,
     ) -> Result<EncodedPass<'a>> {
-        let mut g = self.target(ctx, state, s, token, None)?;
+        let mut g = self.target(ctx, state, s, token, None, ring)?;
         if draw.is_some() || self.w.mtp.is_some() {
             g.read(s, &self.w.readout, &s.x)?;
         }
@@ -885,6 +931,7 @@ impl Nano {
         s: &Scratch,
         token: &Tensor,
         replay: Option<&Tensor>,
+        mut ring: Option<&mut PendingRing<'a>>,
     ) -> Result<Graph<'a>> {
         ensure!(
             (1..=s.inputs.numel()).contains(&token.numel())
@@ -894,22 +941,56 @@ impl Nano {
         let mut g = Graph { ctx, pass: ctx.begin()?, rows: token.numel() };
         g.run("nano_embed", &[&self.w.embedding, token, &s.wide], &[], (12, 1), 256)?;
         let (mut recurrent, mut sparse) = (0, 0);
-        for b in &self.w.blocks {
-            let routed = b.ffn.as_ref().and_then(|f| f.routed.as_ref());
+        for (block, b) in self.w.blocks.iter().enumerate() {
+            let mut routed = b.ffn.as_ref().and_then(|f| f.routed.as_ref());
             if let Some((read, _)) = routed {
                 g.read(s, read, &s.shortcut)?;
             }
             if let Some(a) = &b.attention {
                 g.read(s, &a.conn.read, &s.x)?;
-                g.linear(&a.proj.q, &s.x, &s.q, false)?;
                 match &a.mixer {
                     Mixer::Gdp(m) => {
-                        g.linear(&a.proj.k, &s.x, &s.k, false)?;
-                        g.linear(&a.proj.v, &s.x, &s.v, false)?;
+                        if let Some(ring) = ring.as_deref_mut()
+                            && let Some(proj) =
+                                self.ane.as_ref().and_then(|p| p.layers[block].as_ref())
+                        {
+                            // Shortcut routing reads the pre-mixer residual.
+                            // Run it during the four fused GDP projections.
+                            let mut proj = proj.borrow_mut();
+                            let (pass, handle) = proj.kick_f32(
+                                ctx,
+                                g.pass,
+                                ring,
+                                MetalContext::begin,
+                                &s.x,
+                                g.rows,
+                            )?;
+                            g.pass = pass;
+                            if let Some((_, r)) = routed.take() {
+                                g.route(s, r, false)?;
+                            }
+                            proj.finish_f32_slices(
+                                ctx,
+                                &g.pass,
+                                &[
+                                    (&s.q, 0, 3072),
+                                    (&s.k, 3072, 9216),
+                                    (&s.v, 12288, 4608),
+                                    (&s.gate, 16896, 1536),
+                                ],
+                                handle,
+                            )?;
+                        } else {
+                            g.linear(&a.proj.q, &s.x, &s.q, false)?;
+                            g.linear(&a.proj.k, &s.x, &s.k, false)?;
+                            g.linear(&a.proj.v, &s.x, &s.v, false)?;
+                            g.linear(&m.gate, &s.x, &s.gate, false)?;
+                        }
                         g.gdp(s, m, &state.recurrent, recurrent, replay)?;
                         recurrent += 1;
                     }
                     Mixer::Sparse(m) => {
+                        g.linear(&a.proj.q, &s.x, &s.q, false)?;
                         g.sparse(s, m, &state.kv[sparse * 3..], state.pos, &a.proj)?;
                         sparse += 1;
                     }
@@ -924,7 +1005,7 @@ impl Nano {
                 g.read(s, &f.conn.read, &s.x)?;
                 g.linear(&f.w1, &s.x, &s.mid, true)?;
                 g.linear(&f.w2, &s.mid, &s.update, false)?;
-                g.write(s, &f.conn, routed.is_some())?;
+                g.write(s, &f.conn, f.routed.is_some())?;
             }
         }
         Ok(g)

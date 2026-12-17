@@ -1,0 +1,178 @@
+//! GDP has four large projections of the same normalized input. One ANE
+//! program can produce all four while Borealis evaluates the shortcut MoE.
+//! Keep the BF16 tensors for decode, verification and short prompt tails.
+
+use super::*;
+use crate::{
+    ane::{DRM_ANE_ABI_V3, probe_devices},
+    ane_ffn::{
+        AneLinear, AneQuant, compile_weights_with_bias, estimate_linear_resident_bytes,
+        parse_prefill_env_with_default,
+    },
+    ane_hwx::AneTarget,
+};
+use anyhow::Context;
+use std::{cell::RefCell, time::Instant};
+
+pub(super) const MAX_ROWS: usize = 256;
+const INPUT: usize = 3072;
+const OUTPUT: usize = 3072 + 9216 + 4608 + 1536;
+
+pub(super) struct Prefill {
+    pub layers: Vec<Option<RefCell<AneLinear>>>,
+    pub min_rows: usize,
+    pub non_vulkan: usize,
+    pub cache_tag: String,
+}
+
+pub(super) fn extra_scratch(rows: usize) -> u64 {
+    rows.saturating_sub(ROWS) as u64 * (5 << 20)
+}
+
+fn number(key: &str) -> Option<usize> {
+    std::env::var(key).ok()?.parse().ok()
+}
+
+pub(super) fn plan(
+    ctx: &MetalContext,
+    w: &Weights,
+    placement: Placement,
+    spare: u64,
+    host_spare: u64,
+    reserved: u64,
+) -> (usize, Option<Prefill>) {
+    if placement != Placement::Resident {
+        return (placement.rows(), None);
+    }
+    let fits = |n: &usize| {
+        n.is_power_of_two()
+            && (ROWS..=MAX_ROWS).contains(n)
+            && extra_scratch(*n) <= spare
+    };
+    let gpu = number("LILY_PREFILL_CHUNK").filter(fits).unwrap_or(ROWS);
+    let env = std::env::var("LILY_ANE_PREFILL").ok();
+    let Some(cfg) =
+        parse_prefill_env_with_default(env.as_deref(), None, AneQuant::Fp16)
+    else {
+        return (gpu, None);
+    };
+    let rows = number("LILY_ANE_PREFILL_M").unwrap_or(128);
+    let min_rows = number("LILY_ANE_PREFILL_MIN_ROWS").unwrap_or(32);
+    if !fits(&rows) || !(2..=rows).contains(&min_rows) {
+        eprintln!(
+            "Nano ANE: unavailable prefill width {rows} or minimum {min_rows}, using GPU"
+        );
+        return (gpu, None);
+    }
+    if cfg.quant != AneQuant::Fp16 {
+        eprintln!("Nano ANE: only FP16 prefill is supported, using GPU");
+        return (gpu, None);
+    }
+    let ram = crate::qwen4exp::weights::available_memory()
+        .map_or(spare, |n| n.saturating_sub(reserved + (12 << 30)));
+    let scratch = extra_scratch(rows);
+    match load(
+        ctx,
+        w,
+        rows,
+        min_rows,
+        spare - scratch,
+        host_spare.min(ram).saturating_sub(scratch),
+    ) {
+        Ok(ane) => (rows, Some(ane)),
+        Err(e) => {
+            eprintln!("Nano ANE: {e:#}, using GPU");
+            (gpu, None)
+        }
+    }
+}
+
+fn load(
+    ctx: &MetalContext,
+    w: &Weights,
+    rows: usize,
+    min_rows: usize,
+    mut gpu: u64,
+    mut spare: u64,
+) -> Result<Prefill> {
+    let start = Instant::now();
+    let caps = ctx.external_interop_caps();
+    ensure!(
+        caps.dma_buf
+            && caps.queue_family_foreign
+            && caps.sync_file_import
+            && caps.sync_file_export
+            && std::env::var("LILY_ANE_NO_DMABUF").as_deref() != Ok("1"),
+        "requires dma-buf and sync file interop"
+    );
+    let dev = probe_devices()?
+        .into_iter()
+        .find(|d| {
+            d.abi_version == DRM_ANE_ABI_V3
+                && d.supports_h16_dmabuf_sync()
+                && d.wedged != Some(true)
+                && AneTarget::from_chip_family(d.chip_family).is_ok()
+        })
+        .context("no healthy ANE with sync file support")?;
+    let cap = number("LILY_ANE_PREFILL_LAYERS").unwrap_or(8).min(8);
+    let quant = AneQuant::Fp16;
+    let estimate = estimate_linear_resident_bytes(quant, INPUT, OUTPUT, rows);
+    let mut layers: Vec<_> = (0..w.blocks.len()).map(|_| None).collect();
+    let mut n = 0;
+    let surfaces = (crate::ane_hwx::surface_alloc_bytes(INPUT, rows)
+        + crate::ane_hwx::surface_alloc_bytes(OUTPUT, rows)) as u64;
+    let mut non_vulkan = 0;
+    // Start at the output end. Early projection rounding can change many
+    // subsequent router decisions. Only routed layers have independent
+    // GPU work to hide the ANE execution behind.
+    for (slot, b) in layers.iter_mut().zip(&w.blocks).rev() {
+        if b.ffn.as_ref().is_none_or(|f| f.routed.is_none()) {
+            continue;
+        }
+        let Some(Attention { proj, mixer: Mixer::Gdp(gdp), .. }) = &b.attention else {
+            continue;
+        };
+        // Leave room for the transient F32 conversion and HWX compiler.
+        if n >= cap || gpu < surfaces || spare < estimate + (768 << 20) {
+            break;
+        }
+        let mut weights = Vec::with_capacity(INPUT * OUTPUT);
+        for t in [&proj.q, &proj.k, &proj.v, &gdp.gate] {
+            weights.extend(t.to_f32()?);
+        }
+        let hwx = compile_weights_with_bias(
+            dev.chip_family,
+            quant,
+            rows,
+            INPUT,
+            OUTPUT,
+            &weights,
+            None,
+        )?;
+        let program =
+            AneLinear::load_hwx(ctx, &dev.path, &hwx, rows, INPUT, OUTPUT, true)?;
+        let bytes = program.total_resident_bytes() as u64;
+        let imported = bytes - program.non_vulkan_resident_bytes() as u64;
+        if bytes > spare || imported > gpu {
+            break;
+        }
+        gpu -= imported;
+        spare -= bytes;
+        non_vulkan += program.non_vulkan_resident_bytes();
+        *slot = Some(RefCell::new(program));
+        n += 1;
+    }
+    ensure!(n > 0, "no GDP programs fit");
+    let precision = quant.name();
+    eprintln!(
+        "Nano ANE: {n} GDP programs, {precision}, {min_rows}..={rows} rows, dma-buf + sync_fd, {:.2} GB outside Vulkan, loaded in {:.2}s",
+        non_vulkan as f64 / 1e9,
+        start.elapsed().as_secs_f64()
+    );
+    Ok(Prefill {
+        layers,
+        min_rows,
+        non_vulkan,
+        cache_tag: format!("-ane-late-{precision}-{n}-{rows}-{min_rows}"),
+    })
+}

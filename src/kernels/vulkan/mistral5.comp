@@ -37,7 +37,7 @@ void main() {
 #define BATCH 3
 #elif defined(KERNEL_nano_linear4)
 #define BATCH 4
-#elif defined(KERNEL_nano_linear8)
+#elif defined(KERNEL_nano_linear8) || defined(KERNEL_nano_linear_wide)
 #define BATCH 8
 #elif defined(KERNEL_nano_linear16)
 #define BATCH 16
@@ -45,6 +45,13 @@ void main() {
 #ifdef BATCH
 void main() {
     uint row = ROW + gl_WorkGroupID.y * 131072u, k = arg_u32_ro(3), rows = arg_u32_ro(5);
+    // Wide prefill repeats the eight-row reduction in grid Z. Preserve
+    // the exact per-token sum, including the partial final tile.
+#ifdef KERNEL_nano_linear_wide
+    uint first = TOKEN * BATCH;
+#else
+    const uint first = 0;
+#endif
     float acc[BATCH];
     for (uint r = 0; r < BATCH; r++)
         acc[r] = 0;
@@ -52,15 +59,15 @@ void main() {
         uvec2 w = U32x2(arg(0)).v[row * (k / 4) + j];
         vec4 v = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
         [[unroll]] for (uint r = 0; r < BATCH; r++) {
-            uint base = min(r, rows - 1) * (k / 4);
+            uint base = min(first + r, rows - 1) * (k / 4);
             acc[r] += dot(v, F32x4(arg(1)).v[base + j]);
         }
     }
     [[unroll]] for (uint r = 0; r < BATCH; r++) {
-        if (r >= rows) break;
+        if (first + r >= rows) break;
         float y = subgroupAdd(acc[r]);
         if (LANE == 0)
-            F(2, r * gl_NumWorkGroups.x * gl_NumWorkGroups.y * 4 + row) = arg_u32_ro(4) != 0 ? relu2(y) : y;
+            F(2, (first + r) * gl_NumWorkGroups.x * gl_NumWorkGroups.y * 4 + row) = arg_u32_ro(4) != 0 ? relu2(y) : y;
     }
 }
 #endif
