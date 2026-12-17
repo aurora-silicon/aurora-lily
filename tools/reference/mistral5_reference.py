@@ -109,14 +109,16 @@ def gdp(w, x, cache):
                 w("o_norm.weight").reshape(24, 64)).flatten()
 
 
-def mqa(w, x, cache):
+def mqa(w, x, cache, *, append_only=False):
     def ln(name, v):
         return layernorm(v, w("indexer." + name + ".weight"),
                          w("indexer." + name + ".bias"))
-    q = (w("wq.weight") @ x).reshape(16, 256)
     cache.setdefault("k", []).append(w("wk.weight") @ x)
     cache.setdefault("v", []).append(w("wv.weight") @ x)
     cache.setdefault("i", []).append(ln("k_norm", w("indexer.wk.weight") @ x))
+    if append_only:
+        return
+    q = (w("wq.weight") @ x).reshape(16, 256)
     k, v = np.array(cache["k"]), np.array(cache["v"])
     if len(k) > 2048:
         iq = (w("indexer.wq_b.weight") @ ln("q_input_norm", x)).reshape(4, 128)
@@ -127,6 +129,20 @@ def mqa(w, x, cache):
     scores = q @ k.T / 16
     probs = np.exp(scores - scores.max(axis=1, keepdims=True))
     return ((probs / probs.sum(axis=1, keepdims=True)) @ v).flatten()
+
+
+def routed_experts(t, prefix, get, shortcut):
+    scores = sigmoid(get("gate.weight") @ shortcut)
+    ids = np.argsort(-(scores + t[prefix + "router_biases"]), kind="stable")[:10]
+    weights = scores[ids] * 3.16 / scores[ids].sum()
+    latent = get("routed_expert_down_proj.weight") @ shortcut
+    routed = np.zeros_like(latent)
+    for idx, weight in zip(ids, weights):
+        key = prefix + f"experts.{idx}."
+        mid = relu2(expert(t, key + "w1", latent))
+        routed += weight * expert(t, key + "w2", mid)
+    return get("routed_expert_up_proj.weight") @ norm(
+        routed, get("routed_expert_norm.weight"))
 
 
 def forward(t, pattern, cache, token):
@@ -161,46 +177,75 @@ def forward(t, pattern, cache, token):
             path = "shared_experts." if moe else "ffn.ffn."
             y = get(path + "w2.weight") @ relu2(get(path + "w1.weight") @ read("ffn"))
             if moe:
-                scores = sigmoid(get("gate.weight") @ shortcut)
-                ids = np.argsort(-(scores + t[prefix + "router_biases"]), kind="stable")[:10]
-                weights = scores[ids] * 3.16 / scores[ids].sum()
-                latent = get("routed_expert_down_proj.weight") @ shortcut
-                routed = np.zeros_like(latent)
-                for idx, weight in zip(ids, weights):
-                    key = prefix + f"experts.{idx}."
-                    mid = relu2(expert(t, key + "w1", latent))
-                    routed += weight * expert(t, key + "w2", mid)
-                y += get("routed_expert_up_proj.weight") @ norm(
-                    routed, get("routed_expert_norm.weight"))
+                y += routed_experts(t, prefix, get, shortcut)
             write("ffn", y)
     hidden = norm(sigmoid(bf(t["wide_residual_readout.read_logit"])) @ streams,
                   bf(t["norm.weight"]))
     return hidden
 
 
+def mtp(t, cache, hidden, token, *, append_only=False):
+    prefix = "mtp_layers.0."
+
+    def get(name):
+        return bf(t[prefix + name])
+
+    e = norm(bf(t["tok_embeddings.weight"][token]), bf(t["mtp_norm_e.weight"]))
+    h = norm(hidden, bf(t["mtp_norm_h.weight"]))
+    residual = bf(t["mtp_linear.weight"]) @ np.concatenate([e, h])
+    x = norm(residual, get("attention_norm.weight"))
+    mixed = mqa(lambda name: get("attention." + name), x, cache, append_only=append_only)
+    if append_only:
+        return
+    shortcut = norm(residual, get("shortcut_moe_pre_norm.weight"))
+    residual += get("attention.wo.weight") @ mixed
+    x = norm(residual, get("ffn_norm.weight"))
+    shared = get("shared_experts.w2.weight") @ relu2(get("shared_experts.w1.weight") @ x)
+    residual += shared + routed_experts(t, prefix, get, shortcut)
+    return norm(residual, bf(t["mtp_norm.weight"]))
+
+
+def logits_for(t, hidden):
+    return np.concatenate([bf(chunk) @ hidden for chunk in np.array_split(t["output.weight"], 32)])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("tokens", type=Path)
+    parser.add_argument("--drafts", type=int, choices=range(4), default=0,
+                        help="also print greedy BF16 MTP predictions for a token list")
     args = parser.parse_args()
     data = json.loads(args.tokens.read_text())
     probe = isinstance(data, dict)
     tokens = data["prompt_token_ids"] if probe else data
+    if probe and args.drafts:
+        parser.error("--drafts requires a JSON token list")
+    if not tokens:
+        parser.error("expected at least one token")
     pattern = json.loads((args.model / "params.json").read_text())["hybrid_layer_pattern"]
     with lock():
         tensors = load(args.model)
-        cache = {}
+        cache, draft_cache = {}, {}
+        hidden = None
         for token in tokens:
+            if args.drafts and hidden is not None:
+                mtp(tensors, draft_cache, hidden, token, append_only=True)
             hidden = forward(tensors, pattern, cache, token)
         for i, step in enumerate(data["steps"] if probe else [None]):
-            logits = np.concatenate([bf(chunk) @ hidden for chunk in
-                                     np.array_split(tensors["output.weight"], 32)])
+            logits = logits_for(tensors, hidden)
             ids = np.argsort(-logits)[:10]
             print(i, ids.tolist(), logits[ids].tolist(), flush=True)
             if probe:
                 np.testing.assert_allclose(logits[step["ids"]], step["logits"], atol=0.05, rtol=0.001)
                 if i + 1 < len(data["steps"]):
                     hidden = forward(tensors, pattern, cache, step["chosen"])
+
+        for i in range(args.drafts):
+            hidden = mtp(tensors, draft_cache, hidden, int(logits.argmax()))
+            logits = logits_for(tensors, hidden)
+            ids = np.argsort(-logits)[:10]
+            print("draft", i + 1, ids.tolist(), logits[ids].tolist(), flush=True)
 
 
 if __name__ == "__main__":

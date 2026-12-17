@@ -29,6 +29,10 @@ pub fn candidate(dir: &Path) -> bool {
 /// Refuse variants before allocating the resident banks. In particular Flash
 /// uses different dimensions and a different routing rule.
 pub fn config(dir: &Path) -> Result<Value> {
+    check_config(dir, false)
+}
+
+fn check_config(dir: &Path, mtp: bool) -> Result<Value> {
     let p: Value = serde_json::from_slice(&std::fs::read(dir.join("params.json"))?)?;
     let expected = json!({
         "dim":3072,"n_layers":72,"head_dim":256,"n_heads":16,"n_kv_heads":1,
@@ -65,6 +69,17 @@ pub fn config(dir: &Path) -> Result<Value> {
         Ok(())
     }
     check(&p, &expected, "params")?;
+    if mtp {
+        check(
+            &p,
+            &json!({"mtp":{
+                "n_layers":1,"depth":3,"target_activation_layers":"-1","norm_strategy":"megatron",
+                "is_moe":true,"nope":"nope","shortcut_moe":true,
+                "dsa":{"topk":2048,"n_heads":4,"head_dim":128,"norm_eps":1e-6,"rope_head_dim":0}
+            }}),
+            "params",
+        )?;
+    }
     Ok(json!({"model_type":ARCH,"eos_token_id":2,"max_position_embeddings":CONTEXT}))
 }
 

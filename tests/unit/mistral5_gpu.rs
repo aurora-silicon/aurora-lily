@@ -152,7 +152,7 @@ fn nano_prefill_matches_individual_projections() -> Result<()> {
         (0..ROWS * k).map(|i| (i % 13) as f32 / 32. - 0.25).collect();
     let w = Tensor::from_f32_as_bf16(&ctx, &weights, &[n, k])?;
     let x = Tensor::from_f32(&ctx, &inputs, &[ROWS, k])?;
-    for rows in [1, 2, 7, 8] {
+    for rows in [1, 2, 3, 4, 7, 8] {
         let g = Graph { rows, ctx: &ctx, pass: ctx.begin()? };
         let y = f32s(&ctx, rows * n)?;
         g.linear(&w, &x, &y, false)?;
@@ -194,5 +194,199 @@ fn nano_causal_indexer_crosses_sparse_boundary() -> Result<()> {
         slice.sort_unstable();
         assert!(slice.iter().enumerate().all(|(i, &id)| id as usize == row + i));
     }
+    Ok(())
+}
+
+#[test]
+fn nano_mtp_shift_norm_and_residual() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let bf = |x: &[f32]| Tensor::from_f32_as_bf16(&ctx, x, &[x.len()]);
+    let f = |x: &[f32]| Tensor::from_f32(&ctx, x, &[x.len()]);
+    let embedding = bf(&[[-1.; 3072], [2.; 3072]].concat())?;
+    let ids =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&[1u32, 0]), &[2], DType::U32)?;
+    let prev = f(&[-0.5; 3072])?;
+    let hidden = f(&[[3.; 3072], [-4.; 3072]].concat())?;
+    let e = bf(&[1.5; 3072])?;
+    let h = bf(&[2.5; 3072])?;
+    let out = f32s(&ctx, 2 * 6144)?;
+    for skip in 0..=1 {
+        let g = Graph { rows: 2, ctx: &ctx, pass: ctx.begin()? };
+        g.run(
+            "nano_mtp_input",
+            &[&embedding, &ids, &prev, &hidden, &e, &h, &out],
+            &[skip],
+            (2, 1),
+            256,
+        )?;
+        g.pass.commit_wait()?;
+        let history = [-0.5, 3., -4.];
+        let values = [2., history[skip], -1., history[skip + 1]];
+        for (i, row) in out.to_f32()?.chunks_exact(3072).enumerate() {
+            let v: f32 = values[i];
+            let expected = v / (v * v + 1e-5).sqrt() * [1.5, 2.5][i % 2];
+            assert!(row.iter().all(|y| (*y - expected).abs() < 1e-6));
+        }
+    }
+    let g = Graph { rows: 1, ctx: &ctx, pass: ctx.begin()? };
+    for routed in 0..=1 {
+        g.run(
+            "nano_mtp_add",
+            &[&prev, &hidden, &hidden.view(3072, &[3072])?],
+            &[routed],
+            (12, 1),
+            256,
+        )?;
+    }
+    g.pass.commit_wait()?;
+    assert_eq!(prev.to_f32()?, vec![1.5; 3072]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the full resident LILY_MISTRAL5_DIR checkpoint"]
+fn nano_mtp_verify_every_prefix() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let dir = std::env::var("LILY_MISTRAL5_DIR")?;
+    let mut model = Nano::load(
+        &ctx,
+        Path::new(&dir),
+        &LoadOptions { mtp_drafts: 3, ..Default::default() },
+    )?;
+    assert_eq!(model.max_drafts(), 3);
+    let mut state = model.new_state(&ctx, 1)?;
+    let mut s = model.new_scratch_with_capacity(&ctx, 32)?;
+    let params = SamplingParams::greedy();
+    let draw = Some(Draw { params: &params, step: 0 });
+    // Independent NumPy oracle on [BOS, MODEL_SETTINGS]. Check the
+    // original projection even when the optional Q4 copy fits.
+    let packed = model.draft_head.take();
+    model.prefill(&ctx, &mut state, &mut s, &[1, 36], draw)?;
+    assert_eq!(s.next.to_u32()?[0], 1032);
+    for (j, (id, logit)) in
+        [(1048, 16.84557), (1063, 13.75967), (1664, 13.67083)].into_iter().enumerate()
+    {
+        let proposed = model.propose(&ctx, &mut state, &s, 1032, j + 1, &params, 1)?;
+        assert_eq!(proposed[j], id);
+        assert!((s.logits.to_f32()?[id as usize] - logit).abs() < 0.05);
+    }
+    model.draft_head = packed;
+    state.reset()?;
+    let prompt = [
+        1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665, 37, 3,
+        14603, 1460, 1032, 1050, 1043, 1050, 1063, 4,
+    ];
+    model.prefill(&ctx, &mut state, &mut s, &prompt, draw)?;
+    let first = s.next.to_u32()?[0];
+    let saved = state.snapshot(&ctx)?;
+    let mut prefix = Vec::new();
+    state.write_prefix(prompt.len(), &mut prefix)?;
+    // Compare each rollback boundary with serial target execution. This
+    // exercises convolution, GDP, the shifted MTP cache and the last hidden.
+    let mut serial = vec![first];
+    let mut reference = Vec::new();
+    for i in 0..4 {
+        model.prefill(&ctx, &mut state, &mut s, &[serial[i]], draw)?;
+        serial.push(s.next.to_u32()?[0]);
+        let drafts =
+            model.propose(&ctx, &mut state, &s, serial[i + 1], 3, &params, i + 2)?;
+        reference.push((state.snapshot(&ctx)?, drafts));
+    }
+    assert_eq!(&serial[..4], &[34, 1073, 2731, 14852]);
+    for (accepted, (expected, drafts)) in reference.iter().enumerate() {
+        state.reset()?;
+        state.read_prefix(&ctx, prompt.len(), prompt.len(), &mut prefix.as_slice())?;
+        state.restore(&ctx, &saved)?;
+        let (draws, pass) = model.verify(
+            &ctx,
+            &mut state,
+            &mut s,
+            first,
+            &serial[1..4],
+            &params,
+            1,
+            3,
+        )?;
+        assert_eq!(draws, &serial[1..]);
+        let next =
+            model.finish_speculation(&ctx, &mut state, &mut s, accepted, true, pass)?;
+        assert_eq!(state.pos, expected.pos);
+        assert_eq!(&next, drafts);
+        assert!(
+            state.recurrent.contents() == expected.recurrent.contents(),
+            "recurrent mismatch after {accepted} accepted drafts"
+        );
+    }
+    state.restore(&ctx, &saved)?;
+    let sampled =
+        SamplingParams { temperature: 0.8, top_k: 32, presence_penalty: 0.2, ..params };
+    let proposals = model.propose(&ctx, &mut state, &s, first, 3, &sampled, 1)?;
+    let (draws, pass) =
+        model.verify(&ctx, &mut state, &mut s, first, &proposals, &sampled, 1, 0)?;
+    model.finish_speculation(&ctx, &mut state, &mut s, 0, false, pass)?;
+    let counts = s.sampler.counts()?;
+    assert_eq!(counts.iter().sum::<u32>(), 1);
+    assert_eq!(counts[draws[0] as usize], 1);
+    Ok(())
+}
+
+#[test]
+fn nano_draft_projection_matches_striped_q4() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let weights: Vec<_> = (0..4 * 3072)
+        .map(|i| if i < 3072 { 0. } else { ((i * 29) % 59) as f32 - 29. })
+        .collect();
+    let x: Vec<_> = (0..3072).map(|i| ((i * 17) % 21) as f32 / 16. - 0.5).collect();
+    let head =
+        DraftHead::pack(&ctx, &Tensor::from_f32_as_bf16(&ctx, &weights, &[4, 3072])?)?;
+    let out = f32s(&ctx, 4)?;
+    let input = Tensor::from_f32(&ctx, &x, &[3072])?;
+    let g = Graph { rows: 1, ctx: &ctx, pass: ctx.begin()? };
+    head.project(&g, &input, &out)?;
+    g.pass.commit_wait()?;
+    for (row, got) in weights.chunks_exact(3072).zip(out.to_f32()?) {
+        let mut expected = 0.;
+        for tile in [0, 1024, 2048] {
+            for lane in 0..32 {
+                let indices = (0..32).map(|i| tile + 4 * lane + 128 * (i / 4) + i % 4);
+                let peak = indices.clone().map(|i| row[i].abs()).fold(0., f32::max);
+                if peak > 0. {
+                    let dot = indices
+                        .map(|i| (row[i] * (7. / peak)).round_ties_even() * x[i])
+                        .sum::<f32>();
+                    expected += dot * (peak / 7.);
+                }
+            }
+        }
+        assert!((got - expected).abs() < 0.001, "{got} vs {expected}");
+    }
+    Ok(())
+}
+
+#[test]
+fn nano_mxfp4_all_codes_and_scales() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let g = Graph { rows: 1, ctx: &ctx, pass: ctx.begin()? };
+    // Probe both halves of every packed byte through the down projection.
+    // Every row has one nonzero coefficient, so no tolerance is needed.
+    let mut packed = vec![0u8; 32 * 2048];
+    let mut exponents = vec![127u8; 32 * 128];
+    let mut expected = Vec::new();
+    for i in 0..32 {
+        let j = i * 97 + i / 16;
+        packed[i * 2048 + j / 2] = ((i % 16) as u8) << (4 * (j % 2));
+        exponents[i * 128 + j / 32] = 126 + (i % 3) as u8;
+        let magnitude = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][i % 8];
+        let sign = if i & 8 == 0 { 1. } else { -1. };
+        expected.push(sign * magnitude * [0.5f32, 1., 2.][i % 3]);
+    }
+    let w = Tensor::from_bytes(&ctx, &packed, &[packed.len()], DType::I8)?;
+    let scale = Tensor::from_bytes(&ctx, &exponents, &[exponents.len()], DType::I8)?;
+    let slot = Tensor::zeros(&ctx, &[1], DType::U32)?;
+    let x = Tensor::from_f32(&ctx, &[1.; 4096], &[4096])?;
+    let out = f32s(&ctx, 32)?;
+    g.run("nano_expert", &[&w, &scale, &slot, &x, &out], &[4096], (8, 1), 128)?;
+    g.pass.commit_wait()?;
+    assert_eq!(out.to_f32()?, expected);
     Ok(())
 }

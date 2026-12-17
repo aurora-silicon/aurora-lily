@@ -57,10 +57,45 @@ This implementation covers single-sequence text generation, streaming,
 tools and session reuse in memory and on disk. Prefill processes up to eight
 tokens together. Streamed experts shared by several rows in the chunk
 are read just once. The server caps context at 262,144 tokens. Start with
-short prompts. Vision, MTP, batched decode and the Flash variant are
+short prompts. Vision, batched decode and the Flash variant are
 unsupported. The graph uses float32 caches regardless of `--kv-cache`.
 It uses BF16 dense weights directly, with float32 accumulation and no
 runtime FP8 rounding. Expect differences from the NVIDIA FP8 path.
+
+## Multi-token prediction
+
+The server uses the checkpoint's MTP layer when all experts fit and
+there is room for the extra weights, verification scratch and requested
+session. It starts with up to two proposals. Use `--mtp-drafts 3` for the
+full three-token chain or `--mtp-drafts 0` for plain decoding. With
+streamed experts or a tight budget, the server keeps using plain decoding.
+Check the startup log for the selected placement.
+
+The draft layer combines the next token's embedding with the preceding
+hidden state. Each subsequent proposal uses the draft layer's own output.
+The target checks the whole chain in one pass. On rejection Lily restores
+the recurrent state at the accepted prefix and discards the unused cache
+entries. Sampling uses the proposal probabilities for rejection sampling.
+Greedy decoding checks each proposal against the target's top token.
+
+MTP needs a budget of 60.3 GB plus the session reserve. It adds 12 KiB per
+recurrent snapshot and 2.5 KiB per cached token. Plain and MTP sessions
+have separate disk formats. With another 480 MiB free, Lily packs a Q4
+copy of the vocabulary projection at load time to reduce draft bandwidth.
+The target always uses the checkpoint's BF16 projection. Set
+`LILY_NANO_BF16_DRAFT=1` to use it for proposals too.
+
+To compare fixed depths, use a real text file with at least 256 tokens.
+The JSON reports include generated token IDs and the speculative runs
+also report accepted and drafted counts.
+
+```sh
+for n in 0 1 2 3; do
+  LILY_ADAPTIVE_DEPTH=0 LILY_CONTEXT_COPY=0 ./target/release/lily-bench \
+    --model "$model" --prompt-text prompt.txt --prompt-len 256 \
+    --decode-steps 128 --drafts "$n" --json-out "nano-$n.json"
+done
+```
 
 ## Checking numerics
 
@@ -79,5 +114,6 @@ printf '[1,36]\n' > /tmp/nano-ids.json
 ./target/release/lily-probe --model "$model" --tokens /tmp/nano-ids.json \
   --max-tokens 1 --out /tmp/nano-probe.json
 .venv/bin/python tools/reference/mistral5_reference.py "$model" /tmp/nano-probe.json
+.venv/bin/python tools/reference/mistral5_reference.py "$model" /tmp/nano-ids.json --drafts 3
 LILY_MISTRAL5_DIR="$model" cargo test --locked --lib mistral5 -- --ignored --test-threads=1
 ```
