@@ -93,11 +93,15 @@ pub(super) struct MtpScratch {
 }
 
 impl MtpScratch {
-    pub(super) fn new(ctx: &MetalContext, limit: usize) -> Result<Self> {
+    pub(super) fn new(
+        ctx: &MetalContext,
+        limit: usize,
+        prefill: usize,
+    ) -> Result<Self> {
         let rows = limit + 1;
         Ok(Self {
             hidden: f32s(ctx, rows * 3072)?,
-            residual: f32s(ctx, rows.max(ROWS) * 3072)?,
+            residual: f32s(ctx, rows.max(prefill) * 3072)?,
             replay: f32s(ctx, limit * RECURRENT)?,
             logits: f32s(ctx, rows * VOCAB)?,
             draws: Tensor::zeros(ctx, &[rows], DType::U32)?,
@@ -352,8 +356,14 @@ impl Nano {
         ids[1..rows].copy_from_slice(drafts);
         let token = s.inputs.view(0, &[rows])?;
         token.write_bytes(bytemuck::cast_slice(&ids[..rows]))?;
-        let mut g =
-            self.target(ctx, state, s, &token, (rows > 1).then_some(&spec.replay))?;
+        let mut g = self.target(
+            ctx,
+            state,
+            s,
+            &token,
+            (rows > 1).then_some(&spec.replay),
+            None,
+        )?;
         g.read(s, &self.w.readout, &spec.hidden)?;
         g.linear(&self.w.output, &spec.hidden, &spec.logits, false)?;
         for r in 0..rows {

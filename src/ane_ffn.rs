@@ -1253,52 +1253,71 @@ impl AneLinear {
         dst: &Tensor,
         handle: AneKickHandle,
     ) -> Result<()> {
+        self.finish_f32_slices(ctx, pass, &[(dst, 0, self.out_channels)], handle)
+    }
+
+    /// Join a fused projection once and unpack its separate channel ranges
+    /// directly into the tensors consumed by the next GPU kernels.
+    pub(crate) fn finish_f32_slices(
+        &mut self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        outputs: &[(&Tensor, usize, usize)],
+        handle: AneKickHandle,
+    ) -> Result<()> {
         let m = handle.m;
-        let sem_slot = handle.sem_slot;
         ensure!(
             m > 0 && m <= self.chunk_m,
             "ANE F32 finish rows {m} outside compiled 1..={}",
             self.chunk_m
         );
-        ensure!(dst.dtype() == DType::F32, "ANE F32 finish expects F32 dst");
-        let need_out =
-            m.checked_mul(self.out_channels).context("ANE F32 output overflow")?;
-        ensure!(
-            dst.numel() >= need_out,
-            "ANE F32 finish dst has {} elems, need {need_out}",
-            dst.numel()
-        );
+        for &(dst, offset, width) in outputs {
+            ensure!(
+                width > 0
+                    && offset
+                        .checked_add(width)
+                        .is_some_and(|n| n <= self.out_channels)
+                    && dst.dtype() == DType::F32
+                    && dst.numel() / width >= m,
+                "invalid ANE F32 output slice"
+            );
+        }
         self.ensure_healthy()?;
         match &mut self.backend {
             AneLinearBackend::DmaBufSync { out_gpu, sems, .. } => {
-                let (_, sem_ane_to_gpu) = sems.pair(sem_slot);
+                let (_, sem_ane_to_gpu) = sems.pair(handle.sem_slot);
                 pass.wait_external_semaphore(sem_ane_to_gpu)?;
                 pass.external_buffer_acquire(out_gpu)?;
-                ane_k::unpack_f16_to_f32(
-                    ctx,
-                    pass,
-                    out_gpu,
-                    self.out_stride,
-                    0,
-                    dst,
-                    m,
-                    self.out_channels,
-                )?;
+                for &(dst, offset, width) in outputs {
+                    ane_k::unpack_f16_to_f32(
+                        ctx,
+                        pass,
+                        out_gpu,
+                        self.out_stride,
+                        offset,
+                        dst,
+                        m,
+                        width,
+                    )?;
+                }
                 pass.external_buffer_release(out_gpu)?;
                 pass.memory_barrier()
             }
             AneLinearBackend::MmapInPlace { out_map, .. } => {
-                let mut dst_f32 = vec![0.0f32; need_out];
-                // SAFETY: `exec_in_place` already completed in `kick_f32`.
-                unpack_fp16_surface_slice_to_f32(
-                    unsafe { out_map.as_slice() },
-                    self.out_stride,
-                    0,
-                    m,
-                    self.out_channels,
-                    &mut dst_f32,
-                )?;
-                write_tensor_f32_prefix(dst, &dst_f32)
+                for &(dst, offset, width) in outputs {
+                    let mut dst_f32 = vec![0.0f32; m * width];
+                    // SAFETY: `exec_in_place` completed before reading output.
+                    unpack_fp16_surface_slice_to_f32(
+                        unsafe { out_map.as_slice() },
+                        self.out_stride,
+                        offset,
+                        m,
+                        width,
+                        &mut dst_f32,
+                    )?;
+                    write_tensor_f32_prefix(dst, &dst_f32)?;
+                }
+                Ok(())
             }
         }
     }

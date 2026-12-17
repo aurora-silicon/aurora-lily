@@ -10,6 +10,8 @@ operators. `lily --help` lists every flag; how the engine works inside is in
 Linux. Use `reasoning_effort` to select `low`, `high` (default) or `max`.
 The model can emit reasoning at every level. Lily returns it separately
 in `reasoning_content`. Tool calls are delivered at the end of the turn.
+With resident weights, `LILY_ANE_PREFILL=fp16` enables
+[ANE prompt projections](mistral5.md#ane-prefill).
 
 A `gemma-embedding2` checkpoint (with `--mmproj` for images, audio and video;
 [embeddinggemma2.md](embeddinggemma2.md)) or a `mistral_contrastive` checkpoint

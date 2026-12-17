@@ -148,12 +148,12 @@ fn nano_prefill_matches_individual_projections() -> Result<()> {
     let ctx = MetalContext::new()?;
     let (n, k) = (24, 768);
     let weights: Vec<f32> = (0..n * k).map(|i| (i % 17) as f32 / 16. - 0.5).collect();
-    let width = crate::spec_control::MAX_COPY + 1;
+    let width = ane::MAX_ROWS;
     let inputs: Vec<f32> =
         (0..width * k).map(|i| (i % 13) as f32 / 32. - 0.25).collect();
     let w = Tensor::from_f32_as_bf16(&ctx, &weights, &[n, k])?;
     let x = Tensor::from_f32(&ctx, &inputs, &[width, k])?;
-    for rows in 1..=width {
+    for rows in (1..=17).chain([31, 32, 63, 127, 128, width - 1, width]) {
         let g = Graph { rows, ctx: &ctx, pass: ctx.begin()? };
         let y = f32s(&ctx, rows * n)?;
         g.linear(&w, &x, &y, false)?;
@@ -466,4 +466,66 @@ fn nano_confidence_gate_keeps_a_contiguous_prefix() {
     assert_eq!(spec::gated_len(&[1.0, 0.299]), 2);
     assert_eq!(spec::gated_len(&[0.4, 0.3]), 3);
     assert_eq!(spec::gated_len(&[f32::NAN, 1.0]), 1);
+}
+
+#[test]
+#[ignore = "requires resident LILY_MISTRAL5_DIR and LILY_ANE_PREFILL=fp16"]
+fn nano_ane_matches_gpu_prefill() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let dir = std::env::var("LILY_MISTRAL5_DIR")?;
+    let path = Path::new(&dir);
+    let mut model =
+        Nano::load(&ctx, path, &LoadOptions { mtp_drafts: 3, ..Default::default() })?;
+    let rows = model.prefill_rows;
+    assert!(model.ane.is_some(), "expected ANE programs");
+    assert!(model.extra_resident_bytes() > 0);
+    assert_eq!(model.max_drafts(), 3);
+    let tok = crate::tokenizer::Tokenizer::from_model_dir(path)?;
+    let prompt = tok.encode(&format!(
+        "<s>[INST]{}\nReturn the last three numbers.[/INST]",
+        (0..800)
+            .map(|i| format!("Item {i} costs {} credits.\n", i * 9))
+            .collect::<String>()
+    ))?;
+    let params = SamplingParams::greedy();
+    let draw = Some(Draw { params: &params, step: 0 });
+    let mut state = model.new_state(&ctx, 2100)?;
+    let mut s = model.new_scratch_with_capacity(&ctx, 2100)?;
+    for n in [rows + 1, 2051] {
+        let mut run = |model: &Nano| -> Result<_> {
+            state.reset()?;
+            model.prefill(&ctx, &mut state, &mut s, &prompt[..n], draw)?;
+            let logits = s.logits.to_f32()?;
+            let first = s.next.to_u32()?[0];
+            let drafts = model.propose(&ctx, &mut state, &s, first, 3, &params, 1)?;
+            Ok((logits, first, drafts))
+        };
+        let accelerated = run(&model)?;
+        let ane = model.ane.take();
+        let wide = run(&model)?;
+        model.prefill_rows = ROWS;
+        let reference = run(&model)?;
+        assert!(reference == wide, "GPU results changed with chunk width at {n}");
+        model.ane = ane;
+        model.prefill_rows = rows;
+        let (a, b) = (&reference.0, &accelerated.0);
+        assert!(b.iter().all(|x| x.is_finite()));
+        assert_ne!(a, b, "ANE projection did not affect the logits");
+        let lse = |v: &[f32]| {
+            let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            max + v.iter().map(|&x| (x as f64 - max).exp()).sum::<f64>().ln()
+        };
+        let (za, zb) = (lse(a), lse(b));
+        let kl = a
+            .iter()
+            .zip(b)
+            .map(|(&x, &y)| {
+                let logp = x as f64 - za;
+                logp.exp() * (logp - (y as f64 - zb))
+            })
+            .sum::<f64>();
+        eprintln!("{n} tokens: GPU {}, ANE {}, KL {kl:.6}", reference.1, accelerated.1);
+        assert!(kl < 0.1, "ANE prefill distribution diverged");
+    }
+    Ok(())
 }
