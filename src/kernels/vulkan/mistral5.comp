@@ -1,0 +1,385 @@
+#version 460
+// Mistral 5 Nano. Keep the wide streams and the GDP state in float. The
+// released dense weights are already BF16, including the quantization-aware
+// matrices, so they need no FP8 scales when read directly.
+#define LILY_BF16_BITS
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+#define ROW (gl_WorkGroupID.x * 4u + gl_SubgroupID)
+#define LANE gl_SubgroupInvocationID
+#define TID gl_LocalInvocationIndex
+#define F(a, i) F32(arg(a)).v[i]
+// Independent tokens occupy grid Z. Convolution and recurrence instead
+// walk the chunk in program order with a single set of state loads.
+#define TOKEN gl_WorkGroupID.z
+#define R(a, i, width) F(a, TOKEN * (width) + (i))
+#define B(a, i) BF16_LOAD(arg(a), i)
+float logistic(float x) { return 1.0 / (1.0 + exp(-x)); }
+float relu2(float x) {
+    float y = 16.0 * tanh(max(x, 0.0) / 16.0);
+    return y * y;
+}
+
+#ifdef KERNEL_nano_embed
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    float x = B(0, U32(arg(1)).v[TOKEN] * 3072u + i);
+    for (uint j = 0; j < 3; j++)
+        R(2, j * 3072 + i, 9216) = x;
+}
+#endif
+
+#ifdef KERNEL_nano_linear8
+// Reuse one dense weight fetch across eight prompt rows. Inactive
+// accumulators alias the last valid row only for reads on a short tail.
+void main() {
+    uint row = ROW, k = arg_u32_ro(3), rows = arg_u32_ro(5);
+    float acc[8];
+    for (uint r = 0; r < 8; r++)
+        acc[r] = 0;
+    for (uint j = LANE; j < k / 4; j += 32) {
+        uvec2 w = U32x2(arg(0)).v[row * (k / 4) + j];
+        vec4 v = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
+        [[unroll]] for (uint r = 0; r < 8; r++) {
+            uint base = min(r, rows - 1) * (k / 4);
+            acc[r] += dot(v, F32x4(arg(1)).v[base + j]);
+        }
+    }
+    for (uint r = 0; r < rows; r++) {
+        float y = subgroupAdd(acc[r]);
+        if (LANE == 0)
+            F(2, r * gl_NumWorkGroups.x * 4 + row) = arg_u32_ro(4) != 0 ? relu2(y) : y;
+    }
+}
+#endif
+
+#ifdef KERNEL_nano_linear
+void main() {
+    uint row = ROW + gl_WorkGroupID.y * 131072u, k = arg_u32_ro(3);
+    float acc = 0;
+    for (uint j = LANE; j < k / 4; j += 32) {
+        uvec2 w = U32x2(arg(0)).v[row * (k / 4) + j];
+        vec4 v = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
+        acc += dot(v, F32x4(arg(1)).v[j]);
+    }
+    acc = subgroupAdd(acc);
+    if (LANE == 0)
+        F(2, row) = arg_u32_ro(4) != 0 ? relu2(acc) : acc;
+}
+#endif
+
+#if defined(KERNEL_nano_read) || defined(KERNEL_nano_norm)
+shared float sums[8];
+float total(float x) {
+    x = subgroupAdd(x);
+    if (LANE == 0)
+        sums[gl_SubgroupID] = x;
+    barrier();
+    float r = 0;
+    for (uint i = 0; i < 8; i++)
+        r += sums[i];
+    barrier();
+    return r;
+}
+void main() {
+#ifdef KERNEL_nano_read
+    float a = logistic(B(1, 0)), b = logistic(B(1, 1)), c = logistic(B(1, 2));
+    float sum = 0, x[12];
+    for (uint j = 0; j < 12; j++) {
+        uint i = TID + j * 256;
+        x[j] = a * R(0, i, 9216) + b * R(0, 3072 + i, 9216) + c * R(0, 6144 + i, 9216);
+        sum += x[j] * x[j];
+    }
+    float scale = inversesqrt(total(sum) / 3072.0 + 1e-5);
+    for (uint j = 0; j < 12; j++) {
+        uint i = TID + j * 256;
+        R(3, i, 3072) = x[j] * scale * B(2, i);
+    }
+#else
+    // Indexer LayerNorm (bias), or latent RMSNorm (no bias).
+    uint n = arg_u32_ro(4);
+    bool centered = arg_u32_ro(5) != 0;
+    float sum = 0;
+    for (uint i = TID; i < n; i += 256)
+        sum += R(0, i, n);
+    float mean = centered ? total(sum) / float(n) : 0;
+    sum = 0;
+    for (uint i = TID; i < n; i += 256) {
+        float x = R(0, i, n) - mean;
+        sum += x * x;
+    }
+    float scale = inversesqrt(total(sum) / float(n) + (centered ? 1e-6 : 1e-5));
+    for (uint i = TID; i < n; i += 256)
+        R(3, i, n) = (R(0, i, n) - mean) * scale * B(1, i) + (centered ? B(2, i) : 0);
+#endif
+}
+#endif
+
+#ifdef KERNEL_nano_write
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    float update = R(1, i, 3072) + (arg_u32_ro(5) != 0 ? R(2, i, 3072) : 0);
+    for (uint j = 0; j < 3; j++) {
+        float keep = 1.0 - 0.1 * logistic(-B(4, j));
+        R(0, j * 3072 + i, 9216) =
+            keep * R(0, j * 3072 + i, 9216) + 2.0 * logistic(B(3, j)) * update;
+    }
+}
+#endif
+
+#ifdef KERNEL_nano_conv
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    vec3 hist = vec3(F(2, i * 3), F(2, i * 3 + 1), F(2, i * 3 + 2));
+    vec4 w = vec4(B(1, i * 4), B(1, i * 4 + 1), B(1, i * 4 + 2), B(1, i * 4 + 3));
+    for (uint r = 0; r < arg_u32_ro(3); r++) {
+        uint j = r * gl_NumWorkGroups.x * 256 + i;
+        float x = F(0, j);
+        float sum = dot(vec4(hist, x), w);
+        hist = vec3(hist.yz, x);
+        F(0, j) = sum * logistic(sum);
+    }
+    for (uint j = 0; j < 3; j++)
+        F(2, i * 3 + j) = hist[j];
+}
+#endif
+
+#ifdef KERNEL_nano_gdp
+// One subgroup owns a full state row. Only the first of the three
+// Householder steps decays it; the query reads after the third update.
+void main() {
+    uint row = ROW, h = row / 64, j = row % 64;
+    vec4 state = F32x4(arg(8)).v[row * 32 + LANE];
+    for (uint r = 0; r < arg_u32_ro(10); r++) {
+        float dt = F(4, r * 24 + h) + B(6, h);
+        float decay = exp(-exp(B(5, h)) * (max(dt, 0.0) + log(1.0 + exp(-abs(dt)))));
+        state *= decay;
+        for (uint i = 0; i < 3; i++) {
+            uint s = (r * 24 + h) * 3 + i;
+            vec4 k = F32x4(arg(1)).v[s * 32 + LANE];
+            k *= inversesqrt(subgroupAdd(dot(k, k)) + 1e-6);
+            float delta = F(2, s * 64 + j) - subgroupAdd(dot(k, state));
+            state += k * (logistic(F(3, s)) * delta);
+        }
+        vec4 q = F32x4(arg(0)).v[(r * 24 + h) * 32 + LANE];
+        float y = subgroupAdd(dot(state, q)) * inversesqrt((subgroupAdd(dot(q, q)) + 1e-6) * 128.0);
+        if (LANE == 0) {
+            float gate = F(7, r * 1536 + row);
+            F(9, r * 1536 + row) = y * gate * logistic(gate);
+        }
+    }
+    F32x4(arg(8)).v[row * 32 + LANE] = state;
+}
+#endif
+
+#ifdef KERNEL_nano_gate_norm
+void main() {
+    uint i = gl_WorkGroupID.x * 64 + LANE;
+    float x = R(0, i, 1536), y = R(0, i + 32, 1536);
+    float scale = inversesqrt(subgroupAdd(x * x + y * y) / 64.0 + 1e-5);
+    R(0, i, 1536) = x * scale * B(1, i);
+    R(0, i + 32, 1536) = y * scale * B(1, i + 32);
+}
+#endif
+
+#ifdef KERNEL_nano_route
+// Bias selects experts, but must not leak into their mixture weights.
+void main() {
+    float scores[16], keys[16];
+    for (uint i = 0; i < 16; i++) {
+        uint e = i * 32 + LANE;
+        scores[i] = logistic(R(0, e, 512));
+        keys[i] = scores[i] + F(1, e);
+    }
+    float sum = 0, weight[10];
+    for (uint j = 0; j < 10; j++) {
+        float best = -1e38;
+        uint ix = 0;
+        for (uint i = 0; i < 16; i++)
+            if (keys[i] > best) {
+                best = keys[i];
+                ix = i;
+            }
+        float m = subgroupMax(best);
+        uint id = subgroupMin(m == best ? ix * 32 + LANE : 512u);
+        weight[j] = subgroupShuffle(scores[ix], id % 32);
+        sum += weight[j];
+        if (LANE == id % 32)
+            keys[ix] = -1e38;
+        if (LANE == 0)
+            U32(arg(2)).v[TOKEN * 10 + j] = id;
+    }
+    if (LANE == 0)
+        for (uint j = 0; j < 10; j++)
+            R(3, j, 10) = weight[j] * 3.16 / sum;
+}
+#endif
+
+#ifdef KERNEL_nano_expert
+// E2M1 low nibble first, one biased exponent per 32 consecutive weights.
+vec4 fp4(uvec4 v) {
+    uvec4 m = v & 7u;
+    vec4 mag = uintBitsToFloat(((m >> 1u) + 126u) << 23u | ((m & 1u) << 22u));
+    mag = mix(mag, vec4(m) * 0.5, lessThan(m, uvec4(2)));
+    return mix(mag, -mag, notEqual(v & 8u, uvec4(0)));
+}
+void main() {
+    uint slot = TOKEN * 10 + gl_WorkGroupID.y, k = arg_u32_ro(5);
+    uint expert = U32(arg(2)).v[slot];
+    bool up = k == 768;
+    uint row = ROW, n = up ? 4096 : 768;
+    uint base = (expert * n + row) * (k / 8);
+    uint input_base = up ? TOKEN * (k / 4) : slot * (k / 4);
+    float acc = 0;
+    for (uint i = LANE; i < k / 8; i += 32) {
+        uint w = U32(arg(0)).v[base + i];
+        uint e = uint(U8(arg(1)).v[(base + i) / 4]);
+        float scale = uintBitsToFloat(e << 23);
+        uvec4 v = uvec4(w) >> uvec4(0, 4, 8, 12);
+        acc += scale * (dot(fp4(v), F32x4(arg(3)).v[input_base + 2 * i]) +
+                        dot(fp4(v >> 16u), F32x4(arg(3)).v[input_base + 2 * i + 1]));
+    }
+    acc = subgroupAdd(acc);
+    if (LANE == 0)
+        F(4, slot * n + row) = up ? relu2(acc) : acc;
+}
+#endif
+
+#ifdef KERNEL_nano_combine
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    float sum = 0;
+    for (uint j = 0; j < 10; j++)
+        sum += R(0, j * 768 + i, 7680) * R(1, j, 10);
+    R(2, i, 768) = sum;
+}
+#endif
+
+#ifdef KERNEL_nano_scores
+void main() {
+    // Eight subgroups work on eight keys. Use grid Y for a long
+    // context without requiring a 1024-thread workgroup.
+    uint t = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * 8 + gl_SubgroupID;
+    if (t >= arg_u32_ro(4) + TOKEN)
+        return;
+    vec4 k = F32x4(arg(0)).v[t * 32 + LANE];
+    float sum = 0;
+    for (uint h = 0; h < 4; h++) {
+        vec4 q = F32x4(arg(1)).v[TOKEN * 128 + h * 32 + LANE];
+        sum += max(0.0, subgroupAdd(dot(q, k))) * R(2, h, 4);
+    }
+    // The positive common scale doesn't affect top-k.
+    if (LANE == 0)
+        R(3, t, 1048576) = sum;
+}
+#endif
+
+#ifdef KERNEL_nano_select
+// Four radix passes locate the exact threshold. Two stable prefix scans
+// put all strictly better keys first, then fill remaining slots in time order.
+shared uint bins[256], prefix, mask_bits, rank_left, count_selected;
+shared uint offsets[8];
+uint key(uint i) {
+    uint b = floatBitsToUint(R(0, i, 1048576));
+    return (b >> 31) != 0 ? ~b : b ^ 0x80000000u;
+}
+void main() {
+    uint n = arg_u32_ro(2) + TOKEN;
+    if (n <= 2048)
+        return;
+    if (TID == 0) {
+        prefix = 0;
+        mask_bits = 0;
+        rank_left = 2048;
+        count_selected = 0;
+    }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        bins[TID] = 0;
+        barrier();
+        for (uint i = TID; i < n; i += 256) {
+            uint k = key(i);
+            if ((k & mask_bits) == prefix)
+                atomicAdd(bins[(k >> shift) & 255], 1);
+        }
+        barrier();
+        if (TID == 0) {
+            for (int b = 255; b >= 0; b--) {
+                if (rank_left <= bins[b]) {
+                    prefix |= uint(b) << shift;
+                    mask_bits |= 255u << shift;
+                    break;
+                }
+                rank_left -= bins[b];
+            }
+        }
+        barrier();
+    }
+    for (uint pass = 0; pass < 2; pass++) {
+        for (uint base = 0; base < n; base += 256) {
+            uint i = base + gl_SubgroupID * 32 + LANE;
+            uint k = i < n ? key(i) : 0;
+            uint take = uint(i < n && (pass == 0 ? k > prefix : k == prefix));
+            uint cnt = subgroupAdd(take);
+            uint off = subgroupExclusiveAdd(take);
+            if (LANE == 0)
+                offsets[gl_SubgroupID] = cnt;
+            barrier();
+            if (TID == 0) {
+                for (uint j = 0; j < 8; j++) {
+                    uint c = offsets[j];
+                    offsets[j] = count_selected;
+                    count_selected += c;
+                }
+            }
+            barrier();
+            uint dst = offsets[gl_SubgroupID] + off;
+            if (take != 0 && dst < 2048)
+                U32(arg(1)).v[TOKEN * 2048 + dst] = i;
+            barrier();
+        }
+    }
+}
+#endif
+
+#ifdef KERNEL_nano_mqa
+shared float probs[2048], partial[8];
+uint position(uint i, uint n) { return n > 2048 ? U32(arg(3)).v[TOKEN * 2048 + i] : i; }
+void main() {
+    uint h = gl_WorkGroupID.x, n = arg_u32_ro(5) + TOKEN, len = min(n, 2048u);
+    vec4 q0 = F32x4(arg(0)).v[TOKEN * 1024 + h * 64 + LANE],
+         q1 = F32x4(arg(0)).v[TOKEN * 1024 + h * 64 + 32 + LANE];
+    float peak = -1e38;
+    for (uint j = gl_SubgroupID; j < len; j += 8) {
+        uint base = position(j, n) * 64 + LANE;
+        float s =
+            subgroupAdd(dot(q0, F32x4(arg(1)).v[base]) + dot(q1, F32x4(arg(1)).v[base + 32])) /
+            16.0;
+        if (LANE == 0)
+            probs[j] = s;
+        peak = max(peak, s);
+    }
+    if (LANE == 0)
+        partial[gl_SubgroupID] = peak;
+    barrier();
+    for (uint i = 0; i < 8; i++)
+        peak = max(peak, partial[i]);
+    barrier();
+    float denom = 0;
+    for (uint j = TID; j < len; j += 256) {
+        float p = exp(probs[j] - peak);
+        probs[j] = p;
+        denom += p;
+    }
+    denom = subgroupAdd(denom);
+    if (LANE == 0)
+        partial[gl_SubgroupID] = denom;
+    barrier();
+    denom = 0;
+    for (uint i = 0; i < 8; i++)
+        denom += partial[i];
+    float y = 0;
+    for (uint j = 0; j < len; j++)
+        y += probs[j] * F(2, position(j, n) * 256 + TID);
+    R(4, h * 256 + TID, 4096) = y / denom;
+}
+#endif

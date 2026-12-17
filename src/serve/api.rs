@@ -1505,6 +1505,12 @@ pub fn prepare_chat(
         sampling.seed,
     );
     thinking.tool_call_ends_thinking &= tools.is_some();
+    let nano = tokenizer.tool_grammar() == super::tools::ToolGrammar::Mistral5;
+    if nano {
+        // The model settings in the prompt control reasoning. The generic
+        // injection code only understands <think> and </think>.
+        thinking = Default::default();
+    }
     Ok(Prepared {
         kind: Kind::Chat,
         prompt,
@@ -1517,7 +1523,9 @@ pub fn prepare_chat(
             .stream_options
             .and_then(|o| o.include_usage)
             .unwrap_or(false),
-        thinking_open: enable_thinking,
+        // Even low effort can emit a [THINK] block. The parser checks
+        // the opener and otherwise passes the answer straight through.
+        thinking_open: enable_thinking || nano,
         thinking,
         tools,
         cache_key: request.prompt_cache_key,

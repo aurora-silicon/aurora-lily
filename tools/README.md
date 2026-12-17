@@ -291,6 +291,14 @@ within tolerance), comparison 3 exactly, comparison 4 through `compare.py`.
 The facts lily's implementation has to reproduce, with the tolerances and the
 numbers behind them, are in `reference/VISION.md`.
 
+## reference/mistral5_reference.py
+
+Linux NumPy reference for [Mistral 5 Nano](../docs/mistral5.md). Takes
+a native checkpoint directory and a JSON list of token IDs or a
+`lily-probe` record. With a record it checks the GPU's top logits at each
+step, feeding the probe's chosen token. The CPU reads just the routed
+experts and holds Lily's instance lock. Keep the prompt short.
+
 ## reference/mistral_embed_reference.py
 
 Generates PyTorch `bf16` and `f32` reference embeddings (text, images, and

@@ -41,8 +41,8 @@ const AFTER_HELP: &str = "Only one lily instance per account runs at a time: a s
     after_help = AFTER_HELP
 )]
 struct Cli {
-    /// Checkpoint directory: a Qwen3.8-Flash-Next conversion from
-    /// `tools/convert`.
+    /// Checkpoint directory or GGUF file. For Mistral 5 Nano on Linux,
+    /// pass the original directory containing params.json and tekken.json.
     #[arg(long)]
     model: PathBuf,
 
@@ -91,7 +91,8 @@ struct Cli {
     /// expert cache, which runs q8 only). Each format keeps its own disk tier directory,
     /// each with the full `--disk-cache-bytes`. The `LILY_KV_CACHE`
     /// environment variable (for tests and measurement) overrides this flag;
-    /// the log's memory line states the format in effect.
+    /// the log's memory line states the format in effect. Mistral 5 Nano
+    /// uses a fixed f32 cache regardless of this option.
     #[arg(long)]
     kv_cache: Option<lily::kernels::attention::KvFormat>,
 

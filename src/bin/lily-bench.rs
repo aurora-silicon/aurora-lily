@@ -249,6 +249,8 @@ fn run() -> Result<()> {
         if cli.sample { server_sampling(cli.seed) } else { SamplingParams::greedy() };
     SAMPLER.set(params).expect("sampler set once");
     match checkpoint_model_type(&cli.model)?.as_str() {
+        #[cfg(target_os = "linux")]
+        lily::mistral5::ARCH => bench::<lily::mistral5::Nano>(&cli),
         "qwen4_exp" => bench::<Qwen4ExpModel>(&cli),
         lily::glm53::config::ARCH => bench::<lily::glm53::Glm53Model>(&cli),
         lily::qwen36::config::ARCH | lily::qwen36::config::ARCH_DENSE => {

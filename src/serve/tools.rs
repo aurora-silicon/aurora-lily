@@ -98,6 +98,8 @@ pub enum ToolGrammar {
     Gemma,
     /// Inkling 2's `<|message_model|><|content_thinking|>...<|end_message|><|message_model|><|content_text|>...<|end_message|>`.
     Inkling2,
+    /// Tekken v15 repeats the opener for parallel calls, then ends the turn.
+    Mistral5,
 }
 
 impl ToolGrammar {
@@ -107,6 +109,7 @@ impl ToolGrammar {
             Self::Qwen | Self::Glm => ("<tool_call>", "</tool_call>"),
             Self::Dsml => ("<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>"),
             Self::Gemma => ("<|tool_call>", "<tool_call|>"),
+            Self::Mistral5 => ("[TOOL_CALLS]", "</s>"),
             Self::Inkling2 => ("<|message_model|><|content_xml|>", "<|end_message|>"),
         }
     }
@@ -114,6 +117,7 @@ impl ToolGrammar {
     /// The marker that ends the reasoning block.
     pub fn think_end(self) -> &'static str {
         match self {
+            Self::Mistral5 => "[/THINK]",
             Self::Gemma => "<channel|>",
             Self::Inkling2 => "<|end_message|>",
             _ => "</think>",
@@ -124,6 +128,7 @@ impl ToolGrammar {
     /// (Gemma's generation prompt with thinking on ends at the turn header).
     pub fn think_open(self) -> Option<&'static str> {
         match self {
+            Self::Mistral5 => Some("[THINK]"),
             Self::Gemma => Some("<|channel>thought"),
             Self::Inkling2 => Some("<|message_model|><|content_thinking|>"),
             _ => None,
@@ -140,6 +145,7 @@ pub fn parse_tool_calls_as(
 ) -> Result<Vec<ParsedToolCall>> {
     match grammar {
         ToolGrammar::Dsml => parse_dsml_tool_calls(block, tools),
+        ToolGrammar::Mistral5 => parse_mistral_calls(block, tools),
         _ => Ok(vec![parse_tool_call_as(grammar, block, tools)?]),
     }
 }
@@ -153,6 +159,11 @@ pub fn parse_tool_call_as(
     match grammar {
         ToolGrammar::Qwen | ToolGrammar::Inkling2 => parse_tool_call(block, tools),
         ToolGrammar::Glm => parse_glm_tool_call(block, tools),
+        ToolGrammar::Mistral5 => {
+            let mut calls = parse_mistral_calls(block, tools)?;
+            ensure!(calls.len() == 1, "expected one tool call");
+            Ok(calls.remove(0))
+        }
         ToolGrammar::Gemma => parse_gemma_tool_call(block, tools),
         ToolGrammar::Dsml => {
             let mut calls = parse_dsml_tool_calls(block, tools)?;
@@ -503,6 +514,32 @@ pub fn template_tool_calls(calls: &[Value]) -> Result<Vec<Value>> {
             }))
         })
         .collect()
+}
+
+/// Consume exactly one JSON object at a time. A quoted marker in an
+/// argument is data, even when more calls follow in the same turn.
+fn parse_mistral_calls(
+    mut block: &str,
+    tools: &[ToolSchema],
+) -> Result<Vec<ParsedToolCall>> {
+    let mut out = Vec::new();
+    loop {
+        let (name, json) = block.split_once("[ARGS]").context("missing [ARGS]")?;
+        let name = name.trim();
+        ensure!(tools.iter().any(|t| t.name == name), "unknown tool {name}");
+        let mut stream =
+            serde_json::Deserializer::from_str(json).into_iter::<serde_json::Value>();
+        let args = stream.next().context("missing tool arguments")??;
+        ensure!(args.is_object(), "expected an argument object");
+        out.push(ParsedToolCall { name: name.to_owned(), arguments: args.to_string() });
+        let rest = json[stream.byte_offset()..].trim();
+        if rest.is_empty() {
+            return Ok(out);
+        }
+        block = rest
+            .strip_prefix("[TOOL_CALLS]")
+            .context("unexpected text after tool call")?;
+    }
 }
 
 #[cfg(test)]
