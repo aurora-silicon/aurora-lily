@@ -50,6 +50,18 @@ impl Tensor {
         Ok(Self { buf, shape: shape.to_vec(), dtype, offset: 0 })
     }
 
+    /// Like [`Self::zeros`], allocated in GPU-addressable host-visible system
+    /// RAM on discrete GPUs (identical to [`Self::zeros`] on unified memory).
+    pub fn zeros_host(
+        ctx: &MetalContext,
+        shape: &[usize],
+        dtype: DType,
+    ) -> Result<Self> {
+        let numel: usize = shape.iter().product();
+        let buf = ctx.new_buffer_host(numel * dtype.size())?;
+        Ok(Self { buf, shape: shape.to_vec(), dtype, offset: 0 })
+    }
+
     /// A tensor whose contents are unspecified
     /// ([`MetalContext::new_buffer_uninit`]): for one written before it is
     /// read.
@@ -103,6 +115,20 @@ impl Tensor {
     /// contract as [`Self::to_f32`].
     pub fn raw_bytes(&self) -> &[u8] {
         self.contents()
+    }
+
+    /// Whether this tensor's backing buffer resides in `DEVICE_LOCAL` VRAM
+    /// (always true on Metal / unified memory; false for host-visible system
+    /// RAM spill tensors on discrete Vulkan GPUs).
+    pub fn is_in_vram(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.buf.is_in_vram()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
     }
 
     /// The tensor's payload size in bytes.
@@ -185,6 +211,24 @@ impl Tensor {
             bytes.len(),
         );
         let buf = ctx.new_buffer_with_bytes(bytes)?;
+        Ok(Self { buf, shape: shape.to_vec(), dtype, offset: 0 })
+    }
+
+    /// Like [`Self::from_bytes`], placing the tensor in GPU-addressable
+    /// host-visible system RAM on discrete GPUs.
+    pub fn from_bytes_host(
+        ctx: &MetalContext,
+        bytes: &[u8],
+        shape: &[usize],
+        dtype: DType,
+    ) -> Result<Self> {
+        let numel: usize = shape.iter().product();
+        ensure!(
+            bytes.len() == numel * dtype.size(),
+            "byte length {} does not match shape {shape:?} of {dtype:?}",
+            bytes.len(),
+        );
+        let buf = ctx.new_buffer_with_bytes_host(bytes)?;
         Ok(Self { buf, shape: shape.to_vec(), dtype, offset: 0 })
     }
 

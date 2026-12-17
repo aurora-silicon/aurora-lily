@@ -461,12 +461,31 @@ impl ExpertCache {
         store: &GgufExpertStore,
         bucket_slots: &[usize],
     ) -> Result<Self> {
+        Self::new_gguf_in(ctx, store, bucket_slots, false)
+    }
+
+    /// Like [`Self::new_gguf`], placing the expert slabs in GPU-addressable
+    /// host-visible system RAM when `host_spill` is true on a discrete GPU
+    /// (slot lookup tables remain in VRAM).
+    pub fn new_gguf_in(
+        ctx: &MetalContext,
+        store: &GgufExpertStore,
+        bucket_slots: &[usize],
+        host_spill: bool,
+    ) -> Result<Self> {
         ensure!(
             bucket_slots.len() == store.buckets().len(),
             "bucket slot count {} != {} GGUF buckets",
             bucket_slots.len(),
             store.buckets().len()
         );
+        let alloc_slab = |len: usize| -> Result<Tensor> {
+            if host_spill {
+                Tensor::zeros_host(ctx, &[len], DType::I8)
+            } else {
+                Tensor::zeros(ctx, &[len], DType::I8)
+            }
+        };
         let (inter, hidden) = (store.inter(), store.hidden());
         let mut buckets = Vec::with_capacity(bucket_slots.len());
         let mut total_slots = 0usize;
@@ -475,17 +494,14 @@ impl ExpertCache {
             let fused_gate_up = spec.region_lens[1] == 0;
             let gate_rows =
                 if fused_gate_up { n_slots * 2 * inter } else { n_slots * inter };
-            let gate_buf =
-                Tensor::zeros(ctx, &[n_slots * spec.region_lens[0]], DType::I8)?;
+            let gate_buf = alloc_slab(n_slots * spec.region_lens[0])?;
             let up = if fused_gate_up {
                 None
             } else {
-                let up_buf =
-                    Tensor::zeros(ctx, &[n_slots * spec.region_lens[1]], DType::I8)?;
+                let up_buf = alloc_slab(n_slots * spec.region_lens[1])?;
                 Some(QWeight::new(up_buf, spec.up_ty, spec.gate_cols, n_slots * inter)?)
             };
-            let down_buf =
-                Tensor::zeros(ctx, &[n_slots * spec.region_lens[2]], DType::I8)?;
+            let down_buf = alloc_slab(n_slots * spec.region_lens[2])?;
             let gate = QWeight::new(gate_buf, spec.gate_ty, spec.gate_cols, gate_rows)?;
             let down =
                 QWeight::new(down_buf, spec.down_ty, spec.down_cols, n_slots * hidden)?;
