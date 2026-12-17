@@ -798,6 +798,107 @@ pub(super) fn loop_sidecar_budget_bytes(
     weights_bytes.saturating_add(decode_bytes).saturating_add(prefill_bytes)
 }
 
+/// Estimates the extra GPU memory footprint of [`LoopPipeScratch`] for
+/// 2-microbatch ANE prefill pipelining at `prefill_chunk` tokens and
+/// `kv_format`.
+#[cfg(target_os = "linux")]
+pub(super) fn loop_pipe_budget_bytes(
+    cfg: &Qwen4ExpConfig,
+    loop_core: Option<(usize, usize)>,
+    prefill_chunk: usize,
+    kv_format: KvFormat,
+) -> u64 {
+    let Some((core_start, core_end)) = loop_core else {
+        return 0;
+    };
+    if core_start >= core_end || core_end > cfg.num_hidden_layers {
+        return 0;
+    }
+    let core_attn = cfg.layer_types[core_start..core_end]
+        .iter()
+        .filter(|&&lt| lt == LayerType::FullAttention)
+        .count() as u64;
+    let m = prefill_chunk as u64;
+    let w = cfg.hc_width() as u64;
+    let bf16_b = DType::BF16.size() as u64;
+    let f32_b = DType::F32.size() as u64;
+    // Conservative: includes adaptive `out_h`, `syn1`, `syn2` alongside
+    // `anchor_h`, `s_prev`, and `p1_qsa` snapshots for microbatch B.
+    let work = m
+        .saturating_mul(w)
+        .saturating_mul(3)
+        .saturating_mul(bf16_b)
+        .saturating_add(m.saturating_mul(2).saturating_mul(f32_b));
+    let qsa = core_attn.saturating_mul(qsa_layer_snap_bytes(cfg, kv_format, prefill_chunk));
+    work.saturating_add(qsa)
+}
+
+/// Minimal microbatch-`B` looped-core prefill scratch for 2-microbatch ANE
+/// pipelining: holds only the per-token loop tensors (`anchor_h`, `s_prev`,
+/// optional adaptive `out_h`/`syn1`/`syn2`, and `p1_qsa` snapshots for `B`'s
+/// `[pos + m_a .. pos + m_a + m_b)` cache range) while sharing strip work
+/// buffers and GDN state snapshots with microbatch `A`'s [`LoopPrefillScratch`].
+#[cfg(target_os = "linux")]
+pub(super) struct LoopPipeScratch {
+    pub anchor_h: Tensor,
+    pub s_prev: Tensor,
+    pub out_h: Option<Tensor>,
+    pub syn1: Option<Tensor>,
+    pub syn2: Option<Tensor>,
+    pub p1_qsa: Vec<QsaLayerSnap>,
+}
+
+#[cfg(target_os = "linux")]
+impl LoopPipeScratch {
+    pub fn new(
+        ctx: &MetalContext,
+        cfg: &Qwen4ExpConfig,
+        sidecar: &LoopSidecarWeights,
+        kv_format: KvFormat,
+        m: usize,
+    ) -> Result<Self> {
+        let w = cfg.hc_width();
+        let p1_qsa = sidecar
+            .core_attn_layers
+            .iter()
+            .map(|_| QsaLayerSnap::new(ctx, cfg, kv_format, m))
+            .collect::<Result<_>>()?;
+        let (out_h, syn1, syn2) = if sidecar.adaptive {
+            (
+                Some(Tensor::zeros(ctx, &[m, w], DType::BF16)?),
+                Some(Tensor::zeros(ctx, &[m], DType::F32)?),
+                Some(Tensor::zeros(ctx, &[m], DType::F32)?),
+            )
+        } else {
+            (None, None, None)
+        };
+        Ok(Self {
+            anchor_h: Tensor::zeros(ctx, &[m, w], DType::BF16)?,
+            s_prev: Tensor::zeros(ctx, &[m, w], DType::BF16)?,
+            out_h,
+            syn1,
+            syn2,
+            p1_qsa,
+        })
+    }
+
+    pub fn rows(&self, m: usize) -> Result<Self> {
+        let w = self.anchor_h.shape()[1];
+        Ok(Self {
+            anchor_h: self.anchor_h.view(0, &[m, w])?,
+            s_prev: self.s_prev.view(0, &[m, w])?,
+            out_h: self.out_h.as_ref().map(|t| t.view(0, &[m, w])).transpose()?,
+            syn1: self.syn1.as_ref().map(|t| t.view(0, &[m])).transpose()?,
+            syn2: self.syn2.as_ref().map(|t| t.view(0, &[m])).transpose()?,
+            p1_qsa: self
+                .p1_qsa
+                .iter()
+                .map(QsaLayerSnap::view_full)
+                .collect::<Result<_>>()?,
+        })
+    }
+}
+
 fn resolve_sidecar_paths(path: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
     if path.is_file() {
         ensure!(
@@ -1694,6 +1795,60 @@ impl LoopSidecarWeights {
             push_qsa_snap_barriers(&mut barriers, snap);
         }
         pass.level_barrier(&barriers)
+    }
+
+    /// Snapshots only the core QSA attention caches for `[pos .. pos + m)` into
+    /// microbatch `B`'s [`LoopPipeScratch`] after pass 0 (GDN state and
+    /// `conv_windows[1 - conv_slot]` are already snapshotted once by
+    /// [`Self::snapshot_p1_prefill`]).
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn snapshot_p1_qsa_prefill(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        layers: &[LayerState],
+        pos: usize,
+        m: usize,
+        ratio: usize,
+        pipe: &LoopPipeScratch,
+    ) -> Result<()> {
+        let mut barriers: Vec<&Tensor> = Vec::with_capacity(pipe.p1_qsa.len() * 12);
+        for (&lid, snap) in self.core_attn_layers.iter().zip(&pipe.p1_qsa) {
+            copy_qsa_layer(ctx, pass, &layers[lid], snap, pos, m, ratio, true)?;
+            push_qsa_snap_barriers(&mut barriers, snap);
+            push_qsa_layer_barriers(&mut barriers, &layers[lid])?;
+        }
+        if !barriers.is_empty() {
+            pass.level_barrier(&barriers)?;
+        }
+        Ok(())
+    }
+
+    /// Restores only the core QSA attention caches for `[pos .. pos + m)` from
+    /// microbatch `B`'s [`LoopPipeScratch`] after the extra core passes.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn restore_p1_qsa_prefill(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        layers: &[LayerState],
+        pos: usize,
+        m: usize,
+        ratio: usize,
+        pipe: &LoopPipeScratch,
+    ) -> Result<()> {
+        let mut barriers: Vec<&Tensor> = Vec::with_capacity(pipe.p1_qsa.len() * 12);
+        for (&lid, snap) in self.core_attn_layers.iter().zip(&pipe.p1_qsa) {
+            copy_qsa_layer(ctx, pass, &layers[lid], snap, pos, m, ratio, false)?;
+            push_qsa_layer_barriers(&mut barriers, &layers[lid])?;
+            push_qsa_snap_barriers(&mut barriers, snap);
+        }
+        if !barriers.is_empty() {
+            pass.level_barrier(&barriers)?;
+        }
+        Ok(())
     }
 }
 

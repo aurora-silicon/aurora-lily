@@ -430,3 +430,176 @@ fn resident_byte_estimates_track_compiled_hwx_kernel_footprint() {
         }
     }
 }
+
+#[test]
+fn ane_kick_handle_drop_quarantines_only_when_unconsumed() {
+    let flag_unconsumed = Arc::new(AtomicBool::new(false));
+    {
+        let _handle = AneKickHandle {
+            m: 64,
+            sem_slot: 0,
+            quarantine: Some(flag_unconsumed.clone()),
+        };
+    }
+    assert!(
+        flag_unconsumed.load(Ordering::Acquire),
+        "dropping an unconsumed AneKickHandle must quarantine its program/pool"
+    );
+
+    let flag_disarmed = Arc::new(AtomicBool::new(false));
+    {
+        let mut handle = AneKickHandle {
+            m: 64,
+            sem_slot: 1,
+            quarantine: Some(flag_disarmed.clone()),
+        };
+        handle.disarm();
+    }
+    assert!(
+        !flag_disarmed.load(Ordering::Acquire),
+        "dropping a disarmed AneKickHandle must not quarantine its program/pool"
+    );
+}
+
+#[test]
+fn ane_kick_handle_transfer_to_pass_quarantines_only_on_abandon() {
+    let Ok(ctx) = MetalContext::new() else {
+        return;
+    };
+
+    // Case 1: handle transferred onto a ComputePass that is dropped unsubmitted
+    // must quarantine its program/pool via ComputePass::on_abandon.
+    let flag_abandoned = Arc::new(AtomicBool::new(false));
+    {
+        let pass = ctx.begin().expect("begin abandoned pass");
+        let mut handle = AneKickHandle {
+            m: 64,
+            sem_slot: 0,
+            quarantine: Some(flag_abandoned.clone()),
+        };
+        handle.transfer_to_pass(&pass);
+        drop(handle);
+        assert!(
+            !flag_abandoned.load(Ordering::Acquire),
+            "dropping a transferred AneKickHandle must not quarantine while pass is live"
+        );
+        // Drop `pass` without committing.
+    }
+    assert!(
+        flag_abandoned.load(Ordering::Acquire),
+        "dropping an unsubmitted ComputePass with a transferred handle must quarantine"
+    );
+
+    // Case 2: handle transferred onto a ComputePass that commits cleanly must
+    // disarm on submission and never quarantine.
+    let flag_committed = Arc::new(AtomicBool::new(false));
+    {
+        let pass = ctx.begin().expect("begin committed pass");
+        let mut handle = AneKickHandle {
+            m: 64,
+            sem_slot: 1,
+            quarantine: Some(flag_committed.clone()),
+        };
+        handle.transfer_to_pass(&pass);
+        drop(handle);
+        pass.commit_wait().expect("commit pass");
+    }
+    assert!(
+        !flag_committed.load(Ordering::Acquire),
+        "committing a ComputePass with a transferred handle must not quarantine"
+    );
+}
+
+#[test]
+fn drain_ane_fence_and_pending_ring_drop_quarantine_only_failed_fences() {
+    use std::os::fd::FromRawFd;
+
+    let make_readable_pipe_fd = || -> OwnedFd {
+        let mut fds = [0i32; 2];
+        // SAFETY: valid 2-int array for `pipe2`.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let byte = [1u8];
+        // SAFETY: valid write end fd.
+        assert_eq!(
+            unsafe { libc::write(fds[1], byte.as_ptr().cast(), byte.len()) },
+            1
+        );
+        // SAFETY: valid write end fd.
+        unsafe { libc::close(fds[1]) };
+        // SAFETY: `fds[0]` is a newly created owned fd.
+        unsafe { OwnedFd::from_raw_fd(fds[0]) }
+    };
+
+    // Pure `drain_ane_fence_with` checks: Ok leaves flag clear; Err quarantines.
+    let flag_ok = Arc::new(AtomicBool::new(false));
+    drain_ane_fence_with(
+        TrackedAneFence { fd: make_readable_pipe_fd(), quarantine: flag_ok.clone() },
+        |_| Ok(()),
+    )
+    .expect("healthy fence drain");
+    assert!(
+        !flag_ok.load(Ordering::Acquire),
+        "healthy fence drain must not quarantine"
+    );
+
+    let flag_err = Arc::new(AtomicBool::new(false));
+    assert!(
+        drain_ane_fence_with(
+            TrackedAneFence {
+                fd: make_readable_pipe_fd(),
+                quarantine: flag_err.clone(),
+            },
+            |_| Err(anyhow!("ANE sync_file signaled error")),
+        )
+        .is_err()
+    );
+    assert!(
+        flag_err.load(Ordering::Acquire),
+        "failed fence drain must quarantine even when fence signaled with an error"
+    );
+
+    // `PendingRing::drop()` quarantines a fence whose `sync_file_wait_and_check`
+    // fails (pipe fd returns POLLIN immediately and fails SYNC_IOC_FILE_INFO).
+    let flag_drop_err = Arc::new(AtomicBool::new(false));
+    {
+        let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+        ring.ane_fences.push_back(TrackedAneFence {
+            fd: make_readable_pipe_fd(),
+            quarantine: flag_drop_err.clone(),
+        });
+    }
+    assert!(
+        flag_drop_err.load(Ordering::Acquire),
+        "PendingRing::drop must quarantine a fence that fails to drain"
+    );
+
+    // When Vulkan supports `sync_file_export`, verify `PendingRing::drop()` does
+    // NOT quarantine a healthy signaled `sync_file` fence left in the ring.
+    if let Ok(ctx) = MetalContext::new()
+        && ctx.external_interop_caps().sync_file_export
+    {
+        let sem = ctx
+            .new_external_semaphore_sync_file()
+            .expect("external sync_file semaphore");
+        let pass = ctx.begin().expect("begin signal pass");
+        pass.signal_external_semaphore(&sem).expect("signal external semaphore");
+        let pending = pass.commit().expect("commit signal pass");
+        pending.wait_submitted().expect("wait submitted");
+        let sync_fd = sem.export_sync_file().expect("export sync_file");
+        pending.wait().expect("wait signal pass");
+        if let Some(fd) = sync_fd {
+            let flag_drop_ok = Arc::new(AtomicBool::new(false));
+            {
+                let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+                ring.ane_fences.push_back(TrackedAneFence {
+                    fd,
+                    quarantine: flag_drop_ok.clone(),
+                });
+            }
+            assert!(
+                !flag_drop_ok.load(Ordering::Acquire),
+                "PendingRing::drop must not quarantine a healthy signaled fence"
+            );
+        }
+    }
+}

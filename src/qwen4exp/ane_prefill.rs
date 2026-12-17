@@ -52,6 +52,10 @@ pub const QWEN4_ANE_DEFAULT_CHUNK_M: usize = 512;
 /// padding overhead on wide ANE spatial chunks and stay faster on GPU.
 pub const MATRIX_UNITS_DEFAULT_MIN_ROWS: usize = 256;
 
+/// Default minimum rows per microbatch when 2-microbatch GPU<->ANE prefill
+/// pipelining is enabled.
+pub const DEFAULT_PIPELINE_MIN_MB: usize = 512;
+
 /// Layers compiled in parallel per batch (bounds peak temporary F32 dequant +
 /// regroup buffers to ~512 MiB on 35B GDN layers while keeping load fast).
 const COMPILE_BATCH_LAYERS: usize = 2;
@@ -62,6 +66,121 @@ fn parse_bool_env(val: &str) -> Option<bool> {
         "0" | "false" | "off" | "no" => Some(false),
         _ => None,
     }
+}
+
+/// Planned token span for the next step of a pipelined ANE prefill loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefillStepPlan {
+    /// Run a single standard chunk of `m` tokens.
+    Single(usize),
+    /// Run two pipelined microbatches `(m_a, m_b)` totaling `m_a + m_b`
+    /// tokens, with each microbatch in `min_mb..=prefill_chunk`.
+    Pipelined { m_a: usize, m_b: usize },
+}
+
+/// Resolves whether 2-microbatch GPU<->ANE prefill pipelining is active and
+/// its per-microbatch row floor (`LILY_ANE_PIPELINE`).
+///
+/// Pipelining requires zero-copy `dmabuf_sync` interop and defaults to enabled
+/// whenever `dmabuf_sync` is active (further gated by loaded mixer projections
+/// in [`Qwen4AnePrefill::maybe_load`]); set `LILY_ANE_PIPELINE=0` to disable.
+pub fn resolve_pipeline_config(
+    env_pipeline: Option<&str>,
+    dmabuf_sync: bool,
+    min_rows: usize,
+) -> (bool, usize) {
+    let enabled = dmabuf_sync && env_pipeline.and_then(parse_bool_env).unwrap_or(true);
+    let min_mb = min_rows.max(DEFAULT_PIPELINE_MIN_MB);
+    (enabled, min_mb)
+}
+
+/// Pure predicate for whether `Qwen4AnePrefill::maybe_load` can activate
+/// 2-microbatch GPU<->ANE prefill pipelining: requires mixer projections to be
+/// enabled under [`resolve_prefill_config_with_default`] and pipelining enabled
+/// under [`resolve_pipeline_config`].
+pub fn pipeline_may_activate_for(
+    env_prefill: Option<&str>,
+    env_mixer: Option<&str>,
+    env_pipeline: Option<&str>,
+    dmabuf_sync: bool,
+    matrix_units: bool,
+) -> bool {
+    let auto_supported = !matrix_units && dmabuf_sync;
+    let Some(prefill_cfg) = resolve_prefill_config_with_default(
+        env_prefill,
+        env_mixer,
+        auto_supported,
+        AneQuant::Int8,
+    ) else {
+        return false;
+    };
+    if !prefill_cfg.enable_mixer {
+        return false;
+    }
+    resolve_pipeline_config(env_pipeline, dmabuf_sync, DEFAULT_PIPELINE_MIN_MB).0
+}
+
+/// Returns whether [`Qwen4AnePrefill::maybe_load`] can activate 2-microbatch
+/// GPU<->ANE prefill pipelining given the current environment and Borealis
+/// external interop capabilities. Used by GGUF memory planning to reserve
+/// pipeline scratch before sizing `max_ane_bytes`.
+pub(super) fn pipeline_may_activate(ctx: &MetalContext) -> bool {
+    let env_prefill = std::env::var("LILY_ANE_PREFILL").ok();
+    let env_mixer = std::env::var("LILY_ANE_PREFILL_MIXER").ok();
+    let env_pipeline = std::env::var("LILY_ANE_PIPELINE").ok();
+    let no_dmabuf = std::env::var("LILY_ANE_NO_DMABUF")
+        .ok()
+        .and_then(|v| parse_bool_env(&v))
+        .unwrap_or(false);
+    let vk_caps = ctx.external_interop_caps();
+    let dmabuf_sync = !no_dmabuf
+        && vk_caps.dma_buf
+        && vk_caps.queue_family_foreign
+        && vk_caps.sync_file_import
+        && vk_caps.sync_file_export;
+    pipeline_may_activate_for(
+        env_prefill.as_deref(),
+        env_mixer.as_deref(),
+        env_pipeline.as_deref(),
+        dmabuf_sync,
+        ctx.matrix_units(),
+    )
+}
+
+/// Plans the next prefill step for `remaining` tokens given the per-microbatch
+/// scratch capacity `prefill_chunk` and the minimum microbatch size `min_mb`.
+///
+/// - When `remaining >= 2 * prefill_chunk`, pairs two full `prefill_chunk`
+///   microbatches so large prompts (e.g. `4096p` at `LILY_PREFILL_CHUNK=2048`)
+///   keep full 128-row MoE tile occupancy on both microbatches.
+/// - When `2 * min_mb <= remaining < 2 * prefill_chunk`, splits `remaining`
+///   into balanced microbatches aligned to 64 rows where bounds permit (e.g.
+///   `3072 -> 1536 + 1536`, `2048 -> 1024 + 1024`).
+/// - Otherwise falls back to a single standard chunk `remaining.min(prefill_chunk)`.
+pub fn plan_ane_pipeline_step(
+    remaining: usize,
+    prefill_chunk: usize,
+    min_mb: usize,
+) -> PrefillStepPlan {
+    if prefill_chunk == 0 || min_mb == 0 || min_mb > prefill_chunk {
+        return PrefillStepPlan::Single(remaining.min(prefill_chunk));
+    }
+    let Some(min_pair) = min_mb.checked_mul(2) else {
+        return PrefillStepPlan::Single(remaining.min(prefill_chunk));
+    };
+    if remaining < min_pair {
+        return PrefillStepPlan::Single(remaining.min(prefill_chunk));
+    }
+    if remaining >= prefill_chunk.saturating_mul(2) {
+        return PrefillStepPlan::Pipelined { m_a: prefill_chunk, m_b: prefill_chunk };
+    }
+    let lo = min_mb.max(remaining.saturating_sub(prefill_chunk));
+    let hi = prefill_chunk.min(remaining.saturating_sub(min_mb));
+    let target = remaining / 2;
+    let aligned = (target.saturating_add(32) / 64).saturating_mul(64);
+    let m_a = if (lo..=hi).contains(&aligned) { aligned } else { target.clamp(lo, hi) };
+    let m_b = remaining - m_a;
+    PrefillStepPlan::Pipelined { m_a, m_b }
 }
 
 struct CompiledLayerHwx {
@@ -85,6 +204,8 @@ pub struct Qwen4AnePrefill {
     pub quant: AneQuant,
     pub dmabuf_sync: bool,
     pub shared_surfaces: bool,
+    pub pipeline_enabled: bool,
+    pub pipeline_min_mb: usize,
     matrix_units: bool,
     pub surface_bytes: u64,
     pub non_vulkan_bytes: u64,
@@ -99,6 +220,89 @@ pub struct Qwen4AnePrefill {
 pub struct SharedFfnState {
     row_off: usize,
     handle: Option<AneKickHandle>,
+}
+
+impl SharedFfnState {
+    /// Returns how many sub-chunks remain unlaunched after the currently
+    /// in-flight sub-chunk for a microbatch of `m` rows at `shared_chunk_m`.
+    pub fn remaining_kicks(&self, m: usize, shared_chunk_m: usize) -> usize {
+        let Some(prev_rows) = self.handle.as_ref().map(AneKickHandle::rows) else {
+            return 0;
+        };
+        let next_off = self.row_off.saturating_add(prev_rows);
+        if next_off >= m || shared_chunk_m == 0 {
+            0
+        } else {
+            (m - next_off).div_ceil(shared_chunk_m)
+        }
+    }
+
+    /// Whether advancing at a GPU MoE stage boundary with
+    /// `remaining_stages_incl_self` stage callbacks left avoids premature
+    /// waits on short early stages (such as `moe_group`) when fewer sub-chunks
+    /// remain than callbacks.
+    pub fn should_advance_at_stage(
+        &self,
+        m: usize,
+        shared_chunk_m: usize,
+        remaining_stages_incl_self: usize,
+    ) -> bool {
+        should_advance_stage(
+            self.remaining_kicks(m, shared_chunk_m),
+            remaining_stages_incl_self,
+        )
+    }
+}
+
+/// Pure stage-scheduling predicate shared by [`SharedFfnState`] and
+/// [`AneProjState`]: advances an in-flight multi-subchunk ANE op at a GPU
+/// stage boundary only when unlaunched sub-chunks remain and either this is
+/// the last stage callback before the final GPU stage or at least as many
+/// sub-chunks remain as callbacks left.
+pub fn should_advance_stage(
+    remaining_kicks: usize,
+    remaining_stages_incl_self: usize,
+) -> bool {
+    remaining_kicks > 0
+        && (remaining_stages_incl_self <= 1
+            || remaining_kicks >= remaining_stages_incl_self)
+}
+
+/// Tracks an in-flight multi-subchunk ANE mixer projection (`mixer_in` or
+/// `mixer_out`) across overlapping GPU stages in 2-microbatch pipelining.
+#[derive(Debug)]
+pub struct AneProjState {
+    row_off: usize,
+    total_rows: usize,
+    chunk_m: usize,
+    handle: Option<AneKickHandle>,
+}
+
+impl AneProjState {
+    /// Whether an ANE sub-chunk is currently in flight.
+    pub fn is_active(&self) -> bool {
+        self.handle.is_some()
+    }
+
+    /// Number of sub-chunks still unlaunched after the currently in-flight one.
+    pub fn remaining_kicks(&self) -> usize {
+        let Some(prev_rows) = self.handle.as_ref().map(AneKickHandle::rows) else {
+            return 0;
+        };
+        let next_off = self.row_off.saturating_add(prev_rows);
+        if next_off >= self.total_rows || self.chunk_m == 0 {
+            0
+        } else {
+            (self.total_rows - next_off).div_ceil(self.chunk_m)
+        }
+    }
+
+    /// Whether advancing at a GPU stage boundary with
+    /// `remaining_stages_incl_self` callbacks left avoids premature waits while
+    /// still launching all sub-chunks across the available GPU stages.
+    pub fn should_advance_at_stage(&self, remaining_stages_incl_self: usize) -> bool {
+        should_advance_stage(self.remaining_kicks(), remaining_stages_incl_self)
+    }
 }
 
 impl Qwen4AnePrefill {
@@ -244,6 +448,9 @@ impl Qwen4AnePrefill {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or_else(|| default_min_rows_for(ctx.matrix_units()));
+        let env_pipeline = std::env::var("LILY_ANE_PIPELINE").ok();
+        let (pipeline_enabled, pipeline_min_mb) =
+            resolve_pipeline_config(env_pipeline.as_deref(), dmabuf_sync, min_rows);
 
         let t0 = Instant::now();
         let chip = dev.chip_family;
@@ -740,12 +947,20 @@ impl Qwen4AnePrefill {
         }
 
         let shared_surfaces = mixer_pool.is_ready() || shared_pool.is_ready();
+        // 2-microbatch pipelining only pays off when ANE mixer projections are
+        // loaded (shared_ffn already overlaps GPU routed MoE within a single chunk).
+        let pipeline_enabled = pipeline_enabled && mixer_loaded_projs > 0;
         let mode_label = if dmabuf_sync { "dmabuf+sync_fd" } else { "mmap-in-place" };
         let surf_label = if shared_surfaces { " (shared pool)" } else { "" };
+        let pipe_label = if pipeline_enabled {
+            format!("on(min_mb={pipeline_min_mb})")
+        } else {
+            "off".to_owned()
+        };
         eprintln!(
             "qwen4 ane: loaded {mixer_loaded_layers}/{n_layer} mixer layers ({mixer_loaded_projs} projs) + \
              {shared_loaded_layers}/{n_layer} shared-expert subgraphs on {} ({}, {}, {}, chunk_m={}/{}, min_rows={}, \
-             hwx={:.0} MiB, surfaces={:.0} MiB{surf_label}, non_vk={:.0} MiB) in {:.2}s",
+             pipeline={}, hwx={:.0} MiB, surfaces={:.0} MiB{surf_label}, non_vk={:.0} MiB) in {:.2}s",
             dev.path.display(),
             dev.chip_name(),
             quant.name(),
@@ -753,6 +968,7 @@ impl Qwen4AnePrefill {
             chunk_m,
             shared_chunk_m,
             min_rows,
+            pipe_label,
             total_hwx_bytes as f64 / (1u64 << 20) as f64,
             total_surface_bytes as f64 / (1u64 << 20) as f64,
             total_non_vulkan_bytes as f64 / (1u64 << 20) as f64,
@@ -765,6 +981,8 @@ impl Qwen4AnePrefill {
             quant,
             dmabuf_sync,
             shared_surfaces,
+            pipeline_enabled,
+            pipeline_min_mb,
             matrix_units: ctx.matrix_units(),
             surface_bytes: total_surface_bytes,
             non_vulkan_bytes: total_non_vulkan_bytes,
@@ -789,6 +1007,11 @@ impl Qwen4AnePrefill {
         self.layers.get(il).and_then(|o| o.as_ref()).is_some_and(|c| {
             c.borrow().shared_ffn.as_ref().is_some_and(AneLinear::is_healthy)
         })
+    }
+
+    /// Whether at least one layer has a healthy ANE mixer projection loaded.
+    pub fn has_any_healthy_mixer(&self) -> bool {
+        (0..self.layers.len()).any(|il| self.has_mixer_in(il) || self.has_mixer_out(il))
     }
 
     /// Splits multi-subchunk dense mixer projections so ANE runs the bulk of
@@ -1110,6 +1333,495 @@ impl Qwen4AnePrefill {
         }
         Ok(pass)
     }
+
+    /// Two-phase non-blocking `mixer_in` kick for 2-microbatch GPU<->ANE
+    /// pipelining: launches the first `min(m, chunk_m)` rows on ANE and
+    /// immediately returns a fresh GPU pass so GPU work (e.g. the other
+    /// microbatch's GDN/Attn core or MoE) runs concurrently.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kick_mixer_in<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        il: usize,
+        input: &Tensor,
+        m: usize,
+    ) -> Result<(ComputePass<'a>, AneProjState)> {
+        ensure!(m > 0, "Qwen4 ANE kick_mixer_in called with m == 0");
+        let cell = self
+            .layers
+            .get(il)
+            .and_then(|o| o.as_ref())
+            .ok_or_else(|| anyhow!("layer {il} has no Qwen4 ANE layer loaded"))?;
+        let mut layer = cell.borrow_mut();
+        let proj = layer
+            .mixer_in
+            .as_mut()
+            .ok_or_else(|| anyhow!("layer {il} has no ANE mixer_in"))?;
+        let cm0 = m.min(self.chunk_m);
+        let in_c = proj.in_channels();
+        let in_view = input.view(0, &[cm0 * in_c])?;
+        let (next_pass, handle) =
+            proj.kick_bf16(ctx, pass, ring, begin_pass, &in_view, cm0)?;
+        Ok((
+            next_pass,
+            AneProjState {
+                row_off: 0,
+                total_rows: m,
+                chunk_m: self.chunk_m,
+                handle: Some(handle),
+            },
+        ))
+    }
+
+    /// Steps an in-flight `mixer_in` projection at a GPU stage boundary (such
+    /// as inside the preceding layer's `MoE(B)`): if unlaunched rows remain,
+    /// unpacks the completed sub-chunk into `outputs` and immediately kicks
+    /// the next sub-chunk on ANE.
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_mixer_in<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        mut pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        il: usize,
+        input: &Tensor,
+        m: usize,
+        outputs: &[(&Tensor, usize, usize)],
+        state: &mut AneProjState,
+    ) -> Result<ComputePass<'a>> {
+        let Some(prev_rows) = state.handle.as_ref().map(AneKickHandle::rows) else {
+            return Ok(pass);
+        };
+        let next_off = state.row_off + prev_rows;
+        if next_off >= m {
+            return Ok(pass);
+        }
+        let Some(handle) = state.handle.take() else {
+            return Ok(pass);
+        };
+        let cell = self
+            .layers
+            .get(il)
+            .and_then(|o| o.as_ref())
+            .ok_or_else(|| anyhow!("layer {il} has no Qwen4 ANE layer loaded"))?;
+        let mut layer = cell.borrow_mut();
+        let proj = layer
+            .mixer_in
+            .as_mut()
+            .ok_or_else(|| anyhow!("layer {il} has no ANE mixer_in"))?;
+        let in_c = proj.in_channels();
+        let out_views: Vec<(Tensor, usize, usize)> = outputs
+            .iter()
+            .map(|&(dst, ch_off, out_c)| {
+                Ok((
+                    dst.view(state.row_off * out_c, &[prev_rows * out_c])?,
+                    ch_off,
+                    out_c,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let out_refs: Vec<(&Tensor, usize, usize)> =
+            out_views.iter().map(|(t, co, oc)| (t, *co, *oc)).collect();
+        proj.finish_bf16_slices(ctx, &pass, &out_refs, handle)?;
+        if ring.max_in_flight() + 2 >= SEM_RING_SLOTS {
+            pass = retire_subchunk(ctx, pass, ring, &begin_pass, proj)?;
+        }
+        let cm = (m - next_off).min(self.chunk_m);
+        let in_view = input.view(next_off * in_c, &[cm * in_c])?;
+        let (next_pass, next_handle) =
+            proj.kick_bf16(ctx, pass, ring, begin_pass, &in_view, cm)?;
+        state.row_off = next_off;
+        state.handle = Some(next_handle);
+        Ok(next_pass)
+    }
+
+    /// Completes an in-flight `mixer_in` projection: runs `while_ane_runs`
+    /// (tiny GPU side projections like `in_proj_a`/`in_proj_b` or
+    /// `indexer.qk_proj`) overlapped with ANE, unpacks the in-flight sub-chunk
+    /// into `outputs`, and finishes any remaining unlaunched rows with
+    /// ANE/GPU row-slice overlap via [`remaining_ane_rows_for`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_mixer_in_with_gpu<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        mut pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        il: usize,
+        input: &Tensor,
+        m: usize,
+        outputs: &[(&Tensor, usize, usize)],
+        state: &mut AneProjState,
+        while_ane_runs: impl FnOnce(&ComputePass<'a>) -> Result<()>,
+        mut gpu_row_slice: impl FnMut(&ComputePass<'a>, usize, usize) -> Result<()>,
+    ) -> Result<ComputePass<'a>> {
+        ensure!(m > 0, "Qwen4 ANE finish_mixer_in called with m == 0");
+        let cell = self
+            .layers
+            .get(il)
+            .and_then(|o| o.as_ref())
+            .ok_or_else(|| anyhow!("layer {il} has no Qwen4 ANE layer loaded"))?;
+        let mut layer = cell.borrow_mut();
+        let proj = layer
+            .mixer_in
+            .as_mut()
+            .ok_or_else(|| anyhow!("layer {il} has no ANE mixer_in"))?;
+        let in_c = proj.in_channels();
+        let need_retire = ring.max_in_flight() + 2 >= SEM_RING_SLOTS;
+        let mut while_ane = Some(while_ane_runs);
+        let mut row_off = state.row_off;
+        let rem_ane_end;
+        let gpu_rem;
+        let mut gpu_done = 0usize;
+        if let Some(handle) = state.handle.take() {
+            let cm = handle.rows();
+            ensure!(
+                row_off + cm <= m,
+                "ANE mixer_in kick rows {}..{} exceed chunk rows {m}",
+                row_off,
+                row_off + cm
+            );
+            let next_off = row_off + cm;
+            let rem = m - next_off;
+            let rem_ane = remaining_ane_rows_for(
+                self.dmabuf_sync,
+                self.matrix_units,
+                self.chunk_m,
+                rem,
+            );
+            let rem_gpu = rem - rem_ane;
+            let out_views: Vec<(Tensor, usize, usize)> = outputs
+                .iter()
+                .map(|&(dst, ch_off, out_c)| {
+                    Ok((dst.view(row_off * out_c, &[cm * out_c])?, ch_off, out_c))
+                })
+                .collect::<Result<_>>()?;
+            let out_refs: Vec<(&Tensor, usize, usize)> =
+                out_views.iter().map(|(t, co, oc)| (t, *co, *oc)).collect();
+            if rem_ane == 0 {
+                if let Some(f) = while_ane.take() {
+                    f(&pass)?;
+                }
+                if rem_gpu > 0 {
+                    gpu_row_slice(&pass, next_off, rem_gpu)?;
+                }
+                proj.finish_bf16_slices(ctx, &pass, &out_refs, handle)?;
+                state.row_off = m;
+                return Ok(pass);
+            }
+            proj.finish_bf16_slices(ctx, &pass, &out_refs, handle)?;
+            row_off = next_off;
+            state.row_off = row_off;
+            rem_ane_end = row_off + rem_ane;
+            gpu_rem = rem_gpu;
+            if need_retire {
+                pass = retire_subchunk(ctx, pass, ring, &begin_pass, proj)?;
+            }
+        } else {
+            let rem = m.saturating_sub(row_off);
+            let rem_ane = remaining_ane_rows_for(
+                self.dmabuf_sync,
+                self.matrix_units,
+                self.chunk_m,
+                rem,
+            );
+            rem_ane_end = row_off + rem_ane;
+            gpu_rem = rem - rem_ane;
+            if rem_ane == 0 {
+                if let Some(f) = while_ane.take() {
+                    f(&pass)?;
+                }
+                if gpu_rem > 0 {
+                    gpu_row_slice(&pass, row_off, gpu_rem)?;
+                }
+                pass.memory_barrier()?;
+                state.row_off = m;
+                return Ok(pass);
+            }
+        }
+
+        let n_ane = (rem_ane_end - row_off).div_ceil(self.chunk_m);
+        let mut sub_idx = 0usize;
+        while row_off < rem_ane_end {
+            let cm = (rem_ane_end - row_off).min(self.chunk_m);
+            let in_view = input.view(row_off * in_c, &[cm * in_c])?;
+            let out_views: Vec<(Tensor, usize, usize)> = outputs
+                .iter()
+                .map(|&(dst, ch_off, out_c)| {
+                    Ok((dst.view(row_off * out_c, &[cm * out_c])?, ch_off, out_c))
+                })
+                .collect::<Result<_>>()?;
+            let out_refs: Vec<(&Tensor, usize, usize)> =
+                out_views.iter().map(|(t, co, oc)| (t, *co, *oc)).collect();
+            let cb = while_ane.take();
+            let left_subs = n_ane - sub_idx;
+            let rem_gpu_now = gpu_rem - gpu_done;
+            let slice_rows = if rem_gpu_now == 0 {
+                0
+            } else if left_subs == 1 {
+                rem_gpu_now
+            } else {
+                let raw = rem_gpu_now.div_ceil(left_subs);
+                raw.div_ceil(64).saturating_mul(64).min(rem_gpu_now)
+            };
+            let slice_start = rem_ane_end + gpu_done;
+            gpu_done += slice_rows;
+            pass = proj.run_bf16(
+                ctx,
+                pass,
+                ring,
+                &begin_pass,
+                &in_view,
+                cm,
+                &out_refs,
+                |p| {
+                    if let Some(f) = cb {
+                        f(p)?;
+                    }
+                    if slice_rows > 0 {
+                        gpu_row_slice(p, slice_start, slice_rows)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            row_off += cm;
+            sub_idx += 1;
+            if row_off < rem_ane_end && need_retire {
+                pass = retire_subchunk(ctx, pass, ring, &begin_pass, proj)?;
+            }
+        }
+        state.row_off = m;
+        Ok(pass)
+    }
+
+    /// Two-phase non-blocking `mixer_out` kick for 2-microbatch GPU<->ANE
+    /// pipelining: launches the first `min(m, chunk_m)` rows on ANE and
+    /// immediately returns a fresh GPU pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kick_mixer_out<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        il: usize,
+        input: &Tensor,
+        m: usize,
+    ) -> Result<(ComputePass<'a>, AneProjState)> {
+        ensure!(m > 0, "Qwen4 ANE kick_mixer_out called with m == 0");
+        let cell = self
+            .layers
+            .get(il)
+            .and_then(|o| o.as_ref())
+            .ok_or_else(|| anyhow!("layer {il} has no Qwen4 ANE layer loaded"))?;
+        let mut layer = cell.borrow_mut();
+        let proj = layer
+            .mixer_out
+            .as_mut()
+            .ok_or_else(|| anyhow!("layer {il} has no ANE mixer_out"))?;
+        let cm0 = m.min(self.chunk_m);
+        let in_c = proj.in_channels();
+        let in_view = input.view(0, &[cm0 * in_c])?;
+        let (next_pass, handle) =
+            proj.kick_bf16(ctx, pass, ring, begin_pass, &in_view, cm0)?;
+        Ok((
+            next_pass,
+            AneProjState {
+                row_off: 0,
+                total_rows: m,
+                chunk_m: self.chunk_m,
+                handle: Some(handle),
+            },
+        ))
+    }
+
+    /// Steps an in-flight `mixer_out` projection at a GPU stage boundary:
+    /// unpacks the completed sub-chunk into `output` and immediately kicks
+    /// the next sub-chunk on ANE if unlaunched rows remain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_mixer_out<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        mut pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        il: usize,
+        input: &Tensor,
+        output: &Tensor,
+        m: usize,
+        state: &mut AneProjState,
+    ) -> Result<ComputePass<'a>> {
+        let Some(prev_rows) = state.handle.as_ref().map(AneKickHandle::rows) else {
+            return Ok(pass);
+        };
+        let next_off = state.row_off + prev_rows;
+        if next_off >= m {
+            return Ok(pass);
+        }
+        let Some(handle) = state.handle.take() else {
+            return Ok(pass);
+        };
+        let cell = self
+            .layers
+            .get(il)
+            .and_then(|o| o.as_ref())
+            .ok_or_else(|| anyhow!("layer {il} has no Qwen4 ANE layer loaded"))?;
+        let mut layer = cell.borrow_mut();
+        let proj = layer
+            .mixer_out
+            .as_mut()
+            .ok_or_else(|| anyhow!("layer {il} has no ANE mixer_out"))?;
+        let in_c = proj.in_channels();
+        let out_c = proj.out_channels();
+        let out_view = output.view(state.row_off * out_c, &[prev_rows * out_c])?;
+        proj.finish_bf16(ctx, &pass, &out_view, handle)?;
+        if ring.max_in_flight() + 2 >= SEM_RING_SLOTS {
+            pass = retire_subchunk(ctx, pass, ring, &begin_pass, proj)?;
+        }
+        let cm = (m - next_off).min(self.chunk_m);
+        let in_view = input.view(next_off * in_c, &[cm * in_c])?;
+        let (next_pass, next_handle) =
+            proj.kick_bf16(ctx, pass, ring, begin_pass, &in_view, cm)?;
+        state.row_off = next_off;
+        state.handle = Some(next_handle);
+        Ok(next_pass)
+    }
+
+    /// Completes an in-flight `mixer_out` projection into `output`, splitting
+    /// any remaining unlaunched rows between ANE and GPU via
+    /// [`remaining_ane_rows_for`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_mixer_out_with_gpu<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        mut pass: ComputePass<'a>,
+        ring: &mut PendingRing<'a>,
+        begin_pass: impl Fn(&'a MetalContext) -> Result<ComputePass<'a>>,
+        il: usize,
+        input: &Tensor,
+        output: &Tensor,
+        m: usize,
+        state: &mut AneProjState,
+        mut gpu_row_slice: impl FnMut(&ComputePass<'a>, usize, usize) -> Result<()>,
+    ) -> Result<ComputePass<'a>> {
+        ensure!(m > 0, "Qwen4 ANE finish_mixer_out called with m == 0");
+        let cell = self
+            .layers
+            .get(il)
+            .and_then(|o| o.as_ref())
+            .ok_or_else(|| anyhow!("layer {il} has no Qwen4 ANE layer loaded"))?;
+        let mut layer = cell.borrow_mut();
+        let proj = layer
+            .mixer_out
+            .as_mut()
+            .ok_or_else(|| anyhow!("layer {il} has no ANE mixer_out"))?;
+        let in_c = proj.in_channels();
+        let out_c = proj.out_channels();
+        let need_retire = ring.max_in_flight() + 2 >= SEM_RING_SLOTS;
+        let mut row_off = state.row_off;
+        let rem_ane_end;
+        let gpu_rem;
+        let mut gpu_done = 0usize;
+        if let Some(handle) = state.handle.take() {
+            let cm = handle.rows();
+            ensure!(
+                row_off + cm <= m,
+                "ANE mixer_out kick rows {}..{} exceed chunk rows {m}",
+                row_off,
+                row_off + cm
+            );
+            let next_off = row_off + cm;
+            let rem = m - next_off;
+            let rem_ane = remaining_ane_rows_for(
+                self.dmabuf_sync,
+                self.matrix_units,
+                self.chunk_m,
+                rem,
+            );
+            let rem_gpu = rem - rem_ane;
+            let out_view = output.view(row_off * out_c, &[cm * out_c])?;
+            if rem_ane == 0 {
+                if rem_gpu > 0 {
+                    gpu_row_slice(&pass, next_off, rem_gpu)?;
+                }
+                proj.finish_bf16(ctx, &pass, &out_view, handle)?;
+                state.row_off = m;
+                return Ok(pass);
+            }
+            proj.finish_bf16(ctx, &pass, &out_view, handle)?;
+            row_off = next_off;
+            state.row_off = row_off;
+            rem_ane_end = row_off + rem_ane;
+            gpu_rem = rem_gpu;
+            if need_retire {
+                pass = retire_subchunk(ctx, pass, ring, &begin_pass, proj)?;
+            }
+        } else {
+            let rem = m.saturating_sub(row_off);
+            let rem_ane = remaining_ane_rows_for(
+                self.dmabuf_sync,
+                self.matrix_units,
+                self.chunk_m,
+                rem,
+            );
+            rem_ane_end = row_off + rem_ane;
+            gpu_rem = rem - rem_ane;
+            if rem_ane == 0 {
+                if gpu_rem > 0 {
+                    gpu_row_slice(&pass, row_off, gpu_rem)?;
+                    pass.memory_barrier()?;
+                }
+                state.row_off = m;
+                return Ok(pass);
+            }
+        }
+
+        let n_ane = (rem_ane_end - row_off).div_ceil(self.chunk_m);
+        let mut sub_idx = 0usize;
+        while row_off < rem_ane_end {
+            let cm = (rem_ane_end - row_off).min(self.chunk_m);
+            let in_view = input.view(row_off * in_c, &[cm * in_c])?;
+            let out_view = output.view(row_off * out_c, &[cm * out_c])?;
+            let left_subs = n_ane - sub_idx;
+            let rem_gpu_now = gpu_rem - gpu_done;
+            let slice_rows = if rem_gpu_now == 0 {
+                0
+            } else if left_subs == 1 {
+                rem_gpu_now
+            } else {
+                let raw = rem_gpu_now.div_ceil(left_subs);
+                raw.div_ceil(64).saturating_mul(64).min(rem_gpu_now)
+            };
+            let slice_start = rem_ane_end + gpu_done;
+            gpu_done += slice_rows;
+            pass = proj.run_bf16(
+                ctx,
+                pass,
+                ring,
+                &begin_pass,
+                &in_view,
+                cm,
+                &[(&out_view, 0, out_c)],
+                |p| {
+                    if slice_rows > 0 {
+                        gpu_row_slice(p, slice_start, slice_rows)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            row_off += cm;
+            sub_idx += 1;
+            if row_off < rem_ane_end && need_retire {
+                pass = retire_subchunk(ctx, pass, ring, &begin_pass, proj)?;
+            }
+        }
+        state.row_off = m;
+        Ok(pass)
+    }
 }
 
 /// Confirms all in-flight ANE completion fences and prior GPU passes *before*
@@ -1410,13 +2122,44 @@ fn compute_surface_pool_sizes(
     )
 }
 
+/// Splits the remaining unlaunched rows `rem` (`next_off..m`) of an in-flight
+/// pipelined mixer projection between ANE and GPU.
+///
+/// On matrix-unit GPUs with `dmabuf_sync`, a small 64-row-aligned tail
+/// (`64..=chunk_m / 2`, e.g. 320 rows left after a 704-row sub-chunk of a
+/// 1024-row microbatch) runs directly on the GPU concurrently with the
+/// in-flight ANE sub-chunk instead of paying a second padded ANE launch.
+/// Larger remainders delegate to [`mixer_ane_rows_for`].
+pub fn remaining_ane_rows_for(
+    dmabuf_sync: bool,
+    matrix_units: bool,
+    chunk_m: usize,
+    rem: usize,
+) -> usize {
+    if rem == 0 {
+        return 0;
+    }
+    if dmabuf_sync
+        && matrix_units
+        && chunk_m > 0
+        && rem >= 64
+        && rem <= chunk_m / 2
+        && rem.is_multiple_of(64)
+    {
+        return 0;
+    }
+    mixer_ane_rows_for(dmabuf_sync, matrix_units, chunk_m, rem)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        LazySharedPool, MATRIX_UNITS_DEFAULT_MIN_ROWS, QWEN4_ANE_DEFAULT_CHUNK_M,
-        build_layer_order, compute_surface_pool_sizes_from_dims, default_min_rows_for,
+        DEFAULT_PIPELINE_MIN_MB, LazySharedPool, MATRIX_UNITS_DEFAULT_MIN_ROWS,
+        PrefillStepPlan, QWEN4_ANE_DEFAULT_CHUNK_M, build_layer_order,
+        compute_surface_pool_sizes_from_dims, default_min_rows_for,
         effective_max_ane_bytes, first_projection_peak_bytes, mixer_ane_rows_for,
-        resolve_shared_chunk_m,
+        plan_ane_pipeline_step, remaining_ane_rows_for, resolve_pipeline_config,
+        resolve_shared_chunk_m, should_advance_stage,
     };
     use crate::ane_ffn::{
         AneQuant, DEFAULT_MIN_ROWS, estimate_gated_ffn_resident_bytes_for,
@@ -1744,5 +2487,158 @@ mod tests {
             shared_pool.pending_bytes(),
         );
         assert_eq!(shared_only_peak, shared_first_peak + shared_pool.pending_bytes());
+    }
+
+    #[test]
+    fn resolve_pipeline_config_gates_on_dmabuf_and_env() {
+        // Defaults to enabled when dmabuf_sync is active.
+        assert_eq!(
+            resolve_pipeline_config(None, true, 256),
+            (true, DEFAULT_PIPELINE_MIN_MB)
+        );
+        // Requires dmabuf_sync: mmap-in-place never pipelines.
+        assert_eq!(
+            resolve_pipeline_config(None, false, 256),
+            (false, DEFAULT_PIPELINE_MIN_MB)
+        );
+        assert_eq!(
+            resolve_pipeline_config(Some("1"), false, 256),
+            (false, DEFAULT_PIPELINE_MIN_MB)
+        );
+        // Explicit LILY_ANE_PIPELINE=0 / off disables pipelining.
+        assert_eq!(
+            resolve_pipeline_config(Some("0"), true, 256),
+            (false, DEFAULT_PIPELINE_MIN_MB)
+        );
+        assert_eq!(
+            resolve_pipeline_config(Some("off"), true, 256),
+            (false, DEFAULT_PIPELINE_MIN_MB)
+        );
+        assert_eq!(
+            resolve_pipeline_config(Some("on"), true, 256),
+            (true, DEFAULT_PIPELINE_MIN_MB)
+        );
+        // Inherits min_rows when larger than DEFAULT_PIPELINE_MIN_MB.
+        assert_eq!(resolve_pipeline_config(None, true, 768), (true, 768));
+    }
+
+    #[test]
+    fn pipeline_may_activate_for_matches_prefill_and_pipeline_gates() {
+        use super::pipeline_may_activate_for;
+
+        // Auto-enabled on non-matrix-unit GPU with dmabuf_sync.
+        assert!(pipeline_may_activate_for(None, None, None, true, false));
+        // Auto-disabled on matrix-unit GPU unless explicitly requested with mixer.
+        assert!(!pipeline_may_activate_for(None, None, None, true, true));
+        assert!(pipeline_may_activate_for(Some("all"), None, None, true, true));
+        // Shared-only mode (no mixer) never pipelines.
+        assert!(!pipeline_may_activate_for(Some("int8"), None, None, true, false));
+        assert!(!pipeline_may_activate_for(None, Some("0"), None, true, false));
+        assert!(!pipeline_may_activate_for(Some("all"), Some("0"), None, true, false));
+        // Explicit ANE or pipeline disable turns off pipeline reserve.
+        assert!(!pipeline_may_activate_for(Some("0"), None, None, true, false));
+        assert!(!pipeline_may_activate_for(None, None, Some("0"), true, false));
+        assert!(!pipeline_may_activate_for(Some("all"), None, Some("off"), true, false));
+        // Requires dmabuf_sync.
+        assert!(!pipeline_may_activate_for(None, None, None, false, false));
+        assert!(!pipeline_may_activate_for(Some("all"), None, Some("1"), false, false));
+    }
+
+    #[test]
+    fn plan_ane_pipeline_step_balances_and_preserves_r128_pairs() {
+        // 4096p with LILY_PREFILL_CHUNK=2048 pairs two full 2048 microbatches
+        // so both hit 128-row MoE tiles (m >= 1536).
+        assert_eq!(
+            plan_ane_pipeline_step(4096, 2048, 512),
+            PrefillStepPlan::Pipelined { m_a: 2048, m_b: 2048 }
+        );
+        assert_eq!(
+            plan_ane_pipeline_step(8192, 2048, 512),
+            PrefillStepPlan::Pipelined { m_a: 2048, m_b: 2048 }
+        );
+        // 3072p splits evenly into 1536 + 1536 (both hit r128 tiles).
+        assert_eq!(
+            plan_ane_pipeline_step(3072, 2048, 512),
+            PrefillStepPlan::Pipelined { m_a: 1536, m_b: 1536 }
+        );
+        assert_eq!(
+            plan_ane_pipeline_step(3072, 2048, 1536),
+            PrefillStepPlan::Pipelined { m_a: 1536, m_b: 1536 }
+        );
+        // 2048p splits into 1024 + 1024 at min_mb=512, stays single at min_mb=1536.
+        assert_eq!(
+            plan_ane_pipeline_step(2048, 2048, 512),
+            PrefillStepPlan::Pipelined { m_a: 1024, m_b: 1024 }
+        );
+        assert_eq!(
+            plan_ane_pipeline_step(2048, 2048, 1536),
+            PrefillStepPlan::Single(2048)
+        );
+        // Odd and boundary counts always satisfy min_mb <= m_a, m_b <= prefill_chunk
+        // and m_a + m_b == remaining when < 2 * prefill_chunk.
+        for rem in 1024..=4096 {
+            let plan = plan_ane_pipeline_step(rem, 2048, 512);
+            match plan {
+                PrefillStepPlan::Pipelined { m_a, m_b } => {
+                    assert!((512..=2048).contains(&m_a), "rem={rem} m_a={m_a}");
+                    assert!((512..=2048).contains(&m_b), "rem={rem} m_b={m_b}");
+                    assert_eq!(m_a + m_b, rem, "rem={rem}");
+                }
+                PrefillStepPlan::Single(_) => {
+                    panic!("expected pipelined for rem={rem}")
+                }
+            }
+        }
+        // Below 2 * min_mb falls back to Single.
+        assert_eq!(
+            plan_ane_pipeline_step(1023, 2048, 512),
+            PrefillStepPlan::Single(1023)
+        );
+        assert_eq!(
+            plan_ane_pipeline_step(512, 2048, 512),
+            PrefillStepPlan::Single(512)
+        );
+        // Invalid min_mb > prefill_chunk falls back safely to Single.
+        assert_eq!(
+            plan_ane_pipeline_step(4096, 1024, 1536),
+            PrefillStepPlan::Single(1024)
+        );
+    }
+
+    #[test]
+    fn should_advance_stage_skips_early_wait_when_fewer_kicks_remain() {
+        // 0 remaining kicks: never advance.
+        assert!(!should_advance_stage(0, 2));
+        assert!(!should_advance_stage(0, 1));
+        // 1 remaining kick on 2-stage matrix-unit MoE: skip stage 0 (rem_stages=2),
+        // advance at stage 1 (rem_stages=1, after moe_gate_up).
+        assert!(!should_advance_stage(1, 2));
+        assert!(should_advance_stage(1, 1));
+        // 2 remaining kicks on 2-stage MoE: advance at both stage 0 and stage 1.
+        assert!(should_advance_stage(2, 2));
+        assert!(should_advance_stage(2, 1));
+        // 2 remaining kicks on 3-stage G16 MoE: skip stage 0 (rem_stages=3),
+        // advance at stage 1 (rem_stages=2) and stage 2 (rem_stages=1).
+        assert!(!should_advance_stage(2, 3));
+        assert!(should_advance_stage(2, 2));
+        assert!(should_advance_stage(2, 1));
+    }
+
+    #[test]
+    fn remaining_ane_rows_offloads_small_aligned_tails_on_matrix_units() {
+        // Zero remainder -> 0.
+        assert_eq!(remaining_ane_rows_for(true, true, 704, 0), 0);
+        // 1024 microbatch after 704 sub-chunk leaves 320 <= 352 (64-aligned) -> all GPU!
+        assert_eq!(remaining_ane_rows_for(true, true, 704, 320), 0);
+        // 1536 microbatch after 704 sub-chunk leaves 832 -> 704 ANE + 128 GPU.
+        assert_eq!(remaining_ane_rows_for(true, true, 704, 832), 704);
+        // 2048 microbatch after 704 sub-chunk leaves 1344 -> 704 ANE + 640 GPU.
+        assert_eq!(remaining_ane_rows_for(true, true, 704, 1344), 704);
+        // 1536 microbatch with chunk_m=1024 leaves 512 <= 512 -> all GPU.
+        assert_eq!(remaining_ane_rows_for(true, true, 1024, 512), 0);
+        // Non-matrix-unit GPUs keep small tails on ANE.
+        assert_eq!(remaining_ane_rows_for(true, false, 704, 320), 320);
+        // Non-dmabuf keeps everything on ANE.
+        assert_eq!(remaining_ane_rows_for(false, true, 704, 320), 320);
     }
 }

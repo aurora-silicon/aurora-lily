@@ -35,8 +35,7 @@ use rayon::prelude::*;
 
 use crate::ane::{
     AneH16Program, AneH16SharedSurface, AneSurfaceMapping, DRM_ANE_ABI_V3,
-    dup_fd_cloexec, hwx_surface_descs, probe_devices, sync_file_is_signaled,
-    sync_file_wait_and_check,
+    dup_fd_cloexec, hwx_surface_descs, probe_devices, sync_file_wait_and_check,
 };
 use crate::ane_hwx::{
     AneTarget, WeightMatrix, compile_geglu_ffn, compile_gelu_mlp, compile_linear_fp16,
@@ -329,19 +328,25 @@ struct TrackedAneFence {
     quarantine: Arc<AtomicBool>,
 }
 
-fn drain_ane_fence(entry: TrackedAneFence) -> Result<()> {
-    match sync_file_wait_and_check(&entry.fd, ANE_SYNC_WAIT_MS) {
+fn drain_ane_fence_with(
+    entry: TrackedAneFence,
+    wait_fn: impl FnOnce(&OwnedFd) -> Result<()>,
+) -> Result<()> {
+    match wait_fn(&entry.fd) {
         Ok(()) => Ok(()),
         Err(e) => {
-            // If the kernel fence has not actually signaled (e.g. poll timeout
-            // or wait error), the ANE job may still be accessing this program's
-            // surfaces; quarantine them so they are never reused.
-            if !sync_file_is_signaled(&entry.fd) {
-                entry.quarantine.store(true, Ordering::Release);
-            }
+            // Any failure draining the kernel fence — poll timeout, wait error,
+            // or a negative error status signaled by ANE — leaves the program
+            // or shared pool's surfaces/semaphores suspect; quarantine them so
+            // future requests fall back to GPU cleanly.
+            entry.quarantine.store(true, Ordering::Release);
             Err(e)
         }
     }
+}
+
+fn drain_ane_fence(entry: TrackedAneFence) -> Result<()> {
+    drain_ane_fence_with(entry, |fd| sync_file_wait_and_check(fd, ANE_SYNC_WAIT_MS))
 }
 
 /// Bounded ring of asynchronous [`PendingPass`] handles and duplicated ANE
@@ -398,13 +403,24 @@ impl<'a> PendingRing<'a> {
     pub fn push(&mut self, pending: PendingPass<'a>) -> Result<()> {
         self.in_flight.push_back(pending);
         while self.in_flight.len() > self.max_in_flight {
+            let mut popped_quarantine = None;
             if self.ane_fences.len() > self.max_in_flight
                 && let Some(entry) = self.ane_fences.pop_front()
             {
-                drain_ane_fence(entry)?;
+                let q = entry.quarantine.clone();
+                if let Err(e) = drain_ane_fence(entry) {
+                    q.store(true, Ordering::Release);
+                    return Err(e);
+                }
+                popped_quarantine = Some(q);
             }
-            if let Some(oldest) = self.in_flight.pop_front() {
-                oldest.wait()?;
+            if let Some(oldest) = self.in_flight.pop_front()
+                && let Err(e) = oldest.wait()
+            {
+                if let Some(q) = popped_quarantine {
+                    q.store(true, Ordering::Release);
+                }
+                return Err(e);
             }
         }
         Ok(())
@@ -414,21 +430,9 @@ impl<'a> PendingRing<'a> {
     /// allowing safe reuse of per-program external semaphores across chunks.
     pub fn drain(&mut self) -> Result<()> {
         let mut first_err: Option<anyhow::Error> = None;
-        let mut drained_flags: Vec<Arc<AtomicBool>> =
-            Vec::with_capacity(self.ane_fences.len());
         while let Some(entry) = self.ane_fences.pop_front() {
-            drained_flags.push(entry.quarantine.clone());
             if let Err(e) = drain_ane_fence(entry) {
                 first_err.get_or_insert(e);
-            }
-        }
-        if first_err.is_some() {
-            // An unsubmitted dependent GPU pass will be dropped without
-            // consuming its imported ANE wait semaphore; quarantine every
-            // projection in the failing batch so no unconsumed payload is
-            // reused on a later request.
-            for flag in drained_flags {
-                flag.store(true, Ordering::Release);
             }
         }
         while let Some(p) = self.in_flight.pop_front() {
@@ -452,8 +456,13 @@ impl<'a> PendingRing<'a> {
 
 impl Drop for PendingRing<'_> {
     fn drop(&mut self) {
-        // Ensure any remaining accepted ANE jobs finish (or quarantine their
-        // surfaces if unconfirmed) before returning on an error path.
+        // Drain every remaining tracked ANE fence before dropping in-flight GPU
+        // passes so a stalled ANE job trips `ANE_SYNC_WAIT_MS` and quarantines
+        // its program/pool instead of hanging GPU waits. Unsubmitted
+        // `wait_external_semaphore` passes and unconsumed `AneKickHandle`s are
+        // guarded by `ComputePass::on_abandon` and `AneKickHandle::drop`, so
+        // healthy already-submitted fences stay unquarantined on unrelated
+        // error unwinds; only fences that fail to drain are quarantined.
         while let Some(entry) = self.ane_fences.pop_front() {
             let _ = drain_ane_fence(entry);
         }
@@ -614,18 +623,89 @@ enum AneLinearBackend {
     MmapInPlace { in_map: AneSurfaceMapping, out_map: AneSurfaceMapping },
 }
 
-/// Launch handle returned by [`AneLinear::kick_bf16`] and consumed by
-/// [`AneLinear::finish_bf16`], pinning the active row count and semaphore slot
+/// RAII guard for an imported `sem_ane_to_gpu` `SYNC_FILE` payload whose
+/// matching `wait_external_semaphore` has not yet been transferred onto a
+/// GPU [`ComputePass`]. Dropping it before [`Self::transfer_to_pass`] or
+/// [`Self::into_flag`] quarantines the program/pool so an unconsumed payload
+/// is never reused on a later request.
+#[must_use]
+struct QuarantineGuard(Option<Arc<AtomicBool>>);
+
+impl QuarantineGuard {
+    fn new(flag: &Arc<AtomicBool>) -> Self {
+        Self(Some(flag.clone()))
+    }
+
+    fn into_flag(mut self) -> Option<Arc<AtomicBool>> {
+        self.0.take()
+    }
+
+    /// Transfers quarantine responsibility onto `pass`: disarms this guard and
+    /// registers an [`ComputePass::on_abandon`] hook that quarantines the
+    /// program/pool if `pass` is dropped unsubmitted or if `vkQueueSubmit`
+    /// fails. Once `vkQueueSubmit` succeeds (consuming the imported
+    /// `SYNC_FILE` payload), the pass disarms the hook.
+    fn transfer_to_pass(mut self, pass: &ComputePass<'_>) {
+        if let Some(q) = self.0.take() {
+            pass.on_abandon(move || {
+                q.store(true, Ordering::Release);
+            });
+        }
+    }
+}
+
+impl Drop for QuarantineGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Launch handle returned by [`AneLinear::kick_bf16`] / [`AneLinear::kick_f32`]
+/// and consumed by [`AneLinear::finish_bf16`] / [`AneLinear::finish_bf16_slices`]
+/// / [`AneLinear::finish_f32`], pinning the active row count and semaphore slot
 /// so phase 2 always unpacks the exact rows launched in phase 1.
+///
+/// In `DmaBufSync` mode, carries the program/pool's shared quarantine flag and
+/// sets it on [`Drop`] if dropped before `finish_*` transfers responsibility
+/// onto the waiting GPU [`ComputePass`] via [`ComputePass::on_abandon`],
+/// preventing an unconsumed imported `sync_file` payload from being reused on
+/// a later request.
 #[derive(Debug)]
 pub struct AneKickHandle {
     m: usize,
     sem_slot: usize,
+    quarantine: Option<Arc<AtomicBool>>,
 }
 
 impl AneKickHandle {
     pub fn rows(&self) -> usize {
         self.m
+    }
+
+    fn disarm(&mut self) {
+        self.quarantine = None;
+    }
+
+    /// Disarms this handle and transfers its quarantine flag onto `pass`'s
+    /// [`ComputePass::on_abandon`] hooks so the program/pool is quarantined if
+    /// `pass` is dropped unsubmitted or `vkQueueSubmit` fails, and stays
+    /// healthy once submission consumes the imported `SYNC_FILE` payload.
+    fn transfer_to_pass(&mut self, pass: &ComputePass<'_>) {
+        if let Some(q) = self.quarantine.take() {
+            pass.on_abandon(move || {
+                q.store(true, Ordering::Release);
+            });
+        }
+    }
+}
+
+impl Drop for AneKickHandle {
+    fn drop(&mut self) {
+        if let Some(flag) = self.quarantine.take() {
+            flag.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -635,7 +715,9 @@ impl AneKickHandle {
 /// failure before the completion fence is imported leaves the external
 /// semaphore and surface ownership state uncertain: quarantines `quarantined`
 /// (which covers every program sharing a surface pair) and retains `pending` in
-/// `ring` so future requests route back to GPU cleanly.
+/// `ring` so future requests route back to GPU cleanly. On success, returns a
+/// [`QuarantineGuard`] that remains armed until transferred to the waiting GPU
+/// [`ComputePass`] (or handed off into an [`AneKickHandle`]).
 fn handoff_ane_sync<'a>(
     prog: &AneH16Program,
     pending: PendingPass<'a>,
@@ -644,8 +726,8 @@ fn handoff_ane_sync<'a>(
     ring: &mut PendingRing<'a>,
     quarantined: &Arc<AtomicBool>,
     label: &str,
-) -> Result<()> {
-    let handoff = (|| -> Result<()> {
+) -> Result<QuarantineGuard> {
+    let handoff = (|| -> Result<QuarantineGuard> {
         pending.wait_submitted()?;
         let in_fd = sem_gpu_to_ane.export_sync_file()?;
         let out_fd = prog
@@ -653,14 +735,18 @@ fn handoff_ane_sync<'a>(
             .ok_or_else(|| anyhow!("H16_EXEC_SYNC ({label}) returned no out_fence"))?;
         let out_fd = ring.track_and_split_ane_fence(out_fd, quarantined.clone())?;
         sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
-        Ok(())
+        Ok(QuarantineGuard::new(quarantined))
     })();
-    if let Err(e) = handoff {
-        quarantined.store(true, Ordering::Release);
-        let _ = ring.push(pending);
-        return Err(e);
-    }
-    ring.push(pending)
+    let guard = match handoff {
+        Ok(guard) => guard,
+        Err(e) => {
+            quarantined.store(true, Ordering::Release);
+            let _ = ring.push(pending);
+            return Err(e);
+        }
+    };
+    ring.push(pending)?;
+    Ok(guard)
 }
 
 /// Clamps finite BF16 outliers and infinities to FP16 max (`±65504.0`) while
@@ -997,7 +1083,7 @@ impl AneLinear {
                 pass.signal_external_semaphore(first_sem_in)?;
                 let pending1 = pass.commit()?;
                 first_in_foreign.store(true, Ordering::Release);
-                handoff_ane_sync(
+                let first_guard = handoff_ane_sync(
                     &first.prog,
                     pending1,
                     first_sem_in,
@@ -1010,6 +1096,7 @@ impl AneLinear {
                 let mid = ctx.begin()?;
                 mid.set_short();
                 mid.wait_external_semaphore(first_sem_out)?;
+                first_guard.transfer_to_pass(&mid);
                 mid.external_buffer_acquire(first_out)?;
                 if second_in_foreign.load(Ordering::Acquire) {
                     mid.external_buffer_acquire(second_in)?;
@@ -1029,7 +1116,7 @@ impl AneLinear {
                 mid.signal_external_semaphore(second_sem_in)?;
                 let pending2 = mid.commit()?;
                 second_in_foreign.store(true, Ordering::Release);
-                handoff_ane_sync(
+                let second_guard = handoff_ane_sync(
                     &second.prog,
                     pending2,
                     second_sem_in,
@@ -1041,6 +1128,7 @@ impl AneLinear {
 
                 let next = begin_pass(ctx)?;
                 next.wait_external_semaphore(second_sem_out)?;
+                second_guard.transfer_to_pass(&next);
                 next.external_buffer_acquire(second_out)?;
                 ane_k::unpack_f16_to_f32(
                     ctx,
@@ -1156,7 +1244,7 @@ impl AneLinear {
                 pass.signal_external_semaphore(sem_gpu_to_ane)?;
                 let pending = pass.commit()?;
                 in_foreign.store(true, Ordering::Release);
-                handoff_ane_sync(
+                let guard = handoff_ane_sync(
                     &self.prog,
                     pending,
                     sem_gpu_to_ane,
@@ -1169,6 +1257,7 @@ impl AneLinear {
                 let next = begin_pass(ctx)?;
                 while_ane_runs(&next)?;
                 next.wait_external_semaphore(sem_ane_to_gpu)?;
+                guard.transfer_to_pass(&next);
                 next.external_buffer_acquire(out_gpu)?;
                 for &(dst, ch_off, out_c) in outputs {
                     ane_k::unpack_f16_to_f32(
@@ -1286,7 +1375,7 @@ impl AneLinear {
                 pass.signal_external_semaphore(sem_gpu_to_ane)?;
                 let pending = pass.commit()?;
                 in_foreign.store(true, Ordering::Release);
-                handoff_ane_sync(
+                let guard = handoff_ane_sync(
                     &self.prog,
                     pending,
                     sem_gpu_to_ane,
@@ -1299,6 +1388,7 @@ impl AneLinear {
                 let next = begin_pass(ctx)?;
                 while_ane_runs(&next)?;
                 next.wait_external_semaphore(sem_ane_to_gpu)?;
+                guard.transfer_to_pass(&next);
                 next.external_buffer_acquire(out_gpu)?;
                 for &(dst, ch_off, out_c) in outputs {
                     ane_k::unpack_f16_to_bf16(
@@ -1408,7 +1498,7 @@ impl AneLinear {
                 pass.signal_external_semaphore(sem_gpu_to_ane)?;
                 let pending = pass.commit()?;
                 in_foreign.store(true, Ordering::Release);
-                handoff_ane_sync(
+                let guard = handoff_ane_sync(
                     &self.prog,
                     pending,
                     sem_gpu_to_ane,
@@ -1417,7 +1507,12 @@ impl AneLinear {
                     &self.quarantined,
                     "kick bf16",
                 )?;
-                Ok((begin_pass(ctx)?, AneKickHandle { m, sem_slot }))
+                let handle = AneKickHandle {
+                    m,
+                    sem_slot,
+                    quarantine: guard.into_flag(),
+                };
+                Ok((begin_pass(ctx)?, handle))
             }
             AneLinearBackend::MmapInPlace { in_map, .. } => {
                 pass.commit_wait()?;
@@ -1438,7 +1533,7 @@ impl AneLinear {
                     unsafe { in_map.as_mut_slice()? },
                 )?;
                 self.prog.exec_in_place()?;
-                Ok((begin_pass(ctx)?, AneKickHandle { m, sem_slot: 0 }))
+                Ok((begin_pass(ctx)?, AneKickHandle { m, sem_slot: 0, quarantine: None }))
             }
         }
     }
@@ -1453,6 +1548,21 @@ impl AneLinear {
         dst: &Tensor,
         handle: AneKickHandle,
     ) -> Result<()> {
+        let out_c = self.out_channels;
+        self.finish_bf16_slices(ctx, pass, &[(dst, 0, out_c)], handle)
+    }
+
+    /// Two-phase BF16 ANE launch (phase 2, multi-slice unpack): consumes the
+    /// [`AneKickHandle`] from [`Self::kick_bf16`], waits for the ANE
+    /// completion fence, and unpacks each `(dst, ch_off, out_c)` channel slice
+    /// into row-major BF16 tensors.
+    pub fn finish_bf16_slices(
+        &mut self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        outputs: &[(&Tensor, usize, usize)],
+        mut handle: AneKickHandle,
+    ) -> Result<()> {
         let m = handle.m;
         let sem_slot = handle.sem_slot;
         ensure!(
@@ -1460,49 +1570,68 @@ impl AneLinear {
             "ANE BF16 finish rows {m} outside compiled 1..={}",
             self.chunk_m
         );
-        ensure!(dst.dtype() == DType::BF16, "ANE BF16 finish expects BF16 dst");
-        let need_out =
-            m.checked_mul(self.out_channels).context("ANE BF16 output overflow")?;
-        ensure!(
-            dst.numel() >= need_out,
-            "ANE BF16 finish dst has {} elems, need {need_out}",
-            dst.numel()
-        );
+        for &(dst, ch_off, out_c) in outputs {
+            ensure!(out_c > 0, "ANE BF16 finish slice must have out_c > 0");
+            ensure!(dst.dtype() == DType::BF16, "ANE BF16 finish expects BF16 dst");
+            let end_c = ch_off
+                .checked_add(out_c)
+                .context("ANE BF16 unpack channel slice overflow")?;
+            ensure!(
+                end_c <= self.out_channels,
+                "ANE BF16 unpack slice {ch_off}..{end_c} exceeds out_channels {}",
+                self.out_channels
+            );
+            let need_out = m.checked_mul(out_c).context("ANE BF16 output overflow")?;
+            ensure!(
+                dst.numel() >= need_out,
+                "ANE BF16 finish dst has {} elems, need {need_out}",
+                dst.numel()
+            );
+        }
         self.ensure_healthy()?;
         match &mut self.backend {
             AneLinearBackend::DmaBufSync { out_gpu, sems, .. } => {
                 let (_, sem_ane_to_gpu) = sems.pair(sem_slot);
                 pass.wait_external_semaphore(sem_ane_to_gpu)?;
+                handle.transfer_to_pass(pass);
                 pass.external_buffer_acquire(out_gpu)?;
-                ane_k::unpack_f16_to_bf16(
-                    ctx,
-                    pass,
-                    out_gpu,
-                    self.out_stride,
-                    0,
-                    dst,
-                    m,
-                    self.out_channels,
-                )?;
+                for &(dst, ch_off, out_c) in outputs {
+                    ane_k::unpack_f16_to_bf16(
+                        ctx,
+                        pass,
+                        out_gpu,
+                        self.out_stride,
+                        ch_off,
+                        dst,
+                        m,
+                        out_c,
+                    )?;
+                }
                 pass.external_buffer_release(out_gpu)?;
                 pass.memory_barrier()
             }
             AneLinearBackend::MmapInPlace { out_map, .. } => {
-                let mut dst_f32 = vec![0.0f32; need_out];
-                // SAFETY: `exec_in_place` already completed in `kick_bf16`.
-                unpack_fp16_surface_slice_to_f32(
-                    unsafe { out_map.as_slice() },
-                    self.out_stride,
-                    0,
-                    m,
-                    self.out_channels,
-                    &mut dst_f32,
-                )?;
-                let out_bf16: Vec<u16> = dst_f32
-                    .iter()
-                    .map(|&v| half::bf16::from_f32(v).to_bits())
-                    .collect();
-                dst.view(0, &[need_out])?.write_bytes(bytemuck::cast_slice(&out_bf16))
+                handle.disarm();
+                for &(dst, ch_off, out_c) in outputs {
+                    let need_out = m * out_c;
+                    let mut dst_f32 = vec![0.0f32; need_out];
+                    // SAFETY: `exec_in_place` already completed in `kick_bf16`.
+                    unpack_fp16_surface_slice_to_f32(
+                        unsafe { out_map.as_slice() },
+                        self.out_stride,
+                        ch_off,
+                        m,
+                        out_c,
+                        &mut dst_f32,
+                    )?;
+                    let out_bf16: Vec<u16> = dst_f32
+                        .iter()
+                        .map(|&v| half::bf16::from_f32(v).to_bits())
+                        .collect();
+                    dst.view(0, &[need_out])?
+                        .write_bytes(bytemuck::cast_slice(&out_bf16))?;
+                }
+                pass.memory_barrier()
             }
         }
     }
@@ -1555,7 +1684,7 @@ impl AneLinear {
                 pass.signal_external_semaphore(sem_gpu_to_ane)?;
                 let pending = pass.commit()?;
                 in_foreign.store(true, Ordering::Release);
-                handoff_ane_sync(
+                let guard = handoff_ane_sync(
                     &self.prog,
                     pending,
                     sem_gpu_to_ane,
@@ -1564,7 +1693,12 @@ impl AneLinear {
                     &self.quarantined,
                     "kick f32",
                 )?;
-                Ok((begin_pass(ctx)?, AneKickHandle { m, sem_slot }))
+                let handle = AneKickHandle {
+                    m,
+                    sem_slot,
+                    quarantine: guard.into_flag(),
+                };
+                Ok((begin_pass(ctx)?, handle))
             }
             AneLinearBackend::MmapInPlace { in_map, .. } => {
                 pass.commit_wait()?;
@@ -1578,7 +1712,7 @@ impl AneLinear {
                     unsafe { in_map.as_mut_slice()? },
                 )?;
                 self.prog.exec_in_place()?;
-                Ok((begin_pass(ctx)?, AneKickHandle { m, sem_slot: 0 }))
+                Ok((begin_pass(ctx)?, AneKickHandle { m, sem_slot: 0, quarantine: None }))
             }
         }
     }
@@ -1603,7 +1737,7 @@ impl AneLinear {
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
         outputs: &[(&Tensor, usize, usize)],
-        handle: AneKickHandle,
+        mut handle: AneKickHandle,
     ) -> Result<()> {
         let m = handle.m;
         ensure!(
@@ -1627,6 +1761,7 @@ impl AneLinear {
             AneLinearBackend::DmaBufSync { out_gpu, sems, .. } => {
                 let (_, sem_ane_to_gpu) = sems.pair(handle.sem_slot);
                 pass.wait_external_semaphore(sem_ane_to_gpu)?;
+                handle.transfer_to_pass(pass);
                 pass.external_buffer_acquire(out_gpu)?;
                 for &(dst, offset, width) in outputs {
                     ane_k::unpack_f16_to_f32(
@@ -1644,6 +1779,7 @@ impl AneLinear {
                 pass.memory_barrier()
             }
             AneLinearBackend::MmapInPlace { out_map, .. } => {
+                handle.disarm();
                 for &(dst, offset, width) in outputs {
                     let mut dst_f32 = vec![0.0f32; m * width];
                     // SAFETY: `exec_in_place` completed before reading output.
@@ -1726,7 +1862,7 @@ impl AneLinear {
                     pass.signal_external_semaphore(sem_gpu_to_ane)?;
                     let pending = pass.commit()?;
                     in_foreign.store(true, Ordering::Release);
-                    handoff_ane_sync(
+                    let guard = handoff_ane_sync(
                         &self.prog,
                         pending,
                         sem_gpu_to_ane,
@@ -1738,6 +1874,7 @@ impl AneLinear {
 
                     let next = begin_pass(ctx)?;
                     next.wait_external_semaphore(sem_ane_to_gpu)?;
+                    guard.transfer_to_pass(&next);
                     next.external_buffer_acquire(out_gpu)?;
                     crate::kernels::mistral_embed::ane_unpack_f16_to_bf16(
                         ctx,
@@ -1847,7 +1984,7 @@ impl AneLinear {
                 pass.signal_external_semaphore(sem_gpu_to_ane)?;
                 let pending = pass.commit()?;
                 in_foreign.store(true, Ordering::Release);
-                handoff_ane_sync(
+                let guard = handoff_ane_sync(
                     &self.prog,
                     pending,
                     sem_gpu_to_ane,
@@ -1859,6 +1996,7 @@ impl AneLinear {
 
                 let next = begin_pass(ctx)?;
                 next.wait_external_semaphore(sem_ane_to_gpu)?;
+                guard.transfer_to_pass(&next);
                 next.external_buffer_acquire(out_gpu)?;
                 Ok((next, out_gpu, self.out_stride))
             }
@@ -3109,7 +3247,7 @@ impl AneDenseFfn {
                     pass.signal_external_semaphore(gu_sem_in)?;
                     let pending1 = pass.commit()?;
                     gu_in_foreign.store(true, Ordering::Release);
-                    handoff_ane_sync(
+                    let gu_guard = handoff_ane_sync(
                         &gu.prog,
                         pending1,
                         gu_sem_in,
@@ -3122,6 +3260,7 @@ impl AneDenseFfn {
                     let mid = ctx.begin()?;
                     mid.set_short();
                     mid.wait_external_semaphore(gu_sem_out)?;
+                    gu_guard.transfer_to_pass(&mid);
                     mid.external_buffer_acquire(gu_out_gpu)?;
                     if down_in_foreign.load(Ordering::Acquire) {
                         mid.external_buffer_acquire(down_in_gpu)?;
@@ -3197,7 +3336,7 @@ impl AneDenseFfn {
                     let pending1 = pass.commit()?;
                     gate_in_foreign.store(true, Ordering::Release);
                     up_in_foreign.store(true, Ordering::Release);
-                    let handoff = (|| -> Result<()> {
+                    let handoff = (|| -> Result<(QuarantineGuard, QuarantineGuard)> {
                         pending1.wait_submitted()?;
                         let gate_in_fd = gate_sem_in.export_sync_file()?;
                         let up_in_fd = up_sem_in.export_sync_file()?;
@@ -3222,21 +3361,28 @@ impl AneDenseFfn {
                             up.quarantined.clone(),
                         )?;
                         gate_sem_out.import_sync_file(Some(gate_out_fd))?;
+                        let gate_guard = QuarantineGuard::new(&gate.quarantined);
                         up_sem_out.import_sync_file(Some(up_out_fd))?;
-                        Ok(())
+                        let up_guard = QuarantineGuard::new(&up.quarantined);
+                        Ok((gate_guard, up_guard))
                     })();
-                    if let Err(e) = handoff {
-                        gate.quarantined.store(true, Ordering::Release);
-                        up.quarantined.store(true, Ordering::Release);
-                        let _ = ring.push(pending1);
-                        return Err(e);
-                    }
+                    let (gate_guard, up_guard) = match handoff {
+                        Ok(guards) => guards,
+                        Err(e) => {
+                            gate.quarantined.store(true, Ordering::Release);
+                            up.quarantined.store(true, Ordering::Release);
+                            let _ = ring.push(pending1);
+                            return Err(e);
+                        }
+                    };
                     ring.push(pending1)?;
 
                     let mid = ctx.begin()?;
                     mid.set_short();
                     mid.wait_external_semaphore(gate_sem_out)?;
+                    gate_guard.transfer_to_pass(&mid);
                     mid.wait_external_semaphore(up_sem_out)?;
+                    up_guard.transfer_to_pass(&mid);
                     mid.external_buffer_acquire(gate_out_gpu)?;
                     mid.external_buffer_acquire(up_out_gpu)?;
                     if down_in_foreign.load(Ordering::Acquire) {
@@ -3266,7 +3412,7 @@ impl AneDenseFfn {
             // 2. Kick `down` on ANE waiting on SwiGLU's fence, then unpack `down` -> `sout`.
             let pending2 = mid.commit()?;
             down_in_foreign.store(true, Ordering::Release);
-            handoff_ane_sync(
+            let down_guard = handoff_ane_sync(
                 &down.prog,
                 pending2,
                 down_sem_in,
@@ -3278,6 +3424,7 @@ impl AneDenseFfn {
 
             let next = begin_pass(ctx)?;
             next.wait_external_semaphore(down_sem_out)?;
+            down_guard.transfer_to_pass(&next);
             next.external_buffer_acquire(down_out_gpu)?;
             ane_k::unpack_f16_to_f32(
                 ctx,
