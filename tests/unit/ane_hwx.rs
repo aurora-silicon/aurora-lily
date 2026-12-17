@@ -1853,3 +1853,377 @@ fn sync_transitive_pe_wait_avoids_spurious_wait_ne5() {
     );
     verify_program_hazards(&tasks, &syncs).unwrap();
 }
+
+#[test]
+fn balanced_1x1_tile_height_evens_row_splits() {
+    // Choose a shape where a single row fits comfortably but H rows exceed 2 MiB L2:
+    // cin=2048, cout=64, w=128 -> src_row = 2048 * 2 * 128 = 512 KiB, direct res = 128 KiB
+    // => max_th = floor((2048 - 128) / 512) = 3!
+    // Check H = 4 (max_th=3 -> 2 tiles -> bal_th=2, [2,2]),
+    //       H = 5 (max_th=3 -> 2 tiles -> bal_th=3, [3,2]),
+    //       H = 7 (max_th=3 -> 3 tiles -> bal_th=3, [3,3,1]),
+    //       H = 8 (max_th=3 -> 3 tiles -> bal_th=3, [3,3,2]),
+    //       H = 1 (unchanged -> 1).
+    // And with cin=1024, cout=64, w=128 -> src_row = 256 KiB, direct res = 128 KiB
+    // => max_th = floor((2048 - 128) / 256) = 7:
+    //       H = 8 -> ceil(8/7) = 2 tiles -> bal_th = ceil(8/2) = 4 ([4,4] vs [7,1])!
+    //       H = 10 -> ceil(10/7) = 2 tiles -> bal_th = ceil(10/2) = 5 ([5,5] vs [7,3])!
+    let sizing = ChunkSizing::Fp16 { bias_in_kernel: false, extra_lut_bytes: 0 };
+    for target in [AneTarget::H16, AneTarget::H17] {
+        for &(cin, h, expected_th, expected_tiles) in &[
+            (2048usize, 4usize, 2usize, 2usize),
+            (2048, 5, 3, 2),
+            (2048, 1, 1, 1),
+            (1024, 8, 4, 2),
+            (1024, 10, 5, 2),
+            (1024, 7, 7, 1),
+        ] {
+            let sh = Conv1x1Shape { h, w: 128, cin, cout: 64 };
+            let t = choose_tiling_1x1(target, sh, sizing).unwrap();
+            assert_eq!(
+                t.tile_height, expected_th,
+                "{target:?} choose_tiling_1x1 cin={cin} h={h}"
+            );
+            assert_eq!(h.div_ceil(t.tile_height), expected_tiles);
+            validate_tiling_1x1(target, sh, t, sizing).unwrap();
+
+            let plan =
+                choose_conv_tiling_with_l2(target, sh, sizing, false, false, &[])
+                    .unwrap();
+            assert_eq!(
+                plan.tiling.tile_height, expected_th,
+                "{target:?} choose_conv_tiling_with_l2 cin={cin} h={h}"
+            );
+            assert!(plan.l2_peak <= L2_CAPACITY_BYTES);
+        }
+    }
+}
+
+#[test]
+fn shared_ffn_fp16_down_bank_rotation_eliminates_w5() {
+    let (h, ff) = (2048usize, 512usize);
+    let wg = vec![0x3400u16; ff * h];
+    let wu = vec![0x3400u16; ff * h];
+    let wd = vec![0x3400u16; h * ff];
+
+    for &(chip, target, exp_down_slices) in &[
+        (DRM_ANE_CHIP_H16, AneTarget::H16, 8usize),
+        (DRM_ANE_CHIP_H17, AneTarget::H17, 4usize),
+    ] {
+        for &m in &[512usize, 1024] {
+            let c = compile_swiglu_ffn(
+                chip,
+                m,
+                h,
+                ff,
+                WeightMatrix::Fp16 { weights: &wg, bias: None },
+                WeightMatrix::Fp16 { weights: &wu, bias: None },
+                WeightMatrix::Fp16 { weights: &wd, bias: None },
+            )
+            .unwrap();
+            assert!(c.l2_peak_bytes <= L2_CAPACITY_BYTES);
+            validate_hwx_like_kernel(&c.hwx, target);
+
+            let tasks = decode_hwx_task_syncs(&c.hwx);
+            let last_pe = tasks.iter().rposition(|t| t.is_pe).unwrap();
+            let down = &tasks[last_pe + 1..];
+            assert_eq!(down.len(), exp_down_slices);
+
+            // All `down` slices must occupy strictly disjoint L2 temp-staging banks
+            // and carry zero `src1_wait_ne5` barriers.
+            let mut bases = Vec::with_capacity(down.len() * 2);
+            for (di, dt) in down.iter().enumerate() {
+                assert!(!dt.is_pe);
+                assert!(
+                    !dt.src1_wait_ne5,
+                    "{target:?} m={m} down[{di}] must not set src1_wait_ne5"
+                );
+                assert_eq!(
+                    dt.src1_dep_kind, 1,
+                    "BAR 3 scratch read requires depKind=1"
+                );
+                assert_eq!(dt.src1_dep_dist, 0);
+                assert_ne!(dt.src1_base, dt.res_base);
+                bases.push(dt.src1_base);
+                bases.push(dt.res_base);
+            }
+            assert!(down[0].src1_wait_pe22, "{target:?} m={m} down[0] must wait on PE");
+            bases.sort_unstable();
+            bases.dedup();
+            assert_eq!(
+                bases.len(),
+                down.len() * 2,
+                "{target:?} m={m}: down src1/res L2 bases must all be distinct"
+            );
+
+            // Total `src1_wait_ne5` count across the entire program must be only the
+            // PE mul tasks (zero `w5` on every `down` slice).
+            let pe_count = tasks.iter().filter(|t| t.is_pe).count();
+            let total_w5 = tasks.iter().filter(|t| t.src1_wait_ne5).count();
+            assert_eq!(
+                total_w5, pe_count,
+                "{target:?} m={m}: only PE mul tasks should carry src1_wait_ne5"
+            );
+        }
+    }
+
+    // Also test a PE -> L2 -> 4x NE down wave (no DRAM scratch read on down):
+    // bank rotation must place all 4 down slices at disjoint resStage bases with
+    // zero `src1_wait_ne5` AND zero `src1_dep_kind` across all 4 down slices!
+    for target in [AneTarget::H16, AneTarget::H17] {
+        let sh_down = Conv1x1Shape { h: 1, w: 64, cin: 64, cout: 16 };
+        let sizing = ChunkSizing::Fp16 { bias_in_kernel: false, extra_lut_bytes: 0 };
+        let l2_mid_bytes = l2_resident_bytes(64, 1, 64);
+        let l2_mid = PortLoc::L2 { base: 0, bytes: l2_mid_bytes };
+        let occ_mid = [L2Range { base: 0, bytes: l2_mid_bytes }];
+        let plan_d0 =
+            choose_conv_tiling_with_l2(target, sh_down, sizing, true, false, &occ_mid)
+                .unwrap();
+        let w = vec![0x3400u16; sh_down.cout * sh_down.cin];
+        let packed =
+            pack_fp16_kernel(target, sh_down, plan_d0.tiling, &w, None, None).unwrap();
+        let res_sz = res_l2_bytes_1x1(target, sh_down, plan_d0.tiling);
+
+        let mut tasks = vec![PreTask {
+            task_id: 0,
+            engine: Engine::Pe,
+            src1_loc: PortLoc::SurfaceIn,
+            src1_producer: None,
+            src2_loc: None,
+            res_loc: l2_mid,
+            live_l2_mask: l2_block_mask(0, l2_mid_bytes),
+            l2_accesses: vec![
+                L2Access {
+                    lo: l2_mid_bytes,
+                    hi: l2_mid_bytes + 0x2000,
+                    is_write: true,
+                    role: L2AccessRole::Src1Stage,
+                },
+                L2Access {
+                    lo: 0,
+                    hi: l2_mid_bytes,
+                    is_write: true,
+                    role: L2AccessRole::ResL2,
+                },
+            ],
+            dram_accesses: vec![DramAccess {
+                resource: DramResource::SurfaceIn,
+                lo: 0,
+                hi: 0x2000,
+                is_write: false,
+                port: DramPort::Src1Dma,
+            }],
+            op: dummy_pe_op(),
+        }];
+        for k in 0..4usize {
+            let tid = k + 1;
+            let res_loc = PortLoc::SurfaceOut { byte_off: k * 0x1000 };
+            tasks.push(PreTask {
+                task_id: tid,
+                engine: Engine::Ne,
+                src1_loc: l2_mid,
+                src1_producer: Some(0),
+                src2_loc: None,
+                res_loc,
+                live_l2_mask: if k < 3 { l2_block_mask(0, l2_mid_bytes) } else { 0 },
+                l2_accesses: vec![
+                    L2Access {
+                        lo: 0,
+                        hi: l2_mid_bytes,
+                        is_write: false,
+                        role: L2AccessRole::Src1L2,
+                    },
+                    L2Access {
+                        lo: plan_d0.res_stage_base,
+                        hi: plan_d0.res_stage_base + res_sz,
+                        is_write: true,
+                        role: L2AccessRole::ResStage,
+                    },
+                ],
+                dram_accesses: vec![DramAccess {
+                    resource: DramResource::SurfaceOut,
+                    lo: k * 0x1000,
+                    hi: (k + 1) * 0x1000,
+                    is_write: true,
+                    port: DramPort::ResDma,
+                }],
+                op: PreTaskOp::ConvFp16 {
+                    sh: sh_down,
+                    plan: plan_d0,
+                    packed: PackedFp16Kernel {
+                        bytes: packed.bytes.clone(),
+                        slots: packed.slots.clone(),
+                        bias_in_kernel: packed.bias_in_kernel,
+                        has_lut: packed.has_lut,
+                        scalar_bias_bits: packed.scalar_bias_bits,
+                    },
+                    kern_base_off: 0,
+                },
+            });
+        }
+        let spans = vec![(0, 0, l2_mid_bytes, Some(4))];
+        let mut peak = plan_d0.l2_peak;
+        rotate_disjoint_ne_conv_runs(target, &mut tasks, &spans, &mut peak);
+        assert!(peak <= L2_CAPACITY_BYTES);
+
+        let mut res_bases: Vec<usize> = tasks[1..]
+            .iter()
+            .map(|t| conv_plan_of_task(t).unwrap().1.res_stage_base)
+            .collect();
+        res_bases.sort_unstable();
+        res_bases.dedup();
+        assert_eq!(res_bases.len(), 4);
+
+        let syncs = compute_synchronization(&tasks);
+        verify_program_hazards(&tasks, &syncs).unwrap();
+        for ti in 1..5 {
+            assert!(!syncs[ti].src1_wait_ne5);
+            assert_eq!(syncs[ti].src1_dep_kind, 0);
+        }
+    }
+}
+
+#[test]
+fn non_wrapping_bank_rotation_guard_skips_overflowing_wave() {
+    // 4 independent NE convs with cin=2048, cout=16, h=1, w=128:
+    // src_sz = 512 KiB, res_sz = 128 KiB -> 4 * 640 KiB = 2560 KiB > 2048 KiB L2.
+    // The non-wrapping guard must leave every task unrotated at base 0 with zero L2 inflation.
+    let sh = Conv1x1Shape { h: 1, w: 128, cin: 2048, cout: 16 };
+    let sizing = ChunkSizing::Fp16 { bias_in_kernel: false, extra_lut_bytes: 0 };
+    let w = vec![0x3400u16; sh.cout * sh.cin];
+
+    for target in [AneTarget::H16, AneTarget::H17] {
+        let plan =
+            choose_conv_tiling_with_l2(target, sh, sizing, false, false, &[]).unwrap();
+        let packed = pack_fp16_kernel(target, sh, plan.tiling, &w, None, None).unwrap();
+        let src_sz = src_l2_bytes_1x1(sh, plan.tiling);
+        let res_sz = res_l2_bytes_1x1(target, sh, plan.tiling);
+        assert!(
+            4 * (align_up(src_sz, DMA_LINE_BYTES) + align_up(res_sz, DMA_LINE_BYTES))
+                > L2_CAPACITY_BYTES
+        );
+
+        let mut tasks = Vec::with_capacity(4);
+        for k in 0..4usize {
+            tasks.push(PreTask {
+                task_id: k,
+                engine: Engine::Ne,
+                src1_loc: PortLoc::SurfaceIn,
+                src1_producer: None,
+                src2_loc: None,
+                res_loc: PortLoc::SurfaceOut { byte_off: k * 0x1000 },
+                live_l2_mask: 0,
+                l2_accesses: vec![
+                    L2Access {
+                        lo: plan.src_stage_base,
+                        hi: plan.src_stage_base + src_sz,
+                        is_write: true,
+                        role: L2AccessRole::Src1Stage,
+                    },
+                    L2Access {
+                        lo: plan.res_stage_base,
+                        hi: plan.res_stage_base + res_sz,
+                        is_write: true,
+                        role: L2AccessRole::ResStage,
+                    },
+                ],
+                dram_accesses: vec![
+                    DramAccess {
+                        resource: DramResource::SurfaceIn,
+                        lo: 0,
+                        hi: sh.cin * surface_row_stride(sh.w),
+                        is_write: false,
+                        port: DramPort::Src1Dma,
+                    },
+                    DramAccess {
+                        resource: DramResource::SurfaceOut,
+                        lo: k * 0x1000,
+                        hi: (k + 1) * 0x1000,
+                        is_write: true,
+                        port: DramPort::ResDma,
+                    },
+                ],
+                op: PreTaskOp::ConvFp16 {
+                    sh,
+                    plan,
+                    packed: PackedFp16Kernel {
+                        bytes: packed.bytes.clone(),
+                        slots: packed.slots.clone(),
+                        bias_in_kernel: packed.bias_in_kernel,
+                        has_lut: packed.has_lut,
+                        scalar_bias_bits: packed.scalar_bias_bits,
+                    },
+                    kern_base_off: 0,
+                },
+            });
+        }
+        let orig_peak = plan.l2_peak;
+        let mut peak = orig_peak;
+        rotate_disjoint_ne_conv_runs(target, &mut tasks, &[], &mut peak);
+        assert_eq!(
+            peak, orig_peak,
+            "{target:?}: overflowing wave must not inflate L2 peak"
+        );
+        for t in &tasks {
+            let (_, p) = conv_plan_of_task(t).unwrap();
+            assert_eq!(p.src_stage_base, plan.src_stage_base);
+            assert_eq!(p.res_stage_base, plan.res_stage_base);
+        }
+        let syncs = compute_synchronization(&tasks);
+        verify_program_hazards(&tasks, &syncs).unwrap();
+    }
+
+    // Compact FP16 GELU MLP (`up` slices read SurfaceIn and write disjoint Scratch):
+    // when the entire `up` wave fits in disjoint L2 temp-staging banks without
+    // wrap-around, `up[1..]` must have strictly disjoint L2 staging, zero `w5`,
+    // and zero `depKind=1`!
+    let (m, ic, mc, oc) = (256usize, 256usize, 1024usize, 512usize);
+    let wu = vec![0x3400u16; mc * ic];
+    let wd = vec![0x3400u16; oc * mc];
+    for &(chip, target) in
+        &[(DRM_ANE_CHIP_H16, AneTarget::H16), (DRM_ANE_CHIP_H17, AneTarget::H17)]
+    {
+        let c = compile_gelu_mlp(
+            chip,
+            m,
+            ic,
+            mc,
+            oc,
+            WeightMatrix::Fp16 { weights: &wu, bias: None },
+            WeightMatrix::Fp16 { weights: &wd, bias: None },
+        )
+        .unwrap();
+        assert!(c.l2_peak_bytes <= L2_CAPACITY_BYTES);
+        validate_hwx_like_kernel(&c.hwx, target);
+        let tasks = decode_hwx_task_syncs(&c.hwx);
+        // First task with `depKind == 1` is `down[0]` (reading Scratch written by `up`).
+        let first_down = tasks.iter().position(|t| t.src1_dep_kind == 1).unwrap();
+        assert!(first_down >= 2, "{target:?}: expected >= 2 FP16 GELU up slices");
+        let up_tasks = &tasks[..first_down];
+        let mut up_bases = Vec::with_capacity(up_tasks.len() * 2);
+        for (ui, ut) in up_tasks.iter().enumerate() {
+            assert_eq!(
+                ut.src1_dep_kind, 0,
+                "{target:?} up[{ui}] must not set depKind=1"
+            );
+            if ui + 1 < up_tasks.len() {
+                assert!(
+                    !ut.src1_wait_ne5,
+                    "{target:?} up[{ui}] must not set w5 before final up slice"
+                );
+            } else {
+                // Final `up` slice drains prior `up` writers so `down[0]`'s
+                // `depKind=1, depDist=0` barrier transitively orders all of them.
+                assert!(
+                    ut.src1_wait_ne5,
+                    "{target:?} final up slice drains prior up writers"
+                );
+            }
+            up_bases.push(ut.src1_base);
+            up_bases.push(ut.res_base);
+        }
+        up_bases.sort_unstable();
+        up_bases.dedup();
+        assert_eq!(up_bases.len(), up_tasks.len() * 2);
+    }
+}

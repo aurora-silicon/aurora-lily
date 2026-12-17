@@ -861,6 +861,18 @@ fn choose_tiling_1x1(
                         };
                         let max_th = max_tile_height_1x1(target, sh, probe);
                         if max_th >= 1 {
+                            if max_th < sh.h {
+                                let bal_th = sh.h.div_ceil(sh.h.div_ceil(max_th));
+                                if bal_th >= 1 && bal_th < max_th {
+                                    let bal_cand =
+                                        Tiling { tile_height: bal_th, ..probe };
+                                    if validate_tiling_1x1(target, sh, bal_cand, sizing)
+                                        .is_ok()
+                                    {
+                                        return Ok(bal_cand);
+                                    }
+                                }
+                            }
                             let cand = Tiling { tile_height: max_th, ..probe };
                             if validate_tiling_1x1(target, sh, cand, sizing).is_ok() {
                                 return Ok(cand);
@@ -3310,6 +3322,95 @@ struct ConvL2Plan {
     l2_peak: usize,
 }
 
+fn conv_stage_bases_for_th(
+    target: AneTarget,
+    sh: Conv1x1Shape,
+    probe: Tiling,
+    src_is_l2: bool,
+    res_is_l2: bool,
+    occupied: &[L2Range],
+    th: usize,
+) -> Option<(usize, usize, usize)> {
+    let cand = Tiling { tile_height: th, ..probe };
+    let src_sz = if src_is_l2 { 0 } else { src_l2_bytes_1x1(sh, cand) };
+    let res_sz = if res_is_l2 { 0 } else { res_l2_bytes_1x1(target, sh, cand) };
+    let src_aligned = align_up(src_sz, DMA_LINE_BYTES);
+    let res_aligned = align_up(res_sz, DMA_LINE_BYTES);
+    match (src_is_l2, res_is_l2) {
+        (true, true) => Some((0, 0, max_end_of_ranges(occupied))),
+        (false, true) => place_temp_l2_buffers(occupied, &[src_sz]).map(|offs| {
+            let peak = max_end_of_ranges(occupied).max(offs[0] + src_aligned);
+            (offs[0], 0, peak)
+        }),
+        (true, false) => place_temp_l2_buffers(occupied, &[res_sz]).map(|offs| {
+            let peak = max_end_of_ranges(occupied).max(offs[0] + res_aligned);
+            (0, offs[0], peak)
+        }),
+        (false, false) => {
+            place_temp_l2_buffers(occupied, &[src_sz, res_sz]).map(|offs| {
+                let peak = max_end_of_ranges(occupied)
+                    .max(offs[0] + src_aligned)
+                    .max(offs[1] + res_aligned);
+                (offs[0], offs[1], peak)
+            })
+        }
+    }
+}
+
+fn max_conv_th_for_occupied(
+    target: AneTarget,
+    sh: Conv1x1Shape,
+    probe: Tiling,
+    src_is_l2: bool,
+    res_is_l2: bool,
+    occupied: &[L2Range],
+) -> Option<(usize, usize, usize, usize)> {
+    let ho = sh.h;
+    if ho == 0 {
+        return None;
+    }
+    if let Some((sb, rb, pk)) =
+        conv_stage_bases_for_th(target, sh, probe, src_is_l2, res_is_l2, occupied, ho)
+    {
+        return Some((ho, sb, rb, pk));
+    }
+    if ho <= 1 {
+        return None;
+    }
+    let mut lo = 1usize;
+    let mut hi = ho - 1;
+    let mut best: Option<(usize, usize, usize, usize)> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if let Some((sb, rb, pk)) = conv_stage_bases_for_th(
+            target, sh, probe, src_is_l2, res_is_l2, occupied, mid,
+        ) {
+            best = Some((mid, sb, rb, pk));
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    if let Some((max_th, _, _, _)) = best
+        && max_th > 0
+        && max_th < ho
+    {
+        let bal_th = ho.div_ceil(ho.div_ceil(max_th));
+        if bal_th >= 1
+            && bal_th < max_th
+            && let Some((sb, rb, pk)) = conv_stage_bases_for_th(
+                target, sh, probe, src_is_l2, res_is_l2, occupied, bal_th,
+            )
+        {
+            return Some((bal_th, sb, rb, pk));
+        }
+    }
+    best
+}
+
 fn choose_conv_tiling_with_l2(
     target: AneTarget,
     sh: Conv1x1Shape,
@@ -3340,62 +3441,34 @@ fn choose_conv_tiling_with_l2(
                         continue;
                     }
                     for sh_max in sh_max_start..=4 {
-                        let cand = Tiling {
+                        let probe = Tiling {
                             log_ne,
                             f,
                             fat,
                             ocg,
                             sh_pref,
                             sh_max,
-                            tile_height: sh.h,
+                            tile_height: 1,
                         };
                         let groups = 1usize << f;
                         let chunks_ok = (0..groups).all(|g| {
-                            group_chunk_bytes_1x1(sh, cand, g, sizing)
+                            group_chunk_bytes_1x1(sh, probe, g, sizing)
                                 <= MAX_KERNEL_CHUNK_BYTES
                         });
                         if !chunks_ok {
                             continue;
                         }
-                        let direct = if res_is_l2 {
-                            false
-                        } else {
-                            is_direct_1x1(target, sh, cand)
-                        };
-                        let src_sz =
-                            if src_is_l2 { 0 } else { src_l2_bytes_1x1(sh, cand) };
-                        let res_sz = if res_is_l2 {
-                            0
-                        } else {
-                            res_l2_bytes_1x1(target, sh, cand)
-                        };
-                        let placed = match (src_is_l2, res_is_l2) {
-                            (true, true) => Some((0, 0, max_end_of_ranges(occupied))),
-                            (false, true) => place_temp_l2_buffers(occupied, &[src_sz])
-                                .map(|offs| {
-                                    let peak = max_end_of_ranges(occupied)
-                                        .max(offs[0] + src_sz);
-                                    (offs[0], 0, peak)
-                                }),
-                            (true, false) => place_temp_l2_buffers(occupied, &[res_sz])
-                                .map(|offs| {
-                                    let peak = max_end_of_ranges(occupied)
-                                        .max(offs[0] + res_sz);
-                                    (0, offs[0], peak)
-                                }),
-                            (false, false) => {
-                                place_temp_l2_buffers(occupied, &[src_sz, res_sz]).map(
-                                    |offs| {
-                                        let peak = max_end_of_ranges(occupied)
-                                            .max(offs[0] + src_sz)
-                                            .max(offs[1] + res_sz);
-                                        (offs[0], offs[1], peak)
-                                    },
-                                )
-                            }
-                        };
-                        if let Some((src_stage_base, res_stage_base, l2_peak)) = placed
+                        if let Some((th, src_stage_base, res_stage_base, l2_peak)) =
+                            max_conv_th_for_occupied(
+                                target, sh, probe, src_is_l2, res_is_l2, occupied,
+                            )
                         {
+                            let cand = Tiling { tile_height: th, ..probe };
+                            let direct = if res_is_l2 {
+                                false
+                            } else {
+                                is_direct_1x1(target, sh, cand)
+                            };
                             return Ok(ConvL2Plan {
                                 tiling: cand,
                                 direct,
@@ -5995,6 +6068,188 @@ fn push_conv_accesses(
     (l2_accs, dram_accs)
 }
 
+fn conv_plan_of_task(pt: &PreTask) -> Option<(Conv1x1Shape, ConvL2Plan)> {
+    match &pt.op {
+        PreTaskOp::ConvFp16 { sh, plan, .. }
+        | PreTaskOp::ConvQuant { sh, plan, .. } => Some((*sh, *plan)),
+        PreTaskOp::NeLut { .. } | PreTaskOp::PeMul { .. } => None,
+    }
+}
+
+fn task_has_raw_dep_on(earlier: &PreTask, later: &PreTask) -> bool {
+    let l2_raw = earlier.l2_accesses.iter().any(|a| {
+        a.role == L2AccessRole::ResL2
+            && later
+                .l2_accesses
+                .iter()
+                .any(|b| !b.is_write && intervals_overlap(a.lo, a.hi, b.lo, b.hi))
+    });
+    if l2_raw {
+        return true;
+    }
+    earlier.dram_accesses.iter().any(|a| {
+        a.is_write
+            && later.dram_accesses.iter().any(|b| {
+                !b.is_write
+                    && a.resource == b.resource
+                    && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
+            })
+    })
+}
+
+/// Rotates temporary L2 staging (`Src1Stage` + `ResStage`) into strictly
+/// disjoint banks across maximal consecutive independent NE conv runs (splitting
+/// on any L2 or DRAM RAW dependency inside the run) ONLY when the entire run
+/// fits inside 2 MiB L2 SRAM without wrap-around.
+///
+/// Ported from `aurora-silicon/vane@370e1bea69cdc10672404e9f64a9f49d3629209f`
+/// (`Vane/Backend/MemoryPlan.lean`, commit `82b4505`, MIT License).
+fn rotate_disjoint_ne_conv_runs(
+    target: AneTarget,
+    pre_tasks: &mut [PreTask],
+    res_l2_spans: &[(usize, usize, usize, Option<usize>)],
+    peak_l2: &mut usize,
+) {
+    let n = pre_tasks.len();
+    let mut task_live_ranges: Vec<Vec<L2Range>> = Vec::with_capacity(n);
+    for (t, pt) in pre_tasks.iter().enumerate() {
+        let mut live = Vec::new();
+        for &(rp, rlo, rhi, last_c) in res_l2_spans {
+            if let Some(lc) = last_c
+                && rp <= t
+                && t <= lc
+            {
+                live.push(L2Range { base: rlo, bytes: rhi - rlo });
+            }
+        }
+        for a in &pt.l2_accesses {
+            if matches!(
+                a.role,
+                L2AccessRole::Src1L2 | L2AccessRole::Src2L2 | L2AccessRole::ResL2
+            ) {
+                live.push(L2Range { base: a.lo, bytes: a.hi - a.lo });
+            }
+        }
+        task_live_ranges.push(live);
+    }
+
+    let is_rot_ne_conv = |j: usize, tasks: &[PreTask]| -> bool {
+        // Rotate consecutive independent NE conv runs whose outputs stage to
+        // DRAM (`Scratch` or `SurfaceOut`), e.g. FFN `down` slices and FP16
+        // fused GELU `up` slices. L2-resident ping-pong producers (`res_is_l2`)
+        // already respect reserved dual-bank L2 slots and must not place
+        // `Src1Stage` into the alternate ping-pong bank.
+        conv_plan_of_task(&tasks[j]).is_some() && !tasks[j].res_loc.is_l2()
+    };
+
+    let mut run_start = 0usize;
+    while run_start < n {
+        if !is_rot_ne_conv(run_start, pre_tasks) {
+            run_start += 1;
+            continue;
+        }
+        let mut run_end = run_start + 1;
+        while run_end < n && is_rot_ne_conv(run_end, pre_tasks) {
+            let has_raw = (run_start..run_end)
+                .any(|k| task_has_raw_dep_on(&pre_tasks[k], &pre_tasks[run_end]));
+            if has_raw {
+                break;
+            }
+            run_end += 1;
+        }
+
+        if run_end - run_start >= 2 {
+            let mut run_live: Vec<L2Range> = Vec::new();
+            for live in &task_live_ranges[run_start..run_end] {
+                run_live.extend_from_slice(live);
+            }
+            let mut used_temp: Vec<L2Range> = Vec::new();
+            let mut rotated: Vec<(usize, usize, usize)> =
+                Vec::with_capacity(run_end - run_start);
+            let mut all_fit = true;
+
+            for j in run_start..run_end {
+                let (sh, plan) = conv_plan_of_task(&pre_tasks[j]).unwrap();
+                let s_l2 = pre_tasks[j].src1_loc.is_l2();
+                let r_l2 = pre_tasks[j].res_loc.is_l2();
+                let mut occ = Vec::with_capacity(used_temp.len() + run_live.len());
+                occ.extend_from_slice(&used_temp);
+                occ.extend_from_slice(&run_live);
+
+                if let Some((sb, rb, _)) = conv_stage_bases_for_th(
+                    target,
+                    sh,
+                    plan.tiling,
+                    s_l2,
+                    r_l2,
+                    &occ,
+                    plan.tiling.tile_height,
+                ) {
+                    let src_sz = if s_l2 {
+                        0
+                    } else {
+                        align_up(src_l2_bytes_1x1(sh, plan.tiling), DMA_LINE_BYTES)
+                    };
+                    let res_sz = if r_l2 {
+                        0
+                    } else {
+                        align_up(
+                            res_l2_bytes_1x1(target, sh, plan.tiling),
+                            DMA_LINE_BYTES,
+                        )
+                    };
+                    let pk = max_end_of_ranges(&task_live_ranges[j])
+                        .max(if s_l2 { 0 } else { sb + src_sz })
+                        .max(if r_l2 { 0 } else { rb + res_sz });
+                    if !s_l2 {
+                        used_temp.push(L2Range { base: sb, bytes: src_sz });
+                    }
+                    if !r_l2 {
+                        used_temp.push(L2Range { base: rb, bytes: res_sz });
+                    }
+                    rotated.push((sb, rb, pk));
+                } else {
+                    all_fit = false;
+                    break;
+                }
+            }
+
+            if all_fit {
+                for (offset, &(sb, rb, pk)) in rotated.iter().enumerate() {
+                    let pt = &mut pre_tasks[run_start + offset];
+                    match &mut pt.op {
+                        PreTaskOp::ConvFp16 { plan, .. }
+                        | PreTaskOp::ConvQuant { plan, .. } => {
+                            plan.src_stage_base = sb;
+                            plan.res_stage_base = rb;
+                            plan.l2_peak = pk;
+                        }
+                        PreTaskOp::NeLut { .. } | PreTaskOp::PeMul { .. } => {}
+                    }
+                    for a in &mut pt.l2_accesses {
+                        match a.role {
+                            L2AccessRole::Src1Stage => {
+                                let len = a.hi - a.lo;
+                                a.lo = sb;
+                                a.hi = sb + len;
+                            }
+                            L2AccessRole::ResStage => {
+                                let len = a.hi - a.lo;
+                                a.lo = rb;
+                                a.hi = rb + len;
+                            }
+                            _ => {}
+                        }
+                    }
+                    *peak_l2 = (*peak_l2).max(pk);
+                }
+            }
+        }
+
+        run_start = run_end;
+    }
+}
+
 fn finalize_subgraph(
     target: AneTarget,
     m: usize,
@@ -6003,7 +6258,7 @@ fn finalize_subgraph(
     out_channels: usize,
     quant: LinearQuant,
     scratch_bytes: usize,
-    peak_l2: usize,
+    mut peak_l2: usize,
     kern_buf: &[u8],
     mut pre_tasks: Vec<PreTask>,
 ) -> Result<CompiledSubgraph> {
@@ -6059,6 +6314,8 @@ fn finalize_subgraph(
             pre_tasks[i].live_l2_mask = mask;
         }
     }
+
+    rotate_disjoint_ne_conv_runs(target, &mut pre_tasks, &res_l2_spans, &mut peak_l2);
 
     let syncs = compute_synchronization(&pre_tasks);
     verify_program_hazards(&pre_tasks, &syncs)?;
