@@ -100,7 +100,12 @@ impl Checkpoint {
     /// when present or a single `model.safetensors` otherwise.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
-        let index_path = dir.join(INDEX_NAME);
+        Self::open_index(dir, INDEX_NAME)
+    }
+
+    /// Mistral publishes the same index schema under a consolidated name.
+    pub(crate) fn open_index(dir: &Path, index_name: &str) -> Result<Self> {
+        let index_path = dir.join(index_name);
         let shards: Vec<PathBuf> = if index_path.exists() {
             let bytes = std::fs::read(&index_path)
                 .with_context(|| format!("reading {}", index_path.display()))?;
@@ -114,7 +119,7 @@ impl Checkpoint {
             let single = dir.join(SINGLE_FILE_NAME);
             ensure!(
                 single.exists(),
-                "no {INDEX_NAME} or {SINGLE_FILE_NAME} under {}",
+                "no {index_name} or {SINGLE_FILE_NAME} under {}",
                 dir.display()
             );
             vec![single]

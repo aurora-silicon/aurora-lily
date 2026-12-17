@@ -6,6 +6,11 @@ operators. `lily --help` lists every flag; how the engine works inside is in
 
 ## The API
 
+[Mistral 5 Nano Preview](mistral5.md) serves text chat and completions on
+Linux. Use `reasoning_effort` to select `low`, `high` (default) or `max`.
+The model can emit reasoning at every level. Lily returns it separately
+in `reasoning_content`. Tool calls are delivered at the end of the turn.
+
 A `gemma-embedding2` checkpoint (with `--mmproj` for images, audio and video;
 [embeddinggemma2.md](embeddinggemma2.md)) or a `mistral_contrastive` checkpoint
 (Mistral-Multimodal-Embed-1B for text, images and video;

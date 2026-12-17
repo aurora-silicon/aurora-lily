@@ -696,6 +696,12 @@ pub trait LanguageModel: Sized {
         crate::kernels::attention::KvFormat::Bf16
     }
 
+    /// The cache element type shown in diagnostics. A model with its
+    /// own attention kernels can also use a fixed format such as f32.
+    fn kv_format_name(&self) -> &'static str {
+        self.kv_format().name()
+    }
+
     /// The least session-cache budget the server derives or accepts in
     /// `--cache-bytes`; `None` for the server's floor of the K/V format
     /// (sized for Qwen3.8's caches).

@@ -673,3 +673,33 @@ fn inkling2_reasoning_followed_by_text_or_xml_tool_call() {
     assert_eq!(c, "answer");
     assert!(p.stopped);
 }
+
+#[test]
+fn mistral5_streams_thinking_and_parallel_calls_at_eos() {
+    let mut p = OutputParser::new(
+        detok(&[
+            "[TH",
+            "INK]plan[/TH",
+            "INK]ok[TOOL_",
+            "CALLS]get[ARGS]",
+            r#"{"key":"[TOOL_CALLS]"}[TOOL_CALLS]get[ARGS]{}"#,
+        ]),
+        ParserConfig {
+            thinking_open: true,
+            tools: Some(vec![ToolSchema {
+                name: "get".into(),
+                properties: Default::default(),
+            }]),
+            stop_strings: vec![],
+            raw: false,
+            tool_call_ends_thinking: false,
+        },
+    )
+    .with_tool_grammar(ToolGrammar::Mistral5);
+    let (reasoning, content, calls) = text_of(&run(&mut p, &[0, 1, 2, 3, 4]));
+    assert_eq!(reasoning, "plan");
+    assert_eq!(content, "ok");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].arguments, r#"{"key":"[TOOL_CALLS]"}"#);
+    assert_eq!(calls[1].arguments, "{}");
+}

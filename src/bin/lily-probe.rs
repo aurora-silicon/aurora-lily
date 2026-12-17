@@ -189,15 +189,6 @@ fn probe<M: LanguageModel>(cli: &Cli) -> Result<Record> {
             Some(record) => record.steps[step - 1].chosen,
             None => steps.last().map(|s: &Step| s.chosen).expect("prefill step"),
         };
-        let encoded = model.encode_decode_step(
-            &ctx,
-            &state,
-            &scratch,
-            slot,
-            1 - slot,
-            Draw { params: &greedy, step },
-        )?;
-        model.prepare_step_inputs(&mut state, &scratch, input)?;
         if follow.is_some() {
             // The step embeds the token the in-graph sampler left in the
             // input slot; `prepare_step_inputs` only stages the host-side
@@ -209,6 +200,15 @@ fn probe<M: LanguageModel>(cli: &Cli) -> Result<Record> {
                 .view(slot, &[1])?
                 .write_bytes(bytemuck::bytes_of(&input))?;
         }
+        let encoded = model.encode_decode_step(
+            &ctx,
+            &state,
+            &scratch,
+            slot,
+            1 - slot,
+            Draw { params: &greedy, step },
+        )?;
+        model.prepare_step_inputs(&mut state, &scratch, input)?;
         let pending = encoded.commit()?;
         state.advance(1);
         pending.wait()?;
@@ -238,6 +238,8 @@ fn main() -> std::process::ExitCode {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let record = match checkpoint_model_type(&cli.model)?.as_str() {
+        #[cfg(target_os = "linux")]
+        lily::mistral5::ARCH => probe::<lily::mistral5::Nano>(&cli)?,
         "qwen4_exp" => probe::<Qwen4ExpModel>(&cli)?,
         other => anyhow::bail!("unsupported model_type {other:?}"),
     };

@@ -136,6 +136,16 @@ impl Tokenizer {
         if crate::gguf::is_gguf(dir) {
             return Self::from_gguf(dir);
         }
+        if crate::mistral5::candidate(dir) {
+            crate::mistral5::config(dir)?;
+            let mut tokenizer = Self::new(
+                crate::mistral5::tokenizer::load(dir)?,
+                &serde_json::json!({"eos_token":"</s>"}),
+                crate::mistral5::tokenizer::TEMPLATE.to_owned(),
+            )?;
+            tokenizer.tool_grammar = crate::serve::tools::ToolGrammar::Mistral5;
+            return Ok(tokenizer);
+        }
         let tokenizer_path = dir.join("tokenizer.json");
         let inner = tokenizers::Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| anyhow::anyhow!("{e}"))

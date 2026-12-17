@@ -1300,7 +1300,7 @@ impl<M: LanguageModel> Engine<M> {
                         format!(
                             ", raised to the {:.1} GB floor of {} K/V caches",
                             gb(floor),
-                            model.kv_format().name()
+                            model.kv_format_name()
                         )
                     } else {
                         String::new()
@@ -1326,7 +1326,7 @@ impl<M: LanguageModel> Engine<M> {
             gb(working_set),
             gb(budget),
             model.bytes_per_token(),
-            model.kv_format().name(),
+            model.kv_format_name(),
             max_seq,
             gb(per_request),
         );
@@ -1938,6 +1938,9 @@ fn read_config(model_dir: &Path) -> Result<Value> {
     if crate::gguf::is_gguf(model_dir) {
         return gguf_config(model_dir);
     }
+    if crate::mistral5::candidate(model_dir) {
+        return crate::mistral5::config(model_dir);
+    }
     let path = model_dir.join("config.json");
     let bytes =
         std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -2186,7 +2189,7 @@ fn sampling_unvalidated(
         temperature: 1.0,
         top_k: 0,
         top_p: 1.0,
-        min_p: 0.0,
+        min_p: if crate::mistral5::candidate(model_dir) { 0.005 } else { 0.0 },
         presence_penalty: 0.0,
         frequency_penalty: 0.0,
         repetition_penalty: 1.0,
@@ -2295,6 +2298,10 @@ pub fn run(model_dir: &Path, options: ServeOptions) -> Result<()> {
     // stop signals only ever reach the thread that waits for them.
     let signals = signal::Signals::block()?;
     match model_type.as_str() {
+        #[cfg(target_os = "linux")]
+        crate::mistral5::ARCH => {
+            run_with::<crate::mistral5::Nano>(model_dir, options, signals)
+        }
         "qwen4_exp" => run_with::<Qwen4ExpModel>(model_dir, options, signals),
         crate::glm53::config::ARCH => {
             run_with::<crate::glm53::Glm53Model>(model_dir, options, signals)
@@ -3606,6 +3613,9 @@ fn run_with<M: LanguageModel + 'static>(
         None => ThinkingTexts::default(),
     };
     let thinking_tokens = thinking_tokens(generator.tokenizer(), &texts)?.map(Arc::new);
+    // Nano always reasons at one of three effort levels. It emits its
+    // own opener and does not accept Qwen's injected budget controls.
+    let nano = generator.tokenizer().tool_grammar() == tools::ToolGrammar::Mistral5;
     let thinking_given =
         options.flags.iter().any(|f| f.name == "thinking" && f.given.is_some());
     let defaults = Defaults {
@@ -3613,7 +3623,7 @@ fn run_with<M: LanguageModel + 'static>(
         thinking: default_thinking(
             options.thinking,
             thinking_given,
-            thinking_tokens.is_some(),
+            thinking_tokens.is_some() || nano,
         ),
         reasoning_effort: options.reasoning_effort.clone(),
         thinking_controls: options.thinking_controls,
@@ -3623,7 +3633,7 @@ fn run_with<M: LanguageModel + 'static>(
     // recorder opened it.
     let mut listing =
         dashboard::settings::build(&options.flags, &computed_defaults(model_dir));
-    apply_thinking_default(&mut listing, thinking_tokens.is_some());
+    apply_thinking_default(&mut listing, thinking_tokens.is_some() || nano);
     let settings = Arc::new(runtime::RuntimeSettings::new(
         runtime::Snapshot {
             defaults: defaults.clone(),
@@ -3636,10 +3646,14 @@ fn run_with<M: LanguageModel + 'static>(
     ));
     eprintln!(
         "thinking controls: {}",
-        describe_thinking_defaults(
-            &options.thinking_controls,
-            thinking_tokens.as_deref()
-        )
+        if nano {
+            "Mistral model settings (low, high or max), no budget injection".to_owned()
+        } else {
+            describe_thinking_defaults(
+                &options.thinking_controls,
+                thinking_tokens.as_deref(),
+            )
+        }
     );
     eprintln!(
         "defaults: temperature {} top_k {} top_p {} min_p {} repetition_penalty {} presence {} frequency {}; thinking {}{}",

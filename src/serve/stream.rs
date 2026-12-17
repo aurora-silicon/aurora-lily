@@ -317,8 +317,8 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                             && stop_idx.is_none_or(|s| end_idx < s)
                         {
                             let before = self.buf[..end_idx].to_string();
-                            let rest =
-                                self.buf[end_idx + "<|end_message|>".len()..].to_string();
+                            let rest = self.buf[end_idx + "<|end_message|>".len()..]
+                                .to_string();
                             self.emit_text(&mut events, &before, Phase::Content);
                             self.buf = rest;
                             continue;
@@ -374,7 +374,15 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                 }
                 Phase::ToolBlock => {
                     let (tool_start, tool_end) = self.tool_grammar.markers();
-                    let Some(idx) = self.buf.find(tool_end) else {
+                    // Mistral's EOS is consumed by the generator. The parser
+                    // therefore sees a complete call only at the final flush.
+                    let mistral = self.tool_grammar == ToolGrammar::Mistral5;
+                    let end = if mistral {
+                        final_flush.then_some((self.buf.len(), self.buf.len()))
+                    } else {
+                        self.buf.find(tool_end).map(|i| (i, i + tool_end.len()))
+                    };
+                    let Some((idx, after)) = end else {
                         if final_flush {
                             // Unterminated block: give the client the raw text.
                             let raw = format!(
@@ -387,7 +395,7 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                         return events;
                     };
                     let block = self.buf[..idx].to_string();
-                    let rest = self.buf[idx + tool_end.len()..].to_string();
+                    let rest = self.buf[after..].to_string();
                     self.buf = rest;
                     self.phase = Phase::Content;
                     let tools = self.tools.as_deref().unwrap_or(&[]);
@@ -399,7 +407,8 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                             }
                         }
                         Err(_) => {
-                            let raw = format!("{tool_start}{block}{tool_end}");
+                            let suffix = if mistral { "" } else { tool_end };
+                            let raw = format!("{tool_start}{block}{suffix}");
                             self.emit_text(&mut events, &raw, Phase::Content);
                         }
                     }
