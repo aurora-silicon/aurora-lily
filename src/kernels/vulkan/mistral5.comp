@@ -39,6 +39,8 @@ void main() {
 #define BATCH 4
 #elif defined(KERNEL_nano_linear8)
 #define BATCH 8
+#elif defined(KERNEL_nano_linear16)
+#define BATCH 16
 #endif
 #ifdef BATCH
 void main() {

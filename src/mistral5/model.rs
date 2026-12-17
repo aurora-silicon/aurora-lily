@@ -35,6 +35,8 @@ fn kv_len(j: usize, tokens: usize) -> usize {
 pub struct Nano {
     w: Weights,
     draft_head: Option<DraftHead>,
+    draft_gate: bool,
+    copy_limit: usize,
     placement: Placement,
     buffers: Vec<Buffer>,
     limit: Option<u64>,
@@ -310,10 +312,29 @@ impl LanguageModel for Nano {
         } else {
             None
         };
+        // Keep the compact draft head and the requested context ahead of
+        // optional wider copies. No extra scratch on a streamed model.
+        let draft_gate =
+            mtp && std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0");
+        let copy_limit = if !mtp {
+            0
+        } else if crate::spec_control::context_copy_env() {
+            let packed = if draft_head.is_some() { DraftHead::BYTES } else { 0 };
+            spec::copy_window(budget.saturating_sub(mtp_budget + packed))
+        } else {
+            MAX_DRAFTS
+        };
+        if mtp {
+            eprintln!(
+                "Mistral 5 Nano MTP: confidence gate {draft_gate}, verification up to {} rows",
+                copy_limit + 1
+            );
+        }
         let buffers = recording.finish();
         let available = budget.saturating_sub(
             ctx.current_allocated() as u64
                 + fixed
+                + spec::extra_scratch(copy_limit)
                 + if mtp { (192 << 20) + mtp_fixed } else { 64 << 20 },
         );
         let context = CONTEXT.min(
@@ -324,6 +345,8 @@ impl LanguageModel for Nano {
         Ok(Self {
             w,
             draft_head,
+            draft_gate,
+            copy_limit,
             placement,
             buffers,
             limit: o.memory_limit,
@@ -378,10 +401,30 @@ impl LanguageModel for Nano {
         TOKEN_BYTES + usize::from(self.w.mtp.is_some()) * LAYER_BYTES
     }
     fn default_mtp_drafts(&self, _: &MetalContext) -> usize {
-        self.max_drafts().min(2)
+        if crate::spec_control::adaptive_depth_env() {
+            self.max_drafts()
+        } else {
+            self.max_drafts().min(2)
+        }
     }
     fn max_drafts(&self) -> usize {
         if self.w.mtp.is_some() { MAX_DRAFTS } else { 0 }
+    }
+    fn max_copy_drafts(&self) -> usize {
+        self.copy_limit
+    }
+    fn supports_sampled_copy(&self) -> bool {
+        self.w.mtp.is_some()
+    }
+    fn set_copy_draft_dists(
+        &self,
+        scratch: &mut Scratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        let Some(spec) = &scratch.spec else {
+            anyhow::bail!("Nano MTP is not loaded");
+        };
+        spec.dists.write_point_mass(drafts)
     }
     fn serial_draft_ramp(&self) -> bool {
         true
@@ -457,12 +500,18 @@ impl LanguageModel for Nano {
         ctx: &MetalContext,
         _: usize,
     ) -> Result<Scratch> {
-        let f = |n| f32s(ctx, ROWS * n);
+        let rows = ROWS.max(self.copy_limit + 1);
+        let f = |n| f32s(ctx, rows * n);
         let u = |n| Tensor::zeros(ctx, &[n], DType::U32);
         Ok(Scratch {
-            spec: self.w.mtp.as_ref().map(|_| MtpScratch::new(ctx)).transpose()?,
+            spec: self
+                .w
+                .mtp
+                .as_ref()
+                .map(|_| MtpScratch::new(ctx, self.copy_limit))
+                .transpose()?,
             next: u(2)?,
-            inputs: u(ROWS)?,
+            inputs: u(rows)?,
             logits: f32s(ctx, VOCAB)?,
             sampler: SamplerScratch::new(ctx, VOCAB)?,
             wide: f(9216)?,
@@ -480,9 +529,9 @@ impl LanguageModel for Nano {
             ik: f(128)?,
             iw: f(4)?,
             scores: f(CONTEXT)?,
-            selected: u(ROWS * 2048)?,
+            selected: u(rows * 2048)?,
             router: f(512)?,
-            ids: u(ROWS * 10)?,
+            ids: u(rows * 10)?,
             weights: f(10)?,
             latent: f(768)?,
             mid: f(40960)?,
@@ -590,7 +639,8 @@ impl Graph<'_> {
     fn linear(&self, w: &Tensor, x: &Tensor, y: &Tensor, activate: bool) -> Result<()> {
         let (n, k) = (w.shape()[0], w.shape()[1]);
         ensure!(
-            x.numel() >= k * self.rows
+            (1..=16).contains(&self.rows)
+                && x.numel() >= k * self.rows
                 && y.numel() >= n * self.rows
                 && n.is_multiple_of(4)
                 && k.is_multiple_of(4),
@@ -602,7 +652,8 @@ impl Graph<'_> {
                 2 => "nano_linear2",
                 3 => "nano_linear3",
                 4 => "nano_linear4",
-                _ => "nano_linear8",
+                5..=8 => "nano_linear8",
+                _ => "nano_linear16",
             },
             &[w, x, y],
             &[k, activate as usize, self.rows],
@@ -836,7 +887,7 @@ impl Nano {
         replay: Option<&Tensor>,
     ) -> Result<Graph<'a>> {
         ensure!(
-            (1..=ROWS).contains(&token.numel())
+            (1..=s.inputs.numel()).contains(&token.numel())
                 && state.pos + token.numel() <= state.cap,
             "Nano cache exhausted"
         );

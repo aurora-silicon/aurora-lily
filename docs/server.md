@@ -390,10 +390,12 @@ preloads regardless.
 
 ### Speculative depth
 
-On Linux, [Mistral 5 Nano](mistral5.md) defaults to up to two native
-MTP drafts when the target and draft layers fit in memory together.
-Use `--mtp-drafts 3` for a higher ceiling. Streaming the experts disables
-MTP. The verifier always uses the original BF16 vocabulary projection.
+On Linux, [Mistral 5 Nano](mistral5.md) starts at two native MTP drafts
+and adapts between plain steps and three proposals. Confidence trimming
+can shorten each chain. ContextCopy can substitute up to 15 candidates
+on long repeated spans in greedy or sampled requests, depending on the
+verification scratch budget. The target always uses the original BF16
+vocabulary projection. Streaming the experts disables MTP.
 
 On Linux, fully resident Qwen4-35B-A3B GGUF with Q8_0 routed experts,
 Q8 KV, compatible 16×16 matrix kernels and a wide verification window
@@ -425,11 +427,13 @@ sidecar (`--loop-passes`, `--loop-adaptive`, `--loop-tau-p1`, `--loop-tau-p2`),
 defaults `--mtp-drafts` to `0`, disables continuous batching, and isolates
 disk-tier sessions by sidecar identity.
 
-An explicit `--mtp-drafts` sets the ceiling. Use `--mtp-drafts 0` to turn
+An explicit `--mtp-drafts` sets the neural ceiling. Use `--mtp-drafts 0` to turn
 drafting off. With `LILY_ADAPTIVE_DEPTH=0`, the default remains three for
 native Qwen4 GGUF and two for Flash Q4 and DFlash2. `LILY_DRAFT_GATE=0`
 disables confidence trimming and keeps the Flash Q4 and DFlash2 defaults
-at two. Memory-limited loads and other models default to two.
+at two. With adaptive depth disabled, Nano defaults to two as well.
+Its gate and ContextCopy are independent of the adaptive depth setting.
+Other models and memory-limited loads default to two when supported.
 
 ContextCopy can propose longer verbatim matches within the verification
 window. On the seven-draft Flash Q4 path, the pending token and up to
@@ -438,11 +442,10 @@ ceiling to two also limits copies to two on this path. This can slow long
 verbatim runs. Explicit ceilings above seven can switch to a different
 reduction and change greedy output.
 
-Where the model's verify pass can take a step without drafts and keep the
-drafter's context (Inkling 2 with DSpark), the adaptive depth can also drop
-to zero: plain one-row steps, when the measured step times say drafting at
-the current acceptance emits fewer tokens per second, both by the depth
-choice's acceptance estimate and by a slower one. A plain step measures no
+Inkling 2 with DSpark and Mistral 5 Nano can take a plain one-row step
+while keeping the drafter's context current. Adaptive depth drops to zero
+when measured step times favor plain decoding under both the recent and
+longer-term acceptance estimates. A plain step measures no
 acceptance, so after 16 plain steps it drafts again for four steps; each
 such probe that ends back at zero doubles the interval, up to 64 steps. On
 a base M5 MacBook Air with Inkling 2 Mini, served steps took 32.4 ms plain,

@@ -5,11 +5,39 @@
 
 use super::*;
 use crate::kernels::sample::{
-    DraftDists, draft_params, draft_step, sample_draft_f32, sample_spec_f32,
+    DraftDists, draft_params, draft_step, sample_draft_f32, sample_draft_prob_f32,
+    sample_spec_f32,
 };
+use crate::spec_control::{MAX_COPY, NARROW_COPY};
 use anyhow::Context;
 
+/// The checkpoint trains three chained predictions. ContextCopy can
+/// supply more rows without running the neural head beyond its depth.
 pub(super) const MAX_DRAFTS: usize = 3;
+
+/// An extra row holds a GDP checkpoint, logits and, beyond eight rows,
+/// an indexer score vector and graph intermediates. Reserve a round 40 MiB.
+pub(super) fn extra_scratch(limit: usize) -> u64 {
+    limit.saturating_sub(MAX_DRAFTS) as u64 * (40 << 20)
+}
+
+pub(super) fn copy_window(spare: u64) -> usize {
+    if spare >= extra_scratch(MAX_COPY) {
+        MAX_COPY
+    } else if spare >= extra_scratch(NARROW_COPY) {
+        NARROW_COPY
+    } else {
+        MAX_DRAFTS
+    }
+}
+
+/// Use Lily's native MTP tail thresholds. Raw softmax maxima are independent
+/// of the sampled token at that position, so trimming leaves its proposal
+/// law intact. Always verify the first proposal, even when confidence is low.
+pub(super) fn gated_len(tail: &[f32]) -> usize {
+    1 + tail.iter().zip([0.4, 0.3]).take_while(|(p, floor)| **p >= *floor).count()
+}
+
 /// A second, smaller copy of the vocabulary projection for proposals.
 /// The target always checks them with the original BF16 matrix.
 pub(super) struct DraftHead {
@@ -59,19 +87,24 @@ pub(super) struct MtpScratch {
     logits: Tensor,
     draws: Tensor,
     proposals: Tensor,
-    dists: DraftDists,
+    pub(super) dists: DraftDists,
+    confidence: Tensor,
+    sums: Tensor,
 }
 
 impl MtpScratch {
-    pub(super) fn new(ctx: &MetalContext) -> Result<Self> {
+    pub(super) fn new(ctx: &MetalContext, limit: usize) -> Result<Self> {
+        let rows = limit + 1;
         Ok(Self {
-            hidden: f32s(ctx, (MAX_DRAFTS + 1) * 3072)?,
-            residual: f32s(ctx, ROWS * 3072)?,
-            replay: f32s(ctx, MAX_DRAFTS * RECURRENT)?,
-            logits: f32s(ctx, (MAX_DRAFTS + 1) * VOCAB)?,
-            draws: Tensor::zeros(ctx, &[MAX_DRAFTS + 1], DType::U32)?,
+            hidden: f32s(ctx, rows * 3072)?,
+            residual: f32s(ctx, rows.max(ROWS) * 3072)?,
+            replay: f32s(ctx, limit * RECURRENT)?,
+            logits: f32s(ctx, rows * VOCAB)?,
+            draws: Tensor::zeros(ctx, &[rows], DType::U32)?,
             proposals: Tensor::zeros(ctx, &[MAX_DRAFTS], DType::U32)?,
-            dists: DraftDists::new(ctx, MAX_DRAFTS)?,
+            dists: DraftDists::new(ctx, limit)?,
+            confidence: f32s(ctx, MAX_DRAFTS - 1)?,
+            sums: f32s(ctx, crate::kernels::elementwise::ARGMAX_GROUPS)?,
         })
     }
 }
@@ -250,20 +283,42 @@ impl Nano {
             } else {
                 g.linear(&self.w.output, &s.x, &s.logits, false)?;
             }
-            sample_draft_f32(
-                g.ctx,
-                &g.pass,
-                &s.logits,
-                &s.sampler,
-                &draft_params,
-                draft_step(step + j),
-                &spec.proposals.view(j, &[1])?,
-                &spec.dists.slot(j)?,
-            )?;
+            let out = spec.proposals.view(j, &[1])?;
+            let dist = spec.dists.slot(j)?;
+            let index = draft_step(step + j);
+            if self.draft_gate && j > 0 {
+                sample_draft_prob_f32(
+                    g.ctx,
+                    &g.pass,
+                    &s.logits,
+                    &s.sampler,
+                    &draft_params,
+                    index,
+                    &out,
+                    &dist,
+                    &spec.confidence.view(j - 1, &[1])?,
+                    &spec.sums,
+                )?;
+            } else {
+                sample_draft_f32(
+                    g.ctx,
+                    &g.pass,
+                    &s.logits,
+                    &s.sampler,
+                    &draft_params,
+                    index,
+                    &out,
+                    &dist,
+                )?;
+            }
         }
-        let pass = g.pass;
-        pass.commit_wait()?;
-        spec.proposals.view(0, &[n])?.to_u32()
+        g.pass.commit_wait()?;
+        let keep = if self.draft_gate && n > 1 {
+            gated_len(&spec.confidence.view(0, &[n - 1])?.to_f32()?)
+        } else {
+            n
+        };
+        spec.proposals.view(0, &[keep])?.to_u32()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -282,14 +337,18 @@ impl Nano {
         let spec = s.spec.as_ref().context("missing Nano MTP scratch")?;
         ensure!(state.verified.is_none(), "unfinished Nano verify pass");
         ensure!(
-            drafts.len() <= MAX_DRAFTS
+            drafts.len() <= self.copy_limit
                 && (pending as usize) < VOCAB
                 && drafts.iter().all(|&t| (t as usize) < VOCAB),
             "invalid Nano drafts"
         );
+        // ContextCopy does not know how much of this session still fits.
+        // Leave the last slot for the pending token even on a full match.
+        let drafts =
+            &drafts[..drafts.len().min(state.max_cap.saturating_sub(state.pos + 1))];
         let rows = drafts.len() + 1;
         state.ensure_capacity(ctx, state.pos + rows)?;
-        let mut ids = [pending; MAX_DRAFTS + 1];
+        let mut ids = [pending; MAX_COPY + 1];
         ids[1..rows].copy_from_slice(drafts);
         let token = s.inputs.view(0, &[rows])?;
         token.write_bytes(bytemuck::cast_slice(&ids[..rows]))?;

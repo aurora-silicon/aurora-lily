@@ -66,10 +66,30 @@ runtime FP8 rounding. Expect differences from the NVIDIA FP8 path.
 
 The server uses the checkpoint's MTP layer when all experts fit and
 there is room for the extra weights, verification scratch and requested
-session. It starts with up to two proposals. Use `--mtp-drafts 3` for the
-full three-token chain or `--mtp-drafts 0` for plain decoding. With
-streamed experts or a tight budget, the server keeps using plain decoding.
-Check the startup log for the selected placement.
+session. With streamed experts or a tight budget, the server keeps using
+plain decoding. Check the startup log for placement and verification width.
+
+By default Lily starts each request with two neural proposals. The shared
+depth controller uses recent acceptance and step times to choose between
+zero and three. Repeated full matches let it try the third prediction.
+A miss on a longer chain brings it back to two. When plain steps win,
+Lily periodically probes MTP again. A confidence gate always keeps the
+first proposal and trims the tail at the first low-confidence position.
+The thresholds are 0.4 for the second position and 0.3 for the third,
+using the raw softmax maximum before temperature and truncation.
+
+ContextCopy can replace the neural chain when the current suffix matches
+12 or more earlier tokens. It proposes up to seven tokens, then up to
+15 on a 64-token match after a fully accepted copy. During a sustained
+match Lily can skip the neural pass. This works for greedy and sampled
+requests. A copied token has proposal probability one, so the same
+rejection sampler can check it against the target.
+
+- `--mtp-drafts 0` turns off speculation. A positive value caps the neural
+  chain at up to three. Exact suffix copies have a separate limit.
+- `LILY_ADAPTIVE_DEPTH=0` fixes the requested neural depth (default two).
+- `LILY_DRAFT_GATE=0` disables confidence trimming.
+- `LILY_CONTEXT_COPY=0` disables copies and their extra scratch space.
 
 The draft layer combines the next token's embedding with the preceding
 hidden state. Each subsequent proposal uses the draft layer's own output.
@@ -85,17 +105,27 @@ copy of the vocabulary projection at load time to reduce draft bandwidth.
 The target always uses the checkpoint's BF16 projection. Set
 `LILY_NANO_BF16_DRAFT=1` to use it for proposals too.
 
+After reserving the session and draft projection, Lily allows 480 MiB
+of extra scratch for a 16-row verifier or 160 MiB for eight rows. With
+less room it uses the original four rows. One row holds the pending
+token. The prompt chunk stays at eight rows on the resident path.
+
 To compare fixed depths, use a real text file with at least 256 tokens.
 The JSON reports include generated token IDs and the speculative runs
 also report accepted and drafted counts.
 
 ```sh
 for n in 0 1 2 3; do
-  LILY_ADAPTIVE_DEPTH=0 LILY_CONTEXT_COPY=0 ./target/release/lily-bench \
+  LILY_ADAPTIVE_DEPTH=0 LILY_DRAFT_GATE=0 LILY_CONTEXT_COPY=0 \
+    ./target/release/lily-bench \
     --model "$model" --prompt-text prompt.txt --prompt-len 256 \
     --decode-steps 128 --drafts "$n" --json-out "nano-$n.json"
 done
 ```
+
+For the normal adaptive policy, run `lily-bench --drafts 3` without those
+environment overrides. Set `LILY_TRACE_SPEC=1` to inspect draft lengths and
+copy decisions on a synthetic prompt. The trace includes token IDs.
 
 ## Checking numerics
 

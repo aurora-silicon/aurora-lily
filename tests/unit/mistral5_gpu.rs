@@ -148,11 +148,12 @@ fn nano_prefill_matches_individual_projections() -> Result<()> {
     let ctx = MetalContext::new()?;
     let (n, k) = (24, 768);
     let weights: Vec<f32> = (0..n * k).map(|i| (i % 17) as f32 / 16. - 0.5).collect();
+    let width = crate::spec_control::MAX_COPY + 1;
     let inputs: Vec<f32> =
-        (0..ROWS * k).map(|i| (i % 13) as f32 / 32. - 0.25).collect();
+        (0..width * k).map(|i| (i % 13) as f32 / 32. - 0.25).collect();
     let w = Tensor::from_f32_as_bf16(&ctx, &weights, &[n, k])?;
-    let x = Tensor::from_f32(&ctx, &inputs, &[ROWS, k])?;
-    for rows in [1, 2, 3, 4, 7, 8] {
+    let x = Tensor::from_f32(&ctx, &inputs, &[width, k])?;
+    for rows in 1..=width {
         let g = Graph { rows, ctx: &ctx, pass: ctx.begin()? };
         let y = f32s(&ctx, rows * n)?;
         g.linear(&w, &x, &y, false)?;
@@ -254,6 +255,23 @@ fn nano_mtp_verify_every_prefix() -> Result<()> {
         &LoadOptions { mtp_drafts: 3, ..Default::default() },
     )?;
     assert_eq!(model.max_drafts(), 3);
+    assert!(model.supports_sampled_copy());
+    let limit = model.max_copy_drafts();
+    assert!(matches!(limit, 3 | 7 | 15));
+    let ceiling = model.default_mtp_drafts(&ctx);
+    assert_eq!(ceiling, if crate::spec_control::adaptive_depth_env() { 3 } else { 2 });
+    let mut adaptive = crate::spec_control::AdaptiveDepth::new(ceiling, true)
+        .with_serial_ramp(model.serial_draft_ramp())
+        .with_plain_steps(model.verifies_plain_steps());
+    assert_eq!(adaptive.depth(), 2);
+    for _ in 0..3 {
+        adaptive.observe(2, 2, 25.);
+    }
+    assert_eq!(adaptive.depth(), ceiling);
+    if ceiling == 3 {
+        assert_eq!(adaptive.observe(3, 1, 30.), 2);
+    }
+    eprintln!("Testing all {} Nano verification boundaries", limit + 1);
     let mut state = model.new_state(&ctx, 1)?;
     let mut s = model.new_scratch_with_capacity(&ctx, 32)?;
     let params = SamplingParams::greedy();
@@ -261,6 +279,7 @@ fn nano_mtp_verify_every_prefix() -> Result<()> {
     // Independent NumPy oracle on [BOS, MODEL_SETTINGS]. Check the
     // original projection even when the optional Q4 copy fits.
     let packed = model.draft_head.take();
+    let gate = std::mem::replace(&mut model.draft_gate, false);
     model.prefill(&ctx, &mut state, &mut s, &[1, 36], draw)?;
     assert_eq!(s.next.to_u32()?[0], 1032);
     for (j, (id, logit)) in
@@ -271,6 +290,7 @@ fn nano_mtp_verify_every_prefix() -> Result<()> {
         assert!((s.logits.to_f32()?[id as usize] - logit).abs() < 0.05);
     }
     model.draft_head = packed;
+    model.draft_gate = gate;
     state.reset()?;
     let prompt = [
         1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665, 37, 3,
@@ -285,7 +305,7 @@ fn nano_mtp_verify_every_prefix() -> Result<()> {
     // exercises convolution, GDP, the shifted MTP cache and the last hidden.
     let mut serial = vec![first];
     let mut reference = Vec::new();
-    for i in 0..4 {
+    for i in 0..=limit {
         model.prefill(&ctx, &mut state, &mut s, &[serial[i]], draw)?;
         serial.push(s.next.to_u32()?[0]);
         let drafts =
@@ -302,7 +322,7 @@ fn nano_mtp_verify_every_prefix() -> Result<()> {
             &mut state,
             &mut s,
             first,
-            &serial[1..4],
+            &serial[1..=limit],
             &params,
             1,
             3,
@@ -318,6 +338,26 @@ fn nano_mtp_verify_every_prefix() -> Result<()> {
         );
     }
     state.restore(&ctx, &saved)?;
+    // Restrict a copy burst at the context boundary. The pending input
+    // and one verified proposal occupy the two remaining positions.
+    let max = state.max_cap;
+    state.max_cap = state.pos + 2;
+    let (draws, pass) = model.verify(
+        &ctx,
+        &mut state,
+        &mut s,
+        first,
+        &serial[1..=limit],
+        &params,
+        1,
+        3,
+    )?;
+    assert_eq!(draws, &serial[1..=2]);
+    assert!(
+        model.finish_speculation(&ctx, &mut state, &mut s, 1, true, pass)?.is_empty()
+    );
+    state.max_cap = max;
+    state.restore(&ctx, &saved)?;
     let sampled =
         SamplingParams { temperature: 0.8, top_k: 32, presence_penalty: 0.2, ..params };
     let proposals = model.propose(&ctx, &mut state, &s, first, 3, &sampled, 1)?;
@@ -327,6 +367,20 @@ fn nano_mtp_verify_every_prefix() -> Result<()> {
     let counts = s.sampler.counts()?;
     assert_eq!(counts.iter().sum::<u32>(), 1);
     assert_eq!(counts[draws[0] as usize], 1);
+    // A deterministic copy has probability one. The wrong first token
+    // must be rejected even when a neural distribution occupied this slot.
+    s.begin_request();
+    state.restore(&ctx, &saved)?;
+    let copy = vec![0; limit];
+    model.set_copy_draft_dists(&mut s, &copy)?;
+    let (draws, pass) =
+        model.verify(&ctx, &mut state, &mut s, first, &copy, &sampled, 1, 3)?;
+    assert_ne!(draws[0], copy[0]);
+    model.finish_speculation(&ctx, &mut state, &mut s, 0, false, pass)?;
+    let counts = s.sampler.counts()?;
+    assert_eq!(counts.iter().sum::<u32>(), 1);
+    assert_eq!(counts[draws[0] as usize], 1);
+    assert!(state.recurrent.contents() == reference[0].0.recurrent.contents());
     Ok(())
 }
 
@@ -389,4 +443,27 @@ fn nano_mxfp4_all_codes_and_scales() -> Result<()> {
     g.pass.commit_wait()?;
     assert_eq!(out.to_f32()?, expected);
     Ok(())
+}
+
+#[test]
+fn nano_verify_window_respects_scratch_budget() {
+    use crate::spec_control::{MAX_COPY, NARROW_COPY};
+    assert_eq!(spec::extra_scratch(0), 0);
+    assert_eq!(spec::extra_scratch(MAX_DRAFTS), 0);
+    let narrow = spec::extra_scratch(NARROW_COPY);
+    let wide = spec::extra_scratch(MAX_COPY);
+    assert_eq!(spec::copy_window(narrow - 1), MAX_DRAFTS);
+    assert_eq!(spec::copy_window(narrow), NARROW_COPY);
+    assert_eq!(spec::copy_window(wide - 1), NARROW_COPY);
+    assert_eq!(spec::copy_window(wide), MAX_COPY);
+}
+
+#[test]
+fn nano_confidence_gate_keeps_a_contiguous_prefix() {
+    assert_eq!(spec::gated_len(&[]), 1);
+    assert_eq!(spec::gated_len(&[0.4]), 2);
+    assert_eq!(spec::gated_len(&[0.399, 1.0]), 1);
+    assert_eq!(spec::gated_len(&[1.0, 0.299]), 2);
+    assert_eq!(spec::gated_len(&[0.4, 0.3]), 3);
+    assert_eq!(spec::gated_len(&[f32::NAN, 1.0]), 1);
 }
