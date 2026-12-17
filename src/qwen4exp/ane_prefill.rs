@@ -33,7 +33,8 @@ use crate::ane::{DRM_ANE_ABI_V3, probe_devices};
 use crate::ane_ffn::{
     AneKickHandle, AneLinear, AneQuant, DEFAULT_MIN_ROWS, PendingRing, SEM_RING_SLOTS,
     compile_swiglu_ffn_weights, compile_weights_with_bias,
-    estimate_gated_ffn_resident_bytes, estimate_linear_resident_bytes,
+    estimate_gated_ffn_resident_bytes_with_snapshot,
+    estimate_linear_resident_bytes_with_snapshot, h16_load_transient_hwx_bytes,
     parse_prefill_env_with_default, resolve_prefill_config_with_default,
 };
 use crate::ane_hwx::AneTarget;
@@ -269,21 +270,42 @@ impl Qwen4AnePrefill {
 
         let batch_layers = if max_ane_bytes.is_some() { 1 } else { COMPILE_BATCH_LAYERS };
 
+        let retain_snapshot = !dev.drops_h16_replay_snapshot();
         let est_lin_bytes = |in_c: usize, out_c: usize, cm: usize| -> u64 {
-            estimate_linear_resident_bytes(quant, in_c, out_c, cm)
+            estimate_linear_resident_bytes_with_snapshot(
+                quant,
+                in_c,
+                out_c,
+                cm,
+                retain_snapshot,
+            )
+        };
+        let est_lin_peak = |in_c: usize, out_c: usize, cm: usize| -> u64 {
+            // `H16_LOAD` transiently holds the `.hwx` copy before freeing it on
+            // `DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT` kernels.
+            estimate_linear_resident_bytes_with_snapshot(quant, in_c, out_c, cm, true)
         };
         let est_shared_bytes = |cm: usize| -> u64 {
-            estimate_gated_ffn_resident_bytes(quant, h, fs, cm)
+            estimate_gated_ffn_resident_bytes_with_snapshot(
+                quant,
+                h,
+                fs,
+                cm,
+                retain_snapshot,
+            )
         };
-        let layer_min_resident_bytes = |il: usize| -> u64 {
+        let est_shared_peak = |cm: usize| -> u64 {
+            estimate_gated_ffn_resident_bytes_with_snapshot(quant, h, fs, cm, true)
+        };
+        let layer_min_peak_bytes = |il: usize| -> u64 {
             let kind = cfg.layer_types[il];
             if enable_mixer {
                 match kind {
-                    LayerType::LinearAttention => est_lin_bytes(h, gdn_in_out, chunk_m),
-                    LayerType::FullAttention => est_lin_bytes(h, attn_qkv_out, chunk_m),
+                    LayerType::LinearAttention => est_lin_peak(h, gdn_in_out, chunk_m),
+                    LayerType::FullAttention => est_lin_peak(h, attn_qkv_out, chunk_m),
                 }
             } else if enable_shared {
-                est_shared_bytes(shared_chunk_m)
+                est_shared_peak(shared_chunk_m)
             } else {
                 0
             }
@@ -296,8 +318,7 @@ impl Qwen4AnePrefill {
             }
             let first_il = layer_order[batch_start];
             if let Some(cap) = max_ane_bytes
-                && total_resident_bytes
-                    .saturating_add(layer_min_resident_bytes(first_il))
+                && total_resident_bytes.saturating_add(layer_min_peak_bytes(first_il))
                     > cap
             {
                 if total_resident_bytes > 0 {
@@ -309,17 +330,17 @@ impl Qwen4AnePrefill {
                 break;
             }
             // Only compile layers whose first projection can still fit within
-            // the remaining total ANE budget so we never compile a batch we
-            // cannot afford to load.
+            // the remaining total ANE budget (including transient H16_LOAD
+            // snapshot headroom) so we never compile a batch we cannot load.
             let mut batch_end = batch_start;
             let mut planned_bytes = total_resident_bytes;
             while batch_end < layer_order.len()
                 && batch_end - batch_start < batch_layers
             {
                 let il = layer_order[batch_end];
-                let first_est = layer_min_resident_bytes(il);
+                let first_peak = layer_min_peak_bytes(il);
                 if let Some(cap) = max_ane_bytes
-                    && planned_bytes.saturating_add(first_est) > cap
+                    && planned_bytes.saturating_add(first_peak) > cap
                 {
                     break;
                 }
@@ -452,8 +473,13 @@ impl Qwen4AnePrefill {
                         return None;
                     }
                     let (hwx, in_c, out_c) = spec?;
+                    let transient =
+                        h16_load_transient_hwx_bytes(hwx.len(), retain_snapshot);
                     if let Some(cap) = max_ane_bytes
-                        && total_resident_bytes.saturating_add(est) > cap
+                        && total_resident_bytes
+                            .saturating_add(est)
+                            .saturating_add(transient)
+                            > cap
                     {
                         eprintln!(
                             "qwen4 ane: reached total ANE budget ({:.0} MiB) at layer {il} ({label}); remaining layers stay on GPU",

@@ -164,8 +164,10 @@ fn build_synthetic_hwx(
 #[test]
 fn uapi_ioctl_numbers_and_offsets() {
     // Matches include/uapi/drm/ane_accel.h and include/uapi/drm/drm.h on 64-bit Linux:
-    // DRM_IOWR(0x40 + 0x00, 32) = (3 << 30) | (32 << 16) | ('d' << 8) | 0x40
-    assert_eq!(IOCTL_ANE_GET_CAPS, 0xc020_6440);
+    // DRM_IOWR(0x40 + 0x00, 48) = (3 << 30) | (48 << 16) | ('d' << 8) | 0x40
+    assert_eq!(IOCTL_ANE_GET_CAPS, 0xc030_6440);
+    assert_eq!(IOCTL_ANE_GET_CAPS_V3_M3, 0xc028_6440);
+    assert_eq!(IOCTL_ANE_GET_CAPS_V1, 0xc020_6440);
     assert_eq!(IOCTL_ANE_BO_INIT, 0xc018_6441);
     assert_eq!(IOCTL_ANE_BO_FREE, 0xc008_6442);
     assert_eq!(IOCTL_ANE_SUBMIT, 0xc098_6443);
@@ -179,6 +181,18 @@ fn uapi_ioctl_numbers_and_offsets() {
     assert_eq!(h16_mmap_offset(0), 1u64 << 32);
     assert_eq!(h16_mmap_offset(3), 4u64 << 32);
 
+    // effective_cap_flags only reads cap_flags when the kernel reports size >= 48.
+    let mut caps = DrmAneGetCaps {
+        size: 32,
+        cap_flags: DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT,
+        ..DrmAneGetCaps::default()
+    };
+    assert_eq!(effective_cap_flags(&caps), 0);
+    caps.size = 40;
+    assert_eq!(effective_cap_flags(&caps), 0);
+    caps.size = 48;
+    assert_eq!(effective_cap_flags(&caps), DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT);
+
     let v3_m1 = AneDeviceInfo {
         path: PathBuf::from("/dev/accel/accel0"),
         driver_name: "ane".to_owned(),
@@ -187,26 +201,37 @@ fn uapi_ioctl_numbers_and_offsets() {
         drm_minor: 1,
         abi_version: DRM_ANE_ABI_V3,
         chip_family: DRM_ANE_CHIP_H16,
+        cap_flags: 0,
         wedged: Some(false),
     };
     assert!(v3_m1.supports_h16_in_place());
     assert!(!v3_m1.supports_h16_dmabuf_sync());
+    assert!(!v3_m1.drops_h16_replay_snapshot());
     assert!(!v3_m1.supports_v1_dmabuf_sync());
 
-    let mut v3_m2 = v3_m1.clone();
-    v3_m2.drm_minor = 2;
-    assert!(v3_m2.supports_h16_in_place());
-    assert!(v3_m2.supports_h16_dmabuf_sync());
+    // drm_minor alone must not enable snapshot drop without the capability bit.
+    let mut v3_m5_no_cap = v3_m1.clone();
+    v3_m5_no_cap.drm_minor = 5;
+    assert!(v3_m5_no_cap.supports_h16_in_place());
+    assert!(v3_m5_no_cap.supports_h16_dmabuf_sync());
+    assert!(!v3_m5_no_cap.drops_h16_replay_snapshot());
+
+    let mut v3_cap = v3_m1.clone();
+    v3_cap.drm_minor = 4;
+    v3_cap.cap_flags = DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT;
+    assert!(v3_cap.drops_h16_replay_snapshot());
 
     let v1_m1 = AneDeviceInfo {
         drm_major: 1,
         drm_minor: 1,
         abi_version: DRM_ANE_ABI_V1,
         chip_family: DRM_ANE_CHIP_H13,
+        cap_flags: DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT,
         ..v3_m1
     };
     assert!(v1_m1.supports_v1_dmabuf_sync());
     assert!(!v1_m1.supports_h16_dmabuf_sync());
+    assert!(!v1_m1.drops_h16_replay_snapshot());
 }
 
 #[test]
@@ -318,11 +343,21 @@ fn hwx_kernel_resident_bytes_counts_snapshot_segments_and_aux() {
     // + segments: __TEXT (0x4000), __in0 (0x4000), __out0 (0x8000),
     //   __KERN_0 (0x4000), __DATA (0x10000) = 0x24000
     // + 4 aux sections (4 * 0x4000 = 0x10000)
-    // = 0x38000 total; subtracting imported dma-buf surfaces (0x4000 + 0x8000)
-    // leaves 0x2c000 outside Vulkan.
+    // + 2 MiB EXPP process pool (H16_EXPP_POOL_BYTES)
+    // = 0x38000 + H16_EXPP_POOL_BYTES total; subtracting imported dma-buf
+    // surfaces (0x4000 + 0x8000) leaves 0x2c000 + H16_EXPP_POOL_BYTES outside Vulkan.
     let total = hwx_kernel_resident_bytes(&hwx, &sec).unwrap();
-    assert_eq!(total, 0x38000);
-    assert_eq!(total.saturating_sub(0x4000 + 0x8000), 0x2c000);
+    assert_eq!(total, 0x38000 + H16_EXPP_POOL_BYTES);
+    assert_eq!(total.saturating_sub(0x4000 + 0x8000), 0x2c000 + H16_EXPP_POOL_BYTES);
+
+    // Dropping the HWX replay snapshot saves exactly round_up_16k(hwx.len())
+    // while retaining mapped segments, aux sections, and the 2 MiB EXPP pool.
+    let with_snap = hwx_kernel_resident_bytes_for(&hwx, &sec, true).unwrap();
+    let without_snap = hwx_kernel_resident_bytes_for(&hwx, &sec, false).unwrap();
+    let snap_bytes = hwx.len().next_multiple_of(16384);
+    assert_eq!(with_snap, total);
+    assert_eq!(with_snap - without_snap, snap_bytes);
+    assert_eq!(without_snap, 0x34000 + H16_EXPP_POOL_BYTES);
 
     // An unmapped __PAGEZERO guard segment must not add to the estimate.
     let mut with_pz = Vec::new();

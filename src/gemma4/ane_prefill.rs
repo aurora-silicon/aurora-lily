@@ -43,7 +43,8 @@ use crate::ane::{DRM_ANE_ABI_V3, probe_devices};
 use crate::ane_ffn::{
     AneKickHandle, AneLinear, AneQuant, DEFAULT_MIN_ROWS, PendingRing, SEM_RING_SLOTS,
     compile_geglu_ffn_weights, compile_weights_with_bias,
-    estimate_gated_ffn_resident_bytes, estimate_linear_resident_bytes,
+    estimate_gated_ffn_resident_bytes_with_snapshot,
+    estimate_linear_resident_bytes_with_snapshot, h16_load_transient_hwx_bytes,
     parse_prefill_env_with_default, resolve_prefill_config_with_default,
 };
 use crate::ane_hwx::AneTarget;
@@ -245,6 +246,7 @@ impl Gemma4AnePrefill {
         struct LoadBudget {
             max_ane_bytes: Option<u64>,
             dmabuf_sync: bool,
+            retain_snapshot: bool,
             hwx_bytes: u64,
             surface_bytes: u64,
             non_vulkan_bytes: u64,
@@ -252,9 +254,10 @@ impl Gemma4AnePrefill {
             hit: bool,
         }
         impl LoadBudget {
-            fn fits_est(&self, est: u64) -> bool {
-                self.max_ane_bytes
-                    .is_none_or(|cap| self.resident_bytes.saturating_add(est) <= cap)
+            fn fits_est(&self, peak_est: u64) -> bool {
+                self.max_ane_bytes.is_none_or(|cap| {
+                    self.resident_bytes.saturating_add(peak_est) <= cap
+                })
             }
 
             #[allow(clippy::too_many_arguments)]
@@ -266,10 +269,24 @@ impl Gemma4AnePrefill {
                 cm: usize,
                 in_c: usize,
                 out_c: usize,
+                est: u64,
                 il: usize,
                 label: &str,
             ) -> Option<AneLinear> {
                 let hwx_len = hwx.len() as u64;
+                let transient =
+                    h16_load_transient_hwx_bytes(hwx.len(), self.retain_snapshot);
+                if let Some(cap) = self.max_ane_bytes
+                    && self.resident_bytes.saturating_add(est).saturating_add(transient)
+                        > cap
+                {
+                    eprintln!(
+                        "gemma4 ane: reached total ANE budget ({:.0} MiB) at layer {il} ({label}); remaining stay on GPU",
+                        cap as f64 / (1u64 << 20) as f64,
+                    );
+                    self.hit = true;
+                    return None;
+                }
                 match AneLinear::load_hwx(
                     ctx,
                     dev_path,
@@ -313,10 +330,12 @@ impl Gemma4AnePrefill {
             }
         }
 
+        let retain_snapshot = !dev.drops_h16_replay_snapshot();
         let mut layers: Vec<Option<Gemma4AneLayer>> = (0..n_layer).map(|_| None).collect();
         let mut budget = LoadBudget {
             max_ane_bytes,
             dmabuf_sync,
+            retain_snapshot,
             hwx_bytes: 0,
             surface_bytes: 0,
             non_vulkan_bytes: 0,
@@ -337,9 +356,17 @@ impl Gemma4AnePrefill {
                 }
                 // E2B's layers differ in width (Config::ff).
                 let ff = cfg.ff_of(il);
-                let dense_est =
-                    estimate_gated_ffn_resident_bytes(quant, h, ff, chunk_m);
-                if !budget.fits_est(dense_est) {
+                let dense_est = estimate_gated_ffn_resident_bytes_with_snapshot(
+                    quant,
+                    h,
+                    ff,
+                    chunk_m,
+                    retain_snapshot,
+                );
+                let dense_peak = estimate_gated_ffn_resident_bytes_with_snapshot(
+                    quant, h, ff, chunk_m, true,
+                );
+                if !budget.fits_est(dense_peak) {
                     if let Some(cap) = budget.max_ane_bytes
                         && budget.resident_bytes > 0
                     {
@@ -378,6 +405,7 @@ impl Gemma4AnePrefill {
                             chunk_m,
                             h,
                             h,
+                            dense_est,
                             il,
                             "dense_ffn",
                         ) {
@@ -413,10 +441,19 @@ impl Gemma4AnePrefill {
                 } else {
                     qw
                 };
-                let qk_est = estimate_linear_resident_bytes(quant, h, qk_out, chunk_m);
+                let qk_est = estimate_linear_resident_bytes_with_snapshot(
+                    quant,
+                    h,
+                    qk_out,
+                    chunk_m,
+                    retain_snapshot,
+                );
+                let qk_peak = estimate_linear_resident_bytes_with_snapshot(
+                    quant, h, qk_out, chunk_m, true,
+                );
                 let mut qk_lin = None;
                 if lw.q.cols == h {
-                    if !budget.fits_est(qk_est) {
+                    if !budget.fits_est(qk_peak) {
                         budget.hit = true;
                     } else if let Ok(mut w_qk) = dequant_qweight_f32(&lw.q) {
                         let ok_k = if fuse_k {
@@ -438,7 +475,8 @@ impl Gemma4AnePrefill {
                             )
                         {
                             qk_lin = budget.try_load(
-                                ctx, dev_path, hwx, chunk_m, h, qk_out, il, "attn_qk",
+                                ctx, dev_path, hwx, chunk_m, h, qk_out, qk_est, il,
+                                "attn_qk",
                             );
                         }
                     }
@@ -446,9 +484,17 @@ impl Gemma4AnePrefill {
 
                 let mut o_lin = None;
                 if !budget.hit && lw.o.cols == qw && lw.o.rows == h {
-                    let o_est =
-                        estimate_linear_resident_bytes(quant, qw, h, o_chunk_m);
-                    if !budget.fits_est(o_est) {
+                    let o_est = estimate_linear_resident_bytes_with_snapshot(
+                        quant,
+                        qw,
+                        h,
+                        o_chunk_m,
+                        retain_snapshot,
+                    );
+                    let o_peak = estimate_linear_resident_bytes_with_snapshot(
+                        quant, qw, h, o_chunk_m, true,
+                    );
+                    if !budget.fits_est(o_peak) {
                         budget.hit = true;
                     } else if let Ok(w_o) = dequant_qweight_f32(&lw.o)
                         && let Ok(hwx) = compile_weights_with_bias(
@@ -456,7 +502,7 @@ impl Gemma4AnePrefill {
                         )
                     {
                         o_lin = budget.try_load(
-                            ctx, dev_path, hwx, o_chunk_m, qw, h, il, "attn_o",
+                            ctx, dev_path, hwx, o_chunk_m, qw, h, o_est, il, "attn_o",
                         );
                     }
                 }
