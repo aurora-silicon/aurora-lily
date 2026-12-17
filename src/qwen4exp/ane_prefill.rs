@@ -31,13 +31,13 @@ use super::config::{LayerType, Qwen4ExpConfig};
 use super::gguf::{dequant_attn_ane, dequant_gdn_ane, dequant_shared_ffn_ane};
 use crate::ane::{DRM_ANE_ABI_V3, probe_devices};
 use crate::ane_ffn::{
-    AneKickHandle, AneLinear, AneQuant, DEFAULT_MIN_ROWS, PendingRing, SEM_RING_SLOTS,
-    compile_swiglu_ffn_weights, compile_weights_with_bias,
-    estimate_gated_ffn_resident_bytes_with_snapshot,
-    estimate_linear_resident_bytes_with_snapshot, h16_load_transient_hwx_bytes,
-    parse_prefill_env_with_default, resolve_prefill_config_with_default,
+    AneKickHandle, AneLinear, AneQuant, AneSharedSurfacePair, DEFAULT_MIN_ROWS,
+    PendingRing, SEM_RING_SLOTS, compile_swiglu_ffn_weights, compile_weights_with_bias,
+    estimate_gated_ffn_resident_bytes_for, estimate_linear_resident_bytes_for,
+    h16_load_transient_hwx_bytes, parse_prefill_env_with_default,
+    resolve_prefill_config_with_default,
 };
-use crate::ane_hwx::AneTarget;
+use crate::ane_hwx::{AneTarget, surface_alloc_bytes};
 use crate::gguf::Gguf;
 use crate::metal::{ComputePass, MetalContext};
 use crate::tensor::Tensor;
@@ -84,6 +84,7 @@ pub struct Qwen4AnePrefill {
     pub min_rows: usize,
     pub quant: AneQuant,
     pub dmabuf_sync: bool,
+    pub shared_surfaces: bool,
     matrix_units: bool,
     pub surface_bytes: u64,
     pub non_vulkan_bytes: u64,
@@ -268,60 +269,108 @@ impl Qwen4AnePrefill {
         let mut shared_loaded_layers = 0usize;
         let mut stopped = false;
 
-        let batch_layers = if max_ane_bytes.is_some() { 1 } else { COMPILE_BATCH_LAYERS };
+        let batch_layers =
+            if max_ane_bytes.is_some() { 1 } else { COMPILE_BATCH_LAYERS };
+
+        let layer_order = build_layer_order(n_layer, max_layers, loop_core);
+        let use_shared_surfaces = dmabuf_sync && dev.supports_h16_external_surfaces();
+        let pool_sizes = compute_surface_pool_sizes(
+            cfg,
+            &layer_order,
+            enable_mixer,
+            enable_shared,
+            chunk_m,
+            shared_chunk_m,
+        );
+        // Allocate each role's shared surface pool lazily on the first loaded
+        // projection of that role so an unused pool (e.g. `shared_pool` under
+        // a tight `max_ane_bytes`) never starves earlier layer-0 projections.
+        let mut mixer_pool = LazySharedPool::new(
+            use_shared_surfaces,
+            pool_sizes.mixer_in_bytes,
+            pool_sizes.mixer_out_bytes,
+        );
+        let mut shared_pool = LazySharedPool::new(
+            use_shared_surfaces,
+            pool_sizes.shared_in_bytes,
+            pool_sizes.shared_out_bytes,
+        );
 
         let retain_snapshot = !dev.drops_h16_replay_snapshot();
-        let est_lin_bytes = |in_c: usize, out_c: usize, cm: usize| -> u64 {
-            estimate_linear_resident_bytes_with_snapshot(
-                quant,
-                in_c,
-                out_c,
-                cm,
-                retain_snapshot,
-            )
-        };
-        let est_lin_peak = |in_c: usize, out_c: usize, cm: usize| -> u64 {
-            // `H16_LOAD` transiently holds the `.hwx` copy before freeing it on
-            // `DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT` kernels.
-            estimate_linear_resident_bytes_with_snapshot(quant, in_c, out_c, cm, true)
-        };
-        let est_shared_bytes = |cm: usize| -> u64 {
-            estimate_gated_ffn_resident_bytes_with_snapshot(
+        let est_lin_bytes =
+            |in_c: usize, out_c: usize, cm: usize, incl_surf: bool| -> u64 {
+                estimate_linear_resident_bytes_for(
+                    quant,
+                    in_c,
+                    out_c,
+                    cm,
+                    retain_snapshot,
+                    incl_surf,
+                )
+            };
+        let est_lin_peak =
+            |in_c: usize, out_c: usize, cm: usize, incl_surf: bool| -> u64 {
+                // `H16_LOAD` transiently holds the `.hwx` copy before freeing it on
+                // `DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT` kernels.
+                estimate_linear_resident_bytes_for(
+                    quant, in_c, out_c, cm, true, incl_surf,
+                )
+            };
+        let est_shared_bytes = |cm: usize, incl_surf: bool| -> u64 {
+            estimate_gated_ffn_resident_bytes_for(
                 quant,
                 h,
                 fs,
                 cm,
                 retain_snapshot,
+                incl_surf,
             )
         };
-        let est_shared_peak = |cm: usize| -> u64 {
-            estimate_gated_ffn_resident_bytes_with_snapshot(quant, h, fs, cm, true)
+        let est_shared_peak = |cm: usize, incl_surf: bool| -> u64 {
+            estimate_gated_ffn_resident_bytes_for(quant, h, fs, cm, true, incl_surf)
         };
-        let layer_min_peak_bytes = |il: usize| -> u64 {
-            let kind = cfg.layer_types[il];
-            if enable_mixer {
-                match kind {
-                    LayerType::LinearAttention => est_lin_peak(h, gdn_in_out, chunk_m),
-                    LayerType::FullAttention => est_lin_peak(h, attn_qkv_out, chunk_m),
+        let layer_min_peak_bytes = |il: usize,
+                                    mixer_pending: u64,
+                                    mixer_uses_shared: bool,
+                                    shared_pending: u64,
+                                    shared_uses_shared: bool|
+         -> u64 {
+            let mixer_first_peak = match cfg.layer_types[il] {
+                LayerType::LinearAttention => {
+                    est_lin_peak(h, gdn_in_out, chunk_m, !mixer_uses_shared)
                 }
-            } else if enable_shared {
-                est_shared_peak(shared_chunk_m)
-            } else {
-                0
-            }
+                LayerType::FullAttention => {
+                    est_lin_peak(h, attn_qkv_out, chunk_m, !mixer_uses_shared)
+                }
+            };
+            let shared_first_peak =
+                est_shared_peak(shared_chunk_m, !shared_uses_shared);
+            first_projection_peak_bytes(
+                enable_mixer,
+                enable_shared,
+                mixer_first_peak,
+                shared_first_peak,
+                mixer_pending,
+                shared_pending,
+            )
         };
 
-        let layer_order = build_layer_order(n_layer, max_layers, loop_core);
         for batch_start in (0..layer_order.len()).step_by(batch_layers) {
             if stopped {
                 break;
             }
             let first_il = layer_order[batch_start];
+            let first_layer_peak = layer_min_peak_bytes(
+                first_il,
+                mixer_pool.pending_bytes(),
+                mixer_pool.uses_shared(),
+                shared_pool.pending_bytes(),
+                shared_pool.uses_shared(),
+            );
             if let Some(cap) = max_ane_bytes
-                && total_resident_bytes.saturating_add(layer_min_peak_bytes(first_il))
-                    > cap
+                && total_resident_bytes.saturating_add(first_layer_peak) > cap
             {
-                if total_resident_bytes > 0 {
+                if mixer_loaded_projs > 0 || shared_loaded_layers > 0 {
                     eprintln!(
                         "qwen4 ane: reached total ANE budget ({:.0} MiB) before layer {first_il}; remaining layers stay on GPU",
                         cap as f64 / (1u64 << 20) as f64
@@ -331,14 +380,25 @@ impl Qwen4AnePrefill {
             }
             // Only compile layers whose first projection can still fit within
             // the remaining total ANE budget (including transient H16_LOAD
-            // snapshot headroom) so we never compile a batch we cannot load.
+            // snapshot headroom and any unallocated role surface pool) so we
+            // never compile a batch we cannot load.
             let mut batch_end = batch_start;
             let mut planned_bytes = total_resident_bytes;
+            let mut planned_mixer_pending = mixer_pool.pending_bytes();
+            let mut planned_shared_pending = shared_pool.pending_bytes();
+            let mixer_incl = !mixer_pool.uses_shared();
+            let shared_incl = !shared_pool.uses_shared();
             while batch_end < layer_order.len()
                 && batch_end - batch_start < batch_layers
             {
                 let il = layer_order[batch_end];
-                let first_peak = layer_min_peak_bytes(il);
+                let first_peak = layer_min_peak_bytes(
+                    il,
+                    planned_mixer_pending,
+                    mixer_pool.uses_shared(),
+                    planned_shared_pending,
+                    shared_pool.uses_shared(),
+                );
                 if let Some(cap) = max_ane_bytes
                     && planned_bytes.saturating_add(first_peak) > cap
                 {
@@ -346,21 +406,28 @@ impl Qwen4AnePrefill {
                 }
                 let kind = cfg.layer_types[il];
                 let layer_est = (if enable_mixer {
-                    match kind {
+                    let pool_cost = std::mem::take(&mut planned_mixer_pending);
+                    pool_cost.saturating_add(match kind {
                         LayerType::LinearAttention => {
-                            est_lin_bytes(h, gdn_in_out, chunk_m)
-                                .saturating_add(est_lin_bytes(gdn_inner, h, chunk_m))
+                            est_lin_bytes(h, gdn_in_out, chunk_m, mixer_incl)
+                                .saturating_add(est_lin_bytes(
+                                    gdn_inner, h, chunk_m, mixer_incl,
+                                ))
                         }
                         LayerType::FullAttention => {
-                            est_lin_bytes(h, attn_qkv_out, chunk_m)
-                                .saturating_add(est_lin_bytes(attn_hq, h, chunk_m))
+                            est_lin_bytes(h, attn_qkv_out, chunk_m, mixer_incl)
+                                .saturating_add(est_lin_bytes(
+                                    attn_hq, h, chunk_m, mixer_incl,
+                                ))
                         }
-                    }
+                    })
                 } else {
                     0
                 })
                 .saturating_add(if enable_shared {
-                    est_shared_bytes(shared_chunk_m)
+                    let pool_cost = std::mem::take(&mut planned_shared_pending);
+                    pool_cost
+                        .saturating_add(est_shared_bytes(shared_chunk_m, shared_incl))
                 } else {
                     0
                 });
@@ -466,7 +533,9 @@ impl Qwen4AnePrefill {
                 let il = item.il;
                 let mut load_one = |spec: Option<(Vec<u8>, usize, usize)>,
                                     cm: usize,
-                                    est: u64,
+                                    est_no_surf: u64,
+                                    est_with_surf: u64,
+                                    pool_slot: &mut LazySharedPool,
                                     label: &str|
                  -> Option<AneLinear> {
                     if stopped {
@@ -475,8 +544,15 @@ impl Qwen4AnePrefill {
                     let (hwx, in_c, out_c) = spec?;
                     let transient =
                         h16_load_transient_hwx_bytes(hwx.len(), retain_snapshot);
+                    let pending_pool = pool_slot.pending_bytes();
+                    let est = if pool_slot.uses_shared() {
+                        est_no_surf
+                    } else {
+                        est_with_surf
+                    };
                     if let Some(cap) = max_ane_bytes
                         && total_resident_bytes
+                            .saturating_add(pending_pool)
                             .saturating_add(est)
                             .saturating_add(transient)
                             > cap
@@ -488,7 +564,55 @@ impl Qwen4AnePrefill {
                         stopped = true;
                         return None;
                     }
-                    match AneLinear::load_hwx(
+                    let mut created_pool: Option<(u64, u64)> = None;
+                    if let LazySharedPool::Pending { in_bytes, out_bytes } = *pool_slot
+                    {
+                        match AneSharedSurfacePair::create(
+                            ctx, dev_path, in_bytes, out_bytes,
+                        ) {
+                            Ok(pair) => {
+                                let pool_surf = pair.surface_bytes() as u64;
+                                let pool_total = pair.total_bytes() as u64;
+                                if let Some(cap) = max_ane_bytes
+                                    && total_resident_bytes
+                                        .saturating_add(pool_total)
+                                        .saturating_add(est_no_surf)
+                                        .saturating_add(transient)
+                                        > cap
+                                {
+                                    eprintln!(
+                                        "qwen4 ane: reached total ANE budget ({:.0} MiB) at layer {il} ({label}); remaining layers stay on GPU",
+                                        cap as f64 / (1u64 << 20) as f64
+                                    );
+                                    drop(pair);
+                                    stopped = true;
+                                    return None;
+                                }
+                                *pool_slot = LazySharedPool::Ready(pair);
+                                created_pool = Some((pool_surf, pool_total));
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "qwen4 ane: shared surface pool create failed ({label}: {e:#}); falling back to per-program surfaces"
+                                );
+                                *pool_slot = LazySharedPool::Disabled;
+                                if let Some(cap) = max_ane_bytes
+                                    && total_resident_bytes
+                                        .saturating_add(est_with_surf)
+                                        .saturating_add(transient)
+                                        > cap
+                                {
+                                    eprintln!(
+                                        "qwen4 ane: reached total ANE budget ({:.0} MiB) at layer {il} ({label}); remaining layers stay on GPU",
+                                        cap as f64 / (1u64 << 20) as f64
+                                    );
+                                    stopped = true;
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                    match AneLinear::load_hwx_with_shared_surfaces(
                         ctx,
                         dev_path,
                         &hwx,
@@ -496,31 +620,45 @@ impl Qwen4AnePrefill {
                         in_c,
                         out_c,
                         dmabuf_sync,
+                        pool_slot.as_pair(),
                     ) {
                         Ok(lin) => {
+                            let (pool_surf, pool_total) =
+                                created_pool.unwrap_or((0, 0));
                             let actual = lin.total_resident_bytes() as u64;
                             if let Some(cap) = max_ane_bytes
-                                && total_resident_bytes.saturating_add(actual) > cap
+                                && total_resident_bytes
+                                    .saturating_add(pool_total)
+                                    .saturating_add(actual)
+                                    > cap
                             {
                                 eprintln!(
                                     "qwen4 ane: reached total ANE budget ({:.0} MiB) at layer {il} ({label}); remaining layers stay on GPU",
                                     cap as f64 / (1u64 << 20) as f64
                                 );
                                 drop(lin);
+                                if created_pool.is_some() {
+                                    *pool_slot = LazySharedPool::Disabled;
+                                }
                                 stopped = true;
                                 return None;
                             }
                             total_hwx_bytes =
                                 total_hwx_bytes.saturating_add(hwx.len() as u64);
                             total_surface_bytes = total_surface_bytes
+                                .saturating_add(pool_surf)
                                 .saturating_add(lin.surface_bytes() as u64);
                             total_non_vulkan_bytes = total_non_vulkan_bytes
                                 .saturating_add(lin.non_vulkan_resident_bytes() as u64);
-                            total_resident_bytes =
-                                total_resident_bytes.saturating_add(actual);
+                            total_resident_bytes = total_resident_bytes
+                                .saturating_add(pool_total)
+                                .saturating_add(actual);
                             Some(lin)
                         }
                         Err(e) => {
+                            if created_pool.is_some() {
+                                *pool_slot = LazySharedPool::Disabled;
+                            }
                             eprintln!(
                                 "qwen4 ane: stopped loading at layer {il}/{n_layer} ({label}): {e:#}"
                             );
@@ -530,22 +668,51 @@ impl Qwen4AnePrefill {
                     }
                 };
 
-                let (min_est, mout_est) = match cfg.layer_types[il] {
-                    LayerType::LinearAttention => (
-                        est_lin_bytes(h, gdn_in_out, chunk_m),
-                        est_lin_bytes(gdn_inner, h, chunk_m),
-                    ),
-                    LayerType::FullAttention => (
-                        est_lin_bytes(h, attn_qkv_out, chunk_m),
-                        est_lin_bytes(attn_hq, h, chunk_m),
-                    ),
-                };
-                let mixer_in = load_one(item.mixer_in, chunk_m, min_est, "mixer_in");
-                let mixer_out = load_one(item.mixer_out, chunk_m, mout_est, "mixer_out");
+                let ((min_no_surf, min_with_surf), (mout_no_surf, mout_with_surf)) =
+                    match cfg.layer_types[il] {
+                        LayerType::LinearAttention => (
+                            (
+                                est_lin_bytes(h, gdn_in_out, chunk_m, false),
+                                est_lin_bytes(h, gdn_in_out, chunk_m, true),
+                            ),
+                            (
+                                est_lin_bytes(gdn_inner, h, chunk_m, false),
+                                est_lin_bytes(gdn_inner, h, chunk_m, true),
+                            ),
+                        ),
+                        LayerType::FullAttention => (
+                            (
+                                est_lin_bytes(h, attn_qkv_out, chunk_m, false),
+                                est_lin_bytes(h, attn_qkv_out, chunk_m, true),
+                            ),
+                            (
+                                est_lin_bytes(attn_hq, h, chunk_m, false),
+                                est_lin_bytes(attn_hq, h, chunk_m, true),
+                            ),
+                        ),
+                    };
+                let mixer_in = load_one(
+                    item.mixer_in,
+                    chunk_m,
+                    min_no_surf,
+                    min_with_surf,
+                    &mut mixer_pool,
+                    "mixer_in",
+                );
+                let mixer_out = load_one(
+                    item.mixer_out,
+                    chunk_m,
+                    mout_no_surf,
+                    mout_with_surf,
+                    &mut mixer_pool,
+                    "mixer_out",
+                );
                 let shared_ffn = load_one(
                     item.shared_ffn,
                     shared_chunk_m,
-                    est_shared_bytes(shared_chunk_m),
+                    est_shared_bytes(shared_chunk_m, false),
+                    est_shared_bytes(shared_chunk_m, true),
+                    &mut shared_pool,
                     "shared_ffn",
                 );
 
@@ -572,11 +739,13 @@ impl Qwen4AnePrefill {
             return Ok(None);
         }
 
+        let shared_surfaces = mixer_pool.is_ready() || shared_pool.is_ready();
         let mode_label = if dmabuf_sync { "dmabuf+sync_fd" } else { "mmap-in-place" };
+        let surf_label = if shared_surfaces { " (shared pool)" } else { "" };
         eprintln!(
             "qwen4 ane: loaded {mixer_loaded_layers}/{n_layer} mixer layers ({mixer_loaded_projs} projs) + \
              {shared_loaded_layers}/{n_layer} shared-expert subgraphs on {} ({}, {}, {}, chunk_m={}/{}, min_rows={}, \
-             hwx={:.0} MiB, surfaces={:.0} MiB, non_vk={:.0} MiB) in {:.2}s",
+             hwx={:.0} MiB, surfaces={:.0} MiB{surf_label}, non_vk={:.0} MiB) in {:.2}s",
             dev.path.display(),
             dev.chip_name(),
             quant.name(),
@@ -595,6 +764,7 @@ impl Qwen4AnePrefill {
             min_rows,
             quant,
             dmabuf_sync,
+            shared_surfaces,
             matrix_units: ctx.matrix_units(),
             surface_bytes: total_surface_bytes,
             non_vulkan_bytes: total_non_vulkan_bytes,
@@ -1069,14 +1239,190 @@ fn mixer_ane_rows_for(
     m - gpu_chunks * chunk_m
 }
 
+enum LazySharedPool {
+    /// Shared surfaces unavailable or permanently disabled for this role
+    /// (uses per-program surfaces).
+    Disabled,
+    /// Deferred until the first program of this role passes budget checks.
+    Pending { in_bytes: usize, out_bytes: usize },
+    /// Allocated and accounted once in `total_surface_bytes` and
+    /// `total_resident_bytes`.
+    Ready(AneSharedSurfacePair),
+}
+
+impl LazySharedPool {
+    fn new(enabled: bool, in_bytes: usize, out_bytes: usize) -> Self {
+        if enabled && in_bytes > 0 && out_bytes > 0 {
+            Self::Pending { in_bytes, out_bytes }
+        } else {
+            Self::Disabled
+        }
+    }
+
+    fn uses_shared(&self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    fn pending_bytes(&self) -> u64 {
+        match *self {
+            Self::Pending { in_bytes, out_bytes } => {
+                (in_bytes as u64).saturating_add(out_bytes as u64)
+            }
+            Self::Disabled | Self::Ready(_) => 0,
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+
+    fn as_pair(&self) -> Option<&AneSharedSurfacePair> {
+        match self {
+            Self::Ready(pair) => Some(pair),
+            Self::Disabled | Self::Pending { .. } => None,
+        }
+    }
+}
+
+/// Minimum additional resident peak bytes needed to admit the first projection
+/// of a layer (including only the pending shared surface pool for that first
+/// projection's role so an unallocated `shared_pool` never starves layer-0
+/// mixer loading under a tight `max_ane_bytes`).
+fn first_projection_peak_bytes(
+    enable_mixer: bool,
+    enable_shared: bool,
+    mixer_first_peak: u64,
+    shared_first_peak: u64,
+    mixer_pool_pending: u64,
+    shared_pool_pending: u64,
+) -> u64 {
+    if enable_mixer {
+        mixer_first_peak.saturating_add(mixer_pool_pending)
+    } else if enable_shared {
+        shared_first_peak.saturating_add(shared_pool_pending)
+    } else {
+        0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Qwen4SurfacePoolSizes {
+    mixer_in_bytes: usize,
+    mixer_out_bytes: usize,
+    shared_in_bytes: usize,
+    shared_out_bytes: usize,
+}
+
+#[cfg(test)]
+impl Qwen4SurfacePoolSizes {
+    fn mixer_bytes(self) -> u64 {
+        (self.mixer_in_bytes as u64).saturating_add(self.mixer_out_bytes as u64)
+    }
+
+    fn shared_bytes(self) -> u64 {
+        (self.shared_in_bytes as u64).saturating_add(self.shared_out_bytes as u64)
+    }
+
+    fn total_bytes(self) -> u64 {
+        self.mixer_bytes().saturating_add(self.shared_bytes())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_surface_pool_sizes_from_dims(
+    hidden: usize,
+    gdn_in_out: usize,
+    gdn_inner: usize,
+    attn_qkv_out: usize,
+    attn_hq: usize,
+    has_gdn: bool,
+    has_attn: bool,
+    enable_mixer: bool,
+    enable_shared: bool,
+    has_layers: bool,
+    chunk_m: usize,
+    shared_chunk_m: usize,
+) -> Qwen4SurfacePoolSizes {
+    let (mixer_in_bytes, mixer_out_bytes) = if enable_mixer && (has_gdn || has_attn) {
+        let mut max_in_c = hidden;
+        let mut max_out_c = hidden;
+        if has_gdn {
+            max_in_c = max_in_c.max(gdn_inner);
+            max_out_c = max_out_c.max(gdn_in_out);
+        }
+        if has_attn {
+            max_in_c = max_in_c.max(attn_hq);
+            max_out_c = max_out_c.max(attn_qkv_out);
+        }
+        (
+            surface_alloc_bytes(max_in_c, chunk_m),
+            surface_alloc_bytes(max_out_c, chunk_m),
+        )
+    } else {
+        (0, 0)
+    };
+    let (shared_in_bytes, shared_out_bytes) = if enable_shared && has_layers {
+        let b = surface_alloc_bytes(hidden, shared_chunk_m);
+        (b, b)
+    } else {
+        (0, 0)
+    };
+    Qwen4SurfacePoolSizes {
+        mixer_in_bytes,
+        mixer_out_bytes,
+        shared_in_bytes,
+        shared_out_bytes,
+    }
+}
+
+fn compute_surface_pool_sizes(
+    cfg: &Qwen4ExpConfig,
+    layer_order: &[usize],
+    enable_mixer: bool,
+    enable_shared: bool,
+    chunk_m: usize,
+    shared_chunk_m: usize,
+) -> Qwen4SurfacePoolSizes {
+    let h = cfg.hidden_size;
+    let gdn_inner = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+    let gdn_in_out = cfg.gdn_conv_channels() + gdn_inner;
+    let attn_qg = 2 * cfg.num_attention_heads * cfg.head_dim;
+    let attn_kv = cfg.num_key_value_heads * cfg.head_dim;
+    let attn_qkv_out = attn_qg + 2 * attn_kv;
+    let attn_hq = cfg.num_attention_heads * cfg.head_dim;
+    let has_gdn =
+        layer_order.iter().any(|&il| cfg.layer_types[il] == LayerType::LinearAttention);
+    let has_attn =
+        layer_order.iter().any(|&il| cfg.layer_types[il] == LayerType::FullAttention);
+    compute_surface_pool_sizes_from_dims(
+        h,
+        gdn_in_out,
+        gdn_inner,
+        attn_qkv_out,
+        attn_hq,
+        has_gdn,
+        has_attn,
+        enable_mixer,
+        enable_shared,
+        !layer_order.is_empty(),
+        chunk_m,
+        shared_chunk_m,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        MATRIX_UNITS_DEFAULT_MIN_ROWS, QWEN4_ANE_DEFAULT_CHUNK_M, build_layer_order,
-        default_min_rows_for, effective_max_ane_bytes, mixer_ane_rows_for,
+        LazySharedPool, MATRIX_UNITS_DEFAULT_MIN_ROWS, QWEN4_ANE_DEFAULT_CHUNK_M,
+        build_layer_order, compute_surface_pool_sizes_from_dims, default_min_rows_for,
+        effective_max_ane_bytes, first_projection_peak_bytes, mixer_ane_rows_for,
         resolve_shared_chunk_m,
     };
-    use crate::ane_ffn::DEFAULT_MIN_ROWS;
+    use crate::ane_ffn::{
+        AneQuant, DEFAULT_MIN_ROWS, estimate_gated_ffn_resident_bytes_for,
+        estimate_linear_resident_bytes_for,
+    };
+    use crate::ane_hwx::surface_alloc_bytes;
 
     #[test]
     fn default_min_rows_raises_threshold_for_matrix_unit_gpus() {
@@ -1122,36 +1468,15 @@ mod tests {
             1024
         );
         assert_eq!(
-            resolve_shared_chunk_m(
-                None,
-                Some(512),
-                true,
-                true,
-                512,
-                Some(1024 << 20),
-            ),
+            resolve_shared_chunk_m(None, Some(512), true, true, 512, Some(1024 << 20),),
             1024
         );
         assert_eq!(
-            resolve_shared_chunk_m(
-                None,
-                Some(704),
-                true,
-                true,
-                704,
-                Some(2048 << 20),
-            ),
+            resolve_shared_chunk_m(None, Some(704), true, true, 704, Some(2048 << 20),),
             1024
         );
         assert_eq!(
-            resolve_shared_chunk_m(
-                None,
-                Some(704),
-                true,
-                true,
-                704,
-                Some(512 << 20),
-            ),
+            resolve_shared_chunk_m(None, Some(704), true, true, 704, Some(512 << 20),),
             704
         );
         assert_eq!(
@@ -1166,14 +1491,7 @@ mod tests {
             512
         );
         assert_eq!(
-            resolve_shared_chunk_m(
-                None,
-                Some(704),
-                false,
-                true,
-                704,
-                Some(2048 << 20),
-            ),
+            resolve_shared_chunk_m(None, Some(704), false, true, 704, Some(2048 << 20),),
             704
         );
 
@@ -1252,5 +1570,179 @@ mod tests {
             // while still assigning `(total_chunks + 2) / 4` whole chunks to GPU.
             assert_eq!(mixer_ane_rows_for(true, matrix_units, 512, 2100), 1588);
         }
+    }
+
+    #[test]
+    fn qwen4_surface_pool_sizing_covers_all_projections_with_prefix_slicing() {
+        // Qwen4-35B-A3B dimensions:
+        //   hidden = 2048, gdn_in_out = 10240, gdn_inner = 4096,
+        //   attn_qkv_out = 9216, attn_hq = 4096.
+        let (h, gdn_in_out, gdn_inner, attn_qkv_out, attn_hq) =
+            (2048usize, 10240usize, 4096usize, 9216usize, 4096usize);
+        let chunk_m = 512;
+        let shared_m = 1024;
+        let pool = compute_surface_pool_sizes_from_dims(
+            h,
+            gdn_in_out,
+            gdn_inner,
+            attn_qkv_out,
+            attn_hq,
+            true,
+            true,
+            true,
+            true,
+            true,
+            chunk_m,
+            shared_m,
+        );
+        // Distinct pool surfaces sized to the max of each role, 16 KiB aligned.
+        assert_eq!(pool.mixer_in_bytes, surface_alloc_bytes(4096, chunk_m));
+        assert_eq!(pool.mixer_out_bytes, surface_alloc_bytes(10240, chunk_m));
+        assert_eq!(pool.shared_in_bytes, surface_alloc_bytes(2048, shared_m));
+        assert_eq!(pool.shared_out_bytes, surface_alloc_bytes(2048, shared_m));
+        // Total pool is 4 + 10 + 4 + 4 = 22 MiB across all 40 layers.
+        assert_eq!(pool.total_bytes(), 22 << 20);
+
+        // Every GDN and Attn projection fits as a prefix slice of (mixer_in, mixer_out).
+        for (in_c, out_c) in
+            [(h, gdn_in_out), (gdn_inner, h), (h, attn_qkv_out), (attn_hq, h)]
+        {
+            assert!(pool.mixer_in_bytes >= surface_alloc_bytes(in_c, chunk_m));
+            assert!(pool.mixer_out_bytes >= surface_alloc_bytes(out_c, chunk_m));
+        }
+        assert!(pool.shared_in_bytes >= surface_alloc_bytes(h, shared_m));
+        assert!(pool.shared_out_bytes >= surface_alloc_bytes(h, shared_m));
+
+        // Disabling mixer or shared zeros only that pool pair.
+        let shared_only = compute_surface_pool_sizes_from_dims(
+            h,
+            gdn_in_out,
+            gdn_inner,
+            attn_qkv_out,
+            attn_hq,
+            true,
+            true,
+            false,
+            true,
+            true,
+            chunk_m,
+            shared_m,
+        );
+        assert_eq!(shared_only.mixer_bytes(), 0);
+        assert_eq!(shared_only.shared_bytes(), 8 << 20);
+
+        // Attention-only layer subset sizes mixer_out to attn_qkv_out (9 MiB), not gdn_in_out.
+        let attn_only = compute_surface_pool_sizes_from_dims(
+            h,
+            gdn_in_out,
+            gdn_inner,
+            attn_qkv_out,
+            attn_hq,
+            false,
+            true,
+            true,
+            false,
+            true,
+            chunk_m,
+            shared_m,
+        );
+        assert_eq!(attn_only.mixer_in_bytes, surface_alloc_bytes(attn_hq, chunk_m));
+        assert_eq!(
+            attn_only.mixer_out_bytes,
+            surface_alloc_bytes(attn_qkv_out, chunk_m)
+        );
+        assert_eq!(attn_only.shared_bytes(), 0);
+
+        // Empty layer order allocates no surfaces.
+        let empty = compute_surface_pool_sizes_from_dims(
+            h,
+            gdn_in_out,
+            gdn_inner,
+            attn_qkv_out,
+            attn_hq,
+            false,
+            false,
+            true,
+            true,
+            false,
+            chunk_m,
+            shared_m,
+        );
+        assert_eq!(empty.total_bytes(), 0);
+    }
+
+    #[test]
+    fn lazy_shared_pool_does_not_starve_layer0_mixer_under_tight_budget() {
+        let (h, fs, gdn_in_out, gdn_inner, attn_qkv_out, attn_hq) =
+            (2048usize, 512usize, 10240usize, 4096usize, 9216usize, 4096usize);
+        let (chunk_m, shared_m) = (512usize, 1024usize);
+        let pool = compute_surface_pool_sizes_from_dims(
+            h,
+            gdn_in_out,
+            gdn_inner,
+            attn_qkv_out,
+            attn_hq,
+            true,
+            true,
+            true,
+            true,
+            true,
+            chunk_m,
+            shared_m,
+        );
+        let mixer_pool =
+            LazySharedPool::new(true, pool.mixer_in_bytes, pool.mixer_out_bytes);
+        let shared_pool =
+            LazySharedPool::new(true, pool.shared_in_bytes, pool.shared_out_bytes);
+        assert_eq!(mixer_pool.pending_bytes(), 14 << 20);
+        assert_eq!(shared_pool.pending_bytes(), 8 << 20);
+        assert!(!mixer_pool.is_ready());
+        assert!(!shared_pool.is_ready());
+
+        let mixer_first_peak = estimate_linear_resident_bytes_for(
+            AneQuant::Int8,
+            h,
+            gdn_in_out,
+            chunk_m,
+            true,
+            false,
+        );
+        let shared_first_peak = estimate_gated_ffn_resident_bytes_for(
+            AneQuant::Int8,
+            h,
+            fs,
+            shared_m,
+            true,
+            false,
+        );
+        let first_peak = first_projection_peak_bytes(
+            true,
+            true,
+            mixer_first_peak,
+            shared_first_peak,
+            mixer_pool.pending_bytes(),
+            shared_pool.pending_bytes(),
+        );
+        // Tight cap that fits mixer_pool + layer-0 mixer_in peak, but NOT an
+        // eagerly allocated shared_pool on top.
+        let tight_cap = mixer_first_peak + mixer_pool.pending_bytes();
+        assert!(first_peak <= tight_cap);
+        assert!(
+            tight_cap
+                < mixer_first_peak
+                    + mixer_pool.pending_bytes()
+                    + shared_pool.pending_bytes()
+        );
+
+        // When mixer is disabled, first projection peak accounts for shared_pool only.
+        let shared_only_peak = first_projection_peak_bytes(
+            false,
+            true,
+            mixer_first_peak,
+            shared_first_peak,
+            mixer_pool.pending_bytes(),
+            shared_pool.pending_bytes(),
+        );
+        assert_eq!(shared_only_peak, shared_first_peak + shared_pool.pending_bytes());
     }
 }
