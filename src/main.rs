@@ -238,8 +238,9 @@ struct Cli {
     /// Zero disables drafting. Linux automatically adapts up to 7 on
     /// compatible fully resident Qwen4-35B-A3B Q8 GGUF and Qwen3.8-Flash-Next
     /// affine Q4 models with Q8 KV, wide verification and matrix kernels.
-    /// Resident Mistral 5 Nano defaults to two with sufficient memory
-    /// and supports up to three drafts.
+    /// Resident Mistral 5 Nano starts at two and adapts up to three.
+    /// Exact context matches can supply up to 15 candidates
+    /// in place of the neural drafts (LILY_CONTEXT_COPY=0 disables this).
     #[arg(long)]
     mtp_drafts: Option<usize>,
 
