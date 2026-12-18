@@ -10,16 +10,15 @@ use super::model::{
     Inkling2Model, Inkling2State, MAX_SEQ, Scratch, capacity_cap, check_tokens,
 };
 use crate::engine::{
-    DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
+    CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi,
+    SnapshotApi,
 };
+use crate::experts::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
+use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheStats};
 use crate::kernels::sample::{
     SamplingParams, sample_f32, sample_f32_dyn, sample_spec_f32,
 };
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
-use crate::qwen4exp::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
-use crate::qwen4exp::expert_cache::{
-    ExpertCache, ExpertCacheBuilder, ExpertCacheStats,
-};
 use crate::tensor::{DType, Tensor};
 
 /// Public alias for server wiring.
@@ -423,373 +422,18 @@ impl Inkling2Model {
     }
 }
 
-impl LanguageModel for Inkling2Model {
+impl crate::engine::ModelState for Inkling2Model {
     type State = Inkling2State;
     type Scratch = Scratch;
+}
 
-    const MODEL_ID: &'static str = "inkling-2-mini";
-
+impl crate::engine::MemoryPolicy for Inkling2Model {
     fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
         self.expert_cache.as_ref().map(|cache| cache.link().stats())
     }
 
     fn expert_cache_slots(&self) -> Option<usize> {
         self.expert_cache.as_ref().map(ExpertCache::n_slots)
-    }
-
-    fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
-        let explicit_slots = plan::explicit_slots(options);
-        let checkpoints = options.session_checkpoints.unwrap_or(
-            crate::serve::CHECKPOINTS_PER_SESSION
-                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
-        );
-
-        let effective_limit = if path.is_dir() {
-            options.memory_limit
-        } else {
-            plan::memory_limit(ctx, path, options.memory_limit, None)
-        };
-        if options.memory_limit.is_none()
-            && let Some(limit) = effective_limit
-        {
-            eprintln!(
-                "inkling2: auto memory limit {:.1} GiB ({:.1} GB) from available RAM / GPU working set",
-                limit as f64 / (1u64 << 30) as f64,
-                limit as f64 / 1e9,
-            );
-        }
-
-        // Decide before mapping the GGUF whether routed experts should stream
-        // from SSD via `ExpertCache` (2-tensor fused gate+up + down layout),
-        // skipping the 7.9+ GB routed-expert tensors from the GPU mmap so
-        // 9-10 GB checkpoints fit on 16 GB laptops alongside a live desktop.
-        let mut stream_store: Option<crate::qwen4exp::expert_store::GgufExpertStore> =
-            None;
-        if !path.is_dir() && (explicit_slots.is_some() || effective_limit.is_some()) {
-            let g = crate::gguf::Gguf::open(path)?;
-            let cfg = super::config::Config::from_gguf(&g)?;
-            if cfg.n_expert > 0 {
-                let store = crate::qwen4exp::expert_store::GgufExpertStore::open_fused_gate_up(
-                    &g,
-                    cfg.n_phys,
-                    cfg.n_expert,
-                    cfg.ff_expert,
-                    cfg.hidden,
-                )?;
-                let want_stream = if explicit_slots.is_some() {
-                    true
-                } else if let Some(limit) = effective_limit {
-                    let all_bytes: u64 = g.tensors.iter().map(|t| t.bytes).sum();
-                    let min_session = super::model::session_peak_for_cfg(
-                        &cfg,
-                        capacity_cap(4096),
-                        checkpoints,
-                    );
-                    let min_overhead = (256u64 << 20).saturating_add(min_session);
-                    all_bytes.saturating_add(min_overhead) > limit
-                } else {
-                    false
-                };
-                if want_stream {
-                    stream_store = Some(store);
-                }
-            }
-        }
-
-        let mut model = if stream_store.is_some() {
-            Inkling2Model::load_gguf_with_mapped(ctx, path, true)?
-        } else {
-            Inkling2Model::load(ctx, path)?
-        };
-        model.memory_limit = effective_limit;
-
-        // Optional external DFlash2 parallel block-diffusion drafter (`--dflash2`
-        // / `LILY_DFLASH2`, e.g. `incoai/Inkling-2-Mini-DFlash2`), plus optional
-        // bundled DSpark (`mtp.safetensors`) for hybrid fallback past 2K.
-        let dflash2_dir = if options.mtp_drafts > 0 {
-            options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
-        } else {
-            None
-        };
-        #[cfg(not(target_os = "linux"))]
-        if dflash2_dir.is_some() {
-            anyhow::bail!(
-                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
-            );
-        }
-        if let Some(df_dir) = &dflash2_dir {
-            let pack = crate::dflash2::resolve_dflash2_pack(
-                model.memory_limit.is_some() && !ctx.matrix_units(),
-            );
-            let df = crate::dflash2::DFlash2Weights::load_with_pack(
-                ctx,
-                df_dir,
-                &model.cfg,
-                pack,
-            )?;
-            // Inkling 2 Mini's target attention is mostly SWA-2048, so DFlash2's
-            // 2048-token window outperforms DSpark across 1K (+17%), 4K (+28%
-            // greedy / +35% sampled), and 8K (+100% greedy / +22% sampled) while
-            // avoiding DSpark's 0.61 GB weights and per-step `inject_gpu` pass.
-            // Keep hybrid DSpark fallback opt-in (`LILY_DFLASH2_HYBRID=1`).
-            let load_hybrid_dspark = model.memory_limit.is_none()
-                && std::env::var("LILY_DFLASH2_HYBRID").is_ok_and(|v| v == "1");
-            if load_hybrid_dspark
-                && let Some(dp) = super::dspark::find_beside(path, &model.cfg)?
-            {
-                let d = super::dspark::Inkling2Dspark::load(ctx, &dp, &model.cfg)?;
-                eprintln!(
-                    "inkling2 dspark: {} ({:.2} GB, hybrid fallback)",
-                    dp.display(),
-                    d.bytes as f64 / 1e9
-                );
-                model.dspark = Some(d);
-            }
-            let hybrid_note = if model.dspark.is_some() {
-                ", hybrid DSpark fallback enabled"
-            } else {
-                ""
-            };
-            eprintln!(
-                "inkling2 dflash2: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB{hybrid_note}) from {}",
-                df.config.num_hidden_layers,
-                df.config.block_size,
-                df.config.sliding_window,
-                pack.label(),
-                df.bytes as f64 / (1024.0 * 1024.0),
-                df_dir.display(),
-            );
-            model.drafts = options
-                .mtp_drafts
-                .clamp(1, df.config.max_drafts().min(super::dspark::MAX_DRAFTS));
-            model.dflash2 = Some(Box::new(df));
-            if model.output.ty == crate::gguf::GgmlType::Bf16 {
-                // Full-resident DFlash2 prefers Q8_0 over Q4_0 for the draft LM
-                // head: `qwen_gguf::gemv_sets` runs all `m=1..=7` draft rows in
-                // one single-read INT8 G16 pass directly from BF16 `pred_hs`
-                // (~4× faster than splitting Q4_0 into two m<=4 passes) with
-                // higher logit precision. Under `--memory-limit-gb`, stay with
-                // the smaller Q4_0 copy.
-                model.draft_output = Some(if model.memory_limit.is_none() {
-                    super::native::quantize_bf16_to_q8_0(ctx, &model.output)?
-                } else {
-                    super::native::quantize_bf16_to_q4_0(ctx, &model.output)?
-                });
-            }
-        } else if options.mtp_drafts > 0
-            && let Some(dp) = super::dspark::find_beside(path, &model.cfg)?
-        {
-            let d = super::dspark::Inkling2Dspark::load(ctx, &dp, &model.cfg)?;
-            eprintln!(
-                "inkling2 dspark: {} ({:.2} GB)",
-                dp.display(),
-                d.bytes as f64 / 1e9
-            );
-            model.drafts = options.mtp_drafts.min(super::dspark::MAX_DRAFTS);
-            model.dspark = Some(d);
-            // When the main LM head is BF16 (~926 MB), build a Q8_0 copy (Q4_0
-            // under a memory limit) for DSpark drafting only; verification still
-            // uses exact BF16.
-            if model.output.ty == crate::gguf::GgmlType::Bf16 {
-                // Full-resident DFlash2 prefers Q8_0 over Q4_0 for the draft LM
-                // head: `qwen_gguf::gemv_sets` runs all `m=1..=7` draft rows in
-                // one single-read INT8 G16 pass directly from BF16 `pred_hs`
-                // (~4× faster than splitting Q4_0 into two m<=4 passes) with
-                // higher logit precision. Under `--memory-limit-gb`, stay with
-                // the smaller Q4_0 copy.
-                model.draft_output = Some(if model.memory_limit.is_none() {
-                    super::native::quantize_bf16_to_q8_0(ctx, &model.output)?
-                } else {
-                    super::native::quantize_bf16_to_q4_0(ctx, &model.output)?
-                });
-            }
-        }
-
-        // With the draft head chosen (a BF16 head's copy above), a mainline-layout
-        // DSpark drafter measures whether one GEMV of it may unembed all draft slots.
-        if let Some(d) = model.dspark.as_mut() {
-            let head = model.draft_output.as_ref().map_or(&model.output, |(q, _)| q);
-            match d.measure_batched_unembed(ctx, head)? {
-                Some(0) => eprintln!(
-                    "inkling2 dspark: unembedding the draft slots one at a time: a GEMV of \
-                     several rows of the {} draft head rounds differently on this GPU, or \
-                     the measurement could not run",
-                    head.ty.name()
-                ),
-                Some(n) => eprintln!(
-                    "inkling2 dspark: unembedding the draft slots in GEMVs of up to {n} rows \
-                     of the {} draft head",
-                    head.ty.name()
-                ),
-                None => {}
-            }
-        }
-
-        // Load optional ANE prefill projections for the 24 physical layers
-        // (reused across all 48 visits), respecting `--memory-limit-gb` across
-        // total ANE resident memory (Vulkan surfaces + non-Vulkan kernel HWX
-        // segments and replay snapshots) so tight-memory loads preserve scratch
-        // and KV-cache headroom.
-        #[cfg(target_os = "linux")]
-        let ane_auto = std::env::var("LILY_ANE_PREFILL").is_err();
-        #[cfg(target_os = "linux")]
-        {
-            let skip_auto_ane = ane_auto
-                && stream_store.as_ref().is_some_and(|store| {
-                    let Some(limit) = model.memory_limit else {
-                        return false;
-                    };
-                    let used = (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
-                    let min_session = model.recurrent_bytes() as u64
-                        * (1 + checkpoints as u64)
-                        + 4096 * model.bytes_per_token() as u64;
-                    let min_scratch = 512u64 << 20;
-                    let avail = limit.saturating_sub(
-                        used.saturating_add(min_session).saturating_add(min_scratch),
-                    );
-                    // Under tight SSD expert streaming (< 75% of physical
-                    // experts fit resident), preserve the full headroom for
-                    // resident GPU experts rather than stealing slab slots for
-                    // automatic ANE prefill.
-                    avail.saturating_mul(4) < store.total_expert_bytes().saturating_mul(3)
-                });
-            if skip_auto_ane {
-                eprintln!(
-                    "inkling2 ane: skipped under tight SSD expert streaming (<75% resident); set LILY_ANE_PREFILL to force"
-                );
-            } else {
-                let max_ane_bytes = model.memory_limit.map(|limit| {
-                    let used = (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
-                    let min_session = model.recurrent_bytes() as u64
-                        * (1 + checkpoints as u64)
-                        + 512 * model.bytes_per_token() as u64;
-                    let min_scratch = 512u64 << 20;
-                    let min_slab = stream_store
-                        .as_ref()
-                        .map_or(0u64, |s| s.min_slab_bytes());
-                    let spare = limit.saturating_sub(
-                        used.saturating_add(min_session)
-                            .saturating_add(min_scratch)
-                            .saturating_add(min_slab),
-                    );
-                    if stream_store.is_some() {
-                        (spare / 3).min(1536 << 20)
-                    } else {
-                        (spare / 2).min(2048 << 20)
-                    }
-                });
-                model.ane = match super::ane_prefill::Inkling2AnePrefill::maybe_load(
-                    ctx,
-                    &model.cfg,
-                    &model.layers,
-                    max_ane_bytes,
-                ) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        eprintln!(
-                            "inkling2 ane: initialization failed ({e:#}); falling back to GPU prefill"
-                        );
-                        None
-                    }
-                };
-            }
-        }
-
-        if let Some(store) = stream_store {
-            let resident =
-                (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
-            let slab = SlabPlan {
-                explicit_slots,
-                limit: model.memory_limit,
-                resident,
-                full_rows: model.prefill_rows,
-                max_seq: options.session_context.map(|s| s.max_seq),
-            };
-            let slots = slab.slots(
-                &store,
-                &mut model,
-                |m, rows| {
-                    plan::scratch_bytes(ctx, ctx.current_allocated(), || {
-                        m.new_scratch(ctx, rows)
-                    })
-                },
-                |m, tokens| m.session_peak(capacity_cap(tokens), checkpoints),
-            )?;
-            let cache = ExpertCacheBuilder::from_options(path, options).build_fused(
-                ctx,
-                store,
-                model.memory_limit,
-                model.cfg.n_expert_used,
-                &slots,
-                "inkling2",
-            )?;
-            model.attach_expert_cache(cache)?;
-        }
-
-        // Fit prompt chunk size and max context under `--memory-limit-gb`,
-        // accounting for both Vulkan allocations and non-Vulkan ANE kernel RAM.
-        if let Some(limit) = model.memory_limit {
-            let start_rows = model.prefill_rows;
-            let fit_for_model = |m: &Inkling2Model| -> Result<(usize, u64, usize)> {
-                let before = ctx.current_allocated();
-                let resident = (before + m.ane_non_vulkan_bytes()) as u64;
-                select_prefill_rows_for_limit(
-                    start_rows,
-                    limit,
-                    |rows| {
-                        let scratch = plan::scratch_bytes(ctx, before, || {
-                            m.new_scratch(ctx, rows)
-                        })?;
-                        Ok(resident + scratch)
-                    },
-                    |allocated| m.fit_context(limit, allocated, checkpoints),
-                )
-            };
-            let (rows, allocated, ctx_len) = match fit_for_model(&model) {
-                Ok(fit) => fit,
-                #[cfg(target_os = "linux")]
-                Err(e) if ane_auto && model.ane.is_some() => {
-                    eprintln!(
-                        "inkling2 ane: dropping auto-enabled ANE programs ({e:#}) and retrying fit on GPU"
-                    );
-                    model.ane = None;
-                    fit_for_model(&model)?
-                }
-                Err(e) => return Err(e),
-            };
-            model.prefill_rows = rows;
-            model.fitted_context = Some(ctx_len);
-            model.acquire_reserve =
-                Some(model.session_peak(capacity_cap(ctx_len), checkpoints));
-            let ane = model.ane_non_vulkan_bytes();
-            let ane_note = if ane > 0 {
-                format!(" (including {:.2} GB ANE outside Vulkan)", ane as f64 / 1e9)
-            } else {
-                String::new()
-            };
-            eprintln!(
-                "inkling2: --memory-limit-gb {:.1} ({:.2} GB) leaves {:.2} GB after {:.2} GB weights+scratch{ane_note}: \
-                 up to {ctx_len} tokens ({checkpoints} snapshots), prompt runs of {rows} rows",
-                limit as f64 / (1u64 << 30) as f64,
-                limit as f64 / 1e9,
-                limit.saturating_sub(allocated) as f64 / 1e9,
-                allocated as f64 / 1e9,
-            );
-        }
-
-        Ok(model)
-    }
-
-    fn max_position_embeddings(&self) -> usize {
-        self.fitted_context.unwrap_or(self.cfg.context_length.min(MAX_SEQ))
-    }
-
-    fn eos_token_ids(&self) -> Vec<u32> {
-        vec![self.cfg.eos, self.cfg.pad]
-    }
-
-    fn vocab_size(&self) -> usize {
-        self.cfg.vocab_unpadded
     }
 
     fn bytes_per_token(&self) -> usize {
@@ -821,19 +465,11 @@ impl LanguageModel for Inkling2Model {
     fn prefill_chunk_tokens(&self) -> Option<usize> {
         Some(self.prefill_rows)
     }
+}
 
-    fn new_state(&self, ctx: &MetalContext, capacity: usize) -> Result<Inkling2State> {
-        Inkling2Model::new_state(self, ctx, capacity)
-    }
+impl crate::engine::Persistence for Inkling2Model {}
 
-    fn new_scratch_with_capacity(
-        &self,
-        ctx: &MetalContext,
-        _capacity_tokens: usize,
-    ) -> Result<Scratch> {
-        self.new_scratch(ctx, self.prefill_rows)
-    }
-
+impl crate::engine::Prefill for Inkling2Model {
     fn prefill(
         &self,
         ctx: &MetalContext,
@@ -858,81 +494,57 @@ impl LanguageModel for Inkling2Model {
         ensure!(vision.is_none(), "Qwen4 vision input is not valid for Inkling 2");
         self.prefill_chunks(ctx, state, scratch, tokens, None, stop)
     }
+}
 
-    fn prepare_step_inputs(
-        &self,
-        _state: &mut Inkling2State,
-        scratch: &Scratch,
-        token: u32,
-    ) -> Result<()> {
-        check_tokens(&[token], self.cfg.vocab_unpadded)?;
-        scratch.stage_tokens(&[token])
-    }
-
-    fn encode_decode_step<'a>(
-        &self,
-        ctx: &'a MetalContext,
-        state: &Inkling2State,
-        scratch: &Scratch,
-        slot_in: usize,
-        slot_out: usize,
-        draw: Draw<'_>,
-    ) -> Result<EncodedPass<'a>> {
-        if let Some(cache) = &self.expert_cache {
-            cache.link().set_position(Some(state.pos));
+impl crate::engine::Scheduling for Inkling2Model {
+    fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
+        // Draft distributions still live in shared scratch on this backend.
+        if self.memory_limit.is_some()
+            || self.expert_cache.is_some()
+            || self.dspark.is_some()
+            || self.dflash2.is_some()
+        {
+            return None;
         }
-        let cp = ctx.begin_concurrent()?;
-        #[cfg(target_os = "linux")]
-        cp.set_short();
-        let tok_in = scratch.next_token.view(slot_in, &[1])?;
-        let df_aux = scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, 1));
-        let res = (|| -> Result<EncodedPass<'a>> {
-            self.encode_forward_rows_dyn_with_aux(
-                ctx,
-                &cp,
-                state,
-                scratch,
-                1,
-                Some(&tok_in),
-                false,
-                true,
-                false,
-                false,
-                None,
-                df_aux,
-            )?;
-            if let (Some(df), Some(dst), Some(dsc)) =
-                (&self.dflash2, &state.dflash2, &scratch.dflash2)
-            {
-                df.materialize_ctx(
-                    ctx,
-                    &cp,
-                    dst,
-                    dsc,
-                    &dsc.aux_verify,
-                    1,
-                    crate::kernels::Arg::Const(1),
-                    state.pos,
-                    0,
-                    &scratch.dflash2_dequant,
-                )?;
-            }
-            cp.memory_barrier()?;
-            let out = scratch.next_token.view(slot_out, &[1])?;
-            sample_f32(
-                ctx,
-                &cp,
-                &scratch.logits,
-                &scratch.sampler,
-                draw.params,
-                draw.step,
-                &out,
-            )?;
-            cp.end()
-        })();
-        res
+        let capacity = capacity_cap(max_seq).saturating_mul(2).clamp(64, MAX_SEQ);
+        usize::try_from(self.session_peak(capacity, checkpoints)).ok()
     }
 
+    fn resize_session_slots(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Scratch,
+        slots: usize,
+    ) -> Result<()> {
+        crate::engine::scheduling::resize_slots(
+            &mut scratch.session_samplers,
+            slots,
+            || {
+                crate::kernels::sample::SamplerScratch::new(
+                    ctx,
+                    self.cfg.vocab_unpadded,
+                )
+            },
+        )
+    }
+
+    fn move_sampler_counts(
+        &self,
+        _ctx: &MetalContext,
+        scratch: &mut Scratch,
+        from: CountsSlot,
+        to: CountsSlot,
+    ) -> Result<()> {
+        crate::engine::scheduling::swap_session_sampler(
+            &mut scratch.sampler,
+            &mut scratch.session_samplers,
+            from,
+            to,
+        )
+    }
+}
+
+impl crate::engine::Speculation for Inkling2Model {
     fn max_drafts(&self) -> usize {
         if self.dspark.is_some() || self.dflash2.is_some() { self.drafts } else { 0 }
     }
@@ -1585,6 +1197,452 @@ impl LanguageModel for Inkling2Model {
             }
         }
         Ok(Vec::new())
+    }
+}
+
+impl LanguageModel for Inkling2Model {
+    const MODEL_ID: &'static str = "inkling-2-mini";
+
+    fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
+        let explicit_slots = plan::explicit_slots(options);
+        let checkpoints = options.session_checkpoints.unwrap_or(
+            crate::serve::CHECKPOINTS_PER_SESSION
+                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+        );
+
+        let effective_limit = if path.is_dir() {
+            options.memory_limit
+        } else {
+            plan::memory_limit(ctx, path, options.memory_limit, None)
+        };
+        if options.memory_limit.is_none()
+            && let Some(limit) = effective_limit
+        {
+            eprintln!(
+                "inkling2: auto memory limit {:.1} GiB ({:.1} GB) from available RAM / GPU working set",
+                limit as f64 / (1u64 << 30) as f64,
+                limit as f64 / 1e9,
+            );
+        }
+
+        // Decide before mapping the GGUF whether routed experts should stream
+        // from SSD via `ExpertCache` (2-tensor fused gate+up + down layout),
+        // skipping the 7.9+ GB routed-expert tensors from the GPU mmap so
+        // 9-10 GB checkpoints fit on 16 GB laptops alongside a live desktop.
+        let mut stream_store: Option<crate::experts::expert_store::GgufExpertStore> =
+            None;
+        if !path.is_dir() && (explicit_slots.is_some() || effective_limit.is_some()) {
+            let g = crate::gguf::Gguf::open(path)?;
+            let cfg = super::config::Config::from_gguf(&g)?;
+            if cfg.n_expert > 0 {
+                let store =
+                    crate::experts::expert_store::GgufExpertStore::open_fused_gate_up(
+                        &g,
+                        cfg.n_phys,
+                        cfg.n_expert,
+                        cfg.ff_expert,
+                        cfg.hidden,
+                    )?;
+                let want_stream = if explicit_slots.is_some() {
+                    true
+                } else if let Some(limit) = effective_limit {
+                    let all_bytes: u64 = g.tensors.iter().map(|t| t.bytes).sum();
+                    let min_session = super::model::session_peak_for_cfg(
+                        &cfg,
+                        capacity_cap(4096),
+                        checkpoints,
+                    );
+                    let min_overhead = (256u64 << 20).saturating_add(min_session);
+                    all_bytes.saturating_add(min_overhead) > limit
+                } else {
+                    false
+                };
+                if want_stream {
+                    stream_store = Some(store);
+                }
+            }
+        }
+
+        let mut model = if stream_store.is_some() {
+            Inkling2Model::load_gguf_with_mapped(ctx, path, true)?
+        } else {
+            Inkling2Model::load(ctx, path)?
+        };
+        model.memory_limit = effective_limit;
+
+        // Optional external DFlash2 parallel block-diffusion drafter (`--dflash2`
+        // / `LILY_DFLASH2`, e.g. `incoai/Inkling-2-Mini-DFlash2`), plus optional
+        // bundled DSpark (`mtp.safetensors`) for hybrid fallback past 2K.
+        let dflash2_dir = if options.mtp_drafts > 0 {
+            options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        if dflash2_dir.is_some() {
+            anyhow::bail!(
+                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
+            );
+        }
+        if let Some(df_dir) = &dflash2_dir {
+            let pack = crate::dflash2::resolve_dflash2_pack(
+                model.memory_limit.is_some() && !ctx.matrix_units(),
+            );
+            let df = crate::dflash2::DFlash2Weights::load_with_pack(
+                ctx,
+                df_dir,
+                &model.cfg,
+                pack,
+            )?;
+            // Inkling 2 Mini's target attention is mostly SWA-2048, so DFlash2's
+            // 2048-token window outperforms DSpark across 1K (+17%), 4K (+28%
+            // greedy / +35% sampled), and 8K (+100% greedy / +22% sampled) while
+            // avoiding DSpark's 0.61 GB weights and per-step `inject_gpu` pass.
+            // Keep hybrid DSpark fallback opt-in (`LILY_DFLASH2_HYBRID=1`).
+            let load_hybrid_dspark = model.memory_limit.is_none()
+                && std::env::var("LILY_DFLASH2_HYBRID").is_ok_and(|v| v == "1");
+            if load_hybrid_dspark
+                && let Some(dp) = super::dspark::find_beside(path, &model.cfg)?
+            {
+                let d = super::dspark::Inkling2Dspark::load(ctx, &dp, &model.cfg)?;
+                eprintln!(
+                    "inkling2 dspark: {} ({:.2} GB, hybrid fallback)",
+                    dp.display(),
+                    d.bytes as f64 / 1e9
+                );
+                model.dspark = Some(d);
+            }
+            let hybrid_note = if model.dspark.is_some() {
+                ", hybrid DSpark fallback enabled"
+            } else {
+                ""
+            };
+            eprintln!(
+                "inkling2 dflash2: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB{hybrid_note}) from {}",
+                df.config.num_hidden_layers,
+                df.config.block_size,
+                df.config.sliding_window,
+                pack.label(),
+                df.bytes as f64 / (1024.0 * 1024.0),
+                df_dir.display(),
+            );
+            model.drafts = options
+                .mtp_drafts
+                .clamp(1, df.config.max_drafts().min(super::dspark::MAX_DRAFTS));
+            model.dflash2 = Some(Box::new(df));
+            if model.output.ty == crate::gguf::GgmlType::Bf16 {
+                // Full-resident DFlash2 prefers Q8_0 over Q4_0 for the draft LM
+                // head: `qwen_gguf::gemv_sets` runs all `m=1..=7` draft rows in
+                // one single-read INT8 G16 pass directly from BF16 `pred_hs`
+                // (~4× faster than splitting Q4_0 into two m<=4 passes) with
+                // higher logit precision. Under `--memory-limit-gb`, stay with
+                // the smaller Q4_0 copy.
+                model.draft_output = Some(if model.memory_limit.is_none() {
+                    super::native::quantize_bf16_to_q8_0(ctx, &model.output)?
+                } else {
+                    super::native::quantize_bf16_to_q4_0(ctx, &model.output)?
+                });
+            }
+        } else if options.mtp_drafts > 0
+            && let Some(dp) = super::dspark::find_beside(path, &model.cfg)?
+        {
+            let d = super::dspark::Inkling2Dspark::load(ctx, &dp, &model.cfg)?;
+            eprintln!(
+                "inkling2 dspark: {} ({:.2} GB)",
+                dp.display(),
+                d.bytes as f64 / 1e9
+            );
+            model.drafts = options.mtp_drafts.min(super::dspark::MAX_DRAFTS);
+            model.dspark = Some(d);
+            // When the main LM head is BF16 (~926 MB), build a Q8_0 copy (Q4_0
+            // under a memory limit) for DSpark drafting only; verification still
+            // uses exact BF16.
+            if model.output.ty == crate::gguf::GgmlType::Bf16 {
+                // Full-resident DFlash2 prefers Q8_0 over Q4_0 for the draft LM
+                // head: `qwen_gguf::gemv_sets` runs all `m=1..=7` draft rows in
+                // one single-read INT8 G16 pass directly from BF16 `pred_hs`
+                // (~4× faster than splitting Q4_0 into two m<=4 passes) with
+                // higher logit precision. Under `--memory-limit-gb`, stay with
+                // the smaller Q4_0 copy.
+                model.draft_output = Some(if model.memory_limit.is_none() {
+                    super::native::quantize_bf16_to_q8_0(ctx, &model.output)?
+                } else {
+                    super::native::quantize_bf16_to_q4_0(ctx, &model.output)?
+                });
+            }
+        }
+
+        // With the draft head chosen (a BF16 head's copy above), a mainline-layout
+        // DSpark drafter measures whether one GEMV of it may unembed all draft slots.
+        if let Some(d) = model.dspark.as_mut() {
+            let head = model.draft_output.as_ref().map_or(&model.output, |(q, _)| q);
+            match d.measure_batched_unembed(ctx, head)? {
+                Some(0) => eprintln!(
+                    "inkling2 dspark: unembedding the draft slots one at a time: a GEMV of \
+                     several rows of the {} draft head rounds differently on this GPU, or \
+                     the measurement could not run",
+                    head.ty.name()
+                ),
+                Some(n) => eprintln!(
+                    "inkling2 dspark: unembedding the draft slots in GEMVs of up to {n} rows \
+                     of the {} draft head",
+                    head.ty.name()
+                ),
+                None => {}
+            }
+        }
+
+        // Load optional ANE prefill projections for the 24 physical layers
+        // (reused across all 48 visits), respecting `--memory-limit-gb` across
+        // total ANE resident memory (Vulkan surfaces + non-Vulkan kernel HWX
+        // segments and replay snapshots) so tight-memory loads preserve scratch
+        // and KV-cache headroom.
+        #[cfg(target_os = "linux")]
+        let ane_auto = std::env::var("LILY_ANE_PREFILL").is_err();
+        #[cfg(target_os = "linux")]
+        {
+            let skip_auto_ane = ane_auto
+                && stream_store.as_ref().is_some_and(|store| {
+                    let Some(limit) = model.memory_limit else {
+                        return false;
+                    };
+                    let used = (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
+                    let min_session = model.recurrent_bytes() as u64
+                        * (1 + checkpoints as u64)
+                        + 4096 * model.bytes_per_token() as u64;
+                    let min_scratch = 512u64 << 20;
+                    let avail = limit.saturating_sub(
+                        used.saturating_add(min_session).saturating_add(min_scratch),
+                    );
+                    // Under tight SSD expert streaming (< 75% of physical
+                    // experts fit resident), preserve the full headroom for
+                    // resident GPU experts rather than stealing slab slots for
+                    // automatic ANE prefill.
+                    avail.saturating_mul(4) < store.total_expert_bytes().saturating_mul(3)
+                });
+            if skip_auto_ane {
+                eprintln!(
+                    "inkling2 ane: skipped under tight SSD expert streaming (<75% resident); set LILY_ANE_PREFILL to force"
+                );
+            } else {
+                let max_ane_bytes = model.memory_limit.map(|limit| {
+                    let used = (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
+                    let min_session = model.recurrent_bytes() as u64
+                        * (1 + checkpoints as u64)
+                        + 512 * model.bytes_per_token() as u64;
+                    let min_scratch = 512u64 << 20;
+                    let min_slab = stream_store
+                        .as_ref()
+                        .map_or(0u64, |s| s.min_slab_bytes());
+                    let spare = limit.saturating_sub(
+                        used.saturating_add(min_session)
+                            .saturating_add(min_scratch)
+                            .saturating_add(min_slab),
+                    );
+                    if stream_store.is_some() {
+                        (spare / 3).min(1536 << 20)
+                    } else {
+                        (spare / 2).min(2048 << 20)
+                    }
+                });
+                model.ane = match super::ane_prefill::Inkling2AnePrefill::maybe_load(
+                    ctx,
+                    &model.cfg,
+                    &model.layers,
+                    max_ane_bytes,
+                ) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!(
+                            "inkling2 ane: initialization failed ({e:#}); falling back to GPU prefill"
+                        );
+                        None
+                    }
+                };
+            }
+        }
+
+        if let Some(store) = stream_store {
+            let resident =
+                (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
+            let slab = SlabPlan {
+                explicit_slots,
+                limit: model.memory_limit,
+                resident,
+                full_rows: model.prefill_rows,
+                max_seq: options.session_context.map(|s| s.max_seq),
+            };
+            let slots = slab.slots(
+                &store,
+                &mut model,
+                |m, rows| {
+                    plan::scratch_bytes(ctx, ctx.current_allocated(), || {
+                        m.new_scratch(ctx, rows)
+                    })
+                },
+                |m, tokens| m.session_peak(capacity_cap(tokens), checkpoints),
+            )?;
+            let cache = ExpertCacheBuilder::from_options(path, options).build_fused(
+                ctx,
+                store,
+                model.memory_limit,
+                model.cfg.n_expert_used,
+                &slots,
+                "inkling2",
+            )?;
+            model.attach_expert_cache(cache)?;
+        }
+
+        // Fit prompt chunk size and max context under `--memory-limit-gb`,
+        // accounting for both Vulkan allocations and non-Vulkan ANE kernel RAM.
+        if let Some(limit) = model.memory_limit {
+            let start_rows = model.prefill_rows;
+            let fit_for_model = |m: &Inkling2Model| -> Result<(usize, u64, usize)> {
+                let before = ctx.current_allocated();
+                let resident = (before + m.ane_non_vulkan_bytes()) as u64;
+                select_prefill_rows_for_limit(
+                    start_rows,
+                    limit,
+                    |rows| {
+                        let scratch = plan::scratch_bytes(ctx, before, || {
+                            m.new_scratch(ctx, rows)
+                        })?;
+                        Ok(resident + scratch)
+                    },
+                    |allocated| m.fit_context(limit, allocated, checkpoints),
+                )
+            };
+            let (rows, allocated, ctx_len) = match fit_for_model(&model) {
+                Ok(fit) => fit,
+                #[cfg(target_os = "linux")]
+                Err(e) if ane_auto && model.ane.is_some() => {
+                    eprintln!(
+                        "inkling2 ane: dropping auto-enabled ANE programs ({e:#}) and retrying fit on GPU"
+                    );
+                    model.ane = None;
+                    fit_for_model(&model)?
+                }
+                Err(e) => return Err(e),
+            };
+            model.prefill_rows = rows;
+            model.fitted_context = Some(ctx_len);
+            model.acquire_reserve =
+                Some(model.session_peak(capacity_cap(ctx_len), checkpoints));
+            let ane = model.ane_non_vulkan_bytes();
+            let ane_note = if ane > 0 {
+                format!(" (including {:.2} GB ANE outside Vulkan)", ane as f64 / 1e9)
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "inkling2: --memory-limit-gb {:.1} ({:.2} GB) leaves {:.2} GB after {:.2} GB weights+scratch{ane_note}: \
+                 up to {ctx_len} tokens ({checkpoints} snapshots), prompt runs of {rows} rows",
+                limit as f64 / (1u64 << 30) as f64,
+                limit as f64 / 1e9,
+                limit.saturating_sub(allocated) as f64 / 1e9,
+                allocated as f64 / 1e9,
+            );
+        }
+
+        Ok(model)
+    }
+
+    fn max_position_embeddings(&self) -> usize {
+        self.fitted_context.unwrap_or(self.cfg.context_length.min(MAX_SEQ))
+    }
+
+    fn eos_token_ids(&self) -> Vec<u32> {
+        vec![self.cfg.eos, self.cfg.pad]
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.cfg.vocab_unpadded
+    }
+
+    fn new_state(&self, ctx: &MetalContext, capacity: usize) -> Result<Inkling2State> {
+        Inkling2Model::new_state(self, ctx, capacity)
+    }
+
+    fn new_scratch_with_capacity(
+        &self,
+        ctx: &MetalContext,
+        _capacity_tokens: usize,
+    ) -> Result<Scratch> {
+        self.new_scratch(ctx, self.prefill_rows)
+    }
+
+    fn prepare_step_inputs(
+        &self,
+        _state: &mut Inkling2State,
+        scratch: &Scratch,
+        token: u32,
+    ) -> Result<()> {
+        check_tokens(&[token], self.cfg.vocab_unpadded)?;
+        scratch.stage_tokens(&[token])
+    }
+
+    fn encode_decode_step<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &Inkling2State,
+        scratch: &Scratch,
+        slot_in: usize,
+        slot_out: usize,
+        draw: Draw<'_>,
+    ) -> Result<EncodedPass<'a>> {
+        if let Some(cache) = &self.expert_cache {
+            cache.link().set_position(Some(state.pos));
+        }
+        let cp = ctx.begin_concurrent()?;
+        #[cfg(target_os = "linux")]
+        cp.set_short();
+        let tok_in = scratch.next_token.view(slot_in, &[1])?;
+        let df_aux = scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, 1));
+        let res = (|| -> Result<EncodedPass<'a>> {
+            self.encode_forward_rows_dyn_with_aux(
+                ctx,
+                &cp,
+                state,
+                scratch,
+                1,
+                Some(&tok_in),
+                false,
+                true,
+                false,
+                false,
+                None,
+                df_aux,
+            )?;
+            if let (Some(df), Some(dst), Some(dsc)) =
+                (&self.dflash2, &state.dflash2, &scratch.dflash2)
+            {
+                df.materialize_ctx(
+                    ctx,
+                    &cp,
+                    dst,
+                    dsc,
+                    &dsc.aux_verify,
+                    1,
+                    crate::kernels::Arg::Const(1),
+                    state.pos,
+                    0,
+                    &scratch.dflash2_dequant,
+                )?;
+            }
+            cp.memory_barrier()?;
+            let out = scratch.next_token.view(slot_out, &[1])?;
+            sample_f32(
+                ctx,
+                &cp,
+                &scratch.logits,
+                &scratch.sampler,
+                draw.params,
+                draw.step,
+                &out,
+            )?;
+            cp.end()
+        })();
+        res
     }
 }
 

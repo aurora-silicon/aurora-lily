@@ -1,5 +1,6 @@
 //! Numerical boundaries for the sparse and quantized Nano paths.
 use super::*;
+use crate::engine::{MemoryPolicy, Persistence, Prefill, Speculation};
 
 #[test]
 fn nano_sparse_selection_and_attention() -> Result<()> {

@@ -199,7 +199,7 @@ tokens; Gemma 4 drafted is served over HTTP with 128 output tokens):
   hyper-connection reads lift 36-layer resident interleaved A/B throughput from `61.1–65.1` to
   **`167.8–214.2 tok/s`** prefill (`207.2–239.4` cool start, **2.75–3.68×**) and `27.9–28.1` to
   **`36.1–37.3 tok/s`** plain decode (**1.30–1.32×**). Multi-bucket GGUF SSD expert streaming
-  (`src/qwen4exp/expert_store.rs`, `expert_cache.rs`) automatically engages when available RAM or
+  (`src/experts/expert_store.rs`, `expert_cache.rs`) automatically engages when available RAM or
   the GPU allocation ceiling cannot hold all 40 layers + MTP resident, serving full 40-layer
   `UD-IQ1_M` with `--mtp-drafts 2` and 32K context right alongside an active desktop session at
   **`22.9–28.7 tok/s`** (stock `gpu_mem_limit_pct=0`, zero flags) or **`27.9–29.9 tok/s`**

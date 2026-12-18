@@ -29,7 +29,7 @@ use super::model::{
     Inkling2Model, LayerW, LoopCoreW, LoopCtrlW, PREFILL_ROWS, PREFILL_ROWS_MU,
 };
 use crate::gguf::GgmlType;
-use crate::glm53::model::Mapped;
+use crate::gguf::Mapped;
 use crate::kernels::glm53::QWeight;
 use crate::kernels::inkling2 as ik;
 use crate::kernels::sample::SamplerScratch;

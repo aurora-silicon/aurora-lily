@@ -475,11 +475,48 @@ mod store {
 
     struct Model;
 
-    impl LanguageModel for Model {
+    impl crate::engine::ModelState for Model {
         type State = State;
         type Scratch = Scratch;
-        const MODEL_ID: &'static str = "fake";
+    }
 
+    impl crate::engine::MemoryPolicy for Model {
+        fn bytes_per_token(&self) -> usize {
+            BYTES_PER_TOKEN
+        }
+    }
+
+    impl crate::engine::Persistence for Model {
+        fn read_snapshot(&self, _: &MetalContext, r: &mut dyn Read) -> Result<Snap> {
+            let mut b = [0u8; 16];
+            r.read_exact(&mut b)?;
+            Ok(Snap {
+                pos: u64::from_le_bytes(b[..8].try_into()?) as usize,
+                recurrent: u64::from_le_bytes(b[8..].try_into()?),
+                size: 0,
+            })
+        }
+    }
+
+    impl crate::engine::Prefill for Model {
+        fn prefill(
+            &self,
+            _: &MetalContext,
+            _: &mut State,
+            _: &mut Scratch,
+            _: &[u32],
+            _: Option<Draw<'_>>,
+        ) -> Result<()> {
+            bail!("not in these tests")
+        }
+    }
+
+    impl crate::engine::Scheduling for Model {}
+
+    impl crate::engine::Speculation for Model {}
+
+    impl LanguageModel for Model {
+        const MODEL_ID: &'static str = "fake";
         fn load(_: &MetalContext, _: &Path, _: &LoadOptions) -> Result<Self> {
             Ok(Self)
         }
@@ -492,18 +529,6 @@ mod store {
         fn vocab_size(&self) -> usize {
             256
         }
-        fn bytes_per_token(&self) -> usize {
-            BYTES_PER_TOKEN
-        }
-        fn read_snapshot(&self, _: &MetalContext, r: &mut dyn Read) -> Result<Snap> {
-            let mut b = [0u8; 16];
-            r.read_exact(&mut b)?;
-            Ok(Snap {
-                pos: u64::from_le_bytes(b[..8].try_into()?) as usize,
-                recurrent: u64::from_le_bytes(b[8..].try_into()?),
-                size: 0,
-            })
-        }
         fn new_state(&self, _: &MetalContext, capacity: usize) -> Result<State> {
             Ok(State { data: Vec::new(), recurrent: 0, capacity })
         }
@@ -513,16 +538,6 @@ mod store {
             _: usize,
         ) -> Result<Scratch> {
             Ok(Scratch)
-        }
-        fn prefill(
-            &self,
-            _: &MetalContext,
-            _: &mut State,
-            _: &mut Scratch,
-            _: &[u32],
-            _: Option<Draw<'_>>,
-        ) -> Result<()> {
-            bail!("not in these tests")
         }
         fn prepare_step_inputs(
             &self,

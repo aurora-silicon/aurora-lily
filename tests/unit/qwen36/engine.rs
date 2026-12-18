@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::engine::{DecodeStateApi, Draw, LanguageModel, LoadOptions, SnapshotApi};
+use crate::engine::{Persistence, Scheduling, Speculation};
 use crate::kernels::attention::MAX_SEQ;
 use crate::kernels::attention::{KvCache, KvFormat};
 use crate::kernels::projection::row_chunks;
@@ -527,7 +528,8 @@ fn speculation_at_rest_restores_and_forks_like_plain_decoding() {
     let prefill = |st: &mut Qwen36State, sc: &mut Scratch| -> u32 {
         st.reset();
         let d = Draw { params: &greedy, step: 0 };
-        LanguageModel::prefill(&model, &ctx, st, sc, &prompt, Some(d)).unwrap();
+        crate::engine::Prefill::prefill(&model, &ctx, st, sc, &prompt, Some(d))
+            .unwrap();
         sc.next_token.to_u32().unwrap()[0]
     };
 
@@ -781,7 +783,7 @@ fn forced_draft_outcomes_follow_plain_decoding() {
         st.reset();
         sc.begin_request();
         let d = Draw { params: p, step: 0 };
-        LanguageModel::prefill(model, &ctx, st, sc, &prompt, Some(d)).unwrap();
+        crate::engine::Prefill::prefill(model, &ctx, st, sc, &prompt, Some(d)).unwrap();
         sc.next_token.to_u32().unwrap()[0]
     };
     // Keep, reject, suppress, keep, ...; a rejection at step 5, then rest.
@@ -965,7 +967,8 @@ fn dense_wide_verify_restores_each_accepted_prefix() {
     let prefill = |state: &mut Qwen36State, sc: &mut Scratch| {
         state.reset();
         let draw = Draw { params: &greedy, step: 0 };
-        LanguageModel::prefill(&model, &ctx, state, sc, &prompt, Some(draw)).unwrap();
+        crate::engine::Prefill::prefill(&model, &ctx, state, sc, &prompt, Some(draw))
+            .unwrap();
         sc.next_token.to_u32().unwrap()[0]
     };
     let mut plain = vec![prefill(&mut state, &mut scratch)];
@@ -1048,7 +1051,8 @@ fn sampled_turns_resume_the_original_proposals() -> Result<()> {
         thinking: None,
     };
     let mut sc = model.new_scratch_with_capacity(&ctx, 128)?;
-    assert!(model.prepare_session_rr(&ctx, &mut sc, 2, 128, 0)?.is_some());
+    assert!(model.rotation_reserve(128, 0).is_some());
+    model.resize_session_slots(&ctx, &mut sc, 2)?;
     let mut state = model.new_state(&ctx, 128)?;
     let reference = generator.generate(
         &ctx,

@@ -2,7 +2,7 @@
 //! `GgufExpertStore::resolve_nocache_for` policy.
 
 use super::o_ane_rows_for;
-use crate::qwen4exp::expert_store::GgufExpertStore;
+use crate::experts::expert_store::GgufExpertStore;
 
 #[test]
 fn o_ane_rows_splits_75_25_for_dmabuf_chunks() {

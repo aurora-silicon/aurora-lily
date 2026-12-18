@@ -22,6 +22,8 @@ pub mod config;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod engine;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod experts;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod generate;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod instance;

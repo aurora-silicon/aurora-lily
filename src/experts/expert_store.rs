@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::config::Qwen4ExpConfig;
 use crate::gguf::{GgmlType, Gguf};
 use crate::safetensors::{Checkpoint, SafetensorsDType};
 
@@ -93,15 +92,15 @@ impl ExpertStore {
     /// head's experts are not served) and checks their shapes against the
     /// config: `[E, I, h/8]` U32 codes and `[E, I, h/group]` BF16 scales and
     /// biases for gate and up, `[E, h, I/8]` and `[E, h, I/group]` for down.
-    pub fn open(ckpt: &Checkpoint, config: &Qwen4ExpConfig) -> Result<Self> {
-        let (e, i, h) =
-            (config.num_experts, config.moe_intermediate_size, config.hidden_size);
-        let group = config.quantization.group_size;
-        ensure!(
-            config.quantization.bits == 4,
-            "expert store expects 4-bit codes, checkpoint has {} bits",
-            config.quantization.bits
-        );
+    pub fn open_quantized(
+        ckpt: &Checkpoint,
+        layers: usize,
+        e: usize,
+        i: usize,
+        h: usize,
+        group: usize,
+    ) -> Result<Self> {
+        ensure!(group > 0, "expert quantization group must be nonzero");
         // Expected `[shape[1], shape[2]]` and dtype per region.
         let expected: [(usize, usize, SafetensorsDType); REGIONS] = [
             (i, h / 8, SafetensorsDType::U32),
@@ -118,8 +117,8 @@ impl ExpertStore {
         let mut shards: Vec<(PathBuf, File)> = Vec::new();
         let mut shard_index: HashMap<PathBuf, usize> = HashMap::new();
         let mut region_lens = [0usize; REGIONS];
-        let mut tensors = Vec::with_capacity(config.num_hidden_layers);
-        for layer in 0..config.num_hidden_layers {
+        let mut tensors = Vec::with_capacity(layers);
+        for layer in 0..layers {
             let mut locs = [TensorLoc { shard: 0, start: 0, per_expert: 0 }; REGIONS];
             for (r, suffix) in REGION_NAMES.iter().enumerate() {
                 let name = format!("{LAYER_PREFIX}{layer}.mlp.experts.{suffix}");
@@ -1039,13 +1038,13 @@ pub struct GgufExpertStore {
 impl GgufExpertStore {
     /// Opens `g`'s file for positioned reads of every trunk layer's routed
     /// expert tensors (MTP's `blk.{num_hidden_layers}.*` stays resident).
-    pub fn open(g: &Gguf, config: &Qwen4ExpConfig) -> Result<Self> {
-        let (layers, e, inter, h) = (
-            config.num_hidden_layers,
-            config.num_experts,
-            config.moe_intermediate_size,
-            config.hidden_size,
-        );
+    pub fn open_split_gate_up(
+        g: &Gguf,
+        layers: usize,
+        e: usize,
+        inter: usize,
+        h: usize,
+    ) -> Result<Self> {
         ensure!(layers > 0 && e > 0, "GGUF expert store needs layers and experts");
         let file = File::open(&g.path)
             .with_context(|| format!("opening {}", g.path.display()))?;
@@ -1329,7 +1328,7 @@ impl GgufExpertStore {
             env.as_deref(),
             cfg!(target_os = "linux"),
             memory_limit,
-            super::weights::physical_memory(),
+            crate::engine::memory::physical_memory(),
         )
     }
 
@@ -1542,5 +1541,5 @@ impl GgufExpertStore {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/qwen4exp/expert_store.rs"]
+#[path = "../../tests/unit/experts/expert_store.rs"]
 mod tests;

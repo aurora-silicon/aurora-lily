@@ -191,7 +191,7 @@ pub struct MoeWeights {
     /// With a served cache: the protocol handle and this layer's index, so
     /// a pass can have misses resolved before it reads the slab.
     pub cache:
-        Option<(std::rc::Rc<crate::qwen4exp::expert_cache::ExpertCacheLink>, usize)>,
+        Option<(std::rc::Rc<crate::experts::expert_cache::ExpertCacheLink>, usize)>,
     pub shared: MlpWeights,
     /// `[1, h]`, sigmoid-gating the shared expert's output.
     pub shared_gate: LinearWeights,

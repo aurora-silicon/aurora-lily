@@ -7,6 +7,7 @@
 //! lily-gemma4 generate --model ... --tokens 2,105,2364 --n 32
 //! ```
 
+use lily::engine::Speculation;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -467,7 +468,7 @@ fn chat(
     let mut sc = model.new_scratch(&ctx, cap)?;
     let mut st = model.new_state(&ctx, cap)?;
     if has_media {
-        let encoded = lily::engine::LanguageModel::encode_gemma4_media(
+        let encoded = lily::engine::Prefill::encode_media(
             &model,
             &ctx,
             &mut sc,
@@ -709,7 +710,7 @@ fn spec(
     let mut mismatches = 0;
     for run in 0..runs {
         let mut st = LanguageModel::new_state(&model, &ctx, cap)?;
-        LanguageModel::prefill(
+        lily::engine::Prefill::prefill(
             &model,
             &ctx,
             &mut st,
@@ -736,7 +737,7 @@ fn spec(
         }
         let plain_s = t.elapsed().as_secs_f64();
         let mut st = LanguageModel::new_state(&model, &ctx, cap)?;
-        LanguageModel::prefill(
+        lily::engine::Prefill::prefill(
             &model,
             &ctx,
             &mut st,

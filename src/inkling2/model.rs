@@ -9,8 +9,8 @@ use anyhow::{Context as _, Result, ensure};
 use super::config::{Config, LoopLayout};
 use super::dspark::{DsparkState, Inkling2Dspark};
 use super::vision::Inkling2Vision;
+use crate::gguf::Mapped;
 use crate::gguf::{GgmlType, Gguf};
-use crate::glm53::model::Mapped;
 use crate::kernels::glm53::{self as k, QWeight};
 use crate::kernels::inkling2 as ik;
 use crate::kernels::projection::gemv_chunks;
@@ -133,7 +133,7 @@ pub struct Inkling2Model {
     /// Optional SSD-backed routed-expert cache (2-tensor GGUF mode) when the
     /// full MoE weights do not fit in `--memory-limit-gb` or `--expert-slots`
     /// is set.
-    pub(crate) expert_cache: Option<crate::qwen4exp::expert_cache::ExpertCache>,
+    pub(crate) expert_cache: Option<crate::experts::expert_cache::ExpertCache>,
     #[cfg(target_os = "linux")]
     pub ane: Option<super::ane_prefill::Inkling2AnePrefill>,
 }
@@ -193,7 +193,7 @@ struct VisitPlan {
     ffn_ptrs: (usize, usize),      // (u32 offset in ptrs_table, n_states)
 }
 
-/// Pending state between [`LanguageModel::verify`] and [`LanguageModel::finish_speculation`].
+/// Pending state between [`crate::engine::Speculation::verify`] and [`crate::engine::Speculation::finish_speculation`].
 pub struct VerifyPending {
     pub pos_before: usize,
     pub rows: usize,
@@ -288,6 +288,7 @@ pub struct Scratch {
     pub logits: Tensor,     // F32 [vocab_unpadded]
     pub logits_raw: Tensor, // F32 [vocab_padded]
     pub sampler: SamplerScratch,
+    pub(super) session_samplers: Vec<SamplerScratch>,
     /// Optional GPU capture buffer for DSpark target layers `[n_targets, max_rows, H]`.
     pub dspark_cap: Option<Tensor>,
     /// Optional scratch for batched speculative verification (allocated only when DSpark is enabled).
@@ -891,12 +892,12 @@ impl Inkling2Model {
         })
     }
 
-    /// Attaches a 2-tensor GGUF [`crate::qwen4exp::expert_cache::ExpertCache`]
+    /// Attaches a 2-tensor GGUF [`crate::experts::expert_cache::ExpertCache`]
     /// and binds every physical layer's `gate_up_exps` / `down_exps` views and
     /// `slot_of` lookup table to the cache's GPU bucket slabs.
     pub(crate) fn attach_expert_cache(
         &mut self,
-        cache: crate::qwen4exp::expert_cache::ExpertCache,
+        cache: crate::experts::expert_cache::ExpertCache,
     ) -> Result<()> {
         for (il, layer) in self.layers.iter_mut().enumerate() {
             let (gu, dn, slot_of, n_slots) = cache.gguf_fused_layer_weights(il)?;
@@ -1242,6 +1243,7 @@ impl Inkling2Model {
             next_token: Tensor::zeros(ctx, &[2], DType::U32)?,
             logits: Tensor::zeros(ctx, &[self.cfg.vocab_unpadded], DType::F32)?,
             logits_raw: Tensor::zeros(ctx, &[self.cfg.vocab_padded], DType::F32)?,
+            session_samplers: Vec::new(),
             sampler: SamplerScratch::new(ctx, self.cfg.vocab_unpadded)?,
             dspark_cap,
             verify,

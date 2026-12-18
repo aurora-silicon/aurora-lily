@@ -36,6 +36,8 @@ pub mod qwen_gguf;
 pub mod sample;
 pub mod skinny;
 pub mod spec;
+#[cfg(target_os = "linux")]
+pub(crate) mod tuning;
 pub mod vision;
 
 pub fn u32_bytes(v: usize) -> [u8; 4] {

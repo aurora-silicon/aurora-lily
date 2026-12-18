@@ -107,7 +107,8 @@ use crate::generate::DecodeCheckpointer;
 use crate::metal::MetalContext;
 use crate::qwen4exp::ImageSpan;
 
-type SnapshotOf<M> = <<M as LanguageModel>::State as DecodeStateApi>::Snapshot;
+type SnapshotOf<M> =
+    <<M as crate::engine::ModelState>::State as DecodeStateApi>::Snapshot;
 
 /// Sessions shorter than this are not worth a round trip to disk.
 const MIN_DISK_TOKENS: usize = 256;
@@ -1073,7 +1074,7 @@ impl<M: LanguageModel> SessionStore<M> {
     }
 
     /// Keeps `bytes` of the budget free for the session each request holds
-    /// ([`LanguageModel::acquire_reserve`]): an acquire evicts before it
+    /// ([`crate::engine::MemoryPolicy::acquire_reserve`]): an acquire evicts before it
     /// allocates, until the resident sessions (a fork's source among them)
     /// leave that much, so the request's session at its largest never takes
     /// the store over budget. A fork whose source alone leaves less rewinds

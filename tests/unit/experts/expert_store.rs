@@ -3,6 +3,7 @@
 //! checkpoint (`LILY_MODEL_DIR_FLASH`).
 
 use super::*;
+use crate::qwen4exp::config::Qwen4ExpConfig;
 
 fn ranking(counts: &[&[u64]]) -> UsageRanking {
     UsageRanking {

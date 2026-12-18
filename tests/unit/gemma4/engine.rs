@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::engine::DecodeStateApi;
+use crate::engine::Speculation;
 use crate::gemma4::Config;
 use crate::metal::MetalContext;
 
@@ -258,7 +259,6 @@ fn speculate(
     n: usize,
     rest_every: Option<usize>,
 ) -> (Vec<u32>, Vec<(usize, Vec<u32>)>) {
-    use crate::engine::LanguageModel;
     use crate::kernels::sample::SamplingParams;
     let greedy = SamplingParams::greedy();
     let drafts = model.drafts;
@@ -316,7 +316,8 @@ fn speculation_at_rest_restores_and_forks_like_plain_decoding() {
     let prefill = |st: &mut Gemma4State, sc: &mut Scratch| -> u32 {
         st.reset().unwrap();
         let d = Draw { params: &greedy, step: 0 };
-        LanguageModel::prefill(&model, &ctx, st, sc, &prompt, Some(d)).unwrap();
+        crate::engine::Prefill::prefill(&model, &ctx, st, sc, &prompt, Some(d))
+            .unwrap();
         sc.next_token.to_u32().unwrap()[0]
     };
 
@@ -468,7 +469,15 @@ fn prompt_runs_agree_at_every_boundary() {
             let mut sc = LanguageModel::new_scratch_with_capacity(&model, &ctx, cap).unwrap();
             let mut st = LanguageModel::new_state(&model, &ctx, cap).unwrap();
             let d = Draw { params: &greedy, step: 0 };
-            LanguageModel::prefill(&model, &ctx, &mut st, &mut sc, &prompt, Some(d)).unwrap();
+            crate::engine::Prefill::prefill(
+                &model,
+                &ctx,
+                &mut st,
+                &mut sc,
+                &prompt,
+                Some(d),
+            )
+            .unwrap();
             let logits = sc.logits_last.to_f32().unwrap();
             let mut plain = vec![sc.next_token.to_u32().unwrap()[0]];
             while plain.len() < n {
@@ -497,7 +506,15 @@ fn prompt_runs_agree_at_every_boundary() {
             let first = {
                 st.reset().unwrap();
                 let d = Draw { params: &greedy, step: 0 };
-                LanguageModel::prefill(&model, &ctx, &mut st, &mut sc, &prompt, Some(d)).unwrap();
+                crate::engine::Prefill::prefill(
+                    &model,
+                    &ctx,
+                    &mut st,
+                    &mut sc,
+                    &prompt,
+                    Some(d),
+                )
+                .unwrap();
                 sc.next_token.to_u32().unwrap()[0]
             };
             let (spec, log) = speculate(&model, &ctx, &mut st, &mut sc, first, n, None);

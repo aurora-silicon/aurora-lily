@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::*;
-use crate::qwen4exp::cache_replay::{
+use crate::experts::cache_replay::{
     CacheSim, Predictions, ReplayConfig, ReplayCounts, TraceRequest,
 };
-use crate::qwen4exp::expert_cache::{Resolution, look_up};
-use crate::qwen4exp::expert_store::{LiveUsage, UsageRanking};
+use crate::experts::expert_cache::{Resolution, look_up};
+use crate::experts::expert_store::{LiveUsage, UsageRanking};
 
 const LAYERS: usize = 4;
 const EXPERTS: usize = 16;
@@ -164,7 +164,7 @@ fn request_sparing(
     spare_busy: bool,
 ) -> Served {
     let mut set = |l: usize, e: usize, s: u32| table.push((l, e, s));
-    let decode = routed.len() <= crate::qwen4exp::expert_cache::DECODE_IDS;
+    let decode = routed.len() <= crate::experts::expert_cache::DECODE_IDS;
     let pos = pos.filter(|_| decode);
     let busy = if spare_busy { *last_ready } else { seq };
     pf.taken(layer, pos, routed.len(), policy, seq, busy, &mut set);

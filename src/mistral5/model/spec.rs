@@ -4,6 +4,7 @@
 //! Only GDP needs rollback copies. Both sparse caches rewind by position.
 
 use super::*;
+use crate::engine::Speculation;
 use crate::kernels::sample::{
     DraftDists, VerifyBarriers, VerifySampling, draft_params, draft_step,
     sample_draft_f32, sample_draft_prob_f32,

@@ -281,7 +281,7 @@ desktop apps holding `2.48 GB` of GPU memory, `~10.0 GiB` `MemAvailable`):
 
 ### Full 40-layer + MTP (`--mtp-drafts 2`, zero `--memory-limit-gb` flags)
 
-GGUF SSD expert streaming (`src/qwen4exp/expert_store.rs`, `expert_cache.rs`,
+GGUF SSD expert streaming (`src/experts/expert_store.rs`, `expert_cache.rs`,
 3 quant-type buckets across 40 trunk layers, resident MTP `blk.40.*`) fits full
 40-layer `UD-IQ1_M` with 32 760-token fitted context out of the box:
 

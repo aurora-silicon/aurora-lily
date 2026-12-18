@@ -260,15 +260,7 @@ pub struct ModelWeights {
     pub session_reserve: Option<u64>,
 }
 
-/// The session the server keeps room for under an expert cache: its context
-/// length and how many recurrent checkpoints a session holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SessionContext {
-    pub max_seq: usize,
-    pub checkpoints: usize,
-    /// The format of the session's K/V caches.
-    pub kv_format: crate::kernels::attention::KvFormat,
-}
+pub use crate::engine::memory::SessionContext;
 
 /// The converter's storage policy: routers, gates and the small mixing
 /// projections are always 8-bit; the projections of each `Q8Group` are
@@ -416,249 +408,38 @@ fn load_mlp(
     Ok(MlpWeights { gate_up_proj, gate_proj, up_proj, down_proj })
 }
 
-/// Physical memory of this machine in bytes (`hw.memsize`).
-#[cfg(target_os = "macos")]
-pub(crate) fn physical_memory() -> Option<u64> {
-    let mut size: u64 = 0;
-    let mut len = std::mem::size_of::<u64>();
-    let name = c"hw.memsize";
-    // SAFETY: sysctlbyname writes at most `len` bytes into `size`.
-    let rc = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            (&mut size as *mut u64).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
+use crate::engine::memory::{footprint_target, memory_reserve, physical_memory};
+
+impl ExpertStore {
+    /// Translate the native checkpoint's quantization into the shared layout.
+    pub fn open(ckpt: &Checkpoint, config: &Qwen4ExpConfig) -> Result<Self> {
+        ensure!(
+            config.quantization.bits == 4,
+            "expert store expects 4-bit codes, checkpoint has {} bits",
+            config.quantization.bits
+        );
+        Self::open_quantized(
+            ckpt,
+            config.num_hidden_layers,
+            config.num_experts,
+            config.moe_intermediate_size,
+            config.hidden_size,
+            config.quantization.group_size,
         )
-    };
-    (rc == 0 && len == std::mem::size_of::<u64>()).then_some(size)
-}
-
-/// Physical memory of this machine in bytes: the physical pages times the
-/// page size, the RAM the kernel manages (`MemTotal` in `/proc/meminfo`,
-/// which leaves out what the firmware and the kernel image reserved, a few
-/// hundred MB below the installed size that `hw.memsize` reports on macOS).
-#[cfg(target_os = "linux")]
-pub(crate) fn physical_memory() -> Option<u64> {
-    // SAFETY: sysconf has no preconditions.
-    let (pages, page) = unsafe {
-        (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE))
-    };
-    let (pages, page) = (u64::try_from(pages).ok()?, u64::try_from(page).ok()?);
-    pages.checked_mul(page).filter(|&bytes| bytes > 0)
-}
-
-/// Currently available memory on Linux (`MemAvailable` in `/proc/meminfo`), in
-/// bytes: what the kernel can give a new process without swapping or killing
-/// live desktop apps (compositors, browsers, editors). `None` on macOS, where
-/// unified-memory pressure is handled through `working_set` and `hw.memsize`.
-#[cfg(target_os = "linux")]
-pub(crate) fn available_memory() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return kb.checked_mul(1024).filter(|&b| b > 0);
-        }
     }
-    None
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn available_memory() -> Option<u64> {
-    None
-}
-
-/// How far the driver's `heapBudget` must exceed the kernel's per-client
-/// unreclaimable share before [`parse_aurora_gpu_budget`] reads it as "the
-/// share does not bound the whole load". The stock driver admits half of RAM
-/// as it counts RAM now, rounded down to a MiB, and the default share is half
-/// of RAM as the kernel counted it when the module loaded: the two differ by
-/// the little the RAM total moves after boot (the driver's half was 0.9 MB
-/// below the share on a 32 GB M5, 2026-12-13), in either direction. A driver
-/// that admits more (`heap_memory_percent`) is gigabytes above it.
-const DRIVER_BUDGET_MARGIN: u64 = 256 << 20;
-
-/// Room kept below the Apple Silicon `aurora` kernel's per-client limits for
-/// what they count besides the weights: the queues' kernel objects, the
-/// small charge each bound object (`GEM_BIND_OBJECT`) makes against the
-/// unreclaimable limit, GPU page tables (about 12 MiB for a 20 GB load) and
-/// the driver's shareable objects, plus whatever another thread allocates
-/// between a check and the allocation it admits (the checks reserve
-/// nothing). Used by the automatic GGUF memory limit
-/// (`model::auto_gguf_memory_limit`) and by the host-memory import limit
-/// ([`MetalContext::new_buffer_mapped`] on Linux).
-pub(crate) const AURORA_HEADROOM: u64 = 384 << 20;
-
-/// Reads one `key value` line of an `aurora` DRM `gpu_memory` sysfs snapshot.
-fn gpu_memory_value(text: &str, key: &str) -> Option<u64> {
-    text.lines().find_map(|line| {
-        let mut parts = line.split_whitespace();
-        (parts.next() == Some(key)).then(|| parts.next()?.parse().ok()).flatten()
-    })
-}
-
-/// Whether the `aurora` kernel's per-client unreclaimable share
-/// (`client_unreclaimable_limit`) leaves device memory alone for this
-/// process, given its `gpu_memory` snapshot. It does when the GPU's VMs have
-/// idle reclaim: the kernel then admits device memory against the reclaimable
-/// limits only, and the share bounds what reclaim can never release
-/// (host-memory imports, shareable and kernel objects). Two things say so:
-///
-/// - `pageable` ([`MetalContext::pages_device_memory`]): the device exposes
-///   VK_EXT_pageable_device_local_memory. Borealis advertises it only when
-///   the kernel gives it residency control (`DRM_ASAHI_FEATURE_GEM_RESIDENCY`),
-///   which the kernel reports only for the GPUs whose user VMs have the
-///   residency gate idle reclaim works through (G17).
-/// - `held_limit` is nonzero: the kernel reclaims idle memory past that
-///   ceiling (`DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM`). At 0 it reclaims nothing
-///   and exports the share to the driver as its limit.
-pub(crate) fn share_spares_device_memory(text: &str, pageable: bool) -> bool {
-    pageable && gpu_memory_value(text, "held_limit").is_some_and(|held| held > 0)
-}
-
-/// Parses an Apple Silicon `aurora` DRM `gpu_memory` sysfs snapshot into the
-/// explicit byte cap available to a new Vulkan client when the kernel reports
-/// a nonzero `limit`, `client_limit`, or `client_unreclaimable_limit`.
-/// Returns `None` when the kernel reports `0` (unconfigured / dynamic), so
-/// callers never artificially cap themselves to half of RAM on kernels that
-/// allow more; if a kernel enforces a tighter implicit cap at runtime, the
-/// GGUF loader's dynamic slab probe detects and adapts to it directly.
-///
-/// `limit` (less what is already committed) and `client_limit` bound every
-/// object and always count. `client_unreclaimable_limit` (by default half of
-/// RAM) bounds every object only on GPUs without idle VM reclaim
-/// ([`share_spares_device_memory`], which `pageable` feeds). With idle reclaim
-/// it bounds only host-memory imports such as the mapped GGUF
-/// ([`MetalContext::new_buffer_mapped`] reads the rest into device memory
-/// once imports reach it), shareable and kernel objects, and the limit on
-/// device memory is the driver's: Borealis sizes its heap and its admission
-/// limit from the limits the kernel exports (none by default with idle
-/// reclaim, so half of RAM, or `heap_memory_percent` of it), and its
-/// `heapBudget` (`driver_budget`, [`MetalContext::heap_budget`]) never
-/// exceeds that admission limit. With idle reclaim and a `driver_budget`
-/// clearly above the share (by more than [`DRIVER_BUDGET_MARGIN`]) the share
-/// is therefore left out. In every other case it counts as before: GPUs
-/// without idle reclaim, whatever their driver reports (an older Borealis or
-/// a `BRL_SYSMEM` override can report a heap above the share the kernel
-/// enforces); no budget; and the stock driver, whose half of RAM is the share
-/// to within the margin.
-pub(crate) fn parse_aurora_gpu_budget(
-    text: &str,
-    driver_budget: Option<u64>,
-    pageable: bool,
-) -> Option<u64> {
-    let mut limit = 0u64;
-    let mut client_limit = 0u64;
-    let mut unreclaim_limit = 0u64;
-    let mut user_committed = 0u64;
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(key), Some(val)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let Ok(bytes) = val.parse::<u64>() else {
-            continue;
-        };
-        match key {
-            "limit" => limit = bytes,
-            "client_limit" => client_limit = bytes,
-            "client_unreclaimable_limit" => unreclaim_limit = bytes,
-            "user_committed" => user_committed = bytes,
-            _ => {}
-        }
+impl crate::experts::expert_store::GgufExpertStore {
+    /// Qwen's GGUF stores gate and up as separate projections.
+    pub fn open(g: &crate::gguf::Gguf, config: &Qwen4ExpConfig) -> Result<Self> {
+        Self::open_split_gate_up(
+            g,
+            config.num_hidden_layers,
+            config.num_experts,
+            config.moe_intermediate_size,
+            config.hidden_size,
+        )
     }
-    if unreclaim_limit > 0
-        && share_spares_device_memory(text, pageable)
-        && driver_budget.is_some_and(|budget| {
-            budget > unreclaim_limit.saturating_add(DRIVER_BUDGET_MARGIN)
-        })
-    {
-        unreclaim_limit = 0;
-    }
-    let mut cap: Option<u64> = None;
-    for v in [client_limit, unreclaim_limit] {
-        if v > 0 {
-            cap = Some(cap.map_or(v, |c| c.min(v)));
-        }
-    }
-    if limit > 0 {
-        let avail = limit.saturating_sub(user_committed);
-        cap = Some(cap.map_or(avail, |c| c.min(avail)));
-    }
-    cap
-}
-
-/// Reads the Apple Silicon `aurora` DRM explicit GPU memory cap on Linux, if
-/// nonzero, for a load on `ctx` ([`parse_aurora_gpu_budget`]). Says on stderr
-/// when the driver's `heapBudget` is above the kernel's per-client
-/// unreclaimable share: whether the share is left out, and why not if not.
-#[cfg(target_os = "linux")]
-pub(crate) fn aurora_gpu_budget(ctx: &MetalContext) -> Option<u64> {
-    const GIB: f64 = (1u64 << 30) as f64;
-    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
-    let budget = ctx.heap_budget();
-    let pageable = ctx.pages_device_memory();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.starts_with("card") || name_str.contains('-') {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(entry.path().join("device/gpu_memory"))
-        else {
-            continue;
-        };
-        let cap = parse_aurora_gpu_budget(&text, budget, pageable);
-        let share = gpu_memory_value(&text, "client_unreclaimable_limit").unwrap_or(0);
-        if let Some(budget) = budget.filter(|&b| share > 0 && b > share) {
-            let (budget_gib, share_gib) = (budget as f64 / GIB, share as f64 / GIB);
-            if cap != parse_aurora_gpu_budget(&text, None, false) {
-                eprintln!(
-                    "aurora: memory limit without the kernel's per-client \
-                     unreclaimable limit ({share_gib:.2} GiB): this GPU reclaims idle \
-                     memory, so that limit bounds host-memory imports, not device \
-                     memory, and the driver's heap budget is {budget_gib:.2} GiB"
-                );
-            } else if !share_spares_device_memory(&text, pageable) {
-                eprintln!(
-                    "aurora: the driver's heap budget ({budget_gib:.2} GiB) is above \
-                     the kernel's per-client unreclaimable limit ({share_gib:.2} GiB), \
-                     which bounds all GPU memory here (no idle reclaim): it stays in \
-                     the memory limit"
-                );
-            }
-        }
-        if cap.is_some() {
-            return cap;
-        }
-    }
-    None
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn aurora_gpu_budget(_ctx: &MetalContext) -> Option<u64> {
-    None
-}
-
-/// What the plan keeps free of `ram` for the OS, other apps and the page
-/// cache that streams the experts: 12 GB, or a sixth of memory.
-fn memory_reserve(ram: u64) -> u64 {
-    const GB: u64 = 1 << 30;
-    (12 * GB).max(ram / 6)
-}
-
-/// The process footprint the load sizes itself for: what `ram` leaves after
-/// [`memory_reserve`], lowered to `limit` (`--memory-limit-gb`) when that
-/// is smaller. A limit only lowers it: the reserve holds the page cache the
-/// streamed experts go through, so giving it away would cost more than the
-/// slots it buys.
-pub(crate) fn footprint_target(ram: u64, limit: Option<u64>) -> u64 {
-    let target = ram.saturating_sub(memory_reserve(ram));
-    limit.map_or(target, |l| target.min(l))
 }
 
 /// The arithmetic of [`auto_expert_slots`] on its sizes: `target` the
@@ -1121,7 +902,7 @@ pub fn load(
     // (`ModelWeights::memory_limit`), so the checkpoint fits only with room
     // for one full session and the session cache's floor beside it.
     let fit_session = match session_context {
-        Some(s) => session.max(crate::serve::budget_floor(s.kv_format) as u64),
+        Some(s) => session.max(crate::engine::memory::budget_floor(s.kv_format) as u64),
         None => 0,
     };
     let machine_memory = machine_memory.or_else(physical_memory);

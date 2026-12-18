@@ -328,27 +328,70 @@ impl Ds4Model {
     }
 }
 
-impl LanguageModel for Ds4Model {
+impl crate::engine::ModelState for Ds4Model {
     type State = Ds4State;
     type Scratch = Scratch;
+}
 
-    const MODEL_ID: &'static str = "deepseek-v4-flash";
-
-    fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
-        let mut model = Ds4Model::load(ctx, path)?;
-        if options.mtp_drafts > 0 {
-            let support = dspark_path(path)?;
-            model.load_dspark(ctx, &support)?;
-            let wide_ok = wide_verify_ok(
-                options.memory_limit,
-                ctx.recommended_working_set() as u64,
-            );
-            model.verify_max_rows = verify_rows_for(wide_ok);
-            eprintln!("DSpark drafter: {}", support.display());
-        }
-        Ok(model)
+impl crate::engine::MemoryPolicy for Ds4Model {
+    fn bytes_per_token(&self) -> usize {
+        // The f16 compressed rows a token adds: attention rows of 512 per
+        // ratio, the ratio-4 layers' indexer rows of 128 per 4.
+        (0..self.cfg.n_layer)
+            .map(|il| match self.cfg.ratio(il) {
+                0 => 0,
+                r => {
+                    self.cfg.head_dim * 2 / r
+                        + if self.cfg.has_indexer(il) {
+                            self.cfg.indexer_dim * 2 / r
+                        } else {
+                            0
+                        }
+                }
+            })
+            .sum()
     }
 
+    fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
+        Ds4Model::weight_buffers(self)
+    }
+
+    fn prefill_chunk_tokens(&self) -> Option<usize> {
+        Some(PREFILL_ROWS)
+    }
+}
+
+impl crate::engine::Persistence for Ds4Model {}
+
+impl crate::engine::Prefill for Ds4Model {
+    fn prefill(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Ds4State,
+        scratch: &mut Scratch,
+        tokens: &[u32],
+        draw: Option<Draw<'_>>,
+    ) -> Result<()> {
+        self.prefill_chunks(ctx, state, scratch, tokens, draw, &|| false).map(drop)
+    }
+
+    fn prefill_until(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Ds4State,
+        scratch: &mut Scratch,
+        tokens: &[u32],
+        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        ensure!(vision.is_none(), "DeepSeek V4 Flash has no vision path here");
+        self.prefill_chunks(ctx, state, scratch, tokens, None, stop)
+    }
+}
+
+impl crate::engine::Scheduling for Ds4Model {}
+
+impl crate::engine::Speculation for Ds4Model {
     /// DSpark's block (five drafts) when its support file is loaded.
     fn max_drafts(&self) -> usize {
         self.dspark_block()
@@ -496,6 +539,25 @@ impl LanguageModel for Ds4Model {
         let k = state.spec_k;
         self.scheduled_block(ctx, state, scratch, draws[accepted], k)
     }
+}
+
+impl LanguageModel for Ds4Model {
+    const MODEL_ID: &'static str = "deepseek-v4-flash";
+
+    fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
+        let mut model = Ds4Model::load(ctx, path)?;
+        if options.mtp_drafts > 0 {
+            let support = dspark_path(path)?;
+            model.load_dspark(ctx, &support)?;
+            let wide_ok = wide_verify_ok(
+                options.memory_limit,
+                ctx.recommended_working_set() as u64,
+            );
+            model.verify_max_rows = verify_rows_for(wide_ok);
+            eprintln!("DSpark drafter: {}", support.display());
+        }
+        Ok(model)
+    }
 
     fn max_position_embeddings(&self) -> usize {
         self.cfg.context_length
@@ -510,28 +572,6 @@ impl LanguageModel for Ds4Model {
         self.cfg.vocab
     }
 
-    fn bytes_per_token(&self) -> usize {
-        // The f16 compressed rows a token adds: attention rows of 512 per
-        // ratio, the ratio-4 layers' indexer rows of 128 per 4.
-        (0..self.cfg.n_layer)
-            .map(|il| match self.cfg.ratio(il) {
-                0 => 0,
-                r => {
-                    self.cfg.head_dim * 2 / r
-                        + if self.cfg.has_indexer(il) {
-                            self.cfg.indexer_dim * 2 / r
-                        } else {
-                            0
-                        }
-                }
-            })
-            .sum()
-    }
-
-    fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
-        Ds4Model::weight_buffers(self)
-    }
-
     fn new_state(&self, ctx: &MetalContext, capacity: usize) -> Result<Ds4State> {
         Ds4Model::new_state(self, ctx, capacity.max(4))
     }
@@ -542,34 +582,6 @@ impl LanguageModel for Ds4Model {
         _capacity_tokens: usize,
     ) -> Result<Scratch> {
         self.new_scratch(ctx)
-    }
-
-    fn prefill(
-        &self,
-        ctx: &MetalContext,
-        state: &mut Ds4State,
-        scratch: &mut Scratch,
-        tokens: &[u32],
-        draw: Option<Draw<'_>>,
-    ) -> Result<()> {
-        self.prefill_chunks(ctx, state, scratch, tokens, draw, &|| false).map(drop)
-    }
-
-    fn prefill_chunk_tokens(&self) -> Option<usize> {
-        Some(PREFILL_ROWS)
-    }
-
-    fn prefill_until(
-        &self,
-        ctx: &MetalContext,
-        state: &mut Ds4State,
-        scratch: &mut Scratch,
-        tokens: &[u32],
-        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<usize> {
-        ensure!(vision.is_none(), "DeepSeek V4 Flash has no vision path here");
-        self.prefill_chunks(ctx, state, scratch, tokens, None, stop)
     }
 
     fn prepare_step_inputs(

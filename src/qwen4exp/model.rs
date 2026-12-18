@@ -70,7 +70,6 @@ use super::vision::{self, VisionScratch};
 
 use super::config::{GateAct, Qwen4ExpConfig};
 use super::ngram::{NgramHasher, NgramStorage, NgramTable, StagedRows};
-use super::positions::{ImageSpan, Positions};
 use super::weights::{
     self, AttnWeights, GdnWeights, HcWeights, LayerWeights, Mixer, ModelWeights,
     MtpWeights, PleWeights,
@@ -149,25 +148,7 @@ pub(super) enum BatchMode<'p> {
     Verify { params: &'p SamplingParams, step0: usize },
 }
 
-/// One image of a prompt: its placeholder span and the tower's merged rows.
-pub struct ImageEmbeds<'t> {
-    pub span: ImageSpan,
-    /// bf16 `[span.len, hidden_size]`: the tower's merged output, one row per
-    /// placeholder in order (what the reference `masked_scatter`s into the
-    /// token embeddings).
-    pub rows: &'t Tensor,
-}
-
-/// What a prompt with images adds to its tokens for
-/// [`Qwen4ExpModel::prefill_with_vision`].
-pub struct VisionInput<'t> {
-    /// Positions of the whole prompt from sequence index 0, not only of the
-    /// tokens being fed: the kernels also rope the head's catch-up row one
-    /// before the chunk and the first token of every indexer block the chunk
-    /// completes, which can lie before it.
-    pub positions: &'t Positions,
-    pub images: &'t [ImageEmbeds<'t>],
-}
+pub use crate::engine::media::{ImageEmbeds, VisionInput};
 
 /// A prefill chunk's share of a [`VisionInput`]: the position rows its
 /// kernels read (U32 `[rows, 3]`, row `i` for sequence index `base + i`) and
@@ -387,7 +368,7 @@ pub struct Qwen4ExpModel {
     prefill_upfront: bool,
     /// What the session store keeps free for the session a request holds
     /// under a fitted `--memory-limit-gb`: [`session_peak`] at the fitted
-    /// context ([`LanguageModel::acquire_reserve`]).
+    /// context ([`crate::engine::MemoryPolicy::acquire_reserve`]).
     acquire_reserve: Option<u64>,
 }
 
@@ -474,7 +455,7 @@ pub struct DecodeState {
     /// What every token fed from now on adds to its sequence index to get
     /// its rotary position on all three axes (VISION.md `rope_deltas`): 0
     /// for a text prompt, negative after an image. Set from the prompt's
-    /// [`Positions`] by [`Qwen4ExpModel::prefill_with_vision`] (the engine
+    /// [`super::positions::Positions`] by [`Qwen4ExpModel::prefill_with_vision`] (the engine
     /// sets it when it acquires a session); a pure function of the prompt,
     /// so it is not part of a snapshot or the disk tier and a restore leaves
     /// it alone.
@@ -2046,50 +2027,9 @@ pub(super) struct Capture {
     pub(super) ple_conv_in: Option<Tensor>,
 }
 
-/// Derives an automatic memory limit for a GGUF load when `--memory-limit-gb`
-/// is not passed. Returns `Some(bytes)` whenever the checkpoint plus
-/// unconstrained scratch and session cache would exceed the machine's safe GPU
-/// or available-RAM budget, so 16–64 GB machines (including laptops running a
-/// desktop session) enable paged embeddings, GGUF SSD expert streaming when
-/// needed, and `fit_context` out of the box without manually passing
-/// `--memory-limit-gb`. Leaves machines with ample headroom (e.g. 128 GB)
-/// unconstrained.
-pub(crate) fn auto_gguf_memory_limit(
-    file_bytes: u64,
-    physical_memory: Option<u64>,
-    available_memory: Option<u64>,
-    working_set: u64,
-    aurora_gpu_budget: Option<u64>,
-    simulated_memory: bool,
-) -> Option<u64> {
-    // Unconstrained serving needs weights + ~2 GB scratch + 5.4 GB cache floor
-    // plus headroom (~8 GiB above the weight file).
-    const UNCONSTRAINED_OVERHEAD: u64 = 8 * (1 << 30);
-    // Keep 1.5 GB below Vulkan's recommended working set and below live
-    // MemAvailable for the compositor, OS, and NVMe page cache.
-    const GPU_HEADROOM: u64 = 1_500_000_000;
-    const MAX_HOST_RESERVE: u64 = 16 << 30;
-
-    let host_cap =
-        physical_memory.map(|ram| ram.saturating_sub((ram / 4).min(MAX_HOST_RESERVE)));
-    let avail_cap = (!simulated_memory)
-        .then_some(available_memory)
-        .flatten()
-        .map(|a| a.saturating_sub(GPU_HEADROOM));
-    // `host_cap` and `avail_cap` already keep OS/compositor/page-cache RAM
-    // free; `working_set` only needs driver-internal headroom (matching
-    // `cap_limit_to_working_set`), avoiding an extra 1 GB penalty on 16 GB
-    // Macs whose Vulkan heap is already capped at 50% of RAM.
-    let gpu_cap = (!simulated_memory && working_set > 0)
-        .then(|| working_set.saturating_sub(GPU_WORKING_SET_HEADROOM));
-    let aurora_cap = (!simulated_memory)
-        .then_some(aurora_gpu_budget)
-        .flatten()
-        .map(|c| c.saturating_sub(weights::AURORA_HEADROOM));
-    let budget =
-        [host_cap, avail_cap, gpu_cap, aurora_cap].into_iter().flatten().min()?;
-    (file_bytes.saturating_add(UNCONSTRAINED_OVERHEAD) > budget).then_some(budget)
-}
+pub(crate) use crate::engine::memory::{
+    auto_gguf_memory_limit, cap_limit_to_working_set,
+};
 
 impl Qwen4ExpModel {
     pub fn load(ctx: &MetalContext, dir: impl AsRef<Path>) -> Result<Self> {
@@ -2221,14 +2161,15 @@ impl Qwen4ExpModel {
                     {
                         file_bytes = file_bytes.saturating_add(meta.len());
                     }
-                    let ram = machine_memory.or_else(weights::physical_memory);
+                    let ram =
+                        machine_memory.or_else(crate::engine::memory::physical_memory);
                     let avail = machine_memory
                         .is_none()
-                        .then(weights::available_memory)
+                        .then(crate::engine::memory::available_memory)
                         .flatten();
                     let aurora_cap = machine_memory
                         .is_none()
-                        .then(|| weights::aurora_gpu_budget(ctx))
+                        .then(|| crate::engine::memory::aurora_gpu_budget(ctx))
                         .flatten();
                     auto_gguf_memory_limit(
                         file_bytes,
@@ -10461,23 +10402,6 @@ pub(crate) fn longest_context(
     Ok(context)
 }
 
-/// Headroom kept below the Linux Vulkan GPU heap size (`recommended_working_set`)
-/// for driver-internal allocations (pipelines, command/descriptor pools, page
-/// alignment) that count against the kernel's per-client GPU limit but not
-/// `ctx.current_allocated()`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) const GPU_WORKING_SET_HEADROOM: u64 = 512 << 20;
-
-/// Caps a `--memory-limit-gb` byte target to what the GPU heap can actually
-/// allocate (`working_set - GPU_WORKING_SET_HEADROOM`) when the driver exposes
-/// a hard heap limit smaller than the request (for example Linux `drm/asahi`
-/// at its default 50% `gpu_mem_limit_pct`).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn cap_limit_to_working_set(limit: u64, working_set: u64) -> u64 {
-    let ceiling = working_set.saturating_sub(GPU_WORKING_SET_HEADROOM);
-    if ceiling > 0 && limit > ceiling { ceiling } else { limit }
-}
-
 /// One attention layer's per-token caches for `capacity` tokens
 /// (`DecodeState::cache_bytes` per layer).
 pub(crate) fn attn_layer_bytes(
@@ -10789,24 +10713,12 @@ impl ScratchApi for Scratch {
     }
 }
 
-impl LanguageModel for Qwen4ExpModel {
+impl crate::engine::ModelState for Qwen4ExpModel {
     type State = DecodeState;
     type Scratch = Scratch;
+}
 
-    const MODEL_ID: &'static str = "Qwen3.8-Flash-Next";
-
-    fn served_id(path: &Path) -> &'static str {
-        let Ok(g) = crate::gguf::Gguf::open(path) else {
-            return Self::MODEL_ID;
-        };
-        if g.get("qwen4exp.embedding_length").and_then(crate::gguf::Value::as_u64)
-            == Some(2048)
-        {
-            return "qwen4-35b-a3b";
-        }
-        Self::MODEL_ID
-    }
-
+impl crate::engine::MemoryPolicy for Qwen4ExpModel {
     fn uses_single_session_expert_plan(&self) -> bool {
         self.weights.expert_cache.is_some()
     }
@@ -10830,6 +10742,506 @@ impl LanguageModel for Qwen4ExpModel {
                 (t.codes.byte_len() + t.scales.byte_len() + t.biases.byte_len()) as u64
             }
         })
+    }
+
+    fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
+        self.weights.buffers.clone()
+    }
+
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane_non_vulkan_bytes()
+    }
+
+    fn planned_memory(&self) -> Option<u64> {
+        self.weights.planned_memory
+    }
+
+    fn memory_limit(&self) -> Option<u64> {
+        self.weights.memory_limit
+    }
+
+    fn session_reserve(&self) -> Option<u64> {
+        self.weights.session_reserve
+    }
+
+    fn acquire_reserve(&self) -> Option<u64> {
+        self.acquire_reserve
+    }
+
+    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
+        let base = session_bytes(
+            &self.config,
+            self.weights.mtp.is_some(),
+            self.kv_format,
+            capacity,
+            checkpoints,
+        )
+        .ok()?;
+        let df_ring = match &self.weights.dflash2 {
+            Some(df) => df.config.ring_bytes().ok()?,
+            None => 0,
+        };
+        base.checked_add(df_ring.checked_mul(1 + checkpoints as u64)?)
+    }
+
+    fn kv_format(&self) -> KvFormat {
+        self.kv_format
+    }
+
+    fn bytes_per_token(&self) -> usize {
+        let cfg = &self.config;
+        let attn_layers = cfg
+            .layer_types
+            .iter()
+            .filter(|t| matches!(t, super::config::LayerType::FullAttention))
+            .count()
+            + usize::from(self.weights.mtp.is_some());
+        attn_layers
+            * (2 * cfg.num_key_value_heads * self.kv_format.row_bytes(cfg.head_dim)
+                + INDEXER_D * 2
+                + INDEXER_D * 2 / cfg.indexer.compress_ratio)
+    }
+
+    fn warm_storage(&self, lock: bool) -> Result<u64> {
+        match self.ple_table() {
+            Some(NgramTable::Paged(table)) => Ok(table
+                .preload(lock, &std::sync::atomic::AtomicBool::new(false))?
+                .resident),
+            _ => Ok(0),
+        }
+    }
+
+    fn paged_table(&self) -> Option<std::sync::Arc<super::ngram::PagedTable>> {
+        match self.ple_table() {
+            Some(NgramTable::Paged(table)) => Some(table.clone()),
+            _ => None,
+        }
+    }
+
+    fn paged_storage_bytes(&self) -> usize {
+        match self.ple_table() {
+            Some(NgramTable::Paged(table)) => table.bytes() as usize,
+            _ => 0,
+        }
+    }
+}
+
+impl crate::engine::Persistence for Qwen4ExpModel {
+    fn persistence_format(&self) -> Option<String> {
+        if self.weights.dflash2.is_some() {
+            return None;
+        }
+        let cfg = &self.config;
+        // A q8 cache persists another layout than bf16 (the key of bf16
+        // has no format part); the checkpoint's identity keeps two
+        // conversions of one architecture (q4, q4-xl) apart, whose sessions
+        // hold different models' caches.
+        let kv_format = match self.kv_format {
+            KvFormat::Bf16 => String::new(),
+            other => format!(";kv_format={}", other.name()),
+        };
+        Some(format!(
+            "{};layers={};kv={}x{};indexer={}/{};mtp={}{kv_format};checkpoint={}",
+            super::config::FORMAT,
+            cfg.num_hidden_layers,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            INDEXER_D,
+            cfg.indexer.compress_ratio,
+            self.weights.mtp.is_some(),
+            self.checkpoint_id
+        ))
+    }
+
+    fn read_snapshot(
+        &self,
+        ctx: &MetalContext,
+        r: &mut dyn std::io::Read,
+    ) -> Result<Snapshot> {
+        let cfg = &self.config;
+        let mut pos = [0u8; 8];
+        r.read_exact(&mut pos)?;
+        let pos = usize::try_from(u64::from_le_bytes(pos))?;
+        ensure!(pos <= MAX_SEQ, "invalid Qwen4 snapshot position");
+        let heads = cfg.linear_num_value_heads;
+        let c = cfg.gdn_conv_channels();
+        let kd = cfg.linear_conv_kernel_dim;
+        let mut gdn = Vec::new();
+        for _ in cfg
+            .layer_types
+            .iter()
+            .filter(|t| matches!(t, super::config::LayerType::LinearAttention))
+        {
+            let state = Tensor::zeros(
+                ctx,
+                &[heads, GDN_HEAD_DIM, GDN_HEAD_DIM],
+                GDN_STATE_DTYPE,
+            )?;
+            state.fill_from(r)?;
+            let window = Tensor::zeros(ctx, &[c, kd - 1], DType::BF16)?;
+            window.fill_from(r)?;
+            gdn.push((state, window));
+        }
+        let ple = match &cfg.ple {
+            Some(p) => {
+                let mut hist = [0u8; 8];
+                r.read_exact(&mut hist)?;
+                let h = [
+                    u32::from_le_bytes(hist[..4].try_into()?),
+                    u32::from_le_bytes(hist[4..].try_into()?),
+                ];
+                let window = Tensor::zeros(
+                    ctx,
+                    &[cfg.hc_width(), p.conv_state_len()],
+                    DType::BF16,
+                )?;
+                window.fill_from(r)?;
+                Some((h, window))
+            }
+            None => None,
+        };
+        let mtp_hidden = match &self.weights.mtp {
+            Some(_) => {
+                let hidden = Tensor::zeros(ctx, &[cfg.hc_width()], DType::BF16)?;
+                hidden.fill_from(r)?;
+                Some(hidden)
+            }
+            None => None,
+        };
+        crate::engine::expect_layout_end(r, "snapshot")?;
+        let draft_vocab = super::spec::DraftVocab::after_disk_restore(pos);
+        Ok(Snapshot {
+            pos,
+            gdn,
+            ple,
+            mtp_hidden,
+            dflash2: None,
+            hybrid_mtp_valid: true,
+            draft_vocab,
+        })
+    }
+}
+
+impl crate::engine::Prefill for Qwen4ExpModel {
+    fn vision_tower(&self) -> Option<VisionTower> {
+        Some(match (&self.config.vision, &self.weights.vision) {
+            (None, _) => VisionTower::Absent,
+            (Some(_), None) => VisionTower::Off,
+            (Some(v), Some(w)) => {
+                VisionTower::Loaded { bytes: w.bytes(), blocks: v.depth }
+            }
+        })
+    }
+
+    fn prefill(
+        &self,
+        ctx: &MetalContext,
+        state: &mut DecodeState,
+        scratch: &mut Scratch,
+        tokens: &[u32],
+        draw: Option<Draw<'_>>,
+    ) -> Result<()> {
+        Qwen4ExpModel::prefill(self, ctx, state, scratch, tokens, draw)
+    }
+
+    fn prefill_with_vision(
+        &self,
+        ctx: &MetalContext,
+        state: &mut DecodeState,
+        scratch: &mut Scratch,
+        tokens: &[u32],
+        draw: Option<Draw<'_>>,
+        vision: Option<&VisionInput<'_>>,
+    ) -> Result<()> {
+        Qwen4ExpModel::prefill_with_vision(
+            self, ctx, state, scratch, tokens, draw, vision,
+        )
+    }
+
+    fn prefill_until(
+        &self,
+        ctx: &MetalContext,
+        state: &mut DecodeState,
+        scratch: &mut Scratch,
+        tokens: &[u32],
+        vision: Option<&VisionInput<'_>>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        Qwen4ExpModel::prefill_until(self, ctx, state, scratch, tokens, vision, stop)
+    }
+
+    fn encode_image(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Scratch,
+        pixels: &[f32],
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Result<Tensor> {
+        Qwen4ExpModel::encode_image(self, ctx, scratch, pixels, grid_h, grid_w)
+    }
+}
+
+impl crate::engine::Scheduling for Qwen4ExpModel {
+    fn supports_parking(&self) -> bool {
+        !self.uses_adaptive_decode()
+    }
+
+    fn uses_adaptive_decode(&self) -> bool {
+        self.weights
+            .loop_sidecar
+            .as_deref()
+            .is_some_and(super::loop_sidecar::LoopSidecarWeights::uses_adaptive_decode)
+    }
+
+    fn run_adaptive_decode_step<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &mut DecodeState,
+        scratch: &Scratch,
+        slot_in: usize,
+        slot_out: usize,
+        token: u32,
+        draw: Draw<'_>,
+    ) -> Result<Option<PendingPass<'a>>> {
+        Qwen4ExpModel::run_adaptive_decode_step(
+            self, ctx, state, scratch, slot_in, slot_out, token, draw,
+        )
+    }
+
+    fn encode_parked_step<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &DecodeState,
+        scratch: &Scratch,
+        slot_in: usize,
+        slot_out: usize,
+        draw: Draw<'_>,
+    ) -> Result<EncodedPass<'a>> {
+        let value = scratch.sync.arm()?;
+        match Qwen4ExpModel::encode_decode_step(
+            self,
+            ctx,
+            state,
+            scratch,
+            slot_in,
+            slot_out,
+            draw,
+            Some(value),
+        ) {
+            Ok(pass) => Ok(pass),
+            Err(e) => {
+                // Nothing was committed; free the claimed value.
+                scratch.sync.release()?;
+                Err(e)
+            }
+        }
+    }
+
+    fn max_batch_rows(&self) -> usize {
+        self.batch_rows()
+    }
+
+    fn commit_rows<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        scratch: &mut Scratch,
+        rows: &mut [BatchRow<'_, DecodeState>],
+        timed: bool,
+    ) -> Result<RowsInFlight<'a>> {
+        self.commit_session_rows(ctx, scratch, rows, timed)
+    }
+
+    fn finish_rows(
+        &self,
+        scratch: &Scratch,
+        step: RowsInFlight<'_>,
+    ) -> Result<(Vec<u32>, Option<RowsStepTiming>)> {
+        self.finish_session_rows(scratch, step)
+    }
+
+    fn supports_rows_parking(&self) -> bool {
+        true
+    }
+
+    fn park_rows<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        scratch: &Scratch,
+        rows: &mut [BatchRow<'_, DecodeState>],
+        after: &RowsInFlight<'a>,
+        timed: bool,
+    ) -> Result<RowsInFlight<'a>> {
+        self.park_session_rows(ctx, scratch, rows, after, timed)
+    }
+
+    fn release_rows(
+        &self,
+        scratch: &Scratch,
+        step: &mut RowsInFlight<'_>,
+        rows: &mut [BatchRow<'_, DecodeState>],
+    ) -> Result<()> {
+        self.release_session_rows(scratch, step, rows)
+    }
+
+    fn move_sampler_counts(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Scratch,
+        from: CountsSlot,
+        to: CountsSlot,
+    ) -> Result<()> {
+        self.move_counts(ctx, scratch, from, to)
+    }
+
+    fn release_parked(&self, scratch: &Scratch) -> Result<()> {
+        scratch.sync.release()
+    }
+}
+
+impl crate::engine::Speculation for Qwen4ExpModel {
+    #[cfg(target_os = "linux")]
+    fn default_mtp_drafts(&self, _ctx: &MetalContext) -> usize {
+        self.default_drafts
+    }
+
+    fn max_drafts(&self) -> usize {
+        Qwen4ExpModel::max_drafts(self)
+    }
+
+    fn serial_draft_ramp(&self) -> bool {
+        self.mtp_wide_row_invariant && self.config.gguf_down_cols.is_none()
+    }
+
+    fn max_copy_drafts(&self) -> usize {
+        // Keep automatic copies inside the fused Q4 verification window.
+        // When this equals the neural maximum, both follow the request cap.
+        #[cfg(target_os = "linux")]
+        if self.mtp_wide_row_invariant && self.config.gguf_down_cols.is_none() {
+            return self.verify_max_drafts().min(crate::spec_control::NARROW_COPY);
+        }
+        Qwen4ExpModel::verify_max_drafts(self)
+    }
+
+    fn supports_sampled_copy(&self) -> bool {
+        self.weights.mtp.is_some() || self.weights.dflash2.is_some()
+    }
+
+    fn set_copy_draft_dists(
+        &self,
+        scratch: &mut Scratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        let sp = scratch.spec.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("set_copy_draft_dists without spec scratch")
+        })?;
+        sp.dists.write_point_mass(drafts)
+    }
+
+    fn self_gating_drafts(&self, state: &DecodeState, drafts: usize) -> bool {
+        state.use_dflash2() && self.draft_gated_for(drafts, true)
+    }
+
+    fn observe_spec_step(
+        &self,
+        state: &mut DecodeState,
+        max_drafts: usize,
+        proposed: usize,
+        accepted: usize,
+        step_ms: f64,
+        from_copy: bool,
+    ) {
+        let verified = if state.last_verified_dflash2 {
+            super::dflash2::DrafterKind::DFlash2
+        } else {
+            super::dflash2::DrafterKind::Mtp
+        };
+        let pos = state.pos;
+        if let Some(hybrid) = &mut state.hybrid {
+            hybrid.observe(
+                pos, verified, max_drafts, proposed, accepted, step_ms, from_copy,
+            );
+        }
+    }
+
+    fn reset_draft_rng(&self, state: &mut DecodeState) {
+        if let Some(dst) = &state.dflash2 {
+            dst.reset_rng();
+        }
+        if let Some(h) = &mut state.hybrid {
+            h.reset_for_generation();
+        }
+        state.last_draft_dflash2 = state.dflash2.is_some();
+        state.last_verified_dflash2 = state.dflash2.is_some();
+    }
+
+    fn draft_initial(
+        &self,
+        ctx: &MetalContext,
+        state: &mut DecodeState,
+        scratch: &mut Scratch,
+        first: u32,
+        drafts: usize,
+        params: &SamplingParams,
+        step0: usize,
+    ) -> Result<Vec<u32>> {
+        Qwen4ExpModel::draft_initial(
+            self, ctx, state, scratch, first, drafts, params, step0,
+        )
+    }
+
+    fn verify<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &mut DecodeState,
+        scratch: &mut Scratch,
+        pending: u32,
+        drafts: &[u32],
+        params: &SamplingParams,
+        step0: usize,
+        next_drafts: usize,
+    ) -> Result<(Vec<u32>, PendingPass<'a>)> {
+        Qwen4ExpModel::verify(
+            self,
+            ctx,
+            state,
+            scratch,
+            pending,
+            drafts,
+            params,
+            step0,
+            next_drafts,
+        )
+    }
+
+    fn finish_speculation(
+        &self,
+        ctx: &MetalContext,
+        state: &mut DecodeState,
+        scratch: &mut Scratch,
+        accepted: usize,
+        propose: bool,
+        draft: PendingPass<'_>,
+    ) -> Result<Vec<u32>> {
+        Qwen4ExpModel::finish_speculation(
+            self, ctx, state, scratch, accepted, propose, draft,
+        )
+    }
+}
+
+impl LanguageModel for Qwen4ExpModel {
+    const MODEL_ID: &'static str = "Qwen3.8-Flash-Next";
+
+    fn served_id(path: &Path) -> &'static str {
+        let Ok(g) = crate::gguf::Gguf::open(path) else {
+            return Self::MODEL_ID;
+        };
+        if g.get("qwen4exp.embedding_length").and_then(crate::gguf::Value::as_u64)
+            == Some(2048)
+        {
+            return "qwen4-35b-a3b";
+        }
+        Self::MODEL_ID
     }
 
     fn load(ctx: &MetalContext, dir: &Path, options: &LoadOptions) -> Result<Self> {
@@ -10962,56 +11374,6 @@ impl LanguageModel for Qwen4ExpModel {
         })
     }
 
-    fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
-        self.weights.buffers.clone()
-    }
-
-    fn extra_resident_bytes(&self) -> usize {
-        self.ane_non_vulkan_bytes()
-    }
-
-    fn planned_memory(&self) -> Option<u64> {
-        self.weights.planned_memory
-    }
-
-    fn memory_limit(&self) -> Option<u64> {
-        self.weights.memory_limit
-    }
-
-    fn session_reserve(&self) -> Option<u64> {
-        self.weights.session_reserve
-    }
-
-    fn acquire_reserve(&self) -> Option<u64> {
-        self.acquire_reserve
-    }
-
-    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
-        let base = session_bytes(
-            &self.config,
-            self.weights.mtp.is_some(),
-            self.kv_format,
-            capacity,
-            checkpoints,
-        )
-        .ok()?;
-        let df_ring = match &self.weights.dflash2 {
-            Some(df) => df.config.ring_bytes().ok()?,
-            None => 0,
-        };
-        base.checked_add(df_ring.checked_mul(1 + checkpoints as u64)?)
-    }
-
-    fn vision_tower(&self) -> Option<VisionTower> {
-        Some(match (&self.config.vision, &self.weights.vision) {
-            (None, _) => VisionTower::Absent,
-            (Some(_), None) => VisionTower::Off,
-            (Some(v), Some(w)) => {
-                VisionTower::Loaded { bytes: w.bytes(), blocks: v.depth }
-            }
-        })
-    }
-
     fn max_position_embeddings(&self) -> usize {
         self.context_cap
     }
@@ -11024,141 +11386,6 @@ impl LanguageModel for Qwen4ExpModel {
         self.config.vocab_size
     }
 
-    fn kv_format(&self) -> KvFormat {
-        self.kv_format
-    }
-
-    fn persistence_format(&self) -> Option<String> {
-        if self.weights.dflash2.is_some() {
-            return None;
-        }
-        let cfg = &self.config;
-        // A q8 cache persists another layout than bf16 (the key of bf16
-        // has no format part); the checkpoint's identity keeps two
-        // conversions of one architecture (q4, q4-xl) apart, whose sessions
-        // hold different models' caches.
-        let kv_format = match self.kv_format {
-            KvFormat::Bf16 => String::new(),
-            other => format!(";kv_format={}", other.name()),
-        };
-        Some(format!(
-            "{};layers={};kv={}x{};indexer={}/{};mtp={}{kv_format};checkpoint={}",
-            super::config::FORMAT,
-            cfg.num_hidden_layers,
-            cfg.num_key_value_heads,
-            cfg.head_dim,
-            INDEXER_D,
-            cfg.indexer.compress_ratio,
-            self.weights.mtp.is_some(),
-            self.checkpoint_id
-        ))
-    }
-
-    fn read_snapshot(
-        &self,
-        ctx: &MetalContext,
-        r: &mut dyn std::io::Read,
-    ) -> Result<Snapshot> {
-        let cfg = &self.config;
-        let mut pos = [0u8; 8];
-        r.read_exact(&mut pos)?;
-        let pos = usize::try_from(u64::from_le_bytes(pos))?;
-        ensure!(pos <= MAX_SEQ, "invalid Qwen4 snapshot position");
-        let heads = cfg.linear_num_value_heads;
-        let c = cfg.gdn_conv_channels();
-        let kd = cfg.linear_conv_kernel_dim;
-        let mut gdn = Vec::new();
-        for _ in cfg
-            .layer_types
-            .iter()
-            .filter(|t| matches!(t, super::config::LayerType::LinearAttention))
-        {
-            let state = Tensor::zeros(
-                ctx,
-                &[heads, GDN_HEAD_DIM, GDN_HEAD_DIM],
-                GDN_STATE_DTYPE,
-            )?;
-            state.fill_from(r)?;
-            let window = Tensor::zeros(ctx, &[c, kd - 1], DType::BF16)?;
-            window.fill_from(r)?;
-            gdn.push((state, window));
-        }
-        let ple = match &cfg.ple {
-            Some(p) => {
-                let mut hist = [0u8; 8];
-                r.read_exact(&mut hist)?;
-                let h = [
-                    u32::from_le_bytes(hist[..4].try_into()?),
-                    u32::from_le_bytes(hist[4..].try_into()?),
-                ];
-                let window = Tensor::zeros(
-                    ctx,
-                    &[cfg.hc_width(), p.conv_state_len()],
-                    DType::BF16,
-                )?;
-                window.fill_from(r)?;
-                Some((h, window))
-            }
-            None => None,
-        };
-        let mtp_hidden = match &self.weights.mtp {
-            Some(_) => {
-                let hidden = Tensor::zeros(ctx, &[cfg.hc_width()], DType::BF16)?;
-                hidden.fill_from(r)?;
-                Some(hidden)
-            }
-            None => None,
-        };
-        crate::engine::expect_layout_end(r, "snapshot")?;
-        let draft_vocab = super::spec::DraftVocab::after_disk_restore(pos);
-        Ok(Snapshot {
-            pos,
-            gdn,
-            ple,
-            mtp_hidden,
-            dflash2: None,
-            hybrid_mtp_valid: true,
-            draft_vocab,
-        })
-    }
-
-    fn bytes_per_token(&self) -> usize {
-        let cfg = &self.config;
-        let attn_layers = cfg
-            .layer_types
-            .iter()
-            .filter(|t| matches!(t, super::config::LayerType::FullAttention))
-            .count()
-            + usize::from(self.weights.mtp.is_some());
-        attn_layers
-            * (2 * cfg.num_key_value_heads * self.kv_format.row_bytes(cfg.head_dim)
-                + INDEXER_D * 2
-                + INDEXER_D * 2 / cfg.indexer.compress_ratio)
-    }
-
-    fn warm_storage(&self, lock: bool) -> Result<u64> {
-        match self.ple_table() {
-            Some(NgramTable::Paged(table)) => Ok(table
-                .preload(lock, &std::sync::atomic::AtomicBool::new(false))?
-                .resident),
-            _ => Ok(0),
-        }
-    }
-
-    fn paged_table(&self) -> Option<std::sync::Arc<super::ngram::PagedTable>> {
-        match self.ple_table() {
-            Some(NgramTable::Paged(table)) => Some(table.clone()),
-            _ => None,
-        }
-    }
-
-    fn paged_storage_bytes(&self) -> usize {
-        match self.ple_table() {
-            Some(NgramTable::Paged(table)) => table.bytes() as usize,
-            _ => 0,
-        }
-    }
-
     fn new_state(&self, ctx: &MetalContext, capacity: usize) -> Result<DecodeState> {
         Qwen4ExpModel::new_state(self, ctx, capacity)
     }
@@ -11169,54 +11396,6 @@ impl LanguageModel for Qwen4ExpModel {
         capacity_tokens: usize,
     ) -> Result<Scratch> {
         Qwen4ExpModel::new_scratch_with_capacity(self, ctx, capacity_tokens)
-    }
-
-    fn prefill(
-        &self,
-        ctx: &MetalContext,
-        state: &mut DecodeState,
-        scratch: &mut Scratch,
-        tokens: &[u32],
-        draw: Option<Draw<'_>>,
-    ) -> Result<()> {
-        Qwen4ExpModel::prefill(self, ctx, state, scratch, tokens, draw)
-    }
-
-    fn prefill_with_vision(
-        &self,
-        ctx: &MetalContext,
-        state: &mut DecodeState,
-        scratch: &mut Scratch,
-        tokens: &[u32],
-        draw: Option<Draw<'_>>,
-        vision: Option<&VisionInput<'_>>,
-    ) -> Result<()> {
-        Qwen4ExpModel::prefill_with_vision(
-            self, ctx, state, scratch, tokens, draw, vision,
-        )
-    }
-
-    fn prefill_until(
-        &self,
-        ctx: &MetalContext,
-        state: &mut DecodeState,
-        scratch: &mut Scratch,
-        tokens: &[u32],
-        vision: Option<&VisionInput<'_>>,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<usize> {
-        Qwen4ExpModel::prefill_until(self, ctx, state, scratch, tokens, vision, stop)
-    }
-
-    fn encode_image(
-        &self,
-        ctx: &MetalContext,
-        scratch: &mut Scratch,
-        pixels: &[f32],
-        grid_h: usize,
-        grid_w: usize,
-    ) -> Result<Tensor> {
-        Qwen4ExpModel::encode_image(self, ctx, scratch, pixels, grid_h, grid_w)
     }
 
     fn prepare_step_inputs(
@@ -11239,249 +11418,6 @@ impl LanguageModel for Qwen4ExpModel {
     ) -> Result<EncodedPass<'a>> {
         Qwen4ExpModel::encode_decode_step(
             self, ctx, state, scratch, slot_in, slot_out, draw, None,
-        )
-    }
-
-    fn supports_parking(&self) -> bool {
-        !self.uses_adaptive_decode()
-    }
-
-    fn uses_adaptive_decode(&self) -> bool {
-        self.weights
-            .loop_sidecar
-            .as_deref()
-            .is_some_and(super::loop_sidecar::LoopSidecarWeights::uses_adaptive_decode)
-    }
-
-    fn run_adaptive_decode_step<'a>(
-        &self,
-        ctx: &'a MetalContext,
-        state: &mut DecodeState,
-        scratch: &Scratch,
-        slot_in: usize,
-        slot_out: usize,
-        token: u32,
-        draw: Draw<'_>,
-    ) -> Result<Option<PendingPass<'a>>> {
-        Qwen4ExpModel::run_adaptive_decode_step(
-            self, ctx, state, scratch, slot_in, slot_out, token, draw,
-        )
-    }
-
-    fn encode_parked_step<'a>(
-        &self,
-        ctx: &'a MetalContext,
-        state: &DecodeState,
-        scratch: &Scratch,
-        slot_in: usize,
-        slot_out: usize,
-        draw: Draw<'_>,
-    ) -> Result<EncodedPass<'a>> {
-        let value = scratch.sync.arm()?;
-        match Qwen4ExpModel::encode_decode_step(
-            self,
-            ctx,
-            state,
-            scratch,
-            slot_in,
-            slot_out,
-            draw,
-            Some(value),
-        ) {
-            Ok(pass) => Ok(pass),
-            Err(e) => {
-                // Nothing was committed; free the claimed value.
-                scratch.sync.release()?;
-                Err(e)
-            }
-        }
-    }
-
-    fn max_batch_rows(&self) -> usize {
-        self.batch_rows()
-    }
-
-    fn commit_rows<'a>(
-        &self,
-        ctx: &'a MetalContext,
-        scratch: &mut Scratch,
-        rows: &mut [BatchRow<'_, DecodeState>],
-        timed: bool,
-    ) -> Result<RowsInFlight<'a>> {
-        self.commit_session_rows(ctx, scratch, rows, timed)
-    }
-
-    fn finish_rows(
-        &self,
-        scratch: &Scratch,
-        step: RowsInFlight<'_>,
-    ) -> Result<(Vec<u32>, Option<RowsStepTiming>)> {
-        self.finish_session_rows(scratch, step)
-    }
-
-    fn supports_rows_parking(&self) -> bool {
-        true
-    }
-
-    fn park_rows<'a>(
-        &self,
-        ctx: &'a MetalContext,
-        scratch: &Scratch,
-        rows: &mut [BatchRow<'_, DecodeState>],
-        after: &RowsInFlight<'a>,
-        timed: bool,
-    ) -> Result<RowsInFlight<'a>> {
-        self.park_session_rows(ctx, scratch, rows, after, timed)
-    }
-
-    fn release_rows(
-        &self,
-        scratch: &Scratch,
-        step: &mut RowsInFlight<'_>,
-        rows: &mut [BatchRow<'_, DecodeState>],
-    ) -> Result<()> {
-        self.release_session_rows(scratch, step, rows)
-    }
-
-    fn move_sampler_counts(
-        &self,
-        ctx: &MetalContext,
-        scratch: &mut Scratch,
-        from: CountsSlot,
-        to: CountsSlot,
-    ) -> Result<()> {
-        self.move_counts(ctx, scratch, from, to)
-    }
-
-    fn release_parked(&self, scratch: &Scratch) -> Result<()> {
-        scratch.sync.release()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn default_mtp_drafts(&self, _ctx: &MetalContext) -> usize {
-        self.default_drafts
-    }
-
-    fn max_drafts(&self) -> usize {
-        Qwen4ExpModel::max_drafts(self)
-    }
-
-    fn serial_draft_ramp(&self) -> bool {
-        self.mtp_wide_row_invariant && self.config.gguf_down_cols.is_none()
-    }
-
-    fn max_copy_drafts(&self) -> usize {
-        // Keep automatic copies inside the fused Q4 verification window.
-        // When this equals the neural maximum, both follow the request cap.
-        #[cfg(target_os = "linux")]
-        if self.mtp_wide_row_invariant && self.config.gguf_down_cols.is_none() {
-            return self.verify_max_drafts().min(crate::spec_control::NARROW_COPY);
-        }
-        Qwen4ExpModel::verify_max_drafts(self)
-    }
-
-    fn supports_sampled_copy(&self) -> bool {
-        self.weights.mtp.is_some() || self.weights.dflash2.is_some()
-    }
-
-    fn set_copy_draft_dists(
-        &self,
-        scratch: &mut Scratch,
-        drafts: &[u32],
-    ) -> Result<()> {
-        let sp = scratch.spec.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("set_copy_draft_dists without spec scratch")
-        })?;
-        sp.dists.write_point_mass(drafts)
-    }
-
-    fn self_gating_drafts(&self, state: &DecodeState, drafts: usize) -> bool {
-        state.use_dflash2() && self.draft_gated_for(drafts, true)
-    }
-
-    fn observe_spec_step(
-        &self,
-        state: &mut DecodeState,
-        max_drafts: usize,
-        proposed: usize,
-        accepted: usize,
-        step_ms: f64,
-        from_copy: bool,
-    ) {
-        let verified = if state.last_verified_dflash2 {
-            super::dflash2::DrafterKind::DFlash2
-        } else {
-            super::dflash2::DrafterKind::Mtp
-        };
-        let pos = state.pos;
-        if let Some(hybrid) = &mut state.hybrid {
-            hybrid.observe(
-                pos, verified, max_drafts, proposed, accepted, step_ms, from_copy,
-            );
-        }
-    }
-
-    fn reset_draft_rng(&self, state: &mut DecodeState) {
-        if let Some(dst) = &state.dflash2 {
-            dst.reset_rng();
-        }
-        if let Some(h) = &mut state.hybrid {
-            h.reset_for_generation();
-        }
-        state.last_draft_dflash2 = state.dflash2.is_some();
-        state.last_verified_dflash2 = state.dflash2.is_some();
-    }
-
-    fn draft_initial(
-        &self,
-        ctx: &MetalContext,
-        state: &mut DecodeState,
-        scratch: &mut Scratch,
-        first: u32,
-        drafts: usize,
-        params: &SamplingParams,
-        step0: usize,
-    ) -> Result<Vec<u32>> {
-        Qwen4ExpModel::draft_initial(
-            self, ctx, state, scratch, first, drafts, params, step0,
-        )
-    }
-
-    fn verify<'a>(
-        &self,
-        ctx: &'a MetalContext,
-        state: &mut DecodeState,
-        scratch: &mut Scratch,
-        pending: u32,
-        drafts: &[u32],
-        params: &SamplingParams,
-        step0: usize,
-        next_drafts: usize,
-    ) -> Result<(Vec<u32>, PendingPass<'a>)> {
-        Qwen4ExpModel::verify(
-            self,
-            ctx,
-            state,
-            scratch,
-            pending,
-            drafts,
-            params,
-            step0,
-            next_drafts,
-        )
-    }
-
-    fn finish_speculation(
-        &self,
-        ctx: &MetalContext,
-        state: &mut DecodeState,
-        scratch: &mut Scratch,
-        accepted: usize,
-        propose: bool,
-        draft: PendingPass<'_>,
-    ) -> Result<Vec<u32>> {
-        Qwen4ExpModel::finish_speculation(
-            self, ctx, state, scratch, accepted, propose, draft,
         )
     }
 }

@@ -85,7 +85,7 @@ struct Cli {
     #[arg(long)]
     expert_usage_out: Option<PathBuf>,
     /// Measures the server's batched decode step instead
-    /// (`LanguageModel::decode_rows`): this many sessions, each with its own
+    /// (`lily::engine::Scheduling::decode_rows`): this many sessions, each with its own
     /// prompt of `--prompt-len` tokens (the synthetic sequence at a different
     /// offset per row, or consecutive slices of `--prompt-text`), decode
     /// `--decode-steps` steps together, each parked behind the one before
@@ -97,7 +97,7 @@ struct Cli {
     batch_rows: Option<usize>,
     /// With `--batch-rows`: wait for every batched step before committing
     /// the next one, instead of committing it parked behind the current one
-    /// as the server's scheduler does (`LanguageModel::park_rows`). The A/B
+    /// as the server's scheduler does (`lily::engine::Scheduling::park_rows`). The A/B
     /// of parking on one binary.
     #[arg(long, default_value_t = false)]
     no_park: bool,
@@ -722,6 +722,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
 
     let report = serde_json::json!({
         "schema_version": 1,
+        "capabilities": lily::engine::Capabilities::of(&model, max_seq, 0),
         "meta": {
             "engine": "lily",
             "model_id": M::served_id(&cli.model),
@@ -955,6 +956,7 @@ fn bench_speculative<M: LanguageModel>(
     let digest = fnv1a(&tokens[1..]);
     let report = serde_json::json!({
         "schema_version": 1,
+        "capabilities": lily::engine::Capabilities::of(model, max_seq, 0),
         "meta": {"engine": "lily", "model_id": M::served_id(&cli.model), "harness": "src/bin/lily-bench.rs", "crate_version": env!("CARGO_PKG_VERSION")},
         "workload": {"prompt_len": cli.prompt_len, "prompt": cli.prompt_text.as_ref().map_or("synthetic".to_string(), |p| p.display().to_string()), "decode_steps": cli.decode_steps, "decode_mode": format!("speculative_{}_drafts", cli.drafts), "sampling": if cli.sample { "server_defaults" } else { "greedy" }, "seed": cli.seed, "kernel_profile_diagnostic": ctx.profiling()},
         "results": {

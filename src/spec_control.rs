@@ -201,7 +201,7 @@ impl AdaptiveDepth {
     /// Lets the controller choose depth 0, a plain step without drafts, where
     /// drafting is expected to emit fewer tokens per second. Only for models
     /// whose `verify` takes such a step and keeps the drafter's context
-    /// ([`crate::engine::LanguageModel::verifies_plain_steps`]); no effect when
+    /// ([`crate::engine::Speculation::verifies_plain_steps`]); no effect when
     /// the controller is disabled.
     pub fn with_plain_steps(mut self, plain: bool) -> Self {
         self.plain = plain && self.enabled;

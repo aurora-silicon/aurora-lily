@@ -4,6 +4,7 @@
 //! a session survives the disk-tier round trip, and plain decoding grows the
 //! caches across a capacity step while a step is parked.
 
+use lily::engine::{Persistence, Speculation};
 use std::cell::RefCell;
 use std::io::Cursor;
 use std::path::Path;

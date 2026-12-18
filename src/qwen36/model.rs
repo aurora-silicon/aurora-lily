@@ -16,8 +16,8 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 
 use super::config::Config;
+use crate::gguf::Mapped;
 use crate::gguf::{GgmlType, Gguf};
-use crate::glm53::model::Mapped;
 use crate::kernels::attention::{self as attn, KvCache, KvFormat};
 use crate::kernels::glm53::{self as g, QWeight};
 use crate::kernels::projection::{gemv_chunks, gemv_sets_chunked};

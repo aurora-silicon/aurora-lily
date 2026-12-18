@@ -37,7 +37,7 @@ use anyhow::{Context, Result, ensure};
 
 use super::config::Config;
 use crate::gguf::Gguf;
-use crate::glm53::model::Mapped;
+use crate::gguf::Mapped;
 use crate::kernels::glm53::{self as k, QWeight};
 use crate::kernels::inkling2 as ik;
 use crate::kernels::sample::{SamplerScratch, SamplingParams, sample_f32};

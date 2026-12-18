@@ -3,6 +3,7 @@ use crate::deepseek4::model::{
     EXACT_ROWS, Logits, WIDE_VERIFY_MIN_RAM, WIDE_VERIFY_ROWS, verify_rows_for,
     wide_verify_ok,
 };
+use crate::engine::Speculation;
 use crate::kernels::deepseek4 as d;
 
 #[test]

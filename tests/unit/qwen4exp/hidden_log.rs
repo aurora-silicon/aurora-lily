@@ -28,7 +28,7 @@ fn run(
         model.enable_hidden_log(ctx, &mut s, capacity).expect("enable");
     }
     let greedy = SamplingParams::greedy();
-    LanguageModel::prefill(
+    crate::engine::Prefill::prefill(
         model,
         ctx,
         &mut state,

@@ -770,7 +770,7 @@ mod procfs {
         let rc = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) };
         let unlimited = rc == 0 && limit.rlim_cur == libc::RLIM_INFINITY;
         if rc != 0 || unlimited || has_ipc_lock() {
-            return crate::qwen4exp::weights::physical_memory();
+            return crate::engine::memory::physical_memory();
         }
         Some(limit.rlim_cur)
     }

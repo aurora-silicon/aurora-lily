@@ -111,7 +111,7 @@ counts stay comparable with the measurements below.
 
 ## What was built
 
-`ExpertCache` (`src/qwen4exp/expert_cache.rs`) with `ExpertStore` and
+`ExpertCache` (`src/experts/expert_cache.rs`) with `ExpertStore` and
 `SlotPolicy` (`expert_store.rs`), engaged when the checkpoint does not
 fit physical memory (`hw.memsize` against the resident weights plus 5 GB
 of scratch and a reserve of 12 GB or a sixth of memory; the n-gram table

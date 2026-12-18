@@ -3386,6 +3386,7 @@ fn watch(
 }
 
 pub struct MetalContext {
+    pub(crate) gemv_profile: Option<crate::kernels::tuning::Choices>,
     dev: Arc<Dev>,
     pool: Rc<Pool>,
     /// Completion counter: the watcher raises it to a pass's value once the
@@ -3478,7 +3479,8 @@ impl MetalContext {
         ];
         let batch = env_usize("LILY_VK_BATCH")
             .map_or((SERIAL_BATCH, CONCURRENT_BATCH), |v| (v, v));
-        let ctx = Self {
+        let mut ctx = Self {
+            gemv_profile: None,
             pool: Rc::new(Pool {
                 dev: dev.clone(),
                 free: RefCell::new(Vec::new()),
@@ -3500,6 +3502,7 @@ impl MetalContext {
             batch,
             recorded: RefCell::new(None),
         };
+        ctx.gemv_profile = crate::kernels::tuning::Profile::load(&ctx);
         let matrix_layout = ctx.dev.matrix_units
             && ctx.subgroup_arithmetic_vote()
             && ctx.probe_matrix16_layout("cmat_bf16_layout_probe");
@@ -3755,6 +3758,31 @@ impl MetalContext {
         }
         // SAFETY: the caller keeps the memory, as on Metal.
         unsafe { self.dev.import_host(ptr, len, None) }
+    }
+
+    /// Bind measurements to both the device and the exact shader binaries.
+    pub(crate) fn gemv_fingerprint(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        // SAFETY: both handles remain live for the context's lifetime.
+        let properties = unsafe {
+            self.dev.instance.get_physical_device_properties(self.dev.physical)
+        };
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        properties.pipeline_cache_uuid.hash(&mut hash);
+        for (name, bytes) in KERNELS {
+            if matches!(*name, "glm53_gemv_q5_k_m1" | "glm53_gemv_q5_k_m1_r2") {
+                name.hash(&mut hash);
+                bytes.hash(&mut hash);
+            }
+        }
+        format!(
+            "gemv-v1-{}-{}-{}-{}-{:016x}",
+            self.device_name(),
+            properties.vendor_id,
+            properties.device_id,
+            properties.driver_version,
+            hash.finish()
+        )
     }
 
     /// Vulkan physical device name reported by the driver.
@@ -4025,7 +4053,7 @@ impl MetalContext {
     /// the `aurora` kernel gives it residency control, which the kernel does
     /// only for GPUs whose VMs have idle reclaim (G17): on those, the kernel's
     /// per-client unreclaimable limit does not bound device memory
-    /// (`qwen4exp::weights::share_spares_device_memory`).
+    /// (`engine::memory::share_spares_device_memory`).
     pub fn pages_device_memory(&self) -> bool {
         self.dev.pageable_memory
     }
@@ -5521,7 +5549,7 @@ fn parse_aurora_gpu_memory_limit(text: &str, share: bool) -> Option<u64> {
 /// `aurora` kernel refuses the import (VK_EXT_external_memory_host, which the
 /// kernel pins as `GEM_USERPTR`): its per-client limit
 /// ([`parse_aurora_gpu_memory_limit`]) less
-/// [`AURORA_HEADROOM`](crate::qwen4exp::weights::AURORA_HEADROOM). The limit
+/// [`AURORA_HEADROOM`](crate::engine::memory::AURORA_HEADROOM). The limit
 /// is per open DRM file, and this process imports through one. On GPUs with
 /// idle VM reclaim (G17) `client_unreclaimable_limit` bounds only memory
 /// reclaim cannot release, such as these imports, and not device memory, so a
@@ -5543,9 +5571,7 @@ fn aurora_import_limit() -> Option<u64> {
             continue;
         };
         if let Some(limit) = parse_aurora_gpu_memory_limit(&text, true) {
-            return Some(
-                limit.saturating_sub(crate::qwen4exp::weights::AURORA_HEADROOM),
-            );
+            return Some(limit.saturating_sub(crate::engine::memory::AURORA_HEADROOM));
         }
     }
     None
@@ -5562,7 +5588,7 @@ fn import_fits(imported: u64, size: u64, limit: Option<u64>) -> bool {
 /// process's requested total, returns an actionable sysfs hint. The
 /// unreclaimable limit counts only where it bounds device memory: not on a
 /// device that pages it out (`pageable`) with idle reclaim
-/// (`qwen4exp::weights::share_spares_device_memory`), where the driver's own
+/// (`engine::memory::share_spares_device_memory`), where the driver's own
 /// limit refused the allocation.
 fn aurora_mem_limit_hint(
     allocated: usize,
@@ -5583,8 +5609,7 @@ fn aurora_mem_limit_hint(
         let Ok(text) = std::fs::read_to_string(dev.join("gpu_memory")) else {
             continue;
         };
-        let share =
-            !crate::qwen4exp::weights::share_spares_device_memory(&text, pageable);
+        let share = !crate::engine::memory::share_spares_device_memory(&text, pageable);
         let Some(limit) = parse_aurora_gpu_memory_limit(&text, share) else {
             continue;
         };

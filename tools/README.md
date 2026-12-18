@@ -401,3 +401,30 @@ a per-user agent (start at login, restart after a crash or a failed load,
 retry every 30 s while another lily instance holds the instance lock,
 `--idle-unload 30m`). `install`, `uninstall`, `start`, `stop`, `restart`,
 `status`, `logs`; see `service/README.md`.
+
+## bench/engine_matrix.py
+
+Run prebuilt release binaries on the target machine. Set each selected
+[checkpoint variable](../CONTRIBUTING.md#engine-conformance). Without
+`--backend` the matrix requires all seven Linux backends.
+
+```sh
+.venv/bin/python tools/bench/engine_matrix.py \
+  --backend qwen36 --backend gemma4 --speculation \
+  --conformance ./test_engine_conformance --bench ./lily-bench \
+  --baseline ./previous-lily-bench --repeats 4 --max-regression 5 \
+  --output matrix.json
+```
+
+Omit `--speculation` for base checkpoints. Omit both benchmark executables
+to run only conformance. Each case runs serially and requires exactly
+one passing test. `--before-run` accepts a local executable for thermal
+controls before every process. Baseline runs alternate order with the
+candidate. Require an even repeat count for balanced comparisons.
+A missing checkpoint, failed test, changed greedy digest, invalid speed
+or median throughput loss beyond the percentage threshold fails the run.
+
+The JSON records workload sizes, pass status, checkpoint capabilities
+when available, prefill and decode samples and medians. The script uses
+synthetic prompts and discards the temporary raw benchmark reports.
+Run the host tests with `.venv/bin/python tools/bench/test_engine_matrix.py`.

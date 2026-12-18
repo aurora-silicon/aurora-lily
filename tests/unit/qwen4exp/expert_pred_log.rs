@@ -36,7 +36,7 @@ fn run(ctx: &MetalContext, model: &Qwen4ExpModel, prompt: &[u32], logs: bool) ->
         model.enable_expert_prediction(ctx, &mut s, capacity).expect("enable");
     }
     let greedy = SamplingParams::greedy();
-    LanguageModel::prefill(
+    crate::engine::Prefill::prefill(
         model,
         ctx,
         &mut state,

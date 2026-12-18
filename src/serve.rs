@@ -116,29 +116,13 @@ pub(crate) const DECODE_CHECKPOINTS_PER_SESSION: usize = 4;
 /// Completed requests `GET /v1/timings` remembers (a ring buffer; a client
 /// polls it right after its request, so a handful of entries is plenty).
 const TIMINGS_LOG_CAPACITY: usize = 32;
-/// Left free when the cache budget is derived automatically: room for the OS
-/// and the applications that share the machine with the server (a browser,
-/// containers, an IDE), so a full cache does not push them into swap.
-const BUDGET_HEADROOM_BYTES: usize = 8 << 30;
-/// The derived budget never goes below this with bf16 K/V caches (two full
-/// 131k contexts of the Qwen3.8 caches), whatever the arithmetic says; an
-/// explicit `--cache-bytes` below it refuses to start with bf16.
-const BUDGET_FLOOR_BF16_BYTES: usize = 8 << 30;
-/// The same floor with q8 K/V caches: about the context the bf16 floor
-/// holds (q8 takes 18 304 bytes a token against 30 784), in 3 GiB less
-/// memory. `--cache-bytes` overrides it either way.
-const BUDGET_FLOOR_Q8_BYTES: usize = 5 << 30;
-/// Requests decoding together when `--max-batch` is not given (and the
-/// configuration batches at all).
-const DEFAULT_MAX_BATCH: usize = 4;
+use crate::engine::memory::BUDGET_FLOOR_BF16_BYTES;
+#[cfg(test)]
+use crate::engine::memory::BUDGET_HEADROOM_BYTES;
+use crate::engine::scheduling::DEFAULT_MAX_BATCH;
 
-/// The derived budget's floor for a K/V format.
-pub(crate) fn budget_floor(format: KvFormat) -> usize {
-    match format {
-        KvFormat::Bf16 => BUDGET_FLOOR_BF16_BYTES,
-        KvFormat::Q8 => BUDGET_FLOOR_Q8_BYTES,
-    }
-}
+#[cfg(test)]
+use crate::engine::memory::budget_floor;
 
 /// What the memory options may not combine to, checked once the load has
 /// settled the K/V format and whether the expert cache engaged (the
@@ -195,41 +179,8 @@ const WRITE_AHEAD_POLL: Duration = Duration::from_millis(50);
 /// under the ~1.5 s after which the queue's residency set is dropped.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The default session-cache budget: what the device's recommended working
-/// set leaves after the weights already allocated, the paged weights that
-/// live in the page cache (the n-gram table) and the headroom, floored.
-/// Returns the budget and whether the floor applied.
-fn derive_cache_budget(
-    working_set: usize,
-    allocated: usize,
-    paged: usize,
-    floor: usize,
-) -> (usize, bool) {
-    let derived = working_set
-        .saturating_sub(allocated)
-        .saturating_sub(paged)
-        .saturating_sub(BUDGET_HEADROOM_BYTES);
-    (derived.max(floor), derived < floor)
-}
-
-/// The derived budget under `--memory-limit-gb`: no more than what the
-/// load's footprint target (`LanguageModel::memory_limit`) leaves after
-/// what is allocated. The page cache is outside the target, so the paged
-/// weights do not count here. Returns the budget and whether the limit
-/// lowered it.
-fn cap_cache_budget(
-    budget: usize,
-    limit: Option<u64>,
-    allocated: usize,
-) -> (usize, bool) {
-    match limit {
-        Some(limit) => {
-            let room = (limit as usize).saturating_sub(allocated);
-            (budget.min(room), room < budget)
-        }
-        None => (budget, false),
-    }
-}
+#[cfg(test)]
+use crate::engine::memory::{cap_cache_budget, derive_cache_budget};
 /// How long a running request may keep going after a stop signal before it
 /// is cancelled at its next token or prefill chunk.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
@@ -1182,7 +1133,7 @@ impl<M: LanguageModel> Engine<M> {
         let decision = pin::decide(&pin::PinInputs {
             mode: options.pin_weights,
             planned_memory: model.planned_memory(),
-            physical_memory: crate::qwen4exp::weights::physical_memory(),
+            physical_memory: crate::engine::memory::physical_memory(),
             wire_limit: crate::stats::user_wire_limit(),
             pin_bytes,
             locked_elsewhere: match model.paged_table() {
@@ -1219,117 +1170,43 @@ impl<M: LanguageModel> Engine<M> {
         let max_seq =
             effective_max_seq(options.max_seq, model.max_position_embeddings());
         ensure!(max_seq > 1, "max_seq must be at least 2");
+        let before_scratch = ctx.current_allocated();
         let mut scratch = model.new_scratch_with_capacity(&ctx, max_seq)?;
         warm_up(&ctx, &model, &mut scratch)?;
 
         let requested_batch = options.max_batch.unwrap_or(DEFAULT_MAX_BATCH);
-        let gpu_rows = model.max_batch_rows();
-        // Count any extra samplers in allocated scratch before sizing the
-        // cache. A fitted or expert load has only planned for one session.
-        let rr_slots = batch::Schedule::rr_slots(
-            requested_batch,
-            gpu_rows,
-            std::env::var("LILY_SESSION_RR").ok().as_deref(),
-            model.memory_limit().is_some()
-                || model.uses_single_session_expert_plan()
-                || model.session_reserve().is_some()
-                || model.acquire_reserve().is_some(),
-        );
-        let rr_reserve = if let Some(slots) = rr_slots {
-            model.prepare_session_rr(
-                &ctx,
-                &mut scratch,
-                slots,
+        let plan = crate::engine::memory::ExecutionPlan::build(
+            &ctx,
+            &model,
+            &mut scratch,
+            crate::engine::memory::ExecutionRequest {
                 max_seq,
-                session_checkpoints,
-            )?
-        } else {
-            None
-        };
-
-        let allocated = ctx.current_allocated() + model.extra_resident_bytes();
-        let working_set = ctx.recommended_working_set();
-        let paged = model.paged_storage_bytes();
+                checkpoints: session_checkpoints,
+                requested_batch,
+                before_scratch,
+                cache_bytes: options.cache_bytes,
+                rotate: std::env::var("LILY_SESSION_RR").as_deref() == Ok("1"),
+            },
+        )?;
+        let budget = plan.cache_bytes;
+        let per_request = plan.session_bytes;
+        let schedule = plan.schedule;
         let gb = |bytes: usize| bytes as f64 / 1e9;
-        let budget = match (options.cache_bytes, model.session_reserve()) {
-            // An explicit budget too stays within --memory-limit-gb.
-            (Some(b), _) => {
-                let (budget, limited) =
-                    cap_cache_budget(b, model.memory_limit(), allocated);
-                if limited {
-                    eprintln!(
-                        "session cache budget: --cache-bytes {:.1} GB lowered to {:.1} GB = the {:.1} GB \
-                         footprint target of --memory-limit-gb - {:.1} GB allocated",
-                        gb(b),
-                        gb(budget),
-                        gb(model.memory_limit().unwrap_or(0) as usize),
-                        gb(allocated),
-                    );
-                }
-                budget
-            }
-            // The expert cache's plan kept exactly one full session free:
-            // budget that, not the working-set arithmetic, whose floor would
-            // come on top of the plan and eat the reserve it keeps for the
-            // system and the page cache the experts stream through.
-            (None, Some(reserve)) => {
-                eprintln!(
-                    "session cache budget: {:.1} GB = one full {max_seq}-token session, planned into the \
-                     expert cache's memory; more sessions spill to the disk tier; override with --cache-bytes",
-                    gb(reserve as usize),
-                );
-                reserve as usize
-            }
-            (None, None) => {
-                let floor = model
-                    .cache_budget_floor()
-                    .unwrap_or_else(|| budget_floor(model.kv_format()));
-                let (derived, floored) =
-                    derive_cache_budget(working_set, allocated, paged, floor);
-                let (budget, limited) =
-                    cap_cache_budget(derived, model.memory_limit(), allocated);
-                eprintln!(
-                    "session cache budget: {:.1} GB = {:.1} GB recommended working set - {:.1} GB allocated \
-                     (weights, scratch) - {:.1} GB paged weights in the page cache - {:.1} GB headroom for \
-                     other applications{}; override with --cache-bytes",
-                    gb(derived),
-                    gb(working_set),
-                    gb(allocated),
-                    gb(paged),
-                    gb(BUDGET_HEADROOM_BYTES),
-                    if floored {
-                        format!(
-                            ", raised to the {:.1} GB floor of {} K/V caches",
-                            gb(floor),
-                            model.kv_format_name()
-                        )
-                    } else {
-                        String::new()
-                    },
-                );
-                if limited {
-                    eprintln!(
-                        "session cache budget: lowered to {:.1} GB = the {:.1} GB footprint target of \
-                         --memory-limit-gb - {:.1} GB allocated",
-                        gb(budget),
-                        gb(model.memory_limit().unwrap_or(0) as usize),
-                        gb(allocated),
-                    );
-                }
-                budget
-            }
-        };
-        let per_request = model.bytes_per_token() * max_seq;
         eprintln!(
-            "memory: {:.1} GB allocated, {:.1} GB recommended working set, {:.1} GB session cache budget \
-             ({} B/token of context with {} K/V caches; a full {}-token request needs {:.1} GB)",
-            gb(allocated),
-            gb(working_set),
+            "memory: {:.2} GB resident (including {:.2} GB scratch), {:.2} GB paged, \
+             {:.2} GB working set, {:.2} GB session cache ({:?}{}{}), \
+             {:.2} GB per {max_seq}-token session with {} checkpoints ({})",
+            gb(plan.resident),
+            gb(plan.scratch),
+            gb(plan.paged),
+            gb(plan.working_set),
             gb(budget),
-            model.bytes_per_token(),
-            model.kv_format_name(),
-            max_seq,
+            plan.source,
+            if plan.floored { ", floor applied" } else { "" },
+            if plan.limited { ", footprint cap applied" } else { "" },
             gb(per_request),
+            session_checkpoints,
+            model.kv_format_name(),
         );
         if per_request > budget {
             eprintln!(
@@ -1343,8 +1220,6 @@ impl<M: LanguageModel> Engine<M> {
             options.checkpoints_per_session,
         )
         .with_lineages(board.lineages());
-        let schedule =
-            batch::Schedule::new(requested_batch, gpu_rows, rr_reserve, budget);
         let max_batch = schedule.max_active;
         if let Some(bytes) = schedule.rr_reserve {
             sessions = sessions.with_acquire_reserve(bytes);
@@ -1353,7 +1228,7 @@ impl<M: LanguageModel> Engine<M> {
                  reserving {:.2} GB per session",
                 gb(bytes)
             );
-        } else if let Some(bytes) = rr_reserve {
+        } else if let Some(bytes) = plan.rotation_bytes {
             eprintln!(
                 "session round-robin: off, two sessions of {:.2} GB each exceed the cache budget",
                 gb(bytes)
@@ -1498,7 +1373,7 @@ impl<M: LanguageModel> Engine<M> {
         // `--ngram-lock` asks for it regardless.
         let preload_fits = |table_bytes: u64| {
             const RESERVE: u64 = 12 << 30;
-            crate::qwen4exp::weights::physical_memory().is_none_or(|ram| {
+            crate::engine::memory::physical_memory().is_none_or(|ram| {
                 ram.saturating_sub(
                     (ctx.current_allocated() + model.extra_resident_bytes()) as u64,
                 ) >= table_bytes + RESERVE
@@ -1893,7 +1768,7 @@ fn warm_up<M: LanguageModel>(
     }
     state.restore(ctx, &snapshot)?;
     // The expert cache's plan reserves a session from the shapes alone
-    // (`LanguageModel::session_bytes`); a drift from what a real state and
+    // (`crate::engine::MemoryPolicy::session_bytes`); a drift from what a real state and
     // snapshot hold would silently under- or over-reserve.
     if let (Some(live), Some(with_one)) =
         (model.session_bytes(4, 0), model.session_bytes(4, 1))

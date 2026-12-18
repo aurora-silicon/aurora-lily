@@ -18,7 +18,7 @@ use anyhow::{Context as _, Result, ensure};
 use super::config::Config as TargetConfig;
 use super::model::{Gemma4Model, Gemma4State, MAX_ROWS, Scratch, WIDE_VERIFY_ROWS};
 use crate::gguf::Gguf;
-use crate::glm53::model::Mapped;
+use crate::gguf::Mapped;
 use crate::kernels::gemma4::{self as g4, AttnShape};
 use crate::kernels::glm53::{self as k, QWeight};
 use crate::kernels::sample::{

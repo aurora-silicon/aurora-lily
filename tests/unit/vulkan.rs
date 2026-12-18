@@ -392,7 +392,7 @@ client_unreclaimable_limit 8107589632
 /// the kernel refuses.
 #[test]
 fn import_fits_stops_imports_at_the_limit() {
-    use crate::qwen4exp::weights::AURORA_HEADROOM;
+    use crate::engine::memory::AURORA_HEADROOM;
     const GIB: u64 = 1 << 30;
     // `aurora_import_limit` on a 32 GB M5: the 15 947 677 696-byte share less
     // the headroom.

@@ -8,8 +8,25 @@ method behind them is in [performance.md](performance.md).
 
 ## Adding a generation model
 
-Implement `LanguageModel` and the state, snapshot and scratch interfaces
-in `src/engine.rs`. Add the architecture names and aliases to
+Start with `ModelState` for the concrete session and scratch types, then
+implement the following contracts from `src/engine.rs`.
+
+| Contract | What the backend supplies |
+|---|---|
+| `LanguageModel` | Construction, checkpoint metadata and one decode step |
+| `MemoryPolicy` | Resident and paged storage, session costs and load limits |
+| `Prefill` | Prompt execution, cancellation boundaries and optional media |
+| `Persistence` | Snapshot identifier and reader for compatible disk entries |
+| `Scheduling` | GPU batches, parking or isolated samplers for session rotation |
+| `Speculation` | Proposals, verification, rollback and sampled copy support |
+
+Optional groups require an explicit implementation. An empty implementation
+uses the group's defaults. Generic code can still take `M: LanguageModel`.
+Concrete callers should import the trait that provides each method.
+`Capabilities::of` queries the loaded configuration, so a base checkpoint
+and a checkpoint with a drafter can report different features.
+
+Add the architecture names and aliases to
 `src/registry.rs` once for the server, benchmark, probe and checkpoint
 tests. The dispatch selects a concrete model at startup. Embedding models
 have their own entry points.
@@ -22,8 +39,9 @@ have their own entry points.
 - Use the shared verifier sampling and prefix accounting in
   `kernels::sample` and `spec_control`. The model owns rollback and the
   point where verified rows become visible to the next step.
-- A GGUF loader can reuse the expert-cache builder and fitting routines
-  in `qwen4exp::expert_cache`. Supply model-specific scratch and session
+- Map selected GGUF tensors through `gguf::Mapped`. Use the expert-cache
+  builder and fitting routines in `experts::expert_cache` for streamed
+  weights. Supply model-specific scratch and session
   costs. Exposing cache statistics is independent of opting into Qwen4's
   single-session plan.
 - For disk support, use `PrefixVisitor` to describe the tensor layout
@@ -32,6 +50,23 @@ have their own entry points.
   settings needed for a compatible restore.
 - Register session and speculation cases in `tests/test_engine_conformance.rs`.
   See [the checkpoint test instructions](../CONTRIBUTING.md#engine-conformance).
+
+### From load to execution
+
+`engine::memory` reads host, Vulkan and driver limits. The loader chooses
+the layout, which experts to keep and the context it can fit. The server
+warms the scratch buffers and builds one `ExecutionPlan` from measured
+allocations and model costs. It counts mapped weights and expert slabs
+once, adds storage outside the GPU allocator and keeps paged storage
+separate. The plan supplies both the session cache budget and the
+scheduler's admission limit.
+
+A rotating backend must return the peak cost of cache growth and
+checkpoints, including any lookahead. The planner checks two sessions
+fit before allocating extra samplers, measures again with those samplers
+resident and releases any excess slots. A fitted single-session load
+keeps its original reservation. Each backend still owns the lifetime of
+its tensors and the barriers in its graph.
 
 ## The checkpoint's architecture
 
@@ -1450,7 +1485,7 @@ half-closed client that is still there is answered normally and no longer
 watched. A failing write flags the request too, as before. The flag is the
 job's `cancelled`, which the engine reads before the request starts, at
 every decoded token and, now, before every prefill chunk:
-`LanguageModel::prefill_until` stops before committing the next chunk, so a
+`Prefill::prefill_until` stops before committing the next chunk, so a
 departed client holds the GPU for at most the chunk in flight (about 1.6 s
 at 4 096 tokens) instead of the rest of the prefill. Before, a 64K request
 abandoned after 3 s kept the next request queued 25.5 to 26 s; now 0.2 s,
@@ -1846,7 +1881,7 @@ loop (`Generator::resume`, speculation and parking included), and with
 arrives while another decodes, the scheduler (`src/serve/batch.rs`) stops
 that one at its next token, admits the newcomer (session lookup, tower,
 durable boundary, prefill, checkpoint, first draw), and from then on runs
-one batched step over all rows per token (`LanguageModel::decode_rows`,
+one batched step over all rows per token (`Scheduling::decode_rows`,
 `src/qwen4exp/batch.rs`). A newcomer's prefill stays exclusive on the GPU
 but is cut at chunk boundaries, with 8 batched steps of the running rows
 between chunks, so they keep producing about 5 tokens a second meanwhile.
@@ -1883,7 +1918,7 @@ round trip the way the single-session loop does ("Hiding the host round
 trip"). The scheduler runs the rows in stretches, until a row finishes or
 a waiting job could be admitted, and within a stretch commits step k + 1
 right after step k, parked on the step sync before its first n-gram
-gather (`LanguageModel::park_rows`). Its token ids are step k's draws,
+gather (`Scheduling::park_rows`). Its token ids are step k's draws,
 read on the GPU from one of two draw buffers used in turn, and its
 positions and draw indices are known ahead; once step k's draws are read,
 the host stages the rows' n-gram inputs and releases it. The next step is

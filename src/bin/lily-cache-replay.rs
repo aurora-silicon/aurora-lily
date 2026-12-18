@@ -1,5 +1,5 @@
 //! Replays recorded sessions' expert routing through the expert cache's
-//! policy (`lily::qwen4exp::cache_replay`) for a sweep of LRU shares and
+//! policy (`lily::experts::cache_replay`) for a sweep of LRU shares and
 //! decode-time prefetches; host only, no model.
 //!
 //! Each `--trace STEM` names `STEM.routing.u32` (from `lily-trace-routing`)
@@ -21,12 +21,12 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, ensure};
 use clap::Parser;
-use lily::qwen4exp::cache_replay::{
+use lily::experts::cache_replay::{
     CacheSim, Predictions, PrefetchReplay, RejectedRows, ReplayConfig, ReplayCounts,
     SharedSsd, SpecReplay, SsdModel, SsdTiming, TokenRouting, TraceRequest,
     Transitions,
 };
-use lily::qwen4exp::expert_store::UsageRanking;
+use lily::experts::expert_store::UsageRanking;
 
 #[derive(Parser)]
 #[command(

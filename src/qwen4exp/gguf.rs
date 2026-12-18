@@ -2688,7 +2688,7 @@ pub fn load(
         #[cfg(target_os = "linux")]
         ane_prefill,
         buffers,
-        planned_memory: super::weights::physical_memory(),
+        planned_memory: crate::engine::memory::physical_memory(),
         memory_limit: effective_limit,
         session_reserve: None,
     })
