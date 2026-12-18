@@ -19,7 +19,7 @@
 //! fed ([`LanguageModel::prefill`]), and carries on from the last inserted
 //! token, re-proposing with the draft head as after the prefill.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 
 use anyhow::{Result, ensure};
@@ -281,7 +281,7 @@ pub fn speculate<M: LanguageModel>(
     model.reset_draft_rng(state);
     speculate_checkpointed(
         ctx, model, state, scratch, params, drafts, max_tokens, tokens, None, is_stop,
-        None, None, on_token,
+        None, None, None, on_token,
     )
 }
 
@@ -315,8 +315,35 @@ pub fn speculate_with_prompt<M: LanguageModel>(
         is_stop,
         None,
         None,
+        None,
         on_token,
     )
+}
+
+/// Between turns the trunk has committed one complete verifier step and the
+/// draft head has already proposed the next block. Restarting the head here
+/// can change a seeded sample. Keep the proposals and their controllers with
+/// this request. The corresponding GPU distributions travel with its sampler.
+struct Speculation {
+    adaptive: AdaptiveDepth,
+    copy_drafter: ContextCopy,
+    proposals: Vec<u32>,
+    used_copy: bool,
+    proposals_self_gated: bool,
+}
+
+/// The callback can ask to rotate sessions without terminating a partially
+/// accepted block. A real stop still takes effect on the exact token.
+#[derive(Default)]
+pub(crate) struct SpeculationTurn {
+    requested: Cell<bool>,
+    continuation: Cell<Option<Speculation>>,
+}
+
+impl SpeculationTurn {
+    pub(crate) fn yield_after_step(&self) {
+        self.requested.set(true);
+    }
 }
 
 /// [`speculate`] with decode checkpoints. A step after which one is due
@@ -353,6 +380,7 @@ fn speculate_checkpointed<M: LanguageModel>(
     is_stop: &dyn Fn(u32) -> bool,
     mut checkpoints: Option<&mut dyn DecodeCheckpointer<M::State>>,
     thinking: Option<&ThinkingHook<'_>>,
+    turn: Option<&SpeculationTurn>,
     on_token: &mut dyn FnMut(u32) -> Result<bool>,
 ) -> Result<Speculated> {
     let max_k = drafts.min(model.max_drafts()).max(1);
@@ -361,18 +389,7 @@ fn speculate_checkpointed<M: LanguageModel>(
     } else {
         max_k
     };
-    let mut adaptive = AdaptiveDepth::from_env(max_k)
-        .with_plain_steps(model.verifies_plain_steps())
-        .with_serial_ramp(model.serial_draft_ramp());
     let greedy = !samples(params);
-    let allow_copy = crate::spec_control::context_copy_env()
-        && (greedy || model.supports_sampled_copy());
-    let wide_copy = max_copy > crate::spec_control::NARROW_COPY;
-    let mut copy_drafter = ContextCopy::with_wide_window(allow_copy, wide_copy);
-    if let Some(prompt) = prompt_tokens {
-        copy_drafter.ingest(prompt);
-    }
-    copy_drafter.ingest(tokens);
     // The last drawn token is the one not yet fed: the prefill's draw for a
     // new request, or where a resumed request left off.
     let last =
@@ -384,18 +401,69 @@ fn speculate_checkpointed<M: LanguageModel>(
         .checked_sub(tokens.len() - 1)
         .ok_or_else(|| anyhow::anyhow!("speculation from a state behind its draws"))?;
     let (mut drafted, mut accepted) = (0usize, 0usize);
-    let mut proposals_self_gated = model.self_gating_drafts(state, max_k);
-    let init_k = if proposals_self_gated { max_k } else { adaptive.depth() };
-    let mtp_init =
-        model.draft_initial(ctx, state, scratch, last, init_k, params, tokens.len())?;
-    let (mut proposals, mut used_copy) = copy_drafter.merge_with_alpha(
-        &mtp_init,
-        init_k,
-        max_copy,
-        adaptive.alpha(),
-        greedy,
-    );
+    let Speculation {
+        mut adaptive,
+        mut copy_drafter,
+        mut proposals,
+        mut used_copy,
+        mut proposals_self_gated,
+    } = if let Some(saved) = turn.and_then(|t| t.continuation.take()) {
+        saved
+    } else {
+        let adaptive = AdaptiveDepth::from_env(max_k)
+            .with_plain_steps(model.verifies_plain_steps())
+            .with_serial_ramp(model.serial_draft_ramp());
+        let allow_copy = crate::spec_control::context_copy_env()
+            && (greedy || model.supports_sampled_copy());
+        let wide_copy = max_copy > crate::spec_control::NARROW_COPY;
+        let mut copy_drafter = ContextCopy::with_wide_window(allow_copy, wide_copy);
+        if let Some(prompt) = prompt_tokens {
+            copy_drafter.ingest(prompt);
+        }
+        copy_drafter.ingest(tokens);
+        let proposals_self_gated = model.self_gating_drafts(state, max_k);
+        let init_k = if proposals_self_gated { max_k } else { adaptive.depth() };
+        let mtp_init = model.draft_initial(
+            ctx,
+            state,
+            scratch,
+            last,
+            init_k,
+            params,
+            tokens.len(),
+        )?;
+        let (proposals, used_copy) = copy_drafter.merge_with_alpha(
+            &mtp_init,
+            init_k,
+            max_copy,
+            adaptive.alpha(),
+            greedy,
+        );
+        Speculation {
+            adaptive,
+            copy_drafter,
+            proposals,
+            used_copy,
+            proposals_self_gated,
+        }
+    };
     loop {
+        if let Some(turn) = turn
+            && turn.requested.replace(false)
+        {
+            turn.continuation.set(Some(Speculation {
+                adaptive,
+                copy_drafter,
+                proposals,
+                used_copy,
+                proposals_self_gated,
+            }));
+            return Ok(Speculated {
+                finish: FinishReason::Callback,
+                drafted,
+                accepted,
+            });
+        }
         let step_started = std::time::Instant::now();
         let pending = *tokens.last().expect("tokens is never empty");
         let step0 = tokens.len();
@@ -837,6 +905,36 @@ impl Generator {
         checkpoints: Option<&mut dyn DecodeCheckpointer<M::State>>,
         on_token: &mut dyn FnMut(u32) -> Result<bool>,
     ) -> Result<Resumed> {
+        self.resume_turn(
+            ctx,
+            model,
+            state,
+            scratch,
+            tokens,
+            prompt_tokens,
+            options,
+            checkpoints,
+            None,
+            on_token,
+        )
+    }
+
+    /// A rotating session also resumes its in-progress draft chain. The
+    /// caller must restore that session's sampler before continuing it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resume_turn<M: LanguageModel>(
+        &self,
+        ctx: &MetalContext,
+        model: &M,
+        state: &mut M::State,
+        scratch: &mut M::Scratch,
+        tokens: &mut Vec<u32>,
+        prompt_tokens: Option<&[u32]>,
+        options: &GenerateOptions<'_>,
+        checkpoints: Option<&mut dyn DecodeCheckpointer<M::State>>,
+        turn: Option<&SpeculationTurn>,
+        on_token: &mut dyn FnMut(u32) -> Result<bool>,
+    ) -> Result<Resumed> {
         ensure!(!tokens.is_empty(), "a generation resumes after a draw");
         if tokens.len() >= options.max_tokens {
             return Ok(Resumed {
@@ -862,6 +960,7 @@ impl Generator {
                 &is_stop,
                 checkpoints,
                 hook.as_ref(),
+                turn,
                 on_token,
             )?;
             Ok(Resumed {

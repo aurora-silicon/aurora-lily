@@ -740,7 +740,7 @@ pub struct Qwen36State {
     pub(super) last_verified_dflash2: bool,
     /// Tracks whether recent tokens fall outside the narrow 98.6k draft head.
     pub(super) draft_vocab: DraftVocab,
-    /// Last MTP/DFlash proposals whose kept distributions live in `Scratch::draft_dists`
+    /// Last MTP/DFlash proposals whose kept distributions live in `Scratch::sampling`
     /// (verified against incoming `drafts` so synthetic verify calls never read
     /// stale distributions).
     pub(super) last_mtp_drafts: Vec<u32>,
@@ -899,6 +899,26 @@ impl GdnInputs {
     }
 }
 
+/// The penalty counts and the probability mass behind pending proposals
+/// must follow the same session across a turn. Swap buffer owners together.
+pub(super) struct SessionSampler {
+    sampler: SamplerScratch,
+    pub(super) draft_dists: DraftDists,
+}
+
+impl SessionSampler {
+    pub(super) fn new(
+        ctx: &MetalContext,
+        vocab: usize,
+        verify_rows: usize,
+    ) -> Result<Self> {
+        Ok(Self {
+            sampler: SamplerScratch::new(ctx, vocab)?,
+            draft_dists: DraftDists::new(ctx, verify_rows.saturating_sub(1).max(1))?,
+        })
+    }
+}
+
 /// Per-step intermediates, for up to [`Qwen36Model::prefill_rows`] rows.
 pub struct Scratch {
     pub tokens: Tensor,
@@ -966,8 +986,6 @@ pub struct Scratch {
     pub mtp_io: Tensor,
     /// F32[verify_rows]: the drafts' probabilities under the MTP head.
     pub mtp_prob: Tensor,
-    /// Kept draft distributions for Leviathan-Chen speculative sampling.
-    pub(super) draft_dists: DraftDists,
     /// Scratch for `argmax_prob_f32` during greedy MTP drafting.
     pub(super) draft_argmax_sums: Tensor,
     /// F32[vocab] initialized once to `-inf` for the narrow 98.6k draft head.
@@ -975,9 +993,9 @@ pub struct Scratch {
     pub logits: Tensor,
     /// The last (or only) row's logits: `logits[0..vocab]`.
     pub logits_last: Tensor,
-    pub(super) sampler: SamplerScratch,
+    pub(super) sampling: SessionSampler,
     /// Idle samplers parked by the server between round-robin turns.
-    pub(super) session_samplers: Vec<SamplerScratch>,
+    pub(super) session_samplers: Vec<SessionSampler>,
     /// U32[2]: the ping-pong slots the in-graph sampler draws into.
     pub next_token: Tensor,
     /// U32[verify_rows]: a verify pass's draws, one a row.
@@ -1055,7 +1073,6 @@ impl Scratch {
         let logits = f(verify_rows * cfg.vocab)?;
         let narrow_logits =
             Tensor::from_f32(ctx, &vec![f32::NEG_INFINITY; cfg.vocab], &[cfg.vocab])?;
-        let draft_dists = DraftDists::new(ctx, verify_rows.saturating_sub(1).max(1))?;
         let draft_argmax_sums = f(crate::kernels::elementwise::ARGMAX_GROUPS)?;
         // The chunked GDN runs on the matrix units only (`k::gdn`).
         let gchunk = if r >= k::GDN_CHUNK_MIN_ROWS && ctx.matrix_units() {
@@ -1133,11 +1150,10 @@ impl Scratch {
             mtp_hn_step: f(h)?,
             mtp_io: u(1 + verify_rows)?,
             mtp_prob: f(verify_rows)?,
-            draft_dists,
             draft_argmax_sums,
             narrow_logits,
             logits,
-            sampler: SamplerScratch::new(ctx, cfg.vocab)?,
+            sampling: SessionSampler::new(ctx, cfg.vocab, verify_rows)?,
             session_samplers: Vec::new(),
             next_token: u(2)?,
             draws: u(verify_rows)?,
@@ -1167,7 +1183,7 @@ impl Scratch {
 
     /// The sampler's buffers.
     pub fn sampler(&self) -> &SamplerScratch {
-        &self.sampler
+        &self.sampling.sampler
     }
 }
 
@@ -1847,7 +1863,7 @@ impl Qwen36Model {
     /// Runs the DFlash / DFlash2 parallel block-diffusion drafter for `limit`
     /// proposals (`1..=df.config.max_drafts()`), writing token ids into
     /// `sc.mtp_io[1..=limit]`, top-1 probabilities into `sc.mtp_prob[0..limit]`,
-    /// and exact sparse distributions into `sc.draft_dists[0..limit]`.
+    /// and exact sparse distributions into `sc.sampling.draft_dists[0..limit]`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_dflash2_draft(
         &self,
@@ -2065,7 +2081,7 @@ impl Qwen36Model {
             rng_step,
             &out_tokens,
             &out_probs,
-            &sc.draft_dists,
+            &sc.sampling.draft_dists,
             &sc.dflash2_dequant,
         )
     }
@@ -2272,7 +2288,7 @@ impl Qwen36Model {
     /// from the already-computed normed MTP hidden row `sc.mtp_hn[row0]`.
     /// Writes token IDs to `sc.mtp_io[1..=limit]`, raw top probabilities to
     /// `sc.mtp_prob[0..limit]`, and kept draft distributions to
-    /// `sc.draft_dists[0..limit]` for exact Leviathan-Chen verification.
+    /// `sc.sampling.draft_dists[0..limit]` for exact Leviathan-Chen verification.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_mtp_chain(
         &self,
@@ -2303,12 +2319,12 @@ impl Qwen36Model {
             let logits = self.draft_head_logits(ctx, pass, sc, &hn, wide)?;
             let out = sc.mtp_io.view(1 + i, &[1])?;
             let prob = sc.mtp_prob.view(i, &[1])?;
-            let dist = sc.draft_dists.slot(i)?;
+            let dist = sc.sampling.draft_dists.slot(i)?;
             sample_draft_prob_f32(
                 ctx,
                 pass,
                 &logits,
-                &sc.sampler,
+                sc.sampler(),
                 &head_params,
                 draft_step(step0 + i),
                 &out,
@@ -2375,7 +2391,7 @@ impl Qwen36Model {
                 ctx,
                 pass,
                 &logits,
-                &sc.sampler,
+                sc.sampler(),
                 &SamplingParams::greedy(),
                 0,
                 &out,

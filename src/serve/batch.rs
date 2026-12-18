@@ -56,8 +56,8 @@ use crate::engine::{
     BatchRow, CountsSlot, DecodeStateApi, Draw, LanguageModel, RowsInFlight,
 };
 use crate::generate::{
-    DecodeCheckpointer, FinishReason, GenerateOptions, Generator, ThinkingHook,
-    emit_acted,
+    DecodeCheckpointer, FinishReason, GenerateOptions, Generator, SpeculationTurn,
+    ThinkingHook, emit_acted,
 };
 use crate::thinking::Action;
 
@@ -385,6 +385,8 @@ struct Row<'g, M: LanguageModel> {
     /// Its batch slot; the slot's sampler holds its penalty counts except
     /// while it runs the single-session loop.
     slot: usize,
+    /// Only rotating sessions can park a proposal block across GPU turns.
+    turn: Option<Box<SpeculationTurn>>,
     /// The store charges at least this much while the session is active.
     reserve: usize,
     decode_started: Instant,
@@ -1122,6 +1124,7 @@ impl<M: LanguageModel> Engine<M> {
                 drafts: *drafts,
                 thinking: thinking.as_ref(),
             };
+            let turn = row.turn.as_deref();
             let mut on_token = |token: u32| -> Result<bool> {
                 out.drew();
                 emitted += 1;
@@ -1129,12 +1132,18 @@ impl<M: LanguageModel> Engine<M> {
                 out.deliver(events, sink);
                 let terminal = sink.cancelled() || parser.stopped || shutdown.cancel();
                 let burst_done = burst.is_some_and(|limit| emitted >= limit);
-                Ok(stop.observe(
-                    terminal,
-                    burst_done || preempt.is_some_and(EngineQueue::has_waiting),
-                ))
+                let waiting =
+                    burst_done || preempt.is_some_and(EngineQueue::has_waiting);
+                let keep_going = stop.observe(terminal, waiting);
+                if let Some(turn) = turn
+                    && stop.yielded_only()
+                {
+                    turn.yield_after_step();
+                    return Ok(true);
+                }
+                Ok(keep_going)
             };
-            generator.resume_with_prompt(
+            generator.resume_turn(
                 ctx,
                 model,
                 &mut session.state,
@@ -1143,6 +1152,7 @@ impl<M: LanguageModel> Engine<M> {
                 Some(&p.prompt),
                 &options,
                 Some(decode_checkpoints as &mut dyn DecodeCheckpointer<M::State>),
+                turn,
                 &mut on_token,
             )?
         };
@@ -1446,6 +1456,10 @@ impl<M: LanguageModel> Engine<M> {
             in_flight,
             generated: Vec::with_capacity(256),
             slot,
+            turn: (self.schedule.rr_reserve.is_some()
+                && self.drafts > 0
+                && self.model.max_drafts() > 0)
+                .then(Box::default),
             reserve: self.schedule.rr_reserve.unwrap_or(0),
             decode_started,
             drafted: 0,

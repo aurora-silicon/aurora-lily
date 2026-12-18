@@ -624,7 +624,7 @@ fn chain_min_prob() -> f32 {
 }
 
 /// Whether `verify` runs exact Leviathan–Chen `sample_spec_f32` against the
-/// distributions in `Scratch::draft_dists`: true under stochastic sampling
+/// distributions in `Scratch::sampling`: true under stochastic sampling
 /// when `drafts` are either the last MTP proposals or `ContextCopy` proposals
 /// staged via [`LanguageModel::set_copy_draft_dists`].
 pub(crate) fn use_spec_sampling(
@@ -911,8 +911,9 @@ impl LanguageModel for Qwen36Model {
             .next_multiple_of(4)
             .min(super::model::capacity_cap(self.context_cap));
         let bytes = usize::try_from(self.session_bytes(capacity, checkpoints))?;
+        let rows = scratch.verify_rows;
         scratch.session_samplers = (0..slots)
-            .map(|_| crate::kernels::sample::SamplerScratch::new(ctx, self.cfg.vocab))
+            .map(|_| super::model::SessionSampler::new(ctx, self.cfg.vocab, rows))
             .collect::<Result<_>>()?;
         Ok(Some(bytes))
     }
@@ -925,7 +926,7 @@ impl LanguageModel for Qwen36Model {
         to: CountsSlot,
     ) -> Result<()> {
         swap_session_sampler(
-            &mut scratch.sampler,
+            &mut scratch.sampling,
             &mut scratch.session_samplers,
             from,
             to,
@@ -1002,7 +1003,7 @@ impl LanguageModel for Qwen36Model {
             self.verify_max_drafts()
         );
         super::model::check_tokens(drafts, self.cfg.vocab)?;
-        scratch.draft_dists.write_point_mass(drafts)?;
+        scratch.sampling.draft_dists.write_point_mass(drafts)?;
         scratch.copy_drafts.clear();
         scratch.copy_drafts.extend_from_slice(drafts);
         Ok(())
@@ -1157,7 +1158,7 @@ impl LanguageModel for Qwen36Model {
         let snap = (rows > 1).then_some(0);
         // Exact Leviathan-Chen speculative sampling when `drafts` are either
         // the MTP/DFlash proposals or `ContextCopy` proposals staged via
-        // `set_copy_draft_dists`, whose distributions live in `scratch.draft_dists`.
+        // `set_copy_draft_dists`, whose distributions live in `scratch.sampling.draft_dists`.
         let use_spec = use_spec_sampling(
             samples(params),
             drafts,
@@ -1188,7 +1189,7 @@ impl LanguageModel for Qwen36Model {
                 use_spec,
                 barriers: VerifyBarriers::AfterEachRow,
             }
-            .encode(ctx, pass, |r| sc.draft_dists.slot(r))?;
+            .encode(ctx, pass, |r| sc.sampling.draft_dists.slot(r))?;
             if fold {
                 let tokens = sc.draws.view(0, &[rows])?;
                 let hin = sc.hidden_norm.view(0, &[rows * h])?;

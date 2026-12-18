@@ -348,8 +348,12 @@ report expert-cache activity, with their own memory and session limits.
 
 Qwen3.6 serves one request at a time by default. Set `LILY_SESSION_RR=1`
 to let active requests take turns on the GPU, each using its own sampler
-and the ordinary single-session decode path. A turn lasts up to 12 tokens
-or up to eight between prefill chunks. The server reserves room for each
+and the ordinary single-session decode path. A turn targets 12 tokens,
+or eight between prefill chunks. Speculation finishes its current verifier
+step before rotating and keeps the next proposals and their probabilities
+with that session. This preserves seeded sampling at fixed draft depth.
+Stops and cancellations still take effect at the individual token.
+The server reserves room for each
 session's cache growth, speculative lookahead and checkpoints. If two
 sessions cannot fit, or the load was fitted with `--memory-limit-gb`,
 it stays serial. Lowering `--max-seq` can make room for additional sessions.

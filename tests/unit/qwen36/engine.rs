@@ -1010,3 +1010,93 @@ fn dense_wide_verify_restores_each_accepted_prefix() {
         }
     }
 }
+
+/// A turn can end after any verify pass. Poison the engine's shared buffers
+/// between passes as another request would, then compare every sampled token
+/// and both speculation counters with uninterrupted generation.
+#[test]
+#[ignore = "requires LILY_QWEN36_GGUF with its MTP head"]
+fn sampled_turns_resume_the_original_proposals() -> Result<()> {
+    use crate::engine::CountsSlot::{Batch, Engine};
+    use crate::generate::{FinishReason, GenerateOptions, Generator, SpeculationTurn};
+
+    let path = std::env::var("LILY_QWEN36_GGUF")?;
+    let ctx = MetalContext::new()?;
+    // One draft keeps depth fixed under the default time-based controller.
+    let load = LoadOptions { mtp_drafts: 1, ..Default::default() };
+    let mut model = <Qwen36Model as LanguageModel>::load(&ctx, path.as_ref(), &load)?;
+    assert!(model.mtp.is_some(), "missing MTP head for {path}");
+    model.draft_min_prob = 0.0;
+    let generator = Generator::from_model_dir(path.as_ref())?;
+    let prompt =
+        generator.tokenizer().encode("List summer fruits with their colors.")?;
+    let params = SamplingParams {
+        temperature: 0.65,
+        top_k: 40,
+        top_p: 0.95,
+        presence_penalty: 0.25,
+        frequency_penalty: 0.2,
+        seed: 129,
+        ..SamplingParams::greedy()
+    };
+    let options = GenerateOptions {
+        sampling: &params,
+        drafts: 1,
+        max_tokens: 40,
+        ignore_eos: true,
+        stop_tokens: &[],
+        thinking: None,
+    };
+    let mut sc = model.new_scratch_with_capacity(&ctx, 128)?;
+    assert!(model.prepare_session_rr(&ctx, &mut sc, 2, 128, 0)?.is_some());
+    let mut state = model.new_state(&ctx, 128)?;
+    let reference = generator.generate(
+        &ctx,
+        &model,
+        &mut state,
+        &mut sc,
+        &prompt,
+        &options,
+        &mut |_| Ok(true),
+    )?;
+    assert!(reference.drafted > 1);
+    state.reset();
+    let first = generator.begin(&ctx, &model, &mut state, &mut sc, &prompt, &params)?;
+    let mut tokens = vec![first];
+    let turn = SpeculationTurn::default();
+    let (mut drafted, mut accepted) = (0, 0);
+    while tokens.len() < options.max_tokens {
+        let before = tokens.len();
+        let step = generator.resume_turn(
+            &ctx,
+            &model,
+            &mut state,
+            &mut sc,
+            &mut tokens,
+            Some(&prompt),
+            &options,
+            None,
+            Some(&turn),
+            &mut |_| {
+                turn.yield_after_step();
+                Ok(true)
+            },
+        )?;
+        drafted += step.drafted;
+        accepted += step.accepted;
+        assert_eq!(tokens.len() - before, 1 + step.accepted);
+        assert_eq!(state.pos(), prompt.len() + tokens.len() - 1);
+        if tokens.len() == options.max_tokens {
+            assert_eq!(step.finish, FinishReason::Length);
+            break;
+        }
+        assert_eq!(step.finish, FinishReason::Callback);
+        model.move_sampler_counts(&ctx, &mut sc, Engine, Batch(1))?;
+        sc.begin_request();
+        sc.sampling.draft_dists.write_point_mass(&[0])?;
+        model.move_sampler_counts(&ctx, &mut sc, Batch(1), Engine)?;
+    }
+    assert_eq!(tokens, reference.tokens);
+    assert_eq!((drafted, accepted), (reference.drafted, reference.accepted));
+    Ok(())
+}

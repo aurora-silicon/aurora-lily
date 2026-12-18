@@ -1148,8 +1148,9 @@ pub trait LanguageModel: Sized {
     /// Prepares isolated sampler slots for time-sliced single-session decode
     /// and returns the GPU bytes to reserve per active session, including
     /// cache growth and checkpoints. The server measures scratch after this
-    /// call. Only models that can resume on shared scratch at a token boundary
-    /// opt in. `None` keeps this scheduling mode off.
+    /// call. A rotating model must be able to resume on shared scratch after
+    /// a plain token or a complete verifier step, including any proposals
+    /// already drawn for the next step. `None` keeps this scheduling mode off.
     fn prepare_session_rr(
         &self,
         ctx: &MetalContext,
@@ -1273,6 +1274,8 @@ pub trait LanguageModel: Sized {
     }
 
     /// Transfers a request's penalty counts between its slot and the engine.
+    /// Rotating models also transfer the distributions of pending proposals
+    /// so the next verify step uses the original draft probabilities.
     /// The source is free for reuse. The GPU must be idle on both.
     fn move_sampler_counts(
         &self,
