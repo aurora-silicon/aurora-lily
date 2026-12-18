@@ -1097,8 +1097,11 @@ impl Nano {
                 match &a.mixer {
                     Mixer::Gdp(m) => {
                         if let Some(ring) = ring.as_deref_mut()
-                            && let Some(proj) =
-                                self.ane.as_ref().and_then(|p| p.layers[block].as_ref())
+                            && let Some(proj) = self
+                                .ane
+                                .as_ref()
+                                .and_then(|p| p.layers[block].as_ref())
+                                .filter(|p| p.borrow().is_healthy())
                         {
                             // Shortcut routing reads the pre-mixer residual.
                             // Run it during the four fused GDP projections.

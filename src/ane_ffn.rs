@@ -85,7 +85,7 @@ pub struct AnePrefillConfig {
     pub enable_mixer: bool,
 }
 
-fn parse_bool_env(val: &str) -> Option<bool> {
+pub(crate) fn parse_bool_env(val: &str) -> Option<bool> {
     match val.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "on" | "yes" => Some(true),
         "0" | "false" | "off" | "no" => Some(false),

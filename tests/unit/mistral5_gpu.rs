@@ -512,6 +512,15 @@ fn nano_ane_matches_gpu_prefill() -> Result<()> {
         s.split = split;
         model.ane = ane;
         model.prefill_rows = rows;
+        if n == 2115 {
+            // Simulate a lost completion after the last accelerated run.
+            // A fresh request must never reuse quarantined surfaces.
+            for layer in model.ane.as_ref().unwrap().layers.iter().flatten() {
+                layer.borrow().quarantine();
+            }
+            let fallback = run(&model, &mut s)?;
+            assert!(fallback == matrix, "quarantined layers did not fall back to GPU");
+        }
         for (label, candidate) in [("matrix", &matrix), ("ANE", &accelerated)] {
             let (a, b) = (&reference.0, &candidate.0);
             assert!(b.iter().all(|x| x.is_finite()));
@@ -714,6 +723,9 @@ fn nano_prefill_defaults_respect_capabilities_and_scratch() {
     use ane::{extra_scratch, gpu_width, matrix_enabled};
     assert!(matrix_enabled(true, None));
     assert!(matrix_enabled(true, Some("1")));
+    assert!(matrix_enabled(true, Some("on")));
+    assert!(matrix_enabled(true, Some("true")));
+    assert!(!matrix_enabled(true, Some("off")));
     assert!(!matrix_enabled(true, Some("0")));
     assert!(!matrix_enabled(false, None));
     assert!(!matrix_enabled(false, Some("1")));
