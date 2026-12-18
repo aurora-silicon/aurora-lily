@@ -73,6 +73,36 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
     b
 }
 
+/// The scalar SGEMM accumulates a block with fused half operations. Both
+/// operands have already been rounded to half, so their product is exact in
+/// f64. Some half::f16::from_f64 implementations convert through f32. Use
+/// round-to-odd at that intermediate precision to keep a value on the right
+/// side of a half midpoint, then round to nearest even only once.
+fn half_fma(a: f32, b: f32, acc: f16) -> f16 {
+    let exact = f64::from(a) * f64::from(b) + acc.to_f64();
+    let x = exact as f32;
+    let odd = if x.to_bits() & 1 != 0 {
+        x
+    } else if f64::from(x) < exact {
+        x.next_up()
+    } else if f64::from(x) > exact {
+        x.next_down()
+    } else {
+        x
+    };
+    f16::from_f32(odd)
+}
+
+#[test]
+fn half_fma_preserves_the_side_of_a_rounding_midpoint() {
+    // IQ2_XS, output 1076, column 1832 of the 2304-wide fixture below.
+    let a = f16::from_bits(0x33bb).to_f32();
+    let b = f16::from_bits(0xb973).to_f32();
+    let acc = f16::from_bits(0xbe58);
+    assert_eq!(f16::from_f32(a.mul_add(b, acc.to_f32())).to_bits(), 0xbf00);
+    assert_eq!(half_fma(a, b, acc).to_bits(), 0xbf01);
+}
+
 #[test]
 fn gemv_and_gemm_match_cpu_for_inkling2_types() {
     let ctx = ctx();
@@ -164,9 +194,7 @@ fn gemv_and_gemm_match_cpu_for_inkling2_types() {
                                     .map(|(wc, xc)| {
                                         let mut s = half::f16::from_f32(0.0);
                                         for (&a, &b) in wc.iter().zip(xc) {
-                                            s = half::f16::from_f32(
-                                                a.mul_add(b, s.to_f32()),
-                                            );
+                                            s = half_fma(a, b, s);
                                         }
                                         s.to_f32()
                                     })

@@ -291,7 +291,7 @@ fn output_bits(t: &Tensor) -> Vec<u32> {
 }
 
 /// The shipped kernels against the first port's (`tests/vulkan/gemm_test.comp`:
-/// every operand a `coopMatLoad` from device memory, K in order). Where the
+/// full aligned blocks loaded directly from device memory, K in order). Where the
 /// shipped kernel walks K in order too (K under 64, or not a multiple of 8)
 /// the two match bit for bit. Past that its 64-deep groups pair K
 /// differently among their multiplies (`matmul.glsl`, MAT_K64): the same
@@ -303,6 +303,14 @@ fn output_bits(t: &Tensor) -> Vec<u32> {
 #[test]
 fn gemm_bf16_nt_matches_first_port() {
     let ctx = MetalContext::new().expect("metal context");
+    // The reference reads accumulators with the 16x16 register map. The
+    // routed 8x8 and scalar kernels have their own CPU reference checks.
+    if !ctx.matrix_units() {
+        for name in ["gemm_bf16_nt_nax_ref", "gemm_bf16_nt_bias_nax_ref"] {
+            assert!(ctx.pipeline(name, SOURCE, MslVersion::V4_0).is_err());
+        }
+        return;
+    }
     let mut rng = StdRng::seed_from_u64(5);
     for (m, k, n) in [
         (1, 1, 1),

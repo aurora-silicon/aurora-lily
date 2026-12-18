@@ -1,7 +1,7 @@
 #version 460
 // The reference kernel of tests/unit/kernels/attention.rs: the dense prefill
-// attention as it was first ported (2026-11-10), every operand block a
-// coopMatLoad (the edge blocks staged), Q staged again for every key tile.
+// attention as first ported (2026-11-10), Q staged again for every
+// key tile. Only the probability tile uses explicit fragment indexing.
 // The shipped kernel (src/kernels/vulkan/attention.comp) does the same
 // arithmetic in the same order and must match it bit for bit.
 #include "common.glsl"
@@ -158,7 +158,12 @@ void main() {
             uint keys = min(16u, uint(len_total - key0));
             uint64_t v_rows = v_head + 2 * (uint64_t(key0) * FA_D);
             MatA mp;
-            MAT_LOAD_A(mp, p_tile, 16 * b, FA_BK);
+            // Make the 16x16 fragment layout observable. With only
+            // cooperative loads the driver can choose a different reduction
+            // order, changing the last bit even for the same Q and K.
+            for (uint e = 0; e < 8; ++e) {
+                mp[e] = p_tile[mat_row(e) * FA_BK + 16 * b + mat_a_col(e)];
+            }
             for (uint i = 0; i < 4; ++i) {
                 uint d0 = 64 * sg + 16 * i;
                 MatB mv;

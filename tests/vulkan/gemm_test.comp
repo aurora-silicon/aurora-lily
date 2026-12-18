@@ -1,6 +1,6 @@
 #version 460
 // The reference kernels of tests/unit/kernels/gemm.rs: the dense GEMM as it
-// was first ported, each operand block a coopMatLoad straight from device
+// was first ported, full aligned blocks loaded cooperatively from device
 // memory (4.3 TFLOP/s at M=4096, N=K=2560, 2026-11-10). The shipped kernels
 // (gemm.comp) walk K in the same 16-deep steps and must match these bit for
 // bit. A threadgroup of four subgroups computes a 64x64 tile of C: subgroup
@@ -32,7 +32,10 @@ void main() {
     for (uint i = 0; i < 4; ++i) acc[i] = MatC(0.0);
     for (uint k0 = 0; k0 < K; k0 += 16) {
         uint depth = min(16u, K - k0);
-        bool edge_k = depth < 16;
+        // A cooperative BF16 load of a full 16x16 tile needs a
+        // 16-byte row stride alignment, even when k0 is aligned.
+        // Stage odd strides just like the final partial tile.
+        bool edge_k = depth < 16 || (K & 7u) != 0u;
         MatB mb;
         if (edge_k || cols < 16) {
             MAT_STAGE(b_rows + 2 * k0, K, cols, depth)
@@ -48,7 +51,11 @@ void main() {
             MatA ma;
             if (edge_k || rows < 16) {
                 MAT_STAGE(a_rows + 2 * k0, K, rows, depth)
-                MAT_LOAD_STAGED_A(ma);
+                // Expose the 16x16 fragment layout so the driver keeps
+                // the same accumulation order as the packed kernel.
+                for (uint e = 0; e < 8; ++e) {
+                    ma[e] = mat_stage[gl_SubgroupID * 256 + 16 * mat_row(e) + mat_a_col(e)];
+                }
             } else {
                 MAT_LOAD_A(ma, BF16(a_rows).v, k0, K);
             }
