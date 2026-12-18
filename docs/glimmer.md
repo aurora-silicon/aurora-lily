@@ -82,3 +82,47 @@ with a JSON array of token IDs to compare greedy steps against another
 runtime using the same file. For performance measurements use
 `lily-bench` and interleave runs on the same input with and without
 `--dflash2 "$dir/assistant" --drafts 5`. Acceptance depends on the prompt.
+
+### M5 Max check on 2026-12-18
+
+On a 128 GB M5 Max running Linux 7.3.0-daily31+, commit `c703ad6`
+produced identical greedy token traces with and without the assistant
+on a repetitive Python completion. After one warm-up pair, three
+interleaved pairs gave the following decode rates. The assistant accepted
+53 of 55 proposals in each measured run. Less predictable prompts can
+benefit less or slow down.
+
+| Configuration | Run 1 (tok/s) | Run 2 (tok/s) | Run 3 (tok/s) |
+|---|---:|---:|---:|
+| Plain | 32.8 | 32.7 | 32.7 |
+| DFlash2, up to five proposals | 51.0 | 51.0 | 51.0 |
+
+The bench binary's SHA-256 was
+`4a3ede7a8af7568a2347e7c5d494e40242f7a8398b8f236bea15dd6879409d2c`.
+To reproduce the workload, generate the input below and alternate
+`lily-bench --model "$model" --prompt-text text --prompt-len 192 --decode-steps 64 --json-out run.json --tokens-out run`
+with the same command plus `--dflash2 "$dir/assistant" --drafts 5`.
+Use a separate output stem for each run.
+
+```python
+with open("text", "w") as f:
+    f.write("<|begin_of_text|># Python unit conversion utilities\n\n")
+    for unit, factor in [
+        ("kilometers", 1000), ("centimeters", 0.01), ("miles", 1609.344),
+        ("feet", 0.3048), ("inches", 0.0254), ("millimeters", 0.001),
+        ("yards", 0.9144),
+    ]:
+        for src, dst, op in [(unit, "meters", "*"), ("meters", unit, "/")]:
+            f.write(f"def {src}_to_{dst}(value: float) -> float:\n")
+            f.write(f'    """Convert {src} to {dst}."""\n')
+            f.write(f"    return value {op} {factor}\n\n")
+```
+
+The numerical comparison used llama.cpp on CPU with the same GGUF.
+Following the reference tokens, the five greedy choices after a 2,601-token
+prompt all matched. Seven of eight matched after the six-token prompt
+beginning with BOS and `The capital of France is`. On step six the two
+leading tokens exchanged places, with a reference log-probability gap of
+0.0073. The largest absolute difference in log probability at the reference
+winner across the two probes was 0.024. This check exercises the local
+ring wrap but does not establish accuracy at the full context limit.
