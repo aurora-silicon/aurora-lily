@@ -292,6 +292,12 @@ float i2_nvfp4_dot_xv(uint64_t row, uint t, in vec4 xv[8]) {
 #else
 #define GLM53_Q8_0 8u
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8Pairs { u16vec4 v[]; };
+// A later draft may route to an expert already used by a confirmed token.
+// Keep the same eight vector FMAs and pairwise reduction whether a tile
+// decodes the weights for one row or shares them across several rows.
+float i2_q8_sum(vec4 s) {
+    return (s.x + s.y) + (s.z + s.w);
+}
 float i2_q8_dot_xv(uint64_t row, uint t, in vec4 xv[8]) {
     const uint64_t b = row + uint64_t(t) * 34u;
     const float d = unpackHalf2x16(uint(U16(b).v[0])).x;
@@ -310,7 +316,7 @@ float i2_q8_dot_xv(uint64_t row, uint t, in vec4 xv[8]) {
         s = fma(w0, xv[2u * h], s);
         s = fma(w1, xv[2u * h + 1u], s);
     }
-    return d * ((s.x + s.y) + (s.z + s.w));
+    return d * i2_q8_sum(s);
 }
 float i2_q8_dot_ptr(uint64_t row, uint t, uint64_t x) {
     const uint64_t b = row + uint64_t(t) * 34u;
@@ -330,7 +336,7 @@ float i2_q8_dot_ptr(uint64_t row, uint t, uint64_t x) {
         s = fma(w0, F32x4(x + 32u * h).v[0], s);
         s = fma(w1, F32x4(x + 32u * h + 16u).v[0], s);
     }
-    return d * ((s.x + s.y) + (s.z + s.w));
+    return d * i2_q8_sum(s);
 }
 void i2_q8_decode_raw(uint64_t row, uint t, out float d, out vec4 w[8]) {
     const uint64_t b = row + uint64_t(t) * 34u;
@@ -3259,29 +3265,7 @@ float gum4_sum8(float v) {
     return v;
 }
 
-#if defined(KERNEL_inkling2_moe_gu_m4_q8_0)
-void gum4_q8_dot_m(uint64_t row, uint t, uint cnt, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, inout float a0, inout float a1, inout float a2, inout float a3) {
-    float d;
-    vec4 w[8];
-    i2_q8_decode_raw(row, t, d, w);
-    const uint64_t toff = uint64_t(t) * 128u;
-    float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-    [[unroll]] for (uint q = 0u; q < 8u; q++) s0 += dot(w[q], F32x4(x0 + toff + 16u * q).v[0]);
-    a0 += d * s0;
-    if (cnt > 1u) {
-        [[unroll]] for (uint q = 0u; q < 8u; q++) s1 += dot(w[q], F32x4(x1 + toff + 16u * q).v[0]);
-        a1 += d * s1;
-    }
-    if (cnt > 2u) {
-        [[unroll]] for (uint q = 0u; q < 8u; q++) s2 += dot(w[q], F32x4(x2 + toff + 16u * q).v[0]);
-        a2 += d * s2;
-    }
-    if (cnt > 3u) {
-        [[unroll]] for (uint q = 0u; q < 8u; q++) s3 += dot(w[q], F32x4(x3 + toff + 16u * q).v[0]);
-        a3 += d * s3;
-    }
-}
-#elif defined(KERNEL_inkling2_moe_gu_m4_iq2_xxs) || defined(KERNEL_inkling2_moe_gu_m4_iq2_xs) || \
+#if defined(KERNEL_inkling2_moe_gu_m4_iq2_xxs) || defined(KERNEL_inkling2_moe_gu_m4_iq2_xs) || \
       defined(KERNEL_inkling2_moe_gu_m4_iq1_s)
 // Pure-F32 fused gate+up streaming-X dot for single-token tiles (cnt == 1, >90% of verify(4)).
 void gum4_dot_pair_iq_f32(uint64_t row_g, uint64_t row_u, uint t, uint64_t xt, out float out_g, out float out_u) {
@@ -4098,16 +4082,22 @@ void main() {
             {
                 float d; vec4 w[8];
                 i2_q8_decode_raw(w_gate, t, d, w);
-                float s0 = 0.0, s1 = 0.0;
-                [[unroll]] for (uint q = 0u; q < 8u; q++) { s0 += dot(w[q], x0[q]); s1 += dot(w[q], x1[q]); }
-                g0 += d * s0; g1 += d * s1;
+                vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+                [[unroll]] for (uint q = 0u; q < 8u; q++) {
+                    s0 = fma(w[q], x0[q], s0);
+                    s1 = fma(w[q], x1[q], s1);
+                }
+                g0 += d * i2_q8_sum(s0); g1 += d * i2_q8_sum(s1);
             }
             {
                 float d; vec4 w[8];
                 i2_q8_decode_raw(w_up, t, d, w);
-                float s0 = 0.0, s1 = 0.0;
-                [[unroll]] for (uint q = 0u; q < 8u; q++) { s0 += dot(w[q], x0[q]); s1 += dot(w[q], x1[q]); }
-                u0 += d * s0; u1 += d * s1;
+                vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+                [[unroll]] for (uint q = 0u; q < 8u; q++) {
+                    s0 = fma(w[q], x0[q], s0);
+                    s1 = fma(w[q], x1[q], s1);
+                }
+                u0 += d * i2_q8_sum(s0); u1 += d * i2_q8_sum(s1);
             }
         }
         g0 = gum4_sum8(g0); g1 = gum4_sum8(g1);
@@ -4129,13 +4119,13 @@ void main() {
                 const uint64_t toff = uint64_t(t) * 128u;
                 float d; vec4 w[8];
                 i2_q8_decode_raw(w_row, t, d, w);
-                float s0 = 0.0, s1 = 0.0, s2 = 0.0;
+                vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0);
                 [[unroll]] for (uint q = 0u; q < 8u; q++) {
-                    s0 += dot(w[q], F32x4(xr0 + toff + 16u * q).v[0]);
-                    s1 += dot(w[q], F32x4(xr1 + toff + 16u * q).v[0]);
-                    s2 += dot(w[q], F32x4(xr2 + toff + 16u * q).v[0]);
+                    s0 = fma(w[q], F32x4(xr0 + toff + 16u * q).v[0], s0);
+                    s1 = fma(w[q], F32x4(xr1 + toff + 16u * q).v[0], s1);
+                    s2 = fma(w[q], F32x4(xr2 + toff + 16u * q).v[0], s2);
                 }
-                a0 += d * s0; a1 += d * s1; a2 += d * s2;
+                a0 += d * i2_q8_sum(s0); a1 += d * i2_q8_sum(s1); a2 += d * i2_q8_sum(s2);
             }
             a0 = gum4_sum8(a0); a1 = gum4_sum8(a1); a2 = gum4_sum8(a2);
             if (pass == 0u) { g0 = a0; g1 = a1; g2 = a2; }
@@ -4157,10 +4147,11 @@ void main() {
                 i2_q8_decode_raw(w_row, t, d, w);
                 [[unroll]] for (uint m = 0u; m < 8u; m++) {
                     if (m >= cnt) break;
-                    float s = 0.0;
+                    vec4 s = vec4(0.0);
                     const uint64_t xr = x_base + uint64_t(gum4_xoff[m]) * 4u + toff;
-                    [[unroll]] for (uint q = 0u; q < 8u; q++) s += dot(w[q], F32x4(xr + 16u * q).v[0]);
-                    a[m] += d * s;
+                    [[unroll]] for (uint q = 0u; q < 8u; q++)
+                        s = fma(w[q], F32x4(xr + 16u * q).v[0], s);
+                    a[m] += d * i2_q8_sum(s);
                 }
             }
             [[unroll]] for (uint m = 0u; m < 8u; m++) {
@@ -4541,13 +4532,13 @@ void main() {
         for (uint t = lane_t; t < tasks; t += 4u) {
             float d; vec4 w[8];
             i2_q8_decode_raw(w_row, t, d, w);
-            float s0 = 0.0, s1 = 0.0;
+            vec4 s0 = vec4(0.0), s1 = vec4(0.0);
             const uint64_t toff = uint64_t(t) * 128u;
             [[unroll]] for (uint q = 0u; q < 8u; q++) {
-                s0 += dot(w[q], F32x4(xr0 + toff + 16u * q).v[0]);
-                s1 += dot(w[q], F32x4(xr1 + toff + 16u * q).v[0]);
+                s0 = fma(w[q], F32x4(xr0 + toff + 16u * q).v[0], s0);
+                s1 = fma(w[q], F32x4(xr1 + toff + 16u * q).v[0], s1);
             }
-            a0 += d * s0; a1 += d * s1;
+            a0 += d * i2_q8_sum(s0); a1 += d * i2_q8_sum(s1);
         }
         a0 = dm4_sum4(a0); a1 = dm4_sum4(a1);
         if (lane_t == 0u) {
@@ -4563,10 +4554,11 @@ void main() {
             const uint64_t toff = uint64_t(t) * 128u;
             [[unroll]] for (uint m = 0u; m < 8u; m++) {
                 if (m >= cnt) break;
-                float s = 0.0;
+                vec4 s = vec4(0.0);
                 const uint64_t xr = x_base + uint64_t(dm4_xoff[m]) * 4u + toff;
-                [[unroll]] for (uint q = 0u; q < 8u; q++) s += dot(w[q], F32x4(xr + 16u * q).v[0]);
-                a[m] += d * s;
+                [[unroll]] for (uint q = 0u; q < 8u; q++)
+                    s = fma(w[q], F32x4(xr + 16u * q).v[0], s);
+                a[m] += d * i2_q8_sum(s);
             }
         }
         [[unroll]] for (uint m = 0u; m < 8u; m++) {
@@ -7642,7 +7634,9 @@ void main() {
     const uint64_t bias_ptr = arg(2);
     for (uint e = grp; e < E; e += n_grp) {
         const uint64_t w_row = w_base + uint64_t(e) * uint64_t(H) * 2u;
-        float acc = 0.0;
+        // Keep the multiply/add grouping identical to the tiled router.
+        // A one-ulp logit difference can rescale all selected experts.
+        precise float acc = 0.0;
         for (uint q = lane8; q < H8; q += 8u) {
             const uvec4 v = U32x4(w_row).v[q];
             const uint b = 8u * q;
@@ -7667,7 +7661,7 @@ void main() {
     if (sg == 0u) {
         uint my_e = 0u;
         float my_w = 0.0;
-        float wsum = 0.0;
+        precise float wsum = 0.0;
         if (E <= 128u) {
             float p[4], s[4];
             [[unroll]] for (uint j = 0u; j < 4u; j++) {
@@ -7790,8 +7784,9 @@ void main() {
         const uint e = e_pass + grp;
         const bool active_e = e < E;
         const uint64_t w_row = w_base + uint64_t(active_e ? e : 0u) * uint64_t(H) * 2u;
-        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-        float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+        // Match the single-token projection across the 512-element tiles.
+        precise float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        precise float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
         for (uint k0 = 0u; k0 < H; k0 += 512u) {
             const uint k_len = min(512u, H - k0);
             const uint k4 = k_len >> 2u;
@@ -7889,7 +7884,7 @@ void main() {
         const uint loff = sg * E;
         const uint64_t bias = arg(2);
         float my_w = 0.0;
-        float wsum = 0.0;
+        precise float wsum = 0.0;
         if (E <= 128u) {
             float p[4], s[4];
             [[unroll]] for (uint j = 0u; j < 4u; j++) {

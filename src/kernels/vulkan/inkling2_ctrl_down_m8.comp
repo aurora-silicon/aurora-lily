@@ -81,6 +81,9 @@ void main() {
         acc_m[j] = MatC8(0.0);
     }
 
+    // Use explicit round-to-nearest-even for both inputs. An untagged
+    // f32-to-bf16 conversion can truncate on 8x8 devices, biasing the
+    // projection relative to the FP32 sum of squares used to normalize it.
     // Half 0: cur * W_down[:, 0..H] + FP32 sum-of-squares for cur RMSNorm,
     // software-pipelining the next K=64 tile's X and W loads during MMA.
     vec4 sq4_c = vec4(0.0);
@@ -92,8 +95,8 @@ void main() {
         for (uint k0 = 0u; k0 < H; k0 += 64u) {
             sq4_c = fma(fx0, fx0, sq4_c);
             sq4_c = fma(fx1, fx1, sq4_c);
-            const bf16vec4 bx0 = bf16_native(fx0);
-            const bf16vec4 bx1 = bf16_native(fx1);
+            const bf16vec4 bx0 = bf16(fx0);
+            const bf16vec4 bx1 = bf16(fx1);
             cd_x[x_dst + 0u] = bx0.x; cd_x[x_dst + 1u] = bx0.y;
             cd_x[x_dst + 2u] = bx0.z; cd_x[x_dst + 3u] = bx0.w;
             cd_x[x_dst + 4u] = bx1.x; cd_x[x_dst + 5u] = bx1.y;
@@ -147,8 +150,8 @@ void main() {
         for (uint k0 = 0u; k0 < H; k0 += 64u) {
             sq4_m = fma(fx0, fx0, sq4_m);
             sq4_m = fma(fx1, fx1, sq4_m);
-            const bf16vec4 bx0 = bf16_native(fx0);
-            const bf16vec4 bx1 = bf16_native(fx1);
+            const bf16vec4 bx0 = bf16(fx0);
+            const bf16vec4 bx1 = bf16(fx1);
             cd_x[x_dst + 0u] = bx0.x; cd_x[x_dst + 1u] = bx0.y;
             cd_x[x_dst + 2u] = bx0.z; cd_x[x_dst + 3u] = bx0.w;
             cd_x[x_dst + 4u] = bx1.x; cd_x[x_dst + 5u] = bx1.y;
