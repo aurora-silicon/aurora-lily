@@ -10807,6 +10807,10 @@ impl LanguageModel for Qwen4ExpModel {
         Self::MODEL_ID
     }
 
+    fn uses_single_session_expert_plan(&self) -> bool {
+        self.weights.expert_cache.is_some()
+    }
+
     fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
         Qwen4ExpModel::expert_cache_stats(self)
     }

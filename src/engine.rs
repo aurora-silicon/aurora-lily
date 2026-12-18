@@ -733,6 +733,14 @@ pub enum CountsSlot {
 }
 
 pub trait LanguageModel: Sized {
+    /// Whether the load reserved one session alongside a streaming expert
+    /// slab and requires q8 KV, serial requests, no automatic weight pinning
+    /// and no disk write-ahead. Other models can stream experts and report
+    /// cache statistics while fitting their sessions independently.
+    fn uses_single_session_expert_plan(&self) -> bool {
+        false
+    }
+
     /// The expert cache's counters, when the model serves its experts from
     /// one (`LoadOptions::expert_slots`).
     fn expert_cache_stats(&self) -> Option<crate::qwen4exp::ExpertCacheStats> {

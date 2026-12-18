@@ -339,3 +339,110 @@ fn uniform_ranking_uses_full_lru_and_ranked_keeps_pinned() {
     assert!((native_lru_share(None, false, 16000, 48, 512) - 0.1).abs() < 1e-6);
     assert!(native_lru_share(None, true, 48 * 512, 48, 512) < 1.0);
 }
+
+#[test]
+fn gguf_ranking_prefers_explicit_then_persisted_then_shipped() {
+    use super::{ExpertCacheBuilder, UsageRanking};
+
+    let dir =
+        std::env::temp_dir().join(format!("lily-gguf-usage-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let checkpoint = dir.join("model.gguf");
+    let saved = dir.join("live.json");
+    let explicit = dir.join("override.json");
+    let mut builder = ExpertCacheBuilder {
+        checkpoint: &checkpoint,
+        usage: None,
+        usage_out: Some(saved.clone()),
+    };
+    let ranking = |n| UsageRanking { layers: 1, experts: 2, counts: vec![vec![n, 0]] };
+    assert!(builder.ranking(1, 2).unwrap().is_uniform());
+    ranking(1).save(dir.join("expert-usage.json"), "shipped").unwrap();
+    assert_eq!(builder.ranking(1, 2).unwrap().counts, ranking(1).counts);
+    ranking(2).save(&saved, "saved").unwrap();
+    assert_eq!(builder.ranking(1, 2).unwrap().counts, ranking(2).counts);
+    // An automatic mismatch falls back to uniform even if the shipped
+    // ranking would have matched. Corrupt input is always an error.
+    UsageRanking::uniform(2, 2).save(&saved, "other model").unwrap();
+    assert!(builder.ranking(1, 2).unwrap().is_uniform());
+    std::fs::write(&saved, b"{").unwrap();
+    assert!(builder.ranking(1, 2).is_err());
+    builder.usage = Some(explicit.clone());
+    assert!(builder.ranking(1, 2).is_err());
+    ranking(3).save(&explicit, "explicit").unwrap();
+    assert_eq!(builder.ranking(1, 2).unwrap().counts, ranking(3).counts);
+    assert!(builder.ranking(2, 2).unwrap_err().to_string().contains("does not match"));
+    assert!(builder.ranking(1, 3).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn gguf_slab_prefers_width_then_halves_rows_then_reduces_context() {
+    use super::plan::SlabPlan;
+
+    // Costs include 1,000 resident bytes, 2 bytes per row of scratch
+    // and a per-session reserve of 512 bytes plus one byte per token.
+    let budget = |limit, max_seq, full_rows| {
+        let plan = SlabPlan {
+            explicit_slots: None,
+            limit: Some(limit),
+            resident: 1000,
+            full_rows,
+            max_seq,
+        };
+        let mut probes = Vec::new();
+        let bytes = plan
+            .budget(
+                1000,
+                &mut probes,
+                |probes, rows| {
+                    probes.push(rows);
+                    Ok(2 * rows as u64)
+                },
+                |_, tokens| 512 + tokens as u64,
+            )
+            .unwrap();
+        (bytes, probes)
+    };
+    let full = 1000 + 2048 + 512 + 8192 + 1000;
+    assert_eq!(budget(full, None, 1024), (1000, vec![1024, 512]));
+    assert_eq!(budget(full - 1, None, 1024).0, 2023);
+    assert_eq!(budget(full - 1024, None, 1024).0, 1000);
+    assert_eq!(budget(full - 1025, None, 1024).0, 5095);
+    assert_eq!(budget(full, Some(1), 1024).0, 5096);
+    assert_eq!(budget(full + 8192, Some(32768), 1024).0, 1000);
+    assert_eq!(budget(100, None, 256), (0, vec![256]));
+}
+
+#[test]
+fn gguf_first_fit_stops_at_target_or_keeps_last_success() {
+    use super::plan::{PrefillFit, PrefillPolicy};
+
+    let select = |target| {
+        let mut tried = Vec::new();
+        let fit = PrefillPolicy::FirstFit(target)
+            .select([1024, 512, 256, 128], |rows| {
+                tried.push(rows);
+                Ok(match rows {
+                    1024 => Some((2000, 4096)),
+                    512 => Some((1500, 8192)),
+                    256 => Some((1200, 8192)),
+                    _ => None,
+                })
+            })
+            .unwrap()
+            .unwrap();
+        (fit, tried)
+    };
+    assert_eq!(
+        select(8192),
+        (PrefillFit { rows: 512, allocated: 1500, context: 8192 }, vec![1024, 512])
+    );
+    assert_eq!(
+        select(16384),
+        (
+            PrefillFit { rows: 256, allocated: 1200, context: 8192 },
+            vec![1024, 512, 256, 128]
+        )
+    );
+}

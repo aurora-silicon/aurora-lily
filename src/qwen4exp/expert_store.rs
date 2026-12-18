@@ -1245,6 +1245,17 @@ impl GgufExpertStore {
         &self.layer_bucket
     }
 
+    /// Mixed quantizations have different slot sizes, so the byte budget
+    /// must follow the actual split across buckets.
+    pub(crate) fn slab_bytes(&self, slots: &[usize]) -> u64 {
+        debug_assert_eq!(slots.len(), self.buckets.len());
+        slots
+            .iter()
+            .zip(&self.buckets)
+            .map(|(&n, b)| n as u64 * b.slice_bytes() as u64)
+            .sum()
+    }
+
     /// Total bytes of all trunk routed experts across all buckets.
     pub fn total_expert_bytes(&self) -> u64 {
         self.buckets

@@ -37,10 +37,8 @@ use super::config::{
     EosTokenIds, GateAct, IndexerConfig, LayerType, MtpConfig, PleConfig,
     QuantizationConfig, Qwen4ExpConfig, RopeParameters, StoragePolicy, VisionConfig,
 };
-use super::expert_cache::ExpertCache;
-use super::expert_store::{
-    GGUF_REGION_NAMES, GgufExpertStore, LiveUsage, UsageRanking,
-};
+use super::expert_cache::{ExpertCache, ExpertCacheBuilder};
+use super::expert_store::{GGUF_REGION_NAMES, GgufExpertStore};
 use super::ngram::{self, NgramTable, PagedTable};
 use super::weights::{
     AttnWeights, GdnWeights, HcWeights, IndexerWeights, LayerWeights, Mixer,
@@ -2011,20 +2009,13 @@ fn alloc_gguf_cache_dynamic(
         Err(e) if !allow_shrink => return Err(e),
         Err(e) => e,
     };
-    let slab_bytes = |buckets: &[usize]| -> u64 {
-        buckets
-            .iter()
-            .zip(store.buckets())
-            .map(|(&n, b)| n as u64 * b.slice_bytes() as u64)
-            .sum()
-    };
     let min_buckets: Vec<usize> = store
         .buckets()
         .iter()
         .map(|b| store.experts().min(b.layers.len() * store.experts()))
         .collect();
-    let min_bytes = slab_bytes(&min_buckets);
-    let mut hi = slab_bytes(&initial_buckets);
+    let min_bytes = store.slab_bytes(&min_buckets);
+    let mut hi = store.slab_bytes(&initial_buckets);
     let mut lo = min_bytes;
     if hi <= lo {
         return Err(first_err);
@@ -2052,7 +2043,7 @@ fn alloc_gguf_cache_dynamic(
     // Re-allocate at the best budget found; if transient GPU pressure causes
     // the edge budget to fail, back off in `GRANULARITY` steps down to
     // `min_bytes`.
-    let mut final_budget = slab_bytes(&best_buckets);
+    let mut final_budget = store.slab_bytes(&best_buckets);
     loop {
         match try_alloc(&best_buckets) {
             Ok(cache) => return Ok((cache, best_buckets, true)),
@@ -2297,11 +2288,7 @@ pub fn load(
                 // Explicit `--expert-slots` disables shrinking; reserve the
                 // requested slab first so automatic ANE cannot crowd it out.
                 let req_buckets = store.split_slots_for_total(n)?;
-                let req_slab: u64 = req_buckets
-                    .iter()
-                    .zip(store.buckets())
-                    .map(|(&s, b)| s as u64 * b.slice_bytes() as u64)
-                    .sum();
+                let req_slab = store.slab_bytes(&req_buckets);
                 Some(
                     limit
                         .saturating_sub(ane_fixed.saturating_add(req_slab))
@@ -2507,7 +2494,7 @@ pub fn load(
                 .saturating_add(scratch_reserve)
                 .saturating_add(plan_session);
             let allow_shrink = expert_slots.is_none();
-            let (mut cache, bucket_slots, backed_off) = match alloc_gguf_cache_dynamic(
+            let (cache, bucket_slots, backed_off) = match alloc_gguf_cache_dynamic(
                 ctx,
                 &store,
                 initial_buckets,
@@ -2560,11 +2547,7 @@ pub fn load(
                 allow_draft_head &=
                     chosen.saturating_mul(10) >= total_slices.saturating_mul(7);
             }
-            let slab_bytes: u64 = bucket_slots
-                .iter()
-                .zip(store.buckets())
-                .map(|(&n, b)| n as u64 * b.slice_bytes() as u64)
-                .sum();
+            let slab_bytes = store.slab_bytes(&bucket_slots);
             let trunk_exps = store.total_expert_bytes();
             let actual_target = resident_bytes
                 .saturating_add(slab_bytes)
@@ -2585,77 +2568,14 @@ pub fn load(
                 slab_bytes as f64 / GB,
                 trunk_exps as f64 / GB,
             );
-            let nocache = GgufExpertStore::resolve_nocache(memory_limit);
-            if nocache {
-                store.set_nocache(true)?;
-            }
-            let usage_out = std::env::var_os("LILY_EXPERT_USAGE_OUT")
-                .map(PathBuf::from)
-                .or(expert_usage_out);
-            let (usage_path, usage_explicit) = match expert_usage {
-                Some(p) => (Some(p), true),
-                None => (
-                    usage_out.clone().filter(|p| p.exists()).or_else(|| {
-                        let next_to_it = path.parent()?.join("expert-usage.json");
-                        next_to_it.exists().then_some(next_to_it)
-                    }),
-                    false,
-                ),
-            };
-            let ranking = match &usage_path {
-                Some(p) => {
-                    let loaded = UsageRanking::load(p)
-                        .with_context(|| format!("expert usage {}", p.display()))?;
-                    if loaded.layers == config.num_hidden_layers
-                        && loaded.experts == config.num_experts
-                    {
-                        loaded
-                    } else if usage_explicit {
-                        anyhow::bail!(
-                            "expert usage {} ({} layers, {} experts) does not match \
-                             model ({} layers, {} experts)",
-                            p.display(),
-                            loaded.layers,
-                            loaded.experts,
-                            config.num_hidden_layers,
-                            config.num_experts
-                        );
-                    } else {
-                        eprintln!(
-                            "expert cache (GGUF): ignoring {} ({} layers, {} experts; \
-                             model has {} layers, {} experts)",
-                            p.display(),
-                            loaded.layers,
-                            loaded.experts,
-                            config.num_hidden_layers,
-                            config.num_experts
-                        );
-                        UsageRanking::uniform(
-                            config.num_hidden_layers,
-                            config.num_experts,
-                        )
-                    }
-                }
-                None => {
-                    UsageRanking::uniform(config.num_hidden_layers, config.num_experts)
-                }
-            };
-            let adapt = std::env::var("LILY_EXPERT_ADAPT").map_or(true, |v| v != "0");
-            let half_life = std::env::var("LILY_EXPERT_HALF_LIFE")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(LiveUsage::HALF_LIFE_TOKENS);
-            let lru_share = std::env::var("LILY_EXPERT_LRU_SHARE")
-                .ok()
-                .and_then(|v| v.parse::<f64>().ok());
-            cache.fill_and_serve_gguf(
+            // Keep the very slab that passed the headroom probe. Reallocating
+            // it here would briefly require room for two caches.
+            let builder = ExpertCacheBuilder::new(path, expert_usage, expert_usage_out);
+            let cache = builder.build(
                 store,
-                &ranking,
+                memory_limit,
                 config.num_experts_per_tok,
-                lru_share,
-                half_life,
-                adapt,
-                usage_out,
+                |_| Ok(cache),
             )?;
             Some(cache)
         }

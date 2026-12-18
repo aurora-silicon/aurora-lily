@@ -36,7 +36,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{
@@ -45,7 +45,7 @@ use std::sync::atomic::{
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::expert_prefetch::{
     Launch, PrefetchCounts, PrefetchSetup, Prefetcher, Read, Reads,
@@ -55,10 +55,13 @@ use super::expert_store::{
     UsageRanking,
 };
 use crate::config::QuantizationConfig;
+use crate::engine::LoadOptions;
 use crate::kernels::qwen_gguf::QWeight;
 use crate::metal::{MetalContext, SharedEvent};
 use crate::tensor::{DType, Tensor};
 use crate::weights::QuantWeights;
+
+pub(crate) mod plan;
 
 /// The slot-table entry of an expert that is not resident.
 pub const NONE: u32 = u32::MAX;
@@ -369,6 +372,128 @@ pub struct ExpertCache {
     worker: Option<JoinHandle<UsageRanking>>,
     /// Where the live usage is persisted (`None`: not persisted).
     usage_out: Option<PathBuf>,
+}
+
+/// GGUF placement and startup are independent of the projection layout.
+/// Ranking dimensions come from the store, so a looped model counts each
+/// physical layer once even when the graph visits it several times.
+pub(crate) struct ExpertCacheBuilder<'a> {
+    checkpoint: &'a Path,
+    usage: Option<PathBuf>,
+    usage_out: Option<PathBuf>,
+}
+
+impl<'a> ExpertCacheBuilder<'a> {
+    /// Qwen resolves the input override before choosing the checkpoint format.
+    pub(crate) fn new(
+        checkpoint: &'a Path,
+        usage: Option<PathBuf>,
+        usage_out: Option<PathBuf>,
+    ) -> Self {
+        let usage_out =
+            std::env::var_os("LILY_EXPERT_USAGE_OUT").map(PathBuf::from).or(usage_out);
+        Self { checkpoint, usage, usage_out }
+    }
+
+    pub(crate) fn from_options(path: &'a Path, options: &LoadOptions) -> Self {
+        let usage = std::env::var_os("LILY_EXPERT_USAGE")
+            .map(PathBuf::from)
+            .or_else(|| options.expert_usage.clone());
+        Self::new(path, usage, options.expert_usage_out.clone())
+    }
+
+    /// A saved ranking takes precedence over the shipped file. An explicit
+    /// mismatch is an error, while automatic discovery can find a different
+    /// model's counts in a shared directory.
+    fn ranking(&self, layers: usize, experts: usize) -> Result<UsageRanking> {
+        let path = self.usage.clone().or_else(|| {
+            self.usage_out.clone().filter(|p| p.exists()).or_else(|| {
+                let beside = self.checkpoint.parent()?.join("expert-usage.json");
+                beside.exists().then_some(beside)
+            })
+        });
+        let Some(path) = path else {
+            return Ok(UsageRanking::uniform(layers, experts));
+        };
+        let loaded = UsageRanking::load(&path)
+            .with_context(|| format!("expert usage {}", path.display()))?;
+        if loaded.layers == layers && loaded.experts == experts {
+            return Ok(loaded);
+        }
+        ensure!(
+            self.usage.is_none(),
+            "expert usage {} ({} layers, {} experts) does not match model ({layers} layers, {experts} experts)",
+            path.display(),
+            loaded.layers,
+            loaded.experts,
+        );
+        eprintln!(
+            "expert cache (GGUF): ignoring {} ({} layers, {} experts; model has {layers} layers, {experts} experts)",
+            path.display(),
+            loaded.layers,
+            loaded.experts,
+        );
+        Ok(UsageRanking::uniform(layers, experts))
+    }
+
+    /// Allocate after validating the ranking, or take ownership of a slab
+    /// already allocated by a loader that probes the device's memory ceiling.
+    pub(crate) fn build(
+        self,
+        store: GgufExpertStore,
+        memory_limit: Option<u64>,
+        top_k: usize,
+        allocate: impl FnOnce(&GgufExpertStore) -> Result<ExpertCache>,
+    ) -> Result<ExpertCache> {
+        if GgufExpertStore::resolve_nocache(memory_limit) {
+            store.set_nocache(true)?;
+        }
+        let ranking = self.ranking(store.layers(), store.experts())?;
+        let adapt = std::env::var("LILY_EXPERT_ADAPT").map_or(true, |v| v != "0");
+        let half_life = std::env::var("LILY_EXPERT_HALF_LIFE")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(LiveUsage::HALF_LIFE_TOKENS);
+        let lru_share = std::env::var("LILY_EXPERT_LRU_SHARE")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok());
+        let mut cache = allocate(&store)?;
+        cache.fill_and_serve_gguf(
+            store,
+            &ranking,
+            top_k,
+            lru_share,
+            half_life,
+            adapt,
+            self.usage_out,
+        )?;
+        Ok(cache)
+    }
+
+    /// Gemma and Inkling use the same fused gate/up layout and can allocate
+    /// directly from the planned split. Keep their placement logs comparable.
+    pub(crate) fn build_fused(
+        self,
+        ctx: &MetalContext,
+        store: GgufExpertStore,
+        memory_limit: Option<u64>,
+        top_k: usize,
+        slots: &[usize],
+        name: &str,
+    ) -> Result<ExpertCache> {
+        let slab_bytes = store.slab_bytes(slots);
+        let total = store.layers() * store.experts();
+        let cache = self.build(store, memory_limit, top_k, |store| {
+            ExpertCache::new_gguf(ctx, store, slots)
+        })?;
+        let chosen = cache.n_slots();
+        eprintln!(
+            "{name} expert cache: {chosen}/{total} slots ({:.1}% resident, {:.2} GiB slab)",
+            100.0 * chosen as f64 / total.max(1) as f64,
+            slab_bytes as f64 / (1u64 << 30) as f64,
+        );
+        Ok(cache)
+    }
 }
 
 fn new_link(ctx: &MetalContext) -> Result<Rc<ExpertCacheLink>> {

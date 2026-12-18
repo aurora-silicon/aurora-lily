@@ -1111,7 +1111,7 @@ impl<M: LanguageModel> Engine<M> {
         )?;
         check_memory_options(
             model.kv_format(),
-            model.expert_cache_stats().is_some(),
+            model.uses_single_session_expert_plan(),
             options.cache_bytes,
             options.max_batch,
             model.cache_budget_floor(),
@@ -1213,7 +1213,7 @@ impl<M: LanguageModel> Engine<M> {
                 Some(table) if options.ngram_lock => table.bytes(),
                 _ => 0,
             },
-            expert_cache: model.expert_cache_stats().is_some(),
+            expert_cache: model.uses_single_session_expert_plan(),
         });
         match &decision {
             pin::PinDecision::Pin => eprintln!(
