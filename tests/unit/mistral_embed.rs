@@ -115,7 +115,7 @@ fn patchify_layout_and_padding() {
 
 #[test]
 fn base64_roundtrip_f32() {
-    let vals = [0.0f32, 1.0, -0.123456, 3.1415927, -42.5];
+    let vals = [0.0f32, 1.0, -0.123456, std::f32::consts::PI, -42.5];
     let encoded = encode_base64(bytemuck::cast_slice(&vals));
     let decoded = decode_base64(&encoded).unwrap();
     assert_eq!(decoded, bytemuck::cast_slice::<f32, u8>(&vals));

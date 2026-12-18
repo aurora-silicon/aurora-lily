@@ -34,7 +34,10 @@ Two things to know before trusting a green run:
 
 Run one backend at a time on a machine that can load its checkpoint.
 The session case exercises interrupted prefill, growth, forks, decode
-and disk restore where available. The speculation case also needs a
+and disk restore where available. For rotation-capable loads it also
+checks two interleaved sampled streams against serial runs. The
+[engine matrix](tools/README.md#benchengine_matrixpy) can drive both
+cases and interleaved performance comparisons. The speculation case needs a
 drafter supporting at least two proposals. It checks rollback at each
 acceptance boundary and seeded replay. An explicitly selected case fails
 if the checkpoint or required capability is missing.

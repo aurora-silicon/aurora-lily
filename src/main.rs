@@ -77,7 +77,8 @@ struct Cli {
     max_seq: usize,
 
     /// GPU memory for cached sessions (KV caches and recurrent checkpoints),
-    /// e.g. `24G`. Default: what the device's recommended working set leaves
+    /// e.g. `24G`. Defaults to what the working set (capped on Linux by
+    /// the live Vulkan budget when available) leaves
     /// after the weights, the paged n-gram table (32 GB of page cache with
     /// `--ngram-table paged`) and 8 GiB of headroom for other applications,
     /// but at least 5 GiB with q8 K/V caches (8 GiB with bf16); with the
@@ -382,8 +383,9 @@ struct Cli {
 
     /// Maximum active requests (default 4, up to 4). Use 1 for serial
     /// service. Qwen4 can share GPU steps. Its expert-cache plan refuses
-    /// values above 1. Qwen3.6 can rotate single-session turns with
-    /// LILY_SESSION_RR=1 when the cache budget permits.
+    /// values above 1. LILY_SESSION_RR=1 enables rotation when memory
+    /// permits on Qwen3.6 and on resident Gemma 4 and Inkling 2 loads
+    /// without a drafter.
     #[arg(long)]
     max_batch: Option<usize>,
 

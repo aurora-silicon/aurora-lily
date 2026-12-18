@@ -1400,3 +1400,29 @@ tokens, three interleaved repeats, 256 greedy tokens of new text, and
 cache gives back. It needs the `tokenizers` package (`uv venv tools/.venv;
 uv pip install --python tools/.venv/bin/python tokenizers`). The README's
 table comes from it.
+
+## Offline Vulkan GEMV calibration
+
+On Linux, a release unit-test binary can measure single-activation Q4_K
+and Q5_K projections. Run it on an idle GPU with the usual thermal
+controls. The test exercises four matrix shapes per format, including
+a large vocabulary projection. It uses synthetic data and needs no model.
+
+```sh
+LILY_TUNE_OUT="$PWD/gemv.json" cargo test --release --locked --lib -- \
+  --ignored --exact --test-threads=1 --nocapture kernels::glm53::tests::gemv_autotune
+export LILY_GEMV_PROFILE="$PWD/gemv.json"
+```
+
+The calibration warms both kernels and alternates their order over
+eight pairs. It drops shapes whose output bits differ. A variant must
+win six pairs and beat the other median by a factor above 1.05. The
+profile stores the measurements and a fingerprint of the GPU, Vulkan
+driver, pipeline cache UUID and compiled kernels. A context reads this
+file once and precomputes the choices. Unmeasured shapes, ties, invalid
+profiles, custom layouts, grouped dispatches and G16 retain their usual
+selection. Unset `LILY_GEMV_PROFILE` to disable all overrides.
+
+These timings select candidates for a device. Confirm a serving benefit
+separately with the [engine matrix](../tools/README.md#benchengine_matrixpy)
+and the same checkpoint, machine and workload on both sides.

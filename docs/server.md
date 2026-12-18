@@ -346,7 +346,9 @@ speculative decoding. The Qwen4 expert-cache plan reserves one session
 and rejects an explicit `--max-batch` above 1. Gemma and Inkling also
 report expert-cache activity, with their own memory and session limits.
 
-Qwen3.6 serves one request at a time by default. Set `LILY_SESSION_RR=1`
+Qwen3.6, Gemma 4 and Inkling 2 serve one request at a time by default.
+Gemma and Inkling support rotation on resident loads without a drafter.
+Qwen3.6 can also rotate speculative requests. Set `LILY_SESSION_RR=1`
 to let active requests take turns on the GPU, each using its own sampler
 and the ordinary single-session decode path. A turn targets 12 tokens,
 or eight between prefill chunks. Speculation finishes its current verifier
@@ -359,6 +361,14 @@ sessions cannot fit, or the load was fitted with `--memory-limit-gb`,
 it stays serial. Lowering `--max-seq` can make room for additional sessions.
 
 ## Memory
+
+At startup the server reports resident, scratch and paged bytes, the
+effective working set, the cache budget and an estimate of a full
+session. On Linux the working set uses the smaller of heap size and
+the live Vulkan budget when available. The estimate includes checkpoints
+when the backend supplies a session cost. Otherwise it uses bytes per
+token times the context length. A cache floor or explicit cache size
+cannot by itself admit another rotating session beyond the working set.
 
 The session cache keeps recent conversations' state in GPU memory and
 spills the rest to the disk tier (`--disk-cache-bytes`). The defaults:
