@@ -44,6 +44,9 @@ pub const DRM_ANE_CHIP_H17: u32 = 17;
 
 pub const DRM_ANE_TILE_COUNT: usize = 0x20;
 pub const DRM_ANE_H16_SURFACES: usize = 4;
+pub const DRM_ANE_H16_SURFACES_MAX: usize = 16;
+pub const DRM_ANE_H16_SURFACES_EXT: usize =
+    DRM_ANE_H16_SURFACES_MAX - DRM_ANE_H16_SURFACES;
 
 pub const DRM_ANE_H16_SECTION_GENERIC: u32 = 1;
 pub const DRM_ANE_H16_SECTION_OPERATION: u32 = 2;
@@ -60,6 +63,12 @@ pub const DRM_ANE_H16_RESOURCE_KERNEL: u32 = 1007;
 pub const SURFACE_DIR_INPUT: u32 = 1;
 pub const SURFACE_DIR_OUTPUT: u32 = 2;
 
+/// `DrmAneH16Load::flags` bit: allow engine-reported surface/output counts (> 4).
+pub const DRM_ANE_H16_LOAD_SURFACES: u32 = 1 << 0;
+/// `DrmAneH16Load::flags` bit: bind caller-supplied session-scoped `dma-buf`
+/// surfaces (`DRM_ANE_CAP_H16_EXTERNAL_SURFACES`).
+pub const DRM_ANE_H16_LOAD_EXTERNAL_SURFACES: u32 = 1 << 1;
+
 /// Run `H16_EXEC` in place on the program's mapped surfaces with no host copy.
 pub const DRM_ANE_H16_EXEC_IN_PLACE: u32 = 1 << 0;
 /// Return an output `sync_file` fd from `DRM_IOCTL_ANE_H16_EXEC_SYNC`.
@@ -70,6 +79,13 @@ pub const DRM_ANE_SUBMIT_SYNC_OUT_FENCE: u32 = 1 << 0;
 /// `DrmAneGetCaps::cap_flags` bit: ABI v3 kernel frees the imported HWX
 /// replay snapshot before `DRM_IOCTL_ANE_H16_LOAD` returns.
 pub const DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT: u64 = 1 << 0;
+/// `DrmAneGetCaps::cap_flags` bit: ABI v3 kernel supports
+/// `DRM_IOCTL_ANE_H16_SURFACE_CREATE` and binding external session-scoped
+/// `dma-buf` surfaces in `DRM_IOCTL_ANE_H16_LOAD`.
+pub const DRM_ANE_CAP_H16_EXTERNAL_SURFACES: u64 = 1 << 1;
+
+/// Alignment granularity of H16/H17 DART-mapped surfaces (16 KiB).
+pub const H16_SURFACE_ALIGN: usize = 16384;
 
 /// Per-program 2 MiB `EXPP` process pool reserved by H16/H17 firmware at
 /// `CREATE` and freed at `TERMINATE` (`drivers/accel/ane/ane_h16_program.c`).
@@ -97,6 +113,7 @@ const CMD_H16_EXEC: u64 = 0x08;
 const CMD_H16_EXPORT_DMABUF: u64 = 0x09;
 const CMD_H16_EXEC_SYNC: u64 = 0x0a;
 const CMD_SUBMIT_SYNC: u64 = 0x0b;
+const CMD_H16_SURFACE_CREATE: u64 = 0x0c;
 
 const fn ioc(dir: u64, ty: u64, nr: u64, size: usize) -> u64 {
     (dir << 30) | ((size as u64) << 16) | (ty << 8) | nr
@@ -174,9 +191,23 @@ pub struct DrmAneH16Load {
     pub section_count: u32,
     pub flags: u32,
     pub surface_count: u32,
-    pub pad: u32,
+    pub bank_count: u8,
+    pub reserved: [u8; 3],
     pub surface_size: [u64; DRM_ANE_H16_SURFACES],
     pub surface_direction: [u32; DRM_ANE_H16_SURFACES],
+    pub ext_surface_size: [u64; DRM_ANE_H16_SURFACES_EXT],
+    pub ext_surface_direction: [u32; DRM_ANE_H16_SURFACES_EXT],
+    pub external_surfaces_ptr: u64,
+    pub external_surface_count: u32,
+    pub external_pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DrmAneH16SurfaceCreate {
+    pub size: u64,
+    pub flags: u32,
+    pub fd: i32,
 }
 
 #[repr(C)]
@@ -250,7 +281,12 @@ const _: () = {
     assert!(size_of::<DrmAneBoInit>() == 24);
     assert!(size_of::<DrmAneBoFree>() == 8);
     assert!(size_of::<DrmAneH16Section>() == 16);
-    assert!(size_of::<DrmAneH16Load>() == 88);
+    assert!(size_of::<DrmAneH16Load>() == 248);
+    assert!(std::mem::offset_of!(DrmAneH16Load, ext_surface_size) == 88);
+    assert!(std::mem::offset_of!(DrmAneH16Load, external_surfaces_ptr) == 232);
+    assert!(std::mem::offset_of!(DrmAneH16Load, external_surface_count) == 240);
+    assert!(std::mem::offset_of!(DrmAneH16Load, external_pad) == 244);
+    assert!(size_of::<DrmAneH16SurfaceCreate>() == 16);
     assert!(size_of::<DrmAneH16Buffer>() == 16);
     assert!(size_of::<DrmAneH16Exec>() == 16);
     assert!(size_of::<DrmAneH16ExportDmabuf>() == 16);
@@ -280,6 +316,16 @@ const IOCTL_ANE_BO_FREE: u64 = drm_ioc(IOC_RW, CMD_BO_FREE, size_of::<DrmAneBoFr
 const IOCTL_ANE_SUBMIT: u64 = drm_ioc(IOC_RW, CMD_SUBMIT, size_of::<DrmAneSubmit>());
 const IOCTL_ANE_H16_LOAD: u64 =
     drm_ioc(IOC_RW, CMD_H16_LOAD, size_of::<DrmAneH16Load>());
+const IOCTL_ANE_H16_LOAD_LEGACY: u64 = drm_ioc(
+    IOC_RW,
+    CMD_H16_LOAD,
+    std::mem::offset_of!(DrmAneH16Load, external_surfaces_ptr),
+);
+const IOCTL_ANE_H16_LOAD_V1: u64 = drm_ioc(
+    IOC_RW,
+    CMD_H16_LOAD,
+    std::mem::offset_of!(DrmAneH16Load, ext_surface_size),
+);
 const IOCTL_ANE_H16_EXEC: u64 =
     drm_ioc(IOC_WRITE, CMD_H16_EXEC, size_of::<DrmAneH16Exec>());
 const IOCTL_ANE_H16_EXPORT_DMABUF: u64 =
@@ -288,6 +334,8 @@ const IOCTL_ANE_H16_EXEC_SYNC: u64 =
     drm_ioc(IOC_RW, CMD_H16_EXEC_SYNC, size_of::<DrmAneH16ExecSync>());
 const IOCTL_ANE_SUBMIT_SYNC: u64 =
     drm_ioc(IOC_RW, CMD_SUBMIT_SYNC, size_of::<DrmAneSubmitSync>());
+const IOCTL_ANE_H16_SURFACE_CREATE: u64 =
+    drm_ioc(IOC_RW, CMD_H16_SURFACE_CREATE, size_of::<DrmAneH16SurfaceCreate>());
 
 fn ioctl_ptr<T>(fd: i32, req: u64, arg: &mut T) -> Result<()> {
     // SAFETY: `fd` is an open accel node and `arg` matches the kernel UAPI struct for `req`.
@@ -390,6 +438,14 @@ impl AneDeviceInfo {
     pub fn drops_h16_replay_snapshot(&self) -> bool {
         self.abi_version == DRM_ANE_ABI_V3
             && (self.cap_flags & DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT) != 0
+    }
+
+    /// Whether this ABI v3 node advertises `DRM_ANE_CAP_H16_EXTERNAL_SURFACES`,
+    /// supporting `DRM_IOCTL_ANE_H16_SURFACE_CREATE` and binding external
+    /// session-scoped `dma-buf` surfaces in `DRM_IOCTL_ANE_H16_LOAD`.
+    pub fn supports_h16_external_surfaces(&self) -> bool {
+        self.abi_version == DRM_ANE_ABI_V3
+            && (self.cap_flags & DRM_ANE_CAP_H16_EXTERNAL_SURFACES) != 0
     }
 
     /// Whether this node supports ABI v1 GEM PRIME dma-buf sharing and fenced submission
@@ -1052,6 +1108,139 @@ impl Drop for AneSurfaceMapping {
     }
 }
 
+/// Extracts the declared `__FVMLIB` surface descriptors from an `.hwx`
+/// container in segment order (matching `DRM_IOCTL_ANE_H16_LOAD` surface
+/// indices).
+pub fn hwx_surface_descs(hwx: &[u8]) -> Result<Vec<AneSurfaceDesc>> {
+    ensure!(hwx.len() >= 32, "HWX too small ({} < 32 bytes)", hwx.len());
+    let ncmds = read_u32_le(hwx, 0x10)?;
+    let sizeofcmds = read_u32_le(hwx, 0x14)? as usize;
+    let cmd_end = 32usize
+        .checked_add(sizeofcmds)
+        .ok_or_else(|| anyhow!("HWX sizeofcmds overflow"))?;
+    ensure!(cmd_end <= hwx.len(), "HWX load commands exceed file length");
+
+    let mut surfaces = Vec::new();
+    let mut cursor = 32usize;
+    for ci in 0..ncmds {
+        ensure!(cursor + 8 <= cmd_end, "truncated HWX load command {ci}");
+        let cmd = read_u32_le(hwx, cursor)?;
+        let cmdsize = read_u32_le(hwx, cursor + 4)? as usize;
+        ensure!(
+            cmdsize >= 8 && cursor.checked_add(cmdsize).is_some_and(|e| e <= cmd_end),
+            "invalid cmdsize {cmdsize} at {cursor:#x}"
+        );
+        if cmd == HWX_LC_SEGMENT_64 {
+            ensure!(cmdsize >= 72, "LC_SEGMENT_64 cmdsize {cmdsize} < 72");
+            let segname = read_fixed_ascii(hwx, cursor + 8, 16)?;
+            if segname == "__FVMLIB" {
+                let vmsize = usize::try_from(read_u64_le(hwx, cursor + 0x20)?)
+                    .context("HWX surface vmsize exceeds usize")?;
+                let direction = read_u32_le(hwx, cursor + 0x3c)?;
+                let nsects = read_u32_le(hwx, cursor + 0x40)? as usize;
+                let expected = 72usize
+                    .checked_add(
+                        nsects
+                            .checked_mul(80)
+                            .ok_or_else(|| anyhow!("section count overflow"))?,
+                    )
+                    .ok_or_else(|| anyhow!("segment size overflow"))?;
+                ensure!(cmdsize == expected, "segment {segname:?} cmdsize mismatch");
+                ensure!(
+                    nsects == 1,
+                    "HWX __FVMLIB segment has {nsects} sections, expected 1"
+                );
+                let index = surfaces.len();
+                surfaces.push(AneSurfaceDesc { index, size: vmsize, direction });
+            }
+        }
+        cursor += cmdsize;
+    }
+    ensure!(
+        !surfaces.is_empty() && surfaces.len() <= DRM_ANE_H16_SURFACES_MAX,
+        "HWX surface count {} outside 1..={DRM_ANE_H16_SURFACES_MAX}",
+        surfaces.len()
+    );
+    Ok(surfaces)
+}
+
+/// A standalone session-scoped, DART-mapped H16/H17 ANE `dma-buf` surface
+/// allocated via `DRM_IOCTL_ANE_H16_SURFACE_CREATE` and shareable across
+/// multiple [`AneH16Program`] instances via `DRM_ANE_H16_LOAD_EXTERNAL_SURFACES`.
+pub struct AneH16SharedSurface {
+    fd: OwnedFd,
+    byte_len: usize,
+}
+
+impl AneH16SharedSurface {
+    /// Allocates a standalone 16 KiB-aligned H16/H17 ANE `dma-buf` surface on
+    /// `dev_path` with `DRM_CLOEXEC | DRM_RDWR` (permitting both Borealis
+    /// device-memory import and binding as an ANE program input or output).
+    pub fn create(dev_path: &Path, size: usize) -> Result<Self> {
+        ensure!(size > 0, "ANE shared surface size must be non-zero");
+        let info = probe_device(dev_path)?.ok_or_else(|| {
+            anyhow!("{} is not an ANE accel node", dev_path.display())
+        })?;
+        ensure!(
+            info.supports_h16_external_surfaces(),
+            "{} does not advertise DRM_ANE_CAP_H16_EXTERNAL_SURFACES",
+            dev_path.display()
+        );
+        let byte_len = size
+            .checked_next_multiple_of(H16_SURFACE_ALIGN)
+            .ok_or_else(|| anyhow!("ANE shared surface size {size} overflow"))?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dev_path)
+            .with_context(|| format!("opening {}", dev_path.display()))?;
+        let mut args = DrmAneH16SurfaceCreate {
+            size: u64::try_from(byte_len)?,
+            flags: DRM_CLOEXEC | DRM_RDWR,
+            fd: -1,
+        };
+        ioctl_ptr(file.as_raw_fd(), IOCTL_ANE_H16_SURFACE_CREATE, &mut args)
+            .with_context(|| {
+                format!(
+                    "DRM_IOCTL_ANE_H16_SURFACE_CREATE ({byte_len} bytes) on {}",
+                    dev_path.display()
+                )
+            })?;
+        ensure!(args.fd >= 0, "H16_SURFACE_CREATE returned invalid fd {}", args.fd);
+        // SAFETY: the kernel created a new open dma-buf fd owned by this process;
+        // wrap it before size validation so early returns still close the fd.
+        let fd = unsafe { OwnedFd::from_raw_fd(args.fd) };
+        let actual_len = usize::try_from(args.size)?;
+        ensure!(
+            actual_len >= byte_len && actual_len.is_multiple_of(H16_SURFACE_ALIGN),
+            "H16_SURFACE_CREATE returned invalid size {actual_len} (requested {byte_len})"
+        );
+        Ok(Self { fd, byte_len: actual_len })
+    }
+
+    /// 16 KiB-aligned byte length of this shared surface.
+    pub fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    /// Raw file descriptor for passing in `DrmAneH16Load::external_surfaces_ptr`.
+    pub fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    /// Duplicates the `dma-buf` fd with `O_CLOEXEC` so Borealis Vulkan import
+    /// can take ownership of its own fd without consuming the pool's handle.
+    pub fn dup_dmabuf_fd(&self) -> Result<OwnedFd> {
+        dup_fd_cloexec(&self.fd)
+    }
+}
+
+impl AsRawFd for AneH16SharedSurface {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+
 /// Kernel-side resident memory held by a loaded H16/H17 `.hwx` program in bytes.
 ///
 /// Mirrors `ane_h16_load_plan_create` + `h16_program_map` + firmware `EXPP`
@@ -1061,15 +1250,21 @@ impl Drop for AneSurfaceMapping {
 /// `TEXT_PROPERTIES`), reserves one 2 MiB `EXPP` process pool
 /// ([`H16_EXPP_POOL_BYTES`]), and retains the authenticated HWX replay
 /// snapshot (`p->snapshot`) when `retain_snapshot` is true (drivers without
-/// [`DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT`]). Callers that export surfaces as
-/// `dma-buf`s and import them into Vulkan subtract the imported surface
-/// `reserved_bytes` to avoid double counting with `ctx.current_allocated()`.
-pub fn hwx_kernel_resident_bytes_for(
+/// [`DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT`]).
+///
+/// When `external_surface_fds` is `Some(fds)`, any `__FVMLIB` surface slot `i`
+/// with `fds[i] >= 0` is excluded because its pages are owned by the external
+/// `dma-buf` surface rather than allocated by `H16_LOAD`. Callers that export
+/// program-owned surfaces as `dma-buf`s and import them into Vulkan subtract
+/// the imported surface `reserved_bytes` to avoid double counting with
+/// `ctx.current_allocated()`.
+pub fn hwx_kernel_resident_bytes_with_options(
     hwx: &[u8],
     sections: &HwxSections,
     retain_snapshot: bool,
+    external_surface_fds: Option<&[i32]>,
 ) -> Result<usize> {
-    const ANE_PAGE: usize = 16384;
+    const ANE_PAGE: usize = H16_SURFACE_ALIGN;
     ensure!(hwx.len() >= 32, "HWX too small ({} < 32 bytes)", hwx.len());
     let ncmds = read_u32_le(hwx, 0x10)?;
     let sizeofcmds = read_u32_le(hwx, 0x14)? as usize;
@@ -1085,6 +1280,7 @@ pub fn hwx_kernel_resident_bytes_for(
     } else {
         0
     };
+    let mut fvmlib_idx = 0usize;
     let mut cursor = 32usize;
     for ci in 0..ncmds {
         ensure!(cursor + 8 <= cmd_end, "truncated HWX load command {ci}");
@@ -1099,8 +1295,19 @@ pub fn hwx_kernel_resident_bytes_for(
             let segname = read_fixed_ascii(hwx, cursor + 8, 16)?;
             let vmsize = usize::try_from(read_u64_le(hwx, cursor + 0x20)?)
                 .context("HWX segment vmsize exceeds usize")?;
-            // The kernel HWX parser skips the unmapped `__PAGEZERO` guard.
-            if vmsize > 0 && segname != "__PAGEZERO" {
+            let is_external_surface = if segname == "__FVMLIB" {
+                let idx = fvmlib_idx;
+                fvmlib_idx += 1;
+                external_surface_fds
+                    .and_then(|fds| fds.get(idx))
+                    .copied()
+                    .is_some_and(|fd| fd >= 0)
+            } else {
+                false
+            };
+            // The kernel HWX parser skips the unmapped `__PAGEZERO` guard, and
+            // externally bound surfaces are owned by their standalone `dma-buf`.
+            if vmsize > 0 && segname != "__PAGEZERO" && !is_external_surface {
                 let alloc = vmsize
                     .checked_next_multiple_of(ANE_PAGE)
                     .ok_or_else(|| anyhow!("HWX segment allocation overflow"))?;
@@ -1110,6 +1317,13 @@ pub fn hwx_kernel_resident_bytes_for(
             }
         }
         cursor += cmdsize;
+    }
+    if let Some(fds) = external_surface_fds {
+        ensure!(
+            fds.len() == fvmlib_idx,
+            "external_surface_fds length {} != HWX surface count {fvmlib_idx}",
+            fds.len()
+        );
     }
     for aux in [
         sections.generic.len(),
@@ -1131,11 +1345,59 @@ pub fn hwx_kernel_resident_bytes_for(
     Ok(total)
 }
 
+/// Kernel-side resident memory held by a loaded H16/H17 `.hwx` program in bytes
+/// when all surfaces are kernel-allocated by `H16_LOAD`.
+pub fn hwx_kernel_resident_bytes_for(
+    hwx: &[u8],
+    sections: &HwxSections,
+    retain_snapshot: bool,
+) -> Result<usize> {
+    hwx_kernel_resident_bytes_with_options(hwx, sections, retain_snapshot, None)
+}
+
 /// Conservative kernel-side resident memory for drivers without
 /// [`DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT`] that retain the HWX replay snapshot
 /// alongside mapped segments, aux sections, and the 2 MiB `EXPP` pool.
 pub fn hwx_kernel_resident_bytes(hwx: &[u8], sections: &HwxSections) -> Result<usize> {
     hwx_kernel_resident_bytes_for(hwx, sections, true)
+}
+
+/// Returns whether a program's surface set requires `DRM_ANE_H16_LOAD_SURFACES`
+/// (more than 4 surfaces or more than 1 output surface).
+fn needs_extended_load_surfaces(surfaces: &[AneSurfaceDesc]) -> bool {
+    let outputs = surfaces.iter().filter(|s| s.is_output()).count();
+    surfaces.len() > DRM_ANE_H16_SURFACES || outputs > 1
+}
+
+/// Decodes kernel-reported surface descriptors from `DrmAneH16Load`, reading
+/// `ext_surface_size` / `ext_surface_direction` for slots 4..16 when
+/// `DRM_ANE_H16_LOAD_SURFACES` (`extended`) is set.
+fn decode_h16_load_surfaces(
+    args: &DrmAneH16Load,
+    extended: bool,
+) -> Result<Vec<AneSurfaceDesc>> {
+    let max_surfaces =
+        if extended { DRM_ANE_H16_SURFACES_MAX } else { DRM_ANE_H16_SURFACES };
+    let count = args.surface_count as usize;
+    ensure!(
+        count > 0 && count <= max_surfaces,
+        "H16_LOAD returned invalid surface_count {count} (max {max_surfaces})"
+    );
+    let mut surfaces = Vec::with_capacity(count);
+    for i in 0..count {
+        let (size, direction) = if i < DRM_ANE_H16_SURFACES {
+            (args.surface_size[i], args.surface_direction[i])
+        } else {
+            let ext_idx = i - DRM_ANE_H16_SURFACES;
+            (args.ext_surface_size[ext_idx], args.ext_surface_direction[ext_idx])
+        };
+        surfaces.push(AneSurfaceDesc {
+            index: i,
+            size: usize::try_from(size)?,
+            direction,
+        });
+    }
+    Ok(surfaces)
 }
 
 /// A loaded ABI v3 ANE program bound to one open `/dev/accel/accel*` file descriptor.
@@ -1145,6 +1407,7 @@ pub struct AneH16Program {
     file: File,
     info: AneDeviceInfo,
     surfaces: Vec<AneSurfaceDesc>,
+    external_surfaces_bound: bool,
     kernel_resident_bytes: usize,
     mapped_mask: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
@@ -1156,6 +1419,25 @@ impl AneH16Program {
         dev_path: &Path,
         hwx: &[u8],
         sections: Option<&HwxSections>,
+    ) -> Result<Self> {
+        Self::load_with_external_surfaces(dev_path, hwx, sections, None)
+    }
+
+    /// Opens `dev_path`, validates ABI v3, and loads `hwx`, optionally binding
+    /// caller-supplied session-scoped ANE `dma-buf` surfaces (`-1` selects a
+    /// kernel-allocated slot).
+    ///
+    /// When `external_surface_fds` is `None`, encodes the pre-external-surface
+    /// ioctl size (88 bytes on DRM minor < 3, 232 bytes on minor >= 3) so older
+    /// kernels without `DRM_ANE_CAP_H16_EXTERNAL_SURFACES` never hit a struct
+    /// size mismatch. When `Some(fds)` is passed, requires
+    /// `DRM_ANE_CAP_H16_EXTERNAL_SURFACES` and uses the full 248-byte
+    /// `DRM_IOCTL_ANE_H16_LOAD` encoding with `DRM_ANE_H16_LOAD_EXTERNAL_SURFACES`.
+    pub fn load_with_external_surfaces(
+        dev_path: &Path,
+        hwx: &[u8],
+        sections: Option<&HwxSections>,
+        external_surface_fds: Option<&[i32]>,
     ) -> Result<Self> {
         let info = probe_device(dev_path)?.ok_or_else(|| {
             anyhow!("{} is not an ANE accel node", dev_path.display())
@@ -1174,6 +1456,17 @@ impl AneH16Program {
             dev_path.display(),
             info.chip_family
         );
+        if let Some(fds) = external_surface_fds {
+            ensure!(
+                info.supports_h16_external_surfaces(),
+                "{} does not advertise DRM_ANE_CAP_H16_EXTERNAL_SURFACES",
+                dev_path.display()
+            );
+            ensure!(
+                !fds.is_empty(),
+                "external_surface_fds must be non-empty when binding external surfaces"
+            );
+        }
         let derived;
         let sec = match sections {
             Some(s) => s,
@@ -1212,38 +1505,48 @@ impl AneH16Program {
             },
         ];
 
+        let hwx_surfaces = hwx_surface_descs(hwx)?;
+        let use_extended_surfaces =
+            info.drm_minor >= 3 && needs_extended_load_surfaces(&hwx_surfaces);
+
         let mut args = DrmAneH16Load {
             hwx_ptr: hwx.as_ptr() as u64,
             hwx_size: hwx.len() as u64,
             sections_ptr: section_descs.as_ptr() as u64,
             section_count: DRM_ANE_H16_SECTIONS,
+            flags: if use_extended_surfaces { DRM_ANE_H16_LOAD_SURFACES } else { 0 },
             ..DrmAneH16Load::default()
         };
-        ioctl_ptr(file.as_raw_fd(), IOCTL_ANE_H16_LOAD, &mut args).with_context(
-            || format!("DRM_IOCTL_ANE_H16_LOAD on {}", dev_path.display()),
+        let ioctl_req = if let Some(fds) = external_surface_fds {
+            args.flags |= DRM_ANE_H16_LOAD_EXTERNAL_SURFACES;
+            args.external_surfaces_ptr = fds.as_ptr() as u64;
+            args.external_surface_count = u32::try_from(fds.len())?;
+            IOCTL_ANE_H16_LOAD
+        } else if info.drm_minor < 3 {
+            IOCTL_ANE_H16_LOAD_V1
+        } else {
+            IOCTL_ANE_H16_LOAD_LEGACY
+        };
+        ioctl_ptr(file.as_raw_fd(), ioctl_req, &mut args).with_context(|| {
+            format!("DRM_IOCTL_ANE_H16_LOAD on {}", dev_path.display())
+        })?;
+
+        let surfaces = decode_h16_load_surfaces(&args, use_extended_surfaces)?;
+
+        let external_surfaces_bound =
+            external_surface_fds.is_some_and(|fds| fds.iter().any(|&fd| fd >= 0));
+        let kernel_resident_bytes = hwx_kernel_resident_bytes_with_options(
+            hwx,
+            sec,
+            !info.drops_h16_replay_snapshot(),
+            external_surface_fds,
         )?;
-
-        let count = args.surface_count as usize;
-        ensure!(
-            count > 0 && count <= DRM_ANE_H16_SURFACES,
-            "H16_LOAD returned invalid surface_count {count}"
-        );
-        let mut surfaces = Vec::with_capacity(count);
-        for i in 0..count {
-            surfaces.push(AneSurfaceDesc {
-                index: i,
-                size: usize::try_from(args.surface_size[i])?,
-                direction: args.surface_direction[i],
-            });
-        }
-
-        let kernel_resident_bytes =
-            hwx_kernel_resident_bytes_for(hwx, sec, !info.drops_h16_replay_snapshot())?;
 
         Ok(Self {
             file,
             info,
             surfaces,
+            external_surfaces_bound,
             kernel_resident_bytes,
             mapped_mask: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
@@ -1257,9 +1560,16 @@ impl AneH16Program {
         &self.surfaces
     }
 
+    /// Whether one or more surfaces of this program are bound to external
+    /// session-scoped `dma-buf` surfaces rather than allocated by `H16_LOAD`.
+    pub fn has_external_surfaces(&self) -> bool {
+        self.external_surfaces_bound
+    }
+
     /// Total kernel-side resident bytes held by this loaded program (16 KiB-aligned
-    /// mapped segments + aux sections + 2 MiB `EXPP` pool, plus the HWX replay
-    /// snapshot when `DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT` is not advertised).
+    /// program-owned segments + aux sections + 2 MiB `EXPP` pool, plus the HWX
+    /// replay snapshot when `DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT` is not
+    /// advertised; excludes externally bound surfaces owned by a shared pool).
     pub fn kernel_resident_bytes(&self) -> usize {
         self.kernel_resident_bytes
     }

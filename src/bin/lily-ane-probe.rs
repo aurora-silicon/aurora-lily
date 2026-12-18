@@ -254,7 +254,7 @@ mod linux {
         } else {
             for d in &devs {
                 println!(
-                    "{}: driver={} v{}.{} abi=v{} chip={} in_place={} dmabuf_sync={} drops_snapshot={} wedged={:?} ({})",
+                    "{}: driver={} v{}.{} abi=v{} chip={} in_place={} dmabuf_sync={} drops_snapshot={} ext_surfaces={} wedged={:?} ({})",
                     d.path.display(),
                     d.driver_name,
                     d.drm_major,
@@ -264,6 +264,7 @@ mod linux {
                     d.supports_h16_in_place(),
                     d.supports_h16_dmabuf_sync() || d.supports_v1_dmabuf_sync(),
                     d.drops_h16_replay_snapshot(),
+                    d.supports_h16_external_surfaces(),
                     d.wedged,
                     d.driver_desc,
                 );

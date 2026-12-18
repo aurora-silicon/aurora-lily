@@ -24,6 +24,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -33,14 +34,15 @@ use half::f16;
 use rayon::prelude::*;
 
 use crate::ane::{
-    AneH16Program, AneSurfaceMapping, DRM_ANE_ABI_V3, dup_fd_cloexec, probe_devices,
-    sync_file_is_signaled, sync_file_wait_and_check,
+    AneH16Program, AneH16SharedSurface, AneSurfaceMapping, DRM_ANE_ABI_V3,
+    dup_fd_cloexec, hwx_surface_descs, probe_devices, sync_file_is_signaled,
+    sync_file_wait_and_check,
 };
 use crate::ane_hwx::{
     AneTarget, WeightMatrix, compile_geglu_ffn, compile_gelu_mlp, compile_linear_fp16,
     compile_linear_int4, compile_linear_int8, compile_swiglu_ffn,
     quantize_weights_per_channel_int4, quantize_weights_per_channel_int8,
-    surface_row_stride,
+    surface_alloc_bytes, surface_row_stride,
 };
 use crate::gguf::Gguf;
 use crate::kernels::ane as ane_k;
@@ -160,21 +162,29 @@ pub fn resolve_prefill_config(
     resolve_prefill_config_with_default(prefill, mixer, auto_supported, AneQuant::Int4)
 }
 
-/// Conservative pre-compile estimate of total physical ANE resident bytes
-/// (input/output surfaces, mapped `__KERN_0` weights, aux buffers, 2 MiB `EXPP`
-/// pool, and the retained `.hwx` replay snapshot when `retain_snapshot` is true
-/// on kernels without `DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT`) for a single linear
-/// projection `[out_c, in_c]` at spatial width `chunk_m`.
-pub fn estimate_linear_resident_bytes_with_snapshot(
+/// Conservative pre-compile estimate of total physical ANE resident bytes for a
+/// single linear projection `[out_c, in_c]` at spatial width `chunk_m`.
+///
+/// Includes mapped `__KERN_0` weights, aux buffers, 2 MiB `EXPP` pool, the
+/// retained `.hwx` replay snapshot when `retain_snapshot` is true (kernels
+/// without `DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT`), and program-owned I/O
+/// surfaces when `include_surfaces` is true (omit when binding shared external
+/// surfaces owned by a pool).
+pub fn estimate_linear_resident_bytes_for(
     quant: AneQuant,
     in_c: usize,
     out_c: usize,
     chunk_m: usize,
     retain_snapshot: bool,
+    include_surfaces: bool,
 ) -> u64 {
     const ANE_PAGE: u64 = 16384;
-    let surfaces = (crate::ane_hwx::surface_alloc_bytes(in_c, chunk_m) as u64)
-        .saturating_add(crate::ane_hwx::surface_alloc_bytes(out_c, chunk_m) as u64);
+    let surfaces = if include_surfaces {
+        (surface_alloc_bytes(in_c, chunk_m) as u64)
+            .saturating_add(surface_alloc_bytes(out_c, chunk_m) as u64)
+    } else {
+        0
+    };
     let elems = (in_c as u64).saturating_mul(out_c as u64);
     let weight_bytes = match quant {
         AneQuant::Int4 => elems.div_ceil(2).saturating_add((out_c as u64) * 2),
@@ -195,6 +205,28 @@ pub fn estimate_linear_resident_bytes_with_snapshot(
 }
 
 /// Conservative pre-compile estimate of total physical ANE resident bytes
+/// (including program-owned I/O surfaces, mapped `__KERN_0` weights, aux
+/// buffers, 2 MiB `EXPP` pool, and the retained `.hwx` replay snapshot when
+/// `retain_snapshot` is true) for a single linear projection `[out_c, in_c]`
+/// at spatial width `chunk_m`.
+pub fn estimate_linear_resident_bytes_with_snapshot(
+    quant: AneQuant,
+    in_c: usize,
+    out_c: usize,
+    chunk_m: usize,
+    retain_snapshot: bool,
+) -> u64 {
+    estimate_linear_resident_bytes_for(
+        quant,
+        in_c,
+        out_c,
+        chunk_m,
+        retain_snapshot,
+        true,
+    )
+}
+
+/// Conservative pre-compile estimate of total physical ANE resident bytes
 /// assuming the kernel retains the `.hwx` replay snapshot alongside mapped
 /// segments, aux buffers, and the 2 MiB `EXPP` pool.
 pub fn estimate_linear_resident_bytes(
@@ -208,19 +240,27 @@ pub fn estimate_linear_resident_bytes(
 
 /// Conservative pre-compile estimate of total physical ANE resident bytes for
 /// a fused gated FFN subgraph (`gate`, `up`, `down`: `hidden -> ff -> hidden`)
-/// at spatial width `chunk_m`, including the 2 MiB `EXPP` pool and (when
-/// `retain_snapshot` is true) the retained `.hwx` replay snapshot.
-pub fn estimate_gated_ffn_resident_bytes_with_snapshot(
+/// at spatial width `chunk_m`, including per-program `__DATA,__bss` scratch
+/// (`ff` channels), the 2 MiB `EXPP` pool, the retained `.hwx` replay snapshot
+/// when `retain_snapshot` is true, and program-owned I/O surfaces (`2 * hidden`)
+/// when `include_surfaces` is true.
+pub fn estimate_gated_ffn_resident_bytes_for(
     quant: AneQuant,
     hidden: usize,
     ff: usize,
     chunk_m: usize,
     retain_snapshot: bool,
+    include_surfaces: bool,
 ) -> u64 {
     const ANE_PAGE: u64 = 16384;
-    let surfaces = (crate::ane_hwx::surface_alloc_bytes(hidden, chunk_m) as u64)
-        .saturating_mul(2)
-        .saturating_add(crate::ane_hwx::surface_alloc_bytes(ff, chunk_m) as u64);
+    let io_surfaces = if include_surfaces {
+        (surface_alloc_bytes(hidden, chunk_m) as u64).saturating_mul(2)
+    } else {
+        0
+    };
+    // `__DATA,__bss` intermediate scratch is always kernel-owned per program,
+    // even when the input and output `__FVMLIB` surfaces come from a shared pool.
+    let scratch = surface_alloc_bytes(ff, chunk_m) as u64;
     let elems = (hidden as u64).saturating_mul(ff as u64).saturating_mul(3);
     let scales =
         ((ff as u64).saturating_mul(2).saturating_add(hidden as u64)).saturating_mul(2);
@@ -231,10 +271,33 @@ pub fn estimate_gated_ffn_resident_bytes_with_snapshot(
     };
     let aligned_w = weight_bytes.next_multiple_of(ANE_PAGE);
     let weight_copies = if retain_snapshot { 2 } else { 1 };
-    surfaces
+    io_surfaces
+        .saturating_add(scratch)
         .saturating_add(aligned_w.saturating_mul(weight_copies))
         .saturating_add(256 << 10)
         .saturating_add(crate::ane::H16_EXPP_POOL_BYTES as u64)
+}
+
+/// Conservative pre-compile estimate of total physical ANE resident bytes for
+/// a fused gated FFN subgraph (`gate`, `up`, `down`: `hidden -> ff -> hidden`)
+/// at spatial width `chunk_m`, including program-owned I/O surfaces, scratch,
+/// the 2 MiB `EXPP` pool, and (when `retain_snapshot` is true) the retained
+/// `.hwx` replay snapshot.
+pub fn estimate_gated_ffn_resident_bytes_with_snapshot(
+    quant: AneQuant,
+    hidden: usize,
+    ff: usize,
+    chunk_m: usize,
+    retain_snapshot: bool,
+) -> u64 {
+    estimate_gated_ffn_resident_bytes_for(
+        quant,
+        hidden,
+        ff,
+        chunk_m,
+        retain_snapshot,
+        true,
+    )
 }
 
 /// Conservative pre-compile estimate of total physical ANE resident bytes for
@@ -430,6 +493,107 @@ impl ExternalSemRing {
     }
 }
 
+/// A standalone session-scoped ANE `dma-buf` surface imported once into
+/// Borealis Vulkan and shared across sequentially-executing [`AneLinear`]
+/// programs.
+pub struct AneSharedSurface {
+    // Dropped before `surface` so Borealis releases its external memory import
+    // before the pool closes its own dma-buf fd.
+    gpu: Buffer,
+    surface: AneH16SharedSurface,
+    /// Shared queue-family ownership state across all programs bound to this
+    /// surface (`true` whenever released to `VK_QUEUE_FAMILY_FOREIGN_EXT`).
+    in_foreign: Rc<AtomicBool>,
+}
+
+impl AneSharedSurface {
+    /// Allocates a 16 KiB-aligned standalone ANE `dma-buf` surface of at least
+    /// `min_bytes` bytes on `dev_path` and imports it once into Borealis.
+    pub fn create(
+        ctx: &MetalContext,
+        dev_path: &Path,
+        min_bytes: usize,
+    ) -> Result<Self> {
+        let surface = AneH16SharedSurface::create(dev_path, min_bytes)?;
+        let dup_fd = surface.dup_dmabuf_fd()?;
+        let gpu = ctx.import_dma_buf_device_only(dup_fd, surface.byte_len())?;
+        Ok(Self { gpu, surface, in_foreign: Rc::new(AtomicBool::new(false)) })
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.surface.byte_len()
+    }
+
+    pub fn reserved_bytes(&self) -> usize {
+        self.gpu.reserved_bytes()
+    }
+
+    pub fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.surface.as_raw_fd()
+    }
+}
+
+/// Distinct `(input, output)` pair of shared ANE `dma-buf` surfaces bound by a
+/// group of sequentially-executing [`AneLinear`] programs.
+///
+/// Because input and output are distinct surfaces, no program ever aliases
+/// input == output. Every program bound to this pair shares one `quarantined`
+/// flag so an unconfirmed fence or timeout on any layer prevents reuse of the
+/// potentially-live surfaces by any other layer.
+#[derive(Clone)]
+pub struct AneSharedSurfacePair {
+    input: Rc<AneSharedSurface>,
+    output: Rc<AneSharedSurface>,
+    quarantined: Arc<AtomicBool>,
+}
+
+impl AneSharedSurfacePair {
+    /// Allocates a distinct `(input, output)` pair of standalone ANE `dma-buf`
+    /// surfaces sized for at least `in_bytes` and `out_bytes` bytes respectively
+    /// and imports each once into Borealis Vulkan.
+    pub fn create(
+        ctx: &MetalContext,
+        dev_path: &Path,
+        in_bytes: usize,
+        out_bytes: usize,
+    ) -> Result<Self> {
+        let input = Rc::new(AneSharedSurface::create(ctx, dev_path, in_bytes)?);
+        let output = Rc::new(AneSharedSurface::create(ctx, dev_path, out_bytes)?);
+        Ok(Self { input, output, quarantined: Arc::new(AtomicBool::new(false)) })
+    }
+
+    pub fn input_byte_len(&self) -> usize {
+        self.input.byte_len()
+    }
+
+    pub fn output_byte_len(&self) -> usize {
+        self.output.byte_len()
+    }
+
+    /// Logical 16 KiB-aligned byte length of both shared surfaces combined.
+    pub fn surface_bytes(&self) -> usize {
+        self.input.byte_len().saturating_add(self.output.byte_len())
+    }
+
+    /// Vulkan-imported backing bytes accounted in `ctx.current_allocated()`.
+    pub fn reserved_bytes(&self) -> usize {
+        self.input.reserved_bytes().saturating_add(self.output.reserved_bytes())
+    }
+
+    /// Total physical bytes held by this shared surface pair.
+    pub fn total_bytes(&self) -> usize {
+        self.surface_bytes().max(self.reserved_bytes())
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        !self.quarantined.load(Ordering::Acquire)
+    }
+
+    pub fn quarantine(&self) {
+        self.quarantined.store(true, Ordering::Release);
+    }
+}
+
 enum AneLinearBackend {
     /// Zero-copy `dma-buf` surfaces imported into Borealis + ring of in-kernel
     /// `SYNC_FD` semaphores (per-program ring so consecutive sub-chunks chain
@@ -440,7 +604,11 @@ enum AneLinearBackend {
         sems: ExternalSemRing,
         /// True whenever `in_gpu` was released to `VK_QUEUE_FAMILY_FOREIGN_EXT`
         /// and has not yet been reacquired onto the Vulkan compute queue.
-        in_foreign: bool,
+        /// Shared across programs when backed by an [`AneSharedSurfacePair`].
+        in_foreign: Rc<AtomicBool>,
+        /// Keeps shared external surfaces alive when bound via
+        /// `DRM_ANE_H16_LOAD_EXTERNAL_SURFACES` (`None` for program-owned surfaces).
+        shared_surfaces: Option<AneSharedSurfacePair>,
     },
     /// CPU-mapped surfaces with synchronous `DRM_ANE_H16_EXEC_IN_PLACE`.
     MmapInPlace { in_map: AneSurfaceMapping, out_map: AneSurfaceMapping },
@@ -459,6 +627,40 @@ impl AneKickHandle {
     pub fn rows(&self) -> usize {
         self.m
     }
+}
+
+/// Completes a post-commit GPU -> ANE -> GPU `SYNC_FD` handoff.
+///
+/// Once `sem_gpu_to_ane` has been signaled by a committed GPU submission, any
+/// failure before the completion fence is imported leaves the external
+/// semaphore and surface ownership state uncertain: quarantines `quarantined`
+/// (which covers every program sharing a surface pair) and retains `pending` in
+/// `ring` so future requests route back to GPU cleanly.
+fn handoff_ane_sync<'a>(
+    prog: &AneH16Program,
+    pending: PendingPass<'a>,
+    sem_gpu_to_ane: &ExternalSemaphore,
+    sem_ane_to_gpu: &ExternalSemaphore,
+    ring: &mut PendingRing<'a>,
+    quarantined: &Arc<AtomicBool>,
+    label: &str,
+) -> Result<()> {
+    let handoff = (|| -> Result<()> {
+        pending.wait_submitted()?;
+        let in_fd = sem_gpu_to_ane.export_sync_file()?;
+        let out_fd = prog
+            .exec_sync(in_fd.as_ref(), true)?
+            .ok_or_else(|| anyhow!("H16_EXEC_SYNC ({label}) returned no out_fence"))?;
+        let out_fd = ring.track_and_split_ane_fence(out_fd, quarantined.clone())?;
+        sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
+        Ok(())
+    })();
+    if let Err(e) = handoff {
+        quarantined.store(true, Ordering::Release);
+        let _ = ring.push(pending);
+        return Err(e);
+    }
+    ring.push(pending)
 }
 
 /// Clamps finite BF16 outliers and infinities to FP16 max (`±65504.0`) while
@@ -494,43 +696,138 @@ impl AneLinear {
         out_channels: usize,
         use_dmabuf: bool,
     ) -> Result<Self> {
-        let prog = AneH16Program::load(dev_path, hwx, None)?;
-        let in_desc = prog
-            .surfaces()
-            .iter()
-            .copied()
-            .find(|s| s.is_input())
-            .ok_or_else(|| anyhow!("ANE linear program has no input surface"))?;
-        let out_desc = prog
-            .surfaces()
-            .iter()
-            .copied()
-            .find(|s| s.is_output())
-            .ok_or_else(|| anyhow!("ANE linear program has no output surface"))?;
+        Self::load_hwx_with_shared_surfaces(
+            ctx,
+            dev_path,
+            hwx,
+            chunk_m,
+            in_channels,
+            out_channels,
+            use_dmabuf,
+            None,
+        )
+    }
+
+    /// Loads a compiled linear or fused-subgraph `.hwx` program onto `dev_path`,
+    /// binding `shared_surfaces` via `DRM_ANE_H16_LOAD_EXTERNAL_SURFACES` when
+    /// provided in `dma-buf` mode, or allocating program-owned surfaces otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_hwx_with_shared_surfaces(
+        ctx: &MetalContext,
+        dev_path: &Path,
+        hwx: &[u8],
+        chunk_m: usize,
+        in_channels: usize,
+        out_channels: usize,
+        use_dmabuf: bool,
+        shared_surfaces: Option<&AneSharedSurfacePair>,
+    ) -> Result<Self> {
         let stride = surface_row_stride(chunk_m);
-        ensure!(
-            in_desc.size >= in_channels * stride
-                && out_desc.size >= out_channels * stride,
-            "ANE surface sizes ({}, {}) smaller than [{in_channels}, {out_channels}] x stride {stride}",
-            in_desc.size,
-            out_desc.size
-        );
-        let backend = if use_dmabuf {
-            let in_fd = prog.export_surface_dmabuf(in_desc.index, true)?;
-            let out_fd = prog.export_surface_dmabuf(out_desc.index, false)?;
-            let in_gpu = ctx.import_dma_buf_device_only(in_fd, in_desc.size)?;
-            let out_gpu = ctx.import_dma_buf_device_only(out_fd, out_desc.size)?;
+        let (prog, backend, quarantined) = if use_dmabuf
+            && let Some(pair) = shared_surfaces
+        {
+            let hwx_descs = hwx_surface_descs(hwx)?;
+            ensure!(
+                hwx_descs.len() == 2,
+                "ANE shared-surface program must have exactly 2 surfaces, found {}",
+                hwx_descs.len()
+            );
+            let in_hwx =
+                hwx_descs.iter().copied().find(|s| s.is_input()).ok_or_else(|| {
+                    anyhow!("ANE linear program has no input surface")
+                })?;
+            let out_hwx =
+                hwx_descs.iter().copied().find(|s| s.is_output()).ok_or_else(|| {
+                    anyhow!("ANE linear program has no output surface")
+                })?;
+            ensure!(
+                in_hwx.index != out_hwx.index,
+                "ANE program input and output surface indices collide"
+            );
+            ensure!(
+                pair.input_byte_len() >= in_hwx.size
+                    && pair.output_byte_len() >= out_hwx.size,
+                "shared ANE surfaces ({}, {}) smaller than HWX surfaces ({}, {})",
+                pair.input_byte_len(),
+                pair.output_byte_len(),
+                in_hwx.size,
+                out_hwx.size
+            );
+            let mut ext_fds = [-1i32; 2];
+            ext_fds[in_hwx.index] = pair.input.as_raw_fd();
+            ext_fds[out_hwx.index] = pair.output.as_raw_fd();
+
+            let prog = AneH16Program::load_with_external_surfaces(
+                dev_path,
+                hwx,
+                None,
+                Some(&ext_fds),
+            )?;
+            let in_desc =
+                prog.surfaces().iter().copied().find(|s| s.is_input()).ok_or_else(
+                    || anyhow!("ANE linear program has no input surface"),
+                )?;
+            let out_desc =
+                prog.surfaces().iter().copied().find(|s| s.is_output()).ok_or_else(
+                    || anyhow!("ANE linear program has no output surface"),
+                )?;
+            ensure!(
+                in_desc.size >= in_channels * stride
+                    && out_desc.size >= out_channels * stride,
+                "ANE surface sizes ({}, {}) smaller than [{in_channels}, {out_channels}] x stride {stride}",
+                in_desc.size,
+                out_desc.size
+            );
             let sems = ExternalSemRing::new(ctx, SEM_RING_SLOTS)?;
-            AneLinearBackend::DmaBufSync { in_gpu, out_gpu, sems, in_foreign: false }
+            let backend = AneLinearBackend::DmaBufSync {
+                in_gpu: Rc::clone(&pair.input.gpu),
+                out_gpu: Rc::clone(&pair.output.gpu),
+                sems,
+                in_foreign: Rc::clone(&pair.input.in_foreign),
+                shared_surfaces: Some(pair.clone()),
+            };
+            (prog, backend, Arc::clone(&pair.quarantined))
         } else {
-            let in_map = prog.map_surface(in_desc.index)?;
-            let out_map = prog.map_surface(out_desc.index)?;
-            AneLinearBackend::MmapInPlace { in_map, out_map }
+            let prog = AneH16Program::load(dev_path, hwx, None)?;
+            let in_desc =
+                prog.surfaces().iter().copied().find(|s| s.is_input()).ok_or_else(
+                    || anyhow!("ANE linear program has no input surface"),
+                )?;
+            let out_desc =
+                prog.surfaces().iter().copied().find(|s| s.is_output()).ok_or_else(
+                    || anyhow!("ANE linear program has no output surface"),
+                )?;
+            ensure!(
+                in_desc.size >= in_channels * stride
+                    && out_desc.size >= out_channels * stride,
+                "ANE surface sizes ({}, {}) smaller than [{in_channels}, {out_channels}] x stride {stride}",
+                in_desc.size,
+                out_desc.size
+            );
+            let backend = if use_dmabuf {
+                let in_fd = prog.export_surface_dmabuf(in_desc.index, true)?;
+                let out_fd = prog.export_surface_dmabuf(out_desc.index, false)?;
+                let in_gpu = ctx.import_dma_buf_device_only(in_fd, in_desc.size)?;
+                let out_gpu = ctx.import_dma_buf_device_only(out_fd, out_desc.size)?;
+                let sems = ExternalSemRing::new(ctx, SEM_RING_SLOTS)?;
+                AneLinearBackend::DmaBufSync {
+                    in_gpu,
+                    out_gpu,
+                    sems,
+                    in_foreign: Rc::new(AtomicBool::new(false)),
+                    shared_surfaces: None,
+                }
+            } else {
+                let in_map = prog.map_surface(in_desc.index)?;
+                let out_map = prog.map_surface(out_desc.index)?;
+                AneLinearBackend::MmapInPlace { in_map, out_map }
+            };
+            (prog, backend, Arc::new(AtomicBool::new(false)))
         };
         Ok(Self {
             backend,
             prog,
-            quarantined: Arc::new(AtomicBool::new(false)),
+            quarantined,
             chunk_m,
             in_stride: stride,
             out_stride: stride,
@@ -561,6 +858,15 @@ impl AneLinear {
         matches!(self.backend, AneLinearBackend::DmaBufSync { .. })
     }
 
+    /// Whether this program binds shared external `dma-buf` surfaces from a
+    /// pool rather than owning per-program surfaces.
+    pub fn uses_shared_surfaces(&self) -> bool {
+        matches!(
+            self.backend,
+            AneLinearBackend::DmaBufSync { shared_surfaces: Some(_), .. }
+        )
+    }
+
     pub fn in_channels(&self) -> usize {
         self.in_channels
     }
@@ -570,35 +876,53 @@ impl AneLinear {
     }
 
     /// Kernel-side ANE memory held by this program outside Vulkan's
-    /// `current_allocated()` (subtracts surfaces imported via `dma-buf` so
-    /// they are not double-counted).
+    /// `current_allocated()`.
+    ///
+    /// For program-owned `dma-buf` surfaces, subtracts the Vulkan-imported
+    /// surface `reserved_bytes` so they are not double-counted. For shared
+    /// external surfaces, `prog.kernel_resident_bytes()` already excludes the
+    /// pool-owned surfaces and reflects only this program's non-Vulkan kernel
+    /// allocations.
     pub fn non_vulkan_resident_bytes(&self) -> usize {
-        let imported = match &self.backend {
-            AneLinearBackend::DmaBufSync { in_gpu, out_gpu, .. } => {
-                in_gpu.reserved_bytes() + out_gpu.reserved_bytes()
+        match &self.backend {
+            AneLinearBackend::DmaBufSync { shared_surfaces: Some(_), .. } => {
+                self.prog.kernel_resident_bytes()
             }
-            AneLinearBackend::MmapInPlace { .. } => 0,
-        };
-        self.prog.kernel_resident_bytes().saturating_sub(imported)
+            AneLinearBackend::DmaBufSync { in_gpu, out_gpu, .. } => {
+                let imported = in_gpu.reserved_bytes() + out_gpu.reserved_bytes();
+                self.prog.kernel_resident_bytes().saturating_sub(imported)
+            }
+            AneLinearBackend::MmapInPlace { .. } => self.prog.kernel_resident_bytes(),
+        }
     }
 
-    /// Total physical memory held by this program across both Vulkan-imported
-    /// `dma-buf` surfaces and kernel-side ANE allocations (`hwx` segments,
-    /// aux buffers, 2 MiB `EXPP` pool, and the replay snapshot when retained).
+    /// Total physical memory exclusively owned by this program across both
+    /// Vulkan-imported per-program `dma-buf` surfaces and kernel-side ANE
+    /// allocations (`hwx` segments, aux buffers, 2 MiB `EXPP` pool, and the
+    /// replay snapshot when retained).
+    ///
+    /// When bound to a shared surface pool, returns only this program's
+    /// non-surface kernel allocations so the caller accounts the shared pool's
+    /// surface bytes exactly once.
     pub fn total_resident_bytes(&self) -> usize {
-        let imported = match &self.backend {
-            AneLinearBackend::DmaBufSync { in_gpu, out_gpu, .. } => {
-                in_gpu.reserved_bytes() + out_gpu.reserved_bytes()
+        match &self.backend {
+            AneLinearBackend::DmaBufSync { shared_surfaces: Some(_), .. } => {
+                self.prog.kernel_resident_bytes()
             }
-            AneLinearBackend::MmapInPlace { .. } => 0,
-        };
-        self.prog.kernel_resident_bytes().max(imported)
+            AneLinearBackend::DmaBufSync { in_gpu, out_gpu, .. } => {
+                let imported = in_gpu.reserved_bytes() + out_gpu.reserved_bytes();
+                self.prog.kernel_resident_bytes().max(imported)
+            }
+            AneLinearBackend::MmapInPlace { .. } => self.prog.kernel_resident_bytes(),
+        }
     }
 
-    /// Bytes of Borealis GPU memory imported for this program's input and
-    /// output `dma-buf` surfaces (`0` in `MmapInPlace` mode).
+    /// Bytes of Borealis GPU memory exclusively imported for this program's
+    /// own input and output `dma-buf` surfaces (`0` for shared pool surfaces
+    /// and `MmapInPlace` mode).
     pub fn surface_bytes(&self) -> usize {
         match &self.backend {
+            AneLinearBackend::DmaBufSync { shared_surfaces: Some(_), .. } => 0,
             AneLinearBackend::DmaBufSync { in_gpu, out_gpu, .. } => {
                 in_gpu.length().saturating_add(out_gpu.length())
             }
@@ -645,17 +969,19 @@ impl AneLinear {
                     out_gpu: first_out,
                     sems: first_sems,
                     in_foreign: first_in_foreign,
+                    ..
                 },
                 AneLinearBackend::DmaBufSync {
                     in_gpu: second_in,
                     out_gpu: second_out,
                     sems: second_sems,
                     in_foreign: second_in_foreign,
+                    ..
                 },
             ) => {
                 let (first_sem_in, first_sem_out) = first_sems.next_pair();
                 let (second_sem_in, second_sem_out) = second_sems.next_pair();
-                if *first_in_foreign {
+                if first_in_foreign.load(Ordering::Acquire) {
                     pass.external_buffer_acquire(first_in)?;
                 }
                 ane_k::pack_f32_to_f16(
@@ -670,25 +996,22 @@ impl AneLinear {
                 pass.external_buffer_release(first_in)?;
                 pass.signal_external_semaphore(first_sem_in)?;
                 let pending1 = pass.commit()?;
-                *first_in_foreign = true;
-                pending1.wait_submitted()?;
-                let in_fd = first_sem_in.export_sync_file()?;
-                let first_out_fd =
-                    first.prog.exec_sync(in_fd.as_ref(), true)?.ok_or_else(|| {
-                        anyhow!("H16_EXEC_SYNC (mlp first) returned no out_fence")
-                    })?;
-                let first_out_fd = ring.track_and_split_ane_fence(
-                    first_out_fd,
-                    first.quarantined.clone(),
+                first_in_foreign.store(true, Ordering::Release);
+                handoff_ane_sync(
+                    &first.prog,
+                    pending1,
+                    first_sem_in,
+                    first_sem_out,
+                    ring,
+                    &first.quarantined,
+                    "mlp first",
                 )?;
-                first_sem_out.import_sync_file(Some(first_out_fd))?;
-                ring.push(pending1)?;
 
                 let mid = ctx.begin()?;
                 mid.set_short();
                 mid.wait_external_semaphore(first_sem_out)?;
                 mid.external_buffer_acquire(first_out)?;
-                if *second_in_foreign {
+                if second_in_foreign.load(Ordering::Acquire) {
                     mid.external_buffer_acquire(second_in)?;
                 }
                 ane_k::gelu_erf_f16(
@@ -705,19 +1028,16 @@ impl AneLinear {
                 mid.external_buffer_release(second_in)?;
                 mid.signal_external_semaphore(second_sem_in)?;
                 let pending2 = mid.commit()?;
-                *second_in_foreign = true;
-                pending2.wait_submitted()?;
-                let second_in_fd = second_sem_in.export_sync_file()?;
-                let second_out_fd =
-                    second.prog.exec_sync(second_in_fd.as_ref(), true)?.ok_or_else(
-                        || anyhow!("H16_EXEC_SYNC (mlp second) returned no out_fence"),
-                    )?;
-                let second_out_fd = ring.track_and_split_ane_fence(
-                    second_out_fd,
-                    second.quarantined.clone(),
+                second_in_foreign.store(true, Ordering::Release);
+                handoff_ane_sync(
+                    &second.prog,
+                    pending2,
+                    second_sem_in,
+                    second_sem_out,
+                    ring,
+                    &second.quarantined,
+                    "mlp second",
                 )?;
-                second_sem_out.import_sync_file(Some(second_out_fd))?;
-                ring.push(pending2)?;
 
                 let next = begin_pass(ctx)?;
                 next.wait_external_semaphore(second_sem_out)?;
@@ -816,9 +1136,11 @@ impl AneLinear {
 
         self.ensure_healthy()?;
         match &mut self.backend {
-            AneLinearBackend::DmaBufSync { in_gpu, out_gpu, sems, in_foreign } => {
+            AneLinearBackend::DmaBufSync {
+                in_gpu, out_gpu, sems, in_foreign, ..
+            } => {
                 let (sem_gpu_to_ane, sem_ane_to_gpu) = sems.next_pair();
-                if *in_foreign {
+                if in_foreign.load(Ordering::Acquire) {
                     pass.external_buffer_acquire(in_gpu)?;
                 }
                 ane_k::pack_f32_to_f16(
@@ -833,17 +1155,16 @@ impl AneLinear {
                 pass.external_buffer_release(in_gpu)?;
                 pass.signal_external_semaphore(sem_gpu_to_ane)?;
                 let pending = pass.commit()?;
-                *in_foreign = true;
-                pending.wait_submitted()?;
-                let in_fd = sem_gpu_to_ane.export_sync_file()?;
-                let out_fd = self
-                    .prog
-                    .exec_sync(in_fd.as_ref(), true)?
-                    .ok_or_else(|| anyhow!("H16_EXEC_SYNC returned no out_fence"))?;
-                let out_fd =
-                    ring.track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
-                sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
-                ring.push(pending)?;
+                in_foreign.store(true, Ordering::Release);
+                handoff_ane_sync(
+                    &self.prog,
+                    pending,
+                    sem_gpu_to_ane,
+                    sem_ane_to_gpu,
+                    ring,
+                    &self.quarantined,
+                    "linear",
+                )?;
 
                 let next = begin_pass(ctx)?;
                 while_ane_runs(&next)?;
@@ -945,9 +1266,11 @@ impl AneLinear {
         }
         self.ensure_healthy()?;
         match &mut self.backend {
-            AneLinearBackend::DmaBufSync { in_gpu, out_gpu, sems, in_foreign } => {
+            AneLinearBackend::DmaBufSync {
+                in_gpu, out_gpu, sems, in_foreign, ..
+            } => {
                 let (sem_gpu_to_ane, sem_ane_to_gpu) = sems.next_pair();
-                if *in_foreign {
+                if in_foreign.load(Ordering::Acquire) {
                     pass.external_buffer_acquire(in_gpu)?;
                 }
                 ane_k::pack_bf16_to_f16(
@@ -962,29 +1285,16 @@ impl AneLinear {
                 pass.external_buffer_release(in_gpu)?;
                 pass.signal_external_semaphore(sem_gpu_to_ane)?;
                 let pending = pass.commit()?;
-                *in_foreign = true;
-                // Once `sem_gpu_to_ane` has been signaled by a committed GPU
-                // submit, any failure before the completion fence is imported
-                // leaves the external semaphore state uncertain: quarantine
-                // this projection so future requests route back to GPU.
-                let handoff = (|| -> Result<()> {
-                    pending.wait_submitted()?;
-                    let in_fd = sem_gpu_to_ane.export_sync_file()?;
-                    let out_fd =
-                        self.prog.exec_sync(in_fd.as_ref(), true)?.ok_or_else(
-                            || anyhow!("H16_EXEC_SYNC returned no out_fence"),
-                        )?;
-                    let out_fd = ring
-                        .track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
-                    sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
-                    Ok(())
-                })();
-                if let Err(e) = handoff {
-                    self.quarantined.store(true, Ordering::Release);
-                    let _ = ring.push(pending);
-                    return Err(e);
-                }
-                ring.push(pending)?;
+                in_foreign.store(true, Ordering::Release);
+                handoff_ane_sync(
+                    &self.prog,
+                    pending,
+                    sem_gpu_to_ane,
+                    sem_ane_to_gpu,
+                    ring,
+                    &self.quarantined,
+                    "linear bf16",
+                )?;
 
                 let next = begin_pass(ctx)?;
                 while_ane_runs(&next)?;
@@ -1082,7 +1392,7 @@ impl AneLinear {
             AneLinearBackend::DmaBufSync { in_gpu, sems, in_foreign, .. } => {
                 let sem_slot = sems.alloc_slot();
                 let (sem_gpu_to_ane, sem_ane_to_gpu) = sems.pair(sem_slot);
-                if *in_foreign {
+                if in_foreign.load(Ordering::Acquire) {
                     pass.external_buffer_acquire(in_gpu)?;
                 }
                 ane_k::pack_bf16_to_f16(
@@ -1097,25 +1407,16 @@ impl AneLinear {
                 pass.external_buffer_release(in_gpu)?;
                 pass.signal_external_semaphore(sem_gpu_to_ane)?;
                 let pending = pass.commit()?;
-                *in_foreign = true;
-                let handoff = (|| -> Result<()> {
-                    pending.wait_submitted()?;
-                    let in_fd = sem_gpu_to_ane.export_sync_file()?;
-                    let out_fd =
-                        self.prog.exec_sync(in_fd.as_ref(), true)?.ok_or_else(
-                            || anyhow!("H16_EXEC_SYNC returned no out_fence"),
-                        )?;
-                    let out_fd = ring
-                        .track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
-                    sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
-                    Ok(())
-                })();
-                if let Err(e) = handoff {
-                    self.quarantined.store(true, Ordering::Release);
-                    let _ = ring.push(pending);
-                    return Err(e);
-                }
-                ring.push(pending)?;
+                in_foreign.store(true, Ordering::Release);
+                handoff_ane_sync(
+                    &self.prog,
+                    pending,
+                    sem_gpu_to_ane,
+                    sem_ane_to_gpu,
+                    ring,
+                    &self.quarantined,
+                    "kick bf16",
+                )?;
                 Ok((begin_pass(ctx)?, AneKickHandle { m, sem_slot }))
             }
             AneLinearBackend::MmapInPlace { in_map, .. } => {
@@ -1238,7 +1539,7 @@ impl AneLinear {
             AneLinearBackend::DmaBufSync { in_gpu, sems, in_foreign, .. } => {
                 let sem_slot = sems.alloc_slot();
                 let (sem_gpu_to_ane, sem_ane_to_gpu) = sems.pair(sem_slot);
-                if *in_foreign {
+                if in_foreign.load(Ordering::Acquire) {
                     pass.external_buffer_acquire(in_gpu)?;
                 }
                 ane_k::pack_f32_to_f16(
@@ -1253,25 +1554,16 @@ impl AneLinear {
                 pass.external_buffer_release(in_gpu)?;
                 pass.signal_external_semaphore(sem_gpu_to_ane)?;
                 let pending = pass.commit()?;
-                *in_foreign = true;
-                let handoff = (|| -> Result<()> {
-                    pending.wait_submitted()?;
-                    let in_fd = sem_gpu_to_ane.export_sync_file()?;
-                    let out_fd =
-                        self.prog.exec_sync(in_fd.as_ref(), true)?.ok_or_else(
-                            || anyhow!("H16_EXEC_SYNC returned no out_fence"),
-                        )?;
-                    let out_fd = ring
-                        .track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
-                    sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
-                    Ok(())
-                })();
-                if let Err(e) = handoff {
-                    self.quarantined.store(true, Ordering::Release);
-                    let _ = ring.push(pending);
-                    return Err(e);
-                }
-                ring.push(pending)?;
+                in_foreign.store(true, Ordering::Release);
+                handoff_ane_sync(
+                    &self.prog,
+                    pending,
+                    sem_gpu_to_ane,
+                    sem_ane_to_gpu,
+                    ring,
+                    &self.quarantined,
+                    "kick f32",
+                )?;
                 Ok((begin_pass(ctx)?, AneKickHandle { m, sem_slot }))
             }
             AneLinearBackend::MmapInPlace { in_map, .. } => {
@@ -1409,9 +1701,15 @@ impl AneLinear {
         while row_off < total_m {
             let cm = (total_m - row_off).min(chunk_m);
             match &mut self.backend {
-                AneLinearBackend::DmaBufSync { in_gpu, out_gpu, sems, in_foreign } => {
+                AneLinearBackend::DmaBufSync {
+                    in_gpu,
+                    out_gpu,
+                    sems,
+                    in_foreign,
+                    ..
+                } => {
                     let (sem_gpu_to_ane, sem_ane_to_gpu) = sems.next_pair();
-                    if *in_foreign {
+                    if in_foreign.load(Ordering::Acquire) {
                         pass.external_buffer_acquire(in_gpu)?;
                     }
                     crate::kernels::mistral_embed::ane_pack_bf16_to_f16(
@@ -1427,17 +1725,16 @@ impl AneLinear {
                     pass.external_buffer_release(in_gpu)?;
                     pass.signal_external_semaphore(sem_gpu_to_ane)?;
                     let pending = pass.commit()?;
-                    *in_foreign = true;
-                    pending.wait_submitted()?;
-                    let in_fd = sem_gpu_to_ane.export_sync_file()?;
-                    let out_fd =
-                        self.prog.exec_sync(in_fd.as_ref(), true)?.ok_or_else(
-                            || anyhow!("H16_EXEC_SYNC returned no out_fence"),
-                        )?;
-                    let out_fd = ring
-                        .track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
-                    sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
-                    ring.push(pending)?;
+                    in_foreign.store(true, Ordering::Release);
+                    handoff_ane_sync(
+                        &self.prog,
+                        pending,
+                        sem_gpu_to_ane,
+                        sem_ane_to_gpu,
+                        ring,
+                        &self.quarantined,
+                        "linear bf16 chunked",
+                    )?;
 
                     let next = begin_pass(ctx)?;
                     next.wait_external_semaphore(sem_ane_to_gpu)?;
@@ -1518,7 +1815,7 @@ impl AneLinear {
         self.ensure_healthy()?;
         match &mut self.backend {
             AneLinearBackend::DmaBufSync { in_gpu, in_foreign, .. } => {
-                if *in_foreign {
+                if in_foreign.load(Ordering::Acquire) {
                     pass.external_buffer_acquire(in_gpu)?;
                 }
                 Ok((in_gpu, self.in_stride))
@@ -1542,22 +1839,23 @@ impl AneLinear {
     ) -> Result<(ComputePass<'a>, &crate::metal::GpuBuffer, usize)> {
         self.ensure_healthy()?;
         match &mut self.backend {
-            AneLinearBackend::DmaBufSync { in_gpu, out_gpu, sems, in_foreign } => {
+            AneLinearBackend::DmaBufSync {
+                in_gpu, out_gpu, sems, in_foreign, ..
+            } => {
                 let (sem_gpu_to_ane, sem_ane_to_gpu) = sems.next_pair();
                 pass.external_buffer_release(in_gpu)?;
                 pass.signal_external_semaphore(sem_gpu_to_ane)?;
                 let pending = pass.commit()?;
-                *in_foreign = true;
-                pending.wait_submitted()?;
-                let in_fd = sem_gpu_to_ane.export_sync_file()?;
-                let out_fd = self
-                    .prog
-                    .exec_sync(in_fd.as_ref(), true)?
-                    .ok_or_else(|| anyhow!("H16_EXEC_SYNC returned no out_fence"))?;
-                let out_fd =
-                    ring.track_and_split_ane_fence(out_fd, self.quarantined.clone())?;
-                sem_ane_to_gpu.import_sync_file(Some(out_fd))?;
-                ring.push(pending)?;
+                in_foreign.store(true, Ordering::Release);
+                handoff_ane_sync(
+                    &self.prog,
+                    pending,
+                    sem_gpu_to_ane,
+                    sem_ane_to_gpu,
+                    ring,
+                    &self.quarantined,
+                    "launch_dmabuf_sync",
+                )?;
 
                 let next = begin_pass(ctx)?;
                 next.wait_external_semaphore(sem_ane_to_gpu)?;
@@ -1619,6 +1917,23 @@ enum AneFfnLayer {
     FusedSubgraph(AneLinear),
     /// Split fallback (`gate_up` -> GPU/CPU SwiGLU -> `down`).
     Split { gate_up: GateUpProj, down: AneLinear },
+}
+
+impl AneFfnLayer {
+    fn is_healthy(&self) -> bool {
+        match self {
+            Self::FusedSubgraph(lin) => lin.is_healthy(),
+            Self::Split { gate_up, down } => {
+                let gu_ok = match gate_up {
+                    GateUpProj::Fused(lin) => lin.is_healthy(),
+                    GateUpProj::Split { gate, up } => {
+                        gate.is_healthy() && up.is_healthy()
+                    }
+                };
+                gu_ok && down.is_healthy()
+            }
+        }
+    }
 }
 
 struct AneMixerLayer {
@@ -2012,6 +2327,21 @@ impl AneDenseFfn {
             .min(n_layer);
 
         let t0 = Instant::now();
+        let use_shared_surfaces = dmabuf_sync && dev.supports_h16_external_surfaces();
+        let ffn_pool = if use_shared_surfaces && !no_subgraph && max_layers > 0 {
+            let ffn_surf = surface_alloc_bytes(hidden, chunk_m);
+            match AneSharedSurfacePair::create(ctx, &dev.path, ffn_surf, ffn_surf) {
+                Ok(pair) => Some(pair),
+                Err(e) => {
+                    eprintln!(
+                        "ane_ffn: shared FFN surface pool create failed ({e:#}); falling back to per-program surfaces"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut file = File::open(&gguf.path).with_context(|| {
             format!("opening {} for ANE weights", gguf.path.display())
         })?;
@@ -2047,7 +2377,7 @@ impl AneDenseFfn {
                     &down_f32,
                 )
             {
-                match AneLinear::load_hwx(
+                match AneLinear::load_hwx_with_shared_surfaces(
                     ctx,
                     &dev.path,
                     &subgraph_hwx,
@@ -2055,6 +2385,7 @@ impl AneDenseFfn {
                     hidden,
                     hidden,
                     dmabuf_sync,
+                    ffn_pool.as_ref(),
                 ) {
                     Ok(prog) => {
                         ffn_layers.push(std::cell::RefCell::new(
@@ -2226,8 +2557,43 @@ impl AneDenseFfn {
             (0..n_layer).map(|_| None).collect();
         let mut mixer_loaded_layers = 0usize;
         let mut mixer_loaded_projs = 0usize;
+        let mut used_mixer_pool = false;
 
-        if prefill_cfg.enable_mixer {
+        if prefill_cfg.enable_mixer && max_mixer_layers > 0 {
+            let mixer_pool = if use_shared_surfaces {
+                let has_gdn = cfg.recurrent[..max_mixer_layers].iter().any(|&r| r);
+                let has_attn = cfg.recurrent[..max_mixer_layers].iter().any(|&r| !r);
+                let mut max_in_c = hidden;
+                let mut max_out_c = hidden;
+                if has_gdn {
+                    let gdn_inner = cfg.gdn_inner();
+                    max_in_c = max_in_c.max(gdn_inner);
+                    max_out_c = max_out_c.max(cfg.gdn_qkv() + gdn_inner);
+                }
+                if has_attn {
+                    let hq = cfg.n_head * cfg.head_dim;
+                    max_in_c = max_in_c.max(hq);
+                    max_out_c = max_out_c.max(cfg.q_gate() + 2 * cfg.kv_width());
+                }
+                match AneSharedSurfacePair::create(
+                    ctx,
+                    &dev.path,
+                    surface_alloc_bytes(max_in_c, chunk_m),
+                    surface_alloc_bytes(max_out_c, chunk_m),
+                ) {
+                    Ok(pair) => Some(pair),
+                    Err(e) => {
+                        eprintln!(
+                            "ane_ffn: shared mixer surface pool create failed ({e:#}); falling back to per-program surfaces"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            used_mixer_pool = mixer_pool.is_some();
+
             for il in 0..max_mixer_layers {
                 let (in_proj, out_proj, stopped) = if cfg.recurrent[il] {
                     Self::load_gdn_mixer_layer(
@@ -2240,6 +2606,7 @@ impl AneDenseFfn {
                         quant,
                         chunk_m,
                         dmabuf_sync,
+                        mixer_pool.as_ref(),
                         il,
                     )?
                 } else {
@@ -2253,6 +2620,7 @@ impl AneDenseFfn {
                         quant,
                         chunk_m,
                         dmabuf_sync,
+                        mixer_pool.as_ref(),
                         il,
                     )?
                 };
@@ -2282,7 +2650,15 @@ impl AneDenseFfn {
             ffn_layers,
             mixer_layers,
         };
-        let mode_label = if dmabuf_sync { "dmabuf+sync_fd" } else { "mmap-in-place" };
+        let using_shared = (ffn_pool.is_some() && fused_ffn_layers > 0)
+            || (used_mixer_pool && mixer_loaded_projs > 0);
+        let mode_label = if dmabuf_sync && using_shared {
+            "dmabuf+sync_fd (shared pool)"
+        } else if dmabuf_sync {
+            "dmabuf+sync_fd"
+        } else {
+            "mmap-in-place"
+        };
         eprintln!(
             "ane_ffn: loaded {}/{} FFN layers ({} fused subgraphs), {}/{} mixer layers ({} mixer projs) on {} \
              ({}, {}, {}, chunk_m={}, min_rows={}, {:.2} GB outside Vulkan) in {:.2}s",
@@ -2350,6 +2726,7 @@ impl AneDenseFfn {
         quant: AneQuant,
         chunk_m: usize,
         dmabuf_sync: bool,
+        shared_surfaces: Option<&AneSharedSurfacePair>,
         il: usize,
     ) -> Result<(Option<AneLinear>, Option<AneLinear>, bool)> {
         let hidden = cfg.hidden;
@@ -2374,7 +2751,7 @@ impl AneDenseFfn {
         let in_proj = match compile_weights(
             chip, quant, chunk_m, hidden, in_out, &fused_in,
         ) {
-            Ok(hwx) => match AneLinear::load_hwx(
+            Ok(hwx) => match AneLinear::load_hwx_with_shared_surfaces(
                 ctx,
                 dev_path,
                 &hwx,
@@ -2382,6 +2759,7 @@ impl AneDenseFfn {
                 hidden,
                 in_out,
                 dmabuf_sync,
+                shared_surfaces,
             ) {
                 Ok(m) => Some(m),
                 Err(e) => {
@@ -2403,7 +2781,7 @@ impl AneDenseFfn {
         let out_proj = match compile_weights(
             chip, quant, chunk_m, inner, hidden, &out_f32,
         ) {
-            Ok(hwx) => match AneLinear::load_hwx(
+            Ok(hwx) => match AneLinear::load_hwx_with_shared_surfaces(
                 ctx,
                 dev_path,
                 &hwx,
@@ -2411,6 +2789,7 @@ impl AneDenseFfn {
                 inner,
                 hidden,
                 dmabuf_sync,
+                shared_surfaces,
             ) {
                 Ok(m) => Some(m),
                 Err(e) => {
@@ -2442,6 +2821,7 @@ impl AneDenseFfn {
         quant: AneQuant,
         chunk_m: usize,
         dmabuf_sync: bool,
+        shared_surfaces: Option<&AneSharedSurfacePair>,
         il: usize,
     ) -> Result<(Option<AneLinear>, Option<AneLinear>, bool)> {
         let hidden = cfg.hidden;
@@ -2469,7 +2849,7 @@ impl AneDenseFfn {
         let in_proj = match compile_weights(
             chip, quant, chunk_m, hidden, qkv_total, &fused_qkv,
         ) {
-            Ok(hwx) => match AneLinear::load_hwx(
+            Ok(hwx) => match AneLinear::load_hwx_with_shared_surfaces(
                 ctx,
                 dev_path,
                 &hwx,
@@ -2477,6 +2857,7 @@ impl AneDenseFfn {
                 hidden,
                 qkv_total,
                 dmabuf_sync,
+                shared_surfaces,
             ) {
                 Ok(m) => Some(m),
                 Err(e) => {
@@ -2496,7 +2877,7 @@ impl AneDenseFfn {
         drop(fused_qkv);
 
         let out_proj = match compile_weights(chip, quant, chunk_m, hq, hidden, &o_f32) {
-            Ok(hwx) => match AneLinear::load_hwx(
+            Ok(hwx) => match AneLinear::load_hwx_with_shared_surfaces(
                 ctx,
                 dev_path,
                 &hwx,
@@ -2504,6 +2885,7 @@ impl AneDenseFfn {
                 hq,
                 hidden,
                 dmabuf_sync,
+                shared_surfaces,
             ) {
                 Ok(m) => Some(m),
                 Err(e) => {
@@ -2529,25 +2911,27 @@ impl AneDenseFfn {
     }
 
     pub fn has_layer(&self, il: usize) -> bool {
-        il < self.ffn_layers.len()
+        self.ffn_layers.get(il).is_some_and(|c| c.borrow().is_healthy())
     }
 
     pub fn has_mixer_layer(&self, il: usize) -> bool {
-        self.mixer_layers.get(il).and_then(|o| o.as_ref()).is_some()
+        self.mixer_layers.get(il).and_then(|o| o.as_ref()).is_some_and(|c| {
+            let m = c.borrow();
+            m.in_proj.as_ref().is_some_and(AneLinear::is_healthy)
+                || m.out_proj.as_ref().is_some_and(AneLinear::is_healthy)
+        })
     }
 
     pub fn has_mixer_in(&self, il: usize) -> bool {
-        self.mixer_layers
-            .get(il)
-            .and_then(|o| o.as_ref())
-            .is_some_and(|c| c.borrow().in_proj.is_some())
+        self.mixer_layers.get(il).and_then(|o| o.as_ref()).is_some_and(|c| {
+            c.borrow().in_proj.as_ref().is_some_and(AneLinear::is_healthy)
+        })
     }
 
     pub fn has_mixer_out(&self, il: usize) -> bool {
-        self.mixer_layers
-            .get(il)
-            .and_then(|o| o.as_ref())
-            .is_some_and(|c| c.borrow().out_proj.is_some())
+        self.mixer_layers.get(il).and_then(|o| o.as_ref()).is_some_and(|c| {
+            c.borrow().out_proj.as_ref().is_some_and(AneLinear::is_healthy)
+        })
     }
 
     /// Runs a layer's ANE mixer input projection (`[qkv; gate]` or `[q; k; v]`).
@@ -2687,6 +3071,7 @@ impl AneDenseFfn {
                 out_gpu: down_out_gpu,
                 sems: down_sems,
                 in_foreign: down_in_foreign,
+                ..
             } = &mut down.backend
             else {
                 bail!("unexpected ANE backend mismatch on down projection");
@@ -2702,12 +3087,13 @@ impl AneDenseFfn {
                         out_gpu: gu_out_gpu,
                         sems: gu_sems,
                         in_foreign: gu_in_foreign,
+                        ..
                     } = &mut gu.backend
                     else {
                         bail!("unexpected ANE backend mismatch on fused gate_up");
                     };
                     let (gu_sem_in, gu_sem_out) = gu_sems.next_pair();
-                    if *gu_in_foreign {
+                    if gu_in_foreign.load(Ordering::Acquire) {
                         pass.external_buffer_acquire(gu_in_gpu)?;
                     }
                     ane_k::pack_f32_to_f16(
@@ -2722,23 +3108,22 @@ impl AneDenseFfn {
                     pass.external_buffer_release(gu_in_gpu)?;
                     pass.signal_external_semaphore(gu_sem_in)?;
                     let pending1 = pass.commit()?;
-                    *gu_in_foreign = true;
-                    pending1.wait_submitted()?;
-                    let in_fd = gu_sem_in.export_sync_file()?;
-                    let out_fd =
-                        gu.prog.exec_sync(in_fd.as_ref(), true)?.ok_or_else(|| {
-                            anyhow!("H16_EXEC_SYNC (gate_up) returned no out_fence")
-                        })?;
-                    let out_fd =
-                        ring.track_and_split_ane_fence(out_fd, gu.quarantined.clone())?;
-                    gu_sem_out.import_sync_file(Some(out_fd))?;
-                    ring.push(pending1)?;
+                    gu_in_foreign.store(true, Ordering::Release);
+                    handoff_ane_sync(
+                        &gu.prog,
+                        pending1,
+                        gu_sem_in,
+                        gu_sem_out,
+                        ring,
+                        &gu.quarantined,
+                        "gate_up",
+                    )?;
 
                     let mid = ctx.begin()?;
                     mid.set_short();
                     mid.wait_external_semaphore(gu_sem_out)?;
                     mid.external_buffer_acquire(gu_out_gpu)?;
-                    if *down_in_foreign {
+                    if down_in_foreign.load(Ordering::Acquire) {
                         mid.external_buffer_acquire(down_in_gpu)?;
                     }
                     ane_k::swiglu_f16(
@@ -2766,12 +3151,14 @@ impl AneDenseFfn {
                             out_gpu: gate_out_gpu,
                             sems: gate_sems,
                             in_foreign: gate_in_foreign,
+                            ..
                         },
                         AneLinearBackend::DmaBufSync {
                             in_gpu: up_in_gpu,
                             out_gpu: up_out_gpu,
                             sems: up_sems,
                             in_foreign: up_in_foreign,
+                            ..
                         },
                     ) = (&mut gate.backend, &mut up.backend)
                     else {
@@ -2779,10 +3166,10 @@ impl AneDenseFfn {
                     };
                     let (gate_sem_in, gate_sem_out) = gate_sems.next_pair();
                     let (up_sem_in, up_sem_out) = up_sems.next_pair();
-                    if *gate_in_foreign {
+                    if gate_in_foreign.load(Ordering::Acquire) {
                         pass.external_buffer_acquire(gate_in_gpu)?;
                     }
-                    if *up_in_foreign {
+                    if up_in_foreign.load(Ordering::Acquire) {
                         pass.external_buffer_acquire(up_in_gpu)?;
                     }
                     ane_k::pack_f32_to_f16(
@@ -2808,29 +3195,42 @@ impl AneDenseFfn {
                     pass.signal_external_semaphore(gate_sem_in)?;
                     pass.signal_external_semaphore(up_sem_in)?;
                     let pending1 = pass.commit()?;
-                    *gate_in_foreign = true;
-                    *up_in_foreign = true;
-                    pending1.wait_submitted()?;
-                    let gate_in_fd = gate_sem_in.export_sync_file()?;
-                    let up_in_fd = up_sem_in.export_sync_file()?;
-                    let gate_out_fd =
-                        gate.prog.exec_sync(gate_in_fd.as_ref(), true)?.ok_or_else(
-                            || anyhow!("H16_EXEC_SYNC (gate) returned no out_fence"),
+                    gate_in_foreign.store(true, Ordering::Release);
+                    up_in_foreign.store(true, Ordering::Release);
+                    let handoff = (|| -> Result<()> {
+                        pending1.wait_submitted()?;
+                        let gate_in_fd = gate_sem_in.export_sync_file()?;
+                        let up_in_fd = up_sem_in.export_sync_file()?;
+                        let gate_out_fd = gate
+                            .prog
+                            .exec_sync(gate_in_fd.as_ref(), true)?
+                            .ok_or_else(|| {
+                                anyhow!("H16_EXEC_SYNC (gate) returned no out_fence")
+                            })?;
+                        // Track gate fence immediately (retaining original on dup failure) so
+                        // PendingRing::drop drains or quarantines ANE if `up` submission fails.
+                        let gate_out_fd = ring.track_and_split_ane_fence(
+                            gate_out_fd,
+                            gate.quarantined.clone(),
                         )?;
-                    // Track gate fence immediately (retaining original on dup failure) so
-                    // PendingRing::drop drains or quarantines ANE if `up` submission fails.
-                    let gate_out_fd = ring.track_and_split_ane_fence(
-                        gate_out_fd,
-                        gate.quarantined.clone(),
-                    )?;
-                    let up_out_fd =
-                        up.prog.exec_sync(up_in_fd.as_ref(), true)?.ok_or_else(
-                            || anyhow!("H16_EXEC_SYNC (up) returned no out_fence"),
+                        let up_out_fd =
+                            up.prog.exec_sync(up_in_fd.as_ref(), true)?.ok_or_else(
+                                || anyhow!("H16_EXEC_SYNC (up) returned no out_fence"),
+                            )?;
+                        let up_out_fd = ring.track_and_split_ane_fence(
+                            up_out_fd,
+                            up.quarantined.clone(),
                         )?;
-                    let up_out_fd = ring
-                        .track_and_split_ane_fence(up_out_fd, up.quarantined.clone())?;
-                    gate_sem_out.import_sync_file(Some(gate_out_fd))?;
-                    up_sem_out.import_sync_file(Some(up_out_fd))?;
+                        gate_sem_out.import_sync_file(Some(gate_out_fd))?;
+                        up_sem_out.import_sync_file(Some(up_out_fd))?;
+                        Ok(())
+                    })();
+                    if let Err(e) = handoff {
+                        gate.quarantined.store(true, Ordering::Release);
+                        up.quarantined.store(true, Ordering::Release);
+                        let _ = ring.push(pending1);
+                        return Err(e);
+                    }
                     ring.push(pending1)?;
 
                     let mid = ctx.begin()?;
@@ -2839,7 +3239,7 @@ impl AneDenseFfn {
                     mid.wait_external_semaphore(up_sem_out)?;
                     mid.external_buffer_acquire(gate_out_gpu)?;
                     mid.external_buffer_acquire(up_out_gpu)?;
-                    if *down_in_foreign {
+                    if down_in_foreign.load(Ordering::Acquire) {
                         mid.external_buffer_acquire(down_in_gpu)?;
                     }
                     ane_k::swiglu_f16(
@@ -2865,17 +3265,16 @@ impl AneDenseFfn {
 
             // 2. Kick `down` on ANE waiting on SwiGLU's fence, then unpack `down` -> `sout`.
             let pending2 = mid.commit()?;
-            *down_in_foreign = true;
-            pending2.wait_submitted()?;
-            let down_in_fd = down_sem_in.export_sync_file()?;
-            let down_out_fd = down
-                .prog
-                .exec_sync(down_in_fd.as_ref(), true)?
-                .ok_or_else(|| anyhow!("H16_EXEC_SYNC (down) returned no out_fence"))?;
-            let down_out_fd =
-                ring.track_and_split_ane_fence(down_out_fd, down.quarantined.clone())?;
-            down_sem_out.import_sync_file(Some(down_out_fd))?;
-            ring.push(pending2)?;
+            down_in_foreign.store(true, Ordering::Release);
+            handoff_ane_sync(
+                &down.prog,
+                pending2,
+                down_sem_in,
+                down_sem_out,
+                ring,
+                &down.quarantined,
+                "down",
+            )?;
 
             let next = begin_pass(ctx)?;
             next.wait_external_semaphore(down_sem_out)?;

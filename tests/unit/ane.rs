@@ -171,26 +171,40 @@ fn uapi_ioctl_numbers_and_offsets() {
     assert_eq!(IOCTL_ANE_BO_INIT, 0xc018_6441);
     assert_eq!(IOCTL_ANE_BO_FREE, 0xc008_6442);
     assert_eq!(IOCTL_ANE_SUBMIT, 0xc098_6443);
-    assert_eq!(IOCTL_ANE_H16_LOAD, 0xc058_6447);
+    assert_eq!(IOCTL_ANE_H16_LOAD_V1, 0xc058_6447);
+    assert_eq!(IOCTL_ANE_H16_LOAD_LEGACY, 0xc0e8_6447);
+    assert_eq!(IOCTL_ANE_H16_LOAD, 0xc0f8_6447);
     assert_eq!(IOCTL_ANE_H16_EXEC, 0x4010_6448);
     assert_eq!(IOCTL_ANE_H16_EXPORT_DMABUF, 0xc010_6449);
     assert_eq!(IOCTL_ANE_H16_EXEC_SYNC, 0xc018_644a);
     assert_eq!(IOCTL_ANE_SUBMIT_SYNC, 0xc0a8_644b);
+    assert_eq!(IOCTL_ANE_H16_SURFACE_CREATE, 0xc010_644c);
     assert_eq!(IOCTL_DRM_PRIME_HANDLE_TO_FD, 0xc00c_642d);
     assert_eq!(IOCTL_DRM_PRIME_FD_TO_HANDLE, 0xc00c_642e);
     assert_eq!(h16_mmap_offset(0), 1u64 << 32);
     assert_eq!(h16_mmap_offset(3), 4u64 << 32);
+    assert_eq!(size_of::<DrmAneH16SurfaceCreate>(), 16);
+    assert_eq!(size_of::<DrmAneH16Load>(), 248);
+    assert_eq!(std::mem::offset_of!(DrmAneH16Load, external_surfaces_ptr), 232);
+    assert_eq!(std::mem::offset_of!(DrmAneH16Load, external_surface_count), 240);
+    assert_eq!(std::mem::offset_of!(DrmAneH16Load, external_pad), 244);
 
     // effective_cap_flags only reads cap_flags when the kernel reports size >= 48.
     let mut caps = DrmAneGetCaps {
         size: 32,
-        cap_flags: DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT,
+        cap_flags: DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT
+            | DRM_ANE_CAP_H16_EXTERNAL_SURFACES,
         ..DrmAneGetCaps::default()
     };
     assert_eq!(effective_cap_flags(&caps), 0);
     caps.size = 40;
     assert_eq!(effective_cap_flags(&caps), 0);
     caps.size = 48;
+    assert_eq!(
+        effective_cap_flags(&caps),
+        DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT | DRM_ANE_CAP_H16_EXTERNAL_SURFACES
+    );
+    caps.cap_flags = DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT;
     assert_eq!(effective_cap_flags(&caps), DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT);
 
     let v3_m1 = AneDeviceInfo {
@@ -207,31 +221,43 @@ fn uapi_ioctl_numbers_and_offsets() {
     assert!(v3_m1.supports_h16_in_place());
     assert!(!v3_m1.supports_h16_dmabuf_sync());
     assert!(!v3_m1.drops_h16_replay_snapshot());
+    assert!(!v3_m1.supports_h16_external_surfaces());
     assert!(!v3_m1.supports_v1_dmabuf_sync());
 
-    // drm_minor alone must not enable snapshot drop without the capability bit.
+    // drm_minor alone must not enable snapshot drop or external surfaces without
+    // the corresponding capability bit.
     let mut v3_m5_no_cap = v3_m1.clone();
     v3_m5_no_cap.drm_minor = 5;
     assert!(v3_m5_no_cap.supports_h16_in_place());
     assert!(v3_m5_no_cap.supports_h16_dmabuf_sync());
     assert!(!v3_m5_no_cap.drops_h16_replay_snapshot());
+    assert!(!v3_m5_no_cap.supports_h16_external_surfaces());
 
-    let mut v3_cap = v3_m1.clone();
-    v3_cap.drm_minor = 4;
-    v3_cap.cap_flags = DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT;
-    assert!(v3_cap.drops_h16_replay_snapshot());
+    let mut v3_snap_only = v3_m1.clone();
+    v3_snap_only.drm_minor = 4;
+    v3_snap_only.cap_flags = DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT;
+    assert!(v3_snap_only.drops_h16_replay_snapshot());
+    assert!(!v3_snap_only.supports_h16_external_surfaces());
+
+    let mut v3_both_caps = v3_snap_only.clone();
+    v3_both_caps.cap_flags =
+        DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT | DRM_ANE_CAP_H16_EXTERNAL_SURFACES;
+    assert!(v3_both_caps.drops_h16_replay_snapshot());
+    assert!(v3_both_caps.supports_h16_external_surfaces());
 
     let v1_m1 = AneDeviceInfo {
         drm_major: 1,
         drm_minor: 1,
         abi_version: DRM_ANE_ABI_V1,
         chip_family: DRM_ANE_CHIP_H13,
-        cap_flags: DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT,
+        cap_flags: DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT
+            | DRM_ANE_CAP_H16_EXTERNAL_SURFACES,
         ..v3_m1
     };
     assert!(v1_m1.supports_v1_dmabuf_sync());
     assert!(!v1_m1.supports_h16_dmabuf_sync());
     assert!(!v1_m1.drops_h16_replay_snapshot());
+    assert!(!v1_m1.supports_h16_external_surfaces());
 }
 
 #[test]
@@ -380,4 +406,116 @@ fn hwx_kernel_resident_bytes_counts_snapshot_segments_and_aux() {
     push_u32(&mut with_pz, 0);
     with_pz.extend_from_slice(&hwx[32..]);
     assert_eq!(hwx_kernel_resident_bytes(&with_pz, &sec).unwrap(), total);
+
+    // Surface descriptor extraction preserves HWX __FVMLIB order, sizes, and directions.
+    let descs = hwx_surface_descs(&hwx).unwrap();
+    assert_eq!(
+        descs,
+        vec![
+            AneSurfaceDesc { index: 0, size: 0x4000, direction: SURFACE_DIR_INPUT },
+            AneSurfaceDesc { index: 1, size: 0x8000, direction: SURFACE_DIR_OUTPUT },
+        ]
+    );
+
+    // Binding external surfaces excludes those __FVMLIB segments from per-program
+    // kernel resident bytes while keeping __TEXT, __KERN_0, __DATA, aux, and EXPP.
+    let ext_both_no_snap =
+        hwx_kernel_resident_bytes_with_options(&hwx, &sec, false, Some(&[10, 11]))
+            .unwrap();
+    assert_eq!(ext_both_no_snap, without_snap - (0x4000 + 0x8000));
+    let ext_both_with_snap =
+        hwx_kernel_resident_bytes_with_options(&hwx, &sec, true, Some(&[10, 11]))
+            .unwrap();
+    assert_eq!(ext_both_with_snap, with_snap - (0x4000 + 0x8000));
+    let ext_in_only =
+        hwx_kernel_resident_bytes_with_options(&hwx, &sec, false, Some(&[10, -1]))
+            .unwrap();
+    assert_eq!(ext_in_only, without_snap - 0x4000);
+    let ext_out_only =
+        hwx_kernel_resident_bytes_with_options(&hwx, &sec, false, Some(&[-1, 11]))
+            .unwrap();
+    assert_eq!(ext_out_only, without_snap - 0x8000);
+    let ext_none =
+        hwx_kernel_resident_bytes_with_options(&hwx, &sec, false, Some(&[-1, -1]))
+            .unwrap();
+    assert_eq!(ext_none, without_snap);
+    // Mismatched external_surface_fds count is rejected.
+    assert!(
+        hwx_kernel_resident_bytes_with_options(&hwx, &sec, false, Some(&[10])).is_err()
+    );
+    // N programs sharing one pool account for pool_bytes + N * per_program_non_surface_bytes.
+    let pool_bytes = 0x4000 + 0x8000;
+    let n_progs = 4usize;
+    assert_eq!(
+        pool_bytes + n_progs * ext_both_no_snap,
+        n_progs * without_snap - (n_progs - 1) * pool_bytes
+    );
+}
+
+#[test]
+fn h16_load_extended_surfaces_flag_and_decoding() {
+    let mk = |index, size, direction| AneSurfaceDesc { index, size, direction };
+    // Up to 4 surfaces with 1 output stays on legacy H16_LOAD without DRM_ANE_H16_LOAD_SURFACES.
+    assert!(!needs_extended_load_surfaces(&[
+        mk(0, 0x4000, SURFACE_DIR_INPUT),
+        mk(1, 0x4000, SURFACE_DIR_OUTPUT),
+    ]));
+    assert!(!needs_extended_load_surfaces(&[
+        mk(0, 0x4000, SURFACE_DIR_INPUT),
+        mk(1, 0x4000, SURFACE_DIR_INPUT),
+        mk(2, 0x4000, SURFACE_DIR_INPUT),
+        mk(3, 0x8000, SURFACE_DIR_OUTPUT),
+    ]));
+    // > 4 surfaces or > 1 output requires DRM_ANE_H16_LOAD_SURFACES.
+    assert!(needs_extended_load_surfaces(&[
+        mk(0, 0x4000, SURFACE_DIR_INPUT),
+        mk(1, 0x4000, SURFACE_DIR_INPUT),
+        mk(2, 0x4000, SURFACE_DIR_INPUT),
+        mk(3, 0x4000, SURFACE_DIR_INPUT),
+        mk(4, 0x8000, SURFACE_DIR_OUTPUT),
+    ]));
+    assert!(needs_extended_load_surfaces(&[
+        mk(0, 0x4000, SURFACE_DIR_INPUT),
+        mk(1, 0x4000, SURFACE_DIR_OUTPUT),
+        mk(2, 0x8000, SURFACE_DIR_OUTPUT),
+    ]));
+
+    let mut args = DrmAneH16Load {
+        surface_count: 6,
+        surface_size: [0x4000, 0x8000, 0xc000, 0x10000],
+        surface_direction: [
+            SURFACE_DIR_INPUT,
+            SURFACE_DIR_INPUT,
+            SURFACE_DIR_INPUT,
+            SURFACE_DIR_INPUT,
+        ],
+        ..DrmAneH16Load::default()
+    };
+    args.ext_surface_size[0] = 0x14000;
+    args.ext_surface_direction[0] = SURFACE_DIR_OUTPUT;
+    args.ext_surface_size[1] = 0x18000;
+    args.ext_surface_direction[1] = SURFACE_DIR_OUTPUT;
+
+    // Without extended flag, surface_count > 4 is rejected.
+    assert!(decode_h16_load_surfaces(&args, false).is_err());
+
+    // With extended flag, slots 0..4 come from surface_* and slots 4..6 from ext_surface_*.
+    let decoded = decode_h16_load_surfaces(&args, true).unwrap();
+    assert_eq!(
+        decoded,
+        vec![
+            mk(0, 0x4000, SURFACE_DIR_INPUT),
+            mk(1, 0x8000, SURFACE_DIR_INPUT),
+            mk(2, 0xc000, SURFACE_DIR_INPUT),
+            mk(3, 0x10000, SURFACE_DIR_INPUT),
+            mk(4, 0x14000, SURFACE_DIR_OUTPUT),
+            mk(5, 0x18000, SURFACE_DIR_OUTPUT),
+        ]
+    );
+
+    // Zero or > DRM_ANE_H16_SURFACES_MAX is rejected even when extended.
+    args.surface_count = 0;
+    assert!(decode_h16_load_surfaces(&args, true).is_err());
+    args.surface_count = (DRM_ANE_H16_SURFACES_MAX + 1) as u32;
+    assert!(decode_h16_load_surfaces(&args, true).is_err());
 }
