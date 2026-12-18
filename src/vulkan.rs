@@ -5046,6 +5046,14 @@ impl<'a> ComputePass<'a> {
         })
     }
 
+    /// Finish a graph with explicit dependency levels before handing the
+    /// pass to an encoder that expects a barrier after every dispatch.
+    pub(crate) fn resume_serial(&mut self) -> Result<()> {
+        self.memory_barrier()?;
+        self.concurrent = false;
+        Ok(())
+    }
+
     /// Orders all prior dispatches' buffer writes before both subsequent
     /// compute reads and indirect dispatch command reads (`vkCmdDispatchIndirect`).
     pub fn memory_barrier_indirect(&self) -> Result<()> {

@@ -860,3 +860,66 @@ fn nano_gdp_projection_boundaries() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires resident LILY_MISTRAL5_DIR"]
+fn nano_overlap_matches_serial_target() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let dir = std::env::var("LILY_MISTRAL5_DIR")?;
+    let mut model = Nano::load(&ctx, Path::new(&dir), &LoadOptions::default())?;
+    assert_eq!(model.placement, Placement::Resident);
+    // A ring keeps the serial target schedule. Remove all ANE programs so
+    // both arms use exactly the same GPU projections.
+    model.ane = None;
+    let mut prefix = model.new_state(&ctx, 2060)?;
+    let mut a = model.new_scratch_with_capacity(&ctx, 2060)?;
+    let b = model.new_scratch_with_capacity(&ctx, 2060)?;
+    let prompt: Vec<u32> = (0..2060).map(|i| (i * 137 + 1) % 32000).collect();
+    for pos in [0, 2047, 2051] {
+        let start = prefix.pos;
+        if start < pos {
+            model.prefill(&ctx, &mut prefix, &mut a, &prompt[start..pos], None)?;
+        }
+        let saved = prefix.snapshot(&ctx)?;
+        for rows in 1..=4 {
+            let run = |s: &Scratch, serial: bool| -> Result<_> {
+                let mut state = model.new_state(&ctx, pos + rows)?;
+                state.copy_prefix_from(&ctx, &prefix, pos)?;
+                state.restore(&ctx, &saved)?;
+                let token = s.inputs.view(0, &[rows])?;
+                token.write_bytes(bytemuck::cast_slice(&prompt[pos..pos + rows]))?;
+                let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+                let replay = f32s(&ctx, (rows - 1).max(1) * RECURRENT)?;
+                let g = model.target(
+                    &ctx,
+                    &state,
+                    s,
+                    &token,
+                    (rows > 1).then_some(&replay),
+                    serial.then_some(&mut ring),
+                )?;
+                // The readout consumes the final residual immediately, then
+                // the output projection consumes the readout in serial order.
+                let logits = f32s(&ctx, rows * VOCAB)?;
+                g.read(s, &model.w.readout, &s.x)?;
+                g.linear(&model.w.output, &s.x, &logits, false)?;
+                g.pass.commit_wait()?;
+                Ok((state, replay, logits))
+            };
+            let (reference, checkpoints, logits) = run(&a, true)?;
+            let (actual, replay, output) = run(&b, false)?;
+            let equal = |label: &str, x: &Tensor, y: &Tensor| {
+                assert!(x.contents() == y.contents(), "{label} at {pos} + {rows}");
+            };
+            equal("logits", &logits, &output);
+            equal("recurrent state", &reference.recurrent, &actual.recurrent);
+            if rows > 1 {
+                equal("rollback", &checkpoints, &replay);
+            }
+            for (x, y) in reference.kv.iter().zip(&actual.kv) {
+                equal("KV cache", x, y);
+            }
+        }
+    }
+    Ok(())
+}
