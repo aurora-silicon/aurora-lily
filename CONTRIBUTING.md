@@ -49,15 +49,15 @@ LILY_QWEN36_GGUF=/path/to/model.gguf cargo test --release --locked \
 
 Use the module prefix alone (for example `qwen36::`) to run both cases.
 
-| Module | Checkpoint variable |
-|---|---|
-| `qwen4exp` | `LILY_MODEL_DIR_FLASH` |
-| `qwen36` | `LILY_QWEN36_GGUF` |
-| `gemma4` | `LILY_GEMMA4_GGUF` |
-| `glm53` | `LILY_GLM53_GGUF` |
-| `deepseek4` | `LILY_DS4_GGUF` |
-| `inkling2` | `LILY_INKLING2_GGUF` |
-| `mistral5` (Linux) | `LILY_MISTRAL5_DIR` |
+The [generation registry](src/registry.rs) supplies the test names and
+checkpoint variables. To list the backends built for this platform, run
+`cargo test --locked --test test_engine_conformance -- --exact generation_backends --nocapture`.
+This listing needs neither a GPU nor weights. For example, on Linux set
+`LILY_GLIMMER_GGUF` to the Glimmer target file and `LILY_DFLASH2` to its
+assistant directory for `glimmer::speculation`.
+
+See the [model port guide](docs/adding-a-model.md) for choosing kernels and
+testing a new backend.
 
 ## Adding a kernel
 

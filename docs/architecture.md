@@ -12,8 +12,10 @@ for its million-token window and reuses the shared DFlash2 implementation.
 
 ## Adding a generation model
 
-Start with `ModelState` for the concrete session and scratch types, then
-implement the following contracts from `src/engine.rs`.
+See the [model port guide](adding-a-model.md) for kernel choices, assistant
+integration and a worked test sequence. Start with `ModelState` for the
+concrete session and scratch types, then implement the following contracts
+from `src/engine.rs`.
 
 | Contract | What the backend supplies |
 |---|---|
@@ -30,10 +32,10 @@ Concrete callers should import the trait that provides each method.
 `Capabilities::of` queries the loaded configuration, so a base checkpoint
 and a checkpoint with a drafter can report different features.
 
-Add the architecture names and aliases to
-`src/registry.rs` once for the server, benchmark, probe and checkpoint
-tests. The dispatch selects a concrete model at startup. Embedding models
-have their own entry points.
+Add one row to `generation_backends!` in `src/registry.rs`. It supplies the
+server, benchmark, probe, checkpoint tests and benchmark matrix. Dispatch
+selects a concrete model at startup. Embedding models have their own entry
+points.
 
 - Reuse the projection and grouped MoE helpers in `src/kernels/` for
   compatible weight layouts. The model selects the kernel family and
@@ -52,8 +54,8 @@ have their own entry points.
   once for writing and restoring shorter prefixes. Snapshot any recurrent
   state and version the disk format with the checkpoint and execution
   settings needed for a compatible restore.
-- Register session and speculation cases in `tests/test_engine_conformance.rs`.
-  See [the checkpoint test instructions](../CONTRIBUTING.md#engine-conformance).
+- Run the generated session and speculation cases using the
+  [checkpoint test instructions](../CONTRIBUTING.md#engine-conformance).
 
 ### From load to execution
 
