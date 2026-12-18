@@ -110,12 +110,27 @@ fn random_quant(
     (w, dequant)
 }
 
+/// The historical kernel indexes the 16x16 registers directly. The CPU
+/// and tile-height comparisons also run with the 8x8 implementation.
+fn grouped_nax_supported(ctx: &MetalContext) -> bool {
+    if ctx.matrix_units() {
+        return true;
+    }
+    for tile in [MoeTile::T32Sg4, MoeTile::T64Sg4] {
+        assert!(ctx.pipeline(tile.nax_kernel(), SOURCE, MslVersion::V4_0).is_err());
+    }
+    false
+}
+
 /// Fused-q4 grouped GEMM vs the dequant-then-matmul reference over a
 /// multi-expert stack; expert row counts cover empty/sub-tile/exact/
 /// straddle/multi-tile, so m_end clipping is exercised on every edge.
 #[test]
 fn gemm_q4_grouped_matches_cpu() {
     let ctx = MetalContext::new().expect("metal context");
+    if !grouped_nax_supported(&ctx) && !ctx.matrix8_bf16() {
+        return;
+    }
     let mut rng = StdRng::seed_from_u64(21);
     for (k, n_per) in [(64, 64), (2048, 64), (512, 128)] {
         let tile = MoeTile::T32Sg4;
@@ -513,6 +528,9 @@ fn tiled_block_map(counts: &[usize], n_per: usize, t: usize) -> Vec<u32> {
 #[test]
 fn gemm_q4_grouped_tiles_bit_identical_across_heights() {
     let ctx = MetalContext::new().expect("metal context");
+    if !grouped_nax_supported(&ctx) && !ctx.matrix8_bf16() {
+        return;
+    }
     let mut rng = StdRng::seed_from_u64(29);
     let cases: [(&str, Vec<usize>, usize, usize); 4] = [
         // Ragged straddles of every tile height's edges.
@@ -1213,6 +1231,9 @@ fn output_bits(t: &Tensor) -> Vec<u32> {
 #[test]
 fn gemm_q4_grouped_bit_identical_to_previous_kernel() {
     let ctx = MetalContext::new().expect("metal context");
+    if !grouped_nax_supported(&ctx) {
+        return;
+    }
     let mut rng = StdRng::seed_from_u64(31);
     let counts = [
         0usize, 1, 7, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 96, 127, 128, 129, 200,
@@ -1498,6 +1519,22 @@ const SPLIT_TILES: [FusedTile; 7] = [
     FusedTile { mb: 4, k: 8 },
 ];
 
+/// The dense fused shaders require 16x16 register access. On other
+/// devices, check that named dispatch cannot bypass the staged route.
+#[cfg(target_os = "linux")]
+fn dense_fused_supported(ctx: &MetalContext, tiles: &[FusedTile]) -> bool {
+    if ctx.matrix_units() {
+        return true;
+    }
+    for tile in tiles {
+        for bits in [4, 8] {
+            let name = tile.kernel(bits).expect("tile");
+            assert!(ctx.pipeline(name, SOURCE, MslVersion::V4_0).is_err());
+        }
+    }
+    false
+}
+
 /// The split-K tiles of the fused dense GEMM against an f64 product of the
 /// staged route's bf16 weights (read back from its scratch) and the bf16
 /// activations, at the model's long-K and short-N shapes and odd ones,
@@ -1512,6 +1549,9 @@ const SPLIT_TILES: [FusedTile; 7] = [
 #[test]
 fn gemm_quant_split_matches_reference() {
     let ctx = MetalContext::new().expect("metal context");
+    if !dense_fused_supported(&ctx, &SPLIT_TILES) {
+        return;
+    }
     let mut rng = StdRng::seed_from_u64(43);
     let shapes = [
         (8usize, 320usize, 10240usize),
@@ -1605,6 +1645,9 @@ fn gemm_quant_split_matches_reference() {
 #[test]
 fn gemm_quant_fused_matches_staged() {
     let ctx = MetalContext::new().expect("metal context");
+    if !dense_fused_supported(&ctx, &FUSED_TILES) {
+        return;
+    }
     let mut rng = StdRng::seed_from_u64(41);
     let shapes = [
         (4usize, 6144usize, 2560usize),
@@ -1814,7 +1857,11 @@ fn fused_route_limits_and_rejections() {
     let pass = ctx.begin().expect("pass");
     let tile = FusedTile { mb: 1, k: 1 };
     let out = Tensor::zeros(&ctx, &[32, 320], DType::BF16).expect("c");
-    assert!(gemm_quant_fused_nt(&ctx, &pass, &a, &w, &out, tile).is_ok());
+    assert_eq!(
+        gemm_quant_fused_nt(&ctx, &pass, &a, &w, &out, tile).is_ok(),
+        ctx.matrix_units(),
+        "the valid tile requires a verified 16x16 layout"
+    );
     for t in [(3, 1), (1, 64), (4, 16)] {
         let t = FusedTile { mb: t.0, k: t.1 };
         assert!(
@@ -1894,10 +1941,10 @@ fn project_mat_routes_match_staged() {
         let staged = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c");
         let scratch_ref = Tensor::zeros(&ctx, &[n, k], DType::BF16).expect("scratch");
         let scratch = Tensor::zeros(&ctx, &[n, k], DType::BF16).expect("scratch");
-        let route = fused_route(&a, &w, &c);
+        let route = ctx.matrix_units().then(|| fused_route(&a, &w, &c)).flatten();
         assert_eq!(
             route.is_some(),
-            k % 64 == 0 && gs >= 64,
+            ctx.matrix_units() && k % 64 == 0 && gs >= 64,
             "{label}: route {route:?}"
         );
         let pass = ctx.begin().expect("pass");

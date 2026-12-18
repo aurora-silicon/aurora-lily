@@ -423,7 +423,9 @@ fn grouped_experts_match_the_gathers() {
                 used,
             )
             .unwrap();
-            moe_grouped(
+            let grouped_experts =
+                if ctx.matrix_units() { moe_grouped } else { moe_grouped_sgemm };
+            grouped_experts(
                 &ctx,
                 p,
                 &wg,
@@ -624,7 +626,9 @@ fn out_of_range_ids_stay_inside_their_tables() {
             )
             .unwrap();
             let shared = SharedAdd { out: &tso, gate: &tsg };
-            moe_grouped(
+            let grouped_experts =
+                if ctx.matrix_units() { moe_grouped } else { moe_grouped_sgemm };
+            grouped_experts(
                 &ctx, p, &wg, &wu, &wd, ff, h, &tx, &tsel, &tsc, shared, &grouped, &sc,
                 None, m, used, experts,
             )

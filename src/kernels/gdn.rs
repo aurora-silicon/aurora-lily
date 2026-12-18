@@ -616,11 +616,14 @@ pub fn gdn_prefill_mid(
     static FORCED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let forced = FORCED.get_or_init(|| std::env::var("LILY_GDN_SCAN_KERNEL").ok());
     let m = a.numel() / a_log.numel().max(1);
-    let default = if mid.is_none() && staging.chunk.is_some() && m >= GDN_CHUNK_MIN_ROWS
+    let default = if mid.is_none()
+        && staging.chunk.is_some()
+        && m >= GDN_CHUNK_MIN_ROWS
+        && ctx.matrix_units()
     {
         GDN_CHUNK_SCAN
     } else {
-        GDN_SCAN_KERNEL
+        serial_scan(ctx, m)
     };
     let scan_name = forced.as_deref().unwrap_or(default);
     gdn_prefill_scan_named(
@@ -643,6 +646,23 @@ pub fn gdn_prefill_mid(
 
 /// The token-serial prefill scan kernel.
 const GDN_SCAN_KERNEL: &str = "gdn_prefill_regscan";
+#[cfg(target_os = "linux")]
+const GDN_VERIFY_KERNEL: &str = "gdn_verify_regscan";
+
+/// Select the fused verify shader for short runs, including a chunk's
+/// tail. Explicit shader names must still run the requested kernel so a
+/// timing or carry check never compares two different implementations.
+fn serial_scan(_ctx: &MetalContext, _rows: usize) -> &'static str {
+    #[cfg(target_os = "linux")]
+    if (1..=16).contains(&_rows)
+        && _ctx.max_workgroup_invocations() >= 128
+        && std::env::var_os("LILY_GDN_VERIFY_FUSED").is_none_or(|v| v != "0")
+    {
+        return GDN_VERIFY_KERNEL;
+    }
+    GDN_SCAN_KERNEL
+}
+
 /// The name that selects the chunked scan (`gdn_chunk_wy` + `gdn_chunk_scan`).
 pub const GDN_CHUNK_SCAN: &str = "gdn_chunk";
 
@@ -788,7 +808,7 @@ pub fn gdn_prefill_scan_named(
             scale,
             num_k_heads,
             None,
-            GDN_SCAN_KERNEL,
+            serial_scan(ctx, tail_len),
         );
     }
     let mid_count = match mid {
@@ -810,12 +830,9 @@ pub fn gdn_prefill_scan_named(
     };
 
     #[cfg(target_os = "linux")]
-    if scan_name == GDN_SCAN_KERNEL
-        && (1..=16).contains(&m)
-        && ctx.max_workgroup_invocations() >= 128
-        && std::env::var_os("LILY_GDN_VERIFY_FUSED").is_none_or(|v| v != "0")
-    {
-        let scan = ctx.pipeline("gdn_verify_regscan", SOURCE, MslVersion::V3_1)?;
+    if scan_name == GDN_VERIFY_KERNEL {
+        ensure!((1..=16).contains(&m), "fused GDN verify takes 1..=16 rows");
+        let scan = ctx.pipeline(GDN_VERIFY_KERNEL, SOURCE, MslVersion::V3_1)?;
         return pass.dispatch_at(
             &scan,
             &[

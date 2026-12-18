@@ -632,11 +632,17 @@ fn the_hold_is_read_at_each_use_from_the_runtime_settings_handle() {
 #[cfg(target_os = "linux")]
 fn kernel_kept_bytes() -> Option<u64> {
     for entry in std::fs::read_dir("/sys/class/drm").ok()?.flatten() {
-        if let Ok(text) = std::fs::read_to_string(entry.path().join("device/gpu_memory")) {
-            return text
-                .lines()
-                .find_map(|line| line.strip_prefix("user_kept "))
-                .and_then(|value| value.trim().parse().ok());
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let path = entry.path().join("device/gpu_memory");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => panic!("reading {}: {e}", path.display()),
+        };
+        if let Some(value) = text.lines().find_map(|l| l.strip_prefix("user_kept ")) {
+            return Some(value.trim().parse().expect("numeric user_kept"));
         }
     }
     None
@@ -653,15 +659,27 @@ fn the_kernel_keeps_pinned_memory_resident() {
         eprintln!("skipped: the Vulkan device cannot keep memory resident");
         return;
     }
+    // The residency extension and the kernel's optional accounting
+    // export are independent. Still exercise the pin on both kinds of host.
     let bufs = buffers(&ctx);
     let payload: u64 = bufs.iter().map(|b| b.length() as u64).sum();
-    let before = kernel_kept_bytes().expect("gpu_memory reports user_kept");
+    let before = kernel_kept_bytes();
     let mut pin =
         WeightPin::new(bufs.clone(), PinDecision::Pin, 60, normal_pressure).expect("pin");
     assert!(pin.before_request(Instant::now()).pinned());
-    let pinned = kernel_kept_bytes().expect("user_kept");
-    assert!(pinned >= before + payload, "{before} -> {pinned} with {payload} pinned");
+    assert!(wired(&bufs).into_iter().all(|held| held));
+    let pinned = kernel_kept_bytes();
     drop(pin);
-    let after = kernel_kept_bytes().expect("user_kept");
-    assert!(after + payload <= pinned, "{pinned} -> {after} after the release");
+    assert!(wired(&bufs).into_iter().all(|held| !held));
+    if let Some(before) = before {
+        let pinned = pinned.expect("user_kept disappeared while pinning");
+        assert!(
+            pinned >= before + payload,
+            "{before} -> {pinned} with {payload} pinned"
+        );
+        let after = kernel_kept_bytes().expect("user_kept disappeared after release");
+        assert!(after + payload <= pinned, "{pinned} -> {after} after the release");
+    } else {
+        eprintln!("kernel byte check unavailable: no gpu_memory user_kept counter");
+    }
 }

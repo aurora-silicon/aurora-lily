@@ -135,9 +135,11 @@ fn matrix_unit_kernels_are_refused_without_matrix_units() {
                 && !ctx.dev.matrix_units
                 && !ctx.matrix8_bf16()
                 && !ctx.matrix8_f16())
-            || (!ctx.dev.matrix16_int8_hw && spirv_needs_matrix16_int8(&words))
-            || (!ctx.dev.matrix_units
-                && (ctx.matrix8_bf16() || ctx.matrix8_f16())
+            || (!ctx.matrix16_int8()
+                && !(ctx.dev.matrix16_int8_hw && name == "cmat_i8_layout_probe")
+                && spirv_needs_matrix16_int8(&words))
+            || (!ctx.matrix_units()
+                && !(ctx.dev.matrix_units && name == "cmat_bf16_layout_probe")
                 && spirv_needs_matrix16(&words));
         let module = ctx.dev.module(name);
         if unsupported {
