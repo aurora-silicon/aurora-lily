@@ -845,7 +845,13 @@ impl Graph<'_> {
         state: &Tensor,
         slot: usize,
         replay: Option<&Tensor>,
+        route: Option<&Routed>,
     ) -> Result<()> {
+        self.pass.memory_barrier()?;
+        if let Some(r) = route {
+            self.pick_experts(s, r)?;
+        }
+        // Q, K and V write disjoint histories and rollback slots.
         let offset = slot * GDP_WORDS;
         let mut history = offset + 24 * 64 * 128;
         for (x, w) in [&s.q, &s.k, &s.v].into_iter().zip(&g.conv) {
@@ -867,6 +873,10 @@ impl Graph<'_> {
             }
             history += n * 3;
         }
+        self.pass.memory_barrier()?;
+        if let Some(r) = route {
+            self.expert_first(s, r)?;
+        }
         let matrix = state.view(offset, &[24 * 64 * 128])?;
         let mut tensors = [
             &s.q, &s.k, &s.v, &s.beta, &s.decay, &g.a, &g.dt, &s.gate, &matrix,
@@ -886,6 +896,10 @@ impl Graph<'_> {
         } else {
             self.dispatch("nano_gdp", &tensors[..10], &[self.rows], (384, 1, 1), 128)?;
         }
+        self.pass.memory_barrier()?;
+        if let Some(r) = route {
+            self.expert_second(s, r)?;
+        }
         self.run("nano_gate_norm", &[&s.mixed, &g.norm], &[], (24, 1), 32)
     }
     fn append_kv(
@@ -899,6 +913,7 @@ impl Graph<'_> {
         self.linear(&a.k, &s.x, &kv[0].view(pos * 256, &[self.rows * 256])?, false)?;
         self.linear(&a.v, &s.x, &kv[1].view(pos * 256, &[self.rows * 256])?, false)?;
         self.linear(&idx.k, &s.x, &s.ik, false)?;
+        self.pass.memory_barrier()?;
         self.run(
             "nano_norm",
             &[
@@ -920,9 +935,15 @@ impl Graph<'_> {
         kv: &[Tensor],
         pos: usize,
         a: &Projections,
+        route: Option<&Routed>,
     ) -> Result<()> {
+        // Q, K, V and the index projections share only read-only inputs.
         self.append_kv(s, idx, kv, pos, a)?;
-        if pos + self.rows > 2048 {
+        if let Some(r) = route {
+            self.pick_experts(s, r)?;
+        }
+        let indexed = pos + self.rows > 2048;
+        if indexed {
             self.run(
                 "nano_norm",
                 &[&s.x, &idx.q_norm[0], &idx.q_norm[1], &s.update],
@@ -930,8 +951,18 @@ impl Graph<'_> {
                 (1, 1),
                 256,
             )?;
+        }
+        self.pass.memory_barrier()?;
+        if let Some(r) = route {
+            self.expert_first(s, r)?;
+        }
+        if indexed {
             self.linear(&idx.q, &s.update, &s.iq, false)?;
             self.linear(&idx.weights, &s.x, &s.iw, false)?;
+            self.pass.memory_barrier()?;
+            if let Some(r) = route {
+                self.expert_second(s, r)?;
+            }
             // All rows can share the same KV prefix. Only the scores
             // are temporary. Keep each selected set for the final MQA.
             for first in (0..self.rows).step_by(ane::SCORE_ROWS) {
@@ -951,6 +982,7 @@ impl Graph<'_> {
                     (end.div_ceil(8).min(32768), end.div_ceil(262144), rows),
                     256,
                 )?;
+                self.pass.memory_barrier()?;
                 self.dispatch(
                     "nano_select",
                     &[&s.scores, &selected],
@@ -958,6 +990,7 @@ impl Graph<'_> {
                     (1, 1, rows),
                     256,
                 )?;
+                self.pass.memory_barrier()?;
             }
         }
         self.run(
@@ -966,17 +999,57 @@ impl Graph<'_> {
             &[pos + 1],
             (16, 1),
             256,
-        )
+        )?;
+        if !indexed && let Some(r) = route {
+            self.pass.memory_barrier()?;
+            self.expert_second(s, r)?;
+        }
+        Ok(())
     }
-    fn route(&mut self, s: &Scratch, r: &Routed, stream: bool) -> Result<()> {
-        self.linear(&r.gate, &s.shortcut, &s.router, false)?;
+    fn pick_experts(&self, s: &Scratch, r: &Routed) -> Result<()> {
         self.run(
             "nano_route",
             &[&s.router, &r.bias, &s.ids, &s.weights],
             &[],
             (1, 1),
             32,
-        )?;
+        )
+    }
+    fn expert_first(&self, s: &Scratch, r: &Routed) -> Result<()> {
+        let b = &r.bank.data;
+        self.run(
+            "nano_expert",
+            &[&b[0], &b[1], &s.ids, &s.latent, &s.mid],
+            &[768],
+            (1024, 10),
+            128,
+        )
+    }
+    fn expert_second(&self, s: &Scratch, r: &Routed) -> Result<()> {
+        let b = &r.bank.data;
+        self.run(
+            "nano_expert",
+            &[&b[2], &b[3], &s.ids, &s.mid, &s.expert],
+            &[4096],
+            (192, 10),
+            128,
+        )
+    }
+    fn combine(&self, s: &Scratch) -> Result<()> {
+        self.run("nano_combine", &[&s.expert, &s.weights, &s.latent], &[], (3, 1), 256)
+    }
+    fn routed_norm(&self, s: &Scratch, r: &Routed) -> Result<()> {
+        self.run(
+            "nano_norm",
+            &[&s.latent, &r.norm, &r.norm, &s.latent],
+            &[768, 0],
+            (1, 1),
+            256,
+        )
+    }
+    fn route(&mut self, s: &Scratch, r: &Routed, stream: bool) -> Result<()> {
+        self.linear(&r.gate, &s.shortcut, &s.router, false)?;
+        self.pick_experts(s, r)?;
         if stream {
             let completed = std::mem::replace(&mut self.pass, self.ctx.begin()?);
             completed.commit_wait()?;
@@ -1022,35 +1095,11 @@ impl Graph<'_> {
                 128,
             )?;
         } else {
-            self.run(
-                "nano_expert",
-                &[&b[0], &b[1], &s.ids, &s.latent, &s.mid],
-                &[768],
-                (1024, 10),
-                128,
-            )?;
-            self.run(
-                "nano_expert",
-                &[&b[2], &b[3], &s.ids, &s.mid, &s.expert],
-                &[4096],
-                (192, 10),
-                128,
-            )?;
+            self.expert_first(s, r)?;
+            self.expert_second(s, r)?;
         }
-        self.run(
-            "nano_combine",
-            &[&s.expert, &s.weights, &s.latent],
-            &[],
-            (3, 1),
-            256,
-        )?;
-        self.run(
-            "nano_norm",
-            &[&s.latent, &r.norm, &r.norm, &s.latent],
-            &[768, 0],
-            (1, 1),
-            256,
-        )?;
+        self.combine(s)?;
+        self.routed_norm(s, r)?;
         self.linear(&r.up, &s.latent, &s.routed, false)
     }
 }
@@ -1107,19 +1156,20 @@ impl Nano {
                 && state.pos + token.numel() <= state.cap,
             "Nano cache exhausted"
         );
-        let mut g = Graph { split: None, ctx, pass: ctx.begin()?, rows: token.numel() };
+        let overlap = token.numel() <= 4
+            && self.placement == Placement::Resident
+            && ring.is_none();
+        let pass = if overlap { ctx.begin_concurrent()? } else { ctx.begin()? };
+        let mut g = Graph { split: None, ctx, pass, rows: token.numel() };
         // A decode or short verification pass fits in one GPU job. Keep
         // prefill and long-context indexer sweeps on bounded submissions.
-        if g.rows <= 4
-            && state.pos + g.rows <= 2048
-            && self.placement == Placement::Resident
-            && ring.is_none()
-        {
+        if overlap && state.pos + g.rows <= 2048 {
             g.pass.set_short();
         }
         g.run("nano_embed", &[&self.w.embedding, token, &s.wide], &[], (12, 1), 256)?;
         let (mut recurrent, mut sparse) = (0, 0);
         for (block, b) in self.w.blocks.iter().enumerate() {
+            g.pass.memory_barrier()?;
             // The first recurrent state feeds every downstream router.
             // Keep its entire block on the original float reduction. See
             // docs/mistral5.md for the sparse-boundary sensitivity check.
@@ -1130,8 +1180,18 @@ impl Nano {
             if let Some((read, _)) = routed {
                 g.read(s, read, &s.shortcut)?;
             }
+            // Both reads see the incoming residual. The shortcut has its
+            // own projections and can run alongside the mixer up to the
+            // point where the shared expert needs to reuse s.mid.
+            let mut parallel = None;
             if let Some(a) = &b.attention {
                 g.read(s, &a.conn.read, &s.x)?;
+                g.pass.memory_barrier()?;
+                if overlap && let Some((_, r)) = routed.take() {
+                    g.linear(&r.gate, &s.shortcut, &s.router, false)?;
+                    g.linear(&r.down, &s.shortcut, &s.latent, false)?;
+                    parallel = Some(r);
+                }
                 match &a.mixer {
                     Mixer::Gdp(m) => {
                         if let Some(ring) = ring.as_deref_mut()
@@ -1173,28 +1233,53 @@ impl Nano {
                         } else {
                             g.gdp_inputs(s, &a.proj, m)?;
                         }
-                        g.gdp(s, m, &state.recurrent, recurrent, replay)?;
+                        g.gdp(s, m, &state.recurrent, recurrent, replay, parallel)?;
                         recurrent += 1;
                     }
                     Mixer::Sparse(m) => {
                         g.linear(&a.proj.q, &s.x, &s.q, false)?;
-                        g.sparse(s, m, &state.kv[sparse * 3..], state.pos, &a.proj)?;
+                        g.sparse(
+                            s,
+                            m,
+                            &state.kv[sparse * 3..],
+                            state.pos,
+                            &a.proj,
+                            parallel,
+                        )?;
                         sparse += 1;
                     }
                 }
+                g.pass.memory_barrier()?;
+                if parallel.is_some() {
+                    g.combine(s)?;
+                }
                 g.linear(&a.proj.out, &s.mixed, &s.update, false)?;
+                g.pass.memory_barrier()?;
+                if let Some(r) = parallel {
+                    g.routed_norm(s, r)?;
+                }
                 g.write(s, &a.conn, false)?;
             }
             if let Some(f) = &b.ffn {
+                if b.attention.is_some() {
+                    g.pass.memory_barrier()?;
+                }
                 if let Some((_, r)) = routed {
                     g.route(s, r, self.placement != Placement::Resident)?;
                 }
+                if let Some(r) = parallel {
+                    g.linear(&r.up, &s.latent, &s.routed, false)?;
+                }
                 g.read(s, &f.conn.read, &s.x)?;
+                g.pass.memory_barrier()?;
                 g.linear(&f.w1, &s.x, &s.mid, true)?;
+                g.pass.memory_barrier()?;
                 g.linear(&f.w2, &s.mid, &s.update, false)?;
+                g.pass.memory_barrier()?;
                 g.write(s, &f.conn, f.routed.is_some())?;
             }
         }
+        g.pass.resume_serial()?;
         Ok(g)
     }
 }

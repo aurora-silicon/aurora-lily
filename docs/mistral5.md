@@ -236,6 +236,14 @@ per recurrent block, or 160 per target pass. The BF16 weights, float32
 dot products and reduction order stay the same. The ANE path still
 produces four projections and leaves beta and decay on the GPU.
 
+For resident targets of one to four rows without an ANE handoff, the
+GPU can run the shortcut experts alongside attention. Both read the
+incoming residual. The three GDP convolutions update separate histories
+and verification checkpoints, so they can also run together. The shared
+expert waits for the updated residual and the routed branch to finish
+using its scratch. Readout and sampling resume serial execution. Larger
+batches, ANE handoffs and streamed experts keep their previous ordering.
+
 Lily submits these short target passes as one GPU job when all experts
 are resident, no ANE handoff is needed and the context fits the dense
 attention window (2,048 tokens). Longer contexts keep bounded batches

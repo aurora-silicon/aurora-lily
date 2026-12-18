@@ -195,7 +195,7 @@ impl Graph<'_> {
         self.linear(&m.linear, &s.wide, residual, false)?;
         self.rms(residual, &m.attention_norm, &s.x)?;
         self.linear(&m.proj.q, &s.x, &s.q, false)?;
-        self.sparse(s, &m.indexer, kv, pos, &m.proj)?;
+        self.sparse(s, &m.indexer, kv, pos, &m.proj, None)?;
         self.linear(&m.proj.out, &s.mixed, &s.update, false)?;
         self.rms(residual, &m.shortcut_norm, &s.shortcut)?;
         self.run(
