@@ -1,6 +1,47 @@
 use super::*;
 
 #[test]
+fn verified_prefix_excludes_the_fresh_draw_even_when_the_context_clips_a_match() {
+    let drafts = [4, 5, 6, 7];
+    for verified in 0..drafts.len() {
+        let prefix = verified_prefix(&drafts, &drafts[..=verified]).unwrap();
+        assert_eq!(prefix.verified, verified);
+        assert_eq!(prefix.confirmed, verified);
+    }
+    let full = verified_prefix(&drafts, &[4, 5, 6, 7, 8]).unwrap();
+    assert_eq!((full.verified, full.confirmed), (4, 4));
+    let plain = verified_prefix(&[], &[9]).unwrap();
+    assert_eq!((plain.verified, plain.confirmed), (0, 0));
+}
+
+#[test]
+fn verified_prefix_stops_at_the_first_miss_and_can_be_cut_short() {
+    let draws = [4, 5, 9, 7, 8];
+    let prefix = verified_prefix(&[4, 5, 6, 7], &draws).unwrap();
+    assert_eq!((prefix.verified, prefix.confirmed), (4, 2));
+    assert_eq!(kept_rows(prefix.confirmed, draws.len()).unwrap(), 3);
+    // A callback ending at 5 keeps the pending input and draft 4 fed.
+    assert_eq!(kept_rows(1, draws.len()).unwrap(), 2);
+    assert_eq!(kept_rows(0, 1).unwrap(), 1);
+    assert!(kept_rows(1, 1).is_err());
+    assert!(kept_rows(usize::MAX, 0).is_err());
+    assert!(verified_prefix(&[4], &[]).is_err());
+    assert!(verified_prefix(&[4], &[4, 5, 6]).is_err());
+}
+
+#[test]
+fn fully_clipped_copies_do_not_count_as_misses() {
+    let mut copy = ContextCopy::new(true);
+    let initial = copy.copy_alpha;
+    for _ in 0..2 {
+        copy.note_outcome_with_mtp(true, 0, 0, 0.8);
+    }
+    assert_eq!(copy.copy_alpha, initial);
+    assert_eq!(copy.copy_steps, 0);
+    assert_eq!(copy.cooldown, 0);
+}
+
+#[test]
 fn adaptive_depth_ramps_up_on_high_acceptance_and_down_on_misses() {
     let mut ctrl = AdaptiveDepth::new(6, true);
     assert_eq!(ctrl.depth(), 3);

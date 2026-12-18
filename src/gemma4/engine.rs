@@ -19,7 +19,9 @@ use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
     VisionMode, VisionTower,
 };
-use crate::kernels::sample::{SamplingParams, sample_f32, sample_spec_f32, samples};
+use crate::kernels::sample::{
+    SamplingParams, VerifyBarriers, VerifySampling, sample_f32, samples,
+};
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::tensor::{DType, Tensor};
 
@@ -1082,7 +1084,6 @@ impl LanguageModel for Gemma4Model {
         let tokens: Vec<u32> =
             std::iter::once(pending).chain(drafts.iter().copied()).collect();
         scratch.stage_tokens(&tokens)?;
-        let vocab = self.cfg.vocab;
         let copy_matches = !drafts.is_empty() && drafts == copy_drafts.as_slice();
         let neural_matches = !drafts.is_empty()
             && drafts.len() <= state.last_drafts.len()
@@ -1091,49 +1092,29 @@ impl LanguageModel for Gemma4Model {
             samples(params) && self.draft.is_some() && (copy_matches || neural_matches);
         let sc: &Scratch = scratch;
         self.run_rows(ctx, state, sc, rows, Logits::All, |pass| {
-            for r in 0..rows {
-                let logits = sc.logits.view(r * vocab, &[vocab])?;
-                let out = sc.draws.view(r, &[1])?;
-                if use_spec && r < drafts.len() {
-                    let dist = self
-                        .draft
-                        .as_ref()
-                        .expect("draft checked above")
-                        .draft_dist(r)?;
-                    let draft_tok = sc.tokens.view(1 + r, &[1])?;
-                    sample_spec_f32(
-                        ctx,
-                        pass,
-                        &logits,
-                        sc.sampler(),
-                        params,
-                        step0 + r,
-                        &dist,
-                        &draft_tok,
-                        &out,
-                    )?;
-                } else {
-                    sample_f32(
-                        ctx,
-                        pass,
-                        &logits,
-                        sc.sampler(),
-                        params,
-                        step0 + r,
-                        &out,
-                    )?;
-                }
-                pass.memory_barrier()?;
+            VerifySampling {
+                logits: &sc.logits,
+                tokens: &sc.tokens,
+                draws: &sc.draws,
+                sampler: sc.sampler(),
+                params,
+                step0,
+                rows,
+                use_spec,
+                barriers: VerifyBarriers::AfterEachRow,
             }
-            Ok(())
+            .encode(ctx, pass, |r| {
+                self.draft.as_ref().expect("draft checked above").draft_dist(r)
+            })
         })?;
-        let draws = scratch.draws.to_u32()?[..rows].to_vec();
+        let (draws, done) =
+            crate::generate::completed_verification(ctx, &scratch.draws, rows)?;
         state.spec =
             Some((state.pos, rows, draws.clone(), next_drafts, *params, step0));
         state.pos += rows;
         // The next drafts are drawn in finish_speculation, once the kept
         // count is known.
-        Ok((draws, ctx.begin()?.commit()?))
+        Ok((draws, done))
     }
 
     fn finish_speculation(
@@ -1150,20 +1131,20 @@ impl LanguageModel for Gemma4Model {
             .spec
             .take()
             .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
-        ensure!(accepted < rows, "{accepted} accepted of {} drafts", rows - 1);
+        let kept = crate::spec_control::kept_rows(accepted, rows)?;
         // Rows past the accepted ones wrote cache slots that later
         // positions overwrite before anything reads them.
-        state.pos = pos0 + 1 + accepted;
+        state.pos = pos0 + kept;
         state.last_drafts.clear();
         scratch.copy_drafts.clear();
         // The pass left its last row's hidden in h_last; the draft model's
         // input is the last kept row's (the GPU is idle on both).
-        if accepted + 1 < rows {
+        if kept < rows {
             let h = scratch.h_row(accepted, self.cfg.hidden)?;
             host_copy(&h, &state.h_last, state.h_last.byte_len());
         }
-        for &token in &draws[accepted + 1..] {
-            scratch.sampler().uncount(token);
+        if params.uses_penalties() {
+            scratch.sampler().uncount_rejected(&draws, kept);
         }
         if !propose {
             return Ok(Vec::new());
@@ -1175,7 +1156,7 @@ impl LanguageModel for Gemma4Model {
             draws[accepted],
             next_drafts,
             &params,
-            step0 + accepted + 1,
+            step0 + kept,
         )
     }
 

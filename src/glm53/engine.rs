@@ -13,7 +13,9 @@ use super::model::{
 use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
 };
-use crate::kernels::sample::{SamplingParams, sample_f32, sample_spec_f32};
+use crate::kernels::sample::{
+    SamplingParams, VerifyBarriers, VerifySampling, sample_f32,
+};
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::tensor::{DType, Tensor};
 
@@ -670,7 +672,6 @@ impl LanguageModel for Glm53Model {
         // KDA keeps the state after row 0 aside: the rollback point if any
         // draft is rejected (partial acceptances replay rows 1..=accepted).
         let snap = (rows > 1).then_some(0);
-        let vocab = self.cfg.vocab;
         let mtp_match = !drafts.is_empty()
             && drafts.len() <= state.last_mtp_drafts.len()
             && drafts == &state.last_mtp_drafts[..drafts.len()];
@@ -689,40 +690,22 @@ impl LanguageModel for Glm53Model {
             snap,
             df_aux,
             |pass| {
-                for r in 0..rows {
-                    let logits = sc.logits.view(r * vocab, &[vocab])?;
-                    let out = sc.draws.view(r, &[1])?;
-                    if use_spec && r < drafts.len() {
-                        let dist = sc.draft_dists.slot(r)?;
-                        let draft_tok = sc.spec_tokens.view(1 + r, &[1])?;
-                        sample_spec_f32(
-                            ctx,
-                            pass,
-                            &logits,
-                            sc.sampler(),
-                            params,
-                            step0 + r,
-                            &dist,
-                            &draft_tok,
-                            &out,
-                        )?;
-                    } else {
-                        sample_f32(
-                            ctx,
-                            pass,
-                            &logits,
-                            sc.sampler(),
-                            params,
-                            step0 + r,
-                            &out,
-                        )?;
-                    }
-                    pass.memory_barrier()?;
+                VerifySampling {
+                    logits: &sc.logits,
+                    tokens: &sc.spec_tokens,
+                    draws: &sc.draws,
+                    sampler: sc.sampler(),
+                    params,
+                    step0,
+                    rows,
+                    use_spec,
+                    barriers: VerifyBarriers::AfterEachRow,
                 }
-                Ok(())
+                .encode(ctx, pass, |r| sc.draft_dists.slot(r))
             },
         )?;
-        let draws = scratch.draws.to_u32()?[..rows].to_vec();
+        let (draws, done) =
+            crate::generate::completed_verification(ctx, &scratch.draws, rows)?;
         state.spec = Some(VerifiedRows {
             pos: state.pos,
             rows,
@@ -735,7 +718,7 @@ impl LanguageModel for Glm53Model {
         state.pos += rows;
         // Nothing runs behind the verify pass: rollback replay and the next
         // draft chain run in finish_speculation, once `accepted` is known.
-        Ok((draws, PendingPass::already_done(ctx)))
+        Ok((draws, done))
     }
 
     fn finish_speculation(
@@ -760,12 +743,12 @@ impl LanguageModel for Glm53Model {
             .spec
             .take()
             .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
-        ensure!(accepted < rows, "{accepted} accepted of {} drafts", rows - 1);
-        state.pos = pos0 + 1 + accepted;
+        let kept = crate::spec_control::kept_rows(accepted, rows)?;
+        state.pos = pos0 + kept;
         state.last_verified_dflash2 = verified_dflash2;
         state.last_mtp_drafts.clear();
         scratch.copy_drafts.clear();
-        let rollback = accepted + 1 < rows;
+        let rollback = kept < rows;
         let need_kda_replay = rollback && accepted > 0;
         if rollback {
             // Back to the KDA state after row 0; any accepted drafts past row
@@ -775,8 +758,8 @@ impl LanguageModel for Glm53Model {
                 state.restore_dsa_tails(scratch, pos0, state.pos);
             }
         }
-        for &token in &draws[accepted + 1..] {
-            scratch.sampler().uncount(token);
+        if params.uses_penalties() {
+            scratch.sampler().uncount_rejected(&draws, kept);
         }
         let limit = if propose { next_drafts.min(self.max_drafts()) } else { 0 };
         let use_df2 = state.use_dflash2();
@@ -817,15 +800,14 @@ impl LanguageModel for Glm53Model {
             if let (Some(df), Some(dst), Some(dsc)) =
                 (&self.dflash2, &state.dflash2, &scratch.dflash2)
             {
-                let keep = accepted + 1;
                 df.materialize_ctx(
                     ctx,
                     &pass,
                     dst,
                     dsc,
                     &dsc.aux_verify,
-                    keep,
-                    crate::kernels::Arg::Const(keep),
+                    kept,
+                    crate::kernels::Arg::Const(kept),
                     pos0,
                     0,
                     &scratch.dflash2_dequant,
@@ -842,7 +824,7 @@ impl LanguageModel for Glm53Model {
                         dst,
                         dsc,
                         scratch,
-                        pos0 + accepted + 1,
+                        pos0 + kept,
                         limit,
                         &params,
                         rng_step,
@@ -868,7 +850,7 @@ impl LanguageModel for Glm53Model {
                     let h0 = scratch.hidden.view(accepted * hidden, &[hidden])?;
                     let mtp_step0 = match &state.hybrid {
                         Some(h) => h.next_mtp_rng_step(limit),
-                        None => step0 + accepted + 1,
+                        None => step0 + kept,
                     };
                     self.encode_mtp_chain(
                         ctx,
@@ -893,7 +875,7 @@ impl LanguageModel for Glm53Model {
                 state.mtp_next = None;
                 self.collect_dflash2_proposals(state, scratch, limit)?
             } else {
-                state.mtp_next = Some(pos0 + accepted + 1);
+                state.mtp_next = Some(pos0 + kept);
                 self.collect_proposals(state, scratch, limit, &params)?
             }
         } else {

@@ -12,7 +12,9 @@ use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
 };
 use crate::kernels::attention::KvCache;
-use crate::kernels::sample::{SamplingParams, sample_f32, sample_spec_f32, samples};
+use crate::kernels::sample::{
+    SamplingParams, VerifyBarriers, VerifySampling, sample_f32, samples,
+};
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::qwen4exp::spec::DraftVocab;
 use crate::tensor::Tensor;
@@ -908,7 +910,6 @@ impl LanguageModel for Qwen36Model {
         // The GDN keeps its state after row 0 aside: the rollback if row 1's
         // draft is rejected.
         let snap = (rows > 1).then_some(0);
-        let vocab = self.cfg.vocab;
         // Exact Leviathan-Chen speculative sampling when `drafts` are either
         // the MTP/DFlash proposals or `ContextCopy` proposals staged via
         // `set_copy_draft_dists`, whose distributions live in `scratch.draft_dists`.
@@ -931,36 +932,18 @@ impl LanguageModel for Qwen36Model {
         let h = self.cfg.hidden;
         let df_aux = sc.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, rows));
         self.run_rows_with_aux(ctx, st, sc, rows, Logits::All, snap, df_aux, |pass| {
-            for r in 0..rows {
-                let logits = sc.logits.view(r * vocab, &[vocab])?;
-                let out = sc.draws.view(r, &[1])?;
-                if use_spec && r < drafts.len() {
-                    let dist = sc.draft_dists.slot(r)?;
-                    let draft_tok = sc.spec_tokens.view(1 + r, &[1])?;
-                    sample_spec_f32(
-                        ctx,
-                        pass,
-                        &logits,
-                        sc.sampler(),
-                        params,
-                        step0 + r,
-                        &dist,
-                        &draft_tok,
-                        &out,
-                    )?;
-                } else {
-                    sample_f32(
-                        ctx,
-                        pass,
-                        &logits,
-                        sc.sampler(),
-                        params,
-                        step0 + r,
-                        &out,
-                    )?;
-                }
-                pass.memory_barrier()?;
+            VerifySampling {
+                logits: &sc.logits,
+                tokens: &sc.spec_tokens,
+                draws: &sc.draws,
+                sampler: sc.sampler(),
+                params,
+                step0,
+                rows,
+                use_spec,
+                barriers: VerifyBarriers::AfterEachRow,
             }
+            .encode(ctx, pass, |r| sc.draft_dists.slot(r))?;
             if fold {
                 let tokens = sc.draws.view(0, &[rows])?;
                 let hin = sc.hidden_norm.view(0, &[rows * h])?;
@@ -979,7 +962,8 @@ impl LanguageModel for Qwen36Model {
             }
             Ok(())
         })?;
-        let draws = scratch.draws.to_u32()?[..rows].to_vec();
+        let (draws, done) =
+            crate::generate::completed_verification(ctx, &scratch.draws, rows)?;
         state.spec = Some(super::model::VerifiedRows {
             pos: state.pos,
             pending,
@@ -992,7 +976,7 @@ impl LanguageModel for Qwen36Model {
             verified_dflash2: state.last_draft_dflash2,
         });
         state.pos += rows;
-        Ok((draws, PendingPass::already_done(ctx)))
+        Ok((draws, done))
     }
 
     fn finish_speculation(
@@ -1019,20 +1003,20 @@ impl LanguageModel for Qwen36Model {
             .spec
             .take()
             .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
-        ensure!(accepted < rows, "{accepted} accepted of {} drafts", rows - 1);
-        state.pos = pos0 + 1 + accepted;
+        let kept = crate::spec_control::kept_rows(accepted, rows)?;
+        state.pos = pos0 + kept;
         state.last_verified_dflash2 = verified_dflash2;
         state.draft_vocab.note(pos0 + 1, &draws[..=accepted]);
         state.last_mtp_drafts.clear();
         scratch.copy_drafts.clear();
-        let need_replay = accepted + 1 < rows && accepted > 0;
-        if accepted + 1 < rows {
+        let need_replay = kept < rows && accepted > 0;
+        if kept < rows {
             // Back to the state after row 0; any accepted prefix past row 0
             // is replayed in the same pass as drafting below.
             state.take_gdn_snapshots();
         }
-        for &token in &draws[accepted + 1..] {
-            scratch.sampler().uncount(token);
+        if params.uses_penalties() {
+            scratch.sampler().uncount_rejected(&draws, kept);
         }
         let use_df2 = state.use_dflash2();
         state.last_draft_dflash2 = use_df2;
@@ -1041,9 +1025,8 @@ impl LanguageModel for Qwen36Model {
             && scratch.dflash2.is_some();
         let has_mtp = self.mtp.is_some() && state.mtp.is_some();
 
-        let propose = propose
-            && next_drafts > 0
-            && draft_fits(pos0 + 1 + accepted, state.max_capacity);
+        let propose =
+            propose && next_drafts > 0 && draft_fits(pos0 + kept, state.max_capacity);
         let (pairs, draft_ok) = mtp_pairs(pos0, accepted, propose, state.capacity);
         let limit = if draft_ok {
             let room = state.max_capacity.saturating_sub(state.pos + 2);
@@ -1122,15 +1105,14 @@ impl LanguageModel for Qwen36Model {
             if let (Some(df), Some(dst), Some(dsc)) =
                 (&self.dflash2, &st.dflash2, &sc.dflash2)
             {
-                let keep = accepted + 1;
                 df.materialize_ctx(
                     ctx,
                     &pass,
                     dst,
                     dsc,
                     &dsc.aux_verify,
-                    keep,
-                    crate::kernels::Arg::Const(keep),
+                    kept,
+                    crate::kernels::Arg::Const(kept),
                     pos0,
                     0,
                     &sc.dflash2_dequant,
@@ -1176,7 +1158,7 @@ impl LanguageModel for Qwen36Model {
                     dst,
                     dsc,
                     sc,
-                    pos0 + accepted + 1,
+                    pos0 + kept,
                     limit,
                     wide,
                     &params,
@@ -1188,7 +1170,7 @@ impl LanguageModel for Qwen36Model {
                 let chain_step0 = st
                     .hybrid
                     .as_ref()
-                    .map_or(step0 + accepted + 1, |h| h.next_mtp_rng_step(limit));
+                    .map_or(step0 + kept, |h| h.next_mtp_rng_step(limit));
                 self.encode_mtp_chain(
                     ctx,
                     &pass,

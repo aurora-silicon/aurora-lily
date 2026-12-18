@@ -1460,7 +1460,8 @@ impl LanguageModel for Inkling2Model {
             .verify
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
-        let draws = vs.draws_gpu.to_u32()?[..rows].to_vec();
+        let (draws, done) =
+            crate::generate::completed_verification(ctx, &vs.draws_gpu, rows)?;
         let spec_fast_accepted =
             if can_fast_spec { Some(vs.spec_meta.to_u32()?[0] as usize) } else { None };
 
@@ -1477,7 +1478,7 @@ impl LanguageModel for Inkling2Model {
             });
         }
         state.pos = pos_before + rows;
-        Ok((draws, PendingPass::already_done(ctx)))
+        Ok((draws, done))
     }
 
     fn finish_speculation(
@@ -1495,12 +1496,7 @@ impl LanguageModel for Inkling2Model {
             .as_mut()
             .and_then(|v| v.pending.take())
             .ok_or_else(|| anyhow::anyhow!("finish_speculation without verify"))?;
-        let kept = 1 + accepted;
-        ensure!(
-            kept <= pending.rows,
-            "finish_speculation kept {kept} > {}",
-            pending.rows
-        );
+        let kept = crate::spec_control::kept_rows(accepted, pending.rows)?;
         state.last_verified_dflash2 = pending.verified_dflash2;
         state.last_dflash2_drafts.clear();
 
@@ -1540,8 +1536,8 @@ impl LanguageModel for Inkling2Model {
             }
         }
         state.pos = pending.pos_before + kept;
-        for &token in &pending.draws[accepted + 1..] {
-            scratch.sampler.uncount(token);
+        if pending.params.uses_penalties() {
+            scratch.sampler.uncount_rejected(&pending.draws, kept);
         }
 
         let use_df2 = state.use_dflash2();

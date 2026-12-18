@@ -156,6 +156,15 @@ impl SamplerScratch {
         }
     }
 
+    /// Undo only the rejected suffix after verification. The fresh draw at
+    /// the end of the kept prefix is already counted, even on an early stop.
+    /// As for [`Self::uncount`], the GPU must be idle on the histogram.
+    pub(crate) fn uncount_rejected(&self, draws: &[u32], kept: usize) {
+        for &token in &draws[kept..] {
+            self.uncount(token);
+        }
+    }
+
     /// Clears the emission histogram at the start of a request. The GPU must
     /// be idle on this scratch.
     pub fn reset_counts(&self) {
@@ -536,6 +545,64 @@ pub fn sample_spec_f32(
         out,
         Draw::Spec(dist, draft),
     )
+}
+
+/// Row ordering belongs to the graph. Some graphs explicitly fence each
+/// draw (including the last, before a folded draft head), while others
+/// retain their own dispatch ordering.
+pub(crate) enum VerifyBarriers {
+    AfterEachRow,
+    None,
+}
+
+/// A target pass samples row `r` against input `r + 1` when the model has
+/// staged the matching distribution. The final row is always a plain draw.
+pub(crate) struct VerifySampling<'a> {
+    pub logits: &'a Tensor,
+    pub tokens: &'a Tensor,
+    pub draws: &'a Tensor,
+    pub sampler: &'a SamplerScratch,
+    pub params: &'a SamplingParams,
+    pub step0: usize,
+    pub rows: usize,
+    pub use_spec: bool,
+    pub barriers: VerifyBarriers,
+}
+
+impl VerifySampling<'_> {
+    pub fn encode(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        dist: impl Fn(usize) -> Result<DraftDist>,
+    ) -> Result<()> {
+        let vocab = self.sampler.vocab();
+        for r in 0..self.rows {
+            let logits = self.logits.view(r * vocab, &[vocab])?;
+            let out = self.draws.view(r, &[1])?;
+            let step = self.step0 + r;
+            if self.use_spec && r + 1 < self.rows {
+                let draft = self.tokens.view(r + 1, &[1])?;
+                sample_spec_f32(
+                    ctx,
+                    pass,
+                    &logits,
+                    self.sampler,
+                    self.params,
+                    step,
+                    &dist(r)?,
+                    &draft,
+                    &out,
+                )?;
+            } else {
+                sample_f32(ctx, pass, &logits, self.sampler, self.params, step, &out)?;
+            }
+            if matches!(self.barriers, VerifyBarriers::AfterEachRow) {
+                pass.memory_barrier()?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The kernel's uniform draw for `(seed, step)`, for tests and replay.

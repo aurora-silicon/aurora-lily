@@ -350,6 +350,65 @@ fn draft_draw_exports_the_kept_distribution() {
 }
 
 #[test]
+fn verify_rows_use_the_next_input_and_keep_the_fresh_draw_counted() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let params = SamplingParams {
+        seed: 77,
+        temperature: 1.0,
+        top_k: 2,
+        frequency_penalty: 0.5,
+        ..SamplingParams::greedy()
+    };
+    let ids = [3u32, 2, 2];
+    let tokens =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[3], DType::U32)?;
+    let dists = DraftDists::new(&ctx, 2)?;
+    dists.write_point_mass(&ids[1..])?;
+    let row = [-10.0, 0.2, 0.0, -10.0];
+    let logits = Tensor::from_f32(&ctx, &row.repeat(3), &[3, 4])?;
+    let draws = Tensor::zeros(&ctx, &[4], DType::U32)?;
+    let sampler = SamplerScratch::new(&ctx, 4)?;
+    let pass = ctx.begin_concurrent()?;
+    VerifySampling {
+        logits: &logits,
+        tokens: &tokens,
+        draws: &draws,
+        sampler: &sampler,
+        params: &params,
+        step0: 11,
+        rows: 3,
+        use_spec: true,
+        barriers: VerifyBarriers::AfterEachRow,
+    }
+    .encode(&ctx, &pass, |r| dists.slot(r))?;
+    pass.commit_wait()?;
+    #[cfg(target_os = "linux")]
+    let begun = ctx.passes_begun();
+    let (actual, done) = crate::generate::completed_verification(&ctx, &draws, 3)?;
+    done.wait()?;
+    #[cfg(target_os = "linux")]
+    assert_eq!(ctx.passes_begun(), begun, "completion submitted an empty pass");
+
+    // Draw 11 accepts 2. Its penalty makes draw 12 reject the second 2.
+    // The final row has no draft distribution and samples 2 again.
+    let q = [(2, 1.0)];
+    let mut penalized = row;
+    penalized[2] -= params.frequency_penalty;
+    let expected = [
+        cpu_spec(&cpu_kept(&row, &params), &q, 2, params.seed, 11),
+        cpu_spec(&cpu_kept(&penalized, &params), &q, 2, params.seed, 12),
+        cpu_sample(&row, &[0, 1, 1, 0], &params, 13).0,
+    ];
+    assert_eq!(expected, [2, 1, 2]);
+    assert_eq!(actual, expected);
+    assert_eq!(sampler.counts()?, [0, 1, 2, 0]);
+    let kept = crate::spec_control::kept_rows(1, actual.len())?;
+    sampler.uncount_rejected(&actual, kept);
+    assert_eq!(sampler.counts()?, [0, 1, 1, 0]);
+    Ok(())
+}
+
+#[test]
 fn speculative_draw_matches_the_cpu_reference() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(23);
