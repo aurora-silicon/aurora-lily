@@ -41,6 +41,7 @@ pub struct Nano {
     matrix: bool,
     draft_head: Option<DraftHead>,
     draft_gate: bool,
+    adaptive_gate: bool,
     copy_limit: usize,
     placement: Placement,
     buffers: Vec<Buffer>,
@@ -390,6 +391,7 @@ impl LanguageModel for Nano {
             matrix,
             draft_head,
             draft_gate,
+            adaptive_gate: crate::spec_control::adaptive_depth_env(),
             copy_limit,
             placement,
             buffers,
@@ -472,6 +474,11 @@ impl LanguageModel for Nano {
             anyhow::bail!("Nano MTP is not loaded");
         };
         spec.dists.write_point_mass(drafts)
+    }
+    // The GPU decides how far to draft from the current chain. A
+    // second controller would cap it using the previous step's result.
+    fn self_gating_drafts(&self, _: &State, drafts: usize) -> bool {
+        self.adaptive_gate && self.draft_gate && drafts > 1
     }
     fn serial_draft_ramp(&self) -> bool {
         true
