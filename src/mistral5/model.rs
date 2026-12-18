@@ -615,12 +615,18 @@ impl LanguageModel for Nano {
             input.write_bytes(bytemuck::cast_slice(chunk))?;
             let sample =
                 if chunks.peek().is_none() { draw.map(|d| (0, d)) } else { None };
-            if self.ane.as_ref().is_some_and(|a| chunk.len() >= a.min_rows) {
-                let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
-                let pass =
-                    self.encode(ctx, state, s, &input, sample, Some(&mut ring))?;
-                ring.push(pass.commit()?)?;
-                ring.wait_all()?;
+            if let Some(ane) = self.ane.as_ref().filter(|a| chunk.len() >= a.min_rows) {
+                let run = || -> Result<()> {
+                    let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+                    let pass =
+                        self.encode(ctx, state, s, &input, sample, Some(&mut ring))?;
+                    ring.push(pass.commit()?)?;
+                    ring.wait_all()
+                };
+                // With more programs than ring slots, a fence error can
+                // surface mid-encode, after importing a later semaphore
+                // whose GPU wait will never be submitted. Retire the batch.
+                run().inspect_err(|_| ane.quarantine())?;
             } else {
                 self.encode(ctx, state, s, &input, sample, None)?.commit()?.wait()?;
             }

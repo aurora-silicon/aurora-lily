@@ -495,7 +495,8 @@ fn nano_ane_matches_gpu_prefill() -> Result<()> {
     let draw = Some(Draw { params: &params, step: 0 });
     let mut state = model.new_state(&ctx, 2200)?;
     let mut s = model.new_scratch_with_capacity(&ctx, 2200)?;
-    for n in [rows + 1, 2051, 2115] {
+    let min = model.ane.as_ref().unwrap().min_rows;
+    for n in [min - 1, min, rows + 1, 2051, 2115] {
         let mut run = |model: &Nano, s: &mut Scratch| -> Result<_> {
             state.reset()?;
             model.prefill(&ctx, &mut state, s, &prompt[..n], draw)?;
@@ -507,6 +508,11 @@ fn nano_ane_matches_gpu_prefill() -> Result<()> {
         let accelerated = run(&model, &mut s)?;
         let ane = model.ane.take();
         let matrix = run(&model, &mut s)?;
+        if n <= min {
+            assert_eq!(accelerated == matrix, n < min, "ANE cutover at {n} rows");
+            model.ane = ane;
+            continue;
+        }
         let split = s.split.take();
         let wide = run(&model, &mut s)?;
         model.prefill_rows = ROWS;
@@ -518,9 +524,7 @@ fn nano_ane_matches_gpu_prefill() -> Result<()> {
         if n == 2115 {
             // Simulate a lost completion after the last accelerated run.
             // A fresh request must never reuse quarantined surfaces.
-            for layer in model.ane.as_ref().unwrap().layers.iter().flatten() {
-                layer.borrow().quarantine();
-            }
+            model.ane.as_ref().unwrap().quarantine();
             let fallback = run(&model, &mut s)?;
             assert!(fallback == matrix, "quarantined layers did not fall back to GPU");
         }
@@ -724,6 +728,9 @@ fn nano_matrix_experts_match_cpu() -> Result<()> {
 #[test]
 fn nano_prefill_defaults_respect_capabilities_and_scratch() {
     use ane::{extra_scratch, gpu_width, matrix_enabled};
+    assert_eq!(ane::defaults(true, 1024), (512, 12));
+    assert_eq!(ane::defaults(false, 1024), (32, 8));
+    assert_eq!(ane::defaults(true, 512), (32, 8));
     assert!(matrix_enabled(true, None));
     assert!(matrix_enabled(true, Some("1")));
     assert!(matrix_enabled(true, Some("on")));

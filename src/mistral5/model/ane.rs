@@ -26,6 +26,14 @@ pub(super) struct Prefill {
     pub cache_tag: String,
 }
 
+impl Prefill {
+    pub(super) fn quarantine(&self) {
+        for layer in self.layers.iter().flatten() {
+            layer.borrow().quarantine();
+        }
+    }
+}
+
 pub(super) fn extra_scratch(rows: usize) -> u64 {
     // Project the entire chunk together, but reuse the expensive
     // indexer scores in short windows. Each score row spans CONTEXT.
@@ -64,6 +72,14 @@ pub(super) fn gpu_width(wide: bool, spare: u64, requested: Option<usize>) -> usi
     }
 }
 
+// ANE programs always execute their compiled width, even for a short
+// tail. At 1,024 rows the GPU alone wins below half a chunk. Only the
+// wide matrix path has been checked with more than eight late layers.
+// See docs/mistral5.md for the timing and sparse-boundary comparisons.
+pub(super) fn defaults(wide: bool, rows: usize) -> (usize, usize) {
+    if wide && rows == MAX_ROWS { (512, 12) } else { (32, 8) }
+}
+
 pub(super) fn plan(
     ctx: &MetalContext,
     w: &Weights,
@@ -89,7 +105,9 @@ pub(super) fn plan(
         return (gpu, None);
     };
     let rows = number("LILY_ANE_PREFILL_M").unwrap_or(if wide { gpu } else { 128 });
-    let min_rows = number("LILY_ANE_PREFILL_MIN_ROWS").unwrap_or(32);
+    let (default_min, max_layers) = defaults(wide, rows);
+    let min_rows = number("LILY_ANE_PREFILL_MIN_ROWS").unwrap_or(default_min);
+    let cap = number("LILY_ANE_PREFILL_LAYERS").unwrap_or(max_layers).min(max_layers);
     if !width_fits(rows, spare) || !(2..=rows).contains(&min_rows) {
         eprintln!(
             "Nano ANE: unavailable prefill width {rows} or minimum {min_rows}, using GPU"
@@ -108,6 +126,7 @@ pub(super) fn plan(
         w,
         rows,
         min_rows,
+        cap,
         spare - scratch,
         host_spare.min(ram).saturating_sub(scratch),
     ) {
@@ -124,6 +143,7 @@ fn load(
     w: &Weights,
     rows: usize,
     min_rows: usize,
+    cap: usize,
     mut gpu: u64,
     mut spare: u64,
 ) -> Result<Prefill> {
@@ -146,7 +166,6 @@ fn load(
                 && AneTarget::from_chip_family(d.chip_family).is_ok()
         })
         .context("no healthy ANE with sync file support")?;
-    let cap = number("LILY_ANE_PREFILL_LAYERS").unwrap_or(8).min(8);
     let quant = AneQuant::Fp16;
     let estimate = estimate_linear_resident_bytes(quant, INPUT, OUTPUT, rows);
     let mut layers: Vec<_> = (0..w.blocks.len()).map(|_| None).collect();
