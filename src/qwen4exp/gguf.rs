@@ -2169,16 +2169,35 @@ pub fn load(
         default_checkpoints,
     )?
     .saturating_add(dflash2_ring_bytes.saturating_mul(1 + default_checkpoints as u64));
-    let plan_session = match session_context {
-        Some(s) => super::model::session_bytes(
-            config,
-            loads_mtp,
-            s.kv_format,
-            s.max_seq,
-            s.checkpoints,
-        )?
-        .saturating_add(dflash2_ring_bytes.saturating_mul(1 + s.checkpoints as u64))
-        .min(default_session.max(512 << 20)),
+    let requested_session = match session_context {
+        Some(s) => Some(
+            super::model::session_bytes(
+                config,
+                loads_mtp,
+                s.kv_format,
+                s.max_seq,
+                s.checkpoints,
+            )?
+            .saturating_add(dflash2_ring_bytes.saturating_mul(1 + s.checkpoints as u64)),
+        ),
+        None => None,
+    };
+    #[cfg(target_os = "linux")]
+    let requested_session_peak = match session_context {
+        Some(s) => Some(
+            super::model::session_peak(
+                config,
+                loads_mtp,
+                s.kv_format,
+                s.max_seq,
+                s.checkpoints,
+            )?
+            .saturating_add(dflash2_ring_bytes.saturating_mul(1 + s.checkpoints as u64)),
+        ),
+        None => None,
+    };
+    let plan_session = match requested_session {
+        Some(req) => req.min(default_session.max(512 << 20)),
         None => default_session,
     };
     let mmproj = match (&config.vision, mmproj_path) {
@@ -2217,14 +2236,63 @@ pub fn load(
     // slab so imported ANE dma-buf surfaces are accounted for in both the
     // memory target and the runtime GPU headroom probe.
     #[cfg(target_os = "linux")]
+    let pipe_scratch_budget = |m: usize| -> u64 {
+        let base_pipe = super::model::prefill_pipeline_scratch_budget_bytes(
+            config,
+            m,
+            paged,
+        );
+        let loop_pipe = super::loop_sidecar::loop_pipe_budget_bytes(
+            config,
+            loop_core,
+            m,
+            loop_kv_format,
+        );
+        base_pipe.saturating_add(loop_pipe)
+    };
+    #[cfg(target_os = "linux")]
     let ane_auto = std::env::var_os("LILY_ANE_PREFILL").is_none();
     #[cfg(target_os = "linux")]
     let mut ane_prefill = {
         let max_ane_bytes = if let Some(limit) = memory_limit {
             let store = GgufExpertStore::open(&g, config)?;
-            let fixed = base_resident_bytes
+            let plan_pipe_reserve =
+                if super::ane_prefill::pipeline_may_activate(ctx) {
+                    pipe_scratch_budget(512)
+                } else {
+                    0
+                };
+            let base_fixed = base_resident_bytes
                 .saturating_add(scratch_reserve)
-                .saturating_add(plan_session);
+                .saturating_add(plan_pipe_reserve);
+            let fixed = base_fixed.saturating_add(plan_session);
+            // When the caller explicitly requested a session context (e.g.
+            // server `--max-seq`), reserve its full `session_peak` and the
+            // actual `LILY_PREFILL_CHUNK` pipeline/loop scratch before sizing
+            // resident-mode ANE headroom so ANE never shrinks the requested
+            // context window.
+            let ane_fixed = if let Some(req_peak) = requested_session_peak {
+                let chunk_m = super::model::configured_prefill_chunk();
+                let chunk_pipe_extra =
+                    if super::ane_prefill::pipeline_may_activate(ctx) {
+                        pipe_scratch_budget(chunk_m).saturating_sub(plan_pipe_reserve)
+                    } else {
+                        0
+                    };
+                let chunk_loop_extra = super::loop_sidecar::loop_sidecar_budget_bytes(
+                    config,
+                    loop_core,
+                    chunk_m,
+                    loop_kv_format,
+                )
+                .saturating_sub(loop_sidecar_reserve);
+                base_fixed
+                    .saturating_add(chunk_pipe_extra)
+                    .saturating_add(chunk_loop_extra)
+                    .saturating_add(req_peak)
+            } else {
+                base_fixed.saturating_add(plan_session)
+            };
             if let Some(n) = expert_slots {
                 // Explicit `--expert-slots` disables shrinking; reserve the
                 // requested slab first so automatic ANE cannot crowd it out.
@@ -2236,7 +2304,7 @@ pub fn load(
                     .sum();
                 Some(
                     limit
-                        .saturating_sub(fixed.saturating_add(req_slab))
+                        .saturating_sub(ane_fixed.saturating_add(req_slab))
                         .min(4096 << 20),
                 )
             } else {
@@ -2244,11 +2312,13 @@ pub fn load(
                 if fixed.saturating_add(all_experts) <= limit {
                     // All experts fit resident: cap total ANE resident memory
                     // (Vulkan surfaces + non-Vulkan kernel HWX/snapshot) to
-                    // spare headroom above all resident experts (at most 4 GiB)
-                    // so ANE never pushes a resident model into SSD streaming.
+                    // spare headroom above all resident experts and the full
+                    // requested session (at most 4 GiB) so ANE never pushes a
+                    // resident model into SSD streaming or shrinks requested
+                    // context.
                     Some(
                         limit
-                            .saturating_sub(fixed.saturating_add(all_experts))
+                            .saturating_sub(ane_fixed.saturating_add(all_experts))
                             .min(4096 << 20),
                     )
                 } else {
@@ -2287,6 +2357,17 @@ pub fn load(
     #[cfg(not(target_os = "linux"))]
     let ane_total_bytes = 0u64;
     #[cfg(target_os = "linux")]
+    let mut ane_pipe_scratch_reserve =
+        if ane_prefill.as_ref().is_some_and(|a| a.pipeline_enabled) {
+            pipe_scratch_budget(512)
+        } else {
+            0u64
+        };
+    #[cfg(not(target_os = "linux"))]
+    let ane_pipe_scratch_reserve = 0u64;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut scratch_reserve = scratch_reserve.saturating_add(ane_pipe_scratch_reserve);
+    #[cfg(target_os = "linux")]
     let mut allow_draft_head = if loads_mtp
         && let Ok(t) = g.require("output.weight")
         && matches!(
@@ -2324,25 +2405,26 @@ pub fn load(
     let base_resident_bytes = base_resident_bytes.saturating_add(draft_head_bytes);
     let mut resident_bytes = base_resident_bytes.saturating_add(ane_total_bytes);
 
-    let plan_buckets =
-        |res_bytes: u64| -> Result<Option<(GgufExpertStore, Vec<usize>)>> {
-            if expert_slots.is_some() || memory_limit.is_some() {
-                let store = GgufExpertStore::open(&g, config)?;
-                Ok(plan_gguf_expert_buckets(
-                    &store,
-                    config,
-                    res_bytes,
-                    memory_limit,
-                    expert_slots,
-                    scratch_reserve,
-                    plan_session,
-                )?
-                .map(|buckets| (store, buckets)))
-            } else {
-                Ok(None)
-            }
-        };
-    let mut planned = match plan_buckets(resident_bytes) {
+    let plan_buckets = |res_bytes: u64,
+                        scr_reserve: u64|
+     -> Result<Option<(GgufExpertStore, Vec<usize>)>> {
+        if expert_slots.is_some() || memory_limit.is_some() {
+            let store = GgufExpertStore::open(&g, config)?;
+            Ok(plan_gguf_expert_buckets(
+                &store,
+                config,
+                res_bytes,
+                memory_limit,
+                expert_slots,
+                scr_reserve,
+                plan_session,
+            )?
+            .map(|buckets| (store, buckets)))
+        } else {
+            Ok(None)
+        }
+    };
+    let mut planned = match plan_buckets(resident_bytes, scratch_reserve) {
         Ok(p) => p,
         #[cfg(target_os = "linux")]
         Err(e) if ane_auto && ane_prefill.is_some() => {
@@ -2351,7 +2433,9 @@ pub fn load(
             );
             ane_prefill = None;
             resident_bytes = base_resident_bytes;
-            plan_buckets(resident_bytes)?
+            scratch_reserve = scratch_reserve
+                .saturating_sub(std::mem::take(&mut ane_pipe_scratch_reserve));
+            plan_buckets(resident_bytes, scratch_reserve)?
         }
         Err(e) => return Err(e),
     };
@@ -2362,7 +2446,8 @@ pub fn load(
     // resident weights or their minimum context reserve, drop ANE and retry
     // mapping on GPU alone.
     let map_with_optional_headroom = |skip: Option<usize>,
-                                      check_resident_headroom: bool|
+                                      check_resident_headroom: bool,
+                                      scr_reserve: u64|
      -> Result<(
         Mapped,
         Option<Box<super::vision_weights::VisionWeights>>,
@@ -2379,7 +2464,7 @@ pub fn load(
         let used = (ctx.current_allocated() as u64).saturating_sub(before);
         if check_resident_headroom {
             let rem = base_resident_bytes.saturating_sub(used);
-            let need = rem.saturating_add(scratch_reserve).saturating_add(plan_session);
+            let need = rem.saturating_add(scr_reserve).saturating_add(plan_session);
             if need > 0 {
                 probe_gpu_headroom(ctx, need)?;
             }
@@ -2395,6 +2480,7 @@ pub fn load(
     let (mapped, vision, mapped_bytes) = match map_with_optional_headroom(
         skip_trunk_experts,
         check_resident_headroom,
+        scratch_reserve,
     ) {
         Ok(res) => res,
         #[cfg(target_os = "linux")]
@@ -2404,9 +2490,11 @@ pub fn load(
             );
             ane_prefill = None;
             resident_bytes = base_resident_bytes;
-            planned = plan_buckets(resident_bytes)?;
+            scratch_reserve = scratch_reserve
+                .saturating_sub(std::mem::take(&mut ane_pipe_scratch_reserve));
+            planned = plan_buckets(resident_bytes, scratch_reserve)?;
             let retry_skip = planned.as_ref().map(|_| config.num_hidden_layers);
-            map_with_optional_headroom(retry_skip, false)?
+            map_with_optional_headroom(retry_skip, false, scratch_reserve)?
         }
         Err(e) => return Err(e),
     };
@@ -2434,6 +2522,11 @@ pub fn load(
                     );
                     ane_prefill = None;
                     resident_bytes = base_resident_bytes;
+                    scratch_reserve = scratch_reserve
+                        .saturating_sub(std::mem::take(&mut ane_pipe_scratch_reserve));
+                    let retry_probe_bytes = remaining_resident
+                        .saturating_add(scratch_reserve)
+                        .saturating_add(plan_session);
                     let retry_buckets = plan_gguf_expert_buckets(
                         &store,
                         config,
@@ -2454,7 +2547,7 @@ pub fn load(
                         ctx,
                         &store,
                         retry_buckets,
-                        probe_bytes,
+                        retry_probe_bytes,
                         allow_shrink,
                     )?
                 }
