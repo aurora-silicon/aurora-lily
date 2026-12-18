@@ -938,3 +938,37 @@ fn gelu_tanh_lut_matches_f32_reference_and_geglu_compiles() {
     assert!(compiled.task_count <= MAX_SPLIT_TASKS);
     validate_hwx_like_kernel(&compiled.hwx, AneTarget::H16);
 }
+
+#[test]
+fn direct_mode_res_l2_bytes_1x1_includes_wu_factor() {
+    // Small Cout (< 16) forces f < log_ne so wu = log_ne - f - fat > 0.
+    // Direct-mode output staging must include the 2^wu factor across all
+    // 2^log_ne neural engines: (1 << (f + ocg + fat + wu)) * 512 = (1 << (log_ne + ocg)) * 512.
+    let sh = Conv1x1Shape { h: 64, w: 32, cin: 64, cout: 4 };
+    for target in [AneTarget::H16, AneTarget::H17] {
+        for (log_ne, f, fat, ocg) in [(4, 2, 0, 0), (4, 1, 1, 1), (3, 1, 0, 2)] {
+            let t = Tiling {
+                log_ne,
+                f,
+                fat,
+                ocg,
+                sh_pref: 0,
+                sh_max: 0,
+                tile_height: sh.h,
+            };
+            assert!(t.wu() > 0);
+            assert!(is_direct_1x1(target, sh, t));
+            let got = res_l2_bytes_1x1(target, sh, t);
+            let want = (1usize << (log_ne + ocg)) * 512;
+            let without_wu = (1usize << (f + ocg + fat)) * 512;
+            assert_eq!(got, want);
+            assert_eq!(got, without_wu << t.wu());
+
+            // Verify max_tile_height_1x1 uses the same wu-inclusive staging size.
+            let th = max_tile_height_1x1(target, sh, t);
+            assert!(th >= 1);
+            let cand = Tiling { tile_height: th, ..t };
+            assert!(l2_use_bytes_1x1(target, sh, cand) <= L2_CAPACITY_BYTES);
+        }
+    }
+}

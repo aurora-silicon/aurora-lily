@@ -29,8 +29,9 @@ use super::model::LayerW;
 use crate::ane::{DRM_ANE_ABI_V3, probe_devices};
 use crate::ane_ffn::{
     AneLinear, AneQuant, DEFAULT_MIN_ROWS, PendingRing, SEM_RING_SLOTS,
-    compile_weights_with_bias, estimate_linear_resident_bytes,
-    parse_prefill_env_with_default, resolve_prefill_config_with_default,
+    compile_weights_with_bias, estimate_linear_resident_bytes_with_snapshot,
+    h16_load_transient_hwx_bytes, parse_prefill_env_with_default,
+    resolve_prefill_config_with_default,
 };
 use crate::ane_hwx::AneTarget;
 use crate::kernels::glm53::QWeight;
@@ -252,8 +253,18 @@ impl Inkling2AnePrefill {
         // ~400-600 MiB on 16 GB devices.
         let batch_layers = if max_ane_bytes.is_some() { 1 } else { COMPILE_BATCH_LAYERS };
 
+        let retain_snapshot = !dev.drops_h16_replay_snapshot();
         let est_proj_bytes = |in_c: usize, out_c: usize, cm: usize| -> u64 {
-            estimate_linear_resident_bytes(quant, in_c, out_c, cm)
+            estimate_linear_resident_bytes_with_snapshot(
+                quant,
+                in_c,
+                out_c,
+                cm,
+                retain_snapshot,
+            )
+        };
+        let est_proj_peak = |in_c: usize, out_c: usize, cm: usize| -> u64 {
+            estimate_linear_resident_bytes_with_snapshot(quant, in_c, out_c, cm, true)
         };
 
         for batch_start in (0..max_layers).step_by(batch_layers) {
@@ -261,9 +272,9 @@ impl Inkling2AnePrefill {
                 break;
             }
             let first_qw = cfg.n_head[batch_start] * cfg.head_dim;
-            let first_min = est_proj_bytes(h, 2 * first_qw, chunk_m);
+            let first_peak = est_proj_peak(h, 2 * first_qw, chunk_m);
             if let Some(cap) = max_ane_bytes
-                && total_resident_bytes.saturating_add(first_min) > cap
+                && total_resident_bytes.saturating_add(first_peak) > cap
             {
                 if total_resident_bytes > 0 {
                     eprintln!(
@@ -278,12 +289,13 @@ impl Inkling2AnePrefill {
             let mut planned_bytes = total_resident_bytes;
             while batch_end < max_layers && batch_end - batch_start < batch_layers {
                 let qw = cfg.n_head[batch_end] * cfg.head_dim;
-                let qg_est = est_proj_bytes(h, 2 * qw, chunk_m);
+                let qg_peak = est_proj_peak(h, 2 * qw, chunk_m);
                 if let Some(cap) = max_ane_bytes
-                    && planned_bytes.saturating_add(qg_est) > cap
+                    && planned_bytes.saturating_add(qg_peak) > cap
                 {
                     break;
                 }
+                let qg_est = est_proj_bytes(h, 2 * qw, chunk_m);
                 let wo_est = est_proj_bytes(qw, h, wo_chunk_m);
                 planned_bytes =
                     planned_bytes.saturating_add(qg_est).saturating_add(wo_est);
@@ -366,8 +378,13 @@ impl Inkling2AnePrefill {
                 let mut l = Inkling2AneLayer { q_gate: None, wo: None };
                 if let Some((hwx, in_c, out_c)) = item.q_gate {
                     let est = est_proj_bytes(in_c, out_c, chunk_m);
+                    let transient =
+                        h16_load_transient_hwx_bytes(hwx.len(), retain_snapshot);
                     if let Some(cap) = max_ane_bytes
-                        && total_resident_bytes.saturating_add(est) > cap
+                        && total_resident_bytes
+                            .saturating_add(est)
+                            .saturating_add(transient)
+                            > cap
                     {
                         stopped = true;
                         eprintln!(
@@ -422,8 +439,13 @@ impl Inkling2AnePrefill {
                     && let Some((hwx, in_c, out_c)) = item.wo
                 {
                     let est = est_proj_bytes(in_c, out_c, wo_chunk_m);
+                    let transient =
+                        h16_load_transient_hwx_bytes(hwx.len(), retain_snapshot);
                     if let Some(cap) = max_ane_bytes
-                        && total_resident_bytes.saturating_add(est) > cap
+                        && total_resident_bytes
+                            .saturating_add(est)
+                            .saturating_add(transient)
+                            > cap
                     {
                         stopped = true;
                         eprintln!(

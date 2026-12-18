@@ -67,6 +67,14 @@ pub const DRM_ANE_H16_EXEC_SYNC_OUT_FENCE: u32 = 1 << 1;
 /// Return an output `sync_file` fd from `DRM_IOCTL_ANE_SUBMIT_SYNC`.
 pub const DRM_ANE_SUBMIT_SYNC_OUT_FENCE: u32 = 1 << 0;
 
+/// `DrmAneGetCaps::cap_flags` bit: ABI v3 kernel frees the imported HWX
+/// replay snapshot before `DRM_IOCTL_ANE_H16_LOAD` returns.
+pub const DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT: u64 = 1 << 0;
+
+/// Per-program 2 MiB `EXPP` process pool reserved by H16/H17 firmware at
+/// `CREATE` and freed at `TERMINATE` (`drivers/accel/ane/ane_h16_program.c`).
+pub const H16_EXPP_POOL_BYTES: usize = 2 << 20;
+
 /// DRM PRIME / dma-buf export flags (`include/uapi/drm/drm.h`).
 pub const DRM_CLOEXEC: u32 = libc::O_CLOEXEC as u32;
 pub const DRM_RDWR: u32 = libc::O_RDWR as u32;
@@ -128,6 +136,9 @@ pub struct DrmAneGetCaps {
     pub bind_size: u32,
     pub exec_io_size: u32,
     pub pad: u32,
+    pub h16_max_surfaces: u32,
+    pub h16_max_outputs: u32,
+    pub cap_flags: u64,
 }
 
 #[repr(C)]
@@ -233,7 +244,9 @@ pub struct DrmAneSubmitSync {
 
 // Verify UAPI struct sizes match include/uapi/drm/ane_accel.h and drm.h on 64-bit Linux.
 const _: () = {
-    assert!(size_of::<DrmAneGetCaps>() == 32);
+    assert!(size_of::<DrmAneGetCaps>() == 48);
+    assert!(std::mem::offset_of!(DrmAneGetCaps, h16_max_surfaces) == 32);
+    assert!(std::mem::offset_of!(DrmAneGetCaps, cap_flags) == 40);
     assert!(size_of::<DrmAneBoInit>() == 24);
     assert!(size_of::<DrmAneBoFree>() == 8);
     assert!(size_of::<DrmAneH16Section>() == 16);
@@ -255,6 +268,13 @@ const IOCTL_DRM_PRIME_FD_TO_HANDLE: u64 =
     ioc(IOC_RW, DRM_IOCTL_BASE, DRM_PRIME_FD_TO_HANDLE, size_of::<DrmPrimeHandle>());
 const IOCTL_ANE_GET_CAPS: u64 =
     drm_ioc(IOC_RW, CMD_GET_CAPS, size_of::<DrmAneGetCaps>());
+const IOCTL_ANE_GET_CAPS_V3_M3: u64 =
+    drm_ioc(IOC_RW, CMD_GET_CAPS, std::mem::offset_of!(DrmAneGetCaps, cap_flags));
+const IOCTL_ANE_GET_CAPS_V1: u64 = drm_ioc(
+    IOC_RW,
+    CMD_GET_CAPS,
+    std::mem::offset_of!(DrmAneGetCaps, h16_max_surfaces),
+);
 const IOCTL_ANE_BO_INIT: u64 = drm_ioc(IOC_RW, CMD_BO_INIT, size_of::<DrmAneBoInit>());
 const IOCTL_ANE_BO_FREE: u64 = drm_ioc(IOC_RW, CMD_BO_FREE, size_of::<DrmAneBoFree>());
 const IOCTL_ANE_SUBMIT: u64 = drm_ioc(IOC_RW, CMD_SUBMIT, size_of::<DrmAneSubmit>());
@@ -342,6 +362,7 @@ pub struct AneDeviceInfo {
     pub drm_minor: i32,
     pub abi_version: u32,
     pub chip_family: u32,
+    pub cap_flags: u64,
     pub wedged: Option<bool>,
 }
 
@@ -360,6 +381,15 @@ impl AneDeviceInfo {
     /// (`DRM_IOCTL_ANE_H16_EXPORT_DMABUF`, `DRM_IOCTL_ANE_H16_EXEC_SYNC`).
     pub fn supports_h16_dmabuf_sync(&self) -> bool {
         self.abi_version == DRM_ANE_ABI_V3 && self.drm_minor >= 2
+    }
+
+    /// Whether this ABI v3 node advertises `DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT`,
+    /// releasing the imported HWX snapshot copy before `DRM_IOCTL_ANE_H16_LOAD`
+    /// returns while keeping only the DART-mapped segments, aux buffers, and
+    /// EXPP pool resident.
+    pub fn drops_h16_replay_snapshot(&self) -> bool {
+        self.abi_version == DRM_ANE_ABI_V3
+            && (self.cap_flags & DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT) != 0
     }
 
     /// Whether this node supports ABI v1 GEM PRIME dma-buf sharing and fenced submission
@@ -435,6 +465,43 @@ fn read_wedged(path: &Path) -> Option<bool> {
     }
 }
 
+fn effective_cap_flags(caps: &DrmAneGetCaps) -> u64 {
+    let end = std::mem::offset_of!(DrmAneGetCaps, cap_flags) + size_of::<u64>();
+    if (caps.size as usize) >= end { caps.cap_flags } else { 0 }
+}
+
+/// Calls `DRM_IOCTL_ANE_GET_CAPS` with backwards-compatible size fallback.
+///
+/// Linux `drm_ioctl()` dispatches on `_IOC_NR(cmd)` alone and copies
+/// `in_size`/`out_size` while leaving driver-unwritten tail bytes zeroed, so
+/// the 48-byte ioctl works directly against older 40-byte and 32-byte kernels.
+/// If a driver or wrapper enforces `_IOC_SIZE` strictly (`ENOTTY`/`EINVAL`),
+/// retry with the legacy 40-byte and 32-byte ioctl encodings so older kernels
+/// keep working seamlessly.
+fn query_ane_caps(fd: i32) -> Result<DrmAneGetCaps> {
+    let reqs = [IOCTL_ANE_GET_CAPS, IOCTL_ANE_GET_CAPS_V3_M3, IOCTL_ANE_GET_CAPS_V1];
+    let mut last_err = None;
+    for (idx, &req) in reqs.iter().enumerate() {
+        let mut caps = DrmAneGetCaps::default();
+        match ioctl_ptr(fd, req, &mut caps) {
+            Ok(()) => return Ok(caps),
+            Err(err) => {
+                let raw = err
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error);
+                if idx + 1 < reqs.len()
+                    && matches!(raw, Some(libc::ENOTTY) | Some(libc::EINVAL))
+                {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("DRM_IOCTL_ANE_GET_CAPS failed")))
+}
+
 /// Queries a single `/dev/accel/accel*` device node. Returns `Ok(None)` if it is
 /// a non-ANE accel device.
 pub fn probe_device(path: &Path) -> Result<Option<AneDeviceInfo>> {
@@ -448,8 +515,7 @@ pub fn probe_device(path: &Path) -> Result<Option<AneDeviceInfo>> {
     if driver_name != "ane" {
         return Ok(None);
     }
-    let mut caps = DrmAneGetCaps::default();
-    ioctl_ptr(fd, IOCTL_ANE_GET_CAPS, &mut caps)
+    let caps = query_ane_caps(fd)
         .with_context(|| format!("DRM_IOCTL_ANE_GET_CAPS on {}", path.display()))?;
     Ok(Some(AneDeviceInfo {
         path: path.to_path_buf(),
@@ -459,6 +525,7 @@ pub fn probe_device(path: &Path) -> Result<Option<AneDeviceInfo>> {
         drm_minor,
         abi_version: caps.abi_version,
         chip_family: caps.chip_family,
+        cap_flags: effective_cap_flags(&caps),
         wedged: read_wedged(path),
     }))
 }
@@ -987,14 +1054,21 @@ impl Drop for AneSurfaceMapping {
 
 /// Kernel-side resident memory held by a loaded H16/H17 `.hwx` program in bytes.
 ///
-/// Mirrors `ane_h16_load_plan_create` + `h16_program_map` in `drivers/accel/ane/`:
-/// the driver keeps the authenticated HWX replay snapshot (`p->snapshot`), maps
-/// every non-empty `LC_SEGMENT_64` region rounded up to 16 KiB (`SZ_16K`), and
-/// allocates four 16 KiB-aligned aux buffers (`GENERIC`, `OPERATION`, `PROCEDURE`,
-/// `TEXT_PROPERTIES`). Callers that export surfaces as `dma-buf`s and import them
-/// into Vulkan subtract the imported surface `reserved_bytes` to avoid double
-/// counting with `ctx.current_allocated()`.
-pub fn hwx_kernel_resident_bytes(hwx: &[u8], sections: &HwxSections) -> Result<usize> {
+/// Mirrors `ane_h16_load_plan_create` + `h16_program_map` + firmware `EXPP`
+/// pool reservation in `drivers/accel/ane/`: maps every non-empty
+/// `LC_SEGMENT_64` region rounded up to 16 KiB (`SZ_16K`), allocates four
+/// 16 KiB-aligned aux buffers (`GENERIC`, `OPERATION`, `PROCEDURE`,
+/// `TEXT_PROPERTIES`), reserves one 2 MiB `EXPP` process pool
+/// ([`H16_EXPP_POOL_BYTES`]), and retains the authenticated HWX replay
+/// snapshot (`p->snapshot`) when `retain_snapshot` is true (drivers without
+/// [`DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT`]). Callers that export surfaces as
+/// `dma-buf`s and import them into Vulkan subtract the imported surface
+/// `reserved_bytes` to avoid double counting with `ctx.current_allocated()`.
+pub fn hwx_kernel_resident_bytes_for(
+    hwx: &[u8],
+    sections: &HwxSections,
+    retain_snapshot: bool,
+) -> Result<usize> {
     const ANE_PAGE: usize = 16384;
     ensure!(hwx.len() >= 32, "HWX too small ({} < 32 bytes)", hwx.len());
     let ncmds = read_u32_le(hwx, 0x10)?;
@@ -1004,10 +1078,13 @@ pub fn hwx_kernel_resident_bytes(hwx: &[u8], sections: &HwxSections) -> Result<u
         .ok_or_else(|| anyhow!("HWX sizeofcmds overflow"))?;
     ensure!(cmd_end <= hwx.len(), "HWX load commands exceed file length");
 
-    let mut total = hwx
-        .len()
-        .checked_next_multiple_of(ANE_PAGE)
-        .ok_or_else(|| anyhow!("HWX snapshot size overflow"))?;
+    let mut total = if retain_snapshot {
+        hwx.len()
+            .checked_next_multiple_of(ANE_PAGE)
+            .ok_or_else(|| anyhow!("HWX snapshot size overflow"))?
+    } else {
+        0
+    };
     let mut cursor = 32usize;
     for ci in 0..ncmds {
         ensure!(cursor + 8 <= cmd_end, "truncated HWX load command {ci}");
@@ -1048,7 +1125,17 @@ pub fn hwx_kernel_resident_bytes(hwx: &[u8], sections: &HwxSections) -> Result<u
             .checked_add(alloc)
             .ok_or_else(|| anyhow!("HWX resident size overflow"))?;
     }
+    total = total
+        .checked_add(H16_EXPP_POOL_BYTES)
+        .ok_or_else(|| anyhow!("HWX EXPP pool size overflow"))?;
     Ok(total)
+}
+
+/// Conservative kernel-side resident memory for drivers without
+/// [`DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT`] that retain the HWX replay snapshot
+/// alongside mapped segments, aux sections, and the 2 MiB `EXPP` pool.
+pub fn hwx_kernel_resident_bytes(hwx: &[u8], sections: &HwxSections) -> Result<usize> {
+    hwx_kernel_resident_bytes_for(hwx, sections, true)
 }
 
 /// A loaded ABI v3 ANE program bound to one open `/dev/accel/accel*` file descriptor.
@@ -1150,7 +1237,8 @@ impl AneH16Program {
             });
         }
 
-        let kernel_resident_bytes = hwx_kernel_resident_bytes(hwx, sec)?;
+        let kernel_resident_bytes =
+            hwx_kernel_resident_bytes_for(hwx, sec, !info.drops_h16_replay_snapshot())?;
 
         Ok(Self {
             file,
@@ -1169,8 +1257,9 @@ impl AneH16Program {
         &self.surfaces
     }
 
-    /// Total kernel-side resident bytes held by this loaded program (retained
-    /// HWX replay snapshot + 16 KiB-aligned mapped segments + aux sections).
+    /// Total kernel-side resident bytes held by this loaded program (16 KiB-aligned
+    /// mapped segments + aux sections + 2 MiB `EXPP` pool, plus the HWX replay
+    /// snapshot when `DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT` is not advertised).
     pub fn kernel_resident_bytes(&self) -> usize {
         self.kernel_resident_bytes
     }

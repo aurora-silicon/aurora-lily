@@ -446,3 +446,89 @@ fn peek_core_range_reads_sidecar_metadata_and_respects_pass_count() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn loop_sidecar_budget_bytes_accounts_for_weights_and_scratch() {
+    use crate::qwen4exp::config::{
+        EosTokenIds, GateAct, IndexerConfig, QuantizationConfig, RopeParameters,
+        StoragePolicy,
+    };
+
+    // Qwen4-35B-A3B layout: 40 layers with 3 GDN + 1 FullAttention per 4-layer block.
+    let layer_types: Vec<LayerType> = (0..40)
+        .map(|i| {
+            if i % 4 == 3 {
+                LayerType::FullAttention
+            } else {
+                LayerType::LinearAttention
+            }
+        })
+        .collect();
+    let cfg = Qwen4ExpConfig {
+        hidden_size: 2048,
+        num_hidden_layers: 40,
+        layer_types,
+        vocab_size: 248_320,
+        rms_norm_eps: 1e-6,
+        max_position_embeddings: 262_144,
+        num_attention_heads: 16,
+        num_key_value_heads: 2,
+        head_dim: 256,
+        rope_parameters: RopeParameters {
+            rope_theta: 10_000_000.0,
+            partial_rotary_factor: 0.25,
+            mrope_interleaved: Some(true),
+            mrope_section: Some(vec![11, 11, 10]),
+        },
+        indexer: IndexerConfig {
+            n_heads: 4,
+            head_dim: 128,
+            budget: 2048,
+            compress_ratio: 4,
+        },
+        linear_num_key_heads: 16,
+        linear_key_head_dim: 128,
+        linear_num_value_heads: 32,
+        linear_value_head_dim: 128,
+        linear_conv_kernel_dim: 4,
+        gdn_gate: GateAct::Silu,
+        hc_count: 4,
+        hc_lowrank: 64,
+        num_experts: 256,
+        num_experts_per_tok: 8,
+        moe_intermediate_size: 512,
+        shared_expert_intermediate_size: 512,
+        norm_topk_prob: true,
+        eos_token_id: EosTokenIds::One(248_044),
+        ple: None,
+        mtp: None,
+        vision: None,
+        quantization: QuantizationConfig { bits: 4, group_size: 64 },
+        storage: StoragePolicy::Q4,
+        gguf_down_cols: None,
+    };
+
+    // No loop core or invalid range reserves 0 bytes.
+    assert_eq!(loop_sidecar_budget_bytes(&cfg, None, 512, KvFormat::Q8), 0);
+    assert_eq!(loop_sidecar_budget_bytes(&cfg, Some((12, 12)), 512, KvFormat::Q8), 0);
+    assert_eq!(loop_sidecar_budget_bytes(&cfg, Some((12, 41)), 512, KvFormat::Q8), 0);
+
+    // Core 12..28 (12 GDN + 4 FullAttention): weights (~23 MiB) + decode GDN
+    // snapshots (48 MiB) + prefill GDN snapshots (48 MiB) + work/QSA scratch.
+    let q8_512 = loop_sidecar_budget_bytes(&cfg, Some((12, 28)), 512, KvFormat::Q8);
+    let bf16_512 = loop_sidecar_budget_bytes(&cfg, Some((12, 28)), 512, KvFormat::Bf16);
+    let q8_1024 = loop_sidecar_budget_bytes(&cfg, Some((12, 28)), 1024, KvFormat::Q8);
+    assert!(
+        q8_512 > (150 << 20) && q8_512 < (200 << 20),
+        "unexpected 512-row Q8 loop sidecar budget: {q8_512} bytes"
+    );
+    assert!(bf16_512 > q8_512, "BF16 QSA snapshots must exceed Q8");
+    assert!(q8_1024 > q8_512, "1024-row prefill scratch must exceed 512-row");
+    // Doubling prefill_chunk from 512 to 1024 adds 3*512*8192*2 = 24 MiB for
+    // anchor_h/s_prev/out_h plus syn1/syn2 and 512 rows of QSA snapshots.
+    let delta = q8_1024 - q8_512;
+    assert!(
+        delta > (24 << 20) && delta < (32 << 20),
+        "unexpected chunk delta: {delta}"
+    );
+}

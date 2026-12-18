@@ -632,9 +632,15 @@ fn res_base_bytes_1x1(sh: Conv1x1Shape, t: Tiling) -> usize {
     align_up(src_l2_bytes_1x1(sh, t), DMA_LINE_BYTES)
 }
 
+fn direct_res_l2_bytes_1x1(t: Tiling) -> usize {
+    // Direct-mode output staging holds 2^ocg channels per NE across all
+    // 2^log_ne (= 2^(f + fat + wu)) neural engines, 512 B per channel strip.
+    (1usize << (t.f + t.ocg + t.fat + t.wu())) * 512
+}
+
 fn res_l2_bytes_1x1(target: AneTarget, sh: Conv1x1Shape, t: Tiling) -> usize {
     if is_direct_1x1(target, sh, t) {
-        (1usize << (t.f + t.ocg + t.fat)) * 512
+        direct_res_l2_bytes_1x1(t)
     } else {
         t.tile_height.min(sh.h) * res_row_stride_1x1(sh, t)
     }
@@ -709,7 +715,7 @@ fn max_tile_height_1x1(target: AneTarget, sh: Conv1x1Shape, probe: Tiling) -> us
     let src_row = src_row_stride_1x1(sh, probe);
     let direct = is_direct_1x1(target, sh, probe);
     let th_bound = if direct {
-        let res_bytes = (1usize << (probe.f + probe.ocg + probe.fat)) * 512;
+        let res_bytes = res_l2_bytes_1x1(target, sh, probe);
         if res_bytes >= L2_CAPACITY_BYTES || src_row == 0 {
             0
         } else {
@@ -3348,10 +3354,8 @@ fn choose_conv_tiling_with_l2(
                         let src_sz = if src_is_l2 { 0 } else { src_l2_bytes_1x1(sh, cand) };
                         let res_sz = if res_is_l2 {
                             0
-                        } else if direct {
-                            (1usize << (f + ocg + fat)) * 512
                         } else {
-                            cand.tile_height * res_row_stride_1x1(sh, cand)
+                            res_l2_bytes_1x1(target, sh, cand)
                         };
                         let placed = match (src_is_l2, res_is_l2) {
                             (true, true) => Some((0, 0, max_end_of_ranges(occupied))),
@@ -5514,7 +5518,7 @@ fn push_conv_accesses(
         }
         PortLoc::Scratch { byte_off } => {
             let sz = if plan.direct {
-                (1usize << (plan.tiling.f + plan.tiling.ocg + plan.tiling.fat)) * 512
+                direct_res_l2_bytes_1x1(plan.tiling)
             } else {
                 plan.tiling.tile_height * res_row_stride_1x1(sh, plan.tiling)
             };
@@ -5534,7 +5538,7 @@ fn push_conv_accesses(
         }
         PortLoc::SurfaceOut { byte_off } => {
             let sz = if plan.direct {
-                (1usize << (plan.tiling.f + plan.tiling.ocg + plan.tiling.fat)) * 512
+                direct_res_l2_bytes_1x1(plan.tiling)
             } else {
                 plan.tiling.tile_height * res_row_stride_1x1(sh, plan.tiling)
             };

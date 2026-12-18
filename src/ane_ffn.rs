@@ -161,14 +161,16 @@ pub fn resolve_prefill_config(
 }
 
 /// Conservative pre-compile estimate of total physical ANE resident bytes
-/// (input/output surfaces plus mapped `__KERN_0` weights and retained `.hwx`
-/// replay snapshot) for a single linear projection `[out_c, in_c]` at spatial
-/// width `chunk_m`.
-pub fn estimate_linear_resident_bytes(
+/// (input/output surfaces, mapped `__KERN_0` weights, aux buffers, 2 MiB `EXPP`
+/// pool, and the retained `.hwx` replay snapshot when `retain_snapshot` is true
+/// on kernels without `DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT`) for a single linear
+/// projection `[out_c, in_c]` at spatial width `chunk_m`.
+pub fn estimate_linear_resident_bytes_with_snapshot(
     quant: AneQuant,
     in_c: usize,
     out_c: usize,
     chunk_m: usize,
+    retain_snapshot: bool,
 ) -> u64 {
     const ANE_PAGE: u64 = 16384;
     let surfaces = (crate::ane_hwx::surface_alloc_bytes(in_c, chunk_m) as u64)
@@ -180,19 +182,40 @@ pub fn estimate_linear_resident_bytes(
         AneQuant::Fp16 => elems.saturating_mul(2),
     };
     let aligned_w = weight_bytes.next_multiple_of(ANE_PAGE);
-    // Kernel retains both the mapped `__KERN_0` segment and the full `.hwx`
-    // replay snapshot, plus text + 4x16 KiB aux buffers (~192 KiB).
-    surfaces.saturating_add(aligned_w.saturating_mul(2)).saturating_add(192 << 10)
+    // Drivers without `DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT` retain both the
+    // mapped `__KERN_0` segment and the full `.hwx` replay snapshot; drivers
+    // with the capability drop the snapshot before `H16_LOAD` returns. Every
+    // live program also holds text + 4x16 KiB aux buffers (~192 KiB) and one
+    // 2 MiB `EXPP` process pool.
+    let weight_copies = if retain_snapshot { 2 } else { 1 };
+    surfaces
+        .saturating_add(aligned_w.saturating_mul(weight_copies))
+        .saturating_add(192 << 10)
+        .saturating_add(crate::ane::H16_EXPP_POOL_BYTES as u64)
+}
+
+/// Conservative pre-compile estimate of total physical ANE resident bytes
+/// assuming the kernel retains the `.hwx` replay snapshot alongside mapped
+/// segments, aux buffers, and the 2 MiB `EXPP` pool.
+pub fn estimate_linear_resident_bytes(
+    quant: AneQuant,
+    in_c: usize,
+    out_c: usize,
+    chunk_m: usize,
+) -> u64 {
+    estimate_linear_resident_bytes_with_snapshot(quant, in_c, out_c, chunk_m, true)
 }
 
 /// Conservative pre-compile estimate of total physical ANE resident bytes for
 /// a fused gated FFN subgraph (`gate`, `up`, `down`: `hidden -> ff -> hidden`)
-/// at spatial width `chunk_m`.
-pub fn estimate_gated_ffn_resident_bytes(
+/// at spatial width `chunk_m`, including the 2 MiB `EXPP` pool and (when
+/// `retain_snapshot` is true) the retained `.hwx` replay snapshot.
+pub fn estimate_gated_ffn_resident_bytes_with_snapshot(
     quant: AneQuant,
     hidden: usize,
     ff: usize,
     chunk_m: usize,
+    retain_snapshot: bool,
 ) -> u64 {
     const ANE_PAGE: u64 = 16384;
     let surfaces = (crate::ane_hwx::surface_alloc_bytes(hidden, chunk_m) as u64)
@@ -207,7 +230,32 @@ pub fn estimate_gated_ffn_resident_bytes(
         AneQuant::Fp16 => elems.saturating_mul(2),
     };
     let aligned_w = weight_bytes.next_multiple_of(ANE_PAGE);
-    surfaces.saturating_add(aligned_w.saturating_mul(2)).saturating_add(256 << 10)
+    let weight_copies = if retain_snapshot { 2 } else { 1 };
+    surfaces
+        .saturating_add(aligned_w.saturating_mul(weight_copies))
+        .saturating_add(256 << 10)
+        .saturating_add(crate::ane::H16_EXPP_POOL_BYTES as u64)
+}
+
+/// Conservative pre-compile estimate of total physical ANE resident bytes for
+/// a fused gated FFN subgraph assuming the kernel retains the `.hwx` replay
+/// snapshot alongside mapped segments, aux buffers, and the 2 MiB `EXPP` pool.
+pub fn estimate_gated_ffn_resident_bytes(
+    quant: AneQuant,
+    hidden: usize,
+    ff: usize,
+    chunk_m: usize,
+) -> u64 {
+    estimate_gated_ffn_resident_bytes_with_snapshot(quant, hidden, ff, chunk_m, true)
+}
+
+/// Extra transient physical bytes held inside `DRM_IOCTL_ANE_H16_LOAD` while
+/// mapping a program on kernels that drop the `.hwx` replay snapshot before
+/// returning (`retain_snapshot == false`). When `retain_snapshot == true`, the
+/// snapshot is already counted in the steady-state resident estimate.
+pub fn h16_load_transient_hwx_bytes(hwx_len: usize, retain_snapshot: bool) -> u64 {
+    const ANE_PAGE: u64 = 16384;
+    if retain_snapshot { 0 } else { (hwx_len as u64).next_multiple_of(ANE_PAGE) }
 }
 
 /// Timeout when draining an accepted ANE `sync_file` completion handle.
@@ -536,7 +584,7 @@ impl AneLinear {
 
     /// Total physical memory held by this program across both Vulkan-imported
     /// `dma-buf` surfaces and kernel-side ANE allocations (`hwx` segments,
-    /// aux buffers, and retained replay snapshot).
+    /// aux buffers, 2 MiB `EXPP` pool, and the replay snapshot when retained).
     pub fn total_resident_bytes(&self) -> usize {
         let imported = match &self.backend {
             AneLinearBackend::DmaBufSync { in_gpu, out_gpu, .. } => {

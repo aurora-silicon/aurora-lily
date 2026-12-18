@@ -261,7 +261,10 @@ fn resolve_prefill_config_auto_enables_and_respects_overrides() {
 
 #[test]
 fn resident_byte_estimates_track_compiled_hwx_kernel_footprint() {
-    use crate::ane::{build_sections_from_hwx, hwx_kernel_resident_bytes};
+    use crate::ane::{
+        build_sections_from_hwx, hwx_kernel_resident_bytes,
+        hwx_kernel_resident_bytes_for,
+    };
 
     // Single linear projection across Int4 / Int8 / Fp16 (representative Inkling2/Qwen4 shape).
     let (m, k, n) = (512usize, 1024usize, 2048usize);
@@ -270,14 +273,34 @@ fn resident_byte_estimates_track_compiled_hwx_kernel_footprint() {
         let hwx = compile_weights_with_bias(DRM_ANE_CHIP_H16, quant, m, k, n, &w, None)
             .expect("compile linear");
         let sections = build_sections_from_hwx(&hwx).expect("sections");
-        let actual =
-            hwx_kernel_resident_bytes(&hwx, &sections).expect("resident") as u64;
-        let est = estimate_linear_resident_bytes(quant, k, n, m);
-        let diff = est.abs_diff(actual);
-        assert!(
-            diff * 10 <= actual,
-            "linear {quant:?} estimate {est} drifted >10% from actual {actual}"
+        assert_eq!(h16_load_transient_hwx_bytes(hwx.len(), true), 0);
+        assert_eq!(
+            h16_load_transient_hwx_bytes(hwx.len(), false),
+            (hwx.len() as u64).next_multiple_of(16384)
         );
+        for retain_snapshot in [true, false] {
+            let actual = hwx_kernel_resident_bytes_for(&hwx, &sections, retain_snapshot)
+                .expect("resident") as u64;
+            if retain_snapshot {
+                assert_eq!(
+                    actual,
+                    hwx_kernel_resident_bytes(&hwx, &sections).expect("resident")
+                        as u64
+                );
+            }
+            let est = estimate_linear_resident_bytes_with_snapshot(
+                quant,
+                k,
+                n,
+                m,
+                retain_snapshot,
+            );
+            let diff = est.abs_diff(actual);
+            assert!(
+                diff * 10 <= actual,
+                "linear {quant:?} (retain_snapshot={retain_snapshot}) estimate {est} drifted >10% from actual {actual}"
+            );
+        }
     }
 
     // Fused SwiGLU FFN subgraph across Int4 / Int8 (Qwen4 shared-expert shape).
@@ -290,14 +313,22 @@ fn resident_byte_estimates_track_compiled_hwx_kernel_footprint() {
             compile_swiglu_ffn_weights(DRM_ANE_CHIP_H16, quant, m, h, ff, &g, &u, &d)
                 .expect("compile swiglu");
         let sections = build_sections_from_hwx(&hwx).expect("sections");
-        let actual =
-            hwx_kernel_resident_bytes(&hwx, &sections).expect("resident") as u64;
-        let est = estimate_gated_ffn_resident_bytes(quant, h, ff, m);
-        let diff = est.abs_diff(actual);
-        assert!(
-            diff * 10 <= actual,
-            "swiglu {quant:?} estimate {est} drifted >10% from actual {actual}"
-        );
+        for retain_snapshot in [true, false] {
+            let actual = hwx_kernel_resident_bytes_for(&hwx, &sections, retain_snapshot)
+                .expect("resident") as u64;
+            let est = estimate_gated_ffn_resident_bytes_with_snapshot(
+                quant,
+                h,
+                ff,
+                m,
+                retain_snapshot,
+            );
+            let diff = est.abs_diff(actual);
+            assert!(
+                diff * 10 <= actual,
+                "swiglu {quant:?} (retain_snapshot={retain_snapshot}) estimate {est} drifted >10% from actual {actual}"
+            );
+        }
     }
 
     // Fused GeGLU FFN subgraph (Gemma 4 dense shared MLP shape) compiles cleanly
@@ -307,13 +338,21 @@ fn resident_byte_estimates_track_compiled_hwx_kernel_footprint() {
             compile_geglu_ffn_weights(DRM_ANE_CHIP_H16, quant, m, h, ff, &g, &u, &d)
                 .expect("compile geglu");
         let sections = build_sections_from_hwx(&hwx).expect("sections");
-        let actual =
-            hwx_kernel_resident_bytes(&hwx, &sections).expect("resident") as u64;
-        let est = estimate_gated_ffn_resident_bytes(quant, h, ff, m);
-        let diff = est.abs_diff(actual);
-        assert!(
-            diff * 10 <= actual,
-            "geglu {quant:?} estimate {est} drifted >10% from actual {actual}"
-        );
+        for retain_snapshot in [true, false] {
+            let actual = hwx_kernel_resident_bytes_for(&hwx, &sections, retain_snapshot)
+                .expect("resident") as u64;
+            let est = estimate_gated_ffn_resident_bytes_with_snapshot(
+                quant,
+                h,
+                ff,
+                m,
+                retain_snapshot,
+            );
+            let diff = est.abs_diff(actual);
+            assert!(
+                diff * 10 <= actual,
+                "geglu {quant:?} (retain_snapshot={retain_snapshot}) estimate {est} drifted >10% from actual {actual}"
+            );
+        }
     }
 }

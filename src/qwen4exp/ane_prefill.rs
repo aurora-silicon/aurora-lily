@@ -33,7 +33,8 @@ use crate::ane::{DRM_ANE_ABI_V3, probe_devices};
 use crate::ane_ffn::{
     AneKickHandle, AneLinear, AneQuant, DEFAULT_MIN_ROWS, PendingRing, SEM_RING_SLOTS,
     compile_swiglu_ffn_weights, compile_weights_with_bias,
-    estimate_gated_ffn_resident_bytes, estimate_linear_resident_bytes,
+    estimate_gated_ffn_resident_bytes_with_snapshot,
+    estimate_linear_resident_bytes_with_snapshot, h16_load_transient_hwx_bytes,
     parse_prefill_env_with_default, resolve_prefill_config_with_default,
 };
 use crate::ane_hwx::AneTarget;
@@ -219,6 +220,16 @@ impl Qwen4AnePrefill {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0);
+        let n_layer = cfg.num_hidden_layers;
+        let explicit_layers = std::env::var("LILY_ANE_PREFILL_LAYERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        let max_layers = explicit_layers.unwrap_or(n_layer).min(n_layer);
+        // Honor an explicit `LILY_ANE_PREFILL_LAYERS` override over the
+        // automatic ANE memory budget before resolving `shared_chunk_m` so
+        // power users and benchmarks pinning a layer count also get the
+        // uncapped 1024-row shared FFN chunk size.
+        let max_ane_bytes = effective_max_ane_bytes(explicit_layers, max_ane_bytes);
         let shared_chunk_m = resolve_shared_chunk_m(
             explicit_shared_m,
             explicit_chunk_m,
@@ -232,16 +243,6 @@ impl Qwen4AnePrefill {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or_else(|| default_min_rows_for(ctx.matrix_units()));
-        let n_layer = cfg.num_hidden_layers;
-        let explicit_layers = std::env::var("LILY_ANE_PREFILL_LAYERS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok());
-        let max_layers = explicit_layers.unwrap_or(n_layer).min(n_layer);
-        // Honor an explicit `LILY_ANE_PREFILL_LAYERS` override over the
-        // automatic ANE memory budget so power users and benchmarks can pin a
-        // specific layer count.
-        let max_ane_bytes =
-            if explicit_layers.is_some() { None } else { max_ane_bytes };
 
         let t0 = Instant::now();
         let chip = dev.chip_family;
@@ -269,21 +270,42 @@ impl Qwen4AnePrefill {
 
         let batch_layers = if max_ane_bytes.is_some() { 1 } else { COMPILE_BATCH_LAYERS };
 
+        let retain_snapshot = !dev.drops_h16_replay_snapshot();
         let est_lin_bytes = |in_c: usize, out_c: usize, cm: usize| -> u64 {
-            estimate_linear_resident_bytes(quant, in_c, out_c, cm)
+            estimate_linear_resident_bytes_with_snapshot(
+                quant,
+                in_c,
+                out_c,
+                cm,
+                retain_snapshot,
+            )
+        };
+        let est_lin_peak = |in_c: usize, out_c: usize, cm: usize| -> u64 {
+            // `H16_LOAD` transiently holds the `.hwx` copy before freeing it on
+            // `DRM_ANE_CAP_H16_NO_REPLAY_SNAPSHOT` kernels.
+            estimate_linear_resident_bytes_with_snapshot(quant, in_c, out_c, cm, true)
         };
         let est_shared_bytes = |cm: usize| -> u64 {
-            estimate_gated_ffn_resident_bytes(quant, h, fs, cm)
+            estimate_gated_ffn_resident_bytes_with_snapshot(
+                quant,
+                h,
+                fs,
+                cm,
+                retain_snapshot,
+            )
         };
-        let layer_min_resident_bytes = |il: usize| -> u64 {
+        let est_shared_peak = |cm: usize| -> u64 {
+            estimate_gated_ffn_resident_bytes_with_snapshot(quant, h, fs, cm, true)
+        };
+        let layer_min_peak_bytes = |il: usize| -> u64 {
             let kind = cfg.layer_types[il];
             if enable_mixer {
                 match kind {
-                    LayerType::LinearAttention => est_lin_bytes(h, gdn_in_out, chunk_m),
-                    LayerType::FullAttention => est_lin_bytes(h, attn_qkv_out, chunk_m),
+                    LayerType::LinearAttention => est_lin_peak(h, gdn_in_out, chunk_m),
+                    LayerType::FullAttention => est_lin_peak(h, attn_qkv_out, chunk_m),
                 }
             } else if enable_shared {
-                est_shared_bytes(shared_chunk_m)
+                est_shared_peak(shared_chunk_m)
             } else {
                 0
             }
@@ -296,8 +318,7 @@ impl Qwen4AnePrefill {
             }
             let first_il = layer_order[batch_start];
             if let Some(cap) = max_ane_bytes
-                && total_resident_bytes
-                    .saturating_add(layer_min_resident_bytes(first_il))
+                && total_resident_bytes.saturating_add(layer_min_peak_bytes(first_il))
                     > cap
             {
                 if total_resident_bytes > 0 {
@@ -309,17 +330,17 @@ impl Qwen4AnePrefill {
                 break;
             }
             // Only compile layers whose first projection can still fit within
-            // the remaining total ANE budget so we never compile a batch we
-            // cannot afford to load.
+            // the remaining total ANE budget (including transient H16_LOAD
+            // snapshot headroom) so we never compile a batch we cannot load.
             let mut batch_end = batch_start;
             let mut planned_bytes = total_resident_bytes;
             while batch_end < layer_order.len()
                 && batch_end - batch_start < batch_layers
             {
                 let il = layer_order[batch_end];
-                let first_est = layer_min_resident_bytes(il);
+                let first_peak = layer_min_peak_bytes(il);
                 if let Some(cap) = max_ane_bytes
-                    && planned_bytes.saturating_add(first_est) > cap
+                    && planned_bytes.saturating_add(first_peak) > cap
                 {
                     break;
                 }
@@ -452,8 +473,13 @@ impl Qwen4AnePrefill {
                         return None;
                     }
                     let (hwx, in_c, out_c) = spec?;
+                    let transient =
+                        h16_load_transient_hwx_bytes(hwx.len(), retain_snapshot);
                     if let Some(cap) = max_ane_bytes
-                        && total_resident_bytes.saturating_add(est) > cap
+                        && total_resident_bytes
+                            .saturating_add(est)
+                            .saturating_add(transient)
+                            > cap
                     {
                         eprintln!(
                             "qwen4 ane: reached total ANE budget ({:.0} MiB) at layer {il} ({label}); remaining layers stay on GPU",
@@ -496,7 +522,7 @@ impl Qwen4AnePrefill {
                         }
                         Err(e) => {
                             eprintln!(
-                                "qwen4 ane: stopped loading at layer {il}/{max_layers} ({label}): {e:#}"
+                                "qwen4 ane: stopped loading at layer {il}/{n_layer} ({label}): {e:#}"
                             );
                             stopped = true;
                             None
@@ -941,6 +967,15 @@ fn default_min_rows_for(matrix_units: bool) -> usize {
     if matrix_units { MATRIX_UNITS_DEFAULT_MIN_ROWS } else { DEFAULT_MIN_ROWS }
 }
 
+/// Clears the automatic ANE memory budget when `LILY_ANE_PREFILL_LAYERS` pins
+/// an explicit layer count.
+fn effective_max_ane_bytes(
+    explicit_layers: Option<usize>,
+    max_ane_bytes: Option<u64>,
+) -> Option<u64> {
+    if explicit_layers.is_some() { None } else { max_ane_bytes }
+}
+
 /// Resolves the spatial width for the fused shared-expert SwiGLU FFN program.
 /// On non-matrix-unit GPUs, upgrades the default 512-row program to 1024 rows
 /// when ANE headroom is at least 4 GiB (matching the 4 GPU MoE stages at 4K).
@@ -1038,7 +1073,8 @@ fn mixer_ane_rows_for(
 mod tests {
     use super::{
         MATRIX_UNITS_DEFAULT_MIN_ROWS, QWEN4_ANE_DEFAULT_CHUNK_M, build_layer_order,
-        default_min_rows_for, mixer_ane_rows_for, resolve_shared_chunk_m,
+        default_min_rows_for, effective_max_ane_bytes, mixer_ane_rows_for,
+        resolve_shared_chunk_m,
     };
     use crate::ane_ffn::DEFAULT_MIN_ROWS;
 
@@ -1140,6 +1176,27 @@ mod tests {
             ),
             704
         );
+
+        // Explicit LILY_ANE_PREFILL_LAYERS clears the automatic budget cap before
+        // resolve_shared_chunk_m, so tight budgets still upgrade shared_chunk_m to 1024.
+        let uncapped = effective_max_ane_bytes(Some(16), Some(512 << 20));
+        assert_eq!(uncapped, None);
+        assert_eq!(
+            resolve_shared_chunk_m(
+                None,
+                None,
+                true,
+                false,
+                QWEN4_ANE_DEFAULT_CHUNK_M,
+                uncapped,
+            ),
+            1024
+        );
+        assert_eq!(
+            resolve_shared_chunk_m(None, Some(704), true, true, 704, uncapped),
+            1024
+        );
+        assert_eq!(effective_max_ane_bytes(None, Some(512 << 20)), Some(512 << 20));
     }
 
     #[test]
