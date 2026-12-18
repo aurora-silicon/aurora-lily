@@ -1111,8 +1111,25 @@ pub trait LanguageModel: Sized {
 
     // --- batched decode across sessions (`--max-batch`) -------------------
 
-    /// Rows [`Self::decode_rows`] takes at once; `0` when the model cannot
-    /// batch sessions (the server then serves one request at a time).
+    /// Prepares isolated sampler slots for time-sliced single-session decode
+    /// and returns the GPU bytes to reserve per active session, including
+    /// cache growth and checkpoints. The server measures scratch after this
+    /// call. Only models that can resume on shared scratch at a token boundary
+    /// opt in. `None` keeps this scheduling mode off.
+    fn prepare_session_rr(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Self::Scratch,
+        slots: usize,
+        max_seq: usize,
+        checkpoints: usize,
+    ) -> Result<Option<usize>> {
+        let _ = (ctx, scratch, slots, max_seq, checkpoints);
+        Ok(None)
+    }
+
+    /// Rows [`Self::decode_rows`] takes in one GPU pass. Time-sliced
+    /// sessions alone do not confer this capability.
     fn max_batch_rows(&self) -> usize {
         0
     }
@@ -1221,8 +1238,8 @@ pub trait LanguageModel: Sized {
         anyhow::bail!("this model cannot park batched decode steps")
     }
 
-    /// Copies a request's penalty counts from one sampler to another (a
-    /// request entering or leaving a batch). The GPU must be idle on both.
+    /// Transfers a request's penalty counts between its slot and the engine.
+    /// The source is free for reuse. The GPU must be idle on both.
     fn move_sampler_counts(
         &self,
         ctx: &MetalContext,

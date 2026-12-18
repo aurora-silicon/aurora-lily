@@ -1,6 +1,6 @@
 use super::{
-    BatchMode, BatchSpecScheduler, BatchStats, Next, RowAhead, Slots, SoloStop, admits,
-    next_action, park_next,
+    BatchMode, BatchSpecScheduler, BatchStats, Next, RowAhead, Schedule, Slots,
+    SoloStop, admits, park_next,
 };
 
 #[test]
@@ -37,6 +37,8 @@ fn a_second_request_needs_a_free_row_and_room_beside_the_one_in_flight() {
 
 #[test]
 fn one_row_decodes_alone_and_is_preempted_only_for_a_job_that_could_start() {
+    let schedule = Schedule::new(4, 4, None, 100);
+    let next_action = |rows, held| schedule.next(rows, held, false);
     assert_eq!(next_action(0, false), Next::Done);
     assert_eq!(next_action(1, false), Next::Solo { preempt: true });
     // A job held back for the budget cannot start until this row is done:
@@ -44,6 +46,79 @@ fn one_row_decodes_alone_and_is_preempted_only_for_a_job_that_could_start() {
     assert_eq!(next_action(1, true), Next::Solo { preempt: false });
     assert_eq!(next_action(2, false), Next::Step);
     assert_eq!(next_action(4, true), Next::Step);
+}
+
+#[test]
+fn session_turns_require_exact_opt_in_and_an_unfitted_load() {
+    for opt in [None, Some("0"), Some("true"), Some("")] {
+        assert_eq!(Schedule::rr_slots(4, 0, opt, false), None);
+    }
+    assert_eq!(Schedule::rr_slots(4, 0, Some("1"), true), None);
+    assert_eq!(Schedule::rr_slots(4, 4, Some("1"), false), None);
+    assert_eq!(Schedule::rr_slots(1, 0, Some("1"), false), None);
+    assert_eq!(Schedule::rr_slots(2, 0, Some("1"), false), Some(2));
+    assert_eq!(Schedule::rr_slots(8, 0, Some("1"), false), Some(4));
+}
+
+#[test]
+fn session_turns_need_a_known_reserve_and_two_full_sessions() {
+    let solo = Schedule { max_active: 1, rr_reserve: None };
+    assert_eq!(Schedule::new(4, 0, None, 100), solo);
+    assert_eq!(Schedule::new(4, 0, Some(0), 100), solo);
+    assert_eq!(Schedule::new(4, 0, Some(10), 19), solo);
+    assert_eq!(Schedule::new(1, 0, Some(10), 100), solo);
+    assert_eq!(Schedule::new(4, 0, Some(usize::MAX), usize::MAX), solo);
+    let two = Schedule { max_active: 2, rr_reserve: Some(10) };
+    assert_eq!(Schedule::new(4, 0, Some(10), 20), two);
+    assert_eq!(Schedule::new(2, 0, Some(10), 100), two);
+    assert_eq!(Schedule::new(100, 0, Some(10), 100).max_active, 4);
+}
+
+#[test]
+fn session_turns_never_probe_gpu_rows_even_between_prefill_chunks() {
+    let rr = Schedule::new(4, 0, Some(10), 40);
+    assert_eq!(rr.next(0, false, true), Next::Done);
+    assert_eq!(rr.next(1, false, true), Next::Turn);
+    assert_eq!(rr.next(1, false, false), Next::Solo { preempt: true });
+    assert_eq!(rr.next(1, true, false), Next::Solo { preempt: false });
+    for rows in 2..=rr.max_active {
+        for held in [false, true] {
+            assert_eq!(rr.next(rows, held, false), Next::Turn);
+            assert_eq!(rr.next(rows, held, true), Next::Turn);
+        }
+    }
+    // Models with shared passes keep their existing adaptive scheduler.
+    let gpu = Schedule::new(4, 3, Some(10), 20);
+    assert_eq!(gpu, Schedule { max_active: 3, rr_reserve: None });
+    assert_eq!(gpu.next(2, false, false), Next::Step);
+    assert_eq!(gpu.next(1, false, true), Next::Step);
+}
+
+#[test]
+fn qwen36_sampler_turns_isolate_counts_across_resets_and_slot_reuse() {
+    use crate::engine::CountsSlot::{Batch, Engine};
+    use crate::qwen36::engine::swap_session_sampler;
+
+    let mut engine = [2, 0];
+    let mut slots = [[0, 0]; 2];
+    swap_session_sampler(&mut engine, &mut slots, Engine, Batch(0)).unwrap();
+    engine = [0, 3];
+    swap_session_sampler(&mut engine, &mut slots, Engine, Batch(1)).unwrap();
+    swap_session_sampler(&mut engine, &mut slots, Batch(0), Engine).unwrap();
+    assert_eq!(engine, [2, 0]);
+    engine[1] += 1;
+    swap_session_sampler(&mut engine, &mut slots, Engine, Batch(0)).unwrap();
+    swap_session_sampler(&mut engine, &mut slots, Batch(1), Engine).unwrap();
+    assert_eq!(engine, [0, 3]);
+    // The second session ends. The next request resets its sampler.
+    engine.fill(0);
+    engine[0] += 1;
+    swap_session_sampler(&mut engine, &mut slots, Engine, Batch(1)).unwrap();
+    swap_session_sampler(&mut engine, &mut slots, Batch(0), Engine).unwrap();
+    assert_eq!(engine, [2, 1]);
+    assert_eq!(slots[1], [1, 0]);
+    assert!(swap_session_sampler(&mut engine, &mut slots, Engine, Batch(2)).is_err());
+    assert_eq!(engine, [2, 1]);
 }
 
 #[test]

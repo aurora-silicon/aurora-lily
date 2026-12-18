@@ -1,5 +1,6 @@
 //! Qwen3.6 behind the engine's [`LanguageModel`] interface: what the server
-//! and the bench drive. One session at a time, no batching across sessions.
+//! and the bench drive. One session per GPU pass, with optional round-robin
+//! scheduling across independent sessions.
 
 use std::io::Read;
 use std::path::Path;
@@ -10,7 +11,7 @@ use super::model::{
     LayerState, Logits, PREFILL_ROWS_LIMITED, Qwen36Model, Qwen36State, Scratch,
 };
 use crate::engine::{
-    DecodeStateApi, Draw, LanguageModel, LoadOptions, PrefixVisitor,
+    CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, PrefixVisitor,
     ScratchApi, Segment, SnapshotApi,
 };
 use crate::kernels::attention::{KvCache, KvFormat, MAX_SEQ};
@@ -717,6 +718,28 @@ impl Qwen36Model {
     }
 }
 
+/// Transfer ownership of the whole sampler at rest. This avoids copying a
+/// vocabulary-sized histogram twice per turn. A fresh request resets whichever
+/// sampler is in the engine, and a resumed request gets its own sampler back.
+pub(crate) fn swap_session_sampler<T>(
+    engine: &mut T,
+    slots: &mut [T],
+    from: CountsSlot,
+    to: CountsSlot,
+) -> Result<()> {
+    let i = match (from, to) {
+        (CountsSlot::Engine, CountsSlot::Batch(i))
+        | (CountsSlot::Batch(i), CountsSlot::Engine) => i,
+        _ if from == to => return Ok(()),
+        _ => anyhow::bail!("a session sampler moves through the engine"),
+    };
+    let slot = slots
+        .get_mut(i)
+        .ok_or_else(|| anyhow::anyhow!("no session sampler slot {i}"))?;
+    std::mem::swap(engine, slot);
+    Ok(())
+}
+
 impl LanguageModel for Qwen36Model {
     type State = Qwen36State;
     type Scratch = Scratch;
@@ -867,6 +890,46 @@ impl LanguageModel for Qwen36Model {
             );
         }
         Ok(model)
+    }
+
+    fn prepare_session_rr(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Scratch,
+        slots: usize,
+        max_seq: usize,
+        checkpoints: usize,
+    ) -> Result<Option<usize>> {
+        // A fitted load planned exactly one session, including its scratch.
+        if self.memory_limit.is_some() {
+            return Ok(None);
+        }
+        // The last verify may run beyond the requested sequence. A state
+        // can double on its last growth, up to the model's capacity cap.
+        let need = max_seq + self.verify_max_drafts() + 2;
+        let capacity = (2 * need)
+            .next_multiple_of(4)
+            .min(super::model::capacity_cap(self.context_cap));
+        let bytes = usize::try_from(self.session_bytes(capacity, checkpoints))?;
+        scratch.session_samplers = (0..slots)
+            .map(|_| crate::kernels::sample::SamplerScratch::new(ctx, self.cfg.vocab))
+            .collect::<Result<_>>()?;
+        Ok(Some(bytes))
+    }
+
+    fn move_sampler_counts(
+        &self,
+        _ctx: &MetalContext,
+        scratch: &mut Scratch,
+        from: CountsSlot,
+        to: CountsSlot,
+    ) -> Result<()> {
+        swap_session_sampler(
+            &mut scratch.sampler,
+            &mut scratch.session_samplers,
+            from,
+            to,
+        )
     }
 
     /// Both dense and MoE checkpoints can draft via built-in MTP or DFlash/DFlash2.

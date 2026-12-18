@@ -336,15 +336,23 @@ any 5xx), 500 the change could not be worked out. The change log answers
 
 ## Batching
 
-Up to four requests decode together (`--max-batch`, continuous batching): a
-request that arrives while another decodes gets its prefill between the
-other's steps instead of waiting for its answer, then the two share each
-decode step. A request decoding alone keeps speculative decoding; batched
-ones decode without drafts. Prefills run one at a time; more requests queue,
-with 503 when the queue is full (`--queue`). `--max-batch 1` serves one
-request at a time. On a machine that does not hold the model (the expert
-cache) requests are always served one at a time, and an explicit
-`--max-batch` above 1 refuses to start.
+The server admits up to four active requests, capped by `--max-batch`
+and the cache budget. `--max-batch 1` serves one at a time. Prefills run
+one at a time and can yield to ongoing decodes between chunks. Extra
+requests wait in the queue (`--queue`), with HTTP 503 when it fills.
+
+Qwen4 can run multiple rows in one GPU pass. A lone request keeps
+speculative decoding. The Qwen4 expert-cache plan reserves one session
+and rejects an explicit `--max-batch` above 1. Gemma and Inkling also
+report expert-cache activity, with their own memory and session limits.
+
+Qwen3.6 serves one request at a time by default. Set `LILY_SESSION_RR=1`
+to let active requests take turns on the GPU, each using its own sampler
+and the ordinary single-session decode path. A turn lasts up to 12 tokens
+or up to eight between prefill chunks. The server reserves room for each
+session's cache growth, speculative lookahead and checkpoints. If two
+sessions cannot fit, or the load was fitted with `--memory-limit-gb`,
+it stays serial. Lowering `--max-seq` can make room for additional sessions.
 
 ## Memory
 
@@ -369,12 +377,18 @@ entries in it and their files. Anything else in that directory is not
 touched, and a directory that is a link or another account's is left as it
 is (with a line in the log when it is the format's own).
 
-On a machine that does not hold the model (the expert cache,
+With the Qwen4 expert cache enabled (see
 [low-ram-experts.md](low-ram-experts.md)) the caches are q8 and requests
 are served one at a time: `--kv-cache bf16` or `--max-batch` above 1
 refuses to start there. Its default budget is the one full `--max-seq`
 session the plan reserved (2.7 GB at 131 072 tokens), not the floor
 above.
+
+Qwen3.6 can spill sessions to disk with or without MTP. Restores recover
+the attention prefix, recurrent state, draft vocabulary history and MTP
+position. Changing the checkpoint, draft head, cache format or execution
+layout can start a fresh cache. Qwen3.6 sessions using DFlash2 remain
+in memory only.
 
 A Qwen3.8-Flash-Next GGUF (ds4's Q2, [qwen38-q2.md](qwen38-q2.md)) pages its
 n-gram table from a lily checkpoint of the model, `--ngram-checkpoint <dir>`

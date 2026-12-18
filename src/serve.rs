@@ -1014,9 +1014,8 @@ struct Engine<M: LanguageModel> {
     scratch: M::Scratch,
     max_seq: usize,
     drafts: usize,
-    /// Requests decoded together at most (`--max-batch` capped by the
-    /// model); 1 serves them one at a time.
-    max_batch: usize,
+    /// How many sessions can run and whether they share a GPU pass.
+    schedule: batch::Schedule,
     next_id: u64,
     shutdown: Arc<Shutdown>,
     /// Where each finished request's numbers go for `GET /v1/timings`.
@@ -1072,6 +1071,12 @@ impl<M: LanguageModel> Engine<M> {
             None => crate::qwen4exp::loop_sidecar::LoopSidecarOptions::from_env()?,
         };
         let default_load_mtp = if loop_sidecar.is_some() { 0 } else { 2 };
+        let session_checkpoints = options.checkpoints_per_session
+            + if options.decode_checkpoint_tokens > 0 {
+                DECODE_CHECKPOINTS_PER_SESSION
+            } else {
+                0
+            };
         let model = M::load(
             &ctx,
             model_dir,
@@ -1099,14 +1104,7 @@ impl<M: LanguageModel> Engine<M> {
                     kv_format: options.kv_format.unwrap_or_default(),
                 }),
                 kv_format: options.kv_format.unwrap_or_default(),
-                session_checkpoints: Some(
-                    options.checkpoints_per_session
-                        + if options.decode_checkpoint_tokens > 0 {
-                            DECODE_CHECKPOINTS_PER_SESSION
-                        } else {
-                            0
-                        },
-                ),
+                session_checkpoints: Some(session_checkpoints),
             },
         )?;
         check_memory_options(
@@ -1119,28 +1117,6 @@ impl<M: LanguageModel> Engine<M> {
         let default_mtp_drafts = model.default_mtp_drafts(&ctx);
         let drafts =
             options.mtp_drafts.unwrap_or(default_mtp_drafts).min(model.max_drafts());
-        let requested_batch = options.max_batch.unwrap_or(DEFAULT_MAX_BATCH);
-        let max_batch = requested_batch.clamp(1, model.max_batch_rows().max(1));
-        if requested_batch > 1 && max_batch == 1 {
-            eprintln!(
-                "batching: off, {} cannot batch decode steps in this configuration (the expert cache, \
-                 or a --memory-limit-gb fit of one session)",
-                model_id::<M>()
-            );
-        } else if requested_batch > 1 {
-            eprintln!(
-                "batching: up to {max_batch} requests decode together{}",
-                if max_batch < requested_batch {
-                    format!(
-                        " (--max-batch {} capped by what {} batches)",
-                        requested_batch,
-                        model_id::<M>()
-                    )
-                } else {
-                    String::new()
-                }
-            );
-        }
         let tower = model.vision_tower();
         let extra = model.extra_resident_bytes();
         let loaded_resident = ctx.current_allocated() + extra;
@@ -1246,6 +1222,31 @@ impl<M: LanguageModel> Engine<M> {
         let mut scratch = model.new_scratch_with_capacity(&ctx, max_seq)?;
         warm_up(&ctx, &model, &mut scratch)?;
 
+        let requested_batch = options.max_batch.unwrap_or(DEFAULT_MAX_BATCH);
+        let gpu_rows = model.max_batch_rows();
+        // Count any extra samplers in allocated scratch before sizing the
+        // cache. A fitted or expert load has only planned for one session.
+        let rr_slots = batch::Schedule::rr_slots(
+            requested_batch,
+            gpu_rows,
+            std::env::var("LILY_SESSION_RR").ok().as_deref(),
+            model.memory_limit().is_some()
+                || model.uses_single_session_expert_plan()
+                || model.session_reserve().is_some()
+                || model.acquire_reserve().is_some(),
+        );
+        let rr_reserve = if let Some(slots) = rr_slots {
+            model.prepare_session_rr(
+                &ctx,
+                &mut scratch,
+                slots,
+                max_seq,
+                session_checkpoints,
+            )?
+        } else {
+            None
+        };
+
         let allocated = ctx.current_allocated() + model.extra_resident_bytes();
         let working_set = ctx.recommended_working_set();
         let paged = model.paged_storage_bytes();
@@ -1342,6 +1343,41 @@ impl<M: LanguageModel> Engine<M> {
             options.checkpoints_per_session,
         )
         .with_lineages(board.lineages());
+        let schedule =
+            batch::Schedule::new(requested_batch, gpu_rows, rr_reserve, budget);
+        let max_batch = schedule.max_active;
+        if let Some(bytes) = schedule.rr_reserve {
+            sessions = sessions.with_acquire_reserve(bytes);
+            eprintln!(
+                "session round-robin: up to {max_batch} active sessions, one per GPU pass, \
+                 reserving {:.2} GB per session",
+                gb(bytes)
+            );
+        } else if let Some(bytes) = rr_reserve {
+            eprintln!(
+                "session round-robin: off, two sessions of {:.2} GB each exceed the cache budget",
+                gb(bytes)
+            );
+        } else if requested_batch > 1 && max_batch == 1 {
+            eprintln!(
+                "batching: off, {} cannot batch decode steps in this configuration (the expert cache, \
+                 or a --memory-limit-gb fit of one session)",
+                model_id::<M>()
+            );
+        } else if requested_batch > 1 {
+            eprintln!(
+                "batching: up to {max_batch} requests decode together{}",
+                if max_batch < requested_batch {
+                    format!(
+                        " (--max-batch {} capped by what {} batches)",
+                        requested_batch,
+                        model_id::<M>()
+                    )
+                } else {
+                    String::new()
+                }
+            );
+        }
         // A fitted --memory-limit-gb: the request's session at its largest
         // is kept free of resident ones.
         if let Some(reserve) = model.acquire_reserve() {
@@ -1426,7 +1462,7 @@ impl<M: LanguageModel> Engine<M> {
                     // Under the expert cache the budget is exactly the one
                     // session the plan reserved: every new session evicts the
                     // last one, and the small machine keeps its behaviour.
-                    if model.expert_cache_stats().is_none()
+                    if !model.uses_single_session_expert_plan()
                         && model.session_reserve().is_none()
                     {
                         let floor = model
@@ -1524,7 +1560,7 @@ impl<M: LanguageModel> Engine<M> {
             scratch,
             max_seq,
             drafts,
-            max_batch,
+            schedule,
             next_id,
             shutdown,
             timings,
@@ -3322,8 +3358,8 @@ fn engine_loop<M: LanguageModel>(
                 let loaded = engine.as_mut().expect("engine loaded");
                 // Batching off: one request at a time, exactly as before.
                 // On: this job and every job that arrives while anything is
-                // active, decoded together (`batch`).
-                let fault = if loaded.max_batch > 1 {
+                // active, sharing GPU passes or taking turns (`batch`).
+                let fault = if loaded.schedule.max_active > 1 {
                     loaded.serve_batched(*job, &rx, queue)
                 } else {
                     loaded.serve(*job)

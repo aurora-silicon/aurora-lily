@@ -3,17 +3,19 @@
 //! With batching on, `engine_loop` hands each job to
 //! [`Engine::serve_batched`], which serves it and every job that arrives
 //! while anything is active, and returns once the last of them has its
-//! answer. Up to `max_batch` requests decode together: each is a [`Row`],
-//! one session in its decode phase, and a step over all rows is one GPU
-//! pass ([`LanguageModel::decode_rows`]) that shares the weights' reads.
+//! answer. Each active request is a [`Row`]. With GPU row batching a step
+//! over all rows is one pass ([`LanguageModel::decode_rows`]) that shares
+//! the weights' reads. With `LILY_SESSION_RR=1` a model without that kernel
+//! can instead opt into rotating bounded turns of the single-session loop,
+//! including between prefill chunks. It never probes a shared GPU step.
 //!
 //! The scheduler, per iteration: admit one waiting job when a row is free
 //! (its prefill is exclusive on the GPU, one chunk at a time, with a few
-//! batched steps of the running rows between chunks); with one row and no
+//! decode steps of the running rows between chunks); with one row and no
 //! job waiting, run that row in the production single-session loop
 //! ([`Generator::resume`], speculation and parking included), stopped at its
-//! next token when a job arrives; with two or more rows, a stretch of
-//! batched steps until a row finishes or a waiting job could be admitted.
+//! next token when a job arrives; with two or more rows, take one turn or
+//! a stretch of batched steps until a row finishes or a job could start.
 //! A lone request is therefore served by exactly the passes `Engine::run`
 //! would run for it. Rows decode plainly while they share a step; the draft
 //! head is caught up on every row, so a row that is alone again speculates
@@ -28,7 +30,7 @@
 //!
 //! Admission and the answer are the ones `Engine::run` uses
 //! (`serve/request.rs`): [`Engine::admit`] with [`Interleaved`] running the
-//! prefill, which puts batched steps of the running rows between its chunks
+//! prefill, which puts decode steps of the running rows between its chunks
 //! where `Engine::run` prefills straight through, and [`Engine::answer`]
 //! and [`Engine::close`] for a row that finished. What is the scheduler's
 //! own is the first draw into a batch slot, the rows' decode, and how a
@@ -118,6 +120,58 @@ pub(super) fn admits(
     rows == 0 || (rows < max_rows && in_flight.saturating_add(estimate) <= budget)
 }
 
+/// A load either shares GPU passes or rotates sessions. A rotation reserves
+/// the full lifetime cost of each active session, so later cache growth cannot
+/// strand a request already streaming to a client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Schedule {
+    pub(super) max_active: usize,
+    pub(super) rr_reserve: Option<usize>,
+}
+
+impl Schedule {
+    /// Only prepare sampler slots on an explicit opt-in for an unfitted
+    /// model without GPU row batching. The budget may lower this cap.
+    pub(super) fn rr_slots(
+        requested: usize,
+        gpu_rows: usize,
+        opt_in: Option<&str>,
+        single_session_plan: bool,
+    ) -> Option<usize> {
+        (requested > 1 && gpu_rows == 0 && opt_in == Some("1") && !single_session_plan)
+            .then_some(requested.min(super::DEFAULT_MAX_BATCH))
+    }
+
+    pub(super) fn new(
+        requested: usize,
+        gpu_rows: usize,
+        rr_reserve: Option<usize>,
+        budget: usize,
+    ) -> Self {
+        if gpu_rows == 0
+            && let Some(bytes) = rr_reserve.filter(|&b| b > 0)
+        {
+            let max_active =
+                requested.min(super::DEFAULT_MAX_BATCH).min(budget / bytes);
+            if max_active > 1 {
+                return Self { max_active, rr_reserve: Some(bytes) };
+            }
+        }
+        Self { max_active: requested.clamp(1, gpu_rows.max(1)), rr_reserve: None }
+    }
+
+    /// Even a single running row gets a bounded turn while a new session
+    /// prefills. No admission or unbounded solo decode can interrupt that job.
+    fn next(self, rows: usize, held: bool, prefilling: bool) -> Next {
+        match rows {
+            0 => Next::Done,
+            1 if !prefilling => Next::Solo { preempt: !held },
+            _ if self.rr_reserve.is_some() => Next::Turn,
+            _ => Next::Step,
+        }
+    }
+}
+
 /// What the scheduler does once admission had its turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Next {
@@ -127,16 +181,10 @@ pub(super) enum Next {
     /// job arrives if `preempt` (not while a job is held back for the
     /// budget, which could not start anyway).
     Solo { preempt: bool },
-    /// Two rows or more: one batched step.
+    /// A bounded turn of the single-session loop, then rotate the row.
+    Turn,
+    /// A GPU batch, possibly with adaptive speculative bursts.
     Step,
-}
-
-pub(super) fn next_action(rows: usize, held: bool) -> Next {
-    match rows {
-        0 => Next::Done,
-        1 => Next::Solo { preempt: !held },
-        _ => Next::Step,
-    }
 }
 
 /// What the scheduler knows of a row, right after committing a batched
@@ -240,7 +288,7 @@ pub(super) struct BatchStats {
     pub(super) solo_tokens: usize,
     /// Times its single-session loop was stopped for an arriving request.
     pub(super) preemptions: usize,
-    /// Batched steps of other requests run between its prefill chunks, and
+    /// Decode steps of other requests run between its prefill chunks, and
     /// their wall time (part of its prefill time).
     pub(super) interleaved_steps: usize,
     pub(super) interleaved_secs: f64,
@@ -337,6 +385,8 @@ struct Row<'g, M: LanguageModel> {
     /// Its batch slot; the slot's sampler holds its penalty counts except
     /// while it runs the single-session loop.
     slot: usize,
+    /// The store charges at least this much while the session is active.
+    reserve: usize,
     decode_started: Instant,
     drafted: usize,
     accepted: usize,
@@ -495,7 +545,7 @@ fn feed_inserted_rows<M: LanguageModel>(
 }
 
 /// The scheduler's prefill: while rows decode, one chunk at a time with
-/// [`DECODE_STEPS_PER_PREFILL_CHUNK`] batched steps of the rows between
+/// [`DECODE_STEPS_PER_PREFILL_CHUNK`] decode steps of the rows between
 /// chunks (a row that finishes meanwhile is answered there); straight
 /// through once none is left.
 struct Interleaved<'a, 'g, M: LanguageModel> {
@@ -576,20 +626,33 @@ impl<M: LanguageModel> PrefillChunks<M> for Interleaved<'_, '_, M> {
             }
             if fed < tokens.len() {
                 let between = Instant::now();
-                let own = session.bytes();
+                let own = session.bytes().max(engine.schedule.rr_reserve.unwrap_or(0));
                 // Stretches end where a row finishes (it is answered here),
                 // and always drained: the next chunk has the GPU and the
                 // batched scratch to itself. Nothing is admitted meanwhile.
                 let mut steps = 0;
-                while steps < DECODE_STEPS_PER_PREFILL_CHUNK && !self.rows.is_empty() {
-                    let ran = engine.step_rows(
-                        self.generator,
-                        self.rows,
-                        self.slots,
-                        own,
-                        DECODE_STEPS_PER_PREFILL_CHUNK - steps,
-                        &|| false,
-                    );
+                while steps < DECODE_STEPS_PER_PREFILL_CHUNK {
+                    let left = DECODE_STEPS_PER_PREFILL_CHUNK - steps;
+                    let ran = match engine.schedule.next(self.rows.len(), false, true) {
+                        Next::Done => break,
+                        Next::Turn => engine.run_solo(
+                            self.generator,
+                            self.rows,
+                            self.slots,
+                            None,
+                            Some(left),
+                            own,
+                        ),
+                        Next::Step => engine.step_rows(
+                            self.generator,
+                            self.rows,
+                            self.slots,
+                            own,
+                            left,
+                            &|| false,
+                        ),
+                        Next::Solo { .. } => unreachable!("a prefill bounds decode"),
+                    };
                     if ran == 0 {
                         break;
                     }
@@ -762,15 +825,15 @@ impl<M: LanguageModel> Engine<M> {
     ) -> Option<String> {
         let _activity = crate::activity::Activity::begin("lily: serving requests");
         let generator = self.generator.clone();
-        let mut rows: Vec<Row<'_, M>> = Vec::with_capacity(self.max_batch);
-        let mut slots = Slots::new(self.max_batch);
+        let mut rows: Vec<Row<'_, M>> = Vec::with_capacity(self.schedule.max_active);
+        let mut slots = Slots::new(self.schedule.max_active);
         let mut held = Some(first);
         let mut seq = 0u64;
         let mut batch_spec = BatchSpecScheduler::new(
             batch_spec_enabled() && self.drafts > 0 && self.model.max_drafts() > 0,
         );
         while self.ctx.fault().is_none() {
-            if held.is_none() && rows.len() < self.max_batch {
+            if held.is_none() && rows.len() < self.schedule.max_active {
                 held = self.next_job(rx, queue);
             }
             if let Some(job) = held.take() {
@@ -781,17 +844,35 @@ impl<M: LanguageModel> Engine<M> {
                 }
                 held = Some(job);
             }
-            match next_action(rows.len(), held.is_some()) {
+            match self.schedule.next(rows.len(), held.is_some(), false) {
                 Next::Done => break,
                 Next::Solo { preempt } => {
-                    self.run_solo(&generator, &mut rows, &mut slots, preempt, queue)
+                    self.run_solo(
+                        &generator,
+                        &mut rows,
+                        &mut slots,
+                        preempt.then_some(queue),
+                        None,
+                        0,
+                    );
+                }
+                Next::Turn => {
+                    self.run_solo(
+                        &generator,
+                        &mut rows,
+                        &mut slots,
+                        None,
+                        Some(BATCH_SPEC_QUANTUM),
+                        0,
+                    );
                 }
                 Next::Step => {
                     // A stretch of steps until a row finishes or a waiting
                     // job could be admitted. A job held back for the budget
                     // cannot start before a row finishes (the sessions in
                     // flight only grow), and with every row taken none can.
-                    let can_admit = held.is_none() && rows.len() < self.max_batch;
+                    let can_admit =
+                        held.is_none() && rows.len() < self.schedule.max_active;
                     let admission = || can_admit && queue.has_waiting();
                     match batch_spec.next_mode(rows.len()) {
                         BatchMode::ProbePlain => {
@@ -896,8 +977,9 @@ impl<M: LanguageModel> Engine<M> {
         }
     }
 
-    /// Whether `job` may be admitted beside `rows` (see [`admits`]). Its
-    /// session is estimated at the prompt plus [`ADMIT_GROWTH_TOKENS`] of
+    /// Whether `job` may be admitted beside `rows` (see [`admits`]). Rotating
+    /// sessions use the full reserve. With GPU batching the session is
+    /// estimated at the prompt plus [`ADMIT_GROWTH_TOKENS`] of
     /// decode (clients that leave `max_tokens` unset get the whole remaining
     /// context, which would keep every second request out), with the
     /// checkpoint that ends its prefill and the decode checkpoints it holds
@@ -905,14 +987,15 @@ impl<M: LanguageModel> Engine<M> {
     /// maximum; none with them off), since the running rows are counted
     /// with theirs ([`Engine::in_flight`]).
     fn fits(&self, job: &Job, rows: &[Row<'_, M>]) -> bool {
-        let growth = job.prepared.max_tokens.min(ADMIT_GROWTH_TOKENS);
-        let tokens = (job.prepared.prompt.len() + growth).min(self.max_seq);
-        let checkpoints = 1 + self.sessions.decode_checkpoints_within(growth);
-        let estimate =
-            self.model.session_bytes(tokens, checkpoints).unwrap_or(0) as usize;
+        let estimate = self.schedule.rr_reserve.unwrap_or_else(|| {
+            let growth = job.prepared.max_tokens.min(ADMIT_GROWTH_TOKENS);
+            let tokens = (job.prepared.prompt.len() + growth).min(self.max_seq);
+            let checkpoints = 1 + self.sessions.decode_checkpoints_within(growth);
+            self.model.session_bytes(tokens, checkpoints).unwrap_or(0) as usize
+        });
         admits(
             rows.len(),
-            self.max_batch,
+            self.schedule.max_active,
             Self::in_flight(rows),
             estimate,
             self.sessions.budget_bytes(),
@@ -921,9 +1004,9 @@ impl<M: LanguageModel> Engine<M> {
 
     /// Bytes the requests in `rows` hold checked out, which the store
     /// counts as in flight: their sessions and the decode checkpoints they
-    /// took so far ([`Admitted::bytes`]).
+    /// took so far ([`Admitted::bytes`]), or their reserve if larger.
     fn in_flight(rows: &[Row<'_, M>]) -> usize {
-        rows.iter().map(|r| r.req.bytes()).sum()
+        rows.iter().map(|r| r.req.bytes().max(r.reserve)).sum()
     }
 
     /// Runs one round-robin speculative burst of [`BATCH_SPEC_QUANTUM`] tokens
@@ -953,9 +1036,8 @@ impl<M: LanguageModel> Engine<M> {
             let outcome = self.try_solo(
                 generator,
                 &mut rows[idx],
-                can_admit,
+                can_admit.then_some(queue),
                 Some(BATCH_SPEC_QUANTUM),
-                queue,
             );
             match outcome {
                 Ok(()) => {
@@ -976,39 +1058,41 @@ impl<M: LanguageModel> Engine<M> {
         produced
     }
 
-    /// Runs the one row in the single-session loop until it finishes or, with
-    /// `preempt`, a job arrives (it then stops at its next token, at rest).
+    /// A lone request runs until completion or admission. When time-slicing,
+    /// put the row at the back after its burst, keeping its slot throughout.
+    /// A finishing turn during prefill also charges the session being admitted.
     fn run_solo<'g>(
         &mut self,
         generator: &'g Generator,
         rows: &mut Vec<Row<'g, M>>,
         slots: &mut Slots,
-        preempt: bool,
-        queue: &EngineQueue,
-    ) {
-        let outcome = self.try_solo(generator, &mut rows[0], preempt, None, queue);
+        preempt: Option<&EngineQueue>,
+        burst: Option<usize>,
+        extra_in_flight: usize,
+    ) -> usize {
+        let mut row = rows.remove(0);
+        let before = row.generated.len();
+        let outcome = self.try_solo(generator, &mut row, preempt, burst);
+        let produced = row.generated.len().saturating_sub(before);
         match outcome {
-            Ok(()) => {
-                if rows[0].finish.is_some() {
-                    let row = rows.remove(0);
-                    self.finish_row(row, slots, 0);
-                }
+            Ok(()) if row.finish.is_some() => {
+                self.finish_row(row, slots, Self::in_flight(rows) + extra_in_flight);
             }
+            Ok(()) => rows.push(row),
             Err(error) => {
-                let row = rows.remove(0);
                 let fault = self.ctx.fault();
                 self.fail_row(row, slots, fault.as_deref(), &error);
             }
         }
+        produced
     }
 
     fn try_solo(
         &mut self,
         generator: &Generator,
         row: &mut Row<'_, M>,
-        preempt: bool,
+        preempt: Option<&EngineQueue>,
         burst: Option<usize>,
-        queue: &EngineQueue,
     ) -> Result<()> {
         let Engine { ctx, model, scratch, shutdown, drafts, .. } = self;
         model.move_sampler_counts(
@@ -1045,8 +1129,10 @@ impl<M: LanguageModel> Engine<M> {
                 out.deliver(events, sink);
                 let terminal = sink.cancelled() || parser.stopped || shutdown.cancel();
                 let burst_done = burst.is_some_and(|limit| emitted >= limit);
-                Ok(stop
-                    .observe(terminal, burst_done || (preempt && queue.has_waiting())))
+                Ok(stop.observe(
+                    terminal,
+                    burst_done || preempt.is_some_and(EngineQueue::has_waiting),
+                ))
             };
             generator.resume_with_prompt(
                 ctx,
@@ -1284,7 +1370,7 @@ impl<M: LanguageModel> Engine<M> {
     // --- admission ----------------------------------------------------------
 
     /// Starts `job`: its admission (everything before the decode, with the
-    /// prefill interleaved with batched steps of `rows`), then its first
+    /// prefill interleaved with decode steps of `rows`), then its first
     /// draw. The request becomes a row, or is answered here when it ends
     /// before its decode (cancelled, failed, or finished by its first draw).
     fn start_row<'g>(
@@ -1360,6 +1446,7 @@ impl<M: LanguageModel> Engine<M> {
             in_flight,
             generated: Vec::with_capacity(256),
             slot,
+            reserve: self.schedule.rr_reserve.unwrap_or(0),
             decode_started,
             drafted: 0,
             accepted: 0,

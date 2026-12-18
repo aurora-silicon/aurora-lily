@@ -975,7 +975,9 @@ pub struct Scratch {
     pub logits: Tensor,
     /// The last (or only) row's logits: `logits[0..vocab]`.
     pub logits_last: Tensor,
-    sampler: SamplerScratch,
+    pub(super) sampler: SamplerScratch,
+    /// Idle samplers parked by the server between round-robin turns.
+    pub(super) session_samplers: Vec<SamplerScratch>,
     /// U32[2]: the ping-pong slots the in-graph sampler draws into.
     pub next_token: Tensor,
     /// U32[verify_rows]: a verify pass's draws, one a row.
@@ -1136,6 +1138,7 @@ impl Scratch {
             narrow_logits,
             logits,
             sampler: SamplerScratch::new(ctx, cfg.vocab)?,
+            session_samplers: Vec::new(),
             next_token: u(2)?,
             draws: u(verify_rows)?,
             spec_tokens: u(verify_rows)?,
