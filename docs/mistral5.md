@@ -265,14 +265,18 @@ there is room for the extra weights, verification scratch and requested
 session. With streamed experts or a tight budget, the server keeps using
 plain decoding. Check the startup log for placement and verification width.
 
-By default Lily starts each request with two neural proposals. The shared
-depth controller uses recent acceptance and step times to choose between
-zero and three. Repeated full matches let it try the third prediction.
-A miss on a longer chain brings it back to two. When plain steps win,
-Lily periodically probes MTP again. A confidence gate always keeps the
-first proposal and trims the tail at the first low-confidence position.
-The thresholds are 0.4 for the second position and 0.3 for the third,
-using the raw softmax maximum before temperature and truncation.
+By default the GPU chooses how far to draft on each step. It always
+computes the first proposal. A raw softmax maximum of at least 0.5
+allows the second proposal to run. A maximum of at least 0.8 on the
+second allows the third. The GPU sets the dispatch counts for skipped
+proposals to zero, so the chain needs no host round trip between tokens.
+
+Before verification Lily keeps the first proposal and trims the rest at
+the first low-confidence position. The thresholds for keeping completed
+proposals are 0.4 for the second and 0.3 for the third. For example, a
+second proposal at 0.5 goes to verification but does not trigger a third.
+These decisions use the raw logits before temperature and truncation.
+They do not depend on which token the sampler draws at that position.
 
 ContextCopy can replace the neural chain when the current suffix matches
 12 or more earlier tokens. It proposes up to seven tokens, then up to
@@ -284,7 +288,10 @@ rejection sampler can check it against the target.
 - `--mtp-drafts 0` turns off speculation. A positive value caps the neural
   chain at up to three. Exact suffix copies have a separate limit.
 - `LILY_ADAPTIVE_DEPTH=0` fixes the requested neural depth (default two).
-- `LILY_DRAFT_GATE=0` disables confidence trimming.
+  Confidence trimming still applies after the full chain runs.
+- `LILY_DRAFT_GATE=0` disables both GPU gating and confidence trimming.
+  With adaptive depth enabled, the shared controller then chooses zero
+  to three drafts using recent acceptance and step times.
 - `LILY_CONTEXT_COPY=0` disables copies and their extra scratch space.
 
 The draft layer combines the next token's embedding with the preceding

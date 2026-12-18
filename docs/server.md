@@ -394,12 +394,13 @@ preloads regardless.
 
 ### Speculative depth
 
-On Linux, [Mistral 5 Nano](mistral5.md) starts at two native MTP drafts
-and adapts between plain steps and three proposals. Confidence trimming
-can shorten each chain. ContextCopy can substitute up to 15 candidates
-on long repeated spans in greedy or sampled requests, depending on the
-verification scratch budget. The target always uses the original BF16
-vocabulary projection. Streaming the experts disables MTP.
+On Linux, [Mistral 5 Nano](mistral5.md) uses GPU confidence to choose
+one to three native MTP proposals per step. The GPU skips the remaining
+work when a proposal falls below the continuation threshold. ContextCopy
+can substitute up to 15 candidates on long repeated spans in greedy or
+sampled requests, depending on the verification scratch budget. The
+target always uses the original BF16 vocabulary projection. Streaming the
+experts disables MTP.
 
 On Linux, fully resident Qwen4-35B-A3B GGUF with Q8_0 routed experts,
 Q8 KV, compatible 16×16 matrix kernels and a wide verification window

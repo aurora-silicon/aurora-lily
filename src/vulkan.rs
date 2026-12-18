@@ -5057,7 +5057,9 @@ impl<'a> ComputePass<'a> {
     /// Orders all prior dispatches' buffer writes before both subsequent
     /// compute reads and indirect dispatch command reads (`vkCmdDispatchIndirect`).
     pub fn memory_barrier_indirect(&self) -> Result<()> {
-        if self.concurrent && !self.ctx.profile {
+        // The ordinary serial barrier covers compute and transfer only.
+        // Indirect commands also read at DRAW_INDIRECT.
+        if !self.ctx.profile {
             let open = self.open.borrow();
             if let Some(seg) = open.as_ref() {
                 let recording = trace::on().then(Instant::now);

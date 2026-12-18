@@ -80,7 +80,25 @@ impl DraftHead {
     }
 }
 
+// A greedy proposal uses 28 dispatches plus five past the dense
+// window. Leave room for the sampler's multi-stage reductions.
+const GATE_SLOTS: usize = 64;
+const GATE_WORDS: usize = GATE_SLOTS * 3;
+// The third draft must survive two earlier predictions. In a sweep
+// over eight code and prose prompts on M5 Max (2026-12-18), requiring
+// higher confidence for that step gave the best overall throughput.
+// Keep the lower thresholds in gated_len for work already completed.
+const CONTINUE: [f32; 2] = [0.5, 0.8];
+
+/// Mirror spec_draft_gate_many's ordered comparisons. Slots after the
+/// first failed gate may still contain data from a previous chain.
+fn executed(confidence: &[f32]) -> usize {
+    1 + confidence.iter().zip(CONTINUE).take_while(|(p, limit)| **p >= *limit).count()
+}
+
 pub(super) struct MtpScratch {
+    grids: Tensor,
+    indirect: Tensor,
     hidden: Tensor,
     residual: Tensor,
     replay: Tensor,
@@ -107,7 +125,10 @@ impl MtpScratch {
             draws: Tensor::zeros(ctx, &[rows], DType::U32)?,
             proposals: Tensor::zeros(ctx, &[MAX_DRAFTS], DType::U32)?,
             dists: DraftDists::new(ctx, limit)?,
-            confidence: f32s(ctx, MAX_DRAFTS - 1)?,
+            grids: Tensor::zeros(ctx, &[(MAX_DRAFTS - 1) * GATE_WORDS], DType::U32)?,
+            indirect: Tensor::zeros(ctx, &[(MAX_DRAFTS - 1) * GATE_WORDS], DType::U32)?,
+            // The shared gate numbers its input probabilities from one.
+            confidence: f32s(ctx, MAX_DRAFTS + 1)?,
             sums: f32s(ctx, crate::kernels::elementwise::ARGMAX_GROUPS)?,
         })
     }
@@ -259,7 +280,27 @@ impl Nano {
         input.write_bytes(bytemuck::bytes_of(&first))?;
         let previous = state.previous()?;
         let draft_params = draft_params(params);
+        let adaptive = self.self_gating_drafts(state, n);
         for j in 0..n {
+            let gated = adaptive && j > 0;
+            if gated {
+                let offset = (j - 1) * GATE_WORDS;
+                let specs = spec.grids.view(offset, &[GATE_WORDS])?;
+                let indirect = spec.indirect.view(offset, &[GATE_WORDS])?;
+                crate::kernels::spec::spec_draft_gate_many(
+                    g.ctx,
+                    &g.pass,
+                    &spec.confidence,
+                    &specs,
+                    &indirect,
+                    j + 1,
+                    GATE_SLOTS,
+                    CONTINUE[0],
+                    CONTINUE[1],
+                )?;
+                g.pass.memory_barrier_indirect()?;
+                g.pass.begin_indirect_gate(indirect.binding(), GATE_SLOTS)?;
+            }
             let token = if j == 0 {
                 input.clone()
             } else {
@@ -290,7 +331,7 @@ impl Nano {
             let out = spec.proposals.view(j, &[1])?;
             let dist = spec.dists.slot(j)?;
             let index = draft_step(step + j);
-            if self.draft_gate && j > 0 {
+            if self.draft_gate && (j > 0 || adaptive) {
                 sample_draft_prob_f32(
                     g.ctx,
                     &g.pass,
@@ -300,7 +341,7 @@ impl Nano {
                     index,
                     &out,
                     &dist,
-                    &spec.confidence.view(j - 1, &[1])?,
+                    &spec.confidence.view(j + 1, &[1])?,
                     &spec.sums,
                 )?;
             } else {
@@ -315,10 +356,22 @@ impl Nano {
                     &dist,
                 )?;
             }
+            if gated {
+                // The pass is still recording. Fill its grid inputs before
+                // commit, with a separate range for each conditional step.
+                let grids = g.pass.end_indirect_gate();
+                spec.grids
+                    .view((j - 1) * GATE_WORDS, &[grids.len() * 3])?
+                    .write_bytes(bytemuck::cast_slice(&grids))?;
+            }
         }
         g.pass.commit_wait()?;
-        let keep = if self.draft_gate && n > 1 {
-            gated_len(&spec.confidence.view(0, &[n - 1])?.to_f32()?)
+        let keep = if adaptive {
+            let probs = spec.confidence.view(1, &[n])?.to_f32()?;
+            let ran = executed(&probs[..n - 1]);
+            gated_len(&probs[1..ran])
+        } else if self.draft_gate && n > 1 {
+            gated_len(&spec.confidence.view(2, &[n - 1])?.to_f32()?)
         } else {
             n
         };
@@ -439,3 +492,7 @@ impl Nano {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/mistral5_draft.rs"]
+mod tests;
