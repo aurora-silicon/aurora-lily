@@ -229,7 +229,20 @@ layers.
 
 ## GPU decode
 
-The GPU reads each pair of MXFP4 expert weights with one byte lookup.
+For one to four rows, a single GPU dispatch computes the six GDP
+projections that share an input. Each workgroup reads one matrix and
+writes to that projection's original buffer. This saves five dispatches
+per recurrent block, or 160 per target pass. The BF16 weights, float32
+dot products and reduction order stay the same. The ANE path still
+produces four projections and leaves beta and decay on the GPU.
+
+Lily submits these short target passes as one GPU job when all experts
+are resident, no ANE handoff is needed and the context fits the dense
+attention window (2,048 tokens). Longer contexts keep bounded batches
+because the sparse indexer can scan up to a million keys.
+
+For fewer than 32 rows, the GPU reads each pair of MXFP4 expert weights
+with one byte lookup.
 Both values are exactly representable in half precision and widen to
 float32 before the dot product. The scales and accumulation stay in
 float32. Attention loads four keys per subgroup and gathers 16 values

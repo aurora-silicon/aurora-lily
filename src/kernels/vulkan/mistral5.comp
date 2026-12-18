@@ -29,6 +29,46 @@ void main() {
 }
 #endif
 
+// GDP decode reads the same 3072 input values for six projections. Assign
+// a disjoint range of whole workgroups to each matrix, keeping the original
+// dot products and subgroup reduction. Each output has its own row stride.
+#if defined(KERNEL_nano_gdp_proj1)
+#define GDP_ROWS 1
+#elif defined(KERNEL_nano_gdp_proj2)
+#define GDP_ROWS 2
+#elif defined(KERNEL_nano_gdp_proj3)
+#define GDP_ROWS 3
+#elif defined(KERNEL_nano_gdp_proj4)
+#define GDP_ROWS 4
+#endif
+#ifdef GDP_ROWS
+void main() {
+    uint row = ROW;
+    uint part, stride;
+    if (row < 3072)       { part = 0; stride = 3072; }
+    else if (row < 12288) { part = 1; stride = 9216; row -= 3072; }
+    else if (row < 16896) { part = 2; stride = 4608; row -= 12288; }
+    else if (row < 18432) { part = 3; stride = 1536; row -= 16896; }
+    else if (row < 18504) { part = 4; stride = 72;   row -= 18432; }
+    else                  { part = 5; stride = 24;   row -= 18504; }
+    uint64_t weights = arg(1 + part), dst = arg(7 + part);
+    float acc[GDP_ROWS];
+    for (uint r = 0; r < GDP_ROWS; r++) acc[r] = 0;
+    // Keep the same loop as nano_linear. Unrolling the constant trip count
+    // changed low bits on M5 for two-row verification (2026-12-17).
+    [[dont_unroll]] for (uint j = LANE; j < 768; j += 32) {
+        uvec2 w = U32x2(weights).v[row * 768 + j];
+        vec4 v = uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
+        [[unroll]] for (uint r = 0; r < GDP_ROWS; r++)
+            acc[r] += dot(v, F32x4(arg(0)).v[r * 768 + j]);
+    }
+    [[unroll]] for (uint r = 0; r < GDP_ROWS; r++) {
+        float y = subgroupAdd(acc[r]);
+        if (LANE == 0) F32(dst).v[r * stride + row] = y;
+    }
+}
+#endif
+
 // Specialize the short verification widths. A dynamic accumulator array
 // can spill even when only two rows are live. The output head spans grid Y.
 #if defined(KERNEL_nano_linear2)
