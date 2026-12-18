@@ -96,7 +96,10 @@ per token by expert. Each tile evaluates up to sixteen selections with
 the same MXFP4 weights and writes results back in router order. Smaller
 wide batches group four selections at a time with the original float
 arithmetic. The indexer scores up to 32 queries at once, keeping each
-query's causal limit and its own 2,048 selected keys.
+query's causal limit and its own 2,048 selected keys. At 1,024 rows
+the indexer reuses 128 MiB of matrix scratch for scores between
+projections. That leaves more room for ANE surfaces while preserving
+the requested session length.
 
 Matrix reduction order and input rounding can change logits and expert
 selection. Disk caches separate matrix and float sessions. Use
@@ -106,11 +109,15 @@ off automatic ANE prefill.
 
 ## ANE prefill
 
-The default wide graph tries the ANE for prompt batches of at least 32
-rows. Set `LILY_ANE_PREFILL=fp16` to request it explicitly, including
+The default 1,024-row matrix graph uses the ANE for chunks of at least
+512 tokens. Smaller prompts and short final chunks stay on the GPU.
+The ANE runs its entire compiled width even for a partly filled chunk.
+At 512 tokens the two paths took about the same time on the M5 Max.
+Narrower programs and the float graph retain the 32-row minimum.
+Set `LILY_ANE_PREFILL=fp16` to request it explicitly, including
 when `LILY_NANO_MATRIX=0`. Lily compiles the projections at startup.
 
-Look for `Nano ANE: 8 GDP programs` in the startup log. Each program
+Look for `Nano ANE: 12 GDP programs` in the startup log. Each program
 projects the same input to queries, keys, values and output gates. While
 it runs, Borealis evaluates the routed experts from the pre-attention
 residual. The recurrent updates and sparse attention stay on the GPU.
@@ -119,23 +126,30 @@ and verification use the original GPU weights.
 
 The loader requires Linux ANE ABI v3 with DMA-BUF and sync file support.
 It reserves space for the requested context and speculation before adding
-programs. It selects up to eight routed GDP layers, starting at the
-output end to limit how far FP16 differences propagate. A smaller
-budget can reduce this count. With streamed experts, no compatible ANE
-or insufficient memory, Lily keeps GPU prefill. An execution error fails
-the request because the recurrent state may already have advanced.
-Later requests run any quarantined projections on the GPU until restart.
+programs. It chooses routed GDP layers from the output end to limit
+how far FP16 differences propagate. The 1,024-row matrix graph can use
+up to twelve layers. Other graphs keep the eight-layer limit, and
+a smaller memory budget can reduce either count. With streamed experts,
+no compatible ANE or insufficient memory, Lily keeps GPU prefill.
+An execution error fails the request because the recurrent state may
+already have advanced.
+After a failure in an accelerated chunk, later requests run all GDP
+projections on the GPU until restart.
 
 The ANE uses FP16 activations and its own FP16 copy of the projection
-weights. Eight layers require about 1.8 GB of memory outside Vulkan.
+weights. On the tested kernel, twelve layers require about 2.75 GB of
+memory outside Vulkan, up from 1.83 GB for eight. Startup also takes
+longer because Lily compiles four additional programs.
 Rounding can change routing, logits and generated tokens. Disk sessions
 are separated by precision, layer count and chunk settings.
 
 - `LILY_ANE_PREFILL=0` keeps all operations on the GPU.
 - `LILY_ANE_PREFILL_M` sets the ANE chunk width (default 128, or the
   GPU chunk width with matrix prefill).
-  `LILY_ANE_PREFILL_MIN_ROWS` sets the smallest eligible chunk (default 32).
-- `LILY_ANE_PREFILL_LAYERS` can lower the eight-layer cap.
+  `LILY_ANE_PREFILL_MIN_ROWS` sets the smallest eligible chunk.
+- `LILY_ANE_PREFILL_LAYERS` can lower the layer cap. To reproduce the
+  previous policy, set `LILY_ANE_PREFILL_LAYERS=8` and
+  `LILY_ANE_PREFILL_MIN_ROWS=32`.
 - For a GPU-only control at the same width, set `LILY_ANE_PREFILL=0` and
   `LILY_PREFILL_CHUNK=128`. Both width settings take powers of two from
   8 through 1,024. The ANE minimum must fit the selected width.
