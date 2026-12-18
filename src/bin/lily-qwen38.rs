@@ -174,7 +174,7 @@ impl Runner {
         let mut scratch = LanguageModel::new_scratch_with_capacity(m, ctx, n + 1)?;
         let greedy = SamplingParams::greedy();
         let t = Instant::now();
-        LanguageModel::prefill(
+        lily::engine::Prefill::prefill(
             m,
             ctx,
             &mut state,

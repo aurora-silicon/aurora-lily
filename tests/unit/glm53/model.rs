@@ -1,14 +1,5 @@
+use crate::engine::{MemoryPolicy, Prefill, Speculation};
 use super::*;
-
-#[cfg(target_os = "linux")]
-#[test]
-fn mapping_budget_counts_selected_bytes_once() {
-    let ranges = [(32, 48), (32, 48), (64, 32), (1000, 64)];
-    check_mapping_size(ranges.into_iter(), 128).expect("exact fit");
-    let error = check_mapping_size(ranges.into_iter(), 127).unwrap_err();
-    assert!(error.to_string().contains("Vulkan heap"));
-    assert!(check_mapping_size([(u64::MAX, 2)].into_iter(), 128).is_err());
-}
 
 /// A held instance lock refuses the GLM load before the file is opened or
 /// anything mapped: the refusal, not "no such file", for a path that does
@@ -576,7 +567,7 @@ fn speculative_cycle_after_a_long_prefill() {
         ..SamplingParams::greedy()
     };
     assert!(!params.is_greedy());
-    LanguageModel::prefill(
+    crate::engine::Prefill::prefill(
         &model,
         &ctx,
         &mut st,
@@ -1030,7 +1021,7 @@ fn sampled_speculation_matches_ordinary_sampling() {
     let mut sc = m.new_scratch(&ctx).unwrap();
     sc.begin_request();
     let draw = Some(Draw { params: &params, step: 0 });
-    LanguageModel::prefill(&m, &ctx, &mut st, &mut sc, &p, draw).unwrap();
+    crate::engine::Prefill::prefill(&m, &ctx, &mut st, &mut sc, &p, draw).unwrap();
     let mut toks = vec![sc.next_token.to_u32().unwrap()[0]];
     let mut counts = vec![sc.sampler().counts().unwrap()];
     let mut logits = vec![sc.logits_last.to_f32().unwrap()];
@@ -1051,7 +1042,7 @@ fn sampled_speculation_matches_ordinary_sampling() {
     let mut st = LanguageModel::new_state(&m, &ctx, p.len() + 16).unwrap();
     let mut sc = m.new_scratch(&ctx).unwrap();
     sc.begin_request();
-    LanguageModel::prefill(&m, &ctx, &mut st, &mut sc, &p, draw).unwrap();
+    crate::engine::Prefill::prefill(&m, &ctx, &mut st, &mut sc, &p, draw).unwrap();
     assert_eq!(sc.next_token.to_u32().unwrap()[0], toks[0]);
     m.draft_initial(&ctx, &mut st, &mut sc, toks[0], 1, &params, 1).unwrap();
     // Rejected: a draft that is not t1.
@@ -1123,7 +1114,7 @@ fn sampled_speculation_follows_its_proposals() {
     let mut sc = m.new_scratch(&ctx).unwrap();
     sc.begin_request();
     let draw = Some(Draw { params: &params, step: 0 });
-    LanguageModel::prefill(&m, &ctx, &mut st, &mut sc, &p, draw).unwrap();
+    crate::engine::Prefill::prefill(&m, &ctx, &mut st, &mut sc, &p, draw).unwrap();
     let mut toks = vec![sc.next_token.to_u32().unwrap()[0]];
     let mut counts = vec![sc.sampler().counts().unwrap()];
     let mut logits = vec![sc.logits_last.to_f32().unwrap()];
@@ -1143,7 +1134,7 @@ fn sampled_speculation_follows_its_proposals() {
     let mut st = LanguageModel::new_state(&m, &ctx, p.len() + total + 8).unwrap();
     let mut sc = m.new_scratch(&ctx).unwrap();
     sc.begin_request();
-    LanguageModel::prefill(&m, &ctx, &mut st, &mut sc, &p, draw).unwrap();
+    crate::engine::Prefill::prefill(&m, &ctx, &mut st, &mut sc, &p, draw).unwrap();
     let mut out = vec![sc.next_token.to_u32().unwrap()[0]];
     m.draft_min_prob = 0.0;
     let mut proposals =
@@ -1279,11 +1270,11 @@ fn prefill_until_stops_at_run_boundaries_and_resumes_exactly() {
     };
     let fed = m.prefill_until(&ctx, &mut st, &mut sc, &p, None, &stop).unwrap();
     assert_eq!((fed, st.pos()), (PREFILL_ROWS, PREFILL_ROWS));
-    LanguageModel::prefill(&m, &ctx, &mut st, &mut sc, &p[fed..], draw()).unwrap();
+    crate::engine::Prefill::prefill(&m, &ctx, &mut st, &mut sc, &p[fed..], draw()).unwrap();
     let resumed = sc.logits_last.to_f32().unwrap();
     let resumed_draw = sc.next_token.to_u32().unwrap()[0];
     let mut whole = LanguageModel::new_state(&m, &ctx, p.len()).unwrap();
-    LanguageModel::prefill(&m, &ctx, &mut whole, &mut sc, &p, draw()).unwrap();
+    crate::engine::Prefill::prefill(&m, &ctx, &mut whole, &mut sc, &p, draw()).unwrap();
     assert_eq!(sc.logits_last.to_f32().unwrap(), resumed, "same runs, same logits");
     assert_eq!(sc.next_token.to_u32().unwrap()[0], resumed_draw);
 }

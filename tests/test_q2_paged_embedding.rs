@@ -7,6 +7,7 @@
 //! and tokens outside the draft head's narrow LM head sit in the first chunk
 //! and a later one. Each run loads the file (45 GB): run alone.
 
+use lily::engine::Scheduling;
 use std::path::Path;
 
 use anyhow::{Context, Result};

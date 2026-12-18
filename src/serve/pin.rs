@@ -48,14 +48,14 @@
 //! 0.5 back. A device without that extension cannot pin: the first request
 //! of each active period logs `pin failed` and serves unpinned.
 //!
-//! What is pinned: [`LanguageModel::weight_buffers`], the buffers the load
+//! What is pinned: [`crate::engine::MemoryPolicy::weight_buffers`], the buffers the load
 //! read the weights into, the vision tower included. Never the expert
 //! cache's slab, the session caches, the scratch or the paged n-gram table.
 //! Pinning acts only on buffers the load already allocated, so it changes
 //! nothing in the memory plan. Whether to pin is [`decide`], a pure
 //! function of the plan and the machine's limits.
 //!
-//! [`LanguageModel::weight_buffers`]: crate::engine::LanguageModel::weight_buffers
+//! [`crate::engine::MemoryPolicy::weight_buffers`]: crate::engine::MemoryPolicy::weight_buffers
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -103,7 +103,7 @@ impl FromStr for PinMode {
 pub struct PinInputs {
     pub mode: PinMode,
     /// The machine memory the load planned for: `LILY_MEMORY_GB` when set,
-    /// else the physical memory (`LanguageModel::planned_memory`).
+    /// else the physical memory (`crate::engine::MemoryPolicy::planned_memory`).
     /// `--memory-limit-gb` does not enter: under it the pinned weights are
     /// part of the footprint the plan already kept to.
     pub planned_memory: Option<u64>,

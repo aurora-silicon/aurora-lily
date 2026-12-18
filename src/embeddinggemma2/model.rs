@@ -12,7 +12,7 @@ use super::multimodal::{
 use super::schema;
 use super::tokenizer::EmbeddingTokenizer;
 use crate::gguf::{GgmlType, Gguf};
-use crate::glm53::model::Mapped;
+use crate::gguf::Mapped;
 use crate::kernels::embeddinggemma2 as k;
 use crate::kernels::embeddinggemma2_mm as k_mm;
 use crate::kernels::glm53::QWeight;

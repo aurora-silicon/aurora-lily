@@ -704,12 +704,7 @@ impl<M: LanguageModel> Engine<M> {
                 Vec::new()
             } else {
                 self.model
-                    .encode_gemma4_media(
-                        &self.ctx,
-                        &mut self.scratch,
-                        &p.gemma4_media,
-                        reused,
-                    )
+                    .encode_media(&self.ctx, &mut self.scratch, &p.gemma4_media, reused)
                     .context("multimodal tower")?
             };
         let vision_secs = vision_started.elapsed().as_secs_f64();

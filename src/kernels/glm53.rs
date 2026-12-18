@@ -839,7 +839,25 @@ fn gemv_dispatch(
     // Two rows a subgroup share one input row, so grouped inputs (GLM's
     // per-head attn_k_b) take one; the G16 kernels set their own rows.
     let r = if !r2 && !bf16_r2 && !q4_0_r4 && g16.is_none() && l.x_group >= max_rows {
-        gemv_rows_per_subgroup(w0.ty, m, total_rows)
+        let fallback = gemv_rows_per_subgroup(w0.ty, m, total_rows);
+        #[cfg(target_os = "linux")]
+        if let Some(profile) = &ctx.gemv_profile
+            && m == 1
+            && sets.len() == 1
+            && matches!(w0.ty, GgmlType::Q4K | GgmlType::Q5K)
+            && w0.cols >= 1024
+            && w0.cols.is_multiple_of(256)
+            && max_rows.is_multiple_of(2)
+            && l.x_group == max_rows
+            && l.x_row_stride == w0.cols
+            && (l.y_row_stride == 0 || l.y_row_stride == max_rows)
+        {
+            profile.choice(w0.ty, max_rows, w0.cols).unwrap_or(fallback)
+        } else {
+            fallback
+        }
+        #[cfg(not(target_os = "linux"))]
+        fallback
     } else {
         1
     };

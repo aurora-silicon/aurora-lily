@@ -204,7 +204,7 @@ fn gpu_selected_drafts_equal_host_driven_drafts() {
         let capacity = prompt_len + 128;
         let mut s = model.new_scratch_with_capacity(&ctx, capacity).expect("scratch");
         let mut b = model.new_state(&ctx, capacity).expect("state");
-        LanguageModel::prefill(&model, &ctx, &mut b, &mut s, &prompt, None)
+        crate::engine::Prefill::prefill(&model, &ctx, &mut b, &mut s, &prompt, None)
             .expect("prefill");
         let mut g = copy_state(&ctx, &model, &b, prompt_len, capacity);
         let mut pending = 4242u32;
@@ -305,7 +305,7 @@ fn probe_head_row_result_vs_batch_size() {
     let capacity = prompt.len() + 64;
     let mut s = model.new_scratch_with_capacity(&ctx, capacity).expect("scratch");
     let mut state = model.new_state(&ctx, capacity).expect("state");
-    LanguageModel::prefill(&model, &ctx, &mut state, &mut s, &prompt, None)
+    crate::engine::Prefill::prefill(&model, &ctx, &mut state, &mut s, &prompt, None)
         .expect("prefill");
     host_verify(&ctx, &model, &mut state, &mut s, &[4242, 17, 99]);
     let mtp = model.weights.mtp.as_ref().expect("draft head");

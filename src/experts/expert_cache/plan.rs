@@ -8,8 +8,8 @@ use anyhow::{Context, Result};
 
 use super::GgufExpertStore;
 use crate::engine::LoadOptions;
+use crate::engine::memory;
 use crate::metal::MetalContext;
-use crate::qwen4exp::{model, weights};
 
 pub(crate) fn explicit_slots(options: &LoadOptions) -> Option<usize> {
     std::env::var("LILY_EXPERT_SLOTS")
@@ -30,7 +30,7 @@ pub(crate) fn memory_limit(
     let working_set = ctx.recommended_working_set() as u64;
     if let Some(limit) = requested {
         #[cfg(target_os = "linux")]
-        let limit = model::cap_limit_to_working_set(limit, working_set);
+        let limit = memory::cap_limit_to_working_set(limit, working_set);
         return Some(limit);
     }
     let mut bytes = std::fs::metadata(path).ok()?.len();
@@ -39,12 +39,12 @@ pub(crate) fn memory_limit(
     {
         bytes = bytes.saturating_add(meta.len());
     }
-    model::auto_gguf_memory_limit(
+    memory::auto_gguf_memory_limit(
         bytes,
-        weights::physical_memory(),
-        weights::available_memory(),
+        memory::physical_memory(),
+        memory::available_memory(),
         working_set,
-        weights::aurora_gpu_budget(ctx),
+        memory::aurora_gpu_budget(ctx),
         false,
     )
 }

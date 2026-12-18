@@ -150,8 +150,8 @@ fn run_claimed_runs_every_task_once_and_reports_failures() {
 /// four-layer checkpoint (`LILY_MODEL_DIR_FLASH`).
 #[test]
 fn read_experts_match_the_store() {
+    use crate::experts::expert_store::ExpertStore;
     use crate::qwen4exp::config::Qwen4ExpConfig;
-    use crate::qwen4exp::expert_store::ExpertStore;
     use crate::safetensors::Checkpoint;
 
     let Ok(dir) = std::env::var("LILY_MODEL_DIR_FLASH") else {

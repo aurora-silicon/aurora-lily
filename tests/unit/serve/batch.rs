@@ -97,7 +97,7 @@ fn session_turns_never_probe_gpu_rows_even_between_prefill_chunks() {
 #[test]
 fn qwen36_sampler_turns_isolate_counts_across_resets_and_slot_reuse() {
     use crate::engine::CountsSlot::{Batch, Engine};
-    use crate::qwen36::engine::swap_session_sampler;
+    use crate::engine::scheduling::swap_session_sampler;
 
     let mut engine = [2, 0];
     let mut slots = [[0, 0]; 2];

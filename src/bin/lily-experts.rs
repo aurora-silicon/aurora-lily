@@ -39,7 +39,7 @@ use lily::metal::MetalContext;
 use lily::qwen4exp::expert_replay::{
     Policy, PredictedSet, Prefetch, PromptTrace, Replay, ReplayConfig, Weighting,
 };
-use lily::qwen4exp::expert_store::{SlotPolicy, UsageRanking};
+use lily::experts::expert_store::{SlotPolicy, UsageRanking};
 use lily::qwen4exp::route_predict::{
     PredictionTally, VARIANT_NAMES, narrow_predictions, residency_sets, routing_counts,
     share_inside,
@@ -236,7 +236,7 @@ fn run() -> Result<()> {
         let mut state = model.new_state(&ctx, capacity)?;
         // The draw only feeds the decode below; the routing is the same.
         let draw = predict.is_some().then_some(Draw { params: &greedy, step: 0 });
-        LanguageModel::prefill(&model, &ctx, &mut state, &mut scratch, prompt, draw)?;
+        lily::engine::Prefill::prefill(&model, &ctx, &mut state, &mut scratch, prompt, draw)?;
         let mut decoded = 0usize;
         // The token at every logged position: the prompt, then each decode
         // step's input.

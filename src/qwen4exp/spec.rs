@@ -348,7 +348,7 @@ impl Qwen4ExpModel {
         self.ensure_prefill_scratch(ctx, s, m)
     }
 
-    /// See [`crate::engine::LanguageModel::verify`].
+    /// See [`crate::engine::Speculation::verify`].
     #[allow(clippy::too_many_arguments)]
     pub fn verify<'a>(
         &self,
@@ -510,7 +510,7 @@ impl Qwen4ExpModel {
         Ok((sampled, draft))
     }
 
-    /// See [`crate::engine::LanguageModel::finish_speculation`].
+    /// See [`crate::engine::Speculation::finish_speculation`].
     pub fn finish_speculation(
         &self,
         ctx: &MetalContext,
@@ -1012,7 +1012,7 @@ impl Qwen4ExpModel {
         Ok(out.clone())
     }
 
-    /// See [`crate::engine::LanguageModel::draft_initial`].
+    /// See [`crate::engine::Speculation::draft_initial`].
     #[allow(clippy::too_many_arguments)]
     pub fn draft_initial(
         &self,

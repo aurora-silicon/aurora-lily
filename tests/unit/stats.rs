@@ -160,7 +160,7 @@ fn the_cpu_line_counts_interrupts_as_busy_and_iowait_as_idle() {
 #[test]
 fn the_wire_limit_is_the_memlock_limit_or_the_memory() {
     let limit = user_wire_limit().expect("RLIMIT_MEMLOCK");
-    let memory = crate::qwen4exp::weights::physical_memory().expect("memory");
+    let memory = crate::engine::memory::physical_memory().expect("memory");
     let mut rlimit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rlimit) }, 0);
     // `CAP_IPC_LOCK` (root) lifts a finite limit to the memory as well.

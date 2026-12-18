@@ -473,21 +473,9 @@ pub fn expand_image_pads(
     Ok((out, spans))
 }
 
-/// Payload of one Gemma 4 / MedGemma 2 multimodal item (image or audio clip).
-#[derive(Debug, Clone)]
-pub enum Gemma4MediaPayload {
-    Image(crate::embeddinggemma2::media::VisionInput),
-    Audio(Vec<crate::embeddinggemma2::media::AudioMelChunk>),
-}
-
-/// One Gemma 4 / MedGemma 2 multimodal item with its expanded prompt span(s)
-/// and SHA-256 content digest for session caching.
-#[derive(Debug, Clone)]
-pub struct PreparedGemma4Media {
-    pub payload: Gemma4MediaPayload,
-    pub spans: Vec<crate::gemma4::MediaSpan>,
-    pub digest: [u8; 32],
-}
+pub use crate::engine::media::{
+    MediaPayload as Gemma4MediaPayload, PreparedMedia as PreparedGemma4Media,
+};
 
 /// Maximum visual soft tokens for a Gemma 4 image under `limits` (defaults to
 /// `MAX_SOFT_TOKENS = 1120` matching `llama.cpp`'s `dyn_size_target`, or honors

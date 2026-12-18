@@ -26,7 +26,7 @@ use crate::ane_ffn::{
     compile_gelu_mlp_weights, compile_weights_with_bias,
 };
 use crate::gguf::Gguf;
-use crate::glm53::model::Mapped;
+use crate::gguf::Mapped;
 use crate::kernels::glm53::QWeight;
 use crate::metal::MetalContext;
 use crate::tensor::{DType, Tensor};

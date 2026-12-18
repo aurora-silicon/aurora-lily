@@ -3,6 +3,10 @@
 //! scratch types; `serve::run` picks the implementation from the checkpoint's
 //! `model_type`.
 
+pub mod media;
+pub mod memory;
+pub(crate) mod scheduling;
+
 use std::io::Read;
 use std::path::Path;
 
@@ -212,7 +216,7 @@ pub trait SnapshotApi {
     fn bytes(&self) -> usize;
     /// The serialized snapshot as a layout (for the on-disk session tier;
     /// models that support it also implement
-    /// [`LanguageModel::read_snapshot`]). The host ranges point into the
+    /// [`crate::engine::Persistence::read_snapshot`]). The host ranges point into the
     /// snapshot's own buffers.
     fn layout(&self) -> Result<Vec<Segment>> {
         anyhow::bail!("this model does not persist sessions")
@@ -492,7 +496,7 @@ pub struct LoadOptions {
     /// (its `--max-seq` and checkpoints per session): the plan reserves one
     /// full session and the server budgets exactly that. `None` (the bench,
     /// the probes) reserves nothing.
-    pub session_context: Option<crate::qwen4exp::weights::SessionContext>,
+    pub session_context: Option<memory::SessionContext>,
     /// The attention K/V caches' element format (`--kv-cache`).
     pub kv_format: crate::kernels::attention::KvFormat,
     /// For a Qwen3.8-Flash-Next GGUF: a lily checkpoint of the model whose
@@ -561,13 +565,13 @@ pub fn submit_decode<'a, M: LanguageModel>(
 }
 
 /// Where the wall time of one batched decode step went
-/// ([`LanguageModel::decode_rows_timed`], or a step committed with `timed`
+/// ([`crate::engine::Scheduling::decode_rows_timed`], or a step committed with `timed`
 /// set): host marks and the pass's GPU span, all in seconds on the clock of
 /// [`crate::metal::host_secs`], so marks and GPU times subtract. A
 /// diagnostic for `lily-bench --batch-rows`; the server never asks for it.
 ///
 /// A step committed unparked passes the marks in field order. A parked step
-/// ([`LanguageModel::park_rows`]) is encoded and committed (`began` to
+/// ([`crate::engine::Scheduling::park_rows`]) is encoded and committed (`began` to
 /// `committed`) while the step before it runs, and its n-gram rows are
 /// staged only once that step's draws were read (`parked_staging` to
 /// `staged`, the release).
@@ -657,16 +661,16 @@ impl RowsStepTiming {
 }
 
 /// A batched decode step committed and not yet waited for
-/// ([`LanguageModel::commit_rows`], [`LanguageModel::park_rows`]); hand it
-/// to [`LanguageModel::finish_rows`]. A parked step must be released
-/// ([`LanguageModel::release_rows`]) first.
+/// ([`crate::engine::Scheduling::commit_rows`], [`crate::engine::Scheduling::park_rows`]); hand it
+/// to [`crate::engine::Scheduling::finish_rows`]. A parked step must be released
+/// ([`crate::engine::Scheduling::release_rows`]) first.
 ///
 /// Dropping one waits for its pass. A parked step that is dropped
 /// unreleased (an error path) is released first, without its inputs, so the
 /// queue never waits for it forever; the model's own bookkeeping of the
-/// parked step is then cleared by [`LanguageModel::release_parked`].
+/// parked step is then cleared by [`crate::engine::Scheduling::release_parked`].
 pub struct RowsInFlight<'a> {
-    /// The pass, committed; taken by [`LanguageModel::finish_rows`]. Fields
+    /// The pass, committed; taken by [`crate::engine::Scheduling::finish_rows`]. Fields
     /// drop after `Drop::drop` ran, so a parked pass is released before its
     /// own drop waits for it.
     pub(crate) pass: Option<PendingPass<'a>>,
@@ -745,7 +749,7 @@ impl Drop for RowsInFlight<'_> {
 }
 
 /// One session's row of a batched decode step
-/// ([`LanguageModel::decode_rows`]): its state, the token the step feeds
+/// ([`crate::engine::Scheduling::decode_rows`]): its state, the token the step feeds
 /// at the state's position (drawn by the row's previous step, not yet fed)
 /// and the draw the step ends with.
 pub struct BatchRow<'r, S> {
@@ -766,7 +770,55 @@ pub enum CountsSlot {
     Batch(usize),
 }
 
-pub trait LanguageModel: Sized {
+/// Report capabilities of the loaded checkpoint. Optional draft heads,
+/// fitted contexts and streaming experts can change them within a backend.
+#[derive(Debug, serde::Serialize)]
+pub struct Capabilities {
+    pub model: &'static str,
+    pub disk: bool,
+    pub prefill_chunk: Option<usize>,
+    pub draft_tokens: usize,
+    pub copy_tokens: usize,
+    pub sampled_copy: bool,
+    pub gpu_rows: usize,
+    pub rotation_bytes: Option<usize>,
+    pub expert_slots: Option<usize>,
+    pub session_bytes: Option<u64>,
+    pub memory_limit: Option<u64>,
+    pub vision: bool,
+    pub audio: bool,
+}
+
+impl Capabilities {
+    /// Rotation cost describes eligibility before the live cache budget
+    /// limits the number of active sessions.
+    pub fn of<M: LanguageModel>(model: &M, max_seq: usize, checkpoints: usize) -> Self {
+        Self {
+            model: M::MODEL_ID,
+            disk: model.persistence_format().is_some(),
+            prefill_chunk: model.prefill_chunk_tokens(),
+            draft_tokens: model.max_drafts(),
+            copy_tokens: model.max_copy_drafts(),
+            sampled_copy: model.supports_sampled_copy(),
+            gpu_rows: model.max_batch_rows(),
+            rotation_bytes: model.rotation_reserve(max_seq, checkpoints),
+            expert_slots: model.expert_cache_slots(),
+            session_bytes: model.session_bytes(max_seq, checkpoints),
+            memory_limit: model.memory_limit(),
+            vision: model.vision_tower().is_some(),
+            audio: model.audio_tower().is_some(),
+        }
+    }
+}
+
+/// The state and workspace types shared by the execution interfaces.
+pub trait ModelState: Sized {
+    type State: DecodeStateApi;
+    type Scratch: ScratchApi;
+}
+
+/// Resident storage, session costs and the limits used for admission.
+pub trait MemoryPolicy: ModelState {
     /// Whether the load reserved one session alongside a streaming expert
     /// slab and requires q8 KV, serial requests, no automatic weight pinning
     /// and no disk write-ahead. Other models can stream experts and report
@@ -777,7 +829,7 @@ pub trait LanguageModel: Sized {
 
     /// The expert cache's counters, when the model serves its experts from
     /// one (`LoadOptions::expert_slots`).
-    fn expert_cache_stats(&self) -> Option<crate::qwen4exp::ExpertCacheStats> {
+    fn expert_cache_stats(&self) -> Option<crate::experts::ExpertCacheStats> {
         None
     }
 
@@ -796,29 +848,6 @@ pub trait LanguageModel: Sized {
     fn ngram_table_bytes(&self) -> Option<u64> {
         None
     }
-
-    type State: DecodeStateApi;
-    type Scratch: ScratchApi;
-
-    /// The id the OpenAI-compatible API exposes.
-    const MODEL_ID: &'static str;
-
-    /// The id for the checkpoint at `path`: [`Self::MODEL_ID`], unless the
-    /// type serves several models (`qwen36`'s dense `qwen35` files carry
-    /// their own name). Read before the model loads.
-    fn served_id(_path: &Path) -> &'static str {
-        Self::MODEL_ID
-    }
-
-    fn load(ctx: &MetalContext, dir: &Path, options: &LoadOptions) -> Result<Self>;
-
-    /// Checkpoint-declared context window; zero means unspecified.
-    fn max_position_embeddings(&self) -> usize;
-
-    /// Stop ids the checkpoint config names (the tokenizer adds its own).
-    fn eos_token_ids(&self) -> Vec<u32>;
-
-    fn vocab_size(&self) -> usize;
 
     /// Bytes the per-token caches take per token of capacity, for budgeting.
     fn bytes_per_token(&self) -> usize;
@@ -839,23 +868,6 @@ pub trait LanguageModel: Sized {
     /// (sized for Qwen3.8's caches).
     fn cache_budget_floor(&self) -> Option<usize> {
         None
-    }
-
-    /// A tag identifying the on-disk layout of this model's sessions (model,
-    /// cache shapes, optional heads); `None` when sessions cannot be
-    /// persisted. Files written under a different tag are never read.
-    fn persistence_format(&self) -> Option<String> {
-        None
-    }
-
-    /// Reads a snapshot [`SnapshotApi::write_to`] wrote.
-    fn read_snapshot(
-        &self,
-        ctx: &MetalContext,
-        r: &mut dyn std::io::Read,
-    ) -> Result<<Self::State as DecodeStateApi>::Snapshot> {
-        let _ = (ctx, r);
-        anyhow::bail!("this model does not persist sessions")
     }
 
     /// Warms weights served from disk (the paged n-gram table) before
@@ -937,7 +949,30 @@ pub trait LanguageModel: Sized {
         let _ = (capacity, checkpoints);
         None
     }
+}
 
+/// Disk layout identity and snapshot decoding. An empty implementation disables disk reuse.
+pub trait Persistence: ModelState {
+    /// A tag identifying the on-disk layout of this model's sessions (model,
+    /// cache shapes, optional heads); `None` when sessions cannot be
+    /// persisted. Files written under a different tag are never read.
+    fn persistence_format(&self) -> Option<String> {
+        None
+    }
+
+    /// Reads a snapshot [`SnapshotApi::write_to`] wrote.
+    fn read_snapshot(
+        &self,
+        ctx: &MetalContext,
+        r: &mut dyn std::io::Read,
+    ) -> Result<<Self::State as DecodeStateApi>::Snapshot> {
+        let _ = (ctx, r);
+        anyhow::bail!("this model does not persist sessions")
+    }
+}
+
+/// Prompt ingestion, interruption and optional media encoders.
+pub trait Prefill: ModelState {
     /// The vision tower's fate at load; `None` for architectures whose
     /// checkpoints lily reads text-only.
     fn vision_tower(&self) -> Option<VisionTower> {
@@ -950,15 +985,6 @@ pub trait LanguageModel: Sized {
         None
     }
 
-    /// A state with capacity for `capacity` tokens (grown later on demand).
-    fn new_state(&self, ctx: &MetalContext, capacity: usize) -> Result<Self::State>;
-
-    fn new_scratch_with_capacity(
-        &self,
-        ctx: &MetalContext,
-        capacity_tokens: usize,
-    ) -> Result<Self::Scratch>;
-
     /// Feeds `tokens` and waits. With `draw`, the last token's logits are
     /// sampled into `next_token[0]`; without, no logits are produced (used to
     /// fill a cache prefix). Grows the state's capacity as needed.
@@ -970,7 +996,6 @@ pub trait LanguageModel: Sized {
         tokens: &[u32],
         draw: Option<Draw<'_>>,
     ) -> Result<()>;
-
     /// [`Self::prefill`] for a prompt that may carry images: `vision` holds
     /// the whole prompt's per-token rotary positions and the images' merged
     /// rows (from [`Self::encode_image`]) that replace the placeholder rows
@@ -984,7 +1009,7 @@ pub trait LanguageModel: Sized {
         scratch: &mut Self::Scratch,
         tokens: &[u32],
         draw: Option<Draw<'_>>,
-        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
+        vision: Option<&media::VisionInput<'_>>,
     ) -> Result<()> {
         match vision {
             None => self.prefill(ctx, state, scratch, tokens, draw),
@@ -1005,7 +1030,7 @@ pub trait LanguageModel: Sized {
         state: &mut Self::State,
         scratch: &mut Self::Scratch,
         tokens: &[u32],
-        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
+        vision: Option<&media::VisionInput<'_>>,
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
         let _ = stop;
@@ -1031,21 +1056,21 @@ pub trait LanguageModel: Sized {
         anyhow::bail!("this model has no vision tower loaded")
     }
 
-    /// Encodes uncached Gemma 4 multimodal items (images and/or audio clips)
+    /// Encodes uncached multimodal items (images and/or audio clips)
     /// whose prompt spans extend past `reused`, returning `(span, f32_embeds)`
     /// pairs ready for [`Self::prefill_until_media`].
-    fn encode_gemma4_media(
+    fn encode_media(
         &self,
         ctx: &MetalContext,
         scratch: &mut Self::Scratch,
-        media: &[crate::serve::api::PreparedGemma4Media],
+        media: &[media::PreparedMedia],
         reused: usize,
-    ) -> Result<Vec<(crate::gemma4::MediaSpan, Vec<f32>)>> {
+    ) -> Result<Vec<(media::MediaSpan, Vec<f32>)>> {
         let _ = (ctx, scratch, media, reused);
-        anyhow::bail!("this model has no Gemma 4 multimodal towers loaded")
+        anyhow::bail!("this model has no multimodal towers loaded")
     }
 
-    /// [`Self::prefill_until`] for a Gemma 4 multimodal prompt carrying
+    /// [`Self::prefill_until`] for a multimodal prompt carrying
     /// soft-token embedding spans (`media`, in full-prompt coordinates).
     fn prefill_until_media(
         &self,
@@ -1053,38 +1078,16 @@ pub trait LanguageModel: Sized {
         state: &mut Self::State,
         scratch: &mut Self::Scratch,
         tokens: &[u32],
-        media: &[(crate::gemma4::MediaSpan, &[f32])],
+        media: &[(media::MediaSpan, &[f32])],
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
         let _ = (ctx, state, scratch, tokens, media, stop);
-        anyhow::bail!("this model has no Gemma 4 multimodal prefill")
+        anyhow::bail!("this model has no multimodal prefill")
     }
+}
 
-    /// Host work for the step that consumes `token` at the current position
-    /// (e.g. staging its n-gram rows). Must run after the pass that produced
-    /// `token` completed and before the consuming step is committed.
-    fn prepare_step_inputs(
-        &self,
-        state: &mut Self::State,
-        scratch: &Self::Scratch,
-        token: u32,
-    ) -> Result<()>;
-
-    /// Encodes one decode step at the state's position reading
-    /// `next_token[slot_in]`, drawing into `next_token[slot_out]`, without
-    /// committing. The caller commits it after [`Self::prepare_step_inputs`]
-    /// and then calls [`DecodeStateApi::advance`]. The state must have
-    /// capacity for one more token.
-    fn encode_decode_step<'a>(
-        &self,
-        ctx: &'a MetalContext,
-        state: &Self::State,
-        scratch: &Self::Scratch,
-        slot_in: usize,
-        slot_out: usize,
-        draw: Draw<'_>,
-    ) -> Result<EncodedPass<'a>>;
-
+/// Single-step, multi-row and time-sliced execution capabilities.
+pub trait Scheduling: ModelState {
     /// Whether [`Self::encode_parked_step`] is available: the model can take a
     /// decode step that is committed before its per-token host inputs exist
     /// and blocks on the GPU until [`Self::release_parked`].
@@ -1142,25 +1145,23 @@ pub trait LanguageModel: Sized {
         let _ = scratch;
         Ok(())
     }
-
     // --- batched decode across sessions (`--max-batch`) -------------------
 
-    /// Prepares isolated sampler slots for time-sliced single-session decode
-    /// and returns the GPU bytes to reserve per active session, including
-    /// cache growth and checkpoints. The server measures scratch after this
-    /// call. A rotating model must be able to resume on shared scratch after
-    /// a plain token or a complete verifier step, including any proposals
-    /// already drawn for the next step. `None` keeps this scheduling mode off.
-    fn prepare_session_rr(
+    /// Peak bytes per active session with isolated sampling. Only opt in
+    /// when shared scratch can resume a token or a complete verifier step.
+    fn rotation_reserve(&self, _max_seq: usize, _checkpoints: usize) -> Option<usize> {
+        None
+    }
+
+    /// Allocate sampler slots before the final budget measurement. Shrinking
+    /// to zero releases them when scratch displaces the second session.
+    fn resize_session_slots(
         &self,
-        ctx: &MetalContext,
-        scratch: &mut Self::Scratch,
-        slots: usize,
-        max_seq: usize,
-        checkpoints: usize,
-    ) -> Result<Option<usize>> {
-        let _ = (ctx, scratch, slots, max_seq, checkpoints);
-        Ok(None)
+        _ctx: &MetalContext,
+        _scratch: &mut Self::Scratch,
+        _slots: usize,
+    ) -> Result<()> {
+        anyhow::bail!("this model cannot rotate sessions")
     }
 
     /// Rows [`Self::decode_rows`] takes in one GPU pass. Time-sliced
@@ -1287,7 +1288,10 @@ pub trait LanguageModel: Sized {
         let _ = (ctx, scratch, from, to);
         anyhow::bail!("this model cannot batch decode steps across sessions")
     }
+}
 
+/// Proposal, verification and rollback for the loaded draft mechanism.
+pub trait Speculation: ModelState {
     // --- speculative decoding (models with a draft head) ------------------
 
     /// Server cap when no `--mtp-drafts` was given. The model can choose
@@ -1442,6 +1446,63 @@ pub trait LanguageModel: Sized {
         let _ = (ctx, state, scratch, accepted, propose, draft);
         anyhow::bail!("this model has no draft head")
     }
+}
+
+/// Core model construction and single-token execution. Each backend must explicitly implement every capability group.
+pub trait LanguageModel:
+    ModelState + MemoryPolicy + Persistence + Prefill + Scheduling + Speculation
+{
+    /// The id the OpenAI-compatible API exposes.
+    const MODEL_ID: &'static str;
+
+    /// The id for the checkpoint at `path`: [`Self::MODEL_ID`], unless the
+    /// type serves several models (`qwen36`'s dense `qwen35` files carry
+    /// their own name). Read before the model loads.
+    fn served_id(_path: &Path) -> &'static str {
+        Self::MODEL_ID
+    }
+
+    fn load(ctx: &MetalContext, dir: &Path, options: &LoadOptions) -> Result<Self>;
+
+    /// Checkpoint-declared context window; zero means unspecified.
+    fn max_position_embeddings(&self) -> usize;
+
+    /// Stop ids the checkpoint config names (the tokenizer adds its own).
+    fn eos_token_ids(&self) -> Vec<u32>;
+
+    fn vocab_size(&self) -> usize;
+
+    /// A state with capacity for `capacity` tokens (grown later on demand).
+    fn new_state(&self, ctx: &MetalContext, capacity: usize) -> Result<Self::State>;
+
+    fn new_scratch_with_capacity(
+        &self,
+        ctx: &MetalContext,
+        capacity_tokens: usize,
+    ) -> Result<Self::Scratch>;
+    /// Host work for the step that consumes `token` at the current position
+    /// (e.g. staging its n-gram rows). Must run after the pass that produced
+    /// `token` completed and before the consuming step is committed.
+    fn prepare_step_inputs(
+        &self,
+        state: &mut Self::State,
+        scratch: &Self::Scratch,
+        token: u32,
+    ) -> Result<()>;
+    /// Encodes one decode step at the state's position reading
+    /// `next_token[slot_in]`, drawing into `next_token[slot_out]`, without
+    /// committing. The caller commits it after [`Self::prepare_step_inputs`]
+    /// and then calls [`DecodeStateApi::advance`]. The state must have
+    /// capacity for one more token.
+    fn encode_decode_step<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &Self::State,
+        scratch: &Self::Scratch,
+        slot_in: usize,
+        slot_out: usize,
+        draw: Draw<'_>,
+    ) -> Result<EncodedPass<'a>>;
 }
 
 #[cfg(test)]

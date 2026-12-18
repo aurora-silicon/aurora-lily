@@ -1,4 +1,5 @@
 //! Numerical boundaries for the sparse and quantized Nano paths.
+use crate::engine::{MemoryPolicy, Persistence, Prefill, Speculation};
 use super::*;
 
 #[test]

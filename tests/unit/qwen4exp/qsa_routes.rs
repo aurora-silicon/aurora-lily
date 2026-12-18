@@ -44,7 +44,7 @@ fn prefill_then_decode(
     model.ensure_prefill_scratch(ctx, &mut s, prompt.len()).expect("prefill scratch");
     set_route(&mut s, route);
     let greedy = SamplingParams::greedy();
-    LanguageModel::prefill(
+    crate::engine::Prefill::prefill(
         model,
         ctx,
         &mut state,

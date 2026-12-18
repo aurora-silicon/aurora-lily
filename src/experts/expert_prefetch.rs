@@ -821,5 +821,5 @@ impl Drop for Prefetcher {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/qwen4exp/expert_prefetch.rs"]
+#[path = "../../tests/unit/experts/expert_prefetch.rs"]
 mod tests;

@@ -3,6 +3,7 @@
 //! pairs from the target, so no speculative hidden state escapes a step.
 //! Only GDP needs rollback copies. Both sparse caches rewind by position.
 
+use crate::engine::Speculation;
 use super::*;
 use crate::kernels::sample::{
     DraftDists, VerifyBarriers, VerifySampling, draft_params, draft_step,

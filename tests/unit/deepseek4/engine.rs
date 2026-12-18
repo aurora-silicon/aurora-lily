@@ -1,3 +1,4 @@
+use crate::engine::Speculation;
 use super::*;
 use crate::deepseek4::model::{
     EXACT_ROWS, Logits, WIDE_VERIFY_MIN_RAM, WIDE_VERIFY_ROWS, verify_rows_for,

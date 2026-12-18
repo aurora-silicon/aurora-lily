@@ -16,7 +16,7 @@
 //! the control inserts are emitted and fed like drawn ones. Where it acts,
 //! the loop comes to rest as for a checkpoint (nothing in flight, no
 //! speculative step pending), feeds what was inserted the way a prompt is
-//! fed ([`LanguageModel::prefill`]), and carries on from the last inserted
+//! fed ([`crate::engine::Prefill::prefill`]), and carries on from the last inserted
 //! token, re-proposing with the draft head as after the prefill.
 
 use std::cell::{Cell, RefCell};
@@ -178,7 +178,7 @@ pub fn emit_acted(
 /// state's position of `tokens[0]`. The state must be at rest. This is how
 /// inserted tokens reach the state: exactly as a prompt's would, the draft
 /// head's caches included, so the head can propose from the last one
-/// ([`LanguageModel::draft_initial`]) as it does after the prefill.
+/// ([`crate::engine::Speculation::draft_initial`]) as it does after the prefill.
 pub fn feed_inserted<M: LanguageModel>(
     ctx: &MetalContext,
     model: &M,
@@ -348,10 +348,10 @@ impl SpeculationTurn {
 
 /// [`speculate`] with decode checkpoints. A step after which one is due
 /// completes its verify pass without proposals
-/// ([`LanguageModel::finish_speculation`] without `propose`, as at the end
+/// ([`crate::engine::Speculation::finish_speculation`] without `propose`, as at the end
 /// of a generation), so the state is at rest with the accepted rows fed; the
 /// checkpoint is taken there and the head proposes afresh for the fresh draw
-/// ([`LanguageModel::draft_initial`], as after the prefill). The emitted
+/// ([`crate::engine::Speculation::draft_initial`], as after the prefill). The emitted
 /// tokens are the trunk's draws either way; only the proposals after the
 /// restart can differ, which under sampling changes which draws a seed
 /// realises, not their distribution.
@@ -1019,7 +1019,7 @@ impl Generator {
     /// The pipelined loop proper. `tokens` holds the tokens drawn so far, the
     /// last of which is the input of the next step; returns why it stopped.
     ///
-    /// Two protocols, chosen by [`LanguageModel::supports_parking`]. Parking:
+    /// Two protocols, chosen by [`crate::engine::Scheduling::supports_parking`]. Parking:
     /// step N+1 is encoded and committed while step N runs and waits on the
     /// GPU for its host inputs; once N's token is read and staged it is
     /// released, so the command-buffer submission never sits between two

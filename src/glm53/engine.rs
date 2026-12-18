@@ -449,63 +449,59 @@ impl Glm53Model {
     }
 }
 
-impl LanguageModel for Glm53Model {
+impl crate::engine::ModelState for Glm53Model {
     type State = Glm53State;
     type Scratch = Scratch;
+}
 
-    const MODEL_ID: &'static str = "glm-5.3-flash";
-
-    fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
-        let mut model = Glm53Model::load(ctx, path)?;
-        let dflash2_dir = if options.mtp_drafts > 0 {
-            options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
-        } else {
-            None
-        };
-        #[cfg(not(target_os = "linux"))]
-        if dflash2_dir.is_some() {
-            anyhow::bail!(
-                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
-            );
-        }
-        if let Some(df_dir) = dflash2_dir {
-            let pack = crate::dflash2::resolve_dflash2_pack(
-                options.memory_limit.is_some() && !ctx.matrix_units(),
-            );
-            let df = crate::dflash2::DFlash2Weights::load_with_pack(
-                ctx, &df_dir, &model.cfg, pack,
-            )?;
-            ensure!(
-                df.config.uses_hc_mean_capture(),
-                "glm53 --dflash2 supports only bidirectional (is_causal=false) HC-mean checkpoints"
-            );
-            let hybrid = crate::dflash2::dflash2_hybrid_env();
-            let hybrid_note = if hybrid { ", hybrid MTP fallback enabled" } else { "" };
-            eprintln!(
-                "glm53 dflash2: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB{hybrid_note}) from {}",
-                df.config.num_hidden_layers,
-                df.config.block_size,
-                df.config.sliding_window,
-                pack.label(),
-                df.bytes as f64 / (1024.0 * 1024.0),
-                df_dir.display(),
-            );
-            model.draft_depth =
-                options.mtp_drafts.clamp(1, df.config.max_drafts().min(MAX_DRAFTS));
-            model.dflash2 = Some(Box::new(df));
-            model.mtp = hybrid;
-            model.build_draft_head(ctx)?;
-        } else {
-            model.mtp = options.mtp_drafts > 0;
-            model.draft_depth = options.mtp_drafts.min(MAX_DRAFTS);
-            if model.mtp {
-                model.build_draft_head(ctx)?;
-            }
-        }
-        model.draft_min_prob = DRAFT_MIN_PROB;
-        Ok(model)
+impl crate::engine::MemoryPolicy for Glm53Model {
+    fn bytes_per_token(&self) -> usize {
+        let dsa =
+            self.cfg.kinds.iter().filter(|k| **k == super::LayerKind::Dsa).count();
+        // f16 latent rows, and the trunk's f16 pooled keys per four tokens.
+        dsa * self.cfg.kv_lora * 2 + (dsa - 1) * self.cfg.indexer_dim * 2 / 4
     }
 
+    fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
+        Glm53Model::weight_buffers(self)
+    }
+
+    fn prefill_chunk_tokens(&self) -> Option<usize> {
+        Some(PREFILL_ROWS)
+    }
+}
+
+impl crate::engine::Persistence for Glm53Model {}
+
+impl crate::engine::Prefill for Glm53Model {
+    fn prefill(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Glm53State,
+        scratch: &mut Scratch,
+        tokens: &[u32],
+        draw: Option<Draw<'_>>,
+    ) -> Result<()> {
+        self.prefill_chunks(ctx, state, scratch, tokens, draw, &|| false).map(drop)
+    }
+
+    fn prefill_until(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Glm53State,
+        scratch: &mut Scratch,
+        tokens: &[u32],
+        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        ensure!(vision.is_none(), "GLM 5.3 Flash has no vision path");
+        self.prefill_chunks(ctx, state, scratch, tokens, None, stop)
+    }
+}
+
+impl crate::engine::Scheduling for Glm53Model {}
+
+impl crate::engine::Speculation for Glm53Model {
     /// Maximum neural drafts per step (up to [`MAX_DRAFTS`]), or `0` when
     /// disabled.
     fn max_drafts(&self) -> usize {
@@ -895,6 +891,61 @@ impl LanguageModel for Glm53Model {
         }
         Ok(proposals)
     }
+}
+
+impl LanguageModel for Glm53Model {
+    const MODEL_ID: &'static str = "glm-5.3-flash";
+
+    fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
+        let mut model = Glm53Model::load(ctx, path)?;
+        let dflash2_dir = if options.mtp_drafts > 0 {
+            options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        if dflash2_dir.is_some() {
+            anyhow::bail!(
+                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
+            );
+        }
+        if let Some(df_dir) = dflash2_dir {
+            let pack = crate::dflash2::resolve_dflash2_pack(
+                options.memory_limit.is_some() && !ctx.matrix_units(),
+            );
+            let df = crate::dflash2::DFlash2Weights::load_with_pack(
+                ctx, &df_dir, &model.cfg, pack,
+            )?;
+            ensure!(
+                df.config.uses_hc_mean_capture(),
+                "glm53 --dflash2 supports only bidirectional (is_causal=false) HC-mean checkpoints"
+            );
+            let hybrid = crate::dflash2::dflash2_hybrid_env();
+            let hybrid_note = if hybrid { ", hybrid MTP fallback enabled" } else { "" };
+            eprintln!(
+                "glm53 dflash2: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB{hybrid_note}) from {}",
+                df.config.num_hidden_layers,
+                df.config.block_size,
+                df.config.sliding_window,
+                pack.label(),
+                df.bytes as f64 / (1024.0 * 1024.0),
+                df_dir.display(),
+            );
+            model.draft_depth =
+                options.mtp_drafts.clamp(1, df.config.max_drafts().min(MAX_DRAFTS));
+            model.dflash2 = Some(Box::new(df));
+            model.mtp = hybrid;
+            model.build_draft_head(ctx)?;
+        } else {
+            model.mtp = options.mtp_drafts > 0;
+            model.draft_depth = options.mtp_drafts.min(MAX_DRAFTS);
+            if model.mtp {
+                model.build_draft_head(ctx)?;
+            }
+        }
+        model.draft_min_prob = DRAFT_MIN_PROB;
+        Ok(model)
+    }
 
     fn max_position_embeddings(&self) -> usize {
         self.cfg.context_length
@@ -908,17 +959,6 @@ impl LanguageModel for Glm53Model {
         self.cfg.vocab
     }
 
-    fn bytes_per_token(&self) -> usize {
-        let dsa =
-            self.cfg.kinds.iter().filter(|k| **k == super::LayerKind::Dsa).count();
-        // f16 latent rows, and the trunk's f16 pooled keys per four tokens.
-        dsa * self.cfg.kv_lora * 2 + (dsa - 1) * self.cfg.indexer_dim * 2 / 4
-    }
-
-    fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
-        Glm53Model::weight_buffers(self)
-    }
-
     fn new_state(&self, ctx: &MetalContext, capacity: usize) -> Result<Glm53State> {
         Glm53Model::new_state(self, ctx, capacity.max(4))
     }
@@ -929,34 +969,6 @@ impl LanguageModel for Glm53Model {
         _capacity_tokens: usize,
     ) -> Result<Scratch> {
         self.new_scratch(ctx)
-    }
-
-    fn prefill(
-        &self,
-        ctx: &MetalContext,
-        state: &mut Glm53State,
-        scratch: &mut Scratch,
-        tokens: &[u32],
-        draw: Option<Draw<'_>>,
-    ) -> Result<()> {
-        self.prefill_chunks(ctx, state, scratch, tokens, draw, &|| false).map(drop)
-    }
-
-    fn prefill_chunk_tokens(&self) -> Option<usize> {
-        Some(PREFILL_ROWS)
-    }
-
-    fn prefill_until(
-        &self,
-        ctx: &MetalContext,
-        state: &mut Glm53State,
-        scratch: &mut Scratch,
-        tokens: &[u32],
-        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<usize> {
-        ensure!(vision.is_none(), "GLM 5.3 Flash has no vision path");
-        self.prefill_chunks(ctx, state, scratch, tokens, None, stop)
     }
 
     fn prepare_step_inputs(

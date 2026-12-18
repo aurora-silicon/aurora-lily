@@ -1,6 +1,7 @@
 //! The batched decode step across sessions against the 4-layer checkpoint
 //! (`LILY_MODEL_DIR_FLASH`).
 
+use crate::engine::Scheduling;
 use std::path::Path;
 
 use crate::engine::{

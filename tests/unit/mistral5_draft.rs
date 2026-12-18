@@ -1,4 +1,5 @@
 //! Check the GPU continuation decision, including stale slots after a stop.
+use crate::engine::{Prefill, Speculation};
 use super::*;
 
 #[test]

@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result, ensure};
 
 use super::config::Config;
 use crate::gguf::Gguf;
-use crate::glm53::model::Mapped;
+use crate::gguf::Mapped;
 use crate::kernels::gemma4::{self as g4, AttnShape};
 use crate::kernels::glm53::{self as k, QWeight};
 use crate::kernels::projection::{gemv_chunks, row_chunks};
@@ -55,22 +55,7 @@ pub const PREFILL_ROWS: usize = 1024;
 /// runs as one chunk (`crate::embeddinggemma2::media::MAX_SOFT_TOKENS = 1120`).
 pub const MAX_RUN_ROWS: usize = crate::embeddinggemma2::media::MAX_SOFT_TOKENS;
 
-/// A contiguous run of multimodal soft tokens in a prompt (in full-prompt
-/// token coordinates).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MediaSpan {
-    pub start: usize,
-    pub len: usize,
-    /// Use non-causal SWA over this span when `cfg.vision_non_causal()` is true
-    /// (26B-A4B / 31B image spans; E4B/E2B and audio spans are always causal).
-    pub non_causal: bool,
-}
-
-impl MediaSpan {
-    pub fn end(&self) -> usize {
-        self.start + self.len
-    }
-}
+pub use crate::engine::media::MediaSpan;
 
 /// The rows a prompt run's K/V store and attention take at a time (in
 /// turn within each layer): the sliding-window layers' rings hold the
@@ -210,7 +195,7 @@ pub struct Gemma4Model {
     pub acquire_reserve: Option<u64>,
     /// Optional SSD expert cache for low-RAM machines whose memory limit cannot
     /// hold all routed experts resident.
-    pub(crate) expert_cache: Option<crate::qwen4exp::expert_cache::ExpertCache>,
+    pub(crate) expert_cache: Option<crate::experts::expert_cache::ExpertCache>,
     /// Optional H16/H17 ANE prefill accelerator for dense GeGLU and attention
     /// projections on Linux non-matrix-unit Apple Silicon GPUs.
     #[cfg(target_os = "linux")]
@@ -218,7 +203,7 @@ pub struct Gemma4Model {
 }
 
 /// Returns true for routed expert weight tensors that can be streamed from SSD
-/// through an [`crate::qwen4exp::expert_cache::ExpertCache`].
+/// through an [`crate::experts::expert_cache::ExpertCache`].
 pub(crate) fn is_routed_expert_tensor(name: &str) -> bool {
     name.ends_with(".ffn_gate_up_exps.weight") || name.ends_with(".ffn_down_exps.weight")
 }
@@ -451,12 +436,12 @@ impl Gemma4Model {
         }
     }
 
-    /// Attaches a running GGUF [`crate::qwen4exp::expert_cache::ExpertCache`]
+    /// Attaches a running GGUF [`crate::experts::expert_cache::ExpertCache`]
     /// and binds every MoE layer's `gate_up_exps` / `down_exps` views and
     /// `slot_of` tables to its bucket slabs.
     pub(crate) fn attach_expert_cache(
         &mut self,
-        cache: crate::qwen4exp::expert_cache::ExpertCache,
+        cache: crate::experts::expert_cache::ExpertCache,
     ) -> Result<()> {
         for (il, l) in self.layers.iter_mut().enumerate() {
             let Some(mw) = l.moe.as_mut() else {
@@ -794,7 +779,8 @@ pub struct Scratch {
     pub logits: Tensor,
     /// The last (or only) row's logits: `logits[0..vocab]`.
     pub logits_last: Tensor,
-    sampler: SamplerScratch,
+    pub(super) sampler: SamplerScratch,
+    pub(super) session_samplers: Vec<SamplerScratch>,
     /// U32[2]: the ping-pong slots the in-graph sampler draws into.
     pub next_token: Tensor,
     /// U32[verify_rows]: a verify pass's draws, one a row.
@@ -982,6 +968,7 @@ impl Scratch {
             partial: f(partial)?,
             chunks,
             logits,
+            session_samplers: Vec::new(),
             sampler: SamplerScratch::new(ctx, cfg.vocab)?,
             next_token: Tensor::zeros(ctx, &[2], DType::U32)?,
             draws: Tensor::zeros(ctx, &[verify_rows], DType::U32)?,

@@ -626,7 +626,7 @@ fn chain_min_prob() -> f32 {
 /// Whether `verify` runs exact Leviathan–Chen `sample_spec_f32` against the
 /// distributions in `Scratch::sampling`: true under stochastic sampling
 /// when `drafts` are either the last MTP proposals or `ContextCopy` proposals
-/// staged via [`LanguageModel::set_copy_draft_dists`].
+/// staged via [`crate::engine::Speculation::set_copy_draft_dists`].
 pub(crate) fn use_spec_sampling(
     stochastic: bool,
     drafts: &[u32],
@@ -718,204 +718,126 @@ impl Qwen36Model {
     }
 }
 
-/// Transfer ownership of the whole sampler at rest. This avoids copying a
-/// vocabulary-sized histogram twice per turn. A fresh request resets whichever
-/// sampler is in the engine, and a resumed request gets its own sampler back.
-pub(crate) fn swap_session_sampler<T>(
-    engine: &mut T,
-    slots: &mut [T],
-    from: CountsSlot,
-    to: CountsSlot,
-) -> Result<()> {
-    let i = match (from, to) {
-        (CountsSlot::Engine, CountsSlot::Batch(i))
-        | (CountsSlot::Batch(i), CountsSlot::Engine) => i,
-        _ if from == to => return Ok(()),
-        _ => anyhow::bail!("a session sampler moves through the engine"),
-    };
-    let slot = slots
-        .get_mut(i)
-        .ok_or_else(|| anyhow::anyhow!("no session sampler slot {i}"))?;
-    std::mem::swap(engine, slot);
-    Ok(())
-}
+use crate::engine::scheduling::swap_session_sampler;
 
-impl LanguageModel for Qwen36Model {
+impl crate::engine::ModelState for Qwen36Model {
     type State = Qwen36State;
     type Scratch = Scratch;
+}
 
-    const MODEL_ID: &'static str = "qwen3.6-35b-a3b";
-
-    /// Qwen3.6's id for a `qwen35moe` file; a dense `qwen35` file's from its
-    /// `general.name`, lowercased with dashes for spaces ("Agnes 3.0 Flash"
-    /// is `agnes-3.0-flash`), or `qwen3.5` without one. Leaked once: a
-    /// process serves one model.
-    fn served_id(path: &Path) -> &'static str {
-        let Ok(g) = crate::gguf::Gguf::open(path) else { return Self::MODEL_ID };
-        if g.architecture().ok() != Some(super::config::ARCH_DENSE) {
-            return Self::MODEL_ID;
-        }
-        let name = g.str("general.name").unwrap_or("qwen3.5");
-        let mut id = String::new();
-        for c in name.chars().flat_map(char::to_lowercase) {
-            if c.is_ascii_alphanumeric() || c == '.' {
-                id.push(c);
-            } else if !id.is_empty() && !id.ends_with('-') {
-                id.push('-');
-            }
-        }
-        let id = id.trim_end_matches('-');
-        if id.is_empty() {
-            "qwen3.5"
-        } else {
-            Box::leak(id.to_string().into_boxed_str())
-        }
+impl crate::engine::MemoryPolicy for Qwen36Model {
+    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
+        Some(Qwen36Model::session_bytes(self, capacity, checkpoints))
     }
 
-    fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
-        let mut model = Qwen36Model::load(ctx, path)?;
-        // The logs name the file's architecture (`qwen35moe` for Qwen3.6,
-        // `qwen35` for the dense models).
-        let arch = model.cfg.arch;
-        model.draft_min_prob = DRAFT_MIN_PROB;
-        model.memory_limit = options.memory_limit;
-        if model.memory_limit.is_some() {
-            model.prefill_rows = limited_prefill_rows(model.prefill_rows);
-        }
-        let dflash2_dir = if options.mtp_drafts > 0 {
-            options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
-        } else {
-            None
-        };
-        #[cfg(not(target_os = "linux"))]
-        if dflash2_dir.is_some() {
-            anyhow::bail!(
-                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
-            );
-        }
-        if let Some(df_dir) = &dflash2_dir {
-            let pack = crate::dflash2::resolve_dflash2_pack(
-                model.memory_limit.is_some() && !ctx.matrix_units(),
-            );
-            let df = crate::dflash2::DFlash2Weights::load_with_pack(
-                ctx,
-                df_dir,
-                &model.cfg,
-                pack,
-            )?;
-            let load_hybrid_mtp =
-                model.memory_limit.is_none() && crate::dflash2::dflash2_hybrid_env();
-            if load_hybrid_mtp && let Some(p) = model.find_mtp(path)? {
-                model.load_mtp(ctx, &p)?;
-                eprintln!("{arch}: MTP head from {} (hybrid fallback)", p.display());
-            } else if std::env::var_os("LILY_NO_DRAFT_HEAD").is_none_or(|v| v == "0") {
-                let _ = model.build_draft_head(ctx);
-            }
-            let kind = if df.config.is_v2 { "dflash2" } else { "dflash" };
-            let hybrid_note =
-                if model.mtp.is_some() { ", hybrid MTP fallback enabled" } else { "" };
-            eprintln!(
-                "{arch} {kind}: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB{hybrid_note}) from {}",
-                df.config.num_hidden_layers,
-                df.config.block_size,
-                df.config.sliding_window,
-                pack.label(),
-                df.bytes as f64 / (1024.0 * 1024.0),
-                df_dir.display(),
-            );
-            model.dflash2 = Some(Box::new(df));
-        } else if options.mtp_drafts > 0 {
-            match model.find_mtp(path)? {
-                Some(p) => {
-                    model.load_mtp(ctx, &p)?;
-                    eprintln!("{arch}: MTP head from {}", p.display());
-                }
-                None => eprintln!(
-                    "{arch}: no mtp-*.gguf beside {}: decoding without drafts",
-                    path.display()
-                ),
-            }
-        }
-        let (draft_depth, verify_max_drafts) = if let Some(df) = &model.dflash2 {
-            let depth = options
-                .mtp_drafts
-                .clamp(1, df.config.max_drafts().min(super::model::WIDE_MAX_DRAFTS));
-            let wide_ok = model.memory_limit.is_none()
-                && ctx.recommended_working_set() as u64
-                    >= super::model::WIDE_MIN_WORKING_SET;
-            let vmax =
-                if wide_ok { super::model::WIDE_MAX_DRAFTS.max(depth) } else { depth };
-            (depth, vmax)
-        } else {
-            super::model::plan_draft_limits(
-                model.mtp.is_some(),
-                options.mtp_drafts,
-                model.memory_limit,
-                ctx.recommended_working_set() as u64,
+    fn bytes_per_token(&self) -> usize {
+        // K and V rows of every full-attention layer and the MTP head's.
+        let layers = self.cfg.attn_layers() + usize::from(self.mtp.is_some());
+        2 * layers * self.kv_format.row_bytes(self.cfg.head_dim) * self.cfg.n_head_kv
+    }
+
+    fn memory_limit(&self) -> Option<u64> {
+        self.memory_limit
+    }
+
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane_non_vulkan_bytes()
+    }
+
+    fn kv_format(&self) -> crate::kernels::attention::KvFormat {
+        self.kv_format
+    }
+
+    fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
+        Qwen36Model::weight_buffers(self)
+    }
+
+    fn prefill_chunk_tokens(&self) -> Option<usize> {
+        Some(self.prefill_rows)
+    }
+}
+
+impl crate::engine::Persistence for Qwen36Model {
+    fn persistence_format(&self) -> Option<String> {
+        self.dflash2.is_none().then(|| {
+            disk_format(
+                &self.cfg,
+                self.kv_format,
+                &self.checkpoint_id,
+                self.mtp.as_ref().map(|m| m.checkpoint_id.as_str()),
+                self.prefill_rows,
             )
-        };
-        model.draft_depth = draft_depth;
-        model.verify_max_drafts = verify_max_drafts;
-        if let Some(limit) = model.memory_limit {
-            // The weights, scratch (made here once to measure it), and any
-            // non-Vulkan ANE kernel memory, then the longest context whose
-            // session fits the rest: the server caps --max-seq there.
-            let before = ctx.current_allocated();
-            let probe = Qwen36Model::new_scratch(&model, ctx)?;
-            let scratch = ctx.current_allocated().saturating_sub(before);
-            drop(probe);
-            let ane = model.ane_non_vulkan_bytes();
-            let allocated = before + scratch + ane;
-            let checkpoints = options.session_checkpoints.unwrap_or(
-                crate::serve::CHECKPOINTS_PER_SESSION
-                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
-            );
-            let context = model.fit_context(limit, allocated as u64, checkpoints)?;
-            let ane_note = if ane > 0 {
-                format!(" (including {:.2} GB ANE outside Vulkan)", ane as f64 / 1e9)
-            } else {
-                String::new()
-            };
-            eprintln!(
-                "{arch}: --memory-limit-gb {:.1} ({:.1} GB) leaves {:.2} GB after {:.1} GB of weights and \
-                 scratch{ane_note}: contexts of up to {context} tokens (one session of {:.2} GB with \
-                 {checkpoints} snapshots); --max-seq is capped there",
-                limit as f64 / (1u64 << 30) as f64,
-                limit as f64 / 1e9,
-                limit.saturating_sub(allocated as u64) as f64 / 1e9,
-                allocated as f64 / 1e9,
-                model.session_bytes(super::model::capacity_cap(context), checkpoints)
-                    as f64
-                    / 1e9,
-            );
-        }
-        Ok(model)
+        })
     }
 
-    fn prepare_session_rr(
+    fn read_snapshot(
         &self,
         ctx: &MetalContext,
+        r: &mut dyn Read,
+    ) -> Result<Qwen36Snapshot> {
+        ensure!(self.dflash2.is_none(), "DFlash2 sessions cannot be persisted");
+        Qwen36Snapshot::read(
+            ctx,
+            &self.cfg,
+            super::model::capacity_cap(self.context_cap),
+            self.mtp.is_some(),
+            r,
+        )
+    }
+}
+
+impl crate::engine::Prefill for Qwen36Model {
+    fn prefill(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Qwen36State,
         scratch: &mut Scratch,
-        slots: usize,
-        max_seq: usize,
-        checkpoints: usize,
-    ) -> Result<Option<usize>> {
-        // A fitted load planned exactly one session, including its scratch.
+        tokens: &[u32],
+        draw: Option<Draw<'_>>,
+    ) -> Result<()> {
+        self.prefill_chunks(ctx, state, scratch, tokens, draw, &|| false).map(drop)
+    }
+
+    fn prefill_until(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Qwen36State,
+        scratch: &mut Scratch,
+        tokens: &[u32],
+        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        ensure!(vision.is_none(), "lily serves Qwen3.6 as text only");
+        self.prefill_chunks(ctx, state, scratch, tokens, None, stop)
+    }
+}
+
+impl crate::engine::Scheduling for Qwen36Model {
+    fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
         if self.memory_limit.is_some() {
-            return Ok(None);
+            return None;
         }
-        // The last verify may run beyond the requested sequence. A state
-        // can double on its last growth, up to the model's capacity cap.
+        // Allow the last verify to cross the context boundary and the
+        // last cache growth to double capacity.
         let need = max_seq + self.verify_max_drafts() + 2;
         let capacity = (2 * need)
             .next_multiple_of(4)
             .min(super::model::capacity_cap(self.context_cap));
-        let bytes = usize::try_from(self.session_bytes(capacity, checkpoints))?;
+        usize::try_from(self.session_bytes(capacity, checkpoints)).ok()
+    }
+
+    fn resize_session_slots(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Scratch,
+        slots: usize,
+    ) -> Result<()> {
         let rows = scratch.verify_rows;
-        scratch.session_samplers = (0..slots)
-            .map(|_| super::model::SessionSampler::new(ctx, self.cfg.vocab, rows))
-            .collect::<Result<_>>()?;
-        Ok(Some(bytes))
+        crate::engine::scheduling::resize_slots(
+            &mut scratch.session_samplers,
+            slots,
+            || super::model::SessionSampler::new(ctx, self.cfg.vocab, rows),
+        )
     }
 
     fn move_sampler_counts(
@@ -932,7 +854,9 @@ impl LanguageModel for Qwen36Model {
             to,
         )
     }
+}
 
+impl crate::engine::Speculation for Qwen36Model {
     /// Both dense and MoE checkpoints can draft via built-in MTP or DFlash/DFlash2.
     fn max_drafts(&self) -> usize {
         if self.has_drafter() { self.draft_depth } else { 0 }
@@ -1447,15 +1371,158 @@ impl LanguageModel for Qwen36Model {
             self.collect_proposals(state, scratch, limit, &params)
         }
     }
+}
+
+impl LanguageModel for Qwen36Model {
+    const MODEL_ID: &'static str = "qwen3.6-35b-a3b";
+
+    /// Qwen3.6's id for a `qwen35moe` file; a dense `qwen35` file's from its
+    /// `general.name`, lowercased with dashes for spaces ("Agnes 3.0 Flash"
+    /// is `agnes-3.0-flash`), or `qwen3.5` without one. Leaked once: a
+    /// process serves one model.
+    fn served_id(path: &Path) -> &'static str {
+        let Ok(g) = crate::gguf::Gguf::open(path) else { return Self::MODEL_ID };
+        if g.architecture().ok() != Some(super::config::ARCH_DENSE) {
+            return Self::MODEL_ID;
+        }
+        let name = g.str("general.name").unwrap_or("qwen3.5");
+        let mut id = String::new();
+        for c in name.chars().flat_map(char::to_lowercase) {
+            if c.is_ascii_alphanumeric() || c == '.' {
+                id.push(c);
+            } else if !id.is_empty() && !id.ends_with('-') {
+                id.push('-');
+            }
+        }
+        let id = id.trim_end_matches('-');
+        if id.is_empty() {
+            "qwen3.5"
+        } else {
+            Box::leak(id.to_string().into_boxed_str())
+        }
+    }
+
+    fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
+        let mut model = Qwen36Model::load(ctx, path)?;
+        // The logs name the file's architecture (`qwen35moe` for Qwen3.6,
+        // `qwen35` for the dense models).
+        let arch = model.cfg.arch;
+        model.draft_min_prob = DRAFT_MIN_PROB;
+        model.memory_limit = options.memory_limit;
+        if model.memory_limit.is_some() {
+            model.prefill_rows = limited_prefill_rows(model.prefill_rows);
+        }
+        let dflash2_dir = if options.mtp_drafts > 0 {
+            options.dflash2.clone().or_else(crate::dflash2::dflash2_dir_from_env)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        if dflash2_dir.is_some() {
+            anyhow::bail!(
+                "--dflash2 / LILY_DFLASH2 is currently supported on Linux Vulkan only"
+            );
+        }
+        if let Some(df_dir) = &dflash2_dir {
+            let pack = crate::dflash2::resolve_dflash2_pack(
+                model.memory_limit.is_some() && !ctx.matrix_units(),
+            );
+            let df = crate::dflash2::DFlash2Weights::load_with_pack(
+                ctx, df_dir, &model.cfg, pack,
+            )?;
+            let load_hybrid_mtp =
+                model.memory_limit.is_none() && crate::dflash2::dflash2_hybrid_env();
+            if load_hybrid_mtp && let Some(p) = model.find_mtp(path)? {
+                model.load_mtp(ctx, &p)?;
+                eprintln!("{arch}: MTP head from {} (hybrid fallback)", p.display());
+            } else if std::env::var_os("LILY_NO_DRAFT_HEAD").is_none_or(|v| v == "0") {
+                let _ = model.build_draft_head(ctx);
+            }
+            let kind = if df.config.is_v2 { "dflash2" } else { "dflash" };
+            let hybrid_note =
+                if model.mtp.is_some() { ", hybrid MTP fallback enabled" } else { "" };
+            eprintln!(
+                "{arch} {kind}: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB{hybrid_note}) from {}",
+                df.config.num_hidden_layers,
+                df.config.block_size,
+                df.config.sliding_window,
+                pack.label(),
+                df.bytes as f64 / (1024.0 * 1024.0),
+                df_dir.display(),
+            );
+            model.dflash2 = Some(Box::new(df));
+        } else if options.mtp_drafts > 0 {
+            match model.find_mtp(path)? {
+                Some(p) => {
+                    model.load_mtp(ctx, &p)?;
+                    eprintln!("{arch}: MTP head from {}", p.display());
+                }
+                None => eprintln!(
+                    "{arch}: no mtp-*.gguf beside {}: decoding without drafts",
+                    path.display()
+                ),
+            }
+        }
+        let (draft_depth, verify_max_drafts) = if let Some(df) = &model.dflash2 {
+            let depth = options
+                .mtp_drafts
+                .clamp(1, df.config.max_drafts().min(super::model::WIDE_MAX_DRAFTS));
+            let wide_ok = model.memory_limit.is_none()
+                && ctx.recommended_working_set() as u64
+                    >= super::model::WIDE_MIN_WORKING_SET;
+            let vmax =
+                if wide_ok { super::model::WIDE_MAX_DRAFTS.max(depth) } else { depth };
+            (depth, vmax)
+        } else {
+            super::model::plan_draft_limits(
+                model.mtp.is_some(),
+                options.mtp_drafts,
+                model.memory_limit,
+                ctx.recommended_working_set() as u64,
+            )
+        };
+        model.draft_depth = draft_depth;
+        model.verify_max_drafts = verify_max_drafts;
+        if let Some(limit) = model.memory_limit {
+            // The weights, scratch (made here once to measure it), and any
+            // non-Vulkan ANE kernel memory, then the longest context whose
+            // session fits the rest: the server caps --max-seq there.
+            let before = ctx.current_allocated();
+            let probe = Qwen36Model::new_scratch(&model, ctx)?;
+            let scratch = ctx.current_allocated().saturating_sub(before);
+            drop(probe);
+            let ane = model.ane_non_vulkan_bytes();
+            let allocated = before + scratch + ane;
+            let checkpoints = options.session_checkpoints.unwrap_or(
+                crate::serve::CHECKPOINTS_PER_SESSION
+                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+            );
+            let context = model.fit_context(limit, allocated as u64, checkpoints)?;
+            let ane_note = if ane > 0 {
+                format!(" (including {:.2} GB ANE outside Vulkan)", ane as f64 / 1e9)
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "{arch}: --memory-limit-gb {:.1} ({:.1} GB) leaves {:.2} GB after {:.1} GB of weights and \
+                 scratch{ane_note}: contexts of up to {context} tokens (one session of {:.2} GB with \
+                 {checkpoints} snapshots); --max-seq is capped there",
+                limit as f64 / (1u64 << 30) as f64,
+                limit as f64 / 1e9,
+                limit.saturating_sub(allocated as u64) as f64 / 1e9,
+                allocated as f64 / 1e9,
+                model.session_bytes(super::model::capacity_cap(context), checkpoints)
+                    as f64
+                    / 1e9,
+            );
+        }
+        Ok(model)
+    }
 
     /// The file's context, or less: what the attention kernel or the
     /// memory limit takes ([`Qwen36Model::fit_context`]).
     fn max_position_embeddings(&self) -> usize {
         self.context_cap
-    }
-
-    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
-        Some(Qwen36Model::session_bytes(self, capacity, checkpoints))
     }
 
     fn eos_token_ids(&self) -> Vec<u32> {
@@ -1464,55 +1531,6 @@ impl LanguageModel for Qwen36Model {
 
     fn vocab_size(&self) -> usize {
         self.cfg.vocab
-    }
-
-    fn bytes_per_token(&self) -> usize {
-        // K and V rows of every full-attention layer and the MTP head's.
-        let layers = self.cfg.attn_layers() + usize::from(self.mtp.is_some());
-        2 * layers * self.kv_format.row_bytes(self.cfg.head_dim) * self.cfg.n_head_kv
-    }
-
-    fn memory_limit(&self) -> Option<u64> {
-        self.memory_limit
-    }
-
-    fn extra_resident_bytes(&self) -> usize {
-        self.ane_non_vulkan_bytes()
-    }
-
-    fn persistence_format(&self) -> Option<String> {
-        self.dflash2.is_none().then(|| {
-            disk_format(
-                &self.cfg,
-                self.kv_format,
-                &self.checkpoint_id,
-                self.mtp.as_ref().map(|m| m.checkpoint_id.as_str()),
-                self.prefill_rows,
-            )
-        })
-    }
-
-    fn read_snapshot(
-        &self,
-        ctx: &MetalContext,
-        r: &mut dyn Read,
-    ) -> Result<Qwen36Snapshot> {
-        ensure!(self.dflash2.is_none(), "DFlash2 sessions cannot be persisted");
-        Qwen36Snapshot::read(
-            ctx,
-            &self.cfg,
-            super::model::capacity_cap(self.context_cap),
-            self.mtp.is_some(),
-            r,
-        )
-    }
-
-    fn kv_format(&self) -> crate::kernels::attention::KvFormat {
-        self.kv_format
-    }
-
-    fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
-        Qwen36Model::weight_buffers(self)
     }
 
     fn new_state(&self, ctx: &MetalContext, capacity: usize) -> Result<Qwen36State> {
@@ -1526,34 +1544,6 @@ impl LanguageModel for Qwen36Model {
     ) -> Result<Scratch> {
         let _ = capacity_tokens;
         self.new_scratch(ctx)
-    }
-
-    fn prefill(
-        &self,
-        ctx: &MetalContext,
-        state: &mut Qwen36State,
-        scratch: &mut Scratch,
-        tokens: &[u32],
-        draw: Option<Draw<'_>>,
-    ) -> Result<()> {
-        self.prefill_chunks(ctx, state, scratch, tokens, draw, &|| false).map(drop)
-    }
-
-    fn prefill_chunk_tokens(&self) -> Option<usize> {
-        Some(self.prefill_rows)
-    }
-
-    fn prefill_until(
-        &self,
-        ctx: &MetalContext,
-        state: &mut Qwen36State,
-        scratch: &mut Scratch,
-        tokens: &[u32],
-        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<usize> {
-        ensure!(vision.is_none(), "lily serves Qwen3.6 as text only");
-        self.prefill_chunks(ctx, state, scratch, tokens, None, stop)
     }
 
     fn prepare_step_inputs(

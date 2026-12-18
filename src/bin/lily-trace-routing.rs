@@ -133,7 +133,14 @@ fn run() -> Result<()> {
         }
         let mut state = model.new_state(&ctx, capacity)?;
         let started = Instant::now();
-        LanguageModel::prefill(&model, &ctx, &mut state, &mut scratch, &ids, None)?;
+        lily::engine::Prefill::prefill(
+            &model,
+            &ctx,
+            &mut state,
+            &mut scratch,
+            &ids,
+            None,
+        )?;
         let secs = started.elapsed().as_secs_f64();
         let log = model.expert_log(&scratch).expect("enabled").to_u32()?;
         let mut out = Vec::with_capacity(layers * n * top_k * 4);

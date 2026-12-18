@@ -567,7 +567,7 @@ impl DFlash2Config {
 
     /// Checked total byte footprint of one session's DFlash2 sliding KV ring
     /// (all layers, K + V, BF16). Used consistently by state accounting,
-    /// `fit_context`, GGUF memory planning, and `LanguageModel::session_bytes`.
+    /// `fit_context`, GGUF memory planning, and `crate::engine::MemoryPolicy::session_bytes`.
     pub fn ring_bytes(&self) -> Result<u64> {
         (self.num_hidden_layers as u64)
             .checked_mul(2)

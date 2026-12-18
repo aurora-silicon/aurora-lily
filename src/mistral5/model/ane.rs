@@ -124,7 +124,7 @@ pub(super) fn plan(
         eprintln!("Nano ANE: only FP16 prefill is supported, using GPU");
         return (gpu, None);
     }
-    let ram = crate::qwen4exp::weights::available_memory()
+    let ram = crate::engine::memory::available_memory()
         .map_or(spare, |n| n.saturating_sub(reserved + (12 << 30)));
     let scratch = extra_scratch(rows);
     match load(

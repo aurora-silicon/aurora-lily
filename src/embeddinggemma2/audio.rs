@@ -7,7 +7,7 @@ use super::media::{AudioMelChunk, sscp_output_frames};
 use super::mmproj::{AudioConfig, ClipClamp};
 use super::vision::load_linear_as_bf16_or_qweight;
 use crate::gguf::{GgmlType, Gguf};
-use crate::glm53::model::Mapped;
+use crate::gguf::Mapped;
 use crate::kernels::embeddinggemma2 as k;
 use crate::kernels::embeddinggemma2_mm as k_mm;
 use crate::kernels::glm53::QWeight;

@@ -224,10 +224,236 @@ impl ScratchApi for Scratch {
         self.sampler.reset_counts();
     }
 }
-impl LanguageModel for Nano {
+impl crate::engine::ModelState for Nano {
     type State = State;
     type Scratch = Scratch;
+}
+
+impl crate::engine::MemoryPolicy for Nano {
+    fn weight_buffers(&self) -> Vec<Buffer> {
+        self.buffers.clone()
+    }
+
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane.as_ref().map_or(0, |a| a.non_vulkan)
+    }
+
+    fn memory_limit(&self) -> Option<u64> {
+        self.limit
+    }
+
+    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
+        Some(
+            (capacity * self.bytes_per_token()
+                + (1 + checkpoints) * self.state_words() * 4) as u64,
+        )
+    }
+
+    fn cache_budget_floor(&self) -> Option<usize> {
+        Some(2 * self.state_words() * 4 + 4096 * self.bytes_per_token())
+    }
+
+    fn kv_format_name(&self) -> &'static str {
+        "f32"
+    }
+
+    fn bytes_per_token(&self) -> usize {
+        TOKEN_BYTES + usize::from(self.w.mtp.is_some()) * LAYER_BYTES
+    }
+
+    fn prefill_chunk_tokens(&self) -> Option<usize> {
+        Some(self.prefill_rows)
+    }
+}
+
+impl crate::engine::Persistence for Nano {
+    fn persistence_format(&self) -> Option<String> {
+        Some(self.format.clone())
+    }
+
+    fn read_snapshot(
+        &self,
+        ctx: &MetalContext,
+        r: &mut dyn IoRead,
+    ) -> Result<Snapshot> {
+        let mut bytes = [0; 8];
+        r.read_exact(&mut bytes)?;
+        let pos = usize::try_from(u64::from_le_bytes(bytes))?;
+        ensure!(pos <= CONTEXT, "invalid Nano snapshot position");
+        let recurrent = f32s(ctx, self.state_words())?;
+        recurrent.fill_from(r)?;
+        crate::engine::expect_layout_end(r, "snapshot")?;
+        Ok(Snapshot { pos, recurrent })
+    }
+}
+
+impl crate::engine::Prefill for Nano {
+    fn prefill(
+        &self,
+        ctx: &MetalContext,
+        state: &mut State,
+        s: &mut Scratch,
+        tokens: &[u32],
+        draw: Option<Draw<'_>>,
+    ) -> Result<()> {
+        ensure!(
+            tokens.iter().all(|&t| (t as usize) < VOCAB),
+            "token outside Nano vocabulary"
+        );
+        state.ensure_capacity(ctx, state.pos + tokens.len())?;
+        let mut chunks = tokens.chunks(self.prefill_rows).peekable();
+        while let Some(chunk) = chunks.next() {
+            let input = s.inputs.view(0, &[chunk.len()])?;
+            input.write_bytes(bytemuck::cast_slice(chunk))?;
+            let sample =
+                if chunks.peek().is_none() { draw.map(|d| (0, d)) } else { None };
+            if let Some(ane) = self.ane.as_ref().filter(|a| chunk.len() >= a.min_rows) {
+                let run = || -> Result<()> {
+                    let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+                    let pass =
+                        self.encode(ctx, state, s, &input, sample, Some(&mut ring))?;
+                    ring.push(pass.commit()?)?;
+                    ring.wait_all()
+                };
+                // With more programs than ring slots, a fence error can
+                // surface mid-encode, after importing a later semaphore
+                // whose GPU wait will never be submitted. Retire the batch.
+                run().inspect_err(|_| ane.quarantine())?;
+            } else {
+                self.encode(ctx, state, s, &input, sample, None)?.commit()?.wait()?;
+            }
+            state.advance(chunk.len());
+        }
+        Ok(())
+    }
+
+    fn prefill_until(
+        &self,
+        ctx: &MetalContext,
+        state: &mut State,
+        s: &mut Scratch,
+        tokens: &[u32],
+        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        ensure!(vision.is_none(), "Mistral 5 Nano supports text only");
+        state.ensure_capacity(ctx, state.pos + tokens.len())?;
+        for (i, chunk) in tokens.chunks(self.prefill_rows).enumerate() {
+            if stop() {
+                return Ok(i * self.prefill_rows);
+            }
+            self.prefill(ctx, state, s, chunk, None)?;
+        }
+        Ok(tokens.len())
+    }
+}
+
+impl crate::engine::Scheduling for Nano {
+    // A streaming step submits intermediate passes. Never encode it ahead
+    // of the previous draw or across a checkpoint boundary.
+    fn uses_adaptive_decode(&self) -> bool {
+        self.placement != Placement::Resident
+    }
+}
+
+impl crate::engine::Speculation for Nano {
+    fn default_mtp_drafts(&self, _: &MetalContext) -> usize {
+        if crate::spec_control::adaptive_depth_env() {
+            self.max_drafts()
+        } else {
+            self.max_drafts().min(2)
+        }
+    }
+
+    fn max_drafts(&self) -> usize {
+        if self.w.mtp.is_some() { MAX_DRAFTS } else { 0 }
+    }
+
+    fn max_copy_drafts(&self) -> usize {
+        self.copy_limit
+    }
+
+    fn supports_sampled_copy(&self) -> bool {
+        self.w.mtp.is_some()
+    }
+
+    fn set_copy_draft_dists(
+        &self,
+        scratch: &mut Scratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        let Some(spec) = &scratch.spec else {
+            anyhow::bail!("Nano MTP is not loaded");
+        };
+        spec.dists.write_point_mass(drafts)
+    }
+    // The GPU decides how far to draft from the current chain. A
+    // second controller would cap it using the previous step's result.
+    fn self_gating_drafts(&self, _: &State, drafts: usize) -> bool {
+        self.adaptive_gate && self.draft_gate && drafts > 1
+    }
+
+    fn serial_draft_ramp(&self) -> bool {
+        true
+    }
+
+    fn verifies_plain_steps(&self) -> bool {
+        true
+    }
+
+    fn draft_initial(
+        &self,
+        ctx: &MetalContext,
+        state: &mut State,
+        scratch: &mut Scratch,
+        first: u32,
+        drafts: usize,
+        params: &SamplingParams,
+        step0: usize,
+    ) -> Result<Vec<u32>> {
+        self.propose(ctx, state, scratch, first, drafts, params, step0)
+    }
+
+    fn verify<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &mut State,
+        scratch: &mut Scratch,
+        pending: u32,
+        drafts: &[u32],
+        params: &SamplingParams,
+        step0: usize,
+        next_drafts: usize,
+    ) -> Result<(Vec<u32>, PendingPass<'a>)> {
+        self.verify_rows(
+            ctx,
+            state,
+            scratch,
+            pending,
+            drafts,
+            params,
+            step0,
+            next_drafts,
+        )
+    }
+
+    fn finish_speculation(
+        &self,
+        ctx: &MetalContext,
+        state: &mut State,
+        scratch: &mut Scratch,
+        accepted: usize,
+        propose: bool,
+        draft: PendingPass<'_>,
+    ) -> Result<Vec<u32>> {
+        draft.wait()?;
+        self.finish_rows(ctx, state, scratch, accepted, propose)
+    }
+}
+
+impl LanguageModel for Nano {
     const MODEL_ID: &'static str = "mistral-5-nano";
+
     fn load(ctx: &MetalContext, dir: &Path, o: &LoadOptions) -> Result<Self> {
         crate::instance::acquire()?;
         ensure!(
@@ -385,144 +611,19 @@ impl LanguageModel for Nano {
             format,
         })
     }
-    fn weight_buffers(&self) -> Vec<Buffer> {
-        self.buffers.clone()
-    }
-    fn extra_resident_bytes(&self) -> usize {
-        self.ane.as_ref().map_or(0, |a| a.non_vulkan)
-    }
-    fn memory_limit(&self) -> Option<u64> {
-        self.limit
-    }
+
     fn max_position_embeddings(&self) -> usize {
         self.context
     }
-    fn persistence_format(&self) -> Option<String> {
-        Some(self.format.clone())
-    }
-    fn read_snapshot(
-        &self,
-        ctx: &MetalContext,
-        r: &mut dyn IoRead,
-    ) -> Result<Snapshot> {
-        let mut bytes = [0; 8];
-        r.read_exact(&mut bytes)?;
-        let pos = usize::try_from(u64::from_le_bytes(bytes))?;
-        ensure!(pos <= CONTEXT, "invalid Nano snapshot position");
-        let recurrent = f32s(ctx, self.state_words())?;
-        recurrent.fill_from(r)?;
-        crate::engine::expect_layout_end(r, "snapshot")?;
-        Ok(Snapshot { pos, recurrent })
-    }
-    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
-        Some(
-            (capacity * self.bytes_per_token()
-                + (1 + checkpoints) * self.state_words() * 4) as u64,
-        )
-    }
-    fn cache_budget_floor(&self) -> Option<usize> {
-        Some(2 * self.state_words() * 4 + 4096 * self.bytes_per_token())
-    }
+
     fn eos_token_ids(&self) -> Vec<u32> {
         vec![2]
     }
+
     fn vocab_size(&self) -> usize {
         VOCAB
     }
-    fn kv_format_name(&self) -> &'static str {
-        "f32"
-    }
-    fn bytes_per_token(&self) -> usize {
-        TOKEN_BYTES + usize::from(self.w.mtp.is_some()) * LAYER_BYTES
-    }
-    fn default_mtp_drafts(&self, _: &MetalContext) -> usize {
-        if crate::spec_control::adaptive_depth_env() {
-            self.max_drafts()
-        } else {
-            self.max_drafts().min(2)
-        }
-    }
-    fn max_drafts(&self) -> usize {
-        if self.w.mtp.is_some() { MAX_DRAFTS } else { 0 }
-    }
-    fn max_copy_drafts(&self) -> usize {
-        self.copy_limit
-    }
-    fn supports_sampled_copy(&self) -> bool {
-        self.w.mtp.is_some()
-    }
-    fn set_copy_draft_dists(
-        &self,
-        scratch: &mut Scratch,
-        drafts: &[u32],
-    ) -> Result<()> {
-        let Some(spec) = &scratch.spec else {
-            anyhow::bail!("Nano MTP is not loaded");
-        };
-        spec.dists.write_point_mass(drafts)
-    }
-    // The GPU decides how far to draft from the current chain. A
-    // second controller would cap it using the previous step's result.
-    fn self_gating_drafts(&self, _: &State, drafts: usize) -> bool {
-        self.adaptive_gate && self.draft_gate && drafts > 1
-    }
-    fn serial_draft_ramp(&self) -> bool {
-        true
-    }
-    fn verifies_plain_steps(&self) -> bool {
-        true
-    }
-    fn draft_initial(
-        &self,
-        ctx: &MetalContext,
-        state: &mut State,
-        scratch: &mut Scratch,
-        first: u32,
-        drafts: usize,
-        params: &SamplingParams,
-        step0: usize,
-    ) -> Result<Vec<u32>> {
-        self.propose(ctx, state, scratch, first, drafts, params, step0)
-    }
-    fn verify<'a>(
-        &self,
-        ctx: &'a MetalContext,
-        state: &mut State,
-        scratch: &mut Scratch,
-        pending: u32,
-        drafts: &[u32],
-        params: &SamplingParams,
-        step0: usize,
-        next_drafts: usize,
-    ) -> Result<(Vec<u32>, PendingPass<'a>)> {
-        self.verify_rows(
-            ctx,
-            state,
-            scratch,
-            pending,
-            drafts,
-            params,
-            step0,
-            next_drafts,
-        )
-    }
-    fn finish_speculation(
-        &self,
-        ctx: &MetalContext,
-        state: &mut State,
-        scratch: &mut Scratch,
-        accepted: usize,
-        propose: bool,
-        draft: PendingPass<'_>,
-    ) -> Result<Vec<u32>> {
-        draft.wait()?;
-        self.finish_rows(ctx, state, scratch, accepted, propose)
-    }
-    // A streaming step submits intermediate passes. Never encode it ahead
-    // of the previous draw or across a checkpoint boundary.
-    fn uses_adaptive_decode(&self) -> bool {
-        self.placement != Placement::Resident
-    }
+
     fn new_state(&self, ctx: &MetalContext, capacity: usize) -> Result<State> {
         let mut state = State {
             pos: 0,
@@ -535,6 +636,7 @@ impl LanguageModel for Nano {
         state.ensure_capacity(ctx, capacity.max(1))?;
         Ok(state)
     }
+
     fn new_scratch_with_capacity(
         &self,
         ctx: &MetalContext,
@@ -592,70 +694,12 @@ impl LanguageModel for Nano {
             routed: f(3072)?,
         })
     }
-    fn prefill(
-        &self,
-        ctx: &MetalContext,
-        state: &mut State,
-        s: &mut Scratch,
-        tokens: &[u32],
-        draw: Option<Draw<'_>>,
-    ) -> Result<()> {
-        ensure!(
-            tokens.iter().all(|&t| (t as usize) < VOCAB),
-            "token outside Nano vocabulary"
-        );
-        state.ensure_capacity(ctx, state.pos + tokens.len())?;
-        let mut chunks = tokens.chunks(self.prefill_rows).peekable();
-        while let Some(chunk) = chunks.next() {
-            let input = s.inputs.view(0, &[chunk.len()])?;
-            input.write_bytes(bytemuck::cast_slice(chunk))?;
-            let sample =
-                if chunks.peek().is_none() { draw.map(|d| (0, d)) } else { None };
-            if let Some(ane) = self.ane.as_ref().filter(|a| chunk.len() >= a.min_rows) {
-                let run = || -> Result<()> {
-                    let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
-                    let pass =
-                        self.encode(ctx, state, s, &input, sample, Some(&mut ring))?;
-                    ring.push(pass.commit()?)?;
-                    ring.wait_all()
-                };
-                // With more programs than ring slots, a fence error can
-                // surface mid-encode, after importing a later semaphore
-                // whose GPU wait will never be submitted. Retire the batch.
-                run().inspect_err(|_| ane.quarantine())?;
-            } else {
-                self.encode(ctx, state, s, &input, sample, None)?.commit()?.wait()?;
-            }
-            state.advance(chunk.len());
-        }
-        Ok(())
-    }
-    fn prefill_chunk_tokens(&self) -> Option<usize> {
-        Some(self.prefill_rows)
-    }
-    fn prefill_until(
-        &self,
-        ctx: &MetalContext,
-        state: &mut State,
-        s: &mut Scratch,
-        tokens: &[u32],
-        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<usize> {
-        ensure!(vision.is_none(), "Mistral 5 Nano supports text only");
-        state.ensure_capacity(ctx, state.pos + tokens.len())?;
-        for (i, chunk) in tokens.chunks(self.prefill_rows).enumerate() {
-            if stop() {
-                return Ok(i * self.prefill_rows);
-            }
-            self.prefill(ctx, state, s, chunk, None)?;
-        }
-        Ok(tokens.len())
-    }
+
     fn prepare_step_inputs(&self, _: &mut State, _: &Scratch, t: u32) -> Result<()> {
         ensure!((t as usize) < VOCAB, "token outside Nano vocabulary");
         Ok(())
     }
+
     fn encode_decode_step<'a>(
         &self,
         ctx: &'a MetalContext,

@@ -16,7 +16,7 @@ use super::model::{MAX_PACK_TOKENS, Scratch};
 use super::tokenizer::EmbeddingTokenizer;
 use super::vision::{MAX_VISION_PATCHES, VisionScratch, VisionTower};
 use crate::gguf::Gguf;
-use crate::glm53::model::Mapped;
+use crate::gguf::Mapped;
 use crate::metal::{Buffer, MetalContext};
 
 /// Loaded `gemma4v` / `gemma4a` projector towers on GPU.

@@ -90,13 +90,14 @@ fn run<M: LanguageModel>(path: &Path, speculative: bool, disk: bool) -> Result<(
         ..Default::default()
     };
     let model = M::load(&ctx, path, &options)?;
+    let capabilities = lily::engine::Capabilities::of(&model, 128, 0);
     if speculative {
-        ensure!(model.max_drafts() >= DRAFTS, "requires a two-token drafter");
+        ensure!(capabilities.draft_tokens >= DRAFTS, "requires a two-token drafter");
     }
     if disk {
-        ensure!(model.persistence_format().is_some(), "missing disk support");
+        ensure!(capabilities.disk, "missing disk support");
     }
-    let chunk = model.prefill_chunk_tokens().context("missing prefill chunk size")?;
+    let chunk = capabilities.prefill_chunk.context("missing prefill chunk size")?;
     ensure!(chunk > 0, "zero prefill chunk size");
     let scratch = model.new_scratch_with_capacity(&ctx, chunk + 128)?;
     let mut engine = Engine { ctx: &ctx, model: &model, scratch };
@@ -104,7 +105,11 @@ fn run<M: LanguageModel>(path: &Path, speculative: bool, disk: bool) -> Result<(
     if speculative {
         engine.rollback()?;
     }
-    engine.session()
+    engine.session()?;
+    if !speculative && capabilities.rotation_bytes.is_some() {
+        engine.rotation()?;
+    }
+    Ok(())
 }
 
 // Keep test data independent of tokenizer files and recorded conversations.
@@ -236,6 +241,70 @@ impl<M: LanguageModel> Engine<'_, M> {
         .wait()?;
         assert_eq!(state.pos(), pos + 1);
         self.output(1)
+    }
+
+    /// Force two sessions to yield after every sampled draw. Require the
+    /// same seeded token stream as uninterrupted decoding for each prompt.
+    fn rotation(&mut self) -> Result<()> {
+        use lily::engine::CountsSlot::{Batch, Engine};
+        let model = self.model;
+        let ctx = self.ctx;
+        model.resize_session_slots(ctx, &mut self.scratch, 2)?;
+        let mut run = |interleave: bool| -> Result<[Vec<u32>; 2]> {
+            let mut states = [model.new_state(ctx, 64)?, model.new_state(ctx, 64)?];
+            let mut tokens = [Vec::new(), Vec::new()];
+            for index in 0..16 {
+                let (id, step) = if interleave {
+                    (index % 2, index / 2)
+                } else {
+                    (index / 8, index % 8)
+                };
+                let state = &mut states[id];
+                let draw = Draw { params: &SAMPLED, step };
+                if step == 0 {
+                    self.scratch.begin_request();
+                    model.prefill(
+                        ctx,
+                        state,
+                        &mut self.scratch,
+                        &prompt(12 + id * 7),
+                        Some(draw),
+                    )?;
+                } else {
+                    if interleave {
+                        model.move_sampler_counts(
+                            ctx,
+                            &mut self.scratch,
+                            Batch(id),
+                            Engine,
+                        )?;
+                    }
+                    lily::engine::submit_decode(
+                        model,
+                        ctx,
+                        state,
+                        &self.scratch,
+                        0,
+                        tokens[id][step - 1],
+                        draw,
+                    )?
+                    .wait()?;
+                }
+                tokens[id]
+                    .push(self.scratch.next_token().to_u32()?[usize::from(step > 0)]);
+                if interleave {
+                    model.move_sampler_counts(
+                        ctx,
+                        &mut self.scratch,
+                        Engine,
+                        Batch(id),
+                    )?;
+                }
+            }
+            Ok(tokens)
+        };
+        assert_eq!(run(false)?, run(true)?, "sampling changed across turns");
+        model.resize_session_slots(ctx, &mut self.scratch, 0)
     }
 
     fn session(&mut self) -> Result<()> {

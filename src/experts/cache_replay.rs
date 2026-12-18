@@ -1446,5 +1446,5 @@ impl Transitions {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/qwen4exp/cache_replay.rs"]
+#[path = "../../tests/unit/experts/cache_replay.rs"]
 mod tests;

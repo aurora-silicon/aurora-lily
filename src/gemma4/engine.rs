@@ -16,15 +16,15 @@ use super::model::{
     check_tokens, wide_verify_ok,
 };
 use crate::engine::{
-    DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
+    CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
     VisionMode, VisionTower,
 };
 use crate::kernels::sample::{
     SamplingParams, VerifyBarriers, VerifySampling, sample_f32, samples,
 };
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
-use crate::qwen4exp::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
-use crate::qwen4exp::expert_cache::{
+use crate::experts::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
+use crate::experts::expert_cache::{
     ExpertCache, ExpertCacheBuilder, ExpertCacheStats,
 };
 use crate::tensor::{DType, Tensor};
@@ -521,10 +521,391 @@ pub(crate) fn served_id_of(name: &str, ple_dim: u64, block_count: u64) -> &'stat
     }
 }
 
-impl LanguageModel for Gemma4Model {
+impl crate::engine::ModelState for Gemma4Model {
     type State = Gemma4State;
     type Scratch = Scratch;
+}
 
+impl crate::engine::MemoryPolicy for Gemma4Model {
+    fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
+        self.expert_cache.as_ref().map(|cache| cache.link().stats())
+    }
+
+    fn expert_cache_slots(&self) -> Option<usize> {
+        self.expert_cache.as_ref().map(ExpertCache::n_slots)
+    }
+
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane_non_vulkan_bytes()
+    }
+
+    fn memory_limit(&self) -> Option<u64> {
+        self.memory_limit
+    }
+
+    fn acquire_reserve(&self) -> Option<u64> {
+        self.acquire_reserve
+    }
+
+    /// The global layers' f16 K and V per token (the sliding-window rings
+    /// are a fixed size).
+    fn bytes_per_token(&self) -> usize {
+        (0..self.cfg.n_kv_layers())
+            .filter(|&il| !self.cfg.swa[il])
+            .map(|il| 2 * (self.cfg.k_cache_width(il) + self.cfg.kv_width(il)))
+            .sum()
+    }
+
+    /// One session's sliding-window rings: the tiers' budgets are well
+    /// below the server's Qwen-sized floor.
+    fn cache_budget_floor(&self) -> Option<usize> {
+        let slots = self.swa_ring_slots;
+        Some(
+            (0..self.cfg.n_kv_layers())
+                .filter(|&il| self.cfg.swa[il])
+                .map(|il| {
+                    2 * slots * (self.cfg.k_cache_width(il) + self.cfg.kv_width(il))
+                })
+                .sum(),
+        )
+    }
+
+    /// The global layers' caches for `capacity` tokens, the rings, and
+    /// `checkpoints` snapshots of the rings' windows.
+    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
+        Some(super::model::session_bytes_with_ring(
+            &self.cfg,
+            capacity,
+            checkpoints,
+            self.swa_ring_slots,
+        ))
+    }
+
+    fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
+        Gemma4Model::weight_buffers(self)
+    }
+
+    fn prefill_chunk_tokens(&self) -> Option<usize> {
+        Some(self.prefill_rows)
+    }
+}
+
+impl crate::engine::Persistence for Gemma4Model {}
+
+impl crate::engine::Prefill for Gemma4Model {
+    fn vision_tower(&self) -> Option<VisionTower> {
+        let mm = self.mmproj.as_ref()?;
+        let vcfg = mm.cfg.vision.as_ref()?;
+        let bytes = mm.weight_buffers().iter().map(|b| b.length()).sum();
+        Some(VisionTower::Loaded { bytes, blocks: vcfg.n_layer })
+    }
+
+    fn audio_tower(&self) -> Option<VisionTower> {
+        let mm = self.mmproj.as_ref()?;
+        let acfg = mm.cfg.audio.as_ref()?;
+        let bytes = if mm.cfg.vision.is_some() {
+            0
+        } else {
+            mm.weight_buffers().iter().map(|b| b.length()).sum()
+        };
+        Some(VisionTower::Loaded { bytes, blocks: acfg.n_layer })
+    }
+
+    fn prefill(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Gemma4State,
+        scratch: &mut Scratch,
+        tokens: &[u32],
+        draw: Option<Draw<'_>>,
+    ) -> Result<()> {
+        self.prefill_chunks(ctx, state, scratch, tokens, draw, &|| false).map(drop)
+    }
+
+    fn prefill_until(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Gemma4State,
+        scratch: &mut Scratch,
+        tokens: &[u32],
+        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        ensure!(vision.is_none(), "Qwen4 vision input is not valid for Gemma 4");
+        self.prefill_chunks(ctx, state, scratch, tokens, None, stop)
+    }
+
+    fn encode_media(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Scratch,
+        media: &[crate::serve::api::PreparedGemma4Media],
+        reused: usize,
+    ) -> Result<Vec<(super::model::MediaSpan, Vec<f32>)>> {
+        use crate::serve::api::Gemma4MediaPayload;
+        let h = self.cfg.hidden;
+        let mut out: Vec<(super::model::MediaSpan, Vec<f32>)> = Vec::new();
+        let mut img_indices: Vec<usize> = Vec::new();
+        let mut img_refs: Vec<&crate::embeddinggemma2::media::VisionInput> = Vec::new();
+        for (idx, item) in media.iter().enumerate() {
+            if !item.spans.iter().any(|s| s.end() > reused) {
+                continue;
+            }
+            if let Gemma4MediaPayload::Image(v) = &item.payload {
+                img_indices.push(idx);
+                img_refs.push(v);
+            }
+        }
+        if !img_refs.is_empty() {
+            let all_embs = self.encode_vision(ctx, scratch, &img_refs)?;
+            let mut off = 0usize;
+            for idx in img_indices {
+                let span = media[idx].spans[0];
+                let len = span.len * h;
+                ensure!(
+                    off + len <= all_embs.len(),
+                    "vision encoder output truncated ({} + {} > {})",
+                    off,
+                    len,
+                    all_embs.len()
+                );
+                out.push((span, all_embs[off..off + len].to_vec()));
+                off += len;
+            }
+        }
+        for item in media {
+            if !item.spans.iter().any(|s| s.end() > reused) {
+                continue;
+            }
+            if let Gemma4MediaPayload::Audio(chunks) = &item.payload {
+                for (chunk, &span) in chunks.iter().zip(&item.spans) {
+                    if span.end() <= reused {
+                        continue;
+                    }
+                    let emb =
+                        self.encode_audio(ctx, scratch, std::slice::from_ref(chunk))?;
+                    ensure!(
+                        emb.len() == span.len * h,
+                        "audio encoder output len {} != {} * {}",
+                        emb.len(),
+                        span.len,
+                        h
+                    );
+                    out.push((span, emb));
+                }
+            }
+        }
+        out.sort_by_key(|(sp, _)| sp.start);
+        Ok(out)
+    }
+
+    fn prefill_until_media(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Gemma4State,
+        scratch: &mut Scratch,
+        tokens: &[u32],
+        media: &[(super::model::MediaSpan, &[f32])],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        ensure!(!tokens.is_empty(), "empty prefill");
+        state.ensure_capacity(ctx, state.pos + tokens.len())?;
+        self.prefill_with_media(ctx, state, scratch, tokens, media, false, None, stop)
+    }
+}
+
+impl crate::engine::Scheduling for Gemma4Model {
+    fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
+        // Draft distributions still live in shared scratch on this backend.
+        if self.memory_limit.is_some()
+            || self.expert_cache.is_some()
+            || self.draft.is_some()
+        {
+            return None;
+        }
+        let capacity = capacity_cap(max_seq)
+            .saturating_mul(2)
+            .max(64)
+            .min(capacity_cap_for(self.context_cap, self.verify_max_rows));
+        usize::try_from(self.session_peak(capacity, checkpoints)).ok()
+    }
+
+    fn resize_session_slots(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Scratch,
+        slots: usize,
+    ) -> Result<()> {
+        crate::engine::scheduling::resize_slots(
+            &mut scratch.session_samplers,
+            slots,
+            || crate::kernels::sample::SamplerScratch::new(ctx, self.cfg.vocab),
+        )
+    }
+
+    fn move_sampler_counts(
+        &self,
+        _ctx: &MetalContext,
+        scratch: &mut Scratch,
+        from: CountsSlot,
+        to: CountsSlot,
+    ) -> Result<()> {
+        crate::engine::scheduling::swap_session_sampler(
+            &mut scratch.sampler,
+            &mut scratch.session_samplers,
+            from,
+            to,
+        )
+    }
+}
+
+impl crate::engine::Speculation for Gemma4Model {
+    fn max_drafts(&self) -> usize {
+        if self.draft.is_some() { self.drafts } else { 0 }
+    }
+
+    fn max_copy_drafts(&self) -> usize {
+        if self.draft.is_some() { self.verify_max_rows.saturating_sub(1) } else { 0 }
+    }
+
+    fn supports_sampled_copy(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    fn set_copy_draft_dists(
+        &self,
+        scratch: &mut Scratch,
+        drafts: &[u32],
+    ) -> Result<()> {
+        let draft = self.draft.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("set_copy_draft_dists without a draft model")
+        })?;
+        let limit = self.verify_max_rows.min(scratch.verify_rows()).saturating_sub(1);
+        ensure!(
+            drafts.len() <= limit,
+            "{} copy drafts exceed verify window {limit}",
+            drafts.len()
+        );
+        draft.write_point_mass_dists(drafts)?;
+        scratch.copy_drafts.clear();
+        scratch.copy_drafts.extend_from_slice(drafts);
+        Ok(())
+    }
+
+    fn draft_initial(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Gemma4State,
+        scratch: &mut Scratch,
+        first: u32,
+        drafts: usize,
+        params: &SamplingParams,
+        step0: usize,
+    ) -> Result<Vec<u32>> {
+        scratch.copy_drafts.clear();
+        self.propose(ctx, state, scratch, first, drafts, params, step0)
+    }
+
+    fn verify<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        state: &mut Gemma4State,
+        scratch: &mut Scratch,
+        pending: u32,
+        drafts: &[u32],
+        params: &SamplingParams,
+        step0: usize,
+        next_drafts: usize,
+    ) -> Result<(Vec<u32>, PendingPass<'a>)> {
+        let copy_drafts = std::mem::take(&mut scratch.copy_drafts);
+        let rows = 1 + drafts.len();
+        let max_rows = self.verify_max_rows.min(scratch.verify_rows());
+        ensure!(rows <= max_rows, "verify of {rows} rows exceeds {max_rows}");
+        ensure!(state.spec.is_none(), "a verify pass is already pending");
+        state.ensure_capacity(ctx, state.pos + rows)?;
+        check_tokens(&[pending], self.cfg.vocab)?;
+        check_tokens(drafts, self.cfg.vocab)?;
+        let tokens: Vec<u32> =
+            std::iter::once(pending).chain(drafts.iter().copied()).collect();
+        scratch.stage_tokens(&tokens)?;
+        let copy_matches = !drafts.is_empty() && drafts == copy_drafts.as_slice();
+        let neural_matches = !drafts.is_empty()
+            && drafts.len() <= state.last_drafts.len()
+            && drafts == &state.last_drafts[..drafts.len()];
+        let use_spec =
+            samples(params) && self.draft.is_some() && (copy_matches || neural_matches);
+        let sc: &Scratch = scratch;
+        self.run_rows(ctx, state, sc, rows, Logits::All, |pass| {
+            VerifySampling {
+                logits: &sc.logits,
+                tokens: &sc.tokens,
+                draws: &sc.draws,
+                sampler: sc.sampler(),
+                params,
+                step0,
+                rows,
+                use_spec,
+                barriers: VerifyBarriers::AfterEachRow,
+            }
+            .encode(ctx, pass, |r| {
+                self.draft.as_ref().expect("draft checked above").draft_dist(r)
+            })
+        })?;
+        let (draws, done) =
+            crate::generate::completed_verification(ctx, &scratch.draws, rows)?;
+        state.spec =
+            Some((state.pos, rows, draws.clone(), next_drafts, *params, step0));
+        state.pos += rows;
+        // The next drafts are drawn in finish_speculation, once the kept
+        // count is known.
+        Ok((draws, done))
+    }
+
+    fn finish_speculation(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Gemma4State,
+        scratch: &mut Scratch,
+        accepted: usize,
+        propose: bool,
+        draft: PendingPass<'_>,
+    ) -> Result<Vec<u32>> {
+        draft.wait()?;
+        let (pos0, rows, draws, next_drafts, params, step0) = state
+            .spec
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
+        let kept = crate::spec_control::kept_rows(accepted, rows)?;
+        // Rows past the accepted ones wrote cache slots that later
+        // positions overwrite before anything reads them.
+        state.pos = pos0 + kept;
+        state.last_drafts.clear();
+        scratch.copy_drafts.clear();
+        // The pass left its last row's hidden in h_last; the draft model's
+        // input is the last kept row's (the GPU is idle on both).
+        if kept < rows {
+            let h = scratch.h_row(accepted, self.cfg.hidden)?;
+            host_copy(&h, &state.h_last, state.h_last.byte_len());
+        }
+        if params.uses_penalties() {
+            scratch.sampler().uncount_rejected(&draws, kept);
+        }
+        if !propose {
+            return Ok(Vec::new());
+        }
+        self.propose(
+            ctx,
+            state,
+            scratch,
+            draws[accepted],
+            next_drafts,
+            &params,
+            step0 + kept,
+        )
+    }
+}
+
+impl LanguageModel for Gemma4Model {
     const MODEL_ID: &'static str = "gemma-4-26b-a4b";
 
     fn served_id(path: &Path) -> &'static str {
@@ -536,14 +917,6 @@ impl LanguageModel for Gemma4Model {
             g.u64("gemma4.embedding_length_per_layer_input").unwrap_or(0),
             g.u64("gemma4.block_count").unwrap_or(0),
         )
-    }
-
-    fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
-        self.expert_cache.as_ref().map(|cache| cache.link().stats())
-    }
-
-    fn expert_cache_slots(&self) -> Option<usize> {
-        self.expert_cache.as_ref().map(ExpertCache::n_slots)
     }
 
     fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
@@ -576,7 +949,7 @@ impl LanguageModel for Gemma4Model {
             let probe_cfg = super::config::Config::from_gguf(&probe_gguf)?;
             if probe_cfg.is_moe() {
                 let store =
-                    crate::qwen4exp::expert_store::GgufExpertStore::open_fused_gate_up(
+                    crate::experts::expert_store::GgufExpertStore::open_fused_gate_up(
                         &probe_gguf,
                         probe_cfg.n_layer,
                         probe_cfg.n_expert,
@@ -880,164 +1253,8 @@ impl LanguageModel for Gemma4Model {
         Ok(model)
     }
 
-    fn extra_resident_bytes(&self) -> usize {
-        self.ane_non_vulkan_bytes()
-    }
-
-    fn max_drafts(&self) -> usize {
-        if self.draft.is_some() { self.drafts } else { 0 }
-    }
-
-    fn max_copy_drafts(&self) -> usize {
-        if self.draft.is_some() { self.verify_max_rows.saturating_sub(1) } else { 0 }
-    }
-
-    fn supports_sampled_copy(&self) -> bool {
-        self.draft.is_some()
-    }
-
-    fn set_copy_draft_dists(
-        &self,
-        scratch: &mut Scratch,
-        drafts: &[u32],
-    ) -> Result<()> {
-        let draft = self.draft.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("set_copy_draft_dists without a draft model")
-        })?;
-        let limit = self.verify_max_rows.min(scratch.verify_rows()).saturating_sub(1);
-        ensure!(
-            drafts.len() <= limit,
-            "{} copy drafts exceed verify window {limit}",
-            drafts.len()
-        );
-        draft.write_point_mass_dists(drafts)?;
-        scratch.copy_drafts.clear();
-        scratch.copy_drafts.extend_from_slice(drafts);
-        Ok(())
-    }
-
-    fn draft_initial(
-        &self,
-        ctx: &MetalContext,
-        state: &mut Gemma4State,
-        scratch: &mut Scratch,
-        first: u32,
-        drafts: usize,
-        params: &SamplingParams,
-        step0: usize,
-    ) -> Result<Vec<u32>> {
-        scratch.copy_drafts.clear();
-        self.propose(ctx, state, scratch, first, drafts, params, step0)
-    }
-
-    fn verify<'a>(
-        &self,
-        ctx: &'a MetalContext,
-        state: &mut Gemma4State,
-        scratch: &mut Scratch,
-        pending: u32,
-        drafts: &[u32],
-        params: &SamplingParams,
-        step0: usize,
-        next_drafts: usize,
-    ) -> Result<(Vec<u32>, PendingPass<'a>)> {
-        let copy_drafts = std::mem::take(&mut scratch.copy_drafts);
-        let rows = 1 + drafts.len();
-        let max_rows = self.verify_max_rows.min(scratch.verify_rows());
-        ensure!(rows <= max_rows, "verify of {rows} rows exceeds {max_rows}");
-        ensure!(state.spec.is_none(), "a verify pass is already pending");
-        state.ensure_capacity(ctx, state.pos + rows)?;
-        check_tokens(&[pending], self.cfg.vocab)?;
-        check_tokens(drafts, self.cfg.vocab)?;
-        let tokens: Vec<u32> =
-            std::iter::once(pending).chain(drafts.iter().copied()).collect();
-        scratch.stage_tokens(&tokens)?;
-        let copy_matches = !drafts.is_empty() && drafts == copy_drafts.as_slice();
-        let neural_matches = !drafts.is_empty()
-            && drafts.len() <= state.last_drafts.len()
-            && drafts == &state.last_drafts[..drafts.len()];
-        let use_spec =
-            samples(params) && self.draft.is_some() && (copy_matches || neural_matches);
-        let sc: &Scratch = scratch;
-        self.run_rows(ctx, state, sc, rows, Logits::All, |pass| {
-            VerifySampling {
-                logits: &sc.logits,
-                tokens: &sc.tokens,
-                draws: &sc.draws,
-                sampler: sc.sampler(),
-                params,
-                step0,
-                rows,
-                use_spec,
-                barriers: VerifyBarriers::AfterEachRow,
-            }
-            .encode(ctx, pass, |r| {
-                self.draft.as_ref().expect("draft checked above").draft_dist(r)
-            })
-        })?;
-        let (draws, done) =
-            crate::generate::completed_verification(ctx, &scratch.draws, rows)?;
-        state.spec =
-            Some((state.pos, rows, draws.clone(), next_drafts, *params, step0));
-        state.pos += rows;
-        // The next drafts are drawn in finish_speculation, once the kept
-        // count is known.
-        Ok((draws, done))
-    }
-
-    fn finish_speculation(
-        &self,
-        ctx: &MetalContext,
-        state: &mut Gemma4State,
-        scratch: &mut Scratch,
-        accepted: usize,
-        propose: bool,
-        draft: PendingPass<'_>,
-    ) -> Result<Vec<u32>> {
-        draft.wait()?;
-        let (pos0, rows, draws, next_drafts, params, step0) = state
-            .spec
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
-        let kept = crate::spec_control::kept_rows(accepted, rows)?;
-        // Rows past the accepted ones wrote cache slots that later
-        // positions overwrite before anything reads them.
-        state.pos = pos0 + kept;
-        state.last_drafts.clear();
-        scratch.copy_drafts.clear();
-        // The pass left its last row's hidden in h_last; the draft model's
-        // input is the last kept row's (the GPU is idle on both).
-        if kept < rows {
-            let h = scratch.h_row(accepted, self.cfg.hidden)?;
-            host_copy(&h, &state.h_last, state.h_last.byte_len());
-        }
-        if params.uses_penalties() {
-            scratch.sampler().uncount_rejected(&draws, kept);
-        }
-        if !propose {
-            return Ok(Vec::new());
-        }
-        self.propose(
-            ctx,
-            state,
-            scratch,
-            draws[accepted],
-            next_drafts,
-            &params,
-            step0 + kept,
-        )
-    }
-
     fn max_position_embeddings(&self) -> usize {
         self.context_cap
-    }
-
-    fn memory_limit(&self) -> Option<u64> {
-        self.memory_limit
-    }
-
-    fn acquire_reserve(&self) -> Option<u64> {
-        self.acquire_reserve
     }
 
     fn eos_token_ids(&self) -> Vec<u32> {
@@ -1046,62 +1263,6 @@ impl LanguageModel for Gemma4Model {
 
     fn vocab_size(&self) -> usize {
         self.cfg.vocab
-    }
-
-    /// The global layers' f16 K and V per token (the sliding-window rings
-    /// are a fixed size).
-    fn bytes_per_token(&self) -> usize {
-        (0..self.cfg.n_kv_layers())
-            .filter(|&il| !self.cfg.swa[il])
-            .map(|il| 2 * (self.cfg.k_cache_width(il) + self.cfg.kv_width(il)))
-            .sum()
-    }
-
-    /// One session's sliding-window rings: the tiers' budgets are well
-    /// below the server's Qwen-sized floor.
-    fn cache_budget_floor(&self) -> Option<usize> {
-        let slots = self.swa_ring_slots;
-        Some(
-            (0..self.cfg.n_kv_layers())
-                .filter(|&il| self.cfg.swa[il])
-                .map(|il| {
-                    2 * slots * (self.cfg.k_cache_width(il) + self.cfg.kv_width(il))
-                })
-                .sum(),
-        )
-    }
-
-    /// The global layers' caches for `capacity` tokens, the rings, and
-    /// `checkpoints` snapshots of the rings' windows.
-    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
-        Some(super::model::session_bytes_with_ring(
-            &self.cfg,
-            capacity,
-            checkpoints,
-            self.swa_ring_slots,
-        ))
-    }
-
-    fn vision_tower(&self) -> Option<VisionTower> {
-        let mm = self.mmproj.as_ref()?;
-        let vcfg = mm.cfg.vision.as_ref()?;
-        let bytes = mm.weight_buffers().iter().map(|b| b.length()).sum();
-        Some(VisionTower::Loaded { bytes, blocks: vcfg.n_layer })
-    }
-
-    fn audio_tower(&self) -> Option<VisionTower> {
-        let mm = self.mmproj.as_ref()?;
-        let acfg = mm.cfg.audio.as_ref()?;
-        let bytes = if mm.cfg.vision.is_some() {
-            0
-        } else {
-            mm.weight_buffers().iter().map(|b| b.length()).sum()
-        };
-        Some(VisionTower::Loaded { bytes, blocks: acfg.n_layer })
-    }
-
-    fn weight_buffers(&self) -> Vec<crate::metal::Buffer> {
-        Gemma4Model::weight_buffers(self)
     }
 
     fn new_state(&self, ctx: &MetalContext, capacity: usize) -> Result<Gemma4State> {
@@ -1118,112 +1279,6 @@ impl LanguageModel for Gemma4Model {
             ctx,
             capacity_cap_for(capacity_tokens.max(1), self.verify_max_rows),
         )
-    }
-
-    fn prefill(
-        &self,
-        ctx: &MetalContext,
-        state: &mut Gemma4State,
-        scratch: &mut Scratch,
-        tokens: &[u32],
-        draw: Option<Draw<'_>>,
-    ) -> Result<()> {
-        self.prefill_chunks(ctx, state, scratch, tokens, draw, &|| false).map(drop)
-    }
-
-    fn prefill_chunk_tokens(&self) -> Option<usize> {
-        Some(self.prefill_rows)
-    }
-
-    fn prefill_until(
-        &self,
-        ctx: &MetalContext,
-        state: &mut Gemma4State,
-        scratch: &mut Scratch,
-        tokens: &[u32],
-        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<usize> {
-        ensure!(vision.is_none(), "Qwen4 vision input is not valid for Gemma 4");
-        self.prefill_chunks(ctx, state, scratch, tokens, None, stop)
-    }
-
-    fn encode_gemma4_media(
-        &self,
-        ctx: &MetalContext,
-        scratch: &mut Scratch,
-        media: &[crate::serve::api::PreparedGemma4Media],
-        reused: usize,
-    ) -> Result<Vec<(super::model::MediaSpan, Vec<f32>)>> {
-        use crate::serve::api::Gemma4MediaPayload;
-        let h = self.cfg.hidden;
-        let mut out: Vec<(super::model::MediaSpan, Vec<f32>)> = Vec::new();
-        let mut img_indices: Vec<usize> = Vec::new();
-        let mut img_refs: Vec<&crate::embeddinggemma2::media::VisionInput> = Vec::new();
-        for (idx, item) in media.iter().enumerate() {
-            if !item.spans.iter().any(|s| s.end() > reused) {
-                continue;
-            }
-            if let Gemma4MediaPayload::Image(v) = &item.payload {
-                img_indices.push(idx);
-                img_refs.push(v);
-            }
-        }
-        if !img_refs.is_empty() {
-            let all_embs = self.encode_vision(ctx, scratch, &img_refs)?;
-            let mut off = 0usize;
-            for idx in img_indices {
-                let span = media[idx].spans[0];
-                let len = span.len * h;
-                ensure!(
-                    off + len <= all_embs.len(),
-                    "vision encoder output truncated ({} + {} > {})",
-                    off,
-                    len,
-                    all_embs.len()
-                );
-                out.push((span, all_embs[off..off + len].to_vec()));
-                off += len;
-            }
-        }
-        for item in media {
-            if !item.spans.iter().any(|s| s.end() > reused) {
-                continue;
-            }
-            if let Gemma4MediaPayload::Audio(chunks) = &item.payload {
-                for (chunk, &span) in chunks.iter().zip(&item.spans) {
-                    if span.end() <= reused {
-                        continue;
-                    }
-                    let emb =
-                        self.encode_audio(ctx, scratch, std::slice::from_ref(chunk))?;
-                    ensure!(
-                        emb.len() == span.len * h,
-                        "audio encoder output len {} != {} * {}",
-                        emb.len(),
-                        span.len,
-                        h
-                    );
-                    out.push((span, emb));
-                }
-            }
-        }
-        out.sort_by_key(|(sp, _)| sp.start);
-        Ok(out)
-    }
-
-    fn prefill_until_media(
-        &self,
-        ctx: &MetalContext,
-        state: &mut Gemma4State,
-        scratch: &mut Scratch,
-        tokens: &[u32],
-        media: &[(super::model::MediaSpan, &[f32])],
-        stop: &dyn Fn() -> bool,
-    ) -> Result<usize> {
-        ensure!(!tokens.is_empty(), "empty prefill");
-        state.ensure_capacity(ctx, state.pos + tokens.len())?;
-        self.prefill_with_media(ctx, state, scratch, tokens, media, false, None, stop)
     }
 
     fn prepare_step_inputs(

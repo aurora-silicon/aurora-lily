@@ -1,5 +1,6 @@
 //! Inkling 2 Mini bring-up, memory-fit, and benchmark CLI (`lily-inkling2`).
 
+use lily::engine::{Prefill, Speculation};
 use std::path::PathBuf;
 use std::time::Instant;
 

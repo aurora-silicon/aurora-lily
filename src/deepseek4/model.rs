@@ -13,7 +13,7 @@ use anyhow::{Result, ensure};
 
 use super::config::Config;
 use crate::gguf::{GgmlType, Gguf};
-use crate::glm53::model::Mapped;
+use crate::gguf::Mapped;
 use crate::kernels::deepseek4::{self as d, CompRows, CompressorGpu, HeadOp};
 use crate::kernels::glm53::{self as k, GemvLayout, QWeight};
 use crate::kernels::projection::{gemv_chunks, gemv_with_chunked, row_chunks};

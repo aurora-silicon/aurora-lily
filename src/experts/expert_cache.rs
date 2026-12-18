@@ -2356,5 +2356,5 @@ fn serve_gguf(
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/qwen4exp/expert_cache.rs"]
+#[path = "../../tests/unit/experts/expert_cache.rs"]
 mod tests;

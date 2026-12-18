@@ -4,7 +4,7 @@
 //! [`Engine::serve_batched`], which serves it and every job that arrives
 //! while anything is active, and returns once the last of them has its
 //! answer. Each active request is a [`Row`]. With GPU row batching a step
-//! over all rows is one pass ([`LanguageModel::decode_rows`]) that shares
+//! over all rows is one pass ([`crate::engine::Scheduling::decode_rows`]) that shares
 //! the weights' reads. With `LILY_SESSION_RR=1` a model without that kernel
 //! can instead opt into rotating bounded turns of the single-session loop,
 //! including between prefill chunks. It never probes a shared GPU step.
@@ -22,7 +22,7 @@
 //! with complete head caches.
 //!
 //! Within a stretch the next step is committed parked behind the current
-//! one ([`LanguageModel::park_rows`]) and released once the current one's
+//! one ([`crate::engine::Scheduling::park_rows`]) and released once the current one's
 //! draws are taken, so the host's round trip between two steps overlaps
 //! the GPU's work instead of following it ([`park_next`] says when). A
 //! stretch returns with nothing in flight, so everything else that needs
@@ -120,46 +120,9 @@ pub(super) fn admits(
     rows == 0 || (rows < max_rows && in_flight.saturating_add(estimate) <= budget)
 }
 
-/// A load either shares GPU passes or rotates sessions. A rotation reserves
-/// the full lifetime cost of each active session, so later cache growth cannot
-/// strand a request already streaming to a client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Schedule {
-    pub(super) max_active: usize,
-    pub(super) rr_reserve: Option<usize>,
-}
+pub(super) use crate::engine::scheduling::Schedule;
 
 impl Schedule {
-    /// Only prepare sampler slots on an explicit opt-in for an unfitted
-    /// model without GPU row batching. The budget may lower this cap.
-    pub(super) fn rr_slots(
-        requested: usize,
-        gpu_rows: usize,
-        opt_in: Option<&str>,
-        single_session_plan: bool,
-    ) -> Option<usize> {
-        (requested > 1 && gpu_rows == 0 && opt_in == Some("1") && !single_session_plan)
-            .then_some(requested.min(super::DEFAULT_MAX_BATCH))
-    }
-
-    pub(super) fn new(
-        requested: usize,
-        gpu_rows: usize,
-        rr_reserve: Option<usize>,
-        budget: usize,
-    ) -> Self {
-        if gpu_rows == 0
-            && let Some(bytes) = rr_reserve.filter(|&b| b > 0)
-        {
-            let max_active =
-                requested.min(super::DEFAULT_MAX_BATCH).min(budget / bytes);
-            if max_active > 1 {
-                return Self { max_active, rr_reserve: Some(bytes) };
-            }
-        }
-        Self { max_active: requested.clamp(1, gpu_rows.max(1)), rr_reserve: None }
-    }
-
     /// Even a single running row gets a bounded turn while a new session
     /// prefills. No admission or unbounded solo decode can interrupt that job.
     fn next(self, rows: usize, held: bool, prefilling: bool) -> Next {

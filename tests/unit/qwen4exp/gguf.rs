@@ -828,7 +828,7 @@ fn regrouped_columns_repacks_kquant_heads_to_q8_0() {
 
 #[test]
 fn memory_limit_is_capped_to_gpu_working_set_with_headroom() {
-    use crate::qwen4exp::model::{GPU_WORKING_SET_HEADROOM, cap_limit_to_working_set};
+    use crate::engine::memory::{GPU_WORKING_SET_HEADROOM, cap_limit_to_working_set};
 
     const GIB: u64 = 1 << 30;
     // 64 GB Linux with default 50% gpu_mem_limit_pct (~32.45 GB working set):
@@ -859,7 +859,7 @@ fn memory_limit_is_capped_to_gpu_working_set_with_headroom() {
 #[test]
 fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
     use crate::qwen4exp::model::auto_gguf_memory_limit;
-    use crate::qwen4exp::weights::parse_aurora_gpu_budget;
+    use crate::engine::memory::parse_aurora_gpu_budget;
 
     const GB: u64 = 1_000_000_000;
     const GIB: u64 = 1 << 30;
@@ -1008,7 +1008,7 @@ fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
 #[test]
 fn aurora_unreclaimable_share_caps_the_load_only_when_the_driver_does() {
     use crate::qwen4exp::model::auto_gguf_memory_limit;
-    use crate::qwen4exp::weights::parse_aurora_gpu_budget;
+    use crate::engine::memory::parse_aurora_gpu_budget;
 
     const MIB: u64 = 1 << 20;
     // `gpu_memory` of a 32 GB M5 MacBook Air on 7.3.0 (2026-12-13).
@@ -1110,8 +1110,8 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
         MoeGroupScratch, SharedAdd, moe_down, moe_gate_up, moe_grouped_sgemm,
         moe_verify_grouped,
     };
-    use crate::qwen4exp::expert_cache::ExpertCache;
-    use crate::qwen4exp::expert_store::{GgufExpertStore, UsageRanking};
+    use crate::experts::expert_cache::ExpertCache;
+    use crate::experts::expert_store::{GgufExpertStore, UsageRanking};
 
     let ctx = MetalContext::new().expect("GPU context");
     let (layers, experts, ff, hidden, used) =

@@ -6,6 +6,7 @@
 //! lily-glm53 generate --model GLM-5.3-Flash-Q2.gguf --tokens ... --n 32
 //! ```
 
+use lily::engine::Speculation;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -726,7 +727,7 @@ fn mtpacc(
             model.forward(&ctx, &mut st, &mut sc, &[t], true)?;
         }
     } else {
-        LanguageModel::prefill(
+        lily::engine::Prefill::prefill(
             &model,
             &ctx,
             &mut st,
@@ -800,7 +801,7 @@ fn mtpacc(
         // raw draft and its probability are read from what the step
         // published, so every position is compared whether or not the
         // gate let the draft through.
-        let proposal = LanguageModel::draft_initial(
+        let proposal = lily::engine::Speculation::draft_initial(
             &model, &ctx, &mut st, &mut sc, seq[j], 1, &greedy, 0,
         )?;
         let draft = sc.mtp_io.to_u32()?[1];
@@ -973,7 +974,7 @@ fn spec_diff(
     let fresh =
         |sc: &mut lily::glm53::model::Scratch| -> Result<lily::glm53::Glm53State> {
             let mut st = LanguageModel::new_state(&model, &ctx, cap)?;
-            LanguageModel::prefill(
+            lily::engine::Prefill::prefill(
                 &model,
                 &ctx,
                 &mut st,
@@ -1261,7 +1262,7 @@ fn spec(
     for run in 0..runs {
         // Plain greedy reference.
         let mut st = LanguageModel::new_state(&model, &ctx, cap)?;
-        LanguageModel::prefill(
+        lily::engine::Prefill::prefill(
             &model,
             &ctx,
             &mut st,
@@ -1295,7 +1296,7 @@ fn spec(
         }
         // Speculative.
         let mut st = LanguageModel::new_state(&model, &ctx, cap)?;
-        LanguageModel::prefill(
+        lily::engine::Prefill::prefill(
             &model,
             &ctx,
             &mut st,

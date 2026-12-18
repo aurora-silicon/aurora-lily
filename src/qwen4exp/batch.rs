@@ -1,5 +1,5 @@
 //! Batched decode across sessions: one decode step over independent rows
-//! (`LanguageModel::decode_rows`, the server's `--max-batch`).
+//! (`crate::engine::Scheduling::decode_rows`, the server's `--max-batch`).
 //!
 //! Row `r` is one session's token at that session's own position. The rows
 //! sit at `r * width` of the batched scratch (`PrefillScratch::rows(m)`, as
@@ -148,7 +148,7 @@ impl Qwen4ExpModel {
         Ok(())
     }
 
-    /// See [`crate::engine::LanguageModel::move_sampler_counts`].
+    /// See [`crate::engine::Scheduling::move_sampler_counts`].
     pub(super) fn move_counts(
         &self,
         ctx: &MetalContext,
@@ -286,7 +286,7 @@ impl Qwen4ExpModel {
         Ok(())
     }
 
-    /// See [`crate::engine::LanguageModel::commit_rows`]. With `timed` the
+    /// See [`crate::engine::Scheduling::commit_rows`]. With `timed` the
     /// step records host marks (a clock read each) and keeps its completed
     /// pass to read the GPU span, which is the only difference in the work
     /// done.
@@ -339,7 +339,7 @@ impl Qwen4ExpModel {
         })
     }
 
-    /// See [`crate::engine::LanguageModel::park_rows`]: the step after
+    /// See [`crate::engine::Scheduling::park_rows`]: the step after
     /// `after`, reading `after`'s draws as its token ids and parked on the
     /// step sync right before the first n-gram gather, exactly where the
     /// single-session parked step waits. Same graph, kernels and order as
@@ -402,7 +402,7 @@ impl Qwen4ExpModel {
         })
     }
 
-    /// See [`crate::engine::LanguageModel::release_rows`]. The step is
+    /// See [`crate::engine::Scheduling::release_rows`]. The step is
     /// released even when staging fails (the error is returned after), so
     /// it never holds the queue.
     pub(super) fn release_session_rows(
@@ -436,7 +436,7 @@ impl Qwen4ExpModel {
         Ok(())
     }
 
-    /// See [`crate::engine::LanguageModel::finish_rows`].
+    /// See [`crate::engine::Scheduling::finish_rows`].
     pub(super) fn finish_session_rows(
         &self,
         s: &Scratch,

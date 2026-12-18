@@ -7,6 +7,7 @@
 //! lily-qwen36 nll --model Qwen3.6-35B-A3B-Q4_K_M.gguf --ids case.txt --split 900
 //! ```
 
+use lily::engine::Speculation;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -411,7 +412,7 @@ fn spec(
     let mut plain_dt = 1.0f64;
     if greedy {
         st.reset();
-        LanguageModel::prefill(
+        lily::engine::Prefill::prefill(
             &model,
             &ctx,
             &mut st,
@@ -444,7 +445,7 @@ fn spec(
     let mut mismatches = 0;
     for run in 0..runs {
         st.reset();
-        LanguageModel::prefill(
+        lily::engine::Prefill::prefill(
             &model,
             &ctx,
             &mut st,

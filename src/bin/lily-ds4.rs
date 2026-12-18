@@ -6,6 +6,7 @@
 //! lily-ds4 generate --model DeepSeek-V4-Flash-....gguf --tokens ... --n 32
 //! ```
 
+use lily::engine::Speculation;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -617,7 +618,7 @@ fn spec(
         // Plain greedy reference.
         let mut st = LanguageModel::new_state(&model, &ctx, ids.len() + n + 16)?;
         let draw = Some(Draw { params: &greedy, step: 0 });
-        LanguageModel::prefill(&model, &ctx, &mut st, &mut sc, &ids, draw)?;
+        lily::engine::Prefill::prefill(&model, &ctx, &mut st, &mut sc, &ids, draw)?;
         let mut plain = vec![sc.next_token.to_u32()?[0]];
         let t = Instant::now();
         while plain.len() < n {
@@ -629,7 +630,7 @@ fn spec(
         // Speculative.
         let mut st = LanguageModel::new_state(&model, &ctx, ids.len() + n + 16)?;
         let draw = Some(Draw { params: &greedy, step: 0 });
-        LanguageModel::prefill(&model, &ctx, &mut st, &mut sc, &ids, draw)?;
+        lily::engine::Prefill::prefill(&model, &ctx, &mut st, &mut sc, &ids, draw)?;
         let mut out = vec![sc.next_token.to_u32()?[0]];
         let t = Instant::now();
         let mut proposals = model.draft_initial(

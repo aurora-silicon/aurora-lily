@@ -44,10 +44,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, ensure};
 use clap::Parser;
 use lily::qwen4exp::config::Qwen4ExpConfig;
-use lily::qwen4exp::expert_cache::{
+use lily::experts::expert_cache::{
     LOAD_THREADS, read_experts, read_pool, run_claimed,
 };
-use lily::qwen4exp::expert_store::{ExpertStore, REGIONS};
+use lily::experts::expert_store::{ExpertStore, REGIONS};
 use lily::safetensors::Checkpoint;
 use serde::Serialize;
 

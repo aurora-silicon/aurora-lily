@@ -12,6 +12,11 @@
 //! for bit (`tests/unit/gguf.rs` pins it to values ds4's and ggml's code
 //! computed).
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod mapped;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use mapped::Mapped;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
