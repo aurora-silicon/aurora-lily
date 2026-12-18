@@ -10,16 +10,15 @@ use super::model::{
     Inkling2Model, Inkling2State, MAX_SEQ, Scratch, capacity_cap, check_tokens,
 };
 use crate::engine::{
-    CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
+    CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi,
+    SnapshotApi,
 };
+use crate::experts::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
+use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheStats};
 use crate::kernels::sample::{
     SamplingParams, sample_f32, sample_f32_dyn, sample_spec_f32,
 };
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
-use crate::experts::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
-use crate::experts::expert_cache::{
-    ExpertCache, ExpertCacheBuilder, ExpertCacheStats,
-};
 use crate::tensor::{DType, Tensor};
 
 /// Public alias for server wiring.
@@ -1236,13 +1235,14 @@ impl LanguageModel for Inkling2Model {
             let g = crate::gguf::Gguf::open(path)?;
             let cfg = super::config::Config::from_gguf(&g)?;
             if cfg.n_expert > 0 {
-                let store = crate::experts::expert_store::GgufExpertStore::open_fused_gate_up(
-                    &g,
-                    cfg.n_phys,
-                    cfg.n_expert,
-                    cfg.ff_expert,
-                    cfg.hidden,
-                )?;
+                let store =
+                    crate::experts::expert_store::GgufExpertStore::open_fused_gate_up(
+                        &g,
+                        cfg.n_phys,
+                        cfg.n_expert,
+                        cfg.ff_expert,
+                        cfg.hidden,
+                    )?;
                 let want_stream = if explicit_slots.is_some() {
                     true
                 } else if let Some(limit) = effective_limit {

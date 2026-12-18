@@ -16,17 +16,15 @@ use super::model::{
     check_tokens, wide_verify_ok,
 };
 use crate::engine::{
-    CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
-    VisionMode, VisionTower,
+    CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi,
+    SnapshotApi, VisionMode, VisionTower,
 };
+use crate::experts::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
+use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheStats};
 use crate::kernels::sample::{
     SamplingParams, VerifyBarriers, VerifySampling, sample_f32, samples,
 };
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
-use crate::experts::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
-use crate::experts::expert_cache::{
-    ExpertCache, ExpertCacheBuilder, ExpertCacheStats,
-};
 use crate::tensor::{DType, Tensor};
 
 /// Copies `src`'s first `bytes` into `dst` through host memory (both

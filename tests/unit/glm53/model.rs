@@ -1,5 +1,5 @@
-use crate::engine::{MemoryPolicy, Prefill, Speculation};
 use super::*;
+use crate::engine::{MemoryPolicy, Prefill, Speculation};
 
 /// A held instance lock refuses the GLM load before the file is opened or
 /// anything mapped: the refusal, not "no such file", for a path that does
@@ -1270,7 +1270,8 @@ fn prefill_until_stops_at_run_boundaries_and_resumes_exactly() {
     };
     let fed = m.prefill_until(&ctx, &mut st, &mut sc, &p, None, &stop).unwrap();
     assert_eq!((fed, st.pos()), (PREFILL_ROWS, PREFILL_ROWS));
-    crate::engine::Prefill::prefill(&m, &ctx, &mut st, &mut sc, &p[fed..], draw()).unwrap();
+    crate::engine::Prefill::prefill(&m, &ctx, &mut st, &mut sc, &p[fed..], draw())
+        .unwrap();
     let resumed = sc.logits_last.to_f32().unwrap();
     let resumed_draw = sc.next_token.to_u32().unwrap()[0];
     let mut whole = LanguageModel::new_state(&m, &ctx, p.len()).unwrap();

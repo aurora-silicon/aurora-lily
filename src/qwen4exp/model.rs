@@ -2161,7 +2161,8 @@ impl Qwen4ExpModel {
                     {
                         file_bytes = file_bytes.saturating_add(meta.len());
                     }
-                    let ram = machine_memory.or_else(crate::engine::memory::physical_memory);
+                    let ram =
+                        machine_memory.or_else(crate::engine::memory::physical_memory);
                     let avail = machine_memory
                         .is_none()
                         .then(crate::engine::memory::available_memory)

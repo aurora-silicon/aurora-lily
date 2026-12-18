@@ -858,8 +858,8 @@ fn memory_limit_is_capped_to_gpu_working_set_with_headroom() {
 /// `LILY_MEMORY_GB` simulations, and leaves 128 GB machines unconstrained.
 #[test]
 fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
-    use crate::qwen4exp::model::auto_gguf_memory_limit;
     use crate::engine::memory::parse_aurora_gpu_budget;
+    use crate::qwen4exp::model::auto_gguf_memory_limit;
 
     const GB: u64 = 1_000_000_000;
     const GIB: u64 = 1 << 30;
@@ -1007,8 +1007,8 @@ fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
 /// limits remain.
 #[test]
 fn aurora_unreclaimable_share_caps_the_load_only_when_the_driver_does() {
-    use crate::qwen4exp::model::auto_gguf_memory_limit;
     use crate::engine::memory::parse_aurora_gpu_budget;
+    use crate::qwen4exp::model::auto_gguf_memory_limit;
 
     const MIB: u64 = 1 << 20;
     // `gpu_memory` of a 32 GB M5 MacBook Air on 7.3.0 (2026-12-13).
@@ -1105,13 +1105,13 @@ fn aurora_unreclaimable_share_caps_the_load_only_when_the_driver_does() {
 fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
     use std::io::Write as _;
 
+    use crate::experts::expert_cache::ExpertCache;
+    use crate::experts::expert_store::{GgufExpertStore, UsageRanking};
     use crate::kernels::moe as moe_k;
     use crate::kernels::qwen_gguf::{
         MoeGroupScratch, SharedAdd, moe_down, moe_gate_up, moe_grouped_sgemm,
         moe_verify_grouped,
     };
-    use crate::experts::expert_cache::ExpertCache;
-    use crate::experts::expert_store::{GgufExpertStore, UsageRanking};
 
     let ctx = MetalContext::new().expect("GPU context");
     let (layers, experts, ff, hidden, used) =

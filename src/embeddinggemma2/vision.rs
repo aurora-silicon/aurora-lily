@@ -6,8 +6,8 @@ use rayon::prelude::*;
 
 use super::media::VisionInput;
 use super::mmproj::{ClipClamp, VisionConfig};
-use crate::gguf::{GgmlType, Gguf};
 use crate::gguf::Mapped;
+use crate::gguf::{GgmlType, Gguf};
 use crate::kernels::embeddinggemma2 as k;
 use crate::kernels::embeddinggemma2_mm as k_mm;
 use crate::kernels::glm53::QWeight;

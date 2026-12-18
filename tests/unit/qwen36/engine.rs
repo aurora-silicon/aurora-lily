@@ -2,9 +2,9 @@
 //! speculative cycle's paths at rest (finish without proposing, snapshots,
 //! prefix forks, the context's last rows) against plain greedy decoding.
 
-use crate::engine::{Persistence, Scheduling, Speculation};
 use super::*;
 use crate::engine::{DecodeStateApi, Draw, LanguageModel, LoadOptions, SnapshotApi};
+use crate::engine::{Persistence, Scheduling, Speculation};
 use crate::kernels::attention::MAX_SEQ;
 use crate::kernels::attention::{KvCache, KvFormat};
 use crate::kernels::projection::row_chunks;
@@ -528,7 +528,8 @@ fn speculation_at_rest_restores_and_forks_like_plain_decoding() {
     let prefill = |st: &mut Qwen36State, sc: &mut Scratch| -> u32 {
         st.reset();
         let d = Draw { params: &greedy, step: 0 };
-        crate::engine::Prefill::prefill(&model, &ctx, st, sc, &prompt, Some(d)).unwrap();
+        crate::engine::Prefill::prefill(&model, &ctx, st, sc, &prompt, Some(d))
+            .unwrap();
         sc.next_token.to_u32().unwrap()[0]
     };
 
@@ -966,7 +967,8 @@ fn dense_wide_verify_restores_each_accepted_prefix() {
     let prefill = |state: &mut Qwen36State, sc: &mut Scratch| {
         state.reset();
         let draw = Draw { params: &greedy, step: 0 };
-        crate::engine::Prefill::prefill(&model, &ctx, state, sc, &prompt, Some(draw)).unwrap();
+        crate::engine::Prefill::prefill(&model, &ctx, state, sc, &prompt, Some(draw))
+            .unwrap();
         sc.next_token.to_u32().unwrap()[0]
     };
     let mut plain = vec![prefill(&mut state, &mut scratch)];

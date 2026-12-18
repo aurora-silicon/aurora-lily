@@ -1,6 +1,6 @@
 //! Check the GPU continuation decision, including stale slots after a stop.
-use crate::engine::{Prefill, Speculation};
 use super::*;
+use crate::engine::{Prefill, Speculation};
 
 #[test]
 fn nano_draft_gate_stops_at_first_miss() {
