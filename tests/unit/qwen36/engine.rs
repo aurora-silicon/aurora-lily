@@ -199,6 +199,194 @@ fn small() -> Config {
     c
 }
 
+#[test]
+fn disk_identity_is_stable_until_the_gguf_is_replaced() -> Result<()> {
+    use crate::gguf::Gguf;
+    let dir = std::env::temp_dir().join(format!("qwen36-id-{}", rand::random::<u64>()));
+    std::fs::create_dir(&dir)?;
+    let path = dir.join("model.gguf");
+    let other = dir.join("replacement.gguf");
+    // Two valid empty GGUFs with identical content. A concurrent replacement
+    // must be detected even when all the sampled bytes still agree.
+    let mut bytes = [0; 32];
+    bytes[..4].copy_from_slice(b"GGUF");
+    bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+    std::fs::write(&path, bytes)?;
+    std::fs::write(&other, bytes)?;
+    let generation = file_generation(&path)?;
+    let g = Gguf::open(&path)?;
+    let id = checkpoint_identity(&g, &generation)?;
+    assert_eq!(id, checkpoint_identity(&g, &file_generation(&path)?)?);
+    std::fs::rename(other, &path)?;
+    assert!(checkpoint_identity(&g, &generation).is_err());
+    assert_ne!(id, checkpoint_identity(&Gguf::open(&path)?, &file_generation(&path)?)?);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn disk_keys_separate_checkpoints_heads_backends_and_layouts() {
+    let cfg = small();
+    let key = disk_format;
+    let bf = KvFormat::Bf16;
+    let base = key(&cfg, bf, "model-gpu", Some("head"), 256);
+    assert_eq!(base, key(&cfg, bf, "model-gpu", Some("head"), 256));
+    let mut reordered = cfg.clone();
+    reordered.recurrent.swap(0, 3);
+    for different in [
+        key(&cfg, bf, "other-gpu", Some("head"), 256),
+        key(&cfg, bf, "model-ane", Some("head"), 256),
+        key(&cfg, bf, "model-gpu", Some("other"), 256),
+        key(&cfg, bf, "model-gpu", None, 256),
+        key(&cfg, KvFormat::Q8, "model-gpu", Some("head"), 256),
+        key(&cfg, bf, "model-gpu", Some("head"), 1024),
+        key(&reordered, bf, "model-gpu", Some("head"), 256),
+    ] {
+        assert_ne!(base, different);
+    }
+}
+
+#[test]
+fn disk_checkpoint_validates_positions_before_reading_tensors() {
+    let read = |words: [u64; 3], mtp| {
+        let bytes = words.map(u64::to_le_bytes).concat();
+        Checkpoint::read(&mut bytes.as_slice(), 16, mtp)
+    };
+    let saved = read([16, 13, 1], true).unwrap();
+    assert_eq!(saved.mtp_pos, Some(12));
+    assert!(saved.draft_vocab.wide(16));
+    assert!(!saved.draft_vocab.wide(200));
+    assert!(read([0, 1, 0], true).is_ok());
+    assert!(read([0, 0, 0], false).is_ok());
+    assert!(read([17, 0, 0], false).is_err());
+    assert!(read([16, 0, 0], true).is_err());
+    assert!(read([16, 1, 0], false).is_err());
+    assert!(read([16, 18, 0], true).is_err());
+    assert!(read([16, 17, 17], true).is_err());
+    assert!(read([u64::MAX, 1, 0], true).is_err());
+}
+
+#[test]
+fn disk_prefix_restores_each_head_and_scale_at_the_readers_stride() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let mut cfg = small();
+    cfg.recurrent[0] = false;
+    let written = 19;
+    for format in [KvFormat::Bf16, KvFormat::Q8] {
+        for mtp in [false, true] {
+            let mut src = Qwen36State::new(&ctx, &cfg, format, 24, 32, mtp)?;
+            src.pos = written;
+            if let Some(head) = &mut src.mtp {
+                head.pos = written;
+            }
+            let mut expected = Vec::new();
+            for (i, cache) in caches(&src).into_iter().enumerate() {
+                for (part, t) in cache.tensors().enumerate() {
+                    let row = t.shape()[2] * t.dtype().size();
+                    let mut data = vec![0; t.byte_len()];
+                    for (j, chunk) in data.chunks_exact_mut(row).enumerate() {
+                        chunk.fill((i * 31 + part * 17 + j) as u8);
+                        if j % src.capacity < written {
+                            expected.extend_from_slice(chunk);
+                        }
+                    }
+                    t.write_bytes(&data)?;
+                }
+            }
+            let mut bytes = Vec::new();
+            src.write_prefix(written, &mut bytes)?;
+            assert_eq!(bytes, expected);
+            assert!(src.prefix_layout(written + 1).is_err());
+            for tokens in [0, 1, 5, written] {
+                let mut dst = Qwen36State::new(&ctx, &cfg, format, 4, 32, mtp)?;
+                dst.read_prefix(&ctx, written, tokens, &mut bytes.as_slice())?;
+                if tokens < written {
+                    assert!(dst.capacity < written);
+                }
+                for (s, d) in caches(&src).into_iter().zip(caches(&dst)) {
+                    for (s, d) in s.tensors().zip(d.tensors()) {
+                        let row = s.shape()[2] * s.dtype().size();
+                        for h in 0..cfg.n_head_kv {
+                            let from = h * src.capacity * row;
+                            let to = h * dst.capacity * row;
+                            assert_eq!(
+                                &s.contents()[from..from + tokens * row],
+                                &d.contents()[to..to + tokens * row]
+                            );
+                        }
+                    }
+                }
+            }
+            let mut dst = Qwen36State::new(&ctx, &cfg, format, 4, 8, mtp)?;
+            let mut read =
+                |n, mut data: &[u8]| dst.read_prefix(&ctx, written, n, &mut data);
+            assert!(read(5, &bytes[..1]).is_err());
+            assert!(read(5, &bytes[..bytes.len() - 1]).is_err());
+            assert!(read(written + 1, &bytes).is_err());
+            bytes.push(0);
+            assert!(read(5, &bytes).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn disk_snapshot_matches_live_bytes_and_restores_recurrent_state() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let cfg = small();
+    for mtp in [false, true] {
+        let state = || Qwen36State::new(&ctx, &cfg, KvFormat::Bf16, 12, 16, mtp);
+        let mut src = state()?;
+        src.pos = 10;
+        if let Some(head) = &mut src.mtp {
+            head.pos = 8;
+        }
+        src.draft_vocab.note(3, &[200_000]);
+        for (i, t) in recurrent(&src).into_iter().enumerate() {
+            t.write_bytes(&vec![(i + 1) as u8; t.byte_len()])?;
+        }
+        let snap = src.snapshot(&ctx)?;
+        let mut bytes = Vec::new();
+        snap.write_to(&mut bytes)?;
+        assert_eq!(bytes.len(), 24 + snap.bytes());
+        let live = src.live_layout()?;
+        let taken = snap.layout()?;
+        // SAFETY: both owners stay alive and no GPU work is pending.
+        assert!(unsafe { crate::engine::layouts_equal(&live, &taken) });
+        let read =
+            |mut data: &[u8]| Qwen36Snapshot::read(&ctx, &cfg, 16, mtp, &mut data);
+        let saved = read(&bytes)?;
+        let mut dst = state()?;
+        dst.restore(&ctx, &saved)?;
+        assert_eq!(dst.pos, src.pos);
+        assert_eq!(dst.draft_vocab, src.draft_vocab);
+        assert_eq!(dst.mtp.as_ref().map(|m| m.pos), mtp.then_some(8));
+        for (a, b) in recurrent(&src).into_iter().zip(recurrent(&dst)) {
+            assert_eq!(a.contents(), b.contents());
+        }
+        assert!(read(&bytes[..bytes.len() - 1]).is_err());
+        bytes.push(0);
+        assert!(read(&bytes).is_err());
+        let mut wrong = Qwen36State::new(&ctx, &cfg, KvFormat::Bf16, 12, 16, !mtp)?;
+        assert!(wrong.restore(&ctx, &saved).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn disk_tier_refuses_dflash_rings_but_resident_snapshots_keep_them() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let mut st = Qwen36State::new(&ctx, &small(), KvFormat::Bf16, 8, 8, false)?;
+    st.dflash2 = Some(crate::engine::tests::draft_ring(&ctx, 1));
+    let snap = st.snapshot(&ctx)?;
+    assert!(snap.layout().is_err());
+    assert!(st.live_layout().is_err());
+    assert!(st.prefix_layout(0).is_err());
+    assert!(st.read_prefix(&ctx, 0, 0, &mut std::io::empty()).is_err());
+    st.restore(&ctx, &snap)?;
+    Ok(())
+}
+
 /// Row `row` of head 0 of a cache, as bytes.
 fn cache_row(c: &KvCache, row: usize) -> Vec<u8> {
     let (_, _, d) = c.kv().shape();
@@ -390,6 +578,23 @@ fn speculation_at_rest_restores_and_forks_like_plain_decoding() {
     fork.restore(&ctx, &snap).unwrap();
     let c3 = go(&mut fork, &mut sc);
     assert_eq!(c1.proposals, c3.proposals, "proposals in the fork");
+    // A disk fork takes the old checkpoint from the longer live prefix.
+    if model.dflash2.is_none() {
+        assert!(model.persistence_format().is_some());
+        let mut prefix = Vec::new();
+        let mut checkpoint = Vec::new();
+        st.write_prefix(st.pos, &mut prefix).unwrap();
+        snap.write_to(&mut checkpoint).unwrap();
+        let saved = model.read_snapshot(&ctx, &mut checkpoint.as_slice()).unwrap();
+        let mut disk = LanguageModel::new_state(&model, &ctx, 64).unwrap();
+        disk.read_prefix(&ctx, st.pos, at_rest, &mut prefix.as_slice()).unwrap();
+        disk.restore(&ctx, &saved).unwrap();
+        let resumed = go(&mut disk, &mut sc);
+        assert_eq!(c1.proposals, resumed.proposals, "disk fork proposals");
+        assert_eq!(c1.tokens, resumed.tokens, "disk fork tokens");
+    } else {
+        assert!(model.persistence_format().is_none());
+    }
     agree(&rest(c1), "after the snapshot");
     agree(&rest(c2), "after the restore");
     agree(&rest(c3), "in the fork");

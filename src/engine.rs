@@ -3,6 +3,7 @@
 //! scratch types; `serve::run` picks the implementation from the checkpoint's
 //! `model_type`.
 
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::Result;
@@ -56,6 +57,73 @@ impl Segment {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// One walk over the model's per-token stores serves both directions of
+/// the disk tier. A reader may have much less capacity than the writer.
+/// Only the retained rows need to fit in memory, while the tail must come
+/// from the original file geometry even for the very last region.
+pub struct PrefixVisitor<'a> {
+    target: PrefixTarget<'a>,
+}
+
+enum PrefixTarget<'a> {
+    Layout(&'a mut Vec<Segment>),
+    Read(&'a mut dyn Read),
+}
+
+impl PrefixVisitor<'_> {
+    /// Visit `rows` contiguous rows of `width` elements starting at row
+    /// `first` in the local tensor. The file has another `skip` rows of
+    /// this region before the next head or store.
+    pub fn rows(
+        &mut self,
+        store: &Tensor,
+        first: usize,
+        rows: usize,
+        skip: usize,
+        width: usize,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            width > 0
+                && first
+                    .checked_add(rows)
+                    .is_some_and(|end| end <= store.numel() / width),
+            "prefix region exceeds its tensor"
+        );
+        let view = store.view(first * width, &[rows, width])?;
+        match &mut self.target {
+            PrefixTarget::Layout(out) => {
+                anyhow::ensure!(skip == 0, "a prefix writer cannot skip rows");
+                out.push(Segment::tensor(&view));
+            }
+            PrefixTarget::Read(r) => {
+                view.fill_from(*r)?;
+                if skip != 0 {
+                    let tail = skip
+                        .checked_mul(width)
+                        .and_then(|n| n.checked_mul(store.dtype().size()))
+                        .ok_or_else(|| anyhow::anyhow!("prefix tail size overflow"))?
+                        as u64;
+                    let skipped =
+                        std::io::copy(&mut r.take(tail), &mut std::io::sink())?;
+                    anyhow::ensure!(
+                        skipped == tail,
+                        "prefix file ends {} bytes early",
+                        tail - skipped
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A length mismatch can shift every region after the first wrong one.
+/// Check the end of a complete file, including a partial prefix's last skip.
+pub(crate) fn expect_layout_end(r: &mut dyn Read, kind: &str) -> Result<()> {
+    anyhow::ensure!(r.read(&mut [0])? == 0, "{kind} layout holds bytes past its end");
+    Ok(())
 }
 
 /// Bytes a layout writes, total.
@@ -242,12 +310,28 @@ pub trait DecodeStateApi: Sized {
         tokens: usize,
     ) -> Result<()>;
 
+    /// Visit each per-token store in persistence order, using `tokens` for
+    /// local rows and `written` for the file's rows. Writers pass equal
+    /// counts. The GPU must be idle on the state's buffers.
+    fn visit_prefix(
+        &self,
+        tokens: usize,
+        written: usize,
+        visitor: &mut PrefixVisitor<'_>,
+    ) -> Result<()> {
+        let _ = (tokens, written, visitor);
+        anyhow::bail!("this model does not persist sessions")
+    }
+
     /// The first `tokens` entries of every per-token cache as a layout, in
-    /// the order [`Self::read_prefix`] expects; the host ranges point into
+    /// the order [`Self::read_prefix`] expects. The host ranges point into
     /// this state's buffers.
     fn prefix_layout(&self, tokens: usize) -> Result<Vec<Segment>> {
-        let _ = tokens;
-        anyhow::bail!("this model does not persist sessions")
+        anyhow::ensure!(tokens <= self.pos(), "prefix exceeds live state");
+        let mut out = Vec::new();
+        let mut visitor = PrefixVisitor { target: PrefixTarget::Layout(&mut out) };
+        self.visit_prefix(tokens, tokens, &mut visitor)?;
+        Ok(out)
     }
 
     /// The recurrent state at the current position as a layout, exactly the
@@ -280,8 +364,14 @@ pub trait DecodeStateApi: Sized {
         tokens: usize,
         r: &mut dyn std::io::Read,
     ) -> Result<()> {
-        let _ = (ctx, written, tokens, r);
-        anyhow::bail!("this model does not persist sessions")
+        anyhow::ensure!(
+            tokens <= written,
+            "prefix of {tokens} tokens from a layout of {written}"
+        );
+        self.ensure_capacity(ctx, tokens)?;
+        let mut visitor = PrefixVisitor { target: PrefixTarget::Read(r) };
+        self.visit_prefix(tokens, written, &mut visitor)?;
+        expect_layout_end(r, "prefix")
     }
 }
 
@@ -1294,4 +1384,4 @@ pub trait LanguageModel: Sized {
 
 #[cfg(test)]
 #[path = "../tests/unit/engine.rs"]
-mod tests;
+pub(crate) mod tests;

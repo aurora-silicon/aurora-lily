@@ -17,8 +17,8 @@ use std::rc::Rc;
 
 use crate::engine::{
     BatchRow, CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions,
-    RowsInFlight, RowsStepTiming, ScratchApi, Segment, SnapshotApi, VisionMode,
-    VisionTower,
+    PrefixVisitor, RowsInFlight, RowsStepTiming, ScratchApi, Segment, SnapshotApi,
+    VisionMode, VisionTower,
 };
 use crate::kernels::attention::{
     Kv, KvCache, KvFormat, MAX_SEQ, k_norm_rope_scatter_decode, kv_dequant_q8,
@@ -671,17 +671,14 @@ fn attn_prefix_plan(
     Ok(out)
 }
 
-/// Visits an attention layer's cache regions holding the first `tokens`
-/// entries ([`attn_prefix_plan`] has the order and what `written` means):
-/// `f` gets each region's view of its rows and the bytes the layout holds
-/// after them for that region, so a reader of a shorter prefix can skip
-/// them. Writers pass `written == tokens` and get zero.
+/// The plan fixes the file order and the indexer's block rounding. The
+/// visitor handles byte lengths and the tails of partially restored regions.
 fn attn_prefix_regions(
     lstate: &LayerState,
     tokens: usize,
     written: usize,
     ratio: usize,
-    f: &mut dyn FnMut(&Tensor, usize) -> Result<()>,
+    visitor: &mut PrefixVisitor<'_>,
 ) -> Result<()> {
     let LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys } = lstate else {
         return Ok(());
@@ -718,10 +715,7 @@ fn attn_prefix_regions(
             AttnStore::BlkKeys => blk_keys,
         };
         let width = store.shape()[store.shape().len() - 1];
-        f(
-            &store.view(region.first * width, &[region.rows, width])?,
-            region.skip * width * store.dtype().size(),
-        )?;
+        visitor.rows(store, region.first, region.rows, region.skip, width)?;
     }
     Ok(())
 }
@@ -10713,33 +10707,27 @@ impl DecodeStateApi for DecodeState {
             (None, None) => {}
             _ => anyhow::bail!("draft-head state mismatch between sessions"),
         }
-        ctx.blit_copy(&copies)?;
-        match (&mut self.dflash2, &from.dflash2) {
-            (Some(dst), Some(src)) => dst.copy_from(ctx, src)?,
-            (None, None) => {}
-            _ => anyhow::bail!("DFlash2 state mismatch between sessions"),
-        }
-        if let (Some(dst), Some(src)) = (&self.hybrid, &from.hybrid) {
-            dst.set_mtp_valid(src.mtp_valid());
-        }
-        Ok(())
+        // The fork restores the checkpoint's DFlash2 rings and hybrid
+        // validity immediately afterwards. The source's live rings can
+        // already be many tokens past that checkpoint.
+        ensure!(
+            self.dflash2.is_some() == from.dflash2.is_some(),
+            "DFlash2 state mismatch between sessions"
+        );
+        ctx.blit_copy(&copies)
     }
 
-    fn prefix_layout(&self, tokens: usize) -> Result<Vec<Segment>> {
-        ensure!(
-            tokens <= self.pos,
-            "state has fed {} tokens, {tokens} requested",
-            self.pos
-        );
-        let mut out = Vec::new();
-        let mut sink = |t: &Tensor, _: usize| {
-            out.push(Segment::tensor(t));
-            Ok(())
-        };
+    fn visit_prefix(
+        &self,
+        tokens: usize,
+        written: usize,
+        visitor: &mut PrefixVisitor<'_>,
+    ) -> Result<()> {
+        ensure!(written <= MAX_SEQ, "invalid Qwen4 prefix length");
         for lstate in self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)) {
-            attn_prefix_regions(lstate, tokens, tokens, self.ratio, &mut sink)?;
+            attn_prefix_regions(lstate, tokens, written, self.ratio, visitor)?;
         }
-        Ok(out)
+        Ok(())
     }
 
     fn live_layout(&self) -> Result<Vec<Segment>> {
@@ -10760,52 +10748,6 @@ impl DecodeStateApi for DecodeState {
             self.ple.as_ref().map(|p| (p.hist, &p.conv_windows[slot])),
             self.mtp.as_ref().map(|m| &m.hidden),
         ))
-    }
-
-    /// Reads a `tokens`-token prefix out of a layout written for `written`
-    /// tokens. Each region's rows past `tokens` are skipped, not stopped at:
-    /// the regions follow one another, so stopping early would read the next
-    /// head's rows as this one's (a checkpoint hit inside a longer disk entry
-    /// once did exactly that). The layout must end exactly where the last
-    /// region's skip does: a reader whose idea of the layout's lengths is off
-    /// reads every region after the first wrong one from the wrong offset,
-    /// and the bytes left over (or missing) are the only trace of it.
-    fn read_prefix(
-        &mut self,
-        ctx: &MetalContext,
-        written: usize,
-        tokens: usize,
-        r: &mut dyn std::io::Read,
-    ) -> Result<()> {
-        ensure!(
-            tokens <= written,
-            "prefix of {tokens} tokens from a layout of {written}"
-        );
-        self.ensure_capacity(ctx, tokens)?;
-        let mut source = |t: &Tensor, tail: usize| {
-            t.fill_from(r)?;
-            if tail > 0 {
-                let skipped = std::io::copy(
-                    &mut std::io::Read::take(&mut *r, tail as u64),
-                    &mut std::io::sink(),
-                )?;
-                ensure!(
-                    skipped == tail as u64,
-                    "prefix file ends {} bytes early",
-                    tail as u64 - skipped
-                );
-            }
-            Ok(())
-        };
-        for lstate in self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)) {
-            attn_prefix_regions(lstate, tokens, written, self.ratio, &mut source)?;
-        }
-        let past_end = std::io::Read::bytes(&mut *r).next().transpose()?;
-        ensure!(
-            past_end.is_none(),
-            "prefix layout for {written} tokens holds bytes past its end"
-        );
-        Ok(())
     }
 }
 
@@ -11117,6 +11059,7 @@ impl LanguageModel for Qwen4ExpModel {
         let mut pos = [0u8; 8];
         r.read_exact(&mut pos)?;
         let pos = usize::try_from(u64::from_le_bytes(pos))?;
+        ensure!(pos <= MAX_SEQ, "invalid Qwen4 snapshot position");
         let heads = cfg.linear_num_value_heads;
         let c = cfg.gdn_conv_channels();
         let kd = cfg.linear_conv_kernel_dim;
@@ -11162,6 +11105,7 @@ impl LanguageModel for Qwen4ExpModel {
             }
             None => None,
         };
+        crate::engine::expect_layout_end(r, "snapshot")?;
         let draft_vocab = super::spec::DraftVocab::after_disk_restore(pos);
         Ok(Snapshot {
             pos,

@@ -1,6 +1,7 @@
 //! Qwen3.6 behind the engine's [`LanguageModel`] interface: what the server
 //! and the bench drive. One session at a time, no batching across sessions.
 
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Result, ensure};
@@ -9,15 +10,16 @@ use super::model::{
     LayerState, Logits, PREFILL_ROWS_LIMITED, Qwen36Model, Qwen36State, Scratch,
 };
 use crate::engine::{
-    DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
+    DecodeStateApi, Draw, LanguageModel, LoadOptions, PrefixVisitor,
+    ScratchApi, Segment, SnapshotApi,
 };
-use crate::kernels::attention::KvCache;
+use crate::kernels::attention::{KvCache, KvFormat, MAX_SEQ};
 use crate::kernels::sample::{
     SamplingParams, VerifyBarriers, VerifySampling, sample_f32, samples,
 };
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::qwen4exp::spec::DraftVocab;
-use crate::tensor::Tensor;
+use crate::tensor::{DType, Tensor};
 
 /// Copies `src`'s first `bytes` into `dst` through host memory (both
 /// shared-storage, the GPU idle on them).
@@ -85,23 +87,157 @@ pub(crate) fn mtp_pairs(
     (want.min(room), propose && want <= room)
 }
 
+/// Record the generation before opening the GGUF. A replacement or an
+/// edit between sampled weight blocks invalidates the disk cache too.
+pub(super) fn file_generation(path: &Path) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path)?;
+    Ok(format!("{}-{}-{}-{}", m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+}
+
+/// The mapping, ANE load and GGUF sampling open the file independently.
+/// Never tag the old mapping with the identity of a later replacement.
+pub(super) fn checkpoint_identity(
+    g: &crate::gguf::Gguf,
+    generation: &str,
+) -> Result<String> {
+    let id = crate::qwen4exp::gguf::gguf_identity(g, None, None)?;
+    ensure!(
+        file_generation(&g.path)? == generation,
+        "checkpoint {} changed during load",
+        g.path.display()
+    );
+    Ok(format!("{id}-{generation}"))
+}
+
+/// Hash the full key so the directory name stays bounded even when the
+/// prefill policy describes the placement of hundreds of layers.
+fn disk_format(
+    cfg: &super::Config,
+    kv: KvFormat,
+    checkpoint: &str,
+    mtp: Option<&str>,
+    prefill_rows: usize,
+) -> String {
+    let identity = format!(
+        "{checkpoint};os={};mtp={};rows={prefill_rows};kv={}x{};hidden={};gdn={}x{}x{};layers={:?}",
+        std::env::consts::OS,
+        mtp.unwrap_or("none"),
+        cfg.n_head_kv,
+        cfg.head_dim,
+        cfg.hidden,
+        cfg.gdn_k_heads,
+        cfg.gdn_v_heads,
+        cfg.gdn_dim,
+        cfg.recurrent,
+    );
+    let hash = crate::sha256::hex(&crate::sha256::sha256(identity.as_bytes()));
+    format!("qwen36-v1-{}-{}-{hash}", cfg.arch, kv.name())
+}
+
+/// The three little-endian words ahead of the recurrent tensors. Plain
+/// decode can leave MTP behind the trunk. A zero marks an absent head,
+/// otherwise the word is its next row plus one. Draft history likewise
+/// distinguishes a wide token at position zero from no wide token.
+#[derive(Clone, Copy)]
+struct Checkpoint {
+    pos: usize,
+    mtp_pos: Option<usize>,
+    draft_vocab: DraftVocab,
+}
+
+impl Checkpoint {
+    fn of(state: &Qwen36State) -> Self {
+        Self {
+            pos: state.pos,
+            mtp_pos: state.mtp.as_ref().map(|m| m.pos.min(state.pos)),
+            draft_vocab: state.draft_vocab.at(state.pos),
+        }
+    }
+
+    fn layout<'a>(self, tensors: impl IntoIterator<Item = &'a Tensor>) -> Vec<Segment> {
+        let mut header = Vec::with_capacity(24);
+        for word in [
+            self.pos,
+            self.mtp_pos.map_or(0, |p| p + 1),
+            self.draft_vocab.disk_position(),
+        ] {
+            header.extend_from_slice(&(word as u64).to_le_bytes());
+        }
+        let mut out = vec![Segment::Bytes(header)];
+        out.extend(tensors.into_iter().map(Segment::tensor));
+        out
+    }
+
+    fn read(r: &mut dyn Read, max: usize, mtp: bool) -> Result<Self> {
+        let mut word = || -> Result<usize> {
+            let mut bytes = [0; 8];
+            r.read_exact(&mut bytes)?;
+            Ok(usize::try_from(u64::from_le_bytes(bytes))?)
+        };
+        let pos = word()?;
+        ensure!(pos <= max, "Qwen3.6 snapshot past capacity");
+        let mtp_pos = word()?.checked_sub(1);
+        ensure!(mtp_pos.is_some() == mtp, "Qwen3.6 snapshot MTP mismatch");
+        ensure!(mtp_pos.is_none_or(|p| p <= pos), "MTP past the checkpoint");
+        let draft_vocab = DraftVocab::from_disk_position(pos, word()?)?;
+        Ok(Self { pos, mtp_pos, draft_vocab })
+    }
+}
+
 /// The recurrent part of a state: the GDN conv windows and states (plus any
 /// DFlash / DFlash2 KV rings).
 pub struct Qwen36Snapshot {
-    pos: usize,
+    checkpoint: Checkpoint,
     tensors: Vec<Tensor>,
-    draft_vocab: DraftVocab,
     dflash2: Option<crate::dflash2::DFlash2Snapshot>,
 }
 
 impl SnapshotApi for Qwen36Snapshot {
     fn pos(&self) -> usize {
-        self.pos
+        self.checkpoint.pos
+    }
+
+    fn layout(&self) -> Result<Vec<Segment>> {
+        ensure!(self.dflash2.is_none(), "DFlash2 sessions cannot be persisted");
+        Ok(self.checkpoint.layout(&self.tensors))
     }
 
     fn bytes(&self) -> usize {
         self.tensors.iter().map(Tensor::byte_len).sum::<usize>()
             + self.dflash2.as_ref().map_or(0, |d| d.bytes())
+    }
+}
+
+impl Qwen36Snapshot {
+    /// Derive every allocation from the validated model. The input supplies
+    /// only bounded positions and data in the order of [`recurrent`].
+    fn read(
+        ctx: &MetalContext,
+        cfg: &super::Config,
+        max: usize,
+        mtp: bool,
+        r: &mut dyn Read,
+    ) -> Result<Self> {
+        let checkpoint = Checkpoint::read(r, max, mtp)?;
+        let mut tensors = Vec::new();
+        let mut read = |len| -> Result<()> {
+            let t = Tensor::uninit(ctx, &[len], DType::F32)?;
+            t.fill_from(r)?;
+            tensors.push(t);
+            Ok(())
+        };
+        for &gdn in &cfg.recurrent {
+            if gdn {
+                read(3 * cfg.gdn_qkv())?;
+                read(cfg.gdn_v_heads * cfg.gdn_dim * cfg.gdn_dim)?;
+            }
+        }
+        if mtp {
+            read(cfg.hidden)?;
+        }
+        crate::engine::expect_layout_end(r, "snapshot")?;
+        Ok(Self { checkpoint, tensors, dflash2: None })
     }
 }
 
@@ -218,23 +354,69 @@ impl DecodeStateApi for Qwen36State {
             + self.dflash2.as_ref().map_or(0, |d| d.bytes())
     }
 
+    fn visit_prefix(
+        &self,
+        tokens: usize,
+        written: usize,
+        visitor: &mut PrefixVisitor<'_>,
+    ) -> Result<()> {
+        ensure!(self.dflash2.is_none(), "DFlash2 sessions cannot be persisted");
+        ensure!(written <= MAX_SEQ, "invalid Qwen3.6 prefix length");
+        // K then V per attention layer, MTP last. Each store holds values
+        // followed by optional scales, with one contiguous region per head.
+        for cache in caches(self) {
+            for store in cache.tensors() {
+                let [heads, capacity, width] = *store.shape() else {
+                    anyhow::bail!("invalid Qwen3.6 cache shape");
+                };
+                ensure!(tokens <= capacity, "Qwen3.6 prefix past capacity");
+                for head in 0..heads {
+                    visitor.rows(
+                        store,
+                        head * capacity,
+                        tokens,
+                        written - tokens,
+                        width,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn live_layout(&self) -> Result<Vec<Segment>> {
+        ensure!(self.dflash2.is_none(), "DFlash2 sessions cannot be persisted");
+        ensure!(self.spec.is_none(), "a speculative step is still pending");
+        Ok(Checkpoint::of(self).layout(recurrent(self)))
+    }
+
     fn snapshot(&self, ctx: &MetalContext) -> Result<Qwen36Snapshot> {
+        ensure!(self.spec.is_none(), "snapshot while a speculative step is pending");
         let tensors = recurrent(self)
             .into_iter()
             .map(|t| clone_tensor(ctx, t))
             .collect::<Result<_>>()?;
         let dflash2 = self.dflash2.as_ref().map(|d| d.snapshot(ctx)).transpose()?;
-        Ok(Qwen36Snapshot {
-            pos: self.pos,
-            tensors,
-            draft_vocab: self.draft_vocab.at(self.pos),
-            dflash2,
-        })
+        Ok(Qwen36Snapshot { checkpoint: Checkpoint::of(self), tensors, dflash2 })
     }
 
     fn restore(&mut self, ctx: &MetalContext, snapshot: &Qwen36Snapshot) -> Result<()> {
-        ensure!(snapshot.pos <= self.capacity, "snapshot past the state's capacity");
-        for (dst, src) in recurrent(self).into_iter().zip(&snapshot.tensors) {
+        let checkpoint = snapshot.checkpoint;
+        ensure!(checkpoint.pos <= self.capacity, "snapshot past the state's capacity");
+        ensure!(
+            self.mtp.is_some() == checkpoint.mtp_pos.is_some()
+                && self.dflash2.is_some() == snapshot.dflash2.is_some(),
+            "Qwen3.6 snapshot drafter mismatch"
+        );
+        let live = recurrent(self);
+        ensure!(
+            live.len() == snapshot.tensors.len()
+                && live.iter().zip(&snapshot.tensors).all(|(dst, src)| {
+                    dst.shape() == src.shape() && dst.dtype() == src.dtype()
+                }),
+            "Qwen3.6 snapshot layout mismatch"
+        );
+        for (dst, src) in live.into_iter().zip(&snapshot.tensors) {
             host_copy(src, dst, src.byte_len());
         }
         if let (Some(dst), Some(snap)) = (&mut self.dflash2, &snapshot.dflash2) {
@@ -243,11 +425,11 @@ impl DecodeStateApi for Qwen36State {
         if let Some(h) = &mut self.hybrid {
             h.reset_for_generation();
         }
-        self.pos = snapshot.pos;
-        if let Some(m) = &mut self.mtp {
-            m.pos = snapshot.pos;
+        self.pos = checkpoint.pos;
+        if let (Some(m), Some(pos)) = (&mut self.mtp, checkpoint.mtp_pos) {
+            m.pos = pos;
         }
-        self.draft_vocab = snapshot.draft_vocab;
+        self.draft_vocab = checkpoint.draft_vocab;
         self.last_mtp_drafts.clear();
         self.last_draft_dflash2 = self.dflash2.is_some();
         self.last_verified_dflash2 = self.dflash2.is_some();
@@ -1232,6 +1414,33 @@ impl LanguageModel for Qwen36Model {
 
     fn extra_resident_bytes(&self) -> usize {
         self.ane_non_vulkan_bytes()
+    }
+
+    fn persistence_format(&self) -> Option<String> {
+        self.dflash2.is_none().then(|| {
+            disk_format(
+                &self.cfg,
+                self.kv_format,
+                &self.checkpoint_id,
+                self.mtp.as_ref().map(|m| m.checkpoint_id.as_str()),
+                self.prefill_rows,
+            )
+        })
+    }
+
+    fn read_snapshot(
+        &self,
+        ctx: &MetalContext,
+        r: &mut dyn Read,
+    ) -> Result<Qwen36Snapshot> {
+        ensure!(self.dflash2.is_none(), "DFlash2 sessions cannot be persisted");
+        Qwen36Snapshot::read(
+            ctx,
+            &self.cfg,
+            super::model::capacity_cap(self.context_cap),
+            self.mtp.is_some(),
+            r,
+        )
     }
 
     fn kv_format(&self) -> crate::kernels::attention::KvFormat {

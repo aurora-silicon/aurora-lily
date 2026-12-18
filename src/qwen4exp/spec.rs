@@ -131,6 +131,17 @@ impl DraftVocab {
         Self { last_wide: self.last_wide.filter(|&at| at < pos) }
     }
 
+    /// Checkpoints that carry the exact narrow-head history encode the
+    /// last wide position plus one, leaving zero for no such token.
+    pub(crate) fn disk_position(self) -> usize {
+        self.last_wide.map_or(0, |at| at + 1)
+    }
+
+    pub(crate) fn from_disk_position(pos: usize, encoded: usize) -> Result<Self> {
+        ensure!(encoded <= pos, "draft vocabulary history past the checkpoint");
+        Ok(Self { last_wide: encoded.checked_sub(1) })
+    }
+
     /// A state read back from the disk tier, whose layout does not carry
     /// the history: taken as if the token before `pos` were outside the
     /// narrow head (the whole head for the first drafts, never a narrow

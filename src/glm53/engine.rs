@@ -214,9 +214,12 @@ impl DecodeStateApi for Glm53State {
                 host_copy(sp, dp, tokens / 4 * per_pool * 2);
             }
         }
-        if let (Some(dst), Some(src)) = (&mut self.dflash2, &from.dflash2) {
-            dst.copy_from(ctx, src)?;
-        }
+        // A fork always restores the checkpoint next. Its DFlash2 rings
+        // replace every row, including any the live source has since evicted.
+        ensure!(
+            self.dflash2.is_some() == from.dflash2.is_some(),
+            "DFlash2 state mismatch between sessions"
+        );
         if let Some(h) = &mut self.hybrid {
             h.reset_for_generation();
             if let Some(src_h) = &from.hybrid {

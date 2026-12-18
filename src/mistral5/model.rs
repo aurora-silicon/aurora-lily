@@ -8,8 +8,8 @@ mod spec;
 use crate::ane_ffn::{DEFAULT_PENDING_RING, PendingRing};
 use crate::{
     engine::{
-        DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, Segment,
-        SnapshotApi,
+        DecodeStateApi, Draw, LanguageModel, LoadOptions, PrefixVisitor, ScratchApi,
+        Segment, SnapshotApi,
     },
     kernels::sample::{SamplerScratch, SamplingParams, sample_f32},
     metal::{
@@ -148,32 +148,17 @@ impl DecodeStateApi for State {
         Ok(layout(self.pos, &self.recurrent))
     }
 
-    fn prefix_layout(&self, n: usize) -> Result<Vec<Segment>> {
-        ensure!(n <= self.pos, "Nano prefix exceeds live state");
-        self.kv
-            .iter()
-            .enumerate()
-            .map(|(i, t)| Ok(Segment::tensor(&t.view(0, &[kv_len(i, n)])?)))
-            .collect()
-    }
-
-    fn read_prefix(
-        &mut self,
-        ctx: &MetalContext,
+    fn visit_prefix(
+        &self,
+        tokens: usize,
         written: usize,
-        n: usize,
-        r: &mut dyn IoRead,
+        visitor: &mut PrefixVisitor<'_>,
     ) -> Result<()> {
-        ensure!(n <= written && written <= CONTEXT, "invalid Nano prefix length");
-        self.ensure_capacity(ctx, n)?;
+        ensure!(written <= CONTEXT, "invalid Nano prefix length");
         for (i, t) in self.kv.iter().enumerate() {
-            let len = kv_len(i, n);
-            t.view(0, &[len])?.fill_from(r)?;
-            let tail = ((kv_len(i, written) - len) * 4) as u64;
-            let skipped = std::io::copy(&mut r.take(tail), &mut std::io::sink())?;
-            ensure!(skipped == tail, "truncated Nano prefix");
+            let len = kv_len(i, tokens);
+            visitor.rows(t, 0, len, kv_len(i, written) - len, 1)?;
         }
-        ensure!(r.read(&mut [0])? == 0, "trailing Nano prefix data");
         Ok(())
     }
     fn copy_prefix_from(
@@ -426,6 +411,7 @@ impl LanguageModel for Nano {
         ensure!(pos <= CONTEXT, "invalid Nano snapshot position");
         let recurrent = f32s(ctx, self.state_words())?;
         recurrent.fill_from(r)?;
+        crate::engine::expect_layout_end(r, "snapshot")?;
         Ok(Snapshot { pos, recurrent })
     }
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {

@@ -2,6 +2,34 @@ use std::sync::atomic::AtomicBool;
 
 use super::*;
 
+/// A single synthetic KV ring shared by the fork and persistence tests.
+/// Give the checkpoint, live source and fresh destination distinct contents.
+pub(crate) fn draft_ring(ctx: &MetalContext, fill: u8) -> crate::dflash2::DFlash2State {
+    use crate::dflash2::{DFlash2Config, DFlash2State, DFlash2TargetInfo};
+    let target = DFlash2TargetInfo {
+        hidden_size: 128,
+        vocab_size: 256,
+        valid_vocab_size: 256,
+        num_hidden_layers: 4,
+        allow_final_norm_tap: false,
+    };
+    let cfg = DFlash2Config::from_json(
+        br#"{
+            "hidden_size":128, "vocab_size":256, "num_hidden_layers":1,
+            "intermediate_size":256, "num_attention_heads":1, "num_key_value_heads":1,
+            "sliding_window":16,
+            "dflash_config":{"target_layer_ids":[1], "mask_token_id":1, "selector_rank":16}
+        }"#,
+        target,
+    )
+    .unwrap();
+    let state = DFlash2State::new(ctx, &cfg).unwrap();
+    for tensor in state.k_rings.iter().chain(&state.v_rings) {
+        tensor.write_bytes(&vec![fill; tensor.byte_len()]).unwrap();
+    }
+    state
+}
+
 fn written(segments: &[Segment], cancel: Option<&AtomicBool>) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     // SAFETY: every host range below points into locals that outlive the call.

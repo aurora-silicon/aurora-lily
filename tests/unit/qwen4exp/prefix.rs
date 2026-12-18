@@ -438,3 +438,31 @@ fn the_draft_vocabulary_travels_with_snapshots() {
     assert!(disk.wide(10));
     assert!(!disk.wide(10 + 200), "the window still ends");
 }
+
+#[test]
+fn fork_installs_checkpoint_rings_and_hybrid_validity_without_a_live_copy() {
+    use crate::dflash2::HybridDrafter;
+    use crate::engine::tests::draft_ring;
+    let ctx = MetalContext::new().unwrap();
+    let mut src = synthetic_state(&ctx, KvFormat::Bf16, 64);
+    src.pos = 9;
+    src.dflash2 = Some(draft_ring(&ctx, 1));
+    src.hybrid = Some(HybridDrafter::new(16));
+    let checkpoint = src.snapshot(&ctx).unwrap();
+    src.pos = 43;
+    src.dflash2 = Some(draft_ring(&ctx, 2));
+    src.hybrid.as_ref().unwrap().invalidate_mtp();
+
+    let mut dst = synthetic_state(&ctx, KvFormat::Bf16, 64);
+    dst.dflash2 = Some(draft_ring(&ctx, 3));
+    dst.hybrid = Some(HybridDrafter::new(16));
+    dst.hybrid.as_ref().unwrap().invalidate_mtp();
+    dst.copy_prefix_from(&ctx, &src, 9).unwrap();
+    assert_eq!(dst.dflash2.as_ref().unwrap().k_rings[0].contents()[0], 3);
+    dst.restore(&ctx, &checkpoint).unwrap();
+    let ring = dst.dflash2.as_ref().unwrap();
+    for t in ring.k_rings.iter().chain(&ring.v_rings) {
+        assert!(t.contents().iter().all(|&x| x == 1));
+    }
+    assert!(dst.hybrid.as_ref().unwrap().mtp_valid());
+}

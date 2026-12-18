@@ -153,6 +153,9 @@ struct LayerW {
 pub struct Qwen36Model {
     pub cfg: Config,
     pub gguf: Gguf,
+    /// Identity of the loaded trunk and prefill implementation, captured
+    /// before the checkpoint path can be reused for a different model.
+    pub(super) checkpoint_id: String,
     mapped: Mapped,
     layers: Vec<LayerW>,
     embed: QWeight,
@@ -218,6 +221,7 @@ pub struct MtpW {
     head_norm: Tensor,
     mapped: Mapped,
     pub path: std::path::PathBuf,
+    pub(super) checkpoint_id: String,
 }
 
 fn load_block(m: &Mapped, cfg: &Config, il: usize, recurrent: bool) -> Result<LayerW> {
@@ -285,6 +289,7 @@ impl Qwen36Model {
         lock: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
         lock()?;
+        let generation = super::engine::file_generation(path)?;
         let gguf = Gguf::open(path)?;
         let cfg = Config::from_gguf(&gguf)?;
         super::schema::validate(&gguf, &cfg)?;
@@ -321,9 +326,28 @@ impl Qwen36Model {
         let prefill_rows = ane_ffn.as_ref().map_or(PREFILL_ROWS, |a| a.chunk_m);
         #[cfg(not(target_os = "linux"))]
         let prefill_rows = PREFILL_ROWS;
+        let mut checkpoint_id = super::engine::checkpoint_identity(&gguf, &generation)?;
+        // Precision and reduction order can change the entire cached prefix.
+        checkpoint_id.push_str(if ctx.matrix_units() { "-matrix" } else { "-gpu" });
+        #[cfg(target_os = "linux")]
+        if let Some(a) = &ane_ffn {
+            checkpoint_id.push_str(&format!(
+                "-ane-{}-{}-{}-",
+                a.quant.name(),
+                a.chunk_m,
+                a.min_rows
+            ));
+            for il in 0..cfg.n_layer {
+                let mask = u8::from(a.has_layer(il))
+                    | (u8::from(a.has_mixer_in(il)) << 1)
+                    | (u8::from(a.has_mixer_out(il)) << 2);
+                checkpoint_id.push(char::from(b'0' + mask));
+            }
+        }
         Ok(Self {
             cfg,
             gguf,
+            checkpoint_id,
             mapped,
             layers,
             embed,
@@ -381,6 +405,7 @@ impl Qwen36Model {
 
     /// Maps the MTP block of `path` (its `blk.<n_layer>` tensors only).
     pub fn load_mtp(&mut self, ctx: &MetalContext, path: &Path) -> Result<()> {
+        let generation = super::engine::file_generation(path)?;
         let g = Gguf::open(path)?;
         let arch = self.cfg.arch;
         ensure!(g.architecture()? == arch, "{} is not a {arch} GGUF", path.display());
@@ -418,6 +443,7 @@ impl Qwen36Model {
             head_norm: mapped.f32(&n("shared_head_norm"))?,
             mapped,
             path: path.to_path_buf(),
+            checkpoint_id: super::engine::checkpoint_identity(&g, &generation)?,
         });
         if std::env::var_os("LILY_NO_DRAFT_HEAD").is_none_or(|v| v == "0")
             && self.output.ty == crate::gguf::GgmlType::Q8_0

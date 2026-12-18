@@ -1277,3 +1277,34 @@ fn prefill_until_stops_at_run_boundaries_and_resumes_exactly() {
     assert_eq!(sc.logits_last.to_f32().unwrap(), resumed, "same runs, same logits");
     assert_eq!(sc.next_token.to_u32().unwrap()[0], resumed_draw);
 }
+
+#[test]
+fn fork_uses_checkpoint_rings_and_keeps_the_hybrid_validity_flag() {
+    use crate::dflash2::HybridDrafter;
+    use crate::engine::{DecodeStateApi, tests::draft_ring};
+    let ctx = MetalContext::new().unwrap();
+    let mut cfg = Config::glm53_flash();
+    cfg.n_layer = 2;
+    cfg.kinds = vec![LayerKind::Kda, LayerKind::Dsa];
+    cfg.kda_heads = 1;
+    let mut src = Glm53State::new(&ctx, &cfg, 64).unwrap();
+    src.pos = 9;
+    src.dflash2 = Some(draft_ring(&ctx, 1));
+    src.hybrid = Some(HybridDrafter::new(16));
+    let checkpoint = src.snapshot(&ctx).unwrap();
+    src.pos = 43;
+    src.dflash2 = Some(draft_ring(&ctx, 2));
+    src.hybrid.as_ref().unwrap().invalidate_mtp();
+
+    let mut dst = Glm53State::new(&ctx, &cfg, 64).unwrap();
+    dst.dflash2 = Some(draft_ring(&ctx, 3));
+    dst.hybrid = Some(HybridDrafter::new(16));
+    dst.copy_prefix_from(&ctx, &src, 9).unwrap();
+    assert_eq!(dst.dflash2.as_ref().unwrap().k_rings[0].contents()[0], 3);
+    dst.restore(&ctx, &checkpoint).unwrap();
+    let ring = dst.dflash2.as_ref().unwrap();
+    for t in ring.k_rings.iter().chain(&ring.v_rings) {
+        assert!(t.contents().iter().all(|&x| x == 1));
+    }
+    assert!(!dst.hybrid.as_ref().unwrap().mtp_valid());
+}
