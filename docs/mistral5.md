@@ -54,8 +54,9 @@ token for keys, values and indexer keys. A checkpoint copies only the
 recurrent state.
 
 This implementation covers single-sequence text generation, streaming,
-tools and session reuse in memory and on disk. GPU prefill normally
-processes up to eight tokens together. Streamed experts shared by several
+tools and session reuse in memory and on disk. Resident models use up to 1,024
+prompt rows on GPUs with verified matrix support. Other GPUs and
+streamed models default to at most eight rows. Streamed experts shared by several
 rows in the chunk are read just once. The server caps context at 262,144
 tokens. Start with short prompts. Vision, batched decode and the Flash variant are
 unsupported. The graph uses float32 caches regardless of `--kv-cache`.
@@ -64,11 +65,12 @@ runtime FP8 rounding. Expect differences from the NVIDIA FP8 path.
 
 ## Matrix prefill
 
-On Linux with a resident checkpoint and verified 16×16 BF16 matrix
-support, enable the wide prefill graph with one switch.
+Lily automatically uses wide prefill on Linux with resident weights and
+verified 16×16 BF16 matrix support. It also uses FP16 projections on a
+compatible ANE when memory permits. Start Lily with no tuning flags.
 
 ```sh
-LILY_NANO_MATRIX=1 ./target/release/lily --model "$model" \
+./target/release/lily --model "$model" \
   --bind 127.0.0.1:8080 --stats-db off
 ```
 
@@ -97,20 +99,16 @@ arithmetic. The indexer scores up to 32 queries at once, keeping each
 query's causal limit and its own 2,048 selected keys.
 
 Matrix reduction order and input rounding can change logits and expert
-selection. The mode is opt-in and has its own disk cache format. To use
-the original GPU calculation, unset both `LILY_NANO_MATRIX` and
-`LILY_ANE_PREFILL`. To add the ANE projections below, set both
-`LILY_NANO_MATRIX=1` and `LILY_ANE_PREFILL=fp16`.
+selection. Disk caches separate matrix and float sessions. Use
+`LILY_ANE_PREFILL=0` for GPU-only matrix prefill. With no other overrides,
+`LILY_NANO_MATRIX=0` restores the original eight-row float path and turns
+off automatic ANE prefill.
 
 ## ANE prefill
 
-On a Linux system with a supported ANE, try FP16 prefill with the resident
-checkpoint. Lily compiles the selected GDP projections at startup.
-
-```sh
-LILY_ANE_PREFILL=fp16 ./target/release/lily --model "$model" \
-  --bind 127.0.0.1:8080 --stats-db off
-```
+The default wide graph tries the ANE for prompt batches of at least 32
+rows. Set `LILY_ANE_PREFILL=fp16` to request it explicitly, including
+when `LILY_NANO_MATRIX=0`. Lily compiles the projections at startup.
 
 Look for `Nano ANE: 8 GDP programs` in the startup log. Each program
 projects the same input to queries, keys, values and output gates. While
@@ -145,14 +143,15 @@ To compare the final distributions with GPU-only prefill, including the
 transition to sparse attention, run the checkpoint test on an idle machine.
 
 ```sh
-LILY_MISTRAL5_DIR="$model" LILY_NANO_MATRIX=1 LILY_ANE_PREFILL=fp16 \
+LILY_MISTRAL5_DIR="$model" \
   cargo test --release \
   --locked --lib nano_ane_matches_gpu_prefill -- --ignored --nocapture
 ```
 
 ### Matrix prefill measurements
 
-On 17 December 2026 a 128 GB M5 Max ran Linux 7.3.0-daily29+ and
+On 17 December 2026, build `fa10461` with explicit matrix settings on a
+128 GB M5 Max ran Linux 7.3.0-daily29+ and
 Borealis on mains power, with maximum fans before each benchmark.
 The prompt was the first 1,024 tokens of the Python reference. Each
 warmed run generated 64 tokens greedily with adaptive MTP. All nine
@@ -172,10 +171,10 @@ and decoded at 55.3 tokens/s. The others accepted 36 of 57. No runs
 were discarded. These are warm prefill results for one text and length.
 
 Use the original benchmark binary for A. For B and C, run the new
-binary with the corresponding ANE setting and no width overrides.
+binary with `LILY_ANE_PREFILL=0` for B and no overrides for C.
 
 ```sh
-LILY_NANO_MATRIX=1 LILY_ANE_PREFILL=fp16 ./target/release/lily-bench \
+./target/release/lily-bench \
   --model "$model" --prompt-text tools/reference/mistral5_reference.py \
   --prompt-len 1024 --decode-steps 64 --drafts 3 --json-out nano-matrix.json
 ```

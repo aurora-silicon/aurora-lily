@@ -7,7 +7,7 @@ use crate::{
     ane::{DRM_ANE_ABI_V3, probe_devices},
     ane_ffn::{
         AneLinear, AneQuant, compile_weights_with_bias, estimate_linear_resident_bytes,
-        parse_prefill_env_with_default,
+        resolve_prefill_config_with_default,
     },
     ane_hwx::AneTarget,
 };
@@ -38,8 +38,30 @@ fn number(key: &str) -> Option<usize> {
     std::env::var(key).ok()?.parse().ok()
 }
 
-pub(super) fn matrix_enabled(ctx: &MetalContext) -> bool {
-    ctx.matrix_units() && std::env::var("LILY_NANO_MATRIX").as_deref() == Ok("1")
+pub(super) fn matrix_enabled(units: bool, setting: Option<&str>) -> bool {
+    units && matches!(setting, None | Some("1"))
+}
+
+fn width_fits(rows: usize, spare: u64) -> bool {
+    rows.is_power_of_two()
+        && (ROWS..=MAX_ROWS).contains(&rows)
+        && extra_scratch(rows) <= spare
+}
+
+pub(super) fn gpu_width(wide: bool, spare: u64, requested: Option<usize>) -> usize {
+    if let Some(rows) = requested
+        && width_fits(rows, spare)
+    {
+        return rows;
+    }
+    if wide {
+        [1024, 512, 256, 128, 64, 32]
+            .into_iter()
+            .find(|&rows| extra_scratch(rows) <= spare)
+            .unwrap_or(ROWS)
+    } else {
+        ROWS
+    }
 }
 
 pub(super) fn plan(
@@ -49,33 +71,26 @@ pub(super) fn plan(
     spare: u64,
     host_spare: u64,
     reserved: u64,
+    wide: bool,
 ) -> (usize, Option<Prefill>) {
     if placement != Placement::Resident {
         return (placement.rows(), None);
     }
-    let fits = |n: &usize| {
-        n.is_power_of_two()
-            && (ROWS..=MAX_ROWS).contains(n)
-            && extra_scratch(*n) <= spare
-    };
-    // Wide matrix multiplies round differently. Leave the original
-    // projection path in place unless the operator opts in.
-    let wide = matrix_enabled(ctx);
-    let default = if wide {
-        [1024, 512, 256, 128, 64, 32].into_iter().find(fits).unwrap_or(ROWS)
-    } else {
-        ROWS
-    };
-    let gpu = number("LILY_PREFILL_CHUNK").filter(fits).unwrap_or(default);
+    let gpu = gpu_width(wide, spare, number("LILY_PREFILL_CHUNK"));
+    // Only try automatic offload with the wide graph. An explicit FP16
+    // request can still run independently with the float projections.
     let env = std::env::var("LILY_ANE_PREFILL").ok();
-    let Some(cfg) =
-        parse_prefill_env_with_default(env.as_deref(), None, AneQuant::Fp16)
-    else {
+    let Some(cfg) = resolve_prefill_config_with_default(
+        env.as_deref(),
+        None,
+        wide && gpu >= 32,
+        AneQuant::Fp16,
+    ) else {
         return (gpu, None);
     };
     let rows = number("LILY_ANE_PREFILL_M").unwrap_or(if wide { gpu } else { 128 });
     let min_rows = number("LILY_ANE_PREFILL_MIN_ROWS").unwrap_or(32);
-    if !fits(&rows) || !(2..=rows).contains(&min_rows) {
+    if !width_fits(rows, spare) || !(2..=rows).contains(&min_rows) {
         eprintln!(
             "Nano ANE: unavailable prefill width {rows} or minimum {min_rows}, using GPU"
         );

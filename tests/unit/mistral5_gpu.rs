@@ -469,7 +469,7 @@ fn nano_confidence_gate_keeps_a_contiguous_prefix() {
 }
 
 #[test]
-#[ignore = "requires resident LILY_MISTRAL5_DIR and LILY_ANE_PREFILL=fp16"]
+#[ignore = "requires resident LILY_MISTRAL5_DIR, matrix units and a supported ANE"]
 fn nano_ane_matches_gpu_prefill() -> Result<()> {
     let ctx = MetalContext::new()?;
     let dir = std::env::var("LILY_MISTRAL5_DIR")?;
@@ -477,6 +477,7 @@ fn nano_ane_matches_gpu_prefill() -> Result<()> {
     let mut model =
         Nano::load(&ctx, path, &LoadOptions { mtp_drafts: 3, ..Default::default() })?;
     let rows = model.prefill_rows;
+    assert!(model.matrix, "expected matrix prefill");
     assert!(model.ane.is_some(), "expected ANE programs");
     assert!(model.extra_resident_bytes() > 0);
     assert_eq!(model.max_drafts(), 3);
@@ -706,4 +707,24 @@ fn nano_matrix_experts_match_cpu() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn nano_prefill_defaults_respect_capabilities_and_scratch() {
+    use ane::{extra_scratch, gpu_width, matrix_enabled};
+    assert!(matrix_enabled(true, None));
+    assert!(matrix_enabled(true, Some("1")));
+    assert!(!matrix_enabled(true, Some("0")));
+    assert!(!matrix_enabled(false, None));
+    assert!(!matrix_enabled(false, Some("1")));
+    assert_eq!(gpu_width(false, u64::MAX, None), ROWS);
+    assert_eq!(gpu_width(true, 0, None), ROWS);
+    assert_eq!(gpu_width(true, u64::MAX, Some(8)), 8);
+    assert_eq!(gpu_width(true, u64::MAX, Some(257)), ane::MAX_ROWS);
+    for n in [32, 64, 128, 256, 512, 1024] {
+        let budget = extra_scratch(n);
+        assert_eq!(gpu_width(true, budget, None), n);
+        assert_eq!(gpu_width(false, budget, Some(n)), n);
+        assert!(gpu_width(true, budget - 1, Some(n)) < n);
+    }
 }

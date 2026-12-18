@@ -43,6 +43,9 @@ const AFTER_HELP: &str = "Only one lily instance per account runs at a time: a s
 struct Cli {
     /// Checkpoint directory or GGUF file. For Mistral 5 Nano on Linux,
     /// pass the original directory containing params.json and tekken.json.
+    /// Resident Nano automatically uses matrix and ANE prefill when supported.
+    /// LILY_ANE_PREFILL=0 keeps the GPU path. LILY_NANO_MATRIX=0 restores
+    /// float projections and disables automatic ANE offload.
     #[arg(long)]
     model: PathBuf,
 

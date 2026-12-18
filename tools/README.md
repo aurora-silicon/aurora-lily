@@ -299,7 +299,10 @@ a native checkpoint directory and a JSON list of token IDs or a
 step, feeding the probe's chosen token. The CPU reads just the routed
 experts and holds Lily's instance lock. With a token list, add
 `--drafts 3` to print the greedy chain from the original BF16 MTP head.
-Keep the prompt short.
+Keep the prompt short. To check the original float path on a resident
+Nano checkpoint, run `lily-probe` with `LILY_NANO_MATRIX=0` and
+`LILY_ANE_PREFILL=0`. See [matrix prefill](../docs/mistral5.md#matrix-prefill)
+for the default path and the full checkpoint comparison.
 
 ## reference/mistral_embed_reference.py
 
