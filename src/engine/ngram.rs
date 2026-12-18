@@ -1182,5 +1182,5 @@ impl std::str::FromStr for NgramStorage {
 fn _assert_path_in_scope(_: &Path) {}
 
 #[cfg(test)]
-#[path = "../../tests/unit/qwen4exp/ngram.rs"]
+#[path = "../../tests/unit/engine/ngram.rs"]
 mod tests;

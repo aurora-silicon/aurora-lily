@@ -6,6 +6,7 @@ use super::{CONTEXT, ROWS, VOCAB, weights::*};
 mod ane;
 mod spec;
 use crate::ane_ffn::{DEFAULT_PENDING_RING, PendingRing};
+use crate::engine::prefill;
 use crate::{
     engine::{
         DecodeStateApi, Draw, LanguageModel, LoadOptions, PrefixVisitor, ScratchApi,
@@ -118,7 +119,11 @@ impl DecodeStateApi for State {
             let width = KV_WIDTHS[j % 3];
             let buf = f32s(ctx, width * cap)?;
             if self.pos > 0 {
-                copy(&buf, &self.kv[j], kv_len(j, self.pos))?;
+                crate::engine::cache::copy_prefix(
+                    &self.kv[j],
+                    &buf,
+                    kv_len(j, self.pos),
+                )?;
             }
             kv.push(buf);
         }
@@ -171,14 +176,11 @@ impl DecodeStateApi for State {
         self.ensure_capacity(ctx, n)?;
         if n > 0 {
             for (j, (to, from)) in self.kv.iter().zip(&src.kv).enumerate() {
-                copy(to, from, kv_len(j, n))?;
+                crate::engine::cache::copy_prefix(from, to, kv_len(j, n))?;
             }
         }
         Ok(())
     }
-}
-fn copy(dst: &Tensor, src: &Tensor, n: usize) -> Result<()> {
-    dst.view(0, &[n])?.write_bytes(src.view(0, &[n])?.contents())
 }
 
 pub struct Scratch {
@@ -301,12 +303,10 @@ impl crate::engine::Prefill for Nano {
             "token outside Nano vocabulary"
         );
         state.ensure_capacity(ctx, state.pos + tokens.len())?;
-        let mut chunks = tokens.chunks(self.prefill_rows).peekable();
-        while let Some(chunk) = chunks.next() {
+        prefill::chunks(tokens, self.prefill_rows, &|| false, |chunk, last| {
             let input = s.inputs.view(0, &[chunk.len()])?;
             input.write_bytes(bytemuck::cast_slice(chunk))?;
-            let sample =
-                if chunks.peek().is_none() { draw.map(|d| (0, d)) } else { None };
+            let sample = if last { draw.map(|d| (0, d)) } else { None };
             if let Some(ane) = self.ane.as_ref().filter(|a| chunk.len() >= a.min_rows) {
                 let run = || -> Result<()> {
                     let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
@@ -323,7 +323,8 @@ impl crate::engine::Prefill for Nano {
                 self.encode(ctx, state, s, &input, sample, None)?.commit()?.wait()?;
             }
             state.advance(chunk.len());
-        }
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -333,18 +334,14 @@ impl crate::engine::Prefill for Nano {
         state: &mut State,
         s: &mut Scratch,
         tokens: &[u32],
-        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
+        vision: Option<&crate::engine::media::VisionInput<'_>>,
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
         ensure!(vision.is_none(), "Mistral 5 Nano supports text only");
         state.ensure_capacity(ctx, state.pos + tokens.len())?;
-        for (i, chunk) in tokens.chunks(self.prefill_rows).enumerate() {
-            if stop() {
-                return Ok(i * self.prefill_rows);
-            }
-            self.prefill(ctx, state, s, chunk, None)?;
-        }
-        Ok(tokens.len())
+        prefill::chunks(tokens, self.prefill_rows, stop, |chunk, _| {
+            self.prefill(ctx, state, s, chunk, None)
+        })
     }
 }
 

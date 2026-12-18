@@ -46,3 +46,27 @@ fn collects_only_the_live_prefix_with_either_token_layout() -> Result<()> {
     assert!(output.read(2, Some(VerifyCost::DEFAULT)).is_err());
     Ok(())
 }
+
+#[test]
+fn mtp_selection_never_stages_the_anchor_or_a_stale_tail() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let ids = [42u32, 11, 12, 13, 14];
+    let tokens =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[5], DType::U32)?;
+    let probs = Tensor::from_f32(&ctx, &[0.95, 0.5, 0.25], &[3])?;
+    let output = Proposals::after_anchor(&tokens, &probs);
+    let mut staged = vec![99];
+    let kept = output.stage_chain(2, &mut staged, |ids, p| {
+        assert_eq!(ids, [11, 12]);
+        assert_eq!(p, [0.95, 0.5]);
+        ids[..1].to_vec()
+    })?;
+    assert_eq!(kept, [11]);
+    assert_eq!(staged, kept);
+    assert!(output.stage_chain(4, &mut staged, |_, _| unreachable!()).is_err());
+    assert!(staged.is_empty());
+    staged.push(42);
+    assert!(output.stage_chain(0, &mut staged, |_, _| unreachable!())?.is_empty());
+    assert!(staged.is_empty());
+    Ok(())
+}

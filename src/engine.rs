@@ -3,9 +3,15 @@
 //! scratch types; `serve::run` picks the implementation from the checkpoint's
 //! `model_type`.
 
+pub(crate) mod cache;
+pub(crate) mod draft_vocab;
 pub mod media;
 pub mod memory;
+pub mod ngram;
+pub(crate) mod prefill;
+pub(crate) mod proposals;
 pub(crate) mod scheduling;
+pub mod sidecar;
 
 use std::io::Read;
 use std::path::Path;
@@ -243,7 +249,7 @@ pub trait DecodeStateApi: Sized {
 
     /// Sets what every token fed from now on adds to its sequence index to
     /// get its rotary position: the prompt's `rope_delta`
-    /// ([`crate::qwen4exp::Positions`]), 0 for text. A pure function of the
+    /// ([`crate::engine::media::Positions`]), 0 for text. A pure function of the
     /// prompt, so the engine sets it whenever it acquires a session, and a
     /// resumed session decodes at the right positions whatever state it was
     /// restored from. Models without image positions accept only 0.
@@ -468,7 +474,7 @@ pub fn memory_limit_bytes(
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
     /// Where the Qwen3.8-Flash-Next n-gram table lives.
-    pub ngram_storage: crate::qwen4exp::NgramStorage,
+    pub ngram_storage: crate::engine::ngram::NgramStorage,
     /// Draft tokens per speculative step; `0` leaves the draft head unloaded.
     pub mtp_drafts: usize,
     /// Whether to load the vision tower when the checkpoint has one.
@@ -514,7 +520,7 @@ pub struct LoadOptions {
     pub dflash2: Option<std::path::PathBuf>,
     /// Optional Adaptive-Looped-Qwen4 core sidecar (`--loop-sidecar`;
     /// `LILY_LOOP_SIDECAR` when `None`).
-    pub loop_sidecar: Option<crate::qwen4exp::loop_sidecar::LoopSidecarOptions>,
+    pub loop_sidecar: Option<crate::engine::sidecar::LoopSidecarOptions>,
     /// Snapshots one server session may hold: its prompt checkpoints, plus
     /// its decode checkpoints when those are on. Gemma 4 fits the context
     /// of `memory_limit` around them; `None` (the bench, the tools) means
@@ -881,11 +887,9 @@ pub trait MemoryPolicy: ModelState {
     }
 
     /// The table served from disk, for a preload that runs while the engine
-    /// serves ([`crate::qwen4exp::ngram::PagedTable::preload_in_background`]);
+    /// serves ([`crate::engine::ngram::PagedTable::preload_in_background`]);
     /// `None` for models without one.
-    fn paged_table(
-        &self,
-    ) -> Option<std::sync::Arc<crate::qwen4exp::ngram::PagedTable>> {
+    fn paged_table(&self) -> Option<std::sync::Arc<crate::engine::ngram::PagedTable>> {
         None
     }
 
@@ -1458,6 +1462,12 @@ pub trait LanguageModel:
     /// Architectures with independent attention kernels may support a
     /// longer context than the common split-attention scratch permits.
     const KERNEL_CONTEXT: usize = crate::kernels::attention::MAX_SEQ;
+
+    /// Generation metadata required before weights are loaded. A graph
+    /// without the standard GGUF context key can supply its own config.
+    fn gguf_stop_ids(_g: &crate::gguf::Gguf) -> Result<Option<Vec<u32>>> {
+        Ok(None)
+    }
 
     /// The id for the checkpoint at `path`: [`Self::MODEL_ID`], unless the
     /// type serves several models (`qwen36`'s dense `qwen35` files carry

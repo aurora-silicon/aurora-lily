@@ -18,3 +18,18 @@ fn aliases_dispatch_to_their_generation_engine() {
     assert_eq!(id(crate::mistral_embed::MODEL_TYPE), None);
     assert_eq!(id("unknown"), None);
 }
+
+#[test]
+fn embedding_dispatch_is_separate_from_generation() {
+    use crate::registry::EmbeddingBackend as Backend;
+    assert_eq!(
+        Backend::identify(crate::mistral_embed::MODEL_TYPE),
+        Some(Backend::Mistral)
+    );
+    assert_eq!(
+        Backend::identify(crate::embeddinggemma2::config::ARCH),
+        Some(Backend::Gemma2)
+    );
+    assert_eq!(Backend::identify(crate::gemma4::config::ARCH), None);
+    assert_eq!(Backend::identify("unknown"), None);
+}

@@ -1,7 +1,7 @@
-//! Read back a completed DFlash2 block. Keep confidence trimming and the
+//! Read back a completed DFlash2 block or MTP chain. Keep confidence trimming and the
 //! verifier's record of sampled proposals in lockstep across model families.
 
-use super::gate_dflash2_proposals_with_cost;
+use crate::dflash2::gate_dflash2_proposals_with_cost;
 use crate::tensor::{DType, Tensor};
 use anyhow::{Result, ensure};
 
@@ -36,27 +36,52 @@ impl<'a> Proposals<'a> {
         Self { tokens, probs, start: 1 }
     }
 
+    fn ids(&self, n: usize) -> Result<&[u32]> {
+        ensure!(
+            self.tokens.dtype() == DType::U32
+                && n <= self.tokens.numel().saturating_sub(self.start),
+            "invalid draft token buffer for {n} proposals"
+        );
+        let ids: &[u32] = bytemuck::cast_slice(self.tokens.raw_bytes());
+        Ok(&ids[self.start..self.start + n])
+    }
+
+    fn scores(&self, n: usize) -> Result<&[f32]> {
+        ensure!(
+            self.probs.dtype() == DType::F32 && n <= self.probs.numel(),
+            "invalid draft probability buffer for {n} proposals"
+        );
+        let probs: &[f32] = bytemuck::cast_slice(self.probs.raw_bytes());
+        Ok(&probs[..n])
+    }
+
+    /// MTP policies see exactly the live chain, without allocating temporary
+    /// vectors for unused slots or duplicating selector probabilities.
+    pub fn stage_chain(
+        &self,
+        n: usize,
+        staged: &mut Vec<u32>,
+        select: impl FnOnce(&[u32], &[f32]) -> Vec<u32>,
+    ) -> Result<Vec<u32>> {
+        staged.clear();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let kept = select(self.ids(n)?, self.scores(n)?);
+        staged.extend_from_slice(&kept);
+        Ok(kept)
+    }
+
     /// A disabled gate does not need initialized selector probabilities.
     pub fn read(&self, n: usize, gate: Option<VerifyCost>) -> Result<Vec<u32>> {
         if n == 0 {
             return Ok(Vec::new());
         }
-        ensure!(
-            self.tokens.dtype() == DType::U32
-                && n <= self.tokens.numel().saturating_sub(self.start),
-            "invalid DFlash2 token buffer for {n} proposals"
-        );
-        let ids: &[u32] = bytemuck::cast_slice(self.tokens.raw_bytes());
-        let tokens = ids[self.start..self.start + n].to_vec();
+        let tokens = self.ids(n)?.to_vec();
         let Some(cost) = gate else { return Ok(tokens) };
-        ensure!(
-            self.probs.dtype() == DType::F32 && n <= self.probs.numel(),
-            "invalid DFlash2 probability buffer for {n} proposals"
-        );
-        let probs: &[f32] = bytemuck::cast_slice(self.probs.raw_bytes());
         Ok(gate_dflash2_proposals_with_cost(
             tokens,
-            &probs[..n],
+            self.scores(n)?,
             cost.first,
             cost.marginal,
             false,
@@ -79,5 +104,5 @@ impl<'a> Proposals<'a> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/dflash2/proposals.rs"]
+#[path = "../../tests/unit/engine/proposals.rs"]
 mod tests;

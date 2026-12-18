@@ -10,6 +10,9 @@ use anyhow::{Result, ensure};
 use super::model::{
     LayerState, Logits, PREFILL_ROWS_LIMITED, Qwen36Model, Qwen36State, Scratch,
 };
+use crate::engine::cache::{clone_tensor, host_copy, host_copy_at};
+use crate::engine::draft_vocab::DraftVocab;
+use crate::engine::prefill;
 use crate::engine::{
     CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, PrefixVisitor,
     ScratchApi, Segment, SnapshotApi,
@@ -19,34 +22,7 @@ use crate::kernels::sample::{
     SamplingParams, VerifyBarriers, VerifySampling, sample_f32, samples,
 };
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
-use crate::qwen4exp::spec::DraftVocab;
 use crate::tensor::{DType, Tensor};
-
-/// Copies `src`'s first `bytes` into `dst` through host memory (both
-/// shared-storage, the GPU idle on them).
-fn host_copy(src: &Tensor, dst: &Tensor, bytes: usize) {
-    host_copy_at(src, 0, dst, 0, bytes);
-}
-
-/// Copies `bytes` from byte `from` of `src` to byte `to` of `dst`.
-fn host_copy_at(src: &Tensor, from: usize, dst: &Tensor, to: usize, bytes: usize) {
-    assert!(from + bytes <= src.byte_len() && to + bytes <= dst.byte_len());
-    // SAFETY: both buffers are host-visible and hold the ranges; the GPU is
-    // idle on them by the callers' contracts.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            src.contents_ptr().add(from),
-            dst.contents_ptr().add(to),
-            bytes,
-        );
-    }
-}
-
-fn clone_tensor(ctx: &MetalContext, t: &Tensor) -> Result<Tensor> {
-    let c = Tensor::zeros(ctx, t.shape(), t.dtype())?;
-    host_copy(t, &c, t.byte_len());
-    Ok(c)
-}
 
 /// Copies the first `tokens` rows of every head of a `[heads, capacity, D]`
 /// cache into another of a different capacity.
@@ -510,13 +486,7 @@ impl Qwen36Model {
                 state.pos,
             )?;
         }
-        let chunks: Vec<&[u32]> = tokens.chunks(self.prefill_rows).collect();
-        let mut fed = 0;
-        for (i, chunk) in chunks.iter().enumerate() {
-            if stop() {
-                return Ok(fed);
-            }
-            let last = i + 1 == chunks.len();
+        prefill::chunks(tokens, self.prefill_rows, stop, |chunk, last| {
             scratch.stage_tokens(chunk)?;
             let logits =
                 if last && draw.is_some() { Logits::Last } else { Logits::None };
@@ -593,9 +563,8 @@ impl Qwen36Model {
             state.last_mtp_drafts.clear();
             scratch.copy_drafts.clear();
             state.pos += chunk.len();
-            fed += chunk.len();
-        }
-        Ok(fed)
+            Ok(())
+        })
     }
 }
 
@@ -658,29 +627,25 @@ impl Qwen36Model {
         limit: usize,
         params: &SamplingParams,
     ) -> Result<Vec<u32>> {
-        if limit == 0 {
-            state.last_mtp_drafts.clear();
-            return Ok(Vec::new());
-        }
-        let ids = scratch.mtp_io.to_u32()?;
-        let probs = scratch.mtp_prob.to_f32()?;
-        let stochastic = samples(params);
-        let chain_floor = chain_min_prob();
-        let mut result = Vec::with_capacity(limit);
-        let mut cum_prob = 1.0f32;
-        for i in 0..limit {
-            if !stochastic {
-                cum_prob *= probs[i];
+        crate::engine::proposals::Proposals::after_anchor(
+            &scratch.mtp_io,
+            &scratch.mtp_prob,
+        )
+        .stage_chain(limit, &mut state.last_mtp_drafts, |ids, probs| {
+            if samples(params) {
+                return ids.to_vec();
+            }
+            let chain_floor = chain_min_prob();
+            let mut cum_prob = 1.0f32;
+            for (i, &prob) in probs.iter().enumerate() {
+                cum_prob *= prob;
                 let floor = if i == 0 { self.draft_min_prob } else { chain_floor };
                 if cum_prob < floor {
-                    break;
+                    return ids[..i].to_vec();
                 }
             }
-            result.push(ids[1 + i]);
-        }
-        state.last_mtp_drafts.clear();
-        state.last_mtp_drafts.extend_from_slice(&result);
-        Ok(result)
+            ids.to_vec()
+        })
     }
 
     fn collect_dflash2_proposals(
@@ -792,7 +757,7 @@ impl crate::engine::Prefill for Qwen36Model {
         state: &mut Qwen36State,
         scratch: &mut Scratch,
         tokens: &[u32],
-        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
+        vision: Option<&crate::engine::media::VisionInput<'_>>,
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
         ensure!(vision.is_none(), "lily serves Qwen3.6 as text only");
@@ -1362,6 +1327,10 @@ impl crate::engine::Speculation for Qwen36Model {
 
 impl LanguageModel for Qwen36Model {
     const MODEL_ID: &'static str = "qwen3.6-35b-a3b";
+
+    fn gguf_stop_ids(g: &crate::gguf::Gguf) -> Result<Option<Vec<u32>>> {
+        super::tokenizer::stop_ids(g).map(Some)
+    }
 
     /// Qwen3.6's id for a `qwen35moe` file; a dense `qwen35` file's from its
     /// `general.name`, lowercased with dashes for spaces ("Agnes 3.0 Flash"

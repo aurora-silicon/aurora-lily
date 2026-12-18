@@ -10,6 +10,8 @@ use super::model::{
     Glm53Model, Glm53State, LayerState, Logits, MAX_DRAFTS, MAX_VERIFY_ROWS,
     PREFILL_ROWS, Scratch, VerifiedRows,
 };
+use crate::engine::cache::{blit_tensors, host_copy};
+use crate::engine::prefill;
 use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
 };
@@ -18,34 +20,6 @@ use crate::kernels::sample::{
 };
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::tensor::{DType, Tensor};
-
-/// Copies `src`'s first `bytes` into `dst` through host memory (both
-/// shared-storage, the GPU idle on them).
-fn host_copy(src: &Tensor, dst: &Tensor, bytes: usize) {
-    assert!(bytes <= src.byte_len() && bytes <= dst.byte_len());
-    // SAFETY: both buffers are host-visible and hold at least `bytes`; the
-    // GPU is idle on them by the callers' contracts.
-    unsafe {
-        core::ptr::copy_nonoverlapping(src.contents_ptr(), dst.contents_ptr(), bytes);
-    }
-}
-
-/// Copies whole tensors `(src, dst)` on the GPU and waits: a snapshot's
-/// 143 MB in about a millisecond, where the host copy took ~10 ms
-/// (2026-11-15).
-fn gpu_copy(ctx: &MetalContext, pairs: &[(&Tensor, &Tensor)]) -> Result<()> {
-    let copies: Vec<crate::metal::BlitCopy<'_>> = pairs
-        .iter()
-        .map(|&(src, dst)| crate::metal::BlitCopy {
-            src,
-            src_offset: 0,
-            dst,
-            dst_offset: 0,
-            len: src.byte_len(),
-        })
-        .collect();
-    ctx.blit_copy(&copies)
-}
 
 /// The recurrent part of a state: KDA conv windows and states, the
 /// indexer's incomplete-pool rows, and any DFlash2 sliding KV ring.
@@ -162,8 +136,9 @@ impl DecodeStateApi for Glm53State {
                 v
             })
             .collect::<Result<Vec<_>>>()?;
-        let pairs: Vec<(&Tensor, &Tensor)> = live.into_iter().zip(&tensors).collect();
-        gpu_copy(ctx, &pairs)?;
+        // One submission for the full 143 MB recurrent state (~1 ms on
+        // 2026-11-15, compared with ~10 ms for a host copy).
+        blit_tensors(ctx, live.into_iter().zip(&tensors))?;
         let dflash2 = self.dflash2.as_ref().map(|d| d.snapshot(ctx)).transpose()?;
         Ok(Glm53Snapshot { pos: self.pos, tensors, dflash2 })
     }
@@ -175,9 +150,7 @@ impl DecodeStateApi for Glm53State {
         for (dst, src) in live.iter().zip(&snapshot.tensors) {
             ensure!(dst.byte_len() == src.byte_len(), "snapshot tensor sizes differ");
         }
-        let pairs: Vec<(&Tensor, &Tensor)> =
-            snapshot.tensors.iter().zip(live).collect();
-        gpu_copy(ctx, &pairs)?;
+        blit_tensors(ctx, snapshot.tensors.iter().zip(live))?;
         if let (Some(dst), Some(snap)) = (&mut self.dflash2, &snapshot.dflash2) {
             dst.restore(ctx, snap)?;
         }
@@ -265,13 +238,7 @@ impl Glm53Model {
     ) -> Result<usize> {
         ensure!(!tokens.is_empty(), "empty prefill");
         state.ensure_capacity(ctx, state.pos + tokens.len())?;
-        let chunks: Vec<&[u32]> = tokens.chunks(PREFILL_ROWS).collect();
-        let mut fed = 0;
-        for (i, chunk) in chunks.iter().enumerate() {
-            if stop() {
-                return Ok(fed);
-            }
-            let last = i + 1 == chunks.len();
+        prefill::chunks(tokens, PREFILL_ROWS, stop, |chunk, last| {
             scratch.stage_tokens(chunk)?;
             let logits =
                 if last && draw.is_some() { Logits::Last } else { Logits::None };
@@ -334,9 +301,8 @@ impl Glm53Model {
                 },
             )?;
             state.pos += chunk.len();
-            fed += chunk.len();
-        }
-        Ok(fed)
+            Ok(())
+        })
     }
 }
 
@@ -412,20 +378,13 @@ impl Glm53Model {
         limit: usize,
         params: &SamplingParams,
     ) -> Result<Vec<u32>> {
-        state.last_mtp_drafts.clear();
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let ids = scratch.mtp_io.to_u32()?;
-        let probs = scratch.mtp_prob.to_f32()?;
-        let kept = filter_proposals(
-            &ids[1..=limit],
-            &probs[..limit],
-            self.draft_min_prob,
-            !params.is_greedy(),
-        );
-        state.last_mtp_drafts.extend_from_slice(&kept);
-        Ok(kept)
+        crate::engine::proposals::Proposals::after_anchor(
+            &scratch.mtp_io,
+            &scratch.mtp_prob,
+        )
+        .stage_chain(limit, &mut state.last_mtp_drafts, |ids, probs| {
+            filter_proposals(ids, probs, self.draft_min_prob, !params.is_greedy())
+        })
     }
     fn collect_dflash2_proposals(
         &self,
@@ -486,7 +445,7 @@ impl crate::engine::Prefill for Glm53Model {
         state: &mut Glm53State,
         scratch: &mut Scratch,
         tokens: &[u32],
-        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
+        vision: Option<&crate::engine::media::VisionInput<'_>>,
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
         ensure!(vision.is_none(), "GLM 5.3 Flash has no vision path");
@@ -890,6 +849,10 @@ impl crate::engine::Speculation for Glm53Model {
 
 impl LanguageModel for Glm53Model {
     const MODEL_ID: &'static str = "glm-5.3-flash";
+
+    fn gguf_stop_ids(g: &crate::gguf::Gguf) -> Result<Option<Vec<u32>>> {
+        super::tokenizer::stop_ids(g).map(Some)
+    }
 
     fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
         let mut model = Glm53Model::load(ctx, path)?;

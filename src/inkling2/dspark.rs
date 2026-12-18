@@ -768,8 +768,8 @@ impl DsparkState {
             let nk = Tensor::zeros(ctx, &[new_cap, self.kv_w], DType::F16)?;
             let nv = Tensor::zeros(ctx, &[new_cap, self.kv_w], DType::F16)?;
             if copy_bytes > 0 {
-                super::engine::host_copy(&self.k_ctx[l], &nk, copy_bytes);
-                super::engine::host_copy(&self.v_ctx[l], &nv, copy_bytes);
+                crate::engine::cache::host_copy(&self.k_ctx[l], &nk, copy_bytes);
+                crate::engine::cache::host_copy(&self.v_ctx[l], &nv, copy_bytes);
             }
             self.k_ctx[l] = nk;
             self.v_ctx[l] = nv;

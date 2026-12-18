@@ -3,6 +3,7 @@
 use super::cache::{PER_TOKEN, State};
 use super::graph::Scratch;
 use super::*;
+use crate::engine::prefill;
 use crate::engine::{
     CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, MemoryPolicy,
     ModelState, Prefill, Scheduling, ScratchApi, scheduling,
@@ -20,6 +21,12 @@ impl ModelState for Glimmer {
 
 impl LanguageModel for Glimmer {
     const MODEL_ID: &'static str = "muse-glimmer-1.5-30b";
+
+    fn gguf_stop_ids(g: &crate::gguf::Gguf) -> Result<Option<Vec<u32>>> {
+        validate(g)?;
+        Ok(Some(STOPS.to_vec()))
+    }
+
     const KERNEL_CONTEXT: usize = CONTEXT;
 
     fn load(ctx: &MetalContext, path: &Path, opts: &LoadOptions) -> Result<Self> {
@@ -223,12 +230,7 @@ impl Glimmer {
     ) -> Result<usize> {
         ensure!(!ids.is_empty(), "empty Glimmer prefill");
         s.ensure_capacity(ctx, s.pos + ids.len())?;
-        let mut fed = 0;
-        for part in ids.chunks(PREFILL) {
-            if stop() {
-                break;
-            }
-            let last = fed + part.len() == ids.len();
+        prefill::chunks(ids, PREFILL, stop, |part, last| {
             sc.stage(part)?;
             let p = ctx.begin_concurrent()?;
             self.forward(ctx, &p, s, sc, &sc.tokens, part.len(), usize::from(last))?;
@@ -245,9 +247,8 @@ impl Glimmer {
             }
             p.commit_wait()?;
             s.pos += part.len();
-            fed += part.len();
-        }
-        Ok(fed)
+            Ok(())
+        })
     }
 }
 impl Prefill for Glimmer {
@@ -267,7 +268,7 @@ impl Prefill for Glimmer {
         s: &mut State,
         sc: &mut Scratch,
         ids: &[u32],
-        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
+        vision: Option<&crate::engine::media::VisionInput<'_>>,
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
         ensure!(vision.is_none(), "Glimmer currently supports text only");

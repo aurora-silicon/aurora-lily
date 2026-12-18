@@ -1,6 +1,26 @@
 //! One table drives static dispatch, checkpoint conformance and the bench matrix.
 //! Embedding models have a different API.
 
+/// Embedding engines have separate preprocessing, worker and shutdown
+/// requirements. Keep their startup dispatch disjoint from generation.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EmbeddingBackend {
+    Gemma2,
+    Mistral,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl EmbeddingBackend {
+    pub(crate) fn identify(arch: &str) -> Option<Self> {
+        match arch {
+            crate::embeddinggemma2::config::ARCH => Some(Self::Gemma2),
+            crate::mistral_embed::MODEL_TYPE => Some(Self::Mistral),
+            _ => None,
+        }
+    }
+}
+
 /// Pass the generation backends compiled for this target to a macro. Each row
 /// names the test module, concrete model, checkpoint variable, required disk
 /// support for base loads and the checkpoint architecture pattern.

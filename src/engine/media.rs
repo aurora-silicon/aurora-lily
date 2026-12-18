@@ -1,7 +1,70 @@
 //! Inputs to prefill with image positions or soft tokens.
 
-use crate::qwen4exp::{ImageSpan, Positions};
 use crate::tensor::Tensor;
+use serde::Serialize;
+
+/// One image's run of `<|image_pad|>` tokens in a prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ImageSpan {
+    /// Sequence index of the first placeholder.
+    pub start: usize,
+    /// Placeholders: `grid_h * grid_w / 4`, one per 2 x 2 merge block.
+    pub len: usize,
+    /// The image's patch grid (`image_grid_thw[1]`, an even count).
+    pub grid_h: usize,
+    /// The image's patch grid (`image_grid_thw[2]`, an even count).
+    pub grid_w: usize,
+}
+
+impl ImageSpan {
+    /// The merged grid the placeholders cover, `(rows, cols)`.
+    pub fn merged_grid(&self) -> (usize, usize) {
+        (self.grid_h / 2, self.grid_w / 2)
+    }
+
+    /// Sequence index one past the last placeholder.
+    pub fn end(&self) -> usize {
+        self.start + self.len
+    }
+}
+
+/// The 3-axis rotary positions of every token of a prompt and the offset
+/// every later token takes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Positions {
+    /// Per token: `[temporal, height, width]`.
+    pub rows: Vec<[u32; 3]>,
+    /// `max(position) + 1 - seq_len` (the reference's `rope_deltas`): a
+    /// token generated at sequence index `s` sits at `s + rope_delta` on all
+    /// three axes. Zero for a text-only prompt.
+    pub rope_delta: i64,
+}
+
+impl Positions {
+    /// Tokens covered.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Whether every token's three axes equal its sequence index, in which
+    /// case the scalar RoPE with delta 0 is exact.
+    pub fn is_identity(&self) -> bool {
+        self.rope_delta == 0
+            && self.rows.iter().enumerate().all(|(i, row)| {
+                let p = i as u32;
+                *row == [p, p, p]
+            })
+    }
+
+    /// The rows of sequence indices `range`, flattened for upload.
+    pub fn flat(&self, range: std::ops::Range<usize>) -> Vec<u32> {
+        self.rows[range].iter().flatten().copied().collect()
+    }
+}
 
 /// A contiguous run of multimodal soft tokens in a prompt (in full-prompt
 /// token coordinates).

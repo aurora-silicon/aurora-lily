@@ -36,6 +36,32 @@ window wrap and a prefill chunk boundary. A parallel write must leave every
 key needed by the earliest query intact. Include that extra storage and
 temporary growth allocations in `MemoryPolicy`.
 
+## Feed prompts and restore sessions
+
+Use `engine::prefill::chunks` for fixed-size prompt runs. The callback
+advances the target and any assistant context before it returns. Only the
+last run can produce the initial draw. The returned count is the exact
+resumable prefix, including when cancellation happens before the first
+submission. Validate token IDs and reserve capacity in the graph.
+`with_lookahead` also lends the next slice so a paged embedding can stage
+it while the GPU runs. Qwen4 keeps its adaptive scheduling loop for runs
+whose sizes depend on earlier results.
+
+For a circular cache, set `engine::cache::Ring` to the logical window and
+the allocated slot count. `runs(pos)` visits the live rows oldest first.
+Glimmer uses those runs as views and reads the same segments from disk.
+Gemma uses `transfers` to pack a fixed-size allocation, leaving the unused
+tail untouched. Before taking an earlier checkpoint, call `holds` with the
+first position fed after restore and the maximum number of speculative
+writes beyond the committed position. Include both target and draft rings.
+
+Use `copy_prefix` for contiguous elements of the same type, and
+`host_copy_at` for strided layouts such as Qwen36's per-head KV. Both
+require idle host-visible storage. For a group of device copies, pass
+source and destination pairs in submission order to `blit_tensors`.
+The graph remains responsible for synchronization and for deciding which
+state must be restored after a rejection.
+
 ## Connect an assistant
 
 1. Validate the assistant against `DFlash2TargetInfo`. Identify the exact
@@ -50,7 +76,7 @@ temporary growth allocations in `MemoryPolicy`.
    target's output projection. Keep position selection, barriers and queue
    dependencies with the graph. See `qwen4exp::spec` for GPU selection of
    the next anchor and `glimmer::spec` for host selection.
-4. After completion, use `dflash2::Proposals::new` when the first token is a
+4. After completion, use `engine::proposals::Proposals::new` when the first token is a
    proposal, or `after_anchor` when slot zero is the input. Confidence always
    starts at zero. Pass `None` for an ungated run. Otherwise set
    `VerifyCost` from the measured first and marginal costs relative to one
@@ -60,6 +86,12 @@ temporary growth allocations in `MemoryPolicy`.
    stops, rejected rows, penalty counts and external copy proposals.
    Use `VerifySampling` and `spec_control::kept_rows` for the common parts.
 
+For chained MTP, `Proposals::stage_chain` passes the live token IDs and
+scores to the model's selection function. Qwen36 gates on cumulative
+probability. GLM also checks the probability of each later slot. Both keep
+the complete sampled chain. Models using the narrow Qwen draft head can
+store `engine::draft_vocab::DraftVocab` with each session and checkpoint.
+
 ## Register and exercise the backend
 
 Add one row to `generation_backends!` in [the registry](../src/registry.rs).
@@ -67,14 +99,17 @@ Include any platform condition, a module identifier, the Rust type, the
 checkpoint environment variable, whether the base checkpoint must support
 disk restore, and a pattern covering all architecture aliases. The row
 generates both conformance cases. Capabilities of a loaded model still come
-from `Capabilities::of`.
+from `Capabilities::of`. For a standard GGUF, implement
+`LanguageModel::gguf_stop_ids` using the checkpoint tokenizer. The server
+reads the context limit from the architecture key. Qwen4 converts its
+different GGUF schema before registry dispatch.
 
 For a Linux Glimmer checkpoint, after setting `LILY_GLIMMER_GGUF` and
 `LILY_DFLASH2`, run the following on a machine with sufficient memory.
 
 ```sh
 cargo test --locked --lib glimmer
-cargo test --locked --lib dflash2::proposals
+cargo test --locked --lib engine::
 cargo test --locked --test test_engine_conformance -- \
   --ignored --test-threads=1 glimmer::
 ```

@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory as _, FromArgMatches as _, Parser};
 use lily::engine::VisionMode;
-use lily::qwen4exp::NgramStorage;
+use lily::engine::ngram::NgramStorage;
 use lily::serve::api::{ThinkingBudgets, ThinkingDefaults};
 use lily::serve::dashboard::settings::FlagValue;
 use lily::serve::{ApiKey, SamplingOverrides, ServeOptions, parse_duration_secs};
@@ -545,7 +545,7 @@ fn run() -> Result<()> {
         ngram_lock: cli.ngram_lock,
         mtp_drafts: cli.mtp_drafts,
         dflash2: cli.dflash2,
-        loop_sidecar: lily::qwen4exp::loop_sidecar::LoopSidecarOptions::from_cli_and_env(
+        loop_sidecar: lily::engine::sidecar::LoopSidecarOptions::from_cli_and_env(
             cli.loop_sidecar,
             cli.loop_passes,
             cli.loop_adaptive,

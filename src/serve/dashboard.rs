@@ -83,7 +83,7 @@ use super::runtime::{self, Change, Refusal, RuntimeSettings};
 use super::session::{EntryView, Lineage, Lineages, SessionStore};
 use super::timings::Timings;
 use crate::engine::LanguageModel;
-use crate::qwen4exp::ngram::PagedTable;
+use crate::engine::ngram::PagedTable;
 use crate::thinking::ClosedBy;
 
 /// The files of `dashboard/dist/`, embedded by `build.rs`.

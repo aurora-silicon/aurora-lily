@@ -9,6 +9,8 @@ use anyhow::{Result, ensure};
 use super::model::{
     Inkling2Model, Inkling2State, MAX_SEQ, Scratch, capacity_cap, check_tokens,
 };
+use crate::engine::cache::{clone_tensor, host_copy};
+use crate::engine::prefill;
 use crate::engine::{
     CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi,
     SnapshotApi,
@@ -23,14 +25,6 @@ use crate::tensor::{DType, Tensor};
 
 /// Public alias for server wiring.
 pub type Inkling2Engine = Inkling2Model;
-
-pub(super) fn host_copy(src: &Tensor, dst: &Tensor, bytes: usize) {
-    assert!(bytes <= src.byte_len() && bytes <= dst.byte_len());
-    // SAFETY: both tensors are host-visible shared buffers, GPU idle.
-    unsafe {
-        core::ptr::copy_nonoverlapping(src.contents_ptr(), dst.contents_ptr(), bytes);
-    }
-}
 
 /// Recurrent state snapshot at one position: all 40 SWA KV rings, all 48
 /// short-convolution states (K, V, attn_post, ffn_post), DSpark's recurrent
@@ -163,30 +157,17 @@ impl DecodeStateApi for Inkling2State {
         let mut sconv = Vec::with_capacity(self.slots.len());
         for s in &self.slots {
             if s.swa {
-                let k = Tensor::zeros(ctx, s.k.shape(), DType::F16)?;
-                let v = Tensor::zeros(ctx, s.v.shape(), DType::F16)?;
-                host_copy(&s.k, &k, s.k.byte_len());
-                host_copy(&s.v, &v, s.v.byte_len());
-                swa_kv.push((k, v));
+                swa_kv.push((clone_tensor(ctx, &s.k)?, clone_tensor(ctx, &s.v)?));
             }
-            let copy = |h: &Tensor| -> Result<Tensor> {
-                let c = Tensor::zeros(ctx, h.shape(), DType::F32)?;
-                host_copy(h, &c, h.byte_len());
-                Ok(c)
-            };
             sconv.push([
-                copy(&s.k_hist)?,
-                copy(&s.v_hist)?,
-                copy(&s.attn_hist)?,
-                copy(&s.ffn_hist)?,
+                clone_tensor(ctx, &s.k_hist)?,
+                clone_tensor(ctx, &s.v_hist)?,
+                clone_tensor(ctx, &s.attn_hist)?,
+                clone_tensor(ctx, &s.ffn_hist)?,
             ]);
         }
         let (dspark_f_rnn, dspark_pos) = match &self.dspark {
-            Some(ds) => {
-                let f = Tensor::zeros(ctx, ds.f_rnn_last.shape(), DType::F32)?;
-                host_copy(&ds.f_rnn_last, &f, ds.f_rnn_last.byte_len());
-                (Some(f), ds.pos)
-            }
+            Some(ds) => (Some(clone_tensor(ctx, &ds.f_rnn_last)?), ds.pos),
             None => (None, 0),
         };
         let dflash2 = self.dflash2.as_ref().map(|d| d.snapshot(ctx)).transpose()?;
@@ -347,17 +328,9 @@ impl Inkling2Model {
     ) -> Result<usize> {
         check_tokens(tokens, self.cfg.vocab_unpadded)?;
         state.ensure_capacity(ctx, state.pos + tokens.len())?;
-        let chunk_max = scratch.max_rows;
-        let mut off = 0;
-        while off < tokens.len() {
-            // The previous chunk has also reached both draft contexts, so the
-            // caller can resume at this boundary without replaying any rows.
-            if stop() {
-                return Ok(off);
-            }
-            let chunk = (tokens.len() - off).min(chunk_max);
-            let is_last = off + chunk == tokens.len();
-            scratch.stage_tokens(&tokens[off..off + chunk])?;
+        let fed = prefill::chunks(tokens, scratch.max_rows, stop, |part, is_last| {
+            let chunk = part.len();
+            scratch.stage_tokens(part)?;
             let has_ds = self.dspark.is_some();
             let df_aux =
                 scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_prefill, 0usize, chunk));
@@ -402,9 +375,11 @@ impl Inkling2Model {
                 )?;
             }
             state.pos += chunk;
-            off += chunk;
-        }
-        if let Some(d) = draw {
+            Ok(())
+        })?;
+        if fed == tokens.len()
+            && let Some(d) = draw
+        {
             let cp = ctx.begin_concurrent()?;
             let out = scratch.next_token.view(0, &[1])?;
             sample_f32(
@@ -418,7 +393,7 @@ impl Inkling2Model {
             )?;
             cp.commit_wait()?;
         }
-        Ok(off)
+        Ok(fed)
     }
 }
 
@@ -488,7 +463,7 @@ impl crate::engine::Prefill for Inkling2Model {
         state: &mut Inkling2State,
         scratch: &mut Scratch,
         tokens: &[u32],
-        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
+        vision: Option<&crate::engine::media::VisionInput<'_>>,
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
         ensure!(vision.is_none(), "Qwen4 vision input is not valid for Inkling 2");
@@ -1201,6 +1176,10 @@ impl crate::engine::Speculation for Inkling2Model {
 
 impl LanguageModel for Inkling2Model {
     const MODEL_ID: &'static str = "inkling-2-mini";
+
+    fn gguf_stop_ids(g: &crate::gguf::Gguf) -> Result<Option<Vec<u32>>> {
+        super::tokenizer::stop_ids(g).map(Some)
+    }
 
     fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
         let explicit_slots = plan::explicit_slots(options);

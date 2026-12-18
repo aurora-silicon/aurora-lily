@@ -14,7 +14,7 @@ pub mod gguf;
 pub mod image;
 pub mod loop_sidecar;
 pub mod model;
-pub mod ngram;
+pub use crate::engine::ngram;
 pub mod positions;
 pub mod probe;
 pub mod route_predict;

@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::dflash2::DFlash2State;
+use crate::engine::cache::{Ring, copy_prefix};
 use crate::engine::{DecodeStateApi, Persistence, PrefixVisitor, Segment, SnapshotApi};
 use crate::metal::MetalContext;
 use crate::tensor::DType;
@@ -81,13 +82,7 @@ impl Glimmer {
     }
 }
 
-/// The two runs of physical slots covering the window ending before pos.
-pub(super) fn runs(pos: usize, slots: usize) -> [(usize, usize); 2] {
-    let len = pos.min(WINDOW);
-    let start = (pos - len) % slots;
-    let first = len.min(slots - start);
-    [(start, first), (0, len - first)]
-}
+const LOCAL_RING: Ring = Ring { window: WINDOW, slots: SLOTS };
 
 impl State {
     fn rings(&self) -> impl Iterator<Item = &Tensor> {
@@ -103,10 +98,9 @@ impl State {
         for t in self.rings() {
             let slots = t.shape()[0];
             let width = t.numel() / slots;
-            for (start, count) in runs(pos, slots) {
-                if count > 0 {
-                    out.push(t.view(start * width, &[count * width])?);
-                }
+            let plan = Ring { window: WINDOW, slots };
+            for (start, count) in plan.runs(pos) {
+                out.push(t.view(start * width, &[count * width])?);
             }
         }
         Ok(out)
@@ -152,8 +146,7 @@ impl DecodeStateApi for State {
             }
             let new = pair(ctx, cap)?;
             for (a, b) in new.iter().zip(old.iter()) {
-                a.view(0, &[self.pos * KV])?
-                    .write_bytes(&b.raw_bytes()[..self.pos * KV * 2])?;
+                copy_prefix(b, a, self.pos * KV)?;
             }
             *old = new;
         }
@@ -177,10 +170,7 @@ impl DecodeStateApi for State {
         fed_from: usize,
     ) -> Result<Option<Snapshot>> {
         // A rejected verify suffix may already have written VERIFY-1 slots.
-        if fed_from > pos
-            || pos > self.pos
-            || self.pos + VERIFY - pos.saturating_sub(WINDOW) > SLOTS
-        {
+        if !LOCAL_RING.holds(self.pos, fed_from, pos, VERIFY) {
             return Ok(None);
         }
         self.take(ctx, pos).map(Some)
@@ -209,8 +199,7 @@ impl DecodeStateApi for State {
                 continue;
             }
             for (a, b) in kv.iter().zip(&from.kv[i]) {
-                a.view(0, &[tokens * KV])?
-                    .write_bytes(&b.raw_bytes()[..tokens * KV * 2])?;
+                copy_prefix(b, a, tokens * KV)?;
             }
         }
         Ok(())
@@ -246,10 +235,7 @@ impl Persistence for Glimmer {
         ensure!(self.draft.is_none() && pos <= CONTEXT, "invalid Glimmer snapshot");
         let mut rings = Vec::new();
         for _ in 0..2 * (LAYERS - GLOBAL) {
-            for (_, n) in runs(pos, SLOTS) {
-                if n == 0 {
-                    continue;
-                }
+            for (_, n) in LOCAL_RING.runs(pos) {
                 let t = Tensor::zeros(ctx, &[n * KV], DType::F16)?;
                 t.fill_from(r)?;
                 rings.push(t);

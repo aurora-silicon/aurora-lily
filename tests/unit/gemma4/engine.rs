@@ -537,11 +537,11 @@ fn prompt_runs_agree_at_every_boundary() {
 /// window and this state wrote it; otherwise there is none.
 #[test]
 fn a_snapshot_taken_back_from_the_rings_is_the_one_taken_there() {
-    use super::{ring_holds, rings};
+    use super::{Ring, rings};
     let ctx = MetalContext::new().unwrap();
     let cfg = small();
     let mut st = Gemma4State::new(&ctx, &cfg, 16, 4096).unwrap();
-    let (window, slots) = (st.window, rings(&st)[0].1);
+    let (window, slots) = (st.window, rings(&st).next().unwrap().1);
     assert!(slots > window, "rings of {slots} for a window of {window}");
     let ring_bytes = |t: &Tensor| -> Vec<u8> {
         // SAFETY: host-visible buffers, the GPU idle on them.
@@ -550,7 +550,7 @@ fn a_snapshot_taken_back_from_the_rings_is_the_one_taken_there() {
     // "Feeds" position `q`: a pattern of its own into slot `q % slots` of
     // every ring, as a pass writes its rows' K and V.
     let feed = |st: &mut Gemma4State, q: usize| {
-        for (r, (ring, slots, per_slot)) in rings(st).into_iter().enumerate() {
+        for (r, (ring, slots, per_slot)) in rings(st).enumerate() {
             let at = (q % slots) * per_slot;
             for b in 0..per_slot {
                 // SAFETY: inside the ring (slot < slots); GPU idle.
@@ -613,9 +613,10 @@ fn a_snapshot_taken_back_from_the_rings_is_the_one_taken_there() {
         young.snapshot_at(&ctx, window / 2, 0).unwrap().expect("within the rings");
     same(&got, &want[0]);
 
-    assert!(ring_holds(1000, 0, 1000 - back, window, slots));
-    assert!(!ring_holds(1000, 0, 999 - back, window, slots));
-    assert!(ring_holds(40, 0, 10, window, slots));
-    assert!(!ring_holds(40, 11, 10, window, slots));
-    assert!(!ring_holds(40, 0, 41, window, slots));
+    let ring = Ring { window, slots };
+    assert!(ring.holds(1000, 0, 1000 - back, 0));
+    assert!(!ring.holds(1000, 0, 999 - back, 0));
+    assert!(ring.holds(40, 0, 10, 0));
+    assert!(!ring.holds(40, 11, 10, 0));
+    assert!(!ring.holds(40, 0, 41, 0));
 }

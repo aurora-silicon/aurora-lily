@@ -906,3 +906,18 @@ fn gemma4_audio_parts_parse_and_expand_placeholders() {
     assert!(expand_gemma4_placeholders(&[1, 300, 2], &ids, &mut []).is_err());
     assert!(expand_gemma4_placeholders(&[1, 102, 2], &ids, &mut []).is_err());
 }
+
+#[test]
+fn embedding_output_options_respect_each_projection_width() {
+    assert_eq!(
+        embedding_options(None, None, None, 128).unwrap(),
+        (EmbeddingFormat::Float, None, true)
+    );
+    assert_eq!(
+        embedding_options(Some("base64"), Some(128), Some(false), 128).unwrap(),
+        (EmbeddingFormat::Base64, Some(128), false)
+    );
+    assert!(embedding_options(None, Some(128), None, 64).is_err());
+    assert!(embedding_options(None, Some(0), None, 128).is_err());
+    assert!(embedding_options(Some("binary"), None, None, 128).is_err());
+}

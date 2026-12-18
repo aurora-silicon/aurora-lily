@@ -34,15 +34,25 @@ and a checkpoint with a drafter can report different features.
 
 Add one row to `generation_backends!` in `src/registry.rs`. It supplies the
 server, benchmark, probe, checkpoint tests and benchmark matrix. Dispatch
-selects a concrete model at startup. Embedding models have their own entry
-points.
+selects a concrete model at startup. For standard GGUF files, that same
+dispatch reads the graph's stop IDs before loading weights.
+
+EmbeddingGemma 2 and Mistral Embed register with `EmbeddingBackend`.
+They share output validation, float and base64 encoding, and usage
+accounting in `serve::api`. Each worker retains its own media preparation,
+batching, shutdown and optional timing fields.
 
 - Reuse the projection and grouped MoE helpers in `src/kernels/` for
   compatible weight layouts. The model selects the kernel family and
   workgroup sizes. On Linux, `ane_ffn` also handles projection loading,
   memory admission and row splits. Keep overlap and synchronization
   decisions with the graph.
-- Use the shared verifier sampling and prefix accounting in
+- Use `engine::prefill` for resumable prompt chunks and `engine::cache` for
+  circular windows, byte ranges and grouped copies. The graph owns the
+  layout and submission boundaries. Image spans and three-axis positions
+  live in `engine::media`. The original Qwen module paths remain available.
+- Use `engine::proposals` to collect completed DFlash2 blocks and native
+  MTP chains. Use the shared verifier sampling and prefix accounting in
   `kernels::sample` and `spec_control`. The model owns rollback and the
   point where verified rows become visible to the next step.
 - Map selected GGUF tensors through `gguf::Mapped`. Use the expert-cache
