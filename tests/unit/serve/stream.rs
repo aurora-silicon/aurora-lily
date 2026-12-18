@@ -657,7 +657,8 @@ fn inkling2_reasoning_followed_by_text_or_xml_tool_call() {
     assert_eq!(calls[0].arguments, r#"{"city":"Paris"}"#);
 
     // User stop string before <|end_message|> takes precedence over message terminator.
-    const STOP_TOK: &[&str] = &["<|message_model|><|content_text|>", "answerSTOP<|end_message|>"];
+    const STOP_TOK: &[&str] =
+        &["<|message_model|><|content_text|>", "answerSTOP<|end_message|>"];
     let mut p = OutputParser::new(
         detok(STOP_TOK),
         ParserConfig {
@@ -702,4 +703,70 @@ fn mistral5_streams_thinking_and_parallel_calls_at_eos() {
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].arguments, r#"{"key":"[TOOL_CALLS]"}"#);
     assert_eq!(calls[1].arguments, "{}");
+}
+
+#[test]
+fn glimmer_split_headers_multiple_recipients_and_atem() {
+    let schema=ToolSchema::from_request(&[serde_json::json!({"function":{"name":"f","parameters":{"properties":{"n":{"type":"integer"},"x":{"type":"string"}}}}})]).unwrap();
+    let text = concat!(
+        " to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>checking",
+        "<|eom|><|start|>assistant to=f<|message|><atem:function_calls>\n<atem:invoke name=\"f\">",
+        "<atem:parameter name=\"x\"> 01 </atem:parameter><atem:parameter name=\"n\">2</atem:parameter>",
+        "</atem:invoke></atem:function_calls><|eom|><|start|>assistant to=user<|message|>doneSTOPafter"
+    );
+    let mut p = OutputParser::new(
+        detok(&[]),
+        ParserConfig {
+            thinking_open: true,
+            tools: Some(schema),
+            stop_strings: vec!["STOP".into()],
+            raw: false,
+            tool_call_ends_thinking: false,
+        },
+    )
+    .with_tool_grammar(ToolGrammar::Glimmer);
+    let ids = text.bytes().map(|b| 1000 + u32::from(b)).collect::<Vec<_>>();
+    let (reasoning, body, calls) = text_of(&run(&mut p, &ids));
+    assert_eq!(reasoning, "plan");
+    assert_eq!(body, "checkingdone");
+    assert!(p.stopped);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&calls[0].arguments).unwrap(),
+        serde_json::json!({"x":" 01 ","n":2})
+    );
+}
+
+#[test]
+fn glimmer_keeps_plain_text_and_rejects_misdirected_calls() {
+    let call = r#"<atem:function_calls><atem:invoke name="f"></atem:invoke></atem:function_calls>"#;
+    for (header, body) in [
+        ("", "plain text"),
+        (" to=user<|message|>", call),
+        (" to=other<|message|>", call),
+    ] {
+        let schema = ToolSchema::from_request(&[
+            serde_json::json!({"function":{"name":"f","parameters":{"properties":{}}}}),
+        ])
+        .unwrap();
+        let mut p = OutputParser::new(
+            detok(&[]),
+            ParserConfig {
+                thinking_open: false,
+                tools: Some(schema),
+                stop_strings: vec![],
+                raw: false,
+                tool_call_ends_thinking: true,
+            },
+        )
+        .with_tool_grammar(ToolGrammar::Glimmer);
+        let ids = header
+            .bytes()
+            .chain(body.bytes())
+            .map(|b| 1000 + u32::from(b))
+            .collect::<Vec<_>>();
+        let (reasoning, text, calls) = text_of(&run(&mut p, &ids));
+        assert!(reasoning.is_empty() && calls.is_empty());
+        assert_eq!(text, body);
+    }
 }

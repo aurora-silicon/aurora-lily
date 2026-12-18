@@ -33,7 +33,7 @@
 #include "matmul.glsl"
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
-#if defined(KERNEL_inkling2_attn_mu) || defined(KERNEL_inkling2_attn_mu_split) || \
+#if defined(KERNEL_glimmer_attn_mu) || defined(KERNEL_inkling2_attn_mu) || defined(KERNEL_inkling2_attn_mu_split) || \
     defined(KERNEL_inkling2_attn_mu_rel_f32) || defined(KERNEL_inkling2_attn_mu_split_rel_f32) || \
     defined(KERNEL_inkling2_attn_mu_split_bk64_1_rel_f32)
 #if defined(KERNEL_inkling2_attn_mu_split) || defined(KERNEL_inkling2_attn_mu_split_rel_f32) || \
@@ -257,7 +257,7 @@ void main() {
 #endif
     }
     if (tid < BQ) {
-#ifdef ATTN_MU_SPLIT
+#if defined(ATTN_MU_SPLIT) || defined(KERNEL_glimmer_attn_mu)
         // Combine kernel adds the implicit zero attention sink once across all chunks.
         row_max[tid] = -1.0 / 0.0;
         row_sum[tid] = 0.0;
@@ -323,7 +323,11 @@ void main() {
     const uint srow = tid >> 3u, sblk = tid & 7u;
     int s_pos, s_lo;
     uint64_t s_rel_row = arg(3);
+#ifdef KERNEL_glimmer_attn_mu
+    const float s_sink = 0.0;
+#else
     const float s_sink = row_sink[srow];
+#endif
     {
         const uint P = P0 + srow;
         if (P < rows) {

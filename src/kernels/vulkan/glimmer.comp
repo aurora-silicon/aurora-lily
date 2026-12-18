@@ -1,0 +1,78 @@
+#version 460
+// Muse Glimmer 1.5. The GGUF carries the Q scale in the norm weights
+// and interleaves adjacent RoPE pairs. Global attention has no rotation.
+#include "common.glsl"
+
+#ifdef KERNEL_glimmer_qkv
+void main() {
+    const uint row = gl_WorkGroupID.y;
+    const uint head = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint pos = arg_u32(7) + row;
+    const uint slots = arg_u32(8);
+    const bool local = arg_u32(9) != 0u;
+    const bool query = head < 32u;
+    const uint i = (query ? row * 32u + head : row * 2u + head % 2u) * 32u + lane;
+    const uint dst = ((pos % slots) * 2u + head % 2u) * 32u + lane;
+    if (head >= 34u) {
+        vec4 v = F32x4(arg(2)).v[i];
+        U32x2(arg(6)).v[dst] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+        return;
+    }
+    vec4 x = F32x4(query ? arg(0) : arg(1)).v[i];
+    x *= inversesqrt(subgroupAdd(dot(x,x)) / 128.0 + 1e-5);
+    x *= F32x4(query ? arg(3) : arg(4)).v[lane];
+    if (local) {
+        vec2 a = float(pos) * pow(vec2(500000.0), -(2.0 * float(lane) + vec2(0,1)) / 64.0);
+        vec2 turns = round(a * 0.15915494309189535);
+        precise vec2 angle = (a - turns * 6.28125) - turns * 0.001935307179586477;
+        x = x * cos(angle).xxyy + x.yxwz * sin(angle).xxyy * vec4(-1,1,-1,1);
+    }
+    if (query) F32x4(arg(0)).v[i] = x;
+    else U32x2(arg(5)).v[dst] = uvec2(packHalf2x16(x.xy), packHalf2x16(x.zw));
+}
+#endif
+
+#ifdef KERNEL_glimmer_residual
+// One 128-thread group per row. Each lane retains 13 vec4s through
+// both reductions, so the next projection gets normalized inputs directly.
+shared float sums[4];
+float inv_rms(float ss, float eps) {
+    float s = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID == 0u) sums[gl_SubgroupID] = s;
+    barrier();
+    float total = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+    barrier();
+    return inversesqrt(total / 6656.0 + eps);
+}
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint base = gl_WorkGroupID.x * 1664u + tid;
+    vec4 x[13];
+    float ss = 0.0;
+    [[unroll]] for (uint j = 0u; j < 13u; j++) {
+        x[j] = F32x4(arg(0)).v[base + j * 128u];
+        ss += dot(x[j], x[j]);
+    }
+    float f = inv_rms(ss, 1e-8);
+    ss = 0.0;
+    [[unroll]] for (uint j = 0u; j < 13u; j++) {
+        uint i = base + j * 128u;
+        x[j] = F32x4(arg(1)).v[i] + x[j] * f * F32x4(arg(2)).v[tid + j * 128u];
+        F32x4(arg(1)).v[i] = x[j];
+        ss += dot(x[j], x[j]);
+    }
+    f = inv_rms(ss, 1e-5);
+    [[unroll]] for (uint j = 0u; j < 13u; j++) {
+        F32x4(arg(4)).v[base + j * 128u] = x[j] * f * F32x4(arg(3)).v[tid + j * 128u];
+    }
+}
+#endif
+
+#ifdef KERNEL_glimmer_logits
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint i = gl_GlobalInvocationID.x;
+    F32(arg(0)).v[i] = 20.0 * tanh(F32(arg(0)).v[i] * (0.19611613513818404 / 20.0));
+}
+#endif

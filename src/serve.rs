@@ -76,7 +76,7 @@ use crate::engine::{
     VisionMode, VisionTower,
 };
 use crate::generate::{DecodeCheckpointer, GenerateOptions, Generator};
-use crate::kernels::attention::{KvFormat, MAX_SEQ};
+use crate::kernels::attention::KvFormat;
 use crate::kernels::sample::SamplingParams;
 use crate::metal::MetalContext;
 use crate::qwen4exp::NgramStorage;
@@ -1050,7 +1050,7 @@ impl<M: LanguageModel> Engine<M> {
                 // Under an expert cache the plan keeps one full session at
                 // this context free, and the budget below is exactly that.
                 session_context: Some(SessionContext {
-                    max_seq: effective_max_seq(options.max_seq, 0),
+                    max_seq: effective_max_seq::<M>(options.max_seq, 0),
                     checkpoints: CHECKPOINTS_PER_SESSION,
                     kv_format: options.kv_format.unwrap_or_default(),
                 }),
@@ -1168,7 +1168,7 @@ impl<M: LanguageModel> Engine<M> {
         .with_hold(settings.pin_hold_handle())
         .with_mirror(board.pin_mirror());
         let max_seq =
-            effective_max_seq(options.max_seq, model.max_position_embeddings());
+            effective_max_seq::<M>(options.max_seq, model.max_position_embeddings());
         ensure!(max_seq > 1, "max_seq must be at least 2");
         let before_scratch = ctx.current_allocated();
         let mut scratch = model.new_scratch_with_capacity(&ctx, max_seq)?;
@@ -1286,8 +1286,8 @@ impl<M: LanguageModel> Engine<M> {
                 "session cache: decode checkpoints every {} generated tokens, at most {DECODE_CHECKPOINTS_PER_SESSION} per session{}",
                 options.decode_checkpoint_tokens,
                 model
-                    .session_bytes(4, 1)
-                    .zip(model.session_bytes(4, 0))
+                    .session_bytes(max_seq, 1)
+                    .zip(model.session_bytes(max_seq, 0))
                     .map(|(with, without)| format!(
                         " ({:.0} MB each)",
                         with.saturating_sub(without) as f64 / 1e6
@@ -1875,6 +1875,13 @@ fn gguf_config(path: &Path) -> Result<Value> {
         }));
     }
     let mut config = serde_json::json!({ "model_type": arch });
+    #[cfg(target_os = "linux")]
+    if arch == crate::glimmer::ARCH {
+        crate::glimmer::validate(&g)?;
+        config["eos_token_id"] = serde_json::json!(crate::glimmer::STOPS);
+        config["max_position_embeddings"] =
+            serde_json::json!(g.u64("muse-glimmer.context_length")?);
+    }
     if arch == crate::deepseek4::config::ARCH {
         let stops = crate::deepseek4::tokenizer::stop_ids(&g)?;
         config["eos_token_id"] = serde_json::json!(stops);
@@ -1944,8 +1951,8 @@ fn checkpoint_max_position_embeddings(model_dir: &Path) -> Result<usize> {
 /// The per-request context the server enforces: the flag, capped by the
 /// kernels' limit and by the window the checkpoint declares (the engine
 /// applies the same caps from the loaded model, so both sides agree).
-fn effective_max_seq(requested: usize, declared: usize) -> usize {
-    let max_seq = requested.min(MAX_SEQ);
+fn effective_max_seq<M: LanguageModel>(requested: usize, declared: usize) -> usize {
+    let max_seq = requested.min(M::KERNEL_CONTEXT);
     if declared > 0 { max_seq.min(declared) } else { max_seq }
 }
 
@@ -2106,6 +2113,15 @@ fn sampling_unvalidated(
         repetition_penalty: 1.0,
         seed: 0,
     };
+    #[cfg(target_os = "linux")]
+    if crate::gguf::is_gguf(model_dir) {
+        let g = crate::gguf::Gguf::open(model_dir)?;
+        if g.architecture()? == crate::glimmer::ARCH {
+            params.temperature = g.f32("general.sampling.temp")?;
+            params.top_p = g.f32("general.sampling.top_p")?;
+            params.top_k = usize::try_from(g.u64("general.sampling.top_k")?)?;
+        }
+    }
     let path = model_dir.join("generation_config.json");
     if let Ok(bytes) = std::fs::read(&path) {
         let cfg: Value =
@@ -3498,18 +3514,23 @@ fn run_with<M: LanguageModel + 'static>(
         None => ThinkingTexts::default(),
     };
     let thinking_tokens = thinking_tokens(generator.tokenizer(), &texts)?.map(Arc::new);
-    // Nano always reasons at one of three effort levels. It emits its
-    // own opener and does not accept Qwen's injected budget controls.
-    let nano = generator.tokenizer().tool_grammar() == tools::ToolGrammar::Mistral5;
+    // These templates select reasoning effort in the prompt and frame
+    // their own reasoning messages without Qwen's injected controls.
+    let native_effort = match generator.tokenizer().tool_grammar() {
+        tools::ToolGrammar::Mistral5 => {
+            Some("Mistral model settings (low, high or max)")
+        }
+        tools::ToolGrammar::Glimmer => {
+            Some("Glimmer reasoning strength (low, medium, high or xhigh)")
+        }
+        _ => None,
+    };
+    let has_reasoning = thinking_tokens.is_some() || native_effort.is_some();
     let thinking_given =
         options.flags.iter().any(|f| f.name == "thinking" && f.given.is_some());
     let defaults = Defaults {
         sampling: sampling_defaults(model_dir, &options.sampling)?,
-        thinking: default_thinking(
-            options.thinking,
-            thinking_given,
-            thinking_tokens.is_some() || nano,
-        ),
+        thinking: default_thinking(options.thinking, thinking_given, has_reasoning),
         reasoning_effort: options.reasoning_effort.clone(),
         thinking_controls: options.thinking_controls,
     };
@@ -3518,7 +3539,7 @@ fn run_with<M: LanguageModel + 'static>(
     // recorder opened it.
     let mut listing =
         dashboard::settings::build(&options.flags, &computed_defaults(model_dir));
-    apply_thinking_default(&mut listing, thinking_tokens.is_some() || nano);
+    apply_thinking_default(&mut listing, has_reasoning);
     let settings = Arc::new(runtime::RuntimeSettings::new(
         runtime::Snapshot {
             defaults: defaults.clone(),
@@ -3531,8 +3552,8 @@ fn run_with<M: LanguageModel + 'static>(
     ));
     eprintln!(
         "thinking controls: {}",
-        if nano {
-            "Mistral model settings (low, high or max), no budget injection".to_owned()
+        if let Some(levels) = native_effort {
+            format!("{levels}, no budget injection")
         } else {
             describe_thinking_defaults(
                 &options.thinking_controls,
@@ -3569,7 +3590,7 @@ fn run_with<M: LanguageModel + 'static>(
             Err(why) => format!("refused ({why})"),
         }
     );
-    let max_seq = effective_max_seq(
+    let max_seq = effective_max_seq::<M>(
         options.max_seq,
         checkpoint_max_position_embeddings(model_dir)?,
     );

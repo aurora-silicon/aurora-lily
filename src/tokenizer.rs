@@ -203,6 +203,30 @@ impl Tokenizer {
         if g.architecture()? == crate::embeddinggemma2::config::ARCH {
             return crate::embeddinggemma2::tokenizer::EmbeddingTokenizer::minimal_chat_tokenizer_from_gguf(&g);
         }
+        #[cfg(target_os = "linux")]
+        if g.architecture()? == crate::glimmer::ARCH {
+            use crate::glimmer::{STOPS, VOCAB};
+            let json = crate::glm53::tokenizer::bpe_json(
+                &g,
+                "inkling2",
+                &[crate::inkling2::tokenizer::GPT4O_SPLIT],
+                VOCAB,
+            )?;
+            let inner = tokenizers::Tokenizer::from_bytes(json.as_bytes())
+                .map_err(|e| anyhow::anyhow!("{e}"))
+                .context("building the Glimmer tokenizer")?;
+            // Transformers' generation tags annotate spans for training.
+            let template = g
+                .str("tokenizer.chat_template")?
+                .replace("{%- generation %}", "")
+                .replace("{%- endgeneration %}", "");
+            let mut t = Self::new(inner, &serde_json::Value::Null, template)?;
+            t.add_stop_tokens(&STOPS);
+            t.legacy_nothink_rewrite = false;
+            t.tool_grammar = crate::serve::tools::ToolGrammar::Glimmer;
+            t.bos_token = Some("<|begin_of_text|>".into());
+            return Ok(t);
+        }
         if g.architecture()? == crate::gemma4::config::ARCH {
             use crate::gemma4::tokenizer as gt;
             let inner =
@@ -549,7 +573,12 @@ impl Tokenizer {
         // Only pass the optional knobs when set, so the template's own
         // `is undefined` defaults apply otherwise.
         let mut extra = serde_json::Map::new();
-        if let Some(effort) = chat.reasoning_effort {
+        // Meta has no off setting. Use its minimum effort for these requests.
+        if self.tool_grammar == crate::serve::tools::ToolGrammar::Glimmer
+            && !chat.enable_thinking
+        {
+            extra.insert("reasoning_effort".into(), serde_json::json!("low"));
+        } else if let Some(effort) = chat.reasoning_effort {
             let effort = self.template_effort(effort).unwrap_or(effort);
             extra.insert(
                 "reasoning_effort".into(),
@@ -584,6 +613,11 @@ impl Tokenizer {
     /// accepts `low`/`medium`/`xhigh` (`high` -> `xhigh`); Qwen4 accepts
     /// `low`/`high`/`xhigh` (`medium` -> `high`, `high` -> `high`).
     pub fn template_effort(&self, value: &str) -> Option<&'static str> {
+        if self.tool_grammar == crate::serve::tools::ToolGrammar::Glimmer
+            && value == "high"
+        {
+            return Some("high");
+        }
         if self.effort_has_high {
             match value {
                 "low" => Some("low"),

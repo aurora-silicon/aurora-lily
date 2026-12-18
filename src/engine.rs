@@ -1455,6 +1455,10 @@ pub trait LanguageModel:
     /// The id the OpenAI-compatible API exposes.
     const MODEL_ID: &'static str;
 
+    /// Architectures with independent attention kernels may support a
+    /// longer context than the common split-attention scratch permits.
+    const KERNEL_CONTEXT: usize = crate::kernels::attention::MAX_SEQ;
+
     /// The id for the checkpoint at `path`: [`Self::MODEL_ID`], unless the
     /// type serves several models (`qwen36`'s dense `qwen35` files carry
     /// their own name). Read before the model loads.

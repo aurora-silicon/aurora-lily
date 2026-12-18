@@ -1,0 +1,128 @@
+# Muse Glimmer 1.5 30B
+
+The Linux Vulkan backend runs text generation from Meta's
+[INT4 Q4_K GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF).
+The [DFlash2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)
+is optional. Use its safetensors directory. The loader checks the target's
+geometry, quantization, layer schedule and special tokens before uploading
+weights. Other target formats, GGUF assistants and image or video inputs
+are unsupported.
+
+## Run
+
+```sh
+dir="$HOME/models/glimmer15"
+hf download meta-models/Muse-Glimmer-1.5-30B-GGUF \
+  Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --local-dir "$dir"
+model="$dir/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+./target/release/lily --model "$model" --max-seq 32768
+```
+
+To try speculative decoding, stop the plain server first.
+
+```sh
+hf download meta-models/Muse-Glimmer-1.5-30B-assistant \
+  config.json model.safetensors --local-dir "$dir/assistant"
+./target/release/lily --model "$model" --max-seq 32768 \
+  --dflash2 "$dir/assistant" --mtp-drafts 5
+```
+
+The target file occupies 15.7 GB. The assistant adds 5.5 GB on disk and
+uses lily's Q8_0 projection packing by default. Allow additional memory
+for scratch, session checkpoints and the OS. Start with a small context on
+a memory-constrained machine. The server takes the lower of the requested
+context, the model's 1,048,576-token limit and any memory-plan cap.
+
+## Requests
+
+Use `muse-glimmer-1.5-30b` at `/v1/chat/completions`. The tokenizer and
+template come from the target GGUF. The template accepts `low`, `medium`,
+`high` and `xhigh` reasoning effort. Disabling thinking requests the
+lowest effort and can still produce reasoning. Messages to `self` become
+`reasoning_content`. Commentary and replies to the user become `content`.
+ATEM invocations addressed to a declared function become tool calls.
+The end-of-message token separates recipients inside a turn. Only end of
+turn and end of text stop generation. Raw completions keep the wire format.
+
+## Execution
+
+* The 52 dense layers alternate three 2,048-token local layers with one
+  global layer. Local attention rotates adjacent Q/K pairs. Global layers
+  use no RoPE. Both use 32 query heads, two KV heads and a sigmoid gate.
+* Local KV rings keep one extra prefill chunk for parallel writes. The
+  13 global layers grow with the session, adding 13 KiB per token. Both
+  use FP16 regardless of `--kv-cache`. Checkpoints save the live windows.
+  Disk persistence and session rotation are available for the target alone.
+  Rotation also requires a resident load without a memory limit.
+* Prefill uses chunks up to 512 tokens and matrix units where available.
+  Decode and verification share Q4_K matrix-vector kernels. A fused kernel
+  applies the post-projection norm, residual add and next input norm.
+* DFlash2 takes the residuals after zero-based layers 1, 13, 25, 37 and 49.
+  It shares the embedding and output tables. Its bidirectional block has
+  one anchor and 15 prediction slots. `--mtp-drafts` caps verification
+  work. By default lily considers five proposals and uses selector
+  confidence to trim the tail. `LILY_DRAFT_GATE=0` disables trimming and
+  changes the default cap to two. Rejected rows stay outside the live cache and are overwritten
+  on the next step. The verifier also supports sampled context copying.
+
+## Check the port
+
+Run the kernel comparisons on a Vulkan device. To exercise the actual
+GGUF metadata, escaped user text and every effort level, also run the
+ignored checkpoint test.
+
+```sh
+cargo test --locked --lib glimmer
+LILY_GLIMMER_GGUF="$model" cargo test --locked --lib -- \
+  --ignored glimmer_published_checkpoint --test-threads=1
+```
+
+Use `lily-probe --model "$model" --tokens prompt.json --out result.json`
+with a JSON array of token IDs to compare greedy steps against another
+runtime using the same file. For performance measurements use
+`lily-bench` and interleave runs on the same input with and without
+`--dflash2 "$dir/assistant" --drafts 5`. Acceptance depends on the prompt.
+
+### M5 Max check on 2026-12-18
+
+On a 128 GB M5 Max running Linux 7.3.0-daily31+, commit `c703ad6`
+produced identical greedy token traces with and without the assistant
+on a repetitive Python completion. After one warm-up pair, three
+interleaved pairs gave the following decode rates. The assistant accepted
+53 of 55 proposals in each measured run. Less predictable prompts can
+benefit less or slow down.
+
+| Configuration | Run 1 (tok/s) | Run 2 (tok/s) | Run 3 (tok/s) |
+|---|---:|---:|---:|
+| Plain | 32.8 | 32.7 | 32.7 |
+| DFlash2, up to five proposals | 51.0 | 51.0 | 51.0 |
+
+The bench binary's SHA-256 was
+`4a3ede7a8af7568a2347e7c5d494e40242f7a8398b8f236bea15dd6879409d2c`.
+To reproduce the workload, generate the input below and alternate
+`lily-bench --model "$model" --prompt-text text --prompt-len 192 --decode-steps 64 --json-out run.json --tokens-out run`
+with the same command plus `--dflash2 "$dir/assistant" --drafts 5`.
+Use a separate output stem for each run.
+
+```python
+with open("text", "w") as f:
+    f.write("<|begin_of_text|># Python unit conversion utilities\n\n")
+    for unit, factor in [
+        ("kilometers", 1000), ("centimeters", 0.01), ("miles", 1609.344),
+        ("feet", 0.3048), ("inches", 0.0254), ("millimeters", 0.001),
+        ("yards", 0.9144),
+    ]:
+        for src, dst, op in [(unit, "meters", "*"), ("meters", unit, "/")]:
+            f.write(f"def {src}_to_{dst}(value: float) -> float:\n")
+            f.write(f'    """Convert {src} to {dst}."""\n')
+            f.write(f"    return value {op} {factor}\n\n")
+```
+
+The numerical comparison used llama.cpp on CPU with the same GGUF.
+Following the reference tokens, the five greedy choices after a 2,601-token
+prompt all matched. Seven of eight matched after the six-token prompt
+beginning with BOS and `The capital of France is`. On step six the two
+leading tokens exchanged places, with a reference log-probability gap of
+0.0073. The largest absolute difference in log probability at the reference
+winner across the two probes was 0.024. This check exercises the local
+ring wrap but does not establish accuracy at the full context limit.

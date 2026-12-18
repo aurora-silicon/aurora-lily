@@ -3,7 +3,7 @@
 Fast local inference of mixture-of-experts, hybrid language models, and
 multimodal embedding models on Apple Silicon running Linux. lily is a compact
 inference server with hand-written GPU kernels; this fork runs it on Linux
-through Vulkan (Mesa's Borealis driver) and serves eleven model families, from a
+through Vulkan (Mesa's Borealis driver) and serves twelve model families, from a
 16 GB laptop to a 128 GB workstation. The server is OpenAI-compatible
 (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`,
 tools, `reasoning_content`, streaming) and is used daily as a coding-agent
@@ -16,6 +16,7 @@ backend.
 | 16 GB  | Gemma 4 26B-A4B    | unsloth's UD-IQ2_M GGUF              | optional: Gemma's draft model |
 | 16 GB  | Inkling 2 Mini     | unsloth's UD-Q2_K_XL / UD-IQ2_XXS    | optional: DSpark (Q8_0)       |
 | 16 GB  | Qwen4-35B-A3B      | unsloth's UD-IQ1_M GGUF              | its MTP head                  |
+| 32 GB  | [Muse Glimmer 1.5 30B](docs/glimmer.md) | Meta INT4 Q4_K GGUF (text) | optional DFlash2 assistant |
 | 32 GB  | Qwen3.6-35B-A3B    | ggml-org's Q4_K_M GGUF               | its MTP head                  |
 | 32 GB  | Qwen4-35B-A3B      | unsloth's UD-IQ4_NL GGUF             | its MTP head                  |
 | 32 GB  | Gemma 4 26B-A4B    | unsloth's UD-Q5_K_M GGUF             | Gemma's draft model           |
@@ -462,6 +463,9 @@ llama-quantize --pure --token-embedding-type q8_0 --output-tensor-type q8_0 \
   dense GeGLU MLP and 128 experts with 8 active in every layer; drafts from
   Gemma's own draft model, which reads the target's caches
   ([docs/gemma4.md](docs/gemma4.md)).
+- **Muse Glimmer 1.5 30B** runs a dense 52-layer text graph with gated
+  grouped-query attention, sliding and global caches, and optional DFlash2
+  speculation ([setup and formats](docs/glimmer.md)).
 - **Inkling 2 Mini**: 26.4B total / ~3.4B–5.4B active looped MoE (24 physical
   layers with layers 6–17 looped 3× for 48 logical visits, 128 routed experts
   with 8 active and SITU activation, relative-position attention with zero

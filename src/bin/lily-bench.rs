@@ -10,7 +10,6 @@ use lily::engine::{
     BatchRow, CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions,
     RowsStepPhases, RowsStepTiming, ScratchApi,
 };
-use lily::kernels::attention::MAX_SEQ;
 use lily::kernels::sample::SamplingParams;
 use lily::metal::MetalContext;
 use lily::metal::profile::{self, PassProfile};
@@ -239,10 +238,6 @@ fn run() -> Result<()> {
         None if dflash2_active => 5,
         None => 0,
     };
-    if let Some(tail) = cli.tail_len {
-        // Before the model loads: a bad length fails as an argument error.
-        tail_total(&cli, tail)?;
-    }
     let _activity = lily::activity::Activity::begin("lily-bench");
     let params = if cli.sample {
         SamplingParams {
@@ -498,7 +493,11 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
         .checked_add(cli.decode_steps)
         .and_then(|tokens| tokens.checked_add(1))
         .ok_or_else(|| anyhow::anyhow!("benchmark token budget overflow"))?;
-    ensure!(max_seq <= MAX_SEQ, "benchmark exceeds model window {MAX_SEQ}");
+    let limit = M::KERNEL_CONTEXT;
+    ensure!(max_seq <= limit, "benchmark exceeds model window {limit}");
+    if let Some(tail) = cli.tail_len {
+        tail_total::<M>(cli, tail)?;
+    }
 
     let ctx = if cli.kernel_profile {
         MetalContext::new_with_profile(true)?
@@ -530,7 +529,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
     )?;
     let window = model.max_position_embeddings();
     let needed = match cli.tail_len {
-        Some(tail) if cli.batch_rows.is_none() => tail_total(cli, tail)?,
+        Some(tail) if cli.batch_rows.is_none() => tail_total::<M>(cli, tail)?,
         _ => max_seq,
     };
     ensure!(
@@ -811,17 +810,18 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
 
 /// The tokens a `--tail-len` run prefills: the context and `--tails` + 1
 /// chunks (the first is not measured), within the model window.
-fn tail_total(cli: &Cli, tail: usize) -> Result<usize> {
+fn tail_total<M: LanguageModel>(cli: &Cli, tail: usize) -> Result<usize> {
     ensure!(tail > 0, "--tail-len must be positive");
     ensure!(cli.tails > 0, "--tails must be positive");
+    let limit = M::KERNEL_CONTEXT;
     let total = cli
         .tails
         .checked_add(1)
         .and_then(|chunks| chunks.checked_mul(tail))
         .and_then(|chunks| chunks.checked_add(cli.prompt_len))
-        .filter(|&total| total < MAX_SEQ);
+        .filter(|&total| total < limit);
     total.ok_or_else(|| {
-        anyhow::anyhow!("context and tails exceed the model window {MAX_SEQ}")
+        anyhow::anyhow!("context and tails exceed the model window {limit}")
     })
 }
 
@@ -833,7 +833,7 @@ fn bench_tail<M: LanguageModel>(
     model: &M,
     tail: usize,
 ) -> Result<()> {
-    let total = tail_total(cli, tail)?;
+    let total = tail_total::<M>(cli, tail)?;
     let chunks = cli.tails + 1;
     let vocab = u32::try_from(model.vocab_size())?;
     let tokens = prompt_tokens_of(cli, vocab, total)?;

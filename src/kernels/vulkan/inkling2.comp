@@ -5629,7 +5629,7 @@ void main() {
 //               16 extent, 17 has_q_clip, 18 qk_clip, 19 log_floor, 20 log_alpha,
 //               21 chunks, 22 chunk_keys, 23 has_gate.
 // ---------------------------------------------------------------------------
-#if defined(KERNEL_inkling2_attn_split) || defined(KERNEL_inkling2_attn_split_rel_f32)
+#if defined(KERNEL_glimmer_attn_split) || defined(KERNEL_inkling2_attn_split) || defined(KERNEL_inkling2_attn_split_rel_f32)
 #ifdef KERNEL_inkling2_attn_split_rel_f32
 #define ASP_P0 12u
 #else
@@ -5704,7 +5704,11 @@ void main() {
             qv *= inversesqrt(128.0);
         }
         q[g] = qv;
+#ifdef KERNEL_glimmer_attn_split
+        sink[g] = 0.0;
+#else
         sink[g] = F32(arg(4)).v[r * nh + h];
+#endif
 #ifdef KERNEL_inkling2_attn_split_rel_f32
         if (lane < 4u) {
             const uint64_t R = arg(9) + 4u * ((uint64_t(r) * uint64_t(nh) + uint64_t(h)) * 16u + 4u * lane);
@@ -5808,10 +5812,14 @@ void main() {
                          + asp_acc[2][lane] * f2 + asp_acc[3][lane] * f3;
             const float l_tot = asp_l[0] * f0 + asp_l[1] * f1 + asp_l[2] * f2 + asp_l[3] * f3;
             if (chunks == 1u) {
+#ifdef KERNEL_glimmer_attn_split
+                vec4 res = a / l_tot;
+#else
                 const float M0 = max(M, 0.0);
                 const float w = M == -1.0 / 0.0 ? 0.0 : exp(M - M0);
                 const float L = exp(-M0) + l_tot * w;
                 vec4 res = (M == -1.0 / 0.0) ? vec4(0.0) : ((a * w) / L);
+#endif
                 const uint64_t q_off = (uint64_t(r) * uint64_t(nh) + uint64_t(h)) * 128u * 4u;
                 if (has_gate != 0u) {
                     const vec4 gv = F32x4(arg(8) + q_off).v[lane];
@@ -5843,7 +5851,7 @@ void main() {
 // Combine grid: (nh, rows, 1), 128 threads (1 thread per head_dim element 0..127).
 // Buffers: 0 partial, 1 out, 2 gate (optional).
 // Params: 3 nh, 4 chunks (<= 128), 5 has_gate.
-#ifdef KERNEL_inkling2_attn_combine
+#if defined(KERNEL_inkling2_attn_combine) || defined(KERNEL_glimmer_attn_combine)
 shared float acb_m[128];
 shared float acb_w[128];
 shared float acb_lw[128];
@@ -5860,7 +5868,11 @@ void main() {
     const uint64_t P = arg(0) + 4u * ((uint64_t(r) * uint64_t(nh) + uint64_t(h)) * uint64_t(chunks) * 130u);
 
     // Implicit zero attention sink at score 0.0 -> M >= 0.0.
+#ifdef KERNEL_glimmer_attn_combine
+    float mx = -1.0 / 0.0;
+#else
     float mx = 0.0;
+#endif
     if (tid < chunks) {
         const float m = F32(P).v[tid * 130u];
         acb_m[tid] = m;
@@ -5881,7 +5893,11 @@ void main() {
 
     // Accumulate both L and a sequentially in chunk order so empty trailing chunks
     // (w == 0) cannot alter floating-point rounding between decode(1) and verify(m).
+#ifdef KERNEL_glimmer_attn_combine
+    float L = 0.0;
+#else
     float L = exp(-M);
+#endif
     float a = 0.0;
     for (uint c = 0u; c < chunks; c++) {
         const float w = acb_w[c];

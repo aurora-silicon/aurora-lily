@@ -12,6 +12,7 @@ fn aliases_dispatch_to_their_generation_engine() {
     for arch in ["deepseek4", "glm5-next", "qwen4_exp", "gemma4"] {
         assert!(id(arch).is_some(), "{arch}");
     }
+    assert_eq!(id("muse-glimmer").is_some(), cfg!(target_os = "linux"));
     assert_eq!(id(crate::mistral5::ARCH).is_some(), cfg!(target_os = "linux"));
     assert_eq!(id(crate::embeddinggemma2::config::ARCH), None);
     assert_eq!(id(crate::mistral_embed::MODEL_TYPE), None);
