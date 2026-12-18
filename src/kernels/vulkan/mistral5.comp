@@ -272,13 +272,51 @@ void main() {
 }
 #endif
 
-#ifdef KERNEL_nano_expert
+#if defined(KERNEL_nano_expert) || defined(KERNEL_nano_grouped)
 // E2M1 low nibble first, one biased exponent per 32 consecutive weights.
 vec4 fp4(uvec4 v) {
     // Twice the eight E2M1 magnitudes fit in one word, low nibble first.
     uvec4 mag = (uvec4(0xc8643210u) >> ((v & 7u) * 4u)) & 15u;
     return uintBitsToFloat(floatBitsToUint(vec4(mag) * 0.5) | ((v & 8u) << 28u));
 }
+#endif
+#ifdef KERNEL_nano_grouped
+// Each subgroup evaluates one output row for up to four occurrences
+// of one expert. Reuse the MXFP4 unpack and scale while preserving the
+// per-token arithmetic and subgroup reduction of the single-row path.
+void main() {
+    uint k = arg_u32_ro(5), n = k == 768 ? 4096 : 768;
+    uint count = U32(arg(2)).v[0];
+    for (uint tile = gl_WorkGroupID.y; tile < count; tile += gl_NumWorkGroups.y) {
+        uint expert = U32x4(arg(2)).v[1 + tile * 2].x;
+        uvec4 slots = U32x4(arg(2)).v[2 + tile * 2];
+        uint base = (expert * n + ROW) * (k / 8);
+        uvec4 input_base = (k == 768 ? slots / 10 : slots) * (k / 4);
+        vec4 acc = vec4(0);
+        for (uint i = LANE; i < k / 8; i += 32) {
+            uint w = U32(arg(0)).v[base + i];
+            uint e = uint(U8(arg(1)).v[(base + i) / 4]);
+            float scale = uintBitsToFloat(e << 23);
+            uvec4 v = uvec4(w) >> uvec4(0, 4, 8, 12);
+            vec4 a = fp4(v), b = fp4(v >> 16u);
+            [[unroll]] for (uint r = 0; r < 4; r++) {
+                if (slots[r] != 0xffffffffu) {
+                    uint at = input_base[r] + 2 * i;
+                    acc[r] += scale * (dot(a, F32x4(arg(3)).v[at]) +
+                                       dot(b, F32x4(arg(3)).v[at + 1]));
+                }
+            }
+        }
+        acc = subgroupAdd(acc);
+        if (LANE == 0)
+            for (uint r = 0; r < 4; r++)
+                if (slots[r] != 0xffffffffu)
+                    F(4, slots[r] * n + ROW) = k == 768 ? relu2(acc[r]) : acc[r];
+    }
+}
+#endif
+
+#ifdef KERNEL_nano_expert
 void main() {
     uint slot = TOKEN * 10 + gl_WorkGroupID.y, k = arg_u32_ro(5);
     uint expert = U32(arg(2)).v[slot];

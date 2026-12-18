@@ -62,6 +62,46 @@ unsupported. The graph uses float32 caches regardless of `--kv-cache`.
 It uses BF16 dense weights directly, with float32 accumulation and no
 runtime FP8 rounding. Expect differences from the NVIDIA FP8 path.
 
+## Matrix prefill
+
+On Linux with a resident checkpoint and verified 16×16 BF16 matrix
+support, enable the wide prefill graph with one switch.
+
+```sh
+LILY_NANO_MATRIX=1 ./target/release/lily --model "$model" \
+  --bind 127.0.0.1:8080 --stats-db off
+```
+
+Check for `split BF16 true` and the actual row count in the startup log.
+Lily chooses the largest power of two from 32 to 1,024 that fits after
+reserving the session and MTP scratch. Set `LILY_PREFILL_CHUNK` to compare
+specific widths. With streamed experts or too little space, Lily retains
+the narrow GPU graph. A partial chunk under 32 tokens always uses the
+original projections. Decode and MTP verification are unchanged.
+
+The first recurrent block keeps the original float reduction. On a
+2,051-token prompt, starting matrix multiplication at the input changed
+the top token and raised KL divergence from the reference to 0.684.
+Starting after the first block restored the top token and brought KL
+down to 0.0067. The effect of rounding on routing varied across prompts
+and did not decrease consistently as more blocks stayed in float.
+
+The matrix kernels read the checkpoint's BF16 weights directly. They
+round each float input to BF16 and also multiply the BF16 residual of
+that rounding, accumulating both products in float. With at least 128
+rows and 24 KiB of workgroup memory, the GPU groups the ten selections
+per token by expert. Each tile evaluates up to sixteen selections with
+the same MXFP4 weights and writes results back in router order. Smaller
+wide batches group four selections at a time with the original float
+arithmetic. The indexer scores up to 32 queries at once, keeping each
+query's causal limit and its own 2,048 selected keys.
+
+Matrix reduction order and input rounding can change logits and expert
+selection. The mode is opt-in and has its own disk cache format. To use
+the original GPU calculation, unset both `LILY_NANO_MATRIX` and
+`LILY_ANE_PREFILL`. To add the ANE projections below, set both
+`LILY_NANO_MATRIX=1` and `LILY_ANE_PREFILL=fp16`.
+
 ## ANE prefill
 
 On a Linux system with a supported ANE, try FP16 prefill with the resident
@@ -93,23 +133,64 @@ Rounding can change routing, logits and generated tokens. Disk sessions
 are separated by precision, layer count and chunk settings.
 
 - `LILY_ANE_PREFILL=0` keeps all operations on the GPU.
-- `LILY_ANE_PREFILL_M` sets the ANE chunk width (default 128).
+- `LILY_ANE_PREFILL_M` sets the ANE chunk width (default 128, or the
+  GPU chunk width with matrix prefill).
   `LILY_ANE_PREFILL_MIN_ROWS` sets the smallest eligible chunk (default 32).
 - `LILY_ANE_PREFILL_LAYERS` can lower the eight-layer cap.
 - For a GPU-only control at the same width, set `LILY_ANE_PREFILL=0` and
   `LILY_PREFILL_CHUNK=128`. Both width settings take powers of two from
-  8 through 256. The ANE minimum must fit the selected width.
+  8 through 1,024. The ANE minimum must fit the selected width.
 
 To compare the final distributions with GPU-only prefill, including the
 transition to sparse attention, run the checkpoint test on an idle machine.
 
 ```sh
-LILY_MISTRAL5_DIR="$model" LILY_ANE_PREFILL=fp16 cargo test --release \
+LILY_MISTRAL5_DIR="$model" LILY_NANO_MATRIX=1 LILY_ANE_PREFILL=fp16 \
+  cargo test --release \
   --locked --lib nano_ane_matches_gpu_prefill -- --ignored --nocapture
 ```
 
-### M5 Max measurements
+### Matrix prefill measurements
 
+On 17 December 2026 a 128 GB M5 Max ran Linux 7.3.0-daily29+ and
+Borealis on mains power, with maximum fans before each benchmark.
+The prompt was the first 1,024 tokens of the Python reference. Each
+warmed run generated 64 tokens greedily with adaptive MTP. All nine
+runs produced the same token IDs (digest `77d8d9ffdd106816`). The table
+reports medians and prefill ranges, interleaved ABC, CBA, BAC.
+
+| Configuration | Prompt tokens/s (range) | Prompt time | Decode tokens/s |
+| --- | ---: | ---: | ---: |
+| A · Original GPU + ANE, 128 rows (`aed162c`) | 236.0 (236.0–236.1) | 4.339 s | 65.4 |
+| B · Matrix GPU, 1,024 rows | 1,098.4 (1,096.3–1,099.9) | 0.932 s | 66.5 |
+| C · Matrix GPU + ANE, 1,024 rows | 1,139.0 (1,138.5–1,141.5) | 0.899 s | 65.7 |
+
+The combined path saved 3.44 seconds per prompt. The ANE contributed
+33 ms at the same width and required 1.81 GB plus about two seconds
+once at model load. The second control run accepted 26 of 41 proposals
+and decoded at 55.3 tokens/s. The others accepted 36 of 57. No runs
+were discarded. These are warm prefill results for one text and length.
+
+Use the original benchmark binary for A. For B and C, run the new
+binary with the corresponding ANE setting and no width overrides.
+
+```sh
+LILY_NANO_MATRIX=1 LILY_ANE_PREFILL=fp16 ./target/release/lily-bench \
+  --model "$model" --prompt-text tools/reference/mistral5_reference.py \
+  --prompt-len 1024 --decode-steps 64 --drafts 3 --json-out nano-matrix.json
+```
+
+On the checkpoint test, float grouping preserved the eight-row logits
+and MTP proposals exactly. Matrix GPU and matrix GPU plus ANE preserved
+the top token at 1,025, 2,051 and 2,115 tokens. KL divergence from the
+float reference peaked at 0.00674 and 0.00661 respectively (rounded up).
+At the default 131,072-token server context the combined path loaded
+eight ANE programs. Repeating a 2,192-token HTTP prompt reused 2,191
+tokens and produced the same response.
+
+### Original ANE measurements
+
+The following results predate expert grouping and matrix prefill.
 On 17 December 2026 the 128 GB M5 Max ran Linux 7.3.0 with Borealis,
 mains power and maximum fans. Each row is the median of three warmed
 runs interleaved across the same binary. The workload used the first
@@ -128,6 +209,7 @@ variation. The ANE setup took 1.7–1.9 seconds once per model load, so
 a warm server benefits more than a single short request.
 
 ```sh
+# Use the pre-matrix build (aed162c) to reproduce this table.
 for mode in 0:8 0:128 fp16:128; do
   width=${mode#*:}
   LILY_ANE_PREFILL=${mode%:*} LILY_PREFILL_CHUNK="$width" \

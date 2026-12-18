@@ -1,0 +1,134 @@
+#version 460
+// Keep float residuals across layers. Split the activation into two
+// BF16 operands once per projection, then share each weight load between
+// their products. A single BF16 rounding can change early router choices.
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+#include "matmul.glsl"
+
+#ifdef KERNEL_nano_split
+void main() {
+    uint i = gl_GlobalInvocationID.x, size = arg_u32_ro(2);
+    if (i >= size) return;
+    vec4 x = F32x4(arg(0)).v[i];
+    bf16vec4 high = bf16(x);
+    BF16x4(arg(1)).v[i] = high;
+    BF16x4(arg(1)).v[size + i] = bf16(x - vec4(high));
+}
+#endif
+
+// The 64-deep pairing from gemm.comp. One subgroup owns 32 x 64,
+// clamping input rows on the final tile and masking the stores.
+#define READ_A(m, p, q) \
+    MatA m##0, m##1, m##2, m##3; \
+    MAT_K64_A(m##0, m##1, m##2, m##3, a.v[p], a.v[p+1], a.v[p+2], a.v[p+3], \
+              a.v[q], a.v[q+1], a.v[q+2], a.v[q+3], odd)
+#ifdef KERNEL_nano_matrix
+#define PRODUCT(j,t) \
+    MAT_K64_B(bm, t, v0, v1, v2, v3) \
+    c0##j = coopMatMulAdd(h##t, bm, c0##j); \
+    c1##j = coopMatMulAdd(i##t, bm, c1##j); \
+    c0##j = coopMatMulAdd(l##t, bm, c0##j); \
+    c1##j = coopMatMulAdd(m##t, bm, c1##j);
+#define COLUMN(j) { \
+    uint base = offset + 16 * j * stride; \
+    uvec4 v0 = b.v[base], v1 = b.v[base+stride], v2 = b.v[base+2*stride], v3 = b.v[base+3*stride]; \
+    MatB bm; \
+    PRODUCT(j,0) PRODUCT(j,1) PRODUCT(j,2) PRODUCT(j,3) \
+}
+#define STORE(c, r, j) \
+    for (uint t = 0; t < 2; t++) { \
+        uint outrow = row + 16 * r + t; \
+        if (outrow < rows) { \
+            vec4 v = vec4(c[4*t], c[4*t+1], c[4*t+2], c[4*t+3]); \
+            if (activate) { v = 16.0 * tanh(max(v, 0.0) / 16.0); v *= v; } \
+            F32x4(arg(2)).v[(outrow*n + col + 16*j)/4] = v; \
+        } \
+    }
+void main() {
+    uint stride = arg_u32_ro(3) / 8, rows = arg_u32_ro(5);
+    bool activate = arg_u32_ro(4) != 0;
+    uint n = gl_NumWorkGroups.y * 64;
+    uint row = gl_WorkGroupID.x * 32 + mat_lane_row();
+    uint col = gl_WorkGroupID.y * 64 + mat_lane_col();
+    uint odd = 16 * mat_a_odd(), low = rows * stride;
+    U32x4 a = U32x4(arg(1)), b = U32x4(arg(0));
+    uint x0 = min(row,rows-1)*stride + 4*mat_a_half();
+    uint x1 = min(row+1,rows-1)*stride + 4*mat_a_half();
+    uint x2 = min(row+16,rows-1)*stride + 4*mat_a_half();
+    uint x3 = min(row+17,rows-1)*stride + 4*mat_a_half();
+    MatC c00 = MatC(0.), c01 = MatC(0.), c02 = MatC(0.), c03 = MatC(0.);
+    MatC c10 = MatC(0.), c11 = MatC(0.), c12 = MatC(0.), c13 = MatC(0.);
+    for (uint g = 0; g < stride; g += 8) {
+        uint offset = col * stride + mat_lane_row() / 2 + g;
+        READ_A(h, x0+g, x1+g)
+        READ_A(i, x2+g, x3+g)
+        READ_A(l, x0+g+low, x1+g+low)
+        READ_A(m, x2+g+low, x3+g+low)
+        COLUMN(0) COLUMN(1) COLUMN(2) COLUMN(3)
+    }
+    STORE(c00,0,0) STORE(c01,0,1) STORE(c02,0,2) STORE(c03,0,3)
+    STORE(c10,1,0) STORE(c11,1,1) STORE(c12,1,2) STORE(c13,1,3)
+}
+#endif
+
+#ifdef KERNEL_nano_mx
+// Expand two E2M1 codes per word in parallel. Each half has a sign,
+// two exponent bits and a significand bit. Magnitude 1 represents 0.5,
+// then codes 2..7 advance by one BF16 half-exponent step apiece.
+uvec4 unpack8(uint w, uint e) {
+    uvec4 v = uvec4(w) >> uvec4(0, 8, 16, 24);
+    v = (v & 15) | ((v & 240) << 12);
+    uvec4 mag = v & 0x70007u;
+    uvec4 nonzero = ((mag + 0x70007u) & 0x80008u) >> 3;
+    uvec4 normal = ((mag & 0x60006u) + 0x60006u) & 0x80008u;
+    mag &= (normal >> 3) * 7;
+    uvec4 bits = (e - 1) * 128 * nonzero + (mag << 6);
+    if (e == 1) bits = (mag << 6) + ((nonzero - (normal >> 3)) << 6);
+    return (e == 0 ? uvec4(0) : bits) | ((v & 0x80008u) << 12);
+}
+#define WEIGHT(i) unpack8(U32(arg(0)).v[p + i*stride], uint(U8(arg(1)).v[(p + i*stride)/4]))
+#define MX_STEP(j,t) \
+    MAT_K64_B(bm, t, v0, v1, v2, v3) \
+    c##j = coopMatMulAdd(h##t, bm, c##j); \
+    c##j = coopMatMulAdd(l##t, bm, c##j);
+#define MX_COLUMN(j) { \
+    uint p = offset + 16 * j * stride; \
+    uvec4 v0 = WEIGHT(0), v1 = WEIGHT(1), v2 = WEIGHT(2), v3 = WEIGHT(3); \
+    MatB bm; \
+    MX_STEP(j,0) MX_STEP(j,1) MX_STEP(j,2) MX_STEP(j,3) \
+}
+#define MX_STORE(j) { \
+    vec4 v = vec4(c##j[4*i], c##j[4*i+1], c##j[4*i+2], c##j[4*i+3]); \
+    if (k == 768) { v = 16.0 * tanh(max(v, 0.0) / 16.0); v *= v; } \
+    F32x4(arg(4)).v[(slots[i]*n + col + 16*j)/4] = v; \
+}
+// Every slot in a 16 x 64 tile picked the same expert. The rows of
+// the up projection read one per token, the down projection one per
+// slot. Stores scatter back to the router's original top-ten order.
+void main() {
+    uint k = arg_u32_ro(5), n = k == 768 ? 4096 : 768;
+    uint tile = gl_WorkGroupID.y;
+    if (tile >= U32(arg(2)).v[0]) return;
+    uint expert = U32(arg(2)).v[4 + tile * 20];
+    uint row = mat_lane_row(), col = gl_WorkGroupID.x * 64 + mat_lane_col();
+    uvec2 slots = U32x2(arg(2)).v[4 + tile * 10 + row / 2];
+    uvec2 inrow = mix(slots, uvec2(0), equal(slots, uvec2(0xffffffffu)));
+    if (k == 768) inrow /= 10;
+    uint stride = k / 8, low = arg_u32_ro(6) * stride;
+    uint odd = 16 * mat_a_odd();
+    U32x4 a = U32x4(arg(3));
+    uvec2 x = inrow * stride + 4 * mat_a_half();
+    MatC c0 = MatC(0.), c1 = MatC(0.), c2 = MatC(0.), c3 = MatC(0.);
+    for (uint g = 0; g < stride; g += 8) {
+        uint offset = (expert * n + col) * stride + row / 2 + g;
+        READ_A(h, x.x+g, x.y+g)
+        READ_A(l, x.x+g+low, x.y+g+low)
+        MX_COLUMN(0) MX_COLUMN(1) MX_COLUMN(2) MX_COLUMN(3)
+    }
+    for (uint i = 0; i < 2; i++) {
+        if (slots[i] == 0xffffffffu) continue;
+        MX_STORE(0) MX_STORE(1) MX_STORE(2) MX_STORE(3)
+    }
+}
+#endif

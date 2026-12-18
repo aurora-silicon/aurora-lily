@@ -14,7 +14,7 @@ fn nano_sparse_selection_and_attention() -> Result<()> {
         ids.sort_unstable();
         let selected = Tensor::zeros(&ctx, &[2048], DType::U32)?;
         let scores = Tensor::from_f32(&ctx, &scores, &[n])?;
-        let g = Graph { rows: 1, ctx: &ctx, pass: ctx.begin()? };
+        let g = Graph { split: None, rows: 1, ctx: &ctx, pass: ctx.begin()? };
         if n > 2048 {
             g.run("nano_select", &[&scores, &selected], &[n], (1, 1), 256)?;
         }
@@ -39,7 +39,7 @@ fn nano_sparse_selection_and_attention() -> Result<()> {
 #[test]
 fn nano_mxfp4_and_bias_routing() -> Result<()> {
     let ctx = MetalContext::new()?;
-    let g = Graph { rows: 1, ctx: &ctx, pass: ctx.begin()? };
+    let g = Graph { split: None, rows: 1, ctx: &ctx, pass: ctx.begin()? };
     let logits = Tensor::zeros(&ctx, &[512], DType::F32)?;
     let mut bias = vec![0.; 512];
     bias[511] = 0.25;
@@ -66,7 +66,7 @@ fn nano_mxfp4_and_bias_routing() -> Result<()> {
 #[test]
 fn nano_three_updates_after_one_decay() -> Result<()> {
     let ctx = MetalContext::new()?;
-    let g = Graph { rows: 1, ctx: &ctx, pass: ctx.begin()? };
+    let g = Graph { split: None, rows: 1, ctx: &ctx, pass: ctx.begin()? };
     let f = |x: &[f32]| Tensor::from_f32(&ctx, x, &[x.len()]);
     let bf = |x: &[f32]| Tensor::from_f32_as_bf16(&ctx, x, &[x.len()]);
     let q = f(&[1.; 128])?;
@@ -154,7 +154,7 @@ fn nano_prefill_matches_individual_projections() -> Result<()> {
     let w = Tensor::from_f32_as_bf16(&ctx, &weights, &[n, k])?;
     let x = Tensor::from_f32(&ctx, &inputs, &[width, k])?;
     for rows in (1..=17).chain([31, 32, 63, 127, 128, width - 1, width]) {
-        let g = Graph { rows, ctx: &ctx, pass: ctx.begin()? };
+        let g = Graph { split: None, rows, ctx: &ctx, pass: ctx.begin()? };
         let y = f32s(&ctx, rows * n)?;
         g.linear(&w, &x, &y, false)?;
         g.pass.commit_wait()?;
@@ -176,7 +176,7 @@ fn nano_prefill_matches_individual_projections() -> Result<()> {
 fn nano_causal_indexer_crosses_sparse_boundary() -> Result<()> {
     let ctx = MetalContext::new()?;
     let n = 2050;
-    let g = Graph { rows: 3, ctx: &ctx, pass: ctx.begin()? };
+    let g = Graph { split: None, rows: 3, ctx: &ctx, pass: ctx.begin()? };
     // The first row still sees a dense prefix. The second row must
     // exclude the future key even though it has the largest score.
     let keys: Vec<_> = (0..n).flat_map(|i| [i as f32; 128]).collect();
@@ -212,7 +212,7 @@ fn nano_mtp_shift_norm_and_residual() -> Result<()> {
     let h = bf(&[2.5; 3072])?;
     let out = f32s(&ctx, 2 * 6144)?;
     for skip in 0..=1 {
-        let g = Graph { rows: 2, ctx: &ctx, pass: ctx.begin()? };
+        let g = Graph { split: None, rows: 2, ctx: &ctx, pass: ctx.begin()? };
         g.run(
             "nano_mtp_input",
             &[&embedding, &ids, &prev, &hidden, &e, &h, &out],
@@ -229,7 +229,7 @@ fn nano_mtp_shift_norm_and_residual() -> Result<()> {
             assert!(row.iter().all(|y| (*y - expected).abs() < 1e-6));
         }
     }
-    let g = Graph { rows: 1, ctx: &ctx, pass: ctx.begin()? };
+    let g = Graph { split: None, rows: 1, ctx: &ctx, pass: ctx.begin()? };
     for routed in 0..=1 {
         g.run(
             "nano_mtp_add",
@@ -395,7 +395,7 @@ fn nano_draft_projection_matches_striped_q4() -> Result<()> {
         DraftHead::pack(&ctx, &Tensor::from_f32_as_bf16(&ctx, &weights, &[4, 3072])?)?;
     let out = f32s(&ctx, 4)?;
     let input = Tensor::from_f32(&ctx, &x, &[3072])?;
-    let g = Graph { rows: 1, ctx: &ctx, pass: ctx.begin()? };
+    let g = Graph { split: None, rows: 1, ctx: &ctx, pass: ctx.begin()? };
     head.project(&g, &input, &out)?;
     g.pass.commit_wait()?;
     for (row, got) in weights.chunks_exact(3072).zip(out.to_f32()?) {
@@ -420,7 +420,7 @@ fn nano_draft_projection_matches_striped_q4() -> Result<()> {
 #[test]
 fn nano_mxfp4_all_codes_and_scales() -> Result<()> {
     let ctx = MetalContext::new()?;
-    let g = Graph { rows: 1, ctx: &ctx, pass: ctx.begin()? };
+    let g = Graph { split: None, rows: 1, ctx: &ctx, pass: ctx.begin()? };
     // Probe both halves of every packed byte through the down projection.
     // Every row has one nonzero coefficient, so no tolerance is needed.
     let mut packed = vec![0u8; 32 * 2048];
@@ -489,43 +489,221 @@ fn nano_ane_matches_gpu_prefill() -> Result<()> {
     ))?;
     let params = SamplingParams::greedy();
     let draw = Some(Draw { params: &params, step: 0 });
-    let mut state = model.new_state(&ctx, 2100)?;
-    let mut s = model.new_scratch_with_capacity(&ctx, 2100)?;
-    for n in [rows + 1, 2051] {
-        let mut run = |model: &Nano| -> Result<_> {
+    let mut state = model.new_state(&ctx, 2200)?;
+    let mut s = model.new_scratch_with_capacity(&ctx, 2200)?;
+    for n in [rows + 1, 2051, 2115] {
+        let mut run = |model: &Nano, s: &mut Scratch| -> Result<_> {
             state.reset()?;
-            model.prefill(&ctx, &mut state, &mut s, &prompt[..n], draw)?;
+            model.prefill(&ctx, &mut state, s, &prompt[..n], draw)?;
             let logits = s.logits.to_f32()?;
             let first = s.next.to_u32()?[0];
-            let drafts = model.propose(&ctx, &mut state, &s, first, 3, &params, 1)?;
+            let drafts = model.propose(&ctx, &mut state, s, first, 3, &params, 1)?;
             Ok((logits, first, drafts))
         };
-        let accelerated = run(&model)?;
+        let accelerated = run(&model, &mut s)?;
         let ane = model.ane.take();
-        let wide = run(&model)?;
+        let matrix = run(&model, &mut s)?;
+        let split = s.split.take();
+        let wide = run(&model, &mut s)?;
         model.prefill_rows = ROWS;
-        let reference = run(&model)?;
+        let reference = run(&model, &mut s)?;
         assert!(reference == wide, "GPU results changed with chunk width at {n}");
+        s.split = split;
         model.ane = ane;
         model.prefill_rows = rows;
-        let (a, b) = (&reference.0, &accelerated.0);
-        assert!(b.iter().all(|x| x.is_finite()));
-        assert_ne!(a, b, "ANE projection did not affect the logits");
-        let lse = |v: &[f32]| {
-            let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-            max + v.iter().map(|&x| (x as f64 - max).exp()).sum::<f64>().ln()
-        };
-        let (za, zb) = (lse(a), lse(b));
-        let kl = a
-            .iter()
-            .zip(b)
-            .map(|(&x, &y)| {
-                let logp = x as f64 - za;
-                logp.exp() * (logp - (y as f64 - zb))
-            })
-            .sum::<f64>();
-        eprintln!("{n} tokens: GPU {}, ANE {}, KL {kl:.6}", reference.1, accelerated.1);
-        assert!(kl < 0.1, "ANE prefill distribution diverged");
+        for (label, candidate) in [("matrix", &matrix), ("ANE", &accelerated)] {
+            let (a, b) = (&reference.0, &candidate.0);
+            assert!(b.iter().all(|x| x.is_finite()));
+            if label == "ANE" {
+                assert_ne!(a, b, "ANE projection did not affect the logits");
+            }
+            let lse = |v: &[f32]| {
+                let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                max + v.iter().map(|&x| (x as f64 - max).exp()).sum::<f64>().ln()
+            };
+            let (za, zb) = (lse(a), lse(b));
+            let kl = a
+                .iter()
+                .zip(b)
+                .map(|(&x, &y)| {
+                    let logp = x as f64 - za;
+                    logp.exp() * (logp - (y as f64 - zb))
+                })
+                .sum::<f64>();
+            eprintln!(
+                "{n} tokens: GPU {}, {label} {}, KL {kl:.8}",
+                reference.1, candidate.1
+            );
+            assert!(kl < 0.1, "{label} prefill distribution diverged");
+            assert_eq!(reference.1, candidate.1, "{label} first token at {n}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nano_grouped_experts_keep_slot_order() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    for rows in [32, 129, ane::MAX_ROWS] {
+        let g = Graph { split: None, rows, ctx: &ctx, pass: ctx.begin()? };
+        let slots = rows * 10;
+        // Force one partial tile and long runs of the same expert. Slots
+        // in a group are unordered, but the original output order is fixed.
+        let ids: Vec<u32> =
+            (0..slots).map(|i| u32::from(i % 7 == 0 || i == 13)).collect();
+        let idx =
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[slots], DType::U32)?;
+        let groups = Tensor::zeros(&ctx, &[4 + 8 * slots], DType::U32)?;
+        g.dispatch("nano_group", &[&idx, &groups], &[slots], (1, 1, 1), 256)?;
+        g.pass.commit_wait()?;
+        for (k, n) in [(768, 4096), (4096, 768)] {
+            let g = Graph { split: None, rows, ctx: &ctx, pass: ctx.begin()? };
+            let bytes: Vec<u8> =
+                (0..2 * n * k / 2).map(|i| (i * 17 + i / 307) as u8).collect();
+            let exps: Vec<u8> =
+                (0..2 * n * k / 32).map(|i| 124 + (i % 4) as u8).collect();
+            let values: Vec<_> = (0..if k == 768 { rows * k } else { slots * k })
+                .map(|i| ((i * 11 + i / 71) % 29) as f32 / 512. - 0.025390625)
+                .collect();
+            let w = Tensor::from_bytes(&ctx, &bytes, &[bytes.len()], DType::I8)?;
+            let scales = Tensor::from_bytes(&ctx, &exps, &[exps.len()], DType::I8)?;
+            let x = Tensor::from_f32(&ctx, &values, &[values.len()])?;
+            let y = Tensor::zeros(&ctx, &[n * slots], DType::F32)?;
+            let reference = Tensor::zeros(&ctx, &[n * slots], DType::F32)?;
+            g.dispatch(
+                "nano_grouped",
+                &[&w, &scales, &groups, &x, &y],
+                &[k],
+                (1, 256, 1),
+                128,
+            )?;
+            g.run(
+                "nano_expert",
+                &[&w, &scales, &idx, &x, &reference],
+                &[k],
+                (1, 10),
+                128,
+            )?;
+            g.pass.commit_wait()?;
+            let actual = y.to_f32()?;
+            assert!(
+                actual == reference.to_f32()?,
+                "grouped result mismatch, {k} x {n}"
+            );
+            for (slot, &id) in ids.iter().enumerate().step_by(13) {
+                let offset = (if k == 768 { slot / 10 } else { slot }) * k;
+                for row in 0..4 {
+                    let j = (id as usize * n + row) * k;
+                    let dot = crate::cpu_ref::nano_mxfp4_dot(
+                        &values[offset..offset + k],
+                        &bytes[j / 2..],
+                        &exps[j / 32..],
+                    );
+                    let expected = if k == 768 {
+                        (16. * (dot.max(0.) / 16.).tanh()).powi(2)
+                    } else {
+                        dot
+                    };
+                    assert!((actual[slot * n + row] - expected).abs() < 0.0001);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nano_split_matrix_matches_f32() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    if !ctx.matrix_units() {
+        return Ok(());
+    }
+    let (n, k) = (128, 768);
+    let weight: Vec<f32> =
+        (0..n * k).map(|i| ((i * 7 + i / 11) % 51) as f32 / 256. - 0.1).collect();
+    let weight = crate::cpu_ref::round_bf16(&weight);
+    let w = Tensor::from_f32_as_bf16(&ctx, &weight, &[n, k])?;
+    for rows in [31, 32, 33, 127, 128, 256] {
+        let activate = rows % 2 != 0;
+        let split = f32s(&ctx, rows * k)?;
+        let g =
+            Graph { split: Some(split.clone()), rows, ctx: &ctx, pass: ctx.begin()? };
+        let input: Vec<_> = (0..rows * k)
+            .map(|i| ((i * 31 + i / 13) % 73) as f32 / 73. - 0.5)
+            .collect();
+        let x = Tensor::from_f32(&ctx, &input, &[rows, k])?;
+        let y = f32s(&ctx, rows * n)?;
+        g.linear(&w, &x, &y, activate)?;
+        g.pass.commit_wait()?;
+        let expected = crate::cpu_ref::gemm_nt(&input, &weight, rows, k, n);
+        for (&a, b) in y.to_f32()?.iter().zip(expected) {
+            let v = if activate { (16. * (b.max(0.) / 16.).tanh()).powi(2) } else { b };
+            assert!((a - v).abs() < 0.0001, "{rows} rows: {a} vs {v}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nano_matrix_experts_match_cpu() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    if !ctx.matrix_units() || ctx.max_workgroup_shared_memory() < 24 * 1024 {
+        return Ok(());
+    }
+    let rows = 128;
+    let slots = rows * 10;
+    let ids: Vec<u32> = (0..slots)
+        .map(|i| match i {
+            0 => 0,
+            1..=15 => 1,
+            16..=31 => 2,
+            32..=48 => 3,
+            _ => 4,
+        })
+        .collect();
+    let idx =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[slots], DType::U32)?;
+    let groups = Tensor::zeros(&ctx, &[4 + slots * 20], DType::U32)?;
+    let bytes: Vec<u8> =
+        (0..5 * 768 * 4096 / 2).map(|i| (i * 37 + i / 131) as u8).collect();
+    let scales: Vec<u8> = (0..bytes.len() / 16).map(|i| 119 + (i % 6) as u8).collect();
+    let weights = Tensor::from_bytes(&ctx, &bytes, &[bytes.len()], DType::I8)?;
+    let exps = Tensor::from_bytes(&ctx, &scales, &[scales.len()], DType::I8)?;
+    let bank = [weights.clone(), exps.clone(), weights, exps];
+    let input: Vec<_> =
+        (0..rows * 768).map(|i| ((i * 17 + i / 7) % 59) as f32 / 351. - 0.08).collect();
+    let latent = Tensor::from_f32(&ctx, &input, &[input.len()])?;
+    let mid = f32s(&ctx, slots * 4096)?;
+    let out = f32s(&ctx, slots * 768)?;
+    let split = f32s(&ctx, slots * 4096)?;
+    let g = Graph { split: None, rows, ctx: &ctx, pass: ctx.begin()? };
+    g.mx_experts(&bank, &idx, &groups, &split, [&latent, &mid, &out])?;
+    g.pass.commit_wait()?;
+    let (hidden, output) = (mid.to_f32()?, out.to_f32()?);
+    for slot in [0, 1, 15, 16, 31, 32, 48, 49, slots - 1] {
+        for (k, n, x, y) in
+            [(768, 4096, &input, &hidden), (4096, 768, &hidden, &output)]
+        {
+            let at = if k == 768 { slot / 10 * k } else { slot * k };
+            for j in [0, 1, 15, 16, 31, 32, 63, 64, n - 1] {
+                let w = (ids[slot] as usize * n + j) * k;
+                let dot = crate::cpu_ref::nano_mxfp4_dot(
+                    &x[at..at + k],
+                    &bytes[w / 2..],
+                    &scales[w / 32..],
+                );
+                let want = if k == 768 {
+                    (16. * (dot.max(0.) / 16.).tanh()).powi(2)
+                } else {
+                    dot
+                };
+                let got = y[slot * n + j];
+                assert!(
+                    (got - want).abs() < 0.0001 * (1. + want.abs()),
+                    "{slot} {k} {j} got {got} expected {want}"
+                );
+            }
+        }
     }
     Ok(())
 }

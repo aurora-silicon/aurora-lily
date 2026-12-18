@@ -1,0 +1,49 @@
+#version 460
+// One list per expert. Keep the original slot numbers so neither the
+// down projection nor the weighted sum needs a permutation pass.
+#define LILY_BF16_BITS
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+#define NONE 65535u
+
+#if defined(KERNEL_nano_group) || defined(KERNEL_nano_group16)
+// One shared link for every top-ten slot of a 1,024-row prompt chunk.
+#ifdef KERNEL_nano_group16
+#define VECTORS 4
+#else
+#define VECTORS 1
+#endif
+shared uint head[512];
+shared uint16_t link[10240];
+shared uint count;
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    head[tid] = NONE;
+    head[tid + 256] = NONE;
+    if (tid == 0) count = 0;
+    barrier();
+    for (uint i = tid; i < arg_u32_ro(2); i += 256) {
+        uint expert = U32(arg(0)).v[i];
+        link[i] = uint16_t(atomicExchange(head[expert], i));
+    }
+    barrier();
+    for (uint expert = tid; expert < 512; expert += 256) {
+        uint i = head[expert];
+        while (i != NONE) {
+            uint index = atomicAdd(count, 1);
+            uint base = 1 + (1 + VECTORS) * index;
+            U32x4(arg(1)).v[base] = uvec4(expert, 0, 0, 0);
+            for (uint j = 0; j < VECTORS; j++) {
+                uvec4 slots = uvec4(0xffffffffu);
+                for (uint r = 0; r < 4 && i != NONE; r++) {
+                    slots[r] = i;
+                    i = link[i];
+                }
+                U32x4(arg(1)).v[base + 1 + j] = slots;
+            }
+        }
+    }
+    barrier();
+    if (tid == 0) U32(arg(1)).v[0] = count;
+}
+#endif

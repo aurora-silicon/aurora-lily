@@ -61,7 +61,7 @@ impl DraftHead {
             scales: f32s(ctx, blocks)?,
             rows,
         };
-        let g = Graph { ctx, pass: ctx.begin()?, rows: 1 };
+        let g = Graph { split: None, ctx, pass: ctx.begin()?, rows: 1 };
         g.run(
             "nano_pack_draft",
             &[weights, &head.codes, &head.scales],
@@ -235,7 +235,7 @@ impl Nano {
         if drafts == 0 || state.pos + 1 >= state.max_cap {
             return Ok(Vec::new());
         }
-        let g = Graph { ctx, pass: ctx.begin()?, rows: 1 };
+        let g = Graph { split: None, ctx, pass: ctx.begin()?, rows: 1 };
         self.chain(g, state, s, first, drafts, params, step)
     }
 
@@ -418,7 +418,7 @@ impl Nano {
         if !rollback && !draft_next {
             return Ok(Vec::new());
         }
-        let g = Graph { ctx, pass: ctx.begin()?, rows: 1 };
+        let g = Graph { split: None, ctx, pass: ctx.begin()?, rows: 1 };
         if rollback {
             if v.params.uses_penalties() {
                 for &id in &v.draws[kept..] {
