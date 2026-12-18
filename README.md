@@ -26,7 +26,7 @@ backend.
 | 64 GB  | Inkling 2 Mini     | ggml-org's Q8_0 GGUF                 | DSpark (Q8_0 / BF16)          |
 | 64 GB  | Qwen3.8-Flash-Next | antirez's Q2 GGUF                    | its MTP head                  |
 | 64 GB  | Agnes 3.0 Flash    | lily's q8_0 conversion               | its MTP head                  |
-| 128 GB | [Mistral 5 Nano Preview](docs/mistral5.md) | original NemoChonk 95B BF16 + MXFP4 | native MTP (resident, text only) |
+| 128 GB | [Mistral 5 Nano Preview](docs/mistral5.md) | original NemoChonk 95B BF16 + MXFP4 | automatic matrix + ANE prefill and native MTP when supported (resident, text only) |
 | 128 GB | Qwen3.8-Flash-Next | lily's 4-bit conversions (q4-xl, q4) | its MTP head                  |
 | 128 GB | Qwen4-35B-A3B      | unsloth's UD-Q8_K_XL GGUF            | its MTP head                  |
 | 128 GB | Inkling 2 Mini     | ggml-org's BF16 GGUF                 | DSpark (BF16)                 |

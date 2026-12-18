@@ -350,14 +350,25 @@ impl LanguageModel for Nano {
             .memory_limit
             .unwrap_or(u64::MAX)
             .saturating_sub(ctx.current_allocated() as u64 + reserve + session_bytes);
-        let (prefill_rows, ane) =
-            ane::plan(ctx, &w, placement, spare, host_spare, reserve + session_bytes);
+        let wide = ane::matrix_enabled(
+            ctx.matrix_units(),
+            std::env::var("LILY_NANO_MATRIX").ok().as_deref(),
+        );
+        let (prefill_rows, ane) = ane::plan(
+            ctx,
+            &w,
+            placement,
+            spare,
+            host_spare,
+            reserve + session_bytes,
+            wide,
+        );
         let scratch = ane::extra_scratch(prefill_rows);
         let extra = ane.as_ref().map_or(0, |a| a.non_vulkan);
         if let Some(a) = &ane {
             format.push_str(&a.cache_tag);
         }
-        let matrix = prefill_rows >= 32 && ane::matrix_enabled(ctx);
+        let matrix = prefill_rows >= 32 && wide;
         if matrix {
             // Rounding and the reduction order can affect routing. Keep
             // prefix caches separate even when the ANE is unavailable.

@@ -10,9 +10,10 @@ operators. `lily --help` lists every flag; how the engine works inside is in
 Linux. Use `reasoning_effort` to select `low`, `high` (default) or `max`.
 The model can emit reasoning at every level. Lily returns it separately
 in `reasoning_content`. Tool calls are delivered at the end of the turn.
-With resident weights, `LILY_NANO_MATRIX=1` enables [wide GPU prefill](mistral5.md#matrix-prefill)
-and `LILY_ANE_PREFILL=fp16` enables
-[ANE prompt projections](mistral5.md#ane-prefill).
+Resident Nano automatically uses [matrix prefill](mistral5.md#matrix-prefill)
+and [ANE projections](mistral5.md#ane-prefill) when supported. Set
+`LILY_ANE_PREFILL=0` for GPU only or `LILY_NANO_MATRIX=0` to restore the
+original float path with automatic offload disabled.
 
 A `gemma-embedding2` checkpoint (with `--mmproj` for images, audio and video;
 [embeddinggemma2.md](embeddinggemma2.md)) or a `mistral_contrastive` checkpoint
