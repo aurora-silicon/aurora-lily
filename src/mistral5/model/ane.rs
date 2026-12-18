@@ -14,7 +14,8 @@ use crate::{
 use anyhow::Context;
 use std::{cell::RefCell, time::Instant};
 
-pub(super) const MAX_ROWS: usize = 256;
+pub(super) const MAX_ROWS: usize = 1024;
+pub(super) const SCORE_ROWS: usize = 32;
 const INPUT: usize = 3072;
 const OUTPUT: usize = 3072 + 9216 + 4608 + 1536;
 
@@ -26,11 +27,19 @@ pub(super) struct Prefill {
 }
 
 pub(super) fn extra_scratch(rows: usize) -> u64 {
-    rows.saturating_sub(ROWS) as u64 * (5 << 20)
+    // Project the entire chunk together, but reuse the expensive
+    // indexer scores in short windows. Each score row spans CONTEXT.
+    // The other arrays total 555 KiB/row with split activations and MTP.
+    (rows.saturating_sub(ROWS) as u64 * (640 << 10))
+        + (rows.min(SCORE_ROWS).saturating_sub(ROWS) * CONTEXT * 4) as u64
 }
 
 fn number(key: &str) -> Option<usize> {
     std::env::var(key).ok()?.parse().ok()
+}
+
+pub(super) fn matrix_enabled(ctx: &MetalContext) -> bool {
+    ctx.matrix_units() && std::env::var("LILY_NANO_MATRIX").as_deref() == Ok("1")
 }
 
 pub(super) fn plan(
@@ -49,14 +58,22 @@ pub(super) fn plan(
             && (ROWS..=MAX_ROWS).contains(n)
             && extra_scratch(*n) <= spare
     };
-    let gpu = number("LILY_PREFILL_CHUNK").filter(fits).unwrap_or(ROWS);
+    // Wide matrix multiplies round differently. Leave the original
+    // projection path in place unless the operator opts in.
+    let wide = matrix_enabled(ctx);
+    let default = if wide {
+        [1024, 512, 256, 128, 64, 32].into_iter().find(fits).unwrap_or(ROWS)
+    } else {
+        ROWS
+    };
+    let gpu = number("LILY_PREFILL_CHUNK").filter(fits).unwrap_or(default);
     let env = std::env::var("LILY_ANE_PREFILL").ok();
     let Some(cfg) =
         parse_prefill_env_with_default(env.as_deref(), None, AneQuant::Fp16)
     else {
         return (gpu, None);
     };
-    let rows = number("LILY_ANE_PREFILL_M").unwrap_or(128);
+    let rows = number("LILY_ANE_PREFILL_M").unwrap_or(if wide { gpu } else { 128 });
     let min_rows = number("LILY_ANE_PREFILL_MIN_ROWS").unwrap_or(32);
     if !fits(&rows) || !(2..=rows).contains(&min_rows) {
         eprintln!(

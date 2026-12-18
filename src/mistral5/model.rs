@@ -38,6 +38,7 @@ pub struct Nano {
     w: Weights,
     ane: Option<ane::Prefill>,
     prefill_rows: usize,
+    matrix: bool,
     draft_head: Option<DraftHead>,
     draft_gate: bool,
     copy_limit: usize,
@@ -222,6 +223,8 @@ pub struct Scratch {
     latent: Tensor,
     mid: Tensor,
     expert: Tensor,
+    groups: Tensor,
+    split: Option<Tensor>,
     routed: Tensor,
 }
 impl ScratchApi for Scratch {
@@ -354,7 +357,13 @@ impl LanguageModel for Nano {
         if let Some(a) = &ane {
             format.push_str(&a.cache_tag);
         }
-        eprintln!("Mistral 5 Nano: prefill {prefill_rows} rows");
+        let matrix = prefill_rows >= 32 && ane::matrix_enabled(ctx);
+        if matrix {
+            // Rounding and the reduction order can affect routing. Keep
+            // prefix caches separate even when the ANE is unavailable.
+            format.push_str(&format!("-split-after-first-v1-{prefill_rows}"));
+        }
+        eprintln!("Mistral 5 Nano: prefill {prefill_rows} rows, split BF16 {matrix}");
         let available = budget
             .min(o.memory_limit.unwrap_or(u64::MAX).saturating_sub(extra as u64))
             .saturating_sub(ctx.current_allocated() as u64 + reserve + scratch);
@@ -367,6 +376,7 @@ impl LanguageModel for Nano {
             w,
             ane,
             prefill_rows,
+            matrix,
             draft_head,
             draft_gate,
             copy_limit,
@@ -554,7 +564,7 @@ impl LanguageModel for Nano {
             iq: f(512)?,
             ik: f(128)?,
             iw: f(4)?,
-            scores: f(CONTEXT)?,
+            scores: f32s(ctx, rows.min(ane::SCORE_ROWS) * CONTEXT)?,
             selected: u(rows * 2048)?,
             router: f(512)?,
             ids: u(rows * 10)?,
@@ -562,6 +572,9 @@ impl LanguageModel for Nano {
             latent: f(768)?,
             mid: f(40960)?,
             expert: f(7680)?,
+            // At most one descriptor per slot for either tile width.
+            groups: u(rows * 10 * 20 + 4)?,
+            split: self.matrix.then(|| f(40960)).transpose()?,
             routed: f(3072)?,
         })
     }
@@ -644,6 +657,7 @@ impl LanguageModel for Nano {
 }
 
 struct Graph<'a> {
+    split: Option<Tensor>,
     ctx: &'a MetalContext,
     pass: ComputePass<'a>,
     rows: usize,
@@ -677,6 +691,55 @@ impl Graph<'_> {
             Grid::Threadgroups { groups, threadgroup: (threads, 1, 1) },
         )
     }
+    fn split_input(&self, x: &Tensor, split: &Tensor, elements: usize) -> Result<()> {
+        ensure!(
+            split.numel() >= elements && x.numel() >= elements,
+            "Nano split scratch too small"
+        );
+        let size = elements / 4;
+        self.dispatch(
+            "nano_split",
+            &[x, split],
+            &[size],
+            (size.div_ceil(256), 1, 1),
+            256,
+        )
+    }
+
+    fn mx_experts(
+        &self,
+        b: &[Tensor; 4],
+        ids: &Tensor,
+        groups: &Tensor,
+        split: &Tensor,
+        buffers: [&Tensor; 3],
+    ) -> Result<()> {
+        let [latent, mid, expert] = buffers;
+        let slots = self.rows * 10;
+        // Each expert needs at most one partial tile. Every further tile
+        // consumes sixteen more slots. This bounds both the scratch and
+        // the dispatch without a CPU readback of the actual tile count.
+        let tiles = slots.min(512 + slots.saturating_sub(512) / 16);
+        ensure!(groups.numel() >= 4 + 20 * tiles, "Nano route scratch too small");
+        self.dispatch("nano_group16", &[ids, groups], &[slots], (1, 1, 1), 256)?;
+        self.split_input(latent, split, self.rows * 768)?;
+        self.dispatch(
+            "nano_mx",
+            &[&b[0], &b[1], groups, split, mid],
+            &[768, self.rows],
+            (64, tiles, 1),
+            32,
+        )?;
+        self.split_input(mid, split, slots * 4096)?;
+        self.dispatch(
+            "nano_mx",
+            &[&b[2], &b[3], groups, split, expert],
+            &[4096, slots],
+            (12, tiles, 1),
+            32,
+        )
+    }
+
     fn linear(&self, w: &Tensor, x: &Tensor, y: &Tensor, activate: bool) -> Result<()> {
         let (n, k) = (w.shape()[0], w.shape()[1]);
         ensure!(
@@ -687,6 +750,20 @@ impl Graph<'_> {
                 && k.is_multiple_of(4),
             "invalid Nano projection"
         );
+        if self.rows >= 32
+            && n.is_multiple_of(64)
+            && k.is_multiple_of(64)
+            && let Some(split) = &self.split
+        {
+            self.split_input(x, split, k * self.rows)?;
+            return self.dispatch(
+                "nano_matrix",
+                &[w, split, y],
+                &[k, activate as usize, self.rows],
+                (self.rows.div_ceil(32), n / 64, 1),
+                32,
+            );
+        }
         self.dispatch(
             match self.rows {
                 1 => "nano_linear",
@@ -815,18 +892,33 @@ impl Graph<'_> {
             )?;
             self.linear(&idx.q, &s.update, &s.iq, false)?;
             self.linear(&idx.weights, &s.x, &s.iw, false)?;
-            let n = pos + 1;
-            self.run(
-                "nano_scores",
-                &[&kv[2], &s.iq, &s.iw, &s.scores],
-                &[n],
-                (
-                    (pos + self.rows).div_ceil(8).min(32768),
-                    (pos + self.rows).div_ceil(262144),
-                ),
-                256,
-            )?;
-            self.run("nano_select", &[&s.scores, &s.selected], &[n], (1, 1), 256)?;
+            // All rows can share the same KV prefix. Only the scores
+            // are temporary. Keep each selected set for the final MQA.
+            for first in (0..self.rows).step_by(ane::SCORE_ROWS) {
+                let rows = (self.rows - first).min(ane::SCORE_ROWS);
+                let end = pos + first + rows;
+                if end <= 2048 {
+                    continue;
+                }
+                let n = pos + first + 1;
+                let iq = s.iq.view(first * 512, &[rows * 512])?;
+                let iw = s.iw.view(first * 4, &[rows * 4])?;
+                let selected = s.selected.view(first * 2048, &[rows * 2048])?;
+                self.dispatch(
+                    "nano_scores",
+                    &[&kv[2], &iq, &iw, &s.scores],
+                    &[n],
+                    (end.div_ceil(8).min(32768), end.div_ceil(262144), rows),
+                    256,
+                )?;
+                self.dispatch(
+                    "nano_select",
+                    &[&s.scores, &selected],
+                    &[n],
+                    (1, 1, rows),
+                    256,
+                )?;
+            }
         }
         self.run(
             "nano_mqa",
@@ -854,20 +946,57 @@ impl Graph<'_> {
         }
         self.linear(&r.down, &s.shortcut, &s.latent, false)?;
         let b = &r.bank.data;
-        self.run(
-            "nano_expert",
-            &[&b[0], &b[1], &s.ids, &s.latent, &s.mid],
-            &[768],
-            (1024, 10),
-            128,
-        )?;
-        self.run(
-            "nano_expert",
-            &[&b[2], &b[3], &s.ids, &s.mid, &s.expert],
-            &[4096],
-            (192, 10),
-            128,
-        )?;
+        let grouped =
+            self.rows >= 32 && self.ctx.max_workgroup_shared_memory() >= 24 * 1024;
+        if grouped
+            && self.rows >= 128
+            && let Some(split) = &self.split
+        {
+            self.mx_experts(
+                b,
+                &s.ids,
+                &s.groups,
+                split,
+                [&s.latent, &s.mid, &s.expert],
+            )?;
+        } else if grouped {
+            self.dispatch(
+                "nano_group",
+                &[&s.ids, &s.groups],
+                &[self.rows * 10],
+                (1, 1, 1),
+                256,
+            )?;
+            self.dispatch(
+                "nano_grouped",
+                &[&b[0], &b[1], &s.groups, &s.latent, &s.mid],
+                &[768],
+                (1024, 256, 1),
+                128,
+            )?;
+            self.dispatch(
+                "nano_grouped",
+                &[&b[2], &b[3], &s.groups, &s.mid, &s.expert],
+                &[4096],
+                (192, 256, 1),
+                128,
+            )?;
+        } else {
+            self.run(
+                "nano_expert",
+                &[&b[0], &b[1], &s.ids, &s.latent, &s.mid],
+                &[768],
+                (1024, 10),
+                128,
+            )?;
+            self.run(
+                "nano_expert",
+                &[&b[2], &b[3], &s.ids, &s.mid, &s.expert],
+                &[4096],
+                (192, 10),
+                128,
+            )?;
+        }
         self.run(
             "nano_combine",
             &[&s.expert, &s.weights, &s.latent],
@@ -938,10 +1067,16 @@ impl Nano {
                 && state.pos + token.numel() <= state.cap,
             "Nano cache exhausted"
         );
-        let mut g = Graph { ctx, pass: ctx.begin()?, rows: token.numel() };
+        let mut g = Graph { split: None, ctx, pass: ctx.begin()?, rows: token.numel() };
         g.run("nano_embed", &[&self.w.embedding, token, &s.wide], &[], (12, 1), 256)?;
         let (mut recurrent, mut sparse) = (0, 0);
         for (block, b) in self.w.blocks.iter().enumerate() {
+            // The first recurrent state feeds every downstream router.
+            // Keep its entire block on the original float reduction. See
+            // docs/mistral5.md for the sparse-boundary sensitivity check.
+            if block == 1 && g.rows >= 32 {
+                g.split = s.split.clone();
+            }
             let mut routed = b.ffn.as_ref().and_then(|f| f.routed.as_ref());
             if let Some((read, _)) = routed {
                 g.read(s, read, &s.shortcut)?;

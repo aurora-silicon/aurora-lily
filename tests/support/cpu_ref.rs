@@ -871,3 +871,16 @@ pub fn eg2_a_attn_rpe_128(
     }
     out
 }
+
+/// Nano stores eight E2M1 codes per word with independent 32-weight scales.
+pub fn nano_mxfp4_dot(x: &[f32], packed: &[u8], scales: &[u8]) -> f32 {
+    x.iter()
+        .enumerate()
+        .map(|(j, &v)| {
+            let code = packed[j / 2] >> (4 * (j % 2));
+            let mag = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][(code & 7) as usize];
+            let sign = if code & 8 == 0 { 1. } else { -1. };
+            v * sign * mag * f32::from_bits((scales[j / 32] as u32) << 23)
+        })
+        .sum()
+}
