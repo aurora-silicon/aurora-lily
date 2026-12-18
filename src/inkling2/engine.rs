@@ -336,6 +336,91 @@ impl Inkling2Model {
         );
         Ok(max_toks)
     }
+
+    fn prefill_chunks(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Inkling2State,
+        scratch: &mut Scratch,
+        tokens: &[u32],
+        draw: Option<Draw<'_>>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        check_tokens(tokens, self.cfg.vocab_unpadded)?;
+        state.ensure_capacity(ctx, state.pos + tokens.len())?;
+        let chunk_max = scratch.max_rows;
+        let mut off = 0;
+        while off < tokens.len() {
+            // The previous chunk has also reached both draft contexts, so the
+            // caller can resume at this boundary without replaying any rows.
+            if stop() {
+                return Ok(off);
+            }
+            let chunk = (tokens.len() - off).min(chunk_max);
+            let is_last = off + chunk == tokens.len();
+            scratch.stage_tokens(&tokens[off..off + chunk])?;
+            let has_ds = self.dspark.is_some();
+            let df_aux =
+                scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_prefill, 0usize, chunk));
+            self.forward_rows_prefill_with_aux(
+                ctx,
+                state,
+                scratch,
+                chunk,
+                false,
+                is_last && draw.is_some(),
+                has_ds,
+                df_aux,
+            )?;
+            if let (Some(df), Some(dst), Some(dsc)) =
+                (&self.dflash2, &state.dflash2, &scratch.dflash2)
+            {
+                let cp = ctx.begin_concurrent()?;
+                df.materialize_ctx(
+                    ctx,
+                    &cp,
+                    dst,
+                    dsc,
+                    &dsc.aux_prefill,
+                    chunk,
+                    crate::kernels::Arg::Const(chunk),
+                    state.pos,
+                    0,
+                    &scratch.dflash2_dequant,
+                )?;
+                cp.commit_wait()?;
+            }
+            if let (Some(ds), Some(ds_state), Some(cap_buf)) =
+                (&self.dspark, &mut state.dspark, &scratch.dspark_cap)
+            {
+                ds.inject_gpu(
+                    ctx,
+                    ds_state,
+                    cap_buf,
+                    scratch.max_rows,
+                    chunk,
+                    state.pos,
+                )?;
+            }
+            state.pos += chunk;
+            off += chunk;
+        }
+        if let Some(d) = draw {
+            let cp = ctx.begin_concurrent()?;
+            let out = scratch.next_token.view(0, &[1])?;
+            sample_f32(
+                ctx,
+                &cp,
+                &scratch.logits,
+                &scratch.sampler,
+                d.params,
+                d.step,
+                &out,
+            )?;
+            cp.commit_wait()?;
+        }
+        Ok(off)
+    }
 }
 
 impl LanguageModel for Inkling2Model {
@@ -757,75 +842,21 @@ impl LanguageModel for Inkling2Model {
         tokens: &[u32],
         draw: Option<Draw<'_>>,
     ) -> Result<()> {
-        check_tokens(tokens, self.cfg.vocab_unpadded)?;
-        state.ensure_capacity(ctx, state.pos + tokens.len())?;
-        let chunk_max = scratch.max_rows;
-        let mut off = 0;
-        while off < tokens.len() {
-            let chunk = (tokens.len() - off).min(chunk_max);
-            let is_last = off + chunk == tokens.len();
-            scratch.stage_tokens(&tokens[off..off + chunk])?;
-            let has_ds = self.dspark.is_some();
-            let df_aux =
-                scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_prefill, 0usize, chunk));
-            self.forward_rows_prefill_with_aux(
-                ctx,
-                state,
-                scratch,
-                chunk,
-                false,
-                is_last && draw.is_some(),
-                has_ds,
-                df_aux,
-            )?;
-            if let (Some(df), Some(dst), Some(dsc)) =
-                (&self.dflash2, &state.dflash2, &scratch.dflash2)
-            {
-                let cp = ctx.begin_concurrent()?;
-                df.materialize_ctx(
-                    ctx,
-                    &cp,
-                    dst,
-                    dsc,
-                    &dsc.aux_prefill,
-                    chunk,
-                    crate::kernels::Arg::Const(chunk),
-                    state.pos,
-                    0,
-                    &scratch.dflash2_dequant,
-                )?;
-                cp.commit_wait()?;
-            }
-            if let (Some(ds), Some(ds_state), Some(cap_buf)) =
-                (&self.dspark, &mut state.dspark, &scratch.dspark_cap)
-            {
-                ds.inject_gpu(
-                    ctx,
-                    ds_state,
-                    cap_buf,
-                    scratch.max_rows,
-                    chunk,
-                    state.pos,
-                )?;
-            }
-            state.pos += chunk;
-            off += chunk;
-        }
-        if let Some(d) = draw {
-            let cp = ctx.begin_concurrent()?;
-            let out = scratch.next_token.view(0, &[1])?;
-            sample_f32(
-                ctx,
-                &cp,
-                &scratch.logits,
-                &scratch.sampler,
-                d.params,
-                d.step,
-                &out,
-            )?;
-            cp.commit_wait()?;
-        }
+        self.prefill_chunks(ctx, state, scratch, tokens, draw, &|| false)?;
         Ok(())
+    }
+
+    fn prefill_until(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Inkling2State,
+        scratch: &mut Scratch,
+        tokens: &[u32],
+        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        ensure!(vision.is_none(), "Qwen4 vision input is not valid for Inkling 2");
+        self.prefill_chunks(ctx, state, scratch, tokens, None, stop)
     }
 
     fn prepare_step_inputs(

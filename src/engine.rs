@@ -526,6 +526,40 @@ pub struct Draw<'p> {
     pub step: usize,
 }
 
+/// Submit a step with a known input in one of the two draw slots. The
+/// caller has waited for the previous draw. Tools that do not encode ahead
+/// must still run adaptive multi-pass models with the server's protocol.
+pub fn submit_decode<'a, M: LanguageModel>(
+    model: &M,
+    ctx: &'a MetalContext,
+    state: &mut M::State,
+    scratch: &M::Scratch,
+    slot: usize,
+    token: u32,
+    draw: Draw<'_>,
+) -> Result<PendingPass<'a>> {
+    anyhow::ensure!(slot < 2, "invalid draw slot {slot}");
+    if model.uses_adaptive_decode()
+        && let Some(pass) = model.run_adaptive_decode_step(
+            ctx,
+            state,
+            scratch,
+            slot,
+            1 - slot,
+            token,
+            draw,
+        )?
+    {
+        return Ok(pass);
+    }
+    let encoded =
+        model.encode_decode_step(ctx, state, scratch, slot, 1 - slot, draw)?;
+    model.prepare_step_inputs(state, scratch, token)?;
+    let pending = encoded.commit()?;
+    state.advance(1);
+    Ok(pending)
+}
+
 /// Where the wall time of one batched decode step went
 /// ([`LanguageModel::decode_rows_timed`], or a step committed with `timed`
 /// set): host marks and the pass's GPU span, all in seconds on the clock of

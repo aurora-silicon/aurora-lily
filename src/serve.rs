@@ -79,10 +79,10 @@ use crate::generate::{DecodeCheckpointer, GenerateOptions, Generator};
 use crate::kernels::attention::{KvFormat, MAX_SEQ};
 use crate::kernels::sample::SamplingParams;
 use crate::metal::MetalContext;
+use crate::qwen4exp::NgramStorage;
 use crate::qwen4exp::image::ImageLimits;
 use crate::qwen4exp::ngram::BackgroundPreload;
 use crate::qwen4exp::weights::SessionContext;
-use crate::qwen4exp::{NgramStorage, Qwen4ExpModel};
 use crate::thinking::{ThinkingTexts, ThinkingTokens};
 use api::{Defaults, ImagePolicy, Kind, Prepared};
 use request::{Admitted, Alone, Decoded, Ending, Opened};
@@ -2207,7 +2207,7 @@ fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy>
 
 /// Sampling defaults: `generation_config.json` over OpenAI's defaults, then
 /// the command-line overrides, validated.
-fn sampling_defaults(
+pub fn sampling_defaults(
     model_dir: &Path,
     overrides: &SamplingOverrides,
 ) -> Result<SamplingParams> {
@@ -2333,40 +2333,14 @@ pub fn run(model_dir: &Path, options: ServeOptions) -> Result<()> {
     // Before any other thread exists, so they all inherit the mask and the
     // stop signals only ever reach the thread that waits for them.
     let signals = signal::Signals::block()?;
-    match model_type.as_str() {
-        #[cfg(target_os = "linux")]
-        crate::mistral5::ARCH => {
-            run_with::<crate::mistral5::Nano>(model_dir, options, signals)
-        }
-        "qwen4_exp" => run_with::<Qwen4ExpModel>(model_dir, options, signals),
-        crate::glm53::config::ARCH => {
-            run_with::<crate::glm53::Glm53Model>(model_dir, options, signals)
-        }
-        crate::deepseek4::config::ARCH => {
-            run_with::<crate::deepseek4::Ds4Model>(model_dir, options, signals)
-        }
-        crate::qwen36::config::ARCH | crate::qwen36::config::ARCH_DENSE => {
-            run_with::<crate::qwen36::Qwen36Model>(model_dir, options, signals)
-        }
-        crate::gemma4::config::ARCH => {
-            run_with::<crate::gemma4::Gemma4Model>(model_dir, options, signals)
-        }
-        crate::inkling2::config::ARCH_LOOP | crate::inkling2::config::ARCH_PLAIN => {
-            run_with::<crate::inkling2::Inkling2Model>(model_dir, options, signals)
-        }
-        crate::embeddinggemma2::config::ARCH => {
-            run_embeddings(model_dir, options, signals)
-        }
-        other => anyhow::bail!(
-            "unsupported model_type {other:?}; lily serves qwen4_exp \
-             (Qwen3.8-Flash-Next, Qwen4-35B-A3B), a glm5-next GGUF (GLM 5.3 Flash), a \
-             deepseek4 GGUF (DeepSeek V4 Flash), a qwen35moe GGUF \
-             (Qwen3.6-35B-A3B), a qwen35 GGUF (Agnes 3.0 Flash), a \
-             gemma4 GGUF (Gemma 4 26B-A4B), an inkling2_loop/inkling2 GGUF \
-             (Inkling 2 Mini), a gemma-embedding2 GGUF (EmbeddingGemma 2) and \
-             mistral_contrastive (Mistral Multimodal Embed)"
-        ),
+    if model_type == crate::embeddinggemma2::config::ARCH {
+        return run_embeddings(model_dir, options, signals);
     }
+    crate::dispatch_generation_model!(
+        model_type.as_str(),
+        |M| run_with::<M>(model_dir, options, signals),
+        |other| anyhow::bail!("unsupported model_type {other:?}"),
+    )
 }
 
 enum EmbedCmd {

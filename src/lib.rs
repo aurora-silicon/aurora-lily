@@ -5,6 +5,8 @@
 //! this crate needs no offline `.metal` -> `.metallib` step (which would
 //! require a non-hermetic Xcode Metal toolchain that Bazel does not model).
 
+mod registry;
+
 pub mod activity;
 /// Linux: Apple Neural Engine (`accel/ane`) client for zero-copy Borealis interop.
 #[cfg(target_os = "linux")]

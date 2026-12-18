@@ -8,18 +8,17 @@ use std::time::Instant;
 use anyhow::{Context as _, Result, ensure};
 use clap::Parser;
 use lily::chat::Message;
-use lily::engine::{DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi};
+use lily::engine::{Draw, LanguageModel, LoadOptions, ScratchApi};
 use lily::generate::{Generator, Thinking};
 use lily::kernels::sample::SamplingParams;
 use lily::metal::MetalContext;
-use lily::qwen4exp::Qwen4ExpModel;
 use lily::serve::checkpoint_model_type;
 use serde::{Deserialize, Serialize};
 
 #[derive(Parser)]
 #[command(name = "lily-probe", about = "Step-by-step greedy probe with top logits")]
 struct Cli {
-    /// Checkpoint directory.
+    /// Checkpoint directory or GGUF file.
     #[arg(long)]
     model: PathBuf,
     /// User message, rendered through the checkpoint's chat template with
@@ -140,6 +139,10 @@ fn probe<M: LanguageModel>(cli: &Cli) -> Result<Record> {
         _ => anyhow::bail!("pass exactly one of --prompt, --tokens or --follow"),
     };
     ensure!(!prompt.is_empty(), "empty prompt");
+    ensure!(
+        prompt.iter().all(|&id| (id as usize) < model.vocab_size()),
+        "prompt contains ids outside this model's vocabulary"
+    );
     let max_tokens = match &follow {
         Some(record) => {
             ensure!(!record.steps.is_empty(), "the followed record has no steps");
@@ -147,11 +150,27 @@ fn probe<M: LanguageModel>(cli: &Cli) -> Result<Record> {
         }
         None => cli.max_tokens,
     };
-    let max_seq = prompt.len() + max_tokens + 1;
+    let max_seq = prompt
+        .len()
+        .checked_add(max_tokens)
+        .and_then(|n| n.checked_add(1))
+        .context("probe token budget overflow")?;
+    ensure!(
+        max_seq - 1 <= model.max_position_embeddings(),
+        "probe exceeds the model context"
+    );
+    if let Some(record) = &follow {
+        ensure!(
+            record.steps.iter().all(|step| (step.chosen as usize) < model.vocab_size()
+                && step.ids.iter().all(|&id| (id as usize) < model.vocab_size())),
+            "follow record contains ids outside this model's vocabulary"
+        );
+    }
     let mut state = model.new_state(&ctx, max_seq)?;
     let mut scratch = model.new_scratch_with_capacity(&ctx, max_seq)?;
 
     let started = Instant::now();
+    scratch.begin_request();
     let greedy = SamplingParams::greedy();
     model.prefill(
         &ctx,
@@ -165,6 +184,12 @@ fn probe<M: LanguageModel>(cli: &Cli) -> Result<Record> {
     let read_step = |scratch: &M::Scratch, slot: usize, step: usize| -> Result<Step> {
         let chosen = scratch.next_token().view(slot, &[1])?.to_u32()?[0];
         let logits = scratch.logits().to_f32()?;
+        ensure!(
+            logits.len() == model.vocab_size()
+                && logits.iter().all(|&x| x.is_finite() || x == f32::NEG_INFINITY)
+                && logits.iter().any(|x| x.is_finite()),
+            "invalid logits at step {step}"
+        );
         let (ids, values) = top_k(&logits, cli.top);
         let at_ref_ids = follow.as_ref().map(|record| {
             record.steps[step].ids.iter().map(|&i| logits[i as usize]).collect()
@@ -200,18 +225,16 @@ fn probe<M: LanguageModel>(cli: &Cli) -> Result<Record> {
                 .view(slot, &[1])?
                 .write_bytes(bytemuck::bytes_of(&input))?;
         }
-        let encoded = model.encode_decode_step(
+        lily::engine::submit_decode(
+            &model,
             &ctx,
-            &state,
+            &mut state,
             &scratch,
             slot,
-            1 - slot,
+            input,
             Draw { params: &greedy, step },
-        )?;
-        model.prepare_step_inputs(&mut state, &scratch, input)?;
-        let pending = encoded.commit()?;
-        state.advance(1);
-        pending.wait()?;
+        )?
+        .wait()?;
         slot = 1 - slot;
         steps.push(read_step(&scratch, slot, step)?);
     }
@@ -219,7 +242,7 @@ fn probe<M: LanguageModel>(cli: &Cli) -> Result<Record> {
     let tokens: Vec<u32> = steps.iter().map(|s| s.chosen).collect();
     let text = generator.decode_text(&tokens)?;
     Ok(Record {
-        model_id: M::MODEL_ID,
+        model_id: M::served_id(&cli.model),
         prompt_token_ids: prompt,
         steps,
         text,
@@ -237,12 +260,11 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    let record = match checkpoint_model_type(&cli.model)?.as_str() {
-        #[cfg(target_os = "linux")]
-        lily::mistral5::ARCH => probe::<lily::mistral5::Nano>(&cli)?,
-        "qwen4_exp" => probe::<Qwen4ExpModel>(&cli)?,
-        other => anyhow::bail!("unsupported model_type {other:?}"),
-    };
+    let record = lily::dispatch_generation_model!(
+        checkpoint_model_type(&cli.model)?.as_str(),
+        |M| probe::<M>(&cli)?,
+        |other| anyhow::bail!("unsupported model_type {other:?}"),
+    );
     eprintln!(
         "{}: {} prompt tokens, load {:.1}s, prefill {:.3}s, {} decode steps in {:.3}s",
         record.model_id,
