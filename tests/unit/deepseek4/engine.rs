@@ -1,7 +1,7 @@
 use super::*;
 use crate::deepseek4::model::{
-    EXACT_ROWS, Logits, WIDE_VERIFY_MIN_RAM, WIDE_VERIFY_ROWS, row_chunks,
-    verify_rows_for, wide_verify_ok,
+    EXACT_ROWS, Logits, WIDE_VERIFY_MIN_RAM, WIDE_VERIFY_ROWS, verify_rows_for,
+    wide_verify_ok,
 };
 use crate::kernels::deepseek4 as d;
 
@@ -26,6 +26,8 @@ fn wide_verify_gates_on_ram_and_memory_limit() {
 
 #[test]
 fn row_chunks_partition_wide_verify_rows_exact() {
+    let row_chunks =
+        |m, limit| crate::kernels::projection::row_chunks(m, limit).collect::<Vec<_>>();
     assert_eq!(row_chunks(16, 4), vec![(0, 4), (4, 4), (8, 4), (12, 4)]);
     assert_eq!(row_chunks(16, 8), vec![(0, 8), (8, 8)]);
     assert_eq!(row_chunks(15, d::ATTEND_MU_ABOVE), vec![(0, 8), (8, 7)]);

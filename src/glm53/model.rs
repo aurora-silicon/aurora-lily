@@ -17,6 +17,7 @@ use crate::kernels::elementwise::copy_words;
 use crate::kernels::glm53::{
     self as k, GemvLayout, KdaInputs, KdaParams, PoolParams, QWeight, Rows,
 };
+use crate::kernels::projection::{gemv_sets_chunked, gemv_with_chunked};
 use crate::kernels::sample::{
     DraftDists, SamplerScratch, SamplingParams, draft_params, draft_step,
     sample_draft_prob_f32,
@@ -2734,60 +2735,6 @@ fn gemv_chunked(
     m: usize,
 ) -> Result<()> {
     gemv_sets_chunked(ctx, pass, &[(w, y)], x, m)
-}
-
-fn gemv_sets_chunked(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    sets: &[(&QWeight, &Tensor)],
-    x: &Tensor,
-    m: usize,
-) -> Result<()> {
-    ensure!(!sets.is_empty(), "GEMV of 0 sets");
-    let w0 = sets[0].0;
-    let limit = k::gemv_max_rows(w0.ty);
-    if m <= limit {
-        return k::gemv_sets(ctx, pass, sets, x, m);
-    }
-    for off in (0..m).step_by(limit) {
-        let chunk = (m - off).min(limit);
-        let xv = x.view(off * w0.cols, &[chunk * w0.cols])?;
-        let mut yvs: Vec<Tensor> = Vec::with_capacity(sets.len());
-        for &(w, y) in sets {
-            yvs.push(y.view(off * w.rows, &[chunk * w.rows])?);
-        }
-        let chunk_sets: Vec<(&QWeight, &Tensor)> =
-            sets.iter().zip(&yvs).map(|((w, _), yv)| (*w, yv)).collect();
-        k::gemv_sets(ctx, pass, &chunk_sets, &xv, chunk)?;
-    }
-    Ok(())
-}
-
-fn gemv_with_chunked(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    w: &QWeight,
-    x: &Tensor,
-    y: &Tensor,
-    m: usize,
-    l: GemvLayout,
-) -> Result<()> {
-    let limit = k::gemv_max_rows(w.ty);
-    if m <= limit {
-        return k::gemv_with(ctx, pass, w, x, y, m, l);
-    }
-    let x_groups = w.rows.div_ceil(l.x_group);
-    let y_stride = if l.y_row_stride == 0 { w.rows } else { l.y_row_stride };
-    for off in (0..m).step_by(limit) {
-        let chunk = (m - off).min(limit);
-        let xv = x.view(
-            off * l.x_row_stride,
-            &[(chunk - 1) * l.x_row_stride + x_groups * w.cols],
-        )?;
-        let yv = y.view(off * y_stride, &[(chunk - 1) * y_stride + w.rows])?;
-        k::gemv_with(ctx, pass, w, &xv, &yv, chunk, l)?;
-    }
-    Ok(())
 }
 
 fn read(t: &Tensor, n: usize) -> Result<Vec<f32>> {

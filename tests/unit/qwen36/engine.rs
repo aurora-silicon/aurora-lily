@@ -6,12 +6,13 @@ use super::*;
 use crate::engine::{DecodeStateApi, Draw, LanguageModel, LoadOptions, SnapshotApi};
 use crate::kernels::attention::MAX_SEQ;
 use crate::kernels::attention::{KvCache, KvFormat};
+use crate::kernels::projection::row_chunks;
 use crate::kernels::sample::SamplingParams;
 use crate::metal::MetalContext;
 use crate::qwen36::Config;
 use crate::qwen36::model::{
     LayerState, Logits, MAX_ROWS, MTP_MAX_DRAFTS, Qwen36Model, Qwen36State, Scratch,
-    WIDE_MAX_DRAFTS, WIDE_MIN_WORKING_SET, capacity_cap, plan_draft_limits, row_chunks,
+    WIDE_MAX_DRAFTS, WIDE_MIN_WORKING_SET, capacity_cap, plan_draft_limits,
     use_narrow_gemv, verify_scratch_rows,
 };
 

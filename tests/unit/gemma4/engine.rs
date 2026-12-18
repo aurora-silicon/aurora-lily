@@ -40,7 +40,8 @@ fn wide_verify_gates_on_ram_and_memory_limit() {
 
 #[test]
 fn row_chunks_partition_wide_verify_rows_exact() {
-    use crate::gemma4::model::row_chunks;
+    let row_chunks =
+        |m, limit| crate::kernels::projection::row_chunks(m, limit).collect::<Vec<_>>();
     assert_eq!(row_chunks(16, 4), vec![(0, 4), (4, 4), (8, 4), (12, 4)]);
     assert_eq!(row_chunks(16, 8), vec![(0, 8), (8, 8)]);
     assert_eq!(row_chunks(13, 4), vec![(0, 4), (4, 4), (8, 4), (12, 1)]);

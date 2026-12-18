@@ -20,6 +20,7 @@ use crate::gguf::{GgmlType, Gguf};
 use crate::glm53::model::Mapped;
 use crate::kernels::attention::{self as attn, KvCache, KvFormat};
 use crate::kernels::glm53::{self as g, QWeight};
+use crate::kernels::projection::{gemv_chunks, gemv_sets_chunked};
 use crate::kernels::qwen36::{self as k, GdnParams, GdnSnapshot, GdnState};
 use crate::kernels::sample::{
     DraftDists, SamplerScratch, SamplingParams, draft_params, draft_step,
@@ -78,50 +79,11 @@ pub(crate) fn verify_scratch_rows(has_mtp: bool, verify_max_drafts: usize) -> us
     if has_mtp { (verify_max_drafts + 1).max(MAX_ROWS) } else { MAX_ROWS }
 }
 
-/// Splits `m` rows into contiguous `(offset, count)` slices of at most
-/// `max_chunk` rows so wide verify passes stay on bit-exact GEMV kernels.
-pub(crate) fn row_chunks(
-    m: usize,
-    max_chunk: usize,
-) -> impl Iterator<Item = (usize, usize)> {
-    debug_assert!(max_chunk > 0);
-    (0..m).step_by(max_chunk).map(move |off| (off, (m - off).min(max_chunk)))
-}
-
 /// Whether `m` rows should use the 4-row K-split Qwen3.6 GEMVs
 /// (`gemv_q8_0_k4096` / `gemv_k2048`) rather than falling through to the
 /// single-read 8-row `glm53::gemv_sets` kernels (`gemv_sets_chunked`).
 pub(crate) fn use_narrow_gemv(m: usize, ty: GgmlType) -> bool {
     m <= MAX_ROWS || g::gemv_max_rows(ty) <= MAX_ROWS
-}
-
-/// Runs `g::gemv_sets` over `m` rows, chunking into disjoint slices of at most
-/// `g::gemv_max_rows(ty)` rows when `m` exceeds the kernel's row ceiling so
-/// every row keeps bit-exact `m = 1` summation order.
-fn gemv_sets_chunked(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    sets: &[(&QWeight, &Tensor)],
-    x: &Tensor,
-    m: usize,
-) -> Result<()> {
-    ensure!(!sets.is_empty(), "GEMV of 0 sets");
-    let max_chunk = g::gemv_max_rows(sets[0].0.ty);
-    if m <= max_chunk {
-        return g::gemv_sets(ctx, pass, sets, x, m);
-    }
-    let cols = sets[0].0.cols;
-    for (off, chunk) in row_chunks(m, max_chunk) {
-        let xv = x.view(off * cols, &[chunk * cols])?;
-        let mut yvs = Vec::with_capacity(sets.len());
-        for &(w, y) in sets {
-            yvs.push(y.view(off * w.rows, &[chunk * w.rows])?);
-        }
-        let chunk_sets: Vec<(&QWeight, &Tensor)> =
-            sets.iter().zip(&yvs).map(|((w, _), yv)| (*w, yv)).collect();
-        g::gemv_sets(ctx, pass, &chunk_sets, &xv, chunk)?;
-    }
-    Ok(())
 }
 
 /// Rows a prompt step takes at most (projections on the matrix units):
@@ -2484,35 +2446,17 @@ impl Qwen36Model {
                 && k::gemv_q8_0_k4096_takes(sets[0].0)
                 && use_narrow_gemv(m, sets[0].0.ty)
             {
-                let (w, y) = sets[0];
-                if m <= MAX_ROWS {
-                    return k::gemv_q8_0_k4096(ctx, pass, w, x, y, m);
-                }
-                for (off, chunk) in row_chunks(m, MAX_ROWS) {
-                    let xv = x.view(off * w.cols, &[chunk * w.cols])?;
-                    let yv = y.view(off * w.rows, &[chunk * w.rows])?;
-                    k::gemv_q8_0_k4096(ctx, pass, w, &xv, &yv, chunk)?;
-                }
-                return Ok(());
+                return gemv_chunks(sets, x, m, MAX_ROWS, |group, xv, _, rows| {
+                    let (w, y) = group[0];
+                    k::gemv_q8_0_k4096(ctx, pass, w, xv, y, rows)
+                });
             }
             if sets.iter().all(|(w, _)| k::gemv_k2048_takes(w))
                 && sets.iter().any(|(w, _)| use_narrow_gemv(m, w.ty))
             {
-                if m <= MAX_ROWS {
-                    return k::gemv_k2048(ctx, pass, sets, x, m);
-                }
-                let cols = sets[0].0.cols;
-                for (off, chunk) in row_chunks(m, MAX_ROWS) {
-                    let xv = x.view(off * cols, &[chunk * cols])?;
-                    let mut yvs = Vec::with_capacity(sets.len());
-                    for &(w, y) in sets {
-                        yvs.push(y.view(off * w.rows, &[chunk * w.rows])?);
-                    }
-                    let chunk_sets: Vec<(&QWeight, &Tensor)> =
-                        sets.iter().zip(&yvs).map(|((w, _), yv)| (*w, yv)).collect();
-                    k::gemv_k2048(ctx, pass, &chunk_sets, &xv, chunk)?;
-                }
-                return Ok(());
+                return gemv_chunks(sets, x, m, MAX_ROWS, |group, xv, _, rows| {
+                    k::gemv_k2048(ctx, pass, group, xv, rows)
+                });
             }
             return gemv_sets_chunked(ctx, pass, sets, x, m);
         }

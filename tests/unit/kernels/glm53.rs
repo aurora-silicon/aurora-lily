@@ -2263,6 +2263,81 @@ fn hc_timing() {
     }
 }
 
+/// The reference binds each chunk explicitly, just as the graphs did before
+/// sharing the dispatch loop. Unequal widths catch a shared output stride.
+#[test]
+fn chunked_gemv_sets_match_explicit_dispatches_bitwise() {
+    use crate::kernels::projection::{gemv_chunks, gemv_sets_chunked};
+
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x6354);
+    let cols = 1024;
+    for (ty, limit, r2) in [
+        (GgmlType::Q4_0, 4, false),
+        (GgmlType::Q8_0, 8, false),
+        (GgmlType::Q8_0, 8, true),
+    ] {
+        assert_eq!(gemv_max_rows(ty), limit);
+        let mut weight = |rows| {
+            let raw = random_blocks(&mut rng, ty, rows * cols);
+            QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap()
+        };
+        let (a, b) = (weight(16), weight(24));
+        let kernel = if r2 { gemv_sets_r2 } else { gemv_sets };
+        for m in [limit, limit + 1, 2 * limit - 1, 2 * limit] {
+            let x = tensor(&ctx, &f32s(&mut rng, m * cols, -1.0, 1.0));
+            let (ya, yb) = (zeros(&ctx, m * a.rows), zeros(&ctx, m * b.rows));
+            let (za, zb) = (zeros(&ctx, m * a.rows), zeros(&ctx, m * b.rows));
+            run(&ctx, |p| {
+                let sets = [(&a, &ya), (&b, &yb)];
+                if r2 {
+                    gemv_chunks(&sets, &x, m, limit, |group, xv, _, rows| {
+                        gemv_sets_r2(&ctx, p, group, xv, rows)
+                    })
+                    .unwrap();
+                } else {
+                    gemv_sets_chunked(&ctx, p, &sets, &x, m).unwrap();
+                }
+                for off in (0..m).step_by(limit) {
+                    let n = (m - off).min(limit);
+                    let xv = x.view(off * cols, &[n * cols]).unwrap();
+                    let av = za.view(off * a.rows, &[n * a.rows]).unwrap();
+                    let bv = zb.view(off * b.rows, &[n * b.rows]).unwrap();
+                    kernel(&ctx, p, &[(&a, &av), (&b, &bv)], &xv, n).unwrap();
+                }
+            });
+            assert_eq!(ya.raw_bytes(), za.raw_bytes(), "{ty:?} m={m} r2={r2}");
+            assert_eq!(yb.raw_bytes(), zb.raw_bytes(), "{ty:?} m={m} r2={r2}");
+        }
+    }
+}
+
+/// The final row ends at the last useful element, with no trailing padding.
+#[test]
+fn chunked_gemv_preserves_grouped_inputs_and_padded_outputs() {
+    use crate::kernels::projection::gemv_with_chunked;
+
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x6355);
+    let (cols, rows, m) = (1024, 16, 9);
+    let raw = random_blocks(&mut rng, GgmlType::Q8_0, rows * cols);
+    let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
+    let l = GemvLayout { x_group: 8, x_row_stride: 2 * cols + 4, y_row_stride: 19 };
+    let len = (m - 1) * l.x_row_stride + 2 * cols;
+    let x = tensor(&ctx, &f32s(&mut rng, len, -1.0, 1.0));
+    let y = zeros(&ctx, (m - 1) * l.y_row_stride + rows);
+    let reference = zeros(&ctx, y.numel());
+    run(&ctx, |p| {
+        gemv_with_chunked(&ctx, p, &w, &x, &y, m, l).unwrap();
+        for i in 0..m {
+            let xv = x.view(i * l.x_row_stride, &[2 * cols]).unwrap();
+            let yv = reference.view(i * l.y_row_stride, &[rows]).unwrap();
+            gemv_with(&ctx, p, &w, &xv, &yv, 1, l).unwrap();
+        }
+    });
+    assert_eq!(y.raw_bytes(), reference.raw_bytes());
+}
+
 #[test]
 fn gemv_sets_match_single_gemvs() {
     let ctx = ctx();
