@@ -3770,13 +3770,7 @@ impl MetalContext {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         properties.pipeline_cache_uuid.hash(&mut hash);
         for (name, bytes) in KERNELS {
-            if matches!(
-                *name,
-                "glm53_gemv_q4_k_m1"
-                    | "glm53_gemv_q4_k_m1_r2"
-                    | "glm53_gemv_q5_k_m1"
-                    | "glm53_gemv_q5_k_m1_r2"
-            ) {
+            if matches!(*name, "glm53_gemv_q5_k_m1" | "glm53_gemv_q5_k_m1_r2") {
                 name.hash(&mut hash);
                 bytes.hash(&mut hash);
             }

@@ -1403,9 +1403,11 @@ table comes from it.
 
 ## Offline Vulkan GEMV calibration
 
-On Linux, a release unit-test binary can measure single-activation Q4_K
-and Q5_K projections. Run it on an idle GPU with the usual thermal
-controls. The test exercises four matrix shapes per format, including
+On Linux, a release unit-test binary can measure single-activation Q5_K
+projections. Q4_K stays on its existing path because the two variants
+produced different output bits on the M5 Max. Setting `LILY_VK_SHADER_DIR`
+disables calibration and profile loading. Run the test on an idle GPU
+with the usual thermal controls. It exercises four matrix shapes, including
 a large vocabulary projection. It uses synthetic data and needs no model.
 
 ```sh

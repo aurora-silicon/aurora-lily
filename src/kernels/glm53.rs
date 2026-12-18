@@ -844,7 +844,7 @@ fn gemv_dispatch(
         if let Some(profile) = &ctx.gemv_profile
             && m == 1
             && sets.len() == 1
-            && matches!(w0.ty, GgmlType::Q4K | GgmlType::Q5K)
+            && w0.ty == GgmlType::Q5K
             && w0.cols >= 1024
             && w0.cols.is_multiple_of(256)
             && max_rows.is_multiple_of(2)

@@ -1,4 +1,4 @@
-//! Offline Vulkan calibration for single-activation Q4_K and Q5_K GEMV.
+//! Offline Vulkan calibration for single-activation Q5_K GEMV.
 //! Profiles are performance hints. Kernel eligibility is always checked at
 //! dispatch, and no file is read or kernel timed on the decode path.
 
@@ -76,7 +76,7 @@ impl Profile {
         let mut seen = std::collections::HashSet::new();
         for s in &profile.samples {
             ensure!(
-                matches!(s.dtype.as_str(), "Q4_K" | "Q5_K")
+                s.dtype == "Q5_K"
                     && s.rows > 0
                     && s.rows.is_multiple_of(2)
                     && s.cols >= 1024
@@ -92,6 +92,11 @@ impl Profile {
 
     pub(crate) fn load(ctx: &MetalContext) -> Option<Choices> {
         let path = std::env::var_os("LILY_GEMV_PROFILE")?;
+        // The fingerprint covers only the built-in shaders.
+        if std::env::var_os("LILY_VK_SHADER_DIR").is_some() {
+            eprintln!("ignoring GEMV profile {path:?} with external Vulkan shaders");
+            return None;
+        }
         let read = || -> Result<Self> {
             let bytes = std::fs::read(&path)?;
             Self::parse(&bytes, &ctx.gemv_fingerprint())
@@ -110,12 +115,7 @@ impl Profile {
             self.samples
                 .iter()
                 .filter_map(|s| {
-                    let ty = match s.dtype.as_str() {
-                        "Q4_K" => GgmlType::Q4K,
-                        "Q5_K" => GgmlType::Q5K,
-                        _ => return None,
-                    };
-                    Some(((ty as u32, s.rows, s.cols), s.winner()?))
+                    Some(((GgmlType::Q5K as u32, s.rows, s.cols), s.winner()?))
                 })
                 .collect(),
         )
