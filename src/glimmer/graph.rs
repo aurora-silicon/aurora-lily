@@ -1,0 +1,320 @@
+//! F32 residuals, in-place Q4_K projections and gated GQA. Short runs
+//! share the decode GEMV reduction, including the rows of a verifier.
+
+use super::cache::State;
+use super::*;
+use crate::dflash2::DFlash2Scratch;
+use crate::engine::ScratchApi;
+use crate::kernels::sample::{DraftDists, SamplerScratch};
+use crate::kernels::{
+    Arg, dflash2 as df, gemma4, glm53, inkling2, projection::gemv_sets_chunked,
+    u32_bytes,
+};
+use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
+use crate::tensor::DType;
+
+pub struct Scratch {
+    pub(super) tokens: Tensor,
+    pub(super) next: Tensor,
+    pub(super) sampler: SamplerScratch,
+    pub(super) sessions: Vec<SamplerScratch>,
+    pub(super) verify_logits: Tensor,
+    logits: Tensor,
+    pub(super) draws: Tensor,
+    pub(super) x: Tensor,
+    h: Tensor,
+    xb: Tensor,
+    y: Tensor,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    gate: Tensor,
+    heads: Tensor,
+    partial: Tensor,
+    up: Tensor,
+    ff_gate: Tensor,
+    pub(super) draft: Option<DFlash2Scratch>,
+    pub(super) dequant: Tensor,
+    pub(super) proposals: Tensor,
+    pub(super) probs: Tensor,
+    pub(super) dists: DraftDists,
+    pub(super) staged: Vec<u32>,
+}
+
+impl ScratchApi for Scratch {
+    fn next_token(&self) -> &Tensor {
+        &self.next
+    }
+    fn logits(&self) -> &Tensor {
+        &self.logits
+    }
+    fn begin_request(&self) {
+        self.sampler.reset_counts();
+    }
+}
+
+impl Scratch {
+    pub(super) fn new(ctx: &MetalContext, model: &Glimmer) -> Result<Self> {
+        let f = |n| Tensor::zeros(ctx, &[n], DType::F32);
+        let u = |n| Tensor::zeros(ctx, &[n], DType::U32);
+        let draft = model
+            .draft
+            .as_ref()
+            .map(|d| {
+                DFlash2Scratch::new_with_prefill_cap(
+                    ctx, &d.config, PREFILL, VERIFY, None,
+                )
+            })
+            .transpose()?;
+        let dq =
+            model.draft.as_ref().map_or(1, |d| d.config.dequant_scratch_elems(PREFILL));
+        let logits = f(VERIFY * VOCAB)?;
+        let partial_rows = if ctx.matrix_units() { VERIFY } else { PREFILL };
+        Ok(Self {
+            tokens: u(PREFILL)?,
+            next: u(2)?,
+            draws: u(VERIFY)?,
+            sampler: SamplerScratch::new(ctx, VOCAB)?,
+            sessions: vec![],
+            logits: logits.view(0, &[VOCAB])?,
+            verify_logits: logits,
+            x: f(PREFILL * H)?,
+            h: f(PREFILL * H)?,
+            y: f(PREFILL * H)?,
+            xb: Tensor::zeros(ctx, &[PREFILL * FF], DType::BF16)?,
+            q: f(PREFILL * Q)?,
+            k: f(PREFILL * KV)?,
+            v: f(PREFILL * KV)?,
+            gate: f(PREFILL * Q)?,
+            heads: f(PREFILL * Q)?,
+            partial: f(partial_rows * 32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130)?,
+            up: f(PREFILL * FF)?,
+            ff_gate: f(PREFILL * FF)?,
+            draft,
+            dequant: Tensor::zeros(ctx, &[dq], DType::BF16)?,
+            proposals: u(VERIFY)?,
+            probs: f(VERIFY)?,
+            dists: DraftDists::new(ctx, VERIFY)?,
+            staged: vec![],
+        })
+    }
+
+    pub(super) fn stage(&self, ids: &[u32]) -> Result<()> {
+        ensure!(ids.iter().all(|&x| (x as usize) < VOCAB), "invalid Glimmer token");
+        self.tokens.view(0, &[ids.len()])?.write_bytes(bytemuck::cast_slice(ids))
+    }
+
+    fn project(
+        &self,
+        ctx: &MetalContext,
+        p: &ComputePass<'_>,
+        x: &Tensor,
+        sets: &[(&QWeight, &Tensor)],
+        rows: usize,
+    ) -> Result<()> {
+        if rows <= VERIFY {
+            gemv_sets_chunked(ctx, p, sets, x, rows)?;
+        } else if ctx.matrix_units() {
+            glm53::to_bf16(ctx, p, x, &self.xb, rows * sets[0].0.cols)?;
+            p.memory_barrier()?;
+            for (w, y) in sets {
+                glm53::gemm_bx(ctx, p, w, &self.xb, y, rows)?;
+            }
+        } else {
+            for (w, y) in sets {
+                glm53::gemm(ctx, p, w, x, y, rows)?;
+            }
+        }
+        p.memory_barrier()
+    }
+
+    pub(super) fn residual(
+        &self,
+        ctx: &MetalContext,
+        p: &ComputePass<'_>,
+        post: &Tensor,
+        pre: &Tensor,
+        m: usize,
+    ) -> Result<()> {
+        let pipeline = ctx.pipeline("glimmer_residual", "", MslVersion::V3_1)?;
+        p.dispatch_at(
+            &pipeline,
+            &[
+                self.y.binding(),
+                self.x.binding(),
+                post.binding(),
+                pre.binding(),
+                self.h.binding(),
+            ],
+            &[],
+            Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (128, 1, 1) },
+        )?;
+        p.memory_barrier()
+    }
+
+    fn qkv(
+        &self,
+        ctx: &MetalContext,
+        p: &ComputePass<'_>,
+        s: &State,
+        i: usize,
+        l: &Layer,
+        m: usize,
+    ) -> Result<()> {
+        let [k, v] = &s.kv[i];
+        let pipeline = ctx.pipeline("glimmer_qkv", "", MslVersion::V3_1)?;
+        p.dispatch_at(
+            &pipeline,
+            &[
+                self.q.binding(),
+                self.k.binding(),
+                self.v.binding(),
+                l.q_norm.binding(),
+                l.k_norm.binding(),
+                k.binding(),
+                v.binding(),
+            ],
+            &[
+                &u32_bytes(s.pos),
+                &u32_bytes(k.shape()[0]),
+                &u32_bytes(local(i) as usize),
+            ],
+            Grid::Threadgroups { groups: (9, m, 1), threadgroup: (128, 1, 1) },
+        )?;
+        p.memory_barrier()?;
+        inkling2::glimmer_attention(
+            ctx,
+            p,
+            &self.q,
+            k,
+            v,
+            &self.gate,
+            &self.heads,
+            &self.partial,
+            m,
+            s.pos,
+            if local(i) { WINDOW } else { 0 },
+            m > VERIFY && ctx.matrix_units(),
+        )?;
+        p.memory_barrier()
+    }
+}
+
+impl Glimmer {
+    /// Project only the last prompt row, or every row during verification.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward(
+        &self,
+        ctx: &MetalContext,
+        p: &ComputePass<'_>,
+        s: &State,
+        sc: &Scratch,
+        ids: &Tensor,
+        m: usize,
+        logits: usize,
+    ) -> Result<()> {
+        use crate::engine::DecodeStateApi;
+        ensure!(
+            m > 0
+                && m <= PREFILL
+                && s.pos + m <= s.capacity()
+                && logits <= m.min(VERIFY),
+            "invalid Glimmer run"
+        );
+        gemma4::embed(ctx, p, &self.embed, ids, &sc.y, m, 1.)?;
+        p.memory_barrier()?;
+        inkling2::rms_norm(ctx, p, &sc.y, None, &sc.x, m, H, 1e-5)?;
+        p.memory_barrier()?;
+        inkling2::rms_norm(
+            ctx,
+            p,
+            &sc.x,
+            Some(&self.layers[0].pre_attn),
+            &sc.h,
+            m,
+            H,
+            1e-5,
+        )?;
+        p.memory_barrier()?;
+        for (i, l) in self.layers.iter().enumerate() {
+            sc.project(
+                ctx,
+                p,
+                &sc.h,
+                &[(&l.q, &sc.q), (&l.k, &sc.k), (&l.v, &sc.v), (&l.gate, &sc.gate)],
+                m,
+            )?;
+            sc.qkv(ctx, p, s, i, l, m)?;
+            sc.project(ctx, p, &sc.heads, &[(&l.o, &sc.y)], m)?;
+            sc.residual(ctx, p, &l.post_attn, &l.pre_ff, m)?;
+            sc.project(
+                ctx,
+                p,
+                &sc.h,
+                &[(&l.ff_gate, &sc.ff_gate), (&l.up, &sc.up)],
+                m,
+            )?;
+            inkling2::silu_mul(ctx, p, &sc.ff_gate, &sc.up, &sc.up, m * FF)?;
+            p.memory_barrier()?;
+            sc.project(ctx, p, &sc.up, &[(&l.down, &sc.y)], m)?;
+            let next = self.layers.get(i + 1).map_or(&self.norm, |n| &n.pre_attn);
+            sc.residual(ctx, p, &l.post_ff, next, m)?;
+            if let (Some(d), Some(ds)) = (&self.draft, &sc.draft)
+                && let Some(tap) =
+                    d.config.target_layer_ids.iter().position(|&id| id == i)
+            {
+                df::pack_aux_hc_mean_f32_bf16(
+                    ctx,
+                    p,
+                    &sc.x,
+                    &ds.aux_prefill,
+                    H,
+                    1,
+                    d.config.target_layer_ids.len(),
+                    tap,
+                    0,
+                    m,
+                )?;
+            }
+        }
+        if let (Some(d), Some(ds), Some(state)) = (&self.draft, &sc.draft, &s.draft) {
+            // Both rings have room for speculative rows past the live window.
+            // Rejected positions are overwritten before the next query reads them.
+            d.materialize_ctx(
+                ctx,
+                p,
+                state,
+                ds,
+                &ds.aux_prefill,
+                m,
+                Arg::Const(m),
+                s.pos,
+                0,
+                &sc.dequant,
+            )?;
+        }
+        if logits != 0 {
+            let x = sc.h.view((m - logits) * H, &[logits * H])?;
+            gemv_sets_chunked(
+                ctx,
+                p,
+                &[(&self.output, &sc.verify_logits)],
+                &x,
+                logits,
+            )?;
+            p.memory_barrier()?;
+            let pipeline = ctx.pipeline("glimmer_logits", "", MslVersion::V3_1)?;
+            p.dispatch_at(
+                &pipeline,
+                &[sc.verify_logits.binding()],
+                &[],
+                Grid::Threads {
+                    grid: (logits * VOCAB, 1, 1),
+                    threadgroup: (256, 1, 1),
+                },
+            )?;
+            p.memory_barrier()?;
+        }
+        Ok(())
+    }
+}

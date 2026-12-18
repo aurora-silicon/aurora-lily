@@ -69,6 +69,9 @@ pub struct OutputParser<D: FnMut(&[u32]) -> Result<String>> {
     /// The grammar's reasoning opener (Gemma's `<|channel>thought`) has been
     /// seen or ruled out.
     think_open_settled: bool,
+    /// Glimmer's generation prompt ends just before the first recipient.
+    glimmer_header: bool,
+    glimmer_tool: Option<String>,
 }
 
 impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
@@ -94,12 +97,19 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
             tool_call_ends_thinking: config.tool_call_ends_thinking,
             reasoning_scan: ReasoningScan::new(),
             think_open_settled: false,
+            glimmer_header: false,
+            glimmer_tool: None,
         }
     }
 
     /// Parses tool calls in `grammar` (Qwen's unless set).
     pub fn with_tool_grammar(mut self, grammar: ToolGrammar) -> Self {
         self.tool_grammar = grammar;
+        self.glimmer_header = grammar == ToolGrammar::Glimmer && !self.raw;
+        if self.glimmer_header {
+            self.phase = Phase::Content;
+            self.tool_call_ends_thinking = false;
+        }
         self
     }
 
@@ -189,6 +199,42 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
         let mut events = Vec::new();
         self.buf.push_str(text);
         loop {
+            if self.glimmer_header {
+                // The first header starts at " to=", subsequent headers
+                // include the assistant marker. Never emit a partial header.
+                if let Some((head, body)) = self.buf.split_once("<|message|>") {
+                    let to = head
+                        .trim_start()
+                        .strip_prefix("<|start|>assistant")
+                        .unwrap_or(head)
+                        .trim_start()
+                        .strip_prefix("to=")
+                        .unwrap_or("user");
+                    self.phase =
+                        if to == "self" { Phase::Reasoning } else { Phase::Content };
+                    self.glimmer_tool = (!matches!(to, "self" | "user" | "commentary"))
+                        .then(|| to.to_owned());
+                    self.buf = body.to_string();
+                    self.phase_started = false;
+                    self.glimmer_header = false;
+                } else {
+                    // A truncated header carries no content. Preserve unframed
+                    // replies, and bound buffering if a delimiter never arrives.
+                    let lead = self.buf.trim_start();
+                    let header =
+                        ["to=", "<|start|>assistant to="].iter().any(|prefix| {
+                            prefix.starts_with(lead) || lead.starts_with(prefix)
+                        });
+                    if header && self.buf.len() <= 1024 {
+                        if final_flush {
+                            self.buf.clear();
+                        }
+                        return events;
+                    }
+                    self.glimmer_header = false;
+                    self.glimmer_tool = None;
+                }
+            }
             match self.phase {
                 Phase::Reasoning => {
                     // A grammar whose model opens the reasoning itself:
@@ -229,6 +275,8 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                         continue;
                     }
                     if let Some(idx) = think_end {
+                        self.glimmer_header =
+                            self.tool_grammar == ToolGrammar::Glimmer && !self.raw;
                         let reasoning = self.buf[..idx].to_string();
                         let rest = self.buf[idx + think_end_marker.len()..].to_string();
                         self.emit_text(
@@ -302,7 +350,11 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                             return events;
                         }
                     }
-                    let tools_on = self.tools.is_some() && !self.raw;
+                    let glimmer =
+                        self.tool_grammar == ToolGrammar::Glimmer && !self.raw;
+                    let tools_on = self.tools.is_some()
+                        && !self.raw
+                        && (!glimmer || self.glimmer_tool.is_some());
                     let (tool_start, _) = self.tool_grammar.markers();
                     let tool_idx =
                         if tools_on { self.buf.find(tool_start) } else { None };
@@ -311,6 +363,17 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                         .iter()
                         .filter_map(|s| self.buf.find(s.as_str()))
                         .min();
+                    if glimmer
+                        && let Some(end) = self.buf.find("<|eom|>")
+                        && tool_idx.is_none_or(|t| end < t)
+                        && stop_idx.is_none_or(|s| end < s)
+                    {
+                        let text = self.buf[..end].to_string();
+                        self.emit_text(&mut events, &text, Phase::Content);
+                        self.buf.drain(..end + "<|eom|>".len());
+                        self.glimmer_header = true;
+                        continue;
+                    }
                     if self.tool_grammar == ToolGrammar::Inkling2 && !self.raw {
                         if let Some(end_idx) = self.buf.find("<|end_message|>")
                             && tool_idx.is_none_or(|t| end_idx < t)
@@ -359,6 +422,9 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                             hold = hold
                                 .max(partial_suffix_len(&self.buf, "<|end_message|>"));
                         }
+                        if glimmer {
+                            hold = hold.max(partial_suffix_len(&self.buf, "<|eom|>"));
+                        }
                         let stop_hold = self
                             .stop_strings
                             .iter()
@@ -400,13 +466,17 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                     self.phase = Phase::Content;
                     let tools = self.tools.as_deref().unwrap_or(&[]);
                     match parse_tool_calls_as(self.tool_grammar, &block, tools) {
-                        Ok(calls) => {
+                        Ok(calls)
+                            if self.glimmer_tool.as_ref().is_none_or(|to| {
+                                calls.iter().all(|call| &call.name == to)
+                            }) =>
+                        {
                             for call in calls {
                                 self.tool_calls_emitted += 1;
                                 events.push(Event::ToolCall(call));
                             }
                         }
-                        Err(_) => {
+                        _ => {
                             let suffix = if mistral { "" } else { tool_end };
                             let raw = format!("{tool_start}{block}{suffix}");
                             self.emit_text(&mut events, &raw, Phase::Content);

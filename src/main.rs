@@ -96,7 +96,7 @@ struct Cli {
     /// each with the full `--disk-cache-bytes`. The `LILY_KV_CACHE`
     /// environment variable (for tests and measurement) overrides this flag;
     /// the log's memory line states the format in effect. Mistral 5 Nano
-    /// uses a fixed f32 cache regardless of this option.
+    /// uses a fixed f32 cache and Muse Glimmer 1.5 uses fixed f16.
     #[arg(long)]
     kv_cache: Option<lily::kernels::attention::KvFormat>,
 
@@ -251,6 +251,7 @@ struct Cli {
     /// Optional DFlash / DFlash2 parallel block-diffusion draft checkpoint
     /// directory (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`,
     /// `incoai/Qwen3.8-Flash-Next-DFlash2`, `incoai/GLM-5.3-Flash-DFlash2`,
+    /// `meta-models/Muse-Glimmer-1.5-30B-assistant`,
     /// `incoai/Inkling-2-Mini-DFlash2`, or `z-lab/Qwen3.5-{4B,9B}-DFlash`)
     /// (Linux Vulkan only; default: `LILY_DFLASH2`). On unconstrained loads,
     /// keeps the checkpoint's built-in MTP / DSpark head resident for reactive
@@ -331,7 +332,7 @@ struct Cli {
     image_min_pixels: usize,
 
     /// Chat prompts open a reasoning block unless the request says otherwise
-    /// (off by default when the vocabulary lacks `</think>`).
+    /// (off by default without `</think>` or native reasoning levels).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     thinking: bool,
 

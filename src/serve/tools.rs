@@ -98,6 +98,8 @@ pub enum ToolGrammar {
     Gemma,
     /// Inkling 2's `<|message_model|><|content_thinking|>...<|end_message|><|message_model|><|content_text|>...<|end_message|>`.
     Inkling2,
+    /// Muse Glimmer addresses each message to a recipient and uses ATEM calls.
+    Glimmer,
     /// Tekken v15 repeats the opener for parallel calls, then ends the turn.
     Mistral5,
 }
@@ -107,6 +109,7 @@ impl ToolGrammar {
     pub fn markers(self) -> (&'static str, &'static str) {
         match self {
             Self::Qwen | Self::Glm => ("<tool_call>", "</tool_call>"),
+            Self::Glimmer => ("<atem:function_calls>", "</atem:function_calls>"),
             Self::Dsml => ("<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>"),
             Self::Gemma => ("<|tool_call>", "<tool_call|>"),
             Self::Mistral5 => ("[TOOL_CALLS]", "</s>"),
@@ -120,6 +123,7 @@ impl ToolGrammar {
             Self::Mistral5 => "[/THINK]",
             Self::Gemma => "<channel|>",
             Self::Inkling2 => "<|end_message|>",
+            Self::Glimmer => "<|eom|>",
             _ => "</think>",
         }
     }
@@ -158,6 +162,7 @@ pub fn parse_tool_call_as(
 ) -> Result<ParsedToolCall> {
     match grammar {
         ToolGrammar::Qwen | ToolGrammar::Inkling2 => parse_tool_call(block, tools),
+        ToolGrammar::Glimmer => parse_atem(block, tools),
         ToolGrammar::Glm => parse_glm_tool_call(block, tools),
         ToolGrammar::Mistral5 => {
             let mut calls = parse_mistral_calls(block, tools)?;
@@ -418,6 +423,47 @@ pub fn parse_glm_tool_call(
         name: name.to_string(),
         arguments: serde_json::to_string(&Value::Object(arguments))?,
     })
+}
+
+/// ATEM attributes are escaped but values are literal text. Only the
+/// schema tells us whether a JSON-looking value is a string.
+fn parse_atem(block: &str, tools: &[ToolSchema]) -> Result<ParsedToolCall> {
+    fn attr(s: &str) -> String {
+        s.replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+    }
+    let invoke = block
+        .trim()
+        .strip_prefix(r#"<atem:invoke name=""#)
+        .and_then(|s| s.strip_suffix("</atem:invoke>"))
+        .context("invalid ATEM invoke")?;
+    let (name, body) = invoke.split_once(r#"">"#).context("missing ATEM name")?;
+    let name = attr(name);
+    let schema =
+        tools.iter().find(|t| t.name == name).context("unknown ATEM function")?;
+    let mut args = Map::new();
+    let mut rest = body.trim();
+    while !rest.is_empty() {
+        let (key, after) = rest
+            .strip_prefix(r#"<atem:parameter name=""#)
+            .and_then(|p| p.split_once(r#"">"#))
+            .context("invalid ATEM parameter")?;
+        let (value, tail) = after
+            .split_once("</atem:parameter>")
+            .context("unfinished ATEM parameter")?;
+        let key = attr(key);
+        let value = if schema.param_is_string(&key) {
+            Value::String(value.into())
+        } else {
+            serde_json::from_str(value)?
+        };
+        ensure!(args.insert(key, value).is_none(), "duplicate ATEM parameter");
+        rest = tail.trim_start();
+    }
+    Ok(ParsedToolCall { name, arguments: serde_json::to_string(&args)? })
 }
 
 /// Parses the inside of a DSML `tool_calls` block (DeepSeek V4's chat

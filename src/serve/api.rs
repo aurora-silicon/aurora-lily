@@ -1494,7 +1494,7 @@ pub fn prepare_chat(
     );
     thinking.tool_call_ends_thinking &= tools.is_some();
     let nano = tokenizer.tool_grammar() == super::tools::ToolGrammar::Mistral5;
-    if nano {
+    if nano || tokenizer.tool_grammar() == super::tools::ToolGrammar::Glimmer {
         // The model settings in the prompt control reasoning. The generic
         // injection code only understands <think> and </think>.
         thinking = Default::default();

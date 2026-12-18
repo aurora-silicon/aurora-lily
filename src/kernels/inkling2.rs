@@ -1857,8 +1857,7 @@ pub const MOE_MU_DOT_ROWS: usize = 4;
 /// Prompt-run FlashAttention on the matrix units (`inkling2_attn_mu`, `head_dim = 128`).
 /// Requires `ctx.matrix_units()` and `(!is_swa || slots >= 128)`.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
-fn attention_mu_inner(
+fn attention_mu_inner<const SINK: bool>(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     q: &Tensor,
@@ -1904,6 +1903,9 @@ fn attention_mu_inner(
                 0u32,
                 if rc.is_some() { thr } else { 0.0 },
             )
+        }
+        None if !SINK => {
+            ("glimmer_attn_mu", rel_table, rel_table, rel_table, 3u32, 0.0)
         }
         None => ("inkling2_attn_mu", rel_table, rel_table, rel_table, 3u32, 0.0f32),
     };
@@ -1973,7 +1975,7 @@ pub fn attention_mu(
     log_floor: usize,
     log_alpha: f32,
 ) -> Result<()> {
-    attention_mu_inner(
+    attention_mu_inner::<true>(
         ctx, pass, q, k_cache, v_cache, rel_table, sinks, out, gate, q_clip, None,
         rows, n_head, n_head_kv, pos0, slots, is_swa, window, extent, qk_clip,
         log_floor, log_alpha,
@@ -2912,7 +2914,8 @@ pub fn kv_prep_prefill(
     )
 }
 
-fn dispatch_attn_combine(
+#[allow(clippy::too_many_arguments)]
+fn dispatch_attn_combine<const SINK: bool>(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     partial: &Tensor,
@@ -2922,7 +2925,9 @@ fn dispatch_attn_combine(
     n_head: usize,
     chunks: usize,
 ) -> Result<()> {
-    let (name, tg, gz) = if chunks <= 32 {
+    let (name, tg, gz) = if !SINK {
+        ("glimmer_attn_combine", 128usize, 1usize)
+    } else if chunks <= 32 {
         ("inkling2_attn_combine_s32_z4", 32usize, 4usize)
     } else {
         ("inkling2_attn_combine", 128usize, 1usize)
@@ -2942,10 +2947,91 @@ fn dispatch_attn_combine(
     )
 }
 
+/// Glimmer shares the 128-wide gated GQA kernels. Its shader variants
+/// omit the implicit sink. An extent of zero disables relative bias.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn glimmer_attention(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    gate: &Tensor,
+    out: &Tensor,
+    partial: &Tensor,
+    rows: usize,
+    pos: usize,
+    window: usize,
+    mu: bool,
+) -> Result<()> {
+    let slots = k.shape()[0];
+    ensure!(
+        if window == 0 { slots >= pos + rows } else { slots >= window + rows - 1 },
+        "Glimmer cache too small"
+    );
+    if mu {
+        attention_mu_inner::<false>(
+            ctx,
+            pass,
+            q,
+            k,
+            v,
+            q,
+            q,
+            out,
+            Some(gate),
+            None,
+            None,
+            rows,
+            32,
+            2,
+            pos,
+            slots,
+            window != 0,
+            window,
+            0,
+            0.,
+            0,
+            0.,
+        )
+    } else {
+        ensure!(
+            partial.numel() >= rows * 32 * ATTN_SPLIT_MAX_CHUNKS * 130,
+            "Glimmer split scratch too small"
+        );
+        attention_split_inner::<false>(
+            ctx,
+            pass,
+            q,
+            k,
+            v,
+            q,
+            q,
+            partial,
+            out,
+            Some(gate),
+            None,
+            None,
+            rows,
+            32,
+            2,
+            pos,
+            slots,
+            window != 0,
+            window,
+            0,
+            0.,
+            0,
+            0.,
+        )
+    }
+}
+
 /// Split-K + GQA-shared relative-position bias attention with implicit zero sink
 /// (`head_dim = 128`). `partial` must hold at least `rows * n_head * ATTN_SPLIT_MAX_CHUNKS * 130` f32s.
 #[allow(clippy::too_many_arguments)]
-fn attention_split_inner(
+fn attention_split_inner<const SINK: bool>(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     q: &Tensor,
@@ -3040,7 +3126,11 @@ fn attention_split_inner(
             },
         )?;
     } else {
-        let p_split = ctx.pipeline("inkling2_attn_split", SOURCE, MslVersion::V3_1)?;
+        let p_split = ctx.pipeline(
+            if SINK { "inkling2_attn_split" } else { "glimmer_attn_split" },
+            SOURCE,
+            MslVersion::V3_1,
+        )?;
         pass.dispatch_at(
             &p_split,
             &[
@@ -3082,7 +3172,7 @@ fn attention_split_inner(
         return Ok(());
     }
     pass.level_barrier(&[partial])?;
-    dispatch_attn_combine(ctx, pass, partial, out, gate, rows, n_head, chunks)
+    dispatch_attn_combine::<SINK>(ctx, pass, partial, out, gate, rows, n_head, chunks)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3110,7 +3200,7 @@ pub fn attention_split_fused(
     log_floor: usize,
     log_alpha: f32,
 ) -> Result<()> {
-    attention_split_inner(
+    attention_split_inner::<true>(
         ctx, pass, q, k_cache, v_cache, rel_table, sinks, partial, out, gate, q_clip,
         None, rows, n_head, n_head_kv, pos0, slots, is_swa, window, extent, qk_clip,
         log_floor, log_alpha,
@@ -3146,7 +3236,7 @@ pub fn attention_split_rel(
     log_floor: usize,
     log_alpha: f32,
 ) -> Result<()> {
-    attention_split_inner(
+    attention_split_inner::<true>(
         ctx,
         pass,
         q,
@@ -3452,7 +3542,7 @@ fn attention_mu_split_inner(
             Param::U32(v) => v as usize,
             _ => max_pos,
         };
-        return attention_mu_inner(
+        return attention_mu_inner::<true>(
             ctx, pass, q, k_cache, v_cache, rel_table, sinks, out, gate, q_clip,
             rel_fused, rows, n_head, n_head_kv, pos_u, slots, is_swa, window, extent,
             qk_clip, log_floor, log_alpha,
@@ -3523,7 +3613,7 @@ fn attention_mu_split_inner(
         },
     )?;
     pass.level_barrier(&[partial])?;
-    dispatch_attn_combine(ctx, pass, partial, out, gate, rows, n_head, chunks)
+    dispatch_attn_combine::<true>(ctx, pass, partial, out, gate, rows, n_head, chunks)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4001,7 +4091,7 @@ fn attention_m8_split_inner(
         },
     )?;
     pass.level_barrier(&[partial])?;
-    dispatch_attn_combine(ctx, pass, partial, out, gate, rows, n_head, chunks)
+    dispatch_attn_combine::<true>(ctx, pass, partial, out, gate, rows, n_head, chunks)
 }
 
 #[allow(clippy::too_many_arguments)]

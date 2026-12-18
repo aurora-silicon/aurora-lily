@@ -9,6 +9,11 @@ macro_rules! dispatch_generation_model {
     ($arch:expr, |$model:ident| $body:expr, |$other:ident| $fallback:expr $(,)?) => {{
         match $arch {
             #[cfg(target_os = "linux")]
+            $crate::glimmer::ARCH => {
+                type $model = $crate::glimmer::Glimmer;
+                $body
+            }
+            #[cfg(target_os = "linux")]
             $crate::mistral5::ARCH => {
                 type $model = $crate::mistral5::Nano;
                 $body

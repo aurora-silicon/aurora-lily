@@ -182,12 +182,19 @@ fn memory_options_the_configuration_cannot_honour_fail_the_start() {
 
 #[test]
 fn effective_context_takes_the_smallest_of_flag_kernel_and_checkpoint() {
-    assert_eq!(effective_max_seq(131_072, 262_144), 131_072);
-    assert_eq!(effective_max_seq(300_000, 262_144), MAX_SEQ.min(262_144));
-    assert_eq!(effective_max_seq(131_072, 65_536), 65_536);
+    use crate::kernels::attention::MAX_SEQ;
+    let qwen_limit = effective_max_seq::<crate::qwen4exp::Qwen4ExpModel>;
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        effective_max_seq::<crate::glimmer::Glimmer>(usize::MAX, 1 << 20),
+        1 << 20
+    );
+    assert_eq!(qwen_limit(131_072, 262_144), 131_072);
+    assert_eq!(qwen_limit(300_000, 262_144), MAX_SEQ.min(262_144));
+    assert_eq!(qwen_limit(131_072, 65_536), 65_536);
     // An undeclared window (0) only leaves the kernel limit.
-    assert_eq!(effective_max_seq(131_072, 0), 131_072);
-    assert_eq!(effective_max_seq(usize::MAX, 0), MAX_SEQ);
+    assert_eq!(qwen_limit(131_072, 0), 131_072);
+    assert_eq!(qwen_limit(usize::MAX, 0), MAX_SEQ);
 }
 
 #[test]

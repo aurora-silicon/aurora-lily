@@ -6,6 +6,10 @@ session cache. Measured numbers in this document are from an M5 Max
 (40-core GPU, 128 GB) running the full Qwen3.8-Flash-Next conversion; the
 method behind them is in [performance.md](performance.md).
 
+[Muse Glimmer 1.5](glimmer.md) uses a Linux Vulkan graph with separate
+local and global KV storage. It overrides `LanguageModel::KERNEL_CONTEXT`
+for its million-token window and reuses the shared DFlash2 implementation.
+
 ## Adding a generation model
 
 Start with `ModelState` for the concrete session and scratch types, then

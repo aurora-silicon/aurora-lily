@@ -4,6 +4,13 @@ What the HTTP server does beyond the OpenAI API it speaks, for clients and
 operators. `lily --help` lists every flag; how the engine works inside is in
 [architecture.md](architecture.md).
 
+For [Muse Glimmer 1.5](glimmer.md), pass the INT4 GGUF as `--model`
+and optionally the assistant safetensors directory as `--dflash2`.
+Glimmer uses FP16 KV, supports text chat, tools and raw completions,
+and serves one request at a time by default. Sessions with the assistant
+remain in memory. The target alone supports the disk cache and, without
+a memory limit, session rotation.
+
 ## The API
 
 [Mistral 5 Nano Preview](mistral5.md) serves text chat and completions on
