@@ -421,25 +421,28 @@ fn nano_draft_projection_matches_striped_q4() -> Result<()> {
 fn nano_mxfp4_all_codes_and_scales() -> Result<()> {
     let ctx = MetalContext::new()?;
     let g = Graph { split: None, rows: 1, ctx: &ctx, pass: ctx.begin()? };
-    // Probe both halves of every packed byte through the down projection.
-    // Every row has one nonzero coefficient, so no tolerance is needed.
-    let mut packed = vec![0u8; 32 * 2048];
-    let mut exponents = vec![127u8; 32 * 128];
+    // Probe every pair of nibbles, including signed zeros. Distinct
+    // coefficients on the two halves expose any reversal of the pair.
+    let mut packed = vec![0u8; 256 * 2048];
+    let mut exponents = vec![127u8; 256 * 128];
+    let x: Vec<f32> = [1., 16.].into_iter().cycle().take(4096).collect();
     let mut expected = Vec::new();
-    for i in 0..32 {
-        let j = i * 97 + i / 16;
-        packed[i * 2048 + j / 2] = ((i % 16) as u8) << (4 * (j % 2));
-        exponents[i * 128 + j / 32] = 126 + (i % 3) as u8;
-        let magnitude = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][i % 8];
-        let sign = if i & 8 == 0 { 1. } else { -1. };
-        expected.push(sign * magnitude * [0.5f32, 1., 2.][i % 3]);
+    for i in 0..256 {
+        let j = i * 97 % 2048;
+        packed[i * 2048 + j] = i as u8;
+        exponents[i * 128 + j / 16] = 126 + (i % 3) as u8;
+        expected.push(crate::cpu_ref::nano_mxfp4_dot(
+            &x,
+            &packed[i * 2048..],
+            &exponents[i * 128..],
+        ));
     }
     let w = Tensor::from_bytes(&ctx, &packed, &[packed.len()], DType::I8)?;
     let scale = Tensor::from_bytes(&ctx, &exponents, &[exponents.len()], DType::I8)?;
     let slot = Tensor::zeros(&ctx, &[1], DType::U32)?;
-    let x = Tensor::from_f32(&ctx, &[1.; 4096], &[4096])?;
-    let out = f32s(&ctx, 32)?;
-    g.run("nano_expert", &[&w, &scale, &slot, &x, &out], &[4096], (8, 1), 128)?;
+    let x = Tensor::from_f32(&ctx, &x, &[4096])?;
+    let out = f32s(&ctx, 256)?;
+    g.run("nano_expert", &[&w, &scale, &slot, &x, &out], &[4096], (64, 1), 128)?;
     g.pass.commit_wait()?;
     assert_eq!(out.to_f32()?, expected);
     Ok(())
@@ -739,4 +742,55 @@ fn nano_prefill_defaults_respect_capabilities_and_scratch() {
         assert_eq!(gpu_width(false, budget, Some(n)), n);
         assert!(gpu_width(true, budget - 1, Some(n)) < n);
     }
+}
+
+#[test]
+fn nano_mqa_matches_cpu_across_tiles_and_sparse_cutover() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let data = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n).map(|i| ((i * seed + i / 127) % 113) as f32 / 64. - 0.875).collect()
+    };
+    // Each dispatch spans a boundary. The first two rows are dense even
+    // when the last row starts using the indexer's noncontiguous positions.
+    let q = data(3 * 4096, 31);
+    let k = data(2049 * 256, 19);
+    let v = data(2049 * 256, 13);
+    let f = |x: &[f32]| Tensor::from_f32(&ctx, x, &[x.len()]);
+    let (query, keys, values) = (f(&q)?, f(&k)?, f(&v)?);
+    let ids: Vec<u32> = (0..3 * 2048).map(|i| (i * 137) % 2049).collect();
+    let selected =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[ids.len()], DType::U32)?;
+    for n in [15, 31, 2047] {
+        let g = Graph { split: None, rows: 3, ctx: &ctx, pass: ctx.begin()? };
+        let out = f32s(&ctx, 3 * 4096)?;
+        g.run(
+            "nano_mqa",
+            &[&query, &keys, &values, &selected, &out],
+            &[n],
+            (16, 1),
+            256,
+        )?;
+        g.pass.commit_wait()?;
+        let actual = out.to_f32()?;
+        for row in 0..3 {
+            let positions: Vec<_> = if n + row > 2048 {
+                ids[row * 2048..][..2048].iter().map(|&x| x as usize).collect()
+            } else {
+                (0..n + row).collect()
+            };
+            for h in 0..16 {
+                let start = row * 4096 + h * 256;
+                let want =
+                    crate::cpu_ref::nano_mqa(&q[start..][..256], &k, &v, &positions);
+                for (a, b) in actual[start..][..256].iter().zip(want) {
+                    assert!(
+                        (a - b).abs() < 2e-5,
+                        "len {} head {h}: {a} vs {b}",
+                        n + row
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
