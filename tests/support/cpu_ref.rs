@@ -884,3 +884,28 @@ pub fn nano_mxfp4_dot(x: &[f32], packed: &[u8], scales: &[u8]) -> f32 {
         })
         .sum()
 }
+
+/// Nano shares a 256-wide key and value across all 16 query heads. The
+/// selected keys must stay in the order supplied by the sparse indexer.
+pub fn nano_mqa(q: &[f32], k: &[f32], v: &[f32], ids: &[usize]) -> Vec<f32> {
+    let scores: Vec<f32> = ids
+        .iter()
+        .map(|&i| {
+            q.iter().zip(&k[i * 256..][..256]).map(|(a, b)| a * b).sum::<f32>() / 16.
+        })
+        .collect();
+    let peak = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut out = vec![0.; 256];
+    let mut denom = 0.;
+    for (&s, &i) in scores.iter().zip(ids) {
+        let p = (s - peak).exp();
+        denom += p;
+        for (y, x) in out.iter_mut().zip(&v[i * 256..][..256]) {
+            *y = p.mul_add(*x, *y);
+        }
+    }
+    for y in &mut out {
+        *y /= denom;
+    }
+    out
+}

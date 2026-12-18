@@ -227,6 +227,16 @@ experiment using the first twelve GDP layers changed the top token on
 the longer input (KL 1.296). This is why Lily limits the offload to late
 layers.
 
+## GPU decode
+
+The GPU reads each pair of MXFP4 expert weights with one byte lookup.
+Both values are exactly representable in half precision and widen to
+float32 before the dot product. The scales and accumulation stay in
+float32. Attention loads four keys per subgroup and gathers 16 values
+per thread at a time. Dense and indexed reads both accumulate values
+in their original order. These kernels also serve short prompt chunks
+and verification, including long copies.
+
 ## Multi-token prediction
 
 The server uses the checkpoint's MTP layer when all experts fit and
