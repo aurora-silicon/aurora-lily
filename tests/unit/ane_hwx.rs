@@ -593,7 +593,8 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
             for s in 0..16 {
                 let sz = u64::from(img[dma_index(0x55a0 + 4 * s).unwrap()]);
                 assert!(sz > 0);
-                lanes = lanes.max(u64::from(img[dma_index(0x5560 + 4 * s).unwrap()]) + sz);
+                lanes =
+                    lanes.max(u64::from(img[dma_index(0x5560 + 4 * s).unwrap()]) + sz);
             }
             let kern_last = (offsets[3] + lanes + 63) & !63;
             assert!(
@@ -834,7 +835,7 @@ fn compile_swiglu_ffn_small_and_qwen35_shapes() {
 fn compile_gelu_mlp_vit_and_projector_shapes() {
     let shapes = [
         (32, 64, 128, 64, true),
-        (256, 1024, 4096, 1024, true),  // Inkling2Vision ViT block MLP
+        (256, 1024, 4096, 1024, true), // Inkling2Vision ViT block MLP
         (256, 4096, 4096, 2304, false), // Inkling2Vision 2-layer projector
     ];
     for &(chip, target) in
@@ -905,9 +906,9 @@ fn gelu_tanh_lut_matches_f32_reference_and_geglu_compiles() {
     let sqrt_2_over_pi = (2.0f64 / std::f64::consts::PI).sqrt();
     for i in 0..33 {
         let u = (i as f64 - 16.0) / 4.0;
-        let want = (0.5
-            * u
-            * (1.0 + (sqrt_2_over_pi * (u + 0.044715 * u * u * u)).tanh())) as f32;
+        let want =
+            (0.5 * u * (1.0 + (sqrt_2_over_pi * (u + 0.044715 * u * u * u)).tanh()))
+                as f32;
         let got = read_f16(4 + i);
         let tol = 1e-3f32.max(want.abs() * 2e-3);
         assert!(
@@ -970,5 +971,1259 @@ fn direct_mode_res_l2_bytes_1x1_includes_wu_factor() {
             let cand = Tiling { tile_height: th, ..t };
             assert!(l2_use_bytes_1x1(target, sh, cand) <= L2_CAPACITY_BYTES);
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DecodedTaskSync {
+    is_pe: bool,
+    src1_is_l2: bool,
+    res_is_l2: bool,
+    src1_wait_ne5: bool,
+    src1_wait_pe22: bool,
+    src1_handoff_ne: bool,
+    src1_handoff_pe: bool,
+    src2_wait_ne5: bool,
+    src2_wait_pe22: bool,
+    src1_dep_kind: u32,
+    src1_dep_dist: u32,
+    src1_base: u32,
+    res_base: u32,
+}
+
+fn decode_hwx_task_syncs(hwx: &[u8]) -> Vec<DecodedTaskSync> {
+    let ncmds = rd_u32(hwx, 0x10) as usize;
+    let mut text_off = 0usize;
+    let mut text_sz = 0usize;
+    let mut pos = 32usize;
+    for _ in 0..ncmds {
+        let cmd = rd_u32(hwx, pos);
+        let len = rd_u32(hwx, pos + 4) as usize;
+        if cmd == 0x19 {
+            let seg = fixed_name(hwx, pos + 8, 16);
+            if seg == "__TEXT" {
+                let nsects = rd_u32(hwx, pos + 64) as usize;
+                for si in 0..nsects {
+                    let s = pos + 72 + si * 80;
+                    if fixed_name(hwx, s, 16) == "__text" {
+                        text_sz = rd_u64(hwx, s + 40) as usize;
+                        text_off = rd_u32(hwx, s + 48) as usize;
+                    }
+                }
+            }
+        }
+        pos += len;
+    }
+    let text = &hwx[text_off..text_off + text_sz];
+    let mut out = Vec::new();
+    let mut tpos = 16usize;
+    let mut idx = 0usize;
+    while tpos < text.len() {
+        let w0 = rd_u32(text, tpos);
+        let words = ((w0 >> 16) & 0x7ff) as usize;
+        let end = tpos + words * 4;
+        let w8 = rd_u32(text, tpos + 32);
+        let hdr_words = if (w8 & 3) == 3 { 10 } else { 9 };
+        let mut rec = tpos + hdr_words * 4;
+        let mut d = DecodedTaskSync::default();
+        while rec < end {
+            let h = rd_u32(text, rec);
+            let cnt = record_count(h);
+            rec += 4;
+            for i in 0..cnt {
+                let a = record_addr(h, i) as usize;
+                let v = rd_u32(text, rec + 4 * i);
+                match a {
+                    REG_PE_OP => d.is_pe = true,
+                    REG_SRC1_CFG => {
+                        d.src1_is_l2 = (v & 3) == PORT_MODE_L2;
+                        if idx > 0 {
+                            d.src1_wait_ne5 = (v & CFG_WAIT_NE5) != 0;
+                            d.src1_wait_pe22 = (v & CFG_WAIT_PE22) != 0;
+                            d.src1_handoff_ne = (v & CFG_HANDOFF_NE) != 0;
+                            d.src1_handoff_pe = (v & CFG_HANDOFF_PE) != 0;
+                        }
+                    }
+                    REG_SRC2_CFG => {
+                        if idx > 0 {
+                            d.src2_wait_ne5 = (v & CFG_WAIT_NE5) != 0;
+                            d.src2_wait_pe22 = (v & CFG_WAIT_PE22) != 0;
+                        }
+                    }
+                    REG_RES_CFG => {
+                        d.res_is_l2 = (v & 3) == PORT_MODE_L2;
+                    }
+                    REG_SRC1_BASE => d.src1_base = v,
+                    REG_RES_BASE => d.res_base = v,
+                    REG_SRC1_DEP => {
+                        d.src1_dep_kind = (v >> 28) & 0x3;
+                        d.src1_dep_dist = (v >> 24) & 0xf;
+                    }
+                    _ => {}
+                }
+            }
+            rec += cnt * 4;
+        }
+        out.push(d);
+        idx += 1;
+        tpos = if end == text.len() { end } else { align_up(end, 16) };
+    }
+    out
+}
+
+#[test]
+fn linear_task_haz_emits_depkind1_dist0() {
+    let sh = Conv1x1Shape { h: 1, w: 64, cin: 64, cout: 64 };
+    for target in [AneTarget::H16, AneTarget::H17] {
+        let sizing_f16 =
+            ChunkSizing::Fp16 { bias_in_kernel: false, extra_lut_bytes: 0 };
+        let t_f16 = choose_tiling_1x1(target, sh, sizing_f16).unwrap();
+        let w = vec![0x3800u16; sh.cout * sh.cin];
+        let packed_f16 = pack_fp16_kernel(target, sh, t_f16, &w, None, None).unwrap();
+
+        let td_no_haz =
+            lower_linear_task_fp16(target, sh, t_f16, &packed_f16, 1, 2, 0, 0, false)
+                .unwrap();
+        let dep_no_haz = td_no_haz
+            .bar_writes
+            .iter()
+            .find(|bw| bw.base_byte_addr == REG_SRC1_DEP)
+            .unwrap()
+            .values[0];
+        assert_eq!((dep_no_haz >> 28) & 0x3, 0);
+        assert_eq!((dep_no_haz >> 24) & 0xf, 0);
+
+        let td_first_haz =
+            lower_linear_task_fp16(target, sh, t_f16, &packed_f16, 0, 2, 0, 0, true)
+                .unwrap();
+        let dep_first_haz = td_first_haz
+            .bar_writes
+            .iter()
+            .find(|bw| bw.base_byte_addr == REG_SRC1_DEP)
+            .unwrap()
+            .values[0];
+        assert_eq!((dep_first_haz >> 28) & 0x3, 0);
+        assert_eq!((dep_first_haz >> 24) & 0xf, 0);
+
+        let td_haz =
+            lower_linear_task_fp16(target, sh, t_f16, &packed_f16, 1, 2, 0, 0, true)
+                .unwrap();
+        let dep_haz = td_haz
+            .bar_writes
+            .iter()
+            .find(|bw| bw.base_byte_addr == REG_SRC1_DEP)
+            .unwrap()
+            .values[0];
+        assert_eq!((dep_haz >> 28) & 0x3, 1);
+        assert_eq!((dep_haz >> 24) & 0xf, 0);
+        assert_eq!(dep_haz, encode_src_dep_multi(1, 1, 0));
+
+        let fmt = QuantFormatSpec::INT8;
+        let sizing_q = ChunkSizing::Quant {
+            w_kind: fmt.w_kind,
+            w_width: fmt.w_width,
+            per_lane_scale: true,
+            bias_in_kernel: false,
+        };
+        let t_q = choose_tiling_1x1(target, sh, sizing_q).unwrap();
+        let codes = vec![1i8; sh.cout * sh.cin];
+        let scales = vec![0.02f32; sh.cout];
+        let packed_q =
+            pack_quant_kernel(target, sh, t_q, fmt, &codes, &scales, None).unwrap();
+        let td_q_first_haz =
+            lower_linear_task_quant(target, sh, t_q, &packed_q, 0, 2, 0, 0, true)
+                .unwrap();
+        let dep_q_first_haz = td_q_first_haz
+            .bar_writes
+            .iter()
+            .find(|bw| bw.base_byte_addr == REG_SRC1_DEP)
+            .unwrap()
+            .values[0];
+        assert_eq!((dep_q_first_haz >> 28) & 0x3, 0);
+        assert_eq!((dep_q_first_haz >> 24) & 0xf, 0);
+
+        let td_q_haz =
+            lower_linear_task_quant(target, sh, t_q, &packed_q, 1, 2, 0, 0, true)
+                .unwrap();
+        let dep_q_haz = td_q_haz
+            .bar_writes
+            .iter()
+            .find(|bw| bw.base_byte_addr == REG_SRC1_DEP)
+            .unwrap()
+            .values[0];
+        assert_eq!(dep_q_haz, encode_src_dep_multi(1, 1, 0));
+
+        // End-to-end multi-slice compile_linear_fp16 and compile_linear_int8
+        // must emit `wait_ne5` + `depKind=1, depDist=0` on every slice `i > 0`
+        // and neither on slice `0`.
+        let chip = target.chip_family();
+        let (m, k, n) = (128usize, 1024usize, 1024usize);
+        let w_big = vec![0x3400u16; n * k];
+        let c_f16 = compile_linear_fp16(chip, m, k, n, &w_big, None).unwrap();
+        assert!(
+            c_f16.slices.len() >= 2,
+            "{target:?}: expected multi-slice FP16 linear"
+        );
+        validate_hwx_like_kernel(&c_f16.hwx, target);
+        let f16_tasks = decode_hwx_task_syncs(&c_f16.hwx);
+        assert_eq!(f16_tasks.len(), c_f16.slices.len());
+        assert!(!f16_tasks[0].src1_wait_ne5);
+        assert_eq!(f16_tasks[0].src1_dep_kind, 0);
+        assert_eq!(f16_tasks[0].src1_dep_dist, 0);
+        for (i, t) in f16_tasks.iter().enumerate().skip(1) {
+            assert!(
+                t.src1_wait_ne5,
+                "{target:?} FP16 linear slice {i} missing wait_ne5"
+            );
+            assert_eq!(
+                t.src1_dep_kind, 1,
+                "{target:?} FP16 linear slice {i} depKind != 1"
+            );
+            assert_eq!(
+                t.src1_dep_dist, 0,
+                "{target:?} FP16 linear slice {i} depDist != 0"
+            );
+        }
+
+        let codes_big = vec![1i8; n * k];
+        let scales_big = vec![0.02f32; n];
+        let c_i8 =
+            compile_linear_int8(chip, m, k, n, &codes_big, &scales_big, None).unwrap();
+        assert!(c_i8.slices.len() >= 2, "{target:?}: expected multi-slice INT8 linear");
+        validate_hwx_like_kernel(&c_i8.hwx, target);
+        let i8_tasks = decode_hwx_task_syncs(&c_i8.hwx);
+        assert_eq!(i8_tasks.len(), c_i8.slices.len());
+        assert!(!i8_tasks[0].src1_wait_ne5);
+        assert_eq!(i8_tasks[0].src1_dep_kind, 0);
+        assert_eq!(i8_tasks[0].src1_dep_dist, 0);
+        for (i, t) in i8_tasks.iter().enumerate().skip(1) {
+            assert!(
+                t.src1_wait_ne5,
+                "{target:?} INT8 linear slice {i} missing wait_ne5"
+            );
+            assert_eq!(
+                t.src1_dep_kind, 1,
+                "{target:?} INT8 linear slice {i} depKind != 1"
+            );
+            assert_eq!(
+                t.src1_dep_dist, 0,
+                "{target:?} INT8 linear slice {i} depDist != 0"
+            );
+        }
+    }
+}
+
+fn dummy_pe_op() -> PreTaskOp {
+    PreTaskOp::PeMul {
+        c: 16,
+        h: 1,
+        w: 64,
+        plan: Pe2L2Plan {
+            k: 6,
+            tile_height: 1,
+            direct: true,
+            src1_stage_base: 0,
+            src2_stage_base: 0,
+            res_stage_base: 0,
+            l2_peak: 0,
+        },
+    }
+}
+
+fn dummy_ne_lut_op() -> PreTaskOp {
+    PreTaskOp::NeLut {
+        c: 16,
+        h: 1,
+        w: 64,
+        plan: NeActL2Plan {
+            sh_pref: 0,
+            sh_max: 0,
+            tile_height: 1,
+            direct: true,
+            src_stage_base: 0,
+            res_stage_base: 0,
+            l2_peak: 0,
+        },
+        lut_kern_off: 0,
+    }
+}
+
+#[test]
+fn sync_and_verify_ne_to_ne_l2_rejects_handoff_ne() {
+    // Compiled INT8 SwiGLU (gate -> silu) and INT8 GELU (up -> gelu) must never
+    // rely on `src1_handoff_ne` (bit 2); NE->NE L2 producers must emit `w5`.
+    let (m, h, ff) = (64usize, 128usize, 128usize);
+    let cg = vec![1i8; ff * h];
+    let cu = vec![1i8; ff * h];
+    let cd = vec![1i8; h * ff];
+    let sff = vec![0.02f32; ff];
+    let sh = vec![0.02f32; h];
+    for chip in [DRM_ANE_CHIP_H16, DRM_ANE_CHIP_H17] {
+        let swiglu = compile_swiglu_ffn(
+            chip,
+            m,
+            h,
+            ff,
+            WeightMatrix::Int8 { codes: &cg, scales: &sff, bias: None },
+            WeightMatrix::Int8 { codes: &cu, scales: &sff, bias: None },
+            WeightMatrix::Int8 { codes: &cd, scales: &sh, bias: None },
+        )
+        .unwrap();
+        let sw_tasks = decode_hwx_task_syncs(&swiglu.hwx);
+        // Task 0 = gate (NE -> L2), Task 1 = silu (NE, L2 -> L2).
+        assert!(!sw_tasks[1].is_pe && sw_tasks[1].src1_is_l2);
+        assert!(!sw_tasks[1].src1_handoff_ne);
+        assert!(sw_tasks[1].src1_wait_ne5);
+        assert!(sw_tasks.iter().all(|t| !t.src1_handoff_ne));
+
+        let gelu = compile_gelu_mlp(
+            chip,
+            m,
+            h,
+            ff,
+            h,
+            WeightMatrix::Int8 { codes: &cg, scales: &sff, bias: None },
+            WeightMatrix::Int8 { codes: &cd, scales: &sh, bias: None },
+        )
+        .unwrap();
+        let ge_tasks = decode_hwx_task_syncs(&gelu.hwx);
+        // Task 0 = up (NE -> L2), Task 1 = gelu (NE, L2 -> Scratch).
+        assert!(!ge_tasks[1].is_pe && ge_tasks[1].src1_is_l2);
+        assert!(!ge_tasks[1].src1_handoff_ne);
+        assert!(ge_tasks[1].src1_wait_ne5);
+        assert!(ge_tasks.iter().all(|t| !t.src1_handoff_ne));
+    }
+
+    // Negative tamper test: NE -> NE L2 pair with `src1_wait_ne5 = false` and
+    // `src1_handoff_ne = true` must be rejected by `verify_program_hazards`.
+    let l2_slot = PortLoc::L2 { base: 0, bytes: 0x10000 };
+    let tasks = vec![
+        PreTask {
+            task_id: 0,
+            engine: Engine::Ne,
+            src1_loc: PortLoc::SurfaceIn,
+            src1_producer: None,
+            src2_loc: None,
+            res_loc: l2_slot,
+            live_l2_mask: l2_block_mask(0, 0x10000),
+            l2_accesses: vec![
+                L2Access {
+                    lo: 0x10000,
+                    hi: 0x20000,
+                    is_write: true,
+                    role: L2AccessRole::Src1Stage,
+                },
+                L2Access {
+                    lo: 0,
+                    hi: 0x10000,
+                    is_write: true,
+                    role: L2AccessRole::ResL2,
+                },
+            ],
+            dram_accesses: vec![DramAccess {
+                resource: DramResource::SurfaceIn,
+                lo: 0,
+                hi: 0x1000,
+                is_write: false,
+                port: DramPort::Src1Dma,
+            }],
+            op: dummy_ne_lut_op(),
+        },
+        PreTask {
+            task_id: 1,
+            engine: Engine::Ne,
+            src1_loc: l2_slot,
+            src1_producer: Some(0),
+            src2_loc: None,
+            res_loc: PortLoc::SurfaceOut { byte_off: 0 },
+            live_l2_mask: 0,
+            l2_accesses: vec![
+                L2Access {
+                    lo: 0,
+                    hi: 0x10000,
+                    is_write: false,
+                    role: L2AccessRole::Src1L2,
+                },
+                L2Access {
+                    lo: 0x20000,
+                    hi: 0x20200,
+                    is_write: true,
+                    role: L2AccessRole::ResStage,
+                },
+            ],
+            dram_accesses: vec![DramAccess {
+                resource: DramResource::SurfaceOut,
+                lo: 0,
+                hi: 0x1000,
+                is_write: true,
+                port: DramPort::ResDma,
+            }],
+            op: dummy_ne_lut_op(),
+        },
+    ];
+    let syncs = compute_synchronization(&tasks);
+    assert!(!syncs[1].src1_handoff_ne);
+    assert!(syncs[1].src1_wait_ne5);
+    verify_program_hazards(&tasks, &syncs).unwrap();
+
+    let mut tampered = syncs;
+    tampered[1].src1_wait_ne5 = false;
+    tampered[1].src1_handoff_ne = true;
+    let err = verify_program_hazards(&tasks, &tampered).unwrap_err().to_string();
+    assert!(err.contains("S5 L2 hazard"), "unexpected error: {err}");
+}
+
+#[test]
+fn sync_and_verify_ne_src1_dma_raw_and_l2_stage_overlap_tamper() {
+    // 1. NE src1Dma DRAM RAW (PE writes Scratch -> NE reads Scratch with disjoint L2):
+    //    must emit `depKind = 1, depDist = 0` and reject tampering to `depKind = 2`.
+    let raw_tasks = vec![
+        PreTask {
+            task_id: 0,
+            engine: Engine::Pe,
+            src1_loc: PortLoc::SurfaceIn,
+            src1_producer: None,
+            src2_loc: None,
+            res_loc: PortLoc::Scratch { byte_off: 0 },
+            live_l2_mask: 0,
+            l2_accesses: vec![
+                L2Access {
+                    lo: 0,
+                    hi: 0x1000,
+                    is_write: true,
+                    role: L2AccessRole::Src1Stage,
+                },
+                L2Access {
+                    lo: 0x1000,
+                    hi: 0x2000,
+                    is_write: true,
+                    role: L2AccessRole::ResStage,
+                },
+            ],
+            dram_accesses: vec![
+                DramAccess {
+                    resource: DramResource::SurfaceIn,
+                    lo: 0,
+                    hi: 0x1000,
+                    is_write: false,
+                    port: DramPort::Src1Dma,
+                },
+                DramAccess {
+                    resource: DramResource::Scratch,
+                    lo: 0,
+                    hi: 0x1000,
+                    is_write: true,
+                    port: DramPort::ResDma,
+                },
+            ],
+            op: dummy_pe_op(),
+        },
+        PreTask {
+            task_id: 1,
+            engine: Engine::Ne,
+            src1_loc: PortLoc::Scratch { byte_off: 0 },
+            src1_producer: None,
+            src2_loc: None,
+            res_loc: PortLoc::SurfaceOut { byte_off: 0 },
+            live_l2_mask: 0,
+            l2_accesses: vec![
+                L2Access {
+                    lo: 0x10000,
+                    hi: 0x11000,
+                    is_write: true,
+                    role: L2AccessRole::Src1Stage,
+                },
+                L2Access {
+                    lo: 0x11000,
+                    hi: 0x12000,
+                    is_write: true,
+                    role: L2AccessRole::ResStage,
+                },
+            ],
+            dram_accesses: vec![
+                DramAccess {
+                    resource: DramResource::Scratch,
+                    lo: 0,
+                    hi: 0x1000,
+                    is_write: false,
+                    port: DramPort::Src1Dma,
+                },
+                DramAccess {
+                    resource: DramResource::SurfaceOut,
+                    lo: 0,
+                    hi: 0x1000,
+                    is_write: true,
+                    port: DramPort::ResDma,
+                },
+            ],
+            op: dummy_ne_lut_op(),
+        },
+    ];
+    let raw_syncs = compute_synchronization(&raw_tasks);
+    assert_eq!(raw_syncs[1].src1_dep_kind, 1);
+    assert_eq!(raw_syncs[1].src1_dep_dist, 0);
+    verify_program_hazards(&raw_tasks, &raw_syncs).unwrap();
+
+    let mut tampered_dk2 = raw_syncs;
+    tampered_dk2[1].src1_dep_kind = 2;
+    let err =
+        verify_program_hazards(&raw_tasks, &tampered_dk2).unwrap_err().to_string();
+    assert!(err.contains("S5 DRAM hazard"), "unexpected error: {err}");
+
+    // 2. NE Src1Stage vs prior ResStage L2 overlap (no DRAM conflict):
+    //    must emit `depKind = 1, depDist = 0` + `w5`, and reject tampering to
+    //    `depKind = 0` with only `src1_wait_ne5 = true`.
+    let stage_tasks = vec![
+        PreTask {
+            task_id: 0,
+            engine: Engine::Ne,
+            src1_loc: PortLoc::SurfaceIn,
+            src1_producer: None,
+            src2_loc: None,
+            res_loc: PortLoc::SurfaceOut { byte_off: 0 },
+            live_l2_mask: 0,
+            l2_accesses: vec![
+                L2Access {
+                    lo: 0,
+                    hi: 0x1000,
+                    is_write: true,
+                    role: L2AccessRole::Src1Stage,
+                },
+                L2Access {
+                    lo: 0x1000,
+                    hi: 0x2000,
+                    is_write: true,
+                    role: L2AccessRole::ResStage,
+                },
+            ],
+            dram_accesses: vec![
+                DramAccess {
+                    resource: DramResource::SurfaceIn,
+                    lo: 0,
+                    hi: 0x1000,
+                    is_write: false,
+                    port: DramPort::Src1Dma,
+                },
+                DramAccess {
+                    resource: DramResource::SurfaceOut,
+                    lo: 0,
+                    hi: 0x1000,
+                    is_write: true,
+                    port: DramPort::ResDma,
+                },
+            ],
+            op: dummy_ne_lut_op(),
+        },
+        PreTask {
+            task_id: 1,
+            engine: Engine::Ne,
+            src1_loc: PortLoc::SurfaceIn,
+            src1_producer: None,
+            src2_loc: None,
+            res_loc: PortLoc::SurfaceOut { byte_off: 0x1000 },
+            live_l2_mask: 0,
+            l2_accesses: vec![
+                L2Access {
+                    lo: 0x1000,
+                    hi: 0x2000,
+                    is_write: true,
+                    role: L2AccessRole::Src1Stage,
+                },
+                L2Access {
+                    lo: 0x2000,
+                    hi: 0x3000,
+                    is_write: true,
+                    role: L2AccessRole::ResStage,
+                },
+            ],
+            dram_accesses: vec![
+                DramAccess {
+                    resource: DramResource::SurfaceIn,
+                    lo: 0,
+                    hi: 0x1000,
+                    is_write: false,
+                    port: DramPort::Src1Dma,
+                },
+                DramAccess {
+                    resource: DramResource::SurfaceOut,
+                    lo: 0x1000,
+                    hi: 0x2000,
+                    is_write: true,
+                    port: DramPort::ResDma,
+                },
+            ],
+            op: dummy_ne_lut_op(),
+        },
+    ];
+    let stage_syncs = compute_synchronization(&stage_tasks);
+    assert_eq!(stage_syncs[1].src1_dep_kind, 1);
+    assert_eq!(stage_syncs[1].src1_dep_dist, 0);
+    assert!(stage_syncs[1].src1_wait_ne5);
+    verify_program_hazards(&stage_tasks, &stage_syncs).unwrap();
+
+    let mut tampered_stage = stage_syncs;
+    tampered_stage[1].src1_dep_kind = 0;
+    let err =
+        verify_program_hazards(&stage_tasks, &tampered_stage).unwrap_err().to_string();
+    assert!(err.contains("S5 L2 hazard"), "unexpected error: {err}");
+}
+
+#[test]
+fn verify_rejects_stale_pe_scratch_dep_dist() {
+    // Task 0 (NE) writes Scratch[0, 0x1000).
+    // Task 1 (NE) writes Scratch[0x1000, 0x2000).
+    // Task 2 (PE) reads Scratch[0, 0x1000) via Src1Dma AND Scratch[0x1000, 0x2000)
+    // via Src2Dma, ordered behind both via w5 / s2w5.
+    // Valid depDist bounds:
+    //   - Src1Dma (writer p=0, i=2): d <= i - 1 - p = 1 (so d=0 or d=1 is fresh; d=2 is stale).
+    //   - Src2Dma (writer p=1, i=2): d <= i - 1 - p = 0 (so d=0 is fresh; d=1 is stale).
+    let tasks = vec![
+        PreTask {
+            task_id: 0,
+            engine: Engine::Ne,
+            src1_loc: PortLoc::SurfaceIn,
+            src1_producer: None,
+            src2_loc: None,
+            res_loc: PortLoc::Scratch { byte_off: 0 },
+            live_l2_mask: 0,
+            l2_accesses: vec![
+                L2Access {
+                    lo: 0,
+                    hi: 0x1000,
+                    is_write: true,
+                    role: L2AccessRole::Src1Stage,
+                },
+                L2Access {
+                    lo: 0x1000,
+                    hi: 0x2000,
+                    is_write: true,
+                    role: L2AccessRole::ResStage,
+                },
+            ],
+            dram_accesses: vec![
+                DramAccess {
+                    resource: DramResource::SurfaceIn,
+                    lo: 0,
+                    hi: 0x1000,
+                    is_write: false,
+                    port: DramPort::Src1Dma,
+                },
+                DramAccess {
+                    resource: DramResource::Scratch,
+                    lo: 0,
+                    hi: 0x1000,
+                    is_write: true,
+                    port: DramPort::ResDma,
+                },
+            ],
+            op: dummy_ne_lut_op(),
+        },
+        PreTask {
+            task_id: 1,
+            engine: Engine::Ne,
+            src1_loc: PortLoc::SurfaceIn,
+            src1_producer: None,
+            src2_loc: None,
+            res_loc: PortLoc::Scratch { byte_off: 0x1000 },
+            live_l2_mask: 0,
+            l2_accesses: vec![
+                L2Access {
+                    lo: 0x10000,
+                    hi: 0x11000,
+                    is_write: true,
+                    role: L2AccessRole::Src1Stage,
+                },
+                L2Access {
+                    lo: 0x11000,
+                    hi: 0x12000,
+                    is_write: true,
+                    role: L2AccessRole::ResStage,
+                },
+            ],
+            dram_accesses: vec![
+                DramAccess {
+                    resource: DramResource::SurfaceIn,
+                    lo: 0,
+                    hi: 0x1000,
+                    is_write: false,
+                    port: DramPort::Src1Dma,
+                },
+                DramAccess {
+                    resource: DramResource::Scratch,
+                    lo: 0x1000,
+                    hi: 0x2000,
+                    is_write: true,
+                    port: DramPort::ResDma,
+                },
+            ],
+            op: dummy_ne_lut_op(),
+        },
+        PreTask {
+            task_id: 2,
+            engine: Engine::Pe,
+            src1_loc: PortLoc::Scratch { byte_off: 0 },
+            src1_producer: None,
+            src2_loc: Some(PortLoc::Scratch { byte_off: 0x1000 }),
+            res_loc: PortLoc::SurfaceOut { byte_off: 0 },
+            live_l2_mask: 0,
+            l2_accesses: vec![
+                L2Access {
+                    lo: 0x20000,
+                    hi: 0x21000,
+                    is_write: true,
+                    role: L2AccessRole::Src1Stage,
+                },
+                L2Access {
+                    lo: 0x21000,
+                    hi: 0x22000,
+                    is_write: true,
+                    role: L2AccessRole::Src2Stage,
+                },
+                L2Access {
+                    lo: 0x22000,
+                    hi: 0x23000,
+                    is_write: true,
+                    role: L2AccessRole::ResStage,
+                },
+            ],
+            dram_accesses: vec![
+                DramAccess {
+                    resource: DramResource::Scratch,
+                    lo: 0,
+                    hi: 0x1000,
+                    is_write: false,
+                    port: DramPort::Src1Dma,
+                },
+                DramAccess {
+                    resource: DramResource::Scratch,
+                    lo: 0x1000,
+                    hi: 0x2000,
+                    is_write: false,
+                    port: DramPort::Src2Dma,
+                },
+                DramAccess {
+                    resource: DramResource::SurfaceOut,
+                    lo: 0,
+                    hi: 0x1000,
+                    is_write: true,
+                    port: DramPort::ResDma,
+                },
+            ],
+            op: dummy_pe_op(),
+        },
+    ];
+
+    let syncs = compute_synchronization(&tasks);
+    assert_eq!(syncs[2].src1_dep_kind, 2);
+    assert_eq!(syncs[2].src1_dep_dist, 1);
+    assert_eq!(syncs[2].src2_dep_kind, 2);
+    assert_eq!(syncs[2].src2_dep_dist, 0);
+    assert!(syncs[2].src1_wait_ne5);
+    assert!(syncs[2].src2_wait_ne5);
+    verify_program_hazards(&tasks, &syncs).unwrap();
+
+    // Tamper 1: stale src1_dep_dist = 2 (d >= i) must be rejected.
+    let mut bad_s1_dist = syncs.clone();
+    bad_s1_dist[2].src1_dep_dist = 2;
+    let err = verify_program_hazards(&tasks, &bad_s1_dist).unwrap_err().to_string();
+    assert!(err.contains("stale src1_dep_dist"), "unexpected error: {err}");
+
+    // Tamper 2: stale src2_dep_dist = 1 (p = 1 > i - 1 - d = 0) must be rejected.
+    let mut bad_s2_dist = syncs.clone();
+    bad_s2_dist[2].src2_dep_dist = 1;
+    let err = verify_program_hazards(&tasks, &bad_s2_dist).unwrap_err().to_string();
+    assert!(err.contains("stale src2_dep_dist"), "unexpected error: {err}");
+
+    // Tamper 3: missing src2_dep_kind = 0 must be rejected.
+    let mut bad_s2_kind = syncs.clone();
+    bad_s2_kind[2].src2_dep_kind = 0;
+    let err = verify_program_hazards(&tasks, &bad_s2_kind).unwrap_err().to_string();
+    assert!(err.contains("src2 depKind"), "unexpected error: {err}");
+}
+
+#[test]
+fn sync_transitive_pe_wait_avoids_spurious_wait_ne5() {
+    // NE (task 0) -> PE (task 1, reads L2 from task 0) -> NE (task 2, reads L2 from task 1).
+    // Task 0 writes [0x0, 0x10000) ResL2 and stages at [0x20000, 0x21000).
+    // Task 1 reads [0x0, 0x10000) Src1L2 and writes [0x10000, 0x20000) ResL2.
+    // Task 2 reads [0x10000, 0x20000) Src1L2 and stages ResStage at [0x0, 0x1000),
+    // which overlaps task 0's dead ResL2 AND task 1's Src1L2.
+    // With descending-k in-place HB refresh:
+    // - task 1 gets `src1_wait_ne5` (NE -> PE L2);
+    // - task 2 visits k = 1 first, acquires `src1_wait_pe22`, refreshes HB in-place
+    //   so HB(0, 2) holds transitively (0 -w5-> 1 -w22-> 2), and when visiting k = 0
+    //   avoids stamping a spurious `src1_wait_ne5` on task 2!
+    let l2_a = PortLoc::L2 { base: 0, bytes: 0x10000 };
+    let l2_b = PortLoc::L2 { base: 0x10000, bytes: 0x10000 };
+    let tasks = vec![
+        PreTask {
+            task_id: 0,
+            engine: Engine::Ne,
+            src1_loc: PortLoc::SurfaceIn,
+            src1_producer: None,
+            src2_loc: None,
+            res_loc: l2_a,
+            live_l2_mask: l2_block_mask(0, 0x10000),
+            l2_accesses: vec![
+                L2Access {
+                    lo: 0x20000,
+                    hi: 0x21000,
+                    is_write: true,
+                    role: L2AccessRole::Src1Stage,
+                },
+                L2Access {
+                    lo: 0,
+                    hi: 0x10000,
+                    is_write: true,
+                    role: L2AccessRole::ResL2,
+                },
+            ],
+            dram_accesses: vec![DramAccess {
+                resource: DramResource::SurfaceIn,
+                lo: 0,
+                hi: 0x1000,
+                is_write: false,
+                port: DramPort::Src1Dma,
+            }],
+            op: dummy_ne_lut_op(),
+        },
+        PreTask {
+            task_id: 1,
+            engine: Engine::Pe,
+            src1_loc: l2_a,
+            src1_producer: Some(0),
+            src2_loc: None,
+            res_loc: l2_b,
+            live_l2_mask: l2_block_mask(0, 0x20000),
+            l2_accesses: vec![
+                L2Access {
+                    lo: 0,
+                    hi: 0x10000,
+                    is_write: false,
+                    role: L2AccessRole::Src1L2,
+                },
+                L2Access {
+                    lo: 0x10000,
+                    hi: 0x20000,
+                    is_write: true,
+                    role: L2AccessRole::ResL2,
+                },
+            ],
+            dram_accesses: vec![],
+            op: dummy_pe_op(),
+        },
+        PreTask {
+            task_id: 2,
+            engine: Engine::Ne,
+            src1_loc: l2_b,
+            src1_producer: Some(1),
+            src2_loc: None,
+            res_loc: PortLoc::SurfaceOut { byte_off: 0 },
+            live_l2_mask: 0,
+            l2_accesses: vec![
+                L2Access {
+                    lo: 0x10000,
+                    hi: 0x20000,
+                    is_write: false,
+                    role: L2AccessRole::Src1L2,
+                },
+                L2Access {
+                    lo: 0,
+                    hi: 0x1000,
+                    is_write: true,
+                    role: L2AccessRole::ResStage,
+                },
+            ],
+            dram_accesses: vec![DramAccess {
+                resource: DramResource::SurfaceOut,
+                lo: 0,
+                hi: 0x1000,
+                is_write: true,
+                port: DramPort::ResDma,
+            }],
+            op: dummy_ne_lut_op(),
+        },
+    ];
+    let syncs = compute_synchronization(&tasks);
+    assert!(syncs[1].src1_wait_ne5);
+    assert!(syncs[2].src1_wait_pe22);
+    assert!(
+        !syncs[2].src1_wait_ne5,
+        "task 2 should be transitively ordered behind task 0 via PE task 1 without spurious w5"
+    );
+    verify_program_hazards(&tasks, &syncs).unwrap();
+}
+
+#[test]
+fn balanced_1x1_tile_height_evens_row_splits() {
+    // Choose a shape where a single row fits comfortably but H rows exceed 2 MiB L2:
+    // cin=2048, cout=64, w=128 -> src_row = 2048 * 2 * 128 = 512 KiB, direct res = 128 KiB
+    // => max_th = floor((2048 - 128) / 512) = 3!
+    // Check H = 4 (max_th=3 -> 2 tiles -> bal_th=2, [2,2]),
+    //       H = 5 (max_th=3 -> 2 tiles -> bal_th=3, [3,2]),
+    //       H = 7 (max_th=3 -> 3 tiles -> bal_th=3, [3,3,1]),
+    //       H = 8 (max_th=3 -> 3 tiles -> bal_th=3, [3,3,2]),
+    //       H = 1 (unchanged -> 1).
+    // And with cin=1024, cout=64, w=128 -> src_row = 256 KiB, direct res = 128 KiB
+    // => max_th = floor((2048 - 128) / 256) = 7:
+    //       H = 8 -> ceil(8/7) = 2 tiles -> bal_th = ceil(8/2) = 4 ([4,4] vs [7,1])!
+    //       H = 10 -> ceil(10/7) = 2 tiles -> bal_th = ceil(10/2) = 5 ([5,5] vs [7,3])!
+    let sizing = ChunkSizing::Fp16 { bias_in_kernel: false, extra_lut_bytes: 0 };
+    for target in [AneTarget::H16, AneTarget::H17] {
+        for &(cin, h, expected_th, expected_tiles) in &[
+            (2048usize, 4usize, 2usize, 2usize),
+            (2048, 5, 3, 2),
+            (2048, 1, 1, 1),
+            (1024, 8, 4, 2),
+            (1024, 10, 5, 2),
+            (1024, 7, 7, 1),
+        ] {
+            let sh = Conv1x1Shape { h, w: 128, cin, cout: 64 };
+            let t = choose_tiling_1x1(target, sh, sizing).unwrap();
+            assert_eq!(
+                t.tile_height, expected_th,
+                "{target:?} choose_tiling_1x1 cin={cin} h={h}"
+            );
+            assert_eq!(h.div_ceil(t.tile_height), expected_tiles);
+            validate_tiling_1x1(target, sh, t, sizing).unwrap();
+
+            let plan =
+                choose_conv_tiling_with_l2(target, sh, sizing, false, false, &[])
+                    .unwrap();
+            assert_eq!(
+                plan.tiling.tile_height, expected_th,
+                "{target:?} choose_conv_tiling_with_l2 cin={cin} h={h}"
+            );
+            assert!(plan.l2_peak <= L2_CAPACITY_BYTES);
+        }
+    }
+}
+
+#[test]
+fn shared_ffn_fp16_down_bank_rotation_eliminates_w5() {
+    let (h, ff) = (2048usize, 512usize);
+    let wg = vec![0x3400u16; ff * h];
+    let wu = vec![0x3400u16; ff * h];
+    let wd = vec![0x3400u16; h * ff];
+
+    for &(chip, target, exp_down_slices) in &[
+        (DRM_ANE_CHIP_H16, AneTarget::H16, 8usize),
+        (DRM_ANE_CHIP_H17, AneTarget::H17, 4usize),
+    ] {
+        for &m in &[512usize, 1024] {
+            let c = compile_swiglu_ffn(
+                chip,
+                m,
+                h,
+                ff,
+                WeightMatrix::Fp16 { weights: &wg, bias: None },
+                WeightMatrix::Fp16 { weights: &wu, bias: None },
+                WeightMatrix::Fp16 { weights: &wd, bias: None },
+            )
+            .unwrap();
+            assert!(c.l2_peak_bytes <= L2_CAPACITY_BYTES);
+            validate_hwx_like_kernel(&c.hwx, target);
+
+            let tasks = decode_hwx_task_syncs(&c.hwx);
+            let last_pe = tasks.iter().rposition(|t| t.is_pe).unwrap();
+            let down = &tasks[last_pe + 1..];
+            assert_eq!(down.len(), exp_down_slices);
+
+            // All `down` slices must occupy strictly disjoint L2 temp-staging banks
+            // and carry zero `src1_wait_ne5` barriers.
+            let mut bases = Vec::with_capacity(down.len() * 2);
+            for (di, dt) in down.iter().enumerate() {
+                assert!(!dt.is_pe);
+                assert!(
+                    !dt.src1_wait_ne5,
+                    "{target:?} m={m} down[{di}] must not set src1_wait_ne5"
+                );
+                assert_eq!(
+                    dt.src1_dep_kind, 1,
+                    "BAR 3 scratch read requires depKind=1"
+                );
+                assert_eq!(dt.src1_dep_dist, 0);
+                assert_ne!(dt.src1_base, dt.res_base);
+                bases.push(dt.src1_base);
+                bases.push(dt.res_base);
+            }
+            assert!(down[0].src1_wait_pe22, "{target:?} m={m} down[0] must wait on PE");
+            bases.sort_unstable();
+            bases.dedup();
+            assert_eq!(
+                bases.len(),
+                down.len() * 2,
+                "{target:?} m={m}: down src1/res L2 bases must all be distinct"
+            );
+
+            // Total `src1_wait_ne5` count across the entire program must be only the
+            // PE mul tasks (zero `w5` on every `down` slice).
+            let pe_count = tasks.iter().filter(|t| t.is_pe).count();
+            let total_w5 = tasks.iter().filter(|t| t.src1_wait_ne5).count();
+            assert_eq!(
+                total_w5, pe_count,
+                "{target:?} m={m}: only PE mul tasks should carry src1_wait_ne5"
+            );
+        }
+    }
+
+    // Also test a PE -> L2 -> 4x NE down wave (no DRAM scratch read on down):
+    // bank rotation must place all 4 down slices at disjoint resStage bases with
+    // zero `src1_wait_ne5` AND zero `src1_dep_kind` across all 4 down slices!
+    for target in [AneTarget::H16, AneTarget::H17] {
+        let sh_down = Conv1x1Shape { h: 1, w: 64, cin: 64, cout: 16 };
+        let sizing = ChunkSizing::Fp16 { bias_in_kernel: false, extra_lut_bytes: 0 };
+        let l2_mid_bytes = l2_resident_bytes(64, 1, 64);
+        let l2_mid = PortLoc::L2 { base: 0, bytes: l2_mid_bytes };
+        let occ_mid = [L2Range { base: 0, bytes: l2_mid_bytes }];
+        let plan_d0 =
+            choose_conv_tiling_with_l2(target, sh_down, sizing, true, false, &occ_mid)
+                .unwrap();
+        let w = vec![0x3400u16; sh_down.cout * sh_down.cin];
+        let packed =
+            pack_fp16_kernel(target, sh_down, plan_d0.tiling, &w, None, None).unwrap();
+        let res_sz = res_l2_bytes_1x1(target, sh_down, plan_d0.tiling);
+
+        let mut tasks = vec![PreTask {
+            task_id: 0,
+            engine: Engine::Pe,
+            src1_loc: PortLoc::SurfaceIn,
+            src1_producer: None,
+            src2_loc: None,
+            res_loc: l2_mid,
+            live_l2_mask: l2_block_mask(0, l2_mid_bytes),
+            l2_accesses: vec![
+                L2Access {
+                    lo: l2_mid_bytes,
+                    hi: l2_mid_bytes + 0x2000,
+                    is_write: true,
+                    role: L2AccessRole::Src1Stage,
+                },
+                L2Access {
+                    lo: 0,
+                    hi: l2_mid_bytes,
+                    is_write: true,
+                    role: L2AccessRole::ResL2,
+                },
+            ],
+            dram_accesses: vec![DramAccess {
+                resource: DramResource::SurfaceIn,
+                lo: 0,
+                hi: 0x2000,
+                is_write: false,
+                port: DramPort::Src1Dma,
+            }],
+            op: dummy_pe_op(),
+        }];
+        for k in 0..4usize {
+            let tid = k + 1;
+            let res_loc = PortLoc::SurfaceOut { byte_off: k * 0x1000 };
+            tasks.push(PreTask {
+                task_id: tid,
+                engine: Engine::Ne,
+                src1_loc: l2_mid,
+                src1_producer: Some(0),
+                src2_loc: None,
+                res_loc,
+                live_l2_mask: if k < 3 { l2_block_mask(0, l2_mid_bytes) } else { 0 },
+                l2_accesses: vec![
+                    L2Access {
+                        lo: 0,
+                        hi: l2_mid_bytes,
+                        is_write: false,
+                        role: L2AccessRole::Src1L2,
+                    },
+                    L2Access {
+                        lo: plan_d0.res_stage_base,
+                        hi: plan_d0.res_stage_base + res_sz,
+                        is_write: true,
+                        role: L2AccessRole::ResStage,
+                    },
+                ],
+                dram_accesses: vec![DramAccess {
+                    resource: DramResource::SurfaceOut,
+                    lo: k * 0x1000,
+                    hi: (k + 1) * 0x1000,
+                    is_write: true,
+                    port: DramPort::ResDma,
+                }],
+                op: PreTaskOp::ConvFp16 {
+                    sh: sh_down,
+                    plan: plan_d0,
+                    packed: PackedFp16Kernel {
+                        bytes: packed.bytes.clone(),
+                        slots: packed.slots.clone(),
+                        bias_in_kernel: packed.bias_in_kernel,
+                        has_lut: packed.has_lut,
+                        scalar_bias_bits: packed.scalar_bias_bits,
+                    },
+                    kern_base_off: 0,
+                },
+            });
+        }
+        let spans = vec![(0, 0, l2_mid_bytes, Some(4))];
+        let mut peak = plan_d0.l2_peak;
+        rotate_disjoint_ne_conv_runs(target, &mut tasks, &spans, &mut peak);
+        assert!(peak <= L2_CAPACITY_BYTES);
+
+        let mut res_bases: Vec<usize> = tasks[1..]
+            .iter()
+            .map(|t| conv_plan_of_task(t).unwrap().1.res_stage_base)
+            .collect();
+        res_bases.sort_unstable();
+        res_bases.dedup();
+        assert_eq!(res_bases.len(), 4);
+
+        let syncs = compute_synchronization(&tasks);
+        verify_program_hazards(&tasks, &syncs).unwrap();
+        for ti in 1..5 {
+            assert!(!syncs[ti].src1_wait_ne5);
+            assert_eq!(syncs[ti].src1_dep_kind, 0);
+        }
+    }
+}
+
+#[test]
+fn non_wrapping_bank_rotation_guard_skips_overflowing_wave() {
+    // 4 independent NE convs with cin=2048, cout=16, h=1, w=128:
+    // src_sz = 512 KiB, res_sz = 128 KiB -> 4 * 640 KiB = 2560 KiB > 2048 KiB L2.
+    // The non-wrapping guard must leave every task unrotated at base 0 with zero L2 inflation.
+    let sh = Conv1x1Shape { h: 1, w: 128, cin: 2048, cout: 16 };
+    let sizing = ChunkSizing::Fp16 { bias_in_kernel: false, extra_lut_bytes: 0 };
+    let w = vec![0x3400u16; sh.cout * sh.cin];
+
+    for target in [AneTarget::H16, AneTarget::H17] {
+        let plan =
+            choose_conv_tiling_with_l2(target, sh, sizing, false, false, &[]).unwrap();
+        let packed = pack_fp16_kernel(target, sh, plan.tiling, &w, None, None).unwrap();
+        let src_sz = src_l2_bytes_1x1(sh, plan.tiling);
+        let res_sz = res_l2_bytes_1x1(target, sh, plan.tiling);
+        assert!(
+            4 * (align_up(src_sz, DMA_LINE_BYTES) + align_up(res_sz, DMA_LINE_BYTES))
+                > L2_CAPACITY_BYTES
+        );
+
+        let mut tasks = Vec::with_capacity(4);
+        for k in 0..4usize {
+            tasks.push(PreTask {
+                task_id: k,
+                engine: Engine::Ne,
+                src1_loc: PortLoc::SurfaceIn,
+                src1_producer: None,
+                src2_loc: None,
+                res_loc: PortLoc::SurfaceOut { byte_off: k * 0x1000 },
+                live_l2_mask: 0,
+                l2_accesses: vec![
+                    L2Access {
+                        lo: plan.src_stage_base,
+                        hi: plan.src_stage_base + src_sz,
+                        is_write: true,
+                        role: L2AccessRole::Src1Stage,
+                    },
+                    L2Access {
+                        lo: plan.res_stage_base,
+                        hi: plan.res_stage_base + res_sz,
+                        is_write: true,
+                        role: L2AccessRole::ResStage,
+                    },
+                ],
+                dram_accesses: vec![
+                    DramAccess {
+                        resource: DramResource::SurfaceIn,
+                        lo: 0,
+                        hi: sh.cin * surface_row_stride(sh.w),
+                        is_write: false,
+                        port: DramPort::Src1Dma,
+                    },
+                    DramAccess {
+                        resource: DramResource::SurfaceOut,
+                        lo: k * 0x1000,
+                        hi: (k + 1) * 0x1000,
+                        is_write: true,
+                        port: DramPort::ResDma,
+                    },
+                ],
+                op: PreTaskOp::ConvFp16 {
+                    sh,
+                    plan,
+                    packed: PackedFp16Kernel {
+                        bytes: packed.bytes.clone(),
+                        slots: packed.slots.clone(),
+                        bias_in_kernel: packed.bias_in_kernel,
+                        has_lut: packed.has_lut,
+                        scalar_bias_bits: packed.scalar_bias_bits,
+                    },
+                    kern_base_off: 0,
+                },
+            });
+        }
+        let orig_peak = plan.l2_peak;
+        let mut peak = orig_peak;
+        rotate_disjoint_ne_conv_runs(target, &mut tasks, &[], &mut peak);
+        assert_eq!(
+            peak, orig_peak,
+            "{target:?}: overflowing wave must not inflate L2 peak"
+        );
+        for t in &tasks {
+            let (_, p) = conv_plan_of_task(t).unwrap();
+            assert_eq!(p.src_stage_base, plan.src_stage_base);
+            assert_eq!(p.res_stage_base, plan.res_stage_base);
+        }
+        let syncs = compute_synchronization(&tasks);
+        verify_program_hazards(&tasks, &syncs).unwrap();
+    }
+
+    // Compact FP16 GELU MLP (`up` slices read SurfaceIn and write disjoint Scratch):
+    // when the entire `up` wave fits in disjoint L2 temp-staging banks without
+    // wrap-around, `up[1..]` must have strictly disjoint L2 staging, zero `w5`,
+    // and zero `depKind=1`!
+    let (m, ic, mc, oc) = (256usize, 256usize, 1024usize, 512usize);
+    let wu = vec![0x3400u16; mc * ic];
+    let wd = vec![0x3400u16; oc * mc];
+    for &(chip, target) in
+        &[(DRM_ANE_CHIP_H16, AneTarget::H16), (DRM_ANE_CHIP_H17, AneTarget::H17)]
+    {
+        let c = compile_gelu_mlp(
+            chip,
+            m,
+            ic,
+            mc,
+            oc,
+            WeightMatrix::Fp16 { weights: &wu, bias: None },
+            WeightMatrix::Fp16 { weights: &wd, bias: None },
+        )
+        .unwrap();
+        assert!(c.l2_peak_bytes <= L2_CAPACITY_BYTES);
+        validate_hwx_like_kernel(&c.hwx, target);
+        let tasks = decode_hwx_task_syncs(&c.hwx);
+        // First task with `depKind == 1` is `down[0]` (reading Scratch written by `up`).
+        let first_down = tasks.iter().position(|t| t.src1_dep_kind == 1).unwrap();
+        assert!(first_down >= 2, "{target:?}: expected >= 2 FP16 GELU up slices");
+        let up_tasks = &tasks[..first_down];
+        let mut up_bases = Vec::with_capacity(up_tasks.len() * 2);
+        for (ui, ut) in up_tasks.iter().enumerate() {
+            assert_eq!(
+                ut.src1_dep_kind, 0,
+                "{target:?} up[{ui}] must not set depKind=1"
+            );
+            if ui + 1 < up_tasks.len() {
+                assert!(
+                    !ut.src1_wait_ne5,
+                    "{target:?} up[{ui}] must not set w5 before final up slice"
+                );
+            } else {
+                // Final `up` slice drains prior `up` writers so `down[0]`'s
+                // `depKind=1, depDist=0` barrier transitively orders all of them.
+                assert!(
+                    ut.src1_wait_ne5,
+                    "{target:?} final up slice drains prior up writers"
+                );
+            }
+            up_bases.push(ut.src1_base);
+            up_bases.push(ut.res_base);
+        }
+        up_bases.sort_unstable();
+        up_bases.dedup();
+        assert_eq!(up_bases.len(), up_tasks.len() * 2);
     }
 }

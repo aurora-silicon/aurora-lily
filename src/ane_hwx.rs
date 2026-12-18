@@ -13,10 +13,12 @@
 //! or 64 KiB per-group kernel chunk limits are exceeded.
 //!
 //! Portions of the multi-op subgraph lowering, NE LUT table layout, PE2 tiling
-//! restrictions, monotone synchronization fixpoint, and whole-program S5 hazard
-//! verifier are ported from `aurora-silicon/vane` at revision
-//! `fdc23a62965053a698b3a0cf23840d7dbaa89a76` (`Vane/Graph.lean`, `Vane/Lut.lean`,
-//! `Vane/Pe.lean`, `Vane/Verify.lean`), used under the MIT License:
+//! restrictions, memory planning, monotone synchronization fixpoint, and
+//! whole-program S5 hazard verifier are ported from `aurora-silicon/vane` at
+//! revision `370e1bea69cdc10672404e9f64a9f49d3629209f` (`Vane/Graph.lean`,
+//! `Vane/Lut.lean`, `Vane/Pe.lean`, `Vane/Backend/MemoryPlan.lean`,
+//! `Vane/Backend/SyncAndEmit.lean`, `Vane/Verify.lean`), used under the MIT
+//! License:
 //!
 //!   MIT License
 //!
@@ -859,6 +861,18 @@ fn choose_tiling_1x1(
                         };
                         let max_th = max_tile_height_1x1(target, sh, probe);
                         if max_th >= 1 {
+                            if max_th < sh.h {
+                                let bal_th = sh.h.div_ceil(sh.h.div_ceil(max_th));
+                                if bal_th >= 1 && bal_th < max_th {
+                                    let bal_cand =
+                                        Tiling { tile_height: bal_th, ..probe };
+                                    if validate_tiling_1x1(target, sh, bal_cand, sizing)
+                                        .is_ok()
+                                    {
+                                        return Ok(bal_cand);
+                                    }
+                                }
+                            }
                             let cand = Tiling { tile_height: max_th, ..probe };
                             if validate_tiling_1x1(target, sh, cand, sizing).is_ok() {
                                 return Ok(cand);
@@ -1832,7 +1846,11 @@ fn lower_linear_task_fp16(
         plain.push(RegWrite { byte_addr: REG_OUT5, value: OUT5_VALUE });
     }
 
-    let w_src1_dep = SRC_DEP_CODE_DMA | (tid << 16);
+    let w_src1_dep = if !is_first && wait_ne5 {
+        encode_src_dep_multi(tid, 1, 0)
+    } else {
+        SRC_DEP_CODE_DMA | (tid << 16)
+    };
     let w_res_dep = prof.res_dep_code | (tid << 16) | (u32::from(direct) << 24);
     let bar_writes = vec![
         BarRegWrite {
@@ -2022,7 +2040,11 @@ fn lower_linear_task_quant(
         plain.push(RegWrite { byte_addr: REG_OUT5, value: OUT5_VALUE });
     }
 
-    let w_src1_dep = SRC_DEP_CODE_DMA | (tid << 16);
+    let w_src1_dep = if !is_first && wait_ne5 {
+        encode_src_dep_multi(tid, 1, 0)
+    } else {
+        SRC_DEP_CODE_DMA | (tid << 16)
+    };
     let w_res_dep = prof.res_dep_code | (tid << 16) | (u32::from(direct) << 24);
     let bar_writes = vec![
         BarRegWrite {
@@ -2260,7 +2282,8 @@ fn build_program_descriptor(
     scratch_usable: Option<u32>,
 ) -> Vec<u8> {
     let has_scratch = scratch_addr.is_some();
-    let cmdsize = if has_scratch { PROG_DESC_SCRATCH_SIZE } else { PROG_DESC_LINEAR_SIZE };
+    let cmdsize =
+        if has_scratch { PROG_DESC_SCRATCH_SIZE } else { PROG_DESC_LINEAR_SIZE };
     let mut buf = vec![0u8; cmdsize];
     put_u32(&mut buf, 0x00, LC_DESCRIPTOR);
     put_u32(&mut buf, 0x04, cmdsize as u32);
@@ -2487,7 +2510,8 @@ fn emit_hwx(
     push_segment_header(&mut out, "__PAGEZERO", 0, PAGE_SIZE as u64, 0, 0, 0, 0, 4)?;
 
     // 2. __DATA (optional scratch, emitted before __TEXT)
-    if let (Some(sc_addr), Some((sc_bytes, sc_vm, _))) = (scratch_vm_addr, scratch_plan) {
+    if let (Some(sc_addr), Some((sc_bytes, sc_vm, _))) = (scratch_vm_addr, scratch_plan)
+    {
         push_segment_header(&mut out, "__DATA", sc_addr, sc_vm as u64, 0, 0, 3, 1, 4)?;
         push_section_header(
             &mut out,
@@ -2679,7 +2703,6 @@ pub fn compile_linear_fp16(
     let out_plane_stride = surface_row_stride(m);
     let mut packed_slices = Vec::with_capacity(slices.len());
     let mut task_descs = Vec::with_capacity(slices.len());
-    let mut prev_res_ranges: Vec<(usize, usize)> = Vec::with_capacity(slices.len());
     let mut peak_l2 = 0usize;
     let mut all_direct = true;
     let mut total_kern_bytes = 0usize;
@@ -2699,16 +2722,16 @@ pub fn compile_linear_fp16(
         let kern_off = align_up(total_kern_bytes, DMA_LINE_BYTES);
         total_kern_bytes = kern_off + packed_i.bytes.len();
 
-        let src_end = src_l2_bytes_1x1(sh_i, t_i);
         let res_lo = res_base_bytes_1x1(sh_i, t_i);
         let res_hi = res_lo + res_l2_bytes_1x1(target, sh_i, t_i);
         peak_l2 = peak_l2.max(res_hi);
         if !is_direct_1x1(target, sh_i, t_i) {
             all_direct = false;
         }
-        let haz = i > 0
-            && prev_res_ranges.iter().any(|&(r_lo, r_hi)| r_lo < src_end && r_hi > 0);
-        prev_res_ranges.push((res_lo, res_hi));
+        // Consecutive linear slices share L2 `Src1Stage` (base 0) and
+        // `ResStage` (`res_base`), so slices `i > 0` emit `src1_wait_ne5` +
+        // `0x4d00 depKind=1, depDist=0` per M4/M5 Phase A2 / #191 ordering.
+        let haz = i > 0;
 
         let out_off = c0 * out_plane_stride;
         let td = lower_linear_task_fp16(
@@ -2846,7 +2869,6 @@ fn compile_linear_quant(
     let out_plane_stride = surface_row_stride(m);
     let mut packed_slices = Vec::with_capacity(slices.len());
     let mut task_descs = Vec::with_capacity(slices.len());
-    let mut prev_res_ranges: Vec<(usize, usize)> = Vec::with_capacity(slices.len());
     let mut peak_l2 = 0usize;
     let mut all_direct = true;
     let mut total_kern_bytes = 0usize;
@@ -2870,16 +2892,16 @@ fn compile_linear_quant(
         let kern_off = align_up(total_kern_bytes, DMA_LINE_BYTES);
         total_kern_bytes = kern_off + packed_i.bytes.len();
 
-        let src_end = src_l2_bytes_1x1(sh_i, t_i);
         let res_lo = res_base_bytes_1x1(sh_i, t_i);
         let res_hi = res_lo + res_l2_bytes_1x1(target, sh_i, t_i);
         peak_l2 = peak_l2.max(res_hi);
         if !is_direct_1x1(target, sh_i, t_i) {
             all_direct = false;
         }
-        let haz = i > 0
-            && prev_res_ranges.iter().any(|&(r_lo, r_hi)| r_lo < src_end && r_hi > 0);
-        prev_res_ranges.push((res_lo, res_hi));
+        // Consecutive linear slices share L2 `Src1Stage` (base 0) and
+        // `ResStage` (`res_base`), so slices `i > 0` emit `src1_wait_ne5` +
+        // `0x4d00 depKind=1, depDist=0` per M4/M5 Phase A2 / #191 ordering.
+        let haz = i > 0;
 
         let out_off = c0 * out_plane_stride;
         let td = lower_linear_task_quant(
@@ -3044,8 +3066,9 @@ impl<'a> WeightMatrix<'a> {
     }
 
     fn validate(self, n: usize, k: usize, label: &str) -> Result<()> {
-        let expected =
-            n.checked_mul(k).ok_or_else(|| anyhow!("{label}: N*K overflow ({n} x {k})"))?;
+        let expected = n
+            .checked_mul(k)
+            .ok_or_else(|| anyhow!("{label}: N*K overflow ({n} x {k})"))?;
         match self {
             Self::Fp16 { weights, bias } => {
                 ensure!(
@@ -3299,6 +3322,95 @@ struct ConvL2Plan {
     l2_peak: usize,
 }
 
+fn conv_stage_bases_for_th(
+    target: AneTarget,
+    sh: Conv1x1Shape,
+    probe: Tiling,
+    src_is_l2: bool,
+    res_is_l2: bool,
+    occupied: &[L2Range],
+    th: usize,
+) -> Option<(usize, usize, usize)> {
+    let cand = Tiling { tile_height: th, ..probe };
+    let src_sz = if src_is_l2 { 0 } else { src_l2_bytes_1x1(sh, cand) };
+    let res_sz = if res_is_l2 { 0 } else { res_l2_bytes_1x1(target, sh, cand) };
+    let src_aligned = align_up(src_sz, DMA_LINE_BYTES);
+    let res_aligned = align_up(res_sz, DMA_LINE_BYTES);
+    match (src_is_l2, res_is_l2) {
+        (true, true) => Some((0, 0, max_end_of_ranges(occupied))),
+        (false, true) => place_temp_l2_buffers(occupied, &[src_sz]).map(|offs| {
+            let peak = max_end_of_ranges(occupied).max(offs[0] + src_aligned);
+            (offs[0], 0, peak)
+        }),
+        (true, false) => place_temp_l2_buffers(occupied, &[res_sz]).map(|offs| {
+            let peak = max_end_of_ranges(occupied).max(offs[0] + res_aligned);
+            (0, offs[0], peak)
+        }),
+        (false, false) => {
+            place_temp_l2_buffers(occupied, &[src_sz, res_sz]).map(|offs| {
+                let peak = max_end_of_ranges(occupied)
+                    .max(offs[0] + src_aligned)
+                    .max(offs[1] + res_aligned);
+                (offs[0], offs[1], peak)
+            })
+        }
+    }
+}
+
+fn max_conv_th_for_occupied(
+    target: AneTarget,
+    sh: Conv1x1Shape,
+    probe: Tiling,
+    src_is_l2: bool,
+    res_is_l2: bool,
+    occupied: &[L2Range],
+) -> Option<(usize, usize, usize, usize)> {
+    let ho = sh.h;
+    if ho == 0 {
+        return None;
+    }
+    if let Some((sb, rb, pk)) =
+        conv_stage_bases_for_th(target, sh, probe, src_is_l2, res_is_l2, occupied, ho)
+    {
+        return Some((ho, sb, rb, pk));
+    }
+    if ho <= 1 {
+        return None;
+    }
+    let mut lo = 1usize;
+    let mut hi = ho - 1;
+    let mut best: Option<(usize, usize, usize, usize)> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if let Some((sb, rb, pk)) = conv_stage_bases_for_th(
+            target, sh, probe, src_is_l2, res_is_l2, occupied, mid,
+        ) {
+            best = Some((mid, sb, rb, pk));
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    if let Some((max_th, _, _, _)) = best
+        && max_th > 0
+        && max_th < ho
+    {
+        let bal_th = ho.div_ceil(ho.div_ceil(max_th));
+        if bal_th >= 1
+            && bal_th < max_th
+            && let Some((sb, rb, pk)) = conv_stage_bases_for_th(
+                target, sh, probe, src_is_l2, res_is_l2, occupied, bal_th,
+            )
+        {
+            return Some((bal_th, sb, rb, pk));
+        }
+    }
+    best
+}
+
 fn choose_conv_tiling_with_l2(
     target: AneTarget,
     sh: Conv1x1Shape,
@@ -3329,62 +3441,34 @@ fn choose_conv_tiling_with_l2(
                         continue;
                     }
                     for sh_max in sh_max_start..=4 {
-                        let cand = Tiling {
+                        let probe = Tiling {
                             log_ne,
                             f,
                             fat,
                             ocg,
                             sh_pref,
                             sh_max,
-                            tile_height: sh.h,
+                            tile_height: 1,
                         };
                         let groups = 1usize << f;
                         let chunks_ok = (0..groups).all(|g| {
-                            group_chunk_bytes_1x1(sh, cand, g, sizing)
+                            group_chunk_bytes_1x1(sh, probe, g, sizing)
                                 <= MAX_KERNEL_CHUNK_BYTES
                         });
                         if !chunks_ok {
                             continue;
                         }
-                        let direct = if res_is_l2 {
-                            false
-                        } else {
-                            is_direct_1x1(target, sh, cand)
-                        };
-                        let src_sz = if src_is_l2 { 0 } else { src_l2_bytes_1x1(sh, cand) };
-                        let res_sz = if res_is_l2 {
-                            0
-                        } else {
-                            res_l2_bytes_1x1(target, sh, cand)
-                        };
-                        let placed = match (src_is_l2, res_is_l2) {
-                            (true, true) => Some((0, 0, max_end_of_ranges(occupied))),
-                            (false, true) => {
-                                place_temp_l2_buffers(occupied, &[src_sz]).map(|offs| {
-                                    let peak =
-                                        max_end_of_ranges(occupied).max(offs[0] + src_sz);
-                                    (offs[0], 0, peak)
-                                })
-                            }
-                            (true, false) => {
-                                place_temp_l2_buffers(occupied, &[res_sz]).map(|offs| {
-                                    let peak =
-                                        max_end_of_ranges(occupied).max(offs[0] + res_sz);
-                                    (0, offs[0], peak)
-                                })
-                            }
-                            (false, false) => {
-                                place_temp_l2_buffers(occupied, &[src_sz, res_sz]).map(
-                                    |offs| {
-                                        let peak = max_end_of_ranges(occupied)
-                                            .max(offs[0] + src_sz)
-                                            .max(offs[1] + res_sz);
-                                        (offs[0], offs[1], peak)
-                                    },
-                                )
-                            }
-                        };
-                        if let Some((src_stage_base, res_stage_base, l2_peak)) = placed {
+                        if let Some((th, src_stage_base, res_stage_base, l2_peak)) =
+                            max_conv_th_for_occupied(
+                                target, sh, probe, src_is_l2, res_is_l2, occupied,
+                            )
+                        {
+                            let cand = Tiling { tile_height: th, ..probe };
+                            let direct = if res_is_l2 {
+                                false
+                            } else {
+                                is_direct_1x1(target, sh, cand)
+                            };
                             return Ok(ConvL2Plan {
                                 tiling: cand,
                                 direct,
@@ -3440,7 +3524,8 @@ fn choose_ne_act_tiling_with_l2(
 ) -> Result<NeActL2Plan> {
     for sh_pref in 0..=4 {
         let strip_w = 128usize >> sh_pref;
-        let direct = if res_is_l2 { false } else { ne_act_is_direct(target, w, sh_pref) };
+        let direct =
+            if res_is_l2 { false } else { ne_act_is_direct(target, w, sh_pref) };
         let row = 2 * align_up(w, 8).min(strip_w);
         let src_sz = if src_is_l2 { 0 } else { h * c * row };
         let drow = 2 * align_up(w, 8).min(strip_w.max(32));
@@ -3453,16 +3538,20 @@ fn choose_ne_act_tiling_with_l2(
         };
         let placed = match (src_is_l2, res_is_l2) {
             (true, true) => Some((0, 0, max_end_of_ranges(occupied))),
-            (false, true) => place_temp_l2_buffers(occupied, &[src_sz])
-                .map(|offs| (offs[0], 0, max_end_of_ranges(occupied).max(offs[0] + src_sz))),
-            (true, false) => place_temp_l2_buffers(occupied, &[res_sz])
-                .map(|offs| (0, offs[0], max_end_of_ranges(occupied).max(offs[0] + res_sz))),
-            (false, false) => place_temp_l2_buffers(occupied, &[src_sz, res_sz]).map(|offs| {
-                let peak = max_end_of_ranges(occupied)
-                    .max(offs[0] + src_sz)
-                    .max(offs[1] + res_sz);
-                (offs[0], offs[1], peak)
+            (false, true) => place_temp_l2_buffers(occupied, &[src_sz]).map(|offs| {
+                (offs[0], 0, max_end_of_ranges(occupied).max(offs[0] + src_sz))
             }),
+            (true, false) => place_temp_l2_buffers(occupied, &[res_sz]).map(|offs| {
+                (0, offs[0], max_end_of_ranges(occupied).max(offs[0] + res_sz))
+            }),
+            (false, false) => {
+                place_temp_l2_buffers(occupied, &[src_sz, res_sz]).map(|offs| {
+                    let peak = max_end_of_ranges(occupied)
+                        .max(offs[0] + src_sz)
+                        .max(offs[1] + res_sz);
+                    (offs[0], offs[1], peak)
+                })
+            }
         };
         if let Some((src_stage_base, res_stage_base, l2_peak)) = placed {
             return Ok(NeActL2Plan {
@@ -3642,7 +3731,6 @@ enum PreTaskOp {
 struct PreTask {
     task_id: usize,
     engine: Engine,
-    is_ne_compute: bool,
     src1_loc: PortLoc,
     src1_producer: Option<usize>,
     src2_loc: Option<PortLoc>,
@@ -3696,10 +3784,7 @@ fn src1_dram_reads_from_write(tj: &PreTask, ti: &PreTask) -> bool {
     })
 }
 
-fn build_hb_tables(
-    tasks: &[PreTask],
-    syncs: &[TaskSync],
-) -> (Vec<Vec<bool>>, Vec<Vec<bool>>, Vec<Option<usize>>, Vec<Option<usize>>) {
+fn latest_engine_arrays(tasks: &[PreTask]) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
     let n = tasks.len();
     let mut latest_ne = Vec::with_capacity(n);
     let mut latest_pe = Vec::with_capacity(n);
@@ -3713,43 +3798,285 @@ fn build_hb_tables(
             Engine::Pe => last_pe = Some(i),
         }
     }
+    (latest_ne, latest_pe)
+}
+
+/// Independent transitive-closure happens-before reachability tables matching
+/// `aurora-silicon/vane@370e1be` (`Vane/Verify.lean`: `stepHB`, `stepHBL`,
+/// `buildHBReachTables`).
+///
+/// Whole-task DRAM-drain happens-before (`hb_tbl`) is established only by
+/// explicit `0x4104` (`src1`) wait bits (`src1_wait_ne5`, `src1_wait_pe22`).
+/// L2-only happens-before (`hbl_tbl`) additionally includes PE->PE program
+/// order (`po_pe`), excluding NE->NE `po_ne` which does not hold tail-first
+/// L2 reads on M4/M5 silicon.
+fn build_hb_tables(
+    tasks: &[PreTask],
+    syncs: &[TaskSync],
+) -> (Vec<Vec<bool>>, Vec<Vec<bool>>, Vec<Option<usize>>, Vec<Option<usize>>) {
+    let n = tasks.len();
+    let (latest_ne, latest_pe) = latest_engine_arrays(tasks);
 
     let hb_step = |j: usize, i: usize| -> bool {
         if !(j < i && i < n) {
             return false;
         }
         let tj = &tasks[j];
-        let ti = &tasks[i];
         let si = &syncs[i];
-        let po_pe = ti.engine == Engine::Pe && latest_pe[i] == Some(j);
-        let po_ne_comp = ti.engine == Engine::Ne
-            && tj.engine == Engine::Ne
-            && latest_ne[i] == Some(j)
-            && tj.is_ne_compute
-            && ti.is_ne_compute;
-        let w5 = tj.engine == Engine::Ne
-            && (si.src1_wait_ne5 || (ti.engine == Engine::Pe && si.src2_wait_ne5));
-        let w_pe = tj.engine == Engine::Pe
-            && latest_pe[i] == Some(j)
-            && (si.src1_wait_pe22 || (ti.engine == Engine::Pe && si.src2_wait_pe22));
-        let dep_non_raw = j + 1 == i
-            && si.has_src1_dma
-            && (si.src1_dep_kind == 1 || si.src1_dep_kind == 2)
-            && si.src1_dep_dist == 0
-            && !src1_dram_reads_from_write(tj, ti);
-        po_pe || po_ne_comp || w5 || w_pe || dep_non_raw
+        let w5 = tj.engine == Engine::Ne && si.src1_wait_ne5;
+        let w_pe =
+            tj.engine == Engine::Pe && latest_pe[i] == Some(j) && si.src1_wait_pe22;
+        w5 || w_pe
     };
 
     let hbl_step = |j: usize, i: usize| -> bool {
         if !(j < i && i < n) {
             return false;
         }
-        hb_step(j, i) || (tasks[i].engine == Engine::Ne && latest_ne[i] == Some(j))
+        hb_step(j, i) || (tasks[i].engine == Engine::Pe && latest_pe[i] == Some(j))
     };
 
     let hb_tbl = reach_table(n, hb_step);
     let hbl_tbl = reach_table(n, hbl_step);
     (hb_tbl, hbl_tbl, latest_ne, latest_pe)
+}
+
+/// Fast O(N^2) transitive-closure rebuild of `(hb_tbl, hbl_tbl)` matching
+/// [`build_hb_tables`] using a running union of reachable predecessors over
+/// prior NE tasks (`Vane/Backend/SyncAndEmit.lean`: `rebuildHBReachTablesFast`).
+fn rebuild_hb_tables_fast(
+    tasks: &[PreTask],
+    latest_pe: &[Option<usize>],
+    syncs: &[TaskSync],
+) -> (Vec<Vec<bool>>, Vec<Vec<bool>>) {
+    let n = tasks.len();
+    let mut hb_tbl: Vec<Vec<bool>> = Vec::with_capacity(n);
+    let mut hbl_tbl: Vec<Vec<bool>> = Vec::with_capacity(n);
+    let mut hb_ne_union = vec![false; n];
+    let mut hbl_ne_union = vec![false; n];
+
+    for r in 0..n {
+        let sr = &syncs[r];
+        let is_pe = tasks[r].engine == Engine::Pe;
+        let lp = latest_pe[r];
+
+        let mut hb_row =
+            if sr.src1_wait_ne5 { hb_ne_union.clone() } else { vec![false; n] };
+        if sr.src1_wait_pe22
+            && let Some(lp_idx) = lp
+        {
+            let lp_row = &hb_tbl[lp_idx];
+            hb_row[lp_idx] = true;
+            for k in 0..lp_idx {
+                if lp_row[k] {
+                    hb_row[k] = true;
+                }
+            }
+        }
+
+        let mut hbl_row =
+            if sr.src1_wait_ne5 { hbl_ne_union.clone() } else { vec![false; n] };
+        if (sr.src1_wait_pe22 || is_pe)
+            && let Some(lp_idx) = lp
+        {
+            let lp_row = &hbl_tbl[lp_idx];
+            hbl_row[lp_idx] = true;
+            for k in 0..lp_idx {
+                if lp_row[k] {
+                    hbl_row[k] = true;
+                }
+            }
+        }
+
+        if tasks[r].engine == Engine::Ne {
+            hb_ne_union[r] = true;
+            hbl_ne_union[r] = true;
+            for k in 0..r {
+                if hb_row[k] {
+                    hb_ne_union[k] = true;
+                }
+                if hbl_row[k] {
+                    hbl_ne_union[k] = true;
+                }
+            }
+        }
+
+        hb_tbl.push(hb_row);
+        hbl_tbl.push(hbl_row);
+    }
+
+    (hb_tbl, hbl_tbl)
+}
+
+fn v_ne_src1_barrier(
+    tasks: &[PreTask],
+    syncs: &[TaskSync],
+    hb_tbl: &[Vec<bool>],
+    k: usize,
+    i: usize,
+) -> bool {
+    let ti = &tasks[i];
+    let si = &syncs[i];
+    ti.engine == Engine::Ne
+        && si.has_src1_dma
+        && si.src1_dep_kind == 1
+        && si.src1_dep_dist == 0
+        && (k == i - 1 || hb_tbl[i - 1][k])
+}
+
+fn v_dram_raw_kind(
+    tasks: &[PreTask],
+    syncs: &[TaskSync],
+    hb_tbl: &[Vec<bool>],
+    k: usize,
+    i: usize,
+) -> bool {
+    let ti = &tasks[i];
+    let si = &syncs[i];
+    ti.engine != Engine::Ne
+        && si.has_src1_dma
+        && (si.src1_dep_kind == 1 || si.src1_dep_kind == 2)
+        && si.src1_dep_dist == 0
+        && src1_dram_reads_from_write(&tasks[i - 1], ti)
+        && (k == i - 1 || hb_tbl[i - 1][k])
+}
+
+fn v_src2_kind(
+    tasks: &[PreTask],
+    syncs: &[TaskSync],
+    hb_tbl: &[Vec<bool>],
+    k: usize,
+    i: usize,
+) -> bool {
+    let si = &syncs[i];
+    tasks[i - 1].engine == Engine::Pe
+        && si.has_src2_dma
+        && (si.src2_dep_kind == 1 || si.src2_dep_kind == 2)
+        && si.src2_dep_dist == 0
+        && (k == i - 1 || hb_tbl[i - 1][k])
+}
+
+fn v_src1_wait22(
+    syncs: &[TaskSync],
+    hb_tbl: &[Vec<bool>],
+    latest_pe: Option<usize>,
+    k: usize,
+    i: usize,
+) -> bool {
+    syncs[i].src1_wait_pe22 && latest_pe.is_some_and(|j| k == j || hb_tbl[j][k])
+}
+
+fn v_src1_wait5(
+    tasks: &[PreTask],
+    syncs: &[TaskSync],
+    hb_tbl: &[Vec<bool>],
+    k: usize,
+    i: usize,
+) -> bool {
+    syncs[i].src1_wait_ne5
+        && (tasks[k].engine == Engine::Ne
+            || (0..i)
+                .any(|j| tasks[j].engine == Engine::Ne && (k == j || hb_tbl[j][k])))
+}
+
+fn v_src2_wait22(
+    syncs: &[TaskSync],
+    hb_tbl: &[Vec<bool>],
+    latest_pe: Option<usize>,
+    k: usize,
+    i: usize,
+) -> bool {
+    syncs[i].src2_wait_pe22 && latest_pe.is_some_and(|j| k == j || hb_tbl[j][k])
+}
+
+fn v_src2_wait5(
+    tasks: &[PreTask],
+    syncs: &[TaskSync],
+    hb_tbl: &[Vec<bool>],
+    k: usize,
+    i: usize,
+) -> bool {
+    syncs[i].src2_wait_ne5
+        && (tasks[k].engine == Engine::Ne
+            || (0..i)
+                .any(|j| tasks[j].engine == Engine::Ne && (k == j || hb_tbl[j][k])))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v_l2_pair_ordered(
+    tasks: &[PreTask],
+    syncs: &[TaskSync],
+    hb_tbl: &[Vec<bool>],
+    hbl_tbl: &[Vec<bool>],
+    latest_pe: Option<usize>,
+    k: usize,
+    i: usize,
+    a: L2Access,
+    b: L2Access,
+) -> bool {
+    let ti = &tasks[i];
+    let si = &syncs[i];
+    let res_needs_r = a.role == L2AccessRole::ResStage;
+    let handoff3 = a.is_write
+        && a.role == L2AccessRole::ResL2
+        && !res_needs_r
+        && b.role == L2AccessRole::Src1L2
+        && si.src1_handoff_pe
+        && latest_pe.is_some_and(|j| k == j || hbl_tbl[j][k]);
+    if ti.engine == Engine::Pe
+        && (b.role == L2AccessRole::Src2Stage || b.role == L2AccessRole::Src2L2)
+    {
+        v_src2_wait22(syncs, hb_tbl, latest_pe, k, i)
+            || v_src2_wait5(tasks, syncs, hb_tbl, k, i)
+            || v_src2_kind(tasks, syncs, hb_tbl, k, i)
+    } else if ti.engine == Engine::Ne
+        && si.has_src1_dma
+        && b.role != L2AccessRole::ResStage
+        && b.role != L2AccessRole::ResL2
+    {
+        if b.role == L2AccessRole::Src1Stage && res_needs_r {
+            (v_src1_wait5(tasks, syncs, hb_tbl, k, i)
+                || v_src1_wait22(syncs, hb_tbl, latest_pe, k, i))
+                && v_ne_src1_barrier(tasks, syncs, hb_tbl, k, i)
+        } else {
+            v_ne_src1_barrier(tasks, syncs, hb_tbl, k, i)
+        }
+    } else if b.role == L2AccessRole::Src1Stage && res_needs_r {
+        v_src1_wait5(tasks, syncs, hb_tbl, k, i)
+            || v_src1_wait22(syncs, hb_tbl, latest_pe, k, i)
+    } else if res_needs_r {
+        hb_tbl[i][k]
+    } else {
+        hbl_tbl[i][k] || handoff3
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn v_dram_pair_ordered(
+    tasks: &[PreTask],
+    syncs: &[TaskSync],
+    hb_tbl: &[Vec<bool>],
+    latest_pe: Option<usize>,
+    k: usize,
+    i: usize,
+    a: DramAccess,
+    b: DramAccess,
+) -> bool {
+    let ti = &tasks[i];
+    let si = &syncs[i];
+    if ti.engine == Engine::Ne && b.port == DramPort::Src1Dma {
+        a.is_write && v_ne_src1_barrier(tasks, syncs, hb_tbl, k, i)
+    } else if ti.engine == Engine::Pe && b.port == DramPort::Src2Dma {
+        v_src2_kind(tasks, syncs, hb_tbl, k, i)
+            || v_src2_wait22(syncs, hb_tbl, latest_pe, k, i)
+            || v_src2_wait5(tasks, syncs, hb_tbl, k, i)
+    } else if ti.engine == Engine::Ne && si.has_src1_dma && b.port != DramPort::ResDma {
+        v_ne_src1_barrier(tasks, syncs, hb_tbl, k, i)
+    } else if a.is_write && !b.is_write {
+        hb_tbl[i][k] || v_dram_raw_kind(tasks, syncs, hb_tbl, k, i)
+    } else {
+        hb_tbl[i][k]
+    }
 }
 
 fn latest_engine_before(tasks: &[PreTask], eng: Engine, i: usize) -> Option<usize> {
@@ -3771,8 +4098,106 @@ fn latest_scratch_writer_before(
     })
 }
 
+fn set_src1_wait(s: &mut TaskSync, eng: Engine) -> bool {
+    match eng {
+        Engine::Ne => {
+            if !s.src1_wait_ne5 {
+                s.src1_wait_ne5 = true;
+                s.src1_handoff_ne = false;
+                true
+            } else {
+                false
+            }
+        }
+        Engine::Pe => {
+            if !s.src1_wait_pe22 {
+                s.src1_wait_pe22 = true;
+                s.src1_handoff_pe = false;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn set_src2_wait(s: &mut TaskSync, eng: Engine) -> bool {
+    match eng {
+        Engine::Ne => {
+            if !s.src2_wait_ne5 {
+                s.src2_wait_ne5 = true;
+                true
+            } else {
+                false
+            }
+        }
+        Engine::Pe => {
+            if !s.src2_wait_pe22 {
+                s.src2_wait_pe22 = true;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_apply_wait(
+    tasks: &[PreTask],
+    latest_pe: &[Option<usize>],
+    is_src2: bool,
+    k: usize,
+    target: usize,
+    eng: Engine,
+    syncs: &mut [TaskSync],
+    hb_tbl: &mut Vec<Vec<bool>>,
+    hbl_tbl: &mut Vec<Vec<bool>>,
+    changed: &mut bool,
+) {
+    let mut hb_dirty = false;
+    let ch = if is_src2 {
+        set_src2_wait(&mut syncs[target], eng)
+    } else {
+        set_src1_wait(&mut syncs[target], eng)
+    };
+    if ch {
+        *changed = true;
+        if !is_src2 {
+            hb_dirty = true;
+        }
+    }
+    if eng == Engine::Pe {
+        // Without `po_pe` in `stepHB`, establishing `HB(k, target)` from an
+        // earlier PE task `k < latest_pe[target]` requires chaining `0x4104`
+        // bit 22 across every intermediate PE task until `hb_eq(k, cur)` holds.
+        let mut cur = latest_pe[target];
+        for _ in 0..tasks.len() {
+            match cur {
+                Some(c) if k < c && !(k == c || hb_tbl[c][k]) => {
+                    if set_src1_wait(&mut syncs[c], Engine::Pe) {
+                        *changed = true;
+                        hb_dirty = true;
+                    }
+                    cur = latest_pe[c];
+                }
+                _ => break,
+            }
+        }
+    }
+    if hb_dirty {
+        let (new_hb, new_hbl) = rebuild_hb_tables_fast(tasks, latest_pe, syncs);
+        *hb_tbl = new_hb;
+        *hbl_tbl = new_hbl;
+    }
+}
+
 /// Monotone fixpoint synchronization solver computing exact multi-task wait,
 /// L2 handoff, and BAR-3 scratch dependency bits.
+///
+/// Ported from `aurora-silicon/vane@370e1bea69cdc10672404e9f64a9f49d3629209f`
+/// (`Vane/Backend/SyncAndEmit.lean`: `computeSynchronization` / `syncStep`,
+/// MIT License, Copyright (c) 2026 Bartosz Nitka — full notice at top of file).
 fn compute_synchronization(tasks: &[PreTask]) -> Vec<TaskSync> {
     let n = tasks.len();
     let mut syncs: Vec<TaskSync> = tasks
@@ -3784,16 +4209,16 @@ fn compute_synchronization(tasks: &[PreTask]) -> Vec<TaskSync> {
         })
         .collect();
 
-    // Seed L2 handoff bits when src1 reads L2 produced by immediately latest engine task.
+    // Seed L2 handoff bits (PE->PE only) or explicit `src1_wait_ne5` on NE
+    // L2 producers (`handoff_ne` / bit 2 does not hold tail-first L2 reads on
+    // M4/M5 silicon).
     for i in 1..n {
         if tasks[i].src1_loc.is_l2()
             && let Some(prod) = tasks[i].src1_producer
         {
             let prod_eng = tasks[prod].engine;
-            if prod_eng == Engine::Ne
-                && latest_engine_before(tasks, Engine::Ne, i) == Some(prod)
-            {
-                syncs[i].src1_handoff_ne = true;
+            if prod_eng == Engine::Ne {
+                syncs[i].src1_wait_ne5 = true;
             } else if prod_eng == Engine::Pe
                 && latest_engine_before(tasks, Engine::Pe, i) == Some(prod)
             {
@@ -3823,184 +4248,181 @@ fn compute_synchronization(tasks: &[PreTask]) -> Vec<TaskSync> {
         }
     }
 
+    let (_, latest_pe) = latest_engine_arrays(tasks);
+    let (mut hb_tbl, mut hbl_tbl) = rebuild_hb_tables_fast(tasks, &latest_pe, &syncs);
+
     let max_iters = 8 * n + 2;
     for _ in 0..max_iters {
-        let (hb_tbl, hbl_tbl, latest_ne, latest_pe) = build_hb_tables(tasks, &syncs);
-        let hb = |a: usize, b: usize| hb_tbl[b][a];
-        let hbl = |a: usize, b: usize| hbl_tbl[b][a];
-        let hb_eq = |a: usize, b: usize| a == b || hb(a, b);
-        let hbl_eq = |a: usize, b: usize| a == b || hbl(a, b);
-
         let mut changed = false;
 
         for i in 1..n {
             let ti = &tasks[i];
-            let l_ne = latest_ne[i];
             let l_pe = latest_pe[i];
 
-            for k in 0..i {
+            for k in (0..i).rev() {
                 let tk = &tasks[k];
 
-                let dram_raw_kind = syncs[i].has_src1_dma
-                    && (syncs[i].src1_dep_kind == 1 || syncs[i].src1_dep_kind == 2)
-                    && syncs[i].src1_dep_dist == 0
-                    && hb_eq(k, i - 1);
-
-                let src2_kind = tasks[i - 1].engine == Engine::Pe
-                    && syncs[i].has_src2_dma
-                    && (syncs[i].src2_dep_kind == 1 || syncs[i].src2_dep_kind == 2)
-                    && syncs[i].src2_dep_dist == 0
-                    && hb_eq(k, i - 1);
-
-                let src2_wait22 = (syncs[i].src1_wait_pe22 || syncs[i].src2_wait_pe22)
-                    && l_pe.is_some_and(|j| hb_eq(k, j));
-
-                let src2_wait5 = (syncs[i].src1_wait_ne5 || syncs[i].src2_wait_ne5)
-                    && (tk.engine == Engine::Ne
-                        || (0..i)
-                            .any(|j| tasks[j].engine == Engine::Ne && hb_eq(k, j)));
-
                 // 1. DRAM conflicts
-                for a in &tk.dram_accesses {
-                    for b in &ti.dram_accesses {
+                for &a in &tk.dram_accesses {
+                    for &b in &ti.dram_accesses {
                         if a.resource == b.resource
                             && (a.is_write || b.is_write)
                             && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
+                            && !v_dram_pair_ordered(
+                                tasks, &syncs, &hb_tbl, l_pe, k, i, a, b,
+                            )
                         {
-                            if ti.engine == Engine::Ne && b.port == DramPort::Src1Dma {
-                                if syncs[i].src1_dep_kind != 2 || syncs[i].src1_dep_dist != 0
+                            if ti.engine == Engine::Ne
+                                && (b.port == DramPort::Src1Dma
+                                    || (syncs[i].has_src1_dma
+                                        && b.port != DramPort::ResDma))
+                            {
+                                if syncs[i].src1_dep_kind != 1
+                                    || syncs[i].src1_dep_dist != 0
                                 {
-                                    syncs[i].src1_dep_kind = 2;
+                                    syncs[i].src1_dep_kind = 1;
                                     syncs[i].src1_dep_dist = 0;
                                     changed = true;
                                 }
-                                if !hb_eq(k, i - 1) {
-                                    let prev = i - 1;
-                                    if tk.engine == Engine::Ne {
-                                        if !syncs[prev].src1_wait_ne5 {
-                                            syncs[prev].src1_wait_ne5 = true;
-                                            syncs[prev].src1_handoff_ne = false;
-                                            changed = true;
-                                        }
-                                    } else if !syncs[prev].src1_wait_pe22 {
-                                        syncs[prev].src1_wait_pe22 = true;
-                                        syncs[prev].src1_handoff_pe = false;
-                                        changed = true;
-                                    }
+                                if !(k == i - 1 || hb_tbl[i - 1][k]) {
+                                    sync_apply_wait(
+                                        tasks,
+                                        &latest_pe,
+                                        false,
+                                        k,
+                                        i - 1,
+                                        tk.engine,
+                                        &mut syncs,
+                                        &mut hb_tbl,
+                                        &mut hbl_tbl,
+                                        &mut changed,
+                                    );
+                                } else {
+                                    sync_apply_wait(
+                                        tasks,
+                                        &latest_pe,
+                                        false,
+                                        k,
+                                        i,
+                                        tk.engine,
+                                        &mut syncs,
+                                        &mut hb_tbl,
+                                        &mut hbl_tbl,
+                                        &mut changed,
+                                    );
                                 }
                             } else if ti.engine == Engine::Pe
                                 && b.port == DramPort::Src2Dma
                             {
-                                if !(src2_kind
-                                    || src2_wait22
-                                    || src2_wait5
-                                    || dram_raw_kind)
-                                {
-                                    if tk.engine == Engine::Ne {
-                                        if !syncs[i].src2_wait_ne5 {
-                                            syncs[i].src2_wait_ne5 = true;
-                                            changed = true;
-                                        }
-                                    } else if !syncs[i].src2_wait_pe22 {
-                                        syncs[i].src2_wait_pe22 = true;
-                                        changed = true;
-                                    }
-                                }
-                            } else if a.is_write && !b.is_write {
-                                if !(hb(k, i) || dram_raw_kind) {
-                                    if tk.engine == Engine::Ne {
-                                        if !syncs[i].src1_wait_ne5 {
-                                            syncs[i].src1_wait_ne5 = true;
-                                            syncs[i].src1_handoff_ne = false;
-                                            changed = true;
-                                        }
-                                    } else if !syncs[i].src1_wait_pe22 {
-                                        syncs[i].src1_wait_pe22 = true;
-                                        syncs[i].src1_handoff_pe = false;
-                                        changed = true;
-                                    }
-                                }
-                            } else if !hb(k, i) {
-                                if tk.engine == Engine::Ne {
-                                    if !syncs[i].src1_wait_ne5 {
-                                        syncs[i].src1_wait_ne5 = true;
-                                        syncs[i].src1_handoff_ne = false;
-                                        changed = true;
-                                    }
-                                } else if !syncs[i].src1_wait_pe22 {
-                                    syncs[i].src1_wait_pe22 = true;
-                                    syncs[i].src1_handoff_pe = false;
-                                    changed = true;
-                                }
+                                sync_apply_wait(
+                                    tasks,
+                                    &latest_pe,
+                                    true,
+                                    k,
+                                    i,
+                                    tk.engine,
+                                    &mut syncs,
+                                    &mut hb_tbl,
+                                    &mut hbl_tbl,
+                                    &mut changed,
+                                );
+                            } else {
+                                sync_apply_wait(
+                                    tasks,
+                                    &latest_pe,
+                                    false,
+                                    k,
+                                    i,
+                                    tk.engine,
+                                    &mut syncs,
+                                    &mut hb_tbl,
+                                    &mut hbl_tbl,
+                                    &mut changed,
+                                );
                             }
                         }
                     }
                 }
 
                 // 2. L2 conflicts
-                for a in &tk.l2_accesses {
-                    for b in &ti.l2_accesses {
+                for &a in &tk.l2_accesses {
+                    for &b in &ti.l2_accesses {
                         if (a.is_write || b.is_write)
                             && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
+                            && !v_l2_pair_ordered(
+                                tasks, &syncs, &hb_tbl, &hbl_tbl, l_pe, k, i, a, b,
+                            )
                         {
-                            let handoff2 = a.is_write
-                                && ((b.role == L2AccessRole::Src1L2
-                                    && syncs[i].src1_handoff_ne)
-                                    || (b.role == L2AccessRole::Src2L2
-                                        && syncs[i].src2_handoff_ne))
-                                && l_ne.is_some_and(|j| hbl_eq(k, j));
-                            let handoff3 = a.is_write
-                                && b.role == L2AccessRole::Src1L2
-                                && syncs[i].src1_handoff_pe
-                                && l_pe.is_some_and(|j| hbl_eq(k, j));
-
                             if ti.engine == Engine::Pe
                                 && (b.role == L2AccessRole::Src2Stage
                                     || b.role == L2AccessRole::Src2L2)
                             {
-                                if !(src2_wait22
-                                    || src2_wait5
-                                    || src2_kind
-                                    || (b.role == L2AccessRole::Src2L2 && handoff2))
-                                {
-                                    if tk.engine == Engine::Ne {
-                                        if !syncs[i].src2_wait_ne5 {
-                                            syncs[i].src2_wait_ne5 = true;
-                                            changed = true;
-                                        }
-                                    } else if !syncs[i].src2_wait_pe22 {
-                                        syncs[i].src2_wait_pe22 = true;
-                                        changed = true;
-                                    }
-                                }
-                            } else if b.role == L2AccessRole::Src1Stage
-                                && a.role == L2AccessRole::ResStage
+                                sync_apply_wait(
+                                    tasks,
+                                    &latest_pe,
+                                    true,
+                                    k,
+                                    i,
+                                    tk.engine,
+                                    &mut syncs,
+                                    &mut hb_tbl,
+                                    &mut hbl_tbl,
+                                    &mut changed,
+                                );
+                            } else if ti.engine == Engine::Ne
+                                && syncs[i].has_src1_dma
+                                && b.role != L2AccessRole::ResStage
+                                && b.role != L2AccessRole::ResL2
                             {
-                                if !(src2_wait5 || src2_wait22) {
-                                    if tk.engine == Engine::Ne {
-                                        if !syncs[i].src1_wait_ne5 {
-                                            syncs[i].src1_wait_ne5 = true;
-                                            syncs[i].src1_handoff_ne = false;
-                                            changed = true;
-                                        }
-                                    } else if !syncs[i].src1_wait_pe22 {
-                                        syncs[i].src1_wait_pe22 = true;
-                                        syncs[i].src1_handoff_pe = false;
-                                        changed = true;
-                                    }
-                                }
-                            } else if !(hbl(k, i) || handoff2 || handoff3) {
-                                if tk.engine == Engine::Ne {
-                                    if !syncs[i].src1_wait_ne5 {
-                                        syncs[i].src1_wait_ne5 = true;
-                                        syncs[i].src1_handoff_ne = false;
-                                        changed = true;
-                                    }
-                                } else if !syncs[i].src1_wait_pe22 {
-                                    syncs[i].src1_wait_pe22 = true;
-                                    syncs[i].src1_handoff_pe = false;
+                                if syncs[i].src1_dep_kind != 1
+                                    || syncs[i].src1_dep_dist != 0
+                                {
+                                    syncs[i].src1_dep_kind = 1;
+                                    syncs[i].src1_dep_dist = 0;
                                     changed = true;
                                 }
+                                if !(k == i - 1 || hb_tbl[i - 1][k]) {
+                                    sync_apply_wait(
+                                        tasks,
+                                        &latest_pe,
+                                        false,
+                                        k,
+                                        i - 1,
+                                        tk.engine,
+                                        &mut syncs,
+                                        &mut hb_tbl,
+                                        &mut hbl_tbl,
+                                        &mut changed,
+                                    );
+                                }
+                                let res_needs_r = a.role == L2AccessRole::ResStage;
+                                if b.role == L2AccessRole::Src1Stage && res_needs_r {
+                                    sync_apply_wait(
+                                        tasks,
+                                        &latest_pe,
+                                        false,
+                                        k,
+                                        i,
+                                        tk.engine,
+                                        &mut syncs,
+                                        &mut hb_tbl,
+                                        &mut hbl_tbl,
+                                        &mut changed,
+                                    );
+                                }
+                            } else {
+                                sync_apply_wait(
+                                    tasks,
+                                    &latest_pe,
+                                    false,
+                                    k,
+                                    i,
+                                    tk.engine,
+                                    &mut syncs,
+                                    &mut hb_tbl,
+                                    &mut hbl_tbl,
+                                    &mut changed,
+                                );
                             }
                         }
                     }
@@ -4034,12 +4456,15 @@ fn compute_synchronization(tasks: &[PreTask]) -> Vec<TaskSync> {
 
 /// Independent whole-program S5 hazard, L2-liveness, and scratch-integrity verifier.
 ///
-/// Ported from `aurora-silicon/vane@fdc23a62965053a698b3a0cf23840d7dbaa89a76`
+/// Ported from `aurora-silicon/vane@370e1bea69cdc10672404e9f64a9f49d3629209f`
 /// (`Vane/Verify.lean`: `verifyProgramHazards`, MIT License, Copyright (c) 2026
 /// Bartosz Nitka — full notice at top of file).
 fn verify_program_hazards(tasks: &[PreTask], syncs: &[TaskSync]) -> Result<()> {
     let n = tasks.len();
-    ensure!(n >= 1 && n <= MAX_SPLIT_TASKS, "task count {n} outside 1..={MAX_SPLIT_TASKS}");
+    ensure!(
+        n >= 1 && n <= MAX_SPLIT_TASKS,
+        "task count {n} outside 1..={MAX_SPLIT_TASKS}"
+    );
 
     // Phase 0: intra-task L2 & scratch bounds + disjointness.
     for t in tasks {
@@ -4063,7 +4488,8 @@ fn verify_program_hazards(tasks: &[PreTask], syncs: &[TaskSync]) -> Result<()> {
             for j in (i + 1)..t.l2_accesses.len() {
                 let a = t.l2_accesses[i];
                 let b = t.l2_accesses[j];
-                if (a.is_write || b.is_write) && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
+                if (a.is_write || b.is_write)
+                    && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
                 {
                     bail!(
                         "task {}: overlapping intra-task L2 ranges [{:#x},{:#x}) and [{:#x},{:#x})",
@@ -4075,6 +4501,9 @@ fn verify_program_hazards(tasks: &[PreTask], syncs: &[TaskSync]) -> Result<()> {
                     );
                 }
             }
+        }
+        for a in &t.dram_accesses {
+            ensure!(a.lo < a.hi, "task {}: empty DRAM access", t.task_id);
         }
         for i in 0..t.dram_accesses.len() {
             for j in (i + 1)..t.dram_accesses.len() {
@@ -4137,8 +4566,9 @@ fn verify_program_hazards(tasks: &[PreTask], syncs: &[TaskSync]) -> Result<()> {
     }
     let mut live_intervals = Vec::with_capacity(res_l2_spans.len());
     for (rp, rlo, rhi, last_c) in res_l2_spans {
-        let last_c = last_c
-            .ok_or_else(|| anyhow!("S5 L2 dead write: task {rp} ResL2 has no consumer"))?;
+        let last_c = last_c.ok_or_else(|| {
+            anyhow!("S5 L2 dead write: task {rp} ResL2 has no consumer")
+        })?;
         live_intervals.push((rp, rlo, rhi, last_c));
     }
     if n > 1 {
@@ -4157,67 +4587,26 @@ fn verify_program_hazards(tasks: &[PreTask], syncs: &[TaskSync]) -> Result<()> {
             );
         }
     }
-    ensure!(
-        tasks[n - 1].live_l2_mask == 0,
-        "S5 liveL2Mask must be 0 on final task"
-    );
+    ensure!(tasks[n - 1].live_l2_mask == 0, "S5 liveL2Mask must be 0 on final task");
 
     // Phase 2: pairwise inter-task L2 & DRAM hazard verification.
-    let (hb_tbl, hbl_tbl, latest_ne, latest_pe) = build_hb_tables(tasks, syncs);
+    let (hb_tbl, hbl_tbl, _latest_ne, latest_pe) = build_hb_tables(tasks, syncs);
     for i in 1..n {
         let ti = &tasks[i];
         let si = &syncs[i];
-        let l_ne = latest_ne[i];
         let l_pe = latest_pe[i];
 
         for k in 0..i {
             let tk = &tasks[k];
-            let hb_eq = |x: usize, y: usize| x == y || hb_tbl[y][x];
-            let hbl_eq = |x: usize, y: usize| x == y || hbl_tbl[y][x];
 
-            let dram_raw_kind = si.has_src1_dma
-                && (si.src1_dep_kind == 1 || si.src1_dep_kind == 2)
-                && si.src1_dep_dist == 0
-                && hb_eq(k, i - 1);
-            let src2_kind = tasks[i - 1].engine == Engine::Pe
-                && si.has_src2_dma
-                && (si.src2_dep_kind == 1 || si.src2_dep_kind == 2)
-                && si.src2_dep_dist == 0
-                && hb_eq(k, i - 1);
-            let src2_wait22 =
-                (si.src1_wait_pe22 || si.src2_wait_pe22) && l_pe.is_some_and(|j| hb_eq(k, j));
-            let src2_wait5 = (si.src1_wait_ne5 || si.src2_wait_ne5)
-                && (tk.engine == Engine::Ne
-                    || (0..i).any(|j| tasks[j].engine == Engine::Ne && hb_eq(k, j)));
-
-            for a in &tk.l2_accesses {
-                for b in &ti.l2_accesses {
+            for &a in &tk.l2_accesses {
+                for &b in &ti.l2_accesses {
                     if (a.is_write || b.is_write)
                         && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
                     {
-                        let handoff2 = a.is_write
-                            && ((b.role == L2AccessRole::Src1L2 && si.src1_handoff_ne)
-                                || (b.role == L2AccessRole::Src2L2 && si.src2_handoff_ne))
-                            && l_ne.is_some_and(|j| hbl_eq(k, j));
-                        let handoff3 = a.is_write
-                            && b.role == L2AccessRole::Src1L2
-                            && si.src1_handoff_pe
-                            && l_pe.is_some_and(|j| hbl_eq(k, j));
-                        let ordered = if ti.engine == Engine::Pe
-                            && (b.role == L2AccessRole::Src2Stage
-                                || b.role == L2AccessRole::Src2L2)
-                        {
-                            src2_wait22
-                                || src2_wait5
-                                || src2_kind
-                                || (b.role == L2AccessRole::Src2L2 && handoff2)
-                        } else if b.role == L2AccessRole::Src1Stage
-                            && a.role == L2AccessRole::ResStage
-                        {
-                            src2_wait5 || src2_wait22
-                        } else {
-                            hbl_tbl[i][k] || handoff2 || handoff3
-                        };
+                        let ordered = v_l2_pair_ordered(
+                            tasks, syncs, &hb_tbl, &hbl_tbl, l_pe, k, i, a, b,
+                        );
                         ensure!(
                             ordered,
                             "S5 L2 hazard between task {k} [{:#x},{:#x}) and task {i} [{:#x},{:#x})",
@@ -4230,24 +4619,15 @@ fn verify_program_hazards(tasks: &[PreTask], syncs: &[TaskSync]) -> Result<()> {
                 }
             }
 
-            for a in &tk.dram_accesses {
-                for b in &ti.dram_accesses {
+            for &a in &tk.dram_accesses {
+                for &b in &ti.dram_accesses {
                     if a.resource == b.resource
                         && (a.is_write || b.is_write)
                         && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
                     {
-                        let ordered =
-                            if ti.engine == Engine::Ne && b.port == DramPort::Src1Dma {
-                                a.is_write && dram_raw_kind
-                            } else if ti.engine == Engine::Pe
-                                && b.port == DramPort::Src2Dma
-                            {
-                                src2_kind || src2_wait22 || src2_wait5 || dram_raw_kind
-                            } else if a.is_write && !b.is_write {
-                                hb_tbl[i][k] || dram_raw_kind
-                            } else {
-                                hb_tbl[i][k]
-                            };
+                        let ordered = v_dram_pair_ordered(
+                            tasks, syncs, &hb_tbl, l_pe, k, i, a, b,
+                        );
                         ensure!(
                             ordered,
                             "S5 DRAM hazard between task {k} [{:#x},{:#x}) and task {i} [{:#x},{:#x})",
@@ -4256,7 +4636,9 @@ fn verify_program_hazards(tasks: &[PreTask], syncs: &[TaskSync]) -> Result<()> {
                             b.lo,
                             b.hi
                         );
-                        if a.resource == DramResource::Scratch && a.is_write && !b.is_write
+                        if a.resource == DramResource::Scratch
+                            && a.is_write
+                            && !b.is_write
                         {
                             if b.port == DramPort::Src1Dma {
                                 ensure!(
@@ -4279,7 +4661,7 @@ fn verify_program_hazards(tasks: &[PreTask], syncs: &[TaskSync]) -> Result<()> {
         }
     }
 
-    // Phase 3: BAR 3 scratch read full-coverage integrity.
+    // Phase 3: BAR 3 scratch read full-coverage integrity and depDist freshness.
     for (i, ti) in tasks.iter().enumerate() {
         let si = &syncs[i];
         for b in &ti.dram_accesses {
@@ -4290,18 +4672,32 @@ fn verify_program_hazards(tasks: &[PreTask], syncs: &[TaskSync]) -> Result<()> {
                         "S5 scratch read task {i} missing src1 depKind"
                     );
                 }
-                let mut ivs: Vec<(usize, usize)> = Vec::new();
-                for tk in &tasks[..i] {
+                if b.port == DramPort::Src2Dma {
+                    ensure!(
+                        si.src2_dep_kind == 1 || si.src2_dep_kind == 2,
+                        "S5 scratch read task {i} missing src2 depKind"
+                    );
+                }
+                let mut prior_writers: Vec<(usize, usize, usize)> = Vec::new();
+                for (p, tk) in tasks[..i].iter().enumerate() {
                     for a in &tk.dram_accesses {
                         if a.resource == DramResource::Scratch
                             && a.port == DramPort::ResDma
                             && a.is_write
                             && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
                         {
-                            ivs.push((a.lo, a.hi));
+                            prior_writers.push((p, a.lo, a.hi));
                         }
                     }
                 }
+                ensure!(
+                    !prior_writers.is_empty(),
+                    "S5 scratch integrity: task {i} read [{:#x},{:#x}) has no prior overlapping ResDma writer",
+                    b.lo,
+                    b.hi
+                );
+                let mut ivs: Vec<(usize, usize)> =
+                    prior_writers.iter().map(|&(_, lo, hi)| (lo, hi)).collect();
                 ivs.sort_by_key(|&(lo, _)| lo);
                 let mut cur = b.lo;
                 for (lo, hi) in ivs {
@@ -4315,6 +4711,22 @@ fn verify_program_hazards(tasks: &[PreTask], syncs: &[TaskSync]) -> Result<()> {
                     b.lo,
                     b.hi
                 );
+                for &(p, _, _) in &prior_writers {
+                    if b.port == DramPort::Src1Dma {
+                        let d = si.src1_dep_dist as usize;
+                        ensure!(
+                            d < i && p <= i - 1 - d,
+                            "S5 scratch coherence: task {i} src1Dma has stale src1_dep_dist={d} vs overlapping writer task {p}"
+                        );
+                    }
+                    if b.port == DramPort::Src2Dma {
+                        let d = si.src2_dep_dist as usize;
+                        ensure!(
+                            d < i && p <= i - 1 - d,
+                            "S5 scratch coherence: task {i} src2Dma has stale src2_dep_dist={d} vs overlapping writer task {p}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -4407,21 +4819,31 @@ fn lower_pre_task(
                 RegWrite { byte_addr: REG_HOUT, value: u32_checked(sh.h, "Hout")? },
                 RegWrite { byte_addr: REG_COUT, value: u32_checked(sh.cout, "Cout")? },
                 RegWrite { byte_addr: REG_CONV_CFG, value: encode_conv_cfg_1x1() },
-                RegWrite { byte_addr: REG_TH, value: u32_checked(t.tile_height, "TH")? },
+                RegWrite {
+                    byte_addr: REG_TH,
+                    value: u32_checked(t.tile_height, "TH")?,
+                },
                 RegWrite { byte_addr: REG_NE_COMMON, value: encode_ne_common(t) },
                 RegWrite { byte_addr: REG_NE_TILE, value: encode_ne_tile(t) },
                 RegWrite { byte_addr: REG_TARGET_CFG, value: prof.target_cfg },
                 RegWrite { byte_addr: REG_SRC1_CFG, value: w_src1_cfg },
                 RegWrite {
                     byte_addr: REG_RES_CFG,
-                    value: encode_res_port_cfg_multi(is_first, pt.res_loc.is_l2(), direct),
+                    value: encode_res_port_cfg_multi(
+                        is_first,
+                        pt.res_loc.is_l2(),
+                        direct,
+                    ),
                 },
                 RegWrite { byte_addr: REG_NE_CFG, value: prof.ne_cfg },
                 RegWrite { byte_addr: REG_NE_OP, value: w_ne_op },
                 RegWrite { byte_addr: REG_NE_SCALE, value: FP16_ONE_BITS },
                 RegWrite {
                     byte_addr: REG_KERNEL_STAGE,
-                    value: encode_kernel_stage(is_last, u32_checked(task_id + 1, "stage")?),
+                    value: encode_kernel_stage(
+                        is_last,
+                        u32_checked(task_id + 1, "stage")?,
+                    ),
                 },
             ];
             if is_first {
@@ -4496,7 +4918,10 @@ fn lower_pre_task(
                         byte_addr: REG_SRC1_DMA_PLANE_STRIDE,
                         value: u32_checked(dma_plane, "src1DmaPlaneStride")?,
                     });
-                    plain.push(RegWrite { byte_addr: REG_SRC1_FMT, value: SRC_FMT_WORD_P1 });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_FMT,
+                        value: SRC_FMT_WORD_P1,
+                    });
                     bar_writes.push(BarRegWrite {
                         base_byte_addr: REG_SRC1_BASE_LO,
                         bar_slot: slot,
@@ -4512,7 +4937,9 @@ fn lower_pre_task(
                         )],
                     });
                 }
-                PortLoc::SurfaceOut { .. } => bail!("conv src1 cannot read output surface"),
+                PortLoc::SurfaceOut { .. } => {
+                    bail!("conv src1 cannot read output surface")
+                }
             }
 
             // Res
@@ -4535,10 +4962,13 @@ fn lower_pre_task(
                 }
                 PortLoc::SurfaceOut { byte_off } | PortLoc::Scratch { byte_off } => {
                     let (slot, dep_code) = match pt.res_loc {
-                        PortLoc::SurfaceOut { .. } => (BAR_SLOT_OUTPUT, prof.res_dep_code),
-                        PortLoc::Scratch { .. } => {
-                            (BAR_SLOT_SCRATCH, prof.res_dep_code | RES_DEP_SCRATCH_FLAGS)
+                        PortLoc::SurfaceOut { .. } => {
+                            (BAR_SLOT_OUTPUT, prof.res_dep_code)
                         }
+                        PortLoc::Scratch { .. } => (
+                            BAR_SLOT_SCRATCH,
+                            prof.res_dep_code | RES_DEP_SCRATCH_FLAGS,
+                        ),
                         _ => unreachable!(),
                     };
                     plain.push(RegWrite {
@@ -4553,7 +4983,10 @@ fn lower_pre_task(
                         byte_addr: REG_RES_DMA_PLANE_STRIDE,
                         value: u32_checked(dma_plane, "resDmaPlaneStride")?,
                     });
-                    plain.push(RegWrite { byte_addr: REG_RES_FMT, value: RES_FMT_WORD_P1 });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_FMT,
+                        value: RES_FMT_WORD_P1,
+                    });
                     if !direct {
                         let res_row_bytes = u32_checked(sh.cout * dchs, "resRowBytes")?;
                         plain.push(RegWrite {
@@ -4592,7 +5025,10 @@ fn lower_pre_task(
             let slot_off = encode_chunk_slot(false, tid);
             for s in 0..16 {
                 if let Some(cs) = packed.slots.iter().find(|cs| cs.slot == s) {
-                    plain.push(RegWrite { byte_addr: reg_chunk_slot(s), value: slot_on });
+                    plain.push(RegWrite {
+                        byte_addr: reg_chunk_slot(s),
+                        value: slot_on,
+                    });
                     plain.push(RegWrite {
                         byte_addr: reg_chunk_offset(s),
                         value: u32_checked(cs.offset, "chunkOffset")?,
@@ -4602,7 +5038,10 @@ fn lower_pre_task(
                         value: u32_checked(cs.size, "chunkSize")?,
                     });
                 } else if !is_first {
-                    plain.push(RegWrite { byte_addr: reg_chunk_slot(s), value: slot_off });
+                    plain.push(RegWrite {
+                        byte_addr: reg_chunk_slot(s),
+                        value: slot_off,
+                    });
                 }
             }
             if is_last {
@@ -4650,14 +5089,21 @@ fn lower_pre_task(
                 RegWrite { byte_addr: REG_HOUT, value: u32_checked(sh.h, "Hout")? },
                 RegWrite { byte_addr: REG_COUT, value: u32_checked(sh.cout, "Cout")? },
                 RegWrite { byte_addr: REG_CONV_CFG, value: encode_conv_cfg_1x1() },
-                RegWrite { byte_addr: REG_TH, value: u32_checked(t.tile_height, "TH")? },
+                RegWrite {
+                    byte_addr: REG_TH,
+                    value: u32_checked(t.tile_height, "TH")?,
+                },
                 RegWrite { byte_addr: REG_NE_COMMON, value: encode_ne_common(t) },
                 RegWrite { byte_addr: REG_NE_TILE, value: encode_ne_tile(t) },
                 RegWrite { byte_addr: REG_TARGET_CFG, value: prof.target_cfg },
                 RegWrite { byte_addr: REG_SRC1_CFG, value: w_src1_cfg },
                 RegWrite {
                     byte_addr: REG_RES_CFG,
-                    value: encode_res_port_cfg_multi(is_first, pt.res_loc.is_l2(), direct),
+                    value: encode_res_port_cfg_multi(
+                        is_first,
+                        pt.res_loc.is_l2(),
+                        direct,
+                    ),
                 },
                 RegWrite { byte_addr: REG_NE_CFG, value: w_ne_cfg },
                 RegWrite { byte_addr: REG_NE_OP, value: w_ne_op },
@@ -4665,7 +5111,10 @@ fn lower_pre_task(
                 RegWrite { byte_addr: REG_NE_SCALE, value: w_ne_scale },
                 RegWrite {
                     byte_addr: REG_KERNEL_STAGE,
-                    value: encode_kernel_stage(is_last, u32_checked(task_id + 1, "stage")?),
+                    value: encode_kernel_stage(
+                        is_last,
+                        u32_checked(task_id + 1, "stage")?,
+                    ),
                 },
             ];
             if is_first {
@@ -4734,7 +5183,10 @@ fn lower_pre_task(
                         byte_addr: REG_SRC1_DMA_PLANE_STRIDE,
                         value: u32_checked(dma_plane, "src1DmaPlaneStride")?,
                     });
-                    plain.push(RegWrite { byte_addr: REG_SRC1_FMT, value: SRC_FMT_WORD_P1 });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_FMT,
+                        value: SRC_FMT_WORD_P1,
+                    });
                     bar_writes.push(BarRegWrite {
                         base_byte_addr: REG_SRC1_BASE_LO,
                         bar_slot: slot,
@@ -4750,7 +5202,9 @@ fn lower_pre_task(
                         )],
                     });
                 }
-                PortLoc::SurfaceOut { .. } => bail!("conv src1 cannot read output surface"),
+                PortLoc::SurfaceOut { .. } => {
+                    bail!("conv src1 cannot read output surface")
+                }
             }
 
             // Res
@@ -4773,10 +5227,13 @@ fn lower_pre_task(
                 }
                 PortLoc::SurfaceOut { byte_off } | PortLoc::Scratch { byte_off } => {
                     let (slot, dep_code) = match pt.res_loc {
-                        PortLoc::SurfaceOut { .. } => (BAR_SLOT_OUTPUT, prof.res_dep_code),
-                        PortLoc::Scratch { .. } => {
-                            (BAR_SLOT_SCRATCH, prof.res_dep_code | RES_DEP_SCRATCH_FLAGS)
+                        PortLoc::SurfaceOut { .. } => {
+                            (BAR_SLOT_OUTPUT, prof.res_dep_code)
                         }
+                        PortLoc::Scratch { .. } => (
+                            BAR_SLOT_SCRATCH,
+                            prof.res_dep_code | RES_DEP_SCRATCH_FLAGS,
+                        ),
                         _ => unreachable!(),
                     };
                     plain.push(RegWrite {
@@ -4791,7 +5248,10 @@ fn lower_pre_task(
                         byte_addr: REG_RES_DMA_PLANE_STRIDE,
                         value: u32_checked(dma_plane, "resDmaPlaneStride")?,
                     });
-                    plain.push(RegWrite { byte_addr: REG_RES_FMT, value: RES_FMT_WORD_P1 });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_FMT,
+                        value: RES_FMT_WORD_P1,
+                    });
                     if !direct {
                         let res_row_bytes = u32_checked(sh.cout * dchs, "resRowBytes")?;
                         plain.push(RegWrite {
@@ -4830,7 +5290,10 @@ fn lower_pre_task(
             let slot_off = encode_chunk_slot(false, tid);
             for s in 0..16 {
                 if let Some(cs) = packed.slots.iter().find(|cs| cs.slot == s) {
-                    plain.push(RegWrite { byte_addr: reg_chunk_slot(s), value: slot_on });
+                    plain.push(RegWrite {
+                        byte_addr: reg_chunk_slot(s),
+                        value: slot_on,
+                    });
                     plain.push(RegWrite {
                         byte_addr: reg_chunk_offset(s),
                         value: u32_checked(cs.offset, "chunkOffset")?,
@@ -4840,7 +5303,10 @@ fn lower_pre_task(
                         value: u32_checked(cs.size, "chunkSize")?,
                     });
                 } else if !is_first {
-                    plain.push(RegWrite { byte_addr: reg_chunk_slot(s), value: slot_off });
+                    plain.push(RegWrite {
+                        byte_addr: reg_chunk_slot(s),
+                        value: slot_off,
+                    });
                 }
             }
             if is_last {
@@ -4880,21 +5346,31 @@ fn lower_pre_task(
                 RegWrite { byte_addr: REG_COUT, value: u32_checked(*c, "C")? },
                 RegWrite { byte_addr: REG_BATCH_N, value: 1 },
                 RegWrite { byte_addr: REG_DW_GROUPS, value: 0x0001_4000 },
-                RegWrite { byte_addr: REG_TH, value: u32_checked(plan.tile_height, "TH")? },
+                RegWrite {
+                    byte_addr: REG_TH,
+                    value: u32_checked(plan.tile_height, "TH")?,
+                },
                 RegWrite { byte_addr: REG_NE_COMMON, value: w_ne_common },
                 RegWrite { byte_addr: REG_NE_TILE, value: 0 }, // ocg=0, fat=0, wu=0
                 RegWrite { byte_addr: REG_TARGET_CFG, value: prof.target_cfg },
                 RegWrite { byte_addr: REG_SRC1_CFG, value: w_src1_cfg },
                 RegWrite {
                     byte_addr: REG_RES_CFG,
-                    value: encode_res_port_cfg_multi(is_first, pt.res_loc.is_l2(), direct),
+                    value: encode_res_port_cfg_multi(
+                        is_first,
+                        pt.res_loc.is_l2(),
+                        direct,
+                    ),
                 },
                 RegWrite { byte_addr: REG_NE_CFG, value: NE_ACT_CFG_VALUE },
                 RegWrite { byte_addr: REG_NE_OP, value: w_ne_act_op },
                 RegWrite { byte_addr: REG_NE_SCALE, value: FP16_ONE_BITS },
                 RegWrite {
                     byte_addr: REG_KERNEL_STAGE,
-                    value: encode_kernel_stage(is_last, u32_checked(task_id + 1, "stage")?),
+                    value: encode_kernel_stage(
+                        is_last,
+                        u32_checked(task_id + 1, "stage")?,
+                    ),
                 },
                 RegWrite { byte_addr: REG_LUT_CFG, value: w_lut_cfg },
                 RegWrite { byte_addr: REG_LUT_SIZE, value: LUT_TABLE_BYTES as u32 },
@@ -4967,7 +5443,10 @@ fn lower_pre_task(
                         byte_addr: REG_SRC1_DMA_PLANE_STRIDE,
                         value: u32_checked(dma_plane, "src1DmaPlaneStride")?,
                     });
-                    plain.push(RegWrite { byte_addr: REG_SRC1_FMT, value: SRC_FMT_WORD_P1 });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_FMT,
+                        value: SRC_FMT_WORD_P1,
+                    });
                     bar_writes.push(BarRegWrite {
                         base_byte_addr: REG_SRC1_BASE_LO,
                         bar_slot: slot,
@@ -4983,7 +5462,9 @@ fn lower_pre_task(
                         )],
                     });
                 }
-                PortLoc::SurfaceOut { .. } => bail!("NE LUT src1 cannot read output surface"),
+                PortLoc::SurfaceOut { .. } => {
+                    bail!("NE LUT src1 cannot read output surface")
+                }
             }
 
             // Res
@@ -5006,10 +5487,13 @@ fn lower_pre_task(
                 }
                 PortLoc::SurfaceOut { byte_off } | PortLoc::Scratch { byte_off } => {
                     let (slot, dep_code) = match pt.res_loc {
-                        PortLoc::SurfaceOut { .. } => (BAR_SLOT_OUTPUT, prof.res_dep_code),
-                        PortLoc::Scratch { .. } => {
-                            (BAR_SLOT_SCRATCH, prof.res_dep_code | RES_DEP_SCRATCH_FLAGS)
+                        PortLoc::SurfaceOut { .. } => {
+                            (BAR_SLOT_OUTPUT, prof.res_dep_code)
                         }
+                        PortLoc::Scratch { .. } => (
+                            BAR_SLOT_SCRATCH,
+                            prof.res_dep_code | RES_DEP_SCRATCH_FLAGS,
+                        ),
                         _ => unreachable!(),
                     };
                     plain.push(RegWrite {
@@ -5024,7 +5508,10 @@ fn lower_pre_task(
                         byte_addr: REG_RES_DMA_PLANE_STRIDE,
                         value: u32_checked(dma_plane, "resDmaPlaneStride")?,
                     });
-                    plain.push(RegWrite { byte_addr: REG_RES_FMT, value: RES_FMT_WORD_P1 });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_FMT,
+                        value: RES_FMT_WORD_P1,
+                    });
                     if !direct {
                         let drow = 2 * align_up(*w, 8).min(strip_w.max(32));
                         let du = *c * drow;
@@ -5115,7 +5602,11 @@ fn lower_pre_task(
                 RegWrite { byte_addr: REG_SRC2_CFG, value: w_src2_cfg },
                 RegWrite {
                     byte_addr: REG_RES_CFG,
-                    value: encode_res_port_cfg_multi(is_first, pt.res_loc.is_l2(), direct),
+                    value: encode_res_port_cfg_multi(
+                        is_first,
+                        pt.res_loc.is_l2(),
+                        direct,
+                    ),
                 },
                 RegWrite { byte_addr: REG_PE_OP, value: PE_OP_MUL_VALUE },
             ];
@@ -5179,7 +5670,10 @@ fn lower_pre_task(
                         byte_addr: REG_SRC1_DMA_PLANE_STRIDE,
                         value: u32_checked(dma_plane, "src1DmaPlaneStride")?,
                     });
-                    plain.push(RegWrite { byte_addr: REG_SRC1_FMT, value: SRC_FMT_WORD_P1 });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC1_FMT,
+                        value: SRC_FMT_WORD_P1,
+                    });
                     bar_writes.push(BarRegWrite {
                         base_byte_addr: REG_SRC1_BASE_LO,
                         bar_slot: slot,
@@ -5195,7 +5689,9 @@ fn lower_pre_task(
                         )],
                     });
                 }
-                PortLoc::SurfaceOut { .. } => bail!("PE src1 cannot read output surface"),
+                PortLoc::SurfaceOut { .. } => {
+                    bail!("PE src1 cannot read output surface")
+                }
             }
 
             // Src2
@@ -5256,7 +5752,10 @@ fn lower_pre_task(
                         byte_addr: REG_SRC2_DMA_PLANE_STRIDE,
                         value: u32_checked(dma_plane, "src2DmaPlaneStride")?,
                     });
-                    plain.push(RegWrite { byte_addr: REG_SRC2_FMT, value: SRC_FMT_WORD_P1 });
+                    plain.push(RegWrite {
+                        byte_addr: REG_SRC2_FMT,
+                        value: SRC_FMT_WORD_P1,
+                    });
                     bar_writes.push(BarRegWrite {
                         base_byte_addr: REG_SRC2_BASE_LO,
                         bar_slot: slot,
@@ -5272,7 +5771,9 @@ fn lower_pre_task(
                         )],
                     });
                 }
-                PortLoc::SurfaceOut { .. } => bail!("PE src2 cannot read output surface"),
+                PortLoc::SurfaceOut { .. } => {
+                    bail!("PE src2 cannot read output surface")
+                }
             }
 
             // Res
@@ -5295,10 +5796,13 @@ fn lower_pre_task(
                 }
                 PortLoc::SurfaceOut { byte_off } | PortLoc::Scratch { byte_off } => {
                     let (slot, dep_code) = match pt.res_loc {
-                        PortLoc::SurfaceOut { .. } => (BAR_SLOT_OUTPUT, prof.res_dep_code),
-                        PortLoc::Scratch { .. } => {
-                            (BAR_SLOT_SCRATCH, prof.res_dep_code | RES_DEP_SCRATCH_FLAGS)
+                        PortLoc::SurfaceOut { .. } => {
+                            (BAR_SLOT_OUTPUT, prof.res_dep_code)
                         }
+                        PortLoc::Scratch { .. } => (
+                            BAR_SLOT_SCRATCH,
+                            prof.res_dep_code | RES_DEP_SCRATCH_FLAGS,
+                        ),
                         _ => unreachable!(),
                     };
                     plain.push(RegWrite {
@@ -5313,7 +5817,10 @@ fn lower_pre_task(
                         byte_addr: REG_RES_DMA_PLANE_STRIDE,
                         value: u32_checked(dma_plane, "resDmaPlaneStride")?,
                     });
-                    plain.push(RegWrite { byte_addr: REG_RES_FMT, value: RES_FMT_WORD_P1 });
+                    plain.push(RegWrite {
+                        byte_addr: REG_RES_FMT,
+                        value: RES_FMT_WORD_P1,
+                    });
                     if !direct {
                         let drow = 2 * align_up(*w, 8).min(strip_w.max(32));
                         let du = *c * drow;
@@ -5561,6 +6068,188 @@ fn push_conv_accesses(
     (l2_accs, dram_accs)
 }
 
+fn conv_plan_of_task(pt: &PreTask) -> Option<(Conv1x1Shape, ConvL2Plan)> {
+    match &pt.op {
+        PreTaskOp::ConvFp16 { sh, plan, .. }
+        | PreTaskOp::ConvQuant { sh, plan, .. } => Some((*sh, *plan)),
+        PreTaskOp::NeLut { .. } | PreTaskOp::PeMul { .. } => None,
+    }
+}
+
+fn task_has_raw_dep_on(earlier: &PreTask, later: &PreTask) -> bool {
+    let l2_raw = earlier.l2_accesses.iter().any(|a| {
+        a.role == L2AccessRole::ResL2
+            && later
+                .l2_accesses
+                .iter()
+                .any(|b| !b.is_write && intervals_overlap(a.lo, a.hi, b.lo, b.hi))
+    });
+    if l2_raw {
+        return true;
+    }
+    earlier.dram_accesses.iter().any(|a| {
+        a.is_write
+            && later.dram_accesses.iter().any(|b| {
+                !b.is_write
+                    && a.resource == b.resource
+                    && intervals_overlap(a.lo, a.hi, b.lo, b.hi)
+            })
+    })
+}
+
+/// Rotates temporary L2 staging (`Src1Stage` + `ResStage`) into strictly
+/// disjoint banks across maximal consecutive independent NE conv runs (splitting
+/// on any L2 or DRAM RAW dependency inside the run) ONLY when the entire run
+/// fits inside 2 MiB L2 SRAM without wrap-around.
+///
+/// Ported from `aurora-silicon/vane@370e1bea69cdc10672404e9f64a9f49d3629209f`
+/// (`Vane/Backend/MemoryPlan.lean`, commit `82b4505`, MIT License).
+fn rotate_disjoint_ne_conv_runs(
+    target: AneTarget,
+    pre_tasks: &mut [PreTask],
+    res_l2_spans: &[(usize, usize, usize, Option<usize>)],
+    peak_l2: &mut usize,
+) {
+    let n = pre_tasks.len();
+    let mut task_live_ranges: Vec<Vec<L2Range>> = Vec::with_capacity(n);
+    for (t, pt) in pre_tasks.iter().enumerate() {
+        let mut live = Vec::new();
+        for &(rp, rlo, rhi, last_c) in res_l2_spans {
+            if let Some(lc) = last_c
+                && rp <= t
+                && t <= lc
+            {
+                live.push(L2Range { base: rlo, bytes: rhi - rlo });
+            }
+        }
+        for a in &pt.l2_accesses {
+            if matches!(
+                a.role,
+                L2AccessRole::Src1L2 | L2AccessRole::Src2L2 | L2AccessRole::ResL2
+            ) {
+                live.push(L2Range { base: a.lo, bytes: a.hi - a.lo });
+            }
+        }
+        task_live_ranges.push(live);
+    }
+
+    let is_rot_ne_conv = |j: usize, tasks: &[PreTask]| -> bool {
+        // Rotate consecutive independent NE conv runs whose outputs stage to
+        // DRAM (`Scratch` or `SurfaceOut`), e.g. FFN `down` slices and FP16
+        // fused GELU `up` slices. L2-resident ping-pong producers (`res_is_l2`)
+        // already respect reserved dual-bank L2 slots and must not place
+        // `Src1Stage` into the alternate ping-pong bank.
+        conv_plan_of_task(&tasks[j]).is_some() && !tasks[j].res_loc.is_l2()
+    };
+
+    let mut run_start = 0usize;
+    while run_start < n {
+        if !is_rot_ne_conv(run_start, pre_tasks) {
+            run_start += 1;
+            continue;
+        }
+        let mut run_end = run_start + 1;
+        while run_end < n && is_rot_ne_conv(run_end, pre_tasks) {
+            let has_raw = (run_start..run_end)
+                .any(|k| task_has_raw_dep_on(&pre_tasks[k], &pre_tasks[run_end]));
+            if has_raw {
+                break;
+            }
+            run_end += 1;
+        }
+
+        if run_end - run_start >= 2 {
+            let mut run_live: Vec<L2Range> = Vec::new();
+            for live in &task_live_ranges[run_start..run_end] {
+                run_live.extend_from_slice(live);
+            }
+            let mut used_temp: Vec<L2Range> = Vec::new();
+            let mut rotated: Vec<(usize, usize, usize)> =
+                Vec::with_capacity(run_end - run_start);
+            let mut all_fit = true;
+
+            for j in run_start..run_end {
+                let (sh, plan) = conv_plan_of_task(&pre_tasks[j]).unwrap();
+                let s_l2 = pre_tasks[j].src1_loc.is_l2();
+                let r_l2 = pre_tasks[j].res_loc.is_l2();
+                let mut occ = Vec::with_capacity(used_temp.len() + run_live.len());
+                occ.extend_from_slice(&used_temp);
+                occ.extend_from_slice(&run_live);
+
+                if let Some((sb, rb, _)) = conv_stage_bases_for_th(
+                    target,
+                    sh,
+                    plan.tiling,
+                    s_l2,
+                    r_l2,
+                    &occ,
+                    plan.tiling.tile_height,
+                ) {
+                    let src_sz = if s_l2 {
+                        0
+                    } else {
+                        align_up(src_l2_bytes_1x1(sh, plan.tiling), DMA_LINE_BYTES)
+                    };
+                    let res_sz = if r_l2 {
+                        0
+                    } else {
+                        align_up(
+                            res_l2_bytes_1x1(target, sh, plan.tiling),
+                            DMA_LINE_BYTES,
+                        )
+                    };
+                    let pk = max_end_of_ranges(&task_live_ranges[j])
+                        .max(if s_l2 { 0 } else { sb + src_sz })
+                        .max(if r_l2 { 0 } else { rb + res_sz });
+                    if !s_l2 {
+                        used_temp.push(L2Range { base: sb, bytes: src_sz });
+                    }
+                    if !r_l2 {
+                        used_temp.push(L2Range { base: rb, bytes: res_sz });
+                    }
+                    rotated.push((sb, rb, pk));
+                } else {
+                    all_fit = false;
+                    break;
+                }
+            }
+
+            if all_fit {
+                for (offset, &(sb, rb, pk)) in rotated.iter().enumerate() {
+                    let pt = &mut pre_tasks[run_start + offset];
+                    match &mut pt.op {
+                        PreTaskOp::ConvFp16 { plan, .. }
+                        | PreTaskOp::ConvQuant { plan, .. } => {
+                            plan.src_stage_base = sb;
+                            plan.res_stage_base = rb;
+                            plan.l2_peak = pk;
+                        }
+                        PreTaskOp::NeLut { .. } | PreTaskOp::PeMul { .. } => {}
+                    }
+                    for a in &mut pt.l2_accesses {
+                        match a.role {
+                            L2AccessRole::Src1Stage => {
+                                let len = a.hi - a.lo;
+                                a.lo = sb;
+                                a.hi = sb + len;
+                            }
+                            L2AccessRole::ResStage => {
+                                let len = a.hi - a.lo;
+                                a.lo = rb;
+                                a.hi = rb + len;
+                            }
+                            _ => {}
+                        }
+                    }
+                    *peak_l2 = (*peak_l2).max(pk);
+                }
+            }
+        }
+
+        run_start = run_end;
+    }
+}
+
 fn finalize_subgraph(
     target: AneTarget,
     m: usize,
@@ -5569,12 +6258,15 @@ fn finalize_subgraph(
     out_channels: usize,
     quant: LinearQuant,
     scratch_bytes: usize,
-    peak_l2: usize,
+    mut peak_l2: usize,
     kern_buf: &[u8],
     mut pre_tasks: Vec<PreTask>,
 ) -> Result<CompiledSubgraph> {
     let n = pre_tasks.len();
-    ensure!(n >= 1 && n <= MAX_SPLIT_TASKS, "subgraph task count {n} outside 1..={MAX_SPLIT_TASKS}");
+    ensure!(
+        n >= 1 && n <= MAX_SPLIT_TASKS,
+        "subgraph task count {n} outside 1..={MAX_SPLIT_TASKS}"
+    );
 
     // Compute exact header[7] liveL2Mask from ResL2 producer -> last consumer spans.
     let mut res_l2_spans: Vec<(usize, usize, usize, Option<usize>)> = Vec::new();
@@ -5622,6 +6314,8 @@ fn finalize_subgraph(
             pre_tasks[i].live_l2_mask = mask;
         }
     }
+
+    rotate_disjoint_ne_conv_runs(target, &mut pre_tasks, &res_l2_spans, &mut peak_l2);
 
     let syncs = compute_synchronization(&pre_tasks);
     verify_program_hazards(&pre_tasks, &syncs)?;
@@ -5673,7 +6367,8 @@ fn choose_swiglu_ff_slices(
     tasks_per_slice: usize,
     down_tasks: usize,
 ) -> Result<(Vec<usize>, bool)> {
-    let fuse_lut_bytes = if gate.quant() == LinearQuant::Fp16 { LUT_TABLE_BYTES } else { 0 };
+    let fuse_lut_bytes =
+        if gate.quant() == LinearQuant::Fp16 { LUT_TABLE_BYTES } else { 0 };
     let max_single = ff.min(target.profile().conv1x1_max_cout(4, 4));
     ensure!(max_single > 0, "no legal SwiGLU slice width for ff={ff}");
 
@@ -5710,7 +6405,8 @@ fn choose_swiglu_ff_slices(
             choose_ne_act_tiling_with_l2(target, dc, 1, m, true, true, &occ_all).is_ok()
         };
         let pe_ok =
-            choose_pe2_tiling_with_l2(target, dc, 1, m, true, true, false, &occ_all).is_ok();
+            choose_pe2_tiling_with_l2(target, dc, 1, m, true, true, false, &occ_all)
+                .is_ok();
         gate_ok && up_ok && lut_ok && pe_ok
     };
 
@@ -5817,9 +6513,8 @@ fn compile_gated_ffn(
     let is_fp16 = quant == LinearQuant::Fp16;
     let tasks_per_slice = if is_fp16 { 3 } else { 4 };
 
-    let down_slices = choose_output_slices(target, 1, m, ff, hidden, |dc| {
-        down.chunk_sizing(dc, 0)
-    })?;
+    let down_slices =
+        choose_output_slices(target, 1, m, ff, hidden, |dc| down.chunk_sizing(dc, 0))?;
     let (ff_slices, ping_pong) = choose_swiglu_ff_slices(
         target,
         m,
@@ -5891,7 +6586,6 @@ fn compile_gated_ffn(
             pre_tasks.push(PreTask {
                 task_id: tid_gate,
                 engine: Engine::Ne,
-                is_ne_compute: true,
                 src1_loc: PortLoc::SurfaceIn,
                 src1_producer: None,
                 src2_loc: None,
@@ -5928,7 +6622,6 @@ fn compile_gated_ffn(
             pre_tasks.push(PreTask {
                 task_id: tid_gate,
                 engine: Engine::Ne,
-                is_ne_compute: true,
                 src1_loc: PortLoc::SurfaceIn,
                 src1_producer: None,
                 src2_loc: None,
@@ -5941,15 +6634,21 @@ fn compile_gated_ffn(
 
             // 2. standalone NE SiLU LUT: L2[slot_a] -> L2[slot_b]
             let tid_silu = pre_tasks.len();
-            let plan_s =
-                choose_ne_act_tiling_with_l2(target, dc, 1, m, true, true, &reserved_l2)?;
+            let plan_s = choose_ne_act_tiling_with_l2(
+                target,
+                dc,
+                1,
+                m,
+                true,
+                true,
+                &reserved_l2,
+            )?;
             peak_l2 = peak_l2.max(plan_s.l2_peak);
             let lut_off = silu_lut_off.unwrap();
             let silu_res = PortLoc::L2 { base: slot_b, bytes: slice_l2_bytes };
             pre_tasks.push(PreTask {
                 task_id: tid_silu,
                 engine: Engine::Ne,
-                is_ne_compute: true,
                 src1_loc: gate_res,
                 src1_producer: Some(tid_gate),
                 src2_loc: None,
@@ -6006,7 +6705,6 @@ fn compile_gated_ffn(
         pre_tasks.push(PreTask {
             task_id: tid_up,
             engine: Engine::Ne,
-            is_ne_compute: true,
             src1_loc: PortLoc::SurfaceIn,
             src1_producer: None,
             src2_loc: None,
@@ -6042,7 +6740,6 @@ fn compile_gated_ffn(
         pre_tasks.push(PreTask {
             task_id: tid_mul,
             engine: Engine::Pe,
-            is_ne_compute: false,
             src1_loc: silu_loc,
             src1_producer: Some(silu_tid),
             src2_loc: Some(up_res),
@@ -6098,13 +6795,18 @@ fn compile_gated_ffn(
         peak_l2 = peak_l2.max(plan_d.l2_peak);
         let src_loc = PortLoc::Scratch { byte_off: 0 };
         let res_loc = PortLoc::SurfaceOut { byte_off: c0_d * row_stride };
-        let (op_d, dram_kd) =
-            pack_weight_slice_for_conv(target, sh, plan_d, down_w, None, &mut kern_buf)?;
+        let (op_d, dram_kd) = pack_weight_slice_for_conv(
+            target,
+            sh,
+            plan_d,
+            down_w,
+            None,
+            &mut kern_buf,
+        )?;
         let (l2_d, dram_d) = push_conv_accesses(sh, plan_d, src_loc, res_loc, dram_kd);
         pre_tasks.push(PreTask {
             task_id: tid_down,
             engine: Engine::Ne,
-            is_ne_compute: true,
             src1_loc: src_loc,
             src1_producer: None,
             src2_loc: None,
@@ -6178,11 +6880,22 @@ pub fn compile_gelu_mlp(
             }
             let occ = [L2Range { base: 0, bytes: l2_sz }];
             let sh = Conv1x1Shape { h: 1, w: m, cin: in_c, cout: dc };
-            choose_conv_tiling_with_l2(target, sh, up.chunk_sizing(dc, 0), false, true, &occ)
-                .is_ok()
-                && choose_ne_act_tiling_with_l2(target, dc, 1, m, true, false, &occ).is_ok()
+            choose_conv_tiling_with_l2(
+                target,
+                sh,
+                up.chunk_sizing(dc, 0),
+                false,
+                true,
+                &occ,
+            )
+            .is_ok()
+                && choose_ne_act_tiling_with_l2(target, dc, 1, m, true, false, &occ)
+                    .is_ok()
         };
-        if mid_c <= max_single && 2 + down_slices.len() <= MAX_SPLIT_TASKS && can_fit(mid_c) {
+        if mid_c <= max_single
+            && 2 + down_slices.len() <= MAX_SPLIT_TASKS
+            && can_fit(mid_c)
+        {
             vec![mid_c]
         } else {
             let mut chosen = None;
@@ -6269,7 +6982,6 @@ pub fn compile_gelu_mlp(
             pre_tasks.push(PreTask {
                 task_id: tid_up,
                 engine: Engine::Ne,
-                is_ne_compute: true,
                 src1_loc: PortLoc::SurfaceIn,
                 src1_producer: None,
                 src2_loc: None,
@@ -6293,14 +7005,19 @@ pub fn compile_gelu_mlp(
             )?;
             peak_l2 = peak_l2.max(plan_u.l2_peak);
             let up_res = PortLoc::L2 { base: 0, bytes: slice_l2 };
-            let (op_u, dram_ku) =
-                pack_weight_slice_for_conv(target, sh, plan_u, up_w, None, &mut kern_buf)?;
+            let (op_u, dram_ku) = pack_weight_slice_for_conv(
+                target,
+                sh,
+                plan_u,
+                up_w,
+                None,
+                &mut kern_buf,
+            )?;
             let (l2_u, dram_u) =
                 push_conv_accesses(sh, plan_u, PortLoc::SurfaceIn, up_res, dram_ku);
             pre_tasks.push(PreTask {
                 task_id: tid_up,
                 engine: Engine::Ne,
-                is_ne_compute: true,
                 src1_loc: PortLoc::SurfaceIn,
                 src1_producer: None,
                 src2_loc: None,
@@ -6319,11 +7036,11 @@ pub fn compile_gelu_mlp(
             let scratch_off = c0 * row_stride;
             let strip_w = plan_g.strip_width();
             let drow = 2 * align_up(m, 8).min(strip_w.max(32));
-            let res_sz = if plan_g.direct { 512 } else { plan_g.tile_height * dc * drow };
+            let res_sz =
+                if plan_g.direct { 512 } else { plan_g.tile_height * dc * drow };
             pre_tasks.push(PreTask {
                 task_id: tid_gelu,
                 engine: Engine::Ne,
-                is_ne_compute: true,
                 src1_loc: up_res,
                 src1_producer: Some(tid_up),
                 src2_loc: None,
@@ -6387,13 +7104,18 @@ pub fn compile_gelu_mlp(
         peak_l2 = peak_l2.max(plan_d.l2_peak);
         let src_loc = PortLoc::Scratch { byte_off: 0 };
         let res_loc = PortLoc::SurfaceOut { byte_off: c0_d * row_stride };
-        let (op_d, dram_kd) =
-            pack_weight_slice_for_conv(target, sh, plan_d, down_w, None, &mut kern_buf)?;
+        let (op_d, dram_kd) = pack_weight_slice_for_conv(
+            target,
+            sh,
+            plan_d,
+            down_w,
+            None,
+            &mut kern_buf,
+        )?;
         let (l2_d, dram_d) = push_conv_accesses(sh, plan_d, src_loc, res_loc, dram_kd);
         pre_tasks.push(PreTask {
             task_id: tid_down,
             engine: Engine::Ne,
-            is_ne_compute: true,
             src1_loc: src_loc,
             src1_producer: None,
             src2_loc: None,
