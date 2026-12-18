@@ -2151,7 +2151,7 @@ mod erased {
 
 #[test]
 fn the_responses_serialize_as_the_committed_fixtures() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(FIXTURES);
+    let path = crate::fixtures::root().join(FIXTURES);
     let generated = fixtures_ts();
     if std::env::var_os("LILY_UPDATE_FIXTURES").is_some_and(|v| v == "1") {
         std::fs::write(&path, &generated).expect("write fixtures");
