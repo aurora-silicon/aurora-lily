@@ -12,6 +12,12 @@
 - **Checkpoints & `mmproj` discovery**: `BF16`, `Q8_0`, and `UD-Q4_K_XL` text GGUFs; companion `mmproj*.gguf` files beside `--model` are auto-discovered unless disabled with `--vision off` (`lily`) or `--no-mmproj` (`lily-embed`).
 - **Strict HTTP security**: `/v1/embeddings` refuses remote URLs (`http:`, `https:`, `file:`) and accepts inline `data:...;base64,...` / base64 media payloads only.
 
+On GPUs with INT8 matrix support, packing several small images or short
+multimodal sequences can cross the threshold for quantizing activations.
+The vision and text passes keep their standalone precision when every image
+has at most 32 patches or every multimodal sequence has at most 32 tokens,
+respectively. The image projector uses the same rule for pooled tokens.
+
 ## Measured Performance (Apple M5 Pro, Linux Vulkan Borealis)
 
 ### Text Backbone (CLI `lily-embed` vs `llama-embedding`)
