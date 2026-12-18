@@ -689,32 +689,20 @@ impl Qwen36Model {
         scratch: &Scratch,
         limit: usize,
     ) -> Result<Vec<u32>> {
-        if limit == 0 {
-            state.last_mtp_drafts.clear();
-            return Ok(Vec::new());
-        }
-        let ids = scratch.mtp_io.to_u32()?;
-        let probs = scratch.mtp_prob.to_f32()?;
-        let raw: Vec<u32> = ids[1..=limit].to_vec();
-        let gate_on = std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0");
-        let kept = if gate_on {
-            // Dense qwen35 amortizes weight reads across verify rows cheaply
-            // (small marginal slope); MoE qwen35moe widens expert unions.
-            let (first_cost, slope) =
-                if self.cfg.is_moe() { (1.16, 0.16) } else { (1.06, 0.06) };
-            crate::dflash2::gate_dflash2_proposals_with_cost(
-                raw,
-                &probs[..limit],
-                first_cost,
-                slope,
-                false,
-            )
+        use crate::dflash2::{Proposals, VerifyCost};
+
+        // Dense targets amortize weight reads more cheaply than MoE targets.
+        let cost = if self.cfg.is_moe() {
+            VerifyCost::DEFAULT
         } else {
-            raw
+            VerifyCost { first: 1.06, marginal: 0.06 }
         };
-        state.last_mtp_drafts.clear();
-        state.last_mtp_drafts.extend_from_slice(&kept);
-        Ok(kept)
+        let gate = crate::dflash2::draft_gate_env().then_some(cost);
+        Proposals::after_anchor(&scratch.mtp_io, &scratch.mtp_prob).stage(
+            limit,
+            gate,
+            &mut state.last_mtp_drafts,
+        )
     }
 }
 
@@ -882,8 +870,7 @@ impl crate::engine::Speculation for Qwen36Model {
     }
 
     fn self_gating_drafts(&self, state: &Qwen36State, _drafts: usize) -> bool {
-        state.use_dflash2()
-            && std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0")
+        state.use_dflash2() && crate::dflash2::draft_gate_env()
     }
 
     fn observe_spec_step(

@@ -1118,27 +1118,31 @@ impl Qwen4ExpModel {
             return Ok(Vec::new());
         }
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
+        if pending.drafted_dflash2 {
+            return self.collect_dflash2_proposals(sp, drafts);
+        }
         let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
-        if !self.draft_gated_for(drafts, pending.drafted_dflash2) {
+        if !self.draft_gated_for(drafts, false) {
             return Ok(tokens);
         }
         let probs = sp.draft_probs.to_f32()?;
-        if pending.drafted_dflash2 {
-            let (first_cost, slope) = if self.config.num_experts >= 512 {
-                (1.32, 0.24)
-            } else {
-                (1.16, 0.16)
-            };
-            Ok(super::dflash2::gate_dflash2_proposals_with_cost(
-                tokens,
-                &probs[..drafts],
-                first_cost,
-                slope,
-                false,
-            ))
+        Ok(gate_proposals(tokens, &probs[..drafts]))
+    }
+
+    fn collect_dflash2_proposals(
+        &self,
+        sp: &super::model::SpecScratch,
+        drafts: usize,
+    ) -> Result<Vec<u32>> {
+        use crate::dflash2::{Proposals, VerifyCost};
+
+        let cost = if self.config.num_experts >= 512 {
+            VerifyCost { first: 1.32, marginal: 0.24 }
         } else {
-            Ok(gate_proposals(tokens, &probs[..drafts]))
-        }
+            VerifyCost::DEFAULT
+        };
+        let gate = self.draft_gated_for(drafts, true).then_some(cost);
+        Proposals::new(&sp.draft_tokens, &sp.draft_probs).read(drafts, gate)
     }
 
     /// Rolls back trunk GDN and PLE recurrent states to the GPU-selected
@@ -2007,19 +2011,7 @@ impl Qwen4ExpModel {
                 *g = Some(t.gpu_end_secs);
             }
         }
-        let tokens = sp.draft_tokens.to_u32()?[..drafts].to_vec();
-        if !self.draft_gated_for(drafts, true) {
-            return Ok(tokens);
-        }
-        let (first_cost, slope) =
-            if self.config.num_experts >= 512 { (1.32, 0.24) } else { (1.16, 0.16) };
-        Ok(super::dflash2::gate_dflash2_proposals_with_cost(
-            tokens,
-            &sp.draft_probs.to_f32()?[..drafts],
-            first_cost,
-            slope,
-            false,
-        ))
+        self.collect_dflash2_proposals(sp, drafts)
     }
 
     /// GPU-selected DFlash2 draft pass queued directly behind a verify pass:

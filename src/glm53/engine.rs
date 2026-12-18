@@ -433,19 +433,14 @@ impl Glm53Model {
         scratch: &Scratch,
         limit: usize,
     ) -> Result<Vec<u32>> {
-        state.last_mtp_drafts.clear();
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let ids = scratch.mtp_io.to_u32()?[1..=limit].to_vec();
-        let kept = if self.draft_gate {
-            let probs = scratch.mtp_prob.to_f32()?;
-            crate::dflash2::gate_dflash2_proposals(ids, &probs[..limit])
-        } else {
-            ids
-        };
-        state.last_mtp_drafts.extend_from_slice(&kept);
-        Ok(kept)
+        use crate::dflash2::{Proposals, VerifyCost};
+
+        let gate = self.draft_gate.then_some(VerifyCost::DEFAULT);
+        Proposals::after_anchor(&scratch.mtp_io, &scratch.mtp_prob).stage(
+            limit,
+            gate,
+            &mut state.last_mtp_drafts,
+        )
     }
 }
 

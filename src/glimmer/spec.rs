@@ -4,7 +4,7 @@
 use super::cache::State;
 use super::graph::Scratch;
 use super::*;
-use crate::dflash2::DFlash2Config;
+use crate::dflash2::{DFlash2Config, Proposals, VerifyCost};
 use crate::engine::{DecodeStateApi, Speculation};
 use crate::kernels::sample::{SamplingParams, VerifyBarriers, VerifySampling, samples};
 use crate::kernels::{
@@ -137,16 +137,8 @@ impl Speculation for Glimmer {
             &sc.dequant,
         )?;
         p.commit_wait()?;
-        let ids = sc.proposals.view(0, &[n])?.to_u32()?;
-        sc.staged = if self.draft_gate {
-            crate::dflash2::gate_dflash2_proposals(
-                ids,
-                &sc.probs.view(0, &[n])?.to_f32()?,
-            )
-        } else {
-            ids
-        };
-        Ok(sc.staged.clone())
+        let gate = self.draft_gate.then_some(VerifyCost::DEFAULT);
+        Proposals::new(&sc.proposals, &sc.probs).stage(n, gate, &mut sc.staged)
     }
     fn verify<'a>(
         &self,

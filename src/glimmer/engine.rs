@@ -70,7 +70,7 @@ impl LanguageModel for Glimmer {
             norm: mapped.f32("output_norm.weight")?,
             buffers: mapped.buffers(),
             draft,
-            draft_gate: std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0"),
+            draft_gate: crate::dflash2::draft_gate_env(),
             context: CONTEXT,
             limit,
             reserve: None,

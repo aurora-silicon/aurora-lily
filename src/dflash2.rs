@@ -25,6 +25,9 @@
 //!   `lm_head`, exact row-wise top-16, and the rank-256 bilinear Markov
 //!   candidate selector — all in one GPU pass with zero CPU round-trips.
 
+mod proposals;
+pub(crate) use proposals::{Proposals, VerifyCost};
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -698,6 +701,11 @@ pub fn dflash2_hybrid_env() -> bool {
     std::env::var("LILY_DFLASH2_HYBRID").map_or(true, |v| v != "0")
 }
 
+/// Keep the collection and self-gating decisions on the same setting.
+pub(crate) fn draft_gate_env() -> bool {
+    std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0")
+}
+
 /// Truncates a DFlash2 proposal sequence (`tokens`, paired with top-1 selector
 /// softmax probabilities `probs`) to the prefix maximizing expected emitted
 /// tokens per verify step (`exp_tok / cost(k)`).
@@ -740,7 +748,8 @@ pub fn gate_dflash2_proposals_with_cost(
 /// Default DFlash2 proposal gate (`SLOPE = 0.16`, `min_k = 1`), tuned for
 /// models with low `m = 1 -> 2` verify jump (`Qwen4-35B-A3B`).
 pub fn gate_dflash2_proposals(tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
-    gate_dflash2_proposals_with_cost(tokens, probs, 1.16, 0.16, false)
+    let cost = VerifyCost::DEFAULT;
+    gate_dflash2_proposals_with_cost(tokens, probs, cost.first, cost.marginal, false)
 }
 
 /// Active speculative drafter when both DFlash2 and full-context MTP (`blk.40`)

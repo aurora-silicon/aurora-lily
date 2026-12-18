@@ -282,8 +282,7 @@ impl Glm53Model {
             mtp: false,
             draft_depth: 0,
             draft_min_prob: 0.0,
-            draft_gate: cfg!(target_os = "linux")
-                && std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0"),
+            draft_gate: cfg!(target_os = "linux") && crate::dflash2::draft_gate_env(),
         })
     }
 

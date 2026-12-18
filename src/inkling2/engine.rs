@@ -570,8 +570,7 @@ impl crate::engine::Speculation for Inkling2Model {
     }
 
     fn self_gating_drafts(&self, state: &Inkling2State, _drafts: usize) -> bool {
-        state.use_dflash2()
-            && std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0")
+        state.use_dflash2() && crate::dflash2::draft_gate_env()
     }
 
     fn observe_spec_step(
@@ -1653,31 +1652,16 @@ impl Inkling2Model {
         vs: &super::model::VerifyScratch,
         limit: usize,
     ) -> Result<Vec<u32>> {
-        if limit == 0 {
-            state.last_dflash2_drafts.clear();
-            return Ok(Vec::new());
-        }
-        let ids = vs.dflash2_tokens.to_u32()?;
-        let probs = vs.dflash2_probs.to_f32()?;
-        let raw = ids[..limit].to_vec();
-        let gate_on = std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0");
-        let kept = if gate_on {
-            // Inkling 2 Mini's looped grouped-MoE + BQ=8 Split-K verify has a
-            // flatter marginal cost per extra draft (~0.07× base step) than
-            // 256-expert MoE models (~0.16×), so use a calibrated slope.
-            crate::dflash2::gate_dflash2_proposals_with_cost(
-                raw,
-                &probs[..limit],
-                1.07,
-                0.07,
-                false,
-            )
-        } else {
-            raw
-        };
-        state.last_dflash2_drafts.clear();
-        state.last_dflash2_drafts.extend_from_slice(&kept);
-        Ok(kept)
+        use crate::dflash2::{Proposals, VerifyCost};
+
+        // Looped grouped MoE with BQ=8 Split-K has a flatter marginal cost.
+        let cost = VerifyCost { first: 1.07, marginal: 0.07 };
+        let gate = crate::dflash2::draft_gate_env().then_some(cost);
+        Proposals::new(&vs.dflash2_tokens, &vs.dflash2_probs).stage(
+            limit,
+            gate,
+            &mut state.last_dflash2_drafts,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
