@@ -39,7 +39,7 @@ fn number(key: &str) -> Option<usize> {
 }
 
 pub(super) fn matrix_enabled(units: bool, setting: Option<&str>) -> bool {
-    units && matches!(setting, None | Some("1"))
+    units && setting.is_none_or(|v| crate::ane_ffn::parse_bool_env(v) == Some(true))
 }
 
 fn width_fits(rows: usize, spare: u64) -> bool {

@@ -124,6 +124,7 @@ output end to limit how far FP16 differences propagate. A smaller
 budget can reduce this count. With streamed experts, no compatible ANE
 or insufficient memory, Lily keeps GPU prefill. An execution error fails
 the request because the recurrent state may already have advanced.
+Later requests run any quarantined projections on the GPU until restart.
 
 The ANE uses FP16 activations and its own FP16 copy of the projection
 weights. Eight layers require about 1.8 GB of memory outside Vulkan.
@@ -224,7 +225,7 @@ on the ANE, the top token stayed the same and KL divergence from the
 GPU distribution was 0.000003 and 0.000010 respectively. An earlier
 experiment using the first twelve GDP layers changed the top token on
 the longer input (KL 1.296). This is why Lily limits the offload to late
-layers and leaves it opt-in.
+layers.
 
 ## Multi-token prediction
 
