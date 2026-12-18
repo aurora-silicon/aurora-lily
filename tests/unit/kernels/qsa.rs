@@ -1417,7 +1417,27 @@ fn qsa_and_sdpa_bf16_gated_combine_are_bit_identical() {
         let out_fused = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
         let out_scratch = Tensor::zeros(&ctx, &[nq, d], DType::BF16).unwrap();
         let pass = ctx.begin().unwrap();
-        if use_q8 {
+        // Linux's Q8 gate uses one 256-key reduction at this length.
+        // Compare the same attention reduction without the gate. Three
+        // independent 64-key softmaxes can round differently before gating.
+        #[cfg(target_os = "linux")]
+        let single = ctx.max_workgroup_invocations() >= 256;
+        #[cfg(not(target_os = "linux"))]
+        let single = false;
+        if use_q8 && single {
+            crate::kernels::attention::sdpa_decode(
+                &ctx,
+                &pass,
+                &q1,
+                k_q8,
+                v_q8,
+                &out_ref_o,
+                len,
+                scale,
+                Some((&partials, &stats)),
+            )
+            .unwrap();
+        } else if use_q8 {
             crate::kernels::attention::sdpa_decode_split64(
                 &ctx,
                 &pass,

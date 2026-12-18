@@ -7,15 +7,14 @@ use std::time::Instant;
 use anyhow::{Context as _, Result, ensure};
 use clap::Parser;
 use lily::engine::{
-    BatchRow, DecodeStateApi, Draw, LanguageModel, LoadOptions, RowsStepPhases,
-    RowsStepTiming, ScratchApi,
+    BatchRow, CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions,
+    RowsStepPhases, RowsStepTiming, ScratchApi,
 };
 use lily::kernels::attention::MAX_SEQ;
 use lily::kernels::sample::SamplingParams;
 use lily::metal::MetalContext;
 use lily::metal::profile::{self, PassProfile};
 use lily::metal::{EncodedPass, PendingPass, host_secs};
-use lily::qwen4exp::Qwen4ExpModel;
 use lily::serve::checkpoint_model_type;
 
 #[derive(Parser)]
@@ -63,7 +62,7 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     kernel_profile: bool,
     /// Sample every draw with the server's defaults for this checkpoint
-    /// (temperature 1.0, top-k 20, top-p 0.95) instead of drawing greedily;
+    /// (including generation_config.json) instead of drawing greedily;
     /// with `--drafts`, this measures draft acceptance under sampling.
     #[arg(long, default_value_t = false)]
     sample: bool,
@@ -245,19 +244,20 @@ fn run() -> Result<()> {
         tail_total(&cli, tail)?;
     }
     let _activity = lily::activity::Activity::begin("lily-bench");
-    let params =
-        if cli.sample { server_sampling(cli.seed) } else { SamplingParams::greedy() };
-    SAMPLER.set(params).expect("sampler set once");
-    match checkpoint_model_type(&cli.model)?.as_str() {
-        #[cfg(target_os = "linux")]
-        lily::mistral5::ARCH => bench::<lily::mistral5::Nano>(&cli),
-        "qwen4_exp" => bench::<Qwen4ExpModel>(&cli),
-        lily::glm53::config::ARCH => bench::<lily::glm53::Glm53Model>(&cli),
-        lily::qwen36::config::ARCH | lily::qwen36::config::ARCH_DENSE => {
-            bench::<lily::qwen36::Qwen36Model>(&cli)
+    let params = if cli.sample {
+        SamplingParams {
+            seed: cli.seed,
+            ..lily::serve::sampling_defaults(&cli.model, &Default::default())?
         }
-        other => anyhow::bail!("unsupported model_type {other:?}"),
-    }
+    } else {
+        SamplingParams::greedy()
+    };
+    SAMPLER.set(params).expect("sampler set once");
+    lily::dispatch_generation_model!(
+        checkpoint_model_type(&cli.model)?.as_str(),
+        |M| bench::<M>(&cli),
+        |other| anyhow::bail!("unsupported model_type {other:?}"),
+    )
 }
 
 /// The sampler every draw in this process uses, set once from the CLI.
@@ -265,17 +265,6 @@ static SAMPLER: OnceLock<SamplingParams> = OnceLock::new();
 
 fn sampler() -> &'static SamplingParams {
     SAMPLER.get().expect("sampler set before the model loads")
-}
-
-/// The server's defaults for the Qwen checkpoints (`generation_config.json`).
-const fn server_sampling(seed: u64) -> SamplingParams {
-    SamplingParams {
-        temperature: 1.0,
-        top_k: 20,
-        top_p: 0.95,
-        seed,
-        ..SamplingParams::greedy()
-    }
 }
 
 fn draw(step: usize) -> Draw<'static> {
@@ -398,21 +387,20 @@ fn submit_step<'a, M: LanguageModel>(
     state: &mut M::State,
     scratch: &M::Scratch,
     slot_in: usize,
-    slot_out: usize,
     step: usize,
 ) -> Result<PendingPass<'a>> {
     let token = scratch.next_token().view(slot_in, &[1])?.to_u32()?[0];
-    let encoded =
-        model.encode_decode_step(ctx, state, scratch, slot_in, slot_out, draw(step))?;
-    model.prepare_step_inputs(state, scratch, token)?;
-    let pending = encoded.commit()?;
-    state.advance(1);
-    Ok(pending)
+    lily::engine::submit_decode(model, ctx, state, scratch, slot_in, token, draw(step))
 }
 
-/// Stages step `index` (reading slot `index % 2`): committed and parked, or
-/// merely encoded, depending on the protocol.
-#[allow(clippy::type_complexity)]
+/// Models that submit intermediate work while encoding must wait for the
+/// previous draw before they can start the next step.
+enum NextStep<'a> {
+    Parked(PendingPass<'a>),
+    Encoded(EncodedPass<'a>),
+    Deferred(&'a MetalContext),
+}
+
 fn stage_next<'a, M: LanguageModel>(
     model: &M,
     ctx: &'a MetalContext,
@@ -420,26 +408,25 @@ fn stage_next<'a, M: LanguageModel>(
     scratch: &M::Scratch,
     index: usize,
     parking: bool,
-) -> Result<(Option<PendingPass<'a>>, Option<EncodedPass<'a>>)> {
+) -> Result<NextStep<'a>> {
     let draw = draw(index + 1);
-    if parking {
+    if model.uses_adaptive_decode() {
+        Ok(NextStep::Deferred(ctx))
+    } else if parking {
         let pass = model
             .encode_parked_step(ctx, state, scratch, index % 2, (index + 1) % 2, draw)?
             .commit()?;
         state.advance(1);
-        Ok((Some(pass), None))
+        Ok(NextStep::Parked(pass))
     } else {
-        Ok((
-            None,
-            Some(model.encode_decode_step(
-                ctx,
-                state,
-                scratch,
-                index % 2,
-                (index + 1) % 2,
-                draw,
-            )?),
-        ))
+        Ok(NextStep::Encoded(model.encode_decode_step(
+            ctx,
+            state,
+            scratch,
+            index % 2,
+            (index + 1) % 2,
+            draw,
+        )?))
     }
 }
 
@@ -450,27 +437,41 @@ fn deliver<'a, M: LanguageModel>(
     state: &mut M::State,
     scratch: &M::Scratch,
     index: usize,
-    parked: Option<PendingPass<'a>>,
-    encoded: Option<EncodedPass<'a>>,
+    staged: NextStep<'a>,
     prepare_secs: &mut Vec<f64>,
 ) -> Result<(u32, PendingPass<'a>)> {
     mark("deliver");
     let token = scratch.next_token().view(index % 2, &[1])?.to_u32()?[0];
-    let prepare_started = Instant::now();
-    model.prepare_step_inputs(state, scratch, token)?;
-    prepare_secs.push(prepare_started.elapsed().as_secs_f64());
-    mark("prepared");
-    let next = match (parked, encoded) {
-        (Some(pass), _) => {
+    let mut prepare = |state: &mut M::State| {
+        let started = Instant::now();
+        let ready = model.prepare_step_inputs(state, scratch, token);
+        prepare_secs.push(started.elapsed().as_secs_f64());
+        mark("prepared");
+        ready
+    };
+    let next = match staged {
+        NextStep::Deferred(ctx) => lily::engine::submit_decode(
+            model,
+            ctx,
+            state,
+            scratch,
+            index % 2,
+            token,
+            draw(index + 1),
+        )?,
+        NextStep::Parked(pass) => {
+            let ready = prepare(state);
+            // Release even on a staging error. Dropping the pass waits.
             model.release_parked(scratch)?;
+            ready?;
             pass
         }
-        (None, Some(encoded)) => {
+        NextStep::Encoded(encoded) => {
+            prepare(state)?;
             let pass = encoded.commit()?;
             state.advance(1);
             pass
         }
-        (None, None) => anyhow::bail!("no next step staged"),
     };
     mark("released");
     Ok((token, next))
@@ -510,13 +511,14 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
         &LoadOptions {
             mtp_drafts: cli.drafts,
             dflash2: cli.dflash2.clone(),
-            loop_sidecar: lily::qwen4exp::loop_sidecar::LoopSidecarOptions::from_cli_and_env(
-                cli.loop_sidecar.clone(),
-                cli.loop_passes,
-                cli.loop_adaptive,
-                None,
-                None,
-            )?,
+            loop_sidecar:
+                lily::qwen4exp::loop_sidecar::LoopSidecarOptions::from_cli_and_env(
+                    cli.loop_sidecar.clone(),
+                    cli.loop_passes,
+                    cli.loop_adaptive,
+                    None,
+                    None,
+                )?,
             memory_limit: lily::engine::memory_limit_bytes(
                 cli.memory_limit_gb,
                 cli.memory_gb,
@@ -526,6 +528,15 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
             ..LoadOptions::default()
         },
     )?;
+    let window = model.max_position_embeddings();
+    let needed = match cli.tail_len {
+        Some(tail) if cli.batch_rows.is_none() => tail_total(cli, tail)?,
+        _ => max_seq,
+    };
+    ensure!(
+        needed <= window,
+        "benchmark needs {needed} tokens, model supports {window}"
+    );
     if cli.ngram_preload {
         let started = Instant::now();
         let bytes = model.warm_storage(false)?;
@@ -549,10 +560,9 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
     let warm_prompt = warmup_tokens(cli, vocab, &prompt)?;
     let mut scratch = model.new_scratch_with_capacity(&ctx, max_seq)?;
 
-    // Warm the exact prompt shape and production cadence: one delivered decode
-    // step plus its async lookahead. This grows scratch and compiles every
-    // shape-specialized Metal pipeline before the measured state is created.
+    // Warm both draw slots. Each host read of a slot follows the GPU write.
     {
+        scratch.begin_request();
         let mut warm_state = model.new_state(&ctx, cli.prompt_len + 2)?;
         model.prefill(
             &ctx,
@@ -561,9 +571,9 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
             &warm_prompt,
             Some(draw(0)),
         )?;
-        let first = submit_step(&model, &ctx, &mut warm_state, &scratch, 0, 1, 1)?;
-        let lookahead = submit_step(&model, &ctx, &mut warm_state, &scratch, 1, 0, 2)?;
+        let first = submit_step(&model, &ctx, &mut warm_state, &scratch, 0, 1)?;
         first.wait()?;
+        let lookahead = submit_step(&model, &ctx, &mut warm_state, &scratch, 1, 2)?;
         lookahead.wait()?;
     }
     if ctx.profiling() {
@@ -572,6 +582,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
     }
 
     let mut state = model.new_state(&ctx, max_seq)?;
+    scratch.begin_request();
     let cache_before = model.expert_cache_stats();
     let prefill_start = Instant::now();
     model.prefill(&ctx, &mut state, &mut scratch, &prompt, Some(draw(0)))?;
@@ -583,7 +594,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
     // otherwise it is committed at that point.
     // Submit the first decode before token delivery and cadence timing.
     let parking = model.supports_parking();
-    let mut pending = submit_step(&model, &ctx, &mut state, &scratch, 0, 1, 1)?;
+    let mut pending = submit_step(&model, &ctx, &mut state, &scratch, 0, 1)?;
     let first_token_id = scratch.next_token().view(0, &[1])?.to_u32()?[0];
     let prefill_secs = prefill_start.elapsed().as_secs_f64();
     let decode_start = Instant::now();
@@ -628,8 +639,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
     for index in 1..cli.decode_steps {
         let levels_before = profile::levels();
         mark("stage");
-        let (parked, encoded) =
-            stage_next(&model, &ctx, &mut state, &scratch, index, parking)?;
+        let staged = stage_next(&model, &ctx, &mut state, &scratch, index, parking)?;
         mark("staged");
         if cli.gpu_timing && index == 1 {
             eprintln!("levels per step: {}", profile::levels() - levels_before);
@@ -641,15 +651,8 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
             None
         };
         let woke = if cli.gpu_timing { host_secs() } else { 0.0 };
-        let (token, next) = deliver(
-            &model,
-            &mut state,
-            &scratch,
-            index,
-            parked,
-            encoded,
-            &mut prepare_secs,
-        )?;
+        let (token, next) =
+            deliver(&model, &mut state, &scratch, index, staged, &mut prepare_secs)?;
         if cli.gpu_timing {
             host_marks.push((woke, host_secs()));
         }
@@ -664,7 +667,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
         pending = next;
     }
     // Stage the final lookahead inside the cadence timer, then drain it outside.
-    let (parked, encoded) =
+    let staged =
         stage_next(&model, &ctx, &mut state, &scratch, cli.decode_steps, parking)?;
     let completed = if cli.gpu_timing {
         Some(pending.wait_retain()?)
@@ -677,8 +680,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
         &mut state,
         &scratch,
         cli.decode_steps,
-        parked,
-        encoded,
+        staged,
         &mut prepare_secs,
     )?;
     token_ids.push(token);
@@ -732,7 +734,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
             "prompt": cli.prompt_text.as_ref().map_or("synthetic".to_string(), |p| p.display().to_string()),
             "prompt_kind": "u32_golden_ratio_hash_mod_vocab",
             "decode_steps": cli.decode_steps,
-            "decode_mode": if parking { "production_depth2_parked" } else { "production_depth2_concurrent" }, "sampling": if cli.sample { "server_defaults" } else { "greedy" }, "seed": cli.seed,
+            "decode_mode": if model.uses_adaptive_decode() { "production_serial" } else if parking { "production_depth2_parked" } else { "production_depth2_concurrent" }, "sampling": if cli.sample { "server_defaults" } else { "greedy" }, "seed": cli.seed,
             "gpu_timing_diagnostic": cli.gpu_timing,
             "kernel_profile_diagnostic": ctx.profiling(),
         },
@@ -836,6 +838,7 @@ fn bench_tail<M: LanguageModel>(
     let tokens = prompt_tokens_of(cli, vocab, total)?;
     let mut scratch = model.new_scratch_with_capacity(ctx, total + 1)?;
     let mut state = model.new_state(ctx, total + 1)?;
+    scratch.begin_request();
     let started = Instant::now();
     model.prefill(
         ctx,
@@ -904,6 +907,7 @@ fn bench_speculative<M: LanguageModel>(
     let mut run =
         |steps: usize, prompt: &[u32]| -> Result<(f64, f64, usize, usize, Vec<u32>)> {
             let mut state = model.new_state(ctx, max_seq)?;
+            scratch.begin_request();
             let cache_before = model.expert_cache_stats();
             let prefill_start = Instant::now();
             model.prefill(ctx, &mut state, &mut scratch, prompt, Some(draw(0)))?;
@@ -1030,6 +1034,7 @@ fn bench_batched<M: LanguageModel>(
     model: &M,
     rows: usize,
 ) -> Result<()> {
+    ensure!(model.max_batch_rows() > 0, "this load cannot batch GPU rows");
     ensure!(
         (1..=model.max_batch_rows()).contains(&rows),
         "--batch-rows takes 1 to {} for this model",
@@ -1047,9 +1052,18 @@ fn bench_batched<M: LanguageModel>(
             let started = Instant::now();
             let mut states = Vec::with_capacity(rows);
             let mut firsts = Vec::with_capacity(rows);
-            for prompt in &prompts {
+            for (slot, prompt) in prompts.iter().enumerate() {
+                scratch.begin_request();
                 let mut state = model.new_state(ctx, max_seq)?;
                 model.prefill(ctx, &mut state, scratch, prompt, Some(draw(0)))?;
+                if sampler().uses_penalties() {
+                    model.move_sampler_counts(
+                        ctx,
+                        scratch,
+                        CountsSlot::Engine,
+                        CountsSlot::Batch(slot),
+                    )?;
+                }
                 firsts.push(scratch.next_token().view(0, &[1])?.to_u32()?[0]);
                 states.push(state);
             }

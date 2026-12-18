@@ -378,3 +378,17 @@ fn the_draft_head_reads_the_widths_the_config_records() {
         }
     );
 }
+
+#[test]
+fn native_plan_streams_experts_when_ram_is_larger_than_the_gpu_heap() {
+    let ram = Some(128 * GB);
+    let limit = native_footprint_limit(ram, None, 61 * GB);
+    assert_eq!(limit, Some(61 * GB - super::super::model::GPU_WORKING_SET_HEADROOM));
+    let slots =
+        plan_expert_slots(limit.unwrap(), EXPERTS, OTHER, SLICES, NUM_EXPERTS, 0, 0)
+            .expect("experts exceed the GPU heap");
+    assert!(slots >= NUM_EXPERTS * 2 && slots < SLICES as usize);
+    assert_eq!(native_footprint_limit(ram, Some(40 * GB), 61 * GB), Some(40 * GB));
+    assert_eq!(native_footprint_limit(ram, None, 0), None);
+    assert_eq!(native_footprint_limit(ram, None, 128 * GB), None);
+}

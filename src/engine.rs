@@ -3,6 +3,7 @@
 //! scratch types; `serve::run` picks the implementation from the checkpoint's
 //! `model_type`.
 
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::Result;
@@ -56,6 +57,73 @@ impl Segment {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// One walk over the model's per-token stores serves both directions of
+/// the disk tier. A reader may have much less capacity than the writer.
+/// Only the retained rows need to fit in memory, while the tail must come
+/// from the original file geometry even for the very last region.
+pub struct PrefixVisitor<'a> {
+    target: PrefixTarget<'a>,
+}
+
+enum PrefixTarget<'a> {
+    Layout(&'a mut Vec<Segment>),
+    Read(&'a mut dyn Read),
+}
+
+impl PrefixVisitor<'_> {
+    /// Visit `rows` contiguous rows of `width` elements starting at row
+    /// `first` in the local tensor. The file has another `skip` rows of
+    /// this region before the next head or store.
+    pub fn rows(
+        &mut self,
+        store: &Tensor,
+        first: usize,
+        rows: usize,
+        skip: usize,
+        width: usize,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            width > 0
+                && first
+                    .checked_add(rows)
+                    .is_some_and(|end| end <= store.numel() / width),
+            "prefix region exceeds its tensor"
+        );
+        let view = store.view(first * width, &[rows, width])?;
+        match &mut self.target {
+            PrefixTarget::Layout(out) => {
+                anyhow::ensure!(skip == 0, "a prefix writer cannot skip rows");
+                out.push(Segment::tensor(&view));
+            }
+            PrefixTarget::Read(r) => {
+                view.fill_from(*r)?;
+                if skip != 0 {
+                    let tail = skip
+                        .checked_mul(width)
+                        .and_then(|n| n.checked_mul(store.dtype().size()))
+                        .ok_or_else(|| anyhow::anyhow!("prefix tail size overflow"))?
+                        as u64;
+                    let skipped =
+                        std::io::copy(&mut r.take(tail), &mut std::io::sink())?;
+                    anyhow::ensure!(
+                        skipped == tail,
+                        "prefix file ends {} bytes early",
+                        tail - skipped
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A length mismatch can shift every region after the first wrong one.
+/// Check the end of a complete file, including a partial prefix's last skip.
+pub(crate) fn expect_layout_end(r: &mut dyn Read, kind: &str) -> Result<()> {
+    anyhow::ensure!(r.read(&mut [0])? == 0, "{kind} layout holds bytes past its end");
+    Ok(())
 }
 
 /// Bytes a layout writes, total.
@@ -242,12 +310,28 @@ pub trait DecodeStateApi: Sized {
         tokens: usize,
     ) -> Result<()>;
 
+    /// Visit each per-token store in persistence order, using `tokens` for
+    /// local rows and `written` for the file's rows. Writers pass equal
+    /// counts. The GPU must be idle on the state's buffers.
+    fn visit_prefix(
+        &self,
+        tokens: usize,
+        written: usize,
+        visitor: &mut PrefixVisitor<'_>,
+    ) -> Result<()> {
+        let _ = (tokens, written, visitor);
+        anyhow::bail!("this model does not persist sessions")
+    }
+
     /// The first `tokens` entries of every per-token cache as a layout, in
-    /// the order [`Self::read_prefix`] expects; the host ranges point into
+    /// the order [`Self::read_prefix`] expects. The host ranges point into
     /// this state's buffers.
     fn prefix_layout(&self, tokens: usize) -> Result<Vec<Segment>> {
-        let _ = tokens;
-        anyhow::bail!("this model does not persist sessions")
+        anyhow::ensure!(tokens <= self.pos(), "prefix exceeds live state");
+        let mut out = Vec::new();
+        let mut visitor = PrefixVisitor { target: PrefixTarget::Layout(&mut out) };
+        self.visit_prefix(tokens, tokens, &mut visitor)?;
+        Ok(out)
     }
 
     /// The recurrent state at the current position as a layout, exactly the
@@ -280,8 +364,14 @@ pub trait DecodeStateApi: Sized {
         tokens: usize,
         r: &mut dyn std::io::Read,
     ) -> Result<()> {
-        let _ = (ctx, written, tokens, r);
-        anyhow::bail!("this model does not persist sessions")
+        anyhow::ensure!(
+            tokens <= written,
+            "prefix of {tokens} tokens from a layout of {written}"
+        );
+        self.ensure_capacity(ctx, tokens)?;
+        let mut visitor = PrefixVisitor { target: PrefixTarget::Read(r) };
+        self.visit_prefix(tokens, written, &mut visitor)?;
+        expect_layout_end(r, "prefix")
     }
 }
 
@@ -434,6 +524,40 @@ pub struct Draw<'p> {
     pub params: &'p SamplingParams,
     /// Index of this draw within the request (the RNG counter).
     pub step: usize,
+}
+
+/// Submit a step with a known input in one of the two draw slots. The
+/// caller has waited for the previous draw. Tools that do not encode ahead
+/// must still run adaptive multi-pass models with the server's protocol.
+pub fn submit_decode<'a, M: LanguageModel>(
+    model: &M,
+    ctx: &'a MetalContext,
+    state: &mut M::State,
+    scratch: &M::Scratch,
+    slot: usize,
+    token: u32,
+    draw: Draw<'_>,
+) -> Result<PendingPass<'a>> {
+    anyhow::ensure!(slot < 2, "invalid draw slot {slot}");
+    if model.uses_adaptive_decode()
+        && let Some(pass) = model.run_adaptive_decode_step(
+            ctx,
+            state,
+            scratch,
+            slot,
+            1 - slot,
+            token,
+            draw,
+        )?
+    {
+        return Ok(pass);
+    }
+    let encoded =
+        model.encode_decode_step(ctx, state, scratch, slot, 1 - slot, draw)?;
+    model.prepare_step_inputs(state, scratch, token)?;
+    let pending = encoded.commit()?;
+    state.advance(1);
+    Ok(pending)
 }
 
 /// Where the wall time of one batched decode step went
@@ -643,6 +767,14 @@ pub enum CountsSlot {
 }
 
 pub trait LanguageModel: Sized {
+    /// Whether the load reserved one session alongside a streaming expert
+    /// slab and requires q8 KV, serial requests, no automatic weight pinning
+    /// and no disk write-ahead. Other models can stream experts and report
+    /// cache statistics while fitting their sessions independently.
+    fn uses_single_session_expert_plan(&self) -> bool {
+        false
+    }
+
     /// The expert cache's counters, when the model serves its experts from
     /// one (`LoadOptions::expert_slots`).
     fn expert_cache_stats(&self) -> Option<crate::qwen4exp::ExpertCacheStats> {
@@ -1013,8 +1145,26 @@ pub trait LanguageModel: Sized {
 
     // --- batched decode across sessions (`--max-batch`) -------------------
 
-    /// Rows [`Self::decode_rows`] takes at once; `0` when the model cannot
-    /// batch sessions (the server then serves one request at a time).
+    /// Prepares isolated sampler slots for time-sliced single-session decode
+    /// and returns the GPU bytes to reserve per active session, including
+    /// cache growth and checkpoints. The server measures scratch after this
+    /// call. A rotating model must be able to resume on shared scratch after
+    /// a plain token or a complete verifier step, including any proposals
+    /// already drawn for the next step. `None` keeps this scheduling mode off.
+    fn prepare_session_rr(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Self::Scratch,
+        slots: usize,
+        max_seq: usize,
+        checkpoints: usize,
+    ) -> Result<Option<usize>> {
+        let _ = (ctx, scratch, slots, max_seq, checkpoints);
+        Ok(None)
+    }
+
+    /// Rows [`Self::decode_rows`] takes in one GPU pass. Time-sliced
+    /// sessions alone do not confer this capability.
     fn max_batch_rows(&self) -> usize {
         0
     }
@@ -1123,8 +1273,10 @@ pub trait LanguageModel: Sized {
         anyhow::bail!("this model cannot park batched decode steps")
     }
 
-    /// Copies a request's penalty counts from one sampler to another (a
-    /// request entering or leaving a batch). The GPU must be idle on both.
+    /// Transfers a request's penalty counts between its slot and the engine.
+    /// Rotating models also transfer the distributions of pending proposals
+    /// so the next verify step uses the original draft probabilities.
+    /// The source is free for reuse. The GPU must be idle on both.
     fn move_sampler_counts(
         &self,
         ctx: &MetalContext,
@@ -1294,4 +1446,4 @@ pub trait LanguageModel: Sized {
 
 #[cfg(test)]
 #[path = "../tests/unit/engine.rs"]
-mod tests;
+pub(crate) mod tests;

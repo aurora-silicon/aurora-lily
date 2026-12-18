@@ -149,6 +149,16 @@ for the last positions. The n-gram table is gathered lazily from the shards.
     --tokens tools/reference/goldens/l4_capital_tokens.json --out golden.json
 ```
 
+## Generation tools
+
+`lily-probe` and `lily-bench` select the same generation backend as the
+server for a checkpoint. The probe records greedy logits and can replay
+a token sequence with `--follow`. The benchmark is greedy by default.
+`--sample --seed N` uses the server's checkpoint defaults, including
+`generation_config.json` when present. Warmup and measurement start with
+separate penalty histories. `--batch-rows` measures a shared GPU decode
+step and requires that capability on the loaded model.
+
 ## reference/compare.py
 
 Compares a `lily-probe` record with a golden on the same token sequence

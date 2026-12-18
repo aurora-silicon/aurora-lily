@@ -161,8 +161,13 @@ Things this driver and compiler do that a plain translation trips over:
   threadgroup size it is dispatched with. Unrolling a loop over a body with a
   dozen format branches makes megabytes of SPIR-V; keep unrolled bodies small
   and leave rare paths in loops.
-- **Cooperative matrices** are 16x16x16 with `bfloat16_t` operands and a
-  `float` accumulator, one per subgroup (matmul.glsl); `coopMatLoad` takes a
+- **Cooperative matrices.** Use `ctx.matrix_units()` before selecting kernels
+  that index 16x16x16 registers directly (`matmul.glsl`). A driver can expose
+  the shape through four 8x8 tiles whose lane layout differs. The startup
+  probe verifies the layout and the module loader enforces it for named
+  dispatches too. On `ctx.matrix8_bf16()` devices the dense and grouped Q4
+  kernels in `gemm_m8.comp` instead use 8x8x8 products with cooperative loads
+  and stores. Both paths accumulate BF16 products in F32. `coopMatLoad` takes a
   `bfloat16_t` array (a buffer reference's `.v` or a `shared` array), an
   element offset and a stride. Arrays of matrices and `acc[i]` element access
   work. Subgroup-scope matrices need the whole subgroup in uniform control

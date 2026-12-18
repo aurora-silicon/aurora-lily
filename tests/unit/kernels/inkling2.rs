@@ -858,6 +858,77 @@ fn mix_fused_2304_router_128_and_q8_moe_match_cpu() {
     assert_close(&g_out.to_f32().unwrap(), &expected, 1e-3, 1e-3);
 }
 
+/// Adding rejected tokens to the same expert tile must not change an earlier
+/// row. Compare each specialization with the full tile and each projection
+/// with an independent CPU dot product. Separate inputs isolate down rounding.
+#[test]
+fn q8_expert_prefix_is_bit_exact_across_tile_counts() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x2139);
+    let (h, ff) = (576, 288);
+    let ty = GgmlType::Q8_0;
+    let mut weights = |n, k| {
+        let raw = random_moe_m8_blocks(&mut rng, ty, n * k);
+        let mut cpu = vec![0.0; n * k];
+        dequantize(ty, &raw, &mut cpu).unwrap();
+        (QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap(), cpu)
+    };
+    let (gu, gu_cpu) = weights(2 * ff, h);
+    let (down, down_cpu) = weights(h, ff);
+    let x = f32s(&mut rng, 8 * h, -0.125, 0.125);
+    let mid = f32s(&mut rng, 8 * ff, -0.125, 0.125);
+    let tx = Tensor::from_f32(&ctx, &x, &[8, h]).unwrap();
+    let tm = Tensor::from_f32(&ctx, &mid, &[8, ff]).unwrap();
+    let uints = |data: &[u32]| {
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(data), &[data.len()], DType::U32)
+            .unwrap()
+    };
+    let sorted = uints(&[0, 1, 2, 3, 4, 5, 6, 7]);
+    let num = uints(&[1]);
+    let project = |count: usize| {
+        let tile = uints(&[0, 0, count as u32, 0]);
+        let gate = Tensor::zeros(&ctx, &[count, ff], DType::F32).unwrap();
+        let out = Tensor::zeros(&ctx, &[count, h], DType::F32).unwrap();
+        run(&ctx, |p| {
+            moe_gu_m4(
+                &ctx, p, &tx, &gu, &sorted, &tile, &num, None, &gate, 1, ff, 1, 4.0,
+                25.0,
+            )
+            .unwrap();
+            moe_down_m4(&ctx, p, &tm, &down, &sorted, &tile, &num, &out, 1, h).unwrap();
+        });
+        (gate.to_f32().unwrap(), out.to_f32().unwrap())
+    };
+    let (gates, outs) = project(8);
+    let dot = |w: &[f32], row: usize, x: &[f32]| -> f32 {
+        w[row * x.len()..][..x.len()].iter().zip(x).map(|(a, b)| a * b).sum()
+    };
+    for r in 0..8 {
+        let xr = &x[r * h..][..h];
+        let mr = &mid[r * ff..][..ff];
+        let gate: Vec<_> = (0..ff)
+            .map(|j| {
+                cref::situ(dot(&gu_cpu, j, xr), dot(&gu_cpu, ff + j, xr), 4.0, 25.0)
+            })
+            .collect();
+        let out: Vec<_> = (0..h).map(|j| dot(&down_cpu, j, mr)).collect();
+        assert_close(&gates[r * ff..][..ff], &gate, 2e-4, 2e-4);
+        assert_close(&outs[r * h..][..h], &out, 2e-4, 2e-4);
+    }
+    for count in 1..8 {
+        let (g, o) = project(count);
+        for (name, got, full) in [("gate/up", g, &gates), ("down", o, &outs)] {
+            for (i, (&a, &b)) in got.iter().zip(full).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{name}, {count} rows, element {i}: {a} vs {b}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn attention_mu_matches_cpu_swa_and_global() {
     let ctx = ctx();

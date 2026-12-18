@@ -621,7 +621,12 @@ impl VisionTower {
 
             let m = chunk_patches;
             sc.ensure_capacity(ctx, cfg, m, chunk_soft)?;
-            sc.ensure_i8_scratch(ctx, self, m)?;
+            // Keep small images on their standalone precision when
+            // batching them crosses the INT8 activation threshold.
+            let allow_i8 = m > 32 && inputs[idx..end].iter().any(|v| v.n_patches > 32);
+            if allow_i8 {
+                sc.ensure_i8_scratch(ctx, self, m)?;
+            }
 
             let need_f32_fallback = !mu
                 || k::needs_f32(&self.patch_proj, m, mu)
@@ -724,7 +729,7 @@ impl VisionTower {
             };
             let patches_bf16 = sc.patches_bf16.view(0, &[m * patch_dim])?;
             let x_view = sc.x.view(0, &[m * h])?;
-            let i8_sc = sc.i8_scratch.as_ref().filter(|_| m > 32);
+            let i8_sc = sc.i8_scratch.as_ref().filter(|_| allow_i8);
             k::proj_sets_i8(
                 ctx,
                 &pass,
@@ -1294,7 +1299,9 @@ impl VisionTower {
                 )?;
                 pass.memory_barrier()?;
             }
-            let mm_i8_sc = sc.i8_scratch.as_ref().filter(|_| chunk_soft > 32);
+            let mm_i8_sc = sc.i8_scratch.as_ref().filter(|_| {
+                chunk_soft > 32 && inputs[idx..end].iter().any(|v| v.soft_tokens > 32)
+            });
             k::proj_sets_i8(
                 ctx,
                 &pass,

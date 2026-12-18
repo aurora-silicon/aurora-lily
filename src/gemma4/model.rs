@@ -17,6 +17,7 @@ use crate::gguf::Gguf;
 use crate::glm53::model::Mapped;
 use crate::kernels::gemma4::{self as g4, AttnShape};
 use crate::kernels::glm53::{self as k, QWeight};
+use crate::kernels::projection::{gemv_chunks, row_chunks};
 use crate::kernels::sample::{SamplerScratch, SamplingParams};
 use crate::metal::{Buffer, ComputePass, MetalContext};
 use crate::tensor::{DType, Tensor};
@@ -41,15 +42,6 @@ pub(crate) fn wide_verify_ok(
     recommended_working_set: u64,
 ) -> bool {
     memory_limit.is_none() && recommended_working_set >= WIDE_VERIFY_MIN_RAM
-}
-
-/// Splits `total` rows into `(offset, len)` chunks of at most `max_chunk` rows
-/// so wide verify passes (`m = 1..=16`) execute bit-exact GEMVs matching
-/// single-row summation order.
-pub(crate) fn row_chunks(total: usize, max_chunk: usize) -> Vec<(usize, usize)> {
-    debug_assert!(max_chunk > 0);
-    let step = max_chunk.max(1);
-    (0..total).step_by(step).map(|c0| (c0, (total - c0).min(step))).collect()
 }
 
 /// The most rows a prompt run takes ([`Gemma4Model::prefill_rows`]: fewer
@@ -1166,39 +1158,32 @@ impl Gemma4Model {
                 pass.memory_barrier()?;
             }
             let ds_stride = cols / 16;
-            for (c0, rows) in row_chunks(m, k::GEMV_MAX_ROWS_WIDE) {
-                let xq8 = sc.xq8.view(c0 * cols, &[rows * cols])?;
-                let xds = sc.xds.view(c0 * ds_stride, &[rows * ds_stride])?;
-                for group in sets.chunks(4) {
-                    let ys: Vec<(&QWeight, Tensor)> = group
-                        .iter()
-                        .map(|&(w, y)| Ok((w, y.view(c0 * w.rows, &[rows * w.rows])?)))
-                        .collect::<Result<_>>()?;
-                    let refs: Vec<(&QWeight, &Tensor)> =
-                        ys.iter().map(|(w, y)| (*w, y)).collect();
-                    g4::gemv_q5_k_q8x(ctx, pass, &refs, &xq8, &xds, rows)?;
-                }
-            }
-            return Ok(());
+            return gemv_chunks(
+                sets,
+                &sc.xq8,
+                m,
+                k::GEMV_MAX_ROWS_WIDE,
+                |outputs, xq8, off, rows| {
+                    let xds = sc.xds.view(off * ds_stride, &[rows * ds_stride])?;
+                    for group in outputs.chunks(4) {
+                        g4::gemv_q5_k_q8x(ctx, pass, group, xq8, &xds, rows)?;
+                    }
+                    Ok(())
+                },
+            );
         }
         let mut left: Vec<(&QWeight, &Tensor)> = sets.to_vec();
         while let Some(&(w0, _)) = left.first() {
             let (same, rest): (Vec<_>, Vec<_>) = left.iter().partition(|(w, _)| {
                 w.ty == w0.ty && w.cols == w0.cols && w.row_bytes == w0.row_bytes
             });
-            let chunk = k::gemv_max_rows(w0.ty);
-            for (c0, rows) in row_chunks(m, chunk) {
-                let xv = x.view(c0 * w0.cols, &[rows * w0.cols])?;
-                for group in same.chunks(4) {
-                    let ys: Vec<(&QWeight, Tensor)> = group
-                        .iter()
-                        .map(|&(w, y)| Ok((w, y.view(c0 * w.rows, &[rows * w.rows])?)))
-                        .collect::<Result<_>>()?;
-                    let refs: Vec<(&QWeight, &Tensor)> =
-                        ys.iter().map(|(w, y)| (*w, y)).collect();
-                    k::gemv_sets(ctx, pass, &refs, &xv, rows)?;
+            let limit = k::gemv_max_rows(w0.ty);
+            gemv_chunks(&same, x, m, limit, |outputs, xv, _, rows| {
+                for group in outputs.chunks(4) {
+                    k::gemv_sets(ctx, pass, group, xv, rows)?;
                 }
-            }
+                Ok(())
+            })?;
             left = rest;
         }
         Ok(())

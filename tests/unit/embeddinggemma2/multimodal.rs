@@ -258,8 +258,20 @@ struct CpuAudioLayer {
     c_ffn_down_1: ClipClamp,
 }
 
+type AudioMatmul = fn(&[f32], &[f32], usize, usize, usize) -> Vec<f32>;
+
+// All projections in this short audio fixture take BF16 matrix operands on
+// matrix units. Round the activations and the dequantized Q8_0 weights at each
+// projection boundary, keeping accumulation and the Conformer residuals in F32.
+fn matmul_bf16(w: &[f32], x: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+    let round =
+        |v: &[f32]| v.iter().map(|&f| bf16::from_f32(f).to_f32()).collect::<Vec<_>>();
+    matmul(&round(w), &round(x), m, k, n)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cpu_audio_ffn(
+    matmul: AudioMatmul,
     x: &mut [f32],
     m: usize,
     h: usize,
@@ -306,6 +318,7 @@ fn cpu_audio_ffn(
 
 #[allow(clippy::too_many_arguments)]
 fn cpu_audio_encode(
+    matmul: AudioMatmul,
     cfg: &AudioConfig,
     conv0_w: &[f32],
     conv0_nw: &[f32],
@@ -361,6 +374,7 @@ fn cpu_audio_encode(
 
     for l in layers {
         cpu_audio_ffn(
+            matmul,
             &mut x,
             m,
             h,
@@ -460,6 +474,7 @@ fn cpu_audio_encode(
         }
 
         cpu_audio_ffn(
+            matmul,
             &mut x,
             m,
             h,
@@ -1004,19 +1019,24 @@ fn multimodal_vision_audio_video_and_text_end_to_end_matches_cpu() {
         &v_mm_cpu,
         &[&img0, &img1, &vid_f0, &vid_f1],
     );
-    let cpu_aud = cpu_audio_encode(
-        &acfg,
-        &c_c0w,
-        &c_c0n,
-        &c_c1w,
-        &c_c1n,
-        &c_ain,
-        &a_cpu_layers,
-        &c_aout,
-        &c_aob,
-        &c_amm,
-        &audio_chunk,
-    );
+    let audio_reference = |project: AudioMatmul| {
+        cpu_audio_encode(
+            project,
+            &acfg,
+            &c_c0w,
+            &c_c0n,
+            &c_c1w,
+            &c_c1n,
+            &c_ain,
+            &a_cpu_layers,
+            &c_aout,
+            &c_aob,
+            &c_amm,
+            &audio_chunk,
+        )
+    };
+    // Keep the full-precision reference for cosine and end-to-end fidelity.
+    let cpu_aud = audio_reference(matmul);
 
     // Verify VisionTower and AudioTower independently before backbone assembly.
     let mmproj_ref = model.mmproj.as_ref().unwrap();
@@ -1039,7 +1059,11 @@ fn multimodal_vision_audio_video_and_text_end_to_end_matches_cpu() {
         / (gpu_aud.iter().map(|v| v * v).sum::<f32>().sqrt()
             * cpu_aud.iter().map(|v| v * v).sum::<f32>().sqrt());
     assert!(aud_cos > 0.999, "direct AudioTower cosine {aud_cos}");
-    assert_close(&gpu_aud, &cpu_aud, 1.5e-1, 1.5e-1);
+    if ctx.matrix_units() {
+        assert_close(&gpu_aud, &audio_reference(matmul_bf16), 1.5e-1, 1.5e-1);
+    } else {
+        assert_close(&gpu_aud, &cpu_aud, 1.5e-1, 1.5e-1);
+    }
 
     let mmt = tok.mm_tokens();
     let h = tcfg.hidden;

@@ -430,7 +430,9 @@ pub(crate) fn project_mat(
         }
     }
     #[cfg(target_os = "linux")]
-    if let Some(tile) = quant::fused_route(a, w, c) {
+    if ctx.matrix_units()
+        && let Some(tile) = quant::fused_route(a, w, c)
+    {
         return quant::gemm_quant_fused_nt(ctx, pass, a, w, c, tile);
     }
     quant::gemm_quant_bf16_nt(ctx, pass, a, w, c, scratch)

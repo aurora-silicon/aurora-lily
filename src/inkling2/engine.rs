@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 
 use super::model::{
     Inkling2Model, Inkling2State, MAX_SEQ, Scratch, capacity_cap, check_tokens,
@@ -16,6 +16,10 @@ use crate::kernels::sample::{
     SamplingParams, sample_f32, sample_f32_dyn, sample_spec_f32,
 };
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
+use crate::qwen4exp::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
+use crate::qwen4exp::expert_cache::{
+    ExpertCache, ExpertCacheBuilder, ExpertCacheStats,
+};
 use crate::tensor::{DType, Tensor};
 
 /// Public alias for server wiring.
@@ -332,6 +336,91 @@ impl Inkling2Model {
         );
         Ok(max_toks)
     }
+
+    fn prefill_chunks(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Inkling2State,
+        scratch: &mut Scratch,
+        tokens: &[u32],
+        draw: Option<Draw<'_>>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        check_tokens(tokens, self.cfg.vocab_unpadded)?;
+        state.ensure_capacity(ctx, state.pos + tokens.len())?;
+        let chunk_max = scratch.max_rows;
+        let mut off = 0;
+        while off < tokens.len() {
+            // The previous chunk has also reached both draft contexts, so the
+            // caller can resume at this boundary without replaying any rows.
+            if stop() {
+                return Ok(off);
+            }
+            let chunk = (tokens.len() - off).min(chunk_max);
+            let is_last = off + chunk == tokens.len();
+            scratch.stage_tokens(&tokens[off..off + chunk])?;
+            let has_ds = self.dspark.is_some();
+            let df_aux =
+                scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_prefill, 0usize, chunk));
+            self.forward_rows_prefill_with_aux(
+                ctx,
+                state,
+                scratch,
+                chunk,
+                false,
+                is_last && draw.is_some(),
+                has_ds,
+                df_aux,
+            )?;
+            if let (Some(df), Some(dst), Some(dsc)) =
+                (&self.dflash2, &state.dflash2, &scratch.dflash2)
+            {
+                let cp = ctx.begin_concurrent()?;
+                df.materialize_ctx(
+                    ctx,
+                    &cp,
+                    dst,
+                    dsc,
+                    &dsc.aux_prefill,
+                    chunk,
+                    crate::kernels::Arg::Const(chunk),
+                    state.pos,
+                    0,
+                    &scratch.dflash2_dequant,
+                )?;
+                cp.commit_wait()?;
+            }
+            if let (Some(ds), Some(ds_state), Some(cap_buf)) =
+                (&self.dspark, &mut state.dspark, &scratch.dspark_cap)
+            {
+                ds.inject_gpu(
+                    ctx,
+                    ds_state,
+                    cap_buf,
+                    scratch.max_rows,
+                    chunk,
+                    state.pos,
+                )?;
+            }
+            state.pos += chunk;
+            off += chunk;
+        }
+        if let Some(d) = draw {
+            let cp = ctx.begin_concurrent()?;
+            let out = scratch.next_token.view(0, &[1])?;
+            sample_f32(
+                ctx,
+                &cp,
+                &scratch.logits,
+                &scratch.sampler,
+                d.params,
+                d.step,
+                &out,
+            )?;
+            cp.commit_wait()?;
+        }
+        Ok(off)
+    }
 }
 
 impl LanguageModel for Inkling2Model {
@@ -340,51 +429,25 @@ impl LanguageModel for Inkling2Model {
 
     const MODEL_ID: &'static str = "inkling-2-mini";
 
+    fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
+        self.expert_cache.as_ref().map(|cache| cache.link().stats())
+    }
+
+    fn expert_cache_slots(&self) -> Option<usize> {
+        self.expert_cache.as_ref().map(ExpertCache::n_slots)
+    }
+
     fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
-        let explicit_slots = std::env::var("LILY_EXPERT_SLOTS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .or(options.expert_slots);
+        let explicit_slots = plan::explicit_slots(options);
         let checkpoints = options.session_checkpoints.unwrap_or(
             crate::serve::CHECKPOINTS_PER_SESSION
                 + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
         );
 
-        // Derive an automatic memory limit when `--memory-limit-gb` is omitted
-        // and the GGUF file won't fit comfortably in live available RAM / GPU
-        // working set (matching `qwen4exp`), and cap explicit limits on Linux
-        // to the GPU heap working set.
-        let effective_limit = if !path.is_dir() {
-            let working_set = ctx.recommended_working_set() as u64;
-            options
-                .memory_limit
-                .map(|requested| {
-                    #[cfg(target_os = "linux")]
-                    {
-                        crate::qwen4exp::model::cap_limit_to_working_set(
-                            requested,
-                            working_set,
-                        )
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        requested
-                    }
-                })
-                .or_else(|| {
-                    let file_bytes = std::fs::metadata(path).ok()?.len();
-                    crate::qwen4exp::model::auto_gguf_memory_limit(
-                        file_bytes,
-                        crate::qwen4exp::weights::physical_memory(),
-                        crate::qwen4exp::weights::available_memory(),
-                        working_set,
-                        crate::qwen4exp::weights::aurora_gpu_budget(ctx),
-                        false,
-                    )
-                })
-        } else {
+        let effective_limit = if path.is_dir() {
             options.memory_limit
+        } else {
+            plan::memory_limit(ctx, path, options.memory_limit, None)
         };
         if options.memory_limit.is_none()
             && let Some(limit) = effective_limit
@@ -633,158 +696,51 @@ impl LanguageModel for Inkling2Model {
         }
 
         if let Some(store) = stream_store {
-            if crate::qwen4exp::expert_store::GgufExpertStore::resolve_nocache(
-                model.memory_limit,
-            ) {
-                store.set_nocache(true)?;
-            }
-            let bucket_slots = if let Some(n) = explicit_slots {
-                store.split_slots_for_total(n)?
-            } else {
-                let limit = model
-                    .memory_limit
-                    .context("streaming without --expert-slots requires a memory limit")?;
-                let used = (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
-                let probe_scratch = |m: &Inkling2Model, rows: usize| -> Result<u64> {
-                    let before_sc = ctx.current_allocated();
-                    let probe_sc = m.new_scratch(ctx, rows)?;
-                    let est = ctx.current_allocated().saturating_sub(before_sc) as u64;
-                    drop(probe_sc);
-                    Ok(est)
-                };
-                let full_rows = model.prefill_rows;
-                let half_rows = (full_rows / 2).max(256);
-                let scratch_full = probe_scratch(&model, full_rows)?;
-                let scratch_half = if half_rows < full_rows {
-                    probe_scratch(&model, half_rows)?
-                } else {
-                    scratch_full
-                };
-                let target_ctx = options
-                    .session_context
-                    .map_or(8192, |s| s.max_seq)
-                    .clamp(4096, 16384);
-                let session_for = |ctx_len: usize| -> u64 {
-                    model.session_peak(capacity_cap(ctx_len), checkpoints)
-                };
-                let fixed_for = |scratch_est: u64, ctx_len: usize| -> u64 {
-                    used.saturating_add(scratch_est)
-                        .saturating_add(session_for(ctx_len))
-                };
-                let budget_full = limit.saturating_sub(fixed_for(scratch_full, target_ctx));
-                let budget_half = limit.saturating_sub(fixed_for(scratch_half, target_ctx));
-                let slab_budget = if budget_full >= store.min_slab_bytes() {
-                    budget_full
-                } else if budget_half >= store.min_slab_bytes() {
-                    budget_half
-                } else {
-                    limit.saturating_sub(fixed_for(scratch_half, 4096))
-                };
-                store.split_slots_for_budget(slab_budget)?
+            let resident =
+                (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
+            let slab = SlabPlan {
+                explicit_slots,
+                limit: model.memory_limit,
+                resident,
+                full_rows: model.prefill_rows,
+                max_seq: options.session_context.map(|s| s.max_seq),
             };
-            let slab_bytes: u64 = bucket_slots
-                .iter()
-                .zip(store.buckets())
-                .map(|(&s, b)| s as u64 * b.slice_bytes() as u64)
-                .sum();
-            let total_slots: usize = bucket_slots.iter().sum();
-            let total_exps = store.layers() * store.experts();
-            let usage_out = std::env::var_os("LILY_EXPERT_USAGE_OUT")
-                .map(std::path::PathBuf::from)
-                .or_else(|| options.expert_usage_out.clone());
-            let usage_env =
-                std::env::var_os("LILY_EXPERT_USAGE").map(std::path::PathBuf::from);
-            let (usage_path, usage_explicit) = match usage_env
-                .or_else(|| options.expert_usage.clone())
-            {
-                Some(p) => (Some(p), true),
-                None => (
-                    usage_out.clone().filter(|p| p.exists()).or_else(|| {
-                        let next_to_it = path.parent()?.join("expert-usage.json");
-                        next_to_it.exists().then_some(next_to_it)
-                    }),
-                    false,
-                ),
-            };
-            let ranking = match &usage_path {
-                Some(p) => {
-                    let loaded = crate::qwen4exp::expert_store::UsageRanking::load(p)?;
-                    if loaded.layers == model.cfg.n_phys
-                        && loaded.experts == model.cfg.n_expert
-                    {
-                        loaded
-                    } else if usage_explicit {
-                        anyhow::bail!(
-                            "expert usage {} ({} layers, {} experts) does not match inkling2 ({} physical layers, {} experts)",
-                            p.display(),
-                            loaded.layers,
-                            loaded.experts,
-                            model.cfg.n_phys,
-                            model.cfg.n_expert
-                        );
-                    } else {
-                        crate::qwen4exp::expert_store::UsageRanking::uniform(
-                            model.cfg.n_phys,
-                            model.cfg.n_expert,
-                        )
-                    }
-                }
-                None => crate::qwen4exp::expert_store::UsageRanking::uniform(
-                    model.cfg.n_phys,
-                    model.cfg.n_expert,
-                ),
-            };
-            let adapt = std::env::var("LILY_EXPERT_ADAPT").map_or(true, |v| v != "0");
-            let half_life = std::env::var("LILY_EXPERT_HALF_LIFE")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(crate::qwen4exp::expert_store::LiveUsage::HALF_LIFE_TOKENS);
-            let lru_share = std::env::var("LILY_EXPERT_LRU_SHARE")
-                .ok()
-                .and_then(|v| v.parse::<f64>().ok());
-            let mut cache =
-                crate::qwen4exp::expert_cache::ExpertCache::new_gguf(
-                    ctx,
-                    &store,
-                    &bucket_slots,
-                )?;
-            cache.fill_and_serve_gguf(
-                store,
-                &ranking,
-                model.cfg.n_expert_used,
-                lru_share,
-                half_life,
-                adapt,
-                usage_out,
+            let slots = slab.slots(
+                &store,
+                &mut model,
+                |m, rows| {
+                    plan::scratch_bytes(ctx, ctx.current_allocated(), || {
+                        m.new_scratch(ctx, rows)
+                    })
+                },
+                |m, tokens| m.session_peak(capacity_cap(tokens), checkpoints),
             )?;
-            eprintln!(
-                "inkling2 expert cache: {total_slots}/{total_exps} physical slots ({:.1}% resident, {:.2} GiB slab)",
-                100.0 * total_slots as f64 / total_exps.max(1) as f64,
-                slab_bytes as f64 / (1u64 << 30) as f64,
-            );
+            let cache = ExpertCacheBuilder::from_options(path, options).build_fused(
+                ctx,
+                store,
+                model.memory_limit,
+                model.cfg.n_expert_used,
+                &slots,
+                "inkling2",
+            )?;
             model.attach_expert_cache(cache)?;
         }
 
         // Fit prompt chunk size and max context under `--memory-limit-gb`,
         // accounting for both Vulkan allocations and non-Vulkan ANE kernel RAM.
         if let Some(limit) = model.memory_limit {
-            let checkpoints = options.session_checkpoints.unwrap_or(
-                crate::serve::CHECKPOINTS_PER_SESSION
-                    + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
-            );
             let start_rows = model.prefill_rows;
             let fit_for_model = |m: &Inkling2Model| -> Result<(usize, u64, usize)> {
                 let before = ctx.current_allocated();
-                let ane = m.ane_non_vulkan_bytes();
+                let resident = (before + m.ane_non_vulkan_bytes()) as u64;
                 select_prefill_rows_for_limit(
                     start_rows,
                     limit,
                     |rows| {
-                        let probe = m.new_scratch(ctx, rows)?;
-                        let scratch_bytes =
-                            ctx.current_allocated().saturating_sub(before);
-                        drop(probe);
-                        Ok((before + scratch_bytes + ane) as u64)
+                        let scratch = plan::scratch_bytes(ctx, before, || {
+                            m.new_scratch(ctx, rows)
+                        })?;
+                        Ok(resident + scratch)
                     },
                     |allocated| m.fit_context(limit, allocated, checkpoints),
                 )
@@ -886,75 +842,21 @@ impl LanguageModel for Inkling2Model {
         tokens: &[u32],
         draw: Option<Draw<'_>>,
     ) -> Result<()> {
-        check_tokens(tokens, self.cfg.vocab_unpadded)?;
-        state.ensure_capacity(ctx, state.pos + tokens.len())?;
-        let chunk_max = scratch.max_rows;
-        let mut off = 0;
-        while off < tokens.len() {
-            let chunk = (tokens.len() - off).min(chunk_max);
-            let is_last = off + chunk == tokens.len();
-            scratch.stage_tokens(&tokens[off..off + chunk])?;
-            let has_ds = self.dspark.is_some();
-            let df_aux =
-                scratch.dflash2.as_ref().map(|dsc| (&dsc.aux_prefill, 0usize, chunk));
-            self.forward_rows_prefill_with_aux(
-                ctx,
-                state,
-                scratch,
-                chunk,
-                false,
-                is_last && draw.is_some(),
-                has_ds,
-                df_aux,
-            )?;
-            if let (Some(df), Some(dst), Some(dsc)) =
-                (&self.dflash2, &state.dflash2, &scratch.dflash2)
-            {
-                let cp = ctx.begin_concurrent()?;
-                df.materialize_ctx(
-                    ctx,
-                    &cp,
-                    dst,
-                    dsc,
-                    &dsc.aux_prefill,
-                    chunk,
-                    crate::kernels::Arg::Const(chunk),
-                    state.pos,
-                    0,
-                    &scratch.dflash2_dequant,
-                )?;
-                cp.commit_wait()?;
-            }
-            if let (Some(ds), Some(ds_state), Some(cap_buf)) =
-                (&self.dspark, &mut state.dspark, &scratch.dspark_cap)
-            {
-                ds.inject_gpu(
-                    ctx,
-                    ds_state,
-                    cap_buf,
-                    scratch.max_rows,
-                    chunk,
-                    state.pos,
-                )?;
-            }
-            state.pos += chunk;
-            off += chunk;
-        }
-        if let Some(d) = draw {
-            let cp = ctx.begin_concurrent()?;
-            let out = scratch.next_token.view(0, &[1])?;
-            sample_f32(
-                ctx,
-                &cp,
-                &scratch.logits,
-                &scratch.sampler,
-                d.params,
-                d.step,
-                &out,
-            )?;
-            cp.commit_wait()?;
-        }
+        self.prefill_chunks(ctx, state, scratch, tokens, draw, &|| false)?;
         Ok(())
+    }
+
+    fn prefill_until(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Inkling2State,
+        scratch: &mut Scratch,
+        tokens: &[u32],
+        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        ensure!(vision.is_none(), "Qwen4 vision input is not valid for Inkling 2");
+        self.prefill_chunks(ctx, state, scratch, tokens, None, stop)
     }
 
     fn prepare_step_inputs(
@@ -1460,7 +1362,8 @@ impl LanguageModel for Inkling2Model {
             .verify
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("verify scratch not allocated"))?;
-        let draws = vs.draws_gpu.to_u32()?[..rows].to_vec();
+        let (draws, done) =
+            crate::generate::completed_verification(ctx, &vs.draws_gpu, rows)?;
         let spec_fast_accepted =
             if can_fast_spec { Some(vs.spec_meta.to_u32()?[0] as usize) } else { None };
 
@@ -1477,7 +1380,7 @@ impl LanguageModel for Inkling2Model {
             });
         }
         state.pos = pos_before + rows;
-        Ok((draws, PendingPass::already_done(ctx)))
+        Ok((draws, done))
     }
 
     fn finish_speculation(
@@ -1495,12 +1398,7 @@ impl LanguageModel for Inkling2Model {
             .as_mut()
             .and_then(|v| v.pending.take())
             .ok_or_else(|| anyhow::anyhow!("finish_speculation without verify"))?;
-        let kept = 1 + accepted;
-        ensure!(
-            kept <= pending.rows,
-            "finish_speculation kept {kept} > {}",
-            pending.rows
-        );
+        let kept = crate::spec_control::kept_rows(accepted, pending.rows)?;
         state.last_verified_dflash2 = pending.verified_dflash2;
         state.last_dflash2_drafts.clear();
 
@@ -1540,8 +1438,8 @@ impl LanguageModel for Inkling2Model {
             }
         }
         state.pos = pending.pos_before + kept;
-        for &token in &pending.draws[accepted + 1..] {
-            scratch.sampler.uncount(token);
+        if pending.params.uses_penalties() {
+            scratch.sampler.uncount_rejected(&pending.draws, kept);
         }
 
         let use_df2 = state.use_dflash2();
@@ -1922,29 +1820,21 @@ where
     FProbe: FnMut(usize) -> Result<u64>,
     FFit: FnMut(u64) -> Result<usize>,
 {
-    let mut chosen = None;
     let mut last_oom = None;
-    for rows in [1024, 512, 256, 128, 64, 32] {
-        if rows > start_rows {
-            continue;
-        }
+    let widths = [1024, 512, 256, 128, 64, 32].into_iter().filter(|&r| r <= start_rows);
+    let chosen = PrefillPolicy::FirstFit(8192).select(widths, |rows| {
         let allocated = match probe_allocated(rows) {
             Ok(bytes) => bytes,
             Err(err) if is_out_of_device_memory(&err) => {
                 last_oom = Some(err);
-                continue;
+                return Ok(None);
             }
             Err(err) => return Err(err),
         };
-        if let Ok(ctx_len) = fit_context(allocated) {
-            chosen = Some((rows, allocated, ctx_len));
-            if ctx_len >= 8192 {
-                break;
-            }
-        }
-    }
-    if let Some(found) = chosen {
-        return Ok(found);
+        Ok(fit_context(allocated).ok().map(|context| (allocated, context)))
+    })?;
+    if let Some(fit) = chosen {
+        return Ok((fit.rows, fit.allocated, fit.context));
     }
     if let Some(err) = last_oom {
         return Err(err.context(format!(

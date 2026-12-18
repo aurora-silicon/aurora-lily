@@ -220,6 +220,20 @@ fn chat_requests_parse_the_agent_surface() {
 }
 
 #[test]
+fn nano_defaults_follow_the_checkpoint_and_config() {
+    let dir =
+        std::env::temp_dir().join(format!("lily-nano-sampling-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("params.json"), "{}").unwrap();
+    let base = sampling_defaults(&dir, &SamplingOverrides::default()).unwrap();
+    assert_eq!((base.top_k, base.top_p, base.min_p), (0, 1.0, 0.005));
+    std::fs::write(dir.join("generation_config.json"), r#"{"min_p":0.1}"#).unwrap();
+    let configured = sampling_defaults(&dir, &SamplingOverrides::default()).unwrap();
+    assert_eq!(configured.min_p, 0.1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn sampling_defaults_apply_overrides() {
     let dir =
         std::env::temp_dir().join(format!("lily-serve-test-{}", std::process::id()));
@@ -546,9 +560,12 @@ fn warm_up_on_load_and_reload() {
     };
     for round in ["load", "reload"] {
         let ctx = MetalContext::new().expect("metal");
-        let model =
-            <Qwen4ExpModel as LanguageModel>::load(&ctx, Path::new(&dir), &options)
-                .expect("model");
+        let model = <crate::qwen4exp::Qwen4ExpModel as LanguageModel>::load(
+            &ctx,
+            Path::new(&dir),
+            &options,
+        )
+        .expect("model");
         let mut scratch = model.new_scratch_with_capacity(&ctx, 8192).expect("scratch");
         eprintln!("{round}, {:.1} GB allocated:", ctx.current_allocated() as f64 / 1e9);
         warm_up(&ctx, &model, &mut scratch).expect("warm-up");

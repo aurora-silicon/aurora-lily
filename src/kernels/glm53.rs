@@ -6,6 +6,8 @@
 use anyhow::{Result, ensure};
 
 use crate::gguf::GgmlType;
+use crate::kernels::grouped_moe::{GroupTiles, Grouping};
+use crate::kernels::projection::{row_chunks, with_outputs};
 use crate::kernels::{f32_bytes, u32_bytes};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
@@ -789,21 +791,15 @@ fn gemv_dispatch(
         && g16_gemv_name(ctx, w0.ty, w0.cols, 1, max_rows, l.x_group, l.x_row_stride)
             .is_some()
     {
-        for off in (0..m).step_by(GEMV_MAX_ROWS) {
-            let chunk = (m - off).min(GEMV_MAX_ROWS);
+        for (off, chunk) in row_chunks(m, GEMV_MAX_ROWS) {
             let x_groups = max_rows.div_ceil(l.x_group);
             let xv = x.view(
                 off * l.x_row_stride,
                 &[(chunk - 1) * l.x_row_stride + x_groups * w0.cols],
             )?;
-            let mut yvs: Vec<Tensor> = Vec::with_capacity(sets.len());
-            for &(w, y) in sets {
-                let stride = if l.y_row_stride == 0 { w.rows } else { l.y_row_stride };
-                yvs.push(y.view(off * stride, &[(chunk - 1) * stride + w.rows])?);
-            }
-            let chunk_sets: Vec<(&QWeight, &Tensor)> =
-                sets.iter().zip(&yvs).map(|((w, _), yv)| (*w, yv)).collect();
-            gemv_dispatch(ctx, pass, &chunk_sets, &xv, chunk, l, r2)?;
+            with_outputs(sets, off, chunk, l.y_row_stride, |group| {
+                gemv_dispatch(ctx, pass, group, &xv, chunk, l, r2)
+            })?;
         }
         return Ok(());
     }
@@ -1555,25 +1551,18 @@ fn moe_grouped_with(
         "grouped MoE scratch for {} pairs",
         sc.pairs.numel()
     );
-    let group = ctx.pipeline("glm53_moe_group", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &group,
-        &[
-            sel.binding(),
-            sc.pairs.binding(),
-            sc.tiles.binding(),
-            sc.tile_count.binding(),
-        ],
-        &[&u32_bytes(pairs), &u32_bytes(experts), &u32_bytes(tile_rows)],
-        Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (1024, 1, 1) },
-    )?;
+    let max_tiles = GroupTiles {
+        pairs: &sc.pairs,
+        tiles: &sc.tiles,
+        tile_count: &sc.tile_count,
+    }
+    .dispatch(ctx, pass, sel, None, pairs, experts, tile_rows, Grouping::Fixed)?;
     ensure!(
         x.numel() >= m * hidden && sc.xb.numel() >= m * hidden,
         "grouped MoE input"
     );
     to_bf16(ctx, pass, x, &sc.xb, m * hidden)?;
     pass.memory_barrier()?;
-    let max_tiles = pairs.div_ceil(tile_rows) + experts;
     let gemm_moe =
         |w: &QWeight, x: &Tensor, y: &Tensor, n: usize, x_shift: usize| -> Result<()> {
             let name = match (w.ty, r128) {

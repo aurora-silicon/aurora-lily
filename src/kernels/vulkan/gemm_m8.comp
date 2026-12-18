@@ -17,7 +17,16 @@
 #extension GL_KHR_memory_scope_semantics : require
 #pragma use_vulkan_memory_model
 
-#if defined(KERNEL_gemm_bf16_nt_m8) || defined(KERNEL_gemm_bf16_nt_bias_m8)
+// The affine Q4 expert kernels use the same 64x64 multiply and stores as
+// dense GEMM. Only input staging and the block map differ. The 32-row
+// variant clamps at 32 even for an expert with another tile after this one.
+#ifdef KERNEL_gemm_q4_nt_m8_grouped_t32x4
+#define GROUPED_ROWS 32u
+#elif defined(KERNEL_gemm_q4_nt_m8_grouped_t64x4)
+#define GROUPED_ROWS 64u
+#endif
+
+#if defined(KERNEL_gemm_bf16_nt_m8) || defined(KERNEL_gemm_bf16_nt_bias_m8) || defined(GROUPED_ROWS)
 #define MatA8 coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
 #define MatB8 coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
 #define MatC8 coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
@@ -35,6 +44,24 @@ bfloat16_t m8_lo(uint w) { return uintBitsToBFloat16EXT(uint16_t(w)); }
 bfloat16_t m8_hi(uint w) { return uintBitsToBFloat16EXT(uint16_t(w >> 16u)); }
 
 void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row_loc = tid >> 1u;
+    const uint col_loc = (tid & 1u) * 16u;
+#ifdef GROUPED_ROWS
+    // Same bindings as quant_grouped.glsl. A sentinel fills unused slots
+    // in the GPU-built block map and must not read either operand.
+    const uvec4 blk = U32x4(arg(5)).v[gl_WorkGroupID.x];
+    if (blk.x >= blk.w) return;
+    const uint K = arg_u32(6), N = arg_u32(7);
+    const uint m0 = blk.x, n0 = blk.z;
+    const uint M = m0 + min(blk.w - m0, GROUPED_ROWS);
+    const uint64_t A = arg(3), C = arg(4);
+    const uint w_row = blk.y + row_loc;
+    const uint64_t codes = arg(0) + uint64_t(w_row) * (K / 2u);
+    const uint gs_base = w_row * (K / 64u);
+#else
 #ifdef KERNEL_gemm_bf16_nt_bias_m8
     const uint K = arg_u32(4);
     const uint N = arg_u32(5);
@@ -44,23 +71,20 @@ void main() {
     const uint N = arg_u32(4);
     const uint M = arg_u32(5);
 #endif
-    const uint tid = gl_LocalInvocationIndex;
-    const uint sg = gl_SubgroupID;
-    const uint lane = gl_SubgroupInvocationID;
     const uint n0 = gl_WorkGroupID.x * TILE_N;
     const uint m0 = gl_WorkGroupID.y * TILE_M;
 
     const uint64_t A = arg(0);
     const uint64_t B = arg(1);
 
-    const uint row_loc = tid >> 1u;
-    const uint col_loc = (tid & 1u) * 16u;
-    const uint mr = m0 + row_loc;
+    const uint64_t C = arg(2);
     const uint nr = n0 + row_loc;
-    const uint64_t a_row = A + 2u * uint64_t(min(mr, M - 1u)) * uint64_t(K);
     const uint64_t b_row = B + 2u * uint64_t(min(nr, N - 1u)) * uint64_t(K);
     const bool fast_aligned = ((K & 7u) == 0u) && ((uint(A) & 3u) == 0u) && ((uint(B) & 3u) == 0u);
 
+#endif
+    const uint mr = m0 + row_loc;
+    const uint64_t a_row = A + 2u * uint64_t(min(mr, M - 1u)) * uint64_t(K);
     const uint sg_m = (sg >> 1u) * 32u;
     const uint sg_n = (sg & 1u) * 32u;
 
@@ -71,6 +95,20 @@ void main() {
 
     for (uint k0 = 0u; k0 < K; k0 += TILE_K) {
         const uint s_base = row_loc * S_STRIDE + col_loc;
+#ifdef GROUPED_ROWS
+        // K is a multiple of 64. Both 16-value runs of a 32-deep
+        // step share the weight row's scale and bias.
+        const uint k = k0 + col_loc;
+        const uint group_at = gs_base + k0 / 64u;
+        const float scale = float(BF16(arg(1)).v[group_at]);
+        const float bias = float(BF16(arg(2)).v[group_at]);
+        const uvec2 words = U32x2(codes).v[k / 16u];
+        [[unroll]] for (uint c = 0u; c < 16u; ++c) {
+            const uint q = (words[c / 8u] >> (4u * (c % 8u))) & 15u;
+            s_a[s_base + c] = BF16(a_row).v[k + c];
+            s_b[s_base + c] = bf16(float(q) * scale + bias);
+        }
+#else
         if (fast_aligned && k0 + TILE_K <= K) {
             const uint64_t ap = a_row + 2u * uint64_t(k0 + col_loc);
             const uint64_t bp = b_row + 2u * uint64_t(k0 + col_loc);
@@ -104,6 +142,7 @@ void main() {
                 s_b[s_base + c] = (nr < N && in_k) ? BF16(b_row).v[k] : bfloat16_t(0.0);
             }
         }
+#endif
         barrier();
 
         [[unroll]] for (uint ks = 0u; ks < TILE_K; ks += 8u) {
@@ -126,7 +165,6 @@ void main() {
         barrier();
     }
 
-    const uint64_t C = arg(2);
     const uint out_base = sg * 64u;
     const uint e0 = 2u * lane;
     const uint lr0 = e0 >> 3u, lc0 = e0 & 7u;

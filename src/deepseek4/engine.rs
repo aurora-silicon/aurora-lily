@@ -14,7 +14,9 @@ use super::model::{
 use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
 };
-use crate::kernels::sample::{SamplingParams, sample_f32, sample_spec_f32, samples};
+use crate::kernels::sample::{
+    SamplingParams, VerifyBarriers, VerifySampling, sample_f32, samples,
+};
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::tensor::{DType, Tensor};
 
@@ -438,39 +440,28 @@ impl LanguageModel for Ds4Model {
         };
         let n = self.cfg.n_layer;
         self.encode_layers(ctx, &pass, state, sc, &sc.spec_tokens, rows, 0..n, enc)?;
-        for r in 0..rows {
-            let logits = sc.logits.view(r * vocab, &[vocab])?;
-            let out = sc.draws.view(r, &[1])?;
-            if use_spec && r < drafts.len() {
-                let dist = sc
-                    .draft_dists
-                    .as_ref()
-                    .expect("draft_dists checked above")
-                    .slot(r)?;
-                let draft_tok = sc.spec_tokens.view(1 + r, &[1])?;
-                sample_spec_f32(
-                    ctx,
-                    &pass,
-                    &logits,
-                    &sc.sampler,
-                    params,
-                    step0 + r,
-                    &dist,
-                    &draft_tok,
-                    &out,
-                )?;
-            } else {
-                sample_f32(ctx, &pass, &logits, &sc.sampler, params, step0 + r, &out)?;
-            }
-            pass.memory_barrier()?;
+        VerifySampling {
+            logits: &sc.logits,
+            tokens: &sc.spec_tokens,
+            draws: &sc.draws,
+            sampler: &sc.sampler,
+            params,
+            step0,
+            rows,
+            use_spec,
+            barriers: VerifyBarriers::AfterEachRow,
         }
+        .encode(ctx, &pass, |r| {
+            sc.draft_dists.as_ref().expect("draft_dists checked above").slot(r)
+        })?;
         pass.commit_wait()?;
-        let draws = scratch.draws.to_u32()?[..rows].to_vec();
+        let (draws, done) =
+            crate::generate::completed_verification(ctx, &scratch.draws, rows)?;
         state.spec = Some((state.pos, rows, draws.clone()));
         state.spec_k = next_drafts;
         state.pos += rows;
         // The rings and the next block wait for the kept count.
-        Ok((draws, ctx.begin()?.commit()?))
+        Ok((draws, done))
     }
 
     fn finish_speculation(
@@ -488,16 +479,14 @@ impl LanguageModel for Ds4Model {
             .spec
             .take()
             .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
-        ensure!(accepted < rows, "{accepted} accepted of {} drafts", rows - 1);
+        let kept = crate::spec_control::kept_rows(accepted, rows)?;
         if rows > 1 {
-            self.commit_rows(ctx, state, scratch, pos0, accepted + 1)?;
+            self.commit_rows(ctx, state, scratch, pos0, kept)?;
         } else if let Some(ds) = state.ds.as_mut() {
             ds.note(pos0, 1);
         }
-        state.pos = pos0 + accepted + 1;
-        for &token in &draws[accepted + 1..] {
-            scratch.sampler.uncount(token);
-        }
+        state.pos = pos0 + kept;
+        scratch.sampler.uncount_rejected(&draws, kept);
         if rows > 1 {
             state.sched.verified(accepted);
         }

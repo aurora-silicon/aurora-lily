@@ -13,6 +13,7 @@ use crate::gguf::{GgmlType, Gguf};
 use crate::glm53::model::Mapped;
 use crate::kernels::glm53::{self as k, QWeight};
 use crate::kernels::inkling2 as ik;
+use crate::kernels::projection::gemv_chunks;
 use crate::kernels::sample::SamplerScratch;
 use crate::metal::{Buffer, ComputePass, MetalContext};
 use crate::tensor::{DType, Tensor};
@@ -414,14 +415,9 @@ fn linear(
     } else {
         // For small batches (e.g. speculative verify rows=5..8) or narrow widths,
         // chunked GEMV avoids 64x64 sgemm padding overhead.
-        let step = k::gemv_max_rows(w.ty);
-        for off in (0..rows).step_by(step) {
-            let chunk = (rows - off).min(step);
-            let xv = x.view(off * w.cols, &[chunk, w.cols])?;
-            let yv = y.view(off * w.rows, &[chunk, w.rows])?;
-            k::gemv(ctx, pass, w, &xv, &yv, chunk)?;
-        }
-        Ok(())
+        gemv_chunks(&[(w, y)], x, rows, k::gemv_max_rows(w.ty), |group, xv, _, m| {
+            k::gemv(ctx, pass, w, xv, group[0].1, m)
+        })
     }
 }
 

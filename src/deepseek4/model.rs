@@ -16,6 +16,7 @@ use crate::gguf::{GgmlType, Gguf};
 use crate::glm53::model::Mapped;
 use crate::kernels::deepseek4::{self as d, CompRows, CompressorGpu, HeadOp};
 use crate::kernels::glm53::{self as k, GemvLayout, QWeight};
+use crate::kernels::projection::{gemv_chunks, gemv_with_chunked, row_chunks};
 use crate::kernels::sample::DraftDists;
 use crate::metal::{Buffer, ComputePass, MetalContext};
 use crate::tensor::{DType, Tensor};
@@ -50,15 +51,6 @@ pub(crate) fn wide_verify_ok(
 /// (16) on full-resident `>= 48 GiB` devices, [`EXACT_ROWS`] (8) otherwise.
 pub(crate) fn verify_rows_for(wide_ok: bool) -> usize {
     if wide_ok { WIDE_VERIFY_ROWS } else { EXACT_ROWS }
-}
-
-/// Splits `total` rows into `(offset, len)` chunks of at most `max_chunk` rows
-/// so wide verify passes (`m = 1..=16`) execute bit-exact GEMVs and indexer
-/// scoring matching single-row summation order.
-pub(crate) fn row_chunks(total: usize, max_chunk: usize) -> Vec<(usize, usize)> {
-    debug_assert!(max_chunk > 0);
-    let step = max_chunk.max(1);
-    (0..total).step_by(step).map(|c0| (c0, (total - c0).min(step))).collect()
 }
 
 /// Rows a forward run takes at most: 4 096 against 2 048 gives the routed
@@ -977,23 +969,12 @@ impl Ds4Model {
             }
             return Ok(());
         }
-        let cols = sets[0].0.cols;
-        // Up to eight rows a dispatch for Q8_0 and F16 weights (each weight
-        // read once for a verify pass), four for the others.
-        let chunk = k::gemv_max_rows(sets[0].0.ty);
-        for (c0, rows) in row_chunks(m, chunk) {
-            let xv = x.view(c0 * cols, &[rows * cols])?;
-            let ys: Vec<(&QWeight, Tensor)> = sets
-                .iter()
-                .map(|&(w, y)| Ok((w, y.view(c0 * w.rows, &[rows * w.rows])?)))
-                .collect::<Result<_>>()?;
-            let refs: Vec<(&QWeight, &Tensor)> =
-                ys.iter().map(|(w, y)| (*w, y)).collect();
-            // Two weight rows a subgroup where it pays (Q8_0 rows of 1 024 values:
-            // q_b in verify and draft passes), else the GEMV.
-            k::gemv_sets_r2(ctx, pass, &refs, &xv, rows)?;
-        }
-        Ok(())
+        // Keep the two-weight-row Q8_0 kernel for 1024-wide q_b in every
+        // chunk, including the final partial one.
+        let limit = k::gemv_max_rows(sets[0].0.ty);
+        gemv_chunks(sets, x, m, limit, |group, xv, _, rows| {
+            k::gemv_sets_r2(ctx, pass, group, xv, rows)
+        })
     }
 
     /// HC pre of a sublayer: the control projection of the normalized
@@ -1426,18 +1407,14 @@ impl Ds4Model {
                 let y = sc.low.view(g * n, &[sc.low.numel() - g * n])?;
                 k::gemm_bx_with(ctx, pass, &w, &x, &y, m, n, gl)?;
             }
-        }
-        let chunk = k::gemv_max_rows(l.out_a.ty);
-        for (c0, rows) in row_chunks(m, chunk).into_iter().take_while(|_| m <= exact) {
-            let x = sc.heads.view(c0 * cfg.q_dim(), &[rows * cfg.q_dim()])?;
-            let y = sc.low.view(c0 * l.out_a.rows, &[rows * l.out_a.rows])?;
-            k::gemv_with(
+        } else {
+            gemv_with_chunked(
                 ctx,
                 pass,
                 &l.out_a,
-                &x,
-                &y,
-                rows,
+                &sc.heads,
+                &sc.low,
+                m,
                 GemvLayout {
                     x_group: cfg.o_lora,
                     x_row_stride: cfg.q_dim(),

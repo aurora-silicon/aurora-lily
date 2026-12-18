@@ -60,6 +60,33 @@ fn passes_follow_the_service_stream() {
 }
 
 #[test]
+fn replay_spares_later_hits_and_recycles_prefill_before_decode() {
+    // The loader pins half the slab. Put all four pinned slots in layer 2.
+    let rank = UsageRanking {
+        layers: 3,
+        experts: 4,
+        counts: vec![vec![0, 0, 0, 2], vec![0, 1, 1, 1], vec![3; 4]],
+    };
+    let cfg = ReplayConfig { slots: 8, lru_share: 0.5, ..config() };
+    let mut sim = CacheSim::new(&rank, 2, cfg).expect("sim");
+    let mut c = ReplayCounts::default();
+    // Make (0, 3) the oldest decode hit, then touch the other three
+    // slots. A miss for (0, 0) must spare (0, 3) when both are routed.
+    sim.request(0, &[3], &mut c);
+    sim.request(1, &[1, 2, 3], &mut c);
+    let slot = sim.policy.slot_of(0, 3).expect("resident");
+    assert_eq!(sim.request(0, &[0, 3], &mut c), 1);
+    assert_eq!(sim.policy.slot_of(0, 3), Some(slot));
+    // A prefill miss replaces a decode slot, but a subsequent scan must
+    // recycle the prefill-only slot before touching another decode slot.
+    sim.request(0, &[1; DECODE_IDS + 1], &mut c);
+    let scan = sim.policy.slot_of(0, 1).expect("prefill");
+    sim.request(0, &[2; DECODE_IDS + 1], &mut c);
+    assert_eq!(sim.policy.slot_of(0, 2), Some(scan));
+    assert_eq!(c.full, 0);
+}
+
+#[test]
 fn a_small_slab_misses_and_counts_layers() {
     // 3 layers x 64 experts = 192 slices in 128 slots (64 pinned, 64 LRU):
     // the ranking's worst experts, 62 and 63, are not resident in any layer.

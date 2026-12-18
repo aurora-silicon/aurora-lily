@@ -36,16 +36,15 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::path::PathBuf;
-use std::ptr::NonNull;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::expert_prefetch::{
     Launch, PrefetchCounts, PrefetchSetup, Prefetcher, Read, Reads,
@@ -55,10 +54,13 @@ use super::expert_store::{
     UsageRanking,
 };
 use crate::config::QuantizationConfig;
+use crate::engine::LoadOptions;
 use crate::kernels::qwen_gguf::QWeight;
 use crate::metal::{MetalContext, SharedEvent};
 use crate::tensor::{DType, Tensor};
 use crate::weights::QuantWeights;
+
+pub(crate) mod plan;
 
 /// The slot-table entry of an expert that is not resident.
 pub const NONE: u32 = u32::MAX;
@@ -369,6 +371,128 @@ pub struct ExpertCache {
     worker: Option<JoinHandle<UsageRanking>>,
     /// Where the live usage is persisted (`None`: not persisted).
     usage_out: Option<PathBuf>,
+}
+
+/// GGUF placement and startup are independent of the projection layout.
+/// Ranking dimensions come from the store, so a looped model counts each
+/// physical layer once even when the graph visits it several times.
+pub(crate) struct ExpertCacheBuilder<'a> {
+    checkpoint: &'a Path,
+    usage: Option<PathBuf>,
+    usage_out: Option<PathBuf>,
+}
+
+impl<'a> ExpertCacheBuilder<'a> {
+    /// Qwen resolves the input override before choosing the checkpoint format.
+    pub(crate) fn new(
+        checkpoint: &'a Path,
+        usage: Option<PathBuf>,
+        usage_out: Option<PathBuf>,
+    ) -> Self {
+        let usage_out =
+            std::env::var_os("LILY_EXPERT_USAGE_OUT").map(PathBuf::from).or(usage_out);
+        Self { checkpoint, usage, usage_out }
+    }
+
+    pub(crate) fn from_options(path: &'a Path, options: &LoadOptions) -> Self {
+        let usage = std::env::var_os("LILY_EXPERT_USAGE")
+            .map(PathBuf::from)
+            .or_else(|| options.expert_usage.clone());
+        Self::new(path, usage, options.expert_usage_out.clone())
+    }
+
+    /// A saved ranking takes precedence over the shipped file. An explicit
+    /// mismatch is an error, while automatic discovery can find a different
+    /// model's counts in a shared directory.
+    fn ranking(&self, layers: usize, experts: usize) -> Result<UsageRanking> {
+        let path = self.usage.clone().or_else(|| {
+            self.usage_out.clone().filter(|p| p.exists()).or_else(|| {
+                let beside = self.checkpoint.parent()?.join("expert-usage.json");
+                beside.exists().then_some(beside)
+            })
+        });
+        let Some(path) = path else {
+            return Ok(UsageRanking::uniform(layers, experts));
+        };
+        let loaded = UsageRanking::load(&path)
+            .with_context(|| format!("expert usage {}", path.display()))?;
+        if loaded.layers == layers && loaded.experts == experts {
+            return Ok(loaded);
+        }
+        ensure!(
+            self.usage.is_none(),
+            "expert usage {} ({} layers, {} experts) does not match model ({layers} layers, {experts} experts)",
+            path.display(),
+            loaded.layers,
+            loaded.experts,
+        );
+        eprintln!(
+            "expert cache (GGUF): ignoring {} ({} layers, {} experts; model has {layers} layers, {experts} experts)",
+            path.display(),
+            loaded.layers,
+            loaded.experts,
+        );
+        Ok(UsageRanking::uniform(layers, experts))
+    }
+
+    /// Allocate after validating the ranking, or take ownership of a slab
+    /// already allocated by a loader that probes the device's memory ceiling.
+    pub(crate) fn build(
+        self,
+        store: GgufExpertStore,
+        memory_limit: Option<u64>,
+        top_k: usize,
+        allocate: impl FnOnce(&GgufExpertStore) -> Result<ExpertCache>,
+    ) -> Result<ExpertCache> {
+        if GgufExpertStore::resolve_nocache(memory_limit) {
+            store.set_nocache(true)?;
+        }
+        let ranking = self.ranking(store.layers(), store.experts())?;
+        let adapt = std::env::var("LILY_EXPERT_ADAPT").map_or(true, |v| v != "0");
+        let half_life = std::env::var("LILY_EXPERT_HALF_LIFE")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(LiveUsage::HALF_LIFE_TOKENS);
+        let lru_share = std::env::var("LILY_EXPERT_LRU_SHARE")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok());
+        let mut cache = allocate(&store)?;
+        cache.fill_and_serve_gguf(
+            store,
+            &ranking,
+            top_k,
+            lru_share,
+            half_life,
+            adapt,
+            self.usage_out,
+        )?;
+        Ok(cache)
+    }
+
+    /// Gemma and Inkling use the same fused gate/up layout and can allocate
+    /// directly from the planned split. Keep their placement logs comparable.
+    pub(crate) fn build_fused(
+        self,
+        ctx: &MetalContext,
+        store: GgufExpertStore,
+        memory_limit: Option<u64>,
+        top_k: usize,
+        slots: &[usize],
+        name: &str,
+    ) -> Result<ExpertCache> {
+        let slab_bytes = store.slab_bytes(slots);
+        let total = store.layers() * store.experts();
+        let cache = self.build(store, memory_limit, top_k, |store| {
+            ExpertCache::new_gguf(ctx, store, slots)
+        })?;
+        let chosen = cache.n_slots();
+        eprintln!(
+            "{name} expert cache: {chosen}/{total} slots ({:.1}% resident, {:.2} GiB slab)",
+            100.0 * chosen as f64 / total.max(1) as f64,
+            slab_bytes as f64 / (1u64 << 30) as f64,
+        );
+        Ok(cache)
+    }
 }
 
 fn new_link(ctx: &MetalContext) -> Result<Rc<ExpertCacheLink>> {
@@ -956,7 +1080,7 @@ struct Warmer {
 /// What the service thread and the warm thread share.
 struct WarmShared {
     /// The generation the GPU-side poll ends at, written by the host.
-    flag: FlagPage,
+    flag: AtomicPtr<AtomicU32>,
     /// The generation a pass was asked for (0: none yet).
     want: AtomicU64,
     stop: AtomicBool,
@@ -967,44 +1091,6 @@ struct WarmShared {
 const WARM_STARTING: u8 = 0;
 const WARM_ON: u8 = 1;
 const WARM_OFF: u8 = 2;
-
-/// One page of host memory holding the word a warm pass polls. The
-/// [`Warmer`] owns it (shared with its thread), so it outlives every writer
-/// ([`Warmer::release`], also from `Drop`) whatever becomes of the thread,
-/// and the thread's no-copy buffer over it, dropped after its last pass.
-struct FlagPage {
-    ptr: NonNull<u8>,
-    layout: std::alloc::Layout,
-}
-
-// SAFETY: plain memory, accessed only through `AtomicU32` on the host (and
-// by the GPU's atomic loads).
-unsafe impl Send for FlagPage {}
-unsafe impl Sync for FlagPage {}
-
-impl FlagPage {
-    fn new() -> Result<Self> {
-        // SAFETY: sysconf has no preconditions.
-        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
-        let layout = std::alloc::Layout::from_size_align(page, page)?;
-        // SAFETY: a nonzero size.
-        let ptr = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })
-            .ok_or_else(|| anyhow::anyhow!("allocating the warm pass's flag page"))?;
-        Ok(Self { ptr, layout })
-    }
-
-    fn flag(&self) -> &AtomicU32 {
-        // SAFETY: page-aligned, zeroed, allocated while `self` lives.
-        unsafe { &*self.ptr.as_ptr().cast::<AtomicU32>() }
-    }
-}
-
-impl Drop for FlagPage {
-    fn drop(&mut self) {
-        // SAFETY: allocated in `new` with this layout.
-        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
-    }
-}
 
 impl Warmer {
     /// Polls per warm pass at most, so a lost release never holds a GPU
@@ -1021,7 +1107,7 @@ impl Warmer {
     /// to make it fail.
     fn spawn_with(inject: Option<fn() -> Result<()>>) -> Result<Self> {
         let shared = Arc::new(WarmShared {
-            flag: FlagPage::new()?,
+            flag: AtomicPtr::new(std::ptr::null_mut()),
             want: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             state: AtomicU8::new(WARM_STARTING),
@@ -1042,8 +1128,33 @@ impl Warmer {
     /// the setup does, or anything panics) warming is off, and the thread
     /// stays parked until stopped.
     fn run(shared: &WarmShared, inject: Option<fn() -> Result<()>>) {
+        // Keep the GPU allocation on its owning thread, outside the unwind
+        // boundary. Even after a failed pass the service may still release
+        // its generation before asking the thread to stop.
+        struct WarmFlag<'a> {
+            shared: &'a WarmShared,
+            tensor: Option<Tensor>,
+        }
+
+        impl Drop for WarmFlag<'_> {
+            fn drop(&mut self) {
+                // Even a panic while reporting a failed pass must not
+                // invalidate a pointer still held by the service thread.
+                self.shared.state.store(WARM_OFF, Ordering::Release);
+                while !self.shared.stop.load(Ordering::Acquire) {
+                    std::thread::park();
+                }
+            }
+        }
+
+        let mut flag = WarmFlag { shared, tensor: None };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            Self::passes(shared, inject)
+            let ctx = MetalContext::new_with_profile(false)?;
+            // A writable host import can be forbidden when the driver only
+            // accepts read-only weight mappings. Allocate directly instead.
+            let word = flag.tensor.insert(Tensor::zeros(&ctx, &[1], DType::U32)?);
+            shared.flag.store(word.contents_ptr().cast(), Ordering::Release);
+            Self::passes(&ctx, word, shared, inject)
         }));
         let failure = match outcome {
             Ok(Ok(())) => None,
@@ -1051,30 +1162,21 @@ impl Warmer {
             Err(_) => Some("the warm thread panicked".to_owned()),
         };
         if let Some(why) = failure {
-            shared.state.store(WARM_OFF, Ordering::Release);
             eprintln!("expert cache: GPU warming off: {why}");
-            while !shared.stop.load(Ordering::Acquire) {
-                std::thread::park();
-            }
         }
     }
 
-    fn passes(shared: &WarmShared, inject: Option<fn() -> Result<()>>) -> Result<()> {
-        // Never in the per-kernel profile, which would count warm passes
-        // as the model's.
-        let ctx = MetalContext::new_with_profile(false)?;
+    fn passes(
+        ctx: &MetalContext,
+        flag: &Tensor,
+        shared: &WarmShared,
+        inject: Option<fn() -> Result<()>>,
+    ) -> Result<()> {
         let kernel = ctx.pipeline(
             "expert_cache_warm",
             WARM_SRC,
             crate::metal::MslVersion::V3_1,
         )?;
-        // SAFETY: one page, page-aligned, which `shared` keeps allocated
-        // past this function; the buffer is dropped at its end, after the
-        // last pass completed.
-        let buffer = unsafe {
-            ctx.new_buffer_no_copy(shared.flag.ptr.cast(), shared.flag.layout.size())?
-        };
-        let flag = Tensor::from_buffer(buffer, &[1], DType::U32)?;
         shared.state.store(WARM_ON, Ordering::Release);
         let mut done = 0u64;
         let mut stats = WarmStats::default();
@@ -1122,9 +1224,19 @@ impl Warmer {
         self.thread.unpark();
     }
 
+    fn flag(&self) -> Option<&AtomicU32> {
+        let ptr = self.shared.flag.load(Ordering::Acquire);
+        // SAFETY: null until the worker publishes its aligned, zeroed U32.
+        // Only atomic accesses follow. The worker retains the tensor until
+        // Drop sets stop, after the last release through this handle.
+        unsafe { ptr.as_ref() }
+    }
+
     /// Ends the current warm pass's poll.
     fn release(&self) {
-        self.shared.flag.flag().store(self.generation, Ordering::Release);
+        if let Some(flag) = self.flag() {
+            flag.store(self.generation, Ordering::Release);
+        }
     }
 }
 

@@ -1,6 +1,8 @@
 //! Qwen3.6 behind the engine's [`LanguageModel`] interface: what the server
-//! and the bench drive. One session at a time, no batching across sessions.
+//! and the bench drive. One session per GPU pass, with optional round-robin
+//! scheduling across independent sessions.
 
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Result, ensure};
@@ -9,13 +11,16 @@ use super::model::{
     LayerState, Logits, PREFILL_ROWS_LIMITED, Qwen36Model, Qwen36State, Scratch,
 };
 use crate::engine::{
-    DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
+    CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, PrefixVisitor,
+    ScratchApi, Segment, SnapshotApi,
 };
-use crate::kernels::attention::KvCache;
-use crate::kernels::sample::{SamplingParams, sample_f32, sample_spec_f32, samples};
+use crate::kernels::attention::{KvCache, KvFormat, MAX_SEQ};
+use crate::kernels::sample::{
+    SamplingParams, VerifyBarriers, VerifySampling, sample_f32, samples,
+};
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::qwen4exp::spec::DraftVocab;
-use crate::tensor::Tensor;
+use crate::tensor::{DType, Tensor};
 
 /// Copies `src`'s first `bytes` into `dst` through host memory (both
 /// shared-storage, the GPU idle on them).
@@ -83,23 +88,157 @@ pub(crate) fn mtp_pairs(
     (want.min(room), propose && want <= room)
 }
 
+/// Record the generation before opening the GGUF. A replacement or an
+/// edit between sampled weight blocks invalidates the disk cache too.
+pub(super) fn file_generation(path: &Path) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path)?;
+    Ok(format!("{}-{}-{}-{}", m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+}
+
+/// The mapping, ANE load and GGUF sampling open the file independently.
+/// Never tag the old mapping with the identity of a later replacement.
+pub(super) fn checkpoint_identity(
+    g: &crate::gguf::Gguf,
+    generation: &str,
+) -> Result<String> {
+    let id = crate::qwen4exp::gguf::gguf_identity(g, None, None)?;
+    ensure!(
+        file_generation(&g.path)? == generation,
+        "checkpoint {} changed during load",
+        g.path.display()
+    );
+    Ok(format!("{id}-{generation}"))
+}
+
+/// Hash the full key so the directory name stays bounded even when the
+/// prefill policy describes the placement of hundreds of layers.
+fn disk_format(
+    cfg: &super::Config,
+    kv: KvFormat,
+    checkpoint: &str,
+    mtp: Option<&str>,
+    prefill_rows: usize,
+) -> String {
+    let identity = format!(
+        "{checkpoint};os={};mtp={};rows={prefill_rows};kv={}x{};hidden={};gdn={}x{}x{};layers={:?}",
+        std::env::consts::OS,
+        mtp.unwrap_or("none"),
+        cfg.n_head_kv,
+        cfg.head_dim,
+        cfg.hidden,
+        cfg.gdn_k_heads,
+        cfg.gdn_v_heads,
+        cfg.gdn_dim,
+        cfg.recurrent,
+    );
+    let hash = crate::sha256::hex(&crate::sha256::sha256(identity.as_bytes()));
+    format!("qwen36-v1-{}-{}-{hash}", cfg.arch, kv.name())
+}
+
+/// The three little-endian words ahead of the recurrent tensors. Plain
+/// decode can leave MTP behind the trunk. A zero marks an absent head,
+/// otherwise the word is its next row plus one. Draft history likewise
+/// distinguishes a wide token at position zero from no wide token.
+#[derive(Clone, Copy)]
+struct Checkpoint {
+    pos: usize,
+    mtp_pos: Option<usize>,
+    draft_vocab: DraftVocab,
+}
+
+impl Checkpoint {
+    fn of(state: &Qwen36State) -> Self {
+        Self {
+            pos: state.pos,
+            mtp_pos: state.mtp.as_ref().map(|m| m.pos.min(state.pos)),
+            draft_vocab: state.draft_vocab.at(state.pos),
+        }
+    }
+
+    fn layout<'a>(self, tensors: impl IntoIterator<Item = &'a Tensor>) -> Vec<Segment> {
+        let mut header = Vec::with_capacity(24);
+        for word in [
+            self.pos,
+            self.mtp_pos.map_or(0, |p| p + 1),
+            self.draft_vocab.disk_position(),
+        ] {
+            header.extend_from_slice(&(word as u64).to_le_bytes());
+        }
+        let mut out = vec![Segment::Bytes(header)];
+        out.extend(tensors.into_iter().map(Segment::tensor));
+        out
+    }
+
+    fn read(r: &mut dyn Read, max: usize, mtp: bool) -> Result<Self> {
+        let mut word = || -> Result<usize> {
+            let mut bytes = [0; 8];
+            r.read_exact(&mut bytes)?;
+            Ok(usize::try_from(u64::from_le_bytes(bytes))?)
+        };
+        let pos = word()?;
+        ensure!(pos <= max, "Qwen3.6 snapshot past capacity");
+        let mtp_pos = word()?.checked_sub(1);
+        ensure!(mtp_pos.is_some() == mtp, "Qwen3.6 snapshot MTP mismatch");
+        ensure!(mtp_pos.is_none_or(|p| p <= pos), "MTP past the checkpoint");
+        let draft_vocab = DraftVocab::from_disk_position(pos, word()?)?;
+        Ok(Self { pos, mtp_pos, draft_vocab })
+    }
+}
+
 /// The recurrent part of a state: the GDN conv windows and states (plus any
 /// DFlash / DFlash2 KV rings).
 pub struct Qwen36Snapshot {
-    pos: usize,
+    checkpoint: Checkpoint,
     tensors: Vec<Tensor>,
-    draft_vocab: DraftVocab,
     dflash2: Option<crate::dflash2::DFlash2Snapshot>,
 }
 
 impl SnapshotApi for Qwen36Snapshot {
     fn pos(&self) -> usize {
-        self.pos
+        self.checkpoint.pos
+    }
+
+    fn layout(&self) -> Result<Vec<Segment>> {
+        ensure!(self.dflash2.is_none(), "DFlash2 sessions cannot be persisted");
+        Ok(self.checkpoint.layout(&self.tensors))
     }
 
     fn bytes(&self) -> usize {
         self.tensors.iter().map(Tensor::byte_len).sum::<usize>()
             + self.dflash2.as_ref().map_or(0, |d| d.bytes())
+    }
+}
+
+impl Qwen36Snapshot {
+    /// Derive every allocation from the validated model. The input supplies
+    /// only bounded positions and data in the order of [`recurrent`].
+    fn read(
+        ctx: &MetalContext,
+        cfg: &super::Config,
+        max: usize,
+        mtp: bool,
+        r: &mut dyn Read,
+    ) -> Result<Self> {
+        let checkpoint = Checkpoint::read(r, max, mtp)?;
+        let mut tensors = Vec::new();
+        let mut read = |len| -> Result<()> {
+            let t = Tensor::uninit(ctx, &[len], DType::F32)?;
+            t.fill_from(r)?;
+            tensors.push(t);
+            Ok(())
+        };
+        for &gdn in &cfg.recurrent {
+            if gdn {
+                read(3 * cfg.gdn_qkv())?;
+                read(cfg.gdn_v_heads * cfg.gdn_dim * cfg.gdn_dim)?;
+            }
+        }
+        if mtp {
+            read(cfg.hidden)?;
+        }
+        crate::engine::expect_layout_end(r, "snapshot")?;
+        Ok(Self { checkpoint, tensors, dflash2: None })
     }
 }
 
@@ -216,23 +355,69 @@ impl DecodeStateApi for Qwen36State {
             + self.dflash2.as_ref().map_or(0, |d| d.bytes())
     }
 
+    fn visit_prefix(
+        &self,
+        tokens: usize,
+        written: usize,
+        visitor: &mut PrefixVisitor<'_>,
+    ) -> Result<()> {
+        ensure!(self.dflash2.is_none(), "DFlash2 sessions cannot be persisted");
+        ensure!(written <= MAX_SEQ, "invalid Qwen3.6 prefix length");
+        // K then V per attention layer, MTP last. Each store holds values
+        // followed by optional scales, with one contiguous region per head.
+        for cache in caches(self) {
+            for store in cache.tensors() {
+                let [heads, capacity, width] = *store.shape() else {
+                    anyhow::bail!("invalid Qwen3.6 cache shape");
+                };
+                ensure!(tokens <= capacity, "Qwen3.6 prefix past capacity");
+                for head in 0..heads {
+                    visitor.rows(
+                        store,
+                        head * capacity,
+                        tokens,
+                        written - tokens,
+                        width,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn live_layout(&self) -> Result<Vec<Segment>> {
+        ensure!(self.dflash2.is_none(), "DFlash2 sessions cannot be persisted");
+        ensure!(self.spec.is_none(), "a speculative step is still pending");
+        Ok(Checkpoint::of(self).layout(recurrent(self)))
+    }
+
     fn snapshot(&self, ctx: &MetalContext) -> Result<Qwen36Snapshot> {
+        ensure!(self.spec.is_none(), "snapshot while a speculative step is pending");
         let tensors = recurrent(self)
             .into_iter()
             .map(|t| clone_tensor(ctx, t))
             .collect::<Result<_>>()?;
         let dflash2 = self.dflash2.as_ref().map(|d| d.snapshot(ctx)).transpose()?;
-        Ok(Qwen36Snapshot {
-            pos: self.pos,
-            tensors,
-            draft_vocab: self.draft_vocab.at(self.pos),
-            dflash2,
-        })
+        Ok(Qwen36Snapshot { checkpoint: Checkpoint::of(self), tensors, dflash2 })
     }
 
     fn restore(&mut self, ctx: &MetalContext, snapshot: &Qwen36Snapshot) -> Result<()> {
-        ensure!(snapshot.pos <= self.capacity, "snapshot past the state's capacity");
-        for (dst, src) in recurrent(self).into_iter().zip(&snapshot.tensors) {
+        let checkpoint = snapshot.checkpoint;
+        ensure!(checkpoint.pos <= self.capacity, "snapshot past the state's capacity");
+        ensure!(
+            self.mtp.is_some() == checkpoint.mtp_pos.is_some()
+                && self.dflash2.is_some() == snapshot.dflash2.is_some(),
+            "Qwen3.6 snapshot drafter mismatch"
+        );
+        let live = recurrent(self);
+        ensure!(
+            live.len() == snapshot.tensors.len()
+                && live.iter().zip(&snapshot.tensors).all(|(dst, src)| {
+                    dst.shape() == src.shape() && dst.dtype() == src.dtype()
+                }),
+            "Qwen3.6 snapshot layout mismatch"
+        );
+        for (dst, src) in live.into_iter().zip(&snapshot.tensors) {
             host_copy(src, dst, src.byte_len());
         }
         if let (Some(dst), Some(snap)) = (&mut self.dflash2, &snapshot.dflash2) {
@@ -241,11 +426,11 @@ impl DecodeStateApi for Qwen36State {
         if let Some(h) = &mut self.hybrid {
             h.reset_for_generation();
         }
-        self.pos = snapshot.pos;
-        if let Some(m) = &mut self.mtp {
-            m.pos = snapshot.pos;
+        self.pos = checkpoint.pos;
+        if let (Some(m), Some(pos)) = (&mut self.mtp, checkpoint.mtp_pos) {
+            m.pos = pos;
         }
-        self.draft_vocab = snapshot.draft_vocab;
+        self.draft_vocab = checkpoint.draft_vocab;
         self.last_mtp_drafts.clear();
         self.last_draft_dflash2 = self.dflash2.is_some();
         self.last_verified_dflash2 = self.dflash2.is_some();
@@ -439,7 +624,7 @@ fn chain_min_prob() -> f32 {
 }
 
 /// Whether `verify` runs exact Leviathan–Chen `sample_spec_f32` against the
-/// distributions in `Scratch::draft_dists`: true under stochastic sampling
+/// distributions in `Scratch::sampling`: true under stochastic sampling
 /// when `drafts` are either the last MTP proposals or `ContextCopy` proposals
 /// staged via [`LanguageModel::set_copy_draft_dists`].
 pub(crate) fn use_spec_sampling(
@@ -531,6 +716,28 @@ impl Qwen36Model {
         state.last_mtp_drafts.extend_from_slice(&kept);
         Ok(kept)
     }
+}
+
+/// Transfer ownership of the whole sampler at rest. This avoids copying a
+/// vocabulary-sized histogram twice per turn. A fresh request resets whichever
+/// sampler is in the engine, and a resumed request gets its own sampler back.
+pub(crate) fn swap_session_sampler<T>(
+    engine: &mut T,
+    slots: &mut [T],
+    from: CountsSlot,
+    to: CountsSlot,
+) -> Result<()> {
+    let i = match (from, to) {
+        (CountsSlot::Engine, CountsSlot::Batch(i))
+        | (CountsSlot::Batch(i), CountsSlot::Engine) => i,
+        _ if from == to => return Ok(()),
+        _ => anyhow::bail!("a session sampler moves through the engine"),
+    };
+    let slot = slots
+        .get_mut(i)
+        .ok_or_else(|| anyhow::anyhow!("no session sampler slot {i}"))?;
+    std::mem::swap(engine, slot);
+    Ok(())
 }
 
 impl LanguageModel for Qwen36Model {
@@ -685,6 +892,47 @@ impl LanguageModel for Qwen36Model {
         Ok(model)
     }
 
+    fn prepare_session_rr(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Scratch,
+        slots: usize,
+        max_seq: usize,
+        checkpoints: usize,
+    ) -> Result<Option<usize>> {
+        // A fitted load planned exactly one session, including its scratch.
+        if self.memory_limit.is_some() {
+            return Ok(None);
+        }
+        // The last verify may run beyond the requested sequence. A state
+        // can double on its last growth, up to the model's capacity cap.
+        let need = max_seq + self.verify_max_drafts() + 2;
+        let capacity = (2 * need)
+            .next_multiple_of(4)
+            .min(super::model::capacity_cap(self.context_cap));
+        let bytes = usize::try_from(self.session_bytes(capacity, checkpoints))?;
+        let rows = scratch.verify_rows;
+        scratch.session_samplers = (0..slots)
+            .map(|_| super::model::SessionSampler::new(ctx, self.cfg.vocab, rows))
+            .collect::<Result<_>>()?;
+        Ok(Some(bytes))
+    }
+
+    fn move_sampler_counts(
+        &self,
+        _ctx: &MetalContext,
+        scratch: &mut Scratch,
+        from: CountsSlot,
+        to: CountsSlot,
+    ) -> Result<()> {
+        swap_session_sampler(
+            &mut scratch.sampling,
+            &mut scratch.session_samplers,
+            from,
+            to,
+        )
+    }
+
     /// Both dense and MoE checkpoints can draft via built-in MTP or DFlash/DFlash2.
     fn max_drafts(&self) -> usize {
         if self.has_drafter() { self.draft_depth } else { 0 }
@@ -755,7 +1003,7 @@ impl LanguageModel for Qwen36Model {
             self.verify_max_drafts()
         );
         super::model::check_tokens(drafts, self.cfg.vocab)?;
-        scratch.draft_dists.write_point_mass(drafts)?;
+        scratch.sampling.draft_dists.write_point_mass(drafts)?;
         scratch.copy_drafts.clear();
         scratch.copy_drafts.extend_from_slice(drafts);
         Ok(())
@@ -908,10 +1156,9 @@ impl LanguageModel for Qwen36Model {
         // The GDN keeps its state after row 0 aside: the rollback if row 1's
         // draft is rejected.
         let snap = (rows > 1).then_some(0);
-        let vocab = self.cfg.vocab;
         // Exact Leviathan-Chen speculative sampling when `drafts` are either
         // the MTP/DFlash proposals or `ContextCopy` proposals staged via
-        // `set_copy_draft_dists`, whose distributions live in `scratch.draft_dists`.
+        // `set_copy_draft_dists`, whose distributions live in `scratch.sampling.draft_dists`.
         let use_spec = use_spec_sampling(
             samples(params),
             drafts,
@@ -931,36 +1178,18 @@ impl LanguageModel for Qwen36Model {
         let h = self.cfg.hidden;
         let df_aux = sc.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, rows));
         self.run_rows_with_aux(ctx, st, sc, rows, Logits::All, snap, df_aux, |pass| {
-            for r in 0..rows {
-                let logits = sc.logits.view(r * vocab, &[vocab])?;
-                let out = sc.draws.view(r, &[1])?;
-                if use_spec && r < drafts.len() {
-                    let dist = sc.draft_dists.slot(r)?;
-                    let draft_tok = sc.spec_tokens.view(1 + r, &[1])?;
-                    sample_spec_f32(
-                        ctx,
-                        pass,
-                        &logits,
-                        sc.sampler(),
-                        params,
-                        step0 + r,
-                        &dist,
-                        &draft_tok,
-                        &out,
-                    )?;
-                } else {
-                    sample_f32(
-                        ctx,
-                        pass,
-                        &logits,
-                        sc.sampler(),
-                        params,
-                        step0 + r,
-                        &out,
-                    )?;
-                }
-                pass.memory_barrier()?;
+            VerifySampling {
+                logits: &sc.logits,
+                tokens: &sc.spec_tokens,
+                draws: &sc.draws,
+                sampler: sc.sampler(),
+                params,
+                step0,
+                rows,
+                use_spec,
+                barriers: VerifyBarriers::AfterEachRow,
             }
+            .encode(ctx, pass, |r| sc.sampling.draft_dists.slot(r))?;
             if fold {
                 let tokens = sc.draws.view(0, &[rows])?;
                 let hin = sc.hidden_norm.view(0, &[rows * h])?;
@@ -979,7 +1208,8 @@ impl LanguageModel for Qwen36Model {
             }
             Ok(())
         })?;
-        let draws = scratch.draws.to_u32()?[..rows].to_vec();
+        let (draws, done) =
+            crate::generate::completed_verification(ctx, &scratch.draws, rows)?;
         state.spec = Some(super::model::VerifiedRows {
             pos: state.pos,
             pending,
@@ -992,7 +1222,7 @@ impl LanguageModel for Qwen36Model {
             verified_dflash2: state.last_draft_dflash2,
         });
         state.pos += rows;
-        Ok((draws, PendingPass::already_done(ctx)))
+        Ok((draws, done))
     }
 
     fn finish_speculation(
@@ -1019,20 +1249,20 @@ impl LanguageModel for Qwen36Model {
             .spec
             .take()
             .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
-        ensure!(accepted < rows, "{accepted} accepted of {} drafts", rows - 1);
-        state.pos = pos0 + 1 + accepted;
+        let kept = crate::spec_control::kept_rows(accepted, rows)?;
+        state.pos = pos0 + kept;
         state.last_verified_dflash2 = verified_dflash2;
         state.draft_vocab.note(pos0 + 1, &draws[..=accepted]);
         state.last_mtp_drafts.clear();
         scratch.copy_drafts.clear();
-        let need_replay = accepted + 1 < rows && accepted > 0;
-        if accepted + 1 < rows {
+        let need_replay = kept < rows && accepted > 0;
+        if kept < rows {
             // Back to the state after row 0; any accepted prefix past row 0
             // is replayed in the same pass as drafting below.
             state.take_gdn_snapshots();
         }
-        for &token in &draws[accepted + 1..] {
-            scratch.sampler().uncount(token);
+        if params.uses_penalties() {
+            scratch.sampler().uncount_rejected(&draws, kept);
         }
         let use_df2 = state.use_dflash2();
         state.last_draft_dflash2 = use_df2;
@@ -1041,9 +1271,8 @@ impl LanguageModel for Qwen36Model {
             && scratch.dflash2.is_some();
         let has_mtp = self.mtp.is_some() && state.mtp.is_some();
 
-        let propose = propose
-            && next_drafts > 0
-            && draft_fits(pos0 + 1 + accepted, state.max_capacity);
+        let propose =
+            propose && next_drafts > 0 && draft_fits(pos0 + kept, state.max_capacity);
         let (pairs, draft_ok) = mtp_pairs(pos0, accepted, propose, state.capacity);
         let limit = if draft_ok {
             let room = state.max_capacity.saturating_sub(state.pos + 2);
@@ -1122,15 +1351,14 @@ impl LanguageModel for Qwen36Model {
             if let (Some(df), Some(dst), Some(dsc)) =
                 (&self.dflash2, &st.dflash2, &sc.dflash2)
             {
-                let keep = accepted + 1;
                 df.materialize_ctx(
                     ctx,
                     &pass,
                     dst,
                     dsc,
                     &dsc.aux_verify,
-                    keep,
-                    crate::kernels::Arg::Const(keep),
+                    kept,
+                    crate::kernels::Arg::Const(kept),
                     pos0,
                     0,
                     &sc.dflash2_dequant,
@@ -1176,7 +1404,7 @@ impl LanguageModel for Qwen36Model {
                     dst,
                     dsc,
                     sc,
-                    pos0 + accepted + 1,
+                    pos0 + kept,
                     limit,
                     wide,
                     &params,
@@ -1188,7 +1416,7 @@ impl LanguageModel for Qwen36Model {
                 let chain_step0 = st
                     .hybrid
                     .as_ref()
-                    .map_or(step0 + accepted + 1, |h| h.next_mtp_rng_step(limit));
+                    .map_or(step0 + kept, |h| h.next_mtp_rng_step(limit));
                 self.encode_mtp_chain(
                     ctx,
                     &pass,
@@ -1250,6 +1478,33 @@ impl LanguageModel for Qwen36Model {
 
     fn extra_resident_bytes(&self) -> usize {
         self.ane_non_vulkan_bytes()
+    }
+
+    fn persistence_format(&self) -> Option<String> {
+        self.dflash2.is_none().then(|| {
+            disk_format(
+                &self.cfg,
+                self.kv_format,
+                &self.checkpoint_id,
+                self.mtp.as_ref().map(|m| m.checkpoint_id.as_str()),
+                self.prefill_rows,
+            )
+        })
+    }
+
+    fn read_snapshot(
+        &self,
+        ctx: &MetalContext,
+        r: &mut dyn Read,
+    ) -> Result<Qwen36Snapshot> {
+        ensure!(self.dflash2.is_none(), "DFlash2 sessions cannot be persisted");
+        Qwen36Snapshot::read(
+            ctx,
+            &self.cfg,
+            super::model::capacity_cap(self.context_cap),
+            self.mtp.is_some(),
+            r,
+        )
     }
 
     fn kv_format(&self) -> crate::kernels::attention::KvFormat {

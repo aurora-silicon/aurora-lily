@@ -945,3 +945,48 @@ fn nano_overlap_matches_serial_target() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn nano_disk_prefix_keeps_only_complete_mtp_pairs() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let state = |cap| -> Result<State> {
+        let kv = (0..27)
+            .map(|i| Tensor::zeros(&ctx, &[cap * KV_WIDTHS[i % 3]], DType::F32))
+            .collect::<Result<_>>()?;
+        Ok(State {
+            pos: 0,
+            cap,
+            max_cap: cap,
+            recurrent: f32s(&ctx, 1)?,
+            kv,
+            verified: None,
+        })
+    };
+    let mut src = state(11)?;
+    src.pos = 9;
+    let mut expected = Vec::new();
+    for (i, t) in src.kv.iter().enumerate() {
+        let data = vec![i as u8 + 1; t.byte_len()];
+        t.write_bytes(&data)?;
+        let rows = if i >= 24 { 8 } else { 9 };
+        expected.extend_from_slice(&data[..rows * KV_WIDTHS[i % 3] * 4]);
+    }
+    let mut bytes = Vec::new();
+    src.write_prefix(9, &mut bytes)?;
+    assert_eq!(bytes, expected);
+    for n in [0, 1, 3] {
+        let mut dst = state(4)?;
+        dst.read_prefix(&ctx, 9, n, &mut bytes.as_slice())?;
+        for (i, t) in dst.kv.iter().enumerate() {
+            let rows = if i >= 24 { n.saturating_sub(1) } else { n };
+            let (prefix, rest) = t.contents().split_at(rows * KV_WIDTHS[i % 3] * 4);
+            assert!(prefix.iter().all(|&x| x == i as u8 + 1));
+            assert!(rest.iter().all(|&x| x == 0));
+        }
+    }
+    let mut dst = state(4)?;
+    assert!(dst.read_prefix(&ctx, 9, 1, &mut &bytes[..bytes.len() - 1]).is_err());
+    bytes.push(1);
+    assert!(dst.read_prefix(&ctx, 9, 1, &mut bytes.as_slice()).is_err());
+    Ok(())
+}

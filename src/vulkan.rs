@@ -629,6 +629,7 @@ fn matrix8_f16(props: &[vk::CooperativeMatrixPropertiesKHR<'_>]) -> bool {
 /// The SPIR-V capabilities a device without matrix units cannot run:
 /// BFloat16TypeKHR, BFloat16DotProductKHR, BFloat16CooperativeMatrixKHR,
 /// CooperativeMatrixKHR.
+#[cfg(test)]
 const NEEDS_MATRIX_UNITS: [u32; 4] = [5116, 5117, 5118, 6022];
 const NEEDS_BFLOAT16: [u32; 3] = [5116, 5117, 5118];
 const CAP_COOPERATIVE_MATRIX: u32 = 6022;
@@ -793,6 +794,9 @@ struct Dev {
     /// enabled with 16x16x16 shapes: the 16x16 matrix-unit kernels (`_nax`,
     /// `_mu`) need both.
     matrix_units: bool,
+    /// The shape is necessary but insufficient. Some drivers implement
+    /// 16x16 with four 8x8 tiles and an incompatible register layout.
+    matrix_layout: AtomicBool,
     /// Whether the device advertises unsaturated subgroup 16x16x16
     /// SINT8 x UINT8 -> SINT32 cooperative matrices plus the 8-bit storage and
     /// subgroup features the INT8 grouped kernels require.
@@ -909,6 +913,37 @@ impl Drop for Dev {
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
+        }
+    }
+}
+
+/// A cold shader cache can leave driver code in thread exit handlers
+/// after vkDestroyInstance unloads the ICD. Keep only the active Borealis
+/// library mapped through process exit. Device, instance and model memory
+/// still have their ordinary lifetimes. Never load a second driver by name.
+fn retain_driver_code(device: &ash::Device) {
+    // SAFETY: the device dispatch pointer is live. dladdr supplies a
+    // NUL-terminated name valid while this device holds the ICD open.
+    unsafe {
+        let mut info = std::mem::MaybeUninit::<libc::Dl_info>::uninit();
+        let dispatch = device.fp_v1_0().create_compute_pipelines as *const c_void;
+        if libc::dladdr(dispatch, info.as_mut_ptr()) == 0 {
+            return;
+        }
+        let path = info.assume_init().dli_fname;
+        if path.is_null()
+            || CStr::from_ptr(path).to_bytes().rsplit(|&b| b == b'/').next()
+                != Some(b"libvulkan_asahi.so".as_slice())
+        {
+            return;
+        }
+        let handle = libc::dlopen(
+            path,
+            libc::RTLD_LAZY | libc::RTLD_NOLOAD | libc::RTLD_NODELETE,
+        );
+        if !handle.is_null() {
+            // NODELETE persists after balancing this temporary reference.
+            libc::dlclose(handle);
         }
     }
 }
@@ -1195,6 +1230,7 @@ impl Dev {
             let device = instance
                 .create_device(physical, &info, None)
                 .context("creating the Vulkan device")?;
+            retain_driver_code(&device);
             let queue = device.get_device_queue(queue_family, 0);
 
             let push = [vk::PushConstantRange::default()
@@ -1413,6 +1449,7 @@ impl Dev {
                 priority,
                 pageable_memory,
                 matrix_units,
+                matrix_layout: AtomicBool::new(false),
                 matrix16_int8_hw,
                 matrix16_int8: AtomicBool::new(false),
                 matrix8_bf16,
@@ -1468,22 +1505,30 @@ impl Dev {
                 "kernel '{name}' needs bfloat16 (SPIR-V capability {cap}), which this GPU lacks"
             );
         }
-        if !self.matrix_units
-            && !self.matrix8_bf16
-            && !self.matrix8_f16
-            && spirv_capabilities(&words).any(|c| c == CAP_COOPERATIVE_MATRIX)
-        {
+        let needs_cmat =
+            spirv_capabilities(&words).any(|c| c == CAP_COOPERATIVE_MATRIX);
+        if needs_cmat && !self.matrix_units && !self.matrix8_bf16 && !self.matrix8_f16 {
             bail!(
                 "kernel '{name}' needs cooperative matrices (SPIR-V capability {CAP_COOPERATIVE_MATRIX}), which this GPU lacks"
             );
         }
-        if !self.matrix_units
-            && (self.matrix8_bf16 || self.matrix8_f16)
+        // The probes use cooperative loads to discover the lane layout.
+        // The other 16x16 shaders index registers by hand. Check this on
+        // the first module load, including for direct, named dispatches.
+        if needs_cmat
+            && !self.matrix_layout.load(Ordering::Relaxed)
+            && !(self.matrix_units && name == "cmat_bf16_layout_probe")
             && spirv_needs_matrix16(&words)
         {
-            bail!("kernel '{name}' needs 16x16 matrix units, which this GPU lacks");
+            bail!(
+                "kernel '{name}' needs the 16x16 register layout, which this GPU lacks"
+            );
         }
-        if !self.matrix16_int8_hw && spirv_needs_matrix16_int8(&words) {
+        if needs_cmat
+            && !self.matrix16_int8.load(Ordering::Relaxed)
+            && !(self.matrix16_int8_hw && name == "cmat_i8_layout_probe")
+            && spirv_needs_matrix16_int8(&words)
+        {
             bail!("kernel '{name}' needs 16x16 INT8 matrix units, which this GPU lacks");
         }
         // SAFETY: `words` is a SPIR-V module.
@@ -3341,9 +3386,6 @@ fn watch(
 }
 
 pub struct MetalContext {
-    /// The exposed 16x16 products also match the register layout used by
-    /// the shaders. Module creation itself only needs device support.
-    matrix_layout: bool,
     dev: Arc<Dev>,
     pool: Rc<Pool>,
     /// Completion counter: the watcher raises it to a pass's value once the
@@ -3436,8 +3478,7 @@ impl MetalContext {
         ];
         let batch = env_usize("LILY_VK_BATCH")
             .map_or((SERIAL_BATCH, CONCURRENT_BATCH), |v| (v, v));
-        let mut ctx = Self {
-            matrix_layout: false,
+        let ctx = Self {
             pool: Rc::new(Pool {
                 dev: dev.clone(),
                 free: RefCell::new(Vec::new()),
@@ -3459,10 +3500,11 @@ impl MetalContext {
             batch,
             recorded: RefCell::new(None),
         };
-        ctx.matrix_layout = ctx.dev.matrix_units
+        let matrix_layout = ctx.dev.matrix_units
             && ctx.subgroup_arithmetic_vote()
             && ctx.probe_matrix16_layout("cmat_bf16_layout_probe");
-        if ctx.matrix_layout && ctx.dev.matrix16_int8_hw {
+        ctx.dev.matrix_layout.store(matrix_layout, Ordering::Relaxed);
+        if matrix_layout && ctx.dev.matrix16_int8_hw {
             let ok = ctx.probe_matrix16_layout("cmat_i8_layout_probe");
             ctx.dev.matrix16_int8.store(ok, Ordering::Relaxed);
         }
@@ -3802,7 +3844,7 @@ impl MetalContext {
     /// Whether the device supports the 16x16x16 products and the BF16
     /// register layout the matrix kernels use for their loads and stores.
     pub fn matrix_units(&self) -> bool {
-        self.matrix_layout
+        self.dev.matrix_layout.load(Ordering::Relaxed)
     }
 
     /// Whether the device supports subgroup 16x16x16 unsaturated

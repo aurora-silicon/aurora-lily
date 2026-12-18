@@ -784,7 +784,7 @@ pub fn gemm_q4_grouped_nt(
     let (_, k) = check_quant(w)?;
     ensure!(
         w.bits == 4 && w.group_size == 64 && k.is_multiple_of(64),
-        "grouped NAX GEMM needs 4-bit group-64 weights and K % 64 == 0"
+        "grouped Q4 GEMM needs 4-bit group-64 weights and K % 64 == 0"
     );
     let (s, ak) = (a.shape()[0], a.shape()[1]);
     ensure!(ak == k, "A K {ak} != weight K {k}");
@@ -793,7 +793,16 @@ pub fn gemm_q4_grouped_nt(
     ensure!(n.is_multiple_of(64), "grouped GEMM needs N % 64 == 0 (got {n})");
     ensure!(blocks.dtype() == DType::U32, "block map must be U32");
     ensure!(blocks.numel() >= n_blocks * 4 && n_blocks > 0, "bad block map");
-    let pipeline = ctx.pipeline(tile.nax_kernel(), SOURCE, MslVersion::V4_0)?;
+    let kernel = if ctx.matrix_units() {
+        tile.nax_kernel()
+    } else {
+        ensure!(ctx.matrix8_bf16(), "grouped Q4 GEMM needs BF16 cooperative matrices");
+        match tile {
+            MoeTile::T32Sg4 => "gemm_q4_nt_m8_grouped_t32x4",
+            MoeTile::T64Sg4 => "gemm_q4_nt_m8_grouped_t64x4",
+        }
+    };
+    let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V4_0)?;
     pass.dispatch_at(
         &pipeline,
         &[

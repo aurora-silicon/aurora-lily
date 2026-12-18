@@ -499,6 +499,7 @@ fn run_regscan(
     scale: f32,
     hk: usize,
     h: usize,
+    name: &str,
 ) -> (Vec<f32>, Vec<f32>) {
     let dim = GDN_HEAD_DIM;
     let m = a.len() / h;
@@ -511,23 +512,9 @@ fn run_regscan(
     let out = Tensor::zeros(ctx, &[m, h, dim], DType::BF16).expect("out");
 
     let pass = ctx.begin().expect("pass");
-    // The token-serial scan by name: the default route takes the chunked
-    // scan from `GDN_CHUNK_MIN_ROWS` rows.
     gdn_prefill_scan_named(
-        ctx,
-        &pass,
-        &t_qkv,
-        &ta,
-        &tb,
-        a_log,
-        dt_bias,
-        &staging,
-        state,
-        &out,
-        scale,
-        hk,
-        None,
-        "gdn_prefill_regscan",
+        ctx, &pass, &t_qkv, &ta, &tb, a_log, dt_bias, &staging, state, &out, scale, hk,
+        None, name,
     )
     .expect("gdn_prefill");
     pass.commit_wait().expect("commit");
@@ -679,7 +666,17 @@ fn gdn_prefill_regscan_matches_cpu() {
             let t_state =
                 Tensor::from_f32(&ctx, &init_state, &[h, dim, dim]).expect("state");
             let (out_reg, state_reg) = run_regscan(
-                &ctx, &qkv, &a, &b, &t_a_log, &t_dt_bias, &t_state, scale, hk, h,
+                &ctx,
+                &qkv,
+                &a,
+                &b,
+                &t_a_log,
+                &t_dt_bias,
+                &t_state,
+                scale,
+                hk,
+                h,
+                GDN_SCAN_KERNEL,
             );
 
             // Per-token cpu_ref reference over the same bf16-rounded
@@ -763,22 +760,36 @@ fn gdn_prefill_chunked_matches_cpu() {
             let tb = Tensor::from_f32_as_bf16(&ctx, &b, &[m, h]).expect("b");
             let st = staging_tensors(&ctx, m, hk, h);
             let qk_guard = guarded(&vec![0.0f32; m * 2 * hk * dim], 2 * hk * dim);
-            let run = |name: &str| {
+            let run = |name: Option<&str>| {
                 let staging = GdnRegscanStaging { qk_norm: &qk_guard, ..st.staging() };
                 let state =
                     Tensor::from_f32(&ctx, &init_state, &[h, dim, dim]).expect("state");
                 let out = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).expect("out");
                 let pass = ctx.begin().expect("pass");
-                gdn_prefill_scan_named(
-                    &ctx, &pass, &t_qkv, &ta, &tb, &t_a_log, &t_dt_bias, &staging,
-                    &state, &out, scale, hk, None, name,
-                )
+                if let Some(name) = name {
+                    gdn_prefill_scan_named(
+                        &ctx, &pass, &t_qkv, &ta, &tb, &t_a_log, &t_dt_bias, &staging,
+                        &state, &out, scale, hk, None, name,
+                    )
+                } else {
+                    gdn_prefill(
+                        &ctx, &pass, &t_qkv, &ta, &tb, &t_a_log, &t_dt_bias, &staging,
+                        &state, &out, scale, hk,
+                    )
+                }
                 .expect("scan");
                 pass.commit_wait().expect("commit");
                 (out.to_f32().expect("out"), state.to_f32().expect("state"))
             };
-            let (out_chunk, state_chunk) = run(GDN_CHUNK_SCAN);
-            let (out_reg, state_reg) = run("gdn_prefill_regscan");
+            // Without the 16x16 register layout, automatic routing must
+            // stay serial even with chunk staging and long guarded inputs.
+            let (out_reg, state_reg) = run(Some(GDN_SCAN_KERNEL));
+            let (out_chunk, state_chunk) =
+                run(ctx.matrix_units().then_some(GDN_CHUNK_SCAN));
+            if !ctx.matrix_units() {
+                assert_eq!(out_chunk, out_reg, "serial fallback output");
+                assert_eq!(state_chunk, state_reg, "serial fallback state");
+            }
 
             let (rqkv, ra, rb) = (
                 cpu_ref::round_bf16(&qkv),
@@ -869,6 +880,7 @@ fn gdn_prefill_regscan_chunk_carry_bit_identical() {
             scale,
             hk,
             h,
+            GDN_SCAN_KERNEL,
         );
 
         let state_chunked =
@@ -888,6 +900,7 @@ fn gdn_prefill_regscan_chunk_carry_bit_identical() {
                 scale,
                 hk,
                 h,
+                GDN_SCAN_KERNEL,
             );
             out_chunked.extend(out);
             final_chunked = state;
@@ -1255,6 +1268,7 @@ fn gdn_prefill_regscan_mid_states_match_prefix_scans() {
             scale,
             hk,
             h,
+            serial_scan(&ctx, n),
         );
         assert_eq!(got, mid_all[(n - 1) * per..n * per], "mid state after {n} tokens");
     }
@@ -1819,7 +1833,7 @@ fn gdn_verify_regscan_matches_unfused_bit_for_bit() {
             scale,
             hk,
             mid_fused.as_ref(),
-            GDN_SCAN_KERNEL,
+            GDN_VERIFY_KERNEL,
         )
         .unwrap();
         pass.commit_wait().unwrap();
@@ -1872,7 +1886,7 @@ fn gdn_verify_regscan_matches_unfused_bit_for_bit() {
             scale,
             hk,
             None,
-            GDN_SCAN_KERNEL,
+            GDN_VERIFY_KERNEL,
         )
         .is_err(),
         "F32 qkv must be rejected before fused dispatch"
@@ -1892,7 +1906,7 @@ fn gdn_verify_regscan_matches_unfused_bit_for_bit() {
             scale,
             hk,
             None,
-            GDN_SCAN_KERNEL,
+            GDN_VERIFY_KERNEL,
         )
         .is_err(),
         "F32 b must be rejected before fused dispatch"
@@ -1912,7 +1926,7 @@ fn gdn_verify_regscan_matches_unfused_bit_for_bit() {
             scale,
             hk,
             None,
-            GDN_SCAN_KERNEL,
+            GDN_VERIFY_KERNEL,
         )
         .is_err(),
         "F32 out must be rejected before fused dispatch"
@@ -1932,7 +1946,7 @@ fn gdn_verify_regscan_matches_unfused_bit_for_bit() {
             scale,
             hk,
             None,
-            GDN_SCAN_KERNEL,
+            GDN_VERIFY_KERNEL,
         )
         .is_err(),
         "short dt_bias must be rejected before fused dispatch"
@@ -1952,7 +1966,7 @@ fn gdn_verify_regscan_matches_unfused_bit_for_bit() {
             scale,
             hk,
             None,
-            GDN_SCAN_KERNEL,
+            GDN_VERIFY_KERNEL,
         )
         .is_err(),
         "F32 a must be rejected before fused dispatch"
@@ -1972,7 +1986,7 @@ fn gdn_verify_regscan_matches_unfused_bit_for_bit() {
             scale,
             hk,
             None,
-            GDN_SCAN_KERNEL,
+            GDN_VERIFY_KERNEL,
         )
         .is_err(),
         "F32 dt_bias must be rejected before fused dispatch"

@@ -20,6 +20,7 @@ use crate::gguf::{GgmlType, Gguf};
 use crate::glm53::model::Mapped;
 use crate::kernels::attention::{self as attn, KvCache, KvFormat};
 use crate::kernels::glm53::{self as g, QWeight};
+use crate::kernels::projection::{gemv_chunks, gemv_sets_chunked};
 use crate::kernels::qwen36::{self as k, GdnParams, GdnSnapshot, GdnState};
 use crate::kernels::sample::{
     DraftDists, SamplerScratch, SamplingParams, draft_params, draft_step,
@@ -78,50 +79,11 @@ pub(crate) fn verify_scratch_rows(has_mtp: bool, verify_max_drafts: usize) -> us
     if has_mtp { (verify_max_drafts + 1).max(MAX_ROWS) } else { MAX_ROWS }
 }
 
-/// Splits `m` rows into contiguous `(offset, count)` slices of at most
-/// `max_chunk` rows so wide verify passes stay on bit-exact GEMV kernels.
-pub(crate) fn row_chunks(
-    m: usize,
-    max_chunk: usize,
-) -> impl Iterator<Item = (usize, usize)> {
-    debug_assert!(max_chunk > 0);
-    (0..m).step_by(max_chunk).map(move |off| (off, (m - off).min(max_chunk)))
-}
-
 /// Whether `m` rows should use the 4-row K-split Qwen3.6 GEMVs
 /// (`gemv_q8_0_k4096` / `gemv_k2048`) rather than falling through to the
 /// single-read 8-row `glm53::gemv_sets` kernels (`gemv_sets_chunked`).
 pub(crate) fn use_narrow_gemv(m: usize, ty: GgmlType) -> bool {
     m <= MAX_ROWS || g::gemv_max_rows(ty) <= MAX_ROWS
-}
-
-/// Runs `g::gemv_sets` over `m` rows, chunking into disjoint slices of at most
-/// `g::gemv_max_rows(ty)` rows when `m` exceeds the kernel's row ceiling so
-/// every row keeps bit-exact `m = 1` summation order.
-fn gemv_sets_chunked(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    sets: &[(&QWeight, &Tensor)],
-    x: &Tensor,
-    m: usize,
-) -> Result<()> {
-    ensure!(!sets.is_empty(), "GEMV of 0 sets");
-    let max_chunk = g::gemv_max_rows(sets[0].0.ty);
-    if m <= max_chunk {
-        return g::gemv_sets(ctx, pass, sets, x, m);
-    }
-    let cols = sets[0].0.cols;
-    for (off, chunk) in row_chunks(m, max_chunk) {
-        let xv = x.view(off * cols, &[chunk * cols])?;
-        let mut yvs = Vec::with_capacity(sets.len());
-        for &(w, y) in sets {
-            yvs.push(y.view(off * w.rows, &[chunk * w.rows])?);
-        }
-        let chunk_sets: Vec<(&QWeight, &Tensor)> =
-            sets.iter().zip(&yvs).map(|((w, _), yv)| (*w, yv)).collect();
-        g::gemv_sets(ctx, pass, &chunk_sets, &xv, chunk)?;
-    }
-    Ok(())
 }
 
 /// Rows a prompt step takes at most (projections on the matrix units):
@@ -191,6 +153,9 @@ struct LayerW {
 pub struct Qwen36Model {
     pub cfg: Config,
     pub gguf: Gguf,
+    /// Identity of the loaded trunk and prefill implementation, captured
+    /// before the checkpoint path can be reused for a different model.
+    pub(super) checkpoint_id: String,
     mapped: Mapped,
     layers: Vec<LayerW>,
     embed: QWeight,
@@ -256,6 +221,7 @@ pub struct MtpW {
     head_norm: Tensor,
     mapped: Mapped,
     pub path: std::path::PathBuf,
+    pub(super) checkpoint_id: String,
 }
 
 fn load_block(m: &Mapped, cfg: &Config, il: usize, recurrent: bool) -> Result<LayerW> {
@@ -323,6 +289,7 @@ impl Qwen36Model {
         lock: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
         lock()?;
+        let generation = super::engine::file_generation(path)?;
         let gguf = Gguf::open(path)?;
         let cfg = Config::from_gguf(&gguf)?;
         super::schema::validate(&gguf, &cfg)?;
@@ -359,9 +326,28 @@ impl Qwen36Model {
         let prefill_rows = ane_ffn.as_ref().map_or(PREFILL_ROWS, |a| a.chunk_m);
         #[cfg(not(target_os = "linux"))]
         let prefill_rows = PREFILL_ROWS;
+        let mut checkpoint_id = super::engine::checkpoint_identity(&gguf, &generation)?;
+        // Precision and reduction order can change the entire cached prefix.
+        checkpoint_id.push_str(if ctx.matrix_units() { "-matrix" } else { "-gpu" });
+        #[cfg(target_os = "linux")]
+        if let Some(a) = &ane_ffn {
+            checkpoint_id.push_str(&format!(
+                "-ane-{}-{}-{}-",
+                a.quant.name(),
+                a.chunk_m,
+                a.min_rows
+            ));
+            for il in 0..cfg.n_layer {
+                let mask = u8::from(a.has_layer(il))
+                    | (u8::from(a.has_mixer_in(il)) << 1)
+                    | (u8::from(a.has_mixer_out(il)) << 2);
+                checkpoint_id.push(char::from(b'0' + mask));
+            }
+        }
         Ok(Self {
             cfg,
             gguf,
+            checkpoint_id,
             mapped,
             layers,
             embed,
@@ -419,6 +405,7 @@ impl Qwen36Model {
 
     /// Maps the MTP block of `path` (its `blk.<n_layer>` tensors only).
     pub fn load_mtp(&mut self, ctx: &MetalContext, path: &Path) -> Result<()> {
+        let generation = super::engine::file_generation(path)?;
         let g = Gguf::open(path)?;
         let arch = self.cfg.arch;
         ensure!(g.architecture()? == arch, "{} is not a {arch} GGUF", path.display());
@@ -456,6 +443,7 @@ impl Qwen36Model {
             head_norm: mapped.f32(&n("shared_head_norm"))?,
             mapped,
             path: path.to_path_buf(),
+            checkpoint_id: super::engine::checkpoint_identity(&g, &generation)?,
         });
         if std::env::var_os("LILY_NO_DRAFT_HEAD").is_none_or(|v| v == "0")
             && self.output.ty == crate::gguf::GgmlType::Q8_0
@@ -752,7 +740,7 @@ pub struct Qwen36State {
     pub(super) last_verified_dflash2: bool,
     /// Tracks whether recent tokens fall outside the narrow 98.6k draft head.
     pub(super) draft_vocab: DraftVocab,
-    /// Last MTP/DFlash proposals whose kept distributions live in `Scratch::draft_dists`
+    /// Last MTP/DFlash proposals whose kept distributions live in `Scratch::sampling`
     /// (verified against incoming `drafts` so synthetic verify calls never read
     /// stale distributions).
     pub(super) last_mtp_drafts: Vec<u32>,
@@ -911,6 +899,26 @@ impl GdnInputs {
     }
 }
 
+/// The penalty counts and the probability mass behind pending proposals
+/// must follow the same session across a turn. Swap buffer owners together.
+pub(super) struct SessionSampler {
+    sampler: SamplerScratch,
+    pub(super) draft_dists: DraftDists,
+}
+
+impl SessionSampler {
+    pub(super) fn new(
+        ctx: &MetalContext,
+        vocab: usize,
+        verify_rows: usize,
+    ) -> Result<Self> {
+        Ok(Self {
+            sampler: SamplerScratch::new(ctx, vocab)?,
+            draft_dists: DraftDists::new(ctx, verify_rows.saturating_sub(1).max(1))?,
+        })
+    }
+}
+
 /// Per-step intermediates, for up to [`Qwen36Model::prefill_rows`] rows.
 pub struct Scratch {
     pub tokens: Tensor,
@@ -978,8 +986,6 @@ pub struct Scratch {
     pub mtp_io: Tensor,
     /// F32[verify_rows]: the drafts' probabilities under the MTP head.
     pub mtp_prob: Tensor,
-    /// Kept draft distributions for Leviathan-Chen speculative sampling.
-    pub(super) draft_dists: DraftDists,
     /// Scratch for `argmax_prob_f32` during greedy MTP drafting.
     pub(super) draft_argmax_sums: Tensor,
     /// F32[vocab] initialized once to `-inf` for the narrow 98.6k draft head.
@@ -987,7 +993,9 @@ pub struct Scratch {
     pub logits: Tensor,
     /// The last (or only) row's logits: `logits[0..vocab]`.
     pub logits_last: Tensor,
-    sampler: SamplerScratch,
+    pub(super) sampling: SessionSampler,
+    /// Idle samplers parked by the server between round-robin turns.
+    pub(super) session_samplers: Vec<SessionSampler>,
     /// U32[2]: the ping-pong slots the in-graph sampler draws into.
     pub next_token: Tensor,
     /// U32[verify_rows]: a verify pass's draws, one a row.
@@ -1065,7 +1073,6 @@ impl Scratch {
         let logits = f(verify_rows * cfg.vocab)?;
         let narrow_logits =
             Tensor::from_f32(ctx, &vec![f32::NEG_INFINITY; cfg.vocab], &[cfg.vocab])?;
-        let draft_dists = DraftDists::new(ctx, verify_rows.saturating_sub(1).max(1))?;
         let draft_argmax_sums = f(crate::kernels::elementwise::ARGMAX_GROUPS)?;
         // The chunked GDN runs on the matrix units only (`k::gdn`).
         let gchunk = if r >= k::GDN_CHUNK_MIN_ROWS && ctx.matrix_units() {
@@ -1143,11 +1150,11 @@ impl Scratch {
             mtp_hn_step: f(h)?,
             mtp_io: u(1 + verify_rows)?,
             mtp_prob: f(verify_rows)?,
-            draft_dists,
             draft_argmax_sums,
             narrow_logits,
             logits,
-            sampler: SamplerScratch::new(ctx, cfg.vocab)?,
+            sampling: SessionSampler::new(ctx, cfg.vocab, verify_rows)?,
+            session_samplers: Vec::new(),
             next_token: u(2)?,
             draws: u(verify_rows)?,
             spec_tokens: u(verify_rows)?,
@@ -1176,7 +1183,7 @@ impl Scratch {
 
     /// The sampler's buffers.
     pub fn sampler(&self) -> &SamplerScratch {
-        &self.sampler
+        &self.sampling.sampler
     }
 }
 
@@ -1856,7 +1863,7 @@ impl Qwen36Model {
     /// Runs the DFlash / DFlash2 parallel block-diffusion drafter for `limit`
     /// proposals (`1..=df.config.max_drafts()`), writing token ids into
     /// `sc.mtp_io[1..=limit]`, top-1 probabilities into `sc.mtp_prob[0..limit]`,
-    /// and exact sparse distributions into `sc.draft_dists[0..limit]`.
+    /// and exact sparse distributions into `sc.sampling.draft_dists[0..limit]`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_dflash2_draft(
         &self,
@@ -2074,7 +2081,7 @@ impl Qwen36Model {
             rng_step,
             &out_tokens,
             &out_probs,
-            &sc.draft_dists,
+            &sc.sampling.draft_dists,
             &sc.dflash2_dequant,
         )
     }
@@ -2281,7 +2288,7 @@ impl Qwen36Model {
     /// from the already-computed normed MTP hidden row `sc.mtp_hn[row0]`.
     /// Writes token IDs to `sc.mtp_io[1..=limit]`, raw top probabilities to
     /// `sc.mtp_prob[0..limit]`, and kept draft distributions to
-    /// `sc.draft_dists[0..limit]` for exact Leviathan-Chen verification.
+    /// `sc.sampling.draft_dists[0..limit]` for exact Leviathan-Chen verification.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_mtp_chain(
         &self,
@@ -2312,12 +2319,12 @@ impl Qwen36Model {
             let logits = self.draft_head_logits(ctx, pass, sc, &hn, wide)?;
             let out = sc.mtp_io.view(1 + i, &[1])?;
             let prob = sc.mtp_prob.view(i, &[1])?;
-            let dist = sc.draft_dists.slot(i)?;
+            let dist = sc.sampling.draft_dists.slot(i)?;
             sample_draft_prob_f32(
                 ctx,
                 pass,
                 &logits,
-                &sc.sampler,
+                sc.sampler(),
                 &head_params,
                 draft_step(step0 + i),
                 &out,
@@ -2384,7 +2391,7 @@ impl Qwen36Model {
                 ctx,
                 pass,
                 &logits,
-                &sc.sampler,
+                sc.sampler(),
                 &SamplingParams::greedy(),
                 0,
                 &out,
@@ -2484,35 +2491,17 @@ impl Qwen36Model {
                 && k::gemv_q8_0_k4096_takes(sets[0].0)
                 && use_narrow_gemv(m, sets[0].0.ty)
             {
-                let (w, y) = sets[0];
-                if m <= MAX_ROWS {
-                    return k::gemv_q8_0_k4096(ctx, pass, w, x, y, m);
-                }
-                for (off, chunk) in row_chunks(m, MAX_ROWS) {
-                    let xv = x.view(off * w.cols, &[chunk * w.cols])?;
-                    let yv = y.view(off * w.rows, &[chunk * w.rows])?;
-                    k::gemv_q8_0_k4096(ctx, pass, w, &xv, &yv, chunk)?;
-                }
-                return Ok(());
+                return gemv_chunks(sets, x, m, MAX_ROWS, |group, xv, _, rows| {
+                    let (w, y) = group[0];
+                    k::gemv_q8_0_k4096(ctx, pass, w, xv, y, rows)
+                });
             }
             if sets.iter().all(|(w, _)| k::gemv_k2048_takes(w))
                 && sets.iter().any(|(w, _)| use_narrow_gemv(m, w.ty))
             {
-                if m <= MAX_ROWS {
-                    return k::gemv_k2048(ctx, pass, sets, x, m);
-                }
-                let cols = sets[0].0.cols;
-                for (off, chunk) in row_chunks(m, MAX_ROWS) {
-                    let xv = x.view(off * cols, &[chunk * cols])?;
-                    let mut yvs = Vec::with_capacity(sets.len());
-                    for &(w, y) in sets {
-                        yvs.push(y.view(off * w.rows, &[chunk * w.rows])?);
-                    }
-                    let chunk_sets: Vec<(&QWeight, &Tensor)> =
-                        sets.iter().zip(&yvs).map(|((w, _), yv)| (*w, yv)).collect();
-                    k::gemv_k2048(ctx, pass, &chunk_sets, &xv, chunk)?;
-                }
-                return Ok(());
+                return gemv_chunks(sets, x, m, MAX_ROWS, |group, xv, _, rows| {
+                    k::gemv_k2048(ctx, pass, group, xv, rows)
+                });
             }
             return gemv_sets_chunked(ctx, pass, sets, x, m);
         }

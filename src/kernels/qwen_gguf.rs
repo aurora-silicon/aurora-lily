@@ -7,6 +7,7 @@
 use anyhow::{Result, ensure};
 
 use crate::gguf::GgmlType;
+use crate::kernels::grouped_moe::{GroupTiles, Grouping};
 use crate::kernels::u32_bytes;
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
@@ -1447,57 +1448,6 @@ pub fn moe_grouped_supports(gate: GgmlType, down: GgmlType) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-/// Groups `pairs` routed expert ids in `sel` (`0..experts`) into `(slot_id,
-/// first_pair, count)` tiles of at most `cap` pairs, remapping each expert id
-/// through `slot_of[e]` into an expert-cache slab of `n_slots` slots.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn moe_group_slots_raw(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    sel: &Tensor,
-    pairs_out: &Tensor,
-    tiles_out: &Tensor,
-    tile_count_out: &Tensor,
-    slot_of: &Tensor,
-    pairs: usize,
-    experts: usize,
-    n_slots: usize,
-    cap: usize,
-) -> Result<()> {
-    ensure!(
-        slot_of.dtype() == DType::U32 && slot_of.numel() >= experts,
-        "grouped MoE slot table of {:?} len {} < {experts}",
-        slot_of.dtype(),
-        slot_of.numel()
-    );
-    let group_wg = if pairs <= 32 {
-        32
-    } else if pairs <= 64 {
-        64
-    } else {
-        ctx.max_workgroup_invocations().min(1024)
-    };
-    let name = if pairs <= 64 { "qg_moe_group_slots_small" } else { "qg_moe_group_slots" };
-    let group = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &group,
-        &[
-            sel.binding(),
-            pairs_out.binding(),
-            tiles_out.binding(),
-            tile_count_out.binding(),
-            slot_of.binding(),
-        ],
-        &[
-            &u32_bytes(pairs),
-            &u32_bytes(experts),
-            &u32_bytes(cap),
-            &u32_bytes(n_slots),
-        ],
-        Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (group_wg, 1, 1) },
-    )
-}
-
 fn dispatch_moe_group(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -1510,68 +1460,18 @@ fn dispatch_moe_group(
     cap: usize,
     max_wg: usize,
     parallel_scatter: bool,
-) -> Result<()> {
-    let small = pairs <= 64;
-    let group_wg = if pairs <= 32 {
-        32
-    } else if small {
-        64
-    } else {
-        ctx.max_workgroup_invocations().min(max_wg)
-    };
-    if let Some(table) = slot_of {
-        ensure!(
-            table.dtype() == DType::U32 && table.numel() >= experts,
-            "grouped MoE slot table of {:?} len {} < {experts}",
-            table.dtype(),
-            table.numel()
-        );
-        let name = if small {
-            "qg_moe_group_slots_small"
-        } else if parallel_scatter {
-            "qg_moe_group_slots_fast"
-        } else {
-            "qg_moe_group_slots"
-        };
-        let group = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
-        pass.dispatch_at(
-            &group,
-            &[
-                sel.binding(),
-                sc.pairs.binding(),
-                sc.tiles.binding(),
-                sc.tile_count.binding(),
-                table.binding(),
-            ],
-            &[
-                &u32_bytes(pairs),
-                &u32_bytes(experts),
-                &u32_bytes(cap),
-                &u32_bytes(n_slots),
-            ],
-            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (group_wg, 1, 1) },
+) -> Result<usize> {
+    GroupTiles { pairs: &sc.pairs, tiles: &sc.tiles, tile_count: &sc.tile_count }
+        .dispatch(
+            ctx,
+            pass,
+            sel,
+            slot_of.map(|table| (table, n_slots)),
+            pairs,
+            experts,
+            cap,
+            Grouping::Adaptive { max_wg, parallel_scatter },
         )
-    } else {
-        let name = if small {
-            "qg_moe_group_small"
-        } else if parallel_scatter {
-            "qg_moe_group_fast"
-        } else {
-            "qg_moe_group"
-        };
-        let group = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
-        pass.dispatch_at(
-            &group,
-            &[
-                sel.binding(),
-                sc.pairs.binding(),
-                sc.tiles.binding(),
-                sc.tile_count.binding(),
-            ],
-            &[&u32_bytes(pairs), &u32_bytes(experts), &u32_bytes(cap)],
-            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (group_wg, 1, 1) },
-        )
-    }
 }
 
 /// Validates shared grouped MoE weight dimensions and returns the number of
@@ -1651,11 +1551,10 @@ pub fn moe_grouped(
         "grouped MoE output"
     );
     let tile_rows = if r128 { 128 } else { 64 };
-    dispatch_moe_group(
+    let max_tiles = dispatch_moe_group(
         ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, tile_rows, 1024, true,
     )?;
     pass.memory_barrier()?;
-    let max_tiles = pairs.div_ceil(tile_rows) + experts;
     dispatch_moe_grouped_gate_up(
         ctx, pass, gate, up, down, ff, x, sc, used, max_tiles, r128,
     )?;
@@ -1843,12 +1742,11 @@ pub fn moe_grouped_routed_with_steps<'a>(
         gate, up, down, ff, hidden, x, sel, sc, slot_of, m, used, experts,
     )?;
     let tile_rows = if r128 { 128 } else { 64 };
-    dispatch_moe_group(
+    let max_tiles = dispatch_moe_group(
         ctx, &pass, sel, sc, slot_of, pairs, experts, n_slots, tile_rows, 1024, true,
     )?;
     pass.memory_barrier()?;
     pass = on_stage(pass)?;
-    let max_tiles = pairs.div_ceil(tile_rows) + experts;
     dispatch_moe_grouped_gate_up(
         ctx, &pass, gate, up, down, ff, x, sc, used, max_tiles, r128,
     )?;
@@ -2077,12 +1975,11 @@ pub fn moe_grouped_sgemm_routed_with_steps<'a>(
         && sgemm_moe_gate_up_bm8_name(gate.ty, true).is_some()
         && sgemm_moe_down_bm8_name(down.ty, true).is_some();
     let tile_rows = if use_tile_64 { 64 } else { 32 };
-    dispatch_moe_group(
+    let max_tiles = dispatch_moe_group(
         ctx, &pass, sel, sc, slot_of, pairs, experts, n_slots, tile_rows, 1024, false,
     )?;
     pass.memory_barrier()?;
     pass = on_stage(pass)?;
-    let max_tiles = pairs.div_ceil(tile_rows) + experts;
     let gu_name = use_tile_64
         .then(|| sgemm_moe_gate_up_bm8_name(gate.ty, true))
         .flatten()
@@ -2251,11 +2148,10 @@ fn moe_grouped_sgemm_routed_inner(
         && sgemm_moe_gate_up_bm8_name(gate.ty, true).is_some()
         && sgemm_moe_down_bm8_name(down.ty, true).is_some();
     let tile_rows = if use_tile_64 { 64 } else { 32 };
-    dispatch_moe_group(
+    let max_tiles = dispatch_moe_group(
         ctx, pass, sel, sc, slot_of, pairs, experts, n_slots, tile_rows, 1024, false,
     )?;
     pass.memory_barrier()?;
-    let max_tiles = pairs.div_ceil(tile_rows) + experts;
     let gu_name = can_bm8
         .then(|| sgemm_moe_gate_up_bm8_name(gate.ty, use_tile_64))
         .flatten()

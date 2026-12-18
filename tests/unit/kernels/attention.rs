@@ -2565,24 +2565,44 @@ fn sdpa_decode_single_q8_gate_matches_split_and_sigmoid() {
     scatter_kv(&ctx, &pass, &vc, &vt, 0).unwrap();
     pass.commit_wait().unwrap();
 
-    for len in [1usize, 7, 32, 64, 65, 128, 255, 256] {
+    for len in [1usize, 7, 32, 64, 65, 128, 140, 255, 256, 257, 260] {
         let out_unfused_attn = Tensor::zeros(&ctx, &[nq * d], DType::BF16).unwrap();
         let out_ref = Tensor::zeros(&ctx, &[nq * d], DType::BF16).unwrap();
         let out_fused = Tensor::zeros(&ctx, &[nq * d], DType::BF16).unwrap();
         let out_scratch = Tensor::zeros(&ctx, &[nq * d], DType::BF16).unwrap();
         let pass = ctx.begin().unwrap();
-        sdpa_decode(
-            &ctx,
-            &pass,
-            &tq,
-            &kc,
-            &vc,
-            &out_unfused_attn,
-            len,
-            scale,
-            Some((&partials, &stats)),
-        )
-        .unwrap();
+        // Mirror the gate's split boundary on both sides of 256 keys.
+        #[cfg(target_os = "linux")]
+        let single = len <= SDPA_SPLIT && ctx.max_workgroup_invocations() >= 256;
+        #[cfg(not(target_os = "linux"))]
+        let single = false;
+        if single {
+            sdpa_decode(
+                &ctx,
+                &pass,
+                &tq,
+                &kc,
+                &vc,
+                &out_unfused_attn,
+                len,
+                scale,
+                Some((&partials, &stats)),
+            )
+            .unwrap();
+        } else {
+            sdpa_decode_split64(
+                &ctx,
+                &pass,
+                &tq,
+                &kc,
+                &vc,
+                &out_unfused_attn,
+                len,
+                scale,
+                (&partials, &stats),
+            )
+            .unwrap();
+        }
         pass.level_barrier(&[&out_unfused_attn]).unwrap();
         crate::kernels::elementwise::sigmoid_mul_bf16(
             &ctx,

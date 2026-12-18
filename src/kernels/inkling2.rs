@@ -9,6 +9,7 @@ use anyhow::{Result, ensure};
 
 use crate::gguf::GgmlType;
 use crate::kernels::glm53::QWeight;
+use crate::kernels::grouped_moe::{GroupTiles, Grouping};
 use crate::kernels::{f32_bytes, u32_bytes};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion, Param};
 use crate::tensor::{DType, Tensor};
@@ -2361,31 +2362,16 @@ pub fn moe_grouped_mu_slotted(
     let total_pairs = rows * k_exp;
     let r128 = force_r128.unwrap_or(total_pairs >= 48 * n_expert);
     let tile_rows = if r128 { 128 } else { 64 };
-    let max_tiles = total_pairs.div_ceil(tile_rows) + n_expert;
-
-    if let Some((slot_of_t, n_slots)) = slot_of {
-        crate::kernels::qwen_gguf::moe_group_slots_raw(
-            ctx,
-            pass,
-            exp_ids,
-            pairs,
-            tiles,
-            tile_count,
-            slot_of_t,
-            total_pairs,
-            n_expert,
-            n_slots,
-            tile_rows,
-        )?;
-    } else {
-        let group = ctx.pipeline("glm53_moe_group", SOURCE, MslVersion::V3_1)?;
-        pass.dispatch_at(
-            &group,
-            &[exp_ids.binding(), pairs.binding(), tiles.binding(), tile_count.binding()],
-            &[&u32_bytes(total_pairs), &u32_bytes(n_expert), &u32_bytes(tile_rows)],
-            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (1024, 1, 1) },
-        )?;
-    }
+    let max_tiles = GroupTiles { pairs, tiles, tile_count }.dispatch(
+        ctx,
+        pass,
+        exp_ids,
+        slot_of,
+        total_pairs,
+        n_expert,
+        tile_rows,
+        Grouping::Fixed,
+    )?;
     crate::kernels::glm53::to_bf16(ctx, pass, x, xb, rows * h)?;
     pass.memory_barrier()?;
 
@@ -2641,31 +2627,16 @@ pub fn moe_grouped_sgemm_slotted(
         } else {
             64
         };
-    let max_tiles = total_pairs.div_ceil(tile_rows) + n_expert;
-
-    if let Some((slot_of_t, n_slots)) = slot_of {
-        crate::kernels::qwen_gguf::moe_group_slots_raw(
-            ctx,
-            pass,
-            exp_ids,
-            pairs,
-            tiles,
-            tile_count,
-            slot_of_t,
-            total_pairs,
-            n_expert,
-            n_slots,
-            tile_rows,
-        )?;
-    } else {
-        let group = ctx.pipeline("glm53_moe_group", SOURCE, MslVersion::V3_1)?;
-        pass.dispatch_at(
-            &group,
-            &[exp_ids.binding(), pairs.binding(), tiles.binding(), tile_count.binding()],
-            &[&u32_bytes(total_pairs), &u32_bytes(n_expert), &u32_bytes(tile_rows)],
-            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (1024, 1, 1) },
-        )?;
-    }
+    let max_tiles = GroupTiles { pairs, tiles, tile_count }.dispatch(
+        ctx,
+        pass,
+        exp_ids,
+        slot_of,
+        total_pairs,
+        n_expert,
+        tile_rows,
+        Grouping::Fixed,
+    )?;
     pass.memory_barrier()?;
 
     #[cfg(target_os = "linux")]

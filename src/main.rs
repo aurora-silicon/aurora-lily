@@ -380,11 +380,10 @@ struct Cli {
     #[arg(long, default_value_t = 32)]
     queue: usize,
 
-    /// Requests that decode together in one batched step when several
-    /// arrive at once (continuous batching, up to 4). A request decoding
-    /// alone keeps speculative decoding; requests sharing a step decode one
-    /// token each. 1 serves one request at a time. Default 4; the expert
-    /// cache serves one request at a time and refuses a value above 1.
+    /// Maximum active requests (default 4, up to 4). Use 1 for serial
+    /// service. Qwen4 can share GPU steps. Its expert-cache plan refuses
+    /// values above 1. Qwen3.6 can rotate single-session turns with
+    /// LILY_SESSION_RR=1 when the cache budget permits.
     #[arg(long)]
     max_batch: Option<usize>,
 

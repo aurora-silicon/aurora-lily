@@ -691,6 +691,20 @@ fn plan_expert_slots(
     Some(((budget / slice.max(1)) as usize).max(2 * num_experts).min(slices as usize))
 }
 
+/// The native checkpoint is often larger than the Vulkan heap even when
+/// it fits in RAM. Keep the OS reserve against RAM and the driver's headroom
+/// against the heap, without subtracting either of them twice.
+#[cfg(any(target_os = "linux", test))]
+fn native_footprint_limit(
+    ram: Option<u64>,
+    limit: Option<u64>,
+    heap: u64,
+) -> Option<u64> {
+    let target = ram.map_or(limit, |r| Some(footprint_target(r, limit)));
+    let cap = super::model::cap_limit_to_working_set(u64::MAX, heap);
+    if cap < target.unwrap_or(u64::MAX) { Some(cap) } else { limit }
+}
+
 /// How many expert slots this machine can afford: `None` when the whole
 /// checkpoint fits its memory with room to work (the current footprint),
 /// otherwise the slots left after the resident weights, about 4.5 GB of
@@ -749,13 +763,13 @@ fn auto_expert_slots(
         target as f64 / GB as f64,
         match (ram, limit) {
             (Some(r), Some(l)) if l < footprint_target(r, None) =>
-                format!("--memory-limit-gb {:.1}", l as f64 / GB as f64),
+                format!("memory ceiling {:.1} GB", l as f64 / GB as f64),
             (Some(r), _) => format!(
                 "{:.1} GB of memory less a {:.1} GB reserve",
                 r as f64 / GB as f64,
                 memory_reserve(r) as f64 / GB as f64
             ),
-            (None, _) => "--memory-limit-gb, the machine's memory unknown".into(),
+            (None, _) => "memory ceiling, the machine's memory unknown".into(),
         },
         other as f64 / GB as f64,
         session as f64 / GB as f64,
@@ -1113,6 +1127,12 @@ pub fn load(
     let machine_memory = machine_memory.or_else(physical_memory);
     let planned = expert_slots.is_none();
     let expert_slots = expert_slots.or_else(|| {
+        #[cfg(target_os = "linux")]
+        let memory_limit = native_footprint_limit(
+            machine_memory,
+            memory_limit,
+            ctx.recommended_working_set() as u64,
+        );
         auto_expert_slots(
             loader.checkpoint(),
             config,

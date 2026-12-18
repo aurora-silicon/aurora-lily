@@ -6,6 +6,33 @@ session cache. Measured numbers in this document are from an M5 Max
 (40-core GPU, 128 GB) running the full Qwen3.8-Flash-Next conversion; the
 method behind them is in [performance.md](performance.md).
 
+## Adding a generation model
+
+Implement `LanguageModel` and the state, snapshot and scratch interfaces
+in `src/engine.rs`. Add the architecture names and aliases to
+`src/registry.rs` once for the server, benchmark, probe and checkpoint
+tests. The dispatch selects a concrete model at startup. Embedding models
+have their own entry points.
+
+- Reuse the projection and grouped MoE helpers in `src/kernels/` for
+  compatible weight layouts. The model selects the kernel family and
+  workgroup sizes. On Linux, `ane_ffn` also handles projection loading,
+  memory admission and row splits. Keep overlap and synchronization
+  decisions with the graph.
+- Use the shared verifier sampling and prefix accounting in
+  `kernels::sample` and `spec_control`. The model owns rollback and the
+  point where verified rows become visible to the next step.
+- A GGUF loader can reuse the expert-cache builder and fitting routines
+  in `qwen4exp::expert_cache`. Supply model-specific scratch and session
+  costs. Exposing cache statistics is independent of opting into Qwen4's
+  single-session plan.
+- For disk support, use `PrefixVisitor` to describe the tensor layout
+  once for writing and restoring shorter prefixes. Snapshot any recurrent
+  state and version the disk format with the checkpoint and execution
+  settings needed for a compatible restore.
+- Register session and speculation cases in `tests/test_engine_conformance.rs`.
+  See [the checkpoint test instructions](../CONTRIBUTING.md#engine-conformance).
+
 ## The checkpoint's architecture
 
 Qwen3.8-Flash-Next (`model_type` `qwen4_exp`) is a 48-layer decoder with

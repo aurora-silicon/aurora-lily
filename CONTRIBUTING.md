@@ -30,6 +30,32 @@ Two things to know before trusting a green run:
 - **The tests share one GPU.** Pass `--test-threads=1` for anything that loads
   a model.
 
+### Engine conformance
+
+Run one backend at a time on a machine that can load its checkpoint.
+The session case exercises interrupted prefill, growth, forks, decode
+and disk restore where available. The speculation case also needs a
+drafter supporting at least two proposals. It checks rollback at each
+acceptance boundary and seeded replay. An explicitly selected case fails
+if the checkpoint or required capability is missing.
+
+```sh
+LILY_QWEN36_GGUF=/path/to/model.gguf cargo test --release --locked \
+  --test test_engine_conformance -- --ignored --test-threads=1 qwen36::session
+```
+
+Use the module prefix alone (for example `qwen36::`) to run both cases.
+
+| Module | Checkpoint variable |
+|---|---|
+| `qwen4exp` | `LILY_MODEL_DIR_FLASH` |
+| `qwen36` | `LILY_QWEN36_GGUF` |
+| `gemma4` | `LILY_GEMMA4_GGUF` |
+| `glm53` | `LILY_GLM53_GGUF` |
+| `deepseek4` | `LILY_DS4_GGUF` |
+| `inkling2` | `LILY_INKLING2_GGUF` |
+| `mistral5` (Linux) | `LILY_MISTRAL5_DIR` |
+
 ## Adding a kernel
 
 Every kernel is checked against a plain-Rust f32 reference in

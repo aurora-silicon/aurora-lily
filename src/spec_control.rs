@@ -17,6 +17,41 @@
 //!   table over the prompt and generated tokens, proposing verbatim
 //!   continuations on edit-heavy or repetitive turns at zero GPU draft cost.
 
+/// A verifier can shorten the proposal at the context boundary. The last
+/// row always supplies a fresh draw, even if it happens to equal the first
+/// proposal that did not fit. Only the preceding rows can confirm drafts.
+pub(crate) struct VerifiedPrefix {
+    pub verified: usize,
+    pub confirmed: usize,
+}
+
+pub(crate) fn verified_prefix(
+    proposals: &[u32],
+    draws: &[u32],
+) -> anyhow::Result<VerifiedPrefix> {
+    anyhow::ensure!(
+        !draws.is_empty() && draws.len() - 1 <= proposals.len(),
+        "verify returned {} draws for {} proposals",
+        draws.len(),
+        proposals.len()
+    );
+    let verified = draws.len() - 1;
+    let confirmed = proposals[..verified]
+        .iter()
+        .zip(draws)
+        .take_while(|(draft, draw)| draft == draw)
+        .count();
+    Ok(VerifiedPrefix { verified, confirmed })
+}
+
+/// The pending input and one row per accepted draft stay fed. Their draws
+/// include the token that starts the next step. An early stop can shorten
+/// this prefix further than the first mismatch.
+pub(crate) fn kept_rows(accepted: usize, rows: usize) -> anyhow::Result<usize> {
+    anyhow::ensure!(accepted < rows, "{accepted} drafts accepted in {rows} rows");
+    Ok(accepted + 1)
+}
+
 /// Whether dynamic adaptive depth is enabled by environment (`LILY_ADAPTIVE_DEPTH`).
 /// Enabled by default; set `LILY_ADAPTIVE_DEPTH=0` (or `off`/`false`) for fixed depth.
 pub fn adaptive_depth_env() -> bool {
@@ -991,11 +1026,11 @@ impl ContextCopy {
         self.prev_full_copy =
             used_copy && drafted >= NARROW_COPY && accepted == drafted;
         if used_copy {
-            let obs = if drafted > 0 {
-                (accepted as f64 / drafted as f64).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+            // When only the pending input fit, no copy was tested.
+            if drafted == 0 {
+                return;
+            }
+            let obs = (accepted as f64 / drafted as f64).clamp(0.0, 1.0);
             self.copy_alpha = 0.70 * self.copy_alpha + 0.30 * obs;
             self.copy_steps += 1;
             if accepted == 0 {

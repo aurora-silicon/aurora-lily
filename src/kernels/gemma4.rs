@@ -9,6 +9,7 @@ use anyhow::{Result, ensure};
 
 use crate::gguf::GgmlType;
 use crate::kernels::glm53::QWeight;
+use crate::kernels::grouped_moe::{GroupTiles, Grouping};
 use crate::kernels::{f32_bytes, u32_bytes};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
@@ -970,39 +971,22 @@ pub fn moe_grouped_slotted(
             && down.rows == expected_slots * hidden,
         "grouped experts of {ff} x {hidden} (expected {expected_slots} slots)"
     );
-    if let Some((table, n_slots)) = slot_of {
-        crate::kernels::qwen_gguf::moe_group_slots_raw(
-            ctx,
-            pass,
-            sel,
-            &sc.pairs,
-            &sc.tiles,
-            &sc.tile_count,
-            table,
-            pairs,
-            experts,
-            n_slots,
-            tile_rows,
-        )?;
-    } else {
-        let group = ctx.pipeline("glm53_moe_group", SOURCE, MslVersion::V3_1)?;
-        pass.dispatch_at(
-            &group,
-            &[
-                sel.binding(),
-                sc.pairs.binding(),
-                sc.tiles.binding(),
-                sc.tile_count.binding(),
-            ],
-            &[&u32_bytes(pairs), &u32_bytes(experts), &u32_bytes(tile_rows)],
-            Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (1024, 1, 1) },
-        )?;
-    }
+    let outputs =
+        GroupTiles { pairs: &sc.pairs, tiles: &sc.tiles, tile_count: &sc.tile_count };
+    let max_tiles = outputs.dispatch(
+        ctx,
+        pass,
+        sel,
+        slot_of,
+        pairs,
+        experts,
+        tile_rows,
+        Grouping::Fixed,
+    )?;
     if mu {
         crate::kernels::glm53::to_bf16(ctx, pass, x, &sc.xb, m * hidden)?;
     }
     pass.memory_barrier()?;
-    let max_tiles = pairs.div_ceil(tile_rows) + experts;
     let gemm = |w: &QWeight,
                 x: &Tensor,
                 y: &Tensor,

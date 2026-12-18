@@ -17,6 +17,7 @@ use crate::kernels::elementwise::copy_words;
 use crate::kernels::glm53::{
     self as k, GemvLayout, KdaInputs, KdaParams, PoolParams, QWeight, Rows,
 };
+use crate::kernels::projection::{gemv_sets_chunked, gemv_with_chunked};
 use crate::kernels::sample::{
     DraftDists, SamplerScratch, SamplingParams, draft_params, draft_step,
     sample_draft_prob_f32,
@@ -48,6 +49,30 @@ pub(crate) struct Mapped {
     pub(crate) buffers: Vec<Buffer>,
 }
 
+/// Count the union of the selected file ranges in offset order. Gaps left
+/// by streamed weights cost nothing. Aliases count only once. This is a
+/// lower bound before page rounding, workspaces and the session cache.
+#[cfg(target_os = "linux")]
+fn check_mapping_size(
+    ranges: impl Iterator<Item = (u64, u64)>,
+    heap: u64,
+) -> Result<()> {
+    let (mut end, mut needed) = (0u64, 0u64);
+    for (start, bytes) in ranges {
+        let next = start.checked_add(bytes).context("GGUF range overflow")?;
+        needed += next.saturating_sub(start.max(end));
+        end = end.max(next);
+    }
+    const GIB: f64 = (1u64 << 30) as f64;
+    ensure!(
+        needed <= heap,
+        "selected GGUF weights alone need at least {:.2} GiB, exceeding the Vulkan heap of {:.2} GiB. Use a smaller quantization or a device with a larger heap",
+        needed as f64 / GIB,
+        heap as f64 / GIB
+    );
+    Ok(())
+}
+
 impl Mapped {
     pub(crate) fn map(ctx: &MetalContext, g: &Gguf) -> Result<Self> {
         Self::map_only(ctx, g, |_| true)
@@ -67,6 +92,14 @@ impl Mapped {
         let mut order: Vec<&TensorInfo> =
             g.tensors.iter().filter(|t| keep(t)).collect();
         order.sort_by_key(|t| t.offset);
+        // Metal's recommended working set is advisory. Vulkan mappings
+        // all come from the same fixed heap on this backend.
+        #[cfg(target_os = "linux")]
+        check_mapping_size(
+            order.iter().map(|t| (t.offset, t.bytes)),
+            ctx.recommended_working_set() as u64,
+        )
+        .with_context(|| format!("mapping {}", g.path.display()))?;
         let mut tensors = std::collections::HashMap::new();
         let mut buffers = Vec::new();
         let mut i = 0;
@@ -2734,60 +2767,6 @@ fn gemv_chunked(
     m: usize,
 ) -> Result<()> {
     gemv_sets_chunked(ctx, pass, &[(w, y)], x, m)
-}
-
-fn gemv_sets_chunked(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    sets: &[(&QWeight, &Tensor)],
-    x: &Tensor,
-    m: usize,
-) -> Result<()> {
-    ensure!(!sets.is_empty(), "GEMV of 0 sets");
-    let w0 = sets[0].0;
-    let limit = k::gemv_max_rows(w0.ty);
-    if m <= limit {
-        return k::gemv_sets(ctx, pass, sets, x, m);
-    }
-    for off in (0..m).step_by(limit) {
-        let chunk = (m - off).min(limit);
-        let xv = x.view(off * w0.cols, &[chunk * w0.cols])?;
-        let mut yvs: Vec<Tensor> = Vec::with_capacity(sets.len());
-        for &(w, y) in sets {
-            yvs.push(y.view(off * w.rows, &[chunk * w.rows])?);
-        }
-        let chunk_sets: Vec<(&QWeight, &Tensor)> =
-            sets.iter().zip(&yvs).map(|((w, _), yv)| (*w, yv)).collect();
-        k::gemv_sets(ctx, pass, &chunk_sets, &xv, chunk)?;
-    }
-    Ok(())
-}
-
-fn gemv_with_chunked(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    w: &QWeight,
-    x: &Tensor,
-    y: &Tensor,
-    m: usize,
-    l: GemvLayout,
-) -> Result<()> {
-    let limit = k::gemv_max_rows(w.ty);
-    if m <= limit {
-        return k::gemv_with(ctx, pass, w, x, y, m, l);
-    }
-    let x_groups = w.rows.div_ceil(l.x_group);
-    let y_stride = if l.y_row_stride == 0 { w.rows } else { l.y_row_stride };
-    for off in (0..m).step_by(limit) {
-        let chunk = (m - off).min(limit);
-        let xv = x.view(
-            off * l.x_row_stride,
-            &[(chunk - 1) * l.x_row_stride + x_groups * w.cols],
-        )?;
-        let yv = y.view(off * y_stride, &[(chunk - 1) * y_stride + w.rows])?;
-        k::gemv_with(ctx, pass, w, &xv, &yv, chunk, l)?;
-    }
-    Ok(())
 }
 
 fn read(t: &Tensor, n: usize) -> Result<Vec<f32>> {

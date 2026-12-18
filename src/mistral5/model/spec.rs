@@ -5,8 +5,8 @@
 
 use super::*;
 use crate::kernels::sample::{
-    DraftDists, draft_params, draft_step, sample_draft_f32, sample_draft_prob_f32,
-    sample_spec_f32,
+    DraftDists, VerifyBarriers, VerifySampling, draft_params, draft_step,
+    sample_draft_f32, sample_draft_prob_f32,
 };
 use crate::spec_control::{MAX_COPY, NARROW_COPY};
 use anyhow::Context;
@@ -419,29 +419,23 @@ impl Nano {
         )?;
         g.read(s, &self.w.readout, &spec.hidden)?;
         g.linear(&self.w.output, &spec.hidden, &spec.logits, false)?;
-        for r in 0..rows {
-            let logits = spec.logits.view(r * VOCAB, &[VOCAB])?;
-            let out = spec.draws.view(r, &[1])?;
-            if !params.is_greedy() && r < drafts.len() {
-                sample_spec_f32(
-                    ctx,
-                    &g.pass,
-                    &logits,
-                    &s.sampler,
-                    params,
-                    step + r,
-                    &spec.dists.slot(r)?,
-                    &token.view(r + 1, &[1])?,
-                    &out,
-                )?;
-            } else {
-                sample_f32(ctx, &g.pass, &logits, &s.sampler, params, step + r, &out)?;
-            }
+        VerifySampling {
+            logits: &spec.logits,
+            tokens: &token,
+            draws: &spec.draws,
+            sampler: &s.sampler,
+            params,
+            step0: step,
+            rows,
+            use_spec: !params.is_greedy(),
+            barriers: VerifyBarriers::None,
         }
+        .encode(ctx, &g.pass, |r| spec.dists.slot(r))?;
         g.catch_up(mtp, &self.w.embedding, state, s, &token, &spec.hidden)?;
         g.pass.commit_wait()?;
-        let draws = spec.draws.view(0, &[rows])?.to_u32()?;
-        let confirmed = drafts.iter().zip(&draws).take_while(|(a, b)| a == b).count();
+        let (draws, done) =
+            crate::generate::completed_verification(ctx, &spec.draws, rows)?;
+        let confirmed = crate::spec_control::verified_prefix(drafts, &draws)?.confirmed;
         state.verified = Some(Verified {
             draws: draws.clone(),
             step,
@@ -450,7 +444,7 @@ impl Nano {
             confirmed,
         });
         state.advance(rows);
-        Ok((draws, PendingPass::already_done(ctx)))
+        Ok((draws, done))
     }
 
     pub(super) fn finish_rows(
@@ -464,7 +458,7 @@ impl Nano {
         let v = state.verified.take().context("no pending Nano verification")?;
         ensure!(accepted <= v.confirmed, "accepted an unverified Nano token");
         let spec = s.spec.as_ref().context("missing Nano MTP scratch")?;
-        let kept = accepted + 1;
+        let kept = crate::spec_control::kept_rows(accepted, v.draws.len())?;
         let rollback = kept < v.draws.len();
         state.pos -= v.draws.len() - kept;
         let draft_next = propose && v.next > 0 && state.pos + 1 < state.max_cap;
@@ -474,9 +468,7 @@ impl Nano {
         let g = Graph { split: None, ctx, pass: ctx.begin()?, rows: 1 };
         if rollback {
             if v.params.uses_penalties() {
-                for &id in &v.draws[kept..] {
-                    s.sampler.uncount(id);
-                }
+                s.sampler.uncount_rejected(&v.draws, kept);
             }
             g.copy(
                 &spec.replay.view(accepted * RECURRENT, &[RECURRENT])?,

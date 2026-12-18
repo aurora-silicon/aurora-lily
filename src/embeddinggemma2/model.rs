@@ -728,7 +728,15 @@ impl EmbeddingGemma2Model {
         let mu = ctx.matrix_units();
         sc.ensure_capacity(ctx, cfg, m, b)?;
         sc.ensure_layer_fallbacks(ctx, cfg, &self.layers, m, mu)?;
-        sc.ensure_i8_scratch(ctx, cfg, &self.layers, m)?;
+        // Packing short multimodal requests must not, by itself, switch
+        // their activations from BF16 to INT8. The scratch can also be
+        // left over from a longer request, so gate its use independently.
+        let allow_i8 = m > 32
+            && (soft.is_none()
+                || batch.seq_starts.windows(2).any(|w| w[1] - w[0] > 32));
+        if allow_i8 {
+            sc.ensure_i8_scratch(ctx, cfg, &self.layers, m)?;
+        }
 
         stage_u32(&sc.tokens, &batch.tokens)?;
         stage_u32(&sc.positions, &batch.positions)?;
@@ -892,7 +900,7 @@ impl EmbeddingGemma2Model {
             let heads_bf16 = sc.heads_bf16.view(0, &[m * qw])?;
             let heads_f32 = sc.heads_f32.view(0, &[m * qw])?;
 
-            let i8_sc = sc.i8_scratch.as_ref();
+            let i8_sc = sc.i8_scratch.as_ref().filter(|_| allow_i8);
             k::proj_sets_i8(
                 ctx,
                 &pass,

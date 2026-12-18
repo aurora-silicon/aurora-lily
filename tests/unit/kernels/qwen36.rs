@@ -485,6 +485,12 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
 fn moe_grouped_q4_k_q8_0_match_per_pair_kernels() {
     use crate::kernels::glm53::{MoeGroupScratch, moe_down, moe_gate_up, moe_grouped};
     let ctx = ctx();
+    if !ctx.matrix_units() {
+        for name in ["glm53_gemm_moe_gate_up_q4_k", "glm53_gemm_moe_gate_up_q8_0"] {
+            assert!(ctx.pipeline(name, "", MslVersion::V4_0).is_err());
+        }
+        return;
+    }
     let mut rng = StdRng::seed_from_u64(41);
     let (experts, hidden, ff, used) = (12, 512, 512, 8);
     // 70 rows: 560 pairs, the 64-row tiles; 80 rows (640 pairs, past 48 an
@@ -877,6 +883,19 @@ fn gemv_q8_0_k4096_matches_glm53() {
     let raw = random_blocks(&mut rng, GgmlType::Q8_0, rows * cols);
     let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
     let xs = f32s(&mut rng, 4 * cols, -2.0, 2.0);
+    // A contiguous row selects the 8-lane G16 kernel on M4. Keep the
+    // original GLM comparison against the same 32-lane kernel everywhere
+    // by padding its activation stride to a non-vector multiple.
+    let padded: Vec<_> = xs
+        .chunks_exact(cols)
+        .flat_map(|x| x.iter().copied().chain([f32::NAN]))
+        .collect();
+    let xp = tensor(&ctx, &padded);
+    let layout = crate::kernels::glm53::GemvLayout {
+        x_group: rows,
+        x_row_stride: cols + 1,
+        y_row_stride: rows,
+    };
     let one: Vec<Vec<f32>> = (0..4)
         .map(|i| {
             let x = tensor(&ctx, &xs[i * cols..(i + 1) * cols]);
@@ -888,13 +907,44 @@ fn gemv_q8_0_k4096_matches_glm53() {
     for m in 1..=4 {
         let x = tensor(&ctx, &xs[..m * cols]);
         let (a, b) = (guarded(&ctx, m * rows), zeros(&ctx, m * rows, DType::F32));
+        let routed = (m == 4).then(|| zeros(&ctx, m * rows, DType::F32));
         run(&ctx, |p| {
             gemv_q8_0_k4096(&ctx, p, &w, &x, &a, m).unwrap();
-            crate::kernels::glm53::gemv(&ctx, p, &w, &x, &b, m).unwrap();
+            crate::kernels::glm53::gemv_with(&ctx, p, &w, &xp, &b, m, layout).unwrap();
+            if let Some(y) = &routed {
+                crate::kernels::glm53::gemv(&ctx, p, &w, &x, y, m).unwrap();
+            }
         });
         let (a, b) = (unguard(&a, m * rows, &format!("m {m}")), b.to_f32().unwrap());
         assert!(a.iter().chain(&b).all(|v| v.is_finite()), "m {m}: non-finite output");
         assert_close(&a, &b, 1e-5, 1e-5);
+        if let Some(y) = routed {
+            // The G16 kernel applies each scale before the FMA. Compare
+            // both accumulation orders to the same dequantized f64 dot.
+            let y = y.to_f32().unwrap();
+            let mut deq = vec![0.0f32; rows * cols];
+            dequantize(GgmlType::Q8_0, &raw, &mut deq).unwrap();
+            for (r, weight) in deq.chunks_exact(cols).enumerate() {
+                for (i, x) in xs.chunks_exact(cols).enumerate() {
+                    // Scale the error by the absolute products so
+                    // cancellation does not shrink the rounding budget.
+                    let (mut dot, mut l1) = (0.0f64, 0.0f64);
+                    for (&u, &v) in x.iter().zip(weight) {
+                        let term = f64::from(u) * f64::from(v);
+                        dot += term;
+                        l1 += term.abs();
+                    }
+                    let idx = i * rows + r;
+                    for got in [a[idx], b[idx], y[idx]] {
+                        assert!(
+                            (f64::from(got) - dot).abs()
+                                <= f64::from(f32::EPSILON) * l1,
+                            "activation {i} row {r}: {got} vs {dot}"
+                        );
+                    }
+                }
+            }
+        }
         for (i, row) in one.iter().enumerate().take(m) {
             let got = &a[i * rows..(i + 1) * rows];
             for (k, (u, v)) in got.iter().zip(row).enumerate() {

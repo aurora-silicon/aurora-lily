@@ -40,7 +40,8 @@ fn wide_verify_gates_on_ram_and_memory_limit() {
 
 #[test]
 fn row_chunks_partition_wide_verify_rows_exact() {
-    use crate::gemma4::model::row_chunks;
+    let row_chunks =
+        |m, limit| crate::kernels::projection::row_chunks(m, limit).collect::<Vec<_>>();
     assert_eq!(row_chunks(16, 4), vec![(0, 4), (4, 4), (8, 4), (12, 4)]);
     assert_eq!(row_chunks(16, 8), vec![(0, 8), (8, 8)]);
     assert_eq!(row_chunks(13, 4), vec![(0, 4), (4, 4), (8, 4), (12, 1)]);
@@ -386,7 +387,15 @@ fn speculation_at_rest_restores_and_forks_like_plain_decoding() {
 /// The prompt run a memory limit takes from the runs' fitted contexts.
 #[test]
 fn the_prompt_run_keeps_16k_tokens_or_the_shortest_runs_context() {
-    let pick = |fits: &[(usize, Option<usize>)]| choose_prompt_run(fits).map(|i| fits[i].0);
+    let pick = |fits: &[(usize, Option<usize>)]| {
+        let mut contexts = fits.iter().map(|f| f.1);
+        PROMPT_RUN_POLICY
+            .select(fits.iter().map(|f| f.0), |_| {
+                Ok(contexts.next().flatten().map(|context| (0, context)))
+            })
+            .unwrap()
+            .map(|fit| fit.rows)
+    };
     // 1024 rows still fit 16K.
     assert_eq!(pick(&[(1024, Some(40000)), (512, Some(45000)), (256, Some(48000))]), Some(1024));
     assert_eq!(pick(&[(1024, Some(16384)), (512, Some(20000)), (256, Some(24000))]), Some(1024));
