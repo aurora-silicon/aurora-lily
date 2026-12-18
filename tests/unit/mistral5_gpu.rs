@@ -794,3 +794,69 @@ fn nano_mqa_matches_cpu_across_tiles_and_sparse_cutover() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn nano_gdp_projection_boundaries() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let widths = [3072usize, 9216, 4608, 1536, 72, 24];
+    // Integer multiples of powers of two keep the reference dot exact.
+    // Distinct weights exercise both sides of each projection boundary.
+    let inputs: Vec<_> =
+        (0..5 * 3072).map(|i| ((i * 37 % 541) as f32 - 270.) / 256.).collect();
+    let x = Tensor::from_f32(&ctx, &inputs, &[5, 3072])?;
+    let mut weights = Vec::new();
+    let mut outputs = Vec::new();
+    let mut reference = Vec::new();
+    for (i, &n) in widths.iter().enumerate() {
+        let w: Vec<_> = (0..n * 3072)
+            .map(|j| (((i * 43 + j * 17) % 31) as f32 - 15.) / 16.)
+            .collect();
+        reference.push(crate::cpu_ref::gemm_nt(&inputs, &w, 5, 3072, n));
+        weights.push(Tensor::from_f32_as_bf16(&ctx, &w, &[n, 3072])?);
+        outputs.push(f32s(&ctx, 5 * n)?);
+    }
+    let mut args = vec![&x];
+    args.extend(&weights);
+    args.extend(&outputs);
+    let names =
+        ["nano_gdp_proj1", "nano_gdp_proj2", "nano_gdp_proj3", "nano_gdp_proj4"];
+    let groups = (widths.iter().sum::<usize>() / 4, 1, 1);
+    for rows in 1..=5 {
+        let g = Graph { split: None, rows, ctx: &ctx, pass: ctx.begin()? };
+        if let Some(name) = names.get(rows - 1) {
+            g.dispatch(name, &args, &[], groups, 128)?;
+        } else {
+            for (w, dst) in weights.iter().zip(&outputs) {
+                g.linear(w, &x, dst, false)?;
+            }
+        }
+        g.pass.commit_wait()?;
+        for (i, &n) in widths.iter().enumerate() {
+            assert_eq!(outputs[i].to_f32()?[..rows * n], reference[i][..rows * n]);
+        }
+    }
+
+    // Non-dyadic inputs expose a changed reduction order even when the
+    // generated tokens agree. Compare every bit with the separate shaders.
+    let values: Vec<_> = inputs.iter().map(|v| v / 173.).collect();
+    x.write_bytes(bytemuck::cast_slice(&values))?;
+    let separate: Vec<_> =
+        widths.iter().map(|&n| f32s(&ctx, 4 * n)).collect::<Result<_>>()?;
+    for (r, name) in names.into_iter().enumerate() {
+        let rows = r + 1;
+        let g = Graph { split: None, rows, ctx: &ctx, pass: ctx.begin()? };
+        g.dispatch(name, &args, &[], groups, 128)?;
+        for (w, dst) in weights.iter().zip(&separate) {
+            g.linear(w, &x, dst, false)?;
+        }
+        g.pass.commit_wait()?;
+        for (i, &n) in widths.iter().enumerate() {
+            let bytes = rows * n * 4;
+            assert!(
+                outputs[i].contents()[..bytes] == separate[i].contents()[..bytes],
+                "GDP projection {i} changed at {rows} rows"
+            );
+        }
+    }
+    Ok(())
+}

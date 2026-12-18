@@ -807,6 +807,37 @@ impl Graph<'_> {
             256,
         )
     }
+    // Every GPU projection reads the same normalized residual. Group short
+    // passes without repacking the original tensors or changing the ANE path.
+    fn gdp_inputs(&self, s: &Scratch, a: &Projections, m: &Gdp) -> Result<()> {
+        if self.rows <= 4 {
+            let name = [
+                "nano_gdp_proj1",
+                "nano_gdp_proj2",
+                "nano_gdp_proj3",
+                "nano_gdp_proj4",
+            ][self.rows - 1];
+            return self.dispatch(
+                name,
+                &[
+                    &s.x, &a.q, &a.k, &a.v, &m.gate, &m.beta, &m.decay, &s.q, &s.k,
+                    &s.v, &s.gate, &s.beta, &s.decay,
+                ],
+                &[],
+                (18528 / 4, 1, 1),
+                128,
+            );
+        }
+        self.linear(&a.q, &s.x, &s.q, false)?;
+        self.linear(&a.k, &s.x, &s.k, false)?;
+        self.linear(&a.v, &s.x, &s.v, false)?;
+        self.linear(&m.gate, &s.x, &s.gate, false)?;
+        self.gdp_controls(s, m)
+    }
+    fn gdp_controls(&self, s: &Scratch, m: &Gdp) -> Result<()> {
+        self.linear(&m.beta, &s.x, &s.beta, false)?;
+        self.linear(&m.decay, &s.x, &s.decay, false)
+    }
     fn gdp(
         &self,
         s: &Scratch,
@@ -836,8 +867,6 @@ impl Graph<'_> {
             }
             history += n * 3;
         }
-        self.linear(&g.beta, &s.x, &s.beta, false)?;
-        self.linear(&g.decay, &s.x, &s.decay, false)?;
         let matrix = state.view(offset, &[24 * 64 * 128])?;
         let mut tensors = [
             &s.q, &s.k, &s.v, &s.beta, &s.decay, &g.a, &g.dt, &s.gate, &matrix,
@@ -1079,6 +1108,15 @@ impl Nano {
             "Nano cache exhausted"
         );
         let mut g = Graph { split: None, ctx, pass: ctx.begin()?, rows: token.numel() };
+        // A decode or short verification pass fits in one GPU job. Keep
+        // prefill and long-context indexer sweeps on bounded submissions.
+        if g.rows <= 4
+            && state.pos + g.rows <= 2048
+            && self.placement == Placement::Resident
+            && ring.is_none()
+        {
+            g.pass.set_short();
+        }
         g.run("nano_embed", &[&self.w.embedding, token, &s.wide], &[], (12, 1), 256)?;
         let (mut recurrent, mut sparse) = (0, 0);
         for (block, b) in self.w.blocks.iter().enumerate() {
@@ -1129,11 +1167,11 @@ impl Nano {
                                 ],
                                 handle,
                             )?;
+                            // ANE produces only Q/K/V/gate, even when the user
+                            // lowers its minimum chunk size to four or fewer.
+                            g.gdp_controls(s, m)?;
                         } else {
-                            g.linear(&a.proj.q, &s.x, &s.q, false)?;
-                            g.linear(&a.proj.k, &s.x, &s.k, false)?;
-                            g.linear(&a.proj.v, &s.x, &s.v, false)?;
-                            g.linear(&m.gate, &s.x, &s.gate, false)?;
+                            g.gdp_inputs(s, &a.proj, m)?;
                         }
                         g.gdp(s, m, &state.recurrent, recurrent, replay)?;
                         recurrent += 1;
