@@ -494,7 +494,15 @@ fn nano_ane_matches_gpu_prefill() -> Result<()> {
     let params = SamplingParams::greedy();
     let draw = Some(Draw { params: &params, step: 0 });
     let mut state = model.new_state(&ctx, 2200)?;
+    let before = ctx.current_allocated();
     let mut s = model.new_scratch_with_capacity(&ctx, 2200)?;
+    if rows == ane::MAX_ROWS {
+        let reserved = (192 << 20)
+            + spec::extra_scratch(model.copy_limit)
+            + ane::extra_scratch(rows);
+        assert!((ctx.current_allocated() - before) as u64 <= reserved);
+        assert_eq!(s.scores.identity(), s.split.as_ref().unwrap().identity());
+    }
     let min = model.ane.as_ref().unwrap().min_rows;
     for n in [min - 1, min, rows + 1, 2051, 2115] {
         let mut run = |model: &Nano, s: &mut Scratch| -> Result<_> {
@@ -506,6 +514,13 @@ fn nano_ane_matches_gpu_prefill() -> Result<()> {
             Ok((logits, first, drafts))
         };
         let accelerated = run(&model, &mut s)?;
+        if rows == ane::MAX_ROWS && n == 2115 {
+            // Include an indexed chunk with a partial final score window.
+            let separate = f32s(&ctx, s.scores.numel())?;
+            let shared = std::mem::replace(&mut s.scores, separate);
+            assert!(accelerated == run(&model, &mut s)?, "score reuse changed output");
+            s.scores = shared;
+        }
         let ane = model.ane.take();
         let matrix = run(&model, &mut s)?;
         if n <= min {

@@ -96,7 +96,10 @@ per token by expert. Each tile evaluates up to sixteen selections with
 the same MXFP4 weights and writes results back in router order. Smaller
 wide batches group four selections at a time with the original float
 arithmetic. The indexer scores up to 32 queries at once, keeping each
-query's causal limit and its own 2,048 selected keys.
+query's causal limit and its own 2,048 selected keys. At 1,024 rows
+the indexer reuses 128 MiB of matrix scratch for scores between
+projections. That leaves more room for ANE surfaces while preserving
+the requested session length.
 
 Matrix reduction order and input rounding can change logits and expert
 selection. Disk caches separate matrix and float sessions. Use
@@ -127,9 +130,9 @@ programs. It chooses routed GDP layers from the output end to limit
 how far FP16 differences propagate. The 1,024-row matrix graph can use
 up to twelve layers. Other graphs keep the eight-layer limit, and
 a smaller memory budget can reduce either count. With streamed experts,
-no compatible ANE
-or insufficient memory, Lily keeps GPU prefill. An execution error fails
-the request because the recurrent state may already have advanced.
+no compatible ANE or insufficient memory, Lily keeps GPU prefill.
+An execution error fails the request because the recurrent state may
+already have advanced.
 After a failure in an accelerated chunk, later requests run all GDP
 projections on the GPU until restart.
 

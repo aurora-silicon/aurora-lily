@@ -16,6 +16,7 @@ use std::{cell::RefCell, time::Instant};
 
 pub(super) const MAX_ROWS: usize = 1024;
 pub(super) const SCORE_ROWS: usize = 32;
+pub(super) const SPLIT_WORDS: usize = 10 * 4096;
 const INPUT: usize = 3072;
 const OUTPUT: usize = 3072 + 9216 + 4608 + 1536;
 
@@ -35,9 +36,14 @@ impl Prefill {
 }
 
 pub(super) fn extra_scratch(rows: usize) -> u64 {
-    // Project the entire chunk together, but reuse the expensive
-    // indexer scores in short windows. Each score row spans CONTEXT.
-    // The other arrays total 555 KiB/row with split activations and MTP.
+    // At full width the split buffer covers the entire score window.
+    // The remaining row-scaled tensors including split and MTP need
+    // 555 KiB/row. Round up and count all rows, including the first eight.
+    // Without matrix support the scores replace the larger split buffer.
+    if rows * SPLIT_WORDS >= SCORE_ROWS * CONTEXT {
+        return rows as u64 * (576 << 10);
+    }
+    // Keep the original separate score reservation for narrower graphs.
     (rows.saturating_sub(ROWS) as u64 * (640 << 10))
         + (rows.min(SCORE_ROWS).saturating_sub(ROWS) * CONTEXT * 4) as u64
 }

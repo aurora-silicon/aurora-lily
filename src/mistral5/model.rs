@@ -557,6 +557,16 @@ impl LanguageModel for Nano {
         let rows = ROWS.max(self.copy_limit + 1).max(self.prefill_rows);
         let f = |n| f32s(ctx, rows * n);
         let u = |n| Tensor::zeros(ctx, &[n], DType::U32);
+        // Only matrix projections and grouped experts use split. The
+        // indexer finishes its projections before scoring and completes
+        // selection before the next projection. Concurrent decode never
+        // uses split, including when experts overlap attention.
+        let split = self.matrix.then(|| f(ane::SPLIT_WORDS)).transpose()?;
+        let score_words = rows.min(ane::SCORE_ROWS) * CONTEXT;
+        let scores = match &split {
+            Some(buf) if buf.numel() >= score_words => buf.view(0, &[score_words])?,
+            _ => f32s(ctx, score_words)?,
+        };
         Ok(Scratch {
             spec: self
                 .w
@@ -582,7 +592,7 @@ impl LanguageModel for Nano {
             iq: f(512)?,
             ik: f(128)?,
             iw: f(4)?,
-            scores: f32s(ctx, rows.min(ane::SCORE_ROWS) * CONTEXT)?,
+            scores,
             selected: u(rows * 2048)?,
             router: f(512)?,
             ids: u(rows * 10)?,
@@ -592,7 +602,7 @@ impl LanguageModel for Nano {
             expert: f(7680)?,
             // At most one descriptor per slot for either tile width.
             groups: u(rows * 10 * 20 + 4)?,
-            split: self.matrix.then(|| f(40960)).transpose()?,
+            split,
             routed: f(3072)?,
         })
     }
