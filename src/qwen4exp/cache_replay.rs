@@ -825,24 +825,25 @@ impl CacheSim {
         self.ids.extend_from_slice(routed);
         self.ids.sort_unstable();
         self.ids.dedup();
-        let mut misses = 0;
+        // As in expert_cache::look_up, protect the whole pass before
+        // assigning a single victim. A low-numbered miss must not displace
+        // a higher-numbered hit from this same request.
         self.missed.clear();
-        for i in 0..self.ids.len() {
-            let expert = self.ids[i] as usize;
+        for &id in &self.ids {
+            let expert = id as usize;
             self.usage.record(layer, expert, decode);
-            match self.policy.lookup(layer, expert, self.tick) {
-                Lookup::Hit(_) => {}
-                Lookup::Miss { .. } => {
-                    misses += 1;
-                    self.missed.push(self.ids[i]);
-                }
-                Lookup::Full => {
-                    misses += 1;
-                    self.missed.push(self.ids[i]);
-                    counts.full += 1;
-                }
+            if !self.policy.touch_hit(layer, expert, self.tick, decode) {
+                self.missed.push(id);
             }
         }
+        for &id in &self.missed {
+            match self.policy.lookup_for(layer, id as usize, self.tick, decode) {
+                Lookup::Miss { .. } => {}
+                Lookup::Full => counts.full += 1,
+                Lookup::Hit(_) => unreachable!("distinct nonresident experts"),
+            }
+        }
+        let misses = self.missed.len() as u64;
         if decode {
             counts.decode_lookups += self.ids.len() as u64;
             counts.decode_misses += misses;

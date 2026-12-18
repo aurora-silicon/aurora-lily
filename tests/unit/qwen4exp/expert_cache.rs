@@ -244,7 +244,7 @@ fn a_failed_warm_pass_turns_warming_off_and_releases_stay_safe() {
         assert_eq!(warmer.generation, 1);
         assert_eq!(warm_state_after(&warmer, WARM_ON), WARM_OFF);
         warmer.release();
-        assert_eq!(warmer.shared.flag.flag().load(Ordering::Acquire), 1);
+        assert_eq!(warmer.flag().expect("published flag").load(Ordering::Acquire), 1);
         // Off: no more passes are asked for.
         warmer.start();
         assert_eq!(warmer.generation, 1);

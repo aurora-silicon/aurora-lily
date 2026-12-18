@@ -37,10 +37,9 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -1081,7 +1080,7 @@ struct Warmer {
 /// What the service thread and the warm thread share.
 struct WarmShared {
     /// The generation the GPU-side poll ends at, written by the host.
-    flag: FlagPage,
+    flag: AtomicPtr<AtomicU32>,
     /// The generation a pass was asked for (0: none yet).
     want: AtomicU64,
     stop: AtomicBool,
@@ -1092,44 +1091,6 @@ struct WarmShared {
 const WARM_STARTING: u8 = 0;
 const WARM_ON: u8 = 1;
 const WARM_OFF: u8 = 2;
-
-/// One page of host memory holding the word a warm pass polls. The
-/// [`Warmer`] owns it (shared with its thread), so it outlives every writer
-/// ([`Warmer::release`], also from `Drop`) whatever becomes of the thread,
-/// and the thread's no-copy buffer over it, dropped after its last pass.
-struct FlagPage {
-    ptr: NonNull<u8>,
-    layout: std::alloc::Layout,
-}
-
-// SAFETY: plain memory, accessed only through `AtomicU32` on the host (and
-// by the GPU's atomic loads).
-unsafe impl Send for FlagPage {}
-unsafe impl Sync for FlagPage {}
-
-impl FlagPage {
-    fn new() -> Result<Self> {
-        // SAFETY: sysconf has no preconditions.
-        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
-        let layout = std::alloc::Layout::from_size_align(page, page)?;
-        // SAFETY: a nonzero size.
-        let ptr = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })
-            .ok_or_else(|| anyhow::anyhow!("allocating the warm pass's flag page"))?;
-        Ok(Self { ptr, layout })
-    }
-
-    fn flag(&self) -> &AtomicU32 {
-        // SAFETY: page-aligned, zeroed, allocated while `self` lives.
-        unsafe { &*self.ptr.as_ptr().cast::<AtomicU32>() }
-    }
-}
-
-impl Drop for FlagPage {
-    fn drop(&mut self) {
-        // SAFETY: allocated in `new` with this layout.
-        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
-    }
-}
 
 impl Warmer {
     /// Polls per warm pass at most, so a lost release never holds a GPU
@@ -1146,7 +1107,7 @@ impl Warmer {
     /// to make it fail.
     fn spawn_with(inject: Option<fn() -> Result<()>>) -> Result<Self> {
         let shared = Arc::new(WarmShared {
-            flag: FlagPage::new()?,
+            flag: AtomicPtr::new(std::ptr::null_mut()),
             want: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             state: AtomicU8::new(WARM_STARTING),
@@ -1167,8 +1128,33 @@ impl Warmer {
     /// the setup does, or anything panics) warming is off, and the thread
     /// stays parked until stopped.
     fn run(shared: &WarmShared, inject: Option<fn() -> Result<()>>) {
+        // Keep the GPU allocation on its owning thread, outside the unwind
+        // boundary. Even after a failed pass the service may still release
+        // its generation before asking the thread to stop.
+        struct WarmFlag<'a> {
+            shared: &'a WarmShared,
+            tensor: Option<Tensor>,
+        }
+
+        impl Drop for WarmFlag<'_> {
+            fn drop(&mut self) {
+                // Even a panic while reporting a failed pass must not
+                // invalidate a pointer still held by the service thread.
+                self.shared.state.store(WARM_OFF, Ordering::Release);
+                while !self.shared.stop.load(Ordering::Acquire) {
+                    std::thread::park();
+                }
+            }
+        }
+
+        let mut flag = WarmFlag { shared, tensor: None };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            Self::passes(shared, inject)
+            let ctx = MetalContext::new_with_profile(false)?;
+            // A writable host import can be forbidden when the driver only
+            // accepts read-only weight mappings. Allocate directly instead.
+            let word = flag.tensor.insert(Tensor::zeros(&ctx, &[1], DType::U32)?);
+            shared.flag.store(word.contents_ptr().cast(), Ordering::Release);
+            Self::passes(&ctx, word, shared, inject)
         }));
         let failure = match outcome {
             Ok(Ok(())) => None,
@@ -1176,30 +1162,21 @@ impl Warmer {
             Err(_) => Some("the warm thread panicked".to_owned()),
         };
         if let Some(why) = failure {
-            shared.state.store(WARM_OFF, Ordering::Release);
             eprintln!("expert cache: GPU warming off: {why}");
-            while !shared.stop.load(Ordering::Acquire) {
-                std::thread::park();
-            }
         }
     }
 
-    fn passes(shared: &WarmShared, inject: Option<fn() -> Result<()>>) -> Result<()> {
-        // Never in the per-kernel profile, which would count warm passes
-        // as the model's.
-        let ctx = MetalContext::new_with_profile(false)?;
+    fn passes(
+        ctx: &MetalContext,
+        flag: &Tensor,
+        shared: &WarmShared,
+        inject: Option<fn() -> Result<()>>,
+    ) -> Result<()> {
         let kernel = ctx.pipeline(
             "expert_cache_warm",
             WARM_SRC,
             crate::metal::MslVersion::V3_1,
         )?;
-        // SAFETY: one page, page-aligned, which `shared` keeps allocated
-        // past this function; the buffer is dropped at its end, after the
-        // last pass completed.
-        let buffer = unsafe {
-            ctx.new_buffer_no_copy(shared.flag.ptr.cast(), shared.flag.layout.size())?
-        };
-        let flag = Tensor::from_buffer(buffer, &[1], DType::U32)?;
         shared.state.store(WARM_ON, Ordering::Release);
         let mut done = 0u64;
         let mut stats = WarmStats::default();
@@ -1247,9 +1224,19 @@ impl Warmer {
         self.thread.unpark();
     }
 
+    fn flag(&self) -> Option<&AtomicU32> {
+        let ptr = self.shared.flag.load(Ordering::Acquire);
+        // SAFETY: null until the worker publishes its aligned, zeroed U32.
+        // Only atomic accesses follow. The worker retains the tensor until
+        // Drop sets stop, after the last release through this handle.
+        unsafe { ptr.as_ref() }
+    }
+
     /// Ends the current warm pass's poll.
     fn release(&self) {
-        self.shared.flag.flag().store(self.generation, Ordering::Release);
+        if let Some(flag) = self.flag() {
+            flag.store(self.generation, Ordering::Release);
+        }
     }
 }
 
