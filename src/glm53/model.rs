@@ -49,6 +49,30 @@ pub(crate) struct Mapped {
     pub(crate) buffers: Vec<Buffer>,
 }
 
+/// Count the union of the selected file ranges in offset order. Gaps left
+/// by streamed weights cost nothing. Aliases count only once. This is a
+/// lower bound before page rounding, workspaces and the session cache.
+#[cfg(target_os = "linux")]
+fn check_mapping_size(
+    ranges: impl Iterator<Item = (u64, u64)>,
+    heap: u64,
+) -> Result<()> {
+    let (mut end, mut needed) = (0u64, 0u64);
+    for (start, bytes) in ranges {
+        let next = start.checked_add(bytes).context("GGUF range overflow")?;
+        needed += next.saturating_sub(start.max(end));
+        end = end.max(next);
+    }
+    const GIB: f64 = (1u64 << 30) as f64;
+    ensure!(
+        needed <= heap,
+        "selected GGUF weights alone need at least {:.2} GiB, exceeding the Vulkan heap of {:.2} GiB. Use a smaller quantization or a device with a larger heap",
+        needed as f64 / GIB,
+        heap as f64 / GIB
+    );
+    Ok(())
+}
+
 impl Mapped {
     pub(crate) fn map(ctx: &MetalContext, g: &Gguf) -> Result<Self> {
         Self::map_only(ctx, g, |_| true)
@@ -68,6 +92,14 @@ impl Mapped {
         let mut order: Vec<&TensorInfo> =
             g.tensors.iter().filter(|t| keep(t)).collect();
         order.sort_by_key(|t| t.offset);
+        // Metal's recommended working set is advisory. Vulkan mappings
+        // all come from the same fixed heap on this backend.
+        #[cfg(target_os = "linux")]
+        check_mapping_size(
+            order.iter().map(|t| (t.offset, t.bytes)),
+            ctx.recommended_working_set() as u64,
+        )
+        .with_context(|| format!("mapping {}", g.path.display()))?;
         let mut tensors = std::collections::HashMap::new();
         let mut buffers = Vec::new();
         let mut i = 0;

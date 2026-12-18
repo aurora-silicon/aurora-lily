@@ -357,17 +357,11 @@ fn check_smallm(
     Ok((k_in, m, s))
 }
 
-/// The Vulkan small-m kernels of K > 512 place a row in a stacked expert
-/// weight by a 32-bit byte offset from its start (moe.comp).
-fn check_vulkan_smallm_offsets(w: &QuantWeights) -> Result<()> {
-    for (t, what) in [(&w.codes, "codes"), (&w.scales, "scales"), (&w.biases, "biases")] {
-        ensure!(
-            t.byte_len() <= u32::MAX as usize,
-            "small-m expert kernels index a stack's {what} in 32 bits ({} bytes)",
-            t.byte_len()
-        );
-    }
-    Ok(())
+/// The usual Vulkan row walk saves registers by indexing the entire
+/// stack with a 32-bit byte offset. Large expert caches need the variant
+/// that rebases each pointer at the selected expert's row instead.
+fn large_stack(w: &QuantWeights) -> bool {
+    [&w.codes, &w.scales, &w.biases].iter().any(|t| t.byte_len() > u32::MAX as usize)
 }
 
 /// Fused small-batch gate + up + SwiGLU over the union of the routed experts:
@@ -408,12 +402,16 @@ pub fn moe_smallm_gate_up(
     // On Vulkan the K > 512 tiers are one kernel that walks two rows per
     // threadgroup of one simdgroup, each pair's threadgroups its own expert
     // (no union: moe.comp says why).
-    let (r4, threads) = if cfg!(target_os = "linux") && k_in > 512 {
-        check_vulkan_smallm_offsets(gate)?;
-        check_vulkan_smallm_offsets(up)?;
-        (1, 32)
+    let (name, r4, threads) = if cfg!(target_os = "linux") && k_in > 512 {
+        // Both row tiers use the same pair-parallel walk on Vulkan.
+        let name = if large_stack(gate) || large_stack(up) {
+            "moe_smallm_q4_gate_up_large"
+        } else {
+            name
+        };
+        (name, 1, 32)
     } else {
-        (r4, 64)
+        (name, r4, 64)
     };
     let (k_in, m, s) = check_smallm(gate, n_per_expert, indices, top_k, r4)?;
     ensure!(
@@ -495,12 +493,11 @@ pub fn moe_smallm_down_combine(
         ("moe_smallm_q4_down_combine_w", 8)
     } else if cfg!(target_os = "linux") && !vulkan_rows {
         ("moe_smallm_q4_down_combine_l", 4)
+    } else if vulkan_rows && large_stack(w) {
+        ("moe_smallm_q4_down_combine_large", 4)
     } else {
         ("moe_smallm_q4_down_combine", 4)
     };
-    if vulkan_rows {
-        check_vulkan_smallm_offsets(w)?;
-    }
     let (k_in, m, s) =
         check_smallm(w, h, indices, top_k, if vulkan_rows { 1 } else { r4 })?;
     ensure!(
@@ -575,7 +572,6 @@ pub fn moe_smallm_down_combine_hc_inject_supported(
         && m.checked_mul(g).and_then(|mg| mg.checked_mul(h)).is_some()
         && w.bits == 4
         && (513..=1024).contains(&w.in_features())
-        && check_vulkan_smallm_offsets(w).is_ok()
 }
 
 /// Fused small-M MoE down projection + combine + gated shared add +
@@ -647,8 +643,12 @@ pub fn moe_smallm_down_combine_hc_inject(
     crate::kernels::ensure_disjoint(shared_gate, hyper, "moe shared_gate/hyper")?;
     crate::kernels::ensure_disjoint(inj, hyper, "moe inj/hyper")?;
     let inv_g = 1.0f32 / g as f32;
-    let pipeline =
-        ctx.pipeline("moe_smallm_q4_down_combine_hc_inject", SOURCE, MslVersion::V3_1)?;
+    let name = if large_stack(w) {
+        "moe_smallm_q4_down_combine_hc_inject_large"
+    } else {
+        "moe_smallm_q4_down_combine_hc_inject"
+    };
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[

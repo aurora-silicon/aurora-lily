@@ -576,7 +576,7 @@ void main() {
 // than one. With the routing of a verify pass (3 rows, 30 pairs on about 23
 // experts) 96.7 to 86.0 us per layer, with every row on experts of its own
 // 105.6 to 103.4, one row 42.7 to 41.3 (2026-11-11, smallm_verify_timing).
-#if defined(KERNEL_moe_smallm_q4_gate_up_r4) || defined(KERNEL_moe_smallm_q4_gate_up_r8)
+#if defined(KERNEL_moe_smallm_q4_gate_up_large) || defined(KERNEL_moe_smallm_q4_gate_up_r4) || defined(KERNEL_moe_smallm_q4_gate_up_r8)
 void main() {
     uint K = arg_u32_ro(9), GS = arg_u32_ro(10), N = arg_u32_ro(11), TOPK = arg_u32_ro(13);
     U32RO indices = U32RO(arg(7));
@@ -590,6 +590,16 @@ void main() {
     uint ppg_sh = uint(findLSB(ppg));
     U32x4RO xw = U32x4RO(arg(6));
     uint64_t y = arg(8);
+#ifdef KERNEL_moe_smallm_q4_gate_up_large
+    // The global byte address can cross 4 GiB. Only the offset within
+    // one row remains in the loop, so its arithmetic stays 32-bit.
+    uint64_t grow = uint64_t(e) * N + row;
+    uint64_t wc = grow * pairs * 16, ws = grow * groups * 2;
+    U32x4RO g_codes = U32x4RO(arg(0) + wc), u_codes = U32x4RO(arg(3) + wc);
+    BF16RO g_scales = BF16RO(arg(1) + ws), g_biases = BF16RO(arg(2) + ws);
+    BF16RO u_scales = BF16RO(arg(4) + ws), u_biases = BF16RO(arg(5) + ws);
+    const uint wat = 0, sat = 0;
+#else
     // The row's place in the stacks as 32-bit indices from their starts (the
     // wrapper holds a stack under 4 GB): six row addresses a thread would
     // keep in twelve registers are two. 67 to 57 registers; one row 41.2 to
@@ -600,6 +610,7 @@ void main() {
     U32x4RO g_codes = U32x4RO(arg(0)), u_codes = U32x4RO(arg(3));
     BF16RO g_scales = BF16RO(arg(1)), g_biases = BF16RO(arg(2));
     BF16RO u_scales = BF16RO(arg(4)), u_biases = BF16RO(arg(5));
+#endif
     // The pair's token row in x, in the 16-byte loads the walk reads.
     uint xrow = (p / TOPK) * (K / 8);
     precise float ag0 = 0.0, ag1 = 0.0, au0 = 0.0, au1 = 0.0;
@@ -651,7 +662,10 @@ void main() {
 // add in the expert-major GEMV's order (the gate/up kernel above): bit-
 // identical to the reference chain. 81 to 73 us per layer at m = 3, 39 to 30
 // at m = 1 (2026-11-10, smallm_moe_timing).
-#if defined(KERNEL_moe_smallm_q4_down_combine) || defined(KERNEL_moe_smallm_q4_down_combine_hc_inject)
+#ifdef KERNEL_moe_smallm_q4_down_combine_hc_inject_large
+#define KERNEL_moe_smallm_q4_down_combine_hc_inject
+#endif
+#if defined(KERNEL_moe_smallm_q4_down_combine_large) || defined(KERNEL_moe_smallm_q4_down_combine) || defined(KERNEL_moe_smallm_q4_down_combine_hc_inject)
 #define SMALLM_DOWN_ROWS 8
 shared float part[MOE_MAX_K * SMALLM_DOWN_ROWS];
 void main() {
@@ -682,6 +696,15 @@ void main() {
         uvec4 xa = xv.v[xat], xb = xv.v[xat + 1], xc = xv.v[xat + 2], xd = xv.v[xat + 3];
         vec4 x0 = bf16x8_lo(xa), x1 = bf16x8_hi(xa), x2 = bf16x8_lo(xb), x3 = bf16x8_hi(xb);
         vec4 x4 = bf16x8_lo(xc), x5 = bf16x8_hi(xc), x6 = bf16x8_lo(xd), x7 = bf16x8_hi(xd);
+#if defined(KERNEL_moe_smallm_q4_down_combine_large) || defined(KERNEL_moe_smallm_q4_down_combine_hc_inject_large)
+        // Rebase just once for the whole row tile, as in gate/up.
+        uint64_t grow = uint64_t(indices.v[pair]) * N + row0;
+        uint64_t wc = grow * pairs * 16, ws = grow * groups * 2;
+        codes = U32x4RO(arg(0) + wc);
+        scales = BF16RO(arg(1) + ws);
+        biases = BF16RO(arg(2) + ws);
+        uint wat = bp, sat = grp;
+#else
         // The expert's rows from row0 are consecutive: the lane's place in
         // the first as 32-bit indices from the stack's start (the wrapper
         // holds a stack under 4 GB), where three row addresses took six
@@ -689,6 +712,7 @@ void main() {
         // layer (2026-11-11, smallm_verify_timing).
         uint grow = indices.v[pair] * N + row0;
         uint wat = grow * pairs + bp, sat = grow * groups + grp;
+#endif
         // Kept a loop: with the shuffles one instruction each its body came
         // under the size the compiler unrolls at eight trips, into a nest of
         // eight guarded copies that ran slower (one row 28 against 35 us per

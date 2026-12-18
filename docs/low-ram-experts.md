@@ -8,6 +8,11 @@ leaves roughly 45 GB for experts after the OS and the engine's scratch:
 about two thirds of them. Everything below is measured on the M5 Max
 (128 GB) unless marked as an estimate.
 
+On Linux, automatic slot selection for a native checkpoint also respects
+the Vulkan heap. If the weights fit in system RAM but exceed that heap,
+Lily streams experts and keeps 512 MiB free for the driver. An explicit
+expert slot count still overrides automatic sizing.
+
 ## What was measured
 
 **Expert usage is skewed enough to matter.** `lily-experts` over 40

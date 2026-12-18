@@ -2252,3 +2252,88 @@ fn check_router_verify_f32(ctx: &MetalContext, e: usize) {
         }
     }
 }
+
+/// Exercise the large-stack addresses on a small fixture without requiring
+/// 12 GiB of GPU memory. The full Flash Next checkpoint also hits slots
+/// above 4 GiB when the expert cache is sized from the M5 heap.
+#[cfg(target_os = "linux")]
+#[test]
+fn large_stack_rows_match_the_reference_chain() {
+    let ctx = MetalContext::new().expect("context");
+    let mut rng = StdRng::seed_from_u64(0x514c);
+    let (e, inter, h, gs, m, top_k) = (8, 576, 768, 96, 5, 4);
+    let s = m * top_k;
+    let gate = random_q4_stack(&ctx, &mut rng, e * inter, h, gs);
+    let up = random_q4_stack(&ctx, &mut rng, e * inter, h, gs);
+    let down = random_q4_stack(&ctx, &mut rng, e * h, inter, gs);
+    let inp = smallm_inputs(&ctx, &mut rng, e, h, h, m, top_k, "random");
+    let sc = SmallmChainScratch::new(&ctx, s, inter, h, m, top_k);
+    let want = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+    let ea = Tensor::zeros(&ctx, &[s, inter], DType::BF16).unwrap();
+    let out = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+    let pass = ctx.begin().unwrap();
+    smallm_reference_chain(
+        &ctx,
+        &pass,
+        (&gate, &up, &down),
+        inter,
+        h,
+        &inp,
+        &sc,
+        &want,
+        top_k,
+    )
+    .unwrap();
+    let pipeline =
+        ctx.pipeline("moe_smallm_q4_gate_up_large", SOURCE, MslVersion::V3_1).unwrap();
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            gate.codes.binding(),
+            gate.scales.binding(),
+            gate.biases.binding(),
+            up.codes.binding(),
+            up.scales.binding(),
+            up.biases.binding(),
+            inp.x.binding(),
+            inp.indices.binding(),
+            ea.binding(),
+        ],
+        &[
+            &u32_bytes(h),
+            &u32_bytes(gs),
+            &u32_bytes(inter),
+            &u32_bytes(s),
+            &u32_bytes(top_k),
+        ],
+        Grid::Threadgroups { groups: (inter / 2, s, 1), threadgroup: (32, 1, 1) },
+    )
+    .unwrap();
+    pass.level_barrier(&[&ea]).unwrap();
+    let pipeline = ctx
+        .pipeline("moe_smallm_q4_down_combine_large", SOURCE, MslVersion::V3_1)
+        .unwrap();
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            down.codes.binding(),
+            down.scales.binding(),
+            down.biases.binding(),
+            ea.binding(),
+            inp.indices.binding(),
+            inp.scores.binding(),
+            inp.shared_out.binding(),
+            inp.shared_gate.binding(),
+            out.binding(),
+        ],
+        &[&u32_bytes(inter), &u32_bytes(gs), &u32_bytes(h), &u32_bytes(top_k)],
+        Grid::Threadgroups {
+            groups: (h.div_ceil(VULKAN_SMALLM_DOWN_ROWS), m, 1),
+            threadgroup: (32 * top_k, 1, 1),
+        },
+    )
+    .unwrap();
+    pass.commit_wait().unwrap();
+    assert_eq!(bits_of(&ea), bits_of(&sc.ea));
+    assert_eq!(bits_of(&out), bits_of(&want));
+}
