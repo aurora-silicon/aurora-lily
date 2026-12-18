@@ -279,6 +279,13 @@ impl<M: LanguageModel> Engine<'_, M> {
                             Engine,
                         )?;
                     }
+                    // Generator::resume stages the pending draw in slot zero.
+                    // The previous step (or another session) left its own
+                    // inputs here. GPU embedding lookups read this slot.
+                    self.scratch
+                        .next_token()
+                        .view(0, &[1])?
+                        .write_bytes(bytemuck::cast_slice(&[tokens[id][step - 1]]))?;
                     lily::engine::submit_decode(
                         model,
                         ctx,

@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from statistics import median
 import subprocess
+import sys
 import tempfile
 
 CHECKPOINTS = {
@@ -28,6 +29,7 @@ def run(command, args):
     result = subprocess.run(command, stdout=subprocess.PIPE, text=True,
                             timeout=args.timeout, check=False)
     if result.returncode:
+        print(result.stdout, file=sys.stderr, flush=True)
         raise ValueError(f"{command[0]} exited {result.returncode}")
     return result.stdout
 
