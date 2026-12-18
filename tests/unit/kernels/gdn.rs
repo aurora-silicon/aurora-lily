@@ -666,7 +666,16 @@ fn gdn_prefill_regscan_matches_cpu() {
             let t_state =
                 Tensor::from_f32(&ctx, &init_state, &[h, dim, dim]).expect("state");
             let (out_reg, state_reg) = run_regscan(
-                &ctx, &qkv, &a, &b, &t_a_log, &t_dt_bias, &t_state, scale, hk, h,
+                &ctx,
+                &qkv,
+                &a,
+                &b,
+                &t_a_log,
+                &t_dt_bias,
+                &t_state,
+                scale,
+                hk,
+                h,
                 GDN_SCAN_KERNEL,
             );
 
