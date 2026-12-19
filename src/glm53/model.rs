@@ -126,6 +126,8 @@ struct NextnW {
 /// The model's weights on the GPU.
 pub struct Glm53Model {
     pub cfg: Config,
+    pub(super) checkpoint_id: String,
+    pub(super) fit: Option<crate::engine::memory::SessionFit>,
     pub gguf: Gguf,
     mapped: Mapped,
     layers: Vec<LayerW>,
@@ -169,6 +171,7 @@ impl Glm53Model {
         lock: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
         lock()?;
+        let generation = crate::engine::checkpoint::file_generation(path)?;
         let gguf = Gguf::open(path)?;
         let cfg = Config::from_gguf(&gguf)?;
         super::schema::validate(&gguf, &cfg)?;
@@ -268,7 +271,14 @@ impl Glm53Model {
             hnorm: mapped.f32(&n("hnorm.weight"))?,
             shared_head_norm: mapped.f32(&n("shared_head_norm.weight"))?,
         };
+        let checkpoint_id =
+            crate::engine::checkpoint::checkpoint_identity(&gguf, &generation)?;
+        #[cfg(target_os = "linux")]
+        let checkpoint_id =
+            format!("{checkpoint_id}-mu{}-m8{}", ctx.matrix_units(), ctx.matrix8_f16());
         Ok(Self {
+            checkpoint_id,
+            fit: None,
             cfg,
             gguf,
             mapped,
@@ -336,7 +346,13 @@ impl Glm53Model {
     }
 
     pub fn new_state(&self, ctx: &MetalContext, capacity: usize) -> Result<Glm53State> {
+        let max_capacity = self.fit.map_or(usize::MAX, |fit| fit.capacity);
+        ensure!(
+            capacity <= max_capacity,
+            "session exceeds fitted capacity {max_capacity}"
+        );
         let mut st = Glm53State::new(ctx, &self.cfg, capacity)?;
+        st.max_capacity = max_capacity;
         if let Some(df) = &self.dflash2 {
             st.dflash2 = Some(crate::dflash2::DFlash2State::new(ctx, &df.config)?);
             st.hybrid = self
@@ -457,6 +473,7 @@ fn copy_host_bytes(src: &Tensor, from: usize, dst: &Tensor, to: usize, bytes: us
 pub struct Glm53State {
     pub pos: usize,
     pub capacity: usize,
+    pub(super) max_capacity: usize,
     pub layers: Vec<LayerState>,
     /// Indexer pool scores, `[PREFILL_ROWS][pool_cap]` (scratch sized by the
     /// session's capacity).
@@ -541,6 +558,7 @@ impl Glm53State {
         Ok(Self {
             pos: 0,
             capacity,
+            max_capacity: usize::MAX,
             layers,
             pool_scores,
             pool_cap,
@@ -773,7 +791,8 @@ pub struct Scratch {
     pub logits: Tensor,
     /// The last (or only) row's logits: `logits[0..vocab]`.
     pub logits_last: Tensor,
-    sampler: SamplerScratch,
+    pub(crate) session_samplers: Vec<crate::kernels::sample::SamplerScratch>,
+    pub(crate) sampler: SamplerScratch,
     /// U32[2]: the ping-pong slots the in-graph sampler draws into.
     pub next_token: Tensor,
     /// U32[MAX_ROWS]: a verify pass's draws, one a row.
@@ -1007,6 +1026,7 @@ impl Scratch {
             hidden: f(m * cfg.hidden)?,
             hidden_norm: f(m * cfg.hidden)?,
             logits,
+            session_samplers: Vec::new(),
             sampler: SamplerScratch::new(ctx, cfg.vocab)?,
             next_token: u(2)?,
             // A verify pass's rows, not a prefill run's.

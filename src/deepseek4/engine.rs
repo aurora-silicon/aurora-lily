@@ -11,11 +11,12 @@ use super::model::{
     CompState, Ds4Model, Ds4State, Enc, Logits, PREFILL_ROWS, Scratch, verify_rows_for,
     wide_verify_ok,
 };
-use crate::engine::cache::{clone_tensor, host_copy};
-use crate::engine::prefill;
+use crate::engine::cache::{Ring, clone_tensor, host_copy};
 use crate::engine::{
-    DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
+    CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi,
+    SnapshotApi,
 };
+use crate::engine::{PrefixVisitor, Segment, checkpoint, prefill};
 use crate::kernels::sample::{
     SamplingParams, VerifyBarriers, VerifySampling, sample_f32, samples,
 };
@@ -95,7 +96,86 @@ pub struct Ds4Snapshot {
     tensors: Vec<Tensor>,
 }
 
+/// The raw attention window followed by the KV and score ring of each compressor.
+fn ring_shapes(
+    cfg: &super::Config,
+) -> impl Iterator<Item = (usize, usize, DType)> + '_ {
+    use crate::kernels::deepseek4 as d;
+    (0..cfg.n_layer).flat_map(|il| {
+        let lanes = cfg.compress_lanes(il);
+        let rows = lanes * cfg.ratio(il);
+        std::iter::once((d::WINDOW, d::KV_DIM, DType::F16)).chain(
+            compressors(cfg, il)
+                .flat_map(move |width| [(rows, lanes * width, DType::F32); 2]),
+        )
+    })
+}
+
+fn compressors(cfg: &super::Config, il: usize) -> impl Iterator<Item = usize> {
+    (cfg.ratio(il) != 0)
+        .then_some(cfg.head_dim)
+        .into_iter()
+        .chain(cfg.has_indexer(il).then_some(cfg.indexer_dim))
+}
+
+fn ring_layout<'a>(
+    pos: usize,
+    tensors: impl IntoIterator<Item = &'a Tensor>,
+) -> Vec<Segment> {
+    let mut out = checkpoint::layout(pos, []);
+    for t in tensors {
+        let slots = t.shape()[0];
+        checkpoint::push_ring(&mut out, t, pos, Ring { slots, window: slots });
+    }
+    out
+}
+
+fn read_rings(
+    cfg: &super::Config,
+    ctx: &MetalContext,
+    r: &mut dyn std::io::Read,
+) -> Result<Ds4Snapshot> {
+    let pos = checkpoint::read_position(r, cfg.context_length)?;
+    let tensors = ring_shapes(cfg)
+        .map(|(slots, width, dtype)| {
+            checkpoint::read_ring(
+                ctx,
+                r,
+                pos,
+                Ring { slots, window: slots },
+                width,
+                dtype,
+            )
+        })
+        .collect::<Result<_>>()?;
+    crate::engine::expect_layout_end(r, "DeepSeek snapshot")?;
+    Ok(Ds4Snapshot { pos, tensors })
+}
+
+fn session_size(
+    cfg: &super::Config,
+    capacity: usize,
+    checkpoints: usize,
+    support: usize,
+) -> Option<u64> {
+    let c = capacity.max(4) as u128;
+    let rings: usize =
+        ring_shapes(cfg).map(|(rows, width, dtype)| rows * width * dtype.size()).sum();
+    let mut bytes = (checkpoints as u128 + 1) * rings as u128 + support as u128;
+    bytes += 4 * (PREFILL_ROWS as u128 * (c / 4 + 1) + 2 * c * cfg.n_rot as u128);
+    for il in 0..cfg.n_layer {
+        for dim in compressors(cfg, il) {
+            bytes += 2 * (c / cfg.ratio(il) as u128 + 1) * dim as u128;
+        }
+    }
+    u64::try_from(bytes).ok()
+}
+
 impl SnapshotApi for Ds4Snapshot {
+    fn layout(&self) -> Result<Vec<Segment>> {
+        Ok(ring_layout(self.pos, &self.tensors))
+    }
+
     fn pos(&self) -> usize {
         self.pos
     }
@@ -146,6 +226,32 @@ fn caches<'s>(
 impl DecodeStateApi for Ds4State {
     type Snapshot = Ds4Snapshot;
 
+    fn live_layout(&self) -> Result<Vec<Segment>> {
+        Ok(ring_layout(self.pos, rings(self)))
+    }
+
+    fn visit_prefix(
+        &self,
+        tokens: usize,
+        written: usize,
+        visitor: &mut PrefixVisitor<'_>,
+    ) -> Result<()> {
+        for (il, l) in self.layers.iter().enumerate() {
+            let r = self.cfg.ratio(il);
+            for c in l.comp.iter().chain(l.index.iter()) {
+                let width = c.cache.numel() / (self.capacity / r + 1);
+                visitor.rows(
+                    &c.cache,
+                    0,
+                    tokens / r,
+                    written / r - tokens / r,
+                    width,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn pos(&self) -> usize {
         self.pos
     }
@@ -171,7 +277,13 @@ impl DecodeStateApi for Ds4State {
         if tokens <= self.capacity {
             return Ok(());
         }
-        let capacity = tokens.max(self.capacity * 2);
+        ensure!(
+            tokens <= self.max_capacity,
+            "session exceeds fitted capacity {}",
+            self.max_capacity
+        );
+        let capacity =
+            tokens.max(self.capacity.saturating_mul(2)).min(self.max_capacity);
         let cfg = self.cfg.clone();
         let pos = self.pos;
         for (c, r, dim) in caches(self, &cfg) {
@@ -207,6 +319,7 @@ impl DecodeStateApi for Ds4State {
             + self.scores.byte_len()
             + self.rope_plain.byte_len()
             + self.rope_yarn.byte_len()
+            + self.ds.as_ref().map_or(0, |ds| ds.bytes())
     }
 
     fn snapshot(&self, ctx: &MetalContext) -> Result<Ds4Snapshot> {
@@ -312,6 +425,22 @@ impl crate::engine::ModelState for Ds4Model {
 }
 
 impl crate::engine::MemoryPolicy for Ds4Model {
+    fn memory_limit(&self) -> Option<u64> {
+        self.fit.map(|fit| fit.limit)
+    }
+    fn acquire_reserve(&self) -> Option<u64> {
+        self.fit.map(|fit| fit.reserve)
+    }
+
+    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
+        session_size(
+            &self.cfg,
+            capacity,
+            checkpoints,
+            self.dspark.as_ref().map_or(0, |ds| ds.state_bytes()),
+        )
+    }
+
     fn bytes_per_token(&self) -> usize {
         // The f16 compressed rows a token adds: attention rows of 512 per
         // ratio, the ratio-4 layers' indexer rows of 128 per 4.
@@ -339,7 +468,24 @@ impl crate::engine::MemoryPolicy for Ds4Model {
     }
 }
 
-impl crate::engine::Persistence for Ds4Model {}
+impl crate::engine::Persistence for Ds4Model {
+    fn persistence_format(&self) -> Option<String> {
+        self.dspark.is_none().then(|| {
+            checkpoint::tag(
+                "deepseek4",
+                &self.checkpoint_id,
+                (PREFILL_ROWS, self.verify_max_rows),
+            )
+        })
+    }
+    fn read_snapshot(
+        &self,
+        ctx: &MetalContext,
+        r: &mut dyn std::io::Read,
+    ) -> Result<Ds4Snapshot> {
+        read_rings(&self.cfg, ctx, r)
+    }
+}
 
 impl crate::engine::Prefill for Ds4Model {
     fn prefill(
@@ -367,7 +513,52 @@ impl crate::engine::Prefill for Ds4Model {
     }
 }
 
-impl crate::engine::Scheduling for Ds4Model {}
+impl crate::engine::Scheduling for Ds4Model {
+    fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
+        if self.dspark.is_some() {
+            return None;
+        }
+        if self.fit.is_some() {
+            return None;
+        }
+        let capacity = max_seq.max(64).checked_next_multiple_of(4)?.checked_mul(2)?;
+        usize::try_from(crate::engine::memory::compressed_peak(
+            self,
+            capacity,
+            checkpoints,
+            PREFILL_ROWS,
+        )?)
+        .ok()
+    }
+
+    fn resize_session_slots(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Scratch,
+        slots: usize,
+    ) -> Result<()> {
+        crate::engine::scheduling::resize_slots(
+            &mut scratch.session_samplers,
+            slots,
+            || crate::kernels::sample::SamplerScratch::new(ctx, self.cfg.vocab),
+        )
+    }
+
+    fn move_sampler_counts(
+        &self,
+        _ctx: &MetalContext,
+        scratch: &mut Scratch,
+        from: CountsSlot,
+        to: CountsSlot,
+    ) -> Result<()> {
+        crate::engine::scheduling::swap_session_sampler(
+            &mut scratch.sampler,
+            &mut scratch.session_samplers,
+            from,
+            to,
+        )
+    }
+}
 
 impl crate::engine::Speculation for Ds4Model {
     /// DSpark's block (five drafts) when its support file is loaded.
@@ -538,11 +729,18 @@ impl LanguageModel for Ds4Model {
             model.verify_max_rows = verify_rows_for(wide_ok);
             eprintln!("DSpark drafter: {}", support.display());
         }
+        model.fit = crate::engine::memory::SessionFit::for_compressed(
+            ctx,
+            &model,
+            options,
+            PREFILL_ROWS,
+            model.verify_max_rows,
+        )?;
         Ok(model)
     }
 
     fn max_position_embeddings(&self) -> usize {
-        self.cfg.context_length
+        self.fit.map_or(self.cfg.context_length, |fit| fit.context)
     }
 
     fn eos_token_ids(&self) -> Vec<u32> {

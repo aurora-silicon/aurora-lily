@@ -69,3 +69,13 @@ fn shrinking_releases_slots_without_reallocating() {
         assert_eq!(slots.len(), count);
     }
 }
+
+#[test]
+fn compressed_session_fit_reserves_lookahead_and_rounds_capacity() {
+    let fit = SessionFit::fit(10000, 7011, 8192, 15, |c| Some(c as u64 * 10)).unwrap();
+    assert_eq!((fit.context, fit.capacity, fit.reserve), (685, 700, 7000));
+    let fit = SessionFit::fit(10000, 9000, 777, 16, |c| Some(c as u64 * 10)).unwrap();
+    assert_eq!((fit.context, fit.capacity, fit.reserve), (777, 796, 7960));
+    assert!(SessionFit::fit(10000, 5279, 8192, 15, |c| Some(c as u64 * 10)).is_err());
+    assert!(SessionFit::fit(10000, 9000, 8192, usize::MAX, |_| Some(1)).is_err());
+}
