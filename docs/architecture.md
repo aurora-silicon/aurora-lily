@@ -1991,28 +1991,33 @@ maximum: four with the defaults). A row takes
 decode checkpoints between batched steps as the single-session loop takes
 them, and resumes from them work the same way.
 
-**Parking.** Consecutive batched steps over the same rows hide the host
-round trip the way the single-session loop does ("Hiding the host round
-trip"). The scheduler runs the rows in stretches, until a row finishes or
-a waiting job could be admitted, and within a stretch commits step k + 1
-right after step k, parked on the step sync before its first n-gram
-gather (`Scheduling::park_rows`). Its token ids are step k's draws,
-read on the GPU from one of two draw buffers used in turn, and its
-positions and draw indices are known ahead; once step k's draws are read,
-the host stages the rows' n-gram inputs and releases it. The next step is
-not parked when the stretch ends after the current one (a job could be
-admitted, or the steps between two prefill chunks are spent), or when any
-row has a decode checkpoint due where the current step leaves it, would
-need its caches grown, or ends on the current draw (`max_tokens`, a client
-gone): checkpoints, cache growth, admission and answers all happen with
-nothing in flight, between stretches. A row that finishes on a draw while
-the next step is parked (a stop token, a stop string) lets it run: the
-parked step feeds the row's final token, as the single-session parked step
-does, its extra draw is dropped, and the other rows take theirs as an
-ordinary step. A parked step runs the same kernels in the same order as an
+**Parking.** While the same requests continue in the same slots and
+order, the scheduler can submit step k + 1 before it reads step k's draws
+(`Scheduling::park_rows`). Positions and draw indices are known ahead.
+The GPU consumes the preceding draws directly. On the seven graphs that
+need only token IDs, the input and draw buffers exchange roles every step.
+The CPU and GPU can read the same draws concurrently. The GPU writes the
+other buffer, and the scheduler finishes the older step before reusing it.
+No extra GPU event, copy or token buffer is needed.
+
+The host still releases each successor after reading the preceding draws.
+Qwen3.5/3.6 records the fed token at the position just advanced past.
+Only Qwen4 waits on a host event before its first n-gram gather. The
+host stages its n-gram inputs on release. In both paths the host checks
+the order, slots and positions of the rows.
+
+The scheduler skips parking at the end of a stretch, when a request
+could be admitted or the steps between two prefill chunks are spent.
+It also skips parking for a pending checkpoint, cache growth, possible
+thinking-token insertion or a known end of generation. These operations
+need the GPU at rest. If an unexpected stop token or stop string ends a
+row, the scheduler drains the queued step. It feeds the finished row's
+final token, drops its extra draw and keeps the other rows' draws.
+A parked step runs the same kernels in the same order as an
 unparked one and computes the same bits
-(`a_parked_batched_step_computes_what_an_unparked_one_does`). Before
-parking, `lily-bench --batch-rows N --gpu-timing` measured 15.3 to 16.8 ms
+(`engine::rows::tests::compare` and Qwen4's
+`a_parked_batched_step_computes_what_an_unparked_one_does`). Before
+parking on Qwen4, `lily-bench --batch-rows N --gpu-timing` measured 15.3 to 16.8 ms
 of GPU time per step at two rows and 24.9 to 27.4 ms at four, plus 0.7 to
 1.1 ms of host time per step with the GPU idle (encoding 0.3 to 0.6 ms,
 staging 0.1 to 0.3, submission 0.13, wake-up 0.07, the loop between steps
@@ -2024,6 +2029,27 @@ alternating runs on one binary (2026-10-06, 1 024-token prompts, the
 draft head loaded, token digests identical parked and unparked): 122.0
 to 128.3 tok/s at two rows (+5.1 %), 153.8 to 159.5 at four (+3.7 %),
 and 115.6 to 119.0 at two rows over 8 192-token prompts.
+
+On Vulkan, `lily-bench` at `39a7247` compared the same binary with
+`--no-park` (A) and parking (B) on an M4 Air with Qwen3.5 4B Q4_K
+(2026-12-19). Each request used a 128-token synthetic prompt and 96
+greedy decode steps with `--drafts 0`. Aggregate decode rates exclude
+prefill. The table gives medians and ranges in tokens/s over four runs
+per mode, in ABBA BAAB order at each width.
+
+| Concurrent requests | Parking off | Parking on |
+| --- | --- | --- |
+| 2 | 48.2 (47.0–60.5) | 61.3 (58.9–61.5) |
+| 4 | 67.8 (67.1–69.6) | 79.0 (70.9–79.7) |
+
+A separate `--gpu-timing` run in BAAB ABBA order alternated the two
+widths. The median gap between passes fell from 0.365 ms at two rows
+and 0.473 ms at four to zero at both widths. Vulkan estimates the gap
+from host submission and completion times. Time within the passes also
+varied substantially, so the gap alone cannot explain the throughput
+difference. One earlier four-row timing pair even reversed direction
+(71.2 to 56.0 tokens/s). Token digests matched at each width across all
+36 runs, including those diagnostic pairs.
 
 **The shared-weight kernels.** Every row of a batched step (and of a
 verify pass) reads the same weights, so a bandwidth-bound kernel would

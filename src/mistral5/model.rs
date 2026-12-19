@@ -366,6 +366,22 @@ impl rows::BatchScratch for Scratch {
     }
 }
 
+impl rows::DeviceGraph for Nano {
+    fn encode_batch<'c>(
+        &self,
+        ctx: &'c MetalContext,
+        s: &Scratch,
+        layout: rows::Layout<'_, Self::State>,
+        ids: &Tensor,
+    ) -> Result<crate::metal::ComputePass<'c>> {
+        let ids = ids.view(0, &[layout.len()])?;
+        let g = self.target_rows(ctx, &layout, s, &ids, None, None)?;
+        g.read(s, &self.w.readout, &s.x)?;
+        g.linear(&self.w.output, &s.x, &s.batch_logits, false)?;
+        Ok(g.pass)
+    }
+}
+
 impl crate::engine::Scheduling for Nano {
     fn max_batch_rows(&self) -> usize {
         // Streaming can wait for the router mid-pass. The verifier also
@@ -380,29 +396,7 @@ impl crate::engine::Scheduling for Nano {
         }
     }
 
-    fn commit_rows<'a>(
-        &self,
-        ctx: &'a MetalContext,
-        scratch: &mut Scratch,
-        rows: &mut [BatchRow<'_, State>],
-        timed: bool,
-    ) -> Result<RowsInFlight<'a>> {
-        rows::commit(self, ctx, scratch, rows, timed, |s, layout| {
-            let ids = s.inputs.view(0, &[layout.len()])?;
-            let g = self.target_rows(ctx, &layout, s, &ids, None, None)?;
-            g.read(s, &self.w.readout, &s.x)?;
-            g.linear(&self.w.output, &s.x, &s.batch_logits, false)?;
-            Ok(g.pass)
-        })
-    }
-
-    fn finish_rows(
-        &self,
-        scratch: &Scratch,
-        step: RowsInFlight<'_>,
-    ) -> Result<(Vec<u32>, Option<RowsStepTiming>)> {
-        rows::finish(scratch, step)
-    }
+    rows::device_batch!();
 
     fn resize_session_slots(
         &self,

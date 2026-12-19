@@ -356,6 +356,11 @@ Set `--mtp-drafts 0` to leave the drafter unloaded. Each request keeps
 its own sampler and cache. Check `timings.batch.max_rows` and
 `batched_tokens` in a response to see how much work it shared.
 
+When the same requests continue together, Lily can queue one more GPU
+step before reading the current draws. The scheduler pauses this overlap
+for admission, cache growth, checkpoints and possible token insertions.
+`lily-bench --batch-rows 4 --no-park` disables the overlap for comparison.
+
 A lone Qwen4 request keeps speculative decoding.
 The Qwen4 expert-cache plan reserves one session
 and rejects an explicit `--max-batch` above 1. Gemma and Inkling also

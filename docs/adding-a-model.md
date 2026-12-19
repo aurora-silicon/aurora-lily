@@ -96,18 +96,25 @@ projections across rows even when only one session needs the indexer.
 Advertise `Scheduling::max_batch_rows` only on loads that can resume
 single-session decode immediately after a batch. Budget sampler slots
 with `resize_session_slots`. Implement `rows::BatchScratch` with the
-verification buffers and a sampler per persistent slot. Pass the graph
-to `rows::commit` and read results with `rows::finish`. These check the
-batch, sample by slot, advance states after submission and return draws
-in row order. For extra input staging or graph work after sampling, use
-`rows::submit` and `rows::sample` as Qwen4 does. Its parked successor uses
-`batch::park` to read the preceding draws on the GPU. Only the model knows
-where to wait for host inputs and how to stage them on release.
+verification buffers and a sampler per persistent slot. For a graph that
+only needs input IDs, implement `rows::DeviceGraph` and include
+`rows::device_batch!();` in its `Scheduling` implementation. Every token
+lookup must use the supplied `ids`, including auxiliary embeddings.
+Provide two distinct U32 buffers that can each hold a whole batch.
+The first pass reads the token buffer and writes the draw buffer.
+Each queued pass exchanges their roles and samples by slot.
+
+Use `note_input` for host history that can be recorded after submission.
+The supplied position is the one the token occupied. Leave GPU buffers
+untouched there. For a graph that needs late host inputs or work after
+sampling, use `rows::submit`, `rows::sample` and `batch::park` as Qwen4
+does. Issue the wait at the first dependency on the staged inputs.
 
 Use `engine::rows::tests::compare` to compare every logit, draw and penalty
 histogram with serial streams as a batch grows, shrinks and reorders.
-The Glimmer ring test uses generated weights. Set the relevant checkpoint
-variable (`LILY_QWEN36_GGUF`, `LILY_GLIMMER_GGUF`, `LILY_GEMMA4_GGUF`,
+Its queued chain checks each draw and the final logits and penalties
+after draining. The Glimmer ring test uses generated weights. Set the
+relevant checkpoint variable (`LILY_QWEN36_GGUF`, `LILY_GLIMMER_GGUF`, `LILY_GEMMA4_GGUF`,
 `LILY_INKLING2_GGUF`, `LILY_GLM53_GGUF`, `LILY_DS4_GGUF`, `LILY_MISTRAL5_DIR`
 or `LILY_MODEL_DIR_FLASH`) for the remaining tests. Nano fills real prompts
 across the sparse boundary. Qwen4 compares parked and ordinary batches at

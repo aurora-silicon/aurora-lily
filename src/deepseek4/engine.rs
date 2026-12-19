@@ -527,6 +527,29 @@ impl rows::BatchScratch for Scratch {
     }
 }
 
+impl rows::DeviceGraph for Ds4Model {
+    fn encode_batch<'c>(
+        &self,
+        ctx: &'c MetalContext,
+        sc: &Scratch,
+        layout: rows::Layout<'_, Self::State>,
+        ids: &Tensor,
+    ) -> Result<crate::metal::ComputePass<'c>> {
+        let pass = ctx.begin_concurrent()?;
+        pass.set_label("decode rows");
+        self.encode_rows(
+            ctx,
+            &pass,
+            &layout,
+            sc,
+            ids,
+            0..self.cfg.n_layer,
+            Enc { logits: Logits::All, defer: false, capture: false },
+        )?;
+        Ok(pass)
+    }
+}
+
 impl crate::engine::Scheduling for Ds4Model {
     fn max_batch_rows(&self) -> usize {
         // Fitted loads reserve one live session. Drafts own shared scratch.
@@ -537,36 +560,7 @@ impl crate::engine::Scheduling for Ds4Model {
         }
     }
 
-    fn commit_rows<'a>(
-        &self,
-        ctx: &'a MetalContext,
-        scratch: &mut Scratch,
-        rows: &mut [BatchRow<'_, Ds4State>],
-        timed: bool,
-    ) -> Result<RowsInFlight<'a>> {
-        rows::commit(self, ctx, scratch, rows, timed, |sc, layout| {
-            let pass = ctx.begin_concurrent()?;
-            pass.set_label("decode rows");
-            self.encode_rows(
-                ctx,
-                &pass,
-                &layout,
-                sc,
-                &sc.tokens,
-                0..self.cfg.n_layer,
-                Enc { logits: Logits::All, defer: false, capture: false },
-            )?;
-            Ok(pass)
-        })
-    }
-
-    fn finish_rows(
-        &self,
-        scratch: &Scratch,
-        step: RowsInFlight<'_>,
-    ) -> Result<(Vec<u32>, Option<RowsStepTiming>)> {
-        rows::finish(scratch, step)
-    }
+    rows::device_batch!();
 
     fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
         if self.max_batch_rows() == 0 {

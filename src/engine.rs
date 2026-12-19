@@ -602,7 +602,7 @@ pub struct RowsStepTiming {
     pub woke: f64,
     /// The draws were read back: the step is over.
     pub ended: f64,
-    /// A parked step only: the host began staging its n-gram rows (after
+    /// A parked step only: the host began the release (after
     /// reading the previous step's draws). `None` for an unparked step.
     pub parked_staging: Option<f64>,
 }
@@ -689,9 +689,8 @@ pub struct RowsInFlight<'a> {
     pub(crate) out: usize,
     /// The rows, in order: what the next step over them is checked against.
     pub(crate) rows: Vec<RowKey>,
-    /// The event and value a parked step waits for; `None` once released
-    /// (or for an unparked step).
-    pub(crate) park: Option<(SharedEvent, u64)>,
+    /// A queued successor still needs its host bookkeeping before finish.
+    pub(crate) park: Option<batch::Park>,
     /// The host marks so far when the step is timed.
     pub(crate) marks: Option<RowsStepTiming>,
 }
@@ -722,7 +721,7 @@ impl RowsInFlight<'_> {
         self.rows.len()
     }
 
-    /// Whether the step still waits for its release.
+    /// Whether the caller still owes a release, even if the GPU can run.
     pub fn is_parked(&self) -> bool {
         self.park.is_some()
     }
@@ -752,7 +751,7 @@ impl RowsInFlight<'_> {
 
 impl Drop for RowsInFlight<'_> {
     fn drop(&mut self) {
-        if let Some((event, value)) = self.park.take() {
+        if let Some(batch::Park::Host(event, value)) = self.park.take() {
             event.signal(value);
         }
     }
@@ -1255,8 +1254,8 @@ pub trait Scheduling: ModelState {
     /// same order and slots, their states where `after` left them (advanced
     /// past its token); each row's `draw` is this step's, and its `token`
     /// is not read: the step feeds `after`'s draws, read on the GPU. The
-    /// pass parks where it first reads host-staged inputs until
-    /// [`Self::release_rows`], which needs `after`'s draws. Every state
+    /// GPU waits only if the graph needs host-staged inputs. In either
+    /// case call [`Self::release_rows`] with `after`'s draws. Every state
     /// advances by one; each must have room for this step's token, and the
     /// caller must not grow a cache, take a checkpoint or run anything else
     /// on the GPU, the scratch or the states until the step finished. One
@@ -1273,7 +1272,7 @@ pub trait Scheduling: ModelState {
         anyhow::bail!("this model cannot park batched decode steps")
     }
 
-    /// Stages a parked step's per-token host inputs and lets it run. `rows`
+    /// Records the fed tokens and releases any host-input wait. `rows`
     /// are its rows, each with `token` set to what the step feeds: the draw
     /// of the step before it, which must have finished.
     fn release_rows(
