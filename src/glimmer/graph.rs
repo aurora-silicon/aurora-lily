@@ -142,7 +142,7 @@ impl Scratch {
                 self.h.binding(),
             ],
             &[],
-            Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (128, 1, 1) },
+            Grid::Threadgroups { groups: (m, 1, 1), threadgroup: (832, 1, 1) },
         )?;
         p.memory_barrier()
     }

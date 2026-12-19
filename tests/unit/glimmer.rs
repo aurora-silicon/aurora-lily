@@ -112,7 +112,7 @@ fn glimmer_residual_and_logits_match_cpu() -> Result<()> {
         &ctx.pipeline("glimmer_residual", "", MslVersion::V3_1)?,
         &[y.binding(), x.binding(), a.binding(), b.binding(), h.binding()],
         &[],
-        Grid::Threadgroups { groups: (2, 1, 1), threadgroup: (128, 1, 1) },
+        Grid::Threadgroups { groups: (2, 1, 1), threadgroup: (832, 1, 1) },
     )?;
     p.dispatch_at(
         &ctx.pipeline("glimmer_logits", "", MslVersion::V3_1)?,
