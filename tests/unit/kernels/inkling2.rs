@@ -4554,8 +4554,8 @@ fn nvfp4_session_tiles_match_decode() -> Result<()> {
 }
 
 /// Force completely shared, partially shared and disjoint selections. Each
-/// history must match serial decode even when a session's expert rank differs
-/// from the order in which its contribution was computed.
+/// history must match serial decode even when a shared expert has a
+/// different rank (and a different scale) for each session.
 #[cfg(target_os = "linux")]
 #[test]
 fn session_down_matches_decode_and_cpu() -> Result<()> {
@@ -4568,6 +4568,9 @@ fn session_down_matches_decode_and_cpu() -> Result<()> {
         (GgmlType::Q8_0, 8, 256),
         (GgmlType::Q2_0, 8, 256),
         (GgmlType::Bf16, 4, 256),
+        (GgmlType::Q4K, 8, 256),
+        (GgmlType::Iq2Xs, 8, 256),
+        (GgmlType::Mxfp4, 8, 256),
     ] {
         let raw = random_moe_m8_blocks(&mut rng, ty, experts * h * ff);
         let weights = QWeight::from_bytes(&ctx, &raw, ty, ff, experts * h)?;
@@ -4577,44 +4580,27 @@ fn session_down_matches_decode_and_cpu() -> Result<()> {
         let scale = Tensor::from_f32(&ctx, &scales, &[experts])?;
         let conv = f32s(&mut rng, h * 4, -0.5, 0.5);
         let cw = Tensor::from_f32(&ctx, &conv, &[h, 4])?;
-        for (rows, stride, scaled) in
-            [(2, 0, false), (3, 8, true), (4, 1, true), (4, 0, true)]
-        {
+        for (rows, stride, scaled, per_pair) in [
+            (2, 0, false, false),
+            (3, 8, true, false),
+            (4, 1, true, false),
+            (4, 0, true, true),
+        ] {
             let n = rows * k;
             let acts = f32s(&mut rng, n * ff, -0.05, 0.05);
             let x = Tensor::from_f32(&ctx, &acts, &[n, ff])?;
             let residual = f32s(&mut rng, rows * h, -0.5, 0.5);
             let res = Tensor::from_f32(&ctx, &residual, &[rows, h])?;
-            let mut logits = f32s(&mut rng, rows * experts, -4.0, -2.0);
-            for (r, row) in logits.chunks_exact_mut(experts).enumerate() {
-                row[r * stride..r * stride + k]
-                    .copy_from_slice(&f32s(&mut rng, k, 0.0, 3.0));
+            let mut ids = Vec::with_capacity(n);
+            for row in 0..rows {
+                ids.extend((0..k).map(|i| (row * stride + (i + row) % k) as u32));
             }
-            let logits = Tensor::from_f32(&ctx, &logits, &[rows, experts])?;
-            let ids = Tensor::zeros(&ctx, &[n], DType::U32)?;
-            let probs = Tensor::zeros(&ctx, &[n], DType::F32)?;
-            let sorted = Tensor::zeros(&ctx, &[n], DType::U32)?;
-            let tiles = Tensor::zeros(&ctx, &[n, 4], DType::U32)?;
-            let count = Tensor::zeros(&ctx, &[12], DType::U32)?;
+            let ids_gpu =
+                Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[n], DType::U32)?;
+            let probs = f32s(&mut rng, n, 0.1, 1.0);
+            let probs_gpu = Tensor::from_f32(&ctx, &probs, &[n])?;
             let packed = Tensor::zeros(&ctx, &[rows, h], DType::F32)?;
             let pass = ctx.begin_concurrent()?;
-            router_bucket_ex(
-                &ctx,
-                &pass,
-                &logits,
-                None,
-                &ids,
-                &probs,
-                &sorted,
-                &tiles,
-                &count,
-                rows,
-                experts,
-                k,
-                8.0,
-                Some((ff.div_ceil(32), h.div_ceil(32))),
-            )?;
-            pass.memory_barrier_indirect()?;
             let mut histories = Vec::new();
             let mut refs = Vec::new();
             for r in 0..rows {
@@ -4622,14 +4608,17 @@ fn session_down_matches_decode_and_cpu() -> Result<()> {
                 histories.push(Tensor::from_f32(&ctx, &history, &[3, h])?);
                 let serial = Tensor::from_f32(&ctx, &history, &[3, h])?;
                 let out = Tensor::zeros(&ctx, &[h], DType::F32)?;
-                moe_down_sum_sconv4(
+                let row_scale =
+                    if per_pair { Some(scale.view(r * k, &[k])?) } else { None };
+                moe_down_sum_sconv4_ex(
                     &ctx,
                     &pass,
                     &x.view(r * k * ff, &[k, ff])?,
                     &weights,
-                    &ids.view(r * k, &[k])?,
-                    &probs.view(r * k, &[k])?,
-                    scaled.then_some(&scale),
+                    &ids_gpu.view(r * k, &[k])?,
+                    &probs_gpu.view(r * k, &[k])?,
+                    row_scale.as_ref().or(scaled.then_some(&scale)),
+                    per_pair,
                     &out,
                     Some((&cw, &serial, &res.view(r * h, &[h])?)),
                     1,
@@ -4644,10 +4633,10 @@ fn session_down_matches_decode_and_cpu() -> Result<()> {
                 &pass,
                 &x,
                 &weights,
-                &ids,
-                &probs,
+                &ids_gpu,
+                &probs_gpu,
                 scaled.then_some(&scale),
-                false,
+                per_pair,
                 &packed,
                 Some((&cw, &inputs, &res)),
                 rows,
@@ -4655,13 +4644,18 @@ fn session_down_matches_decode_and_cpu() -> Result<()> {
                 h,
             )?;
             pass.commit_wait()?;
-            let ids = ids.to_u32()?;
-            let probs = probs.to_f32()?;
             for (r, (mut history, serial, out)) in refs.into_iter().enumerate() {
                 let mut projection = vec![0.0f32; h];
                 for rk in r * k..(r + 1) * k {
                     let e = ids[rk] as usize;
-                    let w = probs[rk] * if scaled { scales[e] } else { 1.0 };
+                    let w = probs[rk]
+                        * if per_pair {
+                            scales[rk]
+                        } else if scaled {
+                            scales[e]
+                        } else {
+                            1.0
+                        };
                     for (c, acc) in projection.iter_mut().enumerate() {
                         let start = (e * h + c) * ff;
                         *acc += w * cpu_w[start..start + ff]
