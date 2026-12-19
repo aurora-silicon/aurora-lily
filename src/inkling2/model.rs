@@ -1042,14 +1042,23 @@ impl Inkling2Model {
 
     /// Fixed recurrent bytes per session (SWA KV rings + all 48 short-conv states + DSpark f_rnn_last).
     pub fn recurrent_bytes(&self) -> usize {
-        let target = recurrent_bytes_for_cfg(&self.cfg);
+        recurrent_bytes_for_cfg(&self.cfg) + self.draft_recurrent_bytes()
+    }
+
+    /// The drafter keeps its existing checkpoint size. Only target rings
+    /// can discard unused capacity when saving a short prefix.
+    pub(super) fn snapshot_bytes(&self, pos: usize) -> usize {
+        snapshot_bytes_for_cfg(&self.cfg, pos) + self.draft_recurrent_bytes()
+    }
+
+    fn draft_recurrent_bytes(&self) -> usize {
         let dspark = self.dspark.as_ref().map_or(0, |ds| ds.cfg.hidden * 4);
         let dflash2 = self
             .dflash2
             .as_ref()
             .and_then(|df| df.config.ring_bytes().ok())
             .unwrap_or(0) as usize;
-        target + dspark + dflash2
+        dspark + dflash2
     }
 
     pub fn new_state(
@@ -4418,8 +4427,15 @@ impl Inkling2Model {
 }
 
 pub(crate) fn recurrent_bytes_for_cfg(cfg: &Config) -> usize {
+    recurrent_bytes_for_rows(cfg, cfg.window + ATTN_ROWS)
+}
+
+pub(super) fn snapshot_bytes_for_cfg(cfg: &Config, pos: usize) -> usize {
+    recurrent_bytes_for_rows(cfg, pos.min(cfg.window))
+}
+
+fn recurrent_bytes_for_rows(cfg: &Config, swa_slots: usize) -> usize {
     let hist_len = cfg.sconv_l_cache - 1;
-    let swa_slots = cfg.window + ATTN_ROWS;
     (0..cfg.n_visits)
         .map(|slot| {
             let p = cfg.phys_of_slot(slot);

@@ -51,9 +51,50 @@ fn disk_snapshot_keeps_each_visit_and_short_convolution() -> Result<()> {
             pattern(t, i * 6 + j)?;
         }
     }
-    for pos in [7, 280] {
+    // Reconstruct the previous disk format one row at a time, independently
+    // of the packed copy iterator. Include both sides of each wrap.
+    let slots = cfg.window + crate::inkling2::model::ATTN_ROWS;
+    for pos in [0, 7, 16, 17, slots - 1, slots, slots + 1, 280] {
         st.pos = pos;
-        round_trip(&ctx, &st, &mut dst, |r| read_recurrent(&cfg, &ctx, r))?;
+        let mut expected = (pos as u64).to_le_bytes().to_vec();
+        for s in st.slots.iter().filter(|s| s.swa) {
+            for t in [&s.k, &s.v] {
+                let stride = t.byte_len() / slots;
+                for i in pos.saturating_sub(cfg.window)..pos {
+                    let start = (i % slots) * stride;
+                    expected.extend_from_slice(&t.contents()[start..start + stride]);
+                }
+            }
+        }
+        for s in &st.slots {
+            for t in [&s.k_hist, &s.v_hist, &s.attn_hist, &s.ffn_hist] {
+                expected.extend_from_slice(t.contents());
+            }
+        }
+        let snap = st.snapshot(&ctx)?;
+        assert_eq!(snap.bytes(), expected.len() - 8);
+        assert_eq!(
+            snap.bytes(),
+            crate::inkling2::model::snapshot_bytes_for_cfg(&cfg, pos)
+        );
+        let mut actual = Vec::new();
+        snap.write_to(&mut actual)?;
+        assert!(actual == expected, "snapshot mismatch at {pos}");
+        if pos > 0 {
+            round_trip(&ctx, &st, &mut dst, |r| read_recurrent(&cfg, &ctx, r))?;
+        }
+        // A restore must neither rely on zero padding nor touch the first
+        // unwritten row. It may still contain a previous session's data.
+        let k = &dst.slots.iter().find(|s| s.swa).expect("local layer").k;
+        pattern(k, 991)?;
+        let start = pos % slots * (k.byte_len() / slots);
+        let untouched = k.contents()[start];
+        dst.restore(&ctx, &snap)?;
+        let k = &dst.slots.iter().find(|s| s.swa).expect("local layer").k;
+        assert_eq!(k.contents()[start], untouched);
+        actual.clear();
+        dst.snapshot(&ctx)?.write_to(&mut actual)?;
+        assert!(actual == expected, "restore mismatch at {pos}");
     }
     Ok(())
 }
