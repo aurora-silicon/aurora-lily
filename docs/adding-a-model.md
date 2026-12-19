@@ -117,9 +117,13 @@ after draining. The Glimmer ring test uses generated weights. Set the
 relevant checkpoint variable (`LILY_QWEN36_GGUF`, `LILY_GLIMMER_GGUF`, `LILY_GEMMA4_GGUF`,
 `LILY_INKLING2_GGUF`, `LILY_GLM53_GGUF`, `LILY_DS4_GGUF`, `LILY_MISTRAL5_DIR`
 or `LILY_MODEL_DIR_FLASH`) for the remaining tests. Nano fills real prompts
-across the sparse boundary. Qwen4 compares parked and ordinary batches at
-the same width, including the draft caches. Run each in a separate process
-on a machine with enough memory for a resident load.
+across the sparse boundary. Inkling 2 also checks populated histories
+across physical wrap and compares logits at cache growth and rewind.
+Use a resident load to exercise short local rings. A fitted GGUF keeps
+full rings and still tests global growth. Qwen4 compares parked and
+ordinary batches at the same width, including the draft caches. Run
+each in a separate process on a machine with enough memory for a
+resident load.
 
 ```sh
 cargo test --release --locked --lib -- --ignored --test-threads=1 glimmer_batch_matches_serial_at_ring_wrap
@@ -127,6 +131,8 @@ cargo test --release --locked --lib -- --ignored --test-threads=1 continuous_bat
 cargo test --release --locked --lib -- --ignored --test-threads=1 glimmer_published_batch_matches_serial
 cargo test --release --locked --lib -- --ignored --test-threads=1 gemma4_batch_matches_serial
 cargo test --release --locked --lib -- --ignored --test-threads=1 inkling2_batch_matches_serial
+cargo test --release --locked --lib -- --ignored --test-threads=1 inkling2_batch_wraps_with_prefilled_history
+cargo test --release --locked --lib -- --ignored --test-threads=1 inkling2_grown_session_replays_exact_logits
 cargo test --release --locked --lib -- --ignored --test-threads=1 glm53_batch_matches_serial
 cargo test --release --locked --lib -- --ignored --test-threads=1 deepseek4_batch_matches_serial
 cargo test --release --locked --lib -- --ignored --test-threads=1 nano_batch_matches_serial

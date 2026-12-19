@@ -290,3 +290,43 @@ on the M1 fixture with 48 visits and the full vocabulary.
 These results cover reduced checkpoints on Linux. Expert overlap is
 higher with 16 experts, and the six-layer run omits the loop and the
 last four layers. Neither run predicts full-checkpoint throughput.
+
+#### Short sessions and checkpoint costs (2026-12-19)
+
+A resident base session that fits in one 256-token chunk starts with
+256 local K/V slots per visit. At the first growth past that chunk,
+one GPU pass moves the written prefixes into full rings while the rows
+are still at their absolute positions. Longer prompts start with full
+rings. Fitted and speculative sessions also start with full rings, so
+their existing peak reserve still covers growth one global pair at a time.
+
+On the 48-visit configuration a fresh 64-token state holds 47.9 MB,
+down from 215.6 MB. The convolution histories share one allocation,
+with separate views for each visit. A checkpoint keeps those histories
+and the last 1,024 local rows at most, in the same chronological byte
+order as the existing disk format. The target snapshot takes
+3,833,856 bytes plus 163,840 bytes per retained row. Drafter state is
+separate. The allocation and the copy happen at checkpoint boundaries.
+
+The table shows save time in ms, including allocation, with nonzero
+synthetic histories at the native dimensions. The control uses the
+full-ring copies from `de8126d`, and the candidate uses the session
+code from `20581d5`. Each process checked live, saved and restored
+bytes in a warm-up, then timed three saves and restores per position.
+Values are the median (range) of four interleaved process medians on
+mains power. The last position splits each local ring at physical wrap.
+
+| Position | M1 control | M1 packed | M4 control | M4 packed |
+|---:|---:|---:|---:|---:|
+| 31 | 821.84 (821.66–822.45) | 0.95 (0.93–0.96) | 78.35 (78.33–78.64) | 0.50 (0.43–0.55) |
+| 256 | 821.82 (821.64–822.40) | 2.14 (2.11–2.17) | 78.36 (78.10–78.49) | 1.17 (1.15–1.20) |
+| 1,024 | 821.83 (821.76–822.35) | 6.16 (6.13–6.19) | 78.30 (78.11–78.43) | 6.10 (5.29–6.19) |
+| 1,300 | 821.85 (821.72–822.54) | 20.01 (19.96–20.54) | 78.42 (78.35–78.50) | 4.31 (3.82–6.35) |
+
+A separate allocation test grew a 64-token state at positions 65, 129,
+257, 513 and 1,025. The control kept full local rings and copied growing
+global prefixes on the CPU. Across four interleaved processes with four
+timed iterations each, median total allocation and growth time fell from
+263.66 to 22.36 ms on M1 and from 34.46 to 26.28 ms on M4. On M4 the
+initial allocation alone took longer (3.71 vs 2.56 ms). The cumulative
+time through 256 tokens was similar (5.68 vs 5.72 ms).
