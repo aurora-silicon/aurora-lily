@@ -5729,34 +5729,8 @@ pub fn draft_head_q2_k_argmax(
     )
 }
 
-/// Parallel greedy argmax over all `rows` of `logits[rows, vocab]` -> `out[rows]`.
-#[allow(clippy::too_many_arguments)]
-pub fn argmax_rows(
-    ctx: &MetalContext,
-    pass: &ComputePass<'_>,
-    logits: &Tensor,
-    part_val: &Tensor,
-    part_idx: &Tensor,
-    out: &Tensor,
-    rows: usize,
-    vocab: usize,
-) -> Result<()> {
-    let p1 = ctx.pipeline("inkling2_argmax_rows_partial", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &p1,
-        &[logits.binding(), part_val.binding(), part_idx.binding()],
-        &[&u32_bytes(vocab)],
-        Grid::Threadgroups { groups: (64, rows, 1), threadgroup: (256, 1, 1) },
-    )?;
-    pass.level_barrier(&[part_val, part_idx])?;
-    let p2 = ctx.pipeline("inkling2_argmax_rows_final", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &p2,
-        &[part_val.binding(), part_idx.binding(), out.binding()],
-        &[],
-        Grid::Threadgroups { groups: (1, rows, 1), threadgroup: (64, 1, 1) },
-    )
-}
+// Keep the original public path for callers of Inkling's verifier.
+pub use super::elementwise::argmax_rows;
 
 /// GPU speculative acceptance + anchor staging + DSpark `rnn_state` zeroing.
 #[allow(clippy::too_many_arguments)]

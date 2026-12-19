@@ -51,7 +51,8 @@ use crate::kernels::norm::rmsnorm_bf16;
 use crate::kernels::ple;
 use crate::kernels::qsa::{self, INDEXER_D, SparseAttnRoute, SparseSplitScratch};
 use crate::kernels::sample::{
-    DraftDists, SamplerScratch, SamplingParams, sample_f32, sample_spec_f32,
+    DraftDists, SamplerScratch, SamplingParams, VerifyBarriers, VerifySampling,
+    sample_f32,
 };
 use crate::kernels::skinny;
 use crate::kernels::spec::ctrl_words;
@@ -4555,39 +4556,18 @@ impl Qwen4ExpModel {
                     &s.dequant,
                 )?;
                 pass.level_barrier(&[&logits])?;
-                // One draw per row; the rows share the sampler scratch (and
-                // the penalty counts, which must see earlier rows' draws).
-                // Row j's draw checks proposal j (the row after it in the
-                // pass): a speculative draw against the distribution the
-                // draft head drew it from. The last row has no proposal.
-                for j in 0..m {
-                    let row = sp.logits.view(j * cfg.vocab_size, &[cfg.vocab_size])?;
-                    let out = sp.verify_tokens.view(j, &[1])?;
-                    if j + 1 < m {
-                        sample_spec_f32(
-                            ctx,
-                            &pass,
-                            &row,
-                            &s.sampler,
-                            params,
-                            step0 + j,
-                            &sp.dists.slot(j)?,
-                            &ps.ids.view(j + 1, &[1])?,
-                            &out,
-                        )?;
-                    } else {
-                        sample_f32(
-                            ctx,
-                            &pass,
-                            &row,
-                            &s.sampler,
-                            params,
-                            step0 + j,
-                            &out,
-                        )?;
-                    }
-                    pass.level_barrier(&[&sp.verify_tokens])?;
+                VerifySampling {
+                    logits: &logits,
+                    tokens: &ps.ids,
+                    draws: &sp.verify_tokens,
+                    sampler: &s.sampler,
+                    params,
+                    step0,
+                    rows: m,
+                    use_spec: true,
+                    barriers: VerifyBarriers::AfterEachLevel,
                 }
+                .encode(ctx, &pass, |j| sp.dists.slot(j))?;
             }
         }
         s.sync.signal_done(&pass)?;
@@ -11039,6 +11019,13 @@ impl crate::engine::Speculation for Qwen4ExpModel {
             return self.verify_max_drafts().min(crate::spec_control::NARROW_COPY);
         }
         Qwen4ExpModel::verify_max_drafts(self)
+    }
+
+    fn can_trim_drafts(&self, drafts: usize) -> bool {
+        // One row is the pending token. Both heads keep their caches
+        // current even when the next chain has no proposals.
+        self.mtp_wide_row_invariant
+            && drafts < crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
     }
 
     fn supports_sampled_copy(&self) -> bool {

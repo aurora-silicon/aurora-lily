@@ -628,3 +628,75 @@ fn sampler_dispatch_timing() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn greedy_verification_matches_scalar_for_ragged_rows() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let vocab = 32771;
+    let mut logits = vec![-100.0; 16 * vocab];
+    for (r, row) in logits.chunks_exact_mut(vocab).enumerate() {
+        match r {
+            0 => row[vocab - 1] = 1.0,
+            1 => {
+                row[16387] = 7.0;
+                row[511] = 7.0;
+            }
+            2 => row.fill(f32::NAN),
+            3 => row.fill(f32::NEG_INFINITY),
+            4 => {
+                row.fill(f32::NEG_INFINITY);
+                row[0] = f32::NAN;
+            }
+            5 => {
+                row[257] = f32::INFINITY;
+                row[33] = f32::INFINITY;
+            }
+            _ => row[r * 1357] = 3.0,
+        }
+    }
+    let expected: Vec<_> =
+        logits.chunks_exact(vocab).map(crate::cpu_ref::argmax_first).collect();
+    let input = Tensor::from_f32(&ctx, &logits, &[16, vocab])?;
+    let sampler = SamplerScratch::new(&ctx, vocab)?;
+    let tokens = Tensor::zeros(&ctx, &[16], DType::U32)?;
+    let out = Tensor::zeros(&ctx, &[18], DType::U32)?;
+    let scalar = Tensor::zeros(&ctx, &[16], DType::U32)?;
+    let pass = ctx.begin()?;
+    for i in 0..16 {
+        argmax_f32(
+            &ctx,
+            &pass,
+            &input.view(i * vocab, &[vocab])?,
+            &sampler.argmax_partials,
+            &scalar.view(i, &[1])?,
+        )?;
+        pass.memory_barrier()?;
+    }
+    pass.commit_wait()?;
+    assert_eq!(scalar.to_u32()?, expected);
+    for rows in 1..=16 {
+        out.write_bytes(bytemuck::cast_slice(&[u32::MAX; 18]))?;
+        let pass = ctx.begin()?;
+        VerifySampling {
+            logits: &input,
+            tokens: &tokens,
+            draws: &out.view(1, &[rows])?,
+            sampler: &sampler,
+            params: &SamplingParams::greedy(),
+            step0: 7,
+            rows,
+            use_spec: true,
+            barriers: VerifyBarriers::AfterEachLevel,
+        }
+        .encode(&ctx, &pass, |_| {
+            panic!("greedy verification read a draft distribution")
+        })?;
+        pass.commit_wait()?;
+        let mut guarded = [u32::MAX; 18];
+        guarded[1..1 + rows].copy_from_slice(&expected[..rows]);
+        assert_eq!(out.to_u32()?, guarded, "width {rows}");
+    }
+    assert!(sampler.counts.to_u32()?.iter().all(|&n| n == 0));
+    Ok(())
+}

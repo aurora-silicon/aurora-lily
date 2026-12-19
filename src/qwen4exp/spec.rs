@@ -1841,33 +1841,15 @@ impl Qwen4ExpModel {
         _step0: usize,
     ) -> Result<Vec<u32>> {
         let drafts = drafts.min(self.max_drafts());
-        if drafts == 0 {
+        // Prefill leaves the final hidden row unpaired. Even a turn with
+        // just one more draw must fill that row before a later MTP resume.
+        let hybrid = self.weights.mtp.is_some() && state.mtp.is_some();
+        if drafts == 0 && !hybrid {
             return Ok(Vec::new());
         }
         self.ensure_room(ctx, state, s, 1 + drafts)?;
-        let df = self
-            .weights
-            .dflash2
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("no DFlash2 weights"))?;
-        let dst = state
-            .dflash2
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("no DFlash2 state"))?;
-        let dsc =
-            s.dflash2.as_ref().ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
         let sp = s.spec.as_ref().ok_or_else(|| anyhow::anyhow!("no spec scratch"))?;
-        let h = self.config.hidden_size;
-        let block_len = df.config.attn_block_len(drafts);
-        let mut block_ids_host = vec![df.config.mask_token_id; block_len];
-        block_ids_host[0] = first;
-        dsc.block_ids
-            .view(0, &[block_len])?
-            .write_bytes(bytemuck::cast_slice(&block_ids_host))?;
-        if let Some(paged) = &self.weights.embed_paged {
-            paged.fill(&block_ids_host, &dsc.x.view(0, &[block_len, h])?)?;
-        }
-        if self.weights.mtp.is_some() && state.mtp.is_some() {
+        if hybrid {
             sp.mtp_ids.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[first]))?;
             self.stage_draft_rows(s, &[first])?;
         }
@@ -1876,34 +1858,61 @@ impl Qwen4ExpModel {
         pass.set_label("dflash2_initial");
         #[cfg(target_os = "linux")]
         pass.set_short();
-        if self.weights.embed_paged.is_none() {
-            self.embed_draft_rows(
+        if drafts > 0 {
+            let df = self
+                .weights
+                .dflash2
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no DFlash2 weights"))?;
+            let dst = state
+                .dflash2
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no DFlash2 state"))?;
+            let dsc = s
+                .dflash2
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no DFlash2 scratch"))?;
+            let h = self.config.hidden_size;
+            let block_len = df.config.attn_block_len(drafts);
+            let mut block_ids_host = vec![df.config.mask_token_id; block_len];
+            block_ids_host[0] = first;
+            dsc.block_ids
+                .view(0, &[block_len])?
+                .write_bytes(bytemuck::cast_slice(&block_ids_host))?;
+            if let Some(paged) = &self.weights.embed_paged {
+                paged.fill(&block_ids_host, &dsc.x.view(0, &[block_len, h])?)?;
+            } else {
+                self.embed_draft_rows(
+                    ctx,
+                    &pass,
+                    &dsc.block_ids.view(0, &[block_len])?,
+                    &dsc.x.view(0, &[block_len, h])?,
+                )?;
+                pass.level_barrier(&[&dsc.x])?;
+            }
+            let rng_step = dst.next_rng_step(drafts);
+            df.encode_draft_block(
                 ctx,
                 &pass,
-                &dsc.block_ids.view(0, &[block_len])?,
-                &dsc.x.view(0, &[block_len, h])?,
+                dst,
+                dsc,
+                &self.weights.lm_head,
+                self.draft_wide(state),
+                &dsc.block_ids,
+                Pos::host(state.pos),
+                0,
+                drafts,
+                params,
+                rng_step,
+                &sp.draft_tokens,
+                &sp.draft_probs,
+                &sp.dists,
+                &s.dequant,
             )?;
-            pass.level_barrier(&[&dsc.x])?;
+            if hybrid {
+                pass.level_barrier(&[&s.dequant])?;
+            }
         }
-        let rng_step = dst.next_rng_step(drafts);
-        df.encode_draft_block(
-            ctx,
-            &pass,
-            dst,
-            dsc,
-            &self.weights.lm_head,
-            self.draft_wide(state),
-            &dsc.block_ids,
-            Pos::host(state.pos),
-            0,
-            drafts,
-            params,
-            rng_step,
-            &sp.draft_tokens,
-            &sp.draft_probs,
-            &sp.dists,
-            &s.dequant,
-        )?;
         // In hybrid mode, also write `blk.40`'s cache row at `state.pos - 1`
         // pairing `mst.hidden` with `first` so `MtpState` stays bit-identical
         // to standalone MTP if the session switches to MTP later.
@@ -1913,7 +1922,6 @@ impl Qwen4ExpModel {
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("prefill scratch missing"))?;
             let wide = self.config.hc_width();
-            pass.level_barrier(&[&s.dequant])?;
             self.mtp_block_caches(
                 ctx,
                 &pass,

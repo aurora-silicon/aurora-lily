@@ -167,6 +167,79 @@ void argmax_fold(inout float bv, inout uint bi) {
 }
 #endif
 
+// Grid: (64, rows, 1), 256 threads (8 subgroups).
+// Buffers: 0 logits [rows, vocab], 1 part_val [rows, 64], 2 part_idx [rows, 64].
+// Params: 3 vocab.
+#ifdef KERNEL_argmax_rows_partial
+shared float arp_v[8];
+shared uint arp_i[8];
+
+void main() {
+    const uint g = gl_WorkGroupID.x;
+    const uint r = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint vocab = arg_u32(3);
+    const uint64_t row = arg(0) + uint64_t(r) * uint64_t(vocab) * 4u;
+
+    float bv = -1.0 / 0.0;
+    // Match argmax_f32_partial even when every logit is NaN or -inf.
+    uint bi = 0u;
+    for (uint i = g * 256u + tid; i < vocab; i += 64u * 256u) {
+        const float v = F32(row).v[i];
+        if (v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    const float sv = subgroupMax(bv);
+    const uint si = subgroupMin(bv == sv ? bi : 0xffffffffu);
+    if (lane == 0u) {
+        arp_v[sg] = sv;
+        arp_i[sg] = si;
+    }
+    barrier();
+    if (sg == 0u) {
+        const float lv = lane < 8u ? arp_v[lane] : (-1.0 / 0.0);
+        const uint li = lane < 8u ? arp_i[lane] : 0xffffffffu;
+        const float mv = subgroupMax(lv);
+        const uint mi = subgroupMin(lv == mv ? li : 0xffffffffu);
+        if (lane == 0u) {
+            F32(arg(1)).v[r * 64u + g] = mv;
+            U32(arg(2)).v[r * 64u + g] = mi;
+        }
+    }
+}
+#endif
+
+// Grid: (1, rows, 1), 64 threads (2 subgroups).
+// Buffers: 0 part_val [rows, 64], 1 part_idx [rows, 64], 2 out [rows].
+#ifdef KERNEL_argmax_rows_final
+shared float arf_v[2];
+shared uint arf_i[2];
+
+void main() {
+    const uint r = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const float bv = F32(arg(0)).v[r * 64u + tid];
+    const uint bi = U32(arg(1)).v[r * 64u + tid];
+    const float sv = subgroupMax(bv);
+    const uint si = subgroupMin(bv == sv ? bi : 0xffffffffu);
+    if (lane == 0u) {
+        arf_v[sg] = sv;
+        arf_i[sg] = si;
+    }
+    barrier();
+    if (tid == 0u) {
+        const bool pick1 = arf_v[1] > arf_v[0] || (arf_v[1] == arf_v[0] && arf_i[1] < arf_i[0]);
+        U32(arg(2)).v[r] = pick1 ? arf_i[1] : arf_i[0];
+    }
+}
+#endif
+
 #ifdef KERNEL_argmax_f32_partial
 void main() {
     F32 x = F32(arg(0));

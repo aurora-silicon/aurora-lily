@@ -2250,8 +2250,22 @@ fn gdn_verify_conv_gated_fused_matches_unfused() {
 #[cfg(target_os = "linux")]
 #[test]
 fn gdn_verify_matches_decode_and_rollback_bitwise() {
+    check_verify_rows_bitwise(true);
+}
+
+/// Prompt rows round normalized Q/K to BF16. Replay them one at a time so
+/// no shared partials survive between rows in the reference dispatches.
+#[cfg(target_os = "linux")]
+#[test]
+fn gdn_verify_coalesced_matches_single_rows_and_rollback_bitwise() {
+    check_verify_rows_bitwise(false);
+}
+
+#[cfg(target_os = "linux")]
+fn check_verify_rows_bitwise(decode_precision: bool) {
     let ctx = MetalContext::new().expect("metal context");
-    if ctx.max_workgroup_invocations() < 1024 {
+    let required = if decode_precision { 1024 } else { 512 };
+    if ctx.max_workgroup_invocations() < required {
         return;
     }
     let (hk, h, dim) = (4usize, 8usize, GDN_HEAD_DIM);
@@ -2272,7 +2286,8 @@ fn gdn_verify_matches_decode_and_rollback_bitwise() {
     let t_dt = Tensor::from_f32_as_bf16(&ctx, &dt_bias, &[h]).unwrap();
     let t_nw = Tensor::from_f32(&ctx, &norm_w, &[dim]).unwrap();
 
-    for m in [1usize, 2, 4, 6, 8, 16] {
+    // Append odd widths to preserve the original seeded decode cases.
+    for m in [1usize, 2, 4, 6, 8, 16, 3, 7] {
         let qkv = random_vec(&mut rng, m * c, -0.5, 0.5);
         let a = random_vec(&mut rng, m * h, -1.0, 1.0);
         let b = random_vec(&mut rng, m * h, -1.0, 1.0);
@@ -2282,8 +2297,8 @@ fn gdn_verify_matches_decode_and_rollback_bitwise() {
         let t_b = Tensor::from_f32_as_bf16(&ctx, &b, &[m, h]).unwrap();
         let t_z = Tensor::from_f32_as_bf16(&ctx, &z, &[m, h, dim]).unwrap();
 
+        let mut win = Tensor::from_f32_as_bf16(&ctx, &win_init, &[c, 3]).unwrap();
         let win_in = Tensor::from_f32_as_bf16(&ctx, &win_init, &[c, 3]).unwrap();
-        let win = Tensor::from_f32_as_bf16(&ctx, &win_init, &[c, 3]).unwrap();
         let win_out = Tensor::zeros(&ctx, &[c, 3], DType::BF16).unwrap();
         let st = Tensor::from_f32(&ctx, &state_init, &[h, dim, dim]).unwrap();
         let verify_st = Tensor::from_f32(&ctx, &state_init, &[h, dim, dim]).unwrap();
@@ -2311,38 +2326,69 @@ fn gdn_verify_matches_decode_and_rollback_bitwise() {
                 hk,
                 Some(&mid),
                 None,
-                true,
+                decode_precision,
                 eps,
                 GdnGate::Sigmoid,
             )
             .unwrap()
         );
         pass.commit_wait().unwrap();
+        let mut next = win_in;
         for r in 0..m {
             let row = |t: &Tensor, n| t.view(r * n, &[n]).unwrap();
             let pass = ctx.begin().unwrap();
-            assert!(
-                gdn_step_conv_gated_fused(
-                    &ctx,
-                    &pass,
-                    &row(&t_qkv, c),
-                    &win,
-                    &t_cw,
-                    &row(&t_a, h),
-                    &row(&t_b, h),
-                    &t_alog,
-                    &t_dt,
-                    &st,
-                    &row(&t_z, h * dim),
-                    &t_nw,
-                    &step,
-                    scale,
-                    hk,
-                    eps,
-                    GdnGate::Sigmoid,
-                )
-                .unwrap()
-            );
+            if decode_precision {
+                assert!(
+                    gdn_step_conv_gated_fused(
+                        &ctx,
+                        &pass,
+                        &row(&t_qkv, c),
+                        &win,
+                        &t_cw,
+                        &row(&t_a, h),
+                        &row(&t_b, h),
+                        &t_alog,
+                        &t_dt,
+                        &st,
+                        &row(&t_z, h * dim),
+                        &t_nw,
+                        &step,
+                        scale,
+                        hk,
+                        eps,
+                        GdnGate::Sigmoid,
+                    )
+                    .unwrap()
+                );
+            } else {
+                assert!(
+                    gdn_verify_conv_gated_fused(
+                        &ctx,
+                        &pass,
+                        &row(&t_qkv, c),
+                        &win,
+                        &next,
+                        &t_cw,
+                        &row(&t_a, h),
+                        &row(&t_b, h),
+                        &t_alog,
+                        &t_dt,
+                        &st,
+                        &row(&t_z, h * dim),
+                        &t_nw,
+                        &step,
+                        scale,
+                        hk,
+                        None,
+                        None,
+                        false,
+                        eps,
+                        GdnGate::Sigmoid,
+                    )
+                    .unwrap()
+                );
+                std::mem::swap(&mut win, &mut next);
+            }
             pass.commit_wait().unwrap();
             let saved =
                 if r + 1 == m { verify_st.clone() } else { row(&mid, h * dim * dim) };

@@ -352,6 +352,38 @@ impl SpeculationTurn {
     }
 }
 
+/// A sampled chain consumes draft RNG steps and changes which draws a
+/// seed realises. Keep its shape even when a caller resumes at a new limit.
+struct DraftBudget {
+    max_tokens: usize,
+    greedy: bool,
+    can_trim: bool,
+}
+
+impl DraftBudget {
+    /// Even a complete match emits one more draw than the proposal count.
+    /// Shorten only where the target reduction is invariant across widths.
+    fn allowance(&self, generated: usize) -> usize {
+        if self.greedy && self.can_trim {
+            self.max_tokens.saturating_sub(generated).saturating_sub(1)
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Before verification the guaranteed progress is one draw, even if
+    /// every proposal misses. At the very last draw any greedy verifier
+    /// can skip lookahead without changing the current pass's width.
+    fn queued_allowance(&self, generated: usize) -> usize {
+        let earliest = generated.saturating_add(1);
+        if self.greedy && earliest >= self.max_tokens {
+            0
+        } else {
+            self.allowance(earliest)
+        }
+    }
+}
+
 /// [`speculate`] with decode checkpoints. A step after which one is due
 /// completes its verify pass without proposals
 /// ([`crate::engine::Speculation::finish_speculation`] without `propose`, as at the end
@@ -396,6 +428,8 @@ fn speculate_checkpointed<M: LanguageModel>(
         max_k
     };
     let greedy = !samples(params);
+    let budget =
+        DraftBudget { max_tokens, greedy, can_trim: model.can_trim_drafts(max_k) };
     // The last drawn token is the one not yet fed: the prefill's draw for a
     // new request, or where a resumed request left off.
     let last =
@@ -429,6 +463,7 @@ fn speculate_checkpointed<M: LanguageModel>(
         copy_drafter.ingest(tokens);
         let proposals_self_gated = model.self_gating_drafts(state, max_k);
         let init_k = if proposals_self_gated { max_k } else { adaptive.depth() };
+        let init_k = init_k.min(budget.allowance(tokens.len()));
         let mtp_init = model.draft_initial(
             ctx,
             state,
@@ -484,6 +519,7 @@ fn speculate_checkpointed<M: LanguageModel>(
         } else {
             adaptive.depth()
         };
+        let next_k = next_k.min(budget.queued_allowance(step0));
         let (sampled, draft) = model
             .verify(ctx, state, scratch, pending, &proposals, params, step0, next_k)?;
         if std::env::var_os("LILY_TRACE_SPEC").is_some() {
@@ -566,6 +602,7 @@ fn speculate_checkpointed<M: LanguageModel>(
             let last = *tokens.last().expect("an inserted group is never empty");
             proposals_self_gated = model.self_gating_drafts(state, max_k);
             let k = if proposals_self_gated { max_k } else { adaptive.depth() };
+            let k = k.min(budget.allowance(tokens.len()));
             let mtp = model.draft_initial(
                 ctx,
                 state,
@@ -599,12 +636,15 @@ fn speculate_checkpointed<M: LanguageModel>(
                     adaptive.alpha(),
                 );
                 let checkpoint = checkpoints.as_mut().is_some_and(|c| c.due(rest));
+                // With only the final pending input left, finish rollback
+                // and catch-up but skip proposal readback and verify-ahead.
+                let allowance = budget.allowance(tokens.len());
                 let mtp = model.finish_speculation(
                     ctx,
                     state,
                     scratch,
                     kept,
-                    !checkpoint,
+                    !checkpoint && allowance > 0,
                     draft,
                 )?;
                 let step_ms = step_started.elapsed().as_secs_f64() * 1e3;
@@ -627,6 +667,7 @@ fn speculate_checkpointed<M: LanguageModel>(
                     adaptive.reset_for_drafter_switch();
                 }
                 let target_k = if now_self_gated { max_k } else { adaptive.depth() };
+                let target_k = target_k.min(allowance);
                 if checkpoint {
                     ensure!(
                         state.pos() == rest,
@@ -644,7 +685,7 @@ fn speculate_checkpointed<M: LanguageModel>(
                         adaptive.alpha(),
                         greedy,
                     );
-                    if next_k != 0 || !proposals.is_empty() {
+                    if allowance == 0 || next_k != 0 || !proposals.is_empty() {
                         proposals_self_gated = next_self_gated;
                         continue;
                     }

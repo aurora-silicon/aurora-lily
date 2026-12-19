@@ -263,6 +263,53 @@ pub fn gather_row_bf16(
 /// Threadgroups and partial pairs used by argmax.
 pub const ARGMAX_GROUPS: usize = 64;
 
+/// Parallel greedy argmax over all `rows` of `logits[rows, vocab]` -> `out[rows]`.
+#[allow(clippy::too_many_arguments)]
+pub fn argmax_rows(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    logits: &Tensor,
+    part_val: &Tensor,
+    part_idx: &Tensor,
+    out: &Tensor,
+    rows: usize,
+    vocab: usize,
+) -> Result<()> {
+    ensure!(
+        vocab > 0
+            && rows > 0
+            && rows <= logits.numel() / vocab
+            && rows <= out.numel()
+            && rows <= part_val.numel().min(part_idx.numel()) / ARGMAX_GROUPS,
+        "invalid multi-row argmax shape"
+    );
+    ensure!(
+        logits.dtype() == DType::F32
+            && part_val.dtype() == DType::F32
+            && part_idx.dtype() == DType::U32
+            && out.dtype() == DType::U32,
+        "invalid multi-row argmax dtype"
+    );
+    let p1 = ctx.pipeline("argmax_rows_partial", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p1,
+        &[logits.binding(), part_val.binding(), part_idx.binding()],
+        &[&u32_bytes(vocab)],
+        Grid::Threadgroups {
+            groups: (ARGMAX_GROUPS, rows, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )?;
+    pass.level_barrier(&[part_val, part_idx])?;
+    let p2 = ctx.pipeline("argmax_rows_final", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p2,
+        &[part_val.binding(), part_idx.binding(), out.binding()],
+        &[],
+        Grid::Threadgroups { groups: (1, rows, 1), threadgroup: (64, 1, 1) },
+    )
+}
+
 /// Reduces `x` into `(value, index)` partials.
 fn argmax_f32_partial(
     ctx: &MetalContext,

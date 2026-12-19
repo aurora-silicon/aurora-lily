@@ -418,3 +418,52 @@ fn gate_dflash2_proposals_scales_with_cumulative_confidence() {
     let low = gate_dflash2_proposals(toks.clone(), &[0.20, 0.20, 0.20, 0.20, 0.20]);
     assert_eq!(low, vec![10]);
 }
+
+/// A two-token turn needs no proposals after prefill. Its MTP cache must
+/// still match a longer turn if the session later switches away from DFlash2.
+#[test]
+#[ignore = "requires LILY_QWEN4_GGUF with MTP, LILY_DFLASH2 and hybrid enabled"]
+fn zero_initial_drafts_preserve_hybrid_mtp_cache() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let model = <Qwen4ExpModel as LanguageModel>::load(
+        &ctx,
+        Path::new(&std::env::var("LILY_QWEN4_GGUF")?),
+        &LoadOptions {
+            mtp_drafts: 3,
+            dflash2: Some(std::env::var("LILY_DFLASH2")?.into()),
+            ..Default::default()
+        },
+    )?;
+    let prompt = (1000..1032).collect::<Vec<u32>>();
+    let capacity = 128;
+    let mut scratch = model.new_scratch_with_capacity(&ctx, capacity)?;
+    let mut start = |drafts| -> Result<DecodeState> {
+        let mut state = model.new_state(&ctx, capacity)?;
+        crate::engine::Prefill::prefill(
+            &model,
+            &ctx,
+            &mut state,
+            &mut scratch,
+            &prompt,
+            None,
+        )?;
+        assert!(state.use_dflash2() && state.mtp.is_some());
+        let proposed = model.draft_initial(
+            &ctx,
+            &mut state,
+            &mut scratch,
+            42,
+            drafts,
+            &SamplingParams::greedy(),
+            1,
+        )?;
+        assert!(proposed.len() <= drafts);
+        Ok(state)
+    };
+    let short = start(0)?;
+    let regular = start(1)?;
+    assert_eq!(short.pos, prompt.len());
+    let diff = head_cache_diff(&short, &regular, short.pos);
+    assert!(diff.is_empty(), "hybrid cache differs at {diff:?}");
+    Ok(())
+}
