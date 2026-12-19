@@ -4251,6 +4251,14 @@ fn moe_grouped_sgemm_gu_situ_m8_covers_narrow_multi_chunk_and_overflow() {
         let xh: Vec<f32> = x.iter().map(|&v| hf(v)).collect();
         let guh: Vec<f32> = gu_f32.iter().map(|&v| hf(v)).collect();
         let dnh: Vec<f32> = dn_f32.iter().map(|&v| hf(v)).collect();
+        // The fused kernel writes packed FP16 activations into the front
+        // of the F32 scratch. Check both projections at their boundary.
+        // A single half-precision rounding step can otherwise dominate a
+        // nearly cancelling down dot product (M1, NVFP4, row 2).
+        let activations: Vec<f32> = t_situ.raw_bytes()[..rows * ff * 2]
+            .chunks_exact(2)
+            .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
+            .collect();
         let mut want = vec![0.0f32; rows * h];
         for r in 0..rows {
             let e = exp_ids[r] as usize;
@@ -4276,17 +4284,19 @@ fn moe_grouped_sgemm_gu_situ_m8_covers_narrow_multi_chunk_and_overflow() {
                 let lin = lb * (u / lb).tanh();
                 mid[f] = half::f16::from_f32(act * lin).to_f32();
             }
+            let actual_mid = &activations[r * ff..(r + 1) * ff];
+            assert_close(actual_mid, &mid, 1e-4, 1e-3);
             for o in 0..h {
                 want[r * h + o] = dnh[((e * h + o) * ff)..][..ff]
                     .iter()
-                    .zip(&mid)
+                    .zip(actual_mid)
                     .map(|(&a, &b)| a * b)
                     .sum();
             }
         }
         let got = t_out.to_f32().unwrap();
         assert!(got.iter().all(|v| v.is_finite()), "non-finite output for {ty:?}");
-        assert_close(&got, &want, 2e-2, 2e-2);
+        assert_close(&got, &want, 2e-3, 2e-4);
     }
 }
 
