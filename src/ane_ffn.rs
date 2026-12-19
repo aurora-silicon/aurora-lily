@@ -49,6 +49,7 @@ use crate::metal::{Buffer, ComputePass, ExternalSemaphore, MetalContext, Pending
 use crate::qwen36::config::Config as Qwen36Config;
 use crate::tensor::{DType, Tensor};
 
+pub(crate) mod group;
 pub(crate) mod load;
 pub(crate) mod projection;
 

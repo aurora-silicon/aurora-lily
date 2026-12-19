@@ -4,24 +4,27 @@
 
 use super::*;
 use crate::{
-    ane::{DRM_ANE_ABI_V3, probe_devices},
+    ane::{DRM_ANE_ABI_V3, DRM_ANE_CHIP_H17, probe_devices},
     ane_ffn::{
-        AneLinear, AneQuant, compile_weights_with_bias, estimate_linear_resident_bytes,
+        AneQuant, estimate_linear_resident_bytes, group::ProjectionGroup,
         resolve_prefill_config_with_default,
     },
-    ane_hwx::AneTarget,
+    ane_hwx::{AneTarget, Fp16Projection},
 };
 use anyhow::Context;
+use half::f16;
+use rayon::prelude::*;
 use std::{cell::RefCell, time::Instant};
 
 pub(super) const MAX_ROWS: usize = 1024;
 pub(super) const SCORE_ROWS: usize = 32;
 pub(super) const SPLIT_WORDS: usize = 10 * 4096;
 const INPUT: usize = 3072;
-const OUTPUT: usize = 3072 + 9216 + 4608 + 1536;
+pub(super) const GDP_WIDTHS: [usize; 4] = [3072, 9216, 4608, 1536];
+const OUTPUT: usize = GDP_WIDTHS[0] + GDP_WIDTHS[1] + GDP_WIDTHS[2] + GDP_WIDTHS[3];
 
 pub(super) struct Prefill {
-    pub layers: Vec<Option<RefCell<AneLinear>>>,
+    pub layers: Vec<Option<RefCell<ProjectionGroup>>>,
     pub min_rows: usize,
     pub non_vulkan: usize,
     pub cache_tag: String,
@@ -172,6 +175,11 @@ fn load(
                 && AneTarget::from_chip_family(d.chip_family).is_ok()
         })
         .context("no healthy ANE with sync file support")?;
+    // H17 drivers advertising extended LOAD may still impose a smaller
+    // limit. The loader checks the actual caps before submitting the HWX.
+    let mut multi = dev.chip_family == DRM_ANE_CHIP_H17
+        && dev.drm_minor >= 3
+        && std::env::var("LILY_NANO_ANE_MULTI_OUTPUT").as_deref() == Ok("1");
     let quant = AneQuant::Fp16;
     let estimate = estimate_linear_resident_bytes(quant, INPUT, OUTPUT, rows);
     let mut layers: Vec<_> = (0..w.blocks.len()).map(|_| None).collect();
@@ -194,35 +202,68 @@ fn load(
             break;
         }
         let mut weights = Vec::with_capacity(INPUT * OUTPUT);
-        for t in [&proj.q, &proj.k, &proj.v, &gdp.gate] {
-            weights.extend(t.to_f32()?);
+        for (t, width) in
+            [&proj.q, &proj.k, &proj.v, &gdp.gate].into_iter().zip(GDP_WIDTHS)
+        {
+            ensure!(t.numel() == width * INPUT, "invalid GDP projection shape");
+            weights.par_extend(
+                t.to_f32()?.into_par_iter().map(|w| f16::from_f32(w).to_bits()),
+            );
         }
-        let hwx = compile_weights_with_bias(
-            dev.chip_family,
-            quant,
-            rows,
-            INPUT,
-            OUTPUT,
-            &weights,
-            None,
-        )?;
-        let program =
-            AneLinear::load_hwx(ctx, &dev.path, &hwx, rows, INPUT, OUTPUT, true)?;
-        let bytes = program.total_resident_bytes() as u64;
-        let imported = bytes - program.non_vulkan_resident_bytes() as u64;
+        let compile = |widths: &[usize]| {
+            let mut offset = 0;
+            let projections: Vec<_> = widths
+                .iter()
+                .map(|&channels| {
+                    let start = offset;
+                    offset += channels * INPUT;
+                    Fp16Projection {
+                        input: 0,
+                        channels,
+                        weights: &weights[start..offset],
+                        bias: None,
+                    }
+                })
+                .collect();
+            ProjectionGroup::compile(ctx, &dev, rows, &[INPUT], &projections)
+        };
+        let program = if multi {
+            match compile(&GDP_WIDTHS) {
+                Ok(program) => program,
+                Err(e) if n == 0 => {
+                    eprintln!(
+                        "Nano ANE: multi-output unavailable ({e:#}), using packed output"
+                    );
+                    multi = false;
+                    compile(&[OUTPUT])?
+                }
+                Err(e) => {
+                    // A later allocation failure must not mix layouts under
+                    // a cache tag that describes a single projection plan.
+                    eprintln!("Nano ANE: stopping at {n} multi-output layers ({e:#})");
+                    break;
+                }
+            }
+        } else {
+            compile(&[OUTPUT])?
+        };
+        let (imported, other) = program.resident_bytes();
+        let bytes = imported + other;
         if bytes > spare || imported > gpu {
             break;
         }
         gpu -= imported;
         spare -= bytes;
-        non_vulkan += program.non_vulkan_resident_bytes();
+        non_vulkan += other as usize;
         *slot = Some(RefCell::new(program));
         n += 1;
     }
     ensure!(n > 0, "no GDP programs fit");
     let precision = quant.name();
+    let layout = if multi { "multi-output" } else { "packed" };
+    let tag = if multi { "-multi" } else { "" };
     eprintln!(
-        "Nano ANE: {n} GDP programs, {precision}, {min_rows}..={rows} rows, dma-buf + sync_fd, {:.2} GB outside Vulkan, loaded in {:.2}s",
+        "Nano ANE: {n} GDP programs, {precision}, {layout}, {min_rows}..={rows} rows, dma-buf + sync_fd, {:.2} GB outside Vulkan, loaded in {:.2}s",
         non_vulkan as f64 / 1e9,
         start.elapsed().as_secs_f64()
     );
@@ -230,6 +271,6 @@ fn load(
         layers,
         min_rows,
         non_vulkan,
-        cache_tag: format!("-ane-late-{precision}-{n}-{rows}-{min_rows}"),
+        cache_tag: format!("-ane{tag}-late-{precision}-{n}-{rows}-{min_rows}"),
     })
 }

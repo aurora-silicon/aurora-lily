@@ -1447,27 +1447,17 @@ impl Nano {
                             // Shortcut routing reads the pre-mixer residual.
                             // Run it during the four fused GDP projections.
                             let mut proj = proj.borrow_mut();
-                            let (pass, handle) = proj.kick_f32(
-                                ctx,
-                                g.pass,
-                                ring,
-                                MetalContext::begin,
-                                &s.x,
-                                g.rows,
-                            )?;
+                            let (pass, handle) =
+                                proj.kick_f32(ctx, g.pass, ring, &[&s.x], g.rows)?;
                             g.pass = pass;
                             if let Some((_, r)) = routed.take() {
                                 g.route(s, r, false)?;
                             }
-                            proj.finish_f32_slices(
+                            let [q, k, v, gate] = ane::GDP_WIDTHS;
+                            proj.finish_f32(
                                 ctx,
                                 &g.pass,
-                                &[
-                                    (&s.q, 0, 3072),
-                                    (&s.k, 3072, 9216),
-                                    (&s.v, 12288, 4608),
-                                    (&s.gate, 16896, 1536),
-                                ],
+                                &[(&s.q, q), (&s.k, k), (&s.v, v), (&s.gate, gate)],
                                 handle,
                             )?;
                             // ANE produces only Q/K/V/gate, even when the user
