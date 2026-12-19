@@ -396,6 +396,13 @@ Startup fails if even 512 tokens do not fit. DeepSeek charges DSpark
 support rings once per live session. GLM charges DFlash2 rings for both
 the session and each checkpoint.
 
+On resident Inkling 2 base loads, prompts up to 256 tokens start with
+smaller local attention caches. They grow before the first wrap. A
+checkpoint stores only the live part of each window and each visit's
+convolution history. The startup checkpoint estimate uses the configured
+maximum context, so a short conversation can cost substantially less.
+See [Inkling 2 memory and timings](inkling2.md#short-sessions-and-checkpoint-costs-2026-12-19).
+
 The session cache keeps recent conversations' state in GPU memory and
 can spill the rest to disk (`--disk-cache-bytes`). All eight generation
 backends support disk reuse for base text checkpoints. The new Gemma 4

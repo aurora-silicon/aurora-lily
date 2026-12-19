@@ -565,6 +565,86 @@ fn attention_split_matches_cpu_swa_and_global() {
     }
 }
 
+/// A direct result between split rows takes an output and gate slot
+/// but no partial space. The last pair must combine at a nonzero offset
+/// with the same arithmetic as the CPU-checked one-row path.
+#[test]
+fn attention_sessions_mix_direct_and_split_rows() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(225);
+    let positions = [63, 0, 127, 125];
+    let (rows, nh, nkv, cap, ext) = (positions.len(), 6, 2, 128, 64);
+    let width = nh * 128;
+    let mut random =
+        |len| Tensor::from_f32(&ctx, &f32s(&mut rng, len, -0.5, 0.5), &[len]).unwrap();
+    let q = random(rows * width);
+    let gate = random(rows * width);
+    let sinks = random(rows * nh);
+    let table = random(rows * nh * ext);
+    let k = random(cap * nkv * 128);
+    let v = random(cap * nkv * 128);
+    let kc = Tensor::zeros(&ctx, &[cap, nkv * 128], DType::F16).unwrap();
+    let vc = Tensor::zeros(&ctx, &[cap, nkv * 128], DType::F16).unwrap();
+    let stride = nh * ATTN_SPLIT_MAX_CHUNKS * PARTIAL_WIDTH;
+    let scratch = Tensor::zeros(&ctx, &[rows * stride], DType::F32).unwrap();
+    for dtype in [DType::F32, DType::BF16] {
+        let execute = |grouped: bool| {
+            let out = Tensor::zeros(&ctx, &[rows, width], dtype).unwrap();
+            let pass = ctx.begin_concurrent().unwrap();
+            kv_store(&ctx, &pass, &k, &v, &kc, &vc, cap, nkv * 128, 0, cap, false)
+                .unwrap();
+            pass.memory_barrier().unwrap();
+            let mut counts = [0; 4];
+            let mut used = 0;
+            for (i, pos) in positions.into_iter().enumerate() {
+                let row = |t: &Tensor, w: usize| t.view(i * w, &[w]).unwrap();
+                attention_split_inner::<true>(
+                    grouped.then_some(&mut counts[i]),
+                    &ctx,
+                    &pass,
+                    &row(&q, width),
+                    &kc,
+                    &vc,
+                    &row(&table, nh * ext),
+                    &row(&sinks, nh),
+                    &scratch.view(used, &[stride]).unwrap(),
+                    &row(&out, width),
+                    Some(&row(&gate, width)),
+                    None,
+                    None,
+                    1,
+                    nh,
+                    nkv,
+                    pos,
+                    cap,
+                    false,
+                    0,
+                    ext,
+                    22.627_417,
+                    0,
+                    0.0,
+                )
+                .unwrap();
+                if grouped {
+                    used += counts[i] * nh * PARTIAL_WIDTH;
+                } else {
+                    pass.memory_barrier().unwrap();
+                }
+            }
+            if grouped {
+                assert_eq!(counts, [4, 0, 8, 8]);
+                combine_sessions(&ctx, &pass, &scratch, &out, &gate, nh, &counts)
+                    .unwrap();
+            }
+            pass.commit_wait().unwrap();
+            out
+        };
+        let serial = execute(false);
+        let batch = execute(true);
+        assert!(serial.raw_bytes() == batch.raw_bytes(), "output {dtype:?}");
+    }
+}
+
 #[test]
 fn dspark_attn_split_matches_baseline() {
     let ctx = ctx();
@@ -863,10 +943,20 @@ fn mix_fused_2304_router_128_and_q8_moe_match_cpu() {
 /// with an independent CPU dot product. Separate inputs isolate down rounding.
 #[test]
 fn q8_expert_prefix_is_bit_exact_across_tile_counts() {
+    check_expert_prefix(GgmlType::Q8_0, 576, 288);
+}
+
+/// Exercise the native block counts. In particular, the one-row down
+/// projection must round identically to a shared expert after a rejection.
+#[cfg(target_os = "linux")]
+#[test]
+fn nvfp4_expert_prefix_is_bit_exact_across_tile_counts() {
+    check_expert_prefix(GgmlType::Nvfp4, 2304, 1152);
+}
+
+fn check_expert_prefix(ty: GgmlType, h: usize, ff: usize) {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(0x2139);
-    let (h, ff) = (576, 288);
-    let ty = GgmlType::Q8_0;
     let mut weights = |n, k| {
         let raw = random_moe_m8_blocks(&mut rng, ty, n * k);
         let mut cpu = vec![0.0; n * k];
@@ -4171,6 +4261,14 @@ fn moe_grouped_sgemm_gu_situ_m8_covers_narrow_multi_chunk_and_overflow() {
         let xh: Vec<f32> = x.iter().map(|&v| hf(v)).collect();
         let guh: Vec<f32> = gu_f32.iter().map(|&v| hf(v)).collect();
         let dnh: Vec<f32> = dn_f32.iter().map(|&v| hf(v)).collect();
+        // The fused kernel writes packed FP16 activations into the front
+        // of the F32 scratch. Check both projections at their boundary.
+        // A single half-precision rounding step can otherwise dominate a
+        // nearly cancelling down dot product (M1, NVFP4, row 2).
+        let activations: Vec<f32> = t_situ.raw_bytes()[..rows * ff * 2]
+            .chunks_exact(2)
+            .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
+            .collect();
         let mut want = vec![0.0f32; rows * h];
         for r in 0..rows {
             let e = exp_ids[r] as usize;
@@ -4196,17 +4294,19 @@ fn moe_grouped_sgemm_gu_situ_m8_covers_narrow_multi_chunk_and_overflow() {
                 let lin = lb * (u / lb).tanh();
                 mid[f] = half::f16::from_f32(act * lin).to_f32();
             }
+            let actual_mid = &activations[r * ff..(r + 1) * ff];
+            assert_close(actual_mid, &mid, 1e-4, 1e-3);
             for o in 0..h {
                 want[r * h + o] = dnh[((e * h + o) * ff)..][..ff]
                     .iter()
-                    .zip(&mid)
+                    .zip(actual_mid)
                     .map(|(&a, &b)| a * b)
                     .sum();
             }
         }
         let got = t_out.to_f32().unwrap();
         assert!(got.iter().all(|v| v.is_finite()), "non-finite output for {ty:?}");
-        assert_close(&got, &want, 2e-2, 2e-2);
+        assert_close(&got, &want, 2e-3, 2e-4);
     }
 }
 
@@ -4300,4 +4400,346 @@ fn wo_sconv4_bf16_matches_separate_gemv_and_sconv4() {
             }
         }
     }
+}
+
+/// Compare every output and history bit with independent one-token dispatches.
+/// Odd channel counts also exercise the final subgroup's partial pair.
+#[cfg(target_os = "linux")]
+#[test]
+fn wo_sconv4_bf16_sessions_match_decode() -> Result<()> {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(239);
+    let (h, k) = (67, 1024);
+    let bf = GgmlType::Bf16;
+    let raw = random_moe_m8_blocks(&mut rng, bf, h * k);
+    let w = QWeight::from_bytes(&ctx, &raw, bf, k, h)?;
+    let mut weights = vec![0.0; h * k];
+    dequantize(bf, &raw, &mut weights)?;
+    let conv = f32s(&mut rng, h * 4, -0.5, 0.5);
+    let cw = Tensor::from_f32(&ctx, &conv, &[h, 4])?;
+    for rows in 2..=4 {
+        for add in [false, true] {
+            let x = f32s(&mut rng, rows * k, -1.0, 1.0);
+            let tx = Tensor::from_f32(&ctx, &x, &[rows, k])?;
+            let res = f32s(&mut rng, rows * h, -0.5, 0.5);
+            let tr = Tensor::from_f32(&ctx, &res, &[rows, h])?;
+            let y = Tensor::zeros(&ctx, &[rows, h], DType::F32)?;
+            let mut histories = Vec::new();
+            let mut refs = Vec::new();
+            let pass = ctx.begin_concurrent()?;
+            for r in 0..rows {
+                let mut hist = f32s(&mut rng, 3 * h, -0.7, 0.7);
+                histories.push(Tensor::from_f32(&ctx, &hist, &[3, h])?);
+                let serial = Tensor::from_f32(&ctx, &hist, &[3, h])?;
+                let out = Tensor::zeros(&ctx, &[h], DType::F32)?;
+                let residual = tr.view(r * h, &[h])?;
+                wo_sconv4_bf16(
+                    &ctx,
+                    &pass,
+                    &tx.view(r * k, &[k])?,
+                    &w,
+                    &cw,
+                    &serial,
+                    &out,
+                    None,
+                    add.then_some(&residual),
+                    1,
+                    h,
+                )?;
+                let projected: Vec<f32> = weights
+                    .chunks_exact(k)
+                    .map(|row| row.iter().zip(&x[r * k..]).map(|(a, b)| a * b).sum())
+                    .collect();
+                let mut cpu =
+                    cref::short_conv(&projected, &conv, None, &mut hist, 1, h, 4, 0);
+                if add {
+                    for (v, skip) in cpu.iter_mut().zip(&res[r * h..]) {
+                        *v += skip;
+                    }
+                }
+                refs.push((serial, out, hist, cpu));
+            }
+            let inputs: Vec<_> = histories.iter().collect();
+            wo_sconv4_bf16_rows(
+                &ctx,
+                &pass,
+                &tx,
+                &w,
+                &cw,
+                &inputs,
+                &y,
+                None,
+                add.then_some(&tr),
+                rows,
+                h,
+            )?;
+            pass.commit_wait()?;
+            for (r, (serial, out, hist, cpu)) in refs.iter().enumerate() {
+                let row = y.view(r * h, &[h])?;
+                assert!(histories[r].raw_bytes() == serial.raw_bytes());
+                assert!(row.raw_bytes() == out.raw_bytes());
+                assert_close(&histories[r].to_f32()?, hist, 1e-5, 1e-5);
+                assert_close(&row.to_f32()?, cpu, 1e-5, 1e-5);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stagger the selected experts so tiles of all four widths appear in one
+/// dispatch. A different order of accumulation can alter later routing.
+#[cfg(target_os = "linux")]
+#[test]
+fn session_tiles_match_decode() -> Result<()> {
+    let ctx = ctx();
+    for ty in [GgmlType::Nvfp4, GgmlType::Q8_0] {
+        check_session_tiles(&ctx, ty)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_session_tiles(ctx: &MetalContext, ty: GgmlType) -> Result<()> {
+    let mut rng = StdRng::seed_from_u64(240);
+    // One live channel in the final group for both session grids.
+    let (rows, k, experts, h, ff) = (4usize, 8usize, 128usize, 2304usize, 65usize);
+    let n = rows * k;
+    let grid = GateGrid::new(ty, ff, true);
+    let raw = random_moe_m8_blocks(&mut rng, ty, experts * 2 * ff * h);
+    let weights = QWeight::from_bytes(ctx, &raw, ty, h, experts * 2 * ff)?;
+    let x = Tensor::from_f32(ctx, &f32s(&mut rng, rows * h, -0.5, 0.5), &[rows, h])?;
+    let scale = Tensor::from_f32(ctx, &f32s(&mut rng, experts, 0.05, 0.2), &[experts])?;
+    let mut logits = f32s(&mut rng, rows * experts, -4.0, -2.0);
+    for (r, row) in logits.chunks_exact_mut(experts).enumerate() {
+        row[r..r + k].copy_from_slice(&f32s(&mut rng, k, 0.0, 3.0));
+    }
+    let logits = Tensor::from_f32(ctx, &logits, &[rows, experts])?;
+    let ids = Tensor::zeros(ctx, &[n], DType::U32)?;
+    let probs = Tensor::zeros(ctx, &[n], DType::F32)?;
+    let grouped_ids = Tensor::zeros(ctx, &[n], DType::U32)?;
+    let grouped_probs = Tensor::zeros(ctx, &[n], DType::F32)?;
+    let sorted = Tensor::zeros(ctx, &[n], DType::U32)?;
+    let tiles = Tensor::zeros(ctx, &[n, 4], DType::U32)?;
+    let count = Tensor::zeros(ctx, &[12], DType::U32)?;
+    let serial = Tensor::zeros(ctx, &[n, ff], DType::F32)?;
+    let packed = Tensor::zeros(ctx, &[n, ff], DType::F32)?;
+    let pass = ctx.begin_concurrent()?;
+    router(ctx, &pass, &logits, None, &ids, &probs, rows, experts, k, 8.0)?;
+    router_bucket_ex(
+        ctx,
+        &pass,
+        &logits,
+        None,
+        &grouped_ids,
+        &grouped_probs,
+        &sorted,
+        &tiles,
+        &count,
+        rows,
+        experts,
+        k,
+        8.0,
+        Some((grid.groups, h.div_ceil(32))),
+    )?;
+    pass.memory_barrier_indirect()?;
+    moe_gate_up_situ_ex(
+        ctx,
+        &pass,
+        &x,
+        &weights,
+        &ids,
+        Some(&scale),
+        false,
+        &serial,
+        n,
+        ff,
+        k,
+        4.0,
+        25.0,
+    )?;
+    grid.encode(
+        ctx,
+        &pass,
+        &x,
+        &weights,
+        &sorted,
+        &tiles,
+        &count,
+        Some(16),
+        Some(&scale),
+        &packed,
+        n,
+        k,
+        4.0,
+        25.0,
+    )?;
+    pass.commit_wait()?;
+    let ids = ids.to_u32()?;
+    assert_eq!(ids, grouped_ids.to_u32()?);
+    assert_eq!(probs.to_f32()?, grouped_probs.to_f32()?);
+    assert!(serial.raw_bytes() == packed.raw_bytes(), "{ty:?}");
+
+    // Check the activation independently of the serial GPU path. Decode
+    // only the selected experts so the test needs one matrix of scratch.
+    let x = x.to_f32()?;
+    let scale = scale.to_f32()?;
+    let stride = raw.len() / experts;
+    let mut w = vec![0.0; 2 * ff * h];
+    let mut expected = Vec::with_capacity(n * ff);
+    for (rk, &id) in ids.iter().enumerate() {
+        let e = id as usize;
+        dequantize(ty, &raw[e * stride..(e + 1) * stride], &mut w)?;
+        let row = &x[rk / k * h..(rk / k + 1) * h];
+        let dot = |j: usize| {
+            row.iter().zip(&w[j * h..(j + 1) * h]).map(|(a, b)| a * b).sum::<f32>()
+                * scale[e]
+        };
+        for j in 0..ff {
+            expected.push(cref::situ(dot(j), dot(ff + j), 4.0, 25.0));
+        }
+    }
+    assert_close(&packed.to_f32()?, &expected, 1e-4, 1e-4);
+    Ok(())
+}
+
+/// Force completely shared, partially shared and disjoint selections. Each
+/// history must match serial decode even when a shared expert has a
+/// different rank (and a different scale) for each session.
+#[cfg(target_os = "linux")]
+#[test]
+fn session_down_matches_decode_and_cpu() -> Result<()> {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(241);
+    let (experts, h) = (32usize, 131usize);
+    for (ty, k, ff) in [
+        (GgmlType::Nvfp4, 8, 1152),
+        (GgmlType::Nvfp4, 4, 256),
+        (GgmlType::Q8_0, 8, 256),
+        (GgmlType::Q2_0, 8, 256),
+        (GgmlType::Bf16, 4, 256),
+        (GgmlType::Q4K, 8, 256),
+        (GgmlType::Iq2Xs, 8, 256),
+        (GgmlType::Mxfp4, 8, 256),
+    ] {
+        let raw = random_moe_m8_blocks(&mut rng, ty, experts * h * ff);
+        let weights = QWeight::from_bytes(&ctx, &raw, ty, ff, experts * h)?;
+        let mut cpu_w = vec![0.0; experts * h * ff];
+        dequantize(ty, &raw, &mut cpu_w)?;
+        let scales = f32s(&mut rng, experts, 0.05, 0.2);
+        let scale = Tensor::from_f32(&ctx, &scales, &[experts])?;
+        let conv = f32s(&mut rng, h * 4, -0.5, 0.5);
+        let cw = Tensor::from_f32(&ctx, &conv, &[h, 4])?;
+        for (rows, stride, scaled, per_pair) in [
+            (2, 0, false, false),
+            (3, 8, true, false),
+            (4, 1, true, false),
+            (4, 0, true, true),
+        ] {
+            let n = rows * k;
+            let acts = f32s(&mut rng, n * ff, -0.05, 0.05);
+            let x = Tensor::from_f32(&ctx, &acts, &[n, ff])?;
+            let residual = f32s(&mut rng, rows * h, -0.5, 0.5);
+            let res = Tensor::from_f32(&ctx, &residual, &[rows, h])?;
+            let mut ids = Vec::with_capacity(n);
+            for row in 0..rows {
+                ids.extend((0..k).map(|i| (row * stride + (i + row) % k) as u32));
+            }
+            let ids_gpu =
+                Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[n], DType::U32)?;
+            let probs = f32s(&mut rng, n, 0.1, 1.0);
+            let probs_gpu = Tensor::from_f32(&ctx, &probs, &[n])?;
+            let packed = Tensor::zeros(&ctx, &[rows, h], DType::F32)?;
+            let pass = ctx.begin_concurrent()?;
+            let mut histories = Vec::new();
+            let mut refs = Vec::new();
+            for r in 0..rows {
+                let history = f32s(&mut rng, 3 * h, -0.5, 0.5);
+                histories.push(Tensor::from_f32(&ctx, &history, &[3, h])?);
+                let serial = Tensor::from_f32(&ctx, &history, &[3, h])?;
+                let out = Tensor::zeros(&ctx, &[h], DType::F32)?;
+                let row_scale =
+                    if per_pair { Some(scale.view(r * k, &[k])?) } else { None };
+                moe_down_sum_sconv4_ex(
+                    &ctx,
+                    &pass,
+                    &x.view(r * k * ff, &[k, ff])?,
+                    &weights,
+                    &ids_gpu.view(r * k, &[k])?,
+                    &probs_gpu.view(r * k, &[k])?,
+                    row_scale.as_ref().or(scaled.then_some(&scale)),
+                    per_pair,
+                    &out,
+                    Some((&cw, &serial, &res.view(r * h, &[h])?)),
+                    1,
+                    k,
+                    h,
+                )?;
+                refs.push((history, serial, out));
+            }
+            let inputs: Vec<_> = histories.iter().collect();
+            moe_down_rows(
+                &ctx,
+                &pass,
+                &x,
+                &weights,
+                &ids_gpu,
+                &probs_gpu,
+                scaled.then_some(&scale),
+                per_pair,
+                &packed,
+                Some((&cw, &inputs, &res)),
+                rows,
+                k,
+                h,
+            )?;
+            pass.commit_wait()?;
+            for (r, (mut history, serial, out)) in refs.into_iter().enumerate() {
+                let mut projection = vec![0.0f32; h];
+                for rk in r * k..(r + 1) * k {
+                    let e = ids[rk] as usize;
+                    let w = probs[rk]
+                        * if per_pair {
+                            scales[rk]
+                        } else if scaled {
+                            scales[e]
+                        } else {
+                            1.0
+                        };
+                    for (c, acc) in projection.iter_mut().enumerate() {
+                        let start = (e * h + c) * ff;
+                        *acc += w * cpu_w[start..start + ff]
+                            .iter()
+                            .zip(&acts[rk * ff..])
+                            .map(|(a, b)| a * b)
+                            .sum::<f32>();
+                    }
+                }
+                let mut cpu = cref::short_conv(
+                    &projection,
+                    &conv,
+                    None,
+                    &mut history,
+                    1,
+                    h,
+                    4,
+                    0,
+                );
+                for (v, skip) in cpu.iter_mut().zip(&residual[r * h..]) {
+                    *v += skip;
+                }
+                let actual = packed.view(r * h, &[h])?;
+                assert_close(&actual.to_f32()?, &cpu, 1e-4, 1e-4);
+                assert_close(&histories[r].to_f32()?, &history, 1e-4, 1e-4);
+                assert!(
+                    histories[r].raw_bytes() == serial.raw_bytes(),
+                    "history {rows}/{stride}/{r}"
+                );
+                assert!(
+                    actual.raw_bytes() == out.raw_bytes(),
+                    "output {rows}/{stride}/{r}"
+                );
+            }
+        }
+    }
+    Ok(())
 }

@@ -4,6 +4,11 @@
 //
 // Designed to run on both matrix-unit GPUs (M5) and non-matrix-unit GPUs (M4,
 // AMD RDNA) with identical f32 numerics.
+// Keep the common eight-expert NVFP4 reduction free of the shared
+// routing arrays and scratch registers used for other expert counts.
+#ifdef KERNEL_inkling2_moe_down_sum8_nvfp4
+#define KERNEL_inkling2_moe_down_sum_nvfp4
+#endif
 #if defined(KERNEL_inkling2_embed_q4_0) || defined(KERNEL_inkling2_embed_q5_k) || \
     defined(KERNEL_inkling2_embed_q6_k) || defined(KERNEL_inkling2_embed_iq4_nl) || \
     defined(KERNEL_inkling2_embed_iq2_s) || \
@@ -2718,13 +2723,17 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
-// 18. Fused MoE down projection + weighted expert sum + optional down_scale.
-// Eliminates down_out intermediate and inkling2_moe_sum dispatch, and spreads
-// all K_exp * (KK/32) tasks across 32 subgroup lanes (for K=8, KK=1152:
-// 288 tasks / 32 = 9.0 exact waves, 100% SIMD utilization!).
-// Grid: (ceil(H / 8), rows, 1), 256 threads (8 subgroups).
-// Buffers: 0 situ_out, 1 W, 2 exp_ids, 3 exp_w, 4 exp_scale, 5 moe_out.
-// Params: 6 H, 7 KK, 8 row_bytes, 9 K_exp, 10 has_scale.
+// 18. Fuse the down projection and weighted sum with the optional short
+// convolution. Adjacent workgroups handle the same channels in different
+// sessions. The eight-expert NVFP4 kernel uses two lanes per expert and
+// weights each partial sum before reducing across the half-subgroup.
+// Grid: (rows, ceil(H / 8), 1). Eight-expert NVFP4 uses 64 threads,
+// other NVFP4, Q8_0 and Q2_0 use 128, and all other formats use 256.
+// Buffers: 0 situ_out, 1 W, 2 exp_ids, 3 exp_w, 4 exp_scale, 5 moe_out,
+//          6 conv_w, 7 residual, 8..11 independent histories.
+// Params: 12 H, 13 KK, 14 row_bytes, 15 K_exp, 16 scale mode (none,
+//         per expert or per assignment), 17 has_conv.
+// Without convolution the histories are unused and rows may exceed four.
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_inkling2_moe_down_sum_q8_0)
 #define DS_TYPE GLM53_Q8_0
@@ -2888,14 +2897,15 @@ void i2_q2_0_dot_pair_f32(uint64_t w0, uint64_t w1, uint t, uint64_t xt, out flo
 }
 #endif
 void ds_store_out(uint r, uint n, uint H, float xr) {
-    if (arg_u32(14) != 0u) {
+    if (arg_u32(17) != 0u) {
         const vec4 wv = F32x4(arg(6) + uint64_t(n) * 16u).v[0];
-        const uint64_t h_buf = arg(7);
+        const uint64_t h_buf = arg(8u + r);
         const float r0 = F32(h_buf).v[n];
         const float r1 = F32(h_buf).v[H + n];
         const float r2 = F32(h_buf).v[2u * H + n];
         const float conv = r0 * wv.x + r1 * wv.y + r2 * wv.z + xr * wv.w;
-        F32(arg(5)).v[n] = (xr + conv) * inversesqrt(5.0) + F32(arg(8)).v[n];
+        const uint idx = r * H + n;
+        F32(arg(5)).v[idx] = (xr + conv) * inversesqrt(5.0) + F32(arg(7)).v[idx];
         F32(h_buf).v[n] = r1;
         F32(h_buf).v[H + n] = r2;
         F32(h_buf).v[2u * H + n] = xr;
@@ -2904,21 +2914,66 @@ void ds_store_out(uint r, uint n, uint H, float xr) {
     }
 }
 
-#if defined(KERNEL_inkling2_moe_down_sum_q8_0) || defined(KERNEL_inkling2_moe_down_sum_nvfp4) || \
+#if defined(KERNEL_inkling2_moe_down_sum8_nvfp4)
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint H = arg_u32(12);
+    const uint KK = arg_u32(13);
+    const uint row_bytes = arg_u32(14);
+    const uint has_scale = arg_u32(16);
+    // A half-subgroup handles two channels. Both use the same route
+    // and activations, with two lanes per expert for the even and odd
+    // blocks. Keep each lane separate until after weighting.
+    const uint local16 = gl_SubgroupInvocationID & 15u;
+    const uint n = gl_WorkGroupID.y * 8u + gl_SubgroupID * 4u
+                 + (gl_SubgroupInvocationID >> 4u) * 2u;
+    const uint k = local16 >> 1u;
+    const uint lane_t = local16 & 1u;
+    const uint n_blks64 = KK >> 6u;
+    vec2 acc = vec2(0.0);
+    if (n < H) {
+        const uint rk = r * 8u + k;
+        const uint e = U32(arg(2)).v[rk];
+        float wk = F32(arg(3)).v[rk];
+        if (has_scale == 2u) wk *= F32(arg(4)).v[rk];
+        else if (has_scale != 0u) wk *= F32(arg(4)).v[e];
+        const uint64_t w0 = arg(1) + (uint64_t(e) * H + n) * row_bytes;
+        // Repeat the last live row for odd H so both lanes always read in bounds.
+        const uint64_t w1 = n + 1u < H ? w0 + row_bytes : w0;
+        const uint64_t x_row = arg(0) + uint64_t(rk) * KK * 4u;
+        float k0 = 0.0, k1 = 0.0;
+        for (uint b = lane_t; b < n_blks64; b += 2u) {
+            const uint64_t wb = uint64_t(b) * 36u;
+            const uint64_t xb = x_row + uint64_t(b) * 256u;
+            i2_nvfp4_dot64_single(w0 + wb, xb, k0);
+            i2_nvfp4_dot64_single(w1 + wb, xb, k1);
+        }
+        acc = wk * vec2(k0, k1);
+    }
+    acc += subgroupShuffleXor(acc, 8u);
+    acc += subgroupShuffleXor(acc, 4u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 1u);
+    if (local16 == 0u && n < H) {
+        ds_store_out(r, n, H, acc.x);
+        if (n + 1u < H) ds_store_out(r, n + 1u, H, acc.y);
+    }
+}
+#elif defined(KERNEL_inkling2_moe_down_sum_q8_0) || defined(KERNEL_inkling2_moe_down_sum_nvfp4) || \
     defined(KERNEL_inkling2_moe_down_sum_q2_0)
 void main() {
     // 4 subgroups (128 threads) x 2 adjacent output rows/subgroup = 8 rows/WG
     // (288 WGs for H=2304). With K_exp=8, 4 lanes per expert run all 8 experts in
     // parallel (36 / 4 = 9 exact iterations, 100% lane utilization) while reusing
     // x loads across both output rows (n0, n1).
-    const uint n0 = gl_WorkGroupID.x * 8u + gl_SubgroupID * 2u;
+    const uint n0 = gl_WorkGroupID.y * 8u + gl_SubgroupID * 2u;
     const uint n1 = n0 + 1u;
-    const uint r = gl_WorkGroupID.y;
-    const uint H = arg_u32(9);
-    const uint KK = arg_u32(10);
-    const uint row_bytes = arg_u32(11);
-    const uint K_exp = arg_u32(12);
-    const uint has_scale = arg_u32(13);
+    const uint r = gl_WorkGroupID.x;
+    const uint H = arg_u32(12);
+    const uint KK = arg_u32(13);
+    const uint row_bytes = arg_u32(14);
+    const uint K_exp = arg_u32(15);
+    const uint has_scale = arg_u32(16);
 
 #if defined(KERNEL_inkling2_moe_down_sum_q2_0)
     if (H == 0u || KK < 32u || K_exp == 0u) return;
@@ -2988,38 +3043,6 @@ void main() {
         if (n1 < H) ds_store_out(r, n1, H, acc1);
     }
 #else
-#if defined(KERNEL_inkling2_moe_down_sum_nvfp4)
-    if (K_exp == 8u) {
-        // Half-subgroup per output row: 2 subgroups (64 threads/WG) -> 4 rows/WG
-        // (2x grid occupancy: 576 WGs at H=2304, 2 lanes/expert x 18/2 = 9.0 exact 64-elem blocks).
-        const uint half_sg = gl_SubgroupInvocationID >> 4u;
-        const uint local16 = gl_SubgroupInvocationID & 15u;
-        const uint n = gl_WorkGroupID.x * 4u + gl_SubgroupID * 2u + half_sg;
-        const uint k = local16 >> 1u;
-        const uint lane_t = local16 & 1u;
-        const uint n_blks64 = KK >> 6u;
-        float acc = 0.0;
-        if (n < H) {
-            const uint e = ds_exp[k];
-            const float wk = ds_w[k];
-            const uint64_t w_row = arg(1) + (uint64_t(e) * uint64_t(H) + uint64_t(n)) * uint64_t(row_bytes);
-            const uint64_t x_row = arg(0) + uint64_t(r * 8u + k) * uint64_t(KK) * 4u;
-            float kacc = 0.0;
-            for (uint b = lane_t; b < n_blks64; b += 2u) {
-                i2_nvfp4_dot64_single(w_row + uint64_t(b) * 36u, x_row + uint64_t(b) * 256u, kacc);
-            }
-            acc = wk * kacc;
-        }
-        acc += subgroupShuffleXor(acc, 8u);
-        acc += subgroupShuffleXor(acc, 4u);
-        acc += subgroupShuffleXor(acc, 2u);
-        acc += subgroupShuffleXor(acc, 1u);
-        if (local16 == 0u && n < H) {
-            ds_store_out(r, n, H, acc);
-        }
-        return;
-    }
-#endif
     if (n0 >= H) return;
     const bool has1 = n1 < H;
     const uint tasks = KK >> 5u;
@@ -3085,13 +3108,13 @@ void main() {
 }
 #else
 void main() {
-    const uint n = gl_WorkGroupID.x * 8u + gl_SubgroupID;
-    const uint r = gl_WorkGroupID.y;
-    const uint H = arg_u32(9);
-    const uint KK = arg_u32(10);
-    const uint row_bytes = arg_u32(11);
-    const uint K_exp = arg_u32(12);
-    const uint has_scale = arg_u32(13);
+    const uint n = gl_WorkGroupID.y * 8u + gl_SubgroupID;
+    const uint r = gl_WorkGroupID.x;
+    const uint H = arg_u32(12);
+    const uint KK = arg_u32(13);
+    const uint row_bytes = arg_u32(14);
+    const uint K_exp = arg_u32(15);
+    const uint has_scale = arg_u32(16);
 
     if (gl_LocalInvocationIndex < K_exp) {
         const uint k = gl_LocalInvocationIndex;
@@ -3201,10 +3224,11 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
-// 20. Grouped multi-row (up to 4 tokens/tile) MoE gate+up + SITU + scale.
-// Decodes each expert's gate & up weights ONCE per up to 4 tokens -> up to 4x
-// less MoE weight bandwidth on prefill and speculative verify!
-// Grid: (ceil(ff / 8), max_tiles, 1), 256 threads (8 subgroups).
+// 20. Reuse an expert's gate and up weights across up to eight assignments
+// per tile. In batched decode each session contributes at most one.
+// Grid: (ceil(ff / channels), max_tiles, 1). NVFP4 produces 32 channels
+// with 64 threads. Q8_0 session tiles produce eight with 64 threads.
+// The remaining grids produce 32 channels with 256 threads.
 // Buffers: 0 x, 1 W, 2 sorted_rk, 3 tiles, 4 n_tiles, 5 exp_scale, 6 situ_out.
 // Params: 7 ff, 8 KK, 9 row_bytes, 10 K_exp, 11 has_scale, 12 beta, 13 linear_beta.
 // ---------------------------------------------------------------------------
@@ -3933,8 +3957,11 @@ void main() {
                         [[unroll]] for (uint m = 0u; m < 8u; m++) {
                             if (m >= cnt) break;
                             const uint64_t p = x_base + uint64_t(gum4_xoff[m]) * 4u + xo + 64u * s;
-                            a[m] = fma(d, dot(w0, I2ROF32x4(p).v[0]) + dot(w1, I2ROF32x4(p + 16u).v[0])
-                                        + dot(w2, I2ROF32x4(p + 32u).v[0]) + dot(w3, I2ROF32x4(p + 48u).v[0]), a[m]);
+                            // Pair the two halves of each packed word before
+                            // adding the words, as in the narrow tiles.
+                            float piece = dot(w0, I2ROF32x4(p).v[0]) + dot(w2, I2ROF32x4(p + 32u).v[0]);
+                            piece += dot(w1, I2ROF32x4(p + 16u).v[0]) + dot(w3, I2ROF32x4(p + 48u).v[0]);
+                            a[m] = fma(d, piece, a[m]);
                         }
                     }
                 }
@@ -4049,7 +4076,9 @@ void main() {
     // 4 (gate, up) pairs per subgroup (8 lanes/pair): 72/8 = 9.0 exact waves, 100% SIMD util!
     const uint pair_in_sg = gl_SubgroupInvocationID >> 3u;
     const uint lane_t = gl_SubgroupInvocationID & 7u;
-    const uint j = gl_WorkGroupID.x * 32u + gl_SubgroupID * 4u + pair_in_sg;
+    // Eight lanes per pair. The Q8 session grid uses two subgroups,
+    // while prompt and verification tiles use eight.
+    const uint j = gl_WorkGroupID.x * (gl_WorkGroupSize.x / 8u) + gl_SubgroupID * 4u + pair_in_sg;
     if (j >= ff) return;
     const uint64_t w_gate = w_exp + uint64_t(j) * uint64_t(row_bytes);
     const uint64_t w_up = w_exp + uint64_t(ff + j) * uint64_t(row_bytes);
@@ -4133,6 +4162,34 @@ void main() {
                 gum4_store(gum4_rks[0], ff, j, g0, a0, sc, beta, lb);
                 gum4_store(gum4_rks[1], ff, j, g1, a1, sc, beta, lb);
                 gum4_store(gum4_rks[2], ff, j, g2, a2, sc, beta, lb);
+            }
+        }
+        return;
+    } else if (cnt == 4u) {
+        // Keep the full decode tile in registers. Larger tiles use
+        // shared memory below to carry gates between the two passes.
+        uint64_t xr[4];
+        float gate[4];
+        [[unroll]] for (uint m = 0u; m < 4u; m++)
+            xr[m] = x_base + uint64_t(gum4_xoff[m]) * 4u;
+        [[dont_unroll]] for (uint pass = 0u; pass < 2u; pass++) {
+            const uint64_t w_row = pass == 0u ? w_gate : w_up;
+            float a[4] = float[4](0.0, 0.0, 0.0, 0.0);
+            for (uint t = lane_t; t < tasks; t += 8u) {
+                const uint64_t toff = uint64_t(t) * 128u;
+                float d; vec4 w[8];
+                i2_q8_decode_raw(w_row, t, d, w);
+                [[unroll]] for (uint m = 0u; m < 4u; m++) {
+                    vec4 s = vec4(0.0);
+                    [[unroll]] for (uint q = 0u; q < 8u; q++)
+                        s = fma(w[q], F32x4(xr[m] + toff + 16u * q).v[0], s);
+                    a[m] += d * i2_q8_sum(s);
+                }
+            }
+            [[unroll]] for (uint m = 0u; m < 4u; m++) {
+                const float v = gum4_sum8(a[m]);
+                if (pass == 0u) gate[m] = v;
+                else if (lane_t == 0u) gum4_store(gum4_rks[m], ff, j, gate[m], v, sc, beta, lb);
             }
         }
         return;
@@ -4343,10 +4400,29 @@ void main() {
     const uint n_blks64 = KK >> 6u;
 
     if (cnt == 1u) {
+        // A rejected token can change this expert's tile width. Use the
+        // same unrolled sub-block loop as widths 2..4. On M1 and M4 the
+        // hand-expanded i2_nvfp4_dot64_single rounds differently here.
         const uint64_t xr0 = x_base + uint64_t(dm4_xoff[0]) * 4u;
         float a0 = 0.0;
         for (uint b = lane_t; b < n_blks64; b += 2u) {
-            i2_nvfp4_dot64_single(w_row + uint64_t(b) * 36u, xr0 + uint64_t(b) * 256u, a0);
+            const uint64_t bo = uint64_t(b) * 36u;
+            const uint64_t xo = uint64_t(b) * 256u;
+            const uint sw = I2ROU32(w_row + bo).v[0];
+            const uvec4 q0 = I2ROU32x4(w_row + bo + 4u).v[0];
+            const uvec4 q1 = I2ROU32x4(w_row + bo + 20u).v[0];
+            [[unroll]] for (uint sb = 0u; sb < 4u; sb++) {
+                const float d = i2_aos_ue4m3_x16k(sw >> (8u * sb));
+                const uint64_t p0 = xr0 + xo + 64u * sb;
+                const uint w0 = sb == 0u ? q0.x : (sb == 1u ? q0.z : (sb == 2u ? q1.x : q1.z));
+                const uint w1 = sb == 0u ? q0.y : (sb == 1u ? q0.w : (sb == 2u ? q1.y : q1.w));
+                vec4 wa, wb;
+                i2_nvfp4_decode_u1(w0, wa, wb);
+                float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
+                i2_nvfp4_decode_u1(w1, wa, wb);
+                s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
+                a0 = fma(d, s0v, a0);
+            }
         }
         a0 += subgroupShuffleXor(a0, 1u);
         if (lane_t == 0u) F32(arg(5)).v[dm4_rks[0] * H + n] = a0;
@@ -4490,8 +4566,9 @@ void main() {
                 [[unroll]] for (uint m = 0u; m < 8u; m++) {
                     if (m >= cnt) break;
                     const uint64_t p = x_base + uint64_t(dm4_xoff[m]) * 4u + xo + 64u * sb;
-                    a[m] = fma(d, dot(w0, I2ROF32x4(p).v[0]) + dot(w1, I2ROF32x4(p + 16u).v[0])
-                                + dot(w2, I2ROF32x4(p + 32u).v[0]) + dot(w3, I2ROF32x4(p + 48u).v[0]), a[m]);
+                    float piece = dot(w0, I2ROF32x4(p).v[0]) + dot(w2, I2ROF32x4(p + 32u).v[0]);
+                    piece += dot(w1, I2ROF32x4(p + 16u).v[0]) + dot(w3, I2ROF32x4(p + 48u).v[0]);
+                    a[m] = fma(d, piece, a[m]);
                 }
             }
         }
@@ -8063,7 +8140,10 @@ void main() {
 // Buffers: 0 x (F32 [M, K]), 1 w (BF16 [H, K]), 2 conv_w (F32 [H, 4]),
 //          3 history (F32 [3, H]), 4 y (F32 [M, H]),
 //          5 trace (F32 [2 + M, H], optional), 6 res (F32 [M, H], optional).
-// Params:  7 H, 8 K (multiple of 8), 9 row_bytes, 10 has_trace, 11 has_res.
+// With independent sessions (M = 2..4), slot 3 holds the first history.
+// The remaining M-1 histories start at slot 7. There is no trace.
+// A sequence uses one history for all M rows, with parameters at slot 7.
+// Params: H, K (multiple of 8), row_bytes, has_trace, has_res.
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_inkling2_wo_sconv4_bf16_m1)
 #define WO_SCONV4_M 1u
@@ -8081,6 +8161,15 @@ void main() {
 #define WO_SCONV4_M 7u
 #elif defined(KERNEL_inkling2_wo_sconv4_bf16_m8)
 #define WO_SCONV4_M 8u
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_sessions_m2)
+#define WO_SCONV4_M 2u
+#define WO_SESSIONS
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_sessions_m3)
+#define WO_SCONV4_M 3u
+#define WO_SESSIONS
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_sessions_m4)
+#define WO_SCONV4_M 4u
+#define WO_SESSIONS
 #endif
 
 #ifdef WO_SCONV4_M
@@ -8097,6 +8186,7 @@ void wo_sconv4_epilogue(
     in float acc_m[WO_SCONV4_M]
 ) {
     const vec4 wv = I2ROF32x4(conv_w + uint64_t(c) * 16u).v[0];
+#ifndef WO_SESSIONS
     float r0 = F32(h_buf).v[c];
     float r1 = F32(h_buf).v[H + c];
     float r2 = F32(h_buf).v[2u * H + c];
@@ -8104,24 +8194,39 @@ void wo_sconv4_epilogue(
         F32(t_buf).v[c] = r1;
         F32(t_buf).v[H + c] = r2;
     }
+#endif
     const float scale = inversesqrt(5.0);
     [[unroll]] for (uint r = 0u; r < WO_SCONV4_M; r++) {
+#ifdef WO_SESSIONS
+        const uint64_t hist = r == 0u ? h_buf : arg(6u + r);
+        const float r0 = F32(hist).v[c];
+        const float r1 = F32(hist).v[H + c];
+        const float r2 = F32(hist).v[2u * H + c];
+#endif
         const uint idx = r * H + c;
         const float xr = acc_m[r];
         const float conv = r0 * wv.x + r1 * wv.y + r2 * wv.z + xr * wv.w;
         float out_v = (xr + conv) * scale;
         if (has_res != 0u) out_v += F32(r_buf).v[idx];
         F32(y_buf).v[idx] = out_v;
+#ifdef WO_SESSIONS
+        F32(hist).v[c] = r1;
+        F32(hist).v[H + c] = r2;
+        F32(hist).v[2u * H + c] = xr;
+#else
         r0 = r1;
         r1 = r2;
         r2 = xr;
         if (has_trace != 0u) {
             F32(t_buf).v[(2u + r) * H + c] = xr;
         }
+#endif
     }
+#ifndef WO_SESSIONS
     F32(h_buf).v[c] = r0;
     F32(h_buf).v[H + c] = r1;
     F32(h_buf).v[2u * H + c] = r2;
+#endif
 }
 
 void main() {
@@ -8132,11 +8237,16 @@ void main() {
     const uint64_t y_buf = arg(4);
     const uint64_t t_buf = arg(5);
     const uint64_t r_buf = arg(6);
-    const uint H = arg_u32(7);
-    const uint K = arg_u32(8);
-    const uint row_bytes = arg_u32(9);
-    const uint has_trace = arg_u32(10);
-    const uint has_res = arg_u32(11);
+#ifdef WO_SESSIONS
+    const uint params = 6u + WO_SCONV4_M;
+#else
+    const uint params = 7u;
+#endif
+    const uint H = arg_u32(params);
+    const uint K = arg_u32(params + 1u);
+    const uint row_bytes = arg_u32(params + 2u);
+    const uint has_trace = arg_u32(params + 3u);
+    const uint has_res = arg_u32(params + 4u);
 
     const uint lane = gl_SubgroupInvocationID;
     const uint n0 = (gl_WorkGroupID.x * 8u + gl_SubgroupID) * 2u;
@@ -8153,7 +8263,9 @@ void main() {
 
     const uint64_t x_stride_b = 4u * uint64_t(K);
     const uint chunks8 = K >> 3u;
-    for (uint c = lane; c < chunks8; c += 32u) {
+    // Partial unrolling at one row changes the bits stored in history
+    // on M1. Use the same loop at every width, as in BF16_X3_M.
+    [[dont_unroll]] for (uint c = lane; c < chunks8; c += 32u) {
         const uint64_t toff_w = uint64_t(c) * 16u;
         const uvec4 u0 = I2ROU32x4(row0 + toff_w).v[0];
         const uvec4 u1 = I2ROU32x4(row1 + toff_w).v[0];

@@ -329,14 +329,21 @@ fn gemv_bf16_r2_and_q4_0_r4_match_cpu() {
     let raw = random_blocks(&mut rng, GgmlType::Bf16, rows * cols);
     let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Bf16, cols, rows).unwrap();
     let cpu = mat(GgmlType::Bf16, &raw, rows, cols);
-    for m in [1usize, 2, 3, 4, 5, 6, 7, 8] {
-        let x = f32s(&mut rng, m * cols, -1.0, 1.0);
-        let tx = tensor(&ctx, &x);
+    let x = f32s(&mut rng, 8 * cols, -1.0, 1.0);
+    let mut first = None;
+    for m in 1..=8 {
+        let tx = tensor(&ctx, &x[..m * cols]);
         let out = zeros(&ctx, m * rows);
         run(&ctx, |p| gemv(&ctx, p, &w, &tx, &out, m).unwrap());
         let expected: Vec<f32> =
             (0..m).flat_map(|i| cpu.mv(&x[i * cols..(i + 1) * cols])).collect();
         assert_close(&out.to_f32().unwrap(), &expected, 1e-4, 1e-4);
+        let row = out.view(0, &[rows]).unwrap();
+        assert!(
+            first.get_or_insert_with(|| row.raw_bytes().to_vec()).as_slice()
+                == row.raw_bytes(),
+            "BF16 logits changed at width {m}"
+        );
     }
     // Q4_0 m=1 r4 (rows >= 32768, odd tail).
     let (qcols, qrows) = (1024usize, 32771usize);
@@ -4929,13 +4936,14 @@ fn gemv_bf16_sets_x3_and_narrow_match_cpu() {
         weights.push(QWeight::from_bytes(&ctx, &raw, GgmlType::Bf16, k, n).unwrap());
         cpus.push(mat(GgmlType::Bf16, &raw, n, k));
     }
-    for m in [1usize, 2, 4, 7, 8] {
-        let x0 = f32s(&mut rng, m * k, -1.0, 1.0);
-        let x1 = f32s(&mut rng, m * k, -1.0, 1.0);
-        let x2 = f32s(&mut rng, m * k, -1.0, 1.0);
-        let tx0 = tensor(&ctx, &x0);
-        let tx1 = tensor(&ctx, &x1);
-        let tx2 = tensor(&ctx, &x2);
+    let mut first = vec![None; specs.len()];
+    let x0 = f32s(&mut rng, 8 * k, -1.0, 1.0);
+    let x1 = f32s(&mut rng, 8 * k, -1.0, 1.0);
+    let x2 = f32s(&mut rng, 8 * k, -1.0, 1.0);
+    for m in [1usize, 2, 3, 4, 7, 8] {
+        let tx0 = tensor(&ctx, &x0[..m * k]);
+        let tx1 = tensor(&ctx, &x1[..m * k]);
+        let tx2 = tensor(&ctx, &x2[..m * k]);
         let ys: Vec<Tensor> = specs.iter().map(|&(n, _)| zeros(&ctx, m * n)).collect();
         let sets: Vec<(&QWeight, &Tensor, u8)> = specs
             .iter()
@@ -4952,6 +4960,12 @@ fn gemv_bf16_sets_x3_and_narrow_match_cpu() {
                 (0..m).flat_map(|r| cpus[i].mv(&x_ref[r * k..(r + 1) * k])).collect();
             assert_close(&ys[i].to_f32().unwrap(), &expected, 1e-4, 1e-4);
             assert_eq!(ys[i].numel(), m * n);
+            let row = ys[i].view(0, &[n]).unwrap();
+            assert!(
+                first[i].get_or_insert_with(|| row.raw_bytes().to_vec()).as_slice()
+                    == row.raw_bytes(),
+                "BF16 projection {i} changed at width {m}"
+            );
         }
         // Single-set narrow path (N <= 256) through both gemv() and gemv_bf16_sets_x3().
         let y_narrow_x3 = zeros(&ctx, m * specs[3].0);
