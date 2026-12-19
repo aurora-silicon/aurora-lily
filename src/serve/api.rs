@@ -218,6 +218,8 @@ pub enum MediaMode {
     Qwen4,
     /// Gemma 4 / MedGemma 2 (`gemma4v` vision + optional `gemma4a` audio).
     Gemma4 { vision: Option<Box<VisionConfig>>, audio: Option<Box<AudioConfig>> },
+    /// Muse Glimmer 1.5 (`<|image_start|><|patch|>...<|image_end|>`).
+    Glimmer { vision: Option<Box<crate::glimmer::vision::GlimmerVisionConfig>> },
 }
 
 /// What the server accepts as images (and audio on Gemma 4): the preprocessing
@@ -498,6 +500,108 @@ pub fn gemma4_image_digest(v: &crate::embeddinggemma2::media::VisionInput) -> [u
     h.update(&(v.grid_w as u64).to_le_bytes());
     h.update(&(v.soft_tokens as u64).to_le_bytes());
     h.finish()
+}
+
+pub fn glimmer_image_digest(v: &crate::embeddinggemma2::media::VisionInput) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"glimmerv");
+    h.update(bytemuck::cast_slice(&v.patches));
+    h.update(&(v.grid_h as u64).to_le_bytes());
+    h.update(&(v.grid_w as u64).to_le_bytes());
+    h.update(&(v.soft_tokens as u64).to_le_bytes());
+    h.finish()
+}
+
+/// Vocabulary token IDs Muse Glimmer 1.5 uses for multimodal markers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlimmerPlaceholderIds {
+    pub boi: u32,
+    pub eoi: u32,
+    pub patch: u32,
+    pub vid_start: Option<u32>,
+    pub vid_end: Option<u32>,
+    pub video: Option<u32>,
+}
+
+impl GlimmerPlaceholderIds {
+    pub fn from_tokenizer(tokenizer: &Tokenizer) -> Option<Self> {
+        Some(Self {
+            boi: tokenizer.token_id("<|image_start|>")?,
+            eoi: tokenizer.token_id("<|image_end|>")?,
+            patch: tokenizer.token_id("<|patch|>")?,
+            vid_start: tokenizer.token_id("<|vid_start|>"),
+            vid_end: tokenizer.token_id("<|vid_end|>"),
+            video: tokenizer.token_id("<|video|>"),
+        })
+    }
+}
+
+/// Validates and expands Muse Glimmer chat-template image markers:
+/// `<|patch|>` -> `<|image_start|>` + `soft_tokens` × `<|patch|>` + `<|image_end|>`.
+/// Populates `item.spans` on each element of `media` in prompt order.
+pub fn expand_glimmer_placeholders(
+    prompt: &[u32],
+    ids: &GlimmerPlaceholderIds,
+    media: &mut [PreparedGemma4Media],
+) -> Result<Vec<u32>> {
+    let count = |id: u32| prompt.iter().filter(|&&t| t == id).count();
+    let n_img = media
+        .iter()
+        .filter(|m| matches!(m.payload, Gemma4MediaPayload::Image(_)))
+        .count();
+    ensure!(
+        n_img == media.len(),
+        "Glimmer only supports image media items"
+    );
+    ensure!(
+        count(ids.boi) == 0 && count(ids.eoi) == 0,
+        "the prompt carries stray <|image_start|> or <|image_end|> delimiter tokens"
+    );
+    for (opt, name) in [
+        (ids.vid_start, "<|vid_start|>"),
+        (ids.vid_end, "<|vid_end|>"),
+        (ids.video, "<|video|>"),
+    ] {
+        if let Some(id) = opt {
+            ensure!(
+                count(id) == 0,
+                "the prompt carries a {name} token: video input is not supported"
+            );
+        }
+    }
+    let marks = count(ids.patch);
+    ensure!(
+        marks == n_img,
+        "the prompt carries {marks} <|patch|> tokens for {n_img} images"
+    );
+    let extra: usize = media
+        .iter()
+        .map(|m| match &m.payload {
+            Gemma4MediaPayload::Image(v) => v.soft_tokens + 2,
+            Gemma4MediaPayload::Audio(_) => 0,
+        })
+        .sum();
+    let mut out = Vec::with_capacity(prompt.len() + extra);
+    let mut cursor = 0usize;
+    for &tok in prompt {
+        if tok == ids.patch {
+            let item = &mut media[cursor];
+            cursor += 1;
+            let Gemma4MediaPayload::Image(v) = &item.payload else { unreachable!() };
+            out.push(ids.boi);
+            let start = out.len();
+            out.extend(std::iter::repeat_n(ids.patch, v.soft_tokens));
+            out.push(ids.eoi);
+            item.spans = vec![crate::gemma4::MediaSpan {
+                start,
+                len: v.soft_tokens,
+                non_causal: false,
+            }];
+        } else {
+            out.push(tok);
+        }
+    }
+    Ok(out)
 }
 
 pub fn gemma4_audio_digest(
@@ -1393,9 +1497,32 @@ pub fn prepare_chat(
                             digest,
                         });
                     }
+                    MediaMode::Glimmer { vision } => {
+                        let vcfg = vision.as_deref().with_context(|| {
+                            format!(
+                                "message {index}: loaded mmproj carries no vision encoder"
+                            )
+                        })?;
+                        let k = gemma4_media.len() + 1;
+                        let data = parse_embedding_image_data_uri(url)
+                            .with_context(|| format!("image {k}"))?;
+                        let v = crate::glimmer::vision::preprocess_image_bytes(
+                            &data.bytes,
+                            &images.limits,
+                            vcfg,
+                        )
+                        .with_context(|| format!("image {k} ({})", data.media_type))?;
+                        let digest = glimmer_image_digest(&v);
+                        images_decoded += 1;
+                        gemma4_media.push(PreparedGemma4Media {
+                            payload: Gemma4MediaPayload::Image(v),
+                            spans: Vec::new(),
+                            digest,
+                        });
+                    }
                 },
                 ContentItem::Audio { data, format } => match &images.mode {
-                    MediaMode::Qwen4 => {
+                    MediaMode::Qwen4 | MediaMode::Glimmer { .. } => {
                         bail!("message {index}: audio is not supported by this model");
                     }
                     MediaMode::Gemma4 { audio, .. } => {
@@ -1474,6 +1601,18 @@ pub fn prepare_chat(
                 None => ensure!(
                     gemma4_media.is_empty(),
                     "this checkpoint's tokenizer has no Gemma 4 media placeholder tokens"
+                ),
+            }
+        }
+        MediaMode::Glimmer { .. } => {
+            match GlimmerPlaceholderIds::from_tokenizer(tokenizer) {
+                Some(ids) => {
+                    prompt =
+                        expand_glimmer_placeholders(&prompt, &ids, &mut gemma4_media)?;
+                }
+                None => ensure!(
+                    gemma4_media.is_empty(),
+                    "this checkpoint's tokenizer has no Glimmer media placeholder tokens"
                 ),
             }
         }

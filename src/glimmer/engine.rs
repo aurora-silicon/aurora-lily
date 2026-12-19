@@ -6,12 +6,13 @@ use super::*;
 use crate::engine::{BatchRow, RowsInFlight, RowsStepTiming, prefill, rows};
 use crate::engine::{
     CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, MemoryPolicy,
-    ModelState, Prefill, Scheduling, ScratchApi, scheduling,
+    ModelState, Prefill, Scheduling, ScratchApi, VisionMode, VisionTower, scheduling,
 };
 use crate::experts::expert_cache::plan;
 use crate::gguf::Mapped;
 use crate::kernels::sample::{SamplerScratch, sample_f32};
 use crate::metal::{EncodedPass, MetalContext};
+use anyhow::Context as _;
 use std::path::Path;
 
 impl ModelState for Glimmer {
@@ -31,12 +32,27 @@ impl LanguageModel for Glimmer {
 
     fn load(ctx: &MetalContext, path: &Path, opts: &LoadOptions) -> Result<Self> {
         crate::instance::acquire()?;
-        ensure!(opts.mmproj.is_none(), "Glimmer currently supports text only");
+        ensure!(
+            opts.mmproj.is_none() || opts.vision != VisionMode::Off,
+            "--mmproj cannot be combined with --vision off"
+        );
         let g = Gguf::open(path)?;
         validate(&g)?;
+        let mmproj_path = if opts.vision != VisionMode::Off {
+            match opts.mmproj.as_ref() {
+                Some(p) => Some(p.clone()),
+                None => vision::find_mmproj_beside(path, H)?,
+            }
+        } else {
+            None
+        };
+        let mmproj_len = mmproj_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .unwrap_or(0);
         let limit = plan::memory_limit(ctx, path, opts.memory_limit, None);
         ensure!(
-            limit.is_none_or(|n| n >= g.file_len),
+            limit.is_none_or(|n| n >= g.file_len + mmproj_len),
             "Glimmer weights alone exceed memory limit"
         );
         let mapped = Mapped::map(ctx, &g)?;
@@ -61,6 +77,13 @@ impl LanguageModel for Glimmer {
                 post_ff: f("post_ffw_norm")?,
             });
         }
+        let vision = mmproj_path
+            .as_deref()
+            .map(|p| {
+                vision::GlimmerVision::load(ctx, p, H)
+                    .with_context(|| format!("loading Glimmer mmproj {}", p.display()))
+            })
+            .transpose()?;
         let draft = if opts.mtp_drafts > 0 {
             opts.dflash2
                 .clone()
@@ -76,6 +99,7 @@ impl LanguageModel for Glimmer {
             output: mapped.q("output.weight")?,
             norm: mapped.f32("output_norm.weight")?,
             buffers: mapped.buffers(),
+            vision,
             draft,
             draft_gate: crate::dflash2::draft_gate_env(),
             queue_draft: std::env::var("LILY_GLIMMER_QUEUE_DRAFT").as_deref()
@@ -166,6 +190,9 @@ impl LanguageModel for Glimmer {
 impl MemoryPolicy for Glimmer {
     fn weight_buffers(&self) -> Vec<Buffer> {
         let mut out = self.buffers.clone();
+        if let Some(v) = &self.vision {
+            out.extend_from_slice(v.weight_buffers());
+        }
         if let Some(d) = &self.draft {
             out.extend_from_slice(&d.buffers);
         }
@@ -263,21 +290,61 @@ impl Scheduling for Glimmer {
 }
 
 impl Glimmer {
+    #[allow(clippy::too_many_arguments)]
     fn chunks(
         &self,
         ctx: &MetalContext,
         s: &mut State,
-        sc: &Scratch,
+        sc: &mut Scratch,
         ids: &[u32],
+        media: &[(crate::engine::media::MediaSpan, &[f32])],
         draw: Option<Draw<'_>>,
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
         ensure!(!ids.is_empty(), "empty Glimmer prefill");
         s.ensure_capacity(ctx, s.pos + ids.len())?;
+        let mut soft_f32: Vec<f32> = Vec::new();
+        let mut soft_rows: Vec<u32> = Vec::new();
         prefill::chunks(ids, PREFILL, stop, |part, last| {
+            let cur = s.pos;
+            let chunk_end = cur + part.len();
+            soft_f32.clear();
+            soft_rows.clear();
+            for &(sp, embs) in media {
+                if sp.len == 0 || sp.end() <= cur || sp.start >= chunk_end {
+                    continue;
+                }
+                ensure!(
+                    embs.len() == sp.len * H,
+                    "media span {:?} embedding len {} != {} * {H}",
+                    sp,
+                    embs.len(),
+                    sp.len
+                );
+                let ov_lo = sp.start.max(cur);
+                let ov_hi = sp.end().min(chunk_end);
+                for pos in ov_lo..ov_hi {
+                    soft_rows.push((pos - cur) as u32);
+                    let src = (pos - sp.start) * H;
+                    soft_f32.extend_from_slice(&embs[src..src + H]);
+                }
+            }
             sc.stage(part)?;
+            let n_soft = soft_rows.len();
+            if n_soft > 0 {
+                sc.stage_soft(ctx, &soft_f32, &soft_rows)?;
+            }
             let p = ctx.begin_concurrent()?;
-            self.forward(ctx, &p, s, sc, &sc.tokens, part.len(), usize::from(last))?;
+            self.forward_with_soft(
+                ctx,
+                &p,
+                s,
+                sc,
+                &sc.tokens,
+                part.len(),
+                usize::from(last),
+                sc.soft_tensors(n_soft),
+            )?;
             if last && let Some(d) = draw {
                 sample_f32(
                     ctx,
@@ -296,6 +363,12 @@ impl Glimmer {
     }
 }
 impl Prefill for Glimmer {
+    fn vision_tower(&self) -> Option<VisionTower> {
+        let v = self.vision.as_ref()?;
+        let bytes = v.weight_buffers().iter().map(|b| b.length()).sum();
+        Some(VisionTower::Loaded { bytes, blocks: v.cfg.n_layer })
+    }
+
     fn prefill(
         &self,
         ctx: &MetalContext,
@@ -304,7 +377,7 @@ impl Prefill for Glimmer {
         ids: &[u32],
         draw: Option<Draw<'_>>,
     ) -> Result<()> {
-        self.chunks(ctx, s, sc, ids, draw, &|| false).map(|_| ())
+        self.chunks(ctx, s, sc, ids, &[], draw, &|| false).map(|_| ())
     }
     fn prefill_until(
         &self,
@@ -315,7 +388,59 @@ impl Prefill for Glimmer {
         vision: Option<&crate::engine::media::VisionInput<'_>>,
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
-        ensure!(vision.is_none(), "Glimmer currently supports text only");
-        self.chunks(ctx, s, sc, ids, None, stop)
+        ensure!(vision.is_none(), "Qwen4 vision input is not valid for Glimmer");
+        self.chunks(ctx, s, sc, ids, &[], None, stop)
+    }
+    fn encode_media(
+        &self,
+        ctx: &MetalContext,
+        _scratch: &mut Scratch,
+        media: &[crate::serve::api::PreparedGemma4Media],
+        reused: usize,
+    ) -> Result<Vec<(crate::engine::media::MediaSpan, Vec<f32>)>> {
+        use crate::serve::api::Gemma4MediaPayload;
+        let vision = self.vision.as_ref().context(
+            "Glimmer vision tower is not loaded (provide a companion mmproj GGUF)",
+        )?;
+        let mut out = Vec::new();
+        for item in media {
+            if !item.spans.iter().any(|sp| sp.end() > reused) {
+                continue;
+            }
+            match &item.payload {
+                Gemma4MediaPayload::Image(v) => {
+                    ensure!(
+                        item.spans.len() == 1,
+                        "expected 1 span for Glimmer image, got {}",
+                        item.spans.len()
+                    );
+                    let span = item.spans[0];
+                    let embs = vision.encode(ctx, v)?;
+                    ensure!(
+                        embs.len() == span.len * H,
+                        "Glimmer vision output len {} != {} * {H}",
+                        embs.len(),
+                        span.len
+                    );
+                    out.push((span, embs));
+                }
+                Gemma4MediaPayload::Audio(_) => {
+                    anyhow::bail!("audio input is not supported by Glimmer");
+                }
+            }
+        }
+        out.sort_by_key(|(sp, _)| sp.start);
+        Ok(out)
+    }
+    fn prefill_until_media(
+        &self,
+        ctx: &MetalContext,
+        s: &mut State,
+        sc: &mut Scratch,
+        tokens: &[u32],
+        media: &[(crate::engine::media::MediaSpan, &[f32])],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        self.chunks(ctx, s, sc, tokens, media, None, stop)
     }
 }

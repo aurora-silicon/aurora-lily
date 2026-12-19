@@ -43,6 +43,8 @@ pub struct Scratch {
     pub(super) probs: Tensor,
     pub(super) dists: DraftDists,
     pub(super) staged: Vec<u32>,
+    soft_buf: Option<Tensor>,
+    soft_rows: Option<Tensor>,
 }
 
 impl ScratchApi for Scratch {
@@ -101,12 +103,55 @@ impl Scratch {
             probs: f(VERIFY)?,
             dists: DraftDists::new(ctx, VERIFY)?,
             staged: vec![],
+            soft_buf: None,
+            soft_rows: None,
         })
     }
 
     pub(super) fn stage(&self, ids: &[u32]) -> Result<()> {
         ensure!(ids.iter().all(|&x| (x as usize) < VOCAB), "invalid Glimmer token");
         self.tokens.view(0, &[ids.len()])?.write_bytes(bytemuck::cast_slice(ids))
+    }
+
+    pub(super) fn stage_soft(
+        &mut self,
+        ctx: &MetalContext,
+        embs: &[f32],
+        rows: &[u32],
+    ) -> Result<()> {
+        let n = rows.len();
+        ensure!(embs.len() == n * H, "soft embeddings len {} != {} * {H}", embs.len(), n);
+        if n == 0 {
+            return Ok(());
+        }
+        let need_f32 = PREFILL * H;
+        if self.soft_buf.as_ref().is_none_or(|t| t.numel() < need_f32) {
+            self.soft_buf = Some(Tensor::uninit(ctx, &[need_f32], DType::F32)?);
+        }
+        if self.soft_rows.as_ref().is_none_or(|t| t.numel() < PREFILL) {
+            self.soft_rows = Some(Tensor::uninit(ctx, &[PREFILL], DType::U32)?);
+        }
+        self.soft_buf
+            .as_ref()
+            .expect("allocated above")
+            .view(0, &[n * H])?
+            .write_bytes(bytemuck::cast_slice(embs))?;
+        self.soft_rows
+            .as_ref()
+            .expect("allocated above")
+            .view(0, &[n])?
+            .write_bytes(bytemuck::cast_slice(rows))
+    }
+
+    pub(super) fn soft_tensors(&self, n: usize) -> Option<(&Tensor, &Tensor, usize)> {
+        if n == 0 {
+            return None;
+        }
+        Some((
+            self.soft_buf.as_ref().expect("soft_buf staged"),
+            self.soft_rows.as_ref().expect("soft_rows staged"),
+            n,
+        ))
     }
 
     fn project(
@@ -217,15 +262,31 @@ impl Glimmer {
         m: usize,
         logits: usize,
     ) -> Result<()> {
+        self.forward_with_soft(ctx, p, s, sc, ids, m, logits, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_with_soft(
+        &self,
+        ctx: &MetalContext,
+        p: &ComputePass<'_>,
+        s: &State,
+        sc: &Scratch,
+        ids: &Tensor,
+        m: usize,
+        logits: usize,
+        soft: Option<(&Tensor, &Tensor, usize)>,
+    ) -> Result<()> {
         use crate::engine::DecodeStateApi;
         ensure!(s.pos + m <= s.capacity(), "Glimmer step exceeds cache capacity");
-        self.encode_rows(
+        self.encode_rows_with_soft(
             ctx,
             p,
             &Layout::Sequence { state: s, len: m },
             sc,
             ids,
             logits,
+            soft,
         )
     }
 
@@ -238,6 +299,20 @@ impl Glimmer {
         ids: &Tensor,
         logits: usize,
     ) -> Result<()> {
+        self.encode_rows_with_soft(ctx, p, layout, sc, ids, logits, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_rows_with_soft(
+        &self,
+        ctx: &MetalContext,
+        p: &ComputePass<'_>,
+        layout: &Layout<'_, State>,
+        sc: &Scratch,
+        ids: &Tensor,
+        logits: usize,
+        soft: Option<(&Tensor, &Tensor, usize)>,
+    ) -> Result<()> {
         let m = layout.len();
         ensure!(
             (1..=PREFILL).contains(&m) && logits <= m.min(VERIFY),
@@ -245,6 +320,10 @@ impl Glimmer {
         );
         gemma4::embed(ctx, p, &self.embed, ids, &sc.y, m, 1.)?;
         p.memory_barrier()?;
+        if let Some((soft_buf, dst_rows, n_soft)) = soft {
+            gemma4::scatter_soft(ctx, p, soft_buf, dst_rows, &sc.y, H, n_soft)?;
+            p.memory_barrier()?;
+        }
         inkling2::rms_norm(ctx, p, &sc.y, None, &sc.x, m, H, 1e-5)?;
         p.memory_barrier()?;
         inkling2::rms_norm(
