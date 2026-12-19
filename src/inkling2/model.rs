@@ -177,6 +177,20 @@ impl Inkling2State {
         swa_slots: usize,
     ) -> Result<Self> {
         let hist_len = cfg.sconv_l_cache - 1;
+        // These short rings all grow together. Avoid a device allocation
+        // per key and per value when admitting a new request.
+        let mut short = None;
+        if swa_slots == ATTN_ROWS {
+            let width: usize = (0..cfg.n_visits)
+                .map(|slot| cfg.phys_of_slot(slot))
+                .filter(|&p| cfg.swa[p])
+                .map(|p| cfg.kv_width(p))
+                .sum();
+            if width > 0 {
+                short = Some(Tensor::zeros(ctx, &[2 * swa_slots * width], DType::F16)?);
+            }
+        }
+        let mut offset = 0;
         let mut slots = Vec::with_capacity(cfg.n_visits);
         for slot in 0..cfg.n_visits {
             let p = cfg.phys_of_slot(slot);
@@ -184,11 +198,21 @@ impl Inkling2State {
             let n_slots = if swa { swa_slots } else { cap };
             let kw = cfg.kv_width(p);
             let h = cfg.hidden;
+            let mut kv = || {
+                let shape = [n_slots, kw];
+                if let Some(slab) = short.as_ref().filter(|_| swa) {
+                    let view = slab.view(offset, &shape)?;
+                    offset += n_slots * kw;
+                    Ok(view)
+                } else {
+                    Tensor::zeros(ctx, &shape, DType::F16)
+                }
+            };
             slots.push(SlotCache {
                 swa,
                 slots: n_slots,
-                k: Tensor::zeros(ctx, &[n_slots, kw], DType::F16)?,
-                v: Tensor::zeros(ctx, &[n_slots, kw], DType::F16)?,
+                k: kv()?,
+                v: kv()?,
                 k_hist: Tensor::zeros(ctx, &[hist_len, kw], DType::F32)?,
                 v_hist: Tensor::zeros(ctx, &[hist_len, kw], DType::F32)?,
                 attn_hist: Tensor::zeros(ctx, &[hist_len, h], DType::F32)?,
