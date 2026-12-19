@@ -178,11 +178,16 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
 
 ### Inkling 2 batching and checkpoint measurements
 
-The December 19 experiments below used Linux Vulkan builds based on
-`2b2b423`. The short hashes identify the original measurements before
-rebasing. The final measured build (`20581d5`) includes the packed
-convolution histories. The decode-only build (`de8126d`) still copies
-full rings, and `1a4b14e` predates the NVFP4 verification fix.
+The December 19 experiments used Linux Vulkan builds based on
+`2b2b423`. The measurements below refer to the original builds.
+The corresponding commits after rebasing onto `cc22a31` are included
+so the changes can be inspected in this branch.
+
+| Measured build | Rebased commit | State of the implementation |
+|---|---|---|
+| `1a4b14e` | `0ccb415` | Before the NVFP4 verification fix |
+| `de8126d` | `962c78c` | Batched decode with full-ring copies |
+| `20581d5` | `2dba509` | Packed checkpoints and convolution histories |
 
 #### Batched attention on a reduced native checkpoint (2026-12-19)
 
