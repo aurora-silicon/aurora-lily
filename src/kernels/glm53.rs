@@ -268,6 +268,28 @@ fn g16_gemv_name(
         ];
         return Some((R4[m - 1], 16, 32));
     }
+    if cfg!(target_os = "linux")
+        && ty == GgmlType::Q8_0
+        && cols >= 1024
+        && cols.is_multiple_of(32)
+        && (1..=GEMV_MAX_ROWS_WIDE).contains(&m)
+        && ctx.matrix_units()
+        && g16_wide_q4k_enabled()
+        && (x_group >= max_rows || x_group.is_multiple_of(4))
+        && x_row_stride.is_multiple_of(4)
+    {
+        const R4: [&str; GEMV_MAX_ROWS_WIDE] = [
+            "g16_gemv_q8_0_r4_m1",
+            "g16_gemv_q8_0_r4_m2",
+            "g16_gemv_q8_0_r4_m3",
+            "g16_gemv_q8_0_r4_m4",
+            "g16_gemv_q8_0_r4_m5",
+            "g16_gemv_q8_0_r4_m6",
+            "g16_gemv_q8_0_r4_m7",
+            "g16_gemv_q8_0_r4_m8",
+        ];
+        return Some((R4[m - 1], 8, 32));
+    }
     if !ctx.g16() {
         return None;
     }
