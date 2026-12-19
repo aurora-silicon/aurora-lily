@@ -713,6 +713,29 @@ impl BatchSpecScheduler {
         self.mode
     }
 
+    /// A speculative probe spends one turn per request and becomes
+    /// invalid as soon as any of them leaves. Only start a comparison
+    /// when the group has a full measurement interval left to benefit.
+    fn mode_for_budget(
+        &mut self,
+        width: usize,
+        admission: u64,
+        shortest: usize,
+    ) -> BatchMode {
+        let mode = self.next_mode(width, admission);
+        if !self.enabled || shortest.saturating_mul(width) >= BATCH_REPROBE_TOKENS {
+            return mode;
+        }
+        self.mode = match mode {
+            // Only a winning round of turns can return to ProbePlain
+            // without a change of membership resetting both estimates.
+            BatchMode::ProbePlain if self.spec_tps > 0. => BatchMode::Spec,
+            BatchMode::ProbePlain | BatchMode::ProbeSpec => BatchMode::Plain,
+            winner => winner,
+        };
+        self.mode
+    }
+
     pub(crate) fn observe_plain(&mut self, tokens: usize, secs: f64) {
         if !self.enabled || tokens == 0 || secs <= 0.0 {
             return;
@@ -847,7 +870,21 @@ impl<M: LanguageModel> Engine<M> {
                         held.is_none() && rows.len() < self.schedule.max_active;
                     let admission = || can_admit && queue.has_waiting();
                     let width = rows.len();
-                    match batch_spec.next_mode(width, seq) {
+                    let shortest = rows
+                        .iter()
+                        .map(|row| {
+                            row.req
+                                .p
+                                .max_tokens
+                                .saturating_sub(row.generated.len())
+                                .min(
+                                    self.max_seq
+                                        .saturating_sub(row.req.session.state.pos()),
+                                )
+                        })
+                        .min()
+                        .unwrap_or(0);
+                    match batch_spec.mode_for_budget(width, seq, shortest) {
                         BatchMode::ProbePlain | BatchMode::Plain => {
                             let before: usize =
                                 rows.iter().map(|r| r.generated.len()).sum();
@@ -1199,32 +1236,55 @@ impl<M: LanguageModel> Engine<M> {
         } else {
             0
         };
-        let packed = total > rows.len();
-        if !packed {
-            for row in rows.iter_mut() {
-                row.turn = None;
-            }
-        }
         let members: Vec<_> = rows.iter().map(|r| r.seq).collect();
         let mut steps = 0;
+        let mut pace = verify::Pace::default();
         loop {
-            let verified = if packed {
-                self.packed_step(generator, rows, &members, total, max_steps - steps)?
+            // A growing KV prefix can reduce attention parallelism even
+            // without changing the number of activation rows.
+            let limit = if total > rows.len() {
+                let pos =
+                    rows.iter().map(|r| r.req.session.state.pos()).max().unwrap_or(0);
+                total.min(
+                    self.model.verify_rows_at(&self.scratch, pos.saturating_add(total)),
+                )
             } else {
                 0
             };
-            steps += if verified == 0 {
-                self.plain_chain(
+            let packed = limit > rows.len();
+            let left = max_steps - steps;
+            // Preserve a pending turn's proposals on the first pass. The
+            // explicit neural mode requests drafting even without matches.
+            let reference = pace.needs_reference()
+                && left >= 4
+                && !self.batch_verify.neural
+                && rows.iter().all(|row| row.turn.is_none());
+            let verified = if packed && !reference && pace.cooldown == 0 {
+                self.packed_step(generator, rows, &members, limit, left, &mut pace)?
+            } else {
+                for row in rows.iter_mut() {
+                    row.turn = None;
+                }
+                0
+            };
+            if verified == 0 {
+                let resting = pace.cooldown > 0;
+                let start = Instant::now();
+                let ran = self.plain_chain(
                     generator,
                     rows,
                     &members,
-                    max_steps - steps,
+                    if resting { left.min(pace.cooldown) } else { left },
                     admission,
-                    packed,
-                )?
+                    packed && !resting,
+                )?;
+                if packed {
+                    pace.plain(ran, rows.len(), start.elapsed().as_secs_f64());
+                }
+                steps += ran;
             } else {
-                verified
-            };
+                steps += verified;
+            }
             if steps >= max_steps
                 || admission()
                 || rows.iter().any(|r| r.finish.is_some())

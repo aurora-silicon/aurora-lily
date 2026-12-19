@@ -741,8 +741,9 @@ struct PleScratch {
 pub struct Scratch {
     /// The rows a run may take.
     rows: usize,
-    /// Maximum rows sized for the exact GEMV / verify path (`MAX_ROWS..=WIDE_VERIFY_ROWS`).
-    verify_rows: usize,
+    /// Active exact GEMV cutoff. Only the packed verifier may raise the
+    /// cutoff beyond the single-session limit, even if more buffers fit.
+    pub(super) verify_rows: usize,
     pub tokens: Tensor,
     pub x: Tensor,
     h: Tensor,
@@ -784,7 +785,7 @@ pub struct Scratch {
     pub(super) session_samplers: Vec<SamplerScratch>,
     /// U32[2]: the ping-pong slots the in-graph sampler draws into.
     pub next_token: Tensor,
-    /// U32[verify_rows]: a verify pass's draws, one a row.
+    /// One draw per activation, including spare rows for shared verification.
     pub draws: Tensor,
     /// External `ContextCopy` drafts staged by `set_copy_draft_dists` for the
     /// immediately following `verify` pass under stochastic sampling.
@@ -983,7 +984,55 @@ impl Scratch {
         })
     }
 
-    /// Maximum verify rows this scratch's GEMV / logits / attention buffers hold.
+    /// Reserve one prediction per session when the engine budgets multiple
+    /// slots. The activation buffers already cover a prompt. Grow only the
+    /// smaller exact GEMV workspaces, leaving solo dispatch unchanged.
+    pub(super) fn reserve_packed_rows(&mut self, ctx: &MetalContext) -> Result<()> {
+        let width = k::GEMV_MAX_ROWS_WIDE;
+        let old = self.draws.numel();
+        if old >= width || self.rows < width {
+            return Ok(());
+        }
+        let grow = |t: &mut Tensor| -> Result<()> {
+            *t = Tensor::zeros(ctx, &[t.numel() / old * width], t.dtype())?;
+            Ok(())
+        };
+        for t in [&mut self.xq8, &mut self.xds, &mut self.eq8, &mut self.eds] {
+            grow(t)?;
+        }
+        if let Some(ms) = &mut self.moe {
+            grow(&mut ms.emid)?;
+            grow(&mut ms.n2h)?;
+            grow(&mut ms.emid_h)?;
+        }
+        // A single-chunk scratch has no spare partials. Larger contexts
+        // already have space for eight rows up to half the key capacity.
+        if self.chunks == 1 {
+            grow(&mut self.partial)?;
+        }
+        grow(&mut self.logits)?;
+        self.logits_last = self.logits.view(0, &[self.vocab])?;
+        grow(&mut self.draws)
+    }
+
+    /// Reserve for the largest global attention layer at the longest
+    /// request. Narrow the pass near capacity instead of doubling context-
+    /// sized partials (128 MiB more at 262K tokens on 26B-A4B).
+    pub(super) fn packed_rows_at(&self, cfg: &Config, end: usize) -> usize {
+        let chunks = end.max(1).div_ceil(g4::ATTN_CHUNK);
+        if chunks > self.chunks {
+            return 0;
+        }
+        let stride = g4::attn_partial_len(
+            1,
+            cfg.n_head,
+            cfg.head_dim.max(cfg.head_dim_swa),
+            chunks,
+        );
+        self.draws.numel().min(self.partial.numel() / stride)
+    }
+
+    /// Exact GEMV width for a single sequence.
     pub fn verify_rows(&self) -> usize {
         self.verify_rows
     }

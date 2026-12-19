@@ -365,8 +365,12 @@ the load serial. The Qwen4 expert-cache plan rejects an explicit
 `--max-batch` above 1.
 
 When both shared GPU steps and speculation are available, Lily measures
-the total tokens per second across the active requests. It tries eight
-shared steps, then one speculative turn per request, targeting 12 tokens
+the total tokens per second across the active requests. A comparison
+needs room for 256 more tokens across the group, estimated from the
+shortest remaining request budget times the number of requests. Short
+groups start on shared steps. If the budget gets too short to compare
+again, Lily keeps the winning mode. For longer groups it tries eight
+shared steps, then one speculative turn per request targeting 12 tokens
 each. It chooses turns when their measured throughput exceeds that of
 shared steps by more than 3%. It checks again after about 256 more tokens
 across the requests and starts a fresh comparison when the group changes.
@@ -378,6 +382,13 @@ least 12 tokens in each request's own history and reuses proposals left
 over from speculative turns. This helps most on repetitive output.
 When there are no predictions or no room, each request takes one
 ordinary step. Short prompts and unrelated prose may see no gain.
+
+Four requests can check one prediction each in an eight-row pass when
+the model has enough scratch. The server times the tokens actually
+delivered, including the cost of rolling back rejected guesses. If deeper
+predictions fail to pay off, Lily tries one per request. If that also
+loses, it returns to ordinary steps for 16 to 64 steps before retrying.
+The single-request draft limit is unchanged.
 
 * `LILY_BATCH_VERIFY=0` disables shared verification. The scheduler
   can still compare plain shared steps with speculative turns.

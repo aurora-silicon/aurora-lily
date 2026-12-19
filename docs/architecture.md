@@ -1939,10 +1939,30 @@ The sampler follows the request's slot even when its row changes.
 The scheduler reserves one input per request and divides the spare
 rows among predictions, clipping at token limits and checkpoints. For
 example, two requests can each check one prediction in a four-row pass.
-Four requests with the same scratch take an ordinary step. An exact
-suffix match needs no drafter pass. The scheduler checks for matches
-every fourth step of a parked chain, so parking can continue through
-unpredictable text.
+Four requests need eight rows to check one prediction each. Qwen3.5/3.6
+and Gemma 4 reserve extra output and replay space when allocating sampler
+slots, before the engine budgets active sessions. They reuse the prompt
+activations. The wider limit applies only during packed verification,
+so a prompt tail still uses its original projection kernels. Gemma also
+caps the row count at each step using the longest history and available
+attention partials. Full context keeps its existing allocation.
+
+An exact suffix match needs no drafter pass. Batched requests index just
+the suffix candidates, saving 1 MiB per request in short-match tables.
+The scheduler checks for matches every fourth step of a parked chain,
+so parking can continue through unpredictable text.
+
+Each shared decode stretch measures the cost per token of at least four
+ordinary steps. A pending proposal from a speculative turn can be used
+first. For each window of four verification passes, the scheduler
+compares elapsed time with the cost of delivering the same number of
+draws at the observed ordinary rate. It counts one draw per request plus
+confirmed predictions, excluding discarded rows. A gain of at most 3%
+first limits deep blocks to one guess per run. If a window already used
+at most one guess per run, the next 16 ordinary steps can park without
+searching for matches. Repeated losses double the interval up to 64.
+A winning window resets the retry interval. The timing state is local
+to the stretch. Admissions and departures start a fresh measurement.
 
 The verifier samples from the target at each position. It samples the
 first position of every run before moving to the second, preserving
@@ -1986,6 +2006,51 @@ verification. It discards the continuation once the prefix changes. The
 next speculative turn starts from the live caches and the updated token
 history. This also applies to steps taken between chunks of another
 request's prompt.
+
+**Adaptive width measurements, 2026-12-19.** On an M4 Air running
+Linux Vulkan on AC power, `1b9010d` (identical tree to `f563ddd` after
+commit sign-offs) and the merged control `8b6c37f` ran the same
+Qwen3.5-4B Q4_K checkpoint with a maximum of four clients. Both
+release builds used 16 codegen units and LTO off. Each fresh server
+warmed up with a 15-token request. The following aggregate completion
+tokens/s include prefill and queueing. Three pairs alternated order
+(control first, candidate first, control first with one MTP draft,
+reversed with the assistant unloaded and `LILY_BATCH_VERIFY=copy`).
+There was a two-second pause between servers. A second copy-only
+comparison repeated the four-client cases with the pair order reversed
+after a break. Each row below reports the three pairs in run order.
+
+Four clients requested 49, 57, 65 and 83 tokens each on repeated lines
+of colors, then synthetic Python functions. Two clients requested 80
+and 96 tokens on the repeated lines. With MTP, four clients also sampled
+47, 38, 36 and 42 tokens on Python at temperature 0.7. All other runs
+used greedy decoding.
+
+| Mode | Clients and workload | Control runs | Candidate runs | Medians |
+| --- | --- | --- | --- | --- |
+| MTP | 4 repeated | 36.3, 36.3, 36.8 | 35.7, 39.6, 39.2 | 36.3 to 39.2 |
+| MTP | 4 Python | 28.0, 33.7, 34.7 | 36.8, 38.3, 37.8 | 33.7 to 37.8 |
+| MTP | 2 repeated | 33.5, 39.0, 38.8 | 39.0, 40.8, 40.6 | 38.8 to 40.6 |
+| MTP | 4 sampled Python | 24.9, 27.5, 28.5 | 29.8, 30.4, 31.0 | 27.5 to 30.4 |
+| Copy | 4 repeated | 38.4, 38.8, 34.9 | 43.5, 35.6, 34.8 | 38.4 to 35.6 |
+| Copy | 4 Python | 39.9, 38.1, 34.6 | 37.4, 35.1, 34.8 | 38.1 to 35.1 |
+| Copy | 2 repeated | 39.4, 35.2, 37.9 | 39.5, 37.4, 37.2 | 37.9 to 37.4 |
+| Copy repeat | 4 repeated | 46.1, 47.5, 49.3 | 46.4, 46.8, 41.0 | 47.5 to 46.4 |
+| Copy repeat | 4 Python | 49.5, 42.8, 40.0 | 47.1, 46.0, 41.1 | 42.8 to 46.0 |
+
+With MTP, short Python requests improved in all three pairs. Skipping
+solo probes kept the first three clients on shared steps until they
+finished. In a separate trace the candidate checked four predictions
+for four clients in one pass 21 times. The control never did. These
+measurements include the scheduler and memory changes together. The
+two-client delta is small relative to the spread of the runs.
+
+All greedy text matched. With the assistant unloaded the candidate
+lost two of the first three pairs on each four-client workload. Both
+builds ran faster after the break. Across all six pairs, the copy-only
+median for repeated lines fell from 42.45 to 42.25 tokens/s and for
+Python from 39.95 to 39.25. Neither workload showed a reliable gain.
+Copying with `--mtp-drafts 0` remains opt-in.
 
 **Shared verification measurements, 2026-12-19.** On the M4 Air with
 AC power, Linux Vulkan and Qwen3.5-4B Q4_K with one native MTP draft,

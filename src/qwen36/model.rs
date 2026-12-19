@@ -33,8 +33,8 @@ use crate::kernels::sample::{
 use crate::metal::{Buffer, ComputePass, MetalContext};
 use crate::tensor::{DType, Tensor};
 
-/// Rows a decode/verify GEMV step takes without chunking (and the verify
-/// scratch ceiling on 16–32 GB devices for zero extra scratch RAM).
+/// Rows a narrow GEMV step takes without chunking. Independent runs can
+/// share a wider dispatch without increasing their individual lengths.
 pub const MAX_ROWS: usize = g::GEMV_MAX_ROWS;
 
 /// Maximum chained neural MTP drafts per step (`--mtp-drafts` up to 7,
@@ -57,8 +57,8 @@ pub use crate::engine::calibration::WIDE_VERIFY_MIN_RAM as WIDE_MIN_WORKING_SET;
 /// Full-resident `>= 48 GiB` devices widen `verify_max_drafts` to
 /// [`WIDE_MAX_DRAFTS`] (`15`, 16 verify rows) so `ContextCopy` can verify wide
 /// verbatim bursts, while 16–32 GB devices and memory-limited loads keep
-/// `verify_max_drafts == draft_depth` (4 verify rows at default `mtp_drafts = 3`,
-/// allocating zero extra scratch memory).
+/// `verify_max_drafts == draft_depth` (4 solo verify rows at default
+/// `mtp_drafts = 3`). Batching reserves independent rows at slot setup.
 pub(crate) fn plan_draft_limits(
     has_mtp: bool,
     requested_drafts: usize,
@@ -986,8 +986,8 @@ pub struct Scratch {
     cat: Tensor,
     /// Maximum rows per step this scratch holds (`rows.max(verify_rows)`).
     pub(super) max_rows: usize,
-    /// Maximum decode/verify rows this scratch holds (`>= MAX_ROWS`; up to
-    /// `WIDE_MAX_DRAFTS + 1` on `>= 48 GiB` full-resident devices).
+    /// Single-session verify limit. This also decides when a prompt switches
+    /// from the decode kernels to prefill, regardless of batch capacity.
     pub(super) verify_rows: usize,
     /// Packed verification must use the same K-split reductions as the
     /// individual requests, even if their combined row count exceeds four.
@@ -1018,7 +1018,7 @@ pub struct Scratch {
     pub(super) session_samplers: Vec<SessionSampler>,
     /// U32[2]: the ping-pong slots the in-graph sampler draws into.
     pub next_token: Tensor,
-    /// U32[verify_rows]: a verify pass's draws, one a row.
+    /// One draw per activation. Its length tracks the packed verify capacity.
     pub draws: Tensor,
     /// U32[verify_rows]: tokens a verify pass feeds.
     pub spec_tokens: Tensor,
@@ -1194,6 +1194,40 @@ impl Scratch {
             dflash2_embed_f32: f(dflash2_cfg.map_or(1, |dc| dc.block_size * h))?,
             dflash2_pred_f32: f(dflash2_cfg.map_or(1, |dc| dc.block_size * h))?,
         })
+    }
+
+    /// Reserve one prediction per active request before the server measures
+    /// resident scratch. Reuse the prompt activations, growing just the head
+    /// outputs and any per-layer GDN replay inputs. The solo draft chain,
+    /// sampler distributions and prefill crossover keep their original sizes.
+    pub(super) fn reserve_batch_verify(
+        &mut self,
+        ctx: &MetalContext,
+        cfg: &Config,
+        slots: usize,
+    ) -> Result<()> {
+        let rows = (2 * slots.min(crate::engine::scheduling::DEFAULT_MAX_BATCH))
+            .min(self.max_rows);
+        if rows <= self.draws.numel() {
+            return Ok(());
+        }
+        // A single prediction per run can roll back by swapping the saved
+        // state. Longer runs also need the GDN inputs for every packed offset.
+        for input in self.replay.iter_mut().flatten() {
+            *input = GdnInputs::new(ctx, cfg, rows)?;
+        }
+        let logits = Tensor::zeros(ctx, &[rows * cfg.vocab], DType::F32)?;
+        self.logits_last = logits.view(0, &[cfg.vocab])?;
+        self.logits = logits;
+        self.hidden_norm = Tensor::zeros(ctx, &[rows * cfg.hidden], DType::F32)?;
+        self.draws = Tensor::zeros(ctx, &[rows], DType::U32)?;
+        Ok(())
+    }
+
+    /// Packed runs must use the decode reductions even when they have more
+    /// rows together than a single-session verification pass.
+    pub(super) fn gemv_limit(&self) -> usize {
+        if self.packed_verify { self.draws.numel() } else { self.verify_rows }
     }
 
     /// Stages a run's token ids (at most the scratch's rows; checked against the
@@ -1860,7 +1894,7 @@ impl Qwen36Model {
         let m = layout.len();
         let cfg = &self.cfg;
         ensure!((1..=sc.max_rows).contains(&m), "step of {m} rows");
-        ensure!(logits != Logits::All || m <= sc.verify_rows, "logits of {m} rows");
+        ensure!(logits != Logits::All || m <= sc.gemv_limit(), "logits of {m} rows");
         ensure!(layers.end <= cfg.n_layer, "layers {layers:?}");
         if layers.start == 0 {
             k::embed(ctx, pass, &self.embed, tokens, &sc.x, m)?;
@@ -2643,7 +2677,7 @@ impl Qwen36Model {
         sc: &Scratch,
     ) -> Result<()> {
         ensure!(!sets.is_empty(), "projection of 0 sets");
-        let verify_rows = sc.verify_rows;
+        let verify_rows = sc.gemv_limit();
         if m <= verify_rows {
             // The K-split Q8_0/F32 GEMVs only cover 1..=4 rows; for m > 4 over
             // weight types with 8-row single-read GEMV kernels, fall through to
@@ -2689,7 +2723,7 @@ impl Qwen36Model {
         width: usize,
         m: usize,
     ) -> Result<Option<&'s Tensor>> {
-        ProjectionRows { len: m, gemv_limit: sc.verify_rows }
+        ProjectionRows { len: m, gemv_limit: sc.gemv_limit() }
             .prepare(ctx, pass, x, width, &sc.xbf)
     }
 
@@ -3207,7 +3241,7 @@ impl Qwen36Model {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("a MoE step without the MoE scratch"))?;
         let xb = self.bf16_input(ctx, pass, sc, &sc.xn, cfg.hidden, m)?;
-        if m <= sc.verify_rows {
+        if m <= sc.gemv_limit() {
             let sets = [(&f.router, &sc.rlogits), (&f.sh_gate_inp, &sc.shg)];
             gemv_sets_chunked(ctx, pass, &sets, &sc.xn, m)?;
         } else {
@@ -3239,7 +3273,7 @@ impl Qwen36Model {
         }
         g::swiglu(ctx, pass, &sc.sfg, &sc.sfu, &sc.sfm, m * cfg.ff_shared, 0.0)?;
         pass.memory_barrier()?;
-        if m > sc.verify_rows {
+        if m > sc.gemv_limit() {
             // A prompt run: the gated shared expert, then the routed experts
             // grouped by expert on the matrix units add their sum to it.
             let xb = self.bf16_input(ctx, pass, sc, &sc.sfm, cfg.ff_shared, m)?;

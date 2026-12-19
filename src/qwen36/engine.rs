@@ -779,7 +779,9 @@ impl rows::DeviceGraph for Qwen36Model {
     ) -> Result<crate::metal::ComputePass<'c>> {
         let pass = self.begin(ctx)?;
         pass.set_label("decode rows");
-        let aux = sc.dflash2.as_ref().map(|d| (&d.aux_verify, 0, layout.len()));
+        // Each prefill chunk materializes its taps before yielding. Batches
+        // can reuse those rows even when wider than the solo verifier.
+        let aux = sc.dflash2.as_ref().map(|d| (&d.aux_prefill, 0, layout.len()));
         self.encode_rows(
             ctx,
             &pass,
@@ -800,7 +802,7 @@ impl rows::DeviceGraph for Qwen36Model {
                 ctx,
                 &pass,
                 dsc,
-                &dsc.aux_verify,
+                &dsc.aux_prefill,
                 layout.len(),
                 |i| {
                     let (st, within) = layout.state_and_offset_at(i);
@@ -832,7 +834,7 @@ impl crate::engine::Scheduling for Qwen36Model {
     }
 
     fn max_verify_batch_rows(&self, sc: &Scratch) -> usize {
-        if self.memory_limit.is_some() { 0 } else { sc.verify_rows }
+        if self.memory_limit.is_some() { 0 } else { sc.draws.numel() }
     }
 
     fn max_verify_block_drafts(&self) -> usize {
@@ -916,6 +918,9 @@ impl crate::engine::Scheduling for Qwen36Model {
         scratch: &mut Scratch,
         slots: usize,
     ) -> Result<()> {
+        if self.memory_limit.is_none() {
+            scratch.reserve_batch_verify(ctx, &self.cfg, slots)?;
+        }
         let rows = scratch.verify_rows;
         crate::engine::scheduling::resize_slots(
             &mut scratch.session_samplers,
