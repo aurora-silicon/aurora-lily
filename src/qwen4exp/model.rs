@@ -11198,7 +11198,10 @@ impl LanguageModel for Qwen4ExpModel {
                     model.spec_max_drafts =
                         options.mtp_drafts.clamp(1, df.config.max_drafts());
                     let wide_ok = model.weights.expert_cache.is_none()
-                        && crate::engine::calibration::wide_verify_ok(model.weights.memory_limit,ctx.recommended_working_set() as u64);
+                        && crate::engine::calibration::wide_verify_ok(
+                            model.weights.memory_limit,
+                            ctx.recommended_working_set() as u64
+                        );
                     model.verify_max_drafts = if wide_ok {
                         MAX_DRAFTS
                     } else {
@@ -11208,7 +11211,10 @@ impl LanguageModel for Qwen4ExpModel {
             } else if model.weights.mtp.is_some() && options.mtp_drafts > 0 {
                 model.spec_max_drafts = options.mtp_drafts.clamp(3, MAX_DRAFTS);
                 let wide_ok = model.weights.expert_cache.is_none()
-                    && crate::engine::calibration::wide_verify_ok(model.weights.memory_limit,ctx.recommended_working_set() as u64);
+                    && crate::engine::calibration::wide_verify_ok(
+                        model.weights.memory_limit,
+                        ctx.recommended_working_set() as u64
+                    );
                 model.verify_max_drafts = if wide_ok {
                     MAX_DRAFTS
                 } else {
