@@ -353,3 +353,53 @@ fn explicit_base_load_requires_copy_opt_in() {
     assert!(Policy::select(None, "", true, true).enabled);
     assert!(!Policy::select(Some(2), "0", true, true).enabled);
 }
+
+#[test]
+fn short_groups_do_not_pay_for_a_round_of_solo_probes() {
+    let mut s = BatchSpecScheduler::new(true);
+    s.next_mode(4, 4);
+    assert!(s.skip_probe(49));
+    assert!(!s.skip_probe(64));
+    s.observe_plain(32, 0.25);
+    assert!(s.skip_probe(56));
+    assert!(!s.skip_probe(100));
+    s.observe_spec(48, 0.25);
+    assert!(!s.skip_probe(10), "retain a known winner");
+    s.next_mode(2, 4);
+    assert!(s.skip_probe(96));
+    assert!(!s.skip_probe(128));
+}
+
+#[test]
+fn packed_windows_compare_delivered_tokens_and_retry_after_a_loss() {
+    let mut pace = super::verify::Pace::default();
+    // Four clients deliver 16 tokens in 160 ms. Deep verification
+    // delivers 32 in 400 ms, so first limit the depth of each run.
+    pace.plain(4, 4, 0.16);
+    for _ in 0..4 {
+        pace.packed(8, true, 0.10);
+    }
+    assert_eq!(pace.depth(3), 1);
+    assert_eq!(pace.cooldown, 0);
+    for _ in 0..4 {
+        pace.packed(4, false, 0.06);
+    }
+    assert_eq!(pace.cooldown, 16);
+    pace.plain(16, 4, 0.64);
+    assert_eq!(pace.cooldown, 0);
+    assert_eq!(pace.depth(3), 3);
+    for _ in 0..4 {
+        pace.packed(4, false, 0.06);
+    }
+    assert_eq!(pace.cooldown, 32);
+    pace.plain(32, 4, 1.28);
+    // The same pass cost now buys twice as much useful work.
+    for _ in 0..4 {
+        pace.packed(8, false, 0.06);
+    }
+    assert_eq!(pace.cooldown, 0);
+    for _ in 0..4 {
+        pace.packed(4, false, 0.06);
+    }
+    assert_eq!(pace.cooldown, 16);
+}

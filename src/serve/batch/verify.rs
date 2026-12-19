@@ -39,6 +39,68 @@ impl Policy {
     }
 }
 
+/// Compare useful draws per second within a stretch of the same requests.
+/// The first parked chain supplies a reference without a synthetic probe.
+/// Shrink deep blocks first, then let the GPU park uninterrupted for a
+/// while if even one prediction per request costs more than it saves.
+#[derive(Default)]
+pub(super) struct Pace {
+    plain_cost: f64,
+    passes: usize,
+    tokens: usize,
+    elapsed: f64,
+    deep: bool,
+    shallow: bool,
+    pub(super) cooldown: usize,
+    retry: usize,
+}
+
+impl Pace {
+    pub(super) fn plain(&mut self, steps: usize, width: usize, seconds: f64) {
+        self.cooldown = self.cooldown.saturating_sub(steps);
+        if steps >= 4 && seconds > 0. {
+            self.plain_cost = seconds / (steps * width) as f64;
+            self.reset_sample();
+        }
+    }
+
+    fn reset_sample(&mut self) {
+        self.passes = 0;
+        self.tokens = 0;
+        self.elapsed = 0.;
+        self.deep = false;
+    }
+
+    pub(super) fn depth(&self, limit: usize) -> usize {
+        if self.shallow { limit.min(1) } else { limit }
+    }
+
+    pub(super) fn packed(&mut self, tokens: usize, deep: bool, seconds: f64) {
+        if self.plain_cost == 0. {
+            return;
+        }
+        self.tokens += tokens;
+        self.passes += 1;
+        self.elapsed += seconds;
+        self.deep |= deep;
+        if self.passes < 4 {
+            return;
+        }
+        // Compare whole windows. A large block that rejected every
+        // prediction only delivered one draw per session.
+        if self.elapsed * 1.03 < self.plain_cost * self.tokens as f64 {
+            self.retry = 0;
+        } else if self.deep {
+            self.shallow = true;
+        } else {
+            self.retry = (2 * self.retry).clamp(16, 64);
+            self.cooldown = self.retry;
+            self.shallow = false;
+        }
+        self.reset_sample();
+    }
+}
+
 /// Build an index only for requests which actually overlap. Ingest any
 /// single-session tokens on the next shared step. The prompt is immutable.
 pub(super) struct History {
@@ -52,7 +114,7 @@ impl History {
     }
 
     pub(super) fn new(prompt: &[u32]) -> Self {
-        let mut copy = ContextCopy::new(true);
+        let mut copy = ContextCopy::suffix_only();
         copy.ingest(prompt);
         Self { copy, seen: 0 }
     }
@@ -116,8 +178,11 @@ impl<M: LanguageModel> Engine<M> {
         members: &[u64],
         total: usize,
         remaining: usize,
+        pace: &mut Pace,
     ) -> Result<usize> {
+        let start = Instant::now();
         let width = rows.len();
+        let depth = pace.depth(self.model.max_verify_block_drafts());
         let policy = self.batch_verify;
         let mut proposed = Vec::with_capacity(width);
         let mut spare = total - width;
@@ -131,8 +196,7 @@ impl<M: LanguageModel> Engine<M> {
             let left = left.min(row.req.decode_checkpoints.until_checkpoint(pos));
             // Lend unused rows to later requests, including the three
             // clients sharing four activation rows case.
-            let cap = allowance(spare, width - i, left)
-                .min(self.model.max_verify_block_drafts());
+            let cap = allowance(spare, width - i, left).min(depth);
             // A proposal left by a turn may already have committed the
             // pending MTP pair. Never draft that same pair from stale hidden.
             let turn = row.turn.take();
@@ -242,6 +306,14 @@ impl<M: LanguageModel> Engine<M> {
         }
         feed_inserted_rows(ctx, model, scratch, rows)?;
         take_due_checkpoints(ctx, rows)?;
+        pace.packed(
+            width + accepted,
+            proposed.iter().any(|ids| ids.len() > 1),
+            start.elapsed().as_secs_f64(),
+        );
+        if policy.trace && pace.cooldown > 0 {
+            eprintln!("packed verify resting for {} plain steps", pace.cooldown);
+        }
         Ok(longest)
     }
 }
