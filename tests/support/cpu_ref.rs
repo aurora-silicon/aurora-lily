@@ -4,6 +4,20 @@
 
 use half::bf16;
 
+/// The scalar argmax starts with (-infinity, 0) and keeps the first tie.
+#[cfg(target_os = "linux")]
+pub fn argmax_first(logits: &[f32]) -> u32 {
+    let mut best = f32::NEG_INFINITY;
+    let mut id = 0;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best {
+            best = v;
+            id = i as u32;
+        }
+    }
+    id
+}
+
 pub fn round_bf16(data: &[f32]) -> Vec<f32> {
     data.iter().map(|&v| bf16::from_f32(v).to_f32()).collect()
 }

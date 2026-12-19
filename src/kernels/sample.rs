@@ -142,6 +142,36 @@ impl SamplerScratch {
         })
     }
 
+    /// Greedy rows have no histogram updates or draft distribution reads.
+    /// Reuse idle top-k scratch for the two partial arrays. A tiny vocabulary
+    /// may leave too little room, in which case use the scalar path.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_argmax_rows(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        logits: &Tensor,
+        draws: &Tensor,
+        rows: usize,
+    ) -> Result<bool> {
+        if rows < 2
+            || rows > self.adjusted.numel().min(self.local_ids.numel()) / ARGMAX_GROUPS
+        {
+            return Ok(false);
+        }
+        super::elementwise::argmax_rows(
+            ctx,
+            pass,
+            logits,
+            &self.adjusted,
+            &self.local_ids,
+            draws,
+            rows,
+            self.vocab(),
+        )?;
+        Ok(true)
+    }
+
     /// Undoes one count of `token` (a draw that was discarded). No committed
     /// pass may touch the counts (greedy draft passes never bind them).
     pub fn uncount(&self, token: u32) {
@@ -552,6 +582,8 @@ pub fn sample_spec_f32(
 /// retain their own dispatch ordering.
 pub(crate) enum VerifyBarriers {
     AfterEachRow,
+    /// Count the draw as a dependency level in concurrent graph profiles.
+    AfterEachLevel,
     None,
 }
 
@@ -570,12 +602,33 @@ pub(crate) struct VerifySampling<'a> {
 }
 
 impl VerifySampling<'_> {
+    fn after_draw(&self, pass: &ComputePass<'_>) -> Result<()> {
+        match self.barriers {
+            VerifyBarriers::AfterEachRow => pass.memory_barrier(),
+            VerifyBarriers::AfterEachLevel => pass.level_barrier(&[self.draws]),
+            VerifyBarriers::None => Ok(()),
+        }
+    }
+
     pub fn encode(
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
         dist: impl Fn(usize) -> Result<DraftDist>,
     ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if !samples(self.params)
+            && self.sampler.try_argmax_rows(
+                ctx,
+                pass,
+                self.logits,
+                self.draws,
+                self.rows,
+            )?
+        {
+            // A folded draft may consume the draws in this same pass.
+            return self.after_draw(pass);
+        }
         let vocab = self.sampler.vocab();
         for r in 0..self.rows {
             let logits = self.logits.view(r * vocab, &[vocab])?;
@@ -597,9 +650,7 @@ impl VerifySampling<'_> {
             } else {
                 sample_f32(ctx, pass, &logits, self.sampler, self.params, step, &out)?;
             }
-            if matches!(self.barriers, VerifyBarriers::AfterEachRow) {
-                pass.memory_barrier()?;
-            }
+            self.after_draw(pass)?;
         }
         Ok(())
     }

@@ -342,6 +342,26 @@ pub(crate) fn submit<'c, M: LanguageModel, P>(
     ))
 }
 
+/// Exact argmax touches no per-request state. Only share a slot's temporary
+/// storage when the entire packed tensor has the same stride and draw rule.
+#[cfg(target_os = "linux")]
+fn greedy_scratch<'a, 'p>(
+    requests: impl Iterator<Item = (usize, &'p crate::kernels::sample::SamplingParams)>,
+    sampler_at: impl Fn(usize) -> Option<&'a SamplerScratch>,
+) -> Option<&'a SamplerScratch> {
+    let mut first: Option<&SamplerScratch> = None;
+    for (slot, params) in requests {
+        if crate::kernels::sample::samples(params) {
+            return None;
+        }
+        let sampler = sampler_at(slot)?;
+        if first.get_or_insert(sampler).vocab() != sampler.vocab() {
+            return None;
+        }
+    }
+    first
+}
+
 /// Use each request's persistent sampler even if its packed row changed.
 /// The graph chooses the draw buffer and owns any following barrier.
 pub(crate) fn sample<'a, S>(
@@ -352,6 +372,13 @@ pub(crate) fn sample<'a, S>(
     draws: &Tensor,
     sampler_at: impl Fn(usize) -> Option<&'a SamplerScratch>,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(sampler) =
+        greedy_scratch(rows.iter().map(|row| (row.slot, row.draw.params)), &sampler_at)
+        && sampler.try_argmax_rows(ctx, pass, logits, draws, rows.len())?
+    {
+        return Ok(());
+    }
     for (r, row) in rows.iter().enumerate() {
         let sampler = sampler_at(row.slot)
             .ok_or_else(|| anyhow::anyhow!("missing batch sampler {}", row.slot))?;
@@ -416,6 +443,16 @@ pub(crate) fn verify<M: DeviceGraph>(
     let io = sc.buffers();
     io.tokens.view(0, &[n])?.write_bytes(bytemuck::cast_slice(&ids))?;
     let pass = model.encode_batch(ctx, sc, Layout::Blocks(blocks), io.tokens)?;
+    #[cfg(target_os = "linux")]
+    if let Some(sampler) =
+        greedy_scratch(blocks.iter().map(|b| (b.row.slot, b.row.draw.params)), |slot| {
+            sc.sampler_at(slot)
+        })
+        && sampler.try_argmax_rows(ctx, &pass, io.logits, io.draws, n)?
+    {
+        pass.commit_wait()?;
+        return io.draws.view(0, &[n])?.to_u32();
+    }
     for local in 0..=depth {
         let mut offset = 0;
         for b in blocks.iter() {

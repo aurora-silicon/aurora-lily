@@ -860,6 +860,22 @@ all `m` rows with the trunk's draws (the rows past `a` compute values that
 later rows overwrite before anything valid reads them) and chains further
 drafts from its own residual.
 
+**Greedy target rows can run together.** On Vulkan the shared verifier
+reduces all logits rows in two dispatches when no draw uses penalties or
+sampling. Packed batches can share this path when every slot also has the
+same vocabulary stride. The partials reuse idle sampler storage. A tie
+selects the lowest token ID, and a row containing only NaNs and negative
+infinity returns zero. Graphs that feed the result to another head retain
+the final draw barrier.
+
+**Drafting near the output limit.** Greedy generation skips follow-up
+proposals when only one draw remains. Qwen4 also shortens neural chains
+where verification keeps the same arithmetic at every shorter width.
+It reserves one draw for the current pending token and one more when
+queueing the next chain, then checks the limit again after acceptance.
+Long suffix copies keep their own width limit. Sampling and penalties keep
+the original proposal schedule so seeded draws keep their RNG positions.
+
 **Drafts follow the request's sampler.** Under greedy decoding the head
 proposes with argmax and a verify row confirms its draft when the trunk's
 argmax equals it. Under sampling the head draws each proposal from its own
