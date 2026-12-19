@@ -5184,14 +5184,17 @@ pub(crate) fn moe_down_rows(
     k_exp: usize,
     h: usize,
 ) -> Result<()> {
-    let p = ctx.pipeline(moe_down_sum_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
-    let (gx, tg) = if w.ty == GgmlType::Nvfp4 && k_exp == 8 {
-        (h.div_ceil(4), 64)
-    } else if matches!(w.ty, GgmlType::Q8_0 | GgmlType::Nvfp4 | GgmlType::Q2_0) {
-        (h.div_ceil(8), 128)
+    let (name, gx, tg) = if w.ty == GgmlType::Nvfp4 && k_exp == 8 {
+        ("inkling2_moe_down_sum8_nvfp4", h.div_ceil(4), 64)
     } else {
-        (h.div_ceil(8), 256)
+        let tg = if matches!(w.ty, GgmlType::Q8_0 | GgmlType::Nvfp4 | GgmlType::Q2_0) {
+            128
+        } else {
+            256
+        };
+        (moe_down_sum_name(w.ty)?, h.div_ceil(8), tg)
     };
+    let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     let scale_mode = match (exp_scale.is_some(), per_rk_scale) {
         (false, _) => 0,
         (true, false) => 1,
