@@ -134,8 +134,10 @@ fn glimmer_mixed_projections_match_individual_dispatches() -> Result<()> {
         let mut weights = Vec::new();
         for (i, ty) in types.into_iter().enumerate() {
             let rows = 64 * (i + 1);
-            // Repeated bytes give finite scales and nonzero codes in all five formats.
-            let bytes = vec![0x31 + i as u8; ty.row_bytes(cols)? * rows];
+            // A BF16 value of 0x3232 rounds to zero in FP16 prompt kernels.
+            // Keep both BF16 weights and quantized scales in the normal range.
+            let byte = if ty == Bf16 { 0x3c } else { 0x25 + i as u8 };
+            let bytes = vec![byte; ty.row_bytes(cols)? * rows];
             weights.push(QWeight::from_bytes(&ctx, &bytes, ty, cols, rows)?);
         }
         for m in [1, 6, VERIFY - 1, VERIFY + 1] {
@@ -151,10 +153,11 @@ fn glimmer_mixed_projections_match_individual_dispatches() -> Result<()> {
                 graph::project(&ctx, &p, &xb, &x, &[(w, y)], m)?;
             }
             p.commit_wait()?;
-            for (y, reference) in ys.iter().zip(&refs) {
+            for ((y, reference), ty) in ys.iter().zip(&refs).zip(types) {
                 let got = y.to_f32()?;
-                assert!(got.iter().any(|&v| v != 0.));
-                assert_eq!(got, reference.to_f32()?, "{types:?} at {m} rows");
+                assert!(got.iter().all(|v| v.is_finite()), "{ty:?} at {m} rows");
+                assert!(got.iter().any(|&v| v != 0.), "{ty:?} at {m} rows");
+                assert_eq!(got, reference.to_f32()?, "{ty:?} at {m} rows");
             }
         }
     }
