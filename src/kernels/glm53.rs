@@ -2703,96 +2703,132 @@ pub fn dsa_attend(
     s: usize,
     scale: f32,
 ) -> Result<()> {
-    check_f32(&[qk_low, scores, denom, lat, partial])?;
-    ensure!(scores.numel() >= m * 64 * s, "scores of {}", scores.numel());
-    let (pos0, sel, has_sel, n_sel) = match rows {
-        Rows::Causal { pos0 } => {
-            ensure!(pos0 + m <= s, "causal rows past the scores' width {s}");
-            (pos0, qk_low, 0usize, 0usize)
+    let run = DsaRun { qk_low, cache, rows, scores, denom, lat, partial, s };
+    dsa_group(ctx, pass, std::iter::once(run), m, scale)
+}
+
+/// The cache and disjoint scratch for a single causal chain. Each run
+/// keeps its own score width so the chunking and sums match solo decode.
+#[derive(Clone, Copy)]
+pub(crate) struct DsaRun<'a> {
+    pub qk_low: &'a Tensor,
+    pub cache: &'a Tensor,
+    pub rows: Rows<'a>,
+    pub scores: &'a Tensor,
+    pub denom: &'a Tensor,
+    pub lat: &'a Tensor,
+    pub partial: &'a Tensor,
+    pub s: usize,
+}
+
+impl DsaRun<'_> {
+    /// Split into chunks of at least eight steps of 32 when the partials fit.
+    fn chunks(&self, m: usize) -> usize {
+        if m * DSA_LORA_CHUNKS * 64 * 512 <= self.partial.numel() {
+            (self.s.div_ceil(32) / 8).clamp(1, DSA_LORA_CHUNKS)
+        } else {
+            1
         }
-        Rows::Selected { sel, count } => {
-            ensure!(count <= s && sel.numel() >= m * s, "selection");
-            (0, sel, 1, count)
-        }
-    };
-    ensure!(s <= DSA_MAX_SLOTS, "attention over {s} slots");
-    // Prompt runs on the matrix units (glm53_dsa.comp); decode rows on the
-    // SIMT kernels.
+    }
+}
+
+/// Advance independent runs of `m` tokens together at each dependency
+/// level. A prompt or verifier uses one run, a decode batch uses m=1.
+pub(crate) fn dsa_group<'a>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    runs: impl Iterator<Item = DsaRun<'a>> + Clone,
+    m: usize,
+    scale: f32,
+) -> Result<()> {
     // LILY_GLM53_DSA_F32=1 keeps prompt runs on the SIMT kernels (A/B of
     // the matrix route's precision).
     static F32_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let f32_only =
         *F32_ONLY.get_or_init(|| std::env::var_os("LILY_GLM53_DSA_F32").is_some());
     let mu = m > GEMV_MAX_ROWS && !f32_only;
-    dsa_scores(ctx, pass, qk_low, cache, rows, scores, m, s, scale, mu)?;
+    for r in runs.clone() {
+        check_f32(&[r.denom, r.lat, r.partial])?;
+        dsa_scores(ctx, pass, r.qk_low, r.cache, r.rows, r.scores, m, r.s, scale, mu)?;
+    }
     pass.memory_barrier()?;
     let softmax = ctx.pipeline("glm53_dsa_softmax", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &softmax,
-        &[scores.binding(), denom.binding()],
-        &[&u32_bytes(s)],
-        Grid::Threadgroups { groups: (64, m, 1), threadgroup: (256, 1, 1) },
-    )?;
-    pass.memory_barrier()?;
-    if mu {
-        let lora = ctx.pipeline("glm53_dsa_lora_mu", SOURCE, MslVersion::V3_1)?;
-        return pass.dispatch_at(
-            &lora,
-            &[
-                scores.binding(),
-                denom.binding(),
-                cache.binding(),
-                sel.binding(),
-                lat.binding(),
-            ],
-            &[&u32_bytes(s), &u32_bytes(pos0), &u32_bytes(has_sel), &u32_bytes(n_sel)],
-            Grid::Threadgroups { groups: (8, m, 1), threadgroup: (128, 1, 1) },
-        );
+    for r in runs.clone() {
+        pass.dispatch_at(
+            &softmax,
+            &[r.scores.binding(), r.denom.binding()],
+            &[&u32_bytes(r.s)],
+            Grid::Threadgroups { groups: (64, m, 1), threadgroup: (256, 1, 1) },
+        )?;
     }
-    // Slots split into chunks of at least 8 steps of 32 (at most
-    // DSA_LORA_CHUNKS) when the rows are few enough for the partials.
-    let steps = s.div_ceil(32);
-    let chunks = if m * DSA_LORA_CHUNKS * 64 * 512 <= partial.numel() {
-        (steps / 8).clamp(1, DSA_LORA_CHUNKS)
-    } else {
-        1
-    };
-    let chunk = steps.div_ceil(chunks) * 32;
-    let lora = ctx.pipeline("glm53_dsa_lora", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &lora,
-        &[
-            scores.binding(),
-            denom.binding(),
-            cache.binding(),
+    pass.memory_barrier()?;
+    let name = if mu { "glm53_dsa_lora_mu" } else { "glm53_dsa_lora" };
+    let lora = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    let mut reduce_any = false;
+    for r in runs.clone() {
+        let (pos0, sel, has_sel, n_sel) = match r.rows {
+            Rows::Causal { pos0 } => (pos0, r.qk_low, 0usize, 0usize),
+            Rows::Selected { sel, count } => (0, sel, 1, count),
+        };
+        let args = [
+            r.scores.binding(),
+            r.denom.binding(),
+            r.cache.binding(),
             sel.binding(),
-            lat.binding(),
-            partial.binding(),
-        ],
-        &[
-            &u32_bytes(s),
-            &u32_bytes(pos0),
-            &u32_bytes(has_sel),
-            &u32_bytes(n_sel),
-            &u32_bytes(chunks),
-            &u32_bytes(chunk),
-        ],
-        Grid::Threadgroups { groups: (4, 8, m * chunks), threadgroup: (256, 1, 1) },
-    )?;
-    if chunks == 1 {
+            r.lat.binding(),
+            r.partial.binding(),
+        ];
+        if mu {
+            pass.dispatch_at(
+                &lora,
+                &args[..5],
+                &[
+                    &u32_bytes(r.s),
+                    &u32_bytes(pos0),
+                    &u32_bytes(has_sel),
+                    &u32_bytes(n_sel),
+                ],
+                Grid::Threadgroups { groups: (8, m, 1), threadgroup: (128, 1, 1) },
+            )?;
+            continue;
+        }
+        let chunks = r.chunks(m);
+        reduce_any |= chunks > 1;
+        let chunk = r.s.div_ceil(32).div_ceil(chunks) * 32;
+        pass.dispatch_at(
+            &lora,
+            &args,
+            &[
+                &u32_bytes(r.s),
+                &u32_bytes(pos0),
+                &u32_bytes(has_sel),
+                &u32_bytes(n_sel),
+                &u32_bytes(chunks),
+                &u32_bytes(chunk),
+            ],
+            Grid::Threadgroups { groups: (4, 8, m * chunks), threadgroup: (256, 1, 1) },
+        )?;
+    }
+    if !reduce_any {
         return Ok(());
     }
     pass.memory_barrier()?;
     let reduce = ctx.pipeline("glm53_dsa_lora_reduce", SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &reduce,
-        &[partial.binding(), denom.binding(), lat.binding()],
-        &[&u32_bytes(chunks)],
-        Grid::Threadgroups {
-            groups: (64 * 512 / 4 / 256, m, 1),
-            threadgroup: (256, 1, 1),
-        },
-    )
+    for r in runs {
+        let chunks = r.chunks(m);
+        if chunks > 1 {
+            pass.dispatch_at(
+                &reduce,
+                &[r.partial.binding(), r.denom.binding(), r.lat.binding()],
+                &[&u32_bytes(chunks)],
+                Grid::Threadgroups {
+                    groups: (64 * 512 / 4 / 256, m, 1),
+                    threadgroup: (256, 1, 1),
+                },
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// The pooled indexer's tensors of one layer.

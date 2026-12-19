@@ -220,7 +220,12 @@ and `lily` HTTP serving (`--mtp-drafts 0`):
 
 Resident models without a drafter or memory limit batch up to four
 requests during decode. Each request has its own KV cache and last
-hidden state. Use `--mtp-drafts 0` to leave the companion unloaded
+hidden state. Attention rotates and stores the rows together, then
+splits the keys into disjoint regions of the existing partial buffer.
+Adjacent rows with the same chunk count share a combine dispatch.
+`grouped_gemma_attention_matches_serial` checks the resulting heads and
+int8 projection inputs for unequal histories and wrapped sliding windows.
+Use `--mtp-drafts 0` to leave the companion unloaded
 or `--max-batch 1` to serve one request at a time.
 
 Metal kernels and video input remain unsupported.

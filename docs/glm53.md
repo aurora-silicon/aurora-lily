@@ -173,6 +173,15 @@ four requests together. Each request keeps its own cache and sampler.
 Use `--max-batch 1` for serial service. Loads with MTP, DFlash2 or a
 memory limit serve one request at a time. See [batching](server.md#batching).
 
+During batched decode the pooled indexer runs only for sessions past
+2,051 tokens. All sessions share the barriers between attention stages.
+Each uses a disjoint view of the existing scratch and its own score width,
+so a short session keeps the same chunk boundaries as in solo decode.
+`grouped_dsa_matches_serial_across_sparse_boundary` compares all output
+bits on synthetic caches at 73, 2,051, 2,052 and 4,099 tokens. The ignored
+`grouped_dsa_timing` test measures the indexer and attention stages with
+both dispatch orders.
+
 ## Not implemented
 
 Vision and Metal kernels.

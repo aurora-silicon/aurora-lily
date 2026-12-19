@@ -1310,3 +1310,115 @@ fn fork_uses_checkpoint_rings_and_keeps_the_hybrid_validity_flag() {
     }
     assert!(!dst.hybrid.as_ref().unwrap().mtp_valid());
 }
+
+/// Exercise both sides of the last dense token, two different pool
+/// capacities and a short row that needs no chunk reduction.
+#[test]
+fn grouped_dsa_matches_serial_across_sparse_boundary() -> Result<()> {
+    dsa_sessions(false)
+}
+
+/// Compare identical dispatches grouped by dependency level and grouped
+/// by session. Timings include the pass submission and wait, after encode.
+#[test]
+#[ignore = "timing only"]
+fn grouped_dsa_timing() -> Result<()> {
+    dsa_sessions(true)
+}
+
+fn dsa_sessions(timing: bool) -> Result<()> {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    let ctx = MetalContext::new()?;
+    let mut cfg = Config::glm53_flash();
+    cfg.n_layer = 2;
+    cfg.kinds = vec![LayerKind::Kda, LayerKind::Dsa];
+    cfg.kda_heads = 1;
+    let limit = cfg.indexer_selected_limit();
+    let lengths = [limit + 1, 73, limit, 4099];
+    let packed = DsaScratch::new(&ctx, &cfg, lengths.len())?;
+    let mut rng = StdRng::seed_from_u64(135);
+    for t in [&packed.qk_low, &packed.iq, &packed.iw] {
+        let v: Vec<f32> = (0..t.numel()).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        t.write_bytes(bytemuck::cast_slice(&v))?;
+    }
+    let mut rows = Vec::new();
+    let mut states = Vec::new();
+    for (i, len) in lengths.into_iter().enumerate() {
+        let mut st = Glm53State::new(&ctx, &cfg, len + i * 16)?;
+        st.pos = len - 1;
+        let LayerState::Dsa { latent, pooled, .. } = &st.layers[1] else {
+            unreachable!()
+        };
+        for t in [latent, pooled] {
+            let v: Vec<_> = (0..t.numel())
+                .map(|_| half::f16::from_f32(rng.gen_range(-1.0..1.0)))
+                .collect();
+            t.write_bytes(bytemuck::cast_slice(&v))?;
+        }
+        rows.push(packed.row(&cfg, i)?);
+        states.push(st);
+    }
+    let run = |grouped: bool, repeats: usize| -> Result<f64> {
+        let pass = ctx.begin_concurrent()?;
+        for _ in 0..repeats {
+            if grouped {
+                DsaScratch::sessions(&ctx, &pass, &cfg, 1, &rows, states.iter())?;
+            } else {
+                for (st, r) in states.iter().zip(&rows) {
+                    let LayerState::Dsa { latent, pooled, .. } = &st.layers[1] else {
+                        unreachable!()
+                    };
+                    let selected = if st.pos + 1 > limit {
+                        r.score_pools(&ctx, &pass, &cfg, st, pooled, 1)?;
+                        pass.memory_barrier()?;
+                        r.select(&ctx, &pass, &cfg, st, 1)?
+                    } else {
+                        Rows::Causal { pos0: st.pos }
+                    };
+                    pass.memory_barrier()?;
+                    k::dsa_attend(
+                        &ctx,
+                        &pass,
+                        &r.qk_low,
+                        latent,
+                        selected,
+                        &r.scores,
+                        &r.denom,
+                        &r.lat,
+                        &r.partial,
+                        1,
+                        (st.pos + 1).min(limit).next_multiple_of(8),
+                        1.0 / (cfg.key_dim as f32).sqrt(),
+                    )?;
+                    pass.memory_barrier()?;
+                }
+            }
+        }
+        let t = std::time::Instant::now();
+        pass.commit_wait()?;
+        Ok(t.elapsed().as_secs_f64() * 1e6 / repeats as f64)
+    };
+    run(false, 1)?;
+    let outputs = [&packed.lat, &packed.sel, &packed.sel_count, &packed.denom];
+    let expected = outputs.map(|t| t.raw_bytes().to_vec());
+    assert!(packed.lat.to_f32()?.iter().all(|x| x.is_finite()));
+    assert_eq!(packed.sel_count.to_u32()?, [2048, 0, 0, 2051]);
+    for t in outputs.into_iter().chain([&packed.scores, &packed.partial]) {
+        t.zero_fill();
+    }
+    run(true, 1)?;
+    for (i, (t, bytes)) in outputs.iter().zip(expected).enumerate() {
+        assert!(t.raw_bytes() == bytes, "different DSA result in tensor {i}");
+    }
+    if timing {
+        for i in 0..6 {
+            for grouped in [i % 2 == 1, i % 2 == 0] {
+                println!(
+                    "DSA {lengths:?}, grouped={grouped}: {:.1} us",
+                    run(grouped, 12)?
+                );
+            }
+        }
+    }
+    Ok(())
+}

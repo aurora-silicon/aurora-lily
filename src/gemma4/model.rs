@@ -1487,10 +1487,9 @@ impl Gemma4Model {
         // A non-causal image span must populate all keys before any query.
         // Ordinary causal prompts store and attend one ring-safe turn at
         // a time. Each independent request gets its own source layer.
-        let turn = if m > sc.verify_rows { ATTN_ROWS } else { m };
-        for (run, within) in layout.chunks(turn) {
-            let c = &run.state.layers[kv_il];
-            let a = AttnShape {
+        let shape = |row| {
+            let c = &layout.state_at(row).layers[kv_il];
+            AttnShape {
                 head_dim: d,
                 heads: cfg.n_head,
                 kv_heads: cfg.n_head_kv[il],
@@ -1500,13 +1499,18 @@ impl Gemma4Model {
                 v_cache: &c.v,
                 k_rot: cfg.k_rot[il],
                 k_norm,
-            };
+            }
+        };
+        let sessions = matches!(layout, Layout::Sessions(_));
+        let turn = if m > sc.verify_rows { ATTN_ROWS } else { m };
+        for (run, within) in layout.chunks(turn) {
+            let a = shape(run.offset);
+            let c = &run.state.layers[kv_il];
             let layer_k_max = if c.swa { non_causal_k_max } else { 0 };
             let pos = run.state.pos + within;
             let off = run.offset;
             let n = run.len;
             let qo = sc.qo.view(off * qw, &[n * qw])?;
-            let heads = sc.heads.view(off * qw, &[n * qw])?;
             if cfg.has_kv(il) {
                 if layer_k_max == 0 || within == 0 {
                     let count = if layer_k_max == 0 { n } else { m };
@@ -1535,13 +1539,14 @@ impl Gemma4Model {
                         cfg.rope_base_of(il),
                         eps,
                     )?;
-                    pass.memory_barrier()?;
+                    if !sessions {
+                        pass.memory_barrier()?;
+                    }
                 }
             } else if within == 0 {
                 // Shared KV layers only rotate queries. A prompt can rotate
                 // all of them in a single dispatch before the attention turns.
-                let count =
-                    if matches!(layout, Layout::Sequence { .. }) { m } else { 1 };
+                let count = if sessions { 1 } else { m };
                 g4::qkv_queries_batch(
                     ctx,
                     pass,
@@ -1555,7 +1560,9 @@ impl Gemma4Model {
                     cfg.rope_base_of(il),
                     eps,
                 )?;
-                pass.memory_barrier()?;
+                if !sessions {
+                    pass.memory_barrier()?;
+                }
             }
             ensure!(
                 n > sc.verify_rows
@@ -1563,19 +1570,10 @@ impl Gemma4Model {
                 "attention past the scratch's {} chunks",
                 sc.chunks
             );
-            // The output projection consumes packed Q8 codes and block
-            // scales, even when attention produced them one row at a time.
-            let codes;
-            let scales;
-            let q8_out = if let Some((x, ds)) = q8
-                && off != 0
-            {
-                codes = x.view(off * qw, &[n * qw])?;
-                scales = ds.view(off * qw / 16, &[n * qw / 16])?;
-                Some((&codes, &scales))
-            } else {
-                q8
-            };
+            if sessions {
+                continue;
+            }
+            let heads = sc.heads.view(off * qw, &[n * qw])?;
             g4::attention_q8x_kmax(
                 ctx,
                 pass,
@@ -1586,8 +1584,23 @@ impl Gemma4Model {
                 pos,
                 n,
                 sc.verify_rows,
-                q8_out,
+                q8,
                 layer_k_max,
+            )?;
+            pass.memory_barrier()?;
+        }
+        if sessions {
+            // Every row wrote a separate cache and query. No session can
+            // consume another's K/V, so one barrier covers all the stores.
+            pass.memory_barrier()?;
+            g4::attention_sessions(
+                ctx,
+                pass,
+                (0..m).map(|i| (shape(i), layout.state_at(i).pos)),
+                &sc.qo,
+                &sc.partial,
+                &sc.heads,
+                q8,
             )?;
             pass.memory_barrier()?;
         }

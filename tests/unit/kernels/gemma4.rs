@@ -2503,3 +2503,136 @@ fn f16_mid_saturates_and_keeps_the_f32_mid() {
         }
     }
 }
+
+/// Adjacent sessions share a combine only when their chunk counts agree.
+/// Check group boundaries, the local ring wrap and packed int8 offsets.
+#[test]
+fn grouped_gemma_attention_matches_serial() -> Result<()> {
+    grouped_gemma_attention(false)
+}
+
+#[test]
+#[ignore = "timing only"]
+fn grouped_gemma_attention_timing() -> Result<()> {
+    grouped_gemma_attention(true)
+}
+
+fn grouped_gemma_attention(timing: bool) -> Result<()> {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(5245);
+    let (heads, kv_heads) = (16, 2);
+    for (d, window, positions) in
+        [(256, 512, [12, 255, 911, 2100]), (512, 0, [255, 256, 511, 512])]
+    {
+        let count = positions.len();
+        let k_rot = if window == 0 { d / 8 } else { d / 2 };
+        let width = heads * d;
+        let q = tensor(&ctx, &f32s(&mut rng, count * width, -0.2, 0.2));
+        let norm = tensor(&ctx, &f32s(&mut rng, d, 0.5, 1.5));
+        let mut cache = |n| -> Result<Tensor> {
+            let x: Vec<_> =
+                f32s(&mut rng, n, -1.0, 1.0).into_iter().map(f16::from_f32).collect();
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&x), &[n], DType::F16)
+        };
+        let mut caches = Vec::new();
+        for pos in positions {
+            let ring = if window == 0 { pos + 1 } else { window + 16 };
+            caches.push((
+                ring,
+                cache(ring * kv_heads * k_rot * 2)?,
+                cache(ring * kv_heads * d)?,
+            ));
+        }
+        let runs = caches.iter().zip(positions).map(|((ring, k, v), pos)| {
+            (
+                AttnShape {
+                    head_dim: d,
+                    heads,
+                    kv_heads,
+                    ring: *ring,
+                    window,
+                    k_cache: k,
+                    v_cache: v,
+                    k_rot,
+                    k_norm: &norm,
+                },
+                pos,
+            )
+        });
+        let len = runs
+            .clone()
+            .map(|(a, pos)| attn_partial_len(1, heads, d, attn_chunks(&a, pos, 1)))
+            .sum();
+        let part = zeros(&ctx, len);
+        let out = zeros(&ctx, count * width);
+        let codes = Tensor::zeros(&ctx, &[count * width], DType::I8)?;
+        let scales = zeros(&ctx, count * width / 16);
+        let run = |grouped: bool, quant: bool, repeats: usize| -> Result<f64> {
+            let pass = ctx.begin_concurrent()?;
+            for _ in 0..repeats {
+                if grouped {
+                    attention_sessions(
+                        &ctx,
+                        &pass,
+                        runs.clone(),
+                        &q,
+                        &part,
+                        &out,
+                        quant.then_some((&codes, &scales)),
+                    )?;
+                    pass.memory_barrier()?;
+                } else {
+                    for (i, (a, pos)) in runs.clone().enumerate() {
+                        let row = |x: &Tensor, n| x.view(i * n, &[n]);
+                        attention_q8x(
+                            &ctx,
+                            &pass,
+                            &a,
+                            &row(&q, width)?,
+                            &part,
+                            &row(&out, width)?,
+                            pos,
+                            1,
+                            4,
+                            quant.then_some((
+                                &row(&codes, width)?,
+                                &row(&scales, width / 16)?,
+                            )),
+                        )?;
+                        pass.memory_barrier()?;
+                    }
+                }
+            }
+            let t = std::time::Instant::now();
+            pass.commit_wait()?;
+            Ok(t.elapsed().as_secs_f64() * 1e6 / repeats as f64)
+        };
+        for quant in [false, true] {
+            run(false, quant, 1)?;
+            let outputs = [&out, &codes, &scales];
+            let expected = outputs.map(|t| t.raw_bytes().to_vec());
+            assert!(out.to_f32()?.iter().all(|x| x.is_finite()));
+            for t in outputs.into_iter().chain([&part]) {
+                t.zero_fill();
+            }
+            run(true, quant, 1)?;
+            for (i, (t, bytes)) in outputs.iter().zip(expected).enumerate() {
+                assert!(
+                    t.raw_bytes() == bytes,
+                    "different d={d} quant={quant} tensor {i}"
+                );
+            }
+        }
+        if timing {
+            for i in 0..6 {
+                for grouped in [i % 2 == 1, i % 2 == 0] {
+                    println!(
+                        "Gemma d={d} {positions:?}, grouped={grouped}: {:.1} us",
+                        run(grouped, true, 24)?
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
