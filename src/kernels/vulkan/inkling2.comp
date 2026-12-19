@@ -2917,37 +2917,42 @@ void main() {
     const uint KK = arg_u32(13);
     const uint row_bytes = arg_u32(14);
     const uint has_scale = arg_u32(16);
-    // Half-subgroup per output row: 2 subgroups (64 threads/WG) -> 4 rows/WG
-    // (2x grid occupancy: 576 WGs at H=2304, 2 lanes/expert x 18/2 = 9.0 exact 64-elem blocks).
-    const uint half_sg = gl_SubgroupInvocationID >> 4u;
+    // A half-subgroup handles two channels. Both use the same route
+    // and activations, with two lanes per expert for the even and odd
+    // blocks. Keep each lane separate until after weighting.
     const uint local16 = gl_SubgroupInvocationID & 15u;
-    const uint n = gl_WorkGroupID.y * 4u + gl_SubgroupID * 2u + half_sg;
+    const uint n = gl_WorkGroupID.y * 8u + gl_SubgroupID * 4u
+                 + (gl_SubgroupInvocationID >> 4u) * 2u;
     const uint k = local16 >> 1u;
     const uint lane_t = local16 & 1u;
     const uint n_blks64 = KK >> 6u;
-    float acc = 0.0;
+    vec2 acc = vec2(0.0);
     if (n < H) {
-        // Fetch the routing pair directly. Only four output channels
-        // share it in this workgroup, so staging it costs a barrier.
         const uint rk = r * 8u + k;
         const uint e = U32(arg(2)).v[rk];
         float wk = F32(arg(3)).v[rk];
         if (has_scale == 2u) wk *= F32(arg(4)).v[rk];
         else if (has_scale != 0u) wk *= F32(arg(4)).v[e];
-        const uint64_t w_row = arg(1) + (uint64_t(e) * uint64_t(H) + uint64_t(n)) * uint64_t(row_bytes);
-        const uint64_t x_row = arg(0) + uint64_t(r * 8u + k) * uint64_t(KK) * 4u;
-        float kacc = 0.0;
+        const uint64_t w0 = arg(1) + (uint64_t(e) * H + n) * row_bytes;
+        // Repeat the last live row for odd H so both lanes always read in bounds.
+        const uint64_t w1 = n + 1u < H ? w0 + row_bytes : w0;
+        const uint64_t x_row = arg(0) + uint64_t(rk) * KK * 4u;
+        float k0 = 0.0, k1 = 0.0;
         for (uint b = lane_t; b < n_blks64; b += 2u) {
-            i2_nvfp4_dot64_single(w_row + uint64_t(b) * 36u, x_row + uint64_t(b) * 256u, kacc);
+            const uint64_t wb = uint64_t(b) * 36u;
+            const uint64_t xb = x_row + uint64_t(b) * 256u;
+            i2_nvfp4_dot64_single(w0 + wb, xb, k0);
+            i2_nvfp4_dot64_single(w1 + wb, xb, k1);
         }
-        acc = wk * kacc;
+        acc = wk * vec2(k0, k1);
     }
     acc += subgroupShuffleXor(acc, 8u);
     acc += subgroupShuffleXor(acc, 4u);
     acc += subgroupShuffleXor(acc, 2u);
     acc += subgroupShuffleXor(acc, 1u);
     if (local16 == 0u && n < H) {
-        ds_store_out(r, n, H, acc);
+        ds_store_out(r, n, H, acc.x);
+        if (n + 1u < H) ds_store_out(r, n + 1u, H, acc.y);
     }
 }
 #elif defined(KERNEL_inkling2_moe_down_sum_q8_0) || defined(KERNEL_inkling2_moe_down_sum_nvfp4) || \

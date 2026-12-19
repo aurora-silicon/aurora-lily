@@ -5185,7 +5185,7 @@ pub(crate) fn moe_down_rows(
     h: usize,
 ) -> Result<()> {
     let (name, gx, tg) = if w.ty == GgmlType::Nvfp4 && k_exp == 8 {
-        ("inkling2_moe_down_sum8_nvfp4", h.div_ceil(4), 64)
+        ("inkling2_moe_down_sum8_nvfp4", h.div_ceil(8), 64)
     } else {
         let tg = if matches!(w.ty, GgmlType::Q8_0 | GgmlType::Nvfp4 | GgmlType::Q2_0) {
             128
