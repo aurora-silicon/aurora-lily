@@ -238,7 +238,7 @@ also passed the serial comparison for logits, draws and penalty counts.
 
 #### Batched expert projections on Vulkan (2026-12-19)
 
-In `de8126d`, resident NVFP4 and Q8_0 layers can share gate and up
+In `20581d5`, resident NVFP4 and Q8_0 layers can share gate and up
 weights across requests routed to the same expert. The fused down
 projection interleaves sessions over the same output channels in one
 dispatch. It weights each lane before summing across experts and updates
@@ -256,36 +256,53 @@ The last column is the median of the four paired percentage changes.
 
 | Chip | Visits | Rows | Control | Batched projections | Paired change |
 |---|---:|---:|---:|---:|---:|
-| M1 | 48 | 1 | 11.15 (11.14–11.19) | 11.26 (11.24–11.27) | +0.9% |
-| M1 | 48 | 2 | 14.42 (14.40–14.43) | 19.11 (19.07–19.17) | +32.5% |
-| M1 | 48 | 4 | 16.66 (16.62–16.70) | 28.79 (28.75–28.89) | +72.9% |
-| M4 | 48 | 1 | 18.76 (18.51–19.15) | 19.36 (18.81–19.47) | +1.8% |
-| M4 | 48 | 2 | 26.93 (24.05–27.23) | 33.36 (29.95–33.65) | +23.9% |
-| M4 | 48 | 4 | 26.07 (23.17–26.32) | 48.07 (35.49–48.32) | +83.4% |
-| M1 | 6 | 1 | 78.55 (78.26–78.84) | 82.72 (82.28–83.14) | +5.3% |
-| M1 | 6 | 2 | 111.23 (110.93–111.53) | 131.99 (131.73–132.32) | +18.7% |
-| M1 | 6 | 4 | 131.97 (131.70–132.52) | 187.84 (187.71–187.99) | +42.3% |
-| M4 | 6 | 1 | 147.05 (146.58–147.81) | 148.28 (146.45–148.78) | +0.7% |
-| M4 | 6 | 2 | 207.54 (206.35–210.76) | 240.62 (240.05–240.94) | +16.0% |
-| M4 | 6 | 4 | 262.01 (257.87–262.92) | 339.18 (335.35–339.75) | +29.3% |
+| M1 | 48 | 1 | 11.10 (11.08–11.12) | 11.24 (11.22–11.24) | +1.3% |
+| M1 | 48 | 2 | 14.38 (14.34–14.40) | 19.02 (18.96–19.19) | +32.4% |
+| M1 | 48 | 4 | 16.62 (16.57–16.63) | 28.56 (28.52–28.65) | +72.1% |
+| M4 | 48 | 1 | 19.08 (18.83–19.24) | 19.00 (18.94–19.33) | +0.2% |
+| M4 | 48 | 2 | 27.15 (27.04–27.25) | 33.22 (33.00–33.56) | +22.2% |
+| M4 | 48 | 4 | 26.11 (26.09–26.22) | 48.02 (47.90–48.38) | +84.0% |
+| M1 | 6 | 1 | 78.55 (78.07–78.83) | 82.82 (82.72–82.93) | +5.4% |
+| M1 | 6 | 2 | 111.04 (110.94–111.14) | 131.06 (130.92–131.20) | +18.0% |
+| M1 | 6 | 4 | 132.11 (131.57–132.11) | 187.99 (187.98–188.84) | +42.6% |
+| M4 | 6 | 1 | 147.15 (145.97–147.78) | 147.95 (146.38–148.89) | +0.5% |
+| M4 | 6 | 2 | 210.35 (208.90–210.75) | 240.86 (237.23–241.13) | +14.3% |
+| M4 | 6 | 4 | 261.90 (255.09–264.33) | 337.62 (333.62–340.28) | +28.6% |
 
-Every pair had identical token digests on its own device. The slower
-fourth M4 pair is included. The controls used `2b2b423` on M4 and
-the same code with only the BF16 loop-order fix on M1. The M1 compiler
-had unrolled some one-row reductions differently from the wider ones,
-so the old build already gave different logits when another row joined.
-Tests compare logits, draws and penalty counts against serial decode
-and repeat with fully populated histories past the physical wrap.
+Every pair had identical token digests on its own device. M4 used
+`2b2b423` as the control. M1 used the same code with only the BF16
+loop-order fix. The M1 compiler had unrolled some one-row reductions
+differently from the wider ones, so the old build already gave
+different logits when another row joined. Tests compare logits, draws
+and penalty counts against serial decode and repeat with fully
+populated histories past the physical wrap.
 
-That BF16 fix can change a solo result on M1. A separate teacher-forced
-probe compared the top 32 logits at 196 positions on an earlier build
-(`1a4b14e`). The batched changes matched the ordered control exactly on
-both chips. Compared with the original build, one M1 position changed
-its top token. The old and new winning margins were 0.012 and 0.054.
-M4 matched throughout. The later NVFP4 verification fix in `de8126d`
-keeps the retained prefix independent of how many rejected tokens also
-chose its experts. The DSpark rollback and sampled replay checks passed
-on the M1 fixture with 48 visits and the full vocabulary.
+The BF16 fix can change a solo result on M1. Using the 48-visit
+fixture, a teacher-forced probe compared the top 32 logits over four
+synthetic prompts, 196 positions in total. The optimized build matched
+the BF16-ordered control at every position on both chips. Compared
+with unmodified main, one M1 position changed its top token. The old
+and new winning margins were 0.012 and 0.054. M4 matched throughout.
+The NVFP4 verification fix in `de8126d` keeps the retained prefix
+independent of how many rejected tokens also chose its experts. The
+DSpark rollback and sampled replay checks passed on the M1 fixture
+with 48 visits and the full vocabulary.
+
+The ordinary single-request path was timed separately without
+`--batch-rows`. Six interleaved repeats on the 48-visit fixture used a
+64-token prompt and 48 decode steps. Median throughput on unmodified
+main and `20581d5` was 11.12 and 11.28 tokens/s on M1, 16.37 and 16.62
+on M4. Paired changes were within the usual 3–4% noise band. Each
+device produced the same token digest in every timed solo run.
+
+A separate six-layer run used 64 prompt and 64 decode tokens with
+`--sample --seed 42`. At three and four rows each device produced the
+same token digests for a given width on both builds, with parking on
+and off. With parking on, four interleaved pairs gave median paired
+gains of 30.6% and 41.9% on M1, 23.0% and 28.2% on M4. With
+`--no-park` the corresponding gains were 30.5% and 41.9% on M1,
+21.7% and 27.4% on M4. The parking modes ran in separate blocks,
+so only comparisons within each mode were interleaved.
 
 These results cover reduced checkpoints on Linux. Expert overlap is
 higher with 16 experts, and the six-layer run omits the loop and the
@@ -330,3 +347,39 @@ timed iterations each, median total allocation and growth time fell from
 263.66 to 22.36 ms on M1 and from 34.46 to 26.28 ms on M4. On M4 the
 initial allocation alone took longer (3.71 vs 2.56 ms). The cumulative
 time through 256 tokens was similar (5.68 vs 5.72 ms).
+
+#### HTTP checkpoint and replay measurements (2026-12-19)
+
+To isolate the session changes, compare `de8126d` and `20581d5` with
+the same decode kernels. Both runs used 16 experts and the full
+vocabulary. Each trial started a fresh server on mains power with
+`--max-seq 1536 --mtp-drafts 0 --decode-checkpoint-tokens 16`,
+one prompt checkpoint, disk caching and stats off. The batch and session
+limits both equalled the client count. The table gives the elapsed time
+from sending the fresh greedy requests until all clients finished.
+Values are medians (ranges) in ms over four interleaved pairs.
+
+| Chip and fixture | Clients | Control | Packed | Median paired change |
+|---|---:|---:|---:|---:|
+| M1, 48 visits | 1 | 7,580 (7,549–7,591) | 5,069 (5,045–5,086) | −33.1% |
+| M4, last six layers | 4 | 1,903 (1,882–1,906) | 1,795 (1,789–1,814) | −5.3% |
+
+M1 processed a 31-token prompt and generated 43 tokens, saving two
+decode checkpoints. M4 processed prompts of 31, 52, 73 and 94 tokens
+and generated 43, 29, 68 and 49 tokens respectively. A separate replay
+of the first prompt reused 30 tokens in every trial. Output hashes,
+finish reasons and token counts matched. The time saved depends on the
+number of checkpoints, the window size and the device.
+
+With the default session limit, each machine also kept ten short
+sessions resident through four greedy and six seeded requests with
+frequency penalties on the sampled requests. Each response matched
+the serial run. The M1 cache used about 1.2 GB. An earlier build
+(`1a4b14e`) ran out of device memory on the third serial request under
+the same settings.
+
+A separate M4 batch mixed prompts of 232, 250, 1,009 and 1,267 tokens.
+During generation two sessions grew beyond 256 tokens, one crossed the
+1,024-token window and one wrapped its 1,280-slot ring. Replaying each
+prompt reused all but its last token. All four responses matched across
+fresh and replayed requests in both serial and four-row runs.
