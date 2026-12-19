@@ -1116,3 +1116,100 @@ fn continuous_batch_matches_serial_logits_and_draws() -> Result<()> {
     let model = <Qwen36Model as LanguageModel>::load(&ctx, path.as_ref(), &options)?;
     crate::engine::rows::tests::compare(&ctx, &model, [0; 4], Scratch::sampler)
 }
+
+/// Compare every live MTP head, including per-row scales, independently
+/// of the allocation stride. Draft lookahead past the trunk is scratch.
+fn assistant_state(st: &Qwen36State) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if let Some(df) = &st.dflash2 {
+        bytes.extend(df.recent_kv(st.pos, 8));
+    }
+    if let Some(m) = &st.mtp {
+        assert_eq!(m.pos, st.pos);
+        assert!(st.hybrid.as_ref().is_none_or(|h| h.mtp_valid()));
+        bytes.extend_from_slice(m.pending_h.contents());
+        for t in m.k.tensors().chain(m.v.tensors()) {
+            let heads = t.shape()[0];
+            let stride = t.byte_len() / heads;
+            let live = stride / t.shape()[1] * st.pos;
+            for head in t.contents().chunks_exact(stride) {
+                bytes.extend_from_slice(&head[..live]);
+            }
+        }
+    }
+    bytes
+}
+
+/// A speculative turn can yield with the pending token's pair already
+/// written. The first plain step must keep it and replace the hidden
+/// for the following step, even if the next proposal was discarded.
+fn check_mtp_handoff(ctx: &MetalContext, model: &Qwen36Model) -> Result<()> {
+    let params = SamplingParams::greedy();
+    let mut sc = model.new_scratch(ctx)?;
+    let mut st = model.new_state(ctx, 32)?;
+    crate::engine::Prefill::prefill(model, ctx, &mut st, &mut sc, &[2, 4, 8], None)?;
+    let (draws, pending) =
+        model.verify(ctx, &mut st, &mut sc, 16, &[], &params, 1, 1)?;
+    model.finish_speculation(ctx, &mut st, &mut sc, 0, true, pending)?;
+    let m = st.mtp.as_ref().unwrap();
+    assert_eq!(m.pos, st.pos + 1);
+    let pos = st.pos;
+    let pair = |m: &crate::qwen36::model::MtpState| {
+        (cache_row(&m.k, pos), cache_row(&m.v, pos))
+    };
+    let saved = pair(m);
+    m.pending_h.zero_fill();
+    let draw = Draw { params: &params, step: 2 };
+    let mut rows = [BatchRow { state: &mut st, slot: 0, token: draws[0], draw }];
+    model.decode_rows(ctx, &mut sc, &mut rows)?;
+    assert_eq!(pair(st.mtp.as_ref().unwrap()), saved);
+    assert!(st.last_mtp_drafts.is_empty());
+    check_head(&st, &sc, 0, true, model.cfg.hidden);
+    Ok(())
+}
+
+fn compare_assisted_batch(mtp: bool, dflash2: bool) -> Result<()> {
+    let path = std::env::var("LILY_QWEN36_GGUF")?;
+    let ctx = MetalContext::new()?;
+    let options = LoadOptions { mtp_drafts: 1, ..Default::default() };
+    let mut model =
+        <Qwen36Model as LanguageModel>::load(&ctx, path.as_ref(), &options)?;
+    assert_eq!(model.mtp.is_some(), mtp);
+    assert_eq!(model.dflash2.is_some(), dflash2);
+    assert!(model.supports_speculation_turns());
+    // Keep a proposal even for the synthetic prompt's greedy slot.
+    model.draft_min_prob = 0.0;
+    if mtp {
+        check_mtp_handoff(&ctx, &model)?;
+    }
+    crate::engine::rows::tests::compare_assisted(
+        &ctx,
+        &model,
+        [0; 4],
+        [63, 131, 95, 254],
+        Scratch::sampler,
+        assistant_state,
+    )?;
+    model.memory_limit = Some(1);
+    assert_eq!(model.max_batch_rows(), 0);
+    assert!(!model.supports_rows_parking());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires LILY_QWEN36_GGUF with MTP, LILY_DFLASH2 unset"]
+fn continuous_batch_with_mtp() -> Result<()> {
+    compare_assisted_batch(true, false)
+}
+
+#[test]
+#[ignore = "requires LILY_QWEN36_GGUF, LILY_DFLASH2 and LILY_DFLASH2_HYBRID=0"]
+fn continuous_batch_with_dflash2() -> Result<()> {
+    compare_assisted_batch(false, true)
+}
+
+#[test]
+#[ignore = "requires LILY_QWEN36_GGUF with MTP, LILY_DFLASH2 and LILY_DFLASH2_HYBRID=1"]
+fn continuous_batch_with_hybrid() -> Result<()> {
+    compare_assisted_batch(true, true)
+}

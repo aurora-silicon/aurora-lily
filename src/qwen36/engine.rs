@@ -1,11 +1,11 @@
 //! Qwen3.6 behind the engine's [`LanguageModel`] interface: what the server
-//! and the bench drive. Resident base models share GPU passes across
-//! sessions. Drafting models can rotate at complete verifier boundaries.
+//! and the bench drive. Resident loads share GPU passes across sessions.
+//! Drafting models can also rotate at complete verifier boundaries.
 
 use std::io::Read;
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::model::{
     LayerState, Logits, PREFILL_ROWS_LIMITED, Qwen36Model, Qwen36State, Scratch,
@@ -250,8 +250,19 @@ impl DecodeStateApi for Qwen36State {
 
     fn advance(&mut self, n: usize) {
         self.pos += n;
-        if let Some(h) = &self.hybrid {
+        if n > 0
+            && let Some(h) = &self.hybrid
+        {
             h.invalidate_mtp();
+        }
+    }
+
+    fn advance_batch(&mut self) {
+        // Unlike single-session plain decode, the batch keeps both heads
+        // current, including the fallback head on hybrid loads.
+        self.pos += 1;
+        if let Some(m) = &mut self.mtp {
+            m.pos = self.pos;
         }
     }
 
@@ -261,7 +272,11 @@ impl DecodeStateApi for Qwen36State {
     }
 
     fn capacity(&self) -> usize {
-        self.capacity
+        // A full-attention DFlash ring grows independently of the trunk
+        // and may shrink on restore. Stop parking before either fills.
+        self.dflash2
+            .as_ref()
+            .map_or(self.capacity, |d| self.capacity.min(d.full_capacity()))
     }
 
     fn ensure_capacity(&mut self, ctx: &MetalContext, tokens: usize) -> Result<()> {
@@ -763,6 +778,7 @@ impl rows::DeviceGraph for Qwen36Model {
     ) -> Result<crate::metal::ComputePass<'c>> {
         let pass = self.begin(ctx)?;
         pass.set_label("decode rows");
+        let aux = sc.dflash2.as_ref().map(|d| (&d.aux_verify, 0, layout.len()));
         self.encode_rows(
             ctx,
             &pass,
@@ -772,8 +788,30 @@ impl rows::DeviceGraph for Qwen36Model {
             Logits::All,
             None,
             0..self.cfg.n_layer,
-            None,
+            aux,
         )?;
+        if let Some(df) = &self.dflash2 {
+            let dsc = sc.dflash2.as_ref().context("missing DFlash2 scratch")?;
+            df.materialize_ctx_rows(
+                ctx,
+                &pass,
+                dsc,
+                &dsc.aux_verify,
+                layout.len(),
+                |i| {
+                    let st = layout.state_at(i);
+                    Ok((
+                        st.dflash2.as_ref().context("missing DFlash2 state")?,
+                        st.pos,
+                        0,
+                    ))
+                },
+                &sc.dflash2_dequant,
+            )?;
+        }
+        if let Some(w) = &self.mtp {
+            self.encode_mtp_sessions(ctx, &pass, &layout, sc, ids, w)?;
+        }
         Ok(pass)
     }
 
@@ -785,13 +823,12 @@ impl rows::DeviceGraph for Qwen36Model {
 
 impl crate::engine::Scheduling for Qwen36Model {
     fn max_batch_rows(&self) -> usize {
-        // Fitted loads budget one session. Drafting also needs to keep a
-        // separate head cache or auxiliary taps current for every row.
-        if self.memory_limit.is_some() || self.has_drafter() {
-            0
-        } else {
-            super::model::MAX_ROWS
-        }
+        // Fitted loads budget one session.
+        if self.memory_limit.is_some() { 0 } else { super::model::MAX_ROWS }
+    }
+
+    fn supports_speculation_turns(&self) -> bool {
+        self.has_drafter()
     }
 
     rows::device_batch!();
@@ -831,6 +868,9 @@ impl crate::engine::Scheduling for Qwen36Model {
         to: CountsSlot,
     ) -> Result<()> {
         rows::ensure_slot(self, ctx, scratch, to)?;
+        // ContextCopy is staged immediately before verification. Its
+        // marker must never identify a different session's distribution.
+        scratch.copy_drafts.clear();
         swap_session_sampler(
             &mut scratch.sampling,
             &mut scratch.session_samplers,

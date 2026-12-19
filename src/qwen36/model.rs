@@ -13,7 +13,7 @@
 
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::config::Config;
 use crate::engine::draft_vocab::{
@@ -2297,6 +2297,86 @@ impl Qwen36Model {
         Ok(out)
     }
 
+    /// Embed each token and combine it with its preceding trunk hidden.
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_input(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Scratch,
+        w: &MtpW,
+        tokens: &Tensor,
+        hin: &Tensor,
+        m: usize,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        k::embed(ctx, pass, &self.embed, tokens, &sc.xn, m)?;
+        pass.memory_barrier()?;
+        k::mtp_cat(
+            ctx,
+            pass,
+            &sc.xn,
+            hin,
+            &w.enorm,
+            &w.hnorm,
+            &sc.cat,
+            m,
+            cfg.hidden,
+            cfg.rms_eps,
+        )?;
+        pass.memory_barrier()?;
+        let xb = self.bf16_input(ctx, pass, sc, &sc.cat, 2 * cfg.hidden, m)?;
+        self.proj(ctx, pass, &[(&w.eh_proj, &sc.x)], &sc.cat, xb, m, sc.verify_rows)?;
+        pass.memory_barrier()
+    }
+
+    /// Plain batches need only the MTP block's K/V prefix. Keep the
+    /// previous hidden on device so a queued successor can use this step's
+    /// output before the host sees its draw.
+    pub(super) fn encode_mtp_sessions(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        rows: &Layout<'_, Qwen36State>,
+        sc: &Scratch,
+        ids: &Tensor,
+        w: &MtpW,
+    ) -> Result<()> {
+        use crate::kernels::elementwise::copy_words;
+
+        let Mixer::Attn(attn) = &w.layer.mixer else {
+            anyhow::bail!("MTP requires an attention block")
+        };
+        let m = rows.len();
+        let cfg = &self.cfg;
+        let h = cfg.hidden;
+        let kv = cfg.kv_width();
+        let head = |r| rows.state_at(r).mtp.as_ref().context("missing MTP state");
+        // The embedding barrier in mtp_input also orders these copies.
+        for r in 0..m {
+            copy_words(ctx, pass, &head(r)?.pending_h, &sc.hbuf.view(r * h, &[h])?)?;
+        }
+        self.mtp_input(ctx, pass, sc, w, ids, &sc.hbuf, m)?;
+        self.rmsnorm(ctx, pass, &sc.x, &w.layer.attn_norm, &sc.xn, m)?;
+        pass.memory_barrier()?;
+        self.attention_prepare_sessions(ctx, pass, sc, attn, rows, false)?;
+        for r in 0..m {
+            let pos = rows.state_at(r).pos;
+            let mtp = head(r)?;
+            // A speculative turn can already have written the pending
+            // token's pair while proposing. Its older pending_h cannot
+            // reconstruct that pair, so leave the valid row intact.
+            if mtp.pos <= pos {
+                let view =
+                    |t: &Tensor| t.view(r * kv, &[1, cfg.n_head_kv, cfg.head_dim]);
+                attn::scatter_kv(ctx, pass, mtp.k.kv(), &view(&sc.kb)?, pos)?;
+                attn::scatter_kv(ctx, pass, mtp.v.kv(), &view(&sc.vb)?, pos)?;
+            }
+            copy_words(ctx, pass, &sc.hidden_norm.view(r * h, &[h])?, &mtp.pending_h)?;
+        }
+        Ok(())
+    }
+
     /// Runs the MTP block over `m` pairs without running the LM head: writes
     /// K/V cache rows `pos0..pos0 + m` and, when `keep > 0`, norms the trailing
     /// `keep` hidden rows into `hn_out[0..keep * hidden]`.
@@ -2321,24 +2401,7 @@ impl Qwen36Model {
         let ms = st.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP state"))?;
         ensure!((1..=sc.max_rows).contains(&m), "MTP over {m} pairs");
         ensure!(pos0 + m <= st.capacity, "MTP rows past the state's capacity");
-        k::embed(ctx, pass, &self.embed, tokens, &sc.xn, m)?;
-        pass.memory_barrier()?;
-        k::mtp_cat(
-            ctx,
-            pass,
-            &sc.xn,
-            hin,
-            &w.enorm,
-            &w.hnorm,
-            &sc.cat,
-            m,
-            cfg.hidden,
-            cfg.rms_eps,
-        )?;
-        pass.memory_barrier()?;
-        let xb = self.bf16_input(ctx, pass, sc, &sc.cat, 2 * cfg.hidden, m)?;
-        self.proj(ctx, pass, &[(&w.eh_proj, &sc.x)], &sc.cat, xb, m, sc.verify_rows)?;
-        pass.memory_barrier()?;
+        self.mtp_input(ctx, pass, sc, w, tokens, hin, m)?;
         let ls = LayerState::Attn { k: ms.k.clone(), v: ms.v.clone() };
         self.encode_block(
             ctx,
@@ -2852,10 +2915,13 @@ impl Qwen36Model {
         sc: &Scratch,
         w: &AttnW,
         m: usize,
+        queries: bool,
     ) -> Result<()> {
         let cfg = &self.cfg;
         let xb = self.bf16_input(ctx, pass, sc, &sc.xn, cfg.hidden, m)?;
-        self.proj(ctx, pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m, sc.verify_rows)?;
+        if queries {
+            self.proj(ctx, pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m, sc.verify_rows)?;
+        }
         self.proj(
             ctx,
             pass,
@@ -2865,6 +2931,47 @@ impl Qwen36Model {
             m,
             sc.verify_rows,
         )?;
+        pass.memory_barrier()
+    }
+
+    /// The MTP cache update uses the same packed projections and per-row
+    /// rotary positions as trunk attention. Zero query heads makes the
+    /// preparation kernel process only keys and values.
+    fn attention_prepare_sessions(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Scratch,
+        w: &AttnW,
+        rows: &Layout<'_, Qwen36State>,
+        queries: bool,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let m = rows.len();
+        let (nq, nkv, d) = (cfg.n_head, cfg.n_head_kv, cfg.head_dim);
+        let (q, kv) = (nq * d, nkv * d);
+        self.attention_project(ctx, pass, sc, w, m, queries)?;
+        for run in rows.runs() {
+            k::attn_prep(
+                ctx,
+                pass,
+                &*run.packed(&sc.qg, 2 * q)?,
+                &*run.packed(&sc.ak, kv)?,
+                &*run.packed(&sc.av, kv)?,
+                &w.q_norm,
+                &w.k_norm,
+                &*run.packed(&sc.qb, q)?,
+                &*run.packed(&sc.kb, kv)?,
+                &*run.packed(&sc.vb, kv)?,
+                run.len,
+                if queries { nq } else { 0 },
+                nkv,
+                run.state.pos,
+                cfg.rope_dim,
+                cfg.rope_theta,
+                cfg.rms_eps,
+            )?;
+        }
         pass.memory_barrier()
     }
 
@@ -2880,30 +2987,8 @@ impl Qwen36Model {
         let cfg = &self.cfg;
         let m = rows.len();
         let (nq, nkv, d) = (cfg.n_head, cfg.n_head_kv, cfg.head_dim);
-        let (q, kv) = (nq * d, nkv * d);
-        self.attention_project(ctx, pass, sc, w, m)?;
-        for run in rows.runs() {
-            k::attn_prep(
-                ctx,
-                pass,
-                &*run.packed(&sc.qg, 2 * q)?,
-                &*run.packed(&sc.ak, kv)?,
-                &*run.packed(&sc.av, kv)?,
-                &w.q_norm,
-                &w.k_norm,
-                &*run.packed(&sc.qb, q)?,
-                &*run.packed(&sc.kb, kv)?,
-                &*run.packed(&sc.vb, kv)?,
-                run.len,
-                nq,
-                nkv,
-                run.state.pos,
-                cfg.rope_dim,
-                cfg.rope_theta,
-                cfg.rms_eps,
-            )?;
-        }
-        pass.memory_barrier()?;
+        let kv = nkv * d;
+        self.attention_prepare_sessions(ctx, pass, sc, w, rows, true)?;
         let cache = |r: usize| -> Result<_> {
             let state = rows.state_at(r);
             let LayerState::Attn { k, v } = &state.layers[il] else {
@@ -2949,7 +3034,7 @@ impl Qwen36Model {
     ) -> Result<()> {
         let cfg = &self.cfg;
         let (nq, nkv, d) = (cfg.n_head, cfg.n_head_kv, cfg.head_dim);
-        self.attention_project(ctx, pass, sc, w, m)?;
+        self.attention_project(ctx, pass, sc, w, m, true)?;
         k::attn_prep(
             ctx,
             pass,

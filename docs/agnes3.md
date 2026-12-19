@@ -76,6 +76,11 @@ from their saved verify inputs. Depths two and three use about 12 MiB of
 additional scratch for the 64-layer model. Compare depths on the same
 prompt with `lily-qwen36 spec --drafts 1|2|3`.
 
+Resident loads can decode up to four requests together with the MTP
+head loaded. Each plain batch updates the head's keys, values and pending
+hidden vector for every session so a request can resume drafting when
+it runs alone. The memory-limited examples above fit one session.
+
 On a Radeon 8060S, interleaved 96-token greedy runs with `q4_k` gave
 median throughput gains for two drafts over one of 17% on a Rust edit,
 11% on Python generation, and 4% on a prose explanation. Each output
