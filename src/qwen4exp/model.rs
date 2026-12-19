@@ -51,7 +51,8 @@ use crate::kernels::norm::rmsnorm_bf16;
 use crate::kernels::ple;
 use crate::kernels::qsa::{self, INDEXER_D, SparseAttnRoute, SparseSplitScratch};
 use crate::kernels::sample::{
-    DraftDists, SamplerScratch, SamplingParams, VerifyBarriers, VerifySampling, sample_f32,
+    DraftDists, SamplerScratch, SamplingParams, VerifyBarriers, VerifySampling,
+    sample_f32,
 };
 use crate::kernels::skinny;
 use crate::kernels::spec::ctrl_words;
