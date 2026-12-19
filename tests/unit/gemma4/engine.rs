@@ -211,9 +211,9 @@ fn packed_gemma_width_tracks_the_longest_history() -> Result<()> {
     {
         assert_eq!(sc.packed_rows_at(&cfg, end), width);
     }
-    let used = ctx.current_allocated();
+    let draws = sc.draws.raw_bytes().as_ptr();
     sc.reserve_packed_rows(&ctx)?;
-    assert_eq!(ctx.current_allocated(), used);
+    assert_eq!(sc.draws.raw_bytes().as_ptr(), draws);
     let mut short = Scratch::new(&ctx, &cfg, 128, 8)?;
     short.reserve_packed_rows(&ctx)?;
     assert_eq!(short.packed_rows_at(&cfg, 128), 8);

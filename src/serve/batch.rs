@@ -716,10 +716,24 @@ impl BatchSpecScheduler {
     /// A speculative probe spends one turn per request and becomes
     /// invalid as soon as any of them leaves. Only start a comparison
     /// when the group has a full measurement interval left to benefit.
-    fn skip_probe(&self, shortest: usize) -> bool {
-        !self.enabled
-            || (matches!(self.mode, BatchMode::ProbePlain | BatchMode::ProbeSpec)
-                && shortest.saturating_mul(self.batch_size) < BATCH_REPROBE_TOKENS)
+    fn mode_for_budget(
+        &mut self,
+        width: usize,
+        admission: u64,
+        shortest: usize,
+    ) -> BatchMode {
+        let mode = self.next_mode(width, admission);
+        if !self.enabled || shortest.saturating_mul(width) >= BATCH_REPROBE_TOKENS {
+            return mode;
+        }
+        self.mode = match mode {
+            // Only a winning round of turns can return to ProbePlain
+            // without a change of membership resetting both estimates.
+            BatchMode::ProbePlain if self.spec_tps > 0. => BatchMode::Spec,
+            BatchMode::ProbePlain | BatchMode::ProbeSpec => BatchMode::Plain,
+            winner => winner,
+        };
+        self.mode
     }
 
     pub(crate) fn observe_plain(&mut self, tokens: usize, secs: f64) {
@@ -856,7 +870,6 @@ impl<M: LanguageModel> Engine<M> {
                         held.is_none() && rows.len() < self.schedule.max_active;
                     let admission = || can_admit && queue.has_waiting();
                     let width = rows.len();
-                    let mode = batch_spec.next_mode(width, seq);
                     let shortest = rows
                         .iter()
                         .map(|row| {
@@ -871,18 +884,7 @@ impl<M: LanguageModel> Engine<M> {
                         })
                         .min()
                         .unwrap_or(0);
-                    if batch_spec.skip_probe(shortest) {
-                        self.step_rows(
-                            &generator,
-                            &mut rows,
-                            &mut slots,
-                            0,
-                            usize::MAX,
-                            &admission,
-                        );
-                        continue;
-                    }
-                    match mode {
+                    match batch_spec.mode_for_budget(width, seq, shortest) {
                         BatchMode::ProbePlain | BatchMode::Plain => {
                             let before: usize =
                                 rows.iter().map(|r| r.generated.len()).sum();
@@ -1253,7 +1255,8 @@ impl<M: LanguageModel> Engine<M> {
             let left = max_steps - steps;
             // Preserve a pending turn's proposals on the first pass. The
             // explicit neural mode requests drafting even without matches.
-            let reference = steps == 0
+            let reference = pace.needs_reference()
+                && left >= 4
                 && !self.batch_verify.neural
                 && rows.iter().all(|row| row.turn.is_none());
             let verified = if packed && !reference && pace.cooldown == 0 {

@@ -357,17 +357,35 @@ fn explicit_base_load_requires_copy_opt_in() {
 #[test]
 fn short_groups_do_not_pay_for_a_round_of_solo_probes() {
     let mut s = BatchSpecScheduler::new(true);
-    s.next_mode(4, 4);
-    assert!(s.skip_probe(49));
-    assert!(!s.skip_probe(64));
+    assert_eq!(s.mode_for_budget(4, 4, 49), BatchMode::Plain);
+    assert_eq!(s.mode_for_budget(4, 5, 64), BatchMode::ProbePlain);
     s.observe_plain(32, 0.25);
-    assert!(s.skip_probe(56));
-    assert!(!s.skip_probe(100));
+    assert_eq!(s.mode_for_budget(4, 5, 56), BatchMode::Plain);
+    assert_eq!(s.mode_for_budget(4, 6, 256), BatchMode::ProbePlain);
+    s.observe_plain(32, 0.25);
+    assert_eq!(s.mode_for_budget(4, 6, 248), BatchMode::ProbeSpec);
     s.observe_spec(48, 0.25);
-    assert!(!s.skip_probe(10), "retain a known winner");
-    s.next_mode(2, 4);
-    assert!(s.skip_probe(96));
-    assert!(!s.skip_probe(128));
+    assert_eq!(s.mode_for_budget(4, 6, 236), BatchMode::Spec);
+    s.observe_spec(768, 4.0);
+    assert_eq!(s.mode_for_budget(4, 6, 44), BatchMode::Spec);
+    assert_eq!(s.mode_for_budget(2, 6, 44), BatchMode::Plain);
+}
+
+#[test]
+fn saved_proposals_and_intermittent_matches_still_allow_backoff() {
+    let mut pace = super::verify::Pace::default();
+    pace.packed(5, false, 0.1);
+    assert!(pace.needs_reference());
+    pace.plain(2, 4, 0.08);
+    assert!(pace.needs_reference());
+    pace.plain(2, 4, 0.08);
+    assert!(!pace.needs_reference());
+    for _ in 0..3 {
+        pace.packed(5, false, 0.07);
+        pace.plain(4, 4, 0.16);
+    }
+    pace.packed(5, false, 0.07);
+    assert_eq!(pace.cooldown, 16);
 }
 
 #[test]

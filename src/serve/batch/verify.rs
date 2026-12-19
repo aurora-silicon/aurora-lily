@@ -46,8 +46,10 @@ impl Policy {
 #[derive(Default)]
 pub(super) struct Pace {
     plain_cost: f64,
+    plain_steps: usize,
+    plain_secs: f64,
     passes: usize,
-    tokens: usize,
+    equivalent: f64,
     elapsed: f64,
     deep: bool,
     shallow: bool,
@@ -58,15 +60,22 @@ pub(super) struct Pace {
 impl Pace {
     pub(super) fn plain(&mut self, steps: usize, width: usize, seconds: f64) {
         self.cooldown = self.cooldown.saturating_sub(steps);
-        if steps >= 4 && seconds > 0. {
-            self.plain_cost = seconds / (steps * width) as f64;
-            self.reset_sample();
+        self.plain_steps += steps;
+        self.plain_secs += seconds;
+        if self.plain_steps >= 4 {
+            self.plain_cost = self.plain_secs / (self.plain_steps * width) as f64;
+            self.plain_steps = 0;
+            self.plain_secs = 0.;
         }
+    }
+
+    pub(super) fn needs_reference(&self) -> bool {
+        self.plain_cost == 0.
     }
 
     fn reset_sample(&mut self) {
         self.passes = 0;
-        self.tokens = 0;
+        self.equivalent = 0.;
         self.elapsed = 0.;
         self.deep = false;
     }
@@ -79,7 +88,9 @@ impl Pace {
         if self.plain_cost == 0. {
             return;
         }
-        self.tokens += tokens;
+        // Each pass keeps its own contemporary reference even if parked
+        // chains between occasional hits refresh the baseline.
+        self.equivalent += self.plain_cost * tokens as f64;
         self.passes += 1;
         self.elapsed += seconds;
         self.deep |= deep;
@@ -88,7 +99,7 @@ impl Pace {
         }
         // Compare whole windows. A large block that rejected every
         // prediction only delivered one draw per session.
-        if self.elapsed * 1.03 < self.plain_cost * self.tokens as f64 {
+        if self.elapsed * 1.03 < self.equivalent {
             self.retry = 0;
         } else if self.deep {
             self.shallow = true;
