@@ -2724,3 +2724,59 @@ fn sdpa_verify_q8_matches_individual_rows_bitwise() {
         }
     }
 }
+
+/// With zero queries and gates each output is half of the live V mean.
+/// Give each head a different last live value and poison the unused tail.
+/// Neither the cache stride nor the number of splits is shared by rows.
+#[test]
+fn sdpa_decode_split64_gated_rows_matches_cpu_means() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let (nq, kvh, d) = (16, 2, 256);
+    let lengths = [193usize, 65, 128, 129];
+    let m = lengths.len();
+    let q = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16)?;
+    let gate = Tensor::zeros(&ctx, &[m, nq, 2 * d], DType::F32)?;
+    let out = Tensor::zeros(&ctx, &[m, nq, d], DType::F32)?;
+    let scratch = Tensor::zeros(&ctx, &[m, nq, d], DType::BF16)?;
+    let mut caches = Vec::new();
+    for (r, len) in lengths.into_iter().enumerate() {
+        let stride = len.next_multiple_of(4) + 4 * (r + 1);
+        let shape = [kvh, stride, d];
+        let k = Tensor::zeros(&ctx, &shape, DType::BF16)?;
+        let mut v = vec![0.; kvh * stride * d];
+        for (h, head) in v.chunks_mut(stride * d).enumerate() {
+            head[(len - 1) * d..len * d].fill((1 << (r + h + 1)) as f32);
+            head[len * d..].fill(-1024.);
+        }
+        caches.push((k, Tensor::from_f32_as_bf16(&ctx, &v, &shape)?));
+    }
+    // Space for all rows, then only one at a time.
+    for splits in [16, 4] {
+        let partials = Tensor::zeros(&ctx, &[nq, splits, d], DType::F32)?;
+        let stats = Tensor::zeros(&ctx, &[nq, splits, 2], DType::F32)?;
+        let pass = ctx.begin_concurrent()?;
+        sdpa_decode_split64_gated_rows(
+            &ctx,
+            &pass,
+            &q,
+            |r| Ok(((&caches[r].0).into(), (&caches[r].1).into(), lengths[r])),
+            &gate,
+            &out,
+            &scratch,
+            m,
+            1.0 / (d as f32).sqrt(),
+            (&partials, &stats),
+        )?;
+        pass.commit_wait()?;
+        for (i, head) in out.to_f32()?.chunks_exact(d).enumerate() {
+            let (r, h) = (i / nq, i % nq / (nq / kvh));
+            let mean = (1 << (r + h)) as f32 / lengths[r] as f32;
+            assert!(
+                head.iter().all(|&x| (x - mean).abs() < 1e-5),
+                "row {r}, head {h}, splits {splits}: {} vs {mean}",
+                head[0]
+            );
+        }
+    }
+    Ok(())
+}

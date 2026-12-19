@@ -1,7 +1,7 @@
 //! Qwen3.6 on the GPU: weights mapped read-only from the GGUF, the
 //! per-session caches and recurrent state, and the forward pass over up to
 //! [`Qwen36Model::prefill_rows`] consecutive tokens at a time (decode is
-//! one row).
+//! one row), or independent decode rows sharing the same weights.
 //!
 //! The graph is llama.cpp's `qwen35moe` (`src/models/qwen35moe.cpp`), which
 //! defines what the file's tensors mean: 40 layers, three Gated DeltaNet
@@ -16,6 +16,7 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 
 use super::config::Config;
+use crate::engine::BatchRow;
 use crate::engine::draft_vocab::{
     DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM, DraftVocab, QWEN38_VOCAB, narrow_head_env,
 };
@@ -274,6 +275,21 @@ fn load_block(m: &Mapped, cfg: &Config, il: usize, recurrent: bool) -> Result<La
             }
         },
     })
+}
+
+/// Consecutive tokens advance the same mixer state. Independent decode
+/// rows instead read and update one session each, in the supplied order.
+enum BlockState<'a, 'r> {
+    Sequence {
+        layer: &'a LayerState,
+        pos: usize,
+        snap: Option<usize>,
+        replay: Option<&'a GdnInputs>,
+    },
+    Sessions {
+        rows: &'a [BatchRow<'r, Qwen36State>],
+        il: usize,
+    },
 }
 
 impl Qwen36Model {
@@ -903,7 +919,7 @@ impl GdnInputs {
 /// The penalty counts and the probability mass behind pending proposals
 /// must follow the same session across a turn. Swap buffer owners together.
 pub(super) struct SessionSampler {
-    sampler: SamplerScratch,
+    pub(super) sampler: SamplerScratch,
     pub(super) draft_dists: DraftDists,
 }
 
@@ -995,7 +1011,7 @@ pub struct Scratch {
     /// The last (or only) row's logits: `logits[0..vocab]`.
     pub logits_last: Tensor,
     pub(super) sampling: SessionSampler,
-    /// Idle samplers parked by the server between round-robin turns.
+    /// One sampler per persistent slot, independent of GPU row order.
     pub(super) session_samplers: Vec<SessionSampler>,
     /// U32[2]: the ping-pong slots the in-graph sampler draws into.
     pub next_token: Tensor,
@@ -1827,10 +1843,16 @@ impl Qwen36Model {
                 pass,
                 sc,
                 &self.layers[il],
-                if snap.is_some() && m > 2 { sc.replay[il].as_ref() } else { None },
-                &st.layers[il],
-                st.pos,
-                snap,
+                BlockState::Sequence {
+                    layer: &st.layers[il],
+                    pos: st.pos,
+                    snap,
+                    replay: if snap.is_some() && m > 2 {
+                        sc.replay[il].as_ref()
+                    } else {
+                        None
+                    },
+                },
                 m,
                 fuse && il > layers.start,
                 next,
@@ -2087,6 +2109,37 @@ impl Qwen36Model {
         )
     }
 
+    /// Use the verification graph's row layout for every stateless operation.
+    /// Only the mixer touches the session caches. A lone row during another
+    /// request's prefill follows the same path.
+    pub(super) fn encode_sessions(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Scratch,
+        rows: &[BatchRow<'_, Qwen36State>],
+    ) -> Result<()> {
+        let m = rows.len();
+        k::embed(ctx, pass, &self.embed, &sc.tokens, &sc.x, m)?;
+        pass.memory_barrier()?;
+        let fuse = self.fuse_norm();
+        for (il, layer) in self.layers.iter().enumerate() {
+            let next = (fuse && il + 1 < self.layers.len())
+                .then(|| &self.layers[il + 1].attn_norm);
+            self.encode_block(
+                ctx,
+                pass,
+                sc,
+                layer,
+                BlockState::Sessions { rows, il },
+                m,
+                fuse && il > 0,
+                next,
+            )?;
+        }
+        self.encode_head(ctx, pass, sc, m, Logits::All)
+    }
+
     /// One block on `sc.x`'s `m` rows at positions `pos0..`: norm (unless
     /// `normed`: `sc.xn` holds it), mixer, residual, norm, FFN with its
     /// residual, which with `next_norm` also writes `sc.xn` = the new rows
@@ -2098,10 +2151,7 @@ impl Qwen36Model {
         pass: &ComputePass<'_>,
         sc: &Scratch,
         l: &LayerW,
-        replay: Option<&GdnInputs>,
-        ls: &LayerState,
-        pos0: usize,
-        snap: Option<usize>,
+        state: BlockState<'_, '_>,
         m: usize,
         normed: bool,
         next_norm: Option<&Tensor>,
@@ -2111,8 +2161,22 @@ impl Qwen36Model {
             self.rmsnorm(ctx, pass, &sc.x, &l.attn_norm, &sc.xn, m)?;
             pass.memory_barrier()?;
         }
-        match (&l.mixer, ls) {
-            (Mixer::Gdn(w), LayerState::Gdn { conv, s, conv_alt, s_alt }) => {
+        match (&l.mixer, state) {
+            (Mixer::Gdn(w), BlockState::Sessions { rows, il }) => {
+                self.gdn_sessions(ctx, pass, sc, w, rows, il)?;
+            }
+            (Mixer::Attn(w), BlockState::Sessions { rows, il }) => {
+                self.attention_sessions(ctx, pass, sc, w, rows, il)?;
+            }
+            (
+                Mixer::Gdn(w),
+                BlockState::Sequence {
+                    layer: LayerState::Gdn { conv, s, conv_alt, s_alt },
+                    snap,
+                    replay,
+                    ..
+                },
+            ) => {
                 let snap =
                     snap.map(|row| GdnSnapshot { row, conv: conv_alt, s: s_alt });
                 self.gdn(
@@ -2126,8 +2190,11 @@ impl Qwen36Model {
                     m,
                 )?;
             }
-            (Mixer::Attn(w), LayerState::Attn { k: kc, v: vc }) => {
-                self.attention(ctx, pass, sc, w, kc, vc, pos0, m)?;
+            (
+                Mixer::Attn(w),
+                BlockState::Sequence { layer: LayerState::Attn { k, v }, pos, .. },
+            ) => {
+                self.attention(ctx, pass, sc, w, k, v, pos, m)?;
             }
             _ => anyhow::bail!("a block's state does not match its kind"),
         }
@@ -2273,7 +2340,14 @@ impl Qwen36Model {
         pass.memory_barrier()?;
         let ls = LayerState::Attn { k: ms.k.clone(), v: ms.v.clone() };
         self.encode_block(
-            ctx, pass, sc, &w.layer, None, &ls, pos0, None, m, false, None,
+            ctx,
+            pass,
+            sc,
+            &w.layer,
+            BlockState::Sequence { layer: &ls, pos: pos0, snap: None, replay: None },
+            m,
+            false,
+            None,
         )?;
         if keep == 0 {
             return Ok(());
@@ -2538,18 +2612,15 @@ impl Qwen36Model {
         Ok(Some(&sc.xbf))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn gdn(
+    fn gdn_project<'w>(
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
         sc: &Scratch,
         input: &GdnInputs,
-        w: &GdnW,
-        st: &GdnState<'_>,
-        snap: Option<&GdnSnapshot<'_>>,
+        w: &'w GdnW,
         m: usize,
-    ) -> Result<()> {
+    ) -> Result<GdnParams<'w>> {
         let cfg = &self.cfg;
         let xb = self.bf16_input(ctx, pass, sc, &sc.xn, cfg.hidden, m)?;
         self.proj(
@@ -2567,12 +2638,77 @@ impl Qwen36Model {
             sc.verify_rows,
         )?;
         pass.memory_barrier()?;
-        let p = GdnParams {
+        Ok(GdnParams {
             conv_w: &w.conv,
             ssm_a: &w.ssm_a,
             dt_bias: &w.dt_bias,
             norm: &w.norm,
+        })
+    }
+
+    /// Project the whole batch together. All reads of the old conv windows
+    /// finish in one level, then the independent updates overlap the output
+    /// projection, just as for a single decoding session.
+    fn gdn_sessions(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Scratch,
+        w: &GdnW,
+        rows: &[BatchRow<'_, Qwen36State>],
+        il: usize,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let m = rows.len();
+        let input = &sc.gdn_input;
+        let p = self.gdn_project(ctx, pass, sc, input, w, m)?;
+        let state = |r: usize| -> Result<GdnState<'_>> {
+            let LayerState::Gdn { conv, s, .. } = &rows[r].state.layers[il] else {
+                anyhow::bail!("GDN row {r} has attention state")
+            };
+            Ok(GdnState { conv, s })
         };
+        let qkv = |r: usize| input.qkv.view(r * cfg.gdn_qkv(), &[cfg.gdn_qkv()]);
+        for r in 0..m {
+            let row = |t: &Tensor, width: usize| t.view(r * width, &[width]);
+            k::gdn_step(
+                ctx,
+                pass,
+                &p,
+                &state(r)?,
+                None,
+                &qkv(r)?,
+                &row(&input.ga, cfg.gdn_v_heads)?,
+                &row(&input.gb, cfg.gdn_v_heads)?,
+                &row(&input.z, cfg.gdn_inner())?,
+                &row(&sc.y, cfg.gdn_inner())?,
+                1,
+                cfg.gdn_k_heads,
+                cfg.rms_eps,
+            )?;
+        }
+        pass.memory_barrier()?;
+        for r in 0..m {
+            k::gdn_conv_window(ctx, pass, &p, &state(r)?, None, &qkv(r)?, 1)?;
+        }
+        self.proj(ctx, pass, &[(&w.out, &sc.mix)], &sc.y, None, m, sc.verify_rows)?;
+        pass.memory_barrier()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Scratch,
+        input: &GdnInputs,
+        w: &GdnW,
+        st: &GdnState<'_>,
+        snap: Option<&GdnSnapshot<'_>>,
+        m: usize,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let p = self.gdn_project(ctx, pass, sc, input, w, m)?;
         // Decode and verify rows: the conv, the delta rule and the gated
         // norm in one level (a threadgroup a value head).
         if m <= MAX_ROWS {
@@ -2709,6 +2845,97 @@ impl Qwen36Model {
         Ok(())
     }
 
+    fn attention_project(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Scratch,
+        w: &AttnW,
+        m: usize,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let xb = self.bf16_input(ctx, pass, sc, &sc.xn, cfg.hidden, m)?;
+        self.proj(ctx, pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m, sc.verify_rows)?;
+        self.proj(
+            ctx,
+            pass,
+            &[(&w.k, &sc.ak), (&w.v, &sc.av)],
+            &sc.xn,
+            xb,
+            m,
+            sc.verify_rows,
+        )?;
+        pass.memory_barrier()
+    }
+
+    fn attention_sessions(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Scratch,
+        w: &AttnW,
+        rows: &[BatchRow<'_, Qwen36State>],
+        il: usize,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let m = rows.len();
+        let (nq, nkv, d) = (cfg.n_head, cfg.n_head_kv, cfg.head_dim);
+        let (q, kv) = (nq * d, nkv * d);
+        self.attention_project(ctx, pass, sc, w, m)?;
+        for (r, row) in rows.iter().enumerate() {
+            let view = |t: &Tensor, width: usize| t.view(r * width, &[width]);
+            k::attn_prep(
+                ctx,
+                pass,
+                &view(&sc.qg, 2 * q)?,
+                &view(&sc.ak, kv)?,
+                &view(&sc.av, kv)?,
+                &w.q_norm,
+                &w.k_norm,
+                &view(&sc.qb, q)?,
+                &view(&sc.kb, kv)?,
+                &view(&sc.vb, kv)?,
+                1,
+                nq,
+                nkv,
+                row.state.pos,
+                cfg.rope_dim,
+                cfg.rope_theta,
+                cfg.rms_eps,
+            )?;
+        }
+        pass.memory_barrier()?;
+        let cache = |r: usize| -> Result<_> {
+            let state = &*rows[r].state;
+            let LayerState::Attn { k, v } = &state.layers[il] else {
+                anyhow::bail!("attention row {r} has GDN state")
+            };
+            Ok((k.kv(), v.kv(), state.pos + 1))
+        };
+        for r in 0..m {
+            let (k, v, len) = cache(r)?;
+            let view = |t: &Tensor| t.view(r * kv, &[1, nkv, d]);
+            attn::scatter_kv(ctx, pass, k, &view(&sc.kb)?, len - 1)?;
+            attn::scatter_kv(ctx, pass, v, &view(&sc.vb)?, len - 1)?;
+        }
+        pass.memory_barrier()?;
+        attn::sdpa_decode_split64_gated_rows(
+            ctx,
+            pass,
+            &sc.qb.view(0, &[m, nq, d])?,
+            cache,
+            &sc.qg,
+            &sc.y,
+            &sc.attn,
+            m,
+            1.0 / (d as f32).sqrt(),
+            (&sc.split_partials, &sc.split_stats),
+        )?;
+        pass.memory_barrier()?;
+        self.proj(ctx, pass, &[(&w.o, &sc.mix)], &sc.y, None, m, sc.verify_rows)?;
+        pass.memory_barrier()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attention(
         &self,
@@ -2723,18 +2950,7 @@ impl Qwen36Model {
     ) -> Result<()> {
         let cfg = &self.cfg;
         let (nq, nkv, d) = (cfg.n_head, cfg.n_head_kv, cfg.head_dim);
-        let xb = self.bf16_input(ctx, pass, sc, &sc.xn, cfg.hidden, m)?;
-        self.proj(ctx, pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m, sc.verify_rows)?;
-        self.proj(
-            ctx,
-            pass,
-            &[(&w.k, &sc.ak), (&w.v, &sc.av)],
-            &sc.xn,
-            xb,
-            m,
-            sc.verify_rows,
-        )?;
-        pass.memory_barrier()?;
+        self.attention_project(ctx, pass, sc, w, m)?;
         k::attn_prep(
             ctx,
             pass,

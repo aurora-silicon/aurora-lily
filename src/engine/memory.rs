@@ -480,6 +480,10 @@ impl ExecutionPlan {
         req: ExecutionRequest,
     ) -> anyhow::Result<Self> {
         let gpu_rows = model.max_batch_rows();
+        let slots = req.requested_batch.min(gpu_rows);
+        if slots > 1 {
+            model.resize_session_slots(ctx, scratch, slots)?;
+        }
         let limit = model.memory_limit();
         let reserved = model.session_reserve();
         let rotation_bytes = Schedule::rr_slots(

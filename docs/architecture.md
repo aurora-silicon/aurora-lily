@@ -53,8 +53,9 @@ preparation, batching, shutdown and optional timing fields.
   layout and submission boundaries. Image spans and three-axis positions
   live in `engine::media`. The original Qwen module paths remain available.
 - `engine::batch` owns the host/GPU handshake, row checks, submission
-  bookkeeping, release and timed readback. Qwen4 supplies the batched graph
-  and n-gram staging. Models with single-session kernels can instead use
+  bookkeeping, release and timed readback. Qwen4 supplies its batched graph
+  and n-gram staging. Qwen3.5/3.6 uses the same submission and completion
+  interfaces without parking. Models with single-session kernels can use
   `engine::scheduling` to swap samplers between complete decode steps.
 - `engine::calibration` holds the common 48 GiB wide-verification gate
   and the measured proposal cost curves. Each graph still chooses which
@@ -1917,7 +1918,19 @@ answer a request with the same code (`src/serve/request.rs`); they differ
 only in how the prefill's chunks run (straight through, or between the
 running rows' steps) and in how the decode runs.
 
-The batched step runs everything that touches no per-session state once
+On Qwen3.5/3.6 resident base loads, `Qwen36Model::encode_sessions` uses the
+four verification rows for independent requests. Embeddings, projections,
+normalization, dense or routed FFNs and the output head share one graph.
+Each Gated DeltaNet row reads its own convolution window and updates its
+own recurrent state. Window updates overlap the output projection. Each
+attention row rotates at its own position and scatters into its own KV
+cache. The split kernel uses the longest live row to size scratch slices
+and each row's actual length and cache stride for addressing. If the
+slices do not fit, the rows reuse scratch in sequence. The sampler follows
+the slot even when the row order changes. Fitted loads stay serial and
+assisted loads keep their existing rotation support.
+
+The Qwen4 batched step runs everything that touches no per-session state once
 over all rows with the kernels the verify pass already uses at 2 to 4 rows
 (skinny GEMMs, the fused small-batch hyper-connection read, the small-m
 MoE, the LM head), and dispatches the decode step's own kernels once per

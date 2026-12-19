@@ -74,6 +74,33 @@ source and destination pairs in submission order to `blit_tensors`.
 The graph remains responsible for synchronization and for deciding which
 state must be restored after a rejection.
 
+## Batch independent sessions
+
+Start with the small multi-row projections used for verification. Keep
+embeddings, projections and the output head together. Dispatch recurrent
+updates, rotary positions and KV writes against each row's own state.
+`qwen36::model` shows how to share projection weights and attention scratch
+across different positions and cache capacities.
+
+Advertise `Scheduling::max_batch_rows` only for loads that can resume
+single-session decode immediately after a batch. Budget sampler slots
+with `resize_session_slots`, index them by `BatchRow::slot` and write draws
+in row order. Validate inputs with `engine::batch::validate`. Advance states
+through `RowsInFlight::submitted` after committing the pass and read draws
+through `RowsInFlight::finish`. Parking is optional.
+
+Compare a growing, shrinking and reordered batch with serial streams.
+The Qwen3.5/3.6 test checks every logit, draw and penalty histogram. Set
+`LILY_QWEN36_GGUF` to a base checkpoint and run it with
+
+```sh
+cargo test --release --locked --lib -- --ignored --test-threads=1 continuous_batch_matches_serial_logits_and_draws
+```
+
+Use `lily-bench --batch-rows 2` and `--batch-rows 4` with the same prompt
+length and decode steps as a single-session control. Report aggregate and
+per-request throughput separately.
+
 ## Connect an assistant
 
 1. Validate the assistant against `DFlash2TargetInfo`. Identify the exact

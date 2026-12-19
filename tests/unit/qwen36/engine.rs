@@ -1104,3 +1104,116 @@ fn sampled_turns_resume_the_original_proposals() -> Result<()> {
     assert_eq!((drafted, accepted), (reference.drafted, reference.accepted));
     Ok(())
 }
+
+/// Different cache strides, lengths on both sides of the split boundary,
+/// and stable sampler slots even as the scheduler compacts the batch.
+#[test]
+#[ignore = "LILY_QWEN36_GGUF"]
+fn continuous_batch_matches_serial_logits_and_draws() -> Result<()> {
+    use crate::engine::CountsSlot::{Batch, Engine};
+    let path = std::env::var("LILY_QWEN36_GGUF")?;
+    let ctx = MetalContext::new()?;
+    let options = LoadOptions { mtp_drafts: 0, ..Default::default() };
+    let model = <Qwen36Model as LanguageModel>::load(&ctx, path.as_ref(), &options)?;
+    assert_eq!(model.max_batch_rows(), 4);
+    let mut sc = model.new_scratch_with_capacity(&ctx, 320)?;
+    let lengths = [63, 131, 95, 254];
+    let params = lengths.map(|len| SamplingParams {
+        seed: len as u64,
+        temperature: if len == 95 { 0.0 } else { 0.8 },
+        top_k: 16,
+        frequency_penalty: 0.5,
+        presence_penalty: 0.25,
+        ..SamplingParams::greedy()
+    });
+    let start = |id: usize, sc: &mut Scratch| -> Result<_> {
+        let n = lengths[id];
+        let mut state = model.new_state(&ctx, n + 12)?;
+        sc.begin_request();
+        let prompt: Vec<u32> = (0..n).map(|j| 1000 + ((j + id) % 23) as u32).collect();
+        crate::engine::Prefill::prefill(
+            &model,
+            &ctx,
+            &mut state,
+            sc,
+            &prompt,
+            Some(Draw { params: &params[id], step: 0 }),
+        )?;
+        Ok((id, state, sc.next_token.to_u32()?[0], 1usize))
+    };
+    let solo = |sc: &Scratch,
+                state: &mut Qwen36State,
+                token: u32,
+                draw: Draw<'_>|
+     -> Result<_> {
+        sc.next_token.view(0, &[1])?.write_bytes(&token.to_ne_bytes())?;
+        crate::engine::submit_decode(&model, &ctx, state, sc, 0, token, draw)?
+            .wait()?;
+        Ok(sc.next_token.to_u32()?[1])
+    };
+    let mut serial = Vec::new();
+    for id in 0..4 {
+        let (_, mut state, mut token, _) = start(id, &mut sc)?;
+        let mut expected = Vec::new();
+        for step in 1..=8 {
+            token = solo(&sc, &mut state, token, Draw { params: &params[id], step })?;
+            expected.push((
+                token,
+                sc.logits_last.raw_bytes().to_vec(),
+                sc.sampler().counts()?,
+            ));
+        }
+        serial.push(expected);
+    }
+
+    let mut active = Vec::new();
+    for width in [1, 2, 4, 4, 3, 2, 1] {
+        while active.len() < width {
+            let id = [0, 3, 1, 2][active.len()];
+            active.push(start(id, &mut sc)?);
+            model.move_sampler_counts(&ctx, &mut sc, Engine, Batch(id))?;
+        }
+        active.truncate(width);
+        active.reverse();
+        let mut rows: Vec<_> = active
+            .iter_mut()
+            .map(|(id, state, token, step)| BatchRow {
+                state,
+                token: *token,
+                slot: *id,
+                draw: Draw { params: &params[*id], step: *step },
+            })
+            .collect();
+        if width == 2 {
+            let slot = rows[1].slot;
+            rows[1].slot = rows[0].slot;
+            assert!(model.decode_rows(&ctx, &mut sc, &mut rows).is_err());
+            rows[1].slot = slot;
+        }
+        let draws = model.decode_rows(&ctx, &mut sc, &mut rows)?;
+        assert_eq!(draws.len(), width);
+        for (r, (id, state, token, step)) in active.iter_mut().enumerate() {
+            assert_eq!(state.pos(), lengths[*id] + *step);
+            let (expected, bits, counts) = &serial[*id][*step - 1];
+            assert!(
+                sc.session_samplers[*id].sampler.counts()? == *counts,
+                "penalty counts at slot {id}, step {step}"
+            );
+            let vocab = model.cfg.vocab;
+            let logits = sc.logits.view(r * vocab, &[vocab])?;
+            assert!(
+                logits.raw_bytes() == bits,
+                "logits changed at width {width}, row {r}, step {step}"
+            );
+            assert_eq!(draws[r], *expected, "draw at slot {id}, step {step}");
+            *token = draws[r];
+            *step += 1;
+        }
+    }
+    let (id, mut state, token, step) = active.pop().unwrap();
+    model.move_sampler_counts(&ctx, &mut sc, Batch(id), Engine)?;
+    let next = solo(&sc, &mut state, token, Draw { params: &params[id], step })?;
+    assert_eq!(next, serial[id][step - 1].0);
+    assert!(sc.logits_last.raw_bytes() == serial[id][step - 1].1);
+    Ok(())
+}

@@ -88,7 +88,7 @@ struct Cli {
     /// prompt of `--prompt-len` tokens (the synthetic sequence at a different
     /// offset per row, or consecutive slices of `--prompt-text`), decode
     /// `--decode-steps` steps together, each parked behind the one before
-    /// it as the server runs them (see `--no-park`). With `--gpu-timing`,
+    /// it when supported (see `--no-park`). With `--gpu-timing`,
     /// every step reports where its wall time went. `--drafts` then only
     /// loads the draft head, which the server's batched step catches up on
     /// every row.
@@ -1070,11 +1070,7 @@ fn bench_batched<M: LanguageModel>(
             }
             Ok((states, firsts, started.elapsed().as_secs_f64()))
         };
-    let park = !cli.no_park;
-    ensure!(
-        !park || model.supports_rows_parking(),
-        "this model cannot park batched steps; pass --no-park"
-    );
+    let park = model.supports_rows_parking() && !cli.no_park;
     // `steps` batched steps over `states`, each draw appended to its row:
     // parked behind each other (the first committed unparked, the last not
     // followed by a parked one, as a stretch of the server's scheduler), or
