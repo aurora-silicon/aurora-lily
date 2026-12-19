@@ -7,9 +7,7 @@ use super::*;
 use crate::dflash2::{DFlash2Config, Proposals, VerifyCost};
 use crate::engine::{DecodeStateApi, Speculation};
 use crate::kernels::sample::{SamplingParams, VerifyBarriers, VerifySampling, samples};
-use crate::kernels::{
-    Pos, dflash2 as df, gemma4, glm53, projection::gemv_sets_chunked,
-};
+use crate::kernels::{Pos, dflash2 as df, gemma4, glm53};
 use crate::metal::{MetalContext, PendingPass};
 use anyhow::Context;
 use std::path::Path;
@@ -270,7 +268,13 @@ impl Glimmer {
         df::cast_bf16_to_f32(ctx, &p, &pred, &sc.x, n * H)?;
         p.memory_barrier()?;
         let logits = ds.pred_logits.view(0, &[n * VOCAB])?;
-        gemv_sets_chunked(ctx, &p, &[(&self.output, &logits)], &sc.x, n)?;
+        glm53::GemvMode::WideVerify.sets_chunked(
+            ctx,
+            &p,
+            &[(&self.output, &logits)],
+            &sc.x,
+            n,
+        )?;
         d.encode_draft_block_tail(
             ctx,
             &p,

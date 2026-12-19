@@ -126,6 +126,7 @@ fn data(n: usize, offset: usize) -> Vec<f32> {
 /// Check non-adjacent matches, chunk tails and the switch to prompt GEMM.
 #[test]
 fn glimmer_mixed_projections_match_individual_dispatches() -> Result<()> {
+    use crate::kernels::glm53::GemvMode;
     use GgmlType::{Bf16, Q4K, Q5K, Q6K, Q8_0};
 
     let ctx = MetalContext::new()?;
@@ -147,10 +148,11 @@ fn glimmer_mixed_projections_match_individual_dispatches() -> Result<()> {
             let ys = weights.iter().map(output).collect::<Result<Vec<_>>>()?;
             let refs = weights.iter().map(output).collect::<Result<Vec<_>>>()?;
             let sets = std::array::from_fn::<_, 4, _>(|i| (&weights[i], &ys[i]));
+            let mode = GemvMode::WideVerify;
             let p = ctx.begin()?;
-            graph::project(&ctx, &p, &xb, &x, &sets, m)?;
+            graph::project(&ctx, &p, &xb, &x, &sets, m, mode)?;
             for (w, y) in weights.iter().zip(&refs) {
-                graph::project(&ctx, &p, &xb, &x, &[(w, y)], m)?;
+                graph::project(&ctx, &p, &xb, &x, &[(w, y)], m, mode)?;
             }
             p.commit_wait()?;
             for ((y, reference), ty) in ys.iter().zip(&refs).zip(types) {

@@ -3849,6 +3849,53 @@ fn moe_grouped_q2_k_gate_up_matches_per_pair_kernels() {
     }
 }
 
+/// Measure the actual sets of Q8_0 projections that share one input in
+/// Glimmer. Repeat a bank of valid blocks to keep fixture generation short.
+#[test]
+#[ignore = "timing only"]
+fn gemv_glimmer_timing() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(215);
+    let ty = GgmlType::Q8_0;
+    let repeat = 8;
+    for (label, cols, sizes) in [
+        ("qkv", 6656, &[4096, 256, 256, 4096][..]),
+        ("out", 4096, &[6656][..]),
+        ("gate_up", 6656, &[19968, 19968][..]),
+        ("down", 19968, &[6656][..]),
+        ("head", 6656, &[202048][..]),
+        ("ds4", 1024, &[32768][..]),
+    ] {
+        let weights: Vec<_> = sizes
+            .iter()
+            .map(|&rows| {
+                let raw = random_blocks(&mut rng, ty, 64 * cols).repeat(rows / 64);
+                QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap()
+            })
+            .collect();
+        let x = tensor(&ctx, &f32s(&mut rng, 8 * cols, -1.0, 1.0));
+        let ys: Vec<_> = sizes.iter().map(|&n| zeros(&ctx, n * 8)).collect();
+        let sets: Vec<_> = weights.iter().zip(&ys).collect();
+        for m in [1, 2, 4, 5, 6, 8] {
+            let mut best = f64::MAX;
+            for _ in 0..4 {
+                let pass = ctx.begin().unwrap();
+                for _ in 0..repeat {
+                    if label == "ds4" {
+                        gemv_sets_r2(&ctx, &pass, &sets, &x, m).unwrap();
+                    } else {
+                        GemvMode::WideVerify.sets(&ctx, &pass, &sets, &x, m).unwrap();
+                    }
+                }
+                let t = std::time::Instant::now();
+                pass.commit_wait().unwrap();
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            println!("shape {label} {m} {:.2}", best / repeat as f64 * 1e6);
+        }
+    }
+}
+
 /// The decode GEMVs at one and more rows (the verify pass's m = 2): the
 /// step's main shapes, best of five passes of `LILY_GLM53_REPEAT` calls over
 /// four weight copies; rows from `LILY_GLM53_ROWS` (default "1,2").
@@ -4035,7 +4082,7 @@ fn gemv_g16_edges_match_cpu() {
     let strided = weight(40);
     let out = |n: usize| tensor(&ctx, &vec![UNWRITTEN; n + TAIL]);
     let g16 = |m: usize, l: &GemvLayout| {
-        g16_gemv_name(&ctx, ty, cols, m, 44, l.x_group, l.x_row_stride)
+        g16_gemv_name(&ctx, ty, cols, m, 44, *l, GemvMode::Standard)
     };
     for m in 1..=GEMV_MAX_ROWS {
         // gemv_sets: one input row for all three sets (x_group 44).
@@ -5031,9 +5078,14 @@ fn wide_gemv_quantized_rows_match_one_row() {
     let (cols, rows) = (1024usize, 72usize);
     let x = f32s(&mut rng, GEMV_MAX_ROWS_WIDE * cols, -1.0, 1.0);
     let tx = tensor(&ctx, &x);
-    for ty in
-        [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q2K, GgmlType::Iq2Xxs]
-    {
+    for ty in [
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+        GgmlType::Q2K,
+        GgmlType::Iq2Xxs,
+        GgmlType::Q8_0,
+    ] {
         let raw = random_blocks(&mut rng, ty, rows * cols);
         let w = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
         let mut single = Vec::with_capacity(GEMV_MAX_ROWS_WIDE);
@@ -5130,10 +5182,34 @@ fn gemv_autotune() -> anyhow::Result<()> {
 /// produces bit-for-bit identical rows for every `m = 1..=8`.
 #[test]
 fn gemv_q4_k_r4_matches_cpu_and_is_row_invariant_m1_to_m8() {
+    check_wide_gemv(GgmlType::Q4K, 512, 20261219);
+}
+
+/// Exercise a partial final group of Q8_0 blocks (33 blocks on 16 lanes).
+#[test]
+fn gemv_q8_0_r4_matches_cpu_and_is_row_invariant_m1_to_m8() {
+    check_wide_gemv(GgmlType::Q8_0, 1056, 20261220);
+}
+
+fn check_wide_gemv(ty: GgmlType, cols: usize, seed: u64) {
     let ctx = ctx();
-    let mut rng = StdRng::seed_from_u64(20261219);
-    let ty = GgmlType::Q4K;
-    let cols = 512usize;
+    let mode =
+        if ty == GgmlType::Q8_0 { GemvMode::WideVerify } else { GemvMode::Standard };
+    if cfg!(target_os = "linux") && ctx.matrix_units() && g16_wide_enabled() {
+        let l = GemvLayout { x_group: 44, x_row_stride: cols, y_row_stride: 0 };
+        for m in 1..=GEMV_MAX_ROWS_WIDE {
+            let selected = g16_gemv_name(&ctx, ty, cols, m, 44, l, mode).unwrap();
+            if ty == GgmlType::Q8_0 {
+                assert_eq!(selected.0, format!("g16_gemv_q8_0_r4_m{m}"));
+                for other in [GemvMode::Standard, GemvMode::R2] {
+                    assert!(g16_gemv_name(&ctx, ty, 1024, m, 44, l, other).is_none());
+                }
+            } else {
+                assert_eq!(selected.0, format!("g16_gemv_q4_k_r4_m{m}"));
+            }
+        }
+    }
+    let mut rng = StdRng::seed_from_u64(seed);
     const UNWRITTEN: f32 = 1234.5;
     const TAIL: usize = 32;
     let mut weight = |rows: usize| {
@@ -5143,7 +5219,7 @@ fn gemv_q4_k_r4_matches_cpu_and_is_row_invariant_m1_to_m8() {
             mat(ty, &raw, rows, cols),
         )
     };
-    let sets = [weight(37), weight(41), weight(44)];
+    let sets = [weight(37), weight(41), weight(44), weight(11)];
     let x_all = f32s(&mut rng, GEMV_MAX_ROWS_WIDE * cols, -1.0, 1.0);
     let out = |n: usize| tensor(&ctx, &vec![UNWRITTEN; n + TAIL]);
 
@@ -5154,7 +5230,7 @@ fn gemv_q4_k_r4_matches_cpu_and_is_row_invariant_m1_to_m8() {
         let ys: Vec<Tensor> = sets.iter().map(|(w, _)| out(w.rows)).collect();
         let pairs: Vec<(&QWeight, &Tensor)> =
             sets.iter().map(|(w, _)| w).zip(&ys).collect();
-        run(&ctx, |p| gemv_sets(&ctx, p, &pairs, &tx, 1).unwrap());
+        run(&ctx, |p| mode.sets(&ctx, p, &pairs, &tx, 1).unwrap());
         for (s, ((w, cpu), y)) in sets.iter().zip(&ys).enumerate() {
             let got = y.to_f32().unwrap();
             let mut want = cpu.mv(&x_all[i * cols..(i + 1) * cols]);
@@ -5170,12 +5246,11 @@ fn gemv_q4_k_r4_matches_cpu_and_is_row_invariant_m1_to_m8() {
         let ys: Vec<Tensor> = sets.iter().map(|(w, _)| out(m * w.rows)).collect();
         let pairs: Vec<(&QWeight, &Tensor)> =
             sets.iter().map(|(w, _)| w).zip(&ys).collect();
-        run(&ctx, |p| gemv_sets(&ctx, p, &pairs, &tx, m).unwrap());
+        run(&ctx, |p| mode.sets(&ctx, p, &pairs, &tx, m).unwrap());
         for (s, ((w, cpu), y)) in sets.iter().zip(&ys).enumerate() {
             let got = y.to_f32().unwrap();
-            let mut want: Vec<f32> = (0..m)
-                .flat_map(|i| cpu.mv(&x_all[i * cols..(i + 1) * cols]))
-                .collect();
+            let mut want: Vec<f32> =
+                (0..m).flat_map(|i| cpu.mv(&x_all[i * cols..(i + 1) * cols])).collect();
             want.resize(m * w.rows + TAIL, UNWRITTEN);
             assert_close(&got, &want, 5e-5, 5e-5);
             for i in 0..m {
@@ -5198,7 +5273,7 @@ fn gemv_q4_k_r4_matches_cpu_and_is_row_invariant_m1_to_m8() {
     for m in [1, 5, 6, 8] {
         let tx = tensor(&ctx, &x_grp[..m * 10 * cols]);
         let y = out((m - 1) * 40 + w.rows);
-        run(&ctx, |p| gemv_with(&ctx, p, w, &tx, &y, m, l).unwrap());
+        run(&ctx, |p| gemv_dispatch(&ctx, p, &[(w, &y)], &tx, m, l, mode).unwrap());
         let mut want = vec![UNWRITTEN; (m - 1) * 40 + w.rows + TAIL];
         for i in 0..m {
             let yi = cpu.mv_grouped(&x_grp[i * 10 * cols..(i + 1) * 10 * cols], 4);
@@ -5214,7 +5289,7 @@ fn gemv_q4_k_r4_matches_cpu_and_is_row_invariant_m1_to_m8() {
     let x_str = f32s(&mut rng, 5 * stride + cols, -1.0, 1.0);
     let tx = tensor(&ctx, &x_str);
     let y = out(6 * w.rows);
-    run(&ctx, |p| gemv_with(&ctx, p, w, &tx, &y, 6, l).unwrap());
+    run(&ctx, |p| gemv_dispatch(&ctx, p, &[(w, &y)], &tx, 6, l, mode).unwrap());
     let mut want: Vec<f32> =
         (0..6).flat_map(|i| cpu.mv(&x_str[i * stride..i * stride + cols])).collect();
     want.resize(6 * w.rows + TAIL, UNWRITTEN);

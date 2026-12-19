@@ -1,12 +1,11 @@
 #version 460
-// Decode GEMVs for Apple G13..G16 GPUs (M1..M4: no matrix units, 32-wide
-// subgroups), dispatched by src/kernels/glm53.rs in place of glm53.comp's
-// on those GPUs only. Same bindings, params and results per row as the
-// glm53_gemv kernels they replace; each row's sums run in one fixed order
-// whatever the row count m, so a verify pass's rows equal plain decode's.
+// Decode GEMVs for 32-wide subgroups. The G13..G16 variants below
+// handle up to four rows. The wide Q4_K and Q8_0 variants at the end
+// handle up to eight rows on Linux GPUs with matrix units. Each family
+// uses one summation order across decode and verification.
 //
-// All five quant types (Q5_K, Q4_K, Q8_0, Q6_K, Q4_0) assign 8 lanes per
-// output row and reduce with a 3-step subgroupShuffleXor before any
+// On G13..G16 all five types use eight lanes per output row and a
+// 3-step subgroupShuffleXor before any
 // lane-dependent store branch, using 128 threads/WG (4 subgroups) with multi-row
 // per-thread X sharing so m=2..4 verify passes do not bottleneck on L1 LSU load
 // bandwidth:
@@ -1148,6 +1147,155 @@ void main() {
         [[unroll]] for (uint r = 0u; r < 4u; r++) {
             if (n_base + r < N) {
                 [[unroll]] for (uint i = 0u; i < Q4KR4_M; i++) {
+                    F32(Y + 4u * (uint64_t(i) * y_row_stride + uint64_t(n_base + r))).v[0] = out_v[r][i];
+                }
+            }
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Wide Q8_0 GEMV for Linux matrix-unit GPUs (e.g. Apple G17 / M5): 1 subgroup
+// per WG (32 threads), 16 lanes/row, 4 weight rows/thread (8 rows/TG) across
+// all m=1..8 with identical per-row exact-F32 summation order. Streaming one
+// activation vec4 at a time across all 4 decoded weight rows cuts activation
+// L1 load traffic 4x per thread (8x per subgroup) while keeping register
+// pressure low across both small and large projections.
+// Requires K >= 1024, K % 32 == 0, x_group >= N or x_group % 4 == 0.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_g16_gemv_q8_0_r4_m1)
+#define Q8R4_M 1u
+#elif defined(KERNEL_g16_gemv_q8_0_r4_m2)
+#define Q8R4_M 2u
+#elif defined(KERNEL_g16_gemv_q8_0_r4_m3)
+#define Q8R4_M 3u
+#elif defined(KERNEL_g16_gemv_q8_0_r4_m4)
+#define Q8R4_M 4u
+#elif defined(KERNEL_g16_gemv_q8_0_r4_m5)
+#define Q8R4_M 5u
+#elif defined(KERNEL_g16_gemv_q8_0_r4_m6)
+#define Q8R4_M 6u
+#elif defined(KERNEL_g16_gemv_q8_0_r4_m7)
+#define Q8R4_M 7u
+#elif defined(KERNEL_g16_gemv_q8_0_r4_m8)
+#define Q8R4_M 8u
+#endif
+
+#ifdef Q8R4_M
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Q8R4Pairs { u16vec4 v[]; };
+
+float g16_reduce16(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    const uint64_t X = arg(0);
+    const uint K = arg_u32(9);
+    const uint row_bytes = arg_u32(11);
+    const uint x_group = arg_u32(16);
+    const uint x_row_stride = arg_u32(17);
+    const uint y_stride_param = arg_u32(18);
+    const uint rows_per_tg = 8u;
+    uint tg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(12);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint tgs = (N + rows_per_tg - 1u) / rows_per_tg;
+        if (set == s && tg >= tgs) {
+            tg -= tgs;
+            set = s + 1u;
+            N = arg_u32(13u + s);
+        }
+    }
+    const uint64_t W = arg(1u + set);
+    const uint n0 = tg * rows_per_tg;
+    if (n0 >= N) return;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint grp = lane >> 4u;
+    const uint l = lane & 15u;
+    const uint n_base = n0 + grp * 4u;
+    uint64_t w_rows[4];
+    [[unroll]] for (uint r = 0u; r < 4u; r++) {
+        w_rows[r] = W + uint64_t(min(n_base + r, N - 1u)) * uint64_t(row_bytes);
+    }
+    const uint64_t x_base = X + 4u * uint64_t(min(n_base, N - 1u) / x_group) * uint64_t(K);
+    const uint x_stride_v4 = x_row_stride >> 2u;
+    const uint tasks = K >> 5u;
+
+    float acc[4][Q8R4_M];
+    [[unroll]] for (uint r = 0u; r < 4u; r++) {
+        [[unroll]] for (uint i = 0u; i < Q8R4_M; i++) acc[r][i] = 0.0;
+    }
+
+    for (uint t0 = 0u; t0 < tasks; t0 += 16u) {
+        const uint t = t0 + l;
+        if (t < tasks) {
+            const uint64_t off = uint64_t(t) * 34u;
+            float d[4];
+            [[unroll]] for (uint r = 0u; r < 4u; r++) {
+                d[r] = glm53_h2f(uint(U16(w_rows[r] + off).v[0]));
+            }
+            const uint64_t xt = x_base + uint64_t(t) * 128u;
+            [[unroll]] for (uint g = 0u; g < 4u; g++) {
+                u16vec4 p[4];
+                [[unroll]] for (uint r = 0u; r < 4u; r++) {
+                    p[r] = Q8R4Pairs(w_rows[r] + off + 2u).v[g];
+                }
+                {
+                    vec4 dw[4];
+                    [[unroll]] for (uint r = 0u; r < 4u; r++) {
+                        const uint pw = pack32(p[r].xy) ^ 0x80808080u;
+                        const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (pw & 0x00ff00ffu))) - f16vec2(1152.0);
+                        const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((pw >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+                        dw[r] = vec4(d[r]) * vec4(float(a.x), float(c.x), float(a.y), float(c.y));
+                    }
+                    [[unroll]] for (uint i = 0u; i < Q8R4_M; i++) {
+                        const vec4 xv = F32x4(xt).v[i * x_stride_v4 + 2u * g];
+                        [[unroll]] for (uint r = 0u; r < 4u; r++) {
+                            acc[r][i] = g16_pfma(dw[r].x, xv.x, acc[r][i]);
+                            acc[r][i] = g16_pfma(dw[r].y, xv.y, acc[r][i]);
+                            acc[r][i] = g16_pfma(dw[r].z, xv.z, acc[r][i]);
+                            acc[r][i] = g16_pfma(dw[r].w, xv.w, acc[r][i]);
+                        }
+                    }
+                }
+                {
+                    vec4 dw[4];
+                    [[unroll]] for (uint r = 0u; r < 4u; r++) {
+                        const uint pw = pack32(p[r].zw) ^ 0x80808080u;
+                        const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (pw & 0x00ff00ffu))) - f16vec2(1152.0);
+                        const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((pw >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+                        dw[r] = vec4(d[r]) * vec4(float(a.x), float(c.x), float(a.y), float(c.y));
+                    }
+                    [[unroll]] for (uint i = 0u; i < Q8R4_M; i++) {
+                        const vec4 xv = F32x4(xt).v[i * x_stride_v4 + 2u * g + 1u];
+                        [[unroll]] for (uint r = 0u; r < 4u; r++) {
+                            acc[r][i] = g16_pfma(dw[r].x, xv.x, acc[r][i]);
+                            acc[r][i] = g16_pfma(dw[r].y, xv.y, acc[r][i]);
+                            acc[r][i] = g16_pfma(dw[r].z, xv.z, acc[r][i]);
+                            acc[r][i] = g16_pfma(dw[r].w, xv.w, acc[r][i]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const uint64_t Y = arg(5u + set);
+    const uint64_t y_row_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
+    float out_v[4][Q8R4_M];
+    [[unroll]] for (uint r = 0u; r < 4u; r++) {
+        [[unroll]] for (uint i = 0u; i < Q8R4_M; i++) out_v[r][i] = g16_reduce16(acc[r][i]);
+    }
+    if (l == 0u) {
+        [[unroll]] for (uint r = 0u; r < 4u; r++) {
+            if (n_base + r < N) {
+                [[unroll]] for (uint i = 0u; i < Q8R4_M; i++) {
                     F32(Y + 4u * (uint64_t(i) * y_row_stride + uint64_t(n_base + r))).v[0] = out_v[r][i];
                 }
             }

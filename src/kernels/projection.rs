@@ -76,11 +76,25 @@ pub(crate) fn gemv_sets_chunked(
     x: &Tensor,
     m: usize,
 ) -> Result<()> {
-    ensure!(!sets.is_empty(), "GEMV of 0 sets");
-    let limit = glm53::gemv_max_rows(sets[0].0.ty);
-    gemv_chunks(sets, x, m, limit, |group, xv, _, rows| {
-        glm53::gemv_sets(ctx, pass, group, xv, rows)
-    })
+    glm53::GemvMode::Standard.sets_chunked(ctx, pass, sets, x, m)
+}
+
+impl glm53::GemvMode {
+    /// Keep the chosen reduction through the last short chunk.
+    pub(crate) fn sets_chunked(
+        self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sets: &[(&QWeight, &Tensor)],
+        x: &Tensor,
+        m: usize,
+    ) -> Result<()> {
+        ensure!(!sets.is_empty(), "GEMV of 0 sets");
+        let limit = glm53::gemv_max_rows(sets[0].0.ty);
+        gemv_chunks(sets, x, m, limit, |group, xv, _, rows| {
+            self.sets(ctx, pass, group, xv, rows)
+        })
+    }
 }
 
 /// Keep the original bindings on the common single-dispatch path. A chunk
