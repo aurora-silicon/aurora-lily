@@ -13,6 +13,7 @@ pub mod memory;
 pub mod ngram;
 pub(crate) mod prefill;
 pub(crate) mod proposals;
+pub(crate) mod rows;
 pub(crate) mod scheduling;
 pub mod sidecar;
 

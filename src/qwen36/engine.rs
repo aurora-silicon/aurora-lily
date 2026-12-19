@@ -16,12 +16,12 @@ use crate::engine::{
     BatchRow, CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions,
     PrefixVisitor, RowsInFlight, RowsStepTiming, ScratchApi, Segment, SnapshotApi,
 };
-use crate::engine::{batch, prefill};
+use crate::engine::{prefill, rows};
 use crate::kernels::attention::{KvCache, KvFormat, MAX_SEQ};
 use crate::kernels::sample::{
     SamplingParams, VerifyBarriers, VerifySampling, sample_f32, samples,
 };
-use crate::metal::{EncodedPass, MetalContext, PendingPass, host_secs};
+use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::tensor::{DType, Tensor};
 
 /// Copies the first `tokens` rows of every head of a `[heads, capacity, D]`
@@ -741,6 +741,18 @@ impl crate::engine::Prefill for Qwen36Model {
     }
 }
 
+impl rows::BatchScratch for Scratch {
+    fn buffers(&self) -> rows::Buffers<'_> {
+        rows::Buffers { tokens: &self.tokens, logits: &self.logits, draws: &self.draws }
+    }
+    fn sampler_at(
+        &self,
+        slot: usize,
+    ) -> Option<&crate::kernels::sample::SamplerScratch> {
+        self.session_samplers.get(slot).map(|s| &s.sampler)
+    }
+}
+
 impl crate::engine::Scheduling for Qwen36Model {
     fn max_batch_rows(&self) -> usize {
         // Fitted loads budget one session. Drafting also needs to keep a
@@ -759,52 +771,22 @@ impl crate::engine::Scheduling for Qwen36Model {
         rows: &mut [BatchRow<'_, Qwen36State>],
         timed: bool,
     ) -> Result<RowsInFlight<'a>> {
-        let mark = || if timed { host_secs() } else { 0.0 };
-        let began = mark();
-        let slots = self.max_batch_rows();
-        batch::validate(rows, slots, |_, _| Ok(()))?;
-        let mut tokens = [0; super::model::MAX_ROWS];
-        let mut needed = 0;
-        for (token, row) in tokens.iter_mut().zip(rows.iter()) {
-            *token = row.token;
-            needed = needed.max(row.slot + 1);
-        }
-        let tokens = &tokens[..rows.len()];
-        super::model::check_tokens(tokens, self.cfg.vocab)?;
-        // Direct engine callers can skip the server's startup planner.
-        if scratch.session_samplers.len() < needed {
-            self.resize_session_slots(ctx, scratch, needed)?;
-        }
-        scratch.stage_tokens(tokens)?;
-        for row in rows.iter_mut() {
-            self.prepare_step_inputs(row.state, scratch, row.token)?;
-        }
-        let staged = mark();
-        let pass = self.begin(ctx)?;
-        pass.set_label("decode rows");
-        self.encode_sessions(ctx, &pass, scratch, rows)?;
-        let vocab = self.cfg.vocab;
-        for (r, row) in rows.iter().enumerate() {
-            sample_f32(
+        rows::commit(self, ctx, scratch, rows, timed, |sc, layout| {
+            let pass = self.begin(ctx)?;
+            pass.set_label("decode rows");
+            self.encode_rows(
                 ctx,
                 &pass,
-                &scratch.logits.view(r * vocab, &[vocab])?,
-                &scratch.session_samplers[row.slot].sampler,
-                row.draw.params,
-                row.draw.step,
-                &scratch.draws.view(r, &[1])?,
+                &layout,
+                sc,
+                &sc.tokens,
+                Logits::All,
+                None,
+                0..self.cfg.n_layer,
+                None,
             )?;
-        }
-        let encoded = mark();
-        let pending = pass.commit()?;
-        let committed = mark();
-        Ok(RowsInFlight::submitted(
-            pending,
-            rows,
-            0,
-            None,
-            timed.then_some(batch::Submission { began, staged, encoded, committed }),
-        ))
+            Ok(pass)
+        })
     }
 
     fn finish_rows(
@@ -812,7 +794,7 @@ impl crate::engine::Scheduling for Qwen36Model {
         scratch: &Scratch,
         step: RowsInFlight<'_>,
     ) -> Result<(Vec<u32>, Option<RowsStepTiming>)> {
-        step.finish(|_, m| scratch.draws.view(0, &[m])?.to_u32())
+        rows::finish(scratch, step)
     }
 
     fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
@@ -849,13 +831,7 @@ impl crate::engine::Scheduling for Qwen36Model {
         from: CountsSlot,
         to: CountsSlot,
     ) -> Result<()> {
-        // A direct caller can park a first draw before committing any rows.
-        if let CountsSlot::Batch(i) = to
-            && i >= scratch.session_samplers.len()
-            && i < self.max_batch_rows()
-        {
-            self.resize_session_slots(ctx, scratch, i + 1)?;
-        }
+        rows::ensure_slot(self, ctx, scratch, to)?;
         swap_session_sampler(
             &mut scratch.sampling,
             &mut scratch.session_samplers,

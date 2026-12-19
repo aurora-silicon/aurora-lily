@@ -76,25 +76,36 @@ state must be restored after a rejection.
 
 ## Batch independent sessions
 
-Start with the small multi-row projections used for verification. Keep
-embeddings, projections and the output head together. Dispatch recurrent
-updates, rotary positions and KV writes against each row's own state.
-`qwen36::model` shows how to share projection weights and attention scratch
-across different positions and cache capacities.
+Use `engine::rows::Layout` to pass one sequence or independent sessions
+through the same graph. Run projections and the output head on all rows.
+Use `ProjectionRows::prepare` once per shared input and `project` for
+each group of weights. Keep specialized kernels and barrier placement
+in the graph.
 
-Advertise `Scheduling::max_batch_rows` only for loads that can resume
+Use `layout.runs()` at each operation that reads or changes session state.
+Pass the run's state, `run.packed(tensor, width)` and the explicit run
+length to the kernel. At offset zero the binding covers the original
+allocation, which can be larger than the live rows. See Glimmer's local
+and global attention and Qwen3.5/3.6's recurrent updates.
+
+Advertise `Scheduling::max_batch_rows` only on loads that can resume
 single-session decode immediately after a batch. Budget sampler slots
-with `resize_session_slots`, index them by `BatchRow::slot` and write draws
-in row order. Validate inputs with `engine::batch::validate`. Advance states
-through `RowsInFlight::submitted` after committing the pass and read draws
-through `RowsInFlight::finish`. Parking is optional.
+with `resize_session_slots`. Implement `rows::BatchScratch` with the
+verification buffers and a sampler per persistent slot. Pass the graph
+to `rows::commit` and read results with `rows::finish`. These check the
+batch, sample by slot, advance states after submission and return draws
+in row order. For a parked pass with host staging, follow Qwen4's
+`engine::batch` integration instead.
 
-Compare a growing, shrinking and reordered batch with serial streams.
-The Qwen3.5/3.6 test checks every logit, draw and penalty histogram. Set
-`LILY_QWEN36_GGUF` to a base checkpoint and run it with
+Use `engine::rows::tests::compare` to compare every logit, draw and penalty
+histogram with serial streams as a batch grows, shrinks and reorders.
+The Glimmer ring test uses generated weights. The checkpoint tests read
+`LILY_QWEN36_GGUF` and `LILY_GLIMMER_GGUF` respectively.
 
 ```sh
+cargo test --release --locked --lib -- --ignored --test-threads=1 glimmer_batch_matches_serial_at_ring_wrap
 cargo test --release --locked --lib -- --ignored --test-threads=1 continuous_batch_matches_serial_logits_and_draws
+cargo test --release --locked --lib -- --ignored --test-threads=1 glimmer_published_batch_matches_serial
 ```
 
 Use `lily-bench --batch-rows 2` and `--batch-rows 4` with the same prompt

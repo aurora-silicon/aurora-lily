@@ -268,3 +268,87 @@ fn glimmer_attention_has_no_sink_and_wraps() -> Result<()> {
     }
     Ok(())
 }
+
+/// Exercise one full local/global cycle at production dimensions. Views
+/// into a single deterministic Q4_K bank keep this small enough for a
+/// development GPU. Each block uses unit scales with a centered zero point.
+#[test]
+#[ignore = "full-width synthetic Glimmer graph"]
+fn glimmer_batch_matches_serial_at_ring_wrap() -> Result<()> {
+    use crate::engine::Scheduling;
+    use rand::{RngCore, SeedableRng, rngs::StdRng};
+
+    crate::instance::acquire()?;
+    let ctx = MetalContext::new()?;
+    let ty = GgmlType::Q4K;
+    let bank = Tensor::zeros(&ctx, &[ty.row_bytes(H)? * VOCAB], DType::I8)?;
+    let mut rng = StdRng::seed_from_u64(147);
+    let mut bytes = vec![0u8; ty.row_bytes(H)? * 256];
+    for start in (0..bank.byte_len()).step_by(bytes.len()) {
+        let n = bytes.len().min(bank.byte_len() - start);
+        rng.fill_bytes(&mut bytes[..n]);
+        for block in bytes[..n].chunks_exact_mut(ty.block_bytes()) {
+            block[..2].copy_from_slice(&f16::from_f32(0.002).to_le_bytes());
+            block[2..4].copy_from_slice(&f16::from_f32(0.015).to_le_bytes());
+            block[4..12].fill(1);
+            block[12..16].fill(0x11);
+        }
+        bank.view(start, &[n])?.write_bytes(&bytes[..n])?;
+    }
+    let w = |offset: usize, cols, rows| -> Result<QWeight> {
+        let t = bank.view(offset * ty.block_bytes(), &[ty.row_bytes(cols)? * rows])?;
+        QWeight::new(t, ty, cols, rows)
+    };
+    let norm = |width, scale| Tensor::from_f32(&ctx, &vec![scale; width], &[width]);
+    let layer = |i: usize| -> Result<Layer> {
+        let base = i * 100;
+        Ok(Layer {
+            q: w(base + 1, H, Q)?,
+            k: w(base + 2, H, KV)?,
+            v: w(base + 3, H, KV)?,
+            gate: w(base + 4, H, Q)?,
+            o: w(base + 5, Q, H)?,
+            up: w(base + 6, H, FF)?,
+            ff_gate: w(base + 7, H, FF)?,
+            down: w(base + 8, FF, H)?,
+            pre_attn: norm(H, 1.)?,
+            post_attn: norm(H, 1.)?,
+            q_norm: norm(128, 1. / 128f32.sqrt())?,
+            k_norm: norm(128, 1.)?,
+            pre_ff: norm(H, 1.)?,
+            post_ff: norm(H, 1.)?,
+        })
+    };
+    let mut model = Glimmer {
+        layers: (0..4).map(layer).collect::<Result<_>>()?,
+        embed: w(0, H, VOCAB)?,
+        output: w(0, H, VOCAB)?,
+        norm: norm(H, 1.)?,
+        buffers: vec![],
+        draft: None,
+        draft_gate: false,
+        queue_draft: false,
+        context: CONTEXT,
+        limit: None,
+        reserve: None,
+    };
+    crate::engine::rows::tests::compare(
+        &ctx,
+        &model,
+        [WINDOW + PREFILL - 65, 0, 0, 0],
+        |sc| &sc.sampler,
+    )?;
+    model.limit = Some(1 << 34);
+    assert_eq!(model.max_batch_rows(), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires LILY_GLIMMER_GGUF"]
+fn glimmer_published_batch_matches_serial() -> Result<()> {
+    use crate::engine::{LanguageModel, LoadOptions};
+    let path = std::env::var("LILY_GLIMMER_GGUF")?;
+    let ctx = MetalContext::new()?;
+    let model = Glimmer::load(&ctx, path.as_ref(), &LoadOptions::default())?;
+    crate::engine::rows::tests::compare(&ctx, &model, [0; 4], |sc| &sc.sampler)
+}
