@@ -344,3 +344,136 @@ where
     }
     Ok(())
 }
+
+/// Replay independent requests through a single target pass. Force a miss
+/// in one slot, a full hit in the other and an early stop mid-block. The
+/// next ordinary decode checks state that the speculative pass left behind.
+pub(crate) fn compare_blocks<M: LanguageModel>(
+    ctx: &MetalContext,
+    model: &M,
+    sampler: impl Fn(&M::Scratch) -> &SamplerScratch,
+) -> Result<()>
+where
+    M::Scratch: BatchScratch,
+{
+    let mut sc = model.new_scratch_with_capacity(ctx, 384)?;
+    let width = model.max_verify_batch_rows(&sc);
+    assert!(width >= 4);
+    let depth = (width / 2 - 1).min(model.max_verify_block_drafts()).min(3);
+    assert!(depth > 0);
+    let params = [0.0, 0.7].map(|temperature| SamplingParams {
+        temperature,
+        seed: 42,
+        top_k: 12,
+        presence_penalty: 0.25,
+        frequency_penalty: 0.5,
+        ..SamplingParams::greedy()
+    });
+    let start = |sc: &mut M::Scratch, i: usize| -> Result<_> {
+        sc.begin_request();
+        let mut state = model.new_state(ctx, 384)?;
+        let prompt: Vec<_> = (0..23 + 19 * i).map(|j| 1000 + (j % 13) as u32).collect();
+        let draw = Draw { params: &params[i], step: 0 };
+        crate::engine::Prefill::prefill(
+            model,
+            ctx,
+            &mut state,
+            sc,
+            &prompt,
+            Some(draw),
+        )?;
+        let pending = sc.next_token().to_u32()?[0];
+        model.move_sampler_counts(ctx, sc, Engine, Batch(1 - i))?;
+        Ok((state, pending))
+    };
+    let mut expected = Vec::new();
+    for (i, param) in params.iter().enumerate() {
+        let (mut state, mut token) = start(&mut sc, i)?;
+        let mut steps = Vec::new();
+        for step in 1..=depth + 2 {
+            token = model.decode_rows(
+                ctx,
+                &mut sc,
+                &mut [BatchRow {
+                    state: &mut state,
+                    token,
+                    slot: 1 - i,
+                    draw: Draw { params: param, step },
+                }],
+            )?[0];
+            let vocab = model.vocab_size();
+            steps.push((
+                token,
+                sc.buffers().logits.view(0, &[vocab])?.raw_bytes().to_vec(),
+                sc.sampler_at(1 - i).unwrap().counts()?,
+            ));
+        }
+        expected.push(steps);
+    }
+    for (lens, keep) in [
+        ([depth, depth], [1, depth + 1]),
+        ([0, depth], [1, depth]),
+        ([depth, 1], [depth + 1, 1]),
+    ] {
+        let mut states = [start(&mut sc, 0)?, start(&mut sc, 1)?];
+        let drafts: [Vec<u32>; 2] = std::array::from_fn(|i| {
+            let mut d: Vec<_> = expected[i][..lens[i]].iter().map(|e| e.0).collect();
+            if keep[i] <= lens[i] && lens[0] > 0 {
+                let id = &mut d[keep[i] - 1];
+                *id = (*id + 1) % model.vocab_size() as u32;
+            }
+            d
+        });
+        let mut blocks: Vec<_> = states
+            .iter_mut()
+            .enumerate()
+            .map(|(i, (state, token))| VerifyBlock {
+                row: BatchRow {
+                    state,
+                    token: *token,
+                    slot: 1 - i,
+                    draw: Draw { params: &params[i], step: 1 },
+                },
+                drafts: &drafts[i],
+            })
+            .collect();
+        blocks[1].row.slot = 1;
+        assert!(model.verify_batch(ctx, &mut sc, &mut blocks).is_err());
+        blocks[1].row.slot = 0;
+        let draws = model.verify_batch(ctx, &mut sc, &mut blocks)?;
+        assert_eq!(draws.len(), 2 + lens.iter().sum::<usize>());
+        let mut offset = 0;
+        for (i, b) in blocks.iter_mut().enumerate() {
+            let end = offset + 1 + lens[i];
+            let pos = b.row.state.pos();
+            let group = &draws[offset..end];
+            for (r, &token) in group[..keep[i]].iter().enumerate() {
+                assert_eq!(token, expected[i][r].0, "block {i} draw {r}");
+            }
+            model.finish_verify_block(ctx, &mut sc, b, offset, group, keep[i])?;
+            assert_eq!(b.row.state.pos(), pos + keep[i]);
+            assert!(
+                sc.sampler_at(1 - i).unwrap().counts()? == expected[i][keep[i] - 1].2
+            );
+            b.row.token = group[keep[i] - 1];
+            b.row.draw.step += keep[i];
+            offset = end;
+        }
+        let mut rows: Vec<_> = blocks.into_iter().map(|b| b.row).collect();
+        let next = model.decode_rows(ctx, &mut sc, &mut rows)?;
+        for (i, row) in rows.iter().enumerate() {
+            let (token, bits, counts) = &expected[i][keep[i]];
+            assert_eq!(next[i], *token, "resumed block {i}");
+            let vocab = model.vocab_size();
+            assert!(
+                sc.buffers().logits.view(i * vocab, &[vocab])?.raw_bytes() == bits,
+                "block {i} state after retaining {} of {} rows",
+                keep[i],
+                lens[i] + 1
+            );
+            model.move_sampler_counts(ctx, &mut sc, Batch(row.slot), Engine)?;
+            assert!(sampler(&sc).counts()? == *counts);
+        }
+    }
+    Ok(())
+}

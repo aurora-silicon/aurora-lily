@@ -415,6 +415,9 @@ fn glimmer_batch_matches_serial_at_ring_wrap() -> Result<()> {
         [WINDOW + PREFILL - 65, 0, 0, 0],
         |sc| &sc.sampling.sampler,
     )?;
+    crate::engine::rows::tests::compare_blocks(&ctx, &model, |sc| {
+        &sc.sampling.sampler
+    })?;
     model.limit = Some(1 << 34);
     assert_eq!(model.max_batch_rows(), 0);
     Ok(())
@@ -457,6 +460,9 @@ fn glimmer_dflash2_batch_matches_serial() -> Result<()> {
         |sc| &sc.sampling.sampler,
         |state| state.draft.as_ref().unwrap().recent_kv(state.pos, 8),
     )?;
+    crate::engine::rows::tests::compare_blocks(&ctx, &model, |sc| {
+        &sc.sampling.sampler
+    })?;
     // Simulate the last two available positions after returning to solo
     // decode. A copied block may extend beyond the neural draft limit.
     use crate::engine::Speculation;

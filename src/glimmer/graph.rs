@@ -422,7 +422,7 @@ impl Glimmer {
                 0,
                 &sc.dequant,
             )?;
-        } else if let Layout::Sessions(_) = layout
+        } else if matches!(layout, Layout::Sessions(_) | Layout::Blocks(_))
             && let (Some(d), Some(ds)) = (&self.draft, &sc.draft)
         {
             // The taps are packed in run order. Each row advances its own
@@ -434,9 +434,9 @@ impl Glimmer {
                 &ds.aux_prefill,
                 m,
                 |i| {
-                    let s = layout.state_at(i);
+                    let (s, within) = layout.state_and_offset_at(i);
                     let draft = s.draft.as_ref().context("missing assistant state")?;
-                    Ok((draft, s.pos, 0))
+                    Ok((draft, s.pos + within, 0))
                 },
                 &sc.dequant,
             )?;

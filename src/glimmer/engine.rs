@@ -3,7 +3,9 @@
 use super::cache::{PER_TOKEN, State};
 use super::graph::{Scratch, SessionSampler};
 use super::*;
-use crate::engine::{BatchRow, RowsInFlight, RowsStepTiming, prefill, rows};
+use crate::engine::{
+    BatchRow, RowsInFlight, RowsStepTiming, VerifyBlock, prefill, rows,
+};
 use crate::engine::{
     CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, MemoryPolicy,
     ModelState, Prefill, Scheduling, ScratchApi, VisionMode, VisionTower, scheduling,
@@ -259,6 +261,37 @@ impl Scheduling for Glimmer {
 
     fn supports_speculation_turns(&self) -> bool {
         self.draft.is_some() && self.max_batch_rows() > 0
+    }
+
+    fn max_verify_batch_rows(&self, _sc: &Scratch) -> usize {
+        if self.max_batch_rows() > 0 { VERIFY } else { 0 }
+    }
+
+    fn verify_batch(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Scratch,
+        blocks: &mut [VerifyBlock<'_, State>],
+    ) -> Result<Vec<u32>> {
+        ensure!(
+            blocks.iter().all(|b| b.row.state.pending.is_none()),
+            "Glimmer verification still pending"
+        );
+        rows::verify(self, ctx, sc, blocks)
+    }
+
+    fn finish_verify_block(
+        &self,
+        _ctx: &MetalContext,
+        sc: &mut Scratch,
+        block: &mut VerifyBlock<'_, State>,
+        _offset: usize,
+        draws: &[u32],
+        kept: usize,
+    ) -> Result<()> {
+        // The target and assistant rings both reserve a full verification
+        // window. The next pass overwrites rejected entries before reading.
+        rows::finish_block(sc, block, draws, kept)
     }
 
     rows::device_batch!();
