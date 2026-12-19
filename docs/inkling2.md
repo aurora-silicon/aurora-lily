@@ -175,3 +175,26 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   **17.8 tok/s** end-to-end decode (73 generated tokens, 50/66 drafts accepted, 19.5 tok/s GPU steady-state,
   identical greedy token IDs to plain decode), **13.0 tok/s** plain decode (`77.2 ms/tok`),
   **49.9 tok/s** prefill (256 tokens, 64-row chunks).
+
+#### Batched attention on a reduced native checkpoint (2026-12-19)
+
+To fit four resident sessions on the M4 Air, the test kept all 48 layer
+visits and the original attention weights, with the first 16 experts in
+each layer, eight selected per token, and the first 16,384 vocabulary
+entries. The full checkpoint can have different throughput and routing.
+
+The table gives aggregate decode tokens/s, median and range over four
+interleaved pairs on mains power. Both builds ran `lily-bench` with
+`--prompt-len 64 --decode-steps 32 --gpu-timing`, GPU parking, greedy
+sampling, `LILY_ANE_PREFILL=0` and the indicated `--batch-rows`.
+
+| Rows | Serial attention within each batch | Grouped attention |
+|---:|---:|---:|
+| 1 | 18.92 (18.79–19.32) | 18.97 (18.61–19.27) |
+| 2 | 27.23 (27.14–27.33) | 27.57 (27.41–27.79) |
+| 4 | 26.25 (26.14–26.38) | 26.86 (26.76–26.94) |
+
+All paired token digests matched. The throughput changes fall inside
+the usual 3–4% noise band. A separate four-row kernel profile confirmed
+that the same 192 M8 attention splits needed 48 combines per step, down
+from 192. Rows with different chunk counts can need more combines.
