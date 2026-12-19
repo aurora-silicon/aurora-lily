@@ -1157,8 +1157,49 @@ pub fn wo_sconv4_bf16(
     rows: usize,
     channels: usize,
 ) -> Result<()> {
+    wo_sconv4_bf16_rows(
+        ctx,
+        pass,
+        x,
+        w,
+        conv_w,
+        &[history],
+        y,
+        trace,
+        residual,
+        rows,
+        channels,
+    )
+}
+
+/// A single history advances over consecutive tokens. With one history per
+/// row only the projection is shared, and each history advances exactly once.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wo_sconv4_bf16_rows(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    w: &QWeight,
+    conv_w: &Tensor,
+    histories: &[&Tensor],
+    y: &Tensor,
+    trace: Option<&Tensor>,
+    residual: Option<&Tensor>,
+    rows: usize,
+    channels: usize,
+) -> Result<()> {
+    let sessions = histories.len() > 1;
     ensure!(
-        wo_sconv4_bf16_supported(w, x, conv_w, history, y, trace, residual, rows, channels, 4),
+        histories.len() == 1
+            || (sessions && histories.len() == rows && rows <= 4 && trace.is_none()),
+        "wo_sconv4_bf16 invalid history count or trace"
+    );
+    let history = histories[0];
+    ensure!(
+        wo_sconv4_bf16_supported(
+            w, x, conv_w, history, y, trace, residual, rows, channels, 4
+        ),
         "wo_sconv4_bf16 unsupported shape/dtype"
     );
     let need_x = rows
@@ -1179,7 +1220,15 @@ pub fn wo_sconv4_bf16(
     ensure!(x.numel() >= need_x, "wo_sconv4_bf16 x too small");
     ensure!(w.t.byte_len() >= need_w, "wo_sconv4_bf16 w too small");
     ensure!(conv_w.numel() >= need_cw, "wo_sconv4_bf16 conv_w too small");
-    ensure!(history.numel() >= need_hist, "wo_sconv4_bf16 history too small");
+    for (i, hist) in histories.iter().enumerate() {
+        ensure!(
+            hist.dtype() == DType::F32 && hist.numel() >= need_hist,
+            "wo_sconv4_bf16 invalid history"
+        );
+        for other in &histories[..i] {
+            crate::kernels::ensure_disjoint(hist, other, "wo_sconv4_bf16 histories")?;
+        }
+    }
     ensure!(y.numel() >= need_y, "wo_sconv4_bf16 y too small");
     if let Some(t) = trace {
         let need_tr = (2 + rows)
@@ -1191,13 +1240,10 @@ pub fn wo_sconv4_bf16(
         ensure!(r.numel() >= need_y, "wo_sconv4_bf16 residual too small");
     }
     // Enforce disjointness between writable outputs and `readonly` inputs (`x`, `w`, `conv_w`).
-    for (label, out) in [("y", y), ("history", history)]
-        .into_iter()
-        .chain(trace.map(|t| ("trace", t)))
-    {
-        crate::kernels::ensure_disjoint(out, x, &format!("wo_sconv4_bf16 {label}/x"))?;
-        crate::kernels::ensure_disjoint(out, &w.t, &format!("wo_sconv4_bf16 {label}/w"))?;
-        crate::kernels::ensure_disjoint(out, conv_w, &format!("wo_sconv4_bf16 {label}/conv_w"))?;
+    for out in std::iter::once(y).chain(histories.iter().copied()).chain(trace) {
+        crate::kernels::ensure_disjoint(out, x, "wo_sconv4_bf16 output/x")?;
+        crate::kernels::ensure_disjoint(out, &w.t, "wo_sconv4_bf16 output/w")?;
+        crate::kernels::ensure_disjoint(out, conv_w, "wo_sconv4_bf16 output/conv_w")?;
     }
     const NAMES: [&str; 8] = [
         "inkling2_wo_sconv4_bf16_m1",
@@ -1209,18 +1255,31 @@ pub fn wo_sconv4_bf16(
         "inkling2_wo_sconv4_bf16_m7",
         "inkling2_wo_sconv4_bf16_m8",
     ];
-    let p = ctx.pipeline(NAMES[rows - 1], SOURCE, MslVersion::V3_1)?;
+    let name = match histories.len() {
+        2 => "inkling2_wo_sconv4_bf16_sessions_m2",
+        3 => "inkling2_wo_sconv4_bf16_sessions_m3",
+        4 => "inkling2_wo_sconv4_bf16_sessions_m4",
+        _ => NAMES[rows - 1],
+    };
+    let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    let mut bindings = [
+        x.binding(),
+        w.t.binding(),
+        conv_w.binding(),
+        history.binding(),
+        y.binding(),
+        trace.unwrap_or(history).binding(),
+        residual.unwrap_or(y).binding(),
+        history.binding(),
+        history.binding(),
+        history.binding(),
+    ];
+    for (dst, hist) in bindings[7..].iter_mut().zip(&histories[1..]) {
+        *dst = hist.binding();
+    }
     pass.dispatch_at(
         &p,
-        &[
-            x.binding(),
-            w.t.binding(),
-            conv_w.binding(),
-            history.binding(),
-            y.binding(),
-            trace.unwrap_or(history).binding(),
-            residual.unwrap_or(y).binding(),
-        ],
+        &bindings[..6 + histories.len()],
         &[
             &u32_bytes(channels),
             &u32_bytes(w.cols),

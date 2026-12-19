@@ -2985,7 +2985,8 @@ impl Inkling2Model {
             let attn_res =
                 if plan.block_save_idx.is_none() { Some(&sc.inp_sa) } else { None };
             #[cfg(target_os = "linux")]
-            let wo_sconv_fused = !ane_wo_done
+            let wo_sconv_fused = (!sessions || rows <= 4)
+                && !ane_wo_done
                 && !use_wo_bf16
                 && !parallel_sconv
                 && ik::wo_sconv4_bf16_supported(
@@ -3005,19 +3006,23 @@ impl Inkling2Model {
 
             if wo_sconv_fused {
                 #[cfg(target_os = "linux")]
-                for run in layout.runs() {
-                    let residual = attn_res.map(|t| run.packed(t, h)).transpose()?;
-                    ik::wo_sconv4_bf16(
+                {
+                    let mut histories = [&slot_cache.attn_hist; 4];
+                    let count = if sessions { rows } else { 1 };
+                    for (r, hist) in histories[..count].iter_mut().enumerate().skip(1) {
+                        *hist = &layout.state_at(r).slots[slot].attn_hist;
+                    }
+                    ik::wo_sconv4_bf16_rows(
                         ctx,
                         cp,
-                        &*run.packed(&sc.attn_out, q_w)?,
+                        &sc.attn_out,
                         &layer.wo,
                         &layer.attn_post_conv,
-                        &run.state.slots[slot].attn_hist,
-                        &*run.packed(&sc.cur, h)?,
+                        &histories[..count],
+                        &sc.cur,
                         tr.map(|t| &t[2]),
-                        residual.as_deref(),
-                        run.len,
+                        attn_res,
+                        rows,
                         h,
                     )?;
                 }
