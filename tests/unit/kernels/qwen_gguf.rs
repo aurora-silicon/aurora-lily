@@ -6271,6 +6271,110 @@ fn gemm_q8_0_i8_preserves_tiny_representable_bf16_groups() {
     }
 }
 
+/// The `M <= 16` single-tile kernel (`qg_gemm_q8_0_nt_nax_i8_direct_m16`)
+/// produces bit-for-bit identical BF16 output to the 64x64 general kernel
+/// (`qg_gemm_q8_0_nt_nax_i8_direct`) across ragged/aligned `M <= 16`, odd/even
+/// `N` and `c_col_off`, and multi-part outputs.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_q8_0_i8_sets_m16_matches_direct_bitwise() {
+    let ctx = ctx();
+    if !i8_dense_enabled(&ctx) {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(9402);
+    let q_pipe = ctx.pipeline("quant_bf16_to_i8_g32_b", SOURCE, MslVersion::V4_0).unwrap();
+    let ref_pipe =
+        ctx.pipeline("qg_gemm_q8_0_nt_nax_i8_direct", SOURCE, MslVersion::V4_0).unwrap();
+
+    for (m, k, part_ns) in [
+        (1usize, 64usize, vec![17usize]),
+        (7, 96, vec![15, 19]),
+        (15, 128, vec![33, 64]),
+        (16, 256, vec![64, 130]),
+    ] {
+        let total_n: usize = part_ns.iter().sum();
+        let (x_cpu, tx) = bf16_input(&ctx, &mut rng, m * k);
+        let tx = tx.view(0, &[m, k]).unwrap();
+        let mut parts = Vec::new();
+        let mut w_cpu = Vec::with_capacity(total_n * k);
+        for &pn in &part_ns {
+            let raw = random_blocks(&mut rng, GgmlType::Q8_0, pn * k);
+            w_cpu.extend_from_slice(&decode(GgmlType::Q8_0, &raw));
+            parts.push(QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, k, pn).unwrap());
+        }
+        let need = gemm_q8_0_i8_scratch_bytes(m, k).unwrap();
+        let scratch = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).unwrap();
+        let out_m16 = Tensor::zeros(&ctx, &[m, total_n], DType::BF16).unwrap();
+        let out_ref = Tensor::zeros(&ctx, &[m, total_n], DType::BF16).unwrap();
+
+        run(&ctx, |p| {
+            gemm_q8_0_i8_sets(&ctx, p, &tx, &[(&parts, &out_m16)], &scratch).unwrap();
+        });
+        run(&ctx, |p| {
+            let (aq_b, am_b) = i8_g32_b_bindings(&scratch, m, k).unwrap();
+            p.dispatch_at(
+                &q_pipe,
+                &[tx.binding(), aq_b, am_b],
+                &[&u32_bytes(m), &u32_bytes(k)],
+                Grid::Threadgroups { groups: (k / 32, m.div_ceil(16), 1), threadgroup: (128, 1, 1) },
+            )
+            .unwrap();
+            p.level_barrier(&[&scratch]).unwrap();
+            let mut off = 0usize;
+            for part in &parts {
+                p.dispatch_at(
+                    &ref_pipe,
+                    &[aq_b, am_b, part.t.binding(), out_ref.binding()],
+                    &[
+                        &u32_bytes(m),
+                        &u32_bytes(part.rows),
+                        &u32_bytes(k),
+                        &u32_bytes(part.row_bytes),
+                        &u32_bytes(total_n),
+                        &u32_bytes(off),
+                    ],
+                    Grid::Threadgroups {
+                        groups: (part.rows.div_ceil(64), m.div_ceil(64), 1),
+                        threadgroup: (128, 1, 1),
+                    },
+                )
+                .unwrap();
+                off += part.rows;
+            }
+            p.level_barrier(&[&out_ref]).unwrap();
+        });
+
+        let got = out_m16.to_f32().unwrap();
+        let ref_got = out_ref.to_f32().unwrap();
+        let got_bits: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+        let ref_bits: Vec<u32> = ref_got.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got_bits, ref_bits, "m16 vs direct mismatch at {m}x{total_n}x{k}");
+
+        let mut expect = vec![0f32; m * total_n];
+        for r in 0..m {
+            for c in 0..total_n {
+                expect[r * total_n + c] =
+                    dot(&x_cpu[r * k..(r + 1) * k], &w_cpu[c * k..(c + 1) * k]);
+            }
+        }
+        let rms = (got
+            .iter()
+            .zip(&expect)
+            .map(|(a, b)| f64::from(a - b).powi(2))
+            .sum::<f64>()
+            / got.len() as f64)
+            .sqrt();
+        let out_rms = (expect.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+            / expect.len() as f64)
+            .sqrt();
+        assert!(
+            rms <= 1.2e-2 * out_rms.max(1e-6),
+            "gemm_q8_0_i8 m16 ({m}x{total_n}x{k}): rms {rms} of {out_rms}"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn hc_read_fast_q8_0_matches_unfused_across_m3_to_m8() {
