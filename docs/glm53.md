@@ -166,7 +166,13 @@ token and 89/100 first tokens (ds4's own references 0.458 to 0.462 and 89 to
 predictable the text is (greedy runs, which gave plain decoding's tokens);
 prefill 220 tok/s at 1K tokens and 160 at 4K.
 
+## Concurrent requests
+
+A resident load with `--mtp-drafts 0` and no memory limit can decode up to
+four requests together. Each request keeps its own cache and sampler.
+Use `--max-batch 1` for serial service. Loads with MTP, DFlash2 or a
+memory limit serve one request at a time. See [batching](server.md#batching).
+
 ## Not implemented
 
-Batching across sessions (the server decodes one request at a time), sessions
-saved to disk, vision, Metal kernels.
+Vision and Metal kernels.

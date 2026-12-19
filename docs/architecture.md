@@ -57,8 +57,8 @@ preparation, batching, shutdown and optional timing fields.
   and n-gram staging. Models with single-session kernels can use
   `engine::scheduling` to swap samplers between complete decode steps.
 - `engine::rows` maps packed activations to session state. Qwen3.5/3.6,
-  Gemma 4, Inkling 2 and Glimmer use it for unparked submission, sampling
-  and readback.
+  Gemma 4, Inkling 2, Glimmer, GLM 5.3 Flash and DeepSeek V4 Flash use it
+  for unparked submission, sampling and readback.
   `kernels::projection::ProjectionRows` selects the small-row GEMV or
   prompt GEMM path at the graph's chosen threshold.
 - `engine::calibration` holds the common 48 GiB wide-verification gate
@@ -1922,8 +1922,9 @@ answer a request with the same code (`src/serve/request.rs`); they differ
 only in how the prefill's chunks run (straight through, or between the
 running rows' steps) and in how the decode runs.
 
-Qwen3.5/3.6, Glimmer, Gemma 4 and Inkling 2 share the GPU layer traversal
-within each model for prefill, decode, verification and continuous batching. Four consecutive verification tokens
+Qwen3.5/3.6, Glimmer, Gemma 4, Inkling 2, GLM 5.3 Flash and DeepSeek V4
+Flash share the GPU layer traversal within each model for prefill, decode,
+verification and continuous batching. Four consecutive verification tokens
 make one causal run (`Layout::Sequence`). Four independent requests make
 four one-token runs (`Layout::Sessions`). Embeddings, projections,
 normalization, FFNs and the output head operate on the packed rows in
@@ -1950,6 +1951,15 @@ and saves each session's last hidden vector. Inkling keeps the K, V,
 post-attention and post-FFN convolution histories separate at every
 logical visit. Its independent rows use the decode expert reduction,
 with one gate/up dispatch and a fused down projection per session.
+
+GLM 5.3 Flash updates the KDA recurrence and pooled keys separately for
+each session. Its DSA kernels reuse selection and reduction scratch after
+each run and write the result to that run's packed row. DeepSeek V4 Flash
+pools each session's compressor projections before updating its rings.
+It uses the session position for rotary embeddings, the raw window and
+the compressed prefix. Both models project indexer queries for the batch
+if any session needs sparse attention. Only the sessions past their own
+selection threshold run the indexer. Fitted and assisted loads stay serial.
 
 The Qwen4 batched step runs everything that touches no per-session state once
 over all rows with the kernels the verify pass already uses at 2 to 4 rows

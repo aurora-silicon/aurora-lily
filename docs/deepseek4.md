@@ -26,7 +26,7 @@ support file published beside it. The implementation follows antirez's ds4
 
 ```sh
 lily --model ~/models/DeepSeek-V4-Flash-Q2/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf \
-    --max-seq 65536 --cache-bytes 9G --pin-weights off --max-batch 1 [--mtp-drafts 5]
+    --max-seq 65536 --cache-bytes 9G --pin-weights off [--mtp-drafts 5]
 ```
 
 A `.gguf` path as `--model` selects the model from the file's architecture
@@ -138,7 +138,13 @@ prefills at 900 to 950 tok/s, decode 49 to 57 tok/s. Greedy DSpark, 256
 tokens: raw C 79 tok/s (96% of drafts kept, 4.8 tokens a step), a code
 prompt 73, English prose 45, raw Italian 53, against 41 to 44 plain.
 
+## Concurrent requests
+
+A resident load with `--mtp-drafts 0` and no memory limit can decode up to
+four requests together. Each request keeps its own cache and sampler.
+Use `--max-batch 1` for serial service. Loads with DSpark or a
+memory limit serve one request at a time. See [batching](server.md#batching).
+
 ## Not implemented
 
-Batching across sessions (the server decodes one request at a time), sessions
-saved to disk, vision.
+Vision.

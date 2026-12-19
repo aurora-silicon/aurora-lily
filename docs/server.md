@@ -348,11 +348,11 @@ and the cache budget. `--max-batch 1` serves one at a time. Prefills run
 one at a time and can yield to ongoing decodes between chunks. Extra
 requests wait in the queue (`--queue`), with HTTP 503 when it fills.
 
-Qwen4, Qwen3.5/3.6, Gemma 4, Inkling 2 and Muse Glimmer 1.5 can decode
-up to four requests in one GPU pass. On the latter four this happens
-automatically when all weights are resident, no drafter is loaded and
-no explicit or automatic memory limit applies. Set `--mtp-drafts 0`
-to leave a companion drafter unloaded. Each request keeps its own sampler
+Qwen4 can decode up to four requests in one GPU pass. Qwen3.5/3.6,
+Gemma 4, Inkling 2, Muse Glimmer 1.5, GLM 5.3 Flash and DeepSeek V4 Flash
+also batch automatically when all weights are resident, no drafter is
+loaded and no explicit or automatic memory limit applies. Set
+`--mtp-drafts 0` to leave the drafter unloaded. Each request keeps its own sampler
 and cache. Check `timings.batch.max_rows` and `batched_tokens` in a
 response to see how much work it shared.
 
@@ -361,9 +361,7 @@ The Qwen4 expert-cache plan reserves one session
 and rejects an explicit `--max-batch` above 1. Gemma and Inkling also
 report expert-cache activity, with their own memory and session limits.
 
-GLM 5.3 and DeepSeek V4 can rotate
-requests on resident loads without a drafter. Qwen3.5/3.6 can rotate
-speculative requests when a drafter is loaded. GPU batching takes
+Qwen3.5/3.6 can rotate speculative requests with a drafter. GPU batching takes
 precedence when available. Rotation is off by default. Set `LILY_SESSION_RR=1`
 to let active requests take turns on the GPU, each using its own sampler
 and the ordinary single-session decode path. A turn targets 12 tokens,

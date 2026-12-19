@@ -265,3 +265,21 @@ fn compressed_prefix_and_recurrent_session_bytes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires LILY_DS4_GGUF"]
+fn deepseek4_batch_matches_serial() -> Result<()> {
+    let path = std::env::var("LILY_DS4_GGUF")?;
+    let ctx = MetalContext::new()?;
+    let model = <Ds4Model as LanguageModel>::load(
+        &ctx,
+        path.as_ref(),
+        &LoadOptions::default(),
+    )?;
+    // The first session crosses into sparse selection at width four.
+    // A second is already sparse. A third finishes a pool at position 127.
+    let first_sparse = 4 * (super::super::model::TOP_K + 1) - 1;
+    rows::tests::compare(&ctx, &model, [first_sparse - 65, first_sparse, 32, 0], |sc| {
+        &sc.sampler
+    })
+}
