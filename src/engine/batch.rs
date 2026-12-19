@@ -116,29 +116,39 @@ pub(crate) fn validate<S: DecodeStateApi>(
     Ok(())
 }
 
+/// Both successors need a host release before their draws are collected.
+/// Only a graph with late host inputs needs to stop the GPU.
+pub(crate) enum Park {
+    Device,
+    Host(SharedEvent, u64),
+}
+
 /// Queue a successor without touching host token IDs. Its input is the
 /// previous draw buffer. A failed submission must return the sync value
 /// immediately because no in-flight handle will release it.
 pub(crate) fn park<'a, S: DecodeStateApi, P>(
     rows: &mut [BatchRow<'_, S>],
     after: &RowsInFlight<'a>,
-    sync: &StepSync,
+    sync: Option<&StepSync>,
     timed: bool,
     prepare: impl FnOnce(&[BatchRow<'_, S>], usize, usize) -> Result<P>,
-    encode: impl FnOnce(P, &[BatchRow<'_, S>], u64) -> Result<ComputePass<'a>>,
+    encode: impl FnOnce(P, &[BatchRow<'_, S>], Option<u64>) -> Result<ComputePass<'a>>,
 ) -> Result<RowsInFlight<'a>> {
     let mark = || if timed { host_secs() } else { 0.0 };
     let began = mark();
+    ensure!(!after.is_parked(), "release the preceding step before parking another");
     after.check_rows(rows)?;
     let out = 1 - after.out;
     let prepared = prepare(rows, after.out, out)?;
-    let value = sync.arm()?;
+    let value = sync.map(StepSync::arm).transpose()?;
     let pass = encode(prepared, rows, value).and_then(|pass| pass.end());
     let encoded = mark();
     let pending = match pass.and_then(|pass| pass.commit()) {
         Ok(pending) => pending,
         Err(e) => {
-            sync.release()?;
+            if let Some(sync) = sync {
+                sync.release()?;
+            }
             return Err(e);
         }
     };
@@ -147,7 +157,10 @@ pub(crate) fn park<'a, S: DecodeStateApi, P>(
         pending,
         rows,
         out,
-        Some((sync.event.clone(), value)),
+        Some(match sync.zip(value) {
+            Some((sync, value)) => Park::Host(sync.event.clone(), value),
+            None => Park::Device,
+        }),
         timed.then_some(Submission { began, staged: 0.0, encoded, committed }),
     ))
 }
@@ -165,7 +178,7 @@ impl<'a> RowsInFlight<'a> {
         pending: PendingPass<'a>,
         rows: &mut [BatchRow<'_, S>],
         out: usize,
-        park: Option<(SharedEvent, u64)>,
+        park: Option<Park>,
         timing: Option<Submission>,
     ) -> Self {
         for row in rows.iter_mut() {
@@ -192,7 +205,7 @@ impl<'a> RowsInFlight<'a> {
     /// Always signal a claimed event, even when staging fails.
     pub(crate) fn release<S: DecodeStateApi>(
         &mut self,
-        sync: &StepSync,
+        sync: Option<&StepSync>,
         rows: &mut [BatchRow<'_, S>],
         stage: impl FnOnce(&mut [BatchRow<'_, S>]) -> Result<()>,
     ) -> Result<()> {
@@ -200,17 +213,21 @@ impl<'a> RowsInFlight<'a> {
         let timed = step.marks.is_some();
         let mark = || if timed { host_secs() } else { 0.0 };
         let staging = mark();
-        let (_, value) = step.park.clone().ok_or_else(|| {
-            anyhow::anyhow!("releasing a batched step that is not parked")
-        })?;
-        ensure!(
-            sync.armed() == value,
-            "the parked batched step waits for {value}, the step sync holds {}",
-            sync.armed()
-        );
+        match (&step.park, sync) {
+            (Some(Park::Device), None) => {}
+            (Some(Park::Host(_, value)), Some(sync)) => ensure!(
+                sync.armed() == *value,
+                "the parked batched step waits for {value}, the step sync holds {}",
+                sync.armed()
+            ),
+            (None, _) => anyhow::bail!("releasing a batched step that is not parked"),
+            _ => anyhow::bail!("batched step has a different release protocol"),
+        }
         let staged = step.check_rows(rows).and_then(|()| stage(rows));
         step.park = None;
-        sync.release()?;
+        if let Some(sync) = sync {
+            sync.release()?;
+        }
         staged?;
         if let Some(marks) = &mut step.marks {
             marks.parked_staging = Some(staging);

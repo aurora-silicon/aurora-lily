@@ -311,7 +311,7 @@ impl Qwen4ExpModel {
         batch::park(
             rows,
             after,
-            &s.sync,
+            Some(&s.sync),
             timed,
             |rows, input, output| {
                 batch::validate(rows, self.batch_rows(), |r, state| {
@@ -326,17 +326,7 @@ impl Qwen4ExpModel {
             |(ps, bs, ids, draws), rows, value| {
                 let pass = self.begin_batched(ctx, rows.len())?;
                 pass.set_label("decode rows");
-                self.encode_rows(
-                    ctx,
-                    &pass,
-                    rows,
-                    s,
-                    &ps,
-                    bs,
-                    &ids,
-                    &draws,
-                    Some(value),
-                )?;
+                self.encode_rows(ctx, &pass, rows, s, &ps, bs, &ids, &draws, value)?;
                 Ok(pass)
             },
         )
@@ -351,7 +341,7 @@ impl Qwen4ExpModel {
         step: &mut RowsInFlight<'_>,
         rows: &mut [BatchRow<'_, DecodeState>],
     ) -> Result<()> {
-        step.release(&s.sync, rows, |rows| {
+        step.release(Some(&s.sync), rows, |rows| {
             let (ps, _) = self.batch_views(s, rows.len())?;
             self.stage_batch_rows(&ps, rows)
         })

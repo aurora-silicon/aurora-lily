@@ -753,6 +753,36 @@ impl rows::BatchScratch for Scratch {
     }
 }
 
+impl rows::DeviceGraph for Qwen36Model {
+    fn encode_batch<'c>(
+        &self,
+        ctx: &'c MetalContext,
+        sc: &Scratch,
+        layout: rows::Layout<'_, Self::State>,
+        ids: &Tensor,
+    ) -> Result<crate::metal::ComputePass<'c>> {
+        let pass = self.begin(ctx)?;
+        pass.set_label("decode rows");
+        self.encode_rows(
+            ctx,
+            &pass,
+            &layout,
+            sc,
+            ids,
+            Logits::All,
+            None,
+            0..self.cfg.n_layer,
+            None,
+        )?;
+        Ok(pass)
+    }
+
+    fn note_input(state: &mut Self::State, pos: usize, token: u32) {
+        state.draft_vocab.note(pos, &[token]);
+        state.last_mtp_drafts.clear();
+    }
+}
+
 impl crate::engine::Scheduling for Qwen36Model {
     fn max_batch_rows(&self) -> usize {
         // Fitted loads budget one session. Drafting also needs to keep a
@@ -764,38 +794,7 @@ impl crate::engine::Scheduling for Qwen36Model {
         }
     }
 
-    fn commit_rows<'a>(
-        &self,
-        ctx: &'a MetalContext,
-        scratch: &mut Scratch,
-        rows: &mut [BatchRow<'_, Qwen36State>],
-        timed: bool,
-    ) -> Result<RowsInFlight<'a>> {
-        rows::commit(self, ctx, scratch, rows, timed, |sc, layout| {
-            let pass = self.begin(ctx)?;
-            pass.set_label("decode rows");
-            self.encode_rows(
-                ctx,
-                &pass,
-                &layout,
-                sc,
-                &sc.tokens,
-                Logits::All,
-                None,
-                0..self.cfg.n_layer,
-                None,
-            )?;
-            Ok(pass)
-        })
-    }
-
-    fn finish_rows(
-        &self,
-        scratch: &Scratch,
-        step: RowsInFlight<'_>,
-    ) -> Result<(Vec<u32>, Option<RowsStepTiming>)> {
-        rows::finish(scratch, step)
-    }
+    rows::device_batch!();
 
     fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
         if self.memory_limit.is_some() {
@@ -1540,8 +1539,8 @@ impl LanguageModel for Qwen36Model {
         _scratch: &Scratch,
         token: u32,
     ) -> Result<()> {
-        state.draft_vocab.note(state.pos, &[token]);
-        state.last_mtp_drafts.clear();
+        let pos = state.pos;
+        <Self as rows::DeviceGraph>::note_input(state, pos, token);
         Ok(())
     }
 

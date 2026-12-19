@@ -1548,13 +1548,14 @@ impl Inkling2Model {
         cp: &ComputePass<'_>,
         layout: &Layout<'_, Inkling2State>,
         sc: &Scratch,
+        ids: &Tensor,
     ) -> Result<()> {
         self.encode_forward_rows_pass(
             ctx,
             &mut ForwardPass::Borrowed(cp),
             layout,
             sc,
-            None,
+            Some(ids),
             false,
             true,
             false,

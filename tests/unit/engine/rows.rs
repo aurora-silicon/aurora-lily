@@ -176,5 +176,68 @@ where
     let next = solo(&sc, &mut state, token, Draw { params: &params[id], step })?;
     assert_eq!(next, serial[id][step - 1].0);
     assert!(sc.logits().raw_bytes() == serial[id][step - 1].1);
+
+    // Keep the host ids deliberately invalid until the previous pass has
+    // completed. Only the GPU knows the inputs to each successor. Crossing
+    // the sparse or ring boundary in this chain also checks the positions
+    // used when a graph is encoded ahead.
+    drop(state);
+    assert!(model.supports_rows_parking());
+    let mut streams = Vec::new();
+    for id in [3, 0, 2, 1] {
+        streams.push(start(id, &mut sc)?);
+        model.move_sampler_counts(ctx, &mut sc, Engine, Batch(id))?;
+    }
+    let mut rows: Vec<_> = streams
+        .iter_mut()
+        .map(|(id, state, token, _)| BatchRow {
+            state,
+            slot: *id,
+            token: *token,
+            draw: Draw { params: &params[*id], step: 1 },
+        })
+        .collect();
+    let mut current = model.commit_rows(ctx, &mut sc, &mut rows, true)?;
+    rows.swap(0, 1);
+    assert!(model.park_rows(ctx, &sc, &mut rows, &current, true).is_err());
+    rows.swap(0, 1);
+    for step in 1..=4 {
+        for row in &mut rows {
+            row.token = u32::MAX;
+            row.draw.step = step + 1;
+        }
+        let next = if step < 4 {
+            Some(model.park_rows(ctx, &sc, &mut rows, &current, true)?)
+        } else {
+            None
+        };
+        let (draws, timing) = model.finish_rows(&sc, current)?;
+        assert_eq!(timing.unwrap().parked_staging.is_some(), step > 1);
+        assert_eq!(draws.len(), rows.len());
+        for (r, row) in rows.iter_mut().enumerate() {
+            assert_eq!(draws[r], serial[row.slot][step - 1].0, "queued step {step}");
+            row.token = draws[r];
+        }
+        let Some(mut next) = next else { break };
+        assert!(next.is_parked());
+        assert!(model.park_rows(ctx, &sc, &mut rows, &next, false).is_err());
+        model.release_rows(&sc, &mut next, &mut rows)?;
+        assert!(!next.is_parked());
+        assert!(model.release_rows(&sc, &mut next, &mut rows).is_err());
+        current = next;
+    }
+    // Only the final logits and counts are readable once the queue drains.
+    for (r, row) in rows.iter().enumerate() {
+        let id = row.slot;
+        assert_eq!(row.state.pos(), offsets[id] + lengths[id] + 4);
+        let (_, bits, counts) = &serial[id][3];
+        let vocab = model.vocab_size();
+        let logits = sc.buffers().logits.view(r * vocab, &[vocab])?;
+        assert!(logits.raw_bytes() == bits, "queued logits at slot {id}");
+        assert!(
+            sc.sampler_at(id).unwrap().counts()? == *counts,
+            "queued penalties at slot {id}"
+        );
+    }
     Ok(())
 }

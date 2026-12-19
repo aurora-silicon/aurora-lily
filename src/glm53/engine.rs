@@ -582,6 +582,31 @@ impl rows::BatchScratch for Scratch {
     }
 }
 
+impl rows::DeviceGraph for Glm53Model {
+    fn encode_batch<'c>(
+        &self,
+        ctx: &'c MetalContext,
+        sc: &Scratch,
+        layout: rows::Layout<'_, Self::State>,
+        ids: &Tensor,
+    ) -> Result<crate::metal::ComputePass<'c>> {
+        let pass = self.begin(ctx)?;
+        pass.set_label("decode rows");
+        self.encode_rows(
+            ctx,
+            &pass,
+            &layout,
+            sc,
+            ids,
+            Logits::All,
+            None,
+            0..self.cfg.n_trunk,
+            None,
+        )?;
+        Ok(pass)
+    }
+}
+
 impl crate::engine::Scheduling for Glm53Model {
     fn max_batch_rows(&self) -> usize {
         // Fitted loads reserve one live session. Drafts own shared scratch.
@@ -592,38 +617,7 @@ impl crate::engine::Scheduling for Glm53Model {
         }
     }
 
-    fn commit_rows<'a>(
-        &self,
-        ctx: &'a MetalContext,
-        scratch: &mut Scratch,
-        rows: &mut [BatchRow<'_, Glm53State>],
-        timed: bool,
-    ) -> Result<RowsInFlight<'a>> {
-        rows::commit(self, ctx, scratch, rows, timed, |sc, layout| {
-            let pass = self.begin(ctx)?;
-            pass.set_label("decode rows");
-            self.encode_rows(
-                ctx,
-                &pass,
-                &layout,
-                sc,
-                &sc.tokens,
-                Logits::All,
-                None,
-                0..self.cfg.n_trunk,
-                None,
-            )?;
-            Ok(pass)
-        })
-    }
-
-    fn finish_rows(
-        &self,
-        scratch: &Scratch,
-        step: RowsInFlight<'_>,
-    ) -> Result<(Vec<u32>, Option<RowsStepTiming>)> {
-        rows::finish(scratch, step)
-    }
+    rows::device_batch!();
 
     fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
         if self.max_batch_rows() == 0 {
