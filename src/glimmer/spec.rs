@@ -140,7 +140,7 @@ impl Speculation for Glimmer {
         // changes the legal block size or reduction order. Use the host there.
         let queued = if self.queue_draft
             && n > 0
-            && s.pos + rows + n + 1 <= self.context
+            && s.pos + rows + n < self.context
             && crate::dflash2::attention_chunks(s.pos + 1)
                 == crate::dflash2::attention_chunks(s.pos + rows)
         {

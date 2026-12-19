@@ -2442,6 +2442,7 @@ fn run_embeddings(
         let lifecycle = lifecycle.clone();
         let shutdown = shutdown.clone();
         embedding::worker(
+            // Keep HTTP admission and the worker inbox at the same capacity.
             queue.capacity(),
             move |job_rx: mpsc::Receiver<EmbedCmd>| {
                 let ctx = match if std::env::var_os("LILY_KERNEL_PROFILE").is_some() {
@@ -2487,27 +2488,28 @@ fn run_embeddings(
                             );
                         }
                     };
-                let mut sc = match crate::embeddinggemma2::multimodal::MultimodalScratch::new(
-                    &ctx,
-                    &cfg_engine,
-                    model.mmproj.as_ref(),
-                    crate::embeddinggemma2::model::MAX_PACK_TOKENS,
-                    64,
-                ) {
-                    Ok(s) => s,
-                    Err(error) => {
-                        eprintln!("embedding scratch allocation failed: {error:#}");
-                        lifecycle.set(State::Stopping);
-                        refuse_embed_queued(
-                            &job_rx,
-                            None,
-                            &queue,
-                            500,
-                            "the model failed to load",
-                        );
-                        std::process::exit(1);
-                    }
-                };
+                let mut sc =
+                    match crate::embeddinggemma2::multimodal::MultimodalScratch::new(
+                        &ctx,
+                        &cfg_engine,
+                        model.mmproj.as_ref(),
+                        crate::embeddinggemma2::model::MAX_PACK_TOKENS,
+                        64,
+                    ) {
+                        Ok(s) => s,
+                        Err(error) => {
+                            eprintln!("embedding scratch allocation failed: {error:#}");
+                            lifecycle.set(State::Stopping);
+                            refuse_embed_queued(
+                                &job_rx,
+                                None,
+                                &queue,
+                                500,
+                                "the model failed to load",
+                            );
+                            std::process::exit(1);
+                        }
+                    };
                 if let Err(error) = model.embed_token_batches(
                     &ctx,
                     &mut sc.text,
@@ -2596,7 +2598,8 @@ fn run_embeddings(
                         }
                     }
 
-                    let (result, job_meta): (Result<Vec<Vec<f32>>>, Vec<_>) = if !is_mm {
+                    let (result, job_meta): (Result<Vec<Vec<f32>>>, Vec<_>) = if !is_mm
+                    {
                         let total_seqs: usize =
                             batch_jobs.iter().map(|j| j.prepared.len()).sum();
                         let mut seq_refs = Vec::with_capacity(total_seqs);
@@ -2699,11 +2702,8 @@ fn run_embeddings(
                         Err(error) => {
                             let msg = format!("{error:#}");
                             for (_, _, _, reply) in job_meta {
-                                let _ = reply.send(Err((
-                                    500,
-                                    "server_error",
-                                    msg.clone(),
-                                )));
+                                let _ =
+                                    reply.send(Err((500, "server_error", msg.clone())));
                             }
                             // A faulted device fails every later job, so the
                             // server ends rather than reporting itself ready.

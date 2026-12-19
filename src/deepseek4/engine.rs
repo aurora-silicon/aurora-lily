@@ -1,7 +1,5 @@
-//! DeepSeek V4 Flash behind the engine's [`LanguageModel`] interface: what
-//! the server and the bench drive. Speculative decoding drafts with DSpark
-//! (when its support file is loaded) under ds4's scheduler; one session at
-//! a time, no batching across sessions.
+//! DeepSeek V4 Flash schedules DSpark blocks when the support file is loaded.
+//! Unassisted sessions can rotate between decode steps with isolated samplers.
 
 use std::path::Path;
 

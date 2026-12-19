@@ -1,6 +1,5 @@
-//! GLM 5.3 Flash behind the engine's [`LanguageModel`] interface: what the
-//! server and the bench drive. One session at a time, chained MTP speculative
-//! decoding up to [`MAX_DRAFTS`] drafts per step, no batching across sessions.
+//! GLM 5.3 Flash supports chained MTP and DFlash2. Unassisted sessions can
+//! rotate between decode steps with one sampler per active request.
 
 use std::path::Path;
 
