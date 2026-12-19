@@ -17,11 +17,23 @@ pub(in crate::serve) struct Policy {
 impl Policy {
     pub(in crate::serve) fn new(drafts: Option<usize>) -> Self {
         let mode = std::env::var("LILY_BATCH_VERIFY").unwrap_or_default();
-        let enabled = batch_spec_enabled() && drafts != Some(0) && mode != "0";
+        Self::select(drafts, &mode, batch_spec_enabled(), context_copy_env())
+    }
+
+    pub(super) fn select(
+        drafts: Option<usize>,
+        mode: &str,
+        batch: bool,
+        copy: bool,
+    ) -> Self {
+        // Some models need an explicit zero to avoid loading the neural
+        // assistant. Allow opting back into just the suffix predictor.
+        let enabled =
+            batch && mode != "0" && (drafts != Some(0) || (mode == "copy" && copy));
         Self {
             enabled,
             neural: enabled && mode == "neural",
-            copy: enabled && context_copy_env(),
+            copy: enabled && copy,
             trace: std::env::var_os("LILY_TRACE_SPEC").is_some(),
         }
     }
@@ -59,15 +71,8 @@ impl History {
 
 /// Every request has a mandatory pending input. Cap predictions by both
 /// scratch and the earliest possible interruption of this causal run.
-pub(super) fn allowance(
-    total: usize,
-    sessions: usize,
-    index: usize,
-    remaining: usize,
-) -> usize {
-    let spare = total.saturating_sub(sessions);
-    let share = spare / sessions + usize::from(index < spare % sessions);
-    share.min(remaining.saturating_sub(1))
+pub(super) fn allowance(spare: usize, sessions_left: usize, remaining: usize) -> usize {
+    spare.div_ceil(sessions_left).min(remaining.saturating_sub(1))
 }
 
 impl<M: LanguageModel> Row<'_, M> {
@@ -115,6 +120,7 @@ impl<M: LanguageModel> Engine<M> {
         let width = rows.len();
         let policy = self.batch_verify;
         let mut proposed = Vec::with_capacity(width);
+        let mut spare = total - width;
         let mut from_copy = [false; crate::engine::scheduling::DEFAULT_MAX_BATCH];
         for (i, row) in rows.iter_mut().enumerate() {
             let state = &row.req.session.state;
@@ -123,7 +129,9 @@ impl<M: LanguageModel> Engine<M> {
                 .min(row.req.p.max_tokens.saturating_sub(row.generated.len()))
                 .min(self.max_seq.saturating_sub(pos));
             let left = left.min(row.req.decode_checkpoints.until_checkpoint(pos));
-            let cap = allowance(total, width, i, left)
+            // Lend unused rows to later requests, including the three
+            // clients sharing four activation rows case.
+            let cap = allowance(spare, width - i, left)
                 .min(self.model.max_verify_block_drafts());
             // A proposal left by a turn may already have committed the
             // pending MTP pair. Never draft that same pair from stale hidden.
@@ -164,6 +172,7 @@ impl<M: LanguageModel> Engine<M> {
                 }
             }
             ids.truncate(cap);
+            spare -= ids.len();
             proposed.push(ids);
         }
         let predictions: usize = proposed.iter().map(Vec::len).sum();
@@ -211,7 +220,7 @@ impl<M: LanguageModel> Engine<M> {
                 group,
                 kept,
             )?;
-            let confirmed = prefix.confirmed.min(kept);
+            let confirmed = kept - 1;
             row.drafted += ids.len();
             row.accepted += confirmed;
             if let Some(history) = &mut row.history {

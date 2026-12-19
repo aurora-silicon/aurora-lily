@@ -1475,10 +1475,9 @@ impl<M: LanguageModel> Engine<M> {
         let outcome = Outcome {
             generated: completion_tokens,
             decode_secs,
-            speculation: (self.drafts > 0).then_some(Speculation {
-                drafted: decoded.drafted,
-                accepted: decoded.accepted,
-            }),
+            speculation: (self.drafts > 0 || decoded.drafted > 0).then_some(
+                Speculation { drafted: decoded.drafted, accepted: decoded.accepted },
+            ),
             decode_checkpoints: decode_checkpoints_taken,
             decode_checkpoint_secs,
             cancelled_by,

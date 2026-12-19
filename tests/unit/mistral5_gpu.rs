@@ -1076,7 +1076,7 @@ fn nano_batch_matches_serial() -> Result<()> {
                 b,
                 start,
                 &draws[start..start + 2],
-                1,
+                if i == 0 { 2 } else { 1 },
             )?;
         }
         for b in blocks {
@@ -1088,6 +1088,13 @@ fn nano_batch_matches_serial() -> Result<()> {
             let next =
                 model.decode_rows(&ctx, &mut sc, std::slice::from_mut(&mut row))?;
             assert_eq!(draws[2 * i], next[0]);
+            if i == 0 {
+                row.token = 42;
+                row.draw.step += 1;
+                let next =
+                    model.decode_rows(&ctx, &mut sc, std::slice::from_mut(&mut row))?;
+                assert_eq!(draws[1], next[0]);
+            }
             assert_eq!(saved.pos, row.state.pos);
             assert!(saved.recurrent.contents() == row.state.recurrent.contents());
         }

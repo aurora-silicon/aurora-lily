@@ -805,3 +805,12 @@ fn glimmer_vision_published_mmproj() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn packed_attention_uses_serial_key_partition() {
+    use crate::kernels::inkling2::glimmer_run_width;
+    assert_eq!(glimmer_run_width(23, 4, 0), 1);
+    assert_eq!(glimmer_run_width(127, 2, 0), 1);
+    assert_eq!(glimmer_run_width(2048, 4, WINDOW), 4);
+    assert_eq!(glimmer_run_width(210, 2, 0), 2);
+}

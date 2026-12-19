@@ -247,20 +247,33 @@ impl Scratch {
         // slice per run so the next split can overlap the previous combine.
         for run in layout.runs() {
             let [k, v] = &run.state.kv[i];
-            inkling2::glimmer_attention(
-                ctx,
-                p,
-                &*run.packed(&self.q, Q)?,
-                k,
-                v,
-                &*run.packed(&self.gate, Q)?,
-                &*run.packed(&self.heads, Q)?,
-                &*run.packed(&self.partial, PARTIAL_ROW)?,
-                run.len,
-                run.state.pos,
-                if local(i) { WINDOW } else { 0 },
-                run.len > VERIFY && ctx.matrix_units(),
-            )?;
+            let window = if local(i) { WINDOW } else { 0 };
+            let width = if matches!(layout, Layout::Blocks(_)) {
+                inkling2::glimmer_run_width(run.state.pos, run.len, window)
+            } else {
+                run.len
+            };
+            for within in (0..run.len).step_by(width) {
+                let run = crate::engine::rows::Run {
+                    state: run.state,
+                    len: width,
+                    offset: run.offset + within,
+                };
+                inkling2::glimmer_attention(
+                    ctx,
+                    p,
+                    &*run.packed(&self.q, Q)?,
+                    k,
+                    v,
+                    &*run.packed(&self.gate, Q)?,
+                    &*run.packed(&self.heads, Q)?,
+                    &*run.packed(&self.partial, PARTIAL_ROW)?,
+                    run.len,
+                    run.state.pos + within,
+                    window,
+                    run.len > VERIFY && ctx.matrix_units(),
+                )?;
+            }
         }
         p.memory_barrier()
     }

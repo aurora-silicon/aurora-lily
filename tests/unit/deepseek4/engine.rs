@@ -218,7 +218,7 @@ fn partial_commits_match_plain_steps() {
                 2e-2,
                 &case,
             );
-            if kept == 2 {
+            if kept == 2 || kept == 5 {
                 // Fill all eight rows. One request rejects its second
                 // input, the other keeps a prefix across the ring wrap.
                 // The longer run also crosses into sparse selection at
@@ -248,6 +248,7 @@ fn partial_commits_match_plain_steps() {
                     },
                 ];
                 let draws = m.verify_batch(&ctx, &mut sc, &mut blocks).unwrap();
+                assert_eq!(draws[2..=2 + kept], toks[1..=kept + 1], "{case}");
                 m.finish_verify_block(&ctx, &mut sc, &mut blocks[0], 0, &draws[..2], 1)
                     .unwrap();
                 m.finish_verify_block(

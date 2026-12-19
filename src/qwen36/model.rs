@@ -989,6 +989,9 @@ pub struct Scratch {
     /// Maximum decode/verify rows this scratch holds (`>= MAX_ROWS`; up to
     /// `WIDE_MAX_DRAFTS + 1` on `>= 48 GiB` full-resident devices).
     pub(super) verify_rows: usize,
+    /// Packed verification must use the same K-split reductions as the
+    /// individual requests, even if their combined row count exceeds four.
+    pub(super) packed_verify: bool,
     /// External `ContextCopy` drafts whose point-mass distributions were
     /// written into `draft_dists` via `set_copy_draft_dists`, consumed by the
     /// next `verify` call.
@@ -1162,6 +1165,7 @@ impl Scratch {
             cat: f(r * 2 * h)?,
             max_rows: r,
             verify_rows,
+            packed_verify: false,
             copy_drafts: Vec::new(),
             mtp_hn: f(verify_rows * h)?,
             mtp_hn_step: f(h)?,
@@ -1556,7 +1560,7 @@ impl Qwen36Model {
                         &sc.xn,
                         None,
                         m,
-                        sc.verify_rows,
+                        sc,
                     )
                 },
             )?;
@@ -1574,7 +1578,7 @@ impl Qwen36Model {
                 &sc.xn,
                 xb,
                 m,
-                sc.verify_rows,
+                sc,
             )?;
             pass.memory_barrier()?;
         }
@@ -1646,7 +1650,7 @@ impl Qwen36Model {
             )?;
         } else {
             let xb = self.bf16_input(ctx, &pass, sc, &sc.y, cfg.gdn_inner(), m)?;
-            self.proj(ctx, &pass, &[(&w.out, &sc.mix)], &sc.y, xb, m, sc.verify_rows)?;
+            self.proj(ctx, &pass, &[(&w.out, &sc.mix)], &sc.y, xb, m, sc)?;
             pass.memory_barrier()?;
         }
         Ok(pass)
@@ -1692,7 +1696,7 @@ impl Qwen36Model {
             )?;
         } else {
             let xb = self.bf16_input(ctx, &pass, sc, &sc.xn, cfg.hidden, m)?;
-            self.proj(ctx, &pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m, sc.verify_rows)?;
+            self.proj(ctx, &pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m, sc)?;
             self.proj(
                 ctx,
                 &pass,
@@ -1700,7 +1704,7 @@ impl Qwen36Model {
                 &sc.xn,
                 xb,
                 m,
-                sc.verify_rows,
+                sc,
             )?;
             pass.memory_barrier()?;
         }
@@ -1782,7 +1786,7 @@ impl Qwen36Model {
             )?;
         } else {
             let xb = self.bf16_input(ctx, &pass, sc, &sc.y, nq * d, m)?;
-            self.proj(ctx, &pass, &[(&w.o, &sc.mix)], &sc.y, xb, m, sc.verify_rows)?;
+            self.proj(ctx, &pass, &[(&w.o, &sc.mix)], &sc.y, xb, m, sc)?;
             pass.memory_barrier()?;
         }
         Ok(pass)
@@ -2287,14 +2291,14 @@ impl Qwen36Model {
                     hn,
                     None,
                     1,
-                    sc.verify_rows,
+                    sc,
                 )?;
             }
             pass.memory_barrier()?;
             return Ok(sc.narrow_logits.clone());
         }
         let out = sc.logits.view(0, &[self.cfg.vocab])?;
-        self.proj(ctx, pass, &[(head, &out)], hn, None, 1, sc.verify_rows)?;
+        self.proj(ctx, pass, &[(head, &out)], hn, None, 1, sc)?;
         pass.memory_barrier()?;
         Ok(out)
     }
@@ -2328,7 +2332,7 @@ impl Qwen36Model {
         )?;
         pass.memory_barrier()?;
         let xb = self.bf16_input(ctx, pass, sc, &sc.cat, 2 * cfg.hidden, m)?;
-        self.proj(ctx, pass, &[(&w.eh_proj, &sc.x)], &sc.cat, xb, m, sc.verify_rows)?;
+        self.proj(ctx, pass, &[(&w.eh_proj, &sc.x)], &sc.cat, xb, m, sc)?;
         pass.memory_barrier()
     }
 
@@ -2537,7 +2541,7 @@ impl Qwen36Model {
         let cfg = &self.cfg;
         let head = self.draft_head.as_ref().unwrap_or(&self.output);
         let hn = sc.mtp_hn.view(0, &[drafts * cfg.hidden])?;
-        self.proj(ctx, pass, &[(head, &sc.logits)], &hn, None, drafts, sc.verify_rows)?;
+        self.proj(ctx, pass, &[(head, &sc.logits)], &hn, None, drafts, sc)?;
         pass.memory_barrier()?;
         for j in 0..drafts {
             let logits = sc.logits.view(j * cfg.vocab, &[cfg.vocab])?;
@@ -2618,7 +2622,7 @@ impl Qwen36Model {
             &sc.hidden_norm,
             None,
             rows,
-            sc.verify_rows,
+            sc,
         )?;
         pass.memory_barrier()
     }
@@ -2636,9 +2640,10 @@ impl Qwen36Model {
         x: &Tensor,
         xb: Option<&Tensor>,
         m: usize,
-        verify_rows: usize,
+        sc: &Scratch,
     ) -> Result<()> {
         ensure!(!sets.is_empty(), "projection of 0 sets");
+        let verify_rows = sc.verify_rows;
         if m <= verify_rows {
             // The K-split Q8_0/F32 GEMVs only cover 1..=4 rows; for m > 4 over
             // weight types with 8-row single-read GEMV kernels, fall through to
@@ -2646,7 +2651,7 @@ impl Qwen36Model {
             // reads them twice instead of four times.
             if sets.len() == 1
                 && k::gemv_q8_0_k4096_takes(sets[0].0)
-                && use_narrow_gemv(m, sets[0].0.ty)
+                && (sc.packed_verify || use_narrow_gemv(m, sets[0].0.ty))
             {
                 return gemv_chunks(sets, x, m, MAX_ROWS, |group, xv, _, rows| {
                     let (w, y) = group[0];
@@ -2654,7 +2659,8 @@ impl Qwen36Model {
                 });
             }
             if sets.iter().all(|(w, _)| k::gemv_k2048_takes(w))
-                && sets.iter().any(|(w, _)| use_narrow_gemv(m, w.ty))
+                && (sc.packed_verify
+                    || sets.iter().any(|(w, _)| use_narrow_gemv(m, w.ty)))
             {
                 return gemv_chunks(sets, x, m, MAX_ROWS, |group, xv, _, rows| {
                     k::gemv_k2048(ctx, pass, group, xv, rows)
@@ -2710,7 +2716,7 @@ impl Qwen36Model {
             &sc.xn,
             xb,
             m,
-            sc.verify_rows,
+            sc,
         )?;
         pass.memory_barrier()?;
         Ok(GdnParams {
@@ -2787,7 +2793,7 @@ impl Qwen36Model {
                 run.len,
             )?;
         }
-        self.proj(ctx, pass, &[(&w.out, &sc.mix)], &sc.y, None, m, sc.verify_rows)?;
+        self.proj(ctx, pass, &[(&w.out, &sc.mix)], &sc.y, None, m, sc)?;
         pass.memory_barrier()
     }
 
@@ -2857,7 +2863,7 @@ impl Qwen36Model {
             k::gdn_conv_window(ctx, pass, &p, st, snap, &input.qkv, m)?;
         }
         let xb = self.bf16_input(ctx, pass, sc, &sc.y, cfg.gdn_inner(), m)?;
-        self.proj(ctx, pass, &[(&w.out, &sc.mix)], &sc.y, xb, m, sc.verify_rows)?;
+        self.proj(ctx, pass, &[(&w.out, &sc.mix)], &sc.y, xb, m, sc)?;
         pass.memory_barrier()
     }
 
@@ -2955,17 +2961,9 @@ impl Qwen36Model {
         let cfg = &self.cfg;
         let xb = self.bf16_input(ctx, pass, sc, &sc.xn, cfg.hidden, m)?;
         if queries {
-            self.proj(ctx, pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m, sc.verify_rows)?;
+            self.proj(ctx, pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m, sc)?;
         }
-        self.proj(
-            ctx,
-            pass,
-            &[(&w.k, &sc.ak), (&w.v, &sc.av)],
-            &sc.xn,
-            xb,
-            m,
-            sc.verify_rows,
-        )?;
+        self.proj(ctx, pass, &[(&w.k, &sc.ak), (&w.v, &sc.av)], &sc.xn, xb, m, sc)?;
         pass.memory_barrier()
     }
 
@@ -3051,7 +3049,7 @@ impl Qwen36Model {
             (&sc.split_partials, &sc.split_stats),
         )?;
         pass.memory_barrier()?;
-        self.proj(ctx, pass, &[(&w.o, &sc.mix)], &sc.y, None, m, sc.verify_rows)?;
+        self.proj(ctx, pass, &[(&w.o, &sc.mix)], &sc.y, None, m, sc)?;
         pass.memory_barrier()
     }
 
@@ -3129,7 +3127,7 @@ impl Qwen36Model {
         }
         pass.memory_barrier()?;
         let xb = self.bf16_input(ctx, pass, sc, &sc.y, nq * d, m)?;
-        self.proj(ctx, pass, &[(&w.o, &sc.mix)], &sc.y, xb, m, sc.verify_rows)?;
+        self.proj(ctx, pass, &[(&w.o, &sc.mix)], &sc.y, xb, m, sc)?;
         pass.memory_barrier()
     }
 
@@ -3166,20 +3164,12 @@ impl Qwen36Model {
         let cfg = &self.cfg;
         let ff = cfg.ff_dense;
         let xb = self.bf16_input(ctx, pass, sc, &sc.xn, cfg.hidden, m)?;
-        self.proj(
-            ctx,
-            pass,
-            &[(gate, &sc.sfg), (up, &sc.sfu)],
-            &sc.xn,
-            xb,
-            m,
-            sc.verify_rows,
-        )?;
+        self.proj(ctx, pass, &[(gate, &sc.sfg), (up, &sc.sfu)], &sc.xn, xb, m, sc)?;
         pass.memory_barrier()?;
         g::swiglu(ctx, pass, &sc.sfg, &sc.sfu, &sc.sfm, m * ff, 0.0)?;
         pass.memory_barrier()?;
         let xb = self.bf16_input(ctx, pass, sc, &sc.sfm, ff, m)?;
-        self.proj(ctx, pass, &[(down, &sc.sout)], &sc.sfm, xb, m, sc.verify_rows)?;
+        self.proj(ctx, pass, &[(down, &sc.sout)], &sc.sfm, xb, m, sc)?;
         pass.memory_barrier()?;
         match next_norm {
             Some(w) => k::residual_norm(
@@ -3239,7 +3229,7 @@ impl Qwen36Model {
             &sc.xn,
             xb,
             m,
-            sc.verify_rows,
+            sc,
         )?;
         pass.memory_barrier()?;
         if cfg.n_expert == 256 && used == 8 {
@@ -3253,15 +3243,7 @@ impl Qwen36Model {
             // A prompt run: the gated shared expert, then the routed experts
             // grouped by expert on the matrix units add their sum to it.
             let xb = self.bf16_input(ctx, pass, sc, &sc.sfm, cfg.ff_shared, m)?;
-            self.proj(
-                ctx,
-                pass,
-                &[(&f.sh_down, &sc.sout)],
-                &sc.sfm,
-                xb,
-                m,
-                sc.verify_rows,
-            )?;
+            self.proj(ctx, pass, &[(&f.sh_down, &sc.sout)], &sc.sfm, xb, m, sc)?;
             pass.memory_barrier()?;
             k::shared_gate(ctx, pass, &sc.sout, &sc.shg, &sc.moe_out, m, cfg.hidden)?;
             pass.memory_barrier()?;
@@ -3316,15 +3298,7 @@ impl Qwen36Model {
             used,
         )?;
         let xb = self.bf16_input(ctx, pass, sc, &sc.sfm, cfg.ff_shared, m)?;
-        self.proj(
-            ctx,
-            pass,
-            &[(&f.sh_down, &sc.sout)],
-            &sc.sfm,
-            xb,
-            m,
-            sc.verify_rows,
-        )?;
+        self.proj(ctx, pass, &[(&f.sh_down, &sc.sout)], &sc.sfm, xb, m, sc)?;
         pass.memory_barrier()?;
         k::moe_down(
             ctx,

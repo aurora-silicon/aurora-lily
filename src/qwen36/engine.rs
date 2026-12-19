@@ -853,7 +853,10 @@ impl crate::engine::Scheduling for Qwen36Model {
             "a verify pass is already pending"
         );
         sc.copy_drafts.clear();
-        rows::verify(self, ctx, sc, blocks)
+        sc.packed_verify = true;
+        let draws = rows::verify(self, ctx, sc, blocks);
+        sc.packed_verify = false;
+        draws
     }
 
     fn finish_verify_block(

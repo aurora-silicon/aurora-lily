@@ -307,15 +307,24 @@ fn packed_verification_leaves_room_for_every_pending_input() {
     use super::verify::allowance;
     for width in 2..=4 {
         for total in width..=16 {
-            let drafts: Vec<_> =
-                (0..width).map(|i| allowance(total, width, i, usize::MAX)).collect();
-            assert_eq!(drafts.iter().sum::<usize>() + width, total);
+            let mut spare = total - width;
+            let drafts: Vec<_> = (0..width)
+                .map(|i| {
+                    let n = allowance(spare, width - i, usize::MAX);
+                    spare -= n;
+                    n
+                })
+                .collect();
+            assert_eq!(spare, 0);
             assert!(drafts[0] <= drafts[width - 1] + 1);
         }
     }
-    assert_eq!(allowance(16, 2, 0, 1), 0);
-    assert_eq!(allowance(16, 2, 0, 3), 2);
-    assert_eq!(allowance(16, 2, 0, 0), 0);
+    assert_eq!(allowance(14, 2, 1), 0);
+    assert_eq!(allowance(14, 2, 3), 2);
+    assert_eq!(allowance(14, 2, 0), 0);
+    // The first request could not use the spare row. A peer can.
+    assert_eq!(allowance(1, 3, 1), 0);
+    assert_eq!(allowance(1, 2, 3), 1);
 }
 
 #[test]
@@ -330,4 +339,17 @@ fn packed_copy_follows_one_history_across_ordinary_and_speculative_steps() {
     assert_eq!(h.predict(&ids[..23], 2), [23, 24]);
     let mut other = History::new(&[9, 8, 7]);
     assert!(other.predict(&ids[..23], 2).is_empty());
+}
+
+#[test]
+fn explicit_base_load_requires_copy_opt_in() {
+    use super::verify::Policy;
+    assert!(!Policy::select(Some(0), "", true, true).enabled);
+    assert!(!Policy::select(Some(0), "neural", true, true).enabled);
+    let policy = Policy::select(Some(0), "copy", true, true);
+    assert!(policy.enabled && !policy.neural);
+    assert!(!Policy::select(Some(0), "copy", true, false).enabled);
+    assert!(!Policy::select(None, "copy", false, true).enabled);
+    assert!(Policy::select(None, "", true, true).enabled);
+    assert!(!Policy::select(Some(2), "0", true, true).enabled);
 }
