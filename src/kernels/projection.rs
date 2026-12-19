@@ -134,7 +134,7 @@ impl GemvMode {
         m: usize,
     ) -> Result<()> {
         ensure!(!sets.is_empty(), "GEMV of 0 sets");
-        let limit = glm53::gemv_max_rows(sets[0].0.ty);
+        let limit = self.max_rows_for(ctx, sets[0].0);
         gemv_chunks(sets, x, m, limit, |group, xv, _, rows| {
             self.sets(ctx, pass, group, xv, rows)
         })

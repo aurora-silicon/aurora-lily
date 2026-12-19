@@ -5212,9 +5212,10 @@ fn gemv_q4_k_r4_matches_cpu_and_is_row_invariant_m1_to_m8() {
     check_wide_gemv(GgmlType::Q4K, 512, 20261219);
 }
 
-/// Exercise a partial final group of Q8_0 blocks (33 blocks on 16 lanes).
+/// Exercise a partial final group of Q8_0 blocks (33 blocks on 16 lanes)
+/// across the full `m = 1..=16` single-pass verify width.
 #[test]
-fn gemv_q8_0_r4_matches_cpu_and_is_row_invariant_m1_to_m8() {
+fn gemv_q8_0_r1_matches_cpu_and_is_row_invariant_m1_to_m16() {
     check_wide_gemv(GgmlType::Q8_0, 1056, 20261220);
 }
 
@@ -5222,12 +5223,21 @@ fn check_wide_gemv(ty: GgmlType, cols: usize, seed: u64) {
     let ctx = ctx();
     let mode =
         if ty == GgmlType::Q8_0 { GemvMode::WideVerify } else { GemvMode::Standard };
+    let max_m = if ty == GgmlType::Q8_0
+        && cfg!(target_os = "linux")
+        && ctx.matrix_units()
+        && g16_wide_enabled()
+    {
+        GEMV_MAX_ROWS_VERIFY
+    } else {
+        GEMV_MAX_ROWS_WIDE
+    };
     if cfg!(target_os = "linux") && ctx.matrix_units() && g16_wide_enabled() {
         let l = GemvLayout { x_group: 44, x_row_stride: cols, y_row_stride: 0 };
-        for m in 1..=GEMV_MAX_ROWS_WIDE {
+        for m in 1..=max_m {
             let selected = g16_gemv_name(&ctx, ty, cols, m, 44, l, mode).unwrap();
             if ty == GgmlType::Q8_0 {
-                assert_eq!(selected.0, format!("g16_gemv_q8_0_r4_m{m}"));
+                assert_eq!(selected.0, format!("g16_gemv_q8_0_r1_m{m}"));
                 for other in [GemvMode::Standard, GemvMode::R2] {
                     assert!(g16_gemv_name(&ctx, ty, 1024, m, 44, l, other).is_none());
                 }
@@ -5247,12 +5257,12 @@ fn check_wide_gemv(ty: GgmlType, cols: usize, seed: u64) {
         )
     };
     let sets = [weight(37), weight(41), weight(44), weight(11)];
-    let x_all = f32s(&mut rng, GEMV_MAX_ROWS_WIDE * cols, -1.0, 1.0);
+    let x_all = f32s(&mut rng, max_m * cols, -1.0, 1.0);
     let out = |n: usize| tensor(&ctx, &vec![UNWRITTEN; n + TAIL]);
 
     // Reference single-row outputs (`m = 1`) for bitwise row-invariance check.
     let mut m1_rows: Vec<Vec<Vec<u32>>> = vec![Vec::new(); sets.len()];
-    for i in 0..GEMV_MAX_ROWS_WIDE {
+    for i in 0..max_m {
         let tx = tensor(&ctx, &x_all[i * cols..(i + 1) * cols]);
         let ys: Vec<Tensor> = sets.iter().map(|(w, _)| out(w.rows)).collect();
         let pairs: Vec<(&QWeight, &Tensor)> =
@@ -5267,8 +5277,8 @@ fn check_wide_gemv(ty: GgmlType, cols: usize, seed: u64) {
         }
     }
 
-    // Verify `m = 2..=8` against both CPU reference and `m = 1` bit-for-bit.
-    for m in 2..=GEMV_MAX_ROWS_WIDE {
+    // Verify `m = 2..=max_m` against both CPU reference and `m = 1` bit-for-bit.
+    for m in 2..=max_m {
         let tx = tensor(&ctx, &x_all[..m * cols]);
         let ys: Vec<Tensor> = sets.iter().map(|(w, _)| out(m * w.rows)).collect();
         let pairs: Vec<(&QWeight, &Tensor)> =
@@ -5293,11 +5303,13 @@ fn check_wide_gemv(ty: GgmlType, cols: usize, seed: u64) {
         }
     }
 
-    // Grouped `x_group = 4` + non-zero `y_row_stride` across `m = 1..=8`.
+    // Grouped `x_group = 4` + non-zero `y_row_stride` across `m = 1..=max_m`.
     let (w, cpu) = &sets[0];
     let l = GemvLayout { x_group: 4, x_row_stride: 10 * cols, y_row_stride: 40 };
-    let x_grp = f32s(&mut rng, GEMV_MAX_ROWS_WIDE * 10 * cols, -1.0, 1.0);
-    for m in [1, 5, 6, 8] {
+    let x_grp = f32s(&mut rng, max_m * 10 * cols, -1.0, 1.0);
+    let grp_ms: &[usize] =
+        if max_m == GEMV_MAX_ROWS_VERIFY { &[1, 5, 8, 9, 12, 16] } else { &[1, 5, 6, 8] };
+    for &m in grp_ms {
         let tx = tensor(&ctx, &x_grp[..m * 10 * cols]);
         let y = out((m - 1) * 40 + w.rows);
         run(&ctx, |p| gemv_dispatch(&ctx, p, &[(w, &y)], &tx, m, l, mode).unwrap());
