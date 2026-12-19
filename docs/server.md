@@ -349,12 +349,12 @@ one at a time and can yield to ongoing decodes between chunks. Extra
 requests wait in the queue (`--queue`), with HTTP 503 when it fills.
 
 Qwen4 can decode up to four requests in one GPU pass. Qwen3.5/3.6,
-Gemma 4, Inkling 2, Muse Glimmer 1.5, GLM 5.3 Flash and DeepSeek V4 Flash
-also batch automatically when all weights are resident, no drafter is
-loaded and no explicit or automatic memory limit applies. Set
-`--mtp-drafts 0` to leave the drafter unloaded. Each request keeps its own sampler
-and cache. Check `timings.batch.max_rows` and `batched_tokens` in a
-response to see how much work it shared.
+Gemma 4, Inkling 2, Muse Glimmer 1.5, GLM 5.3 Flash, DeepSeek V4 Flash
+and Mistral 5 Nano also batch automatically when all weights are resident,
+no drafter is loaded and no explicit or automatic memory limit applies.
+Set `--mtp-drafts 0` to leave the drafter unloaded. Each request keeps
+its own sampler and cache. Check `timings.batch.max_rows` and
+`batched_tokens` in a response to see how much work it shared.
 
 A lone Qwen4 request keeps speculative decoding.
 The Qwen4 expert-cache plan reserves one session

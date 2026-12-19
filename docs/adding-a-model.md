@@ -99,16 +99,20 @@ with `resize_session_slots`. Implement `rows::BatchScratch` with the
 verification buffers and a sampler per persistent slot. Pass the graph
 to `rows::commit` and read results with `rows::finish`. These check the
 batch, sample by slot, advance states after submission and return draws
-in row order. For a parked pass with host staging, follow Qwen4's
-`engine::batch` integration instead.
+in row order. For extra input staging or graph work after sampling, use
+`rows::submit` and `rows::sample` as Qwen4 does. Its parked successor uses
+`batch::park` to read the preceding draws on the GPU. Only the model knows
+where to wait for host inputs and how to stage them on release.
 
 Use `engine::rows::tests::compare` to compare every logit, draw and penalty
 histogram with serial streams as a batch grows, shrinks and reorders.
 The Glimmer ring test uses generated weights. Set the relevant checkpoint
 variable (`LILY_QWEN36_GGUF`, `LILY_GLIMMER_GGUF`, `LILY_GEMMA4_GGUF`,
-`LILY_INKLING2_GGUF`, `LILY_GLM53_GGUF` or `LILY_DS4_GGUF`) for the remaining
-tests. Run each in a separate process on a machine with enough memory
-for a resident load.
+`LILY_INKLING2_GGUF`, `LILY_GLM53_GGUF`, `LILY_DS4_GGUF`, `LILY_MISTRAL5_DIR`
+or `LILY_MODEL_DIR_FLASH`) for the remaining tests. Nano fills real prompts
+across the sparse boundary. Qwen4 compares parked and ordinary batches at
+the same width, including the draft caches. Run each in a separate process
+on a machine with enough memory for a resident load.
 
 ```sh
 cargo test --release --locked --lib -- --ignored --test-threads=1 glimmer_batch_matches_serial_at_ring_wrap
@@ -118,6 +122,8 @@ cargo test --release --locked --lib -- --ignored --test-threads=1 gemma4_batch_m
 cargo test --release --locked --lib -- --ignored --test-threads=1 inkling2_batch_matches_serial
 cargo test --release --locked --lib -- --ignored --test-threads=1 glm53_batch_matches_serial
 cargo test --release --locked --lib -- --ignored --test-threads=1 deepseek4_batch_matches_serial
+cargo test --release --locked --lib -- --ignored --test-threads=1 nano_batch_matches_serial
+cargo test --release --locked --lib -- --ignored --test-threads=1 qwen4_parked_rows_keep_their_samplers
 ```
 
 Use `lily-bench --batch-rows 2` and `--batch-rows 4` with the same prompt

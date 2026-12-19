@@ -1,4 +1,4 @@
-//! Single-sequence Vulkan graph. Keep routing on device for resident banks.
+//! Resident Nano requests share projections and on-device expert routing.
 //! In the small-memory path a router fence makes just the ten selected
 //! expert IDs visible before reusing the previous layer's staging buffers.
 
@@ -6,7 +6,11 @@ use super::{CONTEXT, ROWS, VOCAB, weights::*};
 mod ane;
 mod spec;
 use crate::ane_ffn::{DEFAULT_PENDING_RING, PendingRing};
-use crate::engine::prefill;
+use crate::engine::{
+    BatchRow, CountsSlot, RowsInFlight, RowsStepTiming, prefill,
+    rows::{self, Layout},
+    scheduling,
+};
 use crate::{
     engine::{
         DecodeStateApi, Draw, LanguageModel, LoadOptions, PrefixVisitor, ScratchApi,
@@ -188,6 +192,9 @@ pub struct Scratch {
     next: Tensor,
     inputs: Tensor,
     logits: Tensor,
+    batch_logits: Tensor,
+    draws: Tensor,
+    session_samplers: Vec<SamplerScratch>,
     sampler: SamplerScratch,
     wide: Tensor,
     x: Tensor,
@@ -345,7 +352,85 @@ impl crate::engine::Prefill for Nano {
     }
 }
 
+impl rows::BatchScratch for Scratch {
+    fn buffers(&self) -> rows::Buffers<'_> {
+        rows::Buffers {
+            tokens: &self.inputs,
+            logits: &self.batch_logits,
+            draws: &self.draws,
+        }
+    }
+
+    fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
+        self.session_samplers.get(slot)
+    }
+}
+
 impl crate::engine::Scheduling for Nano {
+    fn max_batch_rows(&self) -> usize {
+        // Streaming can wait for the router mid-pass. The verifier also
+        // keeps its replay rows in shared scratch.
+        if self.placement == Placement::Resident
+            && self.limit.is_none()
+            && self.w.mtp.is_none()
+        {
+            scheduling::DEFAULT_MAX_BATCH
+        } else {
+            0
+        }
+    }
+
+    fn commit_rows<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        scratch: &mut Scratch,
+        rows: &mut [BatchRow<'_, State>],
+        timed: bool,
+    ) -> Result<RowsInFlight<'a>> {
+        rows::commit(self, ctx, scratch, rows, timed, |s, layout| {
+            let ids = s.inputs.view(0, &[layout.len()])?;
+            let g = self.target_rows(ctx, &layout, s, &ids, None, None)?;
+            g.read(s, &self.w.readout, &s.x)?;
+            g.linear(&self.w.output, &s.x, &s.batch_logits, false)?;
+            Ok(g.pass)
+        })
+    }
+
+    fn finish_rows(
+        &self,
+        scratch: &Scratch,
+        step: RowsInFlight<'_>,
+    ) -> Result<(Vec<u32>, Option<RowsStepTiming>)> {
+        rows::finish(scratch, step)
+    }
+
+    fn resize_session_slots(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Scratch,
+        slots: usize,
+    ) -> Result<()> {
+        scheduling::resize_slots(&mut scratch.session_samplers, slots, || {
+            SamplerScratch::new(ctx, VOCAB)
+        })
+    }
+
+    fn move_sampler_counts(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Scratch,
+        from: CountsSlot,
+        to: CountsSlot,
+    ) -> Result<()> {
+        rows::ensure_slot(self, ctx, scratch, to)?;
+        scheduling::swap_session_sampler(
+            &mut scratch.sampler,
+            &mut scratch.session_samplers,
+            from,
+            to,
+        )
+    }
+
     // A streaming step submits intermediate passes. Never encode it ahead
     // of the previous draw or across a checkpoint boundary.
     fn uses_adaptive_decode(&self) -> bool {
@@ -652,6 +737,8 @@ impl LanguageModel for Nano {
             Some(buf) if buf.numel() >= score_words => buf.view(0, &[score_words])?,
             _ => f32s(ctx, score_words)?,
         };
+        let slots = crate::engine::Scheduling::max_batch_rows(self).max(1);
+        let batch_logits = f32s(ctx, slots * VOCAB)?;
         Ok(Scratch {
             spec: self
                 .w
@@ -661,7 +748,10 @@ impl LanguageModel for Nano {
                 .transpose()?,
             next: u(2)?,
             inputs: u(rows)?,
-            logits: f32s(ctx, VOCAB)?,
+            logits: batch_logits.view(0, &[VOCAB])?,
+            batch_logits,
+            draws: u(slots)?,
+            session_samplers: Vec::new(),
             sampler: SamplerScratch::new(ctx, VOCAB)?,
             wide: f(9216)?,
             x: f(3072)?,
@@ -714,6 +804,22 @@ impl LanguageModel for Nano {
             Some((output, draw)),
             None,
         )
+    }
+}
+
+/// The draft head pairs a hidden state with the following token and
+/// advances independently of the target while proposing.
+#[derive(Clone, Copy)]
+enum Kv {
+    Trunk(usize),
+    Draft(usize),
+}
+impl Kv {
+    fn get(self, state: &State) -> (&[Tensor], usize) {
+        match self {
+            Self::Trunk(slot) => (&state.kv[slot * 3..], state.pos),
+            Self::Draft(pos) => (&state.kv[24..], pos),
+        }
     }
 }
 
@@ -802,31 +908,42 @@ impl Graph<'_> {
     }
 
     fn linear(&self, w: &Tensor, x: &Tensor, y: &Tensor, activate: bool) -> Result<()> {
+        self.linear_rows(w, x, y, activate, self.rows)
+    }
+
+    fn linear_rows(
+        &self,
+        w: &Tensor,
+        x: &Tensor,
+        y: &Tensor,
+        activate: bool,
+        rows: usize,
+    ) -> Result<()> {
         let (n, k) = (w.shape()[0], w.shape()[1]);
         ensure!(
-            (1..=ane::MAX_ROWS).contains(&self.rows)
-                && x.numel() >= k * self.rows
-                && y.numel() >= n * self.rows
+            (1..=ane::MAX_ROWS).contains(&rows)
+                && x.numel() >= k * rows
+                && y.numel() >= n * rows
                 && n.is_multiple_of(4)
                 && k.is_multiple_of(4),
             "invalid Nano projection"
         );
-        if self.rows >= 32
+        if rows >= 32
             && n.is_multiple_of(64)
             && k.is_multiple_of(64)
             && let Some(split) = &self.split
         {
-            self.split_input(x, split, k * self.rows)?;
+            self.split_input(x, split, k * rows)?;
             return self.dispatch(
                 "nano_matrix",
                 &[w, split, y],
-                &[k, activate as usize, self.rows],
-                (self.rows.div_ceil(32), n / 64, 1),
+                &[k, activate as usize, rows],
+                (rows.div_ceil(32), n / 64, 1),
                 32,
             );
         }
         self.dispatch(
-            match self.rows {
+            match rows {
                 1 => "nano_linear",
                 2 => "nano_linear2",
                 3 => "nano_linear3",
@@ -836,11 +953,11 @@ impl Graph<'_> {
                 _ => "nano_linear_wide",
             },
             &[w, x, y],
-            &[k, activate as usize, self.rows],
+            &[k, activate as usize, rows],
             (
                 n.min(131072) / 4,
                 n.div_ceil(131072),
-                if self.rows > 16 { self.rows.div_ceil(8) } else { 1 },
+                if rows > 16 { rows.div_ceil(8) } else { 1 },
             ),
             128,
         )
@@ -892,7 +1009,7 @@ impl Graph<'_> {
         &self,
         s: &Scratch,
         g: &Gdp,
-        state: &Tensor,
+        layout: &Layout<'_, State>,
         slot: usize,
         replay: Option<&Tensor>,
         route: Option<&Routed>,
@@ -903,48 +1020,69 @@ impl Graph<'_> {
         }
         // Q, K and V write disjoint histories and rollback slots.
         let offset = slot * GDP_WORDS;
-        let mut history = offset + 24 * 64 * 128;
-        for (x, w) in [&s.q, &s.k, &s.v].into_iter().zip(&g.conv) {
-            let n = w.shape()[0];
-            let hist = state.view(history, &[n * 3])?;
-            let grid = (n / 256, 1, 1);
-            if let Some(buf) = replay {
-                let checkpoints =
-                    buf.view(history, &[(self.rows - 2) * RECURRENT + n * 3])?;
-                self.dispatch(
-                    "nano_conv_verify",
-                    &[x, w, &hist, &checkpoints],
-                    &[self.rows, RECURRENT],
-                    grid,
-                    256,
-                )?;
-            } else {
-                self.dispatch("nano_conv", &[x, w, &hist], &[self.rows], grid, 256)?;
+        for run in layout.runs() {
+            let state = &run.state.recurrent;
+            let mut history = offset + 24 * 64 * 128;
+            for (x, w) in [&s.q, &s.k, &s.v].into_iter().zip(&g.conv) {
+                let n = w.shape()[0];
+                let x = run.packed(x, n)?;
+                let hist = state.view(history, &[n * 3])?;
+                let grid = (n / 256, 1, 1);
+                if let Some(buf) = replay {
+                    let checkpoints =
+                        buf.view(history, &[(run.len - 2) * RECURRENT + n * 3])?;
+                    self.dispatch(
+                        "nano_conv_verify",
+                        &[&x, w, &hist, &checkpoints],
+                        &[run.len, RECURRENT],
+                        grid,
+                        256,
+                    )?;
+                } else {
+                    self.dispatch("nano_conv", &[&x, w, &hist], &[run.len], grid, 256)?;
+                }
+                history += n * 3;
             }
-            history += n * 3;
         }
         self.pass.memory_barrier()?;
         if let Some(r) = route {
             self.expert_first(s, r)?;
         }
-        let matrix = state.view(offset, &[24 * 64 * 128])?;
-        let mut tensors = [
-            &s.q, &s.k, &s.v, &s.beta, &s.decay, &g.a, &g.dt, &s.gate, &matrix,
-            &s.mixed, &matrix,
-        ];
-        if let Some(buf) = replay {
-            let checkpoints =
-                buf.view(offset, &[(self.rows - 2) * RECURRENT + matrix.numel()])?;
-            tensors[10] = &checkpoints;
-            self.dispatch(
-                "nano_gdp_verify",
-                &tensors,
-                &[self.rows, RECURRENT],
-                (384, 1, 1),
-                128,
-            )?;
-        } else {
-            self.dispatch("nano_gdp", &tensors[..10], &[self.rows], (384, 1, 1), 128)?;
+        for run in layout.runs() {
+            let matrix = run.state.recurrent.view(offset, &[24 * 64 * 128])?;
+            let mut tensors: [&Tensor; 11] = [
+                &*run.packed(&s.q, 3072)?,
+                &*run.packed(&s.k, 9216)?,
+                &*run.packed(&s.v, 4608)?,
+                &*run.packed(&s.beta, 72)?,
+                &*run.packed(&s.decay, 24)?,
+                &g.a,
+                &g.dt,
+                &*run.packed(&s.gate, 1536)?,
+                &matrix,
+                &*run.packed(&s.mixed, 1536)?,
+                &matrix,
+            ];
+            if let Some(buf) = replay {
+                let checkpoints =
+                    buf.view(offset, &[(run.len - 2) * RECURRENT + matrix.numel()])?;
+                tensors[10] = &checkpoints;
+                self.dispatch(
+                    "nano_gdp_verify",
+                    &tensors,
+                    &[run.len, RECURRENT],
+                    (384, 1, 1),
+                    128,
+                )?;
+            } else {
+                self.dispatch(
+                    "nano_gdp",
+                    &tensors[..10],
+                    &[run.len],
+                    (384, 1, 1),
+                    128,
+                )?;
+            }
         }
         self.pass.memory_barrier()?;
         if let Some(r) = route {
@@ -956,43 +1094,59 @@ impl Graph<'_> {
         &self,
         s: &Scratch,
         idx: &Indexer,
-        kv: &[Tensor],
-        pos: usize,
+        layout: &Layout<'_, State>,
+        cache: Kv,
         a: &Projections,
     ) -> Result<()> {
-        self.linear(&a.k, &s.x, &kv[0].view(pos * 256, &[self.rows * 256])?, false)?;
-        self.linear(&a.v, &s.x, &kv[1].view(pos * 256, &[self.rows * 256])?, false)?;
+        // Write the small K and V projections directly to their final
+        // locations. The index projection and query stay packed.
+        for run in layout.runs() {
+            let (kv, pos) = cache.get(run.state);
+            let x = run.packed(&s.x, 3072)?;
+            for (w, dst) in [(&a.k, &kv[0]), (&a.v, &kv[1])] {
+                self.linear_rows(
+                    w,
+                    &x,
+                    &dst.view(pos * 256, &[run.len * 256])?,
+                    false,
+                    run.len,
+                )?;
+            }
+        }
         self.linear(&idx.k, &s.x, &s.ik, false)?;
         self.pass.memory_barrier()?;
-        self.run(
-            "nano_norm",
-            &[
-                &s.ik,
-                &idx.k_norm[0],
-                &idx.k_norm[1],
-                &kv[2].view(pos * 128, &[self.rows * 128])?,
-            ],
-            &[128, 1],
-            (1, 1),
-            256,
-        )?;
+        for run in layout.runs() {
+            let (kv, pos) = cache.get(run.state);
+            self.dispatch(
+                "nano_norm",
+                &[
+                    &*run.packed(&s.ik, 128)?,
+                    &idx.k_norm[0],
+                    &idx.k_norm[1],
+                    &kv[2].view(pos * 128, &[run.len * 128])?,
+                ],
+                &[128, 1],
+                (1, 1, run.len),
+                256,
+            )?;
+        }
         Ok(())
     }
     fn sparse(
         &self,
         s: &Scratch,
         idx: &Indexer,
-        kv: &[Tensor],
-        pos: usize,
+        layout: &Layout<'_, State>,
+        cache: Kv,
         a: &Projections,
         route: Option<&Routed>,
     ) -> Result<()> {
         // Q, K, V and the index projections share only read-only inputs.
-        self.append_kv(s, idx, kv, pos, a)?;
+        self.append_kv(s, idx, layout, cache, a)?;
         if let Some(r) = route {
             self.pick_experts(s, r)?;
         }
-        let indexed = pos + self.rows > 2048;
+        let indexed = layout.runs().any(|run| cache.get(run.state).1 + run.len > 2048);
         if indexed {
             self.run(
                 "nano_norm",
@@ -1013,43 +1167,66 @@ impl Graph<'_> {
             if let Some(r) = route {
                 self.expert_second(s, r)?;
             }
-            // All rows can share the same KV prefix. Only the scores
-            // are temporary. Keep each selected set for the final MQA.
+            // A long prompt reuses score scratch in chunks. Independent
+            // queries each have their own score row, so all scores can
+            // finish before one barrier, then all selections before MQA.
             for first in (0..self.rows).step_by(ane::SCORE_ROWS) {
-                let rows = (self.rows - first).min(ane::SCORE_ROWS);
-                let end = pos + first + rows;
-                if end <= 2048 {
+                let active = || {
+                    layout.runs().filter_map(|run| {
+                        let (kv, pos) = cache.get(run.state);
+                        let rows = (run.len - first).min(ane::SCORE_ROWS);
+                        let end = pos + first + rows;
+                        (end > 2048).then_some((run, kv, pos + first + 1, rows, end))
+                    })
+                };
+                let mut any = false;
+                for (run, kv, n, rows, end) in active() {
+                    any = true;
+                    let off = run.offset + first;
+                    let iq = s.iq.view(off * 512, &[rows * 512])?;
+                    let iw = s.iw.view(off * 4, &[rows * 4])?;
+                    self.dispatch(
+                        "nano_scores",
+                        &[&kv[2], &iq, &iw, &*run.packed(&s.scores, CONTEXT)?],
+                        &[n],
+                        (end.div_ceil(8).min(32768), end.div_ceil(262144), rows),
+                        256,
+                    )?;
+                }
+                if !any {
                     continue;
                 }
-                let n = pos + first + 1;
-                let iq = s.iq.view(first * 512, &[rows * 512])?;
-                let iw = s.iw.view(first * 4, &[rows * 4])?;
-                let selected = s.selected.view(first * 2048, &[rows * 2048])?;
-                self.dispatch(
-                    "nano_scores",
-                    &[&kv[2], &iq, &iw, &s.scores],
-                    &[n],
-                    (end.div_ceil(8).min(32768), end.div_ceil(262144), rows),
-                    256,
-                )?;
                 self.pass.memory_barrier()?;
-                self.dispatch(
-                    "nano_select",
-                    &[&s.scores, &selected],
-                    &[n],
-                    (1, 1, rows),
-                    256,
-                )?;
+                for (run, _, n, rows, _) in active() {
+                    let selected =
+                        s.selected.view((first + run.offset) * 2048, &[rows * 2048])?;
+                    self.dispatch(
+                        "nano_select",
+                        &[&*run.packed(&s.scores, CONTEXT)?, &selected],
+                        &[n],
+                        (1, 1, rows),
+                        256,
+                    )?;
+                }
                 self.pass.memory_barrier()?;
             }
         }
-        self.run(
-            "nano_mqa",
-            &[&s.q, &kv[0], &kv[1], &s.selected, &s.mixed],
-            &[pos + 1],
-            (16, 1),
-            256,
-        )?;
+        for run in layout.runs() {
+            let (kv, pos) = cache.get(run.state);
+            self.dispatch(
+                "nano_mqa",
+                &[
+                    &*run.packed(&s.q, 4096)?,
+                    &kv[0],
+                    &kv[1],
+                    &*run.packed(&s.selected, 2048)?,
+                    &*run.packed(&s.mixed, 4096)?,
+                ],
+                &[pos + 1],
+                (16, 1, run.len),
+                256,
+            )?;
+        }
         if !indexed && let Some(r) = route {
             self.pass.memory_barrier()?;
             self.expert_second(s, r)?;
@@ -1199,21 +1376,43 @@ impl Nano {
         s: &Scratch,
         token: &Tensor,
         replay: Option<&Tensor>,
-        mut ring: Option<&mut PendingRing<'a>>,
+        ring: Option<&mut PendingRing<'a>>,
     ) -> Result<Graph<'a>> {
         ensure!(
             (1..=s.inputs.numel()).contains(&token.numel())
                 && state.pos + token.numel() <= state.cap,
             "Nano cache exhausted"
         );
+        self.target_rows(
+            ctx,
+            &Layout::Sequence { state, len: token.numel() },
+            s,
+            token,
+            replay,
+            ring,
+        )
+    }
+
+    fn target_rows<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        layout: &Layout<'_, State>,
+        s: &Scratch,
+        token: &Tensor,
+        replay: Option<&Tensor>,
+        mut ring: Option<&mut PendingRing<'a>>,
+    ) -> Result<Graph<'a>> {
         let overlap = token.numel() <= 4
             && self.placement == Placement::Resident
             && ring.is_none();
         let pass = if overlap { ctx.begin_concurrent()? } else { ctx.begin()? };
+        if matches!(layout, Layout::Sessions(_)) {
+            pass.set_label("decode rows");
+        }
         let mut g = Graph { split: None, ctx, pass, rows: token.numel() };
         // A decode or short verification pass fits in one GPU job. Keep
         // prefill and long-context indexer sweeps on bounded submissions.
-        if overlap && state.pos + g.rows <= 2048 {
+        if overlap && layout.runs().all(|run| run.state.pos + run.len <= 2048) {
             g.pass.set_short();
         }
         g.run("nano_embed", &[&self.w.embedding, token, &s.wide], &[], (12, 1), 256)?;
@@ -1283,19 +1482,12 @@ impl Nano {
                         } else {
                             g.gdp_inputs(s, &a.proj, m)?;
                         }
-                        g.gdp(s, m, &state.recurrent, recurrent, replay, parallel)?;
+                        g.gdp(s, m, layout, recurrent, replay, parallel)?;
                         recurrent += 1;
                     }
                     Mixer::Sparse(m) => {
                         g.linear(&a.proj.q, &s.x, &s.q, false)?;
-                        g.sparse(
-                            s,
-                            m,
-                            &state.kv[sparse * 3..],
-                            state.pos,
-                            &a.proj,
-                            parallel,
-                        )?;
+                        g.sparse(s, m, layout, Kv::Trunk(sparse), &a.proj, parallel)?;
                         sparse += 1;
                     }
                 }

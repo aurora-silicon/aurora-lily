@@ -46,16 +46,19 @@
 //! its token ids come from and the wait differ, so it is bit-identical.
 
 use super::*;
-use crate::engine::batch::{self, Submission};
 use crate::engine::{BatchRow, CountsSlot, RowsInFlight, RowsStepTiming};
-use crate::metal::host_secs;
+use crate::engine::{
+    batch,
+    rows::{self, Layout},
+    scheduling,
+};
 
 /// Per-slot and per-row buffers of a batched decode step, allocated by the
 /// first one.
 pub(in crate::qwen4exp) struct BatchScratch {
-    /// One per batch slot: the sampler (its penalty counts belong to the
-    /// row that holds the slot) and, indexed by row instead, the attention
-    /// split scratch.
+    /// Samplers follow persistent slots. Attention scratch follows the
+    /// current row order and is independent of slot ownership.
+    samplers: Vec<SamplerScratch>,
     rows: Vec<RowScratch>,
     /// F32 `[slots, vocab]`: the rows' logits.
     logits: Tensor,
@@ -67,7 +70,6 @@ pub(in crate::qwen4exp) struct BatchScratch {
 }
 
 struct RowScratch {
-    sampler: SamplerScratch,
     /// The sparse path's scores, selection and split partials for one query.
     qsa: QsaScratch,
     /// The dense split decode's partials, F32 `[NQ, splits, D]` and
@@ -131,14 +133,18 @@ impl Qwen4ExpModel {
         let rows = (0..slots)
             .map(|_| {
                 Ok(RowScratch {
-                    sampler: SamplerScratch::new(ctx, cfg.vocab_size)?,
                     qsa: QsaScratch::new(ctx, cfg, MAX_SEQ, 1)?,
                     sdpa_partials: Tensor::zeros(ctx, &[nq, splits, hd], DType::F32)?,
                     sdpa_stats: Tensor::zeros(ctx, &[nq, splits, 2], DType::F32)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let mut samplers = Vec::new();
+        scheduling::resize_slots(&mut samplers, slots, || {
+            SamplerScratch::new(ctx, cfg.vocab_size)
+        })?;
         s.batch = Some(BatchScratch {
+            samplers,
             rows,
             logits: Tensor::zeros(ctx, &[slots, cfg.vocab_size], DType::F32)?,
             draws: [
@@ -161,19 +167,8 @@ impl Qwen4ExpModel {
             return Ok(());
         }
         self.ensure_batch_scratch(ctx, s)?;
-        let s = &*s;
-        let batch = s.batch.as_ref().expect("allocated above");
-        let sampler = |slot: CountsSlot| -> Result<&SamplerScratch> {
-            match slot {
-                CountsSlot::Engine => Ok(&s.sampler),
-                CountsSlot::Batch(i) => {
-                    batch.rows.get(i).map(|r| &r.sampler).ok_or_else(|| {
-                        anyhow::anyhow!("batch slot {i} of {}", batch.rows.len())
-                    })
-                }
-            }
-        };
-        sampler(to)?.copy_counts_from(sampler(from)?)
+        let batch = s.batch.as_mut().expect("allocated above");
+        scheduling::swap_session_sampler(&mut s.sampler, &mut batch.samplers, from, to)
     }
 
     /// Stages the n-gram rows of a batched step: row `r` hashes `tokens[r]`
@@ -200,27 +195,24 @@ impl Qwen4ExpModel {
         }
     }
 
-    /// What every batched step checks of its rows: within the slot count,
-    /// at rest (no pending speculative step), in range, distinct slots, and
-    /// a draft head state exactly when the model has a head.
-    fn check_batch_rows(&self, rows: &[BatchRow<'_, DecodeState>]) -> Result<()> {
-        batch::validate(rows, self.batch_rows(), |r, state| {
-            ensure!(
-                state.spec.is_none(),
-                "row {r}: batched decode during a pending speculative step"
-            );
-            ensure!(
-                state.pos as i64 + state.rope_delta >= 0,
-                "row {r}: rotary position {} + {} is negative",
-                state.pos,
-                state.rope_delta
-            );
-            ensure!(
-                state.mtp.is_some() == self.weights.mtp.is_some(),
-                "row {r}: draft head state does not match the model"
-            );
-            Ok(())
-        })
+    /// The engine checks position and slot ownership before the graph
+    /// checks the per-session draft and rotary state.
+    fn check_batch_state(&self, r: usize, state: &DecodeState) -> Result<()> {
+        ensure!(
+            state.spec.is_none(),
+            "row {r}: batched decode during a pending speculative step"
+        );
+        ensure!(
+            state.pos as i64 + state.rope_delta >= 0,
+            "row {r}: rotary position {} + {} is negative",
+            state.pos,
+            state.rope_delta
+        );
+        ensure!(
+            state.mtp.is_some() == self.weights.mtp.is_some(),
+            "row {r}: draft head state does not match the model"
+        );
+        Ok(())
     }
 
     /// The scratch views of an `m`-row step, which must exist already: a
@@ -279,34 +271,27 @@ impl Qwen4ExpModel {
         rows: &mut [BatchRow<'_, DecodeState>],
         timed: bool,
     ) -> Result<RowsInFlight<'a>> {
-        let mark = || if timed { host_secs() } else { 0.0 };
-        let began = mark();
-        let m = rows.len();
-        self.check_batch_rows(rows)?;
-        self.ensure_prefill_scratch(ctx, s, m)?;
-        self.ensure_batch_scratch(ctx, s)?;
-        let s = &*s;
-        let (ps, bs) = self.batch_views(s, m)?;
-        let tokens: Vec<u32> = rows.iter().map(|r| r.token).collect();
-        ps.ids.write_bytes(bytemuck::cast_slice(&tokens))?;
-        self.stage_batch_rows(&ps, rows)?;
-        let staged = mark();
-        // Nothing is in flight, so either draw buffer is free.
-        let out = 0;
-        let pass = self.begin_batched(ctx, m)?;
-        pass.set_label("decode rows");
-        let draws = bs.draws[out].view(0, &[m])?;
-        self.encode_rows(ctx, &pass, rows, s, &ps, bs, &ps.ids, &draws, None)?;
-        let encoded = mark();
-        let pending = pass.commit()?;
-        let committed = mark();
-        Ok(RowsInFlight::submitted(
-            pending,
+        rows::submit(
+            self,
             rows,
-            out,
-            None,
-            timed.then_some(Submission { began, staged, encoded, committed }),
-        ))
+            timed,
+            |r, state| self.check_batch_state(r, state),
+            |rows, ids, _| {
+                self.ensure_prefill_scratch(ctx, s, rows.len())?;
+                self.ensure_batch_scratch(ctx, s)?;
+                let (ps, bs) = self.batch_views(s, rows.len())?;
+                ps.ids.write_bytes(bytemuck::cast_slice(ids))?;
+                self.stage_batch_rows(&ps, rows)?;
+                Ok((&*s, ps, bs))
+            },
+            |(s, ps, bs), rows| {
+                let pass = self.begin_batched(ctx, rows.len())?;
+                pass.set_label("decode rows");
+                let draws = bs.draws[0].view(0, &[rows.len()])?;
+                self.encode_rows(ctx, &pass, rows, s, &ps, bs, &ps.ids, &draws, None)?;
+                Ok(pass)
+            },
+        )
     }
 
     /// See [`crate::engine::Scheduling::park_rows`]: the step after
@@ -323,45 +308,38 @@ impl Qwen4ExpModel {
         after: &RowsInFlight<'a>,
         timed: bool,
     ) -> Result<RowsInFlight<'a>> {
-        let mark = || if timed { host_secs() } else { 0.0 };
-        let began = mark();
-        let m = rows.len();
-        after.check_rows(rows)?;
-        self.check_batch_rows(rows)?;
-        let (ps, bs) = self.batch_views(s, m)?;
-        let ids = bs.draws[after.out].view(0, &[m])?;
-        let out = 1 - after.out;
-        let draws = bs.draws[out].view(0, &[m])?;
-        let value = s.sync.arm()?;
-        let encoded = (|| {
-            let pass = self.begin_batched(ctx, m)?;
-            pass.set_label("decode rows");
-            self.encode_rows(ctx, &pass, rows, s, &ps, bs, &ids, &draws, Some(value))?;
-            pass.end()
-        })();
-        let encoded_at = mark();
-        let committed = encoded.and_then(|pass| pass.commit());
-        let pending = match committed {
-            Ok(pending) => pending,
-            Err(e) => {
-                // Nothing was submitted: free the claimed value.
-                s.sync.release()?;
-                return Err(e);
-            }
-        };
-        let committed = mark();
-        Ok(RowsInFlight::submitted(
-            pending,
+        batch::park(
             rows,
-            out,
-            Some((s.sync.event.clone(), value)),
-            timed.then_some(Submission {
-                began,
-                staged: 0.0,
-                encoded: encoded_at,
-                committed,
-            }),
-        ))
+            after,
+            &s.sync,
+            timed,
+            |rows, input, output| {
+                batch::validate(rows, self.batch_rows(), |r, state| {
+                    self.check_batch_state(r, state)
+                })?;
+                let m = rows.len();
+                let (ps, bs) = self.batch_views(s, m)?;
+                let ids = bs.draws[input].view(0, &[m])?;
+                let draws = bs.draws[output].view(0, &[m])?;
+                Ok((ps, bs, ids, draws))
+            },
+            |(ps, bs, ids, draws), rows, value| {
+                let pass = self.begin_batched(ctx, rows.len())?;
+                pass.set_label("decode rows");
+                self.encode_rows(
+                    ctx,
+                    &pass,
+                    rows,
+                    s,
+                    &ps,
+                    bs,
+                    &ids,
+                    &draws,
+                    Some(value),
+                )?;
+                Ok(pass)
+            },
+        )
     }
 
     /// See [`crate::engine::Scheduling::release_rows`]. The step is
@@ -415,7 +393,8 @@ impl Qwen4ExpModel {
     ) -> Result<()> {
         let cfg = &self.config;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
-        let m = rows.len();
+        let layout = Layout::Sessions(rows);
+        let m = layout.len();
         let vocab = cfg.vocab_size;
         ensure!(
             ids.shape() == [m] && draws.shape() == [m],
@@ -450,7 +429,7 @@ impl Qwen4ExpModel {
                     // the previous step's draws and staged them.
                     s.sync.encode_wait(pass, value)?;
                 }
-                self.ple_rows(ctx, pass, w, p, rows, &ps.hyper, s)?;
+                self.ple_rows(ctx, pass, w, p, &layout, &ps.hyper, s)?;
             }
             self.hc_read_batched(ctx, pass, &layer.attn_hc, &ps.hyper, s, ps)?;
             let attn_hc = Some(crate::kernels::qwen_gguf::HcInjectTarget {
@@ -460,11 +439,11 @@ impl Qwen4ExpModel {
             });
             let attn_injected = match &layer.mixer {
                 Mixer::Gdn(w) => {
-                    self.gdn_rows(ctx, pass, w, li, rows, s, ps, attn_hc)?
+                    self.gdn_rows(ctx, pass, w, li, &layout, s, ps, attn_hc)?
                 }
                 Mixer::Attn(w) => {
-                    let attn = rows
-                        .iter()
+                    let attn = layout
+                        .runs()
                         .map(|r| {
                             AttnRow::of(
                                 &r.state.layers[li],
@@ -540,21 +519,11 @@ impl Qwen4ExpModel {
             &s.dequant,
         )?;
         pass.level_barrier(&[&logits])?;
-        for (r, row) in rows.iter().enumerate() {
-            sample_f32(
-                ctx,
-                pass,
-                &bs.logits.view(r * vocab, &[vocab])?,
-                &bs.rows[row.slot].sampler,
-                row.draw.params,
-                row.draw.step,
-                &draws.view(r, &[1])?,
-            )?;
-        }
+        rows::sample(ctx, pass, rows, &logits, draws, |slot| bs.samplers.get(slot))?;
         pass.level_barrier(&[draws])?;
 
         if let Some(mtp) = &self.weights.mtp {
-            self.mtp_rows(ctx, pass, mtp, rows, s, ps, ids)?;
+            self.mtp_rows(ctx, pass, mtp, &layout, s, ps, ids)?;
         }
         Ok(())
     }
@@ -569,7 +538,7 @@ impl Qwen4ExpModel {
         pass: &ComputePass<'_>,
         w: &PleWeights,
         p: &PleScratch,
-        rows: &[BatchRow<'_, DecodeState>],
+        layout: &Layout<'_, DecodeState>,
         hyper: &Tensor,
         s: &Scratch,
     ) -> Result<()> {
@@ -577,7 +546,7 @@ impl Qwen4ExpModel {
         let ple = cfg.ple.as_ref().expect("PLE weights without PLE config");
         let (h, g, eps) = (cfg.hidden_size, cfg.hc_count, cfg.rms_norm_eps);
         let wide = cfg.hc_width();
-        self.gather_ngram(ctx, pass, w, p, rows.len())?;
+        self.gather_ngram(ctx, pass, w, p, layout.len())?;
         rmsnorm_grouped_bf16(
             ctx,
             pass,
@@ -621,7 +590,8 @@ impl Qwen4ExpModel {
             NORM_WEIGHT_BIAS,
         )?;
         pass.level_barrier(&[&p.gated_n])?;
-        for (r, row) in rows.iter().enumerate() {
+        for row in layout.runs() {
+            let r = row.offset;
             let pst = row.state.ple.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("row {r}: PLE weights without PLE state")
             })?;
@@ -649,7 +619,7 @@ impl Qwen4ExpModel {
         pass: &ComputePass<'_>,
         w: &GdnWeights,
         layer: usize,
-        rows: &[BatchRow<'_, DecodeState>],
+        layout: &Layout<'_, DecodeState>,
         s: &Scratch,
         ps: &PrefillScratch,
         hc_inject: Option<crate::kernels::qwen_gguf::HcInjectTarget<'_>>,
@@ -673,15 +643,17 @@ impl Qwen4ExpModel {
             &s.dequant,
         )?;
         pass.level_barrier(&[&ps.qkv, &ps.z, &ps.a, &ps.b])?;
-        let states = rows
-            .iter()
-            .enumerate()
-            .map(|(r, row)| match &row.state.layers[layer] {
+        let states = layout
+            .runs()
+            .map(|row| match &row.state.layers[layer] {
                 LayerState::Gdn { state, conv_windows } => {
                     Ok((state, &conv_windows[row.state.conv_slot]))
                 }
                 LayerState::Attn { .. } => {
-                    anyhow::bail!("row {r}: layer {layer} state is not recurrent")
+                    anyhow::bail!(
+                        "row {}: layer {layer} state is not recurrent",
+                        row.offset
+                    )
                 }
             })
             .collect::<Result<Vec<_>>>()?;
@@ -776,7 +748,7 @@ impl Qwen4ExpModel {
             &w.out_proj,
             &ps.branch_out,
             Some(&s.dequant),
-            rows.len(),
+            layout.len(),
             hc_inject,
         )
     }
@@ -1158,7 +1130,7 @@ impl Qwen4ExpModel {
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
         mtp: &MtpWeights,
-        rows: &[BatchRow<'_, DecodeState>],
+        layout: &Layout<'_, DecodeState>,
         s: &Scratch,
         ps: &PrefillScratch,
         ids: &Tensor,
@@ -1166,7 +1138,7 @@ impl Qwen4ExpModel {
         let cfg = &self.config;
         let (h, g, eps) = (cfg.hidden_size, cfg.hc_count, cfg.rms_norm_eps);
         let wide = cfg.hc_width();
-        let m = rows.len();
+        let m = layout.len();
         let hidden_in = ps
             .mtp_hidden_in
             .as_ref()
@@ -1179,8 +1151,8 @@ impl Qwen4ExpModel {
             hidden_in.shape() == [m, wide] && hyper.shape() == [m, wide],
             "draft head scratch is not {m} rows wide"
         );
-        let msts = rows
-            .iter()
+        let msts = layout
+            .runs()
             .map(|r| r.state.mtp.as_ref())
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| anyhow::anyhow!("draft head weights without head state"))?;
@@ -1235,8 +1207,8 @@ impl Qwen4ExpModel {
         let Mixer::Attn(w) = &mtp.layer.mixer else {
             anyhow::bail!("draft head block is not attention")
         };
-        let attn = rows
-            .iter()
+        let attn = layout
+            .runs()
             .zip(&msts)
             .map(|(r, mst)| {
                 AttnRow::of(&mst.layer, r.state.pos - 1, r.state.rope_delta)

@@ -991,3 +991,16 @@ fn nano_disk_prefix_keeps_only_complete_mtp_pairs() -> Result<()> {
     assert!(dst.read_prefix(&ctx, 9, 1, &mut bytes.as_slice()).is_err());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires resident LILY_MISTRAL5_DIR"]
+fn nano_batch_matches_serial() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let dir = std::env::var("LILY_MISTRAL5_DIR")?;
+    let model = Nano::load(&ctx, Path::new(&dir), &LoadOptions::default())?;
+    // A row crosses 2048 at width four beside an already sparse row.
+    // Feed the actual prompts since Nano does not clear unused KV rows.
+    rows::tests::compare_prompts(&ctx, &model, [0; 4], [2046, 2083, 95, 254], |s| {
+        &s.sampler
+    })
+}
