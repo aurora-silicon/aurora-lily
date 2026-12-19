@@ -244,13 +244,16 @@ fn g16_gemv_name(
     cols: usize,
     m: usize,
     max_rows: usize,
-    x_group: usize,
-    x_row_stride: usize,
+    layout: GemvLayout,
+    mode: GemvMode,
 ) -> Option<(&'static str, usize, usize)> {
+    let GemvLayout { x_group, x_row_stride, .. } = layout;
     if cfg!(target_os = "linux")
         && match ty {
             GgmlType::Q4K => cols.is_multiple_of(256),
-            GgmlType::Q8_0 => cols >= 1024 && cols.is_multiple_of(32),
+            GgmlType::Q8_0 => {
+                mode == GemvMode::WideVerify && cols >= 1024 && cols.is_multiple_of(32)
+            }
             _ => false,
         }
         && (1..=GEMV_MAX_ROWS_WIDE).contains(&m)
@@ -413,7 +416,35 @@ pub fn gemv_with(
     m: usize,
     l: GemvLayout,
 ) -> Result<()> {
-    gemv_dispatch(ctx, pass, &[(w, y)], x, m, l, false)
+    gemv_dispatch(ctx, pass, &[(w, y)], x, m, l, GemvMode::Standard)
+}
+
+/// Choose the reduction for the whole workload. Switching it on the
+/// current row count would let a verification row disagree with decode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GemvMode {
+    Standard,
+    /// DeepSeek's paired Q8_0 kernel for 1024-column weights.
+    R2,
+    /// Share Q8_0 activation loads across four weight rows on matrix units.
+    WideVerify,
+}
+
+impl GemvMode {
+    pub(crate) fn sets(
+        self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sets: &[(&QWeight, &Tensor)],
+        x: &Tensor,
+        m: usize,
+    ) -> Result<()> {
+        let rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
+        let cols = sets.first().map_or(0, |(w, _)| w.cols);
+        let l =
+            GemvLayout { x_group: rows.max(1), x_row_stride: cols, y_row_stride: 0 };
+        gemv_dispatch(ctx, pass, sets, x, m, l, self)
+    }
 }
 
 /// One dispatch of up to four GEMVs of one weight type and width over the
@@ -427,10 +458,7 @@ pub fn gemv_sets(
     x: &Tensor,
     m: usize,
 ) -> Result<()> {
-    let rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
-    let cols = sets.first().map_or(0, |(w, _)| w.cols);
-    let l = GemvLayout { x_group: rows.max(1), x_row_stride: cols, y_row_stride: 0 };
-    gemv_dispatch(ctx, pass, sets, x, m, l, false)
+    GemvMode::Standard.sets(ctx, pass, sets, x, m)
 }
 
 /// [`gemv_sets`], taking for Q8_0 weights of rows of 1 024 values the
@@ -444,10 +472,7 @@ pub fn gemv_sets_r2(
     x: &Tensor,
     m: usize,
 ) -> Result<()> {
-    let rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
-    let cols = sets.first().map_or(0, |(w, _)| w.cols);
-    let l = GemvLayout { x_group: rows.max(1), x_row_stride: cols, y_row_stride: 0 };
-    gemv_dispatch(ctx, pass, sets, x, m, l, true)
+    GemvMode::R2.sets(ctx, pass, sets, x, m)
 }
 
 /// [`gemv_with`] with [`gemv_sets_r2`]'s kernel choice.
@@ -460,7 +485,7 @@ pub fn gemv_with_r2(
     m: usize,
     l: GemvLayout,
 ) -> Result<()> {
-    gemv_dispatch(ctx, pass, &[(w, y)], x, m, l, true)
+    gemv_dispatch(ctx, pass, &[(w, y)], x, m, l, GemvMode::R2)
 }
 
 /// Direct-load FP16 cooperative-matrix `Q4_0` GEMM for small-batch `m` in `1..=16`
@@ -778,7 +803,7 @@ fn gemv_dispatch(
     x: &Tensor,
     m: usize,
     l: GemvLayout,
-    r2: bool,
+    mode: GemvMode,
 ) -> Result<()> {
     ensure!((1..=4).contains(&sets.len()), "GEMV of {} sets", sets.len());
     ensure!(l.x_group > 0, "GEMV x_group must be positive");
@@ -832,10 +857,8 @@ fn gemv_dispatch(
     // Q4_K, Q5_K, Q6_K, Q8_0) chunk into <= 4 rows so they use the exact
     // same G16 summation order as m=1.
     if m > GEMV_MAX_ROWS
-        && g16_gemv_name(ctx, w0.ty, w0.cols, m, max_rows, l.x_group, l.x_row_stride)
-            .is_none()
-        && g16_gemv_name(ctx, w0.ty, w0.cols, 1, max_rows, l.x_group, l.x_row_stride)
-            .is_some()
+        && g16_gemv_name(ctx, w0.ty, w0.cols, m, max_rows, l, mode).is_none()
+        && g16_gemv_name(ctx, w0.ty, w0.cols, 1, max_rows, l, mode).is_some()
     {
         for (off, chunk) in row_chunks(m, GEMV_MAX_ROWS) {
             let x_groups = max_rows.div_ceil(l.x_group);
@@ -844,13 +867,12 @@ fn gemv_dispatch(
                 &[(chunk - 1) * l.x_row_stride + x_groups * w0.cols],
             )?;
             with_outputs(sets, off, chunk, l.y_row_stride, |group| {
-                gemv_dispatch(ctx, pass, group, &xv, chunk, l, r2)
+                gemv_dispatch(ctx, pass, group, &xv, chunk, l, mode)
             })?;
         }
         return Ok(());
     }
-    let g16 =
-        g16_gemv_name(ctx, w0.ty, w0.cols, m, max_rows, l.x_group, l.x_row_stride);
+    let g16 = g16_gemv_name(ctx, w0.ty, w0.cols, m, max_rows, l, mode);
     // DeepSeek V4's two-weight-rows Q8_0 kernel (`r2`: gemv_sets_r2,
     // gemv_with_r2), for any activation row count so that a row computes
     // the same in any run: rows of 1 024 values, a lane one task, sixteen
@@ -859,7 +881,7 @@ fn gemv_dispatch(
     // loop (4096 x 8192 163 -> 204 us), and with each pair's tasks split
     // over two subgroups (155 us at six rows) plain decoding paid 1.5%.
     // Pairs of weight rows lie inside one input group.
-    let r2 = r2
+    let r2 = mode == GemvMode::R2
         && g16.is_none()
         && w0.ty == GgmlType::Q8_0
         && tasks == 32

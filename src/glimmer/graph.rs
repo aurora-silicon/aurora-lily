@@ -7,8 +7,7 @@ use crate::dflash2::DFlash2Scratch;
 use crate::engine::{ScratchApi, rows::Layout};
 use crate::kernels::sample::{DraftDists, SamplerScratch};
 use crate::kernels::{
-    Arg, dflash2 as df, gemma4, inkling2,
-    projection::{ProjectionRows, gemv_sets_chunked},
+    Arg, dflash2 as df, gemma4, glm53::GemvMode, inkling2, projection::ProjectionRows,
     u32_bytes,
 };
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
@@ -69,11 +68,14 @@ pub(super) fn project<const N: usize>(
     x: &Tensor,
     sets: &[(&QWeight, &Tensor); N],
     rows: usize,
+    mode: GemvMode,
 ) -> Result<()> {
     let policy = ProjectionRows { len: rows, gemv_limit: VERIFY };
-    let bf16 = policy.prepare(ctx, p, x, sets[0].0.cols, xb)?;
-    if rows > VERIFY || sets.iter().all(|(w, _)| w.ty == sets[0].0.ty) {
+    if rows > VERIFY {
+        let bf16 = policy.prepare(ctx, p, x, sets[0].0.cols, xb)?;
         policy.project(ctx, p, sets, x, bf16)?;
+    } else if sets.iter().all(|(w, _)| w.ty == sets[0].0.ty) {
+        mode.sets_chunked(ctx, p, sets, x, rows)?;
     } else {
         // Partition the small array of bindings on the stack, once per type.
         let mut pending = *sets;
@@ -87,7 +89,7 @@ pub(super) fn project<const N: usize>(
                 }
             }
             let (group, next) = rest.split_at_mut(n);
-            policy.project(ctx, p, group, x, bf16)?;
+            mode.sets_chunked(ctx, p, group, x, rows)?;
             rest = next;
         }
     }
@@ -334,6 +336,13 @@ impl Glimmer {
         logits: usize,
         soft: Option<(&Tensor, &Tensor, usize)>,
     ) -> Result<()> {
+        // Six-row DFlash2 verification benefits from sharing Q8_0 loads.
+        // Shorter continuous batches favour the standard reduction.
+        let mode = if self.draft.is_some() {
+            GemvMode::WideVerify
+        } else {
+            GemvMode::Standard
+        };
         let m = layout.len();
         ensure!(
             (1..=PREFILL).contains(&m) && logits <= m.min(VERIFY),
@@ -366,9 +375,10 @@ impl Glimmer {
                 &sc.h,
                 &[(&l.q, &sc.q), (&l.k, &sc.k), (&l.v, &sc.v), (&l.gate, &sc.gate)],
                 m,
+                mode,
             )?;
             sc.qkv(ctx, p, layout, i, l)?;
-            project(ctx, p, &sc.xb, &sc.heads, &[(&l.o, &sc.y)], m)?;
+            project(ctx, p, &sc.xb, &sc.heads, &[(&l.o, &sc.y)], m, mode)?;
             sc.residual(ctx, p, &l.post_attn, &l.pre_ff, m)?;
             project(
                 ctx,
@@ -377,10 +387,11 @@ impl Glimmer {
                 &sc.h,
                 &[(&l.ff_gate, &sc.ff_gate), (&l.up, &sc.up)],
                 m,
+                mode,
             )?;
             inkling2::silu_mul(ctx, p, &sc.ff_gate, &sc.up, &sc.up, m * FF)?;
             p.memory_barrier()?;
-            project(ctx, p, &sc.xb, &sc.up, &[(&l.down, &sc.y)], m)?;
+            project(ctx, p, &sc.xb, &sc.up, &[(&l.down, &sc.y)], m, mode)?;
             let next = self.layers.get(i + 1).map_or(&self.norm, |n| &n.pre_attn);
             sc.residual(ctx, p, &l.post_ff, next, m)?;
             if let (Some(d), Some(ds)) = (&self.draft, &sc.draft)
@@ -421,7 +432,7 @@ impl Glimmer {
         }
         if logits != 0 {
             let x = sc.h.view((m - logits) * H, &[logits * H])?;
-            gemv_sets_chunked(
+            mode.sets_chunked(
                 ctx,
                 p,
                 &[(&self.output, &sc.verify_logits)],

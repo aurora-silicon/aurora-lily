@@ -64,6 +64,13 @@ turn and end of text stop generation. Raw completions keep the wire format.
   Decode and verification share matrix-vector kernels. Projections with
   matching weight types can run in a single dispatch. A fused kernel
   applies the post-projection norm, residual add and next input norm.
+* With DFlash2 loaded, Linux GPUs with matrix units use a wide Q8_0
+  kernel for target projections and the shared vocabulary head. It
+  shares activation loads across four weight rows. The choice stays
+  fixed for every row count so that decode and verification agree.
+  Short batches can be slower with this kernel, so base loads keep
+  their existing Q8_0 path. For comparisons, `LILY_G16_KERNELS=0`
+  disables both wide Q8_0 and wide Q4_K kernels.
 * DFlash2 takes the residuals after zero-based layers 1, 13, 25, 37 and 49.
   It shares the embedding and output tables. Its bidirectional block has
   one anchor and 15 prediction slots. `--mtp-drafts` caps verification
