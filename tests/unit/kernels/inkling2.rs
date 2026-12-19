@@ -4491,7 +4491,8 @@ fn session_tiles_match_decode() -> Result<()> {
 #[cfg(target_os = "linux")]
 fn check_session_tiles(ctx: &MetalContext, ty: GgmlType) -> Result<()> {
     let mut rng = StdRng::seed_from_u64(240);
-    let (rows, k, experts, h, ff) = (4usize, 8usize, 128usize, 2304usize, 64usize);
+    // One live channel in the final group for both session grids.
+    let (rows, k, experts, h, ff) = (4usize, 8usize, 128usize, 2304usize, 65usize);
     let n = rows * k;
     let grid = GateGrid::new(ty, ff, true);
     let raw = random_moe_m8_blocks(&mut rng, ty, experts * 2 * ff * h);
@@ -4563,9 +4564,31 @@ fn check_session_tiles(ctx: &MetalContext, ty: GgmlType) -> Result<()> {
         25.0,
     )?;
     pass.commit_wait()?;
-    assert_eq!(ids.to_u32()?, grouped_ids.to_u32()?);
+    let ids = ids.to_u32()?;
+    assert_eq!(ids, grouped_ids.to_u32()?);
     assert_eq!(probs.to_f32()?, grouped_probs.to_f32()?);
     assert!(serial.raw_bytes() == packed.raw_bytes(), "{ty:?}");
+
+    // Check the activation independently of the serial GPU path. Decode
+    // only the selected experts so the test needs one matrix of scratch.
+    let x = x.to_f32()?;
+    let scale = scale.to_f32()?;
+    let stride = raw.len() / experts;
+    let mut w = vec![0.0; 2 * ff * h];
+    let mut expected = Vec::with_capacity(n * ff);
+    for (rk, &id) in ids.iter().enumerate() {
+        let e = id as usize;
+        dequantize(ty, &raw[e * stride..(e + 1) * stride], &mut w)?;
+        let row = &x[rk / k * h..(rk / k + 1) * h];
+        let dot = |j: usize| {
+            row.iter().zip(&w[j * h..(j + 1) * h]).map(|(a, b)| a * b).sum::<f32>()
+                * scale[e]
+        };
+        for j in 0..ff {
+            expected.push(cref::situ(dot(j), dot(ff + j), 4.0, 25.0));
+        }
+    }
+    assert_close(&packed.to_f32()?, &expected, 1e-4, 1e-4);
     Ok(())
 }
 
