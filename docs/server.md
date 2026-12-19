@@ -353,9 +353,9 @@ speculative decoding. The Qwen4 expert-cache plan reserves one session
 and rejects an explicit `--max-batch` above 1. Gemma and Inkling also
 report expert-cache activity, with their own memory and session limits.
 
-Qwen3.6, Gemma 4 and Inkling 2 serve one request at a time by default.
-Gemma and Inkling support rotation on resident loads without a drafter.
-Qwen3.6 can also rotate speculative requests. Set `LILY_SESSION_RR=1`
+Gemma 4, Inkling 2, Glimmer, GLM 5.3 and DeepSeek V4 can rotate
+requests on resident loads without a drafter. Qwen3.6 can also rotate
+speculative requests. Rotation is off by default. Set `LILY_SESSION_RR=1`
 to let active requests take turns on the GPU, each using its own sampler
 and the ordinary single-session decode path. A turn targets 12 tokens,
 or eight between prefill chunks. Speculation finishes its current verifier
@@ -377,8 +377,22 @@ when the backend supplies a session cost. Otherwise it uses bytes per
 token times the context length. A cache floor or explicit cache size
 cannot by itself admit another rotating session beyond the working set.
 
+With an explicit `--memory-limit-gb`, GLM 5.3 and DeepSeek V4 measure
+scratch at load and fit the largest context that leaves room for one
+session, including verification, cache growth and configured checkpoints.
+Startup fails if even 512 tokens do not fit. DeepSeek charges DSpark
+support rings once per live session. GLM charges DFlash2 rings for both
+the session and each checkpoint.
+
 The session cache keeps recent conversations' state in GPU memory and
-spills the rest to the disk tier (`--disk-cache-bytes`). The defaults:
+can spill the rest to disk (`--disk-cache-bytes`). All eight generation
+backends support disk reuse for base text checkpoints. The new Gemma 4
+and Inkling 2 formats require GGUF loads without vision, ANE or an
+external drafter. DeepSeek disables reuse with DSpark, and GLM with
+DFlash2. The server keeps incompatible layouts separate by checkpoint
+and execution settings.
+
+The following KV sizes and defaults apply to Qwen3.8-Flash-Next.
 
 | | default | otherwise |
 |---|---|---|

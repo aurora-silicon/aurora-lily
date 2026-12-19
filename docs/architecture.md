@@ -38,9 +38,10 @@ selects a concrete model at startup. For standard GGUF files, that same
 dispatch reads the graph's stop IDs before loading weights.
 
 EmbeddingGemma 2 and Mistral Embed register with `EmbeddingBackend`.
-They share output validation, float and base64 encoding, and usage
-accounting in `serve::api`. Each worker retains its own media preparation,
-batching, shutdown and optional timing fields.
+Both use `serve::embedding` for the bounded worker queue, GPU thread and
+connection admission. They share output validation, float and base64
+encoding and usage accounting in `serve::api`. Each keeps its own media
+preparation, batching, shutdown and optional timing fields.
 
 - Reuse the projection and grouped MoE helpers in `src/kernels/` for
   compatible weight layouts. The model selects the kernel family and
@@ -51,10 +52,19 @@ batching, shutdown and optional timing fields.
   circular windows, byte ranges and grouped copies. The graph owns the
   layout and submission boundaries. Image spans and three-axis positions
   live in `engine::media`. The original Qwen module paths remain available.
+- `engine::batch` owns the host/GPU handshake, row checks, submission
+  bookkeeping, release and timed readback. Qwen4 supplies the batched graph
+  and n-gram staging. Models with single-session kernels can instead use
+  `engine::scheduling` to swap samplers between complete decode steps.
+- `engine::calibration` holds the common 48 GiB wide-verification gate
+  and the measured proposal cost curves. Each graph still chooses which
+  widths and kernel layouts it supports.
 - Use `engine::proposals` to collect completed DFlash2 blocks and native
   MTP chains. Use the shared verifier sampling and prefix accounting in
   `kernels::sample` and `spec_control`. The model owns rollback and the
-  point where verified rows become visible to the next step.
+  point where verified rows become visible to the next step. Qwen4 and
+  the optional Glimmer GPU anchor path use `queue_draft` to submit the
+  draft before the host reads verification results.
 - Map selected GGUF tensors through `gguf::Mapped`. Use the expert-cache
   builder and fitting routines in `experts::expert_cache` for streamed
   weights. Supply model-specific scratch and session

@@ -62,8 +62,14 @@ turn and end of text stop generation. Raw completions keep the wire format.
   one anchor and 15 prediction slots. `--mtp-drafts` caps verification
   work. By default lily considers five proposals and uses selector
   confidence to trim the tail. `LILY_DRAFT_GATE=0` disables trimming and
-  changes the default cap to two. Rejected rows stay outside the live cache and are overwritten
-  on the next step. The verifier also supports sampled context copying.
+  changes the default cap to two. Rejected rows stay outside the live
+  cache and are overwritten on the next step. The verifier also supports
+  sampled context copying.
+* `LILY_GLIMMER_QUEUE_DRAFT=1` enables experimental GPU selection of the
+  next DFlash2 anchor. The host submits the assistant before waiting for
+  verification. The first block, steps near the context limit and steps
+  spanning the 256 or 1024 position attention split use host selection.
+  Leave it unset for the original schedule.
 
 ## Check the port
 
