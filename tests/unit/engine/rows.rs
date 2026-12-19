@@ -66,8 +66,41 @@ pub(crate) fn compare_prompts<M: LanguageModel>(
 where
     M::Scratch: BatchScratch,
 {
+    compare_streams(ctx, model, offsets, lengths, sampler, None)
+}
+
+/// Collect the assistant's live cache bytes only after all queued work
+/// completes. Proposal IDs alone can mask a stale cache on easy prompts.
+pub(crate) fn compare_assisted<M: LanguageModel>(
+    ctx: &MetalContext,
+    model: &M,
+    offsets: [usize; 4],
+    lengths: [usize; 4],
+    sampler: impl Fn(&M::Scratch) -> &SamplerScratch,
+    auxiliary: impl Fn(&M::State) -> Vec<u8>,
+) -> Result<()>
+where
+    M::Scratch: BatchScratch,
+{
+    assert!(model.supports_speculation_turns() && model.max_drafts() > 0);
+    compare_streams(ctx, model, offsets, lengths, sampler, Some(&auxiliary))
+}
+
+type Auxiliary<'a, S> = &'a dyn Fn(&S) -> Vec<u8>;
+
+fn compare_streams<M: LanguageModel>(
+    ctx: &MetalContext,
+    model: &M,
+    offsets: [usize; 4],
+    lengths: [usize; 4],
+    sampler: impl Fn(&M::Scratch) -> &SamplerScratch,
+    auxiliary: Option<Auxiliary<'_, M::State>>,
+) -> Result<()>
+where
+    M::Scratch: BatchScratch,
+{
     assert_eq!(model.max_batch_rows(), 4);
-    let capacity: [usize; 4] = std::array::from_fn(|i| offsets[i] + lengths[i] + 12);
+    let capacity: [usize; 4] = std::array::from_fn(|i| offsets[i] + lengths[i] + 16);
     let mut sc =
         model.new_scratch_with_capacity(ctx, *capacity.iter().max().unwrap())?;
     let params = lengths.map(|len| SamplingParams {
@@ -94,31 +127,59 @@ where
         )?;
         Ok((id, state, sc.next_token().to_u32()?[0], 1usize))
     };
-    let solo = |sc: &M::Scratch,
+    let solo = |sc: &mut M::Scratch,
                 state: &mut M::State,
                 token: u32,
                 draw: Draw<'_>|
      -> Result<_> {
+        if auxiliary.is_some() {
+            // A one-row verifier catches up both heads on hybrid loads.
+            // Ordinary non-speculative decode can invalidate the MTP head.
+            let (draws, pending) =
+                model.verify(ctx, state, sc, token, &[], draw.params, draw.step, 0)?;
+            model.finish_speculation(ctx, state, sc, 0, false, pending)?;
+            return Ok(draws[0]);
+        }
         sc.next_token().view(0, &[1])?.write_bytes(&token.to_ne_bytes())?;
         crate::engine::submit_decode(model, ctx, state, sc, 0, token, draw)?.wait()?;
         Ok(sc.next_token().to_u32()?[1])
     };
+    let bits = |sc: &M::Scratch| -> Result<Vec<u8>> {
+        if auxiliary.is_some() {
+            return Ok(sc
+                .buffers()
+                .logits
+                .view(0, &[model.vocab_size()])?
+                .raw_bytes()
+                .to_vec());
+        }
+        Ok(sc.logits().raw_bytes().to_vec())
+    };
+    let depth = model.max_drafts().min(3);
+    let mut resumed = Vec::new();
     let mut serial = Vec::new();
     for (id, params) in params.iter().enumerate() {
         let (_, mut state, mut token, _) = start(id, &mut sc)?;
         let mut expected = Vec::new();
         for step in 1..=8 {
-            token = solo(&sc, &mut state, token, Draw { params, step })?;
+            token = solo(&mut sc, &mut state, token, Draw { params, step })?;
             if step == 1 {
-                let logits = sc.logits().to_f32()?;
+                let logits = bytemuck::pod_collect_to_vec::<u8, f32>(&bits(&sc)?);
                 assert!(logits.iter().all(|x| x.is_finite()));
                 assert!(logits.iter().any(|x| *x != logits[0]), "flat test logits");
             }
-            expected.push((
-                token,
-                sc.logits().raw_bytes().to_vec(),
-                sampler(&sc).counts()?,
-            ));
+            expected.push((token, bits(&sc)?, sampler(&sc).counts()?));
+        }
+        if let Some(cache) = auxiliary {
+            let live = cache(&state);
+            assert!(!live.is_empty());
+            let proposals = model
+                .draft_initial(ctx, &mut state, &mut sc, token, depth, params, 9)?;
+            assert!(!proposals.is_empty());
+            let (draws, pending) = model
+                .verify(ctx, &mut state, &mut sc, token, &proposals, params, 9, 0)?;
+            model.finish_speculation(ctx, &mut state, &mut sc, 0, false, pending)?;
+            resumed.push((live, proposals, draws, sampler(&sc).counts()?));
         }
         serial.push(expected);
     }
@@ -173,9 +234,9 @@ where
     }
     let (id, mut state, token, step) = active.pop().unwrap();
     model.move_sampler_counts(ctx, &mut sc, Batch(id), Engine)?;
-    let next = solo(&sc, &mut state, token, Draw { params: &params[id], step })?;
+    let next = solo(&mut sc, &mut state, token, Draw { params: &params[id], step })?;
     assert_eq!(next, serial[id][step - 1].0);
-    assert!(sc.logits().raw_bytes() == serial[id][step - 1].1);
+    assert!(bits(&sc)? == serial[id][step - 1].1);
 
     // Keep the host ids deliberately invalid until the previous pass has
     // completed. Only the GPU knows the inputs to each successor. Crossing
@@ -201,12 +262,13 @@ where
     rows.swap(0, 1);
     assert!(model.park_rows(ctx, &sc, &mut rows, &current, true).is_err());
     rows.swap(0, 1);
-    for step in 1..=4 {
+    let steps = if auxiliary.is_some() { 8 } else { 4 };
+    for step in 1..=steps {
         for row in &mut rows {
             row.token = u32::MAX;
             row.draw.step = step + 1;
         }
-        let next = if step < 4 {
+        let next = if step < steps {
             Some(model.park_rows(ctx, &sc, &mut rows, &current, true)?)
         } else {
             None
@@ -229,8 +291,8 @@ where
     // Only the final logits and counts are readable once the queue drains.
     for (r, row) in rows.iter().enumerate() {
         let id = row.slot;
-        assert_eq!(row.state.pos(), offsets[id] + lengths[id] + 4);
-        let (_, bits, counts) = &serial[id][3];
+        assert_eq!(row.state.pos(), offsets[id] + lengths[id] + steps);
+        let (_, bits, counts) = &serial[id][steps - 1];
         let vocab = model.vocab_size();
         let logits = sc.buffers().logits.view(r * vocab, &[vocab])?;
         assert!(logits.raw_bytes() == bits, "queued logits at slot {id}");
@@ -238,6 +300,47 @@ where
             sc.sampler_at(id).unwrap().counts()? == *counts,
             "queued penalties at slot {id}"
         );
+    }
+    if let Some(cache) = auxiliary {
+        // Propose for every slot before verifying any of them, forcing
+        // proposal distributions to survive other requests using scratch.
+        for row in &mut rows {
+            let id = row.slot;
+            assert!(cache(row.state) == resumed[id].0, "assistant cache at slot {id}");
+            model.move_sampler_counts(ctx, &mut sc, Batch(id), Engine)?;
+            let proposals = model.draft_initial(
+                ctx,
+                row.state,
+                &mut sc,
+                row.token,
+                depth,
+                &params[id],
+                9,
+            )?;
+            assert_eq!(proposals, resumed[id].1, "resumed proposals at slot {id}");
+            model.move_sampler_counts(ctx, &mut sc, Engine, Batch(id))?;
+        }
+        for row in rows.iter_mut().rev() {
+            let id = row.slot;
+            model.move_sampler_counts(ctx, &mut sc, Batch(id), Engine)?;
+            let (draws, pending) = model.verify(
+                ctx,
+                row.state,
+                &mut sc,
+                row.token,
+                &resumed[id].1,
+                &params[id],
+                9,
+                0,
+            )?;
+            model.finish_speculation(ctx, row.state, &mut sc, 0, false, pending)?;
+            assert_eq!(draws, resumed[id].2, "resumed draws at slot {id}");
+            assert!(
+                sampler(&sc).counts()? == resumed[id].3,
+                "resumed penalties at slot {id}"
+            );
+            model.move_sampler_counts(ctx, &mut sc, Engine, Batch(id))?;
+        }
     }
     Ok(())
 }

@@ -182,7 +182,7 @@ impl<'a> RowsInFlight<'a> {
         timing: Option<Submission>,
     ) -> Self {
         for row in rows.iter_mut() {
-            row.state.advance(1);
+            row.state.advance_batch();
         }
         let marks = timing.map(|t| RowsStepTiming {
             began: t.began,

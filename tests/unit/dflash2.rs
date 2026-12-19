@@ -608,3 +608,22 @@ fn resolve_dflash2_pack_precedence() {
     assert_eq!(resolve_dflash2_pack_from(None, Some("0"), true), DFlash2Pack::Bf16);
     assert_eq!(resolve_dflash2_pack_from(None, Some("1"), true), DFlash2Pack::Q8_0);
 }
+
+impl DFlash2State {
+    /// Compare the live suffix in chronological order across physical wrap
+    /// without copying every session's complete ring to the host.
+    pub(crate) fn recent_kv(&self, end: usize, rows: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (l, (k, v)) in self.k_rings.iter().zip(&self.v_rings).enumerate() {
+            let slots = self.layer_ring_slots[l];
+            let stride = k.byte_len() / slots;
+            for pos in end - rows..end {
+                let start = pos % slots * stride;
+                for tensor in [k, v] {
+                    bytes.extend_from_slice(&tensor.raw_bytes()[start..start + stride]);
+                }
+            }
+        }
+        bytes
+    }
+}

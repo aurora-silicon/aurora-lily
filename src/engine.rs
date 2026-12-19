@@ -272,6 +272,12 @@ pub trait DecodeStateApi: Sized {
     /// passes that write them).
     fn advance(&mut self, n: usize);
 
+    /// Record a committed batch step. Some graphs also advance auxiliary
+    /// caches that ordinary single-token decode does not maintain.
+    fn advance_batch(&mut self) {
+        self.advance(1);
+    }
+
     /// Sets what every token fed from now on adds to its sequence index to
     /// get its rotary position: the prompt's `rope_delta`
     /// ([`crate::engine::media::Positions`]), 0 for text. A pure function of the
@@ -1132,6 +1138,13 @@ pub trait Prefill: ModelState {
 
 /// Single-step, multi-row and time-sliced execution capabilities.
 pub trait Scheduling: ModelState {
+    /// Can a row keep a speculative continuation across GPU batch scheduler
+    /// turns? Every proposal and sampling distribution must move with its
+    /// session when the engine lends its scratch to another request.
+    fn supports_speculation_turns(&self) -> bool {
+        false
+    }
+
     /// Whether [`Self::encode_parked_step`] is available: the model can take a
     /// decode step that is committed before its per-token host inputs exist
     /// and blocks on the GPU until [`Self::release_parked`].
