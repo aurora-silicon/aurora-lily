@@ -3386,13 +3386,15 @@ impl Inkling2Model {
                 && sc.moe_group_tiles.is_some()
                 && ik::sgemm_moe_name(layer.gate_up_exps.ty).is_some()
                 && ik::sgemm_moe_name(layer.down_exps.ty).is_some();
-            // NVFP4 tiles of up to four assignments use the same two-lane
-            // dot product as decode. Keep the decode down projection
-            // to weight each lane before merging it with its neighbour.
+            // At most four assignments per tile. These two formats keep
+            // decode's reduction order for every tile width. Down still
+            // weights each lane before the cross-expert reduction.
             let share_gate = sessions
                 && cfg!(target_os = "linux")
-                && rows <= 4
-                && layer.gate_up_exps.ty == crate::gguf::GgmlType::Nvfp4;
+                && matches!(
+                    layer.gate_up_exps.ty,
+                    crate::gguf::GgmlType::Nvfp4 | crate::gguf::GgmlType::Q8_0
+                );
             let fused_router_bucket = (!sessions || share_gate)
                 && (2..=8).contains(&rows)
                 && !use_moe_mu

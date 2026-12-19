@@ -4480,35 +4480,41 @@ fn wo_sconv4_bf16_sessions_match_decode() -> Result<()> {
 /// dispatch. A different order of accumulation can alter later routing.
 #[cfg(target_os = "linux")]
 #[test]
-fn nvfp4_session_tiles_match_decode() -> Result<()> {
+fn session_tiles_match_decode() -> Result<()> {
     let ctx = ctx();
+    for ty in [GgmlType::Nvfp4, GgmlType::Q8_0] {
+        check_session_tiles(&ctx, ty)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_session_tiles(ctx: &MetalContext, ty: GgmlType) -> Result<()> {
     let mut rng = StdRng::seed_from_u64(240);
     let (rows, k, experts, h, ff) = (4usize, 8usize, 128usize, 2304usize, 64usize);
     let n = rows * k;
-    let ty = GgmlType::Nvfp4;
     let raw = random_moe_m8_blocks(&mut rng, ty, experts * 2 * ff * h);
-    let weights = QWeight::from_bytes(&ctx, &raw, ty, h, experts * 2 * ff)?;
-    let x = Tensor::from_f32(&ctx, &f32s(&mut rng, rows * h, -0.5, 0.5), &[rows, h])?;
-    let scale =
-        Tensor::from_f32(&ctx, &f32s(&mut rng, experts, 0.05, 0.2), &[experts])?;
+    let weights = QWeight::from_bytes(ctx, &raw, ty, h, experts * 2 * ff)?;
+    let x = Tensor::from_f32(ctx, &f32s(&mut rng, rows * h, -0.5, 0.5), &[rows, h])?;
+    let scale = Tensor::from_f32(ctx, &f32s(&mut rng, experts, 0.05, 0.2), &[experts])?;
     let mut logits = f32s(&mut rng, rows * experts, -4.0, -2.0);
     for (r, row) in logits.chunks_exact_mut(experts).enumerate() {
         row[r..r + k].copy_from_slice(&f32s(&mut rng, k, 0.0, 3.0));
     }
-    let logits = Tensor::from_f32(&ctx, &logits, &[rows, experts])?;
-    let ids = Tensor::zeros(&ctx, &[n], DType::U32)?;
-    let probs = Tensor::zeros(&ctx, &[n], DType::F32)?;
-    let grouped_ids = Tensor::zeros(&ctx, &[n], DType::U32)?;
-    let grouped_probs = Tensor::zeros(&ctx, &[n], DType::F32)?;
-    let sorted = Tensor::zeros(&ctx, &[n], DType::U32)?;
-    let tiles = Tensor::zeros(&ctx, &[n, 4], DType::U32)?;
-    let count = Tensor::zeros(&ctx, &[12], DType::U32)?;
-    let serial = Tensor::zeros(&ctx, &[n, ff], DType::F32)?;
-    let packed = Tensor::zeros(&ctx, &[n, ff], DType::F32)?;
+    let logits = Tensor::from_f32(ctx, &logits, &[rows, experts])?;
+    let ids = Tensor::zeros(ctx, &[n], DType::U32)?;
+    let probs = Tensor::zeros(ctx, &[n], DType::F32)?;
+    let grouped_ids = Tensor::zeros(ctx, &[n], DType::U32)?;
+    let grouped_probs = Tensor::zeros(ctx, &[n], DType::F32)?;
+    let sorted = Tensor::zeros(ctx, &[n], DType::U32)?;
+    let tiles = Tensor::zeros(ctx, &[n, 4], DType::U32)?;
+    let count = Tensor::zeros(ctx, &[12], DType::U32)?;
+    let serial = Tensor::zeros(ctx, &[n, ff], DType::F32)?;
+    let packed = Tensor::zeros(ctx, &[n, ff], DType::F32)?;
     let pass = ctx.begin_concurrent()?;
-    router(&ctx, &pass, &logits, None, &ids, &probs, rows, experts, k, 8.0)?;
+    router(ctx, &pass, &logits, None, &ids, &probs, rows, experts, k, 8.0)?;
     router_bucket_ex(
-        &ctx,
+        ctx,
         &pass,
         &logits,
         None,
@@ -4525,7 +4531,7 @@ fn nvfp4_session_tiles_match_decode() -> Result<()> {
     )?;
     pass.memory_barrier_indirect()?;
     moe_gate_up_situ_ex(
-        &ctx,
+        ctx,
         &pass,
         &x,
         &weights,
@@ -4540,7 +4546,7 @@ fn nvfp4_session_tiles_match_decode() -> Result<()> {
         25.0,
     )?;
     moe_gu_m4_ex(
-        &ctx,
+        ctx,
         &pass,
         &x,
         &weights,
@@ -4559,7 +4565,7 @@ fn nvfp4_session_tiles_match_decode() -> Result<()> {
     pass.commit_wait()?;
     assert_eq!(ids.to_u32()?, grouped_ids.to_u32()?);
     assert_eq!(probs.to_f32()?, grouped_probs.to_f32()?);
-    assert!(serial.raw_bytes() == packed.raw_bytes());
+    assert!(serial.raw_bytes() == packed.raw_bytes(), "{ty:?}");
     Ok(())
 }
 
