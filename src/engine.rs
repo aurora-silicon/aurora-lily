@@ -3,7 +3,10 @@
 //! scratch types; `serve::run` picks the implementation from the checkpoint's
 //! `model_type`.
 
+pub(crate) mod batch;
 pub(crate) mod cache;
+pub(crate) mod calibration;
+pub(crate) mod checkpoint;
 pub(crate) mod draft_vocab;
 pub mod media;
 pub mod memory;

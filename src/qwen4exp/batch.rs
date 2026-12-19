@@ -46,8 +46,9 @@
 //! its token ids come from and the wait differ, so it is bit-identical.
 
 use super::*;
-use crate::engine::{BatchRow, CountsSlot, RowKey, RowsInFlight, RowsStepTiming};
-use crate::metal::{PassTiming, host_secs};
+use crate::engine::batch::{self, Submission};
+use crate::engine::{BatchRow, CountsSlot, RowsInFlight, RowsStepTiming};
+use crate::metal::host_secs;
 
 /// Per-slot and per-row buffers of a batched decode step, allocated by the
 /// first one.
@@ -203,23 +204,10 @@ impl Qwen4ExpModel {
     /// at rest (no pending speculative step), in range, distinct slots, and
     /// a draft head state exactly when the model has a head.
     fn check_batch_rows(&self, rows: &[BatchRow<'_, DecodeState>]) -> Result<()> {
-        let m = rows.len();
-        let slots = self.batch_rows();
-        ensure!(
-            (1..=slots).contains(&m),
-            "a batched decode step takes 1 to {slots} rows, got {m}"
-        );
-        for (r, row) in rows.iter().enumerate() {
-            let state = &*row.state;
+        batch::validate(rows, self.batch_rows(), |r, state| {
             ensure!(
                 state.spec.is_none(),
                 "row {r}: batched decode during a pending speculative step"
-            );
-            ensure!(
-                state.pos >= 1 && state.pos < state.capacity,
-                "row {r}: position {} outside 1..{}",
-                state.pos,
-                state.capacity
             );
             ensure!(
                 state.pos as i64 + state.rope_delta >= 0,
@@ -227,18 +215,12 @@ impl Qwen4ExpModel {
                 state.pos,
                 state.rope_delta
             );
-            ensure!(row.slot < slots, "row {r}: batch slot {} of {slots}", row.slot);
-            ensure!(
-                rows[..r].iter().all(|o| o.slot != row.slot),
-                "row {r}: batch slot {} taken twice",
-                row.slot
-            );
             ensure!(
                 state.mtp.is_some() == self.weights.mtp.is_some(),
                 "row {r}: draft head state does not match the model"
             );
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// The scratch views of an `m`-row step, which must exist already: a
@@ -318,25 +300,13 @@ impl Qwen4ExpModel {
         let encoded = mark();
         let pending = pass.commit()?;
         let committed = mark();
-        for row in rows.iter_mut() {
-            row.state.pos += 1;
-        }
-        Ok(RowsInFlight {
-            pass: Some(pending),
+        Ok(RowsInFlight::submitted(
+            pending,
+            rows,
             out,
-            rows: rows.iter().map(RowKey::of).collect(),
-            park: None,
-            marks: timed.then_some(RowsStepTiming {
-                began,
-                staged,
-                encoded,
-                committed,
-                gpu: PassTiming { gpu_start_secs: 0.0, gpu_end_secs: 0.0 },
-                woke: 0.0,
-                ended: 0.0,
-                parked_staging: None,
-            }),
-        })
+            None,
+            timed.then_some(Submission { began, staged, encoded, committed }),
+        ))
     }
 
     /// See [`crate::engine::Scheduling::park_rows`]: the step after
@@ -380,26 +350,18 @@ impl Qwen4ExpModel {
             }
         };
         let committed = mark();
-        for row in rows.iter_mut() {
-            row.state.pos += 1;
-        }
-        Ok(RowsInFlight {
-            pass: Some(pending),
+        Ok(RowsInFlight::submitted(
+            pending,
+            rows,
             out,
-            rows: rows.iter().map(RowKey::of).collect(),
-            park: Some((s.sync.event.clone(), value)),
-            marks: timed.then_some(RowsStepTiming {
+            Some((s.sync.event.clone(), value)),
+            timed.then_some(Submission {
                 began,
-                // Set by the release.
                 staged: 0.0,
                 encoded: encoded_at,
                 committed,
-                gpu: PassTiming { gpu_start_secs: 0.0, gpu_end_secs: 0.0 },
-                woke: 0.0,
-                ended: 0.0,
-                parked_staging: Some(0.0),
             }),
-        })
+        ))
     }
 
     /// See [`crate::engine::Scheduling::release_rows`]. The step is
@@ -411,69 +373,25 @@ impl Qwen4ExpModel {
         step: &mut RowsInFlight<'_>,
         rows: &mut [BatchRow<'_, DecodeState>],
     ) -> Result<()> {
-        let timed = step.marks.is_some();
-        let mark = || if timed { host_secs() } else { 0.0 };
-        let staging = mark();
-        let (_, value) = step.park.clone().ok_or_else(|| {
-            anyhow::anyhow!("releasing a batched step that is not parked")
-        })?;
-        ensure!(
-            s.sync.armed() == value,
-            "the parked batched step waits for {value}, the step sync holds {}",
-            s.sync.armed()
-        );
-        let staged = step
-            .check_rows(rows)
-            .and_then(|()| self.batch_views(s, rows.len()))
-            .and_then(|(ps, _)| self.stage_batch_rows(&ps, rows));
-        step.park = None;
-        s.sync.release()?;
-        staged?;
-        if let Some(marks) = &mut step.marks {
-            marks.parked_staging = Some(staging);
-            marks.staged = mark();
-        }
-        Ok(())
+        step.release(&s.sync, rows, |rows| {
+            let (ps, _) = self.batch_views(s, rows.len())?;
+            self.stage_batch_rows(&ps, rows)
+        })
     }
 
     /// See [`crate::engine::Scheduling::finish_rows`].
     pub(super) fn finish_session_rows(
         &self,
         s: &Scratch,
-        mut step: RowsInFlight<'_>,
+        step: RowsInFlight<'_>,
     ) -> Result<(Vec<u32>, Option<RowsStepTiming>)> {
-        ensure!(
-            !step.is_parked(),
-            "a parked batched step waited for before its release"
-        );
-        let pass = step
-            .pass
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("a batched step finished twice"))?;
-        let timed = step.marks.is_some();
-        let mark = || if timed { host_secs() } else { 0.0 };
-        let completed = if timed {
-            Some(pass.wait_retain()?)
-        } else {
-            pass.wait()?;
-            None
-        };
-        let woke = mark();
-        let bs = s
-            .batch
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("batched step without batch scratch"))?;
-        let draws = bs.draws[step.out].view(0, &[step.rows()])?.to_u32()?;
-        let ended = mark();
-        // Read after the step's marks: waiting for the commit feedback is
-        // not part of the step.
-        let timing = match (step.marks.take(), completed) {
-            (Some(marks), Some(c)) => {
-                Some(RowsStepTiming { gpu: c.timing()?, woke, ended, ..marks })
-            }
-            _ => None,
-        };
-        Ok((draws, timing))
+        step.finish(|out, m| {
+            let bs = s
+                .batch
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("batched step without batch scratch"))?;
+            bs.draws[out].view(0, &[m])?.to_u32()
+        })
     }
 
     /// The batched decode graph over `rows`: the trunk, the LM head, a draw

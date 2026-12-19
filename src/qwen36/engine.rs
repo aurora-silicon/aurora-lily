@@ -64,28 +64,7 @@ pub(crate) fn mtp_pairs(
     (want.min(room), propose && want <= room)
 }
 
-/// Record the generation before opening the GGUF. A replacement or an
-/// edit between sampled weight blocks invalidates the disk cache too.
-pub(super) fn file_generation(path: &Path) -> Result<String> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path)?;
-    Ok(format!("{}-{}-{}-{}", m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
-}
-
-/// The mapping, ANE load and GGUF sampling open the file independently.
-/// Never tag the old mapping with the identity of a later replacement.
-pub(super) fn checkpoint_identity(
-    g: &crate::gguf::Gguf,
-    generation: &str,
-) -> Result<String> {
-    let id = crate::qwen4exp::gguf::gguf_identity(g, None, None)?;
-    ensure!(
-        file_generation(&g.path)? == generation,
-        "checkpoint {} changed during load",
-        g.path.display()
-    );
-    Ok(format!("{id}-{generation}"))
-}
+pub(super) use crate::engine::checkpoint::{checkpoint_identity, file_generation};
 
 /// Hash the full key so the directory name stays bounded even when the
 /// prefill policy describes the placement of hundreds of layers.
@@ -657,11 +636,8 @@ impl Qwen36Model {
         use crate::dflash2::{Proposals, VerifyCost};
 
         // Dense targets amortize weight reads more cheaply than MoE targets.
-        let cost = if self.cfg.is_moe() {
-            VerifyCost::DEFAULT
-        } else {
-            VerifyCost { first: 1.06, marginal: 0.06 }
-        };
+        let cost =
+            if self.cfg.is_moe() { VerifyCost::DEFAULT } else { VerifyCost::DENSE };
         let gate = crate::dflash2::draft_gate_env().then_some(cost);
         Proposals::after_anchor(&scratch.mtp_io, &scratch.mtp_prob).stage(
             limit,

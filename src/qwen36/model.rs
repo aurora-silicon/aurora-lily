@@ -47,7 +47,7 @@ pub const WIDE_MAX_DRAFTS: usize = 15;
 
 /// Minimum GPU recommended working set (48 GiB) required to automatically
 /// widen `verify_max_drafts` to [`WIDE_MAX_DRAFTS`].
-pub const WIDE_MIN_WORKING_SET: u64 = 48 * (1u64 << 30);
+pub use crate::engine::calibration::WIDE_VERIFY_MIN_RAM as WIDE_MIN_WORKING_SET;
 
 /// Plans `(draft_depth, verify_max_drafts)` for a loaded model given whether
 /// an MTP head is present, the requested `--mtp-drafts`, any
@@ -68,7 +68,8 @@ pub(crate) fn plan_draft_limits(
         return (0, 0);
     }
     let draft_depth = requested_drafts.min(MTP_MAX_DRAFTS);
-    let wide_ok = memory_limit.is_none() && working_set_bytes >= WIDE_MIN_WORKING_SET;
+    let wide_ok =
+        crate::engine::calibration::wide_verify_ok(memory_limit, working_set_bytes);
     let verify_max_drafts = if wide_ok { WIDE_MAX_DRAFTS } else { draft_depth };
     (draft_depth, verify_max_drafts)
 }

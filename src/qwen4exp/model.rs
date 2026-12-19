@@ -12,7 +12,7 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result, ensure};
 
-use std::cell::Cell;
+use crate::engine::batch::StepSync;
 use std::rc::Rc;
 
 use crate::engine::prefill;
@@ -219,84 +219,6 @@ fn override_rows(
         copy_words(ctx, pass, &o.rows, &x.view(o.row * h, o.rows.shape())?)?;
     }
     Ok(())
-}
-
-/// Host/GPU handshake for parked passes: a pass committed before its
-/// per-token host inputs exist waits for `event >= value`; the host stages
-/// the inputs and releases it. Values only grow, one parked pass at a time.
-pub(super) struct StepSync {
-    pub(super) event: SharedEvent,
-    /// Diagnostics (`LILY_PROBE_ARRIVAL`): the GPU raises this to the parked
-    /// value right before it waits, so a host poller can time the arrival.
-    pub arrival: Option<SharedEvent>,
-    /// Diagnostics: raised right after the wait, when the GPU resumed.
-    pub resumed: Option<SharedEvent>,
-    /// Value the outstanding parked pass waits for; 0 when none.
-    armed: Cell<u64>,
-    last: Cell<u64>,
-    /// Raised by the GPU at the end of every decode, verify and draft pass
-    /// (`done_last` is the last value handed out), for polled waits.
-    done: SharedEvent,
-    done_last: Cell<u64>,
-}
-
-impl StepSync {
-    fn new(ctx: &MetalContext) -> Result<Self> {
-        let probe = std::env::var_os("LILY_PROBE_ARRIVAL").is_some();
-        let arrival = if probe { Some(ctx.new_shared_event()?) } else { None };
-        let resumed = if probe { Some(ctx.new_shared_event()?) } else { None };
-        Ok(Self {
-            event: ctx.new_shared_event()?,
-            arrival,
-            resumed,
-            armed: Cell::new(0),
-            last: Cell::new(0),
-            done: ctx.new_shared_event()?,
-            done_last: Cell::new(0),
-        })
-    }
-
-    /// Encodes the pass's done signal as its last command.
-    pub(super) fn signal_done(&self, pass: &ComputePass<'_>) -> Result<()> {
-        let value = self.done_last.get() + 1;
-        self.done_last.set(value);
-        pass.signal_done(&self.done, value)
-    }
-
-    /// Encodes the parked wait (and the arrival probe when enabled).
-    pub(super) fn encode_wait(&self, pass: &ComputePass<'_>, value: u64) -> Result<()> {
-        if let Some(arrival) = &self.arrival {
-            pass.signal_event(arrival, value)?;
-        }
-        pass.wait_event(&self.event, value)?;
-        if let Some(resumed) = &self.resumed {
-            pass.signal_event(resumed, value)?;
-        }
-        Ok(())
-    }
-
-    /// Claims the value the next parked pass waits for.
-    pub(super) fn arm(&self) -> Result<u64> {
-        ensure!(self.armed.get() == 0, "a decode step is already parked");
-        let value = self.last.get() + 1;
-        self.last.set(value);
-        self.armed.set(value);
-        Ok(value)
-    }
-
-    /// The value the outstanding parked pass waits for; 0 when none.
-    pub(super) fn armed(&self) -> u64 {
-        self.armed.get()
-    }
-
-    /// Releases the parked pass, if any.
-    pub(super) fn release(&self) -> Result<()> {
-        let value = self.armed.take();
-        if value != 0 {
-            self.event.signal(value);
-        }
-        Ok(())
-    }
 }
 
 fn moe_dims(cfg: &Qwen4ExpConfig) -> MoeDims {
@@ -11276,8 +11198,7 @@ impl LanguageModel for Qwen4ExpModel {
                     model.spec_max_drafts =
                         options.mtp_drafts.clamp(1, df.config.max_drafts());
                     let wide_ok = model.weights.expert_cache.is_none()
-                        && model.weights.memory_limit.is_none()
-                        && (ctx.recommended_working_set() as u64) >= 48 * (1u64 << 30);
+                        && crate::engine::calibration::wide_verify_ok(model.weights.memory_limit,ctx.recommended_working_set() as u64);
                     model.verify_max_drafts = if wide_ok {
                         MAX_DRAFTS
                     } else {
@@ -11287,8 +11208,7 @@ impl LanguageModel for Qwen4ExpModel {
             } else if model.weights.mtp.is_some() && options.mtp_drafts > 0 {
                 model.spec_max_drafts = options.mtp_drafts.clamp(3, MAX_DRAFTS);
                 let wide_ok = model.weights.expert_cache.is_none()
-                    && model.weights.memory_limit.is_none()
-                    && (ctx.recommended_working_set() as u64) >= 48 * (1u64 << 30);
+                    && crate::engine::calibration::wide_verify_ok(model.weights.memory_limit,ctx.recommended_working_set() as u64);
                 model.verify_max_drafts = if wide_ok {
                     MAX_DRAFTS
                 } else {
