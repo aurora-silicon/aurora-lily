@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result, ensure};
 use super::config::{Config, LoopLayout};
 use super::dspark::{DsparkState, Inkling2Dspark};
 use super::vision::Inkling2Vision;
-use crate::engine::rows::Layout;
+use crate::engine::rows::{Layout, Run};
 use crate::gguf::Mapped;
 use crate::gguf::{GgmlType, Gguf};
 use crate::kernels::glm53::{self as k, QWeight};
@@ -27,8 +27,8 @@ pub const PREFILL_ROWS: usize = 256;
 /// 8x8x8 FP16 cooperative matrices (amortizes expert weight loads).
 pub const PREFILL_ROWS_MU: usize = 1024;
 
-/// Rows per attention / K-V prep sub-chunk within a prompt run so SWA KV rings
-/// stay at `window + ATTN_ROWS` and `rel_table` stays compact regardless of `PREFILL_ROWS_MU`.
+/// Split prompts here to bound the write-ahead space and relative-bias
+/// table even when the rest of prefill runs a larger chunk.
 pub const ATTN_ROWS: usize = 256;
 
 /// Longest context supported by the server.
@@ -159,6 +159,8 @@ pub struct Inkling2State {
     pub capacity: usize,
     pub max_capacity: usize,
     pub slots: Vec<SlotCache>,
+    pub(super) window: usize,
+    pub(super) histories: Tensor,
     pub dspark: Option<DsparkState>,
     pub dflash2: Option<crate::dflash2::DFlash2State>,
     pub hybrid: Option<crate::dflash2::HybridDrafter>,
@@ -173,9 +175,33 @@ impl Inkling2State {
         cfg: &Config,
         cap: usize,
         max_cap: usize,
+        swa_slots: usize,
     ) -> Result<Self> {
         let hist_len = cfg.sconv_l_cache - 1;
-        let swa_slots = cfg.window + ATTN_ROWS;
+        // Each visit has four independent histories. Lay their views out
+        // in disk order so a checkpoint can move them in one transfer.
+        let size = recurrent_bytes_for_rows(cfg, 0) / DType::F32.size();
+        let histories = Tensor::zeros(ctx, &[size], DType::F32)?;
+        let mut cursor = 0;
+        let mut history = |width: usize| -> Result<Tensor> {
+            let view = histories.view(cursor, &[hist_len, width])?;
+            cursor += hist_len * width;
+            Ok(view)
+        };
+        // These short rings all grow together. Avoid a device allocation
+        // per key and per value when admitting a new request.
+        let mut short = None;
+        if swa_slots == ATTN_ROWS {
+            let width: usize = (0..cfg.n_visits)
+                .map(|slot| cfg.phys_of_slot(slot))
+                .filter(|&p| cfg.swa[p])
+                .map(|p| cfg.kv_width(p))
+                .sum();
+            if width > 0 {
+                short = Some(Tensor::zeros(ctx, &[2 * swa_slots * width], DType::F16)?);
+            }
+        }
+        let mut offset = 0;
         let mut slots = Vec::with_capacity(cfg.n_visits);
         for slot in 0..cfg.n_visits {
             let p = cfg.phys_of_slot(slot);
@@ -183,17 +209,28 @@ impl Inkling2State {
             let n_slots = if swa { swa_slots } else { cap };
             let kw = cfg.kv_width(p);
             let h = cfg.hidden;
+            let mut kv = || {
+                let shape = [n_slots, kw];
+                if let Some(slab) = short.as_ref().filter(|_| swa) {
+                    let view = slab.view(offset, &shape)?;
+                    offset += n_slots * kw;
+                    Ok(view)
+                } else {
+                    Tensor::zeros(ctx, &shape, DType::F16)
+                }
+            };
             slots.push(SlotCache {
                 swa,
                 slots: n_slots,
-                k: Tensor::zeros(ctx, &[n_slots, kw], DType::F16)?,
-                v: Tensor::zeros(ctx, &[n_slots, kw], DType::F16)?,
-                k_hist: Tensor::zeros(ctx, &[hist_len, kw], DType::F32)?,
-                v_hist: Tensor::zeros(ctx, &[hist_len, kw], DType::F32)?,
-                attn_hist: Tensor::zeros(ctx, &[hist_len, h], DType::F32)?,
-                ffn_hist: Tensor::zeros(ctx, &[hist_len, h], DType::F32)?,
+                k: kv()?,
+                v: kv()?,
+                k_hist: history(kw)?,
+                v_hist: history(kw)?,
+                attn_hist: history(h)?,
+                ffn_hist: history(h)?,
             });
         }
+        debug_assert_eq!(cursor, size);
         static NEXT_STATE_ID: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
         Ok(Inkling2State {
@@ -201,6 +238,8 @@ impl Inkling2State {
             pos: 0,
             capacity: cap,
             max_capacity: max_cap,
+            window: cfg.window,
+            histories,
             slots,
             dspark: None,
             dflash2: None,
@@ -689,17 +728,22 @@ pub(crate) fn is_routed_expert_tensor(name: &str) -> bool {
 
 impl Inkling2Model {
     pub fn load(ctx: &MetalContext, path: &Path) -> Result<Self> {
-        if path.is_dir() {
-            return super::native::load_model(ctx, path);
-        }
-        Self::load_gguf_with_mapped(ctx, path, false)
+        Self::load_locked(ctx, path, false, crate::instance::acquire)
     }
 
-    pub(crate) fn load_gguf_with_mapped(
+    /// The server already holds the instance lock, but probes and benchmarks
+    /// load the same weights directly. Take it before either format maps any
+    /// tensors. Tests supply a private lock so they can run alongside a server.
+    pub(super) fn load_locked(
         ctx: &MetalContext,
         path: &Path,
         skip_routed_experts: bool,
+        lock: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
+        lock()?;
+        if path.is_dir() {
+            return super::native::load_model(ctx, path);
+        }
         let generation = crate::engine::checkpoint::file_generation(path)?;
         let g = Gguf::open(path)?;
         let cfg = Config::from_gguf(&g)?;
@@ -1035,16 +1079,42 @@ impl Inkling2Model {
         rec * (1 + checkpoints as u64) + capacity as u64 * (per_tok + resize)
     }
 
-    /// Fixed recurrent bytes per session (SWA KV rings + all 48 short-conv states + DSpark f_rnn_last).
+    /// Size the first allocation for one chunk on resident base loads.
+    /// Fitted sessions keep their full rings because the fit reserves
+    /// space to resize only one global K/V pair at a time.
+    fn local_slots(&self, rows: usize) -> usize {
+        use crate::engine::Scheduling;
+        if rows <= ATTN_ROWS && self.max_batch_rows() > 0 {
+            ATTN_ROWS
+        } else {
+            self.cfg.window + ATTN_ROWS
+        }
+    }
+
+    pub(super) fn live_recurrent_bytes(&self, rows: usize) -> usize {
+        recurrent_bytes_for_rows(&self.cfg, self.local_slots(rows))
+            + self.draft_recurrent_bytes()
+    }
+
+    /// Reserve full-size rings, all histories and assistant state when fitting.
     pub fn recurrent_bytes(&self) -> usize {
-        let target = recurrent_bytes_for_cfg(&self.cfg);
+        recurrent_bytes_for_cfg(&self.cfg) + self.draft_recurrent_bytes()
+    }
+
+    /// The drafter keeps its existing checkpoint size. Only target rings
+    /// can discard unused capacity when saving a short prefix.
+    pub(super) fn snapshot_bytes(&self, pos: usize) -> usize {
+        snapshot_bytes_for_cfg(&self.cfg, pos) + self.draft_recurrent_bytes()
+    }
+
+    fn draft_recurrent_bytes(&self) -> usize {
         let dspark = self.dspark.as_ref().map_or(0, |ds| ds.cfg.hidden * 4);
         let dflash2 = self
             .dflash2
             .as_ref()
             .and_then(|df| df.config.ring_bytes().ok())
             .unwrap_or(0) as usize;
-        target + dspark + dflash2
+        dspark + dflash2
     }
 
     pub fn new_state(
@@ -1054,7 +1124,8 @@ impl Inkling2Model {
     ) -> Result<Inkling2State> {
         let max_cap = self.fitted_context.map(capacity_cap).unwrap_or(MAX_SEQ).max(64);
         let cap = capacity.clamp(64, max_cap);
-        let mut state = Inkling2State::base(ctx, &self.cfg, cap, max_cap)?;
+        let mut state =
+            Inkling2State::base(ctx, &self.cfg, cap, max_cap, self.local_slots(cap))?;
         let dflash2 = self
             .dflash2
             .as_ref()
@@ -1330,7 +1401,12 @@ impl Inkling2Model {
             sinks: Tensor::zeros(ctx, &[r, max_nh], DType::F32)?,
             attn_partial: Tensor::zeros(
                 ctx,
-                &[ATTN_SPLIT_MAX_ROWS, max_nh, ik::ATTN_SPLIT_MAX_CHUNKS, 130],
+                &[
+                    ATTN_SPLIT_MAX_ROWS,
+                    max_nh,
+                    ik::ATTN_SPLIT_MAX_CHUNKS,
+                    ik::PARTIAL_WIDTH,
+                ],
                 DType::F32,
             )?,
             attn_out: Tensor::zeros(ctx, &[r, max_qw], DType::F32)?,
@@ -1583,6 +1659,7 @@ impl Inkling2Model {
     ) -> Result<()> {
         let rows = layout.len();
         let sessions = matches!(layout, Layout::Sessions(_));
+        const { assert!(crate::engine::scheduling::DEFAULT_MAX_BATCH <= 4) };
         ensure!(
             rows >= 1 && rows <= sc.max_rows,
             "forward_rows {rows} > {}",
@@ -2501,14 +2578,61 @@ impl Inkling2Model {
                 && layer.wo.ty == GgmlType::Bf16
                 && layer.wo.cols.is_multiple_of(64)
                 && sc.xb.is_some();
-            for (run, within) in layout.chunks(ATTN_ROWS) {
+            let attn_out = if use_wo_bf16 {
+                sc.xb.as_ref().expect("BF16 attention scratch")
+            } else {
+                &sc.attn_out
+            };
+            // Even a short ring holds both 128-key and 64-key tiles.
+            // Each run passes its own ring size to the kernels.
+            let slots = layout.state_at(0).slots[slot].slots;
+            let mu = ctx.matrix_units()
+                && self.cfg.head_dim == 128
+                && (!layer.is_swa || slots >= 128);
+            let m8 = ik::attention_m8_split_supported(ctx)
+                && self.cfg.head_dim == 128
+                && (!layer.is_swa || slots >= 64);
+            let m8_prefill = !ctx.matrix_units()
+                && ctx.matrix8_f16()
+                && ctx.max_workgroup_invocations() >= 128
+                && self.cfg.head_dim == 128
+                && (!layer.is_swa || slots >= 64);
+            let can_fuse =
+                self.cfg.rel_len == 16 && layer.attn_rel_bias.ty == GgmlType::F32;
+            let fused = |sub| {
+                can_fuse
+                    && if sub <= ATTN_SPLIT_MAX_ROWS { mu || m8 } else { m8_prefill }
+            };
+            let extent = |pos: usize, sub: usize| {
+                if layer.is_swa
+                    || (fused(sub) && sub <= ATTN_SPLIT_MAX_ROWS && pos_param.is_some())
+                {
+                    ext
+                } else {
+                    ext.min((pos + sub).max(1))
+                }
+            };
+
+            // A prompt must finish each turn before reusing its ring slots.
+            // Independent decode rows can prepare all histories and relative
+            // bias tables together. Wider relative projections need a
+            // separate clip pass before constructing their tables.
+            let grouped = sessions && rows > 1 && self.cfg.rel_len <= 16;
+            debug_assert!(!grouped || rows <= ATTN_SPLIT_MAX_ROWS);
+            let table_for = |run: &Run<'_, Inkling2State>| {
+                if grouped && !fused(1) {
+                    run.packed(&sc.rel_table, nh * ext)
+                } else {
+                    Ok(std::borrow::Cow::Borrowed(&sc.rel_table))
+                }
+            };
+            let prepare = |run: &Run<'_, Inkling2State>, within: usize| -> Result<()> {
                 let slot_cache = &run.state.slots[slot];
                 let sub_off = run.offset;
                 let sub = run.len;
                 let sub_pos0 = pos_gpu.map_or(run.state.pos, |(_, p)| p) + within;
                 let sub_parallel = sub > 8 && tr.is_none();
 
-                let q_sub = sc.q.view(sub_off * q_w, &[sub, q_w])?;
                 let k_sub = sc.k_raw.view(sub_off * kv_w, &[sub, kv_w])?;
                 let v_sub = sc.v_raw.view(sub_off * kv_w, &[sub, kv_w])?;
                 let k_dyn_sub = if layer.is_swa {
@@ -2521,15 +2645,6 @@ impl Inkling2Model {
                 } else {
                     Some(sc.v_dyn.view(sub_off * dyn_w, &[sub, dyn_w])?)
                 };
-                let r_sub = sc.r_proj.view(sub_off * rel_w, &[sub, rel_w])?;
-                let sinks_sub = sc.sinks.view(sub_off * nh, &[sub, nh])?;
-                let ao_sub = if use_wo_bf16 {
-                    sc.xb.as_ref().unwrap().view(sub_off * q_w, &[sub, q_w])?
-                } else {
-                    sc.attn_out.view(sub_off * q_w, &[sub, q_w])?
-                };
-                let gate_sub = sc.attn_gate.view(sub_off * q_w, &[sub, q_w])?;
-
                 if sub_parallel {
                     ik::kv_prep_prefill(
                         ctx,
@@ -2584,61 +2699,20 @@ impl Inkling2Model {
                         self.cfg.rms_eps,
                     )?;
                 }
-                let use_mu_split = ctx.matrix_units()
-                    && sub >= 1
-                    && sub <= ATTN_SPLIT_MAX_ROWS
-                    && self.cfg.head_dim == 128
-                    && (!layer.is_swa || slot_cache.slots >= 128);
-                let use_m8_split = ik::attention_m8_split_supported(ctx)
-                    && sub >= 1
-                    && sub <= ATTN_SPLIT_MAX_ROWS
-                    && self.cfg.head_dim == 128
-                    && (!layer.is_swa || slot_cache.slots >= 64);
-                let use_scalar_split = !use_mu_split
-                    && !use_m8_split
-                    && sub <= ATTN_SPLIT_MAX_ROWS
-                    && self.cfg.head_dim == 128;
-                let use_m8_attn = !ctx.matrix_units()
-                    && !use_m8_split
-                    && !use_scalar_split
-                    && ctx.matrix8_f16()
-                    && ctx.max_workgroup_invocations() >= 128
-                    && self.cfg.head_dim == 128
-                    && (!layer.is_swa || slot_cache.slots >= 64);
-                let fuse_rel_in_attn = use_mu_split
-                    && self.cfg.rel_len == 16
-                    && layer.attn_rel_bias.ty == crate::gguf::GgmlType::F32;
-                let fuse_rel_in_m8_split = use_m8_split
-                    && self.cfg.rel_len == 16
-                    && layer.attn_rel_bias.ty == crate::gguf::GgmlType::F32;
-                let fuse_rel_in_m8 = use_m8_attn
-                    && self.cfg.rel_len == 16
-                    && layer.attn_rel_bias.ty == crate::gguf::GgmlType::F32;
-                let active_ext = if layer.is_swa
-                    || ((fuse_rel_in_attn || fuse_rel_in_m8_split)
-                        && pos_param.is_some())
-                {
-                    ext
-                } else {
-                    ext.min((sub_pos0 + sub).max(1))
-                };
-                let fuse_rel_in_split = false;
-                if fuse_rel_in_attn
-                    || fuse_rel_in_m8_split
-                    || fuse_rel_in_m8
-                    || fuse_rel_in_split
-                {
-                    // Relative-position bias (D == 16, F32) is fused into attention;
-                    // just wait for `kv_prep` before reading `k_cache`/`v_cache`.
-                    cp.memory_barrier()?;
-                } else if self.cfg.rel_len <= 16 {
+                if fused(sub) {
+                    return Ok(());
+                }
+                let table = table_for(run)?;
+                let active_ext = extent(sub_pos0, sub);
+                let r_sub = sc.r_proj.view(sub_off * rel_w, &[sub, rel_w])?;
+                if self.cfg.rel_len <= 16 {
                     // Fused R L2 clip + tiled rel_bias in one dispatch, trimmed to reachable distances!
                     ik::rel_bias_clipped_ext(
                         ctx,
                         cp,
                         &r_sub,
                         &layer.attn_rel_bias,
-                        &sc.rel_table,
+                        &table,
                         Some(&layer.attn_rel_clip),
                         sub * nh,
                         nh,
@@ -2648,7 +2722,6 @@ impl Inkling2Model {
                         lf,
                         la,
                     )?;
-                    cp.memory_barrier()?;
                 } else {
                     ik::l2_clip(
                         ctx,
@@ -2670,7 +2743,7 @@ impl Inkling2Model {
                         cp,
                         &r_sub,
                         &layer.attn_rel_bias,
-                        &sc.rel_table,
+                        &table,
                         None,
                         sub * nh,
                         nh,
@@ -2680,9 +2753,39 @@ impl Inkling2Model {
                         0,
                         0.0,
                     )?;
+                }
+                Ok(())
+            };
+            if grouped {
+                for run in layout.runs() {
+                    prepare(&run, 0)?;
+                }
+                cp.memory_barrier()?;
+            }
+
+            let mut counts = [0; ATTN_SPLIT_MAX_ROWS];
+            let mut used = 0;
+            for (run, within) in layout.chunks(ATTN_ROWS) {
+                if !grouped {
+                    prepare(&run, within)?;
                     cp.memory_barrier()?;
                 }
+                let slot_cache = &run.state.slots[slot];
+                let sub_off = run.offset;
+                let sub = run.len;
+                let sub_pos0 = pos_gpu.map_or(run.state.pos, |(_, p)| p) + within;
+                let sub_parallel = sub > 8 && tr.is_none();
+
+                let q_sub = sc.q.view(sub_off * q_w, &[sub, q_w])?;
+                let r_sub = sc.r_proj.view(sub_off * rel_w, &[sub, rel_w])?;
+                let sinks_sub = sc.sinks.view(sub_off * nh, &[sub, nh])?;
+                let ao_sub = attn_out.view(sub_off * q_w, &[sub, q_w])?;
+                let gate_sub = sc.attn_gate.view(sub_off * q_w, &[sub, q_w])?;
+                let table = table_for(&run)?;
+                let active_ext = extent(sub_pos0, sub);
                 if sub_parallel {
+                    let k_sub = sc.k_raw.view(sub_off * kv_w, &[sub, kv_w])?;
+                    let v_sub = sc.v_raw.view(sub_off * kv_w, &[sub, kv_w])?;
                     // Update K/V short-conv histories concurrently with attention (k_sub/v_sub stay live).
                     ik::short_conv_hist_update(
                         ctx,
@@ -2704,189 +2807,99 @@ impl Inkling2Model {
                     )?;
                 }
 
-                // Relative-position bias attention with zero sink + fused Q L2 clip + fused sigmoid output gate.
-                if fuse_rel_in_attn {
-                    let attn_pos = if within == 0 {
-                        pos_param.unwrap_or(crate::metal::Param::U32(sub_pos0 as u32))
+                if sub <= ATTN_SPLIT_MAX_ROWS && self.cfg.head_dim == 128 {
+                    // One row per request keeps the serial kernel and key
+                    // tiling. Defer only the reduction, packing live chunks
+                    // at the front of the existing verification scratch.
+                    let slice;
+                    let (partial, deferred) = if grouped {
+                        slice = sc.attn_partial.view(
+                            used,
+                            &[nh * ik::ATTN_SPLIT_MAX_CHUNKS * ik::PARTIAL_WIDTH],
+                        )?;
+                        (&slice, Some(&mut counts[sub_off]))
                     } else {
-                        crate::metal::Param::U32(sub_pos0 as u32)
+                        (&sc.attn_partial, None)
                     };
-                    ik::attention_mu_split_rel_dyn(
-                        ctx,
-                        cp,
-                        &q_sub,
-                        &slot_cache.k,
-                        &slot_cache.v,
-                        &r_sub,
-                        &layer.attn_rel_bias,
-                        Some(&layer.attn_rel_clip),
-                        &sinks_sub,
-                        &sc.attn_partial,
-                        &ao_sub,
-                        Some(&gate_sub),
-                        Some(&layer.attn_q_clip),
-                        sub,
-                        nh,
-                        nkv,
-                        attn_pos,
-                        sub_pos0,
-                        slot_cache.slots,
-                        layer.is_swa,
-                        self.cfg.window,
-                        active_ext,
-                        self.cfg.qk_clip,
-                        self.cfg.rel_clip,
-                        lf,
-                        la,
-                    )?;
-                } else if use_mu_split {
-                    ik::attention_mu_split(
-                        ctx,
-                        cp,
-                        &q_sub,
-                        &slot_cache.k,
-                        &slot_cache.v,
-                        &sc.rel_table,
-                        &sinks_sub,
-                        &sc.attn_partial,
-                        &ao_sub,
-                        Some(&gate_sub),
-                        Some(&layer.attn_q_clip),
-                        sub,
-                        nh,
-                        nkv,
-                        sub_pos0,
-                        slot_cache.slots,
-                        layer.is_swa,
-                        self.cfg.window,
-                        active_ext,
-                        self.cfg.qk_clip,
-                        lf,
-                        la,
-                    )?;
-                } else if fuse_rel_in_m8_split {
-                    let attn_pos = if within == 0 {
-                        pos_param.unwrap_or(crate::metal::Param::U32(sub_pos0 as u32))
+                    if mu || m8 {
+                        let dispatch = if mu {
+                            ik::attention_mu_split_inner
+                        } else {
+                            ik::attention_m8_split_inner
+                        };
+                        let rel = fused(sub).then_some((
+                            &r_sub,
+                            &layer.attn_rel_bias,
+                            Some(&layer.attn_rel_clip),
+                            self.cfg.rel_clip,
+                        ));
+                        let mut pos = crate::metal::Param::U32(sub_pos0 as u32);
+                        if within == 0 && rel.is_some() {
+                            pos = pos_param.unwrap_or(pos);
+                        }
+                        dispatch(
+                            deferred,
+                            ctx,
+                            cp,
+                            &q_sub,
+                            &slot_cache.k,
+                            &slot_cache.v,
+                            if rel.is_some() { &r_sub } else { &table },
+                            &sinks_sub,
+                            partial,
+                            &ao_sub,
+                            Some(&gate_sub),
+                            Some(&layer.attn_q_clip),
+                            rel,
+                            sub,
+                            nh,
+                            nkv,
+                            pos,
+                            sub_pos0,
+                            slot_cache.slots,
+                            layer.is_swa,
+                            self.cfg.window,
+                            active_ext,
+                            self.cfg.qk_clip,
+                            lf,
+                            la,
+                        )?;
                     } else {
-                        crate::metal::Param::U32(sub_pos0 as u32)
-                    };
-                    ik::attention_m8_split_rel_dyn(
-                        ctx,
-                        cp,
-                        &q_sub,
-                        &slot_cache.k,
-                        &slot_cache.v,
-                        &r_sub,
-                        &layer.attn_rel_bias,
-                        Some(&layer.attn_rel_clip),
-                        &sinks_sub,
-                        &sc.attn_partial,
-                        &ao_sub,
-                        Some(&gate_sub),
-                        Some(&layer.attn_q_clip),
-                        sub,
-                        nh,
-                        nkv,
-                        attn_pos,
-                        sub_pos0,
-                        slot_cache.slots,
-                        layer.is_swa,
-                        self.cfg.window,
-                        active_ext,
-                        self.cfg.qk_clip,
-                        self.cfg.rel_clip,
-                        lf,
-                        la,
-                    )?;
-                } else if use_m8_split {
-                    ik::attention_m8_split(
-                        ctx,
-                        cp,
-                        &q_sub,
-                        &slot_cache.k,
-                        &slot_cache.v,
-                        &sc.rel_table,
-                        &sinks_sub,
-                        &sc.attn_partial,
-                        &ao_sub,
-                        Some(&gate_sub),
-                        Some(&layer.attn_q_clip),
-                        sub,
-                        nh,
-                        nkv,
-                        sub_pos0,
-                        slot_cache.slots,
-                        layer.is_swa,
-                        self.cfg.window,
-                        active_ext,
-                        self.cfg.qk_clip,
-                        lf,
-                        la,
-                    )?;
-                } else if fuse_rel_in_split {
-                    ik::attention_split_rel(
-                        ctx,
-                        cp,
-                        &q_sub,
-                        &slot_cache.k,
-                        &slot_cache.v,
-                        &r_sub,
-                        &layer.attn_rel_bias,
-                        Some(&layer.attn_rel_clip),
-                        &sinks_sub,
-                        &sc.attn_partial,
-                        &ao_sub,
-                        Some(&gate_sub),
-                        Some(&layer.attn_q_clip),
-                        sub,
-                        nh,
-                        nkv,
-                        sub_pos0,
-                        slot_cache.slots,
-                        layer.is_swa,
-                        self.cfg.window,
-                        active_ext,
-                        self.cfg.qk_clip,
-                        self.cfg.rel_clip,
-                        lf,
-                        la,
-                    )?;
-                } else if use_scalar_split {
-                    ik::attention_split_fused(
-                        ctx,
-                        cp,
-                        &q_sub,
-                        &slot_cache.k,
-                        &slot_cache.v,
-                        &sc.rel_table,
-                        &sinks_sub,
-                        &sc.attn_partial,
-                        &ao_sub,
-                        Some(&gate_sub),
-                        Some(&layer.attn_q_clip),
-                        sub,
-                        nh,
-                        nkv,
-                        sub_pos0,
-                        slot_cache.slots,
-                        layer.is_swa,
-                        self.cfg.window,
-                        active_ext,
-                        self.cfg.qk_clip,
-                        lf,
-                        la,
-                    )?;
-                } else if ctx.matrix_units()
-                    && self.cfg.head_dim == 128
-                    && (!layer.is_swa || slot_cache.slots >= 128)
-                {
+                        ik::attention_split_inner::<true>(
+                            deferred,
+                            ctx,
+                            cp,
+                            &q_sub,
+                            &slot_cache.k,
+                            &slot_cache.v,
+                            &table,
+                            &sinks_sub,
+                            partial,
+                            &ao_sub,
+                            Some(&gate_sub),
+                            Some(&layer.attn_q_clip),
+                            None,
+                            sub,
+                            nh,
+                            nkv,
+                            sub_pos0,
+                            slot_cache.slots,
+                            layer.is_swa,
+                            self.cfg.window,
+                            active_ext,
+                            self.cfg.qk_clip,
+                            lf,
+                            la,
+                        )?;
+                    }
+                } else if mu {
                     ik::attention_mu(
                         ctx,
                         cp,
                         &q_sub,
                         &slot_cache.k,
                         &slot_cache.v,
-                        &sc.rel_table,
+                        &table,
                         &sinks_sub,
                         &ao_sub,
                         Some(&gate_sub),
@@ -2903,7 +2916,7 @@ impl Inkling2Model {
                         lf,
                         la,
                     )?;
-                } else if fuse_rel_in_m8 {
+                } else if m8_prefill && can_fuse {
                     ik::attention_m8_rel(
                         ctx,
                         cp,
@@ -2930,14 +2943,14 @@ impl Inkling2Model {
                         lf,
                         la,
                     )?;
-                } else if use_m8_attn {
+                } else if m8_prefill {
                     ik::attention_m8(
                         ctx,
                         cp,
                         &q_sub,
                         &slot_cache.k,
                         &slot_cache.v,
-                        &sc.rel_table,
+                        &table,
                         &sinks_sub,
                         &ao_sub,
                         Some(&gate_sub),
@@ -2961,7 +2974,7 @@ impl Inkling2Model {
                         &q_sub,
                         &slot_cache.k,
                         &slot_cache.v,
-                        &sc.rel_table,
+                        &table,
                         &sinks_sub,
                         &ao_sub,
                         Some(&gate_sub),
@@ -2979,6 +2992,22 @@ impl Inkling2Model {
                         la,
                     )?;
                 }
+                if grouped {
+                    used += counts[sub_off] * nh * ik::PARTIAL_WIDTH;
+                } else {
+                    cp.memory_barrier()?;
+                }
+            }
+            if grouped {
+                ik::combine_sessions(
+                    ctx,
+                    cp,
+                    &sc.attn_partial,
+                    attn_out,
+                    &sc.attn_gate,
+                    nh,
+                    &counts[..rows],
+                )?;
                 cp.memory_barrier()?;
             }
 
@@ -3025,6 +3054,16 @@ impl Inkling2Model {
             // Only consecutive tokens can use a single history. The
             // parallel prefill paths below always have just one owner.
             let slot_cache = &layout.state_at(0).slots[slot];
+            // A packed batch can reorder its rows between steps. Resolve both
+            // fused convolutions from the current session order on every pass.
+            let owners = if sessions { rows } else { 1 };
+            let histories = |select: fn(&SlotCache) -> &Tensor| {
+                let mut hs = [select(slot_cache); 4];
+                for (r, hist) in hs[..owners].iter_mut().enumerate().skip(1) {
+                    *hist = select(&layout.state_at(r).slots[slot]);
+                }
+                hs
+            };
             let attn_res =
                 if plan.block_save_idx.is_none() { Some(&sc.inp_sa) } else { None };
             #[cfg(target_os = "linux")]
@@ -3048,19 +3087,18 @@ impl Inkling2Model {
 
             if wo_sconv_fused {
                 #[cfg(target_os = "linux")]
-                for run in layout.runs() {
-                    let residual = attn_res.map(|t| run.packed(t, h)).transpose()?;
-                    ik::wo_sconv4_bf16(
+                {
+                    ik::wo_sconv4_bf16_rows(
                         ctx,
                         cp,
-                        &*run.packed(&sc.attn_out, q_w)?,
+                        &sc.attn_out,
                         &layer.wo,
                         &layer.attn_post_conv,
-                        &run.state.slots[slot].attn_hist,
-                        &*run.packed(&sc.cur, h)?,
+                        &histories(|c| &c.attn_hist)[..owners],
+                        &sc.cur,
                         tr.map(|t| &t[2]),
-                        residual.as_deref(),
-                        run.len,
+                        attn_res,
+                        rows,
                         h,
                     )?;
                 }
@@ -3419,7 +3457,18 @@ impl Inkling2Model {
                 && sc.moe_group_tiles.is_some()
                 && ik::sgemm_moe_name(layer.gate_up_exps.ty).is_some()
                 && ik::sgemm_moe_name(layer.down_exps.ty).is_some();
-            let fused_router_bucket = !sessions
+            // At most four assignments per tile. These two formats keep
+            // decode's reduction order for every tile width. Down still
+            // weights each lane before the cross-expert reduction.
+            let share_gate = sessions
+                && cfg!(target_os = "linux")
+                && matches!(
+                    layer.gate_up_exps.ty,
+                    crate::gguf::GgmlType::Nvfp4 | crate::gguf::GgmlType::Q8_0
+                );
+            let gate_grid =
+                ik::GateGrid::new(layer.gate_up_exps.ty, self.cfg.ff_expert, sessions);
+            let fused_router_bucket = (!sessions || share_gate)
                 && (2..=8).contains(&rows)
                 && !use_moe_mu
                 && layer.slot_of.is_none()
@@ -3444,7 +3493,6 @@ impl Inkling2Model {
                 )?;
                 cp.memory_barrier()?;
                 if fused_router_bucket {
-                    let gx_gu = self.cfg.ff_expert.div_ceil(32);
                     let gx_down = if matches!(
                         layer.down_exps.ty,
                         crate::gguf::GgmlType::Nvfp4 | crate::gguf::GgmlType::Q8_0
@@ -3467,7 +3515,7 @@ impl Inkling2Model {
                         self.cfg.n_expert,
                         self.cfg.n_expert_used,
                         self.cfg.route_scale,
-                        Some((gx_gu, gx_down)),
+                        Some((gate_grid.groups, gx_down)),
                     )?;
                     cp.memory_barrier_indirect()?;
                 } else {
@@ -3503,6 +3551,26 @@ impl Inkling2Model {
             let use_scalar_moe = sessions
                 || rows == 1
                 || (layer.slot_of.is_some() && !use_moe_mu && !use_moe_sgemm);
+            // Worst-case tile count for up to eight assignments per expert tile.
+            let max_tiles = rows_k.min((rows_k + 7 * self.cfg.n_expert) / 8);
+            let grouped_gate = || {
+                gate_grid.encode(
+                    ctx,
+                    cp,
+                    &sc.ffn_normed,
+                    &layer.gate_up_exps,
+                    &sc.sorted_rk,
+                    &sc.moe_tiles,
+                    &sc.moe_n_tiles,
+                    fused_router_bucket.then_some(16),
+                    layer.gate_up_scale.as_ref(),
+                    &sc.situ_out,
+                    max_tiles,
+                    self.cfg.n_expert_used,
+                    self.cfg.situ_beta,
+                    self.cfg.situ_linear_beta,
+                )
+            };
             if use_scalar_moe {
                 let (exp_for_weights, gu_scale_arg, dn_scale_arg, per_rk_scale) =
                     if let Some(slot_of) = &layer.slot_of {
@@ -3542,43 +3610,46 @@ impl Inkling2Model {
                             false,
                         )
                     };
-                ik::moe_gate_up_situ_ex(
-                    ctx,
-                    cp,
-                    &sc.ffn_normed,
-                    &layer.gate_up_exps,
-                    exp_for_weights,
-                    gu_scale_arg,
-                    per_rk_scale,
-                    &sc.situ_out,
-                    rows_k,
-                    self.cfg.ff_expert,
-                    self.cfg.n_expert_used,
-                    self.cfg.situ_beta,
-                    self.cfg.situ_linear_beta,
-                )?;
+                if fused_router_bucket {
+                    grouped_gate()?;
+                } else {
+                    ik::moe_gate_up_situ_ex(
+                        ctx,
+                        cp,
+                        &sc.ffn_normed,
+                        &layer.gate_up_exps,
+                        exp_for_weights,
+                        gu_scale_arg,
+                        per_rk_scale,
+                        &sc.situ_out,
+                        rows_k,
+                        self.cfg.ff_expert,
+                        self.cfg.n_expert_used,
+                        self.cfg.situ_beta,
+                        self.cfg.situ_linear_beta,
+                    )?;
+                }
                 cp.memory_barrier()?;
                 if fuse_decode_sconv4 {
-                    let k = self.cfg.n_expert_used;
-                    for run in layout.runs() {
-                        let cache = &run.state.slots[slot];
-                        let residual = run.packed(&sc.ffn_inp, h)?;
-                        ik::moe_down_sum_sconv4_ex(
-                            ctx,
-                            cp,
-                            &*run.packed(&sc.situ_out, k * self.cfg.ff_expert)?,
-                            &layer.down_exps,
-                            &*run.packed(exp_for_weights, k)?,
-                            &*run.packed(&sc.exp_w, k)?,
-                            dn_scale_arg,
-                            per_rk_scale,
-                            &*run.packed(&sc.cur, h)?,
-                            Some((&layer.ffn_post_conv, &cache.ffn_hist, &residual)),
-                            run.len,
-                            k,
-                            h,
-                        )?;
-                    }
+                    ik::moe_down_rows(
+                        ctx,
+                        cp,
+                        &sc.situ_out,
+                        &layer.down_exps,
+                        exp_for_weights,
+                        &sc.exp_w,
+                        dn_scale_arg,
+                        per_rk_scale,
+                        &sc.cur,
+                        Some((
+                            &layer.ffn_post_conv,
+                            &histories(|c| &c.ffn_hist)[..owners],
+                            &sc.ffn_inp,
+                        )),
+                        rows,
+                        self.cfg.n_expert_used,
+                        h,
+                    )?;
                     cp.memory_barrier()?;
                 } else {
                     ik::moe_down_sum_sconv4_ex(
@@ -3662,7 +3733,6 @@ impl Inkling2Model {
                     self.cfg.situ_linear_beta,
                 )?;
             } else {
-                // Grouped multi-row MoE (up to 8 tokens per expert tile) for prefill & verify.
                 if !fused_router_bucket {
                     ik::moe_bucket(
                         ctx,
@@ -3676,27 +3746,7 @@ impl Inkling2Model {
                     )?;
                     cp.memory_barrier()?;
                 }
-                // Worst-case tile count for M_TILE=8: min(rows_k, (rows_k + 7*E) / 8).
-                let max_tiles = rows_k.min((rows_k + 7 * self.cfg.n_expert) / 8);
-                let ind_gu = fused_router_bucket.then_some(16);
-                let ind_dn = fused_router_bucket.then_some(32);
-                ik::moe_gu_m4_ex(
-                    ctx,
-                    cp,
-                    &sc.ffn_normed,
-                    &layer.gate_up_exps,
-                    &sc.sorted_rk,
-                    &sc.moe_tiles,
-                    &sc.moe_n_tiles,
-                    ind_gu,
-                    layer.gate_up_scale.as_ref(),
-                    &sc.situ_out,
-                    max_tiles,
-                    self.cfg.ff_expert,
-                    self.cfg.n_expert_used,
-                    self.cfg.situ_beta,
-                    self.cfg.situ_linear_beta,
-                )?;
+                grouped_gate()?;
                 cp.memory_barrier()?;
                 ik::moe_down_m4_ex(
                     ctx,
@@ -3706,7 +3756,7 @@ impl Inkling2Model {
                     &sc.sorted_rk,
                     &sc.moe_tiles,
                     &sc.moe_n_tiles,
-                    ind_dn,
+                    fused_router_bucket.then_some(32),
                     &sc.down_out,
                     max_tiles,
                     h,
@@ -4434,8 +4484,15 @@ impl Inkling2Model {
 }
 
 pub(crate) fn recurrent_bytes_for_cfg(cfg: &Config) -> usize {
+    recurrent_bytes_for_rows(cfg, cfg.window + ATTN_ROWS)
+}
+
+pub(super) fn snapshot_bytes_for_cfg(cfg: &Config, pos: usize) -> usize {
+    recurrent_bytes_for_rows(cfg, pos.min(cfg.window))
+}
+
+fn recurrent_bytes_for_rows(cfg: &Config, swa_slots: usize) -> usize {
     let hist_len = cfg.sconv_l_cache - 1;
-    let swa_slots = cfg.window + ATTN_ROWS;
     (0..cfg.n_visits)
         .map(|slot| {
             let p = cfg.phys_of_slot(slot);

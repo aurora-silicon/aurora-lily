@@ -34,38 +34,31 @@ void main() {
 #endif
 
 #ifdef KERNEL_glimmer_residual
-// One 128-thread group per row. Each lane retains 13 vec4s through
-// both reductions, so the next projection gets normalized inputs directly.
-shared float sums[4];
-float inv_rms(float ss, float eps) {
-    float s = subgroupAdd(ss);
-    if (gl_SubgroupInvocationID == 0u) sums[gl_SubgroupID] = s;
-    barrier();
-    float total = (sums[0] + sums[1]) + (sums[2] + sums[3]);
-    barrier();
-    return inversesqrt(total / 6656.0 + eps);
-}
+// One 832-thread group (26 subgroups) per row: each lane retains 2 vec4s
+// through both reductions (8 GPRs live across 2 barriers instead of 52 across
+// 4), keeping exact F32 normalization while maximizing GPU core utilization.
+shared float sums0[26];
+shared float sums1[26];
 void main() {
     uint tid = gl_LocalInvocationIndex;
+    uint lane = gl_SubgroupInvocationID;
     uint base = gl_WorkGroupID.x * 1664u + tid;
-    vec4 x[13];
-    float ss = 0.0;
-    [[unroll]] for (uint j = 0u; j < 13u; j++) {
-        x[j] = F32x4(arg(0)).v[base + j * 128u];
-        ss += dot(x[j], x[j]);
-    }
-    float f = inv_rms(ss, 1e-8);
-    ss = 0.0;
-    [[unroll]] for (uint j = 0u; j < 13u; j++) {
-        uint i = base + j * 128u;
-        x[j] = F32x4(arg(1)).v[i] + x[j] * f * F32x4(arg(2)).v[tid + j * 128u];
-        F32x4(arg(1)).v[i] = x[j];
-        ss += dot(x[j], x[j]);
-    }
-    f = inv_rms(ss, 1e-5);
-    [[unroll]] for (uint j = 0u; j < 13u; j++) {
-        F32x4(arg(4)).v[base + j * 128u] = x[j] * f * F32x4(arg(3)).v[tid + j * 128u];
-    }
+    vec4 x0 = F32x4(arg(0)).v[base];
+    vec4 x1 = F32x4(arg(0)).v[base + 832u];
+    float s0 = subgroupAdd(dot(x0, x0) + dot(x1, x1));
+    if (lane == 0u) sums0[gl_SubgroupID] = s0;
+    barrier();
+    float f = inversesqrt(subgroupAdd(lane < 26u ? sums0[lane] : 0.0) / 6656.0 + 1e-8);
+    x0 = F32x4(arg(1)).v[base] + x0 * f * F32x4(arg(2)).v[tid];
+    x1 = F32x4(arg(1)).v[base + 832u] + x1 * f * F32x4(arg(2)).v[tid + 832u];
+    F32x4(arg(1)).v[base] = x0;
+    F32x4(arg(1)).v[base + 832u] = x1;
+    float s1 = subgroupAdd(dot(x0, x0) + dot(x1, x1));
+    if (lane == 0u) sums1[gl_SubgroupID] = s1;
+    barrier();
+    f = inversesqrt(subgroupAdd(lane < 26u ? sums1[lane] : 0.0) / 6656.0 + 1e-5);
+    F32x4(arg(4)).v[base] = x0 * f * F32x4(arg(3)).v[tid];
+    F32x4(arg(4)).v[base + 832u] = x1 * f * F32x4(arg(3)).v[tid + 832u];
 }
 #endif
 

@@ -15,7 +15,11 @@ without external conversion.
 
 Resident loads without a drafter or memory limit batch up to four
 requests during decode. Each request retains separate KV and short
-convolution histories for each visit to a layer. Use `--mtp-drafts 0`
+convolution histories for each visit to a layer. The GPU prepares these
+histories together, then computes attention with each request's own
+position and key chunks. Adjacent rows with the same number of partial
+results share a reduction. A row that writes its final result directly
+skips the reduction. Use `--mtp-drafts 0`
 to leave the companion unloaded or `--max-batch 1` for serial service.
 
 ## Files for 16 GB, 32 GB, 64 GB and 128 GB machines
@@ -171,3 +175,224 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   **17.8 tok/s** end-to-end decode (73 generated tokens, 50/66 drafts accepted, 19.5 tok/s GPU steady-state,
   identical greedy token IDs to plain decode), **13.0 tok/s** plain decode (`77.2 ms/tok`),
   **49.9 tok/s** prefill (256 tokens, 64-row chunks).
+
+### Inkling 2 batching and checkpoint measurements
+
+The December 19 experiments used Linux Vulkan builds based on
+`2b2b423`. The measurements below refer to the original builds.
+The corresponding commits after rebasing onto `cc22a31` are included
+so the changes can be inspected in this branch.
+
+| Measured build | Rebased commit | State of the implementation |
+|---|---|---|
+| `1a4b14e` | `0ccb415` | Before the NVFP4 verification fix |
+| `de8126d` | `962c78c` | Batched decode with full-ring copies |
+| `20581d5` | `2dba509` | Packed checkpoints and convolution histories |
+
+#### Batched attention on a reduced native checkpoint (2026-12-19)
+
+To fit four resident sessions on the M4 Air, the test kept all 48 layer
+visits and the original attention weights, with the first 16 experts in
+each layer, eight selected per token, and the first 16,384 vocabulary
+entries. The full checkpoint can have different throughput and routing.
+
+The table gives aggregate decode tokens/s, median and range over four
+interleaved pairs on mains power. Both builds ran `lily-bench` with
+`--prompt-len 64 --decode-steps 32 --gpu-timing`, GPU parking, greedy
+sampling, `LILY_ANE_PREFILL=0` and the indicated `--batch-rows`.
+
+| Rows | Serial attention within each batch | Grouped attention |
+|---:|---:|---:|
+| 1 | 18.92 (18.79–19.32) | 18.97 (18.61–19.27) |
+| 2 | 27.23 (27.14–27.33) | 27.57 (27.41–27.79) |
+| 4 | 26.25 (26.14–26.38) | 26.86 (26.76–26.94) |
+
+All paired token digests matched. The throughput changes fall inside
+the usual 3–4% noise band. A separate four-row kernel profile confirmed
+that the same 192 M8 attention splits needed 48 combines per step, down
+from 192. Rows with different chunk counts can need more combines.
+
+#### Sharing weights across decode sessions (2026-12-19)
+
+On Vulkan, two to four sessions can share the BF16 attention output
+projection when it runs in the fused short-convolution kernel. Each row
+reads and advances its own three-token history. The matrix-unit path
+keeps its existing projection. In the first experiment, resident NVFP4
+layers also grouped requests that chose the same expert to reuse the
+gate and up weights. These intermediate builds still issued the down
+projection separately for each session.
+
+On the M4 Air, four interleaved runs per build and row count compared
+grouped attention alone, then the shared BF16 projection, then both
+weight optimizations. Values are aggregate decode tokens/s, median
+(range). The runs used mains power, GPU parking, greedy sampling,
+`LILY_ANE_PREFILL=0`, `--prompt-len 64`, `--gpu-timing` and the indicated
+`--batch-rows`. Both fixtures kept the first 16,384 vocabulary entries.
+
+| Fixture | Rows | Grouped attention | + BF16 projection | + NVFP4 gate/up |
+|---|---:|---:|---:|---:|
+| 48 visits, 16 experts | 1 | 19.23 (18.86–19.36) | — | 19.19 (18.92–19.49) |
+| 48 visits, 16 experts | 2 | 27.37 (27.23–27.64) | 30.55 (30.38–30.61) | 31.18 (30.78–31.47) |
+| 48 visits, 16 experts | 4 | 26.82 (26.14–26.91) | 36.44 (36.27–36.99) | 41.26 (41.02–41.41) |
+| First 6 layers, 128 experts | 2 | 211.75 (210.05–212.67) | 230.31 (226.42–234.02) | 232.01 (230.84–233.33) |
+| First 6 layers, 128 experts | 4 | 266.89 (266.59–268.06) | 318.82 (311.98–319.87) | 315.95 (312.39–317.90) |
+
+The 48-visit fixture above ran 32 decode steps. Selecting eight of just
+16 experts favors sharing. With four rows, gate/up reuse added 13.2%
+over the projection alone. The second fixture kept all 128 experts in
+the first six layers, disabled looping and ran 96 steps. There the
+incremental change was within the 3–4% noise band at both widths.
+Compare builds within each fixture. Neither measures full-model speed.
+
+Separate four-row profiles on the 48-visit fixture showed 48 projection
+dispatches per step, down from 192, and 44 grouped NVFP4 gate/up
+dispatches. All timed token digests matched across builds. Both fixtures
+also passed the serial comparison for logits, draws and penalty counts.
+
+#### Batched expert projections on Vulkan (2026-12-19)
+
+In `20581d5`, resident NVFP4 and Q8_0 layers can share gate and up
+weights across requests routed to the same expert. The fused down
+projection interleaves sessions over the same output channels in one
+dispatch. It weights each lane before summing across experts and updates
+each request's own convolution history. The top-eight NVFP4 kernel
+processes pairs of output channels. A separate four-row profile counted
+1,011 dispatches per step across 48 visits, down from 1,443.
+
+Both tests below used mains power, Vulkan, GPU parking, greedy decoding,
+`LILY_ANE_PREFILL=0`, `--prompt-len 64` and `--gpu-timing`. The 48-visit
+fixture ran 32 steps with 16 experts per layer. The first six layers
+ran 128 steps with all 128 experts and no loop. Both used the first
+16,384 vocabulary entries. Values are aggregate decode tokens/s,
+median (range) of four interleaved pairs at each `--batch-rows` setting.
+The last column is the median of the four paired percentage changes.
+
+| Chip | Visits | Rows | Control | Batched projections | Paired change |
+|---|---:|---:|---:|---:|---:|
+| M1 | 48 | 1 | 11.10 (11.08–11.12) | 11.24 (11.22–11.24) | +1.3% |
+| M1 | 48 | 2 | 14.38 (14.34–14.40) | 19.02 (18.96–19.19) | +32.4% |
+| M1 | 48 | 4 | 16.62 (16.57–16.63) | 28.56 (28.52–28.65) | +72.1% |
+| M4 | 48 | 1 | 19.08 (18.83–19.24) | 19.00 (18.94–19.33) | +0.2% |
+| M4 | 48 | 2 | 27.15 (27.04–27.25) | 33.22 (33.00–33.56) | +22.2% |
+| M4 | 48 | 4 | 26.11 (26.09–26.22) | 48.02 (47.90–48.38) | +84.0% |
+| M1 | 6 | 1 | 78.55 (78.07–78.83) | 82.82 (82.72–82.93) | +5.4% |
+| M1 | 6 | 2 | 111.04 (110.94–111.14) | 131.06 (130.92–131.20) | +18.0% |
+| M1 | 6 | 4 | 132.11 (131.57–132.11) | 187.99 (187.98–188.84) | +42.6% |
+| M4 | 6 | 1 | 147.15 (145.97–147.78) | 147.95 (146.38–148.89) | +0.5% |
+| M4 | 6 | 2 | 210.35 (208.90–210.75) | 240.86 (237.23–241.13) | +14.3% |
+| M4 | 6 | 4 | 261.90 (255.09–264.33) | 337.62 (333.62–340.28) | +28.6% |
+
+Every pair had identical token digests on its own device. M4 used
+`2b2b423` as the control. M1 used the same code with only the BF16
+loop-order fix. The M1 compiler had unrolled some one-row reductions
+differently from the wider ones, so the old build already gave
+different logits when another row joined. Tests compare logits, draws
+and penalty counts against serial decode and repeat with fully
+populated histories past the physical wrap.
+
+The BF16 fix can change a solo result on M1. Using the 48-visit
+fixture, a teacher-forced probe compared the top 32 logits over four
+synthetic prompts, 196 positions in total. The optimized build matched
+the BF16-ordered control at every position on both chips. Compared
+with unmodified main, one M1 position changed its top token. The old
+and new winning margins were 0.012 and 0.054. M4 matched throughout.
+The NVFP4 verification fix in `de8126d` keeps the retained prefix
+independent of how many rejected tokens also chose its experts. The
+DSpark rollback and sampled replay checks passed on the M1 fixture
+with 48 visits and the full vocabulary.
+
+The ordinary single-request path was timed separately without
+`--batch-rows`. Six interleaved repeats on the 48-visit fixture used a
+64-token prompt and 48 decode steps. Median throughput on unmodified
+main and `20581d5` was 11.12 and 11.28 tokens/s on M1, 16.37 and 16.62
+on M4. Paired changes were within the usual 3–4% noise band. Each
+device produced the same token digest in every timed solo run.
+
+A separate six-layer run used 64 prompt and 64 decode tokens with
+`--sample --seed 42`. At three and four rows each device produced the
+same token digests for a given width on both builds, with parking on
+and off. With parking on, four interleaved pairs gave median paired
+gains of 30.6% and 41.9% on M1, 23.0% and 28.2% on M4. With
+`--no-park` the corresponding gains were 30.5% and 41.9% on M1,
+21.7% and 27.4% on M4. The parking modes ran in separate blocks,
+so only comparisons within each mode were interleaved.
+
+These results cover reduced checkpoints on Linux. Expert overlap is
+higher with 16 experts, and the six-layer run omits the loop and the
+last four layers. Neither run predicts full-checkpoint throughput.
+
+#### Short sessions and checkpoint costs (2026-12-19)
+
+A resident base session that fits in one 256-token chunk starts with
+256 local K/V slots per visit. At the first growth past that chunk,
+one GPU pass moves the written prefixes into full rings while the rows
+are still at their absolute positions. Longer prompts start with full
+rings. Fitted and speculative sessions also start with full rings, so
+their existing peak reserve still covers growth one global pair at a time.
+
+On the 48-visit configuration a fresh 64-token state holds 47.9 MB,
+down from 215.6 MB. The convolution histories share one allocation,
+with separate views for each visit. A checkpoint keeps those histories
+and the last 1,024 local rows at most, in the same chronological byte
+order as the existing disk format. The target snapshot takes
+3,833,856 bytes plus 163,840 bytes per retained row. Drafter state is
+separate. The allocation and the copy happen at checkpoint boundaries.
+
+The table shows save time in ms, including allocation, with nonzero
+synthetic histories at the native dimensions. The control uses the
+full-ring copies from `de8126d`, and the candidate uses the session
+code from `20581d5`. Each process checked live, saved and restored
+bytes in a warm-up, then timed three saves and restores per position.
+Values are the median (range) of four interleaved process medians on
+mains power. The last position splits each local ring at physical wrap.
+
+| Position | M1 control | M1 packed | M4 control | M4 packed |
+|---:|---:|---:|---:|---:|
+| 31 | 821.84 (821.66–822.45) | 0.95 (0.93–0.96) | 78.35 (78.33–78.64) | 0.50 (0.43–0.55) |
+| 256 | 821.82 (821.64–822.40) | 2.14 (2.11–2.17) | 78.36 (78.10–78.49) | 1.17 (1.15–1.20) |
+| 1,024 | 821.83 (821.76–822.35) | 6.16 (6.13–6.19) | 78.30 (78.11–78.43) | 6.10 (5.29–6.19) |
+| 1,300 | 821.85 (821.72–822.54) | 20.01 (19.96–20.54) | 78.42 (78.35–78.50) | 4.31 (3.82–6.35) |
+
+A separate allocation test grew a 64-token state at positions 65, 129,
+257, 513 and 1,025. The control kept full local rings and copied growing
+global prefixes on the CPU. Across four interleaved processes with four
+timed iterations each, median total allocation and growth time fell from
+263.66 to 22.36 ms on M1 and from 34.46 to 26.28 ms on M4. On M4 the
+initial allocation alone took longer (3.71 vs 2.56 ms). The cumulative
+time through 256 tokens was similar (5.68 vs 5.72 ms).
+
+#### HTTP checkpoint and replay measurements (2026-12-19)
+
+To isolate the session changes, compare `de8126d` and `20581d5` with
+the same decode kernels. Both runs used 16 experts and the full
+vocabulary. Each trial started a fresh server on mains power with
+`--max-seq 1536 --mtp-drafts 0 --decode-checkpoint-tokens 16`,
+one prompt checkpoint, disk caching and stats off. The batch and session
+limits both equalled the client count. The table gives the elapsed time
+from sending the fresh greedy requests until all clients finished.
+Values are medians (ranges) in ms over four interleaved pairs.
+
+| Chip and fixture | Clients | Control | Packed | Median paired change |
+|---|---:|---:|---:|---:|
+| M1, 48 visits | 1 | 7,580 (7,549–7,591) | 5,069 (5,045–5,086) | −33.1% |
+| M4, last six layers | 4 | 1,903 (1,882–1,906) | 1,795 (1,789–1,814) | −5.3% |
+
+M1 processed a 31-token prompt and generated 43 tokens, saving two
+decode checkpoints. M4 processed prompts of 31, 52, 73 and 94 tokens
+and generated 43, 29, 68 and 49 tokens respectively. A separate replay
+of the first prompt reused 30 tokens in every trial. Output hashes,
+finish reasons and token counts matched. The time saved depends on the
+number of checkpoints, the window size and the device.
+
+With the default session limit, each machine also kept ten short
+sessions resident through four greedy and six seeded requests with
+frequency penalties on the sampled requests. Each response matched
+the serial run. The M1 cache used about 1.2 GB. An earlier build
+(`1a4b14e`) ran out of device memory on the third serial request under
+the same settings.
+
+A separate M4 batch mixed prompts of 232, 250, 1,009 and 1,267 tokens.
+During generation two sessions grew beyond 256 tokens, one crossed the
+1,024-token window and one wrapped its 1,280-slot ring. Replaying each
+prompt reused all but its last token. All four responses matched across
+fresh and replayed requests in both serial and four-row runs.

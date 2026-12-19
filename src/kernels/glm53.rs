@@ -235,7 +235,7 @@ fn g16_wide_enabled() -> bool {
         .get_or_init(|| std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0"))
 }
 
-/// On Apple G13..G16 (`ctx.g16()`) or Linux matrix-unit GPUs for wide Q8_0,
+/// On Apple G13..G16 (`ctx.g16()`) or Linux matrix-unit GPUs for wide Q4_K and Q8_0,
 /// the `gemv_g16.comp` kernel of a type, row count, width and activation
 /// layout, plus `(rows_per_tg, threads_per_tg)`; `None` keeps `glm53_gemv`.
 fn g16_gemv_name(
@@ -248,16 +248,28 @@ fn g16_gemv_name(
     x_row_stride: usize,
 ) -> Option<(&'static str, usize, usize)> {
     if cfg!(target_os = "linux")
-        && ty == GgmlType::Q8_0
-        && cols >= 1024
-        && cols.is_multiple_of(32)
+        && match ty {
+            GgmlType::Q4K => cols.is_multiple_of(256),
+            GgmlType::Q8_0 => cols >= 1024 && cols.is_multiple_of(32),
+            _ => false,
+        }
         && (1..=GEMV_MAX_ROWS_WIDE).contains(&m)
         && ctx.matrix_units()
         && g16_wide_enabled()
         && (x_group >= max_rows || x_group.is_multiple_of(4))
         && x_row_stride.is_multiple_of(4)
     {
-        const R4: [&str; GEMV_MAX_ROWS_WIDE] = [
+        const Q4K: [&str; GEMV_MAX_ROWS_WIDE] = [
+            "g16_gemv_q4_k_r4_m1",
+            "g16_gemv_q4_k_r4_m2",
+            "g16_gemv_q4_k_r4_m3",
+            "g16_gemv_q4_k_r4_m4",
+            "g16_gemv_q4_k_r4_m5",
+            "g16_gemv_q4_k_r4_m6",
+            "g16_gemv_q4_k_r4_m7",
+            "g16_gemv_q4_k_r4_m8",
+        ];
+        const Q8_0: [&str; GEMV_MAX_ROWS_WIDE] = [
             "g16_gemv_q8_0_r4_m1",
             "g16_gemv_q8_0_r4_m2",
             "g16_gemv_q8_0_r4_m3",
@@ -267,7 +279,11 @@ fn g16_gemv_name(
             "g16_gemv_q8_0_r4_m7",
             "g16_gemv_q8_0_r4_m8",
         ];
-        return Some((R4[m - 1], 8, 32));
+        return Some(if ty == GgmlType::Q4K {
+            (Q4K[m - 1], 16, 32)
+        } else {
+            (Q8_0[m - 1], 8, 32)
+        });
     }
     if !ctx.g16() {
         return None;

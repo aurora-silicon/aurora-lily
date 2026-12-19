@@ -493,7 +493,10 @@ void main() {
 #ifdef GEMV_R2
     const uint chunks8 = K >> 3u;
     const uint64_t x_base = X + 4u * uint64_t(g) * uint64_t(K);
-    for (uint c = sub; c < chunks8; c += width) {
+    // Keep the same accumulation loop as BF16_R2_M. On M1, Borealis
+    // unrolls the single-row loop by four and rounds it differently
+    // from multi-row decode, changing logits when another row joins.
+    [[dont_unroll]] for (uint c = sub; c < chunks8; c += width) {
         const uvec4 u0 = U32x4(row + uint64_t(c) * 16u).v[0];
         const uvec4 u1 = U32x4(row_b + uint64_t(c) * 16u).v[0];
         const uint64_t xq = x_base + uint64_t(c) * 32u;
@@ -768,7 +771,9 @@ void main() {
     }
     const uint64_t x_stride_b = 4u * uint64_t(x_row_stride);
     const uint chunks8 = K >> 3u;
-    for (uint c = lane; c < chunks8; c += 32u) {
+    // Match the single-row BF16 projection even when the compiler
+    // could unroll the loop at only some batch widths.
+    [[dont_unroll]] for (uint c = lane; c < chunks8; c += 32u) {
         const uint64_t toff_w = uint64_t(c) * 16u;
         const uvec4 u0 = U32x4(row0 + toff_w).v[0];
         const uvec4 u1 = U32x4(row1 + toff_w).v[0];
@@ -867,7 +872,9 @@ void main() {
     }
     const uint64_t x_stride_b = 4u * uint64_t(K);
     const uint chunks8 = K >> 3u;
-    for (uint c = lane; c < chunks8; c += 32u) {
+    // Match the single-row BF16 projection even when the compiler
+    // could unroll the loop at only some batch widths.
+    [[dont_unroll]] for (uint c = lane; c < chunks8; c += 32u) {
         const uint64_t toff_w = uint64_t(c) * 16u;
         const uvec4 u0 = U32x4(row0 + toff_w).v[0];
         const uvec4 u1 = U32x4(row1 + toff_w).v[0];
