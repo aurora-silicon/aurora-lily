@@ -4,7 +4,9 @@
 
 use anyhow::Result;
 
-use super::tools::{ParsedToolCall, ToolGrammar, ToolSchema, parse_tool_calls_as};
+use super::tools::{
+    ParsedToolCall, ToolGrammar, ToolSchema, parse_tool_calls_as, resolve_atem_tool,
+};
 use crate::thinking::ReasoningScan;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,7 +211,8 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                         .unwrap_or(head)
                         .trim_start()
                         .strip_prefix("to=")
-                        .unwrap_or("user");
+                        .unwrap_or("user")
+                        .trim();
                     self.phase =
                         if to == "self" { Phase::Reasoning } else { Phase::Content };
                     self.glimmer_tool = (!matches!(to, "self" | "user" | "commentary"))
@@ -468,7 +471,7 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                     match parse_tool_calls_as(self.tool_grammar, &block, tools) {
                         Ok(calls)
                             if self.glimmer_tool.as_ref().is_none_or(|to| {
-                                calls.iter().all(|call| &call.name == to)
+                                glimmer_recipient_matches(to, &calls, tools)
                             }) =>
                         {
                             for call in calls {
@@ -500,6 +503,21 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
             _ => events.push(Event::Content(text.to_string())),
         }
     }
+}
+
+/// Whether a Glimmer recipient header matches the parsed ATEM tool call(s).
+fn glimmer_recipient_matches(
+    to: &str,
+    calls: &[ParsedToolCall],
+    tools: &[ToolSchema],
+) -> bool {
+    // Glimmer's chat template lists `"tool"` as a generic tool-call recipient
+    // alongside individual tool names (`- "tool" or "[tool name]"`).
+    if to == "tool" && !tools.iter().any(|t| t.name == "tool") {
+        return true;
+    }
+    let resolved = resolve_atem_tool(to, tools).map(|t| t.name.as_str());
+    calls.iter().all(|call| call.name == to || resolved == Some(call.name.as_str()))
 }
 
 /// Length of the longest suffix of `buf` that is a proper prefix of `marker`.
