@@ -53,6 +53,27 @@ impl<'a, S> Layout<'a, S> {
         }
     }
 
+    /// Split long prompts at the cache's write limit. The offset in the
+    /// packed activations and the position within the session differ for
+    /// independent requests, where every token starts a fresh run.
+    pub fn chunks(
+        &self,
+        limit: usize,
+    ) -> impl Iterator<Item = (Run<'a, S>, usize)> + '_ {
+        self.runs().flat_map(move |run| {
+            (0..run.len).step_by(limit).map(move |within| {
+                (
+                    Run {
+                        state: run.state,
+                        offset: run.offset + within,
+                        len: (run.len - within).min(limit),
+                    },
+                    within,
+                )
+            })
+        })
+    }
+
     /// Dispatch one whole causal run or disjoint session runs at each
     /// dependency level. The caller chooses barriers between levels.
     pub fn runs(&self) -> impl Iterator<Item = Run<'a, S>> + '_ {
@@ -130,10 +151,12 @@ where
     ensure_slot(model, ctx, sc, CountsSlot::Batch(last_slot))?;
     let io = sc.buffers();
     let m = rows.len();
-    io.tokens.view(0, &[m])?.write_bytes(bytemuck::cast_slice(&ids[..m]))?;
     for row in rows.iter_mut() {
         model.prepare_step_inputs(row.state, sc, row.token)?;
     }
+    // Some models stage a single token during preparation. Install the
+    // packed IDs last so that preparation cannot overwrite row zero.
+    io.tokens.view(0, &[m])?.write_bytes(bytemuck::cast_slice(&ids[..m]))?;
     let staged = mark();
     let pass = encode(sc, Layout::Sessions(rows))?;
     for (r, row) in rows.iter().enumerate() {

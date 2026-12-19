@@ -56,8 +56,9 @@ preparation, batching, shutdown and optional timing fields.
   bookkeeping, release and timed readback. Qwen4 supplies its batched graph
   and n-gram staging. Models with single-session kernels can use
   `engine::scheduling` to swap samplers between complete decode steps.
-- `engine::rows` maps packed activations to session state. Qwen3.5/3.6
-  and Glimmer use it for unparked submission, sampling and readback.
+- `engine::rows` maps packed activations to session state. Qwen3.5/3.6,
+  Gemma 4, Inkling 2 and Glimmer use it for unparked submission, sampling
+  and readback.
   `kernels::projection::ProjectionRows` selects the small-row GEMV or
   prompt GEMM path at the graph's chosen threshold.
 - `engine::calibration` holds the common 48 GiB wide-verification gate
@@ -1921,8 +1922,8 @@ answer a request with the same code (`src/serve/request.rs`); they differ
 only in how the prefill's chunks run (straight through, or between the
 running rows' steps) and in how the decode runs.
 
-Qwen3.5/3.6 and Glimmer each use one layer traversal for prefill, decode,
-verification and continuous batching. Four consecutive verification tokens
+Qwen3.5/3.6, Glimmer, Gemma 4 and Inkling 2 share the GPU layer traversal
+within each model for prefill, decode, verification and continuous batching. Four consecutive verification tokens
 make one causal run (`Layout::Sequence`). Four independent requests make
 four one-token runs (`Layout::Sessions`). Embeddings, projections,
 normalization, FFNs and the output head operate on the packed rows in
@@ -1941,6 +1942,14 @@ into its own KV cache. The split kernel uses the longest live row to size
 scratch slices and each row's actual length and cache stride for addressing.
 If the slices do not fit, the rows reuse scratch in sequence. Fitted loads
 stay serial and assisted loads keep their existing rotation support.
+
+Gemma 4 and Inkling 2 split runs at their ring write limits. The packed
+offset selects activation rows. The offset within the run advances the
+position in that session. Gemma attends to the correct KV source layer
+and saves each session's last hidden vector. Inkling keeps the K, V,
+post-attention and post-FFN convolution histories separate at every
+logical visit. Its independent rows use the decode expert reduction,
+with one gate/up dispatch and a fused down projection per session.
 
 The Qwen4 batched step runs everything that touches no per-session state once
 over all rows with the kernels the verify pass already uses at 2 to 4 rows

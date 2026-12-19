@@ -89,9 +89,9 @@ struct Cli {
     /// offset per row, or consecutive slices of `--prompt-text`), decode
     /// `--decode-steps` steps together, each parked behind the one before
     /// it when supported (see `--no-park`). With `--gpu-timing`,
-    /// every step reports where its wall time went. `--drafts` then only
-    /// loads the draft head, which the server's batched step catches up on
-    /// every row.
+    /// every step reports where its wall time went. Use `--drafts 0`
+    /// for base models. Qwen4 can also keep its native MTP head current
+    /// on every row.
     #[arg(long)]
     batch_rows: Option<usize>,
     /// With `--batch-rows`: wait for every batched step before committing

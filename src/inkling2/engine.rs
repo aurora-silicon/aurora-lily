@@ -11,10 +11,13 @@ use super::model::{
 };
 use crate::engine::cache::{Ring, clone_tensor, host_copy};
 use crate::engine::{
+    BatchRow, PrefixVisitor, RowsInFlight, RowsStepTiming, Segment, checkpoint,
+    prefill, rows, scheduling,
+};
+use crate::engine::{
     CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi,
     SnapshotApi,
 };
-use crate::engine::{PrefixVisitor, Segment, checkpoint, prefill};
 use crate::experts::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
 use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheStats};
 use crate::kernels::sample::{
@@ -594,14 +597,66 @@ impl crate::engine::Prefill for Inkling2Model {
     }
 }
 
+impl rows::BatchScratch for Scratch {
+    fn buffers(&self) -> rows::Buffers<'_> {
+        rows::Buffers {
+            tokens: &self.ids,
+            logits: &self.batch_logits,
+            draws: &self.batch_draws,
+        }
+    }
+
+    fn sampler_at(
+        &self,
+        slot: usize,
+    ) -> Option<&crate::kernels::sample::SamplerScratch> {
+        self.session_samplers.get(slot)
+    }
+}
+
 impl crate::engine::Scheduling for Inkling2Model {
-    fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
-        // Draft distributions still live in shared scratch on this backend.
+    fn max_batch_rows(&self) -> usize {
+        // The expert cache and fitted loads reserve one live session.
+        // Speculative paths also keep per-step data in shared scratch.
         if self.memory_limit.is_some()
             || self.expert_cache.is_some()
+            || self.fitted_context.is_some()
             || self.dspark.is_some()
             || self.dflash2.is_some()
         {
+            0
+        } else {
+            self.prefill_rows.min(scheduling::DEFAULT_MAX_BATCH)
+        }
+    }
+
+    fn commit_rows<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        scratch: &mut Scratch,
+        rows: &mut [BatchRow<'_, Inkling2State>],
+        timed: bool,
+    ) -> Result<RowsInFlight<'a>> {
+        rows::commit(self, ctx, scratch, rows, timed, |sc, layout| {
+            let pass = ctx.begin_concurrent()?;
+            #[cfg(target_os = "linux")]
+            pass.set_short();
+            pass.set_label("decode rows");
+            self.encode_sessions(ctx, &pass, &layout, sc)?;
+            Ok(pass)
+        })
+    }
+
+    fn finish_rows(
+        &self,
+        scratch: &Scratch,
+        step: RowsInFlight<'_>,
+    ) -> Result<(Vec<u32>, Option<RowsStepTiming>)> {
+        rows::finish(scratch, step)
+    }
+
+    fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
+        if self.max_batch_rows() == 0 {
             return None;
         }
         let capacity = capacity_cap(max_seq).saturating_mul(2).clamp(64, MAX_SEQ);
@@ -628,11 +683,12 @@ impl crate::engine::Scheduling for Inkling2Model {
 
     fn move_sampler_counts(
         &self,
-        _ctx: &MetalContext,
+        ctx: &MetalContext,
         scratch: &mut Scratch,
         from: CountsSlot,
         to: CountsSlot,
     ) -> Result<()> {
+        rows::ensure_slot(self, ctx, scratch, to)?;
         crate::engine::scheduling::swap_session_sampler(
             &mut scratch.sampler,
             &mut scratch.session_samplers,

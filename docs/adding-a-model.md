@@ -86,7 +86,10 @@ Use `layout.runs()` at each operation that reads or changes session state.
 Pass the run's state, `run.packed(tensor, width)` and the explicit run
 length to the kernel. At offset zero the binding covers the original
 allocation, which can be larger than the live rows. See Glimmer's local
-and global attention and Qwen3.5/3.6's recurrent updates.
+and global attention and Qwen3.5/3.6's recurrent updates. For a ring with
+a fixed write limit, use `layout.chunks(limit)` as in Gemma 4 and Inkling 2.
+Index the packed tensor with `run.offset` and add only the returned
+within-run offset to the session position.
 
 Advertise `Scheduling::max_batch_rows` only on loads that can resume
 single-session decode immediately after a batch. Budget sampler slots
@@ -99,13 +102,17 @@ in row order. For a parked pass with host staging, follow Qwen4's
 
 Use `engine::rows::tests::compare` to compare every logit, draw and penalty
 histogram with serial streams as a batch grows, shrinks and reorders.
-The Glimmer ring test uses generated weights. The checkpoint tests read
-`LILY_QWEN36_GGUF` and `LILY_GLIMMER_GGUF` respectively.
+The Glimmer ring test uses generated weights. Set the relevant checkpoint
+variable (`LILY_QWEN36_GGUF`, `LILY_GLIMMER_GGUF`, `LILY_GEMMA4_GGUF` or
+`LILY_INKLING2_GGUF`) for the remaining tests. Run each in a separate
+process on a machine with enough memory for a resident load.
 
 ```sh
 cargo test --release --locked --lib -- --ignored --test-threads=1 glimmer_batch_matches_serial_at_ring_wrap
 cargo test --release --locked --lib -- --ignored --test-threads=1 continuous_batch_matches_serial_logits_and_draws
 cargo test --release --locked --lib -- --ignored --test-threads=1 glimmer_published_batch_matches_serial
+cargo test --release --locked --lib -- --ignored --test-threads=1 gemma4_batch_matches_serial
+cargo test --release --locked --lib -- --ignored --test-threads=1 inkling2_batch_matches_serial
 ```
 
 Use `lily-bench --batch-rows 2` and `--batch-rows 4` with the same prompt

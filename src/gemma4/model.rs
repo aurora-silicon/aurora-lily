@@ -13,6 +13,7 @@ use std::path::Path;
 use anyhow::{Context as _, Result, ensure};
 
 use super::config::Config;
+use crate::engine::rows::Layout;
 use crate::gguf::Gguf;
 use crate::gguf::Mapped;
 use crate::kernels::gemma4::{self as g4, AttnShape};
@@ -1336,16 +1337,39 @@ impl Gemma4Model {
         layers: std::ops::Range<usize>,
         non_causal_k_max: usize,
     ) -> Result<()> {
+        ensure!(st.pos + m <= st.capacity, "Gemma step exceeds cache capacity");
+        self.encode_rows(
+            ctx,
+            pass,
+            &Layout::Sequence { state: st, len: m },
+            sc,
+            tokens,
+            ple_tokens,
+            soft,
+            logits,
+            layers,
+            non_causal_k_max,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_rows(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        layout: &Layout<'_, Gemma4State>,
+        sc: &Scratch,
+        tokens: &Tensor,
+        ple_tokens: Option<&Tensor>,
+        soft: Option<(&Tensor, &Tensor, usize)>,
+        logits: Logits,
+        layers: std::ops::Range<usize>,
+        non_causal_k_max: usize,
+    ) -> Result<()> {
         let cfg = &self.cfg;
-        let pos0 = st.pos;
+        let m = layout.len();
         ensure!((1..=sc.rows).contains(&m), "step of {m} rows");
         ensure!(logits != Logits::All || m <= sc.verify_rows, "logits of {m} rows");
-        ensure!(
-            pos0 + m <= st.capacity,
-            "state capacity {} for position {}",
-            st.capacity,
-            pos0 + m
-        );
         ensure!(layers.end <= cfg.n_layer, "layers {layers:?}");
         if layers.start == 0 {
             g4::embed(
@@ -1410,12 +1434,14 @@ impl Gemma4Model {
             pass.memory_barrier()?;
         }
         for il in layers.clone() {
-            self.encode_layer(ctx, pass, st, sc, il, m, non_causal_k_max)?;
+            self.encode_layer(ctx, pass, layout, sc, il, non_causal_k_max)?;
         }
         if layers.end == cfg.n_layer {
-            // The last row's hidden for the draft model, beside the head
-            // (both read the last layer's output).
-            g4::copy(ctx, pass, &sc.h_row(m - 1, cfg.hidden)?, &st.h_last, cfg.hidden)?;
+            // The head and each session's checkpoint read the same output.
+            for run in layout.runs() {
+                let last = sc.h_row(run.offset + run.len - 1, cfg.hidden)?;
+                g4::copy(ctx, pass, &last, &run.state.h_last, cfg.hidden)?;
+            }
             self.encode_head(ctx, pass, sc, m, logits)?;
         }
         Ok(())
@@ -1428,19 +1454,17 @@ impl Gemma4Model {
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
-        st: &Gemma4State,
+        layout: &Layout<'_, Gemma4State>,
         sc: &Scratch,
         il: usize,
-        m: usize,
         non_causal_k_max: usize,
     ) -> Result<()> {
+        let m = layout.len();
         let cfg = &self.cfg;
         let l = &self.layers[il];
         let kv_il = cfg.kv_source[il];
-        let c = &st.layers[kv_il];
         let k_norm = self.layers[kv_il].k_norm.as_ref().expect("kv source has k_norm");
         let (h, eps) = (cfg.hidden, cfg.rms_eps);
-        let pos0 = st.pos;
         let kw = cfg.kv_width(il);
         let (qw, d) = (cfg.q_width(il), cfg.head_dim_of(il));
         // The producers of the Q5_K projections' inputs write them as int8
@@ -1456,19 +1480,6 @@ impl Gemma4Model {
                     && mw.down_exps.ty == crate::gguf::GgmlType::Iq4Nl
             });
         let pre = q8.is_some();
-        let a = AttnShape {
-            head_dim: d,
-            heads: cfg.n_head,
-            kv_heads: cfg.n_head_kv[il],
-            ring: c.slots,
-            window: if c.swa { cfg.window } else { 0 },
-            k_cache: &c.k,
-            v_cache: &c.v,
-            k_rot: cfg.k_rot[il],
-            k_norm,
-        };
-        let layer_k_max = if c.swa { non_causal_k_max } else { 0 };
-        let turn = if m > sc.verify_rows { ATTN_ROWS } else { m };
         if cfg.has_kv(il) {
             let k_w = l.k.as_ref().expect("kv layer has k");
             match &l.v {
@@ -1491,71 +1502,44 @@ impl Gemma4Model {
                     pre,
                 )?,
             }
-            pass.memory_barrier()?;
-            if layer_k_max > 0 {
-                // Non-causal SWA span: store all m keys/values in the ring
-                // before running attention so queries see later keys in the span.
-                let q_all = sc.q.view(0, &[m * qw])?;
-                let qo_all = sc.qo.view(0, &[m * qw])?;
-                let k_all = sc.kv.view(0, &[m * kw])?;
-                let v_all =
-                    if l.v.is_some() { sc.vraw.view(0, &[m * kw])? } else { k_all.clone() };
-                g4::qkv(
-                    ctx,
-                    pass,
-                    &a,
-                    &q_all,
-                    &k_all,
-                    &v_all,
-                    kw,
-                    0,
-                    &l.q_norm,
-                    k_norm,
-                    (!c.swa).then_some(&self.rope_freqs),
-                    &qo_all,
-                    pos0,
-                    m,
-                    cfg.rope_base_of(il),
-                    eps,
-                )?;
-                pass.memory_barrier()?;
-                for off in (0..m).step_by(turn) {
-                    let n = turn.min(m - off);
-                    let qo = sc.qo.view(off * qw, &[n * qw])?;
-                    let heads = sc.heads.view(off * qw, &[n * qw])?;
-                    ensure!(
-                        n > sc.verify_rows
-                            || g4::attn_chunks_kmax(&a, pos0 + off, n, layer_k_max)
-                                <= sc.chunks,
-                        "attention past the scratch's {} chunks",
-                        sc.chunks
-                    );
-                    g4::attention_q8x_kmax(
-                        ctx,
-                        pass,
-                        &a,
-                        &qo,
-                        &sc.partial,
-                        &heads,
-                        pos0 + off,
-                        n,
-                        sc.verify_rows,
-                        q8,
-                        layer_k_max,
-                    )?;
-                    pass.memory_barrier()?;
-                }
-            } else {
-                // A prompt run's K/V store and attention in turns of ATTN_ROWS rows
-                // (a ring holds the window and one turn); its projections whole.
-                for off in (0..m).step_by(turn) {
-                    let n = turn.min(m - off);
-                    let rows = |t: &Tensor, w: usize| t.view(off * w, &[n * w]);
-                    let (q, qo, heads) =
-                        (rows(&sc.q, qw)?, rows(&sc.qo, qw)?, rows(&sc.heads, qw)?);
-                    let k_raw = rows(&sc.kv, kw)?;
-                    let v_raw =
-                        if l.v.is_some() { rows(&sc.vraw, kw)? } else { k_raw.clone() };
+        } else {
+            self.proj_q8(ctx, pass, sc, &[(&l.q, &sc.q)], &sc.h, m, pre)?;
+        }
+        pass.memory_barrier()?;
+
+        // A non-causal image span must populate all keys before any query.
+        // Ordinary causal prompts store and attend one ring-safe turn at
+        // a time. Each independent request gets its own source layer.
+        let turn = if m > sc.verify_rows { ATTN_ROWS } else { m };
+        for (run, within) in layout.chunks(turn) {
+            let c = &run.state.layers[kv_il];
+            let a = AttnShape {
+                head_dim: d,
+                heads: cfg.n_head,
+                kv_heads: cfg.n_head_kv[il],
+                ring: c.slots,
+                window: if c.swa { cfg.window } else { 0 },
+                k_cache: &c.k,
+                v_cache: &c.v,
+                k_rot: cfg.k_rot[il],
+                k_norm,
+            };
+            let layer_k_max = if c.swa { non_causal_k_max } else { 0 };
+            let pos = run.state.pos + within;
+            let off = run.offset;
+            let n = run.len;
+            let qo = sc.qo.view(off * qw, &[n * qw])?;
+            let heads = sc.heads.view(off * qw, &[n * qw])?;
+            if cfg.has_kv(il) {
+                if layer_k_max == 0 || within == 0 {
+                    let count = if layer_k_max == 0 { n } else { m };
+                    let q = sc.q.view(off * qw, &[count * qw])?;
+                    let k_raw = sc.kv.view(off * kw, &[count * kw])?;
+                    let v_raw = if l.v.is_some() {
+                        sc.vraw.view(off * kw, &[count * kw])?
+                    } else {
+                        k_raw.clone()
+                    };
                     g4::qkv(
                         ctx,
                         pass,
@@ -1568,82 +1552,67 @@ impl Gemma4Model {
                         &l.q_norm,
                         k_norm,
                         (!c.swa).then_some(&self.rope_freqs),
-                        &qo,
-                        pos0 + off,
-                        n,
+                        if layer_k_max == 0 { &qo } else { &sc.qo },
+                        pos,
+                        count,
                         cfg.rope_base_of(il),
                         eps,
                     )?;
                     pass.memory_barrier()?;
-                    ensure!(
-                        n > sc.verify_rows
-                            || g4::attn_chunks(&a, pos0 + off, n) <= sc.chunks,
-                        "attention past the scratch's {} chunks",
-                        sc.chunks
-                    );
-                    debug_assert_eq!(qw, cfg.n_head * d);
-                    g4::attention_q8x(
-                        ctx,
-                        pass,
-                        &a,
-                        &qo,
-                        &sc.partial,
-                        &heads,
-                        pos0 + off,
-                        n,
-                        sc.verify_rows,
-                        q8,
-                    )?;
-                    pass.memory_barrier()?;
                 }
-            }
-        } else {
-            // Shared KV layer: project and rotate queries only, attending to
-            // the earlier layer's already-populated K/V cache.
-            self.proj_q8(ctx, pass, sc, &[(&l.q, &sc.q)], &sc.h, m, pre)?;
-            pass.memory_barrier()?;
-            let q_all = sc.q.view(0, &[m * qw])?;
-            let qo_all = sc.qo.view(0, &[m * qw])?;
-            g4::qkv_queries_batch(
-                ctx,
-                pass,
-                &a,
-                &q_all,
-                &l.q_norm,
-                (!c.swa).then_some(&self.rope_freqs),
-                &qo_all,
-                pos0,
-                m,
-                cfg.rope_base_of(il),
-                eps,
-            )?;
-            pass.memory_barrier()?;
-            for off in (0..m).step_by(turn) {
-                let n = turn.min(m - off);
-                let qo = sc.qo.view(off * qw, &[n * qw])?;
-                let heads = sc.heads.view(off * qw, &[n * qw])?;
-                ensure!(
-                    n > sc.verify_rows
-                        || g4::attn_chunks_kmax(&a, pos0 + off, n, layer_k_max)
-                            <= sc.chunks,
-                    "attention past the scratch's {} chunks",
-                    sc.chunks
-                );
-                g4::attention_q8x_kmax(
+            } else if within == 0 {
+                // Shared KV layers only rotate queries. A prompt can rotate
+                // all of them in a single dispatch before the attention turns.
+                let count =
+                    if matches!(layout, Layout::Sequence { .. }) { m } else { 1 };
+                g4::qkv_queries_batch(
                     ctx,
                     pass,
                     &a,
-                    &qo,
-                    &sc.partial,
-                    &heads,
-                    pos0 + off,
-                    n,
-                    sc.verify_rows,
-                    q8,
-                    layer_k_max,
+                    &sc.q.view(off * qw, &[count * qw])?,
+                    &l.q_norm,
+                    (!c.swa).then_some(&self.rope_freqs),
+                    &sc.qo.view(off * qw, &[count * qw])?,
+                    pos,
+                    count,
+                    cfg.rope_base_of(il),
+                    eps,
                 )?;
                 pass.memory_barrier()?;
             }
+            ensure!(
+                n > sc.verify_rows
+                    || g4::attn_chunks_kmax(&a, pos, n, layer_k_max) <= sc.chunks,
+                "attention past the scratch's {} chunks",
+                sc.chunks
+            );
+            // The output projection consumes packed Q8 codes and block
+            // scales, even when attention produced them one row at a time.
+            let codes;
+            let scales;
+            let q8_out = if let Some((x, ds)) = q8
+                && off != 0
+            {
+                codes = x.view(off * qw, &[n * qw])?;
+                scales = ds.view(off * qw / 16, &[n * qw / 16])?;
+                Some((&codes, &scales))
+            } else {
+                q8
+            };
+            g4::attention_q8x_kmax(
+                ctx,
+                pass,
+                &a,
+                &qo,
+                &sc.partial,
+                &heads,
+                pos,
+                n,
+                sc.verify_rows,
+                q8_out,
+                layer_k_max,
+            )?;
+            pass.memory_barrier()?;
         }
         self.proj_q8(ctx, pass, sc, &[(&l.o, &sc.attn)], &sc.heads, m, pre)?;
         pass.memory_barrier()?;

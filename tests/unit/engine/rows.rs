@@ -16,6 +16,13 @@ fn only_consecutive_tokens_share_a_run() {
         layout.runs().map(|r| (r.offset, r.len, *r.state)).collect::<Vec<_>>()
     };
     assert_eq!(describe(&sequence), [(0, 3, 9)]);
+    let chunks = |layout: &Layout<'_, i32>| {
+        layout
+            .chunks(2)
+            .map(|(r, within)| (r.offset, r.len, within))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(chunks(&sequence), [(0, 2, 0), (2, 1, 2)]);
     let rows: Vec<_> = owners
         .iter_mut()
         .zip([3, 0, 1])
@@ -28,6 +35,7 @@ fn only_consecutive_tokens_share_a_run() {
         .collect();
     let sessions = Layout::Sessions(&rows);
     assert_eq!(sessions.len(), 3);
+    assert_eq!(chunks(&sessions), [(0, 1, 0), (1, 1, 0), (2, 1, 0)]);
     assert_eq!(describe(&sessions), [(0, 1, 9), (1, 1, 2), (2, 1, 5)]);
 }
 

@@ -383,9 +383,10 @@ struct Cli {
     queue: usize,
 
     /// Maximum active requests (default 4, up to 4). Use 1 for serial
-    /// service. Qwen4 and resident Qwen3.5/3.6 and Glimmer base models
-    /// can share GPU steps. The Qwen4 expert-cache plan refuses values
-    /// above 1. LILY_SESSION_RR=1 enables rotation on eligible loads without
+    /// service. Qwen4 can share GPU steps, as can resident Qwen3.5/3.6,
+    /// Gemma 4, Inkling 2 and Glimmer without a drafter or memory limit.
+    /// The Qwen4 expert-cache plan refuses values above 1.
+    /// LILY_SESSION_RR=1 enables rotation on eligible loads without
     /// GPU batching, including Qwen3.5/3.6 with a drafter.
     #[arg(long)]
     max_batch: Option<usize>,
