@@ -4381,3 +4381,174 @@ fn wo_sconv4_bf16_matches_separate_gemv_and_sconv4() {
         }
     }
 }
+
+/// Compare every output and history bit with independent one-token dispatches.
+/// Odd channel counts also exercise the final subgroup's partial pair.
+#[cfg(target_os = "linux")]
+#[test]
+fn wo_sconv4_bf16_sessions_match_decode() -> Result<()> {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(239);
+    let (h, k) = (67, 1024);
+    let bf = GgmlType::Bf16;
+    let raw = random_moe_m8_blocks(&mut rng, bf, h * k);
+    let w = QWeight::from_bytes(&ctx, &raw, bf, k, h)?;
+    let mut weights = vec![0.0; h * k];
+    dequantize(bf, &raw, &mut weights)?;
+    let conv = f32s(&mut rng, h * 4, -0.5, 0.5);
+    let cw = Tensor::from_f32(&ctx, &conv, &[h, 4])?;
+    for rows in 2..=4 {
+        for add in [false, true] {
+            let x = f32s(&mut rng, rows * k, -1.0, 1.0);
+            let tx = Tensor::from_f32(&ctx, &x, &[rows, k])?;
+            let res = f32s(&mut rng, rows * h, -0.5, 0.5);
+            let tr = Tensor::from_f32(&ctx, &res, &[rows, h])?;
+            let y = Tensor::zeros(&ctx, &[rows, h], DType::F32)?;
+            let mut histories = Vec::new();
+            let mut refs = Vec::new();
+            let pass = ctx.begin_concurrent()?;
+            for r in 0..rows {
+                let mut hist = f32s(&mut rng, 3 * h, -0.7, 0.7);
+                histories.push(Tensor::from_f32(&ctx, &hist, &[3, h])?);
+                let serial = Tensor::from_f32(&ctx, &hist, &[3, h])?;
+                let out = Tensor::zeros(&ctx, &[h], DType::F32)?;
+                let residual = tr.view(r * h, &[h])?;
+                wo_sconv4_bf16(
+                    &ctx,
+                    &pass,
+                    &tx.view(r * k, &[k])?,
+                    &w,
+                    &cw,
+                    &serial,
+                    &out,
+                    None,
+                    add.then_some(&residual),
+                    1,
+                    h,
+                )?;
+                let projected: Vec<f32> = weights
+                    .chunks_exact(k)
+                    .map(|row| row.iter().zip(&x[r * k..]).map(|(a, b)| a * b).sum())
+                    .collect();
+                let mut cpu =
+                    cref::short_conv(&projected, &conv, None, &mut hist, 1, h, 4, 0);
+                if add {
+                    for (v, skip) in cpu.iter_mut().zip(&res[r * h..]) {
+                        *v += skip;
+                    }
+                }
+                refs.push((serial, out, hist, cpu));
+            }
+            let inputs: Vec<_> = histories.iter().collect();
+            wo_sconv4_bf16_rows(
+                &ctx,
+                &pass,
+                &tx,
+                &w,
+                &cw,
+                &inputs,
+                &y,
+                None,
+                add.then_some(&tr),
+                rows,
+                h,
+            )?;
+            pass.commit_wait()?;
+            for (r, (serial, out, hist, cpu)) in refs.iter().enumerate() {
+                let row = y.view(r * h, &[h])?;
+                assert!(histories[r].raw_bytes() == serial.raw_bytes());
+                assert!(row.raw_bytes() == out.raw_bytes());
+                assert_close(&histories[r].to_f32()?, hist, 1e-5, 1e-5);
+                assert_close(&row.to_f32()?, cpu, 1e-5, 1e-5);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stagger the selected experts so tiles of all four widths appear in one
+/// dispatch. A different order of accumulation can alter later routing.
+#[cfg(target_os = "linux")]
+#[test]
+fn nvfp4_session_tiles_match_decode() -> Result<()> {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(240);
+    let (rows, k, experts, h, ff) = (4usize, 8usize, 128usize, 2304usize, 64usize);
+    let n = rows * k;
+    let ty = GgmlType::Nvfp4;
+    let raw = random_moe_m8_blocks(&mut rng, ty, experts * 2 * ff * h);
+    let weights = QWeight::from_bytes(&ctx, &raw, ty, h, experts * 2 * ff)?;
+    let x = Tensor::from_f32(&ctx, &f32s(&mut rng, rows * h, -0.5, 0.5), &[rows, h])?;
+    let scale =
+        Tensor::from_f32(&ctx, &f32s(&mut rng, experts, 0.05, 0.2), &[experts])?;
+    let mut logits = f32s(&mut rng, rows * experts, -4.0, -2.0);
+    for (r, row) in logits.chunks_exact_mut(experts).enumerate() {
+        row[r..r + k].copy_from_slice(&f32s(&mut rng, k, 0.0, 3.0));
+    }
+    let logits = Tensor::from_f32(&ctx, &logits, &[rows, experts])?;
+    let ids = Tensor::zeros(&ctx, &[n], DType::U32)?;
+    let probs = Tensor::zeros(&ctx, &[n], DType::F32)?;
+    let grouped_ids = Tensor::zeros(&ctx, &[n], DType::U32)?;
+    let grouped_probs = Tensor::zeros(&ctx, &[n], DType::F32)?;
+    let sorted = Tensor::zeros(&ctx, &[n], DType::U32)?;
+    let tiles = Tensor::zeros(&ctx, &[n, 4], DType::U32)?;
+    let count = Tensor::zeros(&ctx, &[12], DType::U32)?;
+    let serial = Tensor::zeros(&ctx, &[n, ff], DType::F32)?;
+    let packed = Tensor::zeros(&ctx, &[n, ff], DType::F32)?;
+    let pass = ctx.begin_concurrent()?;
+    router(&ctx, &pass, &logits, None, &ids, &probs, rows, experts, k, 8.0)?;
+    router_bucket_ex(
+        &ctx,
+        &pass,
+        &logits,
+        None,
+        &grouped_ids,
+        &grouped_probs,
+        &sorted,
+        &tiles,
+        &count,
+        rows,
+        experts,
+        k,
+        8.0,
+        Some((ff.div_ceil(32), h.div_ceil(32))),
+    )?;
+    pass.memory_barrier_indirect()?;
+    moe_gate_up_situ_ex(
+        &ctx,
+        &pass,
+        &x,
+        &weights,
+        &ids,
+        Some(&scale),
+        false,
+        &serial,
+        n,
+        ff,
+        k,
+        4.0,
+        25.0,
+    )?;
+    moe_gu_m4_ex(
+        &ctx,
+        &pass,
+        &x,
+        &weights,
+        &sorted,
+        &tiles,
+        &count,
+        Some(16),
+        Some(&scale),
+        &packed,
+        n,
+        ff,
+        k,
+        4.0,
+        25.0,
+    )?;
+    pass.commit_wait()?;
+    assert_eq!(ids.to_u32()?, grouped_ids.to_u32()?);
+    assert_eq!(probs.to_f32()?, grouped_probs.to_f32()?);
+    assert!(serial.raw_bytes() == packed.raw_bytes());
+    Ok(())
+}
