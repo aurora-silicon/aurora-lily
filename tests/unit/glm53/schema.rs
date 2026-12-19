@@ -5,43 +5,6 @@ fn first_type(s: &Spec) -> GgmlType {
     if s.name.ends_with("ffn_down_exps.weight") { GgmlType::Q2K } else { s.types[0] }
 }
 
-/// Writes a GGUF holding only a tensor table (`tensors`: name, dims,
-/// type) at 32-byte-aligned offsets; the data is a hole of the file
-/// (sparse), so the ~96 GB table costs nothing.
-fn write_table(
-    name: &str,
-    tensors: &[(String, Vec<u64>, GgmlType)],
-) -> std::path::PathBuf {
-    let mut f = Vec::from(&b"GGUF"[..]);
-    f.extend(3u32.to_le_bytes());
-    f.extend((tensors.len() as u64).to_le_bytes());
-    f.extend(0u64.to_le_bytes());
-    let mut offset = 0u64;
-    for (n, dims, ty) in tensors {
-        f.extend((n.len() as u64).to_le_bytes());
-        f.extend(n.as_bytes());
-        f.extend((dims.len() as u32).to_le_bytes());
-        for d in dims {
-            f.extend(d.to_le_bytes());
-        }
-        f.extend((*ty as u32).to_le_bytes());
-        f.extend(offset.to_le_bytes());
-        let rows: u64 = dims[1..].iter().product();
-        let bytes = ty.row_bytes(dims[0] as usize).unwrap() as u64 * rows;
-        offset = (offset + bytes).next_multiple_of(32);
-    }
-    let data = (f.len() as u64).next_multiple_of(32);
-    let dir =
-        std::env::temp_dir().join(format!("lily-glm53-schema-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("{name}.gguf"));
-    let file = std::fs::File::create(&path).unwrap();
-    use std::io::Write;
-    (&file).write_all(&f).unwrap();
-    file.set_len(data + offset).unwrap();
-    path
-}
-
 fn table(c: &Config) -> Vec<(String, Vec<u64>, GgmlType)> {
     expected(c)
         .iter()
@@ -50,10 +13,8 @@ fn table(c: &Config) -> Vec<(String, Vec<u64>, GgmlType)> {
 }
 
 fn check(name: &str, t: &[(String, Vec<u64>, GgmlType)]) -> Result<()> {
-    let path = write_table(name, t);
-    let r = Gguf::open(&path).and_then(|g| validate(&g, &Config::glm53_flash()));
-    std::fs::remove_file(&path).ok();
-    r
+    let g = crate::fixtures::gguf_table(name, t)?;
+    validate(&g, &Config::glm53_flash())
 }
 
 #[test]

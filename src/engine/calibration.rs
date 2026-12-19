@@ -19,6 +19,15 @@ pub(crate) struct VerifyCost {
 }
 
 impl VerifyCost {
+    /// Preserve each backend's gating eligibility and measured fallback.
+    pub fn gate(
+        self,
+        enabled: bool,
+        head: Option<&crate::dflash2::DFlash2Weights>,
+    ) -> Option<Self> {
+        enabled.then(|| head.and_then(|d| d.verify_cost).unwrap_or(self))
+    }
+
     pub const DENSE: Self = Self { first: 1.06, marginal: 0.06 };
     pub const INKLING: Self = Self { first: 1.07, marginal: 0.07 };
     pub const LARGE_MOE: Self = Self { first: 1.32, marginal: 0.24 };

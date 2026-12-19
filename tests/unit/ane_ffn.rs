@@ -603,3 +603,227 @@ fn drain_ane_fence_and_pending_ring_drop_quarantine_only_failed_fences() {
         }
     }
 }
+
+fn h17_device() -> Result<crate::ane::AneDeviceInfo> {
+    use crate::ane::DRM_ANE_CHIP_H17;
+
+    crate::instance::acquire()?;
+    probe_devices()?
+        .into_iter()
+        .find(|d| {
+            d.chip_family == DRM_ANE_CHIP_H17
+                && d.drm_minor >= 3
+                && d.supports_h16_dmabuf_sync()
+                && d.wedged != Some(true)
+        })
+        .context("H17 with extended LOAD unavailable")
+}
+
+#[test]
+#[ignore = "requires H17 ANE with extended LOAD and Vulkan DMA-BUF sync"]
+fn h17_projection_group_matches_packed() -> Result<()> {
+    use crate::ane_hwx::Fp16Projection;
+    use group::ProjectionGroup;
+
+    let dev = h17_device()?;
+    let ctx = MetalContext::new()?;
+    let (m, k) = (64, 64);
+    let widths = [64, 128, 96, 32];
+    let n = widths.iter().sum::<usize>();
+    // Shift channels so that a surface swap, stale chunk or offset error
+    // cannot accidentally reproduce the expected result.
+    let mut weights = vec![0u16; k * n];
+    for c in 0..n {
+        weights[c * k + (3 * c + c / k) % k] = f16::ONE.to_bits();
+    }
+    let packed = compile_linear_fp16(dev.chip_family, m, k, n, &weights, None)?;
+    let mut baseline =
+        AneLinear::load_hwx(&ctx, &dev.path, &packed.hwx, m, k, n, true)?;
+    let compile = |inputs: &[usize]| {
+        let mut offset = 0;
+        let projections: Vec<_> = widths
+            .iter()
+            .enumerate()
+            .map(|(i, &channels)| {
+                let start = offset;
+                offset += channels * k;
+                Fp16Projection {
+                    input: i % inputs.len(),
+                    channels,
+                    weights: &weights[start..offset],
+                    bias: None,
+                }
+            })
+            .collect();
+        ProjectionGroup::compile(&ctx, &dev, m, inputs, &projections)
+    };
+    let mut shared = compile(&[k])?;
+    let mut distinct = compile(&[k, k])?;
+    let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+    for rep in 0..SEM_RING_SLOTS + 1 {
+        let rows = if rep % 2 == 0 { m } else { 19 };
+        let values = |i: usize, input: usize| {
+            ((i * 17 + rep * 71 + input * 251) % 1019 + 1) as f32 / 1024.
+        };
+        let tensor = |input| {
+            let v: Vec<_> = (0..rows * k).map(|i| values(i, input)).collect();
+            Tensor::from_f32(&ctx, &v, &[rows, k])
+        };
+        let a = tensor(0)?;
+        let b = tensor(1)?;
+        let outputs: Vec<_> = widths
+            .iter()
+            .map(|&width| Tensor::zeros(&ctx, &[rows, width], DType::F32))
+            .collect::<Result<_>>()?;
+        let dest: Vec<_> = outputs.iter().zip(widths).collect();
+        let reference = Tensor::zeros(&ctx, &[rows, n], DType::F32)?;
+        let (pass, handle) = baseline.kick_f32(
+            &ctx,
+            ctx.begin()?,
+            &mut ring,
+            MetalContext::begin,
+            &a,
+            rows,
+        )?;
+        baseline.finish_f32(&ctx, &pass, &reference, handle)?;
+        pass.commit_wait()?;
+        ring.drain()?;
+        let reference = reference.to_f32()?;
+        for (group, inputs) in
+            [(&mut shared, &[&a][..]), (&mut distinct, &[&a, &b][..])]
+        {
+            let (pass, handle) =
+                group.kick_f32(&ctx, ctx.begin()?, &mut ring, inputs, rows)?;
+            group.finish_f32(&ctx, &pass, &dest, handle)?;
+            pass.commit_wait()?;
+            ring.drain()?;
+            let mut offset = 0;
+            for (i, (dst, width)) in dest.iter().copied().enumerate() {
+                for (j, value) in dst.to_f32()?.into_iter().enumerate() {
+                    let c = offset + j % width;
+                    let r = j / width;
+                    let want = values(r * k + (3 * c + c / k) % k, i % inputs.len());
+                    assert_eq!(value, want, "rep {rep}, output {i}, element {j}");
+                    if inputs.len() == 1 {
+                        assert_eq!(value, reference[r * n + c]);
+                    }
+                }
+                offset += width;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "timing only, requires H17 ANE with extended LOAD and Vulkan DMA-BUF sync"]
+fn h17_nano_gdp_timing() -> Result<()> {
+    use crate::ane_hwx::Fp16Projection;
+    use group::ProjectionGroup;
+
+    let dev = h17_device()?;
+    let ctx = MetalContext::new()?;
+    let (m, k) = (1024, 3072);
+    let widths = [3072, 9216, 4608, 1536];
+    let n = widths.iter().sum::<usize>();
+    // Exercise complete GDP task streams at production widths, including
+    // pack, fences and unpack. This deliberately excludes overlapping MoE.
+    let weights: Vec<_> = (0..n * k)
+        .map(|i| {
+            let x = ((i as u32).wrapping_mul(2654435769) >> 24) as f32;
+            f16::from_f32((x - 128.) / 4096.).to_bits()
+        })
+        .collect();
+    let input: Vec<_> =
+        (0..m * k).map(|i| ((i * 71 % 1019) as f32 - 509.) / 512.).collect();
+    let x = Tensor::from_f32(&ctx, &input, &[m, k])?;
+    let mut linear = {
+        let packed = compile_linear_fp16(dev.chip_family, m, k, n, &weights, None)?;
+        AneLinear::load_hwx(&ctx, &dev.path, &packed.hwx, m, k, n, true)?
+    };
+    let compile = |widths: &[usize]| {
+        let mut offset = 0;
+        let projections: Vec<_> = widths
+            .iter()
+            .map(|&channels| {
+                let start = offset;
+                offset += channels * k;
+                Fp16Projection {
+                    input: 0,
+                    channels,
+                    weights: &weights[start..offset],
+                    bias: None,
+                }
+            })
+            .collect();
+        ProjectionGroup::compile(&ctx, &dev, m, &[k], &projections)
+    };
+    let mut groups = [compile(&[n])?, compile(&widths)?];
+    let dest: Vec<Vec<_>> = (0..3)
+        .map(|_| {
+            widths
+                .iter()
+                .map(|&width| Tensor::zeros(&ctx, &[m, width], DType::F32))
+                .collect::<Result<_>>()
+        })
+        .collect::<Result<_>>()?;
+    let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+    let mut run = |mode: usize| -> Result<()> {
+        let [q, k, v, g] = dest[mode].as_slice() else { unreachable!() };
+        let pass = if mode == 0 {
+            let (pass, h) = linear.kick_f32(
+                &ctx,
+                ctx.begin()?,
+                &mut ring,
+                MetalContext::begin,
+                &x,
+                m,
+            )?;
+            linear.finish_f32_slices(
+                &ctx,
+                &pass,
+                &[(q, 0, 3072), (k, 3072, 9216), (v, 12288, 4608), (g, 16896, 1536)],
+                h,
+            )?;
+            pass
+        } else {
+            let group = &mut groups[mode - 1];
+            let (pass, h) = group.kick_f32(&ctx, ctx.begin()?, &mut ring, &[&x], m)?;
+            group.finish_f32(
+                &ctx,
+                &pass,
+                &[(q, 3072), (k, 9216), (v, 4608), (g, 1536)],
+                h,
+            )?;
+            pass
+        };
+        pass.commit_wait()?;
+        ring.drain()
+    };
+    for mode in 0..3 {
+        run(mode)?;
+    }
+    for (i, reference) in dest[0].iter().enumerate() {
+        for candidate in &dest[1..] {
+            assert!(
+                reference.contents() == candidate[i].contents(),
+                "GDP tensor {i} differs"
+            );
+        }
+    }
+    eprintln!("Nano GDP {m} rows, {n} channels, packed and multi-output match exactly");
+    for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0], [0, 2, 1], [2, 0, 1], [1, 0, 2]] {
+        for mode in order {
+            let start = Instant::now();
+            for _ in 0..4 {
+                run(mode)?;
+            }
+            let us = start.elapsed().as_secs_f64() * 1e6 / 4.;
+            eprintln!(
+                "Nano GDP {} {us:.1} us/step",
+                ["linear", "packed", "multi"][mode]
+            );
+        }
+    }
+    Ok(())
+}

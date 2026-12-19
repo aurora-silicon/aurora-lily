@@ -1948,19 +1948,22 @@ stay serial and assisted loads keep their existing rotation support.
 Gemma 4 and Inkling 2 split runs at their ring write limits. The packed
 offset selects activation rows. The offset within the run advances the
 position in that session. Gemma attends to the correct KV source layer
-and saves each session's last hidden vector. Inkling keeps the K, V,
+and saves each session's last hidden vector. It issues all sessions'
+cache updates before splitting attention, then combines adjacent rows
+with matching chunk counts in one dispatch. Inkling keeps the K, V,
 post-attention and post-FFN convolution histories separate at every
 logical visit. Its independent rows use the decode expert reduction,
 with one gate/up dispatch and a fused down projection per session.
 
 GLM 5.3 Flash updates the KDA recurrence and pooled keys separately for
-each session. Its DSA kernels reuse selection and reduction scratch after
-each run and write the result to that run's packed row. DeepSeek V4 Flash
-pools each session's compressor projections before updating its rings.
-It uses the session position for rotary embeddings, the raw window and
-the compressed prefix. Both models project indexer queries for the batch
-if any session needs sparse attention. Only the sessions past their own
-selection threshold run the indexer. Fitted and assisted loads stay serial.
+each session. Its DSA kernels use disjoint selection, score and reduction
+views per packed row and advance all sessions at each dependency level.
+DeepSeek V4 Flash pools each session's compressor projections before
+updating its rings. It uses the session position for rotary embeddings,
+the raw window and the compressed prefix. Both models project indexer
+queries for the batch if any session needs sparse attention. Only the
+sessions past their own selection threshold run the indexer. Fitted and
+assisted loads stay serial.
 
 Mistral 5 Nano runs the six GDP projections together and updates each
 session's convolution windows and recurrent matrix separately. The small

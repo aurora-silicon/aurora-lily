@@ -484,7 +484,7 @@ impl Glm53Model {
     ) -> Result<Vec<u32>> {
         use crate::dflash2::{Proposals, VerifyCost};
 
-        let gate = self.draft_gate.then_some(VerifyCost::DEFAULT);
+        let gate = VerifyCost::DEFAULT.gate(self.draft_gate, self.dflash2.as_deref());
         Proposals::after_anchor(&scratch.mtp_io, &scratch.mtp_prob).stage(
             limit,
             gate,
@@ -664,6 +664,11 @@ impl crate::engine::Scheduling for Glm53Model {
 }
 
 impl crate::engine::Speculation for Glm53Model {
+    #[cfg(target_os = "linux")]
+    fn calibration_head(&mut self) -> Option<&mut crate::dflash2::DFlash2Weights> {
+        self.dflash2.as_deref_mut()
+    }
+
     /// Maximum neural drafts per step (up to [`MAX_DRAFTS`]), or `0` when
     /// disabled.
     fn max_drafts(&self) -> usize {

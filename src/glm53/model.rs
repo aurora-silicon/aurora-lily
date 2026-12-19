@@ -12,6 +12,7 @@ use anyhow::{Result, ensure};
 
 use super::config::{Config, LayerKind};
 use crate::engine::rows::{Layout, Run};
+use crate::engine::scheduling::DEFAULT_MAX_BATCH;
 use crate::gguf::{Gguf, Mapped};
 use crate::kernels::elementwise::copy_words;
 use crate::kernels::glm53::{
@@ -724,6 +725,163 @@ struct DsaTailSave {
     ig: Tensor,
 }
 
+/// One packed allocation per tensor for prefill, with one precomputed view
+/// per batch row. Even a short causal row has a full score stride, but the
+/// kernels see only its actual width and use the same sums as solo decode.
+struct DsaScratch {
+    qk_low: Tensor,
+    scores: Tensor,
+    denom: Tensor,
+    lat: Tensor,
+    /// The DSA weighted sum's partial sums of a few rows' slot chunks.
+    partial: Tensor,
+    iq: Tensor,
+    iw: Tensor,
+    sel: Tensor,
+    sel_count: Tensor,
+}
+
+impl DsaScratch {
+    fn new(ctx: &MetalContext, cfg: &Config, m: usize) -> Result<Self> {
+        let f = |n| Tensor::zeros(ctx, &[n], DType::F32);
+        let u = |n| Tensor::zeros(ctx, &[n], DType::U32);
+        let s = cfg.indexer_selected_limit().next_multiple_of(8);
+        Ok(Self {
+            qk_low: f(m * cfg.n_head * cfg.kv_lora)?,
+            scores: f(m * cfg.n_head * s)?,
+            denom: f(m * cfg.n_head)?,
+            lat: f(m * cfg.n_head * cfg.kv_lora)?,
+            partial: f(MAX_ROWS * k::DSA_LORA_CHUNKS * cfg.n_head * cfg.kv_lora)?,
+            iq: f(m * cfg.indexer_heads * cfg.indexer_dim)?,
+            iw: f(m * cfg.indexer_heads)?,
+            sel: u(m * s)?,
+            sel_count: u(m)?,
+        })
+    }
+
+    fn row(&self, cfg: &Config, i: usize) -> Result<Self> {
+        let view = |t: &Tensor, width| t.view(i * width, &[width]);
+        let qk = cfg.n_head * cfg.kv_lora;
+        let s = cfg.indexer_selected_limit().next_multiple_of(8);
+        Ok(Self {
+            qk_low: view(&self.qk_low, qk)?,
+            scores: view(&self.scores, cfg.n_head * s)?,
+            denom: view(&self.denom, cfg.n_head)?,
+            lat: view(&self.lat, qk)?,
+            partial: view(&self.partial, k::DSA_LORA_CHUNKS * qk)?,
+            iq: view(&self.iq, cfg.indexer_heads * cfg.indexer_dim)?,
+            iw: view(&self.iw, cfg.indexer_heads)?,
+            sel: view(&self.sel, s)?,
+            sel_count: view(&self.sel_count, 1)?,
+        })
+    }
+
+    fn score_pools(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        cfg: &Config,
+        st: &Glm53State,
+        pooled: &Tensor,
+        m: usize,
+    ) -> Result<()> {
+        k::indexer_scores(
+            ctx,
+            pass,
+            &self.iq,
+            &self.iw,
+            pooled,
+            &st.pool_scores,
+            m,
+            st.pool_cap,
+            st.pos,
+            1.0 / ((cfg.indexer_dim * cfg.indexer_heads) as f32).sqrt(),
+        )
+    }
+
+    fn select(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        cfg: &Config,
+        st: &Glm53State,
+        m: usize,
+    ) -> Result<Rows<'_>> {
+        let s = cfg.indexer_selected_limit().next_multiple_of(8);
+        k::indexer_topk(
+            ctx,
+            pass,
+            &st.pool_scores,
+            &self.sel,
+            &self.sel_count,
+            m,
+            st.pool_cap,
+            s,
+            st.pos,
+            cfg.indexer_top_k / cfg.indexer_pool,
+        )?;
+        Ok(Rows::Selected { sel: &self.sel, count: s })
+    }
+
+    /// The absorbed query projection can overlap all pool scores. Finish
+    /// all selections before any session consumes its row of indices.
+    fn sessions<'a>(
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        cfg: &Config,
+        il: usize,
+        scratch: &[Self],
+        states: impl ExactSizeIterator<Item = &'a Glm53State> + Clone,
+    ) -> Result<()> {
+        let n = states.len();
+        ensure!(n <= DEFAULT_MAX_BATCH && n <= scratch.len(), "DSA batch of {n}");
+        let limit = cfg.indexer_selected_limit();
+        let mut sparse = false;
+        for (st, sc) in states.clone().zip(scratch) {
+            if st.pos + 1 > limit {
+                let LayerState::Dsa { pooled, .. } = &st.layers[il] else {
+                    anyhow::bail!("layer {il}: expected DSA state");
+                };
+                sc.score_pools(ctx, pass, cfg, st, pooled, 1)?;
+                sparse = true;
+            }
+        }
+        if sparse {
+            pass.memory_barrier()?;
+        }
+        let mut runs = [None; DEFAULT_MAX_BATCH];
+        for ((st, sc), dst) in states.zip(scratch).zip(&mut runs) {
+            let LayerState::Dsa { latent, .. } = &st.layers[il] else {
+                anyhow::bail!("layer {il}: expected DSA state");
+            };
+            let rows = if st.pos + 1 > limit {
+                sc.select(ctx, pass, cfg, st, 1)?
+            } else {
+                Rows::Causal { pos0: st.pos }
+            };
+            *dst = Some(k::DsaRun {
+                qk_low: &sc.qk_low,
+                cache: latent,
+                rows,
+                scores: &sc.scores,
+                denom: &sc.denom,
+                lat: &sc.lat,
+                partial: &sc.partial,
+                s: (st.pos + 1).min(limit).next_multiple_of(8),
+            });
+        }
+        pass.memory_barrier()?;
+        k::dsa_group(
+            ctx,
+            pass,
+            runs[..n].iter().flatten().copied(),
+            1,
+            1.0 / (cfg.key_dim as f32).sqrt(),
+        )?;
+        pass.memory_barrier()
+    }
+}
+
 /// Per-step intermediates, for up to [`MAX_ROWS`] rows.
 pub struct Scratch {
     pub tokens: Tensor,
@@ -751,19 +909,11 @@ pub struct Scratch {
     qr: Tensor,
     q: Tensor,
     kv_raw: Tensor,
-    qk_low: Tensor,
-    scores: Tensor,
-    denom: Tensor,
-    lat: Tensor,
-    /// The DSA weighted sum's partial sums of a few rows' slot chunks.
-    dsa_partial: Tensor,
+    dsa: DsaScratch,
+    dsa_rows: Vec<DsaScratch>,
     heads: Tensor,
     ik: Tensor,
     ig: Tensor,
-    iq: Tensor,
-    iw: Tensor,
-    sel: Tensor,
-    sel_count: Tensor,
     // FFN
     fg: Tensor,
     fu: Tensor,
@@ -958,6 +1108,9 @@ impl Scratch {
         let s = cfg.indexer_selected_limit().next_multiple_of(8);
         // Logits of every row only for steps of up to MAX_ROWS (verify,
         // scoring): 256 rows would be 158 MB.
+        let dsa = DsaScratch::new(ctx, cfg, m)?;
+        let dsa_rows =
+            (0..DEFAULT_MAX_BATCH).map(|i| dsa.row(cfg, i)).collect::<Result<_>>()?;
         let logits = f(MAX_ROWS * cfg.vocab)?;
         Ok(Self {
             logits_last: logits.view(0, &[cfg.vocab])?,
@@ -996,18 +1149,11 @@ impl Scratch {
             qr: f(m * cfg.q_lora)?,
             q: f(m * hq)?,
             kv_raw: f(m * cfg.kv_lora)?,
-            qk_low: f(m * cfg.n_head * cfg.kv_lora)?,
-            scores: f(m * cfg.n_head * s)?,
-            denom: f(m * cfg.n_head)?,
-            lat: f(m * cfg.n_head * cfg.kv_lora)?,
-            dsa_partial: f(MAX_ROWS * k::DSA_LORA_CHUNKS * cfg.n_head * cfg.kv_lora)?,
+            dsa,
+            dsa_rows,
             heads: f(m * cfg.n_head * cfg.value_dim)?,
             ik: f(m * cfg.indexer_dim)?,
             ig: f(m * cfg.indexer_dim)?,
-            iq: f(m * cfg.indexer_heads * cfg.indexer_dim)?,
-            iw: f(m * cfg.indexer_heads)?,
-            sel: u(m * s)?,
-            sel_count: u(m)?,
             fg: f(m * cfg.ff_dense)?,
             fu: f(m * cfg.ff_dense)?,
             fmid: f(m * cfg.ff_dense)?,
@@ -2344,7 +2490,7 @@ impl Glm53Model {
                 if let Some(ix) = &w.indexer {
                     let mut sets = vec![(&ix.k, &sc.ik), (&ix.gate, &sc.ig)];
                     if sparse {
-                        sets.push((&ix.proj, &sc.iw));
+                        sets.push((&ix.proj, &sc.dsa.iw));
                     }
                     self.proj(ctx, pass, &sets, &sc.xn, xb, m)?;
                 }
@@ -2421,7 +2567,7 @@ impl Glm53Model {
                 let xb = self.bf16_input(ctx, pass, sc, &sc.qr, cfg.q_lora, m)?;
                 self.proj(ctx, pass, &[(&w.q_b, &sc.q)], &sc.qr, xb, m)?;
                 if let (true, Some(ix)) = (sparse, &w.indexer) {
-                    self.proj(ctx, pass, &[(&ix.q_b, &sc.iq)], &sc.qr, xb, m)?;
+                    self.proj(ctx, pass, &[(&ix.q_b, &sc.dsa.iq)], &sc.qr, xb, m)?;
                 }
                 pass.memory_barrier()?;
                 // Level 4: absorbed queries, pool scores.
@@ -2431,7 +2577,7 @@ impl Glm53Model {
                         pass,
                         &w.k_b,
                         &sc.q,
-                        &sc.qk_low,
+                        &sc.dsa.qk_low,
                         m,
                         GemvLayout {
                             x_group: kv,
@@ -2449,48 +2595,27 @@ impl Glm53Model {
                         w_batch: kv,
                         y_batch: kv,
                     };
-                    k::gemm_with(ctx, pass, &w.k_b, &sc.q, &sc.qk_low, m, kv, l)?;
+                    k::gemm_with(ctx, pass, &w.k_b, &sc.q, &sc.dsa.qk_low, m, kv, l)?;
                 }
-                // DSA reuses selection and reduction scratch after each
-                // run's final barrier. Its output stays in packed order.
-                for run in layout.runs() {
-                    let st = run.state;
+                if let Layout::Sessions(batch) = layout {
+                    DsaScratch::sessions(
+                        ctx,
+                        pass,
+                        cfg,
+                        il,
+                        &sc.dsa_rows,
+                        batch.iter().map(|r| &*r.state),
+                    )?;
+                } else {
+                    let st = layout.state_at(0);
                     let pos0 = position(st);
-                    let m = run.len;
                     let LayerState::Dsa { latent, pooled, .. } = &st.layers[il] else {
                         anyhow::bail!("layer {il}: expected DSA state");
                     };
-                    let rows = if selected(&run) {
-                        let scale =
-                            1.0 / ((cfg.indexer_dim * cfg.indexer_heads) as f32).sqrt();
-                        k::indexer_scores(
-                            ctx,
-                            pass,
-                            run.packed(&sc.iq, cfg.indexer_dim * cfg.indexer_heads)?
-                                .as_ref(),
-                            run.packed(&sc.iw, cfg.indexer_heads)?.as_ref(),
-                            pooled,
-                            &st.pool_scores,
-                            m,
-                            st.pool_cap,
-                            pos0,
-                            scale,
-                        )?;
+                    let rows = if sparse {
+                        sc.dsa.score_pools(ctx, pass, cfg, st, pooled, m)?;
                         pass.memory_barrier()?;
-                        let s = limit.next_multiple_of(8);
-                        k::indexer_topk(
-                            ctx,
-                            pass,
-                            &st.pool_scores,
-                            &sc.sel,
-                            &sc.sel_count,
-                            m,
-                            st.pool_cap,
-                            s,
-                            pos0,
-                            cfg.indexer_top_k / cfg.indexer_pool,
-                        )?;
-                        Rows::Selected { sel: &sc.sel, count: s }
+                        sc.dsa.select(ctx, pass, cfg, st, m)?
                     } else if w.indexer.is_none() {
                         // The MTP head: the rows of its current step
                         // (`prepare_mtp_sel` writes them into `mtp_sel`).
@@ -2517,16 +2642,20 @@ impl Glm53Model {
                         for off in (0..m).step_by(k::GEMV_MAX_ROWS) {
                             let chunk = (m - off).min(k::GEMV_MAX_ROWS);
                             let qk_v =
-                                sc.qk_low.view(off * qk_row, &[chunk * qk_row])?;
+                                sc.dsa.qk_low.view(off * qk_row, &[chunk * qk_row])?;
                             let sc_v = sc
+                                .dsa
                                 .scores
                                 .view(off * score_row, &[chunk * score_row])?;
                             let dn_v = sc
+                                .dsa
                                 .denom
                                 .view(off * cfg.n_head, &[chunk * cfg.n_head])?;
-                            let lt_v = sc.lat.view(off * qk_row, &[chunk * qk_row])?;
+                            let lt_v =
+                                sc.dsa.lat.view(off * qk_row, &[chunk * qk_row])?;
                             let pt_v = sc
-                                .dsa_partial
+                                .dsa
+                                .partial
                                 .view(off * partial_row, &[chunk * partial_row])?;
                             let sel_v;
                             let chunk_rows = match rows {
@@ -2557,13 +2686,13 @@ impl Glm53Model {
                         k::dsa_attend(
                             ctx,
                             pass,
-                            run.packed(&sc.qk_low, cfg.n_head * kv)?.as_ref(),
+                            &sc.dsa.qk_low,
                             latent,
                             rows,
-                            &sc.scores,
-                            &sc.denom,
-                            run.packed(&sc.lat, cfg.n_head * kv)?.as_ref(),
-                            &sc.dsa_partial,
+                            &sc.dsa.scores,
+                            &sc.dsa.denom,
+                            &sc.dsa.lat,
+                            &sc.dsa.partial,
                             m,
                             s,
                             1.0 / (cfg.key_dim as f32).sqrt(),
@@ -2576,7 +2705,7 @@ impl Glm53Model {
                         ctx,
                         pass,
                         &w.v_b,
-                        &sc.lat,
+                        &sc.dsa.lat,
                         &sc.heads,
                         m,
                         GemvLayout {
@@ -2599,7 +2728,7 @@ impl Glm53Model {
                         ctx,
                         pass,
                         &w.v_b,
-                        &sc.lat,
+                        &sc.dsa.lat,
                         &sc.heads,
                         m,
                         cfg.value_dim,

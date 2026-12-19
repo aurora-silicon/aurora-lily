@@ -16,6 +16,8 @@ pub(crate) mod proposals;
 pub(crate) mod rows;
 pub(crate) mod scheduling;
 pub mod sidecar;
+#[cfg(target_os = "linux")]
+mod tune;
 
 use std::io::Read;
 use std::path::Path;
@@ -25,6 +27,25 @@ use anyhow::Result;
 use crate::kernels::sample::SamplingParams;
 use crate::metal::{EncodedPass, MetalContext, PassTiming, PendingPass, SharedEvent};
 use crate::tensor::Tensor;
+
+/// Only the server and benchmark opt into startup probes. Tools checking
+/// reference logits and tests can still call the unmodified loader directly.
+pub fn load_for_inference<M: LanguageModel>(
+    ctx: &mut MetalContext,
+    dir: &Path,
+    options: &LoadOptions,
+) -> Result<M> {
+    #[cfg(target_os = "linux")]
+    if let Some(cache) = tune::Cache::open(ctx, dir, options) {
+        // The kernel probe also reads weights, before M::load takes the lock.
+        crate::instance::acquire()?;
+        cache.kernels(ctx, dir)?;
+        let mut model = M::load(ctx, dir, options)?;
+        cache.model(ctx, &mut model)?;
+        return Ok(model);
+    }
+    M::load(ctx, dir, options)
+}
 
 /// One piece of a persisted layout (a disk-tier file): bytes the layout
 /// computes, such as a position header, or a range of a shared-storage
@@ -980,6 +1001,22 @@ pub trait Persistence: ModelState {
 
 /// Prompt ingestion, interruption and optional media encoders.
 pub trait Prefill: ModelState {
+    /// Report the crossover and compiled width only when both paths can
+    /// run the same prefill. Setting the crossover above the width forces GPU.
+    #[cfg(target_os = "linux")]
+    fn ane_window(&self) -> Option<(usize, usize, &str)> {
+        None
+    }
+    #[cfg(target_os = "linux")]
+    fn set_ane_min_rows(&mut self, _rows: usize) {}
+
+    /// Probes temporarily switch offload off. Only the final decision
+    /// permits releasing the programs and their shared GPU allocations.
+    #[cfg(target_os = "linux")]
+    fn finish_ane_calibration(&mut self, rows: usize) {
+        self.set_ane_min_rows(rows);
+    }
+
     /// The vision tower's fate at load; `None` for architectures whose
     /// checkpoints lily reads text-only.
     fn vision_tower(&self) -> Option<VisionTower> {
@@ -1303,6 +1340,12 @@ pub trait Scheduling: ModelState {
 
 /// Proposal, verification and rollback for the loaded draft mechanism.
 pub trait Speculation: ModelState {
+    /// Only confidence-gated DFlash2 heads consume a measured verify curve.
+    #[cfg(target_os = "linux")]
+    fn calibration_head(&mut self) -> Option<&mut crate::dflash2::DFlash2Weights> {
+        None
+    }
+
     // --- speculative decoding (models with a draft head) ------------------
 
     /// Server cap when no `--mtp-drafts` was given. The model can choose

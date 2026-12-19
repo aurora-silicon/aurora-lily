@@ -703,6 +703,11 @@ impl crate::engine::Scheduling for Inkling2Model {
 }
 
 impl crate::engine::Speculation for Inkling2Model {
+    #[cfg(target_os = "linux")]
+    fn calibration_head(&mut self) -> Option<&mut crate::dflash2::DFlash2Weights> {
+        self.dflash2.as_deref_mut()
+    }
+
     fn max_drafts(&self) -> usize {
         if self.dspark.is_some() || self.dflash2.is_some() { self.drafts } else { 0 }
     }
@@ -1450,7 +1455,7 @@ impl LanguageModel for Inkling2Model {
             let pack = crate::dflash2::resolve_dflash2_pack(
                 model.memory_limit.is_some() && !ctx.matrix_units(),
             );
-            let df = crate::dflash2::DFlash2Weights::load_with_pack(
+            let mut df = crate::dflash2::DFlash2Weights::load_with_pack(
                 ctx,
                 df_dir,
                 &model.cfg,
@@ -1472,6 +1477,7 @@ impl LanguageModel for Inkling2Model {
                     dp.display(),
                     d.bytes as f64 / 1e9
                 );
+                df.hybrid_path = Some(dp);
                 model.dspark = Some(d);
             }
             let hybrid_note = if model.dspark.is_some() {
@@ -1819,7 +1825,7 @@ impl Inkling2Model {
 
         // Looped grouped MoE with BQ=8 Split-K has a flatter marginal cost.
         let cost = VerifyCost::INKLING;
-        let gate = crate::dflash2::draft_gate_env().then_some(cost);
+        let gate = cost.gate(crate::dflash2::draft_gate_env(), self.dflash2.as_deref());
         Proposals::new(&vs.dflash2_tokens, &vs.dflash2_probs).stage(
             limit,
             gate,

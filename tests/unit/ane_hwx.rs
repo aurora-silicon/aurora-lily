@@ -341,13 +341,13 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
     }
     assert_eq!(pos, cmd_end);
     assert!(guard && text.size > 0 && constants.size > 0 && kernel.size > 0);
-    assert_eq!(surfaces.len(), 2);
-    assert_eq!(refs.len(), 2);
-    assert_eq!(tensors.len(), 2);
+    assert!((2..=DRM_ANE_H16_SURFACES_MAX).contains(&surfaces.len()));
+    assert_eq!(refs.len(), surfaces.len());
+    assert_eq!(tensors.len(), surfaces.len());
 
     // Symtab, buffer-ref, and tensor descriptor checks (hwx_tensor + hwx_symbols)
     let (symoff, nsyms, stroff, strsize) = symtab.expect("missing LC_SYMTAB");
-    assert_eq!(nsyms, 2);
+    assert_eq!(nsyms as usize, surfaces.len());
     assert_eq!(hwx[stroff as usize], 0);
     file_ranges.push((u64::from(symoff), u64::from(nsyms) * 16));
     file_ranges.push((u64::from(stroff), u64::from(strsize)));
@@ -438,9 +438,10 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
     }
     assert_eq!(rd_u64(hwx, poff + 0x10), text.vm);
     assert_eq!(rd_u64(hwx, poff + 0x20), constants.vm);
-    assert_eq!(rd_u64(hwx, poff + 0x70), surfaces[0].sect.vm);
-    assert_eq!(rd_u64(hwx, poff + 0x80), surfaces[1].sect.vm);
-    assert_eq!(rd_u64(hwx, poff + 0x90), kernel.vm);
+    for (i, surface) in surfaces.iter().enumerate() {
+        assert_eq!(rd_u64(hwx, poff + 0x70 + 16 * i), surface.sect.vm);
+    }
+    assert_eq!(rd_u64(hwx, poff + 0x70 + 16 * surfaces.len()), kernel.vm);
     assert_eq!(rd_u64(hwx, poff + 0x810), text.vm);
     assert_eq!(rd_u32(hwx, poff + 0x820), 4);
     assert_eq!(u64::from(rd_u32(hwx, poff + 0x824)) * 4, text.size);
@@ -459,9 +460,10 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
     if let Some((sc, sc_vm)) = scratch {
         bound[3] = sc.size.min(sc_vm);
     }
-    bound[6] = surfaces[0].alloc;
-    bound[7] = surfaces[1].alloc;
-    bound[8] = kernel.size;
+    for (i, surface) in surfaces.iter().enumerate() {
+        bound[6 + i] = surface.alloc;
+    }
+    bound[6 + surfaces.len()] = kernel.size;
 
     let mut payload_sites = vec![false; text_bytes.len() / 4];
     let mut tpos = 16usize;
@@ -564,6 +566,9 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
 
         // Input tile extent (base 0 = 0x4d10) when DMA-backed
         if (written & (1 << 0)) != 0 {
+            if slots[0] != 3 {
+                assert_eq!(surfaces[slots[0] as usize - 6].dir, 1);
+            }
             let in_w = img[dma_index(0x04).unwrap()] as u64;
             let in_h = img[dma_index(0x08).unwrap()] as u64;
             let in_c = img[dma_index(0x0c).unwrap()] as u64;
@@ -576,6 +581,9 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
 
         // Output tile extent (base 2 = 0x5108) when DMA-backed
         if (written & (1 << 2)) != 0 {
+            if slots[2] != 3 {
+                assert_eq!(surfaces[slots[2] as usize - 6].dir, 2);
+            }
             let out_w = img[dma_index(0x14).unwrap()] as u64;
             let out_h = img[dma_index(0x18).unwrap()] as u64;
             let out_c = img[dma_index(0x1c).unwrap()] as u64;
@@ -589,6 +597,7 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
         // Kernel DMA extent (base 3 = 0x5510)
         if (written & (1 << 3)) != 0 {
             expected_relocs += 1;
+            assert_eq!(slots[3] as usize, 6 + surfaces.len());
             let mut lanes = 0u64;
             for s in 0..16 {
                 let sz = u64::from(img[dma_index(0x55a0 + 4 * s).unwrap()]);
@@ -1081,9 +1090,20 @@ fn linear_task_haz_emits_depkind1_dist0() {
         let w = vec![0x3800u16; sh.cout * sh.cin];
         let packed_f16 = pack_fp16_kernel(target, sh, t_f16, &w, None, None).unwrap();
 
-        let td_no_haz =
-            lower_linear_task_fp16(target, sh, t_f16, &packed_f16, 1, 2, 0, 0, false)
-                .unwrap();
+        let bars = [BAR_SLOT_INPUT, BAR_SLOT_OUTPUT, BAR_SLOT_KERNEL];
+        let td_no_haz = lower_linear_task_fp16(
+            target,
+            sh,
+            t_f16,
+            &packed_f16,
+            1,
+            2,
+            0,
+            0,
+            false,
+            bars,
+        )
+        .unwrap();
         let dep_no_haz = td_no_haz
             .bar_writes
             .iter()
@@ -1093,9 +1113,19 @@ fn linear_task_haz_emits_depkind1_dist0() {
         assert_eq!((dep_no_haz >> 28) & 0x3, 0);
         assert_eq!((dep_no_haz >> 24) & 0xf, 0);
 
-        let td_first_haz =
-            lower_linear_task_fp16(target, sh, t_f16, &packed_f16, 0, 2, 0, 0, true)
-                .unwrap();
+        let td_first_haz = lower_linear_task_fp16(
+            target,
+            sh,
+            t_f16,
+            &packed_f16,
+            0,
+            2,
+            0,
+            0,
+            true,
+            bars,
+        )
+        .unwrap();
         let dep_first_haz = td_first_haz
             .bar_writes
             .iter()
@@ -1105,9 +1135,19 @@ fn linear_task_haz_emits_depkind1_dist0() {
         assert_eq!((dep_first_haz >> 28) & 0x3, 0);
         assert_eq!((dep_first_haz >> 24) & 0xf, 0);
 
-        let td_haz =
-            lower_linear_task_fp16(target, sh, t_f16, &packed_f16, 1, 2, 0, 0, true)
-                .unwrap();
+        let td_haz = lower_linear_task_fp16(
+            target,
+            sh,
+            t_f16,
+            &packed_f16,
+            1,
+            2,
+            0,
+            0,
+            true,
+            bars,
+        )
+        .unwrap();
         let dep_haz = td_haz
             .bar_writes
             .iter()
@@ -2226,4 +2266,67 @@ fn non_wrapping_bank_rotation_guard_skips_overflowing_wave() {
         up_bases.dedup();
         assert_eq!(up_bases.len(), up_tasks.len() * 2);
     }
+}
+
+#[test]
+fn fp16_projection_group_checks_bar_order_and_limits() {
+    let w = vec![0x3800; 64 * 128];
+    for count in [2, 4, 14, 15] {
+        let inputs = if count == 15 { vec![64] } else { vec![64, 128] };
+        let mut outputs = Vec::new();
+        for i in 0..count {
+            let input = i % inputs.len();
+            outputs.push(Fp16Projection {
+                input,
+                channels: 64,
+                weights: &w[..64 * inputs[input]],
+                bias: None,
+            });
+        }
+        let compiled =
+            compile_fp16_projections(DRM_ANE_CHIP_H17, 64, &inputs, &outputs).unwrap();
+        validate_hwx_like_kernel(&compiled.hwx, AneTarget::H17);
+        assert_eq!(compiled.k, inputs.iter().sum::<usize>());
+        assert_eq!(compiled.n, 64 * count);
+        let surfaces = crate::ane::hwx_surface_descs(&compiled.hwx).unwrap();
+        assert_eq!(surfaces.len(), inputs.len() + count);
+        assert!(surfaces[..inputs.len()].iter().all(|s| s.is_input()));
+        assert!(surfaces[inputs.len()..].iter().all(|s| s.is_output()));
+        if surfaces.len() == DRM_ANE_H16_SURFACES_MAX {
+            outputs.push(Fp16Projection {
+                input: 0,
+                channels: 64,
+                weights: &w[..4096],
+                bias: None,
+            });
+            assert!(
+                compile_fp16_projections(DRM_ANE_CHIP_H17, 64, &inputs, &outputs)
+                    .is_err()
+            );
+        }
+    }
+    let invalid = |input, channels| {
+        let p = Fp16Projection { input, channels, weights: &w, bias: None };
+        assert!(compile_fp16_projections(DRM_ANE_CHIP_H17, 64, &[64], &[p]).is_err());
+    };
+    invalid(1, 128);
+    invalid(0, 127);
+}
+
+#[test]
+fn fp16_projection_group_nano_split_tasks() {
+    // The four GDP projections must fit the combined task and VM limits
+    // even at full width. Check every slice's DMA bounds independently.
+    let weights = vec![0x3800; 9216 * 3072];
+    let outputs = [3072, 9216, 4608, 1536].map(|channels| Fp16Projection {
+        input: 0,
+        channels,
+        weights: &weights[..channels * 3072],
+        bias: None,
+    });
+    let compiled =
+        compile_fp16_projections(DRM_ANE_CHIP_H17, 1024, &[3072], &outputs).unwrap();
+    assert!(compiled.slices.len() > outputs.len());
+    assert_eq!(compiled.slices.iter().sum::<usize>(), 18432);
+    validate_hwx_like_kernel(&compiled.hwx, AneTarget::H17);
 }

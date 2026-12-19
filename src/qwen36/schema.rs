@@ -98,25 +98,18 @@ pub fn expected(c: &Config) -> Vec<Spec> {
     v
 }
 
-/// Groups of tensors read in one fused dispatch (one block type each).
-pub fn fused_groups(c: &Config, il: usize, recurrent: bool) -> Vec<Vec<String>> {
-    let group = |names: &[&str]| -> Vec<String> {
-        names.iter().map(|s| format!("blk.{il}.{s}.weight")).collect()
-    };
-    let mut v = if c.is_moe() {
-        vec![
-            group(&["ffn_gate_exps", "ffn_up_exps"]),
-            group(&["ffn_gate_shexp", "ffn_up_shexp"]),
-        ]
+/// Only the routed experts require one decoder for gate and up. Dense
+/// projections, including the shared expert and MTP block, can partition
+/// mixed Q4_K and Q8_0 weights at dispatch.
+pub fn fused_groups(c: &Config, il: usize, _recurrent: bool) -> Vec<Vec<String>> {
+    if c.is_moe() {
+        vec![vec![
+            format!("blk.{il}.ffn_gate_exps.weight"),
+            format!("blk.{il}.ffn_up_exps.weight"),
+        ]]
     } else {
-        vec![group(&["ffn_gate", "ffn_up"])]
-    };
-    if recurrent {
-        v.push(group(&["attn_qkv", "attn_gate", "ssm_alpha", "ssm_beta"]));
-    } else {
-        v.push(group(&["attn_k", "attn_v"]));
+        Vec::new()
     }
-    v
 }
 
 /// Checks `specs` and the fused groups against the file: present, of the
@@ -169,3 +162,7 @@ pub fn validate(g: &Gguf, c: &Config) -> Result<()> {
     }
     validate_specs(g, &specs, &groups)
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/qwen36/schema.rs"]
+mod tests;

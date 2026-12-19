@@ -1012,7 +1012,7 @@ impl<M: LanguageModel> Engine<M> {
         // serializes dispatches, so throughput under it is not comparable;
         // with batching, a request's print covers every pass since the
         // previous print, other requests' included).
-        let ctx = if std::env::var_os("LILY_KERNEL_PROFILE").is_some() {
+        let mut ctx = if std::env::var_os("LILY_KERNEL_PROFILE").is_some() {
             MetalContext::new_with_profile(true)?
         } else {
             MetalContext::new()?
@@ -1029,8 +1029,8 @@ impl<M: LanguageModel> Engine<M> {
             } else {
                 0
             };
-        let model = M::load(
-            &ctx,
+        let model = crate::engine::load_for_inference::<M>(
+            &mut ctx,
             model_dir,
             &LoadOptions {
                 ngram_storage: options.ngram_storage,

@@ -499,13 +499,13 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
         tail_total::<M>(cli, tail)?;
     }
 
-    let ctx = if cli.kernel_profile {
+    let mut ctx = if cli.kernel_profile {
         MetalContext::new_with_profile(true)?
     } else {
         MetalContext::new()?
     };
-    let model = M::load(
-        &ctx,
+    let model = lily::engine::load_for_inference::<M>(
+        &mut ctx,
         &cli.model,
         &LoadOptions {
             mtp_drafts: cli.drafts,

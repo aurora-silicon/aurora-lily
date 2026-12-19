@@ -130,6 +130,23 @@ residual. The recurrent updates and sparse attention stay on the GPU.
 Only prompt processing uses the ANE. Short tails, decoding, MTP proposals
 and verification use the original GPU weights.
 
+The default program writes all four projections into one packed surface.
+Set `LILY_NANO_ANE_MULTI_OUTPUT=1` to try separate output surfaces on H17
+with extended LOAD support. The four outputs share the input, one submission
+and one completion fence. The GPU still converts each output to float.
+Check the startup log for `multi-output` or `packed`. If the first program
+cannot load with four outputs, Lily retries with the packed layout. If a
+later multi-output program cannot load, Lily keeps the ones already loaded.
+Disk sessions distinguish the layouts.
+
+To check DMA-BUF interop on H17 without a checkpoint, run the ignored
+`h17_projection_group_matches_packed` and `h17_nano_gdp_timing` library
+tests with `--test-threads=1 --nocapture`. The timing test compares the
+original single-output runner, the packed group and four output surfaces
+at 1,024 rows using synthetic weights. It includes packing, synchronization
+and unpacking. It excludes the concurrent routed experts, so measure full
+prefill separately before choosing a layout.
+
 The loader requires Linux ANE ABI v3 with DMA-BUF and sync file support.
 It reserves space for the requested context and speculation before adding
 programs. It chooses routed GDP layers from the output end to limit

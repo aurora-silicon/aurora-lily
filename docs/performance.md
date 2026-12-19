@@ -1401,6 +1401,85 @@ cache gives back. It needs the `tokenizers` package (`uv venv tools/.venv;
 uv pip install --python tools/.venv/bin/python tokenizers`). The README's
 table comes from it.
 
+## Grouped attention in four-session decode
+
+Grouping independent sessions by attention stage lets the GPU do the work
+for all four before a barrier. These are median microseconds per step for
+synthetic attention on an M5 Max running Aurora Linux on mains power,
+2026-12-19. The serial control dispatches one session at a time inside
+the same pass. Both paths use the same inputs and check for identical
+output bits. These numbers exclude the rest of each model.
+
+| Attention | Serial | Grouped | Time saved | Grouped wins |
+|---|---:|---:|---:|---:|
+| Gemma 4, 256-wide local heads | 47.5 | 21.5 | 54.8% | 28/30 |
+| Gemma 4, 512-wide global heads | 75.2 | 33.0 | 56.1% | 30/30 |
+| GLM 5.3, mixed sparse and causal | 255.1 | 182.4 | 28.5% | 30/30 |
+
+Run the ignored release tests `grouped_gemma_attention_timing` and
+`grouped_dsa_timing` five times each with `--test-threads=1 --nocapture`.
+Each alternates the order over six pairs. GLM varies the number of
+repetitions per submission because short runs on the M4 Air showed
+periodic stalls. With the longer runs on that machine, GLM fell from
+1,542.7 to 1,439.6 microseconds and won 22 of 30 pairs.
+
+## Startup calibration on Linux
+
+To measure on the first eligible load, set a writable directory outside the
+checkpoint. Leave it unset for the existing startup and scheduling policy.
+
+```sh
+export LILY_CALIBRATION_DIR="$HOME/.cache/lily/calibration"
+./target/release/lily --model "$model" --stats-db off
+```
+
+Both `lily` and `lily-bench` use this setting. The first run takes extra
+time, especially when measuring full prompt chunks. Use an idle machine
+on mains power. Later runs log `calibration: loaded` and reuse the timings
+when the model files, load options, Lily environment, device, driver and
+built-in shader bundle match. The cache contains timings and shape
+metadata only. Delete the files to measure again. A malformed cache entry
+is measured again and a failed cache write is reported. Explicit memory
+limits, external shaders, tracing, profiling and ablation skip startup
+calibration. Expert caches skip the model probes to keep synthetic traffic
+out of saved expert usage.
+
+- **Kernel selection.** On GPUs using the ordinary Q5_K decoder, the
+  first eight distinct eligible two-dimensional GGUF shapes up to 64 MiB
+  each use a real weight and synthetic inputs. The same equality and win
+  checks apply as in the offline test below. An explicit
+  `LILY_GEMV_PROFILE` takes precedence.
+- **DFlash2.** Gated heads can measure the target with one and up to
+  five proposals. Six alternating pairs follow a warmup, with the same
+  synthetic prefix and a rollback after each step. The median ratio sets
+  a candidate marginal cost. An unstable ratio keeps the model default.
+  A second comparison generates 20 tokens after synthetic 64-token
+  prompts, including assistant work and rollback. Keep the candidate
+  only with identical greedy output, at least five wins in six pairs
+  and a median time ratio below 0.95. If greedy outputs differ, Lily
+  discards the replay timings and retries on the next load. The estimate
+  also applies to depths above five, where the replay has no direct
+  measurement. Benchmark the actual depth and context before relying on
+  a gain. Changing the proposal count can change a seeded sampled stream.
+  Hybrid measurements include the selected MTP or DSpark file generation
+  in their cache key.
+- **Nano prefill.** With ANE already loaded, compare GPU and ANE on the
+  same synthetic prompt at the current threshold. A clear win can try
+  half that length (at least 32 rows). A loss tests the full chunk and
+  can release the ANE programs and their buffers. Require five wins in
+  six pairs and a median ratio outside 0.95–1.05. Ties keep the existing
+  threshold. A new threshold gets a separate disk-cache tag because
+  rounding can change routing.
+  The timing key also includes the ANE chip, driver version, ABI and
+  capabilities. Set `LILY_ANE_PREFILL_MIN_ROWS` to keep an explicit threshold.
+
+The second DFlash2 check matters. On the same M5 Max with Qwen3.5 4B
+Q4_K, hybrid DFlash2 and five drafts, the cost estimate alone trimmed
+useful drafts. The candidate lost all six replay pairs, so Lily kept
+the default. Three alternating 100-token comparisons of cached startup
+and calibration off produced identical greedy tokens. Median decode
+throughput was within 1% on the 64-token synthetic prompt.
+
 ## Offline Vulkan GEMV calibration
 
 On Linux, a release unit-test binary can measure single-activation Q5_K
@@ -1423,7 +1502,7 @@ profile stores the measurements and a fingerprint of the GPU, Vulkan
 driver, pipeline cache UUID and compiled kernels. A context reads this
 file once and precomputes the choices. Unmeasured shapes, ties, invalid
 profiles, custom layouts, grouped dispatches and G16 retain their usual
-selection. Unset `LILY_GEMV_PROFILE` to disable all overrides.
+selection. Unset both `LILY_GEMV_PROFILE` and `LILY_CALIBRATION_DIR` to disable overrides.
 
 These timings select candidates for a device. Confirm a serving benefit
 separately with the [engine matrix](../tools/README.md#benchengine_matrixpy)

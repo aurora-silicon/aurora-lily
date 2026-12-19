@@ -1,9 +1,10 @@
-//! Row slicing for GGUF projections. Each model chooses the kernel before
-//! slicing so a verify tail keeps the same reduction as the full chunks.
+//! Planning for GGUF projections sharing an input. Select a reduction for
+//! the workload before grouping weights and slicing rows so a verify tail
+//! uses the same kernel family as decode.
 
 use anyhow::{Result, ensure};
 
-use super::glm53::{self, GemvLayout, QWeight};
+use super::glm53::{self, GemvLayout, GemvMode, QWeight};
 use crate::metal::{ComputePass, MetalContext};
 use crate::tensor::Tensor;
 
@@ -35,8 +36,9 @@ impl ProjectionRows {
     }
 
     /// The graph can substitute a specialized GEMV before falling back
-    /// here. Leave the output barrier to the consumer so independent
-    /// projection groups can share one level.
+    /// here. Mixed weights use one dispatch per compatible group for short
+    /// runs and share the prepared input for prompts. Leave the output
+    /// barrier to the consumer so independent projections share one level.
     pub fn project(
         self,
         ctx: &MetalContext,
@@ -44,9 +46,15 @@ impl ProjectionRows {
         sets: &[(&QWeight, &Tensor)],
         x: &Tensor,
         bf16: Option<&Tensor>,
+        mode: GemvMode,
     ) -> Result<()> {
         if self.len <= self.gemv_limit {
-            return gemv_sets_chunked(ctx, pass, sets, x, self.len);
+            return compatible_groups(sets, |group| {
+                for chunk in group.chunks(4) {
+                    mode.sets_chunked(ctx, pass, chunk, x, self.len)?;
+                }
+                Ok(())
+            });
         }
         for &(w, y) in sets {
             match bf16 {
@@ -58,6 +66,42 @@ impl ProjectionRows {
         }
         Ok(())
     }
+}
+
+/// Gather non-adjacent weights that share a decoder and input layout.
+/// The widest dispatch (Inkling BF16) binds eight outputs. The ordinary
+/// GEMV takes four. Borrow homogeneous sets directly and preserve the
+/// relative order of matching weights, including across a dispatch split.
+pub(crate) fn compatible_groups(
+    sets: &[(&QWeight, &Tensor)],
+    mut dispatch: impl FnMut(&[(&QWeight, &Tensor)]) -> Result<()>,
+) -> Result<()> {
+    ensure!(!sets.is_empty(), "projection of 0 sets");
+    let key = |w: &QWeight| (w.ty, w.cols, w.row_bytes);
+    for block in sets.chunks(8) {
+        let first = key(block[0].0);
+        if block[1..].iter().all(|(w, _)| key(w) == first) {
+            dispatch(block)?;
+            continue;
+        }
+        let mut used = [false; 8];
+        for (i, &pair) in block.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            let mut group = [pair; 8];
+            let mut n = 1;
+            for j in i + 1..block.len() {
+                if key(block[j].0) == key(pair.0) {
+                    used[j] = true;
+                    group[n] = block[j];
+                    n += 1;
+                }
+            }
+            dispatch(&group[..n])?;
+        }
+    }
+    Ok(())
 }
 
 /// Contiguous, disjoint slices, including a final partial chunk if needed.
@@ -76,10 +120,10 @@ pub(crate) fn gemv_sets_chunked(
     x: &Tensor,
     m: usize,
 ) -> Result<()> {
-    glm53::GemvMode::Standard.sets_chunked(ctx, pass, sets, x, m)
+    GemvMode::Standard.sets_chunked(ctx, pass, sets, x, m)
 }
 
-impl glm53::GemvMode {
+impl GemvMode {
     /// Keep the chosen reduction through the last short chunk.
     pub(crate) fn sets_chunked(
         self,

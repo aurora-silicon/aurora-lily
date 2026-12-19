@@ -638,7 +638,7 @@ impl Qwen36Model {
         // Dense targets amortize weight reads more cheaply than MoE targets.
         let cost =
             if self.cfg.is_moe() { VerifyCost::DEFAULT } else { VerifyCost::DENSE };
-        let gate = crate::dflash2::draft_gate_env().then_some(cost);
+        let gate = cost.gate(crate::dflash2::draft_gate_env(), self.dflash2.as_deref());
         Proposals::after_anchor(&scratch.mtp_io, &scratch.mtp_prob).stage(
             limit,
             gate,
@@ -841,6 +841,11 @@ impl crate::engine::Scheduling for Qwen36Model {
 }
 
 impl crate::engine::Speculation for Qwen36Model {
+    #[cfg(target_os = "linux")]
+    fn calibration_head(&mut self) -> Option<&mut crate::dflash2::DFlash2Weights> {
+        self.dflash2.as_deref_mut()
+    }
+
     /// Both dense and MoE checkpoints can draft via built-in MTP or DFlash/DFlash2.
     fn max_drafts(&self) -> usize {
         if self.has_drafter() { self.draft_depth } else { 0 }
@@ -1414,13 +1419,14 @@ impl LanguageModel for Qwen36Model {
             let pack = crate::dflash2::resolve_dflash2_pack(
                 model.memory_limit.is_some() && !ctx.matrix_units(),
             );
-            let df = crate::dflash2::DFlash2Weights::load_with_pack(
+            let mut df = crate::dflash2::DFlash2Weights::load_with_pack(
                 ctx, df_dir, &model.cfg, pack,
             )?;
             let load_hybrid_mtp =
                 model.memory_limit.is_none() && crate::dflash2::dflash2_hybrid_env();
             if load_hybrid_mtp && let Some(p) = model.find_mtp(path)? {
                 model.load_mtp(ctx, &p)?;
+                df.hybrid_path = Some(p.clone());
                 eprintln!("{arch}: MTP head from {} (hybrid fallback)", p.display());
             } else if std::env::var_os("LILY_NO_DRAFT_HEAD").is_none_or(|v| v == "0") {
                 let _ = model.build_draft_head(ctx);

@@ -1070,7 +1070,8 @@ impl Qwen4ExpModel {
         } else {
             VerifyCost::DEFAULT
         };
-        let gate = self.draft_gated_for(drafts, true).then_some(cost);
+        let gate = cost
+            .gate(self.draft_gated_for(drafts, true), self.weights.dflash2.as_deref());
         Proposals::new(&sp.draft_tokens, &sp.draft_probs).read(drafts, gate)
     }
 

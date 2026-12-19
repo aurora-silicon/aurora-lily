@@ -22,8 +22,8 @@ Exercise escaped user text, stops, streaming and tool results separately.
 | Operation | Starting point | Check before sharing |
 |---|---|---|
 | Mapped GGUF weights | `gguf::Mapped` | Block type, row stride, padded and real vocabulary |
-| Short projections | `kernels::projection::gemv_sets_chunked` | Input type, compatible weights, maximum rows per dispatch |
-| Long prompt projections | `glimmer::graph` | Matrix unit availability, conversion scratch and fallback |
+| Short projections | `kernels::projection::ProjectionRows` | Input type, reduction for the workload, maximum rows per dispatch |
+| Long prompt projections | `ProjectionRows::prepare` | Matrix unit availability, conversion scratch and fallback |
 | Gated grouped-query attention | `kernels::inkling2::glimmer_attention` | Head width, grouping, attention sink, relative bias and cache layout |
 | Expert routing | `kernels::grouped_moe` and `experts::expert_cache` | Routed rows, expert residency and memory limits |
 | Prefix persistence | `engine::PrefixVisitor` and `glimmer::cache` | Segment order, ring wrap, restore into a shorter prefix |
@@ -79,8 +79,20 @@ state must be restored after a rejection.
 Use `engine::rows::Layout` to pass one sequence or independent sessions
 through the same graph. Run projections and the output head on all rows.
 Use `ProjectionRows::prepare` once per shared input and `project` for
-each group of weights. Keep specialized kernels and barrier placement
-in the graph.
+each group of independent outputs. Choose the `GemvMode` for the workload
+at load or graph selection time. Keep it fixed through decode, verification
+and short tails. For example, Glimmer selects `WideVerify` when DFlash2 is
+loaded. During short runs the planner gathers matching weight types,
+column counts and row strides into dispatches of up to four outputs.
+During prefill the GEMMs can share one BF16 conversion. Keep the output
+barrier in the graph after the last independent dispatch.
+
+Use `compatible_groups` directly for wider specialized kernels such as
+Inkling's eight-output BF16 projection. Keep fused kernels with their own
+input layouts (Gemma's quantized activations, Qwen's K-split GEMVs)
+ahead of the general path. Checkpoint validation must still require equal
+types for weights read together by an indivisible kernel such as routed
+expert gate/up.
 
 Use `layout.runs()` at each operation that reads or changes session state.
 Pass the run's state, `run.packed(tensor, width)` and the explicit run

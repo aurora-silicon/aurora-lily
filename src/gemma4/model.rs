@@ -18,7 +18,7 @@ use crate::gguf::Gguf;
 use crate::gguf::Mapped;
 use crate::kernels::gemma4::{self as g4, AttnShape};
 use crate::kernels::glm53::{self as k, QWeight};
-use crate::kernels::projection::{gemv_chunks, row_chunks};
+use crate::kernels::projection::{ProjectionRows, gemv_chunks, row_chunks};
 use crate::kernels::sample::{SamplerScratch, SamplingParams};
 use crate::metal::{Buffer, ComputePass, MetalContext};
 use crate::tensor::{DType, Tensor};
@@ -1109,31 +1109,12 @@ impl Gemma4Model {
         m: usize,
         pre: bool,
     ) -> Result<()> {
-        if m > sc.verify_rows {
-            // The input once as bfloat for the weights the bfloat-input
-            // GEMM takes (the same products as the f32-input one, which
-            // rounds X in every column tile): UD-IQ2_M's 4K prompt
-            // 2115 -> 2378 tok/s, 2026-11-15.
-            let cols = sets[0].0.cols;
-            let bx = ctx.matrix_units()
-                && sets.iter().all(|(w, _)| w.cols == cols && k::gemm_bx_takes(w));
-            if bx {
-                k::to_bf16(ctx, pass, x, &sc.xb, m * cols)?;
-                pass.memory_barrier()?;
-            }
-            for &(w, y) in sets {
-                if bx {
-                    k::gemm_bx(ctx, pass, w, &sc.xb, y, m)?;
-                } else {
-                    k::gemm(ctx, pass, w, x, y, m)?;
-                }
-            }
-            return Ok(());
-        }
+        let policy = ProjectionRows { len: m, gemv_limit: sc.verify_rows };
         // Q5_K projections over int8 activations (chunked to GEMV_MAX_ROWS_WIDE = 8
         // per dispatch for wide verify passes so every row matches m = 1 bit-exact).
         let cols = sets[0].0.cols;
-        if self.q8x
+        if m <= sc.verify_rows
+            && self.q8x
             && cols.is_multiple_of(256)
             && cols >= 1024
             && cols <= sc.q8_width
@@ -1160,21 +1141,17 @@ impl Gemma4Model {
                 },
             );
         }
-        let mut left: Vec<(&QWeight, &Tensor)> = sets.to_vec();
-        while let Some(&(w0, _)) = left.first() {
-            let (same, rest): (Vec<_>, Vec<_>) = left.iter().partition(|(w, _)| {
-                w.ty == w0.ty && w.cols == w0.cols && w.row_bytes == w0.row_bytes
-            });
-            let limit = k::gemv_max_rows(w0.ty);
-            gemv_chunks(&same, x, m, limit, |outputs, xv, _, rows| {
-                for group in outputs.chunks(4) {
-                    k::gemv_sets(ctx, pass, group, xv, rows)?;
-                }
-                Ok(())
-            })?;
-            left = rest;
-        }
-        Ok(())
+        // Preserve the all-or-none prompt conversion. The bfloat-input
+        // GEMMs give the same products as rounding X in every column tile:
+        // UD-IQ2_M 4K prefill 2115 -> 2378 tok/s, 2026-11-15.
+        let xb = if m > sc.verify_rows
+            && sets.iter().all(|(w, _)| w.cols == cols && k::gemm_bx_takes(w))
+        {
+            policy.prepare(ctx, pass, x, cols, &sc.xb)?
+        } else {
+            None
+        };
+        policy.project(ctx, pass, sets, x, xb, k::GemvMode::Standard)
     }
 
     /// Feeds `tokens` (at most the scratch's rows) at the state's position,
@@ -1510,10 +1487,9 @@ impl Gemma4Model {
         // A non-causal image span must populate all keys before any query.
         // Ordinary causal prompts store and attend one ring-safe turn at
         // a time. Each independent request gets its own source layer.
-        let turn = if m > sc.verify_rows { ATTN_ROWS } else { m };
-        for (run, within) in layout.chunks(turn) {
-            let c = &run.state.layers[kv_il];
-            let a = AttnShape {
+        let shape = |row| {
+            let c = &layout.state_at(row).layers[kv_il];
+            AttnShape {
                 head_dim: d,
                 heads: cfg.n_head,
                 kv_heads: cfg.n_head_kv[il],
@@ -1523,13 +1499,18 @@ impl Gemma4Model {
                 v_cache: &c.v,
                 k_rot: cfg.k_rot[il],
                 k_norm,
-            };
+            }
+        };
+        let sessions = matches!(layout, Layout::Sessions(_));
+        let turn = if m > sc.verify_rows { ATTN_ROWS } else { m };
+        for (run, within) in layout.chunks(turn) {
+            let a = shape(run.offset);
+            let c = &run.state.layers[kv_il];
             let layer_k_max = if c.swa { non_causal_k_max } else { 0 };
             let pos = run.state.pos + within;
             let off = run.offset;
             let n = run.len;
             let qo = sc.qo.view(off * qw, &[n * qw])?;
-            let heads = sc.heads.view(off * qw, &[n * qw])?;
             if cfg.has_kv(il) {
                 if layer_k_max == 0 || within == 0 {
                     let count = if layer_k_max == 0 { n } else { m };
@@ -1558,13 +1539,14 @@ impl Gemma4Model {
                         cfg.rope_base_of(il),
                         eps,
                     )?;
-                    pass.memory_barrier()?;
+                    if !sessions {
+                        pass.memory_barrier()?;
+                    }
                 }
             } else if within == 0 {
                 // Shared KV layers only rotate queries. A prompt can rotate
                 // all of them in a single dispatch before the attention turns.
-                let count =
-                    if matches!(layout, Layout::Sequence { .. }) { m } else { 1 };
+                let count = if sessions { 1 } else { m };
                 g4::qkv_queries_batch(
                     ctx,
                     pass,
@@ -1578,7 +1560,9 @@ impl Gemma4Model {
                     cfg.rope_base_of(il),
                     eps,
                 )?;
-                pass.memory_barrier()?;
+                if !sessions {
+                    pass.memory_barrier()?;
+                }
             }
             ensure!(
                 n > sc.verify_rows
@@ -1586,19 +1570,10 @@ impl Gemma4Model {
                 "attention past the scratch's {} chunks",
                 sc.chunks
             );
-            // The output projection consumes packed Q8 codes and block
-            // scales, even when attention produced them one row at a time.
-            let codes;
-            let scales;
-            let q8_out = if let Some((x, ds)) = q8
-                && off != 0
-            {
-                codes = x.view(off * qw, &[n * qw])?;
-                scales = ds.view(off * qw / 16, &[n * qw / 16])?;
-                Some((&codes, &scales))
-            } else {
-                q8
-            };
+            if sessions {
+                continue;
+            }
+            let heads = sc.heads.view(off * qw, &[n * qw])?;
             g4::attention_q8x_kmax(
                 ctx,
                 pass,
@@ -1609,8 +1584,23 @@ impl Gemma4Model {
                 pos,
                 n,
                 sc.verify_rows,
-                q8_out,
+                q8,
                 layer_k_max,
+            )?;
+            pass.memory_barrier()?;
+        }
+        if sessions {
+            // Every row wrote a separate cache and query. No session can
+            // consume another's K/V, so one barrier covers all the stores.
+            pass.memory_barrier()?;
+            g4::attention_sessions(
+                ctx,
+                pass,
+                (0..m).map(|i| (shape(i), layout.state_at(i).pos)),
+                &sc.qo,
+                &sc.partial,
+                &sc.heads,
+                q8,
             )?;
             pass.memory_barrier()?;
         }

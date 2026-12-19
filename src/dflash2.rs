@@ -1051,6 +1051,10 @@ pub struct DFlash2SelectorWeights {
 
 /// Full DFlash / DFlash2 draft model weights resident on the GPU.
 pub struct DFlash2Weights {
+    /// Startup calibration belongs to this target and assistant pair.
+    pub(crate) verify_cost: Option<VerifyCost>,
+    /// A hybrid rollback also updates the selected fallback head.
+    pub(crate) hybrid_path: Option<std::path::PathBuf>,
     pub config: DFlash2Config,
     /// `[H, K * H]` feature fusion projection.
     pub fc: LinearWeights,
@@ -1445,6 +1449,8 @@ impl DFlash2Weights {
 
         Ok(Self {
             config: cfg,
+            verify_cost: None,
+            hybrid_path: None,
             fc,
             hidden_norm,
             layers,

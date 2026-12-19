@@ -3760,6 +3760,24 @@ impl MetalContext {
         unsafe { self.dev.import_host(ptr, len, None) }
     }
 
+    /// Unlike a stand-alone GEMV profile, a measured model step depends on
+    /// the whole built-in shader bundle and enabled matrix capabilities.
+    pub(crate) fn calibration_fingerprint(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        for (name, bytes) in KERNELS {
+            name.hash(&mut hash);
+            bytes.hash(&mut hash);
+        }
+        (self.g16(), self.matrix_units(), self.matrix16_int8()).hash(&mut hash);
+        format!(
+            "{}-{}-{:016x}",
+            env!("CARGO_PKG_VERSION"),
+            self.gemv_fingerprint(),
+            hash.finish()
+        )
+    }
+
     /// Bind measurements to both the device and the exact shader binaries.
     pub(crate) fn gemv_fingerprint(&self) -> String {
         use std::hash::{Hash, Hasher};

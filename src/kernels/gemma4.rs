@@ -375,8 +375,95 @@ pub fn attention_q8x_kmax(
     q8: Option<(&Tensor, &Tensor)>,
     k_max: usize,
 ) -> Result<()> {
-    check_f32(&[q, partial, heads])?;
     ensure!(q8.is_none() || m <= small_rows, "int8 heads of a prompt run");
+    let chunks =
+        attention_split(ctx, pass, a, q, partial, heads, pos0, m, small_rows, k_max)?;
+    if chunks == 0 {
+        return Ok(());
+    }
+    pass.memory_barrier()?;
+    attention_combine(ctx, pass, partial, heads, a.heads, a.head_dim, chunks, m, q8)
+}
+
+/// At decode each request reads its own caches into a disjoint piece of
+/// the partial buffer. Adjacent requests with the same number of chunks
+/// can share one combine dispatch, even when their cache lengths differ.
+pub(crate) fn attention_sessions<'a>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    runs: impl Iterator<Item = (AttnShape<'a>, usize)> + Clone,
+    q: &Tensor,
+    partial: &Tensor,
+    heads: &Tensor,
+    q8: Option<(&Tensor, &Tensor)>,
+) -> Result<()> {
+    let mut used = 0;
+    let mut off = 0;
+    for (a, pos) in runs.clone() {
+        let width = a.heads * a.head_dim;
+        let q = q.view(off, &[width])?;
+        let len = attn_partial_len(1, a.heads, a.head_dim, attn_chunks(&a, pos, 1));
+        let part = partial.view(used, &[len])?;
+        attention_split(ctx, pass, &a, &q, &part, heads, pos, 1, 1, 0)?;
+        used += len;
+        off += width;
+    }
+    pass.memory_barrier()?;
+    let mut runs = runs.peekable();
+    let mut used = 0;
+    let mut off = 0;
+    while let Some((a, pos)) = runs.next() {
+        let chunks = attn_chunks(&a, pos, 1);
+        let mut n = 1;
+        while runs
+            .next_if(|(other, pos)| {
+                other.heads == a.heads
+                    && other.head_dim == a.head_dim
+                    && attn_chunks(other, *pos, 1) == chunks
+            })
+            .is_some()
+        {
+            n += 1;
+        }
+        let len = attn_partial_len(n, a.heads, a.head_dim, chunks);
+        let part = partial.view(used, &[len])?;
+        let width = n * a.heads * a.head_dim;
+        let out = heads.view(off, &[width])?;
+        let codes;
+        let scales;
+        let quant = if let Some((x, ds)) = q8
+            && off != 0
+        {
+            codes = x.view(off, &[width])?;
+            scales = ds.view(off / 16, &[width / 16])?;
+            Some((&codes, &scales))
+        } else {
+            q8
+        };
+        attention_combine(
+            ctx, pass, &part, &out, a.heads, a.head_dim, chunks, n, quant,
+        )?;
+        used += len;
+        off += width;
+    }
+    Ok(())
+}
+
+/// Returns zero when prompt attention wrote the final output directly.
+#[allow(clippy::too_many_arguments)]
+fn attention_split(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &AttnShape<'_>,
+    q: &Tensor,
+    partial: &Tensor,
+    heads: &Tensor,
+    pos0: usize,
+    m: usize,
+    small_rows: usize,
+    k_max: usize,
+) -> Result<usize> {
+    check_f32(&[q, partial, heads])?;
     a.check_caches()?;
     let d = a.head_dim;
     ensure!(
@@ -417,7 +504,7 @@ pub fn attention_q8x_kmax(
             )
         };
         let pipeline = ctx.pipeline(a.name(names)?, SOURCE, MslVersion::V3_1)?;
-        return pass.dispatch_at(
+        pass.dispatch_at(
             &pipeline,
             &[
                 q.binding(),
@@ -437,16 +524,9 @@ pub fn attention_q8x_kmax(
                 &u32_bytes(k_max),
             ],
             grid,
-        );
+        )?;
+        return Ok(0);
     }
-    let common = [
-        u32_bytes(d),
-        u32_bytes(a.heads),
-        u32_bytes(a.kv_heads),
-        u32_bytes(pos0),
-        u32_bytes(a.ring),
-        u32_bytes(a.window),
-    ];
     let chunks = attn_chunks_kmax(a, pos0, m, k_max);
     // gemma4_attn_combine holds a row's chunk weights in threadgroup memory.
     ensure!(chunks <= 1024, "attention over {chunks} chunks");
@@ -460,12 +540,17 @@ pub fn attention_q8x_kmax(
         SOURCE,
         MslVersion::V3_1,
     )?;
-    let (cb, kr, km) = (u32_bytes(chunks), u32_bytes(a.k_rot), u32_bytes(k_max));
-    let params: Vec<&[u8]> = common
-        .iter()
-        .map(|b| b.as_slice())
-        .chain([cb.as_slice(), kr.as_slice(), km.as_slice()])
-        .collect();
+    let params = [
+        u32_bytes(d),
+        u32_bytes(a.heads),
+        u32_bytes(a.kv_heads),
+        u32_bytes(pos0),
+        u32_bytes(a.ring),
+        u32_bytes(a.window),
+        u32_bytes(chunks),
+        u32_bytes(a.k_rot),
+        u32_bytes(k_max),
+    ];
     pass.dispatch_at(
         &pipeline,
         &[
@@ -475,18 +560,32 @@ pub fn attention_q8x_kmax(
             partial.binding(),
             a.k_norm.binding(),
         ],
-        &params,
+        &params.each_ref().map(|x| x.as_slice()),
         Grid::Threadgroups {
             groups: (chunks, a.heads / 2, m),
             threadgroup: (256, 1, 1),
         },
     )?;
-    pass.memory_barrier()?;
+    Ok(chunks)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attention_combine(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    partial: &Tensor,
+    heads: &Tensor,
+    n_heads: usize,
+    d: usize,
+    chunks: usize,
+    m: usize,
+    q8: Option<(&Tensor, &Tensor)>,
+) -> Result<()> {
     let mut bindings = vec![partial.binding(), heads.binding()];
     let name = q8_variant(
         q8,
         m,
-        a.heads * d,
+        n_heads * d,
         &mut bindings,
         "gemma4_attn_combine",
         "gemma4_attn_combine_q8x",
@@ -495,8 +594,8 @@ pub fn attention_q8x_kmax(
     pass.dispatch_at(
         &combine,
         &bindings,
-        &[&u32_bytes(d), &u32_bytes(a.heads), &u32_bytes(chunks)],
-        Grid::Threadgroups { groups: (a.heads, m, 1), threadgroup: (256, 1, 1) },
+        &[&u32_bytes(d), &u32_bytes(n_heads), &u32_bytes(chunks)],
+        Grid::Threadgroups { groups: (n_heads, m, 1), threadgroup: (256, 1, 1) },
     )
 }
 

@@ -17,7 +17,7 @@ use crate::gguf::Mapped;
 use crate::gguf::{GgmlType, Gguf};
 use crate::kernels::deepseek4::{self as d, CompRows, CompressorGpu, HeadOp};
 use crate::kernels::glm53::{self as k, GemvLayout, QWeight};
-use crate::kernels::projection::{gemv_chunks, gemv_with_chunked, row_chunks};
+use crate::kernels::projection::{gemv_with_chunked, row_chunks};
 use crate::kernels::sample::DraftDists;
 use crate::metal::{Buffer, ComputePass, MetalContext};
 use crate::tensor::{DType, Tensor};
@@ -1046,10 +1046,7 @@ impl Ds4Model {
         }
         // Keep the two-weight-row Q8_0 kernel for 1024-wide q_b in every
         // chunk, including the final partial one.
-        let limit = k::gemv_max_rows(sets[0].0.ty);
-        gemv_chunks(sets, x, m, limit, |group, xv, _, rows| {
-            k::gemv_sets_r2(ctx, pass, group, xv, rows)
-        })
+        k::GemvMode::R2.sets_chunked(ctx, pass, sets, x, m)
     }
 
     /// HC pre of a sublayer: the control projection of the normalized

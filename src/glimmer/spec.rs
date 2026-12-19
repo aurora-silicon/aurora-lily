@@ -42,6 +42,11 @@ pub(super) struct Verification {
 }
 
 impl Speculation for Glimmer {
+    #[cfg(target_os = "linux")]
+    fn calibration_head(&mut self) -> Option<&mut crate::dflash2::DFlash2Weights> {
+        self.draft.as_mut()
+    }
+
     fn default_mtp_drafts(&self, _ctx: &MetalContext) -> usize {
         // The assistant always runs all 16 rows. Match the benchmark's
         // parallel draft default and trim low-confidence verifier rows.
@@ -209,7 +214,7 @@ impl Speculation for Glimmer {
 
 impl Glimmer {
     fn collect_assistant(&self, sc: &mut Scratch, n: usize) -> Result<Vec<u32>> {
-        let gate = self.draft_gate.then_some(VerifyCost::DEFAULT);
+        let gate = VerifyCost::DEFAULT.gate(self.draft_gate, self.draft.as_ref());
         Proposals::new(&sc.proposals, &sc.probs).stage(n, gate, &mut sc.staged)
     }
 

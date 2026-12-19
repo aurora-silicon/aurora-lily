@@ -45,7 +45,7 @@
 use anyhow::{Result, anyhow, bail, ensure};
 use half::f16;
 
-use crate::ane::{DRM_ANE_CHIP_H16, DRM_ANE_CHIP_H17};
+use crate::ane::{DRM_ANE_CHIP_H16, DRM_ANE_CHIP_H17, DRM_ANE_H16_SURFACES_MAX};
 
 /// Container, alignment, and task-stream bounds enforced by the Linux `accel/ane`
 /// ABI v3 validator (`aurora-silicon/linux`: `drivers/accel/ane/ane_h16_hwx.c`,
@@ -1714,6 +1714,7 @@ fn lower_linear_task_fp16(
     kern_base_off: usize,
     out_off: usize,
     wait_ne5: bool,
+    [input_bar, output_bar, kernel_bar]: [u8; 3],
 ) -> Result<TaskDesc> {
     let is_first = task_id == 0;
     let is_last = task_id + 1 == total_tasks;
@@ -1855,17 +1856,17 @@ fn lower_linear_task_fp16(
     let bar_writes = vec![
         BarRegWrite {
             base_byte_addr: REG_KERNEL_BASE_LO,
-            bar_slot: BAR_SLOT_KERNEL,
+            bar_slot: kernel_bar,
             values: vec![u32_checked(kern_base_off, "kernelBaseLo")?, 0],
         },
         BarRegWrite {
             base_byte_addr: REG_SRC1_BASE_LO,
-            bar_slot: BAR_SLOT_INPUT,
+            bar_slot: input_bar,
             values: vec![0, 0],
         },
         BarRegWrite {
             base_byte_addr: REG_RES_BASE_LO,
-            bar_slot: BAR_SLOT_OUTPUT,
+            bar_slot: output_bar,
             values: vec![u32_checked(out_off, "resBaseLo")?, 0],
         },
         BarRegWrite {
@@ -2092,8 +2093,8 @@ fn lower_linear_task_quant(
 // ---------------------------------------------------------------------------
 
 struct SurfaceSpec {
-    short_name: &'static str,
-    symbol_name: &'static str,
+    short_name: String,
+    symbol_name: String,
     direction: u32,
     channels: u32,
     height: u32,
@@ -2107,8 +2108,8 @@ struct SurfaceSpec {
 
 fn make_fp16_surface(
     target: AneTarget,
-    short_name: &'static str,
-    symbol_name: &'static str,
+    short_name: &str,
+    symbol_name: &str,
     direction: u32,
     channels: usize,
     height: usize,
@@ -2121,16 +2122,16 @@ fn make_fp16_surface(
     let batch_stride = channels
         .checked_mul(plane_stride)
         .ok_or_else(|| anyhow!("surface batchStride overflow"))?;
-    let alloc = align_up(batch_stride, PAGE_SIZE);
     ensure!(
-        alloc > 0 && alloc <= MAX_SEGMENT_VM_BYTES,
-        "surface '{short_name}' allocation {alloc} exceeds 256 MiB"
+        (1..=MAX_SEGMENT_VM_BYTES).contains(&batch_stride),
+        "surface '{short_name}' span {batch_stride} outside 1..=256 MiB"
     );
+    let alloc = align_up(batch_stride, PAGE_SIZE);
     let sect_size =
         if target.profile().fvmlib_use_span_size { batch_stride } else { alloc };
     Ok(SurfaceSpec {
-        short_name,
-        symbol_name,
+        short_name: short_name.to_owned(),
+        symbol_name: symbol_name.to_owned(),
         direction,
         channels: u32_checked(channels, "surface channels")?,
         height: u32_checked(height, "surface height")?,
@@ -2273,7 +2274,7 @@ fn build_program_descriptor(
     text_addr: u64,
     const_addr: u64,
     scratch_addr: Option<u64>,
-    surface_addrs: &[u64; 2],
+    surface_addrs: &[u64],
     kernel_addr: u64,
     text_words: u32,
     task_count: u32,
@@ -2296,10 +2297,10 @@ fn build_program_descriptor(
         put_u64(&mut buf, 0x40, sc_addr);
     }
 
-    // BAR slots 6, 7, 8 at +0x70, +0x80, +0x90
-    put_u64(&mut buf, BAR_TABLE_OFFSET_SLOT6, surface_addrs[0]);
-    put_u64(&mut buf, BAR_TABLE_OFFSET_SLOT6 + 16, surface_addrs[1]);
-    put_u64(&mut buf, BAR_TABLE_OFFSET_SLOT6 + 32, kernel_addr);
+    // Surface BARs start at 6 in descriptor order. The kernel follows them.
+    for (i, addr) in surface_addrs.iter().copied().chain([kernel_addr]).enumerate() {
+        put_u64(&mut buf, BAR_TABLE_OFFSET_SLOT6 + 16 * i, addr);
+    }
 
     put_u64(&mut buf, 0x810, text_addr);
     put_u32(&mut buf, 0x820, 4);
@@ -2357,7 +2358,7 @@ fn build_ident_command(ident: &str) -> Result<Vec<u8>> {
 
 fn emit_hwx(
     target: AneTarget,
-    surfaces: &[SurfaceSpec; 2],
+    surfaces: &[SurfaceSpec],
     kernel_bytes: &[u8],
     scratch_bytes: Option<usize>,
     tasks: &[TaskDesc],
@@ -2366,6 +2367,10 @@ fn emit_hwx(
         !kernel_bytes.is_empty() && kernel_bytes.len() <= MAX_SEGMENT_VM_BYTES,
         "kernel size {} outside 1..=256 MiB",
         kernel_bytes.len()
+    );
+    ensure!(
+        (2..=DRM_ANE_H16_SURFACES_MAX).contains(&surfaces.len()),
+        "invalid HWX surface count"
     );
     let scratch_plan = match scratch_bytes {
         None | Some(0) => None,
@@ -2384,7 +2389,7 @@ fn emit_hwx(
     };
     let enc_text = encode_tasks(target, tasks)?;
 
-    // VM layout: __PAGEZERO (0..0x4000), __DATA?, __TEXT, __KERN_0, __FVMLIB x, __FVMLIB y.
+    // VM layout: __PAGEZERO (0..0x4000), __DATA?, __TEXT, __KERN_0, __FVMLIB per surface.
     let mut vm_cursor = PAGE_SIZE as u64;
     let mut next_ordinal = 1u32;
     let mut scratch_vm_addr = None;
@@ -2412,13 +2417,14 @@ fn emit_hwx(
     vm_cursor += kern_vm_size as u64;
     next_ordinal += 1;
 
-    let in_vm_addr = vm_cursor;
-    vm_cursor += surfaces[0].alloc_size;
-    let out_vm_addr = vm_cursor;
-    let surf_vm_addrs = [in_vm_addr, out_vm_addr];
-    let surf_ordinals = [next_ordinal as u8, (next_ordinal + 1) as u8];
-
-    let total_surf_vm = (surfaces[0].alloc_size + surfaces[1].alloc_size) as usize;
+    let mut surf_vm_addrs = Vec::with_capacity(surfaces.len());
+    let first_surface = next_ordinal as u8;
+    let mut total_surf_vm = 0usize;
+    for surface in surfaces {
+        surf_vm_addrs.push(vm_cursor);
+        vm_cursor += surface.alloc_size;
+        total_surf_vm += surface.alloc_size as usize;
+    }
     let non_guard_vm = scratch_vm_size + text_vm_size + kern_vm_size + total_surf_vm;
     ensure!(
         non_guard_vm <= MAX_NON_GUARD_VM_BYTES,
@@ -2438,35 +2444,29 @@ fn emit_hwx(
         work_hint,
         scratch_plan.map(|(_, _, u)| u),
     );
-    let buf_refs = [
-        build_buffer_ref(surf_vm_addrs[0], surfaces[0].short_name)?,
-        build_buffer_ref(surf_vm_addrs[1], surfaces[1].short_name)?,
-    ];
-    let tensor_descs = [
-        build_tensor_descriptor(&surfaces[0])?,
-        build_tensor_descriptor(&surfaces[1])?,
-    ];
+    let mut buf_refs = Vec::with_capacity(surfaces.len());
+    let mut tensor_descs = Vec::with_capacity(surfaces.len());
+    for (addr, surf) in surf_vm_addrs.iter().zip(surfaces) {
+        buf_refs.push(build_buffer_ref(*addr, &surf.short_name)?);
+        tensor_descs.push(build_tensor_descriptor(surf)?);
+    }
     let ident_cmd = build_ident_command("lily")?;
 
-    // Segments: __PAGEZERO (0 sects), __DATA? (1), __TEXT (2), __KERN_0 (1), __FVMLIB x (1), __FVMLIB y (1)
+    // Segments: __PAGEZERO (0 sects), __DATA? (1), __TEXT (2), __KERN_0 (1), __FVMLIB (1 each)
     let has_scratch = scratch_plan.is_some();
     let seg_cmd_bytes = 72
         + if has_scratch { 72 + 80 } else { 0 }
         + (72 + 2 * 80)
         + (72 + 80)
-        + 2 * (72 + 80);
-    let symtab_cmd_bytes = 24;
+        + surfaces.len() * (72 + 80);
     let sizeofcmds = seg_cmd_bytes
-        + symtab_cmd_bytes
-        + buf_refs[0].len()
-        + buf_refs[1].len()
-        + tensor_descs[0].len()
-        + tensor_descs[1].len()
+        + 24
+        + buf_refs.iter().map(Vec::len).sum::<usize>()
+        + tensor_descs.iter().map(Vec::len).sum::<usize>()
         + prog_desc.len()
         + ident_cmd.len();
-    let seg_count: u32 = 5 + u32::from(has_scratch);
-    let ncmds: u32 = seg_count + 1 + 2 + 2 + 1 + 1;
-
+    // Each surface adds a segment, a buffer reference and a tensor descriptor.
+    let ncmds = 6 + u32::from(has_scratch) + 3 * surfaces.len() as u32;
     let header_end = 32 + sizeofcmds;
     let text_file_off = align_up(header_end, PAGE_SIZE);
     let text_file_end = text_file_off + text_file_size;
@@ -2477,14 +2477,14 @@ fn emit_hwx(
     let after_rel = rel_base + enc_text.reloc_offsets.len() * 8;
 
     let mut strtab = vec![0u8];
-    let mut sym_entries = Vec::with_capacity(2 * 16);
-    for i in 0..2 {
+    let mut sym_entries = Vec::with_capacity(surfaces.len() * 16);
+    for i in 0..surfaces.len() {
         let strx = u32_checked(strtab.len(), "strx")?;
         strtab.extend_from_slice(surfaces[i].short_name.as_bytes());
         strtab.push(0);
         push_u32(&mut sym_entries, strx);
         sym_entries.push(0x0f);
-        sym_entries.push(surf_ordinals[i]);
+        sym_entries.push(first_surface + i as u8);
         sym_entries.extend_from_slice(&0u16.to_le_bytes());
         push_u64(&mut sym_entries, surf_vm_addrs[i]);
     }
@@ -2592,7 +2592,7 @@ fn emit_hwx(
     )?;
 
     // 4. __FVMLIB surfaces
-    for i in 0..2 {
+    for i in 0..surfaces.len() {
         let s = &surfaces[i];
         let (sect_name, sect_flags) =
             if s.direction == 1 { ("__const", 0x21) } else { ("__data", 0x23) };
@@ -2625,7 +2625,7 @@ fn emit_hwx(
     push_u32(&mut out, LC_SYMTAB);
     push_u32(&mut out, 24);
     push_u32(&mut out, u32_checked(symoff, "symoff")?);
-    push_u32(&mut out, 2);
+    push_u32(&mut out, surfaces.len() as u32);
     push_u32(&mut out, u32_checked(stroff, "stroff")?);
     push_u32(&mut out, u32_checked(strtab.len(), "strsize")?);
 
@@ -2681,37 +2681,101 @@ pub fn compile_linear_fp16(
     weights_f16: &[u16],
     bias_f16: Option<&[u16]>,
 ) -> Result<CompiledLinear> {
+    let projection =
+        Fp16Projection { input: 0, channels: n, weights: weights_f16, bias: bias_f16 };
+    compile_fp16_projections(target_chip, m, &[k], &[projection])
+}
+
+/// Each output selects one input. Several projections can read a surface
+/// without repacking the same activation or launching separate programs.
+pub(crate) struct Fp16Projection<'a> {
+    pub input: usize,
+    pub channels: usize,
+    pub weights: &'a [u16],
+    pub bias: Option<&'a [u16]>,
+}
+
+/// Inputs precede outputs in HWX order. K and N report aggregate channels
+/// across each direction. All slices share a single task and hazard sequence.
+pub(crate) fn compile_fp16_projections(
+    target_chip: u32,
+    m: usize,
+    inputs: &[usize],
+    outputs: &[Fp16Projection<'_>],
+) -> Result<CompiledLinear> {
     let target = AneTarget::from_chip_family(target_chip)?;
-    let full = Conv1x1Shape { h: 1, w: m, cin: k, cout: n };
-    validate_conv1x1_shape(full)?;
-    let expected_w = n.checked_mul(k).ok_or_else(|| anyhow!("N*K overflow"))?;
+    let count = inputs.len() + outputs.len();
     ensure!(
-        weights_f16.len() == expected_w,
-        "weights_f16 len {} != N*K ({expected_w})",
-        weights_f16.len()
+        !inputs.is_empty() && !outputs.is_empty() && count <= DRM_ANE_H16_SURFACES_MAX,
+        "invalid FP16 projection surface counts"
     );
-    if let Some(b) = bias_f16 {
-        ensure!(b.len() == n, "bias_f16 len {} != N ({n})", b.len());
+    ensure!((1..=65535).contains(&m), "invalid M/W={m}");
+    let mut surfaces = Vec::with_capacity(count);
+    for (i, &k) in inputs.iter().enumerate() {
+        let name = if i == 0 { "x".to_owned() } else { format!("x{i}") };
+        ensure!(outputs.iter().any(|p| p.input == i), "unused input {i}");
+        surfaces.push(make_fp16_surface(
+            target,
+            &name,
+            &format!("input_{name}"),
+            1,
+            k,
+            1,
+            m,
+        )?);
+    }
+    let mut tasks = Vec::new();
+    for (i, p) in outputs.iter().enumerate() {
+        let k =
+            *inputs.get(p.input).ok_or_else(|| anyhow!("invalid input {}", p.input))?;
+        let n = p.channels;
+        let expected_w = n.checked_mul(k).ok_or_else(|| anyhow!("N*K overflow"))?;
+        ensure!(
+            p.weights.len() == expected_w,
+            "weights_f16 len {} != N*K ({expected_w})",
+            p.weights.len()
+        );
+        if let Some(b) = p.bias {
+            ensure!(b.len() == n, "bias_f16 len {} != N ({n})", b.len());
+        }
+        let name = if i == 0 { "y".to_owned() } else { format!("y{i}") };
+        surfaces.push(make_fp16_surface(
+            target,
+            &name,
+            &format!("output_{name}"),
+            2,
+            n,
+            1,
+            m,
+        )?);
+        let slices =
+            choose_output_slices(target, 1, m, k, n, |dc| ChunkSizing::Fp16 {
+                bias_in_kernel: p.bias.is_some() && dc > 1,
+                extra_lut_bytes: 0,
+            })?;
+        ensure!(
+            tasks.len() + slices.len() <= MAX_SPLIT_TASKS,
+            "too many FP16 projection tasks"
+        );
+        let mut c0 = 0;
+        for dc in slices {
+            tasks.push((i, c0, dc));
+            c0 += dc;
+        }
     }
 
-    let has_bias = bias_f16.is_some();
-    let slices = choose_output_slices(target, 1, m, k, n, |dc| ChunkSizing::Fp16 {
-        bias_in_kernel: has_bias && dc > 1,
-        extra_lut_bytes: 0,
-    })?;
-
     let out_plane_stride = surface_row_stride(m);
-    let mut packed_slices = Vec::with_capacity(slices.len());
-    let mut task_descs = Vec::with_capacity(slices.len());
+    let mut task_descs = Vec::with_capacity(tasks.len());
     let mut peak_l2 = 0usize;
     let mut all_direct = true;
-    let mut total_kern_bytes = 0usize;
-    let mut c0 = 0usize;
-
-    for (i, &dc) in slices.iter().enumerate() {
+    let mut kern_buf = Vec::new();
+    for (i, &(output, c0, dc)) in tasks.iter().enumerate() {
+        let p = &outputs[output];
+        let k = inputs[p.input];
         let sh_i = Conv1x1Shape { h: 1, w: m, cin: k, cout: dc };
-        let w_slice = &weights_f16[c0 * k..(c0 + dc) * k];
-        let b_slice = bias_f16.map(|b| &b[c0..c0 + dc]);
+        let w_slice = &p.weights[c0 * k..(c0 + dc) * k];
+        let b_slice = p.bias.map(|b| &b[c0..c0 + dc]);
+        let has_bias = p.bias.is_some();
         let sizing = ChunkSizing::Fp16 {
             bias_in_kernel: has_bias && dc > 1,
             extra_lut_bytes: 0,
@@ -2719,8 +2783,13 @@ pub fn compile_linear_fp16(
         let t_i = choose_tiling_1x1(target, sh_i, sizing)?;
         let packed_i = pack_fp16_kernel(target, sh_i, t_i, w_slice, b_slice, None)?;
 
-        let kern_off = align_up(total_kern_bytes, DMA_LINE_BYTES);
-        total_kern_bytes = kern_off + packed_i.bytes.len();
+        let kern_off = align_up(kern_buf.len(), DMA_LINE_BYTES);
+        ensure!(
+            kern_off + packed_i.bytes.len() <= MAX_SEGMENT_VM_BYTES,
+            "FP16 kernel exceeds 256 MiB"
+        );
+        kern_buf.resize(kern_off, 0);
+        kern_buf.extend_from_slice(&packed_i.bytes);
 
         let res_lo = res_base_bytes_1x1(sh_i, t_i);
         let res_hi = res_lo + res_l2_bytes_1x1(target, sh_i, t_i);
@@ -2740,35 +2809,31 @@ pub fn compile_linear_fp16(
             t_i,
             &packed_i,
             i,
-            slices.len(),
+            tasks.len(),
             kern_off,
             out_off,
             haz,
+            [
+                BAR_SLOT_INPUT + p.input as u8,
+                BAR_SLOT_INPUT + (inputs.len() + output) as u8,
+                BAR_SLOT_INPUT + count as u8,
+            ],
         )?;
-        packed_slices.push((kern_off, packed_i.bytes));
         task_descs.push(td);
-        c0 += dc;
     }
-
-    let mut kern_buf = vec![0u8; total_kern_bytes];
-    for (kern_off, bytes) in packed_slices {
-        kern_buf[kern_off..kern_off + bytes.len()].copy_from_slice(&bytes);
-    }
-
-    let in_surf = make_fp16_surface(target, "x", "input_x", 1, k, 1, m)?;
-    let out_surf = make_fp16_surface(target, "y", "output_y", 2, n, 1, m)?;
-    let in_surface_bytes = in_surf.alloc_size as usize;
-    let out_surface_bytes = out_surf.alloc_size as usize;
-    let hwx = emit_hwx(target, &[in_surf, out_surf], &kern_buf, None, &task_descs)?;
-
+    let in_surface_bytes =
+        surfaces[..inputs.len()].iter().map(|s| s.alloc_size as usize).sum();
+    let out_surface_bytes =
+        surfaces[inputs.len()..].iter().map(|s| s.alloc_size as usize).sum();
+    let hwx = emit_hwx(target, &surfaces, &kern_buf, None, &task_descs)?;
     Ok(CompiledLinear {
         target,
         m,
-        k,
-        n,
+        k: inputs.iter().sum(),
+        n: outputs.iter().map(|p| p.channels).sum(),
         quant: LinearQuant::Fp16,
-        slices,
-        has_bias,
+        slices: tasks.iter().map(|t| t.2).collect(),
+        has_bias: outputs.iter().any(|p| p.bias.is_some()),
         direct: all_direct,
         l2_use_bytes: peak_l2,
         kernel_bytes: kern_buf.len(),
