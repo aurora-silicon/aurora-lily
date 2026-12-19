@@ -1478,15 +1478,58 @@ impl DFlash2Weights {
         rope_delta: i64,
         dequant: &Tensor,
     ) -> Result<()> {
+        self.materialize_runs(
+            ctx,
+            pass,
+            sc,
+            aux,
+            max_rows,
+            max_rows,
+            valid_rows.into(),
+            |_| Ok((state, pos0, rope_delta)),
+            dequant,
+        )
+    }
+
+    /// The target already packed the taps in scratch row order. Share all
+    /// linear projections across sessions. Only the final scatter depends
+    /// on the particular ring, position and rotary offset of each request.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn materialize_ctx_rows<'s>(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &DFlash2Scratch,
+        aux: &Tensor,
+        rows: usize,
+        at: impl Fn(usize) -> Result<(&'s DFlash2State, usize, i64)>,
+        dequant: &Tensor,
+    ) -> Result<()> {
+        self.materialize_runs(ctx, pass, sc, aux, rows, 1, Arg::Const(1), at, dequant)
+    }
+
+    /// A sequence scatters one contiguous range with a possibly dynamic
+    /// accepted length. An independent batch scatters one row per session.
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_runs<'s>(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &DFlash2Scratch,
+        aux: &Tensor,
+        max_rows: usize,
+        run_len: usize,
+        valid_rows: Arg<'_>,
+        at: impl Fn(usize) -> Result<(&'s DFlash2State, usize, i64)>,
+        dequant: &Tensor,
+    ) -> Result<()> {
         let cfg = &self.config;
-        let valid_rows = valid_rows.into();
-        let h = cfg.hidden_size;
         let kv_w = cfg.num_key_value_heads * cfg.head_dim;
 
         // Chunk by `sc.ctx_cap` if a caller ever passes more than `sliding_window` rows.
         ensure!(
-            max_rows <= sc.ctx_cap,
-            "materialize_ctx max_rows={max_rows} > scratch ctx_cap={}",
+            (1..=sc.ctx_cap).contains(&max_rows),
+            "materialize_ctx invalid max_rows={max_rows} for scratch ctx_cap={}",
             sc.ctx_cap
         );
         let aux_rows = prefix_rows(aux, max_rows)?;
@@ -1507,6 +1550,30 @@ impl DFlash2Weights {
         )?;
         pass.level_barrier(&[&ctx_h])?;
 
+        let scatter = |l: usize, k: &Tensor, v: &Tensor| -> Result<()> {
+            let shape = [run_len, cfg.num_key_value_heads, cfg.head_dim];
+            for offset in (0..max_rows).step_by(run_len) {
+                let (state, pos, delta) = at(offset)?;
+                kd::kv_scatter_ring_bf16(
+                    ctx,
+                    pass,
+                    &k.view(offset * kv_w, &shape)?,
+                    &v.view(offset * kv_w, &shape)?,
+                    &self.layers[l].k_norm,
+                    &state.k_rings[l],
+                    &state.v_rings[l],
+                    run_len,
+                    valid_rows,
+                    pos,
+                    delta,
+                    cfg.num_key_value_heads,
+                    state.layer_ring_slots[l],
+                    cfg.rms_norm_eps,
+                    cfg.rope_theta,
+                )?;
+            }
+            Ok(())
+        };
         let n_layers = self.layers.len();
         if max_rows <= crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
             && max_rows * n_layers <= sc.ctx_cap
@@ -1583,30 +1650,10 @@ impl DFlash2Weights {
                 }
             }
             pass.level_barrier(&[&sc.ctx_k, &sc.ctx_v])?;
-            for (l, layer) in self.layers.iter().enumerate() {
-                kd::kv_scatter_ring_bf16(
-                    ctx,
-                    pass,
-                    &k_slices[l]
-                        .view(0, &[max_rows, cfg.num_key_value_heads, cfg.head_dim])?,
-                    &v_slices[l]
-                        .view(0, &[max_rows, cfg.num_key_value_heads, cfg.head_dim])?,
-                    &layer.k_norm,
-                    &state.k_rings[l],
-                    &state.v_rings[l],
-                    max_rows,
-                    valid_rows,
-                    pos0,
-                    rope_delta,
-                    cfg.num_key_value_heads,
-                    state.layer_ring_slots[l],
-                    cfg.rms_norm_eps,
-                    cfg.rope_theta,
-                )?;
+            for l in 0..n_layers {
+                scatter(l, &k_slices[l], &v_slices[l])?;
             }
-            let ring_refs: Vec<&Tensor> =
-                state.k_rings.iter().chain(&state.v_rings).collect();
-            pass.level_barrier(&ring_refs)?;
+            pass.level_barrier(&[])?;
         } else {
             for (l, layer) in self.layers.iter().enumerate() {
                 let sets = [(&layer.k_proj, &k_tmp), (&layer.v_proj, &v_tmp)];
@@ -1615,29 +1662,10 @@ impl DFlash2Weights {
                     project_mat(ctx, pass, &ctx_h, &layer.v_proj, &v_tmp, dequant)?;
                 }
                 pass.level_barrier(&[&k_tmp, &v_tmp])?;
-                kd::kv_scatter_ring_bf16(
-                    ctx,
-                    pass,
-                    &k_tmp
-                        .view(0, &[max_rows, cfg.num_key_value_heads, cfg.head_dim])?,
-                    &v_tmp
-                        .view(0, &[max_rows, cfg.num_key_value_heads, cfg.head_dim])?,
-                    &layer.k_norm,
-                    &state.k_rings[l],
-                    &state.v_rings[l],
-                    max_rows,
-                    valid_rows,
-                    pos0,
-                    rope_delta,
-                    cfg.num_key_value_heads,
-                    state.layer_ring_slots[l],
-                    cfg.rms_norm_eps,
-                    cfg.rope_theta,
-                )?;
-                pass.level_barrier(&[&state.k_rings[l], &state.v_rings[l]])?;
+                scatter(l, &k_tmp, &v_tmp)?;
+                pass.level_barrier(&[])?;
             }
         }
-        let _ = (h, kv_w);
         Ok(())
     }
 
@@ -2225,6 +2253,16 @@ impl DFlash2Snapshot {
 }
 
 impl DFlash2State {
+    /// Full-attention layers cannot wrap. A queued step must stop before
+    /// any such ring needs growth, even if the target still has capacity.
+    pub(crate) fn full_capacity(&self) -> usize {
+        self.layer_ring_slots
+            .iter()
+            .zip(&self.layer_is_full)
+            .find_map(|(&slots, &full)| full.then_some(slots))
+            .unwrap_or(usize::MAX)
+    }
+
     pub fn new(ctx: &MetalContext, cfg: &DFlash2Config) -> Result<Self> {
         Self::new_with_full_slots(ctx, cfg, cfg.ring_slots)
     }

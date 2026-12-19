@@ -66,8 +66,41 @@ pub(crate) fn compare_prompts<M: LanguageModel>(
 where
     M::Scratch: BatchScratch,
 {
+    compare_streams(ctx, model, offsets, lengths, sampler, None)
+}
+
+/// Collect the assistant's live cache bytes only after all queued work
+/// completes. Proposal IDs alone can mask a stale cache on easy prompts.
+pub(crate) fn compare_assisted<M: LanguageModel>(
+    ctx: &MetalContext,
+    model: &M,
+    offsets: [usize; 4],
+    lengths: [usize; 4],
+    sampler: impl Fn(&M::Scratch) -> &SamplerScratch,
+    auxiliary: impl Fn(&M::State) -> Vec<u8>,
+) -> Result<()>
+where
+    M::Scratch: BatchScratch,
+{
+    assert!(model.supports_speculation_turns() && model.max_drafts() > 0);
+    compare_streams(ctx, model, offsets, lengths, sampler, Some(&auxiliary))
+}
+
+type Auxiliary<'a, S> = &'a dyn Fn(&S) -> Vec<u8>;
+
+fn compare_streams<M: LanguageModel>(
+    ctx: &MetalContext,
+    model: &M,
+    offsets: [usize; 4],
+    lengths: [usize; 4],
+    sampler: impl Fn(&M::Scratch) -> &SamplerScratch,
+    auxiliary: Option<Auxiliary<'_, M::State>>,
+) -> Result<()>
+where
+    M::Scratch: BatchScratch,
+{
     assert_eq!(model.max_batch_rows(), 4);
-    let capacity: [usize; 4] = std::array::from_fn(|i| offsets[i] + lengths[i] + 12);
+    let capacity: [usize; 4] = std::array::from_fn(|i| offsets[i] + lengths[i] + 16);
     let mut sc =
         model.new_scratch_with_capacity(ctx, *capacity.iter().max().unwrap())?;
     let params = lengths.map(|len| SamplingParams {
@@ -94,31 +127,59 @@ where
         )?;
         Ok((id, state, sc.next_token().to_u32()?[0], 1usize))
     };
-    let solo = |sc: &M::Scratch,
+    let solo = |sc: &mut M::Scratch,
                 state: &mut M::State,
                 token: u32,
                 draw: Draw<'_>|
      -> Result<_> {
+        if auxiliary.is_some() {
+            // A one-row verifier catches up both heads on hybrid loads.
+            // Ordinary non-speculative decode can invalidate the MTP head.
+            let (draws, pending) =
+                model.verify(ctx, state, sc, token, &[], draw.params, draw.step, 0)?;
+            model.finish_speculation(ctx, state, sc, 0, false, pending)?;
+            return Ok(draws[0]);
+        }
         sc.next_token().view(0, &[1])?.write_bytes(&token.to_ne_bytes())?;
         crate::engine::submit_decode(model, ctx, state, sc, 0, token, draw)?.wait()?;
         Ok(sc.next_token().to_u32()?[1])
     };
+    let bits = |sc: &M::Scratch| -> Result<Vec<u8>> {
+        if auxiliary.is_some() {
+            return Ok(sc
+                .buffers()
+                .logits
+                .view(0, &[model.vocab_size()])?
+                .raw_bytes()
+                .to_vec());
+        }
+        Ok(sc.logits().raw_bytes().to_vec())
+    };
+    let depth = model.max_drafts().min(3);
+    let mut resumed = Vec::new();
     let mut serial = Vec::new();
     for (id, params) in params.iter().enumerate() {
         let (_, mut state, mut token, _) = start(id, &mut sc)?;
         let mut expected = Vec::new();
         for step in 1..=8 {
-            token = solo(&sc, &mut state, token, Draw { params, step })?;
+            token = solo(&mut sc, &mut state, token, Draw { params, step })?;
             if step == 1 {
-                let logits = sc.logits().to_f32()?;
+                let logits = bytemuck::pod_collect_to_vec::<u8, f32>(&bits(&sc)?);
                 assert!(logits.iter().all(|x| x.is_finite()));
                 assert!(logits.iter().any(|x| *x != logits[0]), "flat test logits");
             }
-            expected.push((
-                token,
-                sc.logits().raw_bytes().to_vec(),
-                sampler(&sc).counts()?,
-            ));
+            expected.push((token, bits(&sc)?, sampler(&sc).counts()?));
+        }
+        if let Some(cache) = auxiliary {
+            let live = cache(&state);
+            assert!(!live.is_empty());
+            let proposals = model
+                .draft_initial(ctx, &mut state, &mut sc, token, depth, params, 9)?;
+            assert!(!proposals.is_empty());
+            let (draws, pending) = model
+                .verify(ctx, &mut state, &mut sc, token, &proposals, params, 9, 0)?;
+            model.finish_speculation(ctx, &mut state, &mut sc, 0, false, pending)?;
+            resumed.push((live, proposals, draws, sampler(&sc).counts()?));
         }
         serial.push(expected);
     }
@@ -173,9 +234,9 @@ where
     }
     let (id, mut state, token, step) = active.pop().unwrap();
     model.move_sampler_counts(ctx, &mut sc, Batch(id), Engine)?;
-    let next = solo(&sc, &mut state, token, Draw { params: &params[id], step })?;
+    let next = solo(&mut sc, &mut state, token, Draw { params: &params[id], step })?;
     assert_eq!(next, serial[id][step - 1].0);
-    assert!(sc.logits().raw_bytes() == serial[id][step - 1].1);
+    assert!(bits(&sc)? == serial[id][step - 1].1);
 
     // Keep the host ids deliberately invalid until the previous pass has
     // completed. Only the GPU knows the inputs to each successor. Crossing
@@ -201,12 +262,13 @@ where
     rows.swap(0, 1);
     assert!(model.park_rows(ctx, &sc, &mut rows, &current, true).is_err());
     rows.swap(0, 1);
-    for step in 1..=4 {
+    let steps = if auxiliary.is_some() { 8 } else { 4 };
+    for step in 1..=steps {
         for row in &mut rows {
             row.token = u32::MAX;
             row.draw.step = step + 1;
         }
-        let next = if step < 4 {
+        let next = if step < steps {
             Some(model.park_rows(ctx, &sc, &mut rows, &current, true)?)
         } else {
             None
@@ -229,8 +291,8 @@ where
     // Only the final logits and counts are readable once the queue drains.
     for (r, row) in rows.iter().enumerate() {
         let id = row.slot;
-        assert_eq!(row.state.pos(), offsets[id] + lengths[id] + 4);
-        let (_, bits, counts) = &serial[id][3];
+        assert_eq!(row.state.pos(), offsets[id] + lengths[id] + steps);
+        let (_, bits, counts) = &serial[id][steps - 1];
         let vocab = model.vocab_size();
         let logits = sc.buffers().logits.view(r * vocab, &[vocab])?;
         assert!(logits.raw_bytes() == bits, "queued logits at slot {id}");
@@ -238,6 +300,180 @@ where
             sc.sampler_at(id).unwrap().counts()? == *counts,
             "queued penalties at slot {id}"
         );
+    }
+    if let Some(cache) = auxiliary {
+        // Propose for every slot before verifying any of them, forcing
+        // proposal distributions to survive other requests using scratch.
+        for row in &mut rows {
+            let id = row.slot;
+            assert!(cache(row.state) == resumed[id].0, "assistant cache at slot {id}");
+            model.move_sampler_counts(ctx, &mut sc, Batch(id), Engine)?;
+            let proposals = model.draft_initial(
+                ctx,
+                row.state,
+                &mut sc,
+                row.token,
+                depth,
+                &params[id],
+                9,
+            )?;
+            assert_eq!(proposals, resumed[id].1, "resumed proposals at slot {id}");
+            model.move_sampler_counts(ctx, &mut sc, Engine, Batch(id))?;
+        }
+        for row in rows.iter_mut().rev() {
+            let id = row.slot;
+            model.move_sampler_counts(ctx, &mut sc, Batch(id), Engine)?;
+            let (draws, pending) = model.verify(
+                ctx,
+                row.state,
+                &mut sc,
+                row.token,
+                &resumed[id].1,
+                &params[id],
+                9,
+                0,
+            )?;
+            model.finish_speculation(ctx, row.state, &mut sc, 0, false, pending)?;
+            assert_eq!(draws, resumed[id].2, "resumed draws at slot {id}");
+            assert!(
+                sampler(&sc).counts()? == resumed[id].3,
+                "resumed penalties at slot {id}"
+            );
+            model.move_sampler_counts(ctx, &mut sc, Engine, Batch(id))?;
+        }
+    }
+    Ok(())
+}
+
+/// Replay independent requests through a single target pass. Force a miss
+/// in one slot, a full hit in the other and an early stop mid-block. The
+/// next ordinary decode checks state that the speculative pass left behind.
+pub(crate) fn compare_blocks<M: LanguageModel>(
+    ctx: &MetalContext,
+    model: &M,
+    sampler: impl Fn(&M::Scratch) -> &SamplerScratch,
+) -> Result<()>
+where
+    M::Scratch: BatchScratch,
+{
+    let mut sc = model.new_scratch_with_capacity(ctx, 384)?;
+    let width = model.max_verify_batch_rows(&sc);
+    assert!(width >= 4);
+    let depth = (width / 2 - 1).min(model.max_verify_block_drafts()).min(3);
+    assert!(depth > 0);
+    let params = [0.0, 0.7].map(|temperature| SamplingParams {
+        temperature,
+        seed: 42,
+        top_k: 12,
+        presence_penalty: 0.25,
+        frequency_penalty: 0.5,
+        ..SamplingParams::greedy()
+    });
+    let start = |sc: &mut M::Scratch, i: usize| -> Result<_> {
+        sc.begin_request();
+        let mut state = model.new_state(ctx, 384)?;
+        let prompt: Vec<_> = (0..23 + 19 * i).map(|j| 1000 + (j % 13) as u32).collect();
+        let draw = Draw { params: &params[i], step: 0 };
+        crate::engine::Prefill::prefill(
+            model,
+            ctx,
+            &mut state,
+            sc,
+            &prompt,
+            Some(draw),
+        )?;
+        let pending = sc.next_token().to_u32()?[0];
+        model.move_sampler_counts(ctx, sc, Engine, Batch(1 - i))?;
+        Ok((state, pending))
+    };
+    let mut expected = Vec::new();
+    for (i, param) in params.iter().enumerate() {
+        let (mut state, mut token) = start(&mut sc, i)?;
+        let mut steps = Vec::new();
+        for step in 1..=depth + 2 {
+            token = model.decode_rows(
+                ctx,
+                &mut sc,
+                &mut [BatchRow {
+                    state: &mut state,
+                    token,
+                    slot: 1 - i,
+                    draw: Draw { params: param, step },
+                }],
+            )?[0];
+            let vocab = model.vocab_size();
+            steps.push((
+                token,
+                sc.buffers().logits.view(0, &[vocab])?.raw_bytes().to_vec(),
+                sc.sampler_at(1 - i).unwrap().counts()?,
+            ));
+        }
+        expected.push(steps);
+    }
+    for (lens, keep) in [
+        ([depth, depth], [1, depth + 1]),
+        ([0, depth], [1, depth]),
+        ([depth, 1], [depth + 1, 1]),
+    ] {
+        let mut states = [start(&mut sc, 0)?, start(&mut sc, 1)?];
+        let drafts: [Vec<u32>; 2] = std::array::from_fn(|i| {
+            let mut d: Vec<_> = expected[i][..lens[i]].iter().map(|e| e.0).collect();
+            if keep[i] <= lens[i] && lens[0] > 0 {
+                let id = &mut d[keep[i] - 1];
+                *id = (*id + 1) % model.vocab_size() as u32;
+            }
+            d
+        });
+        let mut blocks: Vec<_> = states
+            .iter_mut()
+            .enumerate()
+            .map(|(i, (state, token))| VerifyBlock {
+                row: BatchRow {
+                    state,
+                    token: *token,
+                    slot: 1 - i,
+                    draw: Draw { params: &params[i], step: 1 },
+                },
+                drafts: &drafts[i],
+            })
+            .collect();
+        blocks[1].row.slot = 1;
+        assert!(model.verify_batch(ctx, &mut sc, &mut blocks).is_err());
+        blocks[1].row.slot = 0;
+        let draws = model.verify_batch(ctx, &mut sc, &mut blocks)?;
+        assert_eq!(draws.len(), 2 + lens.iter().sum::<usize>());
+        let mut offset = 0;
+        for (i, b) in blocks.iter_mut().enumerate() {
+            let end = offset + 1 + lens[i];
+            let pos = b.row.state.pos();
+            let group = &draws[offset..end];
+            for (r, &token) in group[..keep[i]].iter().enumerate() {
+                assert_eq!(token, expected[i][r].0, "block {i} draw {r}");
+            }
+            model.finish_verify_block(ctx, &mut sc, b, offset, group, keep[i])?;
+            assert_eq!(b.row.state.pos(), pos + keep[i]);
+            assert!(
+                sc.sampler_at(1 - i).unwrap().counts()? == expected[i][keep[i] - 1].2
+            );
+            b.row.token = group[keep[i] - 1];
+            b.row.draw.step += keep[i];
+            offset = end;
+        }
+        let mut rows: Vec<_> = blocks.into_iter().map(|b| b.row).collect();
+        let next = model.decode_rows(ctx, &mut sc, &mut rows)?;
+        for (i, row) in rows.iter().enumerate() {
+            let (token, bits, counts) = &expected[i][keep[i]];
+            assert_eq!(next[i], *token, "resumed block {i}");
+            let vocab = model.vocab_size();
+            assert!(
+                sc.buffers().logits.view(i * vocab, &[vocab])?.raw_bytes() == bits,
+                "block {i} state after retaining {} of {} rows",
+                keep[i],
+                lens[i] + 1
+            );
+            model.move_sampler_counts(ctx, &mut sc, Batch(row.slot), Engine)?;
+            assert!(sampler(&sc).counts()? == *counts);
+        }
     }
     Ok(())
 }

@@ -122,6 +122,33 @@ untouched there. For a graph that needs late host inputs or work after
 sampling, use `rows::submit`, `rows::sample` and `batch::park` as Qwen4
 does. Issue the wait at the first dependency on the staged inputs.
 
+To batch with a drafter, update its caches at each step, even when the
+target advances without proposing. Include any independent growth limit in
+`DecodeStateApi::capacity` before allowing parked submissions. Override
+`advance_batch` when the head advances differently from plain solo decode.
+Use `supports_speculation_turns` only when a sampler swap also preserves
+the next proposals and their probability distributions. Test with
+`engine::rows::tests::compare_assisted` and supply a fingerprint of live
+assistant state. The test compares that state after a parked chain and
+resumes verification after other requests have used the same scratch.
+
+To verify predictions for several requests together, advertise the
+**total** safe row count through `Scheduling::max_verify_batch_rows`.
+Cap each run separately with `max_verify_block_drafts` if replay space is
+limited. A `Layout::Blocks` run includes the pending input and can have
+zero proposals. Use the packed offset for scratch and the request's own
+position for caches. Preserve serial reductions even when the packed
+width would select a different kernel.
+
+Use `rows::verify` for target draws and call `rows::finish_block` inside
+`finish_verify_block` for penalty rollback and position advance. Restore
+the last retained hidden state, recurrent state and any assistant state
+before scratch is reused. Include speculative writes when checking which
+ring snapshots remain valid. Run `rows::tests::compare_blocks` to check
+unequal histories, reordered sampler slots, partial acceptance, penalty
+counts and the next step's logits against independent streams. Cover
+both base and assisted loads before enabling both.
+
 Use `engine::rows::tests::compare` to compare every logit, draw and penalty
 histogram with serial streams as a batch grows, shrinks and reorders.
 Its queued chain checks each draw and the final logits and penalties

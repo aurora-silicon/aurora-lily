@@ -385,13 +385,13 @@ pub fn attention_q8x_kmax(
     attention_combine(ctx, pass, partial, heads, a.heads, a.head_dim, chunks, m, q8)
 }
 
-/// At decode each request reads its own caches into a disjoint piece of
-/// the partial buffer. Adjacent requests with the same number of chunks
-/// can share one combine dispatch, even when their cache lengths differ.
+/// Each (cache, position, length) run reads its own keys into a disjoint
+/// piece of the partial buffer. Adjacent runs with the same number of
+/// chunks can share a combine dispatch even when their lengths differ.
 pub(crate) fn attention_sessions<'a>(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
-    runs: impl Iterator<Item = (AttnShape<'a>, usize)> + Clone,
+    runs: impl Iterator<Item = (AttnShape<'a>, usize, usize)> + Clone,
     q: &Tensor,
     partial: &Tensor,
     heads: &Tensor,
@@ -399,12 +399,12 @@ pub(crate) fn attention_sessions<'a>(
 ) -> Result<()> {
     let mut used = 0;
     let mut off = 0;
-    for (a, pos) in runs.clone() {
-        let width = a.heads * a.head_dim;
+    for (a, pos, n) in runs.clone() {
+        let width = n * a.heads * a.head_dim;
         let q = q.view(off, &[width])?;
-        let len = attn_partial_len(1, a.heads, a.head_dim, attn_chunks(&a, pos, 1));
+        let len = attn_partial_len(n, a.heads, a.head_dim, attn_chunks(&a, pos, n));
         let part = partial.view(used, &[len])?;
-        attention_split(ctx, pass, &a, &q, &part, heads, pos, 1, 1, 0)?;
+        attention_split(ctx, pass, &a, &q, &part, heads, pos, n, n, 0)?;
         used += len;
         off += width;
     }
@@ -412,18 +412,14 @@ pub(crate) fn attention_sessions<'a>(
     let mut runs = runs.peekable();
     let mut used = 0;
     let mut off = 0;
-    while let Some((a, pos)) = runs.next() {
-        let chunks = attn_chunks(&a, pos, 1);
-        let mut n = 1;
-        while runs
-            .next_if(|(other, pos)| {
-                other.heads == a.heads
-                    && other.head_dim == a.head_dim
-                    && attn_chunks(other, *pos, 1) == chunks
-            })
-            .is_some()
-        {
-            n += 1;
+    while let Some((a, pos, mut n)) = runs.next() {
+        let chunks = attn_chunks(&a, pos, n);
+        while let Some((_, _, len)) = runs.next_if(|(other, pos, len)| {
+            other.heads == a.heads
+                && other.head_dim == a.head_dim
+                && attn_chunks(other, *pos, *len) == chunks
+        }) {
+            n += len;
         }
         let len = attn_partial_len(n, a.heads, a.head_dim, chunks);
         let part = partial.view(used, &[len])?;

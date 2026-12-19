@@ -239,7 +239,8 @@ struct Cli {
     ngram_lock: bool,
 
     /// Maximum speculative drafts per step (native MTP or --dflash2).
-    /// Zero disables drafting. Linux automatically adapts up to 7 on
+    /// Zero disables drafting unless LILY_BATCH_VERIFY=copy enables suffix
+    /// copies for concurrent requests. Linux automatically adapts up to 7 on
     /// compatible fully resident Qwen4-35B-A3B Q8 GGUF and Qwen3.8-Flash-Next
     /// affine Q4 models with Q8 KV, wide verification and matrix kernels.
     /// Resident Mistral 5 Nano uses GPU confidence to draft up to three.
@@ -256,7 +257,8 @@ struct Cli {
     /// (Linux Vulkan only; default: `LILY_DFLASH2`). On unconstrained loads,
     /// keeps the checkpoint's built-in MTP / DSpark head resident for reactive
     /// fallback past DFlash's sliding window (`LILY_DFLASH2_HYBRID=0` skips it
-    /// to save memory). Disables disk-tier persistence and continuous batching.
+    /// to save memory). Disables disk-tier persistence. Resident Glimmer
+    /// and Qwen3.5/3.6 loads can still batch requests with DFlash2.
     #[arg(long)]
     dflash2: Option<PathBuf>,
 
@@ -383,12 +385,13 @@ struct Cli {
     queue: usize,
 
     /// Maximum active requests (default 4, up to 4). Use 1 for serial
-    /// service. Qwen4 can share GPU steps, as can resident Qwen3.5/3.6,
-    /// Gemma 4, Inkling 2, Glimmer, GLM 5.3 Flash, DeepSeek V4 Flash and
-    /// Mistral 5 Nano without a drafter or memory limit.
-    /// The Qwen4 expert-cache plan refuses values above 1.
-    /// LILY_SESSION_RR=1 enables rotation on eligible loads without
-    /// GPU batching, including Qwen3.5/3.6 with a drafter.
+    /// service. Resident Glimmer, Gemma 4 and Qwen3.5/3.6 loads can share
+    /// GPU steps with or without a drafter. Inkling 2, GLM 5.3,
+    /// DeepSeek V4 and Mistral 5 Nano batch on resident base loads.
+    /// Memory-limited loads stay serial. Qwen4 can also batch with a
+    /// drafter. Its expert-cache plan refuses values above 1.
+    /// LILY_BATCH_VERIFY=0 disables shared verification only.
+    /// LILY_BATCH_SPEC=0 keeps concurrent requests on plain GPU steps.
     #[arg(long)]
     max_batch: Option<usize>,
 

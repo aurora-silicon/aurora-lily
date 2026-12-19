@@ -33,7 +33,7 @@ use super::{
 };
 use crate::deepseek4::schema::{DsparkMeta, validate_dspark};
 use crate::gguf::Gguf;
-use crate::kernels::deepseek4::{CompRows, CompressorGpu, RawWindow};
+use crate::kernels::deepseek4::{CompRows, RawWindow};
 use crate::kernels::glm53::QWeight;
 use crate::kernels::sample::{SamplingParams, sample_f32};
 use crate::metal::{ComputePass, MetalContext};
@@ -289,51 +289,35 @@ impl Ds4Model {
         }
     }
 
-    /// Writes the first `rows` rows of the verify pass at `pos0` to the
-    /// rings it deferred: each layer's raw window and compressor rings, and
-    /// the drafter's support rings. GPU idle on the scratch after.
+    /// Commit just this run's accepted prefix. The source rows start at
+    /// `offset` in packed scratch and write to the session's rings at `pos0`.
     pub(crate) fn commit_rows(
         &self,
         ctx: &MetalContext,
         st: &mut Ds4State,
         sc: &Scratch,
         pos0: usize,
+        offset: usize,
         rows: usize,
     ) -> Result<()> {
         let cfg = &self.cfg;
+        let run = crate::engine::rows::Run { state: &*st, offset, len: rows };
         let pass = ctx.begin_concurrent()?;
         for (il, l) in self.layers.iter().enumerate() {
             let ls = &st.layers[il];
-            let vb = &sc.verify[il];
-            d::ring_store(ctx, &pass, &vb.kv_run, &ls.ring, pos0, rows)?;
-            if let (Some(c), Some(s)) = (&l.comp, &ls.comp) {
-                let cg = CompressorGpu {
-                    ape: &c.ape,
-                    norm: &c.norm,
-                    ring_kv: &s.ring_kv,
-                    ring_sc: &s.ring_sc,
-                    dim: cfg.head_dim,
-                    ratio: cfg.ratio(il),
-                    indexer: false,
-                };
-                d::comp_ring(ctx, &pass, &cg, &vb.ckv, &vb.csc, pos0, rows)?;
-            }
-            if let (Some(ix), Some(s)) = (&l.indexer, &ls.index) {
-                let cg = CompressorGpu {
-                    ape: &ix.comp.ape,
-                    norm: &ix.comp.norm,
-                    ring_kv: &s.ring_kv,
-                    ring_sc: &s.ring_sc,
-                    dim: cfg.indexer_dim,
-                    ratio: cfg.ratio(il),
-                    indexer: true,
-                };
-                d::comp_ring(ctx, &pass, &cg, &vb.ikv, &vb.isc, pos0, rows)?;
+            let b = sc.verify[il].bufs();
+            let kv = run.packed(b.kv_run, cfg.head_dim)?;
+            d::ring_store(ctx, &pass, &kv, &ls.ring, pos0, rows)?;
+            for (cg, _, kv, gate) in l.compressors(ls, &b, cfg, il) {
+                let kv = run.packed(kv, cg.width())?;
+                let gate = run.packed(gate, cg.width())?;
+                d::comp_ring(ctx, &pass, &cg, &kv, &gate, pos0, rows)?;
             }
         }
         if let (Some(ds), Some(dsc), Some(dst)) = (&self.dspark, &sc.ds, &st.ds) {
             for s in 0..ds.stages.len() {
-                d::ring_store(ctx, &pass, &dsc.kv16[s], &dst.rings[s], pos0, rows)?;
+                let kv = run.packed(&dsc.kv16[s], cfg.head_dim)?;
+                d::ring_store(ctx, &pass, &kv, &dst.rings[s], pos0, rows)?;
             }
         }
         pass.commit_wait()?;

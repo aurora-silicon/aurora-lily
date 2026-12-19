@@ -90,8 +90,9 @@ struct Cli {
     /// `--decode-steps` steps together, each parked behind the one before
     /// it when supported (see `--no-park`). With `--gpu-timing`,
     /// every step reports where its wall time went. Use `--drafts 0`
-    /// for base models. Qwen4 can also keep its native MTP head current
-    /// on every row.
+    /// for base models. With a drafter on Qwen4, Qwen3.5/3.6 or Glimmer,
+    /// this measures shared steps including assistant cache updates.
+    /// The server also tries speculative turns between shared steps.
     #[arg(long)]
     batch_rows: Option<usize>,
     /// With `--batch-rows`: wait for every batched step before committing

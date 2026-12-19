@@ -968,6 +968,9 @@ struct Engine<M: LanguageModel> {
     drafts: usize,
     /// How many sessions can run and whether they share a GPU pass.
     schedule: batch::Schedule,
+    batch_verify: batch::verify::Policy,
+    /// Eviction floors and manual cache sizes cannot raise this limit.
+    admission_bytes: usize,
     next_id: u64,
     shutdown: Arc<Shutdown>,
     /// Where each finished request's numbers go for `GET /v1/timings`.
@@ -1437,6 +1440,8 @@ impl<M: LanguageModel> Engine<M> {
             max_seq,
             drafts,
             schedule,
+            admission_bytes: plan.admission_bytes,
+            batch_verify: batch::verify::Policy::new(options.mtp_drafts),
             next_id,
             shutdown,
             timings,

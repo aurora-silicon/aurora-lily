@@ -415,6 +415,8 @@ pub(crate) struct ExecutionPlan {
     pub floored: bool,
     pub limited: bool,
     pub cache_bytes: usize,
+    /// Active sessions cannot be evicted to make room for each other.
+    pub admission_bytes: usize,
     pub session_bytes: usize,
     pub rotation_bytes: Option<usize>,
     pub schedule: Schedule,
@@ -465,6 +467,7 @@ impl Limits {
             floored,
             limited,
             cache_bytes,
+            admission_bytes: admission,
             session_bytes: self.session_bytes,
             rotation_bytes: self.rotation_bytes,
             schedule,

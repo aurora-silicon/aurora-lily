@@ -241,20 +241,115 @@ fn a_terminal_stop_later_in_an_inserted_group_wins_over_a_yield() {
 fn batch_spec_scheduler_picks_faster_mode_and_reprobes_on_batch_change() {
     let mut s = BatchSpecScheduler::new(true);
     // Concurrency 2: plain measures 128 tok/s, spec measures 185 tok/s -> Spec wins.
-    assert_eq!(s.next_mode(2), BatchMode::ProbePlain);
+    assert_eq!(s.next_mode(2, 2), BatchMode::ProbePlain);
     s.observe_plain(16, 16.0 / 128.0);
-    assert_eq!(s.next_mode(2), BatchMode::ProbeSpec);
+    assert_eq!(s.next_mode(2, 2), BatchMode::ProbeSpec);
     s.observe_spec(24, 24.0 / 185.0);
-    assert_eq!(s.next_mode(2), BatchMode::Spec);
+    assert_eq!(s.next_mode(2, 2), BatchMode::Spec);
 
     // Concurrency grows to 4: resets to probe. Plain 160 vs Spec 115 -> Plain wins.
-    assert_eq!(s.next_mode(4), BatchMode::ProbePlain);
+    assert_eq!(s.next_mode(4, 4), BatchMode::ProbePlain);
     s.observe_plain(32, 32.0 / 160.0);
-    assert_eq!(s.next_mode(4), BatchMode::ProbeSpec);
+    assert_eq!(s.next_mode(4, 4), BatchMode::ProbeSpec);
     s.observe_spec(48, 48.0 / 115.0);
-    assert_eq!(s.next_mode(4), BatchMode::Plain);
+    assert_eq!(s.next_mode(4, 4), BatchMode::Plain);
+    // A departure changes the group even without a new admission.
+    assert_eq!(s.next_mode(3, 4), BatchMode::ProbePlain);
 
     // Disabled scheduler always returns Plain.
     let mut off = BatchSpecScheduler::new(false);
-    assert_eq!(off.next_mode(2), BatchMode::Plain);
+    assert_eq!(off.next_mode(2, 2), BatchMode::Plain);
+    assert_eq!(off.plain_steps(), usize::MAX);
+}
+
+#[test]
+fn replacing_a_row_resets_both_throughput_estimates_at_the_same_width() {
+    let mut s = BatchSpecScheduler::new(true);
+    assert_eq!(s.next_mode(2, 2), BatchMode::ProbePlain);
+    s.observe_plain(16, 0.32);
+    s.observe_spec(24, 0.12);
+    assert_eq!(s.next_mode(2, 2), BatchMode::Spec);
+
+    // One row finished and another was admitted before the next decision.
+    assert_eq!(s.next_mode(2, 3), BatchMode::ProbePlain);
+    s.observe_plain(16, 0.16);
+    // Speculation needs more than a 3% advantage over shared steps.
+    s.observe_spec(103, 1.0);
+    assert_eq!(s.next_mode(2, 3), BatchMode::Plain);
+}
+
+#[test]
+fn three_rows_reprobe_after_the_remaining_tokens_and_can_switch_both_ways() {
+    let mut s = BatchSpecScheduler::new(true);
+    assert_eq!(s.next_mode(3, 3), BatchMode::ProbePlain);
+    assert_eq!(s.plain_steps(), 8);
+    s.observe_plain(24, 0.24);
+    s.observe_spec(36, 0.36);
+    assert_eq!(s.next_mode(3, 3), BatchMode::Plain);
+    assert_eq!(s.plain_steps(), 86);
+    // The first stretch ended early. One more step crosses 256 tokens.
+    s.observe_plain(255, 2.55);
+    assert_eq!(s.plain_steps(), 1);
+    s.observe_plain(3, 0.03);
+    assert_eq!(s.next_mode(3, 3), BatchMode::ProbeSpec);
+    s.observe_spec(36, 0.18);
+    assert_eq!(s.next_mode(3, 3), BatchMode::Spec);
+    s.observe_spec(260, 1.30);
+    assert_eq!(s.next_mode(3, 3), BatchMode::ProbePlain);
+    s.observe_plain(24, 0.06);
+    assert_eq!(s.next_mode(3, 3), BatchMode::ProbeSpec);
+    s.observe_spec(36, 0.36);
+    assert_eq!(s.next_mode(3, 3), BatchMode::Plain);
+}
+
+#[test]
+fn packed_verification_leaves_room_for_every_pending_input() {
+    use super::verify::allowance;
+    for width in 2..=4 {
+        for total in width..=16 {
+            let mut spare = total - width;
+            let drafts: Vec<_> = (0..width)
+                .map(|i| {
+                    let n = allowance(spare, width - i, usize::MAX);
+                    spare -= n;
+                    n
+                })
+                .collect();
+            assert_eq!(spare, 0);
+            assert!(drafts[0] <= drafts[width - 1] + 1);
+        }
+    }
+    assert_eq!(allowance(14, 2, 1), 0);
+    assert_eq!(allowance(14, 2, 3), 2);
+    assert_eq!(allowance(14, 2, 0), 0);
+    // The first request could not use the spare row. A peer can.
+    assert_eq!(allowance(1, 3, 1), 0);
+    assert_eq!(allowance(1, 2, 3), 1);
+}
+
+#[test]
+fn packed_copy_follows_one_history_across_ordinary_and_speculative_steps() {
+    use super::verify::History;
+    let ids: Vec<u32> = (0..64).collect();
+    let mut h = History::new(&ids);
+    assert!(h.predict(&ids[..11], 3).is_empty());
+    assert_eq!(h.predict(&ids[..12], 1), [12]);
+    assert_eq!(h.predict(&ids[..12], 3), [12, 13, 14]);
+    h.plain_step();
+    assert_eq!(h.predict(&ids[..23], 2), [23, 24]);
+    let mut other = History::new(&[9, 8, 7]);
+    assert!(other.predict(&ids[..23], 2).is_empty());
+}
+
+#[test]
+fn explicit_base_load_requires_copy_opt_in() {
+    use super::verify::Policy;
+    assert!(!Policy::select(Some(0), "", true, true).enabled);
+    assert!(!Policy::select(Some(0), "neural", true, true).enabled);
+    let policy = Policy::select(Some(0), "copy", true, true);
+    assert!(policy.enabled && !policy.neural);
+    assert!(!Policy::select(Some(0), "copy", true, false).enabled);
+    assert!(!Policy::select(None, "copy", false, true).enabled);
+    assert!(Policy::select(None, "", true, true).enabled);
+    assert!(!Policy::select(Some(2), "0", true, true).enabled);
 }

@@ -4,7 +4,7 @@
 
 use super::{
     BatchRow, CountsSlot, DecodeStateApi, LanguageModel, RowsInFlight, RowsStepTiming,
-    Scheduling, batch, scheduling::DEFAULT_MAX_BATCH,
+    Scheduling, VerifyBlock, batch, scheduling::DEFAULT_MAX_BATCH,
 };
 use crate::kernels::sample::{SamplerScratch, sample_f32};
 use crate::metal::{ComputePass, MetalContext, host_secs};
@@ -17,6 +17,8 @@ pub(crate) enum Layout<'a, S> {
     Sequence { state: &'a S, len: usize },
     /// One token per session. Scratch order can change at every step.
     Sessions(&'a [BatchRow<'a, S>]),
+    /// One pending token and zero or more predictions per session.
+    Blocks(&'a [VerifyBlock<'a, S>]),
 }
 
 /// A contiguous range of the packed tensors and the state it advances.
@@ -43,13 +45,29 @@ impl<'a, S> Layout<'a, S> {
         match self {
             Self::Sequence { len, .. } => *len,
             Self::Sessions(rows) => rows.len(),
+            Self::Blocks(blocks) => blocks.iter().map(|b| 1 + b.drafts.len()).sum(),
         }
     }
 
     pub fn state_at(&self, row: usize) -> &'a S {
+        self.state_and_offset_at(row).0
+    }
+
+    /// Convert a packed row to a position relative to its own live prefix.
+    pub fn state_and_offset_at(&self, row: usize) -> (&'a S, usize) {
         match self {
-            Self::Sequence { state, .. } => state,
-            Self::Sessions(rows) => &*rows[row].state,
+            Self::Sequence { state, .. } => (state, row),
+            Self::Sessions(rows) => (&*rows[row].state, 0),
+            Self::Blocks(blocks) => {
+                let mut local = row;
+                for b in *blocks {
+                    if local <= b.drafts.len() {
+                        return (&*b.row.state, local);
+                    }
+                    local -= 1 + b.drafts.len();
+                }
+                unreachable!("packed row outside verification blocks")
+            }
         }
     }
 
@@ -76,12 +94,23 @@ impl<'a, S> Layout<'a, S> {
 
     /// Dispatch one whole causal run or disjoint session runs at each
     /// dependency level. The caller chooses barriers between levels.
-    pub fn runs(&self) -> impl Iterator<Item = Run<'a, S>> + '_ {
-        let (n, len) = match self {
-            Self::Sequence { len, .. } => (1, *len),
-            Self::Sessions(rows) => (rows.len(), 1),
+    pub fn runs(&self) -> impl Iterator<Item = Run<'a, S>> + Clone + '_ {
+        let count = match self {
+            Self::Sequence { .. } => 1,
+            Self::Sessions(rows) => rows.len(),
+            Self::Blocks(blocks) => blocks.len(),
         };
-        (0..n).map(move |offset| Run { state: self.state_at(offset), offset, len })
+        let mut offset = 0;
+        (0..count).map(move |i| {
+            let (state, len) = match self {
+                Self::Sequence { state, len } => (*state, *len),
+                Self::Sessions(rows) => (&*rows[i].state, 1),
+                Self::Blocks(b) => (&*b[i].row.state, 1 + b[i].drafts.len()),
+            };
+            let run = Run { state, offset, len };
+            offset += len;
+            run
+        })
     }
 }
 
@@ -336,6 +365,107 @@ pub(crate) fn sample<'a, S>(
             row.draw.step,
             &draws.view(r, &[1])?,
         )?;
+    }
+    Ok(())
+}
+
+/// Each run samples its own target distribution. A draft only predicts
+/// which row we will need next, so a miss needs no residual resampling.
+/// Overlap sampling across slots, but keep a dependency between successive
+/// draws of the same request (penalties and sampler scratch).
+pub(crate) fn verify<M: DeviceGraph>(
+    model: &M,
+    ctx: &MetalContext,
+    sc: &mut M::Scratch,
+    blocks: &mut [VerifyBlock<'_, M::State>],
+) -> Result<Vec<u32>> {
+    let slots = model.max_batch_rows().min(DEFAULT_MAX_BATCH);
+    let n = Layout::Blocks(blocks).len();
+    ensure!(
+        (2..=slots).contains(&blocks.len()) && n <= model.max_verify_batch_rows(sc),
+        "cannot verify {} requests in {n} rows",
+        blocks.len()
+    );
+    let mut last_slot = 0;
+    let mut depth = 0;
+    let mut ids = Vec::with_capacity(n);
+    for (i, b) in blocks.iter().enumerate() {
+        let row = &b.row;
+        ensure!(
+            row.slot < slots && blocks[..i].iter().all(|a| a.row.slot != row.slot),
+            "invalid or duplicate verification slot {}",
+            row.slot
+        );
+        let state = &*row.state;
+        ensure!(
+            state.pos() > 0
+                && state.capacity().saturating_sub(state.pos()) > b.drafts.len()
+                && b.drafts.len() <= model.max_verify_block_drafts(),
+            "verification block {i} exceeds available rows"
+        );
+        last_slot = last_slot.max(row.slot);
+        depth = depth.max(b.drafts.len());
+        ids.push(row.token);
+        ids.extend_from_slice(b.drafts);
+    }
+    ensure!(
+        ids.iter().all(|&id| (id as usize) < model.vocab_size()),
+        "invalid verification token"
+    );
+    ensure_slot(model, ctx, sc, CountsSlot::Batch(last_slot))?;
+    let io = sc.buffers();
+    io.tokens.view(0, &[n])?.write_bytes(bytemuck::cast_slice(&ids))?;
+    let pass = model.encode_batch(ctx, sc, Layout::Blocks(blocks), io.tokens)?;
+    for local in 0..=depth {
+        let mut offset = 0;
+        for b in blocks.iter() {
+            let row = &b.row;
+            if local <= b.drafts.len() {
+                let sampler = sc.sampler_at(row.slot).ok_or_else(|| {
+                    anyhow::anyhow!("missing batch sampler {}", row.slot)
+                })?;
+                let vocab = sampler.vocab();
+                let i = offset + local;
+                sample_f32(
+                    ctx,
+                    &pass,
+                    &io.logits.view(i * vocab, &[vocab])?,
+                    sampler,
+                    row.draw.params,
+                    row.draw.step + local,
+                    &io.draws.view(i, &[1])?,
+                )?;
+            }
+            offset += 1 + b.drafts.len();
+        }
+        if local < depth {
+            pass.memory_barrier()?;
+        }
+    }
+    pass.commit_wait()?;
+    io.draws.view(0, &[n])?.to_u32()
+}
+
+/// A rejected suffix may have updated counts. Undo only that suffix and
+/// advance the live position without invalidating a synchronized draft head.
+pub(crate) fn finish_block<S: DecodeStateApi>(
+    sc: &impl BatchScratch,
+    block: &mut VerifyBlock<'_, S>,
+    draws: &[u32],
+    kept: usize,
+) -> Result<()> {
+    ensure!(
+        draws.len() == 1 + block.drafts.len() && (1..=draws.len()).contains(&kept),
+        "invalid packed verification prefix"
+    );
+    let row = &mut block.row;
+    if row.draw.params.uses_penalties() && kept < draws.len() {
+        sc.sampler_at(row.slot)
+            .ok_or_else(|| anyhow::anyhow!("missing batch sampler {}", row.slot))?
+            .uncount_rejected(draws, kept);
+    }
+    for _ in 0..kept {
+        row.state.advance_batch();
     }
     Ok(())
 }

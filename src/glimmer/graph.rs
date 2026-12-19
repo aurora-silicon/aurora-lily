@@ -12,14 +12,33 @@ use crate::kernels::{
 };
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::DType;
+use anyhow::Context;
 
 const PARTIAL_ROW: usize = 32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130;
+
+/// Verification after a turn must use the probabilities that produced the
+/// saved proposals, along with the same request's penalty counts.
+pub(super) struct SessionSampler {
+    pub(super) sampler: SamplerScratch,
+    pub(super) dists: DraftDists,
+    pub(super) staged: Vec<u32>,
+}
+
+impl SessionSampler {
+    pub(super) fn new(ctx: &MetalContext) -> Result<Self> {
+        Ok(Self {
+            sampler: SamplerScratch::new(ctx, VOCAB)?,
+            dists: DraftDists::new(ctx, VERIFY)?,
+            staged: vec![],
+        })
+    }
+}
 
 pub struct Scratch {
     pub(super) tokens: Tensor,
     pub(super) next: Tensor,
-    pub(super) sampler: SamplerScratch,
-    pub(super) sessions: Vec<SamplerScratch>,
+    pub(super) sampling: SessionSampler,
+    pub(super) sessions: Vec<SessionSampler>,
     pub(super) verify_logits: Tensor,
     logits: Tensor,
     pub(super) draws: Tensor,
@@ -40,8 +59,6 @@ pub struct Scratch {
     pub(super) draft_ctrl: Tensor,
     pub(super) proposals: Tensor,
     pub(super) probs: Tensor,
-    pub(super) dists: DraftDists,
-    pub(super) staged: Vec<u32>,
     soft_buf: Option<Tensor>,
     soft_rows: Option<Tensor>,
 }
@@ -54,7 +71,7 @@ impl ScratchApi for Scratch {
         &self.logits
     }
     fn begin_request(&self) {
-        self.sampler.reset_counts();
+        self.sampling.sampler.reset_counts();
     }
 }
 
@@ -96,7 +113,7 @@ impl Scratch {
             tokens: u(PREFILL)?,
             next: u(2)?,
             draws: u(VERIFY)?,
-            sampler: SamplerScratch::new(ctx, VOCAB)?,
+            sampling: SessionSampler::new(ctx)?,
             sessions: vec![],
             logits: logits.view(0, &[VOCAB])?,
             verify_logits: logits,
@@ -117,8 +134,6 @@ impl Scratch {
             draft_ctrl: u(crate::kernels::spec::ctrl_words(1))?,
             proposals: u(VERIFY)?,
             probs: f(VERIFY)?,
-            dists: DraftDists::new(ctx, VERIFY)?,
-            staged: vec![],
             soft_buf: None,
             soft_rows: None,
         })
@@ -232,20 +247,33 @@ impl Scratch {
         // slice per run so the next split can overlap the previous combine.
         for run in layout.runs() {
             let [k, v] = &run.state.kv[i];
-            inkling2::glimmer_attention(
-                ctx,
-                p,
-                &*run.packed(&self.q, Q)?,
-                k,
-                v,
-                &*run.packed(&self.gate, Q)?,
-                &*run.packed(&self.heads, Q)?,
-                &*run.packed(&self.partial, PARTIAL_ROW)?,
-                run.len,
-                run.state.pos,
-                if local(i) { WINDOW } else { 0 },
-                run.len > VERIFY && ctx.matrix_units(),
-            )?;
+            let window = if local(i) { WINDOW } else { 0 };
+            let width = if matches!(layout, Layout::Blocks(_)) {
+                inkling2::glimmer_run_width(run.state.pos, run.len, window)
+            } else {
+                run.len
+            };
+            for within in (0..run.len).step_by(width) {
+                let run = crate::engine::rows::Run {
+                    state: run.state,
+                    len: width,
+                    offset: run.offset + within,
+                };
+                inkling2::glimmer_attention(
+                    ctx,
+                    p,
+                    &*run.packed(&self.q, Q)?,
+                    k,
+                    v,
+                    &*run.packed(&self.gate, Q)?,
+                    &*run.packed(&self.heads, Q)?,
+                    &*run.packed(&self.partial, PARTIAL_ROW)?,
+                    run.len,
+                    run.state.pos + within,
+                    window,
+                    run.len > VERIFY && ctx.matrix_units(),
+                )?;
+            }
         }
         p.memory_barrier()
     }
@@ -315,8 +343,7 @@ impl Glimmer {
         logits: usize,
         soft: Option<(&Tensor, &Tensor, usize)>,
     ) -> Result<()> {
-        // Six-row DFlash2 verification benefits from sharing Q8_0 loads.
-        // Shorter continuous batches favour the standard reduction.
+        // Keep the same Q8_0 reduction across batch, decode and verification.
         let mode = if self.draft.is_some() {
             GemvMode::WideVerify
         } else {
@@ -406,6 +433,24 @@ impl Glimmer {
                 Arg::Const(m),
                 s.pos,
                 0,
+                &sc.dequant,
+            )?;
+        } else if matches!(layout, Layout::Sessions(_) | Layout::Blocks(_))
+            && let (Some(d), Some(ds)) = (&self.draft, &sc.draft)
+        {
+            // The taps are packed in run order. Each row advances its own
+            // assistant ring even while the target is decoding plainly.
+            d.materialize_ctx_rows(
+                ctx,
+                p,
+                ds,
+                &ds.aux_prefill,
+                m,
+                |i| {
+                    let (s, within) = layout.state_and_offset_at(i);
+                    let draft = s.draft.as_ref().context("missing assistant state")?;
+                    Ok((draft, s.pos + within, 0))
+                },
                 &sc.dequant,
             )?;
         }

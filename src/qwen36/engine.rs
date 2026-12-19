@@ -1,11 +1,11 @@
 //! Qwen3.6 behind the engine's [`LanguageModel`] interface: what the server
-//! and the bench drive. Resident base models share GPU passes across
-//! sessions. Drafting models can rotate at complete verifier boundaries.
+//! and the bench drive. Resident loads share GPU passes across sessions.
+//! Drafting models can also rotate at complete verifier boundaries.
 
 use std::io::Read;
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::model::{
     LayerState, Logits, PREFILL_ROWS_LIMITED, Qwen36Model, Qwen36State, Scratch,
@@ -15,6 +15,7 @@ use crate::engine::draft_vocab::DraftVocab;
 use crate::engine::{
     BatchRow, CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions,
     PrefixVisitor, RowsInFlight, RowsStepTiming, ScratchApi, Segment, SnapshotApi,
+    VerifyBlock,
 };
 use crate::engine::{prefill, rows};
 use crate::kernels::attention::{KvCache, KvFormat, MAX_SEQ};
@@ -250,8 +251,19 @@ impl DecodeStateApi for Qwen36State {
 
     fn advance(&mut self, n: usize) {
         self.pos += n;
-        if let Some(h) = &self.hybrid {
+        if n > 0
+            && let Some(h) = &self.hybrid
+        {
             h.invalidate_mtp();
+        }
+    }
+
+    fn advance_batch(&mut self) {
+        // Unlike single-session plain decode, the batch keeps both heads
+        // current, including the fallback head on hybrid loads.
+        self.pos += 1;
+        if let Some(m) = &mut self.mtp {
+            m.pos = self.pos;
         }
     }
 
@@ -261,7 +273,11 @@ impl DecodeStateApi for Qwen36State {
     }
 
     fn capacity(&self) -> usize {
-        self.capacity
+        // A full-attention DFlash ring grows independently of the trunk
+        // and may shrink on restore. Stop parking before either fills.
+        self.dflash2
+            .as_ref()
+            .map_or(self.capacity, |d| self.capacity.min(d.full_capacity()))
     }
 
     fn ensure_capacity(&mut self, ctx: &MetalContext, tokens: usize) -> Result<()> {
@@ -763,6 +779,7 @@ impl rows::DeviceGraph for Qwen36Model {
     ) -> Result<crate::metal::ComputePass<'c>> {
         let pass = self.begin(ctx)?;
         pass.set_label("decode rows");
+        let aux = sc.dflash2.as_ref().map(|d| (&d.aux_verify, 0, layout.len()));
         self.encode_rows(
             ctx,
             &pass,
@@ -772,8 +789,33 @@ impl rows::DeviceGraph for Qwen36Model {
             Logits::All,
             None,
             0..self.cfg.n_layer,
-            None,
+            aux,
         )?;
+        if let Some(df) = &self.dflash2 {
+            let dsc = sc.dflash2.as_ref().context("missing DFlash2 scratch")?;
+            // Sliding rings reserve 32 extra slots, so tentative writes
+            // cannot evict a live key. Full-attention rings grow with the
+            // session. Both read only the prefix selected at finish.
+            df.materialize_ctx_rows(
+                ctx,
+                &pass,
+                dsc,
+                &dsc.aux_verify,
+                layout.len(),
+                |i| {
+                    let (st, within) = layout.state_and_offset_at(i);
+                    Ok((
+                        st.dflash2.as_ref().context("missing DFlash2 state")?,
+                        st.pos + within,
+                        0,
+                    ))
+                },
+                &sc.dflash2_dequant,
+            )?;
+        }
+        if let Some(w) = &self.mtp {
+            self.encode_mtp_sessions(ctx, &pass, &layout, sc, ids, w)?;
+        }
         Ok(pass)
     }
 
@@ -785,13 +827,72 @@ impl rows::DeviceGraph for Qwen36Model {
 
 impl crate::engine::Scheduling for Qwen36Model {
     fn max_batch_rows(&self) -> usize {
-        // Fitted loads budget one session. Drafting also needs to keep a
-        // separate head cache or auxiliary taps current for every row.
-        if self.memory_limit.is_some() || self.has_drafter() {
-            0
-        } else {
-            super::model::MAX_ROWS
+        // Fitted loads budget one session.
+        if self.memory_limit.is_some() { 0 } else { super::model::MAX_ROWS }
+    }
+
+    fn max_verify_batch_rows(&self, sc: &Scratch) -> usize {
+        if self.memory_limit.is_some() { 0 } else { sc.verify_rows }
+    }
+
+    fn max_verify_block_drafts(&self) -> usize {
+        // Each run fits one fused GDN step. A single draft (including
+        // ContextCopy on base loads) only needs the pending-row snapshot.
+        // Longer runs require the per-layer replay scratch.
+        self.verify_max_drafts().clamp(1, super::model::MAX_ROWS - 1)
+    }
+
+    fn verify_batch(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Scratch,
+        blocks: &mut [VerifyBlock<'_, Self::State>],
+    ) -> Result<Vec<u32>> {
+        ensure!(
+            blocks.iter().all(|b| b.row.state.spec.is_none()),
+            "a verify pass is already pending"
+        );
+        sc.copy_drafts.clear();
+        sc.packed_verify = true;
+        let draws = rows::verify(self, ctx, sc, blocks);
+        sc.packed_verify = false;
+        draws
+    }
+
+    fn finish_verify_block(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Scratch,
+        block: &mut VerifyBlock<'_, Self::State>,
+        offset: usize,
+        draws: &[u32],
+        kept: usize,
+    ) -> Result<()> {
+        rows::finish_block(sc, block, draws, kept)?;
+        let state = &mut *block.row.state;
+        if kept < draws.len() {
+            state.take_gdn_snapshots();
+            if kept > 1 {
+                let pass = self.begin(ctx)?;
+                self.encode_replay_gdn(ctx, &pass, state, sc, offset, kept - 1)?;
+                pass.commit_wait()?;
+            }
         }
+        if draws.len() > 1
+            && let Some(mtp) = &state.mtp
+        {
+            self.copy_row(&sc.hidden_norm, offset + kept - 1, &mtp.pending_h)?;
+        }
+        let pos = state.pos - kept;
+        state.draft_vocab.note(pos, &[block.row.token]);
+        state.draft_vocab.note(pos + 1, &block.drafts[..kept - 1]);
+        state.last_verified_dflash2 = state.last_draft_dflash2;
+        state.last_mtp_drafts.clear();
+        Ok(())
+    }
+
+    fn supports_speculation_turns(&self) -> bool {
+        self.has_drafter()
     }
 
     rows::device_batch!();
@@ -831,6 +932,9 @@ impl crate::engine::Scheduling for Qwen36Model {
         to: CountsSlot,
     ) -> Result<()> {
         rows::ensure_slot(self, ctx, scratch, to)?;
+        // ContextCopy is staged immediately before verification. Its
+        // marker must never identify a different session's distribution.
+        scratch.copy_drafts.clear();
         swap_session_sampler(
             &mut scratch.sampling,
             &mut scratch.session_samplers,
@@ -1000,7 +1104,7 @@ impl crate::engine::Speculation for Qwen36Model {
         // monotonic counter used by `finish_speculation` so a decode-checkpoint
         // restart can never collide with an earlier or later hybrid MTP draw.
         let mtp_step0 =
-            st.dflash2.as_ref().map_or(step0, |dst| dst.next_rng_step(limit));
+            st.hybrid.as_ref().map_or(step0, |h| h.next_mtp_rng_step(limit));
         self.encode_mtp_chain(
             ctx,
             &pass,
@@ -1248,7 +1352,7 @@ impl crate::engine::Speculation for Qwen36Model {
             let h = self.cfg.hidden;
             let pass = self.begin(ctx)?;
             if need_replay {
-                self.encode_replay_gdn(ctx, &pass, st, sc, accepted)?;
+                self.encode_replay_gdn(ctx, &pass, st, sc, 0, accepted)?;
                 if has_df2
                     || need_pending_mtp
                     || need_mtp_hidden

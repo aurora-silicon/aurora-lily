@@ -61,6 +61,21 @@ fn floors_and_explicit_budgets_do_not_create_room_for_active_sessions() {
 }
 
 #[test]
+fn gpu_batch_admission_respects_both_the_cache_and_physical_headroom() {
+    let (mut limits, mut req) = fixture();
+    limits.gpu_rows = 4;
+    limits.rotation_bytes = None;
+    limits.floor = 12 * GB;
+    for explicit in [None, Some(16 * GB), Some(2 * GB)] {
+        req.cache_bytes = explicit;
+        let plan = limits.plan(&req, 25 * GB, 0);
+        assert_eq!(plan.schedule.max_active, 4);
+        assert_eq!(plan.admission_bytes, explicit.unwrap_or(limits.floor).min(7 * GB));
+        assert_eq!(limits.plan(&req, 33 * GB, 0).admission_bytes, 0);
+    }
+}
+
+#[test]
 fn shrinking_releases_slots_without_reallocating() {
     let mut slots = vec![1, 2, 3, 4];
     for count in [2, 0] {

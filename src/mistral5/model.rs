@@ -7,7 +7,7 @@ mod ane;
 mod spec;
 use crate::ane_ffn::{DEFAULT_PENDING_RING, PendingRing};
 use crate::engine::{
-    BatchRow, CountsSlot, RowsInFlight, RowsStepTiming, prefill,
+    BatchRow, CountsSlot, RowsInFlight, RowsStepTiming, VerifyBlock, prefill,
     rows::{self, Layout},
     scheduling,
 };
@@ -29,9 +29,24 @@ use std::{io::Read as IoRead, path::Path};
 
 const GDP_WORDS: usize = 24 * 64 * 128 + 3 * (3072 + 9216 + 4608);
 const RECURRENT: usize = 32 * GDP_WORDS;
+const EXPERT_WIDTH: usize = 10 * 4096;
 const KV_WIDTHS: [usize; 3] = [256, 256, 128];
 const LAYER_BYTES: usize = (256 + 256 + 128) * 4;
 const TOKEN_BYTES: usize = 8 * LAYER_BYTES;
+
+// Each pending token plus one draft needs two activation rows and one
+// checkpoint. Borrow only the unused tail of a prefill buffer. Short
+// verification never uses matrix scratch, even when it backs the scores.
+fn replay_slots(words: usize, width: usize) -> usize {
+    (words / (RECURRENT + 2 * width)).min(scheduling::DEFAULT_MAX_BATCH).min(ROWS / 2)
+}
+
+// Only two-token runs write checkpoints. Their starts are at least two
+// rows apart even when interleaved with singletons. A serial MTP run
+// starts at zero and keeps its existing per-token stride.
+fn replay_offset(packed: usize) -> usize {
+    packed / 2 * RECURRENT
+}
 
 // MTP key j consumes token j+1. A prefix of length n contains n-1
 // such pairs. Never persist a speculative entry just past that prefix.
@@ -189,6 +204,7 @@ impl DecodeStateApi for State {
 
 pub struct Scratch {
     spec: Option<MtpScratch>,
+    batch_replay: Option<Tensor>,
     next: Tensor,
     inputs: Tensor,
     logits: Tensor,
@@ -401,7 +417,11 @@ impl rows::DeviceGraph for Nano {
         ids: &Tensor,
     ) -> Result<crate::metal::ComputePass<'c>> {
         let ids = ids.view(0, &[layout.len()])?;
-        let g = self.target_rows(ctx, &layout, s, &ids, None, None)?;
+        let replay = match layout {
+            Layout::Blocks(_) => s.batch_replay.as_ref(),
+            _ => None,
+        };
+        let g = self.target_rows(ctx, &layout, s, &ids, replay, None)?;
         g.read(s, &self.w.readout, &s.x)?;
         g.linear(&self.w.output, &s.x, &s.batch_logits, false)?;
         Ok(g.pass)
@@ -410,8 +430,8 @@ impl rows::DeviceGraph for Nano {
 
 impl crate::engine::Scheduling for Nano {
     fn max_batch_rows(&self) -> usize {
-        // Streaming can wait for the router mid-pass. The verifier also
-        // keeps its replay rows in shared scratch.
+        // Streaming can wait for the router mid-pass. MTP needs shifted KV
+        // pairs and a previous hidden vector that only serial passes update.
         if self.placement == Placement::Resident
             && self.limit.is_none()
             && self.w.mtp.is_none()
@@ -423,6 +443,48 @@ impl crate::engine::Scheduling for Nano {
     }
 
     rows::device_batch!();
+
+    fn max_verify_batch_rows(&self, sc: &Scratch) -> usize {
+        sc.batch_replay.as_ref().map_or(0, |t| 2 * (t.numel() / RECURRENT))
+    }
+
+    fn max_verify_block_drafts(&self) -> usize {
+        1
+    }
+
+    fn verify_batch(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Scratch,
+        blocks: &mut [VerifyBlock<'_, State>],
+    ) -> Result<Vec<u32>> {
+        rows::verify(self, ctx, sc, blocks)
+    }
+
+    fn finish_verify_block(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Scratch,
+        block: &mut VerifyBlock<'_, State>,
+        offset: usize,
+        draws: &[u32],
+        kept: usize,
+    ) -> Result<()> {
+        rows::finish_block(sc, block, draws, kept)?;
+        // Sparse keys and values append by position. Only the GDP histories
+        // and matrices need restoring if the draft was discarded.
+        if kept < draws.len() {
+            let Some(replay) = &sc.batch_replay else {
+                anyhow::bail!("missing Nano batch replay scratch");
+            };
+            let saved = replay.view(replay_offset(offset), &[RECURRENT])?;
+            crate::engine::cache::blit_tensors(
+                ctx,
+                std::iter::once((&saved, &block.row.state.recurrent)),
+            )?;
+        }
+        Ok(())
+    }
 
     fn resize_session_slots(
         &self,
@@ -757,9 +819,24 @@ impl LanguageModel for Nano {
             Some(buf) if buf.numel() >= score_words => buf.view(0, &[score_words])?,
             _ => f32s(ctx, score_words)?,
         };
-        let slots = crate::engine::Scheduling::max_batch_rows(self).max(1);
-        let batch_logits = f32s(ctx, slots * VOCAB)?;
+        let mid = f(EXPERT_WIDTH)?;
+        let slots = crate::engine::Scheduling::max_batch_rows(self);
+        let mut outputs = slots.max(1);
+        let mut batch_replay = None;
+        if slots > 1 {
+            // Prefer the buffer with room for more concurrent proposals.
+            // Narrow loads keep plain batching without a new allocation.
+            for (buf, width) in [(&mid, EXPERT_WIDTH), (&scores, CONTEXT)] {
+                let n = replay_slots(buf.numel(), width);
+                if n >= 2 && 2 * n >= outputs {
+                    outputs = 2 * n;
+                    batch_replay = Some(buf.view(outputs * width, &[n * RECURRENT])?);
+                }
+            }
+        }
+        let batch_logits = f32s(ctx, outputs * VOCAB)?;
         Ok(Scratch {
+            batch_replay,
             spec: self
                 .w
                 .mtp
@@ -770,7 +847,7 @@ impl LanguageModel for Nano {
             inputs: u(rows)?,
             logits: batch_logits.view(0, &[VOCAB])?,
             batch_logits,
-            draws: u(slots)?,
+            draws: u(outputs)?,
             session_samplers: Vec::new(),
             sampler: SamplerScratch::new(ctx, VOCAB)?,
             wide: f(9216)?,
@@ -793,7 +870,7 @@ impl LanguageModel for Nano {
             ids: u(rows * 10)?,
             weights: f(10)?,
             latent: f(768)?,
-            mid: f(40960)?,
+            mid,
             expert: f(7680)?,
             // At most one descriptor per slot for either tile width.
             groups: u(rows * 10 * 20 + 4)?,
@@ -1048,9 +1125,11 @@ impl Graph<'_> {
                 let x = run.packed(x, n)?;
                 let hist = state.view(history, &[n * 3])?;
                 let grid = (n / 256, 1, 1);
-                if let Some(buf) = replay {
-                    let checkpoints =
-                        buf.view(history, &[(run.len - 2) * RECURRENT + n * 3])?;
+                if let Some(buf) = replay.filter(|_| run.len > 1) {
+                    let checkpoints = buf.view(
+                        replay_offset(run.offset) + history,
+                        &[(run.len - 2) * RECURRENT + n * 3],
+                    )?;
                     self.dispatch(
                         "nano_conv_verify",
                         &[&x, w, &hist, &checkpoints],
@@ -1083,9 +1162,11 @@ impl Graph<'_> {
                 &*run.packed(&s.mixed, 1536)?,
                 &matrix,
             ];
-            if let Some(buf) = replay {
-                let checkpoints =
-                    buf.view(offset, &[(run.len - 2) * RECURRENT + matrix.numel()])?;
+            if let Some(buf) = replay.filter(|_| run.len > 1) {
+                let checkpoints = buf.view(
+                    replay_offset(run.offset) + offset,
+                    &[(run.len - 2) * RECURRENT + matrix.numel()],
+                )?;
                 tensors[10] = &checkpoints;
                 self.dispatch(
                     "nano_gdp_verify",

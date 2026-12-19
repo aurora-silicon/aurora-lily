@@ -218,9 +218,13 @@ and `lily` HTTP serving (`--mtp-drafts 0`):
   within each image span while global layers remain causal; E4B and audio spans
   remain causal and zero per-layer embedding token IDs on soft-token rows.
 
-Resident models without a drafter or memory limit batch up to four
-requests during decode. Each request has its own KV cache and last
-hidden state. Attention rotates and stores the rows together, then
+Resident models without a memory limit or expert cache batch up to four
+requests during decode, including loads with the companion. Each request
+has its own KV cache and last hidden state. Shared verification restores
+the hidden vector at each request's last retained input so the companion
+can continue after a rejection. See [batching](server.md#batching).
+
+On ordinary shared steps, attention rotates and stores the rows together, then
 splits the keys into disjoint regions of the existing partial buffer.
 Adjacent rows with the same chunk count share a combine dispatch.
 `grouped_gemma_attention_matches_serial` checks the resulting heads and

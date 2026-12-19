@@ -1911,9 +1911,12 @@ loop (`Generator::resume`, speculation and parking included), and with
 `--max-batch 1` the engine runs `Engine::serve` as before. When a request
 arrives while another decodes, the scheduler (`src/serve/batch.rs`) stops
 that one at its next token, admits the newcomer (session lookup, tower,
-durable boundary, prefill, checkpoint, first draw), and from then on runs
-one batched step over all rows per token (`Scheduling::decode_rows`,
-`src/qwen4exp/batch.rs`). A newcomer's prefill stays exclusive on the GPU
+durable boundary, prefill, checkpoint, first draw), and runs a shared GPU
+step over all rows per token (`Scheduling::decode_rows`). With a drafter,
+the scheduler also times short speculative turns for the same group of
+requests. It uses their aggregate throughput to choose a mode, resetting
+the comparison when a request joins or leaves. See [batching](server.md#batching)
+for the thresholds and controls. A newcomer's prefill stays exclusive on the GPU
 but is cut at chunk boundaries, with 8 batched steps of the running rows
 between chunks, so they keep producing about 5 tokens a second meanwhile.
 When the batch shrinks to one row, that row goes back to the
@@ -1927,15 +1930,43 @@ and Mistral 5 Nano share the GPU layer traversal within each model for
 prefill, decode, verification and continuous batching. Four consecutive
 verification tokens make one causal run (`Layout::Sequence`). Four
 independent requests make
-four one-token runs (`Layout::Sessions`). Embeddings, projections,
+four one-token runs (`Layout::Sessions`). Verification across requests
+uses variable-length runs (`Layout::Blocks`). Embeddings, projections,
 normalization, FFNs and the output head operate on the packed rows in
-both cases. Each stateful kernel gets the run's position and cache.
+all three cases. Each stateful kernel gets the run's position and cache.
 The sampler follows the request's slot even when its row changes.
+
+The scheduler reserves one input per request and divides the spare
+rows among predictions, clipping at token limits and checkpoints. For
+example, two requests can each check one prediction in a four-row pass.
+Four requests with the same scratch take an ordinary step. An exact
+suffix match needs no drafter pass. The scheduler checks for matches
+every fourth step of a parked chain, so parking can continue through
+unpredictable text.
+
+The verifier samples from the target at each position. It samples the
+first position of every run before moving to the second, preserving
+penalty order within a slot. Each request keeps its matching prefix
+and the first draw after it, stopping earlier for a stop or insertion.
+The next draw remains pending. Rejected rows lose their penalty counts.
+A prediction is only a guess about the next target draw, so no proposal
+probability or correction distribution is needed. Separate speculative
+turns still use their usual acceptance test.
+
+Qwen3.5/3.6 and Nano restore recurrent state per run. DeepSeek commits
+each retained prefix to its own compressed history. Gemma 4 restores the
+last retained hidden vector for the companion. Glimmer can ignore rejected
+cache rows because the next step overwrites them before use. Other models
+keep ordinary shared steps until they can restore arbitrary prefixes
+independently. No backend needs extra rows on single-request decode.
 
 Glimmer writes each run's rotated local or unrotated global keys and
 values before one shared barrier. Attention uses separate slices of
-split scratch for the requests. The assistant needs a single sequence,
-so batching is available only on resident base loads without a memory limit.
+split scratch for the requests. On resident Glimmer and Qwen3.5/3.6 loads
+with DFlash2, the trunk collects the assistant inputs for each packed row.
+`DFlash2Weights::materialize_ctx_rows` projects them together, then applies
+each request's rotary position and writes the keys and values to its own
+rings. The GPU can queue the next step without reading the inputs back.
 
 On Qwen3.5/3.6 each Gated DeltaNet row reads its own convolution window
 and updates its own recurrent state. Window updates overlap the output
@@ -1943,7 +1974,93 @@ projection. Each attention row rotates at its own position and scatters
 into its own KV cache. The split kernel uses the longest live row to size
 scratch slices and each row's actual length and cache stride for addressing.
 If the slices do not fit, the rows reuse scratch in sequence. Fitted loads
-stay serial and assisted loads keep their existing rotation support.
+stay serial. An MTP head needs only its cache and the last target hidden
+vector during shared decode. If a speculative turn already wrote the
+pending token's cache entry, the first shared step keeps it. Hybrid loads
+update both heads so a later switch has the full prefix.
+
+A speculative turn on these two backends finishes at a verifier boundary.
+The request owns its next proposals, their sampling distributions, penalty
+counts and adaptive depth. A shared step can use the saved proposals for
+verification. It discards the continuation once the prefix changes. The
+next speculative turn starts from the live caches and the updated token
+history. This also applies to steps taken between chunks of another
+request's prompt.
+
+**Shared verification measurements, 2026-12-19.** On the M4 Air with
+AC power, Linux Vulkan and Qwen3.5-4B Q4_K with one native MTP draft,
+`764f847` ran three interleaved pairs (off/on, on/off, off/on). The
+control set `LILY_BATCH_VERIFY=0` in the same binary, leaving adaptive
+turns enabled in both modes. The cross-built release binary used 16
+codegen units with LTO off. Each fresh server warmed up on 15 tokens,
+then served two greedy requests continuing repeated lines of colors
+(80 and 96 tokens) and four continuing synthetic Python functions
+(49, 57, 65 and 83 tokens). Aggregate completion tokens/s over HTTP
+include prefill and queueing.
+
+| Workload | Off, in run order | Automatic, in run order | Medians |
+| --- | --- | --- | --- |
+| Two clients, repetition | 41.7, 41.7, 30.6 | 47.0, 47.2, 39.3 | 41.7 to 47.0 |
+| Four clients, Python | 43.2, 38.5, 37.6 | 42.6, 42.8, 38.2 | 38.5 to 42.6 |
+
+All greedy text matched. Repetition improved in each pair, with a
+12.7% higher median. The four-client results overlap and changed order.
+All four activation rows were occupied until a client finished. This
+test cannot establish a four-client speedup. Sampled requests also
+completed. The measurements apply to these two workloads.
+
+With the same binary and workloads, a second comparison used
+`--mtp-drafts 0` in both modes. The order was copy/off, off/copy,
+copy/off. Only copy mode set `LILY_BATCH_VERIFY=copy`.
+
+| Workload | Off, in run order | Copy, in run order | Medians |
+| --- | --- | --- | --- |
+| Two clients, repetition | 41.5, 35.4, 31.2 | 48.5, 40.1, 36.6 | 35.4 to 40.1 |
+| Four clients, Python | 36.7, 40.6, 31.2 | 46.3, 33.3, 29.9 | 36.7 to 33.3 |
+
+Greedy text matched in all runs. The two-client median rose 13.3%.
+Four-client throughput fell in two pairs and the median fell 9.3%.
+Throughput drifted over the session, even for the controls. Copying
+with an explicitly disabled drafter remains opt-in.
+
+On this revision the M4 Vulkan library suite passed, along with Qwen
+base and MTP comparisons. M5 Max checkpoint comparisons passed for
+Qwen with DFlash2 alone and with MTP fallback, Gemma 4 with and without
+the companion, DeepSeek V4 Flash and Nano. Glimmer used generated weights
+on M1 and a full-size generated target and assistant on M5. The tests
+exercise rejection, penalties and resumed logits. No throughput claim
+extends to those other models or to Metal.
+
+**Earlier scheduler measurements.** Before shared verification,
+Qwen3.5-4B Q4_K with one native MTP draft on an M4 Air (2026-12-19,
+Linux Vulkan, AC power, `4622ad6`) gave these median aggregate
+completion tokens/s over HTTP. Each of three rounds rotated the order
+of all three modes. Each mode started a fresh server, warmed up with a
+15-token completion, then ran two and four simultaneous greedy requests
+on synthetic Python prompts. The timer includes prefill and queueing.
+
+| Clients | Completion lengths | Serial | Automatic | Shared steps during overlap |
+| --- | --- | ---: | ---: | ---: |
+| 2 | 80, 96 | 29.9 | 40.5 | 43.4 |
+| 4 | 49, 57, 65, 83 | 29.6 | 43.1 | 42.6 |
+
+All greedy text matched across modes. The automatic scheduler tried one
+speculative turn per client before choosing shared steps. These short
+requests left little time to amortize that probe. With two clients,
+`LILY_BATCH_SPEC=0` was faster in all three rounds. Four-client results
+varied from 37.8 to 43.3 in automatic mode and 42.5 to 48.8 with shared
+steps, too noisy to rank the two. A separate sampled run checked that
+four requests completed and both paths ran.
+
+On the same revision, the M5 Max Vulkan tests compared serial and
+batched logits, sampled draws, penalties, assistant caches and resumed
+proposals. Qwen3.5-4B passed with DFlash2 alone and with native MTP
+fallback. A single HTTP comparison also matched greedy text at two and
+four clients. Glimmer passed the engine comparison across both ring
+wraps using generated weights with the published 52-layer target and
+five-layer assistant layouts. That checks the execution paths only.
+Glimmer quality and throughput with published weights remain unmeasured
+for concurrent assisted requests.
 
 Gemma 4 and Inkling 2 split runs at their ring write limits. The packed
 offset selects activation rows. The offset within the run advances the

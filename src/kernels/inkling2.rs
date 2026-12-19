@@ -3136,6 +3136,35 @@ pub(crate) fn glimmer_attention(
     }
 }
 
+fn split_grid(max_keys: usize, base_wgs: usize) -> (usize, usize) {
+    let max_chunks = if base_wgs >= 32 && max_keys <= 128 {
+        1
+    } else {
+        let min_chunk = if max_keys <= 128 {
+            16
+        } else if max_keys <= 512 {
+            64
+        } else if max_keys <= 2048 {
+            128
+        } else {
+            256
+        };
+        max_keys.div_ceil(min_chunk).clamp(1, ATTN_SPLIT_MAX_CHUNKS)
+    };
+    let chunk_keys = max_keys.div_ceil(max_chunks).next_multiple_of(16);
+    let chunks = max_keys.div_ceil(chunk_keys).clamp(1, ATTN_SPLIT_MAX_CHUNKS);
+    (chunks, chunk_keys)
+}
+
+/// When verifying independent Glimmer requests, each row must reduce the
+/// same groups of keys it would have summed during ordinary batch decode.
+pub(crate) fn glimmer_run_width(pos: usize, rows: usize, window: usize) -> usize {
+    let groups = 32 / choose_g_step_max(32, 2, 4);
+    let keys = |n: usize| if window == 0 { pos + n } else { (pos + n).min(window) };
+    let plan = split_grid(keys(rows), groups * rows);
+    if (1..=rows).all(|n| split_grid(keys(n), groups) == plan) { rows } else { 1 }
+}
+
 /// Split-K + GQA-shared relative-position bias attention with implicit zero sink
 /// (`head_dim = 128`). `partial` must hold at least `rows * n_head * ATTN_SPLIT_MAX_CHUNKS * 130` f32s.
 #[allow(clippy::too_many_arguments)]
@@ -3167,23 +3196,7 @@ pub(crate) fn attention_split_inner<const SINK: bool>(
 ) -> Result<()> {
     let g_step = choose_g_step_max(n_head, n_head_kv, 4);
     let max_keys = if is_swa { (pos0 + rows).min(window) } else { pos0 + rows }.max(1);
-    let base_wgs = (n_head / g_step) * rows;
-    let max_chunks = if base_wgs >= 32 && max_keys <= 128 {
-        1
-    } else {
-        let min_chunk = if max_keys <= 128 {
-            16
-        } else if max_keys <= 512 {
-            64
-        } else if max_keys <= 2048 {
-            128
-        } else {
-            256
-        };
-        max_keys.div_ceil(min_chunk).clamp(1, ATTN_SPLIT_MAX_CHUNKS)
-    };
-    let chunk_keys = max_keys.div_ceil(max_chunks).next_multiple_of(16);
-    let chunks = max_keys.div_ceil(chunk_keys).clamp(1, ATTN_SPLIT_MAX_CHUNKS);
+    let (chunks, chunk_keys) = split_grid(max_keys, (n_head / g_step) * rows);
 
     if let Some((rp, rb, rc, thr)) = rel_fused {
         ensure!(

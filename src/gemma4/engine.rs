@@ -16,8 +16,8 @@ use super::model::{
 };
 use crate::engine::cache::{Ring, host_copy, host_copy_at};
 use crate::engine::{
-    BatchRow, PrefixVisitor, RowsInFlight, RowsStepTiming, Segment, checkpoint,
-    prefill, rows, scheduling,
+    BatchRow, PrefixVisitor, RowsInFlight, RowsStepTiming, Segment, VerifyBlock,
+    checkpoint, prefill, rows, scheduling,
 };
 use crate::engine::{
     CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi,
@@ -71,6 +71,27 @@ fn rings(st: &Gemma4State) -> impl Iterator<Item = (&Tensor, usize, usize)> {
 }
 
 impl Gemma4State {
+    /// A verifier wrote the entire run into the rings and left its final
+    /// hidden vector in this session. Preserve the extent of the writes for
+    /// snapshot_at, but restart the assistant at the last kept row.
+    fn keep_verified(
+        &mut self,
+        scratch: &mut Scratch,
+        pos0: usize,
+        offset: usize,
+        rows: usize,
+        kept: usize,
+    ) -> Result<()> {
+        if kept < rows {
+            let h = scratch.h_row(offset + kept - 1, self.h_last.numel())?;
+            host_copy(&h, &self.h_last, self.h_last.byte_len());
+        }
+        self.verified_end = self.verified_end.max(pos0 + rows);
+        self.last_drafts.clear();
+        scratch.copy_drafts.clear();
+        Ok(())
+    }
+
     /// The rings' `window` positions below `pos` (fewer at the start) in a
     /// snapshot, `h_last` as it is now; the caller checked the rings hold
     /// them ([`Ring::holds`]).
@@ -774,11 +795,7 @@ impl rows::DeviceGraph for Gemma4Model {
 impl crate::engine::Scheduling for Gemma4Model {
     fn max_batch_rows(&self) -> usize {
         // The expert cache and fitted loads reserve one live session.
-        // Speculative paths also keep per-step data in shared scratch.
-        if self.memory_limit.is_some()
-            || self.expert_cache.is_some()
-            || self.draft.is_some()
-        {
+        if self.memory_limit.is_some() || self.expert_cache.is_some() {
             0
         } else {
             self.verify_max_rows.min(scheduling::DEFAULT_MAX_BATCH)
@@ -786,6 +803,42 @@ impl crate::engine::Scheduling for Gemma4Model {
     }
 
     rows::device_batch!();
+
+    fn max_verify_batch_rows(&self, sc: &Scratch) -> usize {
+        if self.max_batch_rows() == 0 {
+            return 0;
+        }
+        self.verify_max_rows.min(sc.verify_rows())
+    }
+
+    fn verify_batch(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Scratch,
+        blocks: &mut [VerifyBlock<'_, Self::State>],
+    ) -> Result<Vec<u32>> {
+        ensure!(
+            blocks.iter().all(|b| b.row.state.spec.is_none()),
+            "a verify pass is already pending"
+        );
+        // The assistant shares its distribution buffers across requests.
+        // Packed verification samples only from each slot's target logits.
+        rows::verify(self, ctx, sc, blocks)
+    }
+
+    fn finish_verify_block(
+        &self,
+        _ctx: &MetalContext,
+        sc: &mut Scratch,
+        block: &mut VerifyBlock<'_, Self::State>,
+        offset: usize,
+        draws: &[u32],
+        kept: usize,
+    ) -> Result<()> {
+        let pos0 = block.row.state.pos;
+        rows::finish_block(sc, block, draws, kept)?;
+        block.row.state.keep_verified(sc, pos0, offset, draws.len(), kept)
+    }
 
     fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
         if self.max_batch_rows() == 0 {
@@ -945,18 +998,8 @@ impl crate::engine::Speculation for Gemma4Model {
             .take()
             .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
         let kept = crate::spec_control::kept_rows(accepted, rows)?;
-        // Rows past the accepted ones wrote cache slots that later
-        // positions overwrite before anything reads them.
-        state.verified_end = state.verified_end.max(pos0 + rows);
+        state.keep_verified(scratch, pos0, 0, rows, kept)?;
         state.pos = pos0 + kept;
-        state.last_drafts.clear();
-        scratch.copy_drafts.clear();
-        // The pass left its last row's hidden in h_last; the draft model's
-        // input is the last kept row's (the GPU is idle on both).
-        if kept < rows {
-            let h = scratch.h_row(accepted, self.cfg.hidden)?;
-            host_copy(&h, &state.h_last, state.h_last.byte_len());
-        }
         if params.uses_penalties() {
             scratch.sampler().uncount_rejected(&draws, kept);
         }

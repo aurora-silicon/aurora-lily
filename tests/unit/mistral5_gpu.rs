@@ -463,6 +463,36 @@ fn nano_verify_window_respects_scratch_budget() {
 }
 
 #[test]
+fn nano_packed_replay_fits_unused_prefill_rows() {
+    assert_eq!(replay_slots(ROWS * CONTEXT, CONTEXT), 0);
+    assert_eq!(replay_slots(ane::SCORE_ROWS * CONTEXT, CONTEXT), 3);
+    assert_eq!(replay_slots(ane::MAX_ROWS * EXPERT_WIDTH, EXPERT_WIDTH), 4);
+    for width in [CONTEXT, EXPERT_WIDTH] {
+        for n in 1..=scheduling::DEFAULT_MAX_BATCH {
+            let words = n * RECURRENT + 2 * n * width;
+            assert_eq!(replay_slots(words - 1, width), n - 1);
+            assert_eq!(replay_slots(words, width), n);
+        }
+    }
+    // A pending-only request can push the next block to an odd offset.
+    // Its neighbour must still have a distinct, in-bounds snapshot.
+    for mask in 0..16 {
+        let mut offset = 0;
+        let mut end = 0;
+        for i in 0..4 {
+            if mask & (1 << i) != 0 {
+                assert!(replay_offset(offset) >= end);
+                end = replay_offset(offset) + RECURRENT;
+                offset += 2;
+            } else {
+                offset += 1;
+            }
+        }
+        assert!(end <= offset / 2 * RECURRENT);
+    }
+}
+
+#[test]
 fn nano_confidence_gate_keeps_a_contiguous_prefix() {
     assert_eq!(spec::gated_len(&[]), 1);
     assert_eq!(spec::gated_len(&[0.4]), 2);
@@ -995,6 +1025,8 @@ fn nano_disk_prefix_keeps_only_complete_mtp_pairs() -> Result<()> {
 #[test]
 #[ignore = "requires resident LILY_MISTRAL5_DIR"]
 fn nano_batch_matches_serial() -> Result<()> {
+    use crate::engine::Scheduling;
+
     let ctx = MetalContext::new()?;
     let dir = std::env::var("LILY_MISTRAL5_DIR")?;
     let model = Nano::load(&ctx, Path::new(&dir), &LoadOptions::default())?;
@@ -1002,5 +1034,70 @@ fn nano_batch_matches_serial() -> Result<()> {
     // Feed the actual prompts since Nano does not clear unused KV rows.
     rows::tests::compare_prompts(&ctx, &model, [0; 4], [2046, 2083, 95, 254], |s| {
         &s.sampler
-    })
+    })?;
+    if model.prefill_rows >= ane::SCORE_ROWS {
+        rows::tests::compare_blocks(&ctx, &model, |s| &s.sampler)?;
+
+        // Fill every checkpoint, including the last one in the tail of
+        // the expert or score buffer. Zero synthetic prefixes explicitly
+        // so the sparse indexer reads defined keys across its cutover.
+        let mut sc = model.new_scratch_with_capacity(&ctx, 2052)?;
+        let width = model.max_verify_batch_rows(&sc);
+        assert_eq!(width, if model.prefill_rows == ane::MAX_ROWS { 8 } else { 6 });
+        let mut states = Vec::new();
+        for i in 0..width / 2 {
+            let mut state = model.new_state(&ctx, 2052)?;
+            for t in &state.kv {
+                t.zero_fill();
+            }
+            state.advance(2047 + i);
+            states.push(state);
+        }
+        let params = SamplingParams::greedy();
+        let mut blocks: Vec<_> = states
+            .iter_mut()
+            .enumerate()
+            .map(|(slot, state)| VerifyBlock {
+                row: BatchRow {
+                    state,
+                    slot,
+                    token: 1000 + slot as u32,
+                    draw: Draw { params: &params, step: 1 },
+                },
+                drafts: &[42],
+            })
+            .collect();
+        let draws = model.verify_batch(&ctx, &mut sc, &mut blocks)?;
+        for (i, b) in blocks.iter_mut().enumerate() {
+            let start = 2 * i;
+            model.finish_verify_block(
+                &ctx,
+                &mut sc,
+                b,
+                start,
+                &draws[start..start + 2],
+                if i == 0 { 2 } else { 1 },
+            )?;
+        }
+        for b in blocks {
+            let mut row = b.row;
+            let i = row.slot;
+            let saved = row.state.snapshot(&ctx)?;
+            row.state.reset()?;
+            row.state.advance(2047 + i);
+            let next =
+                model.decode_rows(&ctx, &mut sc, std::slice::from_mut(&mut row))?;
+            assert_eq!(draws[2 * i], next[0]);
+            if i == 0 {
+                row.token = 42;
+                row.draw.step += 1;
+                let next =
+                    model.decode_rows(&ctx, &mut sc, std::slice::from_mut(&mut row))?;
+                assert_eq!(draws[1], next[0]);
+            }
+            assert_eq!(saved.pos, row.state.pos);
+            assert!(saved.recurrent.contents() == row.state.recurrent.contents());
+        }
+    }
+    Ok(())
 }

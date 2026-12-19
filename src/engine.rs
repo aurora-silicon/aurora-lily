@@ -272,6 +272,12 @@ pub trait DecodeStateApi: Sized {
     /// passes that write them).
     fn advance(&mut self, n: usize);
 
+    /// Record a committed batch step. Some graphs also advance auxiliary
+    /// caches that ordinary single-token decode does not maintain.
+    fn advance_batch(&mut self) {
+        self.advance(1);
+    }
+
     /// Sets what every token fed from now on adds to its sequence index to
     /// get its rotary position: the prompt's `rope_delta`
     /// ([`crate::engine::media::Positions`]), 0 for text. A pure function of the
@@ -791,6 +797,13 @@ pub struct BatchRow<'r, S> {
     pub slot: usize,
 }
 
+/// One contiguous causal run. Only its first input is committed to the
+/// stream. The following inputs predict draws from the preceding rows.
+pub struct VerifyBlock<'a, S> {
+    pub row: BatchRow<'a, S>,
+    pub drafts: &'a [u32],
+}
+
 /// Where a request's penalty counts live: the engine's own sampler (the
 /// single-session paths: prefill draws, the decode loop, speculation) or
 /// the sampler of a batch slot while the request decodes in a batch.
@@ -1132,6 +1145,50 @@ pub trait Prefill: ModelState {
 
 /// Single-step, multi-row and time-sliced execution capabilities.
 pub trait Scheduling: ModelState {
+    /// Total activation rows that can verify independent requests in one
+    /// pass. Opt in only if each run can roll back to any accepted prefix.
+    fn max_verify_batch_rows(&self, _sc: &Self::Scratch) -> usize {
+        0
+    }
+
+    /// Recurrent models may have less replay space per run than the total
+    /// number of activations available to the graph.
+    fn max_verify_block_drafts(&self) -> usize {
+        usize::MAX
+    }
+
+    /// Draw from the target at every packed position. The caller finishes
+    /// every block before reusing scratch, even on an early stop.
+    fn verify_batch(
+        &self,
+        _ctx: &MetalContext,
+        _sc: &mut Self::Scratch,
+        _blocks: &mut [VerifyBlock<'_, Self::State>],
+    ) -> Result<Vec<u32>> {
+        anyhow::bail!("this model cannot verify multiple requests")
+    }
+
+    /// Keep exactly the consumed inputs, including the pending token.
+    /// Draws and kept are local to the block. Offset indexes packed scratch.
+    fn finish_verify_block(
+        &self,
+        _ctx: &MetalContext,
+        _sc: &mut Self::Scratch,
+        _block: &mut VerifyBlock<'_, Self::State>,
+        _offset: usize,
+        _draws: &[u32],
+        _kept: usize,
+    ) -> Result<()> {
+        anyhow::bail!("this model cannot finish a packed verification")
+    }
+
+    /// Can a row keep a speculative continuation across GPU batch scheduler
+    /// turns? Every proposal and sampling distribution must move with its
+    /// session when the engine lends its scratch to another request.
+    fn supports_speculation_turns(&self) -> bool {
+        false
+    }
+
     /// Whether [`Self::encode_parked_step`] is available: the model can take a
     /// decode step that is committed before its per-token host inputs exist
     /// and blocks on the GPU until [`Self::release_parked`].

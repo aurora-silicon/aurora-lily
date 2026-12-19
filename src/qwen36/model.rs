@@ -1,7 +1,7 @@
 //! Qwen3.6 on the GPU: weights mapped read-only from the GGUF, the
 //! per-session caches and recurrent state, and the forward pass over up to
 //! [`Qwen36Model::prefill_rows`] consecutive tokens at a time (decode is
-//! one row), or independent decode rows sharing the same weights.
+//! one row), or independent decode and verification runs sharing the same weights.
 //!
 //! The graph is llama.cpp's `qwen35moe` (`src/models/qwen35moe.cpp`), which
 //! defines what the file's tensors mean: 40 layers, three Gated DeltaNet
@@ -13,7 +13,7 @@
 
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::config::Config;
 use crate::engine::draft_vocab::{
@@ -277,8 +277,8 @@ fn load_block(m: &Mapped, cfg: &Config, il: usize, recurrent: bool) -> Result<La
     })
 }
 
-/// Consecutive tokens advance the same mixer state. Independent decode
-/// rows instead read and update one session each, in the supplied order.
+/// A single run advances one mixer state. A packed batch supplies one
+/// state per run, including any local rollback point.
 enum BlockState<'a, 'r> {
     Sequence {
         layer: &'a LayerState,
@@ -989,6 +989,9 @@ pub struct Scratch {
     /// Maximum decode/verify rows this scratch holds (`>= MAX_ROWS`; up to
     /// `WIDE_MAX_DRAFTS + 1` on `>= 48 GiB` full-resident devices).
     pub(super) verify_rows: usize,
+    /// Packed verification must use the same K-split reductions as the
+    /// individual requests, even if their combined row count exceeds four.
+    pub(super) packed_verify: bool,
     /// External `ContextCopy` drafts whose point-mass distributions were
     /// written into `draft_dists` via `set_copy_draft_dists`, consumed by the
     /// next `verify` call.
@@ -1162,6 +1165,7 @@ impl Scratch {
             cat: f(r * 2 * h)?,
             max_rows: r,
             verify_rows,
+            packed_verify: false,
             copy_drafts: Vec::new(),
             mtp_hn: f(verify_rows * h)?,
             mtp_hn_step: f(h)?,
@@ -1556,7 +1560,7 @@ impl Qwen36Model {
                         &sc.xn,
                         None,
                         m,
-                        sc.verify_rows,
+                        sc,
                     )
                 },
             )?;
@@ -1574,7 +1578,7 @@ impl Qwen36Model {
                 &sc.xn,
                 xb,
                 m,
-                sc.verify_rows,
+                sc,
             )?;
             pass.memory_barrier()?;
         }
@@ -1646,7 +1650,7 @@ impl Qwen36Model {
             )?;
         } else {
             let xb = self.bf16_input(ctx, &pass, sc, &sc.y, cfg.gdn_inner(), m)?;
-            self.proj(ctx, &pass, &[(&w.out, &sc.mix)], &sc.y, xb, m, sc.verify_rows)?;
+            self.proj(ctx, &pass, &[(&w.out, &sc.mix)], &sc.y, xb, m, sc)?;
             pass.memory_barrier()?;
         }
         Ok(pass)
@@ -1692,7 +1696,7 @@ impl Qwen36Model {
             )?;
         } else {
             let xb = self.bf16_input(ctx, &pass, sc, &sc.xn, cfg.hidden, m)?;
-            self.proj(ctx, &pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m, sc.verify_rows)?;
+            self.proj(ctx, &pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m, sc)?;
             self.proj(
                 ctx,
                 &pass,
@@ -1700,7 +1704,7 @@ impl Qwen36Model {
                 &sc.xn,
                 xb,
                 m,
-                sc.verify_rows,
+                sc,
             )?;
             pass.memory_barrier()?;
         }
@@ -1782,7 +1786,7 @@ impl Qwen36Model {
             )?;
         } else {
             let xb = self.bf16_input(ctx, &pass, sc, &sc.y, nq * d, m)?;
-            self.proj(ctx, &pass, &[(&w.o, &sc.mix)], &sc.y, xb, m, sc.verify_rows)?;
+            self.proj(ctx, &pass, &[(&w.o, &sc.mix)], &sc.y, xb, m, sc)?;
             pass.memory_barrier()?;
         }
         Ok(pass)
@@ -1873,7 +1877,9 @@ impl Qwen36Model {
                 sc,
                 &self.layers[il],
                 match layout {
-                    Layout::Sessions(_) => BlockState::Sessions { rows: layout, il },
+                    Layout::Sessions(_) | Layout::Blocks(_) => {
+                        BlockState::Sessions { rows: layout, il }
+                    }
                     Layout::Sequence { state, .. } => BlockState::Sequence {
                         layer: &state.layers[il],
                         pos: state.pos,
@@ -2285,16 +2291,112 @@ impl Qwen36Model {
                     hn,
                     None,
                     1,
-                    sc.verify_rows,
+                    sc,
                 )?;
             }
             pass.memory_barrier()?;
             return Ok(sc.narrow_logits.clone());
         }
         let out = sc.logits.view(0, &[self.cfg.vocab])?;
-        self.proj(ctx, pass, &[(head, &out)], hn, None, 1, sc.verify_rows)?;
+        self.proj(ctx, pass, &[(head, &out)], hn, None, 1, sc)?;
         pass.memory_barrier()?;
         Ok(out)
+    }
+
+    /// Embed each token and combine it with its preceding trunk hidden.
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_input(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Scratch,
+        w: &MtpW,
+        tokens: &Tensor,
+        hin: &Tensor,
+        m: usize,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        k::embed(ctx, pass, &self.embed, tokens, &sc.xn, m)?;
+        pass.memory_barrier()?;
+        k::mtp_cat(
+            ctx,
+            pass,
+            &sc.xn,
+            hin,
+            &w.enorm,
+            &w.hnorm,
+            &sc.cat,
+            m,
+            cfg.hidden,
+            cfg.rms_eps,
+        )?;
+        pass.memory_barrier()?;
+        let xb = self.bf16_input(ctx, pass, sc, &sc.cat, 2 * cfg.hidden, m)?;
+        self.proj(ctx, pass, &[(&w.eh_proj, &sc.x)], &sc.cat, xb, m, sc)?;
+        pass.memory_barrier()
+    }
+
+    /// The MTP prefix needs just the K/V projections. Each run starts with
+    /// the session's pending hidden and pairs its draft tokens with the
+    /// preceding verifier rows. The accepted length later selects the next
+    /// pending hidden for runs that can roll back.
+    pub(super) fn encode_mtp_sessions(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        rows: &Layout<'_, Qwen36State>,
+        sc: &Scratch,
+        ids: &Tensor,
+        w: &MtpW,
+    ) -> Result<()> {
+        use crate::kernels::elementwise::copy_words;
+
+        let Mixer::Attn(attn) = &w.layer.mixer else {
+            anyhow::bail!("MTP requires an attention block")
+        };
+        let m = rows.len();
+        let cfg = &self.cfg;
+        let h = cfg.hidden;
+        let kv = cfg.kv_width();
+        // The embedding barrier in mtp_input also orders these copies.
+        for run in rows.runs() {
+            let mtp = run.state.mtp.as_ref().context("missing MTP state")?;
+            let start = run.offset * h;
+            copy_words(ctx, pass, &mtp.pending_h, &sc.hbuf.view(start, &[h])?)?;
+            if run.len > 1 {
+                let width = (run.len - 1) * h;
+                copy_words(
+                    ctx,
+                    pass,
+                    &sc.hidden_norm.view(start, &[width])?,
+                    &sc.hbuf.view(start + h, &[width])?,
+                )?;
+            }
+        }
+        self.mtp_input(ctx, pass, sc, w, ids, &sc.hbuf, m)?;
+        self.rmsnorm(ctx, pass, &sc.x, &w.layer.attn_norm, &sc.xn, m)?;
+        pass.memory_barrier()?;
+        self.attention_prepare_sessions(ctx, pass, sc, attn, rows, false)?;
+        for run in rows.runs() {
+            let pos = run.state.pos;
+            let mtp = run.state.mtp.as_ref().context("missing MTP state")?;
+            // A speculative turn can already have written the pending
+            // token's pair while proposing. Its older pending_h cannot
+            // reconstruct that pair, so leave the valid row intact.
+            let skip = usize::from(mtp.pos > pos);
+            if skip < run.len {
+                let shape = [run.len - skip, cfg.n_head_kv, cfg.head_dim];
+                let view = |t: &Tensor| t.view((run.offset + skip) * kv, &shape);
+                attn::scatter_kv(ctx, pass, mtp.k.kv(), &view(&sc.kb)?, pos + skip)?;
+                attn::scatter_kv(ctx, pass, mtp.v.kv(), &view(&sc.vb)?, pos + skip)?;
+            }
+            if run.len == 1 {
+                // A queued decode successor consumes this before host readback.
+                let hidden = sc.hidden_norm.view(run.offset * h, &[h])?;
+                copy_words(ctx, pass, &hidden, &mtp.pending_h)?;
+            }
+        }
+        Ok(())
     }
 
     /// Runs the MTP block over `m` pairs without running the LM head: writes
@@ -2321,24 +2423,7 @@ impl Qwen36Model {
         let ms = st.mtp.as_ref().ok_or_else(|| anyhow::anyhow!("no MTP state"))?;
         ensure!((1..=sc.max_rows).contains(&m), "MTP over {m} pairs");
         ensure!(pos0 + m <= st.capacity, "MTP rows past the state's capacity");
-        k::embed(ctx, pass, &self.embed, tokens, &sc.xn, m)?;
-        pass.memory_barrier()?;
-        k::mtp_cat(
-            ctx,
-            pass,
-            &sc.xn,
-            hin,
-            &w.enorm,
-            &w.hnorm,
-            &sc.cat,
-            m,
-            cfg.hidden,
-            cfg.rms_eps,
-        )?;
-        pass.memory_barrier()?;
-        let xb = self.bf16_input(ctx, pass, sc, &sc.cat, 2 * cfg.hidden, m)?;
-        self.proj(ctx, pass, &[(&w.eh_proj, &sc.x)], &sc.cat, xb, m, sc.verify_rows)?;
-        pass.memory_barrier()?;
+        self.mtp_input(ctx, pass, sc, w, tokens, hin, m)?;
         let ls = LayerState::Attn { k: ms.k.clone(), v: ms.v.clone() };
         self.encode_block(
             ctx,
@@ -2456,7 +2541,7 @@ impl Qwen36Model {
         let cfg = &self.cfg;
         let head = self.draft_head.as_ref().unwrap_or(&self.output);
         let hn = sc.mtp_hn.view(0, &[drafts * cfg.hidden])?;
-        self.proj(ctx, pass, &[(head, &sc.logits)], &hn, None, drafts, sc.verify_rows)?;
+        self.proj(ctx, pass, &[(head, &sc.logits)], &hn, None, drafts, sc)?;
         pass.memory_barrier()?;
         for j in 0..drafts {
             let logits = sc.logits.view(j * cfg.vocab, &[cfg.vocab])?;
@@ -2537,7 +2622,7 @@ impl Qwen36Model {
             &sc.hidden_norm,
             None,
             rows,
-            sc.verify_rows,
+            sc,
         )?;
         pass.memory_barrier()
     }
@@ -2555,9 +2640,10 @@ impl Qwen36Model {
         x: &Tensor,
         xb: Option<&Tensor>,
         m: usize,
-        verify_rows: usize,
+        sc: &Scratch,
     ) -> Result<()> {
         ensure!(!sets.is_empty(), "projection of 0 sets");
+        let verify_rows = sc.verify_rows;
         if m <= verify_rows {
             // The K-split Q8_0/F32 GEMVs only cover 1..=4 rows; for m > 4 over
             // weight types with 8-row single-read GEMV kernels, fall through to
@@ -2565,7 +2651,7 @@ impl Qwen36Model {
             // reads them twice instead of four times.
             if sets.len() == 1
                 && k::gemv_q8_0_k4096_takes(sets[0].0)
-                && use_narrow_gemv(m, sets[0].0.ty)
+                && (sc.packed_verify || use_narrow_gemv(m, sets[0].0.ty))
             {
                 return gemv_chunks(sets, x, m, MAX_ROWS, |group, xv, _, rows| {
                     let (w, y) = group[0];
@@ -2573,7 +2659,8 @@ impl Qwen36Model {
                 });
             }
             if sets.iter().all(|(w, _)| k::gemv_k2048_takes(w))
-                && sets.iter().any(|(w, _)| use_narrow_gemv(m, w.ty))
+                && (sc.packed_verify
+                    || sets.iter().any(|(w, _)| use_narrow_gemv(m, w.ty)))
             {
                 return gemv_chunks(sets, x, m, MAX_ROWS, |group, xv, _, rows| {
                     k::gemv_k2048(ctx, pass, group, xv, rows)
@@ -2629,7 +2716,7 @@ impl Qwen36Model {
             &sc.xn,
             xb,
             m,
-            sc.verify_rows,
+            sc,
         )?;
         pass.memory_barrier()?;
         Ok(GdnParams {
@@ -2654,21 +2741,35 @@ impl Qwen36Model {
     ) -> Result<()> {
         let cfg = &self.cfg;
         let m = rows.len();
-        let input = &sc.gdn_input;
+        // A partial acceptance beyond the pending row needs the accepted
+        // draft inputs again. Single drafts can always just swap the snapshot.
+        let input = match rows {
+            Layout::Blocks(b) if b.iter().any(|block| block.drafts.len() > 1) => {
+                sc.replay[il].as_ref().context("missing GDN verify inputs")?
+            }
+            _ => &sc.gdn_input,
+        };
         let p = self.gdn_project(ctx, pass, sc, input, w, m)?;
-        fn state(s: &Qwen36State, il: usize) -> Result<GdnState<'_>> {
-            let LayerState::Gdn { conv, s, .. } = &s.layers[il] else {
+        fn state(
+            st: &Qwen36State,
+            il: usize,
+            len: usize,
+        ) -> Result<(GdnState<'_>, Option<GdnSnapshot<'_>>)> {
+            let LayerState::Gdn { conv, s, conv_alt, s_alt } = &st.layers[il] else {
                 anyhow::bail!("GDN layer {il} has attention state")
             };
-            Ok(GdnState { conv, s })
+            let snap =
+                (len > 1).then_some(GdnSnapshot { row: 0, conv: conv_alt, s: s_alt });
+            Ok((GdnState { conv, s }, snap))
         }
         for run in rows.runs() {
+            let (st, snap) = state(run.state, il, run.len)?;
             k::gdn_step(
                 ctx,
                 pass,
                 &p,
-                &state(run.state, il)?,
-                None,
+                &st,
+                snap.as_ref(),
                 &*run.packed(&input.qkv, cfg.gdn_qkv())?,
                 &*run.packed(&input.ga, cfg.gdn_v_heads)?,
                 &*run.packed(&input.gb, cfg.gdn_v_heads)?,
@@ -2681,17 +2782,18 @@ impl Qwen36Model {
         }
         pass.memory_barrier()?;
         for run in rows.runs() {
+            let (st, snap) = state(run.state, il, run.len)?;
             k::gdn_conv_window(
                 ctx,
                 pass,
                 &p,
-                &state(run.state, il)?,
-                None,
+                &st,
+                snap.as_ref(),
                 &*run.packed(&input.qkv, cfg.gdn_qkv())?,
                 run.len,
             )?;
         }
-        self.proj(ctx, pass, &[(&w.out, &sc.mix)], &sc.y, None, m, sc.verify_rows)?;
+        self.proj(ctx, pass, &[(&w.out, &sc.mix)], &sc.y, None, m, sc)?;
         pass.memory_barrier()
     }
 
@@ -2761,18 +2863,19 @@ impl Qwen36Model {
             k::gdn_conv_window(ctx, pass, &p, st, snap, &input.qkv, m)?;
         }
         let xb = self.bf16_input(ctx, pass, sc, &sc.y, cfg.gdn_inner(), m)?;
-        self.proj(ctx, pass, &[(&w.out, &sc.mix)], &sc.y, xb, m, sc.verify_rows)?;
+        self.proj(ctx, pass, &[(&w.out, &sc.mix)], &sc.y, xb, m, sc)?;
         pass.memory_barrier()
     }
 
-    /// Encodes GDN replay of `rows` accepted rows into `pass` after swapping
-    /// in the row-zero snapshot (zero extra submit/wait round-trip).
+    /// Replay the accepted drafts after restoring this run's pending row.
+    /// Its projected inputs start at `offset` in each layer's packed scratch.
     pub(super) fn encode_replay_gdn(
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
         st: &Qwen36State,
         sc: &Scratch,
+        offset: usize,
         rows: usize,
     ) -> Result<()> {
         let cfg = &self.cfg;
@@ -2787,7 +2890,8 @@ impl Qwen36Model {
             let input = input
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("missing GDN verify inputs"))?;
-            let after_first = |t: &Tensor, width| t.view(width, &[rows * width]);
+            let after_first =
+                |t: &Tensor, width| t.view((offset + 1) * width, &[rows * width]);
             let qkv = after_first(&input.qkv, cfg.gdn_qkv())?;
             let ga = after_first(&input.ga, cfg.gdn_v_heads)?;
             let gb = after_first(&input.gb, cfg.gdn_v_heads)?;
@@ -2852,19 +2956,55 @@ impl Qwen36Model {
         sc: &Scratch,
         w: &AttnW,
         m: usize,
+        queries: bool,
     ) -> Result<()> {
         let cfg = &self.cfg;
         let xb = self.bf16_input(ctx, pass, sc, &sc.xn, cfg.hidden, m)?;
-        self.proj(ctx, pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m, sc.verify_rows)?;
-        self.proj(
-            ctx,
-            pass,
-            &[(&w.k, &sc.ak), (&w.v, &sc.av)],
-            &sc.xn,
-            xb,
-            m,
-            sc.verify_rows,
-        )?;
+        if queries {
+            self.proj(ctx, pass, &[(&w.q, &sc.qg)], &sc.xn, xb, m, sc)?;
+        }
+        self.proj(ctx, pass, &[(&w.k, &sc.ak), (&w.v, &sc.av)], &sc.xn, xb, m, sc)?;
+        pass.memory_barrier()
+    }
+
+    /// The MTP cache update uses the same packed projections and per-row
+    /// rotary positions as trunk attention. Zero query heads makes the
+    /// preparation kernel process only keys and values.
+    fn attention_prepare_sessions(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sc: &Scratch,
+        w: &AttnW,
+        rows: &Layout<'_, Qwen36State>,
+        queries: bool,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let m = rows.len();
+        let (nq, nkv, d) = (cfg.n_head, cfg.n_head_kv, cfg.head_dim);
+        let (q, kv) = (nq * d, nkv * d);
+        self.attention_project(ctx, pass, sc, w, m, queries)?;
+        for run in rows.runs() {
+            k::attn_prep(
+                ctx,
+                pass,
+                &*run.packed(&sc.qg, 2 * q)?,
+                &*run.packed(&sc.ak, kv)?,
+                &*run.packed(&sc.av, kv)?,
+                &w.q_norm,
+                &w.k_norm,
+                &*run.packed(&sc.qb, q)?,
+                &*run.packed(&sc.kb, kv)?,
+                &*run.packed(&sc.vb, kv)?,
+                run.len,
+                if queries { nq } else { 0 },
+                nkv,
+                run.state.pos,
+                cfg.rope_dim,
+                cfg.rope_theta,
+                cfg.rms_eps,
+            )?;
+        }
         pass.memory_barrier()
     }
 
@@ -2880,42 +3020,20 @@ impl Qwen36Model {
         let cfg = &self.cfg;
         let m = rows.len();
         let (nq, nkv, d) = (cfg.n_head, cfg.n_head_kv, cfg.head_dim);
-        let (q, kv) = (nq * d, nkv * d);
-        self.attention_project(ctx, pass, sc, w, m)?;
-        for run in rows.runs() {
-            k::attn_prep(
-                ctx,
-                pass,
-                &*run.packed(&sc.qg, 2 * q)?,
-                &*run.packed(&sc.ak, kv)?,
-                &*run.packed(&sc.av, kv)?,
-                &w.q_norm,
-                &w.k_norm,
-                &*run.packed(&sc.qb, q)?,
-                &*run.packed(&sc.kb, kv)?,
-                &*run.packed(&sc.vb, kv)?,
-                run.len,
-                nq,
-                nkv,
-                run.state.pos,
-                cfg.rope_dim,
-                cfg.rope_theta,
-                cfg.rms_eps,
-            )?;
-        }
-        pass.memory_barrier()?;
+        let kv = nkv * d;
+        self.attention_prepare_sessions(ctx, pass, sc, w, rows, true)?;
         let cache = |r: usize| -> Result<_> {
-            let state = rows.state_at(r);
+            let (state, within) = rows.state_and_offset_at(r);
             let LayerState::Attn { k, v } = &state.layers[il] else {
                 anyhow::bail!("attention row {r} has GDN state")
             };
-            Ok((k.kv(), v.kv(), state.pos + 1))
+            Ok((k.kv(), v.kv(), state.pos + within + 1))
         };
-        for r in 0..m {
-            let (k, v, len) = cache(r)?;
-            let view = |t: &Tensor| t.view(r * kv, &[1, nkv, d]);
-            attn::scatter_kv(ctx, pass, k, &view(&sc.kb)?, len - 1)?;
-            attn::scatter_kv(ctx, pass, v, &view(&sc.vb)?, len - 1)?;
+        for run in rows.runs() {
+            let (k, v, _) = cache(run.offset)?;
+            let view = |t: &Tensor| t.view(run.offset * kv, &[run.len, nkv, d]);
+            attn::scatter_kv(ctx, pass, k, &view(&sc.kb)?, run.state.pos)?;
+            attn::scatter_kv(ctx, pass, v, &view(&sc.vb)?, run.state.pos)?;
         }
         pass.memory_barrier()?;
         attn::sdpa_decode_split64_gated_rows(
@@ -2931,7 +3049,7 @@ impl Qwen36Model {
             (&sc.split_partials, &sc.split_stats),
         )?;
         pass.memory_barrier()?;
-        self.proj(ctx, pass, &[(&w.o, &sc.mix)], &sc.y, None, m, sc.verify_rows)?;
+        self.proj(ctx, pass, &[(&w.o, &sc.mix)], &sc.y, None, m, sc)?;
         pass.memory_barrier()
     }
 
@@ -2949,7 +3067,7 @@ impl Qwen36Model {
     ) -> Result<()> {
         let cfg = &self.cfg;
         let (nq, nkv, d) = (cfg.n_head, cfg.n_head_kv, cfg.head_dim);
-        self.attention_project(ctx, pass, sc, w, m)?;
+        self.attention_project(ctx, pass, sc, w, m, true)?;
         k::attn_prep(
             ctx,
             pass,
@@ -3009,7 +3127,7 @@ impl Qwen36Model {
         }
         pass.memory_barrier()?;
         let xb = self.bf16_input(ctx, pass, sc, &sc.y, nq * d, m)?;
-        self.proj(ctx, pass, &[(&w.o, &sc.mix)], &sc.y, xb, m, sc.verify_rows)?;
+        self.proj(ctx, pass, &[(&w.o, &sc.mix)], &sc.y, xb, m, sc)?;
         pass.memory_barrier()
     }
 
@@ -3046,20 +3164,12 @@ impl Qwen36Model {
         let cfg = &self.cfg;
         let ff = cfg.ff_dense;
         let xb = self.bf16_input(ctx, pass, sc, &sc.xn, cfg.hidden, m)?;
-        self.proj(
-            ctx,
-            pass,
-            &[(gate, &sc.sfg), (up, &sc.sfu)],
-            &sc.xn,
-            xb,
-            m,
-            sc.verify_rows,
-        )?;
+        self.proj(ctx, pass, &[(gate, &sc.sfg), (up, &sc.sfu)], &sc.xn, xb, m, sc)?;
         pass.memory_barrier()?;
         g::swiglu(ctx, pass, &sc.sfg, &sc.sfu, &sc.sfm, m * ff, 0.0)?;
         pass.memory_barrier()?;
         let xb = self.bf16_input(ctx, pass, sc, &sc.sfm, ff, m)?;
-        self.proj(ctx, pass, &[(down, &sc.sout)], &sc.sfm, xb, m, sc.verify_rows)?;
+        self.proj(ctx, pass, &[(down, &sc.sout)], &sc.sfm, xb, m, sc)?;
         pass.memory_barrier()?;
         match next_norm {
             Some(w) => k::residual_norm(
@@ -3119,7 +3229,7 @@ impl Qwen36Model {
             &sc.xn,
             xb,
             m,
-            sc.verify_rows,
+            sc,
         )?;
         pass.memory_barrier()?;
         if cfg.n_expert == 256 && used == 8 {
@@ -3133,15 +3243,7 @@ impl Qwen36Model {
             // A prompt run: the gated shared expert, then the routed experts
             // grouped by expert on the matrix units add their sum to it.
             let xb = self.bf16_input(ctx, pass, sc, &sc.sfm, cfg.ff_shared, m)?;
-            self.proj(
-                ctx,
-                pass,
-                &[(&f.sh_down, &sc.sout)],
-                &sc.sfm,
-                xb,
-                m,
-                sc.verify_rows,
-            )?;
+            self.proj(ctx, pass, &[(&f.sh_down, &sc.sout)], &sc.sfm, xb, m, sc)?;
             pass.memory_barrier()?;
             k::shared_gate(ctx, pass, &sc.sout, &sc.shg, &sc.moe_out, m, cfg.hidden)?;
             pass.memory_barrier()?;
@@ -3196,15 +3298,7 @@ impl Qwen36Model {
             used,
         )?;
         let xb = self.bf16_input(ctx, pass, sc, &sc.sfm, cfg.ff_shared, m)?;
-        self.proj(
-            ctx,
-            pass,
-            &[(&f.sh_down, &sc.sout)],
-            &sc.sfm,
-            xb,
-            m,
-            sc.verify_rows,
-        )?;
+        self.proj(ctx, pass, &[(&f.sh_down, &sc.sout)], &sc.sfm, xb, m, sc)?;
         pass.memory_barrier()?;
         k::moe_down(
             ctx,
