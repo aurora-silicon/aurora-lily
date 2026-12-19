@@ -2030,6 +2030,27 @@ draft head loaded, token digests identical parked and unparked): 122.0
 to 128.3 tok/s at two rows (+5.1 %), 153.8 to 159.5 at four (+3.7 %),
 and 115.6 to 119.0 at two rows over 8 192-token prompts.
 
+On Vulkan, `lily-bench` at `39a7247` compared the same binary with
+`--no-park` (A) and parking (B) on an M4 Air with Qwen3.5 4B Q4_K
+(2026-12-19). Each request used a 128-token synthetic prompt and 96
+greedy decode steps with `--drafts 0`. Aggregate decode rates exclude
+prefill. The table gives medians and ranges in tokens/s over four runs
+per mode, in ABBA BAAB order at each width.
+
+| Concurrent requests | Parking off | Parking on |
+| --- | --- | --- |
+| 2 | 48.2 (47.0–60.5) | 61.3 (58.9–61.5) |
+| 4 | 67.8 (67.1–69.6) | 79.0 (70.9–79.7) |
+
+A separate `--gpu-timing` run in BAAB ABBA order alternated the two
+widths. The median gap between passes fell from 0.365 ms at two rows
+and 0.473 ms at four to zero at both widths. Vulkan estimates the gap
+from host submission and completion times. Time within the passes also
+varied substantially, so the gap alone cannot explain the throughput
+difference. One earlier four-row timing pair even reversed direction
+(71.2 to 56.0 tokens/s). Token digests matched at each width across all
+36 runs, including those diagnostic pairs.
+
 **The shared-weight kernels.** Every row of a batched step (and of a
 verify pass) reads the same weights, so a bandwidth-bound kernel would
 cost about the same at four rows as at one. The register-A skinny GEMM did
