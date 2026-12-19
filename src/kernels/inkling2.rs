@@ -5888,43 +5888,104 @@ pub fn moe_gu_m4_ex(
     beta: f32,
     linear_beta: f32,
 ) -> Result<()> {
-    let p = ctx.pipeline(moe_gu_m4_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
-    let gx = ff.div_ceil(32);
-    let bufs = [
-        x.binding(),
-        w.t.binding(),
-        sorted_rk.binding(),
-        tiles.binding(),
-        n_tiles.binding(),
-        exp_scale.unwrap_or(x).binding(),
-        situ_out.binding(),
-    ];
-    let b_ff = u32_bytes(ff);
-    let b_cols = u32_bytes(w.cols);
-    let b_rb = u32_bytes(w.row_bytes);
-    let b_k = u32_bytes(k_exp);
-    let b_hs = u32_bytes(usize::from(exp_scale.is_some()));
-    let b_beta = f32_bytes(beta);
-    let b_lb = f32_bytes(linear_beta);
-    let params: [&[u8]; 7] = [&b_ff, &b_cols, &b_rb, &b_k, &b_hs, &b_beta, &b_lb];
-    let tg = if w.ty == GgmlType::Nvfp4 { 64 } else { 256 };
-    if let Some(off) = indirect_off {
-        let (ibuf, ioff) = n_tiles.binding();
-        pass.dispatch_indirect_at(
-            &p,
-            &bufs,
-            &params,
-            (ibuf, ioff + off),
-            (gx, max_tiles, 1),
-            (tg, 1, 1),
-        )
-    } else {
-        pass.dispatch_at(
-            &p,
-            &bufs,
-            &params,
-            Grid::Threadgroups { groups: (gx, max_tiles, 1), threadgroup: (tg, 1, 1) },
-        )
+    GateGrid::new(w.ty, ff, false).encode(
+        ctx,
+        pass,
+        x,
+        w,
+        sorted_rk,
+        tiles,
+        n_tiles,
+        indirect_off,
+        exp_scale,
+        situ_out,
+        max_tiles,
+        k_exp,
+        beta,
+        linear_beta,
+    )
+}
+
+/// The router writes the indirect group count. It must agree with the
+/// channel count in each workgroup of the consuming projection.
+#[derive(Clone, Copy)]
+pub(crate) struct GateGrid {
+    ff: usize,
+    pub(crate) groups: usize,
+    threads: usize,
+}
+
+impl GateGrid {
+    pub(crate) fn new(ty: GgmlType, ff: usize, sessions: bool) -> Self {
+        // A resident decode tile contains at most four rows. Smaller Q8
+        // groups keep enough tiles in flight even when rows share experts.
+        let (channels, threads) = match ty {
+            GgmlType::Q8_0 if sessions => (8, 64),
+            GgmlType::Nvfp4 => (32, 64),
+            _ => (32, 256),
+        };
+        Self { ff, groups: ff.div_ceil(channels), threads }
+    }
+
+    /// The same grid supports direct dispatch and router-generated tiles.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode(
+        self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        x: &Tensor,
+        w: &QWeight,
+        sorted_rk: &Tensor,
+        tiles: &Tensor,
+        n_tiles: &Tensor,
+        indirect_off: Option<usize>,
+        exp_scale: Option<&Tensor>,
+        situ_out: &Tensor,
+        max_tiles: usize,
+        k_exp: usize,
+        beta: f32,
+        linear_beta: f32,
+    ) -> Result<()> {
+        let p = ctx.pipeline(moe_gu_m4_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
+        let Self { ff, groups: gx, threads: tg } = self;
+        let bufs = [
+            x.binding(),
+            w.t.binding(),
+            sorted_rk.binding(),
+            tiles.binding(),
+            n_tiles.binding(),
+            exp_scale.unwrap_or(x).binding(),
+            situ_out.binding(),
+        ];
+        let b_ff = u32_bytes(ff);
+        let b_cols = u32_bytes(w.cols);
+        let b_rb = u32_bytes(w.row_bytes);
+        let b_k = u32_bytes(k_exp);
+        let b_hs = u32_bytes(usize::from(exp_scale.is_some()));
+        let b_beta = f32_bytes(beta);
+        let b_lb = f32_bytes(linear_beta);
+        let params: [&[u8]; 7] = [&b_ff, &b_cols, &b_rb, &b_k, &b_hs, &b_beta, &b_lb];
+        if let Some(off) = indirect_off {
+            let (ibuf, ioff) = n_tiles.binding();
+            pass.dispatch_indirect_at(
+                &p,
+                &bufs,
+                &params,
+                (ibuf, ioff + off),
+                (gx, max_tiles, 1),
+                (tg, 1, 1),
+            )
+        } else {
+            pass.dispatch_at(
+                &p,
+                &bufs,
+                &params,
+                Grid::Threadgroups {
+                    groups: (gx, max_tiles, 1),
+                    threadgroup: (tg, 1, 1),
+                },
+            )
+        }
     }
 }
 

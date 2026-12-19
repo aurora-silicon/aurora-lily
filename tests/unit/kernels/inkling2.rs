@@ -4493,6 +4493,7 @@ fn check_session_tiles(ctx: &MetalContext, ty: GgmlType) -> Result<()> {
     let mut rng = StdRng::seed_from_u64(240);
     let (rows, k, experts, h, ff) = (4usize, 8usize, 128usize, 2304usize, 64usize);
     let n = rows * k;
+    let grid = GateGrid::new(ty, ff, true);
     let raw = random_moe_m8_blocks(&mut rng, ty, experts * 2 * ff * h);
     let weights = QWeight::from_bytes(ctx, &raw, ty, h, experts * 2 * ff)?;
     let x = Tensor::from_f32(ctx, &f32s(&mut rng, rows * h, -0.5, 0.5), &[rows, h])?;
@@ -4527,7 +4528,7 @@ fn check_session_tiles(ctx: &MetalContext, ty: GgmlType) -> Result<()> {
         experts,
         k,
         8.0,
-        Some((ff.div_ceil(32), h.div_ceil(32))),
+        Some((grid.groups, h.div_ceil(32))),
     )?;
     pass.memory_barrier_indirect()?;
     moe_gate_up_situ_ex(
@@ -4545,7 +4546,7 @@ fn check_session_tiles(ctx: &MetalContext, ty: GgmlType) -> Result<()> {
         4.0,
         25.0,
     )?;
-    moe_gu_m4_ex(
+    grid.encode(
         ctx,
         &pass,
         &x,
@@ -4557,7 +4558,6 @@ fn check_session_tiles(ctx: &MetalContext, ty: GgmlType) -> Result<()> {
         Some(&scale),
         &packed,
         n,
-        ff,
         k,
         4.0,
         25.0,

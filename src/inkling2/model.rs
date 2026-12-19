@@ -3395,6 +3395,8 @@ impl Inkling2Model {
                     layer.gate_up_exps.ty,
                     crate::gguf::GgmlType::Nvfp4 | crate::gguf::GgmlType::Q8_0
                 );
+            let gate_grid =
+                ik::GateGrid::new(layer.gate_up_exps.ty, self.cfg.ff_expert, sessions);
             let fused_router_bucket = (!sessions || share_gate)
                 && (2..=8).contains(&rows)
                 && !use_moe_mu
@@ -3420,7 +3422,6 @@ impl Inkling2Model {
                 )?;
                 cp.memory_barrier()?;
                 if fused_router_bucket {
-                    let gx_gu = self.cfg.ff_expert.div_ceil(32);
                     let gx_down = if matches!(
                         layer.down_exps.ty,
                         crate::gguf::GgmlType::Nvfp4 | crate::gguf::GgmlType::Q8_0
@@ -3443,7 +3444,7 @@ impl Inkling2Model {
                         self.cfg.n_expert,
                         self.cfg.n_expert_used,
                         self.cfg.route_scale,
-                        Some((gx_gu, gx_down)),
+                        Some((gate_grid.groups, gx_down)),
                     )?;
                     cp.memory_barrier_indirect()?;
                 } else {
@@ -3482,7 +3483,7 @@ impl Inkling2Model {
             // Worst-case tile count for up to eight assignments per expert tile.
             let max_tiles = rows_k.min((rows_k + 7 * self.cfg.n_expert) / 8);
             let grouped_gate = || {
-                ik::moe_gu_m4_ex(
+                gate_grid.encode(
                     ctx,
                     cp,
                     &sc.ffn_normed,
@@ -3494,7 +3495,6 @@ impl Inkling2Model {
                     layer.gate_up_scale.as_ref(),
                     &sc.situ_out,
                     max_tiles,
-                    self.cfg.ff_expert,
                     self.cfg.n_expert_used,
                     self.cfg.situ_beta,
                     self.cfg.situ_linear_beta,

@@ -4068,7 +4068,9 @@ void main() {
     // 4 (gate, up) pairs per subgroup (8 lanes/pair): 72/8 = 9.0 exact waves, 100% SIMD util!
     const uint pair_in_sg = gl_SubgroupInvocationID >> 3u;
     const uint lane_t = gl_SubgroupInvocationID & 7u;
-    const uint j = gl_WorkGroupID.x * 32u + gl_SubgroupID * 4u + pair_in_sg;
+    // Eight lanes per pair. The Q8 session grid uses two subgroups,
+    // while prompt and verification tiles use eight.
+    const uint j = gl_WorkGroupID.x * (gl_WorkGroupSize.x / 8u) + gl_SubgroupID * 4u + pair_in_sg;
     if (j >= ff) return;
     const uint64_t w_gate = w_exp + uint64_t(j) * uint64_t(row_bytes);
     const uint64_t w_up = w_exp + uint64_t(ff + j) * uint64_t(row_bytes);
@@ -4152,6 +4154,34 @@ void main() {
                 gum4_store(gum4_rks[0], ff, j, g0, a0, sc, beta, lb);
                 gum4_store(gum4_rks[1], ff, j, g1, a1, sc, beta, lb);
                 gum4_store(gum4_rks[2], ff, j, g2, a2, sc, beta, lb);
+            }
+        }
+        return;
+    } else if (cnt == 4u) {
+        // Keep the full decode tile in registers. Larger tiles use
+        // shared memory below to carry gates between the two passes.
+        uint64_t xr[4];
+        float gate[4];
+        [[unroll]] for (uint m = 0u; m < 4u; m++)
+            xr[m] = x_base + uint64_t(gum4_xoff[m]) * 4u;
+        [[dont_unroll]] for (uint pass = 0u; pass < 2u; pass++) {
+            const uint64_t w_row = pass == 0u ? w_gate : w_up;
+            float a[4] = float[4](0.0, 0.0, 0.0, 0.0);
+            for (uint t = lane_t; t < tasks; t += 8u) {
+                const uint64_t toff = uint64_t(t) * 128u;
+                float d; vec4 w[8];
+                i2_q8_decode_raw(w_row, t, d, w);
+                [[unroll]] for (uint m = 0u; m < 4u; m++) {
+                    vec4 s = vec4(0.0);
+                    [[unroll]] for (uint q = 0u; q < 8u; q++)
+                        s = fma(w[q], F32x4(xr[m] + toff + 16u * q).v[0], s);
+                    a[m] += d * i2_q8_sum(s);
+                }
+            }
+            [[unroll]] for (uint m = 0u; m < 4u; m++) {
+                const float v = gum4_sum8(a[m]);
+                if (pass == 0u) gate[m] = v;
+                else if (lane_t == 0u) gum4_store(gum4_rks[m], ff, j, gate[m], v, sc, beta, lb);
             }
         }
         return;
