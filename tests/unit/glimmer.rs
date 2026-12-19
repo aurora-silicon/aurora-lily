@@ -25,6 +25,38 @@ fn chronological_window_survives_wrap_and_verify() {
     }
 }
 
+/// A converter may omit redundant metadata, but explicit contradictions
+/// and non-singleton trailing dimensions must still be rejected.
+#[test]
+#[ignore = "requires LILY_GLIMMER_GGUF"]
+fn glimmer_gguf_metadata_variants() -> Result<()> {
+    let path = std::path::PathBuf::from(std::env::var("LILY_GLIMMER_GGUF")?);
+    let mut g = Gguf::open(&path)?;
+    validate(&g)?;
+    for key in ["vocab_size", "rope.dimension_count", "rope.freq_base_swa"] {
+        g.metadata.remove(&format!("{ARCH}.{key}"));
+    }
+    g.metadata.insert(format!("{ARCH}.rope.freq_base"), Value::F32(500000.));
+    for t in &mut g.tensors {
+        t.dims.resize(4, 1);
+    }
+    validate(&g)?;
+    for key in ["vocab_size", "rope.dimension_count"] {
+        let key = format!("{ARCH}.{key}");
+        g.metadata.insert(key.clone(), Value::U32(7));
+        assert!(validate(&g).is_err());
+        g.metadata.remove(&key);
+    }
+    let key = format!("{ARCH}.rope.freq_base_swa");
+    g.metadata.insert(key.clone(), Value::F32(10000.));
+    assert!(validate(&g).is_err());
+    g.metadata.remove(&key);
+    let t = g.tensors.iter_mut().find(|t| t.name == "output.weight").unwrap();
+    t.dims[3] = 2;
+    assert!(validate(&g).is_err());
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires LILY_GLIMMER_GGUF"]
 fn glimmer_published_checkpoint() -> Result<()> {
@@ -88,6 +120,45 @@ use half::f16;
 
 fn data(n: usize, offset: usize) -> Vec<f32> {
     (0..n).map(|i| ((i * 17 + offset) % 113) as f32 / 37. - 1.5).collect()
+}
+
+/// A value projection can have a different decoder from its neighbours.
+/// Check non-adjacent matches, chunk tails and the switch to prompt GEMM.
+#[test]
+fn glimmer_mixed_projections_match_individual_dispatches() -> Result<()> {
+    use GgmlType::{Bf16, Q4K, Q5K, Q6K, Q8_0};
+
+    let ctx = MetalContext::new()?;
+    let cols = 1024;
+    for types in [[Q4K, Q6K, Q4K, Q8_0], [Q5K, Bf16, Q8_0, Q6K]] {
+        let mut weights = Vec::new();
+        for (i, ty) in types.into_iter().enumerate() {
+            let rows = 64 * (i + 1);
+            // Repeated bytes give finite scales and nonzero codes in all five formats.
+            let bytes = vec![0x31 + i as u8; ty.row_bytes(cols)? * rows];
+            weights.push(QWeight::from_bytes(&ctx, &bytes, ty, cols, rows)?);
+        }
+        for m in [1, 6, VERIFY - 1, VERIFY + 1] {
+            let x = Tensor::from_f32(&ctx, &data(m * cols, 7), &[m * cols])?;
+            let xb = Tensor::zeros(&ctx, &[m * cols], DType::BF16)?;
+            let output = |w: &QWeight| Tensor::zeros(&ctx, &[m * w.rows], DType::F32);
+            let ys = weights.iter().map(output).collect::<Result<Vec<_>>>()?;
+            let refs = weights.iter().map(output).collect::<Result<Vec<_>>>()?;
+            let sets = std::array::from_fn::<_, 4, _>(|i| (&weights[i], &ys[i]));
+            let p = ctx.begin()?;
+            graph::project(&ctx, &p, &xb, &x, &sets, m)?;
+            for (w, y) in weights.iter().zip(&refs) {
+                graph::project(&ctx, &p, &xb, &x, &[(w, y)], m)?;
+            }
+            p.commit_wait()?;
+            for (y, reference) in ys.iter().zip(&refs) {
+                let got = y.to_f32()?;
+                assert!(got.iter().any(|&v| v != 0.));
+                assert_eq!(got, reference.to_f32()?, "{types:?} at {m} rows");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

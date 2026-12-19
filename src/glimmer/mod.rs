@@ -102,15 +102,11 @@ pub(crate) fn validate(g: &Gguf) -> Result<()> {
             ensure!(g.u64(&key)? == n as u64, "Glimmer 1.5 expects {name}={n}");
         }
     }
-    let freq_base_swa = format!("{ARCH}.rope.freq_base_swa");
-    if g.get(&freq_base_swa).is_some() {
-        ensure!(g.f32(&freq_base_swa)? == 500000., "unexpected Glimmer rope.freq_base_swa");
-    } else {
-        ensure!(
-            g.f32(&format!("{ARCH}.rope.freq_base"))? == 500000.,
-            "unexpected Glimmer rope.freq_base"
-        );
-    }
+    // Only local layers apply RoPE. Older conversions use the generic key.
+    let swa = format!("{ARCH}.rope.freq_base_swa");
+    let freq =
+        if g.get(&swa).is_some() { swa } else { format!("{ARCH}.rope.freq_base") };
+    ensure!(g.f32(&freq)? == 500000., "unexpected Glimmer {freq}");
     for (name, v) in [
         ("attention.layer_norm_rms_epsilon", 1e-5),
         ("logit_scale", 0.19611613),

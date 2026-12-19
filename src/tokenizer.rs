@@ -208,7 +208,7 @@ impl Tokenizer {
             use crate::glimmer::{STOPS, VOCAB};
             let pre = match g.str("tokenizer.ggml.pre")? {
                 p @ ("inkling2" | "llama4") => p,
-                _ => "inkling2",
+                other => bail!("unsupported Glimmer pre-tokenizer {other}"),
             };
             let json = crate::glm53::tokenizer::bpe_json(
                 &g,
