@@ -1437,6 +1437,13 @@ pub trait Speculation: ModelState {
         self.max_drafts()
     }
 
+    /// Whether a greedy neural chain of at most `drafts` can be shortened
+    /// to any depth, including zero, without changing the target reduction
+    /// or losing drafter catch-up. Wider context copies keep their own limit.
+    fn can_trim_drafts(&self, _drafts: usize) -> bool {
+        false
+    }
+
     /// Whether [`Self::set_copy_draft_dists`] can populate point-mass draft
     /// distributions (`q(d) = 1.0`) for exact sampled `ContextCopy`.
     fn supports_sampled_copy(&self) -> bool {

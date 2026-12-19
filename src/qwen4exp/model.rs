@@ -11041,6 +11041,13 @@ impl crate::engine::Speculation for Qwen4ExpModel {
         Qwen4ExpModel::verify_max_drafts(self)
     }
 
+    fn can_trim_drafts(&self, drafts: usize) -> bool {
+        // One row is the pending token. Both heads keep their caches
+        // current even when the next chain has no proposals.
+        self.mtp_wide_row_invariant
+            && drafts < crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE
+    }
+
     fn supports_sampled_copy(&self) -> bool {
         self.weights.mtp.is_some() || self.weights.dflash2.is_some()
     }

@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn draft_budget_reserves_the_pending_draw_and_rechecks_after_acceptance() {
+    let budget = DraftBudget { max_tokens: 12, greedy: true, can_trim: true };
+    // Each case starts after the prefill or a resume. A full miss still
+    // emits one draw before the queued proposals can be used.
+    for (generated, current, queued) in
+        [(1, 7, 7), (4, 7, 6), (8, 3, 2), (9, 2, 1), (10, 1, 0), (11, 0, 0), (12, 0, 0)]
+    {
+        assert_eq!(7.min(budget.allowance(generated)), current);
+        assert_eq!(7.min(budget.queued_allowance(generated)), queued);
+    }
+    // Two accepted proposals plus the fresh draw leave one last draw.
+    // The two proposals already in flight are now both unnecessary.
+    let queued = budget.queued_allowance(8);
+    assert_eq!(queued.min(budget.allowance(8 + 2 + 1)), 0);
+}
+
+#[test]
+fn draft_budget_preserves_seeded_chains_and_fixed_verification_widths() {
+    let fixed = DraftBudget { max_tokens: 5, greedy: true, can_trim: false };
+    assert_eq!(3.min(fixed.allowance(4)), 3);
+    assert_eq!(3.min(fixed.queued_allowance(3)), 3);
+    assert_eq!(3.min(fixed.queued_allowance(4)), 0);
+    for can_trim in [true, false] {
+        let sampled = DraftBudget { max_tokens: 5, greedy: false, can_trim };
+        for generated in 1..5 {
+            assert_eq!(3.min(sampled.allowance(generated)), 3);
+            assert_eq!(3.min(sampled.queued_allowance(generated)), 3);
+        }
+    }
+}
+
+#[test]
 fn stop_token_at_the_generation_limit_still_counts_as_stopped() {
     assert!(ends_with_stop_token(&[10, 99], &[99, 100]));
     assert!(!ends_with_stop_token(&[10, 98], &[99, 100]));
