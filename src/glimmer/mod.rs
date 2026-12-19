@@ -1,5 +1,6 @@
-//! Muse Glimmer 1.5 30B, Meta's dense INT4 GGUF and optional DFlash2 assistant.
-//! The geometry is part of the Vulkan ABI. Validate it before mapping weights.
+//! Muse Glimmer 1.5 30B GGUF (Q4_K / Q5_K / Q6_K / Q8_0 / BF16) and optional
+//! DFlash2 assistant. The geometry is part of the Vulkan ABI. Validate it
+//! before mapping weights.
 
 mod cache;
 mod engine;
@@ -67,6 +68,13 @@ pub struct Glimmer {
     reserve: Option<u64>,
 }
 
+fn supported_weight(ty: GgmlType) -> bool {
+    matches!(
+        ty,
+        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Bf16
+    )
+}
+
 pub(crate) fn validate(g: &Gguf) -> Result<()> {
     ensure!(g.architecture()? == ARCH, "expected a Muse Glimmer GGUF");
     for (name, n) in [
@@ -77,9 +85,7 @@ pub(crate) fn validate(g: &Gguf) -> Result<()> {
         ("attention.head_count_kv", 2),
         ("attention.key_length", 128),
         ("attention.value_length", 128),
-        ("rope.dimension_count", 128),
         ("attention.sliding_window", WINDOW),
-        ("vocab_size", VOCAB),
         ("context_length", CONTEXT),
     ] {
         ensure!(
@@ -87,8 +93,23 @@ pub(crate) fn validate(g: &Gguf) -> Result<()> {
             "Glimmer 1.5 expects {name}={n}"
         );
     }
+    // llama.cpp GGUF conversions omit optional keys that match tensor shapes or key_length.
+    for (name, n) in [("rope.dimension_count", 128usize), ("vocab_size", VOCAB)] {
+        let key = format!("{ARCH}.{name}");
+        if g.get(&key).is_some() {
+            ensure!(g.u64(&key)? == n as u64, "Glimmer 1.5 expects {name}={n}");
+        }
+    }
+    let freq_base_swa = format!("{ARCH}.rope.freq_base_swa");
+    if g.get(&freq_base_swa).is_some() {
+        ensure!(g.f32(&freq_base_swa)? == 500000., "unexpected Glimmer rope.freq_base_swa");
+    } else {
+        ensure!(
+            g.f32(&format!("{ARCH}.rope.freq_base"))? == 500000.,
+            "unexpected Glimmer rope.freq_base"
+        );
+    }
     for (name, v) in [
-        ("rope.freq_base_swa", 500000.),
         ("attention.layer_norm_rms_epsilon", 1e-5),
         ("logit_scale", 0.19611613),
         ("final_logit_softcapping", 20.),
@@ -107,20 +128,35 @@ pub(crate) fn validate(g: &Gguf) -> Result<()> {
             && g.u64("tokenizer.ggml.eot_token_id")? == STOPS[1] as u64,
         "unexpected Glimmer control ids"
     );
-    let check = |name: &str, dims: &[u64], ty: GgmlType| -> Result<()> {
+    let dims_match = |actual: &[u64], expected: &[u64]| -> bool {
+        actual.len() >= expected.len()
+            && &actual[..expected.len()] == expected
+            && actual[expected.len()..].iter().all(|&d| d == 1)
+    };
+    let check_weight = |name: &str, dims: &[u64]| -> Result<()> {
         let t = g.require(name)?;
         ensure!(
-            t.dims == dims && t.ty == ty,
-            "expected {name} {ty:?} {dims:?}, got {:?} {:?}",
+            dims_match(&t.dims, dims) && supported_weight(t.ty),
+            "expected {name} in {{Q4K, Q5K, Q6K, Q8_0, Bf16}} {dims:?}, got {:?} {:?}",
+            t.ty,
+            t.dims
+        );
+        Ok(())
+    };
+    let check_f32 = |name: &str, dims: &[u64]| -> Result<()> {
+        let t = g.require(name)?;
+        ensure!(
+            dims_match(&t.dims, dims) && t.ty == GgmlType::F32,
+            "expected {name} F32 {dims:?}, got {:?} {:?}",
             t.ty,
             t.dims
         );
         Ok(())
     };
     for name in ["token_embd.weight", "output.weight"] {
-        check(name, &[H as u64, VOCAB as u64], GgmlType::Q4K)?;
+        check_weight(name, &[H as u64, VOCAB as u64])?;
     }
-    check("output_norm.weight", &[H as u64], GgmlType::F32)?;
+    check_f32("output_norm.weight", &[H as u64])?;
     for i in 0..LAYERS {
         for (name, x, y) in [
             ("attn_q", H, Q),
@@ -132,11 +168,7 @@ pub(crate) fn validate(g: &Gguf) -> Result<()> {
             ("ffn_up", H, FF),
             ("ffn_down", FF, H),
         ] {
-            check(
-                &format!("blk.{i}.{name}.weight"),
-                &[x as u64, y as u64],
-                GgmlType::Q4K,
-            )?;
+            check_weight(&format!("blk.{i}.{name}.weight"), &[x as u64, y as u64])?;
         }
         for (name, n) in [
             ("attn_norm", H),
@@ -146,7 +178,7 @@ pub(crate) fn validate(g: &Gguf) -> Result<()> {
             ("attn_q_norm", 128),
             ("attn_k_norm", 128),
         ] {
-            check(&format!("blk.{i}.{name}.weight"), &[n as u64], GgmlType::F32)?;
+            check_f32(&format!("blk.{i}.{name}.weight"), &[n as u64])?;
         }
     }
     Ok(())

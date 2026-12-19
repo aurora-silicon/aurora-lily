@@ -206,9 +206,13 @@ impl Tokenizer {
         #[cfg(target_os = "linux")]
         if g.architecture()? == crate::glimmer::ARCH {
             use crate::glimmer::{STOPS, VOCAB};
+            let pre = match g.str("tokenizer.ggml.pre")? {
+                p @ ("inkling2" | "llama4") => p,
+                _ => "inkling2",
+            };
             let json = crate::glm53::tokenizer::bpe_json(
                 &g,
-                "inkling2",
+                pre,
                 &[crate::inkling2::tokenizer::GPT4O_SPLIT],
                 VOCAB,
             )?;
