@@ -217,6 +217,35 @@ fn wide_verify_scratch_sizes_match_row_ceiling() {
 }
 
 #[test]
+fn packed_rejection_keeps_the_assistants_input_and_ring_write_extent() -> Result<()> {
+    use crate::engine::checkpoint::tests::pattern;
+    let ctx = MetalContext::new()?;
+    let mut cfg = small();
+    cfg.vocab = 1024;
+    cfg.n_expert = 8;
+    let mut sc = Scratch::new(&ctx, &cfg, 160, MAX_ROWS)?;
+    let mut st = Gemma4State::new_with_ring(&ctx, &cfg, 160, 160, 80)?;
+    for i in 0..MAX_ROWS {
+        pattern(&sc.h_row(i, cfg.hidden)?, i)?;
+    }
+    for kept in 1..=3 {
+        // A one-row neighbour precedes this three-row run in scratch.
+        st.pos = 92;
+        st.verified_end = 92;
+        st.last_drafts = vec![4, 5];
+        pattern(&st.h_last, 3)?;
+        st.keep_verified(&mut sc, st.pos, 1, 3, kept)?;
+        st.advance(kept);
+        assert!(st.h_last.raw_bytes() == sc.h_row(kept, cfg.hidden)?.raw_bytes());
+        assert!(st.last_drafts.is_empty());
+        assert_eq!(st.verified_end, 95);
+        assert!(st.snapshot_at(&ctx, 78, 0)?.is_none());
+        assert!(st.snapshot_at(&ctx, 79, 0)?.is_some());
+    }
+    Ok(())
+}
+
+#[test]
 fn non_causal_vision_ring_slots_match_state_allocation() {
     use crate::gemma4::model::{
         MAX_RUN_ROWS, ring_slots_for, session_bytes_with_ring, session_peak_with_ring,
@@ -307,6 +336,9 @@ fn speculation_at_rest_restores_and_forks_like_plain_decoding() {
     // rarely reach the served gate's probability, and the checks below
     // compare proposals.
     model.draft_min_prob = 0.0;
+    if model.memory_limit.is_none() && model.expert_cache.is_none() {
+        rows::tests::compare_blocks(&ctx, &model, Scratch::sampler).unwrap();
+    }
     let model = model;
     let greedy = SamplingParams::greedy();
     // A prompt past the sliding window, so the rings wrap.
@@ -656,5 +688,6 @@ fn gemma4_batch_matches_serial() -> Result<()> {
         &LoadOptions::default(),
     )?;
     let slots = model.swa_ring_slots;
-    rows::tests::compare(&ctx, &model, [slots - 65, 0, 0, 0], |sc| &sc.sampler)
+    rows::tests::compare(&ctx, &model, [slots - 65, 0, 0, 0], Scratch::sampler)?;
+    rows::tests::compare_blocks(&ctx, &model, Scratch::sampler)
 }

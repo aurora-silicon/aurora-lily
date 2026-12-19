@@ -236,6 +236,18 @@ fn attention_case_heads(
         "d {d} window {window} pos0 {pos0} m {m}: bad (row, head) {:?}",
         &bad[..bad.len().min(20)]
     );
+    if (2..=4).contains(&m) {
+        // Split the same CPU case at row one. Each run must mask keys
+        // using its own start, even when the combine dispatch is shared.
+        let packed = zeros(&ctx, m * heads * d);
+        run(&ctx, |pass| {
+            let runs = [(pos0, 1), (pos0 + 1, m - 1)]
+                .into_iter()
+                .map(|(pos, n)| (AttnShape { ..a }, pos, n));
+            attention_sessions(&ctx, pass, runs, &qo, &partial, &packed, None).unwrap();
+        });
+        assert_eq!(packed.raw_bytes(), out.raw_bytes());
+    }
 }
 
 #[test]
@@ -2509,25 +2521,26 @@ fn f16_mid_saturates_and_keeps_the_f32_mid() {
 #[cfg(target_os = "linux")]
 #[test]
 fn grouped_gemma_attention_matches_serial() -> Result<()> {
-    grouped_gemma_attention(false)
+    grouped_gemma_attention(false, [1; 4])?;
+    grouped_gemma_attention(false, [1, 3, 5, 7])
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "timing only"]
 fn grouped_gemma_attention_timing() -> Result<()> {
-    grouped_gemma_attention(true)
+    grouped_gemma_attention(true, [1; 4])
 }
 
 #[cfg(target_os = "linux")]
-fn grouped_gemma_attention(timing: bool) -> Result<()> {
+fn grouped_gemma_attention(timing: bool, lengths: [usize; 4]) -> Result<()> {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(5245);
     let (heads, kv_heads) = (16, 2);
     for (d, window, positions) in
         [(256, 512, [12, 255, 911, 2100]), (512, 0, [255, 256, 511, 512])]
     {
-        let count = positions.len();
+        let count: usize = lengths.iter().sum();
         let k_rot = if window == 0 { d / 8 } else { d / 2 };
         let width = heads * d;
         let q = tensor(&ctx, &f32s(&mut rng, count * width, -0.2, 0.2));
@@ -2538,15 +2551,15 @@ fn grouped_gemma_attention(timing: bool) -> Result<()> {
             Tensor::from_bytes(&ctx, bytemuck::cast_slice(&x), &[n], DType::F16)
         };
         let mut caches = Vec::new();
-        for pos in positions {
-            let ring = if window == 0 { pos + 1 } else { window + 16 };
+        for (pos, n) in positions.into_iter().zip(lengths) {
+            let ring = if window == 0 { pos + n } else { window + 16 };
             caches.push((
                 ring,
                 cache(ring * kv_heads * k_rot * 2)?,
                 cache(ring * kv_heads * d)?,
             ));
         }
-        let runs = caches.iter().zip(positions).map(|((ring, k, v), pos)| {
+        let runs = caches.iter().enumerate().map(|(i, (ring, k, v))| {
             (
                 AttnShape {
                     head_dim: d,
@@ -2559,12 +2572,13 @@ fn grouped_gemma_attention(timing: bool) -> Result<()> {
                     k_rot,
                     k_norm: &norm,
                 },
-                pos,
+                positions[i],
+                lengths[i],
             )
         });
         let len = runs
             .clone()
-            .map(|(a, pos)| attn_partial_len(1, heads, d, attn_chunks(&a, pos, 1)))
+            .map(|(a, pos, n)| attn_partial_len(n, heads, d, attn_chunks(&a, pos, n)))
             .sum();
         let part = zeros(&ctx, len);
         let out = zeros(&ctx, count * width);
@@ -2585,23 +2599,25 @@ fn grouped_gemma_attention(timing: bool) -> Result<()> {
                     )?;
                     pass.memory_barrier()?;
                 } else {
-                    for (i, (a, pos)) in runs.clone().enumerate() {
-                        let row = |x: &Tensor, n| x.view(i * n, &[n]);
+                    let mut offset = 0;
+                    for (a, pos, n) in runs.clone() {
+                        let rows = |x: &Tensor, w| x.view(offset * w, &[n * w]);
                         attention_q8x(
                             &ctx,
                             &pass,
                             &a,
-                            &row(&q, width)?,
+                            &rows(&q, width)?,
                             &part,
-                            &row(&out, width)?,
+                            &rows(&out, width)?,
                             pos,
-                            1,
-                            4,
+                            n,
+                            n,
                             quant.then_some((
-                                &row(&codes, width)?,
-                                &row(&scales, width / 16)?,
+                                &rows(&codes, width)?,
+                                &rows(&scales, width / 16)?,
                             )),
                         )?;
+                        offset += n;
                         pass.memory_barrier()?;
                     }
                 }

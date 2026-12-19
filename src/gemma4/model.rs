@@ -1427,11 +1427,11 @@ impl Gemma4Model {
     /// One layer of a step, from its input `sc.h` (rmsnorm(x) attn_norm)
     /// and the residual `sc.x` to the next layer's.
     #[allow(clippy::too_many_arguments)]
-    fn encode_layer(
-        &self,
+    fn encode_layer<'a>(
+        &'a self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
-        layout: &Layout<'_, Gemma4State>,
+        layout: &Layout<'a, Gemma4State>,
         sc: &Scratch,
         il: usize,
         non_causal_k_max: usize,
@@ -1487,8 +1487,8 @@ impl Gemma4Model {
         // A non-causal image span must populate all keys before any query.
         // Ordinary causal prompts store and attend one ring-safe turn at
         // a time. Each independent request gets its own source layer.
-        let shape = |row| {
-            let c = &layout.state_at(row).layers[kv_il];
+        let shape = |state: &'a Gemma4State| {
+            let c = &state.layers[kv_il];
             AttnShape {
                 head_dim: d,
                 heads: cfg.n_head,
@@ -1501,10 +1501,10 @@ impl Gemma4Model {
                 k_norm,
             }
         };
-        let sessions = matches!(layout, Layout::Sessions(_));
+        let sessions = matches!(layout, Layout::Sessions(_) | Layout::Blocks(_));
         let turn = if m > sc.verify_rows { ATTN_ROWS } else { m };
         for (run, within) in layout.chunks(turn) {
-            let a = shape(run.offset);
+            let a = shape(run.state);
             let c = &run.state.layers[kv_il];
             let layer_k_max = if c.swa { non_causal_k_max } else { 0 };
             let pos = run.state.pos + within;
@@ -1546,7 +1546,7 @@ impl Gemma4Model {
             } else if within == 0 {
                 // Shared KV layers only rotate queries. A prompt can rotate
                 // all of them in a single dispatch before the attention turns.
-                let count = if sessions { 1 } else { m };
+                let count = if sessions { n } else { m };
                 g4::qkv_queries_batch(
                     ctx,
                     pass,
@@ -1590,13 +1590,13 @@ impl Gemma4Model {
             pass.memory_barrier()?;
         }
         if sessions {
-            // Every row wrote a separate cache and query. No session can
-            // consume another's K/V, so one barrier covers all the stores.
+            // A verifier run fits in a single ring turn. Each run wrote
+            // its own cache and queries, so one barrier covers all stores.
             pass.memory_barrier()?;
             g4::attention_sessions(
                 ctx,
                 pass,
-                (0..m).map(|i| (shape(i), layout.state_at(i).pos)),
+                layout.runs().map(|r| (shape(r.state), r.state.pos, r.len)),
                 &sc.qo,
                 &sc.partial,
                 &sc.heads,
