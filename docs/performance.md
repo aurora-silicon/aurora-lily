@@ -1401,6 +1401,45 @@ cache gives back. It needs the `tokenizers` package (`uv venv tools/.venv;
 uv pip install --python tools/.venv/bin/python tokenizers`). The README's
 table comes from it.
 
+## Startup calibration on Linux
+
+To measure on the first eligible load, set a writable directory outside the
+checkpoint. Leave it unset for the existing startup and scheduling policy.
+
+```sh
+export LILY_CALIBRATION_DIR="$HOME/.cache/lily/calibration"
+./target/release/lily --model "$model" --stats-db off
+```
+
+Both `lily` and `lily-bench` use this setting. The first run takes extra
+time, especially when measuring full prompt chunks. Use an idle machine
+on mains power. Later runs log `calibration: loaded` and reuse the timings
+when the model files, load options, Lily environment, device, driver and
+built-in shader bundle match. The cache contains timings and shape
+metadata only. Delete the files to measure again. A malformed cache entry
+is measured again and a failed cache write is reported. Explicit memory
+limits, external shaders, tracing, profiling and ablation skip startup
+calibration.
+
+- **Kernel selection.** On GPUs using the ordinary Q5_K decoder, the
+  first eight distinct eligible two-dimensional GGUF shapes up to 64 MiB
+  each use a real weight and synthetic inputs. The same equality and win
+  checks apply as in the offline test below. An explicit
+  `LILY_GEMV_PROFILE` takes precedence.
+- **DFlash2.** Gated heads can measure the target with one and up to
+  five proposals. Six alternating pairs follow a warmup, with the same
+  synthetic prefix and a rollback after each step. The median ratio sets
+  the relative marginal cost. An unstable ratio keeps the model default.
+  This is a short-context estimate. Changing the proposal count can change
+  a seeded sampled stream.
+- **Nano prefill.** With ANE already loaded, compare GPU and ANE on the
+  same synthetic prompt at the current threshold. A clear win can try
+  half that length (at least 32 rows). A loss tests the full chunk and
+  can turn off offload. Require five wins in six pairs and a median ratio
+  outside 0.95–1.05. Ties keep the existing threshold. A new threshold
+  gets a separate disk-cache tag because rounding can change routing.
+  Set `LILY_ANE_PREFILL_MIN_ROWS` to keep an explicit threshold.
+
 ## Offline Vulkan GEMV calibration
 
 On Linux, a release unit-test binary can measure single-activation Q5_K
@@ -1423,7 +1462,7 @@ profile stores the measurements and a fingerprint of the GPU, Vulkan
 driver, pipeline cache UUID and compiled kernels. A context reads this
 file once and precomputes the choices. Unmeasured shapes, ties, invalid
 profiles, custom layouts, grouped dispatches and G16 retain their usual
-selection. Unset `LILY_GEMV_PROFILE` to disable all overrides.
+selection. Unset both `LILY_GEMV_PROFILE` and `LILY_CALIBRATION_DIR` to disable overrides.
 
 These timings select candidates for a device. Confirm a serving benefit
 separately with the [engine matrix](../tools/README.md#benchengine_matrixpy)

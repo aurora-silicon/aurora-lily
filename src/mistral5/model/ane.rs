@@ -26,6 +26,7 @@ const OUTPUT: usize = GDP_WIDTHS[0] + GDP_WIDTHS[1] + GDP_WIDTHS[2] + GDP_WIDTHS
 pub(super) struct Prefill {
     pub layers: Vec<Option<RefCell<ProjectionGroup>>>,
     pub min_rows: usize,
+    pub default_min_rows: usize,
     pub non_vulkan: usize,
     pub cache_tag: String,
 }
@@ -271,6 +272,7 @@ fn load(
         layers,
         min_rows,
         non_vulkan,
+        default_min_rows: min_rows,
         cache_tag: format!("-ane{tag}-late-{precision}-{n}-{rows}-{min_rows}"),
     })
 }

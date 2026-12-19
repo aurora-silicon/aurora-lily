@@ -703,6 +703,11 @@ impl crate::engine::Scheduling for Inkling2Model {
 }
 
 impl crate::engine::Speculation for Inkling2Model {
+    #[cfg(target_os = "linux")]
+    fn calibration_head(&mut self) -> Option<&mut crate::dflash2::DFlash2Weights> {
+        self.dflash2.as_deref_mut()
+    }
+
     fn max_drafts(&self) -> usize {
         if self.dspark.is_some() || self.dflash2.is_some() { self.drafts } else { 0 }
     }
@@ -1819,7 +1824,7 @@ impl Inkling2Model {
 
         // Looped grouped MoE with BQ=8 Split-K has a flatter marginal cost.
         let cost = VerifyCost::INKLING;
-        let gate = crate::dflash2::draft_gate_env().then_some(cost);
+        let gate = cost.gate(crate::dflash2::draft_gate_env(), self.dflash2.as_deref());
         Proposals::new(&vs.dflash2_tokens, &vs.dflash2_probs).stage(
             limit,
             gate,

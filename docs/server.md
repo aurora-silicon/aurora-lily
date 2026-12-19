@@ -341,6 +341,14 @@ to see the current value"; the page reloads the settings and the log after
 any 5xx), 500 the change could not be worked out. The change log answers
 503 without the database.
 
+## Startup calibration
+
+On Linux, set `LILY_CALIBRATION_DIR` to a writable directory to measure
+eligible kernel choices, DFlash2 verification costs and Nano ANE prompt
+thresholds before accepting requests. This is off by default. Allow
+extra time for the first load. See [startup calibration](performance.md#startup-calibration-on-linux)
+for cache invalidation, numerical differences and manual overrides.
+
 ## Batching
 
 The server admits up to four active requests, capped by `--max-batch`
