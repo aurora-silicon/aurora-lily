@@ -627,3 +627,39 @@ impl DFlash2State {
         bytes
     }
 }
+
+#[test]
+fn full_attention_capacity_tracks_restore_and_regrowth() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let rings = || -> Result<Vec<Tensor>> {
+        [8, 16, 16]
+            .into_iter()
+            .map(|n| Tensor::zeros(&ctx, &[n, 1, 128], DType::BF16))
+            .collect()
+    };
+    let mut s = DFlash2State {
+        k_rings: rings()?,
+        v_rings: rings()?,
+        layer_ring_slots: vec![8, 16, 16],
+        layer_is_full: vec![false, true, true],
+        num_key_value_heads: 1,
+        head_dim: 128,
+        ring_slots: 8,
+        window: 4,
+        rng_counter: std::cell::Cell::new(0),
+    };
+    for (i, t) in s.k_rings.iter().chain(&s.v_rings).enumerate() {
+        t.write_bytes(&vec![i as u8 + 1; t.byte_len()])?;
+    }
+    let prefix = s.recent_kv(8, 8);
+    let snap = s.snapshot(&ctx)?;
+    for _ in 0..2 {
+        assert_eq!(s.full_capacity(), 16);
+        s.ensure_full_capacity_for_pos(&ctx, 32, 8)?;
+        assert!(s.full_capacity() >= 32);
+        assert_eq!(s.layer_ring_slots[0], 8);
+        assert!(s.recent_kv(8, 8) == prefix);
+        s.restore(&ctx, &snap)?;
+    }
+    Ok(())
+}

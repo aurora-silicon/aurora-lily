@@ -388,11 +388,8 @@ step before reading the current draws. The scheduler pauses this overlap
 for admission, cache growth, checkpoints and possible token insertions.
 `lily-bench --batch-rows 4 --no-park` disables the overlap for comparison.
 
-`LILY_SESSION_RR=1` enables rotation on eligible models that lack shared GPU
-steps. It has no effect when GPU batching is available. Rotation reserves
-room for each session's cache growth, speculative lookahead and checkpoints.
-If two sessions cannot fit, the server stays serial. Lowering `--max-seq`
-can make room for additional sessions.
+The older `LILY_SESSION_RR=1` rotation flag has no effect on these
+shared GPU paths. Use `--max-batch 1` for serial service.
 
 ## Memory
 
@@ -402,7 +399,9 @@ session. On Linux the working set uses the smaller of heap size and
 the live Vulkan budget when available. The estimate includes checkpoints
 when the backend supplies a session cost. Otherwise it uses bytes per
 token times the context length. A cache floor or explicit cache size
-cannot by itself admit another rotating session beyond the working set.
+does not raise the admission limit for active sessions. The server uses
+the smaller of the session cache budget and the remaining working set.
+A lone request can still start when the estimate exceeds that limit.
 
 With an explicit `--memory-limit-gb`, GLM 5.3 and DeepSeek V4 measure
 scratch at load and fit the largest context that leaves room for one

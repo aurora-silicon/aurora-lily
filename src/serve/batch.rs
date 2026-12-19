@@ -948,7 +948,7 @@ impl<M: LanguageModel> Engine<M> {
             self.schedule.max_active,
             Self::in_flight(rows),
             estimate,
-            self.sessions.budget_bytes(),
+            self.sessions.budget_bytes().min(self.admission_bytes),
         )
     }
 

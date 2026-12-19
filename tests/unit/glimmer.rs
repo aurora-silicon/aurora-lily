@@ -457,6 +457,25 @@ fn glimmer_dflash2_batch_matches_serial() -> Result<()> {
         |sc| &sc.sampling.sampler,
         |state| state.draft.as_ref().unwrap().recent_kv(state.pos, 8),
     )?;
+    // Simulate the last two available positions after returning to solo
+    // decode. A copied block may extend beyond the neural draft limit.
+    use crate::engine::Speculation;
+    use crate::kernels::sample::SamplingParams;
+    model.context = 2;
+    let mut state = model.new_state(&ctx, 2)?;
+    let mut sc = model.new_scratch_with_capacity(&ctx, 2)?;
+    let (draws, done) = model.verify(
+        &ctx,
+        &mut state,
+        &mut sc,
+        1,
+        &[2, 3, 4],
+        &SamplingParams::greedy(),
+        1,
+        0,
+    )?;
+    assert_eq!(draws.len(), 2);
+    model.finish_speculation(&ctx, &mut state, &mut sc, 0, false, done)?;
     model.reserve = Some(1 << 34);
     assert_eq!(model.max_batch_rows(), 0);
     assert!(!model.supports_speculation_turns());

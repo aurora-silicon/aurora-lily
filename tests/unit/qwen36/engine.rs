@@ -1161,10 +1161,27 @@ fn check_mtp_handoff(ctx: &MetalContext, model: &Qwen36Model) -> Result<()> {
     m.pending_h.zero_fill();
     let draw = Draw { params: &params, step: 2 };
     let mut rows = [BatchRow { state: &mut st, slot: 0, token: draws[0], draw }];
-    model.decode_rows(ctx, &mut sc, &mut rows)?;
+    let batch_draws = model.decode_rows(ctx, &mut sc, &mut rows)?;
     assert_eq!(pair(st.mtp.as_ref().unwrap()), saved);
     assert!(st.last_mtp_drafts.is_empty());
     check_head(&st, &sc, 0, true, model.cfg.hidden);
+    if let Some(h) = &mut st.hybrid {
+        use crate::dflash2::DrafterKind;
+        // Force the post-window switch without prefilling a long sequence.
+        for i in 0..8 {
+            h.observe(1_000_000 + i, DrafterKind::DFlash2, 5, 5, 0, 20., false);
+        }
+        assert_eq!(h.active(), DrafterKind::Mtp);
+        let next = h.next_mtp_rng_step(0);
+        let anchor = batch_draws[0];
+        let proposals =
+            model.draft_initial(ctx, &mut st, &mut sc, anchor, 1, &params, 3)?;
+        assert_eq!(st.hybrid.as_ref().unwrap().next_mtp_rng_step(0), next + 1);
+        let (_, done) =
+            model.verify(ctx, &mut st, &mut sc, anchor, &proposals, &params, 3, 1)?;
+        model.finish_speculation(ctx, &mut st, &mut sc, 0, true, done)?;
+        assert_eq!(st.hybrid.as_ref().unwrap().next_mtp_rng_step(0), next + 2);
+    }
     Ok(())
 }
 

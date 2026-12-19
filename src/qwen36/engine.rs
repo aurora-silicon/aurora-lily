@@ -1040,7 +1040,7 @@ impl crate::engine::Speculation for Qwen36Model {
         // monotonic counter used by `finish_speculation` so a decode-checkpoint
         // restart can never collide with an earlier or later hybrid MTP draw.
         let mtp_step0 =
-            st.dflash2.as_ref().map_or(step0, |dst| dst.next_rng_step(limit));
+            st.hybrid.as_ref().map_or(step0, |h| h.next_mtp_rng_step(limit));
         self.encode_mtp_chain(
             ctx,
             &pass,

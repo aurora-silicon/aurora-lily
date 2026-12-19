@@ -114,8 +114,15 @@ impl Speculation for Glimmer {
         step: usize,
         next: usize,
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
+        ensure!(
+            drafts.len() < VERIFY && s.pending.is_none(),
+            "invalid Glimmer verification"
+        );
+        // A resumed context-copy streak can propose beyond the remaining
+        // context even though the neural drafter clips its own block.
+        let room = self.context.saturating_sub(s.pos + 1);
+        let drafts = &drafts[..drafts.len().min(room)];
         let rows = drafts.len() + 1;
-        ensure!(rows <= VERIFY && s.pending.is_none(), "invalid Glimmer verification");
         s.ensure_capacity(ctx, s.pos + rows)?;
         let ids: Vec<_> =
             std::iter::once(pending).chain(drafts.iter().copied()).collect();
