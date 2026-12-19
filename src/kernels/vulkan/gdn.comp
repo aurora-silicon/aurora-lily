@@ -335,8 +335,9 @@ void main() {
 shared uint16_t q_norm_vc[16][DIM];
 shared uint16_t k_norm_vc[16][DIM];
 shared uint16_t v_conv_vc[16][DIM];
-// The barrier between rows protects reuse across tokens. Within a row,
-// the output partials must not overwrite another subgroup's KV inputs.
+// Separate arrays let the two reduction barriers also protect reuse.
+// The output barrier completes all KV reads before the next row writes KV.
+// That row's KV barrier completes all output reads before it writes output.
 shared float out_part_vc[4][DIM];
 shared float kv_part_vc[4][DIM];
 shared uint16_t o_raw_vc[16][DIM];
@@ -543,7 +544,6 @@ void main() {
             const float ss = subgroupAdd(rv * rv);
             if (lane == 0u) norm_part_vc[tr][sg] = ss;
         }
-        if (tr + 1u < M) barrier();
     }
 
     [[unroll]] for (uint i = 0u; i < 32u; ++i) st.v[i * DIM] = s[i];
