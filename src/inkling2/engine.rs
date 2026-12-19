@@ -23,7 +23,7 @@ use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheS
 use crate::kernels::sample::{
     SamplingParams, sample_f32, sample_f32_dyn, sample_spec_f32,
 };
-use crate::metal::{EncodedPass, MetalContext, PendingPass};
+use crate::metal::{BlitCopy, EncodedPass, MetalContext, PendingPass};
 use crate::tensor::{DType, Tensor};
 
 /// Public alias for server wiring.
@@ -52,8 +52,7 @@ impl Inkling2State {
         pos: usize,
     ) -> impl Iterator<Item = (&Tensor, usize, usize)> {
         let rings = self.slots.iter().filter(|s| s.swa).flat_map(move |s| {
-            let ring =
-                Ring { slots: s.slots, window: s.slots - super::model::ATTN_ROWS };
+            let ring = Ring { slots: s.slots, window: self.window };
             [&s.k, &s.v].into_iter().flat_map(move |t| {
                 let stride = t.byte_len() / ring.slots;
                 ring.transfers(pos, stride).map(move |(at, _, n)| (t, at, n))
@@ -64,6 +63,39 @@ impl Inkling2State {
                 .map(|t| (t, 0, t.byte_len()))
         });
         rings.chain(histories)
+    }
+
+    /// Expand a short session once, while all keys still occupy their
+    /// absolute rows. Submit the independent moves together. The old
+    /// local allocation is bounded by one prompt chunk across all visits.
+    fn grow_local(&mut self, ctx: &MetalContext) -> Result<()> {
+        let slots = self.window + super::model::ATTN_ROWS;
+        let mut pending = Vec::new();
+        for s in self.slots.iter_mut().filter(|s| s.swa && s.slots < slots) {
+            let width = s.k.shape()[1];
+            let k = Tensor::uninit(ctx, &[slots, width], DType::F16)?;
+            let v = Tensor::uninit(ctx, &[slots, width], DType::F16)?;
+            pending.push((s, k, v));
+        }
+        if self.pos > 0 && !pending.is_empty() {
+            let pass = ctx.begin_concurrent()?;
+            for (s, k, v) in &pending {
+                ensure!(self.pos <= s.slots, "short cache already wrapped");
+                let bytes = self.pos * s.k.shape()[1] * 2;
+                for (src, dst) in [(&s.k, k), (&s.v, v)] {
+                    let (from, read) = src.binding();
+                    let (to, write) = dst.binding();
+                    pass.copy_buffer(from, read, to, write, bytes)?;
+                }
+            }
+            pass.commit_wait()?;
+        }
+        for (s, k, v) in pending {
+            s.k = k;
+            s.v = v;
+            s.slots = slots;
+        }
+        Ok(())
     }
 
     /// The CPU reads shared GPU storage slowly on M1. Copy the whole
@@ -201,17 +233,29 @@ impl DecodeStateApi for Inkling2State {
         while new_cap < tokens {
             new_cap = (new_cap * 2).min(self.max_capacity);
         }
+        // Do not grow the local caches early just because the global
+        // allocation doubles past the end of the first chunk.
+        if tokens <= super::model::ATTN_ROWS {
+            new_cap = new_cap.min(super::model::ATTN_ROWS);
+        } else if self.capacity <= super::model::ATTN_ROWS {
+            self.grow_local(ctx)?;
+        }
         for s in &mut self.slots {
             if s.swa {
                 continue;
             }
             let kw = s.k.shape()[1];
-            let nk = Tensor::zeros(ctx, &[new_cap, kw], DType::F16)?;
-            let nv = Tensor::zeros(ctx, &[new_cap, kw], DType::F16)?;
+            // Only the written prefix can be read. A future position
+            // stores its key and value before attending to either.
+            let nk = Tensor::uninit(ctx, &[new_cap, kw], DType::F16)?;
+            let nv = Tensor::uninit(ctx, &[new_cap, kw], DType::F16)?;
             let copy_bytes = self.pos * kw * 2;
             if copy_bytes > 0 {
-                host_copy(&s.k, &nk, copy_bytes);
-                host_copy(&s.v, &nv, copy_bytes);
+                // Preserve the fitted peak by retiring each pair before
+                // allocating the next. The host never scans GPU memory.
+                ctx.blit_copy(&[(&s.k, &nk), (&s.v, &nv)].map(|(src, dst)| {
+                    BlitCopy { src, src_offset: 0, dst, dst_offset: 0, len: copy_bytes }
+                }))?;
             }
             s.k = nk;
             s.v = nv;
@@ -267,6 +311,7 @@ impl DecodeStateApi for Inkling2State {
     }
 
     fn restore(&mut self, ctx: &MetalContext, snap: &Inkling2Snapshot) -> Result<()> {
+        self.ensure_capacity(ctx, snap.pos)?;
         self.transfer_recurrent(ctx, snap.pos, &snap.recurrent, Transfer::Restore)?;
         if let (Some(ds), Some(f_src)) = (&mut self.dspark, &snap.dspark_f_rnn) {
             host_copy(f_src, &ds.f_rnn_last, f_src.byte_len());
@@ -505,9 +550,9 @@ impl crate::engine::MemoryPolicy for Inkling2Model {
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
         // Match the minimum allocation in new_state, even for a four-token
         // warm-up. A checkpoint never contains the extra write-ahead rows.
-        let live = capacity_cap(capacity).max(64) as u64
-            * self.bytes_per_token() as u64
-            + self.recurrent_bytes() as u64;
+        let rows = capacity_cap(capacity).max(64);
+        let live = rows as u64 * self.bytes_per_token() as u64
+            + self.live_recurrent_bytes(rows) as u64;
         Some(live + self.snapshot_bytes(capacity) as u64 * checkpoints as u64)
     }
 

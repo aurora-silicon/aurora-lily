@@ -41,8 +41,15 @@ fn disk_snapshot_keeps_each_visit_and_short_convolution() -> Result<()> {
     let mut cfg = Config::from_metadata(&m)?;
     cfg.window = 16;
     cfg.head_dim = 8;
-    let mut st = Inkling2State::base(&ctx, &cfg, 300, 1024)?;
-    let mut dst = Inkling2State::base(&ctx, &cfg, 64, 1024)?;
+    let mut st = Inkling2State::base(
+        &ctx,
+        &cfg,
+        300,
+        1024,
+        cfg.window + crate::inkling2::model::ATTN_ROWS,
+    )?;
+    let mut dst =
+        Inkling2State::base(&ctx, &cfg, 64, 1024, crate::inkling2::model::ATTN_ROWS)?;
     for (i, s) in st.slots.iter().enumerate() {
         for (j, t) in [&s.k, &s.v, &s.k_hist, &s.v_hist, &s.attn_hist, &s.ffn_hist]
             .into_iter()
@@ -87,7 +94,8 @@ fn disk_snapshot_keeps_each_visit_and_short_convolution() -> Result<()> {
         // unwritten row. It may still contain a previous session's data.
         let k = &dst.slots.iter().find(|s| s.swa).expect("local layer").k;
         pattern(k, 991)?;
-        let start = pos % slots * (k.byte_len() / slots);
+        let dst_slots = k.shape()[0];
+        let start = pos % dst_slots * (k.byte_len() / dst_slots);
         let untouched = k.contents()[start];
         dst.restore(&ctx, &snap)?;
         let k = &dst.slots.iter().find(|s| s.swa).expect("local layer").k;
@@ -135,4 +143,64 @@ fn check_batch(full_history: bool) -> Result<()> {
     } else {
         rows::tests::compare(&ctx, &model, [slots - 65, 0, 0, 0], |sc| &sc.sampler)
     }
+}
+
+/// Short sessions must be able to grow into full rings and restore
+/// checkpoints taken on either side without moving a row to a new slot.
+#[test]
+fn short_local_rings_grow_before_wrap() -> Result<()> {
+    use crate::inkling2::model::ATTN_ROWS;
+    let ctx = MetalContext::new()?;
+    let mut m = base_meta(ARCH_LOOP, 24);
+    for (name, v) in [("start", 6), ("end", 18), ("count", 3), ("gate_rank", 64)] {
+        m.insert(format!("{ARCH_LOOP}.loop.{name}"), Value::U32(v));
+    }
+    m.insert(format!("{ARCH_LOOP}.loop.varying"), Value::Bool(false));
+    let mut cfg = Config::from_metadata(&m)?;
+    cfg.head_dim = 8;
+    let mut st = Inkling2State::base(&ctx, &cfg, 173, 2048, ATTN_ROWS)?;
+    st.pos = 173;
+    st.ensure_capacity(&ctx, 200)?;
+    assert_eq!(st.capacity, ATTN_ROWS);
+    for (i, s) in st.slots.iter().enumerate() {
+        assert_eq!(s.slots, ATTN_ROWS);
+        pattern(&s.k, i)?;
+        pattern(&s.v, i + 100)?;
+    }
+    st.pos = ATTN_ROWS;
+    let short = st.snapshot(&ctx)?;
+    let mut before = Vec::new();
+    short.write_to(&mut before)?;
+    let mut prefix = Vec::new();
+    st.write_prefix(st.pos, &mut prefix)?;
+    st.ensure_capacity(&ctx, ATTN_ROWS + 1)?;
+    let mut after = Vec::new();
+    st.snapshot(&ctx)?.write_to(&mut after)?;
+    assert!(before == after);
+    let mut after_prefix = Vec::new();
+    st.write_prefix(st.pos, &mut after_prefix)?;
+    assert!(prefix == after_prefix);
+    for s in &st.slots {
+        assert_eq!(s.slots, if s.swa { cfg.window + ATTN_ROWS } else { st.capacity });
+    }
+    st.ensure_capacity(&ctx, 1600)?;
+    st.pos = cfg.window + ATTN_ROWS + 7;
+    for (i, s) in st.slots.iter().enumerate().filter(|(_, s)| s.swa) {
+        pattern(&s.k, i + 200)?;
+        pattern(&s.v, i + 300)?;
+    }
+    let wrapped = st.snapshot(&ctx)?;
+    let mut dst = Inkling2State::base(&ctx, &cfg, 64, 2048, ATTN_ROWS)?;
+    dst.restore(&ctx, &wrapped)?;
+    assert!(dst.capacity >= wrapped.pos());
+    let mut want = Vec::new();
+    wrapped.write_to(&mut want)?;
+    after.clear();
+    dst.snapshot(&ctx)?.write_to(&mut after)?;
+    assert!(after == want);
+    dst.restore(&ctx, &short)?;
+    after.clear();
+    dst.snapshot(&ctx)?.write_to(&mut after)?;
+    assert!(after == before);
+    Ok(())
 }

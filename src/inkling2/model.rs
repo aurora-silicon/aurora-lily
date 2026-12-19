@@ -27,8 +27,8 @@ pub const PREFILL_ROWS: usize = 256;
 /// 8x8x8 FP16 cooperative matrices (amortizes expert weight loads).
 pub const PREFILL_ROWS_MU: usize = 1024;
 
-/// Rows per attention / K-V prep sub-chunk within a prompt run so SWA KV rings
-/// stay at `window + ATTN_ROWS` and `rel_table` stays compact regardless of `PREFILL_ROWS_MU`.
+/// Split prompts here to bound the write-ahead space and relative-bias
+/// table even when the rest of prefill runs a larger chunk.
 pub const ATTN_ROWS: usize = 256;
 
 /// Longest context supported by the server.
@@ -159,6 +159,7 @@ pub struct Inkling2State {
     pub capacity: usize,
     pub max_capacity: usize,
     pub slots: Vec<SlotCache>,
+    pub(super) window: usize,
     pub dspark: Option<DsparkState>,
     pub dflash2: Option<crate::dflash2::DFlash2State>,
     pub hybrid: Option<crate::dflash2::HybridDrafter>,
@@ -173,9 +174,9 @@ impl Inkling2State {
         cfg: &Config,
         cap: usize,
         max_cap: usize,
+        swa_slots: usize,
     ) -> Result<Self> {
         let hist_len = cfg.sconv_l_cache - 1;
-        let swa_slots = cfg.window + ATTN_ROWS;
         let mut slots = Vec::with_capacity(cfg.n_visits);
         for slot in 0..cfg.n_visits {
             let p = cfg.phys_of_slot(slot);
@@ -201,6 +202,7 @@ impl Inkling2State {
             pos: 0,
             capacity: cap,
             max_capacity: max_cap,
+            window: cfg.window,
             slots,
             dspark: None,
             dflash2: None,
@@ -1040,7 +1042,24 @@ impl Inkling2Model {
         rec * (1 + checkpoints as u64) + capacity as u64 * (per_tok + resize)
     }
 
-    /// Fixed recurrent bytes per session (SWA KV rings + all 48 short-conv states + DSpark f_rnn_last).
+    /// Size the first allocation for one chunk on resident base loads.
+    /// Fitted sessions keep their full rings because the fit reserves
+    /// space to resize only one global K/V pair at a time.
+    fn local_slots(&self, rows: usize) -> usize {
+        use crate::engine::Scheduling;
+        if rows <= ATTN_ROWS && self.max_batch_rows() > 0 {
+            ATTN_ROWS
+        } else {
+            self.cfg.window + ATTN_ROWS
+        }
+    }
+
+    pub(super) fn live_recurrent_bytes(&self, rows: usize) -> usize {
+        recurrent_bytes_for_rows(&self.cfg, self.local_slots(rows))
+            + self.draft_recurrent_bytes()
+    }
+
+    /// Reserve full-size rings, all histories and assistant state when fitting.
     pub fn recurrent_bytes(&self) -> usize {
         recurrent_bytes_for_cfg(&self.cfg) + self.draft_recurrent_bytes()
     }
@@ -1068,7 +1087,8 @@ impl Inkling2Model {
     ) -> Result<Inkling2State> {
         let max_cap = self.fitted_context.map(capacity_cap).unwrap_or(MAX_SEQ).max(64);
         let cap = capacity.clamp(64, max_cap);
-        let mut state = Inkling2State::base(ctx, &self.cfg, cap, max_cap)?;
+        let mut state =
+            Inkling2State::base(ctx, &self.cfg, cap, max_cap, self.local_slots(cap))?;
         let dflash2 = self
             .dflash2
             .as_ref()
@@ -2526,8 +2546,8 @@ impl Inkling2Model {
             } else {
                 &sc.attn_out
             };
-            // Sliding-window caches have the same capacity for every
-            // request. Global caches can differ, but impose no tile limit.
+            // Even a short ring holds both 128-key and 64-key tiles.
+            // Each run passes its own ring size to the kernels.
             let slots = layout.state_at(0).slots[slot].slots;
             let mu = ctx.matrix_units()
                 && self.cfg.head_dim == 128
