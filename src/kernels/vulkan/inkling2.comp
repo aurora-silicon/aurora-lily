@@ -8203,7 +8203,9 @@ void main() {
 
     const uint64_t x_stride_b = 4u * uint64_t(K);
     const uint chunks8 = K >> 3u;
-    for (uint c = lane; c < chunks8; c += 32u) {
+    // Partial unrolling at one row changes the bits stored in history
+    // on M1. Use the same loop at every width, as in BF16_X3_M.
+    [[dont_unroll]] for (uint c = lane; c < chunks8; c += 32u) {
         const uint64_t toff_w = uint64_t(c) * 16u;
         const uvec4 u0 = I2ROU32x4(row0 + toff_w).v[0];
         const uvec4 u1 = I2ROU32x4(row1 + toff_w).v[0];
