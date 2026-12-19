@@ -1151,6 +1151,12 @@ pub trait Scheduling: ModelState {
         0
     }
 
+    /// Long histories can leave less room for parallel attention in
+    /// preallocated scratch. Bound a whole pass by its furthest key end.
+    fn verify_rows_at(&self, sc: &Self::Scratch, _end: usize) -> usize {
+        self.max_verify_batch_rows(sc)
+    }
+
     /// Recurrent models may have less replay space per run than the total
     /// number of activations available to the graph.
     fn max_verify_block_drafts(&self) -> usize {
