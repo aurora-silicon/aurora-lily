@@ -78,6 +78,8 @@ impl LanguageModel for Glimmer {
             buffers: mapped.buffers(),
             draft,
             draft_gate: crate::dflash2::draft_gate_env(),
+            queue_draft: std::env::var("LILY_GLIMMER_QUEUE_DRAFT").as_deref()
+                == Ok("1"),
             context: CONTEXT,
             limit,
             reserve: None,

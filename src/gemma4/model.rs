@@ -30,19 +30,8 @@ pub const MAX_ROWS: usize = k::GEMV_MAX_ROWS;
 /// plus up to 15 verbatim `ContextCopy` drafts, or up to 7 external drafts).
 pub const WIDE_VERIFY_ROWS: usize = 16;
 
-/// Minimum recommended GPU working set (48 GiB) required to widen verify
-/// scratch from [`MAX_ROWS`] (4) to [`WIDE_VERIFY_ROWS`] (16). Keeps zero
-/// extra scratch RAM on 16–32 GB devices.
-pub const WIDE_VERIFY_MIN_RAM: u64 = 48 * (1u64 << 30);
-
-/// Whether a device has enough memory and no explicit memory limit to widen
-/// verify scratch from [`MAX_ROWS`] (4) to [`WIDE_VERIFY_ROWS`] (16).
-pub(crate) fn wide_verify_ok(
-    memory_limit: Option<u64>,
-    recommended_working_set: u64,
-) -> bool {
-    memory_limit.is_none() && recommended_working_set >= WIDE_VERIFY_MIN_RAM
-}
+pub use crate::engine::calibration::WIDE_VERIFY_MIN_RAM;
+pub(crate) use crate::engine::calibration::wide_verify_ok;
 
 /// The most rows a prompt run takes ([`Gemma4Model::prefill_rows`]: fewer
 /// under a memory limit, the scratch growing ~0.3 MB a row). Each routed
@@ -145,6 +134,7 @@ pub(super) struct LayerW {
 /// The model's weights on the GPU.
 pub struct Gemma4Model {
     pub cfg: Config,
+    pub(super) checkpoint_id: String,
     pub gguf: Gguf,
     mapped: Mapped,
     pub(super) layers: Vec<LayerW>,
@@ -264,6 +254,7 @@ impl Gemma4Model {
         skip_routed_experts: bool,
     ) -> Result<Self> {
         lock()?;
+        let generation = crate::engine::checkpoint::file_generation(path)?;
         let gguf = Gguf::open(path)?;
         let cfg = Config::from_gguf(&gguf)?;
         ensure!(
@@ -396,7 +387,13 @@ impl Gemma4Model {
         let output_norm = mapped.f32("output_norm.weight")?;
         let rope_freqs = mapped.f32("rope_freqs.weight")?;
         let swa_ring_slots = ring_slots(&cfg);
+        let checkpoint_id =
+            crate::engine::checkpoint::checkpoint_identity(&gguf, &generation)?;
+        #[cfg(target_os = "linux")]
+        let checkpoint_id =
+            format!("{checkpoint_id}-mu{}-m8{}", ctx.matrix_units(), ctx.matrix8_f16());
         Ok(Self {
+            checkpoint_id,
             gguf,
             mapped,
             layers,
@@ -632,6 +629,8 @@ pub struct LayerCache {
 
 /// A session: the caches at position `pos`.
 pub struct Gemma4State {
+    /// Furthest speculative write, including rejected rows still in the rings.
+    pub(crate) verified_end: usize,
     pub pos: usize,
     pub capacity: usize,
     /// The rows the global layers' caches may grow to.
@@ -692,6 +691,7 @@ impl Gemma4State {
             capacity,
             max_capacity,
             layers,
+            verified_end: 0,
             h_last: Tensor::zeros(ctx, &[cfg.hidden], DType::F32)?,
             spec: None,
             last_drafts: Vec::new(),

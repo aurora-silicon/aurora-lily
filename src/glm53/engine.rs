@@ -1,6 +1,5 @@
-//! GLM 5.3 Flash behind the engine's [`LanguageModel`] interface: what the
-//! server and the bench drive. One session at a time, chained MTP speculative
-//! decoding up to [`MAX_DRAFTS`] drafts per step, no batching across sessions.
+//! GLM 5.3 Flash supports chained MTP and DFlash2. Unassisted sessions can
+//! rotate between decode steps with one sampler per active request.
 
 use std::path::Path;
 
@@ -11,10 +10,11 @@ use super::model::{
     PREFILL_ROWS, Scratch, VerifiedRows,
 };
 use crate::engine::cache::{blit_tensors, host_copy};
-use crate::engine::prefill;
 use crate::engine::{
-    DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
+    CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi,
+    SnapshotApi,
 };
+use crate::engine::{PrefixVisitor, Segment, checkpoint, prefill};
 use crate::kernels::sample::{
     SamplingParams, VerifyBarriers, VerifySampling, sample_f32,
 };
@@ -29,7 +29,52 @@ pub struct Glm53Snapshot {
     dflash2: Option<crate::dflash2::DFlash2Snapshot>,
 }
 
+fn recurrent_shapes(cfg: &super::Config) -> impl Iterator<Item = usize> + '_ {
+    cfg.kinds.iter().flat_map(|kind| match kind {
+        super::LayerKind::Kda => [
+            3 * (cfg.kda_conv - 1) * cfg.kda_projection(),
+            cfg.kda_heads * cfg.kda_dim * cfg.kda_dim,
+        ],
+        super::LayerKind::Dsa => [4 * cfg.indexer_dim; 2],
+    })
+}
+
+fn session_size(
+    cfg: &super::Config,
+    capacity: usize,
+    checkpoints: usize,
+    draft: u64,
+) -> Option<u64> {
+    let c = (capacity.max(4) as u128).next_multiple_of(4);
+    let recurrent = 4 * recurrent_shapes(cfg).sum::<usize>() as u128 + draft as u128;
+    let dsa = cfg.kinds.iter().filter(|&&k| k == super::LayerKind::Dsa).count() as u128;
+    let prefix = 2 * dsa * (c * cfg.kv_lora as u128 + c / 4 * cfg.indexer_dim as u128);
+    let scores = 4 * PREFILL_ROWS as u128 * (c / 4 + 1);
+    u64::try_from(
+        recurrent.checked_mul(checkpoints as u128 + 1)?.checked_add(prefix + scores)?,
+    )
+    .ok()
+}
+
+fn read_recurrent(
+    cfg: &super::Config,
+    ctx: &MetalContext,
+    r: &mut dyn std::io::Read,
+) -> Result<Glm53Snapshot> {
+    let pos = checkpoint::read_position(r, cfg.context_length)?;
+    let tensors = recurrent_shapes(cfg)
+        .map(|n| checkpoint::read_tensor(ctx, r, n, DType::F32))
+        .collect::<Result<_>>()?;
+    crate::engine::expect_layout_end(r, "GLM snapshot")?;
+    Ok(Glm53Snapshot { pos, tensors, dflash2: None })
+}
+
 impl SnapshotApi for Glm53Snapshot {
+    fn layout(&self) -> Result<Vec<Segment>> {
+        ensure!(self.dflash2.is_none(), "GLM assistant state cannot be persisted");
+        Ok(checkpoint::layout(self.pos, &self.tensors))
+    }
+
     fn pos(&self) -> usize {
         self.pos
     }
@@ -53,6 +98,40 @@ fn recurrent(st: &Glm53State) -> Vec<&Tensor> {
 
 impl DecodeStateApi for Glm53State {
     type Snapshot = Glm53Snapshot;
+
+    fn live_layout(&self) -> Result<Vec<Segment>> {
+        ensure!(self.dflash2.is_none(), "GLM assistant state cannot be persisted");
+        Ok(checkpoint::layout(self.pos, recurrent(self)))
+    }
+
+    fn visit_prefix(
+        &self,
+        tokens: usize,
+        written: usize,
+        visitor: &mut PrefixVisitor<'_>,
+    ) -> Result<()> {
+        // The final layer is the MTP head. Restore resets its cursor and
+        // starts a fresh draft history, so none of its prefix is live.
+        for layer in &self.layers[..self.layers.len() - 1] {
+            if let LayerState::Dsa { latent, pooled, .. } = layer {
+                visitor.rows(
+                    latent,
+                    0,
+                    tokens,
+                    written - tokens,
+                    latent.numel() / self.capacity,
+                )?;
+                visitor.rows(
+                    pooled,
+                    0,
+                    tokens / 4,
+                    written / 4 - tokens / 4,
+                    pooled.numel() / (self.capacity / 4),
+                )?;
+            }
+        }
+        Ok(())
+    }
 
     fn pos(&self) -> usize {
         self.pos
@@ -80,7 +159,15 @@ impl DecodeStateApi for Glm53State {
         if tokens <= self.capacity {
             return Ok(());
         }
-        let capacity = tokens.max(self.capacity * 2).next_multiple_of(4);
+        ensure!(
+            tokens <= self.max_capacity,
+            "session exceeds fitted capacity {}",
+            self.max_capacity
+        );
+        let capacity = tokens
+            .max(self.capacity.saturating_mul(2))
+            .min(self.max_capacity)
+            .next_multiple_of(4);
         for l in &mut self.layers {
             if let LayerState::Dsa { latent, pooled, .. } = l {
                 let per_tok = latent.numel() / self.capacity;
@@ -409,6 +496,19 @@ impl crate::engine::ModelState for Glm53Model {
 }
 
 impl crate::engine::MemoryPolicy for Glm53Model {
+    fn memory_limit(&self) -> Option<u64> {
+        self.fit.map(|fit| fit.limit)
+    }
+    fn acquire_reserve(&self) -> Option<u64> {
+        self.fit.map(|fit| fit.reserve)
+    }
+
+    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
+        let draft =
+            self.dflash2.as_ref().map_or(Ok(0), |df| df.config.ring_bytes()).ok()?;
+        session_size(&self.cfg, capacity, checkpoints, draft)
+    }
+
     fn bytes_per_token(&self) -> usize {
         let dsa =
             self.cfg.kinds.iter().filter(|k| **k == super::LayerKind::Dsa).count();
@@ -425,7 +525,20 @@ impl crate::engine::MemoryPolicy for Glm53Model {
     }
 }
 
-impl crate::engine::Persistence for Glm53Model {}
+impl crate::engine::Persistence for Glm53Model {
+    fn persistence_format(&self) -> Option<String> {
+        self.dflash2.is_none().then(|| {
+            checkpoint::tag("glm53", &self.checkpoint_id, (PREFILL_ROWS, self.mtp))
+        })
+    }
+    fn read_snapshot(
+        &self,
+        ctx: &MetalContext,
+        r: &mut dyn std::io::Read,
+    ) -> Result<Glm53Snapshot> {
+        read_recurrent(&self.cfg, ctx, r)
+    }
+}
 
 impl crate::engine::Prefill for Glm53Model {
     fn prefill(
@@ -453,7 +566,52 @@ impl crate::engine::Prefill for Glm53Model {
     }
 }
 
-impl crate::engine::Scheduling for Glm53Model {}
+impl crate::engine::Scheduling for Glm53Model {
+    fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
+        if self.mtp || self.dflash2.is_some() {
+            return None;
+        }
+        if self.fit.is_some() {
+            return None;
+        }
+        let capacity = max_seq.max(64).checked_next_multiple_of(4)?.checked_mul(2)?;
+        usize::try_from(crate::engine::memory::compressed_peak(
+            self,
+            capacity,
+            checkpoints,
+            PREFILL_ROWS,
+        )?)
+        .ok()
+    }
+
+    fn resize_session_slots(
+        &self,
+        ctx: &MetalContext,
+        scratch: &mut Scratch,
+        slots: usize,
+    ) -> Result<()> {
+        crate::engine::scheduling::resize_slots(
+            &mut scratch.session_samplers,
+            slots,
+            || crate::kernels::sample::SamplerScratch::new(ctx, self.cfg.vocab),
+        )
+    }
+
+    fn move_sampler_counts(
+        &self,
+        _ctx: &MetalContext,
+        scratch: &mut Scratch,
+        from: CountsSlot,
+        to: CountsSlot,
+    ) -> Result<()> {
+        crate::engine::scheduling::swap_session_sampler(
+            &mut scratch.sampler,
+            &mut scratch.session_samplers,
+            from,
+            to,
+        )
+    }
+}
 
 impl crate::engine::Speculation for Glm53Model {
     /// Maximum neural drafts per step (up to [`MAX_DRAFTS`]), or `0` when
@@ -902,11 +1060,18 @@ impl LanguageModel for Glm53Model {
             }
         }
         model.draft_min_prob = DRAFT_MIN_PROB;
+        model.fit = crate::engine::memory::SessionFit::for_compressed(
+            ctx,
+            &model,
+            options,
+            PREFILL_ROWS,
+            MAX_VERIFY_ROWS,
+        )?;
         Ok(model)
     }
 
     fn max_position_embeddings(&self) -> usize {
-        self.cfg.context_length
+        self.fit.map_or(self.cfg.context_length, |fit| fit.context)
     }
 
     fn eos_token_ids(&self) -> Vec<u32> {
@@ -991,3 +1156,7 @@ impl LanguageModel for Glm53Model {
         pass.end()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/glm53/engine.rs"]
+mod tests;

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::gguf::Value;
 
-fn base_meta(arch: &str, n_arr: usize) -> BTreeMap<String, Value> {
+pub(crate) fn base_meta(arch: &str, n_arr: usize) -> BTreeMap<String, Value> {
     let mut m = BTreeMap::new();
     m.insert("general.architecture".into(), Value::Str(arch.into()));
     let mut put = |k: &str, v: Value| {

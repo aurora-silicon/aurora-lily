@@ -61,6 +61,7 @@ pub struct Glimmer {
     buffers: Vec<Buffer>,
     draft: Option<DFlash2Weights>,
     draft_gate: bool,
+    queue_draft: bool,
     context: usize,
     limit: Option<u64>,
     reserve: Option<u64>,

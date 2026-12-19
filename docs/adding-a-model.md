@@ -54,6 +54,18 @@ Gemma uses `transfers` to pack a fixed-size allocation, leaving the unused
 tail untouched. Before taking an earlier checkpoint, call `holds` with the
 first position fed after restore and the maximum number of speculative
 writes beyond the committed position. Include both target and draft rings.
+Gemma tracks the furthest verified position so a rejected row only limits
+historical snapshots until ordinary decoding catches up.
+
+Use `engine::checkpoint` to record the file generation before mapping a GGUF
+and check it again after loading. Include every sidecar and execution setting
+that affects the stored values in the format tag, or disable persistence for
+that configuration. Derive read sizes from the validated graph. For a
+compressed prefix with ratio `r`, visit `tokens / r` complete rows and skip
+`written / r - tokens / r` on restore. The last incomplete group belongs in
+the recurrent snapshot. Compare the live layout with a snapshot at a short
+prefix, a group boundary and after wrap. Exercise truncated and trailing
+bytes too. See the GLM and DeepSeek session tests for small examples.
 
 Use `copy_prefix` for contiguous elements of the same type, and
 `host_copy_at` for strided layouts such as Qwen36's per-head KV. Both
@@ -74,8 +86,12 @@ state must be restored after a rejection.
    be smaller than the block.
 3. Use `encode_draft_block_body` and `encode_draft_block_tail` around the
    target's output projection. Keep position selection, barriers and queue
-   dependencies with the graph. See `qwen4exp::spec` for GPU selection of
-   the next anchor and `glimmer::spec` for host selection.
+   dependencies with the graph. If the draft can select its own anchor
+   using `kernels::spec::spec_accept`, encode it behind the verifier and
+   use `engine::proposals::queue_draft`. Keep the verifier draws readable
+   until the host consumes them. Check that all possible accepted lengths
+   use the same reduction order. See `glimmer::spec` for a host fallback
+   across attention split boundaries.
 4. After completion, use `engine::proposals::Proposals::new` when the first token is a
    proposal, or `after_anchor` when slot zero is the input. Confidence always
    starts at zero. Pass `None` for an ungated run. Otherwise set

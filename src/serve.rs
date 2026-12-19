@@ -44,6 +44,7 @@ pub mod batch;
 pub mod dashboard;
 pub mod data_uri;
 pub mod disk;
+pub(crate) mod embedding;
 pub mod http;
 pub mod machine;
 pub mod pin;
@@ -2421,7 +2422,6 @@ fn run_embeddings(
     let listener = TcpListener::bind(address)
         .with_context(|| format!("binding http://{}", options.bind))?;
     let queue = Arc::new(EngineQueue::new(options.queue));
-    let (jobs, job_rx) = mpsc::sync_channel::<EmbedCmd>(queue.capacity());
     let lifecycle = Arc::new(Lifecycle::new(State::Loading));
     let shutdown = Arc::new(Shutdown::default());
 
@@ -2432,7 +2432,7 @@ fn run_embeddings(
     ensure!(cfg.context_length > 1, "max_seq must be at least 2");
 
     let max_seq = Arc::new(AtomicUsize::new(cfg.context_length));
-    let engine_thread = {
+    let (jobs, engine_thread) = {
         let max_seq = max_seq.clone();
         let max_soft_tokens = mm_policy.max_soft_tokens.clone();
         let model_path = model_path.to_path_buf();
@@ -2441,9 +2441,10 @@ fn run_embeddings(
         let queue = queue.clone();
         let lifecycle = lifecycle.clone();
         let shutdown = shutdown.clone();
-        std::thread::Builder::new()
-            .name("lily-embed-engine".into())
-            .spawn(move || {
+        embedding::worker(
+            // Keep HTTP admission and the worker inbox at the same capacity.
+            queue.capacity(),
+            move |job_rx: mpsc::Receiver<EmbedCmd>| {
                 let ctx = match if std::env::var_os("LILY_KERNEL_PROFILE").is_some() {
                     MetalContext::new_with_profile(true)
                 } else {
@@ -2487,27 +2488,28 @@ fn run_embeddings(
                             );
                         }
                     };
-                let mut sc = match crate::embeddinggemma2::multimodal::MultimodalScratch::new(
-                    &ctx,
-                    &cfg_engine,
-                    model.mmproj.as_ref(),
-                    crate::embeddinggemma2::model::MAX_PACK_TOKENS,
-                    64,
-                ) {
-                    Ok(s) => s,
-                    Err(error) => {
-                        eprintln!("embedding scratch allocation failed: {error:#}");
-                        lifecycle.set(State::Stopping);
-                        refuse_embed_queued(
-                            &job_rx,
-                            None,
-                            &queue,
-                            500,
-                            "the model failed to load",
-                        );
-                        std::process::exit(1);
-                    }
-                };
+                let mut sc =
+                    match crate::embeddinggemma2::multimodal::MultimodalScratch::new(
+                        &ctx,
+                        &cfg_engine,
+                        model.mmproj.as_ref(),
+                        crate::embeddinggemma2::model::MAX_PACK_TOKENS,
+                        64,
+                    ) {
+                        Ok(s) => s,
+                        Err(error) => {
+                            eprintln!("embedding scratch allocation failed: {error:#}");
+                            lifecycle.set(State::Stopping);
+                            refuse_embed_queued(
+                                &job_rx,
+                                None,
+                                &queue,
+                                500,
+                                "the model failed to load",
+                            );
+                            std::process::exit(1);
+                        }
+                    };
                 if let Err(error) = model.embed_token_batches(
                     &ctx,
                     &mut sc.text,
@@ -2596,7 +2598,8 @@ fn run_embeddings(
                         }
                     }
 
-                    let (result, job_meta): (Result<Vec<Vec<f32>>>, Vec<_>) = if !is_mm {
+                    let (result, job_meta): (Result<Vec<Vec<f32>>>, Vec<_>) = if !is_mm
+                    {
                         let total_seqs: usize =
                             batch_jobs.iter().map(|j| j.prepared.len()).sum();
                         let mut seq_refs = Vec::with_capacity(total_seqs);
@@ -2699,11 +2702,8 @@ fn run_embeddings(
                         Err(error) => {
                             let msg = format!("{error:#}");
                             for (_, _, _, reply) in job_meta {
-                                let _ = reply.send(Err((
-                                    500,
-                                    "server_error",
-                                    msg.clone(),
-                                )));
+                                let _ =
+                                    reply.send(Err((500, "server_error", msg.clone())));
                             }
                             // A faulted device fails every later job, so the
                             // server ends rather than reporting itself ready.
@@ -2725,8 +2725,8 @@ fn run_embeddings(
                     503,
                     "the server is shutting down",
                 );
-            })
-            .context("spawning the embedding engine thread")?
+            },
+        )?
     };
 
     let decoded_media = Arc::new(DecodedMediaBudget::new(MAX_INFLIGHT_MEDIA_BYTES));
@@ -2754,8 +2754,6 @@ fn run_embeddings(
     }
     eprintln!("listening on http://{address} (loading embeddinggemma-2)");
 
-    let connections = Arc::new(AtomicUsize::new(0));
-    let connection_limit = max_connections(options.queue);
     let mut busy_log = RefusalLog::default();
     let max_body = if mmproj_path.is_some() { 128 << 20 } else { BODY_BYTES_TEXT };
     let front = Arc::new(EmbedFront {
@@ -2776,32 +2774,14 @@ fn run_embeddings(
         decoded_media,
         max_seq: max_seq.clone(),
     });
-    for stream in listener.incoming() {
-        if shutdown.requested() {
-            break;
-        }
-        let stream = match stream {
-            Ok(stream) => stream,
-            Err(error) => {
-                eprintln!("accept error: {error}");
-                continue;
-            }
-        };
-        let Some(slot) = take_connection_slot(&connections, connection_limit) else {
-            busy(stream, &mut busy_log);
-            continue;
-        };
-        let front = front.clone();
-        if let Err(error) =
-            std::thread::Builder::new().name("lily-http".into()).spawn(move || {
-                let _slot = slot;
-                handle_embed(&front, stream);
-            })
-        {
-            eprintln!("failed to spawn connection thread: {error}");
-        }
-    }
-    drop(listener);
+    let connections = embedding::listen(
+        listener,
+        options.queue,
+        front,
+        || shutdown.requested(),
+        |stream| busy(stream, &mut busy_log),
+        handle_embed,
+    );
     let _ = engine_thread.join();
     let deadline = Instant::now() + SHUTDOWN_DRAIN;
     while connections.load(Ordering::Acquire) > 0 && Instant::now() < deadline {

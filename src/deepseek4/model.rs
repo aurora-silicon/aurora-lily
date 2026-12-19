@@ -34,18 +34,8 @@ pub const EXACT_ROWS: usize = 8;
 /// plus up to 15 verbatim `ContextCopy` drafts).
 pub const WIDE_VERIFY_ROWS: usize = 16;
 
-/// Minimum recommended GPU working set (48 GiB) required to widen verify
-/// scratch from [`EXACT_ROWS`] (8) to [`WIDE_VERIFY_ROWS`] (16).
-pub const WIDE_VERIFY_MIN_RAM: u64 = 48 * (1u64 << 30);
-
-/// Whether a device has enough memory and no explicit memory limit to widen
-/// verify scratch from [`EXACT_ROWS`] (8) to [`WIDE_VERIFY_ROWS`] (16).
-pub(crate) fn wide_verify_ok(
-    memory_limit: Option<u64>,
-    recommended_working_set: u64,
-) -> bool {
-    memory_limit.is_none() && recommended_working_set >= WIDE_VERIFY_MIN_RAM
-}
+pub use crate::engine::calibration::WIDE_VERIFY_MIN_RAM;
+pub(crate) use crate::engine::calibration::wide_verify_ok;
 
 /// Exact-path / verify row ceiling for a loaded model: [`WIDE_VERIFY_ROWS`]
 /// (16) on full-resident `>= 48 GiB` devices, [`EXACT_ROWS`] (8) otherwise.
@@ -109,6 +99,8 @@ struct LayerW {
 /// The model's weights on the GPU.
 pub struct Ds4Model {
     pub cfg: Config,
+    pub(super) checkpoint_id: String,
+    pub(super) fit: Option<crate::engine::memory::SessionFit>,
     pub gguf: Gguf,
     mapped: Mapped,
     layers: Vec<LayerW>,
@@ -214,6 +206,7 @@ impl Ds4Model {
         lock: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
         lock()?;
+        let generation = crate::engine::checkpoint::file_generation(path)?;
         let gguf = Gguf::open(path)?;
         let cfg = Config::from_gguf(&gguf)?;
         super::schema::validate(&gguf, &cfg)?;
@@ -237,7 +230,14 @@ impl Ds4Model {
             scale: mapped.f32("output_hc_scale.weight")?,
             base: mapped.f32("output_hc_base.weight")?,
         };
+        let checkpoint_id =
+            crate::engine::checkpoint::checkpoint_identity(&gguf, &generation)?;
+        #[cfg(target_os = "linux")]
+        let checkpoint_id =
+            format!("{checkpoint_id}-mu{}-m8{}", ctx.matrix_units(), ctx.matrix8_f16());
         Ok(Self {
+            checkpoint_id,
+            fit: None,
             cfg,
             gguf,
             mapped,
@@ -261,7 +261,13 @@ impl Ds4Model {
     }
 
     pub fn new_state(&self, ctx: &MetalContext, capacity: usize) -> Result<Ds4State> {
+        let max_capacity = self.fit.map_or(usize::MAX, |fit| fit.capacity);
+        ensure!(
+            capacity <= max_capacity,
+            "session exceeds fitted capacity {max_capacity}"
+        );
         let mut st = Ds4State::new(ctx, &self.cfg, capacity)?;
+        st.max_capacity = max_capacity;
         if let Some(ds) = &self.dspark {
             st.ds = Some(ds.new_state(ctx)?);
         }
@@ -305,11 +311,11 @@ impl CompState {
         capacity: usize,
     ) -> Result<Self> {
         let lanes = if ratio == 4 { 2 } else { 1 };
-        let ring = lanes * ratio * lanes * dim;
+        let ring = [lanes * ratio, lanes * dim];
         Ok(Self {
             cache: Tensor::zeros(ctx, &[(capacity / ratio + 1) * dim], DType::F16)?,
-            ring_kv: Tensor::zeros(ctx, &[ring], DType::F32)?,
-            ring_sc: Tensor::zeros(ctx, &[ring], DType::F32)?,
+            ring_kv: Tensor::zeros(ctx, &ring, DType::F32)?,
+            ring_sc: Tensor::zeros(ctx, &ring, DType::F32)?,
         })
     }
 }
@@ -327,6 +333,7 @@ pub struct Ds4State {
     pub(crate) cfg: Config,
     pub pos: usize,
     pub capacity: usize,
+    pub(super) max_capacity: usize,
     pub layers: Vec<LayerState>,
     /// Indexer scores `[PREFILL_ROWS][score_cap]`.
     pub(crate) scores: Tensor,
@@ -367,7 +374,7 @@ impl Ds4State {
             .map(|il| -> Result<LayerState> {
                 let r = cfg.ratio(il);
                 Ok(LayerState {
-                    ring: Tensor::zeros(ctx, &[d::WINDOW * d::KV_DIM], DType::F16)?,
+                    ring: Tensor::zeros(ctx, &[d::WINDOW, d::KV_DIM], DType::F16)?,
                     comp: (r != 0)
                         .then(|| CompState::new(ctx, cfg.head_dim, r, capacity))
                         .transpose()?,
@@ -384,6 +391,7 @@ impl Ds4State {
             cfg: cfg.clone(),
             pos: 0,
             capacity,
+            max_capacity: usize::MAX,
             layers,
             scores: Tensor::zeros(ctx, &[PREFILL_ROWS * score_cap], DType::F32)?,
             score_cap,
@@ -452,6 +460,7 @@ pub struct Scratch {
     pub logits: Tensor,
     /// The last (or only) row's logits: `logits[0..vocab]`.
     pub logits_last: Tensor,
+    pub(crate) session_samplers: Vec<crate::kernels::sample::SamplerScratch>,
     pub(crate) sampler: crate::kernels::sample::SamplerScratch,
     /// U32[2]: the ping-pong slots the in-graph sampler draws into.
     pub next_token: Tensor,
@@ -613,6 +622,7 @@ impl Scratch {
             hidden_norm: f(m * cfg.hidden)?,
             logits_last: logits.view(0, &[cfg.vocab])?,
             logits,
+            session_samplers: Vec::new(),
             sampler: crate::kernels::sample::SamplerScratch::new(ctx, cfg.vocab)?,
             next_token: u(2)?,
             verify: (0..cfg.n_layer)

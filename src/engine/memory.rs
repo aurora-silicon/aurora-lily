@@ -538,6 +538,93 @@ impl ExecutionPlan {
     }
 }
 
+/// GLM and DeepSeek replace one compressed store at a time. In both
+/// graphs the largest temporary allocation is the old F32 score matrix,
+/// one column per four tokens plus a partial column. It is larger than a
+/// latent/pooled pair or both rotary tables. Recurrent state stays in place.
+pub(crate) fn compressed_peak(
+    model: &impl super::MemoryPolicy,
+    capacity: usize,
+    checkpoints: usize,
+    prefill: usize,
+) -> Option<u64> {
+    let live = model.session_bytes(capacity, checkpoints)?;
+    let scores = (capacity as u64 / 4 + 1).checked_mul(4 * prefill as u64)?;
+    live.checked_add(scores)
+}
+
+/// A fitted load caps geometric growth at the reserved capacity, including
+/// space for a verification block. Unfitted loads retain normal doubling.
+#[derive(Clone, Copy)]
+pub(crate) struct SessionFit {
+    pub limit: u64,
+    pub context: usize,
+    pub capacity: usize,
+    pub reserve: u64,
+}
+
+impl SessionFit {
+    pub(crate) fn for_compressed<M: LanguageModel>(
+        ctx: &MetalContext,
+        model: &M,
+        options: &super::LoadOptions,
+        prefill: usize,
+        lookahead: usize,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(limit) = options.memory_limit else { return Ok(None) };
+        #[cfg(target_os = "linux")]
+        let limit =
+            cap_limit_to_working_set(limit, ctx.recommended_working_set() as u64);
+        let checkpoints = options.session_checkpoints.unwrap_or(
+            crate::serve::CHECKPOINTS_PER_SESSION
+                + crate::serve::DECODE_CHECKPOINTS_PER_SESSION,
+        );
+        let before = ctx.current_allocated();
+        anyhow::ensure!(
+            (before as u64) < limit,
+            "model weights exceed the memory limit"
+        );
+        let scratch =
+            crate::experts::expert_cache::plan::scratch_bytes(ctx, before, || {
+                model.new_scratch_with_capacity(ctx, prefill)
+            })?;
+        let room = limit.saturating_sub(before as u64).saturating_sub(scratch);
+        Self::fit(limit, room, model.max_position_embeddings(), lookahead, |capacity| {
+            compressed_peak(model, capacity, checkpoints, prefill)
+        })
+        .map(Some)
+    }
+
+    fn fit(
+        limit: u64,
+        room: u64,
+        context: usize,
+        lookahead: usize,
+        peak: impl Fn(usize) -> Option<u64>,
+    ) -> anyhow::Result<Self> {
+        let cost = |n: usize| {
+            let capacity = n.checked_add(lookahead)?.checked_next_multiple_of(4)?;
+            let reserve = peak(capacity)?;
+            (reserve <= room).then_some(Self { limit, context: n, capacity, reserve })
+        };
+        let mut lo = 512;
+        let mut hi = context;
+        anyhow::ensure!(
+            lo <= hi && cost(lo).is_some(),
+            "weights, scratch and a 512-token session exceed the memory limit"
+        );
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if cost(mid).is_some() {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        cost(lo).ok_or_else(|| anyhow::anyhow!("session size overflow"))
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/engine/memory.rs"]
 mod tests;

@@ -401,13 +401,13 @@ impl Qwen4ExpModel {
                     ctx, state, s, pos_before, pending, m, chain, params, mtp_draw0,
                 )?
             };
-            let draft = draft_pass.commit()?;
-            mark("committed");
-            let done = committed.wait_retain_polled()?;
-            let sampled =
-                s.spec.as_ref().expect("spec scratch").verify_tokens.to_u32()?[..m]
-                    .to_vec();
-            (done, sampled, draft)
+            crate::engine::proposals::queue_draft(
+                committed,
+                draft_pass,
+                &s.spec.as_ref().expect("spec scratch").verify_tokens,
+                m,
+                || mark("committed"),
+            )?
         };
         let verify_gpu_end = if profiling() {
             let t = done.timing()?;
@@ -1066,7 +1066,7 @@ impl Qwen4ExpModel {
         use crate::dflash2::{Proposals, VerifyCost};
 
         let cost = if self.config.num_experts >= 512 {
-            VerifyCost { first: 1.32, marginal: 0.24 }
+            VerifyCost::LARGE_MOE
         } else {
             VerifyCost::DEFAULT
         };

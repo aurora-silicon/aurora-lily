@@ -107,6 +107,7 @@ pub(super) struct LayerW {
 /// Loaded Inkling 2 Mini model on GPU.
 pub struct Inkling2Model {
     pub cfg: Config,
+    pub(super) checkpoint_id: Option<String>,
     pub(crate) mapped: Mapped,
     pub tok_embd: QWeight,
     pub tok_norm: Tensor,
@@ -166,6 +167,49 @@ pub struct Inkling2State {
 }
 
 impl Inkling2State {
+    pub(super) fn base(
+        ctx: &MetalContext,
+        cfg: &Config,
+        cap: usize,
+        max_cap: usize,
+    ) -> Result<Self> {
+        let hist_len = cfg.sconv_l_cache - 1;
+        let swa_slots = cfg.window + ATTN_ROWS;
+        let mut slots = Vec::with_capacity(cfg.n_visits);
+        for slot in 0..cfg.n_visits {
+            let p = cfg.phys_of_slot(slot);
+            let swa = cfg.swa[p];
+            let n_slots = if swa { swa_slots } else { cap };
+            let kw = cfg.kv_width(p);
+            let h = cfg.hidden;
+            slots.push(SlotCache {
+                swa,
+                slots: n_slots,
+                k: Tensor::zeros(ctx, &[n_slots, kw], DType::F16)?,
+                v: Tensor::zeros(ctx, &[n_slots, kw], DType::F16)?,
+                k_hist: Tensor::zeros(ctx, &[hist_len, kw], DType::F32)?,
+                v_hist: Tensor::zeros(ctx, &[hist_len, kw], DType::F32)?,
+                attn_hist: Tensor::zeros(ctx, &[hist_len, h], DType::F32)?,
+                ffn_hist: Tensor::zeros(ctx, &[hist_len, h], DType::F32)?,
+            });
+        }
+        static NEXT_STATE_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        Ok(Inkling2State {
+            id: NEXT_STATE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            pos: 0,
+            capacity: cap,
+            max_capacity: max_cap,
+            slots,
+            dspark: None,
+            dflash2: None,
+            hybrid: None,
+            last_draft_dflash2: false,
+            last_verified_dflash2: false,
+            last_dflash2_drafts: Vec::new(),
+        })
+    }
+
     pub(super) fn use_dflash2(&self) -> bool {
         if self.dflash2.is_none() {
             return false;
@@ -651,6 +695,7 @@ impl Inkling2Model {
         path: &Path,
         skip_routed_experts: bool,
     ) -> Result<Self> {
+        let generation = crate::engine::checkpoint::file_generation(path)?;
         let g = Gguf::open(path)?;
         let cfg = Config::from_gguf(&g)?;
         super::schema::validate(&g, &cfg)?;
@@ -863,7 +908,13 @@ impl Inkling2Model {
         }
 
         let schedule = cfg.schedule();
+        let checkpoint_id =
+            crate::engine::checkpoint::checkpoint_identity(&g, &generation)?;
+        #[cfg(target_os = "linux")]
+        let checkpoint_id =
+            format!("{checkpoint_id}-mu{}-m8{}", ctx.matrix_units(), ctx.matrix8_f16());
         Ok(Self {
+            checkpoint_id: Some(checkpoint_id),
             cfg,
             mapped,
             tok_embd,
@@ -998,28 +1049,7 @@ impl Inkling2Model {
     ) -> Result<Inkling2State> {
         let max_cap = self.fitted_context.map(capacity_cap).unwrap_or(MAX_SEQ).max(64);
         let cap = capacity.clamp(64, max_cap);
-        let hist_len = self.cfg.sconv_l_cache - 1;
-        let swa_slots = self.cfg.window + ATTN_ROWS;
-        let mut slots = Vec::with_capacity(self.cfg.n_visits);
-        for slot in 0..self.cfg.n_visits {
-            let p = self.cfg.phys_of_slot(slot);
-            let swa = self.cfg.swa[p];
-            let n_slots = if swa { swa_slots } else { cap };
-            let kw = self.cfg.kv_width(p);
-            let h = self.cfg.hidden;
-            slots.push(SlotCache {
-                swa,
-                slots: n_slots,
-                k: Tensor::zeros(ctx, &[n_slots, kw], DType::F16)?,
-                v: Tensor::zeros(ctx, &[n_slots, kw], DType::F16)?,
-                k_hist: Tensor::zeros(ctx, &[hist_len, kw], DType::F32)?,
-                v_hist: Tensor::zeros(ctx, &[hist_len, kw], DType::F32)?,
-                attn_hist: Tensor::zeros(ctx, &[hist_len, h], DType::F32)?,
-                ffn_hist: Tensor::zeros(ctx, &[hist_len, h], DType::F32)?,
-            });
-        }
-        static NEXT_STATE_ID: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
+        let mut state = Inkling2State::base(ctx, &self.cfg, cap, max_cap)?;
         let dflash2 = self
             .dflash2
             .as_ref()
@@ -1032,22 +1062,14 @@ impl Inkling2Model {
             _ => None,
         };
         let has_df2 = dflash2.is_some();
-        Ok(Inkling2State {
-            id: NEXT_STATE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            pos: 0,
-            capacity: cap,
-            max_capacity: max_cap,
-            slots,
-            dspark: match &self.dspark {
-                Some(d) => Some(DsparkState::new(ctx, &d.cfg, cap, max_cap)?),
-                None => None,
-            },
-            dflash2,
-            hybrid,
-            last_draft_dflash2: has_df2,
-            last_verified_dflash2: has_df2,
-            last_dflash2_drafts: Vec::new(),
-        })
+        if let Some(d) = &self.dspark {
+            state.dspark = Some(DsparkState::new(ctx, &d.cfg, cap, max_cap)?);
+        }
+        state.dflash2 = dflash2;
+        state.hybrid = hybrid;
+        state.last_draft_dflash2 = has_df2;
+        state.last_verified_dflash2 = has_df2;
+        Ok(state)
     }
 
     pub fn new_scratch(&self, ctx: &MetalContext, max_rows: usize) -> Result<Scratch> {

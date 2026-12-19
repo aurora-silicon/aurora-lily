@@ -230,3 +230,38 @@ fn partial_commits_match_plain_steps() {
         }
     }
 }
+
+#[test]
+fn compressed_prefix_and_recurrent_session_bytes() -> Result<()> {
+    use crate::engine::checkpoint::tests::{pattern, round_trip};
+    let ctx = MetalContext::new()?;
+    let mut cfg = crate::deepseek4::Config::deepseek4_flash();
+    cfg.n_layer = 4;
+    cfg.compress_ratios = vec![0, 0, 4, 128];
+    let mut st = Ds4State::new(&ctx, &cfg, 7)?;
+    let mut dst = Ds4State::new(&ctx, &cfg, 4)?;
+    for cap in [7, 139] {
+        st.ensure_capacity(&ctx, cap)?;
+        let snapshot = st.snapshot(&ctx)?;
+        assert_eq!(
+            session_size(&cfg, cap, 2, 0),
+            Some((st.bytes() + 2 * snapshot.bytes()) as u64)
+        );
+        assert_eq!(
+            session_size(&cfg, cap, 2, 1024),
+            Some((st.bytes() + 2 * snapshot.bytes() + 1024) as u64)
+        );
+    }
+    assert_eq!(session_size(&cfg, usize::MAX, 0, 0), None);
+    for (i, t) in rings(&st).into_iter().enumerate() {
+        pattern(t, i)?;
+    }
+    for (i, (c, _, _)) in caches(&mut st, &cfg).into_iter().enumerate() {
+        pattern(&c.cache, i + 25)?;
+    }
+    for pos in [5, 128, 137] {
+        st.pos = pos;
+        round_trip(&ctx, &st, &mut dst, |r| read_rings(&cfg, &ctx, r))?;
+    }
+    Ok(())
+}

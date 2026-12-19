@@ -884,6 +884,7 @@ pub(super) fn load_model(ctx: &MetalContext, dir: &Path) -> Result<Inkling2Model
 
     let schedule = cfg.schedule();
     Ok(Inkling2Model {
+        checkpoint_id: None,
         cfg,
         mapped: st.into_mapped(),
         tok_embd,

@@ -40,6 +40,7 @@ pub(super) struct Verification {
     next: usize,
     params: SamplingParams,
     step: usize,
+    queued: usize,
 }
 
 impl Speculation for Glimmer {
@@ -88,57 +89,16 @@ impl Speculation for Glimmer {
         _step: usize,
     ) -> Result<Vec<u32>> {
         sc.staged.clear();
-        let n = drafts.min(self.max_drafts()).min(CONTEXT.saturating_sub(s.pos + 1));
+        let n =
+            drafts.min(self.max_drafts()).min(self.context.saturating_sub(s.pos + 1));
         if n == 0 {
             return Ok(vec![]);
         }
         ensure!((first as usize) < VOCAB, "invalid Glimmer anchor");
-        let d = self.draft.as_ref().context("missing Glimmer assistant")?;
-        let state = s.draft.as_ref().context("missing assistant state")?;
-        let ds = sc.draft.as_ref().context("missing assistant scratch")?;
-        let mut ids = [d.config.mask_token_id; VERIFY];
-        ids[0] = first;
-        ds.block_ids.write_bytes(bytemuck::cast_slice(&ids))?;
-        let p = ctx.begin_concurrent()?;
-        p.set_short();
-        gemma4::embed(ctx, &p, &self.embed, &ds.block_ids, &sc.x, VERIFY, 1.)?;
-        p.memory_barrier()?;
-        // The assistant consumes raw embeddings before the target RMS norm.
-        glm53::to_bf16(ctx, &p, &sc.x, &ds.x, VERIFY * H)?;
-        p.memory_barrier()?;
-        let pred = d.encode_draft_block_body(
-            ctx,
-            &p,
-            state,
-            ds,
-            Pos::host(s.pos),
-            0,
-            n,
-            &sc.dequant,
-        )?;
-        df::cast_bf16_to_f32(ctx, &p, &pred, &sc.x, n * H)?;
-        p.memory_barrier()?;
-        let logits = ds.pred_logits.view(0, &[n * VOCAB])?;
-        gemv_sets_chunked(ctx, &p, &[(&self.output, &logits)], &sc.x, n)?;
-        d.encode_draft_block_tail(
-            ctx,
-            &p,
-            ds,
-            &pred,
-            &logits,
-            df::TopkLayout::Full,
-            &ds.block_ids,
-            n,
-            params,
-            state.next_rng_step(n),
-            &sc.proposals.view(0, &[n])?,
-            &sc.probs.view(0, &[n])?,
-            &sc.dists,
-            &sc.dequant,
-        )?;
-        p.commit_wait()?;
-        let gate = self.draft_gate.then_some(VerifyCost::DEFAULT);
-        Proposals::new(&sc.proposals, &sc.probs).stage(n, gate, &mut sc.staged)
+        self.encode_assistant(ctx, s, sc, n, params, Some(first), 0)?
+            .commit()?
+            .wait()?;
+        self.collect_assistant(sc, n)
     }
     fn verify<'a>(
         &self,
@@ -175,11 +135,38 @@ impl Speculation for Glimmer {
             barriers: VerifyBarriers::AfterEachRow,
         }
         .encode(ctx, &p, |r| sc.dists.slot(r))?;
-        p.commit_wait()?;
-        let (draws, done) =
-            crate::generate::completed_verification(ctx, &sc.draws, rows)?;
+        let n = next.min(self.max_drafts());
+        // At a context or attention split boundary the accepted length
+        // changes the legal block size or reduction order. Use the host there.
+        let queued = if self.queue_draft
+            && n > 0
+            && s.pos + rows + n < self.context
+            && crate::dflash2::attention_chunks(s.pos + 1)
+                == crate::dflash2::attention_chunks(s.pos + rows)
+        {
+            n
+        } else {
+            0
+        };
+        let (draws, done) = if queued > 0 {
+            let verify = p.commit()?;
+            let draft =
+                self.encode_assistant(ctx, s, sc, queued, params, None, rows)?;
+            let (_, draws, pending) = crate::engine::proposals::queue_draft(
+                verify,
+                draft,
+                &sc.draws,
+                rows,
+                || {},
+            )?;
+            (draws, pending)
+        } else {
+            p.commit_wait()?;
+            crate::generate::completed_verification(ctx, &sc.draws, rows)?
+        };
         s.pending = Some(Verification {
             pos: s.pos,
+            queued,
             draws: draws.clone(),
             next,
             params: *params,
@@ -207,6 +194,9 @@ impl Speculation for Glimmer {
         if !propose {
             return Ok(vec![]);
         }
+        if v.queued > 0 {
+            return self.collect_assistant(sc, v.queued);
+        }
         self.draft_initial(
             ctx,
             s,
@@ -216,5 +206,87 @@ impl Speculation for Glimmer {
             &v.params,
             v.step + kept,
         )
+    }
+}
+
+impl Glimmer {
+    fn collect_assistant(&self, sc: &mut Scratch, n: usize) -> Result<Vec<u32>> {
+        let gate = self.draft_gate.then_some(VerifyCost::DEFAULT);
+        Proposals::new(&sc.proposals, &sc.probs).stage(n, gate, &mut sc.staged)
+    }
+
+    /// For an in-flight verification the GPU selects the anchor and writes
+    /// its absolute position. Only the verifier writes the target KV rings.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_assistant<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        s: &State,
+        sc: &Scratch,
+        n: usize,
+        params: &SamplingParams,
+        first: Option<u32>,
+        rows: usize,
+    ) -> Result<crate::metal::EncodedPass<'a>> {
+        use crate::kernels::spec::{SLOT_ACCEPTED, ctrl_word, slot_pos, spec_accept};
+        let d = self.draft.as_ref().context("missing Glimmer assistant")?;
+        let state = s.draft.as_ref().context("missing assistant state")?;
+        let ds = sc.draft.as_ref().context("missing assistant scratch")?;
+        let p = ctx.begin_concurrent()?;
+        p.set_short();
+        let word;
+        let base = if let Some(token) = first {
+            let mut ids = [d.config.mask_token_id; VERIFY];
+            ids[0] = token;
+            ds.block_ids.write_bytes(bytemuck::cast_slice(&ids))?;
+            Pos::host(s.pos)
+        } else {
+            let draws = sc.draws.view(0, &[rows])?;
+            let ids = sc.tokens.view(0, &[rows])?;
+            let ctrl = &sc.draft_ctrl;
+            spec_accept(ctx, &p, &draws, &ids, ctrl, s.pos, 1, 1)?;
+            p.level_barrier(&[ctrl])?;
+            let accepted = ctrl_word(ctrl, SLOT_ACCEPTED)?;
+            word = ctrl_word(ctrl, slot_pos(0))?;
+            df::fill_block_ids_u32(
+                ctx,
+                &p,
+                Some(&draws),
+                &ds.block_ids,
+                crate::kernels::Arg::Gpu(&accepted),
+                d.config.mask_token_id,
+                VERIFY,
+            )?;
+            p.level_barrier(&[&ds.block_ids])?;
+            Pos::gpu(&word, s.pos + 1, s.pos + rows)
+        };
+        gemma4::embed(ctx, &p, &self.embed, &ds.block_ids, &sc.x, VERIFY, 1.)?;
+        p.memory_barrier()?;
+        // The assistant consumes raw embeddings before the target RMS norm.
+        glm53::to_bf16(ctx, &p, &sc.x, &ds.x, VERIFY * H)?;
+        p.memory_barrier()?;
+        let pred =
+            d.encode_draft_block_body(ctx, &p, state, ds, base, 0, n, &sc.dequant)?;
+        df::cast_bf16_to_f32(ctx, &p, &pred, &sc.x, n * H)?;
+        p.memory_barrier()?;
+        let logits = ds.pred_logits.view(0, &[n * VOCAB])?;
+        gemv_sets_chunked(ctx, &p, &[(&self.output, &logits)], &sc.x, n)?;
+        d.encode_draft_block_tail(
+            ctx,
+            &p,
+            ds,
+            &pred,
+            &logits,
+            df::TopkLayout::Full,
+            &ds.block_ids,
+            n,
+            params,
+            state.next_rng_step(n),
+            &sc.proposals.view(0, &[n])?,
+            &sc.probs.view(0, &[n])?,
+            &sc.dists,
+            &sc.dequant,
+        )?;
+        p.end()
     }
 }

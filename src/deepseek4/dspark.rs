@@ -71,6 +71,10 @@ pub(crate) struct DsState {
 }
 
 impl DsState {
+    pub(crate) fn bytes(&self) -> usize {
+        self.rings.iter().map(Tensor::byte_len).sum()
+    }
+
     /// Forgets the seeded rows (a reset or a restore: the rings no longer
     /// match the state).
     pub fn invalidate(&mut self) {
@@ -111,6 +115,10 @@ pub(crate) struct DsScratch {
 }
 
 impl Dspark {
+    pub(crate) fn state_bytes(&self) -> usize {
+        self.stages.len() * d::WINDOW * d::KV_DIM * 2
+    }
+
     /// Opens and maps the support file, checked against the model.
     pub fn load(ctx: &MetalContext, path: &Path, cfg: &Config) -> Result<Self> {
         let gguf = Gguf::open(path)?;

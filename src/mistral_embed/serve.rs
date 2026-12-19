@@ -27,9 +27,8 @@
 
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
@@ -47,7 +46,7 @@ use crate::qwen4exp::image::{ImageLimits, decode_image};
 use crate::serve::api::{EmbeddingFormat, embedding_options, embedding_response};
 pub use crate::serve::data_uri::encode_base64;
 use crate::serve::data_uri::{decode_base64, parse_image_data_uri};
-use crate::serve::{ServeOptions, dashboard, http};
+use crate::serve::{ServeOptions, dashboard, embedding, http};
 
 const MAX_EMBED_BODY_BYTES: usize = 256 << 20;
 const MAX_BATCH_ITEMS: usize = 1024;
@@ -111,18 +110,16 @@ pub fn run(model_dir: &Path, options: ServeOptions) -> Result<()> {
     let cfg = super::config::Config::from_dir(model_dir)?;
     let defaults = PreprocessDefaults::from_dir(model_dir);
 
-    let (tx, rx) = mpsc::sync_channel::<EmbedJob>(options.queue.max(1));
-    let ready = Arc::new(AtomicBool::new(false));
-    let ready_engine = ready.clone();
+    let (ready_engine, ready) = mpsc::sync_channel(1);
     let model_dir_owned = model_dir.to_path_buf();
 
     // Engine thread owns the GPU/ANE context and model.
-    let engine_thread = std::thread::Builder::new()
-        .name("lily-embed-engine".into())
-        .spawn(move || -> Result<()> {
+    let (tx, engine_thread) = embedding::worker(
+        options.queue.max(1),
+        move |rx: mpsc::Receiver<EmbedJob>| -> Result<()> {
             let ctx = MetalContext::new().context("creating GPU context")?;
             let model = MistralEmbedModel::load(ctx, &model_dir_owned)?;
-            ready_engine.store(true, Ordering::Release);
+            let _ = ready_engine.send(());
             eprintln!(
                 "ready: serving {MODEL_ID} on http://{local_addr} (POST /v1/embeddings)"
             );
@@ -131,21 +128,14 @@ pub fn run(model_dir: &Path, options: ServeOptions) -> Result<()> {
                 let _ = job.reply.send(res);
             }
             Ok(())
-        })
-        .context("spawning embed engine thread")?;
-
-    // Wait until the model finishes loading (or fails early).
-    while !ready.load(Ordering::Acquire) {
-        if engine_thread.is_finished() {
-            return engine_thread
-                .join()
-                .map_err(|_| anyhow::anyhow!("engine thread panicked"))?;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+        },
+    )?;
+    // The sender drops on an early load error or panic. Join for the cause.
+    if ready.recv().is_err() {
+        return engine_thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("engine thread panicked"))?;
     }
-
-    let max_conns = options.queue.max(1).saturating_mul(2).saturating_add(64);
-    let active_conns = Arc::new(AtomicUsize::new(0));
 
     let shared = Arc::new(ServerState {
         cfg,
@@ -157,45 +147,23 @@ pub fn run(model_dir: &Path, options: ServeOptions) -> Result<()> {
         tx,
     });
 
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(stream) => {
-                if active_conns.fetch_add(1, Ordering::AcqRel) >= max_conns {
-                    active_conns.fetch_sub(1, Ordering::AcqRel);
-                    let _ = send_err(
-                        stream,
-                        503,
-                        "server_error",
-                        "too many open connections; retry later",
-                        true,
-                    );
-                    continue;
-                }
-                let st = shared.clone();
-                let conns = active_conns.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("lily-embed-http".into())
-                    .spawn(move || {
-                        struct ConnGuard(Arc<AtomicUsize>);
-                        impl Drop for ConnGuard {
-                            fn drop(&mut self) {
-                                self.0.fetch_sub(1, Ordering::AcqRel);
-                            }
-                        }
-                        let _guard = ConnGuard(conns);
-                        handle_connection(stream, &st);
-                    });
-                if spawned.is_err() {
-                    active_conns.fetch_sub(1, Ordering::AcqRel);
-                }
-            }
-            Err(e) => {
-                eprintln!("accept error: {e}");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-    }
-    Ok(())
+    embedding::listen(
+        listener,
+        options.queue.max(1),
+        shared,
+        || engine_thread.is_finished(),
+        |stream| {
+            let _ = send_err(
+                stream,
+                503,
+                "server_error",
+                "too many open connections; retry later",
+                true,
+            );
+        },
+        |st, stream| handle_connection(stream, st),
+    );
+    engine_thread.join().map_err(|_| anyhow::anyhow!("engine thread panicked"))?
 }
 
 struct ServerState {

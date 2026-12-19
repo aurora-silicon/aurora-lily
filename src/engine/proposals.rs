@@ -5,18 +5,7 @@ use crate::dflash2::gate_dflash2_proposals_with_cost;
 use crate::tensor::{DType, Tensor};
 use anyhow::{Result, ensure};
 
-/// Relative to a single target row. The first proposal can cost more than
-/// subsequent ones when it changes which verifier kernels run.
-#[derive(Clone, Copy)]
-pub(crate) struct VerifyCost {
-    pub first: f32,
-    pub marginal: f32,
-}
-
-impl VerifyCost {
-    /// The original Qwen4 cost curve, also the fallback without a calibration.
-    pub const DEFAULT: Self = Self { first: 1.16, marginal: 0.16 };
-}
+pub(crate) use super::calibration::VerifyCost;
 
 /// Some targets share the draft token buffer with the anchor in slot zero.
 /// Probabilities always start at slot zero. Borrow the live prefix only after
@@ -106,3 +95,20 @@ impl<'a> Proposals<'a> {
 #[cfg(test)]
 #[path = "../../tests/unit/engine/proposals.rs"]
 mod tests;
+
+/// Queue a GPU-selected draft before reading the verifier on the host.
+/// The next pass may read the draws but must leave them intact. The caller
+/// retains both handles for profiling and for finishing speculation.
+pub(crate) fn queue_draft<'a>(
+    verify: crate::metal::PendingPass<'a>,
+    draft: crate::metal::EncodedPass<'a>,
+    draws: &Tensor,
+    rows: usize,
+    committed: impl FnOnce(),
+) -> Result<(crate::metal::CompletedPass, Vec<u32>, crate::metal::PendingPass<'a>)> {
+    let pending = draft.commit()?;
+    committed();
+    let done = verify.wait_retain_polled()?;
+    let tokens = draws.view(0, &[rows])?.to_u32()?;
+    Ok((done, tokens, pending))
+}

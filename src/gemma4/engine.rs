@@ -1,6 +1,5 @@
 //! Gemma 4 behind the engine's [`LanguageModel`] interface: what the
-//! server and the bench drive. One session at a time, no draft head yet,
-//! no batching across sessions.
+//! server and the bench drive, including optional draft verification.
 //!
 //! A state's per-token caches are the global layers' K/V (copied by
 //! prefix); its "recurrent" part, what a snapshot holds, is the
@@ -16,11 +15,11 @@ use super::model::{
     check_tokens, wide_verify_ok,
 };
 use crate::engine::cache::{Ring, host_copy, host_copy_at};
-use crate::engine::prefill;
 use crate::engine::{
     CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi,
     SnapshotApi, VisionMode, VisionTower,
 };
+use crate::engine::{PrefixVisitor, Segment, checkpoint, prefill};
 use crate::experts::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
 use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheStats};
 use crate::kernels::sample::{
@@ -33,12 +32,23 @@ use crate::tensor::{DType, Tensor};
 /// positions (fewer at the start) in position order, in a window-sized
 /// buffer; and the draft model's input there.
 pub struct Gemma4Snapshot {
+    window: usize,
     pos: usize,
     tensors: Vec<Tensor>,
     h_last: Tensor,
 }
 
 impl SnapshotApi for Gemma4Snapshot {
+    fn layout(&self) -> Result<Vec<Segment>> {
+        let mut out = checkpoint::layout(self.pos, []);
+        for t in &self.tensors {
+            let bytes = self.pos.min(self.window) * (t.byte_len() / self.window);
+            out.push(Segment::host(&t.contents()[..bytes]));
+        }
+        out.push(Segment::tensor(&self.h_last));
+        Ok(out)
+    }
+
     fn pos(&self) -> usize {
         self.pos
     }
@@ -51,10 +61,10 @@ impl SnapshotApi for Gemma4Snapshot {
 
 /// Each ring tensor with its slots and bytes per slot.
 fn rings(st: &Gemma4State) -> impl Iterator<Item = (&Tensor, usize, usize)> {
-    st.layers.iter().filter(|l| l.swa).flat_map(|l| {
-        let per_slot = l.k.byte_len() / l.slots;
-        [(&l.k, l.slots, per_slot), (&l.v, l.slots, per_slot)]
-    })
+    st.layers
+        .iter()
+        .filter(|l| l.swa)
+        .flat_map(|l| [&l.k, &l.v].map(|t| (t, l.slots, t.byte_len() / l.slots)))
 }
 
 impl Gemma4State {
@@ -75,12 +85,40 @@ impl Gemma4State {
         }
         let h_last = Tensor::zeros(ctx, &[self.h_last.numel()], DType::F32)?;
         host_copy(&self.h_last, &h_last, h_last.byte_len());
-        Ok(Gemma4Snapshot { pos, tensors, h_last })
+        Ok(Gemma4Snapshot { window: self.window, pos, tensors, h_last })
     }
 }
 
 impl DecodeStateApi for Gemma4State {
     type Snapshot = Gemma4Snapshot;
+
+    fn live_layout(&self) -> Result<Vec<Segment>> {
+        let mut out = checkpoint::layout(self.pos, []);
+        for (t, slots, _) in rings(self) {
+            checkpoint::push_ring(
+                &mut out,
+                t,
+                self.pos,
+                Ring { window: self.window, slots },
+            );
+        }
+        out.push(Segment::tensor(&self.h_last));
+        Ok(out)
+    }
+
+    fn visit_prefix(
+        &self,
+        tokens: usize,
+        written: usize,
+        visitor: &mut PrefixVisitor<'_>,
+    ) -> Result<()> {
+        for l in self.layers.iter().filter(|l| !l.swa) {
+            for t in [&l.k, &l.v] {
+                visitor.rows(t, 0, tokens, written - tokens, t.numel() / l.slots)?;
+            }
+        }
+        Ok(())
+    }
 
     fn pos(&self) -> usize {
         self.pos
@@ -94,6 +132,7 @@ impl DecodeStateApi for Gemma4State {
         // Stale cache rows are never read: attention reads positions below
         // the state's, which a later feed writes first.
         self.pos = 0;
+        self.verified_end = 0;
         Ok(())
     }
 
@@ -161,7 +200,12 @@ impl DecodeStateApi for Gemma4State {
         fed_from: usize,
     ) -> Result<Option<Gemma4Snapshot>> {
         let held = rings(self).all(|(_, slots, _)| {
-            Ring { window: self.window, slots }.holds(self.pos, fed_from, pos, 0)
+            Ring { window: self.window, slots }.holds(
+                self.pos,
+                fed_from,
+                pos,
+                self.verified_end.saturating_sub(self.pos),
+            )
         });
         if !held {
             return Ok(None);
@@ -187,6 +231,7 @@ impl DecodeStateApi for Gemma4State {
         }
         host_copy(&snapshot.h_last, &self.h_last, self.h_last.byte_len());
         self.pos = snapshot.pos;
+        self.verified_end = snapshot.pos;
         self.last_drafts.clear();
         Ok(())
     }
@@ -519,7 +564,48 @@ impl crate::engine::MemoryPolicy for Gemma4Model {
     }
 }
 
-impl crate::engine::Persistence for Gemma4Model {}
+fn read_rings(
+    cfg: &super::Config,
+    ctx: &MetalContext,
+    r: &mut dyn std::io::Read,
+) -> Result<Gemma4Snapshot> {
+    let pos = checkpoint::read_position(r, cfg.context_length)?;
+    let window = cfg.window;
+    let mut tensors = Vec::new();
+    for il in (0..cfg.n_kv_layers()).filter(|&il| cfg.swa[il]) {
+        for width in [cfg.k_cache_width(il), cfg.kv_width(il)] {
+            let t = Tensor::zeros(ctx, &[window * width], DType::F16)?;
+            t.view(0, &[pos.min(window) * width])?.fill_from(r)?;
+            tensors.push(t);
+        }
+    }
+    let h_last = checkpoint::read_tensor(ctx, r, cfg.hidden, DType::F32)?;
+    crate::engine::expect_layout_end(r, "Gemma snapshot")?;
+    Ok(Gemma4Snapshot { pos, window, tensors, h_last })
+}
+
+impl crate::engine::Persistence for Gemma4Model {
+    fn persistence_format(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if self.ane.is_some() {
+            return None;
+        }
+        (self.mmproj.is_none() && self.draft.is_none()).then(|| {
+            checkpoint::tag(
+                "gemma4",
+                &self.checkpoint_id,
+                (self.prefill_rows, self.swa_ring_slots, self.expert_cache.is_some()),
+            )
+        })
+    }
+    fn read_snapshot(
+        &self,
+        ctx: &MetalContext,
+        r: &mut dyn std::io::Read,
+    ) -> Result<Gemma4Snapshot> {
+        read_rings(&self.cfg, ctx, r)
+    }
+}
 
 impl crate::engine::Prefill for Gemma4Model {
     fn vision_tower(&self) -> Option<VisionTower> {
@@ -807,6 +893,7 @@ impl crate::engine::Speculation for Gemma4Model {
         let kept = crate::spec_control::kept_rows(accepted, rows)?;
         // Rows past the accepted ones wrote cache slots that later
         // positions overwrite before anything reads them.
+        state.verified_end = state.verified_end.max(pos0 + rows);
         state.pos = pos0 + kept;
         state.last_drafts.clear();
         scratch.copy_drafts.clear();
