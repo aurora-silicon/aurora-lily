@@ -198,3 +198,40 @@ All paired token digests matched. The throughput changes fall inside
 the usual 3–4% noise band. A separate four-row kernel profile confirmed
 that the same 192 M8 attention splits needed 48 combines per step, down
 from 192. Rows with different chunk counts can need more combines.
+
+#### Sharing weights across decode sessions (2026-12-19)
+
+On Vulkan, two to four sessions can share the BF16 attention output
+projection when it runs in the fused short-convolution kernel. Each row
+reads and advances its own three-token history. The matrix-unit path
+keeps its existing projection. Resident NVFP4 layers also group requests
+that choose the same expert so they can reuse the gate and up weights.
+The down projection stays per session because decode weights each lane
+before summing across experts.
+
+On the M4 Air, four interleaved runs per build and row count compared
+grouped attention alone, then the shared BF16 projection, then both
+weight optimizations. Values are aggregate decode tokens/s, median
+(range). The runs used mains power, GPU parking, greedy sampling,
+`LILY_ANE_PREFILL=0`, `--prompt-len 64`, `--gpu-timing` and the indicated
+`--batch-rows`. Both fixtures kept the first 16,384 vocabulary entries.
+
+| Fixture | Rows | Grouped attention | + BF16 projection | + NVFP4 gate/up |
+|---|---:|---:|---:|---:|
+| 48 visits, 16 experts | 1 | 19.23 (18.86–19.36) | — | 19.19 (18.92–19.49) |
+| 48 visits, 16 experts | 2 | 27.37 (27.23–27.64) | 30.55 (30.38–30.61) | 31.18 (30.78–31.47) |
+| 48 visits, 16 experts | 4 | 26.82 (26.14–26.91) | 36.44 (36.27–36.99) | 41.26 (41.02–41.41) |
+| First 6 layers, 128 experts | 2 | 211.75 (210.05–212.67) | 230.31 (226.42–234.02) | 232.01 (230.84–233.33) |
+| First 6 layers, 128 experts | 4 | 266.89 (266.59–268.06) | 318.82 (311.98–319.87) | 315.95 (312.39–317.90) |
+
+The 48-visit fixture above ran 32 decode steps. Selecting eight of just
+16 experts favors sharing. With four rows, gate/up reuse added 13.2%
+over the projection alone. The second fixture kept all 128 experts in
+the first six layers, disabled looping and ran 96 steps. There the
+incremental change was within the 3–4% noise band at both widths.
+Compare builds within each fixture. Neither measures full-model speed.
+
+Separate four-row profiles on the 48-visit fixture showed 48 projection
+dispatches per step, down from 192, and 44 grouped NVFP4 gate/up
+dispatches. All timed token digests matched across builds. Both fixtures
+also passed the serial comparison for logits, draws and penalty counts.
