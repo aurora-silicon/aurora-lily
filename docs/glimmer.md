@@ -56,10 +56,15 @@ turn and end of text stop generation. Raw completions keep the wire format.
   13 global layers grow with the session, adding 13 KiB per token. Both
   use FP16 regardless of `--kv-cache`. Checkpoints save the live windows.
   Disk persistence is available for the target alone.
-* A resident target without a memory limit can decode up to four requests
-  in one GPU pass. Each request keeps its own position, rings, global
-  cache and sampler. Set `--max-batch 1` for serial service. Loading the
-  assistant keeps speculative decoding on a single session.
+* With or without DFlash2, a resident target without a memory limit can
+  decode up to four requests in one GPU pass. Each request keeps its own
+  position, rings, global cache and sampler. Set `--max-batch 1` for
+  serial service.
+* With DFlash2 the [scheduler](server.md#batching) compares shared GPU
+  steps with speculative turns. Shared steps project the packed residuals
+  together and update each request's assistant rings at its own position.
+  A request can resume speculation without replaying its history. Between
+  speculative turns each request keeps its proposals and their probabilities.
 * Prefill uses chunks up to 512 tokens and matrix units where available.
   Decode and verification share matrix-vector kernels. Projections with
   matching weight types can run in a single dispatch. A fused kernel
@@ -87,14 +92,17 @@ turn and end of text stop generation. Raw completions keep the wire format.
 
 ## Check the port
 
-Run the kernel comparisons on a Vulkan device. To exercise the actual
-GGUF metadata, escaped user text and every effort level, also run the
-ignored checkpoint test.
+Run the kernel comparisons on a Vulkan device. The first checkpoint test
+checks GGUF metadata, escaped user text and every effort level. The
+second compares batched and serial decoding with DFlash2 across ring wrap.
 
 ```sh
 cargo test --locked --lib glimmer
 LILY_GLIMMER_GGUF="$model" cargo test --locked --lib -- \
   --ignored glimmer_published_checkpoint --test-threads=1
+LILY_GLIMMER_GGUF="$model" LILY_DFLASH2="$dir/assistant" \
+  cargo test --release --locked --lib -- \
+  --ignored glimmer_dflash2_batch_matches_serial --test-threads=1
 ```
 
 Use `lily-probe --model "$model" --tokens prompt.json --out result.json`

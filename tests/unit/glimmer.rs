@@ -413,7 +413,7 @@ fn glimmer_batch_matches_serial_at_ring_wrap() -> Result<()> {
         &ctx,
         &model,
         [WINDOW + PREFILL - 65, 0, 0, 0],
-        |sc| &sc.sampler,
+        |sc| &sc.sampling.sampler,
     )?;
     model.limit = Some(1 << 34);
     assert_eq!(model.max_batch_rows(), 0);
@@ -427,7 +427,40 @@ fn glimmer_published_batch_matches_serial() -> Result<()> {
     let path = std::env::var("LILY_GLIMMER_GGUF")?;
     let ctx = MetalContext::new()?;
     let model = Glimmer::load(&ctx, path.as_ref(), &LoadOptions::default())?;
-    crate::engine::rows::tests::compare(&ctx, &model, [0; 4], |sc| &sc.sampler)
+    crate::engine::rows::tests::compare(&ctx, &model, [0; 4], |sc| &sc.sampling.sampler)
+}
+
+#[test]
+#[ignore = "requires LILY_GLIMMER_GGUF and LILY_DFLASH2"]
+fn glimmer_dflash2_batch_matches_serial() -> Result<()> {
+    use crate::engine::{LanguageModel, LoadOptions, Scheduling, VisionMode};
+    let path = std::env::var("LILY_GLIMMER_GGUF")?;
+    let options = LoadOptions {
+        mtp_drafts: 5,
+        dflash2: Some(std::env::var("LILY_DFLASH2")?.into()),
+        vision: VisionMode::Off,
+        ..Default::default()
+    };
+    let ctx = MetalContext::new()?;
+    let mut model = Glimmer::load(&ctx, path.as_ref(), &options)?;
+    assert!(model.supports_speculation_turns());
+    // All rings start zeroed. Cross the assistant and local target ring
+    // boundaries in different sessions, including during queued steps.
+    let lengths = [63, 131, 95, 254];
+    let slots = model.draft.as_ref().unwrap().config.ring_slots;
+    let offsets = [slots - lengths[0] - 2, WINDOW + PREFILL - lengths[1] - 2, 0, 0];
+    crate::engine::rows::tests::compare_assisted(
+        &ctx,
+        &model,
+        offsets,
+        lengths,
+        |sc| &sc.sampling.sampler,
+        |state| state.draft.as_ref().unwrap().recent_kv(state.pos, 8),
+    )?;
+    model.reserve = Some(1 << 34);
+    assert_eq!(model.max_batch_rows(), 0);
+    assert!(!model.supports_speculation_turns());
+    Ok(())
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Bind the text graph to the server, benchmark, and parity probe.
 
 use super::cache::{PER_TOKEN, State};
-use super::graph::Scratch;
+use super::graph::{Scratch, SessionSampler};
 use super::*;
 use crate::engine::{BatchRow, RowsInFlight, RowsStepTiming, prefill, rows};
 use crate::engine::{
@@ -178,7 +178,7 @@ impl LanguageModel for Glimmer {
             ctx,
             &p,
             sc.logits(),
-            &sc.sampler,
+            &sc.sampling.sampler,
             draw.params,
             draw.step,
             &sc.next.view(slot_out, &[1])?,
@@ -227,7 +227,7 @@ impl rows::BatchScratch for Scratch {
         }
     }
     fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
-        self.sessions.get(slot)
+        self.sessions.get(slot).map(|s| &s.sampler)
     }
 }
 
@@ -249,13 +249,16 @@ impl rows::DeviceGraph for Glimmer {
 
 impl Scheduling for Glimmer {
     fn max_batch_rows(&self) -> usize {
-        // The assistant stores auxiliary context in a single sequence.
         // A fitted load has reserved just one live session.
-        if self.draft.is_some() || self.limit.is_some() || self.reserve.is_some() {
+        if self.limit.is_some() || self.reserve.is_some() {
             0
         } else {
             VERIFY.min(scheduling::DEFAULT_MAX_BATCH)
         }
+    }
+
+    fn supports_speculation_turns(&self) -> bool {
+        self.draft.is_some() && self.max_batch_rows() > 0
     }
 
     rows::device_batch!();
@@ -273,9 +276,7 @@ impl Scheduling for Glimmer {
         sc: &mut Scratch,
         n: usize,
     ) -> Result<()> {
-        scheduling::resize_slots(&mut sc.sessions, n, || {
-            SamplerScratch::new(ctx, VOCAB)
-        })
+        scheduling::resize_slots(&mut sc.sessions, n, || SessionSampler::new(ctx))
     }
     fn move_sampler_counts(
         &self,
@@ -285,7 +286,7 @@ impl Scheduling for Glimmer {
         to: CountsSlot,
     ) -> Result<()> {
         rows::ensure_slot(self, ctx, sc, to)?;
-        scheduling::swap_session_sampler(&mut sc.sampler, &mut sc.sessions, from, to)
+        scheduling::swap_session_sampler(&mut sc.sampling, &mut sc.sessions, from, to)
     }
 }
 
@@ -350,7 +351,7 @@ impl Glimmer {
                     ctx,
                     &p,
                     sc.logits(),
-                    &sc.sampler,
+                    &sc.sampling.sampler,
                     d.params,
                     d.step,
                     &sc.next.view(0, &[1])?,

@@ -77,8 +77,8 @@ impl Speculation for Glimmer {
             ids.len() < VERIFY && ids.iter().all(|&id| (id as usize) < VOCAB),
             "invalid Glimmer copy drafts"
         );
-        sc.dists.write_point_mass(ids)?;
-        sc.staged = ids.to_vec();
+        sc.sampling.dists.write_point_mass(ids)?;
+        sc.sampling.staged = ids.to_vec();
         Ok(())
     }
     fn draft_initial(
@@ -91,7 +91,7 @@ impl Speculation for Glimmer {
         params: &SamplingParams,
         _step: usize,
     ) -> Result<Vec<u32>> {
-        sc.staged.clear();
+        sc.sampling.staged.clear();
         let n =
             drafts.min(self.max_drafts()).min(self.context.saturating_sub(s.pos + 1));
         if n == 0 {
@@ -120,9 +120,10 @@ impl Speculation for Glimmer {
         let ids: Vec<_> =
             std::iter::once(pending).chain(drafts.iter().copied()).collect();
         sc.stage(&ids)?;
-        let use_spec =
-            samples(params) && !drafts.is_empty() && sc.staged.starts_with(drafts);
-        sc.staged.clear();
+        let use_spec = samples(params)
+            && !drafts.is_empty()
+            && sc.sampling.staged.starts_with(drafts);
+        sc.sampling.staged.clear();
         let p = ctx.begin_concurrent()?;
         p.set_short();
         self.forward(ctx, &p, s, sc, &sc.tokens, rows, rows)?;
@@ -130,14 +131,14 @@ impl Speculation for Glimmer {
             logits: &sc.verify_logits,
             tokens: &sc.tokens,
             draws: &sc.draws,
-            sampler: &sc.sampler,
+            sampler: &sc.sampling.sampler,
             params,
             step0: step,
             rows,
             use_spec,
             barriers: VerifyBarriers::AfterEachRow,
         }
-        .encode(ctx, &p, |r| sc.dists.slot(r))?;
+        .encode(ctx, &p, |r| sc.sampling.dists.slot(r))?;
         let n = next.min(self.max_drafts());
         // At a context or attention split boundary the accepted length
         // changes the legal block size or reduction order. Use the host there.
@@ -192,7 +193,7 @@ impl Speculation for Glimmer {
         let kept = crate::spec_control::kept_rows(accepted, v.draws.len())?;
         s.pos = v.pos + kept;
         if v.params.uses_penalties() {
-            sc.sampler.uncount_rejected(&v.draws, kept);
+            sc.sampling.sampler.uncount_rejected(&v.draws, kept);
         }
         if !propose {
             return Ok(vec![]);
@@ -215,7 +216,7 @@ impl Speculation for Glimmer {
 impl Glimmer {
     fn collect_assistant(&self, sc: &mut Scratch, n: usize) -> Result<Vec<u32>> {
         let gate = VerifyCost::DEFAULT.gate(self.draft_gate, self.draft.as_ref());
-        Proposals::new(&sc.proposals, &sc.probs).stage(n, gate, &mut sc.staged)
+        Proposals::new(&sc.proposals, &sc.probs).stage(n, gate, &mut sc.sampling.staged)
     }
 
     /// For an in-flight verification the GPU selects the anchor and writes
@@ -293,7 +294,7 @@ impl Glimmer {
             state.next_rng_step(n),
             &sc.proposals.view(0, &[n])?,
             &sc.probs.view(0, &[n])?,
-            &sc.dists,
+            &sc.sampling.dists,
             &sc.dequant,
         )?;
         p.end()
