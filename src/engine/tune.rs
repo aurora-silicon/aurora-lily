@@ -159,7 +159,7 @@ impl Cache {
         let width = m.max_drafts().min(5);
         if width >= 2
             && crate::dflash2::draft_gate_env()
-            && m.max_position_embeddings() >= 32
+            && m.max_position_embeddings() >= 128
             && let Some(head) = m.calibration_head()
         {
             let hybrid = head
@@ -169,14 +169,21 @@ impl Cache {
                 .transpose()?;
             let key = checkpoint::tag("verify", &self.key, (width, hybrid));
             let pairs = self.paired(&key, || verify(ctx, m, width))?;
-            if let Some(cost) = pairs.cost(width)
-                && let Some(head) = m.calibration_head()
-            {
+            if let Some(cost) = pairs.cost(width) {
+                // The verifier slope cannot predict lost acceptances or the
+                // fixed cost of running the assistant. Compare complete turns.
+                let replay = format!("replay-{}-{:08x}", key, cost.marginal.to_bits());
+                let measured =
+                    self.paired(&replay, || replay_gate(ctx, m, width, cost))?;
+                let winner = measured.faster() == Some(1);
+                if let Some(head) = m.calibration_head() {
+                    head.verify_cost = winner.then_some(cost);
+                }
                 eprintln!(
-                    "calibration: DFlash2 marginal cost {:.3} relative to one draft",
-                    cost.marginal
+                    "calibration: DFlash2 marginal cost {:.3}, using {} gate",
+                    cost.marginal,
+                    if winner { "measured" } else { "default" }
                 );
-                head.verify_cost = Some(cost);
             }
         }
         if let Some((min, rows, driver)) = m.ane_window()
@@ -285,6 +292,70 @@ fn verify<M: LanguageModel>(ctx: &MetalContext, m: &M, width: usize) -> Result<P
         m.finish_speculation(ctx, &mut state, &mut s, 0, false, pending)?;
         Ok(start.elapsed().as_nanos() as u64)
     })
+}
+
+/// Match the benchmark's synthetic prompt, then alternate two contexts.
+/// The prefix starts from a fresh state on both sides, outside the timer.
+/// Compare every emitted ID, including warmup, without persisting any of them.
+fn replay_gate<M: LanguageModel>(
+    ctx: &MetalContext,
+    m: &mut M,
+    width: usize,
+    cost: VerifyCost,
+) -> Result<Pairs> {
+    let params = SamplingParams::greedy();
+    let vocab = u32::try_from(m.vocab_size())?;
+    let mut s = m.new_scratch_with_capacity(ctx, 128)?;
+    let mut draws = vec![];
+    let mut identical = true;
+    let mut run = 0usize;
+    let times = Pairs::measure(|side| {
+        let head = m
+            .calibration_head()
+            .ok_or_else(|| anyhow::anyhow!("missing calibration head"))?;
+        head.verify_cost = (side == 1).then_some(cost);
+        let mut state = m.new_state(ctx, 128)?;
+        s.begin_request();
+        let offset = ((run / 2) % 2) as u32 * 64;
+        let prompt: Vec<u32> = (offset..offset + 64)
+            .map(|i| i.wrapping_mul(2_654_435_761) % vocab)
+            .collect();
+        m.prefill(
+            ctx,
+            &mut state,
+            &mut s,
+            &prompt,
+            Some(super::Draw { params: &params, step: 0 }),
+        )?;
+        let mut tokens = s.next_token().view(0, &[1])?.to_u32()?;
+        let start = Instant::now();
+        crate::generate::speculate_with_prompt(
+            ctx,
+            m,
+            &mut state,
+            &mut s,
+            &params,
+            width,
+            21,
+            &mut tokens,
+            &prompt,
+            &|_| false,
+            &mut |_| Ok(true),
+        )?;
+        let elapsed = start.elapsed().as_nanos() as u64;
+        if run.is_multiple_of(2) {
+            draws = tokens;
+        } else {
+            identical &= tokens == draws;
+        }
+        run += 1;
+        Ok(elapsed)
+    })?;
+    if !identical {
+        eprintln!("calibration: different greedy draws, discarding DFlash2 timings");
+        return Ok(Pairs([[0; 6]; 2]));
+    }
+    Ok(times)
 }
 
 fn prefill<M: LanguageModel>(

@@ -1418,11 +1418,14 @@ fn dsa_sessions(timing: bool) -> Result<()> {
         assert!(t.raw_bytes() == bytes, "different DSA result in tensor {i}");
     }
     if timing {
-        for i in 0..6 {
+        // Twelve steps on M4 landed near a display interval. Longer,
+        // varied submissions keep periodic stalls from consistently
+        // landing on the same member of an interleaved pair.
+        for (i, repeats) in [43, 47, 53, 59, 61, 67].into_iter().enumerate() {
             for grouped in [i % 2 == 1, i % 2 == 0] {
                 println!(
                     "DSA {lengths:?}, grouped={grouped}: {:.1} us",
-                    run(grouped, 12)?
+                    run(grouped, repeats)?
                 );
             }
         }

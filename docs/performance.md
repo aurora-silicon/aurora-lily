@@ -1430,9 +1430,12 @@ out of saved expert usage.
 - **DFlash2.** Gated heads can measure the target with one and up to
   five proposals. Six alternating pairs follow a warmup, with the same
   synthetic prefix and a rollback after each step. The median ratio sets
-  the relative marginal cost. An unstable ratio keeps the model default.
-  This is a short-context estimate. Changing the proposal count can change
-  a seeded sampled stream. Hybrid measurements include the selected MTP
+  a candidate marginal cost. An unstable ratio keeps the model default.
+  A second comparison generates 20 tokens after synthetic 64-token
+  prompts, including assistant work and rollback. Keep the candidate
+  only with identical greedy output, at least five wins in six pairs
+  and a median time ratio below 0.95. This is a short-context estimate.
+  Changing the proposal count can change a seeded sampled stream. Hybrid measurements include the selected MTP
   or DSpark file generation in their cache key.
 - **Nano prefill.** With ANE already loaded, compare GPU and ANE on the
   same synthetic prompt at the current threshold. A clear win can try
