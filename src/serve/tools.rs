@@ -425,6 +425,38 @@ pub fn parse_glm_tool_call(
     })
 }
 
+/// Resolves a Glimmer ATEM function or recipient name against the request's
+/// declared tools.
+///
+/// Glimmer's chat template shows namespaced examples
+/// (`example_tool_name_1.example_function_name_1`), so the model sometimes
+/// qualifies flat OpenAI tool names with an invented namespace or method
+/// (`bash.bash`, `bash.exec`, `functions.bash`). Match the declared name
+/// literally first; otherwise accept an unambiguous declared tool matching
+/// either the dotted prefix or suffix.
+pub(crate) fn resolve_atem_tool<'a>(
+    name: &str,
+    tools: &'a [ToolSchema],
+) -> Option<&'a ToolSchema> {
+    if let Some(exact) = tools.iter().find(|t| t.name == name) {
+        return Some(exact);
+    }
+    let suffix = name
+        .rsplit_once('.')
+        .filter(|(p, s)| !p.is_empty() && !s.is_empty())
+        .and_then(|(_, s)| tools.iter().find(|t| t.name == s));
+    let prefix = name
+        .split_once('.')
+        .filter(|(p, s)| !p.is_empty() && !s.is_empty())
+        .and_then(|(p, _)| tools.iter().find(|t| t.name == p));
+    match (suffix, prefix) {
+        (Some(a), Some(b)) if a.name == b.name => Some(a),
+        (Some(_), Some(_)) => None,
+        (Some(t), None) | (None, Some(t)) => Some(t),
+        (None, None) => None,
+    }
+}
+
 /// ATEM attributes are escaped but values are literal text. Only the
 /// schema tells us whether a JSON-looking value is a string.
 fn parse_atem(block: &str, tools: &[ToolSchema]) -> Result<ParsedToolCall> {
@@ -442,8 +474,7 @@ fn parse_atem(block: &str, tools: &[ToolSchema]) -> Result<ParsedToolCall> {
         .context("invalid ATEM invoke")?;
     let (name, body) = invoke.split_once(r#"">"#).context("missing ATEM name")?;
     let name = attr(name);
-    let schema =
-        tools.iter().find(|t| t.name == name).context("unknown ATEM function")?;
+    let schema = resolve_atem_tool(&name, tools).context("unknown ATEM function")?;
     let mut args = Map::new();
     let mut rest = body.trim();
     while !rest.is_empty() {
@@ -463,7 +494,10 @@ fn parse_atem(block: &str, tools: &[ToolSchema]) -> Result<ParsedToolCall> {
         ensure!(args.insert(key, value).is_none(), "duplicate ATEM parameter");
         rest = tail.trim_start();
     }
-    Ok(ParsedToolCall { name, arguments: serde_json::to_string(&args)? })
+    Ok(ParsedToolCall {
+        name: schema.name.clone(),
+        arguments: serde_json::to_string(&args)?,
+    })
 }
 
 /// Parses the inside of a DSML `tool_calls` block (DeepSeek V4's chat

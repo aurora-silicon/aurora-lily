@@ -770,3 +770,88 @@ fn glimmer_keeps_plain_text_and_rejects_misdirected_calls() {
         assert_eq!(text, body);
     }
 }
+
+#[test]
+fn glimmer_resolves_qualified_atem_names_and_tool_recipient() {
+    let run_glimmer = |tools: &[serde_json::Value], text: &str| {
+        let schema = ToolSchema::from_request(tools).unwrap();
+        let mut p = OutputParser::new(
+            detok(&[]),
+            ParserConfig {
+                thinking_open: false,
+                tools: Some(schema),
+                stop_strings: vec![],
+                raw: false,
+                tool_call_ends_thinking: false,
+            },
+        )
+        .with_tool_grammar(ToolGrammar::Glimmer);
+        let ids = text.bytes().map(|b| 1000 + u32::from(b)).collect::<Vec<_>>();
+        text_of(&run(&mut p, &ids))
+    };
+
+    let bash_and_read = [
+        serde_json::json!({"function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"}}}}}),
+        serde_json::json!({"function":{"name":"read","parameters":{"properties":{"path":{"type":"string"}}}}}),
+    ];
+
+    for (to, invoke) in [
+        ("bash", "bash.exec"),
+        ("bash", "bash.bash"),
+        ("bash.bash", "bash.bash"),
+        ("bash.exec", "bash.exec"),
+        ("functions.bash", "functions.bash"),
+        ("tool", "bash.exec"),
+    ] {
+        let text = format!(
+            " to={to}<|message|><atem:function_calls>\n\
+             <atem:invoke name=\"{invoke}\">\n\
+             <atem:parameter name=\"command\">ls</atem:parameter>\n\
+             </atem:invoke>\n</atem:function_calls>"
+        );
+        let (reasoning, body, calls) = run_glimmer(&bash_and_read, &text);
+        assert!(reasoning.is_empty() && body.is_empty(), "{to}/{invoke}: {body:?}");
+        assert_eq!(calls.len(), 1, "{to}/{invoke}");
+        assert_eq!(calls[0].name, "bash", "{to}/{invoke}");
+        assert_eq!(calls[0].arguments, r#"{"command":"ls"}"#, "{to}/{invoke}");
+    }
+
+    // Exact dotted tool names take precedence over prefix/suffix fallback.
+    let dotted_and_flat = [
+        serde_json::json!({"function":{"name":"mcp.bash","parameters":{"properties":{"command":{"type":"string"}}}}}),
+        serde_json::json!({"function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"}}}}}),
+    ];
+    let (_, body, calls) = run_glimmer(
+        &dotted_and_flat,
+        " to=mcp.bash<|message|><atem:function_calls>\
+         <atem:invoke name=\"mcp.bash\"><atem:parameter name=\"command\">pwd</atem:parameter></atem:invoke>\
+         </atem:function_calls>",
+    );
+    assert!(body.is_empty());
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "mcp.bash");
+
+    // Ambiguous (`bash.read`) and misdirected (`to=read` calling `bash.exec`)
+    // calls must still stay plain text.
+    for (to, invoke) in [("bash", "bash.read"), ("read", "bash.exec")] {
+        let block = format!(
+            "<atem:function_calls><atem:invoke name=\"{invoke}\"></atem:invoke></atem:function_calls>"
+        );
+        let text = format!(" to={to}<|message|>{block}");
+        let (_, body, calls) = run_glimmer(&bash_and_read, &text);
+        assert!(calls.is_empty(), "{to}/{invoke}");
+        assert_eq!(body, block, "{to}/{invoke}");
+    }
+
+    // If a declared tool is literally named `tool`, `to=tool` must not match
+    // another tool.
+    let literal_tool = [
+        serde_json::json!({"function":{"name":"tool","parameters":{"properties":{}}}}),
+        serde_json::json!({"function":{"name":"bash","parameters":{"properties":{}}}}),
+    ];
+    let block = r#"<atem:function_calls><atem:invoke name="bash"></atem:invoke></atem:function_calls>"#;
+    let (_, body, calls) =
+        run_glimmer(&literal_tool, &format!(" to=tool<|message|>{block}"));
+    assert!(calls.is_empty());
+    assert_eq!(body, block);
+}
