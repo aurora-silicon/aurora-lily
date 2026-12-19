@@ -205,8 +205,9 @@ fn short_local_rings_grow_before_wrap() -> Result<()> {
     Ok(())
 }
 
-/// Compare identical prefill shapes with short and full local allocations.
-/// Rewind into the larger rings and repeat the first step past the boundary.
+/// Compare identical prefill shapes with two starting capacities. Fitted
+/// GGUFs resize global K/V only. Resident loads also grow the local rings.
+/// Rewind and repeat the first step past the boundary.
 #[test]
 #[ignore = "requires LILY_INKLING2_GGUF"]
 fn inkling2_grown_session_replays_exact_logits() -> Result<()> {
@@ -221,7 +222,6 @@ fn inkling2_grown_session_replays_exact_logits() -> Result<()> {
         path.as_ref(),
         &LoadOptions::default(),
     )?;
-    assert!(model.max_batch_rows() > 0);
     let mut small = model.new_state(&ctx, 64)?;
     let mut full = model.new_state(&ctx, ATTN_ROWS + 8)?;
     let mut sc = model.new_scratch_with_capacity(&ctx, ATTN_ROWS + 8)?;
@@ -245,8 +245,10 @@ fn inkling2_grown_session_replays_exact_logits() -> Result<()> {
     };
     let expected = feed(&mut full, &ids)?;
     assert!(feed(&mut small, &ids)? == expected);
-    assert_eq!(local(&small), ATTN_ROWS);
-    assert!(local(&full) > local(&small));
+    let full_slots = model.cfg.window + ATTN_ROWS;
+    assert_eq!(local(&full), full_slots);
+    let compact = model.max_batch_rows() > 0;
+    assert_eq!(local(&small), if compact { ATTN_ROWS } else { full_slots });
     let snap = small.snapshot(&ctx)?;
     let next = &ids[..1];
     let expected = feed(&mut full, next)?;
