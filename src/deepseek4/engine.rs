@@ -1,5 +1,5 @@
 //! DeepSeek V4 Flash schedules DSpark blocks when the support file is loaded.
-//! Unassisted sessions can rotate between decode steps with isolated samplers.
+//! Resident base loads batch decode rows with one sampler per session.
 
 use std::path::Path;
 
@@ -11,10 +11,13 @@ use super::model::{
 };
 use crate::engine::cache::{Ring, clone_tensor, host_copy};
 use crate::engine::{
+    BatchRow, PrefixVisitor, RowsInFlight, RowsStepTiming, Segment, checkpoint,
+    prefill, rows, scheduling,
+};
+use crate::engine::{
     CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi,
     SnapshotApi,
 };
-use crate::engine::{PrefixVisitor, Segment, checkpoint, prefill};
 use crate::kernels::sample::{
     SamplingParams, VerifyBarriers, VerifySampling, sample_f32, samples,
 };
@@ -511,12 +514,62 @@ impl crate::engine::Prefill for Ds4Model {
     }
 }
 
+impl rows::BatchScratch for Scratch {
+    fn buffers(&self) -> rows::Buffers<'_> {
+        rows::Buffers { tokens: &self.tokens, logits: &self.logits, draws: &self.draws }
+    }
+
+    fn sampler_at(
+        &self,
+        slot: usize,
+    ) -> Option<&crate::kernels::sample::SamplerScratch> {
+        self.session_samplers.get(slot)
+    }
+}
+
 impl crate::engine::Scheduling for Ds4Model {
-    fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
-        if self.dspark.is_some() {
-            return None;
+    fn max_batch_rows(&self) -> usize {
+        // Fitted loads reserve one live session. Drafts own shared scratch.
+        if self.fit.is_some() || self.dspark.is_some() {
+            0
+        } else {
+            self.verify_max_rows.min(scheduling::DEFAULT_MAX_BATCH)
         }
-        if self.fit.is_some() {
+    }
+
+    fn commit_rows<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        scratch: &mut Scratch,
+        rows: &mut [BatchRow<'_, Ds4State>],
+        timed: bool,
+    ) -> Result<RowsInFlight<'a>> {
+        rows::commit(self, ctx, scratch, rows, timed, |sc, layout| {
+            let pass = ctx.begin_concurrent()?;
+            pass.set_label("decode rows");
+            self.encode_rows(
+                ctx,
+                &pass,
+                &layout,
+                sc,
+                &sc.tokens,
+                0..self.cfg.n_layer,
+                Enc { logits: Logits::All, defer: false, capture: false },
+            )?;
+            Ok(pass)
+        })
+    }
+
+    fn finish_rows(
+        &self,
+        scratch: &Scratch,
+        step: RowsInFlight<'_>,
+    ) -> Result<(Vec<u32>, Option<RowsStepTiming>)> {
+        rows::finish(scratch, step)
+    }
+
+    fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
+        if self.max_batch_rows() == 0 {
             return None;
         }
         let capacity = max_seq.max(64).checked_next_multiple_of(4)?.checked_mul(2)?;
@@ -544,11 +597,12 @@ impl crate::engine::Scheduling for Ds4Model {
 
     fn move_sampler_counts(
         &self,
-        _ctx: &MetalContext,
+        ctx: &MetalContext,
         scratch: &mut Scratch,
         from: CountsSlot,
         to: CountsSlot,
     ) -> Result<()> {
+        rows::ensure_slot(self, ctx, scratch, to)?;
         crate::engine::scheduling::swap_session_sampler(
             &mut scratch.sampler,
             &mut scratch.session_samplers,

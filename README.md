@@ -521,7 +521,8 @@ engine and its dispatch code are shared, and every kernel is GLSL in
   memory budget; evicted sessions move to disk and survive restarts; shared
   agent preambles are stored once ([docs/architecture.md](docs/architecture.md)).
 - **Batching.** Up to four requests decode together on eligible Qwen4,
-  Qwen3.5/3.6, Gemma 4, Inkling 2 and Muse Glimmer 1.5 loads. See
+  Qwen3.5/3.6, Gemma 4, Inkling 2, Muse Glimmer 1.5, GLM 5.3 Flash,
+  DeepSeek V4 Flash and Mistral 5 Nano loads. See
   [server settings](docs/server.md) for memory and drafter restrictions.
 - **Thinking controls.** A thinking budget with nudges; a tool call drawn
   inside the reasoning ends it ([docs/server.md](docs/server.md)).

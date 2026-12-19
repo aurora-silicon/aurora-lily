@@ -53,12 +53,18 @@ Each active session has about 32 MB of recurrent state plus 20 KiB per
 token for keys, values and indexer keys. A checkpoint copies only the
 recurrent state.
 
-This implementation covers single-sequence text generation, streaming,
-tools and session reuse in memory and on disk. Resident models use up to 1,024
+For concurrent text generation, use `--mtp-drafts 0` on a resident load
+without a memory limit. Up to four requests can decode in one GPU pass.
+Each session owns its recurrent state, attention history and sampler.
+Streaming experts, loading the MTP head or setting `--max-batch 1` keeps
+service serial. See [batching](server.md#batching) for admission limits.
+
+Streaming responses, tools and session reuse in memory and on disk are
+supported in both modes. Resident models use up to 1,024
 prompt rows on GPUs with verified matrix support. Other GPUs and
 streamed models default to at most eight rows. Streamed experts shared by several
 rows in the chunk are read just once. The server caps context at 262,144
-tokens. Start with short prompts. Vision, batched decode and the Flash variant are
+tokens. Start with short prompts. Vision and the Flash variant are
 unsupported. The graph uses float32 caches regardless of `--kv-cache`.
 It uses BF16 dense weights directly, with float32 accumulation and no
 runtime FP8 rounding. Expect differences from the NVIDIA FP8 path.

@@ -53,12 +53,12 @@ preparation, batching, shutdown and optional timing fields.
   layout and submission boundaries. Image spans and three-axis positions
   live in `engine::media`. The original Qwen module paths remain available.
 - `engine::batch` owns the host/GPU handshake, row checks, submission
-  bookkeeping, release and timed readback. Qwen4 supplies its batched graph
-  and n-gram staging. Models with single-session kernels can use
-  `engine::scheduling` to swap samplers between complete decode steps.
-- `engine::rows` maps packed activations to session state. Qwen3.5/3.6,
-  Gemma 4, Inkling 2 and Glimmer use it for unparked submission, sampling
-  and readback.
+  bookkeeping, release and timed readback. Its parking path alternates
+  draw buffers and releases the event if submission fails.
+- All generation backends use `engine::rows` to map packed activations to
+  session state, submit ordinary batches and sample by persistent slot.
+  `engine::scheduling` swaps samplers as requests enter or leave a batch.
+  Qwen4 also stages n-grams and updates the draft head after sampling.
   `kernels::projection::ProjectionRows` selects the small-row GEMV or
   prompt GEMM path at the graph's chosen threshold.
 - `engine::calibration` holds the common 48 GiB wide-verification gate
@@ -1922,9 +1922,11 @@ answer a request with the same code (`src/serve/request.rs`); they differ
 only in how the prefill's chunks run (straight through, or between the
 running rows' steps) and in how the decode runs.
 
-Qwen3.5/3.6, Glimmer, Gemma 4 and Inkling 2 share the GPU layer traversal
-within each model for prefill, decode, verification and continuous batching. Four consecutive verification tokens
-make one causal run (`Layout::Sequence`). Four independent requests make
+Qwen3.5/3.6, Glimmer, Gemma 4, Inkling 2, GLM 5.3 Flash, DeepSeek V4 Flash
+and Mistral 5 Nano share the GPU layer traversal within each model for
+prefill, decode, verification and continuous batching. Four consecutive
+verification tokens make one causal run (`Layout::Sequence`). Four
+independent requests make
 four one-token runs (`Layout::Sessions`). Embeddings, projections,
 normalization, FFNs and the output head operate on the packed rows in
 both cases. Each stateful kernel gets the run's position and cache.
@@ -1950,6 +1952,22 @@ and saves each session's last hidden vector. Inkling keeps the K, V,
 post-attention and post-FFN convolution histories separate at every
 logical visit. Its independent rows use the decode expert reduction,
 with one gate/up dispatch and a fused down projection per session.
+
+GLM 5.3 Flash updates the KDA recurrence and pooled keys separately for
+each session. Its DSA kernels reuse selection and reduction scratch after
+each run and write the result to that run's packed row. DeepSeek V4 Flash
+pools each session's compressor projections before updating its rings.
+It uses the session position for rotary embeddings, the raw window and
+the compressed prefix. Both models project indexer queries for the batch
+if any session needs sparse attention. Only the sessions past their own
+selection threshold run the indexer. Fitted and assisted loads stay serial.
+
+Mistral 5 Nano runs the six GDP projections together and updates each
+session's convolution windows and recurrent matrix separately. The small
+key and value projections write directly to each session's cache. Long
+sessions use separate score rows and selections while shorter sessions
+in the same batch read all their keys. Resident base loads keep the
+overlap between expert execution and attention.
 
 The Qwen4 batched step runs everything that touches no per-session state once
 over all rows with the kernels the verify pass already uses at 2 to 4 rows

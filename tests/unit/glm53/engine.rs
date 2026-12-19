@@ -37,3 +37,21 @@ fn pooled_prefix_and_recurrent_session_bytes() -> Result<()> {
     st.pos = 16;
     round_trip(&ctx, &st, &mut dst, |r| read_recurrent(&cfg, &ctx, r))
 }
+
+#[test]
+#[ignore = "requires LILY_GLM53_GGUF"]
+fn glm53_batch_matches_serial() -> Result<()> {
+    let path = std::env::var("LILY_GLM53_GGUF")?;
+    let ctx = MetalContext::new()?;
+    let model = <Glm53Model as LanguageModel>::load(
+        &ctx,
+        path.as_ref(),
+        &LoadOptions::default(),
+    )?;
+    // The first session crosses into sparse selection at width four.
+    // A second is already sparse. A third finishes a pool at position 127.
+    let first_sparse = model.cfg.indexer_selected_limit();
+    rows::tests::compare(&ctx, &model, [first_sparse - 65, first_sparse, 32, 0], |sc| {
+        &sc.sampler
+    })
+}

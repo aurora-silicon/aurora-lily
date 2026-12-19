@@ -117,6 +117,10 @@ fn qwen36_sampler_turns_isolate_counts_across_resets_and_slot_reuse() {
     swap_session_sampler(&mut engine, &mut slots, Batch(0), Engine).unwrap();
     assert_eq!(engine, [2, 1]);
     assert_eq!(slots[1], [1, 0]);
+    swap_session_sampler(&mut engine, &mut slots, Batch(1), Batch(0)).unwrap();
+    assert_eq!(slots[0], [1, 0]);
+    assert!(swap_session_sampler(&mut engine, &mut slots, Batch(0), Batch(2)).is_err());
+    assert_eq!(slots[0], [1, 0]);
     assert!(swap_session_sampler(&mut engine, &mut slots, Engine, Batch(2)).is_err());
     assert_eq!(engine, [2, 1]);
 }

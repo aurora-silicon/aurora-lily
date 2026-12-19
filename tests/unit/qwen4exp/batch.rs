@@ -725,3 +725,45 @@ fn shared_weight_kernels_vs_rows_probe() {
         report("lm head (skinny gemm, f32)", &rows, head_bytes, t);
     }
 }
+
+/// A short resident-checkpoint check of delayed host staging, sampler
+/// ownership and draft catch-up with slots in a different order to rows.
+#[test]
+#[ignore = "requires LILY_MODEL_DIR_FLASH"]
+fn qwen4_parked_rows_keep_their_samplers() -> Result<()> {
+    use crate::engine::CountsSlot::{Batch, Engine};
+    let ctx = MetalContext::new()?;
+    let model = load(&ctx).expect("LILY_MODEL_DIR_FLASH");
+    let prompts = [prompt(11, 1), prompt(33, 2), prompt(17, 3), prompt(32, 4)];
+    let slots = [3, 0, 2, 1];
+    let run = |go: Runner| -> Result<_> {
+        let (mut s, mut states, mut drawn) = prefilled_all(&ctx, &model, &prompts);
+        {
+            let mut rows = rows_of(&mut states, &drawn, &slots, &SAMPLED, 0);
+            // A bad final token must not advance the first row's n-gram history.
+            let hist = rows[0].state.ple.as_ref().map(|p| p.hist);
+            rows[3].token = model.vocab_size() as u32;
+            assert!(model.decode_rows(&ctx, &mut s, &mut rows).is_err());
+            assert_eq!(rows[0].state.ple.as_ref().map(|p| p.hist), hist);
+        }
+        go(&ctx, &model, &mut s, &mut states, &mut drawn, &slots, &SAMPLED, 4);
+        for (&slot, tokens) in slots.iter().zip(&drawn) {
+            model.move_sampler_counts(&ctx, &mut s, Batch(slot), Engine)?;
+            let mut expected = vec![0u32; model.vocab_size()];
+            // The first draw was greedy, with penalties off.
+            for &token in &tokens[1..] {
+                expected[token as usize] += 1;
+            }
+            assert!(s.sampler.counts()? == expected, "slot {slot}");
+            model.move_sampler_counts(&ctx, &mut s, Engine, Batch(slot))?;
+            s.begin_request();
+        }
+        let caches = states.iter().map(|st| fingerprint(&ctx, st)).collect::<Vec<_>>();
+        Ok((drawn, caches))
+    };
+    let (draws, caches) = run(run_unparked)?;
+    let (parked, actual) = run(run_parked)?;
+    assert_eq!(draws, parked);
+    assert!(caches == actual, "parked caches or recurrent state changed");
+    Ok(())
+}

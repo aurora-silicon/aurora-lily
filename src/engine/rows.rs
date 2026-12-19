@@ -132,12 +132,48 @@ pub(crate) fn commit<'c, M: LanguageModel>(
 where
     M::Scratch: BatchScratch,
 {
+    submit(
+        model,
+        rows,
+        timed,
+        |_, _| Ok(()),
+        |rows, ids, last_slot| {
+            ensure_slot(model, ctx, sc, CountsSlot::Batch(last_slot))?;
+            let io = sc.buffers();
+            let m = rows.len();
+            for row in rows.iter_mut() {
+                model.prepare_step_inputs(row.state, sc, row.token)?;
+            }
+            // Some models stage a single token during preparation. Install the
+            // packed IDs last so that preparation cannot overwrite row zero.
+            io.tokens.view(0, &[m])?.write_bytes(bytemuck::cast_slice(ids))?;
+            Ok((&*sc, io))
+        },
+        |(sc, io), rows| {
+            let pass = encode(sc, Layout::Sessions(rows))?;
+            sample(ctx, &pass, rows, io.logits, io.draws, |slot| sc.sampler_at(slot))?;
+            Ok(pass)
+        },
+    )
+}
+
+/// A graph with host inputs or work after sampling can use the same
+/// lifecycle as a logits-only graph. Stage only after every row passed
+/// validation. Prepared scratch views need only live through encoding.
+pub(crate) fn submit<'c, M: LanguageModel, P>(
+    model: &M,
+    rows: &mut [BatchRow<'_, M::State>],
+    timed: bool,
+    check: impl Fn(usize, &M::State) -> Result<()>,
+    stage: impl FnOnce(&mut [BatchRow<'_, M::State>], &[u32], usize) -> Result<P>,
+    encode: impl FnOnce(P, &[BatchRow<'_, M::State>]) -> Result<ComputePass<'c>>,
+) -> Result<RowsInFlight<'c>> {
     let mark = || if timed { host_secs() } else { 0.0 };
     let began = mark();
     let vocab = model.vocab_size();
     let mut ids = [0u32; DEFAULT_MAX_BATCH];
     let mut last_slot = 0;
-    batch::validate(rows, model.max_batch_rows().min(ids.len()), |r, _| {
+    batch::validate(rows, model.max_batch_rows().min(ids.len()), |r, state| {
         let row = &rows[r];
         ensure!(
             (row.token as usize) < vocab,
@@ -146,33 +182,11 @@ where
         );
         ids[r] = row.token;
         last_slot = last_slot.max(row.slot);
-        Ok(())
+        check(r, state)
     })?;
-    ensure_slot(model, ctx, sc, CountsSlot::Batch(last_slot))?;
-    let io = sc.buffers();
-    let m = rows.len();
-    for row in rows.iter_mut() {
-        model.prepare_step_inputs(row.state, sc, row.token)?;
-    }
-    // Some models stage a single token during preparation. Install the
-    // packed IDs last so that preparation cannot overwrite row zero.
-    io.tokens.view(0, &[m])?.write_bytes(bytemuck::cast_slice(&ids[..m]))?;
+    let prepared = stage(rows, &ids[..rows.len()], last_slot)?;
     let staged = mark();
-    let pass = encode(sc, Layout::Sessions(rows))?;
-    for (r, row) in rows.iter().enumerate() {
-        let sampler = sc
-            .sampler_at(row.slot)
-            .ok_or_else(|| anyhow::anyhow!("missing batch sampler {}", row.slot))?;
-        sample_f32(
-            ctx,
-            &pass,
-            &io.logits.view(r * vocab, &[vocab])?,
-            sampler,
-            row.draw.params,
-            row.draw.step,
-            &io.draws.view(r, &[1])?,
-        )?;
-    }
+    let pass = encode(prepared, rows)?;
     let encoded = mark();
     let pending = pass.commit()?;
     let committed = mark();
@@ -183,6 +197,33 @@ where
         None,
         timed.then_some(batch::Submission { began, staged, encoded, committed }),
     ))
+}
+
+/// Use each request's persistent sampler even if its packed row changed.
+/// The graph chooses the draw buffer and owns any following barrier.
+pub(crate) fn sample<'a, S>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    rows: &[BatchRow<'_, S>],
+    logits: &Tensor,
+    draws: &Tensor,
+    sampler_at: impl Fn(usize) -> Option<&'a SamplerScratch>,
+) -> Result<()> {
+    for (r, row) in rows.iter().enumerate() {
+        let sampler = sampler_at(row.slot)
+            .ok_or_else(|| anyhow::anyhow!("missing batch sampler {}", row.slot))?;
+        let vocab = sampler.vocab();
+        sample_f32(
+            ctx,
+            pass,
+            &logits.view(r * vocab, &[vocab])?,
+            sampler,
+            row.draw.params,
+            row.draw.step,
+            &draws.view(r, &[1])?,
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn finish(

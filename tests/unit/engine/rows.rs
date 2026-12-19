@@ -51,10 +51,25 @@ pub(crate) fn compare<M: LanguageModel>(
 where
     M::Scratch: BatchScratch,
 {
+    compare_prompts(ctx, model, offsets, [63, 131, 95, 254], sampler)
+}
+
+/// Prefill the complete history on models that allocate uninitialized KV
+/// caches. Vary the lengths to exercise position-dependent kernel choices.
+pub(crate) fn compare_prompts<M: LanguageModel>(
+    ctx: &MetalContext,
+    model: &M,
+    offsets: [usize; 4],
+    lengths: [usize; 4],
+    sampler: impl Fn(&M::Scratch) -> &SamplerScratch,
+) -> Result<()>
+where
+    M::Scratch: BatchScratch,
+{
     assert_eq!(model.max_batch_rows(), 4);
+    let capacity: [usize; 4] = std::array::from_fn(|i| offsets[i] + lengths[i] + 12);
     let mut sc =
-        model.new_scratch_with_capacity(ctx, 320 + offsets.iter().max().unwrap())?;
-    let lengths = [63, 131, 95, 254];
+        model.new_scratch_with_capacity(ctx, *capacity.iter().max().unwrap())?;
     let params = lengths.map(|len| SamplingParams {
         seed: len as u64,
         temperature: if len == 95 { 0.0 } else { 0.8 },
@@ -65,7 +80,7 @@ where
     });
     let start = |id: usize, sc: &mut M::Scratch| -> Result<_> {
         let n = lengths[id];
-        let mut state = model.new_state(ctx, offsets[id] + n + 12)?;
+        let mut state = model.new_state(ctx, capacity[id])?;
         state.advance(offsets[id]);
         sc.begin_request();
         let prompt: Vec<u32> = (0..n).map(|j| 1000 + ((j + id) % 23) as u32).collect();

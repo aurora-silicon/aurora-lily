@@ -193,8 +193,8 @@ impl Graph<'_> {
             self.append_kv(
                 s,
                 &m.indexer,
-                &state.kv[24..],
-                state.pos.saturating_sub(1),
+                &Layout::Sequence { state, len: self.rows },
+                Kv::Draft(state.pos.saturating_sub(1)),
                 &m.proj,
             )?;
         } else {
@@ -211,13 +211,20 @@ impl Graph<'_> {
         m: &Mtp,
         s: &Scratch,
         residual: &Tensor,
-        kv: &[Tensor],
+        state: &State,
         pos: usize,
     ) -> Result<()> {
         self.linear(&m.linear, &s.wide, residual, false)?;
         self.rms(residual, &m.attention_norm, &s.x)?;
         self.linear(&m.proj.q, &s.x, &s.q, false)?;
-        self.sparse(s, &m.indexer, kv, pos, &m.proj, None)?;
+        self.sparse(
+            s,
+            &m.indexer,
+            &Layout::Sequence { state, len: self.rows },
+            Kv::Draft(pos),
+            &m.proj,
+            None,
+        )?;
         self.linear(&m.proj.out, &s.mixed, &s.update, false)?;
         self.rms(residual, &m.shortcut_norm, &s.shortcut)?;
         self.run(
@@ -323,7 +330,7 @@ impl Nano {
                 (2, 1),
                 256,
             )?;
-            g.mtp_block(mtp, s, &spec.residual, &state.kv[24..], state.pos - 1 + j)?;
+            g.mtp_block(mtp, s, &spec.residual, state, state.pos - 1 + j)?;
             if let Some(head) = &self.draft_head {
                 head.project(&g, &s.x, &s.logits)?;
             } else {

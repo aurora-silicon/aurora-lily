@@ -1,7 +1,7 @@
 //! DeepSeek V4 Flash on the GPU: weights mapped read-only from the GGUF, the
 //! per-session caches (each layer's raw window ring, compressed rows and
-//! compressor rings), and the forward pass over runs of consecutive tokens
-//! (decode is one row; a prompt is fed in runs of rows).
+//! compressor rings), and the forward pass over a sequence of tokens or
+//! one decode row per session.
 //!
 //! The graph is ds4's (`layer_forward_raw_swa_one`, ds4.c); `reference.rs`
 //! holds the same graph on the CPU and `forward_traced` exposes each layer's
@@ -12,6 +12,7 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 
 use super::config::Config;
+use crate::engine::rows::{self, Layout};
 use crate::gguf::Mapped;
 use crate::gguf::{GgmlType, Gguf};
 use crate::kernels::deepseek4::{self as d, CompRows, CompressorGpu, HeadOp};
@@ -49,7 +50,7 @@ pub(crate) fn verify_rows_for(wide_ok: bool) -> usize {
 pub const PREFILL_ROWS: usize = 4096;
 
 /// The indexer's selection width (`indexer_top_k`).
-const TOP_K: usize = 512;
+pub(super) const TOP_K: usize = 512;
 
 struct HcW {
     fn_w: QWeight,
@@ -510,6 +511,38 @@ struct Bufs<'a> {
     isc: &'a Tensor,
 }
 
+impl LayerW {
+    /// Bind each compressor to the session that owns its cache. Pooling
+    /// reads the old ring before the next dependency level updates it.
+    fn compressors<'a>(
+        &'a self,
+        ls: &'a LayerState,
+        b: &Bufs<'a>,
+        cfg: &Config,
+        il: usize,
+    ) -> impl Iterator<Item = (CompressorGpu<'a>, &'a Tensor, &'a Tensor, &'a Tensor)>
+    {
+        let bind = |c: &'a CompW, s: &'a CompState, indexer| CompressorGpu {
+            ape: &c.ape,
+            norm: &c.norm,
+            ring_kv: &s.ring_kv,
+            ring_sc: &s.ring_sc,
+            dim: if indexer { cfg.indexer_dim } else { cfg.head_dim },
+            ratio: cfg.ratio(il),
+            indexer,
+        };
+        let main = self.comp.as_ref().map(|c| {
+            let s = ls.comp.as_ref().expect("compressed layer state");
+            (bind(c, s, false), &s.cache, b.ckv, b.csc)
+        });
+        let index = self.indexer.as_ref().map(|ix| {
+            let s = ls.index.as_ref().expect("indexer state");
+            (bind(&ix.comp, s, true), &s.cache, b.ikv, b.isc)
+        });
+        main.into_iter().chain(index)
+    }
+}
+
 impl VerifyBufs {
     fn new(ctx: &MetalContext, cfg: &Config, verify_rows: usize) -> Result<Self> {
         let m = verify_rows;
@@ -701,11 +734,9 @@ pub struct LayerTrace {
     pub h: Vec<f32>,
 }
 
-/// A run being encoded: its first position, rows and token ids (on the
-/// GPU).
+/// The packed rows and token ids on the GPU. Positions belong to sessions.
 #[derive(Clone, Copy)]
 struct Run<'t> {
-    pos0: usize,
     m: usize,
     tokens: &'t Tensor,
     /// A verify pass: no ring writes (see `Scratch::verify`).
@@ -829,12 +860,37 @@ impl Ds4Model {
         layers: std::ops::Range<usize>,
         enc: Enc,
     ) -> Result<()> {
-        let cfg = &self.cfg;
         ensure!((1..=PREFILL_ROWS).contains(&m), "run of {m} rows");
         ensure!(st.pos + m <= st.capacity, "state capacity {}", st.capacity);
+        self.encode_rows(
+            ctx,
+            pass,
+            &Layout::Sequence { state: st, len: m },
+            sc,
+            tokens,
+            layers,
+            enc,
+        )
+    }
+
+    /// Keep the projections, token-dependent routing and head packed for
+    /// the whole pass. Only attention and DSpark seeds use session state.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_rows(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        layout: &Layout<'_, Ds4State>,
+        sc: &Scratch,
+        tokens: &Tensor,
+        layers: std::ops::Range<usize>,
+        enc: Enc,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let m = layout.len();
         ensure!(layers.end <= cfg.n_layer, "layers {layers:?}");
         ensure!(!enc.defer || m <= sc.verify_rows, "a verify pass of {m} rows");
-        let r = Run { pos0: st.pos, m, tokens, defer: enc.defer, traced: false };
+        let r = Run { m, tokens, defer: enc.defer, traced: false };
         // DSpark's target features: the rows whose support rows the drafter
         // can use (the last 128 of a run), captured after its target layers.
         let capture = enc.capture && self.dspark.is_some();
@@ -854,7 +910,7 @@ impl Ds4Model {
                 ds.targets.iter().position(|&t| t + 1 == il).and_then(cap)
             });
             self.hc_pre_capture(ctx, pass, sc, &l.hc[0], &l.attn_norm, m, prev, slot)?;
-            self.attention(ctx, pass, st, sc, l, il, r)?;
+            self.attention(ctx, pass, layout, sc, l, il, r)?;
             self.hc_pre(ctx, pass, sc, &l.hc[1], &l.ffn_norm, m, Some(&sc.attn_out))?;
             self.ffn(ctx, pass, sc, l, r)?;
         }
@@ -867,6 +923,7 @@ impl Ds4Model {
             let (slot, row0, rows) = cap(ds.targets.len() - 1).expect("capturing");
             self.capture(ctx, pass, sc, slot, row0, rows)?;
             pass.memory_barrier()?;
+            let st = layout.state_at(0);
             self.encode_seeds(ctx, pass, st, sc, st.pos + row0, rows, enc.defer)?;
         }
         self.head(ctx, pass, sc, m, enc.logits)
@@ -883,7 +940,7 @@ impl Ds4Model {
         trace: &mut Vec<LayerTrace>,
     ) -> Result<()> {
         let cfg = &self.cfg;
-        let r = Run { pos0: st.pos, m, tokens: &sc.tokens, defer: false, traced: true };
+        let r = Run { m, tokens: &sc.tokens, defer: false, traced: true };
         let mut pass = ctx.begin_concurrent()?;
         d::embed(ctx, &pass, &self.embed, &sc.tokens, &sc.h, m)?;
         pass.memory_barrier()?;
@@ -893,7 +950,15 @@ impl Ds4Model {
             pass.commit_wait()?;
             pass = ctx.begin_concurrent()?;
             let attn_in = read(&sc.xn, m * cfg.hidden)?;
-            self.attention(ctx, &pass, st, sc, l, il, r)?;
+            self.attention(
+                ctx,
+                &pass,
+                &Layout::Sequence { state: st, len: m },
+                sc,
+                l,
+                il,
+                r,
+            )?;
             k::hc_post(
                 ctx,
                 &pass,
@@ -1065,22 +1130,18 @@ impl Ds4Model {
         &self,
         ctx: &MetalContext,
         pass: &ComputePass<'_>,
-        st: &Ds4State,
+        layout: &Layout<'_, Ds4State>,
         sc: &Scratch,
         l: &LayerW,
         il: usize,
         r: Run,
     ) -> Result<()> {
         let cfg = &self.cfg;
-        let (pos0, m) = (r.pos0, r.m);
-        let ls = &st.layers[il];
+        let m = r.m;
         // A verify pass keeps its rows' KV and compressor projections per
         // layer and writes no ring: `commit_rows` writes the accepted ones.
         let b = if r.defer { sc.verify[il].bufs() } else { sc.shared_bufs() };
         let yarn = cfg.ratio(il) != 0;
-        // The state's RoPE tables are indexed by position.
-        let (table, t0) =
-            if yarn { (&st.rope_yarn, pos0) } else { (&st.rope_plain, pos0) };
         // Level 1: the projections of xn.
         let exact = sc.verify_rows;
         let xb = self.bf16_copy(ctx, pass, &sc.xn, &sc.xb, m, cfg.hidden, exact)?;
@@ -1144,75 +1205,61 @@ impl Ds4Model {
             cfg.head_dim,
             cfg.rms_eps,
         )?;
-        let comp_gpu = l.comp.as_ref().map(|c| {
-            let s = ls.comp.as_ref().expect("compressed layer state");
-            CompressorGpu {
-                ape: &c.ape,
-                norm: &c.norm,
-                ring_kv: &s.ring_kv,
-                ring_sc: &s.ring_sc,
-                dim: cfg.head_dim,
-                ratio: cfg.ratio(il),
-                indexer: false,
+        for run in layout.runs() {
+            let st = run.state;
+            for (cg, cache, kv, gate) in l.compressors(&st.layers[il], &b, cfg, il) {
+                d::comp_pool(
+                    ctx,
+                    pass,
+                    &cg,
+                    run.packed(kv, cg.width())?.as_ref(),
+                    run.packed(gate, cg.width())?.as_ref(),
+                    cache,
+                    &st.rope_yarn,
+                    0,
+                    st.pos,
+                    run.len,
+                    cfg.rms_eps,
+                )?;
             }
-        });
-        let index_gpu = l.indexer.as_ref().map(|ix| {
-            let s = ls.index.as_ref().expect("indexer state");
-            CompressorGpu {
-                ape: &ix.comp.ape,
-                norm: &ix.comp.norm,
-                ring_kv: &s.ring_kv,
-                ring_sc: &s.ring_sc,
-                dim: cfg.indexer_dim,
-                ratio: cfg.ratio(il),
-                indexer: true,
-            }
-        });
-        if let (Some(cg), Some(s)) = (&comp_gpu, &ls.comp) {
-            d::comp_pool(
-                ctx,
-                pass,
-                cg,
-                b.ckv,
-                b.csc,
-                &s.cache,
-                &st.rope_yarn,
-                0,
-                pos0,
-                m,
-                cfg.rms_eps,
-            )?;
-        }
-        if let (Some(cg), Some(s)) = (&index_gpu, &ls.index) {
-            d::comp_pool(
-                ctx,
-                pass,
-                cg,
-                b.ikv,
-                b.isc,
-                &s.cache,
-                &st.rope_yarn,
-                0,
-                pos0,
-                m,
-                cfg.rms_eps,
-            )?;
         }
         pass.memory_barrier()?;
         // Level 3: queries, the KV store, compressor rings.
         let qrb = self.bf16_copy(ctx, pass, &sc.qr, &sc.qrb, m, cfg.q_lora, exact)?;
         self.proj_b(ctx, pass, &[(&l.q_b, &sc.q)], &sc.qr, qrb, m, exact)?;
-        let sparse = l.indexer.is_some() && (pos0 + m) / 4 > TOP_K;
+        // A packed projection may serve both short and long contexts.
+        // Only sessions with more than TOP_K complete groups use the index.
+        let selected = |run: &rows::Run<'_, Ds4State>| {
+            l.indexer.is_some() && (run.state.pos + run.len) / 4 > TOP_K
+        };
+        let sparse = layout.runs().any(|run| selected(&run));
         if let (true, Some(ix)) = (sparse, &l.indexer) {
             self.proj_b(ctx, pass, &[(&ix.q_b, &sc.iq)], &sc.qr, qrb, m, exact)?;
         }
-        d::kv_store(ctx, pass, &sc.kv, b.kv_run, table, t0, m)?;
-        if !r.defer {
-            if let Some(cg) = &comp_gpu {
-                d::comp_ring(ctx, pass, cg, b.ckv, b.csc, pos0, m)?;
-            }
-            if let Some(cg) = &index_gpu {
-                d::comp_ring(ctx, pass, cg, b.ikv, b.isc, pos0, m)?;
+        for run in layout.runs() {
+            let st = run.state;
+            let table = if yarn { &st.rope_yarn } else { &st.rope_plain };
+            d::kv_store(
+                ctx,
+                pass,
+                run.packed(&sc.kv, cfg.head_dim)?.as_ref(),
+                run.packed(b.kv_run, cfg.head_dim)?.as_ref(),
+                table,
+                st.pos,
+                run.len,
+            )?;
+            if !r.defer {
+                for (cg, _, kv, gate) in l.compressors(&st.layers[il], &b, cfg, il) {
+                    d::comp_ring(
+                        ctx,
+                        pass,
+                        &cg,
+                        run.packed(kv, cg.width())?.as_ref(),
+                        run.packed(gate, cg.width())?.as_ref(),
+                        st.pos,
+                        run.len,
+                    )?;
+                }
             }
         }
         pass.memory_barrier()?;
@@ -1221,7 +1268,11 @@ impl Ds4Model {
         // output's bfloat operand); a traced run keeps every step.
         let fused = !r.traced;
         // Level 4: query norm and rotation; indexer queries.
+        let iq_width = cfg.indexer_heads * cfg.indexer_dim;
         if !fused {
+            let st = layout.state_at(0);
+            let table = if yarn { &st.rope_yarn } else { &st.rope_plain };
+            let t0 = st.pos;
             d::head_norm_rope(
                 ctx,
                 pass,
@@ -1237,120 +1288,156 @@ impl Ds4Model {
             )?;
         }
         if sparse {
-            d::indexer_q(ctx, pass, &sc.iq, &st.rope_yarn, t0, m, cfg.indexer_heads)?;
+            for run in layout.runs().filter(selected) {
+                d::indexer_q(
+                    ctx,
+                    pass,
+                    run.packed(&sc.iq, iq_width)?.as_ref(),
+                    &run.state.rope_yarn,
+                    run.state.pos,
+                    run.len,
+                    cfg.indexer_heads,
+                )?;
+            }
         }
         if !fused || sparse {
             pass.memory_barrier()?;
         }
-        let rows = if sparse {
-            let index = ls.index.as_ref().expect("indexer state");
-            let scale = 1.0 / ((cfg.indexer_dim * cfg.indexer_heads) as f32).sqrt();
-            ensure!(m <= PREFILL_ROWS, "indexer scores of {m} rows");
-            if m <= exact && m > d::ATTEND_MU_ABOVE {
-                // Wide verify pass (9..=16 rows): chunk in <= 8-row slices so
-                // indexer scoring stays on the exact f32 kernel matching m = 1.
-                for (c0, chunk) in row_chunks(m, d::ATTEND_MU_ABOVE) {
-                    let iq = sc.iq.view(
-                        c0 * cfg.indexer_heads * cfg.indexer_dim,
-                        &[chunk * cfg.indexer_heads * cfg.indexer_dim],
-                    )?;
-                    let iw = sc
-                        .iw
-                        .view(c0 * cfg.indexer_heads, &[chunk * cfg.indexer_heads])?;
-                    let scores =
-                        st.scores.view(c0 * st.score_cap, &[chunk * st.score_cap])?;
+        if sparse {
+            for run in layout.runs().filter(selected) {
+                let st = run.state;
+                let pos0 = st.pos;
+                let m = run.len;
+                let index = st.layers[il].index.as_ref().expect("indexer state");
+                let scale = 1.0 / ((cfg.indexer_dim * cfg.indexer_heads) as f32).sqrt();
+                ensure!(m <= PREFILL_ROWS, "indexer scores of {m} rows");
+                if m <= exact && m > d::ATTEND_MU_ABOVE {
+                    // Wide verify pass (9..=16 rows): chunk in <= 8-row slices so
+                    // indexer scoring stays on the exact f32 kernel matching m = 1.
+                    for (c0, chunk) in row_chunks(m, d::ATTEND_MU_ABOVE) {
+                        let iq = sc.iq.view(
+                            c0 * cfg.indexer_heads * cfg.indexer_dim,
+                            &[chunk * cfg.indexer_heads * cfg.indexer_dim],
+                        )?;
+                        let iw = sc.iw.view(
+                            c0 * cfg.indexer_heads,
+                            &[chunk * cfg.indexer_heads],
+                        )?;
+                        let scores = st
+                            .scores
+                            .view(c0 * st.score_cap, &[chunk * st.score_cap])?;
+                        d::indexer_scores(
+                            ctx,
+                            pass,
+                            &iq,
+                            &iw,
+                            &index.cache,
+                            &scores,
+                            chunk,
+                            cfg.indexer_heads,
+                            st.score_cap,
+                            pos0 + c0,
+                            scale,
+                        )?;
+                    }
+                } else {
                     d::indexer_scores(
                         ctx,
                         pass,
-                        &iq,
-                        &iw,
+                        run.packed(&sc.iq, iq_width)?.as_ref(),
+                        run.packed(&sc.iw, cfg.indexer_heads)?.as_ref(),
                         &index.cache,
-                        &scores,
-                        chunk,
+                        &st.scores,
+                        m,
                         cfg.indexer_heads,
                         st.score_cap,
-                        pos0 + c0,
+                        pos0,
                         scale,
                     )?;
                 }
-            } else {
-                d::indexer_scores(
+            }
+            pass.memory_barrier()?;
+            for run in layout.runs().filter(selected) {
+                let st = run.state;
+                d::topk(
                     ctx,
                     pass,
-                    &sc.iq,
-                    &sc.iw,
-                    &index.cache,
                     &st.scores,
-                    m,
-                    cfg.indexer_heads,
+                    run.packed(&sc.isel, TOP_K)?.as_ref(),
+                    run.packed(&sc.icount, 1)?.as_ref(),
+                    run.len,
                     st.score_cap,
-                    pos0,
-                    scale,
+                    st.pos,
+                    TOP_K,
                 )?;
             }
             pass.memory_barrier()?;
-            d::topk(
-                ctx,
-                pass,
-                &st.scores,
-                &sc.isel,
-                &sc.icount,
-                m,
-                st.score_cap,
-                pos0,
-                TOP_K,
-            )?;
-            pass.memory_barrier()?;
-            CompRows::Selected {
-                cache: &ls.comp.as_ref().expect("compressed state").cache,
-                sel: &sc.isel,
-                count: &sc.icount,
-                k: TOP_K,
-            }
-        } else if let Some(s) = &ls.comp {
-            CompRows::All { cache: &s.cache, ratio: cfg.ratio(il) }
-        } else {
-            CompRows::None
-        };
+        }
         let matrix = m > exact && cfg.n_head.is_multiple_of(16);
-        if fused {
-            let fuse = d::PromptFuse { table, t0, eps: cfg.rms_eps };
-            let out = if matrix { &sc.headsb } else { &sc.heads };
-            d::attend_fused_with(
-                ctx,
-                pass,
-                &sc.q,
-                b.kv_run,
-                &ls.ring,
-                rows,
-                &l.sinks,
-                out,
-                m,
-                cfg.n_head,
-                pos0,
-                fuse,
-                matrix,
-            )?;
-        } else {
-            d::attend_with(
-                ctx,
-                pass,
-                &sc.q,
-                b.kv_run,
-                &ls.ring,
-                rows,
-                &l.sinks,
-                &sc.heads,
-                m,
-                cfg.n_head,
-                pos0,
-                d::RawWindow::MODEL,
-                matrix,
-            )?;
+        for run in layout.runs() {
+            let st = run.state;
+            let ls = &st.layers[il];
+            let pos0 = st.pos;
+            let m = run.len;
+            let sel;
+            let count;
+            let rows = if selected(&run) {
+                sel = run.packed(&sc.isel, TOP_K)?;
+                count = run.packed(&sc.icount, 1)?;
+                CompRows::Selected {
+                    cache: &ls.comp.as_ref().expect("compressed state").cache,
+                    sel: &sel,
+                    count: &count,
+                    k: TOP_K,
+                }
+            } else if let Some(s) = &ls.comp {
+                CompRows::All { cache: &s.cache, ratio: cfg.ratio(il) }
+            } else {
+                CompRows::None
+            };
+            if fused {
+                let table = if yarn { &st.rope_yarn } else { &st.rope_plain };
+                let fuse = d::PromptFuse { table, t0: pos0, eps: cfg.rms_eps };
+                let out = if matrix { &sc.headsb } else { &sc.heads };
+                d::attend_fused_with(
+                    ctx,
+                    pass,
+                    run.packed(&sc.q, cfg.q_dim())?.as_ref(),
+                    run.packed(b.kv_run, cfg.head_dim)?.as_ref(),
+                    &ls.ring,
+                    rows,
+                    &l.sinks,
+                    run.packed(out, cfg.q_dim())?.as_ref(),
+                    m,
+                    cfg.n_head,
+                    pos0,
+                    fuse,
+                    matrix,
+                )?;
+            } else {
+                d::attend_with(
+                    ctx,
+                    pass,
+                    &sc.q,
+                    b.kv_run,
+                    &ls.ring,
+                    rows,
+                    &l.sinks,
+                    &sc.heads,
+                    m,
+                    cfg.n_head,
+                    pos0,
+                    d::RawWindow::MODEL,
+                    matrix,
+                )?;
+            }
         }
         pass.memory_barrier()?;
-        // Rotate back.
+        // Only a single traced sequence needs the separate rotation.
         if !fused {
+            let st = layout.state_at(0);
+            let table = if yarn { &st.rope_yarn } else { &st.rope_plain };
+            let t0 = st.pos;
             d::head_norm_rope(
                 ctx,
                 pass,
@@ -1368,7 +1455,16 @@ impl Ds4Model {
         // The ring takes the run's rows beside the grouped output (which
         // reads only the heads).
         if !r.defer {
-            d::ring_store(ctx, pass, b.kv_run, &ls.ring, pos0, m)?;
+            for run in layout.runs() {
+                d::ring_store(
+                    ctx,
+                    pass,
+                    run.packed(b.kv_run, cfg.head_dim)?.as_ref(),
+                    &run.state.layers[il].ring,
+                    run.state.pos,
+                    run.len,
+                )?;
+            }
         }
         if !fused {
             pass.memory_barrier()?;

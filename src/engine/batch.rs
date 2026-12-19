@@ -116,6 +116,42 @@ pub(crate) fn validate<S: DecodeStateApi>(
     Ok(())
 }
 
+/// Queue a successor without touching host token IDs. Its input is the
+/// previous draw buffer. A failed submission must return the sync value
+/// immediately because no in-flight handle will release it.
+pub(crate) fn park<'a, S: DecodeStateApi, P>(
+    rows: &mut [BatchRow<'_, S>],
+    after: &RowsInFlight<'a>,
+    sync: &StepSync,
+    timed: bool,
+    prepare: impl FnOnce(&[BatchRow<'_, S>], usize, usize) -> Result<P>,
+    encode: impl FnOnce(P, &[BatchRow<'_, S>], u64) -> Result<ComputePass<'a>>,
+) -> Result<RowsInFlight<'a>> {
+    let mark = || if timed { host_secs() } else { 0.0 };
+    let began = mark();
+    after.check_rows(rows)?;
+    let out = 1 - after.out;
+    let prepared = prepare(rows, after.out, out)?;
+    let value = sync.arm()?;
+    let pass = encode(prepared, rows, value).and_then(|pass| pass.end());
+    let encoded = mark();
+    let pending = match pass.and_then(|pass| pass.commit()) {
+        Ok(pending) => pending,
+        Err(e) => {
+            sync.release()?;
+            return Err(e);
+        }
+    };
+    let committed = mark();
+    Ok(RowsInFlight::submitted(
+        pending,
+        rows,
+        out,
+        Some((sync.event.clone(), value)),
+        timed.then_some(Submission { began, staged: 0.0, encoded, committed }),
+    ))
+}
+
 pub(crate) struct Submission {
     pub began: f64,
     pub staged: f64,

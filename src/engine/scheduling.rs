@@ -15,8 +15,16 @@ pub(crate) fn swap_session_sampler<T>(
     let i = match (from, to) {
         (CountsSlot::Engine, CountsSlot::Batch(i))
         | (CountsSlot::Batch(i), CountsSlot::Engine) => i,
-        _ if from == to => return Ok(()),
-        _ => anyhow::bail!("a session sampler moves through the engine"),
+        (CountsSlot::Batch(a), CountsSlot::Batch(b)) if a == b => return Ok(()),
+        (CountsSlot::Batch(a), CountsSlot::Batch(b)) => {
+            anyhow::ensure!(
+                a.max(b) < slots.len(),
+                "invalid sampler slots {a} and {b}"
+            );
+            slots.swap(a, b);
+            return Ok(());
+        }
+        (CountsSlot::Engine, CountsSlot::Engine) => return Ok(()),
     };
     let slot = slots
         .get_mut(i)
