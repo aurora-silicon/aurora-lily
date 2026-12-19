@@ -9,12 +9,12 @@ use anyhow::{Result, ensure};
 use super::model::{
     Inkling2Model, Inkling2State, MAX_SEQ, Scratch, capacity_cap, check_tokens,
 };
-use crate::engine::cache::{clone_tensor, host_copy};
-use crate::engine::prefill;
+use crate::engine::cache::{Ring, clone_tensor, host_copy};
 use crate::engine::{
     CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi,
     SnapshotApi,
 };
+use crate::engine::{PrefixVisitor, Segment, checkpoint, prefill};
 use crate::experts::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
 use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheStats};
 use crate::kernels::sample::{
@@ -38,7 +38,38 @@ pub struct Inkling2Snapshot {
     dflash2: Option<crate::dflash2::DFlash2Snapshot>,
 }
 
+fn recurrent_layout<'a>(
+    pos: usize,
+    rings: impl IntoIterator<Item = &'a Tensor>,
+    histories: impl IntoIterator<Item = &'a Tensor>,
+) -> Vec<Segment> {
+    let mut out = checkpoint::layout(pos, []);
+    for t in rings {
+        let slots = t.shape()[0];
+        checkpoint::push_ring(
+            &mut out,
+            t,
+            pos,
+            Ring { slots, window: slots - super::model::ATTN_ROWS },
+        );
+    }
+    out.extend(histories.into_iter().map(Segment::tensor));
+    out
+}
+
 impl SnapshotApi for Inkling2Snapshot {
+    fn layout(&self) -> Result<Vec<Segment>> {
+        ensure!(
+            self.dspark_f_rnn.is_none() && self.dflash2.is_none(),
+            "Inkling assistant state cannot be persisted"
+        );
+        Ok(recurrent_layout(
+            self.pos,
+            self.swa_kv.iter().flat_map(|(k, v)| [k, v]),
+            self.sconv.iter().flatten(),
+        ))
+    }
+
     fn pos(&self) -> usize {
         self.pos
     }
@@ -56,6 +87,34 @@ impl SnapshotApi for Inkling2Snapshot {
 
 impl DecodeStateApi for Inkling2State {
     type Snapshot = Inkling2Snapshot;
+
+    fn live_layout(&self) -> Result<Vec<Segment>> {
+        ensure!(
+            self.dspark.is_none() && self.dflash2.is_none(),
+            "Inkling assistant state cannot be persisted"
+        );
+        Ok(recurrent_layout(
+            self.pos,
+            self.slots.iter().filter(|s| s.swa).flat_map(|s| [&s.k, &s.v]),
+            self.slots
+                .iter()
+                .flat_map(|s| [&s.k_hist, &s.v_hist, &s.attn_hist, &s.ffn_hist]),
+        ))
+    }
+
+    fn visit_prefix(
+        &self,
+        tokens: usize,
+        written: usize,
+        visitor: &mut PrefixVisitor<'_>,
+    ) -> Result<()> {
+        for s in self.slots.iter().filter(|s| !s.swa) {
+            for t in [&s.k, &s.v] {
+                visitor.rows(t, 0, tokens, written - tokens, t.shape()[1])?;
+            }
+        }
+        Ok(())
+    }
 
     fn pos(&self) -> usize {
         self.pos
@@ -442,7 +501,71 @@ impl crate::engine::MemoryPolicy for Inkling2Model {
     }
 }
 
-impl crate::engine::Persistence for Inkling2Model {}
+fn read_recurrent(
+    cfg: &super::Config,
+    ctx: &MetalContext,
+    r: &mut dyn std::io::Read,
+) -> Result<Inkling2Snapshot> {
+    let pos = checkpoint::read_position(r, cfg.context_length)?;
+    let mut swa_kv = Vec::new();
+    let mut sconv = Vec::new();
+    let ring = Ring { slots: cfg.window + super::model::ATTN_ROWS, window: cfg.window };
+    for slot in 0..cfg.n_visits {
+        let p = cfg.phys_of_slot(slot);
+        if cfg.swa[p] {
+            let mut read = || {
+                checkpoint::read_ring(ctx, r, pos, ring, cfg.kv_width(p), DType::F16)
+            };
+            swa_kv.push((read()?, read()?));
+        }
+    }
+    for slot in 0..cfg.n_visits {
+        let kw = cfg.kv_width(cfg.phys_of_slot(slot));
+        let mut hist = |width| {
+            checkpoint::read_tensor(ctx, r, (cfg.sconv_l_cache - 1) * width, DType::F32)
+        };
+        sconv.push([hist(kw)?, hist(kw)?, hist(cfg.hidden)?, hist(cfg.hidden)?]);
+    }
+    crate::engine::expect_layout_end(r, "Inkling snapshot")?;
+    Ok(Inkling2Snapshot {
+        pos,
+        swa_kv,
+        sconv,
+        dspark_f_rnn: None,
+        dspark_pos: 0,
+        dflash2: None,
+    })
+}
+
+impl crate::engine::Persistence for Inkling2Model {
+    fn persistence_format(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if self.ane.is_some() {
+            return None;
+        }
+        let id = self.checkpoint_id.as_ref()?;
+        (self.vision.is_none() && self.dspark.is_none() && self.dflash2.is_none()).then(
+            || {
+                checkpoint::tag(
+                    "inkling2",
+                    id,
+                    (
+                        self.prefill_rows,
+                        self.expert_cache.is_some(),
+                        super::model::ATTN_ROWS,
+                    ),
+                )
+            },
+        )
+    }
+    fn read_snapshot(
+        &self,
+        ctx: &MetalContext,
+        r: &mut dyn std::io::Read,
+    ) -> Result<Inkling2Snapshot> {
+        read_recurrent(&self.cfg, ctx, r)
+    }
+}
 
 impl crate::engine::Prefill for Inkling2Model {
     fn prefill(
@@ -1634,7 +1757,7 @@ impl Inkling2Model {
         use crate::dflash2::{Proposals, VerifyCost};
 
         // Looped grouped MoE with BQ=8 Split-K has a flatter marginal cost.
-        let cost = VerifyCost { first: 1.07, marginal: 0.07 };
+        let cost = VerifyCost::INKLING;
         let gate = crate::dflash2::draft_gate_env().then_some(cost);
         Proposals::new(&vs.dflash2_tokens, &vs.dflash2_probs).stage(
             limit,
@@ -1924,3 +2047,7 @@ mod tests {
         assert!(format!("{err:#}").contains("ERROR_OUT_OF_DEVICE_MEMORY"));
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/inkling2/checkpoint.rs"]
+mod checkpoint_tests;

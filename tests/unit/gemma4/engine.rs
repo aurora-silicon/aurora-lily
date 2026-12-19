@@ -620,3 +620,27 @@ fn a_snapshot_taken_back_from_the_rings_is_the_one_taken_there() {
     assert!(!ring.holds(40, 11, 10, 0));
     assert!(!ring.holds(40, 0, 41, 0));
 }
+
+#[test]
+fn disk_snapshot_packs_wrapped_and_short_windows() -> Result<()> {
+    use crate::engine::checkpoint::tests::{pattern, round_trip};
+    let ctx = MetalContext::new()?;
+    let mut cfg = small();
+    cfg.k_rot[0] = 64;
+    let mut st = Gemma4State::new_with_ring(&ctx, &cfg, 160, 4096, 80)?;
+    let mut dst = Gemma4State::new_with_ring(&ctx, &cfg, 4, 4096, 80)?;
+    for (i, l) in st.layers.iter().enumerate() {
+        pattern(&l.k, 2 * i)?;
+        pattern(&l.v, 2 * i + 1)?;
+    }
+    pattern(&st.h_last, 10)?;
+    for pos in [7, 92] {
+        st.pos = pos;
+        round_trip(&ctx, &st, &mut dst, |r| read_rings(&cfg, &ctx, r))?;
+    }
+    assert!(st.snapshot_at(&ctx, 76, 0)?.is_some());
+    st.verified_end = 95;
+    assert!(st.snapshot_at(&ctx, 76, 0)?.is_none());
+    assert!(st.snapshot_at(&ctx, 79, 0)?.is_some());
+    Ok(())
+}
