@@ -41,6 +41,26 @@ fn scratch_max_rows_covers_verify_rows_when_prefill_rows_is_smaller() {
 }
 
 #[test]
+fn packed_width_uses_spare_activations_without_changing_solo_prefill() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let cfg = small();
+    for (prefill, solo, expected) in [(4, 4, 4), (8, 4, 8), (16, 16, 16)] {
+        let mut sc = Scratch::new(&ctx, &cfg, prefill, false, solo, true)?;
+        sc.reserve_batch_verify(&ctx, &cfg, 2)?;
+        assert_eq!(sc.draws.numel(), solo);
+        sc.reserve_batch_verify(&ctx, &cfg, 4)?;
+        assert_eq!(sc.gemv_limit(), solo);
+        assert_eq!(sc.logits.numel(), expected * cfg.vocab);
+        assert_eq!(sc.logits_last.numel(), cfg.vocab);
+        assert_eq!(sc.hidden_norm.numel(), expected * cfg.hidden);
+        assert_eq!(sc.spec_tokens.numel(), solo);
+        sc.packed_verify = true;
+        assert_eq!(sc.gemv_limit(), expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn growth_doubles_up_to_the_cap() {
     // Past half the kernel's limit the next growth is the limit, not twice.
     assert_eq!(grown_capacity(150_004, 150_005, MAX_SEQ), MAX_SEQ);
@@ -1115,7 +1135,15 @@ fn continuous_batch_matches_serial_logits_and_draws() -> Result<()> {
     let options = LoadOptions { mtp_drafts: 0, ..Default::default() };
     let model = <Qwen36Model as LanguageModel>::load(&ctx, path.as_ref(), &options)?;
     crate::engine::rows::tests::compare(&ctx, &model, [0; 4], Scratch::sampler)?;
-    crate::engine::rows::tests::compare_blocks(&ctx, &model, Scratch::sampler)
+    crate::engine::rows::tests::compare_blocks(&ctx, &model, Scratch::sampler)?;
+    if model.prefill_rows >= 8 {
+        crate::engine::rows::tests::compare_four_blocks(
+            &ctx,
+            &model,
+            Scratch::sampler,
+        )?;
+    }
+    Ok(())
 }
 
 /// Compare every live MTP head, including per-row scales, independently
@@ -1217,6 +1245,11 @@ fn check_packed_handoff(ctx: &MetalContext, model: &Qwen36Model) -> Result<()> {
     let drafts = [hit, (bonus + 1) % model.cfg.vocab as u32];
     let depth = model.max_verify_block_drafts().min(2);
 
+    // Put the accepted draft beyond the old four-row replay allocation
+    // when this load can prepare six rows.
+    model.resize_session_slots(ctx, &mut sc, 4)?;
+    let lead = if model.max_verify_batch_rows(&sc) >= 6 { depth } else { 0 };
+    let offset = 1 + lead;
     let mut other = start(&mut sc)?;
     let mut packed = start(&mut sc)?;
     model.draft_initial(ctx, &mut packed, &mut sc, token, 1, &params, 1)?;
@@ -1229,7 +1262,7 @@ fn check_packed_handoff(ctx: &MetalContext, model: &Qwen36Model) -> Result<()> {
     let mut blocks = [
         VerifyBlock {
             row: BatchRow { state: &mut other, slot: 1, token: 33, draw },
-            drafts: &[],
+            drafts: &drafts[..lead],
         },
         VerifyBlock {
             row: BatchRow { state: &mut packed, slot: 0, token, draw },
@@ -1237,9 +1270,16 @@ fn check_packed_handoff(ctx: &MetalContext, model: &Qwen36Model) -> Result<()> {
         },
     ];
     let draws = model.verify_batch(ctx, &mut sc, &mut blocks)?;
-    assert_eq!(draws[1..3], [hit, bonus]);
-    model.finish_verify_block(ctx, &mut sc, &mut blocks[0], 0, &draws[..1], 1)?;
-    model.finish_verify_block(ctx, &mut sc, &mut blocks[1], 1, &draws[1..], 2)?;
+    assert_eq!(draws[offset..offset + 2], [hit, bonus]);
+    model.finish_verify_block(ctx, &mut sc, &mut blocks[0], 0, &draws[..offset], 1)?;
+    model.finish_verify_block(
+        ctx,
+        &mut sc,
+        &mut blocks[1],
+        offset,
+        &draws[offset..],
+        2,
+    )?;
     assert_eq!(packed.pos, solo.pos);
     assert!(assistant_state(&packed) == assistant_state(&solo));
     for (packed, solo) in recurrent(&packed).into_iter().zip(recurrent(&solo)) {
@@ -1264,6 +1304,13 @@ fn compare_assisted_batch(mtp: bool, dflash2: bool) -> Result<()> {
     }
     check_packed_handoff(&ctx, &model)?;
     crate::engine::rows::tests::compare_blocks(&ctx, &model, Scratch::sampler)?;
+    if model.prefill_rows.max(model.verify_max_rows()) >= 8 {
+        crate::engine::rows::tests::compare_four_blocks(
+            &ctx,
+            &model,
+            Scratch::sampler,
+        )?;
+    }
     crate::engine::rows::tests::compare_assisted(
         &ctx,
         &model,
