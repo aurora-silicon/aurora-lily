@@ -15,6 +15,7 @@ use crate::engine::draft_vocab::DraftVocab;
 use crate::engine::{
     BatchRow, CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions,
     PrefixVisitor, RowsInFlight, RowsStepTiming, ScratchApi, Segment, SnapshotApi,
+    VerifyBlock,
 };
 use crate::engine::{prefill, rows};
 use crate::kernels::attention::{KvCache, KvFormat, MAX_SEQ};
@@ -792,6 +793,9 @@ impl rows::DeviceGraph for Qwen36Model {
         )?;
         if let Some(df) = &self.dflash2 {
             let dsc = sc.dflash2.as_ref().context("missing DFlash2 scratch")?;
+            // Sliding rings reserve 32 extra slots, so tentative writes
+            // cannot evict a live key. Full-attention rings grow with the
+            // session. Both read only the prefix selected at finish.
             df.materialize_ctx_rows(
                 ctx,
                 &pass,
@@ -799,10 +803,10 @@ impl rows::DeviceGraph for Qwen36Model {
                 &dsc.aux_verify,
                 layout.len(),
                 |i| {
-                    let st = layout.state_at(i);
+                    let (st, within) = layout.state_and_offset_at(i);
                     Ok((
                         st.dflash2.as_ref().context("missing DFlash2 state")?,
-                        st.pos,
+                        st.pos + within,
                         0,
                     ))
                 },
@@ -825,6 +829,63 @@ impl crate::engine::Scheduling for Qwen36Model {
     fn max_batch_rows(&self) -> usize {
         // Fitted loads budget one session.
         if self.memory_limit.is_some() { 0 } else { super::model::MAX_ROWS }
+    }
+
+    fn max_verify_batch_rows(&self, sc: &Scratch) -> usize {
+        if self.memory_limit.is_some() { 0 } else { sc.verify_rows }
+    }
+
+    fn max_verify_block_drafts(&self) -> usize {
+        // Each run fits one fused GDN step. A single draft (including
+        // ContextCopy on base loads) only needs the pending-row snapshot.
+        // Longer runs require the per-layer replay scratch.
+        self.verify_max_drafts().clamp(1, super::model::MAX_ROWS - 1)
+    }
+
+    fn verify_batch(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Scratch,
+        blocks: &mut [VerifyBlock<'_, Self::State>],
+    ) -> Result<Vec<u32>> {
+        ensure!(
+            blocks.iter().all(|b| b.row.state.spec.is_none()),
+            "a verify pass is already pending"
+        );
+        sc.copy_drafts.clear();
+        rows::verify(self, ctx, sc, blocks)
+    }
+
+    fn finish_verify_block(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Scratch,
+        block: &mut VerifyBlock<'_, Self::State>,
+        offset: usize,
+        draws: &[u32],
+        kept: usize,
+    ) -> Result<()> {
+        rows::finish_block(sc, block, draws, kept)?;
+        let state = &mut *block.row.state;
+        if kept < draws.len() {
+            state.take_gdn_snapshots();
+            if kept > 1 {
+                let pass = self.begin(ctx)?;
+                self.encode_replay_gdn(ctx, &pass, state, sc, offset, kept - 1)?;
+                pass.commit_wait()?;
+            }
+        }
+        if draws.len() > 1
+            && let Some(mtp) = &state.mtp
+        {
+            self.copy_row(&sc.hidden_norm, offset + kept - 1, &mtp.pending_h)?;
+        }
+        let pos = state.pos - kept;
+        state.draft_vocab.note(pos, &[block.row.token]);
+        state.draft_vocab.note(pos + 1, &block.drafts[..kept - 1]);
+        state.last_verified_dflash2 = state.last_draft_dflash2;
+        state.last_mtp_drafts.clear();
+        Ok(())
     }
 
     fn supports_speculation_turns(&self) -> bool {
@@ -1288,7 +1349,7 @@ impl crate::engine::Speculation for Qwen36Model {
             let h = self.cfg.hidden;
             let pass = self.begin(ctx)?;
             if need_replay {
-                self.encode_replay_gdn(ctx, &pass, st, sc, accepted)?;
+                self.encode_replay_gdn(ctx, &pass, st, sc, 0, accepted)?;
                 if has_df2
                     || need_pending_mtp
                     || need_mtp_hidden

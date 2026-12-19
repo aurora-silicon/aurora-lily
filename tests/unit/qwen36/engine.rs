@@ -1114,7 +1114,8 @@ fn continuous_batch_matches_serial_logits_and_draws() -> Result<()> {
     let ctx = MetalContext::new()?;
     let options = LoadOptions { mtp_drafts: 0, ..Default::default() };
     let model = <Qwen36Model as LanguageModel>::load(&ctx, path.as_ref(), &options)?;
-    crate::engine::rows::tests::compare(&ctx, &model, [0; 4], Scratch::sampler)
+    crate::engine::rows::tests::compare(&ctx, &model, [0; 4], Scratch::sampler)?;
+    crate::engine::rows::tests::compare_blocks(&ctx, &model, Scratch::sampler)
 }
 
 /// Compare every live MTP head, including per-row scales, independently
@@ -1185,10 +1186,72 @@ fn check_mtp_handoff(ctx: &MetalContext, model: &Qwen36Model) -> Result<()> {
     Ok(())
 }
 
+/// Force a partial acceptance away from packed offset zero. The rejected
+/// suffix must disappear from the recurrent state and both draft heads.
+fn check_packed_handoff(ctx: &MetalContext, model: &Qwen36Model) -> Result<()> {
+    let mut sc = model.new_scratch(ctx)?;
+    let params = SamplingParams::greedy();
+    let draw = Draw { params: &params, step: 1 };
+    let start = |sc: &mut Scratch| -> Result<_> {
+        let mut st = model.new_state(ctx, 32)?;
+        crate::engine::Prefill::prefill(
+            model,
+            ctx,
+            &mut st,
+            sc,
+            &[2, 4, 8, 16, 32, 64, 128, 256],
+            None,
+        )?;
+        Ok(st)
+    };
+    let token = 512;
+    let mut solo = start(&mut sc)?;
+    let mut step = |token, i| -> Result<u32> {
+        let (draws, pending) =
+            model.verify(ctx, &mut solo, &mut sc, token, &[], &params, i, 0)?;
+        model.finish_speculation(ctx, &mut solo, &mut sc, 0, false, pending)?;
+        Ok(draws[0])
+    };
+    let hit = step(token, 1)?;
+    let bonus = step(hit, 2)?;
+    let drafts = [hit, (bonus + 1) % model.cfg.vocab as u32];
+    let depth = model.max_verify_block_drafts().min(2);
+
+    let mut other = start(&mut sc)?;
+    let mut packed = start(&mut sc)?;
+    model.draft_initial(ctx, &mut packed, &mut sc, token, 1, &params, 1)?;
+    if let Some(m) = &packed.mtp
+        && m.pos > packed.pos
+    {
+        // Only the pair written by draft_initial can supply this key.
+        m.pending_h.zero_fill();
+    }
+    let mut blocks = [
+        VerifyBlock {
+            row: BatchRow { state: &mut other, slot: 1, token: 33, draw },
+            drafts: &[],
+        },
+        VerifyBlock {
+            row: BatchRow { state: &mut packed, slot: 0, token, draw },
+            drafts: &drafts[..depth],
+        },
+    ];
+    let draws = model.verify_batch(ctx, &mut sc, &mut blocks)?;
+    assert_eq!(draws[1..3], [hit, bonus]);
+    model.finish_verify_block(ctx, &mut sc, &mut blocks[0], 0, &draws[..1], 1)?;
+    model.finish_verify_block(ctx, &mut sc, &mut blocks[1], 1, &draws[1..], 2)?;
+    assert_eq!(packed.pos, solo.pos);
+    assert!(assistant_state(&packed) == assistant_state(&solo));
+    for (packed, solo) in recurrent(&packed).into_iter().zip(recurrent(&solo)) {
+        assert!(packed.raw_bytes() == solo.raw_bytes());
+    }
+    Ok(())
+}
+
 fn compare_assisted_batch(mtp: bool, dflash2: bool) -> Result<()> {
     let path = std::env::var("LILY_QWEN36_GGUF")?;
     let ctx = MetalContext::new()?;
-    let options = LoadOptions { mtp_drafts: 1, ..Default::default() };
+    let options = LoadOptions { mtp_drafts: 2, ..Default::default() };
     let mut model =
         <Qwen36Model as LanguageModel>::load(&ctx, path.as_ref(), &options)?;
     assert_eq!(model.mtp.is_some(), mtp);
@@ -1199,6 +1262,8 @@ fn compare_assisted_batch(mtp: bool, dflash2: bool) -> Result<()> {
     if mtp {
         check_mtp_handoff(&ctx, &model)?;
     }
+    check_packed_handoff(&ctx, &model)?;
+    crate::engine::rows::tests::compare_blocks(&ctx, &model, Scratch::sampler)?;
     crate::engine::rows::tests::compare_assisted(
         &ctx,
         &model,
