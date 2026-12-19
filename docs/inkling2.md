@@ -176,6 +176,14 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   identical greedy token IDs to plain decode), **13.0 tok/s** plain decode (`77.2 ms/tok`),
   **49.9 tok/s** prefill (256 tokens, 64-row chunks).
 
+### Inkling 2 batching and checkpoint measurements
+
+The December 19 experiments below used Linux Vulkan builds based on
+`2b2b423`. The short hashes identify the original measurements before
+rebasing. The final measured build (`20581d5`) includes the packed
+convolution histories. The decode-only build (`de8126d`) still copies
+full rings, and `1a4b14e` predates the NVFP4 verification fix.
+
 #### Batched attention on a reduced native checkpoint (2026-12-19)
 
 To fit four resident sessions on the M4 Air, the test kept all 48 layer
