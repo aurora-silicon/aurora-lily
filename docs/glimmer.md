@@ -2,6 +2,9 @@
 
 The Linux Vulkan backend runs text generation from Meta's
 [INT4 Q4_K GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF).
+It also accepts llama.cpp GGUF conversions with Q4_K, Q5_K, Q6_K, Q8_0 or
+BF16 weights, including mixtures such as Q4_K with Q6_K value projections.
+Norms must be F32. The memory example below uses Meta's Q4_K weights.
 The [DFlash2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)
 is optional. Use its safetensors directory. The loader checks the target's
 geometry, quantization, layer schedule and special tokens before uploading
@@ -58,7 +61,8 @@ turn and end of text stop generation. Raw completions keep the wire format.
   cache and sampler. Set `--max-batch 1` for serial service. Loading the
   assistant keeps speculative decoding on a single session.
 * Prefill uses chunks up to 512 tokens and matrix units where available.
-  Decode and verification share Q4_K matrix-vector kernels. A fused kernel
+  Decode and verification share matrix-vector kernels. Projections with
+  matching weight types can run in a single dispatch. A fused kernel
   applies the post-projection norm, residual add and next input norm.
 * DFlash2 takes the residuals after zero-based layers 1, 13, 25, 37 and 49.
   It shares the embedding and output tables. Its bidirectional block has

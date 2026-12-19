@@ -1,4 +1,4 @@
-//! F32 residuals, in-place Q4_K projections and gated GQA. Short runs
+//! F32 residuals, in-place GGUF projections and gated GQA. Short runs
 //! share the decode GEMV reduction, including the rows of a verifier.
 
 use super::cache::State;
@@ -57,6 +57,41 @@ impl ScratchApi for Scratch {
     fn begin_request(&self) {
         self.sampler.reset_counts();
     }
+}
+
+/// GEMV shares one decoder across a dispatch, so gather matching weights
+/// even when a mixed checkpoint interleaves them. Prefill handles each
+/// weight independently and can reuse a single conversion of the input.
+pub(super) fn project<const N: usize>(
+    ctx: &MetalContext,
+    p: &ComputePass<'_>,
+    xb: &Tensor,
+    x: &Tensor,
+    sets: &[(&QWeight, &Tensor); N],
+    rows: usize,
+) -> Result<()> {
+    let policy = ProjectionRows { len: rows, gemv_limit: VERIFY };
+    let bf16 = policy.prepare(ctx, p, x, sets[0].0.cols, xb)?;
+    if rows > VERIFY || sets.iter().all(|(w, _)| w.ty == sets[0].0.ty) {
+        policy.project(ctx, p, sets, x, bf16)?;
+    } else {
+        // Partition the small array of bindings on the stack, once per type.
+        let mut pending = *sets;
+        let mut rest = &mut pending[..];
+        while let Some(&(first, _)) = rest.first() {
+            let mut n = 1;
+            for i in 1..rest.len() {
+                if rest[i].0.ty == first.ty {
+                    rest.swap(n, i);
+                    n += 1;
+                }
+            }
+            let (group, next) = rest.split_at_mut(n);
+            policy.project(ctx, p, group, x, bf16)?;
+            rest = next;
+        }
+    }
+    p.memory_barrier()
 }
 
 impl Scratch {
@@ -152,20 +187,6 @@ impl Scratch {
             self.soft_rows.as_ref().expect("soft_rows staged"),
             n,
         ))
-    }
-
-    fn project(
-        &self,
-        ctx: &MetalContext,
-        p: &ComputePass<'_>,
-        x: &Tensor,
-        sets: &[(&QWeight, &Tensor)],
-        rows: usize,
-    ) -> Result<()> {
-        let policy = ProjectionRows { len: rows, gemv_limit: VERIFY };
-        let bf16 = policy.prepare(ctx, p, x, sets[0].0.cols, &self.xb)?;
-        policy.project(ctx, p, sets, x, bf16)?;
-        p.memory_barrier()
     }
 
     pub(super) fn residual(
@@ -338,26 +359,28 @@ impl Glimmer {
         )?;
         p.memory_barrier()?;
         for (i, l) in self.layers.iter().enumerate() {
-            sc.project(
+            project(
                 ctx,
                 p,
+                &sc.xb,
                 &sc.h,
                 &[(&l.q, &sc.q), (&l.k, &sc.k), (&l.v, &sc.v), (&l.gate, &sc.gate)],
                 m,
             )?;
             sc.qkv(ctx, p, layout, i, l)?;
-            sc.project(ctx, p, &sc.heads, &[(&l.o, &sc.y)], m)?;
+            project(ctx, p, &sc.xb, &sc.heads, &[(&l.o, &sc.y)], m)?;
             sc.residual(ctx, p, &l.post_attn, &l.pre_ff, m)?;
-            sc.project(
+            project(
                 ctx,
                 p,
+                &sc.xb,
                 &sc.h,
                 &[(&l.ff_gate, &sc.ff_gate), (&l.up, &sc.up)],
                 m,
             )?;
             inkling2::silu_mul(ctx, p, &sc.ff_gate, &sc.up, &sc.up, m * FF)?;
             p.memory_barrier()?;
-            sc.project(ctx, p, &sc.up, &[(&l.down, &sc.y)], m)?;
+            project(ctx, p, &sc.xb, &sc.up, &[(&l.down, &sc.y)], m)?;
             let next = self.layers.get(i + 1).map_or(&self.norm, |n| &n.pre_attn);
             sc.residual(ctx, p, &l.post_ff, next, m)?;
             if let (Some(d), Some(ds)) = (&self.draft, &sc.draft)
