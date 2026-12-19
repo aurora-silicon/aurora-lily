@@ -204,3 +204,55 @@ fn short_local_rings_grow_before_wrap() -> Result<()> {
     assert!(after == before);
     Ok(())
 }
+
+/// Compare identical prefill shapes with short and full local allocations.
+/// Rewind into the larger rings and repeat the first step past the boundary.
+#[test]
+#[ignore = "requires LILY_INKLING2_GGUF"]
+fn inkling2_grown_session_replays_exact_logits() -> Result<()> {
+    use crate::engine::{Prefill, Scheduling};
+    use crate::inkling2::model::ATTN_ROWS;
+
+    let path = std::env::var("LILY_INKLING2_GGUF")?;
+    crate::instance::acquire()?;
+    let ctx = MetalContext::new()?;
+    let model = <Inkling2Model as LanguageModel>::load(
+        &ctx,
+        path.as_ref(),
+        &LoadOptions::default(),
+    )?;
+    assert!(model.max_batch_rows() > 0);
+    let mut small = model.new_state(&ctx, 64)?;
+    let mut full = model.new_state(&ctx, ATTN_ROWS + 8)?;
+    let mut sc = model.new_scratch_with_capacity(&ctx, ATTN_ROWS + 8)?;
+    let ids: Vec<_> = (0..ATTN_ROWS)
+        .map(|i| ((i * 7919 + 1000) % model.vocab_size()) as u32)
+        .collect();
+    let params = SamplingParams::greedy();
+    let mut feed = |state: &mut Inkling2State, tokens: &[u32]| -> Result<Vec<u8>> {
+        sc.begin_request();
+        model.prefill(
+            &ctx,
+            state,
+            &mut sc,
+            tokens,
+            Some(Draw { params: &params, step: 0 }),
+        )?;
+        Ok(sc.logits().contents()[..model.vocab_size() * 4].to_vec())
+    };
+    let local = |st: &Inkling2State| {
+        st.slots.iter().find(|s| s.swa).expect("local layer").slots
+    };
+    let expected = feed(&mut full, &ids)?;
+    assert!(feed(&mut small, &ids)? == expected);
+    assert_eq!(local(&small), ATTN_ROWS);
+    assert!(local(&full) > local(&small));
+    let snap = small.snapshot(&ctx)?;
+    let next = &ids[..1];
+    let expected = feed(&mut full, next)?;
+    assert!(feed(&mut small, next)? == expected);
+    assert_eq!(local(&small), local(&full));
+    small.restore(&ctx, &snap)?;
+    assert!(feed(&mut small, next)? == expected);
+    Ok(())
+}
