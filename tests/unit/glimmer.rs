@@ -112,7 +112,7 @@ fn glimmer_residual_and_logits_match_cpu() -> Result<()> {
         &ctx.pipeline("glimmer_residual", "", MslVersion::V3_1)?,
         &[y.binding(), x.binding(), a.binding(), b.binding(), h.binding()],
         &[],
-        Grid::Threadgroups { groups: (2, 1, 1), threadgroup: (128, 1, 1) },
+        Grid::Threadgroups { groups: (2, 1, 1), threadgroup: (832, 1, 1) },
     )?;
     p.dispatch_at(
         &ctx.pipeline("glimmer_logits", "", MslVersion::V3_1)?,
@@ -325,6 +325,7 @@ fn glimmer_batch_matches_serial_at_ring_wrap() -> Result<()> {
         output: w(0, H, VOCAB)?,
         norm: norm(H, 1.)?,
         buffers: vec![],
+        vision: None,
         draft: None,
         draft_gate: false,
         queue_draft: false,
@@ -351,4 +352,322 @@ fn glimmer_published_batch_matches_serial() -> Result<()> {
     let ctx = MetalContext::new()?;
     let model = Glimmer::load(&ctx, path.as_ref(), &LoadOptions::default())?;
     crate::engine::rows::tests::compare(&ctx, &model, [0; 4], |sc| &sc.sampler)
+}
+
+#[test]
+fn glimmer_vision_grid_and_geometry() -> Result<()> {
+    use super::vision::{
+        interpolate_pos_embd, muse_glimmer_grid_size, sparse_window_plan,
+        unpermute_and_pixel_shuffle,
+    };
+    // Exact square 896x896 fits in 1024 tokens (32x32)
+    assert_eq!(muse_glimmer_grid_size(896, 896, 28, 1024)?, (896, 896));
+    // 1920x1080 capped at 1024 tokens keeps aspect ratio close to 16:9
+    let (w, h) = muse_glimmer_grid_size(1920, 1080, 28, 1024)?;
+    assert_eq!(w % 28, 0);
+    assert_eq!(h % 28, 0);
+    assert!((w / 28) * (h / 28) <= 1024);
+    assert!(((w as f64 / h as f64) - (1920.0 / 1080.0)).abs() < 0.05);
+    // Tiny image clamps to at least 1x1 block (28x28)
+    assert_eq!(muse_glimmer_grid_size(10, 10, 28, 1024)?, (28, 28));
+
+    // Sparse window grouping with non-multiple-of-win dimensions (e.g. 6x8, win=4)
+    let plan = sparse_window_plan(6, 8, 4);
+    assert_eq!(plan.sp_perm.len(), 48);
+    // 4 windows: (4x4=16), (4x4=16), (2x4=8), (2x4=8)
+    assert_eq!((plan.sparse_bounds[0], plan.sparse_bounds[1]), (0, 16));
+    assert_eq!((plan.sparse_bounds[32], plan.sparse_bounds[33]), (16, 32));
+    assert_eq!((plan.sparse_bounds[64], plan.sparse_bounds[65]), (32, 40));
+    assert_eq!((plan.sparse_bounds[80], plan.sparse_bounds[81]), (40, 48));
+    for (i, &orig) in plan.sp_perm.iter().enumerate() {
+        assert_eq!(plan.inv_perm[orig], i);
+        assert_eq!(plan.pos_w[i] as usize, orig % 8 + 1);
+        assert_eq!(plan.pos_h[i] as usize, orig / 8 + 1);
+    }
+
+    // Bilinear pos_embd identity at exact pgrid
+    let table: Vec<f32> = (0..4 * 4 * 8).map(|i| i as f32 * 0.25).collect();
+    assert_eq!(interpolate_pos_embd(&table, 4, 8, 4, 4, false), table);
+    // Non-square bilinear interpolation matches align_corners=false corner behavior
+    let interp = interpolate_pos_embd(&table, 4, 8, 2, 2, false);
+    assert_eq!(interp.len(), 2 * 2 * 8);
+    // (0,0) in 2x2 maps to fy=(0.5)/0.5 - 0.5 = 0.5, fx=0.5 -> average of (0,0),(0,1),(1,0),(1,1)
+    for c in 0..8 {
+        let expect = 0.25
+            * (table[c]
+                + table[8 + c]
+                + table[4 * 8 + c]
+                + table[5 * 8 + c]);
+        assert!((interp[c] - expect).abs() < 1e-6);
+    }
+
+    // Channel-outer 2x2 pixel-shuffle: out[o, c * 4 + s] = x_perm[inv_perm[raster], c]
+    let (gh, gw, dim) = (4, 6, 3);
+    let plan2 = sparse_window_plan(gh, gw, 2);
+    let mut x_perm = vec![0.0f32; gh * gw * dim];
+    for (perm_i, &raster) in plan2.sp_perm.iter().enumerate() {
+        for c in 0..dim {
+            x_perm[perm_i * dim + c] = (raster * 10 + c) as f32;
+        }
+    }
+    let shuf = unpermute_and_pixel_shuffle(&x_perm, &plan2.inv_perm, gh, gw, dim, 2);
+    assert_eq!(shuf.len(), (gh / 2) * (gw / 2) * dim * 4);
+    for oy in 0..(gh / 2) {
+        for ox in 0..(gw / 2) {
+            let o = oy * (gw / 2) + ox;
+            for c in 0..dim {
+                for ry in 0..2 {
+                    for rx in 0..2 {
+                        let s = ry * 2 + rx;
+                        let raster = (oy * 2 + ry) * gw + (ox * 2 + rx);
+                        assert_eq!(shuf[o * dim * 4 + c * 4 + s], (raster * 10 + c) as f32);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn glimmer_vision_gpu_kernels_match_cpu() -> Result<()> {
+    use super::vision::{
+        dispatch_attn, dispatch_bias_gelu_erf, dispatch_layernorm, dispatch_rope2d,
+        inv_freq_2d, tensor_from_u32,
+    };
+    let ctx = MetalContext::new()?;
+
+    // 1. LayerNorm (m=5, D=1536, eps=1e-5)
+    let (m, d, eps) = (5usize, 1536usize, 1e-5f32);
+    let x_cpu = data(m * d, 11);
+    let w_cpu = data(d, 23);
+    let b_cpu = data(d, 37);
+    let x_t = Tensor::from_f32(&ctx, &x_cpu, &[m * d])?;
+    let w_t = Tensor::from_f32(&ctx, &w_cpu, &[d])?;
+    let b_t = Tensor::from_f32(&ctx, &b_cpu, &[d])?;
+    let dst_t = Tensor::zeros(&ctx, &[m * d], DType::F32)?;
+    let p = ctx.begin()?;
+    dispatch_layernorm(&ctx, &p, &x_t, &w_t, &b_t, &dst_t, m, d, eps)?;
+    p.commit_wait()?;
+    let ln_gpu = dst_t.to_f32()?;
+    let mut ln_cpu = vec![0.0f32; m * d];
+    for r in 0..m {
+        let row = &x_cpu[r * d..(r + 1) * d];
+        let mean = row.iter().sum::<f32>() / d as f32;
+        let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
+        let inv = 1.0 / (var + eps).sqrt();
+        for c in 0..d {
+            ln_cpu[r * d + c] = (row[c] - mean) * inv * w_cpu[c] + b_cpu[c];
+        }
+    }
+    assert_close(&ln_gpu, &ln_cpu, 1e-4, 1e-4);
+
+    // 2. Bias + GELU-erf (both with and without bias)
+    let g_in = data(m * d, 41);
+    let g_t = Tensor::from_f32(&ctx, &g_in, &[m * d])?;
+    let p = ctx.begin()?;
+    dispatch_bias_gelu_erf(&ctx, &p, &g_t, &b_t, m, d, true)?;
+    p.commit_wait()?;
+    let gelu_gpu = g_t.to_f32()?;
+    let erf_ref = |z: f32| -> f32 {
+        let az = z.abs();
+        let t = 1.0 / (1.0 + 0.3275911 * az);
+        let poly = ((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t
+            - 0.284496736)
+            * t
+            + 0.254829592;
+        let e = 1.0 - poly * t * (-az * az).exp();
+        if z < 0.0 { -e } else { e }
+    };
+    let mut gelu_cpu = vec![0.0f32; m * d];
+    for r in 0..m {
+        for c in 0..d {
+            let v = g_in[r * d + c] + b_cpu[c];
+            gelu_cpu[r * d + c] = 0.5 * v * (1.0 + erf_ref(v * std::f32::consts::FRAC_1_SQRT_2));
+        }
+    }
+    assert_close(&gelu_gpu, &gelu_cpu, 1e-5, 1e-5);
+
+    // 3. 2D interleaved RoPE + bidirectional windowed attention (m=25, n_head=4, head_dim=96)
+    let (am, nh, hd) = (25usize, 4usize, 96usize);
+    let ah = nh * hd;
+    let q_in = data(am * ah, 5);
+    let k_in = data(am * ah, 13);
+    let v_in = data(am * ah, 29);
+    let pos_w: Vec<u32> = (0..am).map(|i| (i % 5 + 1) as u32).collect();
+    let pos_h: Vec<u32> = (0..am).map(|i| (i / 5 + 1) as u32).collect();
+    // Window bounds straddling an 8-row WG boundary: [0..9) and [9..25)
+    let mut bounds = vec![0u32; 2 * am];
+    for i in 0..9 {
+        bounds[2 * i] = 0;
+        bounds[2 * i + 1] = 9;
+    }
+    for i in 9..am {
+        bounds[2 * i] = 9;
+        bounds[2 * i + 1] = am as u32;
+    }
+
+    let q_t = Tensor::from_f32(&ctx, &q_in, &[am * ah])?;
+    let k_t = Tensor::from_f32(&ctx, &k_in, &[am * ah])?;
+    let v_t = Tensor::from_f32(&ctx, &v_in, &[am * ah])?;
+    let pw_t = tensor_from_u32(&ctx, &pos_w)?;
+    let ph_t = tensor_from_u32(&ctx, &pos_h)?;
+    let bnd_t = tensor_from_u32(&ctx, &bounds)?;
+    let inv_f = inv_freq_2d(&ctx, hd, 10000.0)?;
+    let out_t = Tensor::zeros(&ctx, &[am * ah], DType::F32)?;
+
+    let p = ctx.begin()?;
+    dispatch_rope2d(&ctx, &p, &q_t, &k_t, &pw_t, &ph_t, &inv_f, am, nh, hd)?;
+    dispatch_attn(&ctx, &p, &q_t, &k_t, &v_t, &bnd_t, &out_t, am, nh, hd)?;
+    p.commit_wait()?;
+
+    let q_rot_gpu = q_t.to_f32()?;
+    let k_rot_gpu = k_t.to_f32()?;
+    let attn_gpu = out_t.to_f32()?;
+
+    // CPU reference 2D interleaved RoPE
+    let mut q_cpu = q_in.clone();
+    let mut k_cpu = k_in.clone();
+    let inv_cpu: Vec<f32> =
+        (0..hd / 4).map(|i| 1.0 / 10000.0f32.powf((2 * i) as f32 / (hd / 2) as f32)).collect();
+    for r in 0..am {
+        for head in 0..nh {
+            let base = (r * nh + head) * hd;
+            for pair in 0..hd / 2 {
+                let is_h = pair >= hd / 4;
+                let f = inv_cpu[if is_h { pair - hd / 4 } else { pair }];
+                let pos = if is_h { pos_h[r] } else { pos_w[r] } as f32;
+                let (s, c) = (pos * f).sin_cos();
+                for buf in [&mut q_cpu, &mut k_cpu] {
+                    let x0 = buf[base + 2 * pair];
+                    let x1 = buf[base + 2 * pair + 1];
+                    buf[base + 2 * pair] = x0 * c - x1 * s;
+                    buf[base + 2 * pair + 1] = x0 * s + x1 * c;
+                }
+            }
+        }
+    }
+    assert_close(&q_rot_gpu, &q_cpu, 1e-5, 1e-5);
+    assert_close(&k_rot_gpu, &k_cpu, 1e-5, 1e-5);
+
+    // CPU reference bidirectional windowed SDPA
+    let scale = 1.0 / (hd as f32).sqrt();
+    let mut attn_cpu = vec![0.0f32; am * ah];
+    for r in 0..am {
+        let lo = bounds[2 * r] as usize;
+        let hi = bounds[2 * r + 1] as usize;
+        for head in 0..nh {
+            let q_off = (r * nh + head) * hd;
+            let mut scores = Vec::with_capacity(hi - lo);
+            let mut max_s = f32::NEG_INFINITY;
+            for j in lo..hi {
+                let k_off = (j * nh + head) * hd;
+                let mut dp = 0.0f32;
+                for c in 0..hd {
+                    dp += q_cpu[q_off + c] * k_cpu[k_off + c];
+                }
+                let sc = dp * scale;
+                max_s = max_s.max(sc);
+                scores.push(sc);
+            }
+            let exps: Vec<f32> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            for (idx, j) in (lo..hi).enumerate() {
+                let w = exps[idx] / sum;
+                let v_off = (j * nh + head) * hd;
+                for c in 0..hd {
+                    attn_cpu[q_off + c] += w * v_in[v_off + c];
+                }
+            }
+        }
+    }
+    assert_close(&attn_gpu, &attn_cpu, 1e-4, 1e-4);
+    Ok(())
+}
+
+#[test]
+fn glimmer_vision_placeholder_expansion() -> Result<()> {
+    use crate::embeddinggemma2::media::VisionInput;
+    use crate::engine::media::{MediaPayload, MediaSpan, PreparedMedia};
+    use crate::serve::api::{GlimmerPlaceholderIds, expand_glimmer_placeholders};
+
+    let ids = GlimmerPlaceholderIds {
+        boi: 200080,
+        eoi: 200081,
+        patch: 200092,
+        vid_start: Some(200082),
+        vid_end: Some(200083),
+        video: Some(200091),
+    };
+    let dummy = |soft: usize| PreparedMedia {
+        payload: MediaPayload::Image(VisionInput {
+            patches: vec![],
+            pos_x: vec![],
+            pos_y: vec![],
+            grid_w: 2,
+            grid_h: 2,
+            n_patches: 4,
+            soft_tokens: soft,
+        }),
+        spans: vec![],
+        digest: [0u8; 32],
+    };
+    let mut media = vec![dummy(3), dummy(2)];
+    let prompt = vec![200000, 10, 200092, 20, 200092, 30];
+    let expanded = expand_glimmer_placeholders(&prompt, &ids, &mut media)?;
+    assert_eq!(
+        expanded,
+        vec![
+            200000, 10, 200080, 200092, 200092, 200092, 200081, 20, 200080, 200092,
+            200092, 200081, 30
+        ]
+    );
+    assert_eq!(
+        media[0].spans,
+        vec![MediaSpan { start: 3, len: 3, non_causal: false }]
+    );
+    assert_eq!(
+        media[1].spans,
+        vec![MediaSpan { start: 9, len: 2, non_causal: false }]
+    );
+    // Rejects stray <|image_start|>
+    let mut empty = vec![];
+    assert!(expand_glimmer_placeholders(&[1, 200080, 2], &ids, &mut empty).is_err());
+    // Rejects <|video|>
+    assert!(expand_glimmer_placeholders(&[1, 200091, 2], &ids, &mut empty).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires LILY_GLIMMER_MMPROJ"]
+fn glimmer_vision_published_mmproj() -> Result<()> {
+    use super::vision::{GlimmerVision, preprocess_rgb};
+    use crate::qwen4exp::image::{ImageLimits, RgbImage};
+    let path = std::path::PathBuf::from(std::env::var("LILY_GLIMMER_MMPROJ")?);
+    let ctx = MetalContext::new()?;
+    let tower = GlimmerVision::load(&ctx, &path, H)?;
+    let (w, h) = (224usize, 224usize);
+    let mut rgb = vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let off = (y * w + x) * 3;
+            rgb[off] = (x % 256) as u8;
+            rgb[off + 1] = (y % 256) as u8;
+            rgb[off + 2] = ((x + y) % 256) as u8;
+        }
+    }
+    let img = RgbImage::new(w, h, rgb)?;
+    let vis = preprocess_rgb(&img, &ImageLimits::default(), &tower.cfg)?;
+    let t0 = std::time::Instant::now();
+    let embs = tower.encode(&ctx, &vis)?;
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(embs.len(), vis.soft_tokens * H);
+    assert!(embs.iter().all(|v| v.is_finite()));
+    let norm: f32 = embs.iter().map(|v| v * v).sum::<f32>().sqrt();
+    assert!(norm > 1.0, "expected non-trivial vision embeddings, got norm {norm}");
+    eprintln!(
+        "Glimmer vision encoded {}x{} -> {} patches -> {} soft tokens in {:.1} ms (L2 norm={:.2})",
+        w, h, vis.n_patches, vis.soft_tokens, ms, norm
+    );
+    Ok(())
 }

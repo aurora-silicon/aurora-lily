@@ -2040,6 +2040,55 @@ fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy>
                 memo: Default::default(),
             });
         }
+        if g.architecture().ok() == Some(crate::glimmer::ARCH) {
+            let hidden = g
+                .u64(&format!("{}.embedding_length", crate::glimmer::ARCH))?
+                as usize;
+            let no_audio = Err(
+                "this checkpoint carries no audio tower; audio is not supported"
+                    .to_owned(),
+            );
+            if options.vision == VisionMode::Off {
+                return Ok(ImagePolicy {
+                    limits,
+                    available: Err(
+                        "the vision tower is not loaded (--vision off)".to_owned()
+                    ),
+                    audio_available: no_audio,
+                    mode: api::MediaMode::Glimmer { vision: None },
+                    memo: Default::default(),
+                });
+            }
+            let mmproj_path = match options.mmproj.as_ref() {
+                Some(p) => Some(p.clone()),
+                None => crate::glimmer::vision::find_mmproj_beside(model_dir, hidden)?,
+            };
+            if let Some(p) = mmproj_path {
+                let mg = crate::gguf::Gguf::open(&p)
+                    .with_context(|| format!("opening mmproj {}", p.display()))?;
+                let vcfg = crate::glimmer::vision::GlimmerVisionConfig::from_gguf(
+                    &mg, hidden,
+                )?;
+                vcfg.validate_gguf(&mg)?;
+                return Ok(ImagePolicy {
+                    limits,
+                    available: Ok(()),
+                    audio_available: no_audio,
+                    mode: api::MediaMode::Glimmer { vision: Some(Box::new(vcfg)) },
+                    memo: Default::default(),
+                });
+            }
+            return Ok(ImagePolicy {
+                limits,
+                available: Err(
+                    "no companion mmproj GGUF found; images are not supported"
+                        .to_owned(),
+                ),
+                audio_available: no_audio,
+                mode: api::MediaMode::Glimmer { vision: None },
+                memo: Default::default(),
+            });
+        }
     }
 
     let available = if options.vision == VisionMode::Off {

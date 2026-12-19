@@ -329,14 +329,21 @@ fn gemv_bf16_r2_and_q4_0_r4_match_cpu() {
     let raw = random_blocks(&mut rng, GgmlType::Bf16, rows * cols);
     let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Bf16, cols, rows).unwrap();
     let cpu = mat(GgmlType::Bf16, &raw, rows, cols);
-    for m in [1usize, 2, 3, 4, 5, 6, 7, 8] {
-        let x = f32s(&mut rng, m * cols, -1.0, 1.0);
-        let tx = tensor(&ctx, &x);
+    let x = f32s(&mut rng, 8 * cols, -1.0, 1.0);
+    let mut first = None;
+    for m in 1..=8 {
+        let tx = tensor(&ctx, &x[..m * cols]);
         let out = zeros(&ctx, m * rows);
         run(&ctx, |p| gemv(&ctx, p, &w, &tx, &out, m).unwrap());
         let expected: Vec<f32> =
             (0..m).flat_map(|i| cpu.mv(&x[i * cols..(i + 1) * cols])).collect();
         assert_close(&out.to_f32().unwrap(), &expected, 1e-4, 1e-4);
+        let row = out.view(0, &[rows]).unwrap();
+        assert!(
+            first.get_or_insert_with(|| row.raw_bytes().to_vec()).as_slice()
+                == row.raw_bytes(),
+            "BF16 logits changed at width {m}"
+        );
     }
     // Q4_0 m=1 r4 (rows >= 32768, odd tail).
     let (qcols, qrows) = (1024usize, 32771usize);
@@ -4929,13 +4936,14 @@ fn gemv_bf16_sets_x3_and_narrow_match_cpu() {
         weights.push(QWeight::from_bytes(&ctx, &raw, GgmlType::Bf16, k, n).unwrap());
         cpus.push(mat(GgmlType::Bf16, &raw, n, k));
     }
-    for m in [1usize, 2, 4, 7, 8] {
-        let x0 = f32s(&mut rng, m * k, -1.0, 1.0);
-        let x1 = f32s(&mut rng, m * k, -1.0, 1.0);
-        let x2 = f32s(&mut rng, m * k, -1.0, 1.0);
-        let tx0 = tensor(&ctx, &x0);
-        let tx1 = tensor(&ctx, &x1);
-        let tx2 = tensor(&ctx, &x2);
+    let mut first = vec![None; specs.len()];
+    let x0 = f32s(&mut rng, 8 * k, -1.0, 1.0);
+    let x1 = f32s(&mut rng, 8 * k, -1.0, 1.0);
+    let x2 = f32s(&mut rng, 8 * k, -1.0, 1.0);
+    for m in [1usize, 2, 3, 4, 7, 8] {
+        let tx0 = tensor(&ctx, &x0[..m * k]);
+        let tx1 = tensor(&ctx, &x1[..m * k]);
+        let tx2 = tensor(&ctx, &x2[..m * k]);
         let ys: Vec<Tensor> = specs.iter().map(|&(n, _)| zeros(&ctx, m * n)).collect();
         let sets: Vec<(&QWeight, &Tensor, u8)> = specs
             .iter()
@@ -4952,6 +4960,12 @@ fn gemv_bf16_sets_x3_and_narrow_match_cpu() {
                 (0..m).flat_map(|r| cpus[i].mv(&x_ref[r * k..(r + 1) * k])).collect();
             assert_close(&ys[i].to_f32().unwrap(), &expected, 1e-4, 1e-4);
             assert_eq!(ys[i].numel(), m * n);
+            let row = ys[i].view(0, &[n]).unwrap();
+            assert!(
+                first[i].get_or_insert_with(|| row.raw_bytes().to_vec()).as_slice()
+                    == row.raw_bytes(),
+                "BF16 projection {i} changed at width {m}"
+            );
         }
         // Single-set narrow path (N <= 256) through both gemv() and gemv_bf16_sets_x3().
         let y_narrow_x3 = zeros(&ctx, m * specs[3].0);
@@ -5108,4 +5122,101 @@ fn gemv_autotune() -> anyhow::Result<()> {
     anyhow::ensure!(!profile.samples.is_empty(), "no bitwise-compatible candidates");
     std::fs::write(path, serde_json::to_vec_pretty(&profile)?)?;
     Ok(())
+}
+
+/// Exact-F32 4-row-per-thread Q4_K GEMV (`g16_gemv_q4_k_r4_m1..m8`): matches
+/// the CPU reference across `m = 1..=8` (including non-multiple-of-16 rows,
+/// multi-set dispatches, grouped `x_group = 4`, and strided inputs) and
+/// produces bit-for-bit identical rows for every `m = 1..=8`.
+#[test]
+fn gemv_q4_k_r4_matches_cpu_and_is_row_invariant_m1_to_m8() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(20261219);
+    let ty = GgmlType::Q4K;
+    let cols = 512usize;
+    const UNWRITTEN: f32 = 1234.5;
+    const TAIL: usize = 32;
+    let mut weight = |rows: usize| {
+        let raw = random_blocks(&mut rng, ty, rows * cols);
+        (
+            QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap(),
+            mat(ty, &raw, rows, cols),
+        )
+    };
+    let sets = [weight(37), weight(41), weight(44)];
+    let x_all = f32s(&mut rng, GEMV_MAX_ROWS_WIDE * cols, -1.0, 1.0);
+    let out = |n: usize| tensor(&ctx, &vec![UNWRITTEN; n + TAIL]);
+
+    // Reference single-row outputs (`m = 1`) for bitwise row-invariance check.
+    let mut m1_rows: Vec<Vec<Vec<u32>>> = vec![Vec::new(); sets.len()];
+    for i in 0..GEMV_MAX_ROWS_WIDE {
+        let tx = tensor(&ctx, &x_all[i * cols..(i + 1) * cols]);
+        let ys: Vec<Tensor> = sets.iter().map(|(w, _)| out(w.rows)).collect();
+        let pairs: Vec<(&QWeight, &Tensor)> =
+            sets.iter().map(|(w, _)| w).zip(&ys).collect();
+        run(&ctx, |p| gemv_sets(&ctx, p, &pairs, &tx, 1).unwrap());
+        for (s, ((w, cpu), y)) in sets.iter().zip(&ys).enumerate() {
+            let got = y.to_f32().unwrap();
+            let mut want = cpu.mv(&x_all[i * cols..(i + 1) * cols]);
+            want.resize(w.rows + TAIL, UNWRITTEN);
+            assert_close(&got, &want, 5e-5, 5e-5);
+            m1_rows[s].push(got[..w.rows].iter().map(|v| v.to_bits()).collect());
+        }
+    }
+
+    // Verify `m = 2..=8` against both CPU reference and `m = 1` bit-for-bit.
+    for m in 2..=GEMV_MAX_ROWS_WIDE {
+        let tx = tensor(&ctx, &x_all[..m * cols]);
+        let ys: Vec<Tensor> = sets.iter().map(|(w, _)| out(m * w.rows)).collect();
+        let pairs: Vec<(&QWeight, &Tensor)> =
+            sets.iter().map(|(w, _)| w).zip(&ys).collect();
+        run(&ctx, |p| gemv_sets(&ctx, p, &pairs, &tx, m).unwrap());
+        for (s, ((w, cpu), y)) in sets.iter().zip(&ys).enumerate() {
+            let got = y.to_f32().unwrap();
+            let mut want: Vec<f32> = (0..m)
+                .flat_map(|i| cpu.mv(&x_all[i * cols..(i + 1) * cols]))
+                .collect();
+            want.resize(m * w.rows + TAIL, UNWRITTEN);
+            assert_close(&got, &want, 5e-5, 5e-5);
+            for i in 0..m {
+                let row_bits: Vec<u32> = got[i * w.rows..(i + 1) * w.rows]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                assert_eq!(
+                    row_bits, m1_rows[s][i],
+                    "set {s} row {i} at m={m} differs from m=1"
+                );
+            }
+        }
+    }
+
+    // Grouped `x_group = 4` + non-zero `y_row_stride` across `m = 1..=8`.
+    let (w, cpu) = &sets[0];
+    let l = GemvLayout { x_group: 4, x_row_stride: 10 * cols, y_row_stride: 40 };
+    let x_grp = f32s(&mut rng, GEMV_MAX_ROWS_WIDE * 10 * cols, -1.0, 1.0);
+    for m in [1, 5, 6, 8] {
+        let tx = tensor(&ctx, &x_grp[..m * 10 * cols]);
+        let y = out((m - 1) * 40 + w.rows);
+        run(&ctx, |p| gemv_with(&ctx, p, w, &tx, &y, m, l).unwrap());
+        let mut want = vec![UNWRITTEN; (m - 1) * 40 + w.rows + TAIL];
+        for i in 0..m {
+            let yi = cpu.mv_grouped(&x_grp[i * 10 * cols..(i + 1) * 10 * cols], 4);
+            want[i * 40..i * 40 + w.rows].copy_from_slice(&yi);
+        }
+        assert_close(&y.to_f32().unwrap(), &want, 5e-5, 5e-5);
+    }
+
+    // Strided activation rows (`cols + 4`) at `m = 6`.
+    let (w, cpu) = &sets[2];
+    let stride = cols + 4;
+    let l = GemvLayout { x_group: w.rows, x_row_stride: stride, y_row_stride: 0 };
+    let x_str = f32s(&mut rng, 5 * stride + cols, -1.0, 1.0);
+    let tx = tensor(&ctx, &x_str);
+    let y = out(6 * w.rows);
+    run(&ctx, |p| gemv_with(&ctx, p, w, &tx, &y, 6, l).unwrap());
+    let mut want: Vec<f32> =
+        (0..6).flat_map(|i| cpu.mv(&x_str[i * stride..i * stride + cols])).collect();
+    want.resize(6 * w.rows + TAIL, UNWRITTEN);
+    assert_close(&y.to_f32().unwrap(), &want, 5e-5, 5e-5);
 }

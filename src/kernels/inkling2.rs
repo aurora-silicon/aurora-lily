@@ -1157,8 +1157,49 @@ pub fn wo_sconv4_bf16(
     rows: usize,
     channels: usize,
 ) -> Result<()> {
+    wo_sconv4_bf16_rows(
+        ctx,
+        pass,
+        x,
+        w,
+        conv_w,
+        &[history],
+        y,
+        trace,
+        residual,
+        rows,
+        channels,
+    )
+}
+
+/// A single history advances over consecutive tokens. With one history per
+/// row only the projection is shared, and each history advances exactly once.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wo_sconv4_bf16_rows(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    w: &QWeight,
+    conv_w: &Tensor,
+    histories: &[&Tensor],
+    y: &Tensor,
+    trace: Option<&Tensor>,
+    residual: Option<&Tensor>,
+    rows: usize,
+    channels: usize,
+) -> Result<()> {
+    let sessions = histories.len() > 1;
     ensure!(
-        wo_sconv4_bf16_supported(w, x, conv_w, history, y, trace, residual, rows, channels, 4),
+        histories.len() == 1
+            || (sessions && histories.len() == rows && rows <= 4 && trace.is_none()),
+        "wo_sconv4_bf16 invalid history count or trace"
+    );
+    let history = histories[0];
+    ensure!(
+        wo_sconv4_bf16_supported(
+            w, x, conv_w, history, y, trace, residual, rows, channels, 4
+        ),
         "wo_sconv4_bf16 unsupported shape/dtype"
     );
     let need_x = rows
@@ -1179,7 +1220,15 @@ pub fn wo_sconv4_bf16(
     ensure!(x.numel() >= need_x, "wo_sconv4_bf16 x too small");
     ensure!(w.t.byte_len() >= need_w, "wo_sconv4_bf16 w too small");
     ensure!(conv_w.numel() >= need_cw, "wo_sconv4_bf16 conv_w too small");
-    ensure!(history.numel() >= need_hist, "wo_sconv4_bf16 history too small");
+    for (i, hist) in histories.iter().enumerate() {
+        ensure!(
+            hist.dtype() == DType::F32 && hist.numel() >= need_hist,
+            "wo_sconv4_bf16 invalid history"
+        );
+        for other in &histories[..i] {
+            crate::kernels::ensure_disjoint(hist, other, "wo_sconv4_bf16 histories")?;
+        }
+    }
     ensure!(y.numel() >= need_y, "wo_sconv4_bf16 y too small");
     if let Some(t) = trace {
         let need_tr = (2 + rows)
@@ -1191,13 +1240,10 @@ pub fn wo_sconv4_bf16(
         ensure!(r.numel() >= need_y, "wo_sconv4_bf16 residual too small");
     }
     // Enforce disjointness between writable outputs and `readonly` inputs (`x`, `w`, `conv_w`).
-    for (label, out) in [("y", y), ("history", history)]
-        .into_iter()
-        .chain(trace.map(|t| ("trace", t)))
-    {
-        crate::kernels::ensure_disjoint(out, x, &format!("wo_sconv4_bf16 {label}/x"))?;
-        crate::kernels::ensure_disjoint(out, &w.t, &format!("wo_sconv4_bf16 {label}/w"))?;
-        crate::kernels::ensure_disjoint(out, conv_w, &format!("wo_sconv4_bf16 {label}/conv_w"))?;
+    for out in std::iter::once(y).chain(histories.iter().copied()).chain(trace) {
+        crate::kernels::ensure_disjoint(out, x, "wo_sconv4_bf16 output/x")?;
+        crate::kernels::ensure_disjoint(out, &w.t, "wo_sconv4_bf16 output/w")?;
+        crate::kernels::ensure_disjoint(out, conv_w, "wo_sconv4_bf16 output/conv_w")?;
     }
     const NAMES: [&str; 8] = [
         "inkling2_wo_sconv4_bf16_m1",
@@ -1209,18 +1255,31 @@ pub fn wo_sconv4_bf16(
         "inkling2_wo_sconv4_bf16_m7",
         "inkling2_wo_sconv4_bf16_m8",
     ];
-    let p = ctx.pipeline(NAMES[rows - 1], SOURCE, MslVersion::V3_1)?;
+    let name = match histories.len() {
+        2 => "inkling2_wo_sconv4_bf16_sessions_m2",
+        3 => "inkling2_wo_sconv4_bf16_sessions_m3",
+        4 => "inkling2_wo_sconv4_bf16_sessions_m4",
+        _ => NAMES[rows - 1],
+    };
+    let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    let mut bindings = [
+        x.binding(),
+        w.t.binding(),
+        conv_w.binding(),
+        history.binding(),
+        y.binding(),
+        trace.unwrap_or(history).binding(),
+        residual.unwrap_or(y).binding(),
+        history.binding(),
+        history.binding(),
+        history.binding(),
+    ];
+    for (dst, hist) in bindings[7..].iter_mut().zip(&histories[1..]) {
+        *dst = hist.binding();
+    }
     pass.dispatch_at(
         &p,
-        &[
-            x.binding(),
-            w.t.binding(),
-            conv_w.binding(),
-            history.binding(),
-            y.binding(),
-            trace.unwrap_or(history).binding(),
-            residual.unwrap_or(y).binding(),
-        ],
+        &bindings[..6 + histories.len()],
         &[
             &u32_bytes(channels),
             &u32_bytes(w.cols),
@@ -2947,6 +3006,54 @@ fn dispatch_attn_combine<const SINK: bool>(
     )
 }
 
+/// Each partial holds a maximum, a sum and 128 weighted values. The
+/// split dispatches pack these by live chunk count, so adjacent rows
+/// with the same count have exactly the layout of a multi-row combine.
+pub(crate) const PARTIAL_WIDTH: usize = 130;
+
+/// The split kernels accept a zero-initialized `deferred` count for
+/// single-row session dispatches. They set it only if a combine is needed.
+/// A zero count means the attention kernel wrote its final output
+/// directly. Those rows occupy no partial space, but keep their output
+/// and gate positions between groups.
+pub(crate) fn combine_sessions(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    partial: &Tensor,
+    out: &Tensor,
+    gate: &Tensor,
+    n_head: usize,
+    counts: &[usize],
+) -> Result<()> {
+    if counts.iter().all(|&c| c == 0) {
+        return Ok(());
+    }
+    pass.level_barrier(&[partial])?;
+    let width = n_head * 128;
+    let mut start = 0;
+    let mut row = 0;
+    for group in counts.chunk_by(|a, b| a == b) {
+        let chunks = group[0];
+        let n = group.len();
+        if chunks != 0 {
+            let len = n * n_head * chunks * PARTIAL_WIDTH;
+            dispatch_attn_combine::<true>(
+                ctx,
+                pass,
+                &partial.view(start, &[len])?,
+                &out.view(row * width, &[n * width])?,
+                Some(&gate.view(row * width, &[n * width])?),
+                n,
+                n_head,
+                chunks,
+            )?;
+            start += len;
+        }
+        row += n;
+    }
+    Ok(())
+}
+
 /// Glimmer shares the 128-wide gated GQA kernels. Its shader variants
 /// omit the implicit sink. An extent of zero disables relative bias.
 #[cfg(target_os = "linux")]
@@ -3001,6 +3108,7 @@ pub(crate) fn glimmer_attention(
             "Glimmer split scratch too small"
         );
         attention_split_inner::<false>(
+            None,
             ctx,
             pass,
             q,
@@ -3031,7 +3139,8 @@ pub(crate) fn glimmer_attention(
 /// Split-K + GQA-shared relative-position bias attention with implicit zero sink
 /// (`head_dim = 128`). `partial` must hold at least `rows * n_head * ATTN_SPLIT_MAX_CHUNKS * 130` f32s.
 #[allow(clippy::too_many_arguments)]
-fn attention_split_inner<const SINK: bool>(
+pub(crate) fn attention_split_inner<const SINK: bool>(
+    deferred: Option<&mut usize>,
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     q: &Tensor,
@@ -3171,6 +3280,10 @@ fn attention_split_inner<const SINK: bool>(
     if chunks == 1 {
         return Ok(());
     }
+    if let Some(count) = deferred {
+        *count = chunks;
+        return Ok(());
+    }
     pass.level_barrier(&[partial])?;
     dispatch_attn_combine::<SINK>(ctx, pass, partial, out, gate, rows, n_head, chunks)
 }
@@ -3201,9 +3314,9 @@ pub fn attention_split_fused(
     log_alpha: f32,
 ) -> Result<()> {
     attention_split_inner::<true>(
-        ctx, pass, q, k_cache, v_cache, rel_table, sinks, partial, out, gate, q_clip,
-        None, rows, n_head, n_head_kv, pos0, slots, is_swa, window, extent, qk_clip,
-        log_floor, log_alpha,
+        None, ctx, pass, q, k_cache, v_cache, rel_table, sinks, partial, out, gate,
+        q_clip, None, rows, n_head, n_head_kv, pos0, slots, is_swa, window, extent,
+        qk_clip, log_floor, log_alpha,
     )
 }
 
@@ -3237,6 +3350,7 @@ pub fn attention_split_rel(
     log_alpha: f32,
 ) -> Result<()> {
     attention_split_inner::<true>(
+        None,
         ctx,
         pass,
         q,
@@ -3352,7 +3466,8 @@ pub fn attn_mu_split_grid_ex(
 /// `head_dim = 128`) for decode and small-batch verify (`rows >= 1`). Packs `rows * G` query heads
 /// into `BQ = 16` cooperative-matrix tiles and splits keys across the grid Z dimension.
 #[allow(clippy::too_many_arguments)]
-fn attention_mu_split_inner(
+pub(crate) fn attention_mu_split_inner(
+    deferred: Option<&mut usize>,
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     q: &Tensor,
@@ -3420,6 +3535,7 @@ fn attention_mu_split_inner(
                     let rp1 = rp.view(0, &[r1, n_head * 16])?;
                     let rp2 = rp.view(r1 * n_head * 16, &[r2, n_head * 16])?;
                     attention_mu_split_inner(
+                        None,
                         ctx,
                         pass,
                         &q1,
@@ -3447,6 +3563,7 @@ fn attention_mu_split_inner(
                     )?;
                     pass.memory_barrier()?;
                     return attention_mu_split_inner(
+                        None,
                         ctx,
                         pass,
                         &q2,
@@ -3477,6 +3594,7 @@ fn attention_mu_split_inner(
                     let rt2 =
                         rel_table.view(r1 * n_head * extent, &[r2, n_head * extent])?;
                     attention_mu_split_inner(
+                        None,
                         ctx,
                         pass,
                         &q1,
@@ -3504,6 +3622,7 @@ fn attention_mu_split_inner(
                     )?;
                     pass.memory_barrier()?;
                     return attention_mu_split_inner(
+                        None,
                         ctx,
                         pass,
                         &q2,
@@ -3612,6 +3731,10 @@ fn attention_mu_split_inner(
             threadgroup: (128, 1, 1),
         },
     )?;
+    if let Some(count) = deferred {
+        *count = chunks;
+        return Ok(());
+    }
     pass.level_barrier(&[partial])?;
     dispatch_attn_combine::<true>(ctx, pass, partial, out, gate, rows, n_head, chunks)
 }
@@ -3642,6 +3765,7 @@ pub fn attention_mu_split(
     log_alpha: f32,
 ) -> Result<()> {
     attention_mu_split_inner(
+        None,
         ctx,
         pass,
         q,
@@ -3760,6 +3884,7 @@ pub fn attention_mu_split_rel_dyn(
     log_alpha: f32,
 ) -> Result<()> {
     attention_mu_split_inner(
+        None,
         ctx,
         pass,
         q,
@@ -3825,7 +3950,8 @@ pub fn attention_m8_split_supported(ctx: &MetalContext) -> bool {
 /// `inkling2_attn_combine`, `head_dim = 128`) for decode and small-batch verify on GPUs
 /// without 16x16 matrix units.
 #[allow(clippy::too_many_arguments)]
-fn attention_m8_split_inner(
+pub(crate) fn attention_m8_split_inner(
+    deferred: Option<&mut usize>,
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     q: &Tensor,
@@ -3892,6 +4018,7 @@ fn attention_m8_split_inner(
                     let rp1 = rp.view(0, &[r1, n_head * 16])?;
                     let rp2 = rp.view(r1 * n_head * 16, &[r2, n_head * 16])?;
                     attention_m8_split_inner(
+                        None,
                         ctx,
                         pass,
                         &q1,
@@ -3919,6 +4046,7 @@ fn attention_m8_split_inner(
                     )?;
                     pass.memory_barrier()?;
                     return attention_m8_split_inner(
+                        None,
                         ctx,
                         pass,
                         &q2,
@@ -3949,6 +4077,7 @@ fn attention_m8_split_inner(
                     let rt2 =
                         rel_table.view(r1 * n_head * extent, &[r2, n_head * extent])?;
                     attention_m8_split_inner(
+                        None,
                         ctx,
                         pass,
                         &q1,
@@ -3976,6 +4105,7 @@ fn attention_m8_split_inner(
                     )?;
                     pass.memory_barrier()?;
                     return attention_m8_split_inner(
+                        None,
                         ctx,
                         pass,
                         &q2,
@@ -4090,6 +4220,10 @@ fn attention_m8_split_inner(
             threadgroup: (ATTN_M8_THREADS, 1, 1),
         },
     )?;
+    if let Some(count) = deferred {
+        *count = chunks;
+        return Ok(());
+    }
     pass.level_barrier(&[partial])?;
     dispatch_attn_combine::<true>(ctx, pass, partial, out, gate, rows, n_head, chunks)
 }
@@ -4120,6 +4254,7 @@ pub fn attention_m8_split(
     log_alpha: f32,
 ) -> Result<()> {
     attention_m8_split_inner(
+        None,
         ctx,
         pass,
         q,
@@ -4238,6 +4373,7 @@ pub fn attention_m8_split_rel_dyn(
     log_alpha: f32,
 ) -> Result<()> {
     attention_m8_split_inner(
+        None,
         ctx,
         pass,
         q,
@@ -5005,25 +5141,74 @@ pub fn moe_down_sum_sconv4_ex(
     k_exp: usize,
     h: usize,
 ) -> Result<()> {
-    if sconv4.is_some() {
+    let histories;
+    let epilogue = if let Some((cw, hist, residual)) = sconv4 {
         ensure!(rows == 1, "moe_down_sum_sconv4 fused epilogue requires rows == 1");
-    }
-    let p = ctx.pipeline(moe_down_sum_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
-    let (gx, tg) = if w.ty == GgmlType::Nvfp4 && k_exp == 8 {
-        (h.div_ceil(4), 64)
-    } else if matches!(w.ty, GgmlType::Q8_0 | GgmlType::Nvfp4 | GgmlType::Q2_0) {
-        (h.div_ceil(8), 128)
+        histories = [hist];
+        Some((cw, &histories[..], residual))
     } else {
-        (h.div_ceil(8), 256)
+        None
     };
+    moe_down_rows(
+        ctx,
+        pass,
+        situ_out,
+        w,
+        exp_ids,
+        exp_w,
+        exp_scale,
+        per_rk_scale,
+        out,
+        epilogue,
+        rows,
+        k_exp,
+        h,
+    )
+}
+
+/// Interleave sessions over the same output channels for weight locality.
+/// Every row in the fused epilogue must advance a distinct history once.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_down_rows(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    situ_out: &Tensor,
+    w: &QWeight,
+    exp_ids: &Tensor,
+    exp_w: &Tensor,
+    exp_scale: Option<&Tensor>,
+    per_rk_scale: bool,
+    out: &Tensor,
+    sconv4: Option<(&Tensor, &[&Tensor], &Tensor)>,
+    rows: usize,
+    k_exp: usize,
+    h: usize,
+) -> Result<()> {
+    let (name, gx, tg) = if w.ty == GgmlType::Nvfp4 && k_exp == 8 {
+        ("inkling2_moe_down_sum8_nvfp4", h.div_ceil(8), 64)
+    } else {
+        let tg = if matches!(w.ty, GgmlType::Q8_0 | GgmlType::Nvfp4 | GgmlType::Q2_0) {
+            128
+        } else {
+            256
+        };
+        (moe_down_sum_name(w.ty)?, h.div_ceil(8), tg)
+    };
+    let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     let scale_mode = match (exp_scale.is_some(), per_rk_scale) {
         (false, _) => 0,
         (true, false) => 1,
         (true, true) => 2,
     };
-    let (conv_w, hist, residual, has_sconv4) = match sconv4 {
-        Some((cw, hi, res)) => (cw, hi, res, 1usize),
-        None => (out, out, out, 0usize),
+    let mut histories = [out.binding(); 4];
+    let (conv_w, residual) = if let Some((cw, hs, res)) = sconv4 {
+        ensure!(hs.len() == rows && (1..=4).contains(&rows), "invalid down histories");
+        for (slot, hist) in histories.iter_mut().zip(hs) {
+            *slot = hist.binding();
+        }
+        (cw, res)
+    } else {
+        (out, out)
     };
     pass.dispatch_at(
         &p,
@@ -5035,8 +5220,11 @@ pub fn moe_down_sum_sconv4_ex(
             exp_scale.unwrap_or(situ_out).binding(),
             out.binding(),
             conv_w.binding(),
-            hist.binding(),
             residual.binding(),
+            histories[0],
+            histories[1],
+            histories[2],
+            histories[3],
         ],
         &[
             &u32_bytes(h),
@@ -5044,12 +5232,9 @@ pub fn moe_down_sum_sconv4_ex(
             &u32_bytes(w.row_bytes),
             &u32_bytes(k_exp),
             &u32_bytes(scale_mode),
-            &u32_bytes(has_sconv4),
+            &u32_bytes(usize::from(sconv4.is_some())),
         ],
-        Grid::Threadgroups {
-            groups: (gx, rows, 1),
-            threadgroup: (tg, 1, 1),
-        },
+        Grid::Threadgroups { groups: (rows, gx, 1), threadgroup: (tg, 1, 1) },
     )
 }
 
@@ -5703,43 +5888,104 @@ pub fn moe_gu_m4_ex(
     beta: f32,
     linear_beta: f32,
 ) -> Result<()> {
-    let p = ctx.pipeline(moe_gu_m4_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
-    let gx = ff.div_ceil(32);
-    let bufs = [
-        x.binding(),
-        w.t.binding(),
-        sorted_rk.binding(),
-        tiles.binding(),
-        n_tiles.binding(),
-        exp_scale.unwrap_or(x).binding(),
-        situ_out.binding(),
-    ];
-    let b_ff = u32_bytes(ff);
-    let b_cols = u32_bytes(w.cols);
-    let b_rb = u32_bytes(w.row_bytes);
-    let b_k = u32_bytes(k_exp);
-    let b_hs = u32_bytes(usize::from(exp_scale.is_some()));
-    let b_beta = f32_bytes(beta);
-    let b_lb = f32_bytes(linear_beta);
-    let params: [&[u8]; 7] = [&b_ff, &b_cols, &b_rb, &b_k, &b_hs, &b_beta, &b_lb];
-    let tg = if w.ty == GgmlType::Nvfp4 { 64 } else { 256 };
-    if let Some(off) = indirect_off {
-        let (ibuf, ioff) = n_tiles.binding();
-        pass.dispatch_indirect_at(
-            &p,
-            &bufs,
-            &params,
-            (ibuf, ioff + off),
-            (gx, max_tiles, 1),
-            (tg, 1, 1),
-        )
-    } else {
-        pass.dispatch_at(
-            &p,
-            &bufs,
-            &params,
-            Grid::Threadgroups { groups: (gx, max_tiles, 1), threadgroup: (tg, 1, 1) },
-        )
+    GateGrid::new(w.ty, ff, false).encode(
+        ctx,
+        pass,
+        x,
+        w,
+        sorted_rk,
+        tiles,
+        n_tiles,
+        indirect_off,
+        exp_scale,
+        situ_out,
+        max_tiles,
+        k_exp,
+        beta,
+        linear_beta,
+    )
+}
+
+/// The router writes the indirect group count. It must agree with the
+/// channel count in each workgroup of the consuming projection.
+#[derive(Clone, Copy)]
+pub(crate) struct GateGrid {
+    ff: usize,
+    pub(crate) groups: usize,
+    threads: usize,
+}
+
+impl GateGrid {
+    pub(crate) fn new(ty: GgmlType, ff: usize, sessions: bool) -> Self {
+        // A resident decode tile contains at most four rows. Smaller Q8
+        // groups keep enough tiles in flight even when rows share experts.
+        let (channels, threads) = match ty {
+            GgmlType::Q8_0 if sessions => (8, 64),
+            GgmlType::Nvfp4 => (32, 64),
+            _ => (32, 256),
+        };
+        Self { ff, groups: ff.div_ceil(channels), threads }
+    }
+
+    /// The same grid supports direct dispatch and router-generated tiles.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode(
+        self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        x: &Tensor,
+        w: &QWeight,
+        sorted_rk: &Tensor,
+        tiles: &Tensor,
+        n_tiles: &Tensor,
+        indirect_off: Option<usize>,
+        exp_scale: Option<&Tensor>,
+        situ_out: &Tensor,
+        max_tiles: usize,
+        k_exp: usize,
+        beta: f32,
+        linear_beta: f32,
+    ) -> Result<()> {
+        let p = ctx.pipeline(moe_gu_m4_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
+        let Self { ff, groups: gx, threads: tg } = self;
+        let bufs = [
+            x.binding(),
+            w.t.binding(),
+            sorted_rk.binding(),
+            tiles.binding(),
+            n_tiles.binding(),
+            exp_scale.unwrap_or(x).binding(),
+            situ_out.binding(),
+        ];
+        let b_ff = u32_bytes(ff);
+        let b_cols = u32_bytes(w.cols);
+        let b_rb = u32_bytes(w.row_bytes);
+        let b_k = u32_bytes(k_exp);
+        let b_hs = u32_bytes(usize::from(exp_scale.is_some()));
+        let b_beta = f32_bytes(beta);
+        let b_lb = f32_bytes(linear_beta);
+        let params: [&[u8]; 7] = [&b_ff, &b_cols, &b_rb, &b_k, &b_hs, &b_beta, &b_lb];
+        if let Some(off) = indirect_off {
+            let (ibuf, ioff) = n_tiles.binding();
+            pass.dispatch_indirect_at(
+                &p,
+                &bufs,
+                &params,
+                (ibuf, ioff + off),
+                (gx, max_tiles, 1),
+                (tg, 1, 1),
+            )
+        } else {
+            pass.dispatch_at(
+                &p,
+                &bufs,
+                &params,
+                Grid::Threadgroups {
+                    groups: (gx, max_tiles, 1),
+                    threadgroup: (tg, 1, 1),
+                },
+            )
+        }
     }
 }
 

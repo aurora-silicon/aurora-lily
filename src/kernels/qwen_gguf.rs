@@ -4231,8 +4231,12 @@ pub fn gemm_q8_0_i8_sets(
         },
     )?;
     pass.level_barrier(&[scratch])?;
-    let gemm_pipe =
-        ctx.pipeline("qg_gemm_q8_0_nt_nax_i8_direct", SOURCE, MslVersion::V4_0)?;
+    let (kernel_name, n_per_tg, tg_threads, m_per_tg) = if m <= 16 {
+        ("qg_gemm_q8_0_nt_nax_i8_direct_m16", 16usize, 32usize, 16usize)
+    } else {
+        ("qg_gemm_q8_0_nt_nax_i8_direct", 64usize, 128usize, 64usize)
+    };
+    let gemm_pipe = ctx.pipeline(kernel_name, SOURCE, MslVersion::V4_0)?;
     let mut outs: Vec<&Tensor> = Vec::with_capacity(sets.len());
     for &(parts, c) in sets {
         let ldc: usize = parts.iter().map(|p| p.rows).sum();
@@ -4259,8 +4263,8 @@ pub fn gemm_q8_0_i8_sets(
                     &u32_bytes(off),
                 ],
                 Grid::Threadgroups {
-                    groups: (n.div_ceil(64), m.div_ceil(64), 1),
-                    threadgroup: (128, 1, 1),
+                    groups: (n.div_ceil(n_per_tg), m.div_ceil(m_per_tg), 1),
+                    threadgroup: (tg_threads, 1, 1),
                 },
             )?;
             off += p.rows;

@@ -229,9 +229,15 @@ fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
     Ok(NAMES[t][m - 1])
 }
 
-/// On a G16 GPU (an M4), the `gemv_g16.comp` kernel of a type, row count,
-/// width and activation layout, plus `(rows_per_tg, threads_per_tg)`; `None`
-/// keeps the glm53_gemv kernel.
+fn g16_wide_q4k_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0"))
+}
+
+/// On Apple G13..G16 (`ctx.g16()`) or Linux matrix-unit GPUs for wide Q4_K,
+/// the `gemv_g16.comp` kernel of a type, row count, width and activation
+/// layout, plus `(rows_per_tg, threads_per_tg)`; `None` keeps `glm53_gemv`.
 fn g16_gemv_name(
     ctx: &MetalContext,
     ty: GgmlType,
@@ -241,6 +247,27 @@ fn g16_gemv_name(
     x_group: usize,
     x_row_stride: usize,
 ) -> Option<(&'static str, usize, usize)> {
+    if cfg!(target_os = "linux")
+        && ty == GgmlType::Q4K
+        && cols.is_multiple_of(256)
+        && (1..=GEMV_MAX_ROWS_WIDE).contains(&m)
+        && ctx.matrix_units()
+        && g16_wide_q4k_enabled()
+        && (x_group >= max_rows || x_group.is_multiple_of(4))
+        && x_row_stride.is_multiple_of(4)
+    {
+        const R4: [&str; GEMV_MAX_ROWS_WIDE] = [
+            "g16_gemv_q4_k_r4_m1",
+            "g16_gemv_q4_k_r4_m2",
+            "g16_gemv_q4_k_r4_m3",
+            "g16_gemv_q4_k_r4_m4",
+            "g16_gemv_q4_k_r4_m5",
+            "g16_gemv_q4_k_r4_m6",
+            "g16_gemv_q4_k_r4_m7",
+            "g16_gemv_q4_k_r4_m8",
+        ];
+        return Some((R4[m - 1], 16, 32));
+    }
     if !ctx.g16() {
         return None;
     }
@@ -788,6 +815,8 @@ fn gemv_dispatch(
     // Q4_K, Q5_K, Q6_K, Q8_0) chunk into <= 4 rows so they use the exact
     // same G16 summation order as m=1.
     if m > GEMV_MAX_ROWS
+        && g16_gemv_name(ctx, w0.ty, w0.cols, m, max_rows, l.x_group, l.x_row_stride)
+            .is_none()
         && g16_gemv_name(ctx, w0.ty, w0.cols, 1, max_rows, l.x_group, l.x_row_stride)
             .is_some()
     {

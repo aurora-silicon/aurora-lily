@@ -7,7 +7,8 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 
 use super::model::{
-    Inkling2Model, Inkling2State, MAX_SEQ, Scratch, capacity_cap, check_tokens,
+    ATTN_ROWS, Inkling2Model, Inkling2State, MAX_SEQ, Scratch, capacity_cap,
+    check_tokens,
 };
 use crate::engine::cache::{Ring, clone_tensor, host_copy};
 use crate::engine::{
@@ -29,35 +30,71 @@ use crate::tensor::{DType, Tensor};
 /// Public alias for server wiring.
 pub type Inkling2Engine = Inkling2Model;
 
-/// Recurrent state snapshot at one position: all 40 SWA KV rings, all 48
-/// short-convolution states (K, V, attn_post, ffn_post), DSpark's recurrent
-/// state (`f_rnn_last` + `pos`), and any DFlash2 KV rings.
+/// The live sliding windows and convolution histories in disk order.
+/// The two drafters, when present, have their own in-memory state.
 pub struct Inkling2Snapshot {
     pos: usize,
-    swa_kv: Vec<(Tensor, Tensor)>,
-    sconv: Vec<[Tensor; 4]>,
+    recurrent: Tensor,
     dspark_f_rnn: Option<Tensor>,
     dspark_pos: usize,
     dflash2: Option<crate::dflash2::DFlash2Snapshot>,
 }
 
-fn recurrent_layout<'a>(
-    pos: usize,
-    rings: impl IntoIterator<Item = &'a Tensor>,
-    histories: impl IntoIterator<Item = &'a Tensor>,
-) -> Vec<Segment> {
-    let mut out = checkpoint::layout(pos, []);
-    for t in rings {
-        let slots = t.shape()[0];
-        checkpoint::push_ring(
-            &mut out,
-            t,
-            pos,
-            Ring { slots, window: slots - super::model::ATTN_ROWS },
-        );
+enum Transfer {
+    Save,
+    Restore,
+}
+
+impl Inkling2State {
+    /// The checkpoint, restore and spill must agree even at physical wrap.
+    /// Future positions overwrite any rows outside the retained window.
+    fn recurrent_ranges(
+        &self,
+        pos: usize,
+    ) -> impl Iterator<Item = (&Tensor, usize, usize)> {
+        let rings = self.slots.iter().filter(|s| s.swa).flat_map(move |s| {
+            let ring = Ring { slots: s.slots, window: self.window };
+            [&s.k, &s.v].into_iter().flat_map(move |t| {
+                let stride = t.byte_len() / ring.slots;
+                ring.transfers(pos, stride).map(move |(at, _, n)| (t, at, n))
+            })
+        });
+        rings.chain([(&self.histories, 0, self.histories.byte_len())])
     }
-    out.extend(histories.into_iter().map(Segment::tensor));
-    out
+
+    /// The CPU reads shared GPU storage slowly on M1. Copy the whole
+    /// checkpoint in one pass after decode drains. Each packed range
+    /// occurs once, and a wrapped ring splits into two disjoint runs,
+    /// so the transfers have no dependencies in either direction.
+    fn transfer_recurrent(
+        &self,
+        ctx: &MetalContext,
+        pos: usize,
+        packed: &Tensor,
+        direction: Transfer,
+    ) -> Result<()> {
+        let pass = ctx.begin_concurrent()?;
+        let (buffer, base) = packed.binding();
+        let mut offset = 0;
+        for (live, start, n) in self.recurrent_ranges(pos) {
+            ensure!(
+                start + n <= live.byte_len() && offset + n <= packed.byte_len(),
+                "Inkling checkpoint range out of bounds"
+            );
+            let (ring, at) = live.binding();
+            match direction {
+                Transfer::Save => {
+                    pass.copy_buffer(ring, at + start, buffer, base + offset, n)?
+                }
+                Transfer::Restore => {
+                    pass.copy_buffer(buffer, base + offset, ring, at + start, n)?
+                }
+            }
+            offset += n;
+        }
+        ensure!(offset == packed.byte_len(), "Inkling checkpoint size mismatch");
+        pass.commit_wait()
+    }
 }
 
 impl SnapshotApi for Inkling2Snapshot {
@@ -66,11 +103,7 @@ impl SnapshotApi for Inkling2Snapshot {
             self.dspark_f_rnn.is_none() && self.dflash2.is_none(),
             "Inkling assistant state cannot be persisted"
         );
-        Ok(recurrent_layout(
-            self.pos,
-            self.swa_kv.iter().flat_map(|(k, v)| [k, v]),
-            self.sconv.iter().flatten(),
-        ))
+        Ok(checkpoint::layout(self.pos, [&self.recurrent]))
     }
 
     fn pos(&self) -> usize {
@@ -78,13 +111,9 @@ impl SnapshotApi for Inkling2Snapshot {
     }
 
     fn bytes(&self) -> usize {
-        let kv: usize =
-            self.swa_kv.iter().map(|(k, v)| k.byte_len() + v.byte_len()).sum();
-        let sc: usize =
-            self.sconv.iter().flat_map(|a| a.iter()).map(Tensor::byte_len).sum();
         let ds = self.dspark_f_rnn.as_ref().map_or(0, Tensor::byte_len);
         let df2 = self.dflash2.as_ref().map_or(0, |d| d.bytes());
-        kv + sc + ds + df2
+        self.recurrent.byte_len() + ds + df2
     }
 }
 
@@ -96,13 +125,12 @@ impl DecodeStateApi for Inkling2State {
             self.dspark.is_none() && self.dflash2.is_none(),
             "Inkling assistant state cannot be persisted"
         );
-        Ok(recurrent_layout(
-            self.pos,
-            self.slots.iter().filter(|s| s.swa).flat_map(|s| [&s.k, &s.v]),
-            self.slots
-                .iter()
-                .flat_map(|s| [&s.k_hist, &s.v_hist, &s.attn_hist, &s.ffn_hist]),
-        ))
+        let mut out = checkpoint::layout(self.pos, []);
+        out.extend(
+            self.recurrent_ranges(self.pos)
+                .map(|(t, start, n)| Segment::host(&t.contents()[start..start + n])),
+        );
+        Ok(out)
     }
 
     fn visit_prefix(
@@ -132,11 +160,7 @@ impl DecodeStateApi for Inkling2State {
 
     fn reset(&mut self) -> Result<()> {
         self.pos = 0;
-        for s in &mut self.slots {
-            for h in [&s.k_hist, &s.v_hist, &s.attn_hist, &s.ffn_hist] {
-                h.zero_fill();
-            }
-        }
+        self.histories.zero_fill();
         if let Some(ds) = &mut self.dspark {
             ds.reset();
         }
@@ -169,21 +193,54 @@ impl DecodeStateApi for Inkling2State {
         while new_cap < tokens {
             new_cap = (new_cap * 2).min(self.max_capacity);
         }
-        for s in &mut self.slots {
-            if s.swa {
-                continue;
+        // A resident short session holds at most one chunk of old K/V.
+        // Retire those buffers together. Larger or fitted sessions keep
+        // only one extra pair live, as reserved by the memory plan.
+        let short = self.capacity <= ATTN_ROWS
+            && self.slots.iter().any(|s| s.swa && s.slots == ATTN_ROWS);
+        if short && tokens <= ATTN_ROWS {
+            new_cap = new_cap.min(ATTN_ROWS);
+        }
+        let group = if short { self.slots.len() } else { 1 };
+        let mut pending = Vec::new();
+        for chunk in self.slots.chunks_mut(group) {
+            for s in chunk {
+                let slots = if s.swa {
+                    if new_cap <= ATTN_ROWS {
+                        continue;
+                    }
+                    self.window + ATTN_ROWS
+                } else {
+                    new_cap
+                };
+                if slots <= s.slots {
+                    continue;
+                }
+                // A local ring grows once, before its first physical
+                // wrap. Only the written prefix is ever read.
+                ensure!(self.pos <= s.slots, "cannot grow a wrapped cache");
+                let shape = [slots, s.k.shape()[1]];
+                let k = Tensor::uninit(ctx, &shape, DType::F16)?;
+                let v = Tensor::uninit(ctx, &shape, DType::F16)?;
+                pending.push((s, k, v));
             }
-            let kw = s.k.shape()[1];
-            let nk = Tensor::zeros(ctx, &[new_cap, kw], DType::F16)?;
-            let nv = Tensor::zeros(ctx, &[new_cap, kw], DType::F16)?;
-            let copy_bytes = self.pos * kw * 2;
-            if copy_bytes > 0 {
-                host_copy(&s.k, &nk, copy_bytes);
-                host_copy(&s.v, &nv, copy_bytes);
+            if self.pos > 0 && !pending.is_empty() {
+                let pass = ctx.begin_concurrent()?;
+                for (s, k, v) in &pending {
+                    let bytes = self.pos * s.k.shape()[1] * 2;
+                    for (src, dst) in [(&s.k, k), (&s.v, v)] {
+                        let (from, read) = src.binding();
+                        let (to, write) = dst.binding();
+                        pass.copy_buffer(from, read, to, write, bytes)?;
+                    }
+                }
+                pass.commit_wait()?;
             }
-            s.k = nk;
-            s.v = nv;
-            s.slots = new_cap;
+            for (s, k, v) in pending.drain(..) {
+                s.slots = k.shape()[0];
+                s.k = k;
+                s.v = v;
+            }
         }
         self.capacity = new_cap;
         if let Some(ds) = &mut self.dspark {
@@ -193,18 +250,8 @@ impl DecodeStateApi for Inkling2State {
     }
 
     fn bytes(&self) -> usize {
-        let slots_bytes: usize = self
-            .slots
-            .iter()
-            .map(|s| {
-                s.k.byte_len()
-                    + s.v.byte_len()
-                    + s.k_hist.byte_len()
-                    + s.v_hist.byte_len()
-                    + s.attn_hist.byte_len()
-                    + s.ffn_hist.byte_len()
-            })
-            .sum();
+        let slots_bytes = self.histories.byte_len()
+            + self.slots.iter().map(|s| s.k.byte_len() + s.v.byte_len()).sum::<usize>();
         let ds_bytes: usize = self.dspark.as_ref().map_or(0, |ds| {
             ds.k_ctx.iter().map(Tensor::byte_len).sum::<usize>()
                 + ds.v_ctx.iter().map(Tensor::byte_len).sum::<usize>()
@@ -215,19 +262,11 @@ impl DecodeStateApi for Inkling2State {
     }
 
     fn snapshot(&self, ctx: &MetalContext) -> Result<Inkling2Snapshot> {
-        let mut swa_kv = Vec::new();
-        let mut sconv = Vec::with_capacity(self.slots.len());
-        for s in &self.slots {
-            if s.swa {
-                swa_kv.push((clone_tensor(ctx, &s.k)?, clone_tensor(ctx, &s.v)?));
-            }
-            sconv.push([
-                clone_tensor(ctx, &s.k_hist)?,
-                clone_tensor(ctx, &s.v_hist)?,
-                clone_tensor(ctx, &s.attn_hist)?,
-                clone_tensor(ctx, &s.ffn_hist)?,
-            ]);
-        }
+        // A short prompt used to copy a full ring for every local visit.
+        // Allocate the exact size once and fill every byte before publishing.
+        let size = self.recurrent_ranges(self.pos).map(|(_, _, n)| n).sum();
+        let recurrent = Tensor::uninit(ctx, &[size], DType::I8)?;
+        self.transfer_recurrent(ctx, self.pos, &recurrent, Transfer::Save)?;
         let (dspark_f_rnn, dspark_pos) = match &self.dspark {
             Some(ds) => (Some(clone_tensor(ctx, &ds.f_rnn_last)?), ds.pos),
             None => (None, 0),
@@ -235,8 +274,7 @@ impl DecodeStateApi for Inkling2State {
         let dflash2 = self.dflash2.as_ref().map(|d| d.snapshot(ctx)).transpose()?;
         Ok(Inkling2Snapshot {
             pos: self.pos,
-            swa_kv,
-            sconv,
+            recurrent,
             dspark_f_rnn,
             dspark_pos,
             dflash2,
@@ -244,21 +282,8 @@ impl DecodeStateApi for Inkling2State {
     }
 
     fn restore(&mut self, ctx: &MetalContext, snap: &Inkling2Snapshot) -> Result<()> {
-        let mut swa_i = 0;
-        for (i, s) in self.slots.iter_mut().enumerate() {
-            if s.swa {
-                let (sk, sv) = &snap.swa_kv[swa_i];
-                host_copy(sk, &s.k, sk.byte_len().min(s.k.byte_len()));
-                host_copy(sv, &s.v, sv.byte_len().min(s.v.byte_len()));
-                swa_i += 1;
-            }
-            for (dst, src) in [&s.k_hist, &s.v_hist, &s.attn_hist, &s.ffn_hist]
-                .into_iter()
-                .zip(&snap.sconv[i])
-            {
-                host_copy(src, dst, src.byte_len());
-            }
-        }
+        self.ensure_capacity(ctx, snap.pos)?;
+        self.transfer_recurrent(ctx, snap.pos, &snap.recurrent, Transfer::Restore)?;
         if let (Some(ds), Some(f_src)) = (&mut self.dspark, &snap.dspark_f_rnn) {
             host_copy(f_src, &ds.f_rnn_last, f_src.byte_len());
             ds.pos = snap.dspark_pos;
@@ -494,9 +519,12 @@ impl crate::engine::MemoryPolicy for Inkling2Model {
     }
 
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
-        let per_tok = self.bytes_per_token() as u64;
-        let rec = self.recurrent_bytes() as u64;
-        Some(capacity_cap(capacity) as u64 * per_tok + rec * (1 + checkpoints as u64))
+        // Match the minimum allocation in new_state, even for a four-token
+        // warm-up. A checkpoint never contains the extra write-ahead rows.
+        let rows = capacity_cap(capacity).max(64);
+        let live = rows as u64 * self.bytes_per_token() as u64
+            + self.live_recurrent_bytes(rows) as u64;
+        Some(live + self.snapshot_bytes(capacity) as u64 * checkpoints as u64)
     }
 
     fn prefill_chunk_tokens(&self) -> Option<usize> {
@@ -510,30 +538,12 @@ fn read_recurrent(
     r: &mut dyn std::io::Read,
 ) -> Result<Inkling2Snapshot> {
     let pos = checkpoint::read_position(r, cfg.context_length)?;
-    let mut swa_kv = Vec::new();
-    let mut sconv = Vec::new();
-    let ring = Ring { slots: cfg.window + super::model::ATTN_ROWS, window: cfg.window };
-    for slot in 0..cfg.n_visits {
-        let p = cfg.phys_of_slot(slot);
-        if cfg.swa[p] {
-            let mut read = || {
-                checkpoint::read_ring(ctx, r, pos, ring, cfg.kv_width(p), DType::F16)
-            };
-            swa_kv.push((read()?, read()?));
-        }
-    }
-    for slot in 0..cfg.n_visits {
-        let kw = cfg.kv_width(cfg.phys_of_slot(slot));
-        let mut hist = |width| {
-            checkpoint::read_tensor(ctx, r, (cfg.sconv_l_cache - 1) * width, DType::F32)
-        };
-        sconv.push([hist(kw)?, hist(kw)?, hist(cfg.hidden)?, hist(cfg.hidden)?]);
-    }
+    let bytes = super::model::snapshot_bytes_for_cfg(cfg, pos);
+    let recurrent = checkpoint::read_tensor(ctx, r, bytes, DType::I8)?;
     crate::engine::expect_layout_end(r, "Inkling snapshot")?;
     Ok(Inkling2Snapshot {
         pos,
-        swa_kv,
-        sconv,
+        recurrent,
         dspark_f_rnn: None,
         dspark_pos: 0,
         dflash2: None,
@@ -1414,11 +1424,12 @@ impl LanguageModel for Inkling2Model {
             }
         }
 
-        let mut model = if stream_store.is_some() {
-            Inkling2Model::load_gguf_with_mapped(ctx, path, true)?
-        } else {
-            Inkling2Model::load(ctx, path)?
-        };
+        let mut model = Inkling2Model::load_locked(
+            ctx,
+            path,
+            stream_store.is_some(),
+            crate::instance::acquire,
+        )?;
         model.memory_limit = effective_limit;
 
         // Optional external DFlash2 parallel block-diffusion drafter (`--dflash2`
