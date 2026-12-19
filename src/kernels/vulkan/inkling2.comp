@@ -2888,14 +2888,15 @@ void i2_q2_0_dot_pair_f32(uint64_t w0, uint64_t w1, uint t, uint64_t xt, out flo
 }
 #endif
 void ds_store_out(uint r, uint n, uint H, float xr) {
-    if (arg_u32(14) != 0u) {
+    if (arg_u32(17) != 0u) {
         const vec4 wv = F32x4(arg(6) + uint64_t(n) * 16u).v[0];
-        const uint64_t h_buf = arg(7);
+        const uint64_t h_buf = arg(8u + r);
         const float r0 = F32(h_buf).v[n];
         const float r1 = F32(h_buf).v[H + n];
         const float r2 = F32(h_buf).v[2u * H + n];
         const float conv = r0 * wv.x + r1 * wv.y + r2 * wv.z + xr * wv.w;
-        F32(arg(5)).v[n] = (xr + conv) * inversesqrt(5.0) + F32(arg(8)).v[n];
+        const uint idx = r * H + n;
+        F32(arg(5)).v[idx] = (xr + conv) * inversesqrt(5.0) + F32(arg(7)).v[idx];
         F32(h_buf).v[n] = r1;
         F32(h_buf).v[H + n] = r2;
         F32(h_buf).v[2u * H + n] = xr;
@@ -2911,15 +2912,52 @@ void main() {
     // (288 WGs for H=2304). With K_exp=8, 4 lanes per expert run all 8 experts in
     // parallel (36 / 4 = 9 exact iterations, 100% lane utilization) while reusing
     // x loads across both output rows (n0, n1).
-    const uint n0 = gl_WorkGroupID.x * 8u + gl_SubgroupID * 2u;
+    const uint n0 = gl_WorkGroupID.y * 8u + gl_SubgroupID * 2u;
     const uint n1 = n0 + 1u;
-    const uint r = gl_WorkGroupID.y;
-    const uint H = arg_u32(9);
-    const uint KK = arg_u32(10);
-    const uint row_bytes = arg_u32(11);
-    const uint K_exp = arg_u32(12);
-    const uint has_scale = arg_u32(13);
+    const uint r = gl_WorkGroupID.x;
+    const uint H = arg_u32(12);
+    const uint KK = arg_u32(13);
+    const uint row_bytes = arg_u32(14);
+    const uint K_exp = arg_u32(15);
+    const uint has_scale = arg_u32(16);
 
+#if defined(KERNEL_inkling2_moe_down_sum_nvfp4)
+    if (K_exp == 8u) {
+        // Half-subgroup per output row: 2 subgroups (64 threads/WG) -> 4 rows/WG
+        // (2x grid occupancy: 576 WGs at H=2304, 2 lanes/expert x 18/2 = 9.0 exact 64-elem blocks).
+        const uint half_sg = gl_SubgroupInvocationID >> 4u;
+        const uint local16 = gl_SubgroupInvocationID & 15u;
+        const uint n = gl_WorkGroupID.y * 4u + gl_SubgroupID * 2u + half_sg;
+        const uint k = local16 >> 1u;
+        const uint lane_t = local16 & 1u;
+        const uint n_blks64 = KK >> 6u;
+        float acc = 0.0;
+        if (n < H) {
+            // Fetch the routing pair directly. Only four output channels
+            // share it in this workgroup, so staging it costs a barrier.
+            const uint rk = r * 8u + k;
+            const uint e = U32(arg(2)).v[rk];
+            float wk = F32(arg(3)).v[rk];
+            if (has_scale == 2u) wk *= F32(arg(4)).v[rk];
+            else if (has_scale != 0u) wk *= F32(arg(4)).v[e];
+            const uint64_t w_row = arg(1) + (uint64_t(e) * uint64_t(H) + uint64_t(n)) * uint64_t(row_bytes);
+            const uint64_t x_row = arg(0) + uint64_t(r * 8u + k) * uint64_t(KK) * 4u;
+            float kacc = 0.0;
+            for (uint b = lane_t; b < n_blks64; b += 2u) {
+                i2_nvfp4_dot64_single(w_row + uint64_t(b) * 36u, x_row + uint64_t(b) * 256u, kacc);
+            }
+            acc = wk * kacc;
+        }
+        acc += subgroupShuffleXor(acc, 8u);
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 1u);
+        if (local16 == 0u && n < H) {
+            ds_store_out(r, n, H, acc);
+        }
+        return;
+    }
+#endif
 #if defined(KERNEL_inkling2_moe_down_sum_q2_0)
     if (H == 0u || KK < 32u || K_exp == 0u) return;
     ds_q2_lut[gl_LocalInvocationIndex] = i2_q2_4lut_entry(gl_LocalInvocationIndex);
@@ -2988,38 +3026,6 @@ void main() {
         if (n1 < H) ds_store_out(r, n1, H, acc1);
     }
 #else
-#if defined(KERNEL_inkling2_moe_down_sum_nvfp4)
-    if (K_exp == 8u) {
-        // Half-subgroup per output row: 2 subgroups (64 threads/WG) -> 4 rows/WG
-        // (2x grid occupancy: 576 WGs at H=2304, 2 lanes/expert x 18/2 = 9.0 exact 64-elem blocks).
-        const uint half_sg = gl_SubgroupInvocationID >> 4u;
-        const uint local16 = gl_SubgroupInvocationID & 15u;
-        const uint n = gl_WorkGroupID.x * 4u + gl_SubgroupID * 2u + half_sg;
-        const uint k = local16 >> 1u;
-        const uint lane_t = local16 & 1u;
-        const uint n_blks64 = KK >> 6u;
-        float acc = 0.0;
-        if (n < H) {
-            const uint e = ds_exp[k];
-            const float wk = ds_w[k];
-            const uint64_t w_row = arg(1) + (uint64_t(e) * uint64_t(H) + uint64_t(n)) * uint64_t(row_bytes);
-            const uint64_t x_row = arg(0) + uint64_t(r * 8u + k) * uint64_t(KK) * 4u;
-            float kacc = 0.0;
-            for (uint b = lane_t; b < n_blks64; b += 2u) {
-                i2_nvfp4_dot64_single(w_row + uint64_t(b) * 36u, x_row + uint64_t(b) * 256u, kacc);
-            }
-            acc = wk * kacc;
-        }
-        acc += subgroupShuffleXor(acc, 8u);
-        acc += subgroupShuffleXor(acc, 4u);
-        acc += subgroupShuffleXor(acc, 2u);
-        acc += subgroupShuffleXor(acc, 1u);
-        if (local16 == 0u && n < H) {
-            ds_store_out(r, n, H, acc);
-        }
-        return;
-    }
-#endif
     if (n0 >= H) return;
     const bool has1 = n1 < H;
     const uint tasks = KK >> 5u;
@@ -3085,13 +3091,13 @@ void main() {
 }
 #else
 void main() {
-    const uint n = gl_WorkGroupID.x * 8u + gl_SubgroupID;
-    const uint r = gl_WorkGroupID.y;
-    const uint H = arg_u32(9);
-    const uint KK = arg_u32(10);
-    const uint row_bytes = arg_u32(11);
-    const uint K_exp = arg_u32(12);
-    const uint has_scale = arg_u32(13);
+    const uint n = gl_WorkGroupID.y * 8u + gl_SubgroupID;
+    const uint r = gl_WorkGroupID.x;
+    const uint H = arg_u32(12);
+    const uint KK = arg_u32(13);
+    const uint row_bytes = arg_u32(14);
+    const uint K_exp = arg_u32(15);
+    const uint has_scale = arg_u32(16);
 
     if (gl_LocalInvocationIndex < K_exp) {
         const uint k = gl_LocalInvocationIndex;

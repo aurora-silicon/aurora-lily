@@ -4552,3 +4552,151 @@ fn nvfp4_session_tiles_match_decode() -> Result<()> {
     assert!(serial.raw_bytes() == packed.raw_bytes());
     Ok(())
 }
+
+/// Force completely shared, partially shared and disjoint selections. Each
+/// history must match serial decode even when a session's expert rank differs
+/// from the order in which its contribution was computed.
+#[cfg(target_os = "linux")]
+#[test]
+fn session_down_matches_decode_and_cpu() -> Result<()> {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(241);
+    let (experts, h) = (32usize, 131usize);
+    for (ty, k, ff) in [
+        (GgmlType::Nvfp4, 8, 1152),
+        (GgmlType::Nvfp4, 4, 256),
+        (GgmlType::Q8_0, 8, 256),
+        (GgmlType::Q2_0, 8, 256),
+        (GgmlType::Bf16, 4, 256),
+    ] {
+        let raw = random_moe_m8_blocks(&mut rng, ty, experts * h * ff);
+        let weights = QWeight::from_bytes(&ctx, &raw, ty, ff, experts * h)?;
+        let mut cpu_w = vec![0.0; experts * h * ff];
+        dequantize(ty, &raw, &mut cpu_w)?;
+        let scales = f32s(&mut rng, experts, 0.05, 0.2);
+        let scale = Tensor::from_f32(&ctx, &scales, &[experts])?;
+        let conv = f32s(&mut rng, h * 4, -0.5, 0.5);
+        let cw = Tensor::from_f32(&ctx, &conv, &[h, 4])?;
+        for (rows, stride, scaled) in
+            [(2, 0, false), (3, 8, true), (4, 1, true), (4, 0, true)]
+        {
+            let n = rows * k;
+            let acts = f32s(&mut rng, n * ff, -0.05, 0.05);
+            let x = Tensor::from_f32(&ctx, &acts, &[n, ff])?;
+            let residual = f32s(&mut rng, rows * h, -0.5, 0.5);
+            let res = Tensor::from_f32(&ctx, &residual, &[rows, h])?;
+            let mut logits = f32s(&mut rng, rows * experts, -4.0, -2.0);
+            for (r, row) in logits.chunks_exact_mut(experts).enumerate() {
+                row[r * stride..r * stride + k]
+                    .copy_from_slice(&f32s(&mut rng, k, 0.0, 3.0));
+            }
+            let logits = Tensor::from_f32(&ctx, &logits, &[rows, experts])?;
+            let ids = Tensor::zeros(&ctx, &[n], DType::U32)?;
+            let probs = Tensor::zeros(&ctx, &[n], DType::F32)?;
+            let sorted = Tensor::zeros(&ctx, &[n], DType::U32)?;
+            let tiles = Tensor::zeros(&ctx, &[n, 4], DType::U32)?;
+            let count = Tensor::zeros(&ctx, &[12], DType::U32)?;
+            let packed = Tensor::zeros(&ctx, &[rows, h], DType::F32)?;
+            let pass = ctx.begin_concurrent()?;
+            router_bucket_ex(
+                &ctx,
+                &pass,
+                &logits,
+                None,
+                &ids,
+                &probs,
+                &sorted,
+                &tiles,
+                &count,
+                rows,
+                experts,
+                k,
+                8.0,
+                Some((ff.div_ceil(32), h.div_ceil(32))),
+            )?;
+            pass.memory_barrier_indirect()?;
+            let mut histories = Vec::new();
+            let mut refs = Vec::new();
+            for r in 0..rows {
+                let history = f32s(&mut rng, 3 * h, -0.5, 0.5);
+                histories.push(Tensor::from_f32(&ctx, &history, &[3, h])?);
+                let serial = Tensor::from_f32(&ctx, &history, &[3, h])?;
+                let out = Tensor::zeros(&ctx, &[h], DType::F32)?;
+                moe_down_sum_sconv4(
+                    &ctx,
+                    &pass,
+                    &x.view(r * k * ff, &[k, ff])?,
+                    &weights,
+                    &ids.view(r * k, &[k])?,
+                    &probs.view(r * k, &[k])?,
+                    scaled.then_some(&scale),
+                    &out,
+                    Some((&cw, &serial, &res.view(r * h, &[h])?)),
+                    1,
+                    k,
+                    h,
+                )?;
+                refs.push((history, serial, out));
+            }
+            let inputs: Vec<_> = histories.iter().collect();
+            moe_down_rows(
+                &ctx,
+                &pass,
+                &x,
+                &weights,
+                &ids,
+                &probs,
+                scaled.then_some(&scale),
+                false,
+                &packed,
+                Some((&cw, &inputs, &res)),
+                rows,
+                k,
+                h,
+            )?;
+            pass.commit_wait()?;
+            let ids = ids.to_u32()?;
+            let probs = probs.to_f32()?;
+            for (r, (mut history, serial, out)) in refs.into_iter().enumerate() {
+                let mut projection = vec![0.0f32; h];
+                for rk in r * k..(r + 1) * k {
+                    let e = ids[rk] as usize;
+                    let w = probs[rk] * if scaled { scales[e] } else { 1.0 };
+                    for (c, acc) in projection.iter_mut().enumerate() {
+                        let start = (e * h + c) * ff;
+                        *acc += w * cpu_w[start..start + ff]
+                            .iter()
+                            .zip(&acts[rk * ff..])
+                            .map(|(a, b)| a * b)
+                            .sum::<f32>();
+                    }
+                }
+                let mut cpu = cref::short_conv(
+                    &projection,
+                    &conv,
+                    None,
+                    &mut history,
+                    1,
+                    h,
+                    4,
+                    0,
+                );
+                for (v, skip) in cpu.iter_mut().zip(&residual[r * h..]) {
+                    *v += skip;
+                }
+                let actual = packed.view(r * h, &[h])?;
+                assert_close(&actual.to_f32()?, &cpu, 1e-4, 1e-4);
+                assert_close(&histories[r].to_f32()?, &history, 1e-4, 1e-4);
+                assert!(
+                    histories[r].raw_bytes() == serial.raw_bytes(),
+                    "history {rows}/{stride}/{r}"
+                );
+                assert!(
+                    actual.raw_bytes() == out.raw_bytes(),
+                    "output {rows}/{stride}/{r}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

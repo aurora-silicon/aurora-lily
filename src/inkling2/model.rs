@@ -1588,6 +1588,7 @@ impl Inkling2Model {
     ) -> Result<()> {
         let rows = layout.len();
         let sessions = matches!(layout, Layout::Sessions(_));
+        const { assert!(crate::engine::scheduling::DEFAULT_MAX_BATCH <= 4) };
         ensure!(
             rows >= 1 && rows <= sc.max_rows,
             "forward_rows {rows} > {}",
@@ -2982,11 +2983,20 @@ impl Inkling2Model {
             // Only consecutive tokens can use a single history. The
             // parallel prefill paths below always have just one owner.
             let slot_cache = &layout.state_at(0).slots[slot];
+            // A packed batch can reorder its rows between steps. Resolve both
+            // fused convolutions from the current session order on every pass.
+            let owners = if sessions { rows } else { 1 };
+            let histories = |select: fn(&SlotCache) -> &Tensor| {
+                let mut hs = [select(slot_cache); 4];
+                for (r, hist) in hs[..owners].iter_mut().enumerate().skip(1) {
+                    *hist = select(&layout.state_at(r).slots[slot]);
+                }
+                hs
+            };
             let attn_res =
                 if plan.block_save_idx.is_none() { Some(&sc.inp_sa) } else { None };
             #[cfg(target_os = "linux")]
-            let wo_sconv_fused = (!sessions || rows <= 4)
-                && !ane_wo_done
+            let wo_sconv_fused = !ane_wo_done
                 && !use_wo_bf16
                 && !parallel_sconv
                 && ik::wo_sconv4_bf16_supported(
@@ -3007,18 +3017,13 @@ impl Inkling2Model {
             if wo_sconv_fused {
                 #[cfg(target_os = "linux")]
                 {
-                    let mut histories = [&slot_cache.attn_hist; 4];
-                    let count = if sessions { rows } else { 1 };
-                    for (r, hist) in histories[..count].iter_mut().enumerate().skip(1) {
-                        *hist = &layout.state_at(r).slots[slot].attn_hist;
-                    }
                     ik::wo_sconv4_bf16_rows(
                         ctx,
                         cp,
                         &sc.attn_out,
                         &layer.wo,
                         &layer.attn_post_conv,
-                        &histories[..count],
+                        &histories(|c| &c.attn_hist)[..owners],
                         &sc.cur,
                         tr.map(|t| &t[2]),
                         attn_res,
@@ -3382,8 +3387,8 @@ impl Inkling2Model {
                 && ik::sgemm_moe_name(layer.gate_up_exps.ty).is_some()
                 && ik::sgemm_moe_name(layer.down_exps.ty).is_some();
             // NVFP4 tiles of up to four assignments use the same two-lane
-            // dot product as decode. Share only gate/up. Grouped down would
-            // combine the two lanes before weighting each expert.
+            // dot product as decode. Keep the decode down projection
+            // to weight each lane before merging it with its neighbour.
             let share_gate = sessions
                 && cfg!(target_os = "linux")
                 && rows <= 4
@@ -3553,26 +3558,25 @@ impl Inkling2Model {
                 }
                 cp.memory_barrier()?;
                 if fuse_decode_sconv4 {
-                    let k = self.cfg.n_expert_used;
-                    for run in layout.runs() {
-                        let cache = &run.state.slots[slot];
-                        let residual = run.packed(&sc.ffn_inp, h)?;
-                        ik::moe_down_sum_sconv4_ex(
-                            ctx,
-                            cp,
-                            &*run.packed(&sc.situ_out, k * self.cfg.ff_expert)?,
-                            &layer.down_exps,
-                            &*run.packed(exp_for_weights, k)?,
-                            &*run.packed(&sc.exp_w, k)?,
-                            dn_scale_arg,
-                            per_rk_scale,
-                            &*run.packed(&sc.cur, h)?,
-                            Some((&layer.ffn_post_conv, &cache.ffn_hist, &residual)),
-                            run.len,
-                            k,
-                            h,
-                        )?;
-                    }
+                    ik::moe_down_rows(
+                        ctx,
+                        cp,
+                        &sc.situ_out,
+                        &layer.down_exps,
+                        exp_for_weights,
+                        &sc.exp_w,
+                        dn_scale_arg,
+                        per_rk_scale,
+                        &sc.cur,
+                        Some((
+                            &layer.ffn_post_conv,
+                            &histories(|c| &c.ffn_hist)[..owners],
+                            &sc.ffn_inp,
+                        )),
+                        rows,
+                        self.cfg.n_expert_used,
+                        h,
+                    )?;
                     cp.memory_barrier()?;
                 } else {
                     ik::moe_down_sum_sconv4_ex(

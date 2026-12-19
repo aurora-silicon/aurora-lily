@@ -5141,9 +5141,49 @@ pub fn moe_down_sum_sconv4_ex(
     k_exp: usize,
     h: usize,
 ) -> Result<()> {
-    if sconv4.is_some() {
+    let histories;
+    let epilogue = if let Some((cw, hist, residual)) = sconv4 {
         ensure!(rows == 1, "moe_down_sum_sconv4 fused epilogue requires rows == 1");
-    }
+        histories = [hist];
+        Some((cw, &histories[..], residual))
+    } else {
+        None
+    };
+    moe_down_rows(
+        ctx,
+        pass,
+        situ_out,
+        w,
+        exp_ids,
+        exp_w,
+        exp_scale,
+        per_rk_scale,
+        out,
+        epilogue,
+        rows,
+        k_exp,
+        h,
+    )
+}
+
+/// Interleave sessions over the same output channels for weight locality.
+/// Every row in the fused epilogue must advance a distinct history once.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_down_rows(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    situ_out: &Tensor,
+    w: &QWeight,
+    exp_ids: &Tensor,
+    exp_w: &Tensor,
+    exp_scale: Option<&Tensor>,
+    per_rk_scale: bool,
+    out: &Tensor,
+    sconv4: Option<(&Tensor, &[&Tensor], &Tensor)>,
+    rows: usize,
+    k_exp: usize,
+    h: usize,
+) -> Result<()> {
     let p = ctx.pipeline(moe_down_sum_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
     let (gx, tg) = if w.ty == GgmlType::Nvfp4 && k_exp == 8 {
         (h.div_ceil(4), 64)
@@ -5157,9 +5197,15 @@ pub fn moe_down_sum_sconv4_ex(
         (true, false) => 1,
         (true, true) => 2,
     };
-    let (conv_w, hist, residual, has_sconv4) = match sconv4 {
-        Some((cw, hi, res)) => (cw, hi, res, 1usize),
-        None => (out, out, out, 0usize),
+    let mut histories = [out.binding(); 4];
+    let (conv_w, residual) = if let Some((cw, hs, res)) = sconv4 {
+        ensure!(hs.len() == rows && (1..=4).contains(&rows), "invalid down histories");
+        for (slot, hist) in histories.iter_mut().zip(hs) {
+            *slot = hist.binding();
+        }
+        (cw, res)
+    } else {
+        (out, out)
     };
     pass.dispatch_at(
         &p,
@@ -5171,8 +5217,11 @@ pub fn moe_down_sum_sconv4_ex(
             exp_scale.unwrap_or(situ_out).binding(),
             out.binding(),
             conv_w.binding(),
-            hist.binding(),
             residual.binding(),
+            histories[0],
+            histories[1],
+            histories[2],
+            histories[3],
         ],
         &[
             &u32_bytes(h),
@@ -5180,12 +5229,9 @@ pub fn moe_down_sum_sconv4_ex(
             &u32_bytes(w.row_bytes),
             &u32_bytes(k_exp),
             &u32_bytes(scale_mode),
-            &u32_bytes(has_sconv4),
+            &u32_bytes(usize::from(sconv4.is_some())),
         ],
-        Grid::Threadgroups {
-            groups: (gx, rows, 1),
-            threadgroup: (tg, 1, 1),
-        },
+        Grid::Threadgroups { groups: (rows, gx, 1), threadgroup: (tg, 1, 1) },
     )
 }
 
