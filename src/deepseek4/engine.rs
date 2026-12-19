@@ -1,5 +1,5 @@
 //! DeepSeek V4 Flash schedules DSpark blocks when the support file is loaded.
-//! Resident base loads batch decode rows with one sampler per session.
+//! Resident base loads batch decode and verification runs with one sampler per session.
 
 use std::path::Path;
 
@@ -11,8 +11,8 @@ use super::model::{
 };
 use crate::engine::cache::{Ring, clone_tensor, host_copy};
 use crate::engine::{
-    BatchRow, PrefixVisitor, RowsInFlight, RowsStepTiming, Segment, checkpoint,
-    prefill, rows, scheduling,
+    BatchRow, PrefixVisitor, RowsInFlight, RowsStepTiming, Segment, VerifyBlock,
+    checkpoint, prefill, rows, scheduling,
 };
 use crate::engine::{
     CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi,
@@ -544,7 +544,11 @@ impl rows::DeviceGraph for Ds4Model {
             sc,
             ids,
             0..self.cfg.n_layer,
-            Enc { logits: Logits::All, defer: false, capture: false },
+            Enc {
+                logits: Logits::All,
+                defer: matches!(layout, rows::Layout::Blocks(_)),
+                capture: false,
+            },
         )?;
         Ok(pass)
     }
@@ -558,6 +562,45 @@ impl crate::engine::Scheduling for Ds4Model {
         } else {
             self.verify_max_rows.min(scheduling::DEFAULT_MAX_BATCH)
         }
+    }
+
+    fn max_verify_batch_rows(&self, sc: &Scratch) -> usize {
+        // The wide indexer splits a single sequence from row zero.
+        // Keep each packed batch within the exact, run-relative path.
+        if self.max_batch_rows() == 0 {
+            0
+        } else {
+            sc.verify_rows().min(super::model::EXACT_ROWS)
+        }
+    }
+
+    fn verify_batch(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Scratch,
+        blocks: &mut [VerifyBlock<'_, Self::State>],
+    ) -> Result<Vec<u32>> {
+        ensure!(
+            blocks.iter().all(|b| b.row.state.spec.is_none()),
+            "a verify pass is already pending"
+        );
+        rows::verify(self, ctx, sc, blocks)
+    }
+
+    fn finish_verify_block(
+        &self,
+        ctx: &MetalContext,
+        sc: &mut Scratch,
+        block: &mut VerifyBlock<'_, Self::State>,
+        offset: usize,
+        draws: &[u32],
+        kept: usize,
+    ) -> Result<()> {
+        let pos0 = block.row.state.pos;
+        rows::finish_block(sc, block, draws, kept)?;
+        // Compressed caches append by position. The raw and compressor
+        // rings cannot overwrite history until the accepted prefix is known.
+        self.commit_rows(ctx, block.row.state, sc, pos0, offset, kept)
     }
 
     rows::device_batch!();
@@ -739,7 +782,7 @@ impl crate::engine::Speculation for Ds4Model {
             .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
         let kept = crate::spec_control::kept_rows(accepted, rows)?;
         if rows > 1 {
-            self.commit_rows(ctx, state, scratch, pos0, kept)?;
+            self.commit_rows(ctx, state, scratch, pos0, 0, kept)?;
         } else if let Some(ds) = state.ds.as_mut() {
             ds.note(pos0, 1);
         }

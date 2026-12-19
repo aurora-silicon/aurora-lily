@@ -3,7 +3,7 @@ use crate::deepseek4::model::{
     EXACT_ROWS, Logits, WIDE_VERIFY_MIN_RAM, WIDE_VERIFY_ROWS, verify_rows_for,
     wide_verify_ok,
 };
-use crate::engine::Speculation;
+use crate::engine::{Scheduling, Speculation};
 use crate::kernels::deepseek4 as d;
 
 #[test]
@@ -218,6 +218,57 @@ fn partial_commits_match_plain_steps() {
                 2e-2,
                 &case,
             );
+            if kept == 2 {
+                // Fill all eight rows. One request rejects its second
+                // input, the other keeps a prefix across the ring wrap.
+                // The longer run also crosses into sparse selection at
+                // n=2046, with its queries displaced by two packed rows.
+                let mut peer = fork(&m, &ctx, &base, &snap);
+                let mut packed = fork(&m, &ctx, &base, &snap);
+                let draw = Draw { params: &greedy, step: 1 };
+                let miss = [(toks[1] + 1) % cfg.vocab as u32];
+                let mut blocks = [
+                    VerifyBlock {
+                        row: BatchRow {
+                            state: &mut peer,
+                            token: toks[0],
+                            slot: 1,
+                            draw,
+                        },
+                        drafts: &miss,
+                    },
+                    VerifyBlock {
+                        row: BatchRow {
+                            state: &mut packed,
+                            token: toks[0],
+                            slot: 0,
+                            draw,
+                        },
+                        drafts: &drafts,
+                    },
+                ];
+                let draws = m.verify_batch(&ctx, &mut sc, &mut blocks).unwrap();
+                m.finish_verify_block(&ctx, &mut sc, &mut blocks[0], 0, &draws[..2], 1)
+                    .unwrap();
+                m.finish_verify_block(
+                    &ctx,
+                    &mut sc,
+                    &mut blocks[1],
+                    2,
+                    &draws[2..],
+                    kept + 1,
+                )
+                .unwrap();
+                compare_states(&cfg, &mut base, &mut peer, n + 1..n + 2, 2e-2, "peer");
+                compare_states(
+                    &cfg,
+                    &mut plain,
+                    &mut packed,
+                    n + kept + 1..n + 6,
+                    2e-2,
+                    "packed",
+                );
+            }
             let next = toks[kept + 1];
             m.forward(&ctx, &mut plain, &sc, &[next], Logits::Last).unwrap();
             let want = last_logits(&sc);
@@ -279,7 +330,11 @@ fn deepseek4_batch_matches_serial() -> Result<()> {
     // The first session crosses into sparse selection at width four.
     // A second is already sparse. A third finishes a pool at position 127.
     let first_sparse = 4 * (super::super::model::TOP_K + 1) - 1;
-    rows::tests::compare(&ctx, &model, [first_sparse - 65, first_sparse, 32, 0], |sc| {
-        &sc.sampler
-    })
+    rows::tests::compare(
+        &ctx,
+        &model,
+        [first_sparse - 65, first_sparse, 32, 0],
+        |sc| &sc.sampler,
+    )?;
+    rows::tests::compare_blocks(&ctx, &model, |sc| &sc.sampler)
 }
