@@ -1961,6 +1961,36 @@ drops the saved continuation before feeding it. The next speculative turn
 starts from the live caches and the updated token history. This also applies
 to steps taken between chunks of another request's prompt.
 
+On 2026-12-19, Qwen3.5-4B Q4_K with one native MTP draft on an M4
+Air (Linux Vulkan, AC power, `4622ad6`) gave these median aggregate
+completion tokens/s over HTTP. Each of three rounds rotated the order
+of all three modes. Each mode started a fresh server, warmed up with a
+15-token completion, then ran two and four simultaneous greedy requests
+on synthetic Python prompts. The timer includes prefill and queueing.
+
+| Clients | Completion lengths | Serial | Automatic | Shared steps during overlap |
+| --- | --- | ---: | ---: | ---: |
+| 2 | 80, 96 | 29.9 | 40.5 | 43.4 |
+| 4 | 49, 57, 65, 83 | 29.6 | 43.1 | 42.6 |
+
+All greedy text matched across modes. The automatic scheduler tried one
+speculative turn per client before choosing shared steps. These short
+requests left little time to amortize that probe. With two clients,
+`LILY_BATCH_SPEC=0` was faster in all three rounds. Four-client results
+varied from 37.8 to 43.3 in automatic mode and 42.5 to 48.8 with shared
+steps, too noisy to rank the two. A separate sampled run checked that
+four requests completed and both paths ran.
+
+On the same revision, the M5 Max Vulkan tests compared serial and
+batched logits, sampled draws, penalties, assistant caches and resumed
+proposals. Qwen3.5-4B passed with DFlash2 alone and with native MTP
+fallback. A single HTTP comparison also matched greedy text at two and
+four clients. Glimmer passed the engine comparison across both ring
+wraps using generated weights with the published 52-layer target and
+five-layer assistant layouts. That checks the execution paths only.
+Glimmer quality and throughput with published weights remain unmeasured
+for concurrent assisted requests.
+
 Gemma 4 and Inkling 2 split runs at their ring write limits. The packed
 offset selects activation rows. The offset within the run advances the
 position in that session. Gemma attends to the correct KV source layer
