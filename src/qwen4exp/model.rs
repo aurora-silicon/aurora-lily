@@ -11010,6 +11010,11 @@ impl crate::engine::Scheduling for Qwen4ExpModel {
 impl crate::engine::Speculation for Qwen4ExpModel {
     #[cfg(target_os = "linux")]
     fn calibration_head(&mut self) -> Option<&mut crate::dflash2::DFlash2Weights> {
+        // If even a two-proposal step cannot be trimmed, a measured
+        // marginal cost cannot affect the verification width.
+        if !self.draft_gated_for(2, true) {
+            return None;
+        }
         self.weights.dflash2.as_deref_mut()
     }
 

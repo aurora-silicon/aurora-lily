@@ -1455,7 +1455,7 @@ impl LanguageModel for Inkling2Model {
             let pack = crate::dflash2::resolve_dflash2_pack(
                 model.memory_limit.is_some() && !ctx.matrix_units(),
             );
-            let df = crate::dflash2::DFlash2Weights::load_with_pack(
+            let mut df = crate::dflash2::DFlash2Weights::load_with_pack(
                 ctx,
                 df_dir,
                 &model.cfg,
@@ -1477,6 +1477,7 @@ impl LanguageModel for Inkling2Model {
                     dp.display(),
                     d.bytes as f64 / 1e9
                 );
+                df.hybrid_path = Some(dp);
                 model.dspark = Some(d);
             }
             let hybrid_note = if model.dspark.is_some() {

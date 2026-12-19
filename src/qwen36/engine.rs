@@ -1419,13 +1419,14 @@ impl LanguageModel for Qwen36Model {
             let pack = crate::dflash2::resolve_dflash2_pack(
                 model.memory_limit.is_some() && !ctx.matrix_units(),
             );
-            let df = crate::dflash2::DFlash2Weights::load_with_pack(
+            let mut df = crate::dflash2::DFlash2Weights::load_with_pack(
                 ctx, df_dir, &model.cfg, pack,
             )?;
             let load_hybrid_mtp =
                 model.memory_limit.is_none() && crate::dflash2::dflash2_hybrid_env();
             if load_hybrid_mtp && let Some(p) = model.find_mtp(path)? {
                 model.load_mtp(ctx, &p)?;
+                df.hybrid_path = Some(p.clone());
                 eprintln!("{arch}: MTP head from {} (hybrid fallback)", p.display());
             } else if std::env::var_os("LILY_NO_DRAFT_HEAD").is_none_or(|v| v == "0") {
                 let _ = model.build_draft_head(ctx);

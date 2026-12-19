@@ -2506,17 +2506,20 @@ fn f16_mid_saturates_and_keeps_the_f32_mid() {
 
 /// Adjacent sessions share a combine only when their chunk counts agree.
 /// Check group boundaries, the local ring wrap and packed int8 offsets.
+#[cfg(target_os = "linux")]
 #[test]
 fn grouped_gemma_attention_matches_serial() -> Result<()> {
     grouped_gemma_attention(false)
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "timing only"]
 fn grouped_gemma_attention_timing() -> Result<()> {
     grouped_gemma_attention(true)
 }
 
+#[cfg(target_os = "linux")]
 fn grouped_gemma_attention(timing: bool) -> Result<()> {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(5245);

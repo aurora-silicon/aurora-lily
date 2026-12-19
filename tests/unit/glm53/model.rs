@@ -1313,6 +1313,7 @@ fn fork_uses_checkpoint_rings_and_keeps_the_hybrid_validity_flag() {
 
 /// Exercise both sides of the last dense token, two different pool
 /// capacities and a short row that needs no chunk reduction.
+#[cfg(target_os = "linux")]
 #[test]
 fn grouped_dsa_matches_serial_across_sparse_boundary() -> Result<()> {
     dsa_sessions(false)
@@ -1320,12 +1321,14 @@ fn grouped_dsa_matches_serial_across_sparse_boundary() -> Result<()> {
 
 /// Compare identical dispatches grouped by dependency level and grouped
 /// by session. Timings include the pass submission and wait, after encode.
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "timing only"]
 fn grouped_dsa_timing() -> Result<()> {
     dsa_sessions(true)
 }
 
+#[cfg(target_os = "linux")]
 fn dsa_sessions(timing: bool) -> Result<()> {
     use rand::{Rng, SeedableRng, rngs::StdRng};
     let ctx = MetalContext::new()?;
@@ -1405,6 +1408,10 @@ fn dsa_sessions(timing: bool) -> Result<()> {
     assert_eq!(packed.sel_count.to_u32()?, [2048, 0, 0, 2051]);
     for t in outputs.into_iter().chain([&packed.scores, &packed.partial]) {
         t.zero_fill();
+    }
+    // Reusing serial indexer results would hide a missing score pass.
+    for st in &states {
+        st.pool_scores.zero_fill();
     }
     run(true, 1)?;
     for (i, (t, bytes)) in outputs.iter().zip(expected).enumerate() {

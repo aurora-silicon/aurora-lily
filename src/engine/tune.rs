@@ -29,7 +29,7 @@ impl Cache {
         let dir = env::var_os("LILY_CALIBRATION_DIR").filter(|p| !p.is_empty())?;
         if ctx.profiling()
             || opts.memory_limit.is_some()
-            || ["LILY_VK_SHADER_DIR", "LILY_VK_TRACE", "LILY_ABLATE"]
+            || ["LILY_VK_SHADER_DIR", "LILY_VK_TRACE", "LILY_ABLATE", "LILY_PROFILE"]
                 .iter()
                 .any(|k| env::var_os(k).is_some())
         {
@@ -151,16 +151,23 @@ impl Cache {
     }
 
     pub fn model<M: LanguageModel>(&self, ctx: &MetalContext, m: &mut M) -> Result<()> {
-        if m.uses_single_session_expert_plan() {
+        // Streamed expert usage can persist on drop. Synthetic requests
+        // must never contribute to real-world placement decisions.
+        if m.uses_single_session_expert_plan() || m.expert_cache_slots().is_some() {
             return Ok(());
         }
         let width = m.max_drafts().min(5);
         if width >= 2
-            && m.calibration_head().is_some()
             && crate::dflash2::draft_gate_env()
             && m.max_position_embeddings() >= 32
+            && let Some(head) = m.calibration_head()
         {
-            let key = format!("verify-{width}");
+            let hybrid = head
+                .hybrid_path
+                .as_deref()
+                .map(checkpoint::file_generation)
+                .transpose()?;
+            let key = checkpoint::tag("verify", &self.key, (width, hybrid));
             let pairs = self.paired(&key, || verify(ctx, m, width))?;
             if let Some(cost) = pairs.cost(width)
                 && let Some(head) = m.calibration_head()
@@ -172,15 +179,17 @@ impl Cache {
                 head.verify_cost = Some(cost);
             }
         }
-        if let Some((min, rows)) = m.ane_window()
+        if let Some((min, rows, driver)) = m.ane_window()
             && env::var_os("LILY_ANE_PREFILL_MIN_ROWS").is_none()
             && rows <= m.max_position_embeddings()
         {
-            let tag = checkpoint::tag("ane", &self.key, m.persistence_format());
+            let tag =
+                checkpoint::tag("ane", &self.key, (driver, m.persistence_format()));
             let selected = ane_cutoff(min, rows, |n| {
                 Ok(self.paired(&format!("{tag}-{n}"), || prefill(ctx, m, n))?.faster())
             })?;
-            m.set_ane_min_rows(selected);
+            m.set_ane_min_rows(min);
+            m.finish_ane_calibration(selected);
             eprintln!("calibration: ANE minimum {selected} rows (default {min})");
         }
         Ok(())

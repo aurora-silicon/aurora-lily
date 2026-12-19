@@ -1419,7 +1419,8 @@ built-in shader bundle match. The cache contains timings and shape
 metadata only. Delete the files to measure again. A malformed cache entry
 is measured again and a failed cache write is reported. Explicit memory
 limits, external shaders, tracing, profiling and ablation skip startup
-calibration.
+calibration. Expert caches skip the model probes to keep synthetic traffic
+out of saved expert usage.
 
 - **Kernel selection.** On GPUs using the ordinary Q5_K decoder, the
   first eight distinct eligible two-dimensional GGUF shapes up to 64 MiB
@@ -1431,14 +1432,16 @@ calibration.
   synthetic prefix and a rollback after each step. The median ratio sets
   the relative marginal cost. An unstable ratio keeps the model default.
   This is a short-context estimate. Changing the proposal count can change
-  a seeded sampled stream.
+  a seeded sampled stream. Hybrid measurements include the selected MTP
+  or DSpark file generation in their cache key.
 - **Nano prefill.** With ANE already loaded, compare GPU and ANE on the
   same synthetic prompt at the current threshold. A clear win can try
   half that length (at least 32 rows). A loss tests the full chunk and
-  can turn off offload. Require five wins in six pairs and a median ratio
+  can release the ANE programs and their buffers. Require five wins in six pairs and a median ratio
   outside 0.95–1.05. Ties keep the existing threshold. A new threshold
   gets a separate disk-cache tag because rounding can change routing.
-  Set `LILY_ANE_PREFILL_MIN_ROWS` to keep an explicit threshold.
+  The timing key also includes the ANE chip, driver version, ABI and
+  capabilities. Set `LILY_ANE_PREFILL_MIN_ROWS` to keep an explicit threshold.
 
 ## Offline Vulkan GEMV calibration
 

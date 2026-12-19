@@ -277,12 +277,6 @@ impl crate::engine::MemoryPolicy for Nano {
 
 impl crate::engine::Persistence for Nano {
     fn persistence_format(&self) -> Option<String> {
-        // The tuned cutoff can change rounding and therefore expert routing.
-        if let Some(a) = &self.ane
-            && a.min_rows != a.default_min_rows
-        {
-            return Some(format!("{}-min-{}", self.format, a.min_rows));
-        }
         Some(self.format.clone())
     }
 
@@ -303,12 +297,29 @@ impl crate::engine::Persistence for Nano {
 }
 
 impl crate::engine::Prefill for Nano {
-    fn ane_window(&self) -> Option<(usize, usize)> {
-        self.ane.as_ref().map(|a| (a.min_rows, self.prefill_rows))
+    fn ane_window(&self) -> Option<(usize, usize, &str)> {
+        self.ane
+            .as_ref()
+            .map(|a| (a.min_rows, self.prefill_rows, a.driver_key.as_str()))
     }
     fn set_ane_min_rows(&mut self, rows: usize) {
         if let Some(a) = &mut self.ane {
             a.min_rows = rows;
+        }
+    }
+
+    fn finish_ane_calibration(&mut self, rows: usize) {
+        // Probe overrides are restored before this call. Changing the final
+        // cutoff can change rounding and therefore expert routing.
+        if let Some(a) = &mut self.ane
+            && a.min_rows != rows
+        {
+            self.format.push_str(&format!("-min-{rows}"));
+            if rows > self.prefill_rows {
+                self.ane = None;
+            } else {
+                a.min_rows = rows;
+            }
         }
     }
 

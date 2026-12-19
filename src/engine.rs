@@ -37,6 +37,8 @@ pub fn load_for_inference<M: LanguageModel>(
 ) -> Result<M> {
     #[cfg(target_os = "linux")]
     if let Some(cache) = tune::Cache::open(ctx, dir, options) {
+        // The kernel probe also reads weights, before M::load takes the lock.
+        crate::instance::acquire()?;
         cache.kernels(ctx, dir)?;
         let mut model = M::load(ctx, dir, options)?;
         cache.model(ctx, &mut model)?;
@@ -1002,11 +1004,18 @@ pub trait Prefill: ModelState {
     /// Report the crossover and compiled width only when both paths can
     /// run the same prefill. Setting the crossover above the width forces GPU.
     #[cfg(target_os = "linux")]
-    fn ane_window(&self) -> Option<(usize, usize)> {
+    fn ane_window(&self) -> Option<(usize, usize, &str)> {
         None
     }
     #[cfg(target_os = "linux")]
     fn set_ane_min_rows(&mut self, _rows: usize) {}
+
+    /// Probes temporarily switch offload off. Only the final decision
+    /// permits releasing the programs and their shared GPU allocations.
+    #[cfg(target_os = "linux")]
+    fn finish_ane_calibration(&mut self, rows: usize) {
+        self.set_ane_min_rows(rows);
+    }
 
     /// The vision tower's fate at load; `None` for architectures whose
     /// checkpoints lily reads text-only.

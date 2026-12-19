@@ -2376,6 +2376,7 @@ fn chunked_gemv_preserves_grouped_inputs_and_padded_outputs() {
 /// Qwen's mixed recurrent projections need separate Q4_K and Q8_0 decoders.
 /// Interleave five matching weights with three others to force a second
 /// dispatch, and cross both the row and the GEMM boundaries.
+#[cfg(target_os = "linux")]
 #[test]
 fn mixed_projection_groups_match_cpu_and_single_dispatches() -> Result<()> {
     use crate::kernels::projection::{ProjectionRows, compatible_groups};
