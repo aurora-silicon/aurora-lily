@@ -60,6 +60,9 @@ turn and end of text stop generation. Raw completions keep the wire format.
   decode up to four requests in one GPU pass. Each request keeps its own
   position, rings, global cache and sampler. Set `--max-batch 1` for
   serial service.
+* Shared verification packs predictions from several requests into one
+  target pass. When the attention split would change the order of sums,
+  the rows run attention separately while keeping projections together.
 * With DFlash2 the [scheduler](server.md#batching) compares shared GPU
   steps with speculative turns. Shared steps project the packed residuals
   together and update each request's assistant rings at its own position.

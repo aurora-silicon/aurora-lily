@@ -56,6 +56,9 @@ recurrent state.
 For concurrent text generation, use `--mtp-drafts 0` on a resident load
 without a memory limit. Up to four requests can decode in one GPU pass.
 Each session owns its recurrent state, attention history and sampler.
+Set `LILY_BATCH_VERIFY=copy` with that flag to check one suffix prediction
+per request when replay state fits in unused scratch. Narrow loads
+without that space retain one-token steps.
 Streaming experts, loading the MTP head or setting `--max-batch 1` keeps
 service serial. See [batching](server.md#batching) for admission limits.
 
@@ -322,7 +325,7 @@ match Lily can skip the neural pass. This works for greedy and sampled
 requests. A copied token has proposal probability one, so the same
 rejection sampler can check it against the target.
 
-- `--mtp-drafts 0` turns off speculation. A positive value caps the neural
+- `--mtp-drafts 0` turns off solo speculation. A positive value caps the neural
   chain at up to three. Exact suffix copies have a separate limit.
 - `LILY_ADAPTIVE_DEPTH=0` fixes the requested neural depth (default two).
   Confidence trimming still applies after the full chain runs.

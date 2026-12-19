@@ -357,8 +357,8 @@ one at a time and can yield to ongoing decodes between chunks. Extra
 requests wait in the queue (`--queue`), with HTTP 503 when it fills.
 
 Qwen4 can decode up to four requests in one GPU pass. Fully resident
-Qwen3.5/3.6 and Muse Glimmer 1.5 can also share GPU passes with or without
-a drafter. Gemma 4, Inkling 2, GLM 5.3 Flash, DeepSeek V4 Flash and
+Qwen3.5/3.6, Gemma 4 and Muse Glimmer 1.5 can also share GPU passes with
+or without a drafter. Inkling 2, GLM 5.3 Flash, DeepSeek V4 Flash and
 Mistral 5 Nano can share passes on resident loads without a drafter.
 An explicit or automatic memory limit that fits just one session keeps
 the load serial. The Qwen4 expert-cache plan rejects an explicit
@@ -370,9 +370,28 @@ shared steps, then one speculative turn per request, targeting 12 tokens
 each. It chooses turns when their measured throughput exceeds that of
 shared steps by more than 3%. It checks again after about 256 more tokens
 across the requests and starts a fresh comparison when the group changes.
-Set `LILY_BATCH_SPEC=0` to keep concurrent requests on shared steps. A
-lone request still speculates. Use `--mtp-drafts 0` to disable drafting
-altogether.
+
+Qwen3.5/3.6, Gemma 4, Glimmer, DeepSeek V4 Flash and Mistral 5 Nano
+can use spare rows in a shared step to check predictions for several
+requests together. By default Lily looks for a repeated sequence of at
+least 12 tokens in each request's own history and reuses proposals left
+over from speculative turns. This helps most on repetitive output.
+When there are no predictions or no room, each request takes one
+ordinary step. Short prompts and unrelated prose may see no gain.
+
+* `LILY_BATCH_VERIFY=0` disables shared verification. The scheduler
+  can still compare plain shared steps with speculative turns.
+* `--mtp-drafts 0` disables drafting. To keep the assistant unloaded
+  and allow suffix copies during overlap, set `LILY_BATCH_VERIFY=copy`
+  with that flag. This works on resident DeepSeek and Nano base loads.
+  `LILY_CONTEXT_COPY=0` disables suffix copies in every mode.
+* `LILY_BATCH_VERIFY=neural` is experimental. Where shared verification
+  is available, it replaces the turn comparison with shared steps and
+  can run the drafter separately for each request lacking predictions.
+  The extra GPU work can cost more than it saves.
+* `LILY_BATCH_SPEC=0` keeps overlapping requests on plain shared
+  steps, disabling both shared verification and speculative turns.
+  A lone request can still speculate.
 
 Each request keeps its own sampler and cache. Qwen3.5/3.6 and Glimmer
 finish the current verifier step before yielding a speculative turn
@@ -382,6 +401,8 @@ steps, including those between prefill chunks, advance each drafter's
 context and discard outdated proposals. Switching modes can change the
 tokens drawn for a given seed. Check `timings.batch.max_rows` and
 `batched_tokens` for shared steps. `solo_tokens` includes speculative turns.
+The draft and acceptance counts include suffix copies checked in a batch,
+even on a load without an assistant.
 
 When the same requests continue together, Lily can queue one more GPU
 step before reading the current draws. The scheduler pauses this overlap

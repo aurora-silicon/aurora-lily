@@ -142,6 +142,9 @@ prompt 73, English prose 45, raw Italian 53, against 41 to 44 plain.
 
 A resident load with `--mtp-drafts 0` and no memory limit can decode up to
 four requests together. Each request keeps its own cache and sampler.
+Set `LILY_BATCH_VERIFY=copy` with that flag to use spare rows to check
+suffix predictions together. Each request commits its own accepted
+prefix to the compression rings.
 Use `--max-batch 1` for serial service. Loads with DSpark or a
 memory limit serve one request at a time. See [batching](server.md#batching).
 
