@@ -112,6 +112,18 @@ impl From<&crate::inkling2::Config> for DFlash2TargetInfo {
     }
 }
 
+/// Keep the reduction order identical for host- and GPU-selected anchors.
+pub(crate) fn attention_chunks(pos: usize) -> usize {
+    use crate::kernels::dflash2::ATTN_SPLIT_CHUNKS;
+    if pos < 256 {
+        1
+    } else if pos < 1024 {
+        8.min(ATTN_SPLIT_CHUNKS)
+    } else {
+        ATTN_SPLIT_CHUNKS
+    }
+}
+
 /// Maximum DFlash2 block size supported (`anchor + up to 15 proposals`).
 pub const MAX_BLOCK_SIZE: usize = 16;
 
@@ -1735,13 +1747,7 @@ impl DFlash2Weights {
             let layer_ring = state.layer_ring_slots[l];
             let layer_window = cfg.layer_sliding_window[l]
                 .unwrap_or_else(|| layer_ring.saturating_sub(cfg.block_size));
-            let chunks = if base_pos.max < 256 {
-                1
-            } else if base_pos.max < 1024 {
-                8.min(kd::ATTN_SPLIT_CHUNKS)
-            } else {
-                kd::ATTN_SPLIT_CHUNKS
-            };
+            let chunks = attention_chunks(base_pos.max);
             kd::attn_bf16(
                 ctx,
                 pass,
