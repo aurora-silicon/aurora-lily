@@ -2373,6 +2373,63 @@ fn chunked_gemv_preserves_grouped_inputs_and_padded_outputs() {
     assert_eq!(y.raw_bytes(), reference.raw_bytes());
 }
 
+/// Qwen's mixed recurrent projections need separate Q4_K and Q8_0 decoders.
+/// Interleave five matching weights with three others to force a second
+/// dispatch, and cross both the row and the GEMM boundaries.
+#[test]
+fn mixed_projection_groups_match_cpu_and_single_dispatches() -> Result<()> {
+    use crate::kernels::projection::{ProjectionRows, compatible_groups};
+    use GgmlType::{Q4K, Q8_0};
+
+    let ctx = ctx();
+    let cols = 2048;
+    let mut rng = StdRng::seed_from_u64(10294);
+    let mut weights = Vec::new();
+    for (i, ty) in [Q4K, Q8_0, Q4K, Q4K, Q8_0, Q4K, Q4K, Q8_0].into_iter().enumerate() {
+        let rows = 8 * (i + 1);
+        let raw = random_blocks(&mut rng, ty, rows * cols);
+        let w = QWeight::from_bytes(&ctx, &raw, ty, cols, rows)?;
+        weights.push((w, mat(ty, &raw, rows, cols)));
+    }
+    for m in [1, 4, 5, 8, 9, 16, 17] {
+        let x = f32s(&mut rng, m * cols, -1.0, 1.0);
+        let tx = tensor(&ctx, &x);
+        let xb = Tensor::zeros(&ctx, &[m * cols], DType::BF16)?;
+        let outputs =
+            || weights.iter().map(|(w, _)| zeros(&ctx, m * w.rows)).collect::<Vec<_>>();
+        let (ys, singles) = (outputs(), outputs());
+        let sets: Vec<_> = weights.iter().map(|(w, _)| w).zip(&ys).collect();
+        let mut groups = Vec::new();
+        compatible_groups(&sets, |group| {
+            groups.push(group.iter().map(|(w, _)| w.rows).collect::<Vec<_>>());
+            Ok(())
+        })?;
+        assert_eq!(groups, [vec![8, 24, 32, 48, 56], vec![16, 40, 64]]);
+        let plan = ProjectionRows { len: m, gemv_limit: 16 };
+        let pass = ctx.begin()?;
+        let prepared = plan.prepare(&ctx, &pass, &tx, cols, &xb)?;
+        assert_eq!(prepared.is_some(), m > 16 && ctx.matrix_units());
+        plan.project(&ctx, &pass, &sets, &tx, prepared, GemvMode::Standard)?;
+        for ((w, _), y) in weights.iter().zip(&singles) {
+            if m <= 16 {
+                GemvMode::Standard.sets_chunked(&ctx, &pass, &[(w, y)], &tx, m)?;
+            } else {
+                gemm(&ctx, &pass, w, &tx, y, m)?;
+            }
+        }
+        pass.commit_wait()?;
+        for (((w, cpu), y), single) in weights.iter().zip(&ys).zip(&singles) {
+            assert_eq!(y.raw_bytes(), single.raw_bytes(), "{:?} m={m}", w.ty);
+            if m <= 16 {
+                let reference: Vec<_> =
+                    x.chunks_exact(cols).flat_map(|row| cpu.mv(row)).collect();
+                assert_close(&y.to_f32()?, &reference, 1e-4, 1e-4);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn gemv_sets_match_single_gemvs() {
     let ctx = ctx();

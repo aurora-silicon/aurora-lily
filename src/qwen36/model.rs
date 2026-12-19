@@ -2580,8 +2580,14 @@ impl Qwen36Model {
                 });
             }
         }
-        ProjectionRows { len: m, gemv_limit: verify_rows }
-            .project(ctx, pass, sets, x, xb)
+        ProjectionRows { len: m, gemv_limit: verify_rows }.project(
+            ctx,
+            pass,
+            sets,
+            x,
+            xb,
+            g::GemvMode::Standard,
+        )
     }
 
     /// For a prompt run on matrix units: `x`'s `m` rows of `width` rounded
@@ -3024,7 +3030,7 @@ impl Qwen36Model {
         }
     }
 
-    /// The dense MLP (`qwen35`): gate and up in one dispatch, SwiGLU, down,
+    /// The dense MLP (`qwen35`): gate and up (fused when compatible), SwiGLU, down,
     /// the residual (with `next_norm`, also the next block's input norm).
     /// The shared expert's path of [`Self::moe`] without its gate.
     #[allow(clippy::too_many_arguments)]

@@ -15,7 +15,7 @@ use rayon::prelude::*;
 
 use crate::embeddinggemma2::media::{VisionInput, decode_image_rgb};
 use crate::gguf::{GgmlType, Gguf, Mapped, Value};
-use crate::kernels::glm53::QWeight;
+use crate::kernels::glm53::{GemvMode, QWeight};
 use crate::kernels::projection::ProjectionRows;
 use crate::kernels::{f32_bytes, u32_bytes};
 use crate::metal::{Buffer, ComputePass, Grid, MetalContext, MslVersion};
@@ -806,7 +806,7 @@ fn project_rows(
 ) -> Result<()> {
     let policy = ProjectionRows { len: rows, gemv_limit: 8 };
     let bf16 = policy.prepare(ctx, p, x, sets[0].0.cols, xb)?;
-    policy.project(ctx, p, sets, x, bf16)?;
+    policy.project(ctx, p, sets, x, bf16, GemvMode::Standard)?;
     p.memory_barrier()
 }
 

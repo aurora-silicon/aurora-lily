@@ -18,7 +18,7 @@ use crate::gguf::Gguf;
 use crate::gguf::Mapped;
 use crate::kernels::gemma4::{self as g4, AttnShape};
 use crate::kernels::glm53::{self as k, QWeight};
-use crate::kernels::projection::{gemv_chunks, row_chunks};
+use crate::kernels::projection::{ProjectionRows, gemv_chunks, row_chunks};
 use crate::kernels::sample::{SamplerScratch, SamplingParams};
 use crate::metal::{Buffer, ComputePass, MetalContext};
 use crate::tensor::{DType, Tensor};
@@ -1109,31 +1109,12 @@ impl Gemma4Model {
         m: usize,
         pre: bool,
     ) -> Result<()> {
-        if m > sc.verify_rows {
-            // The input once as bfloat for the weights the bfloat-input
-            // GEMM takes (the same products as the f32-input one, which
-            // rounds X in every column tile): UD-IQ2_M's 4K prompt
-            // 2115 -> 2378 tok/s, 2026-11-15.
-            let cols = sets[0].0.cols;
-            let bx = ctx.matrix_units()
-                && sets.iter().all(|(w, _)| w.cols == cols && k::gemm_bx_takes(w));
-            if bx {
-                k::to_bf16(ctx, pass, x, &sc.xb, m * cols)?;
-                pass.memory_barrier()?;
-            }
-            for &(w, y) in sets {
-                if bx {
-                    k::gemm_bx(ctx, pass, w, &sc.xb, y, m)?;
-                } else {
-                    k::gemm(ctx, pass, w, x, y, m)?;
-                }
-            }
-            return Ok(());
-        }
+        let policy = ProjectionRows { len: m, gemv_limit: sc.verify_rows };
         // Q5_K projections over int8 activations (chunked to GEMV_MAX_ROWS_WIDE = 8
         // per dispatch for wide verify passes so every row matches m = 1 bit-exact).
         let cols = sets[0].0.cols;
-        if self.q8x
+        if m <= sc.verify_rows
+            && self.q8x
             && cols.is_multiple_of(256)
             && cols >= 1024
             && cols <= sc.q8_width
@@ -1160,21 +1141,17 @@ impl Gemma4Model {
                 },
             );
         }
-        let mut left: Vec<(&QWeight, &Tensor)> = sets.to_vec();
-        while let Some(&(w0, _)) = left.first() {
-            let (same, rest): (Vec<_>, Vec<_>) = left.iter().partition(|(w, _)| {
-                w.ty == w0.ty && w.cols == w0.cols && w.row_bytes == w0.row_bytes
-            });
-            let limit = k::gemv_max_rows(w0.ty);
-            gemv_chunks(&same, x, m, limit, |outputs, xv, _, rows| {
-                for group in outputs.chunks(4) {
-                    k::gemv_sets(ctx, pass, group, xv, rows)?;
-                }
-                Ok(())
-            })?;
-            left = rest;
-        }
-        Ok(())
+        // Preserve the all-or-none prompt conversion. The bfloat-input
+        // GEMMs give the same products as rounding X in every column tile:
+        // UD-IQ2_M 4K prefill 2115 -> 2378 tok/s, 2026-11-15.
+        let xb = if m > sc.verify_rows
+            && sets.iter().all(|(w, _)| w.cols == cols && k::gemm_bx_takes(w))
+        {
+            policy.prepare(ctx, pass, x, cols, &sc.xb)?
+        } else {
+            None
+        };
+        policy.project(ctx, pass, sets, x, xb, k::GemvMode::Standard)
     }
 
     /// Feeds `tokens` (at most the scratch's rows) at the state's position,

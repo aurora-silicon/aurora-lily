@@ -406,9 +406,10 @@ instance lock before mapping weights (per account on Linux).
 ### Quantizing Qwen3.5 (16 GB)
 
 Start from bartowski's BF16 text GGUF (which includes the embedded MTP layer).
-Lily's fused recurrent projections need a common quantization type, so this
-recipe uses Q4_K for those projections and Q8_0 for the vocabulary matrices
-(use a separate directory for each model, with a recent `llama.cpp` build):
+Recurrent, attention and dense FFN projections can mix Q4_K and Q8_0.
+This recipe uses Q4_K throughout the recurrent projections so they share
+one decode dispatch, and Q8_0 for the vocabulary matrices. Use a separate
+directory for each model and a recent `llama.cpp` build.
 
 ```sh
 size=4B  # or 9B

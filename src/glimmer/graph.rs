@@ -58,41 +58,20 @@ impl ScratchApi for Scratch {
     }
 }
 
-/// GEMV shares one decoder across a dispatch, so gather matching weights
-/// even when a mixed checkpoint interleaves them. Prefill handles each
-/// weight independently and can reuse a single conversion of the input.
-pub(super) fn project<const N: usize>(
+/// Every consumer needs the whole projection group, including when a
+/// mixed checkpoint requires more than one dispatch.
+pub(super) fn project(
     ctx: &MetalContext,
     p: &ComputePass<'_>,
     xb: &Tensor,
     x: &Tensor,
-    sets: &[(&QWeight, &Tensor); N],
+    sets: &[(&QWeight, &Tensor)],
     rows: usize,
     mode: GemvMode,
 ) -> Result<()> {
     let policy = ProjectionRows { len: rows, gemv_limit: VERIFY };
-    if rows > VERIFY {
-        let bf16 = policy.prepare(ctx, p, x, sets[0].0.cols, xb)?;
-        policy.project(ctx, p, sets, x, bf16)?;
-    } else if sets.iter().all(|(w, _)| w.ty == sets[0].0.ty) {
-        mode.sets_chunked(ctx, p, sets, x, rows)?;
-    } else {
-        // Partition the small array of bindings on the stack, once per type.
-        let mut pending = *sets;
-        let mut rest = &mut pending[..];
-        while let Some(&(first, _)) = rest.first() {
-            let mut n = 1;
-            for i in 1..rest.len() {
-                if rest[i].0.ty == first.ty {
-                    rest.swap(n, i);
-                    n += 1;
-                }
-            }
-            let (group, next) = rest.split_at_mut(n);
-            mode.sets_chunked(ctx, p, group, x, rows)?;
-            rest = next;
-        }
-    }
+    let bf16 = policy.prepare(ctx, p, x, sets[0].0.cols, xb)?;
+    policy.project(ctx, p, sets, x, bf16, mode)?;
     p.memory_barrier()
 }
 

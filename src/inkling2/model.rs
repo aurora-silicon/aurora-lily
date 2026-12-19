@@ -14,7 +14,7 @@ use crate::gguf::Mapped;
 use crate::gguf::{GgmlType, Gguf};
 use crate::kernels::glm53::{self as k, QWeight};
 use crate::kernels::inkling2 as ik;
-use crate::kernels::projection::gemv_chunks;
+use crate::kernels::projection::{ProjectionRows, compatible_groups, gemv_chunks};
 use crate::kernels::sample::SamplerScratch;
 use crate::metal::{Buffer, ComputePass, MetalContext};
 use crate::tensor::{DType, Tensor};
@@ -535,10 +535,8 @@ fn linear_bx(
     linear(ctx, pass, w, x, y, rows)
 }
 
-/// Dispatches multiple linear projections sharing the same input `x`, automatically
-/// batching up to 4 same-type projections into one `glm53::gemv_sets` (or
-/// `gemv_cmat_bf16_sets` for BF16 on matrix units) dispatch during decode/verify,
-/// or converting `x` once to BF16 and using 256-row `glm53::gemm_bx` during prefill.
+/// One wide projection can amortize a BF16 conversion over all the
+/// weights reading the same input, even the narrow ones.
 fn linear_multi_bx(
     ctx: &MetalContext,
     pass: &ComputePass,
@@ -547,14 +545,13 @@ fn linear_multi_bx(
     sets: &[(&QWeight, &Tensor)],
     rows: usize,
 ) -> Result<()> {
-    if rows > 16
-        && ctx.matrix_units()
+    let policy = ProjectionRows { len: rows, gemv_limit: 16 };
+    if rows > policy.gemv_limit
         && let Some(xb) = xb
         && let Some((first_w, _)) =
             sets.iter().find(|(w, _)| w.rows >= 256 && k::gemm_bx_takes(w))
+        && let Some(xb) = policy.prepare(ctx, pass, x, first_w.cols, xb)?
     {
-        k::to_bf16(ctx, pass, x, xb, rows * first_w.cols)?;
-        pass.memory_barrier()?;
         for &(w, y) in sets {
             if k::gemm_bx_takes(w) && w.cols == first_w.cols {
                 k::gemm_bx(ctx, pass, w, xb, y, rows)?;
@@ -573,52 +570,39 @@ fn linear_multi(
     sets: &[(&QWeight, &Tensor)],
     rows: usize,
 ) -> Result<()> {
-    let mut done = [false; 8];
-    debug_assert!(sets.len() <= 8);
-    for i in 0..sets.len() {
-        if done[i] {
-            continue;
-        }
-        let (wi, yi) = sets[i];
-        let use_cmat = ctx.matrix_units()
-            && wi.ty == GgmlType::Bf16
-            && wi.cols.is_multiple_of(64)
-            && rows <= 16;
-        let use_bf16_x3 = !ctx.matrix_units()
-            && wi.ty == GgmlType::Bf16
-            && wi.cols.is_multiple_of(8)
-            && rows <= 8;
-        if use_cmat || use_bf16_x3 || rows <= k::gemv_max_rows(wi.ty) {
-            let max_batch = if use_cmat || use_bf16_x3 { 8 } else { 4 };
-            let mut batch: Vec<(&QWeight, &Tensor)> = vec![(wi, yi)];
-            done[i] = true;
-            for j in (i + 1)..sets.len() {
-                if !done[j]
-                    && sets[j].0.ty == wi.ty
-                    && sets[j].0.cols == wi.cols
-                    && batch.len() < max_batch
-                {
-                    batch.push(sets[j]);
-                    done[j] = true;
+    compatible_groups(sets, |group| {
+        let w = group[0].0;
+        // The BF16 kernels bind all eight outputs. Keep their reduction
+        // even if a mixed checkpoint leaves just one BF16 weight.
+        let cmat = ctx.matrix_units() && w.cols.is_multiple_of(64) && rows <= 16;
+        let x3 = !ctx.matrix_units() && w.cols.is_multiple_of(8) && rows <= 8;
+        if w.ty == GgmlType::Bf16 && (cmat || x3) {
+            let mut triples = [(w, group[0].1, 0); 8];
+            for (binding, &(w, y)) in triples.iter_mut().zip(group) {
+                *binding = (w, y, 0);
+            }
+            let batch = &triples[..group.len()];
+            if cmat {
+                k::gemv_cmat_bf16_sets_x3(ctx, pass, [x, x, x], batch, rows)
+            } else {
+                k::gemv_bf16_sets_x3(ctx, pass, [x, x, x], batch, rows)
+            }
+        } else if rows <= k::gemv_max_rows(w.ty) {
+            for batch in group.chunks(4) {
+                if let &[(w, y)] = batch {
+                    k::gemv(ctx, pass, w, x, y, rows)?;
+                } else {
+                    k::gemv_sets(ctx, pass, batch, x, rows)?;
                 }
             }
-            if use_cmat {
-                k::gemv_cmat_bf16_sets(ctx, pass, &batch, x, rows)?;
-            } else if use_bf16_x3 {
-                let xsets: Vec<(&QWeight, &Tensor, u8)> =
-                    batch.iter().map(|&(w, y)| (w, y, 0)).collect();
-                k::gemv_bf16_sets_x3(ctx, pass, [x, x, x], &xsets, rows)?;
-            } else if batch.len() > 1 {
-                k::gemv_sets(ctx, pass, &batch, x, rows)?;
-            } else {
-                k::gemv(ctx, pass, wi, x, yi, rows)?;
-            }
+            Ok(())
         } else {
-            done[i] = true;
-            linear(ctx, pass, wi, x, yi, rows)?;
+            for &(w, y) in group {
+                linear(ctx, pass, w, x, y, rows)?;
+            }
+            Ok(())
         }
-    }
-    Ok(())
+    })
 }
 
 #[allow(clippy::large_enum_variant)]
