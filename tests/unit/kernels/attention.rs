@@ -2770,9 +2770,11 @@ fn sdpa_decode_split64_gated_rows_matches_cpu_means() -> Result<()> {
         pass.commit_wait()?;
         for (i, head) in out.to_f32()?.chunks_exact(d).enumerate() {
             let (r, h) = (i / nq, i % nq / (nq / kvh));
-            let mean = (1 << (r + h)) as f32 / lengths[r] as f32;
+            // The fused combine matches separate BF16 attention and F32 gating.
+            let value = (1 << (r + h + 1)) as f32 / lengths[r] as f32;
+            let mean = cpu_ref::round_bf16(&[value])[0] * 0.5;
             assert!(
-                head.iter().all(|&x| (x - mean).abs() < 1e-5),
+                head.iter().all(|&x| x == mean),
                 "row {r}, head {h}, splits {splits}: {} vs {mean}",
                 head[0]
             );
