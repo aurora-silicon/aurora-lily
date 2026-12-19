@@ -7,7 +7,8 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 
 use super::model::{
-    Inkling2Model, Inkling2State, MAX_SEQ, Scratch, capacity_cap, check_tokens,
+    ATTN_ROWS, Inkling2Model, Inkling2State, MAX_SEQ, Scratch, capacity_cap,
+    check_tokens,
 };
 use crate::engine::cache::{Ring, clone_tensor, host_copy};
 use crate::engine::{
@@ -23,7 +24,7 @@ use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheS
 use crate::kernels::sample::{
     SamplingParams, sample_f32, sample_f32_dyn, sample_spec_f32,
 };
-use crate::metal::{BlitCopy, EncodedPass, MetalContext, PendingPass};
+use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::tensor::{DType, Tensor};
 
 /// Public alias for server wiring.
@@ -63,39 +64,6 @@ impl Inkling2State {
                 .map(|t| (t, 0, t.byte_len()))
         });
         rings.chain(histories)
-    }
-
-    /// Expand a short session once, while all keys still occupy their
-    /// absolute rows. Submit the independent moves together. The old
-    /// local allocation is bounded by one prompt chunk across all visits.
-    fn grow_local(&mut self, ctx: &MetalContext) -> Result<()> {
-        let slots = self.window + super::model::ATTN_ROWS;
-        let mut pending = Vec::new();
-        for s in self.slots.iter_mut().filter(|s| s.swa && s.slots < slots) {
-            let width = s.k.shape()[1];
-            let k = Tensor::uninit(ctx, &[slots, width], DType::F16)?;
-            let v = Tensor::uninit(ctx, &[slots, width], DType::F16)?;
-            pending.push((s, k, v));
-        }
-        if self.pos > 0 && !pending.is_empty() {
-            let pass = ctx.begin_concurrent()?;
-            for (s, k, v) in &pending {
-                ensure!(self.pos <= s.slots, "short cache already wrapped");
-                let bytes = self.pos * s.k.shape()[1] * 2;
-                for (src, dst) in [(&s.k, k), (&s.v, v)] {
-                    let (from, read) = src.binding();
-                    let (to, write) = dst.binding();
-                    pass.copy_buffer(from, read, to, write, bytes)?;
-                }
-            }
-            pass.commit_wait()?;
-        }
-        for (s, k, v) in pending {
-            s.k = k;
-            s.v = v;
-            s.slots = slots;
-        }
-        Ok(())
     }
 
     /// The CPU reads shared GPU storage slowly on M1. Copy the whole
@@ -233,33 +201,54 @@ impl DecodeStateApi for Inkling2State {
         while new_cap < tokens {
             new_cap = (new_cap * 2).min(self.max_capacity);
         }
-        // Do not grow the local caches early just because the global
-        // allocation doubles past the end of the first chunk.
-        if tokens <= super::model::ATTN_ROWS {
-            new_cap = new_cap.min(super::model::ATTN_ROWS);
-        } else if self.capacity <= super::model::ATTN_ROWS {
-            self.grow_local(ctx)?;
+        // A resident short session holds at most one chunk of old K/V.
+        // Retire those buffers together. Larger or fitted sessions keep
+        // only one extra pair live, as reserved by the memory plan.
+        let short = self.capacity <= ATTN_ROWS
+            && self.slots.iter().any(|s| s.swa && s.slots == ATTN_ROWS);
+        if short && tokens <= ATTN_ROWS {
+            new_cap = new_cap.min(ATTN_ROWS);
         }
-        for s in &mut self.slots {
-            if s.swa {
-                continue;
+        let group = if short { self.slots.len() } else { 1 };
+        let mut pending = Vec::new();
+        for chunk in self.slots.chunks_mut(group) {
+            for s in chunk {
+                let slots = if s.swa {
+                    if new_cap <= ATTN_ROWS {
+                        continue;
+                    }
+                    self.window + ATTN_ROWS
+                } else {
+                    new_cap
+                };
+                if slots <= s.slots {
+                    continue;
+                }
+                // A local ring grows once, before its first physical
+                // wrap. Only the written prefix is ever read.
+                ensure!(self.pos <= s.slots, "cannot grow a wrapped cache");
+                let shape = [slots, s.k.shape()[1]];
+                let k = Tensor::uninit(ctx, &shape, DType::F16)?;
+                let v = Tensor::uninit(ctx, &shape, DType::F16)?;
+                pending.push((s, k, v));
             }
-            let kw = s.k.shape()[1];
-            // Only the written prefix can be read. A future position
-            // stores its key and value before attending to either.
-            let nk = Tensor::uninit(ctx, &[new_cap, kw], DType::F16)?;
-            let nv = Tensor::uninit(ctx, &[new_cap, kw], DType::F16)?;
-            let copy_bytes = self.pos * kw * 2;
-            if copy_bytes > 0 {
-                // Preserve the fitted peak by retiring each pair before
-                // allocating the next. The host never scans GPU memory.
-                ctx.blit_copy(&[(&s.k, &nk), (&s.v, &nv)].map(|(src, dst)| {
-                    BlitCopy { src, src_offset: 0, dst, dst_offset: 0, len: copy_bytes }
-                }))?;
+            if self.pos > 0 && !pending.is_empty() {
+                let pass = ctx.begin_concurrent()?;
+                for (s, k, v) in &pending {
+                    let bytes = self.pos * s.k.shape()[1] * 2;
+                    for (src, dst) in [(&s.k, k), (&s.v, v)] {
+                        let (from, read) = src.binding();
+                        let (to, write) = dst.binding();
+                        pass.copy_buffer(from, read, to, write, bytes)?;
+                    }
+                }
+                pass.commit_wait()?;
             }
-            s.k = nk;
-            s.v = nv;
-            s.slots = new_cap;
+            for (s, k, v) in pending.drain(..) {
+                s.slots = k.shape()[0];
+                s.k = k;
+                s.v = v;
+            }
         }
         self.capacity = new_cap;
         if let Some(ds) = &mut self.dspark {
