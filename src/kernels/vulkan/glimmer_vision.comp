@@ -1,0 +1,278 @@
+#version 460
+// Muse Glimmer 1.5 vision encoder (ViT + 3-layer MLP projector) kernels.
+// Exact F32 LayerNorm, 2D interleaved RoPE, tiled bidirectional window/global
+// attention (head_dim <= 96), erf-GELU, and bias/residual helpers.
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+
+#ifdef KERNEL_glimmer_v_layernorm
+// One 128-thread group (4 subgroups) per row. Works for any D multiple of 4.
+shared float ln_s[4];
+shared float ln_mean;
+shared float ln_inv_std;
+
+void main() {
+    const uint64_t x_addr = arg(0);
+    const uint64_t w_addr = arg(1);
+    const uint64_t b_addr = arg(2);
+    const uint64_t dst_addr = arg(3);
+    const uint D = arg_u32(4);
+    const float eps = arg_f32(5);
+
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint D4 = D >> 2u;
+    const uint64_t x_row = x_addr + 4u * uint64_t(row) * uint64_t(D);
+    const uint64_t dst_row = dst_addr + 4u * uint64_t(row) * uint64_t(D);
+
+    float sum = 0.0;
+    for (uint i = tid; i < D4; i += 128u) {
+        vec4 v = F32x4(x_row).v[i];
+        sum += (v.x + v.y) + (v.z + v.w);
+    }
+    sum = subgroupAdd(sum);
+    if (lane == 0u) ln_s[sg] = sum;
+    barrier();
+    if (tid == 0u) {
+        ln_mean = ((ln_s[0] + ln_s[1]) + (ln_s[2] + ln_s[3])) / float(D);
+    }
+    barrier();
+    const float mean = ln_mean;
+
+    float var_sum = 0.0;
+    for (uint i = tid; i < D4; i += 128u) {
+        vec4 d = F32x4(x_row).v[i] - mean;
+        var_sum += dot(d, d);
+    }
+    var_sum = subgroupAdd(var_sum);
+    if (lane == 0u) ln_s[sg] = var_sum;
+    barrier();
+    if (tid == 0u) {
+        float var = ((ln_s[0] + ln_s[1]) + (ln_s[2] + ln_s[3])) / float(D);
+        ln_inv_std = inversesqrt(var + eps);
+    }
+    barrier();
+    const float inv_std = ln_inv_std;
+
+    for (uint i = tid; i < D4; i += 128u) {
+        vec4 v = (F32x4(x_row).v[i] - mean) * inv_std;
+        F32x4(dst_row).v[i] = v * F32x4(w_addr).v[i] + F32x4(b_addr).v[i];
+    }
+}
+#endif
+
+#ifdef KERNEL_glimmer_v_bias_add
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint64_t y_addr = arg(0);
+    const uint64_t b_addr = arg(1);
+    const uint m = arg_u32(2);
+    const uint D4 = arg_u32(3) >> 2u;
+    if (idx >= m * D4) return;
+    const uint col4 = idx % D4;
+    F32x4(y_addr).v[idx] += F32x4(b_addr).v[col4];
+}
+#endif
+
+#ifdef KERNEL_glimmer_v_bias_gelu_erf
+// Exact erf GELU (Abramowitz & Stegun 7.1.26, max err 1.5e-7), with optional bias.
+float approx_erf(float z) {
+    float az = abs(z);
+    float t = 1.0 / (1.0 + 0.3275911 * az);
+    float poly = ((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592;
+    float e = 1.0 - poly * t * exp(-az * az);
+    return z < 0.0 ? -e : e;
+}
+
+float gelu_erf(float x) {
+    return 0.5 * x * (1.0 + approx_erf(x * 0.7071067811865475));
+}
+
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint64_t y_addr = arg(0);
+    const uint64_t b_addr = arg(1);
+    const uint m = arg_u32(2);
+    const uint D4 = arg_u32(3) >> 2u;
+    const uint has_bias = arg_u32(4);
+    if (idx >= m * D4) return;
+    vec4 v = F32x4(y_addr).v[idx];
+    if (has_bias != 0u) {
+        v += F32x4(b_addr).v[idx % D4];
+    }
+    v = vec4(gelu_erf(v.x), gelu_erf(v.y), gelu_erf(v.z), gelu_erf(v.w));
+    F32x4(y_addr).v[idx] = v;
+}
+#endif
+
+#ifdef KERNEL_glimmer_v_bias_residual
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint64_t x_addr = arg(0);
+    const uint64_t y_addr = arg(1);
+    const uint64_t b_addr = arg(2);
+    const uint m = arg_u32(3);
+    const uint D4 = arg_u32(4) >> 2u;
+    if (idx >= m * D4) return;
+    const uint col4 = idx % D4;
+    F32x4(x_addr).v[idx] += F32x4(y_addr).v[idx] + F32x4(b_addr).v[col4];
+}
+#endif
+
+#ifdef KERNEL_glimmer_v_rope2d
+// 2D interleaved-pair RoPE (ggml_rope_ext mode=0 on [0, head_dim/2) with pos_w
+// and on [head_dim/2, head_dim) with pos_h). Rotates Q and K in-place.
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint64_t q_addr = arg(0);
+    const uint64_t k_addr = arg(1);
+    const uint64_t pos_w_addr = arg(2);
+    const uint64_t pos_h_addr = arg(3);
+    const uint64_t inv_freq_addr = arg(4);
+    const uint m = arg_u32(5);
+    const uint n_head = arg_u32(6);
+    const uint head_dim = arg_u32(7);
+
+    const uint pairs = head_dim >> 1u;
+    const uint quarter = head_dim >> 2u;
+    const uint total = m * n_head * pairs;
+    if (idx >= total) return;
+
+    const uint pair = idx % pairs;
+    const uint rh = idx / pairs;
+    const uint head = rh % n_head;
+    const uint row = rh / n_head;
+
+    const bool is_h = pair >= quarter;
+    const uint f_idx = is_h ? (pair - quarter) : pair;
+    const float pos = float(U32(is_h ? pos_h_addr : pos_w_addr).v[row]);
+    const float angle = pos * F32(inv_freq_addr).v[f_idx];
+    const float c = cos(angle);
+    const float s = sin(angle);
+
+    const uint64_t byte_off = 4u * ((uint64_t(row) * uint64_t(n_head) + uint64_t(head)) * uint64_t(head_dim)
+                            + uint64_t(pair * 2u));
+    const float q0 = F32(q_addr + byte_off).v[0];
+    const float q1 = F32(q_addr + byte_off).v[1];
+    F32(q_addr + byte_off).v[0] = q0 * c - q1 * s;
+    F32(q_addr + byte_off).v[1] = q0 * s + q1 * c;
+
+    const float k0 = F32(k_addr + byte_off).v[0];
+    const float k1 = F32(k_addr + byte_off).v[1];
+    F32(k_addr + byte_off).v[0] = k0 * c - k1 * s;
+    F32(k_addr + byte_off).v[1] = k0 * s + k1 * c;
+}
+#endif
+
+#ifdef KERNEL_glimmer_v_attn
+// Bidirectional tiled online-softmax SDPA for head_dim <= 96 (Glimmer ViT = 96).
+// 8 subgroups (256 threads) per WG = 8 query rows sharing 16-row K/V tiles.
+// Per-row [start, end) bounds support both 32x32 sparse windows and global layers.
+#define ATTN_BK 16u
+#define ATTN_HD 96u
+
+shared float sk[ATTN_BK * ATTN_HD];
+shared float sv[ATTN_BK * ATTN_HD];
+shared uint wg_min[8];
+shared uint wg_max[8];
+
+void main() {
+    const uint64_t q_addr = arg(0);
+    const uint64_t k_addr = arg(1);
+    const uint64_t v_addr = arg(2);
+    const uint64_t bounds_addr = arg(3);
+    const uint64_t out_addr = arg(4);
+    const uint m = arg_u32(5);
+    const uint n_head = arg_u32(6);
+    const uint head_dim = arg_u32(7);
+    const float scale = arg_f32(8);
+
+    const uint head = gl_WorkGroupID.x;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint q_row = gl_WorkGroupID.y * 8u + sg;
+    const bool valid_q = q_row < m;
+    const uint H = n_head * head_dim;
+
+    const uint my_start = valid_q ? U32(bounds_addr).v[2u * q_row] : m;
+    const uint my_end   = valid_q ? U32(bounds_addr).v[2u * q_row + 1u] : 0u;
+    if (lane == 0u) {
+        wg_min[sg] = my_start;
+        wg_max[sg] = my_end;
+    }
+    barrier();
+    uint tile_lo = wg_min[0];
+    uint tile_hi = wg_max[0];
+    [[unroll]] for (uint s = 1u; s < 8u; ++s) {
+        tile_lo = min(tile_lo, wg_min[s]);
+        tile_hi = max(tile_hi, wg_max[s]);
+    }
+
+    float q0 = 0.0, q1 = 0.0, q2 = 0.0;
+    float o0 = 0.0, o1 = 0.0, o2 = 0.0;
+    const bool d0 = lane < head_dim;
+    const bool d1 = (lane + 32u) < head_dim;
+    const bool d2 = (lane + 64u) < head_dim;
+    if (valid_q) {
+        const uint64_t q_ptr = q_addr + 4u * (uint64_t(q_row) * uint64_t(H) + uint64_t(head) * uint64_t(head_dim));
+        if (d0) q0 = F32(q_ptr).v[lane];
+        if (d1) q1 = F32(q_ptr).v[lane + 32u];
+        if (d2) q2 = F32(q_ptr).v[lane + 64u];
+    }
+
+    float m_val = -3.402823466e+38;
+    float l_val = 0.0;
+
+    for (uint t0 = tile_lo; t0 < tile_hi; t0 += ATTN_BK) {
+        const uint t_len = min(ATTN_BK, tile_hi - t0);
+        const uint total_el = t_len * head_dim;
+        for (uint idx = tid; idx < total_el; idx += 256u) {
+            const uint r = idx / head_dim;
+            const uint c = idx - r * head_dim;
+            const uint64_t kv_bytes = 4u * (uint64_t(t0 + r) * uint64_t(H)
+                                          + uint64_t(head) * uint64_t(head_dim)
+                                          + uint64_t(c));
+            sk[r * ATTN_HD + c] = F32(k_addr + kv_bytes).v[0];
+            sv[r * ATTN_HD + c] = F32(v_addr + kv_bytes).v[0];
+        }
+        barrier();
+
+        if (valid_q) {
+            for (uint r = 0u; r < t_len; ++r) {
+                const uint k_pos = t0 + r;
+                if (k_pos < my_start || k_pos >= my_end) continue;
+                const uint base = r * ATTN_HD;
+                float dp = 0.0;
+                if (d0) dp += q0 * sk[base + lane];
+                if (d1) dp += q1 * sk[base + lane + 32u];
+                if (d2) dp += q2 * sk[base + lane + 64u];
+                const float score = subgroupAdd(dp) * scale;
+                const float m_new = max(m_val, score);
+                const float alpha = exp(m_val - m_new);
+                const float p = exp(score - m_new);
+                if (d0) o0 = o0 * alpha + p * sv[base + lane];
+                if (d1) o1 = o1 * alpha + p * sv[base + lane + 32u];
+                if (d2) o2 = o2 * alpha + p * sv[base + lane + 64u];
+                l_val = l_val * alpha + p;
+                m_val = m_new;
+            }
+        }
+        barrier();
+    }
+
+    if (valid_q) {
+        const float inv_l = (l_val > 0.0) ? (1.0 / l_val) : 0.0;
+        const uint64_t o_ptr = out_addr + 4u * (uint64_t(q_row) * uint64_t(H) + uint64_t(head) * uint64_t(head_dim));
+        if (d0) F32(o_ptr).v[lane] = o0 * inv_l;
+        if (d1) F32(o_ptr).v[lane + 32u] = o1 * inv_l;
+        if (d2) F32(o_ptr).v[lane + 64u] = o2 * inv_l;
+    }
+}
+#endif

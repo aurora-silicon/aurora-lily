@@ -5,6 +5,7 @@ mod cache;
 mod engine;
 mod graph;
 mod spec;
+pub(crate) mod vision;
 
 use crate::dflash2::{DFlash2TargetInfo, DFlash2Weights};
 use crate::gguf::{GgmlType, Gguf, Value};
@@ -16,7 +17,7 @@ use anyhow::{Result, ensure};
 pub const ARCH: &str = "muse-glimmer";
 pub(crate) const VOCAB: usize = 202048;
 pub(crate) const STOPS: [u32; 2] = [200001, 200008];
-const H: usize = 6656;
+pub(crate) const H: usize = 6656;
 const FF: usize = 19968;
 const Q: usize = 4096;
 const KV: usize = 256;
@@ -59,6 +60,7 @@ pub struct Glimmer {
     output: QWeight,
     norm: Tensor,
     buffers: Vec<Buffer>,
+    vision: Option<vision::GlimmerVision>,
     draft: Option<DFlash2Weights>,
     draft_gate: bool,
     queue_draft: bool,
