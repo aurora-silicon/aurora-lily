@@ -1152,11 +1152,11 @@ fn continuous_batch_matches_serial_logits_and_draws() -> Result<()> {
         Ok(sc.next_token.to_u32()?[1])
     };
     let mut serial = Vec::new();
-    for id in 0..4 {
+    for (id, params) in params.iter().enumerate() {
         let (_, mut state, mut token, _) = start(id, &mut sc)?;
         let mut expected = Vec::new();
         for step in 1..=8 {
-            token = solo(&sc, &mut state, token, Draw { params: &params[id], step })?;
+            token = solo(&sc, &mut state, token, Draw { params, step })?;
             expected.push((
                 token,
                 sc.logits_last.raw_bytes().to_vec(),
