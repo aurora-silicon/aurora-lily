@@ -119,7 +119,27 @@ impl Scratch {
     ) -> Result<()> {
         let policy = ProjectionRows { len: rows, gemv_limit: VERIFY };
         let bf16 = policy.prepare(ctx, p, x, sets[0].0.cols, &self.xb)?;
-        policy.project(ctx, p, sets, x, bf16)?;
+        if sets.iter().all(|(w, _)| w.ty == sets[0].0.ty) {
+            policy.project(ctx, p, sets, x, bf16)?;
+        } else {
+            // Mixed-quant GGUFs (e.g. Q4_K_M with Q6_K V projections): group
+            // projections that share one weight type into each fused dispatch.
+            let mut done = [false; 4];
+            for i in 0..sets.len() {
+                if done[i] {
+                    continue;
+                }
+                let ty = sets[i].0.ty;
+                let mut group = Vec::with_capacity(sets.len() - i);
+                for j in i..sets.len() {
+                    if !done[j] && sets[j].0.ty == ty {
+                        done[j] = true;
+                        group.push(sets[j]);
+                    }
+                }
+                policy.project(ctx, p, &group, x, bf16)?;
+            }
+        }
         p.memory_barrier()
     }
 
