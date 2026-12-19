@@ -35,6 +35,19 @@ fn disk_snapshot_keeps_each_visit_and_short_convolution() -> Result<()> {
 #[test]
 #[ignore = "requires LILY_INKLING2_GGUF"]
 fn inkling2_batch_matches_serial() -> Result<()> {
+    check_batch(false)
+}
+
+/// Fill every KV row before crossing the local window and the physical
+/// ring boundary. A stale but nonzero key can change a logit even when
+/// the same test with a zero-filled prefix chooses the correct token.
+#[test]
+#[ignore = "requires LILY_INKLING2_GGUF and several long prefills"]
+fn inkling2_batch_wraps_with_prefilled_history() -> Result<()> {
+    check_batch(true)
+}
+
+fn check_batch(full_history: bool) -> Result<()> {
     let path = std::env::var("LILY_INKLING2_GGUF")?;
     crate::instance::acquire()?;
     let ctx = MetalContext::new()?;
@@ -44,5 +57,15 @@ fn inkling2_batch_matches_serial() -> Result<()> {
         &LoadOptions::default(),
     )?;
     let slots = model.cfg.window + crate::inkling2::model::ATTN_ROWS;
-    rows::tests::compare(&ctx, &model, [slots - 65, 0, 0, 0], |sc| &sc.sampler)
+    if full_history {
+        rows::tests::compare_prompts(
+            &ctx,
+            &model,
+            [0; 4],
+            [slots - 2, model.cfg.window - 1, 95, slots + 257],
+            |sc| &sc.sampler,
+        )
+    } else {
+        rows::tests::compare(&ctx, &model, [slots - 65, 0, 0, 0], |sc| &sc.sampler)
+    }
 }
