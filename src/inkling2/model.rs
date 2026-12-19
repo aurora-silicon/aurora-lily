@@ -689,17 +689,22 @@ pub(crate) fn is_routed_expert_tensor(name: &str) -> bool {
 
 impl Inkling2Model {
     pub fn load(ctx: &MetalContext, path: &Path) -> Result<Self> {
-        if path.is_dir() {
-            return super::native::load_model(ctx, path);
-        }
-        Self::load_gguf_with_mapped(ctx, path, false)
+        Self::load_locked(ctx, path, false, crate::instance::acquire)
     }
 
-    pub(crate) fn load_gguf_with_mapped(
+    /// The server already holds the instance lock, but probes and benchmarks
+    /// load the same weights directly. Take it before either format maps any
+    /// tensors. Tests supply a private lock so they can run alongside a server.
+    pub(super) fn load_locked(
         ctx: &MetalContext,
         path: &Path,
         skip_routed_experts: bool,
+        lock: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
+        lock()?;
+        if path.is_dir() {
+            return super::native::load_model(ctx, path);
+        }
         let generation = crate::engine::checkpoint::file_generation(path)?;
         let g = Gguf::open(path)?;
         let cfg = Config::from_gguf(&g)?;

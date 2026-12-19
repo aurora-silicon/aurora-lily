@@ -4,6 +4,32 @@ use crate::engine::checkpoint::tests::{pattern, round_trip};
 use crate::gguf::Value;
 use crate::inkling2::config::{ARCH_LOOP, Config, tests::base_meta};
 
+/// Exercise the same lock as standalone loads without touching the real
+/// instance file or needing a checkpoint on disk.
+#[test]
+fn instance_lock_precedes_native_and_gguf_weight_loading() -> Result<()> {
+    use crate::instance::{EXIT_ALREADY_RUNNING, InstanceLock, exit_status};
+    let ctx = MetalContext::new()?;
+    let dir =
+        std::env::temp_dir().join(format!("lily-inkling-lock-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("instance.lock");
+    let gguf = dir.join("missing.gguf");
+    let held = InstanceLock::acquire_at(&file)?;
+    for (path, stream) in [(&dir, false), (&gguf, false), (&gguf, true)] {
+        let err = Inkling2Model::load_locked(&ctx, path, stream, || {
+            InstanceLock::acquire_at(&file).map(drop)
+        })
+        .err()
+        .expect("concurrent loads must fail");
+        assert_eq!(exit_status(&err), EXIT_ALREADY_RUNNING, "{err:#}");
+    }
+    drop(held);
+    std::fs::remove_file(file)?;
+    std::fs::remove_dir(dir)?;
+    Ok(())
+}
+
 #[test]
 fn disk_snapshot_keeps_each_visit_and_short_convolution() -> Result<()> {
     let ctx = MetalContext::new()?;

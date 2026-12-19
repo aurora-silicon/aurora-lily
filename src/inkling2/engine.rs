@@ -1414,11 +1414,12 @@ impl LanguageModel for Inkling2Model {
             }
         }
 
-        let mut model = if stream_store.is_some() {
-            Inkling2Model::load_gguf_with_mapped(ctx, path, true)?
-        } else {
-            Inkling2Model::load(ctx, path)?
-        };
+        let mut model = Inkling2Model::load_locked(
+            ctx,
+            path,
+            stream_store.is_some(),
+            crate::instance::acquire,
+        )?;
         model.memory_limit = effective_limit;
 
         // Optional external DFlash2 parallel block-diffusion drafter (`--dflash2`
