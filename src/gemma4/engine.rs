@@ -15,6 +15,8 @@ use super::model::{
     PREFILL_ROWS, Scratch, WIDE_VERIFY_ROWS, capacity_cap, capacity_cap_for,
     check_tokens, wide_verify_ok,
 };
+use crate::engine::cache::{Ring, host_copy, host_copy_at};
+use crate::engine::prefill;
 use crate::engine::{
     CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi,
     SnapshotApi, VisionMode, VisionTower,
@@ -26,32 +28,6 @@ use crate::kernels::sample::{
 };
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::tensor::{DType, Tensor};
-
-/// Copies `src`'s first `bytes` into `dst` through host memory (both
-/// shared-storage, the GPU idle on them).
-fn host_copy(src: &Tensor, dst: &Tensor, bytes: usize) {
-    assert!(bytes <= src.byte_len() && bytes <= dst.byte_len());
-    // SAFETY: both buffers are host-visible and hold at least `bytes`; the
-    // GPU is idle on them by the callers' contracts.
-    unsafe {
-        core::ptr::copy_nonoverlapping(src.contents_ptr(), dst.contents_ptr(), bytes);
-    }
-}
-
-/// Copies `bytes` from `src` at byte `from` to `dst` at byte `to` through
-/// host memory (both shared-storage, the GPU idle on them).
-fn host_copy_at(src: &Tensor, from: usize, dst: &Tensor, to: usize, bytes: usize) {
-    assert!(from + bytes <= src.byte_len() && to + bytes <= dst.byte_len());
-    // SAFETY: both ranges lie inside host-visible buffers (asserted); the
-    // GPU is idle on them by the callers' contracts.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            src.contents_ptr().add(from),
-            dst.contents_ptr().add(to),
-            bytes,
-        );
-    }
-}
 
 /// The sliding-window rings at one position: each ring's last `window`
 /// positions (fewer at the start) in position order, in a window-sized
@@ -74,60 +50,26 @@ impl SnapshotApi for Gemma4Snapshot {
 }
 
 /// Each ring tensor with its slots and bytes per slot.
-fn rings(st: &Gemma4State) -> Vec<(&Tensor, usize, usize)> {
-    st.layers
-        .iter()
-        .filter(|l| l.swa)
-        .flat_map(|l| {
-            let per_slot = l.k.byte_len() / l.slots;
-            [(&l.k, l.slots, per_slot), (&l.v, l.slots, per_slot)]
-        })
-        .collect()
-}
-
-/// The slot ranges (start slot, count) that hold positions `lo..pos` of a
-/// ring of `slots`, in position order: one range, or two across the wrap.
-fn ring_ranges(lo: usize, pos: usize, slots: usize) -> Vec<(usize, usize)> {
-    let n = pos - lo;
-    let start = lo % slots;
-    if start + n <= slots {
-        vec![(start, n)]
-    } else {
-        vec![(start, slots - start), (0, n - (slots - start))]
-    }
-}
-
-/// Whether a ring of `slots` in a state at `cur`, fed by this state from
-/// `fed_from` on, still holds the `window` positions below `pos`: the
-/// latest `slots` positions are in the ring, and those this state wrote are
-/// from `fed_from - window` on (a restore at `fed_from` wrote that window,
-/// the feeds since the rest).
-pub(crate) fn ring_holds(
-    cur: usize,
-    fed_from: usize,
-    pos: usize,
-    window: usize,
-    slots: usize,
-) -> bool {
-    let lo = pos.saturating_sub(window);
-    fed_from <= pos && pos <= cur && cur - lo <= slots
+fn rings(st: &Gemma4State) -> impl Iterator<Item = (&Tensor, usize, usize)> {
+    st.layers.iter().filter(|l| l.swa).flat_map(|l| {
+        let per_slot = l.k.byte_len() / l.slots;
+        [(&l.k, l.slots, per_slot), (&l.v, l.slots, per_slot)]
+    })
 }
 
 impl Gemma4State {
     /// The rings' `window` positions below `pos` (fewer at the start) in a
     /// snapshot, `h_last` as it is now; the caller checked the rings hold
-    /// them ([`ring_holds`]).
+    /// them ([`Ring::holds`]).
     fn ring_snapshot(&self, ctx: &MetalContext, pos: usize) -> Result<Gemma4Snapshot> {
-        let lo = pos.saturating_sub(self.window);
         let mut tensors = Vec::new();
         for (ring, slots, per_slot) in rings(self) {
             // A fixed size (the window's), whatever the position: the
             // server sizes checkpoints from the shapes.
             let t = Tensor::zeros(ctx, &[self.window * per_slot / 2], DType::F16)?;
-            let mut at = 0;
-            for (start, count) in ring_ranges(lo, pos, slots) {
-                host_copy_at(ring, start * per_slot, &t, at, count * per_slot);
-                at += count * per_slot;
+            let plan = Ring { window: self.window, slots };
+            for (live, packed, bytes) in plan.transfers(pos, per_slot) {
+                host_copy_at(ring, live, &t, packed, bytes);
             }
             tensors.push(t);
         }
@@ -205,7 +147,7 @@ impl DecodeStateApi for Gemma4State {
     /// position that many tokens back still has its whole window in them,
     /// provided this state wrote it: a restore brings back only the window
     /// below the position it restores to, so the slots below that hold
-    /// another lineage's rows ([`ring_holds`]).
+    /// another lineage's rows ([`Ring::holds`]).
     ///
     /// `h_last` is the current one, not the one at `pos`, which no pass
     /// kept. Nothing reads it there: a resumed prompt feeds at least its
@@ -218,8 +160,8 @@ impl DecodeStateApi for Gemma4State {
         pos: usize,
         fed_from: usize,
     ) -> Result<Option<Gemma4Snapshot>> {
-        let held = rings(self).iter().all(|&(_, slots, _)| {
-            ring_holds(self.pos, fed_from, pos, self.window, slots)
+        let held = rings(self).all(|(_, slots, _)| {
+            Ring { window: self.window, slots }.holds(self.pos, fed_from, pos, 0)
         });
         if !held {
             return Ok(None);
@@ -237,14 +179,10 @@ impl DecodeStateApi for Gemma4State {
         snapshot: &Gemma4Snapshot,
     ) -> Result<()> {
         ensure!(snapshot.pos <= self.capacity, "snapshot past the state's capacity");
-        let lo = snapshot.pos.saturating_sub(self.window);
-        for ((ring, slots, per_slot), src) in
-            rings(self).into_iter().zip(&snapshot.tensors)
-        {
-            let mut at = 0;
-            for (start, count) in ring_ranges(lo, snapshot.pos, slots) {
-                host_copy_at(src, at, ring, start * per_slot, count * per_slot);
-                at += count * per_slot;
+        for ((ring, slots, per_slot), src) in rings(self).zip(&snapshot.tensors) {
+            let plan = Ring { window: self.window, slots };
+            for (live, packed, bytes) in plan.transfers(snapshot.pos, per_slot) {
+                host_copy_at(src, packed, ring, live, bytes);
             }
         }
         host_copy(&snapshot.h_last, &self.h_last, self.h_last.byte_len());
@@ -303,13 +241,7 @@ impl Gemma4Model {
     ) -> Result<usize> {
         ensure!(!tokens.is_empty(), "empty prefill");
         state.ensure_capacity(ctx, state.pos + tokens.len())?;
-        let chunks: Vec<&[u32]> = tokens.chunks(self.prefill_rows).collect();
-        let mut fed = 0;
-        for (i, chunk) in chunks.iter().enumerate() {
-            if stop() {
-                return Ok(fed);
-            }
-            let last = i + 1 == chunks.len();
+        prefill::chunks(tokens, self.prefill_rows, stop, |chunk, last| {
             scratch.stage_tokens(chunk)?;
             let logits =
                 if last && draw.is_some() { Logits::Last } else { Logits::None };
@@ -330,9 +262,8 @@ impl Gemma4Model {
                 Ok(())
             })?;
             state.pos += chunk.len();
-            fed += chunk.len();
-        }
-        Ok(fed)
+            Ok(())
+        })
     }
 }
 
@@ -626,7 +557,7 @@ impl crate::engine::Prefill for Gemma4Model {
         state: &mut Gemma4State,
         scratch: &mut Scratch,
         tokens: &[u32],
-        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
+        vision: Option<&crate::engine::media::VisionInput<'_>>,
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
         ensure!(vision.is_none(), "Qwen4 vision input is not valid for Gemma 4");
@@ -905,6 +836,10 @@ impl crate::engine::Speculation for Gemma4Model {
 
 impl LanguageModel for Gemma4Model {
     const MODEL_ID: &'static str = "gemma-4-26b-a4b";
+
+    fn gguf_stop_ids(g: &crate::gguf::Gguf) -> Result<Option<Vec<u32>>> {
+        super::tokenizer::stop_ids(g).map(Some)
+    }
 
     fn served_id(path: &Path) -> &'static str {
         let Ok(g) = crate::gguf::Gguf::open(path) else {

@@ -1,8 +1,6 @@
 """Host-only checks for the checkpoint and speed gates."""
 
 import argparse
-from pathlib import Path
-import re
 import unittest
 from unittest.mock import patch
 
@@ -14,12 +12,21 @@ class EngineMatrixTests(unittest.TestCase):
         self.args = argparse.Namespace(baseline="old", bench="new", repeats=4,
                                        max_regression=5, before_run=None, timeout=1)
 
-    def test_checkpoint_variables_match_the_harness(self):
-        harness = Path(__file__).resolve().parents[2] / "tests/test_engine_conformance.rs"
-        registrations = re.findall(
-            r'backend!\(\s*(\w+),\s*[^,]+,\s*"(\w+)"', harness.read_text()
-        )
-        self.assertEqual(dict(registrations), matrix.CHECKPOINTS)
+    @patch.object(matrix, "run")
+    def test_discovers_only_compiled_backends(self, run):
+        run.return_value = ('running 1 test\nLILY_BACKENDS=[["glimmer","LILY_GLIMMER_GGUF"]]\n'
+                            'test generation_backends ... ok\n')
+        self.assertEqual(matrix.discover("suite", self.args),
+                         {"glimmer": "LILY_GLIMMER_GGUF"})
+        self.assertFalse(run.call_args.kwargs["before_run"])
+
+    @patch.object(matrix, "run")
+    def test_rejects_stale_or_malformed_registry(self, run):
+        for output in ("test result: ok. 0 passed", "LILY_BACKENDS=[]",
+                       'LILY_BACKENDS=[["x","A"],["x","B"]]', 'LILY_BACKENDS=["x"]'):
+            run.return_value = output
+            with self.assertRaises(ValueError):
+                matrix.discover("suite", self.args)
 
     @patch.object(matrix, "run", return_value="test result: ok. 0 passed; 0 failed;")
     def test_empty_filter_fails(self, _run):

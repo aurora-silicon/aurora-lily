@@ -164,5 +164,9 @@ pub mod weights;
 #[path = "../tests/support/cpu_ref.rs"]
 pub mod cpu_ref;
 
+#[cfg(test)]
+#[path = "../tests/support/fixtures.rs"]
+mod fixtures;
+
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use anyhow::bail;

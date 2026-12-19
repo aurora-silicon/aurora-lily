@@ -16,6 +16,9 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 
 use super::config::Config;
+use crate::engine::draft_vocab::{
+    DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM, DraftVocab, QWEN38_VOCAB, narrow_head_env,
+};
 use crate::gguf::Mapped;
 use crate::gguf::{GgmlType, Gguf};
 use crate::kernels::attention::{self as attn, KvCache, KvFormat};
@@ -27,9 +30,6 @@ use crate::kernels::sample::{
     sample_draft_prob_f32,
 };
 use crate::metal::{Buffer, ComputePass, MetalContext};
-use crate::qwen4exp::spec::{
-    DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM, DraftVocab, QWEN38_VOCAB, narrow_head_env,
-};
 use crate::tensor::{DType, Tensor};
 
 /// Rows a decode/verify GEMV step takes without chunking (and the verify

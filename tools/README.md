@@ -402,11 +402,56 @@ retry every 30 s while another lily instance holds the instance lock,
 `--idle-unload 30m`). `install`, `uninstall`, `start`, `stop`, `restart`,
 `status`, `logs`; see `service/README.md`.
 
+## bench/build_engine_tests.py
+
+Package a test build for a GPU host with no source checkout. The script
+reads Cargo's artifact messages to select the library and conformance
+executables from the current build. It includes the matrix runner and
+tracked test fixtures. Checkpoints and optional local reference dumps
+stay outside the archive.
+
+```sh
+.venv/bin/python tools/bench/build_engine_tests.py --output engine-tests.tar.gz
+```
+
+For an AArch64 Linux target, use a cross compiler and Cargo's
+`aarch64-unknown-linux-gnu` target. For example, on the build farm run
+
+```sh
+kb run --get engine-tests.tar.gz -- env \
+  CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+  AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+  CARGO_PROFILE_TEST_DEBUG=0 python3 tools/bench/build_engine_tests.py \
+  --target aarch64-unknown-linux-gnu --output /work/engine-tests.tar.gz
+```
+
+Extract the archive into an empty directory on the test host. Keep
+`lily-test-data` beside `lily-unit`. Use the default build for focused
+checks such as `./lily-unit --test-threads=1 dflash2::`. For a full
+`./lily-unit --test-threads=1` run, prefer `--release` at build time.
+Some CPU references are slow in debug builds. Disk tests exercise the real
+8 GiB free-space margin. If the host's temporary filesystem is smaller,
+use a private directory on a volume with more space.
+
+```sh
+scratch=$(mktemp -d /var/tmp/lily-tests.XXXXXXXX) || exit 1
+trap 'rm -rf -- "$scratch"' EXIT
+TMPDIR="$scratch" ./lily-unit --test-threads=1
+```
+
+Run `./test_engine_conformance --exact generation_backends --nocapture`
+to list checkpoint variables before running the matrix. For performance
+comparisons use the release bundle, which also contains `lily`,
+`lily-bench` and `lily-probe` from the same Cargo invocation.
+
 ## bench/engine_matrix.py
 
 Run prebuilt release binaries on the target machine. Set each selected
-[checkpoint variable](../CONTRIBUTING.md#engine-conformance). Without
-`--backend` the matrix requires all seven Linux backends.
+[checkpoint variable](../CONTRIBUTING.md#engine-conformance). The matrix
+discovers the backends from the conformance executable. Rebuild an older
+executable if it lacks the `generation_backends` test. Without `--backend`
+the matrix requires every backend compiled for that platform.
 
 ```sh
 .venv/bin/python tools/bench/engine_matrix.py \
@@ -419,8 +464,9 @@ Run prebuilt release binaries on the target machine. Set each selected
 Omit `--speculation` for base checkpoints. Omit both benchmark executables
 to run only conformance. Each case runs serially and requires exactly
 one passing test. `--before-run` accepts a local executable for thermal
-controls before every process. Baseline runs alternate order with the
-candidate. Require an even repeat count for balanced comparisons.
+controls before every test or benchmark. Discovery skips this hook.
+Baseline runs alternate order with the candidate. Require an even repeat
+count for balanced comparisons.
 A missing checkpoint, failed test, changed greedy digest, invalid speed
 or median throughput loss beyond the percentage threshold fails the run.
 

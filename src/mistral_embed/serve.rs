@@ -44,6 +44,8 @@ use super::preprocess::{
 };
 use crate::metal::MetalContext;
 use crate::qwen4exp::image::{ImageLimits, decode_image};
+use crate::serve::api::{EmbeddingFormat, embedding_options, embedding_response};
+pub use crate::serve::data_uri::encode_base64;
 use crate::serve::data_uri::{decode_base64, parse_image_data_uri};
 use crate::serve::{ServeOptions, dashboard, http};
 
@@ -72,12 +74,6 @@ struct EmbedRequest {
     video_num_frames: Option<usize>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EncodingFormat {
-    Float,
-    Base64,
-}
-
 enum PreparedItem {
     Text(String),
     Tokens(Vec<u32>),
@@ -89,7 +85,7 @@ struct EmbedJob {
     items: Vec<PreparedItem>,
     normalize: bool,
     dimensions: usize,
-    encoding: EncodingFormat,
+    encoding: EmbeddingFormat,
     model_name: String,
     reply: mpsc::SyncSender<Result<EmbedReply>>,
 }
@@ -405,40 +401,14 @@ fn handle_connection(stream: TcpStream, st: &ServerState) {
             }
             match reply_rx.recv() {
                 Ok(Ok(reply)) => {
-                    let data: Vec<Value> = reply
-                        .embeddings
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, emb)| {
-                            let val = match encoding {
-                                EncodingFormat::Float => json!(emb),
-                                EncodingFormat::Base64 => {
-                                    json!(encode_base64(bytemuck::cast_slice(&emb)))
-                                }
-                            };
-                            json!({
-                                "object": "embedding",
-                                "index": i,
-                                "embedding": val,
-                            })
-                        })
-                        .collect();
-                    let _ = send_json(
-                        stream,
-                        200,
-                        &json!({
-                            "object": "list",
-                            "data": data,
-                            "model": model_name,
-                            "usage": {
-                                "prompt_tokens": reply.prompt_tokens,
-                                "total_tokens": reply.prompt_tokens,
-                            },
-                            "timings": {
-                                "elapsed_ms": reply.elapsed_ms,
-                            }
-                        }),
+                    let mut response = embedding_response(
+                        &model_name,
+                        reply.embeddings,
+                        encoding,
+                        reply.prompt_tokens,
                     );
+                    response["timings"] = json!({"elapsed_ms": reply.elapsed_ms});
+                    let _ = send_json(stream, 200, &response);
                 }
                 Ok(Err(e)) => {
                     let _ =
@@ -468,20 +438,14 @@ fn handle_connection(stream: TcpStream, st: &ServerState) {
 fn parse_and_prepare(body: &[u8], st: &ServerState) -> Result<EmbedJob> {
     let req: EmbedRequest =
         serde_json::from_slice(body).context("parsing /v1/embeddings JSON")?;
-    let encoding = match req.encoding_format.as_deref().unwrap_or("float") {
-        "float" => EncodingFormat::Float,
-        "base64" => EncodingFormat::Base64,
-        other => bail!(
-            "unsupported encoding_format {other:?} (expected \"float\" or \"base64\")"
-        ),
-    };
     let max_dim = st.cfg.projection_dim;
-    let dimensions = req.dimensions.unwrap_or(max_dim);
-    ensure!(
-        dimensions > 0 && dimensions <= max_dim,
-        "dimensions {dimensions} out of range 1..={max_dim}"
-    );
-    let normalize = req.normalize.unwrap_or(true);
+    let (encoding, dimensions, normalize) = embedding_options(
+        req.encoding_format.as_deref(),
+        req.dimensions,
+        req.normalize,
+        max_dim,
+    )?;
+    let dimensions = dimensions.unwrap_or(max_dim);
     let transform = match &req.image_transform {
         Some(s) => s.parse::<TransformKind>()?,
         None => st.defaults.image_transform,
@@ -775,26 +739,4 @@ fn send_err(
     } else {
         http::respond_raw(stream, status, "application/json", &[], &body)
     }
-}
-
-/// Standard RFC 4648 base64 encoder (used for `encoding_format: "base64"`).
-pub fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
-        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
-    }
-    out
 }

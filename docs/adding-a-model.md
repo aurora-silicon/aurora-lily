@@ -1,0 +1,121 @@
+# Adding a generation model
+
+The [engine contracts](architecture.md#adding-a-generation-model) separate
+the model graph from serving. [Glimmer](glimmer.md) is a dense Vulkan
+example with a sliding cache, full attention and an optional assistant.
+
+## Establish the checkpoint contract
+
+Record the exact checkpoint revision, quantization, reference runtime and
+tokenizer. Check dimensions, tensor layouts, attention schedule, special
+tokens, normalization and output scaling at load time. Follow the reference
+one token at a time with the same token IDs. Compare logits or log
+probabilities as well as winners. A positive scale can leave the greedy
+winner unchanged while altering sampled acceptance.
+
+Check how the template ends a message and a turn. Glimmer uses a message
+boundary between recipients, including reasoning, tool calls and replies.
+Exercise escaped user text, stops, streaming and tool results separately.
+
+## Choose existing operations by shape
+
+| Operation | Starting point | Check before sharing |
+|---|---|---|
+| Mapped GGUF weights | `gguf::Mapped` | Block type, row stride, padded and real vocabulary |
+| Short projections | `kernels::projection::gemv_sets_chunked` | Input type, compatible weights, maximum rows per dispatch |
+| Long prompt projections | `glimmer::graph` | Matrix unit availability, conversion scratch and fallback |
+| Gated grouped-query attention | `kernels::inkling2::glimmer_attention` | Head width, grouping, attention sink, relative bias and cache layout |
+| Expert routing | `kernels::grouped_moe` and `experts::expert_cache` | Routed rows, expert residency and memory limits |
+| Prefix persistence | `engine::PrefixVisitor` and `glimmer::cache` | Segment order, ring wrap, restore into a shorter prefix |
+
+For Glimmer a six-row verification (one input and five drafts) fits one
+eight-row Q4_K projection dispatch. Nine rows need a second dispatch.
+Measure both sides of each crossover before choosing a default. Keep the
+same reduction when a tail chunk is shorter. Test attention across a local
+window wrap and a prefill chunk boundary. A parallel write must leave every
+key needed by the earliest query intact. Include that extra storage and
+temporary growth allocations in `MemoryPolicy`.
+
+## Feed prompts and restore sessions
+
+Use `engine::prefill::chunks` for fixed-size prompt runs. The callback
+advances the target and any assistant context before it returns. Only the
+last run can produce the initial draw. The returned count is the exact
+resumable prefix, including when cancellation happens before the first
+submission. Validate token IDs and reserve capacity in the graph.
+`with_lookahead` also lends the next slice so a paged embedding can stage
+it while the GPU runs. Qwen4 keeps its adaptive scheduling loop for runs
+whose sizes depend on earlier results.
+
+For a circular cache, set `engine::cache::Ring` to the logical window and
+the allocated slot count. `runs(pos)` visits the live rows oldest first.
+Glimmer uses those runs as views and reads the same segments from disk.
+Gemma uses `transfers` to pack a fixed-size allocation, leaving the unused
+tail untouched. Before taking an earlier checkpoint, call `holds` with the
+first position fed after restore and the maximum number of speculative
+writes beyond the committed position. Include both target and draft rings.
+
+Use `copy_prefix` for contiguous elements of the same type, and
+`host_copy_at` for strided layouts such as Qwen36's per-head KV. Both
+require idle host-visible storage. For a group of device copies, pass
+source and destination pairs in submission order to `blit_tensors`.
+The graph remains responsible for synchronization and for deciding which
+state must be restored after a rejection.
+
+## Connect an assistant
+
+1. Validate the assistant against `DFlash2TargetInfo`. Identify the exact
+   residual taps and whether the assistant consumes normalized embeddings.
+   Glimmer consumes raw embeddings and completed layer outputs. Inkling
+   normalizes its embeddings first.
+2. Materialize context keys and values as the target advances. Use
+   `DFlash2Config::attn_block_len` to distinguish causal prefixes from a
+   bidirectional block that needs every mask slot. The verification cap can
+   be smaller than the block.
+3. Use `encode_draft_block_body` and `encode_draft_block_tail` around the
+   target's output projection. Keep position selection, barriers and queue
+   dependencies with the graph. See `qwen4exp::spec` for GPU selection of
+   the next anchor and `glimmer::spec` for host selection.
+4. After completion, use `engine::proposals::Proposals::new` when the first token is a
+   proposal, or `after_anchor` when slot zero is the input. Confidence always
+   starts at zero. Pass `None` for an ungated run. Otherwise set
+   `VerifyCost` from the measured first and marginal costs relative to one
+   target row. `VerifyCost::DEFAULT` is a fallback calibrated on Qwen4.
+5. Use `stage` to remember exactly which proposals own the sampled
+   distributions, or `read` if the graph already tracks them. Check early
+   stops, rejected rows, penalty counts and external copy proposals.
+   Use `VerifySampling` and `spec_control::kept_rows` for the common parts.
+
+For chained MTP, `Proposals::stage_chain` passes the live token IDs and
+scores to the model's selection function. Qwen36 gates on cumulative
+probability. GLM also checks the probability of each later slot. Both keep
+the complete sampled chain. Models using the narrow Qwen draft head can
+store `engine::draft_vocab::DraftVocab` with each session and checkpoint.
+
+## Register and exercise the backend
+
+Add one row to `generation_backends!` in [the registry](../src/registry.rs).
+Include any platform condition, a module identifier, the Rust type, the
+checkpoint environment variable, whether the base checkpoint must support
+disk restore, and a pattern covering all architecture aliases. The row
+generates both conformance cases. Capabilities of a loaded model still come
+from `Capabilities::of`. For a standard GGUF, implement
+`LanguageModel::gguf_stop_ids` using the checkpoint tokenizer. The server
+reads the context limit from the architecture key. Qwen4 converts its
+different GGUF schema before registry dispatch.
+
+For a Linux Glimmer checkpoint, after setting `LILY_GLIMMER_GGUF` and
+`LILY_DFLASH2`, run the following on a machine with sufficient memory.
+
+```sh
+cargo test --locked --lib glimmer
+cargo test --locked --lib engine::
+cargo test --locked --test test_engine_conformance -- \
+  --ignored --test-threads=1 glimmer::
+```
+
+The base case requires disk restore. The assisted case exercises seeded
+replay and rollback. See [the matrix](../tools/README.md#benchengine_matrixpy)
+for interleaved release comparisons. Separate prefill from decode and test
+both predictable and low-acceptance inputs. A synthetic benchmark cannot
+establish a universal draft depth.

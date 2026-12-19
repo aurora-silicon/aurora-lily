@@ -6,8 +6,6 @@
 //! runs from `cargo test` without Python. The `.npy` input is untracked;
 //! the test says so and returns when it is absent.
 
-use std::path::Path;
-
 use super::*;
 use crate::metal::MetalContext;
 use crate::npy;
@@ -62,7 +60,7 @@ fn sample(record: &serde_json::Value) -> (Vec<usize>, Vec<f64>) {
 #[ignore = "requires LILY_MODEL_DIR_FLASH with the vision tower and goldens/large/*.npy"]
 fn the_tower_reproduces_the_333x777_golden_sample() {
     let Ok(dir) = std::env::var("LILY_MODEL_DIR_FLASH") else { return };
-    let goldens = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/reference/goldens");
+    let goldens = crate::fixtures::root().join("tools/reference/goldens");
     let pixels_path =
         goldens.join("large/preprocess_333x777_cap2097152.pixel_values.npy");
     if !pixels_path.exists() {

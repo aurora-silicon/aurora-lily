@@ -25,6 +25,8 @@
 //!   `lm_head`, exact row-wise top-16, and the rank-256 bilinear Markov
 //!   candidate selector — all in one GPU pass with zero CPU round-trips.
 
+pub(crate) use crate::engine::proposals::{Proposals, VerifyCost};
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -698,6 +700,11 @@ pub fn dflash2_hybrid_env() -> bool {
     std::env::var("LILY_DFLASH2_HYBRID").map_or(true, |v| v != "0")
 }
 
+/// Keep the collection and self-gating decisions on the same setting.
+pub(crate) fn draft_gate_env() -> bool {
+    std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0")
+}
+
 /// Truncates a DFlash2 proposal sequence (`tokens`, paired with top-1 selector
 /// softmax probabilities `probs`) to the prefix maximizing expected emitted
 /// tokens per verify step (`exp_tok / cost(k)`).
@@ -740,7 +747,8 @@ pub fn gate_dflash2_proposals_with_cost(
 /// Default DFlash2 proposal gate (`SLOPE = 0.16`, `min_k = 1`), tuned for
 /// models with low `m = 1 -> 2` verify jump (`Qwen4-35B-A3B`).
 pub fn gate_dflash2_proposals(tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
-    gate_dflash2_proposals_with_cost(tokens, probs, 1.16, 0.16, false)
+    let cost = VerifyCost::DEFAULT;
+    gate_dflash2_proposals_with_cost(tokens, probs, cost.first, cost.marginal, false)
 }
 
 /// Active speculative drafter when both DFlash2 and full-context MTP (`blk.40`)
@@ -2350,26 +2358,10 @@ impl DFlash2State {
             k_rings.push(Tensor::zeros(ctx, k.shape(), DType::BF16)?);
             v_rings.push(Tensor::zeros(ctx, v.shape(), DType::BF16)?);
         }
-        let mut blits = Vec::with_capacity(self.k_rings.len() * 2);
-        for (src, dst) in self.k_rings.iter().zip(&k_rings) {
-            blits.push(BlitCopy {
-                src,
-                src_offset: 0,
-                dst,
-                dst_offset: 0,
-                len: src.byte_len(),
-            });
-        }
-        for (src, dst) in self.v_rings.iter().zip(&v_rings) {
-            blits.push(BlitCopy {
-                src,
-                src_offset: 0,
-                dst,
-                dst_offset: 0,
-                len: src.byte_len(),
-            });
-        }
-        ctx.blit_copy(&blits)?;
+        crate::engine::cache::blit_tensors(
+            ctx,
+            self.k_rings.iter().zip(&k_rings).chain(self.v_rings.iter().zip(&v_rings)),
+        )?;
         Ok(DFlash2Snapshot { k_rings, v_rings })
     }
 
@@ -2385,27 +2377,14 @@ impl DFlash2State {
                 self.layer_ring_slots[l] = src.shape()[0];
             }
         }
-        let mut blits = Vec::with_capacity(self.k_rings.len() * 2);
-        for (dst, src) in self.k_rings.iter().zip(&snap.k_rings) {
-            blits.push(BlitCopy {
-                src,
-                src_offset: 0,
-                dst,
-                dst_offset: 0,
-                len: src.byte_len(),
-            });
-        }
-        for (dst, src) in self.v_rings.iter().zip(&snap.v_rings) {
-            blits.push(BlitCopy {
-                src,
-                src_offset: 0,
-                dst,
-                dst_offset: 0,
-                len: src.byte_len(),
-            });
-        }
         self.rng_counter.set(0);
-        ctx.blit_copy(&blits)
+        crate::engine::cache::blit_tensors(
+            ctx,
+            snap.k_rings
+                .iter()
+                .zip(&self.k_rings)
+                .chain(snap.v_rings.iter().zip(&self.v_rings)),
+        )
     }
 
     pub fn copy_from(&mut self, ctx: &MetalContext, from: &Self) -> Result<()> {
@@ -2416,27 +2395,14 @@ impl DFlash2State {
                 self.layer_ring_slots[l] = src.shape()[0];
             }
         }
-        let mut blits = Vec::with_capacity(self.k_rings.len() * 2);
-        for (dst, src) in self.k_rings.iter().zip(&from.k_rings) {
-            blits.push(BlitCopy {
-                src,
-                src_offset: 0,
-                dst,
-                dst_offset: 0,
-                len: src.byte_len(),
-            });
-        }
-        for (dst, src) in self.v_rings.iter().zip(&from.v_rings) {
-            blits.push(BlitCopy {
-                src,
-                src_offset: 0,
-                dst,
-                dst_offset: 0,
-                len: src.byte_len(),
-            });
-        }
         self.rng_counter.set(0);
-        ctx.blit_copy(&blits)
+        crate::engine::cache::blit_tensors(
+            ctx,
+            from.k_rings
+                .iter()
+                .zip(&self.k_rings)
+                .chain(from.v_rings.iter().zip(&self.v_rings)),
+        )
     }
 }
 

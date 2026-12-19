@@ -12,19 +12,29 @@ import subprocess
 import sys
 import tempfile
 
-CHECKPOINTS = {
-    "qwen4exp": "LILY_MODEL_DIR_FLASH",
-    "qwen36": "LILY_QWEN36_GGUF",
-    "gemma4": "LILY_GEMMA4_GGUF",
-    "glm53": "LILY_GLM53_GGUF",
-    "deepseek4": "LILY_DS4_GGUF",
-    "inkling2": "LILY_INKLING2_GGUF",
-    "mistral5": "LILY_MISTRAL5_DIR",
-}
+
+def discover(binary, args):
+    """Ask the prebuilt test executable which backends it actually contains."""
+    text = run([binary, "--exact", "generation_backends", "--nocapture"], args,
+               before_run=False)
+    lines = re.findall(r"LILY_BACKENDS=(.+)$", text, re.MULTILINE)
+    if len(lines) != 1:
+        raise ValueError("missing backend list, rebuild test_engine_conformance")
+    rows = json.loads(lines[0])
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("empty or malformed backend list")
+    checkpoints = {}
+    for row in rows:
+        if (not isinstance(row, list) or len(row) != 2
+                or not all(isinstance(s, str) and s for s in row)
+                or row[0] in checkpoints):
+            raise ValueError("duplicate or malformed backend registration")
+        checkpoints[row[0]] = row[1]
+    return checkpoints
 
 
-def run(command, args):
-    if args.before_run:
+def run(command, args, *, before_run=True):
+    if before_run and args.before_run:
         subprocess.run([args.before_run], check=True, timeout=30)
     result = subprocess.run(command, stdout=subprocess.PIPE, text=True,
                             timeout=args.timeout, check=False)
@@ -88,8 +98,8 @@ def benchmark(args, checkpoint, drafts, row):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=CHECKPOINTS, action="append",
-                        help="repeat to select backends, defaults to all seven")
+    parser.add_argument("--backend", action="append",
+                        help="repeat to select backends, defaults to all compiled backends")
     parser.add_argument("--speculation", action="store_true",
                         help="also require a two-token drafter for each selection")
     parser.add_argument("--conformance", required=True)
@@ -108,10 +118,17 @@ def main():
     if (min(args.repeats, args.prompt_len, args.decode_steps, args.timeout) < 1
             or not 0 <= args.max_regression <= 100):
         parser.error("require positive counts and regression tolerance in [0, 100]")
+    try:
+        checkpoints = discover(args.conformance, args)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        parser.error(str(exc))
+    for backend in args.backend or []:
+        if backend not in checkpoints:
+            parser.error(f"unknown backend {backend!r}, choose from {', '.join(checkpoints)}")
     results = {"prompt_len": args.prompt_len, "decode_steps": args.decode_steps,
                "max_regression_percent": args.max_regression, "cases": []}
-    for backend in args.backend or CHECKPOINTS:
-        variable = CHECKPOINTS[backend]
+    for backend in args.backend or checkpoints:
+        variable = checkpoints[backend]
         for drafts in ([0, 2] if args.speculation else [0]):
             case = backend + ("::speculation" if drafts else "::session")
             row = {"case": case, "passed": False}

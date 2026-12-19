@@ -14,7 +14,7 @@ use std::time::Instant;
 use super::*;
 
 fn repo() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    crate::fixtures::root()
 }
 
 // ---------------------------------------------------------------------------

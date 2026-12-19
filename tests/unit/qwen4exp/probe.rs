@@ -30,7 +30,7 @@ use crate::qwen4exp::vision::VisionTower;
 use crate::qwen4exp::{NgramStorage, Qwen4ExpModel};
 
 fn reference_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/reference")
+    crate::fixtures::root().join("tools/reference")
 }
 
 fn read_json(path: &Path) -> Value {

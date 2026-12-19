@@ -11,6 +11,8 @@ use super::model::{
     CompState, Ds4Model, Ds4State, Enc, Logits, PREFILL_ROWS, Scratch, verify_rows_for,
     wide_verify_ok,
 };
+use crate::engine::cache::{clone_tensor, host_copy};
+use crate::engine::prefill;
 use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
 };
@@ -84,23 +86,6 @@ impl Ds4Model {
         state.sched.drafted(block.len());
         Ok(block)
     }
-}
-
-/// Copies `src`'s first `bytes` into `dst` through host memory (both
-/// shared-storage, the GPU idle on them).
-fn host_copy(src: &Tensor, dst: &Tensor, bytes: usize) {
-    assert!(bytes <= src.byte_len() && bytes <= dst.byte_len());
-    // SAFETY: both buffers are host-visible and hold at least `bytes`; the
-    // GPU is idle on them by the callers' contracts.
-    unsafe {
-        core::ptr::copy_nonoverlapping(src.contents_ptr(), dst.contents_ptr(), bytes);
-    }
-}
-
-fn clone_tensor(ctx: &MetalContext, t: &Tensor) -> Result<Tensor> {
-    let c = Tensor::zeros(ctx, t.shape(), t.dtype())?;
-    host_copy(t, &c, t.byte_len());
-    Ok(c)
 }
 
 /// The part of a state that is not append-only: each layer's raw window
@@ -298,17 +283,10 @@ impl Ds4Model {
     ) -> Result<usize> {
         ensure!(!tokens.is_empty(), "empty prefill");
         state.ensure_capacity(ctx, state.pos + tokens.len())?;
-        let chunks: Vec<&[u32]> = tokens.chunks(PREFILL_ROWS).collect();
-        let mut fed = 0;
-        for (i, chunk) in chunks.iter().enumerate() {
-            if stop() {
-                return Ok(fed);
-            }
-            let last = i + 1 == chunks.len();
+        prefill::chunks(tokens, PREFILL_ROWS, stop, |chunk, last| {
             let logits =
                 if last && draw.is_some() { Logits::Last } else { Logits::None };
             self.run(ctx, state, scratch, chunk, logits, None)?;
-            fed += chunk.len();
             if let (true, Some(d)) = (last, draw) {
                 let pass = ctx.begin()?;
                 let out = scratch.next_token.view(0, &[1])?;
@@ -323,8 +301,8 @@ impl Ds4Model {
                 )?;
                 pass.commit_wait()?;
             }
-        }
-        Ok(fed)
+            Ok(())
+        })
     }
 }
 
@@ -381,7 +359,7 @@ impl crate::engine::Prefill for Ds4Model {
         state: &mut Ds4State,
         scratch: &mut Scratch,
         tokens: &[u32],
-        vision: Option<&crate::qwen4exp::VisionInput<'_>>,
+        vision: Option<&crate::engine::media::VisionInput<'_>>,
         stop: &dyn Fn() -> bool,
     ) -> Result<usize> {
         ensure!(vision.is_none(), "DeepSeek V4 Flash has no vision path here");
@@ -543,6 +521,10 @@ impl crate::engine::Speculation for Ds4Model {
 
 impl LanguageModel for Ds4Model {
     const MODEL_ID: &'static str = "deepseek-v4-flash";
+
+    fn gguf_stop_ids(g: &crate::gguf::Gguf) -> Result<Option<Vec<u32>>> {
+        super::tokenizer::stop_ids(g).map(Some)
+    }
 
     fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
         let mut model = Ds4Model::load(ctx, path)?;

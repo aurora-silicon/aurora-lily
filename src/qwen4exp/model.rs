@@ -15,6 +15,7 @@ use anyhow::{Context as _, Result, ensure};
 use std::cell::Cell;
 use std::rc::Rc;
 
+use crate::engine::prefill;
 use crate::engine::{
     BatchRow, CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions,
     PrefixVisitor, RowsInFlight, RowsStepTiming, ScratchApi, Segment, SnapshotApi,
@@ -711,18 +712,7 @@ fn clone_tensors(ctx: &MetalContext, sources: &[&Tensor]) -> Result<Vec<Tensor>>
         .iter()
         .map(|t| Tensor::zeros(ctx, t.shape(), t.dtype()))
         .collect::<Result<Vec<_>>>()?;
-    let blits: Vec<BlitCopy<'_>> = sources
-        .iter()
-        .zip(&copies)
-        .map(|(src, dst)| BlitCopy {
-            src,
-            src_offset: 0,
-            dst,
-            dst_offset: 0,
-            len: src.byte_len(),
-        })
-        .collect();
-    ctx.blit_copy(&blits)?;
+    crate::engine::cache::blit_tensors(ctx, sources.iter().copied().zip(&copies))?;
     Ok(copies)
 }
 
@@ -4011,13 +4001,12 @@ impl Qwen4ExpModel {
             }
             return Ok(fed);
         }
-        let chunks: Vec<&[u32]> = tokens.chunks(self.prefill_chunk).collect();
         #[cfg(target_os = "linux")]
         let use_ane_any = self
             .weights
             .ane_prefill
             .as_ref()
-            .is_some_and(|a| chunks.iter().any(|c| c.len() >= a.min_rows));
+            .is_some_and(|a| tokens.len().min(self.prefill_chunk) >= a.min_rows);
         #[cfg(not(target_os = "linux"))]
         let use_ane_any = false;
         // Staging ahead: while the GPU runs chunk k from one staging buffer,
@@ -4029,16 +4018,13 @@ impl Qwen4ExpModel {
         // gathers: chunk k+1's ids follow the history advanced over chunk k.
         let ahead = !use_ane_any
             && self.ngram_ahead
-            && chunks.len() > 1
+            && tokens.len() > self.prefill_chunk
             && ple_w.is_some_and(|w| w.table.is_paged())
             && capacity.ple.as_ref().is_some_and(|p| p.stage_alt.is_some());
         let buffer = |k: usize| if ahead { k % 2 } else { 0 };
         let mut staged_ahead = false;
-        let mut fed = 0;
-        for (k, &chunk) in chunks.iter().enumerate() {
-            if stop.is_some_and(|stop| stop()) {
-                return Ok(fed);
-            }
+        let cancelled = || stop.is_some_and(|stop| stop());
+        let feed = |k: usize, chunk: &[u32], next: Option<&[u32]>| {
             // The ids, and with a paged embedding the chunk's rows from the
             // file (on the critical path: counted with the staging).
             let embed_started = std::time::Instant::now();
@@ -4122,10 +4108,10 @@ impl Qwen4ExpModel {
                 let encoded_at = std::time::Instant::now();
                 let pending = encoded.commit()?;
                 // The next chunk's rows, while this one runs.
-                let next = chunks.get(k + 1).filter(|_| ahead);
+                let next = next.filter(|_| ahead);
                 staged_ahead = false;
                 let mut ahead_span = None;
-                if let (Some(&next), Some(w), Some(cap), Some(pst)) =
+                if let (Some(next), Some(w), Some(cap), Some(pst)) =
                     (next, ple_w, &capacity.ple, &state.ple)
                 {
                     let from = crate::metal::host_secs();
@@ -4186,14 +4172,14 @@ impl Qwen4ExpModel {
                 }
             }
             state.pos += chunk.len();
-            fed += chunk.len();
             if let Some(pst) = &mut state.ple {
                 pst.hist = NgramHasher::advance(pst.hist, chunk);
             }
             // The chunk's recurrent kernels wrote the other window buffers.
             state.conv_slot = 1 - state.conv_slot;
-        }
-        Ok(fed)
+            Ok(())
+        };
+        prefill::with_lookahead(tokens, self.prefill_chunk, &cancelled, feed)
     }
 
     /// Whether a multi-chunk prefill stages the next chunk's n-gram rows

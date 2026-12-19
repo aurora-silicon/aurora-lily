@@ -7,10 +7,11 @@ fn chronological_window_survives_wrap_and_verify() {
     for slots in [WINDOW + PREFILL, 4096] {
         for pos in [0, 1, WINDOW, slots - 1, slots, slots + 1, 3 * slots + 115, CONTEXT]
         {
-            let slots_read: Vec<_> = cache::runs(pos, slots)
-                .into_iter()
-                .flat_map(|(start, n)| start..start + n)
-                .collect();
+            let slots_read: Vec<_> =
+                crate::engine::cache::Ring { window: WINDOW, slots }
+                    .runs(pos)
+                    .flat_map(|(start, n)| start..start + n)
+                    .collect();
             assert_eq!(
                 slots_read,
                 (pos.saturating_sub(WINDOW)..pos)

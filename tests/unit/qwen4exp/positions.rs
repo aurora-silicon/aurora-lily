@@ -3,17 +3,13 @@
 //! `hf_vision_positions_*` goldens (input ids, the three axes, `rope_deltas`),
 //! plus the text-only identity and the span validation.
 
-use std::path::Path;
-
 use serde_json::Value;
 
 use super::*;
 use crate::kernels::{MROPE_SECTION, mrope_axis};
 
 fn golden(name: &str) -> Value {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tools/reference/goldens")
-        .join(name);
+    let path = crate::fixtures::root().join("tools/reference/goldens").join(name);
     serde_json::from_slice(&std::fs::read(&path).expect("golden file")).expect("json")
 }
 

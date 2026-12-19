@@ -71,6 +71,7 @@ use anyhow::{Context as _, Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::engine::ngram::{BackgroundPreload, NgramStorage};
 use crate::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
     VisionMode, VisionTower,
@@ -79,10 +80,9 @@ use crate::generate::{DecodeCheckpointer, GenerateOptions, Generator};
 use crate::kernels::attention::KvFormat;
 use crate::kernels::sample::SamplingParams;
 use crate::metal::MetalContext;
-use crate::qwen4exp::NgramStorage;
 use crate::qwen4exp::image::ImageLimits;
-use crate::qwen4exp::ngram::BackgroundPreload;
 use crate::qwen4exp::weights::SessionContext;
+use crate::registry::EmbeddingBackend;
 use crate::thinking::{ThinkingTexts, ThinkingTokens};
 use api::{Defaults, ImagePolicy, Kind, Prepared};
 use request::{Admitted, Alone, Decoded, Ending, Opened};
@@ -260,7 +260,7 @@ pub struct ServeOptions {
     pub dflash2: Option<std::path::PathBuf>,
     /// Optional Adaptive-Looped-Qwen4 core sidecar (`--loop-sidecar`;
     /// `LILY_LOOP_SIDECAR` when `None`).
-    pub loop_sidecar: Option<crate::qwen4exp::loop_sidecar::LoopSidecarOptions>,
+    pub loop_sidecar: Option<crate::engine::sidecar::LoopSidecarOptions>,
     /// The most the process should take, in bytes (`--memory-limit-gb`;
     /// `None`: planned from the machine's memory alone).
     pub memory_limit: Option<u64>,
@@ -1019,7 +1019,7 @@ impl<M: LanguageModel> Engine<M> {
         let started = Instant::now();
         let loop_sidecar = match &options.loop_sidecar {
             Some(o) => Some(o.clone()),
-            None => crate::qwen4exp::loop_sidecar::LoopSidecarOptions::from_env()?,
+            None => crate::engine::sidecar::LoopSidecarOptions::from_env()?,
         };
         let default_load_mtp = if loop_sidecar.is_some() { 0 } else { 2 };
         let session_checkpoints = options.checkpoints_per_session
@@ -1875,42 +1875,15 @@ fn gguf_config(path: &Path) -> Result<Value> {
         }));
     }
     let mut config = serde_json::json!({ "model_type": arch });
-    #[cfg(target_os = "linux")]
-    if arch == crate::glimmer::ARCH {
-        crate::glimmer::validate(&g)?;
-        config["eos_token_id"] = serde_json::json!(crate::glimmer::STOPS);
-        config["max_position_embeddings"] =
-            serde_json::json!(g.u64("muse-glimmer.context_length")?);
-    }
-    if arch == crate::deepseek4::config::ARCH {
-        let stops = crate::deepseek4::tokenizer::stop_ids(&g)?;
-        config["eos_token_id"] = serde_json::json!(stops);
-        config["max_position_embeddings"] =
-            serde_json::json!(g.u64(&format!("{arch}.context_length"))?);
-    } else if arch == crate::glm53::config::ARCH {
-        let stops = crate::glm53::tokenizer::stop_ids(&g)?;
-        config["eos_token_id"] = serde_json::json!(stops);
-        config["max_position_embeddings"] =
-            serde_json::json!(g.u64(&format!("{arch}.context_length"))?);
-    } else if arch == crate::gemma4::config::ARCH {
-        let stops = crate::gemma4::tokenizer::stop_ids(&g)?;
-        config["eos_token_id"] = serde_json::json!(stops);
-        config["max_position_embeddings"] =
-            serde_json::json!(g.u64(&format!("{arch}.context_length"))?);
-    } else if arch == crate::inkling2::config::ARCH_LOOP
-        || arch == crate::inkling2::config::ARCH_PLAIN
-    {
-        let stops = crate::inkling2::tokenizer::stop_ids(&g)?;
-        config["eos_token_id"] = serde_json::json!(stops);
-        config["max_position_embeddings"] =
-            serde_json::json!(g.u64(&format!("{arch}.context_length"))?);
-    } else if arch == crate::embeddinggemma2::config::ARCH {
-        config["eos_token_id"] = serde_json::json!(Vec::<u32>::new());
-        config["max_position_embeddings"] =
-            serde_json::json!(g.u64(&format!("{arch}.context_length"))?);
-    }
-    if crate::qwen36::config::is_arch(&arch) {
-        let stops = crate::qwen36::tokenizer::stop_ids(&g)?;
+    let stops = crate::dispatch_generation_model!(
+        arch.as_str(),
+        |M| M::gguf_stop_ids(&g)?,
+        |other| match EmbeddingBackend::identify(other) {
+            Some(EmbeddingBackend::Gemma2) => Some(Vec::new()),
+            _ => None,
+        },
+    );
+    if let Some(stops) = stops {
         config["eos_token_id"] = serde_json::json!(stops);
         config["max_position_embeddings"] =
             serde_json::json!(g.u64(&format!("{arch}.context_length"))?);
@@ -2218,13 +2191,14 @@ pub fn run(model_dir: &Path, options: ServeOptions) -> Result<()> {
     // it (`crate::instance`).
     crate::instance::acquire()?;
     let model_type = checkpoint_model_type(model_dir)?;
-    if model_type == crate::mistral_embed::MODEL_TYPE {
+    let embedding = EmbeddingBackend::identify(&model_type);
+    if embedding == Some(EmbeddingBackend::Mistral) {
         return crate::mistral_embed::serve::run(model_dir, options);
     }
     // Before any other thread exists, so they all inherit the mask and the
     // stop signals only ever reach the thread that waits for them.
     let signals = signal::Signals::block()?;
-    if model_type == crate::embeddinggemma2::config::ARCH {
+    if embedding == Some(EmbeddingBackend::Gemma2) {
         return run_embeddings(model_dir, options, signals);
     }
     crate::dispatch_generation_model!(

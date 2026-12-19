@@ -3,7 +3,7 @@
 //! --ignored --test-threads=1 qwen4exp::`. Set that module's checkpoint variable
 //! first. Select just `qwen4exp::session` for a checkpoint without a drafter.
 //!
-//! Each backend needs only a registration below. A missing file, the wrong
+//! Backends come from the production registry. A missing file, the wrong
 //! architecture or a missing requested head must fail an explicitly run test.
 
 use std::cell::Cell;
@@ -36,15 +36,28 @@ macro_rules! backend {
     };
 }
 
-// The last column marks required persistence for a base checkpoint.
-backend!(qwen4exp, lily::qwen4exp::Qwen4ExpModel, "LILY_MODEL_DIR_FLASH", true);
-backend!(qwen36, lily::qwen36::Qwen36Model, "LILY_QWEN36_GGUF", true);
-backend!(gemma4, lily::gemma4::Gemma4Model, "LILY_GEMMA4_GGUF", false);
-backend!(glm53, lily::glm53::Glm53Model, "LILY_GLM53_GGUF", false);
-backend!(deepseek4, lily::deepseek4::Ds4Model, "LILY_DS4_GGUF", false);
-backend!(inkling2, lily::inkling2::Inkling2Model, "LILY_INKLING2_GGUF", false);
-#[cfg(target_os = "linux")]
-backend!(mistral5, lily::mistral5::Nano, "LILY_MISTRAL5_DIR", true);
+macro_rules! cases {
+    (@rows [] $($(#[$attr:meta])* $name:ident, $model:ty, $var:literal,
+        $disk:literal, $pat:pat,)*) => {
+        $(
+            $(#[$attr])*
+            backend!($name, $model, $var, $disk);
+        )*
+
+        // Let the matrix discover the exact set compiled into this binary,
+        // including platform-specific backends, without a GPU or weights.
+        #[test]
+        fn generation_backends() {
+            let rows = [
+                $($(#[$attr])* (stringify!($name), $var),)*
+            ];
+            assert!(!rows.is_empty());
+            println!("LILY_BACKENDS={}", serde_json::to_string(&rows).unwrap());
+        }
+    };
+}
+
+lily::generation_backends!([cases]);
 
 fn checkpoint<Expected: LanguageModel>(
     var: &str,

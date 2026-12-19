@@ -1285,10 +1285,8 @@ fn gemm_q4_grouped_bit_identical_to_previous_kernel() {
 /// usage profile (`tools/bench/expert-usage-qwen38-flash-next.json`),
 /// scaled by largest remainder.
 fn usage_counts(layer: usize, s: usize) -> Vec<usize> {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tools/bench/expert-usage-qwen38-flash-next.json"
-    );
+    let path =
+        crate::fixtures::root().join("tools/bench/expert-usage-qwen38-flash-next.json");
     let v: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path).expect("usage profile"))
             .expect("json");

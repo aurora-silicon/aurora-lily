@@ -1821,11 +1821,15 @@ impl PreparedEmbedding {
     }
 }
 
-fn validate_embedding_header(
-    request: &EmbeddingRequest,
-    cfg: &crate::embeddinggemma2::config::Config,
+/// Validate output options before either embedding engine decodes media
+/// or admits work to its GPU queue. Keep an omitted dimension distinct.
+pub(crate) fn embedding_options(
+    encoding: Option<&str>,
+    dimensions: Option<usize>,
+    normalize: Option<bool>,
+    max_dim: usize,
 ) -> Result<(EmbeddingFormat, Option<usize>, bool)> {
-    let format = match request.encoding_format.as_deref() {
+    let format = match encoding {
         None | Some("float") => EmbeddingFormat::Float,
         Some("base64") => EmbeddingFormat::Base64,
         Some(other) => {
@@ -1834,14 +1838,26 @@ fn validate_embedding_header(
             )
         }
     };
-    if let Some(d) = request.dimensions {
+    if let Some(d) = dimensions {
         ensure!(
-            (1..=cfg.embd_out).contains(&d),
+            (1..=max_dim).contains(&d),
             "dimensions {d} out of range 1..={}",
-            cfg.embd_out
+            max_dim
         );
     }
-    Ok((format, request.dimensions, request.normalize.unwrap_or(true)))
+    Ok((format, dimensions, normalize.unwrap_or(true)))
+}
+
+fn validate_embedding_header(
+    request: &EmbeddingRequest,
+    cfg: &crate::embeddinggemma2::config::Config,
+) -> Result<(EmbeddingFormat, Option<usize>, bool)> {
+    embedding_options(
+        request.encoding_format.as_deref(),
+        request.dimensions,
+        request.normalize,
+        cfg.embd_out,
+    )
 }
 
 fn validate_token_sequences(
