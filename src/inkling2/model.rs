@@ -3381,7 +3381,14 @@ impl Inkling2Model {
                 && sc.moe_group_tiles.is_some()
                 && ik::sgemm_moe_name(layer.gate_up_exps.ty).is_some()
                 && ik::sgemm_moe_name(layer.down_exps.ty).is_some();
-            let fused_router_bucket = !sessions
+            // NVFP4 tiles of up to four assignments use the same two-lane
+            // dot product as decode. Share only gate/up. Grouped down would
+            // combine the two lanes before weighting each expert.
+            let share_gate = sessions
+                && cfg!(target_os = "linux")
+                && rows <= 4
+                && layer.gate_up_exps.ty == crate::gguf::GgmlType::Nvfp4;
+            let fused_router_bucket = (!sessions || share_gate)
                 && (2..=8).contains(&rows)
                 && !use_moe_mu
                 && layer.slot_of.is_none()
@@ -3465,6 +3472,27 @@ impl Inkling2Model {
             let use_scalar_moe = sessions
                 || rows == 1
                 || (layer.slot_of.is_some() && !use_moe_mu && !use_moe_sgemm);
+            // Worst-case tile count for up to eight assignments per expert tile.
+            let max_tiles = rows_k.min((rows_k + 7 * self.cfg.n_expert) / 8);
+            let grouped_gate = || {
+                ik::moe_gu_m4_ex(
+                    ctx,
+                    cp,
+                    &sc.ffn_normed,
+                    &layer.gate_up_exps,
+                    &sc.sorted_rk,
+                    &sc.moe_tiles,
+                    &sc.moe_n_tiles,
+                    fused_router_bucket.then_some(16),
+                    layer.gate_up_scale.as_ref(),
+                    &sc.situ_out,
+                    max_tiles,
+                    self.cfg.ff_expert,
+                    self.cfg.n_expert_used,
+                    self.cfg.situ_beta,
+                    self.cfg.situ_linear_beta,
+                )
+            };
             if use_scalar_moe {
                 let (exp_for_weights, gu_scale_arg, dn_scale_arg, per_rk_scale) =
                     if let Some(slot_of) = &layer.slot_of {
@@ -3504,21 +3532,25 @@ impl Inkling2Model {
                             false,
                         )
                     };
-                ik::moe_gate_up_situ_ex(
-                    ctx,
-                    cp,
-                    &sc.ffn_normed,
-                    &layer.gate_up_exps,
-                    exp_for_weights,
-                    gu_scale_arg,
-                    per_rk_scale,
-                    &sc.situ_out,
-                    rows_k,
-                    self.cfg.ff_expert,
-                    self.cfg.n_expert_used,
-                    self.cfg.situ_beta,
-                    self.cfg.situ_linear_beta,
-                )?;
+                if fused_router_bucket {
+                    grouped_gate()?;
+                } else {
+                    ik::moe_gate_up_situ_ex(
+                        ctx,
+                        cp,
+                        &sc.ffn_normed,
+                        &layer.gate_up_exps,
+                        exp_for_weights,
+                        gu_scale_arg,
+                        per_rk_scale,
+                        &sc.situ_out,
+                        rows_k,
+                        self.cfg.ff_expert,
+                        self.cfg.n_expert_used,
+                        self.cfg.situ_beta,
+                        self.cfg.situ_linear_beta,
+                    )?;
+                }
                 cp.memory_barrier()?;
                 if fuse_decode_sconv4 {
                     let k = self.cfg.n_expert_used;
@@ -3624,7 +3656,6 @@ impl Inkling2Model {
                     self.cfg.situ_linear_beta,
                 )?;
             } else {
-                // Grouped multi-row MoE (up to 8 tokens per expert tile) for prefill & verify.
                 if !fused_router_bucket {
                     ik::moe_bucket(
                         ctx,
@@ -3638,27 +3669,7 @@ impl Inkling2Model {
                     )?;
                     cp.memory_barrier()?;
                 }
-                // Worst-case tile count for M_TILE=8: min(rows_k, (rows_k + 7*E) / 8).
-                let max_tiles = rows_k.min((rows_k + 7 * self.cfg.n_expert) / 8);
-                let ind_gu = fused_router_bucket.then_some(16);
-                let ind_dn = fused_router_bucket.then_some(32);
-                ik::moe_gu_m4_ex(
-                    ctx,
-                    cp,
-                    &sc.ffn_normed,
-                    &layer.gate_up_exps,
-                    &sc.sorted_rk,
-                    &sc.moe_tiles,
-                    &sc.moe_n_tiles,
-                    ind_gu,
-                    layer.gate_up_scale.as_ref(),
-                    &sc.situ_out,
-                    max_tiles,
-                    self.cfg.ff_expert,
-                    self.cfg.n_expert_used,
-                    self.cfg.situ_beta,
-                    self.cfg.situ_linear_beta,
-                )?;
+                grouped_gate()?;
                 cp.memory_barrier()?;
                 ik::moe_down_m4_ex(
                     ctx,
@@ -3668,7 +3679,7 @@ impl Inkling2Model {
                     &sc.sorted_rk,
                     &sc.moe_tiles,
                     &sc.moe_n_tiles,
-                    ind_dn,
+                    fused_router_bucket.then_some(32),
                     &sc.down_out,
                     max_tiles,
                     h,
