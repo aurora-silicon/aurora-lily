@@ -59,11 +59,7 @@ impl Inkling2State {
                 ring.transfers(pos, stride).map(move |(at, _, n)| (t, at, n))
             })
         });
-        let histories = self.slots.iter().flat_map(|s| {
-            [&s.k_hist, &s.v_hist, &s.attn_hist, &s.ffn_hist]
-                .map(|t| (t, 0, t.byte_len()))
-        });
-        rings.chain(histories)
+        rings.chain([(&self.histories, 0, self.histories.byte_len())])
     }
 
     /// The CPU reads shared GPU storage slowly on M1. Copy the whole
@@ -164,11 +160,7 @@ impl DecodeStateApi for Inkling2State {
 
     fn reset(&mut self) -> Result<()> {
         self.pos = 0;
-        for s in &mut self.slots {
-            for h in [&s.k_hist, &s.v_hist, &s.attn_hist, &s.ffn_hist] {
-                h.zero_fill();
-            }
-        }
+        self.histories.zero_fill();
         if let Some(ds) = &mut self.dspark {
             ds.reset();
         }
@@ -258,18 +250,8 @@ impl DecodeStateApi for Inkling2State {
     }
 
     fn bytes(&self) -> usize {
-        let slots_bytes: usize = self
-            .slots
-            .iter()
-            .map(|s| {
-                s.k.byte_len()
-                    + s.v.byte_len()
-                    + s.k_hist.byte_len()
-                    + s.v_hist.byte_len()
-                    + s.attn_hist.byte_len()
-                    + s.ffn_hist.byte_len()
-            })
-            .sum();
+        let slots_bytes = self.histories.byte_len()
+            + self.slots.iter().map(|s| s.k.byte_len() + s.v.byte_len()).sum::<usize>();
         let ds_bytes: usize = self.dspark.as_ref().map_or(0, |ds| {
             ds.k_ctx.iter().map(Tensor::byte_len).sum::<usize>()
                 + ds.v_ctx.iter().map(Tensor::byte_len).sum::<usize>()

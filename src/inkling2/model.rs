@@ -160,6 +160,7 @@ pub struct Inkling2State {
     pub max_capacity: usize,
     pub slots: Vec<SlotCache>,
     pub(super) window: usize,
+    pub(super) histories: Tensor,
     pub dspark: Option<DsparkState>,
     pub dflash2: Option<crate::dflash2::DFlash2State>,
     pub hybrid: Option<crate::dflash2::HybridDrafter>,
@@ -177,6 +178,16 @@ impl Inkling2State {
         swa_slots: usize,
     ) -> Result<Self> {
         let hist_len = cfg.sconv_l_cache - 1;
+        // Each visit has four independent histories. Lay their views out
+        // in disk order so a checkpoint can move them in one transfer.
+        let size = recurrent_bytes_for_rows(cfg, 0) / DType::F32.size();
+        let histories = Tensor::zeros(ctx, &[size], DType::F32)?;
+        let mut cursor = 0;
+        let mut history = |width: usize| -> Result<Tensor> {
+            let view = histories.view(cursor, &[hist_len, width])?;
+            cursor += hist_len * width;
+            Ok(view)
+        };
         // These short rings all grow together. Avoid a device allocation
         // per key and per value when admitting a new request.
         let mut short = None;
@@ -213,12 +224,13 @@ impl Inkling2State {
                 slots: n_slots,
                 k: kv()?,
                 v: kv()?,
-                k_hist: Tensor::zeros(ctx, &[hist_len, kw], DType::F32)?,
-                v_hist: Tensor::zeros(ctx, &[hist_len, kw], DType::F32)?,
-                attn_hist: Tensor::zeros(ctx, &[hist_len, h], DType::F32)?,
-                ffn_hist: Tensor::zeros(ctx, &[hist_len, h], DType::F32)?,
+                k_hist: history(kw)?,
+                v_hist: history(kw)?,
+                attn_hist: history(h)?,
+                ffn_hist: history(h)?,
             });
         }
+        debug_assert_eq!(cursor, size);
         static NEXT_STATE_ID: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
         Ok(Inkling2State {
@@ -227,6 +239,7 @@ impl Inkling2State {
             capacity: cap,
             max_capacity: max_cap,
             window: cfg.window,
+            histories,
             slots,
             dspark: None,
             dflash2: None,
