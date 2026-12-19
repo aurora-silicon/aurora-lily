@@ -561,6 +561,12 @@ fn query_ane_caps(fd: i32) -> Result<DrmAneGetCaps> {
 /// Queries a single `/dev/accel/accel*` device node. Returns `Ok(None)` if it is
 /// a non-ANE accel device.
 pub fn probe_device(path: &Path) -> Result<Option<AneDeviceInfo>> {
+    Ok(probe_device_with_caps(path)?.map(|(info, _)| info))
+}
+
+fn probe_device_with_caps(
+    path: &Path,
+) -> Result<Option<(AneDeviceInfo, DrmAneGetCaps)>> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -573,7 +579,7 @@ pub fn probe_device(path: &Path) -> Result<Option<AneDeviceInfo>> {
     }
     let caps = query_ane_caps(fd)
         .with_context(|| format!("DRM_IOCTL_ANE_GET_CAPS on {}", path.display()))?;
-    Ok(Some(AneDeviceInfo {
+    let info = AneDeviceInfo {
         path: path.to_path_buf(),
         driver_name,
         driver_desc,
@@ -583,7 +589,8 @@ pub fn probe_device(path: &Path) -> Result<Option<AneDeviceInfo>> {
         chip_family: caps.chip_family,
         cap_flags: effective_cap_flags(&caps),
         wedged: read_wedged(path),
-    }))
+    };
+    Ok(Some((info, caps)))
 }
 
 /// Scans `/dev/accel/accel*` and returns every node driven by the `"ane"` DRM driver.
@@ -823,8 +830,8 @@ pub fn build_sections_from_hwx(hwx: &[u8]) -> Result<HwxSections> {
     let prog_desc =
         prog_desc.ok_or_else(|| anyhow!("HWX missing program descriptor"))?;
     ensure!(
-        !surfaces.is_empty() && surfaces.len() <= DRM_ANE_H16_SURFACES,
-        "HWX surface count {} outside 1..={DRM_ANE_H16_SURFACES}",
+        (2..=DRM_ANE_H16_SURFACES_MAX).contains(&surfaces.len()),
+        "HWX surface count {} outside 2..={DRM_ANE_H16_SURFACES_MAX}",
         surfaces.len()
     );
     let text_start = text_sec.offset as usize;
@@ -884,12 +891,20 @@ pub fn build_sections_from_hwx(hwx: &[u8]) -> Result<HwxSections> {
         };
     }
 
-    // Assign buffer IDs: output = 4, inputs = 5, 6, ..., scratch = next.
-    let mut next_in = 5u32;
+    // Reserve consecutive output IDs from 4 so single-output programs keep
+    // input IDs 5, 6, ... regardless of segment order. Scratch follows inputs.
+    let outputs = surfaces.iter().filter(|s| s.direction == SURFACE_DIR_OUTPUT).count();
+    ensure!(
+        outputs > 0 && outputs < surfaces.len(),
+        "HWX requires at least one input and one output"
+    );
+    let mut next_out = 4u32;
+    let mut next_in = next_out + outputs as u32;
     let mut surf_ids = Vec::with_capacity(surfaces.len());
     for s in &surfaces {
         if s.direction == SURFACE_DIR_OUTPUT {
-            surf_ids.push(4);
+            surf_ids.push(next_out);
+            next_out += 1;
         } else {
             ensure!(
                 s.direction == SURFACE_DIR_INPUT,
@@ -1369,6 +1384,29 @@ fn needs_extended_load_surfaces(surfaces: &[AneSurfaceDesc]) -> bool {
     surfaces.len() > DRM_ANE_H16_SURFACES || outputs > 1
 }
 
+/// Extended LOAD needs both limit fields, added together in DRM minor 3.
+fn check_extended_load_limits(
+    minor: i32,
+    caps: &DrmAneGetCaps,
+    surfaces: &[AneSurfaceDesc],
+) -> Result<()> {
+    let end = std::mem::offset_of!(DrmAneGetCaps, h16_max_outputs) + size_of::<u32>();
+    ensure!(
+        minor >= 3 && caps.size as usize >= end,
+        "ANE driver does not advertise extended H16_LOAD limits"
+    );
+    let outputs = surfaces.iter().filter(|s| s.is_output()).count();
+    ensure!(
+        surfaces.len() <= caps.h16_max_surfaces as usize
+            && outputs <= caps.h16_max_outputs as usize,
+        "HWX needs {} surfaces and {outputs} outputs, driver supports {} surfaces and {} outputs",
+        surfaces.len(),
+        caps.h16_max_surfaces,
+        caps.h16_max_outputs
+    );
+    Ok(())
+}
+
 /// Decodes kernel-reported surface descriptors from `DrmAneH16Load`, reading
 /// `ext_surface_size` / `ext_surface_direction` for slots 4..16 when
 /// `DRM_ANE_H16_LOAD_SURFACES` (`extended`) is set.
@@ -1439,7 +1477,7 @@ impl AneH16Program {
         sections: Option<&HwxSections>,
         external_surface_fds: Option<&[i32]>,
     ) -> Result<Self> {
-        let info = probe_device(dev_path)?.ok_or_else(|| {
+        let (info, caps) = probe_device_with_caps(dev_path)?.ok_or_else(|| {
             anyhow!("{} is not an ANE accel node", dev_path.display())
         })?;
         ensure!(
@@ -1506,8 +1544,11 @@ impl AneH16Program {
         ];
 
         let hwx_surfaces = hwx_surface_descs(hwx)?;
-        let use_extended_surfaces =
-            info.drm_minor >= 3 && needs_extended_load_surfaces(&hwx_surfaces);
+        let extended = needs_extended_load_surfaces(&hwx_surfaces);
+        if sections.is_none() && extended {
+            check_extended_load_limits(info.drm_minor, &caps, &hwx_surfaces)?;
+        }
+        let use_extended_surfaces = info.drm_minor >= 3 && extended;
 
         let mut args = DrmAneH16Load {
             hwx_ptr: hwx.as_ptr() as u64,

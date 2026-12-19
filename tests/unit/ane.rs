@@ -21,7 +21,18 @@ fn build_synthetic_hwx(
     with_kernel: bool,
     with_scratch: bool,
 ) -> Vec<u8> {
-    // Build a minimal valid __TEXT,__text task stream with one 11-word task
+    synthetic_io(subtype, bar_slots, with_kernel, with_scratch, 1, 1)
+}
+
+fn synthetic_io(
+    subtype: u32,
+    bar_slots: &[u32],
+    with_kernel: bool,
+    with_scratch: bool,
+    inputs: usize,
+    outputs: usize,
+) -> Vec<u8> {
+    // Build a minimal valid __TEXT,__text task stream with one task
     // referencing every BAR slot in `bar_slots` via non-masked register headers.
     let mut text = vec![0u8; HWX_PROLOGUE_BYTES];
     let hdr_words = 9u32;
@@ -86,26 +97,26 @@ fn build_synthetic_hwx(
     // Place __text payload right after header + load commands (we patch fileoff after).
     let text_seg_pos = cmds.len();
     add_seg(&mut cmds, &mut ncmds, "__TEXT", "__text", 0x0, text.len() as u64, 5, 0);
-    add_seg(
-        &mut cmds,
-        &mut ncmds,
-        "__FVMLIB",
-        "__in0",
-        input_addr,
-        0x4000,
-        SURFACE_DIR_INPUT,
-        0,
-    );
-    add_seg(
-        &mut cmds,
-        &mut ncmds,
-        "__FVMLIB",
-        "__out0",
-        output_addr,
-        0x8000,
-        SURFACE_DIR_OUTPUT,
-        0,
-    );
+    let mut surface_addrs = Vec::new();
+    for (count, direction, base, size, name) in [
+        (inputs, SURFACE_DIR_INPUT, input_addr, 0x4000, "in"),
+        (outputs, SURFACE_DIR_OUTPUT, output_addr, 0x8000, "out"),
+    ] {
+        for i in 0..count {
+            let addr = base + i as u64 * size;
+            surface_addrs.push(addr);
+            add_seg(
+                &mut cmds,
+                &mut ncmds,
+                "__FVMLIB",
+                &format!("__{name}{i}"),
+                addr,
+                size,
+                direction,
+                0,
+            );
+        }
+    }
     if with_kernel {
         add_seg(
             &mut cmds,
@@ -129,14 +140,13 @@ fn build_synthetic_hwx(
     put_u32_le(&mut desc, 0, HWX_LC_DESCRIPTOR);
     put_u32_le(&mut desc, 4, desc_size as u32);
     put_u32_le(&mut desc, 8, 4);
-    for (idx, &slot) in bar_slots.iter().enumerate() {
-        let vm = match idx {
-            0 => output_addr,
-            1 => input_addr,
-            2 if with_kernel => kernel_addr,
-            _ if with_scratch => scratch_addr,
-            _ => input_addr,
-        };
+    // Bind surfaces in reverse segment order, then kernel and scratch.
+    let resources = surface_addrs
+        .into_iter()
+        .rev()
+        .chain(with_kernel.then_some(kernel_addr))
+        .chain(with_scratch.then_some(scratch_addr));
+    for (&slot, vm) in bar_slots.iter().zip(resources) {
         put_u64_le(&mut desc, 0x10 * (slot as usize + 1), vm);
     }
     cmds.extend_from_slice(&desc);
@@ -518,4 +528,129 @@ fn h16_load_extended_surfaces_flag_and_decoding() {
     assert!(decode_h16_load_surfaces(&args, true).is_err());
     args.surface_count = (DRM_ANE_H16_SURFACES_MAX + 1) as u32;
     assert!(decode_h16_load_surfaces(&args, true).is_err());
+}
+
+#[test]
+fn legacy_section_bytes() {
+    // All unspecified bytes, including padding, must stay zero.
+    let section = |len, words: &[(usize, u32)]| {
+        let mut bytes = vec![0; len];
+        for &(offset, value) in words {
+            put_u32_le(&mut bytes, offset, value);
+        }
+        bytes
+    };
+    for inputs in 1..=3 {
+        let slots: Vec<_> = (6..6 + inputs as u32 + 1).collect();
+        let hwx = synthetic_io(9, &slots, false, false, inputs, 1);
+        let sec = build_sections_from_hwx(&hwx).unwrap();
+        let count = inputs + 1;
+        let mut generic =
+            section(0x208 + count * 0x30, &[(0, 1), (4, 16), (0x204, count as u32)]);
+        let mut operation = section(0x410, &[(0, 1), (12, count as u32)]);
+        for i in 0..count {
+            let output = i == inputs;
+            let id = if output { 4 } else { 5 + i as u32 };
+            let entry = section(
+                0x30,
+                &[
+                    (0, 1),
+                    (4, id),
+                    (8, u32::from(output)),
+                    (16, if output { 2 } else { 1 }),
+                    (32, if output { 0x8000 } else { 0x4000 }),
+                    (40, 0xffff),
+                ],
+            );
+            let off = 0x208 + i * 0x30;
+            generic[off..off + 0x30].copy_from_slice(&entry);
+            let j = inputs - i;
+            put_u32_le(&mut operation, 16 + 8 * j, slots[j]);
+            put_u32_le(&mut operation, 20 + 8 * j, id);
+        }
+        assert_eq!(sec.generic, generic);
+        assert_eq!(sec.operation, operation);
+        assert_eq!(
+            sec.procedure,
+            section(
+                0x38,
+                &[
+                    (0, 1),
+                    (8, 24),
+                    (16, 32),
+                    (24, 1),
+                    (28, 3),
+                    (40, 1),
+                    (48, u32::MAX),
+                    (52, 4)
+                ]
+            )
+        );
+        assert_eq!(
+            sec.text_properties,
+            section(40, &[(0, 1), (12, 1), (32, 52 + 8 * count as u32)])
+        );
+    }
+}
+
+#[test]
+fn extended_section_ids_match_bar_bindings() {
+    for (inputs, outputs, scratch) in
+        [(4, 1, false), (1, 2, true), (1, 15, true), (15, 1, false)]
+    {
+        let count = inputs + outputs;
+        let entries = count + usize::from(scratch);
+        let slots: Vec<_> = (6..6 + entries as u32).collect();
+        let hwx = synthetic_io(9, &slots, false, scratch, inputs, outputs);
+        let sec = build_sections_from_hwx(&hwx).unwrap();
+        assert_eq!(read_u32_le(&sec.generic, 0x204).unwrap(), entries as u32);
+        assert_eq!(read_u32_le(&sec.operation, 12).unwrap(), entries as u32);
+        let mut ids = BTreeSet::new();
+        for i in 0..entries {
+            let id = read_u32_le(&sec.generic, 0x20c + i * 0x30).unwrap();
+            assert!(ids.insert(id));
+            let j = if i == count { i } else { count - 1 - i };
+            assert_eq!(read_u32_le(&sec.operation, 16 + 8 * j).unwrap(), slots[j]);
+            assert_eq!(read_u32_le(&sec.operation, 20 + 8 * j).unwrap(), id);
+        }
+        assert_eq!(ids, (4..4 + entries as u32).collect());
+    }
+}
+
+#[test]
+fn sections_reject_invalid_surface_sets() {
+    for (inputs, outputs) in [(16, 1), (1, 16), (2, 0), (0, 2)] {
+        let hwx = synthetic_io(9, &[6, 7], false, true, inputs, outputs);
+        let err = build_sections_from_hwx(&hwx).unwrap_err();
+        assert!(err.to_string().contains(if inputs + outputs > 16 {
+            "surface count"
+        } else {
+            "one input and one output"
+        }));
+    }
+}
+
+#[test]
+fn extended_load_requires_reported_limits() {
+    let caps = DrmAneGetCaps {
+        size: 40,
+        h16_max_surfaces: 16,
+        h16_max_outputs: 15,
+        ..Default::default()
+    };
+    for (inputs, outputs) in [(4, 1), (1, 2), (1, 15)] {
+        let hwx = synthetic_io(9, &[6, 7], false, false, inputs, outputs);
+        let surfaces = hwx_surface_descs(&hwx).unwrap();
+        let check = |minor, caps| check_extended_load_limits(minor, &caps, &surfaces);
+        check(3, caps).unwrap();
+        assert!(check(2, caps).is_err());
+        for limited in [
+            DrmAneGetCaps { size: 36, ..caps },
+            DrmAneGetCaps { h16_max_surfaces: 4, h16_max_outputs: 1, ..caps },
+            DrmAneGetCaps { h16_max_surfaces: surfaces.len() as u32 - 1, ..caps },
+            DrmAneGetCaps { h16_max_outputs: outputs as u32 - 1, ..caps },
+        ] {
+            assert!(check(3, limited).is_err());
+        }
+    }
 }
