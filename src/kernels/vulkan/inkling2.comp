@@ -3957,8 +3957,11 @@ void main() {
                         [[unroll]] for (uint m = 0u; m < 8u; m++) {
                             if (m >= cnt) break;
                             const uint64_t p = x_base + uint64_t(gum4_xoff[m]) * 4u + xo + 64u * s;
-                            a[m] = fma(d, dot(w0, I2ROF32x4(p).v[0]) + dot(w1, I2ROF32x4(p + 16u).v[0])
-                                        + dot(w2, I2ROF32x4(p + 32u).v[0]) + dot(w3, I2ROF32x4(p + 48u).v[0]), a[m]);
+                            // Pair the two halves of each packed word before
+                            // adding the words, as in the narrow tiles.
+                            float piece = dot(w0, I2ROF32x4(p).v[0]) + dot(w2, I2ROF32x4(p + 32u).v[0]);
+                            piece += dot(w1, I2ROF32x4(p + 16u).v[0]) + dot(w3, I2ROF32x4(p + 48u).v[0]);
+                            a[m] = fma(d, piece, a[m]);
                         }
                     }
                 }
@@ -4397,10 +4400,29 @@ void main() {
     const uint n_blks64 = KK >> 6u;
 
     if (cnt == 1u) {
+        // A rejected token can change this expert's tile width. Use the
+        // same unrolled sub-block loop as widths 2..4. On M1 and M4 the
+        // hand-expanded i2_nvfp4_dot64_single rounds differently here.
         const uint64_t xr0 = x_base + uint64_t(dm4_xoff[0]) * 4u;
         float a0 = 0.0;
         for (uint b = lane_t; b < n_blks64; b += 2u) {
-            i2_nvfp4_dot64_single(w_row + uint64_t(b) * 36u, xr0 + uint64_t(b) * 256u, a0);
+            const uint64_t bo = uint64_t(b) * 36u;
+            const uint64_t xo = uint64_t(b) * 256u;
+            const uint sw = I2ROU32(w_row + bo).v[0];
+            const uvec4 q0 = I2ROU32x4(w_row + bo + 4u).v[0];
+            const uvec4 q1 = I2ROU32x4(w_row + bo + 20u).v[0];
+            [[unroll]] for (uint sb = 0u; sb < 4u; sb++) {
+                const float d = i2_aos_ue4m3_x16k(sw >> (8u * sb));
+                const uint64_t p0 = xr0 + xo + 64u * sb;
+                const uint w0 = sb == 0u ? q0.x : (sb == 1u ? q0.z : (sb == 2u ? q1.x : q1.z));
+                const uint w1 = sb == 0u ? q0.y : (sb == 1u ? q0.w : (sb == 2u ? q1.y : q1.w));
+                vec4 wa, wb;
+                i2_nvfp4_decode_u1(w0, wa, wb);
+                float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
+                i2_nvfp4_decode_u1(w1, wa, wb);
+                s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
+                a0 = fma(d, s0v, a0);
+            }
         }
         a0 += subgroupShuffleXor(a0, 1u);
         if (lane_t == 0u) F32(arg(5)).v[dm4_rks[0] * H + n] = a0;
@@ -4544,8 +4566,9 @@ void main() {
                 [[unroll]] for (uint m = 0u; m < 8u; m++) {
                     if (m >= cnt) break;
                     const uint64_t p = x_base + uint64_t(dm4_xoff[m]) * 4u + xo + 64u * sb;
-                    a[m] = fma(d, dot(w0, I2ROF32x4(p).v[0]) + dot(w1, I2ROF32x4(p + 16u).v[0])
-                                + dot(w2, I2ROF32x4(p + 32u).v[0]) + dot(w3, I2ROF32x4(p + 48u).v[0]), a[m]);
+                    float piece = dot(w0, I2ROF32x4(p).v[0]) + dot(w2, I2ROF32x4(p + 32u).v[0]);
+                    piece += dot(w1, I2ROF32x4(p + 16u).v[0]) + dot(w3, I2ROF32x4(p + 48u).v[0]);
+                    a[m] = fma(d, piece, a[m]);
                 }
             }
         }

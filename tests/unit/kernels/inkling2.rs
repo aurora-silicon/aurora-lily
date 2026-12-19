@@ -943,10 +943,20 @@ fn mix_fused_2304_router_128_and_q8_moe_match_cpu() {
 /// with an independent CPU dot product. Separate inputs isolate down rounding.
 #[test]
 fn q8_expert_prefix_is_bit_exact_across_tile_counts() {
+    check_expert_prefix(GgmlType::Q8_0, 576, 288);
+}
+
+/// Exercise the native block counts. In particular, the one-row down
+/// projection must round identically to a shared expert after a rejection.
+#[cfg(target_os = "linux")]
+#[test]
+fn nvfp4_expert_prefix_is_bit_exact_across_tile_counts() {
+    check_expert_prefix(GgmlType::Nvfp4, 2304, 1152);
+}
+
+fn check_expert_prefix(ty: GgmlType, h: usize, ff: usize) {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(0x2139);
-    let (h, ff) = (576, 288);
-    let ty = GgmlType::Q8_0;
     let mut weights = |n, k| {
         let raw = random_moe_m8_blocks(&mut rng, ty, n * k);
         let mut cpu = vec![0.0; n * k];
