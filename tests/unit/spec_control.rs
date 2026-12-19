@@ -124,6 +124,29 @@ fn adaptive_depth_disabled_stays_pinned() {
 }
 
 #[test]
+fn suffix_only_matches_full_index_through_a_history_rebuild() {
+    let mut full = ContextCopy::new(true);
+    let mut suffix = ContextCopy::suffix_only();
+    assert!(suffix.is_enabled());
+    assert_eq!(suffix.table3.capacity() + suffix.table4.capacity(), 0);
+
+    // Fill the window, then force a rebuild with a nonempty retained prefix.
+    let prompt: Vec<_> = (0..MAX_HISTORY).map(|i| (i % 32) as u32).collect();
+    for chunk in [&prompt[..], &prompt[..], &prompt[..3], &prompt[3..19]] {
+        full.ingest(chunk);
+        suffix.ingest(chunk);
+        assert_eq!(suffix.buckets3, full.buckets3);
+        for limit in [1, 2, NARROW_COPY, MAX_COPY] {
+            assert_eq!(suffix.propose_suffix(limit), full.propose_suffix(limit));
+        }
+        assert!(full.propose(2, true).is_some());
+        assert_eq!(suffix.propose(2, true), None);
+    }
+    assert_eq!(suffix.history.len(), MAX_HISTORY + 16);
+    assert_eq!(suffix.propose_suffix(2), Some((vec![19, 20], SUFFIX_MAX_MATCH)));
+}
+
+#[test]
 fn context_copy_matches_fourgram_and_never_self_matches() {
     let mut cc = ContextCopy::new(true);
     let prompt = [10, 20, 30, 40, 50, 60, 70, 80, 99, 10, 20, 30, 40];

@@ -701,11 +701,22 @@ impl ContextCopy {
             };
         }
         Self {
-            enabled: true,
             wide_window,
-            history: Vec::with_capacity(4096),
             table4: vec![[0, 0]; TABLE_SIZE],
             table3: vec![[0, 0]; TABLE_SIZE],
+            ..Self::suffix_only()
+        }
+    }
+
+    /// Shared verification only proposes exact suffixes. Omit the two
+    /// short-match tables and their per-token writes, saving 1 MiB per request.
+    pub(crate) fn suffix_only() -> Self {
+        Self {
+            enabled: true,
+            wide_window: false,
+            history: Vec::with_capacity(4096),
+            table4: Vec::new(),
+            table3: Vec::new(),
             buckets3: HashMap::with_capacity(4096),
             prev_full_copy: false,
             miss_streak: 0,
@@ -730,8 +741,7 @@ impl ContextCopy {
         self.enabled && self.wide_window && self.prev_full_copy && self.cooldown == 0
     }
 
-    /// Appends `tokens` to the history window and indexes every new 3-gram and
-    /// 4-gram.
+    /// Index the new suffixes and any short matches needed by greedy drafting.
     pub fn ingest(&mut self, tokens: &[u32]) {
         if !self.enabled || tokens.is_empty() {
             return;
@@ -742,39 +752,41 @@ impl ContextCopy {
         } else {
             tokens
         };
-        if self.history.len() + slice.len() > 2 * MAX_HISTORY {
+        let mut start = self.history.len();
+        if start + slice.len() > 2 * MAX_HISTORY {
             let keep = MAX_HISTORY.saturating_sub(slice.len());
-            let drain = self.history.len().saturating_sub(keep);
-            self.history.drain(..drain);
-            self.rebuild_tables();
+            self.history.drain(..start.saturating_sub(keep));
+            // Rebuild the retained prefix and the appended tokens together.
+            self.table3.fill([0, 0]);
+            self.table4.fill([0, 0]);
+            self.buckets3.clear();
+            start = 0;
         }
-        let start = self.history.len();
         self.history.extend_from_slice(slice);
-        for end in start..self.history.len() {
-            self.index_at(end);
-        }
-    }
-
-    fn rebuild_tables(&mut self) {
-        self.table3.fill([0, 0]);
-        self.table4.fill([0, 0]);
-        self.buckets3.clear();
-        for end in 0..self.history.len() {
-            self.index_at(end);
+        // Choose the index once per chunk to keep this check out of the token loop.
+        if self.table3.is_empty() {
+            for end in start..self.history.len() {
+                self.index_at::<false>(end);
+            }
+        } else {
+            for end in start..self.history.len() {
+                self.index_at::<true>(end);
+            }
         }
     }
 
     #[inline]
-    fn index_at(&mut self, end: usize) {
+    fn index_at<const SHORT: bool>(&mut self, end: usize) {
         let pos1 = (end + 1) as u32;
         if end >= 2 {
             let (a, b, c) =
                 (self.history[end - 2], self.history[end - 1], self.history[end]);
-            let bucket = hash3(a, b, c);
-            let slot = &mut self.table3[bucket];
-            if slot[0] != pos1 {
-                slot[1] = slot[0];
-                slot[0] = pos1;
+            if SHORT {
+                let slot = &mut self.table3[hash3(a, b, c)];
+                if slot[0] != pos1 {
+                    slot[1] = slot[0];
+                    slot[0] = pos1;
+                }
             }
             let entry = self.buckets3.entry(key3(a, b, c)).or_default();
             if entry.last().copied() != Some(end as u32) {
@@ -784,7 +796,7 @@ impl ContextCopy {
                 entry.push(end as u32);
             }
         }
-        if end >= 3 {
+        if SHORT && end >= 3 {
             let b = hash4(
                 self.history[end - 3],
                 self.history[end - 2],
@@ -877,7 +889,7 @@ impl ContextCopy {
         max_len: usize,
         allow_trigram: bool,
     ) -> Option<(Vec<u32>, usize)> {
-        if !self.enabled || self.cooldown > 0 || max_len == 0 {
+        if self.table3.is_empty() || self.cooldown > 0 || max_len == 0 {
             return None;
         }
         let n = self.history.len();
