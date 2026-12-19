@@ -6,14 +6,15 @@ use crate::{
     metal::MetalContext,
     tensor::{DType, Tensor},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{io::Read, path::Path};
 
 /// Record the generation before opening the GGUF. A replacement or an
 /// edit between sampled weight blocks invalidates the disk cache too.
 pub(crate) fn file_generation(path: &Path) -> Result<String> {
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path)?;
+    let m = std::fs::metadata(path)
+        .with_context(|| format!("reading {}", path.display()))?;
     Ok(format!("{}-{}-{}-{}", m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
 }
 
