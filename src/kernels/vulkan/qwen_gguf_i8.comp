@@ -132,7 +132,10 @@ void main() {
 // Buffers: 0 aq_b (U32x2), 1 am_b (F32), 2 W (Q8_0), 3 C (BF16 [M, ldc]).
 // Params: 4 M, 5 N, 6 K (multiple of 32), 7 row_bytes, 8 ldc, 9 c_col_off.
 // Grid: (ceil(N / 64), ceil(M / 64), 1), threadgroup (128, 1, 1).
-#ifdef KERNEL_qg_gemm_q8_0_nt_nax_i8_direct
+#if defined(KERNEL_qg_gemm_q8_0_nt_nax_i8_direct) \
+ || defined(KERNEL_qg_gemm_q8_0_nt_nax_i8_direct_m16)
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer QgiU16RO { uint16_t v[]; };
+
 void q8d_store_block(uint64_t c_base, uint ldc, uint c_col_off, uint M, uint N,
                      uint n_out, uint m_out, vec4 a0, vec4 a1) {
     if (n_out >= N) return;
@@ -159,7 +162,9 @@ vec4 q8d_pmul4(float s, vec4 v) {
     precise vec4 r = s * v;
     return r;
 }
+#endif
 
+#ifdef KERNEL_qg_gemm_q8_0_nt_nax_i8_direct
 void main() {
     const uint M = arg_u32(4), N = arg_u32(5), K = arg_u32(6);
     const uint row_bytes = arg_u32(7), ldc = arg_u32(8), c_col_off = arg_u32(9);
@@ -257,5 +262,74 @@ void main() {
     [[unroll]] for (uint mb = 0u; mb < 4u; ++mb) {
         q8d_store_block(c_base, ldc, c_col_off, M, N, n0 + lr, m0 + 16u * mb + lc, acc0[mb], acc1[mb]);
     }
+}
+#endif
+
+// ===========================================================================
+// 3. Direct Q8_0 INT8 GEMM for M <= 16 (single 16-row M-block)
+// ===========================================================================
+// Avoids 4x redundant M-step execution on M <= 16 (e.g. DFlash2 draft blocks)
+// while keeping bit-identical arithmetic and 1024-thread occupancy (16 N/WG).
+// Grid: (ceil(N / 16), 1, 1), threadgroup (32, 1, 1).
+#ifdef KERNEL_qg_gemm_q8_0_nt_nax_i8_direct_m16
+void main() {
+    const uint M = arg_u32(4), N = arg_u32(5), K = arg_u32(6);
+    const uint row_bytes = arg_u32(7), ldc = arg_u32(8), c_col_off = arg_u32(9);
+
+    const uint n0 = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * 16u;
+    if (n0 >= N || M == 0u) return;
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint lr = mat_lane_row(), lc = mat_lane_col();
+    const uint q_off0 = 2u + 8u * mat_a_half();
+    const uint16_t shift_ao = uint16_t(8u * mat_a_odd());
+
+    const uint64_t W_base = arg(2);
+    uint64_t b0 = W_base + uint64_t(min(n0 + lr, N - 1u)) * uint64_t(row_bytes);
+    uint64_t b1 = W_base + uint64_t(min(n0 + lr + 1u, N - 1u)) * uint64_t(row_bytes);
+
+    const uint K32 = K >> 5u;
+    U32x2 aq_b = U32x2(arg(0));
+    F32x4 am_b = F32x4(arg(1));
+    const uint lc4 = lc >> 2u;
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+
+    for (uint g32 = 0u; g32 < K32; ++g32) {
+        const uint16_t d0_h = QgiU16RO(b0).v[0];
+        const uint16_t d1_h = QgiU16RO(b1).v[0];
+        const u16vec4 q00 = QgiU16x4(b0 + q_off0).v[0];
+        const u16vec4 q01 = QgiU16x4(b0 + q_off0 + 16u).v[0];
+        const u16vec4 q10 = QgiU16x4(b1 + q_off0).v[0];
+        const u16vec4 q11 = QgiU16x4(b1 + q_off0 + 16u).v[0];
+        const uvec2 bv0 = aq_b.v[g32 * 64u + lane];
+        const uvec2 bv1 = aq_b.v[g32 * 64u + 32u + lane];
+        const vec4  sx  = am_b.v[g32 * 4u + lc4];
+        b0 += 34u;
+        b1 += 34u;
+
+        const float d0 = glm53_h2f(uint(d0_h)) * (1.0 / 127.0);
+        const float d1 = glm53_h2f(uint(d1_h)) * (1.0 / 127.0);
+        const i8vec4 v00 = i8vec4(q00 >> shift_ao);
+        const i8vec4 v01 = i8vec4(q01 >> shift_ao);
+        const i8vec4 v10 = i8vec4(q10 >> shift_ao);
+        const i8vec4 v11 = i8vec4(q11 >> shift_ao);
+        MatA_i8 ma0, ma1;
+        ma0[0] = v00.x; ma0[1] = v00.y; ma0[2] = v00.z; ma0[3] = v00.w;
+        ma0[4] = v10.x; ma0[5] = v10.y; ma0[6] = v10.z; ma0[7] = v10.w;
+        ma1[0] = v01.x; ma1[1] = v01.y; ma1[2] = v01.z; ma1[3] = v01.w;
+        ma1[4] = v11.x; ma1[5] = v11.y; ma1[6] = v11.z; ma1[7] = v11.w;
+        MatB_i8 mb_lo, mb_hi;
+        MAT_I8_OF_VEC2(mb_lo, bv0)
+        MAT_I8_OF_VEC2(mb_hi, bv1)
+        MatC_i32 ia = MatC_i32(0);
+        ia = coopMatMulAdd(ma0, mb_lo, ia);
+        ia = coopMatMulAdd(ma1, mb_hi, ia);
+        acc0 = fma(sx, q8d_pmul4(d0, vec4(ia[0], ia[1], ia[2], ia[3])), acc0);
+        acc1 = fma(sx, q8d_pmul4(d1, vec4(ia[4], ia[5], ia[6], ia[7])), acc1);
+    }
+
+    q8d_store_block(arg(3), ldc, c_col_off, M, N, n0 + lr, lc, acc0, acc1);
 }
 #endif
