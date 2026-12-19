@@ -204,10 +204,10 @@ from 192. Rows with different chunk counts can need more combines.
 On Vulkan, two to four sessions can share the BF16 attention output
 projection when it runs in the fused short-convolution kernel. Each row
 reads and advances its own three-token history. The matrix-unit path
-keeps its existing projection. Resident NVFP4 layers also group requests
-that choose the same expert so they can reuse the gate and up weights.
-The down projection stays per session because decode weights each lane
-before summing across experts.
+keeps its existing projection. In the first experiment, resident NVFP4
+layers also grouped requests that chose the same expert to reuse the
+gate and up weights. These intermediate builds still issued the down
+projection separately for each session.
 
 On the M4 Air, four interleaved runs per build and row count compared
 grouped attention alone, then the shared BF16 projection, then both
@@ -235,3 +235,58 @@ Separate four-row profiles on the 48-visit fixture showed 48 projection
 dispatches per step, down from 192, and 44 grouped NVFP4 gate/up
 dispatches. All timed token digests matched across builds. Both fixtures
 also passed the serial comparison for logits, draws and penalty counts.
+
+#### Batched expert projections on Vulkan (2026-12-19)
+
+In `de8126d`, resident NVFP4 and Q8_0 layers can share gate and up
+weights across requests routed to the same expert. The fused down
+projection interleaves sessions over the same output channels in one
+dispatch. It weights each lane before summing across experts and updates
+each request's own convolution history. The top-eight NVFP4 kernel
+processes pairs of output channels. A separate four-row profile counted
+1,011 dispatches per step across 48 visits, down from 1,443.
+
+Both tests below used mains power, Vulkan, GPU parking, greedy decoding,
+`LILY_ANE_PREFILL=0`, `--prompt-len 64` and `--gpu-timing`. The 48-visit
+fixture ran 32 steps with 16 experts per layer. The first six layers
+ran 128 steps with all 128 experts and no loop. Both used the first
+16,384 vocabulary entries. Values are aggregate decode tokens/s,
+median (range) of four interleaved pairs at each `--batch-rows` setting.
+The last column is the median of the four paired percentage changes.
+
+| Chip | Visits | Rows | Control | Batched projections | Paired change |
+|---|---:|---:|---:|---:|---:|
+| M1 | 48 | 1 | 11.15 (11.14–11.19) | 11.26 (11.24–11.27) | +0.9% |
+| M1 | 48 | 2 | 14.42 (14.40–14.43) | 19.11 (19.07–19.17) | +32.5% |
+| M1 | 48 | 4 | 16.66 (16.62–16.70) | 28.79 (28.75–28.89) | +72.9% |
+| M4 | 48 | 1 | 18.76 (18.51–19.15) | 19.36 (18.81–19.47) | +1.8% |
+| M4 | 48 | 2 | 26.93 (24.05–27.23) | 33.36 (29.95–33.65) | +23.9% |
+| M4 | 48 | 4 | 26.07 (23.17–26.32) | 48.07 (35.49–48.32) | +83.4% |
+| M1 | 6 | 1 | 78.55 (78.26–78.84) | 82.72 (82.28–83.14) | +5.3% |
+| M1 | 6 | 2 | 111.23 (110.93–111.53) | 131.99 (131.73–132.32) | +18.7% |
+| M1 | 6 | 4 | 131.97 (131.70–132.52) | 187.84 (187.71–187.99) | +42.3% |
+| M4 | 6 | 1 | 147.05 (146.58–147.81) | 148.28 (146.45–148.78) | +0.7% |
+| M4 | 6 | 2 | 207.54 (206.35–210.76) | 240.62 (240.05–240.94) | +16.0% |
+| M4 | 6 | 4 | 262.01 (257.87–262.92) | 339.18 (335.35–339.75) | +29.3% |
+
+Every pair had identical token digests on its own device. The slower
+fourth M4 pair is included. The controls used `2b2b423` on M4 and
+the same code with only the BF16 loop-order fix on M1. The M1 compiler
+had unrolled some one-row reductions differently from the wider ones,
+so the old build already gave different logits when another row joined.
+Tests compare logits, draws and penalty counts against serial decode
+and repeat with fully populated histories past the physical wrap.
+
+That BF16 fix can change a solo result on M1. A separate teacher-forced
+probe compared the top 32 logits at 196 positions on an earlier build
+(`1a4b14e`). The batched changes matched the ordered control exactly on
+both chips. Compared with the original build, one M1 position changed
+its top token. The old and new winning margins were 0.012 and 0.054.
+M4 matched throughout. The later NVFP4 verification fix in `de8126d`
+keeps the retained prefix independent of how many rejected tokens also
+chose its experts. The DSpark rollback and sampled replay checks passed
+on the M1 fixture with 48 visits and the full vocabulary.
+
+These results cover reduced checkpoints on Linux. Expert overlap is
+higher with 16 experts, and the six-layer run omits the loop and the
+last four layers. Neither run predicts full-checkpoint throughput.
