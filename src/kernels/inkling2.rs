@@ -2947,6 +2947,54 @@ fn dispatch_attn_combine<const SINK: bool>(
     )
 }
 
+/// Each partial holds a maximum, a sum and 128 weighted values. The
+/// split dispatches pack these by live chunk count, so adjacent rows
+/// with the same count have exactly the layout of a multi-row combine.
+pub(crate) const PARTIAL_WIDTH: usize = 130;
+
+/// The split kernels accept a zero-initialized `deferred` count for
+/// single-row session dispatches. They set it only if a combine is needed.
+/// A zero count means the attention kernel wrote its final output
+/// directly. Those rows occupy no partial space, but keep their output
+/// and gate positions between groups.
+pub(crate) fn combine_sessions(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    partial: &Tensor,
+    out: &Tensor,
+    gate: &Tensor,
+    n_head: usize,
+    counts: &[usize],
+) -> Result<()> {
+    if counts.iter().all(|&c| c == 0) {
+        return Ok(());
+    }
+    pass.level_barrier(&[partial])?;
+    let width = n_head * 128;
+    let mut start = 0;
+    let mut row = 0;
+    for group in counts.chunk_by(|a, b| a == b) {
+        let chunks = group[0];
+        let n = group.len();
+        if chunks != 0 {
+            let len = n * n_head * chunks * PARTIAL_WIDTH;
+            dispatch_attn_combine::<true>(
+                ctx,
+                pass,
+                &partial.view(start, &[len])?,
+                &out.view(row * width, &[n * width])?,
+                Some(&gate.view(row * width, &[n * width])?),
+                n,
+                n_head,
+                chunks,
+            )?;
+            start += len;
+        }
+        row += n;
+    }
+    Ok(())
+}
+
 /// Glimmer shares the 128-wide gated GQA kernels. Its shader variants
 /// omit the implicit sink. An extent of zero disables relative bias.
 #[cfg(target_os = "linux")]
@@ -3001,6 +3049,7 @@ pub(crate) fn glimmer_attention(
             "Glimmer split scratch too small"
         );
         attention_split_inner::<false>(
+            None,
             ctx,
             pass,
             q,
@@ -3031,7 +3080,8 @@ pub(crate) fn glimmer_attention(
 /// Split-K + GQA-shared relative-position bias attention with implicit zero sink
 /// (`head_dim = 128`). `partial` must hold at least `rows * n_head * ATTN_SPLIT_MAX_CHUNKS * 130` f32s.
 #[allow(clippy::too_many_arguments)]
-fn attention_split_inner<const SINK: bool>(
+pub(crate) fn attention_split_inner<const SINK: bool>(
+    deferred: Option<&mut usize>,
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     q: &Tensor,
@@ -3171,6 +3221,10 @@ fn attention_split_inner<const SINK: bool>(
     if chunks == 1 {
         return Ok(());
     }
+    if let Some(count) = deferred {
+        *count = chunks;
+        return Ok(());
+    }
     pass.level_barrier(&[partial])?;
     dispatch_attn_combine::<SINK>(ctx, pass, partial, out, gate, rows, n_head, chunks)
 }
@@ -3201,9 +3255,9 @@ pub fn attention_split_fused(
     log_alpha: f32,
 ) -> Result<()> {
     attention_split_inner::<true>(
-        ctx, pass, q, k_cache, v_cache, rel_table, sinks, partial, out, gate, q_clip,
-        None, rows, n_head, n_head_kv, pos0, slots, is_swa, window, extent, qk_clip,
-        log_floor, log_alpha,
+        None, ctx, pass, q, k_cache, v_cache, rel_table, sinks, partial, out, gate,
+        q_clip, None, rows, n_head, n_head_kv, pos0, slots, is_swa, window, extent,
+        qk_clip, log_floor, log_alpha,
     )
 }
 
@@ -3237,6 +3291,7 @@ pub fn attention_split_rel(
     log_alpha: f32,
 ) -> Result<()> {
     attention_split_inner::<true>(
+        None,
         ctx,
         pass,
         q,
@@ -3352,7 +3407,8 @@ pub fn attn_mu_split_grid_ex(
 /// `head_dim = 128`) for decode and small-batch verify (`rows >= 1`). Packs `rows * G` query heads
 /// into `BQ = 16` cooperative-matrix tiles and splits keys across the grid Z dimension.
 #[allow(clippy::too_many_arguments)]
-fn attention_mu_split_inner(
+pub(crate) fn attention_mu_split_inner(
+    deferred: Option<&mut usize>,
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     q: &Tensor,
@@ -3420,6 +3476,7 @@ fn attention_mu_split_inner(
                     let rp1 = rp.view(0, &[r1, n_head * 16])?;
                     let rp2 = rp.view(r1 * n_head * 16, &[r2, n_head * 16])?;
                     attention_mu_split_inner(
+                        None,
                         ctx,
                         pass,
                         &q1,
@@ -3447,6 +3504,7 @@ fn attention_mu_split_inner(
                     )?;
                     pass.memory_barrier()?;
                     return attention_mu_split_inner(
+                        None,
                         ctx,
                         pass,
                         &q2,
@@ -3477,6 +3535,7 @@ fn attention_mu_split_inner(
                     let rt2 =
                         rel_table.view(r1 * n_head * extent, &[r2, n_head * extent])?;
                     attention_mu_split_inner(
+                        None,
                         ctx,
                         pass,
                         &q1,
@@ -3504,6 +3563,7 @@ fn attention_mu_split_inner(
                     )?;
                     pass.memory_barrier()?;
                     return attention_mu_split_inner(
+                        None,
                         ctx,
                         pass,
                         &q2,
@@ -3612,6 +3672,10 @@ fn attention_mu_split_inner(
             threadgroup: (128, 1, 1),
         },
     )?;
+    if let Some(count) = deferred {
+        *count = chunks;
+        return Ok(());
+    }
     pass.level_barrier(&[partial])?;
     dispatch_attn_combine::<true>(ctx, pass, partial, out, gate, rows, n_head, chunks)
 }
@@ -3642,6 +3706,7 @@ pub fn attention_mu_split(
     log_alpha: f32,
 ) -> Result<()> {
     attention_mu_split_inner(
+        None,
         ctx,
         pass,
         q,
@@ -3760,6 +3825,7 @@ pub fn attention_mu_split_rel_dyn(
     log_alpha: f32,
 ) -> Result<()> {
     attention_mu_split_inner(
+        None,
         ctx,
         pass,
         q,
@@ -3825,7 +3891,8 @@ pub fn attention_m8_split_supported(ctx: &MetalContext) -> bool {
 /// `inkling2_attn_combine`, `head_dim = 128`) for decode and small-batch verify on GPUs
 /// without 16x16 matrix units.
 #[allow(clippy::too_many_arguments)]
-fn attention_m8_split_inner(
+pub(crate) fn attention_m8_split_inner(
+    deferred: Option<&mut usize>,
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     q: &Tensor,
@@ -3892,6 +3959,7 @@ fn attention_m8_split_inner(
                     let rp1 = rp.view(0, &[r1, n_head * 16])?;
                     let rp2 = rp.view(r1 * n_head * 16, &[r2, n_head * 16])?;
                     attention_m8_split_inner(
+                        None,
                         ctx,
                         pass,
                         &q1,
@@ -3919,6 +3987,7 @@ fn attention_m8_split_inner(
                     )?;
                     pass.memory_barrier()?;
                     return attention_m8_split_inner(
+                        None,
                         ctx,
                         pass,
                         &q2,
@@ -3949,6 +4018,7 @@ fn attention_m8_split_inner(
                     let rt2 =
                         rel_table.view(r1 * n_head * extent, &[r2, n_head * extent])?;
                     attention_m8_split_inner(
+                        None,
                         ctx,
                         pass,
                         &q1,
@@ -3976,6 +4046,7 @@ fn attention_m8_split_inner(
                     )?;
                     pass.memory_barrier()?;
                     return attention_m8_split_inner(
+                        None,
                         ctx,
                         pass,
                         &q2,
@@ -4090,6 +4161,10 @@ fn attention_m8_split_inner(
             threadgroup: (ATTN_M8_THREADS, 1, 1),
         },
     )?;
+    if let Some(count) = deferred {
+        *count = chunks;
+        return Ok(());
+    }
     pass.level_barrier(&[partial])?;
     dispatch_attn_combine::<true>(ctx, pass, partial, out, gate, rows, n_head, chunks)
 }
@@ -4120,6 +4195,7 @@ pub fn attention_m8_split(
     log_alpha: f32,
 ) -> Result<()> {
     attention_m8_split_inner(
+        None,
         ctx,
         pass,
         q,
@@ -4238,6 +4314,7 @@ pub fn attention_m8_split_rel_dyn(
     log_alpha: f32,
 ) -> Result<()> {
     attention_m8_split_inner(
+        None,
         ctx,
         pass,
         q,

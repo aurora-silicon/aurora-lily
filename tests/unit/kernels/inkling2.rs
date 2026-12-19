@@ -565,6 +565,86 @@ fn attention_split_matches_cpu_swa_and_global() {
     }
 }
 
+/// A direct result between split rows takes an output and gate slot
+/// but no partial space. The last pair must combine at a nonzero offset
+/// with the same arithmetic as the CPU-checked one-row path.
+#[test]
+fn attention_sessions_mix_direct_and_split_rows() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(225);
+    let positions = [63, 0, 127, 125];
+    let (rows, nh, nkv, cap, ext) = (positions.len(), 6, 2, 128, 64);
+    let width = nh * 128;
+    let mut random =
+        |len| Tensor::from_f32(&ctx, &f32s(&mut rng, len, -0.5, 0.5), &[len]).unwrap();
+    let q = random(rows * width);
+    let gate = random(rows * width);
+    let sinks = random(rows * nh);
+    let table = random(rows * nh * ext);
+    let k = random(cap * nkv * 128);
+    let v = random(cap * nkv * 128);
+    let kc = Tensor::zeros(&ctx, &[cap, nkv * 128], DType::F16).unwrap();
+    let vc = Tensor::zeros(&ctx, &[cap, nkv * 128], DType::F16).unwrap();
+    let stride = nh * ATTN_SPLIT_MAX_CHUNKS * PARTIAL_WIDTH;
+    let scratch = Tensor::zeros(&ctx, &[rows * stride], DType::F32).unwrap();
+    for dtype in [DType::F32, DType::BF16] {
+        let execute = |grouped: bool| {
+            let out = Tensor::zeros(&ctx, &[rows, width], dtype).unwrap();
+            let pass = ctx.begin_concurrent().unwrap();
+            kv_store(&ctx, &pass, &k, &v, &kc, &vc, cap, nkv * 128, 0, cap, false)
+                .unwrap();
+            pass.memory_barrier().unwrap();
+            let mut counts = [0; 4];
+            let mut used = 0;
+            for (i, pos) in positions.into_iter().enumerate() {
+                let row = |t: &Tensor, w: usize| t.view(i * w, &[w]).unwrap();
+                attention_split_inner::<true>(
+                    grouped.then_some(&mut counts[i]),
+                    &ctx,
+                    &pass,
+                    &row(&q, width),
+                    &kc,
+                    &vc,
+                    &row(&table, nh * ext),
+                    &row(&sinks, nh),
+                    &scratch.view(used, &[stride]).unwrap(),
+                    &row(&out, width),
+                    Some(&row(&gate, width)),
+                    None,
+                    None,
+                    1,
+                    nh,
+                    nkv,
+                    pos,
+                    cap,
+                    false,
+                    0,
+                    ext,
+                    22.627_417,
+                    0,
+                    0.0,
+                )
+                .unwrap();
+                if grouped {
+                    used += counts[i] * nh * PARTIAL_WIDTH;
+                } else {
+                    pass.memory_barrier().unwrap();
+                }
+            }
+            if grouped {
+                assert_eq!(counts, [4, 0, 8, 8]);
+                combine_sessions(&ctx, &pass, &scratch, &out, &gate, nh, &counts)
+                    .unwrap();
+            }
+            pass.commit_wait().unwrap();
+            out
+        };
+        let serial = execute(false);
+        let batch = execute(true);
+        assert!(serial.raw_bytes() == batch.raw_bytes(), "output {dtype:?}");
+    }
+}
+
 #[test]
 fn dspark_attn_split_matches_baseline() {
     let ctx = ctx();

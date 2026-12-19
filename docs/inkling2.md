@@ -15,7 +15,11 @@ without external conversion.
 
 Resident loads without a drafter or memory limit batch up to four
 requests during decode. Each request retains separate KV and short
-convolution histories for each visit to a layer. Use `--mtp-drafts 0`
+convolution histories for each visit to a layer. The GPU prepares these
+histories together, then computes attention with each request's own
+position and key chunks. Adjacent rows with the same number of partial
+results share a reduction. A row that writes its final result directly
+skips the reduction. Use `--mtp-drafts 0`
 to leave the companion unloaded or `--max-batch 1` for serial service.
 
 ## Files for 16 GB, 32 GB, 64 GB and 128 GB machines

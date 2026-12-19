@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result, ensure};
 use super::config::{Config, LoopLayout};
 use super::dspark::{DsparkState, Inkling2Dspark};
 use super::vision::Inkling2Vision;
-use crate::engine::rows::Layout;
+use crate::engine::rows::{Layout, Run};
 use crate::gguf::Mapped;
 use crate::gguf::{GgmlType, Gguf};
 use crate::kernels::glm53::{self as k, QWeight};
@@ -1330,7 +1330,12 @@ impl Inkling2Model {
             sinks: Tensor::zeros(ctx, &[r, max_nh], DType::F32)?,
             attn_partial: Tensor::zeros(
                 ctx,
-                &[ATTN_SPLIT_MAX_ROWS, max_nh, ik::ATTN_SPLIT_MAX_CHUNKS, 130],
+                &[
+                    ATTN_SPLIT_MAX_ROWS,
+                    max_nh,
+                    ik::ATTN_SPLIT_MAX_CHUNKS,
+                    ik::PARTIAL_WIDTH,
+                ],
                 DType::F32,
             )?,
             attn_out: Tensor::zeros(ctx, &[r, max_qw], DType::F32)?,
@@ -2501,14 +2506,61 @@ impl Inkling2Model {
                 && layer.wo.ty == GgmlType::Bf16
                 && layer.wo.cols.is_multiple_of(64)
                 && sc.xb.is_some();
-            for (run, within) in layout.chunks(ATTN_ROWS) {
+            let attn_out = if use_wo_bf16 {
+                sc.xb.as_ref().expect("BF16 attention scratch")
+            } else {
+                &sc.attn_out
+            };
+            // Sliding-window caches have the same capacity for every
+            // request. Global caches can differ, but impose no tile limit.
+            let slots = layout.state_at(0).slots[slot].slots;
+            let mu = ctx.matrix_units()
+                && self.cfg.head_dim == 128
+                && (!layer.is_swa || slots >= 128);
+            let m8 = ik::attention_m8_split_supported(ctx)
+                && self.cfg.head_dim == 128
+                && (!layer.is_swa || slots >= 64);
+            let m8_prefill = !ctx.matrix_units()
+                && ctx.matrix8_f16()
+                && ctx.max_workgroup_invocations() >= 128
+                && self.cfg.head_dim == 128
+                && (!layer.is_swa || slots >= 64);
+            let can_fuse =
+                self.cfg.rel_len == 16 && layer.attn_rel_bias.ty == GgmlType::F32;
+            let fused = |sub| {
+                can_fuse
+                    && if sub <= ATTN_SPLIT_MAX_ROWS { mu || m8 } else { m8_prefill }
+            };
+            let extent = |pos: usize, sub: usize| {
+                if layer.is_swa
+                    || (fused(sub) && sub <= ATTN_SPLIT_MAX_ROWS && pos_param.is_some())
+                {
+                    ext
+                } else {
+                    ext.min((pos + sub).max(1))
+                }
+            };
+
+            // A prompt must finish each turn before reusing its ring slots.
+            // Independent decode rows can prepare all histories and relative
+            // bias tables together. Wider relative projections need a
+            // separate clip pass before constructing their tables.
+            let grouped = sessions && rows > 1 && self.cfg.rel_len <= 16;
+            debug_assert!(!grouped || rows <= ATTN_SPLIT_MAX_ROWS);
+            let table_for = |run: &Run<'_, Inkling2State>| {
+                if grouped && !fused(1) {
+                    run.packed(&sc.rel_table, nh * ext)
+                } else {
+                    Ok(std::borrow::Cow::Borrowed(&sc.rel_table))
+                }
+            };
+            let prepare = |run: &Run<'_, Inkling2State>, within: usize| -> Result<()> {
                 let slot_cache = &run.state.slots[slot];
                 let sub_off = run.offset;
                 let sub = run.len;
                 let sub_pos0 = pos_gpu.map_or(run.state.pos, |(_, p)| p) + within;
                 let sub_parallel = sub > 8 && tr.is_none();
 
-                let q_sub = sc.q.view(sub_off * q_w, &[sub, q_w])?;
                 let k_sub = sc.k_raw.view(sub_off * kv_w, &[sub, kv_w])?;
                 let v_sub = sc.v_raw.view(sub_off * kv_w, &[sub, kv_w])?;
                 let k_dyn_sub = if layer.is_swa {
@@ -2521,15 +2573,6 @@ impl Inkling2Model {
                 } else {
                     Some(sc.v_dyn.view(sub_off * dyn_w, &[sub, dyn_w])?)
                 };
-                let r_sub = sc.r_proj.view(sub_off * rel_w, &[sub, rel_w])?;
-                let sinks_sub = sc.sinks.view(sub_off * nh, &[sub, nh])?;
-                let ao_sub = if use_wo_bf16 {
-                    sc.xb.as_ref().unwrap().view(sub_off * q_w, &[sub, q_w])?
-                } else {
-                    sc.attn_out.view(sub_off * q_w, &[sub, q_w])?
-                };
-                let gate_sub = sc.attn_gate.view(sub_off * q_w, &[sub, q_w])?;
-
                 if sub_parallel {
                     ik::kv_prep_prefill(
                         ctx,
@@ -2584,61 +2627,20 @@ impl Inkling2Model {
                         self.cfg.rms_eps,
                     )?;
                 }
-                let use_mu_split = ctx.matrix_units()
-                    && sub >= 1
-                    && sub <= ATTN_SPLIT_MAX_ROWS
-                    && self.cfg.head_dim == 128
-                    && (!layer.is_swa || slot_cache.slots >= 128);
-                let use_m8_split = ik::attention_m8_split_supported(ctx)
-                    && sub >= 1
-                    && sub <= ATTN_SPLIT_MAX_ROWS
-                    && self.cfg.head_dim == 128
-                    && (!layer.is_swa || slot_cache.slots >= 64);
-                let use_scalar_split = !use_mu_split
-                    && !use_m8_split
-                    && sub <= ATTN_SPLIT_MAX_ROWS
-                    && self.cfg.head_dim == 128;
-                let use_m8_attn = !ctx.matrix_units()
-                    && !use_m8_split
-                    && !use_scalar_split
-                    && ctx.matrix8_f16()
-                    && ctx.max_workgroup_invocations() >= 128
-                    && self.cfg.head_dim == 128
-                    && (!layer.is_swa || slot_cache.slots >= 64);
-                let fuse_rel_in_attn = use_mu_split
-                    && self.cfg.rel_len == 16
-                    && layer.attn_rel_bias.ty == crate::gguf::GgmlType::F32;
-                let fuse_rel_in_m8_split = use_m8_split
-                    && self.cfg.rel_len == 16
-                    && layer.attn_rel_bias.ty == crate::gguf::GgmlType::F32;
-                let fuse_rel_in_m8 = use_m8_attn
-                    && self.cfg.rel_len == 16
-                    && layer.attn_rel_bias.ty == crate::gguf::GgmlType::F32;
-                let active_ext = if layer.is_swa
-                    || ((fuse_rel_in_attn || fuse_rel_in_m8_split)
-                        && pos_param.is_some())
-                {
-                    ext
-                } else {
-                    ext.min((sub_pos0 + sub).max(1))
-                };
-                let fuse_rel_in_split = false;
-                if fuse_rel_in_attn
-                    || fuse_rel_in_m8_split
-                    || fuse_rel_in_m8
-                    || fuse_rel_in_split
-                {
-                    // Relative-position bias (D == 16, F32) is fused into attention;
-                    // just wait for `kv_prep` before reading `k_cache`/`v_cache`.
-                    cp.memory_barrier()?;
-                } else if self.cfg.rel_len <= 16 {
+                if fused(sub) {
+                    return Ok(());
+                }
+                let table = table_for(run)?;
+                let active_ext = extent(sub_pos0, sub);
+                let r_sub = sc.r_proj.view(sub_off * rel_w, &[sub, rel_w])?;
+                if self.cfg.rel_len <= 16 {
                     // Fused R L2 clip + tiled rel_bias in one dispatch, trimmed to reachable distances!
                     ik::rel_bias_clipped_ext(
                         ctx,
                         cp,
                         &r_sub,
                         &layer.attn_rel_bias,
-                        &sc.rel_table,
+                        &table,
                         Some(&layer.attn_rel_clip),
                         sub * nh,
                         nh,
@@ -2648,7 +2650,6 @@ impl Inkling2Model {
                         lf,
                         la,
                     )?;
-                    cp.memory_barrier()?;
                 } else {
                     ik::l2_clip(
                         ctx,
@@ -2670,7 +2671,7 @@ impl Inkling2Model {
                         cp,
                         &r_sub,
                         &layer.attn_rel_bias,
-                        &sc.rel_table,
+                        &table,
                         None,
                         sub * nh,
                         nh,
@@ -2680,9 +2681,39 @@ impl Inkling2Model {
                         0,
                         0.0,
                     )?;
+                }
+                Ok(())
+            };
+            if grouped {
+                for run in layout.runs() {
+                    prepare(&run, 0)?;
+                }
+                cp.memory_barrier()?;
+            }
+
+            let mut counts = [0; ATTN_SPLIT_MAX_ROWS];
+            let mut used = 0;
+            for (run, within) in layout.chunks(ATTN_ROWS) {
+                if !grouped {
+                    prepare(&run, within)?;
                     cp.memory_barrier()?;
                 }
+                let slot_cache = &run.state.slots[slot];
+                let sub_off = run.offset;
+                let sub = run.len;
+                let sub_pos0 = pos_gpu.map_or(run.state.pos, |(_, p)| p) + within;
+                let sub_parallel = sub > 8 && tr.is_none();
+
+                let q_sub = sc.q.view(sub_off * q_w, &[sub, q_w])?;
+                let r_sub = sc.r_proj.view(sub_off * rel_w, &[sub, rel_w])?;
+                let sinks_sub = sc.sinks.view(sub_off * nh, &[sub, nh])?;
+                let ao_sub = attn_out.view(sub_off * q_w, &[sub, q_w])?;
+                let gate_sub = sc.attn_gate.view(sub_off * q_w, &[sub, q_w])?;
+                let table = table_for(&run)?;
+                let active_ext = extent(sub_pos0, sub);
                 if sub_parallel {
+                    let k_sub = sc.k_raw.view(sub_off * kv_w, &[sub, kv_w])?;
+                    let v_sub = sc.v_raw.view(sub_off * kv_w, &[sub, kv_w])?;
                     // Update K/V short-conv histories concurrently with attention (k_sub/v_sub stay live).
                     ik::short_conv_hist_update(
                         ctx,
@@ -2704,189 +2735,99 @@ impl Inkling2Model {
                     )?;
                 }
 
-                // Relative-position bias attention with zero sink + fused Q L2 clip + fused sigmoid output gate.
-                if fuse_rel_in_attn {
-                    let attn_pos = if within == 0 {
-                        pos_param.unwrap_or(crate::metal::Param::U32(sub_pos0 as u32))
+                if sub <= ATTN_SPLIT_MAX_ROWS && self.cfg.head_dim == 128 {
+                    // One row per request keeps the serial kernel and key
+                    // tiling. Defer only the reduction, packing live chunks
+                    // at the front of the existing verification scratch.
+                    let slice;
+                    let (partial, deferred) = if grouped {
+                        slice = sc.attn_partial.view(
+                            used,
+                            &[nh * ik::ATTN_SPLIT_MAX_CHUNKS * ik::PARTIAL_WIDTH],
+                        )?;
+                        (&slice, Some(&mut counts[sub_off]))
                     } else {
-                        crate::metal::Param::U32(sub_pos0 as u32)
+                        (&sc.attn_partial, None)
                     };
-                    ik::attention_mu_split_rel_dyn(
-                        ctx,
-                        cp,
-                        &q_sub,
-                        &slot_cache.k,
-                        &slot_cache.v,
-                        &r_sub,
-                        &layer.attn_rel_bias,
-                        Some(&layer.attn_rel_clip),
-                        &sinks_sub,
-                        &sc.attn_partial,
-                        &ao_sub,
-                        Some(&gate_sub),
-                        Some(&layer.attn_q_clip),
-                        sub,
-                        nh,
-                        nkv,
-                        attn_pos,
-                        sub_pos0,
-                        slot_cache.slots,
-                        layer.is_swa,
-                        self.cfg.window,
-                        active_ext,
-                        self.cfg.qk_clip,
-                        self.cfg.rel_clip,
-                        lf,
-                        la,
-                    )?;
-                } else if use_mu_split {
-                    ik::attention_mu_split(
-                        ctx,
-                        cp,
-                        &q_sub,
-                        &slot_cache.k,
-                        &slot_cache.v,
-                        &sc.rel_table,
-                        &sinks_sub,
-                        &sc.attn_partial,
-                        &ao_sub,
-                        Some(&gate_sub),
-                        Some(&layer.attn_q_clip),
-                        sub,
-                        nh,
-                        nkv,
-                        sub_pos0,
-                        slot_cache.slots,
-                        layer.is_swa,
-                        self.cfg.window,
-                        active_ext,
-                        self.cfg.qk_clip,
-                        lf,
-                        la,
-                    )?;
-                } else if fuse_rel_in_m8_split {
-                    let attn_pos = if within == 0 {
-                        pos_param.unwrap_or(crate::metal::Param::U32(sub_pos0 as u32))
+                    if mu || m8 {
+                        let dispatch = if mu {
+                            ik::attention_mu_split_inner
+                        } else {
+                            ik::attention_m8_split_inner
+                        };
+                        let rel = fused(sub).then_some((
+                            &r_sub,
+                            &layer.attn_rel_bias,
+                            Some(&layer.attn_rel_clip),
+                            self.cfg.rel_clip,
+                        ));
+                        let mut pos = crate::metal::Param::U32(sub_pos0 as u32);
+                        if within == 0 && rel.is_some() {
+                            pos = pos_param.unwrap_or(pos);
+                        }
+                        dispatch(
+                            deferred,
+                            ctx,
+                            cp,
+                            &q_sub,
+                            &slot_cache.k,
+                            &slot_cache.v,
+                            if rel.is_some() { &r_sub } else { &table },
+                            &sinks_sub,
+                            partial,
+                            &ao_sub,
+                            Some(&gate_sub),
+                            Some(&layer.attn_q_clip),
+                            rel,
+                            sub,
+                            nh,
+                            nkv,
+                            pos,
+                            sub_pos0,
+                            slot_cache.slots,
+                            layer.is_swa,
+                            self.cfg.window,
+                            active_ext,
+                            self.cfg.qk_clip,
+                            lf,
+                            la,
+                        )?;
                     } else {
-                        crate::metal::Param::U32(sub_pos0 as u32)
-                    };
-                    ik::attention_m8_split_rel_dyn(
-                        ctx,
-                        cp,
-                        &q_sub,
-                        &slot_cache.k,
-                        &slot_cache.v,
-                        &r_sub,
-                        &layer.attn_rel_bias,
-                        Some(&layer.attn_rel_clip),
-                        &sinks_sub,
-                        &sc.attn_partial,
-                        &ao_sub,
-                        Some(&gate_sub),
-                        Some(&layer.attn_q_clip),
-                        sub,
-                        nh,
-                        nkv,
-                        attn_pos,
-                        sub_pos0,
-                        slot_cache.slots,
-                        layer.is_swa,
-                        self.cfg.window,
-                        active_ext,
-                        self.cfg.qk_clip,
-                        self.cfg.rel_clip,
-                        lf,
-                        la,
-                    )?;
-                } else if use_m8_split {
-                    ik::attention_m8_split(
-                        ctx,
-                        cp,
-                        &q_sub,
-                        &slot_cache.k,
-                        &slot_cache.v,
-                        &sc.rel_table,
-                        &sinks_sub,
-                        &sc.attn_partial,
-                        &ao_sub,
-                        Some(&gate_sub),
-                        Some(&layer.attn_q_clip),
-                        sub,
-                        nh,
-                        nkv,
-                        sub_pos0,
-                        slot_cache.slots,
-                        layer.is_swa,
-                        self.cfg.window,
-                        active_ext,
-                        self.cfg.qk_clip,
-                        lf,
-                        la,
-                    )?;
-                } else if fuse_rel_in_split {
-                    ik::attention_split_rel(
-                        ctx,
-                        cp,
-                        &q_sub,
-                        &slot_cache.k,
-                        &slot_cache.v,
-                        &r_sub,
-                        &layer.attn_rel_bias,
-                        Some(&layer.attn_rel_clip),
-                        &sinks_sub,
-                        &sc.attn_partial,
-                        &ao_sub,
-                        Some(&gate_sub),
-                        Some(&layer.attn_q_clip),
-                        sub,
-                        nh,
-                        nkv,
-                        sub_pos0,
-                        slot_cache.slots,
-                        layer.is_swa,
-                        self.cfg.window,
-                        active_ext,
-                        self.cfg.qk_clip,
-                        self.cfg.rel_clip,
-                        lf,
-                        la,
-                    )?;
-                } else if use_scalar_split {
-                    ik::attention_split_fused(
-                        ctx,
-                        cp,
-                        &q_sub,
-                        &slot_cache.k,
-                        &slot_cache.v,
-                        &sc.rel_table,
-                        &sinks_sub,
-                        &sc.attn_partial,
-                        &ao_sub,
-                        Some(&gate_sub),
-                        Some(&layer.attn_q_clip),
-                        sub,
-                        nh,
-                        nkv,
-                        sub_pos0,
-                        slot_cache.slots,
-                        layer.is_swa,
-                        self.cfg.window,
-                        active_ext,
-                        self.cfg.qk_clip,
-                        lf,
-                        la,
-                    )?;
-                } else if ctx.matrix_units()
-                    && self.cfg.head_dim == 128
-                    && (!layer.is_swa || slot_cache.slots >= 128)
-                {
+                        ik::attention_split_inner::<true>(
+                            deferred,
+                            ctx,
+                            cp,
+                            &q_sub,
+                            &slot_cache.k,
+                            &slot_cache.v,
+                            &table,
+                            &sinks_sub,
+                            partial,
+                            &ao_sub,
+                            Some(&gate_sub),
+                            Some(&layer.attn_q_clip),
+                            None,
+                            sub,
+                            nh,
+                            nkv,
+                            sub_pos0,
+                            slot_cache.slots,
+                            layer.is_swa,
+                            self.cfg.window,
+                            active_ext,
+                            self.cfg.qk_clip,
+                            lf,
+                            la,
+                        )?;
+                    }
+                } else if mu {
                     ik::attention_mu(
                         ctx,
                         cp,
                         &q_sub,
                         &slot_cache.k,
                         &slot_cache.v,
-                        &sc.rel_table,
+                        &table,
                         &sinks_sub,
                         &ao_sub,
                         Some(&gate_sub),
@@ -2903,7 +2844,7 @@ impl Inkling2Model {
                         lf,
                         la,
                     )?;
-                } else if fuse_rel_in_m8 {
+                } else if m8_prefill && can_fuse {
                     ik::attention_m8_rel(
                         ctx,
                         cp,
@@ -2930,14 +2871,14 @@ impl Inkling2Model {
                         lf,
                         la,
                     )?;
-                } else if use_m8_attn {
+                } else if m8_prefill {
                     ik::attention_m8(
                         ctx,
                         cp,
                         &q_sub,
                         &slot_cache.k,
                         &slot_cache.v,
-                        &sc.rel_table,
+                        &table,
                         &sinks_sub,
                         &ao_sub,
                         Some(&gate_sub),
@@ -2961,7 +2902,7 @@ impl Inkling2Model {
                         &q_sub,
                         &slot_cache.k,
                         &slot_cache.v,
-                        &sc.rel_table,
+                        &table,
                         &sinks_sub,
                         &ao_sub,
                         Some(&gate_sub),
@@ -2979,6 +2920,22 @@ impl Inkling2Model {
                         la,
                     )?;
                 }
+                if grouped {
+                    used += counts[sub_off] * nh * ik::PARTIAL_WIDTH;
+                } else {
+                    cp.memory_barrier()?;
+                }
+            }
+            if grouped {
+                ik::combine_sessions(
+                    ctx,
+                    cp,
+                    &sc.attn_partial,
+                    attn_out,
+                    &sc.attn_gate,
+                    nh,
+                    &counts[..rows],
+                )?;
                 cp.memory_barrier()?;
             }
 
