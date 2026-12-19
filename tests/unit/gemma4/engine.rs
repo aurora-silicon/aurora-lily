@@ -190,6 +190,39 @@ fn staged_tokens_are_checked_against_the_vocabulary() {
     assert!(sc.stage_tokens(&vec![1; PREFILL_ROWS + 1]).is_err());
 }
 
+/// Four rows of long-context attention can hold eight short rows, then
+/// shrink back to the solo width as the longest session fills the cache.
+#[test]
+fn packed_gemma_width_tracks_the_longest_history() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let mut cfg = small();
+    cfg.vocab = 1024;
+    cfg.n_expert = 8;
+    let mut sc = Scratch::new(&ctx, &cfg, 2048, 256)?;
+    assert_eq!(sc.packed_rows_at(&cfg, 1), 4);
+    sc.reserve_packed_rows(&ctx)?;
+    assert_eq!(sc.verify_rows(), 4);
+    assert_eq!(sc.logits.numel(), 8 * cfg.vocab);
+    assert_eq!(sc.logits_last.numel(), cfg.vocab);
+    assert_eq!(sc.logits_last.raw_bytes().as_ptr(), sc.logits.raw_bytes().as_ptr());
+    let (w, codes, ds) = sc.q8_buffers();
+    assert_eq!((codes, ds), (8 * w, 8 * w.div_ceil(32) * 2));
+    for (end, width) in [(1, 8), (1024, 8), (1025, 6), (1281, 5), (2048, 4), (2049, 0)]
+    {
+        assert_eq!(sc.packed_rows_at(&cfg, end), width);
+    }
+    let used = ctx.current_allocated();
+    sc.reserve_packed_rows(&ctx)?;
+    assert_eq!(ctx.current_allocated(), used);
+    let mut short = Scratch::new(&ctx, &cfg, 128, 8)?;
+    short.reserve_packed_rows(&ctx)?;
+    assert_eq!(short.packed_rows_at(&cfg, 128), 8);
+    let mut tiny = Scratch::new(&ctx, &cfg, 128, 4)?;
+    tiny.reserve_packed_rows(&ctx)?;
+    assert_eq!(tiny.packed_rows_at(&cfg, 128), 4);
+    Ok(())
+}
+
 #[test]
 fn wide_verify_scratch_sizes_match_row_ceiling() {
     let ctx = MetalContext::new().unwrap();
@@ -338,6 +371,7 @@ fn speculation_at_rest_restores_and_forks_like_plain_decoding() {
     model.draft_min_prob = 0.0;
     if model.memory_limit.is_none() && model.expert_cache.is_none() {
         rows::tests::compare_blocks(&ctx, &model, Scratch::sampler).unwrap();
+        rows::tests::compare_four_blocks(&ctx, &model, Scratch::sampler).unwrap();
     }
     let model = model;
     let greedy = SamplingParams::greedy();
@@ -689,5 +723,6 @@ fn gemma4_batch_matches_serial() -> Result<()> {
     )?;
     let slots = model.swa_ring_slots;
     rows::tests::compare(&ctx, &model, [slots - 65, 0, 0, 0], Scratch::sampler)?;
-    rows::tests::compare_blocks(&ctx, &model, Scratch::sampler)
+    rows::tests::compare_blocks(&ctx, &model, Scratch::sampler)?;
+    rows::tests::compare_four_blocks(&ctx, &model, Scratch::sampler)
 }

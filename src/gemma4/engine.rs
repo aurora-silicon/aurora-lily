@@ -808,7 +808,16 @@ impl crate::engine::Scheduling for Gemma4Model {
         if self.max_batch_rows() == 0 {
             return 0;
         }
-        self.verify_max_rows.min(sc.verify_rows())
+        sc.draws.numel()
+    }
+
+    fn verify_rows_at(&self, sc: &Scratch, end: usize) -> usize {
+        self.max_verify_batch_rows(sc).min(sc.packed_rows_at(&self.cfg, end))
+    }
+
+    fn max_verify_block_drafts(&self) -> usize {
+        // Per-session lookahead still follows the solo verifier.
+        self.verify_max_rows - 1
     }
 
     fn verify_batch(
@@ -823,7 +832,22 @@ impl crate::engine::Scheduling for Gemma4Model {
         );
         // The assistant shares its distribution buffers across requests.
         // Packed verification samples only from each slot's target logits.
-        rows::verify(self, ctx, sc, blocks)
+        let end = blocks
+            .iter()
+            .map(|b| b.row.state.pos.saturating_add(1 + b.drafts.len()))
+            .max()
+            .unwrap_or(0);
+        let width = self.verify_rows_at(sc, end);
+        ensure!(
+            rows::Layout::Blocks(blocks).len() <= width,
+            "packed Gemma attention exceeds available scratch"
+        );
+        // A prompt tail of the same length must continue through its normal
+        // prefill path. Restore the cutoff on both success and failure.
+        let solo = std::mem::replace(&mut sc.verify_rows, width);
+        let result = rows::verify(self, ctx, sc, blocks);
+        sc.verify_rows = solo;
+        result
     }
 
     fn finish_verify_block(
@@ -857,6 +881,9 @@ impl crate::engine::Scheduling for Gemma4Model {
         scratch: &mut Scratch,
         slots: usize,
     ) -> Result<()> {
+        if slots > 1 && self.max_batch_rows() > 1 {
+            scratch.reserve_packed_rows(ctx)?;
+        }
         crate::engine::scheduling::resize_slots(
             &mut scratch.session_samplers,
             slots,
