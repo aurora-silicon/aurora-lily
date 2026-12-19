@@ -4,14 +4,17 @@
 use super::cache::State;
 use super::*;
 use crate::dflash2::DFlash2Scratch;
-use crate::engine::ScratchApi;
+use crate::engine::{ScratchApi, rows::Layout};
 use crate::kernels::sample::{DraftDists, SamplerScratch};
 use crate::kernels::{
-    Arg, dflash2 as df, gemma4, glm53, inkling2, projection::gemv_sets_chunked,
+    Arg, dflash2 as df, gemma4, inkling2,
+    projection::{ProjectionRows, gemv_sets_chunked},
     u32_bytes,
 };
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::DType;
+
+const PARTIAL_ROW: usize = 32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130;
 
 pub struct Scratch {
     pub(super) tokens: Tensor,
@@ -88,7 +91,7 @@ impl Scratch {
             v: f(PREFILL * KV)?,
             gate: f(PREFILL * Q)?,
             heads: f(PREFILL * Q)?,
-            partial: f(partial_rows * 32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130)?,
+            partial: f(partial_rows * PARTIAL_ROW)?,
             up: f(PREFILL * FF)?,
             ff_gate: f(PREFILL * FF)?,
             draft,
@@ -114,19 +117,9 @@ impl Scratch {
         sets: &[(&QWeight, &Tensor)],
         rows: usize,
     ) -> Result<()> {
-        if rows <= VERIFY {
-            gemv_sets_chunked(ctx, p, sets, x, rows)?;
-        } else if ctx.matrix_units() {
-            glm53::to_bf16(ctx, p, x, &self.xb, rows * sets[0].0.cols)?;
-            p.memory_barrier()?;
-            for (w, y) in sets {
-                glm53::gemm_bx(ctx, p, w, &self.xb, y, rows)?;
-            }
-        } else {
-            for (w, y) in sets {
-                glm53::gemm(ctx, p, w, x, y, rows)?;
-            }
-        }
+        let policy = ProjectionRows { len: rows, gemv_limit: VERIFY };
+        let bf16 = policy.prepare(ctx, p, x, sets[0].0.cols, &self.xb)?;
+        policy.project(ctx, p, sets, x, bf16)?;
         p.memory_barrier()
     }
 
@@ -158,46 +151,55 @@ impl Scratch {
         &self,
         ctx: &MetalContext,
         p: &ComputePass<'_>,
-        s: &State,
+        layout: &Layout<'_, State>,
         i: usize,
         l: &Layer,
-        m: usize,
     ) -> Result<()> {
-        let [k, v] = &s.kv[i];
         let pipeline = ctx.pipeline("glimmer_qkv", "", MslVersion::V3_1)?;
-        p.dispatch_at(
-            &pipeline,
-            &[
-                self.q.binding(),
-                self.k.binding(),
-                self.v.binding(),
-                l.q_norm.binding(),
-                l.k_norm.binding(),
-                k.binding(),
-                v.binding(),
-            ],
-            &[
-                &u32_bytes(s.pos),
-                &u32_bytes(k.shape()[0]),
-                &u32_bytes(local(i) as usize),
-            ],
-            Grid::Threadgroups { groups: (9, m, 1), threadgroup: (128, 1, 1) },
-        )?;
+        for run in layout.runs() {
+            let [k, v] = &run.state.kv[i];
+            p.dispatch_at(
+                &pipeline,
+                &[
+                    run.packed(&self.q, Q)?.binding(),
+                    run.packed(&self.k, KV)?.binding(),
+                    run.packed(&self.v, KV)?.binding(),
+                    l.q_norm.binding(),
+                    l.k_norm.binding(),
+                    k.binding(),
+                    v.binding(),
+                ],
+                &[
+                    &u32_bytes(run.state.pos),
+                    &u32_bytes(k.shape()[0]),
+                    &u32_bytes(local(i) as usize),
+                ],
+                Grid::Threadgroups {
+                    groups: (9, run.len, 1),
+                    threadgroup: (128, 1, 1),
+                },
+            )?;
+        }
         p.memory_barrier()?;
-        inkling2::glimmer_attention(
-            ctx,
-            p,
-            &self.q,
-            k,
-            v,
-            &self.gate,
-            &self.heads,
-            &self.partial,
-            m,
-            s.pos,
-            if local(i) { WINDOW } else { 0 },
-            m > VERIFY && ctx.matrix_units(),
-        )?;
+        // Split counts depend on the live length. Keep a disjoint partial
+        // slice per run so the next split can overlap the previous combine.
+        for run in layout.runs() {
+            let [k, v] = &run.state.kv[i];
+            inkling2::glimmer_attention(
+                ctx,
+                p,
+                &*run.packed(&self.q, Q)?,
+                k,
+                v,
+                &*run.packed(&self.gate, Q)?,
+                &*run.packed(&self.heads, Q)?,
+                &*run.packed(&self.partial, PARTIAL_ROW)?,
+                run.len,
+                run.state.pos,
+                if local(i) { WINDOW } else { 0 },
+                run.len > VERIFY && ctx.matrix_units(),
+            )?;
+        }
         p.memory_barrier()
     }
 }
@@ -216,11 +218,29 @@ impl Glimmer {
         logits: usize,
     ) -> Result<()> {
         use crate::engine::DecodeStateApi;
+        ensure!(s.pos + m <= s.capacity(), "Glimmer step exceeds cache capacity");
+        self.encode_rows(
+            ctx,
+            p,
+            &Layout::Sequence { state: s, len: m },
+            sc,
+            ids,
+            logits,
+        )
+    }
+
+    pub(super) fn encode_rows(
+        &self,
+        ctx: &MetalContext,
+        p: &ComputePass<'_>,
+        layout: &Layout<'_, State>,
+        sc: &Scratch,
+        ids: &Tensor,
+        logits: usize,
+    ) -> Result<()> {
+        let m = layout.len();
         ensure!(
-            m > 0
-                && m <= PREFILL
-                && s.pos + m <= s.capacity()
-                && logits <= m.min(VERIFY),
+            (1..=PREFILL).contains(&m) && logits <= m.min(VERIFY),
             "invalid Glimmer run"
         );
         gemma4::embed(ctx, p, &self.embed, ids, &sc.y, m, 1.)?;
@@ -246,7 +266,7 @@ impl Glimmer {
                 &[(&l.q, &sc.q), (&l.k, &sc.k), (&l.v, &sc.v), (&l.gate, &sc.gate)],
                 m,
             )?;
-            sc.qkv(ctx, p, s, i, l, m)?;
+            sc.qkv(ctx, p, layout, i, l)?;
             sc.project(ctx, p, &sc.heads, &[(&l.o, &sc.y)], m)?;
             sc.residual(ctx, p, &l.post_attn, &l.pre_ff, m)?;
             sc.project(
@@ -279,7 +299,9 @@ impl Glimmer {
                 )?;
             }
         }
-        if let (Some(d), Some(ds), Some(state)) = (&self.draft, &sc.draft, &s.draft) {
+        if let Layout::Sequence { state: s, .. } = layout
+            && let (Some(d), Some(ds), Some(state)) = (&self.draft, &sc.draft, &s.draft)
+        {
             // Both rings have room for speculative rows past the live window.
             // Rejected positions are overwritten before the next query reads them.
             d.materialize_ctx(

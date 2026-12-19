@@ -644,3 +644,17 @@ fn disk_snapshot_packs_wrapped_and_short_windows() -> Result<()> {
     assert!(st.snapshot_at(&ctx, 79, 0)?.is_some());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires LILY_GEMMA4_GGUF"]
+fn gemma4_batch_matches_serial() -> Result<()> {
+    let path = std::env::var("LILY_GEMMA4_GGUF")?;
+    let ctx = MetalContext::new()?;
+    let model = <Gemma4Model as LanguageModel>::load(
+        &ctx,
+        path.as_ref(),
+        &LoadOptions::default(),
+    )?;
+    let slots = model.swa_ring_slots;
+    rows::tests::compare(&ctx, &model, [slots - 65, 0, 0, 0], |sc| &sc.sampler)
+}

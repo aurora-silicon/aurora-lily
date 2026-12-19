@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, ensure};
 use super::config::{Config, LoopLayout};
 use super::dspark::{DsparkState, Inkling2Dspark};
 use super::vision::Inkling2Vision;
+use crate::engine::rows::Layout;
 use crate::gguf::Mapped;
 use crate::gguf::{GgmlType, Gguf};
 use crate::kernels::glm53::{self as k, QWeight};
@@ -331,6 +332,10 @@ pub struct Scratch {
     pub next_token: Tensor, // U32 [2]
     pub logits: Tensor,     // F32 [vocab_unpadded]
     pub logits_raw: Tensor, // F32 [vocab_padded]
+    // Base models expose independent rows without allocating a speculative
+    // rollback trace. The serial logits above alias row zero.
+    pub(super) batch_logits: Tensor,
+    pub(super) batch_draws: Tensor,
     pub sampler: SamplerScratch,
     pub(super) session_samplers: Vec<SamplerScratch>,
     /// Optional GPU capture buffer for DSpark target layers `[n_targets, max_rows, H]`.
@@ -1259,12 +1264,21 @@ impl Inkling2Model {
             (None, None)
         };
 
+        let out_rows = crate::engine::Scheduling::max_batch_rows(self).clamp(1, r);
+        let batch_logits =
+            Tensor::zeros(ctx, &[out_rows, self.cfg.vocab_unpadded], DType::F32)?;
         Ok(Scratch {
             max_rows: r,
             ids: Tensor::zeros(ctx, &[r], DType::U32)?,
             next_token: Tensor::zeros(ctx, &[2], DType::U32)?,
-            logits: Tensor::zeros(ctx, &[self.cfg.vocab_unpadded], DType::F32)?,
-            logits_raw: Tensor::zeros(ctx, &[self.cfg.vocab_padded], DType::F32)?,
+            logits: batch_logits.view(0, &[self.cfg.vocab_unpadded])?,
+            logits_raw: Tensor::zeros(
+                ctx,
+                &[out_rows, self.cfg.vocab_padded],
+                DType::F32,
+            )?,
+            batch_logits,
+            batch_draws: Tensor::zeros(ctx, &[out_rows], DType::U32)?,
             session_samplers: Vec::new(),
             sampler: SamplerScratch::new(ctx, self.cfg.vocab_unpadded)?,
             dspark_cap,
@@ -1516,9 +1530,8 @@ impl Inkling2Model {
         self.encode_forward_rows_pass(
             ctx,
             &mut fp,
-            state,
+            &Layout::Sequence { state, len: rows },
             sc,
-            rows,
             ids_override,
             raw_embd,
             compute_logits,
@@ -1529,14 +1542,36 @@ impl Inkling2Model {
         )
     }
 
+    pub(super) fn encode_sessions(
+        &self,
+        ctx: &MetalContext,
+        cp: &ComputePass<'_>,
+        layout: &Layout<'_, Inkling2State>,
+        sc: &Scratch,
+    ) -> Result<()> {
+        self.encode_forward_rows_pass(
+            ctx,
+            &mut ForwardPass::Borrowed(cp),
+            layout,
+            sc,
+            None,
+            false,
+            true,
+            false,
+            false,
+            None,
+            None,
+        )?;
+        cp.memory_barrier()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_forward_rows_pass<'a, 'b>(
         &self,
         ctx: &'a MetalContext,
         fp: &mut ForwardPass<'a, 'b>,
-        state: &Inkling2State,
+        layout: &Layout<'_, Inkling2State>,
         sc: &Scratch,
-        rows: usize,
         ids_override: Option<&Tensor>,
         raw_embd: bool,
         compute_logits: bool,
@@ -1545,17 +1580,21 @@ impl Inkling2Model {
         pos_gpu: Option<(&Tensor, usize)>,
         dflash2_aux: Option<(&Tensor, usize, usize)>,
     ) -> Result<()> {
+        let rows = layout.len();
+        let sessions = matches!(layout, Layout::Sessions(_));
         ensure!(
             rows >= 1 && rows <= sc.max_rows,
             "forward_rows {rows} > {}",
             sc.max_rows
         );
-        let pos0 = pos_gpu.map_or(state.pos, |(_, p)| p);
-        ensure!(
-            pos0 + rows <= state.capacity,
-            "forward_rows pos {pos0} + {rows} > capacity {}",
-            state.capacity
-        );
+        if let Layout::Sequence { state, .. } = layout {
+            let pos0 = pos_gpu.map_or(state.pos, |(_, p)| p);
+            ensure!(
+                pos0 + rows <= state.capacity,
+                "forward_rows pos {pos0} + {rows} > capacity {}",
+                state.capacity
+            );
+        }
         let pos_param = pos_gpu.map(|(t, _)| {
             let (b, o) = t.binding();
             crate::metal::Param::Gpu(b, o)
@@ -1634,7 +1673,7 @@ impl Inkling2Model {
             }
 
             let layer = &self.layers[ip];
-            let slot_cache = &state.slots[slot];
+
             let nh = self.cfg.n_head[ip];
             let nkv = self.cfg.n_head_kv[ip];
             let ext = self.cfg.rel_extent_of(ip);
@@ -2461,9 +2500,11 @@ impl Inkling2Model {
                 && layer.wo.ty == GgmlType::Bf16
                 && layer.wo.cols.is_multiple_of(64)
                 && sc.xb.is_some();
-            for sub_off in (0..rows).step_by(ATTN_ROWS) {
-                let sub = (rows - sub_off).min(ATTN_ROWS);
-                let sub_pos0 = pos0 + sub_off;
+            for (run, within) in layout.chunks(ATTN_ROWS) {
+                let slot_cache = &run.state.slots[slot];
+                let sub_off = run.offset;
+                let sub = run.len;
+                let sub_pos0 = pos_gpu.map_or(run.state.pos, |(_, p)| p) + within;
                 let sub_parallel = sub > 8 && tr.is_none();
 
                 let q_sub = sc.q.view(sub_off * q_w, &[sub, q_w])?;
@@ -2512,7 +2553,7 @@ impl Inkling2Model {
                         self.cfg.rms_eps,
                     )?;
                 } else {
-                    let kv_pos = if sub_off == 0 {
+                    let kv_pos = if within == 0 {
                         pos_param.unwrap_or(crate::metal::Param::U32(sub_pos0 as u32))
                     } else {
                         crate::metal::Param::U32(sub_pos0 as u32)
@@ -2664,7 +2705,7 @@ impl Inkling2Model {
 
                 // Relative-position bias attention with zero sink + fused Q L2 clip + fused sigmoid output gate.
                 if fuse_rel_in_attn {
-                    let attn_pos = if sub_off == 0 {
+                    let attn_pos = if within == 0 {
                         pos_param.unwrap_or(crate::metal::Param::U32(sub_pos0 as u32))
                     } else {
                         crate::metal::Param::U32(sub_pos0 as u32)
@@ -2723,7 +2764,7 @@ impl Inkling2Model {
                         la,
                     )?;
                 } else if fuse_rel_in_m8_split {
-                    let attn_pos = if sub_off == 0 {
+                    let attn_pos = if within == 0 {
                         pos_param.unwrap_or(crate::metal::Param::U32(sub_pos0 as u32))
                     } else {
                         crate::metal::Param::U32(sub_pos0 as u32)
@@ -2980,6 +3021,9 @@ impl Inkling2Model {
             let ane_wo_done = false;
 
             let cp = fp.as_pass();
+            // Only consecutive tokens can use a single history. The
+            // parallel prefill paths below always have just one owner.
+            let slot_cache = &layout.state_at(0).slots[slot];
             let attn_res =
                 if plan.block_save_idx.is_none() { Some(&sc.inp_sa) } else { None };
             #[cfg(target_os = "linux")]
@@ -3003,19 +3047,22 @@ impl Inkling2Model {
 
             if wo_sconv_fused {
                 #[cfg(target_os = "linux")]
-                ik::wo_sconv4_bf16(
-                    ctx,
-                    cp,
-                    &sc.attn_out,
-                    &layer.wo,
-                    &layer.attn_post_conv,
-                    &slot_cache.attn_hist,
-                    &sc.cur,
-                    tr.map(|t| &t[2]),
-                    attn_res,
-                    rows,
-                    h,
-                )?;
+                for run in layout.runs() {
+                    let residual = attn_res.map(|t| run.packed(t, h)).transpose()?;
+                    ik::wo_sconv4_bf16(
+                        ctx,
+                        cp,
+                        &*run.packed(&sc.attn_out, q_w)?,
+                        &layer.wo,
+                        &layer.attn_post_conv,
+                        &run.state.slots[slot].attn_hist,
+                        &*run.packed(&sc.cur, h)?,
+                        tr.map(|t| &t[2]),
+                        residual.as_deref(),
+                        run.len,
+                        h,
+                    )?;
+                }
             } else {
                 if ane_wo_done {
                     // ANE wo + concurrent GPU tail slice already ended with a memory barrier.
@@ -3049,21 +3096,25 @@ impl Inkling2Model {
                         0,
                     )?;
                 } else {
-                    ik::short_conv_fused(
-                        ctx,
-                        cp,
-                        &sc.wo_out,
-                        &layer.attn_post_conv,
-                        None,
-                        &slot_cache.attn_hist,
-                        &sc.cur,
-                        tr.map(|t| &t[2]),
-                        attn_res,
-                        rows,
-                        h,
-                        self.cfg.sconv_l_cache,
-                        0,
-                    )?;
+                    for run in layout.runs() {
+                        let residual =
+                            attn_res.map(|t| run.packed(t, h)).transpose()?;
+                        ik::short_conv_fused(
+                            ctx,
+                            cp,
+                            &*run.packed(&sc.wo_out, h)?,
+                            &layer.attn_post_conv,
+                            None,
+                            &run.state.slots[slot].attn_hist,
+                            &*run.packed(&sc.cur, h)?,
+                            tr.map(|t| &t[2]),
+                            residual.as_deref(),
+                            run.len,
+                            h,
+                            self.cfg.sconv_l_cache,
+                            0,
+                        )?;
+                    }
                 }
             }
             if let Some(b_idx) = plan.block_save_idx {
@@ -3367,7 +3418,8 @@ impl Inkling2Model {
                 && sc.moe_group_tiles.is_some()
                 && ik::sgemm_moe_name(layer.gate_up_exps.ty).is_some()
                 && ik::sgemm_moe_name(layer.down_exps.ty).is_some();
-            let fused_router_bucket = (2..=8).contains(&rows)
+            let fused_router_bucket = !sessions
+                && (2..=8).contains(&rows)
                 && !use_moe_mu
                 && layer.slot_of.is_none()
                 && self.cfg.n_expert <= 256
@@ -3443,9 +3495,12 @@ impl Inkling2Model {
                 }
             }
 
+            // Use the decode reduction order for each independent row.
+            // Gate/up still reads all selected experts in a single dispatch.
             let fuse_decode_sconv4 =
-                rows == 1 && self.cfg.sconv_l_cache == 4 && tr.is_none();
-            let use_scalar_moe = rows == 1
+                (rows == 1 || sessions) && self.cfg.sconv_l_cache == 4 && tr.is_none();
+            let use_scalar_moe = sessions
+                || rows == 1
                 || (layer.slot_of.is_some() && !use_moe_mu && !use_moe_sgemm);
             if use_scalar_moe {
                 let (exp_for_weights, gu_scale_arg, dn_scale_arg, per_rk_scale) =
@@ -3503,21 +3558,26 @@ impl Inkling2Model {
                 )?;
                 cp.memory_barrier()?;
                 if fuse_decode_sconv4 {
-                    ik::moe_down_sum_sconv4_ex(
-                        ctx,
-                        cp,
-                        &sc.situ_out,
-                        &layer.down_exps,
-                        exp_for_weights,
-                        &sc.exp_w,
-                        dn_scale_arg,
-                        per_rk_scale,
-                        &sc.cur,
-                        Some((&layer.ffn_post_conv, &slot_cache.ffn_hist, &sc.ffn_inp)),
-                        1,
-                        self.cfg.n_expert_used,
-                        h,
-                    )?;
+                    let k = self.cfg.n_expert_used;
+                    for run in layout.runs() {
+                        let cache = &run.state.slots[slot];
+                        let residual = run.packed(&sc.ffn_inp, h)?;
+                        ik::moe_down_sum_sconv4_ex(
+                            ctx,
+                            cp,
+                            &*run.packed(&sc.situ_out, k * self.cfg.ff_expert)?,
+                            &layer.down_exps,
+                            &*run.packed(exp_for_weights, k)?,
+                            &*run.packed(&sc.exp_w, k)?,
+                            dn_scale_arg,
+                            per_rk_scale,
+                            &*run.packed(&sc.cur, h)?,
+                            Some((&layer.ffn_post_conv, &cache.ffn_hist, &residual)),
+                            run.len,
+                            k,
+                            h,
+                        )?;
+                    }
                     cp.memory_barrier()?;
                 } else {
                     ik::moe_down_sum_sconv4_ex(
@@ -3724,21 +3784,24 @@ impl Inkling2Model {
                         hist_len,
                     )?;
                 } else {
-                    ik::short_conv_fused(
-                        ctx,
-                        cp,
-                        &sc.moe_out,
-                        &layer.ffn_post_conv,
-                        None,
-                        &slot_cache.ffn_hist,
-                        &sc.cur,
-                        tr.map(|t| &t[3]),
-                        Some(&sc.ffn_inp),
-                        rows,
-                        h,
-                        self.cfg.sconv_l_cache,
-                        0,
-                    )?;
+                    for run in layout.runs() {
+                        let residual = run.packed(&sc.ffn_inp, h)?;
+                        ik::short_conv_fused(
+                            ctx,
+                            cp,
+                            &*run.packed(&sc.moe_out, h)?,
+                            &layer.ffn_post_conv,
+                            None,
+                            &run.state.slots[slot].ffn_hist,
+                            &*run.packed(&sc.cur, h)?,
+                            tr.map(|t| &t[3]),
+                            Some(&residual),
+                            run.len,
+                            h,
+                            self.cfg.sconv_l_cache,
+                            0,
+                        )?;
+                    }
                     cp.memory_barrier()?;
                 }
             }
@@ -3809,70 +3872,44 @@ impl Inkling2Model {
                 cp.level_barrier(&[dst_aux])?;
             }
             if compute_logits {
-                if verify_mode && let Some(vs) = &sc.verify {
-                    let all_rows = sc.ffn_normed.view(0, &[rows, h])?;
-                    if ctx.matrix_units()
-                        && self.output.ty == GgmlType::Bf16
-                        && self.output.cols.is_multiple_of(64)
-                        && rows <= 16
-                        && let Some(xb) = &sc.xb
-                    {
-                        let xb_rows = xb.view(0, &[rows, h])?;
-                        k::to_bf16(ctx, cp, &all_rows, &xb_rows, rows * h)?;
-                        cp.memory_barrier()?;
-                        k::gemv_cmat_bf16_sets(
-                            ctx,
-                            cp,
-                            &[(&self.output, &vs.logits_raw)],
-                            &xb_rows,
-                            rows,
-                        )?;
-                    } else {
-                        linear(ctx, cp, &self.output, &all_rows, &vs.logits_raw, rows)?;
-                    }
+                let (count, raw, logits) = if sessions {
+                    (rows, &sc.logits_raw, &sc.batch_logits)
+                } else if verify_mode && let Some(vs) = &sc.verify {
+                    (rows, &vs.logits_raw, &vs.logits)
+                } else {
+                    (1, &sc.logits_raw, &sc.logits)
+                };
+                let input = sc.ffn_normed.view((rows - count) * h, &[count, h])?;
+                if ctx.matrix_units()
+                    && self.output.ty == GgmlType::Bf16
+                    && self.output.cols.is_multiple_of(64)
+                    && count <= 16
+                    && let Some(xb) = &sc.xb
+                {
+                    let xb_rows = xb.view(0, &[count, h])?;
+                    k::to_bf16(ctx, cp, &input, &xb_rows, count * h)?;
                     cp.memory_barrier()?;
-                    ik::softcap(
+                    k::gemv_cmat_bf16_sets(
                         ctx,
                         cp,
-                        &vs.logits_raw,
-                        &vs.logits,
-                        rows,
-                        self.cfg.vocab_padded,
-                        self.cfg.vocab_unpadded,
-                        self.cfg.final_logit_softcapping,
+                        &[(&self.output, raw)],
+                        &xb_rows,
+                        count,
                     )?;
                 } else {
-                    let last_row = sc.ffn_normed.view((rows - 1) * h, &[1, h])?;
-                    if ctx.matrix_units()
-                        && self.output.ty == GgmlType::Bf16
-                        && self.output.cols.is_multiple_of(64)
-                        && let Some(xb) = &sc.xb
-                    {
-                        let xb_row = xb.view(0, &[1, h])?;
-                        k::to_bf16(ctx, cp, &last_row, &xb_row, h)?;
-                        cp.memory_barrier()?;
-                        k::gemv_cmat_bf16_sets(
-                            ctx,
-                            cp,
-                            &[(&self.output, &sc.logits_raw)],
-                            &xb_row,
-                            1,
-                        )?;
-                    } else {
-                        linear(ctx, cp, &self.output, &last_row, &sc.logits_raw, 1)?;
-                    }
-                    cp.memory_barrier()?;
-                    ik::softcap(
-                        ctx,
-                        cp,
-                        &sc.logits_raw,
-                        &sc.logits,
-                        1,
-                        self.cfg.vocab_padded,
-                        self.cfg.vocab_unpadded,
-                        self.cfg.final_logit_softcapping,
-                    )?;
+                    linear(ctx, cp, &self.output, &input, raw, count)?;
                 }
+                cp.memory_barrier()?;
+                ik::softcap(
+                    ctx,
+                    cp,
+                    raw,
+                    logits,
+                    count,
+                    self.cfg.vocab_padded,
+                    self.cfg.vocab_unpadded,
+                    self.cfg.final_logit_softcapping,
+                )?;
             }
         }
 
@@ -3937,9 +3974,8 @@ impl Inkling2Model {
         self.encode_forward_rows_pass(
             ctx,
             &mut fp,
-            state,
+            &Layout::Sequence { state, len: rows },
             sc,
-            rows,
             None,
             raw_embd,
             compute_logits,

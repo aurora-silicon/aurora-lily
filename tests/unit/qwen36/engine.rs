@@ -1104,3 +1104,15 @@ fn sampled_turns_resume_the_original_proposals() -> Result<()> {
     assert_eq!((drafted, accepted), (reference.drafted, reference.accepted));
     Ok(())
 }
+
+/// Different cache strides, lengths on both sides of the split boundary,
+/// and stable sampler slots even as the scheduler compacts the batch.
+#[test]
+#[ignore = "LILY_QWEN36_GGUF"]
+fn continuous_batch_matches_serial_logits_and_draws() -> Result<()> {
+    let path = std::env::var("LILY_QWEN36_GGUF")?;
+    let ctx = MetalContext::new()?;
+    let options = LoadOptions { mtp_drafts: 0, ..Default::default() };
+    let model = <Qwen36Model as LanguageModel>::load(&ctx, path.as_ref(), &options)?;
+    crate::engine::rows::tests::compare(&ctx, &model, [0; 4], Scratch::sampler)
+}

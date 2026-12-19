@@ -13,6 +13,7 @@ pub mod memory;
 pub mod ngram;
 pub(crate) mod prefill;
 pub(crate) mod proposals;
+pub(crate) mod rows;
 pub(crate) mod scheduling;
 pub mod sidecar;
 
@@ -1160,14 +1161,18 @@ pub trait Scheduling: ModelState {
         None
     }
 
-    /// Allocate sampler slots before the final budget measurement. Shrinking
-    /// to zero releases them when scratch displaces the second session.
+    /// Allocate separate sampler slots before measuring the cache budget.
+    /// A GPU graph with its own batch scratch can keep the default. Rotation
+    /// can shrink to zero when scratch displaces the second session.
     fn resize_session_slots(
         &self,
         _ctx: &MetalContext,
         _scratch: &mut Self::Scratch,
         _slots: usize,
     ) -> Result<()> {
+        if self.max_batch_rows() > 0 {
+            return Ok(());
+        }
         anyhow::bail!("this model cannot rotate sessions")
     }
 

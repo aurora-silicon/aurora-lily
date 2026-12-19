@@ -2063,13 +2063,69 @@ pub fn sdpa_decode_split64_gated_batch<'c>(
     split_scratch: (&Tensor, &Tensor),
 ) -> Result<()> {
     let (k_kv, v_kv) = (k_cache.into(), v_cache.into());
-    let format = Kv::pair_format(&k_kv, &v_kv)?;
-    let (kvh, max_seq, d) = k_kv.shape();
+    sdpa_decode_split64_gated_rows(
+        ctx,
+        pass,
+        q,
+        |r| Ok((k_kv, v_kv, pos0 + r + 1)),
+        qg,
+        y,
+        out_scratch,
+        m,
+        scale,
+        split_scratch,
+    )
+}
+
+/// The same two dispatch levels for independent sessions. Each cache has
+/// its own stride and live length. Size scratch slices by the longest row,
+/// but combine exactly the splits that each row's first stage wrote.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sdpa_decode_split64_gated_rows<'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    cache: impl Fn(usize) -> Result<(Kv<'c>, Kv<'c>, usize)>,
+    qg: &Tensor,
+    y: &Tensor,
+    out_scratch: &Tensor,
+    m: usize,
+    scale: f32,
+    split_scratch: (&Tensor, &Tensor),
+) -> Result<()> {
+    ensure!(m > 0, "empty attention batch");
+    let (k, v, first) = cache(0)?;
+    let format = Kv::pair_format(&k, &v)?;
+    let (kvh, capacity, d) = k.shape();
+    ensure!(
+        d > 0 && first > 0 && first <= capacity && capacity <= MAX_SEQ,
+        "invalid first attention row"
+    );
     let nq = q.numel() / (m * d);
-    ensure!(m > 0 && q.numel() == m * nq * d, "batch q shape mismatch");
+    ensure!(
+        q.numel() == m * nq * d && kvh > 0 && nq.is_multiple_of(kvh),
+        "batch q shape mismatch"
+    );
+    let (mut shortest, mut longest) = (first, first);
+    for r in 1..m {
+        let (k, v, len) = cache(r)?;
+        let row_format = Kv::pair_format(&k, &v)?;
+        let (heads, capacity, dim) = k.shape();
+        ensure!(
+            row_format == format
+                && heads == kvh
+                && dim == d
+                && len > 0
+                && len <= capacity
+                && capacity <= MAX_SEQ,
+            "incompatible attention row {r}"
+        );
+        shortest = shortest.min(len);
+        longest = longest.max(len);
+    }
     let (partials, stats) = split_scratch;
-    let max_splits = (pos0 + m).div_ceil(SDPA_SPLIT64);
-    let any_short = (pos0 + 1) <= SDPA_SPLIT64 && bfloat_kernels(ctx);
+    let max_splits = longest.div_ceil(SDPA_SPLIT64);
+    let any_short = shortest <= SDPA_SPLIT64 && bfloat_kernels(ctx);
     let fits_all = partials.numel() >= m * nq * max_splits * d
         && stats.numel() >= m * nq * max_splits * 2;
     if m > 1 && format == KvFormat::Bf16 && !any_short && fits_all && d == 256 {
@@ -2087,7 +2143,8 @@ pub fn sdpa_decode_split64_gated_batch<'c>(
         let p_stride = nq * max_splits * d;
         let s_stride = nq * max_splits * 2;
         for r in 0..m {
-            let len = pos0 + r + 1;
+            let (k_kv, v_kv, len) = cache(r)?;
+            let (_, max_seq, _) = k_kv.shape();
             let splits = len.div_ceil(SDPA_SPLIT64);
             let qr = q.view(r * nq * d, &[nq, d])?;
             let pr = partials.view(r * p_stride, &[nq * splits * d])?;
@@ -2122,7 +2179,7 @@ pub fn sdpa_decode_split64_gated_batch<'c>(
             MslVersion::V3_1,
         )?;
         for r in 0..m {
-            let len = pos0 + r + 1;
+            let (_, _, len) = cache(r)?;
             let splits = len.div_ceil(SDPA_SPLIT64);
             let pr = partials.view(r * p_stride, &[nq * splits * d])?;
             let sr = stats.view(r * s_stride, &[nq * splits * 2])?;
@@ -2145,6 +2202,7 @@ pub fn sdpa_decode_split64_gated_batch<'c>(
         let qgr = qg.view(r * nq * 2 * d, &[nq * 2 * d])?;
         let yr = y.view(r * nq * d, &[nq * d])?;
         let or = out_scratch.view(r * nq * d, &[nq, d])?;
+        let (k_kv, v_kv, len) = cache(r)?;
         sdpa_decode_split64_gated(
             ctx,
             pass,
@@ -2154,7 +2212,7 @@ pub fn sdpa_decode_split64_gated_batch<'c>(
             &qgr,
             &yr,
             &or,
-            pos0 + r + 1,
+            len,
             scale,
             split_scratch,
         )?;

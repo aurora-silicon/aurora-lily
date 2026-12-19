@@ -52,8 +52,11 @@ turn and end of text stop generation. Raw completions keep the wire format.
 * Local KV rings keep one extra prefill chunk for parallel writes. The
   13 global layers grow with the session, adding 13 KiB per token. Both
   use FP16 regardless of `--kv-cache`. Checkpoints save the live windows.
-  Disk persistence and session rotation are available for the target alone.
-  Rotation also requires a resident load without a memory limit.
+  Disk persistence is available for the target alone.
+* A resident target without a memory limit can decode up to four requests
+  in one GPU pass. Each request keeps its own position, rings, global
+  cache and sampler. Set `--max-batch 1` for serial service. Loading the
+  assistant keeps speculative decoding on a single session.
 * Prefill uses chunks up to 512 tokens and matrix units where available.
   Decode and verification share Q4_K matrix-vector kernels. A fused kernel
   applies the post-projection norm, residual add and next input norm.

@@ -7,6 +7,59 @@ use super::glm53::{self, GemvLayout, QWeight};
 use crate::metal::{ComputePass, MetalContext};
 use crate::tensor::Tensor;
 
+/// Shared GGUF projection policy. Keep small rows on the exact GEMV
+/// reduction even for a short prompt or several independent sessions.
+#[derive(Clone, Copy)]
+pub(crate) struct ProjectionRows {
+    pub len: usize,
+    pub gemv_limit: usize,
+}
+
+impl ProjectionRows {
+    /// Prepare an input once for all projection groups reading it. On
+    /// devices without matrix units the prompt kernels consume F32 directly.
+    pub fn prepare<'a>(
+        self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        input: &Tensor,
+        width: usize,
+        scratch: &'a Tensor,
+    ) -> Result<Option<&'a Tensor>> {
+        if self.len <= self.gemv_limit || !ctx.matrix_units() {
+            return Ok(None);
+        }
+        glm53::to_bf16(ctx, pass, input, scratch, self.len * width)?;
+        pass.memory_barrier()?;
+        Ok(Some(scratch))
+    }
+
+    /// The graph can substitute a specialized GEMV before falling back
+    /// here. Leave the output barrier to the consumer so independent
+    /// projection groups can share one level.
+    pub fn project(
+        self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        sets: &[(&QWeight, &Tensor)],
+        x: &Tensor,
+        bf16: Option<&Tensor>,
+    ) -> Result<()> {
+        if self.len <= self.gemv_limit {
+            return gemv_sets_chunked(ctx, pass, sets, x, self.len);
+        }
+        for &(w, y) in sets {
+            match bf16 {
+                Some(b) if glm53::gemm_bx_takes(w) && ctx.matrix_units() => {
+                    glm53::gemm_bx(ctx, pass, w, b, y, self.len)?
+                }
+                _ => glm53::gemm(ctx, pass, w, x, y, self.len)?,
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Contiguous, disjoint slices, including a final partial chunk if needed.
 pub(crate) fn row_chunks(
     m: usize,

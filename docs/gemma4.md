@@ -218,4 +218,9 @@ and `lily` HTTP serving (`--mtp-drafts 0`):
   within each image span while global layers remain causal; E4B and audio spans
   remain causal and zero per-layer embedding token IDs on soft-token rows.
 
-Not done: Metal kernels; batching of decode steps across sessions; video input.
+Resident models without a drafter or memory limit batch up to four
+requests during decode. Each request has its own KV cache and last
+hidden state. Use `--mtp-drafts 0` to leave the companion unloaded
+or `--max-batch 1` to serve one request at a time.
+
+Metal kernels and video input remain unsupported.

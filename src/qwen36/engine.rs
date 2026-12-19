@@ -1,6 +1,6 @@
 //! Qwen3.6 behind the engine's [`LanguageModel`] interface: what the server
-//! and the bench drive. One session per GPU pass, with optional round-robin
-//! scheduling across independent sessions.
+//! and the bench drive. Resident base models share GPU passes across
+//! sessions. Drafting models can rotate at complete verifier boundaries.
 
 use std::io::Read;
 use std::path::Path;
@@ -12,11 +12,11 @@ use super::model::{
 };
 use crate::engine::cache::{clone_tensor, host_copy, host_copy_at};
 use crate::engine::draft_vocab::DraftVocab;
-use crate::engine::prefill;
 use crate::engine::{
-    CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, PrefixVisitor,
-    ScratchApi, Segment, SnapshotApi,
+    BatchRow, CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions,
+    PrefixVisitor, RowsInFlight, RowsStepTiming, ScratchApi, Segment, SnapshotApi,
 };
+use crate::engine::{prefill, rows};
 use crate::kernels::attention::{KvCache, KvFormat, MAX_SEQ};
 use crate::kernels::sample::{
     SamplingParams, VerifyBarriers, VerifySampling, sample_f32, samples,
@@ -741,7 +741,62 @@ impl crate::engine::Prefill for Qwen36Model {
     }
 }
 
+impl rows::BatchScratch for Scratch {
+    fn buffers(&self) -> rows::Buffers<'_> {
+        rows::Buffers { tokens: &self.tokens, logits: &self.logits, draws: &self.draws }
+    }
+    fn sampler_at(
+        &self,
+        slot: usize,
+    ) -> Option<&crate::kernels::sample::SamplerScratch> {
+        self.session_samplers.get(slot).map(|s| &s.sampler)
+    }
+}
+
 impl crate::engine::Scheduling for Qwen36Model {
+    fn max_batch_rows(&self) -> usize {
+        // Fitted loads budget one session. Drafting also needs to keep a
+        // separate head cache or auxiliary taps current for every row.
+        if self.memory_limit.is_some() || self.has_drafter() {
+            0
+        } else {
+            super::model::MAX_ROWS
+        }
+    }
+
+    fn commit_rows<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        scratch: &mut Scratch,
+        rows: &mut [BatchRow<'_, Qwen36State>],
+        timed: bool,
+    ) -> Result<RowsInFlight<'a>> {
+        rows::commit(self, ctx, scratch, rows, timed, |sc, layout| {
+            let pass = self.begin(ctx)?;
+            pass.set_label("decode rows");
+            self.encode_rows(
+                ctx,
+                &pass,
+                &layout,
+                sc,
+                &sc.tokens,
+                Logits::All,
+                None,
+                0..self.cfg.n_layer,
+                None,
+            )?;
+            Ok(pass)
+        })
+    }
+
+    fn finish_rows(
+        &self,
+        scratch: &Scratch,
+        step: RowsInFlight<'_>,
+    ) -> Result<(Vec<u32>, Option<RowsStepTiming>)> {
+        rows::finish(scratch, step)
+    }
+
     fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
         if self.memory_limit.is_some() {
             return None;
@@ -771,11 +826,12 @@ impl crate::engine::Scheduling for Qwen36Model {
 
     fn move_sampler_counts(
         &self,
-        _ctx: &MetalContext,
+        ctx: &MetalContext,
         scratch: &mut Scratch,
         from: CountsSlot,
         to: CountsSlot,
     ) -> Result<()> {
+        rows::ensure_slot(self, ctx, scratch, to)?;
         swap_session_sampler(
             &mut scratch.sampling,
             &mut scratch.session_samplers,

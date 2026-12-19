@@ -520,8 +520,9 @@ engine and its dispatch code are shared, and every kernel is GLSL in
 - **Session cache.** Each conversation's state stays resident within a GPU
   memory budget; evicted sessions move to disk and survive restarts; shared
   agent preambles are stored once ([docs/architecture.md](docs/architecture.md)).
-- **Batching.** Up to `--max-batch` requests decode together on Qwen3.8-Flash-Next
-  q4-xl; the GGUF models serve one request at a time.
+- **Batching.** Up to four requests decode together on eligible Qwen4,
+  Qwen3.5/3.6, Gemma 4, Inkling 2 and Muse Glimmer 1.5 loads. See
+  [server settings](docs/server.md) for memory and drafter restrictions.
 - **Thinking controls.** A thinking budget with nudges; a tool call drawn
   inside the reasoning ends it ([docs/server.md](docs/server.md)).
 - **Timings.** Every response carries prefill and decode rates, cached

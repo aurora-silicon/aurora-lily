@@ -31,3 +31,18 @@ fn disk_snapshot_keeps_each_visit_and_short_convolution() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires LILY_INKLING2_GGUF"]
+fn inkling2_batch_matches_serial() -> Result<()> {
+    let path = std::env::var("LILY_INKLING2_GGUF")?;
+    crate::instance::acquire()?;
+    let ctx = MetalContext::new()?;
+    let model = <Inkling2Model as LanguageModel>::load(
+        &ctx,
+        path.as_ref(),
+        &LoadOptions::default(),
+    )?;
+    let slots = model.cfg.window + crate::inkling2::model::ATTN_ROWS;
+    rows::tests::compare(&ctx, &model, [slots - 65, 0, 0, 0], |sc| &sc.sampler)
+}

@@ -3,7 +3,7 @@
 use super::cache::{PER_TOKEN, State};
 use super::graph::Scratch;
 use super::*;
-use crate::engine::prefill;
+use crate::engine::{BatchRow, RowsInFlight, RowsStepTiming, prefill, rows};
 use crate::engine::{
     CountsSlot, DecodeStateApi, Draw, LanguageModel, LoadOptions, MemoryPolicy,
     ModelState, Prefill, Scheduling, ScratchApi, scheduling,
@@ -191,7 +191,54 @@ impl MemoryPolicy for Glimmer {
     }
 }
 
+impl rows::BatchScratch for Scratch {
+    fn buffers(&self) -> rows::Buffers<'_> {
+        rows::Buffers {
+            tokens: &self.tokens,
+            logits: &self.verify_logits,
+            draws: &self.draws,
+        }
+    }
+    fn sampler_at(&self, slot: usize) -> Option<&SamplerScratch> {
+        self.sessions.get(slot)
+    }
+}
+
 impl Scheduling for Glimmer {
+    fn max_batch_rows(&self) -> usize {
+        // The assistant stores auxiliary context in a single sequence.
+        // A fitted load has reserved just one live session.
+        if self.draft.is_some() || self.limit.is_some() || self.reserve.is_some() {
+            0
+        } else {
+            VERIFY.min(scheduling::DEFAULT_MAX_BATCH)
+        }
+    }
+
+    fn commit_rows<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        scratch: &mut Scratch,
+        rows: &mut [BatchRow<'_, State>],
+        timed: bool,
+    ) -> Result<RowsInFlight<'a>> {
+        rows::commit(self, ctx, scratch, rows, timed, |sc, layout| {
+            let pass = ctx.begin_concurrent()?;
+            pass.set_short();
+            pass.set_label("decode rows");
+            self.encode_rows(ctx, &pass, &layout, sc, &sc.tokens, layout.len())?;
+            Ok(pass)
+        })
+    }
+
+    fn finish_rows(
+        &self,
+        scratch: &Scratch,
+        step: RowsInFlight<'_>,
+    ) -> Result<(Vec<u32>, Option<RowsStepTiming>)> {
+        rows::finish(scratch, step)
+    }
+
     fn rotation_reserve(&self, max_seq: usize, checkpoints: usize) -> Option<usize> {
         if self.draft.is_some() || self.limit.is_some() {
             return None;
@@ -211,11 +258,12 @@ impl Scheduling for Glimmer {
     }
     fn move_sampler_counts(
         &self,
-        _ctx: &MetalContext,
+        ctx: &MetalContext,
         sc: &mut Scratch,
         from: CountsSlot,
         to: CountsSlot,
     ) -> Result<()> {
+        rows::ensure_slot(self, ctx, sc, to)?;
         scheduling::swap_session_sampler(&mut sc.sampler, &mut sc.sessions, from, to)
     }
 }

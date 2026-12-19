@@ -13,6 +13,11 @@ Both native Thinking Machines safetensors directories (`thinkingmachines/Inkling
 mainline `inkling2_loop` and Unsloth's root `inkling2` looped GGUFs) load directly
 without external conversion.
 
+Resident loads without a drafter or memory limit batch up to four
+requests during decode. Each request retains separate KV and short
+convolution histories for each visit to a layer. Use `--mtp-drafts 0`
+to leave the companion unloaded or `--max-batch 1` for serial service.
+
 ## Files for 16 GB, 32 GB, 64 GB and 128 GB machines
 
 | Machine | Repository | File / Directory | Size | Notes |
