@@ -2723,13 +2723,17 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
-// 18. Fused MoE down projection + weighted expert sum + optional down_scale.
-// Eliminates down_out intermediate and inkling2_moe_sum dispatch, and spreads
-// all K_exp * (KK/32) tasks across 32 subgroup lanes (for K=8, KK=1152:
-// 288 tasks / 32 = 9.0 exact waves, 100% SIMD utilization!).
-// Grid: (ceil(H / 8), rows, 1), 256 threads (8 subgroups).
-// Buffers: 0 situ_out, 1 W, 2 exp_ids, 3 exp_w, 4 exp_scale, 5 moe_out.
-// Params: 6 H, 7 KK, 8 row_bytes, 9 K_exp, 10 has_scale.
+// 18. Fuse the down projection and weighted sum with the optional short
+// convolution. Adjacent workgroups handle the same channels in different
+// sessions. The eight-expert NVFP4 kernel uses two lanes per expert and
+// weights each partial sum before reducing across the half-subgroup.
+// Grid: (rows, ceil(H / 8), 1). Eight-expert NVFP4 uses 64 threads,
+// other NVFP4, Q8_0 and Q2_0 use 128, and all other formats use 256.
+// Buffers: 0 situ_out, 1 W, 2 exp_ids, 3 exp_w, 4 exp_scale, 5 moe_out,
+//          6 conv_w, 7 residual, 8..11 independent histories.
+// Params: 12 H, 13 KK, 14 row_bytes, 15 K_exp, 16 scale mode (none,
+//         per expert or per assignment), 17 has_conv.
+// Without convolution the histories are unused and rows may exceed four.
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_inkling2_moe_down_sum_q8_0)
 #define DS_TYPE GLM53_Q8_0
@@ -3220,10 +3224,11 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
-// 20. Grouped multi-row (up to 4 tokens/tile) MoE gate+up + SITU + scale.
-// Decodes each expert's gate & up weights ONCE per up to 4 tokens -> up to 4x
-// less MoE weight bandwidth on prefill and speculative verify!
-// Grid: (ceil(ff / 8), max_tiles, 1), 256 threads (8 subgroups).
+// 20. Reuse an expert's gate and up weights across up to eight assignments
+// per tile. In batched decode each session contributes at most one.
+// Grid: (ceil(ff / channels), max_tiles, 1). NVFP4 produces 32 channels
+// with 64 threads. Q8_0 session tiles produce eight with 64 threads.
+// The remaining grids produce 32 channels with 256 threads.
 // Buffers: 0 x, 1 W, 2 sorted_rk, 3 tiles, 4 n_tiles, 5 exp_scale, 6 situ_out.
 // Params: 7 ff, 8 KK, 9 row_bytes, 10 K_exp, 11 has_scale, 12 beta, 13 linear_beta.
 // ---------------------------------------------------------------------------
@@ -8112,7 +8117,9 @@ void main() {
 // Buffers: 0 x (F32 [M, K]), 1 w (BF16 [H, K]), 2 conv_w (F32 [H, 4]),
 //          3 history (F32 [3, H]), 4 y (F32 [M, H]),
 //          5 trace (F32 [2 + M, H], optional), 6 res (F32 [M, H], optional).
-// Session variants append histories 1..M-1 at slot 7 before the parameters.
+// With independent sessions (M = 2..4), slot 3 holds the first history.
+// The remaining M-1 histories start at slot 7. There is no trace.
+// A sequence uses one history for all M rows, with parameters at slot 7.
 // Params: H, K (multiple of 8), row_bytes, has_trace, has_res.
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_inkling2_wo_sconv4_bf16_m1)
