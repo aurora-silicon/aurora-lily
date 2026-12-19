@@ -1,0 +1,238 @@
+//! Share target weight reads across predicted tokens from several requests.
+//! The fast path spends no GPU time making proposals. It takes leftovers
+//! from speculative turns and looks for exact suffixes while a step runs.
+
+use super::*;
+use crate::engine::VerifyBlock;
+use crate::spec_control::{ContextCopy, context_copy_env, verified_prefix};
+
+#[derive(Clone, Copy)]
+pub(in crate::serve) struct Policy {
+    pub(super) enabled: bool,
+    pub(super) neural: bool,
+    copy: bool,
+    trace: bool,
+}
+
+impl Policy {
+    pub(in crate::serve) fn new(drafts: Option<usize>) -> Self {
+        let mode = std::env::var("LILY_BATCH_VERIFY").unwrap_or_default();
+        let enabled = batch_spec_enabled() && drafts != Some(0) && mode != "0";
+        Self {
+            enabled,
+            neural: enabled && mode == "neural",
+            copy: enabled && context_copy_env(),
+            trace: std::env::var_os("LILY_TRACE_SPEC").is_some(),
+        }
+    }
+}
+
+/// Build an index only for requests which actually overlap. Ingest any
+/// single-session tokens on the next shared step. The prompt is immutable.
+pub(super) struct History {
+    copy: ContextCopy,
+    seen: usize,
+}
+
+impl History {
+    pub(super) fn plain_step(&mut self) {
+        self.copy.note_outcome(false, 0);
+    }
+
+    pub(super) fn new(prompt: &[u32]) -> Self {
+        let mut copy = ContextCopy::new(true);
+        copy.ingest(prompt);
+        Self { copy, seen: 0 }
+    }
+
+    pub(super) fn predict(&mut self, tokens: &[u32], limit: usize) -> Vec<u32> {
+        self.copy.ingest(&tokens[self.seen..]);
+        self.seen = tokens.len();
+        // The suffix search normally wants at least two future tokens.
+        // A recurrent graph with one rollback checkpoint can use the first.
+        self.copy.propose_suffix(limit.max(2)).map_or_else(Vec::new, |(mut ids, _)| {
+            ids.truncate(limit);
+            ids
+        })
+    }
+}
+
+/// Every request has a mandatory pending input. Cap predictions by both
+/// scratch and the earliest possible interruption of this causal run.
+pub(super) fn allowance(
+    total: usize,
+    sessions: usize,
+    index: usize,
+    remaining: usize,
+) -> usize {
+    let spare = total.saturating_sub(sessions);
+    let share = spare / sessions + usize::from(index < spare % sessions);
+    share.min(remaining.saturating_sub(1))
+}
+
+impl<M: LanguageModel> Row<'_, M> {
+    fn copy_prediction(&mut self, limit: usize) -> Vec<u32> {
+        self.history
+            .get_or_insert_with(|| Box::new(History::new(&self.req.p.prompt)))
+            .predict(&self.generated, limit)
+    }
+
+    fn block<'a>(
+        &'a mut self,
+        drafts: &'a [u32],
+        delivered: usize,
+    ) -> VerifyBlock<'a, M::State> {
+        let step = self.generated.len() - delivered;
+        VerifyBlock {
+            row: BatchRow {
+                state: &mut self.req.session.state,
+                slot: self.slot,
+                token: self.generated[step - 1],
+                draw: Draw { params: &self.req.p.sampling, step },
+            },
+            drafts,
+        }
+    }
+}
+
+impl<M: LanguageModel> Engine<M> {
+    /// Called while a plain step is on the GPU. Avoid interrupting the
+    /// parked chain for a search that turns up no candidates.
+    pub(super) fn predicts_run(policy: Policy, rows: &mut [Row<'_, M>]) -> bool {
+        policy.copy && rows.iter_mut().any(|r| !r.copy_prediction(1).is_empty())
+    }
+
+    /// A complete verifier boundary, including consumption and rollback.
+    /// Zero means no predictions were available, so park ordinary steps.
+    pub(super) fn packed_step(
+        &mut self,
+        generator: &Generator,
+        rows: &mut [Row<'_, M>],
+        members: &[u64],
+        total: usize,
+        remaining: usize,
+    ) -> Result<usize> {
+        let width = rows.len();
+        let policy = self.batch_verify;
+        let mut proposed = Vec::with_capacity(width);
+        let mut from_copy = [false; crate::engine::scheduling::DEFAULT_MAX_BATCH];
+        for (i, row) in rows.iter_mut().enumerate() {
+            let state = &row.req.session.state;
+            let pos = state.pos();
+            let left = remaining
+                .min(row.req.p.max_tokens.saturating_sub(row.generated.len()))
+                .min(self.max_seq.saturating_sub(pos));
+            let left = left.min(row.req.decode_checkpoints.until_checkpoint(pos));
+            let cap = allowance(total, width, i, left)
+                .min(self.model.max_verify_block_drafts());
+            // A proposal left by a turn may already have committed the
+            // pending MTP pair. Never draft that same pair from stale hidden.
+            let turn = row.turn.take();
+            let mut ids = if cap > 0 && policy.copy {
+                row.copy_prediction(cap)
+            } else {
+                Vec::new()
+            };
+            from_copy[i] = !ids.is_empty();
+            if ids.is_empty() && cap > 0 {
+                if let Some(t) = turn {
+                    ids = t.into_proposals();
+                } else if policy.neural && self.drafts > 0 {
+                    let slot = CountsSlot::Batch(row.slot);
+                    let Self { model, ctx, scratch, .. } = self;
+                    model.move_sampler_counts(
+                        ctx,
+                        scratch,
+                        slot,
+                        CountsSlot::Engine,
+                    )?;
+                    ids = model.draft_initial(
+                        ctx,
+                        &mut row.req.session.state,
+                        scratch,
+                        *row.generated.last().expect("a row has drawn"),
+                        cap.min(self.drafts),
+                        &row.req.p.sampling,
+                        row.generated.len(),
+                    )?;
+                    model.move_sampler_counts(
+                        ctx,
+                        scratch,
+                        CountsSlot::Engine,
+                        slot,
+                    )?;
+                }
+            }
+            ids.truncate(cap);
+            proposed.push(ids);
+        }
+        let predictions: usize = proposed.iter().map(Vec::len).sum();
+        if predictions == 0 {
+            return Ok(0);
+        }
+        let Self { model, ctx, scratch, shutdown, .. } = self;
+        let mut blocks: Vec<_> = rows
+            .iter_mut()
+            .zip(&proposed)
+            .map(|(row, ids)| row.block(ids, 0))
+            .collect();
+        for b in &mut blocks {
+            let state = &mut b.row.state;
+            let end = state.pos() + b.drafts.len() + 1;
+            if state.capacity() < end {
+                state.ensure_capacity(ctx, end)?;
+            }
+        }
+        let draws = model.verify_batch(ctx, scratch, &mut blocks)?;
+        ensure!(draws.len() == width + predictions, "invalid packed draw count");
+        drop(blocks);
+        let mut offset = 0;
+        let mut longest = 0;
+        let mut accepted = 0;
+        for (i, (row, ids)) in rows.iter_mut().zip(&proposed).enumerate() {
+            let group = &draws[offset..offset + ids.len() + 1];
+            let prefix = verified_prefix(ids, group)?;
+            let before = row.generated.len();
+            let mut kept = 0;
+            for &token in &group[..=prefix.confirmed] {
+                row.stats.record_step(row.seq, members);
+                row.take_draw(token, generator, shutdown.cancel())?;
+                kept += 1;
+                if row.finish.is_some() || row.inserted {
+                    break;
+                }
+            }
+            let delivered = row.generated.len() - before;
+            model.finish_verify_block(
+                ctx,
+                scratch,
+                &mut row.block(ids, delivered),
+                offset,
+                group,
+                kept,
+            )?;
+            let confirmed = prefix.confirmed.min(kept);
+            row.drafted += ids.len();
+            row.accepted += confirmed;
+            if let Some(history) = &mut row.history {
+                history.copy.note_outcome_with_mtp(
+                    from_copy[i],
+                    ids.len(),
+                    confirmed,
+                    0.,
+                );
+            }
+            accepted += confirmed;
+            offset += group.len();
+            longest = longest.max(kept);
+        }
+        if policy.trace {
+            eprintln!(
+                "packed verify sessions={width} proposals={predictions} accepted={accepted}"
+            );
+        }
+        feed_inserted_rows(ctx, model, scratch, rows)?;
+        take_due_checkpoints(ctx, rows)?;
+        Ok(longest)
+    }
+}

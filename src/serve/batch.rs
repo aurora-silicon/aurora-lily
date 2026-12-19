@@ -39,6 +39,8 @@
 //! `docs/architecture.md`, "Continuous batching", has the design and what
 //! it was measured to give.
 
+pub(super) mod verify;
+
 use std::cell::Cell;
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
@@ -351,6 +353,7 @@ struct Row<'g, M: LanguageModel> {
     /// A verifier may leave proposals for this request's next turn only
     /// when the sampler slot owns their distributions as well.
     turn: Option<Box<SpeculationTurn>>,
+    history: Option<Box<verify::History>>,
     /// The store charges at least this much while the session is active.
     reserve: usize,
     decode_started: Instant,
@@ -796,7 +799,10 @@ impl<M: LanguageModel> Engine<M> {
         let mut held = Some(first);
         let mut seq = 0u64;
         let mut batch_spec = BatchSpecScheduler::new(
-            batch_spec_enabled() && self.drafts > 0 && self.model.max_drafts() > 0,
+            batch_spec_enabled()
+                && self.drafts > 0
+                && !(self.batch_verify.neural
+                    && self.model.max_verify_batch_rows(&self.scratch) > 0),
         );
         while self.ctx.fault().is_none() {
             if held.is_none() && rows.len() < self.schedule.max_active {
@@ -1188,18 +1194,60 @@ impl<M: LanguageModel> Engine<M> {
         max_steps: usize,
         admission: &dyn Fn() -> bool,
     ) -> Result<usize> {
-        // Every shared step advances the prefix. Drop proposals, copy
-        // history and depth control together, including when a newcomer's
-        // prefill interleaves these steps. The next turn drafts afresh from
-        // the updated state and token history. Penalties stay in the slot.
-        for row in rows.iter_mut() {
-            row.turn = None;
+        let total = if self.batch_verify.enabled && rows.len() >= 2 {
+            self.model.max_verify_batch_rows(&self.scratch)
+        } else {
+            0
+        };
+        let packed = total > rows.len();
+        if !packed {
+            for row in rows.iter_mut() {
+                row.turn = None;
+            }
         }
-        let Engine { ctx, model, scratch, shutdown, .. } = self;
-        let parking = model.supports_rows_parking();
-        let members: Vec<u64> = rows.iter().map(|r| r.seq).collect();
+        let members: Vec<_> = rows.iter().map(|r| r.seq).collect();
         let mut steps = 0;
-        // The next step, committed parked behind the current one.
+        loop {
+            let verified = if packed {
+                self.packed_step(generator, rows, &members, total, max_steps - steps)?
+            } else {
+                0
+            };
+            steps += if verified == 0 {
+                self.plain_chain(
+                    generator,
+                    rows,
+                    &members,
+                    max_steps - steps,
+                    admission,
+                    packed,
+                )?
+            } else {
+                verified
+            };
+            if steps >= max_steps
+                || admission()
+                || rows.iter().any(|r| r.finish.is_some())
+            {
+                return Ok(steps);
+            }
+        }
+    }
+
+    /// Return to the verifier only after draining all queued work. Pending
+    /// passes borrow the GPU context and may still read the shared scratch.
+    fn plain_chain(
+        &mut self,
+        generator: &Generator,
+        rows: &mut [Row<'_, M>],
+        members: &[u64],
+        max_steps: usize,
+        admission: &dyn Fn() -> bool,
+        packed: bool,
+    ) -> Result<usize> {
+        let Engine { ctx, model, scratch, shutdown, batch_verify, .. } = self;
+        let parking = model.supports_rows_parking();
+        let mut steps = 0;
         let mut parked: Option<RowsInFlight<'_>> = None;
         loop {
             let current = match parked.take() {
@@ -1237,6 +1285,9 @@ impl<M: LanguageModel> Engine<M> {
                     })
                     .collect();
                 if park_next(&ahead, steps < max_steps, admission(), shutdown.cancel())
+                    && !(packed
+                        && steps.is_multiple_of(4)
+                        && Self::predicts_run(*batch_verify, rows))
                 {
                     parked = Some(model.park_rows(
                         ctx,
@@ -1248,7 +1299,14 @@ impl<M: LanguageModel> Engine<M> {
                 }
             }
             let (draws, _) = model.finish_rows(scratch, current)?;
-            take_draws(rows, &draws, &members, generator, shutdown.cancel())?;
+            take_draws(rows, &draws, members, generator, shutdown.cancel())?;
+            if packed {
+                for row in rows.iter_mut() {
+                    if let Some(h) = &mut row.history {
+                        h.plain_step();
+                    }
+                }
+            }
             let finished = rows.iter().any(|r| r.finish.is_some());
             // A row whose thinking control inserted tokens holds them unfed:
             // the stretch ends here and they are fed at rest, before the
@@ -1278,7 +1336,7 @@ impl<M: LanguageModel> Engine<M> {
                     let cancel = shutdown.cancel();
                     for (row, token) in rows.iter_mut().zip(draws) {
                         if row.finish.is_none() {
-                            row.stats.record_step(row.seq, &members);
+                            row.stats.record_step(row.seq, members);
                             row.take_draw(token, generator, cancel)?;
                         }
                     }
@@ -1291,7 +1349,12 @@ impl<M: LanguageModel> Engine<M> {
                 None => {
                     feed_inserted_rows(ctx, model, scratch, rows)?;
                     take_due_checkpoints(ctx, rows)?;
-                    if finished || inserted || steps >= max_steps || admission() {
+                    if packed
+                        || finished
+                        || inserted
+                        || steps >= max_steps
+                        || admission()
+                    {
                         return Ok(steps);
                     }
                 }
@@ -1392,6 +1455,7 @@ impl<M: LanguageModel> Engine<M> {
             in_flight,
             generated: Vec::with_capacity(256),
             slot,
+            history: None,
             turn: (self.schedule.rr_reserve.is_some()
                 && self.drafts > 0
                 && self.model.max_drafts() > 0)

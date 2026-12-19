@@ -341,6 +341,12 @@ pub(crate) struct SpeculationTurn {
 }
 
 impl SpeculationTurn {
+    /// A packed target pass can use these predictions once before it
+    /// advances the prefix and invalidates the rest of the continuation.
+    pub(crate) fn into_proposals(self) -> Vec<u32> {
+        self.continuation.into_inner().map_or_else(Vec::new, |s| s.proposals)
+    }
+
     pub(crate) fn yield_after_step(&self) {
         self.requested.set(true);
     }

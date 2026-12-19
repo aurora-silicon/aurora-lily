@@ -1140,6 +1140,9 @@ mod store {
         let mut c = DecodeCheckpoints::<State>::new(100, 4, 9);
         decode(&ctx, &mut state, &mut c, &prompt(2, 400));
         assert_eq!(c.positions(), [109, 209, 309, 409]);
+        assert_eq!(c.until_checkpoint(505), 4);
+        assert_eq!(c.until_checkpoint(509), 0);
+        assert_eq!(c.positions(), [109, 209, 309, 409]);
         // A fifth is due at 509 with four held: every other one goes and the
         // interval doubles, which moves the next one to 609.
         decode(&ctx, &mut state, &mut c, &prompt(3, 100));
@@ -1159,6 +1162,7 @@ mod store {
         // Off: no interval, or nothing may be held.
         for (interval, max) in [(0, 4), (100, 0)] {
             let mut off = DecodeCheckpoints::<State>::new(interval, max, 0);
+            assert_eq!(off.until_checkpoint(1_000_000), usize::MAX);
             assert!(!off.due(1_000_000));
         }
     }

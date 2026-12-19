@@ -301,3 +301,33 @@ fn three_rows_reprobe_after_the_remaining_tokens_and_can_switch_both_ways() {
     s.observe_spec(36, 0.36);
     assert_eq!(s.next_mode(3, 3), BatchMode::Plain);
 }
+
+#[test]
+fn packed_verification_leaves_room_for_every_pending_input() {
+    use super::verify::allowance;
+    for width in 2..=4 {
+        for total in width..=16 {
+            let drafts: Vec<_> =
+                (0..width).map(|i| allowance(total, width, i, usize::MAX)).collect();
+            assert_eq!(drafts.iter().sum::<usize>() + width, total);
+            assert!(drafts[0] <= drafts[width - 1] + 1);
+        }
+    }
+    assert_eq!(allowance(16, 2, 0, 1), 0);
+    assert_eq!(allowance(16, 2, 0, 3), 2);
+    assert_eq!(allowance(16, 2, 0, 0), 0);
+}
+
+#[test]
+fn packed_copy_follows_one_history_across_ordinary_and_speculative_steps() {
+    use super::verify::History;
+    let ids: Vec<u32> = (0..64).collect();
+    let mut h = History::new(&ids);
+    assert!(h.predict(&ids[..11], 3).is_empty());
+    assert_eq!(h.predict(&ids[..12], 1), [12]);
+    assert_eq!(h.predict(&ids[..12], 3), [12, 13, 14]);
+    h.plain_step();
+    assert_eq!(h.predict(&ids[..23], 2), [23, 24]);
+    let mut other = History::new(&[9, 8, 7]);
+    assert!(other.predict(&ids[..23], 2).is_empty());
+}

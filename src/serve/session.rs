@@ -490,6 +490,16 @@ impl<S: DecodeStateApi> DecodeCheckpoints<S> {
             .saturating_add(self.stride)
     }
 
+    /// Look ahead without thinning a live checkpoint set on the strength
+    /// of predictions which may all be rejected.
+    pub(super) fn until_checkpoint(&self, pos: usize) -> usize {
+        if self.stride == 0 || self.max == 0 {
+            usize::MAX
+        } else {
+            self.next_at().saturating_sub(pos)
+        }
+    }
+
     /// Drops every other snapshot, the oldest first, and doubles the interval.
     fn thin(&mut self) {
         let mut index = 0usize;
