@@ -17,9 +17,9 @@
 //! next token when a job arrives; with two or more rows, take one turn or
 //! a stretch of batched steps until a row finishes or a job could start.
 //! A lone request is therefore served by exactly the passes `Engine::run`
-//! would run for it. Rows decode plainly while they share a step; the draft
-//! head is caught up on every row, so a row that is alone again speculates
-//! with complete head caches.
+//! would run for it. With a drafter, [`BatchSpecScheduler`] compares shared
+//! steps and speculative turns. Shared steps keep each drafter's context
+//! current, but invalidate proposals made before the step.
 //!
 //! Within a stretch the next step is committed parked behind the current
 //! one ([`crate::engine::Scheduling::park_rows`]) and released once the current one's
@@ -348,7 +348,8 @@ struct Row<'g, M: LanguageModel> {
     /// Its batch slot; the slot's sampler holds its penalty counts except
     /// while it runs the single-session loop.
     slot: usize,
-    /// Only rotating sessions can park a proposal block across GPU turns.
+    /// A verifier may leave proposals for this request's next turn only
+    /// when the sampler slot owns their distributions as well.
     turn: Option<Box<SpeculationTurn>>,
     /// The store charges at least this much while the session is active.
     reserve: usize,
@@ -640,9 +641,8 @@ impl<M: LanguageModel> PrefillChunks<M> for Interleaved<'_, '_, M> {
     }
 }
 
-/// Tokens per row in a speculative round-robin burst (`LILY_BATCH_SPEC`):
-/// ~60 ms per turn on M5 Max, keeping all concurrent clients streaming
-/// smoothly while letting single-session MTP run at full depth.
+/// Target tokens per turn. A resumable verifier finishes its current
+/// block before yielding so the next turn can reuse the proposals.
 const BATCH_SPEC_QUANTUM: usize = 12;
 
 /// Batched steps used to measure plain continuous-batching throughput before
@@ -668,21 +668,18 @@ pub(crate) enum BatchMode {
     Spec,
 }
 
-/// Online throughput-comparing scheduler for multi-request batches when the
-/// model carries a draft head: compares live aggregate tok/s of plain
-/// `decode_rows` against time-sliced single-session MTP bursts, choosing
-/// speculative round-robin whenever it beats plain batching by at least 3%
-/// (e.g. `batch == 2` on high-acceptance code/agent traffic) and falling back
-/// to plain `decode_rows` otherwise (e.g. `batch == 4` or low acceptance).
+/// Compare aggregate decode throughput for the same requests, allowing a
+/// small margin for noise before choosing speculative turns. A new request
+/// can have very different acceptance even if the row count stays the same.
 #[derive(Clone, Debug)]
 pub(crate) struct BatchSpecScheduler {
     enabled: bool,
     batch_size: usize,
+    admission: u64,
     mode: BatchMode,
     plain_tps: f64,
     spec_tps: f64,
     tokens_in_mode: usize,
-    rr_cursor: usize,
 }
 
 impl BatchSpecScheduler {
@@ -690,20 +687,21 @@ impl BatchSpecScheduler {
         Self {
             enabled,
             batch_size: 0,
+            admission: 0,
             mode: BatchMode::ProbePlain,
             plain_tps: 0.0,
             spec_tps: 0.0,
             tokens_in_mode: 0,
-            rr_cursor: 0,
         }
     }
 
-    pub(crate) fn next_mode(&mut self, batch_size: usize) -> BatchMode {
+    fn next_mode(&mut self, batch_size: usize, admission: u64) -> BatchMode {
         if !self.enabled || batch_size < 2 {
             return BatchMode::Plain;
         }
-        if batch_size != self.batch_size {
+        if batch_size != self.batch_size || admission != self.admission {
             self.batch_size = batch_size;
+            self.admission = admission;
             self.mode = BatchMode::ProbePlain;
             self.plain_tps = 0.0;
             self.spec_tps = 0.0;
@@ -765,13 +763,16 @@ impl BatchSpecScheduler {
         }
     }
 
-    pub(crate) fn next_rr_index(&mut self, len: usize) -> usize {
-        if len == 0 {
-            return 0;
+    /// Round up so a three-row batch reaches the probe threshold in one
+    /// stretch. An insertion can end a stretch early.
+    fn plain_steps(&self) -> usize {
+        if !self.enabled {
+            usize::MAX
+        } else if self.mode == BatchMode::ProbePlain {
+            BATCH_PROBE_PLAIN_STEPS
+        } else {
+            (BATCH_REPROBE_TOKENS - self.tokens_in_mode).div_ceil(self.batch_size)
         }
-        let idx = self.rr_cursor % len;
-        self.rr_cursor = idx + 1;
-        idx
     }
 }
 
@@ -839,58 +840,42 @@ impl<M: LanguageModel> Engine<M> {
                     let can_admit =
                         held.is_none() && rows.len() < self.schedule.max_active;
                     let admission = || can_admit && queue.has_waiting();
-                    match batch_spec.next_mode(rows.len()) {
-                        BatchMode::ProbePlain => {
+                    let width = rows.len();
+                    match batch_spec.next_mode(width, seq) {
+                        BatchMode::ProbePlain | BatchMode::Plain => {
                             let before: usize =
                                 rows.iter().map(|r| r.generated.len()).sum();
                             let t0 = Instant::now();
-                            let steps = self.step_rows(
+                            self.step_rows(
                                 &generator,
                                 &mut rows,
                                 &mut slots,
                                 0,
-                                BATCH_PROBE_PLAIN_STEPS,
+                                batch_spec.plain_steps(),
                                 &admission,
                             );
-                            let toks = rows
-                                .iter()
-                                .map(|r| r.generated.len())
-                                .sum::<usize>()
-                                .saturating_sub(before)
-                                .max(steps * rows.len());
-                            batch_spec.observe_plain(toks, t0.elapsed().as_secs_f64());
-                        }
-                        BatchMode::Plain => {
-                            let cap = if batch_spec.enabled {
-                                (BATCH_REPROBE_TOKENS / rows.len().max(1)).max(1)
-                            } else {
-                                usize::MAX
-                            };
-                            let before: usize =
-                                rows.iter().map(|r| r.generated.len()).sum();
-                            let t0 = Instant::now();
-                            let steps = self.step_rows(
-                                &generator, &mut rows, &mut slots, 0, cap, &admission,
-                            );
-                            let toks = rows
-                                .iter()
-                                .map(|r| r.generated.len())
-                                .sum::<usize>()
-                                .saturating_sub(before)
-                                .max(steps * rows.len());
-                            batch_spec.observe_plain(toks, t0.elapsed().as_secs_f64());
+                            // A departing row takes its token count with it
+                            // and adds answer time to the measurement.
+                            if rows.len() == width {
+                                let after: usize =
+                                    rows.iter().map(|r| r.generated.len()).sum();
+                                batch_spec.observe_plain(
+                                    after - before,
+                                    t0.elapsed().as_secs_f64(),
+                                );
+                            }
                         }
                         BatchMode::ProbeSpec | BatchMode::Spec => {
                             let t0 = Instant::now();
-                            let toks = self.step_spec_rr(
+                            if let Some(tokens) = self.step_spec_rr(
                                 &generator,
                                 &mut rows,
                                 &mut slots,
-                                can_admit,
-                                queue,
-                                &mut batch_spec,
-                            );
-                            batch_spec.observe_spec(toks, t0.elapsed().as_secs_f64());
+                                can_admit.then_some(queue),
+                            ) {
+                                batch_spec
+                                    .observe_spec(tokens, t0.elapsed().as_secs_f64());
+                            }
                         }
                     }
                 }
@@ -974,53 +959,40 @@ impl<M: LanguageModel> Engine<M> {
         rows.iter().map(|r| r.req.bytes().max(r.reserve)).sum()
     }
 
-    /// Runs one round-robin speculative burst of [`BATCH_SPEC_QUANTUM`] tokens
-    /// per active row, letting single-session MTP run at full depth while
-    /// keeping every concurrent client streaming smoothly. Returns total
-    /// tokens generated across the round.
+    /// Measure one turn of every request. Use the same queue rotation as
+    /// non-batching models so a departing row cannot skip its successor.
+    /// Return to admission on any change and discard the partial sample.
     fn step_spec_rr<'g>(
         &mut self,
         generator: &'g Generator,
         rows: &mut Vec<Row<'g, M>>,
         slots: &mut Slots,
-        can_admit: bool,
-        queue: &EngineQueue,
-        sched: &mut BatchSpecScheduler,
-    ) -> usize {
-        let mut produced = 0usize;
-        let turns = rows.len();
-        for _ in 0..turns {
-            if rows.len() < 2
-                || (can_admit && queue.has_waiting())
+        preempt: Option<&EngineQueue>,
+    ) -> Option<usize> {
+        let mut produced = 0;
+        let width = rows.len();
+        for _ in 0..width {
+            if preempt.is_some_and(EngineQueue::has_waiting)
                 || self.ctx.fault().is_some()
             {
-                break;
+                return None;
             }
-            let idx = sched.next_rr_index(rows.len());
-            let before = rows[idx].generated.len();
-            let outcome = self.try_solo(
+            if self.model.supports_speculation_turns() {
+                rows[0].turn.get_or_insert_with(Box::default);
+            }
+            produced += self.run_solo(
                 generator,
-                &mut rows[idx],
-                can_admit.then_some(queue),
+                rows,
+                slots,
+                preempt,
                 Some(BATCH_SPEC_QUANTUM),
+                0,
             );
-            match outcome {
-                Ok(()) => {
-                    produced += rows[idx].generated.len().saturating_sub(before);
-                    if rows[idx].finish.is_some() {
-                        let row = rows.swap_remove(idx);
-                        let others = Self::in_flight(rows);
-                        self.finish_row(row, slots, others);
-                    }
-                }
-                Err(error) => {
-                    let row = rows.swap_remove(idx);
-                    let fault = self.ctx.fault();
-                    self.fail_row(row, slots, fault.as_deref(), &error);
-                }
+            if rows.len() != width {
+                return None;
             }
         }
-        produced
+        Some(produced)
     }
 
     /// A lone request runs until completion or admission. When time-slicing,
@@ -1216,12 +1188,13 @@ impl<M: LanguageModel> Engine<M> {
         max_steps: usize,
         admission: &dyn Fn() -> bool,
     ) -> Result<usize> {
-        // Rows share a step plainly and speculate again once alone.
-        // Speculation inside the batch was measured on 2026-10-09 and does
-        // not pay on this model: a draft row routes to 6 to 7 new experts
-        // per layer and costs 80 to 90% of another session's row, so even
-        // at agent traffic's 79% acceptance two sessions gain at most 12%
-        // and four lose; see docs/architecture.md, "Continuous batching".
+        // Every shared step advances the prefix. Drop proposals, copy
+        // history and depth control together, including when a newcomer's
+        // prefill interleaves these steps. The next turn drafts afresh from
+        // the updated state and token history. Penalties stay in the slot.
+        for row in rows.iter_mut() {
+            row.turn = None;
+        }
         let Engine { ctx, model, scratch, shutdown, .. } = self;
         let parking = model.supports_rows_parking();
         let members: Vec<u64> = rows.iter().map(|r| r.seq).collect();

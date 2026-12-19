@@ -1911,9 +1911,12 @@ loop (`Generator::resume`, speculation and parking included), and with
 `--max-batch 1` the engine runs `Engine::serve` as before. When a request
 arrives while another decodes, the scheduler (`src/serve/batch.rs`) stops
 that one at its next token, admits the newcomer (session lookup, tower,
-durable boundary, prefill, checkpoint, first draw), and from then on runs
-one batched step over all rows per token (`Scheduling::decode_rows`,
-`src/qwen4exp/batch.rs`). A newcomer's prefill stays exclusive on the GPU
+durable boundary, prefill, checkpoint, first draw), and runs a shared GPU
+step over all rows per token (`Scheduling::decode_rows`). With a drafter,
+the scheduler also times short speculative turns for the same group of
+requests. It uses their aggregate throughput to choose a mode, resetting
+the comparison when a request joins or leaves. See [batching](server.md#batching)
+for the thresholds and controls. A newcomer's prefill stays exclusive on the GPU
 but is cut at chunk boundaries, with 8 batched steps of the running rows
 between chunks, so they keep producing about 5 tokens a second meanwhile.
 When the batch shrinks to one row, that row goes back to the
@@ -1934,8 +1937,11 @@ The sampler follows the request's slot even when its row changes.
 
 Glimmer writes each run's rotated local or unrotated global keys and
 values before one shared barrier. Attention uses separate slices of
-split scratch for the requests. The assistant needs a single sequence,
-so batching is available only on resident base loads without a memory limit.
+split scratch for the requests. On resident Glimmer and Qwen3.5/3.6 loads
+with DFlash2, the trunk collects the assistant inputs for each packed row.
+`DFlash2Weights::materialize_ctx_rows` projects them together, then applies
+each request's rotary position and writes the keys and values to its own
+rings. The GPU can queue the next step without reading the inputs back.
 
 On Qwen3.5/3.6 each Gated DeltaNet row reads its own convolution window
 and updates its own recurrent state. Window updates overlap the output
@@ -1943,7 +1949,17 @@ projection. Each attention row rotates at its own position and scatters
 into its own KV cache. The split kernel uses the longest live row to size
 scratch slices and each row's actual length and cache stride for addressing.
 If the slices do not fit, the rows reuse scratch in sequence. Fitted loads
-stay serial and assisted loads keep their existing rotation support.
+stay serial. An MTP head needs only its cache and the last target hidden
+vector during shared decode. If a speculative turn already wrote the
+pending token's cache entry, the first shared step keeps it. Hybrid loads
+update both heads so a later switch has the full prefix.
+
+A speculative turn on these two backends finishes at a verifier boundary.
+The request owns its next proposals, their sampling distributions, penalty
+counts and adaptive depth. A shared step changes the prefix, so the scheduler
+drops the saved continuation before feeding it. The next speculative turn
+starts from the live caches and the updated token history. This also applies
+to steps taken between chunks of another request's prompt.
 
 Gemma 4 and Inkling 2 split runs at their ring write limits. The packed
 offset selects activation rows. The offset within the run advances the

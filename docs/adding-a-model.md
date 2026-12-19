@@ -122,6 +122,16 @@ untouched there. For a graph that needs late host inputs or work after
 sampling, use `rows::submit`, `rows::sample` and `batch::park` as Qwen4
 does. Issue the wait at the first dependency on the staged inputs.
 
+To batch with a drafter, update its caches at each step, even when the
+target advances without proposing. Include any independent growth limit in
+`DecodeStateApi::capacity` before allowing parked submissions. Override
+`advance_batch` when the head advances differently from plain solo decode.
+Use `supports_speculation_turns` only when a sampler swap also preserves
+the next proposals and their probability distributions. Test with
+`engine::rows::tests::compare_assisted` and supply a fingerprint of live
+assistant state. The test compares that state after a parked chain and
+resumes verification after other requests have used the same scratch.
+
 Use `engine::rows::tests::compare` to compare every logit, draw and penalty
 histogram with serial streams as a batch grows, shrinks and reorders.
 Its queued chain checks each draw and the final logits and penalties

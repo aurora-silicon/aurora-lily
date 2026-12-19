@@ -7,9 +7,9 @@ operators. `lily --help` lists every flag; how the engine works inside is in
 For [Muse Glimmer 1.5](glimmer.md), pass the INT4 GGUF as `--model`
 and optionally the assistant safetensors directory as `--dflash2`.
 Glimmer uses FP16 KV and supports text chat, tools and raw completions.
-Sessions with the assistant remain in memory and decode individually.
-The target alone supports the disk cache and, without a memory limit,
-continuous batching.
+Without a memory limit, both configurations support [continuous
+batching](#batching). Sessions with the assistant remain in memory.
+The target alone also supports the disk cache.
 
 ## The API
 
@@ -356,36 +356,43 @@ and the cache budget. `--max-batch 1` serves one at a time. Prefills run
 one at a time and can yield to ongoing decodes between chunks. Extra
 requests wait in the queue (`--queue`), with HTTP 503 when it fills.
 
-Qwen4 can decode up to four requests in one GPU pass. Qwen3.5/3.6,
-Gemma 4, Inkling 2, Muse Glimmer 1.5, GLM 5.3 Flash, DeepSeek V4 Flash
-and Mistral 5 Nano also batch automatically when all weights are resident,
-no drafter is loaded and no explicit or automatic memory limit applies.
-Set `--mtp-drafts 0` to leave the drafter unloaded. Each request keeps
-its own sampler and cache. Check `timings.batch.max_rows` and
-`batched_tokens` in a response to see how much work it shared.
+Qwen4 can decode up to four requests in one GPU pass. Fully resident
+Qwen3.5/3.6 and Muse Glimmer 1.5 can also share GPU passes with or without
+a drafter. Gemma 4, Inkling 2, GLM 5.3 Flash, DeepSeek V4 Flash and
+Mistral 5 Nano can share passes on resident loads without a drafter.
+An explicit or automatic memory limit that fits just one session keeps
+the load serial. The Qwen4 expert-cache plan rejects an explicit
+`--max-batch` above 1.
+
+When both shared GPU steps and speculation are available, Lily measures
+the total tokens per second across the active requests. It tries eight
+shared steps, then one speculative turn per request, targeting 12 tokens
+each. It chooses turns when their measured throughput exceeds that of
+shared steps by more than 3%. It checks again after about 256 more tokens
+across the requests and starts a fresh comparison when the group changes.
+Set `LILY_BATCH_SPEC=0` to keep concurrent requests on shared steps. A
+lone request still speculates. Use `--mtp-drafts 0` to disable drafting
+altogether.
+
+Each request keeps its own sampler and cache. Qwen3.5/3.6 and Glimmer
+finish the current verifier step before yielding a speculative turn
+and retain the next proposals and their probabilities for that request.
+Stops and cancellations still take effect at individual tokens. Shared
+steps, including those between prefill chunks, advance each drafter's
+context and discard outdated proposals. Switching modes can change the
+tokens drawn for a given seed. Check `timings.batch.max_rows` and
+`batched_tokens` for shared steps. `solo_tokens` includes speculative turns.
 
 When the same requests continue together, Lily can queue one more GPU
 step before reading the current draws. The scheduler pauses this overlap
 for admission, cache growth, checkpoints and possible token insertions.
 `lily-bench --batch-rows 4 --no-park` disables the overlap for comparison.
 
-A lone Qwen4 request keeps speculative decoding.
-The Qwen4 expert-cache plan reserves one session
-and rejects an explicit `--max-batch` above 1. Gemma and Inkling also
-report expert-cache activity, with their own memory and session limits.
-
-Qwen3.5/3.6 can rotate speculative requests with a drafter. GPU batching takes
-precedence when available. Rotation is off by default. Set `LILY_SESSION_RR=1`
-to let active requests take turns on the GPU, each using its own sampler
-and the ordinary single-session decode path. A turn targets 12 tokens,
-or eight between prefill chunks. Speculation finishes its current verifier
-step before rotating and keeps the next proposals and their probabilities
-with that session. This preserves seeded sampling at fixed draft depth.
-Stops and cancellations still take effect at the individual token.
-The server reserves room for each
-session's cache growth, speculative lookahead and checkpoints. If two
-sessions cannot fit, or the load was fitted with `--memory-limit-gb`,
-it stays serial. Lowering `--max-seq` can make room for additional sessions.
+`LILY_SESSION_RR=1` enables rotation on eligible models that lack shared GPU
+steps. It has no effect when GPU batching is available. Rotation reserves
+room for each session's cache growth, speculative lookahead and checkpoints.
+If two sessions cannot fit, the server stays serial. Lowering `--max-seq`
+can make room for additional sessions.
 
 ## Memory
 
@@ -496,7 +503,7 @@ to two when a longer step rejects a proposal. The controller judges the
 chain it just verified, even if it has already requested a longer one.
 This also applies when DFlash2 hands off to native MTP.
 
-If you supply a DFlash2 checkpoint and both heads fit, DFlash2 can trim
+On Qwen4, if you supply a DFlash2 checkpoint and both heads fit, DFlash2 can trim
 its proposals using confidence within the same ceiling, limited by its
 block size. Past its sliding window, low acceptance triggers a timed
 probe of native MTP. DFlash2 stays opt-in because it disables continuous

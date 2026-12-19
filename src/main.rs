@@ -383,12 +383,12 @@ struct Cli {
     queue: usize,
 
     /// Maximum active requests (default 4, up to 4). Use 1 for serial
-    /// service. Qwen4 can share GPU steps, as can resident Qwen3.5/3.6,
-    /// Gemma 4, Inkling 2, Glimmer, GLM 5.3 Flash, DeepSeek V4 Flash and
-    /// Mistral 5 Nano without a drafter or memory limit.
-    /// The Qwen4 expert-cache plan refuses values above 1.
-    /// LILY_SESSION_RR=1 enables rotation on eligible loads without
-    /// GPU batching, including Qwen3.5/3.6 with a drafter.
+    /// service. Resident Glimmer and Qwen3.5/3.6 loads can share GPU
+    /// steps with or without a drafter. Gemma 4, Inkling 2, GLM 5.3,
+    /// DeepSeek V4 and Mistral 5 Nano batch on resident base loads.
+    /// Memory-limited loads stay serial. Qwen4 can also batch with a
+    /// drafter. Its expert-cache plan refuses values above 1.
+    /// LILY_BATCH_SPEC=0 keeps concurrent rows on shared GPU steps.
     #[arg(long)]
     max_batch: Option<usize>,
 

@@ -241,20 +241,63 @@ fn a_terminal_stop_later_in_an_inserted_group_wins_over_a_yield() {
 fn batch_spec_scheduler_picks_faster_mode_and_reprobes_on_batch_change() {
     let mut s = BatchSpecScheduler::new(true);
     // Concurrency 2: plain measures 128 tok/s, spec measures 185 tok/s -> Spec wins.
-    assert_eq!(s.next_mode(2), BatchMode::ProbePlain);
+    assert_eq!(s.next_mode(2, 2), BatchMode::ProbePlain);
     s.observe_plain(16, 16.0 / 128.0);
-    assert_eq!(s.next_mode(2), BatchMode::ProbeSpec);
+    assert_eq!(s.next_mode(2, 2), BatchMode::ProbeSpec);
     s.observe_spec(24, 24.0 / 185.0);
-    assert_eq!(s.next_mode(2), BatchMode::Spec);
+    assert_eq!(s.next_mode(2, 2), BatchMode::Spec);
 
     // Concurrency grows to 4: resets to probe. Plain 160 vs Spec 115 -> Plain wins.
-    assert_eq!(s.next_mode(4), BatchMode::ProbePlain);
+    assert_eq!(s.next_mode(4, 4), BatchMode::ProbePlain);
     s.observe_plain(32, 32.0 / 160.0);
-    assert_eq!(s.next_mode(4), BatchMode::ProbeSpec);
+    assert_eq!(s.next_mode(4, 4), BatchMode::ProbeSpec);
     s.observe_spec(48, 48.0 / 115.0);
-    assert_eq!(s.next_mode(4), BatchMode::Plain);
+    assert_eq!(s.next_mode(4, 4), BatchMode::Plain);
+    // A departure changes the group even without a new admission.
+    assert_eq!(s.next_mode(3, 4), BatchMode::ProbePlain);
 
     // Disabled scheduler always returns Plain.
     let mut off = BatchSpecScheduler::new(false);
-    assert_eq!(off.next_mode(2), BatchMode::Plain);
+    assert_eq!(off.next_mode(2, 2), BatchMode::Plain);
+    assert_eq!(off.plain_steps(), usize::MAX);
+}
+
+#[test]
+fn replacing_a_row_resets_both_throughput_estimates_at_the_same_width() {
+    let mut s = BatchSpecScheduler::new(true);
+    assert_eq!(s.next_mode(2, 2), BatchMode::ProbePlain);
+    s.observe_plain(16, 0.32);
+    s.observe_spec(24, 0.12);
+    assert_eq!(s.next_mode(2, 2), BatchMode::Spec);
+
+    // One row finished and another was admitted before the next decision.
+    assert_eq!(s.next_mode(2, 3), BatchMode::ProbePlain);
+    s.observe_plain(16, 0.16);
+    // Speculation needs more than a 3% advantage over shared steps.
+    s.observe_spec(103, 1.0);
+    assert_eq!(s.next_mode(2, 3), BatchMode::Plain);
+}
+
+#[test]
+fn three_rows_reprobe_after_the_remaining_tokens_and_can_switch_both_ways() {
+    let mut s = BatchSpecScheduler::new(true);
+    assert_eq!(s.next_mode(3, 3), BatchMode::ProbePlain);
+    assert_eq!(s.plain_steps(), 8);
+    s.observe_plain(24, 0.24);
+    s.observe_spec(36, 0.36);
+    assert_eq!(s.next_mode(3, 3), BatchMode::Plain);
+    assert_eq!(s.plain_steps(), 86);
+    // The first stretch ended early. One more step crosses 256 tokens.
+    s.observe_plain(255, 2.55);
+    assert_eq!(s.plain_steps(), 1);
+    s.observe_plain(3, 0.03);
+    assert_eq!(s.next_mode(3, 3), BatchMode::ProbeSpec);
+    s.observe_spec(36, 0.18);
+    assert_eq!(s.next_mode(3, 3), BatchMode::Spec);
+    s.observe_spec(260, 1.30);
+    assert_eq!(s.next_mode(3, 3), BatchMode::ProbePlain);
+    s.observe_plain(24, 0.06);
+    assert_eq!(s.next_mode(3, 3), BatchMode::ProbeSpec);
+    s.observe_spec(36, 0.36);
+    assert_eq!(s.next_mode(3, 3), BatchMode::Plain);
 }
