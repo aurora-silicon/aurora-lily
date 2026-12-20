@@ -2156,6 +2156,7 @@ impl Qwen36Model {
                 rows: low_rows,
                 row_bytes: self.output.row_bytes,
                 layout: self.output.layout,
+                mlx: None,
             };
             let spec_w = QWeight {
                 t: self.output.t.view(
@@ -2167,6 +2168,7 @@ impl Qwen36Model {
                 rows: spec_rows,
                 row_bytes: self.output.row_bytes,
                 layout: self.output.layout,
+                mlx: None,
             };
             let max_wide = crate::kernels::qwen_gguf::GEMV_MAX_ROWS_WIDE;
             let max_base = crate::kernels::qwen_gguf::GEMV_MAX_ROWS;
@@ -2264,6 +2266,7 @@ impl Qwen36Model {
                     rows: low_rows,
                     row_bytes: head.row_bytes,
                     layout: head.layout,
+                    mlx: None,
                 };
                 let spec_w = QWeight {
                     t: head.t.view(
@@ -2275,6 +2278,7 @@ impl Qwen36Model {
                     rows: spec_rows,
                     row_bytes: head.row_bytes,
                     layout: head.layout,
+                    mlx: None,
                 };
                 let low_out = dsc.pred_logits.view(0, &[limit * low_rows])?;
                 let spec_out =
@@ -2445,6 +2449,7 @@ impl Qwen36Model {
                 rows: DRAFT_LOW_ROWS,
                 row_bytes: head.row_bytes,
                 layout: head.layout,
+                mlx: None,
             };
             let special = QWeight {
                 t: head.t.view(spec_off, &[spec_rows * head.row_bytes])?,
@@ -2453,6 +2458,7 @@ impl Qwen36Model {
                 rows: spec_rows,
                 row_bytes: head.row_bytes,
                 layout: head.layout,
+                mlx: None,
             };
             let low_out = sc.narrow_logits.view(0, &[DRAFT_LOW_ROWS])?;
             let spec_out = sc.narrow_logits.view(DRAFT_SPECIAL_FROM, &[spec_rows])?;

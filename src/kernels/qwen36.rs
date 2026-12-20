@@ -75,6 +75,9 @@ pub fn embed(
     out: &Tensor,
     m: usize,
 ) -> Result<()> {
+    if let Some(ref qw) = table.mlx {
+        return crate::kernels::mlx_f32::embed(ctx, pass, qw, tokens, out, m, 1.0, 1);
+    }
     check(&[(tokens, DType::U32), (out, DType::F32)])?;
     ensure!(out.numel() >= m * table.cols && tokens.numel() >= m, "embed of {m} rows");
     let name = match table.ty {
@@ -684,6 +687,11 @@ pub fn moe_down_with(
     used: usize,
     wide: bool,
 ) -> Result<()> {
+    if let Some(ref d) = down.mlx {
+        return crate::kernels::mlx_f32::moe_down(
+            ctx, pass, d, hidden, mid, sel, None, None, out, m, used,
+        );
+    }
     check(&[(mid, DType::F32), (out, DType::F32), (sel, DType::U32)])?;
     ensure!(down.cols == 256 || down.cols == 512, "down rows of {}", down.cols);
     ensure!(down.rows.is_multiple_of(hidden), "down rows {} of {hidden}", down.rows);
@@ -1152,6 +1160,31 @@ pub fn moe_gate_up(
     m: usize,
     used: usize,
 ) -> Result<()> {
+    if let Some(ref g) = gate.mlx {
+        let u = up.mlx.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("qwen36::moe_gate_up: gate and up must both be MLX weights")
+        })?;
+        return crate::kernels::mlx_f32::moe_gate_up(
+            ctx,
+            pass,
+            g,
+            u,
+            ff,
+            x,
+            sel,
+            Some(weights),
+            mid,
+            m,
+            used,
+            false,
+            crate::kernels::mlx_f32::MoeAct::SwiGlu,
+            0.0,
+        );
+    }
+    ensure!(
+        up.mlx.is_none(),
+        "qwen36::moe_gate_up: gate and up must both be MLX weights"
+    );
     let name = match gate.ty {
         GgmlType::Q4K => "qwen36_moe_gate_up_q4_k_k2048",
         GgmlType::Q8_0 => "qwen36_moe_gate_up_q8_0_k2048",
@@ -1228,7 +1261,7 @@ pub fn router_sg(
 
 /// Whether [`gemv_q8_0_k4096`] takes `w`: Q8_0 rows of 4096 values.
 pub fn gemv_q8_0_k4096_takes(w: &QWeight) -> bool {
-    w.ty == GgmlType::Q8_0 && w.cols == 4096
+    w.mlx.is_none() && w.ty == GgmlType::Q8_0 && w.cols == 4096
 }
 
 /// `y[i] = w x[i]` for `m` rows of x (1 to 4) through Q8_0 rows of 4096
@@ -1273,7 +1306,8 @@ pub fn gemv_q8_0_k4096(
 
 /// Whether [`gemv_k2048`] takes `w`: F32 or Q8_0 rows of 2048 values.
 pub fn gemv_k2048_takes(w: &QWeight) -> bool {
-    w.cols == 2048
+    w.mlx.is_none()
+        && w.cols == 2048
         && match w.ty {
             GgmlType::F32 => w.row_bytes == 2048 * 4,
             GgmlType::Q8_0 => w.row_bytes == 64 * 34,

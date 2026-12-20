@@ -79,6 +79,11 @@ pub fn embed(
     streams: &Tensor,
     m: usize,
 ) -> Result<()> {
+    if let Some(ref qw) = table.mlx {
+        return crate::kernels::mlx_f32::embed(
+            ctx, pass, qw, tokens, streams, m, 1.0, 4,
+        );
+    }
     ensure!(
         table.ty == crate::gguf::GgmlType::F16,
         "embedding table of {:?}",
