@@ -7593,3 +7593,322 @@ fn gemv_cmat_kquant_raw_timing() {
         }
     }
 }
+
+/// Multi-row-per-subgroup (`R = 2` and `R = 4`) Vulkan kernels for
+/// `glm53_moe_down_q2_k` and `glm53_moe_gate_up_iq2_xxs_xh` must be
+/// bit-identical (`raw_bytes ==`) to `R = 1` across `m = 1, 6, 8`, both
+/// `has_add` modes (including `out == add` aliasing), and non-multiple tail
+/// widths without touching tail sentinels.
+#[cfg(target_os = "linux")]
+#[test]
+fn moe_multirow_q2_k_and_iq2_xxs_xh_match_r1_bitwise() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x53_0002_0004);
+    const GUARD: f32 = -7.25;
+    const TAIL: usize = 37;
+    let used = 8usize;
+    let experts = 12usize;
+
+    let check_tail = |t: &Tensor, len: usize, label: &str| {
+        let vals = t.to_f32().unwrap();
+        assert!(
+            vals[len..].iter().all(|&v| v.to_bits() == GUARD.to_bits()),
+            "{label}: wrote past output len {len}"
+        );
+    };
+
+    // 1. glm53_moe_down_q2_k: r2 and r4 vs r1
+    for &(f_dim, h_dim) in &[(512usize, 4096usize), (2048, 4096), (512, 37), (512, 65)]
+    {
+        let raw = random_blocks(&mut rng, GgmlType::Q2K, experts * h_dim * f_dim);
+        let dw = QWeight::from_bytes(&ctx, &raw, GgmlType::Q2K, f_dim, experts * h_dim)
+            .unwrap();
+        for &m in &[1usize, 6, 8] {
+            let sel: Vec<u32> = (0..m * used)
+                .map(|idx| ((idx * 7 + idx / used * 3) % experts) as u32)
+                .collect();
+            let tsel = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sel),
+                &[sel.len()],
+                DType::U32,
+            )
+            .unwrap();
+            let mid = tensor(&ctx, &f32s(&mut rng, m * used * f_dim, -2.0, 2.0));
+            let add_vals = f32s(&mut rng, m * h_dim, -1.5, 1.5);
+            let tadd = tensor(&ctx, &add_vals);
+            let out_len = m * h_dim;
+
+            for &mode in &[0usize, 1, 2] {
+                // mode 0: has_add = false
+                // mode 1: has_add = true (separate add buffer)
+                // mode 2: has_add = true (out == add aliased)
+                let mk_out = || {
+                    let mut v = vec![GUARD; out_len + TAIL];
+                    if mode == 2 {
+                        v[..out_len].copy_from_slice(&add_vals);
+                    }
+                    tensor(&ctx, &v)
+                };
+                let out_r1 = mk_out();
+                let out_r2 = mk_out();
+                let out_r4 = mk_out();
+                run(&ctx, |p| {
+                    let a1 = match mode {
+                        0 => None,
+                        1 => Some(&tadd),
+                        _ => Some(&out_r1),
+                    };
+                    let a2 = match mode {
+                        0 => None,
+                        1 => Some(&tadd),
+                        _ => Some(&out_r2),
+                    };
+                    let a4 = match mode {
+                        0 => None,
+                        1 => Some(&tadd),
+                        _ => Some(&out_r4),
+                    };
+                    moe_down_q2_k_with_r(
+                        &ctx, p, &dw, h_dim, &mid, &tsel, a1, &out_r1, m, used, 1,
+                    )
+                    .unwrap();
+                    moe_down_q2_k_with_r(
+                        &ctx, p, &dw, h_dim, &mid, &tsel, a2, &out_r2, m, used, 2,
+                    )
+                    .unwrap();
+                    moe_down_q2_k_with_r(
+                        &ctx, p, &dw, h_dim, &mid, &tsel, a4, &out_r4, m, used, 4,
+                    )
+                    .unwrap();
+                });
+                let label = format!("down_q2_k F={f_dim} H={h_dim} m={m} mode={mode}");
+                assert_eq!(
+                    out_r2.raw_bytes(),
+                    out_r1.raw_bytes(),
+                    "{label}: r2 != r1 bitwise"
+                );
+                assert_eq!(
+                    out_r4.raw_bytes(),
+                    out_r1.raw_bytes(),
+                    "{label}: r4 != r1 bitwise"
+                );
+                check_tail(&out_r1, out_len, &format!("{label} r1"));
+                check_tail(&out_r2, out_len, &format!("{label} r2"));
+                check_tail(&out_r4, out_len, &format!("{label} r4"));
+            }
+        }
+    }
+
+    // 2. glm53_moe_gate_up_iq2_xxs_xh: r2 and r4 vs r1
+    for &(k_dim, f_dim, limit) in &[
+        (512usize, 2048usize, 10.0f32),
+        (4096, 2048, 10.0),
+        (512, 37, 10.0),
+        (512, 65, 0.0),
+    ] {
+        let g_raw = random_blocks(&mut rng, GgmlType::Iq2Xxs, experts * f_dim * k_dim);
+        let u_raw = random_blocks(&mut rng, GgmlType::Iq2Xxs, experts * f_dim * k_dim);
+        let gw =
+            QWeight::from_bytes(&ctx, &g_raw, GgmlType::Iq2Xxs, k_dim, experts * f_dim)
+                .unwrap();
+        let uw =
+            QWeight::from_bytes(&ctx, &u_raw, GgmlType::Iq2Xxs, k_dim, experts * f_dim)
+                .unwrap();
+        for &m in &[1usize, 6, 8] {
+            let sel: Vec<u32> = (0..m * used)
+                .map(|idx| ((idx * 5 + idx / used * 2) % experts) as u32)
+                .collect();
+            let tsel = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&sel),
+                &[sel.len()],
+                DType::U32,
+            )
+            .unwrap();
+            let tw = tensor(&ctx, &f32s(&mut rng, m * used, 0.05, 0.8));
+            let tx = tensor(&ctx, &f32s(&mut rng, m * k_dim, -3.0, 3.0));
+            let xh = Tensor::zeros(&ctx, &[m * k_dim], DType::F16).unwrap();
+            let mid_len = m * used * f_dim;
+            let mid_r1 = tensor(&ctx, &vec![GUARD; mid_len + TAIL]);
+            let mid_r2 = tensor(&ctx, &vec![GUARD; mid_len + TAIL]);
+            let mid_r4 = tensor(&ctx, &vec![GUARD; mid_len + TAIL]);
+            run(&ctx, |p| {
+                crate::kernels::deepseek4::x_f16_iq2(&ctx, p, &tx, &xh, m, k_dim)
+                    .unwrap();
+                p.memory_barrier().unwrap();
+                moe_gate_up_xh_with_r(
+                    &ctx, p, &gw, &uw, f_dim, &xh, &tsel, &tw, &mid_r1, m, used, limit,
+                    1,
+                )
+                .unwrap();
+                moe_gate_up_xh_with_r(
+                    &ctx, p, &gw, &uw, f_dim, &xh, &tsel, &tw, &mid_r2, m, used, limit,
+                    2,
+                )
+                .unwrap();
+                moe_gate_up_xh_with_r(
+                    &ctx, p, &gw, &uw, f_dim, &xh, &tsel, &tw, &mid_r4, m, used, limit,
+                    4,
+                )
+                .unwrap();
+            });
+            let label = format!("gu_iq2_xh K={k_dim} F={f_dim} m={m} limit={limit}");
+            assert_eq!(
+                mid_r2.raw_bytes(),
+                mid_r1.raw_bytes(),
+                "{label}: r2 != r1 bitwise"
+            );
+            assert_eq!(
+                mid_r4.raw_bytes(),
+                mid_r1.raw_bytes(),
+                "{label}: r4 != r1 bitwise"
+            );
+            check_tail(&mid_r1, mid_len, &format!("{label} r1"));
+            check_tail(&mid_r2, mid_len, &format!("{label} r2"));
+            check_tail(&mid_r4, mid_len, &format!("{label} r4"));
+        }
+    }
+}
+
+/// Interleaved ABBA timing comparing `r1`, `r2`, and `r4` for
+/// `glm53_moe_down_q2_k` and `glm53_moe_gate_up_iq2_xxs_xh` on GLM-5.3 /
+/// DeepSeek-V4 shapes (`H=4096, F=2048, used=8, E=16`, 4 weight copies so
+/// weights stream from DRAM, `m = 1, 6, 8`).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn moe_multirow_timing() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0x53_0007_0001);
+    let repeat: usize = std::env::var("LILY_GLM53_REPEAT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let (experts, hidden, ff, used) = (16usize, 4096usize, 2048usize, 8usize);
+    let mk = |rng: &mut StdRng, ty, cols, rows| {
+        let raw = random_blocks(rng, ty, rows * cols);
+        QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap()
+    };
+    let layers: Vec<(QWeight, QWeight, QWeight)> = (0..4)
+        .map(|_| {
+            (
+                mk(&mut rng, GgmlType::Iq2Xxs, hidden, experts * ff),
+                mk(&mut rng, GgmlType::Iq2Xxs, hidden, experts * ff),
+                mk(&mut rng, GgmlType::Q2K, ff, experts * hidden),
+            )
+        })
+        .collect();
+    let rs = [1usize, 2, 4];
+    let order = [0usize, 1, 2, 2, 1, 0];
+    let rounds = 4usize;
+
+    for &m in &[1usize, 6, 8] {
+        let sel: Vec<u32> = (0..m * used)
+            .map(|idx| ((idx / used * 5 + (idx % used) * 2) % experts) as u32)
+            .collect();
+        let tsel = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&sel),
+            &[sel.len()],
+            DType::U32,
+        )
+        .unwrap();
+        let tw = tensor(&ctx, &vec![0.3f32; m * used]);
+        let tx = tensor(&ctx, &f32s(&mut rng, m * hidden, -1.0, 1.0));
+        let xh = Tensor::zeros(&ctx, &[m * hidden], DType::F16).unwrap();
+        let mid = tensor(&ctx, &f32s(&mut rng, m * used * ff, -1.0, 1.0));
+        let out = zeros(&ctx, m * hidden);
+        run(&ctx, |p| {
+            crate::kernels::deepseek4::x_f16_iq2(&ctx, p, &tx, &xh, m, hidden).unwrap();
+        });
+
+        // Down Q2_K
+        {
+            let mut best = [f64::MAX; 3];
+            // Warmup all three pipelines before timing.
+            for &r in &rs {
+                run(&ctx, |p| {
+                    let (_, _, d) = &layers[0];
+                    moe_down_q2_k_with_r(
+                        &ctx, p, d, hidden, &mid, &tsel, None, &out, m, used, r,
+                    )
+                    .unwrap();
+                });
+            }
+            for _ in 0..rounds {
+                for &idx in &order {
+                    let r = rs[idx];
+                    let pass = ctx.begin().unwrap();
+                    for rep in 0..repeat {
+                        let (_, _, d) = &layers[rep % layers.len()];
+                        moe_down_q2_k_with_r(
+                            &ctx, &pass, d, hidden, &mid, &tsel, None, &out, m, used, r,
+                        )
+                        .unwrap();
+                    }
+                    let t = std::time::Instant::now();
+                    pass.commit_wait().unwrap();
+                    best[idx] = best[idx].min(t.elapsed().as_secs_f64());
+                }
+            }
+            let bytes = (m * used * hidden * 672) as f64;
+            let us: [f64; 3] = std::array::from_fn(|i| best[i] / repeat as f64 * 1e6);
+            println!(
+                "down_q2_k m={m} | r1={:7.1} us ({:5.1} GB/s) | r2={:7.1} us ({:5.1} GB/s, {:4.2}x) | r4={:7.1} us ({:5.1} GB/s, {:4.2}x)",
+                us[0],
+                bytes / (us[0] * 1e3),
+                us[1],
+                bytes / (us[1] * 1e3),
+                us[0] / us[1],
+                us[2],
+                bytes / (us[2] * 1e3),
+                us[0] / us[2],
+            );
+        }
+
+        // Gate/Up IQ2_XXS xh
+        {
+            let mut best = [f64::MAX; 3];
+            for &r in &rs {
+                run(&ctx, |p| {
+                    let (g, u, _) = &layers[0];
+                    moe_gate_up_xh_with_r(
+                        &ctx, p, g, u, ff, &xh, &tsel, &tw, &mid, m, used, 10.0, r,
+                    )
+                    .unwrap();
+                });
+            }
+            for _ in 0..rounds {
+                for &idx in &order {
+                    let r = rs[idx];
+                    let pass = ctx.begin().unwrap();
+                    for rep in 0..repeat {
+                        let (g, u, _) = &layers[rep % layers.len()];
+                        moe_gate_up_xh_with_r(
+                            &ctx, &pass, g, u, ff, &xh, &tsel, &tw, &mid, m, used,
+                            10.0, r,
+                        )
+                        .unwrap();
+                    }
+                    let t = std::time::Instant::now();
+                    pass.commit_wait().unwrap();
+                    best[idx] = best[idx].min(t.elapsed().as_secs_f64());
+                }
+            }
+            let bytes = (m * 2 * used * ff * 1056) as f64;
+            let us: [f64; 3] = std::array::from_fn(|i| best[i] / repeat as f64 * 1e6);
+            println!(
+                "gu_iq2_xh m={m} | r1={:7.1} us ({:5.1} GB/s) | r2={:7.1} us ({:5.1} GB/s, {:4.2}x) | r4={:7.1} us ({:5.1} GB/s, {:4.2}x)",
+                us[0],
+                bytes / (us[0] * 1e3),
+                us[1],
+                bytes / (us[1] * 1e3),
+                us[0] / us[1],
+                us[2],
+                bytes / (us[2] * 1e3),
+                us[0] / us[2],
+            );
+        }
+    }
+}
