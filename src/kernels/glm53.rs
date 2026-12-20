@@ -594,6 +594,82 @@ pub fn gemv_cmat_q4_0_sets(
     )
 }
 
+/// Runtime toggle for Ozaki FP32-accurate NAX Q8_0 wide-verify GEMV.
+fn q8_ozaki_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(target_os = "linux")
+        && *ENABLED.get_or_init(|| {
+            std::env::var_os("LILY_Q8_OZAKI").is_none_or(|v| v != "0")
+        })
+}
+
+/// Ozaki FP32-accurate cooperative-matrix Q8_0 GEMV for `m` in `1..=16`,
+/// `K % 32 == 0`, and `1..=4` Q8_0 weight sets sharing F32 `x`.
+/// Exact `int8` B in `float16_t`, 22-bit Ozaki `ma_hi + ma_lo * 2^-11` on `x`,
+/// and exact per-block IEEE F32 `d_f16` scaling. Bit-exact across `m` in `1..=16`.
+pub fn gemv_cmat_q8_0_ozaki_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+) -> Result<()> {
+    ensure!(ctx.matrix_units(), "gemv_cmat_q8_0_ozaki_sets requires matrix units");
+    ensure!((1..=4).contains(&sets.len()), "cmat_q8_0_ozaki of {} sets", sets.len());
+    ensure!((1..=16).contains(&m), "cmat_q8_0_ozaki of {m} rows");
+    check_f32(&[x])?;
+    let w0 = sets[0].0;
+    ensure!(
+        w0.ty == GgmlType::Q8_0 && w0.cols >= 32 && w0.cols.is_multiple_of(32),
+        "cmat_q8_0_ozaki requires Q8_0 weights with K % 32 == 0, got {:?} K={}",
+        w0.ty,
+        w0.cols
+    );
+    ensure!(x.numel() >= m * w0.cols, "cmat_q8_0_ozaki input of {} values", x.numel());
+    let mut groups = 0usize;
+    let mut max_rows = 0usize;
+    for &(w, y) in sets {
+        ensure!(
+            w.ty == GgmlType::Q8_0 && w.cols == w0.cols && w.row_bytes == w0.row_bytes,
+            "cmat_q8_0_ozaki sets of different types or widths"
+        );
+        check_f32(&[y])?;
+        ensure!(y.numel() >= m * w.rows, "cmat_q8_0_ozaki output of {}", y.numel());
+        max_rows = max_rows.max(w.rows);
+        groups += w.rows.div_ceil(16);
+    }
+    ensure!(
+        max_rows.saturating_mul(w0.row_bytes / 2) < (1usize << 31),
+        "cmat_q8_0_ozaki weight offset exceeds u32 halfword range"
+    );
+    let xb = x.binding();
+    let mut bindings = [xb; 9];
+    for (s, &(w, y)) in sets.iter().enumerate() {
+        bindings[1 + s] = w.t.binding();
+        bindings[5 + s] = y.binding();
+    }
+    let rows = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.rows));
+    let pipeline =
+        ctx.pipeline("glm53_cmat_q8_0_ozaki_n16_sk8_f16", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &bindings,
+        &[
+            &u32_bytes(w0.cols),
+            &u32_bytes(m),
+            &u32_bytes(w0.row_bytes),
+            &rows(0),
+            &rows(1),
+            &rows(2),
+            &rows(3),
+            &u32_bytes(max_rows.max(1)),
+            &u32_bytes(w0.cols),
+            &u32_bytes(0),
+        ],
+        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (256, 1, 1) },
+    )
+}
+
 /// Direct-load `MAT_K64` cooperative-matrix BF16 GEMV/small-batch GEMM for
 /// `m` in `1..=16`, `K % 64 == 0`, and `1..=8` BF16 weight matrices sharing F32 `x`.
 /// Requires `ctx.matrix_units()`. Bit-exact across `m` in `1..=16`.
@@ -857,6 +933,20 @@ fn gemv_dispatch(
     );
     let max_rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
     let total_rows: usize = sets.iter().map(|(w, _)| w.rows).sum();
+    if mode == GemvMode::WideVerify
+        && ctx.matrix_units()
+        && q8_ozaki_enabled()
+        && w0.ty == GgmlType::Q8_0
+        && w0.cols >= 1024
+        && w0.cols.is_multiple_of(32)
+        && (1..=16).contains(&m)
+        && l.x_group >= max_rows
+        && l.x_row_stride == w0.cols
+        && (l.y_row_stride == 0 || (sets.len() == 1 && l.y_row_stride == w0.rows))
+        && max_rows.saturating_mul(w0.row_bytes / 2) < (1usize << 31)
+    {
+        return gemv_cmat_q8_0_ozaki_sets(ctx, pass, sets, x, m);
+    }
     // Per-row SK=3 narrow BF16 GEMV (96 threads, grid (N, M, 1)): keeps all
     // GPU cores busy on L2-resident narrow matrices (e.g. MoE routers N=128,
     // control projections N=64) without requiring matrix units.

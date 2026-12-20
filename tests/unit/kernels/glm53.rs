@@ -5334,3 +5334,195 @@ fn check_wide_gemv(ty: GgmlType, cols: usize, seed: u64) {
     want.resize(6 * w.rows + TAIL, UNWRITTEN);
     assert_close(&y.to_f32().unwrap(), &want, 5e-5, 5e-5);
 }
+
+#[test]
+fn cmat_q8_0_ozaki_accuracy_and_row_invariance() {
+    let ctx = ctx();
+    if !cfg!(target_os = "linux") || !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x02a1_980);
+    let cols = 2048;
+    let row_counts = [17usize, 32, 63, 64];
+    let sets: Vec<_> = row_counts
+        .iter()
+        .map(|&rows| {
+            let raw = random_blocks(&mut rng, GgmlType::Q8_0, rows * cols);
+            let cpu = mat(GgmlType::Q8_0, &raw, rows, cols);
+            let w =
+                QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
+            (w, cpu)
+        })
+        .collect();
+    // Mix normal [-1.5, 1.5] and large SwiGLU-like [-40, 40] activations.
+    let mut x_all = f32s(&mut rng, 16 * cols, -1.5, 1.5);
+    for v in &mut x_all[8 * cols..12 * cols] {
+        *v *= 25.0;
+    }
+
+    let mut m1_rows: Vec<Vec<Vec<u32>>> = vec![Vec::new(); sets.len()];
+    let mut max_rel = 0.0f64;
+    let mut max_abs = 0.0f64;
+    for i in 0..16 {
+        let tx = tensor(&ctx, &x_all[i * cols..(i + 1) * cols]);
+        let ys: Vec<Tensor> = sets.iter().map(|(w, _)| zeros(&ctx, w.rows)).collect();
+        let pairs: Vec<(&QWeight, &Tensor)> =
+            sets.iter().map(|(w, _)| w).zip(&ys).collect();
+        run(&ctx, |p| gemv_cmat_q8_0_ozaki_sets(&ctx, p, &pairs, &tx, 1).unwrap());
+        for (s, ((_, cpu), y)) in sets.iter().zip(&ys).enumerate() {
+            let got = y.to_f32().unwrap();
+            let want = cpu.mv(&x_all[i * cols..(i + 1) * cols]);
+            for (&g, &w) in got.iter().zip(&want) {
+                let abs = (g as f64 - w as f64).abs();
+                let rel = abs / (w.abs() as f64).max(1e-6);
+                max_abs = max_abs.max(abs);
+                max_rel = max_rel.max(rel);
+            }
+            assert_close(&got, &want, 2e-4, 1e-5);
+            m1_rows[s].push(got.iter().map(|v| v.to_bits()).collect());
+        }
+    }
+    eprintln!("cmat_q8_0_ozaki: max_abs={max_abs:.3e} max_rel={max_rel:.3e}");
+    for m in [2usize, 3, 4, 6, 8, 12, 16] {
+        let tx = tensor(&ctx, &x_all[..m * cols]);
+        let ys: Vec<Tensor> =
+            sets.iter().map(|(w, _)| zeros(&ctx, m * w.rows)).collect();
+        let pairs: Vec<(&QWeight, &Tensor)> =
+            sets.iter().map(|(w, _)| w).zip(&ys).collect();
+        run(&ctx, |p| gemv_cmat_q8_0_ozaki_sets(&ctx, p, &pairs, &tx, m).unwrap());
+        for (s, ((w, _), y)) in sets.iter().zip(&ys).enumerate() {
+            let got = y.to_f32().unwrap();
+            for i in 0..m {
+                let row_bits: Vec<u32> = got[i * w.rows..(i + 1) * w.rows]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                assert_eq!(
+                    row_bits, m1_rows[s][i],
+                    "set={s} row={i} m={m} differs from m=1"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "timing only"]
+fn gemv_glimmer_q8_verify_ab() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(215);
+    let ty = GgmlType::Q8_0;
+    let repeat = 6usize;
+    let ms = [1usize, 2, 3, 4, 6, 8, 12, 16];
+    let shapes: &[(&str, usize, &[usize], usize)] = &[
+        ("qkv", 6656, &[4096, 256, 256, 4096], 52),
+        ("out", 4096, &[6656], 52),
+        ("gate_up", 6656, &[19968, 19968], 52),
+        ("down", 19968, &[6656], 52),
+        ("head", 6656, &[202048], 1),
+    ];
+
+    let mut totals = vec![[0.0f64; 2]; ms.len()]; // [r1, oz_sk8]
+    for &(label, cols, sizes, mult) in shapes {
+        let weights: Vec<_> = sizes
+            .iter()
+            .map(|&rows| {
+                let raw = random_blocks(&mut rng, ty, 64 * cols).repeat(rows / 64);
+                QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap()
+            })
+            .collect();
+        let x = tensor(&ctx, &f32s(&mut rng, 16 * cols, -1.0, 1.0));
+        let ys: Vec<_> = sizes.iter().map(|&n| zeros(&ctx, n * 16)).collect();
+        let sets: Vec<_> = weights.iter().zip(&ys).collect();
+
+        for (mi, &m) in ms.iter().enumerate() {
+            let mut mode_us = [0.0f64; 2];
+            for mode_idx in 0..2 {
+                let mut best = f64::MAX;
+                for _ in 0..4 {
+                    let pass = ctx.begin().unwrap();
+                    for _ in 0..repeat {
+                        if mode_idx == 0 {
+                            const R1: [&str; 16] = [
+                                "g16_gemv_q8_0_r1_m1",
+                                "g16_gemv_q8_0_r1_m2",
+                                "g16_gemv_q8_0_r1_m3",
+                                "g16_gemv_q8_0_r1_m4",
+                                "g16_gemv_q8_0_r1_m5",
+                                "g16_gemv_q8_0_r1_m6",
+                                "g16_gemv_q8_0_r1_m7",
+                                "g16_gemv_q8_0_r1_m8",
+                                "g16_gemv_q8_0_r1_m9",
+                                "g16_gemv_q8_0_r1_m10",
+                                "g16_gemv_q8_0_r1_m11",
+                                "g16_gemv_q8_0_r1_m12",
+                                "g16_gemv_q8_0_r1_m13",
+                                "g16_gemv_q8_0_r1_m14",
+                                "g16_gemv_q8_0_r1_m15",
+                                "g16_gemv_q8_0_r1_m16",
+                            ];
+                            let rows_per_tg = if m <= 4 { 8 } else { 16 };
+                            let threads = if m <= 4 { 128 } else { 256 };
+                            let p = ctx
+                                .pipeline(R1[m - 1], SOURCE, MslVersion::V3_1)
+                                .unwrap();
+                            let mut groups = 0usize;
+                            let mut max_rows = 0usize;
+                            let mut bindings = [x.binding(); 9];
+                            for (s, &(w, y)) in sets.iter().enumerate() {
+                                bindings[1 + s] = w.t.binding();
+                                bindings[5 + s] = y.binding();
+                                max_rows = max_rows.max(w.rows);
+                                groups += w.rows.div_ceil(rows_per_tg);
+                            }
+                            let r = |s: usize| {
+                                u32_bytes(sets.get(s).map_or(0, |(w, _)| w.rows))
+                            };
+                            pass.dispatch_at(
+                                &p,
+                                &bindings,
+                                &[
+                                    &u32_bytes(cols),
+                                    &u32_bytes(m),
+                                    &u32_bytes(weights[0].row_bytes),
+                                    &r(0),
+                                    &r(1),
+                                    &r(2),
+                                    &r(3),
+                                    &u32_bytes(max_rows),
+                                    &u32_bytes(cols),
+                                    &u32_bytes(0),
+                                ],
+                                Grid::Threadgroups {
+                                    groups: (groups, 1, 1),
+                                    threadgroup: (threads, 1, 1),
+                                },
+                            )
+                            .unwrap();
+                        } else {
+                            gemv_cmat_q8_0_ozaki_sets(&ctx, &pass, &sets, &x, m)
+                                .unwrap();
+                        }
+                    }
+                    let t = std::time::Instant::now();
+                    pass.commit_wait().unwrap();
+                    best = best.min(t.elapsed().as_secs_f64());
+                }
+                mode_us[mode_idx] = best / repeat as f64 * 1e6;
+                totals[mi][mode_idx] += mode_us[mode_idx] * mult as f64 / 1000.0;
+            }
+            eprintln!(
+                "{label:<8} m={m:>2} : r1={:7.1} us | oz_sk8={:7.1} us",
+                mode_us[0], mode_us[1]
+            );
+        }
+    }
+    eprintln!("=== IMPLIED 52L + lm_head Glimmer 1.5 30B Q8_0 TOTAL GEMV ms ===");
+    for (mi, &m) in ms.iter().enumerate() {
+        let [r1, sk8] = totals[mi];
+        eprintln!(
+            "m={m:>2} : r1={r1:6.2} ms | oz_sk8={sk8:6.2} ms ({:+.1}%)",
+            (r1 / sk8 - 1.0) * 100.0
+        );
+    }
+}

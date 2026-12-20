@@ -1441,3 +1441,203 @@ void main() {
     }
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// Ozaki FP32-accurate cooperative-matrix Q8_0 verify/small-batch GEMV
+// (`M = 1..=16`, `K % 32 == 0`, 1..=4 weight sets sharing F32 X).
+//
+// Every Q8_0 int8 weight in [-128, 127] is 100% EXACT in float16_t (zero B split!).
+// Activations X are Ozaki-split into 22-bit `ma_hi + ma_lo * 2^-11` (~2.4e-7
+// relative error, matching F32 precision). Each 32-element block accumulates
+// `ma_hi * q` and `ma_lo * q` into IEEE F32 MatC and applies `d_f16` in exact
+// IEEE F32 per block (zero scale underflow/overflow). Bit-exact across M=1..=16.
+// Same binding/param layout as glm53_cmat_q4_0_n16_sk8_f16.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_glm53_cmat_q8_0_ozaki_n16_sk8_f16)
+#define CQ8_NB 1
+#define CQ8_SK 8
+#endif
+#ifdef CQ8_NB
+#define CQ8_ROWS (16u * uint(CQ8_NB))
+#define CQ8_MAT_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CQ8_MAT_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CQ8_OZ_SCALE 2048.0
+#define CQ8_OZ_INV (1.0 / 2048.0)
+shared float cq8_red[CQ8_SK][16][CQ8_ROWS];
+
+void main() {
+    const uint64_t X_addr = arg(0);
+    const uint K = arg_u32(9);
+    const uint M = arg_u32(10);
+    const uint row_bytes = arg_u32(11);
+    const uint x_row_stride = arg_u32(17);
+    const uint y_stride_param = arg_u32(18);
+    uint wg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32(12);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint g = (N + CQ8_ROWS - 1u) / CQ8_ROWS;
+        if (set == s && wg >= g) {
+            wg -= g;
+            set = s + 1u;
+            N = arg_u32(13u + s);
+        }
+    }
+    const uint col0 = wg * CQ8_ROWS;
+    if (col0 >= N) return;
+
+    const uint64_t W_addr = arg(1u + set);
+    const uint64_t Y_addr = arg(5u + set);
+    const uint y_row_stride = y_stride_param != 0u ? y_stride_param : N;
+    const uint sg = gl_SubgroupID;
+    const uint lane_row = mat_lane_row();
+    const uint lane_col = mat_lane_col();
+    const uint a_half = mat_a_half();
+    const uint a_odd = mat_a_odd();
+    const uint r0 = min(lane_row, M - 1u);
+    const uint r1 = min(lane_row + 1u, M - 1u);
+    const uint x4_stride = x_row_stride >> 2u;
+    const uint a0_base = r0 * x4_stride + 2u * a_half;
+    const uint a1_base = r1 * x4_stride + 2u * a_half;
+    F32x4 xa = F32x4(X_addr);
+    U16 w16 = U16(W_addr);
+
+    const uint row_u16 = row_bytes >> 1u;
+    const uint q0_lane_u16 = 1u + (lane_row >> 1u);
+    const uint q1_lane_u16 = 9u + (lane_row >> 1u);
+    uint wrow[CQ8_NB][4];
+    [[unroll]] for (uint nb = 0u; nb < uint(CQ8_NB); nb++) {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            wrow[nb][j] = min(col0 + nb * 16u + lane_col + j, N - 1u) * row_u16;
+        }
+    }
+
+    float acc[CQ8_NB][8];
+    [[unroll]] for (uint nb = 0u; nb < uint(CQ8_NB); nb++) {
+        [[unroll]] for (uint e = 0u; e < 8u; e++) acc[nb][e] = 0.0;
+    }
+
+    const uint n_blocks = K >> 5u;
+    for (uint blk = sg; blk < n_blocks; blk += uint(CQ8_SK)) {
+        const uint k4 = blk * 8u;
+        CQ8_MAT_A ma0_hi, ma0_lo, ma1_hi, ma1_lo;
+        {
+            const vec4 f00 = xa.v[a0_base + k4 + 0u];
+            const vec4 f01 = xa.v[a0_base + k4 + 1u];
+            const vec4 f02 = xa.v[a0_base + k4 + 4u];
+            const vec4 f03 = xa.v[a0_base + k4 + 5u];
+            const vec2 p00 = a_odd != 0u ? f00.yw : f00.xz;
+            const vec2 p01 = a_odd != 0u ? f01.yw : f01.xz;
+            const vec2 p02 = a_odd != 0u ? f02.yw : f02.xz;
+            const vec2 p03 = a_odd != 0u ? f03.yw : f03.xz;
+            const uint h00 = packHalf2x16(p00);
+            const uint h01 = packHalf2x16(p01);
+            const uint h02 = packHalf2x16(p02);
+            const uint h03 = packHalf2x16(p03);
+            precise const vec2 l00 = (p00 - unpackHalf2x16(h00)) * CQ8_OZ_SCALE;
+            precise const vec2 l01 = (p01 - unpackHalf2x16(h01)) * CQ8_OZ_SCALE;
+            precise const vec2 l02 = (p02 - unpackHalf2x16(h02)) * CQ8_OZ_SCALE;
+            precise const vec2 l03 = (p03 - unpackHalf2x16(h03)) * CQ8_OZ_SCALE;
+            ma0_hi[0] = uint16BitsToHalf(uint16_t(h00));
+            ma0_hi[1] = uint16BitsToHalf(uint16_t(h00 >> 16u));
+            ma0_hi[2] = uint16BitsToHalf(uint16_t(h01));
+            ma0_hi[3] = uint16BitsToHalf(uint16_t(h01 >> 16u));
+            ma1_hi[0] = uint16BitsToHalf(uint16_t(h02));
+            ma1_hi[1] = uint16BitsToHalf(uint16_t(h02 >> 16u));
+            ma1_hi[2] = uint16BitsToHalf(uint16_t(h03));
+            ma1_hi[3] = uint16BitsToHalf(uint16_t(h03 >> 16u));
+            ma0_lo[0] = float16_t(l00.x); ma0_lo[1] = float16_t(l00.y);
+            ma0_lo[2] = float16_t(l01.x); ma0_lo[3] = float16_t(l01.y);
+            ma1_lo[0] = float16_t(l02.x); ma1_lo[1] = float16_t(l02.y);
+            ma1_lo[2] = float16_t(l03.x); ma1_lo[3] = float16_t(l03.y);
+            if (r0 == r1) {
+                ma0_hi[4] = ma0_hi[0]; ma0_hi[5] = ma0_hi[1]; ma0_hi[6] = ma0_hi[2]; ma0_hi[7] = ma0_hi[3];
+                ma1_hi[4] = ma1_hi[0]; ma1_hi[5] = ma1_hi[1]; ma1_hi[6] = ma1_hi[2]; ma1_hi[7] = ma1_hi[3];
+                ma0_lo[4] = ma0_lo[0]; ma0_lo[5] = ma0_lo[1]; ma0_lo[6] = ma0_lo[2]; ma0_lo[7] = ma0_lo[3];
+                ma1_lo[4] = ma1_lo[0]; ma1_lo[5] = ma1_lo[1]; ma1_lo[6] = ma1_lo[2]; ma1_lo[7] = ma1_lo[3];
+            } else {
+                const vec4 f10 = xa.v[a1_base + k4 + 0u];
+                const vec4 f11 = xa.v[a1_base + k4 + 1u];
+                const vec4 f12 = xa.v[a1_base + k4 + 4u];
+                const vec4 f13 = xa.v[a1_base + k4 + 5u];
+                const vec2 p10 = a_odd != 0u ? f10.yw : f10.xz;
+                const vec2 p11 = a_odd != 0u ? f11.yw : f11.xz;
+                const vec2 p12 = a_odd != 0u ? f12.yw : f12.xz;
+                const vec2 p13 = a_odd != 0u ? f13.yw : f13.xz;
+                const uint h10 = packHalf2x16(p10);
+                const uint h11 = packHalf2x16(p11);
+                const uint h12 = packHalf2x16(p12);
+                const uint h13 = packHalf2x16(p13);
+                precise const vec2 l10 = (p10 - unpackHalf2x16(h10)) * CQ8_OZ_SCALE;
+                precise const vec2 l11 = (p11 - unpackHalf2x16(h11)) * CQ8_OZ_SCALE;
+                precise const vec2 l12 = (p12 - unpackHalf2x16(h12)) * CQ8_OZ_SCALE;
+                precise const vec2 l13 = (p13 - unpackHalf2x16(h13)) * CQ8_OZ_SCALE;
+                ma0_hi[4] = uint16BitsToHalf(uint16_t(h10));
+                ma0_hi[5] = uint16BitsToHalf(uint16_t(h10 >> 16u));
+                ma0_hi[6] = uint16BitsToHalf(uint16_t(h11));
+                ma0_hi[7] = uint16BitsToHalf(uint16_t(h11 >> 16u));
+                ma1_hi[4] = uint16BitsToHalf(uint16_t(h12));
+                ma1_hi[5] = uint16BitsToHalf(uint16_t(h12 >> 16u));
+                ma1_hi[6] = uint16BitsToHalf(uint16_t(h13));
+                ma1_hi[7] = uint16BitsToHalf(uint16_t(h13 >> 16u));
+                ma0_lo[4] = float16_t(l10.x); ma0_lo[5] = float16_t(l10.y);
+                ma0_lo[6] = float16_t(l11.x); ma0_lo[7] = float16_t(l11.y);
+                ma1_lo[4] = float16_t(l12.x); ma1_lo[5] = float16_t(l12.y);
+                ma1_lo[6] = float16_t(l13.x); ma1_lo[7] = float16_t(l13.y);
+            }
+        }
+
+        const uint boff = blk * 17u;
+        const uint q0off = boff + q0_lane_u16;
+        const uint q1off = boff + q1_lane_u16;
+        [[unroll]] for (uint nb = 0u; nb < uint(CQ8_NB); nb++) {
+            uint dh[4], pq0[4], pq1[4];
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                const uint wr = wrow[nb][j];
+                dh[j] = uint(w16.v[wr + boff]);
+                pq0[j] = uint(w16.v[wr + q0off]);
+                pq1[j] = uint(w16.v[wr + q1off]);
+            }
+            CQ8_MAT_B mb0, mb1;
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                mb0[j]      = float16_t(bitfieldExtract(int(pq0[j]), 0, 8));
+                mb0[4u + j] = float16_t(bitfieldExtract(int(pq0[j]), 8, 8));
+                mb1[j]      = float16_t(bitfieldExtract(int(pq1[j]), 0, 8));
+                mb1[4u + j] = float16_t(bitfieldExtract(int(pq1[j]), 8, 8));
+            }
+            MatC bhi = coopMatMulAdd(ma0_hi, mb0, MatC(0.0));
+            bhi = coopMatMulAdd(ma1_hi, mb1, bhi);
+            MatC blo = coopMatMulAdd(ma0_lo, mb0, MatC(0.0));
+            blo = coopMatMulAdd(ma1_lo, mb1, blo);
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                const float df = float(uint16BitsToHalf(uint16_t(dh[j])));
+                acc[nb][j]      = fma(df, bhi[j]      + blo[j]      * CQ8_OZ_INV, acc[nb][j]);
+                acc[nb][4u + j] = fma(df, bhi[4u + j] + blo[4u + j] * CQ8_OZ_INV, acc[nb][4u + j]);
+            }
+        }
+    }
+
+    [[unroll]] for (uint nb = 0u; nb < uint(CQ8_NB); nb++) {
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            const uint row = lane_row + h;
+            if (row < M) {
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    cq8_red[sg][row][nb * 16u + lane_col + j] = acc[nb][4u * h + j];
+                }
+            }
+        }
+    }
+    barrier();
+    const uint total_out = M * CQ8_ROWS;
+    for (uint idx = gl_LocalInvocationIndex; idx < total_out; idx += uint(CQ8_SK) * 32u) {
+        const uint row = idx / CQ8_ROWS;
+        const uint lc = idx % CQ8_ROWS;
+        const uint col = col0 + lc;
+        if (col < N) {
+            float sum = 0.0;
+            [[unroll]] for (uint s = 0u; s < uint(CQ8_SK); s++) sum += cq8_red[s][row][lc];
+            F32(Y_addr).v[row * y_row_stride + col] = sum;
+        }
+    }
+}
+#endif
