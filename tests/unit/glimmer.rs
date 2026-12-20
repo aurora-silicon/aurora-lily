@@ -808,9 +808,264 @@ fn glimmer_vision_published_mmproj() -> Result<()> {
 
 #[test]
 fn packed_attention_uses_serial_key_partition() {
-    use crate::kernels::inkling2::glimmer_run_width;
-    assert_eq!(glimmer_run_width(23, 4, 0), 1);
-    assert_eq!(glimmer_run_width(127, 2, 0), 1);
-    assert_eq!(glimmer_run_width(2048, 4, WINDOW), 4);
-    assert_eq!(glimmer_run_width(210, 2, 0), 2);
+    use crate::kernels::inkling2::{glimmer_gqa16_enabled, glimmer_run_width};
+    if glimmer_gqa16_enabled() {
+        assert_eq!(glimmer_run_width(63, 4, 0, true), 1);
+        assert_eq!(glimmer_run_width(23, 4, 0, true), 4);
+        assert_eq!(glimmer_run_width(127, 2, 0, true), 1);
+        assert_eq!(glimmer_run_width(210, 2, 0, true), 2);
+    }
+    assert_eq!(glimmer_run_width(23, 4, 0, false), 1);
+    assert_eq!(glimmer_run_width(127, 2, 0, false), 1);
+    assert_eq!(glimmer_run_width(2048, 4, WINDOW, false), 4);
+    assert_eq!(glimmer_run_width(2048, 4, WINDOW, true), 4);
+    assert_eq!(glimmer_run_width(210, 2, 0, false), 2);
+}
+
+#[test]
+fn glimmer_attn_gqa16_matches_cpu_and_is_row_invariant() -> Result<()> {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    let ctx = MetalContext::new()?;
+    let mut rng = StdRng::seed_from_u64(0x61a16);
+
+    // Non-trivial random Q, K, V, gate across both single-chunk (pos <= 15) and
+    // multi-chunk (pos = 23, 255, 4096) global attention, plus rows > 8 chunking.
+    for &(pos, rows) in &[
+        (0usize, 1usize),
+        (5, 6),
+        (11, 4),
+        (23, 4),
+        (255, 8),
+        (521, 6),
+        (4096, 6),
+        (4096, 12),
+    ] {
+        let slots = pos + rows;
+        let q_data: Vec<f32> =
+            (0..rows * Q).map(|_| rng.gen_range(-1.5..1.5)).collect();
+        let g_data: Vec<f32> =
+            (0..rows * Q).map(|_| rng.gen_range(-2.0..2.0)).collect();
+        let k_f16: Vec<f16> = (0..slots * KV)
+            .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
+            .collect();
+        let v_f16: Vec<f16> = (0..slots * KV)
+            .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
+            .collect();
+
+        let q = Tensor::from_f32(&ctx, &q_data, &[rows * Q])?;
+        let gate = Tensor::from_f32(&ctx, &g_data, &[rows * Q])?;
+        let k = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&k_f16),
+            &[slots, KV],
+            DType::F16,
+        )?;
+        let v = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&v_f16),
+            &[slots, KV],
+            DType::F16,
+        )?;
+        let out = Tensor::zeros(&ctx, &[rows * Q], DType::F32)?;
+        let partial = Tensor::zeros(
+            &ctx,
+            &[rows * 32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130],
+            DType::F32,
+        )?;
+
+        let p = ctx.begin()?;
+        inkling2::glimmer_attention(
+            &ctx, &p, &q, &k, &v, &gate, &out, &partial, rows, pos, 0, false,
+        )?;
+        p.commit_wait()?;
+        let got = out.to_f32()?;
+
+        // Check CPU F64 reference on smaller cases and first/last row on large cases.
+        let check_rows: Vec<usize> = if slots <= 600 {
+            (0..rows).collect()
+        } else {
+            vec![0, rows - 1]
+        };
+        let scale = 1.0f64 / 128.0f64.sqrt();
+        for &r in &check_rows {
+            let n_keys = pos + r + 1;
+            for h in 0..32 {
+                let kv_h = h / 16;
+                let q_slice = &q_data[(r * 32 + h) * 128..][..128];
+                let g_slice = &g_data[(r * 32 + h) * 128..][..128];
+                let mut scores = Vec::with_capacity(n_keys);
+                let mut mx = f64::NEG_INFINITY;
+                for key in 0..n_keys {
+                    let k_slice = &k_f16[key * KV + kv_h * 128..][..128];
+                    let mut dot = 0.0f64;
+                    for d in 0..128 {
+                        dot += (q_slice[d] as f64) * (k_slice[d].to_f32() as f64);
+                    }
+                    let s = dot * scale;
+                    mx = mx.max(s);
+                    scores.push(s);
+                }
+                let mut denom = 0.0f64;
+                let mut acc = [0.0f64; 128];
+                for (key, &s) in scores.iter().enumerate() {
+                    let w = (s - mx).exp();
+                    denom += w;
+                    let v_slice = &v_f16[key * KV + kv_h * 128..][..128];
+                    for d in 0..128 {
+                        acc[d] += w * (v_slice[d].to_f32() as f64);
+                    }
+                }
+                let mut expected = [0.0f32; 128];
+                for d in 0..128 {
+                    let sig = 1.0 / (1.0 + (-(g_slice[d] as f64)).exp());
+                    expected[d] = ((acc[d] / denom) * sig) as f32;
+                }
+                let actual = &got[(r * 32 + h) * 128..][..128];
+                let max_err = actual
+                    .iter()
+                    .zip(&expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err < 2e-5,
+                    "pos={pos} rows={rows} r={r} h={h}: max_err={max_err:.3e}"
+                );
+                assert_close(actual, &expected, 2e-5, 2e-5);
+            }
+        }
+
+        // Bit-exact row invariance vs serial rows=1 when glimmer_run_width allows it.
+        if rows > 1
+            && inkling2::glimmer_run_width(pos, rows, 0, ctx.matrix_units()) == rows
+        {
+            let out1 = Tensor::zeros(&ctx, &[Q], DType::F32)?;
+            let partial1 = Tensor::zeros(
+                &ctx,
+                &[32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130],
+                DType::F32,
+            )?;
+            for r in 0..rows {
+                let q1 = q.view(r * Q, &[Q])?;
+                let g1 = gate.view(r * Q, &[Q])?;
+                let p = ctx.begin()?;
+                inkling2::glimmer_attention(
+                    &ctx, &p, &q1, &k, &v, &g1, &out1, &partial1, 1, pos + r, 0, false,
+                )?;
+                p.commit_wait()?;
+                let ser = out1.to_f32()?;
+                let bat = &got[r * Q..(r + 1) * Q];
+                for (idx, (&a, &b)) in ser.iter().zip(bat).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "pos={pos} rows={rows} r={r} idx={idx}: {a} != {b}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "100k-1M Glimmer global attention benchmark"]
+fn glimmer_long_context_attn_bench() -> Result<()> {
+    crate::instance::acquire()?;
+    let ctx = MetalContext::new()?;
+    const GLOBAL_LAYERS: usize = 13;
+    const CONTEXTS: &[usize] = &[102_400, 262_144, 524_288, 1_048_576];
+    const ROWS_LIST: &[usize] = &[1, 4, 6, 8];
+    let max_slots = *CONTEXTS.last().unwrap() + *ROWS_LIST.last().unwrap();
+
+    // Fill 13 independent global KV layers (13.96 GB at 1M) so nothing sits in SLC.
+    let seed_toks = 1024usize;
+    let mut k_chunk = vec![f16::ZERO; seed_toks * KV];
+    let mut v_chunk = vec![f16::ZERO; seed_toks * KV];
+    for i in 0..seed_toks * KV {
+        k_chunk[i] = f16::from_f32((((i * 37) % 97) as f32 - 48.0) * 0.02);
+        v_chunk[i] = f16::from_f32((((i * 53) % 89) as f32 - 44.0) * 0.02);
+    }
+    let k_bytes: &[u8] = bytemuck::cast_slice(&k_chunk);
+    let v_bytes: &[u8] = bytemuck::cast_slice(&v_chunk);
+
+    let mut ks = Vec::with_capacity(GLOBAL_LAYERS);
+    let mut vs = Vec::with_capacity(GLOBAL_LAYERS);
+    for _ in 0..GLOBAL_LAYERS {
+        let k = Tensor::zeros(&ctx, &[max_slots, KV], DType::F16)?;
+        let v = Tensor::zeros(&ctx, &[max_slots, KV], DType::F16)?;
+        for off in (0..max_slots).step_by(seed_toks) {
+            let n = (max_slots - off).min(seed_toks);
+            let bytes = n * KV * 2;
+            k.view(off * KV, &[n * KV])?.write_bytes(&k_bytes[..bytes])?;
+            v.view(off * KV, &[n * KV])?.write_bytes(&v_bytes[..bytes])?;
+        }
+        ks.push(k);
+        vs.push(v);
+    }
+
+    let max_rows = *ROWS_LIST.last().unwrap();
+    let q_data: Vec<f32> = (0..max_rows * Q)
+        .map(|i| (((i * 19) % 61) as f32 - 30.0) * 0.03)
+        .collect();
+    let g_data: Vec<f32> = (0..max_rows * Q)
+        .map(|i| (((i * 23) % 41) as f32 - 20.0) * 0.05)
+        .collect();
+    let q = Tensor::from_f32(&ctx, &q_data, &[max_rows * Q])?;
+    let gate = Tensor::from_f32(&ctx, &g_data, &[max_rows * Q])?;
+    let out = Tensor::zeros(&ctx, &[max_rows * Q], DType::F32)?;
+    let partial = Tensor::zeros(
+        &ctx,
+        &[max_rows * 32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130],
+        DType::F32,
+    )?;
+
+    let mode =
+        if inkling2::glimmer_gqa16_enabled() { "gqa16" } else { "split_baseline" };
+    eprintln!("=== Glimmer 13-layer global attention benchmark (mode={mode}) ===");
+    for &pos in CONTEXTS {
+        for &rows in ROWS_LIST {
+            let qv = q.view(0, &[rows * Q])?;
+            let gv = gate.view(0, &[rows * Q])?;
+            let ov = out.view(0, &[rows * Q])?;
+            let pv = partial.view(
+                0,
+                &[rows * 32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130],
+            )?;
+            let run_once = || -> Result<()> {
+                let p = ctx.begin()?;
+                for l in 0..GLOBAL_LAYERS {
+                    inkling2::glimmer_attention(
+                        &ctx, &p, &qv, &ks[l], &vs[l], &gv, &ov, &pv, rows, pos, 0,
+                        false,
+                    )?;
+                    p.memory_barrier()?;
+                }
+                p.commit_wait()
+            };
+            // Warmup
+            for _ in 0..2 {
+                run_once()?;
+            }
+            let iters =
+                if pos >= 524_288 && mode == "split_baseline" && rows >= 4 {
+                    2
+                } else {
+                    5
+                };
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                run_once()?;
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+            let kv_bytes = (GLOBAL_LAYERS as f64) * ((pos + rows) as f64) * 1024.0;
+            let eff_gbps = kv_bytes / (ms * 1e6);
+            eprintln!(
+                "mode={mode:<14} ctx={pos:>7} rows={rows} : {ms:7.2} ms \
+                 (13 layers) | KV={:.2} GB | eff={eff_gbps:5.1} GB/s",
+                kv_bytes / 1e9
+            );
+        }
+    }
+    Ok(())
 }

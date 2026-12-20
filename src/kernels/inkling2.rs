@@ -3056,6 +3056,22 @@ pub(crate) fn combine_sessions(
 
 /// Glimmer shares the 128-wide gated GQA kernels. Its shader variants
 /// omit the implicit sink. An extent of zero disables relative bias.
+pub(crate) fn glimmer_gqa16_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(target_os = "linux")
+        && *ENABLED.get_or_init(|| {
+            std::env::var_os("LILY_GLIMMER_GQA16").is_none_or(|v| v != "0")
+        })
+}
+
+fn split_grid_gqa16(max_keys: usize) -> (usize, usize) {
+    let min_chunk = if max_keys <= 4096 { 64 } else { 256 };
+    let max_chunks = max_keys.div_ceil(min_chunk).clamp(1, ATTN_SPLIT_MAX_CHUNKS);
+    let chunk_keys = max_keys.div_ceil(max_chunks).next_multiple_of(64);
+    let chunks = max_keys.div_ceil(chunk_keys).clamp(1, ATTN_SPLIT_MAX_CHUNKS);
+    (chunks, chunk_keys)
+}
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn glimmer_attention(
@@ -3101,6 +3117,56 @@ pub(crate) fn glimmer_attention(
             0.,
             0,
             0.,
+        )
+    } else if window == 0
+        && out.dtype() == DType::F32
+        && ctx.matrix_units()
+        && glimmer_gqa16_enabled()
+    {
+        ensure!(
+            partial.numel() >= rows * 32 * ATTN_SPLIT_MAX_CHUNKS * 130,
+            "Glimmer split scratch too small"
+        );
+        let (kernel, tile_r) = if rows == 1 {
+            ("glimmer_attn_gqa16_mu_m1", 1usize)
+        } else {
+            ("glimmer_attn_gqa16_mu_m2", 2usize)
+        };
+        let tiles = rows.div_ceil(tile_r);
+        let max_keys = (pos + rows).max(1);
+        let (chunks, chunk_keys) = split_grid_gqa16(max_keys);
+        let p_split = ctx.pipeline(kernel, "", MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &p_split,
+            &[
+                q.binding(),
+                k.binding(),
+                v.binding(),
+                partial.binding(),
+                out.binding(),
+                gate.binding(),
+            ],
+            &[
+                &u32_bytes(pos),
+                &u32_bytes(chunks),
+                &u32_bytes(chunk_keys),
+                &u32_bytes(rows),
+            ],
+            Grid::Threadgroups { groups: (tiles, 2, chunks), threadgroup: (128, 1, 1) },
+        )?;
+        if chunks == 1 {
+            return Ok(());
+        }
+        pass.level_barrier(&[partial])?;
+        dispatch_attn_combine::<false>(
+            ctx,
+            pass,
+            partial,
+            out,
+            Some(gate),
+            rows,
+            32,
+            chunks,
         )
     } else {
         ensure!(
@@ -3158,7 +3224,20 @@ fn split_grid(max_keys: usize, base_wgs: usize) -> (usize, usize) {
 
 /// When verifying independent Glimmer requests, each row must reduce the
 /// same groups of keys it would have summed during ordinary batch decode.
-pub(crate) fn glimmer_run_width(pos: usize, rows: usize, window: usize) -> usize {
+pub(crate) fn glimmer_run_width(
+    pos: usize,
+    rows: usize,
+    window: usize,
+    matrix_units: bool,
+) -> usize {
+    if window == 0 && matrix_units && glimmer_gqa16_enabled() {
+        let plan = split_grid_gqa16(pos + rows);
+        return if (1..=rows).all(|n| split_grid_gqa16(pos + n) == plan) {
+            rows
+        } else {
+            1
+        };
+    }
     let groups = 32 / choose_g_step_max(32, 2, 4);
     let keys = |n: usize| if window == 0 { pos + n } else { (pos + n).min(window) };
     let plan = split_grid(keys(rows), groups * rows);

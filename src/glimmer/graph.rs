@@ -249,7 +249,12 @@ impl Scratch {
             let [k, v] = &run.state.kv[i];
             let window = if local(i) { WINDOW } else { 0 };
             let width = if matches!(layout, Layout::Blocks(_)) {
-                inkling2::glimmer_run_width(run.state.pos, run.len, window)
+                inkling2::glimmer_run_width(
+                    run.state.pos,
+                    run.len,
+                    window,
+                    ctx.matrix_units(),
+                )
             } else {
                 run.len
             };
