@@ -849,6 +849,133 @@ fn nano_mqa_matches_cpu_across_tiles_and_sparse_cutover() -> Result<()> {
 }
 
 #[test]
+fn nano_mqa_split_matches_cpu() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let data = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n).map(|i| ((i * seed + i / 127) % 113) as f32 / 64. - 0.875).collect()
+    };
+    let q = data(3 * 4096, 31);
+    let k = data(2049 * 256, 19);
+    let v = data(2049 * 256, 13);
+    let f = |x: &[f32]| Tensor::from_f32(&ctx, x, &[x.len()]);
+    let (query, keys, values) = (f(&q)?, f(&k)?, f(&v)?);
+    let ids: Vec<u32> = (0..3 * 2048).map(|i| (i * 137) % 2049).collect();
+    let selected =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[ids.len()], DType::U32)?;
+    let run_split = |n: usize| -> Result<Vec<f32>> {
+        let g = Graph { split: None, rows: 3, ctx: &ctx, pass: ctx.begin()? };
+        let out = f32s(&ctx, 3 * 4096)?;
+        let partial = f32s(&ctx, 3 * 16 * MQA_SPLITS * 258)?;
+        g.dispatch(
+            "nano_mqa_split",
+            &[&query, &keys, &values, &selected, &partial],
+            &[n, 0, MQA_SPLITS],
+            (16, MQA_SPLITS, 3),
+            256,
+        )?;
+        g.pass.memory_barrier()?;
+        g.dispatch(
+            "nano_mqa_combine",
+            &[&partial, &out],
+            &[MQA_SPLITS, 0],
+            (16, 1, 3),
+            256,
+        )?;
+        g.pass.commit_wait()?;
+        out.to_f32()
+    };
+    // Dense lengths cross the 256-position split threshold and the
+    // 2,048 cap; the sparse case uses the selected positions in order.
+    for n in [255, 256, 511, 2047, 2049] {
+        let actual = run_split(n)?;
+        for row in 0..3 {
+            let positions: Vec<_> = if n + row > 2048 {
+                ids[row * 2048..][..2048].iter().map(|&x| x as usize).collect()
+            } else {
+                (0..n + row).collect()
+            };
+            for h in 0..16 {
+                let start = row * 4096 + h * 256;
+                let want =
+                    crate::cpu_ref::nano_mqa(&q[start..][..256], &k, &v, &positions);
+                for (a, b) in actual[start..][..256].iter().zip(want) {
+                    assert!(
+                        (a - b).abs() < 2e-5,
+                        "split len {} head {h}: {a} vs {b}",
+                        n + row
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "timing only"]
+fn nano_mqa_split_timing() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let median = |mut xs: Vec<f64>| -> f64 {
+        xs.sort_by(|a, b| a.total_cmp(b));
+        xs[xs.len() / 2]
+    };
+    let f = |x: &[f32]| Tensor::from_f32(&ctx, x, &[x.len()]);
+    let query = f(&vec![0.01f32; 4096])?;
+    let keys = f(&vec![0.01f32; 2048 * 256])?;
+    let values = f(&vec![0.01f32; 2048 * 256])?;
+    let selected = Tensor::zeros(&ctx, &[2048], DType::U32)?;
+    let out = f32s(&ctx, 4096)?;
+    let partial = f32s(&ctx, 16 * MQA_SPLITS * 258)?;
+    for n in [256usize, 1024, 2048] {
+        let build = |split: bool| -> Result<ComputePass<'_>> {
+            let g = Graph { split: None, rows: 1, ctx: &ctx, pass: ctx.begin()? };
+            if split {
+                g.dispatch(
+                    "nano_mqa_split",
+                    &[&query, &keys, &values, &selected, &partial],
+                    &[n, 0, MQA_SPLITS],
+                    (16, MQA_SPLITS, 1),
+                    256,
+                )?;
+                g.pass.memory_barrier()?;
+                g.dispatch(
+                    "nano_mqa_combine",
+                    &[&partial, &out],
+                    &[MQA_SPLITS, 0],
+                    (16, 1, 1),
+                    256,
+                )?;
+            } else {
+                g.dispatch(
+                    "nano_mqa",
+                    &[&query, &keys, &values, &selected, &out],
+                    &[n],
+                    (16, 1, 1),
+                    256,
+                )?;
+            }
+            Ok(g.pass)
+        };
+        build(false)?.commit_wait()?;
+        build(true)?.commit_wait()?;
+        let mut samples = [Vec::new(), Vec::new()];
+        for _ in 0..5 {
+            for &s in &[false, true, true, false] {
+                let t0 = std::time::Instant::now();
+                build(s)?.commit_wait()?;
+                samples[s as usize].push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        let (single, split) = (median(samples[0].clone()), median(samples[1].clone()));
+        eprintln!(
+            "nano_mqa len {n} | single {single:7.1} us | split-K {split:7.1} us ({:.3}x)",
+            single / split
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn nano_gdp_projection_boundaries() -> Result<()> {
     let ctx = MetalContext::new()?;
     let widths = [3072usize, 9216, 4608, 1536, 72, 24];
