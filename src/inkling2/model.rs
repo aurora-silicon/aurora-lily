@@ -423,9 +423,9 @@ pub struct Scratch {
     moe_slots: Option<Tensor>,
     moe_gu_scale_rk: Option<Tensor>,
     moe_dn_scale_rk: Option<Tensor>,
-    exp_w: Tensor,        // F32 [max_rows * K]
-    sorted_rk: Tensor,    // U32 [max_rows * K]
-    moe_tiles: Tensor,    // U32 [max_rows * K * 4]
+    exp_w: Tensor,       // F32 [max_rows * K]
+    sorted_rk: Tensor,   // U32 [max_rows * K]
+    moe_tiles: Tensor,   // U32 [max_rows * K * 4]
     moe_n_tiles: Tensor, // U32 [12] ([0]=tot_t, [4..7]=gu indirect, [8..11]=down indirect)
     situ_out: Tensor,    // [max_rows_scalar * K, ff] F32
     down_out: Tensor,    // [max_rows * K, H] F32
@@ -486,6 +486,9 @@ fn linear(
     y: &Tensor,
     rows: usize,
 ) -> Result<()> {
+    if w.mlx.is_some() {
+        return k::gemv(ctx, pass, w, x, y, rows);
+    }
     if ctx.matrix_units()
         && w.ty == GgmlType::Bf16
         && w.cols.is_multiple_of(64)
@@ -572,6 +575,12 @@ fn linear_multi(
 ) -> Result<()> {
     compatible_groups(sets, |group| {
         let w = group[0].0;
+        if w.mlx.is_some() {
+            for &(gw, gy) in group {
+                k::gemv(ctx, pass, gw, x, gy, rows)?;
+            }
+            return Ok(());
+        }
         // The BF16 kernels bind all eight outputs. Keep their reduction
         // even if a mixed checkpoint leaves just one BF16 weight.
         let cmat = ctx.matrix_units() && w.cols.is_multiple_of(64) && rows <= 16;
@@ -724,7 +733,8 @@ impl<'a> ForwardPass<'a, '_> {
 }
 
 pub(crate) fn is_routed_expert_tensor(name: &str) -> bool {
-    name.ends_with(".ffn_gate_up_exps.weight") || name.ends_with(".ffn_down_exps.weight")
+    name.ends_with(".ffn_gate_up_exps.weight")
+        || name.ends_with(".ffn_down_exps.weight")
 }
 
 impl Inkling2Model {
@@ -872,6 +882,7 @@ impl Inkling2Model {
                     cols: info.row_len(),
                     row_bytes: info.row_bytes(),
                     layout: crate::kernels::glm53::QWeightLayout::RowMajor,
+                    mlx: None,
                 };
                 (make_placeholder(gu_info), make_placeholder(dn_info))
             } else {
@@ -3442,7 +3453,10 @@ impl Inkling2Model {
             let rows_k = rows * self.cfg.n_expert_used;
             let slotted_with_scales = layer.slot_of.is_some()
                 && (layer.gate_up_scale.is_some() || layer.down_scale.is_some());
+            let has_mlx_moe =
+                layer.gate_up_exps.mlx.is_some() || layer.down_exps.mlx.is_some();
             let use_moe_mu = rows > ATTN_SPLIT_MAX_ROWS
+                && !has_mlx_moe
                 && !slotted_with_scales
                 && ctx.matrix_units()
                 && h.is_multiple_of(64)
@@ -3451,6 +3465,7 @@ impl Inkling2Model {
                 && sc.moe_mid_bf16.is_some()
                 && sc.moe_group_tiles.is_some();
             let use_moe_sgemm = !use_moe_mu
+                && !has_mlx_moe
                 && rows > ATTN_SPLIT_MAX_ROWS
                 && h.is_multiple_of(64)
                 && self.cfg.ff_expert.is_multiple_of(64)
@@ -3463,6 +3478,7 @@ impl Inkling2Model {
             // decode's reduction order for every tile width. Down still
             // weights each lane before the cross-expert reduction.
             let share_gate = sessions
+                && !has_mlx_moe
                 && cfg!(target_os = "linux")
                 && matches!(
                     layer.gate_up_exps.ty,
@@ -3471,6 +3487,7 @@ impl Inkling2Model {
             let gate_grid =
                 ik::GateGrid::new(layer.gate_up_exps.ty, self.cfg.ff_expert, sessions);
             let fused_router_bucket = (!sessions || share_gate)
+                && !has_mlx_moe
                 && (2..=8).contains(&rows)
                 && !use_moe_mu
                 && layer.slot_of.is_none()
@@ -3576,11 +3593,9 @@ impl Inkling2Model {
             if use_scalar_moe {
                 let (exp_for_weights, gu_scale_arg, dn_scale_arg, per_rk_scale) =
                     if let Some(slot_of) = &layer.slot_of {
-                        let (Some(moe_slots), Some(gu_rk), Some(dn_rk)) = (
-                            &sc.moe_slots,
-                            &sc.moe_gu_scale_rk,
-                            &sc.moe_dn_scale_rk,
-                        ) else {
+                        let (Some(moe_slots), Some(gu_rk), Some(dn_rk)) =
+                            (&sc.moe_slots, &sc.moe_gu_scale_rk, &sc.moe_dn_scale_rk)
+                        else {
                             anyhow::bail!(
                                 "inkling2: expert cache attached without slotted MoE scratch buffers"
                             );
@@ -4007,7 +4022,9 @@ impl Inkling2Model {
         dflash2_aux: Option<(&Tensor, usize, usize)>,
     ) -> Result<()> {
         if let Some(cache) = &self.expert_cache {
-            cache.link().set_position((rows <= ATTN_SPLIT_MAX_ROWS).then_some(state.pos));
+            cache
+                .link()
+                .set_position((rows <= ATTN_SPLIT_MAX_ROWS).then_some(state.pos));
         }
         let cp = ctx.begin_concurrent()?;
         if self.expert_cache.is_some() {
@@ -4020,8 +4037,9 @@ impl Inkling2Model {
         #[cfg(target_os = "linux")]
         let mut fp = ForwardPass::Owned { pass: Some(cp), ring: &mut ring };
         #[cfg(not(target_os = "linux"))]
-        let mut pending: std::collections::VecDeque<crate::metal::PendingPass<'_>> =
-            std::collections::VecDeque::new();
+        let mut pending: std::collections::VecDeque<
+            crate::metal::PendingPass<'_>,
+        > = std::collections::VecDeque::new();
         #[cfg(not(target_os = "linux"))]
         let mut fp = ForwardPass::Owned { pass: Some(cp), pending: &mut pending };
         self.encode_forward_rows_pass(
@@ -4113,6 +4131,7 @@ impl Inkling2Model {
             rows: valid_vocab,
             row_bytes: head.row_bytes,
             layout: head.layout,
+            mlx: None,
         };
         let pred_logits = dsc.pred_logits.view(0, &[limit * valid_vocab])?;
         if head_valid.ty == GgmlType::Q8_0 && h.is_multiple_of(32) {

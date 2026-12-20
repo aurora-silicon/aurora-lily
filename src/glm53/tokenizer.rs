@@ -171,3 +171,38 @@ pub fn stop_ids(g: &Gguf) -> Result<Vec<u32>> {
         })
         .collect()
 }
+
+/// Loads the tokenizer from a HuggingFace / oMLX checkpoint directory and
+/// registers `config.json`'s `eos_token_id` stop ids.
+pub fn from_dir(dir: &std::path::Path) -> Result<crate::tokenizer::Tokenizer> {
+    let mut tok = crate::tokenizer::Tokenizer::from_model_dir(dir)?;
+    let cfg_path = dir.join("config.json");
+    if cfg_path.is_file() {
+        let val: Value = serde_json::from_slice(&std::fs::read(&cfg_path)?)
+            .with_context(|| format!("parsing {}", cfg_path.display()))?;
+        let tc = val.get("text_config").unwrap_or(&val);
+        if let Some(eos) = tc.get("eos_token_id").or_else(|| val.get("eos_token_id")) {
+            let mut ids = Vec::new();
+            match eos {
+                Value::Number(n) => {
+                    if let Some(id) = n.as_u64().and_then(|x| u32::try_from(x).ok()) {
+                        ids.push(id);
+                    }
+                }
+                Value::Array(arr) => {
+                    for x in arr {
+                        if let Some(id) = x.as_u64().and_then(|v| u32::try_from(v).ok())
+                        {
+                            ids.push(id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !ids.is_empty() {
+                tok.add_stop_tokens(&ids);
+            }
+        }
+    }
+    Ok(tok)
+}

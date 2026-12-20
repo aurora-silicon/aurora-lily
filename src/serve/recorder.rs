@@ -2667,24 +2667,13 @@ impl Recorder {
     }
 }
 
-/// `--stats-db`'s default: `~/Library/Application Support/lily/lily.sqlite`,
-/// or `None` when `HOME` is unset or not absolute (history is then off
-/// rather than written relative to whatever the working directory is).
-#[cfg(target_os = "macos")]
-pub fn default_path() -> Option<PathBuf> {
-    default_path_in(std::env::var_os("HOME"))
-}
-
-/// Linux: `$XDG_STATE_HOME/lily/lily.sqlite`, the XDG base directory for
-/// history that should outlive restarts, or `~/.local/state/lily/lily.sqlite`
-/// when it is unset or relative; `None` when neither it nor `HOME` is an
-/// absolute path, as on macOS.
-#[cfg(target_os = "linux")]
+/// `$XDG_STATE_HOME/lily/lily.sqlite`, the XDG base directory for history
+/// that should outlive restarts, or `~/.local/state/lily/lily.sqlite` when it
+/// is unset or relative; `None` when neither it nor `HOME` is an absolute path.
 pub fn default_path() -> Option<PathBuf> {
     default_path_in_xdg(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
 }
 
-#[cfg(target_os = "linux")]
 fn default_path_in_xdg(
     state: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
@@ -2700,17 +2689,6 @@ fn default_path_in_xdg(
         }
     };
     Some(state.join("lily").join("lily.sqlite"))
-}
-
-#[cfg(target_os = "macos")]
-fn default_path_in(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    let home = PathBuf::from(home?);
-    home.is_absolute().then(|| {
-        home.join("Library")
-            .join("Application Support")
-            .join("lily")
-            .join("lily.sqlite")
-    })
 }
 
 /// `--stats-db`'s text as a path: `None` for `off`, the default without the

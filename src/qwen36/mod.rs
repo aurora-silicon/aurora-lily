@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod engine;
+pub mod mlx;
 pub mod model;
 pub mod schema;
 pub mod tokenizer;

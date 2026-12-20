@@ -88,9 +88,6 @@ fn a_second_process_is_refused_with_the_holders_pid_until_the_holder_is_killed()
     assert!(!holder.binary.is_empty());
     let message = refused.to_string();
     assert!(message.contains(&format!("pid {}", child.id())), "{message}");
-    // The launchd service and its script are macOS's.
-    #[cfg(target_os = "macos")]
-    assert!(message.contains("tools/service/lily-service.sh stop"), "{message}");
     assert!(message.contains(&path.display().to_string()), "{message}");
 
     // SIGKILL: no destructor runs, the kernel still drops the lock.
@@ -184,8 +181,6 @@ fn the_lock_path_does_not_depend_on_home() {
     // Children forked now could inherit another test's lock descriptor.
     let _serial = serial();
     let here = default_path().expect("the default lock path");
-    #[cfg(target_os = "macos")]
-    assert_eq!(here, Path::new("/Users/Shared/lily-instance.lock"));
     let here = here.display().to_string();
     assert_eq!(child_lock_path(None), here, "HOME unset");
     assert_eq!(child_lock_path(Some(".")), here, "HOME relative");
@@ -206,18 +201,13 @@ fn an_owned_lock_file_gets_the_lock_mode() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     let lock = InstanceLock::acquire_at(&path).expect("lock");
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-    #[cfg(target_os = "macos")]
-    assert_eq!(mode & 0o777, 0o666, "{mode:o}");
-    #[cfg(target_os = "linux")]
     assert_eq!(mode & 0o777, 0o600, "{mode:o}");
     drop(lock);
 }
 
-/// Linux: the lock sits where no other account can create, hold or
-/// replace it, never in a directory every account can write such as
-/// `/tmp`: its directory is this account's and closed to everyone else's
-/// writes.
-#[cfg(target_os = "linux")]
+/// The lock sits where no other account can create, hold or replace it, never
+/// in a directory every account can write such as `/tmp`: its directory is
+/// this account's and closed to everyone else's writes.
 #[test]
 fn the_linux_lock_is_in_a_directory_only_this_account_can_write() {
     use std::os::unix::fs::MetadataExt as _;

@@ -834,73 +834,8 @@ fn machine_stats_takes_on_or_off() {
 
 // --- the real hardware ----------------------------------------------------------
 
-/// Reads the real machine through `macmon`: IOReport and the SMC are blocked
-/// inside a sandbox, so this runs outside it, on an Apple Silicon Mac:
-///
-/// `cargo test -j 4 --lib serve::machine::tests::real_macmon -- --ignored --nocapture --test-threads=1`
-///
-/// It takes about 8 s: 0.7 s to open the sampler, a 1 s window, 20 warm-up
-/// calls and 300 calls of 10 ms windows with lily's footprint measured around
-/// them, then the thread's own path (one first window).
-///
-/// `macmon` 0.9.0 keeps IOHID and SMC handles for the life of the sampler
-/// (one per thread, so no leak that grows) and takes a `mach_host_self` send
-/// right per call; both would show here as a footprint that climbs with the
-/// calls. The bound is generous (8 MiB over 300 calls) so only a leak that
-/// matters fails; the growth is printed either way. Not vendored.
-#[cfg(target_os = "macos")]
-#[test]
-#[ignore = "needs IOReport and the SMC: run outside the sandbox on Apple Silicon"]
-fn real_macmon_reads_plausible_figures_and_does_not_leak() {
-    let mut source = Macmon::new().expect("IOReport opens outside a sandbox");
-    let first = source.read(Duration::from_millis(1000)).expect("the first window");
-    let r = first.normalised();
-    r.check().expect("finite and in range");
-    assert!(r.cpu_w >= 0.0 && r.cpu_w < 300.0, "cpu power {} W", r.cpu_w);
-    assert!(r.gpu_w >= 0.0 && r.gpu_w < 300.0, "gpu power {} W", r.gpu_w);
-    let sys = r.sys_w.expect("the SMC reports the system's power on this machine");
-    assert!(sys > 1.0 && sys < 500.0, "system power {sys} W");
-    assert!(sys >= r.cpu_w + r.gpu_w + r.ane_w - 1e-3, "the system is the sum or more");
-    assert!((0.0..=1.0).contains(&r.gpu_active), "gpu active {}", r.gpu_active);
-    assert!(r.gpu_freq_mhz < 5000.0, "gpu frequency {} MHz", r.gpu_freq_mhz);
-    for (name, t) in [("cpu", r.cpu_temp_c), ("gpu", r.gpu_temp_c)] {
-        if let Some(t) = t {
-            assert!((10.0..=120.0).contains(&t), "{name} temperature {t} C");
-        }
-    }
-    eprintln!("first window: {r:?}");
-    // A zero window reads since the previous call, as the production loop does.
-    std::thread::sleep(Duration::from_millis(500));
-    let since = source.read(Duration::ZERO).expect("a zero window").normalised();
-    since.check().expect("finite and in range");
-    eprintln!("zero window after 0.5 s: {since:?}");
-
-    // Footprint over many calls.
-    let footprint = || crate::stats::task_memory().expect("task_info").phys_footprint;
-    for _ in 0..20 {
-        source.read(Duration::from_millis(10)).expect("warm-up");
-    }
-    let before = footprint();
-    for _ in 0..300 {
-        source.read(Duration::from_millis(10)).expect("a short window");
-    }
-    let after = footprint();
-    let growth = after as i64 - before as i64;
-    eprintln!("footprint over 300 calls: {before} -> {after} ({growth:+} bytes)");
-    assert!(growth < 8 << 20, "lily's footprint grew by {growth} bytes over 300 calls");
-    drop(source);
-
-    // The same through the thread: one first window, published and queued.
-    let machine = Machine::spawn(Macmon::new, || false, Intervals::default());
-    assert!(eventually(|| machine.latest(Instant::now()).is_some()));
-    assert_eq!(machine.state(), State::Running);
-    machine.finish(Duration::from_secs(5));
-    assert!(machine.finished(), "the thread ends at the stop");
-}
-
 /// Linux has no source for the figures: the production sampler fails at its
 /// start, says why, and publishes nothing.
-#[cfg(target_os = "linux")]
 #[test]
 fn the_linux_sampler_fails_at_its_start_with_the_reason() {
     let machine = Machine::spawn(LinuxSensors::new, || false, Intervals::default());

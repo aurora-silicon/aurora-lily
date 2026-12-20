@@ -46,3 +46,12 @@ pub fn stop_ids(g: &Gguf) -> Result<Vec<u32>> {
     let c = super::config::Config::from_gguf(g)?;
     Ok(vec![c.eos, c.pad])
 }
+
+/// Loads the tokenizer and chat template from an MLX / oMLX Qwen3.5/3.6
+/// checkpoint directory, attaching the config's stop tokens (`eos`, `pad`).
+pub fn from_mlx_dir(dir: &std::path::Path) -> Result<crate::tokenizer::Tokenizer> {
+    let c = super::config::Config::from_mlx_dir(dir)?;
+    let mut tok = crate::tokenizer::Tokenizer::from_model_dir(dir)?;
+    tok.add_stop_tokens(&[c.eos, c.pad]);
+    Ok(tok)
+}

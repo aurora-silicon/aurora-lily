@@ -2,11 +2,12 @@
 //! Only the grouping pass is shared. Consumers choose their own tile height
 //! and place the barrier after any independent input conversion.
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 
+use super::moe_dispatch::{check_slot_table, grouped_max_tiles};
 use super::u32_bytes;
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
-use crate::tensor::{DType, Tensor};
+use crate::tensor::Tensor;
 
 /// The resident expert kernel strides by a literal 1024. Its slotted
 /// counterpart uses the ordered scatter kernels, which stride by group size.
@@ -78,12 +79,7 @@ impl GroupTiles<'_> {
         let params = [u32_bytes(pairs), u32_bytes(experts), u32_bytes(tile_rows)];
         // The slotted ABI inserts the table before all scalar parameters.
         if let Some((table, n_slots)) = slot_of {
-            ensure!(
-                table.dtype() == DType::U32 && table.numel() >= experts,
-                "grouped MoE slot table of {:?} len {} < {experts}",
-                table.dtype(),
-                table.numel()
-            );
+            check_slot_table(table, experts)?;
             let group = ctx.pipeline(name, "", MslVersion::V3_1)?;
             let [sel, indices, tiles, count] = bindings;
             pass.dispatch_at(
@@ -101,7 +97,7 @@ impl GroupTiles<'_> {
                 grid,
             )?;
         }
-        Ok(pairs.div_ceil(tile_rows) + experts)
+        Ok(grouped_max_tiles(pairs, experts, tile_rows))
     }
 }
 

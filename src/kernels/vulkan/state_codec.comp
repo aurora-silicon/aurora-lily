@@ -1,0 +1,177 @@
+#version 460
+// INT8 block-32 codec for cached GDN recurrent states (Splash StateCodec).
+//
+// Each layer holds `rows * columns` FP32 values (columns divisible by 32).
+// Its cached representation stores:
+// - `rows * columns` signed INT8 codes, row by row
+// - `rows * (columns / 32)` BF16 scale words (uint16_t) at `scales_offset`
+//
+// Arithmetic matches Splash runtime/metal/kernels/common/state_codec.h:
+// - magnitude bits `floatBitsToUint(x) & 0x7FFFFFFFu` order finite magnitudes
+//   and place Inf/NaN above every finite value even under fast math.
+// - block scale is `bf16_bits(amax / 127.0)` (or quiet NaN `0x7FC0` if any
+//   element in the 32-value block is Inf/NaN).
+// - code is `clamp(roundEven(x / bf16_value(scale)), -127.0, 127.0)` when the
+//   scale is finite and positive, else 0.
+// - dequant explicitly emits quiet NaN when the scale has exponent bits 0x7F80.
+//
+// Each thread handles 16 consecutive values (half a block); two neighboring
+// threads (even/odd index) share one subgroup and exchange `amax` via
+// `subgroupShuffleXor(amax, 1)`.
+//
+// Dispatch:
+//   grid = (ceil(threads_per_layer / TG), layers, 1), local = (TG, 1, 1)
+//   (TG must be even so block pairs stay in one subgroup.)
+//
+// Kernels:
+//   - state_quantize_f32:       buffers (0 state, 1 codes), params (2 StateCodecParams)
+//   - state_dequantize_f32:     buffers (0 codes, 1 state), params (2 StateCodecParams)
+//   - state_quantize_f32_ptrs:  buffers (0 ptrs U64[], 1 codes), params (2 StateCodecParams)
+//   - state_dequantize_f32_ptrs:buffers (0 codes, 1 ptrs U64[]), params (2 StateCodecParams)
+#include "common.glsl"
+
+#define STATE_CODEC_BLOCK 32u
+#define STATE_CODEC_THREAD_VALUES 16u
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer StateCodecParamsBuf {
+    uint64_t state_layer_bytes;
+    uint64_t codes_layer_bytes;
+    uint64_t scales_offset;
+    uint threads_per_layer;
+    uint padding;
+};
+
+#if defined(KERNEL_state_quantize_f32) || defined(KERNEL_state_quantize_f32_ptrs)
+void state_quantize_layer(uint64_t state_base, uint64_t codes_base, uint64_t scales_offset, uint index) {
+    uint64_t val_addr = state_base + uint64_t(index) * (STATE_CODEC_THREAD_VALUES * 4u);
+    F32x4 vals = F32x4(val_addr);
+    vec4 v0 = vals.v[0];
+    vec4 v1 = vals.v[1];
+    vec4 v2 = vals.v[2];
+    vec4 v3 = vals.v[3];
+
+    uint amax = 0u;
+    amax = max(amax, max(max(floatBitsToUint(v0.x) & 0x7FFFFFFFu, floatBitsToUint(v0.y) & 0x7FFFFFFFu),
+                         max(floatBitsToUint(v0.z) & 0x7FFFFFFFu, floatBitsToUint(v0.w) & 0x7FFFFFFFu)));
+    amax = max(amax, max(max(floatBitsToUint(v1.x) & 0x7FFFFFFFu, floatBitsToUint(v1.y) & 0x7FFFFFFFu),
+                         max(floatBitsToUint(v1.z) & 0x7FFFFFFFu, floatBitsToUint(v1.w) & 0x7FFFFFFFu)));
+    amax = max(amax, max(max(floatBitsToUint(v2.x) & 0x7FFFFFFFu, floatBitsToUint(v2.y) & 0x7FFFFFFFu),
+                         max(floatBitsToUint(v2.z) & 0x7FFFFFFFu, floatBitsToUint(v2.w) & 0x7FFFFFFFu)));
+    amax = max(amax, max(max(floatBitsToUint(v3.x) & 0x7FFFFFFFu, floatBitsToUint(v3.y) & 0x7FFFFFFFu),
+                         max(floatBitsToUint(v3.z) & 0x7FFFFFFFu, floatBitsToUint(v3.w) & 0x7FFFFFFFu)));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
+
+    uint16_t scale_bits = (amax < 0x7F800000u)
+        ? bf16_bits(uintBitsToFloat(amax) * (1.0 / 127.0))
+        : uint16_t(0x7FC0u);
+    float wide = bf16_value(scale_bits);
+    bool valid = (amax < 0x7F800000u) && (wide > 0.0);
+
+    uint64_t code_addr = codes_base + uint64_t(index) * STATE_CODEC_THREAD_VALUES;
+    I8 out_c = I8(code_addr);
+    vec4 arr[4] = vec4[4](v0, v1, v2, v3);
+    if (valid) {
+        for (uint g = 0u; g < 4u; ++g) {
+            vec4 q = clamp(roundEven(arr[g] / wide), vec4(-127.0), vec4(127.0));
+            out_c.v[g * 4u + 0u] = int8_t(int(q.x));
+            out_c.v[g * 4u + 1u] = int8_t(int(q.y));
+            out_c.v[g * 4u + 2u] = int8_t(int(q.z));
+            out_c.v[g * 4u + 3u] = int8_t(int(q.w));
+        }
+    } else {
+        for (uint i = 0u; i < 16u; ++i) {
+            out_c.v[i] = int8_t(0);
+        }
+    }
+    if ((index & 1u) == 0u) {
+        U16(codes_base + scales_offset).v[index >> 1u] = scale_bits;
+    }
+}
+#endif
+
+#if defined(KERNEL_state_dequantize_f32) || defined(KERNEL_state_dequantize_f32_ptrs)
+void state_dequantize_layer(uint64_t codes_base, uint64_t state_base, uint64_t scales_offset, uint index) {
+    uint16_t scale_bits = U16(codes_base + scales_offset).v[index >> 1u];
+    uint64_t code_addr = codes_base + uint64_t(index) * STATE_CODEC_THREAD_VALUES;
+    uint64_t val_addr = state_base + uint64_t(index) * (STATE_CODEC_THREAD_VALUES * 4u);
+    F32x4 out_v = F32x4(val_addr);
+    if ((uint(scale_bits) & 0x7F80u) == 0x7F80u) {
+        float nanv = uintBitsToFloat(0x7FC00000u);
+        for (uint g = 0u; g < 4u; ++g) out_v.v[g] = vec4(nanv);
+        return;
+    }
+    float scale = bf16_value(scale_bits);
+    I8 in_c = I8(code_addr);
+    for (uint g = 0u; g < 4u; ++g) {
+        vec4 c = vec4(
+            float(in_c.v[g * 4u + 0u]),
+            float(in_c.v[g * 4u + 1u]),
+            float(in_c.v[g * 4u + 2u]),
+            float(in_c.v[g * 4u + 3u])
+        );
+        out_v.v[g] = c * scale;
+    }
+}
+#endif
+
+#ifdef KERNEL_state_quantize_f32
+void main() {
+    StateCodecParamsBuf p = StateCodecParamsBuf(arg(2));
+    uint index = thread_position_in_grid.x;
+    uint layer = thread_position_in_grid.y;
+    if (index >= p.threads_per_layer) return;
+    state_quantize_layer(
+        arg(0) + uint64_t(layer) * p.state_layer_bytes,
+        arg(1) + uint64_t(layer) * p.codes_layer_bytes,
+        p.scales_offset,
+        index
+    );
+}
+#endif
+
+#ifdef KERNEL_state_dequantize_f32
+void main() {
+    StateCodecParamsBuf p = StateCodecParamsBuf(arg(2));
+    uint index = thread_position_in_grid.x;
+    uint layer = thread_position_in_grid.y;
+    if (index >= p.threads_per_layer) return;
+    state_dequantize_layer(
+        arg(0) + uint64_t(layer) * p.codes_layer_bytes,
+        arg(1) + uint64_t(layer) * p.state_layer_bytes,
+        p.scales_offset,
+        index
+    );
+}
+#endif
+
+#ifdef KERNEL_state_quantize_f32_ptrs
+void main() {
+    StateCodecParamsBuf p = StateCodecParamsBuf(arg(2));
+    uint index = thread_position_in_grid.x;
+    uint layer = thread_position_in_grid.y;
+    if (index >= p.threads_per_layer) return;
+    uint64_t state_base = U64(arg(0)).v[layer];
+    state_quantize_layer(
+        state_base,
+        arg(1) + uint64_t(layer) * p.codes_layer_bytes,
+        p.scales_offset,
+        index
+    );
+}
+#endif
+
+#ifdef KERNEL_state_dequantize_f32_ptrs
+void main() {
+    StateCodecParamsBuf p = StateCodecParamsBuf(arg(2));
+    uint index = thread_position_in_grid.x;
+    uint layer = thread_position_in_grid.y;
+    if (index >= p.threads_per_layer) return;
+    uint64_t state_base = U64(arg(1)).v[layer];
+    state_dequantize_layer(
+        arg(0) + uint64_t(layer) * p.codes_layer_bytes,
+        state_base,
+        p.scales_offset,
+        index
+    );
+}
+#endif

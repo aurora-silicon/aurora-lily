@@ -47,6 +47,9 @@ pub fn embed(
     m: usize,
     scale: f32,
 ) -> Result<()> {
+    if let Some(ref qw) = table.mlx {
+        return crate::kernels::mlx_f32::embed(ctx, pass, qw, tokens, out, m, scale, 1);
+    }
     check_f32(&[out])?;
     ensure!(tokens.dtype() == DType::U32 && tokens.numel() >= m, "embedding tokens");
     ensure!(out.numel() >= m * table.cols, "embedding output of {}", out.numel());
@@ -677,6 +680,24 @@ pub fn moe_gate_up_q8x(
     used: usize,
     q8: Option<(&Tensor, &Tensor)>,
 ) -> Result<()> {
+    if let Some(ref gu) = gate_up.mlx {
+        return crate::kernels::mlx_f32::moe_gate_up(
+            ctx,
+            pass,
+            gu,
+            gu,
+            ff,
+            x,
+            sel,
+            None,
+            mid,
+            m,
+            used,
+            true,
+            crate::kernels::mlx_f32::MoeAct::GeGlu,
+            0.0,
+        );
+    }
     check_f32(&[x, mid])?;
     ensure!(
         gate_up.rows.is_multiple_of(2 * ff),
@@ -745,6 +766,21 @@ pub fn moe_down(
     m: usize,
     used: usize,
 ) -> Result<()> {
+    if let Some(ref d) = down.mlx {
+        return crate::kernels::mlx_f32::moe_down(
+            ctx,
+            pass,
+            d,
+            hidden,
+            mid,
+            sel,
+            Some(weights),
+            None,
+            out,
+            m,
+            used,
+        );
+    }
     check_f32(&[mid, weights, out])?;
     ensure!(down.rows.is_multiple_of(hidden), "down rows {} of {hidden}", down.rows);
     ensure!(
@@ -908,6 +944,10 @@ pub fn moe_gate_up_xh(
     m: usize,
     used: usize,
 ) -> Result<()> {
+    anyhow::ensure!(
+        gate_up.mlx.is_none(),
+        "gemma4::moe_gate_up_xh: MLX weights require F32 activations; use moe_gate_up"
+    );
     #[cfg(target_os = "linux")]
     let r = moe_gu_iq2_r();
     #[cfg(not(target_os = "linux"))]
@@ -1050,6 +1090,10 @@ pub fn moe_down_xh(
     m: usize,
     used: usize,
 ) -> Result<()> {
+    anyhow::ensure!(
+        down.mlx.is_none(),
+        "gemma4::moe_down_xh: MLX weights require F32 activations; use moe_down"
+    );
     #[cfg(target_os = "linux")]
     let r = moe_down_iq4_r(ctx, m);
     #[cfg(not(target_os = "linux"))]

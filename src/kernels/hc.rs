@@ -9,7 +9,7 @@ use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 use crate::weights::QuantWeights;
 
-const SOURCE: &str = include_str!("metal/hc.metal");
+const SOURCE: &str = "";
 const TG: usize = 256;
 /// Streams the fused read-gate kernels are instantiated for (`HC_MAX_G`).
 const HC_MAX_G: usize = 8;
@@ -223,7 +223,11 @@ pub fn fused_read_supported(
     h: usize,
     groups: usize,
 ) -> bool {
-    let q8 = |w: &QuantWeights| w.bits == 8 && w.group_size.is_multiple_of(16);
+    let q8 = |w: &QuantWeights| {
+        w.mode() == crate::weights::QuantMode::Affine
+            && w.bits == 8
+            && w.group_size.is_multiple_of(16)
+    };
     // The Vulkan kernels' layout (hc.comp) takes less: quant groups of a
     // power of two, a low rank its quads tile and its staging holds.
     #[cfg(target_os = "linux")]

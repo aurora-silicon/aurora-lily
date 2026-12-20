@@ -2,8 +2,6 @@
 //! always runs its entire block, even when the verifier wants fewer rows.
 
 use super::cache::State;
-#[cfg(target_os = "linux")]
-use super::graph::DraftTree;
 use super::graph::Scratch;
 use super::*;
 use crate::dflash2::{DFlash2Config, Proposals, VerifyCost};
@@ -13,6 +11,10 @@ use crate::engine::{DecodeStateApi, Speculation};
 use crate::kernels::sample::{SamplingParams, VerifyBarriers, VerifySampling, samples};
 use crate::kernels::{Pos, dflash2 as df, gemma4, glm53};
 use crate::metal::{MetalContext, PendingPass};
+use crate::spec::accept::{use_spec_sampling, validate_copy_drafts};
+use crate::spec::control::kept_rows;
+#[cfg(target_os = "linux")]
+use crate::spec::tree::{TreePolicy, VerifyBudget, VerifyTree, accept_greedy_tree};
 use anyhow::Context;
 use std::path::Path;
 
@@ -80,10 +82,7 @@ impl Speculation for Glimmer {
         }
     }
     fn set_copy_draft_dists(&self, sc: &mut Scratch, ids: &[u32]) -> Result<()> {
-        ensure!(
-            ids.len() < VERIFY && ids.iter().all(|&id| (id as usize) < VOCAB),
-            "invalid Glimmer copy drafts"
-        );
+        validate_copy_drafts(ids, VERIFY - 1, VOCAB)?;
         sc.sampling.dists.write_point_mass(ids)?;
         sc.sampling.staged = ids.to_vec();
         Ok(())
@@ -135,14 +134,20 @@ impl Speculation for Glimmer {
         ensure!((first as usize) < VOCAB, "invalid Glimmer anchor");
         if self.tree_spec_active(ctx, params) {
             let room = self.context.saturating_sub(s.pos + 1);
-            let budget = self.tree_budget_for(s.pos, room);
-            let depth = self.tree_depth_for(budget, room);
-            if budget >= 2 && depth >= 1 {
-                let min_logp = Self::tree_min_logp(s.pos);
+            let tp = self.tree_budget().params_for(s.pos, room, self.max_drafts());
+            if tp.budget >= 2 && tp.max_depth >= 1 {
                 let p = ctx.begin_concurrent()?;
                 p.set_short();
                 self.encode_assistant_tree_into(
-                    ctx, &p, s, sc, s.pos, first, budget, depth, min_logp,
+                    ctx,
+                    &p,
+                    s,
+                    sc,
+                    s.pos,
+                    first,
+                    tp.budget,
+                    tp.max_depth,
+                    tp.min_logp,
                 )?;
                 p.end()?.commit()?.wait()?;
                 return self.collect_tree(sc);
@@ -167,13 +172,11 @@ impl Speculation for Glimmer {
         };
         if samples(params)
             || s.pending.is_some()
-            || tree.tokens.len() < 2
-            || tree.tokens[0] != pending
-            || s.pos + tree.tokens.len() > self.context
+            || !tree.validate_for_verify(pending, s.pos, self.context)
         {
             return Ok(None);
         }
-        let m = tree.tokens.len();
+        let m = tree.len();
         let pos0 = s.pos;
         s.ensure_capacity(ctx, pos0 + m)?;
         let p = ctx.begin_concurrent()?;
@@ -195,42 +198,33 @@ impl Speculation for Glimmer {
         let draws = sc.draws.view(0, &[m])?.to_u32()?;
 
         // Walk the greedy accepted path starting at root node 0 (`pending`).
-        let mut cur = 0usize;
-        let mut path_nodes = Vec::with_capacity(m);
-        path_nodes.push(0u32);
-        let mut out_tokens = Vec::with_capacity(m);
-        loop {
-            let pred = draws[cur];
-            out_tokens.push(pred);
-            if let Some(child) = (1..m).find(|&c| {
-                tree.parents[c] as usize == cur && tree.tokens[c] == pred
-            }) {
-                path_nodes.push(child as u32);
-                cur = child;
-            } else {
-                break;
-            }
-        }
-        let keep_len = path_nodes.len();
-        let confirmed = keep_len - 1;
-        let bonus = *out_tokens.last().expect("at least one draw");
+        let accept = accept_greedy_tree(&tree, &draws)?;
+        let keep_len = accept.path_nodes.len();
+        let confirmed = accept.confirmed;
+        let bonus = accept.bonus;
         let new_pos = pos0 + keep_len;
 
         // Compact accepted KV + DFlash-2 aux slots and immediately queue the next
         // tree draft asynchronously behind the compaction in one command buffer.
         let p2 = ctx.begin_concurrent()?;
         p2.set_short();
-        self.compact_tree_state(ctx, &p2, s, sc, pos0, &path_nodes)?;
+        self.compact_tree_state(ctx, &p2, s, sc, pos0, &accept.path_nodes)?;
         let room = self.context.saturating_sub(new_pos + 1);
         let queued = if next > 0 && room >= 1 && (bonus as usize) < VOCAB {
-            let budget = self.tree_budget_for(new_pos, room);
-            let depth = self.tree_depth_for(budget, room);
-            if budget >= 2 && depth >= 1 {
-                let min_logp = Self::tree_min_logp(new_pos);
+            let tp = self.tree_budget().params_for(new_pos, room, self.max_drafts());
+            if tp.budget >= 2 && tp.max_depth >= 1 {
                 self.encode_assistant_tree_into(
-                    ctx, &p2, s, sc, new_pos, bonus, budget, depth, min_logp,
+                    ctx,
+                    &p2,
+                    s,
+                    sc,
+                    new_pos,
+                    bonus,
+                    tp.budget,
+                    tp.max_depth,
+                    tp.min_logp,
                 )?;
-                budget - 1
+                tp.budget - 1
             } else {
                 0
             }
@@ -240,7 +234,7 @@ impl Speculation for Glimmer {
         let done = p2.end()?.commit()?;
         s.pending = Some(Verification {
             pos: pos0,
-            draws: out_tokens.clone(),
+            draws: accept.out_tokens.clone(),
             next,
             params: *params,
             step,
@@ -249,7 +243,7 @@ impl Speculation for Glimmer {
             resume_tree: false,
         });
         s.pos = new_pos;
-        Ok(Some((TreeOutcome { tokens: out_tokens, verified: m - 1 }, done)))
+        Ok(Some((accept.into_outcome(m), done)))
     }
     fn verify<'a>(
         &self,
@@ -275,9 +269,8 @@ impl Speculation for Glimmer {
         let ids: Vec<_> =
             std::iter::once(pending).chain(drafts.iter().copied()).collect();
         sc.stage(&ids)?;
-        let use_spec = samples(params)
-            && !drafts.is_empty()
-            && sc.sampling.staged.starts_with(drafts);
+        let use_spec =
+            use_spec_sampling(samples(params), drafts, &[], &sc.sampling.staged);
         sc.sampling.staged.clear();
         #[cfg(target_os = "linux")]
         let resume_tree = sc.tree.host.take().is_some();
@@ -353,7 +346,7 @@ impl Speculation for Glimmer {
     ) -> Result<Vec<u32>> {
         draft.wait()?;
         let v = s.pending.take().context("no Glimmer verification in flight")?;
-        let kept = crate::spec_control::kept_rows(accepted, v.draws.len())?;
+        let kept = kept_rows(accepted, v.draws.len())?;
         s.pos = v.pos + kept;
         if v.params.uses_penalties() {
             sc.sampling.sampler.uncount_rejected(&v.draws, kept);
@@ -409,67 +402,23 @@ impl Speculation for Glimmer {
 
 impl Glimmer {
     #[cfg(target_os = "linux")]
+    fn tree_policy() -> TreePolicy {
+        static POLICY: std::sync::OnceLock<TreePolicy> = std::sync::OnceLock::new();
+        *POLICY.get_or_init(|| TreePolicy::glimmer_from_env(VERIFY))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tree_budget(&self) -> VerifyBudget {
+        VerifyBudget::from_policy(VERIFY, Self::tree_policy())
+    }
+
+    #[cfg(target_os = "linux")]
     fn tree_spec_active(&self, ctx: &MetalContext, params: &SamplingParams) -> bool {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *ENABLED.get_or_init(|| {
-            std::env::var_os("LILY_GLIMMER_TREE").is_none_or(|v| v != "0")
-        });
-        enabled
+        Self::tree_policy().enabled
             && self.draft.is_some()
             && !samples(params)
             && ctx.matrix_units()
             && ctx.max_workgroup_invocations() >= 256
-    }
-
-    #[cfg(target_os = "linux")]
-    fn tree_budget_for(&self, pos: usize, room: usize) -> usize {
-        static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-        let base = (*OVERRIDE.get_or_init(|| {
-            std::env::var("LILY_GLIMMER_TREE_BUDGET")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .map(|v| v.clamp(2, VERIFY))
-        }))
-        .unwrap_or_else(|| {
-            if pos < 65_536 {
-                16
-            } else if pos < 196_608 {
-                12
-            } else if pos < 393_216 {
-                8
-            } else {
-                6
-            }
-        });
-        base.min(room.saturating_add(1)).min(VERIFY)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn tree_depth_for(&self, budget: usize, room: usize) -> usize {
-        static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-        let base = (*OVERRIDE.get_or_init(|| {
-            std::env::var("LILY_GLIMMER_TREE_DEPTH")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .map(|v| v.clamp(1, VERIFY - 1))
-        }))
-        .unwrap_or(12);
-        base.min(self.max_drafts()).min(room).min(budget.saturating_sub(1))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn tree_min_logp(pos: usize) -> f32 {
-        static OVERRIDE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-        if let Some(v) = *OVERRIDE.get_or_init(|| {
-            std::env::var("LILY_GLIMMER_TREE_MIN_PROB")
-                .ok()
-                .and_then(|s| s.parse::<f32>().ok())
-                .filter(|&v| v > 0.0 && v < 1.0)
-                .map(f32::ln)
-        }) {
-            return v;
-        }
-        if pos < 65_536 { 0.005f32.ln() } else { 0.02f32.ln() }
     }
 
     #[cfg(target_os = "linux")]
@@ -491,9 +440,7 @@ impl Glimmer {
         let ds = sc.draft.as_ref().context("missing assistant scratch")?;
         let mut ids = [d.config.mask_token_id; VERIFY];
         ids[0] = anchor;
-        ds.block_ids
-            .view(0, &[VERIFY])?
-            .write_bytes(bytemuck::cast_slice(&ids))?;
+        ds.block_ids.view(0, &[VERIFY])?.write_bytes(bytemuck::cast_slice(&ids))?;
         gemma4::embed(ctx, p, &self.embed, &ds.block_ids, &sc.x, VERIFY, 1.)?;
         p.memory_barrier()?;
         glm53::to_bf16(ctx, p, &sc.x, &ds.x, VERIFY * H)?;
@@ -548,15 +495,11 @@ impl Glimmer {
         }
         let tokens = sc.tree.tokens.view(0, &[tree_len])?.to_u32()?;
         let parents = sc.tree.parents.view(0, &[tree_len])?.to_u32()?;
+        let tree = VerifyTree::from_tokens_parents(tokens, parents)?;
         // Expose the primary top-1 chain from root so CopyDrafter only overrides
         // the tree on genuinely longer verbatim streaks; `verify_tree` uses `sc.tree.host`.
-        let mut primary = Vec::new();
-        let mut cur = 0usize;
-        while let Some(child) = (1..tree_len).find(|&c| parents[c] as usize == cur) {
-            primary.push(tokens[child]);
-            cur = child;
-        }
-        sc.tree.host = Some(DraftTree { tokens, parents });
+        let primary = tree.primary_chain();
+        sc.tree.host = Some(tree);
         Ok(primary)
     }
 
@@ -588,9 +531,7 @@ impl Glimmer {
         let base = if let Some(token) = first {
             let mut ids = [d.config.mask_token_id; VERIFY];
             ids[0] = token;
-            ds.block_ids
-                .view(0, &[VERIFY])?
-                .write_bytes(bytemuck::cast_slice(&ids))?;
+            ds.block_ids.view(0, &[VERIFY])?.write_bytes(bytemuck::cast_slice(&ids))?;
             Pos::host(s.pos)
         } else {
             let draws = sc.draws.view(0, &[rows])?;
@@ -765,14 +706,8 @@ impl Glimmer {
         glm53::to_bf16(ctx, &p, &sc.x, &ds.x, total_block_rows * H)?;
         p.memory_barrier()?;
 
-        let all_norm = d.encode_draft_block_body_batch(
-            ctx,
-            &p,
-            &state_pos,
-            ds,
-            0,
-            &sc.dequant,
-        )?;
+        let all_norm =
+            d.encode_draft_block_body_batch(ctx, &p, &state_pos, ds, 0, &sc.dequant)?;
 
         // Gather each active session's prediction rows into contiguous F32 `sc.x`.
         let mut pred_offs = Vec::with_capacity(batch);

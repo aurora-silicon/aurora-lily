@@ -9,13 +9,13 @@ use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 use crate::weights::QuantWeights;
 
-const SOURCE: &str = include_str!("metal/ple.metal");
+const SOURCE: &str = "";
 const TG: usize = 256;
 /// Largest conv context `(kernel - 1) * dilation` the register window holds.
 pub const PLE_MAX_CONTEXT: usize = 16;
 
-/// `out[m, j*K..]` = dequantized table row `ids[m, j]` (Q4 or Q8 affine, any
-/// group size dividing the row width).
+/// `out[m, j*K..]` = dequantized table row `ids[m, j]` (affine `bits ∈ {2, 3, 4, 5, 6, 8}`,
+/// any group size dividing the row width).
 pub fn ple_gather_quant(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -25,19 +25,6 @@ pub fn ple_gather_quant(
     out: &Tensor,
 ) -> Result<()> {
     let k = table.in_features();
-    let per_word = match table.bits {
-        4 => 8,
-        8 => 4,
-        other => anyhow::bail!("n-gram table gather supports 4 or 8 bits, got {other}"),
-    };
-    ensure!(
-        k.is_multiple_of(per_word)
-            && k.is_multiple_of(table.group_size)
-            && table.group_size.is_multiple_of(per_word),
-        "row width {k} / group {} not word-packable for {}-bit gather",
-        table.group_size,
-        table.bits
-    );
     ensure!(
         ids.dtype() == DType::U32 && ids.numel().is_multiple_of(heads),
         "ids must be U32 [M, heads]"
@@ -47,22 +34,73 @@ pub fn ple_gather_quant(
         out.numel() == m * heads * k && out.dtype() == DType::BF16,
         "out must be BF16 [M, heads*K]"
     );
-    let fn_name =
-        if table.bits == 4 { "ple_gather_q4_bf16" } else { "ple_gather_q8_bf16" };
-    let words = k / per_word;
-    let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &pipeline,
-        &[
-            table.codes.binding(),
-            table.scales.binding(),
-            table.biases.binding(),
-            ids.binding(),
-            out.binding(),
-        ],
-        &[&u32_bytes(k), &u32_bytes(table.group_size), &u32_bytes(heads)],
-        Grid::Threads { grid: (words, heads, m), threadgroup: (words.min(TG), 1, 1) },
-    )
+    ensure!(
+        matches!(table.bits, 2 | 3 | 4 | 5 | 6 | 8),
+        "n-gram table gather supports 2/3/4/5/6/8 bits, got {}",
+        table.bits
+    );
+    ensure!(
+        k > 0
+            && (k * table.bits).is_multiple_of(32)
+            && k.is_multiple_of(table.group_size),
+        "row width {k} / group {} not valid for {}-bit gather",
+        table.group_size,
+        table.bits
+    );
+    match table.bits {
+        4 | 8 => {
+            let per_word = 32 / table.bits;
+            ensure!(
+                k.is_multiple_of(per_word) && table.group_size.is_multiple_of(per_word),
+                "row width {k} / group {} not word-packable for {}-bit gather",
+                table.group_size,
+                table.bits
+            );
+            let fn_name = if table.bits == 4 {
+                "ple_gather_q4_bf16"
+            } else {
+                "ple_gather_q8_bf16"
+            };
+            let words = k / per_word;
+            let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
+            pass.dispatch_at(
+                &pipeline,
+                &[
+                    table.codes.binding(),
+                    table.scales.binding(),
+                    table.biases.binding(),
+                    ids.binding(),
+                    out.binding(),
+                ],
+                &[&u32_bytes(k), &u32_bytes(table.group_size), &u32_bytes(heads)],
+                Grid::Threads {
+                    grid: (words, heads, m),
+                    threadgroup: (words.min(TG), 1, 1),
+                },
+            )
+        }
+        bits => {
+            let pipeline =
+                ctx.pipeline("ple_gather_qbits_bf16", SOURCE, MslVersion::V3_1)?;
+            pass.dispatch_at(
+                &pipeline,
+                &[
+                    table.codes.binding(),
+                    table.scales.binding(),
+                    table.biases.binding(),
+                    ids.binding(),
+                    out.binding(),
+                ],
+                &[
+                    &u32_bytes(k),
+                    &u32_bytes(table.group_size),
+                    &u32_bytes(heads),
+                    &u32_bytes(bits),
+                ],
+                Grid::Threads { grid: (k, heads, m), threadgroup: (k.min(TG), 1, 1) },
+            )
+        }
+    }
 }
 
 /// `out[m, j*K..]` = dequantized table row `ids[m, j]` (Q4, any group size

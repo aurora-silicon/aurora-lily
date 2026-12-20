@@ -1,48 +1,36 @@
 //! Lily: Lightweight Local Inference.
 //!
-//! A Metal (Apple Silicon) LLM inference engine built on the `objc2` bindings.
-//! Kernels are compiled from MSL source at runtime, so building or running
-//! this crate needs no offline `.metal` -> `.metallib` step (which would
-//! require a non-hermetic Xcode Metal toolchain that Bazel does not model).
+//! A Vulkan (Borealis / Aurora Linux on Apple Silicon) LLM inference engine.
+//! Compute shaders (`src/kernels/vulkan/*.comp`) are compiled from GLSL to
+//! SPIR-V at build time by `build.rs` using `glslc`.
 
 mod registry;
 
 pub mod activity;
-/// Linux: Apple Neural Engine (`accel/ane`) client for zero-copy Borealis interop.
-#[cfg(target_os = "linux")]
+/// Apple Neural Engine (`accel/ane`) client for zero-copy Borealis interop.
 pub mod ane;
-/// Linux: ANE-accelerated dense prefill and vision projections on non-matrix-unit GPUs.
-#[cfg(target_os = "linux")]
+/// ANE-accelerated dense prefill and vision projections on non-matrix-unit GPUs.
 pub mod ane_ffn;
-/// Linux: pure-Rust H16/H17 dense linear (`conv1x1`) HWX compiler.
-#[cfg(target_os = "linux")]
+/// Pure-Rust H16/H17 dense linear (`conv1x1`) HWX compiler.
 pub mod ane_hwx;
 pub mod chat;
 pub mod config;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod engine;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod experts;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod generate;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod instance;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod kernels;
-#[cfg(target_os = "macos")]
-pub mod metal;
-/// Linux: the Vulkan backend under the Metal backend's name and API.
-#[cfg(target_os = "linux")]
+/// The Vulkan (Borealis) backend, mounted under the legacy `crate::metal`
+/// module name and API so model/kernel callers stay uniform.
 #[path = "vulkan.rs"]
 pub mod metal;
 
-/// Process-entry Vulkan environment setup: on Linux/Borealis, default
+/// Process-entry Vulkan environment setup: default
 /// `hk_host_memory_read_only=true` when unset so `new_buffer_mapped` imports
 /// read-only GGUF file mappings zero-copy (`VK_EXT_external_memory_host`)
 /// instead of copying every chunk into anonymous GPU memory. Must be called
 /// before spawning threads or creating a Vulkan instance.
 pub fn init_vulkan_env() {
-    #[cfg(target_os = "linux")]
     if std::env::var_os("hk_host_memory_read_only").is_none() {
         // SAFETY: called at process entry before any threads are spawned.
         unsafe { std::env::set_var("hk_host_memory_read_only", "true") };
@@ -114,59 +102,40 @@ pub mod ablate {
         mask & (1 << group as u32) != 0
     }
 }
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod deepseek4;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod dflash2;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod embeddinggemma2;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod gemma4;
 pub mod gguf;
 pub mod gguf_tables;
-#[cfg(target_os = "linux")]
 pub mod glimmer;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod glm53;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod graph_ir;
 pub mod inkling2;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod mistral5;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod mistral_embed;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod moe_ffn;
 pub mod npy;
-/// Linux: what macOS's quality-of-service classes become.
-#[cfg(target_os = "linux")]
+/// Thread CPU and I/O priority lowering via `setpriority` and `ioprio_set`.
 pub mod priority;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod qwen36;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod qwen4exp;
 pub mod refops;
 pub mod safetensors;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod serve;
 pub mod sha256;
+pub mod spec;
 pub mod spec_control;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod stats;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod tensor;
 pub mod thinking;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod tokenizer;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod weights;
 
-#[cfg(all(any(target_os = "macos", target_os = "linux"), test))]
+#[cfg(test)]
 #[path = "../tests/support/cpu_ref.rs"]
 pub mod cpu_ref;
 
 #[cfg(test)]
 #[path = "../tests/support/fixtures.rs"]
 mod fixtures;
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-use anyhow::bail;

@@ -80,71 +80,75 @@ pub fn check_tokens(tokens: &[u32], vocab: usize) -> Result<()> {
     Ok(())
 }
 
-struct MoeLayerW {
-    post_ffw_norm_1: Tensor,
-    router: QWeight,
+pub(super) struct MoeLayerW {
+    pub(super) post_ffw_norm_1: Tensor,
+    pub(super) router: QWeight,
     /// `ffn_gate_inp.scale / sqrt(hidden)`: the router input's norm weight.
-    router_w: Tensor,
-    pre_ffw_norm_2: Tensor,
-    gate_up_exps: QWeight,
-    down_exps: QWeight,
+    pub(super) router_w: Tensor,
+    pub(super) pre_ffw_norm_2: Tensor,
+    pub(super) gate_up_exps: QWeight,
+    pub(super) down_exps: QWeight,
     /// Expert-cache slot table (`U32 [n_expert]`) when streaming experts from
     /// SSD (`None` when all experts are resident in GPU memory).
-    slot_of: Option<Tensor>,
+    pub(super) slot_of: Option<Tensor>,
     /// Number of expert slots present in `gate_up_exps` / `down_exps`
     /// (`cfg.n_expert` when resident, bucket `n_slots` when streaming).
-    n_slots: usize,
-    down_scale: Tensor,
-    post_ffw_norm_2: Tensor,
+    pub(super) n_slots: usize,
+    pub(super) down_scale: Tensor,
+    pub(super) post_ffw_norm_2: Tensor,
 }
 
-struct PleLayerW {
-    inp_gate: QWeight,
-    proj: QWeight,
-    post_norm: Tensor,
+pub(super) struct PleLayerW {
+    pub(super) inp_gate: QWeight,
+    pub(super) proj: QWeight,
+    pub(super) post_norm: Tensor,
 }
 
-struct PleGlobalW {
-    tok_embd: QWeight,
-    model_proj: QWeight,
-    proj_norm: Tensor,
+pub(super) struct PleGlobalW {
+    pub(super) tok_embd: QWeight,
+    pub(super) model_proj: QWeight,
+    pub(super) proj_norm: Tensor,
 }
 
 pub(super) struct LayerW {
-    attn_norm: Tensor,
+    pub(super) attn_norm: Tensor,
     pub(super) q: QWeight,
     /// None when `!cfg.has_kv(il)` (shared KV layer).
     pub(super) k: Option<QWeight>,
     /// None when V is the K projection (`attention_k_eq_v`) or shared KV layer.
     pub(super) v: Option<QWeight>,
     pub(super) o: QWeight,
-    q_norm: Tensor,
+    pub(super) q_norm: Tensor,
     /// None when `!cfg.has_kv(il)`.
-    k_norm: Option<Tensor>,
-    post_attn_norm: Tensor,
-    ffn_norm: Tensor,
+    pub(super) k_norm: Option<Tensor>,
+    pub(super) post_attn_norm: Tensor,
+    pub(super) ffn_norm: Tensor,
     pub(super) gate: QWeight,
     pub(super) up: QWeight,
     pub(super) down: QWeight,
-    moe: Option<MoeLayerW>,
-    post_ffw_norm: Tensor,
-    ple: Option<PleLayerW>,
-    out_scale: Tensor,
+    pub(super) moe: Option<MoeLayerW>,
+    pub(super) post_ffw_norm: Tensor,
+    pub(super) ple: Option<PleLayerW>,
+    pub(super) out_scale: Tensor,
 }
 
 /// The model's weights on the GPU.
 pub struct Gemma4Model {
     pub cfg: Config,
     pub(super) checkpoint_id: String,
-    pub gguf: Gguf,
-    mapped: Mapped,
+    pub gguf: Option<Gguf>,
+    pub(super) mapped: Option<Mapped>,
+    pub(super) mlx_buffers: Vec<Buffer>,
+    pub(super) stop_ids: Vec<u32>,
     pub(super) layers: Vec<LayerW>,
-    /// The token embedding, also the LM head (tied).
-    embed: QWeight,
+    /// The token embedding, also the LM head when tied.
+    pub(super) embed: QWeight,
+    /// Optional untied LM head (MLX checkpoints with `tie_word_embeddings: false`).
+    pub(super) lm_head: Option<QWeight>,
     /// Per-layer embedding global weights (E4B / E2B).
-    ple: Option<PleGlobalW>,
-    output_norm: Tensor,
-    rope_freqs: Tensor,
+    pub(super) ple: Option<PleGlobalW>,
+    pub(super) output_norm: Tensor,
+    pub(super) rope_freqs: Tensor,
     /// The draft model (`--mtp-drafts`), when one was found and loaded.
     pub draft: Option<super::draft::Gemma4Draft>,
     /// Multimodal projector (`gemma4v` vision and/or `gemma4a` audio tower),
@@ -170,14 +174,14 @@ pub struct Gemma4Model {
     /// Q5_K attention and dense weights (UD-IQ2_M), not on a G16 GPU:
     /// steps of up to MAX_ROWS rows run their projections over int8
     /// activations, which the kernels before them write.
-    q8x: bool,
+    pub(super) q8x: bool,
     /// Q5_K routed experts' gate/up (UD-Q5_K_M), not on a G16 GPU: steps of
     /// up to MAX_ROWS rows run them over the int8 form of their input, which
     /// the residual's norms write.
-    q8x_experts: bool,
+    pub(super) q8x_experts: bool,
     /// Not a G16 GPU: steps of up to MAX_ROWS rows run a layer's IQ2_XXS
     /// expert gate/up and IQ4_NL down (UD-IQ2_M) over f16 activations.
-    xh_experts: bool,
+    pub(super) xh_experts: bool,
     /// The longest context served: the file's, the server's limit, or what
     /// fits the memory limit ([`Gemma4Model::fit_context`]).
     pub context_cap: usize,
@@ -196,7 +200,8 @@ pub struct Gemma4Model {
 /// Returns true for routed expert weight tensors that can be streamed from SSD
 /// through an [`crate::experts::expert_cache::ExpertCache`].
 pub(crate) fn is_routed_expert_tensor(name: &str) -> bool {
-    name.ends_with(".ffn_gate_up_exps.weight") || name.ends_with(".ffn_down_exps.weight")
+    name.ends_with(".ffn_gate_up_exps.weight")
+        || name.ends_with(".ffn_down_exps.weight")
 }
 
 impl Gemma4Model {
@@ -245,6 +250,9 @@ impl Gemma4Model {
         path: &Path,
         lock: impl FnOnce() -> Result<()>,
     ) -> Result<Self> {
+        if path.is_dir() {
+            return super::mlx::load_model(ctx, path, lock);
+        }
         Self::load_locked_with_mapped(ctx, path, lock, false)
     }
 
@@ -272,17 +280,19 @@ impl Gemma4Model {
         let ones_scale = Tensor::from_f32(ctx, &[1.0], &[1])?;
         // Placeholder tiny 1-byte tensor used only when `skip_routed_experts` is
         // true; replaced with the ExpertCache slab views before any pass runs.
-        let placeholder_q = |ty: crate::gguf::GgmlType, cols: usize| -> Result<QWeight> {
-            let t = Tensor::zeros(ctx, &[1], DType::I8)?;
-            Ok(QWeight {
-                t,
-                ty,
-                cols,
-                rows: 0,
-                row_bytes: 0,
-                layout: crate::kernels::glm53::QWeightLayout::RowMajor,
-            })
-        };
+        let placeholder_q =
+            |ty: crate::gguf::GgmlType, cols: usize| -> Result<QWeight> {
+                let t = Tensor::zeros(ctx, &[1], DType::I8)?;
+                Ok(QWeight {
+                    t,
+                    ty,
+                    cols,
+                    rows: 0,
+                    row_bytes: 0,
+                    layout: crate::kernels::glm53::QWeightLayout::RowMajor,
+                    mlx: None,
+                })
+            };
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
             let n = |s: &str| format!("blk.{il}.{s}");
@@ -376,12 +386,14 @@ impl Gemma4Model {
         // The int8 activation fast path is wired for the MoE graph's fused norms.
         let q8x = cfg.is_moe()
             && !ctx.g16()
-            && layers.first().is_some_and(|l| l.q.ty == crate::gguf::GgmlType::Q5K);
+            && layers.first().is_some_and(|l| {
+                l.q.mlx.is_none() && l.q.ty == crate::gguf::GgmlType::Q5K
+            });
         let q8x_experts = !ctx.g16()
-            && layers
-                .first()
-                .and_then(|l| l.moe.as_ref())
-                .is_some_and(|m| m.gate_up_exps.ty == crate::gguf::GgmlType::Q5K);
+            && layers.first().and_then(|l| l.moe.as_ref()).is_some_and(|m| {
+                m.gate_up_exps.mlx.is_none()
+                    && m.gate_up_exps.ty == crate::gguf::GgmlType::Q5K
+            });
         let embed = mapped.q("token_embd.weight")?;
         let ple = if cfg.has_ple() {
             Some(PleGlobalW {
@@ -400,12 +412,17 @@ impl Gemma4Model {
         #[cfg(target_os = "linux")]
         let checkpoint_id =
             format!("{checkpoint_id}-mu{}-m8{}", ctx.matrix_units(), ctx.matrix8_f16());
+        let stop_ids =
+            super::tokenizer::stop_ids(&gguf).unwrap_or_else(|_| vec![cfg.eos]);
         Ok(Self {
             checkpoint_id,
-            gguf,
-            mapped,
+            gguf: Some(gguf),
+            mapped: Some(mapped),
+            mlx_buffers: Vec::new(),
+            stop_ids,
             layers,
             embed,
+            lm_head: None,
             ple,
             output_norm,
             rope_freqs,
@@ -470,7 +487,9 @@ impl Gemma4Model {
     }
 
     /// Loaded vision tower hyperparameters, if any.
-    pub fn vision_config(&self) -> Option<&crate::embeddinggemma2::mmproj::VisionConfig> {
+    pub fn vision_config(
+        &self,
+    ) -> Option<&crate::embeddinggemma2::mmproj::VisionConfig> {
         self.mmproj.as_ref().and_then(|m| m.cfg.vision.as_ref())
     }
 
@@ -488,9 +507,13 @@ impl Gemma4Model {
         }
     }
 
-    /// The buffers holding the mapped file (and any loaded `mmproj` weights).
+    /// The buffers holding the mapped file or MLX weights (and any loaded
+    /// `mmproj` weights).
     pub fn weight_buffers(&self) -> Vec<Buffer> {
-        let mut out = self.mapped.buffers();
+        let mut out = match &self.mapped {
+            Some(m) => m.buffers(),
+            None => self.mlx_buffers.clone(),
+        };
         if let Some(mm) = &self.mmproj {
             out.extend(mm.weight_buffers());
         }
@@ -1355,7 +1378,9 @@ impl Gemma4Model {
         logits: Logits,
         layers: std::ops::Range<usize>,
     ) -> Result<()> {
-        self.encode_layers_ext(ctx, pass, st, sc, tokens, None, None, m, logits, layers, 0)
+        self.encode_layers_ext(
+            ctx, pass, st, sc, tokens, None, None, m, logits, layers, 0,
+        )
     }
 
     /// Extended [`Self::encode_layers`] supporting multimodal soft-token scatter,
@@ -1425,13 +1450,7 @@ impl Gemma4Model {
             {
                 pass.memory_barrier()?;
                 g4::scatter_soft(
-                    ctx,
-                    pass,
-                    soft_f32,
-                    dst_rows,
-                    &sc.x,
-                    cfg.hidden,
-                    n_soft,
+                    ctx, pass, soft_f32, dst_rows, &sc.x, cfg.hidden, n_soft,
                 )?;
             }
             pass.memory_barrier()?;
@@ -1439,7 +1458,14 @@ impl Gemma4Model {
                 let pt = ple_tokens.unwrap_or(tokens);
                 let tok_scale = (cfg.ple_dim as f32).sqrt() / std::f32::consts::SQRT_2;
                 g4::embed(ctx, pass, &ple_w.tok_embd, pt, &ple_sc.tok, m, tok_scale)?;
-                self.proj(ctx, pass, sc, &[(&ple_w.model_proj, &ple_sc.proj)], &sc.x, m)?;
+                self.proj(
+                    ctx,
+                    pass,
+                    sc,
+                    &[(&ple_w.model_proj, &ple_sc.proj)],
+                    &sc.x,
+                    m,
+                )?;
                 pass.memory_barrier()?;
                 g4::ple_combine(
                     ctx,
@@ -1515,7 +1541,9 @@ impl Gemma4Model {
         let xh = self.xh_experts
             && m <= sc.verify_rows
             && l.moe.as_ref().is_some_and(|mw| {
-                mw.gate_up_exps.ty == crate::gguf::GgmlType::Iq2Xxs
+                mw.gate_up_exps.mlx.is_none()
+                    && mw.down_exps.mlx.is_none()
+                    && mw.gate_up_exps.ty == crate::gguf::GgmlType::Iq2Xxs
                     && mw.down_exps.ty == crate::gguf::GgmlType::Iq4Nl
             });
         let pre = q8.is_some();
@@ -1764,7 +1792,9 @@ impl Gemma4Model {
             if let Some((link, seq)) = cached_seq {
                 pass.wait_event(&link.ready, seq)?;
             }
-            if m > sc.verify_rows {
+            let is_mlx_moe =
+                mw.gate_up_exps.mlx.is_some() || mw.down_exps.mlx.is_some();
+            if m > sc.verify_rows && !is_mlx_moe {
                 // A prompt run: grouped by expert on the matrix units (or SGEMM).
                 let slot_arg = mw.slot_of.as_ref().map(|t| (t, mw.n_slots));
                 g4::moe_grouped_slotted(
@@ -1783,6 +1813,51 @@ impl Gemma4Model {
                     cfg.n_expert_used,
                     cfg.n_expert,
                 )?;
+            } else if is_mlx_moe {
+                // Native MLX F32 MoE path: chunk into `sc.verify_rows` so
+                // `ms.emid` stays bounded across prefill, verify, and decode.
+                ensure!(
+                    mw.slot_of.is_none(),
+                    "MLX MoE does not support GGUF expert cache slots"
+                );
+                for (r0, nr) in row_chunks(m, sc.verify_rows) {
+                    let n2 = sc.n2.view(r0 * h, &[nr * h])?;
+                    let sel = ms
+                        .sel
+                        .view(r0 * cfg.n_expert_used, &[nr * cfg.n_expert_used])?;
+                    let rw = ms
+                        .rw
+                        .view(r0 * cfg.n_expert_used, &[nr * cfg.n_expert_used])?;
+                    let m2 = sc.m2.view(r0 * h, &[nr * h])?;
+                    g4::moe_gate_up_q8x(
+                        ctx,
+                        pass,
+                        &mw.gate_up_exps,
+                        cfg.ff_expert,
+                        &n2,
+                        &sel,
+                        &ms.emid,
+                        nr,
+                        cfg.n_expert_used,
+                        None,
+                    )?;
+                    pass.memory_barrier()?;
+                    g4::moe_down(
+                        ctx,
+                        pass,
+                        &mw.down_exps,
+                        h,
+                        &ms.emid,
+                        &sel,
+                        &rw,
+                        &m2,
+                        nr,
+                        cfg.n_expert_used,
+                    )?;
+                    if r0 + nr < m {
+                        pass.memory_barrier()?;
+                    }
+                }
             } else {
                 let sel_eff = if let Some(slot_of) = &mw.slot_of {
                     crate::kernels::moe::moe_remap_slots(
@@ -2003,13 +2078,7 @@ impl Gemma4Model {
         {
             pass.memory_barrier()?;
             g4::scatter_soft(
-                ctx,
-                &pass,
-                soft_f32,
-                dst_rows,
-                &sc.x,
-                cfg.hidden,
-                n_soft,
+                ctx, &pass, soft_f32, dst_rows, &sc.x, cfg.hidden, n_soft,
             )?;
         }
         pass.memory_barrier()?;
@@ -2063,7 +2132,13 @@ impl Gemma4Model {
                 ring.push(pass.commit()?)?;
                 pass = begin_pass(ctx)?;
             } else {
-                g4::copy(ctx, &pass, &sc.h_row(m - 1, cfg.hidden)?, &st.h_last, cfg.hidden)?;
+                g4::copy(
+                    ctx,
+                    &pass,
+                    &sc.h_row(m - 1, cfg.hidden)?,
+                    &st.h_last,
+                    cfg.hidden,
+                )?;
                 self.encode_head(ctx, &pass, sc, m, logits)?;
                 tail(&pass)?;
                 ring.push(pass.commit()?)?;
@@ -2203,8 +2278,11 @@ impl Gemma4Model {
                 let q_all = sc.q.view(0, &[m * qw])?;
                 let qo_all = sc.qo.view(0, &[m * qw])?;
                 let k_all = sc.kv.view(0, &[m * kw])?;
-                let v_all =
-                    if l.v.is_some() { sc.vraw.view(0, &[m * kw])? } else { k_all.clone() };
+                let v_all = if l.v.is_some() {
+                    sc.vraw.view(0, &[m * kw])?
+                } else {
+                    k_all.clone()
+                };
                 g4::qkv(
                     ctx,
                     &pass,
@@ -2462,7 +2540,8 @@ impl Gemma4Model {
                     ring.push(pass.commit()?)?;
                     pass = begin_pass(ctx)?;
                     pass = ane.run_dense_ffn_tail(
-                        ctx, pass, ring, begin_pass, il, &sc.n1, &sc.m1, first_cm, total_m,
+                        ctx, pass, ring, begin_pass, il, &sc.n1, &sc.m1, first_cm,
+                        total_m,
                     )?;
                 }
             } else {
@@ -2647,11 +2726,12 @@ impl Gemma4Model {
         }
         let (first, rows) = if logits == Logits::All { (0, m) } else { (m - 1, 1) };
         // The last layer's FFN end left rmsnorm(x) output_norm in sc.h.
-        let chunk = k::gemv_max_rows(self.embed.ty);
+        let head = self.lm_head.as_ref().unwrap_or(&self.embed);
+        let chunk = k::gemv_max_rows(head.ty);
         for (c0, n) in row_chunks(rows, chunk) {
             let hn = sc.h.view((first + c0) * cfg.hidden, &[n * cfg.hidden])?;
             let lo = sc.logits.view(c0 * cfg.vocab, &[n * cfg.vocab])?;
-            k::gemv(ctx, pass, &self.embed, &hn, &lo, n)?;
+            k::gemv(ctx, pass, head, &hn, &lo, n)?;
         }
         pass.memory_barrier()?;
         if cfg.softcap > 0.0 {
@@ -2676,10 +2756,8 @@ impl Gemma4Model {
             .mmproj
             .as_ref()
             .context("vision input provided, but no mmproj is loaded")?;
-        let tower = mm
-            .vision
-            .as_ref()
-            .context("loaded mmproj has no vision encoder")?;
+        let tower =
+            mm.vision.as_ref().context("loaded mmproj has no vision encoder")?;
         let v_sc = match &mut sc.vision {
             Some(s) => s,
             None => sc.vision.insert(tower.new_scratch(
@@ -2706,10 +2784,7 @@ impl Gemma4Model {
             .mmproj
             .as_ref()
             .context("audio input provided, but no mmproj is loaded")?;
-        let tower = mm
-            .audio
-            .as_ref()
-            .context("loaded mmproj has no audio encoder")?;
+        let tower = mm.audio.as_ref().context("loaded mmproj has no audio encoder")?;
         let a_sc = match &mut sc.audio {
             Some(s) => s,
             None => sc.audio.insert(tower.new_scratch(
@@ -2807,7 +2882,10 @@ impl Gemma4Model {
             }
             let cur = pos0 + fed;
             let next_nc = if use_non_causal {
-                active.iter().map(|(sp, _)| *sp).find(|sp| sp.non_causal && sp.end() > cur)
+                active
+                    .iter()
+                    .map(|(sp, _)| *sp)
+                    .find(|sp| sp.non_causal && sp.end() > cur)
             } else {
                 None
             };

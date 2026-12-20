@@ -26,8 +26,9 @@ pub enum CheckpointLayout {
     /// `mlp.experts.*`, `ngram_embedding.shard_*`, `lily` config block).
     #[default]
     Lily,
-    /// oMLX / mlx-community `qwen4_moe` affine schema (`language_model.model.*`,
-    /// `mlp.switch_mlp.*`, `ngram_embedding.shards.*`, no `lily` config block).
+    /// oMLX / mlx-community `qwen4_moe` or `qwen4_exp` affine schema
+    /// (`language_model.model.*`, `mlp.switch_mlp.*`, `ngram_embedding.shards.*`,
+    /// no `lily` config block).
     Omlx,
 }
 
@@ -730,6 +731,9 @@ impl Qwen4ExpConfig {
         let wrapper: WrapperJson =
             serde_json::from_slice(bytes).context("parsing config.json")?;
         let checkpoint_layout = match wrapper.model_type.as_str() {
+            "qwen4_exp" | "qwen4_moe" if wrapper.lily.is_none() => {
+                CheckpointLayout::Omlx
+            }
             "qwen4_exp" => CheckpointLayout::Lily,
             "qwen4_moe" => CheckpointLayout::Omlx,
             other => anyhow::bail!(
@@ -755,16 +759,20 @@ impl Qwen4ExpConfig {
             "QSA requires one indexer key head, got {}",
             t.indexer_kv_heads
         );
-        let gate_name = t
-            .output_gate_type
-            .as_deref()
-            .or(t.hidden_act.as_deref())
-            .context("config.json is missing output_gate_type and hidden_act")?;
+        // oMLX `config.json` files omit `output_gate_type` when using the
+        // architecture default (SiLU on Qwen3.8-Flash-Next `qwen4_exp`,
+        // Sigmoid on Qwen4-35B-A3B `qwen4_moe`).
+        let gate_name = t.output_gate_type.as_deref().or(t.hidden_act.as_deref());
         let gdn_gate = match gate_name {
-            "silu" => GateAct::Silu,
-            "sigmoid" => GateAct::Sigmoid,
-            other => {
+            Some("silu") => GateAct::Silu,
+            Some("sigmoid") => GateAct::Sigmoid,
+            None if wrapper.model_type == "qwen4_exp" => GateAct::Silu,
+            None if wrapper.model_type == "qwen4_moe" => GateAct::Sigmoid,
+            Some(other) => {
                 anyhow::bail!("unsupported GDN output gate activation {other:?}")
+            }
+            None => {
+                anyhow::bail!("config.json is missing output_gate_type and hidden_act")
             }
         };
         let partial_rotary_factor = t
@@ -924,19 +932,26 @@ impl Qwen4ExpConfig {
                 (quantization, storage, ple, mtp, vision)
             }
             CheckpointLayout::Omlx => {
-                let q = wrapper
-                    .quantization
-                    .context("qwen4_moe config.json is missing quantization")?;
+                let q = wrapper.quantization.with_context(|| {
+                    format!(
+                        "{} config.json without lily block is missing quantization",
+                        wrapper.model_type
+                    )
+                })?;
                 ensure!(
                     q.mode == "affine",
-                    "unsupported qwen4_moe quantization mode {:?}; expected \"affine\"",
+                    "unsupported {} quantization mode {:?}; expected \"affine\"",
+                    wrapper.model_type,
                     q.mode
                 );
+                #[cfg(target_os = "linux")]
+                let bits_ok = matches!(q.bits, 2 | 3 | 4 | 5 | 6 | 8);
+                #[cfg(not(target_os = "linux"))]
+                let bits_ok = matches!(q.bits, 4 | 6 | 8);
                 ensure!(
-                    matches!(q.bits, 4 | 8)
-                        && q.group_size.is_power_of_two()
-                        && q.group_size >= 8,
-                    "unsupported qwen4_moe quantization: {} bits, group {}",
+                    bits_ok && q.group_size.is_power_of_two() && q.group_size >= 8,
+                    "unsupported {} quantization: {} bits, group {}",
+                    wrapper.model_type,
                     q.bits,
                     q.group_size
                 );
@@ -1132,8 +1147,14 @@ impl Qwen4ExpConfig {
         );
         if let Some(ple) = &self.ple {
             let expected_head_dim = self.hidden_size / 16;
+            // oMLX checkpoints do not record the PLE table's own group size or
+            // bit width in config.json (`Jundot/Qwen3.8-Flash-Next-oQ4e-mtp` has
+            // top-level gs=64 while PLE head_dim=160 uses gs=32); `load_ple`
+            // infers and strictly validates them from the safetensors shards.
             let affine_ok = ple.table_shards == 0
-                || (matches!(ple.quantization.bits, 4 | 8)
+                || (self.checkpoint_layout == CheckpointLayout::Omlx
+                    && ple.padded_vocab_size == 0)
+                || (matches!(ple.quantization.bits, 2 | 3 | 4 | 5 | 6 | 8)
                     && ple.quantization.group_size.is_power_of_two()
                     && ple.quantization.group_size >= 8
                     && expected_head_dim.is_multiple_of(ple.quantization.group_size));

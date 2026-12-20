@@ -46,8 +46,9 @@ preparation, batching, shutdown and optional timing fields.
 - Reuse the projection and grouped MoE helpers in `src/kernels/` for
   compatible weight layouts. The model selects the kernel family and
   workgroup sizes. On Linux, `ane_ffn` also handles projection loading,
-  memory admission and row splits. Keep overlap and synchronization
-  decisions with the graph.
+  memory admission, row splits and channel-split dense FFN calibration
+  (`ane_ffn::calibration`, controlled by `LILY_ANE_FFN_SPLIT`). Keep overlap
+  and synchronization decisions with the graph.
 - Use `engine::prefill` for resumable prompt chunks and `engine::cache` for
   circular windows, byte ranges and grouped copies. The graph owns the
   layout and submission boundaries. Image spans and three-axis positions
@@ -81,6 +82,53 @@ preparation, batching, shutdown and optional timing fields.
   settings needed for a compatible restore.
 - Run the generated session and speculation cases using the
   [checkpoint test instructions](../CONTRIBUTING.md#engine-conformance).
+
+### Universal MLX quantization and declarative graph IR
+
+On Linux Vulkan, `kernels::mlx_ext` (`mlx_quant_ext.comp`, `moe_mlx_ext.comp`)
+extends the affine `4`/`8`-bit substrate to arbitrary MLX affine bit widths
+(`bits ∈ {2, 3, 5, 6}`, `group_size ∈ {32, 64, 128}`) and OCP MXFP8
+(`F8_E4M3` codes + `UE8M0` shared exponents, `group_size = 32`, `0 → 2^-127`),
+covering dense GEMV / small-M (`m = 1..=16`), dense BF16 dequantization for
+large-M NAX GEMMs, fused MoE decode/verify (`gate+up+SwiGLU` and
+`down+combine`), and `16×16×16` NAX grouped MoE prefill. `ple_gather_qbits_bf16`
+handles quantized table gathers (embeddings and paged n-gram PLE tables) across
+`bits ∈ {2, 3, 4, 5, 6, 8}` on both Metal and Vulkan. On oMLX `qwen4_moe` /
+`qwen4_exp` checkpoints, `Loader` keeps `2`/`3`/`5`-bit tensors natively packed
+and unpacks `6`-bit tensors losslessly to `8`-bit by default so tuned Q8
+skinny/NAX/HC kernels apply (`LILY_NATIVE_Q6=1` keeps `6`-bit packed).
+Qwen4 oMLX directories that ship `tiktoken.model` without `tokenizer.json` or
+`chat_template.jinja` are converted natively into an in-memory BPE tokenizer
+(`qwen4exp::tokenizer`) with a Qwen ChatML fallback when `<|im_start|>` /
+`<|im_end|>` are present.
+
+For checkpoints without a hand-written Rust backend, `src/graph_ir/` provides a
+declarative `ModelGraphSpec` (`schema_version = 1`) describing dimensions,
+RoPE, embeddings, reusable layer templates (`rms_norm`, `linear`, `fused_linear`,
+`rope`, `qk_norm`, `gqa_attention`, `silu_mul`, `gelu_mul`, `add`, `scale`,
+`moe_block`), and the layer schedule:
+
+- `graph_ir::inspect`: summarizes `config.json` and collapses repeated numbered
+  layer tensors (`model.layers.{layer}.*`) into a compact inspection prompt.
+- `graph_ir::validate`: checks 100% safetensors coverage (every tensor consumed
+  or matched by `skip_prefixes`), exact tensor shapes/dtypes/bit widths, and
+  symbolic SSA activation widths, producing actionable repair prompts on error.
+- `graph_ir::optimize`: fuses adjacent sibling linear projections sharing an
+  input and identical storage layout (`Q/K/V`, `gate/up`) into `FusedLinear`.
+- `graph_ir::wire`: runs a closed-loop synthesis and validation-repair pass
+  against any local OpenAI-compatible chat endpoint (`lily wire`) and writes
+  `lily-graph.json`.
+- `graph_ir::runner`: loads and executes any validated `ModelGraphSpec` on
+  Lily's native Metal/Vulkan kernels (`--verify-gpu` runs a finite-logit smoke
+  test under the machine-wide instance lock).
+- `graph_ir::engine`: exposes validated `lily-graph.json` checkpoints as
+  `GraphModel` (`ARCH = "graph_ir"`), registered in `generation_backends!` so
+  `lily`, `lily-bench`, and `lily-probe` serve them directly. Each session owns
+  independent BF16 position-indexed KV caches (`GraphState`), making snapshots
+  zero-byte position markers with exact truncation. Single-token decode runs
+  through `Scheduling::run_adaptive_decode_step` because graphs may submit
+  multiple passes per token; disk persistence, batching, and speculation are
+  disabled. Native backends take precedence unless `LILY_USE_GRAPH_IR=1` is set.
 
 ### From load to execution
 

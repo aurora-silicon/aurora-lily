@@ -291,6 +291,53 @@ fn a_session_costs_its_tokens_plus_the_recurrent_state() {
     // x 2 B) + 256 B of indexer keys + 64 B of block keys).
     let q8 = |tokens| at_format(KvFormat::Q8, true, tokens, 0);
     assert_eq!((q8(long) - q8(short)) / (long - short) as u64, 18_304, "q8 B/token");
+    // nvfp4 K/V: 13 attention layers x (2 caches x 2 heads x (128 B + 16 B) + 256 B + 64 B).
+    let nvfp4 = |tokens| at_format(KvFormat::Nvfp4, true, tokens, 0);
+    assert_eq!(
+        (nvfp4(long) - nvfp4(short)) / (long - short) as u64,
+        11_648,
+        "nvfp4 B/token"
+    );
+    let exact_snap = super::super::model::session_bytes_for(
+        &cfg,
+        true,
+        KvFormat::Nvfp4,
+        crate::kernels::state_codec::CachedStates::Exact,
+        short,
+        1,
+    )
+    .unwrap()
+        - super::super::model::session_bytes_for(
+            &cfg,
+            true,
+            KvFormat::Nvfp4,
+            crate::kernels::state_codec::CachedStates::Exact,
+            short,
+            0,
+        )
+        .unwrap();
+    let int8_snap = super::super::model::session_bytes_for(
+        &cfg,
+        true,
+        KvFormat::Nvfp4,
+        crate::kernels::state_codec::CachedStates::Int8,
+        short,
+        1,
+    )
+    .unwrap()
+        - super::super::model::session_bytes_for(
+            &cfg,
+            true,
+            KvFormat::Nvfp4,
+            crate::kernels::state_codec::CachedStates::Int8,
+            short,
+            0,
+        )
+        .unwrap();
+    assert!(
+        int8_snap * 3 < exact_snap,
+        "int8_snap={int8_snap} exact_snap={exact_snap}"
+    );
     // Without the draft head, one attention layer fewer.
     assert!(at(false, long, 0) < at(true, long, 0));
     // Checkpoints add a snapshot each.
@@ -1138,4 +1185,168 @@ fn omlx_synthetic_oq8e_and_oq4e_load_end_to_end() {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn quant_weights_in_features_mode_and_unpack_all_bits() {
+    use crate::tensor::DType;
+    use crate::weights::{QuantMode, infer_affine_bits, unpack_qbits_u32_row};
+    let ctx = MetalContext::new().expect("metal context");
+    for k in [128usize, 160usize] {
+        for bits in [2usize, 3, 4, 5, 6, 8] {
+            assert!((k * bits).is_multiple_of(32));
+            let words = (k * bits) / 32;
+            assert_eq!(infer_affine_bits(words, k), Some(bits), "k={k} bits={bits}");
+            let w = QuantWeights {
+                codes: Tensor::zeros(&ctx, &[4, words], DType::U32).unwrap(),
+                scales: Tensor::zeros(&ctx, &[4, k / 32], DType::BF16).unwrap(),
+                biases: Tensor::zeros(&ctx, &[4, k / 32], DType::BF16).unwrap(),
+                group_size: 32,
+                bits,
+            };
+            assert_eq!(w.in_features(), k, "k={k} bits={bits}");
+            assert_eq!(w.out_features(), 4);
+            assert_eq!(w.mode(), QuantMode::Affine);
+            // Row stride for k=160, gs=32 is 5 BF16 scales (10 bytes), so
+            // start_row=2 gives a 4-byte-aligned tensor view offset (20 bytes).
+            let v = w.view_rows(2, 2).unwrap();
+            assert_eq!((v.out_features(), v.in_features()), (2, k));
+        }
+    }
+    assert_eq!(infer_affine_bits(0, 128), None);
+    assert_eq!(infer_affine_bits(7, 128), None);
+
+    // Block-FP mode inference from I8 scale tensor dtype + (bits, group_size).
+    for (bits, gs, want) in [
+        (8usize, 32usize, QuantMode::Mxfp8),
+        (4usize, 16usize, QuantMode::Nvfp4),
+        (4usize, 32usize, QuantMode::Mxfp4),
+    ] {
+        let words = (128 * bits) / 32;
+        let w = QuantWeights {
+            codes: Tensor::zeros(&ctx, &[4, words], DType::U32).unwrap(),
+            scales: Tensor::zeros(&ctx, &[4, 128 / gs], DType::I8).unwrap(),
+            biases: Tensor::zeros(&ctx, &[4, 0], DType::BF16).unwrap(),
+            group_size: gs,
+            bits,
+        };
+        assert_eq!(w.mode(), want);
+        assert_eq!(w.in_features(), 128);
+        let v = w.view_rows(2, 2).unwrap();
+        assert_eq!(v.out_features(), 2);
+        assert_eq!(v.biases.numel(), 0);
+    }
+
+    // Verify generic LSB-first unpacker matches unpack_q6_to_q8_bytes exactly.
+    let k = 160usize;
+    let rows = 3usize;
+    let words = (k * 6) / 32;
+    let packed: Vec<u32> = (0..rows * words)
+        .map(|i| (i as u32).wrapping_mul(0x9E3779B9) ^ 0xA5A5_5A5A)
+        .collect();
+    let mut dst = vec![0u8; rows * k];
+    crate::weights::unpack_q6_to_q8_bytes(
+        bytemuck::cast_slice(&packed),
+        &mut dst,
+        rows,
+        k,
+    )
+    .unwrap();
+    for r in 0..rows {
+        let unpacked = unpack_qbits_u32_row(&packed[r * words..(r + 1) * words], k, 6);
+        let want: Vec<u32> =
+            dst[r * k..(r + 1) * k].iter().map(|&b| u32::from(b)).collect();
+        assert_eq!(unpacked, want, "row {r}");
+    }
+}
+
+#[test]
+fn loader_loads_mxfp8_and_native_q6_tensors() {
+    use crate::qwen4exp::config::QuantizationConfig;
+    use crate::weights::QuantMode;
+    use half::bf16;
+    let ctx = MetalContext::new().expect("metal context");
+    let dir =
+        std::env::temp_dir().join(format!("lily-mxfp8-q6-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (rows, k) = (8usize, 128usize);
+    let w_bytes: Vec<u8> = (0..rows * k).map(|i| (i * 37 + 11) as u8).collect();
+    let s_bytes: Vec<u8> = (0..rows * (k / 32)).map(|i| (120 + i) as u8).collect();
+    let q6_words = (k * 6) / 32;
+    let q6_codes: Vec<u8> = bytemuck::cast_slice(
+        &(0..rows * q6_words).map(|i| (i as u32) * 13 + 7).collect::<Vec<_>>(),
+    )
+    .to_vec();
+    let q6_scales: Vec<u8> =
+        bytemuck::cast_slice(&vec![bf16::from_f32(0.01).to_bits(); rows * (k / 32)])
+            .to_vec();
+    let q6_biases: Vec<u8> =
+        bytemuck::cast_slice(&vec![bf16::from_f32(-0.1).to_bits(); rows * (k / 32)])
+            .to_vec();
+
+    let tensors = vec![
+        ("mx_u8.weight".to_string(), "U8", vec![rows, k], w_bytes.clone()),
+        ("mx_u8.scales".to_string(), "U8", vec![rows, k / 32], s_bytes.clone()),
+        ("mx_u32.weight".to_string(), "U32", vec![rows, k / 4], w_bytes.clone()),
+        ("mx_u32.scales".to_string(), "U8", vec![rows, k / 32], s_bytes.clone()),
+        ("proj6.weight".to_string(), "U32", vec![rows, q6_words], q6_codes.clone()),
+        ("proj6.scales".to_string(), "BF16", vec![rows, k / 32], q6_scales.clone()),
+        ("proj6.biases".to_string(), "BF16", vec![rows, k / 32], q6_biases.clone()),
+    ];
+    let mut header = serde_json::Map::new();
+    let mut offset = 0usize;
+    for (name, dtype, shape, bytes) in &tensors {
+        header.insert(
+            name.clone(),
+            serde_json::json!({
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [offset, offset + bytes.len()],
+            }),
+        );
+        offset += bytes.len();
+    }
+    let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    let mut file = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+    use std::io::Write as _;
+    file.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(&header_bytes).unwrap();
+    for (_, _, _, bytes) in &tensors {
+        file.write_all(bytes).unwrap();
+    }
+    drop(file);
+
+    let ckpt = Checkpoint::open(&dir).unwrap();
+    let loader = Loader::new(
+        &ctx,
+        ckpt,
+        QuantizationConfig { bits: 4, group_size: 64 },
+        &[],
+        Box::new(|_| 8),
+    )
+    .with_inferred_bits()
+    .with_native_ext_bits();
+
+    for name in ["mx_u8", "mx_u32"] {
+        let w = loader.linear(&[name], k).unwrap();
+        let q = w.affine().unwrap();
+        assert_eq!(q.mode(), QuantMode::Mxfp8, "{name}");
+        assert_eq!((q.bits, q.group_size), (8, 32), "{name}");
+        assert_eq!((q.out_features(), q.in_features()), (rows, k), "{name}");
+        assert_eq!(q.codes.raw_bytes(), w_bytes.as_slice(), "{name} codes");
+        assert_eq!(q.scales.raw_bytes(), s_bytes.as_slice(), "{name} scales");
+        assert_eq!(q.biases.numel(), 0, "{name} empty biases");
+    }
+
+    let p6 = loader.linear(&["proj6"], k).unwrap();
+    let q6 = p6.affine().unwrap();
+    assert_eq!(q6.mode(), QuantMode::Affine);
+    assert_eq!((q6.bits, q6.group_size), (6, 32));
+    assert_eq!((q6.out_features(), q6.in_features()), (rows, k));
+    assert_eq!(q6.codes.raw_bytes(), q6_codes.as_slice());
+
+    loader.finish().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

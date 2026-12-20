@@ -1,0 +1,608 @@
+#version 460
+// Standalone Vulkan MoE kernels for MLX affine bits in {2, 3, 5, 6}:
+//   - moe_mlx_q{2,3,5,6}_gate_up:      fused gate + up + SwiGLU for any m >= 1
+//   - moe_mlx_q{2,3,5,6}_down_combine: down + weighted combine (+ optional
+//                                      shared expert residual) for any m >= 1
+//   - gemm_mlx_q{2,3,5,6}_nt_nax_grouped_t{32,64}x4: 16x16x16 BF16 NAX grouped
+//                                      prefill GEMM (double-buffered B tile,
+//                                      2-stage subgroup butterfly transpose)
+//
+// All decode/verify kernels use 64-bit byte offsets (safe for > 4 GiB expert
+// stacks), keep `precise` arithmetic in pure parameter-only helpers under
+// LILY_PRECISE_ISOLATED, and guarantee bit-exact row invariance across m.
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+
+// ---- Kernel selection ------------------------------------------------------
+
+#if defined(KERNEL_moe_mlx_q2_gate_up)
+#define MOE_MLX_GATE_UP
+#define MLX_BITS 2
+#elif defined(KERNEL_moe_mlx_q3_gate_up)
+#define MOE_MLX_GATE_UP
+#define MLX_BITS 3
+#elif defined(KERNEL_moe_mlx_q5_gate_up)
+#define MOE_MLX_GATE_UP
+#define MLX_BITS 5
+#elif defined(KERNEL_moe_mlx_q6_gate_up)
+#define MOE_MLX_GATE_UP
+#define MLX_BITS 6
+#elif defined(KERNEL_moe_mlx_q2_down_combine)
+#define MOE_MLX_DOWN_COMBINE
+#define MLX_BITS 2
+#elif defined(KERNEL_moe_mlx_q3_down_combine)
+#define MOE_MLX_DOWN_COMBINE
+#define MLX_BITS 3
+#elif defined(KERNEL_moe_mlx_q5_down_combine)
+#define MOE_MLX_DOWN_COMBINE
+#define MLX_BITS 5
+#elif defined(KERNEL_moe_mlx_q6_down_combine)
+#define MOE_MLX_DOWN_COMBINE
+#define MLX_BITS 6
+#elif defined(KERNEL_gemm_mlx_q2_nt_nax_grouped_t32x4)
+#define MOE_MLX_GROUPED_NAX
+#define MLX_BITS 2
+#define QG_BM 32
+#elif defined(KERNEL_gemm_mlx_q2_nt_nax_grouped_t64x4)
+#define MOE_MLX_GROUPED_NAX
+#define MLX_BITS 2
+#define QG_BM 64
+#elif defined(KERNEL_gemm_mlx_q3_nt_nax_grouped_t32x4)
+#define MOE_MLX_GROUPED_NAX
+#define MLX_BITS 3
+#define QG_BM 32
+#elif defined(KERNEL_gemm_mlx_q3_nt_nax_grouped_t64x4)
+#define MOE_MLX_GROUPED_NAX
+#define MLX_BITS 3
+#define QG_BM 64
+#elif defined(KERNEL_gemm_mlx_q5_nt_nax_grouped_t32x4)
+#define MOE_MLX_GROUPED_NAX
+#define MLX_BITS 5
+#define QG_BM 32
+#elif defined(KERNEL_gemm_mlx_q5_nt_nax_grouped_t64x4)
+#define MOE_MLX_GROUPED_NAX
+#define MLX_BITS 5
+#define QG_BM 64
+#elif defined(KERNEL_gemm_mlx_q6_nt_nax_grouped_t32x4)
+#define MOE_MLX_GROUPED_NAX
+#define MLX_BITS 6
+#define QG_BM 32
+#elif defined(KERNEL_gemm_mlx_q6_nt_nax_grouped_t64x4)
+#define MOE_MLX_GROUPED_NAX
+#define MLX_BITS 6
+#define QG_BM 64
+#endif
+
+// ---- Pure parameter-only math helpers --------------------------------------
+
+vec4 mlx_bf16x8_lo(uvec4 x) {
+    return uintBitsToFloat(uvec4(x.x << 16u, x.x & 0xFFFF0000u, x.y << 16u, x.y & 0xFFFF0000u));
+}
+
+vec4 mlx_bf16x8_hi(uvec4 x) {
+    return uintBitsToFloat(uvec4(x.z << 16u, x.z & 0xFFFF0000u, x.w << 16u, x.w & 0xFFFF0000u));
+}
+
+float mlx_xsum32(vec4 x0, vec4 x1, vec4 x2, vec4 x3, vec4 x4, vec4 x5, vec4 x6, vec4 x7) {
+    precise float xs = dot(x0, vec4(1.0));
+    xs += dot(x1, vec4(1.0));
+    xs += dot(x2, vec4(1.0));
+    xs += dot(x3, vec4(1.0));
+    xs += dot(x4, vec4(1.0));
+    xs += dot(x5, vec4(1.0));
+    xs += dot(x6, vec4(1.0));
+    xs += dot(x7, vec4(1.0));
+    return xs;
+}
+
+float mlx_dot32_f(vec4 q0, vec4 q1, vec4 q2, vec4 q3, vec4 q4, vec4 q5, vec4 q6, vec4 q7,
+                  vec4 x0, vec4 x1, vec4 x2, vec4 x3, vec4 x4, vec4 x5, vec4 x6, vec4 x7) {
+    precise float qx = dot(q0, x0);
+    qx += dot(q1, x1);
+    qx += dot(q2, x2);
+    qx += dot(q3, x3);
+    qx += dot(q4, x4);
+    qx += dot(q5, x5);
+    qx += dot(q6, x6);
+    qx += dot(q7, x7);
+    return qx;
+}
+
+float mlx_fold(float acc, float s, float qx, float b, float xs) {
+    precise float r = acc + (s * qx + b * xs);
+    return r;
+}
+
+float mlx_add(float a, float b) {
+    precise float r = a + b;
+    return r;
+}
+
+float mlx_acc_score(float acc, float score, float val) {
+    precise float r = acc + score * val;
+    return r;
+}
+
+float mlx_sigmoid(float x) {
+    precise float s = 1.0 / (1.0 + exp(-x));
+    return s;
+}
+
+float mlx_silu_mul(float g, float u) {
+    precise float s = g / (1.0 + exp(-g));
+    precise float a = s * u;
+    return a;
+}
+
+float mlx_add_mul(float a, float b, float c) {
+    precise float r = a + b * c;
+    return r;
+}
+
+// ---- Exact MLX bit-unpacking (32 elements per chunk) -----------------------
+
+void mlx_unpack_q2_16(uint w, out vec4 q0, out vec4 q1, out vec4 q2, out vec4 q3) {
+    q0 = vec4((uvec4(w) >> uvec4(0u, 2u, 4u, 6u)) & 0x3u);
+    q1 = vec4((uvec4(w) >> uvec4(8u, 10u, 12u, 14u)) & 0x3u);
+    q2 = vec4((uvec4(w) >> uvec4(16u, 18u, 20u, 22u)) & 0x3u);
+    q3 = vec4((uvec4(w) >> uvec4(24u, 26u, 28u, 30u)) & 0x3u);
+}
+
+void mlx_unpack_q3_32(uint w0, uint w1, uint w2,
+                      out vec4 q0, out vec4 q1, out vec4 q2, out vec4 q3,
+                      out vec4 q4, out vec4 q5, out vec4 q6, out vec4 q7) {
+    q0 = vec4(float((w0 >> 0u) & 0x7u), float((w0 >> 3u) & 0x7u),
+              float((w0 >> 6u) & 0x7u), float((w0 >> 9u) & 0x7u));
+    q1 = vec4(float((w0 >> 12u) & 0x7u), float((w0 >> 15u) & 0x7u),
+              float((w0 >> 18u) & 0x7u), float((w0 >> 21u) & 0x7u));
+    q2 = vec4(float((w0 >> 24u) & 0x7u), float((w0 >> 27u) & 0x7u),
+              float(((w0 >> 30u) | (w1 << 2u)) & 0x7u), float((w1 >> 1u) & 0x7u));
+    q3 = vec4(float((w1 >> 4u) & 0x7u), float((w1 >> 7u) & 0x7u),
+              float((w1 >> 10u) & 0x7u), float((w1 >> 13u) & 0x7u));
+    q4 = vec4(float((w1 >> 16u) & 0x7u), float((w1 >> 19u) & 0x7u),
+              float((w1 >> 22u) & 0x7u), float((w1 >> 25u) & 0x7u));
+    q5 = vec4(float((w1 >> 28u) & 0x7u), float(((w1 >> 31u) | (w2 << 1u)) & 0x7u),
+              float((w2 >> 2u) & 0x7u), float((w2 >> 5u) & 0x7u));
+    q6 = vec4(float((w2 >> 8u) & 0x7u), float((w2 >> 11u) & 0x7u),
+              float((w2 >> 14u) & 0x7u), float((w2 >> 17u) & 0x7u));
+    q7 = vec4(float((w2 >> 20u) & 0x7u), float((w2 >> 23u) & 0x7u),
+              float((w2 >> 26u) & 0x7u), float((w2 >> 29u) & 0x7u));
+}
+
+void mlx_unpack_q5_32(uint w0, uint w1, uint w2, uint w3, uint w4,
+                      out vec4 q0, out vec4 q1, out vec4 q2, out vec4 q3,
+                      out vec4 q4, out vec4 q5, out vec4 q6, out vec4 q7) {
+    q0 = vec4(float((w0 >> 0u) & 0x1Fu), float((w0 >> 5u) & 0x1Fu),
+              float((w0 >> 10u) & 0x1Fu), float((w0 >> 15u) & 0x1Fu));
+    q1 = vec4(float((w0 >> 20u) & 0x1Fu), float((w0 >> 25u) & 0x1Fu),
+              float(((w0 >> 30u) | (w1 << 2u)) & 0x1Fu), float((w1 >> 3u) & 0x1Fu));
+    q2 = vec4(float((w1 >> 8u) & 0x1Fu), float((w1 >> 13u) & 0x1Fu),
+              float((w1 >> 18u) & 0x1Fu), float((w1 >> 23u) & 0x1Fu));
+    q3 = vec4(float(((w1 >> 28u) | (w2 << 4u)) & 0x1Fu), float((w2 >> 1u) & 0x1Fu),
+              float((w2 >> 6u) & 0x1Fu), float((w2 >> 11u) & 0x1Fu));
+    q4 = vec4(float((w2 >> 16u) & 0x1Fu), float((w2 >> 21u) & 0x1Fu),
+              float((w2 >> 26u) & 0x1Fu), float(((w2 >> 31u) | (w3 << 1u)) & 0x1Fu));
+    q5 = vec4(float((w3 >> 4u) & 0x1Fu), float((w3 >> 9u) & 0x1Fu),
+              float((w3 >> 14u) & 0x1Fu), float((w3 >> 19u) & 0x1Fu));
+    q6 = vec4(float((w3 >> 24u) & 0x1Fu), float(((w3 >> 29u) | (w4 << 3u)) & 0x1Fu),
+              float((w4 >> 2u) & 0x1Fu), float((w4 >> 7u) & 0x1Fu));
+    q7 = vec4(float((w4 >> 12u) & 0x1Fu), float((w4 >> 17u) & 0x1Fu),
+              float((w4 >> 22u) & 0x1Fu), float((w4 >> 27u) & 0x1Fu));
+}
+
+void mlx_unpack_q6_16(uint w0, uint w1, uint w2,
+                      out vec4 q0, out vec4 q1, out vec4 q2, out vec4 q3) {
+    q0 = vec4(float((w0 >> 0u) & 0x3Fu), float((w0 >> 6u) & 0x3Fu),
+              float((w0 >> 12u) & 0x3Fu), float((w0 >> 18u) & 0x3Fu));
+    q1 = vec4(float((w0 >> 24u) & 0x3Fu), float(((w0 >> 30u) | (w1 << 2u)) & 0x3Fu),
+              float((w1 >> 4u) & 0x3Fu), float((w1 >> 10u) & 0x3Fu));
+    q2 = vec4(float((w1 >> 16u) & 0x3Fu), float((w1 >> 22u) & 0x3Fu),
+              float(((w1 >> 28u) | (w2 << 4u)) & 0x3Fu), float((w2 >> 2u) & 0x3Fu));
+    q3 = vec4(float((w2 >> 8u) & 0x3Fu), float((w2 >> 14u) & 0x3Fu),
+              float((w2 >> 20u) & 0x3Fu), float((w2 >> 26u) & 0x3Fu));
+}
+
+void mlx_load_unpack_32(U32RO wrow, uint blk,
+                        out vec4 q0, out vec4 q1, out vec4 q2, out vec4 q3,
+                        out vec4 q4, out vec4 q5, out vec4 q6, out vec4 q7) {
+    uint base = blk * uint(MLX_BITS);
+#if MLX_BITS == 2
+    uint w0 = wrow.v[base];
+    uint w1 = wrow.v[base + 1u];
+    mlx_unpack_q2_16(w0, q0, q1, q2, q3);
+    mlx_unpack_q2_16(w1, q4, q5, q6, q7);
+#elif MLX_BITS == 3
+    uint w0 = wrow.v[base];
+    uint w1 = wrow.v[base + 1u];
+    uint w2 = wrow.v[base + 2u];
+    mlx_unpack_q3_32(w0, w1, w2, q0, q1, q2, q3, q4, q5, q6, q7);
+#elif MLX_BITS == 5
+    uint w0 = wrow.v[base];
+    uint w1 = wrow.v[base + 1u];
+    uint w2 = wrow.v[base + 2u];
+    uint w3 = wrow.v[base + 3u];
+    uint w4 = wrow.v[base + 4u];
+    mlx_unpack_q5_32(w0, w1, w2, w3, w4, q0, q1, q2, q3, q4, q5, q6, q7);
+#elif MLX_BITS == 6
+    uint w0 = wrow.v[base];
+    uint w1 = wrow.v[base + 1u];
+    uint w2 = wrow.v[base + 2u];
+    uint w3 = wrow.v[base + 3u];
+    uint w4 = wrow.v[base + 4u];
+    uint w5 = wrow.v[base + 5u];
+    mlx_unpack_q6_16(w0, w1, w2, q0, q1, q2, q3);
+    mlx_unpack_q6_16(w3, w4, w5, q4, q5, q6, q7);
+#endif
+}
+
+// ---- Fused gate + up + SwiGLU (arbitrary m >= 1, row-invariant) ------------
+// Bindings: 0 gate.codes, 1 gate.scales, 2 gate.biases,
+//           3 up.codes, 4 up.scales, 5 up.biases,
+//           6 x (BF16 [M, K]), 7 indices (U32 [M, top_k]),
+//           8 act (BF16 [M * top_k, N]).
+// Params:   9 K (H), 10 GS, 11 N (I), 12 M, 13 top_k.
+// Grid:     (min(ceil(N/nsg), 65535), min(M*top_k, 65535), 1) x (32*nsg, 1, 1).
+#ifdef MOE_MLX_GATE_UP
+void main() {
+    uint K = arg_u32_ro(9), GS = arg_u32_ro(10), N = arg_u32_ro(11);
+    uint M = arg_u32_ro(12), top_k = arg_u32_ro(13);
+    uint total_pairs = M * top_k;
+    uint nsg = threads_per_threadgroup.x / 32u;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    uint row_stride_wg = gl_NumWorkGroups.x * nsg;
+
+    uint blocks32 = K >> 5u;
+    uint words_per_row = blocks32 * uint(MLX_BITS);
+    uint g_sh = uint(findLSB(GS)) - 5u;
+    uint groups = K >> uint(findLSB(GS));
+    uint x_row_u4 = K >> 3u;
+
+    uint64_t g_codes_base = arg(0), g_scales_base = arg(1), g_biases_base = arg(2);
+    uint64_t u_codes_base = arg(3), u_scales_base = arg(4), u_biases_base = arg(5);
+    U32x4RO xv = U32x4RO(arg(6));
+    U32RO indices = U32RO(arg(7));
+    uint64_t act_base = arg(8);
+
+    for (uint pair = threadgroup_position_in_grid.y; pair < total_pairs; pair += gl_NumWorkGroups.y) {
+        uint tok = pair / top_k;
+        uint e = indices.v[pair];
+        uint x_off = tok * x_row_u4;
+        for (uint row = threadgroup_position_in_grid.x * nsg + sg; row < N; row += row_stride_wg) {
+            uint64_t grow = uint64_t(e) * uint64_t(N) + uint64_t(row);
+            uint64_t w_off = grow * uint64_t(words_per_row) * 4ul;
+            uint64_t s_off = grow * uint64_t(groups) * 2ul;
+            U32RO g_wrow = U32RO(g_codes_base + w_off);
+            U32RO u_wrow = U32RO(u_codes_base + w_off);
+            BF16RO g_srow = BF16RO(g_scales_base + s_off);
+            BF16RO g_brow = BF16RO(g_biases_base + s_off);
+            BF16RO u_srow = BF16RO(u_scales_base + s_off);
+            BF16RO u_brow = BF16RO(u_biases_base + s_off);
+
+            float gate_sum = 0.0;
+            float up_sum = 0.0;
+            for (uint blk = lane; blk < blocks32; blk += 32u) {
+                uint g = blk >> g_sh;
+                vec4 gq0, gq1, gq2, gq3, gq4, gq5, gq6, gq7;
+                vec4 uq0, uq1, uq2, uq3, uq4, uq5, uq6, uq7;
+                mlx_load_unpack_32(g_wrow, blk, gq0, gq1, gq2, gq3, gq4, gq5, gq6, gq7);
+                mlx_load_unpack_32(u_wrow, blk, uq0, uq1, uq2, uq3, uq4, uq5, uq6, uq7);
+                float gs = float(g_srow.v[g]), gb = float(g_brow.v[g]);
+                float us = float(u_srow.v[g]), ub = float(u_brow.v[g]);
+                uint xa_at = x_off + 4u * blk;
+                uvec4 xa = xv.v[xa_at];
+                uvec4 xb = xv.v[xa_at + 1u];
+                uvec4 xc = xv.v[xa_at + 2u];
+                uvec4 xd = xv.v[xa_at + 3u];
+                vec4 x0 = mlx_bf16x8_lo(xa), x1 = mlx_bf16x8_hi(xa);
+                vec4 x2 = mlx_bf16x8_lo(xb), x3 = mlx_bf16x8_hi(xb);
+                vec4 x4 = mlx_bf16x8_lo(xc), x5 = mlx_bf16x8_hi(xc);
+                vec4 x6 = mlx_bf16x8_lo(xd), x7 = mlx_bf16x8_hi(xd);
+                float xs = mlx_xsum32(x0, x1, x2, x3, x4, x5, x6, x7);
+                float gqx = mlx_dot32_f(gq0, gq1, gq2, gq3, gq4, gq5, gq6, gq7,
+                                        x0, x1, x2, x3, x4, x5, x6, x7);
+                float uqx = mlx_dot32_f(uq0, uq1, uq2, uq3, uq4, uq5, uq6, uq7,
+                                        x0, x1, x2, x3, x4, x5, x6, x7);
+                gate_sum = mlx_fold(gate_sum, gs, gqx, gb, xs);
+                up_sum = mlx_fold(up_sum, us, uqx, ub, xs);
+            }
+            gate_sum = subgroupAdd(gate_sum);
+            up_sum = subgroupAdd(up_sum);
+            if (lane == 0u) {
+                float gv = float(bfloat16_t(gate_sum));
+                float uv = float(bfloat16_t(up_sum));
+                BF16(act_base + 2ul * (uint64_t(pair) * uint64_t(N))).v[row] =
+                    bfloat16_t(mlx_silu_mul(gv, uv));
+            }
+        }
+    }
+}
+#endif
+
+// ---- Down + weighted combine (+ optional shared expert, arbitrary m >= 1) --
+// Uses 16 lanes per row (2 rows per subgroup) when K/32 <= 16 (e.g. Qwen4
+// I = 512) and 32 lanes per row otherwise, with deterministic XOR butterfly
+// reduction and zero shared memory or barriers.
+// Bindings: 0 down.codes, 1 down.scales, 2 down.biases,
+//           3 act (BF16 [M * top_k, K]), 4 indices (U32 [M, top_k]),
+//           5 scores (F32 [M, top_k]), 6 shared_out (BF16 [M, N]),
+//           7 shared_gate (F32 [M] if has_shared == 1, BF16 [M] if has_shared == 2),
+//           8 out (BF16 [M, N]).
+// Params:   9 K (I), 10 GS, 11 N (H), 12 M, 13 top_k, 14 has_shared.
+// Grid:     (min(ceil(N/(nsg*rpr)), 65535), min(M, 65535), 1) x (32*nsg, 1, 1).
+#ifdef MOE_MLX_DOWN_COMBINE
+void main() {
+    uint K = arg_u32_ro(9), GS = arg_u32_ro(10), N = arg_u32_ro(11);
+    uint M = arg_u32_ro(12), top_k = arg_u32_ro(13), has_shared = arg_u32_ro(14);
+    uint blocks32 = K >> 5u;
+    uint rpr = (blocks32 <= 16u) ? 2u : 1u;
+    uint lpr = (blocks32 <= 16u) ? 16u : 32u;
+
+    uint nsg = threads_per_threadgroup.x / 32u;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    uint sub_row = (rpr == 2u) ? (lane >> 4u) : 0u;
+    uint sub_lane = (rpr == 2u) ? (lane & 15u) : lane;
+    uint row_stride_wg = gl_NumWorkGroups.x * nsg * rpr;
+
+    uint words_per_row = blocks32 * uint(MLX_BITS);
+    uint g_sh = uint(findLSB(GS)) - 5u;
+    uint groups = K >> uint(findLSB(GS));
+    uint x_row_u4 = K >> 3u;
+
+    uint64_t codes_base = arg(0), scales_base = arg(1), biases_base = arg(2);
+    U32x4RO xv = U32x4RO(arg(3));
+    U32RO indices = U32RO(arg(4));
+    F32RO scores = F32RO(arg(5));
+    F32RO shared_gate = F32RO(arg(7));
+
+    for (uint tok = threadgroup_position_in_grid.y; tok < M; tok += gl_NumWorkGroups.y) {
+        uint pair_base = tok * top_k;
+        uint64_t out_row = uint64_t(tok) * uint64_t(N);
+        for (uint row = (threadgroup_position_in_grid.x * nsg + sg) * rpr + sub_row;
+             row < N;
+             row += row_stride_wg) {
+            float combined = 0.0;
+            for (uint slot = 0u; slot < top_k; ++slot) {
+                uint pair = pair_base + slot;
+                uint e = indices.v[pair];
+                float sc = scores.v[pair];
+                uint64_t grow = uint64_t(e) * uint64_t(N) + uint64_t(row);
+                uint64_t w_off = grow * uint64_t(words_per_row) * 4ul;
+                uint64_t s_off = grow * uint64_t(groups) * 2ul;
+                U32RO wrow = U32RO(codes_base + w_off);
+                BF16RO srow = BF16RO(scales_base + s_off);
+                BF16RO brow = BF16RO(biases_base + s_off);
+                uint x_off = pair * x_row_u4;
+
+                float acc = 0.0;
+                for (uint blk = sub_lane; blk < blocks32; blk += lpr) {
+                    uint g = blk >> g_sh;
+                    vec4 q0, q1, q2, q3, q4, q5, q6, q7;
+                    mlx_load_unpack_32(wrow, blk, q0, q1, q2, q3, q4, q5, q6, q7);
+                    float s = float(srow.v[g]);
+                    float b = float(brow.v[g]);
+                    uint xa_at = x_off + 4u * blk;
+                    uvec4 xa = xv.v[xa_at];
+                    uvec4 xb = xv.v[xa_at + 1u];
+                    uvec4 xc = xv.v[xa_at + 2u];
+                    uvec4 xd = xv.v[xa_at + 3u];
+                    vec4 x0 = mlx_bf16x8_lo(xa), x1 = mlx_bf16x8_hi(xa);
+                    vec4 x2 = mlx_bf16x8_lo(xb), x3 = mlx_bf16x8_hi(xb);
+                    vec4 x4 = mlx_bf16x8_lo(xc), x5 = mlx_bf16x8_hi(xc);
+                    vec4 x6 = mlx_bf16x8_lo(xd), x7 = mlx_bf16x8_hi(xd);
+                    float xs = mlx_xsum32(x0, x1, x2, x3, x4, x5, x6, x7);
+                    float qx = mlx_dot32_f(q0, q1, q2, q3, q4, q5, q6, q7,
+                                           x0, x1, x2, x3, x4, x5, x6, x7);
+                    acc = mlx_fold(acc, s, qx, b, xs);
+                }
+                if (rpr == 1u) {
+                    acc = mlx_add(acc, subgroupShuffleXor(acc, 16u));
+                }
+                acc = mlx_add(acc, subgroupShuffleXor(acc, 8u));
+                acc = mlx_add(acc, subgroupShuffleXor(acc, 4u));
+                acc = mlx_add(acc, subgroupShuffleXor(acc, 2u));
+                acc = mlx_add(acc, subgroupShuffleXor(acc, 1u));
+                if (sub_lane == 0u) {
+                    combined = mlx_acc_score(combined, sc, float(bfloat16_t(acc)));
+                }
+            }
+            if (sub_lane == 0u) {
+                uint64_t off = (out_row + uint64_t(row)) * 2ul;
+                if (has_shared != 0u) {
+                    float sg_val = (has_shared == 2u)
+                        ? float(BF16RO(arg(7)).v[tok])
+                        : shared_gate.v[tok];
+                    float gsig = mlx_sigmoid(sg_val);
+                    float v = mlx_add_mul(float(bfloat16_t(combined)), gsig,
+                                          float(BF16RO(arg(6) + off).v[0]));
+                    BF16(arg(8) + off).v[0] = bfloat16_t(v);
+                } else {
+                    BF16(arg(8) + off).v[0] = bfloat16_t(combined);
+                }
+            }
+        }
+    }
+}
+#endif
+
+// ---- Grouped affine NAX 16x16x16 BF16 prefill (bits in {2, 3, 5, 6}) -------
+// C[m0:m_end, n0:n0+64] = A[m0:m_end, K] * dequant(W[b_row0:b_row0+64, K])^T
+// Mirrors quant_grouped_q8.comp's double-buffered lane-ordered B-tile staging
+// and direct device-memory MAT_A_OF_ROWS loads, while supporting gs in
+// {32, 64, 128} and any MLX bit width in {2, 3, 5, 6}.
+//
+// Bindings (identical to gemm_q*_nt_nax_grouped_*):
+//   0 codes   U32  [E*N_per, K*bits/32]
+//   1 scales  BF16 [E*N_per, K/GS]
+//   2 biases  BF16 [E*N_per, K/GS]
+//   3 a       BF16 [S, K]
+//   4 c       BF16 [S, N_per]
+//   5 blocks  U32x4 [m0, b_row0, n0, m_end]
+// Params: 6 K, 7 N_per, 8 GS.
+// Constraints: K % 64 == 0, N_per % 64 == 0, GS in {32, 64, 128}.
+#ifdef MOE_MLX_GROUPED_NAX
+#include "quant_common.glsl"
+#include "matmul.glsl"
+
+#define QG_STEP 64
+shared uvec4 qg_tile[2 * QG_STEP * 8];
+
+uint qg_pack_bf16_pair(float lo, float hi) {
+    return pack32(u16vec2(bfloat16BitsToUintEXT(bf16_native(lo)),
+                          bfloat16BitsToUintEXT(bf16_native(hi))));
+}
+
+uvec4 qg_dequant_pack8(vec4 q0, vec4 q1, float s, float b) {
+    vec4 d0 = fma(q0, vec4(s), vec4(b));
+    vec4 d1 = fma(q1, vec4(s), vec4(b));
+    return uvec4(qg_pack_bf16_pair(d0.x, d0.y), qg_pack_bf16_pair(d0.z, d0.w),
+                 qg_pack_bf16_pair(d1.x, d1.y), qg_pack_bf16_pair(d1.z, d1.w));
+}
+
+// 128 threads cover 64 rows x 64 K: each thread loads one full 32-element
+// chunk of one row (1 scale, 1 bias, `MLX_BITS` words), so gs=32/64/128 all
+// work with zero extra loads. Four consecutive lanes share a quad (r_in_q =
+// 0..3) and run a 2-stage subgroupShuffleXor butterfly (xor 1, xor 2) to emit
+// 4 full uvec4 stores in B-tile lane order.
+void qg_dequant_mlx(uint64_t codes,
+                    uint words_per_row, uint groups, uint g_sh,
+                    uint b_row0, uint k0, uint tid, uint tile_at) {
+    uint r_in_q = tid & 3u;
+    uint quad = (tid >> 2u) & 15u;
+    uint k_half = tid >> 6u;
+    uint row_loc = 4u * quad + r_in_q;
+    uint chunk = (k0 >> 5u) + k_half;
+
+    uint64_t p = (uint64_t(b_row0 + row_loc) * uint64_t(groups) + uint64_t(chunk >> g_sh)) * 2ul;
+    float s = float(BF16RO(arg(1) + p).v[0]);
+    float b = float(BF16RO(arg(2) + p).v[0]);
+
+    U32RO wrow = U32RO(codes + uint64_t(row_loc) * uint64_t(words_per_row) * 4ul);
+    vec4 q0, q1, q2, q3, q4, q5, q6, q7;
+    mlx_load_unpack_32(wrow, chunk, q0, q1, q2, q3, q4, q5, q6, q7);
+
+    // 4 slices of 8 bf16s (each uvec4 holds 4 packed [k, k+1] uint32 pairs).
+    uvec4 v0 = qg_dequant_pack8(q0, q1, s, b);
+    uvec4 v1 = qg_dequant_pack8(q2, q3, s, b);
+    uvec4 v2 = qg_dequant_pack8(q4, q5, s, b);
+    uvec4 v3 = qg_dequant_pack8(q6, q7, s, b);
+
+    // Stage 1: swap between row pairs (0<->1, 2<->3; lane ^ 1).
+    bool b0 = (r_in_q & 1u) != 0u;
+    uvec4 k1a = b0 ? v2 : v0;
+    uvec4 k1b = b0 ? v3 : v1;
+    uvec4 s1a = b0 ? v0 : v2;
+    uvec4 s1b = b0 ? v1 : v3;
+    uvec4 r1a = subgroupShuffleXor(s1a, 1u);
+    uvec4 r1b = subgroupShuffleXor(s1b, 1u);
+    uvec4 p0a = b0 ? r1a : k1a;
+    uvec4 p0b = b0 ? r1b : k1b;
+    uvec4 p1a = b0 ? k1a : r1a;
+    uvec4 p1b = b0 ? k1b : r1b;
+
+    // Stage 2: swap between quad halves ({0,1}<->{2,3}; lane ^ 2).
+    bool b1 = (r_in_q & 2u) != 0u;
+    uvec4 k2_0 = b1 ? p0b : p0a;
+    uvec4 k2_1 = b1 ? p1b : p1a;
+    uvec4 s2_0 = b1 ? p0a : p0b;
+    uvec4 s2_1 = b1 ? p1a : p1b;
+    uvec4 r2_0 = subgroupShuffleXor(s2_0, 2u);
+    uvec4 r2_1 = subgroupShuffleXor(s2_1, 2u);
+    uvec4 row0 = b1 ? r2_0 : k2_0;
+    uvec4 row1 = b1 ? r2_1 : k2_1;
+    uvec4 row2 = b1 ? k2_0 : r2_0;
+    uvec4 row3 = b1 ? k2_1 : r2_1;
+
+    // r_in_q mapping after butterfly: 0->0, 1->16, 2->8, 3->24 (+ 32*k_half).
+    uint k_local = 32u * k_half + 8u * (((r_in_q & 1u) << 1u) | (r_in_q >> 1u));
+    uint at = tile_at + k_local * 8u + quad;
+
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        uint w0 = row0[j], w1 = row1[j], w2 = row2[j], w3 = row3[j];
+        qg_tile[at + 16u * j] = uvec4(
+            (w0 & 0xFFFFu) | ((w1 & 0xFFFFu) << 16u),
+            (w2 & 0xFFFFu) | ((w3 & 0xFFFFu) << 16u),
+            (w0 >> 16u) | (w1 & 0xFFFF0000u),
+            (w2 >> 16u) | (w3 & 0xFFFF0000u));
+    }
+}
+
+#define QG_EACH_BLOCK(X) X(0) X(1) X(2) X(3)
+#define QG_LOAD(i) uvec4 b##i = qg_tile[b_at + 4u * i];
+#define QG_MULTIPLY(i)                                                                        \
+    MAT_OF_WORDS(mb, b##i)                                                                    \
+    acc##i = coopMatMulAdd(ma, mb, acc##i);
+#define QG_K_LOOP(vector)                                                                     \
+    for (uint k0 = 0u; k0 < K; k0 += QG_STEP) {                                               \
+        uint tile_at = ((k0 / QG_STEP) & 1u) * (QG_STEP * 8u);                                \
+        qg_dequant_mlx(codes, words_per_row, groups, g_sh, b_row0, k0, tid, tile_at); \
+        barrier();                                                                            \
+        if (working) {                                                                        \
+            for (uint kk = 0u; kk < QG_STEP; kk += 16u) {                                     \
+                uint at = (k0 + kk) / 8u + a_half;                                            \
+                uint b_at = tile_at + lane_at + kk * 8u;                                      \
+                uvec4 v0 = vector(a_at0 + at), v1 = vector(a_at1 + at);                       \
+                QG_EACH_BLOCK(QG_LOAD)                                                        \
+                MatA ma;                                                                      \
+                MatB mb;                                                                      \
+                MAT_A_OF_ROWS(ma, v0, v1, odd16)                                              \
+                QG_EACH_BLOCK(QG_MULTIPLY)                                                    \
+            }                                                                                 \
+        }                                                                                     \
+    }
+#define QG_VECTOR_WIDE(at) aw.v[at]
+#define QG_VECTOR_NARROW(at) load_raw8(a, 8u * (at), false)
+#define QG_STORE(i)                                                                           \
+    [[unroll]] for (uint h = 0u; h < 2u; ++h) {                                               \
+        uint row = row0 + lane_row + h;                                                       \
+        if (row < rows) {                                                                     \
+            vec4 v = vec4(acc##i[4u * h], acc##i[4u * h + 1u], acc##i[4u * h + 2u], acc##i[4u * h + 3u]); \
+            if (c_wide) {                                                                     \
+                MAT_STORE_HALF(c_rows, row * N + col + 16u * i, v);                           \
+            } else {                                                                          \
+                MAT_STORE_HALF_UNALIGNED(c_rows, row * N + col + 16u * i, v);                 \
+            }                                                                                 \
+        }                                                                                     \
+    }
+
+void main() {
+    uint64_t codes = arg(0), a = arg(3), c = arg(4);
+    uvec4 blk = U32x4(arg(5)).v[threadgroup_position_in_grid.x];
+    if (blk.x >= blk.w) return;
+    uint K = arg_u32_ro(6), N = arg_u32_ro(7), GS = arg_u32_ro(8);
+    uint m0 = blk.x, b_row0 = blk.y, n0 = blk.z, m_end = blk.w;
+    uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+    uint words_per_row = (K >> 5u) * uint(MLX_BITS);
+    uint a_vecs = K / 8u;
+    uint g_sh = uint(findLSB(GS)) - 5u;
+    uint groups = K >> uint(findLSB(GS));
+
+    uint rows = min(m_end - m0, uint(QG_BM));
+    a += uint64_t(m0) * uint64_t(2u * K);
+    codes += uint64_t(b_row0) * uint64_t(words_per_row) * 4ul;
+    bool a_wide = (a & 3u) == 0u;
+    U32x4RO aw = U32x4RO(a);
+
+    uint row0 = 16u * sg;
+    bool working = row0 < rows;
+    uint lane_row = mat_lane_row(), a_half = mat_a_half(), odd16 = 16u * mat_a_odd();
+    uint a_at0 = min(row0 + lane_row, rows - 1u) * a_vecs;
+    uint a_at1 = min(row0 + lane_row + 1u, rows - 1u) * a_vecs;
+    uint lane_at = lane_row * 8u + mat_lane_col() / 4u;
+
+    MatC acc0 = MatC(0.0), acc1 = MatC(0.0), acc2 = MatC(0.0), acc3 = MatC(0.0);
+    if (a_wide) {
+        QG_K_LOOP(QG_VECTOR_WIDE)
+    } else {
+        QG_K_LOOP(QG_VECTOR_NARROW)
+    }
+
+    if (working) {
+        uint64_t c_rows = c + uint64_t(m0) * uint64_t(2u * N);
+        bool c_wide = (c_rows & 3u) == 0u;
+        uint col = n0 + mat_lane_col();
+        QG_EACH_BLOCK(QG_STORE)
+    }
+}
+#endif

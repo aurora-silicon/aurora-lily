@@ -27,7 +27,10 @@ use anyhow::{Result, ensure};
 use crate::chat::Conversation;
 use crate::engine::{DecodeStateApi, Draw, LanguageModel, ScratchApi};
 use crate::kernels::sample::{SamplingParams, samples};
-use crate::spec_control::{AdaptiveDepth, ContextCopy, VerifiedPrefix, verified_prefix};
+use crate::spec::control::{
+    AdaptiveDepth, ContextCopy, NARROW_COPY, VerifiedPrefix, context_copy_env,
+    trace_spec_env, verified_prefix,
+};
 
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::thinking::{Action, ThinkingControl};
@@ -453,9 +456,9 @@ fn speculate_checkpointed<M: LanguageModel>(
         let adaptive = AdaptiveDepth::from_env(max_k)
             .with_plain_steps(model.verifies_plain_steps())
             .with_serial_ramp(model.serial_draft_ramp());
-        let allow_copy = crate::spec_control::context_copy_env()
-            && (greedy || model.supports_sampled_copy());
-        let wide_copy = max_copy > crate::spec_control::NARROW_COPY;
+        let allow_copy =
+            context_copy_env() && (greedy || model.supports_sampled_copy());
+        let wide_copy = max_copy > NARROW_COPY;
         let mut copy_drafter = ContextCopy::with_wide_window(allow_copy, wide_copy);
         if let Some(prompt) = prompt_tokens {
             copy_drafter.ingest(prompt);
@@ -537,7 +540,7 @@ fn speculate_checkpointed<M: LanguageModel>(
             let prefix = verified_prefix(&proposals, &sampled)?;
             (sampled, draft, prefix)
         };
-        if std::env::var_os("LILY_TRACE_SPEC").is_some() {
+        if trace_spec_env() {
             let props: &[u32] = &proposals;
             eprintln!(
                 "trace step0={step0} pending={pending} k={next_k} copy={used_copy} proposals={props:?} sampled={sampled:?}"

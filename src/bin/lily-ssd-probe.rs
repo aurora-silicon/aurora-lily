@@ -87,11 +87,6 @@ struct Cli {
 }
 
 /// How the uncached reads are made, for the header line.
-#[cfg(target_os = "macos")]
-const NOCACHE: &str = "F_NOCACHE";
-/// Linux has no `F_NOCACHE`; `ExpertStore::set_nocache` turns read-ahead off
-/// and drops each read's pages after it.
-#[cfg(target_os = "linux")]
 const NOCACHE: &str = "uncached (no read-ahead, pages dropped after each read)";
 
 /// Experts per demand batch in phase 1.
@@ -791,25 +786,11 @@ fn other_lily_running() -> Option<bool> {
     Some(real(&running) == real(&recorded))
 }
 
-/// The binary `pid` runs (`proc_pidpath`), `None` when it cannot be told.
-#[cfg(target_os = "macos")]
-fn pid_path(pid: libc::pid_t) -> Option<PathBuf> {
-    let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    // SAFETY: the buffer is `path.len()` bytes long.
-    let n =
-        unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
-    if n <= 0 {
-        return None;
-    }
-    Some(PathBuf::from(String::from_utf8_lossy(&path[..n as usize]).as_ref()))
-}
-
 /// The binary `pid` runs (`/proc/<pid>/exe`), `None` when it cannot be told
 /// (another account's process: the link is readable only by its owner and
 /// root). A binary replaced since it started reads with ` (deleted)` after
 /// it and then does not match the record, which errs towards "not running";
 /// the refusal of a second lily is the lock's, not this probe's.
-#[cfg(target_os = "linux")]
 fn pid_path(pid: libc::pid_t) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/exe")).ok()
 }

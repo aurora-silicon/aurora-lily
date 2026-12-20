@@ -1,0 +1,1603 @@
+#version 460
+// Inkling 2 Mini Vulkan kernels: Short convolution, KV prep, relative bias, and GQA attention kernels.
+// Split from inkling2.comp; shared helpers live in inkling2_common.glsl.
+
+#include "inkling2_common.glsl"
+
+
+// ---------------------------------------------------------------------------
+// 6. Causal short convolution with residual, optional dynamic taps, and in-place
+// history update.
+// x, y: [rows, C]; weight: [C, n_conv]; history: [C, n_conv - 1];
+// dyn (optional, 0 if unused): [rows, n_heads, n_conv].
+// Grid: (ceil(C/256), 1, 1), 256 threads.
+// Buffers: 0 x, 1 weight, 2 dyn, 3 history, 4 y, 5 trace (optional), 6 res (optional).
+// Params: 7 rows, 8 C, 9 n_conv (<= 8), 10 n_heads (0 if static), 11 has_trace, 12 has_res.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_inkling2_sconv_4
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    const uint C = arg_u32(8);
+    if (c >= C) return;
+    const uint rows = arg_u32(7);
+    const uint has_trace = arg_u32(11);
+    const uint has_res = arg_u32(12);
+
+    const uint64_t x_buf = arg(0);
+    const uint64_t w_buf = arg(1) + uint64_t(c) * 16u;
+    const uint64_t h_buf = arg(3);
+    const uint64_t y_buf = arg(4);
+    const uint64_t t_buf = arg(5);
+    const uint64_t r_buf = arg(6);
+
+    const vec4 wv = F32x4(w_buf).v[0];
+    float r0 = F32(h_buf).v[c];
+    float r1 = F32(h_buf).v[C + c];
+    float r2 = F32(h_buf).v[2u * C + c];
+    if (has_trace != 0u) {
+        F32(t_buf).v[c] = r1;
+        F32(t_buf).v[C + c] = r2;
+    }
+    const float scale = inversesqrt(5.0);
+    for (uint r = 0u; r < rows; r++) {
+        const uint idx = r * C + c;
+        const float xr = F32(x_buf).v[idx];
+        const float acc = r0 * wv.x + r1 * wv.y + r2 * wv.z + xr * wv.w;
+        float out_v = (xr + acc) * scale;
+        if (has_res != 0u) out_v += F32(r_buf).v[idx];
+        F32(y_buf).v[idx] = out_v;
+        r0 = r1;
+        r1 = r2;
+        r2 = xr;
+        if (has_trace != 0u) {
+            F32(t_buf).v[(2u + r) * C + c] = xr;
+        }
+    }
+    F32(h_buf).v[c] = r0;
+    F32(h_buf).v[C + c] = r1;
+    F32(h_buf).v[2u * C + c] = r2;
+}
+#endif
+
+#ifdef KERNEL_inkling2_sconv
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    const uint C = arg_u32(8);
+    if (c >= C) return;
+    const uint rows = arg_u32(7);
+    const uint n_conv = arg_u32(9);
+    const uint n_heads = arg_u32(10);
+    const uint has_trace = arg_u32(11);
+    const uint has_res = arg_u32(12);
+    const uint hist_len = n_conv - 1u;
+
+    const uint64_t x_buf = arg(0);
+    const uint64_t w_buf = arg(1) + uint64_t(c) * uint64_t(n_conv) * 4u;
+    const uint64_t d_buf = arg(2);
+    const uint64_t h_buf = arg(3);
+    const uint64_t y_buf = arg(4);
+    const uint64_t t_buf = arg(5);
+    const uint64_t r_buf = arg(6);
+
+    if (n_conv == 4u && n_heads == 0u) {
+        const vec4 wv = F32x4(w_buf).v[0];
+        float r0 = F32(h_buf).v[c];
+        float r1 = F32(h_buf).v[C + c];
+        float r2 = F32(h_buf).v[2u * C + c];
+        if (has_trace != 0u) {
+            F32(t_buf).v[c] = r1;
+            F32(t_buf).v[C + c] = r2;
+        }
+        const float scale = inversesqrt(5.0);
+        for (uint r = 0u; r < rows; r++) {
+            const uint idx = r * C + c;
+            const float xr = F32(x_buf).v[idx];
+            const float acc = r0 * wv.x + r1 * wv.y + r2 * wv.z + xr * wv.w;
+            float out_v = (xr + acc) * scale;
+            if (has_res != 0u) out_v += F32(r_buf).v[idx];
+            F32(y_buf).v[idx] = out_v;
+            r0 = r1;
+            r1 = r2;
+            r2 = xr;
+            if (has_trace != 0u) {
+                F32(t_buf).v[(2u + r) * C + c] = xr;
+            }
+        }
+        F32(h_buf).v[c] = r0;
+        F32(h_buf).v[C + c] = r1;
+        F32(h_buf).v[2u * C + c] = r2;
+        return;
+    }
+
+    float w[8];
+    for (uint k = 0u; k < n_conv; k++) w[k] = F32(w_buf).v[k];
+
+    float ring[8];
+    for (uint k = 0u; k < hist_len; k++) ring[k] = F32(h_buf).v[k * C + c];
+    if (has_trace != 0u) {
+        for (uint k = 0u; k + 1u < hist_len; k++) {
+            F32(t_buf).v[k * C + c] = ring[k + 1u];
+        }
+    }
+
+    const uint head = n_heads > 0u ? (c / (C / n_heads)) : 0u;
+    const float scale = inversesqrt(float(((n_heads > 0u ? 2u : 1u) * n_conv) + 1u));
+
+    for (uint r = 0u; r < rows; r++) {
+        const float xr = F32(x_buf).v[r * C + c];
+        ring[hist_len] = xr;
+
+        float acc = 0.0;
+        for (uint k = 0u; k < n_conv; k++) {
+            acc += ring[k] * w[k];
+        }
+        if (n_heads > 0u) {
+            const uint64_t d_off = (uint64_t(r) * uint64_t(n_heads) + uint64_t(head)) * uint64_t(n_conv) * 4u;
+            for (uint lag = 0u; lag < n_conv; lag++) {
+                acc += ring[n_conv - 1u - lag] * F32(d_buf + d_off).v[lag];
+            }
+        }
+        float out_v = (xr + acc) * scale;
+        if (has_res != 0u) out_v += F32(r_buf).v[r * C + c];
+        F32(y_buf).v[r * C + c] = out_v;
+
+        // Shift ring left by 1.
+        for (uint k = 0u; k < hist_len; k++) {
+            ring[k] = ring[k + 1u];
+        }
+        if (has_trace != 0u) {
+            F32(t_buf).v[(hist_len - 1u + r) * C + c] = xr;
+        }
+    }
+
+    for (uint k = 0u; k < hist_len; k++) {
+        F32(h_buf).v[k * C + c] = ring[k];
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 7. Store K and V into f16 KV cache (SWA ring or global linear).
+// k_in, v_in: [rows, n_head_kv, head_dim] f32.
+// k_cache, v_cache: [slots, n_head_kv, head_dim] f16.
+// Grid: (ceil(kv_width/256), rows, 1), 256 threads.
+// Buffers: 0 k_in, 1 v_in, 2 k_cache, 3 v_cache.
+// Params: 4 kv_width, 5 pos0, 6 slots, 7 is_swa.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_inkling2_kv_store
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint r = gl_WorkGroupID.y;
+    const uint kv_w = arg_u32(4);
+    if (i >= kv_w) return;
+    const uint pos = arg_u32(5) + r;
+    const uint slots = arg_u32(6);
+    const uint slot = arg_u32(7) != 0u ? (pos % slots) : pos;
+    const uint64_t src_off = (uint64_t(r) * uint64_t(kv_w) + uint64_t(i)) * 4u;
+    const uint64_t dst_off = (uint64_t(slot) * uint64_t(kv_w) + uint64_t(i)) * 2u;
+    F16(arg(2) + dst_off).v[0] = float16_t(F32(arg(0) + src_off).v[0]);
+    F16(arg(3) + dst_off).v[0] = float16_t(F32(arg(1) + src_off).v[0]);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 8. Relative-position bias GQA attention with zero sink (no RoPE).
+// One subgroup (32 lanes) per (row, query_head), head_dim = 128 (4 vals/lane).
+// q: [rows, n_head, 128] f32
+// k_cache, v_cache: [slots, n_head_kv, 128] f16
+// rel_table: [rows, n_head, extent] f32 (R @ attn_rel_bias)
+// sinks: [rows, n_head] f32
+// out: [rows, n_head, 128] f32
+// Grid: (n_head, rows, 1), 32 threads.
+// Buffers: 0 q, 1 k_cache, 2 v_cache, 3 rel_table, 4 sinks, 5 out, 6 gate (optional), 7 q_clip (optional).
+// Params: 8 n_head, 9 n_head_kv, 10 pos0, 11 slots, 12 is_swa, 13 window, 14 extent,
+//         15 has_gate, 16 has_q_clip, 17 qk_clip, 18 log_floor, 19 log_alpha.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_inkling2_attn
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint r = gl_WorkGroupID.y;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint n_head = arg_u32(8);
+    const uint n_head_kv = arg_u32(9);
+    const uint pos_q = arg_u32(10) + r;
+    const uint slots = arg_u32(11);
+    const uint is_swa = arg_u32(12);
+    const uint window = arg_u32(13);
+    const uint extent = arg_u32(14);
+    const uint has_gate = arg_u32(15);
+    const uint has_q_clip = arg_u32(16);
+
+    const uint kv_h = h / (n_head / n_head_kv);
+    const uint64_t q_off = (uint64_t(r) * uint64_t(n_head) + uint64_t(h)) * 128u * 4u;
+    vec4 qv = F32x4(arg(0) + q_off).v[lane];
+    if (has_q_clip != 0u) {
+        qv *= F32x4(arg(7) + uint64_t(h) * 128u * 4u).v[lane];
+        const float norm = sqrt(subgroupAdd(dot(qv, qv))) + 1e-6;
+        float factor = clamp(arg_f32(17) / norm, 0.0, 1.0);
+        const uint log_floor = arg_u32(18);
+        const float log_alpha = arg_f32(19);
+        if (log_alpha > 0.0 && log_floor > 0u) {
+            const float ratio = float(pos_q + 1u) / float(log_floor);
+            if (ratio > 1.0) factor *= (1.0 + log_alpha * log(ratio));
+        }
+        qv *= factor * inversesqrt(128.0);
+    } else {
+        qv *= inversesqrt(128.0);
+    }
+    const float sink = F32(arg(4)).v[r * n_head + h];
+    const uint64_t rel_row = arg(3) + (uint64_t(r) * uint64_t(n_head) + uint64_t(h)) * uint64_t(extent) * 4u;
+
+    const uint k_start = (is_swa != 0u && pos_q + 1u > window) ? (pos_q + 1u - window) : 0u;
+    const uint k_end = pos_q + 1u;
+    const uint64_t kv_stride = uint64_t(n_head_kv) * 128u * 2u;
+    const uint64_t kv_h_off = uint64_t(kv_h) * 128u * 2u;
+
+    // Implicit zero attention sink: m = 0.0, l = 1.0 (exp(0 - 0) = 1.0).
+    float m = 0.0;
+    float l = 1.0;
+    vec4 acc = vec4(0.0);
+
+    for (uint p = k_start; p < k_end; p++) {
+        const uint slot = is_swa != 0u ? (p % slots) : p;
+        const uint64_t k_ptr = arg(1) + uint64_t(slot) * kv_stride + kv_h_off + uint64_t(lane) * 8u;
+        const uvec2 kp = U32x2(k_ptr).v[0];
+        const vec4 kv = vec4(unpackHalf2x16(kp.x), unpackHalf2x16(kp.y));
+        const float dot = subgroupAdd(dot(qv, kv));
+
+        const uint dist = pos_q - p;
+        const float rb = dist < extent ? F32(rel_row).v[dist] : 0.0;
+        const float s = dot + rb - sink;
+
+        const float m_new = max(m, s);
+        const float alpha = exp(m - m_new);
+        const float beta = exp(s - m_new);
+        l = l * alpha + beta;
+        m = m_new;
+
+        const uint64_t v_ptr = arg(2) + uint64_t(slot) * kv_stride + kv_h_off + uint64_t(lane) * 8u;
+        const uvec2 vp = U32x2(v_ptr).v[0];
+        const vec4 vv = vec4(unpackHalf2x16(vp.x), unpackHalf2x16(vp.y));
+        acc = acc * alpha + vv * beta;
+    }
+
+    vec4 res = acc / l;
+    if (has_gate != 0u) {
+        const vec4 gv = F32x4(arg(6) + q_off).v[lane];
+        res = res / (vec4(1.0) + exp(-gv));
+    }
+    F32x4(arg(5) + q_off).v[lane] = res;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 15. Relative-position bias projection:
+//     out[r, e] = sum_{d=0..D} x[r, d] * bias[e, d]
+// Tiles n_rows in blocks of 32 (when D <= 16) with 32 threads (1 subgroup) per
+// WG: for ext=1024 launches 32 WGs/tile (8x more parallelism on decode, 32x
+// less bias bandwidth on prefill) and fuses R L2 clip + tau for ALL row counts.
+// x: [n_rows, D] f32, bias: [ext, D] (ty: 0=F32, 1=F16, 2=BF16), out: [n_rows, ext] f32.
+// Grid: (ceil(ext / 32), D <= 16 ? ceil(n_rows / 32) : n_rows, 1), 32 threads.
+// Buffers: 0 x, 1 bias, 2 out, 3 r_clip (optional).
+// Params: 4 D, 5 ext, 6 ty, 7 n_rows, 8 has_r_clip, 9 rel_clip, 10 pos0,
+//         11 log_floor, 12 log_alpha, 13 nh.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_inkling2_rel_bias
+shared float rb_x[512];     // up to 32 * 16 floats = 2 KB
+shared float rb_b[32 * 17]; // padded stride 17 for D == 16 -> zero 16-way bank conflicts!
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint D = arg_u32(4);
+    const uint ext = arg_u32(5);
+    const uint ty = arg_u32(6);
+    const uint n_rows = arg_u32(7);
+    const uint has_r_clip = arg_u32(8);
+
+    if (D <= 16u) {
+        const uint tile_r0 = gl_WorkGroupID.y * 32u;
+        const uint tile_cnt = min(32u, n_rows - tile_r0);
+        const uint e0 = gl_WorkGroupID.x * 32u;
+        const uint e_cnt = min(32u, ext - e0);
+        const uint total_x = tile_cnt * D;
+        const uint total_b = e_cnt * D;
+        const uint64_t x_base = arg(0) + uint64_t(tile_r0) * uint64_t(D) * 4u;
+        if (D == 16u) {
+            const uint lr = tid >> 2u;
+            const uint ld = (tid & 3u) << 2u;
+            if (lr < tile_cnt) {
+                vec4 xv = F32x4(x_base + (uint64_t(lr) * 16u + uint64_t(ld)) * 4u).v[0];
+                if (has_r_clip != 0u) {
+                    const uint r_global = tile_r0 + lr;
+                    const uint nh = arg_u32(13);
+                    const uint head_h = r_global % nh;
+                    const uint tok_r = r_global / nh;
+                    const vec4 sc = F32x4(arg(3) + (uint64_t(head_h) * 16u + uint64_t(ld)) * 4u).v[0];
+                    xv *= sc;
+                    float sq = dot(xv, xv);
+                    sq += subgroupShuffleXor(sq, 2u);
+                    sq += subgroupShuffleXor(sq, 1u);
+                    float factor = clamp(arg_f32(9) / (sqrt(sq) + 1e-6), 0.0, 1.0);
+                    const uint log_floor = arg_u32(11);
+                    const float log_alpha = arg_f32(12);
+                    if (log_alpha > 0.0 && log_floor > 0u) {
+                        const float ratio = float(arg_u32(10) + tok_r + 1u) / float(log_floor);
+                        if (ratio > 1.0) factor *= (1.0 + log_alpha * log(ratio));
+                    }
+                    xv *= factor;
+                }
+                const uint xb = lr * 16u + ld;
+                rb_x[xb] = xv.x;
+                rb_x[xb + 1u] = xv.y;
+                rb_x[xb + 2u] = xv.z;
+                rb_x[xb + 3u] = xv.w;
+            }
+            // Coalesced bias tile load into padded shared memory (stride 17 -> zero bank conflicts!).
+            const uint be = tid >> 2u;
+            const uint bd = (tid & 3u) << 2u;
+            if (be < e_cnt) {
+                vec4 v;
+                if (ty == 0u) {
+                    v = F32x4(arg(1) + (uint64_t(e0 + be) * 16u + uint64_t(bd)) * 4u).v[0];
+                } else if (ty == 1u) {
+                    const uvec2 u = U32x2(arg(1) + (uint64_t(e0 + be) * 16u + uint64_t(bd)) * 2u).v[0];
+                    v = vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
+                } else {
+                    const uvec2 u = U32x2(arg(1) + (uint64_t(e0 + be) * 16u + uint64_t(bd)) * 2u).v[0];
+                    v = vec4(
+                        uintBitsToFloat(u.x << 16u), uintBitsToFloat(u.x & 0xffff0000u),
+                        uintBitsToFloat(u.y << 16u), uintBitsToFloat(u.y & 0xffff0000u)
+                    );
+                }
+                const uint bb = be * 17u + bd;
+                rb_b[bb] = v.x;
+                rb_b[bb + 1u] = v.y;
+                rb_b[bb + 2u] = v.z;
+                rb_b[bb + 3u] = v.w;
+            }
+            barrier();
+            if (lane >= e_cnt) return;
+            const uint e = e0 + lane;
+            const uint bb = lane * 17u;
+            const vec4 b0 = vec4(rb_b[bb], rb_b[bb + 1u], rb_b[bb + 2u], rb_b[bb + 3u]);
+            const vec4 b1 = vec4(rb_b[bb + 4u], rb_b[bb + 5u], rb_b[bb + 6u], rb_b[bb + 7u]);
+            const vec4 b2 = vec4(rb_b[bb + 8u], rb_b[bb + 9u], rb_b[bb + 10u], rb_b[bb + 11u]);
+            const vec4 b3 = vec4(rb_b[bb + 12u], rb_b[bb + 13u], rb_b[bb + 14u], rb_b[bb + 15u]);
+            for (uint lr = sg; lr < tile_cnt; lr += 4u) {
+                const uint base = lr * 16u;
+                const float acc =
+                    dot(vec4(rb_x[base], rb_x[base + 1u], rb_x[base + 2u], rb_x[base + 3u]), b0)
+                  + dot(vec4(rb_x[base + 4u], rb_x[base + 5u], rb_x[base + 6u], rb_x[base + 7u]), b1)
+                  + dot(vec4(rb_x[base + 8u], rb_x[base + 9u], rb_x[base + 10u], rb_x[base + 11u]), b2)
+                  + dot(vec4(rb_x[base + 12u], rb_x[base + 13u], rb_x[base + 14u], rb_x[base + 15u]), b3);
+                F32(arg(2)).v[(tile_r0 + lr) * ext + e] = acc;
+            }
+            return;
+        }
+        for (uint i = tid; i < total_x; i += 128u) {
+            rb_x[i] = F32(x_base).v[i];
+        }
+        if (ty == 0u) {
+            const uint64_t b_base = arg(1) + uint64_t(e0) * uint64_t(D) * 4u;
+            for (uint i = tid; i < total_b; i += 128u) rb_b[i] = F32(b_base).v[i];
+        } else if (ty == 1u) {
+            const uint64_t b_base = arg(1) + uint64_t(e0) * uint64_t(D) * 2u;
+            for (uint i = tid; i < total_b; i += 128u) rb_b[i] = float(F16(b_base).v[i]);
+        } else {
+            const uint64_t b_base = arg(1) + uint64_t(e0) * uint64_t(D) * 2u;
+            for (uint i = tid; i < total_b; i += 128u) rb_b[i] = uintBitsToFloat(uint(U16(b_base).v[i]) << 16u);
+        }
+        barrier();
+
+        if (has_r_clip != 0u && tid < tile_cnt) {
+            const uint lr = tid;
+            const uint r_global = tile_r0 + lr;
+            const uint nh = arg_u32(13);
+            const uint head_h = r_global % nh;
+            const uint tok_r = r_global / nh;
+            const uint base = lr * D;
+            const uint64_t sc_ptr = arg(3) + uint64_t(head_h) * uint64_t(D) * 4u;
+            float sq = 0.0;
+            for (uint d = 0u; d < D; d++) {
+                const float v = rb_x[base + d] * F32(sc_ptr).v[d];
+                rb_x[base + d] = v;
+                sq += v * v;
+            }
+            const float norm = sqrt(sq) + 1e-6;
+            float factor = clamp(arg_f32(9) / norm, 0.0, 1.0);
+            const uint log_floor = arg_u32(11);
+            const float log_alpha = arg_f32(12);
+            if (log_alpha > 0.0 && log_floor > 0u) {
+                const float ratio = float(arg_u32(10) + tok_r + 1u) / float(log_floor);
+                if (ratio > 1.0) factor *= (1.0 + log_alpha * log(ratio));
+            }
+            for (uint d = 0u; d < D; d++) rb_x[base + d] *= factor;
+        }
+        barrier();
+
+        if (lane >= e_cnt) return;
+        const uint e = e0 + lane;
+        float bv[16];
+        const uint bb = lane * D;
+        for (uint d = 0u; d < D; d++) bv[d] = rb_b[bb + d];
+        for (uint lr = sg; lr < tile_cnt; lr += 4u) {
+            float acc = 0.0;
+            const uint base = lr * D;
+            for (uint d = 0u; d < D; d++) acc += rb_x[base + d] * bv[d];
+            F32(arg(2)).v[(tile_r0 + lr) * ext + e] = acc;
+        }
+        return;
+    }
+
+    const uint r = gl_WorkGroupID.y;
+    const uint e = gl_WorkGroupID.x * 128u + tid;
+    if (e >= ext) return;
+    const uint64_t x_row = arg(0) + uint64_t(r) * uint64_t(D) * 4u;
+    float acc = 0.0;
+    if (ty == 0u) {
+        const uint64_t b_row = arg(1) + uint64_t(e) * uint64_t(D) * 4u;
+        for (uint d = 0u; d < D; d++) acc += F32(x_row).v[d] * F32(b_row).v[d];
+    } else if (ty == 1u) {
+        const uint64_t b_row = arg(1) + uint64_t(e) * uint64_t(D) * 2u;
+        for (uint d = 0u; d < D; d++) acc += F32(x_row).v[d] * float(F16(b_row).v[d]);
+    } else {
+        const uint64_t b_row = arg(1) + uint64_t(e) * uint64_t(D) * 2u;
+        for (uint d = 0u; d < D; d++) {
+            acc += F32(x_row).v[d] * uintBitsToFloat(uint(U16(b_row).v[d]) << 16u);
+        }
+    }
+    F32(arg(2)).v[r * ext + e] = acc;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 25. Fused K/V short_conv + l2_clip(K) / rms_norm(V) + f16 kv_store.
+// Single subgroup (32 lanes x vec4 = 128 head dims): ZERO barriers, ZERO shared
+// memory, 16-byte coalesced F32x4 input loads and 8-byte U32x2 F16x4 KV stores!
+// Grid: (n_head_kv, 2, 1), 32 threads (1 subgroup = 1 head of dim 128).
+// workgroup.y == 0 -> K (sconv -> l2_clip -> f16 k_cache)
+// workgroup.y == 1 -> V (sconv -> rms_norm -> f16 v_cache)
+// Buffers: 0 k_raw, 1 v_raw, 2 k_conv_w, 3 v_conv_w, 4 k_dyn, 5 v_dyn,
+//          6 k_hist, 7 v_hist, 8 k_cache, 9 v_cache, 10 k_trace, 11 v_trace.
+// Params: 12 rows, 13 n_head_kv, 14 n_conv, 15 is_swa, 16 pos0, 17 slots,
+//         18 qk_clip, 19 rms_eps, 20 has_trace.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_inkling2_kv_prep_4
+void main() {
+    const uint kh = gl_WorkGroupID.x;
+    const uint is_v = gl_WorkGroupID.y;
+    const uint lane = gl_SubgroupInvocationID; // 0..31 -> 4 channels/lane = 128 head dims
+    const uint rows = arg_u32(12);
+    const uint nkv = arg_u32(13);
+    const uint is_swa = arg_u32(15);
+    const uint pos0 = arg_u32(16);
+    const uint slots = arg_u32(17);
+    const float qk_clip = arg_f32(18);
+    const float rms_eps = arg_f32(19);
+    const uint has_trace = arg_u32(20);
+    const uint C = nkv * 128u;
+    const uint c0 = kh * 128u + lane * 4u;
+
+    const uint64_t x_buf = is_v == 0u ? arg(0) : arg(1);
+    const uint64_t w_base = is_v == 0u ? arg(2) : arg(3);
+    const uint64_t d_buf = is_v == 0u ? arg(4) : arg(5);
+    const uint64_t h_base = is_v == 0u ? arg(6) : arg(7);
+    const uint64_t c_buf = is_v == 0u ? arg(8) : arg(9);
+    const uint64_t t_buf = is_v == 0u ? arg(10) : arg(11);
+
+    const uint has_dyn = is_swa == 0u ? 1u : 0u;
+    const float scale = has_dyn != 0u ? inversesqrt(9.0) : inversesqrt(5.0);
+
+    const vec4 wa = F32x4(w_base + uint64_t(c0) * 16u).v[0];
+    const vec4 wb = F32x4(w_base + uint64_t(c0 + 1u) * 16u).v[0];
+    const vec4 wc = F32x4(w_base + uint64_t(c0 + 2u) * 16u).v[0];
+    const vec4 wd = F32x4(w_base + uint64_t(c0 + 3u) * 16u).v[0];
+    const vec4 w0 = vec4(wa.x, wb.x, wc.x, wd.x);
+    const vec4 w1 = vec4(wa.y, wb.y, wc.y, wd.y);
+    const vec4 w2 = vec4(wa.z, wb.z, wc.z, wd.z);
+    const vec4 w3 = vec4(wa.w, wb.w, wc.w, wd.w);
+
+    vec4 r0 = F32x4(h_base + uint64_t(c0) * 4u).v[0];
+    vec4 r1 = F32x4(h_base + uint64_t(C + c0) * 4u).v[0];
+    vec4 r2 = F32x4(h_base + uint64_t(2u * C + c0) * 4u).v[0];
+    if (has_trace != 0u) {
+        F32x4(t_buf + uint64_t(c0) * 4u).v[0] = r1;
+        F32x4(t_buf + uint64_t(C + c0) * 4u).v[0] = r2;
+    }
+
+    for (uint r = 0u; r < rows; r++) {
+        const vec4 xr = F32x4(x_buf + uint64_t(r * C + c0) * 4u).v[0];
+        vec4 acc = r0 * w0 + r1 * w1 + r2 * w2 + xr * w3;
+        if (has_dyn != 0u) {
+            const uint64_t d_off = (uint64_t(r) * uint64_t(nkv) + uint64_t(kh)) * 16u;
+            const vec4 dv = F32x4(d_buf + d_off).v[0];
+            acc += xr * dv.x + r2 * dv.y + r1 * dv.z + r0 * dv.w;
+        }
+        vec4 val = (xr + acc) * scale;
+        r0 = r1;
+        r1 = r2;
+        r2 = xr;
+        if (has_trace != 0u) {
+            F32x4(t_buf + uint64_t((2u + r) * C + c0) * 4u).v[0] = xr;
+        }
+        const float tot = subgroupAdd(dot(val, val));
+        const float factor = is_v == 0u
+            ? clamp(qk_clip / (sqrt(tot) + 1e-6), 0.0, 1.0)
+            : inversesqrt(tot / 128.0 + rms_eps);
+        val *= factor;
+        const uint pos = pos0 + r;
+        const uint slot = is_swa != 0u ? (pos % slots) : pos;
+        U32x2(c_buf + (uint64_t(slot) * uint64_t(C) + uint64_t(c0)) * 2u).v[0] =
+            uvec2(packHalf2x16(val.xy), packHalf2x16(val.zw));
+    }
+    F32x4(h_base + uint64_t(c0) * 4u).v[0] = r0;
+    F32x4(h_base + uint64_t(C + c0) * 4u).v[0] = r1;
+    F32x4(h_base + uint64_t(2u * C + c0) * 4u).v[0] = r2;
+}
+#endif
+
+#ifdef KERNEL_inkling2_kv_prep
+void main() {
+    const uint kh = gl_WorkGroupID.x;
+    const uint is_v = gl_WorkGroupID.y;
+    const uint lane = gl_SubgroupInvocationID; // 0..31 -> 4 channels/lane = 128 head dims
+    const uint rows = arg_u32(12);
+    const uint nkv = arg_u32(13);
+    const uint n_conv = arg_u32(14);
+    const uint is_swa = arg_u32(15);
+    const uint pos0 = arg_u32(16);
+    const uint slots = arg_u32(17);
+    const float qk_clip = arg_f32(18);
+    const float rms_eps = arg_f32(19);
+    const uint has_trace = arg_u32(20);
+    const uint hist_len = n_conv - 1u;
+    const uint C = nkv * 128u;
+    const uint c0 = kh * 128u + lane * 4u;
+
+    const uint64_t x_buf = is_v == 0u ? arg(0) : arg(1);
+    const uint64_t w_base = is_v == 0u ? arg(2) : arg(3);
+    const uint64_t d_buf = is_v == 0u ? arg(4) : arg(5);
+    const uint64_t h_base = is_v == 0u ? arg(6) : arg(7);
+    const uint64_t c_buf = is_v == 0u ? arg(8) : arg(9);
+    const uint64_t t_buf = is_v == 0u ? arg(10) : arg(11);
+
+    const uint has_dyn = is_swa == 0u ? 1u : 0u;
+    const float scale = inversesqrt(float(((has_dyn != 0u ? 2u : 1u) * n_conv) + 1u));
+
+    if (n_conv == 4u) {
+        const vec4 wa = F32x4(w_base + uint64_t(c0) * 16u).v[0];
+        const vec4 wb = F32x4(w_base + uint64_t(c0 + 1u) * 16u).v[0];
+        const vec4 wc = F32x4(w_base + uint64_t(c0 + 2u) * 16u).v[0];
+        const vec4 wd = F32x4(w_base + uint64_t(c0 + 3u) * 16u).v[0];
+        const vec4 w0 = vec4(wa.x, wb.x, wc.x, wd.x);
+        const vec4 w1 = vec4(wa.y, wb.y, wc.y, wd.y);
+        const vec4 w2 = vec4(wa.z, wb.z, wc.z, wd.z);
+        const vec4 w3 = vec4(wa.w, wb.w, wc.w, wd.w);
+
+        vec4 r0 = F32x4(h_base + uint64_t(c0) * 4u).v[0];
+        vec4 r1 = F32x4(h_base + uint64_t(C + c0) * 4u).v[0];
+        vec4 r2 = F32x4(h_base + uint64_t(2u * C + c0) * 4u).v[0];
+        if (has_trace != 0u) {
+            F32x4(t_buf + uint64_t(c0) * 4u).v[0] = r1;
+            F32x4(t_buf + uint64_t(C + c0) * 4u).v[0] = r2;
+        }
+
+        for (uint r = 0u; r < rows; r++) {
+            const vec4 xr = F32x4(x_buf + uint64_t(r * C + c0) * 4u).v[0];
+            vec4 acc = r0 * w0 + r1 * w1 + r2 * w2 + xr * w3;
+            if (has_dyn != 0u) {
+                const uint64_t d_off = (uint64_t(r) * uint64_t(nkv) + uint64_t(kh)) * 16u;
+                const vec4 dv = F32x4(d_buf + d_off).v[0];
+                acc += xr * dv.x + r2 * dv.y + r1 * dv.z + r0 * dv.w;
+            }
+            vec4 val = (xr + acc) * scale;
+            r0 = r1;
+            r1 = r2;
+            r2 = xr;
+            if (has_trace != 0u) {
+                F32x4(t_buf + uint64_t((2u + r) * C + c0) * 4u).v[0] = xr;
+            }
+            const float tot = subgroupAdd(dot(val, val));
+            const float factor = is_v == 0u
+                ? clamp(qk_clip / (sqrt(tot) + 1e-6), 0.0, 1.0)
+                : inversesqrt(tot / 128.0 + rms_eps);
+            val *= factor;
+            const uint pos = pos0 + r;
+            const uint slot = is_swa != 0u ? (pos % slots) : pos;
+            U32x2(c_buf + (uint64_t(slot) * uint64_t(C) + uint64_t(c0)) * 2u).v[0] =
+                uvec2(packHalf2x16(val.xy), packHalf2x16(val.zw));
+        }
+        F32x4(h_base + uint64_t(c0) * 4u).v[0] = r0;
+        F32x4(h_base + uint64_t(C + c0) * 4u).v[0] = r1;
+        F32x4(h_base + uint64_t(2u * C + c0) * 4u).v[0] = r2;
+        return;
+    }
+
+    vec4 w[8];
+    for (uint k = 0u; k < n_conv; k++) {
+        w[k] = vec4(
+            F32(w_base + uint64_t(c0) * uint64_t(n_conv) * 4u).v[k],
+            F32(w_base + uint64_t(c0 + 1u) * uint64_t(n_conv) * 4u).v[k],
+            F32(w_base + uint64_t(c0 + 2u) * uint64_t(n_conv) * 4u).v[k],
+            F32(w_base + uint64_t(c0 + 3u) * uint64_t(n_conv) * 4u).v[k]
+        );
+    }
+    vec4 ring[8];
+    for (uint k = 0u; k < hist_len; k++) {
+        ring[k] = F32x4(h_base + uint64_t(k * C + c0) * 4u).v[0];
+    }
+    if (has_trace != 0u) {
+        for (uint k = 0u; k + 1u < hist_len; k++) {
+            F32x4(t_buf + uint64_t(k * C + c0) * 4u).v[0] = ring[k + 1u];
+        }
+    }
+
+    for (uint r = 0u; r < rows; r++) {
+        const vec4 xr = F32x4(x_buf + uint64_t(r * C + c0) * 4u).v[0];
+        ring[hist_len] = xr;
+
+        vec4 acc = vec4(0.0);
+        for (uint k = 0u; k < n_conv; k++) acc += ring[k] * w[k];
+        if (has_dyn != 0u) {
+            const uint64_t d_off = (uint64_t(r) * uint64_t(nkv) + uint64_t(kh)) * uint64_t(n_conv) * 4u;
+            for (uint lag = 0u; lag < n_conv; lag++) {
+                acc += ring[n_conv - 1u - lag] * F32(d_buf + d_off).v[lag];
+            }
+        }
+        vec4 val = (xr + acc) * scale;
+
+        for (uint k = 0u; k < hist_len; k++) ring[k] = ring[k + 1u];
+        if (has_trace != 0u) {
+            F32x4(t_buf + uint64_t((hist_len - 1u + r) * C + c0) * 4u).v[0] = xr;
+        }
+
+        const float tot = subgroupAdd(dot(val, val));
+        const float factor = is_v == 0u
+            ? clamp(qk_clip / (sqrt(tot) + 1e-6), 0.0, 1.0)
+            : inversesqrt(tot / 128.0 + rms_eps);
+        val *= factor;
+
+        const uint pos = pos0 + r;
+        const uint slot = is_swa != 0u ? (pos % slots) : pos;
+        U32x2(c_buf + (uint64_t(slot) * uint64_t(C) + uint64_t(c0)) * 2u).v[0] =
+            uvec2(packHalf2x16(val.xy), packHalf2x16(val.zw));
+    }
+
+    for (uint k = 0u; k < hist_len; k++) {
+        F32x4(h_base + uint64_t(k * C + c0) * 4u).v[0] = ring[k];
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 28. Split-K + GQA-shared + 4-key-unrolled decode/verify attention
+//     (`inkling2_attn_split` + `inkling2_attn_combine`), head_dim = 128.
+//
+// Each workgroup processes `chunk_keys` keys (4 subgroups x `chunk_keys/4` keys,
+// unrolled 4 keys/step) for `g_step` (1..=4) query heads sharing ONE KV head
+// (`g_step` divides `nh / nkv`, so for Inkling 2 Mini G=3 -> 3x less KV reads).
+// `inkling2_attn_combine` merges chunks with the implicit zero attention sink
+// (`M = max(0, max_c m_c)`, `L = exp(-M) + sum_c l_c * exp(m_c - M)`) and
+// applies the optional sigmoid output gate.
+//
+// Split grid: (chunks, nh / g_step, rows), 128 threads (4 subgroups).
+// Split buffers: 0 q, 1 k_cache (F16), 2 v_cache (F16), 3 rel_table, 4 sinks,
+//                5 partial ([rows, nh, chunks, 130]), 6 q_clip (optional),
+//                7 out (used directly when chunks == 1), 8 gate (optional).
+// Split params: 9 nh, 10 nkv, 11 g_step, 12 pos0, 13 slots, 14 is_swa, 15 window,
+//               16 extent, 17 has_q_clip, 18 qk_clip, 19 log_floor, 20 log_alpha,
+//               21 chunks, 22 chunk_keys, 23 has_gate.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_glimmer_attn_split) || defined(KERNEL_inkling2_attn_split) || defined(KERNEL_inkling2_attn_split_rel_f32)
+#ifdef KERNEL_inkling2_attn_split_rel_f32
+#define ASP_P0 12u
+#else
+#define ASP_P0 9u
+#endif
+shared float asp_m[4];
+shared float asp_l[4];
+shared vec4 asp_acc[4][32];
+
+void main() {
+    const uint c = gl_WorkGroupID.x;
+    const uint y = gl_WorkGroupID.y;
+    const uint z = gl_WorkGroupID.z;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint nh = arg_u32(ASP_P0 + 0u);
+    const uint nkv = arg_u32(ASP_P0 + 1u);
+    const uint g_step = arg_u32(ASP_P0 + 2u);
+    const uint pos0 = arg_u32(ASP_P0 + 3u);
+    const uint slots = arg_u32(ASP_P0 + 4u);
+    const uint is_swa = arg_u32(ASP_P0 + 5u);
+    const uint window = arg_u32(ASP_P0 + 6u);
+    const uint extent = arg_u32(ASP_P0 + 7u);
+    const uint has_q_clip = arg_u32(ASP_P0 + 8u);
+    const float qk_clip = arg_f32(ASP_P0 + 9u);
+    const uint log_floor = arg_u32(ASP_P0 + 10u);
+    const float log_alpha = arg_f32(ASP_P0 + 11u);
+    const uint chunks = arg_u32(ASP_P0 + 12u);
+    const uint chunk_keys = arg_u32(ASP_P0 + 13u);
+    const uint has_gate = arg_u32(ASP_P0 + 14u);
+#ifdef KERNEL_inkling2_attn_split_rel_f32
+    const float rel_clip_thr = arg_f32(ASP_P0 + 15u);
+    const uint out_bf16 = arg_u32(ASP_P0 + 16u);
+#else
+    const uint out_bf16 = arg_u32(ASP_P0 + 15u);
+#endif
+
+    const uint r = z;
+    const uint h0 = y * g_step;
+    const uint kv_h = h0 / (nh / nkv);
+    const uint pos = pos0 + r;
+
+    vec4 q[4];
+    float sink[4];
+#ifdef KERNEL_inkling2_attn_split_rel_f32
+    vec4 r_vec[4];
+#else
+    uint64_t rel_row[4];
+#endif
+    float mx[4] = float[4](-1.0 / 0.0, -1.0 / 0.0, -1.0 / 0.0, -1.0 / 0.0);
+    float sum[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    vec4 acc[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+
+    float tau = 1.0;
+    if (log_alpha > 0.0 && log_floor > 0u) {
+        const float ratio = float(pos + 1u) / float(log_floor);
+        if (ratio > 1.0) tau = 1.0 + log_alpha * log(ratio);
+    }
+
+    [[unroll]] for (uint g = 0u; g < 4u; g++) {
+        if (g >= g_step) break;
+        const uint h = h0 + g;
+        const uint64_t q_off = (uint64_t(r) * uint64_t(nh) + uint64_t(h)) * 128u * 4u;
+        vec4 qv = F32x4(arg(0) + q_off).v[lane];
+        if (has_q_clip != 0u) {
+            qv *= F32x4(arg(6) + uint64_t(h) * 128u * 4u).v[lane];
+            const float norm = sqrt(subgroupAdd(dot(qv, qv))) + 1e-6;
+            const float factor = clamp(qk_clip / norm, 0.0, 1.0) * tau;
+            qv *= factor * inversesqrt(128.0);
+        } else {
+            qv *= inversesqrt(128.0);
+        }
+        q[g] = qv;
+#ifdef KERNEL_glimmer_attn_split
+        sink[g] = 0.0;
+#else
+        sink[g] = F32(arg(4)).v[r * nh + h];
+#endif
+#ifdef KERNEL_inkling2_attn_split_rel_f32
+        if (lane < 4u) {
+            const uint64_t R = arg(9) + 4u * ((uint64_t(r) * uint64_t(nh) + uint64_t(h)) * 16u + 4u * lane);
+            vec4 rv = F32x4(R).v[0];
+            if (rel_clip_thr > 0.0) {
+                const uint64_t RC = arg(11) + 4u * (uint64_t(h) * 16u + 4u * lane);
+                rv *= F32x4(RC).v[0];
+                float rsq = dot(rv, rv);
+                rsq += subgroupShuffleXor(rsq, 1u);
+                rsq += subgroupShuffleXor(rsq, 2u);
+                rv *= clamp(rel_clip_thr / (sqrt(rsq) + 1e-6), 0.0, 1.0) * tau;
+            }
+            r_vec[g] = rv;
+        }
+#else
+        rel_row[g] = arg(3) + (uint64_t(r) * uint64_t(nh) + uint64_t(h)) * uint64_t(extent) * 4u;
+#endif
+    }
+
+    const uint k_start = (is_swa != 0u && pos + 1u > window) ? (pos + 1u - window) : 0u;
+    const uint k_end = pos + 1u;
+    const uint keys_per_sg = chunk_keys >> 2u;
+    const uint first = k_start + c * chunk_keys + sg * keys_per_sg;
+    const uint last = min(first + keys_per_sg, k_end);
+
+    if (first < last) {
+        U32x2 kbuf = U32x2(arg(1) + uint64_t(kv_h) * 256u);
+        U32x2 vbuf = U32x2(arg(2) + uint64_t(kv_h) * 256u);
+        const uint kv_row = nkv * 32u;
+        uint slot = is_swa != 0u ? (first % slots) : first;
+
+        [[dont_unroll]] for (uint key = first; key < last; key += 4u) {
+            vec4 kr[4], vr[4];
+            const uint rem = last - 1u - key;
+            [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                uint su = slot + min(u, rem);
+                if (is_swa != 0u && su >= slots) su -= slots;
+                const uvec2 kp = kbuf.v[su * kv_row + lane];
+                const uvec2 vp = vbuf.v[su * kv_row + lane];
+                kr[u] = vec4(unpackHalf2x16(kp.x), unpackHalf2x16(kp.y));
+                vr[u] = vec4(unpackHalf2x16(vp.x), unpackHalf2x16(vp.y));
+            }
+            [[unroll]] for (uint g = 0u; g < 4u; g++) {
+                if (g >= g_step) break;
+                float sc[4];
+                float mn = mx[g];
+                [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                    const float d = subgroupAdd(dot(q[g], kr[u]));
+                    if (u <= rem) {
+                        const uint dist = pos - (key + u);
+#ifdef KERNEL_inkling2_attn_split_rel_f32
+                        float rb = 0.0;
+                        if (dist < extent) {
+                            const float part = lane < 4u
+                                ? dot(r_vec[g], F32x4(arg(10) + uint64_t(dist) * 64u).v[lane])
+                                : 0.0;
+                            float s4 = part + subgroupShuffleXor(part, 1u);
+                            s4 += subgroupShuffleXor(s4, 2u);
+                            rb = subgroupBroadcast(s4, 0u);
+                        }
+#else
+                        const float rb = dist < extent ? F32(rel_row[g]).v[dist] : 0.0;
+#endif
+                        sc[u] = d + rb - sink[g];
+                        mn = max(mn, sc[u]);
+                    } else {
+                        sc[u] = -1.0 / 0.0;
+                    }
+                }
+                const float a = mx[g] == -1.0 / 0.0 ? 0.0 : exp(mx[g] - mn);
+                sum[g] *= a;
+                float e[4];
+                [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                    e[u] = u <= rem ? exp(sc[u] - mn) : 0.0;
+                    sum[g] += e[u];
+                }
+                acc[g] = acc[g] * a + vr[0] * e[0] + vr[1] * e[1] + vr[2] * e[2] + vr[3] * e[3];
+                mx[g] = mn;
+            }
+            slot += 4u;
+            if (is_swa != 0u && slot >= slots) slot -= slots;
+        }
+    }
+
+    [[unroll]] for (uint g = 0u; g < 4u; g++) {
+        if (g >= g_step) break;
+        const uint h = h0 + g;
+        if (lane == 0u) {
+            asp_m[sg] = mx[g];
+            asp_l[sg] = sum[g];
+        }
+        asp_acc[sg][lane] = acc[g];
+        barrier();
+        if (sg == 0u) {
+            const float M = max(max(asp_m[0], asp_m[1]), max(asp_m[2], asp_m[3]));
+            const float f0 = (M == -1.0 / 0.0 || asp_m[0] == -1.0 / 0.0) ? 0.0 : exp(asp_m[0] - M);
+            const float f1 = (M == -1.0 / 0.0 || asp_m[1] == -1.0 / 0.0) ? 0.0 : exp(asp_m[1] - M);
+            const float f2 = (M == -1.0 / 0.0 || asp_m[2] == -1.0 / 0.0) ? 0.0 : exp(asp_m[2] - M);
+            const float f3 = (M == -1.0 / 0.0 || asp_m[3] == -1.0 / 0.0) ? 0.0 : exp(asp_m[3] - M);
+            const vec4 a = asp_acc[0][lane] * f0 + asp_acc[1][lane] * f1
+                         + asp_acc[2][lane] * f2 + asp_acc[3][lane] * f3;
+            const float l_tot = asp_l[0] * f0 + asp_l[1] * f1 + asp_l[2] * f2 + asp_l[3] * f3;
+            if (chunks == 1u) {
+#ifdef KERNEL_glimmer_attn_split
+                vec4 res = a / l_tot;
+#else
+                const float M0 = max(M, 0.0);
+                const float w = M == -1.0 / 0.0 ? 0.0 : exp(M - M0);
+                const float L = exp(-M0) + l_tot * w;
+                vec4 res = (M == -1.0 / 0.0) ? vec4(0.0) : ((a * w) / L);
+#endif
+                const uint64_t q_off = (uint64_t(r) * uint64_t(nh) + uint64_t(h)) * 128u * 4u;
+                if (has_gate != 0u) {
+                    const vec4 gv = F32x4(arg(8) + q_off).v[lane];
+                    res = res / (vec4(1.0) + exp(-gv));
+                }
+                if (out_bf16 != 0u) U32x2(arg(7) + (q_off >> 1u)).v[lane] = i2_bf16_words(res);
+                else F32x4(arg(7) + q_off).v[lane] = res;
+            } else {
+                const uint64_t P = arg(5) + 4u * (((uint64_t(r) * uint64_t(nh) + uint64_t(h)) * uint64_t(chunks) + uint64_t(c)) * 130u);
+                if (M == -1.0 / 0.0) {
+                    if (lane == 0u) {
+                        F32(P).v[0] = -1.0 / 0.0;
+                        F32(P).v[1] = 0.0;
+                    }
+                } else {
+                    F32x4(P + 8u).v[lane] = a;
+                    if (lane == 0u) {
+                        F32(P).v[0] = M;
+                        F32(P).v[1] = l_tot;
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+}
+#endif
+
+// Combine grid: (nh, rows, 1), 128 threads (1 thread per head_dim element 0..127).
+// Buffers: 0 partial, 1 out, 2 gate (optional).
+// Params: 3 nh, 4 chunks (<= 128), 5 has_gate.
+#if defined(KERNEL_inkling2_attn_combine) || defined(KERNEL_glimmer_attn_combine)
+shared float acb_m[128];
+shared float acb_w[128];
+shared float acb_lw[128];
+shared float acb_red_m[4];
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint r = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint nh = arg_u32(3);
+    const uint chunks = arg_u32(4);
+    const uint has_gate = arg_u32(5);
+    const uint out_bf16 = arg_u32(6);
+    const uint64_t P = arg(0) + 4u * ((uint64_t(r) * uint64_t(nh) + uint64_t(h)) * uint64_t(chunks) * 130u);
+
+    // Implicit zero attention sink at score 0.0 -> M >= 0.0.
+#ifdef KERNEL_glimmer_attn_combine
+    float mx = -1.0 / 0.0;
+#else
+    float mx = 0.0;
+#endif
+    if (tid < chunks) {
+        const float m = F32(P).v[tid * 130u];
+        acb_m[tid] = m;
+        mx = max(mx, m);
+    }
+    mx = subgroupMax(mx);
+    if (gl_SubgroupInvocationID == 0u) acb_red_m[gl_SubgroupID] = mx;
+    barrier();
+    const float M = max(max(acb_red_m[0], acb_red_m[1]), max(acb_red_m[2], acb_red_m[3]));
+
+    if (tid < chunks) {
+        const float m = acb_m[tid];
+        const float w = m == -1.0 / 0.0 ? 0.0 : exp(m - M);
+        acb_w[tid] = w;
+        acb_lw[tid] = w != 0.0 ? F32(P).v[tid * 130u + 1u] * w : 0.0;
+    }
+    barrier();
+
+    // Accumulate both L and a sequentially in chunk order so empty trailing chunks
+    // (w == 0) cannot alter floating-point rounding between decode(1) and verify(m).
+#ifdef KERNEL_glimmer_attn_combine
+    float L = 0.0;
+#else
+    float L = exp(-M);
+#endif
+    float a = 0.0;
+    for (uint c = 0u; c < chunks; c++) {
+        const float w = acb_w[c];
+        if (w != 0.0) {
+            L += acb_lw[c];
+            a += F32(P).v[c * 130u + 2u + tid] * w;
+        }
+    }
+    float res = a / L;
+    const uint64_t q_off = (uint64_t(r) * uint64_t(nh) + uint64_t(h)) * 128u * 4u;
+    if (has_gate != 0u) {
+        const float gv = F32(arg(2) + q_off).v[tid];
+        res = res / (1.0 + exp(-gv));
+    }
+    if (out_bf16 != 0u) {
+        const uint u = floatBitsToUint(res);
+        U16(arg(1) + (q_off >> 1u)).v[tid] = uint16_t((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u);
+    } else {
+        F32(arg(1) + q_off).v[tid] = res;
+    }
+}
+#endif
+
+// 4-way Z-split zero-barrier 1-subgroup combine for chunks <= 32 (480 WGs for 5x24 heads!).
+// Grid: (nh, rows, 4), 32 threads (each WG handles 32 contiguous dims = 1 exact 128B cache line/chunk).
+#ifdef KERNEL_inkling2_attn_combine_s32_z4
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint r = gl_WorkGroupID.y;
+    const uint dg = gl_WorkGroupID.z;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint d = dg * 32u + lane;
+    const uint nh = arg_u32(3);
+    const uint chunks = arg_u32(4);
+    const uint has_gate = arg_u32(5);
+    const uint out_bf16 = arg_u32(6);
+    const uint64_t P = arg(0) + 4u * ((uint64_t(r) * uint64_t(nh) + uint64_t(h)) * uint64_t(chunks) * 130u);
+
+    float m = 0.0;
+    float l = 0.0;
+    if (lane < chunks) {
+        m = F32(P).v[lane * 130u];
+        l = F32(P).v[lane * 130u + 1u];
+    }
+    const float M = max(0.0, subgroupMax(m));
+    const float w = (lane < chunks && m != -1.0 / 0.0) ? exp(m - M) : 0.0;
+    const float lw = w != 0.0 ? l * w : 0.0;
+
+    const bool all_valid = subgroupAdd(uint(m == -1.0 / 0.0)) == 0u;
+    float L = exp(-M);
+    float a = 0.0;
+    const uint64_t Pd = P + 4u * (2u + d);
+    if (all_valid) {
+        uint c = 0u;
+        for (; c + 3u < chunks; c += 4u) {
+            const float w0 = subgroupBroadcast(w, c + 0u);
+            const float w1 = subgroupBroadcast(w, c + 1u);
+            const float w2 = subgroupBroadcast(w, c + 2u);
+            const float w3 = subgroupBroadcast(w, c + 3u);
+            L += subgroupBroadcast(lw, c + 0u);
+            L += subgroupBroadcast(lw, c + 1u);
+            L += subgroupBroadcast(lw, c + 2u);
+            L += subgroupBroadcast(lw, c + 3u);
+            const float v0 = F32(Pd).v[(c + 0u) * 130u];
+            const float v1 = F32(Pd).v[(c + 1u) * 130u];
+            const float v2 = F32(Pd).v[(c + 2u) * 130u];
+            const float v3 = F32(Pd).v[(c + 3u) * 130u];
+            a += v0 * w0;
+            a += v1 * w1;
+            a += v2 * w2;
+            a += v3 * w3;
+        }
+        for (; c < chunks; c++) {
+            L += subgroupBroadcast(lw, c);
+            a += F32(Pd).v[c * 130u] * subgroupBroadcast(w, c);
+        }
+    } else {
+        for (uint c = 0u; c < chunks; c++) {
+            const float wc = subgroupBroadcast(w, c);
+            if (wc != 0.0) {
+                L += subgroupBroadcast(lw, c);
+                a += F32(Pd).v[c * 130u] * wc;
+            }
+        }
+    }
+    float res = a / L;
+    const uint64_t q_off = (uint64_t(r) * uint64_t(nh) + uint64_t(h)) * 128u * 4u;
+    if (has_gate != 0u) {
+        const float gv = F32(arg(2) + q_off).v[d];
+        res = res / (1.0 + exp(-gv));
+    }
+    if (out_bf16 != 0u) {
+        const uint u = floatBitsToUint(res);
+        const uint b0 = (u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u;
+        const uint b1 = subgroupShuffleXor(b0, 1u);
+        if ((lane & 1u) == 0u) U32(arg(1) + (q_off >> 1u)).v[d >> 1u] = b0 | (b1 << 16u);
+    } else {
+        F32(arg(1) + q_off).v[d] = res;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 29. Split-K + GQA-shared DSpark non-causal attention (hd = 128).
+//     Chunks 0..ctx_chunks cover ctx_kv[ctx_start..ctx_pos] (F16);
+//     final chunk c == ctx_chunks covers block_kv[0..block] (F32).
+//
+// Split grid: (ctx_chunks + 1, nh / g_step, block), 128 threads (4 subgroups).
+// Split buffers: 0 q, 1 k_ctx (F16), 2 v_ctx (F16), 3 k_blk (F32), 4 v_blk (F32),
+//                5 partial ([block, nh, ctx_chunks + 1, 130]).
+// Split params: 6 nh, 7 nkv, 8 g_step, 9 ctx_start, 10 ctx_pos, 11 block,
+//               12 ctx_chunks, 13 chunk_keys.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_inkling2_dspark_attn_split
+shared float dsp_m[4];
+shared float dsp_l[4];
+shared vec4 dsp_acc[4][32];
+
+void main() {
+    const uint c = gl_WorkGroupID.x;
+    const uint y = gl_WorkGroupID.y;
+    const uint r = gl_WorkGroupID.z;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint nh = arg_u32(6);
+    const uint nkv = arg_u32(7);
+    const uint g_step = arg_u32(8);
+    const uint ctx_start = arg_u32(9);
+    const uint ctx_pos = arg_u32(10);
+    const uint block = arg_u32(11);
+    const uint ctx_chunks = arg_u32(12);
+    const uint chunk_keys = arg_u32(13);
+    const uint total_chunks = ctx_chunks + 1u;
+
+    const uint h0 = y * g_step;
+    const uint kv_h = h0 / (nh / nkv);
+    const float scale = inversesqrt(128.0);
+
+    vec4 q[4];
+    float mx[4] = float[4](-1.0 / 0.0, -1.0 / 0.0, -1.0 / 0.0, -1.0 / 0.0);
+    float sum[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    vec4 acc[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+
+    [[unroll]] for (uint g = 0u; g < 4u; g++) {
+        if (g >= g_step) break;
+        const uint64_t q_off = (uint64_t(r) * uint64_t(nh) + uint64_t(h0 + g)) * 128u * 4u;
+        q[g] = F32x4(arg(0) + q_off).v[lane] * scale;
+    }
+
+    if (c < ctx_chunks) {
+        const uint keys_per_sg = chunk_keys >> 2u;
+        const uint first = ctx_start + c * chunk_keys + sg * keys_per_sg;
+        const uint last = min(first + keys_per_sg, ctx_pos);
+        if (first < last) {
+            U32x2 kbuf = U32x2(arg(1) + uint64_t(kv_h) * 256u);
+            U32x2 vbuf = U32x2(arg(2) + uint64_t(kv_h) * 256u);
+            const uint kv_row = nkv * 32u;
+            [[dont_unroll]] for (uint key = first; key < last; key += 4u) {
+                vec4 kr[4], vr[4];
+                const uint rem = last - 1u - key;
+                [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                    const uint su = key + min(u, rem);
+                    const uvec2 kp = kbuf.v[su * kv_row + lane];
+                    const uvec2 vp = vbuf.v[su * kv_row + lane];
+                    kr[u] = vec4(unpackHalf2x16(kp.x), unpackHalf2x16(kp.y));
+                    vr[u] = vec4(unpackHalf2x16(vp.x), unpackHalf2x16(vp.y));
+                }
+                [[unroll]] for (uint g = 0u; g < 4u; g++) {
+                    if (g >= g_step) break;
+                    float sc[4];
+                    float mn = mx[g];
+                    [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                        const float d = subgroupAdd(dot(q[g], kr[u]));
+                        sc[u] = u <= rem ? d : -1.0 / 0.0;
+                        mn = max(mn, sc[u]);
+                    }
+                    const float a = mx[g] == -1.0 / 0.0 ? 0.0 : exp(mx[g] - mn);
+                    sum[g] *= a;
+                    float e[4];
+                    [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                        e[u] = u <= rem ? exp(sc[u] - mn) : 0.0;
+                        sum[g] += e[u];
+                    }
+                    acc[g] = acc[g] * a + vr[0] * e[0] + vr[1] * e[1] + vr[2] * e[2] + vr[3] * e[3];
+                    mx[g] = mn;
+                }
+            }
+        }
+    } else {
+        // Final chunk: F32 block_kv[0..block] distributed across the 4 subgroups.
+        const uint kv_row = nkv * 32u;
+        F32x4 kblk = F32x4(arg(3) + uint64_t(kv_h) * 512u);
+        F32x4 vblk = F32x4(arg(4) + uint64_t(kv_h) * 512u);
+        for (uint b = sg; b < block; b += 4u) {
+            const vec4 kv = kblk.v[b * kv_row + lane];
+            const vec4 vv = vblk.v[b * kv_row + lane];
+            [[unroll]] for (uint g = 0u; g < 4u; g++) {
+                if (g >= g_step) break;
+                const float s = subgroupAdd(dot(q[g], kv));
+                const float mn = max(mx[g], s);
+                const float a = mx[g] == -1.0 / 0.0 ? 0.0 : exp(mx[g] - mn);
+                const float e = exp(s - mn);
+                sum[g] = sum[g] * a + e;
+                acc[g] = acc[g] * a + vv * e;
+                mx[g] = mn;
+            }
+        }
+    }
+
+    [[unroll]] for (uint g = 0u; g < 4u; g++) {
+        if (g >= g_step) break;
+        if (lane == 0u) {
+            dsp_m[sg] = mx[g];
+            dsp_l[sg] = sum[g];
+        }
+        dsp_acc[sg][lane] = acc[g];
+        barrier();
+        if (sg == 0u) {
+            const float M = max(max(dsp_m[0], dsp_m[1]), max(dsp_m[2], dsp_m[3]));
+            const uint64_t P = arg(5) + 4u * (((uint64_t(r) * uint64_t(nh) + uint64_t(h0 + g)) * uint64_t(total_chunks) + uint64_t(c)) * 130u);
+            if (M == -1.0 / 0.0) {
+                if (lane == 0u) {
+                    F32(P).v[0] = -1.0 / 0.0;
+                    F32(P).v[1] = 0.0;
+                }
+            } else {
+                const float f0 = dsp_m[0] == -1.0 / 0.0 ? 0.0 : exp(dsp_m[0] - M);
+                const float f1 = dsp_m[1] == -1.0 / 0.0 ? 0.0 : exp(dsp_m[1] - M);
+                const float f2 = dsp_m[2] == -1.0 / 0.0 ? 0.0 : exp(dsp_m[2] - M);
+                const float f3 = dsp_m[3] == -1.0 / 0.0 ? 0.0 : exp(dsp_m[3] - M);
+                const vec4 a = dsp_acc[0][lane] * f0 + dsp_acc[1][lane] * f1
+                             + dsp_acc[2][lane] * f2 + dsp_acc[3][lane] * f3;
+                F32x4(P + 8u).v[lane] = a;
+                if (lane == 0u) {
+                    F32(P).v[0] = M;
+                    F32(P).v[1] = dsp_l[0] * f0 + dsp_l[1] * f1 + dsp_l[2] * f2 + dsp_l[3] * f3;
+                }
+            }
+        }
+        barrier();
+    }
+}
+#endif
+
+// DSpark combine grid: (nh, block, 1), 128 threads.
+// Buffers: 0 partial, 1 out. Params: 2 nh, 3 total_chunks (<= 128).
+#ifdef KERNEL_inkling2_dspark_attn_combine
+shared float dcb_m[128];
+shared float dcb_w[128];
+shared float dcb_red_m[4];
+shared float dcb_red_l[4];
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint r = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint nh = arg_u32(2);
+    const uint chunks = arg_u32(3);
+    const uint64_t P = arg(0) + 4u * ((uint64_t(r) * uint64_t(nh) + uint64_t(h)) * uint64_t(chunks) * 130u);
+
+    float mx = -1.0 / 0.0;
+    if (tid < chunks) {
+        const float m = F32(P).v[tid * 130u];
+        dcb_m[tid] = m;
+        mx = m;
+    }
+    mx = subgroupMax(mx);
+    if (gl_SubgroupInvocationID == 0u) dcb_red_m[gl_SubgroupID] = mx;
+    barrier();
+    const float M = max(max(dcb_red_m[0], dcb_red_m[1]), max(dcb_red_m[2], dcb_red_m[3]));
+
+    float l_part = 0.0;
+    if (tid < chunks) {
+        const float m = dcb_m[tid];
+        const float w = m == -1.0 / 0.0 ? 0.0 : exp(m - M);
+        dcb_w[tid] = w;
+        if (w != 0.0) l_part = F32(P).v[tid * 130u + 1u] * w;
+    }
+    l_part = subgroupAdd(l_part);
+    if (gl_SubgroupInvocationID == 0u) dcb_red_l[gl_SubgroupID] = l_part;
+    barrier();
+    const float L = dcb_red_l[0] + dcb_red_l[1] + dcb_red_l[2] + dcb_red_l[3];
+
+    float a = 0.0;
+    for (uint c = 0u; c < chunks; c++) {
+        const float w = dcb_w[c];
+        if (w != 0.0) a += F32(P).v[c * 130u + 2u + tid] * w;
+    }
+    const uint64_t out_off = (uint64_t(r) * uint64_t(nh) + uint64_t(h)) * 128u * 4u;
+    F32(arg(1) + out_off).v[tid] = a / L;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 30. Parallel-across-rows prefill short_conv, history update, and kv_prep.
+//     Eliminates sequential `for (r = 0..rows)` loops during prompt prefill!
+//     History is read-only during prefill and updated after the barrier by
+//     `inkling2_sconv_hist_update` (requires `rows >= n_conv - 1`).
+// ---------------------------------------------------------------------------
+
+// Grid: (ceil(C / 256), rows, 1), 256 threads.
+// Buffers: 0 x, 1 weight, 2 dyn, 3 history (RO), 4 y, 5 res.
+// Params: 6 rows, 7 C, 8 n_conv, 9 n_heads, 10 has_res.
+#ifdef KERNEL_inkling2_sconv_prefill
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    const uint r = gl_WorkGroupID.y;
+    const uint C = arg_u32(7);
+    if (c >= C) return;
+    const uint n_conv = arg_u32(8);
+    const uint n_heads = arg_u32(9);
+    const uint has_res = arg_u32(10);
+    const uint hist_len = n_conv - 1u;
+
+    const uint64_t x_buf = arg(0);
+    const uint64_t w_buf = arg(1) + uint64_t(c) * uint64_t(n_conv) * 4u;
+    const uint64_t d_buf = arg(2);
+    const uint64_t h_buf = arg(3);
+
+    float ring[8];
+    for (uint k = 0u; k < n_conv; k++) {
+        const int src_r = int(r) + int(k) - int(hist_len);
+        if (src_r < 0) {
+            ring[k] = F32(h_buf).v[(k + r) * C + c];
+        } else {
+            ring[k] = F32(x_buf).v[uint(src_r) * C + c];
+        }
+    }
+    const float xr = ring[hist_len];
+    float acc = 0.0;
+    for (uint k = 0u; k < n_conv; k++) {
+        acc += ring[k] * F32(w_buf).v[k];
+    }
+    if (n_heads > 0u) {
+        const uint head = c / (C / n_heads);
+        const uint64_t d_off = (uint64_t(r) * uint64_t(n_heads) + uint64_t(head)) * uint64_t(n_conv) * 4u;
+        for (uint lag = 0u; lag < n_conv; lag++) {
+            acc += ring[n_conv - 1u - lag] * F32(d_buf + d_off).v[lag];
+        }
+    }
+    const float scale = inversesqrt(float(((n_heads > 0u ? 2u : 1u) * n_conv) + 1u));
+    float out_v = (xr + acc) * scale;
+    if (has_res != 0u) out_v += F32(arg(5)).v[r * C + c];
+    F32(arg(4)).v[r * C + c] = out_v;
+}
+#endif
+
+// Grid: (ceil(C / 256), 1, 1), 256 threads.
+// Buffers: 0 x, 1 history. Params: 2 rows (>= hist_len), 3 C, 4 hist_len.
+#ifdef KERNEL_inkling2_sconv_hist_update
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    const uint C = arg_u32(3);
+    if (c >= C) return;
+    const uint rows = arg_u32(2);
+    const uint hist_len = arg_u32(4);
+    const uint64_t x_buf = arg(0);
+    const uint64_t h_buf = arg(1);
+    const uint base_r = rows - hist_len;
+    for (uint k = 0u; k < hist_len; k++) {
+        F32(h_buf).v[k * C + c] = F32(x_buf).v[(base_r + k) * C + c];
+    }
+}
+#endif
+
+// Grid: (n_head_kv, 2, rows), 32 threads (1 subgroup = 32 lanes x vec4 = 128 head dims).
+// Zero barriers, zero shared memory; matches inkling2_kv_prep bit-for-bit.
+// Buffers: 0 k_raw, 1 v_raw, 2 k_conv_w, 3 v_conv_w, 4 k_dyn, 5 v_dyn,
+//          6 k_hist (RO), 7 v_hist (RO), 8 k_cache, 9 v_cache.
+// Params: 10 rows, 11 n_head_kv, 12 n_conv, 13 is_swa, 14 pos0, 15 slots,
+//         16 qk_clip, 17 rms_eps.
+#ifdef KERNEL_inkling2_kv_prep_prefill
+void main() {
+    const uint kh = gl_WorkGroupID.x;
+    const uint is_v = gl_WorkGroupID.y;
+    const uint r = gl_WorkGroupID.z;
+    const uint lane = gl_SubgroupInvocationID; // 0..31 -> 4 channels/lane = 128 head dims
+    const uint nkv = arg_u32(11);
+    const uint n_conv = arg_u32(12);
+    const uint is_swa = arg_u32(13);
+    const uint pos0 = arg_u32(14);
+    const uint slots = arg_u32(15);
+    const float qk_clip = arg_f32(16);
+    const float rms_eps = arg_f32(17);
+    const uint hist_len = n_conv - 1u;
+    const uint C = nkv * 128u;
+    const uint c0 = kh * 128u + lane * 4u;
+
+    const uint64_t x_buf = is_v == 0u ? arg(0) : arg(1);
+    const uint64_t w_base = is_v == 0u ? arg(2) : arg(3);
+    const uint64_t d_buf = is_v == 0u ? arg(4) : arg(5);
+    const uint64_t h_base = is_v == 0u ? arg(6) : arg(7);
+    const uint64_t c_buf = is_v == 0u ? arg(8) : arg(9);
+
+    const uint has_dyn = is_swa == 0u ? 1u : 0u;
+    const float scale = inversesqrt(float(((has_dyn != 0u ? 2u : 1u) * n_conv) + 1u));
+    vec4 val;
+    if (n_conv == 4u) {
+        const vec4 r0 = r < 3u
+            ? F32x4(h_base + uint64_t(r * C + c0) * 4u).v[0]
+            : F32x4(x_buf + uint64_t((r - 3u) * C + c0) * 4u).v[0];
+        const vec4 r1 = r < 2u
+            ? F32x4(h_base + uint64_t((1u + r) * C + c0) * 4u).v[0]
+            : F32x4(x_buf + uint64_t((r - 2u) * C + c0) * 4u).v[0];
+        const vec4 r2 = r < 1u
+            ? F32x4(h_base + uint64_t(2u * C + c0) * 4u).v[0]
+            : F32x4(x_buf + uint64_t((r - 1u) * C + c0) * 4u).v[0];
+        const vec4 xr = F32x4(x_buf + uint64_t(r * C + c0) * 4u).v[0];
+
+        const vec4 wa = F32x4(w_base + uint64_t(c0) * 16u).v[0];
+        const vec4 wb = F32x4(w_base + uint64_t(c0 + 1u) * 16u).v[0];
+        const vec4 wc = F32x4(w_base + uint64_t(c0 + 2u) * 16u).v[0];
+        const vec4 wd = F32x4(w_base + uint64_t(c0 + 3u) * 16u).v[0];
+        const vec4 w0 = vec4(wa.x, wb.x, wc.x, wd.x);
+        const vec4 w1 = vec4(wa.y, wb.y, wc.y, wd.y);
+        const vec4 w2 = vec4(wa.z, wb.z, wc.z, wd.z);
+        const vec4 w3 = vec4(wa.w, wb.w, wc.w, wd.w);
+
+        vec4 acc = r0 * w0 + r1 * w1 + r2 * w2 + xr * w3;
+        if (has_dyn != 0u) {
+            const uint64_t d_off = (uint64_t(r) * uint64_t(nkv) + uint64_t(kh)) * 16u;
+            const vec4 dv = F32x4(d_buf + d_off).v[0];
+            acc += xr * dv.x + r2 * dv.y + r1 * dv.z + r0 * dv.w;
+        }
+        val = (xr + acc) * scale;
+    } else {
+        vec4 ring[8];
+        for (uint k = 0u; k < n_conv; k++) {
+            const int src_r = int(r) + int(k) - int(hist_len);
+            if (src_r < 0) {
+                ring[k] = F32x4(h_base + uint64_t((k + r) * C + c0) * 4u).v[0];
+            } else {
+                ring[k] = F32x4(x_buf + uint64_t(uint(src_r) * C + c0) * 4u).v[0];
+            }
+        }
+        const vec4 xr = ring[hist_len];
+        vec4 acc = vec4(0.0);
+        for (uint k = 0u; k < n_conv; k++) {
+            const vec4 wk = vec4(
+                F32(w_base + uint64_t(c0) * uint64_t(n_conv) * 4u).v[k],
+                F32(w_base + uint64_t(c0 + 1u) * uint64_t(n_conv) * 4u).v[k],
+                F32(w_base + uint64_t(c0 + 2u) * uint64_t(n_conv) * 4u).v[k],
+                F32(w_base + uint64_t(c0 + 3u) * uint64_t(n_conv) * 4u).v[k]
+            );
+            acc += ring[k] * wk;
+        }
+        if (has_dyn != 0u) {
+            const uint64_t d_off = (uint64_t(r) * uint64_t(nkv) + uint64_t(kh)) * uint64_t(n_conv) * 4u;
+            for (uint lag = 0u; lag < n_conv; lag++) {
+                acc += ring[n_conv - 1u - lag] * F32(d_buf + d_off).v[lag];
+            }
+        }
+        val = (xr + acc) * scale;
+    }
+
+    const float tot = subgroupAdd(dot(val, val));
+    const float factor = is_v == 0u
+        ? clamp(qk_clip / (sqrt(tot) + 1e-6), 0.0, 1.0)
+        : inversesqrt(tot / 128.0 + rms_eps);
+    val *= factor;
+
+    const uint pos = pos0 + r;
+    const uint slot = is_swa != 0u ? (pos % slots) : pos;
+    U32x2(c_buf + (uint64_t(slot) * uint64_t(C) + uint64_t(c0)) * 2u).v[0] =
+        uvec2(packHalf2x16(val.xy), packHalf2x16(val.zw));
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// 35. Fused attention output BF16 GEMV + static post-attention short_conv_4
+//     (+ optional residual add + optional history trace) for m = 1..8.
+//
+// Eliminates the separate `inkling2_sconv_4` dispatch, barrier, and `wo_out`
+// DRAM round-trip on decode (m = 1) and speculative verify (m = 2..8).
+// Uses the same 2-rows/subgroup streaming BF16 GEMV reduction order as
+// `glm53_gemv_bf16_{m1_r2,r2_m*}` (256 threads = 8 subgroups x 2 rows = 16
+// output channels per workgroup).
+//
+// Grid: (ceil(H / 16), 1, 1), 256 threads (8 subgroups).
+// Buffers: 0 x (F32 [M, K]), 1 w (BF16 [H, K]), 2 conv_w (F32 [H, 4]),
+//          3 history (F32 [3, H]), 4 y (F32 [M, H]),
+//          5 trace (F32 [2 + M, H], optional), 6 res (F32 [M, H], optional).
+// With independent sessions (M = 2..4), slot 3 holds the first history.
+// The remaining M-1 histories start at slot 7. There is no trace.
+// A sequence uses one history for all M rows, with parameters at slot 7.
+// Params: H, K (multiple of 8), row_bytes, has_trace, has_res.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_inkling2_wo_sconv4_bf16_m1)
+#define WO_SCONV4_M 1u
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_m2)
+#define WO_SCONV4_M 2u
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_m3)
+#define WO_SCONV4_M 3u
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_m4)
+#define WO_SCONV4_M 4u
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_m5)
+#define WO_SCONV4_M 5u
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_m6)
+#define WO_SCONV4_M 6u
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_m7)
+#define WO_SCONV4_M 7u
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_m8)
+#define WO_SCONV4_M 8u
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_sessions_m2)
+#define WO_SCONV4_M 2u
+#define WO_SESSIONS
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_sessions_m3)
+#define WO_SCONV4_M 3u
+#define WO_SESSIONS
+#elif defined(KERNEL_inkling2_wo_sconv4_bf16_sessions_m4)
+#define WO_SCONV4_M 4u
+#define WO_SESSIONS
+#endif
+
+#ifdef WO_SCONV4_M
+void wo_sconv4_epilogue(
+    uint c,
+    uint H,
+    uint has_trace,
+    uint has_res,
+    uint64_t conv_w,
+    uint64_t h_buf,
+    uint64_t y_buf,
+    uint64_t t_buf,
+    uint64_t r_buf,
+    in float acc_m[WO_SCONV4_M]
+) {
+    const vec4 wv = I2ROF32x4(conv_w + uint64_t(c) * 16u).v[0];
+#ifndef WO_SESSIONS
+    float r0 = F32(h_buf).v[c];
+    float r1 = F32(h_buf).v[H + c];
+    float r2 = F32(h_buf).v[2u * H + c];
+    if (has_trace != 0u) {
+        F32(t_buf).v[c] = r1;
+        F32(t_buf).v[H + c] = r2;
+    }
+#endif
+    const float scale = inversesqrt(5.0);
+    [[unroll]] for (uint r = 0u; r < WO_SCONV4_M; r++) {
+#ifdef WO_SESSIONS
+        const uint64_t hist = r == 0u ? h_buf : arg(6u + r);
+        const float r0 = F32(hist).v[c];
+        const float r1 = F32(hist).v[H + c];
+        const float r2 = F32(hist).v[2u * H + c];
+#endif
+        const uint idx = r * H + c;
+        const float xr = acc_m[r];
+        const float conv = r0 * wv.x + r1 * wv.y + r2 * wv.z + xr * wv.w;
+        float out_v = (xr + conv) * scale;
+        if (has_res != 0u) out_v += F32(r_buf).v[idx];
+        F32(y_buf).v[idx] = out_v;
+#ifdef WO_SESSIONS
+        F32(hist).v[c] = r1;
+        F32(hist).v[H + c] = r2;
+        F32(hist).v[2u * H + c] = xr;
+#else
+        r0 = r1;
+        r1 = r2;
+        r2 = xr;
+        if (has_trace != 0u) {
+            F32(t_buf).v[(2u + r) * H + c] = xr;
+        }
+#endif
+    }
+#ifndef WO_SESSIONS
+    F32(h_buf).v[c] = r0;
+    F32(h_buf).v[H + c] = r1;
+    F32(h_buf).v[2u * H + c] = r2;
+#endif
+}
+
+void main() {
+    const uint64_t X = arg(0);
+    const uint64_t W = arg(1);
+    const uint64_t conv_w = arg(2);
+    const uint64_t h_buf = arg(3);
+    const uint64_t y_buf = arg(4);
+    const uint64_t t_buf = arg(5);
+    const uint64_t r_buf = arg(6);
+#ifdef WO_SESSIONS
+    const uint params = 6u + WO_SCONV4_M;
+#else
+    const uint params = 7u;
+#endif
+    const uint H = arg_u32(params);
+    const uint K = arg_u32(params + 1u);
+    const uint row_bytes = arg_u32(params + 2u);
+    const uint has_trace = arg_u32(params + 3u);
+    const uint has_res = arg_u32(params + 4u);
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint n0 = (gl_WorkGroupID.x * 8u + gl_SubgroupID) * 2u;
+    if (n0 >= H) return;
+    const bool live1 = n0 + 1u < H;
+    const uint64_t row0 = W + uint64_t(n0) * uint64_t(row_bytes);
+    const uint64_t row1 = W + uint64_t(live1 ? n0 + 1u : n0) * uint64_t(row_bytes);
+
+    float a0[WO_SCONV4_M], a1[WO_SCONV4_M];
+    [[unroll]] for (uint r = 0u; r < WO_SCONV4_M; r++) {
+        a0[r] = 0.0;
+        a1[r] = 0.0;
+    }
+
+    const uint64_t x_stride_b = 4u * uint64_t(K);
+    const uint chunks8 = K >> 3u;
+    // Partial unrolling at one row changes the bits stored in history
+    // on M1. Use the same loop at every width, as in BF16_X3_M.
+    [[dont_unroll]] for (uint c = lane; c < chunks8; c += 32u) {
+        const uint64_t toff_w = uint64_t(c) * 16u;
+        const uvec4 u0 = I2ROU32x4(row0 + toff_w).v[0];
+        const uvec4 u1 = I2ROU32x4(row1 + toff_w).v[0];
+        const vec4 w0a = vec4(uintBitsToFloat(u0.x << 16u), uintBitsToFloat(u0.x & 0xffff0000u),
+                              uintBitsToFloat(u0.y << 16u), uintBitsToFloat(u0.y & 0xffff0000u));
+        const vec4 w0b = vec4(uintBitsToFloat(u0.z << 16u), uintBitsToFloat(u0.z & 0xffff0000u),
+                              uintBitsToFloat(u0.w << 16u), uintBitsToFloat(u0.w & 0xffff0000u));
+        const vec4 w1a = vec4(uintBitsToFloat(u1.x << 16u), uintBitsToFloat(u1.x & 0xffff0000u),
+                              uintBitsToFloat(u1.y << 16u), uintBitsToFloat(u1.y & 0xffff0000u));
+        const vec4 w1b = vec4(uintBitsToFloat(u1.z << 16u), uintBitsToFloat(u1.z & 0xffff0000u),
+                              uintBitsToFloat(u1.w << 16u), uintBitsToFloat(u1.w & 0xffff0000u));
+        const uint64_t xq = X + uint64_t(c) * 32u;
+        [[unroll]] for (uint r = 0u; r < WO_SCONV4_M; r++) {
+            const uint64_t xr = xq + uint64_t(r) * x_stride_b;
+            const vec4 xa = I2ROF32x4(xr).v[0];
+            const vec4 xb = I2ROF32x4(xr + 16u).v[0];
+            a0[r] += dot(w0a, xa) + dot(w0b, xb);
+            a1[r] += dot(w1a, xa) + dot(w1b, xb);
+        }
+    }
+
+    [[unroll]] for (uint r = 0u; r < WO_SCONV4_M; r++) {
+        a0[r] = subgroupAdd(a0[r]);
+        a1[r] = subgroupAdd(a1[r]);
+    }
+    if (lane == 0u) {
+        wo_sconv4_epilogue(n0, H, has_trace, has_res, conv_w, h_buf, y_buf, t_buf, r_buf, a0);
+        if (live1) {
+            wo_sconv4_epilogue(n0 + 1u, H, has_trace, has_res, conv_w, h_buf, y_buf, t_buf, r_buf, a1);
+        }
+    }
+}
+#endif

@@ -176,7 +176,7 @@ lily supports the [`rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B`](https://huggingfac
 looped-core sidecar (`loop_sidecar.safetensors` + `loop_sidecar.json`, ~24.9 MiB)
 on top of any standard Qwen4-35B-A3B GGUF without re-quantizing or modifying
 the base weights (`src/qwen4exp/loop_sidecar.rs`, `src/kernels/loop_sidecar.rs`,
-`src/kernels/vulkan/loop_sidecar.comp`, `src/kernels/metal/loop_sidecar.metal`):
+`src/kernels/vulkan/loop_sidecar.comp`):
 
 - **Execution model**: shares the frozen base weights across `T` passes over
   the core block (`L12..L28`), injecting `WorkspaceEntry` at core entry (`L12`)

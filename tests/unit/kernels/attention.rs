@@ -2446,7 +2446,9 @@ fn attn_qkv_qsa_prep_q8_matches_unfused() {
     for (m, pos) in [(1usize, 5usize), (4, 17)] {
         let qg = Tensor::from_f32_as_bf16(
             &ctx,
-            &(0..m * nq * 2 * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect::<Vec<_>>(),
+            &(0..m * nq * 2 * d)
+                .map(|_| rng.gen_range(-1.0f32..1.0))
+                .collect::<Vec<_>>(),
             &[m, nq, 2 * d],
         )
         .unwrap();
@@ -2509,12 +2511,34 @@ fn attn_qkv_qsa_prep_q8_matches_unfused() {
             Rope::Delta(rope_delta),
         )
         .unwrap();
-        crate::kernels::qsa::qsa_scatter_keys(&ctx, &pass, &idx_qk, &ik_ref, n_idx, pos)
-            .unwrap();
+        crate::kernels::qsa::qsa_scatter_keys(
+            &ctx, &pass, &idx_qk, &ik_ref, n_idx, pos,
+        )
+        .unwrap();
         let did = attn_qkv_qsa_prep_q8(
-            &ctx, &pass, &qg, &q_norm, &q_fus, &g_fus, &k_new, &k_norm, &kc_fus, &v_new,
-            &vc_fus, &idx_qk, &idx_q_norm, &iq_fus, &ik_fus, nq, n_idx, rot, pos, m,
-            theta, eps, rope_delta,
+            &ctx,
+            &pass,
+            &qg,
+            &q_norm,
+            &q_fus,
+            &g_fus,
+            &k_new,
+            &k_norm,
+            &kc_fus,
+            &v_new,
+            &vc_fus,
+            &idx_qk,
+            &idx_q_norm,
+            &iq_fus,
+            &ik_fus,
+            nq,
+            n_idx,
+            rot,
+            pos,
+            m,
+            theta,
+            eps,
+            rope_delta,
         )
         .unwrap();
         assert!(did);
@@ -2549,8 +2573,10 @@ fn sdpa_decode_single_q8_gate_matches_split_and_sigmoid() {
     let stats = Tensor::zeros(&ctx, &[nq * splits * 2], DType::F32).unwrap();
     let scale = 1.0f32 / (d as f32).sqrt();
 
-    let kv: Vec<f32> = (0..cap * kvh * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
-    let vv: Vec<f32> = (0..cap * kvh * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let kv: Vec<f32> =
+        (0..cap * kvh * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+    let vv: Vec<f32> =
+        (0..cap * kvh * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
     let qv: Vec<f32> = (0..nq * d).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
     let gv: Vec<f32> = (0..nq * d).map(|_| rng.gen_range(-3.0f32..3.0)).collect();
 
@@ -2781,4 +2807,165 @@ fn sdpa_decode_split64_gated_rows_matches_cpu_means() -> Result<()> {
         }
     }
     Ok(())
+}
+
+// --- NVFP4 block-16 KV cache CPU reference & exact bit tests ---
+
+#[test]
+fn nvfp4_format_metadata_and_row_sizing() {
+    assert_eq!(KvFormat::Nvfp4.name(), "nvfp4");
+    assert_eq!("nvfp4".parse::<KvFormat>().unwrap(), KvFormat::Nvfp4);
+    assert_eq!(KvFormat::Nvfp4.row_bytes(16), 9);
+    assert_eq!(KvFormat::Nvfp4.row_bytes(256), 144);
+    assert_eq!(KvFormat::Nvfp4.row_bytes(256), 144);
+    assert_eq!(KvFormat::Q8.row_bytes(256), 272);
+    assert_eq!(KvFormat::Bf16.row_bytes(256), 512);
+    assert!(KvFormat::Nvfp4.row_bytes(256) * 2 <= KvFormat::Q8.row_bytes(256) + 16);
+}
+
+#[test]
+fn nvfp4_e4m3_scale_subnormals_normals_and_roundtrip() {
+    // Zero clamps to 2^-9 (E4M3 byte 0x01).
+    let (s0, b0) = nvfp4_f32_to_e4m3_rne(0.0);
+    assert_eq!(b0, 0x01);
+    assert_eq!(s0, 2f32.powi(-9));
+
+    // Subnormal max (7 * 2^-9) and carry into smallest normal (2^-6 = 0x08).
+    let (s_sub, b_sub) = nvfp4_f32_to_e4m3_rne(6.0 * 7.0 * 2f32.powi(-9));
+    assert_eq!(b_sub, 0x07);
+    assert_eq!(s_sub, 7.0 * 2f32.powi(-9));
+    let (s_carry, b_carry) = nvfp4_f32_to_e4m3_rne(6.0 * 7.5 * 2f32.powi(-9));
+    assert_eq!(b_carry, 0x08);
+    assert_eq!(s_carry, 2f32.powi(-6));
+
+    // Subnormal tie-to-even: 2.5 * 2^-9 rounds to 2 * 2^-9 (even).
+    let (_, b_tie) = nvfp4_f32_to_e4m3_rne(6.0 * 2.5 * 2f32.powi(-9));
+    assert_eq!(b_tie, 0x02);
+
+    // Max finite E4M3 = 448.0 (0x7E); larger finite inputs clamp to 0x7E (never 0x7F NaN).
+    let (s_max, b_max) = nvfp4_f32_to_e4m3_rne(6.0 * 448.0);
+    assert_eq!(b_max, 0x7E);
+    assert_eq!(s_max, 448.0);
+    let (s_huge, b_huge) = nvfp4_f32_to_e4m3_rne(1.0e20);
+    assert_eq!(b_huge, 0x7E);
+    assert_eq!(s_huge, 448.0);
+
+    // Every finite E4M3 byte 0x01..=0x7E round-trips identically.
+    for byte in 0x01u8..=0x7Eu8 {
+        let s = nvfp4_e4m3_to_f32(byte);
+        assert!(s.is_finite() && s > 0.0, "byte={byte:#x} s={s}");
+        let (s2, b2) = nvfp4_f32_to_e4m3_rne(6.0 * s);
+        assert_eq!(b2, byte, "byte={byte:#x} -> s={s} -> b2={b2:#x}");
+        assert_eq!(s2.to_bits(), s.to_bits());
+    }
+    assert!(nvfp4_e4m3_to_f32(NVFP4_NAN_SCALE).is_nan());
+}
+
+#[test]
+fn nvfp4_e2m1_ties_to_even_and_sign_bits() {
+    let scale = 1.0f32;
+    let bf = |x: f32| half::bf16::from_f32(x).to_bits();
+    // Zero and -0.0 both map to unsigned code 0 (never negative zero code 8).
+    assert_eq!(nvfp4_encode_code(bf(0.0), scale), 0);
+    assert_eq!(nvfp4_encode_code(bf(-0.0), scale), 0);
+    // Midpoints {0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0}: ties go to even codes {0,2,2,4,4,6,6}.
+    let cases = [
+        (0.25, 0u8),
+        (0.75, 2),
+        (1.25, 2),
+        (1.75, 4),
+        (2.50, 4),
+        (3.50, 6),
+        (5.00, 6),
+        (-0.25, 0),
+        (-0.75, 2 | 8),
+        (-1.25, 2 | 8),
+        (-1.75, 4 | 8),
+        (-2.50, 4 | 8),
+        (-3.50, 6 | 8),
+        (-5.00, 6 | 8),
+        (6.00, 7),
+        (-6.00, 7 | 8),
+        (100.0, 7),
+        (-100.0, 7 | 8),
+    ];
+    for (x, want) in cases {
+        assert_eq!(nvfp4_encode_code(bf(x), scale), want, "x={x}");
+    }
+}
+
+#[test]
+fn nvfp4_exhaustive_decode_exact_in_bf16_and_nan_marker() {
+    // Check all 16 codes x 128 scale bytes against Splash's fast FP32->BF16 rule:
+    // every finite product has zero low 16 FP32 bits (exact in BF16).
+    for byte in 0u8..=0x7Fu8 {
+        let mut codes = [0u8; 8];
+        for j in 0..8 {
+            // Pack dim 2j = code 2j (low nibble), dim 2j+1 = code 2j+1 (high nibble).
+            codes[j] = (2 * j as u8) | (((2 * j + 1) as u8) << 4);
+        }
+        let f32s = nvfp4_dequantize_block_f32(&codes, byte);
+        let bf16s = nvfp4_dequantize_block_bf16(&codes, byte);
+        if byte == NVFP4_NAN_SCALE {
+            assert!(f32s.iter().all(|x| x.is_nan()));
+            assert!(bf16s.iter().all(|&b| b == 0x7FC0));
+            continue;
+        }
+        let scale = nvfp4_e4m3_to_f32(byte);
+        for d in 0..16 {
+            let expected = nvfp4_decode_code(d as u8, scale);
+            assert_eq!(f32s[d].to_bits(), expected.to_bits(), "byte={byte:#x} d={d}");
+            // Exact in BF16: low 16 FP32 bits must be zero for every finite product!
+            assert_eq!(
+                expected.to_bits() & 0xFFFF,
+                0,
+                "byte={byte:#x} d={d} expected={expected} not exact in bf16"
+            );
+            assert_eq!(
+                bf16s[d],
+                (expected.to_bits() >> 16) as u16,
+                "byte={byte:#x} d={d}"
+            );
+        }
+    }
+}
+
+#[test]
+fn nvfp4_block_packing_nibble_order_and_nonfinite_marker() {
+    let bf = |x: f32| half::bf16::from_f32(x).to_bits();
+    let vals: [u16; 16] = [
+        bf(0.0),
+        bf(6.0),
+        bf(-6.0),
+        bf(1.0),
+        bf(-1.0),
+        bf(2.0),
+        bf(-2.0),
+        bf(3.0),
+        bf(-3.0),
+        bf(4.0),
+        bf(-4.0),
+        bf(0.5),
+        bf(-0.5),
+        bf(1.5),
+        bf(-1.5),
+        bf(0.0),
+    ];
+    let (packed, sb) = nvfp4_quantize_block_bf16(&vals);
+    assert_eq!(sb, 0x38); // scale = 1.0
+    // dim 0 (0) low, dim 1 (6 -> 7) high -> 0x70
+    assert_eq!(packed[0], 0x70);
+    // dim 2 (-6 -> 0xF) low, dim 3 (1 -> 2) high -> 0x2F
+    assert_eq!(packed[1], 0x2F);
+    let deq = nvfp4_dequantize_block_bf16(&packed, sb);
+    assert_eq!(deq, vals, "exact E2M1 grid values must round-trip bit-identically");
+
+    for bad_bits in [0x7FC0u16, 0x7F80u16, 0xFF80u16, 0x7F81u16] {
+        let mut block = vals;
+        block[9] = bad_bits;
+        let (_, sb_bad) = nvfp4_quantize_block_bf16(&block);
+        assert_eq!(sb_bad, NVFP4_NAN_SCALE, "bad_bits={bad_bits:#x}");
+        let deq_bad = nvfp4_dequantize_block_bf16(&[0x12; 8], sb_bad);
+        assert!(deq_bad.iter().all(|&b| b == 0x7FC0));
+    }
 }

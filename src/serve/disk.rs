@@ -844,51 +844,6 @@ fn eviction_line(entry: &DiskEntry, why: &str) -> String {
 }
 
 /// Bytes available to this user on the volume holding `path`.
-#[cfg(target_os = "macos")]
-fn available_bytes(path: &Path) -> Option<u64> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    // Darwin's `struct statvfs`: block counts are `unsigned int`.
-    #[repr(C)]
-    struct StatVfs {
-        f_bsize: u64,
-        f_frsize: u64,
-        f_blocks: u32,
-        f_bfree: u32,
-        f_bavail: u32,
-        f_files: u32,
-        f_ffree: u32,
-        f_favail: u32,
-        f_fsid: u64,
-        f_flag: u64,
-        f_namemax: u64,
-    }
-    unsafe extern "C" {
-        fn statvfs(path: *const std::ffi::c_char, buf: *mut StatVfs) -> i32;
-    }
-    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut st = StatVfs {
-        f_bsize: 0,
-        f_frsize: 0,
-        f_blocks: 0,
-        f_bfree: 0,
-        f_bavail: 0,
-        f_files: 0,
-        f_ffree: 0,
-        f_favail: 0,
-        f_fsid: 0,
-        f_flag: 0,
-        f_namemax: 0,
-    };
-    // SAFETY: valid NUL-terminated path and a properly sized out-struct.
-    let rc = unsafe { statvfs(c.as_ptr(), &mut st) };
-    (rc == 0).then(|| u64::from(st.f_bavail) * st.f_frsize)
-}
-
-/// Bytes available to this user on the volume holding `path`, from the
-/// `libc` crate's `statvfs` (Linux's layout: 64-bit block counts, unlike
-/// Darwin's 32-bit ones above).
-#[cfg(target_os = "linux")]
 fn available_bytes(path: &Path) -> Option<u64> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;

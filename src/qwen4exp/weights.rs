@@ -398,6 +398,19 @@ fn load_hc(
     } else {
         None
     };
+    for (label, w) in [
+        ("input_mix_weight_down", Some(&down)),
+        ("input_mix_weight_up", Some(&up)),
+        ("block_inject_weight", inject.as_ref()),
+    ] {
+        if let Some(Ok(a)) = w.map(LinearWeights::affine) {
+            ensure!(
+                a.mode() == crate::weights::QuantMode::Affine,
+                "{label}: hyper-connection weights require affine quantization, got {:?}",
+                a.mode()
+            );
+        }
+    }
     Ok(HcWeights { norm, down, up, inject })
 }
 
@@ -633,13 +646,18 @@ fn load_ffn(
             let expert_down =
                 loader.linear(&[&format!("{p}mlp.{experts_dir}.down_proj")], i)?;
             expert_down.expect_features(e * h, i, "expert down_proj")?;
-            #[cfg(not(target_os = "linux"))]
             for (label, w) in [
                 ("expert gate_proj", &expert_gate),
                 ("expert up_proj", &expert_up),
                 ("expert down_proj", &expert_down),
             ] {
                 if let Ok(a) = w.affine() {
+                    ensure!(
+                        a.mode() == crate::weights::QuantMode::Affine,
+                        "{label}: MoE experts require affine quantization, got {:?}",
+                        a.mode()
+                    );
+                    #[cfg(not(target_os = "linux"))]
                     ensure!(
                         a.bits == 4,
                         "{label}: {}-bit affine experts are supported on Linux Vulkan only",
@@ -821,17 +839,16 @@ fn load_ple(
             total_rows += wm.shape[0];
             let cols = wm.shape[1];
             let scols = sm.shape[1];
-            ensure!(
-                cols > 0
-                    && head_dim.is_multiple_of(cols)
-                    && matches!(32 * cols / head_dim, 4 | 8),
-                "{base}: cannot infer n-gram bit width from cols={cols}, head_dim={head_dim}"
-            );
+            let b =
+                crate::weights::infer_affine_bits(cols, head_dim).with_context(|| {
+                    format!(
+                        "{base}: cannot infer n-gram bit width from cols={cols}, head_dim={head_dim}"
+                    )
+                })?;
             ensure!(
                 scols > 0 && head_dim.is_multiple_of(scols),
                 "{base}: cannot infer n-gram group size from scales cols={scols}, head_dim={head_dim}"
             );
-            let b = 32 * cols / head_dim;
             let gs = head_dim / scols;
             ensure!(
                 gs.is_power_of_two() && gs >= 8,
@@ -865,7 +882,7 @@ fn load_ple(
         NgramStorage::Resident => {
             let shard_refs: Vec<&str> =
                 shard_names.iter().map(String::as_str).collect();
-            let table = loader.linear_grouped(
+            let table = loader.linear_grouped_native(
                 &shard_refs,
                 ple.head_dim(),
                 ple.quantization.group_size,
@@ -886,8 +903,8 @@ fn load_ple(
         }
         NgramStorage::Paged => {
             ensure!(
-                matches!(ple.quantization.bits, 4 | 8),
-                "paged n-gram table supports 4-bit and 8-bit tables only, got {}",
+                matches!(ple.quantization.bits, 2 | 3 | 4 | 5 | 6 | 8),
+                "paged n-gram table supports 2/3/4/5/6/8-bit tables only, got {}",
                 ple.quantization.bits
             );
             for base in &shard_names {
@@ -1022,6 +1039,14 @@ pub fn load(
     );
     if layout == CheckpointLayout::Omlx {
         loader = loader.with_inferred_bits();
+        // Keep lossless 6-bit -> 8-bit unpacking as the default so 6-bit layers
+        // (e.g. lm_head in oQ4e / oQ6e) hit the tuned Q8 skinny/NAX/HC kernels;
+        // 2/3/5-bit tensors still stay natively packed, and `LILY_NATIVE_Q6=1`
+        // opts into native 6-bit storage for memory-constrained setups.
+        #[cfg(target_os = "linux")]
+        if std::env::var("LILY_NATIVE_Q6").ok().as_deref() == Some("1") {
+            loader = loader.with_native_ext_bits();
+        }
     }
     let h = config.hidden_size;
 

@@ -8,7 +8,7 @@ use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 use crate::weights::QuantWeights;
 
-const SOURCE: &str = include_str!("metal/skinny.metal");
+const SOURCE: &str = "";
 
 /// Weight rows per threadgroup; must match `SKINNY_SG` in skinny.metal.
 const ROWS_PER_TG: usize = 4;
@@ -110,7 +110,8 @@ fn cmat_supported(
     if m == 0 || m > DENSE_SMALLM_THRESHOLD {
         return false;
     }
-    if !matches!(w.bits, 4 | 8)
+    if w.mode() != crate::weights::QuantMode::Affine
+        || !matches!(w.bits, 4 | 8)
         || !gs.is_power_of_two()
         || gs < 16
         || k < gs
@@ -627,7 +628,8 @@ fn q8_reg_routes(m: usize, w: &QuantWeights, c: &Tensor) -> bool {
         DType::F32 => w.out_features() >= WIDE_N_MIN,
         _ => false,
     };
-    w.bits == 8
+    w.mode() == crate::weights::QuantMode::Affine
+        && w.bits == 8
         && wide_enough
         && (1..=REG_MAX_M).contains(&m)
         && w.group_size.is_multiple_of(16)

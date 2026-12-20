@@ -6933,9 +6933,8 @@ fn compile_gated_ffn(
 /// `Y[M, out_c] = GELU(X @ W_up^T + b_up) @ W_down^T + b_down`
 /// into a single multi-task H16/H17 `.hwx` program.
 ///
-/// For FP16 weights, `.gelu` is fused directly into `W_up`'s Neural Engine LUT
-/// epilogue. For INT8/INT4 weights, each `W_up` slice chains in on-chip L2 SRAM
-/// into a standalone NE `.gelu` LUT task before writing to `__DATA,__bss` scratch.
+/// For FP16, INT8, and INT4 weights, `.gelu` is fused directly into `W_up`'s
+/// Neural Engine LUT epilogue before writing to `__DATA,__bss` scratch.
 pub fn compile_gelu_mlp(
     target_chip: u32,
     m: usize,

@@ -928,39 +928,8 @@ impl Plan {
     }
 }
 
-/// Puts the calling thread at utility QoS with utility disk I/O: the write
-/// ahead yields the CPU and the SSD to the request that is running (its
-/// n-gram page reads above all) and to interactive work, yet finishes in
-/// about the time it would take in the foreground on an idle machine.
+/// Nice 10 and the lowest best-effort I/O priority (`crate::priority`).
 /// Best effort.
-#[cfg(target_os = "macos")]
-fn lower_writer_priority() {
-    const QOS_CLASS_UTILITY: u32 = 0x11;
-    const IOPOL_TYPE_DISK: std::ffi::c_int = 0;
-    const IOPOL_SCOPE_THREAD: std::ffi::c_int = 1;
-    const IOPOL_UTILITY: std::ffi::c_int = 4;
-    unsafe extern "C" {
-        fn pthread_set_qos_class_self_np(
-            qos: u32,
-            relative: std::ffi::c_int,
-        ) -> std::ffi::c_int;
-        fn setiopolicy_np(
-            iotype: std::ffi::c_int,
-            scope: std::ffi::c_int,
-            policy: std::ffi::c_int,
-        ) -> std::ffi::c_int;
-    }
-    // SAFETY: both calls only change the calling thread's own policy.
-    unsafe {
-        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
-        setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_UTILITY);
-    }
-}
-
-/// Linux: nice 10 and the lowest best-effort I/O priority
-/// (`crate::priority`), the nearest to utility QoS with utility I/O. Best
-/// effort.
-#[cfg(target_os = "linux")]
 fn lower_writer_priority() {
     crate::priority::lower_current_thread(crate::priority::Class::Utility);
 }

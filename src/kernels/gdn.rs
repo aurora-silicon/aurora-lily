@@ -12,7 +12,7 @@ pub const GDN_HEAD_DIM: usize = 128;
 /// Prefill conv1d tile width; must match `CONV_TILE` in gdn.metal.
 pub const CONV1D_PREFILL_TILE: usize = 64;
 
-const SOURCE: &str = include_str!("metal/gdn.metal");
+const SOURCE: &str = "";
 
 /// Recurrent state is F32 because rounding compounds across tokens.
 pub const GDN_STATE_DTYPE: DType = DType::F32;

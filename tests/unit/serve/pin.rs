@@ -125,62 +125,11 @@ fn modes_parse() {
     assert!("on".parse::<PinMode>().is_err());
 }
 
-// --- the pin itself, on small Metal buffers -------------------------------
+// --- the pin itself, on small GPU buffers ---------------------------------
 
-/// The user wiring of the VM entry that holds `address`: nonzero while it
-/// is `mlock`ed (`mach_vm_region`, `VM_REGION_BASIC_INFO_64`).
-#[cfg(target_os = "macos")]
-fn user_wired_count(address: usize) -> u16 {
-    #[repr(C, packed(4))]
-    #[derive(Default)]
-    struct BasicInfo64 {
-        protection: i32,
-        max_protection: i32,
-        inheritance: u32,
-        shared: u32,
-        reserved: u32,
-        offset: u64,
-        behavior: i32,
-        user_wired_count: u16,
-    }
-    unsafe extern "C" {
-        static mach_task_self_: u32;
-        fn mach_vm_region(
-            task: u32,
-            address: *mut u64,
-            size: *mut u64,
-            flavor: i32,
-            info: *mut i32,
-            count: *mut u32,
-            object_name: *mut u32,
-        ) -> i32;
-    }
-    const VM_REGION_BASIC_INFO_64: i32 = 9;
-    let mut info = BasicInfo64::default();
-    let mut count = (std::mem::size_of::<BasicInfo64>() / 4) as u32;
-    let (mut addr, mut size, mut object) = (address as u64, 0u64, 0u32);
-    // SAFETY: out-pointers to locals of the flavor's layout and length.
-    let rc = unsafe {
-        mach_vm_region(
-            mach_task_self_,
-            &mut addr,
-            &mut size,
-            VM_REGION_BASIC_INFO_64,
-            (&raw mut info).cast(),
-            &mut count,
-            &mut object,
-        )
-    };
-    assert_eq!(rc, 0, "mach_vm_region");
-    assert!(addr as usize <= address, "no region holds {address:#x}");
-    info.user_wired_count
-}
-
-/// Linux: 1 while the mapping that holds `address` is `mlock`ed (its
-/// `VmFlags` in `/proc/self/smaps` carry `lo`, `VM_LOCKED`), 0 otherwise.
-/// Linux keeps no count, only the flag on the whole mapping. Not what the
-/// pin does there (see `wired`); kept for the host memory of other tests.
-#[cfg(target_os = "linux")]
+/// 1 while the mapping that holds `address` is `mlock`ed (its `VmFlags` in
+/// `/proc/self/smaps` carry `lo`, `VM_LOCKED`), 0 otherwise. Kept for the host
+/// memory of other tests.
 #[allow(dead_code)]
 fn user_wired_count(address: usize) -> u16 {
     let smaps = std::fs::read_to_string("/proc/self/smaps").expect("smaps");
@@ -215,17 +164,8 @@ fn buffers(ctx: &MetalContext) -> Vec<Buffer> {
         .collect()
 }
 
-#[cfg(target_os = "macos")]
-fn wired(buffers: &[Buffer]) -> Vec<bool> {
-    buffers
-        .iter()
-        .map(|b| user_wired_count(b.contents().as_ptr() as usize) > 0)
-        .collect()
-}
-
-/// Linux: whether each buffer's GPU memory is kept resident (memory
-/// priority 1.0), which is how the pin wires it there.
-#[cfg(target_os = "linux")]
+/// Whether each buffer's GPU memory is kept resident (memory priority 1.0),
+/// which is how the pin wires it.
 fn wired(buffers: &[Buffer]) -> Vec<bool> {
     buffers.iter().map(|b| b.kept_resident()).collect()
 }
@@ -340,13 +280,8 @@ fn the_pin_keeps_its_buffers_alive_and_unlocks_before_releasing_them() {
     // The engine drops its model (the other handles) while the pin lives:
     // the memory stays allocated, and locked.
     assert!(handles.iter().all(|h| h.upgrade().is_some()));
-    #[cfg(target_os = "macos")]
-    assert!(user_wired_count(first) > 0);
-    #[cfg(target_os = "linux")]
-    {
-        let _ = first;
-        assert!(handles[0].upgrade().is_some_and(|b| b.kept_resident()));
-    }
+    let _ = first;
+    assert!(handles[0].upgrade().is_some_and(|b| b.kept_resident()));
     // Dropping the pin unlocks first, then frees.
     drop(pin);
     assert!(
@@ -572,11 +507,7 @@ fn a_failed_lock_unlocks_what_it_locked_and_waits_for_the_next_period() {
     let bufs = buffers(&ctx);
     let mut pin = WeightPin::new(bufs.clone(), PinDecision::Pin, 60, normal_pressure)
         .expect("pin");
-    // A last range that cannot be locked: an address nothing maps.
-    #[cfg(not(target_os = "linux"))]
-    pin.shared.lock().locks.push((8usize << 40, 1usize << 20));
-    // Linux: as on a device that cannot keep memory resident.
-    #[cfg(target_os = "linux")]
+    // Simulate a device that cannot keep memory resident.
     let residencies = pin.shared.lock().locks.take();
     let t0 = Instant::now();
     assert!(!pin.before_request(t0).pinned(), "the lock failed");
@@ -588,12 +519,7 @@ fn a_failed_lock_unlocks_what_it_locked_and_waits_for_the_next_period() {
     pin.after_request(t0);
     assert_eq!(pin.keep_warm_remaining(t0), None, "unpinned: no keep-alive");
     // Not retried within the period...
-    #[cfg(not(target_os = "linux"))]
-    pin.shared.lock().locks.pop();
-    #[cfg(target_os = "linux")]
-    {
-        pin.shared.lock().locks = residencies;
-    }
+    pin.shared.lock().locks = residencies;
     assert!(!pin.before_request(t0 + Duration::from_secs(30)).pinned());
     pin.after_request(t0 + Duration::from_secs(30));
     // ...but at the next one.

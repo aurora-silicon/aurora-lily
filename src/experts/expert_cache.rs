@@ -1251,17 +1251,10 @@ impl Drop for Warmer {
     }
 }
 
-/// Spawns the GPU warmer thread when enabled: on by default on macOS (where
-/// AGX drops clocks after ~0.5 ms of idle), opt-in via `LILY_EXPERT_WARM=1` on
-/// Linux Vulkan (avoiding a second Vulkan device on tight 16 GB laptops).
+/// Spawns the GPU warmer thread when opted in via `LILY_EXPERT_WARM=1`
+/// (off by default to avoid a second Vulkan device on tight 16 GB laptops).
 fn spawn_warmer_if_enabled() -> Option<Warmer> {
-    let default_on = cfg!(target_os = "macos");
-    let on = match std::env::var("LILY_EXPERT_WARM").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => default_on,
-    };
-    if !on {
+    if std::env::var("LILY_EXPERT_WARM").as_deref() != Ok("1") {
         return None;
     }
     match Warmer::spawn() {

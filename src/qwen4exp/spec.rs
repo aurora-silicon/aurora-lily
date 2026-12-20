@@ -102,16 +102,12 @@ const DRAFT_MIN_PROB: [f32; MAX_DRAFTS] =
 /// `LILY_DRAFT_GATE=0` verifies every proposal. Linux only: the confidence
 /// kernels exist only in GLSL.
 pub(super) fn draft_gate_env() -> bool {
-    cfg!(target_os = "linux")
-        && std::env::var("LILY_DRAFT_GATE").map_or(true, |v| v != "0")
+    cfg!(target_os = "linux") && crate::spec::control::draft_gate_env()
 }
 
 /// The proposals the gate keeps of `tokens` drawn with `probs` (MTP head).
-fn gate_proposals(mut tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
-    let keep =
-        probs.iter().zip(DRAFT_MIN_PROB).take_while(|(p, min)| **p >= *min).count();
-    tokens.truncate(keep);
-    tokens
+fn gate_proposals(tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
+    crate::spec::control::gate_mtp_proposals(tokens, probs, &DRAFT_MIN_PROB)
 }
 
 /// Optimal per-step verify truncation for DFlash2 using cumulative selector
@@ -122,7 +118,7 @@ fn gate_proposals(mut tokens: Vec<u32>, probs: &[f32]) -> Vec<u32> {
 /// factor maps top-K peakedness to expected target acceptance while cumulative
 /// probability accounts for chain rejection before slot `j`.
 #[cfg(test)]
-use super::dflash2::gate_dflash2_proposals;
+use crate::spec::control::gate_dflash2_proposals;
 
 /// Proposal `i`'s draw from the head's `logits` into the spec scratch, with
 /// its probability when the step is `gated`.
@@ -457,7 +453,13 @@ impl Qwen4ExpModel {
             anyhow::anyhow!("finish_speculation without a verify pass")
         })?;
         let m = pending.tokens.len();
-        ensure!(accepted < m, "accepted {accepted} of {} drafts", m - 1);
+        let rb = crate::spec::accept::RollbackState::from_step(
+            pending.pos_before,
+            m,
+            0,
+            &pending.sampled,
+            accepted,
+        )?;
         // What the GPU accepted: the leading rows whose draw equals the draft
         // after them. The engine may stop earlier (a stop token among them),
         // never later.
@@ -481,16 +483,14 @@ impl Qwen4ExpModel {
         // Host-side rollback: position, hash history, penalty counts of the
         // rejected rows' draws. (The running draft pass never touches the
         // counts: its draws are greedy.)
-        state.pos = pending.pos_before + accepted + 1;
+        state.pos = rb.new_pos;
         state.last_verified_dflash2 = pending.verified_dflash2;
         state.last_draft_dflash2 = pending.drafted_dflash2;
         if let (Some(pst), Some(before)) = (&mut state.ple, pending.hist_before) {
             pst.hist = NgramHasher::advance(before, &pending.tokens[..=accepted]);
         }
         if pending.uses_penalties {
-            for &token in &pending.sampled[accepted + 1..] {
-                s.sampler.uncount(token);
-            }
+            s.sampler.uncount_rejected(&pending.sampled, rb.kept);
         }
 
         let proposals = if !propose {

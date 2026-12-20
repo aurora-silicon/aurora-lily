@@ -394,14 +394,6 @@ python3 tools/bench/agent_bench.py run --preset fast --env podman --url http://1
 python3 tools/bench/agent_bench.py report docs/bench/2026-*-qwen38-q4xl-*
 ```
 
-## service/lily-service.sh
-
-Not Python: a bash script and a launchd plist template that run the server as
-a per-user agent (start at login, restart after a crash or a failed load,
-retry every 30 s while another lily instance holds the instance lock,
-`--idle-unload 30m`). `install`, `uninstall`, `start`, `stop`, `restart`,
-`status`, `logs`; see `service/README.md`.
-
 ## bench/build_engine_tests.py
 
 Package a test build for a GPU host with no source checkout. The script

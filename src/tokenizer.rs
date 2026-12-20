@@ -65,6 +65,22 @@ const MARK_CLOSE: char = '\u{FDD1}';
 /// The name the marked template is compiled under, next to `chat`.
 const MARKED_TEMPLATE: &str = "chat_marked";
 
+/// Standard Qwen ChatML fallback template used when neither
+/// `chat_template.jinja` nor `tokenizer_config.json`'s `chat_template` is
+/// present, provided the vocabulary defines `<|im_start|>` and `<|im_end|>`.
+const QWEN_CHATML_TEMPLATE: &str = "\
+{%- if messages[0].role == 'system' %}\
+{{- '<|im_start|>system\\n' + messages[0].content + '<|im_end|>\\n' }}\
+{%- endif %}\
+{%- for message in messages %}\
+{%- if message.role != 'system' or not loop.first %}\
+{{- '<|im_start|>' + message.role + '\\n' + (message.content or '') + '<|im_end|>\\n' }}\
+{%- endif %}\
+{%- endfor %}\
+{%- if add_generation_prompt %}\
+{{- '<|im_start|>assistant\\n' }}\
+{%- endif %}";
+
 pub struct Tokenizer {
     inner: tokenizers::Tokenizer,
     /// `inner` with special-token matching off (`encode_special_tokens`, what
@@ -94,6 +110,9 @@ pub struct Tokenizer {
     /// instead of `'medium'` (Qwen4's `('xhigh', 'high', 'low', 'off')`,
     /// where `'medium'` raises an exception).
     effort_has_high: bool,
+    /// False when the checkpoint supplied no chat template and no ChatML
+    /// fallback applied; raw encode/decode still works, chat formatting bails.
+    has_chat_template: bool,
 }
 
 /// Everything a chat prompt render needs, in the template's own vocabulary.
@@ -132,7 +151,6 @@ impl Tokenizer {
     /// `tokenizer_config.json`'s `chat_template` second — newer HF exports
     /// use the standalone file, older ones inline it.
     pub fn from_model_dir(dir: &Path) -> Result<Self> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if crate::gguf::is_gguf(dir) {
             return Self::from_gguf(dir);
         }
@@ -146,13 +164,6 @@ impl Tokenizer {
             tokenizer.tool_grammar = crate::serve::tools::ToolGrammar::Mistral5;
             return Ok(tokenizer);
         }
-        let tokenizer_path = dir.join("tokenizer.json");
-        let inner = tokenizers::Tokenizer::from_file(&tokenizer_path)
-            .map_err(|e| anyhow::anyhow!("{e}"))
-            .with_context(|| {
-                format!("loading tokenizer from {}", tokenizer_path.display())
-            })?;
-
         let config: serde_json::Value =
             match std::fs::read(dir.join("tokenizer_config.json")) {
                 Ok(bytes) => serde_json::from_slice(&bytes)
@@ -163,8 +174,37 @@ impl Tokenizer {
                 Err(e) => return Err(e).context("reading tokenizer_config.json"),
             };
 
-        let mut template = Self::load_template(dir, &config)?;
-        // Native `thinkingmachines/Inkling-2-Mini` HF checkpoint directory.
+        let tokenizer_path = dir.join("tokenizer.json");
+        let inner = if tokenizer_path.exists() {
+            tokenizers::Tokenizer::from_file(&tokenizer_path)
+                .map_err(|e| anyhow::anyhow!("{e}"))
+                .with_context(|| {
+                    format!("loading tokenizer from {}", tokenizer_path.display())
+                })?
+        } else if dir.join("tiktoken.model").exists() {
+            let model_type = std::fs::read(dir.join("config.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|v| {
+                    v.get("model_type").and_then(|m| m.as_str()).map(str::to_string)
+                });
+            ensure!(
+                matches!(model_type.as_deref(), Some("qwen4_moe" | "qwen4_exp")),
+                "tiktoken.model fallback in {} uses the Qwen4 split pattern and only \
+                 supports model_type qwen4_moe/qwen4_exp (got {:?})",
+                dir.display(),
+                model_type
+            );
+            crate::qwen4exp::tokenizer::load_tiktoken_dir(dir, &config)?
+        } else {
+            bail!(
+                "no tokenizer in {}: expected tokenizer.json or tiktoken.model",
+                dir.display()
+            );
+        };
+
+        let mut template = Self::load_template(dir, &config, &inner)?;
+        // Native `thinkingmachines/Inkling-2-Mini` and oMLX Inkling-2 directories.
         if let Ok(cfg) = crate::inkling2::config::Config::from_hf_dir(dir) {
             template = crate::inkling2::tokenizer::patch_chat_template(&template)?;
             let mut t = Self::new(inner, &config, template)?;
@@ -173,7 +213,41 @@ impl Tokenizer {
             t.tool_grammar = crate::serve::tools::ToolGrammar::Inkling2;
             return Ok(t);
         }
-        Self::new(inner, &config, template)
+        let mut t = Self::new(inner, &config, template)?;
+        let dir_model_type = std::fs::read(dir.join("config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| {
+                v.get("model_type").and_then(|m| m.as_str()).map(str::to_string)
+            });
+        match dir_model_type.as_deref() {
+            Some(crate::gemma4::config::ARCH | "gemma4_text") => {
+                if let Some(id) = t.inner.token_to_id("<|tool_response>") {
+                    t.add_stop_tokens(&[id]);
+                }
+                t.legacy_nothink_rewrite = false;
+                t.tool_grammar = crate::serve::tools::ToolGrammar::Gemma;
+                t.bos_token = Some("<bos>".to_string());
+            }
+            Some(crate::glm53::config::ARCH | "glm5_next") => {
+                t.legacy_nothink_rewrite = false;
+                t.tool_grammar = crate::serve::tools::ToolGrammar::Glm;
+            }
+            Some(crate::deepseek4::config::ARCH | "deepseek_v4") => {
+                if let Some(id) = t.inner.token_to_id("<｜User｜>") {
+                    t.add_stop_tokens(&[id]);
+                }
+                if t.bos_token.is_none()
+                    && t.inner.token_to_id("<｜begin▁of▁sentence｜>").is_some()
+                {
+                    t.bos_token = Some("<｜begin▁of▁sentence｜>".to_string());
+                }
+                t.legacy_nothink_rewrite = false;
+                t.tool_grammar = crate::serve::tools::ToolGrammar::Dsml;
+            }
+            _ => {}
+        }
+        Ok(t)
     }
 
     /// GLM's, DeepSeek V4's or Gemma 4's tokenizer and template from a GGUF
@@ -184,7 +258,6 @@ impl Tokenizer {
     /// turns, the empty one included, which no rewrite of the content can
     /// bring back; the server takes the follow-up's checkpoint before the
     /// channel instead ([`ChatPrompt::reply_suffix`]).
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn from_gguf(path: &Path) -> Result<Self> {
         let g = crate::gguf::Gguf::open(path)?;
         if g.architecture()? == crate::qwen4exp::gguf::ARCH {
@@ -289,7 +362,6 @@ impl Tokenizer {
     /// Qwen3.6's tokenizer and template from its GGUF (`crate::qwen36::
     /// tokenizer`): Qwen's template, so lily's Qwen chat handling applies
     /// as for Qwen3.8.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn from_gguf_qwen36(g: &crate::gguf::Gguf) -> Result<Self> {
         let json = crate::qwen36::tokenizer::tokenizer_json(g)?;
         let inner = tokenizers::Tokenizer::from_bytes(json.as_bytes())
@@ -376,6 +448,7 @@ impl Tokenizer {
             })?;
             Ok(Value::from_serialize(v))
         });
+        let has_chat_template = !template.is_empty();
         env.add_template_owned("chat", template)
             .context("compiling the checkpoint's chat template")?;
         env.add_template_owned(MARKED_TEMPLATE, marked)
@@ -398,6 +471,7 @@ impl Tokenizer {
             tool_grammar: Default::default(),
             bos_token: None,
             effort_has_high,
+            has_chat_template,
         })
     }
 
@@ -564,6 +638,11 @@ impl Tokenizer {
         chat: &ChatRender<'_>,
         add_generation_prompt: bool,
     ) -> Result<String> {
+        ensure!(
+            self.has_chat_template,
+            "no chat template loaded: checkpoint has no chat_template.jinja, \
+             tokenizer_config.json chat_template, or ChatML special tokens"
+        );
         if chat.messages.is_empty() {
             bail!("empty conversation");
         }
@@ -655,7 +734,11 @@ impl Tokenizer {
         self.inner.get_added_vocabulary().get_added_tokens_decoder().contains_key(&id)
     }
 
-    fn load_template(dir: &Path, config: &serde_json::Value) -> Result<String> {
+    fn load_template(
+        dir: &Path,
+        config: &serde_json::Value,
+        inner: &tokenizers::Tokenizer,
+    ) -> Result<String> {
         let path = dir.join("chat_template.jinja");
         match std::fs::read_to_string(&path) {
             Ok(text) => return Ok(text),
@@ -664,14 +747,23 @@ impl Tokenizer {
                 return Err(e).with_context(|| format!("reading {}", path.display()));
             }
         }
-        match config.get("chat_template").and_then(|v| v.as_str()) {
-            Some(text) => Ok(text.to_string()),
-            None => bail!(
-                "no chat template in {}: expected chat_template.jinja or a \
-                 `chat_template` field in tokenizer_config.json",
-                dir.display()
-            ),
+        if let Some(text) = config.get("chat_template").and_then(|v| v.as_str()) {
+            return Ok(text.to_string());
         }
+        if inner.token_to_id("<|im_start|>").is_some()
+            && inner.token_to_id("<|im_end|>").is_some()
+        {
+            eprintln!(
+                "tokenizer: no chat_template in {}; using built-in Qwen ChatML template",
+                dir.display()
+            );
+            return Ok(QWEN_CHATML_TEMPLATE.to_string());
+        }
+        eprintln!(
+            "tokenizer: no chat_template in {}; raw completions only",
+            dir.display()
+        );
+        Ok(String::new())
     }
 
     /// Turn-ending ids known to the tokenizer. The checkpoint config may name
