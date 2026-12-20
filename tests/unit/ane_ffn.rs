@@ -827,3 +827,172 @@ fn h17_nano_gdp_timing() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore]
+fn fused_quant_gelu_mlp_silicon_parity_and_bench() -> Result<()> {
+    let devs = probe_devices()?;
+    let Some(dev) =
+        devs.into_iter().find(|d| d.abi_version == DRM_ANE_ABI_V3 && d.wedged != Some(true))
+    else {
+        eprintln!("no ABI v3 ANE device");
+        return Ok(());
+    };
+    let ctx = MetalContext::new()?;
+
+    // 1. Accuracy parity vs CPU FP32 reference on small shape (Int8 & Int4 with biases)
+    {
+        let (m, in_c, mid_c, out_c) = (32usize, 64usize, 128usize, 64usize);
+        let x: Vec<f32> = (0..m * in_c)
+            .map(|i| (((i.wrapping_mul(17) ^ (i >> 3)) % 200) as f32 - 100.0) * 0.015)
+            .collect();
+        let w_up: Vec<f32> = (0..mid_c * in_c)
+            .map(|i| (((i.wrapping_mul(31) ^ (i >> 5)) % 200) as f32 - 100.0) * 0.008)
+            .collect();
+        let b_up: Vec<f32> =
+            (0..mid_c).map(|i| ((i % 19) as f32 - 9.0) * 0.03).collect();
+        let w_dn: Vec<f32> = (0..out_c * mid_c)
+            .map(|i| (((i.wrapping_mul(13) ^ (i >> 4)) % 200) as f32 - 100.0) * 0.008)
+            .collect();
+        let b_dn: Vec<f32> =
+            (0..out_c).map(|i| ((i % 17) as f32 - 8.0) * 0.02).collect();
+
+        let mut cpu = vec![0.0f32; m * out_c];
+        let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+        for row in 0..m {
+            let mut mid = vec![0.0f64; mid_c];
+            for o in 0..mid_c {
+                let mut acc = f64::from(b_up[o]);
+                for ci in 0..in_c {
+                    acc += f64::from(x[row * in_c + ci]) * f64::from(w_up[o * in_c + ci]);
+                }
+                // Abramowitz-Stegun erf matching gelu_erf
+                let a = (acc * inv_sqrt2).abs();
+                let t = 1.0 / (1.0 + 0.3275911 * a);
+                let poly = t
+                    * (0.254829592
+                        + t * (-0.284496736
+                            + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+                let erf = (1.0 - poly * (-a * a).exp()).copysign(acc);
+                mid[o] = 0.5 * acc * (1.0 + erf);
+            }
+            for o in 0..out_c {
+                let mut acc = f64::from(b_dn[o]);
+                for ci in 0..mid_c {
+                    acc += mid[ci] * f64::from(w_dn[o * mid_c + ci]);
+                }
+                cpu[row * out_c + o] = acc as f32;
+            }
+        }
+
+        let x_t = Tensor::from_f32(&ctx, &x, &[m * in_c])?;
+        let y_t = Tensor::zeros(&ctx, &[m * out_c], DType::F32)?;
+        for quant in [AneQuant::Fp16, AneQuant::Int8, AneQuant::Int4] {
+            let hwx = compile_gelu_mlp_weights(
+                dev.chip_family,
+                quant,
+                m,
+                in_c,
+                mid_c,
+                out_c,
+                &w_up,
+                Some(&b_up),
+                &w_dn,
+                Some(&b_dn),
+            )?;
+            let mut lin = AneLinear::load_hwx(
+                &ctx,
+                &dev.path,
+                &hwx,
+                m,
+                in_c,
+                out_c,
+                dev.supports_h16_dmabuf_sync(),
+            )?;
+            let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+            let p = ctx.begin()?;
+            let (p, h) = lin.kick_f32(&ctx, p, &mut ring, |c| c.begin(), &x_t, m)?;
+            lin.finish_f32(&ctx, &p, &y_t, h)?;
+            p.commit_wait()?;
+            ring.wait_all()?;
+            let got = y_t.to_f32()?;
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            let mut max_abs = 0.0f32;
+            for (&a, &b) in got.iter().zip(&cpu) {
+                assert!(a.is_finite(), "{:?}: non-finite", quant);
+                max_abs = max_abs.max((a - b).abs());
+                dot += f64::from(a) * f64::from(b);
+                na += f64::from(a) * f64::from(a);
+                nb += f64::from(b) * f64::from(b);
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt());
+            eprintln!(
+                "fused GELU MLP parity {:?}: cos={cos:.6} max_abs={max_abs:.5} hwx_kb={:.1}",
+                quant,
+                hwx.len() as f64 / 1024.0
+            );
+            let min_cos = if quant == AneQuant::Int4 { 0.99 } else { 0.9995 };
+            assert!(cos > min_cos, "{:?}: cos={cos:.6} < {min_cos}", quant);
+        }
+    }
+
+    // 2. Glimmer Vision FFN benchmark: 1536 -> 8960 -> 1536, M = 256, 512, 1024 (Int8)
+    let (in_c, mid_c, out_c) = (1536usize, 8960usize, 1536usize);
+    let w_up = vec![0.01f32; mid_c * in_c];
+    let b_up = vec![0.005f32; mid_c];
+    let w_dn = vec![0.01f32; out_c * mid_c];
+    let b_dn = vec![0.005f32; out_c];
+    for &m in &[256usize, 512, 1024] {
+        let hwx = compile_gelu_mlp_weights(
+            dev.chip_family,
+            AneQuant::Int8,
+            m,
+            in_c,
+            mid_c,
+            out_c,
+            &w_up,
+            Some(&b_up),
+            &w_dn,
+            Some(&b_dn),
+        )?;
+        let mut lin = AneLinear::load_hwx(
+            &ctx,
+            &dev.path,
+            &hwx,
+            m,
+            in_c,
+            out_c,
+            dev.supports_h16_dmabuf_sync(),
+        )?;
+        let x_t = Tensor::zeros(&ctx, &[m * in_c], DType::F32)?;
+        let y_t = Tensor::zeros(&ctx, &[m * out_c], DType::F32)?;
+        for _ in 0..2 {
+            let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+            let p = ctx.begin()?;
+            let (p, h) = lin.kick_f32(&ctx, p, &mut ring, |c| c.begin(), &x_t, m)?;
+            lin.finish_f32(&ctx, &p, &y_t, h)?;
+            p.commit_wait()?;
+            ring.wait_all()?;
+        }
+        let iters = 10usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+            let p = ctx.begin()?;
+            let (p, h) = lin.kick_f32(&ctx, p, &mut ring, |c| c.begin(), &x_t, m)?;
+            lin.finish_f32(&ctx, &p, &y_t, h)?;
+            p.commit_wait()?;
+            ring.wait_all()?;
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        let flops = 4.0 * m as f64 * in_c as f64 * mid_c as f64;
+        let tflops = flops / (ms * 1e-3) / 1e12;
+        eprintln!(
+            "Glimmer ViT FFN INT8 fused-LUT M={m}: {ms:.2} ms fenced ({tflops:.2} TFLOP/s, hwx={:.1} MiB)",
+            hwx.len() as f64 / (1024.0 * 1024.0)
+        );
+    }
+    Ok(())
+}

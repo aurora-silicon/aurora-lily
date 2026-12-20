@@ -766,6 +766,7 @@ pub struct GlimmerVision {
     patch_dim_padded: usize,
     pos_table: Vec<f32>,
     inv_freq: Tensor,
+    zeros_h: Tensor,
     pre_ln_w: Tensor,
     pre_ln_b: Tensor,
     post_ln_w: Tensor,
@@ -775,6 +776,8 @@ pub struct GlimmerVision {
     mm1: QWeight,
     mm2: QWeight,
     buffers: Vec<Buffer>,
+    #[cfg(target_os = "linux")]
+    ane: Option<super::vision_ane::AneGlimmerVision>,
 }
 
 pub(super) fn tensor_from_u32(ctx: &MetalContext, data: &[u32]) -> Result<Tensor> {
@@ -1001,6 +1004,7 @@ impl GlimmerVision {
         ensure!(pos_table.len() == cfg.pgrid * cfg.pgrid * cfg.hidden);
 
         let inv_freq = inv_freq_2d(ctx, cfg.head_dim, cfg.rope_theta)?;
+        let zeros_h = Tensor::zeros(ctx, &[cfg.hidden], DType::F32)?;
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {
             let f = |s: &str| mapped.f32(&format!("v.blk.{il}.{s}"));
@@ -1025,9 +1029,13 @@ impl GlimmerVision {
             });
         }
 
+        #[cfg(target_os = "linux")]
+        let ane = super::vision_ane::AneGlimmerVision::maybe_load(ctx, &g, &cfg)?;
+
         let mut buffers = mapped.buffers();
         buffers.push(patch_proj.t.shared_buffer());
         buffers.push(inv_freq.shared_buffer());
+        buffers.push(zeros_h.shared_buffer());
 
         Ok(Self {
             cfg,
@@ -1035,6 +1043,7 @@ impl GlimmerVision {
             patch_dim_padded,
             pos_table,
             inv_freq,
+            zeros_h,
             pre_ln_w: mapped.f32("v.pre_ln.weight")?,
             pre_ln_b: mapped.f32("v.pre_ln.bias")?,
             post_ln_w: mapped.f32("v.post_ln.weight")?,
@@ -1044,6 +1053,8 @@ impl GlimmerVision {
             mm1: mapped.q("mm.1.weight")?,
             mm2: mapped.q("mm.2.weight")?,
             buffers,
+            #[cfg(target_os = "linux")]
+            ane,
         })
     }
 
@@ -1138,12 +1149,28 @@ impl GlimmerVision {
             drop(patches_t);
             drop(pos_t);
 
-            for chunk_start in (0..cfg.n_layer).step_by(COMMIT_STRIDE) {
-                let chunk_end = (chunk_start + COMMIT_STRIDE).min(cfg.n_layer);
-                let p = ctx.begin_concurrent()?;
-                for il in chunk_start..chunk_end {
+            let run_gpu_ffn = |p: &ComputePass<'_>, l: &VisionLayer, rows: usize| -> Result<()> {
+                for off in (0..rows).step_by(ffn_chunk) {
+                    let m = (rows - off).min(ffn_chunk);
+                    let h_s = h_buf.view(off * h, &[m * h])?;
+                    let q_s = q.view(off * h, &[m * h])?;
+                    let x_s = x.view(off * h, &[m * h])?;
+                    let ff_s = ff.view(0, &[m * ff_dim])?;
+                    project_rows(ctx, p, &h_s, &xb, &[(&l.ff_up, &ff_s)], m)?;
+                    dispatch_bias_gelu_erf(ctx, p, &ff_s, &l.ff_up_b, m, ff_dim, true)?;
+                    project_rows(ctx, p, &ff_s, &xb, &[(&l.ff_down, &q_s)], m)?;
+                    dispatch_bias_residual(ctx, p, &x_s, &q_s, &l.ff_down_b, m, h)?;
+                }
+                Ok(())
+            };
+
+            #[cfg(target_os = "linux")]
+            if let Some(ane) = self.ane.as_ref() {
+                let mut ring = super::vision_ane::AneGlimmerVision::new_ring();
+                let n_ane = ane.hybrid_ane_rows(n_tok);
+                let mut p = ctx.begin_concurrent()?;
+                for il in 0..cfg.n_layer {
                     let l = &self.layers[il];
-                    // LN1 + Q/K/V projections + biases + 2D RoPE
                     dispatch_layernorm(
                         ctx,
                         &p,
@@ -1155,17 +1182,54 @@ impl GlimmerVision {
                         h,
                         cfg.ln_eps,
                     )?;
-                    project_rows(
-                        ctx,
-                        &p,
-                        &h_buf,
-                        &xb,
-                        &[(&l.q, &q), (&l.k, &k), (&l.v, &v)],
-                        n_tok,
-                    )?;
-                    dispatch_bias_add(ctx, &p, &q, &l.q_b, n_tok, h)?;
-                    dispatch_bias_add(ctx, &p, &k, &l.k_b, n_tok, h)?;
-                    dispatch_bias_add(ctx, &p, &v, &l.v_b, n_tok, h)?;
+                    if n_ane > 0 && ane.has_qkv(il) {
+                        p = ane.run_qkv_hybrid(
+                            ctx,
+                            p,
+                            &mut ring,
+                            il,
+                            &h_buf,
+                            &q,
+                            &k,
+                            &v,
+                            n_tok,
+                            n_ane,
+                            h,
+                            |pass, n_gpu| {
+                                let hg = h_buf.view(0, &[n_gpu * h])?;
+                                let qg = q.view(0, &[n_gpu * h])?;
+                                let kg = k.view(0, &[n_gpu * h])?;
+                                let vg = v.view(0, &[n_gpu * h])?;
+                                project_rows(
+                                    ctx,
+                                    pass,
+                                    &hg,
+                                    &xb,
+                                    &[(&l.q, &qg), (&l.k, &kg), (&l.v, &vg)],
+                                    n_gpu,
+                                )?;
+                                dispatch_bias_add(ctx, pass, &qg, &l.q_b, n_gpu, h)?;
+                                dispatch_bias_add(ctx, pass, &kg, &l.k_b, n_gpu, h)?;
+                                dispatch_bias_add(ctx, pass, &vg, &l.v_b, n_gpu, h)
+                            },
+                        )?;
+                    } else if !ane.mode.is_hybrid() && ane.has_qkv(il) {
+                        p = ane.run_qkv_full(
+                            ctx, p, &mut ring, il, &h_buf, &q, &k, &v, n_tok, h,
+                        )?;
+                    } else {
+                        project_rows(
+                            ctx,
+                            &p,
+                            &h_buf,
+                            &xb,
+                            &[(&l.q, &q), (&l.k, &k), (&l.v, &v)],
+                            n_tok,
+                        )?;
+                        dispatch_bias_add(ctx, &p, &q, &l.q_b, n_tok, h)?;
+                        dispatch_bias_add(ctx, &p, &k, &l.k_b, n_tok, h)?;
+                        dispatch_bias_add(ctx, &p, &v, &l.v_b, n_tok, h)?;
+                    }
                     dispatch_rope2d(
                         ctx,
                         &p,
@@ -1192,11 +1256,13 @@ impl GlimmerVision {
                         cfg.n_head,
                         cfg.head_dim,
                     )?;
-                    // Output projection + bias + residual
-                    project_rows(ctx, &p, &h_buf, &xb, &[(&l.o, &q)], n_tok)?;
-                    dispatch_bias_residual(ctx, &p, &x, &q, &l.o_b, n_tok, h)?;
-
-                    // LN2 + chunked FFN (up -> bias+gelu_erf -> down -> bias+residual)
+                    if !ane.mode.is_hybrid() && ane.has_wo(il) {
+                        p = ane.run_wo_full(ctx, p, &mut ring, il, &h_buf, &q, n_tok, h)?;
+                        dispatch_bias_residual(ctx, &p, &x, &q, &self.zeros_h, n_tok, h)?;
+                    } else {
+                        project_rows(ctx, &p, &h_buf, &xb, &[(&l.o, &q)], n_tok)?;
+                        dispatch_bias_residual(ctx, &p, &x, &q, &l.o_b, n_tok, h)?;
+                    }
                     dispatch_layernorm(
                         ctx,
                         &p,
@@ -1208,40 +1274,229 @@ impl GlimmerVision {
                         h,
                         cfg.ln_eps,
                     )?;
-                    for off in (0..n_tok).step_by(ffn_chunk) {
-                        let m = (n_tok - off).min(ffn_chunk);
-                        let h_s = h_buf.view(off * h, &[m * h])?;
-                        let q_s = q.view(off * h, &[m * h])?;
-                        let x_s = x.view(off * h, &[m * h])?;
-                        let ff_s = ff.view(0, &[m * ff_dim])?;
-                        project_rows(ctx, &p, &h_s, &xb, &[(&l.ff_up, &ff_s)], m)?;
-                        dispatch_bias_gelu_erf(
+                    if n_ane > 0 && ane.has_ff_mlp(il) {
+                        let n_gpu = n_tok - n_ane;
+                        p = ane.run_ff_hybrid(
+                            ctx,
+                            p,
+                            &mut ring,
+                            il,
+                            &h_buf,
+                            &q,
+                            n_tok,
+                            n_ane,
+                            h,
+                            |pass, rows_gpu| run_gpu_ffn(pass, l, rows_gpu),
+                        )?;
+                        let x_ane = x.view(n_gpu * h, &[n_ane * h])?;
+                        let q_ane = q.view(n_gpu * h, &[n_ane * h])?;
+                        dispatch_bias_residual(
                             ctx,
                             &p,
-                            &ff_s,
-                            &l.ff_up_b,
-                            m,
-                            ff_dim,
-                            true,
+                            &x_ane,
+                            &q_ane,
+                            &self.zeros_h,
+                            n_ane,
+                            h,
                         )?;
-                        project_rows(ctx, &p, &ff_s, &xb, &[(&l.ff_down, &q_s)], m)?;
-                        dispatch_bias_residual(ctx, &p, &x_s, &q_s, &l.ff_down_b, m, h)?;
+                    } else if !ane.mode.is_hybrid() && ane.has_ff_mlp(il) {
+                        p = ane.run_ff_full(ctx, p, &mut ring, il, &h_buf, &q, n_tok, h)?;
+                        dispatch_bias_residual(ctx, &p, &x, &q, &self.zeros_h, n_tok, h)?;
+                    } else {
+                        run_gpu_ffn(&p, l, n_tok)?;
+                    }
+                    if (il + 1) % COMMIT_STRIDE == 0 && il + 1 < cfg.n_layer {
+                        ring.push(p.commit()?)?;
+                        p = ctx.begin_concurrent()?;
                     }
                 }
-                if chunk_end == cfg.n_layer {
-                    dispatch_layernorm(
-                        ctx,
-                        &p,
-                        &x,
-                        &self.post_ln_w,
-                        &self.post_ln_b,
-                        &h_buf,
-                        n_tok,
-                        h,
-                        cfg.ln_eps,
-                    )?;
+                dispatch_layernorm(
+                    ctx,
+                    &p,
+                    &x,
+                    &self.post_ln_w,
+                    &self.post_ln_b,
+                    &h_buf,
+                    n_tok,
+                    h,
+                    cfg.ln_eps,
+                )?;
+                ring.push(p.commit()?)?;
+                ring.wait_all()?;
+            } else {
+                for chunk_start in (0..cfg.n_layer).step_by(COMMIT_STRIDE) {
+                    let chunk_end = (chunk_start + COMMIT_STRIDE).min(cfg.n_layer);
+                    let p = ctx.begin_concurrent()?;
+                    for il in chunk_start..chunk_end {
+                        let l = &self.layers[il];
+                        // LN1 + Q/K/V projections + biases + 2D RoPE
+                        dispatch_layernorm(
+                            ctx,
+                            &p,
+                            &x,
+                            &l.ln1_w,
+                            &l.ln1_b,
+                            &h_buf,
+                            n_tok,
+                            h,
+                            cfg.ln_eps,
+                        )?;
+                        project_rows(
+                            ctx,
+                            &p,
+                            &h_buf,
+                            &xb,
+                            &[(&l.q, &q), (&l.k, &k), (&l.v, &v)],
+                            n_tok,
+                        )?;
+                        dispatch_bias_add(ctx, &p, &q, &l.q_b, n_tok, h)?;
+                        dispatch_bias_add(ctx, &p, &k, &l.k_b, n_tok, h)?;
+                        dispatch_bias_add(ctx, &p, &v, &l.v_b, n_tok, h)?;
+                        dispatch_rope2d(
+                            ctx,
+                            &p,
+                            &q,
+                            &k,
+                            &pos_w_t,
+                            &pos_h_t,
+                            &self.inv_freq,
+                            n_tok,
+                            cfg.n_head,
+                            cfg.head_dim,
+                        )?;
+                        let bounds =
+                            if cfg.is_global_layer(il) { &global_b_t } else { &sparse_b_t };
+                        dispatch_attn(
+                            ctx,
+                            &p,
+                            &q,
+                            &k,
+                            &v,
+                            bounds,
+                            &h_buf,
+                            n_tok,
+                            cfg.n_head,
+                            cfg.head_dim,
+                        )?;
+                        // Output projection + bias + residual
+                        project_rows(ctx, &p, &h_buf, &xb, &[(&l.o, &q)], n_tok)?;
+                        dispatch_bias_residual(ctx, &p, &x, &q, &l.o_b, n_tok, h)?;
+
+                        // LN2 + chunked FFN (up -> bias+gelu_erf -> down -> bias+residual)
+                        dispatch_layernorm(
+                            ctx,
+                            &p,
+                            &x,
+                            &l.ln2_w,
+                            &l.ln2_b,
+                            &h_buf,
+                            n_tok,
+                            h,
+                            cfg.ln_eps,
+                        )?;
+                        run_gpu_ffn(&p, l, n_tok)?;
+                    }
+                    if chunk_end == cfg.n_layer {
+                        dispatch_layernorm(
+                            ctx,
+                            &p,
+                            &x,
+                            &self.post_ln_w,
+                            &self.post_ln_b,
+                            &h_buf,
+                            n_tok,
+                            h,
+                            cfg.ln_eps,
+                        )?;
+                    }
+                    p.commit_wait()?;
                 }
-                p.commit_wait()?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                for chunk_start in (0..cfg.n_layer).step_by(COMMIT_STRIDE) {
+                    let chunk_end = (chunk_start + COMMIT_STRIDE).min(cfg.n_layer);
+                    let p = ctx.begin_concurrent()?;
+                    for il in chunk_start..chunk_end {
+                        let l = &self.layers[il];
+                        dispatch_layernorm(
+                            ctx,
+                            &p,
+                            &x,
+                            &l.ln1_w,
+                            &l.ln1_b,
+                            &h_buf,
+                            n_tok,
+                            h,
+                            cfg.ln_eps,
+                        )?;
+                        project_rows(
+                            ctx,
+                            &p,
+                            &h_buf,
+                            &xb,
+                            &[(&l.q, &q), (&l.k, &k), (&l.v, &v)],
+                            n_tok,
+                        )?;
+                        dispatch_bias_add(ctx, &p, &q, &l.q_b, n_tok, h)?;
+                        dispatch_bias_add(ctx, &p, &k, &l.k_b, n_tok, h)?;
+                        dispatch_bias_add(ctx, &p, &v, &l.v_b, n_tok, h)?;
+                        dispatch_rope2d(
+                            ctx,
+                            &p,
+                            &q,
+                            &k,
+                            &pos_w_t,
+                            &pos_h_t,
+                            &self.inv_freq,
+                            n_tok,
+                            cfg.n_head,
+                            cfg.head_dim,
+                        )?;
+                        let bounds =
+                            if cfg.is_global_layer(il) { &global_b_t } else { &sparse_b_t };
+                        dispatch_attn(
+                            ctx,
+                            &p,
+                            &q,
+                            &k,
+                            &v,
+                            bounds,
+                            &h_buf,
+                            n_tok,
+                            cfg.n_head,
+                            cfg.head_dim,
+                        )?;
+                        project_rows(ctx, &p, &h_buf, &xb, &[(&l.o, &q)], n_tok)?;
+                        dispatch_bias_residual(ctx, &p, &x, &q, &l.o_b, n_tok, h)?;
+                        dispatch_layernorm(
+                            ctx,
+                            &p,
+                            &x,
+                            &l.ln2_w,
+                            &l.ln2_b,
+                            &h_buf,
+                            n_tok,
+                            h,
+                            cfg.ln_eps,
+                        )?;
+                        run_gpu_ffn(&p, l, n_tok)?;
+                    }
+                    if chunk_end == cfg.n_layer {
+                        dispatch_layernorm(
+                            ctx,
+                            &p,
+                            &x,
+                            &self.post_ln_w,
+                            &self.post_ln_b,
+                            &h_buf,
+                            n_tok,
+                            h,
+                            cfg.ln_eps,
+                        )?;
+                    }
+                    p.commit_wait()?;
+                }
             }
             h_buf.to_f32()?
         };

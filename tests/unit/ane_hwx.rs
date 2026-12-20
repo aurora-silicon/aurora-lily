@@ -1164,12 +1164,13 @@ fn linear_task_haz_emits_depkind1_dist0() {
             w_width: fmt.w_width,
             per_lane_scale: true,
             bias_in_kernel: false,
+            extra_lut_bytes: 0,
         };
         let t_q = choose_tiling_1x1(target, sh, sizing_q).unwrap();
         let codes = vec![1i8; sh.cout * sh.cin];
         let scales = vec![0.02f32; sh.cout];
         let packed_q =
-            pack_quant_kernel(target, sh, t_q, fmt, &codes, &scales, None).unwrap();
+            pack_quant_kernel(target, sh, t_q, fmt, &codes, &scales, None, None).unwrap();
         let td_q_first_haz =
             lower_linear_task_quant(target, sh, t_q, &packed_q, 0, 2, 0, 0, true)
                 .unwrap();
@@ -1327,10 +1328,10 @@ fn sync_and_verify_ne_to_ne_l2_rejects_handoff_ne() {
         )
         .unwrap();
         let ge_tasks = decode_hwx_task_syncs(&gelu.hwx);
-        // Task 0 = up (NE -> L2), Task 1 = gelu (NE, L2 -> Scratch).
-        assert!(!ge_tasks[1].is_pe && ge_tasks[1].src1_is_l2);
-        assert!(!ge_tasks[1].src1_handoff_ne);
-        assert!(ge_tasks[1].src1_wait_ne5);
+        // Quantized GELU MLP fuses `.gelu` into W_up's NE LUT epilogue:
+        // Task 0 = fused up+gelu (NE -> Scratch), Task 1 = down (NE Scratch -> SurfaceOut).
+        assert_eq!(ge_tasks.len(), 2);
+        assert!(!ge_tasks[0].is_pe && !ge_tasks[1].is_pe);
         assert!(ge_tasks.iter().all(|t| !t.src1_handoff_ne));
     }
 

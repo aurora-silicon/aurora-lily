@@ -812,6 +812,63 @@ fn glimmer_vision_published_mmproj() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires LILY_GLIMMER_MMPROJ"]
+fn glimmer_vision_ane_896_bench() -> Result<()> {
+    use super::vision::{GlimmerVision, preprocess_rgb};
+    use crate::qwen4exp::image::{ImageLimits, RgbImage};
+    let path = std::path::PathBuf::from(std::env::var("LILY_GLIMMER_MMPROJ")?);
+    let ctx = MetalContext::new()?;
+    let tower = GlimmerVision::load(&ctx, &path, H)?;
+    for &(w, h) in &[(224usize, 224usize), (896, 896)] {
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 3;
+                rgb[off] = ((x * 3 + y) % 256) as u8;
+                rgb[off + 1] = ((y * 5 + x) % 256) as u8;
+                rgb[off + 2] = ((x ^ y) % 256) as u8;
+            }
+        }
+        let img = RgbImage::new(w, h, rgb)?;
+        let vis = preprocess_rgb(&img, &ImageLimits::default(), &tower.cfg)?;
+        let _warm = tower.encode(&ctx, &vis)?;
+        let iters = 3usize;
+        let t0 = std::time::Instant::now();
+        let mut last = Vec::new();
+        for _ in 0..iters {
+            last = tower.encode(&ctx, &vis)?;
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        assert_eq!(last.len(), vis.soft_tokens * H);
+        assert!(last.iter().all(|v| v.is_finite()));
+        let norm: f32 = last.iter().map(|v| v * v).sum::<f32>().sqrt();
+        eprintln!(
+            "Glimmer vision {w}x{h} ({} patches -> {} soft tokens): {ms:.1} ms (L2 norm={norm:.2})",
+            vis.n_patches, vis.soft_tokens
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn glimmer_vision_ane_env_parsing() {
+    use super::vision_ane::{AneVisionMode, parse_vision_ane_env};
+    use crate::ane_ffn::AneQuant;
+    assert_eq!(parse_vision_ane_env(None, false), None);
+    assert_eq!(parse_vision_ane_env(None, true), Some(AneVisionMode::Full(AneQuant::Fp16)));
+    assert_eq!(parse_vision_ane_env(Some("0"), true), None);
+    assert_eq!(parse_vision_ane_env(Some("off"), true), None);
+    assert_eq!(parse_vision_ane_env(Some("int8"), false), Some(AneVisionMode::Full(AneQuant::Int8)));
+    assert_eq!(parse_vision_ane_env(Some("int4"), false), Some(AneVisionMode::Full(AneQuant::Int4)));
+    assert_eq!(parse_vision_ane_env(Some("hybrid"), false), Some(AneVisionMode::Hybrid(AneQuant::Int8)));
+    assert_eq!(
+        parse_vision_ane_env(Some("hybrid:fp16"), false),
+        Some(AneVisionMode::Hybrid(AneQuant::Fp16))
+    );
+}
+
+#[test]
 fn packed_attention_uses_serial_key_partition() {
     use crate::kernels::inkling2::{glimmer_gqa16_enabled, glimmer_run_width};
     if glimmer_gqa16_enabled() {
