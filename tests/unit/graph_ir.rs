@@ -963,12 +963,34 @@ fn checkpoint_model_type_detects_graph_ir_and_preserves_native() {
         crate::graph_ir::ARCH
     );
 
-    // 4. Directory with a GGUF-only model_type (e.g. gemma4) still routes to graph_ir
-    //    because the native gemma4 backend does not load safetensors directories yet.
+    // 4. Native oMLX directory model_types (qwen3_5, gemma4, glm5_next, deepseek_v4)
+    //    preserve native dispatch unless overridden by LILY_USE_GRAPH_IR=1.
+    for mt in ["qwen3_5", "gemma4", "glm5_next", "deepseek_v4"] {
+        let dir = TempDir::new(&format!("detect-omlx-{mt}"));
+        fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&json!({ "model_type": mt })).expect("cfg"),
+        )
+        .expect("write config");
+        assert!(!crate::serve::needs_auto_wire_with(dir.path(), false));
+        fs::write(dir.path().join("lily-graph.json"), &spec_json).expect("write graph");
+        assert_eq!(
+            crate::serve::checkpoint_model_type_with(dir.path(), false).expect("native"),
+            mt
+        );
+        assert_eq!(
+            crate::serve::checkpoint_model_type_with(dir.path(), true)
+                .expect("override"),
+            crate::graph_ir::ARCH
+        );
+    }
+
+    // 5. Directory with a GGUF-only model_type (e.g. muse-glimmer) still routes to
+    //    graph_ir because the native backend does not load safetensors directories.
     let gguf_only_dir = TempDir::new("detect-gguf-only");
     fs::write(
         gguf_only_dir.path().join("config.json"),
-        serde_json::to_vec(&json!({ "model_type": "gemma4" })).expect("cfg"),
+        serde_json::to_vec(&json!({ "model_type": "muse-glimmer" })).expect("cfg"),
     )
     .expect("write config");
     assert!(crate::serve::needs_auto_wire_with(gguf_only_dir.path(), false));
@@ -977,11 +999,11 @@ fn checkpoint_model_type_detects_graph_ir_and_preserves_native() {
     assert!(!crate::serve::needs_auto_wire_with(gguf_only_dir.path(), false));
     assert_eq!(
         crate::serve::checkpoint_model_type_with(gguf_only_dir.path(), false)
-            .expect("gemma4 dir"),
+            .expect("gguf-only dir"),
         crate::graph_ir::ARCH
     );
 
-    // 5. Directory with lily-graph.json and no config.json -> graph_ir.
+    // 6. Directory with lily-graph.json and no config.json -> graph_ir.
     let bare_dir = TempDir::new("detect-bare");
     fs::write(bare_dir.path().join("lily-graph.json"), &spec_json)
         .expect("write graph");

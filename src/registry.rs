@@ -30,13 +30,17 @@ macro_rules! generation_backends {
             qwen4exp, $crate::qwen4exp::Qwen4ExpModel, "LILY_MODEL_DIR_FLASH", true,
                 "qwen4_exp" | "qwen4_moe",
             qwen36, $crate::qwen36::Qwen36Model, "LILY_QWEN36_GGUF", true,
-                $crate::qwen36::config::ARCH | $crate::qwen36::config::ARCH_DENSE,
+                $crate::qwen36::config::ARCH
+                    | $crate::qwen36::config::ARCH_DENSE
+                    | "qwen3_5"
+                    | "qwen3_5_text"
+                    | "qwen3_5_moe",
             gemma4, $crate::gemma4::Gemma4Model, "LILY_GEMMA4_GGUF", true,
                 $crate::gemma4::config::ARCH,
             glm53, $crate::glm53::Glm53Model, "LILY_GLM53_GGUF", true,
-                $crate::glm53::config::ARCH,
+                $crate::glm53::config::ARCH | "glm5_next",
             deepseek4, $crate::deepseek4::Ds4Model, "LILY_DS4_GGUF", true,
-                $crate::deepseek4::config::ARCH,
+                $crate::deepseek4::config::ARCH | "deepseek_v4",
             inkling2, $crate::inkling2::Inkling2Model, "LILY_INKLING2_GGUF", true,
                 $crate::inkling2::config::ARCH_LOOP | $crate::inkling2::config::ARCH_PLAIN,
             mistral5, $crate::mistral5::Nano, "LILY_MISTRAL5_DIR", true,

@@ -1846,10 +1846,9 @@ fn warm_up<M: LanguageModel>(
 /// [`crate::graph_ir::GraphModel`] fallback.
 ///
 /// For safetensors directories, only backends that actually implement directory
-/// loading return `true`; GGUF-only backends (such as `gemma4`, `glm53`,
-/// `qwen35moe`, `deepseek4`, or `muse-glimmer`) return `false` so directory
-/// checkpoints with those `model_type` values can still be wired and served via
-/// `lily-graph.json`.
+/// loading return `true`; GGUF-only backends (such as `muse-glimmer` or
+/// `gemma-embedding2`) return `false` so directory checkpoints with those
+/// `model_type` values can still be wired and served via `lily-graph.json`.
 fn has_native_backend(model_dir: &Path, model_type: &str) -> bool {
     if model_type == crate::graph_ir::ARCH {
         return false;
@@ -1866,6 +1865,16 @@ fn has_native_backend(model_dir: &Path, model_type: &str) -> bool {
             model_type,
             "qwen4_exp"
                 | "qwen4_moe"
+                | crate::qwen36::config::ARCH
+                | crate::qwen36::config::ARCH_DENSE
+                | "qwen3_5"
+                | "qwen3_5_text"
+                | "qwen3_5_moe"
+                | crate::gemma4::config::ARCH
+                | crate::glm53::config::ARCH
+                | "glm5_next"
+                | crate::deepseek4::config::ARCH
+                | "deepseek_v4"
                 | crate::inkling2::config::ARCH_LOOP
                 | crate::inkling2::config::ARCH_PLAIN
         );

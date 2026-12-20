@@ -204,7 +204,7 @@ impl Tokenizer {
         };
 
         let mut template = Self::load_template(dir, &config, &inner)?;
-        // Native `thinkingmachines/Inkling-2-Mini` HF checkpoint directory.
+        // Native `thinkingmachines/Inkling-2-Mini` and oMLX Inkling-2 directories.
         if let Ok(cfg) = crate::inkling2::config::Config::from_hf_dir(dir) {
             template = crate::inkling2::tokenizer::patch_chat_template(&template)?;
             let mut t = Self::new(inner, &config, template)?;
@@ -213,7 +213,30 @@ impl Tokenizer {
             t.tool_grammar = crate::serve::tools::ToolGrammar::Inkling2;
             return Ok(t);
         }
-        Self::new(inner, &config, template)
+        let mut t = Self::new(inner, &config, template)?;
+        let dir_model_type = std::fs::read(dir.join("config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| {
+                v.get("model_type").and_then(|m| m.as_str()).map(str::to_string)
+            });
+        match dir_model_type.as_deref() {
+            Some(crate::gemma4::config::ARCH) => {
+                t.legacy_nothink_rewrite = false;
+                t.tool_grammar = crate::serve::tools::ToolGrammar::Gemma;
+                t.bos_token = Some("<bos>".to_string());
+            }
+            Some(crate::glm53::config::ARCH | "glm5_next") => {
+                t.legacy_nothink_rewrite = false;
+                t.tool_grammar = crate::serve::tools::ToolGrammar::Glm;
+            }
+            Some(crate::deepseek4::config::ARCH | "deepseek_v4") => {
+                t.legacy_nothink_rewrite = false;
+                t.tool_grammar = crate::serve::tools::ToolGrammar::Dsml;
+            }
+            _ => {}
+        }
+        Ok(t)
     }
 
     /// GLM's, DeepSeek V4's or Gemma 4's tokenizer and template from a GGUF
