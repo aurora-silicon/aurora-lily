@@ -43,8 +43,8 @@ fn swiglu_ffn_f32(
 
 #[test]
 fn parse_split_env_variants() {
-    assert_eq!(parse_split_env(None).unwrap(), SplitPolicy::FullAne);
-    assert_eq!(parse_split_env(Some("")).unwrap(), SplitPolicy::FullAne);
+    assert_eq!(parse_split_env(None).unwrap(), SplitPolicy::Auto);
+    assert_eq!(parse_split_env(Some("")).unwrap(), SplitPolicy::Auto);
     assert_eq!(parse_split_env(Some("  off ")).unwrap(), SplitPolicy::FullAne);
     assert_eq!(parse_split_env(Some("1")).unwrap(), SplitPolicy::FullAne);
     assert_eq!(parse_split_env(Some("1.0")).unwrap(), SplitPolicy::FullAne);

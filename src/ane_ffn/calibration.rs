@@ -26,9 +26,12 @@ pub const MINIMUM_GAIN: f64 = 0.05;
 /// Timing noise band for per-chunk comparisons (`minimum_rows`, `slower_nowhere`).
 pub const CHUNK_NOISE: f64 = 0.02;
 
-/// Default ANE channel fraction used when `LILY_ANE_FFN_SPLIT=auto` and no
-/// on-device calibration timings are supplied yet.
-pub const DEFAULT_AUTO_ANE_SHARE: f64 = 0.5;
+/// Default ANE channel fraction used when `LILY_ANE_FFN_SPLIT=auto` (or unset
+/// on `dma-buf` + `SYNC_FD` devices) and no on-device calibration timings are
+/// supplied yet. Measured on J713 M4 Air (Qwen3.5-4B-Q4_K, 2048p ABBA): `0.84`
+/// (83.3% ANE / 16.7% GPU concurrently) reaches 809.2 tok/s vs 711.5 tok/s for
+/// 100% ANE (+13.7%, bit-identical greedy digest).
+pub const DEFAULT_AUTO_ANE_SHARE: f64 = 0.84;
 
 /// Default intermediate-channel split unit (matches Splash's 512-channel unit
 /// and covers all standard GGUF block sizes up to `QK_K = 256`).
@@ -67,19 +70,20 @@ impl SplitPolicy {
 
 /// Parses `LILY_ANE_FFN_SPLIT`.
 ///
-/// - `None` (unset) -> [`SplitPolicy::FullAne`] (preserves existing default
-///   until A/B sweeps on hardware confirm the best default).
+/// - `None` (unset) -> [`SplitPolicy::Auto`] (uses [`DEFAULT_AUTO_ANE_SHARE`]
+///   on `dma-buf` + `SYNC_FD`, falling back to [`SplitPolicy::FullAne`] on
+///   `mmap` in-place devices).
 /// - `"off"` / `"1"` / `"1.0"` / `"full"` / `"ane"` -> [`SplitPolicy::FullAne`].
 /// - `"0"` / `"0.0"` / `"gpu"` -> [`SplitPolicy::GpuOnly`].
 /// - `"auto"` / `"calibrate"` -> [`SplitPolicy::Auto`].
 /// - Finite float in `(0.0, 1.0)` -> [`SplitPolicy::Explicit`].
 pub fn parse_split_env(raw: Option<&str>) -> Result<SplitPolicy> {
     let Some(raw) = raw else {
-        return Ok(SplitPolicy::FullAne);
+        return Ok(SplitPolicy::Auto);
     };
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() {
-        return Ok(SplitPolicy::FullAne);
+        return Ok(SplitPolicy::Auto);
     }
     match s.as_str() {
         "off" | "full" | "ane" | "1" | "1.0" => return Ok(SplitPolicy::FullAne),
