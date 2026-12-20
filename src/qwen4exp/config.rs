@@ -578,10 +578,15 @@ struct VisionConfigJson {
     deepstack_visual_indexes: Vec<usize>,
 }
 
+fn default_quant_mode() -> String {
+    "affine".to_string()
+}
+
 #[derive(Deserialize)]
 struct OmlxQuantJson {
     bits: usize,
     group_size: usize,
+    #[serde(default = "default_quant_mode")]
     mode: String,
 }
 
