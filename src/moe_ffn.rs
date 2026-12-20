@@ -377,25 +377,6 @@ pub(crate) fn project_stack_or_slices<const N: usize>(
     }
     #[cfg(target_os = "linux")]
     if m > qwen_gguf::GEMV_MAX_ROWS_WIDE
-        && quant::int8_prefill_enabled(ctx)
-        && a.dtype() == DType::BF16
-        && a.shape().len() == 2
-        && quant::i8_b_qs_scratch_bytes(m, a.shape()[1])
-            .is_some_and(|need| scratch.byte_len() >= need)
-        && projections.iter().all(|(w, out)| {
-            w.affine().is_ok_and(|aw| quant::dense_i8_supports(a, aw, out))
-        })
-        && projections.iter().map(|(w, _)| w.out_features()).sum::<usize>()
-            >= I8_DENSE_MIN_N
-    {
-        let mut sets = Vec::with_capacity(N);
-        for (w, out) in projections {
-            sets.push((w.affine()?, out));
-        }
-        return quant::gemm_quant_i8_sets(ctx, pass, a, &sets, scratch);
-    }
-    #[cfg(target_os = "linux")]
-    if m > qwen_gguf::GEMV_MAX_ROWS_WIDE
         && qwen_gguf::i8_dense_enabled(ctx)
         && a.dtype() == DType::BF16
         && a.shape().len() == 2
@@ -479,16 +460,6 @@ pub(crate) fn project_mat(
         {
             return skinny::gemm_skinny_q8_nt(ctx, pass, a, w, c);
         }
-    }
-    #[cfg(target_os = "linux")]
-    if m > qwen_gguf::GEMV_MAX_ROWS_WIDE
-        && quant::int8_prefill_enabled(ctx)
-        && quant::dense_i8_supports(a, w, c)
-        && w.out_features() >= I8_DENSE_MIN_N
-        && quant::i8_b_qs_scratch_bytes(m, w.in_features())
-            .is_some_and(|need| scratch.byte_len() >= need)
-    {
-        return quant::gemm_quant_i8_nt(ctx, pass, a, w, c, scratch);
     }
     #[cfg(target_os = "linux")]
     if ctx.matrix_units()
@@ -1244,21 +1215,23 @@ pub(crate) fn prefill_moe(
     )?;
     pass.level_barrier(&[&ms.ids_sorted, &ms.offsets, &ms.tile_offsets, &ms.slot_of])?;
     #[cfg(target_os = "linux")]
-    let use_i8_grouped = quant::int8_moe_enabled(ctx)
-        && h.is_multiple_of(64)
+    let use_i8_grouped = h.is_multiple_of(64)
         && inter.is_multiple_of(64)
-        && moe_w
-            .expert_gate
-            .affine()
-            .is_ok_and(|w| matches!(w.bits, 4 | 8) && w.group_size == 64)
-        && moe_w
-            .expert_up
-            .affine()
-            .is_ok_and(|w| matches!(w.bits, 4 | 8) && w.group_size == 64)
-        && moe_w
-            .expert_down
-            .affine()
-            .is_ok_and(|w| matches!(w.bits, 4 | 8) && w.group_size == 64);
+        && moe_w.expert_gate.affine().is_ok_and(|w| {
+            matches!(w.bits, 4 | 8)
+                && w.group_size == 64
+                && quant::int8_moe_enabled(ctx, w.bits)
+        })
+        && moe_w.expert_up.affine().is_ok_and(|w| {
+            matches!(w.bits, 4 | 8)
+                && w.group_size == 64
+                && quant::int8_moe_enabled(ctx, w.bits)
+        })
+        && moe_w.expert_down.affine().is_ok_and(|w| {
+            matches!(w.bits, 4 | 8)
+                && w.group_size == 64
+                && quant::int8_moe_enabled(ctx, w.bits)
+        });
     #[cfg(not(target_os = "linux"))]
     let use_i8_grouped = false;
 

@@ -925,62 +925,6 @@ fn gemm_q8_grouped_i8_matches_cpu() {
     }
 }
 
-/// Direct zero-SMEM dense affine Q4 and Q8 INT8 NAX GEMMs (`gemm_quant_i8_sets`,
-/// both `M <= 16` and `M > 16`) vs CPU reference, plus NaN/Inf propagation and
-/// `amax <= 2^-100` zeroing.
-#[cfg(target_os = "linux")]
-#[test]
-fn gemm_quant_i8_sets_matches_cpu_and_propagates_nan() {
-    let ctx = MetalContext::new().expect("metal context");
-    if !ctx.matrix16_int8() {
-        return;
-    }
-    let mut rng = StdRng::seed_from_u64(4242);
-    for &m in &[1usize, 7, 16, 17, 65] {
-        let k = 128usize;
-        let (n4, n8) = (70usize, 96usize);
-        let mut a: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
-        // Inject NaN in row 0 and 2^-100 in last row (if distinct).
-        a[0] = f32::NAN;
-        if m > 1 {
-            for v in &mut a[(m - 1) * k..m * k] {
-                *v = cpu_ref::INT8_ACT_MIN_AMAX;
-            }
-        }
-        let (w4, w4_deq) = random_quant(&ctx, &mut rng, n4, k);
-        let (w8, w8_deq) = random_quant_q8_gs(&ctx, &mut rng, n8, k, 64);
-        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
-        let c4 = Tensor::zeros(&ctx, &[m, n4], DType::BF16).expect("c4");
-        let c8 = Tensor::zeros(&ctx, &[m, n8], DType::BF16).expect("c8");
-        let need = i8_b_qs_scratch_bytes(m, k).expect("need");
-        let scratch =
-            Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).expect("scratch");
-        let pass = ctx.begin().expect("pass");
-        gemm_quant_i8_sets(&ctx, &pass, &ta, &[(&w4, &c4), (&w8, &c8)], &scratch)
-            .expect("gemm_quant_i8_sets");
-        pass.commit_wait().expect("commit");
-
-        let a_ref = cpu_ref::quant_dequant_i8_g32_splash(&a, k);
-        for (label, got_t, w_deq, n) in
-            [("q4", &c4, &w4_deq, n4), ("q8", &c8, &w8_deq, n8)]
-        {
-            let got = got_t.to_f32().expect("read");
-            assert!(
-                got[..n].iter().all(|v| v.is_nan()),
-                "{label} m={m}: NaN row 0 did not propagate"
-            );
-            if m > 1 {
-                assert!(
-                    got[(m - 1) * n..m * n].iter().all(|&v| v == 0.0),
-                    "{label} m={m}: 2^-100 row did not zero"
-                );
-                let expect = cpu_ref::gemm_nt(&a_ref[k..], w_deq, m - 1, k, n);
-                cpu_ref::assert_close(&got[n..], &expect, 2e-2, 2e-2);
-            }
-        }
-    }
-}
-
 /// Host block map at row-tile height `t`, mirroring the production
 /// router exactly: each expert emits ceil(r/t) fixed-height tiles (the
 /// last m_end-clipped at the expert boundary) x n_per/64 column tiles,
