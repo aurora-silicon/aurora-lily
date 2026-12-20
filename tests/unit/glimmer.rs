@@ -330,13 +330,18 @@ fn glimmer_attention_has_no_sink_and_wraps() -> Result<()> {
                 ));
             }
         }
+        let q_pack = Tensor::zeros(
+            &ctx,
+            &[rows * inkling2::GLIMMER_Q_PACK_U32_PER_ROW],
+            DType::U32,
+        )?;
         for mu in [false, true] {
             if mu && (!ctx.matrix_units() || rows <= VERIFY) {
                 continue;
             }
             let p = ctx.begin()?;
             inkling2::glimmer_attention(
-                &ctx, &p, &q, &k, &v, &q, &out, &partial, rows, pos, window, mu,
+                &ctx, &p, &q, &k, &v, &q, &out, &partial, &q_pack, rows, pos, window, mu,
             )?;
             p.commit_wait()?;
             assert_close(&out.to_f32()?, &expected, 1e-4, 1e-4);
@@ -836,10 +841,13 @@ fn glimmer_attn_gqa16_matches_cpu_and_is_row_invariant() -> Result<()> {
         (5, 6),
         (11, 4),
         (23, 4),
+        (31, 3),
+        (63, 5),
         (255, 8),
         (521, 6),
         (4096, 6),
         (4096, 12),
+        (4096, 16),
     ] {
         let slots = pos + rows;
         let q_data: Vec<f32> =
@@ -873,10 +881,15 @@ fn glimmer_attn_gqa16_matches_cpu_and_is_row_invariant() -> Result<()> {
             &[rows * 32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130],
             DType::F32,
         )?;
+        let q_pack = Tensor::zeros(
+            &ctx,
+            &[rows * inkling2::GLIMMER_Q_PACK_U32_PER_ROW],
+            DType::U32,
+        )?;
 
         let p = ctx.begin()?;
         inkling2::glimmer_attention(
-            &ctx, &p, &q, &k, &v, &gate, &out, &partial, rows, pos, 0, false,
+            &ctx, &p, &q, &k, &v, &gate, &out, &partial, &q_pack, rows, pos, 0, false,
         )?;
         p.commit_wait()?;
         let got = out.to_f32()?;
@@ -945,12 +958,18 @@ fn glimmer_attn_gqa16_matches_cpu_and_is_row_invariant() -> Result<()> {
                 &[32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130],
                 DType::F32,
             )?;
+            let q_pack1 = Tensor::zeros(
+                &ctx,
+                &[inkling2::GLIMMER_Q_PACK_U32_PER_ROW],
+                DType::U32,
+            )?;
             for r in 0..rows {
                 let q1 = q.view(r * Q, &[Q])?;
                 let g1 = gate.view(r * Q, &[Q])?;
                 let p = ctx.begin()?;
                 inkling2::glimmer_attention(
-                    &ctx, &p, &q1, &k, &v, &g1, &out1, &partial1, 1, pos + r, 0, false,
+                    &ctx, &p, &q1, &k, &v, &g1, &out1, &partial1, &q_pack1, 1, pos + r,
+                    0, false,
                 )?;
                 p.commit_wait()?;
                 let ser = out1.to_f32()?;
@@ -975,7 +994,7 @@ fn glimmer_long_context_attn_bench() -> Result<()> {
     let ctx = MetalContext::new()?;
     const GLOBAL_LAYERS: usize = 13;
     const CONTEXTS: &[usize] = &[102_400, 262_144, 524_288, 1_048_576];
-    const ROWS_LIST: &[usize] = &[1, 4, 6, 8];
+    const ROWS_LIST: &[usize] = &[1, 4, 6, 8, 12, 16];
     let max_slots = *CONTEXTS.last().unwrap() + *ROWS_LIST.last().unwrap();
 
     // Fill 13 independent global KV layers (13.96 GB at 1M) so nothing sits in SLC.
@@ -1019,6 +1038,11 @@ fn glimmer_long_context_attn_bench() -> Result<()> {
         &[max_rows * 32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130],
         DType::F32,
     )?;
+    let q_pack = Tensor::zeros(
+        &ctx,
+        &[max_rows * inkling2::GLIMMER_Q_PACK_U32_PER_ROW],
+        DType::U32,
+    )?;
 
     let mode =
         if inkling2::glimmer_gqa16_enabled() { "gqa16" } else { "split_baseline" };
@@ -1032,12 +1056,13 @@ fn glimmer_long_context_attn_bench() -> Result<()> {
                 0,
                 &[rows * 32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130],
             )?;
+            let qpv = q_pack.view(0, &[rows * inkling2::GLIMMER_Q_PACK_U32_PER_ROW])?;
             let run_once = || -> Result<()> {
                 let p = ctx.begin()?;
                 for l in 0..GLOBAL_LAYERS {
                     inkling2::glimmer_attention(
-                        &ctx, &p, &qv, &ks[l], &vs[l], &gv, &ov, &pv, rows, pos, 0,
-                        false,
+                        &ctx, &p, &qv, &ks[l], &vs[l], &gv, &ov, &pv, &qpv, rows, pos,
+                        0, false,
                     )?;
                     p.memory_barrier()?;
                 }

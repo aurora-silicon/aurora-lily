@@ -3072,6 +3072,18 @@ fn split_grid_gqa16(max_keys: usize) -> (usize, usize) {
     (chunks, chunk_keys)
 }
 
+/// `u32` elements per verify row needed for pre-packed Ozaki `Q` tiles
+/// (`2 KV heads * 512 uvec4 = 16 KB/row`).
+pub(crate) const GLIMMER_Q_PACK_U32_PER_ROW: usize = 2 * 512 * 4;
+
+fn glimmer_gqa16_max_r() -> usize {
+    static MAX_R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_R.get_or_init(|| match std::env::var("LILY_GLIMMER_GQA16_MAX_R").ok().as_deref() {
+        Some("2") => 2,
+        _ => 4,
+    })
+}
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn glimmer_attention(
@@ -3083,6 +3095,7 @@ pub(crate) fn glimmer_attention(
     gate: &Tensor,
     out: &Tensor,
     partial: &Tensor,
+    q_pack: &Tensor,
     rows: usize,
     pos: usize,
     window: usize,
@@ -3127,11 +3140,30 @@ pub(crate) fn glimmer_attention(
             partial.numel() >= rows * 32 * ATTN_SPLIT_MAX_CHUNKS * 130,
             "Glimmer split scratch too small"
         );
-        let (kernel, tile_r) = if rows == 1 {
-            ("glimmer_attn_gqa16_mu_m1", 1usize)
+        ensure!(
+            q_pack.numel() >= rows * GLIMMER_Q_PACK_U32_PER_ROW,
+            "Glimmer q_pack scratch too small"
+        );
+        let max_r = if ctx.max_workgroup_invocations() >= 256 {
+            glimmer_gqa16_max_r()
         } else {
-            ("glimmer_attn_gqa16_mu_m2", 2usize)
+            2
         };
+        let (kernel, tile_r, tg) = if rows == 1 {
+            ("glimmer_attn_gqa16_mu_m1", 1usize, 128usize)
+        } else if max_r >= 4 && (rows.is_multiple_of(4) || rows % 4 == 3) {
+            ("glimmer_attn_gqa16_mu_m4", 4usize, 256usize)
+        } else {
+            ("glimmer_attn_gqa16_mu_m2", 2usize, 128usize)
+        };
+        let p_pack = ctx.pipeline("glimmer_attn_gqa16_pack_q", "", MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &p_pack,
+            &[q.binding(), q_pack.binding()],
+            &[&u32_bytes(rows)],
+            Grid::Threadgroups { groups: (rows, 2, 1), threadgroup: (128, 1, 1) },
+        )?;
+        pass.level_barrier(&[q_pack])?;
         let tiles = rows.div_ceil(tile_r);
         let max_keys = (pos + rows).max(1);
         let (chunks, chunk_keys) = split_grid_gqa16(max_keys);
@@ -3139,7 +3171,7 @@ pub(crate) fn glimmer_attention(
         pass.dispatch_at(
             &p_split,
             &[
-                q.binding(),
+                q_pack.binding(),
                 k.binding(),
                 v.binding(),
                 partial.binding(),
@@ -3152,7 +3184,7 @@ pub(crate) fn glimmer_attention(
                 &u32_bytes(chunk_keys),
                 &u32_bytes(rows),
             ],
-            Grid::Threadgroups { groups: (tiles, 2, chunks), threadgroup: (128, 1, 1) },
+            Grid::Threadgroups { groups: (tiles, 2, chunks), threadgroup: (tg, 1, 1) },
         )?;
         if chunks == 1 {
             return Ok(());

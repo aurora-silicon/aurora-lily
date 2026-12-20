@@ -52,6 +52,7 @@ pub struct Scratch {
     gate: Tensor,
     heads: Tensor,
     partial: Tensor,
+    q_pack: Tensor,
     up: Tensor,
     ff_gate: Tensor,
     pub(super) draft: Option<DFlash2Scratch>,
@@ -132,6 +133,7 @@ impl Scratch {
             gate: f(PREFILL * Q)?,
             heads: f(PREFILL * Q)?,
             partial: f(partial_rows * PARTIAL_ROW)?,
+            q_pack: u(VERIFY * inkling2::GLIMMER_Q_PACK_U32_PER_ROW)?,
             up: f(PREFILL * FF)?,
             ff_gate: f(PREFILL * FF)?,
             draft,
@@ -269,6 +271,11 @@ impl Scratch {
                     len: width,
                     offset: run.offset + within,
                 };
+                let q_pack = if run.len <= VERIFY {
+                    run.packed(&self.q_pack, inkling2::GLIMMER_Q_PACK_U32_PER_ROW)?
+                } else {
+                    std::borrow::Cow::Borrowed(&self.q_pack)
+                };
                 inkling2::glimmer_attention(
                     ctx,
                     p,
@@ -278,6 +285,7 @@ impl Scratch {
                     &*run.packed(&self.gate, Q)?,
                     &*run.packed(&self.heads, Q)?,
                     &*run.packed(&self.partial, PARTIAL_ROW)?,
+                    &*q_pack,
                     run.len,
                     run.state.pos + within,
                     window,
