@@ -27,7 +27,7 @@ use anyhow::{Result, ensure};
 use crate::chat::Conversation;
 use crate::engine::{DecodeStateApi, Draw, LanguageModel, ScratchApi};
 use crate::kernels::sample::{SamplingParams, samples};
-use crate::spec_control::{AdaptiveDepth, ContextCopy, verified_prefix};
+use crate::spec_control::{AdaptiveDepth, ContextCopy, VerifiedPrefix, verified_prefix};
 
 use crate::metal::{EncodedPass, MetalContext, PendingPass};
 use crate::thinking::{Action, ThinkingControl};
@@ -520,15 +520,29 @@ fn speculate_checkpointed<M: LanguageModel>(
             adaptive.depth()
         };
         let next_k = next_k.min(budget.queued_allowance(step0));
-        let (sampled, draft) = model
-            .verify(ctx, state, scratch, pending, &proposals, params, step0, next_k)?;
+        let tree_res = if !used_copy {
+            model.verify_tree(
+                ctx, state, scratch, pending, &proposals, params, step0, next_k,
+            )?
+        } else {
+            None
+        };
+        let (sampled, draft, prefix) = if let Some((outcome, draft)) = tree_res {
+            let confirmed = outcome.tokens.len().saturating_sub(1);
+            let prefix = VerifiedPrefix { verified: outcome.verified, confirmed };
+            (outcome.tokens, draft, prefix)
+        } else {
+            let (sampled, draft) = model
+                .verify(ctx, state, scratch, pending, &proposals, params, step0, next_k)?;
+            let prefix = verified_prefix(&proposals, &sampled)?;
+            (sampled, draft, prefix)
+        };
         if std::env::var_os("LILY_TRACE_SPEC").is_some() {
             let props: &[u32] = &proposals;
             eprintln!(
                 "trace step0={step0} pending={pending} k={next_k} copy={used_copy} proposals={props:?} sampled={sampled:?}"
             );
         }
-        let prefix = verified_prefix(&proposals, &sampled)?;
         let mut kept = 0usize;
         let mut finish = None;
         // Tokens the thinking control inserts where the step ends.

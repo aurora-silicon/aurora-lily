@@ -1428,6 +1428,14 @@ pub trait Scheduling: ModelState {
     }
 }
 
+/// Result of verifying a speculative draft tree in [`Speculation::verify_tree`].
+pub struct TreeOutcome {
+    /// Accepted draft tokens followed by the bonus token (`len = accepted + 1`).
+    pub tokens: Vec<u32>,
+    /// Number of drafted tree nodes verified (`tree_len - 1`).
+    pub verified: usize,
+}
+
 /// Proposal, verification and rollback for the loaded draft mechanism.
 pub trait Speculation: ModelState {
     /// Only confidence-gated DFlash2 heads consume a measured verify curve.
@@ -1576,6 +1584,25 @@ pub trait Speculation: ModelState {
     ) -> Result<(Vec<u32>, PendingPass<'a>)> {
         let _ = (ctx, state, scratch, pending, drafts, params, step0, next_drafts);
         anyhow::bail!("this model has no draft head")
+    }
+
+    /// Optional speculative tree verification. When `Some`, `tokens` holds the
+    /// accepted path plus the bonus token (`len = confirmed + 1`) and
+    /// [`Self::finish_speculation`] completes the step with `kept` in
+    /// `0..tokens.len()` as usual.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_tree<'a>(
+        &self,
+        _ctx: &'a MetalContext,
+        _state: &mut Self::State,
+        _scratch: &mut Self::Scratch,
+        _pending: u32,
+        _drafts: &[u32],
+        _params: &SamplingParams,
+        _step0: usize,
+        _next_drafts: usize,
+    ) -> Result<Option<(TreeOutcome, PendingPass<'a>)>> {
+        Ok(None)
     }
 
     /// Completes a verify pass: keeps `pending` plus the first `accepted`

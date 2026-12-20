@@ -1095,6 +1095,126 @@ fn glimmer_long_context_attn_bench() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn glimmer_tree_attn_matches_serial() -> Result<()> {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    let ctx = MetalContext::new()?;
+    if !ctx.matrix_units() || ctx.max_workgroup_invocations() < 256 {
+        return Ok(());
+    }
+    let mut rng = StdRng::seed_from_u64(0x73ee_1616);
+
+    // 16-node branching tree in topological order (parent[i] < i).
+    let parents: [u32; 16] = [0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 7, 7, 8, 10, 11];
+    let mut depths = [0u32; 16];
+    let mut masks = [0u32; 16];
+    masks[0] = 1u32;
+    for i in 1..16 {
+        let p = parents[i] as usize;
+        depths[i] = depths[p] + 1;
+        masks[i] = masks[p] | (1u32 << i);
+    }
+
+    let t_depths = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&depths), &[16], DType::U32)?;
+    let t_masks = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&masks), &[16], DType::U32)?;
+
+    // Test both global (window=0) and local SWA (window=4096, across boundary pos=4105).
+    for &(pos, window) in &[(0usize, 0usize), (137, 0), (4105, WINDOW)] {
+        let m = 16usize;
+        let slots = if window == 0 { pos + m } else { WINDOW + m };
+        let q_data: Vec<f32> = (0..m * Q).map(|_| rng.gen_range(-1.5..1.5)).collect();
+        let g_data: Vec<f32> = (0..m * Q).map(|_| rng.gen_range(-2.0..2.0)).collect();
+        let k_f16: Vec<f16> = (0..slots * KV)
+            .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
+            .collect();
+        let v_f16: Vec<f16> = (0..slots * KV)
+            .map(|_| f16::from_f32(rng.gen_range(-1.5..1.5)))
+            .collect();
+
+        let q = Tensor::from_f32(&ctx, &q_data, &[m * Q])?;
+        let gate = Tensor::from_f32(&ctx, &g_data, &[m * Q])?;
+        let k = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&k_f16), &[slots, KV], DType::F16)?;
+        let v = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&v_f16), &[slots, KV], DType::F16)?;
+        let out = Tensor::zeros(&ctx, &[m * Q], DType::F32)?;
+        let partial = Tensor::zeros(
+            &ctx,
+            &[m * 32 * inkling2::ATTN_SPLIT_MAX_CHUNKS * 130],
+            DType::F32,
+        )?;
+        let q_pack =
+            Tensor::zeros(&ctx, &[m * inkling2::GLIMMER_TREE_Q_PACK_U32_PER_ROW], DType::U32)?;
+
+        let p = ctx.begin()?;
+        inkling2::glimmer_attention_tree(
+            &ctx, &p, &q, &k, &v, &gate, &out, &partial, &q_pack, &t_depths, &t_masks, m, pos,
+            window,
+        )?;
+        p.commit_wait()?;
+        let got = out.to_f32()?;
+
+        // Check every tree node against exact F64 CPU reference over its exact ancestor path.
+        let scale = 1.0f64 / 128.0f64.sqrt();
+        for r in [0usize, 1, 2, 5, 11, 15] {
+            let logical_pos = pos + depths[r] as usize;
+            let k_start = if window != 0 && logical_pos + 1 > window {
+                logical_pos + 1 - window
+            } else {
+                0
+            };
+            let mut valid_keys: Vec<usize> = (k_start..pos).collect();
+            for j in 0..=r {
+                if ((masks[r] >> j) & 1) != 0 {
+                    valid_keys.push(pos + j);
+                }
+            }
+            for h in 0..32 {
+                let kv = h / 16;
+                let q_off = (r * 32 + h) * 128;
+                let mut scores = Vec::with_capacity(valid_keys.len());
+                let mut mx = f64::NEG_INFINITY;
+                for &ki in &valid_keys {
+                    let slot = if window != 0 { ki % slots } else { ki };
+                    let k_off = slot * KV + kv * 128;
+                    let mut dot = 0.0f64;
+                    for d in 0..128 {
+                        dot += f64::from(q_data[q_off + d])
+                            * f64::from(k_f16[k_off + d].to_f32());
+                    }
+                    let s = dot * scale;
+                    scores.push(s);
+                    mx = mx.max(s);
+                }
+                let mut sum = 0.0f64;
+                for s in &mut scores {
+                    *s = (*s - mx).exp();
+                    sum += *s;
+                }
+                for d in 0..128 {
+                    let mut acc = 0.0f64;
+                    for (idx, &ki) in valid_keys.iter().enumerate() {
+                        let slot = if window != 0 { ki % slots } else { ki };
+                        let v_off = slot * KV + kv * 128;
+                        acc += scores[idx] * f64::from(v_f16[v_off + d].to_f32());
+                    }
+                    let gv = f64::from(g_data[q_off + d]);
+                    let sig = 1.0 / (1.0 + (-gv).exp());
+                    let expected = (acc / sum) * sig;
+                    let actual = f64::from(got[q_off + d]);
+                    let err = (actual - expected).abs();
+                    assert!(
+                        err < 2e-5,
+                        "tree attn mismatch pos={pos} window={window} r={r} h={h} d={d}: \
+                         got={actual} expected={expected} err={err}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn glimmer_prefill_attn_mu_matches_cpu() -> Result<()> {
     use rand::{Rng, SeedableRng, rngs::StdRng};

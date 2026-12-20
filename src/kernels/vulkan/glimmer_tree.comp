@@ -1,0 +1,832 @@
+#version 460
+// 16-node SpecInfer tree speculation kernels for Muse Glimmer 1.5 + DFlash-2:
+//   1. `dflash2_tree_selector_bf16`: builds an optimal <=16-node Markov draft
+//      tree (best-first cumulative log-prob expansion over DFlash-2's existing
+//      top-16 + rank-256 bilinear transition scorer) in < 0.03 ms.
+//   2. `glimmer_qkv_tree`: Q/K RMSNorm + depth-indexed RoPE (local layers) +
+//      KV scatter into slots `pos0 + row`.
+//   3. `glimmer_attn_gqa16_tree_pack_q` + `glimmer_attn_gqa16_tree_m4`:
+//      256-thread NB=1 Ozaki FP32-accurate NAX Split-K global attention with
+//      16-bit intra-block ancestor mask (`tree_masks[r]`).
+//   4. `glimmer_attn_split_tree`: local SWA (window=4096) Split-K attention
+//      with `tree_depths[r]` window start and `tree_masks[r]` ancestor mask.
+//   5. `glimmer_kv_compact_tree` + `glimmer_aux_compact_tree`: in-place
+//      ascending-order compaction of accepted tree path slots `[0, n1, ..., nk-1]`
+//      down to `[0, 1, ..., k-1]` (never overwrites an uncopied source slot
+//      because topological order guarantees `n_j >= j` and strictly increasing).
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+
+// ===========================================================================
+// 1. DFlash-2 Optimal <=16-Node Markov Tree Selector
+// ===========================================================================
+// Buffers:
+//   0 cand_ids [num_pred, top_k] u32
+//   1 cand_vals [num_pred, top_k] f32
+//   2 h_proj [num_pred, rank] bf16
+//   3 pred_cb [vocab, rank] bf16
+//   4 succ_cb [vocab, rank] bf16
+//   5 anchor_buf [1] u32 (anchor token at index 0)
+//   6 tree_tokens [16] u32
+//   7 tree_parents [16] u32
+//   8 tree_depths [16] u32
+//   9 tree_masks [16] u32
+//  10 tree_meta [2] u32 ([0]=tree_len, [1]=max_depth)
+// Params:
+//  11 num_pred (<= 15), 12 tree_budget (2..=16), 13 rank, 14 top_k (<= 16),
+//  15 output_mult (f32), 16 softcap (f32), 17 vocab_size, 18 softcap_after,
+//  19 min_logp (f32, e.g. -6.0; stop expanding if best path logp < min_logp).
+// Grid: (1, 1, 1), threadgroup: (256, 1, 1).
+#ifdef KERNEL_dflash2_tree_selector_bf16
+shared float ts_pred[512];
+shared float ts_scores[16];
+shared uint  ts_tok[16];
+shared uint  ts_parent[16];
+shared uint  ts_depth[16];
+shared uint  ts_mask[16];
+shared float ts_logp[16];
+shared float ts_child_logp[16][16];
+shared uint  ts_child_used[16][16];
+shared uint  ts_cur_node;
+shared uint  ts_stop;
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex; // 0..255
+    const uint sg = gl_SubgroupID;            // 0..7
+    const uint lane = gl_SubgroupInvocationID;
+
+    U32 cand_ids = U32(arg(0));
+    F32 cand_vals = F32(arg(1));
+    const uint64_t h_proj_base = arg(2);
+    const uint64_t pred_cb_base = arg(3);
+    const uint64_t succ_cb_base = arg(4);
+    U32 anchor_buf = U32(arg(5));
+    U32 out_tokens = U32(arg(6));
+    U32 out_parents = U32(arg(7));
+    U32 out_depths = U32(arg(8));
+    U32 out_masks = U32(arg(9));
+    U32 out_meta = U32(arg(10));
+
+    const uint num_pred = arg_u32(11);
+    const uint tree_budget = min(arg_u32(12), 16u);
+    const uint rank = arg_u32(13);
+    const uint top_k = min(arg_u32(14), 16u);
+    const float output_mult = arg_f32(15);
+    const float softcap = arg_f32(16);
+    const uint vocab_size = arg_u32(17);
+    const uint softcap_after = arg_u32(18);
+    const float min_logp = arg_f32(19);
+
+    if (tid < 256u) {
+        const uint u = tid >> 4u;
+        const uint c = tid & 15u;
+        ts_child_logp[u][c] = -1.0 / 0.0;
+        ts_child_used[u][c] = 1u;
+    }
+    if (tid == 0u) {
+        ts_tok[0] = anchor_buf.v[0];
+        ts_parent[0] = 0u;
+        ts_depth[0] = 0u;
+        ts_mask[0] = 1u;
+        ts_logp[0] = 0.0;
+        ts_cur_node = 0u;
+        ts_stop = 0u;
+    }
+    barrier();
+
+    // Expand node 0 (anchor), then greedily pick up to tree_budget - 1 highest-logp
+    // children in topological order.
+    for (uint step = 0u; step < tree_budget; ++step) {
+        if (ts_stop != 0u) break;
+        const uint node = ts_cur_node;
+        const uint d = ts_depth[node];
+
+        // Score node's top_k candidate children at prediction position e = d.
+        if (d < num_pred) {
+            if (rank > 0u) {
+                const uint prev_tok = ts_tok[node];
+                const bool prev_ok = prev_tok < vocab_size;
+                U16 pred_row = U16(pred_cb_base + 2ul * uint64_t(prev_ok ? prev_tok : 0u) * uint64_t(rank));
+                U16 hp_row = U16(h_proj_base + 2ul * uint64_t(d) * uint64_t(rank));
+                for (uint i = tid; i < rank; i += 256u) {
+                    ts_pred[i] = prev_ok ? (bf16_value(pred_row.v[i]) * bf16_value(hp_row.v[i])) : 0.0;
+                }
+                barrier();
+            }
+
+            for (uint c = sg; c < top_k; c += 8u) {
+                const uint cid = cand_ids.v[d * top_k + c];
+                const bool cid_ok = cid < vocab_size;
+                float acc = 0.0;
+                if (rank > 0u && cid_ok) {
+                    U16 succ_row = U16(succ_cb_base + 2ul * uint64_t(cid) * uint64_t(rank));
+                    for (uint i = lane; i < rank; i += 32u) {
+                        acc += ts_pred[i] * bf16_value(succ_row.v[i]);
+                    }
+                }
+                const float tr = (rank > 0u) ? subgroupAdd(acc) : 0.0;
+                if (lane == 0u) {
+                    if (cid_ok) {
+                        float u = cand_vals.v[d * top_k + c] * output_mult;
+                        if (softcap > 0.0 && softcap_after == 0u) {
+                            u = tanh(u / softcap) * softcap;
+                        }
+                        float s = u + tr;
+                        if (softcap > 0.0 && softcap_after != 0u) {
+                            s = tanh(s / softcap) * softcap;
+                        }
+                        ts_scores[c] = s;
+                    } else {
+                        ts_scores[c] = -1.0 / 0.0;
+                    }
+                }
+            }
+            barrier();
+
+            if (tid == 0u) {
+                float mx = ts_scores[0];
+                for (uint c = 1u; c < top_k; ++c) {
+                    mx = max(mx, ts_scores[c]);
+                }
+                float sum_e = 0.0;
+                for (uint c = 0u; c < top_k; ++c) {
+                    if (ts_scores[c] != -1.0 / 0.0) {
+                        sum_e += exp(ts_scores[c] - mx);
+                    }
+                }
+                const float log_z = mx + log(max(sum_e, 1e-30));
+                const float base_lp = ts_logp[node];
+                for (uint c = 0u; c < top_k; ++c) {
+                    if (ts_scores[c] != -1.0 / 0.0) {
+                        ts_child_logp[node][c] = base_lp + (ts_scores[c] - log_z);
+                        ts_child_used[node][c] = 0u;
+                    }
+                }
+            }
+            barrier();
+        }
+
+        // If this was the last slot in the budget, we're done.
+        if (step + 1u >= tree_budget) break;
+
+        // Pick globally best unused (parent, cand) across nodes 0..=step.
+        if (tid == 0u) {
+            float best_lp = -1.0 / 0.0;
+            uint best_u = 0u;
+            uint best_c = 0u;
+            bool found = false;
+            for (uint u = 0u; u <= step; ++u) {
+                if (ts_depth[u] >= num_pred) continue;
+                for (uint c = 0u; c < top_k; ++c) {
+                    if (ts_child_used[u][c] == 0u) {
+                        const float lp = ts_child_logp[u][c];
+                        if (!found || lp > best_lp) {
+                            best_lp = lp;
+                            best_u = u;
+                            best_c = c;
+                            found = true;
+                        }
+                    }
+                }
+            }
+            // Always accept at least 1 draft child (step == 0) when any candidate exists;
+            // prune low-probability tail branches once we have at least 2 nodes.
+            if (!found || (step >= 1u && best_lp < min_logp)) {
+                ts_stop = 1u;
+            } else {
+                ts_child_used[best_u][best_c] = 1u;
+                const uint nxt = step + 1u;
+                const uint pd = ts_depth[best_u];
+                ts_tok[nxt] = cand_ids.v[pd * top_k + best_c];
+                ts_parent[nxt] = best_u;
+                ts_depth[nxt] = pd + 1u;
+                ts_mask[nxt] = ts_mask[best_u] | (1u << nxt);
+                ts_logp[nxt] = best_lp;
+                ts_cur_node = nxt;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        const uint tree_len = ts_cur_node + 1u;
+        uint max_d = 0u;
+        for (uint i = 0u; i < tree_len; ++i) {
+            out_tokens.v[i] = ts_tok[i];
+            out_parents.v[i] = ts_parent[i];
+            out_depths.v[i] = ts_depth[i];
+            out_masks.v[i] = ts_mask[i];
+            max_d = max(max_d, ts_depth[i]);
+        }
+        out_meta.v[0] = tree_len;
+        out_meta.v[1] = max_d;
+    }
+}
+#endif
+
+// ===========================================================================
+// 2. Depth-indexed Q/K RMSNorm + RoPE + KV scatter for tree verify
+// ===========================================================================
+// Buffers: 0 q, 1 k, 2 v, 3 q_norm, 4 k_norm, 5 k_cache, 6 v_cache, 7 tree_depths [16] u32.
+// Params:  8 pos0, 9 slots, 10 local.
+// Grid:    (9, m, 1), threadgroup: (128, 1, 1).
+#ifdef KERNEL_glimmer_qkv_tree
+void main() {
+    const uint row = gl_WorkGroupID.y;
+    const uint head = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint pos0 = arg_u32(8);
+    const uint slots = arg_u32(9);
+    const bool local = arg_u32(10) != 0u;
+    const uint slot_pos = pos0 + row;
+    const uint rope_pos = pos0 + U32(arg(7)).v[row];
+    const bool query = head < 32u;
+    const uint i = (query ? row * 32u + head : row * 2u + head % 2u) * 32u + lane;
+    const uint dst = ((slot_pos % slots) * 2u + head % 2u) * 32u + lane;
+    if (head >= 34u) {
+        vec4 v = F32x4(arg(2)).v[i];
+        U32x2(arg(6)).v[dst] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+        return;
+    }
+    vec4 x = F32x4(query ? arg(0) : arg(1)).v[i];
+    x *= inversesqrt(subgroupAdd(dot(x, x)) / 128.0 + 1e-5);
+    x *= F32x4(query ? arg(3) : arg(4)).v[lane];
+    if (local) {
+        vec2 a = float(rope_pos) * pow(vec2(500000.0), -(2.0 * float(lane) + vec2(0, 1)) / 64.0);
+        vec2 turns = round(a * 0.15915494309189535);
+        precise vec2 angle = (a - turns * 6.28125) - turns * 0.001935307179586477;
+        x = x * cos(angle).xxyy + x.yxwz * sin(angle).xxyy * vec4(-1, 1, -1, 1);
+    }
+    if (query) F32x4(arg(0)).v[i] = x;
+    else U32x2(arg(5)).v[dst] = uvec2(packHalf2x16(x.xy), packHalf2x16(x.zw));
+}
+#endif
+
+// ===========================================================================
+// 3. Tree-masked Ozaki FP32-accurate NAX Split-K GQA-16 Global Attention
+// ===========================================================================
+#if defined(KERNEL_glimmer_attn_gqa16_tree_pack_q) || defined(KERNEL_glimmer_attn_gqa16_tree_m4)
+#define AD 128u
+#define BQ 16u
+#define BK 32u
+#define OZAKI_SCALE 2048.0
+#define OZAKI_INV (1.0 / 2048.0)
+
+vec2 g16t_ozaki_lo2(vec2 x, vec2 hi) {
+    precise vec2 lo = (x - hi) * OZAKI_SCALE;
+    return lo;
+}
+
+vec4 g16t_ozaki_lo4(vec4 x, vec4 hi) {
+    precise vec4 lo = (x - hi) * OZAKI_SCALE;
+    return lo;
+}
+#endif
+
+#ifdef KERNEL_glimmer_attn_gqa16_tree_pack_q
+void main() {
+    const uint gr = gl_WorkGroupID.x;
+    const uint kv = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint total_rows = arg_u32(2);
+    if (gr >= total_rows) return;
+
+    const float inv_sqrt_d = inversesqrt(128.0);
+    const uint q_base = (gr * 2u + kv) * 512u;
+    U32x4 qp = U32x4(arg(1));
+
+    for (uint idx = tid; idx < 256u; idx += 128u) {
+        const uint s = idx >> 5u;
+        const uint l = idx & 31u;
+        const uint g = s >> 2u;
+        const uint t = s & 3u;
+        const uint r0 = (l & 6u) | ((l >> 1u) & 8u);
+        const uint half_ = l & 1u;
+        const uint odd = (l >> 3u) & 1u;
+        const uint d0 = 64u * g + 32u * half_ + 2u * t + odd;
+        uint wh[4];
+        uint wl[4];
+        [[unroll]] for (uint h = 0u; h < 2u; h++) {
+            const uint head = kv * 16u + r0 + h;
+            const uint64_t Q = arg(0) + 4ul * ((uint64_t(gr) * 32ul + uint64_t(head)) * uint64_t(AD));
+            F32RO q = F32RO(Q);
+            const vec4 vf = vec4(q.v[d0], q.v[d0 + 8u], q.v[d0 + 16u], q.v[d0 + 24u]) * inv_sqrt_d;
+            const uint h_xy = packHalf2x16(vf.xy);
+            const uint h_zw = packHalf2x16(vf.zw);
+            const vec4 vh = vec4(unpackHalf2x16(h_xy), unpackHalf2x16(h_zw));
+            const vec4 vl = g16t_ozaki_lo4(vf, vh);
+            wh[2u * h] = h_xy;
+            wh[2u * h + 1u] = h_zw;
+            wl[2u * h] = packHalf2x16(vl.xy);
+            wl[2u * h + 1u] = packHalf2x16(vl.zw);
+        }
+        qp.v[q_base + idx] = uvec4(wh[0], wh[1], wh[2], wh[3]);
+        qp.v[q_base + 256u + idx] = uvec4(wl[0], wl[1], wl[2], wl[3]);
+    }
+}
+#endif
+
+// Buffers: 0 q_pack [m, 2, 512] uvec4, 1 k_cache [slots, 2, 128] f16,
+//          2 v_cache [slots, 2, 128] f16, 3 partial [m, 32, chunks, 130] f32,
+//          4 out [m, 32, 128] f32, 5 gate [m, 32, 128] f32, 6 tree_masks [16] u32.
+// Params:  7 pos0, 8 chunks, 9 chunk_keys (multiple of 32), 10 total_rows.
+// Grid:    (ceil(total_rows / 4), 2, chunks), threadgroup: (256, 1, 1).
+#ifdef KERNEL_glimmer_attn_gqa16_tree_m4
+#include "matmul.glsl"
+#define G16T_R 4u
+#define K_STRIDE 17u
+#define MatAh coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatBh coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatCf coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define H_LO(w) uint16BitsToHalf(uint16_t(w))
+#define H_HI(w) uint16BitsToHalf(uint16_t((w) >> 16))
+
+shared uvec4 k_smem[BK * K_STRIDE];
+shared vec4 s_tile[4u][128u];
+shared uvec4 p_hi_tile[G16T_R][64u];
+shared uvec4 p_lo_tile[G16T_R][64u];
+shared float row_max[G16T_R][BQ];
+shared float row_sum[G16T_R][BQ];
+shared float row_alpha[G16T_R][BQ];
+
+void main() {
+    const uint tile_r = gl_WorkGroupID.x;
+    const uint kv = gl_WorkGroupID.y;
+    const uint chunk_id = gl_WorkGroupID.z;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint pos0 = arg_u32(7);
+    const uint chunks = arg_u32(8);
+    const uint chunk_keys = arg_u32(9);
+    const uint total_rows = arg_u32(10);
+
+    const uint row_base = tile_r * G16T_R;
+    if (row_base >= total_rows) return;
+    const uint tile_rows = min(G16T_R, total_rows - row_base);
+
+    const uint k_lo = chunk_id * chunk_keys;
+    const uint k_end_max = min(k_lo + chunk_keys, pos0 + row_base + tile_rows);
+
+    if (tid < G16T_R * BQ) {
+        const uint rr = tid >> 4u;
+        const uint hh = tid & 15u;
+        row_max[rr][hh] = -1.0 / 0.0;
+        row_sum[rr][hh] = 0.0;
+        row_alpha[rr][hh] = 0.0;
+    }
+    barrier();
+
+    const uint lane_row = mat_lane_row();
+    const uint lane_col = mat_lane_col();
+    const uint a_half = mat_a_half();
+    const uint a_odd = mat_a_odd();
+    const uint dcol = 16u * sg + lane_col;
+    const uint p_read_base = lane_row * 2u + a_half;
+
+    const uint kl_base = tid >> 4u;
+    const uint d_u4 = tid & 15u;
+
+    const uint sg_row = sg >> 1u;
+    const uint k_half = sg & 1u;
+
+    const uint pr = tid >> 6u;
+    const uint lt = tid & 63u;
+    const uint srow = lt >> 2u;
+    const uint sblk = lt & 3u;
+    const uint pb = sblk >> 1u;
+    const uint ph = sblk & 1u;
+    const uint p_write_slot = (16u * pb + srow) * 2u + ph;
+
+    RO_U32x4 qpack = RO_U32x4(arg(0));
+    RO_U32x4 kc = RO_U32x4(arg(1) + 256ul * uint64_t(kv));
+    U32x2RO vc = U32x2RO(arg(2) + 256ul * uint64_t(kv));
+    U32 tmasks = U32(arg(6));
+    const uint row_mask = (pr < tile_rows) ? tmasks.v[row_base + pr] : 0u;
+
+    MatCf acc[G16T_R];
+    [[unroll]] for (uint r = 0u; r < G16T_R; r++) {
+        acc[r] = MatCf(0.0);
+    }
+
+    [[dont_unroll]] for (uint k0 = k_lo; k0 < k_end_max; k0 += BK) {
+        const uint k_rem = k_end_max - 1u - k0;
+
+        // Stage 1A: load K[32, 128] ONCE into padded shared memory.
+        k_smem[kl_base * K_STRIDE + d_u4] = kc.v[(k0 + min(kl_base, k_rem)) * 32u + d_u4];
+        k_smem[(kl_base + 16u) * K_STRIDE + d_u4] = kc.v[(k0 + min(kl_base + 16u, k_rem)) * 32u + d_u4];
+        barrier();
+
+        // Stage 1B: 4 rows x 2 K-halves in parallel.
+        if (sg_row < tile_rows && k0 + 16u * k_half < k_end_max) {
+            MatCf s_hi = MatCf(0.0);
+            MatCf s_lo = MatCf(0.0);
+            const uint gr = row_base + sg_row;
+            const uint q_base = (gr * 2u + kv) * 512u;
+            [[unroll]] for (uint g = 0u; g < 2u; g++) {
+                const uint at = 8u * g + (lane_row >> 1u);
+                uvec4 kw[4];
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    kw[j] = k_smem[(16u * k_half + lane_col + j) * K_STRIDE + at];
+                }
+                [[unroll]] for (uint t = 0u; t < 4u; t++) {
+                    MatBh b;
+                    b[0] = H_LO(kw[0][t]); b[1] = H_LO(kw[1][t]); b[2] = H_LO(kw[2][t]); b[3] = H_LO(kw[3][t]);
+                    b[4] = H_HI(kw[0][t]); b[5] = H_HI(kw[1][t]); b[6] = H_HI(kw[2][t]); b[7] = H_HI(kw[3][t]);
+                    const uint q_idx = 32u * (4u * g + t) + lane;
+                    const uvec4 qh = qpack.v[q_base + q_idx];
+                    const uvec4 ql = qpack.v[q_base + 256u + q_idx];
+                    MatAh ah, al;
+                    ah[0] = H_LO(qh[0]); ah[1] = H_HI(qh[0]); ah[2] = H_LO(qh[1]); ah[3] = H_HI(qh[1]);
+                    ah[4] = H_LO(qh[2]); ah[5] = H_HI(qh[2]); ah[6] = H_LO(qh[3]); ah[7] = H_HI(qh[3]);
+                    al[0] = H_LO(ql[0]); al[1] = H_HI(ql[0]); al[2] = H_LO(ql[1]); al[3] = H_HI(ql[1]);
+                    al[4] = H_LO(ql[2]); al[5] = H_HI(ql[2]); al[6] = H_LO(ql[3]); al[7] = H_HI(ql[3]);
+                    s_hi = coopMatMulAdd(ah, b, s_hi);
+                    s_lo = coopMatMulAdd(al, b, s_lo);
+                }
+            }
+            MatCf s_tot;
+            [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                s_tot[e] = s_hi[e] + s_lo[e] * OZAKI_INV;
+            }
+            coopMatStore(s_tot, s_tile[sg_row], 4u * k_half, BK / 4u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+
+        // Stage 2: exact F32 online softmax + Ozaki P split with tree ancestor mask.
+        const uint r_pos = pos0 + row_base + pr;
+        if (pr < tile_rows && k0 <= r_pos) {
+            const uint r_end = min(r_pos + 1u, k_end_max);
+            const uint s_base = srow * 8u + 2u * sblk;
+            const vec4 sv0 = s_tile[pr][s_base + 0u];
+            const vec4 sv1 = s_tile[pr][s_base + 1u];
+
+            const float prev = row_max[pr][srow];
+            float mx = prev;
+            const uint kfirst = k0 + 8u * sblk;
+            vec4 e0 = vec4(-1.0 / 0.0);
+            vec4 e1 = vec4(-1.0 / 0.0);
+            const bool in_tree = (k0 + BK > pos0);
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                const uint kp = kfirst + c;
+                if (kp < r_end && (!in_tree || kp < pos0 || (((row_mask >> (kp - pos0)) & 1u) != 0u))) {
+                    e0[c] = sv0[c];
+                    mx = max(mx, sv0[c]);
+                }
+            }
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                const uint kp = kfirst + 4u + c;
+                if (kp < r_end && (!in_tree || kp < pos0 || (((row_mask >> (kp - pos0)) & 1u) != 0u))) {
+                    e1[c] = sv1[c];
+                    mx = max(mx, sv1[c]);
+                }
+            }
+            mx = max(mx, subgroupShuffleXor(mx, 1u));
+            mx = max(mx, subgroupShuffleXor(mx, 2u));
+
+            const vec4 p0 = vec4(
+                e0.x != -1.0 / 0.0 ? exp(e0.x - mx) : 0.0,
+                e0.y != -1.0 / 0.0 ? exp(e0.y - mx) : 0.0,
+                e0.z != -1.0 / 0.0 ? exp(e0.z - mx) : 0.0,
+                e0.w != -1.0 / 0.0 ? exp(e0.w - mx) : 0.0
+            );
+            const vec4 p1 = vec4(
+                e1.x != -1.0 / 0.0 ? exp(e1.x - mx) : 0.0,
+                e1.y != -1.0 / 0.0 ? exp(e1.y - mx) : 0.0,
+                e1.z != -1.0 / 0.0 ? exp(e1.z - mx) : 0.0,
+                e1.w != -1.0 / 0.0 ? exp(e1.w - mx) : 0.0
+            );
+            const vec4 ps4 = p0 + p1;
+            float psum = (ps4.x + ps4.y) + (ps4.z + ps4.w);
+
+            const uint p0h_xz = packHalf2x16(vec2(p0.x, p0.z));
+            const uint p1h_xz = packHalf2x16(vec2(p1.x, p1.z));
+            const uint p0h_yw = packHalf2x16(vec2(p0.y, p0.w));
+            const uint p1h_yw = packHalf2x16(vec2(p1.y, p1.w));
+            const vec2 p0l_xz = g16t_ozaki_lo2(vec2(p0.x, p0.z), unpackHalf2x16(p0h_xz));
+            const vec2 p1l_xz = g16t_ozaki_lo2(vec2(p1.x, p1.z), unpackHalf2x16(p1h_xz));
+            const vec2 p0l_yw = g16t_ozaki_lo2(vec2(p0.y, p0.w), unpackHalf2x16(p0h_yw));
+            const vec2 p1l_yw = g16t_ozaki_lo2(vec2(p1.y, p1.w), unpackHalf2x16(p1h_yw));
+
+            p_hi_tile[pr][p_write_slot] = uvec4(p0h_xz, p1h_xz, p0h_yw, p1h_yw);
+            p_lo_tile[pr][p_write_slot] = uvec4(
+                packHalf2x16(p0l_xz),
+                packHalf2x16(p1l_xz),
+                packHalf2x16(p0l_yw),
+                packHalf2x16(p1l_yw)
+            );
+
+            psum += subgroupShuffleXor(psum, 1u);
+            psum += subgroupShuffleXor(psum, 2u);
+            if (sblk == 0u) {
+                const float alpha = (prev == -1.0 / 0.0 || mx == -1.0 / 0.0)
+                    ? 0.0
+                    : (mx == prev ? 1.0 : exp(prev - mx));
+                row_sum[pr][srow] = row_sum[pr][srow] * alpha + psum;
+                row_max[pr][srow] = mx;
+                row_alpha[pr][srow] = alpha;
+            }
+        }
+        barrier();
+
+        // Stage 3: rescale accumulators, then load V[32, 128] ONCE across all 4 rows.
+        [[unroll]] for (uint r = 0u; r < G16T_R; r++) {
+            const uint r_pos = pos0 + row_base + r;
+            if (r < tile_rows && k0 <= r_pos) {
+                const float alpha0 = row_alpha[r][lane_row];
+                const float alpha1 = row_alpha[r][lane_row + 1u];
+                [[unroll]] for (uint e = 0u; e < 4u; e++) acc[r][e] *= alpha0;
+                [[unroll]] for (uint e = 4u; e < 8u; e++) acc[r][e] *= alpha1;
+            }
+        }
+
+        [[unroll]] for (uint b = 0u; b < 2u; b++) {
+            const uint key0 = 16u * b;
+            if (k0 + key0 >= k_end_max) break;
+            const uint va0 = ((k0 + min(key0 + lane_row, k_rem)) * 256u + dcol) >> 2u;
+            const uint va1 = ((k0 + min(key0 + lane_row + 1u, k_rem)) * 256u + dcol) >> 2u;
+            const uvec2 v0 = vc.v[va0];
+            const uvec2 v1 = vc.v[va1];
+            MatBh vb;
+            vb[0] = H_LO(v0.x); vb[1] = H_HI(v0.x); vb[2] = H_LO(v0.y); vb[3] = H_HI(v0.y);
+            vb[4] = H_LO(v1.x); vb[5] = H_HI(v1.x); vb[6] = H_LO(v1.y); vb[7] = H_HI(v1.y);
+
+            const uint sl0 = 32u * b + p_read_base;
+            const uint sl1 = sl0 + 2u;
+            [[unroll]] for (uint r = 0u; r < G16T_R; r++) {
+                const uint r_pos = pos0 + row_base + r;
+                if (r < tile_rows && k0 + key0 <= r_pos) {
+                    const uvec4 h0 = p_hi_tile[r][sl0];
+                    const uvec4 h1 = p_hi_tile[r][sl1];
+                    const uvec4 l0 = p_lo_tile[r][sl0];
+                    const uvec4 l1 = p_lo_tile[r][sl1];
+                    const uvec2 hu0 = a_odd != 0u ? h0.zw : h0.xy;
+                    const uvec2 hu1 = a_odd != 0u ? h1.zw : h1.xy;
+                    const uvec2 lu0 = a_odd != 0u ? l0.zw : l0.xy;
+                    const uvec2 lu1 = a_odd != 0u ? l1.zw : l1.xy;
+                    MatAh pah, pal;
+                    pah[0] = H_LO(hu0.x); pah[1] = H_HI(hu0.x); pah[2] = H_LO(hu0.y); pah[3] = H_HI(hu0.y);
+                    pah[4] = H_LO(hu1.x); pah[5] = H_HI(hu1.x); pah[6] = H_LO(hu1.y); pah[7] = H_HI(hu1.y);
+                    pal[0] = H_LO(lu0.x); pal[1] = H_HI(lu0.x); pal[2] = H_LO(lu0.y); pal[3] = H_HI(lu0.y);
+                    pal[4] = H_LO(lu1.x); pal[5] = H_HI(lu1.x); pal[6] = H_LO(lu1.y); pal[7] = H_HI(lu1.y);
+                    acc[r] = coopMatMulAdd(pah, vb, acc[r]);
+                    MatCf lo = coopMatMulAdd(pal, vb, MatCf(0.0));
+                    [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                        acc[r][e] += lo[e] * OZAKI_INV;
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (chunks == 1u) {
+        [[unroll]] for (uint r = 0u; r < G16T_R; r++) {
+            if (r >= tile_rows) break;
+            const uint gr = row_base + r;
+            [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                const uint qh_idx = lane_row + h;
+                const uint head = kv * 16u + qh_idx;
+                const float inv = 1.0 / row_sum[r][qh_idx];
+                const uint64_t off = 4ul * ((uint64_t(gr) * 32ul + uint64_t(head)) * uint64_t(AD));
+                F32x4 O = F32x4(arg(4) + off);
+                F32x4 G = F32x4(arg(5) + off);
+                vec4 res = vec4(
+                    acc[r][4u * h + 0u],
+                    acc[r][4u * h + 1u],
+                    acc[r][4u * h + 2u],
+                    acc[r][4u * h + 3u]
+                ) * inv;
+                const vec4 gv = G.v[dcol >> 2u];
+                res = res / (vec4(1.0) + exp(-gv));
+                O.v[dcol >> 2u] = res;
+            }
+        }
+    } else {
+        [[unroll]] for (uint r = 0u; r < G16T_R; r++) {
+            if (r >= tile_rows) break;
+            const uint gr = row_base + r;
+            [[unroll]] for (uint h = 0u; h < 2u; h++) {
+                const uint qh_idx = lane_row + h;
+                const uint head = kv * 16u + qh_idx;
+                const uint64_t Pptr = arg(3) + 4ul * (((uint64_t(gr) * 32ul + uint64_t(head)) * uint64_t(chunks) + uint64_t(chunk_id)) * 130ul);
+                const float rm = row_max[r][qh_idx];
+                if (rm == -1.0 / 0.0) {
+                    if (sg == 0u && lane_col == 0u) {
+                        F32(Pptr).v[0] = -1.0 / 0.0;
+                        F32(Pptr).v[1] = 0.0;
+                    }
+                } else {
+                    if (sg == 0u && lane_col == 0u) {
+                        F32(Pptr).v[0] = rm;
+                        F32(Pptr).v[1] = row_sum[r][qh_idx];
+                    }
+                    F32x4 Pacc = F32x4(Pptr + 8ul);
+                    Pacc.v[dcol >> 2u] = vec4(
+                        acc[r][4u * h + 0u],
+                        acc[r][4u * h + 1u],
+                        acc[r][4u * h + 2u],
+                        acc[r][4u * h + 3u]
+                    );
+                }
+            }
+        }
+    }
+}
+#endif
+
+// ===========================================================================
+// 4. Tree-masked Local SWA (window = 4096) Split-K Attention
+// ===========================================================================
+// Buffers: 0 q [m, 32, 128] f32, 1 k_cache [slots, 2, 128] f16,
+//          2 v_cache [slots, 2, 128] f16, 3 partial [m, 32, chunks, 130] f32,
+//          4 out [m, 32, 128] f32, 5 gate [m, 32, 128] f32,
+//          6 tree_depths [16] u32, 7 tree_masks [16] u32.
+// Params:  8 pos0, 9 slots, 10 window, 11 chunks, 12 chunk_keys.
+// Grid:    (chunks, 8, m), threadgroup: (128, 1, 1) (4 Q-heads per WG).
+#ifdef KERNEL_glimmer_attn_split_tree
+shared float aspt_m[4];
+shared float aspt_l[4];
+shared vec4 aspt_acc[4][32];
+
+void main() {
+    const uint c = gl_WorkGroupID.x;
+    const uint y = gl_WorkGroupID.y; // 0..7 (4 Q-heads per WG)
+    const uint r = gl_WorkGroupID.z; // 0..m-1
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint pos0 = arg_u32(8);
+    const uint slots = arg_u32(9);
+    const uint window = arg_u32(10);
+    const uint chunks = arg_u32(11);
+    const uint chunk_keys = arg_u32(12);
+
+    const uint h0 = y * 4u;
+    const uint kv_h = h0 >> 4u;
+    const uint depth = U32(arg(6)).v[r];
+    const uint tmask = U32(arg(7)).v[r];
+    const uint logical_pos = pos0 + depth;
+
+    vec4 q[4];
+    float mx[4] = float[4](-1.0 / 0.0, -1.0 / 0.0, -1.0 / 0.0, -1.0 / 0.0);
+    float sum[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    vec4 acc[4] = vec4[4](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+
+    [[unroll]] for (uint g = 0u; g < 4u; g++) {
+        const uint h = h0 + g;
+        const uint64_t q_off = (uint64_t(r) * 32ul + uint64_t(h)) * 128ul * 4ul;
+        q[g] = F32x4(arg(0) + q_off).v[lane] * inversesqrt(128.0);
+    }
+
+    const uint k_start = (window != 0u && logical_pos + 1u > window) ? (logical_pos + 1u - window) : 0u;
+    const uint k_end = pos0 + r + 1u;
+    const uint keys_per_sg = chunk_keys >> 2u;
+    const uint first = k_start + c * chunk_keys + sg * keys_per_sg;
+    const uint last = min(first + keys_per_sg, k_end);
+
+    if (first < last) {
+        U32x2RO kbuf = U32x2RO(arg(1) + uint64_t(kv_h) * 256ul);
+        U32x2RO vbuf = U32x2RO(arg(2) + uint64_t(kv_h) * 256ul);
+        const uint kv_row = 64u;
+        uint slot = (window != 0u) ? (first % slots) : first;
+
+        [[dont_unroll]] for (uint key = first; key < last; key += 4u) {
+            vec4 kr[4], vr[4];
+            const uint rem = last - 1u - key;
+            [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                uint su = slot + min(u, rem);
+                if (window != 0u && su >= slots) su -= slots;
+                const uvec2 kp = kbuf.v[su * kv_row + lane];
+                const uvec2 vp = vbuf.v[su * kv_row + lane];
+                kr[u] = vec4(unpackHalf2x16(kp.x), unpackHalf2x16(kp.y));
+                vr[u] = vec4(unpackHalf2x16(vp.x), unpackHalf2x16(vp.y));
+            }
+            [[unroll]] for (uint g = 0u; g < 4u; g++) {
+                float sc[4];
+                float mn = mx[g];
+                [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                    const float d = subgroupAdd(dot(q[g], kr[u]));
+                    const uint kpos = key + u;
+                    const bool valid = (u <= rem) && (kpos < pos0 || (((tmask >> (kpos - pos0)) & 1u) != 0u));
+                    if (valid) {
+                        sc[u] = d;
+                        mn = max(mn, d);
+                    } else {
+                        sc[u] = -1.0 / 0.0;
+                    }
+                }
+                const float a = (mx[g] == -1.0 / 0.0 || mn == -1.0 / 0.0) ? 0.0 : exp(mx[g] - mn);
+                sum[g] *= a;
+                float e[4];
+                [[unroll]] for (uint u = 0u; u < 4u; u++) {
+                    e[u] = (sc[u] != -1.0 / 0.0) ? exp(sc[u] - mn) : 0.0;
+                    sum[g] += e[u];
+                }
+                acc[g] = acc[g] * a + vr[0] * e[0] + vr[1] * e[1] + vr[2] * e[2] + vr[3] * e[3];
+                mx[g] = mn;
+            }
+            slot += 4u;
+            if (window != 0u && slot >= slots) slot -= slots;
+        }
+    }
+
+    [[unroll]] for (uint g = 0u; g < 4u; g++) {
+        const uint h = h0 + g;
+        if (lane == 0u) {
+            aspt_m[sg] = mx[g];
+            aspt_l[sg] = sum[g];
+        }
+        aspt_acc[sg][lane] = acc[g];
+        barrier();
+        if (sg == 0u) {
+            const float M = max(max(aspt_m[0], aspt_m[1]), max(aspt_m[2], aspt_m[3]));
+            const float f0 = (M == -1.0 / 0.0 || aspt_m[0] == -1.0 / 0.0) ? 0.0 : exp(aspt_m[0] - M);
+            const float f1 = (M == -1.0 / 0.0 || aspt_m[1] == -1.0 / 0.0) ? 0.0 : exp(aspt_m[1] - M);
+            const float f2 = (M == -1.0 / 0.0 || aspt_m[2] == -1.0 / 0.0) ? 0.0 : exp(aspt_m[2] - M);
+            const float f3 = (M == -1.0 / 0.0 || aspt_m[3] == -1.0 / 0.0) ? 0.0 : exp(aspt_m[3] - M);
+            const vec4 a = aspt_acc[0][lane] * f0 + aspt_acc[1][lane] * f1
+                         + aspt_acc[2][lane] * f2 + aspt_acc[3][lane] * f3;
+            const float l_tot = aspt_l[0] * f0 + aspt_l[1] * f1 + aspt_l[2] * f2 + aspt_l[3] * f3;
+            if (chunks == 1u) {
+                vec4 res = a / l_tot;
+                const uint64_t q_off = (uint64_t(r) * 32ul + uint64_t(h)) * 128ul * 4ul;
+                const vec4 gv = F32x4(arg(5) + q_off).v[lane];
+                res = res / (vec4(1.0) + exp(-gv));
+                F32x4(arg(4) + q_off).v[lane] = res;
+            } else {
+                const uint64_t P = arg(3) + 4ul * (((uint64_t(r) * 32ul + uint64_t(h)) * uint64_t(chunks) + uint64_t(c)) * 130ul);
+                if (M == -1.0 / 0.0) {
+                    if (lane == 0u) {
+                        F32(P).v[0] = -1.0 / 0.0;
+                        F32(P).v[1] = 0.0;
+                    }
+                } else {
+                    F32x4(P + 8ul).v[lane] = a;
+                    if (lane == 0u) {
+                        F32(P).v[0] = M;
+                        F32(P).v[1] = l_tot;
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+}
+#endif
+
+// ===========================================================================
+// 5. In-place Ascending KV & DFlash-2 Aux Compaction After Tree Verify
+// ===========================================================================
+// Copies accepted tree slots `path_nodes[j]` -> `j` for j = 1..keep_len-1.
+// Buffers: 0 k_cache [slots, 256] f16, 1 v_cache [slots, 256] f16, 2 path_nodes [16] u32.
+// Params:  3 pos0, 4 slots, 5 keep_len.
+// Grid:    (1, 1, 1), threadgroup: (128, 1, 1) (each thread copies 2 f16s = 1 u32 of K and V).
+#ifdef KERNEL_glimmer_kv_compact_tree
+void main() {
+    const uint tid = gl_LocalInvocationIndex; // 0..127 -> 256 f16s = 128 u32s
+    const uint pos0 = arg_u32(3);
+    const uint slots = arg_u32(4);
+    const uint keep_len = arg_u32(5);
+    U32 k32 = U32(arg(0));
+    U32 v32 = U32(arg(1));
+    U32 path = U32(arg(2));
+
+    for (uint j = 1u; j < keep_len; ++j) {
+        const uint src_node = path.v[j];
+        if (src_node != j) {
+            const uint src_slot = (pos0 + src_node) % slots;
+            const uint dst_slot = (pos0 + j) % slots;
+            k32.v[dst_slot * 128u + tid] = k32.v[src_slot * 128u + tid];
+            v32.v[dst_slot * 128u + tid] = v32.v[src_slot * 128u + tid];
+        }
+        barrier();
+    }
+}
+#endif
+
+// Buffers: 0 aux_buf [m, row_u32s] u32 (BF16 packed as u32), 1 path_nodes [16] u32.
+// Params:  2 row_u32s, 3 keep_len.
+// Grid:    (1, 1, 1), threadgroup: (256, 1, 1).
+#ifdef KERNEL_glimmer_aux_compact_tree
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint row_u32s = arg_u32(2);
+    const uint keep_len = arg_u32(3);
+    U32 aux = U32(arg(0));
+    U32 path = U32(arg(1));
+
+    for (uint j = 1u; j < keep_len; ++j) {
+        const uint src_node = path.v[j];
+        if (src_node != j) {
+            const uint src_off = src_node * row_u32s;
+            const uint dst_off = j * row_u32s;
+            for (uint i = tid; i < row_u32s; i += 256u) {
+                aux.v[dst_off + i] = aux.v[src_off + i];
+            }
+        }
+        barrier();
+    }
+}
+#endif

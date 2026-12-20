@@ -34,6 +34,44 @@ impl SessionSampler {
     }
 }
 
+/// Host copy of the active speculative draft tree staged in `Scratch.tree`.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub(super) struct DraftTree {
+    pub(super) tokens: Vec<u32>,
+    pub(super) parents: Vec<u32>,
+}
+
+/// GPU scratch for 16-node SpecInfer tree speculation (~256 KB).
+#[cfg(target_os = "linux")]
+pub(super) struct TreeScratch {
+    pub(super) tokens: Tensor,
+    pub(super) parents: Tensor,
+    pub(super) depths: Tensor,
+    pub(super) masks: Tensor,
+    pub(super) meta: Tensor,
+    pub(super) path_nodes: Tensor,
+    pub(super) q_pack: Tensor,
+    pub(super) host: Option<DraftTree>,
+}
+
+#[cfg(target_os = "linux")]
+impl TreeScratch {
+    fn new(ctx: &MetalContext) -> Result<Self> {
+        let u = |n| Tensor::zeros(ctx, &[n], DType::U32);
+        Ok(Self {
+            tokens: u(VERIFY)?,
+            parents: u(VERIFY)?,
+            depths: u(VERIFY)?,
+            masks: u(VERIFY)?,
+            meta: u(2)?,
+            path_nodes: u(VERIFY)?,
+            q_pack: u(VERIFY * inkling2::GLIMMER_TREE_Q_PACK_U32_PER_ROW)?,
+            host: None,
+        })
+    }
+}
+
 pub struct Scratch {
     pub(super) tokens: Tensor,
     pub(super) next: Tensor,
@@ -60,6 +98,8 @@ pub struct Scratch {
     pub(super) draft_ctrl: Tensor,
     pub(super) proposals: Tensor,
     pub(super) probs: Tensor,
+    #[cfg(target_os = "linux")]
+    pub(super) tree: TreeScratch,
     soft_buf: Option<Tensor>,
     soft_rows: Option<Tensor>,
 }
@@ -140,6 +180,8 @@ impl Scratch {
             draft_ctrl: u(crate::kernels::spec::ctrl_words(1))?,
             proposals: u(VERIFY)?,
             probs: f(VERIFY)?,
+            #[cfg(target_os = "linux")]
+            tree: TreeScratch::new(ctx)?,
             soft_buf: None,
             soft_rows: None,
         })
@@ -292,6 +334,58 @@ impl Scratch {
                 )?;
             }
         }
+        p.memory_barrier()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn qkv_tree(
+        &self,
+        ctx: &MetalContext,
+        p: &ComputePass<'_>,
+        s: &State,
+        m: usize,
+        i: usize,
+        l: &Layer,
+    ) -> Result<()> {
+        let [k, v] = &s.kv[i];
+        let pipeline = ctx.pipeline("glimmer_qkv_tree", "", MslVersion::V3_1)?;
+        p.dispatch_at(
+            &pipeline,
+            &[
+                self.q.binding(),
+                self.k.binding(),
+                self.v.binding(),
+                l.q_norm.binding(),
+                l.k_norm.binding(),
+                k.binding(),
+                v.binding(),
+                self.tree.depths.binding(),
+            ],
+            &[
+                &u32_bytes(s.pos),
+                &u32_bytes(k.shape()[0]),
+                &u32_bytes(local(i) as usize),
+            ],
+            Grid::Threadgroups { groups: (9, m, 1), threadgroup: (128, 1, 1) },
+        )?;
+        p.memory_barrier()?;
+        let window = if local(i) { WINDOW } else { 0 };
+        inkling2::glimmer_attention_tree(
+            ctx,
+            p,
+            &self.q,
+            k,
+            v,
+            &self.gate,
+            &self.heads,
+            &self.partial,
+            &self.tree.q_pack,
+            &self.tree.depths,
+            &self.tree.masks,
+            m,
+            s.pos,
+            window,
+        )?;
         p.memory_barrier()
     }
 }
@@ -490,6 +584,171 @@ impl Glimmer {
                     grid: (logits * VOCAB, 1, 1),
                     threadgroup: (256, 1, 1),
                 },
+            )?;
+            p.memory_barrier()?;
+        }
+        Ok(())
+    }
+
+    /// Forward pass over a `<=16`-node speculative draft tree (`sc.tree.{tokens,depths,masks}`),
+    /// computing target logits for all `m` nodes while deferring DFlash-2 context
+    /// materialization until the accepted path is compacted by [`Self::compact_tree_state`].
+    #[cfg(target_os = "linux")]
+    pub(super) fn forward_tree(
+        &self,
+        ctx: &MetalContext,
+        p: &ComputePass<'_>,
+        s: &State,
+        sc: &Scratch,
+        m: usize,
+    ) -> Result<()> {
+        use crate::engine::DecodeStateApi;
+        ensure!(
+            (1..=VERIFY).contains(&m) && s.pos + m <= s.capacity(),
+            "Glimmer tree step exceeds cache capacity"
+        );
+        let mode = GemvMode::WideVerify;
+        gemma4::embed(ctx, p, &self.embed, &sc.tree.tokens, &sc.y, m, 1.)?;
+        p.memory_barrier()?;
+        inkling2::rms_norm(ctx, p, &sc.y, None, &sc.x, m, H, 1e-5)?;
+        p.memory_barrier()?;
+        inkling2::rms_norm(
+            ctx,
+            p,
+            &sc.x,
+            Some(&self.layers[0].pre_attn),
+            &sc.h,
+            m,
+            H,
+            1e-5,
+        )?;
+        p.memory_barrier()?;
+        for (i, l) in self.layers.iter().enumerate() {
+            project(
+                ctx,
+                p,
+                &sc.xb,
+                &sc.h,
+                &[(&l.q, &sc.q), (&l.k, &sc.k), (&l.v, &sc.v), (&l.gate, &sc.gate)],
+                m,
+                mode,
+            )?;
+            sc.qkv_tree(ctx, p, s, m, i, l)?;
+            project(ctx, p, &sc.xb, &sc.heads, &[(&l.o, &sc.y)], m, mode)?;
+            sc.residual(ctx, p, &l.post_attn, &l.pre_ff, m)?;
+            project(
+                ctx,
+                p,
+                &sc.xb,
+                &sc.h,
+                &[(&l.ff_gate, &sc.ff_gate), (&l.up, &sc.up)],
+                m,
+                mode,
+            )?;
+            inkling2::silu_mul(ctx, p, &sc.ff_gate, &sc.up, &sc.up, m * FF)?;
+            p.memory_barrier()?;
+            project(ctx, p, &sc.xb, &sc.up, &[(&l.down, &sc.y)], m, mode)?;
+            let next = self.layers.get(i + 1).map_or(&self.norm, |n| &n.pre_attn);
+            sc.residual(ctx, p, &l.post_ff, next, m)?;
+            if let (Some(d), Some(ds)) = (&self.draft, &sc.draft)
+                && let Some(tap) =
+                    d.config.target_layer_ids.iter().position(|&id| id == i)
+            {
+                df::pack_aux_hc_mean_f32_bf16(
+                    ctx,
+                    p,
+                    &sc.x,
+                    &ds.aux_prefill,
+                    H,
+                    1,
+                    d.config.target_layer_ids.len(),
+                    tap,
+                    0,
+                    m,
+                )?;
+            }
+        }
+        mode.sets_chunked(
+            ctx,
+            p,
+            &[(&self.output, &sc.verify_logits)],
+            &sc.h,
+            m,
+        )?;
+        p.memory_barrier()?;
+        let pipeline = ctx.pipeline("glimmer_logits", "", MslVersion::V3_1)?;
+        p.dispatch_at(
+            &pipeline,
+            &[sc.verify_logits.binding()],
+            &[],
+            Grid::Threads {
+                grid: (m * VOCAB, 1, 1),
+                threadgroup: (256, 1, 1),
+            },
+        )?;
+        p.memory_barrier()
+    }
+
+    /// Compacts accepted tree KV slots `[0, n1, ..., nk-1]` -> `[0, 1, ..., k-1]`
+    /// across all 52 layers, compacts `ds.aux_prefill`, and materializes those `k`
+    /// accepted rows into DFlash-2's KV ring at `pos0`.
+    #[cfg(target_os = "linux")]
+    pub(super) fn compact_tree_state(
+        &self,
+        ctx: &MetalContext,
+        p: &ComputePass<'_>,
+        s: &State,
+        sc: &Scratch,
+        pos0: usize,
+        path_nodes: &[u32],
+    ) -> Result<()> {
+        let keep_len = path_nodes.len();
+        ensure!((1..=VERIFY).contains(&keep_len), "invalid tree keep_len={keep_len}");
+        let needs_compact = path_nodes.iter().enumerate().any(|(j, &n)| n as usize != j);
+        if needs_compact {
+            sc.tree
+                .path_nodes
+                .view(0, &[keep_len])?
+                .write_bytes(bytemuck::cast_slice(path_nodes))?;
+            let kv_pipe =
+                ctx.pipeline("glimmer_kv_compact_tree", "", MslVersion::V3_1)?;
+            for [k, v] in &s.kv {
+                p.dispatch_at(
+                    &kv_pipe,
+                    &[k.binding(), v.binding(), sc.tree.path_nodes.binding()],
+                    &[
+                        &u32_bytes(pos0),
+                        &u32_bytes(k.shape()[0]),
+                        &u32_bytes(keep_len),
+                    ],
+                    Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (128, 1, 1) },
+                )?;
+            }
+            if let (Some(d), Some(ds)) = (&self.draft, &sc.draft) {
+                let row_u32s = (d.config.target_layer_ids.len() * H) / 2;
+                let aux_pipe =
+                    ctx.pipeline("glimmer_aux_compact_tree", "", MslVersion::V3_1)?;
+                p.dispatch_at(
+                    &aux_pipe,
+                    &[ds.aux_prefill.binding(), sc.tree.path_nodes.binding()],
+                    &[&u32_bytes(row_u32s), &u32_bytes(keep_len)],
+                    Grid::Threadgroups { groups: (1, 1, 1), threadgroup: (256, 1, 1) },
+                )?;
+            }
+            p.memory_barrier()?;
+        }
+        if let (Some(d), Some(ds), Some(state)) = (&self.draft, &sc.draft, &s.draft) {
+            d.materialize_ctx(
+                ctx,
+                p,
+                state,
+                ds,
+                &ds.aux_prefill,
+                keep_len,
+                Arg::Const(keep_len),
+                pos0,
+                0,
+                &sc.dequant,
             )?;
             p.memory_barrier()?;
         }

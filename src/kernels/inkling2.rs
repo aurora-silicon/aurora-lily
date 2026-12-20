@@ -3095,6 +3095,141 @@ fn glimmer_prefill_attn_r() -> usize {
     })
 }
 
+/// `u32` elements per verify row for tree-masked Ozaki `Q` tiles
+/// (`2 KV heads * 512 uvec4 = 16 KB/row`).
+pub(crate) const GLIMMER_TREE_Q_PACK_U32_PER_ROW: usize = 2 * 512 * 4;
+
+/// Tree-masked global (`window == 0`) or local SWA (`window != 0`) attention
+/// for 16-node SpecInfer verification (`glimmer_tree.comp`).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn glimmer_attention_tree(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    gate: &Tensor,
+    out: &Tensor,
+    partial: &Tensor,
+    q_pack: &Tensor,
+    tree_depths: &Tensor,
+    tree_masks: &Tensor,
+    rows: usize,
+    pos: usize,
+    window: usize,
+) -> Result<()> {
+    let slots = k.shape()[0];
+    ensure!((1..=16).contains(&rows), "glimmer_attention_tree rows={rows}");
+    ensure!(
+        if window == 0 { slots >= pos + rows } else { slots >= window + rows - 1 },
+        "Glimmer tree cache too small"
+    );
+    ensure!(
+        partial.numel() >= rows * 32 * ATTN_SPLIT_MAX_CHUNKS * 130,
+        "Glimmer tree split scratch too small"
+    );
+    if window == 0 && ctx.matrix_units() && ctx.max_workgroup_invocations() >= 256 {
+        ensure!(
+            q_pack.numel() >= rows * GLIMMER_TREE_Q_PACK_U32_PER_ROW,
+            "Glimmer tree q_pack scratch too small"
+        );
+        let p_pack =
+            ctx.pipeline("glimmer_attn_gqa16_tree_pack_q", "", MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &p_pack,
+            &[q.binding(), q_pack.binding()],
+            &[&u32_bytes(rows)],
+            Grid::Threadgroups { groups: (rows, 2, 1), threadgroup: (128, 1, 1) },
+        )?;
+        pass.level_barrier(&[q_pack])?;
+        let max_keys = (pos + rows).max(1);
+        let (chunks, chunk_keys) = split_grid_gqa16(max_keys);
+        let p_split =
+            ctx.pipeline("glimmer_attn_gqa16_tree_m4", "", MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &p_split,
+            &[
+                q_pack.binding(),
+                k.binding(),
+                v.binding(),
+                partial.binding(),
+                out.binding(),
+                gate.binding(),
+                tree_masks.binding(),
+            ],
+            &[
+                &u32_bytes(pos),
+                &u32_bytes(chunks),
+                &u32_bytes(chunk_keys),
+                &u32_bytes(rows),
+            ],
+            Grid::Threadgroups {
+                groups: (rows.div_ceil(4), 2, chunks),
+                threadgroup: (256, 1, 1),
+            },
+        )?;
+        if chunks == 1 {
+            return Ok(());
+        }
+        pass.level_barrier(&[partial])?;
+        dispatch_attn_combine::<false>(
+            ctx,
+            pass,
+            partial,
+            out,
+            Some(gate),
+            rows,
+            32,
+            chunks,
+        )
+    } else {
+        let max_span =
+            if window == 0 { pos + rows } else { (pos + rows).min(window + rows) }
+                .max(1);
+        let (chunks, chunk_keys) = split_grid(max_span, 8 * rows);
+        let p_split = ctx.pipeline("glimmer_attn_split_tree", "", MslVersion::V3_1)?;
+        pass.dispatch_at(
+            &p_split,
+            &[
+                q.binding(),
+                k.binding(),
+                v.binding(),
+                partial.binding(),
+                out.binding(),
+                gate.binding(),
+                tree_depths.binding(),
+                tree_masks.binding(),
+            ],
+            &[
+                &u32_bytes(pos),
+                &u32_bytes(slots),
+                &u32_bytes(window),
+                &u32_bytes(chunks),
+                &u32_bytes(chunk_keys),
+            ],
+            Grid::Threadgroups {
+                groups: (chunks, 8, rows),
+                threadgroup: (128, 1, 1),
+            },
+        )?;
+        if chunks == 1 {
+            return Ok(());
+        }
+        pass.level_barrier(&[partial])?;
+        dispatch_attn_combine::<false>(
+            ctx,
+            pass,
+            partial,
+            out,
+            Some(gate),
+            rows,
+            32,
+            chunks,
+        )
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn glimmer_attention(
