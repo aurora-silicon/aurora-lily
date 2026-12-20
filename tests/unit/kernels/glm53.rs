@@ -6785,26 +6785,26 @@ fn gemv_cmat_kquant_raw_matches_cpu_and_is_row_invariant_m1_to_m16() {
     let out = |n: usize| tensor(&ctx, &vec![UNWRITTEN; n + TAIL]);
     let mut rng = StdRng::seed_from_u64(0xB16F_0456);
 
-    // Variant selection must depend strictly on each weight's own `(ty, rows, cols)`.
+    // Variant selection must depend strictly on each weight's own `(ty, cols)`.
     assert_eq!(
-        cmat_kquant_raw_variant(GgmlType::Q4K, 1023, 2048).name,
-        "glm53_cmat_q4_k_raw_n16_sk8"
-    );
-    assert_eq!(
-        cmat_kquant_raw_variant(GgmlType::Q4K, 1024, 2048).name,
+        cmat_kquant_raw_variant(GgmlType::Q4K, 1024, 256).name,
         "glm53_cmat_q4_k_raw_n16_sk4"
     );
     assert_eq!(
-        cmat_kquant_raw_variant(GgmlType::Q5K, 1024, 4096).name,
-        "glm53_cmat_q5_k_raw_n16_sk8"
+        cmat_kquant_raw_variant(GgmlType::Q4K, 1024, 2048).name,
+        "glm53_cmat_q4_k_raw_n16_sk8"
     );
     assert_eq!(
-        cmat_kquant_raw_variant(GgmlType::Q5K, 2816, 2816).name,
+        cmat_kquant_raw_variant(GgmlType::Q5K, 1024, 256).name,
         "glm53_cmat_q5_k_raw_n16_sk4"
     );
     assert_eq!(
-        cmat_kquant_raw_variant(GgmlType::Q6K, 512, 2048).name,
-        "glm53_cmat_q6_k_raw_n16_sk8"
+        cmat_kquant_raw_variant(GgmlType::Q5K, 2816, 2816).name,
+        "glm53_cmat_q5_k_raw_n16_sk8"
+    );
+    assert_eq!(
+        cmat_kquant_raw_variant(GgmlType::Q6K, 512, 256).name,
+        "glm53_cmat_q6_k_raw_n16_sk4"
     );
     assert_eq!(
         cmat_kquant_raw_variant(GgmlType::Q6K, 15360, 5120).name,
@@ -6812,7 +6812,7 @@ fn gemv_cmat_kquant_raw_matches_cpu_and_is_row_invariant_m1_to_m16() {
     );
     assert_eq!(
         cmat_kquant_raw_variant(GgmlType::Q6K, 32768, 2816).name,
-        "glm53_cmat_q6_k_raw_n16_sk4"
+        "glm53_cmat_q6_k_raw_n16_sk8"
     );
 
     let ms = [1usize, 2, 4, 5, 8, 9, 12, 16];
@@ -6844,6 +6844,37 @@ fn gemv_cmat_kquant_raw_matches_cpu_and_is_row_invariant_m1_to_m16() {
         _ => unreachable!(),
     };
 
+    // Reference matching the kernel's exact arithmetic:
+    // - Q6_K: `W * bf16(x)`
+    // - Q4_K / Q5_K: `sum(a * q * bf16(x)) - sum(b * x)` = `W * bf16(x) + W_min * (x - bf16(x))`
+    //   where `W_min` decodes each block with its code bytes zeroed (`-b` per element).
+    let make_min_mat = |ty: GgmlType, raw: &[u8], rows: usize, cols: usize| -> Option<r::Mat> {
+        let block_bytes = match ty {
+            GgmlType::Q4K => 144usize,
+            GgmlType::Q5K => 176usize,
+            _ => return None,
+        };
+        let mut zeroed = raw.to_vec();
+        for blk in zeroed.chunks_exact_mut(block_bytes) {
+            blk[16..].fill(0);
+        }
+        Some(mat(ty, &zeroed, rows, cols))
+    };
+    let kernel_ref_mv = |cpu: &r::Mat, cpu_min: Option<&r::Mat>, x: &[f32]| -> Vec<f32> {
+        let x_bf16: Vec<f32> =
+            x.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect();
+        let mut out = cpu.mv(&x_bf16);
+        if let Some(cmin) = cpu_min {
+            let x_delta: Vec<f32> =
+                x.iter().zip(&x_bf16).map(|(&a, &b)| a - b).collect();
+            let corr = cmin.mv(&x_delta);
+            for (o, c) in out.iter_mut().zip(&corr) {
+                *o += *c;
+            }
+        }
+        out
+    };
+
     for ty in [GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
         let ks: &[usize] = if ty == GgmlType::Q5K {
             &[256, 512, 2048, 2816]
@@ -6855,30 +6886,38 @@ fn gemv_cmat_kquant_raw_matches_cpu_and_is_row_invariant_m1_to_m16() {
         for &cols in ks {
             let mut ws = Vec::with_capacity(row_list.len());
             let mut cpus = Vec::with_capacity(row_list.len());
+            let mut cpu_mins = Vec::with_capacity(row_list.len());
             for &rows in &row_list {
                 let raw = random_blocks(&mut rng, ty, rows * cols);
                 cpus.push(mat(ty, &raw, rows, cols));
+                cpu_mins.push(make_min_mat(ty, &raw, rows, cols));
                 ws.push(QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap());
             }
             let x_all = f32s(&mut rng, GEMV_MAX_ROWS_VERIFY * cols, -1.5, 1.5);
 
-            // 1. Standalone 1-set CPU parity (BF16 tolerance) + strict raw_bytes invariance.
+            // 1. Standalone 1-set exact kernel-arithmetic CPU parity + strict raw_bytes invariance.
             let mut ref_bytes: Vec<Vec<Vec<u8>>> =
                 vec![Vec::with_capacity(GEMV_MAX_ROWS_VERIFY); ws.len()];
-            for (s, (w, cpu)) in ws.iter().zip(&cpus).enumerate() {
+            for (s, (w, (cpu, cpu_min))) in
+                ws.iter().zip(cpus.iter().zip(&cpu_mins)).enumerate()
+            {
                 for r in 0..GEMV_MAX_ROWS_VERIFY {
                     let tx = tensor(&ctx, &x_all[r * cols..(r + 1) * cols]);
                     let y = out(w.rows);
                     run(&ctx, |p| call_raw(p, ty, &[(w, &y)], &tx, 1));
                     let got = y.to_f32().unwrap();
-                    let mut want = cpu.mv(&x_all[r * cols..(r + 1) * cols]);
+                    let mut want = kernel_ref_mv(
+                        cpu,
+                        cpu_min.as_ref(),
+                        &x_all[r * cols..(r + 1) * cols],
+                    );
                     want.resize(w.rows + TAIL, UNWRITTEN);
                     assert!(
                         got.iter().all(|v| v.is_finite()),
                         "{ty:?} K={cols} N={} r={r} produced non-finite output",
                         w.rows
                     );
-                    assert_close(&got, &want, 5e-2, 1e-2);
+                    assert_close(&got, &want, 2e-3, 1e-3);
                     ref_bytes[s].push(y.raw_bytes()[..w.rows * 4].to_vec());
                 }
                 for &m in &ms[1..] {
@@ -6930,11 +6969,8 @@ fn gemv_cmat_kquant_raw_matches_cpu_and_is_row_invariant_m1_to_m16() {
             }
 
             // 3. Strided X (cols + 4) and Y (aligned vec4 pad=4 and scalar pad=7).
-            for ((w, cpu), pad) in
-                [(&ws[0], &cpus[0]), (&ws[2], &cpus[2]), (&ws[3], &cpus[3])]
-                    .into_iter()
-                    .zip([4usize, 4, 7])
-            {
+            for (idx, pad) in [(0usize, 4usize), (2, 4), (3, 7)] {
+                let (w, cpu, cpu_min) = (&ws[idx], &cpus[idx], cpu_mins[idx].as_ref());
                 let x_stride = cols + 4;
                 let y_stride = w.rows + pad;
                 let l = GemvLayout {
@@ -6954,9 +6990,10 @@ fn gemv_cmat_kquant_raw_matches_cpu_and_is_row_invariant_m1_to_m16() {
                     };
                     run(&ctx, |p| call_raw_layout(p, ty, &[(w, &y)], &tx, 1, l1));
                     let got = y.to_f32().unwrap();
-                    let mut want = cpu.mv(&x_str[r * x_stride..r * x_stride + cols]);
+                    let mut want =
+                        kernel_ref_mv(cpu, cpu_min, &x_str[r * x_stride..r * x_stride + cols]);
                     want.resize(w.rows + TAIL, UNWRITTEN);
-                    assert_close(&got, &want, 5e-2, 1e-2);
+                    assert_close(&got, &want, 2e-3, 1e-3);
                     m1_str.push(y.raw_bytes()[..w.rows * 4].to_vec());
                 }
                 for m in [5usize, 12, 16] {
@@ -7066,25 +7103,64 @@ fn gemv_cmat_kquant_raw_matches_cpu_and_is_row_invariant_m1_to_m16() {
                     }
                 }
                 if ty == GgmlType::Q5K {
+                    let tx = tensor(&ctx, &x_all[..min_m * cols]);
                     let y_dummy = out(w.rows);
                     let expected = matches!(
                         cmat_q5_k_raw_mode(),
-                        CmatKquantRawMode::M5
+                        CmatKquantRawMode::M8
+                            | CmatKquantRawMode::M5
                             | CmatKquantRawMode::M3
                             | CmatKquantRawMode::All
                     );
                     assert_eq!(
-                        cmat_q5_k_raw_takes(&ctx, &[(w, &y_dummy)], min_m),
+                        cmat_q5_k_raw_takes(&ctx, &[(w, &y_dummy)], &tx, min_m),
                         expected
                     );
                     if min_m > 1 {
                         assert!(!cmat_q5_k_raw_takes(
                             &ctx,
                             &[(w, &y_dummy)],
+                            &tx,
                             min_m - 1
                         ));
                     }
                 }
+                // Mixed group: eligible (N >= 512) + ineligible (N = 256 < 512)
+                // through `gemv_sets` at m = 12 exercises `dispatch_remaining_sets`
+                // chunk-to-8 fallback for Q4_K, Q5_K, and Q6_K.
+                let raw_small = random_blocks(&mut rng, ty, 256 * cols);
+                let cpu_small = mat(ty, &raw_small, 256, cols);
+                let w_small =
+                    QWeight::from_bytes(&ctx, &raw_small, ty, cols, 256).unwrap();
+                let m_mix = 12usize;
+                let tx_mix = tensor(&ctx, &x_all[..m_mix * cols]);
+                let y_elig = out(m_mix * w.rows);
+                let y_inelig = out(m_mix * w_small.rows);
+                run(&ctx, |p| {
+                    gemv_sets(
+                        &ctx,
+                        p,
+                        &[(w, &y_elig), (&w_small, &y_inelig)],
+                        &tx_mix,
+                        m_mix,
+                    )
+                    .unwrap();
+                });
+                let raw_elig = y_elig.raw_bytes();
+                for (r, expected_row) in ref_bytes[2].iter().enumerate().take(m_mix) {
+                    let off = r * w.rows * 4;
+                    assert_eq!(
+                        &raw_elig[off..off + w.rows * 4],
+                        expected_row.as_slice(),
+                        "{ty:?} mixed-group eligible r={r} != cmat_raw"
+                    );
+                }
+                let got_small = y_inelig.to_f32().unwrap();
+                let mut want_small: Vec<f32> = (0..m_mix)
+                    .flat_map(|r| cpu_small.mv(&x_all[r * cols..(r + 1) * cols]))
+                    .collect();
+                want_small.resize(m_mix * w_small.rows + TAIL, UNWRITTEN);
+                assert_close(&got_small, &want_small, 1e-3, 1e-3);
             }
         }
     }

@@ -1162,11 +1162,11 @@ impl Gemma4Model {
         // Q5_K projections over int8 activations (chunked to GEMV_MAX_ROWS_WIDE = 8
         // per dispatch for wide verify passes so every row matches m = 1 bit-exact).
         // On Linux matrix-unit GPUs, bypass `q8x` when `LILY_GLM53_CMAT_Q5K_RAW`
-        // (`m5`, `m3`, or `all`) routes the whole set through
-        // `glm53_cmat_q5_k_raw_n16_*` directly from F32 activations; `0`, `m8`,
-        // and `m9` keep `q8x`.
+        // (`m8` default, `m5`, `m3`, or `all`) routes the whole set through
+        // `glm53_cmat_q5_k_raw_n16_*` directly from F32 activations; `0` and
+        // `m9` keep `q8x` for `m <= 8`.
         let cols = sets[0].0.cols;
-        let cmat_q5k_raw = k::cmat_q5_k_raw_takes(ctx, sets, m);
+        let cmat_q5k_raw = k::cmat_q5_k_raw_takes(ctx, sets, x, m);
         if m <= sc.verify_rows
             && self.q8x
             && !cmat_q5k_raw

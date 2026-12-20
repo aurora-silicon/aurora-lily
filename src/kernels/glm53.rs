@@ -319,29 +319,31 @@ fn cmat_q8_0_f32_min_m(mode: GemvMode) -> Option<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CmatKquantRawMode {
     /// Disabled (`0`, `off`, `false`, unknown value, or `LILY_CMAT_Q4K=0` for Q4_K).
+    /// Unknown env values log a warning and fall back to `Off`.
     Off,
     /// `all` / `m1`: route `Standard` at `m = 1..=16`.
     All,
     /// `m3`: route `Standard` at `m = 3..=16`.
     M3,
-    /// Default (`m5`, `1`, or unset): route `Standard` at `m = 5..=16`.
+    /// `m5`: route `Standard` at `m = 5..=16` (default for `Q6_K`).
     M5,
-    /// `m8`: route `Standard` at `m = 8..=16`.
+    /// `m8`: route `Standard` at `m = 8..=16` (default for `Q4_K` and `Q5_K`).
     M8,
     /// `m9`: route `Standard` at `m = 9..=16`.
     M9,
 }
 
 impl CmatKquantRawMode {
-    fn from_env(var: &str, allowed: bool) -> Self {
+    fn from_env(var: &str, allowed: bool, default: Self) -> Self {
         if !allowed {
             return Self::Off;
         }
         match std::env::var(var).ok().as_deref() {
-            None | Some("1") | Some("m5") => Self::M5,
+            None | Some("1") => default,
             Some("0") | Some("off") | Some("false") => Self::Off,
             Some("all") | Some("m1") => Self::All,
             Some("m3") => Self::M3,
+            Some("m5") => Self::M5,
             Some("m8") => Self::M8,
             Some("m9") => Self::M9,
             Some(other) => {
@@ -367,22 +369,44 @@ impl CmatKquantRawMode {
 
 fn cmat_q4_k_raw_mode() -> CmatKquantRawMode {
     static MODE: std::sync::OnceLock<CmatKquantRawMode> = std::sync::OnceLock::new();
+    // Measured on M5 Max (2026-12-20): `raw_sk8` beats scalar `g16_gemv_q4_k_r4_m*`
+    // on every shape at `m >= 8` (1.20x-3.52x at m=8, 2.31x-6.91x at m=16) and
+    // beats legacy `cmat_q4_k_n16_sk4` by up to 1.71x, whereas scalar wins large
+    // shapes (`5120x5120`, `15360x5120`, `5120x17408`) at `m <= 5`.
     *MODE.get_or_init(|| {
         CmatKquantRawMode::from_env(
             "LILY_GLM53_CMAT_Q4K_RAW",
             cmat_q4_k_dispatch_enabled(),
+            CmatKquantRawMode::M8,
         )
     })
 }
 
 fn cmat_q5_k_raw_mode() -> CmatKquantRawMode {
     static MODE: std::sync::OnceLock<CmatKquantRawMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| CmatKquantRawMode::from_env("LILY_GLM53_CMAT_Q5K_RAW", true))
+    // Measured on M5 Max (2026-12-20): `raw_sk8` beats both scalar (1.34x-1.70x)
+    // and Gemma-4 `q8x` (1.08x-1.23x) at `m >= 8` (2.0x-3.36x at m=16).
+    *MODE.get_or_init(|| {
+        CmatKquantRawMode::from_env(
+            "LILY_GLM53_CMAT_Q5K_RAW",
+            true,
+            CmatKquantRawMode::M8,
+        )
+    })
 }
 
 fn cmat_q6_k_raw_mode() -> CmatKquantRawMode {
     static MODE: std::sync::OnceLock<CmatKquantRawMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| CmatKquantRawMode::from_env("LILY_GLM53_CMAT_Q6K_RAW", true))
+    // Measured on M5 Max (2026-12-20): `raw_sk8` beats scalar on every shape
+    // from `m = 4` upward (1.23x-1.31x at m=5, 1.83x-2.14x at m=8, 3.62x-4.11x
+    // at m=16).
+    *MODE.get_or_init(|| {
+        CmatKquantRawMode::from_env(
+            "LILY_GLM53_CMAT_Q6K_RAW",
+            true,
+            CmatKquantRawMode::M5,
+        )
+    })
 }
 
 fn cmat_kquant_raw_mode(ty: GgmlType) -> CmatKquantRawMode {
@@ -410,10 +434,14 @@ fn cmat_kquant_raw_layout(ty: GgmlType) -> Option<(usize, usize)> {
     }
 }
 
-fn cmat_kquant_raw_variant(ty: GgmlType, rows: usize, cols: usize) -> CmatKernel {
+fn cmat_kquant_raw_variant(ty: GgmlType, _rows: usize, cols: usize) -> CmatKernel {
     // Strictly per-weight selection so grouped and standalone dispatches run
-    // the exact same kernel and pairwise Split-K reduction order.
-    let sk4 = rows >= 1024 && cols < 4096;
+    // the exact same kernel and pairwise Split-K reduction order. Measured on
+    // M5 Max (2026-12-20): `sk8` beats `sk4` across all tested `cols >= 512`
+    // shapes for Q4_K, Q5_K, and Q6_K (up to 1.6x on smaller-N matrices), while
+    // `cols == 256` only has 1 superblock (4 Q4/Q5 pairs) so `sk4` avoids 4
+    // idle subgroups.
+    let sk4 = cols < 512;
     let name = match (ty, sk4) {
         (GgmlType::Q4K, true) => "glm53_cmat_q4_k_raw_n16_sk4",
         (GgmlType::Q4K, false) => "glm53_cmat_q4_k_raw_n16_sk8",
@@ -468,20 +496,28 @@ fn cmat_kquant_raw_max_rows_ok(
 
 /// Whether `gemma4::model::proj_q8` should bypass `q8x` so the entire `Q5_K`
 /// projection set runs through `glm53_cmat_q5_k_raw_n16_*` from F32 inputs.
-/// Only bypasses when `LILY_GLM53_CMAT_Q5K_RAW` is `m5` (default), `m3`, or
-/// `all`; `0`, `m8`, and `m9` keep `q8x`.
+/// Bypasses when `LILY_GLM53_CMAT_Q5K_RAW` is `m8` (default), `m5`, `m3`, or
+/// `all`; `0`/`off` and `m9` keep `q8x` for `m <= 8`.
 pub fn cmat_q5_k_raw_takes(
     ctx: &MetalContext,
     sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
     m: usize,
 ) -> bool {
-    if !cfg!(target_os = "linux") || !ctx.matrix_units() || sets.is_empty() {
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix_units()
+        || sets.is_empty()
+        || !x.binding().1.is_multiple_of(4)
+    {
         return false;
     }
     let mode = cmat_q5_k_raw_mode();
     if !matches!(
         mode,
-        CmatKquantRawMode::M5 | CmatKquantRawMode::M3 | CmatKquantRawMode::All
+        CmatKquantRawMode::M8
+            | CmatKquantRawMode::M5
+            | CmatKquantRawMode::M3
+            | CmatKquantRawMode::All
     ) {
         return false;
     }
@@ -787,7 +823,9 @@ impl GemvMode {
     /// `cols % 32 == 0`) to `glm53_cmat_q8_0_f32_*` across `m = 1..=16`
     /// (`WideVerify` joins under `LILY_GLM53_CMAT_Q8_F32=verify`, otherwise
     /// stays on `LILY_Q8_OZAKI` / exact-F32 `r1`; `=m9` restricts F32 cmat to
-    /// `Standard` `m = 9..=16`).
+    /// `Standard` `m = 9..=16`). `Standard` also promotes eligible `Q4_K`,
+    /// `Q5_K`, and `Q6_K` (`rows >= 512`, `cols % 256 == 0`) to single-MMA
+    /// raw-integer BF16 `glm53_cmat_q{4,5,6}_k_raw_n16_*` up to `m = 16`.
     pub(crate) fn max_rows_for(self, ctx: &MetalContext, w: &QWeight) -> usize {
         if cmat_q8_0_f32_max_rows_ok(ctx, w, self)
             || cmat_kquant_raw_max_rows_ok(ctx, w, self)
@@ -2194,7 +2232,9 @@ fn gemv_dispatch(
     }
     // Single-MMA raw-integer BF16 cooperative-matrix K-quant GEMV (`Q4_K`,
     // `Q5_K`, `Q6_K`) runs before legacy `cmat_quant_partition` so `Q4_K` at
-    // `m = 9..=16` upgrades to the faster, more accurate raw-int kernel too.
+    // `m = 9..=16` upgrades to the exact-weight raw-int kernel too (measured on
+    // M5 Max 2026-12-20: 1.08x-1.71x faster than legacy `cmat_q4_k_n16_sk4`
+    // using `raw_sk8`, and avoids BF16 weight dequant rounding).
     if let Some(CmatKquantRawSplit { ty, eligible, rest }) =
         cmat_kquant_raw_partition(ctx, w0, sets, x, m, l, max_rows, mode)
     {
