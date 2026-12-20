@@ -5819,8 +5819,11 @@ fn check_wide_gemv(ty: GgmlType, cols: usize, seed: u64) {
     let (w, cpu) = &sets[0];
     let l = GemvLayout { x_group: 4, x_row_stride: 10 * cols, y_row_stride: 40 };
     let x_grp = f32s(&mut rng, max_m * 10 * cols, -1.0, 1.0);
-    let grp_ms: &[usize] =
-        if max_m == GEMV_MAX_ROWS_VERIFY { &[1, 5, 8, 9, 12, 16] } else { &[1, 5, 6, 8] };
+    let grp_ms: &[usize] = if max_m == GEMV_MAX_ROWS_VERIFY {
+        &[1, 5, 8, 9, 12, 16]
+    } else {
+        &[1, 5, 6, 8]
+    };
     for &m in grp_ms {
         let tx = tensor(&ctx, &x_grp[..m * 10 * cols]);
         let y = out((m - 1) * 40 + w.rows);
@@ -6225,8 +6228,11 @@ fn gemv_r2_q8_0_large_rows_stays_bit_exact_m1_to_m16() {
     let (rows, cols) = (1024usize, 1024usize);
     let raw = random_blocks(&mut rng, GgmlType::Q8_0, rows * cols);
     let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
-    let expected_max_rows =
-        if cmat_q8_0_f32_enabled() { GEMV_MAX_ROWS_VERIFY } else { GEMV_MAX_ROWS_WIDE };
+    let expected_max_rows = if cmat_q8_0_f32_min_m(GemvMode::R2).is_some() {
+        GEMV_MAX_ROWS_VERIFY
+    } else {
+        GEMV_MAX_ROWS_WIDE
+    };
     assert_eq!(GemvMode::R2.max_rows_for(&ctx, &w), expected_max_rows);
     let cpu = mat(GgmlType::Q8_0, &raw, rows, cols);
     let x_all = f32s(&mut rng, GEMV_MAX_ROWS_VERIFY * cols, -1.0, 1.0);
@@ -6240,7 +6246,8 @@ fn gemv_r2_q8_0_large_rows_stays_bit_exact_m1_to_m16() {
         assert_close(&got, &cpu.mv(&x_all[i * cols..(i + 1) * cols]), 5e-5, 5e-5);
         m1_bits.push(got.iter().map(|v| v.to_bits()).collect());
     }
-    for m in [9usize, 12, 16] {
+    // Decode widths `m = 1..=4` stay bit-exact with scalar `r2` `m = 1`.
+    for m in [2usize, 4] {
         let tx = tensor(&ctx, &x_all[..m * cols]);
         let y = zeros(&ctx, m * rows);
         run(&ctx, |p| GemvMode::R2.sets_chunked(&ctx, p, &[(&w, &y)], &tx, m).unwrap());
@@ -6251,6 +6258,54 @@ fn gemv_r2_q8_0_large_rows_stays_bit_exact_m1_to_m16() {
             assert_eq!(
                 row_bits, m1_bits[i],
                 "R2 Q8_0 rows={rows} m={m} row={i} drifted from exact-F32 m=1"
+            );
+        }
+    }
+    // Verify widths `m = 5..=16` stay F32-accurate (<= 5e-5 vs CPU) and
+    // bit-exact across all `m = 5..=16` (or bit-exact with `m = 1` when
+    // `min_m == 1` or off).
+    let r2_min_m = cmat_q8_0_f32_min_m(GemvMode::R2);
+    let mut wide_ref_bits: Option<Vec<Vec<u32>>> = None;
+    for m in [5usize, 8, 9, 12, 16] {
+        let tx = tensor(&ctx, &x_all[..m * cols]);
+        let y = zeros(&ctx, m * rows);
+        run(&ctx, |p| GemvMode::R2.sets_chunked(&ctx, p, &[(&w, &y)], &tx, m).unwrap());
+        let got = y.to_f32().unwrap();
+        for i in 0..m {
+            assert_close(
+                &got[i * rows..(i + 1) * rows],
+                &cpu.mv(&x_all[i * cols..(i + 1) * cols]),
+                5e-5,
+                5e-5,
+            );
+            let row_bits: Vec<u32> =
+                got[i * rows..(i + 1) * rows].iter().map(|v| v.to_bits()).collect();
+            if r2_min_m == Some(5) {
+                if let Some(ref ref_bits) = wide_ref_bits
+                    && i < ref_bits.len()
+                {
+                    assert_eq!(
+                        row_bits, ref_bits[i],
+                        "R2 Q8_0 rows={rows} m={m} row={i} drifted from m=5 cmat_f32"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    row_bits, m1_bits[i],
+                    "R2 Q8_0 rows={rows} m={m} row={i} drifted from exact-F32 m=1"
+                );
+            }
+        }
+        if wide_ref_bits.is_none() {
+            wide_ref_bits = Some(
+                (0..m)
+                    .map(|i| {
+                        got[i * rows..(i + 1) * rows]
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect()
+                    })
+                    .collect(),
             );
         }
     }
@@ -6277,11 +6332,13 @@ fn gemv_cmat_q8_0_f32_matches_cpu_and_is_row_invariant_m1_to_m16() {
     let out = |n: usize| tensor(&ctx, &vec![UNWRITTEN; n + TAIL]);
     let mut rng = StdRng::seed_from_u64(0xF320_0800);
 
-    // Threshold selection must depend strictly on each weight's own row count.
-    assert_eq!(cmat_q8_0_f32_variant(1023).name, "glm53_cmat_q8_0_f32_n16_sk8");
-    assert_eq!(cmat_q8_0_f32_variant(1024).name, "glm53_cmat_q8_0_f32_n16_sk4");
-    assert_eq!(cmat_q8_0_f32_variant(257).name, "glm53_cmat_q8_0_f32_n16_sk8");
-    assert_eq!(cmat_q8_0_f32_variant(4096).name, "glm53_cmat_q8_0_f32_n16_sk4");
+    // Threshold selection must depend strictly on each weight's own `(rows, cols)`.
+    assert_eq!(cmat_q8_0_f32_variant(1023, 1024).name, "glm53_cmat_q8_0_f32_n16_sk8");
+    assert_eq!(cmat_q8_0_f32_variant(1024, 1024).name, "glm53_cmat_q8_0_f32_n16_sk4");
+    assert_eq!(cmat_q8_0_f32_variant(257, 2048).name, "glm53_cmat_q8_0_f32_n16_sk8");
+    assert_eq!(cmat_q8_0_f32_variant(4096, 2048).name, "glm53_cmat_q8_0_f32_n16_sk4");
+    assert_eq!(cmat_q8_0_f32_variant(16384, 4096).name, "glm53_cmat_q8_0_f32_n16_sk8");
+    assert_eq!(cmat_q8_0_f32_variant(6656, 19968).name, "glm53_cmat_q8_0_f32_n16_sk8");
 
     let ms = [1usize, 2, 4, 8, 9, 12, 16];
 
@@ -6435,18 +6492,19 @@ fn gemv_cmat_q8_0_f32_matches_cpu_and_is_row_invariant_m1_to_m16() {
                 x_row_stride: cols,
                 y_row_stride: 0,
             };
-            let modes = if cmat_q8_0_f32_wide_enabled() {
-                vec![
-                    (GemvMode::Standard, "standard"),
-                    (GemvMode::R2, "r2"),
-                    (GemvMode::WideVerify, "wide_verify"),
-                ]
-            } else {
-                vec![(GemvMode::Standard, "standard"), (GemvMode::R2, "r2")]
-            };
-            for (mode, mode_name) in modes {
+            for (mode, mode_name) in [
+                (GemvMode::Standard, "standard"),
+                (GemvMode::R2, "r2"),
+                (GemvMode::WideVerify, "wide_verify"),
+            ] {
+                let Some(min_m) = cmat_q8_0_f32_min_m(mode) else {
+                    continue;
+                };
                 assert_eq!(mode.max_rows_for(&ctx, w_wide), GEMV_MAX_ROWS_VERIFY);
                 for &m in &ms {
+                    if m < min_m {
+                        continue;
+                    }
                     let tx = tensor(&ctx, &x_all[..m * cols]);
                     let y = out(m * w_wide.rows);
                     run(&ctx, |p| {
@@ -6596,10 +6654,12 @@ fn gemv_cmat_q8_0_f32_timing() {
                                     .pipeline(name, SOURCE, MslVersion::V3_1)
                                     .unwrap();
                                 for c in 0..chunks {
-                                    let x_chunk =
-                                        x.view(c * chunk_m * cols, &[chunk_m * cols]).unwrap();
-                                    let y_chunk =
-                                        y.view(c * chunk_m * rows, &[chunk_m * rows]).unwrap();
+                                    let x_chunk = x
+                                        .view(c * chunk_m * cols, &[chunk_m * cols])
+                                        .unwrap();
+                                    let y_chunk = y
+                                        .view(c * chunk_m * rows, &[chunk_m * rows])
+                                        .unwrap();
                                     let mut bindings = [x_chunk.binding(); 9];
                                     bindings[1] = w.t.binding();
                                     bindings[5] = y_chunk.binding();
