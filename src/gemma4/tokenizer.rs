@@ -156,3 +156,54 @@ pub fn media_tokens(g: &Gguf) -> Result<MediaTokens> {
         eoa: find("<audio|>")?,
     })
 }
+
+/// Loads a Gemma 4 directory checkpoint's tokenizer and chat template via
+/// [`crate::tokenizer::Tokenizer::from_model_dir`].
+pub fn from_dir(dir: &std::path::Path) -> Result<crate::tokenizer::Tokenizer> {
+    crate::tokenizer::Tokenizer::from_model_dir(dir)
+}
+
+/// Turn-ending ids for a Gemma 4 directory checkpoint: starts with the ids
+/// declared by `config.json` (`fallback`), then adds `<turn|>`, `<eos>`, and
+/// `<|tool_response>` when present in `tokenizer.json`.
+pub fn stop_ids_from_dir(dir: &std::path::Path, fallback: &[u32]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for &id in fallback {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    let tok_path = dir.join("tokenizer.json");
+    let Ok(bytes) = std::fs::read(&tok_path) else {
+        return out;
+    };
+    let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+        return out;
+    };
+    let find = |target: &str| -> Option<u32> {
+        if let Some(id) = doc
+            .get("model")
+            .and_then(|m| m.get("vocab"))
+            .and_then(|v| v.get(target))
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+        {
+            return Some(id);
+        }
+        doc.get("added_tokens")
+            .and_then(Value::as_array)?
+            .iter()
+            .find(|t| t.get("content").and_then(Value::as_str) == Some(target))
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+    };
+    for name in ["<turn|>", "<eos>", "<|tool_response>"] {
+        if let Some(id) = find(name)
+            && !out.contains(&id)
+        {
+            out.push(id);
+        }
+    }
+    out
+}

@@ -224,28 +224,7 @@ impl Config {
         m.refuse_int("expert_gating_func", 1)?;
         let ple_dim = m.u_or("embedding_length_per_layer_input", 1024, 0)?;
         let shared_kv_layers = m.u_or("attention.shared_kv_layers", n_layer, 0)?;
-        ensure!(
-            shared_kv_layers < n_layer,
-            "{ARCH}.attention.shared_kv_layers {shared_kv_layers} >= block_count {n_layer}"
-        );
-        let n_kv = n_layer - shared_kv_layers;
-        let mut kv_source = Vec::with_capacity(n_layer);
-        for il in 0..n_layer {
-            if il < n_kv {
-                kv_source.push(il);
-            } else {
-                let src = (0..n_kv)
-                    .rev()
-                    .find(|&j| swa[j] == swa[il])
-                    .with_context(|| {
-                        format!(
-                            "layer {il}: no earlier KV layer with swa={}",
-                            swa[il]
-                        )
-                    })?;
-                kv_source.push(src);
-            }
-        }
+        let kv_source = resolve_kv_source(n_layer, shared_kv_layers, &swa)?;
         let n_expert = m.u_or("expert_count", 1 << 12, 0)?;
         let n_expert_used = m.u_or("expert_used_count", 1 << 12, 0)?;
         let ff_expert = m.u_or("expert_feed_forward_length", 1 << 16, 0)?;
@@ -336,7 +315,15 @@ impl Config {
         let n_kv = n_layer - shared_kv_layers;
         let swa: Vec<bool> = (0..n_layer).map(|il| il % 6 != 5).collect();
         let kv_source = (0..n_layer)
-            .map(|il| if il < n_kv { il } else if swa[il] { 22 } else { 23 })
+            .map(|il| {
+                if il < n_kv {
+                    il
+                } else if swa[il] {
+                    22
+                } else {
+                    23
+                }
+            })
             .collect();
         Self {
             n_layer,
@@ -364,6 +351,11 @@ impl Config {
             eos: 1,
             k_rot: (0..n_layer).map(|il| if il % 6 != 5 { 128 } else { 256 }).collect(),
         }
+    }
+
+    /// Parses Gemma 4's shape from a HuggingFace / MLX `config.json` directory.
+    pub fn from_hf_dir(dir: &std::path::Path) -> Result<Self> {
+        Ok(super::mlx::parse_hf_dir(dir)?.cfg)
     }
 
     /// The shapes the kernels take, checked before anything is mapped.
@@ -598,6 +590,33 @@ impl Config {
     pub fn max_kv_width(&self) -> usize {
         (0..self.n_layer).map(|il| self.kv_width(il)).max().unwrap_or(0)
     }
+}
+
+/// Resolves each layer's KV cache owner (`il` for KV-owning layers, or the
+/// last earlier KV-owning layer of the same attention kind for shared-KV layers).
+pub(crate) fn resolve_kv_source(
+    n_layer: usize,
+    shared_kv_layers: usize,
+    swa: &[bool],
+) -> Result<Vec<usize>> {
+    ensure!(
+        shared_kv_layers < n_layer,
+        "{ARCH}.attention.shared_kv_layers {shared_kv_layers} >= block_count {n_layer}"
+    );
+    let n_kv = n_layer - shared_kv_layers;
+    let mut kv_source = Vec::with_capacity(n_layer);
+    for il in 0..n_layer {
+        if il < n_kv {
+            kv_source.push(il);
+        } else {
+            let src =
+                (0..n_kv).rev().find(|&j| swa[j] == swa[il]).with_context(|| {
+                    format!("layer {il}: no earlier KV layer with swa={}", swa[il])
+                })?;
+            kv_source.push(src);
+        }
+    }
+    Ok(kv_source)
 }
 
 /// [`Config::k_rot`] of each layer of the model in `g` ([`k_rot_of`] with
