@@ -31,7 +31,7 @@ use crate::weights::{GgufLinear, LinearWeights, Loader, QuantMode, QuantWeights}
 /// Maximum sequence chunk fed to a single GPU prefill pass. Larger prompts
 /// are processed in chunks of at most this size so `skinny` kernels cover
 /// short prompts without allocating massive BF16 dequant staging buffers.
-const PREFILL_CHUNK: usize = 64;
+pub(crate) const PREFILL_CHUNK: usize = 64;
 
 /// Summary returned by [`GraphRunner::smoke_test`].
 #[derive(Clone, Debug)]
@@ -148,17 +148,70 @@ enum LoadedOp {
     },
 }
 
-struct AttentionState {
-    k: KvCache,
-    v: KvCache,
-    max_seq: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
+pub(crate) struct AttentionState {
+    pub(crate) k: KvCache,
+    pub(crate) v: KvCache,
+    pub(crate) max_seq: usize,
+    pub(crate) num_kv_heads: usize,
+    pub(crate) head_dim: usize,
+}
+
+impl AttentionState {
+    pub(crate) fn new(
+        ctx: &MetalContext,
+        capacity: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<Self> {
+        let capacity = capacity.max(1);
+        let k = KvCache::zeros(ctx, KvFormat::Bf16, num_kv_heads, capacity, head_dim)?;
+        let v = KvCache::zeros(ctx, KvFormat::Bf16, num_kv_heads, capacity, head_dim)?;
+        Ok(Self { k, v, max_seq: capacity, num_kv_heads, head_dim })
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.k.bytes() + self.v.bytes()
+    }
+
+    /// Copies the first `tokens` rows of every KV head from `src` into `self`.
+    /// Both caches must have identical `(num_kv_heads, head_dim)` and the GPU
+    /// must be idle on both buffers.
+    pub(crate) fn copy_prefix_from(&self, src: &Self, tokens: usize) -> Result<()> {
+        if tokens == 0 {
+            return Ok(());
+        }
+        ensure!(
+            self.num_kv_heads == src.num_kv_heads && self.head_dim == src.head_dim,
+            "KV shape mismatch: [{}, {}] vs [{}, {}]",
+            self.num_kv_heads,
+            self.head_dim,
+            src.num_kv_heads,
+            src.head_dim
+        );
+        ensure!(
+            tokens <= src.max_seq && tokens <= self.max_seq,
+            "KV prefix copy of {tokens} exceeds capacity (src={}, dst={})",
+            src.max_seq,
+            self.max_seq
+        );
+        let hd = self.head_dim;
+        for h in 0..self.num_kv_heads {
+            let src_off = h * src.max_seq * hd;
+            let dst_off = h * self.max_seq * hd;
+            let k_src = src.k.values.view(src_off, &[tokens, hd])?;
+            let k_dst = self.k.values.view(dst_off, &[tokens, hd])?;
+            k_dst.write_bytes(k_src.contents())?;
+            let v_src = src.v.values.view(src_off, &[tokens, hd])?;
+            let v_dst = self.v.values.view(dst_off, &[tokens, hd])?;
+            v_dst.write_bytes(v_src.contents())?;
+        }
+        Ok(())
+    }
 }
 
 /// Reusable ping-pong activation buffer pool so no GPU kernel ever aliases
 /// read-only input with writable output.
-struct ActPool {
+pub(crate) struct ActPool {
     max_m: usize,
     /// `(slot_name, width) -> [buf0, buf1]`.
     slots: HashMap<(String, usize), [Tensor; 2]>,
@@ -216,47 +269,97 @@ impl ActPool {
     }
 }
 
-/// GPU executor for any validated [`ModelGraphSpec`].
-pub struct GraphRunner {
-    ctx: Arc<MetalContext>,
-    spec: ModelGraphSpec,
-    max_seq: usize,
-    pos: usize,
+/// Loaded immutable weights and compiled schedule for a [`ModelGraphSpec`],
+/// shared by [`GraphRunner`] and [`crate::graph_ir::GraphModel`].
+pub(crate) struct LoadedGraph {
+    pub(crate) spec: ModelGraphSpec,
     embed: EmbedTable,
     final_norm: Tensor,
     lm_head: Option<LinearWeights>,
     layers: Vec<LoadedLayer>,
-    kv_caches: Vec<AttentionState>,
+    /// `(num_kv_heads, head_dim)` for each `GqaAttention` op in layer order.
+    pub(crate) kv_shapes: Vec<(usize, usize)>,
+    pub(crate) max_nq: usize,
+    pub(crate) max_hd: usize,
+    pub(crate) max_dequant_elems: usize,
+}
+
+/// Mutable per-engine execution workspace (reusable across sessions).
+pub(crate) struct ExecScratch {
+    splits: usize,
     split_partials: Tensor,
     split_stats: Tensor,
     dequant_scratch: Tensor,
-    logits_buf: Tensor,
     final_norm_out: Tensor,
     acts: ActPool,
 }
 
-impl GraphRunner {
-    /// Loads all weights described by `spec` from `model_dir` onto `ctx`.
-    pub fn load(
-        ctx: Arc<MetalContext>,
-        model_dir: &Path,
-        spec: &ModelGraphSpec,
-    ) -> Result<Self> {
-        let ckpt = Checkpoint::open(model_dir)?;
-        Self::load_from_checkpoint(ctx, ckpt, spec, spec.dims.max_position_embeddings)
-    }
-
-    /// Loads `spec` from an already-opened [`Checkpoint`] with an explicit
-    /// KV-cache `max_seq` cap (useful for tests and tight-memory runs).
-    pub fn load_from_checkpoint(
-        ctx: Arc<MetalContext>,
-        ckpt: Checkpoint,
-        spec: &ModelGraphSpec,
+impl ExecScratch {
+    pub(crate) fn new(
+        ctx: &MetalContext,
+        graph: &LoadedGraph,
         max_seq: usize,
     ) -> Result<Self> {
         let max_seq = max_seq.max(1);
+        let splits = attention::sdpa_split_scratch_splits(max_seq).max(1);
+        let h = graph.spec.dims.hidden_size;
+        Ok(Self {
+            splits,
+            split_partials: Tensor::zeros(
+                ctx,
+                &[graph.max_nq * splits * graph.max_hd],
+                DType::F32,
+            )?,
+            split_stats: Tensor::zeros(ctx, &[graph.max_nq * splits * 2], DType::F32)?,
+            dequant_scratch: Tensor::zeros(
+                ctx,
+                &[graph.max_dequant_elems.max(1)],
+                DType::BF16,
+            )?,
+            final_norm_out: Tensor::zeros(ctx, &[1, h], DType::BF16)?,
+            acts: ActPool::new(PREFILL_CHUNK),
+        })
+    }
+
+    pub(crate) fn ensure_splits(
+        &mut self,
+        ctx: &MetalContext,
+        graph: &LoadedGraph,
+        max_seq: usize,
+    ) -> Result<()> {
+        let needed = attention::sdpa_split_scratch_splits(max_seq.max(1)).max(1);
+        if needed <= self.splits {
+            return Ok(());
+        }
+        self.split_partials =
+            Tensor::zeros(ctx, &[graph.max_nq * needed * graph.max_hd], DType::F32)?;
+        self.split_stats =
+            Tensor::zeros(ctx, &[graph.max_nq * needed * 2], DType::F32)?;
+        self.splits = needed;
+        Ok(())
+    }
+}
+
+/// GPU executor for any validated [`ModelGraphSpec`].
+pub struct GraphRunner {
+    ctx: Arc<MetalContext>,
+    graph: LoadedGraph,
+    max_seq: usize,
+    pos: usize,
+    kv_caches: Vec<AttentionState>,
+    exec: ExecScratch,
+    logits_buf: Tensor,
+}
+
+impl LoadedGraph {
+    /// Loads all weights described by `spec` from `ckpt` onto `ctx`.
+    pub(crate) fn load(
+        ctx: &MetalContext,
+        ckpt: Checkpoint,
+        spec: &ModelGraphSpec,
+    ) -> Result<Self> {
         let loader = Loader::new(
-            &ctx,
+            ctx,
             ckpt,
             crate::config::QuantizationConfig { group_size: 64, bits: 4 },
             &[],
@@ -298,17 +401,17 @@ impl GraphRunner {
                 EmbedTable::Bf16(t)
             };
 
-        let final_norm = load_norm_bf16(&ctx, &loader, &spec.embeddings.final_norm)?;
+        let final_norm = load_norm_bf16(ctx, &loader, &spec.embeddings.final_norm)?;
 
         let lm_head = if let Some(ref head_name) = spec.embeddings.lm_head {
             let base = strip_weight_suffix(head_name);
-            Some(load_linear_any(&ctx, &loader, &[base], vocab, h)?)
+            Some(load_linear_any(ctx, &loader, &[base], vocab, h)?)
         } else {
             None
         };
 
         let mut layers = Vec::with_capacity(spec.dims.num_layers);
-        let mut kv_caches = Vec::new();
+        let mut kv_shapes = Vec::new();
         let mut max_dequant_elems = h * h;
         let mut max_nq = spec.dims.num_attention_heads;
         let mut max_hd = spec.dims.head_dim;
@@ -322,7 +425,7 @@ impl GraphRunner {
                 let loaded = match op {
                     GraphOp::RmsNorm { input, output, weight, eps, zero_centered } => {
                         let full = expand_layer_template(weight, layer_idx);
-                        let w = load_norm_bf16(&ctx, &loader, &full)?;
+                        let w = load_norm_bf16(ctx, &loader, &full)?;
                         LoadedOp::RmsNorm {
                             input: input.clone(),
                             output: output.clone(),
@@ -342,7 +445,7 @@ impl GraphRunner {
                         let full = expand_layer_template(weight, layer_idx);
                         let base = strip_weight_suffix(&full);
                         let w = load_linear_any(
-                            &ctx,
+                            ctx,
                             &loader,
                             &[base],
                             *out_features,
@@ -354,7 +457,7 @@ impl GraphRunner {
                         }
                         let b = if let Some(b_tpl) = bias {
                             let b_full = expand_layer_template(b_tpl, layer_idx);
-                            Some(load_norm_bf16(&ctx, &loader, &b_full)?)
+                            Some(load_norm_bf16(ctx, &loader, &b_full)?)
                         } else {
                             None
                         };
@@ -379,7 +482,7 @@ impl GraphRunner {
                             expanded.iter().map(String::as_str).collect();
                         let total_out: usize = outputs.iter().map(|(_, n)| *n).sum();
                         let w = load_linear_any(
-                            &ctx,
+                            ctx,
                             &loader,
                             &bases,
                             total_out,
@@ -428,12 +531,12 @@ impl GraphRunner {
                         zero_centered,
                     } => {
                         let qw = load_norm_bf16(
-                            &ctx,
+                            ctx,
                             &loader,
                             &expand_layer_template(q_weight, layer_idx),
                         )?;
                         let kw = load_norm_bf16(
-                            &ctx,
+                            ctx,
                             &loader,
                             &expand_layer_template(k_weight, layer_idx),
                         )?;
@@ -461,28 +564,8 @@ impl GraphRunner {
                         sliding_window,
                         logit_softcap,
                     } => {
-                        let kv_index = kv_caches.len();
-                        let k_cache = KvCache::zeros(
-                            &ctx,
-                            KvFormat::Bf16,
-                            *num_kv_heads,
-                            max_seq,
-                            *head_dim,
-                        )?;
-                        let v_cache = KvCache::zeros(
-                            &ctx,
-                            KvFormat::Bf16,
-                            *num_kv_heads,
-                            max_seq,
-                            *head_dim,
-                        )?;
-                        kv_caches.push(AttentionState {
-                            k: k_cache,
-                            v: v_cache,
-                            max_seq,
-                            num_kv_heads: *num_kv_heads,
-                            head_dim: *head_dim,
-                        });
+                        let kv_index = kv_shapes.len();
+                        kv_shapes.push((*num_kv_heads, *head_dim));
                         max_nq = max_nq.max(*num_q_heads);
                         max_hd = max_hd.max(*head_dim);
                         LoadedOp::GqaAttention {
@@ -555,29 +638,24 @@ impl GraphRunner {
                             layer_idx,
                         ))
                         .to_string();
-                        let router = load_linear_any(
-                            &ctx,
-                            &loader,
-                            &[&r_base],
-                            *num_experts,
-                            h,
-                        )?;
+                        let router =
+                            load_linear_any(ctx, &loader, &[&r_base], *num_experts, h)?;
                         let expert_gate = load_linear_any(
-                            &ctx,
+                            ctx,
                             &loader,
                             &[&g_base],
                             num_experts * intermediate_size,
                             h,
                         )?;
                         let expert_up = load_linear_any(
-                            &ctx,
+                            ctx,
                             &loader,
                             &[&u_base],
                             num_experts * intermediate_size,
                             h,
                         )?;
                         let expert_down = load_linear_any(
-                            &ctx,
+                            ctx,
                             &loader,
                             &[&d_base],
                             num_experts * h,
@@ -605,21 +683,21 @@ impl GraphRunner {
                                     .unwrap_or(*intermediate_size);
                                 (
                                     Some(load_linear_any(
-                                        &ctx,
+                                        ctx,
                                         &loader,
                                         &[sg_b],
                                         s_inter,
                                         h,
                                     )?),
                                     Some(load_linear_any(
-                                        &ctx,
+                                        ctx,
                                         &loader,
                                         &[su_b],
                                         s_inter,
                                         h,
                                     )?),
                                     Some(load_linear_any(
-                                        &ctx,
+                                        ctx,
                                         &loader,
                                         &[sd_b],
                                         h,
@@ -633,7 +711,7 @@ impl GraphRunner {
                             Some(seg) => {
                                 let seg_f = expand_layer_template(seg, layer_idx);
                                 let seg_b = strip_weight_suffix(&seg_f);
-                                Some(load_linear_any(&ctx, &loader, &[seg_b], 1, h)?)
+                                Some(load_linear_any(ctx, &loader, &[seg_b], 1, h)?)
                             }
                             None => None,
                         };
@@ -663,118 +741,55 @@ impl GraphRunner {
             layers.push(LoadedLayer { ops });
         }
 
-        let splits = attention::sdpa_split_scratch_splits(max_seq).max(1);
-        let split_partials =
-            Tensor::zeros(&ctx, &[max_nq * splits * max_hd], DType::F32)?;
-        let split_stats = Tensor::zeros(&ctx, &[max_nq * splits * 2], DType::F32)?;
-        let dequant_scratch =
-            Tensor::zeros(&ctx, &[max_dequant_elems.max(1)], DType::BF16)?;
-        let logits_buf = Tensor::zeros(&ctx, &[1, vocab], DType::F32)?;
-        let final_norm_out = Tensor::zeros(&ctx, &[1, h], DType::BF16)?;
         drop(loader);
-
         Ok(Self {
-            ctx,
             spec: spec.clone(),
-            max_seq,
-            pos: 0,
             embed,
             final_norm,
             lm_head,
             layers,
-            kv_caches,
-            split_partials,
-            split_stats,
-            dequant_scratch,
-            logits_buf,
-            final_norm_out,
-            acts: ActPool::new(PREFILL_CHUNK),
+            kv_shapes,
+            max_nq,
+            max_hd,
+            max_dequant_elems,
         })
     }
 
-    /// Resets KV position to 0 for a new sequence.
-    pub fn reset(&mut self) {
-        self.pos = 0;
-    }
-
-    /// Current sequence position (number of cached tokens).
-    pub fn position(&self) -> usize {
-        self.pos
-    }
-
-    /// Prefills `tokens` (advancing KV caches) and returns last-token logits.
-    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        ensure!(!tokens.is_empty(), "prefill requires at least one token");
-        ensure!(
-            self.pos + tokens.len() <= self.max_seq,
-            "prefill ({} + {}) exceeds max_seq {}",
-            self.pos,
-            tokens.len(),
-            self.max_seq
-        );
-        let mut last_logits = Vec::new();
-        let target_pos = self.pos + tokens.len();
-        for chunk in tokens.chunks(PREFILL_CHUNK) {
-            let is_last = self.pos + chunk.len() == target_pos;
-            let logits = self.forward_chunk(chunk, is_last)?;
-            if let Some(l) = logits {
-                last_logits = l;
-            }
-        }
-        Ok(last_logits)
-    }
-
-    /// Runs a single decode step for `token` and returns next-token logits.
-    pub fn decode_step(&mut self, token: u32) -> Result<Vec<f32>> {
-        ensure!(
-            self.pos < self.max_seq,
-            "decode position {} exceeds max_seq {}",
-            self.pos,
-            self.max_seq
-        );
-        self.forward_chunk(&[token], true)?
-            .context("decode_step did not produce logits")
-    }
-
-    /// Verifies that `prompt_tokens` produces finite non-NaN logits and returns
-    /// the top-5 token IDs and softmax probabilities.
-    pub fn smoke_test(&mut self, prompt_tokens: &[u32]) -> Result<SmokeReport> {
-        self.reset();
-        let logits = self.prefill(prompt_tokens)?;
-        let all_finite = logits.iter().all(|v| v.is_finite());
-        ensure!(all_finite, "smoke test failed: logits contain NaN or Inf");
-        let top5 = top_k_probs(&logits, 5);
-        Ok(SmokeReport {
-            prompt_len: prompt_tokens.len(),
-            vocab_size: logits.len(),
-            all_finite,
-            top5,
-        })
-    }
-
-    fn forward_chunk(
-        &mut self,
+    /// Runs a single chunk (`1..=PREFILL_CHUNK` tokens) against caller-owned KV
+    /// caches and execution scratch. When `need_logits` is true, writes F32
+    /// logits (including optional `logit_softcap`) into `logits_buf`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_chunk(
+        &self,
+        ctx: &MetalContext,
+        kv_caches: &mut [AttentionState],
+        pos: &mut usize,
+        exec: &mut ExecScratch,
+        logits_buf: &Tensor,
         tokens: &[u32],
         need_logits: bool,
-    ) -> Result<Option<Vec<f32>>> {
+    ) -> Result<()> {
         let m = tokens.len();
-        let base_pos = self.pos;
+        ensure!(
+            m > 0 && m <= PREFILL_CHUNK,
+            "chunk len {m} out of 1..={PREFILL_CHUNK}"
+        );
+        let base_pos = *pos;
         let h = self.spec.dims.hidden_size;
-        let ctx = self.ctx.clone();
-        self.acts.clear_active();
+        exec.acts.clear_active();
 
         // 1. Token embedding lookup -> activation "x" [m, h].
-        let x_init = self.acts.alloc_out(&ctx, "x", h, m, &[])?;
+        let x_init = exec.acts.alloc_out(ctx, "x", h, m, &[])?;
         match &self.embed {
             EmbedTable::Bf16(table) => {
                 let ids = Tensor::from_bytes(
-                    &ctx,
+                    ctx,
                     bytemuck::cast_slice(tokens),
                     &[m],
                     DType::U32,
                 )?;
                 let pass = ctx.begin()?;
-                elementwise::gather_rows_bf16(&ctx, &pass, table, &ids, &x_init)?;
+                elementwise::gather_rows_bf16(ctx, &pass, table, &ids, &x_init)?;
                 pass.commit_wait()?;
             }
             EmbedTable::Affine(qw) => {
@@ -796,36 +811,34 @@ impl GraphRunner {
         }
 
         // 2. Execute each layer in schedule order.
-        for layer_idx in 0..self.layers.len() {
-            let num_ops = self.layers[layer_idx].ops.len();
-            for op_idx in 0..num_ops {
-                let op = &self.layers[layer_idx].ops[op_idx];
+        for layer in &self.layers {
+            for op in &layer.ops {
                 match op {
                     LoadedOp::RmsNorm { input, output, weight, eps, w_bias } => {
-                        let inp = self.acts.get(input, m)?;
+                        let inp = exec.acts.get(input, m)?;
                         let width = inp.shape()[1];
                         let out =
-                            self.acts.alloc_out(&ctx, output, width, m, &[input])?;
+                            exec.acts.alloc_out(ctx, output, width, m, &[input])?;
                         let pass = ctx.begin()?;
                         norm::rmsnorm_bf16(
-                            &ctx, &pass, &inp, weight, &out, *eps, *w_bias,
+                            ctx, &pass, &inp, weight, &out, *eps, *w_bias,
                         )?;
                         pass.commit_wait()?;
                     }
                     LoadedOp::Linear { input, output, weight, bias } => {
-                        let inp = self.acts.get(input, m)?;
+                        let inp = exec.acts.get(input, m)?;
                         let out_f = weight.out_features();
                         let out =
-                            self.acts.alloc_out(&ctx, output, out_f, m, &[input])?;
+                            exec.acts.alloc_out(ctx, output, out_f, m, &[input])?;
                         let pass = ctx.begin()?;
                         dispatch_linear(
-                            &ctx,
+                            ctx,
                             &pass,
                             weight,
                             &inp,
                             &out,
                             m,
-                            &self.dequant_scratch,
+                            &exec.dequant_scratch,
                         )?;
                         pass.commit_wait()?;
                         if let Some(b) = bias {
@@ -833,24 +846,24 @@ impl GraphRunner {
                         }
                     }
                     LoadedOp::FusedLinear { input, outputs, weight, total_out } => {
-                        let inp = self.acts.get(input, m)?;
+                        let inp = exec.acts.get(input, m)?;
                         let fused_out =
-                            Tensor::zeros(&ctx, &[m, *total_out], DType::BF16)?;
+                            Tensor::zeros(ctx, &[m, *total_out], DType::BF16)?;
                         let pass = ctx.begin()?;
                         dispatch_linear(
-                            &ctx,
+                            ctx,
                             &pass,
                             weight,
                             &inp,
                             &fused_out,
                             m,
-                            &self.dequant_scratch,
+                            &exec.dequant_scratch,
                         )?;
                         pass.level_barrier(&[&fused_out])?;
                         let mut out_tensors = Vec::with_capacity(outputs.len());
                         for (out_name, out_f) in outputs {
-                            out_tensors.push(self.acts.alloc_out(
-                                &ctx,
+                            out_tensors.push(exec.acts.alloc_out(
+                                ctx,
                                 out_name,
                                 *out_f,
                                 m,
@@ -860,7 +873,7 @@ impl GraphRunner {
                         let dst_refs: Vec<&Tensor> = out_tensors.iter().collect();
                         if (2..=4).contains(&dst_refs.len()) {
                             elementwise::split_cols_bf16(
-                                &ctx, &pass, &fused_out, &dst_refs,
+                                ctx, &pass, &fused_out, &dst_refs,
                             )?;
                             pass.commit_wait()?;
                         } else {
@@ -876,14 +889,14 @@ impl GraphRunner {
                         num_kv_heads,
                         rot,
                     } => {
-                        let q_t = self.acts.get(q, m)?;
-                        let k_t = self.acts.get(k, m)?;
+                        let q_t = exec.acts.get(q, m)?;
+                        let k_t = exec.acts.get(k, m)?;
                         if !self.spec.rope.traditional {
                             let q_v = q_t.view(0, &[m, *num_q_heads, *head_dim])?;
                             let k_v = k_t.view(0, &[m, *num_kv_heads, *head_dim])?;
                             let pass = ctx.begin()?;
                             attention::rope_neox(
-                                &ctx,
+                                ctx,
                                 &pass,
                                 &q_v,
                                 *num_q_heads,
@@ -893,7 +906,7 @@ impl GraphRunner {
                                 Rope::Delta(0),
                             )?;
                             attention::rope_neox(
-                                &ctx,
+                                ctx,
                                 &pass,
                                 &k_v,
                                 *num_kv_heads,
@@ -935,28 +948,28 @@ impl GraphRunner {
                         eps,
                         w_bias,
                     } => {
-                        let q_in = self
+                        let q_in = exec
                             .acts
                             .get(q, m)?
                             .view(0, &[m * num_q_heads, *head_dim])?;
-                        let q_out = self
+                        let q_out = exec
                             .acts
-                            .alloc_out(&ctx, q, num_q_heads * head_dim, m, &[q])?
+                            .alloc_out(ctx, q, num_q_heads * head_dim, m, &[q])?
                             .view(0, &[m * num_q_heads, *head_dim])?;
-                        let k_in = self
+                        let k_in = exec
                             .acts
                             .get(k, m)?
                             .view(0, &[m * num_kv_heads, *head_dim])?;
-                        let k_out = self
+                        let k_out = exec
                             .acts
-                            .alloc_out(&ctx, k, num_kv_heads * head_dim, m, &[k])?
+                            .alloc_out(ctx, k, num_kv_heads * head_dim, m, &[k])?
                             .view(0, &[m * num_kv_heads, *head_dim])?;
                         let pass = ctx.begin()?;
                         norm::rmsnorm_bf16(
-                            &ctx, &pass, &q_in, q_weight, &q_out, *eps, *w_bias,
+                            ctx, &pass, &q_in, q_weight, &q_out, *eps, *w_bias,
                         )?;
                         norm::rmsnorm_bf16(
-                            &ctx, &pass, &k_in, k_weight, &k_out, *eps, *w_bias,
+                            ctx, &pass, &k_in, k_weight, &k_out, *eps, *w_bias,
                         )?;
                         pass.commit_wait()?;
                     }
@@ -973,34 +986,34 @@ impl GraphRunner {
                         sliding_window,
                         logit_softcap,
                     } => {
-                        let q_t = self
+                        let q_t = exec
                             .acts
                             .get(q, m)?
                             .view(0, &[m, *num_q_heads, *head_dim])?;
-                        let k_t = self
+                        let k_t = exec
                             .acts
                             .get(k, m)?
                             .view(0, &[m, *num_kv_heads, *head_dim])?;
-                        let v_t = self
+                        let v_t = exec
                             .acts
                             .get(v, m)?
                             .view(0, &[m, *num_kv_heads, *head_dim])?;
-                        let out_t = self
+                        let out_t = exec
                             .acts
                             .alloc_out(
-                                &ctx,
+                                ctx,
                                 output,
                                 num_q_heads * head_dim,
                                 m,
                                 &[q, k, v],
                             )?
                             .view(0, &[m, *num_q_heads, *head_dim])?;
-                        let kv = &self.kv_caches[*kv_index];
+                        let kv = &kv_caches[*kv_index];
 
                         // Scatter new K/V tokens into the cache on GPU.
                         let pass = ctx.begin()?;
-                        attention::scatter_kv(&ctx, &pass, &kv.k, &k_t, base_pos)?;
-                        attention::scatter_kv(&ctx, &pass, &kv.v, &v_t, base_pos)?;
+                        attention::scatter_kv(ctx, &pass, &kv.k, &k_t, base_pos)?;
+                        attention::scatter_kv(ctx, &pass, &kv.v, &v_t, base_pos)?;
                         pass.level_barrier(&[&kv.k.values, &kv.v.values])?;
 
                         let gpu_ok =
@@ -1008,7 +1021,7 @@ impl GraphRunner {
                         if gpu_ok {
                             if m == 1 {
                                 attention::sdpa_decode(
-                                    &ctx,
+                                    ctx,
                                     &pass,
                                     &q_t,
                                     &kv.k,
@@ -1016,13 +1029,13 @@ impl GraphRunner {
                                     &out_t,
                                     base_pos + 1,
                                     *scale,
-                                    Some((&self.split_partials, &self.split_stats)),
+                                    Some((&exec.split_partials, &exec.split_stats)),
                                 )?;
                             } else if *head_dim == 256
                                 && *num_q_heads / *num_kv_heads <= 8
                             {
                                 attention::sdpa_prefill(
-                                    &ctx,
+                                    ctx,
                                     &pass,
                                     &q_t,
                                     &kv.k.values,
@@ -1046,7 +1059,7 @@ impl GraphRunner {
                                         &[*num_q_heads, *head_dim],
                                     )?;
                                     attention::sdpa_decode(
-                                        &ctx,
+                                        ctx,
                                         &pass,
                                         &q_row,
                                         &kv.k,
@@ -1054,12 +1067,12 @@ impl GraphRunner {
                                         &o_row,
                                         len_t,
                                         *scale,
-                                        Some((&self.split_partials, &self.split_stats)),
+                                        Some((&exec.split_partials, &exec.split_stats)),
                                     )?;
                                     if len_t > attention::SDPA_SPLIT && t + 1 < m {
                                         pass.level_barrier(&[
-                                            &self.split_partials,
-                                            &self.split_stats,
+                                            &exec.split_partials,
+                                            &exec.split_stats,
                                         ])?;
                                     }
                                 }
@@ -1081,98 +1094,98 @@ impl GraphRunner {
                         }
                     }
                     LoadedOp::SiluMul { gate, up, output } => {
-                        let g = self.acts.get(gate, m)?;
-                        let u = self.acts.get(up, m)?;
+                        let g = exec.acts.get(gate, m)?;
+                        let u = exec.acts.get(up, m)?;
                         let width = g.shape()[1];
                         let out =
-                            self.acts.alloc_out(&ctx, output, width, m, &[gate, up])?;
+                            exec.acts.alloc_out(ctx, output, width, m, &[gate, up])?;
                         let pass = ctx.begin()?;
-                        elementwise::silu_mul_bf16(&ctx, &pass, &g, &u, &out)?;
+                        elementwise::silu_mul_bf16(ctx, &pass, &g, &u, &out)?;
                         pass.commit_wait()?;
                     }
                     LoadedOp::GeluMul { gate, up, output } => {
-                        let g = self.acts.get(gate, m)?;
-                        let u = self.acts.get(up, m)?;
+                        let g = exec.acts.get(gate, m)?;
+                        let u = exec.acts.get(up, m)?;
                         let width = g.shape()[1];
                         let out =
-                            self.acts.alloc_out(&ctx, output, width, m, &[gate, up])?;
+                            exec.acts.alloc_out(ctx, output, width, m, &[gate, up])?;
                         gelu_mul_host(&g, &u, &out)?;
                     }
                     LoadedOp::Add { a, b, output } => {
-                        let ta = self.acts.get(a, m)?;
-                        let tb = self.acts.get(b, m)?;
+                        let ta = exec.acts.get(a, m)?;
+                        let tb = exec.acts.get(b, m)?;
                         let width = ta.shape()[1];
                         let out =
-                            self.acts.alloc_out(&ctx, output, width, m, &[a, b])?;
+                            exec.acts.alloc_out(ctx, output, width, m, &[a, b])?;
                         let pass = ctx.begin()?;
-                        elementwise::add_bf16(&ctx, &pass, &ta, &tb, &out)?;
+                        elementwise::add_bf16(ctx, &pass, &ta, &tb, &out)?;
                         pass.commit_wait()?;
                     }
                     LoadedOp::Scale { input, output, factor } => {
-                        let inp = self.acts.get(input, m)?;
+                        let inp = exec.acts.get(input, m)?;
                         let width = inp.shape()[1];
                         let out =
-                            self.acts.alloc_out(&ctx, output, width, m, &[input])?;
+                            exec.acts.alloc_out(ctx, output, width, m, &[input])?;
                         scale_host(&inp, &out, *factor)?;
                     }
                     LoadedOp::MoeBlock { input, output, moe: m_cfg } => {
-                        let inp = self.acts.get(input, m)?;
-                        let out = self.acts.alloc_out(&ctx, output, h, m, &[input])?;
+                        let inp = exec.acts.get(input, m)?;
+                        let out = exec.acts.alloc_out(ctx, output, h, m, &[input])?;
                         run_moe_block(
-                            &ctx,
+                            ctx,
                             m_cfg,
                             &inp,
                             &out,
                             m,
                             h,
-                            &self.dequant_scratch,
+                            &exec.dequant_scratch,
                         )?;
                     }
                 }
             }
         }
 
-        self.pos += m;
+        *pos += m;
         if !need_logits {
-            return Ok(None);
+            return Ok(());
         }
 
         // 3. Final norm on last token + lm_head -> F32 logits.
-        let x_final = self.acts.get("x", m)?;
+        let x_final = exec.acts.get("x", m)?;
         let x_last = x_final.view((m - 1) * h, &[1, h])?;
         let pass = ctx.begin()?;
         norm::rmsnorm_bf16(
-            &ctx,
+            ctx,
             &pass,
             &x_last,
             &self.final_norm,
-            &self.final_norm_out,
+            &exec.final_norm_out,
             self.spec.dims.rms_norm_eps,
             if self.spec.embeddings.final_norm_zero_centered { 1.0 } else { 0.0 },
         )?;
-        pass.level_barrier(&[&self.final_norm_out])?;
+        pass.level_barrier(&[&exec.final_norm_out])?;
 
         match &self.lm_head {
             Some(w) => {
                 dispatch_linear(
-                    &ctx,
+                    ctx,
                     &pass,
                     w,
-                    &self.final_norm_out,
-                    &self.logits_buf,
+                    &exec.final_norm_out,
+                    logits_buf,
                     1,
-                    &self.dequant_scratch,
+                    &exec.dequant_scratch,
                 )?;
                 pass.commit_wait()?;
             }
             None => match &self.embed {
                 EmbedTable::Affine(qw) => {
                     quant::gemv_quant(
-                        &ctx,
+                        ctx,
                         &pass,
                         qw,
-                        &self.final_norm_out,
-                        &self.logits_buf,
+                        &exec.final_norm_out,
+                        logits_buf,
                     )?;
                     pass.commit_wait()?;
                 }
@@ -1184,11 +1197,11 @@ impl GraphRunner {
                         self.spec.dims.vocab_size,
                     )?;
                     qwen_gguf::gemv(
-                        &ctx,
+                        ctx,
                         &pass,
                         &q,
-                        &self.final_norm_out,
-                        &self.logits_buf,
+                        &exec.final_norm_out,
+                        logits_buf,
                         1,
                     )?;
                     pass.commit_wait()?;
@@ -1196,15 +1209,136 @@ impl GraphRunner {
             },
         }
 
-        let mut logits = self.logits_buf.to_f32()?;
         if let Some(cap) = self.spec.embeddings.logit_softcap
             && cap > 0.0
         {
+            let mut logits = logits_buf.to_f32()?;
             for v in &mut logits {
                 *v = cap * (*v / cap).tanh();
             }
+            logits_buf.write_bytes(bytemuck::cast_slice(&logits))?;
         }
-        Ok(Some(logits))
+        Ok(())
+    }
+}
+
+impl GraphRunner {
+    /// Loads all weights described by `spec` from `model_dir` onto `ctx`.
+    pub fn load(
+        ctx: Arc<MetalContext>,
+        model_dir: &Path,
+        spec: &ModelGraphSpec,
+    ) -> Result<Self> {
+        let ckpt = Checkpoint::open(model_dir)?;
+        Self::load_from_checkpoint(ctx, ckpt, spec, spec.dims.max_position_embeddings)
+    }
+
+    /// Loads `spec` from an already-opened [`Checkpoint`] with an explicit
+    /// KV-cache `max_seq` cap (useful for tests and tight-memory runs).
+    pub fn load_from_checkpoint(
+        ctx: Arc<MetalContext>,
+        ckpt: Checkpoint,
+        spec: &ModelGraphSpec,
+        max_seq: usize,
+    ) -> Result<Self> {
+        let max_seq = max_seq.max(1);
+        let graph = LoadedGraph::load(&ctx, ckpt, spec)?;
+        let kv_caches = graph
+            .kv_shapes
+            .iter()
+            .map(|&(kvh, hd)| AttentionState::new(&ctx, max_seq, kvh, hd))
+            .collect::<Result<Vec<_>>>()?;
+        let exec = ExecScratch::new(&ctx, &graph, max_seq)?;
+        let logits_buf = Tensor::zeros(&ctx, &[1, spec.dims.vocab_size], DType::F32)?;
+
+        Ok(Self { ctx, graph, max_seq, pos: 0, kv_caches, exec, logits_buf })
+    }
+
+    /// The loaded [`ModelGraphSpec`].
+    pub fn spec(&self) -> &ModelGraphSpec {
+        &self.graph.spec
+    }
+
+    /// Configured KV-cache capacity.
+    pub fn max_seq(&self) -> usize {
+        self.max_seq
+    }
+
+    /// Resets KV position to 0 for a new sequence.
+    pub fn reset(&mut self) {
+        self.pos = 0;
+    }
+
+    /// Exact KV truncation back to `pos` (clamped to current position).
+    pub fn truncate(&mut self, pos: usize) {
+        self.pos = self.pos.min(pos);
+    }
+
+    /// Current sequence position (number of cached tokens).
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// Prefills `tokens` (advancing KV caches) and returns last-token logits.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        ensure!(!tokens.is_empty(), "prefill requires at least one token");
+        ensure!(
+            self.pos + tokens.len() <= self.max_seq,
+            "prefill ({} + {}) exceeds max_seq {}",
+            self.pos,
+            tokens.len(),
+            self.max_seq
+        );
+        let target_pos = self.pos + tokens.len();
+        for chunk in tokens.chunks(PREFILL_CHUNK) {
+            let is_last = self.pos + chunk.len() == target_pos;
+            self.graph.forward_chunk(
+                &self.ctx,
+                &mut self.kv_caches,
+                &mut self.pos,
+                &mut self.exec,
+                &self.logits_buf,
+                chunk,
+                is_last,
+            )?;
+        }
+        self.logits_buf.to_f32()
+    }
+
+    /// Runs a single decode step for `token` and returns next-token logits.
+    pub fn decode_step(&mut self, token: u32) -> Result<Vec<f32>> {
+        ensure!(
+            self.pos < self.max_seq,
+            "decode position {} exceeds max_seq {}",
+            self.pos,
+            self.max_seq
+        );
+        self.graph.forward_chunk(
+            &self.ctx,
+            &mut self.kv_caches,
+            &mut self.pos,
+            &mut self.exec,
+            &self.logits_buf,
+            &[token],
+            true,
+        )?;
+        self.logits_buf.to_f32()
+    }
+
+    /// Verifies that `prompt_tokens` produces finite non-NaN logits and returns
+    /// the top-5 token IDs and softmax probabilities.
+    pub fn smoke_test(&mut self, prompt_tokens: &[u32]) -> Result<SmokeReport> {
+        self.reset();
+        let logits = self.prefill(prompt_tokens)?;
+        let all_finite = logits.iter().all(|v| v.is_finite());
+        ensure!(all_finite, "smoke test failed: logits contain NaN or Inf");
+        let top5 = top_k_probs(&logits, 5);
+        Ok(SmokeReport {
+            prompt_len: prompt_tokens.len(),
+            vocab_size: logits.len(),
+            all_finite,
+            top5,
+        })
     }
 }
 

@@ -121,6 +121,14 @@ RoPE, embeddings, reusable layer templates (`rms_norm`, `linear`, `fused_linear`
 - `graph_ir::runner`: loads and executes any validated `ModelGraphSpec` on
   Lily's native Metal/Vulkan kernels (`--verify-gpu` runs a finite-logit smoke
   test under the machine-wide instance lock).
+- `graph_ir::engine`: exposes validated `lily-graph.json` checkpoints as
+  `GraphModel` (`ARCH = "graph_ir"`), registered in `generation_backends!` so
+  `lily`, `lily-bench`, and `lily-probe` serve them directly. Each session owns
+  independent BF16 position-indexed KV caches (`GraphState`), making snapshots
+  zero-byte position markers with exact truncation. Single-token decode runs
+  through `Scheduling::run_adaptive_decode_step` because graphs may submit
+  multiple passes per token; disk persistence, batching, and speculation are
+  disabled. Native backends take precedence unless `LILY_USE_GRAPH_IR=1` is set.
 
 ### From load to execution
 
