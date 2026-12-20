@@ -48,7 +48,9 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
                 let v = half::f16::from_f32(rng.gen_range(-0.1..0.1));
                 blk.copy_from_slice(&v.to_bits().to_le_bytes());
             }
-            GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Iq1M => unreachable!(),
+            GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Iq1M => {
+                unreachable!()
+            }
             GgmlType::Mxfp4 => blk[0] = rng.gen_range(118..124),
             GgmlType::Nvfp4 => {
                 for b in &mut blk[..4] {
@@ -324,19 +326,28 @@ fn gemv_matches_cpu_for_every_type_and_row_count() {
 fn gemv_bf16_r2_and_q4_0_r4_match_cpu() {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(5304);
-    // BF16 r2 (m=1..8, rows>=1024), including odd tail rows.
+    // BF16 r2 (m=1..8, rows>=1024), or cmat_bf16 on Linux matrix-unit GPUs,
+    // including odd tail rows.
     let (cols, rows) = (1024usize, 1029usize);
     let raw = random_blocks(&mut rng, GgmlType::Bf16, rows * cols);
     let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Bf16, cols, rows).unwrap();
     let cpu = mat(GgmlType::Bf16, &raw, rows, cols);
     let x = f32s(&mut rng, 8 * cols, -1.0, 1.0);
+    let x_ref: Vec<f32> = if cfg!(target_os = "linux")
+        && ctx.matrix_units()
+        && cmat_bf16_dispatch_enabled()
+    {
+        x.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect()
+    } else {
+        x.clone()
+    };
     let mut first = None;
     for m in 1..=8 {
         let tx = tensor(&ctx, &x[..m * cols]);
         let out = zeros(&ctx, m * rows);
         run(&ctx, |p| gemv(&ctx, p, &w, &tx, &out, m).unwrap());
         let expected: Vec<f32> =
-            (0..m).flat_map(|i| cpu.mv(&x[i * cols..(i + 1) * cols])).collect();
+            (0..m).flat_map(|i| cpu.mv(&x_ref[i * cols..(i + 1) * cols])).collect();
         assert_close(&out.to_f32().unwrap(), &expected, 1e-4, 1e-4);
         let row = out.view(0, &[rows]).unwrap();
         assert!(
@@ -2445,11 +2456,8 @@ fn gemv_sets_match_single_gemvs() {
             .zip(rows)
             .map(|(raw, r)| QWeight::from_bytes(&ctx, raw, ty, cols, r).unwrap())
             .collect();
-        let cpus: Vec<r::Mat> = raws
-            .iter()
-            .zip(rows)
-            .map(|(raw, r)| mat(ty, raw, r, cols))
-            .collect();
+        let cpus: Vec<r::Mat> =
+            raws.iter().zip(rows).map(|(raw, r)| mat(ty, raw, r, cols)).collect();
         for m in [1, 3] {
             let x = f32s(&mut rng, m * cols, -1.0, 1.0);
             let tx = tensor(&ctx, &x);
@@ -2494,7 +2502,9 @@ fn gemv_sets_match_single_gemvs() {
     let wide_ws: Vec<QWeight> = wide_raws
         .iter()
         .zip(wide_rows)
-        .map(|(raw, r)| QWeight::from_bytes(&ctx, raw, GgmlType::Bf16, cols, r).unwrap())
+        .map(|(raw, r)| {
+            QWeight::from_bytes(&ctx, raw, GgmlType::Bf16, cols, r).unwrap()
+        })
         .collect();
     let wide_cpus: Vec<r::Mat> = wide_raws
         .iter()
@@ -2505,7 +2515,8 @@ fn gemv_sets_match_single_gemvs() {
         let x = f32s(&mut rng, m * cols, -1.0, 1.0);
         let tx = tensor(&ctx, &x);
         let ys: Vec<Tensor> = wide_rows.iter().map(|&r| zeros(&ctx, m * r)).collect();
-        let singles: Vec<Tensor> = wide_rows.iter().map(|&r| zeros(&ctx, m * r)).collect();
+        let singles: Vec<Tensor> =
+            wide_rows.iter().map(|&r| zeros(&ctx, m * r)).collect();
         let sets: Vec<(&QWeight, &Tensor)> = wide_ws.iter().zip(&ys).collect();
         run(&ctx, |p| {
             gemv_sets(&ctx, p, &sets, &tx, m).unwrap();
@@ -5204,12 +5215,506 @@ fn gemv_autotune() -> anyhow::Result<()> {
 }
 
 /// Exact-F32 4-row-per-thread Q4_K GEMV (`g16_gemv_q4_k_r4_m1..m8`): matches
-/// the CPU reference across `m = 1..=8` (including non-multiple-of-16 rows,
-/// multi-set dispatches, grouped `x_group = 4`, and strided inputs) and
-/// produces bit-for-bit identical rows for every `m = 1..=8`.
+/// the CPU reference across `m = 1..=8` (using narrow `rows < 512` so it
+/// exercises `g16_gemv_q4_k_r4` even when `LILY_CMAT_Q4K=1`, including
+/// non-multiple-of-16 rows, multi-set dispatches, grouped `x_group = 4`, and
+/// strided inputs) and produces bit-for-bit identical rows for every
+/// `m = 1..=8`.
 #[test]
 fn gemv_q4_k_r4_matches_cpu_and_is_row_invariant_m1_to_m8() {
     check_wide_gemv(GgmlType::Q4K, 512, 20261219);
+}
+
+fn bf16_mat(ty: GgmlType, raw: &[u8], rows: usize, cols: usize) -> r::Mat {
+    let mut m = mat(ty, raw, rows, cols);
+    for v in &mut m.w {
+        *v = half::bf16::from_f32(*v).to_f32();
+    }
+    m
+}
+
+fn check_cmat_quant_gemv(ty: GgmlType, min_rows: usize, seed: u64) {
+    let ctx = ctx();
+    let enabled = match ty {
+        GgmlType::Q4K => cmat_q4_k_dispatch_enabled(),
+        GgmlType::Q8_0 => cmat_q8_0_dispatch_enabled(),
+        _ => unreachable!(),
+    };
+    if !(cfg!(target_os = "linux")
+        && ctx.matrix_units()
+        && ctx.max_workgroup_invocations() >= 128
+        && enabled)
+    {
+        return;
+    }
+    const UNWRITTEN: f32 = 1234.5;
+    const TAIL: usize = 32;
+    let out = |n: usize| tensor(&ctx, &vec![UNWRITTEN; n + TAIL]);
+    let mut rng = StdRng::seed_from_u64(seed);
+    let rows_list = [min_rows, 1037usize, 16397usize];
+
+    // Cover both Q4_K pair loop (K = 256) and superblock loop (K = 1024),
+    // and both K = 256 and K = 1024 for Q8_0.
+    for cols in [256usize, 1024usize] {
+        let mut qws = Vec::with_capacity(rows_list.len());
+        let mut cpus = Vec::with_capacity(rows_list.len());
+        for &rows in &rows_list {
+            let raw = random_blocks(&mut rng, ty, rows * cols);
+            let w = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
+            assert_eq!(GemvMode::Standard.max_rows_for(&ctx, &w), GEMV_MAX_ROWS_VERIFY);
+            cpus.push(bf16_mat(ty, &raw, rows, cols));
+            qws.push(w);
+        }
+        let x_all = f32s(&mut rng, GEMV_MAX_ROWS_VERIFY * cols, -1.0, 1.0);
+        let x_bf16: Vec<f32> =
+            x_all.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect();
+
+        let call_cmat = |p: &ComputePass<'_>,
+                         sets: &[(&QWeight, &Tensor)],
+                         tx: &Tensor,
+                         m: usize| {
+            match ty {
+                GgmlType::Q4K => gemv_cmat_q4_k_sets(&ctx, p, sets, tx, m).unwrap(),
+                GgmlType::Q8_0 => gemv_cmat_q8_0_sets(&ctx, p, sets, tx, m).unwrap(),
+                _ => unreachable!(),
+            }
+        };
+
+        // Direct `gemv_cmat_*_sets`: parity and strict bit-exact row invariance across m = 1..=16.
+        for (w, cpu) in qws.iter().zip(&cpus) {
+            let mut m1_rows: Vec<Vec<u32>> = Vec::with_capacity(GEMV_MAX_ROWS_VERIFY);
+            for i in 0..GEMV_MAX_ROWS_VERIFY {
+                let tx = tensor(&ctx, &x_all[i * cols..(i + 1) * cols]);
+                let y = out(w.rows);
+                run(&ctx, |p| call_cmat(p, &[(w, &y)], &tx, 1));
+                let got = y.to_f32().unwrap();
+                let mut want = cpu.mv(&x_bf16[i * cols..(i + 1) * cols]);
+                want.resize(w.rows + TAIL, UNWRITTEN);
+                assert_close(&got, &want, 1e-3, 1e-3);
+                m1_rows.push(got[..w.rows].iter().map(|v| v.to_bits()).collect());
+            }
+            for m in 2..=GEMV_MAX_ROWS_VERIFY {
+                let tx = tensor(&ctx, &x_all[..m * cols]);
+                let y = out(m * w.rows);
+                run(&ctx, |p| call_cmat(p, &[(w, &y)], &tx, m));
+                let got = y.to_f32().unwrap();
+                let mut want: Vec<f32> = (0..m)
+                    .flat_map(|i| cpu.mv(&x_bf16[i * cols..(i + 1) * cols]))
+                    .collect();
+                want.resize(m * w.rows + TAIL, UNWRITTEN);
+                assert_close(&got, &want, 1e-3, 1e-3);
+                for i in 0..m {
+                    let row_bits: Vec<u32> = got[i * w.rows..(i + 1) * w.rows]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect();
+                    assert_eq!(
+                        row_bits, m1_rows[i],
+                        "{ty:?} cmat K={cols} N={} row {i} at m={m} differs from m=1",
+                        w.rows
+                    );
+                }
+            }
+            // Verify `gemv()` routes m = 9..=16 through cmat (bit-identical to direct call).
+            for m in [9usize, 12, 16] {
+                let tx = tensor(&ctx, &x_all[..m * cols]);
+                let y = out(m * w.rows);
+                run(&ctx, |p| gemv(&ctx, p, w, &tx, &y, m).unwrap());
+                let got = y.to_f32().unwrap();
+                for i in 0..m {
+                    let row_bits: Vec<u32> = got[i * w.rows..(i + 1) * w.rows]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect();
+                    assert_eq!(
+                        row_bits, m1_rows[i],
+                        "{ty:?} gemv() K={cols} N={} row {i} at m={m} differs from cmat",
+                        w.rows
+                    );
+                }
+            }
+        }
+
+        // Multi-width dispatch (1024 + 16384): grouped vs separate bit-exactness
+        // via direct `gemv_cmat_*_sets` across `m = 1, 4, 12, 16` and `gemv_sets`
+        // at `m = 9, 12, 16`.
+        let tier_rows = [1024usize, 16384usize];
+        let mut tier_ws = Vec::with_capacity(2);
+        let mut tier_cpus = Vec::with_capacity(2);
+        for &rows in &tier_rows {
+            let raw = random_blocks(&mut rng, ty, rows * cols);
+            tier_ws.push(QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap());
+            tier_cpus.push(bf16_mat(ty, &raw, rows, cols));
+        }
+        for m in [1usize, 4, 9, 12, 16] {
+            let tx = tensor(&ctx, &x_all[..m * cols]);
+            let ys_grp: Vec<Tensor> = tier_ws.iter().map(|w| out(m * w.rows)).collect();
+            let ys_sep: Vec<Tensor> = tier_ws.iter().map(|w| out(m * w.rows)).collect();
+            let sets: Vec<(&QWeight, &Tensor)> = tier_ws.iter().zip(&ys_grp).collect();
+            run(&ctx, |p| {
+                if m > GEMV_MAX_ROWS_WIDE {
+                    gemv_sets(&ctx, p, &sets, &tx, m).unwrap();
+                    for (w, y) in tier_ws.iter().zip(&ys_sep) {
+                        gemv(&ctx, p, w, &tx, y, m).unwrap();
+                    }
+                } else {
+                    call_cmat(p, &sets, &tx, m);
+                    for (w, y) in tier_ws.iter().zip(&ys_sep) {
+                        call_cmat(p, &[(w, y)], &tx, m);
+                    }
+                }
+            });
+            for (s, ((w, cpu), (yg, ys))) in tier_ws
+                .iter()
+                .zip(&tier_cpus)
+                .zip(ys_grp.iter().zip(&ys_sep))
+                .enumerate()
+            {
+                let got_g = yg.to_f32().unwrap();
+                let got_s = ys.to_f32().unwrap();
+                let mut want: Vec<f32> = (0..m)
+                    .flat_map(|i| cpu.mv(&x_bf16[i * cols..(i + 1) * cols]))
+                    .collect();
+                want.resize(m * w.rows + TAIL, UNWRITTEN);
+                assert_close(&got_g, &want, 1e-3, 1e-3);
+                let g_bits: Vec<u32> = got_g.iter().map(|v| v.to_bits()).collect();
+                let s_bits: Vec<u32> = got_s.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(
+                    g_bits, s_bits,
+                    "{ty:?} cmat K={cols} mixed-width set {s} m={m} grouped != separate"
+                );
+            }
+        }
+
+        // Same-tier 4-set dispatch: exercises multi-set WG resolution across all 4 slots.
+        let quad_rows = [min_rows, min_rows + 16, min_rows + 32, min_rows + 48];
+        let quad_ws: Vec<QWeight> = quad_rows
+            .iter()
+            .map(|&rows| {
+                let raw = random_blocks(&mut rng, ty, rows * cols);
+                QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap()
+            })
+            .collect();
+        for m in [1usize, 4, 16] {
+            let tx = tensor(&ctx, &x_all[..m * cols]);
+            let ys_grp: Vec<Tensor> = quad_ws.iter().map(|w| out(m * w.rows)).collect();
+            let ys_sep: Vec<Tensor> = quad_ws.iter().map(|w| out(m * w.rows)).collect();
+            let sets: Vec<(&QWeight, &Tensor)> = quad_ws.iter().zip(&ys_grp).collect();
+            run(&ctx, |p| {
+                gemv_sets(&ctx, p, &sets, &tx, m).unwrap();
+                for (w, y) in quad_ws.iter().zip(&ys_sep) {
+                    gemv(&ctx, p, w, &tx, y, m).unwrap();
+                }
+            });
+            for (s, (yg, ys)) in ys_grp.iter().zip(&ys_sep).enumerate() {
+                let g_bits: Vec<u32> =
+                    yg.to_f32().unwrap().iter().map(|v| v.to_bits()).collect();
+                let s_bits: Vec<u32> =
+                    ys.to_f32().unwrap().iter().map(|v| v.to_bits()).collect();
+                assert_eq!(
+                    g_bits, s_bits,
+                    "{ty:?} cmat K={cols} quad-set {s} m={m} grouped != separate"
+                );
+            }
+        }
+
+        // Crossing eligibility threshold (narrow F32 fallback + wide CMAT grouped):
+        // partitioning at m = 9..=16 must match separate calls cleanly.
+        let cross_rows = [min_rows / 2, min_rows];
+        let cross_ws: Vec<QWeight> = cross_rows
+            .iter()
+            .map(|&rows| {
+                let raw = random_blocks(&mut rng, ty, rows * cols);
+                QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap()
+            })
+            .collect();
+        for m in [1usize, 4, 9, 12] {
+            let tx = tensor(&ctx, &x_all[..m * cols]);
+            let ys_grp: Vec<Tensor> =
+                cross_ws.iter().map(|w| out(m * w.rows)).collect();
+            let ys_sep: Vec<Tensor> =
+                cross_ws.iter().map(|w| out(m * w.rows)).collect();
+            let sets: Vec<(&QWeight, &Tensor)> = cross_ws.iter().zip(&ys_grp).collect();
+            run(&ctx, |p| {
+                crate::kernels::projection::gemv_sets_chunked(&ctx, p, &sets, &tx, m)
+                    .unwrap();
+                for (w, y) in cross_ws.iter().zip(&ys_sep) {
+                    crate::kernels::projection::gemv_sets_chunked(
+                        &ctx,
+                        p,
+                        &[(w, y)],
+                        &tx,
+                        m,
+                    )
+                    .unwrap();
+                }
+            });
+            for (s, (yg, ys)) in ys_grp.iter().zip(&ys_sep).enumerate() {
+                let g_bits: Vec<u32> =
+                    yg.to_f32().unwrap().iter().map(|v| v.to_bits()).collect();
+                let s_bits: Vec<u32> =
+                    ys.to_f32().unwrap().iter().map(|v| v.to_bits()).collect();
+                assert_eq!(
+                    g_bits, s_bits,
+                    "{ty:?} cmat K={cols} cross-threshold set {s} m={m} grouped != separate"
+                );
+            }
+        }
+
+        // Strided X (cols + 4) and non-zero y_row_stride across `n16_sk4`
+        // (both aligned F32x4 store and unaligned scalar store) at `m = 9, 12, 16`.
+        for ((w, cpu), pad) in
+            [(&qws[0], &cpus[0]), (&qws[1], &cpus[1]), (&qws[2], &cpus[2])]
+                .into_iter()
+                .zip([4usize, 7, 7])
+        {
+            let x_stride = cols + 4;
+            let y_stride = w.rows + pad;
+            let l = GemvLayout {
+                x_group: w.rows,
+                x_row_stride: x_stride,
+                y_row_stride: y_stride,
+            };
+            let x_str = f32s(&mut rng, 15 * x_stride + cols, -1.0, 1.0);
+            let x_str_bf16: Vec<f32> =
+                x_str.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect();
+            for m in [9usize, 12, 16] {
+                let tx = tensor(&ctx, &x_str[..(m - 1) * x_stride + cols]);
+                let y = out((m - 1) * y_stride + w.rows);
+                run(&ctx, |p| gemv_with(&ctx, p, w, &tx, &y, m, l).unwrap());
+                let mut want = vec![UNWRITTEN; (m - 1) * y_stride + w.rows + TAIL];
+                for i in 0..m {
+                    let yi = cpu.mv(&x_str_bf16[i * x_stride..i * x_stride + cols]);
+                    want[i * y_stride..i * y_stride + w.rows].copy_from_slice(&yi);
+                }
+                assert_close(&y.to_f32().unwrap(), &want, 1e-3, 1e-3);
+            }
+        }
+    }
+}
+
+/// Direct-load NAX cooperative-matrix Q4_K GEMV (`glm53_cmat_q4_k_n16_sk4` and
+/// `_n32_sg4`): covers `N = 512, 1037, 16397`, `K = 256, 1024`, mixed-tier
+/// grouped-vs-separate bit-exactness, strided X/Y, BF16 CPU parity, and
+/// bit-for-bit row invariance across `m = 1..=16`.
+#[test]
+fn gemv_cmat_q4_k_matches_cpu_and_is_row_invariant_m1_to_m16() {
+    check_cmat_quant_gemv(GgmlType::Q4K, CMAT_Q4K_DISPATCH_MIN_ROWS, 20261222);
+}
+
+/// Direct-load NAX cooperative-matrix Q8_0 GEMV (`glm53_cmat_q8_0_n16_sk4` and
+/// `_n32_sg4`): covers `N = 1024, 1037, 16397`, `K = 256, 1024`, mixed-tier
+/// grouped-vs-separate bit-exactness, strided X/Y, BF16 CPU parity, and
+/// bit-for-bit row invariance across `m = 1..=16`.
+#[test]
+fn gemv_cmat_q8_0_matches_cpu_and_is_row_invariant_m1_to_m16() {
+    check_cmat_quant_gemv(GgmlType::Q8_0, CMAT_Q8_0_DISPATCH_MIN_ROWS, 20261223);
+}
+
+/// BF16 `glm53::gemv_sets` / `glm53::gemv` cooperative-matrix routing across
+/// `m = 1..=16` on Linux matrix-unit GPUs (`N = 1024`, `N = 4096`, `K = 2048`):
+/// verifies BF16 CPU parity and strict bit-for-bit row invariance vs `m = 1`.
+#[test]
+fn gemv_bf16_cmat_dispatch_matches_cpu_and_is_row_invariant_m1_to_m16() {
+    let ctx = ctx();
+    if !(cfg!(target_os = "linux")
+        && ctx.matrix_units()
+        && cmat_bf16_dispatch_enabled())
+    {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(20261221);
+    let cols = 2048usize;
+    let rows_list = [1024usize, 4096];
+    let mut qws = Vec::new();
+    let mut cpus = Vec::new();
+    for &rows in &rows_list {
+        let raw = random_blocks(&mut rng, GgmlType::Bf16, rows * cols);
+        let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Bf16, cols, rows).unwrap();
+        assert_eq!(GemvMode::Standard.max_rows_for(&ctx, &w), GEMV_MAX_ROWS_VERIFY);
+        cpus.push(mat(GgmlType::Bf16, &raw, rows, cols));
+        qws.push(w);
+    }
+    let x_all = f32s(&mut rng, GEMV_MAX_ROWS_VERIFY * cols, -1.0, 1.0);
+    let x_bf16: Vec<f32> =
+        x_all.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect();
+
+    // Multi-set dispatch (per-weight tier < 16384 -> glm53_cmat_bf16_n16_sk4).
+    let mut m1_sets: Vec<Vec<Vec<u32>>> = vec![Vec::new(); qws.len()];
+    for i in 0..GEMV_MAX_ROWS_VERIFY {
+        let tx = tensor(&ctx, &x_all[i * cols..(i + 1) * cols]);
+        let ys: Vec<Tensor> = qws.iter().map(|w| zeros(&ctx, w.rows)).collect();
+        let pairs: Vec<(&QWeight, &Tensor)> = qws.iter().zip(&ys).collect();
+        run(&ctx, |p| gemv_sets(&ctx, p, &pairs, &tx, 1).unwrap());
+        for (s, ((w, cpu), y)) in qws.iter().zip(&cpus).zip(&ys).enumerate() {
+            let got = y.to_f32().unwrap();
+            let want = cpu.mv(&x_bf16[i * cols..(i + 1) * cols]);
+            assert_close(&got, &want, 1e-4, 1e-4);
+            m1_sets[s].push(got[..w.rows].iter().map(|v| v.to_bits()).collect());
+        }
+    }
+    for m in 2..=GEMV_MAX_ROWS_VERIFY {
+        let tx = tensor(&ctx, &x_all[..m * cols]);
+        let ys: Vec<Tensor> = qws.iter().map(|w| zeros(&ctx, m * w.rows)).collect();
+        let pairs: Vec<(&QWeight, &Tensor)> = qws.iter().zip(&ys).collect();
+        run(&ctx, |p| gemv_sets(&ctx, p, &pairs, &tx, m).unwrap());
+        for (s, ((w, cpu), y)) in qws.iter().zip(&cpus).zip(&ys).enumerate() {
+            let got = y.to_f32().unwrap();
+            let want: Vec<f32> = (0..m)
+                .flat_map(|i| cpu.mv(&x_bf16[i * cols..(i + 1) * cols]))
+                .collect();
+            assert_close(&got, &want, 1e-4, 1e-4);
+            for i in 0..m {
+                let row_bits: Vec<u32> = got[i * w.rows..(i + 1) * w.rows]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                assert_eq!(
+                    row_bits, m1_sets[s][i],
+                    "BF16 cmat set {s} row {i} at m={m} differs from m=1"
+                );
+            }
+        }
+    }
+
+    // Single-set glm53::gemv (y_row_stride = w.rows) for each N across m = 1, 8, 16.
+    for (w, cpu) in qws.iter().zip(&cpus) {
+        let y1 = zeros(&ctx, w.rows);
+        let x0 = tensor(&ctx, &x_all[..cols]);
+        run(&ctx, |p| gemv(&ctx, p, w, &x0, &y1, 1).unwrap());
+        let r0_bits: Vec<u32> =
+            y1.to_f32().unwrap().iter().map(|v| v.to_bits()).collect();
+        for m in [8usize, 16] {
+            let tx = tensor(&ctx, &x_all[..m * cols]);
+            let ym = zeros(&ctx, m * w.rows);
+            run(&ctx, |p| gemv(&ctx, p, w, &tx, &ym, m).unwrap());
+            let got = ym.to_f32().unwrap();
+            let want: Vec<f32> = (0..m)
+                .flat_map(|i| cpu.mv(&x_bf16[i * cols..(i + 1) * cols]))
+                .collect();
+            assert_close(&got, &want, 1e-4, 1e-4);
+            let got_r0: Vec<u32> = got[..w.rows].iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                got_r0, r0_bits,
+                "single BF16 cmat N={} row 0 at m={m} differs from m=1",
+                w.rows
+            );
+        }
+    }
+
+    // Crossing the BF16 CMAT eligibility threshold (512 F32 fallback + 1024 CMAT):
+    // grouped dispatch must match separate single-weight calls bit-for-bit.
+    let cross_ws: Vec<QWeight> = [512usize, 1024]
+        .iter()
+        .map(|&rows| {
+            let raw = random_blocks(&mut rng, GgmlType::Bf16, rows * cols);
+            QWeight::from_bytes(&ctx, &raw, GgmlType::Bf16, cols, rows).unwrap()
+        })
+        .collect();
+    for m in [1usize, 4] {
+        let tx = tensor(&ctx, &x_all[..m * cols]);
+        let ys_grp: Vec<Tensor> =
+            cross_ws.iter().map(|w| zeros(&ctx, m * w.rows)).collect();
+        let ys_sep: Vec<Tensor> =
+            cross_ws.iter().map(|w| zeros(&ctx, m * w.rows)).collect();
+        let sets: Vec<(&QWeight, &Tensor)> = cross_ws.iter().zip(&ys_grp).collect();
+        run(&ctx, |p| {
+            gemv_sets(&ctx, p, &sets, &tx, m).unwrap();
+            for (w, y) in cross_ws.iter().zip(&ys_sep) {
+                gemv(&ctx, p, w, &tx, y, m).unwrap();
+            }
+        });
+        for (s, (yg, ys)) in ys_grp.iter().zip(&ys_sep).enumerate() {
+            let g_bits: Vec<u32> =
+                yg.to_f32().unwrap().iter().map(|v| v.to_bits()).collect();
+            let s_bits: Vec<u32> =
+                ys.to_f32().unwrap().iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                g_bits, s_bits,
+                "BF16 cross-threshold set {s} m={m} grouped != separate"
+            );
+        }
+    }
+}
+
+/// Bandwidth probe for `glm53_cmat_q4_k_*` and `glm53_cmat_q8_0_*` (compare
+/// against `LILY_CMAT_Q4K=0` / `LILY_CMAT_Q8_0=0` for scalar fallback).
+#[test]
+#[ignore = "timing only"]
+fn gemv_cmat_quant_timing() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(67);
+    let repeat: usize = std::env::var("LILY_GLM53_REPEAT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    for (ty, label) in [(GgmlType::Q4K, "Q4_K"), (GgmlType::Q8_0, "Q8_0")] {
+        for (cols, rows) in
+            [(4096usize, 4096usize), (4096, 12288), (4096, 32768), (4096, 151936)]
+        {
+            let copies = if rows >= 100_000 { 2usize } else { 4usize };
+            let ws: Vec<QWeight> = (0..copies)
+                .map(|_| {
+                    let raw = random_blocks(&mut rng, ty, rows * cols);
+                    QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap()
+                })
+                .collect();
+            let bytes = ws[0].row_bytes * rows;
+            for m in [1usize, 4, 8, 12, 16] {
+                let x = tensor(&ctx, &f32s(&mut rng, m * cols, -1.0, 1.0));
+                let xb = Tensor::zeros(&ctx, &[m, cols], DType::BF16).unwrap();
+                run(&ctx, |p| to_bf16(&ctx, p, &x, &xb, m * cols).unwrap());
+                let y = zeros(&ctx, m * rows);
+                let mut best_cmat = f64::MAX;
+                let mut best_gemm = f64::MAX;
+                for _ in 0..5 {
+                    let pass = ctx.begin().unwrap();
+                    for r in 0..repeat {
+                        match ty {
+                            GgmlType::Q4K => gemv_cmat_q4_k_sets(
+                                &ctx,
+                                &pass,
+                                &[(&ws[r % copies], &y)],
+                                &x,
+                                m,
+                            )
+                            .unwrap(),
+                            GgmlType::Q8_0 => gemv_cmat_q8_0_sets(
+                                &ctx,
+                                &pass,
+                                &[(&ws[r % copies], &y)],
+                                &x,
+                                m,
+                            )
+                            .unwrap(),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let t = std::time::Instant::now();
+                    pass.commit_wait().unwrap();
+                    best_cmat = best_cmat.min(t.elapsed().as_secs_f64());
+
+                    let pass2 = ctx.begin().unwrap();
+                    for r in 0..repeat {
+                        gemm_bx(&ctx, &pass2, &ws[r % copies], &xb, &y, m).unwrap();
+                    }
+                    let t2 = std::time::Instant::now();
+                    pass2.commit_wait().unwrap();
+                    best_gemm = best_gemm.min(t2.elapsed().as_secs_f64());
+                }
+                let per_c = best_cmat / repeat as f64;
+                let per_g = best_gemm / repeat as f64;
+                println!(
+                    "{label:4} {rows:6}x{cols} m={m:2}  cmat: {:7.1} us ({:5.1} GB/s)  gemm_bx: {:7.1} us ({:5.1} GB/s)  vs_gemm={:.2}x",
+                    per_c * 1e6,
+                    bytes as f64 / per_c / 1e9,
+                    per_g * 1e6,
+                    bytes as f64 / per_g / 1e9,
+                    per_g / per_c,
+                );
+            }
+        }
+    }
 }
 
 /// Exercise a partial final group of Q8_0 blocks (33 blocks on 16 lanes)

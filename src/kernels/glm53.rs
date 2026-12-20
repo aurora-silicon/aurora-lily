@@ -24,8 +24,9 @@ pub const GEMV_MAX_ROWS: usize = 4;
 /// IQ2_XXS); other types take [`GEMV_MAX_ROWS`].
 pub const GEMV_MAX_ROWS_WIDE: usize = 8;
 
-/// Rows the Linux wide-verify Q8_0 GEMV takes in a single weight read
-/// (`g16_gemv_q8_0_r1_m1..16`, matching `VERIFY = 16` packed verify batches).
+/// Rows a Linux matrix-unit wide-verify or cooperative-matrix GEMV takes in
+/// a single weight read (`g16_gemv_q8_0_r1_m1..16` and Q4_K/Q8_0/BF16 `cmat`,
+/// matching `VERIFY = 16` packed verify batches).
 pub const GEMV_MAX_ROWS_VERIFY: usize = 16;
 
 /// Rows a GEMV over weights of `ty` takes at once.
@@ -239,6 +240,23 @@ fn g16_wide_enabled() -> bool {
         .get_or_init(|| std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0"))
 }
 
+fn cmat_bf16_dispatch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("LILY_GLM53_CMAT_BF16").is_none_or(|v| v != "0")
+    })
+}
+
+fn cmat_q4_k_dispatch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LILY_CMAT_Q4K").is_none_or(|v| v != "0"))
+}
+
+fn cmat_q8_0_dispatch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LILY_CMAT_Q8_0").is_none_or(|v| v != "0"))
+}
+
 /// On Apple G13..G16 (`ctx.g16()`) or Linux matrix-unit GPUs for wide Q4_K and Q8_0,
 /// the `gemv_g16.comp` kernel of a type, row count, width and activation
 /// layout, plus `(rows_per_tg, threads_per_tg)`; `None` keeps `glm53_gemv`.
@@ -444,8 +462,25 @@ pub(crate) enum GemvMode {
     WideVerify,
 }
 
+/// Minimum rows per weight for routing F32-input BF16 projections in
+/// `gemv_dispatch` through `glm53_cmat_bf16_*`. Keeping this at 1024 preserves
+/// full F32 activation precision for narrow projections and MoE routers
+/// (e.g., GLM 5.3's 288-expert router, Qwen's 256/512-expert routers) while
+/// accelerating every wide dense/attention/FFN/LM-head BF16 projection.
+const CMAT_BF16_DISPATCH_MIN_ROWS: usize = 1024;
+const CMAT_Q4K_DISPATCH_MIN_ROWS: usize = 512;
+const CMAT_Q8_0_DISPATCH_MIN_ROWS: usize = 1024;
+const CMAT_WIDE_ROWS_THRESHOLD: usize = 16384;
+
+/// Ensures `cmat_quant` 32-bit `u16`-element weight indices stay within signed
+/// 32-bit range (`i32::MAX`, ~4.29 GiB per tensor; SPIR-V `OpAccessChain`
+/// treats 32-bit array indices as signed).
+fn cmat_quant_fits_u16(w: &QWeight) -> bool {
+    w.rows.checked_mul(w.row_bytes / 2).and_then(|v| i32::try_from(v).ok()).is_some()
+}
+
 impl GemvMode {
-    /// Maximum rows a single GEMV dispatch accepts for `w` under `self`.
+    /// Maximum activation rows a single dispatch handles for `w` under `self`.
     pub(crate) fn max_rows_for(self, ctx: &MetalContext, w: &QWeight) -> usize {
         if self == Self::WideVerify
             && cfg!(target_os = "linux")
@@ -455,10 +490,40 @@ impl GemvMode {
             && w.cols >= 1024
             && w.cols.is_multiple_of(32)
         {
-            GEMV_MAX_ROWS_VERIFY
-        } else {
-            gemv_max_rows(w.ty)
+            return GEMV_MAX_ROWS_VERIFY;
         }
+        if cfg!(target_os = "linux")
+            && ctx.matrix_units()
+            && ctx.max_workgroup_invocations() >= 128
+        {
+            if cmat_q4_k_dispatch_enabled()
+                && w.ty == GgmlType::Q4K
+                && w.cols.is_multiple_of(256)
+                && w.row_bytes == (w.cols / 256) * 144
+                && w.rows >= CMAT_Q4K_DISPATCH_MIN_ROWS
+                && cmat_quant_fits_u16(w)
+            {
+                return GEMV_MAX_ROWS_VERIFY;
+            }
+            if cmat_q8_0_dispatch_enabled()
+                && w.ty == GgmlType::Q8_0
+                && w.cols.is_multiple_of(32)
+                && w.row_bytes == (w.cols / 32) * 34
+                && w.rows >= CMAT_Q8_0_DISPATCH_MIN_ROWS
+                && cmat_quant_fits_u16(w)
+            {
+                return GEMV_MAX_ROWS_VERIFY;
+            }
+            if cmat_bf16_dispatch_enabled()
+                && w.ty == GgmlType::Bf16
+                && w.cols.is_multiple_of(64)
+                && w.row_bytes == w.cols * 2
+                && w.rows >= CMAT_BF16_DISPATCH_MIN_ROWS
+            {
+                return GEMV_MAX_ROWS_VERIFY;
+            }
+        }
+        gemv_max_rows(w.ty)
     }
 
     pub(crate) fn sets(
@@ -594,6 +659,344 @@ pub fn gemv_cmat_q4_0_sets(
     )
 }
 
+#[derive(Clone, Copy)]
+struct CmatKernel {
+    name: &'static str,
+    rows_per_wg: usize,
+    tg: usize,
+}
+
+fn cmat_quant_kernel(ty: GgmlType) -> Result<CmatKernel> {
+    // M5 Max measurements showed `n16_sk4` (16 rows/WG, SK=4, low GPRs) beats
+    // `n32_sg4` by +30-40% even at N=32768..151936 (268 GB/s Q4_K, 433 GB/s Q8_0),
+    // so all widths route through `n16_sk4`.
+    let (name, rows_per_wg, tg) = match ty {
+        GgmlType::Q4K => ("glm53_cmat_q4_k_n16_sk4", 16usize, 128usize),
+        GgmlType::Q8_0 => ("glm53_cmat_q8_0_n16_sk4", 16usize, 128usize),
+        _ => anyhow::bail!("no cmat_quant kernel for {ty:?}"),
+    };
+    Ok(CmatKernel { name, rows_per_wg, tg })
+}
+
+fn cmat_bf16_kernel(is_bf16: bool, rows: usize) -> CmatKernel {
+    let (name, rows_per_wg, tg) = if is_bf16 {
+        if rows >= CMAT_WIDE_ROWS_THRESHOLD {
+            ("glm53_cmat_bf16_bx_n32_sg4", 128usize, 128usize)
+        } else if rows >= 1024 {
+            ("glm53_cmat_bf16_bx_n16_sk4", 16usize, 128usize)
+        } else {
+            ("glm53_cmat_bf16_bx_n16_sk8", 16usize, 256usize)
+        }
+    } else if rows >= CMAT_WIDE_ROWS_THRESHOLD {
+        ("glm53_cmat_bf16_n32_sg4", 128usize, 128usize)
+    } else if rows >= 1024 {
+        ("glm53_cmat_bf16_n16_sk4", 16usize, 128usize)
+    } else {
+        ("glm53_cmat_bf16_n16_sk8", 16usize, 256usize)
+    };
+    CmatKernel { name, rows_per_wg, tg }
+}
+
+fn gemv_cmat_quant_group(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    kernel: CmatKernel,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    l: GemvLayout,
+) -> Result<()> {
+    let w0 = sets[0].0;
+    let xb = x.binding();
+    let mut bindings = [xb; 9];
+    let mut groups = 0usize;
+    for (s, &(w, y)) in sets.iter().enumerate() {
+        bindings[1 + s] = w.t.binding();
+        bindings[5 + s] = y.binding();
+        groups += w.rows.div_ceil(kernel.rows_per_wg);
+    }
+    let rows = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _)| w.rows));
+    let pipeline = ctx.pipeline(kernel.name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &bindings,
+        &[
+            &u32_bytes(w0.cols),
+            &u32_bytes(m),
+            &u32_bytes(w0.row_bytes),
+            &rows(0),
+            &rows(1),
+            &rows(2),
+            &rows(3),
+            &u32_bytes(l.x_row_stride),
+            &u32_bytes(l.y_row_stride),
+        ],
+        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (kernel.tg, 1, 1) },
+    )
+}
+
+fn gemv_cmat_quant_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    ty: GgmlType,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    l: GemvLayout,
+) -> Result<()> {
+    ensure!(ctx.matrix_units(), "cmat_quant requires matrix units");
+    ensure!(
+        ctx.max_workgroup_invocations() >= 128,
+        "cmat_quant requires max_workgroup_invocations >= 128"
+    );
+    ensure!((1..=4).contains(&sets.len()), "cmat_quant of {} sets", sets.len());
+    ensure!((1..=GEMV_MAX_ROWS_VERIFY).contains(&m), "cmat_quant of {m} rows");
+    check_f32(&[x])?;
+    let w0 = sets[0].0;
+    ensure!(
+        u32::try_from(w0.cols).is_ok()
+            && u32::try_from(w0.row_bytes).is_ok()
+            && u32::try_from(l.x_row_stride).is_ok()
+            && u32::try_from(l.y_row_stride).is_ok()
+            && sets.iter().all(|(w, _)| u32::try_from(w.rows).is_ok()),
+        "cmat_quant layout exceeds u32 kernel parameter range"
+    );
+    let (block_vals, block_bytes) = match ty {
+        GgmlType::Q4K => (256usize, 144usize),
+        GgmlType::Q8_0 => (32usize, 34usize),
+        _ => anyhow::bail!("cmat_quant unsupported type {ty:?}"),
+    };
+    ensure!(
+        w0.ty == ty
+            && w0.cols.is_multiple_of(block_vals)
+            && w0.row_bytes == (w0.cols / block_vals) * block_bytes,
+        "cmat_quant incompatible weight layout for {ty:?}: cols={}, row_bytes={}",
+        w0.cols,
+        w0.row_bytes
+    );
+    let max_rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
+    ensure!(
+        l.x_group >= max_rows
+            && l.x_row_stride >= w0.cols
+            && l.x_row_stride.is_multiple_of(4)
+            && m.checked_mul(l.x_row_stride / 4)
+                .and_then(|v| i32::try_from(v).ok())
+                .is_some(),
+        "cmat_quant unsupported activation layout"
+    );
+    ensure!(x.binding().1.is_multiple_of(4), "cmat_quant x must be 4-byte aligned");
+    let min_x = (m - 1)
+        .checked_mul(l.x_row_stride)
+        .and_then(|v| v.checked_add(w0.cols))
+        .ok_or_else(|| anyhow::anyhow!("cmat_quant input size overflow"))?;
+    ensure!(x.numel() >= min_x, "cmat_quant input of {} values", x.numel());
+    for &(w, y) in sets {
+        ensure!(
+            w.ty == ty && w.cols == w0.cols && w.row_bytes == w0.row_bytes,
+            "cmat_quant sets of different types or widths"
+        );
+        ensure!(
+            w.t.binding().1.is_multiple_of(4),
+            "cmat_quant weight must be 4-byte aligned"
+        );
+        ensure!(
+            cmat_quant_fits_u16(w),
+            "cmat_quant weight offset exceeds signed 32-bit u16-element range"
+        );
+        check_f32(&[y])?;
+        let stride = if l.y_row_stride == 0 { w.rows } else { l.y_row_stride };
+        ensure!(
+            l.y_row_stride == 0 || l.y_row_stride >= w.rows,
+            "cmat_quant y_row_stride {} < rows {}",
+            l.y_row_stride,
+            w.rows
+        );
+        let min_y = (m - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(w.rows))
+            .ok_or_else(|| anyhow::anyhow!("cmat_quant output size overflow"))?;
+        ensure!(y.numel() >= min_y, "cmat_quant output of {}", y.numel());
+    }
+    gemv_cmat_quant_group(ctx, pass, cmat_quant_kernel(ty)?, sets, x, m, l)
+}
+
+/// Direct-load cooperative-matrix `Q4_K` GEMV/small-batch GEMM for `m` in
+/// `1..=16`, `K % 256 == 0`, and `1..=4` `Q4_K` weight matrices sharing F32 `x`.
+/// Requires `ctx.matrix_units()`. Bit-exact across `m` in `1..=16`.
+pub fn gemv_cmat_q4_k_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+) -> Result<()> {
+    let max_rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
+    let cols = sets.first().map_or(0, |(w, _)| w.cols);
+    let l =
+        GemvLayout { x_group: max_rows.max(1), x_row_stride: cols, y_row_stride: 0 };
+    gemv_cmat_quant_sets(ctx, pass, GgmlType::Q4K, sets, x, m, l)
+}
+
+/// Direct-load cooperative-matrix `Q8_0` GEMV/small-batch GEMM for `m` in
+/// `1..=16`, `K % 32 == 0`, and `1..=4` `Q8_0` weight matrices sharing F32 `x`.
+/// Requires `ctx.matrix_units()`. Bit-exact across `m` in `1..=16`.
+pub fn gemv_cmat_q8_0_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+) -> Result<()> {
+    let max_rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
+    let cols = sets.first().map_or(0, |(w, _)| w.cols);
+    let l =
+        GemvLayout { x_group: max_rows.max(1), x_row_stride: cols, y_row_stride: 0 };
+    gemv_cmat_quant_sets(ctx, pass, GgmlType::Q8_0, sets, x, m, l)
+}
+
+type GemvSet<'a> = (&'a QWeight, &'a Tensor);
+
+struct CmatQuantSplit<'a> {
+    ty: GgmlType,
+    eligible: Vec<GemvSet<'a>>,
+    rest: Vec<GemvSet<'a>>,
+}
+
+/// Whether a single dense quantized projection `w` with contiguous F32 input
+/// `x` and `m` in `1..=GEMV_MAX_ROWS_VERIFY` can take the direct-load NAX
+/// `cmat_q4_k` / `cmat_q8_0` fast path (used by `ProjectionRows::project` for
+/// short prompts `m > gemv_limit && m <= 16` where `cmat_*_n16_sk4` is 2-3x
+/// faster than the 256x64 shared-memory `gemm_bx` tile).
+pub(crate) fn cmat_quant_takes(
+    ctx: &MetalContext,
+    w: &QWeight,
+    x: &Tensor,
+    m: usize,
+) -> bool {
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 128
+        || !(1..=GEMV_MAX_ROWS_VERIFY).contains(&m)
+        || x.dtype() != DType::F32
+        || !x.binding().1.is_multiple_of(4)
+        || !w.t.binding().1.is_multiple_of(4)
+        || !cmat_quant_fits_u16(w)
+        || u32::try_from(w.cols).is_err()
+        || u32::try_from(w.row_bytes).is_err()
+        || u32::try_from(w.rows).is_err()
+    {
+        return false;
+    }
+    let (block_vals, block_bytes, min_rows) = match w.ty {
+        GgmlType::Q4K if cmat_q4_k_dispatch_enabled() => {
+            (256usize, 144usize, CMAT_Q4K_DISPATCH_MIN_ROWS)
+        }
+        GgmlType::Q8_0 if cmat_q8_0_dispatch_enabled() => {
+            (32usize, 34usize, CMAT_Q8_0_DISPATCH_MIN_ROWS)
+        }
+        _ => return false,
+    };
+    w.rows >= min_rows
+        && w.cols.is_multiple_of(block_vals)
+        && w.row_bytes == (w.cols / block_vals) * block_bytes
+        && m.checked_mul(w.cols / 4).and_then(|v| i32::try_from(v).ok()).is_some()
+}
+
+fn cmat_quant_partition<'a>(
+    ctx: &MetalContext,
+    w0: &QWeight,
+    sets: &[GemvSet<'a>],
+    x: &Tensor,
+    m: usize,
+    l: GemvLayout,
+    max_rows: usize,
+) -> Option<CmatQuantSplit<'a>> {
+    // Only take NAX `cmat` inside `gemv_dispatch` for wide batches (`m = 9..=16`),
+    // where `cmat_*_n16_sk4` beats chunked scalar `r4` by 2.0-3.8x. Keeping
+    // `m = 1..=8` on exact F32 scalar `r4` preserves peak 342-597 GB/s decode
+    // and speculative-verify throughput plus bit-exact `m = 1..=8` invariance.
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 128
+        || !(GEMV_MAX_ROWS_WIDE + 1..=GEMV_MAX_ROWS_VERIFY).contains(&m)
+    {
+        return None;
+    }
+    let (ty, block_vals, block_bytes, min_rows) = match w0.ty {
+        GgmlType::Q4K if cmat_q4_k_dispatch_enabled() => {
+            (GgmlType::Q4K, 256usize, 144usize, CMAT_Q4K_DISPATCH_MIN_ROWS)
+        }
+        GgmlType::Q8_0 if cmat_q8_0_dispatch_enabled() => {
+            (GgmlType::Q8_0, 32usize, 34usize, CMAT_Q8_0_DISPATCH_MIN_ROWS)
+        }
+        _ => return None,
+    };
+    if !w0.cols.is_multiple_of(block_vals)
+        || w0.row_bytes != (w0.cols / block_vals) * block_bytes
+        || l.x_group < max_rows
+        || l.x_row_stride < w0.cols
+        || !l.x_row_stride.is_multiple_of(4)
+        || m.checked_mul(l.x_row_stride / 4)
+            .and_then(|v| i32::try_from(v).ok())
+            .is_none()
+        || !x.binding().1.is_multiple_of(4)
+        || !(l.y_row_stride == 0 || sets.iter().all(|(w, _)| l.y_row_stride >= w.rows))
+    {
+        return None;
+    }
+    let mut eligible = Vec::with_capacity(sets.len());
+    let mut rest = Vec::new();
+    for &(w, y) in sets {
+        if w.ty == ty
+            && w.rows >= min_rows
+            && w.cols == w0.cols
+            && w.row_bytes == w0.row_bytes
+            && w.t.binding().1.is_multiple_of(4)
+            && cmat_quant_fits_u16(w)
+        {
+            eligible.push((w, y));
+        } else {
+            rest.push((w, y));
+        }
+    }
+    if eligible.is_empty() {
+        return None;
+    }
+    Some(CmatQuantSplit { ty, eligible, rest })
+}
+
+fn dispatch_remaining_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    l: GemvLayout,
+    mode: GemvMode,
+) -> Result<()> {
+    let max_m = sets
+        .iter()
+        .map(|(w, _)| mode.max_rows_for(ctx, w))
+        .min()
+        .unwrap_or(GEMV_MAX_ROWS);
+    if m <= max_m {
+        return gemv_dispatch(ctx, pass, sets, x, m, l, mode);
+    }
+    let w0 = sets[0].0;
+    let max_rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
+    let x_groups = max_rows.div_ceil(l.x_group);
+    for (off, chunk) in row_chunks(m, max_m) {
+        let xv = x.view(
+            off * l.x_row_stride,
+            &[(chunk - 1) * l.x_row_stride + x_groups * w0.cols],
+        )?;
+        with_outputs(sets, off, chunk, l.y_row_stride, |group| {
+            gemv_dispatch(ctx, pass, group, &xv, chunk, l, mode)
+        })?;
+    }
+    Ok(())
+}
+
 /// Direct-load `MAT_K64` cooperative-matrix BF16 GEMV/small-batch GEMM for
 /// `m` in `1..=16`, `K % 64 == 0`, and `1..=8` BF16 weight matrices sharing F32 `x`.
 /// Requires `ctx.matrix_units()`. Bit-exact across `m` in `1..=16`.
@@ -611,9 +1014,62 @@ pub fn gemv_cmat_bf16_sets(
     gemv_cmat_bf16_sets_x3(ctx, pass, [x, x, x], &xsets, m)
 }
 
+fn gemv_cmat_bf16_sets_x3_with_kernel(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    xs: [&Tensor; 3],
+    sets: &[(&QWeight, &Tensor, u8)],
+    m: usize,
+    kernel: CmatKernel,
+) -> Result<()> {
+    let w0 = sets[0].0;
+    let mut groups = 0usize;
+    let mut x_mask = 0u32;
+    for (s, &(w, y, xi)) in sets.iter().enumerate() {
+        ensure!(xi < 3, "cmat_bf16 x_idx {xi} >= 3");
+        ensure!(
+            w.ty == GgmlType::Bf16 && w.cols == w0.cols && w.row_bytes == w0.row_bytes,
+            "cmat_bf16 sets of different types or widths"
+        );
+        check_f32(&[y])?;
+        ensure!(y.numel() >= m * w.rows, "cmat_bf16 output of {}", y.numel());
+        groups += w.rows.div_ceil(kernel.rows_per_wg);
+        x_mask |= u32::from(xi) << (2 * s);
+    }
+    let x0b = xs[0].binding();
+    let mut bindings = [x0b; 19];
+    bindings[1] = xs[1].binding();
+    bindings[2] = xs[2].binding();
+    for (s, &(w, y, _)) in sets.iter().enumerate() {
+        bindings[3 + s] = w.t.binding();
+        bindings[11 + s] = y.binding();
+    }
+    let rows = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _, _)| w.rows));
+    let pipeline = ctx.pipeline(kernel.name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &bindings,
+        &[
+            &u32_bytes(w0.cols),
+            &u32_bytes(m),
+            &x_mask.to_le_bytes(),
+            &rows(0),
+            &rows(1),
+            &rows(2),
+            &rows(3),
+            &rows(4),
+            &rows(5),
+            &rows(6),
+            &rows(7),
+        ],
+        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (kernel.tg, 1, 1) },
+    )
+}
+
 /// Multi-input variant of [`gemv_cmat_bf16_sets`]: up to 8 BF16 weight sets
 /// across up to 3 F32 input tensors `xs[0..3]` (each set picks `x_idx in 0..3`),
-/// all in ONE single GPU dispatch.
+/// partitioned by per-weight split-K tier so grouped vs single calls keep the
+/// exact same reduction order.
 pub fn gemv_cmat_bf16_sets_x3(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -665,66 +1121,49 @@ pub fn gemv_cmat_bf16_sets_x3(
             Grid::Threadgroups { groups: (w.rows, m, 1), threadgroup: (96, 1, 1) },
         );
     }
-    let (name, rows_per_wg, tg) = if is_bf16 {
-        if total_rows >= 32768 {
-            ("glm53_cmat_bf16_bx_n32_sg4", 128usize, 128usize)
-        } else if total_rows >= 4096 {
-            ("glm53_cmat_bf16_bx_n64_sk2", 64usize, 64usize)
-        } else if total_rows >= 1024 {
-            ("glm53_cmat_bf16_bx_n16_sk4", 16usize, 128usize)
+    let mut sk8 = Vec::new();
+    let mut sk4 = Vec::new();
+    let mut sg4 = Vec::new();
+    for &(w, y, xi) in sets {
+        if w.rows >= CMAT_WIDE_ROWS_THRESHOLD {
+            sg4.push((w, y, xi));
+        } else if w.rows >= 1024 {
+            sk4.push((w, y, xi));
         } else {
-            ("glm53_cmat_bf16_bx_n16_sk8", 16usize, 256usize)
+            sk8.push((w, y, xi));
         }
-    } else if total_rows >= 32768 {
-        ("glm53_cmat_bf16_n32_sg4", 128usize, 128usize)
-    } else if total_rows >= 4096 {
-        ("glm53_cmat_bf16_n64_sk2", 64usize, 64usize)
-    } else if total_rows >= 1024 {
-        ("glm53_cmat_bf16_n16_sk4", 16usize, 128usize)
-    } else {
-        ("glm53_cmat_bf16_n16_sk8", 16usize, 256usize)
-    };
-    let mut groups = 0usize;
-    let mut x_mask = 0u32;
-    for (s, &(w, y, xi)) in sets.iter().enumerate() {
-        ensure!(xi < 3, "cmat_bf16 x_idx {xi} >= 3");
-        ensure!(
-            w.ty == GgmlType::Bf16 && w.cols == w0.cols && w.row_bytes == w0.row_bytes,
-            "cmat_bf16 sets of different types or widths"
-        );
-        check_f32(&[y])?;
-        ensure!(y.numel() >= m * w.rows, "cmat_bf16 output of {}", y.numel());
-        groups += w.rows.div_ceil(rows_per_wg);
-        x_mask |= u32::from(xi) << (2 * s);
     }
-    let x0b = xs[0].binding();
-    let mut bindings = [x0b; 19];
-    bindings[1] = xs[1].binding();
-    bindings[2] = xs[2].binding();
-    for (s, &(w, y, _)) in sets.iter().enumerate() {
-        bindings[3 + s] = w.t.binding();
-        bindings[11 + s] = y.binding();
+    if !sk8.is_empty() {
+        gemv_cmat_bf16_sets_x3_with_kernel(
+            ctx,
+            pass,
+            xs,
+            &sk8,
+            m,
+            cmat_bf16_kernel(is_bf16, 0),
+        )?;
     }
-    let rows = |s: usize| u32_bytes(sets.get(s).map_or(0, |(w, _, _)| w.rows));
-    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
-    pass.dispatch_at(
-        &pipeline,
-        &bindings,
-        &[
-            &u32_bytes(w0.cols),
-            &u32_bytes(m),
-            &x_mask.to_le_bytes(),
-            &rows(0),
-            &rows(1),
-            &rows(2),
-            &rows(3),
-            &rows(4),
-            &rows(5),
-            &rows(6),
-            &rows(7),
-        ],
-        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (tg, 1, 1) },
-    )
+    if !sk4.is_empty() {
+        gemv_cmat_bf16_sets_x3_with_kernel(
+            ctx,
+            pass,
+            xs,
+            &sk4,
+            m,
+            cmat_bf16_kernel(is_bf16, 1024),
+        )?;
+    }
+    if !sg4.is_empty() {
+        gemv_cmat_bf16_sets_x3_with_kernel(
+            ctx,
+            pass,
+            xs,
+            &sg4,
+            m,
+            cmat_bf16_kernel(is_bf16, CMAT_WIDE_ROWS_THRESHOLD),
+        )?;
+    }
+    Ok(())
 }
 
 /// Multi-input scalar/vector BF16 GEMV (no matrix units required): up to 8
@@ -857,6 +1296,95 @@ fn gemv_dispatch(
     );
     let max_rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
     let total_rows: usize = sets.iter().map(|(w, _)| w.rows).sum();
+    // On Linux matrix-unit GPUs, route wide batches (`m = 9..=16`) of eligible
+    // Q4_K (>= 512 rows) and Q8_0 (>= 1024 rows) projections through direct-load
+    // cooperative-matrix `n16_sk4` kernels, while keeping `m = 1..=8` on exact
+    // F32 scalar `r4`. Partitioning eligible vs ineligible weights ensures every
+    // weight runs the exact same kernel and precision whether grouped or alone.
+    if let Some(CmatQuantSplit { ty, eligible, rest }) =
+        cmat_quant_partition(ctx, w0, sets, x, m, l, max_rows)
+    {
+        gemv_cmat_quant_sets(ctx, pass, ty, &eligible, x, m, l)?;
+        if !rest.is_empty() {
+            dispatch_remaining_sets(ctx, pass, &rest, x, m, l, mode)?;
+        }
+        return Ok(());
+    }
+    // On Linux matrix-unit GPUs, route contiguous wide BF16 projections
+    // (each weight >= 1024 rows) through the cooperative-matrix kernels across
+    // m = 1..=16. Partitioning eligible vs ineligible weights preserves full
+    // F32 precision for routers/narrow projections even when grouped with wide
+    // siblings, and keeps every weight's kernel identical whether grouped or
+    // projected alone.
+    if cfg!(target_os = "linux")
+        && ctx.matrix_units()
+        && ctx.max_workgroup_invocations() >= 128
+        && cmat_bf16_dispatch_enabled()
+        && w0.ty == GgmlType::Bf16
+        && w0.cols.is_multiple_of(64)
+        && w0.row_bytes == w0.cols * 2
+        && (1..=GEMV_MAX_ROWS_VERIFY).contains(&m)
+        && l.x_group >= max_rows
+        && l.x_row_stride == w0.cols
+        && (l.y_row_stride == 0 || (sets.len() == 1 && l.y_row_stride == w0.rows))
+        && x.binding().1.is_multiple_of(4)
+        && m.checked_mul(w0.cols / 4).and_then(|v| u32::try_from(v).ok()).is_some()
+    {
+        let mut narrow: Vec<(&QWeight, &Tensor, u8)> = Vec::with_capacity(sets.len());
+        let mut wide: Vec<(&QWeight, &Tensor, u8)> = Vec::with_capacity(sets.len());
+        let mut rest: Vec<(&QWeight, &Tensor)> = Vec::new();
+        for &(w, y) in sets {
+            if w.ty == GgmlType::Bf16
+                && w.rows >= CMAT_BF16_DISPATCH_MIN_ROWS
+                && w.cols == w0.cols
+                && w.row_bytes == w0.row_bytes
+                && w.t.binding().1.is_multiple_of(4)
+                && w.rows
+                    .checked_mul(w.cols / 8)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .is_some()
+            {
+                if w.rows >= CMAT_WIDE_ROWS_THRESHOLD {
+                    wide.push((w, y, 0));
+                } else {
+                    narrow.push((w, y, 0));
+                }
+            } else {
+                rest.push((w, y));
+            }
+        }
+        if !narrow.is_empty() || !wide.is_empty() {
+            ensure!(
+                x.numel() >= m * w0.cols,
+                "cmat_bf16 input of {} values",
+                x.numel()
+            );
+            if !narrow.is_empty() {
+                gemv_cmat_bf16_sets_x3_with_kernel(
+                    ctx,
+                    pass,
+                    [x, x, x],
+                    &narrow,
+                    m,
+                    cmat_bf16_kernel(false, 1024),
+                )?;
+            }
+            if !wide.is_empty() {
+                gemv_cmat_bf16_sets_x3_with_kernel(
+                    ctx,
+                    pass,
+                    [x, x, x],
+                    &wide,
+                    m,
+                    cmat_bf16_kernel(false, CMAT_WIDE_ROWS_THRESHOLD),
+                )?;
+            }
+            if !rest.is_empty() {
+                dispatch_remaining_sets(ctx, pass, &rest, x, m, l, mode)?;
+            }
+            return Ok(());
+        }
+    }
     // Per-row SK=3 narrow BF16 GEMV (96 threads, grid (N, M, 1)): keeps all
     // GPU cores busy on L2-resident narrow matrices (e.g. MoE routers N=128,
     // control projections N=64) without requiring matrix units.
@@ -891,6 +1419,25 @@ fn gemv_dispatch(
         && g16_gemv_name(ctx, w0.ty, w0.cols, 1, max_rows, l, mode).is_some()
     {
         for (off, chunk) in row_chunks(m, GEMV_MAX_ROWS) {
+            let x_groups = max_rows.div_ceil(l.x_group);
+            let xv = x.view(
+                off * l.x_row_stride,
+                &[(chunk - 1) * l.x_row_stride + x_groups * w0.cols],
+            )?;
+            with_outputs(sets, off, chunk, l.y_row_stride, |group| {
+                gemv_dispatch(ctx, pass, group, &xv, chunk, l, mode)
+            })?;
+        }
+        return Ok(());
+    }
+    // Non-standard layouts (e.g. unaligned stride/binding) can pass
+    // max_rows_for() = 16 yet miss both cmat_bf16 and g16_gemv_name; chunk
+    // them through the standard m <= gemv_max_rows(ty) path so they still
+    // run with the same reduction order as m = 1.
+    if m > gemv_max_rows(w0.ty)
+        && g16_gemv_name(ctx, w0.ty, w0.cols, m, max_rows, l, mode).is_none()
+    {
+        for (off, chunk) in row_chunks(m, gemv_max_rows(w0.ty)) {
             let x_groups = max_rows.div_ceil(l.x_group);
             let xv = x.view(
                 off * l.x_row_stride,

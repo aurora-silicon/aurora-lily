@@ -56,6 +56,50 @@ impl ProjectionRows {
                 Ok(())
             });
         }
+        // For short prompt / continuation batches (`gemv_limit < len <= 16`)
+        // on Linux matrix-unit GPUs, direct-load NAX `cmat_q4_k` / `cmat_q8_0`
+        // (`n16_sk4`, up to 4 compatible weights per dispatch) runs 2-3x faster
+        // than the 256x64 shared-memory `gemm_bx` tile with identical BF16 NAX
+        // precision.
+        if cfg!(target_os = "linux")
+            && ctx.matrix_units()
+            && self.len <= glm53::GEMV_MAX_ROWS_VERIFY
+        {
+            let mut cmat_sets: Vec<(&QWeight, &Tensor)> = Vec::new();
+            let mut rest: Vec<(&QWeight, &Tensor)> = Vec::new();
+            for &(w, y) in sets {
+                if glm53::cmat_quant_takes(ctx, w, x, self.len) {
+                    cmat_sets.push((w, y));
+                } else {
+                    rest.push((w, y));
+                }
+            }
+            if !cmat_sets.is_empty() {
+                compatible_groups(&cmat_sets, |group| {
+                    for chunk in group.chunks(4) {
+                        match chunk[0].0.ty {
+                            crate::gguf::GgmlType::Q4K => glm53::gemv_cmat_q4_k_sets(
+                                ctx, pass, chunk, x, self.len,
+                            )?,
+                            crate::gguf::GgmlType::Q8_0 => glm53::gemv_cmat_q8_0_sets(
+                                ctx, pass, chunk, x, self.len,
+                            )?,
+                            _ => unreachable!("cmat_quant_takes only accepts Q4K/Q8_0"),
+                        }
+                    }
+                    Ok(())
+                })?;
+                for &(w, y) in &rest {
+                    match bf16 {
+                        Some(b) if glm53::gemm_bx_takes(w) && ctx.matrix_units() => {
+                            glm53::gemm_bx(ctx, pass, w, b, y, self.len)?
+                        }
+                        _ => glm53::gemm(ctx, pass, w, x, y, self.len)?,
+                    }
+                }
+                return Ok(());
+            }
+        }
         for &(w, y) in sets {
             match bf16 {
                 Some(b) if glm53::gemm_bx_takes(w) && ctx.matrix_units() => {
@@ -134,10 +178,38 @@ impl GemvMode {
         m: usize,
     ) -> Result<()> {
         ensure!(!sets.is_empty(), "GEMV of 0 sets");
-        let limit = self.max_rows_for(ctx, sets[0].0);
-        gemv_chunks(sets, x, m, limit, |group, xv, _, rows| {
-            self.sets(ctx, pass, group, xv, rows)
-        })
+        let min_limit =
+            sets.iter().map(|(w, _)| self.max_rows_for(ctx, w)).min().unwrap_or(1);
+        let max_limit =
+            sets.iter().map(|(w, _)| self.max_rows_for(ctx, w)).max().unwrap_or(1);
+        if m <= min_limit || min_limit == max_limit {
+            return gemv_chunks(sets, x, m, min_limit, |group, xv, _, rows| {
+                self.sets(ctx, pass, group, xv, rows)
+            });
+        }
+        // Mixed row limits at `m > min_limit` (e.g. a narrow fallback weight
+        // grouped with a wide `cmat` weight at `m = 9..=16`): partition so
+        // each weight keeps the exact same kernel and precision as standalone.
+        let mut narrow = Vec::new();
+        let mut wide = Vec::new();
+        for &(w, y) in sets {
+            if self.max_rows_for(ctx, w) > min_limit {
+                wide.push((w, y));
+            } else {
+                narrow.push((w, y));
+            }
+        }
+        if !wide.is_empty() {
+            gemv_chunks(&wide, x, m, max_limit, |group, xv, _, rows| {
+                self.sets(ctx, pass, group, xv, rows)
+            })?;
+        }
+        if !narrow.is_empty() {
+            gemv_chunks(&narrow, x, m, min_limit, |group, xv, _, rows| {
+                self.sets(ctx, pass, group, xv, rows)
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -196,7 +268,7 @@ pub(crate) fn gemv_with_chunked(
     m: usize,
     l: GemvLayout,
 ) -> Result<()> {
-    let limit = glm53::gemv_max_rows(w.ty);
+    let limit = GemvMode::Standard.max_rows_for(ctx, w);
     if m <= limit {
         return glm53::gemv_with(ctx, pass, w, x, y, m, l);
     }
