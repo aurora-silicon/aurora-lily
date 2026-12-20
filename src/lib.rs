@@ -124,6 +124,7 @@ pub mod refops;
 pub mod safetensors;
 pub mod serve;
 pub mod sha256;
+pub mod spec;
 pub mod spec_control;
 pub mod stats;
 pub mod tensor;

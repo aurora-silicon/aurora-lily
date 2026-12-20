@@ -9,7 +9,8 @@ use crate::kernels::sample::{
     DraftDists, VerifyBarriers, VerifySampling, draft_params, draft_step,
     sample_draft_f32, sample_draft_prob_f32,
 };
-use crate::spec_control::{MAX_COPY, NARROW_COPY};
+use crate::spec::accept::RollbackState;
+use crate::spec::control::{MAX_COPY, NARROW_COPY, verified_prefix};
 use anyhow::Context;
 
 /// The checkpoint trains three chained predictions. ContextCopy can
@@ -443,7 +444,7 @@ impl Nano {
         g.pass.commit_wait()?;
         let (draws, done) =
             crate::generate::completed_verification(ctx, &spec.draws, rows)?;
-        let confirmed = crate::spec_control::verified_prefix(drafts, &draws)?.confirmed;
+        let confirmed = verified_prefix(drafts, &draws)?.confirmed;
         state.verified = Some(Verified {
             draws: draws.clone(),
             step,
@@ -466,8 +467,15 @@ impl Nano {
         let v = state.verified.take().context("no pending Nano verification")?;
         ensure!(accepted <= v.confirmed, "accepted an unverified Nano token");
         let spec = s.spec.as_ref().context("missing Nano MTP scratch")?;
-        let kept = crate::spec_control::kept_rows(accepted, v.draws.len())?;
-        let rollback = kept < v.draws.len();
+        let rb = RollbackState::from_step(
+            state.pos,
+            v.draws.len(),
+            v.step,
+            &v.draws,
+            accepted,
+        )?;
+        let kept = rb.kept;
+        let rollback = rb.rollback;
         state.pos -= v.draws.len() - kept;
         let draft_next = propose && v.next > 0 && state.pos + 1 < state.max_cap;
         if !rollback && !draft_next {
@@ -475,9 +483,7 @@ impl Nano {
         }
         let g = Graph { split: None, ctx, pass: ctx.begin()?, rows: 1 };
         if rollback {
-            if v.params.uses_penalties() {
-                s.sampler.uncount_rejected(&v.draws, kept);
-            }
+            rb.uncount_if_penalized(&v.params, &v.draws, &s.sampler);
             g.copy(
                 &spec.replay.view(accepted * RECURRENT, &[RECURRENT])?,
                 &state.recurrent.view(0, &[RECURRENT])?,
@@ -485,7 +491,7 @@ impl Nano {
             g.copy(&spec.hidden.view(accepted * 3072, &[3072])?, &state.previous()?)?;
         }
         if draft_next {
-            self.chain(g, state, s, v.draws[accepted], v.next, &v.params, v.step + kept)
+            self.chain(g, state, s, rb.bonus_token, v.next, &v.params, rb.next_step)
         } else {
             g.pass.commit_wait()?;
             Ok(Vec::new())

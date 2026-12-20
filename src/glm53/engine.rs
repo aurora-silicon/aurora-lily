@@ -699,9 +699,9 @@ impl crate::engine::Speculation for Glm53Model {
         from_copy: bool,
     ) {
         let verified = if state.last_verified_dflash2 {
-            crate::dflash2::DrafterKind::DFlash2
+            crate::spec::control::DrafterKind::DFlash2
         } else {
-            crate::dflash2::DrafterKind::Mtp
+            crate::spec::control::DrafterKind::Mtp
         };
         let pos = state.pos;
         if let Some(hybrid) = &mut state.hybrid {
@@ -838,11 +838,12 @@ impl crate::engine::Speculation for Glm53Model {
         // KDA keeps the state after row 0 aside: the rollback point if any
         // draft is rejected (partial acceptances replay rows 1..=accepted).
         let snap = (rows > 1).then_some(0);
-        let mtp_match = !drafts.is_empty()
-            && drafts.len() <= state.last_mtp_drafts.len()
-            && drafts == &state.last_mtp_drafts[..drafts.len()];
-        let copy_match = !drafts.is_empty() && drafts == scratch.copy_drafts.as_slice();
-        let use_spec = !params.is_greedy() && (mtp_match || copy_match);
+        let use_spec = crate::spec::accept::use_spec_sampling(
+            !params.is_greedy(),
+            drafts,
+            &state.last_mtp_drafts,
+            &scratch.copy_drafts,
+        );
         scratch.copy_drafts.clear();
         let sc: &Scratch = scratch;
         let df_aux = sc.dflash2.as_ref().map(|dsc| (&dsc.aux_verify, 0usize, rows));
@@ -909,13 +910,16 @@ impl crate::engine::Speculation for Glm53Model {
             .spec
             .take()
             .ok_or_else(|| anyhow::anyhow!("no verify pass pending"))?;
-        let kept = crate::spec_control::kept_rows(accepted, rows)?;
-        state.pos = pos0 + kept;
+        let rb = crate::spec::accept::RollbackState::from_step(
+            pos0, rows, step0, &draws, accepted,
+        )?;
+        let kept = rb.kept;
+        state.pos = rb.new_pos;
         state.last_verified_dflash2 = verified_dflash2;
         state.last_mtp_drafts.clear();
         scratch.copy_drafts.clear();
-        let rollback = kept < rows;
-        let need_kda_replay = rollback && accepted > 0;
+        let rollback = rb.rollback;
+        let need_kda_replay = rb.need_replay;
         if rollback {
             // Back to the KDA state after row 0; any accepted drafts past row
             // 0 are replayed in the single pass below.
@@ -924,9 +928,7 @@ impl crate::engine::Speculation for Glm53Model {
                 state.restore_dsa_tails(scratch, pos0, state.pos);
             }
         }
-        if params.uses_penalties() {
-            scratch.sampler().uncount_rejected(&draws, kept);
-        }
+        rb.uncount_if_penalized(&params, &draws, scratch.sampler());
         let limit = if propose { next_drafts.min(self.max_drafts()) } else { 0 };
         let use_df2 = state.use_dflash2();
         state.last_draft_dflash2 = use_df2;
@@ -1091,7 +1093,7 @@ impl LanguageModel for Glm53Model {
                 df.config.uses_hc_mean_capture(),
                 "glm53 --dflash2 supports only bidirectional (is_causal=false) HC-mean checkpoints"
             );
-            let hybrid = crate::dflash2::dflash2_hybrid_env();
+            let hybrid = crate::spec::control::dflash2_hybrid_env();
             let hybrid_note = if hybrid { ", hybrid MTP fallback enabled" } else { "" };
             eprintln!(
                 "glm53 dflash2: loaded {} layers (block_size={}, window={}, {}, {:.1} MiB{hybrid_note}) from {}",

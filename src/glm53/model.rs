@@ -293,7 +293,8 @@ impl Glm53Model {
             mtp: false,
             draft_depth: 0,
             draft_min_prob: 0.0,
-            draft_gate: cfg!(target_os = "linux") && crate::dflash2::draft_gate_env(),
+            draft_gate: cfg!(target_os = "linux")
+                && crate::spec::control::draft_gate_env(),
         })
     }
 
@@ -356,9 +357,9 @@ impl Glm53Model {
         st.max_capacity = max_capacity;
         if let Some(df) = &self.dflash2 {
             st.dflash2 = Some(crate::dflash2::DFlash2State::new(ctx, &df.config)?);
-            st.hybrid = self
-                .mtp
-                .then(|| crate::dflash2::HybridDrafter::new(df.config.sliding_window));
+            st.hybrid = self.mtp.then(|| {
+                crate::spec::control::HybridDrafter::new(df.config.sliding_window)
+            });
             st.last_draft_dflash2 = true;
             st.last_verified_dflash2 = true;
         }
@@ -493,7 +494,7 @@ pub struct Glm53State {
     /// Optional per-session DFlash2 sliding KV ring state.
     pub(crate) dflash2: Option<crate::dflash2::DFlash2State>,
     /// Reactive DFlash2 <-> built-in MTP drafter switcher when both are loaded.
-    pub(crate) hybrid: Option<crate::dflash2::HybridDrafter>,
+    pub(crate) hybrid: Option<crate::spec::control::HybridDrafter>,
     /// Whether the most recently queued proposals came from DFlash2.
     pub(crate) last_draft_dflash2: bool,
     /// Whether the most recently verified proposals came from DFlash2.
@@ -507,7 +508,7 @@ impl Glm53State {
         }
         self.hybrid
             .as_ref()
-            .is_none_or(|h| h.active() == crate::dflash2::DrafterKind::DFlash2)
+            .is_none_or(|h| h.active() == crate::spec::control::DrafterKind::DFlash2)
     }
 
     pub fn new(ctx: &MetalContext, cfg: &Config, capacity: usize) -> Result<Self> {

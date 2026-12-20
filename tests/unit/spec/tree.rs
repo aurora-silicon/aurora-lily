@@ -1,0 +1,215 @@
+use super::*;
+
+#[test]
+fn verify_tree_from_tokens_parents_computes_depths_and_ancestor_masks() {
+    // Tree:
+    //   0 (tok=10, root)
+    //   ├── 1 (tok=20)
+    //   │   └── 3 (tok=40)
+    //   └── 2 (tok=30)
+    //       └── 4 (tok=50)
+    let tree =
+        VerifyTree::from_tokens_parents(vec![10, 20, 30, 40, 50], vec![0, 0, 0, 1, 2])
+            .unwrap();
+    assert_eq!(tree.len(), 5);
+    assert_eq!(tree.max_depth(), 2);
+    assert_eq!(tree.depths(), vec![0, 1, 1, 2, 2]);
+    assert_eq!(
+        tree.ancestor_masks(),
+        vec![
+            0b00001, // 0
+            0b00011, // 0, 1
+            0b00101, // 0, 2
+            0b01011, // 0, 1, 3
+            0b10101, // 0, 2, 4
+        ]
+    );
+    assert!(tree.is_ancestor(0, 3));
+    assert!(tree.is_ancestor(1, 3));
+    assert!(!tree.is_ancestor(2, 3));
+    assert!(!tree.is_ancestor(1, 4));
+    assert_eq!(tree.primary_chain(), vec![20, 40]);
+    assert_eq!(tree.path_to_root(4).unwrap(), vec![0, 2, 4]);
+    assert!(tree.validate_for_verify(10, 100, 105));
+    assert!(!tree.validate_for_verify(99, 100, 105));
+    assert!(!tree.validate_for_verify(10, 101, 105));
+}
+
+#[test]
+fn verify_tree_rejects_invalid_preorder_or_oversized_inputs() {
+    assert!(VerifyTree::from_tokens_parents(vec![], vec![]).is_err());
+    assert!(VerifyTree::from_tokens_parents(vec![1, 2], vec![0]).is_err());
+    assert!(VerifyTree::from_tokens_parents(vec![1, 2, 3], vec![0, 2, 0]).is_err());
+    let too_many = MAX_TREE_NODES + 1;
+    assert!(
+        VerifyTree::from_tokens_parents(vec![1; too_many], vec![0; too_many]).is_err()
+    );
+}
+
+#[test]
+fn greedy_tree_accept_walks_secondary_branch_and_flags_compaction() {
+    let tree =
+        VerifyTree::from_tokens_parents(vec![10, 20, 30, 40, 50], vec![0, 0, 0, 1, 2])
+            .unwrap();
+    // Root predicts 30 (node 2), node 2 predicts 50 (node 4), node 4 predicts bonus 99.
+    let draws = [30, 777, 50, 888, 99];
+    let acc = accept_greedy_tree(&tree, &draws).unwrap();
+    assert_eq!(acc.path_nodes, vec![0, 2, 4]);
+    assert_eq!(acc.out_tokens, vec![30, 50, 99]);
+    assert_eq!(acc.confirmed, 2);
+    assert_eq!(acc.bonus, 99);
+    assert!(acc.needs_compact());
+
+    // Primary chain [0, 1, 3] is not contiguous at 0..3 either (node 3 is at slot 3).
+    let acc_primary = accept_greedy_tree(&tree, &[20, 40, 0, 77, 0]).unwrap();
+    assert_eq!(acc_primary.path_nodes, vec![0, 1, 3]);
+    assert!(acc_primary.needs_compact());
+
+    // Root rejects immediately -> path [0] needs no compaction.
+    let acc_none = accept_greedy_tree(&tree, &[123, 0, 0, 0, 0]).unwrap();
+    assert_eq!(acc_none.path_nodes, vec![0]);
+    assert_eq!(acc_none.confirmed, 0);
+    assert_eq!(acc_none.bonus, 123);
+    assert!(!acc_none.needs_compact());
+}
+
+#[test]
+fn sampled_tree_accept_preserves_exact_target_distribution() {
+    // Root 0 with two sibling branches: child 1 (tok=1) with q=0.5, child 2 (tok=2) with q=0.3.
+    // Target distribution at root: p(1)=0.3, p(2)=0.5, p(3)=0.2.
+    // Exact SpecInfer probabilities of emitted first token:
+    //   - accept child 1: min(1, 0.3 / 0.5) = 0.6 -> P(emit 1) = 0.5 * 0.6 = 0.3
+    //     Wait: with deterministic sequential acceptance:
+    //     P(accept child 1) = min(1, p(1)/q(1)) = 0.6
+    //     If rejected (prob 0.4), residual p_rem = {1: 0, 2: 0.5, 3: 0.2}
+    //     P(accept child 2 | rej 1) = min(1, 0.5 / 0.3) = 1.0!
+    let tree = VerifyTree::from_tokens_parents(vec![99, 1, 2], vec![0, 0, 0]).unwrap();
+    let target = |node: usize| -> Vec<(u32, f32)> {
+        match node {
+            0 => vec![(1, 0.3), (2, 0.5), (3, 0.2)],
+            1 => vec![(10, 1.0)],
+            2 => vec![(20, 1.0)],
+            _ => vec![(0, 1.0)],
+        }
+    };
+    let q_prob = |child: usize| if child == 1 { 0.5 } else { 0.3 };
+
+    // Case 1: u=0.59 < 0.6 accepts child 1, then draws bonus 10 from leaf 1.
+    let acc1 = accept_sampled_tree(
+        &tree,
+        target,
+        q_prob,
+        |_cur, child| if child == 1 { 0.59 } else { 0.0 },
+        |_cur, norm| norm[0].0,
+    )
+    .unwrap();
+    assert_eq!(acc1.path_nodes, vec![0, 1]);
+    assert_eq!(acc1.out_tokens, vec![1, 10]);
+
+    // Case 2: u=0.61 rejects child 1, then u=0.99 < 1.0 accepts child 2, bonus 20.
+    let acc2 = accept_sampled_tree(
+        &tree,
+        target,
+        q_prob,
+        |_cur, child| if child == 1 { 0.61 } else { 0.99 },
+        |_cur, norm| norm[0].0,
+    )
+    .unwrap();
+    assert_eq!(acc2.path_nodes, vec![0, 2]);
+    assert_eq!(acc2.out_tokens, vec![2, 20]);
+
+    // Case 3: when target puts zero mass on both drafted children, residual
+    // keeps token 3 with probability 1.0.
+    let acc3 = accept_sampled_tree(
+        &tree,
+        |node| {
+            if node == 0 { vec![(1, 0.0), (2, 0.0), (3, 1.0)] } else { vec![(0, 1.0)] }
+        },
+        q_prob,
+        |_cur, _child| 0.0,
+        |_cur, norm| {
+            let &(tok, p) = norm.iter().find(|&&(t, _)| t == 3).unwrap();
+            assert!((p - 1.0).abs() < 1e-6);
+            tok
+        },
+    )
+    .unwrap();
+    assert_eq!(acc3.path_nodes, vec![0]);
+    assert_eq!(acc3.out_tokens, vec![3]);
+}
+
+#[test]
+fn markov_edge_score_and_tree_builder_match_bilinear_formula() {
+    // 2-dim codebooks, vocab 4, rank 2.
+    let pred_cb = [
+        1.0, 0.0, // tok 0
+        0.0, 1.0, // tok 1
+        1.0, 1.0, // tok 2
+        0.0, 0.0, // tok 3
+    ];
+    let succ_cb = [
+        0.0, 0.0, // tok 0
+        1.0, 0.0, // tok 1
+        0.0, 3.0, // tok 2
+        2.0, 0.0, // tok 3
+    ];
+    let hidden_proj = [1.0, 1.0, 1.0, 1.0];
+    let scorer = MarkovScorer {
+        hidden_proj: &hidden_proj,
+        pred_cb: &pred_cb,
+        succ_cb: &succ_cb,
+        vocab_size: 4,
+        rank: 2,
+        output_mult: 1.0,
+        softcap: 0.0,
+        softcap_after: false,
+    };
+    // From parent tok 1 (pred=[0, 1]), transition favors tok 2 (tr=3.0) over tok 1 (tr=0.0).
+    let s1 =
+        markov_edge_score(0.5, &[0.0, 1.0], &[1.0, 1.0], &[1.0, 0.0], 1.0, 0.0, false);
+    let s2 =
+        markov_edge_score(0.5, &[0.0, 1.0], &[1.0, 1.0], &[0.0, 3.0], 1.0, 0.0, false);
+    assert!((s1 - 0.5).abs() < 1e-6);
+    assert!((s2 - 3.5).abs() < 1e-6);
+
+    let cands = vec![vec![(1, 0.5), (2, 0.5)], vec![(1, 0.5), (2, 0.5)]];
+    let tree = build_tree_from_candidates(
+        1,
+        &cands,
+        Some(&scorer),
+        TreeBuildConfig { budget: 4, max_depth: 2, min_logp: -10.0 },
+    );
+    assert_eq!(tree.len(), 4);
+    assert_eq!(tree.rows[0].token, 1);
+    // First expanded child must be token 2 due to the +3.0 Markov bonus.
+    assert_eq!(tree.rows[1].token, 2);
+    assert_eq!(tree.rows[1].parent, Some(0));
+    assert_eq!(tree.rows[1].depth, 1);
+    // Verify preorder invariant and ancestor masks on every node.
+    for (i, r) in tree.rows.iter().enumerate().skip(1) {
+        let p = r.parent.unwrap() as usize;
+        assert!(p < i);
+        assert_eq!(r.ancestor_mask, tree.rows[p].ancestor_mask | (1u32 << i));
+    }
+}
+
+#[test]
+fn verify_budget_matches_glimmer_schedule_and_records_step_costs() {
+    let mut b = VerifyBudget::new(16);
+    assert_eq!(b.budget_for(1024, 100), 16);
+    assert_eq!(b.budget_for(100_000, 100), 12);
+    assert_eq!(b.budget_for(250_000, 100), 8);
+    assert_eq!(b.budget_for(500_000, 100), 6);
+    assert_eq!(b.budget_for(1024, 3), 4);
+    assert_eq!(b.depth_for(16, 100, 15), 12);
+    assert_eq!(b.depth_for(4, 100, 15), 3);
+    assert!((b.min_logp_for(1024) - 0.005f32.ln()).abs() < 1e-6);
+    assert!((b.min_logp_for(100_000) - 0.02f32.ln()).abs() < 1e-6);
+
+    b.observe(8, 4, 10_000, 14.0);
+    b.observe(8, 2, 10_000, 16.0);
+    assert!(b.costs.measured(8).is_some());
+    assert!(b.costs.estimate_ms(16, 10_000) > b.costs.estimate_ms(8, 10_000));
+    let y = b.mean_yield().unwrap();
+    assert!(y > 0.0 && y < 1.0);
+}
