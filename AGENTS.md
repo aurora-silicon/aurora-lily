@@ -20,7 +20,7 @@ top of this file.
 ### Layout
 
 - `src/main.rs`: the `lily` server CLI (clap). `src/lib.rs` lists the modules
-  and gates every GPU module on `target_os = "macos"`.
+  and mounts `src/vulkan.rs` as `crate::metal`.
 - `src/serve.rs` and `src/serve/`: the server. One engine thread owns the GPU
   and the model; HTTP threads parse requests and hand them over. The session
   cache (`session`, GPU tier) spills to the disk tier (`disk`); `batch` is
@@ -30,7 +30,7 @@ top of this file.
   decoding, `ngram` the paged n-gram table, `vision*` the vision tower,
   `expert_*` the expert cache for machines that cannot hold all experts.
 - `src/kernels.rs`, `src/kernels/`: Rust dispatch. The shaders are
-  `src/kernels/metal/*.metal`, compiled from MSL at runtime.
+  `src/kernels/vulkan/*.comp`, compiled from GLSL to SPIR-V by `build.rs` with `glslc`.
 - `src/bin/`: `lily-bench` (engine benchmark without the server), `lily-probe`
   (logits for parity checks), and smaller tools (`lily-experts`,
   `lily-cache-replay`, `lily-trace-routing`, ...).
@@ -39,7 +39,7 @@ top of this file.
   module's tests there, not inline. `tests/support/cpu_ref.rs` holds the f32
   CPU references every kernel is checked against.
 - `tools/`: Python and shell around the port (`convert/`, `reference/`,
-  `bench/`, `e2e/`, `service/`); `tools/README.md` documents each.
+  `bench/`, `e2e/`); `tools/README.md` documents each.
 - `docs/`: only a few files are tracked (`architecture.md`, `server.md`,
   `performance.md`, `low-ram-experts.md`, `dashboard.md`, the checkpoint
   format). Dated
@@ -52,7 +52,7 @@ top of this file.
 cargo build --release --locked
 cargo fmt
 cargo clippy --release --locked --all-targets --all-features -- -D warnings
-cargo test --locked                  # needs a Metal device, no checkpoint
+cargo test --locked                  # needs a Vulkan device, no checkpoint
 ```
 
 - Checkpoint tests are `#[ignore = "requires LILY_MODEL_DIR_FLASH"]`; run them
@@ -73,17 +73,11 @@ claims from an interleaved A/B with repeats.
 ### The machine
 
 - **One instance.** Everything that loads the weights (the server,
-  `lily-bench`, `lily-probe`, checkpoint tests) takes the machine-wide
-  `/Users/Shared/lily-instance.lock` and exits 75 while another process, of
-  any user, holds it.
-  Two full models at once panicked this machine (2026-09-12); never work
-  around the lock.
-- **The background service** is the launchd agent `com.lily.server`, managed
-  only with `tools/service/lily-service.sh`
-  (`status|stop|start|restart|install|logs`). Log:
-  `~/Library/Logs/lily/server.log`. Do not stop it, restart it or reinstall it
-  without the owner's go: it may be serving a session. A dev run or benchmark
-  needs it stopped first and started again afterwards.
+  `lily-bench`, `lily-probe`, checkpoint tests) takes the per-account lock
+  `~/.cache/lily/instance.<host>.lock` (or `/dev/shm/lily-<uid>/instance.lock`
+  for an account without a home) and exits 75 while another process of the same
+  account holds it. Two full models at once panicked a 128 GB machine
+  (2026-09-12); never work around the lock.
 - **Checkpoints** are in `/Users/fabio/projects/personal/local-llms/models/`:
   `Qwen3.8-Flash-Next-lily-q4-xl` (the service's), `-lily-q4`, and
   `-lily-q4-l4` (4 layers, for tests). The README's `~/models/...` paths are

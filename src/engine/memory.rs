@@ -4,30 +4,9 @@ use super::{LanguageModel, scheduling::Schedule};
 use crate::kernels::attention::KvFormat;
 use crate::metal::MetalContext;
 
-/// Physical memory of this machine in bytes (`hw.memsize`).
-#[cfg(target_os = "macos")]
-pub(crate) fn physical_memory() -> Option<u64> {
-    let mut size: u64 = 0;
-    let mut len = std::mem::size_of::<u64>();
-    let name = c"hw.memsize";
-    // SAFETY: sysctlbyname writes at most `len` bytes into `size`.
-    let rc = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            (&mut size as *mut u64).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    (rc == 0 && len == std::mem::size_of::<u64>()).then_some(size)
-}
-
 /// Physical memory of this machine in bytes: the physical pages times the
 /// page size, the RAM the kernel manages (`MemTotal` in `/proc/meminfo`,
-/// which leaves out what the firmware and the kernel image reserved, a few
-/// hundred MB below the installed size that `hw.memsize` reports on macOS).
-#[cfg(target_os = "linux")]
+/// which leaves out what the firmware and the kernel image reserved).
 pub(crate) fn physical_memory() -> Option<u64> {
     // SAFETY: sysconf has no preconditions.
     let (pages, page) = unsafe {
@@ -39,9 +18,7 @@ pub(crate) fn physical_memory() -> Option<u64> {
 
 /// Currently available memory on Linux (`MemAvailable` in `/proc/meminfo`), in
 /// bytes: what the kernel can give a new process without swapping or killing
-/// live desktop apps (compositors, browsers, editors). `None` on macOS, where
-/// unified-memory pressure is handled through `working_set` and `hw.memsize`.
-#[cfg(target_os = "linux")]
+/// live desktop apps (compositors, browsers, editors).
 pub(crate) fn available_memory() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     for line in text.lines() {
@@ -50,11 +27,6 @@ pub(crate) fn available_memory() -> Option<u64> {
             return kb.checked_mul(1024).filter(|&b| b > 0);
         }
     }
-    None
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn available_memory() -> Option<u64> {
     None
 }
 
@@ -227,11 +199,6 @@ pub(crate) fn aurora_gpu_budget(ctx: &MetalContext) -> Option<u64> {
     None
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn aurora_gpu_budget(_ctx: &MetalContext) -> Option<u64> {
-    None
-}
-
 /// What the plan keeps free of `ram` for the OS, other apps and the page
 /// cache that streams the experts: 12 GB, or a sixth of memory.
 pub(crate) fn memory_reserve(ram: u64) -> u64 {
@@ -298,14 +265,12 @@ pub(crate) fn auto_gguf_memory_limit(
 /// for driver-internal allocations (pipelines, command/descriptor pools, page
 /// alignment) that count against the kernel's per-client GPU limit but not
 /// `ctx.current_allocated()`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const GPU_WORKING_SET_HEADROOM: u64 = 512 << 20;
 
 /// Caps a `--memory-limit-gb` byte target to what the GPU heap can actually
 /// allocate (`working_set - GPU_WORKING_SET_HEADROOM`) when the driver exposes
 /// a hard heap limit smaller than the request (for example Linux `drm/asahi`
 /// at its default 50% `gpu_mem_limit_pct`).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn cap_limit_to_working_set(limit: u64, working_set: u64) -> u64 {
     let ceiling = working_set.saturating_sub(GPU_WORKING_SET_HEADROOM);
     if ceiling > 0 && limit > ceiling { ceiling } else { limit }

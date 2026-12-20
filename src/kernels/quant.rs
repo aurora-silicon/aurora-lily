@@ -11,7 +11,7 @@ use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 use crate::weights::{QuantMode, QuantWeights};
 
-const SOURCE: &str = include_str!("metal/quant.metal");
+const SOURCE: &str = "";
 
 /// Rows each thread of the Q4 gather GEMV accumulates.
 #[cfg(not(target_os = "linux"))]

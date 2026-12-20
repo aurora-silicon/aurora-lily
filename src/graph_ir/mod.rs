@@ -16,9 +16,7 @@ pub mod spec;
 pub mod validate;
 pub mod wire;
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod engine;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod runner;
 
 pub use inspect::{
@@ -37,9 +35,7 @@ pub use wire::{
     auto_wire, auto_wire_with_options,
 };
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use engine::{ARCH, GraphModel, GraphScratch, GraphSnapshot, GraphState};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use runner::{GraphRunner, SmokeReport};
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use crate::kernels::u32_bytes;
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 
-const SOURCE: &str = include_str!("metal/elementwise.metal");
+const SOURCE: &str = "";
 
 fn binary_op(
     ctx: &MetalContext,

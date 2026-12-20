@@ -9,7 +9,7 @@ use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
 use crate::weights::QuantWeights;
 
-const SOURCE: &str = include_str!("metal/ple.metal");
+const SOURCE: &str = "";
 const TG: usize = 256;
 /// Largest conv context `(kernel - 1) * dilation` the register window holds.
 pub const PLE_MAX_CONTEXT: usize = 16;

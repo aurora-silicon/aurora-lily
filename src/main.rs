@@ -17,16 +17,8 @@ use lily::serve::{ApiKey, SamplingOverrides, ServeOptions, parse_duration_secs};
 /// twice that, unmeasured.
 const DEFAULT_THINKING_BUDGET: &str = "low=8000,medium=8000,xhigh=16000";
 
-/// The `--help` epilogue, naming the platform's instance lock
+/// The `--help` epilogue, naming the instance lock
 /// (`lily::instance::default_path`).
-#[cfg(target_os = "macos")]
-const AFTER_HELP: &str = "Only one lily instance runs at a time: a server, lily-bench, lily-probe, or \
-                  `lily wire --verify-gpu` started while another one, of any user, holds \
-                  /Users/Shared/lily-instance.lock refuses to start and exits with status 75 \
-                  (EX_TEMPFAIL). Stop the background service first with \
-                  tools/service/lily-service.sh stop. Run `lily wire --help` to inspect and \
-                  self-wire an arbitrary safetensors checkpoint into lily-graph.json.";
-#[cfg(target_os = "linux")]
 const AFTER_HELP: &str = "Only one lily instance per account runs at a time: a server, lily-bench, \
                   lily-probe, or `lily wire --verify-gpu` started while another one of the same \
                   account holds its instance lock (~/.cache/lily/instance.<host>.lock, the home \
@@ -114,11 +106,7 @@ struct Cli {
     /// Directory for the disk tier of the session cache (sessions evicted
     /// from GPU memory are written here and read back when a prompt shares
     /// their prefix).
-    #[cfg_attr(target_os = "macos", doc = "Default: ~/Library/Caches/lily/sessions.")]
-    #[cfg_attr(
-        target_os = "linux",
-        doc = "Default: $XDG_CACHE_HOME/lily/sessions (~/.cache/lily/sessions)."
-    )]
+    /// Default: $XDG_CACHE_HOME/lily/sessions (~/.cache/lily/sessions).
     #[arg(long)]
     disk_cache_dir: Option<PathBuf>,
 
@@ -190,29 +178,15 @@ struct Cli {
     /// (counts, durations, rates; never text or tokens), machine load and
     /// cache tiers per minute. `off` records nothing and the dashboard shows
     /// no history.
-    #[cfg_attr(
-        target_os = "macos",
-        doc = "Default: ~/Library/Application Support/lily/lily.sqlite."
-    )]
-    #[cfg_attr(
-        target_os = "linux",
-        doc = "Default: $XDG_STATE_HOME/lily/lily.sqlite (~/.local/state/lily/lily.sqlite)."
-    )]
+    /// Default: $XDG_STATE_HOME/lily/lily.sqlite (~/.local/state/lily/lily.sqlite).
     #[arg(long, value_name = "PATH|off")]
     stats_db: Option<String>,
 
     /// The dashboard's machine figures: system, CPU, GPU and ANE power, the
-    /// GPU's activity and frequency and the temperatures, sampled by a thread
-    /// of its own (IOReport and the SMC through the `macmon` crate, no root
-    /// needed) every 2 s while the engine is busy or the dashboard is open
-    /// and every 30 s otherwise, and kept in the history. `off` starts no
-    /// sampler and the dashboard shows none of them. A sampler that cannot
-    /// start, or fails later, logs once and stops; serving is unaffected.
-    #[cfg_attr(
-        target_os = "linux",
-        doc = "On Linux there is no source for these figures: the sampler logs that once and \
-               stops, and the dashboard shows them as unknown."
-    )]
+    /// GPU's activity and frequency and the temperatures. `off` starts no
+    /// sampler and the dashboard shows none of them. Currently there is no
+    /// Linux source for these figures: the sampler logs that once and stops,
+    /// and the dashboard shows them as unknown.
     #[arg(long, default_value = "on", value_name = "on|off")]
     machine_stats: lily::serve::machine::MachineStats,
 
@@ -483,24 +457,11 @@ fn parse_bytes(text: &str) -> Result<usize> {
     Ok((value * scale) as usize)
 }
 
-/// The disk tier's default directory, under the account's home
-/// (`lily::instance::home_dir`): without `HOME` it used to be
-/// relative to the working directory, so a server started that way spilled
-/// its sessions there.
-#[cfg(target_os = "macos")]
-fn default_disk_cache_dir() -> Result<PathBuf> {
-    Ok(lily::instance::home_dir()?
-        .join("Library")
-        .join("Caches")
-        .join("lily")
-        .join("sessions"))
-}
-
-/// Linux: `$XDG_CACHE_HOME/lily/sessions`, or `.cache/lily/sessions` under
-/// the account's home (`lily::instance::home_dir`, for the reason above)
-/// when `XDG_CACHE_HOME` is unset or relative (the XDG base directory
-/// specification says to ignore a relative one).
-#[cfg(target_os = "linux")]
+/// The disk tier's default directory: `$XDG_CACHE_HOME/lily/sessions`, or
+/// `.cache/lily/sessions` under the account's home (`lily::instance::home_dir`,
+/// so without `HOME` it never falls back to the working directory) when
+/// `XDG_CACHE_HOME` is unset or relative (the XDG base directory specification
+/// says to ignore a relative one).
 fn default_disk_cache_dir() -> Result<PathBuf> {
     let cache = match std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from) {
         Some(dir) if dir.is_absolute() => dir,
@@ -628,26 +589,21 @@ fn run_wire(args: Vec<std::ffi::OsString>) -> Result<()> {
         outcome.output_path.display()
     );
     if cli.verify_gpu {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            lily::instance::acquire()?;
-            #[allow(clippy::arc_with_non_send_sync)]
-            let ctx = std::sync::Arc::new(lily::metal::MetalContext::new()?);
-            let ckpt = lily::safetensors::Checkpoint::open(&cli.model_dir)?;
-            let mut runner = lily::graph_ir::GraphRunner::load_from_checkpoint(
-                ctx,
-                ckpt,
-                &outcome.optimized_spec,
-                cli.verify_max_seq,
-            )?;
-            let report = runner.smoke_test(&[1, 2, 3])?;
-            println!(
-                "gpu smoke test ok: prompt_len={}, vocab={}, all_finite={}, top5={:?}",
-                report.prompt_len, report.vocab_size, report.all_finite, report.top5
-            );
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        anyhow::bail!("--verify-gpu is only supported on macOS and Linux");
+        lily::instance::acquire()?;
+        #[allow(clippy::arc_with_non_send_sync)]
+        let ctx = std::sync::Arc::new(lily::metal::MetalContext::new()?);
+        let ckpt = lily::safetensors::Checkpoint::open(&cli.model_dir)?;
+        let mut runner = lily::graph_ir::GraphRunner::load_from_checkpoint(
+            ctx,
+            ckpt,
+            &outcome.optimized_spec,
+            cli.verify_max_seq,
+        )?;
+        let report = runner.smoke_test(&[1, 2, 3])?;
+        println!(
+            "gpu smoke test ok: prompt_len={}, vocab={}, all_finite={}, top5={:?}",
+            report.prompt_len, report.vocab_size, report.all_finite, report.top5
+        );
     }
     Ok(())
 }

@@ -10,7 +10,7 @@ use crate::tensor::{DType, Tensor};
 const TG: usize = 256;
 const RESIDUAL_H: usize = 2048;
 
-const SOURCE: &str = include_str!("metal/norm.metal");
+const SOURCE: &str = "";
 
 /// Fuses BF16-rounded `x += b` with `out = rmsnorm(x) * (w_bias + w)`.
 /// The normalized result may differ from separate kernels by one BF16 ULP.

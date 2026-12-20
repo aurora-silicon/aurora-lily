@@ -8,7 +8,7 @@ use crate::kernels::Arg;
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion, Param};
 use crate::tensor::{DType, Tensor};
 
-const SOURCE: &str = include_str!("metal/spec.metal");
+const SOURCE: &str = "";
 
 /// Words between control slots (one 16-byte slot per value, so every slot is
 /// a valid inline-argument address on its own).

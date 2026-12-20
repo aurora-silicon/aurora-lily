@@ -1,8 +1,4 @@
-const TEST_SOURCE: &str = concat!(
-    include_str!("../../../src/kernels/metal/gdn.metal"),
-    "\n",
-    include_str!("../../metal/gdn_test.metal")
-);
+const TEST_SOURCE: &str = "";
 
 /// One GDN decode step over all v-heads. `state` is fp32 `[H, 128, 128]` and
 /// is updated in place; `a_log`/`w` in the checkpoint are f32, everything

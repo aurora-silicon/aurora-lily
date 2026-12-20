@@ -9,7 +9,7 @@ use crate::kernels::{MROPE_SECTION, Pos, Rope, u32_bytes};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion, Param};
 use crate::tensor::{DType, Tensor};
 
-const SOURCE: &str = include_str!("metal/qsa.metal");
+const SOURCE: &str = "";
 const TG: usize = 256;
 /// Largest split (attended tokens per threadgroup) of the sparse attention
 /// kernel: its threadgroup arrays are sized for it.

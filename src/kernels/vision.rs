@@ -9,7 +9,7 @@ use crate::kernels::u32_bytes;
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion, Param};
 use crate::tensor::{DType, Tensor};
 
-pub const SOURCE: &str = include_str!("metal/vision.metal");
+pub const SOURCE: &str = "";
 
 /// Head dimension the attention kernel is compiled for.
 pub const ATTN_D: usize = 72;
