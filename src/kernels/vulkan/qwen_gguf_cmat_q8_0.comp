@@ -51,30 +51,47 @@ shared float cmatq_red[CMATQ_SK][16][CMATQ_ROWS];
 
 float cmatq_h2f(uint bits) { return unpackHalf2x16(bits).x; }
 
-// Load a single contiguous 16-element K slice (one MatA 16x16 tile) starting at
-// vec2-of-u32 offset `k4` (K element offset `4 * k4`) directly from BF16 X.
-// `x_row_stride` is guaranteed to be a multiple of 4 elements (8 bytes) and
-// `X_addr` 4-byte aligned, so `U32x2RO` is always aligned and exact.
-#define QG_CMATQ_LOAD_A_16(ma, xa, a0, a1, k4, r0, r1, odd16)                         \
+// Load a full 32-element Q8_0 block's worth of BF16 activations (two MatA
+// 16x16 tiles: `ma0` for K slice 0..15 and `ma1` for K slice 16..31) starting
+// at vec2-of-u32 offset `k4` (K element offset `4 * k4`). `x_row_stride` is
+// guaranteed to be a multiple of 4 elements (8 bytes) and `X_addr` 4-byte
+// aligned, so `U32x2RO` is always aligned and exact.
+#define QG_CMATQ_LOAD_A_32(ma0, ma1, xa, a0, a1, k4, r0, r1, odd16)                   \
     {                                                                                 \
         const uvec2 v00 = (xa).v[(a0) + (k4) + 0u];                                   \
         const uvec2 v01 = (xa).v[(a0) + (k4) + 1u];                                   \
-        (ma)[0] = MAT_LO(v00.x >> (odd16));                                           \
-        (ma)[1] = MAT_LO(v00.y >> (odd16));                                           \
-        (ma)[2] = MAT_LO(v01.x >> (odd16));                                           \
-        (ma)[3] = MAT_LO(v01.y >> (odd16));                                           \
+        const uvec2 v02 = (xa).v[(a0) + (k4) + 4u];                                   \
+        const uvec2 v03 = (xa).v[(a0) + (k4) + 5u];                                   \
+        (ma0)[0] = MAT_LO(v00.x >> (odd16));                                          \
+        (ma0)[1] = MAT_LO(v00.y >> (odd16));                                          \
+        (ma0)[2] = MAT_LO(v01.x >> (odd16));                                          \
+        (ma0)[3] = MAT_LO(v01.y >> (odd16));                                          \
+        (ma1)[0] = MAT_LO(v02.x >> (odd16));                                          \
+        (ma1)[1] = MAT_LO(v02.y >> (odd16));                                          \
+        (ma1)[2] = MAT_LO(v03.x >> (odd16));                                          \
+        (ma1)[3] = MAT_LO(v03.y >> (odd16));                                          \
         if ((r0) == (r1)) {                                                           \
-            (ma)[4] = (ma)[0];                                                        \
-            (ma)[5] = (ma)[1];                                                        \
-            (ma)[6] = (ma)[2];                                                        \
-            (ma)[7] = (ma)[3];                                                        \
+            (ma0)[4] = (ma0)[0];                                                      \
+            (ma0)[5] = (ma0)[1];                                                      \
+            (ma0)[6] = (ma0)[2];                                                      \
+            (ma0)[7] = (ma0)[3];                                                      \
+            (ma1)[4] = (ma1)[0];                                                      \
+            (ma1)[5] = (ma1)[1];                                                      \
+            (ma1)[6] = (ma1)[2];                                                      \
+            (ma1)[7] = (ma1)[3];                                                      \
         } else {                                                                      \
             const uvec2 v10 = (xa).v[(a1) + (k4) + 0u];                               \
             const uvec2 v11 = (xa).v[(a1) + (k4) + 1u];                               \
-            (ma)[4] = MAT_LO(v10.x >> (odd16));                                       \
-            (ma)[5] = MAT_LO(v10.y >> (odd16));                                       \
-            (ma)[6] = MAT_LO(v11.x >> (odd16));                                       \
-            (ma)[7] = MAT_LO(v11.y >> (odd16));                                       \
+            const uvec2 v12 = (xa).v[(a1) + (k4) + 4u];                               \
+            const uvec2 v13 = (xa).v[(a1) + (k4) + 5u];                               \
+            (ma0)[4] = MAT_LO(v10.x >> (odd16));                                      \
+            (ma0)[5] = MAT_LO(v10.y >> (odd16));                                      \
+            (ma0)[6] = MAT_LO(v11.x >> (odd16));                                      \
+            (ma0)[7] = MAT_LO(v11.y >> (odd16));                                      \
+            (ma1)[4] = MAT_LO(v12.x >> (odd16));                                      \
+            (ma1)[5] = MAT_LO(v12.y >> (odd16));                                      \
+            (ma1)[6] = MAT_LO(v13.x >> (odd16));                                      \
+            (ma1)[7] = MAT_LO(v13.y >> (odd16));                                      \
         }                                                                             \
     }
 
@@ -179,37 +196,28 @@ void main() {
     const uint n_blocks = K >> 5u;
     const uint q_lane_u16 = 1u + (lane_row >> 1u);
 #if CMATQ_SK > 1
+    // Batch the full 32-element Q8_0 block (all 12 u16 weight loads for
+    // dh/pq0/pq1, then all activation loads for r0/r1) before the cooperative
+    // matrix multiplies so memory latency overlaps across the whole block.
     for (uint blk = sg; blk < n_blocks; blk += uint(CMATQ_SK)) {
         const uint boff = blk * 17u;
         const uint q0o = boff + q_lane_u16;
         const uint q1o = q0o + 8u;
         const uint k4 = blk * 8u;
-        MatC blk_acc = MatC(0.0);
-        {
-            uint pq0[4];
-            [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                pq0[c] = uint(w16.v[wrow0[c] + q0o]);
-            }
-            MatA ma;
-            QG_CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4, r0, r1, odd16)
-            MatB mb;
-            QG_CMATQ_Q8_RAW_HALF(mb, pq0)
-            blk_acc = coopMatMulAdd(ma, mb, blk_acc);
+        uint dh[4], pq0[4], pq1[4];
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            const uint rb = wrow0[c];
+            dh[c]  = uint(w16.v[rb + boff]);
+            pq0[c] = uint(w16.v[rb + q0o]);
+            pq1[c] = uint(w16.v[rb + q1o]);
         }
-        uint dh[4];
-        {
-            uint pq1[4];
-            [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                const uint rb = wrow0[c];
-                pq1[c] = uint(w16.v[rb + q1o]);
-                dh[c]  = uint(w16.v[rb + boff]);
-            }
-            MatA ma;
-            QG_CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4 + 4u, r0, r1, odd16)
-            MatB mb;
-            QG_CMATQ_Q8_RAW_HALF(mb, pq1)
-            blk_acc = coopMatMulAdd(ma, mb, blk_acc);
-        }
+        MatA ma0, ma1;
+        QG_CMATQ_LOAD_A_32(ma0, ma1, xa, a0_base, a1_base, k4, r0, r1, odd16)
+        MatB mb0, mb1;
+        QG_CMATQ_Q8_RAW_HALF(mb0, pq0)
+        QG_CMATQ_Q8_RAW_HALF(mb1, pq1)
+        MatC blk_acc = coopMatMulAdd(ma0, mb0, MatC(0.0));
+        blk_acc = coopMatMulAdd(ma1, mb1, blk_acc);
         [[unroll]] for (uint c = 0u; c < 4u; c++) {
             const float dc = cmatq_h2f(dh[c]);
             acc0[c]      = fma(dc, blk_acc[c],      acc0[c]);
@@ -221,63 +229,39 @@ void main() {
         const uint boff = blk * 17u;
         const uint q0o = boff + q_lane_u16;
         const uint q1o = q0o + 8u;
-        uint dh0[4];
-        [[unroll]] for (uint c = 0u; c < 4u; c++) {
-            dh0[c] = uint(w16.v[wrow0[c] + boff]);
-        }
-#if CMATQ_NB >= 2
-        uint dh1[4];
-        [[unroll]] for (uint c = 0u; c < 4u; c++) {
-            dh1[c] = uint(w16.v[wrow1[c] + boff]);
-        }
-#endif
         const uint k4 = blk * 8u;
-        MatC blk_acc0 = MatC(0.0);
-#if CMATQ_NB >= 2
-        MatC blk_acc1 = MatC(0.0);
-#endif
-        {
-            uint pq0[4];
-            [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                pq0[c] = uint(w16.v[wrow0[c] + q0o]);
-            }
-#if CMATQ_NB >= 2
-            uint pq1[4];
-            [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                pq1[c] = uint(w16.v[wrow1[c] + q0o]);
-            }
-#endif
-            MatA ma;
-            QG_CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4, r0, r1, odd16)
-            MatB mb;
-            QG_CMATQ_Q8_RAW_HALF(mb, pq0)
-            blk_acc0 = coopMatMulAdd(ma, mb, blk_acc0);
-#if CMATQ_NB >= 2
-            QG_CMATQ_Q8_RAW_HALF(mb, pq1)
-            blk_acc1 = coopMatMulAdd(ma, mb, blk_acc1);
-#endif
+        uint dh0[4], pq0_0[4], pq0_1[4];
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            const uint rb = wrow0[c];
+            dh0[c]   = uint(w16.v[rb + boff]);
+            pq0_0[c] = uint(w16.v[rb + q0o]);
+            pq0_1[c] = uint(w16.v[rb + q1o]);
         }
-        {
-            uint pq0[4];
-            [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                pq0[c] = uint(w16.v[wrow0[c] + q1o]);
-            }
 #if CMATQ_NB >= 2
-            uint pq1[4];
-            [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                pq1[c] = uint(w16.v[wrow1[c] + q1o]);
-            }
-#endif
-            MatA ma;
-            QG_CMATQ_LOAD_A_16(ma, xa, a0_base, a1_base, k4 + 4u, r0, r1, odd16)
-            MatB mb;
-            QG_CMATQ_Q8_RAW_HALF(mb, pq0)
-            blk_acc0 = coopMatMulAdd(ma, mb, blk_acc0);
-#if CMATQ_NB >= 2
-            QG_CMATQ_Q8_RAW_HALF(mb, pq1)
-            blk_acc1 = coopMatMulAdd(ma, mb, blk_acc1);
-#endif
+        uint dh1[4], pq1_0[4], pq1_1[4];
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            const uint rb = wrow1[c];
+            dh1[c]   = uint(w16.v[rb + boff]);
+            pq1_0[c] = uint(w16.v[rb + q0o]);
+            pq1_1[c] = uint(w16.v[rb + q1o]);
         }
+#endif
+        MatA ma0, ma1;
+        QG_CMATQ_LOAD_A_32(ma0, ma1, xa, a0_base, a1_base, k4, r0, r1, odd16)
+        MatB mb0, mb1;
+        QG_CMATQ_Q8_RAW_HALF(mb0, pq0_0)
+        QG_CMATQ_Q8_RAW_HALF(mb1, pq0_1)
+        MatC blk_acc0 = coopMatMulAdd(ma0, mb0, MatC(0.0));
+#if CMATQ_NB >= 2
+        MatB mb1_0, mb1_1;
+        QG_CMATQ_Q8_RAW_HALF(mb1_0, pq1_0)
+        QG_CMATQ_Q8_RAW_HALF(mb1_1, pq1_1)
+        MatC blk_acc1 = coopMatMulAdd(ma0, mb1_0, MatC(0.0));
+#endif
+        blk_acc0 = coopMatMulAdd(ma1, mb1, blk_acc0);
+#if CMATQ_NB >= 2
+        blk_acc1 = coopMatMulAdd(ma1, mb1_1, blk_acc1);
+#endif
         [[unroll]] for (uint c = 0u; c < 4u; c++) {
             const float dc0 = cmatq_h2f(dh0[c]);
             acc0[c]      = fma(dc0, blk_acc0[c],      acc0[c]);
