@@ -141,8 +141,8 @@ void main() {
 #endif
 
 #ifdef MOE_GU_IQ2_R
-// 66-byte IQ2_XXS blocks are 2-byte aligned, so read each task's 8-byte
-// (aux0, aux1) pair in one 64-bit load rather than four 16-bit loads.
+// 66-byte IQ2_XXS blocks are 2-byte aligned, so read each task's four 16-bit
+// (aux0, aux1) words through a 2-byte-aligned `u16vec4` buffer reference.
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer MoeU16x4 { u16vec4 v[]; };
 
 // Identical to glm53_moe_act in glm53.comp:1060-1069.
