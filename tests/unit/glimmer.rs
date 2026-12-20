@@ -1069,3 +1069,116 @@ fn glimmer_long_context_attn_bench() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires LILY_GLIMMER_GGUF and LILY_DFLASH2"]
+fn glimmer_dflash2_batched_assistant_matches_serial() -> Result<()> {
+    use super::cache::State;
+    use crate::engine::{
+        CountsSlot, DraftRequest, Draw, LanguageModel, LoadOptions, Prefill, Scheduling,
+        ScratchApi, Speculation, VisionMode,
+    };
+    use crate::kernels::sample::SamplingParams;
+
+    let path = std::env::var("LILY_GLIMMER_GGUF")?;
+    let options = LoadOptions {
+        mtp_drafts: 5,
+        dflash2: Some(std::env::var("LILY_DFLASH2")?.into()),
+        vision: VisionMode::Off,
+        ..Default::default()
+    };
+    let ctx = MetalContext::new()?;
+    let model = Glimmer::load(&ctx, path.as_ref(), &options)?;
+    let mut sc = model.new_scratch_with_capacity(&ctx, 128)?;
+    model.resize_session_slots(&ctx, &mut sc, 4)?;
+    let prompts: [&[u32]; 4] = [
+        &[200000, 100, 200, 300, 400, 500, 600, 700, 800, 900],
+        &[200000, 111, 222, 333, 444, 555, 666, 777, 888, 999, 1010, 1111, 1212],
+        &[200000, 42, 43, 44, 45, 46, 47, 48],
+        &[200000, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900, 2000, 2100],
+    ];
+    let mut states = Vec::new();
+    let mut anchors = Vec::new();
+    let greedy = SamplingParams::greedy();
+    for p in prompts {
+        let mut s = model.new_state(&ctx, 128)?;
+        model.prefill(
+            &ctx,
+            &mut s,
+            &mut sc,
+            p,
+            Some(Draw { params: &greedy, step: 0 }),
+        )?;
+        let tok = sc.next_token().to_u32()?[0];
+        states.push(s);
+        anchors.push(tok);
+    }
+
+    for &(n_sess, drafts_each) in &[(2usize, 5usize), (3, 4), (4, 3)] {
+        // Serial reference
+        let mut serial_out = Vec::with_capacity(n_sess);
+        for i in 0..n_sess {
+            model.reset_draft_rng(&mut states[i]);
+        }
+        let t_ser0 = std::time::Instant::now();
+        let iters = 5;
+        for iter in 0..iters {
+            for i in 0..n_sess {
+                model.reset_draft_rng(&mut states[i]);
+                let slot = CountsSlot::Batch(i);
+                model.move_sampler_counts(&ctx, &mut sc, slot, CountsSlot::Engine)?;
+                let ids = model.draft_initial(
+                    &ctx,
+                    &mut states[i],
+                    &mut sc,
+                    anchors[i],
+                    drafts_each,
+                    &SamplingParams::greedy(),
+                    1,
+                )?;
+                model.move_sampler_counts(&ctx, &mut sc, CountsSlot::Engine, slot)?;
+                if iter == 0 {
+                    serial_out.push(ids);
+                }
+            }
+        }
+        let ser_ms = t_ser0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+        // Batched assistant
+        let mut batch_out = Vec::new();
+        let t_bat0 = std::time::Instant::now();
+        for iter in 0..iters {
+            for i in 0..n_sess {
+                model.reset_draft_rng(&mut states[i]);
+            }
+            let mut reqs: Vec<DraftRequest<'_, State>> = states[..n_sess]
+                .iter_mut()
+                .enumerate()
+                .map(|(i, s)| DraftRequest {
+                    state: s,
+                    slot: i,
+                    first: anchors[i],
+                    drafts: drafts_each,
+                    params: SamplingParams::greedy(),
+                    step0: 1,
+                })
+                .collect();
+            let got = model
+                .draft_initial_batch(&ctx, &mut sc, &mut reqs)?
+                .expect("expected Glimmer batched assistant");
+            if iter == 0 {
+                batch_out = got;
+            }
+        }
+        let bat_ms = t_bat0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+        eprintln!(
+            "DFlash2 N={n_sess} (drafts={drafts_each}, total_pred={}): \
+             serial={ser_ms:.2} ms | batched={bat_ms:.2} ms ({:.2}x)",
+            n_sess * drafts_each,
+            ser_ms / bat_ms
+        );
+        assert_eq!(batch_out, serial_out, "N={n_sess} batched proposals != serial");
+    }
+    Ok(())
+}
