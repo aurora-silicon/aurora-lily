@@ -743,8 +743,17 @@ fn max_tile_height_1x1(target: AneTarget, sh: Conv1x1Shape, probe: Tiling) -> us
 
 #[derive(Clone, Copy, Debug)]
 enum ChunkSizing {
-    Fp16 { bias_in_kernel: bool, extra_lut_bytes: usize },
-    Quant { w_kind: u32, w_width: usize, per_lane_scale: bool, bias_in_kernel: bool },
+    Fp16 {
+        bias_in_kernel: bool,
+        extra_lut_bytes: usize,
+    },
+    Quant {
+        w_kind: u32,
+        w_width: usize,
+        per_lane_scale: bool,
+        bias_in_kernel: bool,
+        extra_lut_bytes: usize,
+    },
 }
 
 fn packed_byte_count(width: usize, count: usize) -> usize {
@@ -771,8 +780,14 @@ fn group_chunk_bytes_1x1(
             let group_outs: usize = blocks.iter().map(|&(_, n)| n).sum();
             align_up(extra_lut_bytes + 2 * group_outs * words_per_out, DMA_LINE_BYTES)
         }
-        ChunkSizing::Quant { w_kind, w_width, per_lane_scale, bias_in_kernel } => {
-            let mut body = quant_table_bytes(w_kind);
+        ChunkSizing::Quant {
+            w_kind,
+            w_width,
+            per_lane_scale,
+            bias_in_kernel,
+            extra_lut_bytes,
+        } => {
+            let mut body = extra_lut_bytes + quant_table_bytes(w_kind);
             for &(_, n) in &blocks {
                 if per_lane_scale {
                     body += 2 * n;
@@ -1091,6 +1106,7 @@ struct PackedQuantKernel {
     fmt: QuantFormatSpec,
     per_lane_scale: bool,
     bias_in_kernel: bool,
+    has_lut: bool,
     tensor_scale_fp16: u16,
     scale_pexp: usize,
     bias_shift: usize,
@@ -1158,6 +1174,7 @@ fn compute_bias_shift(eff_scales: &[f64], biases: &[f64]) -> usize {
     MAX_QUANT_BIAS_SHIFT
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_quant_kernel(
     target: AneTarget,
     sh: Conv1x1Shape,
@@ -1166,6 +1183,7 @@ fn pack_quant_kernel(
     codes: &[i8],
     scales: &[f32],
     bias: Option<&[u16]>,
+    fused_lut: Option<&[u8; LUT_TABLE_BYTES]>,
 ) -> Result<PackedQuantKernel> {
     let expected_codes = sh
         .cout
@@ -1202,11 +1220,13 @@ fn pack_quant_kernel(
 
     let per_lane_scale = scales.len() > 1 && sh.cout > 1;
     let bias_in_kernel = bias.is_some();
+    let has_lut = fused_lut.is_some();
     let sizing = ChunkSizing::Quant {
         w_kind: fmt.w_kind,
         w_width: fmt.w_width,
         per_lane_scale,
         bias_in_kernel,
+        extra_lut_bytes: if has_lut { LUT_TABLE_BYTES } else { 0 },
     };
     validate_tiling_1x1(target, sh, tiling, sizing)?;
 
@@ -1260,9 +1280,13 @@ fn pack_quant_kernel(
         }
         let est = group_chunk_bytes_1x1(sh, tiling, g, sizing);
         let mut chunk = Vec::with_capacity(est);
+        if let Some(lut) = fused_lut {
+            chunk.extend_from_slice(lut);
+        }
         if fmt.w_kind == WKIND_INT4 {
+            let table_base = chunk.len();
             chunk.extend_from_slice(&INT4_DECODE_TABLE);
-            chunk.resize(DMA_LINE_BYTES, 0);
+            chunk.resize(table_base + DMA_LINE_BYTES, 0);
         }
         for &(o0, n) in &blocks {
             if per_lane_scale {
@@ -1342,6 +1366,7 @@ fn pack_quant_kernel(
         fmt,
         per_lane_scale,
         bias_in_kernel,
+        has_lut,
         tensor_scale_fp16,
         scale_pexp,
         bias_shift,
@@ -1925,6 +1950,7 @@ fn lower_linear_task_quant(
         | (h17_flag << 28);
     let w_ne_op = (u32::from(packed.bias_in_kernel) << 4)
         | (u32::from(packed.per_lane_scale) << 14)
+        | (u32::from(packed.has_lut) << 17)
         | (1 << 20);
     let w_ne_scale = u32::from(packed.tensor_scale_fp16)
         | (u32_checked(packed.scale_pexp, "scalePexp")? << 16);
@@ -2929,6 +2955,7 @@ fn compile_linear_quant(
         w_width: fmt.w_width,
         per_lane_scale: per_channel_scales && dc > 1,
         bias_in_kernel: has_bias,
+        extra_lut_bytes: 0,
     })?;
 
     let out_plane_stride = surface_row_stride(m);
@@ -2949,10 +2976,11 @@ fn compile_linear_quant(
             w_width: fmt.w_width,
             per_lane_scale: per_channel_scales && dc > 1,
             bias_in_kernel: has_bias,
+            extra_lut_bytes: 0,
         };
         let t_i = choose_tiling_1x1(target, sh_i, sizing)?;
         let packed_i =
-            pack_quant_kernel(target, sh_i, t_i, fmt, c_slice, s_slice, b_slice)?;
+            pack_quant_kernel(target, sh_i, t_i, fmt, c_slice, s_slice, b_slice, None)?;
 
         let kern_off = align_up(total_kern_bytes, DMA_LINE_BYTES);
         total_kern_bytes = kern_off + packed_i.bytes.len();
@@ -3175,12 +3203,14 @@ impl<'a> WeightMatrix<'a> {
                 w_width: 8,
                 per_lane_scale: scales.len() > 1 && dc > 1,
                 bias_in_kernel: bias.is_some(),
+                extra_lut_bytes,
             },
             Self::Int4 { scales, bias, .. } => ChunkSizing::Quant {
                 w_kind: WKIND_INT4,
                 w_width: 4,
                 per_lane_scale: scales.len() > 1 && dc > 1,
                 bias_in_kernel: bias.is_some(),
+                extra_lut_bytes,
             },
         }
     }
@@ -5141,6 +5171,7 @@ fn lower_pre_task(
                 | (h17_flag << 28);
             let w_ne_op = (u32::from(packed.bias_in_kernel) << 4)
                 | (u32::from(packed.per_lane_scale) << 14)
+                | (u32::from(packed.has_lut) << 17)
                 | (1 << 20);
             let w_ne_scale = u32::from(packed.tensor_scale_fp16)
                 | (u32_checked(packed.scale_pexp, "scalePexp")? << 16);
@@ -5974,7 +6005,6 @@ fn pack_weight_slice_for_conv(
             Ok((PreTaskOp::ConvFp16 { sh, plan, packed, kern_base_off }, dram_accs))
         }
         WeightMatrix::Int8 { codes, scales, bias } => {
-            ensure!(fused_lut.is_none(), "fused LUT is not supported on INT8 conv1x1");
             let packed = pack_quant_kernel(
                 target,
                 sh,
@@ -5983,6 +6013,7 @@ fn pack_weight_slice_for_conv(
                 codes,
                 scales,
                 bias,
+                fused_lut,
             )?;
             kern_buf.extend_from_slice(&packed.bytes);
             let dram_accs = packed
@@ -5999,7 +6030,6 @@ fn pack_weight_slice_for_conv(
             Ok((PreTaskOp::ConvQuant { sh, plan, packed, kern_base_off }, dram_accs))
         }
         WeightMatrix::Int4 { codes, scales, bias } => {
-            ensure!(fused_lut.is_none(), "fused LUT is not supported on INT4 conv1x1");
             let packed = pack_quant_kernel(
                 target,
                 sh,
@@ -6008,6 +6038,7 @@ fn pack_weight_slice_for_conv(
                 codes,
                 scales,
                 bias,
+                fused_lut,
             )?;
             kern_buf.extend_from_slice(&packed.bytes);
             let dram_accs = packed
@@ -6925,231 +6956,68 @@ pub fn compile_gelu_mlp(
     validate_conv1x1_shape(Conv1x1Shape { h: 1, w: m, cin: mid_c, cout: out_c })?;
 
     let quant = up.quant();
-    let is_fp16 = quant == LinearQuant::Fp16;
     let gelu_lut = build_lut_table(LutKind::Gelu);
 
+    // FP16, INT8, and INT4 weights all support fusing the 128-byte `.gelu`
+    // LUT table (preScale = 1.0, no input shift) directly into `W_up`'s
+    // Neural Engine epilogue, eliminating the separate NE LUT task and
+    // allowing full-width `W_up` slices.
     let down_slices = choose_output_slices(target, 1, m, mid_c, out_c, |dc| {
         down.chunk_sizing(dc, 0)
     })?;
-    let up_slices = if is_fp16 {
-        choose_output_slices(target, 1, m, in_c, mid_c, |dc| {
-            up.chunk_sizing(dc, LUT_TABLE_BYTES)
-        })?
-    } else {
-        // Choose up slices whose output fits in L2 SRAM alongside src1 staging.
-        let max_single = mid_c.min(target.profile().conv1x1_max_cout(4, 4));
-        let can_fit = |dc: usize| -> bool {
-            let l2_sz = l2_resident_bytes(dc, 1, m);
-            if l2_sz >= L2_CAPACITY_BYTES {
-                return false;
-            }
-            let occ = [L2Range { base: 0, bytes: l2_sz }];
-            let sh = Conv1x1Shape { h: 1, w: m, cin: in_c, cout: dc };
-            choose_conv_tiling_with_l2(
-                target,
-                sh,
-                up.chunk_sizing(dc, 0),
-                false,
-                true,
-                &occ,
-            )
-            .is_ok()
-                && choose_ne_act_tiling_with_l2(target, dc, 1, m, true, false, &occ)
-                    .is_ok()
-        };
-        if mid_c <= max_single
-            && 2 + down_slices.len() <= MAX_SPLIT_TASKS
-            && can_fit(mid_c)
-        {
-            vec![mid_c]
-        } else {
-            let mut chosen = None;
-            'outer: for align_step in [32usize, 16, 8, 1] {
-                let top = (max_single / align_step) * align_step;
-                let count = top / align_step;
-                for i in 0..count {
-                    let s = top - i * align_step;
-                    if s == 0 || s >= mid_c {
-                        continue;
-                    }
-                    let ns = ceil_div(mid_c, s);
-                    if ns * 2 + down_slices.len() > MAX_SPLIT_TASKS {
-                        continue;
-                    }
-                    let rem = mid_c % s;
-                    if can_fit(s) && (rem == 0 || can_fit(rem)) {
-                        let mut v = vec![s; mid_c / s];
-                        if rem > 0 {
-                            v.push(rem);
-                        }
-                        chosen = Some(v);
-                        break 'outer;
-                    }
-                }
-            }
-            chosen.ok_or_else(|| {
-                anyhow!(
-                    "no legal {} quantized GELU MLP slice width for ({in_c}->{mid_c}->{out_c}, M={m})",
-                    target.profile().name
-                )
-            })?
-        }
-    };
+    let up_slices = choose_output_slices(target, 1, m, in_c, mid_c, |dc| {
+        up.chunk_sizing(dc, LUT_TABLE_BYTES)
+    })?;
 
-    let tasks_per_up = if is_fp16 { 1 } else { 2 };
     ensure!(
-        up_slices.len() * tasks_per_up + down_slices.len() <= MAX_SPLIT_TASKS,
+        up_slices.len() + down_slices.len() <= MAX_SPLIT_TASKS,
         "GELU MLP task count {} exceeds {MAX_SPLIT_TASKS}",
-        up_slices.len() * tasks_per_up + down_slices.len()
+        up_slices.len() + down_slices.len()
     );
 
     let mut kern_buf = Vec::new();
-    let gelu_lut_off = if !is_fp16 {
-        let off = kern_buf.len();
-        kern_buf.extend_from_slice(&gelu_lut);
-        Some(off)
-    } else {
-        None
-    };
-
     let row_stride = surface_row_stride(m);
     let scratch_bytes = align_up(mid_c * row_stride, DMA_LINE_BYTES);
-    let mut pre_tasks =
-        Vec::with_capacity(up_slices.len() * tasks_per_up + down_slices.len());
+    let mut pre_tasks = Vec::with_capacity(up_slices.len() + down_slices.len());
     let mut peak_l2 = 0usize;
     let mut c0 = 0usize;
 
     for &dc in &up_slices {
         let sh = Conv1x1Shape { h: 1, w: m, cin: in_c, cout: dc };
         let up_w = up.slice_rows(c0, dc, in_c);
-        if is_fp16 {
-            let tid_up = pre_tasks.len();
-            let plan = choose_conv_tiling_with_l2(
-                target,
-                sh,
-                up.chunk_sizing(dc, LUT_TABLE_BYTES),
-                false,
-                false,
-                &[],
-            )?;
-            peak_l2 = peak_l2.max(plan.l2_peak);
-            let res_loc = PortLoc::Scratch { byte_off: c0 * row_stride };
-            let (op, dram_k) = pack_weight_slice_for_conv(
-                target,
-                sh,
-                plan,
-                up_w,
-                Some(&gelu_lut),
-                &mut kern_buf,
-            )?;
-            let (l2_accs, dram_accs) =
-                push_conv_accesses(sh, plan, PortLoc::SurfaceIn, res_loc, dram_k);
-            pre_tasks.push(PreTask {
-                task_id: tid_up,
-                engine: Engine::Ne,
-                src1_loc: PortLoc::SurfaceIn,
-                src1_producer: None,
-                src2_loc: None,
-                res_loc,
-                live_l2_mask: 0,
-                l2_accesses: l2_accs,
-                dram_accesses: dram_accs,
-                op,
-            });
-        } else {
-            let slice_l2 = l2_resident_bytes(dc, 1, m);
-            let occ = [L2Range { base: 0, bytes: slice_l2 }];
-            let tid_up = pre_tasks.len();
-            let plan_u = choose_conv_tiling_with_l2(
-                target,
-                sh,
-                up.chunk_sizing(dc, 0),
-                false,
-                true,
-                &occ,
-            )?;
-            peak_l2 = peak_l2.max(plan_u.l2_peak);
-            let up_res = PortLoc::L2 { base: 0, bytes: slice_l2 };
-            let (op_u, dram_ku) = pack_weight_slice_for_conv(
-                target,
-                sh,
-                plan_u,
-                up_w,
-                None,
-                &mut kern_buf,
-            )?;
-            let (l2_u, dram_u) =
-                push_conv_accesses(sh, plan_u, PortLoc::SurfaceIn, up_res, dram_ku);
-            pre_tasks.push(PreTask {
-                task_id: tid_up,
-                engine: Engine::Ne,
-                src1_loc: PortLoc::SurfaceIn,
-                src1_producer: None,
-                src2_loc: None,
-                res_loc: up_res,
-                live_l2_mask: 0,
-                l2_accesses: l2_u,
-                dram_accesses: dram_u,
-                op: op_u,
-            });
-
-            let tid_gelu = pre_tasks.len();
-            let plan_g =
-                choose_ne_act_tiling_with_l2(target, dc, 1, m, true, false, &occ)?;
-            peak_l2 = peak_l2.max(plan_g.l2_peak);
-            let lut_off = gelu_lut_off.unwrap();
-            let scratch_off = c0 * row_stride;
-            let strip_w = plan_g.strip_width();
-            let drow = 2 * align_up(m, 8).min(strip_w.max(32));
-            let res_sz =
-                if plan_g.direct { 512 } else { plan_g.tile_height * dc * drow };
-            pre_tasks.push(PreTask {
-                task_id: tid_gelu,
-                engine: Engine::Ne,
-                src1_loc: up_res,
-                src1_producer: Some(tid_up),
-                src2_loc: None,
-                res_loc: PortLoc::Scratch { byte_off: scratch_off },
-                live_l2_mask: 0,
-                l2_accesses: vec![
-                    L2Access {
-                        lo: 0,
-                        hi: slice_l2,
-                        is_write: false,
-                        role: L2AccessRole::Src1L2,
-                    },
-                    L2Access {
-                        lo: plan_g.res_stage_base,
-                        hi: plan_g.res_stage_base + res_sz,
-                        is_write: true,
-                        role: L2AccessRole::ResStage,
-                    },
-                ],
-                dram_accesses: vec![
-                    DramAccess {
-                        resource: DramResource::Kernel,
-                        lo: lut_off,
-                        hi: lut_off + LUT_TABLE_BYTES,
-                        is_write: false,
-                        port: DramPort::Lut,
-                    },
-                    DramAccess {
-                        resource: DramResource::Scratch,
-                        lo: scratch_off,
-                        hi: scratch_off + dc * row_stride,
-                        is_write: true,
-                        port: DramPort::ResDma,
-                    },
-                ],
-                op: PreTaskOp::NeLut {
-                    c: dc,
-                    h: 1,
-                    w: m,
-                    plan: plan_g,
-                    lut_kern_off: lut_off,
-                },
-            });
-        }
+        let tid_up = pre_tasks.len();
+        let plan = choose_conv_tiling_with_l2(
+            target,
+            sh,
+            up.chunk_sizing(dc, LUT_TABLE_BYTES),
+            false,
+            false,
+            &[],
+        )?;
+        peak_l2 = peak_l2.max(plan.l2_peak);
+        let res_loc = PortLoc::Scratch { byte_off: c0 * row_stride };
+        let (op, dram_k) = pack_weight_slice_for_conv(
+            target,
+            sh,
+            plan,
+            up_w,
+            Some(&gelu_lut),
+            &mut kern_buf,
+        )?;
+        let (l2_accs, dram_accs) =
+            push_conv_accesses(sh, plan, PortLoc::SurfaceIn, res_loc, dram_k);
+        pre_tasks.push(PreTask {
+            task_id: tid_up,
+            engine: Engine::Ne,
+            src1_loc: PortLoc::SurfaceIn,
+            src1_producer: None,
+            src2_loc: None,
+            res_loc,
+            live_l2_mask: 0,
+            l2_accesses: l2_accs,
+            dram_accesses: dram_accs,
+            op,
+        });
         c0 += dc;
     }
 

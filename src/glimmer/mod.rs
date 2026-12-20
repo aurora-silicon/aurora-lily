@@ -7,6 +7,8 @@ mod engine;
 mod graph;
 mod spec;
 pub(crate) mod vision;
+#[cfg(target_os = "linux")]
+mod vision_ane;
 
 use crate::dflash2::{DFlash2TargetInfo, DFlash2Weights};
 use crate::gguf::{GgmlType, Gguf, Value};
