@@ -47,6 +47,8 @@ macro_rules! generation_backends {
             #[cfg(target_os = "linux")]
             glimmer, $crate::glimmer::Glimmer, "LILY_GLIMMER_GGUF", true,
                 $crate::glimmer::ARCH,
+            graph_ir, $crate::graph_ir::GraphModel, "LILY_GRAPH_IR_DIR", false,
+                $crate::graph_ir::ARCH,
         }
     };
 }

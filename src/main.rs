@@ -426,6 +426,22 @@ struct Cli {
     #[arg(long)]
     repetition_penalty: Option<f32>,
 
+    /// OpenAI-compatible chat completions endpoint (e.g.
+    /// `http://127.0.0.1:8000/v1/chat/completions`) used to auto-synthesize
+    /// `<model>/lily-graph.json` when `--model` is an unknown safetensors
+    /// directory without one. Reads `LILY_WIRE_API_KEY` from the environment
+    /// if set.
+    #[arg(long, value_name = "URL")]
+    auto_wire: Option<String>,
+
+    /// Optional model name sent in `--auto-wire` chat completions requests.
+    #[arg(long, value_name = "NAME")]
+    auto_wire_model: Option<String>,
+
+    /// Maximum synthesis + validation repair rounds for `--auto-wire`.
+    #[arg(long, default_value_t = 5)]
+    auto_wire_max_rounds: usize,
+
     /// Testing only: record a Metal fault on the N-th request the engine
     /// serves (counted from 1 across reloads) so the fault recovery path can
     /// be exercised end to end.
@@ -710,6 +726,30 @@ fn run() -> Result<()> {
         machine_stats: cli.machine_stats,
         api_key: api_key(cli.api_key_file.as_deref(), cli.api_key)?,
     };
+    if let Some(url) = cli.auto_wire
+        && lily::serve::needs_auto_wire(&cli.model)
+    {
+        let api_key = std::env::var("LILY_WIRE_API_KEY").ok();
+        let mut synth = lily::graph_ir::OpenAiHttpSynthesizer::new(url)
+            .with_model(cli.auto_wire_model)
+            .with_api_key(api_key);
+        let opts = lily::graph_ir::WireOptions {
+            max_rounds: cli.auto_wire_max_rounds,
+            out_path: None,
+        };
+        let outcome =
+            lily::graph_ir::auto_wire_with_options(&cli.model, &mut synth, opts)?;
+        eprintln!(
+            "auto-wired {} in {} round(s): {} tensors consumed, {} skipped, {} fused group(s) ({} dispatches saved/layer) -> {}",
+            outcome.optimized_spec.name,
+            outcome.rounds_used,
+            outcome.validated.consumed_tensors,
+            outcome.validated.skipped_tensors,
+            outcome.optimization.fused_groups,
+            outcome.optimization.dispatches_saved_per_layer,
+            outcome.output_path.display()
+        );
+    }
     lily::serve::run(&cli.model, options)
 }
 

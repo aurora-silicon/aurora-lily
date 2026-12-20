@@ -1747,20 +1747,18 @@ fn warm_up<M: LanguageModel>(
         Some(Draw { params: &greedy, step: 0 }),
     )?;
     let decode_started = Instant::now();
-    for (step, (slot_in, slot_out)) in [(0, 1), (1, 0)].into_iter().enumerate() {
+    for (step, (slot_in, _slot_out)) in [(0, 1), (1, 0)].into_iter().enumerate() {
         let token = scratch.next_token().view(slot_in, &[1])?.to_u32()?[0];
-        let encoded = model.encode_decode_step(
+        crate::engine::submit_decode(
+            model,
             ctx,
-            &state,
+            &mut state,
             scratch,
             slot_in,
-            slot_out,
+            token,
             Draw { params: &greedy, step: step + 1 },
-        )?;
-        model.prepare_step_inputs(&mut state, scratch, token)?;
-        let pending = encoded.commit()?;
-        state.advance(1);
-        pending.wait()?;
+        )?
+        .wait()?;
     }
     let decode_secs = decode_started.elapsed().as_secs_f64();
     // Snapshot/restore compile no shaders but exercise the blit path once.
@@ -1843,8 +1841,52 @@ fn warm_up<M: LanguageModel>(
 
 // --- startup -----------------------------------------------------------------
 
-/// The `model_type` a checkpoint's `config.json` declares.
+/// Whether `model_type` is already served by a native hand-tuned or embedding
+/// backend rather than the declarative [`crate::graph_ir::GraphModel`] fallback.
+fn has_native_backend(model_type: &str) -> bool {
+    if model_type == crate::graph_ir::ARCH {
+        return false;
+    }
+    if EmbeddingBackend::identify(model_type).is_some() {
+        return true;
+    }
+    crate::dispatch_generation_model!(model_type, |_M| true, |_other| false)
+}
+
+/// Whether `model_dir` is a directory without `lily-graph.json` that is not
+/// already handled by a native hand-tuned or embedding backend.
+pub fn needs_auto_wire(model_dir: &Path) -> bool {
+    if !model_dir.is_dir() || model_dir.join("lily-graph.json").is_file() {
+        return false;
+    }
+    if std::env::var("LILY_USE_GRAPH_IR").as_deref() == Ok("1") {
+        return true;
+    }
+    !matches!(checkpoint_model_type(model_dir), Ok(arch) if has_native_backend(&arch))
+}
+
+fn read_graph_dims(model_dir: &Path) -> Option<crate::graph_ir::ModelDims> {
+    let bytes = std::fs::read(model_dir.join("lily-graph.json")).ok()?;
+    let spec: crate::graph_ir::ModelGraphSpec = serde_json::from_slice(&bytes).ok()?;
+    Some(spec.dims)
+}
+
+/// The `model_type` a checkpoint's `config.json` declares, or `"graph_ir"` when
+/// `lily-graph.json` is present and either no native backend matches or
+/// `LILY_USE_GRAPH_IR=1` is set.
 pub fn checkpoint_model_type(model_dir: &Path) -> Result<String> {
+    let has_graph = model_dir.is_dir() && model_dir.join("lily-graph.json").is_file();
+    if has_graph && std::env::var("LILY_USE_GRAPH_IR").as_deref() == Ok("1") {
+        return Ok(crate::graph_ir::ARCH.to_string());
+    }
+    if has_graph {
+        match read_config(model_dir).ok().and_then(|c| {
+            c.get("model_type").and_then(Value::as_str).map(str::to_string)
+        }) {
+            Some(native) if has_native_backend(&native) => return Ok(native),
+            _ => return Ok(crate::graph_ir::ARCH.to_string()),
+        }
+    }
     let config = read_config(model_dir)?;
     config.get("model_type").and_then(|v| v.as_str()).map(str::to_string).with_context(
         || format!("{} has no model_type", model_dir.join("config.json").display()),
@@ -1859,6 +1901,15 @@ fn read_config(model_dir: &Path) -> Result<Value> {
         return crate::mistral5::config(model_dir);
     }
     let path = model_dir.join("config.json");
+    if !path.exists()
+        && let Some(dims) = read_graph_dims(model_dir)
+    {
+        return Ok(serde_json::json!({
+            "model_type": crate::graph_ir::ARCH,
+            "eos_token_id": dims.eos_token_ids,
+            "max_position_embeddings": dims.max_position_embeddings,
+        }));
+    }
     let bytes =
         std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_slice(&bytes).context("parsing config.json")
@@ -1897,26 +1948,32 @@ fn gguf_config(path: &Path) -> Result<Value> {
     Ok(config)
 }
 
-/// `eos_token_id` from `config.json` (top level or `text_config`), int or list.
+/// `eos_token_id` from `config.json` (top level or `text_config`), int or list,
+/// falling back to `lily-graph.json`'s `dims.eos_token_ids` when absent/empty.
 fn checkpoint_eos_ids(model_dir: &Path) -> Result<Vec<u32>> {
     let config = read_config(model_dir)?;
     let value = config
         .get("eos_token_id")
         .or_else(|| config.get("text_config").and_then(|t| t.get("eos_token_id")));
-    Ok(match value {
+    let ids: Vec<u32> = match value {
         Some(Value::Number(n)) => n.as_u64().map(|v| v as u32).into_iter().collect(),
         Some(Value::Array(items)) => {
             items.iter().filter_map(|v| v.as_u64()).map(|v| v as u32).collect()
         }
         _ => Vec::new(),
-    })
+    };
+    if !ids.is_empty() {
+        return Ok(ids);
+    }
+    Ok(read_graph_dims(model_dir).map(|d| d.eos_token_ids).unwrap_or_default())
 }
 
-/// `max_position_embeddings` from `config.json` (top level or `text_config`);
-/// zero when the checkpoint does not declare one.
+/// `max_position_embeddings` from `config.json` (top level or `text_config`),
+/// falling back to `lily-graph.json`'s `dims.max_position_embeddings`; zero
+/// when neither declares one.
 fn checkpoint_max_position_embeddings(model_dir: &Path) -> Result<usize> {
     let config = read_config(model_dir)?;
-    Ok(config
+    let declared = config
         .get("max_position_embeddings")
         .or_else(|| {
             config.get("text_config").and_then(|t| {
@@ -1924,7 +1981,11 @@ fn checkpoint_max_position_embeddings(model_dir: &Path) -> Result<usize> {
             })
         })
         .and_then(Value::as_u64)
-        .unwrap_or(0) as usize)
+        .unwrap_or(0) as usize;
+    if declared > 0 {
+        return Ok(declared);
+    }
+    Ok(read_graph_dims(model_dir).map_or(0, |d| d.max_position_embeddings))
 }
 
 /// The per-request context the server enforces: the flag, capped by the

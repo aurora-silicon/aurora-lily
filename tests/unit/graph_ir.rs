@@ -921,3 +921,255 @@ fn assert_logits_close(label: &str, gpu: &[f32], cpu: &[f32]) {
         "{label}: parity mismatch cos={cos:.6} max_abs={max_abs:.6} rel_max={rel_max:.4} argmax={gpu_arg:?}/{cpu_arg:?}"
     );
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn checkpoint_model_type_detects_graph_ir_and_preserves_native() {
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct EnvGuard;
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: serialized by ENV_LOCK within this test process.
+            unsafe { std::env::remove_var("LILY_USE_GRAPH_IR") };
+        }
+    }
+    let _env_guard = EnvGuard;
+    // SAFETY: serialized by ENV_LOCK within this test process.
+    unsafe { std::env::remove_var("LILY_USE_GRAPH_IR") };
+
+    let mut spec = example_llama_spec();
+    spec.dims.eos_token_ids = vec![2, 9];
+    spec.dims.max_position_embeddings = 128;
+    let spec_json = serde_json::to_vec_pretty(&spec).expect("spec json");
+
+    // 1. Unknown model_type with lily-graph.json -> graph_ir.
+    let unknown_dir = TempDir::new("detect-unknown");
+    fs::write(
+        unknown_dir.path().join("config.json"),
+        serde_json::to_vec(&json!({ "model_type": "custom_unseen_mlx" })).expect("cfg"),
+    )
+    .expect("write config");
+    assert!(crate::serve::needs_auto_wire(unknown_dir.path()));
+    fs::write(unknown_dir.path().join("lily-graph.json"), &spec_json)
+        .expect("write graph");
+    assert!(!crate::serve::needs_auto_wire(unknown_dir.path()));
+    assert_eq!(
+        crate::serve::checkpoint_model_type(unknown_dir.path()).expect("type"),
+        crate::graph_ir::ARCH
+    );
+
+    // 2. Native model_type with lily-graph.json -> preserves native unless overridden.
+    let native_dir = TempDir::new("detect-native");
+    fs::write(
+        native_dir.path().join("config.json"),
+        serde_json::to_vec(&json!({ "model_type": "gemma4" })).expect("cfg"),
+    )
+    .expect("write config");
+    assert!(!crate::serve::needs_auto_wire(native_dir.path()));
+    fs::write(native_dir.path().join("lily-graph.json"), &spec_json)
+        .expect("write graph");
+    assert_eq!(
+        crate::serve::checkpoint_model_type(native_dir.path()).expect("native"),
+        "gemma4"
+    );
+
+    // 3. LILY_USE_GRAPH_IR=1 overrides native model_type when lily-graph.json exists.
+    // SAFETY: serialized by ENV_LOCK within this test process.
+    unsafe { std::env::set_var("LILY_USE_GRAPH_IR", "1") };
+    assert_eq!(
+        crate::serve::checkpoint_model_type(native_dir.path()).expect("override"),
+        crate::graph_ir::ARCH
+    );
+    // SAFETY: serialized by ENV_LOCK within this test process.
+    unsafe { std::env::remove_var("LILY_USE_GRAPH_IR") };
+
+    // 4. Directory with lily-graph.json and no config.json -> graph_ir.
+    let bare_dir = TempDir::new("detect-bare");
+    fs::write(bare_dir.path().join("lily-graph.json"), &spec_json)
+        .expect("write graph");
+    assert_eq!(
+        crate::serve::checkpoint_model_type(bare_dir.path()).expect("bare"),
+        crate::graph_ir::ARCH
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn graph_model_serves_synthetic_mlx_checkpoint() {
+    use crate::engine::{
+        Capabilities, DecodeStateApi, Draw, LanguageModel, LoadOptions, MemoryPolicy,
+        Prefill, ScratchApi, SnapshotApi,
+    };
+    use crate::kernels::sample::SamplingParams;
+
+    let dir = TempDir::new("graph-model");
+    let mut spec = example_llama_spec();
+    spec.dims.vocab_size = 128;
+    spec.dims.hidden_size = 256;
+    spec.dims.intermediate_size = 512;
+    spec.dims.num_attention_heads = 4;
+    spec.dims.num_key_value_heads = 2;
+    spec.dims.head_dim = 64;
+    spec.dims.max_position_embeddings = 128;
+    spec.dims.eos_token_ids = vec![2, 15];
+
+    let weights = build_synthetic_llama_dir(dir.path(), &spec, 4, 4, 4, 8, 8);
+    // Overwrite config.json with an unseen model_type so auto-detection picks graph_ir.
+    fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_vec_pretty(&json!({
+            "model_type": "custom_mlx_graph_test",
+            "eos_token_id": [2, 15],
+        }))
+        .expect("cfg"),
+    )
+    .expect("write config");
+    fs::write(
+        dir.path().join("lily-graph.json"),
+        serde_json::to_vec_pretty(&spec).expect("spec"),
+    )
+    .expect("write lily-graph.json");
+
+    assert_eq!(
+        crate::serve::checkpoint_model_type(dir.path()).expect("detect"),
+        crate::graph_ir::ARCH
+    );
+
+    let ctx = crate::metal::MetalContext::new().expect("gpu ctx");
+    let model = GraphModel::load(&ctx, dir.path(), &LoadOptions::default())
+        .expect("GraphModel::load");
+    assert_eq!(model.vocab_size(), 128);
+    assert_eq!(model.eos_token_ids(), vec![2, 15]);
+    assert_eq!(model.max_position_embeddings(), 128);
+
+    let caps = Capabilities::of(&model, 64, 0);
+    assert_eq!(caps.model, crate::graph_ir::ARCH);
+    assert!(!caps.disk);
+    assert_eq!(caps.draft_tokens, 0);
+    assert_eq!(caps.gpu_rows, 0);
+
+    let mut state = model.new_state(&ctx, 16).expect("new_state");
+    assert_eq!(
+        model.session_bytes(16, 0),
+        Some(state.bytes() as u64),
+        "session_bytes must match allocated KV cache bytes"
+    );
+    let mut scratch = model.new_scratch_with_capacity(&ctx, 16).expect("new_scratch");
+    let greedy = SamplingParams::greedy();
+
+    // 1. Prefill chunk cancellation stops cleanly at chunk boundary (0 here).
+    let prompt = [3u32, 17, 42, 7];
+    let stopped = model
+        .prefill_until(&ctx, &mut state, &mut scratch, &prompt, None, &|| true)
+        .expect("prefill_until stopped");
+    assert_eq!(stopped, 0);
+    assert_eq!(state.pos(), 0);
+
+    // 2. Full prefill with greedy draw matches CPU reference.
+    scratch.begin_request();
+    model
+        .prefill(
+            &ctx,
+            &mut state,
+            &mut scratch,
+            &prompt,
+            Some(Draw { params: &greedy, step: 0 }),
+        )
+        .expect("prefill");
+    assert_eq!(state.pos(), prompt.len());
+    let mut cpu = CpuRefModel::new(&spec, &weights);
+    let cpu_prefill = cpu.forward(&prompt);
+    let gpu_prefill = scratch.logits().to_f32().expect("prefill logits");
+    assert_logits_close("graph_model_prefill", &gpu_prefill, &cpu_prefill);
+    let first_tok =
+        scratch.next_token().view(0, &[1]).expect("tok0").to_u32().expect("u32")[0];
+    let expected_first = cpu_prefill
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .expect("argmax")
+        .0 as u32;
+    assert_eq!(first_tok, expected_first);
+
+    // 3. Snapshot + single decode step + truncate + re-decode must match bit-for-bit.
+    let snap = state.snapshot(&ctx).expect("snapshot");
+    assert_eq!(snap.pos(), prompt.len());
+    assert_eq!(snap.bytes(), 0);
+
+    crate::engine::submit_decode(
+        &model,
+        &ctx,
+        &mut state,
+        &scratch,
+        0,
+        first_tok,
+        Draw { params: &greedy, step: 1 },
+    )
+    .expect("submit_decode")
+    .wait()
+    .expect("wait decode");
+    assert_eq!(state.pos(), prompt.len() + 1);
+    let cpu_step1 = cpu.forward(&[first_tok]);
+    let gpu_step1 = scratch.logits().to_f32().expect("step1 logits");
+    assert_logits_close("graph_model_decode1", &gpu_step1, &cpu_step1);
+
+    // Decode one extra token, then truncate back to prompt.len() and verify exact replay.
+    let tok2 =
+        scratch.next_token().view(1, &[1]).expect("tok1").to_u32().expect("u32")[0];
+    crate::engine::submit_decode(
+        &model,
+        &ctx,
+        &mut state,
+        &scratch,
+        1,
+        tok2,
+        Draw { params: &greedy, step: 2 },
+    )
+    .expect("submit_decode 2")
+    .wait()
+    .expect("wait decode 2");
+    assert_eq!(state.pos(), prompt.len() + 2);
+
+    state.truncate(prompt.len());
+    assert_eq!(state.pos(), prompt.len());
+    crate::engine::submit_decode(
+        &model,
+        &ctx,
+        &mut state,
+        &scratch,
+        0,
+        first_tok,
+        Draw { params: &greedy, step: 1 },
+    )
+    .expect("submit_decode replay")
+    .wait()
+    .expect("wait replay");
+    let gpu_replay = scratch.logits().to_f32().expect("replay logits");
+    for (i, (&a, &b)) in gpu_step1.iter().zip(&gpu_replay).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "truncate replay logit {i}");
+    }
+
+    // 4. Growth and prefix fork keep state intact.
+    state.restore(&ctx, &snap).expect("restore");
+    let mut fork = model.new_state(&ctx, 2).expect("fork");
+    fork.copy_prefix_from(&ctx, &state, prompt.len()).expect("copy_prefix_from");
+    fork.restore(&ctx, &snap).expect("fork restore");
+    assert_eq!(fork.pos(), prompt.len());
+    crate::engine::submit_decode(
+        &model,
+        &ctx,
+        &mut fork,
+        &scratch,
+        0,
+        first_tok,
+        Draw { params: &greedy, step: 1 },
+    )
+    .expect("fork decode")
+    .wait()
+    .expect("wait fork");
+    let gpu_fork = scratch.logits().to_f32().expect("fork logits");
+    for (i, (&a, &b)) in gpu_step1.iter().zip(&gpu_fork).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "fork logit {i}");
+    }
+}
