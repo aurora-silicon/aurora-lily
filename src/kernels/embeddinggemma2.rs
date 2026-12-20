@@ -1216,9 +1216,16 @@ fn dispatch_i8_sets_shader(
 }
 
 /// Quantizes an F32 activation matrix `x [m, k]` directly into `scratch` once
-/// (`eg2_quant_f32_to_i8_g32_b_m32`) and dispatches one or more `Q8_0`
-/// projections in chunks of up to 3 (`eg2_i8_q8_0_sets_m64`), writing F32
-/// outputs. Requires `ctx.matrix16_int8()` and `scratch.byte_len() >=
+/// and dispatches one or more `Q8_0` projections, writing F32 outputs.
+///
+/// - For `RowMajor` weights: quantizes into `MatB_i8` (`eg2_quant_f32_to_i8_g32_b_m32`)
+///   and dispatches `eg2_i8_q8_0_sets_m64` in chunks of up to 3.
+/// - For `Q8_0NaxTile16x32` repacked weights: quantizes into `MatA_i8`
+///   (`eg2_quant_f32_to_i8_g32_a_m32`) and dispatches
+///   `eg2_i8_q8_0_repacked_sets_m64n64` in chunks of up to 4, reading
+///   `Q8_0NaxTile16x32` directly as `MatB_i8` with aligned vector loads.
+///
+/// Requires `ctx.matrix16_int8()` and `scratch.byte_len() >=
 /// i8_scratch_bytes(m, k, false)`.
 #[cfg(target_os = "linux")]
 pub(crate) fn dispatch_i8_q8_0_sets_f32(
@@ -1233,14 +1240,84 @@ pub(crate) fn dispatch_i8_q8_0_sets_f32(
     let w0 = sets[0].0;
     let k = w0.cols;
     ensure!(x_f32.dtype() == DType::F32 && x_f32.numel() >= m * k, "i8 q8_0 F32 input");
-    let (aq_b, am_b, _) = i8_scratch_bindings(scratch, m, k, false)
+    let (aq, am, _) = i8_scratch_bindings(scratch, m, k, false)
         .ok_or_else(|| anyhow::anyhow!("i8 scratch too small for {m}x{k}"))?;
     crate::kernels::ensure_disjoint(x_f32, scratch, "eg2 quant_f32_i8 x/scratch")?;
+
+    if w0.layout == glm53::QWeightLayout::Q8_0NaxTile16x32 {
+        let q_pipe = ctx.pipeline(
+            "eg2_quant_f32_to_i8_g32_a_m32",
+            SOURCE_GEMM,
+            MslVersion::V4_0,
+        )?;
+        pass.dispatch_at(
+            &q_pipe,
+            &[x_f32.binding(), aq, am],
+            &[&u32_bytes(m), &u32_bytes(k)],
+            Grid::Threadgroups {
+                groups: (k / 32, m.div_ceil(32), 1),
+                threadgroup: (128, 1, 1),
+            },
+        )?;
+        pass.memory_barrier()?;
+
+        let gemm_pipe = ctx.pipeline(
+            "eg2_i8_q8_0_repacked_sets_m64n64",
+            SOURCE_GEMM,
+            MslVersion::V4_0,
+        )?;
+        for chunk in sets.chunks(4) {
+            let y0b = chunk[0].1.binding();
+            let mut w_binds = [w0.t.binding(); 4];
+            let mut y_binds = [y0b; 4];
+            let mut groups_x = 0usize;
+            let mut ns = [0usize; 4];
+            for (s, &(w, y)) in chunk.iter().enumerate() {
+                ensure!(
+                    w.ty == GgmlType::Q8_0
+                        && w.layout == glm53::QWeightLayout::Q8_0NaxTile16x32
+                        && w.cols == k
+                        && glm53::repacked_q8_0_fits_u32(w),
+                    "i8 repacked q8_0 weight mismatch"
+                );
+                check_f32(&[y], "i8 repacked q8_0 out")?;
+                ensure!(y.numel() >= m * w.rows);
+                crate::kernels::ensure_disjoint(scratch, y, "i8 repacked q8_0 scratch/y")?;
+                crate::kernels::ensure_disjoint(&w.t, y, "i8 repacked q8_0 w/y")?;
+                w_binds[s] = w.t.binding();
+                y_binds[s] = y.binding();
+                ns[s] = w.rows;
+                groups_x += w.rows.div_ceil(64);
+            }
+            let params = [
+                &u32_bytes(k)[..],
+                &u32_bytes(m),
+                &u32_bytes(ns[0]),
+                &u32_bytes(ns[1]),
+                &u32_bytes(ns[2]),
+                &u32_bytes(ns[3]),
+            ];
+            pass.dispatch_at(
+                &gemm_pipe,
+                &[
+                    aq, am, w_binds[0], w_binds[1], w_binds[2], w_binds[3], y_binds[0],
+                    y_binds[1], y_binds[2], y_binds[3],
+                ],
+                &params,
+                Grid::Threadgroups {
+                    groups: (groups_x, m.div_ceil(64), 1),
+                    threadgroup: (128, 1, 1),
+                },
+            )?;
+        }
+        return Ok(());
+    }
+
     let q_pipe =
         ctx.pipeline("eg2_quant_f32_to_i8_g32_b_m32", SOURCE_GEMM, MslVersion::V4_0)?;
     pass.dispatch_at(
         &q_pipe,
-        &[x_f32.binding(), aq_b, am_b],
+        &[x_f32.binding(), aq, am],
         &[&u32_bytes(m), &u32_bytes(k)],
         Grid::Threadgroups {
             groups: (k / 32, m.div_ceil(32), 1),
@@ -1259,7 +1336,10 @@ pub(crate) fn dispatch_i8_q8_0_sets_f32(
         let mut ns = [0usize; 3];
         for (s, &(w, y)) in chunk.iter().enumerate() {
             ensure!(
-                w.ty == GgmlType::Q8_0 && w.cols == k && w.row_bytes == w0.row_bytes,
+                w.ty == GgmlType::Q8_0
+                    && w.layout == glm53::QWeightLayout::RowMajor
+                    && w.cols == k
+                    && w.row_bytes == w0.row_bytes,
                 "i8 q8_0 weight mismatch"
             );
             check_f32(&[y], "i8 q8_0 out")?;
@@ -1282,7 +1362,7 @@ pub(crate) fn dispatch_i8_q8_0_sets_f32(
         pass.dispatch_at(
             &gemm_pipe,
             &[
-                aq_b, am_b, w_binds[0], w_binds[1], w_binds[2], y_binds[0], y_binds[1],
+                aq, am, w_binds[0], w_binds[1], w_binds[2], y_binds[0], y_binds[1],
                 y_binds[2],
             ],
             &params,
