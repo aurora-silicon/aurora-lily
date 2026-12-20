@@ -168,42 +168,74 @@ vec2 cmatq_ozaki_lo(vec2 x, vec2 hi) {
     return lo;
 }
 
-#define CMATQ_Q8_F32_LOAD_A_16(m_hi, m_lo, xa, a0, a1, k4, r0, r1, a_odd)                  \
+#define CMATQ_Q8_F32_LOAD_A_32(m0_hi, m0_lo, m1_hi, m1_lo, xa, a0, a1, k4, r0, r1, a_odd)  \
     {                                                                                       \
         const vec4 f00 = (xa).v[(a0) + (k4) + 0u];                                          \
         const vec4 f01 = (xa).v[(a0) + (k4) + 1u];                                          \
+        const vec4 f02 = (xa).v[(a0) + (k4) + 4u];                                          \
+        const vec4 f03 = (xa).v[(a0) + (k4) + 5u];                                          \
         const vec2 p00 = ((a_odd) != 0u ? f00.yw : f00.xz) * CMATQ_OZ_PRESCALE;             \
         const vec2 p01 = ((a_odd) != 0u ? f01.yw : f01.xz) * CMATQ_OZ_PRESCALE;             \
+        const vec2 p02 = ((a_odd) != 0u ? f02.yw : f02.xz) * CMATQ_OZ_PRESCALE;             \
+        const vec2 p03 = ((a_odd) != 0u ? f03.yw : f03.xz) * CMATQ_OZ_PRESCALE;             \
         const uint h00 = packHalf2x16(p00);                                                 \
         const uint h01 = packHalf2x16(p01);                                                 \
+        const uint h02 = packHalf2x16(p02);                                                 \
+        const uint h03 = packHalf2x16(p03);                                                 \
         const vec2 l00 = cmatq_ozaki_lo(p00, unpackHalf2x16(h00));                          \
         const vec2 l01 = cmatq_ozaki_lo(p01, unpackHalf2x16(h01));                          \
-        (m_hi)[0] = uint16BitsToHalf(uint16_t(h00));                                        \
-        (m_hi)[1] = uint16BitsToHalf(uint16_t(h00 >> 16u));                                \
-        (m_hi)[2] = uint16BitsToHalf(uint16_t(h01));                                        \
-        (m_hi)[3] = uint16BitsToHalf(uint16_t(h01 >> 16u));                                \
-        (m_lo)[0] = float16_t(l00.x); (m_lo)[1] = float16_t(l00.y);                         \
-        (m_lo)[2] = float16_t(l01.x); (m_lo)[3] = float16_t(l01.y);                         \
+        const vec2 l02 = cmatq_ozaki_lo(p02, unpackHalf2x16(h02));                          \
+        const vec2 l03 = cmatq_ozaki_lo(p03, unpackHalf2x16(h03));                          \
+        (m0_hi)[0] = uint16BitsToHalf(uint16_t(h00));                                       \
+        (m0_hi)[1] = uint16BitsToHalf(uint16_t(h00 >> 16u));                                \
+        (m0_hi)[2] = uint16BitsToHalf(uint16_t(h01));                                       \
+        (m0_hi)[3] = uint16BitsToHalf(uint16_t(h01 >> 16u));                                \
+        (m1_hi)[0] = uint16BitsToHalf(uint16_t(h02));                                       \
+        (m1_hi)[1] = uint16BitsToHalf(uint16_t(h02 >> 16u));                                \
+        (m1_hi)[2] = uint16BitsToHalf(uint16_t(h03));                                       \
+        (m1_hi)[3] = uint16BitsToHalf(uint16_t(h03 >> 16u));                                \
+        (m0_lo)[0] = float16_t(l00.x); (m0_lo)[1] = float16_t(l00.y);                       \
+        (m0_lo)[2] = float16_t(l01.x); (m0_lo)[3] = float16_t(l01.y);                       \
+        (m1_lo)[0] = float16_t(l02.x); (m1_lo)[1] = float16_t(l02.y);                       \
+        (m1_lo)[2] = float16_t(l03.x); (m1_lo)[3] = float16_t(l03.y);                       \
         if ((r0) == (r1)) {                                                                 \
-            (m_hi)[4] = (m_hi)[0]; (m_hi)[5] = (m_hi)[1];                                   \
-            (m_hi)[6] = (m_hi)[2]; (m_hi)[7] = (m_hi)[3];                                   \
-            (m_lo)[4] = (m_lo)[0]; (m_lo)[5] = (m_lo)[1];                                   \
-            (m_lo)[6] = (m_lo)[2]; (m_lo)[7] = (m_lo)[3];                                   \
+            (m0_hi)[4] = (m0_hi)[0]; (m0_hi)[5] = (m0_hi)[1];                               \
+            (m0_hi)[6] = (m0_hi)[2]; (m0_hi)[7] = (m0_hi)[3];                               \
+            (m1_hi)[4] = (m1_hi)[0]; (m1_hi)[5] = (m1_hi)[1];                               \
+            (m1_hi)[6] = (m1_hi)[2]; (m1_hi)[7] = (m1_hi)[3];                               \
+            (m0_lo)[4] = (m0_lo)[0]; (m0_lo)[5] = (m0_lo)[1];                               \
+            (m0_lo)[6] = (m0_lo)[2]; (m0_lo)[7] = (m0_lo)[3];                               \
+            (m1_lo)[4] = (m1_lo)[0]; (m1_lo)[5] = (m1_lo)[1];                               \
+            (m1_lo)[6] = (m1_lo)[2]; (m1_lo)[7] = (m1_lo)[3];                               \
         } else {                                                                            \
             const vec4 f10 = (xa).v[(a1) + (k4) + 0u];                                      \
             const vec4 f11 = (xa).v[(a1) + (k4) + 1u];                                      \
+            const vec4 f12 = (xa).v[(a1) + (k4) + 4u];                                      \
+            const vec4 f13 = (xa).v[(a1) + (k4) + 5u];                                      \
             const vec2 p10 = ((a_odd) != 0u ? f10.yw : f10.xz) * CMATQ_OZ_PRESCALE;         \
             const vec2 p11 = ((a_odd) != 0u ? f11.yw : f11.xz) * CMATQ_OZ_PRESCALE;         \
+            const vec2 p12 = ((a_odd) != 0u ? f12.yw : f12.xz) * CMATQ_OZ_PRESCALE;         \
+            const vec2 p13 = ((a_odd) != 0u ? f13.yw : f13.xz) * CMATQ_OZ_PRESCALE;         \
             const uint h10 = packHalf2x16(p10);                                             \
             const uint h11 = packHalf2x16(p11);                                             \
+            const uint h12 = packHalf2x16(p12);                                             \
+            const uint h13 = packHalf2x16(p13);                                             \
             const vec2 l10 = cmatq_ozaki_lo(p10, unpackHalf2x16(h10));                      \
             const vec2 l11 = cmatq_ozaki_lo(p11, unpackHalf2x16(h11));                      \
-            (m_hi)[4] = uint16BitsToHalf(uint16_t(h10));                                    \
-            (m_hi)[5] = uint16BitsToHalf(uint16_t(h10 >> 16u));                            \
-            (m_hi)[6] = uint16BitsToHalf(uint16_t(h11));                                    \
-            (m_hi)[7] = uint16BitsToHalf(uint16_t(h11 >> 16u));                            \
-            (m_lo)[4] = float16_t(l10.x); (m_lo)[5] = float16_t(l10.y);                     \
-            (m_lo)[6] = float16_t(l11.x); (m_lo)[7] = float16_t(l11.y);                     \
+            const vec2 l12 = cmatq_ozaki_lo(p12, unpackHalf2x16(h12));                      \
+            const vec2 l13 = cmatq_ozaki_lo(p13, unpackHalf2x16(h13));                      \
+            (m0_hi)[4] = uint16BitsToHalf(uint16_t(h10));                                   \
+            (m0_hi)[5] = uint16BitsToHalf(uint16_t(h10 >> 16u));                            \
+            (m0_hi)[6] = uint16BitsToHalf(uint16_t(h11));                                   \
+            (m0_hi)[7] = uint16BitsToHalf(uint16_t(h11 >> 16u));                            \
+            (m1_hi)[4] = uint16BitsToHalf(uint16_t(h12));                                   \
+            (m1_hi)[5] = uint16BitsToHalf(uint16_t(h12 >> 16u));                            \
+            (m1_hi)[6] = uint16BitsToHalf(uint16_t(h13));                                   \
+            (m1_hi)[7] = uint16BitsToHalf(uint16_t(h13 >> 16u));                            \
+            (m0_lo)[4] = float16_t(l10.x); (m0_lo)[5] = float16_t(l10.y);                   \
+            (m0_lo)[6] = float16_t(l11.x); (m0_lo)[7] = float16_t(l11.y);                   \
+            (m1_lo)[4] = float16_t(l12.x); (m1_lo)[5] = float16_t(l12.y);                   \
+            (m1_lo)[6] = float16_t(l13.x); (m1_lo)[7] = float16_t(l13.y);                   \
         }                                                                                   \
     }
 
@@ -442,42 +474,32 @@ void main() {
 #ifdef CMATQ_Q8_0_F32
     const uint n_blocks = K >> 5u;
     const uint q_lane_u16 = 1u + (lane_row >> 1u);
-    // Split half-block weight loads (pq0 then pq1 + dh) to stay within the
-    // 9-load in-flight queue and keep live registers low across K iterations.
+    // Batch the full 32-element Q8_0 block (all activation loads for r0/r1,
+    // then all 12 u16 weight loads for dh/pq0/pq1) before the 4 cooperative
+    // matrix multiplies so memory latency overlaps across the whole block,
+    // matching `glm53_cmat_q8_0_ozaki_n16_sk8_f16`'s load schedule while
+    // keeping the `2^-8` overflow prescale.
     for (uint blk = sg; blk < n_blocks; blk += uint(CMATQ_SK)) {
+        const uint k4 = blk * 8u;
+        CMATQ_F32_MAT_A ma0_hi, ma0_lo, ma1_hi, ma1_lo;
+        CMATQ_Q8_F32_LOAD_A_32(ma0_hi, ma0_lo, ma1_hi, ma1_lo, xa, a0_base, a1_base, k4, r0, r1, a_odd)
         const uint boff = blk * 17u;
         const uint q0o = boff + q_lane_u16;
         const uint q1o = q0o + 8u;
-        const uint k4 = blk * 8u;
-        MatC bhi = MatC(0.0);
-        MatC blo = MatC(0.0);
-        {
-            uint pq0[4];
-            [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                pq0[c] = uint(w16.v[wrow0[c] + q0o]);
-            }
-            CMATQ_F32_MAT_A ma_hi, ma_lo;
-            CMATQ_Q8_F32_LOAD_A_16(ma_hi, ma_lo, xa, a0_base, a1_base, k4, r0, r1, a_odd)
-            CMATQ_F32_MAT_B mb;
-            CMATQ_Q8_F32_RAW_HALF(mb, pq0)
-            bhi = coopMatMulAdd(ma_hi, mb, bhi);
-            blo = coopMatMulAdd(ma_lo, mb, blo);
+        uint dh[4], pq0[4], pq1[4];
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            const uint rb = wrow0[c];
+            dh[c]  = uint(w16.v[rb + boff]);
+            pq0[c] = uint(w16.v[rb + q0o]);
+            pq1[c] = uint(w16.v[rb + q1o]);
         }
-        uint dh[4];
-        {
-            uint pq1[4];
-            [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                const uint rb = wrow0[c];
-                pq1[c] = uint(w16.v[rb + q1o]);
-                dh[c]  = uint(w16.v[rb + boff]);
-            }
-            CMATQ_F32_MAT_B mb;
-            CMATQ_Q8_F32_RAW_HALF(mb, pq1)
-            CMATQ_F32_MAT_A ma_hi, ma_lo;
-            CMATQ_Q8_F32_LOAD_A_16(ma_hi, ma_lo, xa, a0_base, a1_base, k4 + 4u, r0, r1, a_odd)
-            bhi = coopMatMulAdd(ma_hi, mb, bhi);
-            blo = coopMatMulAdd(ma_lo, mb, blo);
-        }
+        CMATQ_F32_MAT_B mb0, mb1;
+        CMATQ_Q8_F32_RAW_HALF(mb0, pq0)
+        CMATQ_Q8_F32_RAW_HALF(mb1, pq1)
+        MatC bhi = coopMatMulAdd(ma0_hi, mb0, MatC(0.0));
+        bhi = coopMatMulAdd(ma1_hi, mb1, bhi);
+        MatC blo = coopMatMulAdd(ma0_lo, mb0, MatC(0.0));
+        blo = coopMatMulAdd(ma1_lo, mb1, blo);
         [[unroll]] for (uint c = 0u; c < 4u; c++) {
             const float dc = cmatq_h2f(dh[c]) * CMATQ_OZ_UNSCALE;
             acc0[c]      = fma(dc, bhi[c]      + blo[c]      * CMATQ_OZ_INV, acc0[c]);
