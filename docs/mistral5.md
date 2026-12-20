@@ -102,7 +102,9 @@ round each float input to BF16 and also multiply the BF16 residual of
 that rounding, accumulating both products in float. With at least 128
 rows and 24 KiB of workgroup memory, the GPU groups the ten selections
 per token by expert. Each tile evaluates up to sixteen selections with
-the same MXFP4 weights and writes results back in router order. Smaller
+the same MXFP4 weights using a 4-subgroup shared-LUT kernel (`nano_mx_fast`,
+bit-identical to `nano_mx`; set `LILY_NANO_MX_FAST=0` to use the original
+single-subgroup kernel) and writes results back in router order. Smaller
 wide batches group four selections at a time with the original float
 arithmetic. The indexer scores up to 32 queries at once, keeping each
 query's causal limit and its own 2,048 selected keys. At 1,024 rows
