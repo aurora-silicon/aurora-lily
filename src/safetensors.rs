@@ -25,6 +25,8 @@ pub enum SafetensorsDType {
     U8,
     /// OCP FP8 E4M3FN bytes (NVFP4 block scales, MXFP8 weights).
     F8E4M3,
+    /// 64-bit signed integer metadata (e.g. oMLX PLE hashing constants).
+    I64,
     Other(String),
 }
 
@@ -36,6 +38,7 @@ impl SafetensorsDType {
             "U32" => Self::U32,
             "U8" => Self::U8,
             "F8_E4M3" => Self::F8E4M3,
+            "I64" => Self::I64,
             other => Self::Other(other.to_string()),
         }
     }
@@ -45,6 +48,7 @@ impl SafetensorsDType {
             Self::U8 | Self::F8E4M3 => Some(1),
             Self::BF16 => Some(2),
             Self::F32 | Self::U32 => Some(4),
+            Self::I64 => Some(8),
             Self::Other(_) => None,
         }
     }
@@ -296,8 +300,9 @@ fn parse_shard_header(path: &Path) -> Result<HashMap<String, TensorMeta>> {
             "tensor {name} ends at {end}, past file size {file_len}"
         );
         let byte_len = rel_end - rel_start;
-        usize::try_from(byte_len)
-            .with_context(|| format!("tensor {name} byte length {byte_len} exceeds usize"))?;
+        usize::try_from(byte_len).with_context(|| {
+            format!("tensor {name} byte length {byte_len} exceeds usize")
+        })?;
         let dtype = SafetensorsDType::from_str(&entry.dtype);
         if let Some(elem_size) = dtype.size() {
             let numel = entry

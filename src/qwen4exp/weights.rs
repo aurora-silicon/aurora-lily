@@ -24,15 +24,21 @@ use crate::weights::{
     LinearWeights, Loader, MlpWeights, MoeWeights, QuantWeights, expect_shape,
 };
 
-use super::config::{LayerType, Q8Group, Qwen4ExpConfig, StoragePolicy, VISION_PREFIX};
+use super::config::{
+    CheckpointLayout, LayerType, OMLX_VISION_PREFIX, Q8Group, Qwen4ExpConfig,
+    StoragePolicy, VISION_PREFIX,
+};
 use super::ngram::{self, NgramStorage, NgramTable, PagedTable};
 use super::vision_weights::{self, VisionWeights};
 
 const PREFIX: &str = "model.language_model.";
+const OMLX_PREFIX: &str = "language_model.model.";
+const OMLX_LM_HEAD: &str = "language_model.lm_head";
 /// Skipped tensors: the draft head (`mtp.*`) is only read when the caller
 /// asks for it, and the vision tower only when it is loaded.
 const SKIP_PREFIXES_TEXT_ONLY: &[&str] = &[VISION_PREFIX, "mtp."];
 const SKIP_PREFIXES_WITH_VISION: &[&str] = &["mtp."];
+const OMLX_SKIP_PREFIXES: &[&str] = &[OMLX_VISION_PREFIX, "mtp."];
 const MTP_PREFIX: &str = "mtp.";
 /// The draft head's own 4-bit copy of `lm_head` (`--draft-q4`).
 const MTP_LM_HEAD: &str = "mtp.lm_head";
@@ -70,7 +76,10 @@ impl HcWeights {
             }
         }
         let down = one(&self.down)?;
-        if !matches!(down.ty, GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0 | GgmlType::Q5K) {
+        if !matches!(
+            down.ty,
+            GgmlType::F16 | GgmlType::Bf16 | GgmlType::Q8_0 | GgmlType::Q5K
+        ) {
             return None;
         }
         let up = one(&self.up)?;
@@ -517,10 +526,13 @@ fn auto_expert_slots(
     let (mut experts, mut other) = (0u64, 0u64);
     for name in ckpt.names() {
         let bytes = ckpt.meta(name)?.byte_len() as u64;
-        if name.starts_with(PREFIX) && name.contains(".mlp.experts.") {
+        if (name.starts_with(PREFIX) || name.starts_with(OMLX_PREFIX))
+            && (name.contains(".mlp.experts.") || name.contains(".mlp.switch_mlp."))
+        {
             experts += bytes;
         } else if storage == NgramStorage::Paged
-            && name.contains("ngram_embedding.shard_")
+            && (name.contains("ngram_embedding.shard_")
+                || name.contains("ngram_embedding.shards."))
         {
             // Read from the files on demand; the page cache holds what it can.
         } else {
@@ -576,15 +588,30 @@ fn load_ffn(
 ) -> Result<Box<MoeWeights>> {
     let h = config.hidden_size;
     let (e, i) = (config.num_experts, config.moe_intermediate_size);
-    let gate = loader.linear(&[&format!("{p}mlp.gate")], h)?;
-    gate.expect_features(e, h, "router gate")?;
+    let gate_base = format!("{p}mlp.gate");
+    let gate = if config.checkpoint_layout == CheckpointLayout::Omlx
+        && loader.checkpoint().meta(&format!("{gate_base}.scales")).is_none()
+    {
+        loader.linear_bf16(&gate_base, e, h)?
+    } else {
+        let gate = loader.linear(&[&gate_base], h)?;
+        gate.expect_features(e, h, "router gate")?;
+        gate
+    };
+    let experts_dir = if config.checkpoint_layout == CheckpointLayout::Omlx {
+        "switch_mlp"
+    } else {
+        "experts"
+    };
     let (expert_gate, expert_up, expert_down, slot_of, cache_link) = match cache {
         Some((cache, layer)) => {
             // The layer's experts live in the cache's slab (filled by the
             // caller); its tensors are consumed by the cache, not the loader.
             for name in ["gate_proj", "up_proj", "down_proj"] {
                 for suffix in ["weight", "scales", "biases"] {
-                    loader.mark_consumed(&format!("{p}mlp.experts.{name}.{suffix}"));
+                    loader.mark_consumed(&format!(
+                        "{p}mlp.{experts_dir}.{name}.{suffix}"
+                    ));
                 }
             }
             let (g, u, d, t) = cache.layer_weights(layer)?;
@@ -598,12 +625,13 @@ fn load_ffn(
         }
         None => {
             let expert_gate =
-                loader.linear(&[&format!("{p}mlp.experts.gate_proj")], h)?;
+                loader.linear(&[&format!("{p}mlp.{experts_dir}.gate_proj")], h)?;
             expert_gate.expect_features(e * i, h, "expert gate_proj")?;
-            let expert_up = loader.linear(&[&format!("{p}mlp.experts.up_proj")], h)?;
+            let expert_up =
+                loader.linear(&[&format!("{p}mlp.{experts_dir}.up_proj")], h)?;
             expert_up.expect_features(e * i, h, "expert up_proj")?;
             let expert_down =
-                loader.linear(&[&format!("{p}mlp.experts.down_proj")], i)?;
+                loader.linear(&[&format!("{p}mlp.{experts_dir}.down_proj")], i)?;
             expert_down.expect_features(e * h, i, "expert down_proj")?;
             (expert_gate, expert_up, expert_down, None, None)
         }
@@ -730,14 +758,87 @@ fn load_attn(
 fn load_ple(
     loader: &Loader<'_>,
     p: &str,
-    config: &Qwen4ExpConfig,
+    layout: CheckpointLayout,
+    h: usize,
+    wide: usize,
+    ple: &mut super::config::PleConfig,
     storage: NgramStorage,
 ) -> Result<PleWeights> {
-    let ple = config.ple.as_ref().expect("PLE layer without PLE config");
-    let h = config.hidden_size;
-    let wide = config.hc_width();
     let pp = format!("{p}ple.");
-    let shard_names = ngram::shard_bases(&pp, ple.table_shards);
+    let shard_names =
+        ngram::detect_shard_bases(loader.checkpoint(), &pp, ple.table_shards);
+    if layout == CheckpointLayout::Omlx {
+        let multipliers = loader.read_i64_as_u64(
+            &format!("{pp}ple_embedding.layer_multipliers"),
+            ple.ngram_size,
+        )?;
+        let offsets = loader.read_i64_as_u64(
+            &format!("{pp}ple_embedding.ngram_heads_offsets"),
+            ple.ngram_heads(),
+        )?;
+        let vocab_sizes = loader.read_i64_as_u64(
+            &format!("{pp}ple_embedding.ngram_heads_vocab_sizes"),
+            ple.ngram_heads(),
+        )?;
+        loader.check_weight_scale_one(&format!(
+            "{pp}ple_embedding.ngram_embedding.weight_scale"
+        ))?;
+        let head_dim = ple.head_dim();
+        let mut total_rows = 0usize;
+        let mut table_bits = None;
+        let mut table_gs = None;
+        for base in &shard_names {
+            let wm = loader
+                .checkpoint()
+                .meta(&format!("{base}.weight"))
+                .with_context(|| format!("{base}.weight missing"))?;
+            let sm = loader
+                .checkpoint()
+                .meta(&format!("{base}.scales"))
+                .with_context(|| format!("{base}.scales missing"))?;
+            ensure!(
+                wm.shape.len() == 2
+                    && sm.shape.len() == 2
+                    && wm.shape[0] == sm.shape[0],
+                "{base}: unexpected n-gram shard shapes {:?} / {:?}",
+                wm.shape,
+                sm.shape
+            );
+            total_rows += wm.shape[0];
+            let cols = wm.shape[1];
+            let scols = sm.shape[1];
+            ensure!(
+                cols > 0
+                    && head_dim.is_multiple_of(cols)
+                    && matches!(32 * cols / head_dim, 4 | 8),
+                "{base}: cannot infer n-gram bit width from cols={cols}, head_dim={head_dim}"
+            );
+            ensure!(
+                scols > 0 && head_dim.is_multiple_of(scols),
+                "{base}: cannot infer n-gram group size from scales cols={scols}, head_dim={head_dim}"
+            );
+            let b = 32 * cols / head_dim;
+            let gs = head_dim / scols;
+            ensure!(
+                gs.is_power_of_two() && gs >= 8,
+                "{base}: n-gram group size {gs} must be a power of 2 >= 8"
+            );
+            ensure!(
+                table_bits.is_none_or(|x| x == b) && table_gs.is_none_or(|x| x == gs),
+                "{base}: n-gram shard quant ({b}b, gs={gs}) differs from earlier shard"
+            );
+            table_bits = Some(b);
+            table_gs = Some(gs);
+        }
+        ple.layer_multipliers = multipliers;
+        ple.head_offsets = offsets;
+        ple.head_vocab_sizes = vocab_sizes;
+        ple.padded_vocab_size = total_rows;
+        ple.quantization = crate::config::QuantizationConfig {
+            group_size: table_gs.context("n-gram table has no shards")?,
+            bits: table_bits.context("n-gram table has no shards")?,
+        };
+    }
     let table = match storage {
         NgramStorage::Resident => {
             let shard_refs: Vec<&str> =
@@ -763,9 +864,9 @@ fn load_ple(
         }
         NgramStorage::Paged => {
             ensure!(
-                ple.quantization.bits == PagedTable::BITS,
-                "paged n-gram table supports {}-bit tables only",
-                PagedTable::BITS
+                matches!(ple.quantization.bits, 4 | 8),
+                "paged n-gram table supports 4-bit and 8-bit tables only, got {}",
+                ple.quantization.bits
             );
             for base in &shard_names {
                 loader.mark_consumed(&format!("{base}.weight"));
@@ -777,6 +878,12 @@ fn load_ple(
                 &shard_names,
                 ple.quantization.group_size,
             )?;
+            ensure!(
+                table.affine_bits() == Some(ple.quantization.bits),
+                "paged n-gram table bit width {:?} != expected {}",
+                table.affine_bits(),
+                ple.quantization.bits
+            );
             ensure!(
                 table.rows() == ple.padded_vocab_size
                     && table.width() == ple.head_dim(),
@@ -825,7 +932,7 @@ fn load_ple(
 pub fn load(
     ctx: &MetalContext,
     dir: impl AsRef<Path>,
-    config: &Qwen4ExpConfig,
+    config: &mut Qwen4ExpConfig,
     storage: NgramStorage,
     with_mtp: bool,
     with_vision: bool,
@@ -844,14 +951,27 @@ pub fn load(
     // a weight, or the expert cache's (filtered out below).
     let recording = ctx.record_buffers()?;
     let ckpt = Checkpoint::open(&dir)?;
-    ensure!(
-        ckpt.meta(&format!("{PREFIX}embed_tokens.weight")).is_some(),
-        "unsupported checkpoint layout; expected lily's qwen4_exp-affine-v1"
-    );
+    let layout = config.checkpoint_layout;
+    let (prefix, lm_head_name) = match layout {
+        CheckpointLayout::Lily => {
+            ensure!(
+                ckpt.meta(&format!("{PREFIX}embed_tokens.weight")).is_some(),
+                "unsupported checkpoint layout; expected lily's qwen4_exp-affine-v1"
+            );
+            (PREFIX, "lm_head")
+        }
+        CheckpointLayout::Omlx => {
+            ensure!(
+                ckpt.meta(&format!("{OMLX_PREFIX}embed_tokens.weight")).is_some(),
+                "unsupported checkpoint layout; expected oMLX qwen4_moe ({OMLX_PREFIX}embed_tokens.weight missing)"
+            );
+            (OMLX_PREFIX, OMLX_LM_HEAD)
+        }
+    };
     // The config must match the weights in both directions: a tower in the
     // files that config.json does not declare would otherwise be skipped
     // silently; a declared tower whose tensors are missing fails below.
-    if config.vision.is_none() {
+    if layout == CheckpointLayout::Lily && config.vision.is_none() {
         let stray = ckpt.names().filter(|n| n.starts_with(VISION_PREFIX)).count();
         ensure!(
             stray == 0,
@@ -860,24 +980,35 @@ pub fn load(
         );
     }
     let load_vision = with_vision && config.vision.is_some();
-    let skip =
-        if load_vision { SKIP_PREFIXES_WITH_VISION } else { SKIP_PREFIXES_TEXT_ONLY };
+    let skip = match layout {
+        CheckpointLayout::Lily => {
+            if load_vision {
+                SKIP_PREFIXES_WITH_VISION
+            } else {
+                SKIP_PREFIXES_TEXT_ONLY
+            }
+        }
+        CheckpointLayout::Omlx => OMLX_SKIP_PREFIXES,
+    };
     let policy = config.storage;
-    let loader = Loader::new(
+    let mut loader = Loader::new(
         ctx,
         ckpt,
         config.quantization,
         skip,
         Box::new(move |bases| expected_bits(policy, bases)),
     );
+    if layout == CheckpointLayout::Omlx {
+        loader = loader.with_inferred_bits();
+    }
     let h = config.hidden_size;
 
-    let embed_tokens = loader.linear(&[&format!("{PREFIX}embed_tokens")], h)?;
+    let embed_tokens = loader.linear(&[&format!("{prefix}embed_tokens")], h)?;
     embed_tokens.expect_features(config.vocab_size, h, "embed_tokens")?;
-    let lm_head = loader.linear(&["lm_head"], h)?;
+    let lm_head = loader.linear(&[lm_head_name], h)?;
     lm_head.expect_features(config.vocab_size, h, "lm_head")?;
     let final_mixer =
-        load_hc(&loader, &format!("{PREFIX}hyper_connection_mixer."), config, false)?;
+        load_hc(&loader, &format!("{prefix}hyper_connection_mixer."), config, false)?;
 
     // The expert cache: every layer's experts served from one slab of
     // slots, placed by the usage ranking next to the checkpoint (or the
@@ -929,6 +1060,10 @@ pub fn load(
             .then_some(session);
     let expert_cache = match expert_slots {
         Some(n_slots) => {
+            ensure!(
+                layout == CheckpointLayout::Lily,
+                "expert cache is not yet supported for oMLX qwen4_moe checkpoints"
+            );
             let (layers, e) = (config.num_hidden_layers, config.num_experts);
             let store = ExpertStore::open(loader.checkpoint(), config)?;
             // LILY_EXPERT_NOCACHE=1 (diagnostic): expert reads bypass the
@@ -1047,11 +1182,13 @@ pub fn load(
         }
     };
     let mut layers = Vec::with_capacity(config.num_hidden_layers);
-    for (idx, layer_type) in config.layer_types.iter().enumerate() {
-        let p = format!("{PREFIX}layers.{idx}.");
-        let ple = match &config.ple {
+    let wide = config.hc_width();
+    let layer_types = config.layer_types.clone();
+    for (idx, layer_type) in layer_types.iter().enumerate() {
+        let p = format!("{prefix}layers.{idx}.");
+        let ple = match &mut config.ple {
             Some(ple) if ple.layer == idx => {
-                Some(Box::new(load_ple(&loader, &p, config, storage)?))
+                Some(Box::new(load_ple(&loader, &p, layout, h, wide, ple, storage)?))
             }
             _ => None,
         };

@@ -418,3 +418,61 @@ fn ple_decode_fused_step_matches_unfused() {
     pass.commit_wait().unwrap();
     assert!(!overlap_ran, "must reject overlapping key/hyper buffers");
 }
+
+#[test]
+fn gather_q8_matches_dequant() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(37);
+    for gs in [32usize, 64usize, 128usize] {
+        let (rows, k, heads, m) = (48usize, 128usize, 16usize, 3usize);
+        let groups = k / gs;
+        let codes: Vec<u32> = (0..rows * k / 4).map(|_| rng.r#gen()).collect();
+        let scales = cpu_ref::round_bf16(&random(&mut rng, rows * groups, 0.001, 0.02));
+        let biases = cpu_ref::round_bf16(&random(&mut rng, rows * groups, -0.1, 0.1));
+        let table = QuantWeights {
+            codes: Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&codes),
+                &[rows, k / 4],
+                DType::U32,
+            )
+            .expect("codes"),
+            scales: Tensor::from_f32_as_bf16(&ctx, &scales, &[rows, groups])
+                .expect("scales"),
+            biases: Tensor::from_f32_as_bf16(&ctx, &biases, &[rows, groups])
+                .expect("biases"),
+            group_size: gs,
+            bits: 8,
+        };
+        let ids: Vec<u32> =
+            (0..m * heads).map(|_| rng.gen_range(0..rows as u32)).collect();
+        let t_ids = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&ids),
+            &[m, heads],
+            DType::U32,
+        )
+        .expect("ids");
+        let out = Tensor::zeros(&ctx, &[m, heads * k], DType::BF16).expect("out");
+        let pass = ctx.begin().expect("pass");
+        assert!(
+            ple_gather_q4(&ctx, &pass, &table, &t_ids, heads, &out).is_err(),
+            "ple_gather_q4 must reject 8-bit tables"
+        );
+        ple_gather_quant(&ctx, &pass, &table, &t_ids, heads, &out).expect("gather q8");
+        pass.commit_wait().expect("commit");
+
+        let dequant = cpu_ref::dequant_affine(&codes, &scales, &biases, rows, k, gs, 8);
+        let mut expected = Vec::with_capacity(m * heads * k);
+        for &id in &ids {
+            expected
+                .extend_from_slice(&dequant[id as usize * k..(id as usize + 1) * k]);
+        }
+        cpu_ref::assert_close(
+            &out.to_f32().expect("out"),
+            &cpu_ref::round_bf16(&expected),
+            1e-3,
+            1e-2,
+        );
+    }
+}

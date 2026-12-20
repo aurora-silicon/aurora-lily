@@ -506,6 +506,7 @@ fn loop_sidecar_budget_bytes_accounts_for_weights_and_scratch() {
         quantization: QuantizationConfig { bits: 4, group_size: 64 },
         storage: StoragePolicy::Q4,
         gguf_down_cols: None,
+        checkpoint_layout: crate::qwen4exp::config::CheckpointLayout::Lily,
     };
 
     // No loop core or invalid range reserves 0 bytes.

@@ -30,7 +30,7 @@ macro_rules! generation_backends {
         $($callback)+! {
             @rows [$($args)*]
             qwen4exp, $crate::qwen4exp::Qwen4ExpModel, "LILY_MODEL_DIR_FLASH", true,
-                "qwen4_exp",
+                "qwen4_exp" | "qwen4_moe",
             qwen36, $crate::qwen36::Qwen36Model, "LILY_QWEN36_GGUF", true,
                 $crate::qwen36::config::ARCH | $crate::qwen36::config::ARCH_DENSE,
             gemma4, $crate::gemma4::Gemma4Model, "LILY_GEMMA4_GGUF", true,

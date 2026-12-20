@@ -2045,7 +2045,7 @@ impl Qwen4ExpModel {
         let gguf_file = super::gguf::is_qwen_gguf(dir.as_ref());
         // A GGUF's n-gram table and optional vision tower (`mmproj`) are
         // resolved before anything is mapped.
-        let (config, checkpoint_id, ngram_dir, mmproj_path) = if gguf_file {
+        let (mut config, checkpoint_id, ngram_dir, mmproj_path) = if gguf_file {
             let g = crate::gguf::Gguf::open(dir.as_ref())?;
             let mut config = super::gguf::config_from_gguf(&g)?;
             let ngram_dir = match config.ple {
@@ -2198,7 +2198,7 @@ impl Qwen4ExpModel {
             weights::load(
                 ctx,
                 &dir,
-                &config,
+                &mut config,
                 storage,
                 load_mtp,
                 vision == VisionMode::Auto,
@@ -2733,7 +2733,7 @@ impl Qwen4ExpModel {
         let heads = self.config.ple.as_ref().expect("PLE config").ngram_heads();
         match &w.table {
             NgramTable::Resident(table) => {
-                ple::ple_gather_q4(ctx, pass, table, &p.ids, heads, &p.emb)
+                ple::ple_gather_quant(ctx, pass, table, &p.ids, heads, &p.emb)
             }
             NgramTable::Paged(_) => {
                 let stage = p.stage.as_ref().expect("paged table without staging");
@@ -2742,7 +2742,7 @@ impl Qwen4ExpModel {
                     crate::kernels::qwen_gguf::dequant_bf16(ctx, pass, &q, &p.emb)
                 } else {
                     let staged = stage.as_table(rows * heads)?;
-                    ple::ple_gather_q4(ctx, pass, &staged, &p.ids, heads, &p.emb)
+                    ple::ple_gather_quant(ctx, pass, &staged, &p.ids, heads, &p.emb)
                 }
             }
         }

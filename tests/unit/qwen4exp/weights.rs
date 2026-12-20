@@ -392,3 +392,750 @@ fn native_plan_streams_experts_when_ram_is_larger_than_the_gpu_heap() {
     assert_eq!(native_footprint_limit(ram, None, 0), None);
     assert_eq!(native_footprint_limit(ram, None, 128 * GB), None);
 }
+
+#[test]
+fn unpack_q6_to_q8_is_bit_exact_and_matches_dequant() {
+    use crate::weights::unpack_q6_to_q8_bytes;
+    let (rows, k) = (5usize, 2048usize);
+    let mut vals = vec![0u8; rows * k];
+    for r in 0..rows {
+        for c in 0..k {
+            // Cover 0, 63, and all values crossing 32-bit word boundaries.
+            vals[r * k + c] = match (r, c % 16) {
+                (0, 0) => 0,
+                (0, 5) => 63,
+                (0, 10) => 63,
+                (0, 15) => 63,
+                _ => ((r * 19 + c * 7 + (c / 16) * 3) & 0x3F) as u8,
+            };
+        }
+    }
+    let src_words = k * 6 / 32;
+    let mut packed = vec![0u32; rows * src_words];
+    for r in 0..rows {
+        for chunk in 0..(k / 16) {
+            let mut bits = [0u32; 3];
+            for i in 0..16 {
+                let q = vals[r * k + chunk * 16 + i] as u32;
+                let bp = i * 6;
+                let wi = bp / 32;
+                let bo = bp % 32;
+                bits[wi] |= q << bo;
+                if bo > 26 {
+                    bits[wi + 1] |= q >> (32 - bo);
+                }
+            }
+            let base = r * src_words + chunk * 3;
+            packed[base..base + 3].copy_from_slice(&bits);
+        }
+    }
+    let mut dst = vec![0u8; rows * k];
+    unpack_q6_to_q8_bytes(bytemuck::cast_slice(&packed), &mut dst, rows, k)
+        .expect("unpack q6 -> q8");
+    assert_eq!(dst, vals, "unpacked 8-bit codes must match original 6-bit values");
+}
+
+#[test]
+fn upscale_bf16_groups_repeats_each_group_exactly() {
+    use crate::weights::upscale_bf16_groups;
+    use half::bf16;
+    let rows = 3usize;
+    let src_cols = 4usize;
+    let src_u16: Vec<u16> = (0..rows * src_cols)
+        .map(|i| bf16::from_f32(0.125 + i as f32 * 0.25).to_bits())
+        .collect();
+    for repeat in [2usize, 4usize] {
+        let mut dst = vec![0u8; rows * src_cols * repeat * 2];
+        upscale_bf16_groups(
+            bytemuck::cast_slice(&src_u16),
+            &mut dst,
+            rows,
+            src_cols,
+            repeat,
+        );
+        let got: &[u16] = bytemuck::cast_slice(&dst);
+        for r in 0..rows {
+            for g in 0..src_cols {
+                for rep in 0..repeat {
+                    assert_eq!(
+                        got[r * src_cols * repeat + g * repeat + rep],
+                        src_u16[r * src_cols + g]
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn write_safetensors(
+    path: &Path,
+    tensors: &[(String, &'static str, Vec<usize>, Vec<u8>)],
+) {
+    use std::io::Write as _;
+    let mut header = serde_json::Map::new();
+    let mut offset = 0usize;
+    for (name, dtype, shape, bytes) in tensors {
+        header.insert(
+            name.clone(),
+            serde_json::json!({
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [offset, offset + bytes.len()],
+            }),
+        );
+        offset += bytes.len();
+    }
+    let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    let mut f = std::fs::File::create(path).expect("create safetensors");
+    f.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+    f.write_all(&header_bytes).unwrap();
+    for (_, _, _, bytes) in tensors {
+        f.write_all(bytes).unwrap();
+    }
+}
+
+fn pack_affine(vals: &[u8], rows: usize, k: usize, bits: usize) -> Vec<u8> {
+    match bits {
+        8 => vals.to_vec(),
+        4 => {
+            let mut out = vec![0u8; rows * (k / 2)];
+            for i in (0..vals.len()).step_by(2) {
+                out[i / 2] = (vals[i] & 0xF) | ((vals[i + 1] & 0xF) << 4);
+            }
+            out
+        }
+        6 => {
+            let words = k * 6 / 32;
+            let mut packed = vec![0u32; rows * words];
+            for r in 0..rows {
+                for chunk in 0..(k / 16) {
+                    let mut w = [0u32; 3];
+                    for i in 0..16 {
+                        let q = (vals[r * k + chunk * 16 + i] & 0x3F) as u32;
+                        let bp = i * 6;
+                        let wi = bp / 32;
+                        let bo = bp % 32;
+                        w[wi] |= q << bo;
+                        if bo > 26 {
+                            w[wi + 1] |= q >> (32 - bo);
+                        }
+                    }
+                    let b = r * words + chunk * 3;
+                    packed[b..b + 3].copy_from_slice(&w);
+                }
+            }
+            bytemuck::cast_slice(&packed).to_vec()
+        }
+        other => panic!("unsupported test bits {other}"),
+    }
+}
+
+fn push_quant(
+    tensors: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+    base: &str,
+    lead: &[usize],
+    k: usize,
+    gs: usize,
+    bits: usize,
+    seed: u32,
+) -> (Vec<u8>, Vec<u16>, Vec<u16>) {
+    use half::bf16;
+    let rows: usize = lead.iter().product();
+    let mask = ((1u32 << bits) - 1) as u8;
+    let vals: Vec<u8> = (0..rows * k)
+        .map(|i| (((i as u32).wrapping_mul(17).wrapping_add(seed)) & mask as u32) as u8)
+        .collect();
+    let codes = pack_affine(&vals, rows, k, bits);
+    let cols = k * bits / 32;
+    let groups = k / gs;
+    let scales: Vec<u16> = (0..rows * groups)
+        .map(|i| {
+            bf16::from_f32(0.01 + ((i as u32 + seed) % 31) as f32 * 0.002).to_bits()
+        })
+        .collect();
+    let biases: Vec<u16> = (0..rows * groups)
+        .map(|i| {
+            bf16::from_f32(-0.1 + ((i as u32 + seed) % 23) as f32 * 0.01).to_bits()
+        })
+        .collect();
+    let mut w_shape = lead.to_vec();
+    w_shape.push(cols);
+    let mut g_shape = lead.to_vec();
+    g_shape.push(groups);
+    tensors.push((format!("{base}.weight"), "U32", w_shape, codes));
+    tensors.push((
+        format!("{base}.scales"),
+        "BF16",
+        g_shape.clone(),
+        bytemuck::cast_slice(&scales).to_vec(),
+    ));
+    tensors.push((
+        format!("{base}.biases"),
+        "BF16",
+        g_shape,
+        bytemuck::cast_slice(&biases).to_vec(),
+    ));
+    (vals, scales, biases)
+}
+
+fn push_bf16(
+    tensors: &mut Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+    name: &str,
+    shape: &[usize],
+    val: f32,
+) {
+    use half::bf16;
+    let n: usize = shape.iter().product();
+    let data: Vec<u16> = vec![bf16::from_f32(val).to_bits(); n];
+    tensors.push((
+        name.to_string(),
+        "BF16",
+        shape.to_vec(),
+        bytemuck::cast_slice(&data).to_vec(),
+    ));
+}
+
+#[test]
+fn omlx_synthetic_oq8e_and_oq4e_load_end_to_end() {
+    use crate::config::QuantizationConfig;
+    use crate::gguf::GgmlType;
+    use crate::qwen4exp::config::{
+        GateAct, IndexerConfig, MtpConfig, PleConfig, RopeParameters,
+    };
+    use half::bf16;
+
+    let ctx = MetalContext::new().expect("metal context");
+
+    for (tag, expert_bits, head_bits, ple_bits, weight_scale, expect_err) in [
+        ("oq8e", 8usize, 8usize, 8usize, 1.0f32, false),
+        ("oq4e", 4usize, 6usize, 4usize, 1.0f32, false),
+        ("bad_scale", 8usize, 8usize, 8usize, 1.25f32, true),
+    ] {
+        let dir = std::env::temp_dir()
+            .join(format!("lily-omlx-load-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let h = 128usize;
+        let hc_count = 4usize;
+        let wide = h * hc_count;
+        let hc_lowrank = 32usize;
+        let vocab = 16usize;
+        let e = 2usize;
+        let moe_i = 64usize;
+        let shared_i = 64usize;
+        let nq = 4usize;
+        let nkv = 2usize;
+        let hd = 16usize;
+        let idx_n = 4usize;
+        let idx_d = 16usize;
+        let lk = 2usize;
+        let lv = 4usize;
+        let lkd = 16usize;
+        let lvd = 16usize;
+        let conv_k = 4usize;
+        let conv_c = 2 * lk * lkd + lv * lvd;
+        let dim_v = lv * lvd;
+        let ple_heads = 16usize;
+        let ple_head_dim = h / ple_heads;
+        let ple_gs = 8usize;
+        let ple_shards = 2usize;
+        let rows_per_shard = 5usize;
+
+        let mut cfg = Qwen4ExpConfig {
+            hidden_size: h,
+            num_hidden_layers: 2,
+            layer_types: vec![LayerType::LinearAttention, LayerType::FullAttention],
+            vocab_size: vocab,
+            rms_norm_eps: 1e-6,
+            max_position_embeddings: 4096,
+            eos_token_id: crate::config::EosTokenIds::Many(vec![248046, 248044]),
+            num_experts: e,
+            num_experts_per_tok: 2,
+            moe_intermediate_size: moe_i,
+            shared_expert_intermediate_size: shared_i,
+            norm_topk_prob: true,
+            num_attention_heads: nq,
+            num_key_value_heads: nkv,
+            head_dim: hd,
+            rope_parameters: RopeParameters {
+                rope_theta: 10_000_000.0,
+                partial_rotary_factor: 0.25,
+                mrope_section: Some(vec![11, 11, 10]),
+                mrope_interleaved: Some(true),
+            },
+            linear_num_key_heads: lk,
+            linear_num_value_heads: lv,
+            linear_key_head_dim: lkd,
+            linear_value_head_dim: lvd,
+            linear_conv_kernel_dim: conv_k,
+            gdn_gate: GateAct::Sigmoid,
+            hc_count,
+            hc_lowrank,
+            ple: Some(PleConfig {
+                layer: 1,
+                embed_dim: h,
+                conv_kernel_size: 4,
+                ngram_size: 3,
+                heads_per_ngram: 8,
+                eos_token_id: 248046,
+                layer_multipliers: Vec::new(),
+                head_vocab_sizes: Vec::new(),
+                head_offsets: Vec::new(),
+                padded_vocab_size: 0,
+                table_shards: ple_shards,
+                quantization: QuantizationConfig { group_size: 64, bits: expert_bits },
+            }),
+            indexer: IndexerConfig {
+                n_heads: idx_n,
+                head_dim: idx_d,
+                budget: 2048,
+                compress_ratio: 4,
+            },
+            quantization: QuantizationConfig { group_size: 64, bits: expert_bits },
+            storage: StoragePolicy::Q4,
+            mtp: Some(MtpConfig { layers: 1, rope_theta: 10_000_000.0 }),
+            vision: None,
+            gguf_down_cols: None,
+            checkpoint_layout: CheckpointLayout::Omlx,
+        };
+
+        let mut tensors = Vec::new();
+        let p_model = OMLX_PREFIX;
+        push_quant(
+            &mut tensors,
+            &format!("{p_model}embed_tokens"),
+            &[vocab],
+            h,
+            64,
+            expert_bits,
+            1,
+        );
+        let (head_vals, head_scales, head_biases) =
+            push_quant(&mut tensors, OMLX_LM_HEAD, &[vocab], h, 64, head_bits, 2);
+
+        let push_hc = |t: &mut Vec<_>, p: &str, with_inject: bool, seed: u32| {
+            push_bf16(t, &format!("{p}hc_norm.weight"), &[wide], 0.1);
+            push_quant(
+                t,
+                &format!("{p}input_mix_weight_down"),
+                &[hc_lowrank],
+                wide,
+                64,
+                expert_bits,
+                seed,
+            );
+            push_quant(
+                t,
+                &format!("{p}input_mix_weight_up"),
+                &[wide],
+                hc_lowrank,
+                32,
+                expert_bits,
+                seed + 1,
+            );
+            if with_inject {
+                push_quant(
+                    t,
+                    &format!("{p}block_inject_weight"),
+                    &[hc_count],
+                    wide,
+                    64,
+                    expert_bits,
+                    seed + 2,
+                );
+            }
+        };
+        let push_ffn = |t: &mut Vec<_>, p: &str, seed: u32| {
+            push_bf16(t, &format!("{p}mlp.gate.weight"), &[e, h], 0.25);
+            push_quant(
+                t,
+                &format!("{p}mlp.switch_mlp.gate_proj"),
+                &[e, moe_i],
+                h,
+                64,
+                expert_bits,
+                seed,
+            );
+            push_quant(
+                t,
+                &format!("{p}mlp.switch_mlp.up_proj"),
+                &[e, moe_i],
+                h,
+                64,
+                expert_bits,
+                seed + 1,
+            );
+            push_quant(
+                t,
+                &format!("{p}mlp.switch_mlp.down_proj"),
+                &[e, h],
+                moe_i,
+                64,
+                expert_bits,
+                seed + 2,
+            );
+            push_quant(
+                t,
+                &format!("{p}mlp.shared_expert.gate_proj"),
+                &[shared_i],
+                h,
+                128,
+                expert_bits,
+                seed + 3,
+            );
+            push_quant(
+                t,
+                &format!("{p}mlp.shared_expert.up_proj"),
+                &[shared_i],
+                h,
+                128,
+                expert_bits,
+                seed + 4,
+            );
+            push_quant(
+                t,
+                &format!("{p}mlp.shared_expert.down_proj"),
+                &[h],
+                shared_i,
+                64,
+                expert_bits,
+                seed + 5,
+            );
+            push_quant(
+                t,
+                &format!("{p}mlp.shared_expert_gate"),
+                &[1],
+                h,
+                64,
+                expert_bits,
+                seed + 6,
+            );
+        };
+        let push_attn = |t: &mut Vec<_>, p: &str, seed: u32| {
+            push_quant(
+                t,
+                &format!("{p}self_attn.q_proj"),
+                &[2 * nq * hd],
+                h,
+                64,
+                expert_bits,
+                seed,
+            );
+            push_quant(
+                t,
+                &format!("{p}self_attn.k_proj"),
+                &[nkv * hd],
+                h,
+                128,
+                expert_bits,
+                seed + 1,
+            );
+            push_quant(
+                t,
+                &format!("{p}self_attn.v_proj"),
+                &[nkv * hd],
+                h,
+                128,
+                expert_bits,
+                seed + 2,
+            );
+            push_bf16(t, &format!("{p}self_attn.q_norm.weight"), &[hd], 0.0);
+            push_bf16(t, &format!("{p}self_attn.k_norm.weight"), &[hd], 0.0);
+            push_quant(
+                t,
+                &format!("{p}self_attn.o_proj"),
+                &[h],
+                nq * hd,
+                64,
+                expert_bits,
+                seed + 3,
+            );
+            push_quant(
+                t,
+                &format!("{p}self_attn.indexer.index_qk_proj"),
+                &[(idx_n + 1) * idx_d],
+                h,
+                64,
+                expert_bits,
+                seed + 4,
+            );
+            push_bf16(
+                t,
+                &format!("{p}self_attn.indexer.q_layernorm.weight"),
+                &[idx_d],
+                0.0,
+            );
+            push_bf16(
+                t,
+                &format!("{p}self_attn.indexer.k_layernorm.weight"),
+                &[idx_d],
+                0.0,
+            );
+        };
+
+        push_hc(&mut tensors, &format!("{p_model}hyper_connection_mixer."), false, 10);
+
+        // Layer 0: GDN with mixed gs=64 (in_proj_qkv) and gs=128 (in_proj_z/a/b).
+        let l0 = format!("{p_model}layers.0.");
+        push_hc(&mut tensors, &format!("{l0}attn_hyper_connection."), true, 20);
+        let (qkv_vals, qkv_s, qkv_b) = push_quant(
+            &mut tensors,
+            &format!("{l0}linear_attn.in_proj_qkv"),
+            &[conv_c],
+            h,
+            64,
+            expert_bits,
+            30,
+        );
+        let (z_vals, z_s, z_b) = push_quant(
+            &mut tensors,
+            &format!("{l0}linear_attn.in_proj_z"),
+            &[dim_v],
+            h,
+            128,
+            expert_bits,
+            31,
+        );
+        let (_a_vals, a_s, a_b) = push_quant(
+            &mut tensors,
+            &format!("{l0}linear_attn.in_proj_a"),
+            &[lv],
+            h,
+            128,
+            expert_bits,
+            32,
+        );
+        let (_b_vals, b_s, b_b) = push_quant(
+            &mut tensors,
+            &format!("{l0}linear_attn.in_proj_b"),
+            &[lv],
+            h,
+            128,
+            expert_bits,
+            33,
+        );
+        push_bf16(
+            &mut tensors,
+            &format!("{l0}linear_attn.conv1d.weight"),
+            &[conv_c, 1, conv_k],
+            0.05,
+        );
+        push_bf16(&mut tensors, &format!("{l0}linear_attn.A_log"), &[lv], -1.0);
+        push_bf16(&mut tensors, &format!("{l0}linear_attn.dt_bias"), &[lv], 0.1);
+        push_bf16(&mut tensors, &format!("{l0}linear_attn.norm.weight"), &[lvd], 0.0);
+        push_quant(
+            &mut tensors,
+            &format!("{l0}linear_attn.out_proj"),
+            &[h],
+            dim_v,
+            64,
+            expert_bits,
+            34,
+        );
+        push_hc(&mut tensors, &format!("{l0}mlp_hyper_connection."), true, 40);
+        push_ffn(&mut tensors, &l0, 50);
+
+        // Layer 1: PLE + Full Attention.
+        let l1 = format!("{p_model}layers.1.");
+        let pp = format!("{l1}ple.");
+        let mults: [i64; 3] = [101, 203, 307];
+        let offs: Vec<i64> = (0..ple_heads as i64).map(|i| i * 2).collect();
+        let vsizes: Vec<i64> = vec![2; ple_heads];
+        tensors.push((
+            format!("{pp}ple_embedding.layer_multipliers"),
+            "I64",
+            vec![3],
+            mults.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ));
+        tensors.push((
+            format!("{pp}ple_embedding.ngram_heads_offsets"),
+            "I64",
+            vec![ple_heads],
+            offs.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ));
+        tensors.push((
+            format!("{pp}ple_embedding.ngram_heads_vocab_sizes"),
+            "I64",
+            vec![ple_heads],
+            vsizes.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ));
+        push_bf16(
+            &mut tensors,
+            &format!("{pp}ple_embedding.ngram_embedding.weight_scale"),
+            &[1],
+            weight_scale,
+        );
+        for s in 0..ple_shards {
+            push_quant(
+                &mut tensors,
+                &format!("{pp}ple_embedding.ngram_embedding.shards.{s}"),
+                &[rows_per_shard],
+                ple_head_dim,
+                ple_gs,
+                ple_bits,
+                70 + s as u32,
+            );
+        }
+        push_quant(
+            &mut tensors,
+            &format!("{pp}key_proj"),
+            &[wide],
+            h,
+            64,
+            expert_bits,
+            80,
+        );
+        push_quant(
+            &mut tensors,
+            &format!("{pp}value_proj"),
+            &[h],
+            h,
+            64,
+            expert_bits,
+            81,
+        );
+        push_bf16(&mut tensors, &format!("{pp}norm_key.weight"), &[wide], 0.0);
+        push_bf16(&mut tensors, &format!("{pp}norm_query.weight"), &[wide], 0.0);
+        push_bf16(&mut tensors, &format!("{pp}norm_conv.weight"), &[wide], 0.0);
+        push_bf16(&mut tensors, &format!("{pp}conv1d.weight"), &[wide, 1, 4], 0.05);
+        push_hc(&mut tensors, &format!("{l1}attn_hyper_connection."), true, 90);
+        push_attn(&mut tensors, &l1, 100);
+        push_hc(&mut tensors, &format!("{l1}mlp_hyper_connection."), true, 110);
+        push_ffn(&mut tensors, &l1, 120);
+
+        // MTP layer 0.
+        push_bf16(&mut tensors, "mtp.pre_fc_norm_embedding.weight", &[h], 0.0);
+        push_bf16(&mut tensors, "mtp.pre_fc_norm_hidden.weight", &[wide], 0.0);
+        push_quant(&mut tensors, "mtp.fc_embedding", &[h], h, 64, expert_bits, 130);
+        push_quant(&mut tensors, "mtp.fc_hidden", &[h], h, 64, expert_bits, 131);
+        push_hc(&mut tensors, "mtp.layers.0.attn_hyper_connection.", true, 140);
+        push_attn(&mut tensors, "mtp.layers.0.", 150);
+        push_hc(&mut tensors, "mtp.layers.0.mlp_hyper_connection.", true, 160);
+        push_ffn(&mut tensors, "mtp.layers.0.", 170);
+        push_hc(&mut tensors, "mtp.hyper_connection_mixer.", false, 180);
+
+        // Vision tower tensor (must be skipped cleanly).
+        push_bf16(&mut tensors, "vision_tower.patch_embed.proj.weight", &[4, 4], 0.5);
+
+        write_safetensors(&dir.join("model.safetensors"), &tensors);
+
+        let ckpt = Checkpoint::open(&dir).expect("open synthetic ckpt");
+        let loader = Loader::new(
+            &ctx,
+            ckpt,
+            cfg.quantization,
+            OMLX_SKIP_PREFIXES,
+            Box::new(|_| 4),
+        )
+        .with_inferred_bits();
+
+        let _embed = loader.linear(&[&format!("{p_model}embed_tokens")], h).unwrap();
+        let lm_head = loader.linear(&[OMLX_LM_HEAD], h).unwrap();
+        let _final_hc =
+            load_hc(&loader, &format!("{p_model}hyper_connection_mixer."), &cfg, false)
+                .unwrap();
+
+        let _l0_ahc =
+            load_hc(&loader, &format!("{l0}attn_hyper_connection."), &cfg, true)
+                .unwrap();
+        let gdn = load_gdn(&loader, &l0, &cfg).unwrap();
+        let _l0_mhc =
+            load_hc(&loader, &format!("{l0}mlp_hyper_connection."), &cfg, true)
+                .unwrap();
+        let l0_ffn = load_ffn(&loader, &l0, &cfg, None).unwrap();
+
+        let ple_res = load_ple(
+            &loader,
+            &l1,
+            cfg.checkpoint_layout,
+            cfg.hidden_size,
+            cfg.hc_width(),
+            cfg.ple.as_mut().unwrap(),
+            NgramStorage::Paged,
+        );
+        if expect_err {
+            assert!(ple_res.is_err(), "non-1.0 weight_scale must fail");
+            let _ = std::fs::remove_dir_all(&dir);
+            continue;
+        }
+        let ple_w = ple_res.unwrap();
+        let _l1_ahc =
+            load_hc(&loader, &format!("{l1}attn_hyper_connection."), &cfg, true)
+                .unwrap();
+        let attn = load_attn(&loader, &l1, &cfg).unwrap();
+        let _l1_mhc =
+            load_hc(&loader, &format!("{l1}mlp_hyper_connection."), &cfg, true)
+                .unwrap();
+        let _l1_ffn = load_ffn(&loader, &l1, &cfg, None).unwrap();
+        let mtp = load_mtp(&loader, &cfg).unwrap();
+        loader.finish().expect("zero unconsumed tensors");
+
+        // Verify BF16 router gate loaded as GgufLinear(Bf16).
+        let router = l0_ffn.gate.gguf().expect("bf16 router is GgufLinear");
+        assert_eq!(router.parts.len(), 1);
+        assert_eq!(router.parts[0].ty, GgmlType::Bf16);
+        assert_eq!((router.parts[0].rows, router.parts[0].cols), (e, h));
+        assert!(mtp.layer.ffn.gate.gguf().is_some());
+
+        // Verify 6-bit -> 8-bit lm_head up-packing is bit-exact.
+        let lm_q = lm_head.affine().unwrap();
+        assert_eq!(lm_q.bits, 8);
+        assert_eq!(lm_q.group_size, 64);
+        assert_eq!(lm_q.codes.raw_bytes(), head_vals.as_slice());
+        assert_eq!(
+            lm_q.scales.raw_bytes(),
+            bytemuck::cast_slice::<u16, u8>(&head_scales)
+        );
+        assert_eq!(
+            lm_q.biases.raw_bytes(),
+            bytemuck::cast_slice::<u16, u8>(&head_biases)
+        );
+
+        // Verify mixed gs=64/128 fusion in GDN in_proj is bit-exact.
+        let ip = gdn.in_proj.affine().unwrap();
+        assert_eq!(ip.group_size, 64);
+        let z_scales_got: Vec<u16> =
+            bytemuck::cast_slice(gdn.in_proj_z.affine().unwrap().scales.raw_bytes())
+                .to_vec();
+        let z_biases_got: Vec<u16> =
+            bytemuck::cast_slice(gdn.in_proj_z.affine().unwrap().biases.raw_bytes())
+                .to_vec();
+        for row in 0..dim_v {
+            assert_eq!(z_scales_got[row * 2], z_s[row]);
+            assert_eq!(z_scales_got[row * 2 + 1], z_s[row]);
+            assert_eq!(z_biases_got[row * 2], z_b[row]);
+            assert_eq!(z_biases_got[row * 2 + 1], z_b[row]);
+        }
+        let qkv_scales_got: Vec<u16> =
+            bytemuck::cast_slice(gdn.in_proj_qkv.affine().unwrap().scales.raw_bytes())
+                .to_vec();
+        assert_eq!(qkv_scales_got, qkv_s);
+        let qkv_biases_got: Vec<u16> =
+            bytemuck::cast_slice(gdn.in_proj_qkv.affine().unwrap().biases.raw_bytes())
+                .to_vec();
+        assert_eq!(qkv_biases_got, qkv_b);
+        let _ = (qkv_vals, z_vals, a_s, a_b, b_s, b_b);
+
+        // Verify attention mixed gs=64/128 fusion.
+        assert_eq!(attn.qkv_proj.affine().unwrap().group_size, 64);
+
+        // Verify PLE metadata and shard table bit width.
+        let ple_cfg = cfg.ple.as_ref().unwrap();
+        assert_eq!(ple_cfg.layer_multipliers, vec![101, 203, 307]);
+        assert_eq!(
+            ple_cfg.head_offsets,
+            (0..ple_heads as u64).map(|i| i * 2).collect::<Vec<_>>()
+        );
+        assert_eq!(ple_cfg.head_vocab_sizes, vec![2; ple_heads]);
+        assert_eq!(ple_cfg.padded_vocab_size, ple_shards * rows_per_shard);
+        assert_eq!(ple_cfg.quantization.bits, ple_bits);
+        let NgramTable::Paged(pt) = ple_w.table else { panic!("expected paged") };
+        assert_eq!(pt.affine_bits(), Some(ple_bits));
+        assert_eq!(pt.rows(), ple_shards * rows_per_shard);
+        assert_eq!(pt.width(), ple_head_dim);
+        let _ = bf16::from_f32(1.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

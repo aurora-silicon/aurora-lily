@@ -14,9 +14,9 @@ const TG: usize = 256;
 /// Largest conv context `(kernel - 1) * dilation` the register window holds.
 pub const PLE_MAX_CONTEXT: usize = 16;
 
-/// `out[m, j*K..]` = dequantized table row `ids[m, j]` (Q4, any group size
-/// dividing the row width).
-pub fn ple_gather_q4(
+/// `out[m, j*K..]` = dequantized table row `ids[m, j]` (Q4 or Q8 affine, any
+/// group size dividing the row width).
+pub fn ple_gather_quant(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     table: &QuantWeights,
@@ -25,13 +25,18 @@ pub fn ple_gather_q4(
     out: &Tensor,
 ) -> Result<()> {
     let k = table.in_features();
-    ensure!(table.bits == 4, "n-gram table gather is 4-bit only");
+    let per_word = match table.bits {
+        4 => 8,
+        8 => 4,
+        other => anyhow::bail!("n-gram table gather supports 4 or 8 bits, got {other}"),
+    };
     ensure!(
-        k.is_multiple_of(8)
+        k.is_multiple_of(per_word)
             && k.is_multiple_of(table.group_size)
-            && table.group_size.is_multiple_of(8),
-        "row width {k} / group {} not word-packable",
-        table.group_size
+            && table.group_size.is_multiple_of(per_word),
+        "row width {k} / group {} not word-packable for {}-bit gather",
+        table.group_size,
+        table.bits
     );
     ensure!(
         ids.dtype() == DType::U32 && ids.numel().is_multiple_of(heads),
@@ -42,7 +47,10 @@ pub fn ple_gather_q4(
         out.numel() == m * heads * k && out.dtype() == DType::BF16,
         "out must be BF16 [M, heads*K]"
     );
-    let pipeline = ctx.pipeline("ple_gather_q4_bf16", SOURCE, MslVersion::V3_1)?;
+    let fn_name =
+        if table.bits == 4 { "ple_gather_q4_bf16" } else { "ple_gather_q8_bf16" };
+    let words = k / per_word;
+    let pipeline = ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[
@@ -53,8 +61,22 @@ pub fn ple_gather_q4(
             out.binding(),
         ],
         &[&u32_bytes(k), &u32_bytes(table.group_size), &u32_bytes(heads)],
-        Grid::Threads { grid: (k / 8, heads, m), threadgroup: (k / 8, 1, 1) },
+        Grid::Threads { grid: (words, heads, m), threadgroup: (words.min(TG), 1, 1) },
     )
+}
+
+/// `out[m, j*K..]` = dequantized table row `ids[m, j]` (Q4, any group size
+/// dividing the row width).
+pub fn ple_gather_q4(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    table: &QuantWeights,
+    ids: &Tensor,
+    heads: usize,
+    out: &Tensor,
+) -> Result<()> {
+    ensure!(table.bits == 4, "n-gram table gather is 4-bit only");
+    ple_gather_quant(ctx, pass, table, ids, heads, out)
 }
 
 /// `gated[r, g*h+i] = sigmoid(signed_sqrt(<key_g, query_g> / sqrt(h))) * value[r, i]`.
