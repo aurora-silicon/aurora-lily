@@ -290,10 +290,16 @@ attention window (2,048 tokens). Longer contexts keep bounded batches
 because the sparse indexer can scan up to a million keys.
 
 For fewer than 32 rows, the GPU reads each pair of MXFP4 expert weights
-with one byte lookup.
+with one byte lookup from a 256-entry workgroup shared-memory table.
 Both values are exactly representable in half precision and widen to
 float32 before the dot product. The scales and accumulation stay in
-float32. Attention loads four keys per subgroup and gathers 16 values
+float32. Single-token decode projections and MXFP4 expert kernels can
+evaluate 1, 2 or 4 output rows per subgroup while reusing each loaded
+activation vector across rows with bit-identical float32 reduction order.
+By default Lily uses `2` rows per subgroup for dense and GDP projections
+on matrix-unit GPUs (`1` elsewhere) and `4` rows per subgroup for
+`nano_expert`; set `LILY_NANO_LINEAR_R`, `LILY_NANO_GDP_R` or
+`LILY_NANO_EXPERT_R` to `1`, `2` or `4` to override. Attention loads four keys per subgroup and gathers 16 values
 per thread at a time. Dense and indexed reads both accumulate values
 in their original order. These kernels also serve short prompt chunks
 and verification, including long copies.

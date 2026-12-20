@@ -1152,14 +1152,69 @@ fn nano_linear_multirow_matches_r1_bitwise() -> Result<()> {
                             "nano_linear_{label} mismatch k={k} n={n} act={activate} row={i}"
                         );
                     }
-                    for i in n..padded {
+                    for (i, &val) in got.iter().enumerate().take(padded).skip(n) {
                         assert_eq!(
-                            got[i].to_bits(),
+                            val.to_bits(),
                             sentinel.to_bits(),
                             "nano_linear_{label} overwrote sentinel k={k} n={n} act={activate} idx={i}"
                         );
                     }
                 }
+            }
+        }
+    }
+    // Exercise the multi-row grid-Y path (`n = 262_144`, the real vocab width).
+    {
+        let (k, n) = (32usize, 262_144usize);
+        let inputs: Vec<f32> =
+            (0..k).map(|i| (((i * 37 + i / 13) % 541) as f32 - 270.) / 173.).collect();
+        let x = Tensor::from_f32(&ctx, &inputs, &[k])?;
+        let weights: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 19 + i / 97) % 127) as f32 - 63.) / 19.)
+            .collect();
+        let w = Tensor::from_f32_as_bf16(&ctx, &weights, &[n, k])?;
+        let padded = n + 16;
+        let y1 = Tensor::from_f32(&ctx, &vec![sentinel; padded], &[padded])?;
+        let y2 = Tensor::from_f32(&ctx, &vec![sentinel; padded], &[padded])?;
+        let y4 = Tensor::from_f32(&ctx, &vec![sentinel; padded], &[padded])?;
+        let g = Graph { split: None, rows: 1, ctx: &ctx, pass: ctx.begin()? };
+        g.dispatch(
+            "nano_linear",
+            &[&w, &x, &y1],
+            &[k, 0, 1],
+            (n.min(131072) / 4, n.div_ceil(131072), 1),
+            128,
+        )?;
+        g.dispatch(
+            "nano_linear_r2",
+            &[&w, &x, &y2],
+            &[k, 0, n],
+            (n.min(131072).div_ceil(8), n.div_ceil(131072), 1),
+            128,
+        )?;
+        g.dispatch(
+            "nano_linear_r4",
+            &[&w, &x, &y4],
+            &[k, 0, n],
+            (n.min(131072).div_ceil(16), n.div_ceil(131072), 1),
+            128,
+        )?;
+        g.pass.commit_wait()?;
+        let r1 = y1.to_f32()?;
+        for (label, got) in [("r2", y2.to_f32()?), ("r4", y4.to_f32()?)] {
+            for i in 0..n {
+                assert_eq!(
+                    got[i].to_bits(),
+                    r1[i].to_bits(),
+                    "nano_linear_{label} grid-Y mismatch row={i}"
+                );
+            }
+            for (i, &val) in got.iter().enumerate().take(padded).skip(n) {
+                assert_eq!(
+                    val.to_bits(),
+                    sentinel.to_bits(),
+                    "nano_linear_{label} grid-Y overwrote sentinel idx={i}"
+                );
             }
         }
     }
@@ -1446,12 +1501,14 @@ fn nano_decode_multirow_timing() -> Result<()> {
         let s_per_exp = n * k / 32;
         let experts = min_bytes.div_ceil(w_per_exp).next_multiple_of(slots);
         let calls = experts / slots;
-        let w = Tensor::from_bytes(
-            &ctx,
-            &vec![0x93u8; experts * w_per_exp],
-            &[experts * w_per_exp],
-            DType::I8,
-        )?;
+        // Tile a prime-length varied byte pattern so every subgroup lane sees
+        // realistic shared-memory LUT bank traffic instead of a broadcast hit.
+        let pat: Vec<u8> = (0..4099usize).map(|i| (i * 29 + i / 137) as u8).collect();
+        let mut w_raw = vec![0u8; experts * w_per_exp];
+        for chunk in w_raw.chunks_mut(pat.len()) {
+            chunk.copy_from_slice(&pat[..chunk.len()]);
+        }
+        let w = Tensor::from_bytes(&ctx, &w_raw, &[w_raw.len()], DType::I8)?;
         let sc = Tensor::from_bytes(
             &ctx,
             &vec![126u8; experts * s_per_exp],
