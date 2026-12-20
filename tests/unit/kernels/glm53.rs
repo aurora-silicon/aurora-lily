@@ -6297,10 +6297,14 @@ fn gemv_cmat_q8_0_f32_matches_cpu_and_is_row_invariant_m1_to_m16() {
                 QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap(),
             );
         }
-        // Mix normal [-1.5, 1.5] and large SwiGLU-like [-40, 40] activations.
+        // Mix normal [-1.5, 1.5], large SwiGLU-like [-40, 40], and past-FP16-max
+        // (|x| ~ 1.2e5, row 11) activations so 2^-8 prescaling prevents inf - inf = NaN.
         let mut x_all = f32s(&mut rng, GEMV_MAX_ROWS_VERIFY * cols, -1.5, 1.5);
-        for v in &mut x_all[8 * cols..12 * cols] {
+        for v in &mut x_all[8 * cols..11 * cols] {
             *v *= 25.0;
+        }
+        for v in &mut x_all[11 * cols..12 * cols] {
+            *v *= 80_000.0;
         }
 
         // 1. Standalone 1-set CPU parity + bit-exact raw_bytes invariance across m.
@@ -6316,7 +6320,13 @@ fn gemv_cmat_q8_0_f32_matches_cpu_and_is_row_invariant_m1_to_m16() {
                 let got = y.to_f32().unwrap();
                 let mut want = cpu.mv(&x_all[r * cols..(r + 1) * cols]);
                 want.resize(w.rows + TAIL, UNWRITTEN);
-                assert_close(&got, &want, 2e-4, 1e-5);
+                assert!(
+                    got.iter().all(|v| v.is_finite()),
+                    "K={cols} N={} r={r} produced non-finite output",
+                    w.rows
+                );
+                let (atol, rtol) = if r == 11 { (1.0, 1e-5) } else { (2e-4, 1e-5) };
+                assert_close(&got, &want, atol, rtol);
                 let raw = y.raw_bytes();
                 ref_bytes[s].push(raw[..w.rows * 4].to_vec());
             }
@@ -6542,15 +6552,16 @@ fn gemv_cmat_q8_0_f32_timing() {
     let mut rng = StdRng::seed_from_u64(0xF320_7141);
     let repeat = 6usize;
     let ms = [1usize, 4, 8, 16];
-    let shapes: &[(&str, usize, usize)] = &[
-        ("ds4_q_b_4096x1024", 4096, 1024),
-        ("narrow_512x4096", 512, 4096),
-        ("attn_4096x2048", 4096, 2048),
-        ("ffn_16384x4096", 16384, 4096),
-        ("down_6656x19968", 6656, 19968),
+    let shapes: &[(&str, usize, usize, bool)] = &[
+        ("ds4_q_b_32768x1024", 32768, 1024, true),
+        ("ds4_q_b_4096x1024", 4096, 1024, true),
+        ("narrow_512x4096", 512, 4096, false),
+        ("attn_4096x2048", 4096, 2048, false),
+        ("ffn_16384x4096", 16384, 4096, false),
+        ("down_6656x19968", 6656, 19968, false),
     ];
 
-    for &(label, rows, cols) in shapes {
+    for &(label, rows, cols, is_r2) in shapes {
         let raw = random_blocks(&mut rng, GgmlType::Q8_0, 64 * cols).repeat(rows / 64);
         let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
         let x = tensor(&ctx, &f32s(&mut rng, 16 * cols, -1.0, 1.0));
@@ -6559,72 +6570,61 @@ fn gemv_cmat_q8_0_f32_timing() {
         let bytes = (rows * w.row_bytes) as f64;
 
         for &m in &ms {
-            let mut best = [f64::MAX; 5]; // [scalar, bf16_sk4, oz_sk8, f32_sk4, f32_sk8]
-            let r2_ok = cols == 1024 && rows.is_multiple_of(2);
-            let scalar_ok = m <= 8 || cols >= 1024;
+            let mut best = [f64::MAX; 5]; // [replaced_scalar, bf16_sk4, oz_sk8, f32_sk4, f32_sk8]
             for _round in 0..4 {
                 for mode_idx in 0..5 {
-                    if mode_idx == 0 && !scalar_ok {
-                        continue;
-                    }
                     let pass = ctx.begin().unwrap();
                     for _ in 0..repeat {
                         match mode_idx {
                             0 => {
-                                let (name, rpt, tg) = if r2_ok && m <= 8 {
-                                    (gemv_r2_name(m).unwrap(), 16usize, 256usize)
-                                } else if cols >= 1024 {
-                                    const R1: [&str; 16] = [
-                                        "g16_gemv_q8_0_r1_m1",
-                                        "g16_gemv_q8_0_r1_m2",
-                                        "g16_gemv_q8_0_r1_m3",
-                                        "g16_gemv_q8_0_r1_m4",
-                                        "g16_gemv_q8_0_r1_m5",
-                                        "g16_gemv_q8_0_r1_m6",
-                                        "g16_gemv_q8_0_r1_m7",
-                                        "g16_gemv_q8_0_r1_m8",
-                                        "g16_gemv_q8_0_r1_m9",
-                                        "g16_gemv_q8_0_r1_m10",
-                                        "g16_gemv_q8_0_r1_m11",
-                                        "g16_gemv_q8_0_r1_m12",
-                                        "g16_gemv_q8_0_r1_m13",
-                                        "g16_gemv_q8_0_r1_m14",
-                                        "g16_gemv_q8_0_r1_m15",
-                                        "g16_gemv_q8_0_r1_m16",
-                                    ];
-                                    let (rpt, tg) =
-                                        if m <= 4 { (8, 128) } else { (16, 256) };
-                                    (R1[m - 1], rpt, tg)
+                                // Time the actual scalar path replaced on M5:
+                                // `gemv_r2_name` for R2 (two 8-row chunks at m=16)
+                                // and `gemv_name(Q8_0, m)` for Standard (two 8-row
+                                // chunks at m=16).
+                                let chunk_m = m.min(8);
+                                let chunks = m.div_ceil(8);
+                                let (name, rpt, tg) = if is_r2 {
+                                    (gemv_r2_name(chunk_m).unwrap(), 16usize, 256usize)
                                 } else {
-                                    (gemv_name(GgmlType::Q8_0, m).unwrap(), 8, 256)
+                                    (
+                                        gemv_name(GgmlType::Q8_0, chunk_m).unwrap(),
+                                        8usize,
+                                        256usize,
+                                    )
                                 };
                                 let p = ctx
                                     .pipeline(name, SOURCE, MslVersion::V3_1)
                                     .unwrap();
-                                let mut bindings = [x.binding(); 9];
-                                bindings[1] = w.t.binding();
-                                bindings[5] = y.binding();
-                                pass.dispatch_at(
-                                    &p,
-                                    &bindings,
-                                    &[
-                                        &u32_bytes(cols),
-                                        &u32_bytes(m),
-                                        &u32_bytes(w.row_bytes),
-                                        &u32_bytes(rows),
-                                        &u32_bytes(0),
-                                        &u32_bytes(0),
-                                        &u32_bytes(0),
-                                        &u32_bytes(rows),
-                                        &u32_bytes(cols),
-                                        &u32_bytes(0),
-                                    ],
-                                    Grid::Threadgroups {
-                                        groups: (rows.div_ceil(rpt), 1, 1),
-                                        threadgroup: (tg, 1, 1),
-                                    },
-                                )
-                                .unwrap();
+                                for c in 0..chunks {
+                                    let x_chunk =
+                                        x.view(c * chunk_m * cols, &[chunk_m * cols]).unwrap();
+                                    let y_chunk =
+                                        y.view(c * chunk_m * rows, &[chunk_m * rows]).unwrap();
+                                    let mut bindings = [x_chunk.binding(); 9];
+                                    bindings[1] = w.t.binding();
+                                    bindings[5] = y_chunk.binding();
+                                    pass.dispatch_at(
+                                        &p,
+                                        &bindings,
+                                        &[
+                                            &u32_bytes(cols),
+                                            &u32_bytes(chunk_m),
+                                            &u32_bytes(w.row_bytes),
+                                            &u32_bytes(rows),
+                                            &u32_bytes(0),
+                                            &u32_bytes(0),
+                                            &u32_bytes(0),
+                                            &u32_bytes(rows),
+                                            &u32_bytes(cols),
+                                            &u32_bytes(0),
+                                        ],
+                                        Grid::Threadgroups {
+                                            groups: (rows.div_ceil(rpt), 1, 1),
+                                            threadgroup: (tg, 1, 1),
+                                        },
+                                    )
+                                    .unwrap();
+                                }
                             }
                             1 => {
                                 gemv_cmat_q8_0_sets(&ctx, &pass, &[(&w, &y)], &x, m)

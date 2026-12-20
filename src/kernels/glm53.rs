@@ -259,25 +259,32 @@ fn cmat_q8_0_dispatch_enabled() -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CmatQ8F32Mode {
-    /// `LILY_GLM53_CMAT_Q8_F32=0`: keep legacy `r2` / `r4` / BF16 `cmat_q8_0`
-    /// and Ozaki-only `WideVerify`.
+    /// `LILY_GLM53_CMAT_Q8_F32=0` (or `LILY_CMAT_Q8_0=0`): keep legacy `r2` /
+    /// `r4` / BF16 `cmat_q8_0` and Ozaki-only `WideVerify`.
     Off,
+    /// `LILY_GLM53_CMAT_Q8_F32=m9`: route only `Standard` Q8_0 at `m = 9..=16`
+    /// through `glm53_cmat_q8_0_f32_*`, keeping `m = 1..=8` and `R2` on scalar.
+    M9,
     /// Default (`1`, `all`, or unset): route `Standard` and `R2` Q8_0
     /// (`rows >= CMAT_Q8_0_DISPATCH_MIN_ROWS`) through `glm53_cmat_q8_0_f32_*`
     /// across `m = 1..=16`; leave `WideVerify` on `LILY_Q8_OZAKI` / `r1`.
     All,
-    /// `LILY_GLM53_CMAT_Q8_F32=wide`: also route `WideVerify` Q8_0
+    /// `LILY_GLM53_CMAT_Q8_F32=verify`: also route `WideVerify` Q8_0
     /// (`cols >= 1024`, any `rows >= 1`) through `glm53_cmat_q8_0_f32_*`
     /// for interleaved A/B testing against PR #213's `glm53_cmat_q8_0_ozaki_n16_sk8_f16`.
-    Wide,
+    Verify,
 }
 
 fn cmat_q8_0_f32_mode() -> CmatQ8F32Mode {
     static MODE: std::sync::OnceLock<CmatQ8F32Mode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
+        if !cmat_q8_0_dispatch_enabled() {
+            return CmatQ8F32Mode::Off;
+        }
         match std::env::var("LILY_GLM53_CMAT_Q8_F32").ok().as_deref() {
             Some("0") => CmatQ8F32Mode::Off,
-            Some("wide") => CmatQ8F32Mode::Wide,
+            Some("m9") => CmatQ8F32Mode::M9,
+            Some("verify") => CmatQ8F32Mode::Verify,
             _ => CmatQ8F32Mode::All,
         }
     })
@@ -288,7 +295,7 @@ fn cmat_q8_0_f32_enabled() -> bool {
 }
 
 fn cmat_q8_0_f32_wide_enabled() -> bool {
-    cfg!(target_os = "linux") && cmat_q8_0_f32_mode() == CmatQ8F32Mode::Wide
+    cfg!(target_os = "linux") && cmat_q8_0_f32_mode() == CmatQ8F32Mode::Verify
 }
 
 fn cmat_q8_0_f32_variant(rows: usize) -> CmatKernel {
@@ -318,6 +325,7 @@ fn cmat_q8_0_f32_max_rows_ok(ctx: &MetalContext, w: &QWeight, mode: GemvMode) ->
     if !cfg!(target_os = "linux") || !ctx.matrix_units() || !cmat_q8_0_f32_enabled() {
         return false;
     }
+    let f32_mode = cmat_q8_0_f32_mode();
     let (min_rows, min_cols) = match mode {
         GemvMode::WideVerify => {
             if !cmat_q8_0_f32_wide_enabled() {
@@ -325,7 +333,13 @@ fn cmat_q8_0_f32_max_rows_ok(ctx: &MetalContext, w: &QWeight, mode: GemvMode) ->
             }
             (1usize, 1024usize)
         }
-        GemvMode::R2 | GemvMode::Standard => (CMAT_Q8_0_DISPATCH_MIN_ROWS, 32usize),
+        GemvMode::R2 => {
+            if f32_mode == CmatQ8F32Mode::M9 {
+                return false;
+            }
+            (CMAT_Q8_0_DISPATCH_MIN_ROWS, 32usize)
+        }
+        GemvMode::Standard => (CMAT_Q8_0_DISPATCH_MIN_ROWS, 32usize),
     };
     w.cols >= min_cols
         && cmat_q8_0_f32_weight_ok(w, w.cols, min_rows)
@@ -567,8 +581,9 @@ impl GemvMode {
     /// When `LILY_GLM53_CMAT_Q8_F32` is enabled on Linux matrix-unit GPUs,
     /// `Standard` and `R2` promote eligible Q8_0 (`rows >= 1024`,
     /// `cols % 32 == 0`) to `glm53_cmat_q8_0_f32_*` across `m = 1..=16`
-    /// (`WideVerify` joins under `LILY_GLM53_CMAT_Q8_F32=wide`, otherwise stays
-    /// on `LILY_Q8_OZAKI` / exact-F32 `r1`).
+    /// (`WideVerify` joins under `LILY_GLM53_CMAT_Q8_F32=verify`, otherwise
+    /// stays on `LILY_Q8_OZAKI` / exact-F32 `r1`; `=m9` restricts F32 cmat to
+    /// `Standard` `m = 9..=16`).
     pub(crate) fn max_rows_for(self, ctx: &MetalContext, w: &QWeight) -> usize {
         if cmat_q8_0_f32_max_rows_ok(ctx, w, self) {
             return GEMV_MAX_ROWS_VERIFY;
@@ -1164,6 +1179,7 @@ fn cmat_q8_0_f32_partition<'a>(
     {
         return None;
     }
+    let f32_mode = cmat_q8_0_f32_mode();
     let (min_rows, min_cols) = match mode {
         GemvMode::WideVerify => {
             if !cmat_q8_0_f32_wide_enabled() {
@@ -1171,7 +1187,18 @@ fn cmat_q8_0_f32_partition<'a>(
             }
             (1usize, 1024usize)
         }
-        GemvMode::R2 | GemvMode::Standard => (CMAT_Q8_0_DISPATCH_MIN_ROWS, 32usize),
+        GemvMode::R2 => {
+            if f32_mode == CmatQ8F32Mode::M9 {
+                return None;
+            }
+            (CMAT_Q8_0_DISPATCH_MIN_ROWS, 32usize)
+        }
+        GemvMode::Standard => {
+            if f32_mode == CmatQ8F32Mode::M9 && m <= GEMV_MAX_ROWS_WIDE {
+                return None;
+            }
+            (CMAT_Q8_0_DISPATCH_MIN_ROWS, 32usize)
+        }
     };
     if w0.cols < min_cols
         || !w0.cols.is_multiple_of(32)

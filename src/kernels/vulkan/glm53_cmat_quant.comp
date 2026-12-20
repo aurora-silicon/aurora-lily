@@ -156,6 +156,12 @@ vec2 cmatq_qk_factors(uvec4 hdr, float d, float dmin, uint j) {
 #define CMATQ_F32_MAT_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define CMATQ_OZ_SCALE 2048.0
 #define CMATQ_OZ_INV (1.0 / 2048.0)
+// Exact power-of-two activation prescale (`2^-8` before the FP16 split,
+// undone by `* 2^8` on the per-block F32 scale `d`) extends the safe
+// non-overflow range from 65,504 to ~1.67e7 so GeGLU/SwiGLU outlier rows
+// never turn `hi - lo` into `inf - inf = NaN`.
+#define CMATQ_OZ_PRESCALE (1.0 / 256.0)
+#define CMATQ_OZ_UNSCALE 256.0
 
 vec2 cmatq_ozaki_lo(vec2 x, vec2 hi) {
     precise vec2 lo = (x - hi) * CMATQ_OZ_SCALE;
@@ -166,8 +172,8 @@ vec2 cmatq_ozaki_lo(vec2 x, vec2 hi) {
     {                                                                                       \
         const vec4 f00 = (xa).v[(a0) + (k4) + 0u];                                          \
         const vec4 f01 = (xa).v[(a0) + (k4) + 1u];                                          \
-        const vec2 p00 = (a_odd) != 0u ? f00.yw : f00.xz;                                   \
-        const vec2 p01 = (a_odd) != 0u ? f01.yw : f01.xz;                                   \
+        const vec2 p00 = ((a_odd) != 0u ? f00.yw : f00.xz) * CMATQ_OZ_PRESCALE;             \
+        const vec2 p01 = ((a_odd) != 0u ? f01.yw : f01.xz) * CMATQ_OZ_PRESCALE;             \
         const uint h00 = packHalf2x16(p00);                                                 \
         const uint h01 = packHalf2x16(p01);                                                 \
         const vec2 l00 = cmatq_ozaki_lo(p00, unpackHalf2x16(h00));                          \
@@ -186,8 +192,8 @@ vec2 cmatq_ozaki_lo(vec2 x, vec2 hi) {
         } else {                                                                            \
             const vec4 f10 = (xa).v[(a1) + (k4) + 0u];                                      \
             const vec4 f11 = (xa).v[(a1) + (k4) + 1u];                                      \
-            const vec2 p10 = (a_odd) != 0u ? f10.yw : f10.xz;                               \
-            const vec2 p11 = (a_odd) != 0u ? f11.yw : f11.xz;                               \
+            const vec2 p10 = ((a_odd) != 0u ? f10.yw : f10.xz) * CMATQ_OZ_PRESCALE;         \
+            const vec2 p11 = ((a_odd) != 0u ? f11.yw : f11.xz) * CMATQ_OZ_PRESCALE;         \
             const uint h10 = packHalf2x16(p10);                                             \
             const uint h11 = packHalf2x16(p11);                                             \
             const vec2 l10 = cmatq_ozaki_lo(p10, unpackHalf2x16(h10));                      \
@@ -473,7 +479,7 @@ void main() {
             blo = coopMatMulAdd(ma_lo, mb, blo);
         }
         [[unroll]] for (uint c = 0u; c < 4u; c++) {
-            const float dc = cmatq_h2f(dh[c]);
+            const float dc = cmatq_h2f(dh[c]) * CMATQ_OZ_UNSCALE;
             acc0[c]      = fma(dc, bhi[c]      + blo[c]      * CMATQ_OZ_INV, acc0[c]);
             acc0[4u + c] = fma(dc, bhi[4u + c] + blo[4u + c] * CMATQ_OZ_INV, acc0[4u + c]);
         }
