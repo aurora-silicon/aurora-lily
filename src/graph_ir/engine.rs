@@ -391,17 +391,20 @@ impl Scheduling for GraphModel {
             true,
             &mut pass,
         )?;
-        let p = open_pass(ctx, &mut pass)?;
+        let p = match pass {
+            Some(p) => p,
+            None => ctx.begin_concurrent()?,
+        };
         sample_f32(
             ctx,
-            p,
+            &p,
             &scratch.logits,
             &scratch.sampler,
             draw.params,
             draw.step,
             &scratch.next_token.view(slot_out, &[1])?,
         )?;
-        Ok(Some(pass.take().expect("opened above").commit()?))
+        Ok(Some(p.commit()?))
     }
 }
 

@@ -520,12 +520,14 @@ fn load_linear_qweight(
         let (vals, _) = read_as_f32(loader, &w_name)?;
         let t = Tensor::from_f32(ctx, &vals, &[out, inp])?;
         (t, GgmlType::F32)
+    } else if meta.dtype == SafetensorsDType::F16 {
+        (loader.tensor_bf16(&w_name)?, GgmlType::Bf16)
     } else {
         let t = loader.tensor(&w_name)?;
         let ty = match t.dtype() {
             DType::BF16 => GgmlType::Bf16,
             DType::F32 => GgmlType::F32,
-            other => bail!("{w_name} has dtype {other:?}, expected BF16 or F32"),
+            other => bail!("{w_name} has dtype {other:?}, expected BF16, F16, or F32"),
         };
         (t, ty)
     };

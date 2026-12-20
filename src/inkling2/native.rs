@@ -1103,6 +1103,7 @@ fn load_omlx_dense(
 enum DenseOrMlx {
     Mlx(QuantWeights),
     Plain { name: String, ty: GgmlType, total_rows: usize, cols: usize },
+    OwnedBf16 { tensor: Tensor, total_rows: usize, cols: usize },
 }
 
 impl DenseOrMlx {
@@ -1123,12 +1124,20 @@ impl DenseOrMlx {
         let name = format!("{prefix}.weight");
         let meta =
             ckpt.meta(&name).with_context(|| format!("missing tensor {name}"))?;
-        let ty = match meta.dtype {
-            SafetensorsDType::BF16 => GgmlType::Bf16,
-            SafetensorsDType::F32 => GgmlType::F32,
+        match meta.dtype {
+            SafetensorsDType::BF16 => {
+                Ok(Self::Plain { name, ty: GgmlType::Bf16, total_rows, cols })
+            }
+            SafetensorsDType::F32 => {
+                Ok(Self::Plain { name, ty: GgmlType::F32, total_rows, cols })
+            }
+            SafetensorsDType::F16 => {
+                let tensor =
+                    st.bf16_or_f16_tensor(ctx, ckpt, &name, &[total_rows, cols])?;
+                Ok(Self::OwnedBf16 { tensor, total_rows, cols })
+            }
             ref other => bail!("unsupported fused dense dtype {other:?} for {name}"),
-        };
-        Ok(Self::Plain { name, ty, total_rows, cols })
+        }
     }
 
     fn slice(&self, st: &StMapped, start_row: usize, rows: usize) -> Result<QWeight> {
@@ -1136,6 +1145,15 @@ impl DenseOrMlx {
             Self::Mlx(qw) => QWeight::from_mlx(qw.view_rows(start_row, rows)?),
             Self::Plain { name, ty, total_rows, cols } => {
                 st.qweight_slice(name, *ty, start_row, rows, *cols, *total_rows)
+            }
+            Self::OwnedBf16 { tensor, total_rows, cols } => {
+                ensure!(
+                    start_row + rows <= *total_rows,
+                    "fused BF16 slice {start_row}..{} exceeds {total_rows}",
+                    start_row + rows
+                );
+                let view = tensor.view(start_row * cols, &[rows, *cols])?;
+                QWeight::new(view, GgmlType::Bf16, *cols, rows)
             }
         }
     }
@@ -1350,13 +1368,14 @@ fn load_omlx_expert_pair(
             }
         }
     } else {
-        // Unquantized BF16/F32 experts (de-interleave gate/up if needed).
+        // Unquantized BF16/F16/F32 experts (de-interleave gate/up if needed).
         let meta = ckpt
             .meta(&w_name)
             .with_context(|| format!("missing expert tensor {w_name}"))?;
-        let (ty, elem_bytes) = match meta.dtype {
-            SafetensorsDType::BF16 => (GgmlType::Bf16, 2usize),
-            SafetensorsDType::F32 => (GgmlType::F32, 4usize),
+        let (ty, elem_bytes, is_f16) = match meta.dtype {
+            SafetensorsDType::BF16 => (GgmlType::Bf16, 2usize, false),
+            SafetensorsDType::F16 => (GgmlType::Bf16, 2usize, true),
+            SafetensorsDType::F32 => (GgmlType::F32, 4usize, false),
             ref other => {
                 bail!("unsupported unquantized expert dtype {other:?} for {w_name}")
             }
@@ -1366,7 +1385,10 @@ fn load_omlx_expert_pair(
             "tensor {w_name} has shape {:?}, expected [{n_expert}, {n_rows}, {cols}]",
             meta.shape
         );
-        let raw = ckpt.read(&w_name)?;
+        let mut raw = ckpt.read(&w_name)?;
+        if is_f16 {
+            crate::weights::f16_bytes_to_bf16_in_place(&mut raw);
+        }
         let row_bytes = cols * elem_bytes;
         let data = if deinterleave_gu {
             let mut out = vec![0u8; raw.len()];
@@ -1684,6 +1706,15 @@ fn load_model_omlx(
             match rw_meta.dtype {
                 SafetensorsDType::F32 => st.f32_qweight(&rw_name, h, cfg.n_expert)?,
                 SafetensorsDType::BF16 => st.bf16_qweight(&rw_name, h, cfg.n_expert)?,
+                SafetensorsDType::F16 => {
+                    let t = st.bf16_or_f16_tensor(
+                        ctx,
+                        &ckpt,
+                        &rw_name,
+                        &[cfg.n_expert, h],
+                    )?;
+                    QWeight::new(t, GgmlType::Bf16, h, cfg.n_expert)?
+                }
                 ref other => bail!("unsupported router dtype {other:?} for {rw_name}"),
             }
         };
@@ -2166,8 +2197,20 @@ pub(super) fn load_dspark(
     let fuse_weights = Tensor::from_f32(ctx, &fuse_flat, &[cfg.n_layer + 1, nt])?;
 
     let mut load_dflare_w = |name: &str, cols: usize, rows: usize| -> Result<QWeight> {
-        expect_meta(&ckpt, name, SafetensorsDType::BF16, &[rows, cols])?;
-        let raw = ckpt.read(name)?;
+        let meta = ckpt
+            .meta(name)
+            .with_context(|| format!("safetensors missing tensor {name}"))?;
+        ensure!(
+            matches!(meta.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16)
+                && meta.shape == [rows, cols],
+            "tensor {name} has dtype {:?} shape {:?}, expected BF16/F16 [{rows}, {cols}]",
+            meta.dtype,
+            meta.shape
+        );
+        let mut raw = ckpt.read(name)?;
+        if meta.dtype == SafetensorsDType::F16 {
+            crate::weights::f16_bytes_to_bf16_in_place(&mut raw);
+        }
         let (qw, buf) = quantize_bf16_bytes_to_q4_0(ctx, &raw, cols, rows, cols * 2)?;
         st.push_buffer(buf);
         Ok(qw)

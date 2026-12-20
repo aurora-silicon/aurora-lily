@@ -510,31 +510,44 @@ impl LoadedGraph {
 
         // Load embeddings (BF16 or MLX affine).
         let embed_base = strip_weight_suffix(&spec.embeddings.embed_tokens);
-        let embed =
-            if loader.checkpoint().meta(&format!("{embed_base}.scales")).is_some() {
-                match loader.linear(&[embed_base], h)? {
-                    LinearWeights::Affine(qw) => {
-                        ensure!(
-                            qw.out_features() == vocab && qw.in_features() == h,
-                            "embed_tokens shape [{}, {}] != [{vocab}, {h}]",
-                            qw.out_features(),
-                            qw.in_features()
-                        );
-                        EmbedTable::Affine(qw)
-                    }
-                    LinearWeights::Gguf(_) => {
-                        bail!("unexpected non-affine embed_tokens")
-                    }
+        let embed = if loader
+            .checkpoint()
+            .meta(&format!("{embed_base}.scales"))
+            .is_some()
+        {
+            match loader.linear(&[embed_base], h)? {
+                LinearWeights::Affine(qw) => {
+                    ensure!(
+                        qw.out_features() == vocab && qw.in_features() == h,
+                        "embed_tokens shape [{}, {}] != [{vocab}, {h}]",
+                        qw.out_features(),
+                        qw.in_features()
+                    );
+                    EmbedTable::Affine(qw)
                 }
-            } else {
-                let t = loader.tensor_bf16(&format!("{embed_base}.weight"))?;
-                ensure!(
-                    t.shape() == [vocab, h],
-                    "embed_tokens must have shape [{vocab}, {h}], got {:?}",
-                    t.shape()
-                );
-                EmbedTable::Bf16(t)
-            };
+                LinearWeights::Gguf(_) => {
+                    bail!("unexpected non-affine embed_tokens")
+                }
+            }
+        } else {
+            let w_name = format!("{embed_base}.weight");
+            let meta = loader
+                .checkpoint()
+                .meta(&w_name)
+                .with_context(|| format!("tensor {w_name} not in checkpoint"))?;
+            ensure!(
+                matches!(meta.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16),
+                "embed_tokens must be BF16 or F16, got {:?}",
+                meta.dtype
+            );
+            let t = loader.tensor_bf16(&w_name)?;
+            ensure!(
+                t.shape() == [vocab, h],
+                "embed_tokens must have shape [{vocab}, {h}], got {:?}",
+                t.shape()
+            );
+            EmbedTable::Bf16(t)
+        };
 
         let final_norm = load_norm_bf16(ctx, &loader, &spec.embeddings.final_norm)?;
 
@@ -1837,6 +1850,10 @@ impl LoadedGraph {
                             .acts
                             .get(q, m)?
                             .view(0, &[m, *num_q_heads, *head_dim])?;
+                        let gate_t = match gate.as_deref() {
+                            Some(gn) => Some((gn, exec.acts.get(gn, m)?)),
+                            None => None,
+                        };
                         let out_t = match gate.as_deref() {
                             Some(gn) => exec.acts.alloc_out(
                                 ctx,
@@ -1950,8 +1967,7 @@ impl LoadedGraph {
                                 *logit_softcap,
                             )?;
                         }
-                        if let Some(gate_name) = gate {
-                            let g_t = exec.acts.get(gate_name, m)?;
+                        if let Some((gate_name, g_t)) = gate_t {
                             let gated = exec.acts.alloc_out(
                                 ctx,
                                 output,
@@ -2163,10 +2179,10 @@ pub(crate) fn open_pass<'a, 'b>(
     ctx: &'a MetalContext,
     pass: &'b mut Option<ComputePass<'a>>,
 ) -> Result<&'b ComputePass<'a>> {
-    if pass.is_none() {
-        *pass = Some(ctx.begin_concurrent()?);
-    }
-    Ok(pass.as_ref().expect("just initialized"))
+    Ok(match pass {
+        Some(p) => p,
+        None => pass.insert(ctx.begin_concurrent()?),
+    })
 }
 
 pub(crate) fn flush_pass(pass: &mut Option<ComputePass<'_>>) -> Result<()> {
@@ -2656,6 +2672,26 @@ fn dispatch_linear(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn dispatch_linear_pass<'a>(
+    ctx: &'a MetalContext,
+    pass: &mut Option<ComputePass<'a>>,
+    w: &LinearWeights,
+    x: &Tensor,
+    y: &Tensor,
+    m: usize,
+    dequant_scratch: &Tensor,
+) -> Result<()> {
+    if linear_uses_gpu(w, m) {
+        let p = open_pass(ctx, pass)?;
+        dispatch_linear(ctx, p, w, x, y, m, dequant_scratch)?;
+        p.memory_barrier()
+    } else {
+        flush_pass(pass)?;
+        dispatch_linear_host(w, x, y, m)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_moe_block(
     ctx: &MetalContext,
     m_cfg: &LoadedMoe,
@@ -2673,31 +2709,34 @@ fn run_moe_block(
     let topk_idx = Tensor::zeros(ctx, &[m, k], DType::U32)?;
     let topk_scores = Tensor::zeros(ctx, &[m, k], DType::F32)?;
 
-    let pass = ctx.begin()?;
-    dispatch_linear(
+    let mut pass = None;
+    dispatch_linear_pass(
         ctx,
-        &pass,
+        &mut pass,
         &m_cfg.router,
         inp,
         &router_logits,
         m,
         dequant_scratch,
     )?;
-    pass.level_barrier(&[&router_logits])?;
-    if m == 1 {
-        let rl1 = router_logits.view(0, &[e])?;
-        let idx1 = topk_idx.view(0, &[k])?;
-        let sc1 = topk_scores.view(0, &[k])?;
-        moe::moe_router_topk(ctx, &pass, &rl1, &idx1, &sc1, m_cfg.norm_topk_prob)?;
-    } else {
-        moe::moe_router_topk_rows(
-            ctx,
-            &pass,
-            &router_logits,
-            &topk_idx,
-            &topk_scores,
-            m_cfg.norm_topk_prob,
-        )?;
+    {
+        let p = open_pass(ctx, &mut pass)?;
+        if m == 1 {
+            let rl1 = router_logits.view(0, &[e])?;
+            let idx1 = topk_idx.view(0, &[k])?;
+            let sc1 = topk_scores.view(0, &[k])?;
+            moe::moe_router_topk(ctx, p, &rl1, &idx1, &sc1, m_cfg.norm_topk_prob)?;
+        } else {
+            moe::moe_router_topk_rows(
+                ctx,
+                p,
+                &router_logits,
+                &topk_idx,
+                &topk_scores,
+                m_cfg.norm_topk_prob,
+            )?;
+        }
+        p.level_barrier(&[&topk_idx, &topk_scores])?;
     }
 
     #[cfg(target_os = "linux")]
@@ -2730,25 +2769,27 @@ fn run_moe_block(
             unreachable!()
         };
         let expert_act = Tensor::zeros(ctx, &[m * k, inter], DType::BF16)?;
-        pass.level_barrier(&[&topk_idx, &topk_scores])?;
-        mlx_ext::moe_mlx_gate_up_ext(
-            ctx,
-            &pass,
-            &g.codes,
-            &g.scales,
-            &g.biases,
-            &u.codes,
-            &u.scales,
-            &u.biases,
-            g.bits,
-            g.group_size,
-            h,
-            inter,
-            inp,
-            &topk_idx,
-            &expert_act,
-        )?;
-        pass.level_barrier(&[&expert_act])?;
+        {
+            let p = open_pass(ctx, &mut pass)?;
+            mlx_ext::moe_mlx_gate_up_ext(
+                ctx,
+                p,
+                &g.codes,
+                &g.scales,
+                &g.biases,
+                &u.codes,
+                &u.scales,
+                &u.biases,
+                g.bits,
+                g.group_size,
+                h,
+                inter,
+                inp,
+                &topk_idx,
+                &expert_act,
+            )?;
+            p.level_barrier(&[&expert_act])?;
+        }
         let shared_buf = Tensor::zeros(ctx, &[m, h], DType::BF16)?;
         let shared_gate_f32 = if m_cfg.shared_expert_gate.is_some() {
             Tensor::zeros(ctx, &[m], DType::F32)?
@@ -2762,16 +2803,26 @@ fn run_moe_block(
             let g_s = Tensor::zeros(ctx, &[m, si], DType::BF16)?;
             let u_s = Tensor::zeros(ctx, &[m, si], DType::BF16)?;
             let a_s = Tensor::zeros(ctx, &[m, si], DType::BF16)?;
-            dispatch_linear(ctx, &pass, sg, inp, &g_s, m, dequant_scratch)?;
-            dispatch_linear(ctx, &pass, su, inp, &u_s, m, dequant_scratch)?;
-            pass.level_barrier(&[&g_s, &u_s])?;
-            elementwise::silu_mul_bf16(ctx, &pass, &g_s, &u_s, &a_s)?;
-            pass.level_barrier(&[&a_s])?;
-            dispatch_linear(ctx, &pass, sd, &a_s, &shared_buf, m, dequant_scratch)?;
+            dispatch_linear_pass(ctx, &mut pass, sg, inp, &g_s, m, dequant_scratch)?;
+            dispatch_linear_pass(ctx, &mut pass, su, inp, &u_s, m, dequant_scratch)?;
+            {
+                let p = open_pass(ctx, &mut pass)?;
+                elementwise::silu_mul_bf16(ctx, p, &g_s, &u_s, &a_s)?;
+                p.level_barrier(&[&a_s])?;
+            }
+            dispatch_linear_pass(
+                ctx,
+                &mut pass,
+                sd,
+                &a_s,
+                &shared_buf,
+                m,
+                dequant_scratch,
+            )?;
             if let Some(seg) = &m_cfg.shared_expert_gate {
-                dispatch_linear(
+                dispatch_linear_pass(
                     ctx,
-                    &pass,
+                    &mut pass,
                     seg,
                     inp,
                     &shared_gate_f32,
@@ -2779,29 +2830,30 @@ fn run_moe_block(
                     dequant_scratch,
                 )?;
             }
-            pass.level_barrier(&[&shared_buf, &shared_gate_f32])?;
             Some((&shared_buf, &shared_gate_f32))
         } else {
             None
         };
-        mlx_ext::moe_mlx_down_combine_ext(
-            ctx,
-            &pass,
-            &d.codes,
-            &d.scales,
-            &d.biases,
-            d.bits,
-            d.group_size,
-            inter,
-            h,
-            &expert_act,
-            &topk_idx,
-            &topk_scores,
-            shared_pair,
-            out,
-        )?;
-        pass.commit_wait()?;
-        return Ok(());
+        {
+            let p = open_pass(ctx, &mut pass)?;
+            mlx_ext::moe_mlx_down_combine_ext(
+                ctx,
+                p,
+                &d.codes,
+                &d.scales,
+                &d.biases,
+                d.bits,
+                d.group_size,
+                inter,
+                h,
+                &expert_act,
+                &topk_idx,
+                &topk_scores,
+                shared_pair,
+                out,
+            )?;
+        }
+        return flush_pass(&mut pass);
     }
 
     let affine_ok = match (&m_cfg.expert_gate, &m_cfg.expert_up, &m_cfg.expert_down) {
@@ -2844,18 +2896,20 @@ fn run_moe_block(
             unreachable!()
         };
         let expert_act = Tensor::zeros(ctx, &[k, inter], DType::BF16)?;
-        pass.level_barrier(&[&topk_idx, &topk_scores])?;
-        moe::moe_gather_gemv_gate_up(
-            ctx,
-            &pass,
-            g,
-            u,
-            inter,
-            inp,
-            &topk_idx,
-            &expert_act,
-        )?;
-        pass.level_barrier(&[&expert_act])?;
+        {
+            let p = open_pass(ctx, &mut pass)?;
+            moe::moe_gather_gemv_gate_up(
+                ctx,
+                p,
+                g,
+                u,
+                inter,
+                inp,
+                &topk_idx,
+                &expert_act,
+            )?;
+            p.level_barrier(&[&expert_act])?;
+        }
         let shared_buf = Tensor::zeros(ctx, &[1, h], DType::BF16)?;
         let shared_gate_f32 = if m_cfg.shared_expert_gate.is_some() {
             Tensor::zeros(ctx, &[1], DType::F32)?
@@ -2870,16 +2924,26 @@ fn run_moe_block(
             let g_s = Tensor::zeros(ctx, &[1, si], DType::BF16)?;
             let u_s = Tensor::zeros(ctx, &[1, si], DType::BF16)?;
             let a_s = Tensor::zeros(ctx, &[1, si], DType::BF16)?;
-            dispatch_linear(ctx, &pass, sg, inp, &g_s, 1, dequant_scratch)?;
-            dispatch_linear(ctx, &pass, su, inp, &u_s, 1, dequant_scratch)?;
-            pass.level_barrier(&[&g_s, &u_s])?;
-            elementwise::silu_mul_bf16(ctx, &pass, &g_s, &u_s, &a_s)?;
-            pass.level_barrier(&[&a_s])?;
-            dispatch_linear(ctx, &pass, sd, &a_s, &shared_buf, 1, dequant_scratch)?;
+            dispatch_linear_pass(ctx, &mut pass, sg, inp, &g_s, 1, dequant_scratch)?;
+            dispatch_linear_pass(ctx, &mut pass, su, inp, &u_s, 1, dequant_scratch)?;
+            {
+                let p = open_pass(ctx, &mut pass)?;
+                elementwise::silu_mul_bf16(ctx, p, &g_s, &u_s, &a_s)?;
+                p.level_barrier(&[&a_s])?;
+            }
+            dispatch_linear_pass(
+                ctx,
+                &mut pass,
+                sd,
+                &a_s,
+                &shared_buf,
+                1,
+                dequant_scratch,
+            )?;
             if let Some(seg) = &m_cfg.shared_expert_gate {
-                dispatch_linear(
+                dispatch_linear_pass(
                     ctx,
-                    &pass,
+                    &mut pass,
                     seg,
                     inp,
                     &shared_gate_f32,
@@ -2887,7 +2951,6 @@ fn run_moe_block(
                     dequant_scratch,
                 )?;
             }
-            pass.level_barrier(&[&shared_buf, &shared_gate_f32])?;
             Some((&shared_buf, &shared_gate_f32))
         } else {
             None
@@ -2895,23 +2958,25 @@ fn run_moe_block(
         let out1 = out.view(0, &[h])?;
         let idx1 = topk_idx.view(0, &[k])?;
         let sc1 = topk_scores.view(0, &[k])?;
-        moe::moe_gather_gemv_down_combine(
-            ctx,
-            &pass,
-            d,
-            h,
-            &expert_act,
-            &idx1,
-            &sc1,
-            shared_pair,
-            &out1,
-        )?;
-        pass.commit_wait()?;
-        return Ok(());
+        {
+            let p = open_pass(ctx, &mut pass)?;
+            moe::moe_gather_gemv_down_combine(
+                ctx,
+                p,
+                d,
+                h,
+                &expert_act,
+                &idx1,
+                &sc1,
+                shared_pair,
+                &out1,
+            )?;
+        }
+        return flush_pass(&mut pass);
     }
 
     // Exact f32 fallback for multi-row MoE or raw BF16 experts.
-    pass.commit_wait()?;
+    flush_pass(&mut pass)?;
     let indices = topk_idx.to_u32()?;
     let scores = topk_scores.to_f32()?;
     let inp_f32 = inp.to_f32()?;

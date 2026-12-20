@@ -361,8 +361,8 @@ pub(crate) fn infer_affine_info(
     b: &TensorMeta,
 ) -> Option<(usize, usize, Vec<usize>)> {
     if w.dtype != SafetensorsDType::U32
-        || s.dtype != SafetensorsDType::BF16
-        || b.dtype != SafetensorsDType::BF16
+        || !matches!(s.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16)
+        || !matches!(b.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16)
     {
         return None;
     }

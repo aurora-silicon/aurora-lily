@@ -1756,6 +1756,50 @@ fn push_f16(
     });
 }
 
+fn safetensors_dtype_str(dt: &crate::safetensors::SafetensorsDType) -> &'static str {
+    match dt {
+        crate::safetensors::SafetensorsDType::BF16 => "BF16",
+        crate::safetensors::SafetensorsDType::F16 => "F16",
+        crate::safetensors::SafetensorsDType::F32 => "F32",
+        crate::safetensors::SafetensorsDType::U32 => "U32",
+        crate::safetensors::SafetensorsDType::U8 => "U8",
+        crate::safetensors::SafetensorsDType::F8E4M3 => "F8_E4M3",
+        crate::safetensors::SafetensorsDType::I64 => "I64",
+        crate::safetensors::SafetensorsDType::Other(_) => "BF16",
+    }
+}
+
+#[test]
+fn f16_bytes_to_bf16_edge_cases() {
+    let inputs: [f16; 9] = [
+        f16::from_f32(0.0),
+        f16::from_f32(-0.0),
+        f16::from_f32(1.0),
+        f16::from_f32(-65504.0),
+        f16::from_f32(65504.0),
+        f16::from_bits(0x0001), // smallest positive subnormal
+        f16::INFINITY,
+        f16::NEG_INFINITY,
+        f16::NAN,
+    ];
+    let src: &[u8] = bytemuck::cast_slice(&inputs);
+    let mut dst = vec![0u8; src.len()];
+    crate::weights::f16_bytes_to_bf16(src, &mut dst);
+    let mut in_place = src.to_vec();
+    crate::weights::f16_bytes_to_bf16_in_place(&mut in_place);
+    assert_eq!(dst, in_place);
+
+    let out: &[bf16] = bytemuck::cast_slice(&dst);
+    for (i, (&inp, &got)) in inputs.iter().zip(out.iter()).enumerate() {
+        let want = bf16::from_f32(inp.to_f32());
+        if want.is_nan() {
+            assert!(got.is_nan(), "idx {i}: expected NaN, got {got:?}");
+        } else {
+            assert_eq!(got.to_bits(), want.to_bits(), "idx {i}: mismatch for {inp:?}");
+        }
+    }
+}
+
 #[test]
 fn f16_mlx_checkpoint_matches_bf16_bitwise() {
     use crate::engine::{
@@ -1806,10 +1850,7 @@ fn f16_mlx_checkpoint_matches_bf16_bitwise() {
                 data: bytemuck::cast_slice(&bf16_vals).to_vec(),
             });
         } else {
-            let dtype = match m.dtype {
-                crate::safetensors::SafetensorsDType::U32 => "U32",
-                _ => "BF16",
-            };
+            let dtype = safetensors_dtype_str(&m.dtype);
             f16_entries.push(TensorEntry {
                 name: name.to_string(),
                 dtype,
@@ -1957,10 +1998,7 @@ fn qkv_f16_bias_single_pass_decode_matches_multi_token_prefill() {
     let mut entries = Vec::new();
     for name in ckpt_orig.names() {
         let m = ckpt_orig.meta(name).expect("meta");
-        let dtype = match m.dtype {
-            crate::safetensors::SafetensorsDType::U32 => "U32",
-            _ => "BF16",
-        };
+        let dtype = safetensors_dtype_str(&m.dtype);
         entries.push(TensorEntry {
             name: name.to_string(),
             dtype,

@@ -310,7 +310,22 @@ impl Loader<'_> {
     }
 
     /// Reads one tensor straight into a fresh shared-storage Metal buffer.
+    /// Rejects `F16` so callers that expect `BF16`/`F32` cannot silently bind
+    /// raw `F16` bytes; use [`Self::tensor_bf16`] or [`Self::tensor_f32`] when
+    /// `F16` inputs should be converted on load.
     pub(crate) fn tensor(&self, name: &str) -> Result<Tensor> {
+        let meta = self
+            .ckpt
+            .meta(name)
+            .with_context(|| format!("tensor {name} not in checkpoint"))?;
+        ensure!(
+            meta.dtype != SafetensorsDType::F16,
+            "tensor {name} is F16; use tensor_bf16 or tensor_f32 to convert on load"
+        );
+        self.tensor_any(name)
+    }
+
+    fn tensor_any(&self, name: &str) -> Result<Tensor> {
         self.consumed.borrow_mut().insert(name.to_string());
         let meta = self
             .ckpt
@@ -335,7 +350,7 @@ impl Loader<'_> {
     /// small parameters whose kernels want f32 while mlx checkpoints store
     /// bf16 or f16 (the GDN GatedNorm weight).
     pub(crate) fn tensor_f32(&self, name: &str) -> Result<Tensor> {
-        let t = self.tensor(name)?;
+        let t = self.tensor_any(name)?;
         match t.dtype() {
             DType::F32 => Ok(t),
             DType::BF16 | DType::F16 => {
@@ -346,25 +361,45 @@ impl Loader<'_> {
     }
 
     /// Reads a float tensor (`BF16`, `F16`, or `F32`) into a `BF16` device
-    /// tensor, converting `F16` and `F32` on load.
+    /// tensor, converting `F16` in place (single GPU buffer) and `F32` on load.
     pub(crate) fn tensor_bf16(&self, name: &str) -> Result<Tensor> {
-        let t = self.tensor(name)?;
-        match t.dtype() {
-            DType::BF16 => Ok(t),
-            DType::F16 => {
-                let buf = self.ctx.new_buffer(t.numel() * DType::BF16.size())?;
-                // SAFETY: freshly allocated shared buffer of exactly numel * 2 bytes.
+        self.consumed.borrow_mut().insert(name.to_string());
+        let meta = self
+            .ckpt
+            .meta(name)
+            .with_context(|| format!("tensor {name} not in checkpoint"))?;
+        match meta.dtype {
+            SafetensorsDType::BF16 => self.tensor_any(name),
+            SafetensorsDType::F16 => {
+                let shape = meta.shape.clone();
+                let byte_len = meta.byte_len();
+                let buf = self.ctx.new_buffer(byte_len)?;
+                self.ckpt.read_with(name, |m| {
+                    // SAFETY: freshly allocated shared buffer of exactly byte_len bytes.
+                    Ok(unsafe {
+                        core::slice::from_raw_parts_mut(
+                            buf.contents().as_ptr().cast::<u8>(),
+                            m.byte_len(),
+                        )
+                    })
+                })?;
+                // SAFETY: freshly allocated shared buffer not yet submitted to the GPU.
                 let dst = unsafe {
                     core::slice::from_raw_parts_mut(
                         buf.contents().as_ptr().cast::<u8>(),
-                        t.numel() * 2,
+                        byte_len,
                     )
                 };
-                f16_bytes_to_bf16(t.raw_bytes(), dst);
-                Tensor::from_buffer(buf, t.shape(), DType::BF16)
+                f16_bytes_to_bf16_in_place(dst);
+                Tensor::from_buffer(buf, &shape, DType::BF16)
             }
-            DType::F32 => Tensor::from_f32_as_bf16(self.ctx, &t.to_f32()?, t.shape()),
-            other => anyhow::bail!("{name} is {other:?}, expected float"),
+            SafetensorsDType::F32 => {
+                let t = self.tensor_any(name)?;
+                Tensor::from_f32_as_bf16(self.ctx, &t.to_f32()?, t.shape())
+            }
+            ref other => {
+                anyhow::bail!("{name} is {other:?}, expected BF16, F16, or F32")
+            }
         }
     }
 
@@ -493,6 +528,15 @@ impl Loader<'_> {
         cols: usize,
     ) -> Result<LinearWeights> {
         let name = format!("{base}.weight");
+        let meta = self
+            .ckpt
+            .meta(&name)
+            .with_context(|| format!("tensor {name} not in checkpoint"))?;
+        ensure!(
+            matches!(meta.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16),
+            "{name} must be BF16 or F16, got {:?}",
+            meta.dtype
+        );
         let t = self.tensor_bf16(&name)?;
         expect_shape(&t, &[rows, cols], &name)?;
         let q = crate::kernels::qwen_gguf::QWeight::new(
@@ -506,9 +550,9 @@ impl Loader<'_> {
 
     /// Loads several `[n_i, k]` BF16/F16 tensors with possibly different group
     /// sizes (all powers of two `>= min_gs`) into one `[sum(n_i), k / min_gs]`
-    /// BF16 buffer, converting `F16 -> BF16` and repeating each coarser group
-    /// value `gs_i / min_gs` times so fused projections remain mathematically
-    /// identical.
+    /// BF16 buffer, rounding `F16 -> BF16` on load (from 10 to 7 mantissa bits)
+    /// and repeating each coarser group value `gs_i / min_gs` times
+    /// bit-identically.
     fn concat_rows_upscaled(
         &self,
         names: &[String],
@@ -1085,8 +1129,8 @@ pub(crate) fn unpack_q6_to_q8_bytes(
 
 /// Converts little-endian IEEE 754 `f16` bytes into little-endian `bf16` bytes.
 pub(crate) fn f16_bytes_to_bf16(src: &[u8], dst: &mut [u8]) {
-    debug_assert_eq!(src.len(), dst.len());
-    debug_assert!(src.len().is_multiple_of(2));
+    assert_eq!(src.len(), dst.len(), "f16_bytes_to_bf16 buffer length mismatch");
+    assert!(src.len().is_multiple_of(2), "f16_bytes_to_bf16 odd byte length");
     for (s, d) in src.chunks_exact(2).zip(dst.chunks_exact_mut(2)) {
         let v = f16::from_le_bytes([s[0], s[1]]).to_f32();
         d.copy_from_slice(&bf16::from_f32(v).to_le_bytes());
@@ -1096,7 +1140,7 @@ pub(crate) fn f16_bytes_to_bf16(src: &[u8], dst: &mut [u8]) {
 /// Converts little-endian IEEE 754 `f16` bytes into little-endian `bf16` bytes
 /// in place.
 pub(crate) fn f16_bytes_to_bf16_in_place(buf: &mut [u8]) {
-    debug_assert!(buf.len().is_multiple_of(2));
+    assert!(buf.len().is_multiple_of(2), "f16_bytes_to_bf16_in_place odd byte length");
     for elem in buf.chunks_exact_mut(2) {
         let v = f16::from_le_bytes([elem[0], elem[1]]).to_f32();
         elem.copy_from_slice(&bf16::from_f32(v).to_le_bytes());
