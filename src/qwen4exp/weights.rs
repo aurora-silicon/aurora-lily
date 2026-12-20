@@ -1021,6 +1021,10 @@ pub fn load(
     );
     if layout == CheckpointLayout::Omlx {
         loader = loader.with_inferred_bits();
+        #[cfg(target_os = "linux")]
+        {
+            loader = loader.with_native_ext_bits();
+        }
     }
     let h = config.hidden_size;
 

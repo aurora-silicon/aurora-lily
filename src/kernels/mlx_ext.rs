@@ -3,8 +3,9 @@
 //!   F32 output) and dense block dequantization to BF16 (so large prefills
 //!   reuse `gemm_bf16_nt_nax`).
 //! - MXFP8 (`E4M3FN` codes + `E8M0` shared exponent, `group_size = 32`) dense
-//!   GEMV / small-M and dense block dequantization to BF16. Note `e8m0 == 0`
-//!   maps to `0.0`, `255` maps to NaN, and `1..=254` map to `2^(e - 127)`.
+//!   GEMV / small-M and dense block dequantization to BF16. Matches OCP MXFP8:
+//!   `e8m0 == 0` maps to `2^-127`, `255` maps to NaN, and `1..=254` map to
+//!   `2^(e - 127)`.
 //! - Affine `bits ∈ {2, 3, 5, 6}` MoE decode/verify/prefill:
 //!   - `moe_mlx_gate_up_ext`: fused gate + up + SwiGLU for any `m >= 1`.
 //!   - `moe_mlx_down_combine_ext`: down + weighted combine (+ optional shared
@@ -591,7 +592,7 @@ pub fn moe_mlx_gate_up_ext(
 /// and arbitrary `m >= 1`. Row-invariant across `m`.
 ///
 /// When `shared` is `Some((shared_out, shared_gate))`, `shared_out` must be
-/// `BF16 [m, h]` and `shared_gate` must be `F32 [m]`.
+/// `BF16 [m, h]` and `shared_gate` must be `F32 [m]` or `BF16 [m]`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_mlx_down_combine_ext(
     ctx: &MetalContext,
@@ -659,12 +660,19 @@ pub fn moe_mlx_down_combine_ext(
                 "moe_mlx_down_combine_ext: shared_out must be BF16 [{m}, {h}]"
             );
             ensure!(
-                s_gate.dtype() == DType::F32 && s_gate.numel() == m,
-                "moe_mlx_down_combine_ext: shared_gate must be F32 [{m}]"
+                s_gate.numel() == m,
+                "moe_mlx_down_combine_ext: shared_gate must have {m} elements"
             );
+            let mode = match s_gate.dtype() {
+                DType::F32 => 1usize,
+                DType::BF16 => 2usize,
+                dt => bail!(
+                    "moe_mlx_down_combine_ext: shared_gate must be F32 or BF16, got {dt:?}"
+                ),
+            };
             ensure_disjoint(s_out, out, "moe_mlx_down_combine_ext shared_out/out")?;
             ensure_disjoint(s_gate, out, "moe_mlx_down_combine_ext shared_gate/out")?;
-            1usize
+            mode
         } else {
             0usize
         };

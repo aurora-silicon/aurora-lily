@@ -15,16 +15,18 @@ use crate::safetensors::{Checkpoint, SafetensorsDType};
 pub enum WeightStorage {
     /// Raw unquantized BF16 tensor (`[out, in]`).
     Bf16,
-    /// MLX affine packed U32 codes + BF16 scales/biases.
+    /// MLX affine packed U32 codes + BF16 scales/biases (`bits ∈ {2, 3, 4, 5, 6, 8}`).
     Affine { bits: usize, group_size: usize },
+    /// OCP MXFP8 (`F8_E4M3`/`U8`/`U32` codes + `U8` E8M0 scales, `group_size = 32`).
+    Mxfp8,
 }
 
 impl WeightStorage {
-    /// Effective bit width after lossless unpacking (6-bit -> 8-bit in `Loader`).
+    /// Effective bit width after loading (native `2/3/4/5/6/8`-bit on Linux).
     pub fn effective_bits(self) -> Option<usize> {
         match self {
             Self::Bf16 => None,
-            Self::Affine { bits: 6, .. } => Some(8),
+            Self::Mxfp8 => Some(8),
             Self::Affine { bits, .. } => Some(bits),
         }
     }
@@ -930,6 +932,74 @@ fn check_linear_or_bf16(
     };
 
     let (sm_opt, bm_opt) = (ckpt.meta(&s_name), ckpt.meta(&b_name));
+    if let Some(sm) = sm_opt
+        && bm_opt.is_none()
+        && sm.dtype == SafetensorsDType::U8
+    {
+        // OCP MXFP8: codes (`U8` / `F8E4M3` [.., K] or `U32` [.., K/4]) + `U8` E8M0 scales [.., K/32].
+        consumed.insert(w_name.clone());
+        consumed.insert(s_name.clone());
+        let valid_rank =
+            if allow_3d { wm.shape.len() >= 2 } else { wm.shape.len() == 2 };
+        if !valid_rank {
+            errors.push(ValidationError::ShapeMismatch {
+                context: ctx.into(),
+                name: w_name,
+                found: wm.shape.clone(),
+                expected: format!("[{out_features}, {in_features}] (MXFP8)"),
+            });
+            return None;
+        }
+        let w_rows: usize = wm.shape[..wm.shape.len() - 1].iter().product();
+        let w_cols = *wm.shape.last().unwrap_or(&0);
+        if w_rows != out_features {
+            errors.push(ValidationError::ShapeMismatch {
+                context: ctx.into(),
+                name: w_name.clone(),
+                found: wm.shape.clone(),
+                expected: format!("leading product {out_features} (got {w_rows})"),
+            });
+        }
+        let cols_ok = match wm.dtype {
+            SafetensorsDType::U8 | SafetensorsDType::F8E4M3 => w_cols == in_features,
+            SafetensorsDType::U32 => in_features.is_multiple_of(4) && w_cols == in_features / 4,
+            other => {
+                errors.push(ValidationError::DTypeMismatch {
+                    context: ctx.into(),
+                    name: w_name.clone(),
+                    found: format!("{other:?}"),
+                    expected: "U8, F8E4M3, or U32 (MXFP8)".into(),
+                });
+                return None;
+            }
+        };
+        if !cols_ok {
+            errors.push(ValidationError::ShapeMismatch {
+                context: ctx.into(),
+                name: w_name,
+                found: wm.shape.clone(),
+                expected: format!(
+                    "[{out_features}, {in_features}] (U8/F8E4M3) or [{out_features}, {}] (U32)",
+                    in_features / 4
+                ),
+            });
+            return None;
+        }
+        let s_rows: usize = sm.shape[..sm.shape.len() - 1].iter().product();
+        let s_cols = *sm.shape.last().unwrap_or(&0);
+        if !in_features.is_multiple_of(32) || s_rows != out_features || s_cols != in_features / 32 {
+            errors.push(ValidationError::ShapeMismatch {
+                context: ctx.into(),
+                name: s_name,
+                found: sm.shape.clone(),
+                expected: format!("[{out_features}, {}] (MXFP8 gs=32)", in_features / 32),
+            });
+            return None;
+        }
+        let storage = WeightStorage::Mxfp8;
+        weight_storage.insert(base.to_string(), storage);
+        return Some(storage);
+    }
     if sm_opt.is_some() || bm_opt.is_some() {
         consumed.insert(w_name.clone());
         let Some(sm) = sm_opt else {
@@ -999,24 +1069,17 @@ fn check_linear_or_bf16(
         }
         let bits = if in_features > 0
             && w_cols > 0
-            && in_features.is_multiple_of(w_cols)
-            && matches!(32 * w_cols / in_features, 4 | 8)
+            && (32 * w_cols).is_multiple_of(in_features)
+            && matches!((32 * w_cols) / in_features, 2 | 3 | 4 | 5 | 6 | 8)
         {
-            32 * w_cols / in_features
-        } else if in_features > 0
-            && 32 * w_cols == 6 * in_features
-            && in_features.is_multiple_of(16)
-        {
-            6
+            (32 * w_cols) / in_features
         } else {
             errors.push(ValidationError::ShapeMismatch {
                 context: ctx.into(),
                 name: w_name,
                 found: wm.shape.clone(),
                 expected: format!(
-                    "[{out_features}, {}] (4b) or [{out_features}, {}] (8b)",
-                    in_features / 8,
-                    in_features / 4
+                    "[{out_features}, in_features*bits/32] for bits in {{2,3,4,5,6,8}} (in={in_features})"
                 ),
             });
             return None;

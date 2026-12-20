@@ -8,10 +8,12 @@ use anyhow::{Result, ensure};
 use crate::kernels::elementwise::{
     gather_rows_bf16, silu_mul_bf16, silu_mul_rows_bf16, split_cols_bf16,
 };
+#[cfg(target_os = "linux")]
+use crate::kernels::mlx_ext;
 use crate::kernels::{moe, quant, qwen_gguf, skinny};
 use crate::metal::{ComputePass, MetalContext};
 use crate::tensor::{DType, Tensor};
-use crate::weights::{GgufLinear, LinearWeights, MoeWeights, QuantWeights};
+use crate::weights::{GgufLinear, LinearWeights, MoeWeights, QuantMode, QuantWeights};
 
 /// The FFN shape a model hands the shared graph.
 #[derive(Clone, Copy, Debug)]
@@ -288,10 +290,13 @@ pub(crate) fn stack_fused_view(
     if widths.iter().sum::<usize>() != n_total || !skinny::dense_smallm_routes(m) {
         return Ok(None);
     }
-    // GGUF stacks go out as their slices.
+    // GGUF and non-affine (e.g. MXFP8) stacks go out as their slices.
     let LinearWeights::Affine(stack_w) = stack_w else {
         return Ok(None);
     };
+    if stack_w.mode() != QuantMode::Affine {
+        return Ok(None);
+    }
     // Fusing is bit-identical only when the stack and every slice choose
     // the same skinny variant; staged and register-A reduce in different
     // f32 orders.
@@ -423,10 +428,42 @@ pub(crate) fn project_mat(
         LinearWeights::Gguf(g) => return gguf_project_mat(ctx, pass, a, g, c, scratch),
     };
     if skinny::dense_smallm_routes(m) {
-        if w.bits == 4 {
+        #[cfg(target_os = "linux")]
+        match w.mode() {
+            QuantMode::Mxfp8 => {
+                return mlx_ext::mlx_gemv_mxfp8(
+                    ctx,
+                    pass,
+                    &w.codes,
+                    &w.scales,
+                    w.in_features(),
+                    w.out_features(),
+                    a,
+                    c,
+                );
+            }
+            QuantMode::Affine if matches!(w.bits, 2 | 3 | 5 | 6) => {
+                return mlx_ext::mlx_gemv_ext(
+                    ctx,
+                    pass,
+                    &w.codes,
+                    &w.scales,
+                    &w.biases,
+                    w.bits,
+                    w.group_size,
+                    w.in_features(),
+                    w.out_features(),
+                    a,
+                    c,
+                );
+            }
+            _ => {}
+        }
+        if w.mode() == QuantMode::Affine && w.bits == 4 {
             return skinny::gemm_skinny_q4_nt(ctx, pass, a, w, c);
         }
-        if w.bits == 8
+        if w.mode() == QuantMode::Affine
+            && w.bits == 8
             && w.group_size.is_multiple_of(8)
             && w.in_features().is_multiple_of(8)
         {
@@ -949,7 +986,8 @@ pub(crate) fn prefill_moe(
     }
     let skinny_q8 = |w: &LinearWeights| {
         let LinearWeights::Affine(w) = w else { return false };
-        skinny::dense_smallm_routes(m)
+        w.mode() == QuantMode::Affine
+            && skinny::dense_smallm_routes(m)
             && w.bits == 8
             && w.group_size.is_multiple_of(8)
             && w.in_features().is_multiple_of(8)
@@ -1041,40 +1079,89 @@ pub(crate) fn prefill_moe(
     let tile = match ms.route {
         quant::MoeRoute::Grouped(tile) => {
             #[cfg(target_os = "linux")]
-            if moe_smallm_m16_enabled()
-                && let (Ok(gate_w), Ok(up_w), Ok(down_w)) = (
-                    moe_w.expert_gate.affine(),
-                    moe_w.expert_up.affine(),
-                    moe_w.expert_down.affine(),
-                )
-                && moe::moe_smallm_chunked_supported(
-                    gate_w, up_w, down_w, h, inter, m, top_k,
-                )
-            {
-                // Chunk into slices of MOE_SMALLM_MAX_M = 8 (4 dispatches + 1
-                // barrier vs Grouped's 10 dispatches + 6 barriers; also takes
-                // precedence over opt-in LILY_INT8_MOE=1 for m = 9..=16). Chunk
-                // 0 has 8 rows, outside hc_inject's 2..=4 range, so return
-                // Ok(false) and let the caller run one hc_inject_bf16 over m.
-                moe::moe_smallm_chunked(
-                    ctx,
-                    pass,
-                    gate_w,
-                    up_w,
-                    down_w,
-                    h,
-                    inter,
-                    io.x,
-                    slots,
-                    &ms.scores,
-                    &ms.ea,
-                    &ms.shared_out,
-                    &ms.shared_gate,
-                    io.out,
-                    m,
-                    top_k,
-                )?;
-                return Ok(false);
+            if let (Ok(gate_w), Ok(up_w), Ok(down_w)) = (
+                moe_w.expert_gate.affine(),
+                moe_w.expert_up.affine(),
+                moe_w.expert_down.affine(),
+            ) {
+                let any_ext = matches!(gate_w.bits, 2 | 3 | 5 | 6)
+                    || matches!(up_w.bits, 2 | 3 | 5 | 6)
+                    || matches!(down_w.bits, 2 | 3 | 5 | 6);
+                let all_ext = matches!(gate_w.bits, 2 | 3 | 5 | 6)
+                    && up_w.bits == gate_w.bits
+                    && matches!(down_w.bits, 2 | 3 | 5 | 6);
+                let nax_grouped_ok = ctx.matrix_units()
+                    && h.is_multiple_of(64)
+                    && inter.is_multiple_of(64);
+                if all_ext && ((m <= 16 && moe_smallm_m16_enabled()) || !nax_grouped_ok)
+                {
+                    mlx_ext::moe_mlx_gate_up_ext(
+                        ctx,
+                        pass,
+                        &gate_w.codes,
+                        &gate_w.scales,
+                        &gate_w.biases,
+                        &up_w.codes,
+                        &up_w.scales,
+                        &up_w.biases,
+                        gate_w.bits,
+                        gate_w.group_size,
+                        h,
+                        inter,
+                        io.x,
+                        slots,
+                        &ms.ea,
+                    )?;
+                    pass.level_barrier(&[&ms.ea, &ms.shared_out])?;
+                    mlx_ext::moe_mlx_down_combine_ext(
+                        ctx,
+                        pass,
+                        &down_w.codes,
+                        &down_w.scales,
+                        &down_w.biases,
+                        down_w.bits,
+                        down_w.group_size,
+                        inter,
+                        h,
+                        &ms.ea,
+                        slots,
+                        &ms.scores,
+                        Some((&ms.shared_out, &ms.shared_gate)),
+                        io.out,
+                    )?;
+                    return Ok(false);
+                }
+                if !any_ext
+                    && moe_smallm_m16_enabled()
+                    && moe::moe_smallm_chunked_supported(
+                        gate_w, up_w, down_w, h, inter, m, top_k,
+                    )
+                {
+                    // Chunk into slices of MOE_SMALLM_MAX_M = 8 (4 dispatches + 1
+                    // barrier vs Grouped's 10 dispatches + 6 barriers; also takes
+                    // precedence over opt-in LILY_INT8_MOE=1 for m = 9..=16). Chunk
+                    // 0 has 8 rows, outside hc_inject's 2..=4 range, so return
+                    // Ok(false) and let the caller run one hc_inject_bf16 over m.
+                    moe::moe_smallm_chunked(
+                        ctx,
+                        pass,
+                        gate_w,
+                        up_w,
+                        down_w,
+                        h,
+                        inter,
+                        io.x,
+                        slots,
+                        &ms.scores,
+                        &ms.ea,
+                        &ms.shared_out,
+                        &ms.shared_gate,
+                        io.out,
+                        m,
+                        top_k,
+                    )?;
+                    return Ok(false);
+                }
             }
             tile
         }
@@ -1086,10 +1173,10 @@ pub(crate) fn prefill_moe(
             );
             #[cfg(target_os = "linux")]
             ensure!(
-                matches!(gate_w.bits, 4 | 8)
+                matches!(gate_w.bits, 2 | 3 | 4 | 5 | 6 | 8)
                     && up_w.bits == gate_w.bits
-                    && down_w.bits == gate_w.bits,
-                "small-m route requires matching q4 or q8 experts (got {}/{}/{})",
+                    && matches!(down_w.bits, 2 | 3 | 4 | 5 | 6 | 8),
+                "small-m route requires affine 2/3/4/5/6/8-bit experts with matching gate/up (got {}/{}/{})",
                 gate_w.bits,
                 up_w.bits,
                 down_w.bits
@@ -1103,6 +1190,39 @@ pub(crate) fn prefill_moe(
             // natural (row, k) pair order: no union map, no counting sort,
             // no gather, no block maps, and the combine and the shared add
             // ride in the down kernel.
+            #[cfg(target_os = "linux")]
+            if matches!(gate_w.bits, 2 | 3 | 5 | 6) {
+                mlx_ext::moe_mlx_gate_up_ext(
+                    ctx,
+                    pass,
+                    &gate_w.codes,
+                    &gate_w.scales,
+                    &gate_w.biases,
+                    &up_w.codes,
+                    &up_w.scales,
+                    &up_w.biases,
+                    gate_w.bits,
+                    gate_w.group_size,
+                    h,
+                    inter,
+                    io.x,
+                    slots,
+                    &ms.ea,
+                )?;
+            } else {
+                moe::moe_smallm_gate_up(
+                    ctx,
+                    pass,
+                    gate_w,
+                    up_w,
+                    inter,
+                    io.x,
+                    slots,
+                    &ms.ea,
+                    top_k,
+                )?;
+            }
+            #[cfg(not(target_os = "linux"))]
             moe::moe_smallm_gate_up(
                 ctx,
                 pass,
@@ -1115,6 +1235,26 @@ pub(crate) fn prefill_moe(
                 top_k,
             )?;
             pass.level_barrier(&[&ms.ea, &ms.shared_out])?;
+            #[cfg(target_os = "linux")]
+            if matches!(down_w.bits, 2 | 3 | 5 | 6) {
+                mlx_ext::moe_mlx_down_combine_ext(
+                    ctx,
+                    pass,
+                    &down_w.codes,
+                    &down_w.scales,
+                    &down_w.biases,
+                    down_w.bits,
+                    down_w.group_size,
+                    inter,
+                    h,
+                    &ms.ea,
+                    slots,
+                    &ms.scores,
+                    Some((&ms.shared_out, &ms.shared_gate)),
+                    io.out,
+                )?;
+                return Ok(false);
+            }
             #[cfg(target_os = "linux")]
             if std::env::var_os("LILY_QWEN_HC_UNFUSED").is_none()
                 && let Some(hc) = io.hc_inject
@@ -1269,10 +1409,26 @@ pub(crate) fn prefill_moe(
     } else {
         let grouped =
             |a: &Tensor, w: &QuantWeights, c: &Tensor, blocks: &Tensor, nb: usize| {
-                if w.bits == 8 {
-                    quant::gemm_q8_grouped_nt(ctx, pass, a, w, c, blocks, nb, tile)
-                } else {
-                    quant::gemm_q4_grouped_nt(ctx, pass, a, w, c, blocks, nb, tile)
+                let n_per = c.numel() / s_slots;
+                match w.bits {
+                    8 => quant::gemm_q8_grouped_nt(ctx, pass, a, w, c, blocks, nb, tile),
+                    2 | 3 | 5 | 6 => mlx_ext::gemm_mlx_grouped_nt_ext(
+                        ctx,
+                        pass,
+                        tile,
+                        &w.codes,
+                        &w.scales,
+                        &w.biases,
+                        w.bits,
+                        w.group_size,
+                        w.in_features(),
+                        n_per,
+                        a,
+                        c,
+                        blocks,
+                        nb,
+                    ),
+                    _ => quant::gemm_q4_grouped_nt(ctx, pass, a, w, c, blocks, nb, tile),
                 }
             };
         grouped(&ms.gx, moe_w.expert_gate.affine()?, &ms.eg, &ms.blocks_gu, nb_gu)?;
@@ -1468,16 +1624,42 @@ pub(crate) fn decode_moe(
     if crate::ablate::on(crate::ablate::Group::Gather) {
         return Ok(false);
     }
-    moe::moe_gather_gemv_gate_up(
-        ctx,
-        pass,
-        moe_w.expert_gate.affine()?,
-        moe_w.expert_up.affine()?,
-        inter,
-        io.x,
-        slots,
-        &ms.act,
-    )?;
+    let gate_w = moe_w.expert_gate.affine()?;
+    let up_w = moe_w.expert_up.affine()?;
+    #[cfg(target_os = "linux")]
+    if matches!(gate_w.bits, 2 | 3 | 5 | 6) {
+        ensure!(
+            up_w.bits == gate_w.bits && up_w.group_size == gate_w.group_size,
+            "expert gate/up bits or group sizes differ ({}/{} vs {}/{})",
+            gate_w.bits,
+            gate_w.group_size,
+            up_w.bits,
+            up_w.group_size
+        );
+        mlx_ext::moe_mlx_gate_up_ext(
+            ctx,
+            pass,
+            &gate_w.codes,
+            &gate_w.scales,
+            &gate_w.biases,
+            &up_w.codes,
+            &up_w.scales,
+            &up_w.biases,
+            gate_w.bits,
+            gate_w.group_size,
+            dims.hidden,
+            inter,
+            io.x,
+            slots,
+            &ms.act,
+        )?;
+    } else {
+        moe::moe_gather_gemv_gate_up(
+            ctx, pass, gate_w, up_w, inter, io.x, slots, &ms.act,
+        )?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    moe::moe_gather_gemv_gate_up(ctx, pass, gate_w, up_w, inter, io.x, slots, &ms.act)?;
     if !crate::ablate::on(crate::ablate::Group::Shared) {
         linear_gemv(ctx, pass, &shared.down_proj, io.mlp_act, &ms.shared_out)?;
     }
@@ -1486,10 +1668,31 @@ pub(crate) fn decode_moe(
     if crate::ablate::on(crate::ablate::Group::Down) {
         return Ok(false);
     }
+    let down_w = moe_w.expert_down.affine()?;
+    #[cfg(target_os = "linux")]
+    if matches!(down_w.bits, 2 | 3 | 5 | 6) {
+        mlx_ext::moe_mlx_down_combine_ext(
+            ctx,
+            pass,
+            &down_w.codes,
+            &down_w.scales,
+            &down_w.biases,
+            down_w.bits,
+            down_w.group_size,
+            inter,
+            dims.hidden,
+            &ms.act,
+            slots,
+            &ms.scores,
+            Some((&ms.shared_out, &ms.shared_gate)),
+            io.out,
+        )?;
+        return Ok(false);
+    }
     moe::moe_gather_gemv_down_combine(
         ctx,
         pass,
-        moe_w.expert_down.affine()?,
+        down_w,
         dims.hidden,
         &ms.act,
         slots,

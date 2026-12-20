@@ -4,10 +4,12 @@
 use anyhow::{Result, ensure};
 
 use crate::kernels::gemm::gemm_bf16_nt;
+#[cfg(target_os = "linux")]
+use crate::kernels::mlx_ext;
 use crate::kernels::u32_bytes;
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::tensor::{DType, Tensor};
-use crate::weights::QuantWeights;
+use crate::weights::{QuantMode, QuantWeights};
 
 const SOURCE: &str = include_str!("metal/quant.metal");
 
@@ -186,6 +188,11 @@ pub fn moe_tile_mroute_table() -> MoeTilePolicy {
 
 /// Validates a quantized weight for the GEMV kernels; returns `(out, in)`.
 pub(crate) fn check_quant(w: &QuantWeights) -> Result<(usize, usize)> {
+    ensure!(
+        w.mode() == QuantMode::Affine,
+        "standard quant kernels require affine weights, got {:?}",
+        w.mode()
+    );
     let (n, k) = (w.out_features(), w.in_features());
     ensure!(matches!(w.bits, 4 | 8), "unsupported bit width {}", w.bits);
     // A uint4 block must not cross a quantization group.
@@ -225,6 +232,37 @@ pub fn gemv_quant(
     x: &Tensor,
     y: &Tensor,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    match w.mode() {
+        QuantMode::Mxfp8 => {
+            return mlx_ext::mlx_gemv_mxfp8(
+                ctx,
+                pass,
+                &w.codes,
+                &w.scales,
+                w.in_features(),
+                w.out_features(),
+                x,
+                y,
+            );
+        }
+        QuantMode::Affine if matches!(w.bits, 2 | 3 | 5 | 6) => {
+            return mlx_ext::mlx_gemv_ext(
+                ctx,
+                pass,
+                &w.codes,
+                &w.scales,
+                &w.biases,
+                w.bits,
+                w.group_size,
+                w.in_features(),
+                w.out_features(),
+                x,
+                y,
+            );
+        }
+        _ => {}
+    }
     let (n, k) = check_quant(w)?;
     ensure!(x.numel() == k, "x numel {} != K {k}", x.numel());
     ensure!(y.numel() == n, "y numel {} != N {n}", y.numel());
@@ -390,18 +428,28 @@ pub fn gemv_quant_sets(
     sets: &[(&QuantWeights, &Tensor)],
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
-    for bits in [4usize, 8] {
-        let same: Vec<(&QuantWeights, &Tensor)> =
-            sets.iter().copied().filter(|(w, _)| w.bits == bits).collect();
-        let fused = same.len() >= 2
-            && same.iter().all(|(w, _)| {
-                w.in_features() == same[0].0.in_features()
-                    && w.group_size == same[0].0.group_size
-            });
-        for group in same.chunks(if fused { SETS_MAX } else { 1 }) {
-            match group {
-                [(w, y)] => gemv_quant(ctx, pass, w, x, y)?,
-                _ => gemv_sets_dispatch(ctx, pass, x, group, None)?,
+    {
+        for bits in [4usize, 8] {
+            let same: Vec<(&QuantWeights, &Tensor)> = sets
+                .iter()
+                .copied()
+                .filter(|(w, _)| w.mode() == QuantMode::Affine && w.bits == bits)
+                .collect();
+            let fused = same.len() >= 2
+                && same.iter().all(|(w, _)| {
+                    w.in_features() == same[0].0.in_features()
+                        && w.group_size == same[0].0.group_size
+                });
+            for group in same.chunks(if fused { SETS_MAX } else { 1 }) {
+                match group {
+                    [(w, y)] => gemv_quant(ctx, pass, w, x, y)?,
+                    _ => gemv_sets_dispatch(ctx, pass, x, group, None)?,
+                }
+            }
+        }
+        for &(w, y) in sets {
+            if w.mode() != QuantMode::Affine || !matches!(w.bits, 4 | 8) {
+                gemv_quant(ctx, pass, w, x, y)?;
             }
         }
     }
@@ -577,6 +625,35 @@ fn dequant_to_bf16(
     w: &QuantWeights,
     out: &Tensor,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    match w.mode() {
+        QuantMode::Mxfp8 => {
+            return mlx_ext::mlx_dequant_mxfp8(
+                ctx,
+                pass,
+                &w.codes,
+                &w.scales,
+                w.in_features(),
+                w.out_features(),
+                out,
+            );
+        }
+        QuantMode::Affine if matches!(w.bits, 2 | 3 | 5 | 6) => {
+            return mlx_ext::mlx_dequant_ext(
+                ctx,
+                pass,
+                &w.codes,
+                &w.scales,
+                &w.biases,
+                w.bits,
+                w.group_size,
+                w.in_features(),
+                w.out_features(),
+                out,
+            );
+        }
+        _ => {}
+    }
     let (n, k) = check_quant(w)?;
     ensure!(
         out.shape() == [n, k] && out.dtype() == DType::BF16,
@@ -604,7 +681,14 @@ pub fn gemm_quant_bf16_nt(
     c: &Tensor,
     scratch: &Tensor,
 ) -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
     let (n, k) = check_quant(w)?;
+    #[cfg(target_os = "linux")]
+    let (n, k) = if w.mode() == QuantMode::Affine && matches!(w.bits, 4 | 8) {
+        check_quant(w)?
+    } else {
+        (w.out_features(), w.in_features())
+    };
     ensure!(
         scratch.numel() >= n * k && scratch.dtype() == DType::BF16,
         "dequant scratch holds {} bf16 elements, needs {}",
@@ -672,6 +756,7 @@ pub fn fused_takes(a: &Tensor, w: &QuantWeights, c: &Tensor) -> bool {
     a.shape().len() == 2
         && a.shape()[1] == w.in_features()
         && c.numel() == a.shape()[0] * w.out_features()
+        && w.mode() == QuantMode::Affine
         && matches!(w.bits, 4 | 8)
         && w.in_features().is_multiple_of(64)
         && w.group_size >= 64
@@ -1096,7 +1181,7 @@ pub fn gemm_q4_grouped_i8_nt(
 }
 
 /// `out[M, K]` = dequantized embedding rows for `ids` (batched prefill
-/// gather), from a 4-bit table or an 8-bit one (`--q8-embed`).
+/// gather), from an affine table (`bits ∈ {2, 3, 4, 5, 6, 8}`).
 pub fn gather_rows_quant(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -1104,6 +1189,9 @@ pub fn gather_rows_quant(
     ids: &Tensor,
     out: &Tensor,
 ) -> Result<()> {
+    if w.mode() == QuantMode::Affine && matches!(w.bits, 2 | 3 | 5 | 6) {
+        return crate::kernels::ple::ple_gather_quant(ctx, pass, w, ids, 1, out);
+    }
     let (_, k) = check_quant(w)?;
     let m = ids.numel();
     ensure!(ids.dtype() == DType::U32, "ids must be U32");
