@@ -237,9 +237,55 @@ pub fn gdn_step_conv_gated_fused(
     Ok(true)
 }
 
+/// How [`gdn_verify_conv_gated_fused`] captures recurrent state for
+/// speculative rollback.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub enum GdnVerifyRollback<'a> {
+    /// No rollback state captured (prefill or `M == 1`).
+    None,
+    /// Write the FP32 state after each of the first `mid.shape()[0]` rows.
+    Mid(&'a Tensor),
+    /// Save only the pre-verify FP32 state (`[H, 128, 128]`) and per-row FP32
+    /// `(decay, beta)` gates (`[M, 2, H]`); partial acceptance replays the
+    /// accepted prefix via [`gdn_rollback_replay_batched`].
+    Replay { state_before: &'a Tensor, gates_out: &'a Tensor },
+}
+
+/// Whether verify passes save only the pre-verify GDN state and scalar gates
+/// (`state_before` + `gdn_gates`) and replay the accepted prefix on partial
+/// acceptance, rather than storing `M - 1` full FP32 mid-state checkpoints per
+/// GDN layer (`420 MiB` at `d = 7`, `900 MiB` at `d = 15`).
+///
+/// Requires [`gdn_verify_conv_gated_fused`] (`max_workgroup_invocations >= 512`
+/// and `LILY_GDN_VERIFY_FUSED != 0`). Disable with `LILY_GDN_REPLAY=0` for
+/// same-binary A/B benchmarks against mid-state checkpoints.
+#[cfg(target_os = "linux")]
+pub fn gdn_replay_enabled(ctx: &MetalContext) -> bool {
+    ctx.max_workgroup_invocations() >= 512
+        && !std::env::var_os("LILY_GDN_VERIFY_FUSED").is_some_and(|v| v == "0")
+        && !std::env::var_os("LILY_GDN_REPLAY").is_some_and(|v| v == "0")
+}
+
+/// Whether [`gdn_verify_conv_gated_fused`] keeps normalized Q/K in FP32 inside
+/// the token loop (matching single-token decode) for `(ctx, vpk, decode_precision)`.
+/// Shared with [`gdn_rollback_replay_batched`] so replay matches verify bit for bit.
+#[cfg(target_os = "linux")]
+pub fn gdn_verify_uses_decode_precision(
+    ctx: &MetalContext,
+    vpk: usize,
+    decode_precision: bool,
+) -> bool {
+    decode_precision
+        && vpk == 2
+        && ctx.max_workgroup_invocations() >= 1024
+        && !old_gdn_step()
+}
+
 /// Fused `conv1d_prefill` (KD = 4, double-buffered `win_in -> win_out`) +
-/// coalesced multi-token GDN verify scan (`1 <= M <= 16`) with coalesced
-/// mid-state snapshots + fused gated RMSNorm on Linux Vulkan. With
+/// coalesced multi-token GDN verify scan (`1 <= M <= 16`) with rollback
+/// capture (either `M - 1` mid-state snapshots or pre-verify state + scalar
+/// gates for prefix replay) + fused gated RMSNorm on Linux Vulkan. With
 /// `decode_precision`, match the fused decode step's F32 Q/K normalization
 /// on configurations that use it. Prompt prefill retains the BF16 scan.
 /// Returns `Ok(false)` when unsupported so the caller falls back to the
@@ -263,7 +309,7 @@ pub fn gdn_verify_conv_gated_fused(
     out: &Tensor,
     scale: f32,
     num_k_heads: usize,
-    mid: Option<&Tensor>,
+    rollback: GdnVerifyRollback<'_>,
     conv_in_out: Option<&Tensor>,
     decode_precision: bool,
     eps: f32,
@@ -310,15 +356,16 @@ pub fn gdn_verify_conv_gated_fused(
     ensure!(z.numel() == m * num_heads * dim, "z not [M, H, dim]");
     ensure!(norm_w.numel() == dim && norm_w.dtype() == DType::F32, "norm_w not F32 [dim]");
     ensure!(out.numel() == m * num_heads * dim, "out not [M, H, dim]");
-    let gate_flags = match conv_in_out {
+    let mut gate_flags = match conv_in_out {
         Some(dst) => {
             ensure!(dst.dtype() == DType::BF16 && dst.numel() == m * c, "bad conv_in_out");
             (gate_act as usize) | 0x10000
         }
         None => gate_act as usize,
     };
-    let mid_count = match mid {
-        Some(t) => {
+    let (mid_or_before, gates_out, mid_count) = match rollback {
+        GdnVerifyRollback::None => (state, a_log, 0usize),
+        GdnVerifyRollback::Mid(t) => {
             ensure!(
                 t.dtype() == DType::F32
                     && t.shape().len() == 4
@@ -326,16 +373,32 @@ pub fn gdn_verify_conv_gated_fused(
                     && t.shape()[0] <= m,
                 "bad mid state tensor"
             );
-            t.shape()[0]
+            (t, a_log, t.shape()[0])
         }
-        None => 0,
+        GdnVerifyRollback::Replay { state_before, gates_out } => {
+            ensure!(
+                state_before.dtype() == DType::F32
+                    && state_before.numel() == num_heads * dim * dim,
+                "bad state_before tensor"
+            );
+            ensure!(
+                gates_out.dtype() == DType::F32
+                    && gates_out.numel() >= m * 2 * num_heads,
+                "bad gates_out tensor"
+            );
+            gate_flags |= 0x20000;
+            (state_before, gates_out, 0usize)
+        }
     };
-    let kernel = if decode_precision
-        && vpk == 2
-        && ctx.max_workgroup_invocations() >= 1024
-        && !old_gdn_step()
-    {
-        "gdn_verify_conv_gated_decode"
+    static GDN_PACKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let packed = *GDN_PACKED
+        .get_or_init(|| std::env::var_os("LILY_GDN_PACKED").is_none_or(|v| v != "0"));
+    let kernel = if gdn_verify_uses_decode_precision(ctx, vpk, decode_precision) {
+        if packed {
+            "gdn_verify_conv_gated_decode_packed"
+        } else {
+            "gdn_verify_conv_gated_decode"
+        }
     } else {
         "gdn_verify_conv_gated_coalesced"
     };
@@ -355,8 +418,9 @@ pub fn gdn_verify_conv_gated_fused(
             z.binding(),
             norm_w.binding(),
             out.binding(),
-            mid.unwrap_or(state).binding(),
+            mid_or_before.binding(),
             conv_in_out.unwrap_or(qkv_in).binding(),
+            gates_out.binding(),
         ],
         &[
             &scale.to_ne_bytes(),
@@ -373,6 +437,65 @@ pub fn gdn_verify_conv_gated_fused(
         },
     )?;
     Ok(true)
+}
+
+/// Replays the accepted GDN verify prefix (`keep` of `m` rows, `1 <= keep < m`)
+/// across `layers` GDN layers in a single dispatch from each layer's saved
+/// pre-verify state, pre-verify conv window, raw verify QKV inputs, conv
+/// weights, and saved FP32 `(decay, beta)` gates.
+///
+/// `ptrs` holds `6 * layers` little-endian `u64` device addresses (stored in a
+/// `U32` tensor of `>= 12 * layers` elements): for each layer,
+/// `[state_in, state_out, win_in, conv_in, conv_w, gates]`.
+///
+/// When `keep >= m` (full acceptance), every threadgroup exits immediately
+/// without touching state memory. Bit-exact with the mid-state checkpoint of
+/// [`gdn_verify_conv_gated_fused`] for the same `decode_precision`.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_rollback_replay_batched<'t>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    ptrs: &Tensor,
+    layers: usize,
+    m: usize,
+    num_heads: usize,
+    num_k_heads: usize,
+    keep: impl Into<Pos<'t>>,
+    decode_precision: bool,
+) -> Result<()> {
+    if layers == 0 || m <= 1 {
+        return Ok(());
+    }
+    let keep = keep.into();
+    ensure!(m <= 16, "gdn_rollback_replay_batched supports m <= 16, got {m}");
+    ensure!(
+        num_heads > 0 && num_k_heads > 0 && num_heads.is_multiple_of(num_k_heads),
+        "bad GDN head counts H={num_heads} HK={num_k_heads}"
+    );
+    ensure!(
+        ptrs.dtype() == DType::U32 && ptrs.numel() >= layers * 12,
+        "gdn_rollback_replay_batched ptrs too small"
+    );
+    let vpk = num_heads / num_k_heads;
+    let use_decode = gdn_verify_uses_decode_precision(ctx, vpk, decode_precision);
+    let pipeline =
+        ctx.pipeline("gdn_rollback_replay_batched", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_with(
+        &pipeline,
+        &[ptrs.binding()],
+        &[
+            Param::U32(m as u32),
+            Param::U32(num_heads as u32),
+            Param::U32(vpk as u32),
+            keep.param(),
+            Param::U32(u32::from(use_decode)),
+        ],
+        Grid::Threadgroups {
+            groups: (num_heads, layers, 1),
+            threadgroup: (512, 1, 1),
+        },
+    )
 }
 
 /// [`gdn_step_gated_fused`] through the kernel `name` (a variant with the

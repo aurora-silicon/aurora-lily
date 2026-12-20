@@ -1228,8 +1228,16 @@ pub(super) struct SpecScratch {
     // precision during verification without widening the prompt scratch.
     verify_gates: Option<(Tensor, Tensor)>,
     /// Per GDN layer: F32 `[MAX_DRAFTS, H, 128, 128]`, the state after each
-    /// verified row but the last.
+    /// verified row but the last (empty on Linux when prefix replay is active).
     pub(super) mid: Vec<Tensor>,
+    /// Per GDN layer (Linux replay mode): F32 `[H, 128, 128]` pre-verify state
+    /// snapshot (`60 MiB` total instead of `max_drafts * 60 MiB`).
+    #[cfg(target_os = "linux")]
+    pub(super) state_before: Vec<Tensor>,
+    /// Per GDN layer (Linux replay mode): F32 `[MAX_DRAFTS + 1, 2, H]` saved
+    /// `(decay, beta)` gates for bit-exact prefix replay on partial acceptance.
+    #[cfg(target_os = "linux")]
+    pub(super) gdn_gates: Vec<Tensor>,
     /// Per GDN layer: bf16 `[MAX_DRAFTS + 1, C]`, the verified rows' conv inputs.
     pub(super) conv_in: Vec<Tensor>,
     /// bf16 `[MAX_DRAFTS + 1, G*H]`: the PLE conv inputs.
@@ -1267,10 +1275,15 @@ pub(super) struct SpecScratch {
     #[cfg(target_os = "linux")]
     pub(super) draft_gate_ind: Tensor,
     /// Batched GDN rollback pointer tables (Linux): `(mid_addr, state_addr)`
-    /// pairs (`4 * gdn_layers` U32s) and per-`conv_slot` `(win_in, conv_in,
-    /// win_out)` triplets (`6 * gdn_layers` U32s), populated lazily per state.
+    /// pairs (`4 * gdn_layers` U32s) for mid-state copy mode, per-`conv_slot`
+    /// `(state_in, state_out, win_in, conv_in, conv_w, gates)` 6-tuples
+    /// (`12 * gdn_layers` U32s) for replay mode, and per-`conv_slot`
+    /// `(win_in, conv_in, win_out)` triplets (`6 * gdn_layers` U32s),
+    /// populated lazily per state.
     #[cfg(target_os = "linux")]
     pub(super) rollback_copy_ptrs: Tensor,
+    #[cfg(target_os = "linux")]
+    pub(super) rollback_replay_ptrs: [Tensor; 2],
     #[cfg(target_os = "linux")]
     pub(super) rollback_conv_ptrs: [Tensor; 2],
     #[cfg(target_os = "linux")]
@@ -1294,6 +1307,15 @@ impl SpecScratch {
             .filter(|t| matches!(t, super::config::LayerType::LinearAttention))
             .count();
         let rows = max_drafts + 1;
+        #[cfg(target_os = "linux")]
+        let use_replay = gdn_layers > 0
+            && crate::kernels::gdn::gdn_replay_enabled(ctx)
+            && cfg.linear_conv_kernel_dim == 4
+            && heads > 0
+            && cfg.linear_num_key_heads > 0
+            && heads.is_multiple_of(cfg.linear_num_key_heads);
+        #[cfg(not(target_os = "linux"))]
+        let use_replay = false;
         Ok(Self {
             verify_gates: if cfg!(target_os = "linux") && cfg.gguf_down_cols.is_some() {
                 Some((
@@ -1303,15 +1325,41 @@ impl SpecScratch {
             } else {
                 None
             },
-            mid: (0..gdn_layers)
-                .map(|_| {
-                    Tensor::zeros(
-                        ctx,
-                        &[max_drafts, heads, GDN_HEAD_DIM, GDN_HEAD_DIM],
-                        GDN_STATE_DTYPE,
-                    )
-                })
-                .collect::<Result<_>>()?,
+            mid: if use_replay {
+                Vec::new()
+            } else {
+                (0..gdn_layers)
+                    .map(|_| {
+                        Tensor::zeros(
+                            ctx,
+                            &[max_drafts, heads, GDN_HEAD_DIM, GDN_HEAD_DIM],
+                            GDN_STATE_DTYPE,
+                        )
+                    })
+                    .collect::<Result<_>>()?
+            },
+            #[cfg(target_os = "linux")]
+            state_before: if use_replay {
+                (0..gdn_layers)
+                    .map(|_| {
+                        Tensor::zeros(
+                            ctx,
+                            &[heads, GDN_HEAD_DIM, GDN_HEAD_DIM],
+                            GDN_STATE_DTYPE,
+                        )
+                    })
+                    .collect::<Result<_>>()?
+            } else {
+                Vec::new()
+            },
+            #[cfg(target_os = "linux")]
+            gdn_gates: if use_replay {
+                (0..gdn_layers)
+                    .map(|_| Tensor::zeros(ctx, &[rows, 2, heads], DType::F32))
+                    .collect::<Result<_>>()?
+            } else {
+                Vec::new()
+            },
             conv_in: (0..gdn_layers)
                 .map(|_| Tensor::zeros(ctx, &[rows, c], DType::BF16))
                 .collect::<Result<_>>()?,
@@ -1352,6 +1400,11 @@ impl SpecScratch {
                 &[(gdn_layers * 4).max(4)],
                 DType::U32,
             )?,
+            #[cfg(target_os = "linux")]
+            rollback_replay_ptrs: [
+                Tensor::zeros(ctx, &[(gdn_layers * 12).max(12)], DType::U32)?,
+                Tensor::zeros(ctx, &[(gdn_layers * 12).max(12)], DType::U32)?,
+            ],
             #[cfg(target_os = "linux")]
             rollback_conv_ptrs: [
                 Tensor::zeros(ctx, &[(gdn_layers * 6).max(6)], DType::U32)?,
@@ -1931,11 +1984,14 @@ impl PrefillPipelineScratch {
     }
 }
 
-/// What a verify pass records per layer for rollback: the GDN states after
-/// each row but the last, and the rows' conv inputs (GDN and PLE) so the conv
-/// windows can be rewound.
+/// What a verify pass records per layer for rollback: either the GDN states
+/// after each row but the last (`mid`) or the pre-verify state + scalar gates
+/// (`state_before`, Linux replay mode), plus the rows' conv inputs (GDN and
+/// PLE) so the conv windows can be rewound.
 pub(super) struct Capture {
     pub(super) mid: Option<Tensor>,
+    #[cfg(target_os = "linux")]
+    pub(super) state_before: Option<(Tensor, Tensor)>,
     pub(super) conv_in: Tensor,
     pub(super) ple_conv_in: Option<Tensor>,
 }
@@ -4235,7 +4291,11 @@ impl Qwen4ExpModel {
             let capture = if record_capture {
                 match (spec, lstate, capture_gdn) {
                     (Some(sp), LayerState::Gdn { .. }, Some(gi)) => {
-                        let mid = (m > 1)
+                        #[cfg(target_os = "linux")]
+                        let replay_mode = !sp.state_before.is_empty();
+                        #[cfg(not(target_os = "linux"))]
+                        let replay_mode = false;
+                        let mid = (m > 1 && !replay_mode)
                             .then(|| {
                                 sp.mid[gi].view(
                                     0,
@@ -4248,8 +4308,22 @@ impl Qwen4ExpModel {
                                 )
                             })
                             .transpose()?;
+                        #[cfg(target_os = "linux")]
+                        let state_before = (m > 1 && replay_mode)
+                            .then(|| {
+                                Ok::<_, anyhow::Error>((
+                                    sp.state_before[gi].clone(),
+                                    sp.gdn_gates[gi].view(
+                                        0,
+                                        &[m, 2, cfg.linear_num_value_heads],
+                                    )?,
+                                ))
+                            })
+                            .transpose()?;
                         Some(Capture {
                             mid,
+                            #[cfg(target_os = "linux")]
+                            state_before,
                             conv_in: prefix_rows(&sp.conv_in[gi], m)?,
                             ple_conv_in: sp
                                 .ple_conv_in
@@ -4260,6 +4334,8 @@ impl Qwen4ExpModel {
                     }
                     (Some(sp), LayerState::Attn { .. }, _) => Some(Capture {
                         mid: None,
+                        #[cfg(target_os = "linux")]
+                        state_before: None,
                         conv_in: prefix_rows(&sp.conv_in[0], 0)?,
                         ple_conv_in: sp
                             .ple_conv_in
@@ -7650,6 +7726,22 @@ impl Qwen4ExpModel {
     ) -> Result<()> {
         let cfg = &self.config;
         #[cfg(target_os = "linux")]
+        let rollback = match capture {
+            Some(c) => {
+                if let Some((sb, gates)) = c.state_before.as_ref() {
+                    crate::kernels::gdn::GdnVerifyRollback::Replay {
+                        state_before: sb,
+                        gates_out: gates,
+                    }
+                } else if let Some(mid) = c.mid.as_ref() {
+                    crate::kernels::gdn::GdnVerifyRollback::Mid(mid)
+                } else {
+                    crate::kernels::gdn::GdnVerifyRollback::None
+                }
+            }
+            None => crate::kernels::gdn::GdnVerifyRollback::None,
+        };
+        #[cfg(target_os = "linux")]
         let did_fused_verify = crate::kernels::gdn::gdn_verify_conv_gated_fused(
             ctx,
             pass,
@@ -7667,7 +7759,7 @@ impl Qwen4ExpModel {
             &ps.gdn_gated,
             self.gdn_scale,
             cfg.linear_num_key_heads,
-            capture.and_then(|c| c.mid.as_ref()),
+            rollback,
             capture.map(|c| &c.conv_in),
             capture.is_some(),
             cfg.rms_norm_eps,
@@ -7678,6 +7770,11 @@ impl Qwen4ExpModel {
         if did_fused_verify {
             return pass.level_barrier(&[&ps.gdn_gated, gdn_state, conv_out]);
         }
+        #[cfg(target_os = "linux")]
+        ensure!(
+            capture.is_none_or(|c| c.state_before.is_none()),
+            "GDN replay rollback capture requires fused verify kernel"
+        );
         if let Some(c) = capture {
             copy_words(ctx, pass, &ps.qkv, &c.conv_in)?;
         }

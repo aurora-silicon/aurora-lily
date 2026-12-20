@@ -852,13 +852,19 @@ the verify passes and short batches, and records the per-row states the
 rollback needs; `LILY_GDN_SCAN_KERNEL=gdn_prefill_regscan` routes every
 prefill through it for comparison.
 
-**Rollback needs no recomputation.** The GDN prefill scan records the state
-after every row, so the accepted one is copied back by index; the convolution
-windows are rewound from the rows' saved inputs; attention caches are
-position-indexed and simply get overwritten. The head is then caught up on
-all `m` rows with the trunk's draws (the rows past `a` compute values that
-later rows overwrite before anything valid reads them) and chains further
-drafts from its own residual.
+**Rollback without mid-state bloat.** On macOS (and when `LILY_GDN_REPLAY=0`),
+the GDN prefill scan records the state after every row so the accepted one is
+copied back by index. On Linux Vulkan, `gdn_verify_conv_gated_fused` instead
+saves only the single pre-verify state and the per-row FP32 `(decay, beta)`
+gates (`mid_count = 0`), cutting verify GDN traffic and scratch memory across
+wider speculative windows; on full acceptance rollback exits immediately, and
+on partial acceptance one batched dispatch (`gdn_rollback_replay_batched`)
+replays the `keep` accepted rows bit-identically while overlapping with the
+draft head. In both modes, the convolution windows are rewound from the rows'
+saved inputs; attention caches are position-indexed and simply get overwritten.
+The head is then caught up on all `m` rows with the trunk's draws (the rows
+past `a` compute values that later rows overwrite before anything valid reads
+them) and chains further drafts from its own residual.
 
 **Greedy target rows can run together.** On Vulkan the shared verifier
 reduces all logits rows in two dispatches when no draw uses penalties or

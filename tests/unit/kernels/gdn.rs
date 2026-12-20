@@ -2118,7 +2118,7 @@ fn gdn_last_prompt_row_keeps_all_four_kv_partials() {
                 &out,
                 (dim as f32).sqrt().recip(),
                 hk,
-                None,
+                GdnVerifyRollback::None,
                 None,
                 false,
                 1e-6,
@@ -2229,7 +2229,7 @@ fn gdn_verify_conv_gated_fused_matches_unfused() {
             &out_fus,
             scale,
             hk,
-            Some(&mid_fus),
+            GdnVerifyRollback::Mid(&mid_fus),
             Some(&conv_in_fus),
             false,
             eps,
@@ -2324,7 +2324,7 @@ fn check_verify_rows_bitwise(decode_precision: bool) {
                 &out,
                 scale,
                 hk,
-                Some(&mid),
+                GdnVerifyRollback::Mid(&mid),
                 None,
                 decode_precision,
                 eps,
@@ -2379,7 +2379,7 @@ fn check_verify_rows_bitwise(decode_precision: bool) {
                         &step,
                         scale,
                         hk,
-                        None,
+                        GdnVerifyRollback::None,
                         None,
                         false,
                         eps,
@@ -2400,4 +2400,550 @@ fn check_verify_rows_bitwise(decode_precision: bool) {
         }
         assert!(win_out.contents() == win.contents(), "window m={m}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gdn_verify_packed_matches_decode_bit_exact() {
+    let ctx = MetalContext::new().expect("metal context");
+    if ctx.max_workgroup_invocations() < 1024 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x6D4_9AC4);
+    let (h, hk, dim) = (8usize, 4usize, 128usize);
+    let vpk = h / hk;
+    let c = (2 * hk + h) * dim;
+    let scale = (dim as f32).powf(-0.5);
+    let eps = 1e-6f32;
+    let cw: Vec<f32> = (0..4 * c).map(|_| rng.gen_range(-0.5..0.5)).collect();
+    let alog: Vec<f32> = (0..h).map(|_| rng.gen_range(-1.0..0.5)).collect();
+    let dt: Vec<f32> = (0..h).map(|_| rng.gen_range(-0.5..0.5)).collect();
+    let nw: Vec<f32> = (0..dim).map(|_| rng.gen_range(0.5..1.5)).collect();
+    let t_cw = Tensor::from_f32_as_bf16(&ctx, &cw, &[4, c]).unwrap();
+    let t_alog = Tensor::from_f32(&ctx, &alog, &[h]).unwrap();
+    let t_dt = Tensor::from_f32_as_bf16(&ctx, &dt, &[h]).unwrap();
+    let t_nw = Tensor::from_f32(&ctx, &nw, &[dim]).unwrap();
+    let p_base = ctx
+        .pipeline("gdn_verify_conv_gated_decode", SOURCE, MslVersion::V3_1)
+        .unwrap();
+    let p_pack = ctx
+        .pipeline("gdn_verify_conv_gated_decode_packed", SOURCE, MslVersion::V3_1)
+        .unwrap();
+
+    for m in [1usize, 2, 4, 5, 8, 16] {
+        let qkv: Vec<f32> = (0..m * c).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let a: Vec<f32> = (0..m * h).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let b: Vec<f32> = (0..m * h).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let z: Vec<f32> = (0..m * h * dim).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let win_init: Vec<f32> = (0..c * 3).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let state_init: Vec<f32> =
+            (0..h * dim * dim).map(|_| rng.gen_range(-0.2..0.2)).collect();
+        let t_qkv = Tensor::from_f32_as_bf16(&ctx, &qkv, &[m, c]).unwrap();
+        let t_a = Tensor::from_f32_as_bf16(&ctx, &a, &[m, h]).unwrap();
+        let t_b = Tensor::from_f32_as_bf16(&ctx, &b, &[m, h]).unwrap();
+        let t_z = Tensor::from_f32_as_bf16(&ctx, &z, &[m, h, dim]).unwrap();
+        let win_in = Tensor::from_f32_as_bf16(&ctx, &win_init, &[c, 3]).unwrap();
+
+        let mid_count = m.saturating_sub(1);
+        let save_conv = m == 5 || m == 16;
+        let save_before = m == 4 || m == 8;
+        let eff_mid = if save_before { 0 } else { mid_count };
+        let flags = (GdnGate::Sigmoid as usize)
+            | if save_conv { 0x10000 } else { 0 }
+            | if save_before { 0x20000 } else { 0 };
+        let run_one = |pipe: &crate::metal::Kernel| {
+            let win_out = Tensor::zeros(&ctx, &[c, 3], DType::BF16).unwrap();
+            let st = Tensor::from_f32(&ctx, &state_init, &[h, dim, dim]).unwrap();
+            let mid =
+                Tensor::zeros(&ctx, &[mid_count.max(1), h, dim, dim], DType::F32).unwrap();
+            let state_before = Tensor::zeros(&ctx, &[h, dim, dim], DType::F32).unwrap();
+            let gates_out = Tensor::zeros(&ctx, &[m, 2, h], DType::F32).unwrap();
+            let conv_out = Tensor::zeros(&ctx, &[m, c], DType::BF16).unwrap();
+            let out = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).unwrap();
+            let pass = ctx.begin().unwrap();
+            pass.dispatch_at(
+                pipe,
+                &[
+                    t_qkv.binding(),
+                    win_in.binding(),
+                    win_out.binding(),
+                    t_cw.binding(),
+                    t_a.binding(),
+                    t_b.binding(),
+                    t_alog.binding(),
+                    t_dt.binding(),
+                    st.binding(),
+                    t_z.binding(),
+                    t_nw.binding(),
+                    out.binding(),
+                    if save_before { state_before.binding() } else { mid.binding() },
+                    if save_conv { conv_out.binding() } else { t_qkv.binding() },
+                    if save_before { gates_out.binding() } else { t_alog.binding() },
+                ],
+                &[
+                    &scale.to_ne_bytes(),
+                    &u32_bytes(m),
+                    &u32_bytes(h),
+                    &u32_bytes(vpk),
+                    &u32_bytes(eff_mid),
+                    &eps.to_ne_bytes(),
+                    &u32_bytes(flags),
+                ],
+                Grid::Threadgroups { groups: (h, 1, 1), threadgroup: (512, 1, 1) },
+            )
+            .unwrap();
+            pass.commit_wait().unwrap();
+            (win_out, st, mid, out, conv_out, state_before, gates_out)
+        };
+
+        let (w_b, s_b, m_b, o_b, c_b, sb_b, g_b) = run_one(&p_base);
+        let (w_p, s_p, m_p, o_p, c_p, sb_p, g_p) = run_one(&p_pack);
+        assert_eq!(w_p.contents(), w_b.contents(), "win_out m={m}");
+        assert_eq!(s_p.contents(), s_b.contents(), "state m={m}");
+        assert_eq!(m_p.contents(), m_b.contents(), "mid m={m}");
+        assert_eq!(o_p.contents(), o_b.contents(), "out m={m}");
+        if save_conv {
+            assert_eq!(c_p.contents(), t_qkv.contents(), "conv_in m={m}");
+            assert_eq!(c_p.contents(), c_b.contents(), "conv_in base vs packed m={m}");
+        }
+        if save_before {
+            assert_eq!(
+                sb_b.contents(),
+                bytemuck::cast_slice::<f32, u8>(&state_init),
+                "state_before base m={m}"
+            );
+            assert_eq!(sb_p.contents(), sb_b.contents(), "state_before packed m={m}");
+            assert_eq!(g_p.contents(), g_b.contents(), "gates_out packed m={m}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gdn_rollback_replay_matches_mid_state_bit_exact() {
+    let ctx = MetalContext::new().expect("metal context");
+    if ctx.max_workgroup_invocations() < 512 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x6D4_9E91);
+    let (layers, hk, h, dim) = (3usize, 4usize, 8usize, GDN_HEAD_DIM);
+    let c = (2 * hk + h) * dim;
+    let scale = (dim as f32).sqrt().recip();
+    let eps = 1e-6f32;
+
+    let conv_ws: Vec<Tensor> = (0..layers)
+        .map(|_| {
+            let v = random_vec(&mut rng, 4 * c, -0.5, 0.5);
+            Tensor::from_f32_as_bf16(&ctx, &v, &[4, c]).unwrap()
+        })
+        .collect();
+    let a_logs: Vec<Tensor> = (0..layers)
+        .map(|_| {
+            let v = random_vec(&mut rng, h, -1.0, 0.5);
+            Tensor::from_f32(&ctx, &v, &[h]).unwrap()
+        })
+        .collect();
+    let dt_biases: Vec<Tensor> = (0..layers)
+        .map(|_| {
+            let v = random_vec(&mut rng, h, -0.5, 0.5);
+            Tensor::from_f32_as_bf16(&ctx, &v, &[h]).unwrap()
+        })
+        .collect();
+    let norm_ws: Vec<Tensor> = (0..layers)
+        .map(|_| {
+            let v = random_vec(&mut rng, dim, 0.5, 1.5);
+            Tensor::from_f32(&ctx, &v, &[dim]).unwrap()
+        })
+        .collect();
+
+    let precisions: &[bool] = if ctx.max_workgroup_invocations() >= 1024 {
+        &[true, false]
+    } else {
+        &[false]
+    };
+
+    for &decode_precision in precisions {
+        for m in [2usize, 5, 8, 16] {
+            let mut win_ins = Vec::with_capacity(layers);
+            let mut states_mid = Vec::with_capacity(layers);
+            let mut states_rep = Vec::with_capacity(layers);
+            let mut states_before = Vec::with_capacity(layers);
+            let mut mids = Vec::with_capacity(layers);
+            let mut conv_ins = Vec::with_capacity(layers);
+            let mut gates_outs = Vec::with_capacity(layers);
+
+            for l in 0..layers {
+                let qkv = random_vec(&mut rng, m * c, -0.5, 0.5);
+                let a = random_vec(&mut rng, m * h, -1.0, 1.0);
+                let b = random_vec(&mut rng, m * h, -1.0, 1.0);
+                let z = random_vec(&mut rng, m * h * dim, -1.0, 1.0);
+                let win_init = random_vec(&mut rng, 3 * c, -0.5, 0.5);
+                let state_init = random_vec(&mut rng, h * dim * dim, -0.2, 0.2);
+
+                let t_qkv = Tensor::from_f32_as_bf16(&ctx, &qkv, &[m, c]).unwrap();
+                let t_a = Tensor::from_f32_as_bf16(&ctx, &a, &[m, h]).unwrap();
+                let t_b = Tensor::from_f32_as_bf16(&ctx, &b, &[m, h]).unwrap();
+                let t_z = Tensor::from_f32_as_bf16(&ctx, &z, &[m, h, dim]).unwrap();
+                let win_in = Tensor::from_f32_as_bf16(&ctx, &win_init, &[c, 3]).unwrap();
+                let win_out_mid = Tensor::zeros(&ctx, &[c, 3], DType::BF16).unwrap();
+                let win_out_rep = Tensor::zeros(&ctx, &[c, 3], DType::BF16).unwrap();
+                let st_mid = Tensor::from_f32(&ctx, &state_init, &[h, dim, dim]).unwrap();
+                let st_rep = Tensor::from_f32(&ctx, &state_init, &[h, dim, dim]).unwrap();
+                let st_before = Tensor::zeros(&ctx, &[h, dim, dim], DType::F32).unwrap();
+                let mid = Tensor::zeros(&ctx, &[m - 1, h, dim, dim], DType::F32).unwrap();
+                let conv_in = Tensor::zeros(&ctx, &[m, c], DType::BF16).unwrap();
+                let gates_out = Tensor::zeros(&ctx, &[m, 2, h], DType::F32).unwrap();
+                let out_mid = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).unwrap();
+                let out_rep = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).unwrap();
+
+                let pass = ctx.begin().unwrap();
+                assert!(
+                    gdn_verify_conv_gated_fused(
+                        &ctx,
+                        &pass,
+                        &t_qkv,
+                        &win_in,
+                        &win_out_mid,
+                        &conv_ws[l],
+                        &t_a,
+                        &t_b,
+                        &a_logs[l],
+                        &dt_biases[l],
+                        &st_mid,
+                        &t_z,
+                        &norm_ws[l],
+                        &out_mid,
+                        scale,
+                        hk,
+                        GdnVerifyRollback::Mid(&mid),
+                        None,
+                        decode_precision,
+                        eps,
+                        GdnGate::Sigmoid,
+                    )
+                    .unwrap()
+                );
+                assert!(
+                    gdn_verify_conv_gated_fused(
+                        &ctx,
+                        &pass,
+                        &t_qkv,
+                        &win_in,
+                        &win_out_rep,
+                        &conv_ws[l],
+                        &t_a,
+                        &t_b,
+                        &a_logs[l],
+                        &dt_biases[l],
+                        &st_rep,
+                        &t_z,
+                        &norm_ws[l],
+                        &out_rep,
+                        scale,
+                        hk,
+                        GdnVerifyRollback::Replay {
+                            state_before: &st_before,
+                            gates_out: &gates_out,
+                        },
+                        Some(&conv_in),
+                        decode_precision,
+                        eps,
+                        GdnGate::Sigmoid,
+                    )
+                    .unwrap()
+                );
+                pass.commit_wait().unwrap();
+
+                assert_eq!(win_out_rep.contents(), win_out_mid.contents(), "win_out l={l} m={m}");
+                assert_eq!(out_rep.contents(), out_mid.contents(), "out l={l} m={m}");
+                assert_eq!(st_rep.contents(), st_mid.contents(), "final state l={l} m={m}");
+                assert_eq!(conv_in.contents(), t_qkv.contents(), "conv_in l={l} m={m}");
+
+                win_ins.push(win_in);
+                states_mid.push(st_mid);
+                states_rep.push(st_rep);
+                states_before.push(st_before);
+                mids.push(mid);
+                conv_ins.push(conv_in);
+                gates_outs.push(gates_out);
+            }
+
+            let mut addrs: Vec<u64> = Vec::with_capacity(layers * 6);
+            for l in 0..layers {
+                let addr = |t: &Tensor| {
+                    let (b, o) = t.binding();
+                    b.address() + o as u64
+                };
+                addrs.extend_from_slice(&[
+                    addr(&states_before[l]),
+                    addr(&states_rep[l]),
+                    addr(&win_ins[l]),
+                    addr(&conv_ins[l]),
+                    addr(&conv_ws[l]),
+                    addr(&gates_outs[l]),
+                ]);
+            }
+            let ptrs = Tensor::from_bytes(&ctx, bytemuck::cast_slice(&addrs), &[layers * 12], DType::U32)
+                .unwrap();
+
+            // Check full accept (keep == m: leaves final state untouched) and every
+            // partial accept (keep = 1..m) using both GPU and host keep arguments,
+            // including a second narrower rollback from the untouched `state_before`.
+            let keeps: Vec<usize> = (1..=m).rev().collect();
+            for (step_idx, &keep) in keeps.iter().enumerate() {
+                let keep_gpu =
+                    Tensor::from_bytes(&ctx, bytemuck::cast_slice(&[keep as u32]), &[1], DType::U32)
+                        .unwrap();
+                let pass = ctx.begin().unwrap();
+                let pos = if step_idx % 2 == 0 {
+                    Pos::gpu(&keep_gpu, 1, m)
+                } else {
+                    Pos::host(keep)
+                };
+                gdn_rollback_replay_batched(
+                    &ctx,
+                    &pass,
+                    &ptrs,
+                    layers,
+                    m,
+                    h,
+                    hk,
+                    pos,
+                    decode_precision,
+                )
+                .unwrap();
+                pass.commit_wait().unwrap();
+
+                let per_state_bytes = h * dim * dim * 4;
+                for l in 0..layers {
+                    if keep == m {
+                        assert_eq!(
+                            states_rep[l].contents(),
+                            states_mid[l].contents(),
+                            "full-accept state prec={decode_precision} l={l} m={m}"
+                        );
+                    } else {
+                        let off = (keep - 1) * per_state_bytes;
+                        let want = &mids[l].contents()[off..off + per_state_bytes];
+                        assert_eq!(
+                            states_rep[l].contents(),
+                            want,
+                            "replay state prec={decode_precision} l={l} m={m} keep={keep}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn gdn_verify_packed_timing() {
+    let ctx = MetalContext::new().expect("metal context");
+    if ctx.max_workgroup_invocations() < 1024 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x6D4_7131);
+    let (h, hk, dim, m, n_layers) = (32usize, 16usize, 128usize, 8usize, 30usize);
+    let vpk = h / hk;
+    let c = (2 * hk + h) * dim;
+    let mid_count = m - 1;
+    let scale = (dim as f32).powf(-0.5);
+    let eps = 1e-6f32;
+    let t_qkv = Tensor::zeros(&ctx, &[m, c], DType::BF16).unwrap();
+    let win_in = Tensor::zeros(&ctx, &[c, 3], DType::BF16).unwrap();
+    let win_out = Tensor::zeros(&ctx, &[c, 3], DType::BF16).unwrap();
+    let t_cw = Tensor::zeros(&ctx, &[4, c], DType::BF16).unwrap();
+    let t_a = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+    let t_b = Tensor::zeros(&ctx, &[m, h], DType::BF16).unwrap();
+    let t_alog = Tensor::zeros(&ctx, &[h], DType::F32).unwrap();
+    let t_dt = Tensor::zeros(&ctx, &[h], DType::BF16).unwrap();
+    let t_z = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).unwrap();
+    let t_nw = Tensor::zeros(&ctx, &[dim], DType::F32).unwrap();
+    let out = Tensor::zeros(&ctx, &[m, h, dim], DType::BF16).unwrap();
+    let conv_in = Tensor::zeros(&ctx, &[m, c], DType::BF16).unwrap();
+    let gates_out = Tensor::zeros(&ctx, &[m, 2, h], DType::F32).unwrap();
+    let states: Vec<Tensor> = (0..n_layers)
+        .map(|_| {
+            let v: Vec<f32> =
+                (0..h * dim * dim).map(|_| rng.gen_range(-0.1..0.1)).collect();
+            Tensor::from_f32(&ctx, &v, &[h, dim, dim]).unwrap()
+        })
+        .collect();
+    let states_before: Vec<Tensor> = (0..n_layers)
+        .map(|_| Tensor::zeros(&ctx, &[h, dim, dim], DType::F32).unwrap())
+        .collect();
+    let mids: Vec<Tensor> = (0..4)
+        .map(|_| Tensor::zeros(&ctx, &[mid_count, h, dim, dim], DType::F32).unwrap())
+        .collect();
+    let p_base = ctx
+        .pipeline("gdn_verify_conv_gated_decode", SOURCE, MslVersion::V3_1)
+        .unwrap();
+    let p_pack = ctx
+        .pipeline("gdn_verify_conv_gated_decode_packed", SOURCE, MslVersion::V3_1)
+        .unwrap();
+
+    let mut replay_addrs: Vec<u64> = Vec::with_capacity(n_layers * 6);
+    let addr = |t: &Tensor| {
+        let (b, o) = t.binding();
+        b.address() + o as u64
+    };
+    for l in 0..n_layers {
+        replay_addrs.extend_from_slice(&[
+            addr(&states_before[l]),
+            addr(&states[l]),
+            addr(&win_in),
+            addr(&conv_in),
+            addr(&t_cw),
+            addr(&gates_out),
+        ]);
+    }
+    let replay_ptrs = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&replay_addrs),
+        &[n_layers * 12],
+        DType::U32,
+    )
+    .unwrap();
+    let mut copy_addrs: Vec<u64> = Vec::with_capacity(n_layers * 2);
+    for l in 0..n_layers {
+        copy_addrs.push(addr(&mids[l % 4]));
+        copy_addrs.push(addr(&states[l]));
+    }
+    let copy_ptrs = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&copy_addrs),
+        &[n_layers * 4],
+        DType::U32,
+    )
+    .unwrap();
+
+    let run_verify = |pipe: &crate::metal::Kernel, replay_mode: bool| {
+        let t0 = std::time::Instant::now();
+        let pass = ctx.begin().unwrap();
+        let flags = (GdnGate::Sigmoid as usize)
+            | 0x10000
+            | if replay_mode { 0x20000 } else { 0 };
+        let mc = if replay_mode { 0usize } else { mid_count };
+        for i in 0..n_layers {
+            let mid_or_before = if replay_mode {
+                states_before[i].binding()
+            } else {
+                mids[i % 4].binding()
+            };
+            pass.dispatch_at(
+                pipe,
+                &[
+                    t_qkv.binding(),
+                    win_in.binding(),
+                    win_out.binding(),
+                    t_cw.binding(),
+                    t_a.binding(),
+                    t_b.binding(),
+                    t_alog.binding(),
+                    t_dt.binding(),
+                    states[i].binding(),
+                    t_z.binding(),
+                    t_nw.binding(),
+                    out.binding(),
+                    mid_or_before,
+                    conv_in.binding(),
+                    gates_out.binding(),
+                ],
+                &[
+                    &scale.to_ne_bytes(),
+                    &u32_bytes(m),
+                    &u32_bytes(h),
+                    &u32_bytes(vpk),
+                    &u32_bytes(mc),
+                    &eps.to_ne_bytes(),
+                    &u32_bytes(flags),
+                ],
+                Grid::Threadgroups { groups: (h, 1, 1), threadgroup: (512, 1, 1) },
+            )
+            .unwrap();
+        }
+        pass.commit_wait().unwrap();
+        t0.elapsed().as_secs_f64() * 1e3
+    };
+
+    let run_replay = |keep: usize| {
+        let t0 = std::time::Instant::now();
+        let pass = ctx.begin().unwrap();
+        gdn_rollback_replay_batched(
+            &ctx,
+            &pass,
+            &replay_ptrs,
+            n_layers,
+            m,
+            h,
+            hk,
+            Pos::host(keep),
+            true,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        t0.elapsed().as_secs_f64() * 1e3
+    };
+
+    let run_copy = |accepted: usize| {
+        let t0 = std::time::Instant::now();
+        let pass = ctx.begin().unwrap();
+        crate::kernels::spec::copy_row_batched(
+            &ctx,
+            &pass,
+            &copy_ptrs,
+            n_layers,
+            h * dim * dim,
+            mid_count,
+            crate::kernels::Arg::Const(accepted),
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+        t0.elapsed().as_secs_f64() * 1e3
+    };
+
+    // Warmup all variants.
+    for _ in 0..2 {
+        run_verify(&p_base, false);
+        run_verify(&p_pack, false);
+        run_verify(&p_base, true);
+        run_verify(&p_pack, true);
+        run_replay(4);
+        run_copy(3);
+    }
+
+    // Interleaved repeats (median of 7 rounds).
+    let mut base_mid = Vec::new();
+    let mut pack_mid = Vec::new();
+    let mut base_rep = Vec::new();
+    let mut pack_rep = Vec::new();
+    let mut rb_replay = Vec::new();
+    let mut rb_copy = Vec::new();
+    for _ in 0..7 {
+        base_mid.push(run_verify(&p_base, false));
+        pack_mid.push(run_verify(&p_pack, false));
+        base_rep.push(run_verify(&p_base, true));
+        pack_rep.push(run_verify(&p_pack, true));
+        rb_replay.push(run_replay(4));
+        rb_copy.push(run_copy(3));
+    }
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+    let bm = median(base_mid);
+    let pm = median(pack_mid);
+    let br = median(base_rep);
+    let pr = median(pack_rep);
+    let rr = median(rb_replay);
+    let rc = median(rb_copy);
+    println!(
+        "GDN 30 layers m=8 H=32 (interleaved median of 7): \
+         verify base(mid=7)={bm:.3}ms pack(mid=7)={pm:.3}ms | \
+         base(replay)={br:.3}ms pack(replay)={pr:.3}ms | \
+         rollback copy={rc:.3}ms replay(keep=4)={rr:.3}ms"
+    );
 }
