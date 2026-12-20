@@ -24,6 +24,10 @@ pub const GEMV_MAX_ROWS: usize = 4;
 /// IQ2_XXS); other types take [`GEMV_MAX_ROWS`].
 pub const GEMV_MAX_ROWS_WIDE: usize = 8;
 
+/// Rows the Linux wide-verify Q8_0 GEMV takes in a single weight read
+/// (`g16_gemv_q8_0_r1_m1..16`, matching `VERIFY = 16` packed verify batches).
+pub const GEMV_MAX_ROWS_VERIFY: usize = 16;
+
 /// Rows a GEMV over weights of `ty` takes at once.
 pub fn gemv_max_rows(ty: GgmlType) -> usize {
     if matches!(
@@ -249,44 +253,54 @@ fn g16_gemv_name(
 ) -> Option<(&'static str, usize, usize)> {
     let GemvLayout { x_group, x_row_stride, .. } = layout;
     if cfg!(target_os = "linux")
-        && match ty {
-            GgmlType::Q4K => cols.is_multiple_of(256),
-            GgmlType::Q8_0 => {
-                mode == GemvMode::WideVerify && cols >= 1024 && cols.is_multiple_of(32)
-            }
-            _ => false,
-        }
-        && (1..=GEMV_MAX_ROWS_WIDE).contains(&m)
         && ctx.matrix_units()
         && g16_wide_enabled()
-        && (x_group >= max_rows || x_group.is_multiple_of(4))
         && x_row_stride.is_multiple_of(4)
     {
-        const Q4K: [&str; GEMV_MAX_ROWS_WIDE] = [
-            "g16_gemv_q4_k_r4_m1",
-            "g16_gemv_q4_k_r4_m2",
-            "g16_gemv_q4_k_r4_m3",
-            "g16_gemv_q4_k_r4_m4",
-            "g16_gemv_q4_k_r4_m5",
-            "g16_gemv_q4_k_r4_m6",
-            "g16_gemv_q4_k_r4_m7",
-            "g16_gemv_q4_k_r4_m8",
-        ];
-        const Q8_0: [&str; GEMV_MAX_ROWS_WIDE] = [
-            "g16_gemv_q8_0_r4_m1",
-            "g16_gemv_q8_0_r4_m2",
-            "g16_gemv_q8_0_r4_m3",
-            "g16_gemv_q8_0_r4_m4",
-            "g16_gemv_q8_0_r4_m5",
-            "g16_gemv_q8_0_r4_m6",
-            "g16_gemv_q8_0_r4_m7",
-            "g16_gemv_q8_0_r4_m8",
-        ];
-        return Some(if ty == GgmlType::Q4K {
-            (Q4K[m - 1], 16, 32)
-        } else {
-            (Q8_0[m - 1], 8, 32)
-        });
+        if ty == GgmlType::Q8_0
+            && mode == GemvMode::WideVerify
+            && cols >= 1024
+            && cols.is_multiple_of(32)
+            && (1..=GEMV_MAX_ROWS_VERIFY).contains(&m)
+        {
+            const Q8_0: [&str; GEMV_MAX_ROWS_VERIFY] = [
+                "g16_gemv_q8_0_r1_m1",
+                "g16_gemv_q8_0_r1_m2",
+                "g16_gemv_q8_0_r1_m3",
+                "g16_gemv_q8_0_r1_m4",
+                "g16_gemv_q8_0_r1_m5",
+                "g16_gemv_q8_0_r1_m6",
+                "g16_gemv_q8_0_r1_m7",
+                "g16_gemv_q8_0_r1_m8",
+                "g16_gemv_q8_0_r1_m9",
+                "g16_gemv_q8_0_r1_m10",
+                "g16_gemv_q8_0_r1_m11",
+                "g16_gemv_q8_0_r1_m12",
+                "g16_gemv_q8_0_r1_m13",
+                "g16_gemv_q8_0_r1_m14",
+                "g16_gemv_q8_0_r1_m15",
+                "g16_gemv_q8_0_r1_m16",
+            ];
+            let (rows_per_tg, threads_per_tg) = if m <= 4 { (8, 128) } else { (16, 256) };
+            return Some((Q8_0[m - 1], rows_per_tg, threads_per_tg));
+        }
+        if ty == GgmlType::Q4K
+            && cols.is_multiple_of(256)
+            && (1..=GEMV_MAX_ROWS_WIDE).contains(&m)
+            && (x_group >= max_rows || x_group.is_multiple_of(4))
+        {
+            const Q4K: [&str; GEMV_MAX_ROWS_WIDE] = [
+                "g16_gemv_q4_k_r4_m1",
+                "g16_gemv_q4_k_r4_m2",
+                "g16_gemv_q4_k_r4_m3",
+                "g16_gemv_q4_k_r4_m4",
+                "g16_gemv_q4_k_r4_m5",
+                "g16_gemv_q4_k_r4_m6",
+                "g16_gemv_q4_k_r4_m7",
+                "g16_gemv_q4_k_r4_m8",
+            ];
+            return Some((Q4K[m - 1], 16, 32));
+        }
     }
     if !ctx.g16() {
         return None;
@@ -431,6 +445,22 @@ pub(crate) enum GemvMode {
 }
 
 impl GemvMode {
+    /// Maximum rows a single GEMV dispatch accepts for `w` under `self`.
+    pub(crate) fn max_rows_for(self, ctx: &MetalContext, w: &QWeight) -> usize {
+        if self == Self::WideVerify
+            && cfg!(target_os = "linux")
+            && ctx.matrix_units()
+            && g16_wide_enabled()
+            && w.ty == GgmlType::Q8_0
+            && w.cols >= 1024
+            && w.cols.is_multiple_of(32)
+        {
+            GEMV_MAX_ROWS_VERIFY
+        } else {
+            gemv_max_rows(w.ty)
+        }
+    }
+
     pub(crate) fn sets(
         self,
         ctx: &MetalContext,
@@ -817,7 +847,7 @@ fn gemv_dispatch(
             && sets.iter().all(|(w, _)| u32::try_from(w.rows).is_ok()),
         "GEMV layout exceeds u32 kernel parameter range"
     );
-    ensure!((1..=gemv_max_rows(w0.ty)).contains(&m), "GEMV of {m} rows");
+    ensure!((1..=mode.max_rows_for(ctx, w0)).contains(&m), "GEMV of {m} rows");
     check_f32(&[x])?;
     let tasks = w0.cols / 32;
     ensure!(
