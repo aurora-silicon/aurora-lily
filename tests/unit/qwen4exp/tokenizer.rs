@@ -60,6 +60,8 @@ fn synthetic_tiktoken_model() -> (String, BTreeMap<Vec<u8>, u32>) {
 fn tiktoken_model_round_trips_ascii_utf8_whitespace_and_special_tokens() {
     let dir = unique_temp_dir("roundtrip");
     let (model_text, ids) = synthetic_tiktoken_model();
+    std::fs::write(dir.join("config.json"), r#"{"model_type": "qwen4_moe"}"#)
+        .expect("write config.json");
     std::fs::write(dir.join("tiktoken.model"), &model_text).expect("write tiktoken");
     let cfg = json!({
         "eos_token": "<|im_end|>",
@@ -181,6 +183,8 @@ fn tiktoken_model_round_trips_ascii_utf8_whitespace_and_special_tokens() {
 fn tiktoken_model_without_chatml_allows_raw_and_refuses_chat() {
     let dir = unique_temp_dir("no-chatml");
     let (model_text, _) = synthetic_tiktoken_model();
+    std::fs::write(dir.join("config.json"), r#"{"model_type": "qwen4_moe"}"#)
+        .expect("write config.json");
     std::fs::write(dir.join("tiktoken.model"), &model_text).expect("write tiktoken");
     let tok = Tokenizer::from_model_dir(&dir).expect("raw load without template");
     let ids = tok.encode("hello world\n").expect("raw encode");
@@ -210,4 +214,15 @@ fn tiktoken_model_rejects_missing_byte_and_duplicate_rank() {
     let err = tiktoken_to_tokenizer_json(&model_text, &Value::Null)
         .expect_err("duplicate rank must fail");
     assert!(format!("{err:#}").contains("duplicate rank"), "{err:#}");
+
+    let dir = unique_temp_dir("non-qwen");
+    let (valid_model, _) = synthetic_tiktoken_model();
+    std::fs::write(dir.join("config.json"), r#"{"model_type": "llama"}"#)
+        .expect("write config.json");
+    std::fs::write(dir.join("tiktoken.model"), &valid_model).expect("write tiktoken");
+    let err = Tokenizer::from_model_dir(&dir)
+        .err()
+        .expect("non-Qwen tiktoken.model must be rejected");
+    assert!(format!("{err:#}").contains("qwen4_moe/qwen4_exp"), "{err:#}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

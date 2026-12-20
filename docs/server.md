@@ -649,3 +649,33 @@ steps, which park nothing while such a row thinks);
 nothing for a request decoding alone with drafts, about 1 % without drafts,
 2 to 4 % with two to four batched requests. Module docs:
 `src/thinking.rs`; the decode-loop details: [architecture.md](architecture.md).
+
+## Self-wiring checkpoints (`lily wire`)
+
+`lily wire` inspects an arbitrary safetensors checkpoint directory, asks a
+local OpenAI-compatible model endpoint to synthesize a declarative
+`ModelGraphSpec`, strictly validates 100% tensor coverage and SSA dimensions
+(feeding machine-readable repair prompts back to the synthesizer for up to
+`--max-rounds` rounds), runs fusion optimization (`Q/K/V`, `gate/up`), and
+writes `<model-dir>/lily-graph.json`.
+
+```sh
+lily wire \
+  --model-dir /path/to/mlx-checkpoint \
+  --wire-url http://127.0.0.1:8000/v1/chat/completions \
+  --wire-model local-model \
+  --max-rounds 5
+```
+
+- Pass `LILY_WIRE_API_KEY` in the environment (or `--wire-api-key`) if the
+  synthesizer endpoint requires a bearer token.
+- `--out <path>` overrides the default `<model-dir>/lily-graph.json` output
+  path.
+- `--verify-gpu` acquires the machine-wide instance lock (`lily::instance`,
+  exiting 75 if another instance is running), loads the wired graph onto the
+  GPU with KV caches capped at `--verify-max-seq` (default `4096`), and runs
+  a finite-logit forward smoke test.
+- Qwen4 oMLX directories containing `tiktoken.model` (without `tokenizer.json`
+  or `chat_template.jinja`) load directly without pre-conversion; directories
+  lacking both a template and ChatML tokens remain usable on raw
+  `/v1/completions` and refuse `/v1/chat/completions`.

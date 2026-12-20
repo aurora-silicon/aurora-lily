@@ -378,33 +378,20 @@ pub(crate) fn infer_affine_info(
     if w_cols == 0 || s_cols == 0 {
         return None;
     }
-    let (bits, in_features) = if (w_cols * 32).is_multiple_of(8)
-        && {
-            let in_f = w_cols * 4;
-            in_f.is_multiple_of(s_cols)
-                && (in_f / s_cols).is_power_of_two()
-                && (in_f / s_cols) >= 8
-        }
-        && is_likely_q8_vs_q4(w_cols, s_cols)
-    {
-        (8, w_cols * 4)
-    } else if {
-        let in_f = w_cols * 8;
+    let valid_gs = |in_f: usize| {
         in_f.is_multiple_of(s_cols)
             && (in_f / s_cols).is_power_of_two()
             && (in_f / s_cols) >= 8
-    } {
+    };
+    let (bits, in_features) = if (w_cols * 32).is_multiple_of(8)
+        && valid_gs(w_cols * 4)
+        && is_likely_q8_vs_q4(w_cols, s_cols)
+    {
+        (8, w_cols * 4)
+    } else if valid_gs(w_cols * 8) {
         (4, w_cols * 8)
-    } else if (w_cols * 32).is_multiple_of(6) {
-        let in_f = (w_cols * 32) / 6;
-        if in_f.is_multiple_of(s_cols)
-            && (in_f / s_cols).is_power_of_two()
-            && (in_f / s_cols) >= 8
-        {
-            (6, in_f)
-        } else {
-            return None;
-        }
+    } else if (w_cols * 32).is_multiple_of(6) && valid_gs((w_cols * 32) / 6) {
+        (6, (w_cols * 32) / 6)
     } else {
         return None;
     };
@@ -418,6 +405,7 @@ pub(crate) fn infer_affine_info(
 /// is unknown: standard MLX group sizes are `{32, 64, 128}` (`ratio = w_cols / s_cols`).
 /// - For 4-bit (`8` elems/u32): `ratio = gs / 8` -> `gs=32: 4`, `gs=64: 8`, `gs=128: 16`.
 /// - For 8-bit (`4` elems/u32): `ratio = gs / 4` -> `gs=32: 8`, `gs=64: 16`, `gs=128: 32`.
+///
 /// When `config.json` is unavailable and `w_cols / s_cols` is ambiguous, we
 /// report the canonical 4-bit interpretation unless `w_cols / s_cols >= 16` or
 /// odd-power-of-two ratios point cleanly to 8-bit; exact validation in

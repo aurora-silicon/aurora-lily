@@ -1160,7 +1160,9 @@ fn quant_weights_in_features_mode_and_unpack_all_bits() {
             assert_eq!(w.in_features(), k, "k={k} bits={bits}");
             assert_eq!(w.out_features(), 4);
             assert_eq!(w.mode(), QuantMode::Affine);
-            let v = w.view_rows(1, 2).unwrap();
+            // Row stride for k=160, gs=32 is 5 BF16 scales (10 bytes), so
+            // start_row=2 gives a 4-byte-aligned tensor view offset (20 bytes).
+            let v = w.view_rows(2, 2).unwrap();
             assert_eq!((v.out_features(), v.in_features()), (2, k));
         }
     }

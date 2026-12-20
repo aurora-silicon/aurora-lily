@@ -960,9 +960,11 @@ fn check_linear_or_bf16(
                 expected: format!("leading product {out_features} (got {w_rows})"),
             });
         }
-        let cols_ok = match wm.dtype {
+        let cols_ok = match &wm.dtype {
             SafetensorsDType::U8 | SafetensorsDType::F8E4M3 => w_cols == in_features,
-            SafetensorsDType::U32 => in_features.is_multiple_of(4) && w_cols == in_features / 4,
+            SafetensorsDType::U32 => {
+                in_features.is_multiple_of(4) && w_cols == in_features / 4
+            }
             other => {
                 errors.push(ValidationError::DTypeMismatch {
                     context: ctx.into(),
@@ -987,12 +989,18 @@ fn check_linear_or_bf16(
         }
         let s_rows: usize = sm.shape[..sm.shape.len() - 1].iter().product();
         let s_cols = *sm.shape.last().unwrap_or(&0);
-        if !in_features.is_multiple_of(32) || s_rows != out_features || s_cols != in_features / 32 {
+        if !in_features.is_multiple_of(32)
+            || s_rows != out_features
+            || s_cols != in_features / 32
+        {
             errors.push(ValidationError::ShapeMismatch {
                 context: ctx.into(),
                 name: s_name,
                 found: sm.shape.clone(),
-                expected: format!("[{out_features}, {}] (MXFP8 gs=32)", in_features / 32),
+                expected: format!(
+                    "[{out_features}, {}] (MXFP8 gs=32)",
+                    in_features / 32
+                ),
             });
             return None;
         }

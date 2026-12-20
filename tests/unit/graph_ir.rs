@@ -910,8 +910,14 @@ fn assert_logits_close(label: &str, gpu: &[f32], cpu: &[f32]) {
         nc += (c as f64) * (c as f64);
     }
     let cos = dot / (ng.sqrt() * nc.sqrt()).max(1e-12);
+    let max_mag = cpu.iter().fold(1.0f32, |acc, &v| acc.max(v.abs()));
+    let rel_max = max_abs / max_mag;
+    let gpu_arg =
+        gpu.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i);
+    let cpu_arg =
+        cpu.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i);
     assert!(
-        cos > 0.999 && max_abs < 0.15,
-        "{label}: parity mismatch cos={cos:.6} max_abs={max_abs:.6}"
+        cos > 0.999 && rel_max < 0.03 && gpu_arg == cpu_arg,
+        "{label}: parity mismatch cos={cos:.6} max_abs={max_abs:.6} rel_max={rel_max:.4} argmax={gpu_arg:?}/{cpu_arg:?}"
     );
 }

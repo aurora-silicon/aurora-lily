@@ -1131,6 +1131,14 @@ pub(crate) fn prefill_moe(
                     )?;
                     return Ok(false);
                 }
+                if any_ext && !nax_grouped_ok {
+                    anyhow::bail!(
+                        "mixed {}/{}/{}-bit MoE prefill (m={m}) requires matrix units and 64-aligned dims (h={h}, inter={inter})",
+                        gate_w.bits,
+                        up_w.bits,
+                        down_w.bits
+                    );
+                }
                 if !any_ext
                     && moe_smallm_m16_enabled()
                     && moe::moe_smallm_chunked_supported(
@@ -1211,28 +1219,12 @@ pub(crate) fn prefill_moe(
                 )?;
             } else {
                 moe::moe_smallm_gate_up(
-                    ctx,
-                    pass,
-                    gate_w,
-                    up_w,
-                    inter,
-                    io.x,
-                    slots,
-                    &ms.ea,
-                    top_k,
+                    ctx, pass, gate_w, up_w, inter, io.x, slots, &ms.ea, top_k,
                 )?;
             }
             #[cfg(not(target_os = "linux"))]
             moe::moe_smallm_gate_up(
-                ctx,
-                pass,
-                gate_w,
-                up_w,
-                inter,
-                io.x,
-                slots,
-                &ms.ea,
-                top_k,
+                ctx, pass, gate_w, up_w, inter, io.x, slots, &ms.ea, top_k,
             )?;
             pass.level_barrier(&[&ms.ea, &ms.shared_out])?;
             #[cfg(target_os = "linux")]
@@ -1407,30 +1399,33 @@ pub(crate) fn prefill_moe(
             tile,
         )?;
     } else {
-        let grouped =
-            |a: &Tensor, w: &QuantWeights, c: &Tensor, blocks: &Tensor, nb: usize| {
-                let n_per = c.numel() / s_slots;
-                match w.bits {
-                    8 => quant::gemm_q8_grouped_nt(ctx, pass, a, w, c, blocks, nb, tile),
-                    2 | 3 | 5 | 6 => mlx_ext::gemm_mlx_grouped_nt_ext(
-                        ctx,
-                        pass,
-                        tile,
-                        &w.codes,
-                        &w.scales,
-                        &w.biases,
-                        w.bits,
-                        w.group_size,
-                        w.in_features(),
-                        n_per,
-                        a,
-                        c,
-                        blocks,
-                        nb,
-                    ),
-                    _ => quant::gemm_q4_grouped_nt(ctx, pass, a, w, c, blocks, nb, tile),
-                }
-            };
+        let grouped = |a: &Tensor,
+                       w: &QuantWeights,
+                       c: &Tensor,
+                       blocks: &Tensor,
+                       nb: usize| {
+            let n_per = c.numel() / s_slots;
+            match w.bits {
+                8 => quant::gemm_q8_grouped_nt(ctx, pass, a, w, c, blocks, nb, tile),
+                2 | 3 | 5 | 6 => mlx_ext::gemm_mlx_grouped_nt_ext(
+                    ctx,
+                    pass,
+                    tile,
+                    &w.codes,
+                    &w.scales,
+                    &w.biases,
+                    w.bits,
+                    w.group_size,
+                    w.in_features(),
+                    n_per,
+                    a,
+                    c,
+                    blocks,
+                    nb,
+                ),
+                _ => quant::gemm_q4_grouped_nt(ctx, pass, a, w, c, blocks, nb, tile),
+            }
+        };
         grouped(&ms.gx, moe_w.expert_gate.affine()?, &ms.eg, &ms.blocks_gu, nb_gu)?;
         grouped(&ms.gx, moe_w.expert_up.affine()?, &ms.eu, &ms.blocks_gu, nb_gu)?;
         pass.level_barrier(&[&ms.eg, &ms.eu])?;

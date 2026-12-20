@@ -108,6 +108,14 @@ impl GraphSynthesizer for OpenAiHttpSynthesizer {
             body.len()
         );
         if let Some(ref key) = self.api_key {
+            let is_loopback = host_header.starts_with("127.0.0.1")
+                || host_header.starts_with("localhost")
+                || host_header.starts_with("[::1]");
+            if !is_loopback {
+                eprintln!(
+                    "warning: sending wire API key over unencrypted http:// to {host_header}"
+                );
+            }
             req.push_str(&format!("Authorization: Bearer {key}\r\n"));
         }
         req.push_str("\r\n");
@@ -121,8 +129,16 @@ impl GraphSynthesizer for OpenAiHttpSynthesizer {
         stream.write_all(&body).context("writing HTTP body")?;
         stream.flush().context("flushing HTTP request")?;
 
+        const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
         let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).context("reading HTTP response")?;
+        stream
+            .take(MAX_RESPONSE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .context("reading HTTP response")?;
+        ensure!(
+            (raw.len() as u64) <= MAX_RESPONSE_BYTES,
+            "wire synthesizer response exceeded {MAX_RESPONSE_BYTES} bytes"
+        );
         let (status, resp_body) = parse_http_response(&raw)?;
         ensure!(
             (200..300).contains(&status),
@@ -342,7 +358,14 @@ fn parse_http_url(url: &str) -> Result<(String, String, String)> {
         None => (rest, "/v1/chat/completions"),
     };
     ensure!(!authority.is_empty(), "missing host in URL {url:?}");
-    let host_port = if authority.contains(':') {
+    let host_port = if let Some(bracket_end) = authority.rfind(']') {
+        // IPv6 literal, e.g. "[::1]:8000" or "[::1]".
+        if authority[bracket_end + 1..].starts_with(':') {
+            authority.to_string()
+        } else {
+            format!("{authority}:80")
+        }
+    } else if authority.contains(':') {
         authority.to_string()
     } else {
         format!("{authority}:80")
@@ -392,9 +415,10 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
         if size == 0 {
             break;
         }
-        ensure!(data.len() >= size + 2, "truncated HTTP chunk payload");
+        let need = size.checked_add(2).context("HTTP chunk size overflow")?;
+        ensure!(data.len() >= need, "truncated HTTP chunk payload");
         out.extend_from_slice(&data[..size]);
-        data = &data[size + 2..];
+        data = &data[need..];
     }
     Ok(out)
 }
