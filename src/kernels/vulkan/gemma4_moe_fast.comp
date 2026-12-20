@@ -1,20 +1,21 @@
 #version 460
 // Multi-row-per-subgroup (R = 2 and R = 4) Vulkan compute kernels for Gemma 4
-// IQ2_XXS routed-expert gate/up over paired f16 activations
-// (src/kernels/gemma4.rs dispatches them on Linux when !ctx.g16()):
+// routed experts over paired f16 activations (src/kernels/gemma4.rs dispatches
+// them on Linux when !ctx.g16()):
 //   - KERNEL_gemma4_moe_gate_up_iq2_xxs_xh_r2 (2 rows/subgroup, 16 rows/WG)
 //   - KERNEL_gemma4_moe_gate_up_iq2_xxs_xh_r4 (4 rows/subgroup, 32 rows/WG)
+//   - KERNEL_gemma4_moe_down_iq4_nl_xh_r2 (2 rows/subgroup, 16 rows/WG)
+//   - KERNEL_gemma4_moe_down_iq4_nl_xh_r4 (4 rows/subgroup, 32 rows/WG)
 //
 // Each kernel matches the exact ABI, floating-point arithmetic, reduction
-// order, tail handling, tanh-GELU activation, F32 mid store, and paired F16
-// mid_h store of gemma4_moe_gate_up_iq2_xxs_xh in gemma4.comp so both mid and
-// mid_h are bit-identical to R = 1. No cooperative-matrix extension is used,
-// so these run on M5 Max, M4, and M1.
+// order, and tail handling of its baseline in gemma4.comp so outputs are
+// bit-identical to R = 1. No cooperative-matrix extension is used, so these
+// run on M5 Max, M4, and M1.
 //
 // LILY_PRECISE_ISOLATED keeps glslang from leaking NoContraction into helper
-// functions (`g4_moe_fast_tanh` and `g4_moe_fast_gelu` remain undecorated,
-// matching `gemma4.comp`), while dot, scale, accumulation, and `gelu * up`
-// carry `NoContraction` identically to baseline `gemma4_moe_gate_up_iq2_xxs_xh`.
+// functions (matching `gemma4.comp`'s undecorated `gemma4_tanh`,
+// `gemma4_gelu`, and `g4_iq4nl_dot_xh`), while pinning the exact same
+// `NoContraction` ops as baseline.
 #define LILY_PRECISE_ISOLATED
 #define GLM53_NO_IQ2_XXS_DOT
 #include "common.glsl"
@@ -169,6 +170,146 @@ void main() {
                 U16(arg(4)).v[slot * F + (r - j) + 2u * (j & 15u) + (j >> 4u)] =
                     uint16_t(g4_half(v));
             }
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// IQ4_NL routed expert down over paired f16 activations, R output rows per
+// subgroup.
+// ABI matches gemma4_moe_down_iq4_nl_xh:
+//   Buffers: 0 down experts, 1 mid_h f16 [m * used][F] (paired),
+//            2 sel u32 [m][used], 3 weights f32 [m][used],
+//            4 out f32 [m][H].
+//   Params:  5 F, 6 H, 7 row_bytes, 8 used.
+//   Grid:    (ceil(H / (8 * R)), m, 1), threadgroup (256, 1, 1).
+//
+// Initializes shared g4_kv2[256] identically to baseline before any row-bound
+// early return. For each task u, shuffles (e, we) once, loads and unpacks
+// block 0's 16 paired f16 activations into vec2 a[16] across all R rows, then
+// reuses the same vec2 a[16] for block 1 so only 16 vec2 (32 floats) of
+// unpacked activations are live at a time while unpacking xa and xb only once
+// per iteration. Block 0 loads words 0..4 and block 1 loads words 5..8 while
+// reusing the shared word 4, so each row's 9 weight words are loaded once.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_gemma4_moe_down_iq4_nl_xh_r2)
+#define G4_MOE_DOWN_IQ4_R 2u
+#elif defined(KERNEL_gemma4_moe_down_iq4_nl_xh_r4)
+#define G4_MOE_DOWN_IQ4_R 4u
+#endif
+
+#ifdef G4_MOE_DOWN_IQ4_R
+shared vec2 g4_kv2[256];
+const uvec4 G4_KV = uvec4(0xbfad9881u, 0xf6eaddcfu, 0x26190d01u, 0x71594535u);
+float g4_kv(uint c) {
+    return float(int(G4_KV[c >> 2u] << (24u - 8u * (c & 3u))) >> 24);
+}
+// Byte j (0..17) within an 18-byte IQ4_NL block starting at byte offset `off`
+// (0 for block 0, 2 for block 1 within its 5-word window).
+#define PB_WIN(j) ((w[((j) + off) >> 2u] >> (8u * (((j) + off) & 3u))) & 0xffu)
+float g4_iq4nl_dot_xh_win(in uint w[5], uint off, in vec2 a[16]) {
+    const float d = glm53_h2f(PB_WIN(0u) | (PB_WIN(1u) << 8u));
+    vec2 v[16];
+    [[unroll]] for (uint j = 0u; j < 16u; j++) v[j] = g4_kv2[PB_WIN(2u + j)];
+    float s = 0.0;
+    [[unroll]] for (uint j = 0u; j < 16u; j++) {
+        s += v[j].x * a[j].x + v[j].y * a[j].y;
+    }
+    return d * s;
+}
+#undef PB_WIN
+
+void main() {
+    const uint F = arg_u32(5);
+    const uint H = arg_u32(6);
+    const uint row_bytes = arg_u32(7);
+    const uint used = arg_u32(8);
+    {
+        const uint c = gl_LocalInvocationIndex;
+        g4_kv2[c] = vec2(g4_kv(c & 0xfu), g4_kv(c >> 4u));
+    }
+    barrier();
+    const uint i = gl_WorkGroupID.y;
+    const uint r0 = gl_WorkGroupID.x * (8u * G4_MOE_DOWN_IQ4_R) + gl_SubgroupID * G4_MOE_DOWN_IQ4_R;
+    if (r0 >= H) return;
+    const uint lane = gl_SubgroupInvocationID;
+    // Lane s < used holds slot s's expert and weight.
+    const uint my_e = lane < used ? U32(arg(2)).v[i * used + lane] : 0u;
+    const float my_w = lane < used ? F32(arg(3)).v[i * used + lane] : 0.0;
+    const uint pairs = F / 64u;
+    uint rr[G4_MOE_DOWN_IQ4_R];
+    precise float acc[G4_MOE_DOWN_IQ4_R];
+    [[unroll]] for (uint m_r = 0u; m_r < G4_MOE_DOWN_IQ4_R; m_r++) {
+        // Clamp tail rows to H - 1 so out-of-range lanes never read past the
+        // end of the weight buffer; final stores guard r0 + m_r < H.
+        rr[m_r] = min(r0 + m_r, H - 1u);
+        acc[m_r] = 0.0;
+    }
+    // Task u = lane, lane + 32, ..: slot s = u / pairs, pair p = u % pairs.
+    uint s = lane / pairs, p = lane - (lane / pairs) * pairs;
+    [[dont_unroll]] for (uint u = lane; u < used * pairs; u += 32u) {
+        const uint e = subgroupShuffle(my_e, s);
+        const float we = subgroupShuffle(my_w, s);
+        const uint64_t X = arg(1) + 2u * (uint64_t(i * used + s) * F + 64u * p);
+        const uint64_t eH = uint64_t(e) * H;
+        // Issue block 0 loads (words 0..4) across all R rows, then unpack
+        // block 0 activations once into a[16] to overlap load latency.
+        uint w[G4_MOE_DOWN_IQ4_R][5];
+        uint w4[G4_MOE_DOWN_IQ4_R];
+        [[unroll]] for (uint m_r = 0u; m_r < G4_MOE_DOWN_IQ4_R; m_r++) {
+            const uint64_t W = arg(0) + (eH + rr[m_r]) * row_bytes + 36u * p;
+            [[unroll]] for (uint q = 0u; q < 5u; q++) w[m_r][q] = U32(W).v[q];
+            w4[m_r] = w[m_r][4];
+        }
+        vec2 a[16];
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            const uvec4 xq = U32x4(X).v[q];
+            a[4u * q + 0u] = unpackHalf2x16(xq.x);
+            a[4u * q + 1u] = unpackHalf2x16(xq.y);
+            a[4u * q + 2u] = unpackHalf2x16(xq.z);
+            a[4u * q + 3u] = unpackHalf2x16(xq.w);
+        }
+        float d0[G4_MOE_DOWN_IQ4_R];
+        [[unroll]] for (uint m_r = 0u; m_r < G4_MOE_DOWN_IQ4_R; m_r++) {
+            d0[m_r] = g4_iq4nl_dot_xh_win(w[m_r], 0u, a);
+        }
+        // Issue block 1 loads (words 5..8, reusing word 4) across all R rows,
+        // then unpack block 1 activations once into the same a[16].
+        [[unroll]] for (uint m_r = 0u; m_r < G4_MOE_DOWN_IQ4_R; m_r++) {
+            const uint64_t W = arg(0) + (eH + rr[m_r]) * row_bytes + 36u * p;
+            w[m_r][0] = w4[m_r];
+            [[unroll]] for (uint q = 1u; q < 5u; q++) w[m_r][q] = U32(W).v[4u + q];
+        }
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            const uvec4 xq = U32x4(X + 64u).v[q];
+            a[4u * q + 0u] = unpackHalf2x16(xq.x);
+            a[4u * q + 1u] = unpackHalf2x16(xq.y);
+            a[4u * q + 2u] = unpackHalf2x16(xq.z);
+            a[4u * q + 3u] = unpackHalf2x16(xq.w);
+        }
+        [[unroll]] for (uint m_r = 0u; m_r < G4_MOE_DOWN_IQ4_R; m_r++) {
+            const float d1 = g4_iq4nl_dot_xh_win(w[m_r], 2u, a);
+            // Match baseline gemma4.comp's NoContraction set on dot0 + dot1,
+            // we * (dot0 + dot1), and acc += ... while leaving g4_iq4nl_dot_xh_win
+            // undecorated.
+            precise float ds = d0[m_r] + d1;
+            precise float wt = we * ds;
+            acc[m_r] += wt;
+        }
+        p += 32u;
+        while (p >= pairs) {
+            p -= pairs;
+            s += 1u;
+        }
+    }
+    [[unroll]] for (uint m_r = 0u; m_r < G4_MOE_DOWN_IQ4_R; m_r++) {
+        acc[m_r] = subgroupAdd(acc[m_r]);
+    }
+    if (lane == 0u) {
+        [[unroll]] for (uint m_r = 0u; m_r < G4_MOE_DOWN_IQ4_R; m_r++) {
+            const uint r = r0 + m_r;
+            if (r < H) F32(arg(4)).v[i * H + r] = acc[m_r];
         }
     }
 }

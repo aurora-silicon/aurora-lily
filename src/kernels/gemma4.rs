@@ -933,11 +933,39 @@ fn moe_gate_up_iq2_xxs_xh_with_r(
     moe_gate_up_xh_inner(ctx, pass, gate_up, ff, xh, sel, mid, mid_h, m, used, r)
 }
 
-/// [`moe_down`] for IQ4_NL experts over `mid_h`, mid as f16 in the IQ4_NL
-/// dot's pairing (of each 32 values, word j holds values j and j + 16;
-/// [`moe_gate_up_xh`] writes it).
+/// Output rows per subgroup for Linux `gemma4_moe_down_iq4_nl_xh`
+/// (`LILY_GEMMA4_MOE_DOWN_IQ4_R`: `1`, `2`, or `4`; default `1` pending
+/// hardware measurement across M5 Max, M4, and M1).
+#[cfg(target_os = "linux")]
+fn moe_down_iq4_r() -> usize {
+    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *R.get_or_init(|| match std::env::var("LILY_GEMMA4_MOE_DOWN_IQ4_R").ok().as_deref() {
+        None | Some("") | Some("1") => 1,
+        Some("2") => 2,
+        Some("4") => 4,
+        Some(other) => {
+            eprintln!(
+                "LILY_GEMMA4_MOE_DOWN_IQ4_R={other}: unknown value (expected 1, 2, or 4), using 1"
+            );
+            1
+        }
+    })
+}
+
+/// Maps the rows-per-subgroup factor to the corresponding Vulkan kernel name
+/// and effective row stride (always `1` on macOS).
+fn moe_down_iq4_xh_kernel(r: usize) -> (&'static str, usize) {
+    match r {
+        #[cfg(target_os = "linux")]
+        2 => ("gemma4_moe_down_iq4_nl_xh_r2", 2),
+        #[cfg(target_os = "linux")]
+        4 => ("gemma4_moe_down_iq4_nl_xh_r4", 4),
+        _ => ("gemma4_moe_down_iq4_nl_xh", 1),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn moe_down_xh(
+fn moe_down_iq4_nl_xh_inner(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     down: &QWeight,
@@ -948,6 +976,7 @@ pub fn moe_down_xh(
     out: &Tensor,
     m: usize,
     used: usize,
+    r: usize,
 ) -> Result<()> {
     check_f32(&[weights, out])?;
     ensure!(mid_h.dtype() == DType::F16, "f16 expert activations");
@@ -964,8 +993,8 @@ pub fn moe_down_xh(
         out.numel() >= m * hidden && mid_h.numel() >= m * used * down.cols,
         "expert sizes"
     );
-    let pipeline =
-        ctx.pipeline("gemma4_moe_down_iq4_nl_xh", SOURCE, MslVersion::V3_1)?;
+    let (name, r) = moe_down_iq4_xh_kernel(r);
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[
@@ -982,9 +1011,54 @@ pub fn moe_down_xh(
             &u32_bytes(used),
         ],
         Grid::Threadgroups {
-            groups: (hidden.div_ceil(8), m, 1),
+            groups: (hidden.div_ceil(8 * r), m, 1),
             threadgroup: (256, 1, 1),
         },
+    )
+}
+
+/// [`moe_down`] for IQ4_NL experts over `mid_h`, mid as f16 in the IQ4_NL
+/// dot's pairing (of each 32 values, word j holds values j and j + 16;
+/// [`moe_gate_up_xh`] writes it).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_xh(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    down: &QWeight,
+    hidden: usize,
+    mid_h: &Tensor,
+    sel: &Tensor,
+    weights: &Tensor,
+    out: &Tensor,
+    m: usize,
+    used: usize,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let r = moe_down_iq4_r();
+    #[cfg(not(target_os = "linux"))]
+    let r = 1usize;
+    moe_down_iq4_nl_xh_inner(
+        ctx, pass, down, hidden, mid_h, sel, weights, out, m, used, r,
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn moe_down_iq4_nl_xh_with_r(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    down: &QWeight,
+    hidden: usize,
+    mid_h: &Tensor,
+    sel: &Tensor,
+    weights: &Tensor,
+    out: &Tensor,
+    m: usize,
+    used: usize,
+    r: usize,
+) -> Result<()> {
+    moe_down_iq4_nl_xh_inner(
+        ctx, pass, down, hidden, mid_h, sel, weights, out, m, used, r,
     )
 }
 
