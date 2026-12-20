@@ -1,0 +1,247 @@
+#version 460
+// Direct-load MAT_K64 cooperative-matrix BF16 GEMV / small-batch GEMM for
+// `qwen_gguf::gemv_sets` (M = 1..=16, K >= 64 and K % 64 == 0, x_row_stride
+// % 8 == 0, 1..=4 BF16 weight sets, optional workgroup Split-K).
+//
+// Bit-exact row invariance across M in 1..=16: every row i in 0..M computes
+// the same MAT_K64 coopMatMulAdd sequence and deterministic Split-K reduction
+// order (0..CMAT_SK-1) regardless of M, and the host selects the variant
+// strictly by total_rows (never by M).
+//
+// Buffers: 0 X (BF16 [M, x_row_stride]), 1..4 W0..W3 (BF16 [N_s, K]),
+//          5..8 Y0..Y3 (BF16 or F32 [M, y_stride]).
+// Params: 9 K, 10 M, 11..14 N0..N3 (0 = unused), 15 x_row_stride (elements),
+//         16 y_row_stride (elements; 0 = N of that set),
+//         17 bf_mask (bit s = 1 => Y_s is BF16, else F32).
+// Grid: (sum_s ceil(N_s / (16 * CMAT_NB * CMAT_SG_N)), 1, 1), 32 * CMAT_SK * CMAT_SG_N threads.
+#include "common.glsl"
+#include "matmul.glsl"
+
+#if defined(KERNEL_qg_cmat_bf16_n16_sk8)
+#define CMAT_NB 1
+#define CMAT_SK 8
+#define CMAT_SG_N 1
+#elif defined(KERNEL_qg_cmat_bf16_n16_sk4)
+#define CMAT_NB 1
+#define CMAT_SK 4
+#define CMAT_SG_N 1
+#elif defined(KERNEL_qg_cmat_bf16_n32_sg4)
+#define CMAT_NB 2
+#define CMAT_SK 1
+#define CMAT_SG_N 4
+#endif
+
+#ifdef CMAT_NB
+#define CMAT_ROWS (16u * uint(CMAT_NB))
+#define CMAT_WG_ROWS (CMAT_ROWS * uint(CMAT_SG_N))
+
+#if CMAT_SK > 1
+shared float cmat_red[CMAT_SK][16][CMAT_ROWS];
+#endif
+
+#define CMAT_B_LOAD(bb, at)                                                                   \
+    uvec4 w##bb##0 = bw.v[at(bb, 0u)], w##bb##1 = bw.v[at(bb, 1u)],                           \
+          w##bb##2 = bw.v[at(bb, 2u)], w##bb##3 = bw.v[at(bb, 3u)];
+
+#define CMAT_B_STEP(bb, t)                                                                    \
+    MAT_K64_B(mb, t, w##bb##0, w##bb##1, w##bb##2, w##bb##3)                                  \
+    acc##bb = coopMatMulAdd(ma##t, mb, acc##bb);
+
+#define CMAT_B_BLOCK(bb)                                                                      \
+    CMAT_B_STEP(bb, 0) CMAT_B_STEP(bb, 1) CMAT_B_STEP(bb, 2) CMAT_B_STEP(bb, 3)
+
+#define CMAT_B_INSIDE(bb, j) (b_at + g + (16u * (bb) + (j)) * K8)
+#define CMAT_B_CLAMPED(bb, j) (min(b_col + (16u * (bb) + (j)), N - 1u) * K8 + b_vec + g)
+
+// Pre-converted BF16 activation input: r0 == r1 skips half the X loads for
+// small M (all lanes for M == 1, 75% of lanes for M <= 6).
+#define CMAT_LOAD_A(g)                                                                        \
+    MatA ma0, ma1, ma2, ma3;                                                                  \
+    {                                                                                         \
+        const uvec4 v00 = xa_b.v[a0_base + (g) + 0u], v01 = xa_b.v[a0_base + (g) + 1u];       \
+        const uvec4 v02 = xa_b.v[a0_base + (g) + 2u], v03 = xa_b.v[a0_base + (g) + 3u];       \
+        if (r0 == r1) {                                                                       \
+            MAT_K64_A(ma0, ma1, ma2, ma3, v00, v01, v02, v03, v00, v01, v02, v03, odd16)      \
+        } else {                                                                              \
+            const uvec4 v10 = xa_b.v[a1_base + (g) + 0u], v11 = xa_b.v[a1_base + (g) + 1u];   \
+            const uvec4 v12 = xa_b.v[a1_base + (g) + 2u], v13 = xa_b.v[a1_base + (g) + 3u];   \
+            MAT_K64_A(ma0, ma1, ma2, ma3, v00, v01, v02, v03, v10, v11, v12, v13, odd16)      \
+        }                                                                                     \
+    }
+
+#if CMAT_NB == 1
+#define CMAT_GROUP(at)                                                                        \
+    {                                                                                         \
+        CMAT_B_LOAD(0, at)                                                                    \
+        CMAT_LOAD_A(g)                                                                        \
+        MatB mb;                                                                              \
+        CMAT_B_BLOCK(0)                                                                       \
+    }
+#elif CMAT_NB == 2
+#define CMAT_GROUP(at)                                                                        \
+    {                                                                                         \
+        CMAT_B_LOAD(0, at)                                                                    \
+        CMAT_LOAD_A(g)                                                                        \
+        MatB mb;                                                                              \
+        CMAT_B_LOAD(1, at) CMAT_B_BLOCK(0)                                                    \
+        CMAT_B_BLOCK(1)                                                                       \
+    }
+#else
+#define CMAT_GROUP(at)                                                                        \
+    {                                                                                         \
+        CMAT_B_LOAD(0, at)                                                                    \
+        CMAT_LOAD_A(g)                                                                        \
+        MatB mb;                                                                              \
+        CMAT_B_LOAD(1, at) CMAT_B_BLOCK(0)                                                    \
+        CMAT_B_LOAD(2, at) CMAT_B_BLOCK(1)                                                    \
+        CMAT_B_LOAD(3, at) CMAT_B_BLOCK(2)                                                    \
+        CMAT_B_BLOCK(3)                                                                       \
+    }
+#endif
+
+#if CMAT_SK == 1
+#define CMAT_STORE(acc, bb)                                                                   \
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {                                               \
+        const uint row = lane_row + h;                                                        \
+        const uint col = col0 + 16u * (bb) + lane_col;                                        \
+        if (row < M && col < N) {                                                             \
+            if (out_bf) {                                                                     \
+                const uint64_t y_row = Y_addr + 2u * uint64_t(row) * y_stride;                \
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {                                   \
+                    if (col + j < N) {                                                        \
+                        U16(y_row).v[col + j] = bf16_bits(acc[4u * h + j]);                   \
+                    }                                                                         \
+                }                                                                             \
+            } else {                                                                          \
+                const uint64_t y_row = Y_addr + 4u * uint64_t(row) * y_stride;                \
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {                                   \
+                    if (col + j < N) {                                                        \
+                        F32(y_row).v[col + j] = acc[4u * h + j];                              \
+                    }                                                                         \
+                }                                                                             \
+            }                                                                                 \
+        }                                                                                     \
+    }
+#else
+#define CMAT_STASH(acc, bb)                                                                   \
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {                                               \
+        const uint row = lane_row + h;                                                        \
+        if (row < M) {                                                                        \
+            const uint lc = 16u * (bb) + lane_col;                                            \
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {                                       \
+                cmat_red[sg][row][lc + j] = acc[4u * h + j];                                  \
+            }                                                                                 \
+        }                                                                                     \
+    }
+#endif
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint set = 0u;
+    uint N = arg_u32_ro(11);
+    [[unroll]] for (uint s = 0u; s < 3u; s++) {
+        const uint g = (N + CMAT_WG_ROWS - 1u) / CMAT_WG_ROWS;
+        if (set == s && wg >= g) {
+            wg -= g;
+            set = s + 1u;
+            N = arg_u32_ro(12u + s);
+        }
+    }
+    const uint sg = gl_SubgroupID;
+#if CMAT_SG_N > 1
+    const uint col0 = wg * CMAT_WG_ROWS + sg * CMAT_ROWS;
+#else
+    const uint col0 = wg * CMAT_ROWS;
+#endif
+    if (col0 >= N) return;
+
+    const uint64_t X_addr = arg(0);
+    const uint64_t W_addr = arg(1u + set);
+    const uint64_t Y_addr = arg(5u + set);
+
+    const uint K = arg_u32_ro(9);
+    const uint M = arg_u32_ro(10);
+    const uint x_row_stride = arg_u32_ro(15);
+    const uint y_stride_param = arg_u32_ro(16);
+    const uint bf_mask = arg_u32_ro(17);
+    const bool out_bf = ((bf_mask >> set) & 1u) != 0u;
+    const uint64_t y_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
+
+    const uint K8 = K >> 3u;
+    const uint xs8 = x_row_stride >> 3u;
+    const uint lane_row = mat_lane_row();
+    const uint lane_col = mat_lane_col();
+    const uint a_half = mat_a_half();
+    const uint a_odd = mat_a_odd();
+
+    const uint r0 = min(lane_row, M - 1u);
+    const uint r1 = min(lane_row + 1u, M - 1u);
+    const uint a0_base = r0 * xs8 + 4u * a_half;
+    const uint a1_base = r1 * xs8 + 4u * a_half;
+    const uint odd16 = 16u * a_odd;
+    U32x4RO xa_b = U32x4RO(X_addr);
+
+    const uint b_col = col0 + lane_col;
+    const uint b_vec = lane_row >> 1u;
+    const uint b_at = b_col * K8 + b_vec;
+    U32x4RO bw = U32x4RO(W_addr);
+
+    MatC acc0 = MatC(0.0);
+#if CMAT_NB >= 2
+    MatC acc1 = MatC(0.0);
+#endif
+#if CMAT_NB >= 4
+    MatC acc2 = MatC(0.0);
+    MatC acc3 = MatC(0.0);
+#endif
+
+#if CMAT_SK > 1
+    const uint g_start = sg * 8u;
+    const uint g_step = uint(CMAT_SK) * 8u;
+#else
+    const uint g_start = 0u;
+    const uint g_step = 8u;
+#endif
+    if (col0 + CMAT_ROWS <= N) {
+        for (uint g = g_start; g < K8; g += g_step) CMAT_GROUP(CMAT_B_INSIDE)
+    } else {
+        for (uint g = g_start; g < K8; g += g_step) CMAT_GROUP(CMAT_B_CLAMPED)
+    }
+
+#if CMAT_SK == 1
+    CMAT_STORE(acc0, 0u)
+#if CMAT_NB >= 2
+    CMAT_STORE(acc1, 1u)
+#endif
+#if CMAT_NB >= 4
+    CMAT_STORE(acc2, 2u)
+    CMAT_STORE(acc3, 3u)
+#endif
+#else
+    CMAT_STASH(acc0, 0u)
+#if CMAT_NB >= 2
+    CMAT_STASH(acc1, 1u)
+#endif
+#if CMAT_NB >= 4
+    CMAT_STASH(acc2, 2u)
+    CMAT_STASH(acc3, 3u)
+#endif
+    barrier();
+    const uint total_out = M * CMAT_ROWS;
+    for (uint idx = gl_LocalInvocationIndex; idx < total_out; idx += uint(CMAT_SK) * 32u) {
+        const uint row = idx / CMAT_ROWS;
+        const uint lc = idx % CMAT_ROWS;
+        const uint col = col0 + lc;
+        if (col < N) {
+            float sum = 0.0;
+            [[unroll]] for (uint s = 0u; s < uint(CMAT_SK); s++) sum += cmat_red[s][row][lc];
+            if (out_bf) {
+                U16(Y_addr + 2u * (uint64_t(row) * y_stride + uint64_t(col))).v[0] = bf16_bits(sum);
+            } else {
+                F32(Y_addr + 4u * (uint64_t(row) * y_stride + uint64_t(col))).v[0] = sum;
+            }
+        }
+    }
+#endif
+}
+#endif

@@ -246,39 +246,37 @@ void gm_decode8(uint64_t row, uint k, out float w[8]) {
     const uint64_t b = row + uint64_t(k >> 5u) * 34u;
     const float d = glm53_h2f(uint(U16(b).v[0]));
     const u16vec4 p = QggU16x4(b + 2u + (k & 31u)).v[0];
-    const uint lo = uint(p.x) | (uint(p.y) << 16u);
-    const uint hi = uint(p.z) | (uint(p.w) << 16u);
-    w[0] = d * float(bitfieldExtract(int(lo), 0, 8));
-    w[1] = d * float(bitfieldExtract(int(lo), 8, 8));
-    w[2] = d * float(bitfieldExtract(int(lo), 16, 8));
-    w[3] = d * float(bitfieldExtract(int(lo), 24, 8));
-    w[4] = d * float(bitfieldExtract(int(hi), 0, 8));
-    w[5] = d * float(bitfieldExtract(int(hi), 8, 8));
-    w[6] = d * float(bitfieldExtract(int(hi), 16, 8));
-    w[7] = d * float(bitfieldExtract(int(hi), 24, 8));
+    const uint pw0 = (uint(p.x) | (uint(p.y) << 16u)) ^ 0x80808080u;
+    const uint pw1 = (uint(p.z) | (uint(p.w) << 16u)) ^ 0x80808080u;
+    const f16vec2 a0 = uint16BitsToFloat16(unpack16(0x64006400u | (pw0 & 0x00ff00ffu))) - f16vec2(1152.0);
+    const f16vec2 c0 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw0 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+    const f16vec2 a1 = uint16BitsToFloat16(unpack16(0x64006400u | (pw1 & 0x00ff00ffu))) - f16vec2(1152.0);
+    const f16vec2 c1 = uint16BitsToFloat16(unpack16(0x64006400u | ((pw1 >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+    w[0] = d * float(a0.x); w[1] = d * float(c0.x);
+    w[2] = d * float(a0.y); w[3] = d * float(c0.y);
+    w[4] = d * float(a1.x); w[5] = d * float(c1.x);
+    w[6] = d * float(a1.y); w[7] = d * float(c1.y);
 #elif defined(GM_FAST_Q4_K)
     const uint64_t b = row + uint64_t(k >> 8u) * 144u;
     const uint j = (k >> 5u) & 7u;
-    const uint dd = U32(b).v[0];
-    const float d = glm53_h2f(dd & 0xffffu);
-    const float dmin = glm53_h2f(dd >> 16u);
-    const uvec3 sw = uvec3(U32(b + 4u).v[0], U32(b + 8u).v[0], U32(b + 12u).v[0]);
-    #define Q4K_BYTE(i) ((sw[(i) >> 2u] >> (8u * ((i) & 3u))) & 0xffu)
-    uint sc, m;
-    if (j < 4u) {
-        sc = Q4K_BYTE(j) & 63u;
-        m = Q4K_BYTE(j + 4u) & 63u;
-    } else {
-        sc = (Q4K_BYTE(j + 4u) & 0xfu) | ((Q4K_BYTE(j - 4u) >> 6u) << 4u);
-        m = (Q4K_BYTE(j + 4u) >> 4u) | ((Q4K_BYTE(j) >> 6u) << 4u);
-    }
-    #undef Q4K_BYTE
-    const float scale = d * float(sc);
-    const float minv = dmin * float(m);
-    const uvec2 q = U32x2(b + 16u + (j >> 1u) * 32u + (k & 31u)).v[0] >> ((j & 1u) * 4u);
-    [[unroll]] for (uint i = 0u; i < 8u; i++) {
-        w[i] = scale * float((q[i >> 2u] >> (8u * (i & 3u))) & 0xfu) - minv;
-    }
+    const vec2 factors = glm53_q4k_factors(b, j);
+    const uvec2 q = U32x2(b + 16u + (j >> 1u) * 32u + (k & 31u)).v[0];
+    const bool hi_nib = (j & 1u) != 0u;
+    const uint nmask = hi_nib ? 0x00f000f0u : 0x000f000fu;
+    const uint nbias = hi_nib ? 0x54005400u : 0x64006400u;
+    const f16vec2 nsub = hi_nib ? f16vec2(64.0) : f16vec2(1024.0);
+    const f16vec2 a0 = uint16BitsToFloat16(unpack16(nbias | (q.x & nmask))) - nsub;
+    const f16vec2 c0 = uint16BitsToFloat16(unpack16(nbias | ((q.x >> 8u) & nmask))) - nsub;
+    const f16vec2 a1 = uint16BitsToFloat16(unpack16(nbias | (q.y & nmask))) - nsub;
+    const f16vec2 c1 = uint16BitsToFloat16(unpack16(nbias | ((q.y >> 8u) & nmask))) - nsub;
+    w[0] = factors.x * float(a0.x) - factors.y;
+    w[1] = factors.x * float(c0.x) - factors.y;
+    w[2] = factors.x * float(a0.y) - factors.y;
+    w[3] = factors.x * float(c0.y) - factors.y;
+    w[4] = factors.x * float(a1.x) - factors.y;
+    w[5] = factors.x * float(c1.x) - factors.y;
+    w[6] = factors.x * float(a1.y) - factors.y;
+    w[7] = factors.x * float(c1.y) - factors.y;
 #elif defined(GM_FAST_Q5_K)
     const uint64_t b = row + uint64_t(k >> 8u) * 176u;
     const uint j = (k >> 5u) & 7u, l = k & 31u;
@@ -391,6 +389,15 @@ void qgg_decode(uint ty, uint64_t row, uint t, out float w[32]) {
 }
 #endif
 
+#ifdef GM_FAST_Q8_0
+uvec4 qgg_q8_dec4(u16vec2 p_xy, float f) {
+    const uint pw = pack32(p_xy) ^ 0x80808080u;
+    const f16vec2 a = uint16BitsToFloat16(unpack16(0x64006400u | (pw & 0x00ff00ffu))) - f16vec2(1152.0);
+    const f16vec2 c = uint16BitsToFloat16(unpack16(0x64006400u | ((pw >> 8u) & 0x00ff00ffu))) - f16vec2(1152.0);
+    return floatBitsToUint(vec4(float(a.x), float(c.x), float(a.y), float(c.y)) * f) + 0x8000u;
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Tile y is tiles[y] = (expert, first, count) of the expert-sorted pair list
 // (qg_moe_group); its rows are pairs[first ..], X row pairs[k] / x_div (the
@@ -494,14 +501,14 @@ void main() {
             const u16vec4 p2 = QggU16x4(wr[2] + q_off).v[0], p3 = QggU16x4(wr[3] + q_off).v[0];
             const float f0 = glm53_h2f(uint(d0)), f1 = glm53_h2f(uint(d1));
             const float f2 = glm53_h2f(uint(d2)), f3 = glm53_h2f(uint(d3));
-            const uvec4 lo0 = floatBitsToUint(vec4(unpack8(int(pack32(p0.xy)))) * f0) + 0x8000u;
-            const uvec4 hi0 = floatBitsToUint(vec4(unpack8(int(pack32(p0.zw)))) * f0) + 0x8000u;
-            const uvec4 lo1 = floatBitsToUint(vec4(unpack8(int(pack32(p1.xy)))) * f1) + 0x8000u;
-            const uvec4 hi1 = floatBitsToUint(vec4(unpack8(int(pack32(p1.zw)))) * f1) + 0x8000u;
-            const uvec4 lo2 = floatBitsToUint(vec4(unpack8(int(pack32(p2.xy)))) * f2) + 0x8000u;
-            const uvec4 hi2 = floatBitsToUint(vec4(unpack8(int(pack32(p2.zw)))) * f2) + 0x8000u;
-            const uvec4 lo3 = floatBitsToUint(vec4(unpack8(int(pack32(p3.xy)))) * f3) + 0x8000u;
-            const uvec4 hi3 = floatBitsToUint(vec4(unpack8(int(pack32(p3.zw)))) * f3) + 0x8000u;
+            const uvec4 lo0 = qgg_q8_dec4(p0.xy, f0);
+            const uvec4 hi0 = qgg_q8_dec4(p0.zw, f0);
+            const uvec4 lo1 = qgg_q8_dec4(p1.xy, f1);
+            const uvec4 hi1 = qgg_q8_dec4(p1.zw, f1);
+            const uvec4 lo2 = qgg_q8_dec4(p2.xy, f2);
+            const uvec4 hi2 = qgg_q8_dec4(p2.zw, f2);
+            const uvec4 lo3 = qgg_q8_dec4(p3.xy, f3);
+            const uvec4 hi3 = qgg_q8_dec4(p3.zw, f3);
             const uint at = tile_at + 64u * k8 + quad;
             gm_tile[at]       = uvec4(gm_pair(lo0.x, lo1.x), gm_pair(lo2.x, lo3.x), gm_pair(lo0.y, lo1.y), gm_pair(lo2.y, lo3.y));
             gm_tile[at + 16u] = uvec4(gm_pair(lo0.z, lo1.z), gm_pair(lo2.z, lo3.z), gm_pair(lo0.w, lo1.w), gm_pair(lo2.w, lo3.w));
