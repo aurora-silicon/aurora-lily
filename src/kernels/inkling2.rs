@@ -3087,6 +3087,7 @@ pub(crate) fn glimmer_gqa16_enabled() -> bool {
     cfg!(target_os = "linux")
         && *ENABLED.get_or_init(|| {
             std::env::var_os("LILY_GLIMMER_GQA16").is_none_or(|v| v != "0")
+                && std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0")
         })
 }
 
@@ -3157,7 +3158,12 @@ pub(crate) fn glimmer_attention_tree(
         partial.numel() >= rows * 32 * ATTN_SPLIT_MAX_CHUNKS * 130,
         "Glimmer tree split scratch too small"
     );
-    if window == 0 && ctx.matrix_units() && ctx.max_workgroup_invocations() >= 256 {
+    if window == 0
+        && out.dtype() == DType::F32
+        && ctx.matrix_units()
+        && ctx.max_workgroup_invocations() >= 256
+        && glimmer_gqa16_enabled()
+    {
         ensure!(
             q_pack.numel() >= rows * GLIMMER_TREE_Q_PACK_U32_PER_ROW,
             "Glimmer tree q_pack scratch too small"
@@ -3212,10 +3218,22 @@ pub(crate) fn glimmer_attention_tree(
             chunks,
         )
     } else {
-        let max_span =
-            if window == 0 { pos + rows } else { (pos + rows).min(window + rows) }
-                .max(1);
-        let (chunks, chunk_keys) = split_grid(max_span, 8 * rows);
+        let base_keys =
+            if window != 0 { (pos + rows).min(window) } else { pos + rows }.max(1);
+        let (base_chunks, mut chunk_keys) = split_grid(base_keys, 8 * rows);
+        let max_span = if window == 0 {
+            pos + rows
+        } else {
+            (pos + rows).min(window + rows - 1)
+        }
+        .max(1);
+        let chunks = if max_span.div_ceil(chunk_keys) <= ATTN_SPLIT_MAX_CHUNKS {
+            max_span.div_ceil(chunk_keys).max(base_chunks)
+        } else {
+            let (c, ck) = split_grid(max_span, 8 * rows);
+            chunk_keys = ck;
+            c
+        };
         let p_split = ctx.pipeline("glimmer_attn_split_tree", "", MslVersion::V3_1)?;
         pass.dispatch_at(
             &p_split,

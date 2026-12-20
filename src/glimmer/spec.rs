@@ -46,6 +46,8 @@ pub(super) struct Verification {
     step: usize,
     queued: usize,
     tree_accepted: Option<usize>,
+    #[cfg(target_os = "linux")]
+    resume_tree: bool,
 }
 
 impl Speculation for Glimmer {
@@ -106,7 +108,30 @@ impl Speculation for Glimmer {
             return Ok(vec![]);
         }
         ensure!((first as usize) < VOCAB, "invalid Glimmer anchor");
-        #[cfg(target_os = "linux")]
+        self.encode_assistant(ctx, s, sc, n, params, Some(first), 0)?
+            .commit()?
+            .wait()?;
+        self.collect_assistant(sc, n)
+    }
+    #[cfg(target_os = "linux")]
+    fn draft_initial_tree(
+        &self,
+        ctx: &MetalContext,
+        s: &mut State,
+        sc: &mut Scratch,
+        first: u32,
+        drafts: usize,
+        params: &SamplingParams,
+        step: usize,
+    ) -> Result<Vec<u32>> {
+        sc.sampling.staged.clear();
+        sc.tree.host = None;
+        let n =
+            drafts.min(self.max_drafts()).min(self.context.saturating_sub(s.pos + 1));
+        if n == 0 {
+            return Ok(vec![]);
+        }
+        ensure!((first as usize) < VOCAB, "invalid Glimmer anchor");
         if self.tree_spec_active(ctx, params) {
             let room = self.context.saturating_sub(s.pos + 1);
             let tp = self.tree_budget().params_for(s.pos, room, self.max_drafts());
@@ -128,10 +153,7 @@ impl Speculation for Glimmer {
                 return self.collect_tree(sc);
             }
         }
-        self.encode_assistant(ctx, s, sc, n, params, Some(first), 0)?
-            .commit()?
-            .wait()?;
-        self.collect_assistant(sc, n)
+        self.draft_initial(ctx, s, sc, first, drafts, params, step)
     }
     #[cfg(target_os = "linux")]
     fn verify_tree<'a>(
@@ -218,6 +240,7 @@ impl Speculation for Glimmer {
             step,
             queued,
             tree_accepted: Some(confirmed),
+            resume_tree: false,
         });
         s.pos = new_pos;
         Ok(Some((accept.into_outcome(m), done)))
@@ -249,6 +272,10 @@ impl Speculation for Glimmer {
         let use_spec =
             use_spec_sampling(samples(params), drafts, &[], &sc.sampling.staged);
         sc.sampling.staged.clear();
+        #[cfg(target_os = "linux")]
+        let resume_tree = sc.tree.host.take().is_some();
+        #[cfg(not(target_os = "linux"))]
+        let resume_tree = false;
         let p = ctx.begin_concurrent()?;
         p.set_short();
         self.forward(ctx, &p, s, sc, &sc.tokens, rows, rows)?;
@@ -268,6 +295,7 @@ impl Speculation for Glimmer {
         // At a context or attention split boundary the accepted length
         // changes the legal block size or reduction order. Use the host there.
         let queued = if self.queue_draft
+            && !resume_tree
             && n > 0
             && s.pos + rows + n < self.context
             && crate::dflash2::attention_chunks(s.pos + 1)
@@ -301,6 +329,8 @@ impl Speculation for Glimmer {
             params: *params,
             step,
             tree_accepted: None,
+            #[cfg(target_os = "linux")]
+            resume_tree,
         });
         s.pos += rows;
         Ok((draws, done))
@@ -333,7 +363,19 @@ impl Speculation for Glimmer {
             if accepted == expected_acc && v.queued > 0 {
                 return self.collect_tree(sc);
             }
-            return self.draft_initial(
+            return self.draft_initial_tree(
+                ctx,
+                s,
+                sc,
+                v.draws[accepted],
+                v.next,
+                &v.params,
+                v.step + kept,
+            );
+        }
+        #[cfg(target_os = "linux")]
+        if v.resume_tree {
+            return self.draft_initial_tree(
                 ctx,
                 s,
                 sc,
@@ -565,6 +607,10 @@ impl Glimmer {
         sc: &mut Scratch,
         requests: &mut [crate::engine::DraftRequest<'_, State>],
     ) -> Result<Option<Vec<Vec<u32>>>> {
+        #[cfg(target_os = "linux")]
+        {
+            sc.tree.host = None;
+        }
         if !Self::batch_dflash2_enabled() || requests.len() < 2 {
             return Ok(None);
         }

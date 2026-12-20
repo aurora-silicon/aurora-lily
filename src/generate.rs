@@ -467,7 +467,7 @@ fn speculate_checkpointed<M: LanguageModel>(
         let proposals_self_gated = model.self_gating_drafts(state, max_k);
         let init_k = if proposals_self_gated { max_k } else { adaptive.depth() };
         let init_k = init_k.min(budget.allowance(tokens.len()));
-        let mtp_init = model.draft_initial(
+        let mtp_init = model.draft_initial_tree(
             ctx,
             state,
             scratch,
@@ -620,7 +620,7 @@ fn speculate_checkpointed<M: LanguageModel>(
             proposals_self_gated = model.self_gating_drafts(state, max_k);
             let k = if proposals_self_gated { max_k } else { adaptive.depth() };
             let k = k.min(budget.allowance(tokens.len()));
-            let mtp = model.draft_initial(
+            let mtp = model.draft_initial_tree(
                 ctx,
                 state,
                 scratch,
@@ -709,7 +709,7 @@ fn speculate_checkpointed<M: LanguageModel>(
                 }
                 // A checkpoint, or the end of a copy streak with drafting
                 // skipped, starts a fresh chain under the updated drafter.
-                let fresh = model.draft_initial(
+                let fresh = model.draft_initial_tree(
                     ctx,
                     state,
                     scratch,

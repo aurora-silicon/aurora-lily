@@ -1559,6 +1559,25 @@ pub trait Speculation: ModelState {
         anyhow::bail!("this model has no draft head")
     }
 
+    /// Initial proposals for solo speculation loops that also call
+    /// [`Self::verify_tree`]. Models with tree speculation may stage a draft
+    /// tree here and return its primary chain (or `Ok(vec![])` when
+    /// `drafts == 0`); models without tree speculation inherit
+    /// [`Self::draft_initial`].
+    #[allow(clippy::too_many_arguments)]
+    fn draft_initial_tree(
+        &self,
+        ctx: &MetalContext,
+        state: &mut Self::State,
+        scratch: &mut Self::Scratch,
+        first: u32,
+        drafts: usize,
+        params: &SamplingParams,
+        step0: usize,
+    ) -> Result<Vec<u32>> {
+        self.draft_initial(ctx, state, scratch, first, drafts, params, step0)
+    }
+
     /// Feeds `pending` and `drafts` in one batched pass and draws one token
     /// per row (draw `step0 + row` of the request), waiting for the GPU. The
     /// state is then mid-step: it has fed every row, and must be completed
