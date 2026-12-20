@@ -859,14 +859,41 @@ pub(crate) struct PrefillMoeIo<'a> {
     pub hc_inject: Option<qwen_gguf::HcInjectTarget<'a>>,
 }
 
+/// Whether chunked `moe_smallm_q4` execution is enabled for `m = 9..=16` on
+/// Linux (`LILY_MOE_SMALLM_M16`, default on).
+#[cfg(target_os = "linux")]
+fn moe_smallm_m16_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("LILY_MOE_SMALLM_M16") {
+        Err(std::env::VarError::NotPresent) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" => true,
+            "0" | "off" | "false" => false,
+            other => {
+                eprintln!(
+                    "warning: unknown LILY_MOE_SMALLM_M16={other:?}; disabling chunked small-m path"
+                );
+                false
+            }
+        },
+        Err(std::env::VarError::NotUnicode(v)) => {
+            eprintln!(
+                "warning: non-UTF-8 LILY_MOE_SMALLM_M16={v:?}; disabling chunked small-m path"
+            );
+            false
+        }
+    })
+}
+
 /// The prefill MoE FFN, GPU-resident end to end: router GEMM → per-row
 /// softmax/top-k → then either (grouped route, m > 8) counting sort
 /// (histogram, serial scans, atomic scatter) → GPU-built block map
 /// (sentinel-padded to a readback-free capacity bound) → grouped expert GEMMs
-/// → per-row combine with the gated shared-expert add, or (small-m route, m <= 8)
-/// the two fused small-batch expert kernels (gate + up + SwiGLU over the
-/// union of the routed experts; down + combine + shared add per row), the
-/// batched shape of the decode gathers. No host round-trip and no per-layer
+/// → per-row combine with the gated shared-expert add, or (small-m route, m <= 8,
+/// and chunked slices of <= 8 rows on Linux for m = 9..=16 when
+/// `LILY_MOE_SMALLM_M16` is enabled) the two fused small-batch expert kernels
+/// (gate + up + SwiGLU; down + combine + shared add per row), the batched
+/// shape of the decode gathers. No host round-trip and no per-layer
 /// allocations, so the whole chunk stays in one command buffer.
 /// Returns `true` when `io.hc_inject` was fused directly into `hyper`.
 pub(crate) fn prefill_moe(
@@ -1009,7 +1036,59 @@ pub(crate) fn prefill_moe(
     project_mat(ctx, pass, io.mlp_act, &shared.down_proj, &ms.shared_out, io.dequant)?;
 
     let tile = match ms.route {
-        quant::MoeRoute::Grouped(tile) => tile,
+        quant::MoeRoute::Grouped(tile) => {
+            #[cfg(target_os = "linux")]
+            if moe_smallm_m16_enabled()
+                && let (Ok(gate_w), Ok(up_w), Ok(down_w)) = (
+                    moe_w.expert_gate.affine(),
+                    moe_w.expert_up.affine(),
+                    moe_w.expert_down.affine(),
+                )
+                && moe::moe_smallm_chunked_supported(
+                    gate_w, up_w, down_w, h, inter, m, top_k,
+                )
+            {
+                // Encode all chunks' gate+up before the single barrier so the
+                // disjoint slices of `ms.ea` run concurrently in one level,
+                // then all chunks' down+combine+shared-add into disjoint
+                // slices of `io.out` (4 dispatches + 1 barrier vs Grouped's
+                // 10 dispatches + 6 barriers). Chunk 0 has size
+                // MOE_SMALLM_MAX_M = 8, outside hc_inject's 2..=4 range, so
+                // never partially fuse hc_inject: return Ok(false) so the
+                // caller runs one hc_inject_bf16 over all m rows.
+                let mut off = 0;
+                while off < m {
+                    let chunk = (m - off).min(moe::MOE_SMALLM_MAX_M);
+                    let x_c = io.x.view(off * h, &[chunk, h])?;
+                    let slots_c = slots.view(off * top_k, &[chunk, top_k])?;
+                    let ea_c =
+                        ms.ea.view(off * top_k * inter, &[chunk * top_k, inter])?;
+                    moe::moe_smallm_gate_up(
+                        ctx, pass, gate_w, up_w, inter, &x_c, &slots_c, &ea_c, top_k,
+                    )?;
+                    off += chunk;
+                }
+                pass.level_barrier(&[&ms.ea, &ms.shared_out])?;
+                let mut off = 0;
+                while off < m {
+                    let chunk = (m - off).min(moe::MOE_SMALLM_MAX_M);
+                    let ea_c =
+                        ms.ea.view(off * top_k * inter, &[chunk * top_k, inter])?;
+                    let slots_c = slots.view(off * top_k, &[chunk, top_k])?;
+                    let scores_c = ms.scores.view(off * top_k, &[chunk, top_k])?;
+                    let sh_out_c = ms.shared_out.view(off * h, &[chunk, h])?;
+                    let sh_gate_c = ms.shared_gate.view(off, &[chunk])?;
+                    let out_c = io.out.view(off * h, &[chunk, h])?;
+                    moe::moe_smallm_down_combine(
+                        ctx, pass, down_w, h, &ea_c, &slots_c, &scores_c, &sh_out_c,
+                        &sh_gate_c, &out_c, top_k,
+                    )?;
+                    off += chunk;
+                }
+                return Ok(false);
+            }
+            tile
+        }
         quant::MoeRoute::SmallmGemv => {
             ensure!(
                 moe_w.expert_gate.affine()?.bits == 4

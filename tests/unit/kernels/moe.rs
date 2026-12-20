@@ -2337,3 +2337,541 @@ fn large_stack_rows_match_the_reference_chain() {
     assert_eq!(bits_of(&ea), bits_of(&sc.ea));
     assert_eq!(bits_of(&out), bits_of(&want));
 }
+#[cfg(target_os = "linux")]
+struct GroupedBenchScratch {
+    counts: Tensor,
+    cursors: Tensor,
+    offsets: Tensor,
+    tile_offsets: Tensor,
+    ids_sorted: Tensor,
+    slot_of: Tensor,
+    blocks_gu: Tensor,
+    blocks_dn: Tensor,
+    gx: Tensor,
+    eg: Tensor,
+    eu: Tensor,
+    ea: Tensor,
+    ed: Tensor,
+    tile_capacity: usize,
+    tile: crate::kernels::quant::MoeTile,
+}
+
+#[cfg(target_os = "linux")]
+impl GroupedBenchScratch {
+    fn new(
+        ctx: &MetalContext,
+        e: usize,
+        m: usize,
+        top_k: usize,
+        inter: usize,
+        h: usize,
+    ) -> Self {
+        let tile = crate::kernels::quant::MoeTile::T32Sg4;
+        let s_total = m * top_k;
+        let cap = s_total.div_ceil(tile.rows()) + e.min(s_total);
+        Self {
+            counts: Tensor::zeros(ctx, &[e], DType::U32).expect("counts"),
+            cursors: Tensor::zeros(ctx, &[e], DType::U32).expect("cursors"),
+            offsets: Tensor::zeros(ctx, &[e + 1], DType::U32).expect("offsets"),
+            tile_offsets: Tensor::zeros(ctx, &[e + 1], DType::U32)
+                .expect("tile_offsets"),
+            ids_sorted: Tensor::zeros(ctx, &[s_total], DType::U32).expect("ids_sorted"),
+            slot_of: Tensor::zeros(ctx, &[m, top_k], DType::U32).expect("slot_of"),
+            blocks_gu: Tensor::zeros(ctx, &[cap * (inter / 64) * 4], DType::U32)
+                .expect("blocks_gu"),
+            blocks_dn: Tensor::zeros(ctx, &[cap * (h / 64) * 4], DType::U32)
+                .expect("blocks_dn"),
+            gx: Tensor::zeros(ctx, &[s_total, h], DType::BF16).expect("gx"),
+            eg: Tensor::zeros(ctx, &[s_total, inter], DType::BF16).expect("eg"),
+            eu: Tensor::zeros(ctx, &[s_total, inter], DType::BF16).expect("eu"),
+            ea: Tensor::zeros(ctx, &[s_total, inter], DType::BF16).expect("ea"),
+            ed: Tensor::zeros(ctx, &[s_total, h], DType::BF16).expect("ed"),
+            tile_capacity: cap,
+            tile,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn encode_grouped_t32sg4(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    (gate, up, down): (&QuantWeights, &QuantWeights, &QuantWeights),
+    e: usize,
+    inter: usize,
+    h: usize,
+    top_k: usize,
+    inp: &SmallmInputs,
+    sc: &GroupedBenchScratch,
+    out: &Tensor,
+) -> Result<()> {
+    fill_zero_u32(ctx, pass, &sc.counts)?;
+    fill_zero_u32(ctx, pass, &sc.cursors)?;
+    pass.level_barrier(&[&sc.counts, &sc.cursors])?;
+    moe_sort_slots(
+        ctx,
+        pass,
+        &MoeSortBuffers {
+            indices: &inp.indices,
+            counts: &sc.counts,
+            cursors: &sc.cursors,
+            offsets: &sc.offsets,
+            tile_offsets: &sc.tile_offsets,
+            ids_sorted: &sc.ids_sorted,
+            slot_of: &sc.slot_of,
+        },
+        e,
+        top_k,
+        sc.tile.rows(),
+    )?;
+    pass.level_barrier(&[&sc.ids_sorted, &sc.offsets, &sc.tile_offsets, &sc.slot_of])?;
+    crate::kernels::elementwise::gather_rows_bf16(
+        ctx,
+        pass,
+        &inp.x,
+        &sc.ids_sorted,
+        &sc.gx,
+    )?;
+    moe_build_blocks(
+        ctx,
+        pass,
+        &sc.offsets,
+        &sc.tile_offsets,
+        &sc.blocks_gu,
+        None,
+        e,
+        inter,
+        sc.tile.rows(),
+    )?;
+    moe_build_blocks(
+        ctx,
+        pass,
+        &sc.offsets,
+        &sc.tile_offsets,
+        &sc.blocks_dn,
+        None,
+        e,
+        h,
+        sc.tile.rows(),
+    )?;
+    pass.level_barrier(&[&sc.gx, &sc.blocks_gu, &sc.blocks_dn])?;
+    let nb_gu = sc.tile_capacity * (inter / 64);
+    let nb_dn = sc.tile_capacity * (h / 64);
+    crate::kernels::quant::gemm_q4_grouped_nt(
+        ctx,
+        pass,
+        &sc.gx,
+        gate,
+        &sc.eg,
+        &sc.blocks_gu,
+        nb_gu,
+        sc.tile,
+    )?;
+    crate::kernels::quant::gemm_q4_grouped_nt(
+        ctx,
+        pass,
+        &sc.gx,
+        up,
+        &sc.eu,
+        &sc.blocks_gu,
+        nb_gu,
+        sc.tile,
+    )?;
+    pass.level_barrier(&[&sc.eg, &sc.eu])?;
+    silu_mul_bf16(ctx, pass, &sc.eg, &sc.eu, &sc.ea)?;
+    pass.level_barrier(&[&sc.ea])?;
+    crate::kernels::quant::gemm_q4_grouped_nt(
+        ctx,
+        pass,
+        &sc.ea,
+        down,
+        &sc.ed,
+        &sc.blocks_dn,
+        nb_dn,
+        sc.tile,
+    )?;
+    pass.level_barrier(&[&sc.ed])?;
+    moe_combine_rows_gate_add(
+        ctx,
+        pass,
+        &sc.ed,
+        &sc.slot_of,
+        &inp.scores,
+        &inp.shared_out,
+        &inp.shared_gate,
+        out,
+        top_k,
+    )?;
+    pass.level_barrier(&[out])
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn encode_chunked_smallm(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    (gate, up, down): (&QuantWeights, &QuantWeights, &QuantWeights),
+    inter: usize,
+    h: usize,
+    m: usize,
+    top_k: usize,
+    inp: &SmallmInputs,
+    ea: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    let mut off = 0;
+    while off < m {
+        let chunk = (m - off).min(MOE_SMALLM_MAX_M);
+        let x_c = inp.x.view(off * h, &[chunk, h])?;
+        let idx_c = inp.indices.view(off * top_k, &[chunk, top_k])?;
+        let ea_c = ea.view(off * top_k * inter, &[chunk * top_k, inter])?;
+        moe_smallm_gate_up(ctx, pass, gate, up, inter, &x_c, &idx_c, &ea_c, top_k)?;
+        off += chunk;
+    }
+    pass.level_barrier(&[ea])?;
+    let mut off = 0;
+    while off < m {
+        let chunk = (m - off).min(MOE_SMALLM_MAX_M);
+        let ea_c = ea.view(off * top_k * inter, &[chunk * top_k, inter])?;
+        let idx_c = inp.indices.view(off * top_k, &[chunk, top_k])?;
+        let scores_c = inp.scores.view(off * top_k, &[chunk, top_k])?;
+        let sh_out_c = inp.shared_out.view(off * h, &[chunk, h])?;
+        let sh_gate_c = inp.shared_gate.view(off, &[chunk])?;
+        let out_c = out.view(off * h, &[chunk, h])?;
+        moe_smallm_down_combine(
+            ctx, pass, down, h, &ea_c, &idx_c, &scores_c, &sh_out_c, &sh_gate_c,
+            &out_c, top_k,
+        )?;
+        off += chunk;
+    }
+    pass.level_barrier(&[out])
+}
+
+#[cfg(target_os = "linux")]
+fn overlap2x_routing(rng: &mut StdRng, m: usize, top_k: usize, e: usize) -> Vec<u32> {
+    let target_unique = (m * top_k).div_ceil(2).clamp(top_k, e);
+    let mut experts: Vec<u32> = (0..e as u32).collect();
+    for i in 0..target_unique {
+        let j = rng.gen_range(i..e);
+        experts.swap(i, j);
+    }
+    let experts = &experts[..target_unique];
+    let mut out = Vec::with_capacity(m * top_k);
+    for _ in 0..m {
+        let mut row: Vec<u32> = experts.to_vec();
+        for k in 0..top_k {
+            let j = rng.gen_range(k..target_unique);
+            row.swap(k, j);
+        }
+        out.extend(&row[..top_k]);
+    }
+    out
+}
+
+/// Chunked `moe_smallm_q4` execution (concurrent `gate_up` slices + one
+/// barrier + concurrent `down_combine` slices) for `m = 9..=16` matches
+/// single-row `m = 1` execution bit-for-bit and agrees with `Grouped(T32Sg4)`.
+#[cfg(target_os = "linux")]
+#[test]
+fn moe_smallm_chunked_m9_to_m16_matches_single_row_bitwise() {
+    let ctx = MetalContext::new().expect("context");
+    let mut rng = StdRng::seed_from_u64(0x51a1_0016);
+    let shapes =
+        [(16usize, 2560usize, 768usize, 64usize, 10usize), (16, 128, 128, 32, 4)];
+    for (e, h, inter, gs, top_k) in shapes {
+        let gate = random_q4_stack(&ctx, &mut rng, e * inter, h, gs);
+        let up = random_q4_stack(&ctx, &mut rng, e * inter, h, gs);
+        let down = random_q4_stack(&ctx, &mut rng, e * h, inter, gs);
+        let w3 = (&gate, &up, &down);
+
+        // Predicate boundary checks.
+        for m in 9..=16 {
+            assert!(moe_smallm_chunked_supported(
+                &gate, &up, &down, h, inter, m, top_k
+            ));
+        }
+        assert!(!moe_smallm_chunked_supported(&gate, &up, &down, h, inter, 8, top_k));
+        assert!(!moe_smallm_chunked_supported(&gate, &up, &down, h, inter, 17, top_k));
+        assert!(!moe_smallm_chunked_supported(&gate, &up, &down, h, inter, 12, 0));
+        assert!(!moe_smallm_chunked_supported(
+            &gate,
+            &up,
+            &down,
+            h,
+            inter,
+            12,
+            MAX_K + 1
+        ));
+        assert!(!moe_smallm_chunked_supported(
+            &gate,
+            &up,
+            &down,
+            h,
+            inter - 1,
+            12,
+            top_k
+        ));
+        assert!(!moe_smallm_chunked_supported(
+            &gate,
+            &up,
+            &down,
+            h - 1,
+            inter,
+            12,
+            top_k
+        ));
+        let mut bad_bits = gate.clone();
+        bad_bits.bits = 8;
+        assert!(!moe_smallm_chunked_supported(
+            &bad_bits, &up, &down, h, inter, 12, top_k
+        ));
+
+        // Bit-exact row invariance vs m=1 for m = 9, 12, 15, 16.
+        for m in [9usize, 12, 15, 16] {
+            let inp = smallm_inputs(&ctx, &mut rng, e, h, h, m, top_k, "random");
+            let s = m * top_k;
+            let ea_chunked =
+                Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea chunked");
+            let out_chunked =
+                Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out chunked");
+            let ea_single =
+                Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea single");
+            let out_single =
+                Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out single");
+
+            let pass = ctx.begin_concurrent().expect("pass");
+            encode_chunked_smallm(
+                &ctx,
+                &pass,
+                w3,
+                inter,
+                h,
+                m,
+                top_k,
+                &inp,
+                &ea_chunked,
+                &out_chunked,
+            )
+            .expect("chunked smallm");
+            for r in 0..m {
+                let x_r = inp.x.view(r * h, &[1, h]).expect("x_r");
+                let idx_r = inp.indices.view(r * top_k, &[1, top_k]).expect("idx_r");
+                let sc_r = inp.scores.view(r * top_k, &[1, top_k]).expect("sc_r");
+                let sh_o_r = inp.shared_out.view(r * h, &[1, h]).expect("sh_o_r");
+                let sh_g_r = inp.shared_gate.view(r, &[1]).expect("sh_g_r");
+                let ea_r =
+                    ea_single.view(r * top_k * inter, &[top_k, inter]).expect("ea_r");
+                let out_r = out_single.view(r * h, &[1, h]).expect("out_r");
+                moe_smallm_gate_up(
+                    &ctx, &pass, &gate, &up, inter, &x_r, &idx_r, &ea_r, top_k,
+                )
+                .expect("single gate_up");
+                pass.level_barrier(&[&ea_r]).expect("barrier");
+                moe_smallm_down_combine(
+                    &ctx, &pass, &down, h, &ea_r, &idx_r, &sc_r, &sh_o_r, &sh_g_r,
+                    &out_r, top_k,
+                )
+                .expect("single down");
+                pass.level_barrier(&[&out_r]).expect("barrier");
+            }
+            pass.commit_wait().expect("commit");
+            assert_eq!(
+                ea_chunked.contents(),
+                ea_single.contents(),
+                "ea mismatch at h={h} inter={inter} gs={gs} top_k={top_k} m={m}"
+            );
+            assert_eq!(
+                out_chunked.contents(),
+                out_single.contents(),
+                "out mismatch at h={h} inter={inter} gs={gs} top_k={top_k} m={m}"
+            );
+        }
+
+        // Cross-check every m in 9..=16 against Grouped(T32Sg4).
+        for m in 9..=16 {
+            let inp = smallm_inputs(&ctx, &mut rng, e, h, h, m, top_k, "random");
+            let s = m * top_k;
+            let ea_chunked =
+                Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea chunked");
+            let out_chunked =
+                Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out chunked");
+            let out_grouped =
+                Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out grouped");
+            let gsc = GroupedBenchScratch::new(&ctx, e, m, top_k, inter, h);
+
+            let pass = ctx.begin_concurrent().expect("pass");
+            encode_chunked_smallm(
+                &ctx,
+                &pass,
+                w3,
+                inter,
+                h,
+                m,
+                top_k,
+                &inp,
+                &ea_chunked,
+                &out_chunked,
+            )
+            .expect("chunked smallm");
+            encode_grouped_t32sg4(
+                &ctx,
+                &pass,
+                w3,
+                e,
+                inter,
+                h,
+                top_k,
+                &inp,
+                &gsc,
+                &out_grouped,
+            )
+            .expect("grouped");
+            pass.commit_wait().expect("commit");
+            cpu_ref::assert_close(
+                &out_chunked.to_f32().expect("chunked f32"),
+                &out_grouped.to_f32().expect("grouped f32"),
+                5e-2,
+                5e-2,
+            );
+        }
+    }
+}
+
+/// Interleaved ABBA microbenchmark comparing `Grouped(T32Sg4)` against chunked
+/// `moe_smallm_q4` (concurrent gate_up + 1 barrier + concurrent down_combine)
+/// on `E = 512, H = 2560, inter = 768, GS = 64, top_k = 10` (~2x overlap
+/// routing) at `m = 9, 10, 12, 14, 16`. Run with `--ignored --nocapture`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn moe_smallm_chunked_m9_to_m16_timing() {
+    let ctx = MetalContext::new().expect("context");
+    let mut rng = StdRng::seed_from_u64(0x51a1_2026);
+    let (e, h, inter, gs, top_k) = (512usize, 2560usize, 768usize, 64usize, 10usize);
+    let gate = random_q4_stack(&ctx, &mut rng, e * inter, h, gs);
+    let up = random_q4_stack(&ctx, &mut rng, e * inter, h, gs);
+    let down = random_q4_stack(&ctx, &mut rng, e * h, inter, gs);
+    let w3 = (&gate, &up, &down);
+    let rounds = std::env::var("LILY_MOE_BENCH_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5usize);
+    let iters = std::env::var("LILY_MOE_BENCH_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32usize);
+    let routings = 16usize;
+
+    for m in [9usize, 10, 12, 14, 16] {
+        let s = m * top_k;
+        let inputs: Vec<SmallmInputs> = (0..routings)
+            .map(|_| {
+                let routing = overlap2x_routing(&mut rng, m, top_k, e);
+                SmallmInputs {
+                    x: Tensor::from_f32_as_bf16(
+                        &ctx,
+                        &random_vec(&mut rng, m * h, -1.0, 1.0),
+                        &[m, h],
+                    )
+                    .expect("x"),
+                    indices: Tensor::from_bytes(
+                        &ctx,
+                        bytemuck::cast_slice(&routing),
+                        &[m, top_k],
+                        DType::U32,
+                    )
+                    .expect("indices"),
+                    scores: Tensor::from_f32(
+                        &ctx,
+                        &random_vec(&mut rng, s, 0.0, 1.0),
+                        &[m, top_k],
+                    )
+                    .expect("scores"),
+                    shared_out: Tensor::from_f32_as_bf16(
+                        &ctx,
+                        &random_vec(&mut rng, m * h, -2.0, 2.0),
+                        &[m, h],
+                    )
+                    .expect("shared_out"),
+                    shared_gate: Tensor::from_f32_as_bf16(
+                        &ctx,
+                        &random_vec(&mut rng, m, -3.0, 3.0),
+                        &[m],
+                    )
+                    .expect("shared_gate"),
+                }
+            })
+            .collect();
+        let ea = Tensor::zeros(&ctx, &[s, inter], DType::BF16).expect("ea");
+        let out = Tensor::zeros(&ctx, &[m, h], DType::BF16).expect("out");
+        let gsc = GroupedBenchScratch::new(&ctx, e, m, top_k, inter, h);
+
+        let run_grouped = |n: usize| {
+            let pass = ctx.begin_concurrent().expect("pass");
+            for i in 0..n {
+                encode_grouped_t32sg4(
+                    &ctx,
+                    &pass,
+                    w3,
+                    e,
+                    inter,
+                    h,
+                    top_k,
+                    &inputs[i % routings],
+                    &gsc,
+                    &out,
+                )
+                .unwrap();
+            }
+            let t0 = std::time::Instant::now();
+            pass.commit_wait().expect("commit");
+            t0.elapsed().as_secs_f64() * 1e6 / n as f64
+        };
+        let run_smallm = |n: usize| {
+            let pass = ctx.begin_concurrent().expect("pass");
+            for i in 0..n {
+                encode_chunked_smallm(
+                    &ctx,
+                    &pass,
+                    w3,
+                    inter,
+                    h,
+                    m,
+                    top_k,
+                    &inputs[i % routings],
+                    &ea,
+                    &out,
+                )
+                .unwrap();
+            }
+            let t0 = std::time::Instant::now();
+            pass.commit_wait().expect("commit");
+            t0.elapsed().as_secs_f64() * 1e6 / n as f64
+        };
+
+        // Warmup both paths once.
+        let _ = run_grouped(4);
+        let _ = run_smallm(4);
+
+        let mut grouped_samples = Vec::with_capacity(rounds * 2);
+        let mut smallm_samples = Vec::with_capacity(rounds * 2);
+        for _ in 0..rounds {
+            // ABBA order.
+            grouped_samples.push(run_grouped(iters));
+            smallm_samples.push(run_smallm(iters));
+            smallm_samples.push(run_smallm(iters));
+            grouped_samples.push(run_grouped(iters));
+        }
+        grouped_samples.sort_by(f64::total_cmp);
+        smallm_samples.sort_by(f64::total_cmp);
+        let g_med = grouped_samples[grouped_samples.len() / 2];
+        let s_med = smallm_samples[smallm_samples.len() / 2];
+        let g_min = grouped_samples[0];
+        let s_min = smallm_samples[0];
+        let speedup = (g_med / s_med - 1.0) * 100.0;
+        eprintln!(
+            "m={m:2}: grouped med {g_med:6.1} (min {g_min:6.1}) us | chunked smallm med {s_med:6.1} (min {s_min:6.1}) us | {speedup:+.1}%"
+        );
+    }
+}

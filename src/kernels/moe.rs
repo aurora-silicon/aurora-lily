@@ -305,6 +305,77 @@ pub fn moe_gather_gemv_gate_up_named(
 /// union expert in registers.
 pub const MOE_SMALLM_MAX_M: usize = 8;
 
+/// Largest chunk row count routed through chunked [`moe_smallm_gate_up`] +
+/// [`moe_smallm_down_combine`] on Linux when `LILY_MOE_SMALLM_M16` is enabled.
+#[cfg(target_os = "linux")]
+pub const MOE_SMALLM_M16_MAX_M: usize = 16;
+
+/// Whether `gate`, `up`, `down`, and the layer shapes satisfy every
+/// precondition of chunked [`moe_smallm_gate_up`] and
+/// [`moe_smallm_down_combine`] on Linux (`m` in `9..=16`, sliced into chunks
+/// of at most [`MOE_SMALLM_MAX_M`]).
+#[cfg(target_os = "linux")]
+pub fn moe_smallm_chunked_supported(
+    gate: &QuantWeights,
+    up: &QuantWeights,
+    down: &QuantWeights,
+    h: usize,
+    inter: usize,
+    m: usize,
+    top_k: usize,
+) -> bool {
+    if !(MOE_SMALLM_MAX_M + 1..=MOE_SMALLM_M16_MAX_M).contains(&m)
+        || h == 0
+        || inter == 0
+        || top_k == 0
+        || top_k > MAX_K
+        || MOE_SMALLM_MAX_M * top_k > MOE_SMALLM_MAX_S
+    {
+        return false;
+    }
+    if gate.bits != 4 || up.bits != 4 || down.bits != 4 {
+        return false;
+    }
+    if gate.group_size == 0 || down.group_size == 0 {
+        return false;
+    }
+    if (up.out_features(), up.in_features(), up.group_size, up.bits)
+        != (gate.out_features(), gate.in_features(), gate.group_size, gate.bits)
+    {
+        return false;
+    }
+    if gate.in_features() != h || down.in_features() != inter {
+        return false;
+    }
+    if !gate.out_features().is_multiple_of(inter)
+        || !down.out_features().is_multiple_of(h)
+    {
+        return false;
+    }
+    if !h.is_multiple_of(gate.group_size)
+        || !gate.group_size.is_multiple_of(32)
+        || !inter.is_multiple_of(down.group_size)
+        || !down.group_size.is_multiple_of(32)
+    {
+        return false;
+    }
+    // View offsets for BF16 slices are off * h * 2, off * top_k * inter * 2,
+    // and off * 2 (off is a multiple of MOE_SMALLM_MAX_M = 8, so off * 2 is
+    // 16-aligned); even h and inter guarantee 4-byte alignment for every slice.
+    let gate_r4 = if h > 512 { 1 } else { 8 };
+    let down_r4 = if inter <= 512 {
+        8
+    } else if inter <= 1024 {
+        1
+    } else {
+        4
+    };
+    inter.is_multiple_of(2 * gate_r4)
+        && h.is_multiple_of(2 * down_r4)
+        && h.is_multiple_of(2)
+        && inter.is_multiple_of(2)
+}
+
 /// Pair-list capacity compiled into moe.metal.
 const MOE_SMALLM_MAX_S: usize = 256;
 
