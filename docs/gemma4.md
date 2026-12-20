@@ -72,7 +72,10 @@ lily --model ~/models/gemma-4-26B-A4B-it-UD-Q5_K_M.gguf --memory-limit-gb 22 \
 ```
 
 Run with `hk_host_memory_read_only=true hk_host_memory_import_read_only=true`:
-the weights are mapped read-only from the page cache.
+the weights are mapped read-only from the page cache. On Linux Vulkan without
+G16 kernels (`!ctx.g16()`), `LILY_GEMMA4_MOE_GU_IQ2_R` selects the output rows
+per subgroup (`1`, `2`, or `4`; default `2`) for the bit-exact IQ2_XXS routed
+expert gate/up kernel.
 
 - `--memory-limit-gb` (GiB): when omitted on 16–32 GB machines, lily derives
   an automatic memory limit from physical RAM, live `MemAvailable`, Vulkan

@@ -1,9 +1,9 @@
-//! Gemma 4 kernels (`vulkan/gemma4.comp`): the embedding, per-head norms
-//! with RoPE and the K/V store, attention over f16 caches (a ring for the
-//! sliding-window layers), GeGLU, the softmax router, routed experts with
-//! the fused gate/up tensor, the norm chains around the sublayers and the
-//! final logit softcap. Projections use the GGUF GEMV and GEMM of
-//! [`crate::kernels::glm53`].
+//! Gemma 4 kernels (`vulkan/gemma4.comp`, `vulkan/gemma4_moe_fast.comp`): the
+//! embedding, per-head norms with RoPE and the K/V store, attention over f16
+//! caches (a ring for the sliding-window layers), GeGLU, the softmax router,
+//! routed experts with the fused gate/up tensor, the norm chains around the
+//! sublayers and the final logit softcap. Projections use the GGUF GEMV and
+//! GEMM of [`crate::kernels::glm53`].
 
 use anyhow::{Result, ensure};
 
@@ -796,12 +796,43 @@ pub fn moe_down(
     )
 }
 
-/// [`moe_gate_up`] for IQ2_XXS experts over `xh`, the input as f16 in the
-/// IQ2_XXS dot's pairing (`deepseek4::x_f16_iq2`'s layout), half the
-/// activation bytes a task; it also writes `mid_h`, mid as f16 in
-/// [`moe_down_xh`]'s pairing.
+/// Output rows per subgroup for Linux `gemma4_moe_gate_up_iq2_xxs_xh`
+/// (`LILY_GEMMA4_MOE_GU_IQ2_R`: `1`, `2`, or `4`; default `2`).
+///
+/// Measured bit-exact against `r1` across M5 Max, M4, and M1 (2026-12-20):
+/// `r2` wins `1.04x-1.09x` on M5 Max (`Gemma-4-26B-A4B-IQ2_M d=7`: `186.0 ->
+/// 188.8 tok/s`, `+1.5%`, identical digest), `1.69x-1.90x` on M4, and
+/// `1.12x-1.16x` on M1.
+#[cfg(target_os = "linux")]
+fn moe_gu_iq2_r() -> usize {
+    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *R.get_or_init(|| match std::env::var("LILY_GEMMA4_MOE_GU_IQ2_R").ok().as_deref() {
+        None | Some("") | Some("2") => 2,
+        Some("4") => 4,
+        Some("1") => 1,
+        Some(other) => {
+            eprintln!(
+                "LILY_GEMMA4_MOE_GU_IQ2_R={other}: unknown value (expected 1, 2, or 4), using 1"
+            );
+            1
+        }
+    })
+}
+
+/// Maps the rows-per-subgroup factor to the corresponding Vulkan kernel name
+/// and effective row stride (always `1` on macOS).
+fn moe_gu_iq2_xh_kernel(r: usize) -> (&'static str, usize) {
+    match r {
+        #[cfg(target_os = "linux")]
+        2 => ("gemma4_moe_gate_up_iq2_xxs_xh_r2", 2),
+        #[cfg(target_os = "linux")]
+        4 => ("gemma4_moe_gate_up_iq2_xxs_xh_r4", 4),
+        _ => ("gemma4_moe_gate_up_iq2_xxs_xh", 1),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn moe_gate_up_xh(
+fn moe_gate_up_xh_inner(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
     gate_up: &QWeight,
@@ -812,6 +843,7 @@ pub fn moe_gate_up_xh(
     mid_h: &Tensor,
     m: usize,
     used: usize,
+    r: usize,
 ) -> Result<()> {
     check_f32(&[mid])?;
     ensure!(
@@ -835,8 +867,8 @@ pub fn moe_gate_up_xh(
             && xh.numel() >= m * gate_up.cols,
         "expert sizes"
     );
-    let pipeline =
-        ctx.pipeline("gemma4_moe_gate_up_iq2_xxs_xh", SOURCE, MslVersion::V3_1)?;
+    let (name, r) = moe_gu_iq2_xh_kernel(r);
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[
@@ -853,10 +885,52 @@ pub fn moe_gate_up_xh(
             &u32_bytes(used),
         ],
         Grid::Threadgroups {
-            groups: (ff.div_ceil(8), m * used, 1),
+            groups: (ff.div_ceil(8 * r), m * used, 1),
             threadgroup: (256, 1, 1),
         },
     )
+}
+
+/// [`moe_gate_up`] for IQ2_XXS experts over `xh`, the input as f16 in the
+/// IQ2_XXS dot's pairing (`deepseek4::x_f16_iq2`'s layout), half the
+/// activation bytes a task; it also writes `mid_h`, mid as f16 in
+/// [`moe_down_xh`]'s pairing.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gate_up_xh(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate_up: &QWeight,
+    ff: usize,
+    xh: &Tensor,
+    sel: &Tensor,
+    mid: &Tensor,
+    mid_h: &Tensor,
+    m: usize,
+    used: usize,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let r = moe_gu_iq2_r();
+    #[cfg(not(target_os = "linux"))]
+    let r = 1usize;
+    moe_gate_up_xh_inner(ctx, pass, gate_up, ff, xh, sel, mid, mid_h, m, used, r)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn moe_gate_up_iq2_xxs_xh_with_r(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate_up: &QWeight,
+    ff: usize,
+    xh: &Tensor,
+    sel: &Tensor,
+    mid: &Tensor,
+    mid_h: &Tensor,
+    m: usize,
+    used: usize,
+    r: usize,
+) -> Result<()> {
+    moe_gate_up_xh_inner(ctx, pass, gate_up, ff, xh, sel, mid, mid_h, m, used, r)
 }
 
 /// [`moe_down`] for IQ4_NL experts over `mid_h`, mid as f16 in the IQ4_NL
