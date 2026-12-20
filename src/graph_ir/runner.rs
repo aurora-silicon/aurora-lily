@@ -406,6 +406,7 @@ pub(crate) struct LoadedGraph {
     pub(crate) max_nq: usize,
     pub(crate) max_hd: usize,
     pub(crate) max_dequant_elems: usize,
+    pub(crate) max_fused_out: usize,
 }
 
 /// Mutable per-engine execution workspace (reusable across sessions).
@@ -414,6 +415,9 @@ pub(crate) struct ExecScratch {
     split_partials: Tensor,
     split_stats: Tensor,
     dequant_scratch: Tensor,
+    fused_scratch: Tensor,
+    ids_buf: Tensor,
+    embed_host_buf: Vec<bf16>,
     final_norm_out: Tensor,
     acts: ActPool,
 }
@@ -440,6 +444,13 @@ impl ExecScratch {
                 &[graph.max_dequant_elems.max(1)],
                 DType::BF16,
             )?,
+            fused_scratch: Tensor::zeros(
+                ctx,
+                &[PREFILL_CHUNK, graph.max_fused_out.max(1)],
+                DType::BF16,
+            )?,
+            ids_buf: Tensor::zeros(ctx, &[PREFILL_CHUNK], DType::U32)?,
+            embed_host_buf: Vec::new(),
             final_norm_out: Tensor::zeros(ctx, &[1, h], DType::BF16)?,
             acts: ActPool::new(PREFILL_CHUNK),
         })
@@ -516,11 +527,10 @@ impl LoadedGraph {
                     }
                 }
             } else {
-                let t = loader.tensor(&format!("{embed_base}.weight"))?;
+                let t = loader.tensor_bf16(&format!("{embed_base}.weight"))?;
                 ensure!(
-                    t.dtype() == DType::BF16 && t.shape() == [vocab, h],
-                    "embed_tokens must be BF16 [{vocab}, {h}], got {:?} {:?}",
-                    t.dtype(),
+                    t.shape() == [vocab, h],
+                    "embed_tokens must have shape [{vocab}, {h}], got {:?}",
                     t.shape()
                 );
                 EmbedTable::Bf16(t)
@@ -540,6 +550,7 @@ impl LoadedGraph {
         let mut layer_to_kv: HashMap<usize, usize> = HashMap::new();
         let mut gdn_shapes = Vec::new();
         let mut max_dequant_elems = h * h;
+        let mut max_fused_out = 1usize;
         let mut max_nq = spec.dims.num_attention_heads;
         let mut max_hd = spec.dims.head_dim;
 
@@ -608,6 +619,7 @@ impl LoadedGraph {
                         let bases: Vec<&str> =
                             expanded.iter().map(String::as_str).collect();
                         let total_out: usize = outputs.iter().map(|(_, n)| *n).sum();
+                        max_fused_out = max_fused_out.max(total_out);
                         let w = load_linear_any(
                             ctx,
                             &loader,
@@ -1016,6 +1028,7 @@ impl LoadedGraph {
             max_nq,
             max_hd,
             max_dequant_elems,
+            max_fused_out,
         })
     }
 
@@ -1044,6 +1057,7 @@ impl LoadedGraph {
         let mut layer_to_kv: HashMap<usize, usize> = HashMap::new();
         let mut gdn_shapes = Vec::new();
         let max_dequant_elems = h * h;
+        let mut max_fused_out = 1usize;
         let mut max_nq = spec.dims.num_attention_heads;
         let mut max_hd = spec.dims.head_dim;
 
@@ -1101,6 +1115,7 @@ impl LoadedGraph {
                     }
                     GraphOp::FusedLinear { input, outputs, weights, in_features } => {
                         let total_out: usize = outputs.iter().map(|(_, n)| *n).sum();
+                        max_fused_out = max_fused_out.max(total_out);
                         let mut parts = Vec::with_capacity(weights.len());
                         for ((_, out_f), w) in outputs.iter().zip(weights.iter()) {
                             parts.push(load_gguf_qweight(
@@ -1494,12 +1509,12 @@ impl LoadedGraph {
             max_nq,
             max_hd,
             max_dequant_elems,
+            max_fused_out,
         })
     }
 
     /// Runs a single chunk (`1..=PREFILL_CHUNK` tokens) against caller-owned KV
-    /// caches and execution scratch. When `need_logits` is true, writes F32
-    /// logits (including optional `logit_softcap`) into `logits_buf`.
+    /// caches and execution scratch, committing and waiting before returning.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_chunk(
         &self,
@@ -1512,11 +1527,51 @@ impl LoadedGraph {
         tokens: &[u32],
         need_logits: bool,
     ) -> Result<()> {
+        let mut pass = None;
+        self.forward_chunk_pass(
+            ctx,
+            kv_caches,
+            gdn_states,
+            pos,
+            exec,
+            logits_buf,
+            tokens,
+            need_logits,
+            &mut pass,
+        )?;
+        flush_pass(&mut pass)
+    }
+
+    /// Encodes a single chunk (`1..=PREFILL_CHUNK` tokens) into one reusable
+    /// concurrent [`ComputePass`], only flushing to the host on ops that
+    /// require CPU fallback (e.g. traditional RoPE, softcap/sliding-window
+    /// attention, multi-token linear bias, `GdnBlock`, `MoeBlock`, or logit
+    /// scaling/softcap).
+    ///
+    /// On return, any still-open GPU work remains encoded in `pass` with a
+    /// trailing [`ComputePass::memory_barrier`] so callers (such as
+    /// [`crate::graph_ir::GraphModel`]) can append GPU sampling and commit the
+    /// entire step in a single command buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_chunk_pass<'a>(
+        &self,
+        ctx: &'a MetalContext,
+        kv_caches: &mut [AttentionState],
+        gdn_states: &mut [GdnState],
+        pos: &mut usize,
+        exec: &mut ExecScratch,
+        logits_buf: &Tensor,
+        tokens: &[u32],
+        need_logits: bool,
+        pass: &mut Option<ComputePass<'a>>,
+    ) -> Result<()> {
         let m = tokens.len();
         ensure!(
             m > 0 && m <= PREFILL_CHUNK,
             "chunk len {m} out of 1..={PREFILL_CHUNK}"
         );
+        // Ensure no prior GPU work touches scratch buffers before host writes.
+        flush_pass(pass)?;
         let base_pos = *pos;
         let h = self.spec.dims.hidden_size;
         exec.acts.clear_active();
@@ -1525,18 +1580,14 @@ impl LoadedGraph {
         let x_init = exec.acts.alloc_out(ctx, "x", h, m, &[])?;
         match &self.embed {
             EmbedTable::Bf16(table) => {
-                let ids = Tensor::from_bytes(
-                    ctx,
-                    bytemuck::cast_slice(tokens),
-                    &[m],
-                    DType::U32,
-                )?;
-                let pass = ctx.begin()?;
-                elementwise::gather_rows_bf16(ctx, &pass, table, &ids, &x_init)?;
-                pass.commit_wait()?;
+                let ids = exec.ids_buf.view(0, &[m])?;
+                ids.write_bytes(bytemuck::cast_slice(tokens))?;
+                let p = open_pass(ctx, pass)?;
+                elementwise::gather_rows_bf16(ctx, p, table, &ids, &x_init)?;
+                p.memory_barrier()?;
             }
             EmbedTable::Affine(qw) => {
-                let mut rows = vec![bf16::from_f32(0.0); m * h];
+                exec.embed_host_buf.resize(m * h, bf16::from_f32(0.0));
                 for (r, &tok) in tokens.iter().enumerate() {
                     ensure!(
                         (tok as usize) < qw.out_features(),
@@ -1546,13 +1597,14 @@ impl LoadedGraph {
                     dequant_affine_row_into(
                         qw,
                         tok as usize,
-                        &mut rows[r * h..(r + 1) * h],
+                        &mut exec.embed_host_buf[r * h..(r + 1) * h],
                     )?;
                 }
-                x_init.write_bytes(bytemuck::cast_slice(&rows))?;
+                x_init
+                    .write_bytes(bytemuck::cast_slice(&exec.embed_host_buf[..m * h]))?;
             }
             EmbedTable::Gguf(q) => {
-                let mut rows = vec![bf16::from_f32(0.0); m * h];
+                exec.embed_host_buf.resize(m * h, bf16::from_f32(0.0));
                 let mut row_f32 = vec![0.0f32; h];
                 for (r, &tok) in tokens.iter().enumerate() {
                     ensure!(
@@ -1563,11 +1615,14 @@ impl LoadedGraph {
                     let start = (tok as usize) * q.row_bytes;
                     let raw = &q.t.raw_bytes()[start..start + q.row_bytes];
                     gguf::dequantize(q.ty, raw, &mut row_f32)?;
-                    for c in 0..h {
-                        rows[r * h + c] = bf16::from_f32(row_f32[c]);
+                    for (dst, &src) in
+                        exec.embed_host_buf[r * h..(r + 1) * h].iter_mut().zip(&row_f32)
+                    {
+                        *dst = bf16::from_f32(src);
                     }
                 }
-                x_init.write_bytes(bytemuck::cast_slice(&rows))?;
+                x_init
+                    .write_bytes(bytemuck::cast_slice(&exec.embed_host_buf[..m * h]))?;
             }
         }
 
@@ -1580,47 +1635,52 @@ impl LoadedGraph {
                         let width = inp.shape()[1];
                         let out =
                             exec.acts.alloc_out(ctx, output, width, m, &[input])?;
-                        let pass = ctx.begin()?;
-                        norm::rmsnorm_bf16(
-                            ctx, &pass, &inp, weight, &out, *eps, *w_bias,
-                        )?;
-                        pass.commit_wait()?;
+                        let p = open_pass(ctx, pass)?;
+                        norm::rmsnorm_bf16(ctx, p, &inp, weight, &out, *eps, *w_bias)?;
+                        p.memory_barrier()?;
                     }
                     LoadedOp::Linear { input, output, weight, bias } => {
                         let inp = exec.acts.get(input, m)?;
                         let out_f = weight.out_features();
                         let out =
                             exec.acts.alloc_out(ctx, output, out_f, m, &[input])?;
-                        let pass = ctx.begin()?;
-                        dispatch_linear(
-                            ctx,
-                            &pass,
-                            weight,
-                            &inp,
-                            &out,
-                            m,
-                            &exec.dequant_scratch,
-                        )?;
-                        pass.commit_wait()?;
+                        if linear_uses_gpu(weight, m) {
+                            let p = open_pass(ctx, pass)?;
+                            dispatch_linear(
+                                ctx,
+                                p,
+                                weight,
+                                &inp,
+                                &out,
+                                m,
+                                &exec.dequant_scratch,
+                            )?;
+                            p.memory_barrier()?;
+                        } else {
+                            flush_pass(pass)?;
+                            dispatch_linear_host(weight, &inp, &out, m)?;
+                        }
                         if let Some(b) = bias {
-                            add_bias_host(&out, b, m, out_f)?;
+                            if m == 1 {
+                                let out2 = exec.acts.alloc_out(
+                                    ctx,
+                                    output,
+                                    out_f,
+                                    1,
+                                    &[output],
+                                )?;
+                                let p = open_pass(ctx, pass)?;
+                                elementwise::add_bf16(ctx, p, &out, b, &out2)?;
+                                p.memory_barrier()?;
+                            } else {
+                                flush_pass(pass)?;
+                                add_bias_host(&out, b, m, out_f)?;
+                            }
                         }
                     }
                     LoadedOp::FusedLinear { input, outputs, weight, total_out } => {
                         let inp = exec.acts.get(input, m)?;
-                        let fused_out =
-                            Tensor::zeros(ctx, &[m, *total_out], DType::BF16)?;
-                        let pass = ctx.begin()?;
-                        dispatch_linear(
-                            ctx,
-                            &pass,
-                            weight,
-                            &inp,
-                            &fused_out,
-                            m,
-                            &exec.dequant_scratch,
-                        )?;
-                        pass.level_barrier(&[&fused_out])?;
+                        let fused_out = exec.fused_scratch.view(0, &[m, *total_out])?;
                         let mut out_tensors = Vec::with_capacity(outputs.len());
                         for (out_name, out_f) in outputs {
                             out_tensors.push(exec.acts.alloc_out(
@@ -1632,13 +1692,30 @@ impl LoadedGraph {
                             )?);
                         }
                         let dst_refs: Vec<&Tensor> = out_tensors.iter().collect();
-                        if (2..=4).contains(&dst_refs.len()) {
-                            elementwise::split_cols_bf16(
-                                ctx, &pass, &fused_out, &dst_refs,
+                        if linear_uses_gpu(weight, m) {
+                            let p = open_pass(ctx, pass)?;
+                            dispatch_linear(
+                                ctx,
+                                p,
+                                weight,
+                                &inp,
+                                &fused_out,
+                                m,
+                                &exec.dequant_scratch,
                             )?;
-                            pass.commit_wait()?;
+                            p.level_barrier(&[&fused_out])?;
+                            if (2..=4).contains(&dst_refs.len()) {
+                                elementwise::split_cols_bf16(
+                                    ctx, p, &fused_out, &dst_refs,
+                                )?;
+                                p.memory_barrier()?;
+                            } else {
+                                flush_pass(pass)?;
+                                split_cols_host(&fused_out, &dst_refs, m)?;
+                            }
                         } else {
-                            pass.commit_wait()?;
+                            flush_pass(pass)?;
+                            dispatch_linear_host(weight, &inp, &fused_out, m)?;
                             split_cols_host(&fused_out, &dst_refs, m)?;
                         }
                     }
@@ -1655,10 +1732,10 @@ impl LoadedGraph {
                         if !self.spec.rope.traditional {
                             let q_v = q_t.view(0, &[m, *num_q_heads, *head_dim])?;
                             let k_v = k_t.view(0, &[m, *num_kv_heads, *head_dim])?;
-                            let pass = ctx.begin()?;
+                            let p = open_pass(ctx, pass)?;
                             attention::rope_neox(
                                 ctx,
-                                &pass,
+                                p,
                                 &q_v,
                                 *num_q_heads,
                                 *rot,
@@ -1666,9 +1743,12 @@ impl LoadedGraph {
                                 self.spec.rope.theta,
                                 Rope::Delta(0),
                             )?;
+                            if q == k {
+                                p.memory_barrier()?;
+                            }
                             attention::rope_neox(
                                 ctx,
-                                &pass,
+                                p,
                                 &k_v,
                                 *num_kv_heads,
                                 *rot,
@@ -1676,8 +1756,9 @@ impl LoadedGraph {
                                 self.spec.rope.theta,
                                 Rope::Delta(0),
                             )?;
-                            pass.commit_wait()?;
+                            p.memory_barrier()?;
                         } else {
+                            flush_pass(pass)?;
                             rope_traditional_host(
                                 &q_t,
                                 m,
@@ -1725,14 +1806,17 @@ impl LoadedGraph {
                             .acts
                             .alloc_out(ctx, k, num_kv_heads * head_dim, m, &[k])?
                             .view(0, &[m * num_kv_heads, *head_dim])?;
-                        let pass = ctx.begin()?;
+                        let p = open_pass(ctx, pass)?;
                         norm::rmsnorm_bf16(
-                            ctx, &pass, &q_in, q_weight, &q_out, *eps, *w_bias,
+                            ctx, p, &q_in, q_weight, &q_out, *eps, *w_bias,
                         )?;
+                        if q == k {
+                            p.memory_barrier()?;
+                        }
                         norm::rmsnorm_bf16(
-                            ctx, &pass, &k_in, k_weight, &k_out, *eps, *w_bias,
+                            ctx, p, &k_in, k_weight, &k_out, *eps, *w_bias,
                         )?;
-                        pass.commit_wait()?;
+                        p.memory_barrier()?;
                     }
                     LoadedOp::GqaAttention {
                         kv_index,
@@ -1753,21 +1837,27 @@ impl LoadedGraph {
                             .acts
                             .get(q, m)?
                             .view(0, &[m, *num_q_heads, *head_dim])?;
-                        let out_t = exec
-                            .acts
-                            .alloc_out(
+                        let out_t = match gate.as_deref() {
+                            Some(gn) => exec.acts.alloc_out(
+                                ctx,
+                                output,
+                                num_q_heads * head_dim,
+                                m,
+                                &[q, k, v, gn],
+                            )?,
+                            None => exec.acts.alloc_out(
                                 ctx,
                                 output,
                                 num_q_heads * head_dim,
                                 m,
                                 &[q, k, v],
-                            )?
-                            .view(0, &[m, *num_q_heads, *head_dim])?;
+                            )?,
+                        }
+                        .view(0, &[m, *num_q_heads, *head_dim])?;
                         let kv = &kv_caches[*kv_index];
 
                         // Scatter new K/V tokens into the cache on GPU unless this
                         // layer reuses an earlier layer's already-written cache.
-                        let pass = ctx.begin()?;
                         if !*shared_kv {
                             let k_t = exec
                                 .acts
@@ -1777,18 +1867,20 @@ impl LoadedGraph {
                                 .acts
                                 .get(v, m)?
                                 .view(0, &[m, *num_kv_heads, *head_dim])?;
-                            attention::scatter_kv(ctx, &pass, &kv.k, &k_t, base_pos)?;
-                            attention::scatter_kv(ctx, &pass, &kv.v, &v_t, base_pos)?;
-                            pass.level_barrier(&[&kv.k.values, &kv.v.values])?;
+                            let p = open_pass(ctx, pass)?;
+                            attention::scatter_kv(ctx, p, &kv.k, &k_t, base_pos)?;
+                            attention::scatter_kv(ctx, p, &kv.v, &v_t, base_pos)?;
+                            p.level_barrier(&[&kv.k.values, &kv.v.values])?;
                         }
 
                         let gpu_ok =
                             sliding_window.is_none() && logit_softcap.is_none();
                         if gpu_ok {
+                            let p = open_pass(ctx, pass)?;
                             if m == 1 {
                                 attention::sdpa_decode(
                                     ctx,
-                                    &pass,
+                                    p,
                                     &q_t,
                                     &kv.k,
                                     &kv.v,
@@ -1802,7 +1894,7 @@ impl LoadedGraph {
                             {
                                 attention::sdpa_prefill(
                                     ctx,
-                                    &pass,
+                                    p,
                                     &q_t,
                                     &kv.k.values,
                                     &kv.v.values,
@@ -1826,7 +1918,7 @@ impl LoadedGraph {
                                     )?;
                                     attention::sdpa_decode(
                                         ctx,
-                                        &pass,
+                                        p,
                                         &q_row,
                                         &kv.k,
                                         &kv.v,
@@ -1836,16 +1928,16 @@ impl LoadedGraph {
                                         Some((&exec.split_partials, &exec.split_stats)),
                                     )?;
                                     if len_t > attention::SDPA_SPLIT && t + 1 < m {
-                                        pass.level_barrier(&[
+                                        p.level_barrier(&[
                                             &exec.split_partials,
                                             &exec.split_stats,
                                         ])?;
                                     }
                                 }
                             }
-                            pass.commit_wait()?;
+                            p.memory_barrier()?;
                         } else {
-                            pass.commit_wait()?;
+                            flush_pass(pass)?;
                             attention_host_masked(
                                 &q_t,
                                 kv,
@@ -1868,11 +1960,11 @@ impl LoadedGraph {
                                 &[output, gate_name],
                             )?;
                             let o_flat = out_t.view(0, &[m, num_q_heads * head_dim])?;
-                            let gp = ctx.begin()?;
+                            let p = open_pass(ctx, pass)?;
                             elementwise::sigmoid_mul_bf16(
-                                ctx, &gp, &o_flat, &g_t, &gated,
+                                ctx, p, &o_flat, &g_t, &gated,
                             )?;
-                            gp.commit_wait()?;
+                            p.memory_barrier()?;
                         }
                     }
                     LoadedOp::SiluMul { gate, up, output } => {
@@ -1881,11 +1973,12 @@ impl LoadedGraph {
                         let width = g.shape()[1];
                         let out =
                             exec.acts.alloc_out(ctx, output, width, m, &[gate, up])?;
-                        let pass = ctx.begin()?;
-                        elementwise::silu_mul_bf16(ctx, &pass, &g, &u, &out)?;
-                        pass.commit_wait()?;
+                        let p = open_pass(ctx, pass)?;
+                        elementwise::silu_mul_bf16(ctx, p, &g, &u, &out)?;
+                        p.memory_barrier()?;
                     }
                     LoadedOp::GeluMul { gate, up, output } => {
+                        flush_pass(pass)?;
                         let g = exec.acts.get(gate, m)?;
                         let u = exec.acts.get(up, m)?;
                         let width = g.shape()[1];
@@ -1904,11 +1997,12 @@ impl LoadedGraph {
                             m,
                             &[input, gate],
                         )?;
-                        let pass = ctx.begin()?;
-                        elementwise::sigmoid_mul_bf16(ctx, &pass, &inp, &g, &out)?;
-                        pass.commit_wait()?;
+                        let p = open_pass(ctx, pass)?;
+                        elementwise::sigmoid_mul_bf16(ctx, p, &inp, &g, &out)?;
+                        p.memory_barrier()?;
                     }
                     LoadedOp::SquaredRelu { input, output, tanh_clamp_scale } => {
+                        flush_pass(pass)?;
                         let inp = exec.acts.get(input, m)?;
                         let width = inp.shape()[1];
                         let out =
@@ -1916,6 +2010,7 @@ impl LoadedGraph {
                         squared_relu_host(&inp, &out, *tanh_clamp_scale)?;
                     }
                     LoadedOp::GdnBlock { gdn_index, input, output, gdn } => {
+                        flush_pass(pass)?;
                         let inp = exec.acts.get(input, m)?;
                         let out = exec.acts.alloc_out(ctx, output, h, m, &[input])?;
                         run_gdn_block(
@@ -1935,11 +2030,12 @@ impl LoadedGraph {
                         let width = ta.shape()[1];
                         let out =
                             exec.acts.alloc_out(ctx, output, width, m, &[a, b])?;
-                        let pass = ctx.begin()?;
-                        elementwise::add_bf16(ctx, &pass, &ta, &tb, &out)?;
-                        pass.commit_wait()?;
+                        let p = open_pass(ctx, pass)?;
+                        elementwise::add_bf16(ctx, p, &ta, &tb, &out)?;
+                        p.memory_barrier()?;
                     }
                     LoadedOp::Scale { input, output, factor } => {
+                        flush_pass(pass)?;
                         let inp = exec.acts.get(input, m)?;
                         let width = inp.shape()[1];
                         let out =
@@ -1947,6 +2043,7 @@ impl LoadedGraph {
                         scale_host(&inp, &out, *factor)?;
                     }
                     LoadedOp::MoeBlock { input, output, moe: m_cfg } => {
+                        flush_pass(pass)?;
                         let inp = exec.acts.get(input, m)?;
                         let out = exec.acts.alloc_out(ctx, output, h, m, &[input])?;
                         run_moe_block(
@@ -1971,41 +2068,44 @@ impl LoadedGraph {
         // 3. Final norm on last token + lm_head -> F32 logits.
         let x_final = exec.acts.get("x", m)?;
         let x_last = x_final.view((m - 1) * h, &[1, h])?;
-        let pass = ctx.begin()?;
-        norm::rmsnorm_bf16(
-            ctx,
-            &pass,
-            &x_last,
-            &self.final_norm,
-            &exec.final_norm_out,
-            self.spec.dims.rms_norm_eps,
-            if self.spec.embeddings.final_norm_zero_centered { 1.0 } else { 0.0 },
-        )?;
-        pass.level_barrier(&[&exec.final_norm_out])?;
+        {
+            let p = open_pass(ctx, pass)?;
+            norm::rmsnorm_bf16(
+                ctx,
+                p,
+                &x_last,
+                &self.final_norm,
+                &exec.final_norm_out,
+                self.spec.dims.rms_norm_eps,
+                if self.spec.embeddings.final_norm_zero_centered { 1.0 } else { 0.0 },
+            )?;
+            p.level_barrier(&[&exec.final_norm_out])?;
+        }
 
         match &self.lm_head {
             Some(w) => {
-                dispatch_linear(
-                    ctx,
-                    &pass,
-                    w,
-                    &exec.final_norm_out,
-                    logits_buf,
-                    1,
-                    &exec.dequant_scratch,
-                )?;
-                pass.commit_wait()?;
+                if linear_uses_gpu(w, 1) {
+                    let p = open_pass(ctx, pass)?;
+                    dispatch_linear(
+                        ctx,
+                        p,
+                        w,
+                        &exec.final_norm_out,
+                        logits_buf,
+                        1,
+                        &exec.dequant_scratch,
+                    )?;
+                    p.memory_barrier()?;
+                } else {
+                    flush_pass(pass)?;
+                    dispatch_linear_host(w, &exec.final_norm_out, logits_buf, 1)?;
+                }
             }
             None => match &self.embed {
                 EmbedTable::Affine(qw) => {
-                    quant::gemv_quant(
-                        ctx,
-                        &pass,
-                        qw,
-                        &exec.final_norm_out,
-                        logits_buf,
-                    )?;
-                    pass.commit_wait()?;
+                    let p = open_pass(ctx, pass)?;
+                    quant::gemv_quant(ctx, p, qw, &exec.final_norm_out, logits_buf)?;
+                    p.memory_barrier()?;
                 }
                 EmbedTable::Bf16(table) => {
                     let q = QWeight::new(
@@ -2014,28 +2114,28 @@ impl LoadedGraph {
                         h,
                         self.spec.dims.vocab_size,
                     )?;
-                    qwen_gguf::gemv(
-                        ctx,
-                        &pass,
-                        &q,
-                        &exec.final_norm_out,
-                        logits_buf,
-                        1,
-                    )?;
-                    pass.commit_wait()?;
+                    let p = open_pass(ctx, pass)?;
+                    qwen_gguf::gemv(ctx, p, &q, &exec.final_norm_out, logits_buf, 1)?;
+                    p.memory_barrier()?;
                 }
                 EmbedTable::Gguf(q) => {
                     let lw = LinearWeights::Gguf(GgufLinear { parts: vec![q.clone()] });
-                    dispatch_linear(
-                        ctx,
-                        &pass,
-                        &lw,
-                        &exec.final_norm_out,
-                        logits_buf,
-                        1,
-                        &exec.dequant_scratch,
-                    )?;
-                    pass.commit_wait()?;
+                    if linear_uses_gpu(&lw, 1) {
+                        let p = open_pass(ctx, pass)?;
+                        dispatch_linear(
+                            ctx,
+                            p,
+                            &lw,
+                            &exec.final_norm_out,
+                            logits_buf,
+                            1,
+                            &exec.dequant_scratch,
+                        )?;
+                        p.memory_barrier()?;
+                    } else {
+                        flush_pass(pass)?;
+                        dispatch_linear_host(&lw, &exec.final_norm_out, logits_buf, 1)?;
+                    }
                 }
             },
         }
@@ -2043,6 +2143,7 @@ impl LoadedGraph {
         let scale = self.spec.embeddings.logit_scale;
         let cap = self.spec.embeddings.logit_softcap.filter(|&c| c > 0.0);
         if scale.is_some() || cap.is_some() {
+            flush_pass(pass)?;
             let mut logits = logits_buf.to_f32()?;
             for v in &mut logits {
                 if let Some(s) = scale {
@@ -2056,6 +2157,23 @@ impl LoadedGraph {
         }
         Ok(())
     }
+}
+
+pub(crate) fn open_pass<'a, 'b>(
+    ctx: &'a MetalContext,
+    pass: &'b mut Option<ComputePass<'a>>,
+) -> Result<&'b ComputePass<'a>> {
+    if pass.is_none() {
+        *pass = Some(ctx.begin_concurrent()?);
+    }
+    Ok(pass.as_ref().expect("just initialized"))
+}
+
+pub(crate) fn flush_pass(pass: &mut Option<ComputePass<'_>>) -> Result<()> {
+    if let Some(p) = pass.take() {
+        p.commit_wait()?;
+    }
+    Ok(())
 }
 
 impl GraphRunner {
@@ -2293,7 +2411,7 @@ fn load_gguf_norm_bf16(ctx: &MetalContext, gguf: &Gguf, name: &str) -> Result<Te
 }
 
 fn load_norm_bf16(
-    ctx: &MetalContext,
+    _ctx: &MetalContext,
     loader: &Loader<'_>,
     name: &str,
 ) -> Result<Tensor> {
@@ -2302,15 +2420,7 @@ fn load_norm_bf16(
     } else {
         format!("{name}.weight")
     };
-    let t = loader.tensor(&resolved)?;
-    match t.dtype() {
-        DType::BF16 => Ok(t),
-        DType::F32 => {
-            let f = t.to_f32()?;
-            Tensor::from_f32_as_bf16(ctx, &f, t.shape())
-        }
-        other => bail!("{resolved}: expected BF16/F32 norm weight, got {other:?}"),
-    }
+    loader.tensor_bf16(&resolved)
 }
 
 fn load_linear_any(
@@ -2336,7 +2446,7 @@ fn load_linear_any(
     if bases.len() == 1 {
         return loader.linear_bf16(bases[0], out_rows, in_cols);
     }
-    // Concatenate multiple raw BF16 matrices along the row dimension.
+    // Concatenate multiple raw BF16/F16 matrices along the row dimension (converting F16 -> BF16).
     let buf = ctx.new_buffer(out_rows * in_cols * DType::BF16.size())?;
     let mut offset = 0usize;
     for base in bases {
@@ -2345,7 +2455,13 @@ fn load_linear_any(
             .checkpoint()
             .meta(&w_name)
             .with_context(|| format!("missing tensor {w_name}"))?;
-        ensure!(meta.dtype == SafetensorsDType::BF16, "{w_name} must be BF16");
+        ensure!(
+            matches!(meta.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16),
+            "{w_name} must be BF16 or F16, got {:?}",
+            meta.dtype
+        );
+        let is_f16 = meta.dtype == SafetensorsDType::F16;
+        let len = meta.byte_len();
         loader.mark_consumed(&w_name);
         loader.checkpoint().read_with(&w_name, |m| {
             let start = offset;
@@ -2357,12 +2473,91 @@ fn load_linear_any(
                 )
             })
         })?;
-        offset += meta.byte_len();
+        if is_f16 {
+            // SAFETY: freshly allocated buffer; disjoint row range for this matrix.
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(
+                    buf.contents().as_ptr().cast::<u8>().add(offset),
+                    len,
+                )
+            };
+            crate::weights::f16_bytes_to_bf16_in_place(dst);
+        }
+        offset += len;
     }
     ensure!(offset == out_rows * in_cols * 2, "fused BF16 byte count mismatch");
     let t = Tensor::from_buffer(buf, &[out_rows, in_cols], DType::BF16)?;
     let q = QWeight::new(t, GgmlType::Bf16, in_cols, out_rows)?;
     Ok(LinearWeights::Gguf(GgufLinear { parts: vec![q] }))
+}
+
+/// Returns true when [`dispatch_linear`] encodes GPU kernels into `pass`
+/// without reading `x` or writing `y` on the host.
+fn linear_uses_gpu(w: &LinearWeights, m: usize) -> bool {
+    match w {
+        LinearWeights::Affine(_) => true,
+        LinearWeights::Gguf(gw) => {
+            if gw.parts.len() != 1 {
+                return false;
+            }
+            let q = &gw.parts[0];
+            let gpu_gemv_ok = matches!(
+                q.ty,
+                GgmlType::Bf16
+                    | GgmlType::F16
+                    | GgmlType::Q4_0
+                    | GgmlType::Q8_0
+                    | GgmlType::Q2K
+                    | GgmlType::Q4K
+                    | GgmlType::Q5K
+                    | GgmlType::Q6K
+            );
+            (gpu_gemv_ok && m <= qwen_gguf::GEMV_MAX_ROWS_CMAT)
+                || q.ty == GgmlType::Bf16
+        }
+    }
+}
+
+fn dispatch_linear_host(
+    w: &LinearWeights,
+    x: &Tensor,
+    y: &Tensor,
+    m: usize,
+) -> Result<()> {
+    let LinearWeights::Gguf(gw) = w else {
+        bail!("host linear fallback called on non-GGUF weight");
+    };
+    let x_f = x.to_f32()?;
+    let k = gw.in_features();
+    let total_out = gw.out_features();
+    let mut y_f = vec![0.0f32; m * total_out];
+    let mut row_off = 0usize;
+    for q in &gw.parts {
+        let mut w_row = vec![0.0f32; q.cols];
+        for r in 0..q.rows {
+            let start = r * q.row_bytes;
+            gguf::dequantize(
+                q.ty,
+                &q.t.raw_bytes()[start..start + q.row_bytes],
+                &mut w_row,
+            )?;
+            for t in 0..m {
+                let xr = &x_f[t * k..(t + 1) * k];
+                let mut acc = 0.0f32;
+                for c in 0..k {
+                    acc += xr[c] * w_row[c];
+                }
+                y_f[t * total_out + row_off + r] = acc;
+            }
+        }
+        row_off += q.rows;
+    }
+    if y.dtype() == DType::F32 {
+        y.write_bytes(bytemuck::cast_slice(&y_f))
+    } else {
+        let y_bf: Vec<bf16> = y_f.into_iter().map(bf16::from_f32).collect();
+        y.write_bytes(bytemuck::cast_slice(&y_bf))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2452,38 +2647,10 @@ fn dispatch_linear(
                 }
             }
             // Exact host fallback for multi-part fused GGUF linears or types
-            // outside the native GEMV/BF16-GEMM fast path.
-            let x_f = x.to_f32()?;
-            let k = gw.in_features();
-            let total_out = gw.out_features();
-            let mut y_f = vec![0.0f32; m * total_out];
-            let mut row_off = 0usize;
-            for q in &gw.parts {
-                let mut w_row = vec![0.0f32; q.cols];
-                for r in 0..q.rows {
-                    let start = r * q.row_bytes;
-                    gguf::dequantize(
-                        q.ty,
-                        &q.t.raw_bytes()[start..start + q.row_bytes],
-                        &mut w_row,
-                    )?;
-                    for t in 0..m {
-                        let xr = &x_f[t * k..(t + 1) * k];
-                        let mut acc = 0.0f32;
-                        for c in 0..k {
-                            acc += xr[c] * w_row[c];
-                        }
-                        y_f[t * total_out + row_off + r] = acc;
-                    }
-                }
-                row_off += q.rows;
-            }
-            if y.dtype() == DType::F32 {
-                y.write_bytes(bytemuck::cast_slice(&y_f))
-            } else {
-                let y_bf: Vec<bf16> = y_f.into_iter().map(bf16::from_f32).collect();
-                y.write_bytes(bytemuck::cast_slice(&y_bf))
-            }
+            // outside the native GEMV/BF16-GEMM fast path (callers that hold an
+            // open pass check `linear_uses_gpu` and flush before calling
+            // `dispatch_linear_host`).
+            dispatch_linear_host(w, x, y, m)
         }
     }
 }

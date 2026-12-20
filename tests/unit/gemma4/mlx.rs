@@ -761,6 +761,7 @@ fn unconsumed_unexpected_tensor_fails_loudly() {
         let meta = ckpt.meta(name).unwrap();
         let dtype_str = match &meta.dtype {
             SafetensorsDType::BF16 => "BF16",
+            SafetensorsDType::F16 => "F16",
             SafetensorsDType::F32 => "F32",
             SafetensorsDType::U32 => "U32",
             SafetensorsDType::U8 => "U8",

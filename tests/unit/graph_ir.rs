@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use half::bf16;
+use half::{bf16, f16};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde_json::{Value, json};
@@ -1739,4 +1739,283 @@ fn validate_squared_relu_subblock_safetensors() {
     });
     assert_eq!(validated.num_kv_layers, 0);
     assert_eq!(validated.num_gdn_layers, 0);
+}
+
+fn push_f16(
+    entries: &mut Vec<TensorEntry>,
+    name: impl Into<String>,
+    shape: Vec<usize>,
+    vals: &[f32],
+) {
+    let f16s: Vec<f16> = vals.iter().copied().map(f16::from_f32).collect();
+    entries.push(TensorEntry {
+        name: name.into(),
+        dtype: "F16",
+        shape,
+        data: bytemuck::cast_slice(&f16s).to_vec(),
+    });
+}
+
+#[test]
+fn f16_mlx_checkpoint_matches_bf16_bitwise() {
+    use crate::engine::{
+        DecodeStateApi, Draw, LanguageModel, LoadOptions, Prefill, ScratchApi,
+    };
+    use crate::kernels::sample::SamplingParams;
+
+    let src_dir = TempDir::new("f16-src");
+    let bf16_dir = TempDir::new("f16-ref-bf16");
+    let f16_dir = TempDir::new("f16-ckpt");
+
+    let mut spec = example_llama_spec();
+    spec.dims.vocab_size = 128;
+    spec.dims.hidden_size = 256;
+    spec.dims.intermediate_size = 512;
+    spec.dims.num_attention_heads = 4;
+    spec.dims.num_key_value_heads = 2;
+    spec.dims.head_dim = 64;
+    spec.dims.max_position_embeddings = 64;
+    build_synthetic_llama_dir(src_dir.path(), &spec, 4, 4, 4, 4, 4);
+
+    // Build two checkpoints from identical F16-quantized float payloads:
+    // one stored as F16, and one pre-converted to BF16. Because F16 loads
+    // convert F16 -> BF16 on load, the two must produce bit-identical logits.
+    let ckpt_src = Checkpoint::open(src_dir.path()).expect("open src");
+    let mut f16_entries = Vec::new();
+    let mut bf16_entries = Vec::new();
+    for name in ckpt_src.names() {
+        let m = ckpt_src.meta(name).expect("meta");
+        let raw = ckpt_src.read(name).expect("read");
+        if m.dtype == crate::safetensors::SafetensorsDType::BF16 {
+            let f16_vals: Vec<f16> = raw
+                .chunks_exact(2)
+                .map(|c| f16::from_f32(bf16::from_le_bytes([c[0], c[1]]).to_f32()))
+                .collect();
+            let bf16_vals: Vec<bf16> =
+                f16_vals.iter().map(|v| bf16::from_f32(v.to_f32())).collect();
+            f16_entries.push(TensorEntry {
+                name: name.to_string(),
+                dtype: "F16",
+                shape: m.shape.clone(),
+                data: bytemuck::cast_slice(&f16_vals).to_vec(),
+            });
+            bf16_entries.push(TensorEntry {
+                name: name.to_string(),
+                dtype: "BF16",
+                shape: m.shape.clone(),
+                data: bytemuck::cast_slice(&bf16_vals).to_vec(),
+            });
+        } else {
+            let dtype = match m.dtype {
+                crate::safetensors::SafetensorsDType::U32 => "U32",
+                _ => "BF16",
+            };
+            f16_entries.push(TensorEntry {
+                name: name.to_string(),
+                dtype,
+                shape: m.shape.clone(),
+                data: raw.clone(),
+            });
+            bf16_entries.push(TensorEntry {
+                name: name.to_string(),
+                dtype,
+                shape: m.shape.clone(),
+                data: raw,
+            });
+        }
+    }
+    write_safetensors_dir(f16_dir.path(), None, &f16_entries);
+    write_safetensors_dir(bf16_dir.path(), None, &bf16_entries);
+
+    let ckpt_f16 = Checkpoint::open(f16_dir.path()).expect("open f16");
+    let ckpt_bf16 = Checkpoint::open(bf16_dir.path()).expect("open bf16");
+    let _ = validate_spec(&spec, &ckpt_f16)
+        .unwrap_or_else(|r| panic!("F16 validation failed:\n{}", r.to_repair_prompt()));
+    let _ = validate_spec(&spec, &ckpt_bf16).unwrap_or_else(|r| {
+        panic!("BF16 validation failed:\n{}", r.to_repair_prompt())
+    });
+    let opt_f16 = optimize_spec(&spec, &ckpt_f16);
+    let opt_bf16 = optimize_spec(&spec, &ckpt_bf16);
+    assert_eq!(
+        opt_f16, opt_bf16,
+        "F16 and BF16 checkpoints should optimize identically"
+    );
+
+    // Verify GraphModel single-pass prefill + decode matches bitwise.
+    let cfg = json!({ "model_type": "custom_f16_graph_test", "eos_token_id": [2] });
+    for (dir, opt) in [(f16_dir.path(), &opt_f16), (bf16_dir.path(), &opt_bf16)] {
+        fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&cfg).unwrap())
+            .unwrap();
+        fs::write(dir.join("lily-graph.json"), serde_json::to_vec_pretty(opt).unwrap())
+            .unwrap();
+    }
+
+    let ctx = crate::metal::MetalContext::new().expect("gpu ctx");
+    let m_f16 =
+        GraphModel::load_locked(&ctx, f16_dir.path(), &LoadOptions::default(), || {
+            Ok(())
+        })
+        .expect("load f16 GraphModel");
+    let m_bf16 =
+        GraphModel::load_locked(&ctx, bf16_dir.path(), &LoadOptions::default(), || {
+            Ok(())
+        })
+        .expect("load bf16 GraphModel");
+
+    let mut s_f16 = m_f16.new_state(&ctx, 16).unwrap();
+    let mut s_bf16 = m_bf16.new_state(&ctx, 16).unwrap();
+    let mut sc_f16 = m_f16.new_scratch_with_capacity(&ctx, 16).unwrap();
+    let mut sc_bf16 = m_bf16.new_scratch_with_capacity(&ctx, 16).unwrap();
+    let greedy = SamplingParams::greedy();
+    let prompt = [3u32, 17, 42, 7];
+
+    sc_f16.begin_request();
+    sc_bf16.begin_request();
+    m_f16
+        .prefill(
+            &ctx,
+            &mut s_f16,
+            &mut sc_f16,
+            &prompt,
+            Some(Draw { params: &greedy, step: 0 }),
+        )
+        .unwrap();
+    m_bf16
+        .prefill(
+            &ctx,
+            &mut s_bf16,
+            &mut sc_bf16,
+            &prompt,
+            Some(Draw { params: &greedy, step: 0 }),
+        )
+        .unwrap();
+    assert_eq!(
+        sc_f16.logits().to_f32().unwrap(),
+        sc_bf16.logits().to_f32().unwrap(),
+        "F16 and BF16 prefill logits must be bit-identical"
+    );
+    let tok0 = sc_f16.next_token().view(0, &[1]).unwrap().to_u32().unwrap()[0];
+    assert_eq!(tok0, sc_bf16.next_token().view(0, &[1]).unwrap().to_u32().unwrap()[0]);
+
+    crate::engine::submit_decode(
+        &m_f16,
+        &ctx,
+        &mut s_f16,
+        &sc_f16,
+        0,
+        tok0,
+        Draw { params: &greedy, step: 1 },
+    )
+    .unwrap()
+    .wait()
+    .unwrap();
+    crate::engine::submit_decode(
+        &m_bf16,
+        &ctx,
+        &mut s_bf16,
+        &sc_bf16,
+        0,
+        tok0,
+        Draw { params: &greedy, step: 1 },
+    )
+    .unwrap()
+    .wait()
+    .unwrap();
+    assert_eq!(
+        sc_f16.logits().to_f32().unwrap(),
+        sc_bf16.logits().to_f32().unwrap(),
+        "F16 and BF16 single-pass decode logits must be bit-identical"
+    );
+    assert_eq!(s_f16.pos(), prompt.len() + 1);
+}
+
+#[test]
+fn qkv_f16_bias_single_pass_decode_matches_multi_token_prefill() {
+    let dir = TempDir::new("qkv-f16-bias");
+    let mut spec = example_llama_spec();
+    spec.dims.vocab_size = 128;
+    spec.dims.hidden_size = 256;
+    spec.dims.intermediate_size = 512;
+    spec.dims.num_attention_heads = 4;
+    spec.dims.num_key_value_heads = 2;
+    spec.dims.head_dim = 64;
+    spec.dims.max_position_embeddings = 64;
+    if let Some(ops) = spec.layer_templates.get_mut("dense") {
+        for op in ops.iter_mut() {
+            if let GraphOp::Linear { weight, bias, .. } = op
+                && (weight.ends_with("q_proj")
+                    || weight.ends_with("k_proj")
+                    || weight.ends_with("v_proj"))
+            {
+                *bias = Some(format!("{weight}.bias"));
+            }
+        }
+    }
+
+    build_synthetic_llama_dir(dir.path(), &spec, 4, 4, 4, 4, 4);
+    let ckpt_orig = Checkpoint::open(dir.path()).expect("open");
+    let mut entries = Vec::new();
+    for name in ckpt_orig.names() {
+        let m = ckpt_orig.meta(name).expect("meta");
+        let dtype = match m.dtype {
+            crate::safetensors::SafetensorsDType::U32 => "U32",
+            _ => "BF16",
+        };
+        entries.push(TensorEntry {
+            name: name.to_string(),
+            dtype,
+            shape: m.shape.clone(),
+            data: ckpt_orig.read(name).expect("read"),
+        });
+    }
+    let mut rng = StdRng::seed_from_u64(0xB1A5);
+    let q_dim = spec.dims.num_attention_heads * spec.dims.head_dim;
+    let kv_dim = spec.dims.num_key_value_heads * spec.dims.head_dim;
+    for l in 0..spec.dims.num_layers {
+        let qb: Vec<f32> = (0..q_dim).map(|_| rng.gen_range(-0.2f32..0.2)).collect();
+        let kb: Vec<f32> = (0..kv_dim).map(|_| rng.gen_range(-0.2f32..0.2)).collect();
+        let vb: Vec<f32> = (0..kv_dim).map(|_| rng.gen_range(-0.2f32..0.2)).collect();
+        push_f16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.q_proj.bias", l),
+            vec![q_dim],
+            &qb,
+        );
+        push_f16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.k_proj.bias", l),
+            vec![kv_dim],
+            &kb,
+        );
+        push_f16(
+            &mut entries,
+            expand_layer_template("model.layers.{layer}.self_attn.v_proj.bias", l),
+            vec![kv_dim],
+            &vb,
+        );
+    }
+    write_safetensors_dir(dir.path(), None, &entries);
+
+    let ckpt = Checkpoint::open(dir.path()).expect("open with biases");
+    let _ = validate_spec(&spec, &ckpt).unwrap_or_else(|r| {
+        panic!("bias validation failed:\n{}", r.to_repair_prompt())
+    });
+    let opt = optimize_spec(&spec, &ckpt);
+
+    let ctx = std::sync::Arc::new(crate::metal::MetalContext::new().expect("gpu ctx"));
+    let mut runner = GraphRunner::load_from_checkpoint(ctx, ckpt, &opt, 64)
+        .expect("load biased runner");
+
+    // Multi-token prefill uses host add_bias_host; token-by-token decode uses
+    // single-pass GPU elementwise::add_bf16. Both must produce matching logits.
+    let seq = [3u32, 17, 42, 7, 9];
+    let prefill_all = runner.prefill(&seq).expect("prefill all");
+
+    runner.reset();
+    let _ = runner.prefill(&seq[..1]).expect("prefill 1");
+    let mut last = Vec::new();
+    for &tok in &seq[1..] {
+        last = runner.decode_step(tok).expect("decode step");
+    }
+    assert_logits_close("qkv_f16_bias_gpu_vs_host", &last, &prefill_all);
 }

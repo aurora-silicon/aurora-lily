@@ -210,6 +210,38 @@ impl StMapped {
         Tensor::from_buffer(aligned_buf, shape, dtype)
     }
 
+    fn bf16_or_f16_tensor(
+        &mut self,
+        ctx: &MetalContext,
+        ckpt: &Checkpoint,
+        name: &str,
+        shape: &[usize],
+    ) -> Result<Tensor> {
+        let meta = ckpt
+            .meta(name)
+            .with_context(|| format!("safetensors missing tensor {name}"))?;
+        ensure!(
+            meta.shape == shape,
+            "tensor {name} has shape {:?}, expected {shape:?}",
+            meta.shape
+        );
+        match meta.dtype {
+            SafetensorsDType::BF16 => {
+                self.typed_tensor(ctx, ckpt, name, DType::BF16, shape, 2)
+            }
+            SafetensorsDType::F16 => {
+                let mut raw = ckpt.read(name)?;
+                crate::weights::f16_bytes_to_bf16_in_place(&mut raw);
+                let buf = ctx.new_buffer_with_bytes(&raw)?;
+                self.buffers.push(buf.clone());
+                Tensor::from_buffer(buf, shape, DType::BF16)
+            }
+            ref other => {
+                bail!("tensor {name} has dtype {other:?}, expected BF16 or F16")
+            }
+        }
+    }
+
     fn mlx_quant_weights(
         &mut self,
         ctx: &MetalContext,
@@ -233,8 +265,6 @@ impl StMapped {
                 let words = (cols / 32) * spec.bits;
                 let groups = cols / spec.group_size;
                 expect_meta(ckpt, &w_name, SafetensorsDType::U32, &[rows, words])?;
-                expect_meta(ckpt, &s_name, SafetensorsDType::BF16, &[rows, groups])?;
-                expect_meta(ckpt, &b_name, SafetensorsDType::BF16, &[rows, groups])?;
                 let codes = self.typed_tensor(
                     ctx,
                     ckpt,
@@ -243,22 +273,10 @@ impl StMapped {
                     &[rows, words],
                     4,
                 )?;
-                let scales = self.typed_tensor(
-                    ctx,
-                    ckpt,
-                    &s_name,
-                    DType::BF16,
-                    &[rows, groups],
-                    2,
-                )?;
-                let biases = self.typed_tensor(
-                    ctx,
-                    ckpt,
-                    &b_name,
-                    DType::BF16,
-                    &[rows, groups],
-                    2,
-                )?;
+                let scales =
+                    self.bf16_or_f16_tensor(ctx, ckpt, &s_name, &[rows, groups])?;
+                let biases =
+                    self.bf16_or_f16_tensor(ctx, ckpt, &b_name, &[rows, groups])?;
                 Ok(QuantWeights {
                     codes,
                     scales,
@@ -363,8 +381,16 @@ fn read_f32_vec(ckpt: &Checkpoint, name: &str) -> Result<Vec<f32>> {
             }
             Ok(out)
         }
+        SafetensorsDType::F16 => {
+            ensure!(raw.len().is_multiple_of(2), "{name} byte len not multiple of 2");
+            let mut out = Vec::with_capacity(raw.len() / 2);
+            for &c in raw.as_chunks::<2>().0 {
+                out.push(f16::from_le_bytes(c).to_f32());
+            }
+            Ok(out)
+        }
         ref other => {
-            anyhow::bail!("tensor {name} has dtype {other:?}, expected F32/BF16")
+            anyhow::bail!("tensor {name} has dtype {other:?}, expected F32/BF16/F16")
         }
     }
 }
@@ -999,10 +1025,10 @@ fn resolve_quant_spec(
     );
     let gs = cols / s_last;
     match s_meta.dtype {
-        SafetensorsDType::BF16 => {
+        SafetensorsDType::BF16 | SafetensorsDType::F16 => {
             ensure!(
                 w_meta.dtype == SafetensorsDType::U32,
-                "{prefix}: BF16 scales expect U32 codes, got {:?}",
+                "{prefix}: BF16/F16 scales expect U32 codes, got {:?}",
                 w_meta.dtype
             );
             let bits = (w_last * 32) / cols;
@@ -1063,6 +1089,10 @@ fn load_omlx_dense(
         ckpt.meta(&w_name).with_context(|| format!("missing tensor {w_name}"))?;
     match meta.dtype {
         SafetensorsDType::BF16 => st.bf16_qweight(&w_name, cols, rows),
+        SafetensorsDType::F16 => {
+            let t = st.bf16_or_f16_tensor(ctx, ckpt, &w_name, &[rows, cols])?;
+            QWeight::new(t, GgmlType::Bf16, cols, rows)
+        }
         SafetensorsDType::F32 => st.f32_qweight(&w_name, cols, rows),
         ref other => bail!("unsupported dense dtype {other:?} for {w_name}"),
     }
@@ -1225,21 +1255,35 @@ fn load_omlx_expert_pair(
                     SafetensorsDType::U32,
                     &[n_expert, n_rows, words],
                 )?;
-                expect_meta(
-                    ckpt,
-                    &s_name,
-                    SafetensorsDType::BF16,
-                    &[n_expert, n_rows, groups],
-                )?;
-                expect_meta(
-                    ckpt,
-                    &b_name,
-                    SafetensorsDType::BF16,
-                    &[n_expert, n_rows, groups],
-                )?;
+                let sm = ckpt
+                    .meta(&s_name)
+                    .with_context(|| format!("missing expert scale {s_name}"))?;
+                let bm = ckpt
+                    .meta(&b_name)
+                    .with_context(|| format!("missing expert bias {b_name}"))?;
+                ensure!(
+                    matches!(sm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16)
+                        && sm.shape == [n_expert, n_rows, groups],
+                    "tensor {s_name} has dtype {:?} shape {:?}, expected BF16/F16 [{n_expert}, {n_rows}, {groups}]",
+                    sm.dtype,
+                    sm.shape
+                );
+                ensure!(
+                    matches!(bm.dtype, SafetensorsDType::BF16 | SafetensorsDType::F16)
+                        && bm.shape == [n_expert, n_rows, groups],
+                    "tensor {b_name} has dtype {:?} shape {:?}, expected BF16/F16 [{n_expert}, {n_rows}, {groups}]",
+                    bm.dtype,
+                    bm.shape
+                );
                 let w_raw = ckpt.read(&w_name)?;
-                let s_raw = ckpt.read(&s_name)?;
-                let b_raw = ckpt.read(&b_name)?;
+                let mut s_raw = ckpt.read(&s_name)?;
+                if sm.dtype == SafetensorsDType::F16 {
+                    crate::weights::f16_bytes_to_bf16_in_place(&mut s_raw);
+                }
+                let mut b_raw = ckpt.read(&b_name)?;
+                if bm.dtype == SafetensorsDType::F16 {
+                    crate::weights::f16_bytes_to_bf16_in_place(&mut b_raw);
+                }
                 let packed = repack_mlx_affine_to_q8_0_experts(
                     &w_raw,
                     &s_raw,

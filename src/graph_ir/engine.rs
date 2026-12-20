@@ -3,9 +3,9 @@
 //!
 //! Each session owns an independent set of position-indexed BF16 KV caches
 //! ([`GraphState`]), so snapshots are zero-byte position markers and rollback
-//! or truncation is exact. Because declarative graphs may run multi-pass ops
-//! (and optional host fallbacks), single-token decode runs synchronously via
-//! [`Scheduling::run_adaptive_decode_step`] rather than encoding ahead.
+//! or truncation is exact. Single-token decode encodes the full forward pass
+//! and sampling into one reusable concurrent [`ComputePass`] (only flushing on
+//! ops that require CPU fallbacks) via [`Scheduling::run_adaptive_decode_step`].
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -18,7 +18,8 @@ use crate::engine::{
 };
 use crate::gguf::Gguf;
 use crate::graph_ir::runner::{
-    AttentionState, ExecScratch, GdnState, LoadedGraph, PREFILL_CHUNK,
+    AttentionState, ExecScratch, GdnState, LoadedGraph, PREFILL_CHUNK, flush_pass,
+    open_pass,
 };
 use crate::graph_ir::spec::ModelGraphSpec;
 use crate::graph_ir::validate::{validate_spec, validate_spec_gguf};
@@ -297,7 +298,8 @@ impl GraphModel {
         prefill::chunks(tokens, self.prefill_chunk, stop, |part, last| {
             let need_logits = last && draw.is_some();
             let logits_view = scratch.logits.view(0, &[1, vocab])?;
-            self.graph.forward_chunk(
+            let mut pass = None;
+            self.graph.forward_chunk_pass(
                 ctx,
                 &mut state.kv_caches,
                 &mut state.gdn_states,
@@ -306,20 +308,21 @@ impl GraphModel {
                 &logits_view,
                 part,
                 need_logits,
+                &mut pass,
             )?;
             if last && let Some(d) = draw {
-                let pass = ctx.begin()?;
+                let p = open_pass(ctx, &mut pass)?;
                 sample_f32(
                     ctx,
-                    &pass,
+                    p,
                     &scratch.logits,
                     &scratch.sampler,
                     d.params,
                     d.step,
                     &scratch.next_token.view(0, &[1])?,
                 )?;
-                pass.commit_wait()?;
             }
+            flush_pass(&mut pass)?;
             Ok(())
         })
     }
@@ -352,8 +355,9 @@ impl Prefill for GraphModel {
 }
 
 impl Scheduling for GraphModel {
-    // Declarative graphs submit per-op passes (and optional host fallbacks), so
-    // callers must wait for the previous draw before starting the next step.
+    // Declarative graphs batch all GPU ops + sampling into one concurrent pass
+    // per step, flushing only when an op needs a host fallback, so callers wait
+    // on the returned PendingPass before starting the next step.
     fn uses_adaptive_decode(&self) -> bool {
         true
     }
@@ -375,7 +379,8 @@ impl Scheduling for GraphModel {
         let mut exec = scratch.exec.borrow_mut();
         exec.ensure_splits(ctx, &self.graph, state.capacity)?;
         let logits_view = scratch.logits.view(0, &[1, vocab])?;
-        self.graph.forward_chunk(
+        let mut pass = None;
+        self.graph.forward_chunk_pass(
             ctx,
             &mut state.kv_caches,
             &mut state.gdn_states,
@@ -384,18 +389,19 @@ impl Scheduling for GraphModel {
             &logits_view,
             &[token],
             true,
+            &mut pass,
         )?;
-        let pass = ctx.begin()?;
+        let p = open_pass(ctx, &mut pass)?;
         sample_f32(
             ctx,
-            &pass,
+            p,
             &scratch.logits,
             &scratch.sampler,
             draw.params,
             draw.step,
             &scratch.next_token.view(slot_out, &[1])?,
         )?;
-        Ok(Some(pass.commit()?))
+        Ok(Some(pass.take().expect("opened above").commit()?))
     }
 }
 

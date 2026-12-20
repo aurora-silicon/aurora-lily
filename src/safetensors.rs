@@ -18,6 +18,8 @@ const SINGLE_FILE_NAME: &str = "model.safetensors";
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SafetensorsDType {
     BF16,
+    /// IEEE 754 binary16 (converted to BF16/F32 on load where kernels expect BF16/F32).
+    F16,
     F32,
     /// Packed quantized weight codes in mlx checkpoints.
     U32,
@@ -34,6 +36,7 @@ impl SafetensorsDType {
     fn from_str(s: &str) -> Self {
         match s {
             "BF16" => Self::BF16,
+            "F16" => Self::F16,
             "F32" => Self::F32,
             "U32" => Self::U32,
             "U8" => Self::U8,
@@ -46,7 +49,7 @@ impl SafetensorsDType {
     pub fn size(&self) -> Option<usize> {
         match self {
             Self::U8 | Self::F8E4M3 => Some(1),
-            Self::BF16 => Some(2),
+            Self::BF16 | Self::F16 => Some(2),
             Self::F32 | Self::U32 => Some(4),
             Self::I64 => Some(8),
             Self::Other(_) => None,
