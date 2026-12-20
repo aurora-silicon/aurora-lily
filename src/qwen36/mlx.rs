@@ -38,8 +38,12 @@ use crate::weights::{LinearWeights, Loader, QuantWeights};
 /// was consumed (MTP drafter and vision/multimodal towers).
 const SKIP_PREFIXES: &[&str] = &[
     "language_model.mtp.",
+    "model.language_model.mtp.",
     "mtp.",
     "vision_tower.",
+    "model.vision_tower.",
+    "model.embed_vision.",
+    "model.audio_tower.",
     "model.visual.",
     "visual.",
     "multi_modal_projector.",
@@ -307,8 +311,8 @@ enum VHeadPerm {
     Cols { k_heads: usize, v_heads: usize, head_dim: usize },
 }
 
-/// Detects the trunk prefix (`"language_model.model."` or `"model."`) and
-/// the `lm_head` base name (`"language_model.lm_head"` or `"lm_head"`).
+/// Detects the trunk prefix (`"language_model.model."`, `"model.language_model."`,
+/// or `"model."`) and the `lm_head` base name.
 fn detect_prefixes(ckpt: &Checkpoint) -> Result<(&'static str, Option<&'static str>)> {
     let has = |base: &str| {
         ckpt.meta(&format!("{base}.weight")).is_some()
@@ -316,22 +320,45 @@ fn detect_prefixes(ckpt: &Checkpoint) -> Result<(&'static str, Option<&'static s
     };
     let model_prefix = if has("language_model.model.embed_tokens") {
         "language_model.model."
+    } else if has("model.language_model.embed_tokens") {
+        "model.language_model."
     } else if has("model.embed_tokens") {
         "model."
     } else {
         bail!(
             "cannot detect Qwen3.5/3.6 tensor prefix: neither \
-             language_model.model.embed_tokens nor model.embed_tokens found"
+             language_model.model.embed_tokens, model.language_model.embed_tokens, \
+             nor model.embed_tokens found"
         );
     };
     let lm_head = if has("language_model.lm_head") {
         Some("language_model.lm_head")
+    } else if has("model.language_model.lm_head") {
+        Some("model.language_model.lm_head")
     } else if has("lm_head") {
         Some("lm_head")
     } else {
         None
     };
     Ok((model_prefix, lm_head))
+}
+
+/// Detects whether zero-centered RMSNorm weights need `+1.0` applied, matching
+/// `mlx-lm`'s `qwen3_5/checkpoint.py` convention: raw HuggingFace checkpoints
+/// store `conv1d.weight` as `[C, 1, K]` (`shape[-1] != 1`) and zero-centered
+/// norms, whereas `mlx-lm`-converted checkpoints transpose `conv1d.weight` to
+/// `[C, K, 1]` (`shape[-1] == 1`) and already have `+1.0` baked into norms.
+fn detect_shift_norm_one(ckpt: &Checkpoint, cfg: &Config, prefix: &str) -> bool {
+    for il in 0..cfg.n_layer {
+        if !cfg.recurrent[il] {
+            continue;
+        }
+        let name = format!("{prefix}layers.{il}.linear_attn.conv1d.weight");
+        if let Some(meta) = ckpt.meta(&name) {
+            return meta.shape.last().copied() != Some(1);
+        }
+    }
+    true
 }
 
 /// Reads a BF16 or F32 safetensors tensor straight into a host `Vec<f32>`.
@@ -517,17 +544,23 @@ fn load_layer(
     cfg: &Config,
     prefix: &str,
     il: usize,
+    shift_norm_one: bool,
 ) -> Result<LayerW> {
     let p = format!("{prefix}layers.{il}.");
     let h = cfg.hidden;
-    let attn_norm =
-        load_norm_f32(ctx, loader, &format!("{p}input_layernorm.weight"), h, true)?;
+    let attn_norm = load_norm_f32(
+        ctx,
+        loader,
+        &format!("{p}input_layernorm.weight"),
+        h,
+        shift_norm_one,
+    )?;
     let post_norm = load_norm_f32(
         ctx,
         loader,
         &format!("{p}post_attention_layernorm.weight"),
         h,
-        true,
+        shift_norm_one,
     )?;
 
     let mixer = if cfg.recurrent[il] {
@@ -662,14 +695,14 @@ fn load_layer(
             loader,
             &format!("{sa}q_norm.weight"),
             cfg.head_dim,
-            true,
+            shift_norm_one,
         )?;
         let k_norm = load_norm_f32(
             ctx,
             loader,
             &format!("{sa}k_norm.weight"),
             cfg.head_dim,
-            true,
+            shift_norm_one,
         )?;
         Mixer::Attn(AttnW { q, k, v, o, q_norm, k_norm })
     };
@@ -955,15 +988,16 @@ pub(crate) fn load_model_locked(
             embed.clone()
         }
     };
+    let shift_norm_one = detect_shift_norm_one(loader.checkpoint(), &cfg, model_prefix);
     let output_norm = load_norm_f32(
         ctx,
         &loader,
         &format!("{model_prefix}norm.weight"),
         cfg.hidden,
-        true,
+        shift_norm_one,
     )?;
     let layers: Vec<LayerW> = (0..cfg.n_layer)
-        .map(|il| load_layer(ctx, &loader, &cfg, model_prefix, il))
+        .map(|il| load_layer(ctx, &loader, &cfg, model_prefix, il, shift_norm_one))
         .collect::<Result<_>>()?;
     loader.finish()?;
 

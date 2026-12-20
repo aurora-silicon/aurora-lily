@@ -407,5 +407,15 @@ fn loads_synthetic_ds4_mlx_checkpoint() {
     let model = load_model_inner(&ctx, &dir, false).expect("load synthetic ds4 mlx");
     assert_eq!(model.cfg.n_layer, 2);
     assert!(!model.weight_buffers().is_empty());
+    assert!(model.layers[0].out_a.mlx.is_some(), "wo_a should be native MXFP8");
+    assert_eq!(
+        model.layers[0].gate.ty,
+        GgmlType::Mxfp4,
+        "switch_mlp should repack to Mxfp4"
+    );
+    assert!(
+        model.layers[1].comp.is_some(),
+        "compressed layer 1 should load compressor"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

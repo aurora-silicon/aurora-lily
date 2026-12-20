@@ -752,8 +752,16 @@ fn synthetic_omlx_checkpoint_loads_and_runs_forward() -> Result<()> {
         assert!((got_s2[e] - l0_w2_gs[e] / NVFP4_OUTER_SCALE_DENOM).abs() < 1e-6);
     }
 
+    // QWeight::from_bytes stores F32 matrices as raw DType::I8 byte buffers.
+    let read_qweight_f32 = |t: &Tensor| -> Vec<f32> {
+        t.contents()
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect()
+    };
+
     // Check attn.rel_proj transpose [rel_len, extent] -> [extent, rel_len].
-    let rel_t_got = l0.attn_rel_bias.t.to_f32()?;
+    let rel_t_got = read_qweight_f32(&l0.attn_rel_bias.t);
     for r in 0..rel_len {
         for e in 0..window {
             let want = bf16::from_f32(rel_ref[r * window + e]).to_f32();
@@ -764,9 +772,9 @@ fn synthetic_omlx_checkpoint_loads_and_runs_forward() -> Result<()> {
     // Check layer 1 loop controller transposes (`loop_down`, `loop_gain_forget`).
     let lc = model.layers[1].loop_core.as_ref().unwrap();
     for m in 0..4 {
-        let down_got = lc.ctrl[m].down.t.to_f32()?;
-        let gain_got = lc.ctrl[m].gain.t.to_f32()?;
-        let forget_got = lc.ctrl[m].forget.t.to_f32()?;
+        let down_got = read_qweight_f32(&lc.ctrl[m].down.t);
+        let gain_got = read_qweight_f32(&lc.ctrl[m].gain.t);
+        let forget_got = read_qweight_f32(&lc.ctrl[m].forget.t);
         for r in 0..rank {
             for half in 0..2 {
                 for col in 0..h {

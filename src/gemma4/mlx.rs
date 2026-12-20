@@ -47,13 +47,40 @@ use crate::weights::QuantWeights;
 /// Tensor name prefixes skipped cleanly when loading text-only weights.
 const SKIP_PREFIXES: &[&str] = &[
     "vision_tower.",
+    "model.vision_tower.",
     "embed_vision.",
+    "model.embed_vision.",
     "audio_tower.",
+    "model.audio_tower.",
     "embed_audio.",
+    "model.embed_audio.",
     "multi_modal_projector.",
+    "model.multi_modal_projector.",
     "language_model.mtp.",
+    "model.language_model.mtp.",
     "mtp.",
 ];
+
+/// Returns `true` when `dir` is a Gemma 4 MLX / oMLX safetensors directory
+/// compatible with this loader (has `config.json` with `model_type` `gemma4` or
+/// `gemma4_text`, safetensors shards, and does not use raw-HF `experts.gate_up_proj`).
+pub fn is_mlx_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let has_weights = dir.join("model.safetensors.index.json").is_file()
+        || dir.join("model.safetensors").is_file();
+    if !has_weights || parse_hf_dir(dir).is_err() {
+        return false;
+    }
+    let Ok(ckpt) = Checkpoint::open(dir) else {
+        return false;
+    };
+    if detect_prefixes(&ckpt).is_err() {
+        return false;
+    }
+    !ckpt.names().any(|n| n.contains(".experts.gate_up_proj"))
+}
 
 /// Parsed HuggingFace / oMLX Gemma 4 configuration and derived RoPE factors.
 #[derive(Clone, Debug)]
@@ -355,6 +382,10 @@ fn parse_rope_params(tc: &Value, root: &Value) -> Result<(f32, f32, f64)> {
                     .get("partial_rotary_factor")
                     .and_then(Value::as_f64)
                     .unwrap_or(1.0);
+                ensure!(
+                    rtype == "proportional" || (partial - 1.0).abs() < 1e-6,
+                    "unsupported full_attention rope_type={rtype:?} with partial_rotary_factor={partial}"
+                );
                 (theta, partial)
             }
             None => (1_000_000.0, 1.0),
@@ -423,22 +454,25 @@ pub(crate) fn build_rope_freqs(
     Ok(ff)
 }
 
-/// Detects the text-model prefix (`"language_model.model."` vs `"model."`)
-/// and matching `lm_head` prefix (`"language_model."` vs `""`).
+/// Detects the text-model prefix (`"language_model.model."`,
+/// `"model.language_model."`, or `"model."`) and matching `lm_head` prefix.
 fn detect_prefixes(ckpt: &Checkpoint) -> Result<(&'static str, &'static str)> {
     if ckpt.meta("language_model.model.embed_tokens.weight").is_some() {
         Ok(("language_model.model.", "language_model."))
+    } else if ckpt.meta("model.language_model.embed_tokens.weight").is_some() {
+        Ok(("model.language_model.", "model.language_model."))
     } else if ckpt.meta("model.embed_tokens.weight").is_some() {
         Ok(("model.", ""))
     } else {
         bail!(
-            "Gemma 4 MLX checkpoint has neither language_model.model.embed_tokens.weight \
-             nor model.embed_tokens.weight"
+            "Gemma 4 MLX checkpoint has neither language_model.model.embed_tokens.weight, \
+             model.language_model.embed_tokens.weight, nor model.embed_tokens.weight"
         )
     }
 }
 
-/// Computes a stable identity tag from `config.json` and shard metadata.
+/// Computes a stable identity tag from `config.json` and shard generations
+/// (dev, inode, ctime, size) so in-place re-conversions invalidate disk cache.
 fn dir_checkpoint_id(ctx: &MetalContext, dir: &Path) -> Result<String> {
     let mut key = Vec::new();
     key.extend_from_slice(b"gemma4-mlx-v1:");
@@ -456,9 +490,13 @@ fn dir_checkpoint_id(ctx: &MetalContext, dir: &Path) -> Result<String> {
         .collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
+        let path = entry.path();
         let meta = entry.metadata()?;
         key.extend_from_slice(entry.file_name().to_string_lossy().as_bytes());
         key.extend_from_slice(&meta.len().to_le_bytes());
+        key.extend_from_slice(
+            crate::engine::checkpoint::file_generation(&path)?.as_bytes(),
+        );
     }
     let hash = crate::sha256::hex(&crate::sha256::sha256(&key));
     let id = format!("gemma4-mlx-{hash}");

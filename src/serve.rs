@@ -1861,20 +1861,29 @@ fn has_native_backend(model_dir: &Path, model_type: &str) -> bool {
         if model_type == crate::mistral5::ARCH {
             return crate::mistral5::candidate(model_dir);
         }
-        return matches!(
+        if matches!(
             model_type,
-            "qwen4_exp"
-                | "qwen4_moe"
-                | crate::qwen36::config::ARCH
+            crate::qwen36::config::ARCH
                 | crate::qwen36::config::ARCH_DENSE
                 | "qwen3_5"
                 | "qwen3_5_text"
                 | "qwen3_5_moe"
-                | crate::gemma4::config::ARCH
-                | crate::glm53::config::ARCH
-                | "glm5_next"
-                | crate::deepseek4::config::ARCH
-                | "deepseek_v4"
+        ) {
+            return crate::qwen36::mlx::is_mlx_dir(model_dir);
+        }
+        if matches!(model_type, crate::gemma4::config::ARCH | "gemma4_text") {
+            return crate::gemma4::mlx::is_mlx_dir(model_dir);
+        }
+        if matches!(model_type, crate::glm53::config::ARCH | "glm5_next") {
+            return crate::glm53::mlx::is_mlx_dir(model_dir);
+        }
+        if matches!(model_type, crate::deepseek4::config::ARCH | "deepseek_v4") {
+            return crate::deepseek4::mlx::is_mlx_dir(model_dir);
+        }
+        return matches!(
+            model_type,
+            "qwen4_exp"
+                | "qwen4_moe"
                 | crate::inkling2::config::ARCH_LOOP
                 | crate::inkling2::config::ARCH_PLAIN
         );

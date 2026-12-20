@@ -221,7 +221,10 @@ impl Tokenizer {
                 v.get("model_type").and_then(|m| m.as_str()).map(str::to_string)
             });
         match dir_model_type.as_deref() {
-            Some(crate::gemma4::config::ARCH) => {
+            Some(crate::gemma4::config::ARCH | "gemma4_text") => {
+                if let Some(id) = t.inner.token_to_id("<|tool_response>") {
+                    t.add_stop_tokens(&[id]);
+                }
                 t.legacy_nothink_rewrite = false;
                 t.tool_grammar = crate::serve::tools::ToolGrammar::Gemma;
                 t.bos_token = Some("<bos>".to_string());
@@ -231,6 +234,14 @@ impl Tokenizer {
                 t.tool_grammar = crate::serve::tools::ToolGrammar::Glm;
             }
             Some(crate::deepseek4::config::ARCH | "deepseek_v4") => {
+                if let Some(id) = t.inner.token_to_id("<｜User｜>") {
+                    t.add_stop_tokens(&[id]);
+                }
+                if t.bos_token.is_none()
+                    && t.inner.token_to_id("<｜begin▁of▁sentence｜>").is_some()
+                {
+                    t.bos_token = Some("<｜begin▁of▁sentence｜>".to_string());
+                }
                 t.legacy_nothink_rewrite = false;
                 t.tool_grammar = crate::serve::tools::ToolGrammar::Dsml;
             }
