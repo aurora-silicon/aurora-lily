@@ -963,24 +963,23 @@ fn checkpoint_model_type_detects_graph_ir_and_preserves_native() {
         crate::graph_ir::ARCH
     );
 
-    // 4. Native oMLX directory model_types (qwen3_5, gemma4, glm5_next, deepseek_v4)
-    //    preserve native dispatch unless overridden by LILY_USE_GRAPH_IR=1.
+    // 4. Directories declaring an oMLX model_type without compatible native
+    //    safetensors weights still route to graph_ir / --auto-wire cleanly
+    //    (preventing raw HF layouts or existing lily-graph.json directories
+    //    from failing hard in a native loader).
     for mt in ["qwen3_5", "gemma4", "glm5_next", "deepseek_v4"] {
-        let dir = TempDir::new(&format!("detect-omlx-{mt}"));
+        let dir = TempDir::new(&format!("detect-omlx-no-weights-{mt}"));
         fs::write(
             dir.path().join("config.json"),
             serde_json::to_vec(&json!({ "model_type": mt })).expect("cfg"),
         )
         .expect("write config");
-        assert!(!crate::serve::needs_auto_wire_with(dir.path(), false));
+        assert!(crate::serve::needs_auto_wire_with(dir.path(), false));
         fs::write(dir.path().join("lily-graph.json"), &spec_json).expect("write graph");
+        assert!(!crate::serve::needs_auto_wire_with(dir.path(), false));
         assert_eq!(
-            crate::serve::checkpoint_model_type_with(dir.path(), false).expect("native"),
-            mt
-        );
-        assert_eq!(
-            crate::serve::checkpoint_model_type_with(dir.path(), true)
-                .expect("override"),
+            crate::serve::checkpoint_model_type_with(dir.path(), false)
+                .expect("fallback graph_ir"),
             crate::graph_ir::ARCH
         );
     }

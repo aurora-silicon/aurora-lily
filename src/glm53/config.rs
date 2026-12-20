@@ -245,7 +245,7 @@ impl Config {
                         n.as_u64().context("eos_token_id must be unsigned")?,
                     )
                     .context("eos_token_id out of u32 range")?;
-                    Ok((id, 154827, 154829))
+                    Ok((id, id, id))
                 }
                 serde_json::Value::Array(arr) if !arr.is_empty() => {
                     let id = |i: usize, fallback: u32| -> Result<u32> {

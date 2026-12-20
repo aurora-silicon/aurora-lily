@@ -52,21 +52,51 @@ pub(crate) fn empty_gguf() -> Result<Gguf> {
     Gguf::open(&path)
 }
 
-/// Computes a deterministic checkpoint identity for a safetensors directory.
+/// Returns `true` when `dir` is a GLM-5.3 / `glm5_next` MLX / oMLX safetensors
+/// directory compatible with this loader.
+pub fn is_mlx_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let has_weights = dir.join("model.safetensors.index.json").is_file()
+        || dir.join("model.safetensors").is_file();
+    if !has_weights {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    Config::from_config_json(&val).is_ok()
+}
+
+/// Computes a deterministic checkpoint identity for a safetensors directory,
+/// hashing `config.json` and every shard's `file_generation` (dev, inode, ctime,
+/// size) so in-place re-conversions invalidate disk-tier caches.
 pub(crate) fn dir_checkpoint_id(dir: &Path, cfg_bytes: &[u8]) -> Result<String> {
     let mut material = Vec::with_capacity(cfg_bytes.len() + 256);
-    material.extend_from_slice(b"mlx-dir-v1\0");
+    material.extend_from_slice(b"mlx-dir-v2\0");
     material.extend_from_slice(cfg_bytes);
-    let idx = dir.join("model.safetensors.index.json");
-    if idx.is_file() {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .with_context(|| format!("listing {}", dir.display()))?
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let n = e.file_name();
+            let s = n.to_string_lossy();
+            s.ends_with(".safetensors") || s == "model.safetensors.index.json"
+        })
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
         material.push(b'\0');
-        material.extend_from_slice(&std::fs::read(&idx)?);
-    } else {
-        let single = dir.join("model.safetensors");
-        if single.is_file() {
-            let meta = std::fs::metadata(&single)?;
-            material.extend_from_slice(&meta.len().to_le_bytes());
-        }
+        material.extend_from_slice(entry.file_name().to_string_lossy().as_bytes());
+        material.push(b'=');
+        material.extend_from_slice(
+            crate::engine::checkpoint::file_generation(&path)?.as_bytes(),
+        );
     }
     let hash = crate::sha256::hex(&crate::sha256::sha256(&material));
     let generation = crate::engine::checkpoint::file_generation(dir)?;
@@ -209,7 +239,10 @@ impl<'a> MlxReader<'a> {
             self.ckpt.read(name)?
         };
         let vals = match &meta.dtype {
-            SafetensorsDType::F32 => bytemuck::cast_slice::<u8, f32>(&raw).to_vec(),
+            SafetensorsDType::F32 => raw
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect(),
             SafetensorsDType::BF16 => raw
                 .chunks_exact(2)
                 .map(|b| bf16::from_le_bytes([b[0], b[1]]).to_f32())
@@ -313,8 +346,14 @@ impl<'a> MlxReader<'a> {
                 w_rows == expected_rows && s_rows == expected_rows,
                 "{base}: rows {w_rows}/{s_rows}, expected {expected_rows}"
             );
-            let w_last = *wm.shape.last().expect("shape");
-            let s_last = *sm.shape.last().expect("shape");
+            let w_last = *wm
+                .shape
+                .last()
+                .ok_or_else(|| anyhow::anyhow!("{w_name}: empty shape"))?;
+            let s_last = *sm
+                .shape
+                .last()
+                .ok_or_else(|| anyhow::anyhow!("{s_name}: empty shape"))?;
             ensure!(
                 s_last > 0 && expected_cols.is_multiple_of(s_last),
                 "{base}: bad scales width {s_last} for cols {expected_cols}"
@@ -364,10 +403,8 @@ impl<'a> MlxReader<'a> {
                 "{base}: unexpected scale-only quant (gs={group_size}, scale dtype={:?})",
                 sm.dtype
             );
-            let spec_mode = quant_spec(self.cfg_val, base).map(|(_, _, m)| m);
             ensure!(
-                spec_mode != Some("mxfp4")
-                    && wm.shape.last().copied() != Some(expected_cols / 8),
+                !(wm.dtype == SafetensorsDType::U32 && w_last == expected_cols / 8),
                 "{base}: MXFP4 weight must be converted with the MXFP4 repacker"
             );
             ensure!(
@@ -407,7 +444,8 @@ impl<'a> MlxReader<'a> {
             wm.shape
         );
         let rows: usize = wm.shape[..wm.shape.len() - 1].iter().product();
-        let cols = *wm.shape.last().expect("shape");
+        let cols =
+            *wm.shape.last().ok_or_else(|| anyhow::anyhow!("{w_name}: empty shape"))?;
         ensure!(
             rows == expected_rows && cols == expected_cols,
             "{w_name}: shape [{rows}, {cols}], expected [{expected_rows}, {expected_cols}]"
@@ -489,14 +527,25 @@ impl<'a> MlxReader<'a> {
         let b_raw = self.ckpt.read(&b_name)?;
         let wm = self.meta(&format!("{base}.weight"))?;
         let sm = self.meta(&format!("{base}.scales"))?;
-        let w_last = *wm.shape.last().expect("shape");
-        let s_last = *sm.shape.last().expect("shape");
+        let w_last = *wm
+            .shape
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("{base}.weight: empty shape"))?;
+        let s_last = *sm
+            .shape
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("{base}.scales: empty shape"))?;
         let gs = cols / s_last;
         let bits = w_last / (cols / 32);
         let mask = (1u32 << bits) - 1;
-        let words = bytemuck::cast_slice::<u8, u32>(&w_raw);
-        let scales = bytemuck::cast_slice::<u8, u16>(&s_raw);
-        let biases = bytemuck::cast_slice::<u8, u16>(&b_raw);
+        let words: Vec<u32> = w_raw
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let scales: Vec<u16> =
+            s_raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        let biases: Vec<u16> =
+            b_raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
         let mut out = Vec::with_capacity(rows * cols);
         for r in 0..rows {
             for c in 0..cols {
@@ -613,6 +662,8 @@ pub(crate) fn load_model_inner(
 
     let model_prefix = if r.has("language_model.model.embed_tokens.weight") {
         "language_model.model."
+    } else if r.has("model.language_model.embed_tokens.weight") {
+        "model.language_model."
     } else if r.has("model.embed_tokens.weight") {
         "model."
     } else {
@@ -620,6 +671,8 @@ pub(crate) fn load_model_inner(
     };
     let lm_head_base = if r.has("language_model.lm_head.weight") {
         "language_model.lm_head"
+    } else if r.has("model.language_model.lm_head.weight") {
+        "model.language_model.lm_head"
     } else if r.has("lm_head.weight") {
         "lm_head"
     } else {
@@ -628,6 +681,12 @@ pub(crate) fn load_model_inner(
 
     let h = cfg.hidden;
     let embed = r.qweight(&format!("{model_prefix}embed_tokens"), h, cfg.vocab)?;
+    ensure!(
+        embed.mlx.is_some() || embed.ty == GgmlType::Q8_0,
+        "GLM-5.3 MLX checkpoint {model_prefix}embed_tokens must be MLX-quantized \
+         (got unquantized {:?})",
+        embed.ty
+    );
     let output = r.qweight(lm_head_base, h, cfg.vocab)?;
     let output_norm = r.tensor_f32(&format!("{model_prefix}norm.weight"), Some(h))?;
 

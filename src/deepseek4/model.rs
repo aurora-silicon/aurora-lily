@@ -106,7 +106,7 @@ pub struct Ds4Model {
     mapped: Option<Mapped>,
     extra_buffers: Vec<Buffer>,
     pub(super) stop_ids: Option<Vec<u32>>,
-    layers: Vec<LayerW>,
+    pub(super) layers: Vec<LayerW>,
     embed: QWeight,
     output: QWeight,
     output_norm: Tensor,
@@ -1420,7 +1420,8 @@ impl Ds4Model {
             }
             pass.memory_barrier()?;
         }
-        let matrix = m > exact && cfg.n_head.is_multiple_of(16);
+        let matrix =
+            m > exact && cfg.n_head.is_multiple_of(16) && l.out_a.mlx.is_none();
         for run in layout.runs() {
             let st = run.state;
             let ls = &st.layers[il];

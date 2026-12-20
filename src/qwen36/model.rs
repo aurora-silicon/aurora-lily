@@ -184,7 +184,7 @@ pub struct Qwen36Model {
     /// ([`Self::build_draft_head`]); trunk verification always reads `output`
     /// so greedy output stays bit-identical.
     draft_head: Option<QWeight>,
-    output_norm: Tensor,
+    pub(super) output_norm: Tensor,
     /// K/V cache element format.
     pub kv_format: KvFormat,
     /// Storage format for cached GDN recurrent-state checkpoints (`--cached-states`).
@@ -3572,14 +3572,7 @@ impl Qwen36Model {
             gemv_sets_chunked(ctx, pass, &sets, &sc.xn, m)?;
         } else if f.router.mlx.is_some() || f.sh_gate_inp.mlx.is_some() {
             let sets = [(&f.router, &sc.rlogits), (&f.sh_gate_inp, &sc.shg)];
-            ProjectionRows { len: m, gemv_limit: m }.project(
-                ctx,
-                pass,
-                &sets,
-                &sc.xn,
-                None,
-                g::GemvMode::Standard,
-            )?;
+            self.proj(ctx, pass, &sets, &sc.xn, xb, m, sc)?;
         } else {
             k::router_logits(
                 ctx,
@@ -3609,7 +3602,7 @@ impl Qwen36Model {
         }
         g::swiglu(ctx, pass, &sc.sfg, &sc.sfu, &sc.sfm, m * cfg.ff_shared, 0.0)?;
         pass.memory_barrier()?;
-        if m > sc.gemv_limit() && self.fused_experts() {
+        if m > sc.gemv_limit() && f.gate.mlx.is_none() {
             // A prompt run: the gated shared expert, then the routed experts
             // grouped by expert on the matrix units add their sum to it.
             let xb = self.bf16_input(ctx, pass, sc, &sc.sfm, cfg.ff_shared, m)?;

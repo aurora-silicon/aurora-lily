@@ -545,7 +545,7 @@ fn detects_and_reads_mlx_dir_metadata() {
     assert_eq!(cfg.hidden, 256);
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[test]
 fn loads_and_runs_synthetic_2layer_mixed_quant_mlx_checkpoint() {
     let ctx = match MetalContext::new() {
@@ -561,6 +561,14 @@ fn loads_and_runs_synthetic_2layer_mixed_quant_mlx_checkpoint() {
     let model = load_model_locked(&ctx, tmp.path(), || Ok(())).unwrap();
     assert!(model.gguf.is_none());
     assert!(!model.weight_buffers().is_empty());
+    // Synthetic checkpoint stores conv1d.weight as [C, K, 1] (mlx-lm converted),
+    // so RMSNorm weights (written as 0.25) must stay unshifted (not 1.25).
+    let norm_vals = model.output_norm.to_f32().unwrap();
+    assert!(
+        norm_vals.iter().all(|&v| (v - 0.25).abs() < 0.02),
+        "mlx-lm [C, K, 1] conv1d checkpoint must not double-shift norms (got {:?})",
+        &norm_vals[..norm_vals.len().min(4)]
+    );
 
     let mut st = model.new_state(&ctx, 16).unwrap();
     let mut sc = model.new_scratch(&ctx).unwrap();

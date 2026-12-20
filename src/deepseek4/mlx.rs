@@ -35,6 +35,26 @@ use crate::tensor::{DType, Tensor};
 /// elements).
 pub const MXFP4_BLOCK_BYTES: usize = 17;
 
+/// Returns `true` when `dir` is a DeepSeek V4 (`deepseek_v4`) MLX / oMLX
+/// safetensors directory compatible with this loader.
+pub fn is_mlx_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let has_weights = dir.join("model.safetensors.index.json").is_file()
+        || dir.join("model.safetensors").is_file();
+    if !has_weights {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    Config::from_config_json(&val).is_ok()
+}
+
 /// Repacks MLX MXFP4 (`words`: sequential LSB-first 4-bit E2M1 codes, 8 per
 /// `u32`, `4` words per 32-element block; `scales`: 1 UE8M0 byte per 32-element
 /// block) into GGML `block_mxfp4` split-half layout (`dst`: 17 bytes per block,
@@ -208,7 +228,10 @@ fn load_switch_mlp_weight(
             );
             let w_raw = r.ckpt.read(&w_name)?;
             let s_raw = r.ckpt.read(&s_name)?;
-            let words = bytemuck::cast_slice::<u8, u32>(&w_raw);
+            let words: Vec<u32> = w_raw
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
             let total_bytes = expected_rows * (expected_cols / 32) * MXFP4_BLOCK_BYTES;
             let buf = r.ctx.new_buffer(total_bytes)?;
             // SAFETY: freshly allocated shared buffer of exact total_bytes.
@@ -218,7 +241,7 @@ fn load_switch_mlp_weight(
                     total_bytes,
                 )
             };
-            repack_mlx_mxfp4_to_ggml(words, &s_raw, dst)?;
+            repack_mlx_mxfp4_to_ggml(&words, &s_raw, dst)?;
             r.buffers.push(buf.clone());
             let t = Tensor::from_buffer(buf, &[total_bytes], DType::I8)?;
             return QWeight::new(t, GgmlType::Mxfp4, expected_cols, expected_rows);
@@ -249,16 +272,25 @@ fn load_tid2eid(
         r.ckpt.read(&name)?
     };
     let ids: Vec<i32> = match &meta.dtype {
-        SafetensorsDType::Other(s) if s == "I32" => {
-            bytemuck::cast_slice::<u8, i32>(&raw).to_vec()
-        }
-        SafetensorsDType::U32 => bytemuck::cast_slice::<u8, u32>(&raw)
-            .iter()
-            .map(|&v| i32::try_from(v).context("tid2eid entry exceeds i32"))
+        SafetensorsDType::Other(s) if s == "I32" => raw
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+        SafetensorsDType::U32 => raw
+            .chunks_exact(4)
+            .map(|b| {
+                i32::try_from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .context("tid2eid entry exceeds i32")
+            })
             .collect::<Result<_>>()?,
-        SafetensorsDType::I64 => bytemuck::cast_slice::<u8, i64>(&raw)
-            .iter()
-            .map(|&v| i32::try_from(v).context("tid2eid entry exceeds i32"))
+        SafetensorsDType::I64 => raw
+            .chunks_exact(8)
+            .map(|b| {
+                i32::try_from(i64::from_le_bytes([
+                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                ]))
+                .context("tid2eid entry exceeds i32")
+            })
             .collect::<Result<_>>()?,
         other => bail!("{name}: unsupported tid2eid dtype {other:?}"),
     };
@@ -300,6 +332,8 @@ pub(crate) fn load_model_inner(
 
     let model_prefix = if r.has("language_model.model.embed_tokens.weight") {
         "language_model.model."
+    } else if r.has("model.language_model.embed_tokens.weight") {
+        "model.language_model."
     } else if r.has("model.embed_tokens.weight") {
         "model."
     } else {
@@ -307,6 +341,8 @@ pub(crate) fn load_model_inner(
     };
     let lm_head_base = if r.has("language_model.lm_head.weight") {
         "language_model.lm_head"
+    } else if r.has("model.language_model.lm_head.weight") {
+        "model.language_model.lm_head"
     } else if r.has("lm_head.weight") {
         "lm_head"
     } else {
@@ -315,6 +351,12 @@ pub(crate) fn load_model_inner(
 
     let h = cfg.hidden;
     let embed = r.qweight(&format!("{model_prefix}embed_tokens"), h, cfg.vocab)?;
+    ensure!(
+        embed.mlx.is_some() || embed.ty == GgmlType::F16,
+        "DeepSeek V4 MLX checkpoint {model_prefix}embed_tokens must be MLX-quantized \
+         or F16 (got {:?})",
+        embed.ty
+    );
     let output = r.qweight(lm_head_base, h, cfg.vocab)?;
     let output_norm = r.tensor_f32(&format!("{model_prefix}norm.weight"), Some(h))?;
     let hc_head_prefix = format!("{model_prefix}hc_head");
@@ -444,6 +486,42 @@ pub(crate) fn load_model_inner(
             None
         };
 
+        let gate = load_switch_mlp_weight(
+            &mut r,
+            &format!("{fp}.switch_mlp.gate_proj"),
+            h,
+            cfg.n_expert * cfg.ff_expert,
+        )?;
+        let up = load_switch_mlp_weight(
+            &mut r,
+            &format!("{fp}.switch_mlp.up_proj"),
+            h,
+            cfg.n_expert * cfg.ff_expert,
+        )?;
+        let down = load_switch_mlp_weight(
+            &mut r,
+            &format!("{fp}.switch_mlp.down_proj"),
+            cfg.ff_expert,
+            cfg.n_expert * h,
+        )?;
+        let all_mlx = gate.mlx.is_some() && up.mlx.is_some() && down.mlx.is_some();
+        let all_mxfp4 = gate.mlx.is_none()
+            && up.mlx.is_none()
+            && down.mlx.is_none()
+            && gate.ty == GgmlType::Mxfp4
+            && up.ty == GgmlType::Mxfp4
+            && down.ty == GgmlType::Mxfp4;
+        ensure!(
+            all_mlx || all_mxfp4,
+            "layer {il}: switch_mlp gate/up/down must all be MLX-quantized or all MXFP4 \
+             (got {:?}/{:?}/{:?}, mlx={}/{}/{})",
+            gate.ty,
+            up.ty,
+            down.ty,
+            gate.mlx.is_some(),
+            up.mlx.is_some(),
+            down.mlx.is_some()
+        );
         layers.push(LayerW {
             attn_norm,
             ffn_norm,
@@ -467,24 +545,9 @@ pub(crate) fn load_model_inner(
             router: r.qweight(&format!("{fp}.gate"), h, cfg.n_expert)?,
             bias,
             hash,
-            gate: load_switch_mlp_weight(
-                &mut r,
-                &format!("{fp}.switch_mlp.gate_proj"),
-                h,
-                cfg.n_expert * cfg.ff_expert,
-            )?,
-            up: load_switch_mlp_weight(
-                &mut r,
-                &format!("{fp}.switch_mlp.up_proj"),
-                h,
-                cfg.n_expert * cfg.ff_expert,
-            )?,
-            down: load_switch_mlp_weight(
-                &mut r,
-                &format!("{fp}.switch_mlp.down_proj"),
-                cfg.ff_expert,
-                cfg.n_expert * h,
-            )?,
+            gate,
+            up,
+            down,
             sh_gate: r.qweight(
                 &format!("{fp}.shared_experts.gate_proj"),
                 h,

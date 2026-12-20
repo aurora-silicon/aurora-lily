@@ -36,7 +36,7 @@ macro_rules! generation_backends {
                     | "qwen3_5_text"
                     | "qwen3_5_moe",
             gemma4, $crate::gemma4::Gemma4Model, "LILY_GEMMA4_GGUF", true,
-                $crate::gemma4::config::ARCH,
+                $crate::gemma4::config::ARCH | "gemma4_text",
             glm53, $crate::glm53::Glm53Model, "LILY_GLM53_GGUF", true,
                 $crate::glm53::config::ARCH | "glm5_next",
             deepseek4, $crate::deepseek4::Ds4Model, "LILY_DS4_GGUF", true,

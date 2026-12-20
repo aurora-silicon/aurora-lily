@@ -23,8 +23,8 @@
 //!      `global_scale`): lossless parallel repack to GGML `block_nvfp4` with
 //!      outer scale `global_scale[e] / 2688.0`.
 //!    - Affine (`bits ∈ {2,3,4,5,6,8}`, `gs ∈ {32,64,128}`) and MXFP8 experts:
-//!      repacked to `GgmlType::Q8_0` so all existing Inkling-2 SITU MoE kernels
-//!      run unchanged.
+//!      lossily requantized to `GgmlType::Q8_0` (using ~2x memory for 4-bit
+//!      stacks) so all existing Inkling-2 SITU MoE kernels run unchanged.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
