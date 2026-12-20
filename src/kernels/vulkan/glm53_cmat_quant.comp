@@ -12,9 +12,7 @@
 //
 // Kernels:
 //   - glm53_cmat_q4_k_n16_sk4:  NB=1, SK=4, SG_N=1, 16 rows/WG, 128 threads/WG
-//   - glm53_cmat_q4_k_n32_sg4:  NB=2, SK=1, SG_N=4, 128 rows/WG, 128 threads/WG (no shared mem)
 //   - glm53_cmat_q8_0_n16_sk4:  NB=1, SK=4, SG_N=1, 16 rows/WG, 128 threads/WG
-//   - glm53_cmat_q8_0_n32_sg4:  NB=2, SK=1, SG_N=4, 128 rows/WG, 128 threads/WG (no shared mem)
 //
 // Common ABI (9 buffer bindings + 9 u32 params = 18 slots):
 //   Buffers: 0 X (F32), 1..4 W0..W3, 5..8 Y0..Y3 (F32)
@@ -31,21 +29,11 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Cma
 #define CMATQ_NB 1
 #define CMATQ_SK 4
 #define CMATQ_SG_N 1
-#elif defined(KERNEL_glm53_cmat_q4_k_n32_sg4)
-#define CMATQ_Q4K
-#define CMATQ_NB 2
-#define CMATQ_SK 1
-#define CMATQ_SG_N 4
 #elif defined(KERNEL_glm53_cmat_q8_0_n16_sk4)
 #define CMATQ_Q8_0
 #define CMATQ_NB 1
 #define CMATQ_SK 4
 #define CMATQ_SG_N 1
-#elif defined(KERNEL_glm53_cmat_q8_0_n32_sg4)
-#define CMATQ_Q8_0
-#define CMATQ_NB 2
-#define CMATQ_SK 1
-#define CMATQ_SG_N 4
 #endif
 
 #ifdef CMATQ_NB

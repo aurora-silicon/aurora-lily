@@ -5839,3 +5839,218 @@ fn check_wide_gemv(ty: GgmlType, cols: usize, seed: u64) {
     want.resize(6 * w.rows + TAIL, UNWRITTEN);
     assert_close(&y.to_f32().unwrap(), &want, 5e-5, 5e-5);
 }
+
+/// CMAT fast paths in `gemv_dispatch` and `gemv_cmat_bf16_sets_x3` must validate
+/// all sets up front so a mismatched or invalid later set returns `Err` without
+/// encoding a partial dispatch for earlier eligible sets.
+#[test]
+fn gemv_cmat_rejects_mismatched_sets_before_dispatch() {
+    let ctx = ctx();
+    if !cfg!(target_os = "linux") || !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(20261224);
+    let cols = 256usize;
+    let rows = 1024usize;
+    let w_bf16 = QWeight::from_bytes(
+        &ctx,
+        &random_blocks(&mut rng, GgmlType::Bf16, rows * cols),
+        GgmlType::Bf16,
+        cols,
+        rows,
+    )
+    .unwrap();
+    let w_bf16_sk8 = QWeight::from_bytes(
+        &ctx,
+        &random_blocks(&mut rng, GgmlType::Bf16, 512 * cols),
+        GgmlType::Bf16,
+        cols,
+        512,
+    )
+    .unwrap();
+    let w_bf16_wide_k = QWeight::from_bytes(
+        &ctx,
+        &random_blocks(&mut rng, GgmlType::Bf16, rows * (cols * 2)),
+        GgmlType::Bf16,
+        cols * 2,
+        rows,
+    )
+    .unwrap();
+    let w_q8 = QWeight::from_bytes(
+        &ctx,
+        &random_blocks(&mut rng, GgmlType::Q8_0, rows * cols),
+        GgmlType::Q8_0,
+        cols,
+        rows,
+    )
+    .unwrap();
+    let w_q4 = QWeight::from_bytes(
+        &ctx,
+        &random_blocks(&mut rng, GgmlType::Q4K, rows * cols),
+        GgmlType::Q4K,
+        cols,
+        rows,
+    )
+    .unwrap();
+
+    const UNWRITTEN: f32 = 1234.5;
+    let sentinel = vec![UNWRITTEN; 12 * rows];
+    let x_f32 = tensor(&ctx, &f32s(&mut rng, 12 * cols, -1.0, 1.0));
+    let y_bad_dtype = Tensor::zeros(&ctx, &[12 * rows], DType::BF16).unwrap();
+
+    // 1. Mismatched types in `gemv_sets` BF16 cmat path (m = 4).
+    let y0 = tensor(&ctx, &sentinel[..4 * rows]);
+    let y1 = tensor(&ctx, &sentinel[..4 * rows]);
+    let mut err_seen = false;
+    run(&ctx, |p| {
+        err_seen =
+            gemv_sets(&ctx, p, &[(&w_bf16, &y0), (&w_q8, &y1)], &x_f32, 4).is_err();
+    });
+    assert!(err_seen, "expected type mismatch error in gemv_sets BF16 cmat");
+    assert_eq!(y0.to_f32().unwrap(), sentinel[..4 * rows], "partial dispatch wrote y0");
+
+    // 2. Mismatched cols in `gemv_sets` BF16 cmat path (m = 4).
+    let y0 = tensor(&ctx, &sentinel[..4 * rows]);
+    let y1 = tensor(&ctx, &sentinel[..4 * rows]);
+    let mut err_seen = false;
+    run(&ctx, |p| {
+        err_seen =
+            gemv_sets(&ctx, p, &[(&w_bf16, &y0), (&w_bf16_wide_k, &y1)], &x_f32, 4)
+                .is_err();
+    });
+    assert!(err_seen, "expected width mismatch error in gemv_sets BF16 cmat");
+    assert_eq!(y0.to_f32().unwrap(), sentinel[..4 * rows], "partial dispatch wrote y0");
+
+    // 3. Mismatched types in `gemv_sets` Q8_0 cmat_quant path (m = 12).
+    let y0 = tensor(&ctx, &sentinel);
+    let y1 = tensor(&ctx, &sentinel);
+    let mut err_seen = false;
+    run(&ctx, |p| {
+        err_seen =
+            gemv_sets(&ctx, p, &[(&w_q8, &y0), (&w_q4, &y1)], &x_f32, 12).is_err();
+    });
+    assert!(err_seen, "expected type mismatch error in gemv_sets cmat_quant");
+    assert_eq!(y0.to_f32().unwrap(), sentinel, "partial dispatch wrote y0");
+
+    // 4. Non-F32 output in later set of `gemv_sets` BF16 cmat path (m = 4).
+    let y0 = tensor(&ctx, &sentinel[..4 * rows]);
+    let mut err_seen = false;
+    run(&ctx, |p| {
+        err_seen =
+            gemv_sets(&ctx, p, &[(&w_bf16, &y0), (&w_bf16, &y_bad_dtype)], &x_f32, 4)
+                .is_err();
+    });
+    assert!(err_seen, "expected dtype error in gemv_sets BF16 cmat");
+    assert_eq!(y0.to_f32().unwrap(), sentinel[..4 * rows], "partial dispatch wrote y0");
+
+    // 5. Invalid later tier in `gemv_cmat_bf16_sets_x3` must fail before encoding sk8.
+    let y_sk8 = tensor(&ctx, &sentinel[..4 * 512]);
+    let y_short = zeros(&ctx, 16);
+    let mut err_seen = false;
+    run(&ctx, |p| {
+        err_seen = gemv_cmat_bf16_sets_x3(
+            &ctx,
+            p,
+            [&x_f32, &x_f32, &x_f32],
+            &[(&w_bf16_sk8, &y_sk8, 0), (&w_bf16, &y_short, 0)],
+            4,
+        )
+        .is_err();
+    });
+    assert!(err_seen, "expected short-output error in gemv_cmat_bf16_sets_x3");
+    assert_eq!(
+        y_sk8.to_f32().unwrap(),
+        sentinel[..4 * 512],
+        "sk8 tier must not encode before validating sk4 tier"
+    );
+}
+
+/// `GemvMode::WideVerify` for Q8_0 (`cols >= 1024`, `rows >= 1024`) must stay on
+/// the exact-F32 `g16_gemv_q8_0_r1_m1..16` kernel across `m = 1..=16` instead of
+/// switching into BF16 `cmat_q8_0` at `m = 9..=16`.
+#[test]
+fn gemv_wide_verify_q8_0_large_rows_stays_bit_exact_m1_to_m16() {
+    let ctx = ctx();
+    if !(cfg!(target_os = "linux") && ctx.matrix_units() && g16_wide_enabled()) {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(20261225);
+    let (rows, cols) = (1024usize, 1024usize);
+    let raw = random_blocks(&mut rng, GgmlType::Q8_0, rows * cols);
+    let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
+    let cpu = mat(GgmlType::Q8_0, &raw, rows, cols);
+    let x_all = f32s(&mut rng, GEMV_MAX_ROWS_VERIFY * cols, -1.0, 1.0);
+    let l = GemvLayout { x_group: rows, x_row_stride: cols, y_row_stride: 0 };
+
+    let mut m1_bits: Vec<Vec<u32>> = Vec::with_capacity(GEMV_MAX_ROWS_VERIFY);
+    for i in 0..GEMV_MAX_ROWS_VERIFY {
+        let tx = tensor(&ctx, &x_all[i * cols..(i + 1) * cols]);
+        let y = zeros(&ctx, rows);
+        run(&ctx, |p| {
+            gemv_dispatch(&ctx, p, &[(&w, &y)], &tx, 1, l, GemvMode::WideVerify)
+                .unwrap()
+        });
+        let got = y.to_f32().unwrap();
+        assert_close(&got, &cpu.mv(&x_all[i * cols..(i + 1) * cols]), 5e-5, 5e-5);
+        m1_bits.push(got.iter().map(|v| v.to_bits()).collect());
+    }
+    for m in [9usize, 12, 16] {
+        let tx = tensor(&ctx, &x_all[..m * cols]);
+        let y = zeros(&ctx, m * rows);
+        run(&ctx, |p| {
+            gemv_dispatch(&ctx, p, &[(&w, &y)], &tx, m, l, GemvMode::WideVerify)
+                .unwrap()
+        });
+        let got = y.to_f32().unwrap();
+        for i in 0..m {
+            let row_bits: Vec<u32> =
+                got[i * rows..(i + 1) * rows].iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                row_bits, m1_bits[i],
+                "WideVerify Q8_0 rows={rows} m={m} row={i} drifted from exact-F32 m=1"
+            );
+        }
+    }
+}
+
+/// `GemvMode::R2` for Q8_0 (`cols = 1024`, `rows >= 1024`, DeepSeek V4 `q_b`)
+/// must stay on the exact-F32 `r2` kernel via 8-row chunks rather than
+/// switching into BF16 `cmat_q8_0` at `m = 9..=16`.
+#[test]
+fn gemv_r2_q8_0_large_rows_stays_bit_exact_m1_to_m16() {
+    let ctx = ctx();
+    if !cfg!(target_os = "linux") || !ctx.matrix_units() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(20261226);
+    let (rows, cols) = (1024usize, 1024usize);
+    let raw = random_blocks(&mut rng, GgmlType::Q8_0, rows * cols);
+    let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
+    assert_eq!(GemvMode::R2.max_rows_for(&ctx, &w), GEMV_MAX_ROWS_WIDE);
+    let cpu = mat(GgmlType::Q8_0, &raw, rows, cols);
+    let x_all = f32s(&mut rng, GEMV_MAX_ROWS_VERIFY * cols, -1.0, 1.0);
+
+    let mut m1_bits: Vec<Vec<u32>> = Vec::with_capacity(GEMV_MAX_ROWS_VERIFY);
+    for i in 0..GEMV_MAX_ROWS_VERIFY {
+        let tx = tensor(&ctx, &x_all[i * cols..(i + 1) * cols]);
+        let y = zeros(&ctx, rows);
+        run(&ctx, |p| GemvMode::R2.sets_chunked(&ctx, p, &[(&w, &y)], &tx, 1).unwrap());
+        let got = y.to_f32().unwrap();
+        assert_close(&got, &cpu.mv(&x_all[i * cols..(i + 1) * cols]), 5e-5, 5e-5);
+        m1_bits.push(got.iter().map(|v| v.to_bits()).collect());
+    }
+    for m in [9usize, 12, 16] {
+        let tx = tensor(&ctx, &x_all[..m * cols]);
+        let y = zeros(&ctx, m * rows);
+        run(&ctx, |p| GemvMode::R2.sets_chunked(&ctx, p, &[(&w, &y)], &tx, m).unwrap());
+        let got = y.to_f32().unwrap();
+        for i in 0..m {
+            let row_bits: Vec<u32> =
+                got[i * rows..(i + 1) * rows].iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                row_bits, m1_bits[i],
+                "R2 Q8_0 rows={rows} m={m} row={i} drifted from exact-F32 m=1"
+            );
+        }
+    }
+}

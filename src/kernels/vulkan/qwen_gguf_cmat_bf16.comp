@@ -25,10 +25,6 @@
 #define CMAT_NB 1
 #define CMAT_SK 4
 #define CMAT_SG_N 1
-#elif defined(KERNEL_qg_cmat_bf16_n64_sk2)
-#define CMAT_NB 4
-#define CMAT_SK 2
-#define CMAT_SG_N 1
 #elif defined(KERNEL_qg_cmat_bf16_n32_sg4)
 #define CMAT_NB 2
 #define CMAT_SK 1

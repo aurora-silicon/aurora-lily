@@ -538,21 +538,10 @@ fn gguf_project_mat(
     }
     // The GEMM writes one part's whole bfloat16 rows from a staged copy:
     // anything else (f32 output, a weight larger than the staging, the LM
-    // head of a batched step) goes by the GEMV — in one pass up to
-    // GEMV_MAX_ROWS_WIDE when every part supports wide G16 GEMV (reading a
-    // 250-500 MB LM head once instead of twice), else four rows at a time.
+    // head of a batched step) falls back to GEMV four rows at a time
+    // (single-pass wide/CMAT cases up to GEMV_MAX_ROWS_CMAT already returned
+    // early above via `gemv_supports_part`).
     if g.parts.len() != 1 || c.dtype() != DType::BF16 || scratch.numel() < n * k {
-        let wide_ok = m <= qwen_gguf::GEMV_MAX_ROWS_CMAT
-            && g.parts.iter().all(|p| {
-                qwen_gguf::gemv_supports_wide(ctx, p.ty, p.cols, p.rows, m)
-                    && (m <= qwen_gguf::GEMV_MAX_ROWS_WIDE
-                        || (p.row_bytes == p.cols * 2
-                            && p.t.binding().1.is_multiple_of(4)
-                            && a.binding().1.is_multiple_of(4)))
-            });
-        if wide_ok {
-            return gguf_gemv_sets(ctx, pass, a, &[(g, c)], m);
-        }
         for r in (0..m).step_by(qwen_gguf::GEMV_MAX_ROWS) {
             let rows = (m - r).min(qwen_gguf::GEMV_MAX_ROWS);
             let a_r = a.view(r * k, &[rows, k])?;

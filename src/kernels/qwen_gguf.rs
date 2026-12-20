@@ -56,8 +56,8 @@ fn cmat_bf16_eligible_type(
     {
         return false;
     }
-    let x_vecs = m.checked_mul(x_row_stride / 8).and_then(|v| u32::try_from(v).ok());
-    let w_vecs = max_n.checked_mul(k / 8).and_then(|v| u32::try_from(v).ok());
+    let x_vecs = m.checked_mul(x_row_stride / 8).and_then(|v| i32::try_from(v).ok());
+    let w_vecs = max_n.checked_mul(k / 8).and_then(|v| i32::try_from(v).ok());
     x_vecs.is_some() && w_vecs.is_some()
 }
 
@@ -561,6 +561,19 @@ fn gemv_sets_inner(
         && cmat_bf16_all_eligible(ctx, sets, x, m, x_row_stride)
         && cmat_bf16_select(ctx, sets, x, m, x_row_stride).is_none()
     {
+        for &(w, y) in sets {
+            let stride = y_row_stride.unwrap_or(w.rows);
+            ensure!(
+                y.numel() >= (m - 1) * stride + w.rows,
+                "GEMV output of {}",
+                y.numel()
+            );
+            ensure!(
+                matches!(y.dtype(), DType::BF16 | DType::F32),
+                "GEMV output of {:?}",
+                y.dtype()
+            );
+        }
         // Sets span different per-weight split-K tiers: group by individual
         // variant so every weight keeps the exact same reduction order whether
         // grouped in decode or projected alone in verify.

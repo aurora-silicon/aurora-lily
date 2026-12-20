@@ -481,7 +481,14 @@ fn cmat_quant_fits_u16(w: &QWeight) -> bool {
 
 impl GemvMode {
     /// Maximum activation rows a single dispatch handles for `w` under `self`.
+    /// `R2` stays on the exact-F32 2-row Q8_0 kernel across all chunks,
+    /// `WideVerify` keeps Q8_0 (`cols >= 1024`) on exact-F32 `r1` across
+    /// `m = 1..=16`, and `Standard` promotes wide BF16 (`m = 1..=16`) and
+    /// wide-batch Q4_K/Q8_0 (`m = 9..=16`) onto NAX cooperative matrices.
     pub(crate) fn max_rows_for(self, ctx: &MetalContext, w: &QWeight) -> usize {
+        if self == Self::R2 {
+            return gemv_max_rows(w.ty);
+        }
         if self == Self::WideVerify
             && cfg!(target_os = "linux")
             && ctx.matrix_units()
@@ -910,14 +917,19 @@ fn cmat_quant_partition<'a>(
     m: usize,
     l: GemvLayout,
     max_rows: usize,
+    mode: GemvMode,
 ) -> Option<CmatQuantSplit<'a>> {
     // Only take NAX `cmat` inside `gemv_dispatch` for wide batches (`m = 9..=16`),
     // where `cmat_*_n16_sk4` beats chunked scalar `r4` by 2.0-3.8x. Keeping
     // `m = 1..=8` on exact F32 scalar `r4` preserves peak 342-597 GB/s decode
     // and speculative-verify throughput plus bit-exact `m = 1..=8` invariance.
+    // Under `GemvMode::WideVerify`, Q8_0 with `cols >= 1024` already runs the
+    // exact-F32 1-row/thread `g16_gemv_q8_0_r1_m1..16` kernel across all
+    // `m = 1..=16`, so preserve that path without switching precision at m = 9.
     if !cfg!(target_os = "linux")
         || !ctx.matrix_units()
         || ctx.max_workgroup_invocations() < 128
+        || mode == GemvMode::R2
         || !(GEMV_MAX_ROWS_WIDE + 1..=GEMV_MAX_ROWS_VERIFY).contains(&m)
     {
         return None;
@@ -926,7 +938,12 @@ fn cmat_quant_partition<'a>(
         GgmlType::Q4K if cmat_q4_k_dispatch_enabled() => {
             (GgmlType::Q4K, 256usize, 144usize, CMAT_Q4K_DISPATCH_MIN_ROWS)
         }
-        GgmlType::Q8_0 if cmat_q8_0_dispatch_enabled() => {
+        GgmlType::Q8_0
+            if cmat_q8_0_dispatch_enabled()
+                && !(mode == GemvMode::WideVerify
+                    && g16_wide_enabled()
+                    && w0.cols >= 1024) =>
+        {
             (GgmlType::Q8_0, 32usize, 34usize, CMAT_Q8_0_DISPATCH_MIN_ROWS)
         }
         _ => return None,
@@ -1103,15 +1120,34 @@ pub fn gemv_cmat_bf16_sets_x3(
         "cmat_bf16 row of {} values (requires multiple of 64)",
         w0.cols
     );
+    ensure!(
+        w0.row_bytes == w0.cols * 2,
+        "cmat_bf16 row_bytes {} != {}",
+        w0.row_bytes,
+        w0.cols * 2
+    );
+    ensure!(
+        u32::try_from(w0.cols).is_ok()
+            && sets.iter().all(|(w, _, _)| u32::try_from(w.rows).is_ok()),
+        "cmat_bf16 layout exceeds u32 kernel parameter range"
+    );
     for x in xs {
         ensure!(x.numel() >= m * w0.cols, "cmat_bf16 input of {} values", x.numel());
+    }
+    // Validate every set before partitioning or encoding any GPU dispatch so
+    // an invalid later set cannot leave an earlier split-K tier encoded.
+    for &(w, y, xi) in sets {
+        ensure!(xi < 3, "cmat_bf16 x_idx {xi} >= 3");
+        ensure!(
+            w.ty == GgmlType::Bf16 && w.cols == w0.cols && w.row_bytes == w0.row_bytes,
+            "cmat_bf16 sets of different types or widths"
+        );
+        check_f32(&[y])?;
+        ensure!(y.numel() >= m * w.rows, "cmat_bf16 output of {}", y.numel());
     }
     let total_rows: usize = sets.iter().map(|(w, _, _)| w.rows).sum();
     if !is_bf16 && sets.len() == 1 && total_rows <= 256 && m <= 8 {
         let (w, y, xi) = sets[0];
-        ensure!(xi < 3, "cmat_bf16 x_idx {xi} >= 3");
-        check_f32(&[y])?;
-        ensure!(y.numel() >= m * w.rows, "cmat_bf16 narrow output of {}", y.numel());
         let pipeline =
             ctx.pipeline("glm53_gemv_bf16_narrow", SOURCE, MslVersion::V3_1)?;
         return pass.dispatch_at(
@@ -1296,13 +1332,31 @@ fn gemv_dispatch(
     );
     let max_rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
     let total_rows: usize = sets.iter().map(|(w, _)| w.rows).sum();
+    // Validate per-set homogeneity and buffer bounds up front before any fast-
+    // path partition encodes a partial dispatch into `pass`.
+    for &(w, y) in sets {
+        ensure!(
+            w.ty == w0.ty && w.cols == w0.cols && w.row_bytes == w0.row_bytes,
+            "GEMV sets of different types or widths"
+        );
+        check_f32(&[y])?;
+        let stride = if l.y_row_stride == 0 { w.rows } else { l.y_row_stride };
+        ensure!(y.numel() >= (m - 1) * stride + w.rows, "GEMV output of {}", y.numel());
+        let x_groups = w.rows.div_ceil(l.x_group);
+        ensure!(
+            x.numel() >= (m - 1) * l.x_row_stride + x_groups * w.cols,
+            "GEMV input of {} values",
+            x.numel()
+        );
+    }
     // On Linux matrix-unit GPUs, route wide batches (`m = 9..=16`) of eligible
-    // Q4_K (>= 512 rows) and Q8_0 (>= 1024 rows) projections through direct-load
-    // cooperative-matrix `n16_sk4` kernels, while keeping `m = 1..=8` on exact
-    // F32 scalar `r4`. Partitioning eligible vs ineligible weights ensures every
-    // weight runs the exact same kernel and precision whether grouped or alone.
+    // Q4_K (>= 512 rows) and non-WideVerify Q8_0 (>= 1024 rows) projections
+    // through direct-load cooperative-matrix `n16_sk4` kernels, while keeping
+    // `m = 1..=8` on exact F32 scalar `r4` (and WideVerify Q8_0 on `r1`).
+    // Partitioning eligible vs ineligible weights ensures every weight runs
+    // the exact same kernel and precision whether grouped or alone.
     if let Some(CmatQuantSplit { ty, eligible, rest }) =
-        cmat_quant_partition(ctx, w0, sets, x, m, l, max_rows)
+        cmat_quant_partition(ctx, w0, sets, x, m, l, max_rows, mode)
     {
         gemv_cmat_quant_sets(ctx, pass, ty, &eligible, x, m, l)?;
         if !rest.is_empty() {
@@ -1328,7 +1382,7 @@ fn gemv_dispatch(
         && l.x_row_stride == w0.cols
         && (l.y_row_stride == 0 || (sets.len() == 1 && l.y_row_stride == w0.rows))
         && x.binding().1.is_multiple_of(4)
-        && m.checked_mul(w0.cols / 4).and_then(|v| u32::try_from(v).ok()).is_some()
+        && m.checked_mul(w0.cols / 4).and_then(|v| i32::try_from(v).ok()).is_some()
     {
         let mut narrow: Vec<(&QWeight, &Tensor, u8)> = Vec::with_capacity(sets.len());
         let mut wide: Vec<(&QWeight, &Tensor, u8)> = Vec::with_capacity(sets.len());
@@ -1341,7 +1395,7 @@ fn gemv_dispatch(
                 && w.t.binding().1.is_multiple_of(4)
                 && w.rows
                     .checked_mul(w.cols / 8)
-                    .and_then(|v| u32::try_from(v).ok())
+                    .and_then(|v| i32::try_from(v).ok())
                     .is_some()
             {
                 if w.rows >= CMAT_WIDE_ROWS_THRESHOLD {
@@ -1399,9 +1453,6 @@ fn gemv_dispatch(
         && (l.y_row_stride == 0 || l.y_row_stride == w0.rows)
     {
         let (w, y) = sets[0];
-        check_f32(&[y])?;
-        ensure!(y.numel() >= m * w.rows, "GEMV output of {}", y.numel());
-        ensure!(x.numel() >= m * w.cols, "GEMV input of {} values", x.numel());
         let pipeline =
             ctx.pipeline("glm53_gemv_bf16_narrow", SOURCE, MslVersion::V3_1)?;
         return pass.dispatch_at(
@@ -1518,20 +1569,7 @@ fn gemv_dispatch(
     };
     let threads_per_tg = g16.map_or(256, |(_, _, tg)| tg);
     let mut groups = 0;
-    for &(w, y) in sets {
-        ensure!(
-            w.ty == w0.ty && w.cols == w0.cols && w.row_bytes == w0.row_bytes,
-            "GEMV sets of different types or widths"
-        );
-        check_f32(&[y])?;
-        let stride = if l.y_row_stride == 0 { w.rows } else { l.y_row_stride };
-        ensure!(y.numel() >= (m - 1) * stride + w.rows, "GEMV output of {}", y.numel());
-        let x_groups = w.rows.div_ceil(l.x_group);
-        ensure!(
-            x.numel() >= (m - 1) * l.x_row_stride + x_groups * w.cols,
-            "GEMV input of {} values",
-            x.numel()
-        );
+    for &(w, _) in sets {
         groups += w.rows.div_ceil(rows_per_tg);
     }
     let mut bindings = vec![x.binding()];

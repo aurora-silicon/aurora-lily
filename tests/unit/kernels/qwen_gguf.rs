@@ -8026,3 +8026,98 @@ fn qg_cmat_bf16_timing() {
         }
     }
 }
+
+/// Regression test for `moe_ffn::project_mat` (`gguf_project_mat`) when `m = 6`
+/// on a BF16 weight with `k % 64 == 0`, `rows = 512`, F32 output, and padded
+/// (non-contiguous, 16-byte-aligned) `row_bytes != cols * 2`:
+/// `gemv_supports_part` rejects single-pass wide/CMAT dispatch and
+/// `gguf_project_mat` must fall back cleanly to 4-row chunks rather than
+/// failing with `Err("GEMV of 6 rows")`.
+#[cfg(target_os = "linux")]
+#[test]
+fn gguf_project_mat_bf16_noncontiguous_m6_falls_back_cleanly() {
+    let ctx = ctx();
+    if !ctx.matrix_units() || !cmat_bf16_enabled() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xB616_0006);
+    let (m, k, rows) = (6usize, 4096usize, 512usize);
+    let raw = random_blocks(&mut rng, GgmlType::Bf16, rows * k);
+    let w_f32 = decode(GgmlType::Bf16, &raw);
+    let row_bytes = k * 2 + 16;
+    let mut padded = vec![0u8; rows * row_bytes];
+    for r in 0..rows {
+        padded[r * row_bytes..r * row_bytes + k * 2]
+            .copy_from_slice(&raw[r * k * 2..(r + 1) * k * 2]);
+    }
+    let wt = Tensor::from_bytes(&ctx, &padded, &[padded.len()], DType::I8).unwrap();
+    let w = QWeight { t: wt, ty: GgmlType::Bf16, cols: k, rows, row_bytes };
+
+    let (x_f32, x_t) = bf16_input(&ctx, &mut rng, m * k);
+    let a = x_t.view(0, &[m, k]).unwrap();
+    assert!(!gemv_supports_part(&ctx, &w, &a, m));
+
+    let lin = crate::weights::LinearWeights::Gguf(crate::weights::GgufLinear {
+        parts: vec![w],
+    });
+    let c = Tensor::zeros(&ctx, &[m * rows], DType::F32).unwrap();
+    let scratch = Tensor::zeros(&ctx, &[64], DType::BF16).unwrap();
+    run(&ctx, |p| {
+        crate::moe_ffn::project_mat(&ctx, p, &a, &lin, &c, &scratch).unwrap();
+    });
+    let got = c.to_f32().unwrap();
+    for i in 0..m {
+        let x_row = &x_f32[i * k..(i + 1) * k];
+        for col in 0..rows {
+            let want = dot(&w_f32[col * k..(col + 1) * k], x_row);
+            let tol = 1e-4 + 1e-5 * want.abs();
+            assert!(
+                (got[i * rows + col] - want).abs() <= tol,
+                "row={i} col={col}: got={} want={want} tol={tol}",
+                got[i * rows + col]
+            );
+        }
+    }
+
+    // Also verify mixed-tier `qwen_gguf::gemv_sets` rejects an invalid later
+    // output before encoding the earlier split-K tier.
+    let w_sk8 = QWeight::from_bytes(
+        &ctx,
+        &random_blocks(&mut rng, GgmlType::Bf16, 256 * 256),
+        GgmlType::Bf16,
+        256,
+        256,
+    )
+    .unwrap();
+    let w_sk4 = QWeight::from_bytes(
+        &ctx,
+        &random_blocks(&mut rng, GgmlType::Bf16, 1024 * 256),
+        GgmlType::Bf16,
+        256,
+        1024,
+    )
+    .unwrap();
+    let (_, x256) = bf16_input(&ctx, &mut rng, 4 * 256);
+    let sentinel = vec![-7.25f32; 4 * 256];
+    let y_sk8 = Tensor::from_f32(&ctx, &sentinel, &[4 * 256]).unwrap();
+    let y_short = Tensor::zeros(&ctx, &[16], DType::F32).unwrap();
+    let mut err_seen = false;
+    run(&ctx, |p| {
+        err_seen = gemv_sets(
+            &ctx,
+            p,
+            &x256,
+            &[(&w_sk8, &y_sk8), (&w_sk4, &y_short)],
+            4,
+            256,
+            None,
+        )
+        .is_err();
+    });
+    assert!(err_seen, "expected short-output error across mixed cmat_bf16 tiers");
+    assert_eq!(
+        y_sk8.to_f32().unwrap(),
+        sentinel,
+        "sk8 tier must not encode before validating sk4 tier output"
+    );
+}
