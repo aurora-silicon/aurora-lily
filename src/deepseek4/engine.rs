@@ -808,7 +808,9 @@ impl LanguageModel for Ds4Model {
 
     fn load(ctx: &MetalContext, path: &Path, options: &LoadOptions) -> Result<Self> {
         let mut model = Ds4Model::load(ctx, path)?;
-        if options.mtp_drafts > 0 {
+        if options.mtp_drafts > 0
+            && (!path.is_dir() || std::env::var_os("LILY_DS4_DSPARK").is_some())
+        {
             let support = dspark_path(path)?;
             model.load_dspark(ctx, &support)?;
             let wide_ok = wide_verify_ok(
@@ -833,6 +835,9 @@ impl LanguageModel for Ds4Model {
     }
 
     fn eos_token_ids(&self) -> Vec<u32> {
+        if let Some(ids) = &self.stop_ids {
+            return ids.clone();
+        }
         crate::deepseek4::tokenizer::stop_ids(&self.gguf)
             .unwrap_or_else(|_| vec![self.cfg.eos])
     }

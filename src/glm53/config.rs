@@ -134,6 +134,185 @@ impl Config {
         Ok(c)
     }
 
+    /// Parses GLM 5.3 Flash's shape from a HuggingFace / oMLX `config.json`
+    /// (`model_type: "glm5_next"`, reading dimensions from `text_config` when
+    /// present or from the top level) and validates it against the kernel
+    /// dimensions.
+    pub fn from_config_json(val: &serde_json::Value) -> Result<Self> {
+        let c = Self::from_config_json_unchecked(val)?;
+        c.validate()?;
+        Ok(c)
+    }
+
+    /// Parses `config.json` without enforcing the full-model dimensions (used
+    /// by small synthetic loader tests).
+    pub(crate) fn from_config_json_unchecked(val: &serde_json::Value) -> Result<Self> {
+        let tc = val.get("text_config").unwrap_or(val);
+        let model_type = tc
+            .get("model_type")
+            .or_else(|| val.get("model_type"))
+            .and_then(|v| v.as_str())
+            .context("config.json missing model_type")?;
+        ensure!(
+            model_type == "glm5_next",
+            "config.json model_type is {model_type:?}, expected \"glm5_next\""
+        );
+        let u = |k: &str| -> Result<usize> {
+            let v = tc
+                .get(k)
+                .or_else(|| val.get(k))
+                .and_then(|v| v.as_u64())
+                .with_context(|| format!("config.json missing integer {k}"))?;
+            usize::try_from(v).with_context(|| format!("{k} {v}"))
+        };
+        let u_opt = |keys: &[&str], default: usize| -> Result<usize> {
+            for k in keys {
+                if let Some(v) = tc.get(*k).or_else(|| val.get(*k)) {
+                    let n = v.as_u64().with_context(|| {
+                        format!("config.json {k} is not an integer")
+                    })?;
+                    return usize::try_from(n).with_context(|| format!("{k} {n}"));
+                }
+            }
+            Ok(default)
+        };
+        let f_opt = |keys: &[&str], default: f32| -> Result<f32> {
+            for k in keys {
+                if let Some(v) = tc.get(*k).or_else(|| val.get(*k)) {
+                    let x = v
+                        .as_f64()
+                        .with_context(|| format!("config.json {k} is not a number"))?;
+                    return Ok(x as f32);
+                }
+            }
+            Ok(default)
+        };
+        let n_trunk = u("num_hidden_layers")?;
+        let nextn = u_opt(&["num_nextn_predict_layers", "mtp_layers"], 1)?;
+        let n_layer = n_trunk.checked_add(nextn).context("layer count overflow")?;
+        let mut kinds = match tc.get("layer_types").or_else(|| val.get("layer_types")) {
+            Some(serde_json::Value::Array(arr)) => arr
+                .iter()
+                .map(|t| match t.as_str() {
+                    Some("linear_attention") | Some("kda") => Ok(LayerKind::Kda),
+                    Some("deepseek_sparse_attention")
+                    | Some("full_attention")
+                    | Some("dsa") => Ok(LayerKind::Dsa),
+                    other => {
+                        anyhow::bail!("unsupported glm5_next layer_type {other:?}")
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?,
+            Some(_) => anyhow::bail!("config.json layer_types must be an array"),
+            None => (0..n_layer)
+                .map(|il| {
+                    if il < n_trunk && il % 4 != 3 {
+                        LayerKind::Kda
+                    } else {
+                        LayerKind::Dsa
+                    }
+                })
+                .collect(),
+        };
+        if kinds.len() == n_trunk && nextn > 0 {
+            kinds.resize(n_layer, LayerKind::Dsa);
+        }
+        let key_dim = match tc.get("key_dim").or_else(|| val.get("key_dim")) {
+            Some(v) => v.as_u64().context("key_dim is not an integer")? as usize,
+            None => {
+                let nope = u_opt(&["qk_nope_head_dim"], 0)?;
+                let rope = u_opt(&["qk_rope_head_dim"], 0)?;
+                if nope + rope > 0 {
+                    nope + rope
+                } else {
+                    u_opt(&["qk_head_dim", "head_dim"], 256)?
+                }
+            }
+        };
+        let value_dim = u_opt(&["v_head_dim", "value_dim", "head_dim"], 256)?;
+        let n_head = u("num_attention_heads")?;
+        let kda_heads = u_opt(&["linear_num_heads", "kda_num_heads"], n_head)?;
+        let kda_dim =
+            u_opt(&["linear_head_dim", "linear_key_head_dim", "kda_head_dim"], 128)?;
+        let kda_conv = u_opt(
+            &["linear_conv_kernel_dim", "conv_kernel_size", "kda_conv_kernel"],
+            4,
+        )?;
+        let parse_eos = |v: &serde_json::Value| -> Result<(u32, u32, u32)> {
+            match v {
+                serde_json::Value::Number(n) => {
+                    let id = u32::try_from(
+                        n.as_u64().context("eos_token_id must be unsigned")?,
+                    )
+                    .context("eos_token_id out of u32 range")?;
+                    Ok((id, 154827, 154829))
+                }
+                serde_json::Value::Array(arr) if !arr.is_empty() => {
+                    let id = |i: usize, fallback: u32| -> Result<u32> {
+                        match arr.get(i) {
+                            Some(x) => u32::try_from(
+                                x.as_u64().context("eos_token_id entry must be u64")?,
+                            )
+                            .context("eos_token_id entry out of u32 range"),
+                            None => Ok(fallback),
+                        }
+                    };
+                    let eos = id(0, 154820)?;
+                    let eot = id(1, eos)?;
+                    let eom = id(2, eot)?;
+                    Ok((eos, eot, eom))
+                }
+                other => anyhow::bail!("invalid eos_token_id {other:?}"),
+            }
+        };
+        let (eos, eot, eom) =
+            match tc.get("eos_token_id").or_else(|| val.get("eos_token_id")) {
+                Some(v) => parse_eos(v)?,
+                None => (154820, 154827, 154829),
+            };
+        let bos = u_opt(&["bos_token_id"], 154822)?;
+        let bos = u32::try_from(bos).context("bos_token_id out of u32 range")?;
+        Ok(Self {
+            n_layer,
+            n_trunk,
+            hidden: u("hidden_size")?,
+            vocab: u("vocab_size")?,
+            ff_dense: u("intermediate_size")?,
+            ff_expert: u("moe_intermediate_size")?,
+            n_expert: u("n_routed_experts")?,
+            n_expert_used: u("num_experts_per_tok")?,
+            n_leading_dense: u_opt(&["first_k_dense_replace"], 3)?,
+            expert_weight_scale: f_opt(&["routed_scaling_factor"], 2.5)?,
+            swiglu_limit: f_opt(&["swiglu_limit", "swiglu_clamp_exp"], 10.0)?,
+            rms_eps: f_opt(&["rms_norm_eps"], 1e-5)?,
+            n_head,
+            key_dim,
+            value_dim,
+            q_lora: u("q_lora_rank")?,
+            kv_lora: u("kv_lora_rank")?,
+            indexer_heads: u_opt(&["index_n_heads"], 32)?,
+            indexer_dim: u_opt(&["index_head_dim"], 128)?,
+            indexer_top_k: u_opt(&["index_topk"], 2048)?,
+            indexer_pool: u_opt(&["index_kpool"], 4)?,
+            kda_heads,
+            kda_dim,
+            kda_conv,
+            kda_gate_lower_bound: f_opt(
+                &["kda_gate_lower_bound", "gate_lower_bound"],
+                -5.0,
+            )?,
+            n_hc: u_opt(&["hc_mult"], 4)?,
+            sinkhorn_iters: u_opt(&["hc_sinkhorn_iters"], 20)?,
+            hc_eps: f_opt(&["hc_eps"], 1e-6)?,
+            context_length: u_opt(&["max_position_embeddings"], 1 << 20)?,
+            kinds,
+            bos,
+            eos,
+            eot,
+            eom,
+        })
+    }
+
     /// GLM 5.3 Flash's shape as the published GGUF declares it (tests build
     /// small variants from it).
     pub fn glm53_flash() -> Self {
