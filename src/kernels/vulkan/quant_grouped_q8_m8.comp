@@ -1,0 +1,165 @@
+#version 460
+// Cooperative-matrix 8x8x8 BF16 -> F32 grouped affine Q8 MoE GEMMs for GPUs
+// exposing subgroup 8x8x8 BF16 cooperative matrices (VK_KHR_cooperative_matrix
+// + VK_EXT_bfloat16) without 16x16 matrix units (e.g. M4).
+//
+// Mirrors gemm_m8.comp's 64x64 tile (4 subgroups in a 2x2 grid, each computing
+// 32x32 = 4x4 8x8 accumulators, K walked in steps of 32 staged into shared
+// memory with padded stride 40), adapted for 8-bit MLX affine weights and any
+// power-of-two group_size >= 64.
+//
+// Bindings (identical to gemm_q4_nt_m8_grouped_*):
+//   0 codes   U32  [E*N_per, K/4]    (16-byte aligned)
+//   1 scales  BF16 [E*N_per, K/GS]
+//   2 biases  BF16 [E*N_per, K/GS]
+//   3 A       BF16 [S, K]
+//   4 C       BF16 [S, N_per]
+//   5 blocks  U32x4 [m0, b_row0, n0, m_end]
+// Params: 6 K, 7 N_per, 8 GS.
+// Constraints: K % 64 == 0, N_per % 64 == 0, GS is a power of two >= 64.
+#include "common.glsl"
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+
+#ifdef KERNEL_gemm_q8_nt_m8_grouped_t32x4
+#define GROUPED_ROWS 32u
+#elif defined(KERNEL_gemm_q8_nt_m8_grouped_t64x4)
+#define GROUPED_ROWS 64u
+#endif
+
+#ifdef GROUPED_ROWS
+#define MatA8 coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define MatB8 coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define MatC8 coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+
+#define TILE_M 64u
+#define TILE_N 64u
+#define TILE_K 32u
+#define S_STRIDE 40u
+
+shared bfloat16_t s_a[TILE_M * S_STRIDE];
+shared bfloat16_t s_b[TILE_N * S_STRIDE];
+shared float s_out[4u * 64u];
+
+bfloat16_t m8_lo(uint w) { return uintBitsToBFloat16EXT(uint16_t(w)); }
+bfloat16_t m8_hi(uint w) { return uintBitsToBFloat16EXT(uint16_t(w >> 16u)); }
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row_loc = tid >> 1u;
+    const uint col_loc = (tid & 1u) * 16u;
+
+    const uvec4 blk = U32x4(arg(5)).v[gl_WorkGroupID.x];
+    if (blk.x >= blk.w) return;
+    const uint K = arg_u32(6), N = arg_u32(7), GS = arg_u32(8);
+    const uint gs_shift = uint(findLSB(GS));
+    const uint groups = K >> gs_shift;
+    const uint m0 = blk.x, n0 = blk.z;
+    const uint M = m0 + min(blk.w - m0, GROUPED_ROWS);
+    const uint64_t A = arg(3), C = arg(4);
+    const uint w_row = blk.y + row_loc;
+    const uint64_t codes_row = arg(0) + uint64_t(w_row) * uint64_t(K); // 1 byte per Q8 weight
+    const uint gs_base = w_row * groups;
+    const bool a_aligned = (uint(A) & 3u) == 0u;
+
+    const uint mr = m0 + row_loc;
+    const uint64_t a_row = A + 2u * uint64_t(min(mr, M - 1u)) * uint64_t(K);
+    const uint sg_m = (sg >> 1u) * 32u;
+    const uint sg_n = (sg & 1u) * 32u;
+
+    MatC8 acc[4][4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i)
+        [[unroll]] for (uint j = 0u; j < 4u; ++j)
+            acc[i][j] = MatC8(0.0);
+
+    for (uint k0 = 0u; k0 < K; k0 += TILE_K) {
+        const uint s_base = row_loc * S_STRIDE + col_loc;
+        const uint k = k0 + col_loc;
+        // GS >= 64 is a power of two and TILE_K == 32, so all 16 elements share one group.
+        const uint group_at = gs_base + (k >> gs_shift);
+        const float scale = float(BF16(arg(1)).v[group_at]);
+        const float bias = float(BF16(arg(2)).v[group_at]);
+        const uvec4 words = U32x4(codes_row).v[k >> 4u];
+
+        if (a_aligned) {
+            const uint64_t ap = a_row + 2u * uint64_t(k);
+            const uvec4 av0 = U32x4(ap).v[0];
+            const uvec4 av1 = U32x4(ap + 16u).v[0];
+            s_a[s_base + 0u]  = m8_lo(av0.x); s_a[s_base + 1u]  = m8_hi(av0.x);
+            s_a[s_base + 2u]  = m8_lo(av0.y); s_a[s_base + 3u]  = m8_hi(av0.y);
+            s_a[s_base + 4u]  = m8_lo(av0.z); s_a[s_base + 5u]  = m8_hi(av0.z);
+            s_a[s_base + 6u]  = m8_lo(av0.w); s_a[s_base + 7u]  = m8_hi(av0.w);
+            s_a[s_base + 8u]  = m8_lo(av1.x); s_a[s_base + 9u]  = m8_hi(av1.x);
+            s_a[s_base + 10u] = m8_lo(av1.y); s_a[s_base + 11u] = m8_hi(av1.y);
+            s_a[s_base + 12u] = m8_lo(av1.z); s_a[s_base + 13u] = m8_hi(av1.z);
+            s_a[s_base + 14u] = m8_lo(av1.w); s_a[s_base + 15u] = m8_hi(av1.w);
+        } else {
+            [[unroll]] for (uint c = 0u; c < 16u; ++c) {
+                s_a[s_base + c] = BF16(a_row).v[k + c];
+            }
+        }
+
+        [[unroll]] for (uint wi = 0u; wi < 4u; ++wi) {
+            const uint w = words[wi];
+            const vec4 q = vec4(
+                w & 0xFFu,
+                (w >> 8u) & 0xFFu,
+                (w >> 16u) & 0xFFu,
+                (w >> 24u) & 0xFFu);
+            const bf16vec4 db = bf16(fma(q, vec4(scale), vec4(bias)));
+            s_b[s_base + 4u * wi + 0u] = db.x;
+            s_b[s_base + 4u * wi + 1u] = db.y;
+            s_b[s_base + 4u * wi + 2u] = db.z;
+            s_b[s_base + 4u * wi + 3u] = db.w;
+        }
+        barrier();
+
+        [[unroll]] for (uint ks = 0u; ks < TILE_K; ks += 8u) {
+            MatA8 ma[4];
+            MatB8 mb[4];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                coopMatLoad(ma[i], s_a, (sg_m + 8u * i) * S_STRIDE + ks, S_STRIDE,
+                            gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                coopMatLoad(mb[j], s_b, (sg_n + 8u * j) * S_STRIDE + ks, S_STRIDE,
+                            gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    acc[i][j] = coopMatMulAdd(ma[i], mb[j], acc[i][j]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    const uint out_base = sg * 64u;
+    const uint e0 = 2u * lane;
+    const uint lr0 = e0 >> 3u, lc0 = e0 & 7u;
+    const uint e1 = e0 + 1u;
+    const uint lr1 = e1 >> 3u, lc1 = e1 & 7u;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const uint r0 = m0 + sg_m + 8u * i + lr0;
+        const uint r1 = m0 + sg_m + 8u * i + lr1;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            coopMatStore(acc[i][j], s_out, out_base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            const uint c0 = n0 + sg_n + 8u * j + lc0;
+            if (r0 < M && c0 < N) {
+                BF16(C + 2u * uint64_t(r0) * uint64_t(N)).v[c0] = bfloat16_t(s_out[out_base + e0]);
+            }
+            const uint c1 = n0 + sg_n + 8u * j + lc1;
+            if (r1 < M && c1 < N) {
+                BF16(C + 2u * uint64_t(r1) * uint64_t(N)).v[c1] = bfloat16_t(s_out[out_base + e1]);
+            }
+            controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                           gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        }
+    }
+}
+#endif

@@ -107,6 +107,22 @@ impl MoeTile {
             Self::T64Sg4 => "gemm_q4_nt_nax_i8_grouped_t64x4",
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn nax_q8_kernel(self) -> &'static str {
+        match self {
+            Self::T32Sg4 => "gemm_q8_nt_nax_grouped_t32x4",
+            Self::T64Sg4 => "gemm_q8_nt_nax_grouped_t64x4",
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn m8_q8_kernel(self) -> &'static str {
+        match self {
+            Self::T32Sg4 => "gemm_q8_nt_m8_grouped_t32x4",
+            Self::T64Sg4 => "gemm_q8_nt_m8_grouped_t64x4",
+        }
+    }
 }
 
 /// Row count at which grouped Q4 GEMM switches to the 64x4 tile.
@@ -801,6 +817,66 @@ pub fn gemm_q4_grouped_nt(
             MoeTile::T32Sg4 => "gemm_q4_nt_m8_grouped_t32x4",
             MoeTile::T64Sg4 => "gemm_q4_nt_m8_grouped_t64x4",
         }
+    };
+    let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            w.codes.binding(),
+            w.scales.binding(),
+            w.biases.binding(),
+            a.binding(),
+            c.binding(),
+            blocks.binding(),
+        ],
+        &[&u32_bytes(k), &u32_bytes(n), &u32_bytes(w.group_size)],
+        Grid::Threadgroups {
+            groups: (n_blocks, 1, 1),
+            threadgroup: (32 * tile.simdgroups(), 1, 1),
+        },
+    )
+}
+
+/// Block-mapped grouped GEMM with Q8 affine dequantization fused into B-tile
+/// staging. `tile` must match the configuration used to build the block map.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_q8_grouped_nt(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    w: &QuantWeights,
+    c: &Tensor,
+    blocks: &Tensor,
+    n_blocks: usize,
+    tile: MoeTile,
+) -> Result<()> {
+    let (w_rows, k) = check_quant(w)?;
+    ensure!(
+        w.bits == 8
+            && w.group_size >= 64
+            && w.group_size.is_power_of_two()
+            && k.is_multiple_of(64),
+        "grouped Q8 GEMM needs 8-bit power-of-two group_size >= 64 weights and K % 64 == 0"
+    );
+    ensure!(a.shape().len() == 2 && c.shape().len() == 2, "A and C must be 2D");
+    ensure!(
+        a.dtype() == DType::BF16 && c.dtype() == DType::BF16,
+        "A and C must be BF16"
+    );
+    let (s, ak) = (a.shape()[0], a.shape()[1]);
+    ensure!(ak == k, "A K {ak} != weight K {k}");
+    let n = c.shape()[1];
+    ensure!(c.shape() == [s, n], "C shape {:?} != [{s}, {n}]", c.shape());
+    ensure!(n.is_multiple_of(64), "grouped GEMM needs N % 64 == 0 (got {n})");
+    ensure!(w_rows.is_multiple_of(n), "weight rows {w_rows} not a multiple of N {n}");
+    ensure!(blocks.dtype() == DType::U32, "block map must be U32");
+    ensure!(blocks.numel() >= n_blocks * 4 && n_blocks > 0, "bad block map");
+    let kernel = if ctx.matrix_units() {
+        tile.nax_q8_kernel()
+    } else {
+        ensure!(ctx.matrix8_bf16(), "grouped Q8 GEMM needs BF16 cooperative matrices");
+        tile.m8_q8_kernel()
     };
     let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V4_0)?;
     pass.dispatch_at(

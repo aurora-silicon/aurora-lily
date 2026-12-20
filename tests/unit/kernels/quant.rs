@@ -193,6 +193,230 @@ fn gemm_q4_grouped_matches_cpu() {
     }
 }
 
+/// Builds a random 8-bit affine quantized weight with group size `gs`, plus
+/// its dequantized f32 image.
+#[cfg(target_os = "linux")]
+fn random_quant_q8_gs(
+    ctx: &MetalContext,
+    rng: &mut StdRng,
+    n: usize,
+    k: usize,
+    gs: usize,
+) -> (QuantWeights, Vec<f32>) {
+    let words = k / 4;
+    let groups = k / gs;
+    let codes: Vec<u32> = (0..n * words).map(|_| rng.r#gen()).collect();
+    let scales: Vec<f32> = (0..n * groups)
+        .map(|_| bf16::from_f32(rng.gen_range(0.0005f32..0.01)).to_f32())
+        .collect();
+    let biases: Vec<f32> = (0..n * groups)
+        .map(|_| bf16::from_f32(rng.gen_range(-1.0f32..0.0)).to_f32())
+        .collect();
+    let dequant = cpu_ref::dequant_affine(&codes, &scales, &biases, n, k, gs, 8);
+    let to_bf16 =
+        |v: &[f32]| -> Vec<bf16> { v.iter().map(|&x| bf16::from_f32(x)).collect() };
+    let w = QuantWeights {
+        codes: Tensor::from_bytes(
+            ctx,
+            bytemuck::cast_slice(&codes),
+            &[n, words],
+            DType::U32,
+        )
+        .expect("codes"),
+        scales: Tensor::from_bytes(
+            ctx,
+            bytemuck::cast_slice(&to_bf16(&scales)),
+            &[n, groups],
+            DType::BF16,
+        )
+        .expect("scales"),
+        biases: Tensor::from_bytes(
+            ctx,
+            bytemuck::cast_slice(&to_bf16(&biases)),
+            &[n, groups],
+            DType::BF16,
+        )
+        .expect("biases"),
+        group_size: gs,
+        bits: 8,
+    };
+    (w, dequant)
+}
+
+/// Fused-q8 grouped GEMM vs the dequant-then-matmul CPU reference for both
+/// `MoeTile::T32Sg4` and `MoeTile::T64Sg4` (covering 16x16 NAX on M5 and 8x8
+/// cooperative matrices on M4), across `gs = 64` and `gs = 128`, non-uniform
+/// expert tile sizes (empty, <16, 16, 17..31, 32, 33..63, 64, 65, multi-tile,
+/// sentinel padding), unaligned A/C views, and Qwen4-35B-A3B shapes
+/// (`K=2048, N=512` and `K=512, N=2048`).
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_q8_grouped_matches_cpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix_units() {
+        for tile in [MoeTile::T32Sg4, MoeTile::T64Sg4] {
+            assert!(
+                ctx.pipeline(tile.nax_q8_kernel(), SOURCE, MslVersion::V4_0).is_err()
+            );
+        }
+        if !ctx.matrix8_bf16() {
+            return;
+        }
+    }
+    let mut rng = StdRng::seed_from_u64(42);
+    let cases: [(&str, usize, usize, usize, Vec<usize>, bool); 8] = [
+        // All tile boundaries and sentinel padding with gs = 64.
+        (
+            "boundaries_gs64",
+            64,
+            64,
+            64,
+            vec![0, 1, 7, 15, 16, 17, 23, 31, 32, 33, 49, 63, 64, 65, 96],
+            false,
+        ),
+        // Same tile boundaries with gs = 128.
+        (
+            "boundaries_gs128",
+            128,
+            64,
+            128,
+            vec![0, 1, 7, 15, 16, 17, 23, 31, 32, 33, 49, 63, 64, 65, 96],
+            false,
+        ),
+        // Odd multiple of 64 along K, 2 column tiles along N.
+        ("odd_k_gs64", 192, 128, 64, vec![0, 3, 19, 32, 37, 65], false),
+        // Unaligned (2-byte offset) A and C views exercise narrow load/store paths.
+        ("unaligned_ac", 128, 64, 64, vec![0, 5, 17, 35, 65], true),
+        // Qwen4-35B-A3B gate/up shape (H=2048 -> I=512), gs=64 and gs=128.
+        ("qwen4_gu_gs64", 2048, 512, 64, vec![0, 7, 19, 35, 65], false),
+        ("qwen4_gu_gs128", 2048, 512, 128, vec![0, 5, 21, 37, 65], false),
+        // Qwen4-35B-A3B down shape (I=512 -> H=2048), gs=64 and gs=128.
+        ("qwen4_dn_gs64", 512, 2048, 64, vec![0, 7, 19, 35, 65], false),
+        ("qwen4_dn_gs128", 512, 2048, 128, vec![0, 5, 21, 37, 65], false),
+    ];
+
+    for (name, k, n_per, gs, counts, unaligned) in cases {
+        let e = counts.len();
+        let s: usize = counts.iter().sum();
+        let a: Vec<f32> = (0..s * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let (w, w_deq) = random_quant_q8_gs(&ctx, &mut rng, e * n_per, k, gs);
+
+        let ar = cpu_ref::round_bf16(&a);
+        let br = cpu_ref::round_bf16(&w_deq);
+        let mut expected = vec![0f32; s * n_per];
+        let mut base = 0usize;
+        for (expert, &t) in counts.iter().enumerate() {
+            if t == 0 {
+                continue;
+            }
+            let sub = cpu_ref::gemm_nt(
+                &ar[base * k..(base + t) * k],
+                &br[expert * n_per * k..(expert + 1) * n_per * k],
+                t,
+                k,
+                n_per,
+            );
+            expected[base * n_per..(base + t) * n_per].copy_from_slice(&sub);
+            base += t;
+        }
+
+        let (ta_backing, ta) = if unaligned {
+            let mut padded = vec![0f32; 1 + s * k];
+            padded[1..].copy_from_slice(&a);
+            let backing =
+                Tensor::from_f32_as_bf16(&ctx, &padded, &[1 + s * k]).expect("a pad");
+            let view = backing.view(1, &[s, k]).expect("a view");
+            assert_eq!(view.binding().1 % 4, 2);
+            (backing, view)
+        } else {
+            let t = Tensor::from_f32_as_bf16(&ctx, &a, &[s, k]).expect("a");
+            let view = t.view(0, &[s, k]).expect("a view");
+            (t, view)
+        };
+        let _keep_a = &ta_backing;
+
+        for tile in [MoeTile::T32Sg4, MoeTile::T64Sg4] {
+            let blocks = tiled_block_map(&counts, n_per, tile.rows());
+            let nb = blocks.len() / 4;
+            let tblocks = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&blocks),
+                &[blocks.len()],
+                DType::U32,
+            )
+            .expect("blocks");
+
+            let (tc_backing, tc) = if unaligned {
+                let backing =
+                    Tensor::zeros(&ctx, &[1 + s * n_per], DType::BF16).expect("c pad");
+                let view = backing.view(1, &[s, n_per]).expect("c view");
+                assert_eq!(view.binding().1 % 4, 2);
+                (backing, view)
+            } else {
+                let t = Tensor::zeros(&ctx, &[s, n_per], DType::BF16).expect("c");
+                let view = t.view(0, &[s, n_per]).expect("c view");
+                (t, view)
+            };
+            let _keep_c = &tc_backing;
+
+            let pass = ctx.begin().expect("pass");
+            gemm_q8_grouped_nt(&ctx, &pass, &ta, &w, &tc, &tblocks, nb, tile)
+                .unwrap_or_else(|err| panic!("{name} tile {}: {err}", tile.label()));
+            pass.commit_wait().expect("commit");
+
+            let got = tc.to_f32().expect("read");
+            cpu_ref::assert_close(&got, &expected, 2e-2, 2e-2);
+        }
+    }
+
+    // Check parameter validation rejects mismatched bits, bad group sizes, and
+    // unaligned K/N.
+    let (w_q4, _) = random_quant(&ctx, &mut rng, 64, 64);
+    let ta_v = Tensor::zeros(&ctx, &[4, 64], DType::BF16).expect("ta_v");
+    let tc_v = Tensor::zeros(&ctx, &[4, 64], DType::BF16).expect("tc_v");
+    let tb_v = Tensor::from_bytes(
+        &ctx,
+        bytemuck::cast_slice(&[0u32, 0, 0, 4]),
+        &[4],
+        DType::U32,
+    )
+    .expect("tb_v");
+    let pass = ctx.begin().expect("pass_v");
+    assert!(
+        gemm_q8_grouped_nt(&ctx, &pass, &ta_v, &w_q4, &tc_v, &tb_v, 1, MoeTile::T32Sg4)
+            .is_err()
+    );
+    let (w_gs32, _) = random_quant_q8_gs(&ctx, &mut rng, 64, 64, 32);
+    assert!(
+        gemm_q8_grouped_nt(
+            &ctx,
+            &pass,
+            &ta_v,
+            &w_gs32,
+            &tc_v,
+            &tb_v,
+            1,
+            MoeTile::T32Sg4
+        )
+        .is_err()
+    );
+    let (w_q8, _) = random_quant_q8_gs(&ctx, &mut rng, 64, 64, 64);
+    let tc_bad_n = Tensor::zeros(&ctx, &[4, 32], DType::BF16).expect("tc_bad_n");
+    assert!(
+        gemm_q8_grouped_nt(
+            &ctx,
+            &pass,
+            &ta_v,
+            &w_q8,
+            &tc_bad_n,
+            &tb_v,
+            1,
+            MoeTile::T32Sg4
+        )
+        .is_err()
+    );
+}
+
 /// INT8/UINT8 16x16x16 cooperative-matrix grouped Q4 GEMM vs exact CPU
 /// dequantized reference (and vs quantized-activation CPU reference).
 #[cfg(target_os = "linux")]
@@ -1465,6 +1689,120 @@ fn grouped_expert_gemm_timing() {
         }
         eprintln!("{line}");
     }
+}
+
+/// Grouped affine Q8 expert GEMM timing probe at Qwen4-35B-A3B `oQ8e-mtp`
+/// shapes (`E=256, top_k=8, H=2048, I=512, gs=64`, default `LILY_GROUPED_M=4096`).
+/// Reports ms/layer and TFLOP/s for gate+up and down across four seeded skewed
+/// routing distributions.
+/// `cargo test --release --lib -- --ignored --nocapture grouped_expert_q8_gemm_timing`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn grouped_expert_q8_gemm_timing() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(99);
+    let (e, inter, h, top_k) = (256usize, 512usize, 2048usize, 8usize);
+    let gs: usize = std::env::var("LILY_GROUPED_GS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    let m: usize = std::env::var("LILY_GROUPED_M")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4096);
+    let s = m * top_k;
+    let gate = random_weights_gs(&ctx, &mut rng, 8, e * inter, h, gs);
+    let up = random_weights_gs(&ctx, &mut rng, 8, e * inter, h, gs);
+    let down = random_weights_gs(&ctx, &mut rng, 8, e * h, inter, gs);
+    let mut random_act = |rows: usize, k: usize| {
+        let v: Vec<f32> = (0..rows * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        Tensor::from_f32_as_bf16(&ctx, &v, &[rows, k]).expect("activations")
+    };
+    let gx = random_act(s, h);
+    let ea = random_act(s, inter);
+    let zeros = |k: usize| Tensor::zeros(&ctx, &[s, k], DType::BF16).expect("out");
+    let (eg, eu, ed) = (zeros(inter), zeros(inter), zeros(h));
+    let tile = match std::env::var("LILY_GROUPED_TILE").as_deref() {
+        Ok("32") => MoeTile::T32Sg4,
+        _ => MoeTile::T64Sg4,
+    };
+    let upload = |v: &[u32]| {
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(v), &[v.len()], DType::U32)
+            .expect("map")
+    };
+    // Four deterministic skewed expert-count distributions summing to s
+    // (covering empty, partial, and multi-tile experts).
+    let maps: Vec<(Tensor, usize, Tensor, usize)> = (0..4usize)
+        .map(|seed| {
+            let mut r = StdRng::seed_from_u64(1000 + seed as u64);
+            let weights: Vec<f64> = (0..e)
+                .map(|_| {
+                    let u: f64 = r.gen_range(0.0f64..1.0);
+                    if u < 0.05 { 0.0 } else { (1.0 / (1.0 - u)).min(20.0) }
+                })
+                .collect();
+            let total: f64 = weights.iter().sum();
+            let exact: Vec<f64> =
+                weights.iter().map(|w| w * s as f64 / total).collect();
+            let mut counts: Vec<usize> =
+                exact.iter().map(|x| x.floor() as usize).collect();
+            let mut rem: Vec<(f64, usize)> =
+                exact.iter().enumerate().map(|(i, x)| (x - x.floor(), i)).collect();
+            rem.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let short = s - counts.iter().sum::<usize>();
+            for &(_, i) in rem.iter().take(short) {
+                counts[i] += 1;
+            }
+            let gu = tiled_block_map(&counts, inter, tile.rows());
+            let dn = tiled_block_map(&counts, h, tile.rows());
+            (upload(&gu), gu.len() / 4, upload(&dn), dn.len() / 4)
+        })
+        .collect();
+
+    let mut times = [Vec::new(), Vec::new()];
+    let warm = crate::kernels::qsa::tests::chain_warmup();
+    let mut round = 0usize;
+    loop {
+        let timed = warm.elapsed() >= crate::kernels::qsa::tests::chain_warmup_ms();
+        for (op, out) in times.iter_mut().enumerate() {
+            let pass = ctx.begin().expect("pass");
+            for (bgu, nbgu, bdn, nbdn) in &maps {
+                if op == 0 {
+                    gemm_q8_grouped_nt(&ctx, &pass, &gx, &gate, &eg, bgu, *nbgu, tile)
+                        .expect("gate");
+                    gemm_q8_grouped_nt(&ctx, &pass, &gx, &up, &eu, bgu, *nbgu, tile)
+                        .expect("up");
+                } else {
+                    gemm_q8_grouped_nt(&ctx, &pass, &ea, &down, &ed, bdn, *nbdn, tile)
+                        .expect("down");
+                }
+            }
+            let done = pass.commit().expect("commit").wait_retain().expect("wait");
+            let t = done.timing().expect("timing");
+            if timed {
+                out.push((t.gpu_end_secs - t.gpu_start_secs) / maps.len() as f64);
+            }
+        }
+        if timed {
+            round += 1;
+            if round == 7 {
+                break;
+            }
+        }
+    }
+    let flop = [4.0 * (s * h * inter) as f64, 2.0 * (s * h * inter) as f64];
+    let mut line = format!("q8_grouped tile={} gs={gs} m={m}:", tile.label());
+    for (op, label) in ["gate+up", "down"].iter().enumerate() {
+        times[op].sort_by(f64::total_cmp);
+        let med = times[op][times[op].len() / 2];
+        line += &format!(
+            " {label} {:.3} ms ({:.1} TFLOP/s)",
+            med * 1e3,
+            flop[op] / med / 1e12
+        );
+    }
+    eprintln!("{line}");
 }
 
 /// Every fused dense tile that keeps the staged route's bits.

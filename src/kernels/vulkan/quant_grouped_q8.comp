@@ -1,0 +1,199 @@
+#version 460
+// Grouped affine Q8 GEMM on the 16x16x16 BF16 matrix units (AGX3 NAX):
+// C[m0:m_end, n0:n0+64] = A[m0:m_end, K] * dequant(W[b_row0:b_row0+64, K])^T
+//
+// Mirrors quant_grouped.glsl's double-buffered lane-ordered B-tile staging,
+// direct device-memory MAT_A_OF_ROWS loads, and 4-subgroup QG_BM x 64 tile
+// loop, while adapting the code stride and B-tile dequantization to 8-bit
+// MLX affine weights (codes U32 [E*N, K/4], 4 unsigned bytes per word,
+// scales/biases BF16 [E*N, K/GS], w = scale * q_u8 + bias).
+//
+// Bindings (identical to gemm_q4_nt_nax_grouped_*):
+//   0 codes   U32  [E*N_per, K/4]    (16-byte aligned)
+//   1 scales  BF16 [E*N_per, K/GS]
+//   2 biases  BF16 [E*N_per, K/GS]
+//   3 a       BF16 [S, K]
+//   4 c       BF16 [S, N_per]
+//   5 blocks  U32x4 [m0, b_row0, n0, m_end]
+// Params: 6 K, 7 N_per, 8 GS.
+// Constraints: K % 64 == 0, N_per % 64 == 0, GS is a power of two >= 64.
+#include "common.glsl"
+#include "quant_common.glsl"
+#include "matmul.glsl"
+
+#if defined(KERNEL_gemm_q8_nt_nax_grouped_t32x4) || defined(KERNEL_gemm_q8_nt_nax_grouped_t64x4)
+#ifdef KERNEL_gemm_q8_nt_nax_grouped_t32x4
+#define QG_BM 32
+#else
+#define QG_BM 64
+#endif
+
+// One K step (64 deep, double-buffered so each step needs a single barrier).
+#define QG_STEP 64
+// B tile in the lanes' order: vector (k - k0) / 2 * 16 + n / 4 holds
+// weights k and k + 1 of tile weight rows n .. n + 3, matching MAT_OF_WORDS.
+shared uvec4 qg_tile[2 * QG_STEP * 8];
+
+// Pack two dequantized floats as one word of two bfloat16 values using the
+// hardware f32 -> bf16 conversion (RNE on Borealis/AGX3C, flushing FP32
+// subnormals to zero; finite normal weights only).
+uint qg_pack_bf16_pair(float lo, float hi) {
+    return pack32(u16vec2(bfloat16BitsToUintEXT(bf16_native(lo)),
+                          bfloat16BitsToUintEXT(bf16_native(hi))));
+}
+
+// Each pair of adjacent lanes loads one 64-byte row segment (two contiguous
+// 16-byte uvec4 loads per thread), so 128 threads cover 64 rows x 64 K with
+// 1 scale and 1 bias load per thread and full cache-line utilization.
+// A 2-stage subgroupShuffleXor butterfly across the 4 rows of a quad (lanes
+// at stride 2 with the same k_half) transposes 4 x 8-byte K slices so each
+// lane holds 8 K elements across all 4 rows and emits 4 full uvec4 stores.
+void qg_dequant_q8(uint64_t codes, BF16 scales, BF16 biases, uint code_vecs, uint groups,
+                   uint g_shift, uint b_row0, uint k0, uint tid, uint tile_at) {
+    uint row_loc = tid >> 1;   // 0..63
+    uint k_half = tid & 1;     // 0: k0 + 0..31, 1: k0 + 32..63
+    uint r_in_q = row_loc & 3; // 0..3 (row within 4-row quad)
+    uint quad = row_loc >> 2;  // 0..15
+
+    uint p = (b_row0 + row_loc) * groups + (k0 >> g_shift);
+    float my_s = float(scales.v[p]);
+    float my_b = float(biases.v[p]);
+
+    U32x4 code4 = U32x4(codes);
+    uint c_vec = row_loc * code_vecs + (k0 >> 4) + 2u * k_half;
+    uvec4 w0 = code4.v[c_vec];
+    uvec4 w1 = code4.v[c_vec + 1u];
+
+    // Stage 1: swap between row pairs (0<->1, 2<->3; lane ^ 2).
+    // Even r_in_q keeps k0..15 (w0); odd keeps k16..31 (w1).
+    bool b0 = (r_in_q & 1u) != 0u;
+    uvec4 keep1 = b0 ? w1 : w0;
+    uvec4 send1 = b0 ? w0 : w1;
+    uvec4 recv1 = subgroupShuffleXor(send1, 2u);
+    uvec4 pair_lo = b0 ? recv1 : keep1; // row 0 (or 2): 16 bytes
+    uvec4 pair_hi = b0 ? keep1 : recv1; // row 1 (or 3): 16 bytes
+    float s_p = subgroupShuffleXor(my_s, 2u);
+    float b_p = subgroupShuffleXor(my_b, 2u);
+    float s_lo = b0 ? s_p : my_s;
+    float s_hi = b0 ? my_s : s_p;
+    float b_lo = b0 ? b_p : my_b;
+    float b_hi = b0 ? my_b : b_p;
+
+    // Stage 2: swap between quad halves ({0,1}<->{2,3}; lane ^ 4).
+    // b1 == 0 keeps .xy (first 8 bytes); b1 == 1 keeps .zw (second 8 bytes).
+    bool b1 = (r_in_q & 2u) != 0u;
+    uvec4 keep2 = b1 ? uvec4(pair_lo.zw, pair_hi.zw) : uvec4(pair_lo.xy, pair_hi.xy);
+    uvec4 send2 = b1 ? uvec4(pair_lo.xy, pair_hi.xy) : uvec4(pair_lo.zw, pair_hi.zw);
+    uvec4 recv2 = subgroupShuffleXor(send2, 4u);
+    uvec4 q_lo = b1 ? recv2 : keep2; // rows 0,1: .xy = r0, .zw = r1
+    uvec4 q_hi = b1 ? keep2 : recv2; // rows 2,3: .xy = r2, .zw = r3
+    vec2 s_q = subgroupShuffleXor(vec2(s_lo, s_hi), 4u);
+    vec2 b_q = subgroupShuffleXor(vec2(b_lo, b_hi), 4u);
+    vec4 s = b1 ? vec4(s_q, s_lo, s_hi) : vec4(s_lo, s_hi, s_q);
+    vec4 b = b1 ? vec4(b_q, b_lo, b_hi) : vec4(b_lo, b_hi, b_q);
+
+    // word_lo holds K+0..K+3 across rows 0..3; word_hi holds K+4..K+7.
+    uvec4 word_lo = uvec4(q_lo.x, q_lo.z, q_hi.x, q_hi.z);
+    uvec4 word_hi = uvec4(q_lo.y, q_lo.w, q_hi.y, q_hi.w);
+
+    // r_in_q mapping after butterfly: 0->0, 1->16, 2->8, 3->24 (+ 32*k_half).
+    uint k_local = 32u * k_half + 8u * (((r_in_q & 1u) << 1u) | (r_in_q >> 1u));
+    uint at = tile_at + k_local * 8u + quad;
+
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        vec4 d0 = fma(vec4((word_lo >> (16u * i)) & 0xFFu), s, b);
+        vec4 d1 = fma(vec4((word_lo >> (16u * i + 8u)) & 0xFFu), s, b);
+        qg_tile[at + 16u * i] = uvec4(
+            qg_pack_bf16_pair(d0.x, d0.y),
+            qg_pack_bf16_pair(d0.z, d0.w),
+            qg_pack_bf16_pair(d1.x, d1.y),
+            qg_pack_bf16_pair(d1.z, d1.w));
+    }
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        vec4 d0 = fma(vec4((word_hi >> (16u * i)) & 0xFFu), s, b);
+        vec4 d1 = fma(vec4((word_hi >> (16u * i + 8u)) & 0xFFu), s, b);
+        qg_tile[at + 16u * (i + 2u)] = uvec4(
+            qg_pack_bf16_pair(d0.x, d0.y),
+            qg_pack_bf16_pair(d0.z, d0.w),
+            qg_pack_bf16_pair(d1.x, d1.y),
+            qg_pack_bf16_pair(d1.z, d1.w));
+    }
+}
+
+#define QG_EACH_BLOCK(X) X(0) X(1) X(2) X(3)
+#define QG_LOAD(i) uvec4 b##i = qg_tile[b_at + 4u * i];
+#define QG_MULTIPLY(i)                                                                        \
+    MAT_OF_WORDS(mb, b##i)                                                                    \
+    acc##i = coopMatMulAdd(ma, mb, acc##i);
+#define QG_K_LOOP(vector)                                                                     \
+    for (uint k0 = 0u; k0 < K; k0 += QG_STEP) {                                               \
+        uint tile_at = ((k0 / QG_STEP) & 1u) * (QG_STEP * 8u);                                \
+        qg_dequant_q8(codes, scales, biases, code_vecs, groups, g_shift, b_row0, k0, tid, tile_at); \
+        barrier();                                                                            \
+        if (working) {                                                                        \
+            for (uint kk = 0u; kk < QG_STEP; kk += 16u) {                                     \
+                uint at = (k0 + kk) / 8u + a_half;                                            \
+                uint b_at = tile_at + lane_at + kk * 8u;                                      \
+                uvec4 v0 = vector(a_at0 + at), v1 = vector(a_at1 + at);                       \
+                QG_EACH_BLOCK(QG_LOAD)                                                        \
+                MatA ma;                                                                      \
+                MatB mb;                                                                      \
+                MAT_A_OF_ROWS(ma, v0, v1, odd16)                                              \
+                QG_EACH_BLOCK(QG_MULTIPLY)                                                    \
+            }                                                                                 \
+        }                                                                                     \
+    }
+#define QG_VECTOR_WIDE(at) aw.v[at]
+#define QG_VECTOR_NARROW(at) load_raw8(a, 8u * (at), false)
+#define QG_STORE(i)                                                                           \
+    [[unroll]] for (uint h = 0u; h < 2u; ++h) {                                               \
+        uint row = row0 + lane_row + h;                                                       \
+        if (row < rows) {                                                                     \
+            vec4 v = vec4(acc##i[4u * h], acc##i[4u * h + 1u], acc##i[4u * h + 2u], acc##i[4u * h + 3u]); \
+            if (c_wide) {                                                                     \
+                MAT_STORE_HALF(c_rows, row * N + col + 16u * i, v);                           \
+            } else {                                                                          \
+                MAT_STORE_HALF_UNALIGNED(c_rows, row * N + col + 16u * i, v);                 \
+            }                                                                                 \
+        }                                                                                     \
+    }
+
+void main() {
+    uint64_t codes = arg(0), a = arg(3), c = arg(4);
+    BF16 scales = BF16(arg(1)), biases = BF16(arg(2));
+    uvec4 blk = U32x4(arg(5)).v[threadgroup_position_in_grid.x];
+    if (blk.x >= blk.w) return; // sentinel entry from the GPU-built block map
+    uint K = arg_u32(6), N = arg_u32(7), GS = arg_u32(8);
+    uint m0 = blk.x, b_row0 = blk.y, n0 = blk.z, m_end = blk.w;
+    uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+    uint code_vecs = K / 16u, a_vecs = K / 8u;
+    uint g_shift = uint(findLSB(GS)), groups = K >> g_shift;
+
+    uint rows = min(m_end - m0, uint(QG_BM));
+    a += uint64_t(m0) * uint64_t(2u * K);
+    codes += uint64_t(b_row0) * uint64_t(K); // 1 byte per Q8 weight
+    bool a_wide = (a & 3u) == 0u;
+    U32x4 aw = U32x4(a);
+
+    uint row0 = 16u * sg;
+    bool working = row0 < rows;
+    uint lane_row = mat_lane_row(), a_half = mat_a_half(), odd16 = 16u * mat_a_odd();
+    uint a_at0 = min(row0 + lane_row, rows - 1u) * a_vecs;
+    uint a_at1 = min(row0 + lane_row + 1u, rows - 1u) * a_vecs;
+    uint lane_at = lane_row * 8u + mat_lane_col() / 4u;
+
+    MatC acc0 = MatC(0.0), acc1 = MatC(0.0), acc2 = MatC(0.0), acc3 = MatC(0.0);
+    if (a_wide) {
+        QG_K_LOOP(QG_VECTOR_WIDE)
+    } else {
+        QG_K_LOOP(QG_VECTOR_NARROW)
+    }
+
+    if (working) {
+        uint64_t c_rows = c + uint64_t(m0) * uint64_t(2u * N);
+        bool c_wide = (c_rows & 3u) == 0u;
+        uint col = n0 + mat_lane_col();
+        QG_EACH_BLOCK(QG_STORE)
+    }
+}
+#endif
