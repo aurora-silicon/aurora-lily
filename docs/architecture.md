@@ -2344,14 +2344,16 @@ and +12 %, and four sessions still lose, so a ragged verify pass, per-slot
 spec scratch and a host-decided draft pass (about two weeks of engine work)
 would buy at most a few percent for two concurrent requests.
 
-Three or four sessions with two drafts also cross an 8-row cliff: the
+Three or four sessions with two drafts also cross an 8-row cliff on macOS: the
 ninth row of a pass costs 14 to 17.5 ms instead of 3.4, because the MoE
 leaves the fused small-m route for the grouped prefill route
 (`MOE_SMALLM_MAX_M = 8`); on Metal, the register-A skinny GEMM stops at 8
 rows too and the LM head goes from 1.4 to 3.7 ms (on Linux AGX3 matrix-unit
 GPUs, `skinny_cmat` covers `m = 5..=16` on the matrix units without the
-8-row dense or LM-head cliff). The same cliff would meet any
-batched decode above eight rows. SGLang and vLLM batch their drafts on GPUs
+8-row dense or LM-head cliff, and on Linux Vulkan `LILY_MOE_SMALLM_M16`
+chunks small-m MoE in slices of at most 8 rows through `m = 16`, moving the
+MoE cliff to 17 rows). The same cliff would meet any
+batched decode above those limits. SGLang and vLLM batch their drafts on GPUs
 where extra rows up to a tensor-core tile are nearly free; that does not
 transfer to a bandwidth-bound MoE. What would reopen it: an MoE path past
 eight rows without the cliff, or routing that shares experts across a

@@ -1048,43 +1048,29 @@ pub(crate) fn prefill_moe(
                     gate_w, up_w, down_w, h, inter, m, top_k,
                 )
             {
-                // Encode all chunks' gate+up before the single barrier so the
-                // disjoint slices of `ms.ea` run concurrently in one level,
-                // then all chunks' down+combine+shared-add into disjoint
-                // slices of `io.out` (4 dispatches + 1 barrier vs Grouped's
-                // 10 dispatches + 6 barriers). Chunk 0 has size
-                // MOE_SMALLM_MAX_M = 8, outside hc_inject's 2..=4 range, so
-                // never partially fuse hc_inject: return Ok(false) so the
-                // caller runs one hc_inject_bf16 over all m rows.
-                let mut off = 0;
-                while off < m {
-                    let chunk = (m - off).min(moe::MOE_SMALLM_MAX_M);
-                    let x_c = io.x.view(off * h, &[chunk, h])?;
-                    let slots_c = slots.view(off * top_k, &[chunk, top_k])?;
-                    let ea_c =
-                        ms.ea.view(off * top_k * inter, &[chunk * top_k, inter])?;
-                    moe::moe_smallm_gate_up(
-                        ctx, pass, gate_w, up_w, inter, &x_c, &slots_c, &ea_c, top_k,
-                    )?;
-                    off += chunk;
-                }
-                pass.level_barrier(&[&ms.ea, &ms.shared_out])?;
-                let mut off = 0;
-                while off < m {
-                    let chunk = (m - off).min(moe::MOE_SMALLM_MAX_M);
-                    let ea_c =
-                        ms.ea.view(off * top_k * inter, &[chunk * top_k, inter])?;
-                    let slots_c = slots.view(off * top_k, &[chunk, top_k])?;
-                    let scores_c = ms.scores.view(off * top_k, &[chunk, top_k])?;
-                    let sh_out_c = ms.shared_out.view(off * h, &[chunk, h])?;
-                    let sh_gate_c = ms.shared_gate.view(off, &[chunk])?;
-                    let out_c = io.out.view(off * h, &[chunk, h])?;
-                    moe::moe_smallm_down_combine(
-                        ctx, pass, down_w, h, &ea_c, &slots_c, &scores_c, &sh_out_c,
-                        &sh_gate_c, &out_c, top_k,
-                    )?;
-                    off += chunk;
-                }
+                // Chunk into slices of MOE_SMALLM_MAX_M = 8 (4 dispatches + 1
+                // barrier vs Grouped's 10 dispatches + 6 barriers; also takes
+                // precedence over opt-in LILY_INT8_MOE=1 for m = 9..=16). Chunk
+                // 0 has 8 rows, outside hc_inject's 2..=4 range, so return
+                // Ok(false) and let the caller run one hc_inject_bf16 over m.
+                moe::moe_smallm_chunked(
+                    ctx,
+                    pass,
+                    gate_w,
+                    up_w,
+                    down_w,
+                    h,
+                    inter,
+                    io.x,
+                    slots,
+                    &ms.scores,
+                    &ms.ea,
+                    &ms.shared_out,
+                    &ms.shared_gate,
+                    io.out,
+                    m,
+                    top_k,
+                )?;
                 return Ok(false);
             }
             tile
