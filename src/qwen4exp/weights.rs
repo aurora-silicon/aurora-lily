@@ -821,17 +821,16 @@ fn load_ple(
             total_rows += wm.shape[0];
             let cols = wm.shape[1];
             let scols = sm.shape[1];
-            ensure!(
-                cols > 0
-                    && head_dim.is_multiple_of(cols)
-                    && matches!(32 * cols / head_dim, 4 | 8),
-                "{base}: cannot infer n-gram bit width from cols={cols}, head_dim={head_dim}"
-            );
+            let b =
+                crate::weights::infer_affine_bits(cols, head_dim).with_context(|| {
+                    format!(
+                        "{base}: cannot infer n-gram bit width from cols={cols}, head_dim={head_dim}"
+                    )
+                })?;
             ensure!(
                 scols > 0 && head_dim.is_multiple_of(scols),
                 "{base}: cannot infer n-gram group size from scales cols={scols}, head_dim={head_dim}"
             );
-            let b = 32 * cols / head_dim;
             let gs = head_dim / scols;
             ensure!(
                 gs.is_power_of_two() && gs >= 8,
@@ -865,7 +864,7 @@ fn load_ple(
         NgramStorage::Resident => {
             let shard_refs: Vec<&str> =
                 shard_names.iter().map(String::as_str).collect();
-            let table = loader.linear_grouped(
+            let table = loader.linear_grouped_native(
                 &shard_refs,
                 ple.head_dim(),
                 ple.quantization.group_size,
@@ -886,8 +885,8 @@ fn load_ple(
         }
         NgramStorage::Paged => {
             ensure!(
-                matches!(ple.quantization.bits, 4 | 8),
-                "paged n-gram table supports 4-bit and 8-bit tables only, got {}",
+                matches!(ple.quantization.bits, 2 | 3 | 4 | 5 | 6 | 8),
+                "paged n-gram table supports 2/3/4/5/6/8-bit tables only, got {}",
                 ple.quantization.bits
             );
             for base in &shard_names {

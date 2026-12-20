@@ -63,6 +63,38 @@ void main() {
 }
 #endif
 
+// Generalized affine gather for bits in {2, 3, 5, 6} (and works for 4/8 too):
+// one thread per (element i, head j, row r). Extracts LSB-first codes across
+// 32-bit word boundaries matching MLX's packed stream layout. Offsets are 64-bit
+// because full n-gram tables exceed 4 GB.
+// Buffers: 0 codes, 1 scales, 2 biases, 3 ids [M, NH], 4 out [M, NH*K].
+// Params: 5 K, 6 GS, 7 NH, 8 BITS.
+#ifdef KERNEL_ple_gather_qbits_bf16
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint K = arg_u32(5), GS = arg_u32(6), NH = arg_u32(7), BITS = arg_u32(8);
+    uint i = thread_position_in_grid.x, j = thread_position_in_grid.y, r = thread_position_in_grid.z;
+    if (i >= K) return;
+    uint words = (K * BITS) / 32u;
+    uint64_t row = U32(arg(3)).v[r * NH + j];
+    uint groups = K / GS;
+    uint g = i / GS;
+    float s = bf16_value(U16(arg(1) + 2u * row * groups).v[g]);
+    float b = bf16_value(U16(arg(2) + 2u * row * groups).v[g]);
+    uint bit_pos = i * BITS;
+    uint w_idx = bit_pos >> 5u;
+    uint bit_off = bit_pos & 31u;
+    uint mask = (1u << BITS) - 1u;
+    U32 code_row = U32(arg(0) + 4u * row * words);
+    uint q = (code_row.v[w_idx] >> bit_off) & mask;
+    if (bit_off + BITS > 32u) {
+        q |= (code_row.v[w_idx + 1u] << (32u - bit_off)) & mask;
+    }
+    U16 dst = U16(arg(4) + 2u * (uint64_t(r) * NH + j) * K);
+    dst.v[i] = ple_bf16(float(q) * s + b);
+}
+#endif
+
 // gate_g = <key[r, g], query[r, g]> / sqrt(H), signed-sqrt'ed, then
 // gated[r, g*H + i] = sigmoid(gate_g) * value[r, i]. One threadgroup per (row, g).
 #ifdef KERNEL_ple_gate_value_bf16

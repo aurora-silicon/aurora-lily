@@ -476,3 +476,78 @@ fn gather_q8_matches_dequant() {
         );
     }
 }
+
+#[test]
+fn gather_qbits_matches_cpu_reference_all_widths() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(39);
+    for k in [128usize, 160usize] {
+        let gs = 32usize;
+        let (rows, heads, m) = (32usize, 16usize, 3usize);
+        let groups = k / gs;
+        for bits in [2usize, 3, 4, 5, 6, 8] {
+            let words = (k * bits) / 32;
+            let codes: Vec<u32> = (0..rows * words).map(|_| rng.r#gen()).collect();
+            let scales =
+                cpu_ref::round_bf16(&random(&mut rng, rows * groups, 0.001, 0.02));
+            let biases =
+                cpu_ref::round_bf16(&random(&mut rng, rows * groups, -0.1, 0.1));
+            let table = QuantWeights {
+                codes: Tensor::from_bytes(
+                    &ctx,
+                    bytemuck::cast_slice(&codes),
+                    &[rows, words],
+                    DType::U32,
+                )
+                .expect("codes"),
+                scales: Tensor::from_f32_as_bf16(&ctx, &scales, &[rows, groups])
+                    .expect("scales"),
+                biases: Tensor::from_f32_as_bf16(&ctx, &biases, &[rows, groups])
+                    .expect("biases"),
+                group_size: gs,
+                bits,
+            };
+            assert_eq!(table.in_features(), k);
+            let ids: Vec<u32> =
+                (0..m * heads).map(|_| rng.gen_range(0..rows as u32)).collect();
+            let t_ids = Tensor::from_bytes(
+                &ctx,
+                bytemuck::cast_slice(&ids),
+                &[m, heads],
+                DType::U32,
+            )
+            .expect("ids");
+            let out = Tensor::zeros(&ctx, &[m, heads * k], DType::BF16).expect("out");
+            let pass = ctx.begin().expect("pass");
+            ple_gather_quant(&ctx, &pass, &table, &t_ids, heads, &out)
+                .expect("gather qbits");
+            pass.commit_wait().expect("commit");
+
+            let mask = (1u32 << bits) - 1;
+            let mut expected = Vec::with_capacity(m * heads * k);
+            for &id in &ids {
+                let r = id as usize;
+                let row_codes = &codes[r * words..(r + 1) * words];
+                for i in 0..k {
+                    let bit_pos = i * bits;
+                    let w_idx = bit_pos / 32;
+                    let bit_off = bit_pos % 32;
+                    let mut q = (row_codes[w_idx] >> bit_off) & mask;
+                    if bit_off + bits > 32 {
+                        q |= (row_codes[w_idx + 1] << (32 - bit_off)) & mask;
+                    }
+                    let g = i / gs;
+                    expected.push(
+                        q as f32 * scales[r * groups + g] + biases[r * groups + g],
+                    );
+                }
+            }
+            cpu_ref::assert_close(
+                &out.to_f32().expect("out"),
+                &cpu_ref::round_bf16(&expected),
+                1e-3,
+                1e-2,
+            );
+        }
+    }
+}

@@ -905,3 +905,150 @@ fn paged_table_gathers_8bit_rows_from_dotted_shards() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn paged_table_infers_and_gathers_all_supported_bits() {
+    use half::bf16;
+    let base = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding";
+    let (rows0, rows1, k, gs) = (5usize, 4usize, 128usize, 32usize);
+    let groups = k / gs;
+    let ids = [0u32, 4, 5, 8, 2];
+
+    for bits in [2usize, 3, 4, 5, 6, 8] {
+        let dir = std::env::temp_dir()
+            .join(format!("lily-ngram-qbits-{bits}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let words = (k * bits) / 32;
+        let codes0: Vec<u32> = (0..rows0 * words)
+            .map(|i| (i as u32).wrapping_mul(0x45d9f3b) ^ bits as u32)
+            .collect();
+        let codes1: Vec<u32> = (0..rows1 * words)
+            .map(|i| (i as u32).wrapping_mul(0x27d4eb2d) ^ (bits as u32 + 9))
+            .collect();
+        let scales0: Vec<u16> = (0..rows0 * groups)
+            .map(|i| bf16::from_f32(0.01 + i as f32 * 0.001).to_bits())
+            .collect();
+        let scales1: Vec<u16> = (0..rows1 * groups)
+            .map(|i| bf16::from_f32(0.02 + i as f32 * 0.001).to_bits())
+            .collect();
+        let biases0: Vec<u16> = (0..rows0 * groups)
+            .map(|i| bf16::from_f32(-0.05 + i as f32 * 0.002).to_bits())
+            .collect();
+        let biases1: Vec<u16> = (0..rows1 * groups)
+            .map(|i| bf16::from_f32(-0.03 + i as f32 * 0.002).to_bits())
+            .collect();
+
+        let tensors = [
+            (
+                format!("{base}.shards.0.weight"),
+                "U32",
+                vec![rows0, words],
+                bytemuck::cast_slice::<u32, u8>(&codes0).to_vec(),
+            ),
+            (
+                format!("{base}.shards.0.scales"),
+                "BF16",
+                vec![rows0, groups],
+                bytemuck::cast_slice::<u16, u8>(&scales0).to_vec(),
+            ),
+            (
+                format!("{base}.shards.0.biases"),
+                "BF16",
+                vec![rows0, groups],
+                bytemuck::cast_slice::<u16, u8>(&biases0).to_vec(),
+            ),
+            (
+                format!("{base}.shards.1.weight"),
+                "U32",
+                vec![rows1, words],
+                bytemuck::cast_slice::<u32, u8>(&codes1).to_vec(),
+            ),
+            (
+                format!("{base}.shards.1.scales"),
+                "BF16",
+                vec![rows1, groups],
+                bytemuck::cast_slice::<u16, u8>(&scales1).to_vec(),
+            ),
+            (
+                format!("{base}.shards.1.biases"),
+                "BF16",
+                vec![rows1, groups],
+                bytemuck::cast_slice::<u16, u8>(&biases1).to_vec(),
+            ),
+        ];
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        for (name, dtype, shape, bytes) in &tensors {
+            header.insert(
+                name.clone(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, offset + bytes.len()],
+                }),
+            );
+            offset += bytes.len();
+        }
+        let header_bytes =
+            serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut f = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+        f.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&header_bytes).unwrap();
+        for (_, _, _, bytes) in &tensors {
+            f.write_all(bytes).unwrap();
+        }
+        drop(f);
+
+        let ckpt = Checkpoint::open(&dir).unwrap();
+        let bases = shard_bases_dotted("language_model.model.layers.1.ple.", 2);
+        let table = PagedTable::open(&ckpt, &bases, gs).unwrap();
+        assert_eq!(table.affine_bits(), Some(bits), "bits={bits}");
+        assert_eq!(table.width(), k, "bits={bits}");
+        assert_eq!(table.rows(), rows0 + rows1, "bits={bits}");
+
+        let mut codes = vec![0u8; ids.len() * words * 4];
+        let mut scales = vec![0u8; ids.len() * groups * 2];
+        let mut biases = vec![0u8; ids.len() * groups * 2];
+        table.gather(&ids, &mut codes, &mut scales, &mut biases).unwrap();
+        for (i, &id) in ids.iter().enumerate() {
+            let (wc, ws, wb) = if (id as usize) < rows0 {
+                let r = id as usize;
+                (
+                    &codes0[r * words..(r + 1) * words],
+                    &scales0[r * groups..(r + 1) * groups],
+                    &biases0[r * groups..(r + 1) * groups],
+                )
+            } else {
+                let r = id as usize - rows0;
+                (
+                    &codes1[r * words..(r + 1) * words],
+                    &scales1[r * groups..(r + 1) * groups],
+                    &biases1[r * groups..(r + 1) * groups],
+                )
+            };
+            let got_c = &codes[i * words * 4..(i + 1) * words * 4];
+            let got_s = &scales[i * groups * 2..(i + 1) * groups * 2];
+            let got_b = &biases[i * groups * 2..(i + 1) * groups * 2];
+            assert_eq!(
+                got_c,
+                bytemuck::cast_slice::<u32, u8>(wc),
+                "bits={bits} id={id}"
+            );
+            assert_eq!(
+                got_s,
+                bytemuck::cast_slice::<u16, u8>(ws),
+                "bits={bits} id={id}"
+            );
+            assert_eq!(
+                got_b,
+                bytemuck::cast_slice::<u16, u8>(wb),
+                "bits={bits} id={id}"
+            );
+            let q_vals = crate::weights::unpack_qbits_u32_row(wc, k, bits);
+            assert_eq!(q_vals.len(), k);
+            assert!(q_vals.iter().all(|&q| q < (1u32 << bits)));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
