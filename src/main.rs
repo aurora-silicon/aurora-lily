@@ -286,6 +286,13 @@ struct Cli {
     #[arg(long)]
     loop_tau_p2: Option<f32>,
 
+    /// Repack `Q8_0` projection weights into 16x32 NAX tile layout at load
+    /// time (Linux matrix-unit GPUs; also enabled via `LILY_REPACK_Q8=1`).
+    /// Trades ~1-2s extra load time for coalesced `U32x4` weight loads with
+    /// zero extra steady-state memory.
+    #[arg(long, default_value_t = false)]
+    repack_q8: bool,
+
     /// The most memory lily should take, in GB (default: what the machine
     /// leaves after a reserve of 12 GB, or a sixth of memory, for the OS,
     /// other apps and the page cache). It can only lower that, never give
@@ -557,6 +564,7 @@ fn run() -> Result<()> {
             cli.loop_tau_p1,
             cli.loop_tau_p2,
         )?,
+        repack_q8: cli.repack_q8,
         memory_limit: lily::engine::memory_limit_bytes(
             cli.memory_limit_gb,
             cli.memory_gb,

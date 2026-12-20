@@ -125,7 +125,7 @@ pub(crate) fn compatible_groups(
     mut dispatch: impl FnMut(&[(&QWeight, &Tensor)]) -> Result<()>,
 ) -> Result<()> {
     ensure!(!sets.is_empty(), "projection of 0 sets");
-    let key = |w: &QWeight| (w.ty, w.cols, w.row_bytes);
+    let key = |w: &QWeight| (w.ty, w.layout, w.cols, w.row_bytes);
     for block in sets.chunks(8) {
         let first = key(block[0].0);
         if block[1..].iter().all(|(w, _)| key(w) == first) {

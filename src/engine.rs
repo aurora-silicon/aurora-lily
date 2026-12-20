@@ -557,6 +557,11 @@ pub struct LoadOptions {
     /// of `memory_limit` around them; `None` (the bench, the tools) means
     /// the server's defaults.
     pub session_checkpoints: Option<usize>,
+    /// Repack `Q8_0` projection weights into 16x32 NAX tile layout at load
+    /// time (`--repack-q8`; `LILY_REPACK_Q8=1`). Adds ~1-2s to load time for
+    /// coalesced `U32x4` vector loads during Ozaki NAX decode/verify and
+    /// zero-SMEM prefill GEMM with zero extra steady-state memory.
+    pub repack_q8: bool,
 }
 
 /// Which draw a decode pass ends with.

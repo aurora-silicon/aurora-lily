@@ -49,8 +49,42 @@ pub fn gemv_max_rows(ty: GgmlType) -> usize {
     }
 }
 
+/// Storage layout of a [`QWeight`] tensor on the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QWeightLayout {
+    /// Standard GGUF row-major block layout.
+    #[default]
+    RowMajor,
+    /// NAX 16x32 tile-repacked `Q8_0`: `[ceil(rows / 16), cols / 32]` tiles of
+    /// 544 bytes (`32 * uvec4` lane-ordered signed `int8` weights for `MatB`
+    /// followed by `16 * u16` `f16` block scales). Zero extra bytes when
+    /// `rows % 16 == 0`.
+    Q8_0NaxTile16x32,
+}
+
+/// Whether load-time `Q8_0` NAX-tile repacking is enabled (CLI flag or
+/// `LILY_REPACK_Q8=1`).
+pub fn repack_q8_enabled(flag: bool) -> bool {
+    flag || std::env::var("LILY_REPACK_Q8").as_deref() == Ok("1")
+}
+
+/// Byte size of a `Q8_0NaxTile16x32` weight buffer for `rows` x `cols`.
+pub fn repack_q8_0_nax_tile_bytes(cols: usize, rows: usize) -> Result<usize> {
+    ensure!(
+        cols >= 32 && cols.is_multiple_of(32),
+        "repacked Q8_0 requires cols >= 32 and cols % 32 == 0, got {cols}"
+    );
+    let n_tiles = rows.div_ceil(16);
+    let n_blocks = cols / 32;
+    n_tiles
+        .checked_mul(n_blocks)
+        .and_then(|v| v.checked_mul(544))
+        .ok_or_else(|| anyhow::anyhow!("repacked Q8_0 size overflow for {rows}x{cols}"))
+}
+
 /// A GGUF weight on the GPU: `rows` rows of `cols` values of `ty`, read in
-/// place (`t` is a byte view, I8, over the mapped file or a test upload).
+/// place (`t` is a byte view, I8, over the mapped file or a test upload) or
+/// repacked at load time (`layout == QWeightLayout::Q8_0NaxTile16x32`).
 #[derive(Clone)]
 pub struct QWeight {
     pub t: Tensor,
@@ -58,6 +92,7 @@ pub struct QWeight {
     pub cols: usize,
     pub rows: usize,
     pub row_bytes: usize,
+    pub layout: QWeightLayout,
 }
 
 impl QWeight {
@@ -68,7 +103,30 @@ impl QWeight {
             "{} bytes hold no {rows} rows of {cols} {ty:?}",
             t.byte_len()
         );
-        Ok(Self { t, ty, cols, rows, row_bytes })
+        Ok(Self { t, ty, cols, rows, row_bytes, layout: QWeightLayout::RowMajor })
+    }
+
+    /// Wraps a `Q8_0NaxTile16x32` repacked GPU tensor (16-byte aligned).
+    pub fn new_repacked_q8_0(t: Tensor, cols: usize, rows: usize) -> Result<Self> {
+        let need = repack_q8_0_nax_tile_bytes(cols, rows)?;
+        ensure!(
+            t.byte_len() >= need,
+            "{} bytes hold no repacked Q8_0 {rows}x{cols} (need {need})",
+            t.byte_len()
+        );
+        ensure!(
+            t.binding().1.is_multiple_of(16),
+            "repacked Q8_0 buffer must be 16-byte aligned"
+        );
+        let row_bytes = GgmlType::Q8_0.row_bytes(cols)?;
+        Ok(Self {
+            t,
+            ty: GgmlType::Q8_0,
+            cols,
+            rows,
+            row_bytes,
+            layout: QWeightLayout::Q8_0NaxTile16x32,
+        })
     }
 
     /// Uploads raw blocks (tests).
@@ -561,6 +619,7 @@ fn cmat_q8_0_f32_variant(rows: usize, cols: usize) -> CmatKernel {
 
 fn cmat_q8_0_f32_weight_ok(w: &QWeight, k: usize, min_rows: usize) -> bool {
     w.ty == GgmlType::Q8_0
+        && w.layout == QWeightLayout::RowMajor
         && w.rows >= min_rows
         && w.cols == k
         && k >= 32
@@ -595,6 +654,142 @@ fn cmat_q8_0_f32_min_rows() -> usize {
             CMAT_Q8_0_F32_DEFAULT_MIN_ROWS
         }
     })
+}
+
+/// Ensures repacked `Q8_0NaxTile16x32` 32-bit `uvec2` indices stay within
+/// signed 32-bit range (`i32::MAX`, ~17 GiB per tensor).
+fn repacked_q8_0_fits_u32(w: &QWeight) -> bool {
+    let n_tiles = w.rows.div_ceil(16);
+    let n_blocks = w.cols / 32;
+    n_tiles
+        .checked_mul(n_blocks)
+        .and_then(|v| v.checked_mul(68))
+        .and_then(|v| i32::try_from(v).ok())
+        .is_some()
+}
+
+fn cmat_q8_0_repacked_f32_variant(_rows: usize, _cols: usize) -> CmatKernel {
+    static USE_SK4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let use_sk4 = *USE_SK4.get_or_init(|| {
+        std::env::var("LILY_Q8_REPACK_VARIANT").as_deref() == Ok("n16_sk4")
+    });
+    if use_sk4 {
+        CmatKernel {
+            name: "glm53_cmat_q8_0_repacked_f32_n16_sk4",
+            rows_per_wg: 16,
+            tg: 128,
+        }
+    } else {
+        CmatKernel {
+            name: "glm53_cmat_q8_0_repacked_f32_n16_sk8",
+            rows_per_wg: 16,
+            tg: 256,
+        }
+    }
+}
+
+/// CPU reference repacker from raw GGUF `Q8_0` (`[rows, cols]`) to
+/// `Q8_0NaxTile16x32` 544-byte tiles.
+pub fn repack_q8_0_nax_tile_cpu(raw: &[u8], cols: usize, rows: usize) -> Result<Vec<u8>> {
+    let row_bytes = GgmlType::Q8_0.row_bytes(cols)?;
+    ensure!(
+        raw.len() >= rows * row_bytes,
+        "raw Q8_0 len {} < {rows} * {row_bytes}",
+        raw.len()
+    );
+    let out_bytes = repack_q8_0_nax_tile_bytes(cols, rows)?;
+    let mut out = vec![0u8; out_bytes];
+    let n_tiles = rows.div_ceil(16);
+    let n_blocks = cols / 32;
+    for nt in 0..n_tiles {
+        for blk in 0..n_blocks {
+            let tile_base = (nt * n_blocks + blk) * 544;
+            for lane in 0..32usize {
+                let lane_row = (lane & 6) | ((lane >> 1) & 8);
+                let lane_col = ((lane & 1) << 2) | (lane & 8);
+                let q_dst = tile_base + lane * 16;
+                for c in 0..4usize {
+                    let r = nt * 16 + lane_col + c;
+                    if r < rows {
+                        let b = r * row_bytes + blk * 34;
+                        out[q_dst + c] = raw[b + 2 + lane_row];
+                        out[q_dst + 4 + c] = raw[b + 2 + lane_row + 1];
+                        out[q_dst + 8 + c] = raw[b + 2 + 16 + lane_row];
+                        out[q_dst + 12 + c] = raw[b + 2 + 16 + lane_row + 1];
+                    }
+                }
+            }
+            let d_dst = tile_base + 512;
+            for r_in in 0..16usize {
+                let r = nt * 16 + r_in;
+                if r < rows {
+                    let b = r * row_bytes + blk * 34;
+                    out[d_dst + 2 * r_in] = raw[b];
+                    out[d_dst + 2 * r_in + 1] = raw[b + 1];
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Repacks a row-major `Q8_0` [`QWeight`] into an existing 16-byte-aligned
+/// `dst_t` slice (at least [`repack_q8_0_nax_tile_bytes`] bytes) on `pass`.
+pub fn repack_q8_0_nax_tile_into(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    src: &QWeight,
+    dst_t: Tensor,
+) -> Result<QWeight> {
+    ensure!(
+        src.ty == GgmlType::Q8_0 && src.layout == QWeightLayout::RowMajor,
+        "repack_q8_0_nax_tile requires row-major Q8_0, got {:?} {:?}",
+        src.ty,
+        src.layout
+    );
+    ensure!(
+        src.cols >= 32
+            && src.cols.is_multiple_of(32)
+            && (src.cols / 32).checked_mul(34) == Some(src.row_bytes),
+        "repack_q8_0_nax_tile incompatible Q8_0 row layout"
+    );
+    ensure!(
+        src.t.binding().1.is_multiple_of(2),
+        "repack_q8_0_nax_tile source must be 2-byte aligned"
+    );
+    ensure!(
+        u32::try_from(src.rows).is_ok()
+            && u32::try_from(src.cols).is_ok()
+            && u32::try_from(src.row_bytes).is_ok(),
+        "repack_q8_0_nax_tile dimensions exceed u32"
+    );
+    let dst = QWeight::new_repacked_q8_0(dst_t, src.cols, src.rows)?;
+    let pipeline = ctx.pipeline("glm53_repack_q8_0_nax16x32", SOURCE, MslVersion::V3_1)?;
+    let n_blocks = src.cols / 32;
+    let n_tiles = src.rows.div_ceil(16);
+    pass.dispatch_at(
+        &pipeline,
+        &[src.t.binding(), dst.t.binding()],
+        &[&u32_bytes(src.rows), &u32_bytes(src.cols), &u32_bytes(src.row_bytes)],
+        Grid::Threadgroups {
+            groups: (n_blocks, n_tiles, 1),
+            threadgroup: (32, 1, 1),
+        },
+    )?;
+    Ok(dst)
+}
+
+/// Repacks a row-major `Q8_0` [`QWeight`] into a freshly allocated
+/// `Q8_0NaxTile16x32` GPU weight on `pass`.
+pub fn repack_q8_0_nax_tile(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    src: &QWeight,
+) -> Result<QWeight> {
+    let out_bytes = repack_q8_0_nax_tile_bytes(src.cols, src.rows)?;
+    let buf = ctx.new_buffer_uninit(out_bytes)?;
+    let dst_t = Tensor::from_buffer(buf, &[out_bytes], DType::I8)?;
+    repack_q8_0_nax_tile_into(ctx, pass, src, dst_t)
 }
 
 fn cmat_q8_0_f32_max_rows_ok(ctx: &MetalContext, w: &QWeight, mode: GemvMode) -> bool {
@@ -938,6 +1133,9 @@ impl GemvMode {
     /// `Q5_K`, and `Q6_K` (`rows >= 512`, `cols % 256 == 0`) to single-MMA
     /// raw-integer BF16 `glm53_cmat_q{4,5,6}_k_raw_n16_*` up to `m = 16`.
     pub(crate) fn max_rows_for(self, ctx: &MetalContext, w: &QWeight) -> usize {
+        if w.layout == QWeightLayout::Q8_0NaxTile16x32 {
+            return GEMV_MAX_ROWS_VERIFY;
+        }
         if cmat_q8_0_f32_max_rows_ok(ctx, w, self)
             || cmat_kquant_raw_max_rows_ok(ctx, w, self)
         {
@@ -1517,6 +1715,139 @@ fn gemv_cmat_q8_0_f32_sets_with_layout(
     Ok(())
 }
 
+/// Ozaki FP32-accurate cooperative-matrix GEMV over `Q8_0NaxTile16x32` repacked
+/// weights (`m` in `1..=16`, `K % 32 == 0`, `1..=4` weight sets sharing F32 `x`).
+/// Bit-identical arithmetic to [`gemv_cmat_q8_0_f32_sets`], using 2 coalesced
+/// vector loads (`U32x4 + U32x2`) per 32-K block instead of 12 scalar `U16` loads.
+pub fn gemv_cmat_q8_0_repacked_f32_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+) -> Result<()> {
+    let max_rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
+    let cols = sets.first().map_or(0, |(w, _)| w.cols);
+    let l =
+        GemvLayout { x_group: max_rows.max(1), x_row_stride: cols, y_row_stride: 0 };
+    gemv_cmat_q8_0_repacked_f32_sets_with_layout(ctx, pass, sets, x, m, l)
+}
+
+fn gemv_cmat_q8_0_repacked_f32_sets_with_layout(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    l: GemvLayout,
+) -> Result<()> {
+    ensure!(ctx.matrix_units(), "cmat_q8_0_repacked_f32 requires matrix units");
+    ensure!(
+        (1..=4).contains(&sets.len()),
+        "cmat_q8_0_repacked_f32 of {} sets",
+        sets.len()
+    );
+    ensure!(
+        (1..=GEMV_MAX_ROWS_VERIFY).contains(&m),
+        "cmat_q8_0_repacked_f32 of {m} rows"
+    );
+    check_f32(&[x])?;
+    let w0 = sets[0].0;
+    ensure!(
+        w0.ty == GgmlType::Q8_0
+            && w0.layout == QWeightLayout::Q8_0NaxTile16x32
+            && w0.cols >= 32
+            && w0.cols.is_multiple_of(32),
+        "cmat_q8_0_repacked_f32 requires repacked Q8_0 weights"
+    );
+    ensure!(
+        u32::try_from(w0.cols).is_ok()
+            && u32::try_from(l.x_row_stride).is_ok()
+            && u32::try_from(l.y_row_stride).is_ok(),
+        "cmat_q8_0_repacked_f32 layout exceeds u32"
+    );
+    let max_rows = sets.iter().map(|(w, _)| w.rows).max().unwrap_or(0);
+    ensure!(
+        l.x_group >= max_rows
+            && l.x_row_stride >= w0.cols
+            && l.x_row_stride.is_multiple_of(4)
+            && m.checked_mul(l.x_row_stride / 4)
+                .and_then(|v| i32::try_from(v).ok())
+                .is_some(),
+        "cmat_q8_0_repacked_f32 unsupported activation layout"
+    );
+    ensure!(
+        x.binding().1.is_multiple_of(4),
+        "cmat_q8_0_repacked_f32 x must be 4-byte aligned"
+    );
+    let min_x = (m - 1)
+        .checked_mul(l.x_row_stride)
+        .and_then(|v| v.checked_add(w0.cols))
+        .ok_or_else(|| anyhow::anyhow!("cmat_q8_0_repacked_f32 input size overflow"))?;
+    ensure!(
+        x.numel() >= min_x,
+        "cmat_q8_0_repacked_f32 input of {} values",
+        x.numel()
+    );
+    for &(w, y) in sets {
+        ensure!(
+            w.ty == GgmlType::Q8_0
+                && w.layout == QWeightLayout::Q8_0NaxTile16x32
+                && w.cols == w0.cols
+                && w.t.binding().1.is_multiple_of(16)
+                && repacked_q8_0_fits_u32(w)
+                && u32::try_from(w.rows).is_ok(),
+            "cmat_q8_0_repacked_f32 incompatible weight"
+        );
+        ensure!(
+            ctx.max_workgroup_invocations()
+                >= cmat_q8_0_repacked_f32_variant(w.rows, w.cols).tg,
+            "cmat_q8_0_repacked_f32 exceeds max_workgroup_invocations"
+        );
+        check_f32(&[y])?;
+        let stride = if l.y_row_stride == 0 { w.rows } else { l.y_row_stride };
+        ensure!(
+            l.y_row_stride == 0 || l.y_row_stride >= w.rows,
+            "cmat_q8_0_repacked_f32 y_row_stride {} < rows {}",
+            l.y_row_stride,
+            w.rows
+        );
+        let min_y = (m - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(w.rows))
+            .ok_or_else(|| {
+                anyhow::anyhow!("cmat_q8_0_repacked_f32 output size overflow")
+            })?;
+        ensure!(y.numel() >= min_y, "cmat_q8_0_repacked_f32 output of {}", y.numel());
+    }
+    let first = cmat_q8_0_repacked_f32_variant(w0.rows, w0.cols);
+    if sets
+        .iter()
+        .all(|(w, _)| cmat_q8_0_repacked_f32_variant(w.rows, w.cols).name == first.name)
+    {
+        return gemv_cmat_quant_group(ctx, pass, first, sets, x, m, l);
+    }
+    let mut dispatched = [false; 4];
+    for i in 0..sets.len() {
+        if dispatched[i] {
+            continue;
+        }
+        let var = cmat_q8_0_repacked_f32_variant(sets[i].0.rows, sets[i].0.cols);
+        let mut batch: Vec<GemvSet<'_>> = Vec::with_capacity(sets.len());
+        for j in i..sets.len() {
+            if !dispatched[j]
+                && cmat_q8_0_repacked_f32_variant(sets[j].0.rows, sets[j].0.cols).name
+                    == var.name
+            {
+                dispatched[j] = true;
+                batch.push(sets[j]);
+            }
+        }
+        gemv_cmat_quant_group(ctx, pass, var, &batch, x, m, l)?;
+    }
+    Ok(())
+}
+
 struct CmatQ8F32Split<'a> {
     eligible: Vec<GemvSet<'a>>,
     rest: Vec<GemvSet<'a>>,
@@ -1845,15 +2176,17 @@ pub(crate) enum CmatQuantPath {
     Q5KRaw,
     Q6KRaw,
     Q4KLegacy,
+    Q8_0RepackedF32,
     Q8_0F32,
     Q8_0Legacy,
 }
 
 impl CmatQuantPath {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Q5KRaw,
         Self::Q6KRaw,
         Self::Q4KLegacy,
+        Self::Q8_0RepackedF32,
         Self::Q8_0F32,
         Self::Q8_0Legacy,
     ];
@@ -1870,6 +2203,7 @@ impl CmatQuantPath {
             Self::Q5KRaw => gemv_cmat_q5_k_raw_sets(ctx, pass, sets, x, m),
             Self::Q6KRaw => gemv_cmat_q6_k_raw_sets(ctx, pass, sets, x, m),
             Self::Q4KLegacy => gemv_cmat_q4_k_sets(ctx, pass, sets, x, m),
+            Self::Q8_0RepackedF32 => gemv_cmat_q8_0_repacked_f32_sets(ctx, pass, sets, x, m),
             Self::Q8_0F32 => gemv_cmat_q8_0_f32_sets(ctx, pass, sets, x, m),
             Self::Q8_0Legacy => gemv_cmat_q8_0_sets(ctx, pass, sets, x, m),
         }
@@ -1896,6 +2230,19 @@ pub(crate) fn cmat_quant_path(
         || u32::try_from(w.rows).is_err()
         || m.checked_mul(w.cols / 4).and_then(|v| i32::try_from(v).ok()).is_none()
     {
+        return None;
+    }
+    if w.layout == QWeightLayout::Q8_0NaxTile16x32 {
+        let variant = cmat_q8_0_repacked_f32_variant(w.rows, w.cols);
+        return (w.ty == GgmlType::Q8_0
+            && w.cols >= 32
+            && w.cols.is_multiple_of(32)
+            && w.t.binding().1.is_multiple_of(16)
+            && repacked_q8_0_fits_u32(w)
+            && ctx.max_workgroup_invocations() >= variant.tg)
+            .then_some(CmatQuantPath::Q8_0RepackedF32);
+    }
+    if w.layout != QWeightLayout::RowMajor {
         return None;
     }
     match w.ty {
@@ -2392,8 +2739,11 @@ fn gemv_dispatch(
     // path partition encodes a partial dispatch into `pass`.
     for &(w, y) in sets {
         ensure!(
-            w.ty == w0.ty && w.cols == w0.cols && w.row_bytes == w0.row_bytes,
-            "GEMV sets of different types or widths"
+            w.ty == w0.ty
+                && w.layout == w0.layout
+                && w.cols == w0.cols
+                && w.row_bytes == w0.row_bytes,
+            "GEMV sets of different types, layouts, or widths"
         );
         check_f32(&[y])?;
         let stride = if l.y_row_stride == 0 { w.rows } else { l.y_row_stride };
@@ -2404,6 +2754,9 @@ fn gemv_dispatch(
             "GEMV input of {} values",
             x.numel()
         );
+    }
+    if w0.layout == QWeightLayout::Q8_0NaxTile16x32 {
+        return gemv_cmat_q8_0_repacked_f32_sets_with_layout(ctx, pass, sets, x, m, l);
     }
     if let Some(CmatQ8F32Split { eligible, rest }) =
         cmat_q8_0_f32_partition(ctx, w0, sets, x, m, l, max_rows, mode)
@@ -2945,6 +3298,66 @@ pub fn gemm_bx_with(
         l.ldx.is_multiple_of(8) && l.x_batch.is_multiple_of(8),
         "bfloat GEMM input layout"
     );
+    if w.layout == QWeightLayout::Q8_0NaxTile16x32 {
+        check_f32(&[y])?;
+        ensure!(
+            ctx.matrix_units() && cfg!(target_os = "linux"),
+            "repacked Q8_0 GEMM requires Linux matrix units"
+        );
+        ensure!(
+            w.ty == GgmlType::Q8_0
+                && w.cols >= 32
+                && w.cols.is_multiple_of(32)
+                && w.t.binding().1.is_multiple_of(16)
+                && repacked_q8_0_fits_u32(w),
+            "repacked Q8_0 GEMM incompatible weight"
+        );
+        ensure!(
+            l.w_batch == 0 || l.w_batch.is_multiple_of(16),
+            "repacked Q8_0 GEMM w_batch {} must be a multiple of 16",
+            l.w_batch
+        );
+        ensure!((l.batches - 1) * l.w_batch + n <= w.rows, "GEMM weight rows");
+        ensure!(
+            xb.numel() >= (l.batches - 1) * l.x_batch + (m - 1) * l.ldx + w.cols,
+            "GEMM input of {}",
+            xb.numel()
+        );
+        ensure!(
+            y.numel() >= (l.batches - 1) * l.y_batch + (m - 1) * l.ldy + n,
+            "GEMM output"
+        );
+        let n_blocks = w.cols / 32;
+        let w_batch_tiles = (l.w_batch / 16) * n_blocks;
+        let use_bx4 = m <= 64
+            || !w.cols.is_multiple_of(64)
+            || ctx.max_workgroup_invocations() < 256;
+        let (kname, tile_m, tg) = if use_bx4 {
+            ("glm53_gemm_q8_0_repacked_bx4", 128usize, 128usize)
+        } else {
+            ("glm53_gemm_q8_0_repacked_bx", 256usize, 256usize)
+        };
+        let pipeline = ctx.pipeline(kname, SOURCE, MslVersion::V3_1)?;
+        return pass.dispatch_at(
+            &pipeline,
+            &[xb.binding(), w.t.binding(), y.binding()],
+            &[
+                &u32_bytes(m),
+                &u32_bytes(n),
+                &u32_bytes(w.cols),
+                &u32_bytes(n_blocks),
+                &u32_bytes(l.ldx),
+                &u32_bytes(l.ldy),
+                &u32_bytes(l.x_batch),
+                &u32_bytes(w_batch_tiles),
+                &u32_bytes(l.y_batch),
+            ],
+            Grid::Threadgroups {
+                groups: (n.div_ceil(64), m.div_ceil(tile_m), l.batches),
+                threadgroup: (tg, 1, 1),
+            },
+        );
+    }
     // Four subgroups a threadgroup for an unbatched short run over at least
     // 8 192 Q8_0 or Q4_K weight rows: gemm_small_timing (eight calls
     // overlapping, as a level's do; 2026-11-15), kda_v Q8_0 8192 x 4096 at
@@ -3051,6 +3464,11 @@ fn gemm_any(
     threads: usize,
 ) -> Result<()> {
     check_f32(&[y])?;
+    ensure!(
+        w.layout == QWeightLayout::RowMajor,
+        "raw GEMM {name} does not accept repacked layout {:?}",
+        w.layout
+    );
     // The kernel walks K in 64-deep steps with no tail.
     ensure!(
         w.cols.is_multiple_of(64),

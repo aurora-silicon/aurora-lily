@@ -262,6 +262,9 @@ pub struct ServeOptions {
     /// Optional Adaptive-Looped-Qwen4 core sidecar (`--loop-sidecar`;
     /// `LILY_LOOP_SIDECAR` when `None`).
     pub loop_sidecar: Option<crate::engine::sidecar::LoopSidecarOptions>,
+    /// Repack `Q8_0` projection weights into 16x32 NAX tiles at load time
+    /// (`--repack-q8`; `LILY_REPACK_Q8=1`).
+    pub repack_q8: bool,
     /// The most the process should take, in bytes (`--memory-limit-gb`;
     /// `None`: planned from the machine's memory alone).
     pub memory_limit: Option<u64>,
@@ -1060,6 +1063,7 @@ impl<M: LanguageModel> Engine<M> {
                 }),
                 kv_format: options.kv_format.unwrap_or_default(),
                 session_checkpoints: Some(session_checkpoints),
+                repack_q8: options.repack_q8,
             },
         )?;
         check_memory_options(

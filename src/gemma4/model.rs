@@ -274,7 +274,14 @@ impl Gemma4Model {
         // true; replaced with the ExpertCache slab views before any pass runs.
         let placeholder_q = |ty: crate::gguf::GgmlType, cols: usize| -> Result<QWeight> {
             let t = Tensor::zeros(ctx, &[1], DType::I8)?;
-            Ok(QWeight { t, ty, cols, rows: 0, row_bytes: 0 })
+            Ok(QWeight {
+                t,
+                ty,
+                cols,
+                rows: 0,
+                row_bytes: 0,
+                layout: crate::kernels::glm53::QWeightLayout::RowMajor,
+            })
         };
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for il in 0..cfg.n_layer {

@@ -8146,3 +8146,389 @@ fn moe_multirow_timing() {
         }
     }
 }
+
+#[test]
+fn repack_q8_0_nax_tile_matches_cpu() {
+    let ctx = ctx();
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x5250_0801);
+    for (rows, cols) in [(17usize, 32usize), (53, 128), (256, 512), (1037, 1024)] {
+        let raw = random_blocks(&mut rng, GgmlType::Q8_0, rows * cols);
+        let want = repack_q8_0_nax_tile_cpu(&raw, cols, rows).unwrap();
+        let src = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
+        let mut dst_opt = None;
+        run(&ctx, |p| {
+            dst_opt = Some(repack_q8_0_nax_tile(&ctx, p, &src).unwrap());
+        });
+        let dst = dst_opt.unwrap();
+        assert_eq!(dst.layout, QWeightLayout::Q8_0NaxTile16x32);
+        let got = dst.t.raw_bytes();
+        assert_eq!(got.len(), want.len());
+        assert_eq!(got, want, "GPU repack diverged from CPU for {rows}x{cols}");
+    }
+}
+
+#[test]
+fn gemv_cmat_q8_0_repacked_f32_matches_row_major() {
+    let ctx = ctx();
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 256
+    {
+        return;
+    }
+    const UNWRITTEN: f32 = 1234.5;
+    const TAIL: usize = 32;
+    let out = |n: usize| tensor(&ctx, &vec![UNWRITTEN; n + TAIL]);
+    let mut rng = StdRng::seed_from_u64(0x5250_0802);
+
+    let variants: [(CmatKernel, CmatKernel); 2] = [
+        (
+            CmatKernel {
+                name: "glm53_cmat_q8_0_repacked_f32_n16_sk4",
+                rows_per_wg: 16,
+                tg: 128,
+            },
+            CmatKernel { name: "glm53_cmat_q8_0_f32_n16_sk4", rows_per_wg: 16, tg: 128 },
+        ),
+        (
+            CmatKernel {
+                name: "glm53_cmat_q8_0_repacked_f32_n16_sk8",
+                rows_per_wg: 16,
+                tg: 256,
+            },
+            CmatKernel { name: "glm53_cmat_q8_0_f32_n16_sk8", rows_per_wg: 16, tg: 256 },
+        ),
+    ];
+
+    for cols in [32usize, 256, 1024] {
+        let row_list = [17usize, 53, 256, 1037];
+        let mut raw_ws = Vec::new();
+        let mut rep_ws = Vec::new();
+        for &rows in &row_list {
+            let raw = random_blocks(&mut rng, GgmlType::Q8_0, rows * cols);
+            let w_raw =
+                QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
+            let mut w_rep = None;
+            run(&ctx, |p| {
+                w_rep = Some(repack_q8_0_nax_tile(&ctx, p, &w_raw).unwrap());
+            });
+            raw_ws.push(w_raw);
+            rep_ws.push(w_rep.unwrap());
+        }
+        let mut x_all = f32s(&mut rng, GEMV_MAX_ROWS_VERIFY * cols, -1.5, 1.5);
+        for v in &mut x_all[8 * cols..11 * cols] {
+            *v *= 25.0;
+        }
+        for v in &mut x_all[11 * cols..12 * cols] {
+            *v *= 80_000.0;
+        }
+        let tx_all = tensor(&ctx, &x_all);
+
+        for (rep_k, raw_k) in variants {
+            for &m in &[1usize, 6, 16] {
+                let tx = tx_all.view(0, &[m * cols]).unwrap();
+                let mut ys_rep = Vec::new();
+                let mut ys_raw = Vec::new();
+                for w in &rep_ws {
+                    ys_rep.push(out(m * w.rows));
+                    ys_raw.push(out(m * w.rows));
+                }
+                let max_r = row_list.iter().copied().max().unwrap();
+                let l =
+                    GemvLayout { x_group: max_r, x_row_stride: cols, y_row_stride: 0 };
+                let rep_sets: Vec<(&QWeight, &Tensor)> =
+                    rep_ws.iter().zip(&ys_rep).collect();
+                let raw_sets: Vec<(&QWeight, &Tensor)> =
+                    raw_ws.iter().zip(&ys_raw).collect();
+                run(&ctx, |p| {
+                    gemv_cmat_quant_group(&ctx, p, rep_k, &rep_sets, &tx, m, l).unwrap();
+                    gemv_cmat_quant_group(&ctx, p, raw_k, &raw_sets, &tx, m, l).unwrap();
+                });
+                for (idx, &rows) in row_list.iter().enumerate() {
+                    let got = ys_rep[idx].raw_bytes();
+                    let want = ys_raw[idx].raw_bytes();
+                    assert_eq!(
+                        got[..m * rows * 4],
+                        want[..m * rows * 4],
+                        "{} != {} at K={cols} N={rows} m={m}",
+                        rep_k.name,
+                        raw_k.name
+                    );
+                    let tail = ys_rep[idx].to_f32().unwrap();
+                    assert!(
+                        tail[m * rows..].iter().all(|&v| v == UNWRITTEN),
+                        "{} overwrote tail at K={cols} N={rows} m={m}",
+                        rep_k.name
+                    );
+                }
+            }
+        }
+        // Also verify GemvMode::WideVerify::sets_chunked routes repacked weights seamlessly.
+        let y_m1 = out(rep_ws[2].rows);
+        let y_m6 = out(6 * rep_ws[2].rows);
+        let tx1 = tx_all.view(0, &[cols]).unwrap();
+        let tx6 = tx_all.view(0, &[6 * cols]).unwrap();
+        run(&ctx, |p| {
+            GemvMode::WideVerify
+                .sets_chunked(&ctx, p, &[(&rep_ws[2], &y_m1)], &tx1, 1)
+                .unwrap();
+            GemvMode::WideVerify
+                .sets_chunked(&ctx, p, &[(&rep_ws[2], &y_m6)], &tx6, 6)
+                .unwrap();
+        });
+        assert_eq!(
+            y_m1.raw_bytes()[..rep_ws[2].rows * 4],
+            y_m6.raw_bytes()[..rep_ws[2].rows * 4],
+            "repacked GEMV row 0 differed between m=1 and m=6"
+        );
+    }
+}
+
+#[test]
+fn gemm_q8_0_repacked_bx_matches_reference() {
+    let ctx = ctx();
+    if !cfg!(target_os = "linux")
+        || !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 128
+    {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x5250_0803);
+    for (m, n, k) in [(17usize, 53usize, 64usize), (131, 256, 256), (512, 1024, 512)] {
+        let raw = random_blocks(&mut rng, GgmlType::Q8_0, n * k);
+        let cpu = mat(GgmlType::Q8_0, &raw, n, k);
+        let w_raw = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, k, n).unwrap();
+        let mut w_rep = None;
+        run(&ctx, |p| {
+            w_rep = Some(repack_q8_0_nax_tile(&ctx, p, &w_raw).unwrap());
+        });
+        let w_rep = w_rep.unwrap();
+        let x_f32 = f32s(&mut rng, m * k, -2.0, 2.0);
+        let tx = tensor(&ctx, &x_f32);
+        let txb = Tensor::zeros(&ctx, &[m * k], DType::BF16).unwrap();
+        let y_rep = Tensor::zeros(&ctx, &[m * n], DType::F32).unwrap();
+        let y_raw = Tensor::zeros(&ctx, &[m * n], DType::F32).unwrap();
+        run(&ctx, |p| {
+            to_bf16(&ctx, p, &tx, &txb, m * k).unwrap();
+            p.memory_barrier().unwrap();
+            gemm_bx(&ctx, p, &w_rep, &txb, &y_rep, m).unwrap();
+            gemm_bx(&ctx, p, &w_raw, &txb, &y_raw, m).unwrap();
+        });
+        let got_rep = y_rep.to_f32().unwrap();
+        let got_raw = y_raw.to_f32().unwrap();
+        let mut max_rep = 0.0f32;
+        let mut max_raw = 0.0f32;
+        for r in 0..m {
+            let want = cpu.mv(&x_f32[r * k..(r + 1) * k]);
+            for c in 0..n {
+                max_rep = max_rep.max((got_rep[r * n + c] - want[c]).abs());
+                max_raw = max_raw.max((got_raw[r * n + c] - want[c]).abs());
+            }
+        }
+        assert!(
+            max_rep <= max_raw * 1.15 + 0.05,
+            "repacked bx max_err={max_rep} worse than raw bx max_err={max_raw} at M={m} N={n} K={k}"
+        );
+    }
+}
+
+/// Full Glimmer 1.5 30B Q8_0 (52L + lm_head, 28.17 GB) A/B benchmark:
+/// compares raw `glm53_cmat_q8_0_f32_n16_sk8` + `g16_gemv_q8_0_r1` vs all 4
+/// repacked Ozaki NAX variants (`n16_sk4`, `n16_sk8`, `n32_sk4`, `n32_sk8`)
+/// at `m = 1, 2, 4, 6, 8, 12, 16`, plus 52-layer prefill GEMM (`M = 64..512`).
+#[test]
+#[ignore]
+fn gemv_glimmer_q8_repacked_ab() {
+    let ctx = ctx();
+    assert!(cfg!(target_os = "linux") && ctx.matrix_units());
+    let mut rng = StdRng::seed_from_u64(0x5250_0804);
+
+    // Glimmer 1.5 30B weight groups (multiplicity across 52 layers + lm_head).
+    let shapes: [(&str, usize, usize, usize); 6] = [
+        ("q/gate 4096x6656", 4096, 6656, 104),
+        ("k/v     256x6656", 256, 6656, 104),
+        ("o      6656x4096", 6656, 4096, 52),
+        ("up/fg 19968x6656", 19968, 6656, 104),
+        ("down  6656x19968", 6656, 19968, 52),
+        ("lm_hd 202048x6656", 202048, 6656, 1),
+    ];
+    let variants: [(&str, Option<CmatKernel>, bool); 4] = [
+        ("oz_sk8", None, false),
+        (
+            "f32_sk8",
+            Some(CmatKernel {
+                name: "glm53_cmat_q8_0_f32_n16_sk8",
+                rows_per_wg: 16,
+                tg: 256,
+            }),
+            false,
+        ),
+        (
+            "rep_sk4",
+            Some(CmatKernel {
+                name: "glm53_cmat_q8_0_repacked_f32_n16_sk4",
+                rows_per_wg: 16,
+                tg: 128,
+            }),
+            true,
+        ),
+        (
+            "rep_sk8",
+            Some(CmatKernel {
+                name: "glm53_cmat_q8_0_repacked_f32_n16_sk8",
+                rows_per_wg: 16,
+                tg: 256,
+            }),
+            true,
+        ),
+    ];
+
+    let ms = [1usize, 2, 4, 6, 8, 12, 16];
+    let mut totals = vec![[0.0f64; 4]; ms.len()];
+    let mut total_bytes = 0.0f64;
+
+    for (label, rows, cols, mult) in shapes {
+        let raw = random_blocks(&mut rng, GgmlType::Q8_0, rows * cols);
+        let w_raw = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
+        let mut w_rep = None;
+        run(&ctx, |p| {
+            w_rep = Some(repack_q8_0_nax_tile(&ctx, p, &w_raw).unwrap());
+        });
+        let w_rep = w_rep.unwrap();
+        let bytes = (rows * (cols / 32) * 34) as f64;
+        total_bytes += bytes * mult as f64;
+        let x = tensor(&ctx, &f32s(&mut rng, 16 * cols, -1.0, 1.0));
+        let y = Tensor::zeros(&ctx, &[16 * rows], DType::F32).unwrap();
+        let l = GemvLayout { x_group: rows, x_row_stride: cols, y_row_stride: 0 };
+        let repeat = if rows >= 100_000 { 4usize } else { 12usize };
+
+        for (mi, &m) in ms.iter().enumerate() {
+            let xv = x.view(0, &[m * cols]).unwrap();
+            let yv = y.view(0, &[m * rows]).unwrap();
+            let mut best = [f64::MAX; 4];
+            for (vi, &(_, kern_opt, is_rep)) in variants.iter().enumerate() {
+                let w = if is_rep { &w_rep } else { &w_raw };
+                let dispatch = |p: &ComputePass<'_>| match kern_opt {
+                    None => gemv_cmat_q8_0_ozaki_sets(&ctx, p, &[(w, &yv)], &xv, m)
+                        .unwrap(),
+                    Some(kern) => {
+                        gemv_cmat_quant_group(&ctx, p, kern, &[(w, &yv)], &xv, m, l)
+                            .unwrap()
+                    }
+                };
+                for _ in 0..2 {
+                    run(&ctx, dispatch);
+                }
+                for _ in 0..5 {
+                    let pass = ctx.begin_concurrent().unwrap();
+                    for _ in 0..repeat {
+                        dispatch(&pass);
+                    }
+                    let t = std::time::Instant::now();
+                    pass.commit_wait().unwrap();
+                    best[vi] = best[vi].min(t.elapsed().as_secs_f64() / repeat as f64);
+                }
+                totals[mi][vi] += best[vi] * mult as f64 * 1e3;
+            }
+            if m == 1 || m == 6 || m == 16 {
+                eprintln!(
+                    "{label} m={m:>2} | oz_sk8={:6.1}us | f32_sk8={:6.1}us | rep_sk4={:6.1}us | rep_sk8={:6.1}us",
+                    best[0] * 1e6,
+                    best[1] * 1e6,
+                    best[2] * 1e6,
+                    best[3] * 1e6,
+                );
+            }
+        }
+    }
+    eprintln!(
+        "\n=== Full Glimmer 1.5 30B Q8_0 (52L + lm_head = {:.2} GB) ===",
+        total_bytes / 1e9
+    );
+    for (mi, &m) in ms.iter().enumerate() {
+        let t = totals[mi];
+        let bw = |ms_val: f64| (total_bytes / 1e9) / (ms_val / 1e3);
+        eprintln!(
+            "m={m:>2} | oz_sk8={:5.2}ms ({:5.1}GB/s) | f32_sk8={:5.2}ms ({:5.1}) | rep_sk4={:5.2}ms ({:5.1}) | rep_sk8={:5.2}ms ({:5.1}) | vs oz={:.2}x",
+            t[0],
+            bw(t[0]),
+            t[1],
+            bw(t[1]),
+            t[2],
+            bw(t[2]),
+            t[3],
+            bw(t[3]),
+            t[0] / t[3],
+        );
+    }
+
+    // Also benchmark 52-layer prefill GEMM: raw gemm_bx vs repacked gemm_bx at M=64, 128, 256, 512.
+    eprintln!("\n=== Full Glimmer 1.5 30B 52L Prefill GEMM (raw bx vs repacked bx) ===");
+    let prefill_ms = [64usize, 128, 256, 512];
+    let mut prefill_raw = [0.0f64; 4];
+    let mut prefill_rep = [0.0f64; 4];
+    for &(label, rows, cols, mult) in &shapes[..5] {
+        let raw = random_blocks(&mut rng, GgmlType::Q8_0, rows * cols);
+        let w_raw = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, cols, rows).unwrap();
+        let mut w_rep = None;
+        run(&ctx, |p| {
+            w_rep = Some(repack_q8_0_nax_tile(&ctx, p, &w_raw).unwrap());
+        });
+        let w_rep = w_rep.unwrap();
+        let xb = Tensor::zeros(&ctx, &[512 * cols], DType::BF16).unwrap();
+        let y = Tensor::zeros(&ctx, &[512 * rows], DType::F32).unwrap();
+        for (mi, &m) in prefill_ms.iter().enumerate() {
+            let xbv = xb.view(0, &[m * cols]).unwrap();
+            let yv = y.view(0, &[m * rows]).unwrap();
+            let mut b_raw = f64::MAX;
+            let mut b_rep = f64::MAX;
+            for _ in 0..2 {
+                run(&ctx, |p| {
+                    gemm_bx(&ctx, p, &w_raw, &xbv, &yv, m).unwrap();
+                    gemm_bx(&ctx, p, &w_rep, &xbv, &yv, m).unwrap();
+                });
+            }
+            for _ in 0..4 {
+                let p = ctx.begin_concurrent().unwrap();
+                for _ in 0..4 {
+                    gemm_bx(&ctx, &p, &w_raw, &xbv, &yv, m).unwrap();
+                }
+                let t = std::time::Instant::now();
+                p.commit_wait().unwrap();
+                b_raw = b_raw.min(t.elapsed().as_secs_f64() / 4.0);
+            }
+            for _ in 0..4 {
+                let p = ctx.begin_concurrent().unwrap();
+                for _ in 0..4 {
+                    gemm_bx(&ctx, &p, &w_rep, &xbv, &yv, m).unwrap();
+                }
+                let t = std::time::Instant::now();
+                p.commit_wait().unwrap();
+                b_rep = b_rep.min(t.elapsed().as_secs_f64() / 4.0);
+            }
+            prefill_raw[mi] += b_raw * mult as f64 * 1e3;
+            prefill_rep[mi] += b_rep * mult as f64 * 1e3;
+            if m == 512 {
+                eprintln!(
+                    "{label} M=512 | raw_bx={:6.2}ms | repacked_bx={:6.2}ms ({:.2}x)",
+                    b_raw * 1e3,
+                    b_rep * 1e3,
+                    b_raw / b_rep,
+                );
+            }
+        }
+    }
+    for (mi, &m) in prefill_ms.iter().enumerate() {
+        eprintln!(
+            "52L M={m:>3} | raw_bx={:6.2}ms ({:6.0} tok/s) | repacked_bx={:6.2}ms ({:6.0} tok/s) | {:.2}x",
+            prefill_raw[mi],
+            m as f64 / (prefill_raw[mi] / 1e3),
+            prefill_rep[mi],
+            m as f64 / (prefill_rep[mi] / 1e3),
+            prefill_raw[mi] / prefill_rep[mi],
+        );
+    }
+}
