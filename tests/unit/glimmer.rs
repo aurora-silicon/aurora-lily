@@ -777,6 +777,70 @@ fn glimmer_vision_placeholder_expansion() -> Result<()> {
     Ok(())
 }
 
+/// Without `--memory-limit-gb`, the limit comes from the file sizes, so it
+/// has to see the projector the vision tower maps: the one beside the model,
+/// an explicit `--mmproj` over it, and none with vision off.
+#[test]
+fn glimmer_memory_plan_counts_mmproj() -> Result<()> {
+    use crate::engine::{LoadOptions, VisionMode};
+    use std::path::{Path, PathBuf};
+
+    /// The smallest GGUF `find_mmproj_beside` takes for Glimmer's projector.
+    fn mmproj_gguf() -> Vec<u8> {
+        fn key(b: &mut Vec<u8>, k: &str, ty: u32) {
+            b.extend((k.len() as u64).to_le_bytes());
+            b.extend(k.as_bytes());
+            b.extend(ty.to_le_bytes());
+        }
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(4u64.to_le_bytes());
+        for (k, v) in [
+            ("general.architecture", "clip"),
+            ("clip.vision.projector_type", "muse-glimmer-1.5"),
+        ] {
+            key(&mut b, k, 8);
+            b.extend((v.len() as u64).to_le_bytes());
+            b.extend(v.as_bytes());
+        }
+        key(&mut b, "clip.has_vision_encoder", 7);
+        b.push(1);
+        key(&mut b, "clip.vision.projection_dim", 10);
+        b.extend((H as u64).to_le_bytes());
+        b
+    }
+
+    let dir = std::env::temp_dir()
+        .join(format!("lily-glimmer-mmproj-plan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let model = dir.join("glimmer.gguf");
+    let beside = dir.join("mmproj-glimmer.gguf");
+    std::fs::write(&beside, mmproj_gguf())?;
+    let explicit = PathBuf::from("explicit-mmproj.gguf");
+
+    let plan = |options: &LoadOptions| -> Result<(Option<PathBuf>, Option<PathBuf>)> {
+        let mut counted = None;
+        let (loaded, limit) = engine::plan_memory(&model, options, |p| {
+            counted = p.map(Path::to_path_buf);
+            Some(1 << 30)
+        })?;
+        assert_eq!(limit, Some(1 << 30));
+        Ok((loaded, counted))
+    };
+    let auto = plan(&LoadOptions { vision: VisionMode::Auto, ..Default::default() });
+    let off = plan(&LoadOptions { vision: VisionMode::Off, ..Default::default() });
+    let given =
+        plan(&LoadOptions { mmproj: Some(explicit.clone()), ..Default::default() });
+    std::fs::remove_dir_all(&dir)?;
+
+    assert_eq!(auto?, (Some(beside.clone()), Some(beside)));
+    assert_eq!(off?, (None, None));
+    assert_eq!(given?, (Some(explicit.clone()), Some(explicit)));
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires LILY_GLIMMER_MMPROJ"]
 fn glimmer_vision_published_mmproj() -> Result<()> {
