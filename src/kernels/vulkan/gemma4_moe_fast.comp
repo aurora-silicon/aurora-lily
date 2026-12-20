@@ -11,10 +11,10 @@
 // mid_h are bit-identical to R = 1. No cooperative-matrix extension is used,
 // so these run on M5 Max, M4, and M1.
 //
-// LILY_PRECISE_ISOLATED keeps glslang from leaking NoContraction across
-// unrelated helpers, while every dot/accumulation/activation op below is
-// explicitly marked `precise` to match baseline gemma4.comp's NoContraction
-// behavior under LILY_PRECISE_LEGACY.
+// LILY_PRECISE_ISOLATED keeps glslang from leaking NoContraction into helper
+// functions (`g4_moe_fast_tanh` and `g4_moe_fast_gelu` remain undecorated,
+// matching `gemma4.comp`), while dot, scale, accumulation, and `gelu * up`
+// carry `NoContraction` identically to baseline `gemma4_moe_gate_up_iq2_xxs_xh`.
 #define LILY_PRECISE_ISOLATED
 #define GLM53_NO_IQ2_XXS_DOT
 #include "common.glsl"

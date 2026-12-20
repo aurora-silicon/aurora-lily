@@ -1,9 +1,9 @@
-//! Gemma 4 kernels (`vulkan/gemma4.comp`): the embedding, per-head norms
-//! with RoPE and the K/V store, attention over f16 caches (a ring for the
-//! sliding-window layers), GeGLU, the softmax router, routed experts with
-//! the fused gate/up tensor, the norm chains around the sublayers and the
-//! final logit softcap. Projections use the GGUF GEMV and GEMM of
-//! [`crate::kernels::glm53`].
+//! Gemma 4 kernels (`vulkan/gemma4.comp`, `vulkan/gemma4_moe_fast.comp`): the
+//! embedding, per-head norms with RoPE and the K/V store, attention over f16
+//! caches (a ring for the sliding-window layers), GeGLU, the softmax router,
+//! routed experts with the fused gate/up tensor, the norm chains around the
+//! sublayers and the final logit softcap. Projections use the GGUF GEMV and
+//! GEMM of [`crate::kernels::glm53`].
 
 use anyhow::{Result, ensure};
 
@@ -796,6 +796,13 @@ pub fn moe_down(
     )
 }
 
+/// Output rows per subgroup for Linux `gemma4_moe_gate_up_iq2_xxs_xh`
+/// (`LILY_GEMMA4_MOE_GU_IQ2_R`: `1`, `2`, or `4`; default `2`).
+///
+/// Measured bit-exact against `r1` across M5 Max, M4, and M1 (2026-12-20):
+/// `r2` wins `1.04x-1.09x` on M5 Max (`Gemma-4-26B-A4B-IQ2_M d=7`: `186.0 ->
+/// 188.8 tok/s`, `+1.5%`, identical digest), `1.69x-1.90x` on M4, and
+/// `1.12x-1.16x` on M1.
 #[cfg(target_os = "linux")]
 fn moe_gu_iq2_r() -> usize {
     static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -812,6 +819,8 @@ fn moe_gu_iq2_r() -> usize {
     })
 }
 
+/// Maps the rows-per-subgroup factor to the corresponding Vulkan kernel name
+/// and effective row stride (always `1` on macOS).
 fn moe_gu_iq2_xh_kernel(r: usize) -> (&'static str, usize) {
     match r {
         #[cfg(target_os = "linux")]
