@@ -872,6 +872,7 @@ impl Inkling2Model {
                     cols: info.row_len(),
                     row_bytes: info.row_bytes(),
                     layout: crate::kernels::glm53::QWeightLayout::RowMajor,
+                    mlx: None,
                 };
                 (make_placeholder(gu_info), make_placeholder(dn_info))
             } else {
@@ -4113,6 +4114,7 @@ impl Inkling2Model {
             rows: valid_vocab,
             row_bytes: head.row_bytes,
             layout: head.layout,
+            mlx: None,
         };
         let pred_logits = dsc.pred_logits.view(0, &[limit * valid_vocab])?;
         if head_valid.ty == GgmlType::Q8_0 && h.is_multiple_of(32) {

@@ -1695,6 +1695,7 @@ fn attention_m8_bq8_split_rel_matches_cpu_single_and_multi_tile() {
             cols: rel_len,
             row_bytes: rel_len * 4,
             layout: crate::kernels::glm53::QWeightLayout::RowMajor,
+            mlx: None,
         };
         let tsink = Tensor::from_f32(&ctx, &sinks, &[n_step, nh]).unwrap();
         let tpart =

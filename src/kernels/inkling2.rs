@@ -5213,6 +5213,9 @@ pub fn embed(
     out: &Tensor,
     rows: usize,
 ) -> Result<()> {
+    if let Some(ref qw) = w.mlx {
+        return crate::kernels::mlx_f32::embed(ctx, pass, qw, ids, out, rows, 1.0, 1);
+    }
     ensure!(w.cols.is_multiple_of(32), "embed cols {} not a multiple of 32", w.cols);
     let p = ctx.pipeline(embed_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(

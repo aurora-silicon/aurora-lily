@@ -281,6 +281,7 @@ impl Gemma4Model {
                 rows: 0,
                 row_bytes: 0,
                 layout: crate::kernels::glm53::QWeightLayout::RowMajor,
+                mlx: None,
             })
         };
         let mut layers = Vec::with_capacity(cfg.n_layer);

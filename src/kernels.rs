@@ -26,6 +26,7 @@ pub mod inkling2;
 pub mod loop_sidecar;
 pub mod mistral_embed;
 pub mod mlx_ext;
+pub mod mlx_f32;
 pub mod moe;
 pub mod norm;
 pub mod ple;

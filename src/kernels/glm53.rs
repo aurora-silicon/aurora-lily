@@ -93,6 +93,8 @@ pub struct QWeight {
     pub rows: usize,
     pub row_bytes: usize,
     pub layout: QWeightLayout,
+    /// Native MLX/oMLX packed weight (`None` for GGUF weights).
+    pub mlx: Option<crate::weights::QuantWeights>,
 }
 
 impl QWeight {
@@ -103,7 +105,33 @@ impl QWeight {
             "{} bytes hold no {rows} rows of {cols} {ty:?}",
             t.byte_len()
         );
-        Ok(Self { t, ty, cols, rows, row_bytes, layout: QWeightLayout::RowMajor })
+        Ok(Self {
+            t,
+            ty,
+            cols,
+            rows,
+            row_bytes,
+            layout: QWeightLayout::RowMajor,
+            mlx: None,
+        })
+    }
+
+    /// Wraps a native MLX/oMLX [`QuantWeights`](crate::weights::QuantWeights)
+    /// tensor (affine `bits ∈ {2, 3, 4, 5, 6, 8}` or OCP MXFP8 `gs = 32`) so it
+    /// can execute directly through Lily's F32-graph kernel dispatchers with
+    /// zero GGUF repacking.
+    pub fn from_mlx(qw: crate::weights::QuantWeights) -> Result<Self> {
+        let (rows, cols) = crate::kernels::mlx_f32::quant_dims(&qw)?;
+        let row_bytes = qw.codes.shape()[1] * qw.codes.dtype().size();
+        Ok(Self {
+            t: qw.codes.clone(),
+            ty: GgmlType::F32,
+            cols,
+            rows,
+            row_bytes,
+            layout: QWeightLayout::RowMajor,
+            mlx: Some(qw),
+        })
     }
 
     /// Wraps a `Q8_0NaxTile16x32` repacked GPU tensor (16-byte aligned).
@@ -126,6 +154,7 @@ impl QWeight {
             rows,
             row_bytes,
             layout: QWeightLayout::Q8_0NaxTile16x32,
+            mlx: None,
         })
     }
 
@@ -618,7 +647,8 @@ fn cmat_q8_0_f32_variant(rows: usize, cols: usize) -> CmatKernel {
 }
 
 fn cmat_q8_0_f32_weight_ok(w: &QWeight, k: usize, min_rows: usize) -> bool {
-    w.ty == GgmlType::Q8_0
+    w.mlx.is_none()
+        && w.ty == GgmlType::Q8_0
         && w.layout == QWeightLayout::RowMajor
         && w.rows >= min_rows
         && w.cols == k
@@ -1118,7 +1148,11 @@ const CMAT_WIDE_ROWS_THRESHOLD: usize = 16384;
 /// 32-bit range (`i32::MAX`, ~4.29 GiB per tensor; SPIR-V `OpAccessChain`
 /// treats 32-bit array indices as signed).
 fn cmat_quant_fits_u16(w: &QWeight) -> bool {
-    w.rows.checked_mul(w.row_bytes / 2).and_then(|v| i32::try_from(v).ok()).is_some()
+    w.mlx.is_none()
+        && w.rows
+            .checked_mul(w.row_bytes / 2)
+            .and_then(|v| i32::try_from(v).ok())
+            .is_some()
 }
 
 impl GemvMode {
@@ -1133,7 +1167,7 @@ impl GemvMode {
     /// `Q5_K`, and `Q6_K` (`rows >= 512`, `cols % 256 == 0`) to single-MMA
     /// raw-integer BF16 `glm53_cmat_q{4,5,6}_k_raw_n16_*` up to `m = 16`.
     pub(crate) fn max_rows_for(self, ctx: &MetalContext, w: &QWeight) -> usize {
-        if w.layout == QWeightLayout::Q8_0NaxTile16x32 {
+        if w.mlx.is_some() || w.layout == QWeightLayout::Q8_0NaxTile16x32 {
             return GEMV_MAX_ROWS_VERIFY;
         }
         if cmat_q8_0_f32_max_rows_ok(ctx, w, self)
@@ -2716,6 +2750,35 @@ fn gemv_dispatch(
     ensure!((1..=4).contains(&sets.len()), "GEMV of {} sets", sets.len());
     ensure!(l.x_group > 0, "GEMV x_group must be positive");
     let w0 = sets[0].0;
+    if w0.mlx.is_some() {
+        ensure!(
+            sets.iter().all(|(w, _)| w.mlx.is_some()),
+            "GEMV sets cannot mix MLX and GGUF weights"
+        );
+        ensure!(m >= 1, "GEMV of {m} rows");
+        check_f32(&[x])?;
+        for &(w, y) in sets {
+            let qw = w.mlx.as_ref().ok_or_else(|| anyhow::anyhow!("missing MLX weight"))?;
+            crate::kernels::mlx_f32::gemv(
+                ctx,
+                pass,
+                qw,
+                x,
+                y,
+                m,
+                l.x_group,
+                l.x_row_stride,
+                l.y_row_stride,
+                0,
+                0,
+            )?;
+        }
+        return Ok(());
+    }
+    ensure!(
+        sets.iter().all(|(w, _)| w.mlx.is_none()),
+        "GEMV sets cannot mix GGUF and MLX weights"
+    );
     ensure!(
         u32::try_from(w0.cols).is_ok()
             && u32::try_from(w0.row_bytes).is_ok()
@@ -3143,6 +3206,33 @@ pub fn gemm_with(
     n: usize,
     l: GemmLayout,
 ) -> Result<()> {
+    if let Some(ref qw) = w.mlx {
+        check_f32(&[x, y])?;
+        if m == 0 || n == 0 || l.batches == 0 {
+            return Ok(());
+        }
+        for b in 0..l.batches {
+            let w_b = if b == 0 && l.w_batch == 0 && n == qw.out_features() {
+                qw.clone()
+            } else {
+                qw.view_rows(b * l.w_batch, n)?
+            };
+            crate::kernels::mlx_f32::gemv(
+                ctx,
+                pass,
+                &w_b,
+                x,
+                y,
+                m,
+                n,
+                l.ldx,
+                l.ldy,
+                b * l.x_batch,
+                b * l.y_batch,
+            )?;
+        }
+        return Ok(());
+    }
     check_f32(&[x])?;
     if !ctx.matrix_units() {
         let small =
@@ -3390,29 +3480,33 @@ const GEMM_BX_THREADS: usize = 256;
 
 /// Whether [`gemm_bx`] takes weights of this type.
 pub fn gemm_bx_takes(w: &QWeight) -> bool {
-    matches!(
-        w.ty,
-        GgmlType::Q8_0
-            | GgmlType::Q4K
-            | GgmlType::Q5K
-            | GgmlType::Q6K
-            | GgmlType::F32
-            | GgmlType::Bf16
-    ) && w.cols.is_multiple_of(8)
+    w.mlx.is_none()
+        && matches!(
+            w.ty,
+            GgmlType::Q8_0
+                | GgmlType::Q4K
+                | GgmlType::Q5K
+                | GgmlType::Q6K
+                | GgmlType::F32
+                | GgmlType::Bf16
+        )
+        && w.cols.is_multiple_of(8)
 }
 
 /// Whether [`gemm_bx_with`] takes weights of this type (F16 too).
 pub fn gemm_bx_with_takes(w: &QWeight) -> bool {
-    matches!(
-        w.ty,
-        GgmlType::Q8_0
-            | GgmlType::Q4K
-            | GgmlType::Q5K
-            | GgmlType::Q6K
-            | GgmlType::F16
-            | GgmlType::F32
-            | GgmlType::Bf16
-    ) && w.cols.is_multiple_of(8)
+    w.mlx.is_none()
+        && matches!(
+            w.ty,
+            GgmlType::Q8_0
+                | GgmlType::Q4K
+                | GgmlType::Q5K
+                | GgmlType::Q6K
+                | GgmlType::F16
+                | GgmlType::F32
+                | GgmlType::Bf16
+        )
+        && w.cols.is_multiple_of(8)
 }
 
 /// `out` = the first `n` values of `x` as bfloat (rounded to nearest even),
@@ -3934,6 +4028,28 @@ pub fn moe_gate_up(
     used: usize,
     limit: f32,
 ) -> Result<()> {
+    if let Some(ref g) = gate.mlx {
+        let u = up.mlx.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("glm53::moe_gate_up: gate and up must both be MLX weights")
+        })?;
+        return crate::kernels::mlx_f32::moe_gate_up(
+            ctx,
+            pass,
+            g,
+            u,
+            ff,
+            x,
+            sel,
+            Some(weights),
+            mid,
+            m,
+            used,
+            false,
+            crate::kernels::mlx_f32::MoeAct::SwiGlu,
+            limit,
+        );
+    }
+    ensure!(up.mlx.is_none(), "glm53::moe_gate_up: gate and up must both be MLX weights");
     check_f32(&[x, weights, mid])?;
     ensure!(
         gate.ty == up.ty && gate.cols == up.cols && gate.rows == up.rows,
@@ -3991,6 +4107,10 @@ pub fn moe_gate_up_xh(
     used: usize,
     limit: f32,
 ) -> Result<()> {
+    ensure!(
+        gate.mlx.is_none() && up.mlx.is_none(),
+        "glm53::moe_gate_up_xh: MLX weights require F32 activations; use moe_gate_up"
+    );
     check_f32(&[weights, mid])?;
     ensure!(xh.dtype() == DType::F16, "f16 expert activations");
     ensure!(
@@ -4100,6 +4220,11 @@ pub fn moe_down(
     m: usize,
     used: usize,
 ) -> Result<()> {
+    if let Some(ref d) = down.mlx {
+        return crate::kernels::mlx_f32::moe_down(
+            ctx, pass, d, hidden, mid, sel, None, add, out, m, used,
+        );
+    }
     check_f32(&[mid, out])?;
     ensure!(down.rows.is_multiple_of(hidden), "down rows {} of {hidden}", down.rows);
     ensure!(out.numel() >= m * hidden, "out of {}", out.numel());
@@ -4436,6 +4561,9 @@ pub fn embed(
     streams: &Tensor,
     m: usize,
 ) -> Result<()> {
+    if let Some(ref qw) = table.mlx {
+        return crate::kernels::mlx_f32::embed(ctx, pass, qw, tokens, streams, m, 1.0, 4);
+    }
     ensure!(table.ty == GgmlType::Q8_0, "embedding table of {:?}", table.ty);
     check_f32(&[streams])?;
     let pipeline = ctx.pipeline("glm53_embed_q8_0", SOURCE, MslVersion::V3_1)?;
