@@ -12,6 +12,7 @@
 
 pub mod inspect;
 pub mod optimize;
+pub mod presets;
 pub mod spec;
 pub mod validate;
 pub mod wire;
@@ -22,13 +23,20 @@ pub mod runner;
 pub use inspect::{
     CheckpointSummary, QuantEntrySummary, TensorPatternSummary, summarize_checkpoint,
 };
-pub use optimize::{OptimizationReport, optimize_spec, optimize_spec_with_report};
+pub use optimize::{
+    OptimizationReport, optimize_spec, optimize_spec_gguf, optimize_spec_with_report,
+};
+pub use presets::{
+    example_qwen36_hybrid_spec, example_squared_relu_spec, gemma4_spec_from_config,
+    glimmer_spec, glimmer_spec_from_dims, mistral5_nano_spec, qwen36_spec_from_config,
+};
 pub use spec::{
     EmbeddingsSpec, GraphOp, ModelDims, ModelGraphSpec, RopeSpec, SCHEMA_VERSION,
     example_llama_spec, example_qwen_moe_spec,
 };
 pub use validate::{
     ValidatedGraph, ValidationError, ValidationReport, WeightStorage, validate_spec,
+    validate_spec_gguf,
 };
 pub use wire::{
     ChatMsg, GraphSynthesizer, OpenAiHttpSynthesizer, WireOptions, WireOutcome,
@@ -36,7 +44,7 @@ pub use wire::{
 };
 
 pub use engine::{ARCH, GraphModel, GraphScratch, GraphSnapshot, GraphState};
-pub use runner::{GraphRunner, SmokeReport};
+pub use runner::{GraphRunner, PrefillBatchConfig, SmokeReport};
 
 #[cfg(test)]
 #[path = "../../tests/unit/graph_ir.rs"]

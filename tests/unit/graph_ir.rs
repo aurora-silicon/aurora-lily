@@ -1170,3 +1170,552 @@ fn graph_model_serves_synthetic_mlx_checkpoint() {
         assert_eq!(a.to_bits(), b.to_bits(), "fork logit {i}");
     }
 }
+
+fn write_synthetic_gguf(
+    dir: &Path,
+    filename: &str,
+    tensors: &[(&str, Vec<u64>, u32, Vec<u8>)],
+) -> PathBuf {
+    let path = dir.join(filename);
+    let align = 32u64;
+    let mut out = Vec::<u8>::new();
+    // Header: magic "GGUF", version 3, tensor_count, metadata_kv_count = 0.
+    out.extend_from_slice(b"GGUF");
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+
+    let mut offsets = Vec::with_capacity(tensors.len());
+    let mut cur = 0u64;
+    for (_, _, _, bytes) in tensors {
+        let pad = (align - (cur % align)) % align;
+        cur += pad;
+        offsets.push(cur);
+        cur += bytes.len() as u64;
+    }
+
+    for (i, (name, dims, ty_id, _)) in tensors.iter().enumerate() {
+        out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&ty_id.to_le_bytes());
+        out.extend_from_slice(&offsets[i].to_le_bytes());
+    }
+    let pad = (align as usize - (out.len() % align as usize)) % align as usize;
+    out.resize(out.len() + pad, 0);
+    let data_start = out.len();
+    for (i, (_, _, _, bytes)) in tensors.iter().enumerate() {
+        let target = data_start + offsets[i] as usize;
+        if out.len() < target {
+            out.resize(target, 0);
+        }
+        out.extend_from_slice(bytes);
+    }
+    fs::write(&path, out).expect("write gguf");
+    path
+}
+
+fn f32_bytes(n: usize, val: f32) -> Vec<u8> {
+    let v = vec![val; n];
+    bytemuck::cast_slice(&v).to_vec()
+}
+
+fn bf16_bytes(n: usize, seed: u32) -> Vec<u8> {
+    let mut rng = StdRng::seed_from_u64(seed as u64);
+    let v: Vec<bf16> =
+        (0..n).map(|_| bf16::from_f32(rng.gen_range(-0.1..0.1))).collect();
+    bytemuck::cast_slice(&v).to_vec()
+}
+
+#[test]
+fn presets_roundtrip_and_cover_expected_schedules() {
+    let m5 = mistral5_nano_spec();
+    assert_eq!(m5.dims.num_layers, 72);
+    assert_eq!(m5.layer_schedule.len(), 72);
+    let m5_json = serde_json::to_string(&m5).expect("serialize mistral5");
+    let m5_back: ModelGraphSpec =
+        serde_json::from_str(&m5_json).expect("deserialize mistral5");
+    assert_eq!(m5, m5_back);
+
+    let glimmer = glimmer_spec();
+    assert_eq!(glimmer.dims.num_layers, 52);
+    assert_eq!(glimmer.embeddings.logit_scale, Some(0.19611613));
+    assert_eq!(glimmer.embeddings.logit_softcap, Some(20.0));
+    assert_eq!(glimmer.layer_schedule.iter().filter(|t| *t == "local_swa").count(), 39);
+    assert_eq!(
+        glimmer.layer_schedule.iter().filter(|t| *t == "global_nope").count(),
+        13
+    );
+    let gl_json = serde_json::to_string(&glimmer).expect("serialize glimmer");
+    let gl_back: ModelGraphSpec =
+        serde_json::from_str(&gl_json).expect("deserialize glimmer");
+    assert_eq!(glimmer, gl_back);
+
+    let q36 = example_qwen36_hybrid_spec();
+    assert_eq!(q36.layer_schedule, vec!["gdn", "full_attn"]);
+    let q36_json = serde_json::to_string(&q36).expect("serialize qwen36");
+    let q36_back: ModelGraphSpec =
+        serde_json::from_str(&q36_json).expect("deserialize qwen36");
+    assert_eq!(q36, q36_back);
+}
+
+#[test]
+fn validate_gguf_qwen36_hybrid_and_optimize_fuses_linears() {
+    let spec = example_qwen36_hybrid_spec();
+    let h = spec.dims.hidden_size as u64;
+    let vocab = spec.dims.vocab_size as u64;
+    let ff = spec.dims.intermediate_size as u64;
+    let nq = spec.dims.num_attention_heads as u64;
+    let nkv = spec.dims.num_key_value_heads as u64;
+    let hd = spec.dims.head_dim as u64;
+    let qkv_dim = (2 * 2 + 4) * 16u64;
+    let v_dim = 4 * 16u64;
+    let f32_id = crate::gguf::GgmlType::F32 as u32;
+    let bf16_id = crate::gguf::GgmlType::Bf16 as u32;
+
+    let tensors = vec![
+        (
+            "token_embd.weight",
+            vec![h, vocab],
+            bf16_id,
+            bf16_bytes((h * vocab) as usize, 1),
+        ),
+        ("output_norm.weight", vec![h], f32_id, f32_bytes(h as usize, 1.0)),
+        ("output.weight", vec![h, vocab], bf16_id, bf16_bytes((h * vocab) as usize, 2)),
+        // Layer 0: GDN
+        ("blk.0.attn_norm.weight", vec![h], f32_id, f32_bytes(h as usize, 1.0)),
+        (
+            "blk.0.attn_qkv.weight",
+            vec![h, qkv_dim],
+            bf16_id,
+            bf16_bytes((h * qkv_dim) as usize, 3),
+        ),
+        (
+            "blk.0.attn_gate.weight",
+            vec![h, v_dim],
+            bf16_id,
+            bf16_bytes((h * v_dim) as usize, 4),
+        ),
+        (
+            "blk.0.ssm_alpha.weight",
+            vec![h, 4],
+            bf16_id,
+            bf16_bytes((h * 4) as usize, 5),
+        ),
+        ("blk.0.ssm_beta.weight", vec![h, 4], bf16_id, bf16_bytes((h * 4) as usize, 6)),
+        (
+            "blk.0.ssm_out.weight",
+            vec![v_dim, h],
+            bf16_id,
+            bf16_bytes((v_dim * h) as usize, 7),
+        ),
+        (
+            "blk.0.ssm_conv1d.weight",
+            vec![qkv_dim, 4],
+            f32_id,
+            f32_bytes((qkv_dim * 4) as usize, 0.1),
+        ),
+        ("blk.0.ssm_a", vec![4], f32_id, f32_bytes(4, 0.0)),
+        ("blk.0.ssm_dt.bias", vec![4], f32_id, f32_bytes(4, 0.0)),
+        ("blk.0.ssm_norm.weight", vec![16], f32_id, f32_bytes(16, 1.0)),
+        (
+            "blk.0.post_attention_norm.weight",
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 1.0),
+        ),
+        (
+            "blk.0.ffn_gate.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 8),
+        ),
+        ("blk.0.ffn_up.weight", vec![h, ff], bf16_id, bf16_bytes((h * ff) as usize, 9)),
+        (
+            "blk.0.ffn_down.weight",
+            vec![ff, h],
+            bf16_id,
+            bf16_bytes((ff * h) as usize, 10),
+        ),
+        // Layer 1: Full attention + QK-norm + RoPE
+        ("blk.1.attn_norm.weight", vec![h], f32_id, f32_bytes(h as usize, 1.0)),
+        (
+            "blk.1.attn_q.weight",
+            vec![h, nq * hd],
+            bf16_id,
+            bf16_bytes((h * nq * hd) as usize, 11),
+        ),
+        (
+            "blk.1.attn_k.weight",
+            vec![h, nkv * hd],
+            bf16_id,
+            bf16_bytes((h * nkv * hd) as usize, 12),
+        ),
+        (
+            "blk.1.attn_v.weight",
+            vec![h, nkv * hd],
+            bf16_id,
+            bf16_bytes((h * nkv * hd) as usize, 13),
+        ),
+        ("blk.1.attn_q_norm.weight", vec![hd], f32_id, f32_bytes(hd as usize, 1.0)),
+        ("blk.1.attn_k_norm.weight", vec![hd], f32_id, f32_bytes(hd as usize, 1.0)),
+        (
+            "blk.1.attn_output.weight",
+            vec![nq * hd, h],
+            bf16_id,
+            bf16_bytes((nq * hd * h) as usize, 14),
+        ),
+        (
+            "blk.1.post_attention_norm.weight",
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 1.0),
+        ),
+        (
+            "blk.1.ffn_gate.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 15),
+        ),
+        (
+            "blk.1.ffn_up.weight",
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 16),
+        ),
+        (
+            "blk.1.ffn_down.weight",
+            vec![ff, h],
+            bf16_id,
+            bf16_bytes((ff * h) as usize, 17),
+        ),
+    ];
+
+    let tmp = TempDir::new("gguf-qwen36");
+    let gguf_path = write_synthetic_gguf(tmp.path(), "model.gguf", &tensors);
+    let gguf = crate::gguf::Gguf::open(&gguf_path).expect("open gguf");
+
+    let validated = validate_spec_gguf(&spec, &gguf)
+        .unwrap_or_else(|r| panic!("validation failed:\n{}", r.to_repair_prompt()));
+    assert_eq!(validated.num_kv_layers, 1);
+    assert_eq!(validated.num_gdn_layers, 1);
+    assert_eq!(validated.skipped_tensors, 0);
+
+    let (opt, report) = optimize_spec_gguf(&spec, &gguf);
+    assert!(
+        report.fused_groups >= 2,
+        "expected qkv and gate/up fusion, got {report:?}"
+    );
+    validate_spec_gguf(&opt, &gguf).unwrap_or_else(|r| {
+        panic!("optimized validation failed:\n{}", r.to_repair_prompt())
+    });
+}
+
+#[test]
+fn validate_gguf_glimmer_and_gemma4_specs() {
+    let f32_id = crate::gguf::GgmlType::F32 as u32;
+    let bf16_id = crate::gguf::GgmlType::Bf16 as u32;
+
+    // 1. Compact Glimmer (3 local SWA + 1 global NoPE, output-gated GQA, sandwich norms)
+    let gl = glimmer_spec_from_dims(128, 64, 4, 4, 2, 16, 128, 32, 256);
+    let h = 64u64;
+    let vocab = 128u64;
+    let ff = 128u64;
+    let q = 64u64;
+    let kv = 32u64;
+    let hd = 16u64;
+    let mut gl_tensors = vec![
+        (
+            "token_embd.weight".to_string(),
+            vec![h, vocab],
+            bf16_id,
+            bf16_bytes((h * vocab) as usize, 1),
+        ),
+        ("output_norm.weight".to_string(), vec![h], f32_id, f32_bytes(h as usize, 1.0)),
+        (
+            "output.weight".to_string(),
+            vec![h, vocab],
+            bf16_id,
+            bf16_bytes((h * vocab) as usize, 2),
+        ),
+    ];
+    for il in 0..4u32 {
+        gl_tensors.push((
+            format!("blk.{il}.attn_norm.weight"),
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 1.0),
+        ));
+        gl_tensors.push((
+            format!("blk.{il}.attn_q.weight"),
+            vec![h, q],
+            bf16_id,
+            bf16_bytes((h * q) as usize, 10 + il),
+        ));
+        gl_tensors.push((
+            format!("blk.{il}.attn_k.weight"),
+            vec![h, kv],
+            bf16_id,
+            bf16_bytes((h * kv) as usize, 20 + il),
+        ));
+        gl_tensors.push((
+            format!("blk.{il}.attn_v.weight"),
+            vec![h, kv],
+            bf16_id,
+            bf16_bytes((h * kv) as usize, 30 + il),
+        ));
+        gl_tensors.push((
+            format!("blk.{il}.attn_gate.weight"),
+            vec![h, q],
+            bf16_id,
+            bf16_bytes((h * q) as usize, 40 + il),
+        ));
+        gl_tensors.push((
+            format!("blk.{il}.attn_q_norm.weight"),
+            vec![hd],
+            f32_id,
+            f32_bytes(hd as usize, 1.0),
+        ));
+        gl_tensors.push((
+            format!("blk.{il}.attn_k_norm.weight"),
+            vec![hd],
+            f32_id,
+            f32_bytes(hd as usize, 1.0),
+        ));
+        gl_tensors.push((
+            format!("blk.{il}.attn_output.weight"),
+            vec![q, h],
+            bf16_id,
+            bf16_bytes((q * h) as usize, 50 + il),
+        ));
+        gl_tensors.push((
+            format!("blk.{il}.post_attention_norm.weight"),
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 1.0),
+        ));
+        gl_tensors.push((
+            format!("blk.{il}.ffn_norm.weight"),
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 1.0),
+        ));
+        gl_tensors.push((
+            format!("blk.{il}.ffn_gate.weight"),
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 60 + il),
+        ));
+        gl_tensors.push((
+            format!("blk.{il}.ffn_up.weight"),
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 70 + il),
+        ));
+        gl_tensors.push((
+            format!("blk.{il}.ffn_down.weight"),
+            vec![ff, h],
+            bf16_id,
+            bf16_bytes((ff * h) as usize, 80 + il),
+        ));
+        gl_tensors.push((
+            format!("blk.{il}.post_ffw_norm.weight"),
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 1.0),
+        ));
+    }
+    let refs: Vec<(&str, Vec<u64>, u32, Vec<u8>)> = gl_tensors
+        .iter()
+        .map(|(n, d, t, b)| (n.as_str(), d.clone(), *t, b.clone()))
+        .collect();
+    let tmp = TempDir::new("gguf-glimmer");
+    let gl_path = write_synthetic_gguf(tmp.path(), "glimmer.gguf", &refs);
+    let gl_gguf = crate::gguf::Gguf::open(&gl_path).expect("open glimmer gguf");
+    let gl_val = validate_spec_gguf(&gl, &gl_gguf).unwrap_or_else(|r| {
+        panic!("glimmer validation failed:\n{}", r.to_repair_prompt())
+    });
+    assert_eq!(gl_val.num_kv_layers, 4);
+    assert_eq!(gl_val.num_gdn_layers, 0);
+
+    // 2. Compact Gemma 4 (1 SWA + 1 global + 1 shared-KV SWA)
+    let g4_cfg = crate::gemma4::config::Config {
+        n_layer: 3,
+        hidden: 64,
+        vocab: 128,
+        ff: vec![128, 128, 128],
+        ff_expert: 0,
+        n_expert: 0,
+        n_expert_used: 0,
+        ple_dim: 0,
+        shared_kv_layers: 1,
+        kv_source: vec![0, 1, 0],
+        n_head: 4,
+        swa: vec![true, false, true],
+        n_head_kv: vec![2, 2, 2],
+        head_dim: 16,
+        head_dim_swa: 16,
+        window: 32,
+        rope_base: 10_000.0,
+        rope_base_swa: 10_000.0,
+        rms_eps: 1e-6,
+        softcap: 30.0,
+        context_length: 256,
+        bos: 1,
+        eos: 2,
+        k_rot: vec![8, 8, 8],
+    };
+    let g4 = gemma4_spec_from_config(&g4_cfg);
+    let mut g4_tensors = vec![
+        (
+            "token_embd.weight".to_string(),
+            vec![h, vocab],
+            bf16_id,
+            bf16_bytes((h * vocab) as usize, 100),
+        ),
+        ("output_norm.weight".to_string(), vec![h], f32_id, f32_bytes(h as usize, 0.0)),
+    ];
+    for il in 0..3u32 {
+        g4_tensors.push((
+            format!("blk.{il}.attn_norm.weight"),
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 0.0),
+        ));
+        g4_tensors.push((
+            format!("blk.{il}.attn_q.weight"),
+            vec![h, q],
+            bf16_id,
+            bf16_bytes((h * q) as usize, 110 + il),
+        ));
+        if il < 2 {
+            g4_tensors.push((
+                format!("blk.{il}.attn_k.weight"),
+                vec![h, kv],
+                bf16_id,
+                bf16_bytes((h * kv) as usize, 120 + il),
+            ));
+            g4_tensors.push((
+                format!("blk.{il}.attn_v.weight"),
+                vec![h, kv],
+                bf16_id,
+                bf16_bytes((h * kv) as usize, 130 + il),
+            ));
+            g4_tensors.push((
+                format!("blk.{il}.attn_q_norm.weight"),
+                vec![hd],
+                f32_id,
+                f32_bytes(hd as usize, 0.0),
+            ));
+            g4_tensors.push((
+                format!("blk.{il}.attn_k_norm.weight"),
+                vec![hd],
+                f32_id,
+                f32_bytes(hd as usize, 0.0),
+            ));
+        }
+        g4_tensors.push((
+            format!("blk.{il}.attn_output.weight"),
+            vec![q, h],
+            bf16_id,
+            bf16_bytes((q * h) as usize, 140 + il),
+        ));
+        g4_tensors.push((
+            format!("blk.{il}.post_attention_norm.weight"),
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 0.0),
+        ));
+        g4_tensors.push((
+            format!("blk.{il}.ffn_norm.weight"),
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 0.0),
+        ));
+        g4_tensors.push((
+            format!("blk.{il}.ffn_gate.weight"),
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 150 + il),
+        ));
+        g4_tensors.push((
+            format!("blk.{il}.ffn_up.weight"),
+            vec![h, ff],
+            bf16_id,
+            bf16_bytes((h * ff) as usize, 160 + il),
+        ));
+        g4_tensors.push((
+            format!("blk.{il}.ffn_down.weight"),
+            vec![ff, h],
+            bf16_id,
+            bf16_bytes((ff * h) as usize, 170 + il),
+        ));
+        g4_tensors.push((
+            format!("blk.{il}.post_ffw_norm.weight"),
+            vec![h],
+            f32_id,
+            f32_bytes(h as usize, 0.0),
+        ));
+    }
+    let g4_refs: Vec<(&str, Vec<u64>, u32, Vec<u8>)> = g4_tensors
+        .iter()
+        .map(|(n, d, t, b)| (n.as_str(), d.clone(), *t, b.clone()))
+        .collect();
+    let g4_path = write_synthetic_gguf(tmp.path(), "gemma4.gguf", &g4_refs);
+    let g4_gguf = crate::gguf::Gguf::open(&g4_path).expect("open gemma4 gguf");
+    let g4_val = validate_spec_gguf(&g4, &g4_gguf).unwrap_or_else(|r| {
+        panic!("gemma4 validation failed:\n{}", r.to_repair_prompt())
+    });
+    assert_eq!(g4_val.num_kv_layers, 2);
+}
+
+#[test]
+fn validate_squared_relu_subblock_safetensors() {
+    let spec = example_squared_relu_spec();
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut entries = Vec::new();
+    let h = spec.dims.hidden_size;
+    let ff = spec.dims.intermediate_size;
+    let vocab = spec.dims.vocab_size;
+
+    let mut rand_vec =
+        |n: usize| -> Vec<f32> { (0..n).map(|_| rng.gen_range(-0.1..0.1)).collect() };
+    push_bf16(
+        &mut entries,
+        "tok_embeddings.weight",
+        vec![vocab, h],
+        &rand_vec(vocab * h),
+    );
+    push_bf16(&mut entries, "norm.weight", vec![h], &vec![1.0; h]);
+    for il in 0..spec.dims.num_layers {
+        push_bf16(
+            &mut entries,
+            format!("layers.{il}.ffn_norm.weight"),
+            vec![h],
+            &vec![1.0; h],
+        );
+        push_bf16(
+            &mut entries,
+            format!("layers.{il}.ffn.ffn.w1.weight"),
+            vec![ff, h],
+            &rand_vec(ff * h),
+        );
+        push_bf16(
+            &mut entries,
+            format!("layers.{il}.ffn.ffn.w2.weight"),
+            vec![h, ff],
+            &rand_vec(h * ff),
+        );
+    }
+    let tmp = TempDir::new("sqrelu");
+    write_safetensors_dir(tmp.path(), None, &entries);
+    let ckpt = Checkpoint::open(tmp.path()).expect("open sqrelu ckpt");
+    let validated = validate_spec(&spec, &ckpt).unwrap_or_else(|r| {
+        panic!("sqrelu validation failed:\n{}", r.to_repair_prompt())
+    });
+    assert_eq!(validated.num_kv_layers, 0);
+    assert_eq!(validated.num_gdn_layers, 0);
+}
