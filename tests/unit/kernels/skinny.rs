@@ -161,6 +161,24 @@ fn q4_reference(
     }
 }
 
+fn assert_q4_close_with_route(
+    got: &[f32],
+    a: &[f32],
+    dequant: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    raw: bool,
+) {
+    let a_r = cpu_ref::round_bf16(a);
+    let (expected, atol, rtol) = if raw {
+        (cpu_ref::gemm_nt(&a_r, dequant, m, k, n), ATOL_REG, RTOL_REG)
+    } else {
+        (cpu_ref::gemm_nt(&a_r, &cpu_ref::round_bf16(dequant), m, k, n), ATOL, RTOL)
+    };
+    cpu_ref::assert_close(got, &expected, atol, rtol);
+}
+
 fn assert_q4_close(
     got: &[f32],
     a: &[f32],
@@ -171,6 +189,17 @@ fn assert_q4_close(
 ) {
     let (expected, atol, rtol) = q4_reference(a, dequant, m, k, n);
     cpu_ref::assert_close(got, &expected, atol, rtol);
+}
+
+fn routed_raw_q4(ctx: &MetalContext, a: &Tensor, w: &QuantWeights, c: &Tensor) -> bool {
+    let m = a.shape()[0];
+    let (n, k) = (w.out_features(), w.in_features());
+    #[cfg(target_os = "linux")]
+    if cmat_routes(ctx, a, w, c) {
+        return true;
+    }
+    let _ = (ctx, c);
+    reg_routes(m, n, q4_block_walk_ok(k, w.group_size))
 }
 
 fn random_vec(rng: &mut StdRng, len: usize) -> Vec<f32> {
@@ -298,7 +327,16 @@ fn gemm_skinny_q4_matches_reference() {
             let pass = ctx.begin().expect("pass");
             gemm_skinny_q4_nt(&ctx, &pass, &ta, &w, &tc).expect("skinny q4");
             pass.commit_wait().expect("commit");
-            assert_q4_close(&tc.to_f32().expect("read"), &a, &dequant, m, k, n);
+            let raw = routed_raw_q4(&ctx, &ta, &w, &tc);
+            assert_q4_close_with_route(
+                &tc.to_f32().expect("read"),
+                &a,
+                &dequant,
+                m,
+                k,
+                n,
+                raw,
+            );
         }
     }
 }
@@ -322,7 +360,8 @@ fn gemm_skinny_q4_unaligned_a_matches_reference() {
     let pass = ctx.begin().expect("pass");
     gemm_skinny_q4_nt(&ctx, &pass, &ta, &w, &tc).expect("skinny q4");
     pass.commit_wait().expect("commit");
-    assert_q4_close(&tc.to_f32().expect("read"), &a, &dequant, m, k, n);
+    let raw = routed_raw_q4(&ctx, &ta, &w, &tc);
+    assert_q4_close_with_route(&tc.to_f32().expect("read"), &a, &dequant, m, k, n, raw);
 }
 
 /// Samples boundary rows and a prime-stride walk across wide outputs.
@@ -356,6 +395,7 @@ fn gemm_skinny_q4_vocab_shape_matches_reference() {
             let a_r = cpu_ref::round_bf16(&a);
             let mut got = Vec::new();
             let mut want = Vec::new();
+            let raw = routed_raw_q4(&ctx, &ta, &w, &tc);
             for &r in &rows {
                 let deq = cpu_ref::dequant_q4(
                     &codes[r * words..(r + 1) * words],
@@ -365,8 +405,7 @@ fn gemm_skinny_q4_vocab_shape_matches_reference() {
                     k,
                     gs,
                 );
-                let reg = reg_routes(m, n, q4_block_walk_ok(k, gs));
-                let w_r = if reg { deq } else { cpu_ref::round_bf16(&deq) };
+                let w_r = if raw { deq } else { cpu_ref::round_bf16(&deq) };
                 for i in 0..m {
                     let mut sum = 0.0f32;
                     for kk in 0..k {
@@ -376,8 +415,7 @@ fn gemm_skinny_q4_vocab_shape_matches_reference() {
                     got.push(got_full[i * n + r]);
                 }
             }
-            let reg = reg_routes(m, n, q4_block_walk_ok(k, gs));
-            let (atol, rtol) = if reg { (ATOL_REG, RTOL_REG) } else { (ATOL, RTOL) };
+            let (atol, rtol) = if raw { (ATOL_REG, RTOL_REG) } else { (ATOL, RTOL) };
             cpu_ref::assert_close(&got, &want, atol, rtol);
         }
     }
@@ -431,7 +469,16 @@ fn gemm_skinny_q4_wide_route_boundary_matches_reference() {
         let pass = ctx.begin().expect("pass");
         gemm_skinny_q4_nt(&ctx, &pass, &ta, w, &tc).expect("skinny q4");
         pass.commit_wait().expect("commit");
-        assert_q4_close(&tc.to_f32().expect("read"), &a, dequant, m, k, n);
+        let raw = routed_raw_q4(&ctx, &ta, w, &tc);
+        assert_q4_close_with_route(
+            &tc.to_f32().expect("read"),
+            &a,
+            dequant,
+            m,
+            k,
+            n,
+            raw,
+        );
     };
     for (n, ms) in [(WIDE_N - 4, &[8usize][..]), (WIDE_N, &[1usize, 8, 9][..])] {
         let (w, dequant) = random_quant(&ctx, &mut rng, n, k, GROUP_SIZE);
@@ -736,7 +783,8 @@ fn gemm_skinny_q4_reg_matches_previous_bits() {
                     let got = Tensor::zeros(&ctx, &[m, n], dt).expect("c");
                     let want = Tensor::zeros(&ctx, &[m, n], dt).expect("c");
                     let pass = ctx.begin().expect("pass");
-                    gemm_skinny_q4_nt(&ctx, &pass, &ta, &w, &got).expect("shipped");
+                    dispatch_q4_reg(&ctx, &pass, &ta, &w, &got, (m, k, n))
+                        .expect("shipped");
                     gemm_skinny_q4_nt_previous(&ctx, &pass, &ta, &w, &want)
                         .expect("previous");
                     pass.commit_wait().expect("commit");
@@ -832,7 +880,8 @@ fn gemm_skinny_q4_f32_out_is_the_unrounded_bf16_result() {
                 &got_bf,
                 &format!("m={m} n={n} rounded f32 vs bf16"),
             );
-            assert_q4_close(&got_f32, &a, &dequant, m, k, n);
+            let raw = routed_raw_q4(&ctx, &ta, &w, &c_f32);
+            assert_q4_close_with_route(&got_f32, &a, &dequant, m, k, n, raw);
         }
     }
 }
@@ -899,10 +948,14 @@ fn gemm_skinny_q8_matches_reference() {
                 cpu_ref::gemm_nt(&a_r, &cpu_ref::round_bf16(&dequant), m, k, n);
             let got_f32 = c_f32.to_f32().expect("read");
             cpu_ref::assert_close(&got_f32, &expected, ATOL, RTOL);
-            // bf16 output takes the register-A kernel for m <= 8, which dots
-            // the unrounded weights.
+            // bf16 output takes the register-A or cmat kernel (raw codes),
+            // or staged past m = 8 when cmat is disabled.
             let got_bf = c_bf.to_f32().expect("read");
-            if m <= REG_MAX_M {
+            #[cfg(target_os = "linux")]
+            let bf_raw = m <= REG_MAX_M || cmat_routes(&ctx, &ta, &w, &c_bf);
+            #[cfg(not(target_os = "linux"))]
+            let bf_raw = m <= REG_MAX_M;
+            if bf_raw {
                 let expected_reg = cpu_ref::gemm_nt(&a_r, &dequant, m, k, n);
                 cpu_ref::assert_close(&got_bf, &expected_reg, ATOL_REG, RTOL_REG);
             } else {
@@ -937,7 +990,11 @@ fn gemm_skinny_q8_wide_f32_takes_register_a() {
         pass.commit_wait().expect("commit");
         let a_r = cpu_ref::round_bf16(&a);
         let got = c.to_f32().expect("read");
-        if m <= REG_MAX_M {
+        #[cfg(target_os = "linux")]
+        let raw = m <= REG_MAX_M || cmat_routes(&ctx, &ta, &w, &c);
+        #[cfg(not(target_os = "linux"))]
+        let raw = m <= REG_MAX_M;
+        if raw {
             let expected = cpu_ref::gemm_nt(&a_r, &dequant, m, k, n);
             cpu_ref::assert_close(&got, &expected, ATOL_REG, RTOL_REG);
         } else {
@@ -1118,7 +1175,16 @@ fn gemm_skinny_q8_reg_rows_do_not_depend_on_the_dispatch() {
             let run = |ta: &Tensor, m: usize, wq: &QuantWeights, rows: usize| -> Vec<f32> {
                 let c = Tensor::zeros(&ctx, &[m, rows], DType::BF16).expect("c");
                 let pass = ctx.begin().expect("pass");
-                gemm_skinny_q8_nt(&ctx, &pass, ta, wq, &c).expect("skinny q8");
+                dispatch_q8_reg(
+                    &ctx,
+                    &pass,
+                    ta,
+                    wq,
+                    &c,
+                    &Q8_REG_FNS,
+                    (m, wq.in_features(), rows),
+                )
+                .expect("skinny q8");
                 pass.commit_wait().expect("commit");
                 c.to_f32().expect("read")
             };
@@ -2503,4 +2569,457 @@ fn gemm_skinny_quant_hc_inject_matches_unfused_bits() {
     gemm_skinny_q4_nt(&ctx, &pass, &a, &w_unaligned, &branch)
         .expect("unfused fallback");
     pass.commit_wait().expect("commit fallback");
+}
+
+#[cfg(target_os = "linux")]
+fn random_quant_cmat(
+    ctx: &MetalContext,
+    rng: &mut StdRng,
+    n: usize,
+    k: usize,
+    gs: usize,
+    bits: usize,
+) -> (QuantWeights, Vec<f32>) {
+    let words = k * bits / 32;
+    let groups = k / gs;
+    let codes: Vec<u32> = (0..n * words).map(|_| rng.r#gen()).collect();
+    let scale_hi = if bits == 8 { 0.02f32 } else { 0.5f32 };
+    let scales: Vec<f32> = (0..n * groups)
+        .map(|_| bf16::from_f32(rng.gen_range(0.001f32..scale_hi)).to_f32())
+        .collect();
+    let biases: Vec<f32> = (0..n * groups)
+        .map(|_| bf16::from_f32(rng.gen_range(-2.0f32..0.5)).to_f32())
+        .collect();
+    let dequant = cpu_ref::dequant_affine(&codes, &scales, &biases, n, k, gs, bits);
+    let to_bf16 =
+        |v: &[f32]| -> Vec<bf16> { v.iter().map(|&x| bf16::from_f32(x)).collect() };
+    let w = QuantWeights {
+        codes: Tensor::from_bytes(
+            ctx,
+            bytemuck::cast_slice(&codes),
+            &[n, words],
+            DType::U32,
+        )
+        .expect("codes"),
+        scales: Tensor::from_bytes(
+            ctx,
+            bytemuck::cast_slice(&to_bf16(&scales)),
+            &[n, groups],
+            DType::BF16,
+        )
+        .expect("scales"),
+        biases: Tensor::from_bytes(
+            ctx,
+            bytemuck::cast_slice(&to_bf16(&biases)),
+            &[n, groups],
+            DType::BF16,
+        )
+        .expect("biases"),
+        group_size: gs,
+        bits,
+    };
+    (w, dequant)
+}
+
+/// Exactness check for the Linux NAX cooperative-matrix skinny kernels across
+/// Q8/Q4, BF16/F32 outputs, `sk4`/`sk8`, `GS = 16, 32, 64, 128`, non-16 tail
+/// widths `N = 1, 17, 63, 130, 1024`, `K = 64, 256, 2048, 4096`, negative and
+/// large BF16 activations, and a 4-byte-aligned activation view.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_skinny_cmat_matches_reference() {
+    let ctx = MetalContext::new().expect("vulkan context");
+    if !ctx.matrix_units() {
+        eprintln!("skipping gemm_skinny_cmat_matches_reference: no matrix units");
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xc3a7_0001);
+    for bits in [8usize, 4] {
+        for gs in [16usize, 32, 64, 128] {
+            for k in [64usize, 256, 2048, 4096] {
+                if k < gs || !k.is_multiple_of(gs) {
+                    continue;
+                }
+                for n in [1usize, 17, 63, 130, 1024] {
+                    // Keep CPU reference runtime reasonable on the largest grid.
+                    let ms: &[usize] = if n == 1024 && k >= 2048 {
+                        &[8]
+                    } else if n >= 130 && k >= 2048 {
+                        &[1, 8]
+                    } else {
+                        &[1, 5, 8, 16]
+                    };
+                    if gs == 16 && (n > 130 || k > 256) {
+                        continue;
+                    }
+                    let (w, dequant) =
+                        random_quant_cmat(&ctx, &mut rng, n, k, gs, bits);
+                    for &m in ms {
+                        let a: Vec<f32> = if m == 16 || (n == 63 && k == 256) {
+                            (0..m * k)
+                                .map(|i| {
+                                    let v = rng.gen_range(-1.0f32..1.0);
+                                    if i % 7 == 0 {
+                                        v * 32.0
+                                    } else if i % 11 == 0 {
+                                        -v.abs() * 16.0
+                                    } else {
+                                        v
+                                    }
+                                })
+                                .collect()
+                        } else {
+                            random_vec(&mut rng, m * k)
+                        };
+                        let a_r = cpu_ref::round_bf16(&a);
+                        let expected = cpu_ref::gemm_nt(&a_r, &dequant, m, k, n);
+                        let ta =
+                            Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+                        let (atol, rtol) = if m == 16 || (n == 63 && k == 256) {
+                            (2e-2, 4e-3)
+                        } else {
+                            (ATOL_REG, RTOL_REG)
+                        };
+                        for sk in [4usize, 8] {
+                            for dt in [DType::BF16, DType::F32] {
+                                let tc = Tensor::zeros(&ctx, &[m, n], dt).expect("c");
+                                let pass = ctx.begin().expect("pass");
+                                dispatch_cmat_sk(
+                                    &ctx,
+                                    &pass,
+                                    &ta,
+                                    &w,
+                                    &tc,
+                                    (m, k, n),
+                                    sk,
+                                )
+                                .expect("cmat");
+                                pass.commit_wait().expect("commit");
+                                let got = tc.to_f32().expect("read");
+                                cpu_ref::assert_close(&got, &expected, atol, rtol);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Check 4-byte-aligned (non-16-byte-aligned) activation tensor view.
+    for bits in [8usize, 4] {
+        let (n, k, gs, m) = (63usize, 256usize, 64usize, 7usize);
+        let (w, dequant) = random_quant_cmat(&ctx, &mut rng, n, k, gs, bits);
+        let a = random_vec(&mut rng, m * k);
+        let mut padded = vec![0.0f32; 2];
+        padded.extend_from_slice(&a);
+        let backing =
+            Tensor::from_f32_as_bf16(&ctx, &padded, &[m * k + 2]).expect("backing");
+        let ta = backing.view(2, &[m, k]).expect("view");
+        assert_eq!(ta.binding().1, 4);
+        let expected = cpu_ref::gemm_nt(&cpu_ref::round_bf16(&a), &dequant, m, k, n);
+        for sk in [4usize, 8] {
+            let tc = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c");
+            let pass = ctx.begin().expect("pass");
+            dispatch_cmat_sk(&ctx, &pass, &ta, &w, &tc, (m, k, n), sk)
+                .expect("cmat unaligned");
+            pass.commit_wait().expect("commit");
+            cpu_ref::assert_close(
+                &tc.to_f32().expect("read"),
+                &expected,
+                ATOL_REG,
+                RTOL_REG,
+            );
+        }
+    }
+}
+
+/// Strict raw-byte invariance across `m = 1, 2, 4, 5, 8, 9, 12, 16` for both
+/// `sk4` and `sk8`, Q8 and Q4, BF16 and F32 outputs, and `GS = 16, 32, 64, 128`.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_skinny_cmat_m_invariance_bits() {
+    let ctx = MetalContext::new().expect("vulkan context");
+    if !ctx.matrix_units() {
+        eprintln!("skipping gemm_skinny_cmat_m_invariance_bits: no matrix units");
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xc3a7_0002);
+    let ms = [1usize, 2, 4, 5, 8, 9, 12, 16];
+    let max_m = *ms.iter().max().expect("max_m");
+    for bits in [8usize, 4] {
+        for (gs, k, n) in [
+            (16usize, 64usize, 19usize),
+            (32, 256, 63),
+            (64, 2560, 63),
+            (128, 2560, 19),
+        ] {
+            let w = random_quant_bits(&ctx, &mut rng, n, k, gs, bits);
+            let a_full = bits_activations(&mut rng, max_m * k, k, true, false);
+            let ta_full =
+                Tensor::from_f32_as_bf16(&ctx, &a_full, &[max_m, k]).expect("a full");
+            for sk in [4usize, 8] {
+                for dt in [DType::BF16, DType::F32] {
+                    let elem_bytes = if dt == DType::F32 { 4 } else { 2 };
+                    let row_bytes = n * elem_bytes;
+                    let ref_c = Tensor::zeros(&ctx, &[max_m, n], dt).expect("ref c");
+                    let pass = ctx.begin().expect("pass");
+                    dispatch_cmat_sk(
+                        &ctx,
+                        &pass,
+                        &ta_full,
+                        &w,
+                        &ref_c,
+                        (max_m, k, n),
+                        sk,
+                    )
+                    .expect("ref cmat");
+                    pass.commit_wait().expect("commit");
+                    let ref_bytes = ref_c.contents().to_vec();
+
+                    for &m in &ms {
+                        let ta = ta_full.view(0, &[m, k]).expect("a view");
+                        let c = Tensor::zeros(&ctx, &[m, n], dt).expect("c");
+                        let pass = ctx.begin().expect("pass");
+                        dispatch_cmat_sk(&ctx, &pass, &ta, &w, &c, (m, k, n), sk)
+                            .expect("cmat");
+                        pass.commit_wait().expect("commit");
+                        let got_bytes = c.contents();
+                        assert_eq!(
+                            got_bytes,
+                            &ref_bytes[..m * row_bytes],
+                            "bits={bits} gs={gs} k={k} n={n} sk={sk} dt={dt:?} m={m} vs m={max_m}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fused stack vs per-slice raw-byte bit-exactness for cooperative-matrix
+/// skinny kernels (mirroring `stack_route_uniform` and `stack_as_slices`).
+/// Verifies both explicit `sk4`/`sk8` and that `cmat_sk` picks the same tree
+/// for the stack and every slice regardless of `N`.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_skinny_cmat_stack_matches_slices_bits() {
+    let ctx = MetalContext::new().expect("vulkan context");
+    if !ctx.matrix_units() {
+        eprintln!(
+            "skipping gemm_skinny_cmat_stack_matches_slices_bits: no matrix units"
+        );
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xc3a7_0003);
+    let widths = [1024usize, 512, 33, 17];
+    let n_total: usize = widths.iter().sum();
+    for bits in [4usize, 8] {
+        for (gs, k) in [(64usize, 2560usize), (32, 1024)] {
+            let stack_sk = cmat_sk(k, gs, bits);
+            for &width in &widths {
+                assert_eq!(
+                    cmat_sk(k, gs, bits),
+                    stack_sk,
+                    "cmat_sk must not depend on N (width={width})"
+                );
+            }
+            let stack = random_quant_bits(&ctx, &mut rng, n_total, k, gs, bits);
+            for m in [1usize, 5, 8, 12, 16] {
+                let a = bits_activations(&mut rng, m * k, k, true, false);
+                let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+                for sk in [4usize, 8] {
+                    let c_fused = Tensor::zeros(&ctx, &[m, n_total], DType::BF16)
+                        .expect("fused c");
+                    let pass = ctx.begin().expect("pass");
+                    dispatch_cmat_sk(
+                        &ctx,
+                        &pass,
+                        &ta,
+                        &stack,
+                        &c_fused,
+                        (m, k, n_total),
+                        sk,
+                    )
+                    .expect("fused cmat");
+                    pass.commit_wait().expect("commit");
+                    let fused_bytes = c_fused.contents().to_vec();
+
+                    let mut start = 0usize;
+                    for (si, &width) in widths.iter().enumerate() {
+                        let ws = quant_view_rows(&stack, start, width);
+                        let cs = Tensor::zeros(&ctx, &[m, width], DType::BF16)
+                            .expect("slice c");
+                        let pass = ctx.begin().expect("pass");
+                        dispatch_cmat_sk(&ctx, &pass, &ta, &ws, &cs, (m, k, width), sk)
+                            .expect("slice cmat");
+                        pass.commit_wait().expect("commit");
+                        let slice_bytes = cs.contents();
+                        for row in 0..m {
+                            let f_off = (row * n_total + start) * 2;
+                            let s_off = row * width * 2;
+                            assert_eq!(
+                                &slice_bytes[s_off..s_off + width * 2],
+                                &fused_bytes[f_off..f_off + width * 2],
+                                "bits={bits} gs={gs} k={k} sk={sk} m={m} slice {si} row {row}"
+                            );
+                        }
+                        start += width;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Interleaved microbenchmark comparing legacy scalar `reg`/`staged` kernels
+/// against `cmat_sk4` and `cmat_sk8` across `m = 1, 2, 4, 8, 16` on
+/// `Qwen3.8-Flash-Next-lily-q4-xl` shapes.
+/// Run on `ewb-m5` with:
+/// `cargo test --release --lib -- --ignored --nocapture gemm_skinny_cmat_timing`
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn gemm_skinny_cmat_timing() {
+    let ctx = MetalContext::new().expect("vulkan context");
+    if !ctx.matrix_units() {
+        eprintln!("skipping gemm_skinny_cmat_timing: no matrix units");
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xc3a7_0004);
+    let gs = 64usize;
+    let shapes = [
+        (8usize, 4096usize, 2560usize, DType::BF16, "q8_4096x2560"),
+        (8, 1024, 2560, DType::BF16, "q8_1024x2560"),
+        (8, 2560, 4096, DType::BF16, "q8_2560x4096"),
+        (8, 151936, 2560, DType::F32, "q8_lm_head_f32"),
+        (4, 6144, 2560, DType::BF16, "q4_6144x2560"),
+        (4, 2560, 4096, DType::BF16, "q4_2560x4096"),
+    ];
+    let rounds = 6usize;
+    for (bits, n, k, dt, label) in shapes {
+        let bytes = n * k * bits / 8 + 2 * n * (k / gs) * 2;
+        let sets = (512usize << 20).div_ceil(bytes).clamp(2, 32);
+        let weights: Vec<QuantWeights> = (0..sets)
+            .map(|_| random_quant_bits(&ctx, &mut rng, n, k, gs, bits))
+            .collect();
+        let iters = (sets * 2).clamp(8, 64);
+        for m in [1usize, 2, 3, 4, 5, 6, 8, 16] {
+            let scalar_name = if m <= REG_MAX_M { "reg" } else { "staged" };
+            let a =
+                Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, m * k), &[m, k])
+                    .expect("a");
+            let c = Tensor::zeros(&ctx, &[m, n], dt).expect("c");
+
+            let dispatch_scalar = |pass: &ComputePass<'_>, w: &QuantWeights| {
+                if bits == 4 {
+                    if reg_routes(m, n, q4_block_walk_ok(k, w.group_size)) {
+                        dispatch_q4_reg(&ctx, pass, &a, w, &c, (m, k, n)).unwrap();
+                    } else {
+                        dispatch_q4_staged(&ctx, pass, &a, w, &c, (m, k, n)).unwrap();
+                    }
+                } else if q8_reg_routes(m, w, &c) {
+                    let names =
+                        if dt == DType::F32 { &Q8_REG_FNS_F32 } else { &Q8_REG_FNS };
+                    dispatch_q8_reg(&ctx, pass, &a, w, &c, names, (m, k, n)).unwrap();
+                } else {
+                    let fn_name = match (m <= REG_MAX_M, dt) {
+                        (true, DType::F32) => "gemm_skinny_q8_f32_m8",
+                        (false, DType::F32) => "gemm_skinny_q8_f32_m16",
+                        (true, _) => "gemm_skinny_q8_bf16_m8",
+                        (false, _) => "gemm_skinny_q8_bf16_m16",
+                    };
+                    let pipeline =
+                        ctx.pipeline(fn_name, SOURCE, MslVersion::V3_1).unwrap();
+                    pass.dispatch_at(
+                        &pipeline,
+                        &[
+                            w.codes.binding(),
+                            w.scales.binding(),
+                            w.biases.binding(),
+                            a.binding(),
+                            c.binding(),
+                        ],
+                        &[
+                            &u32_bytes(k),
+                            &u32_bytes(n),
+                            &u32_bytes(w.group_size),
+                            &u32_bytes(m),
+                        ],
+                        staged_grid(n),
+                    )
+                    .unwrap();
+                }
+            };
+
+            let measure = |f: &dyn Fn(&ComputePass<'_>, &QuantWeights)| -> f64 {
+                let pass = ctx.begin().expect("pass");
+                for i in 0..iters {
+                    f(&pass, &weights[i % sets]);
+                    pass.level_barrier(&[&c]).expect("barrier");
+                }
+                let t0 = std::time::Instant::now();
+                pass.commit_wait().expect("commit");
+                t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+            };
+
+            // Warm up all three pipelines before timing.
+            let _ = measure(&dispatch_scalar);
+            let _ = measure(&|p, w| {
+                dispatch_cmat_sk(&ctx, p, &a, w, &c, (m, k, n), 4).unwrap()
+            });
+            let _ = measure(&|p, w| {
+                dispatch_cmat_sk(&ctx, p, &a, w, &c, (m, k, n), 8).unwrap()
+            });
+
+            let mut t_scalar = Vec::with_capacity(rounds);
+            let mut t_sk4 = Vec::with_capacity(rounds);
+            let mut t_sk8 = Vec::with_capacity(rounds);
+            for r in 0..rounds {
+                match r % 3 {
+                    0 => {
+                        t_scalar.push(measure(&dispatch_scalar));
+                        t_sk4.push(measure(&|p, w| {
+                            dispatch_cmat_sk(&ctx, p, &a, w, &c, (m, k, n), 4).unwrap()
+                        }));
+                        t_sk8.push(measure(&|p, w| {
+                            dispatch_cmat_sk(&ctx, p, &a, w, &c, (m, k, n), 8).unwrap()
+                        }));
+                    }
+                    1 => {
+                        t_sk4.push(measure(&|p, w| {
+                            dispatch_cmat_sk(&ctx, p, &a, w, &c, (m, k, n), 4).unwrap()
+                        }));
+                        t_sk8.push(measure(&|p, w| {
+                            dispatch_cmat_sk(&ctx, p, &a, w, &c, (m, k, n), 8).unwrap()
+                        }));
+                        t_scalar.push(measure(&dispatch_scalar));
+                    }
+                    _ => {
+                        t_sk8.push(measure(&|p, w| {
+                            dispatch_cmat_sk(&ctx, p, &a, w, &c, (m, k, n), 8).unwrap()
+                        }));
+                        t_scalar.push(measure(&dispatch_scalar));
+                        t_sk4.push(measure(&|p, w| {
+                            dispatch_cmat_sk(&ctx, p, &a, w, &c, (m, k, n), 4).unwrap()
+                        }));
+                    }
+                }
+            }
+            let median = |mut v: Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            let s = median(t_scalar);
+            let c4 = median(t_sk4);
+            let c8 = median(t_sk8);
+            eprintln!(
+                "{label} m={m:2}: {scalar_name}={s:6.1}us ({:5.0}GB/s)  sk4={c4:6.1}us ({:5.0}GB/s, {:.2}x)  sk8={c8:6.1}us ({:5.0}GB/s, {:.2}x)",
+                bytes as f64 / s / 1e3,
+                bytes as f64 / c4 / 1e3,
+                s / c4,
+                bytes as f64 / c8 / 1e3,
+                s / c8,
+            );
+        }
+    }
 }

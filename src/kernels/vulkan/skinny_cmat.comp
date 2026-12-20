@@ -1,0 +1,546 @@
+#version 460
+// NAX cooperative-matrix small-M GEMM kernels (m = 1..=16) for MLX affine
+// Q8 and Q4 weights with BF16 activations and BF16 or F32 output.
+//
+// Activations A [M, K] are already BF16, and every unsigned affine code
+// (0..=255 for Q8, 0..=15 for Q4) is 100% exact in bfloat16_t (1 implicit +
+// 7 explicit mantissa bits = 8 bits). Each quant group of GS elements
+// therefore accumulates raw dot(x, q) into a fresh FP32 MatC tile with zero
+// Ozaki splitting, sums the lane's F32-widened x elements for rows (r0, r1),
+// reduces across the four lanes sharing (r0, r1) via two subgroupShuffleXor
+// ops (^ 1, ^ 8), and folds scale/bias once per group:
+//   acc = fma(scale, blk, fma(bias, sum_x, acc))
+//
+// Load scheduling stays within AGX3's 9-load flight queue:
+// - GS >= 64 (GS % 64 == 0): K64 permutation (4 MMAs per 64-element chunk),
+//   sharing 1 u32 (Q4) or 1 uvec2 (Q8) weight load per column and 4 uvec4 A
+//   loads per row across all 4 MMAs (Batch 1: 4 W + 4 A_r0 = 8 loads;
+//   Batch 2: 4 A_r1 loads when r0 != r1; Batch 3: 4 scale + 4 bias = 8 loads).
+// - GS == 32: K32 permutation (2 MMAs per 32-element group), 1 u16 (Q4) or
+//   1 u32 (Q8) weight load per column and 2 uvec4 A loads per row.
+// - GS == 16: K-order 16-element group, 1 u8 (Q4) or 1 u16 (Q8) weight load
+//   per column and 1 uvec4 A load per row.
+//
+// Bit-exactness:
+// - Every valid output row computes the exact same instruction sequence and
+//   fixed pairwise Split-K reduction tree over cmat_red[SK][16][16], making
+//   outputs strictly bit-identical across m = 1..=16 and between fused stacks
+//   and individual slices (host selects sk4 vs sk8 strictly from (K, GS, bits),
+//   never from N).
+//
+// Kernels (16 output rows/WG; SK=4 -> 128 threads/WG, SK=8 -> 256 threads/WG):
+//   - gemm_skinny_q8_bf16_cmat_sk4 / _sk8
+//   - gemm_skinny_q8_f32_cmat_sk4  / _sk8
+//   - gemm_skinny_q4_bf16_cmat_sk4 / _sk8
+//   - gemm_skinny_q4_f32_cmat_sk4  / _sk8
+//
+// Buffers: 0 codes (U32, byte offset % 4 == 0), 1 scales (BF16), 2 biases (BF16),
+//          3 A (BF16, byte offset % 4 == 0), 4 C (BF16 or F32).
+// Params:  5 K, 6 N, 7 GS (power of 2, >= 16, K % GS == 0), 8 M (1..=16).
+// Grid:    (ceil(N / 16), 1, 1), 32 * SK threads.
+#include "common.glsl"
+#include "matmul.glsl"
+
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer CmatU16RO { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer CmatU8RO { uint8_t v[]; };
+
+#if defined(KERNEL_gemm_skinny_q8_bf16_cmat_sk4)
+#define CMAT_BITS 8
+#define CMAT_SK 4
+#elif defined(KERNEL_gemm_skinny_q8_bf16_cmat_sk8)
+#define CMAT_BITS 8
+#define CMAT_SK 8
+#elif defined(KERNEL_gemm_skinny_q8_f32_cmat_sk4)
+#define CMAT_BITS 8
+#define CMAT_SK 4
+#define CMAT_F32
+#elif defined(KERNEL_gemm_skinny_q8_f32_cmat_sk8)
+#define CMAT_BITS 8
+#define CMAT_SK 8
+#define CMAT_F32
+#elif defined(KERNEL_gemm_skinny_q4_bf16_cmat_sk4)
+#define CMAT_BITS 4
+#define CMAT_SK 4
+#elif defined(KERNEL_gemm_skinny_q4_bf16_cmat_sk8)
+#define CMAT_BITS 4
+#define CMAT_SK 8
+#elif defined(KERNEL_gemm_skinny_q4_f32_cmat_sk4)
+#define CMAT_BITS 4
+#define CMAT_SK 4
+#define CMAT_F32
+#elif defined(KERNEL_gemm_skinny_q4_f32_cmat_sk8)
+#define CMAT_BITS 4
+#define CMAT_SK 8
+#define CMAT_F32
+#endif
+
+#ifdef CMAT_SK
+shared float cmat_red[CMAT_SK][16][16];
+
+// Reduces the lane-local partial sums of row r0 and row r1 across the 4 lanes
+// sharing (mat_lane_row(), mat_lane_row() + 1): bits 0 (a_half) and 3 (a_odd)
+// enumerate all 4 disjoint subsets of K in every K16/K32/K64 tile.
+void cmat_reduce_sx(inout float sx0, inout float sx1) {
+    sx0 += subgroupShuffleXor(sx0, 1u);
+    sx0 += subgroupShuffleXor(sx0, 8u);
+    sx1 += subgroupShuffleXor(sx1, 1u);
+    sx1 += subgroupShuffleXor(sx1, 8u);
+}
+
+// Packs the selected even/odd bfloat16_t from a uvec4 word and widens it to
+// F32 via shift (exact for all BF16 values including signed zeros/subnormals).
+#define CMAT_UNPACK_A_WORD(dst_bf, dst_sx, word, odd16) \
+    {                                                     \
+        const uint cm_w = (word) >> (odd16);              \
+        (dst_bf) = MAT_LO(cm_w);                          \
+        (dst_sx) += uintBitsToFloat(cm_w << 16u);         \
+    }
+
+void cmat_load_a_k64_row(
+    U32x4RO xa,
+    uint a_base,
+    uint voff,
+    uint odd16,
+    out bf16vec4 a0,
+    out bf16vec4 a1,
+    out bf16vec4 a2,
+    out bf16vec4 a3,
+    inout float sx
+) {
+    const uvec4 v0 = xa.v[a_base + voff + 0u];
+    const uvec4 v1 = xa.v[a_base + voff + 1u];
+    const uvec4 v2 = xa.v[a_base + voff + 2u];
+    const uvec4 v3 = xa.v[a_base + voff + 3u];
+    bfloat16_t b00, b01, b02, b03;
+    bfloat16_t b10, b11, b12, b13;
+    bfloat16_t b20, b21, b22, b23;
+    bfloat16_t b30, b31, b32, b33;
+    CMAT_UNPACK_A_WORD(b00, sx, v0.x, odd16)
+    CMAT_UNPACK_A_WORD(b01, sx, v1.x, odd16)
+    CMAT_UNPACK_A_WORD(b02, sx, v2.x, odd16)
+    CMAT_UNPACK_A_WORD(b03, sx, v3.x, odd16)
+    CMAT_UNPACK_A_WORD(b10, sx, v0.y, odd16)
+    CMAT_UNPACK_A_WORD(b11, sx, v1.y, odd16)
+    CMAT_UNPACK_A_WORD(b12, sx, v2.y, odd16)
+    CMAT_UNPACK_A_WORD(b13, sx, v3.y, odd16)
+    CMAT_UNPACK_A_WORD(b20, sx, v0.z, odd16)
+    CMAT_UNPACK_A_WORD(b21, sx, v1.z, odd16)
+    CMAT_UNPACK_A_WORD(b22, sx, v2.z, odd16)
+    CMAT_UNPACK_A_WORD(b23, sx, v3.z, odd16)
+    CMAT_UNPACK_A_WORD(b30, sx, v0.w, odd16)
+    CMAT_UNPACK_A_WORD(b31, sx, v1.w, odd16)
+    CMAT_UNPACK_A_WORD(b32, sx, v2.w, odd16)
+    CMAT_UNPACK_A_WORD(b33, sx, v3.w, odd16)
+    a0 = bf16vec4(b00, b01, b02, b03);
+    a1 = bf16vec4(b10, b11, b12, b13);
+    a2 = bf16vec4(b20, b21, b22, b23);
+    a3 = bf16vec4(b30, b31, b32, b33);
+}
+
+#define CMAT_SET_A(ma, r0_vec, r1_vec)                                             \
+    {                                                                              \
+        (ma)[0] = (r0_vec).x; (ma)[1] = (r0_vec).y;                                \
+        (ma)[2] = (r0_vec).z; (ma)[3] = (r0_vec).w;                                \
+        (ma)[4] = (r1_vec).x; (ma)[5] = (r1_vec).y;                                \
+        (ma)[6] = (r1_vec).z; (ma)[7] = (r1_vec).w;                                \
+    }
+
+void cmat_fold_group(inout MatC acc, MatC blk, float sc[4], float bi[4], float sx0, float sx1) {
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        acc[c]      = fma(sc[c], blk[c],      fma(bi[c], sx0, acc[c]));
+        acc[4u + c] = fma(sc[c], blk[4u + c], fma(bi[c], sx1, acc[4u + c]));
+    }
+}
+
+void main() {
+    const uint64_t codes_addr = arg(0);
+    const uint64_t scales_addr = arg(1);
+    const uint64_t biases_addr = arg(2);
+    const uint64_t a_addr = arg(3);
+    const uint64_t c_addr = arg(4);
+    const uint K = arg_u32_ro(5);
+    const uint N = arg_u32_ro(6);
+    const uint GS = arg_u32_ro(7);
+    const uint M = arg_u32_ro(8);
+
+    const uint sg = gl_SubgroupID;
+    const uint col0 = gl_WorkGroupID.x * 16u;
+    if (col0 >= N) return;
+
+    const uint lane_row = mat_lane_row();
+    const uint lane_col = mat_lane_col();
+    const uint r = lane_row >> 1u;
+    const uint a_half = mat_a_half();
+    const uint odd16 = 16u * mat_a_odd();
+    const uint r0 = min(lane_row, M - 1u);
+    const uint r1 = min(lane_row + 1u, M - 1u);
+
+    const uint gs_log2 = uint(findLSB(GS));
+    const uint n_groups = K >> gs_log2;
+
+    U32x4RO xa = U32x4RO(a_addr);
+    BF16RO scales = BF16RO(scales_addr);
+    BF16RO biases = BF16RO(biases_addr);
+
+    uint col_clamped[4];
+    uint srow[4];
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        col_clamped[c] = min(col0 + lane_col + c, N - 1u);
+        srow[c] = col_clamped[c] * n_groups;
+    }
+
+    MatC acc = MatC(0.0);
+
+    if (GS >= 64u) {
+        // K64 path: 4 MMAs per 64-element chunk, GS / 64 chunks per group.
+        const uint chunks_per_group = GS >> 6u;
+        const uint kv_stride = K >> 3u;
+        const uint a0_base = r0 * kv_stride + 4u * a_half;
+        const uint a1_base = r1 * kv_stride + 4u * a_half;
+#if CMAT_BITS == 8
+        U32x2RO w64 = U32x2RO(codes_addr);
+#else
+        U32RO w32 = U32RO(codes_addr);
+#endif
+        uint wrow[4];
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            wrow[c] = col_clamped[c] * kv_stride + r;
+        }
+
+        for (uint g = sg; g < n_groups; g += uint(CMAT_SK)) {
+            MatC blk = MatC(0.0);
+            float sx0 = 0.0;
+            float sx1 = 0.0;
+            const uint g_voff = g * (GS >> 3u);
+
+            for (uint ch = 0u; ch < chunks_per_group; ch++) {
+                const uint voff = g_voff + (ch << 3u);
+                // Batch 1 (8 loads <= 9): 4 weight loads + 4 r0 activation loads.
+#if CMAT_BITS == 8
+                uvec2 wv[4];
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                    wv[c] = w64.v[wrow[c] + voff];
+                }
+#else
+                uint wv[4];
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                    wv[c] = w32.v[wrow[c] + voff];
+                }
+#endif
+                bf16vec4 a0_0, a0_1, a0_2, a0_3;
+                cmat_load_a_k64_row(xa, a0_base, voff, odd16, a0_0, a0_1, a0_2, a0_3, sx0);
+
+                // Batch 2 (4 loads when M > 1): r1 activation loads. Branching
+                // on uniform `M == 1u` instead of per-lane `r0 == r1` avoids
+                // subgroup divergence for `m = 2..15` while keeping m=1 free
+                // of redundant loads.
+                bf16vec4 a1_0, a1_1, a1_2, a1_3;
+                if (M == 1u) {
+                    a1_0 = a0_0; a1_1 = a0_1; a1_2 = a0_2; a1_3 = a0_3;
+                    sx1 = sx0;
+                } else {
+                    cmat_load_a_k64_row(xa, a1_base, voff, odd16, a1_0, a1_1, a1_2, a1_3, sx1);
+                }
+
+                // Four exact BF16 16x16x16 MMAs from the loaded chunk.
+                {
+                    MatA ma; MatB mb;
+                    CMAT_SET_A(ma, a0_0, a1_0)
+                    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+#if CMAT_BITS == 8
+                        mb[c]      = bf16_native(float(wv[c].x & 0xFFu));
+                        mb[4u + c] = bf16_native(float((wv[c].x >> 8u) & 0xFFu));
+#else
+                        mb[c]      = bf16_native(float(wv[c] & 0xFu));
+                        mb[4u + c] = bf16_native(float((wv[c] >> 4u) & 0xFu));
+#endif
+                    }
+                    blk = coopMatMulAdd(ma, mb, blk);
+                }
+                {
+                    MatA ma; MatB mb;
+                    CMAT_SET_A(ma, a0_1, a1_1)
+                    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+#if CMAT_BITS == 8
+                        mb[c]      = bf16_native(float((wv[c].x >> 16u) & 0xFFu));
+                        mb[4u + c] = bf16_native(float((wv[c].x >> 24u) & 0xFFu));
+#else
+                        mb[c]      = bf16_native(float((wv[c] >> 8u) & 0xFu));
+                        mb[4u + c] = bf16_native(float((wv[c] >> 12u) & 0xFu));
+#endif
+                    }
+                    blk = coopMatMulAdd(ma, mb, blk);
+                }
+                {
+                    MatA ma; MatB mb;
+                    CMAT_SET_A(ma, a0_2, a1_2)
+                    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+#if CMAT_BITS == 8
+                        mb[c]      = bf16_native(float(wv[c].y & 0xFFu));
+                        mb[4u + c] = bf16_native(float((wv[c].y >> 8u) & 0xFFu));
+#else
+                        mb[c]      = bf16_native(float((wv[c] >> 16u) & 0xFu));
+                        mb[4u + c] = bf16_native(float((wv[c] >> 20u) & 0xFu));
+#endif
+                    }
+                    blk = coopMatMulAdd(ma, mb, blk);
+                }
+                {
+                    MatA ma; MatB mb;
+                    CMAT_SET_A(ma, a0_3, a1_3)
+                    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+#if CMAT_BITS == 8
+                        mb[c]      = bf16_native(float((wv[c].y >> 16u) & 0xFFu));
+                        mb[4u + c] = bf16_native(float((wv[c].y >> 24u) & 0xFFu));
+#else
+                        mb[c]      = bf16_native(float((wv[c] >> 24u) & 0xFu));
+                        mb[4u + c] = bf16_native(float((wv[c] >> 28u) & 0xFu));
+#endif
+                    }
+                    blk = coopMatMulAdd(ma, mb, blk);
+                }
+            }
+
+            // Batch 3 (8 loads <= 9): load scales and biases, overlapping with
+            // the independent subgroupShuffleXor reduction of sx0/sx1.
+            bfloat16_t sc_bf[4], bi_bf[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                sc_bf[c] = scales.v[srow[c] + g];
+                bi_bf[c] = biases.v[srow[c] + g];
+            }
+            cmat_reduce_sx(sx0, sx1);
+            float sc[4], bi[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                sc[c] = float(sc_bf[c]);
+                bi[c] = float(bi_bf[c]);
+            }
+            cmat_fold_group(acc, blk, sc, bi, sx0, sx1);
+        }
+    } else if (GS == 32u) {
+        // K32 path: 2 MMAs per 32-element group.
+        const uint kv_stride = K >> 3u;
+        const uint kw_stride = K >> 2u;
+        const uint a0_base = r0 * kv_stride + 2u * a_half;
+        const uint a1_base = r1 * kv_stride + 2u * a_half;
+#if CMAT_BITS == 8
+        U32RO w32 = U32RO(codes_addr);
+#else
+        CmatU16RO w16 = CmatU16RO(codes_addr);
+#endif
+        uint wrow[4];
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            wrow[c] = col_clamped[c] * kw_stride + r;
+        }
+
+        for (uint g = sg; g < n_groups; g += uint(CMAT_SK)) {
+            const uint voff = g << 2u;
+            const uint woff = g << 3u;
+            // Batch 1 (6 loads <= 9): 4 weight loads + 2 r0 activation loads.
+            uint wv[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+#if CMAT_BITS == 8
+                wv[c] = w32.v[wrow[c] + woff];
+#else
+                wv[c] = uint(w16.v[wrow[c] + woff]);
+#endif
+            }
+            const uvec4 v00 = xa.v[a0_base + voff + 0u];
+            const uvec4 v01 = xa.v[a0_base + voff + 1u];
+            float sx0 = 0.0;
+            bfloat16_t b000, b001, b002, b003;
+            bfloat16_t b010, b011, b012, b013;
+            CMAT_UNPACK_A_WORD(b000, sx0, v00.x, odd16)
+            CMAT_UNPACK_A_WORD(b001, sx0, v00.z, odd16)
+            CMAT_UNPACK_A_WORD(b002, sx0, v01.x, odd16)
+            CMAT_UNPACK_A_WORD(b003, sx0, v01.z, odd16)
+            CMAT_UNPACK_A_WORD(b010, sx0, v00.y, odd16)
+            CMAT_UNPACK_A_WORD(b011, sx0, v00.w, odd16)
+            CMAT_UNPACK_A_WORD(b012, sx0, v01.y, odd16)
+            CMAT_UNPACK_A_WORD(b013, sx0, v01.w, odd16)
+            const bf16vec4 a0_0 = bf16vec4(b000, b001, b002, b003);
+            const bf16vec4 a0_1 = bf16vec4(b010, b011, b012, b013);
+
+            bf16vec4 a1_0, a1_1;
+            float sx1 = 0.0;
+            if (M == 1u) {
+                a1_0 = a0_0; a1_1 = a0_1;
+                sx1 = sx0;
+            } else {
+                const uvec4 v10 = xa.v[a1_base + voff + 0u];
+                const uvec4 v11 = xa.v[a1_base + voff + 1u];
+                bfloat16_t b100, b101, b102, b103;
+                bfloat16_t b110, b111, b112, b113;
+                CMAT_UNPACK_A_WORD(b100, sx1, v10.x, odd16)
+                CMAT_UNPACK_A_WORD(b101, sx1, v10.z, odd16)
+                CMAT_UNPACK_A_WORD(b102, sx1, v11.x, odd16)
+                CMAT_UNPACK_A_WORD(b103, sx1, v11.z, odd16)
+                CMAT_UNPACK_A_WORD(b110, sx1, v10.y, odd16)
+                CMAT_UNPACK_A_WORD(b111, sx1, v10.w, odd16)
+                CMAT_UNPACK_A_WORD(b112, sx1, v11.y, odd16)
+                CMAT_UNPACK_A_WORD(b113, sx1, v11.w, odd16)
+                a1_0 = bf16vec4(b100, b101, b102, b103);
+                a1_1 = bf16vec4(b110, b111, b112, b113);
+            }
+
+            MatC blk = MatC(0.0);
+            {
+                MatA ma; MatB mb;
+                CMAT_SET_A(ma, a0_0, a1_0)
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+#if CMAT_BITS == 8
+                    mb[c]      = bf16_native(float(wv[c] & 0xFFu));
+                    mb[4u + c] = bf16_native(float((wv[c] >> 8u) & 0xFFu));
+#else
+                    mb[c]      = bf16_native(float(wv[c] & 0xFu));
+                    mb[4u + c] = bf16_native(float((wv[c] >> 4u) & 0xFu));
+#endif
+                }
+                blk = coopMatMulAdd(ma, mb, blk);
+            }
+            {
+                MatA ma; MatB mb;
+                CMAT_SET_A(ma, a0_1, a1_1)
+                [[unroll]] for (uint c = 0u; c < 4u; c++) {
+#if CMAT_BITS == 8
+                    mb[c]      = bf16_native(float((wv[c] >> 16u) & 0xFFu));
+                    mb[4u + c] = bf16_native(float((wv[c] >> 24u) & 0xFFu));
+#else
+                    mb[c]      = bf16_native(float((wv[c] >> 8u) & 0xFu));
+                    mb[4u + c] = bf16_native(float((wv[c] >> 12u) & 0xFu));
+#endif
+                }
+                blk = coopMatMulAdd(ma, mb, blk);
+            }
+
+            bfloat16_t sc_bf[4], bi_bf[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                sc_bf[c] = scales.v[srow[c] + g];
+                bi_bf[c] = biases.v[srow[c] + g];
+            }
+            cmat_reduce_sx(sx0, sx1);
+            float sc[4], bi[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                sc[c] = float(sc_bf[c]);
+                bi[c] = float(bi_bf[c]);
+            }
+            cmat_fold_group(acc, blk, sc, bi, sx0, sx1);
+        }
+    } else {
+        // K16 path (GS == 16): 1 MMA per 16-element group, natural K order.
+        const uint kv_stride = K >> 3u;
+        const uint kp_stride = K >> 1u;
+        const uint a0_base = r0 * kv_stride + a_half;
+        const uint a1_base = r1 * kv_stride + a_half;
+#if CMAT_BITS == 8
+        CmatU16RO w16 = CmatU16RO(codes_addr);
+#else
+        CmatU8RO w8 = CmatU8RO(codes_addr);
+#endif
+        uint wrow[4];
+        [[unroll]] for (uint c = 0u; c < 4u; c++) {
+            wrow[c] = col_clamped[c] * kp_stride + r;
+        }
+
+        for (uint g = sg; g < n_groups; g += uint(CMAT_SK)) {
+            const uint voff = g << 1u;
+            const uint woff = g << 3u;
+            uint wv[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+#if CMAT_BITS == 8
+                wv[c] = uint(w16.v[wrow[c] + woff]);
+#else
+                wv[c] = uint(w8.v[wrow[c] + woff]);
+#endif
+            }
+            const uvec4 v0 = xa.v[a0_base + voff];
+            float sx0 = 0.0;
+            bfloat16_t b00, b01, b02, b03;
+            CMAT_UNPACK_A_WORD(b00, sx0, v0.x, odd16)
+            CMAT_UNPACK_A_WORD(b01, sx0, v0.y, odd16)
+            CMAT_UNPACK_A_WORD(b02, sx0, v0.z, odd16)
+            CMAT_UNPACK_A_WORD(b03, sx0, v0.w, odd16)
+            const bf16vec4 a0 = bf16vec4(b00, b01, b02, b03);
+
+            bf16vec4 a1;
+            float sx1 = 0.0;
+            if (M == 1u) {
+                a1 = a0;
+                sx1 = sx0;
+            } else {
+                const uvec4 v1 = xa.v[a1_base + voff];
+                bfloat16_t b10, b11, b12, b13;
+                CMAT_UNPACK_A_WORD(b10, sx1, v1.x, odd16)
+                CMAT_UNPACK_A_WORD(b11, sx1, v1.y, odd16)
+                CMAT_UNPACK_A_WORD(b12, sx1, v1.z, odd16)
+                CMAT_UNPACK_A_WORD(b13, sx1, v1.w, odd16)
+                a1 = bf16vec4(b10, b11, b12, b13);
+            }
+
+            MatA ma; MatB mb;
+            CMAT_SET_A(ma, a0, a1)
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+#if CMAT_BITS == 8
+                mb[c]      = bf16_native(float(wv[c] & 0xFFu));
+                mb[4u + c] = bf16_native(float((wv[c] >> 8u) & 0xFFu));
+#else
+                mb[c]      = bf16_native(float(wv[c] & 0xFu));
+                mb[4u + c] = bf16_native(float((wv[c] >> 4u) & 0xFu));
+#endif
+            }
+            MatC blk = coopMatMulAdd(ma, mb, MatC(0.0));
+
+            bfloat16_t sc_bf[4], bi_bf[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                sc_bf[c] = scales.v[srow[c] + g];
+                bi_bf[c] = biases.v[srow[c] + g];
+            }
+            cmat_reduce_sx(sx0, sx1);
+            float sc[4], bi[4];
+            [[unroll]] for (uint c = 0u; c < 4u; c++) {
+                sc[c] = float(sc_bf[c]);
+                bi[c] = float(bi_bf[c]);
+            }
+            cmat_fold_group(acc, blk, sc, bi, sx0, sx1);
+        }
+    }
+
+    // Store subgroup partial sums into shared memory for the fixed pairwise
+    // Split-K reduction tree (strictly bit-identical across m = 1..=16).
+    [[unroll]] for (uint h = 0u; h < 2u; h++) {
+        const uint row = lane_row + h;
+        if (row < M) {
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                cmat_red[sg][row][lane_col + j] = acc[4u * h + j];
+            }
+        }
+    }
+    barrier();
+
+    const uint total_out = M * 16u;
+    for (uint idx = gl_LocalInvocationIndex; idx < total_out; idx += uint(CMAT_SK) * 32u) {
+        const uint row = idx >> 4u;
+        const uint lc = idx & 15u;
+        const uint col = col0 + lc;
+        if (col < N) {
+#if CMAT_SK == 4
+            const float s01 = cmat_red[0][row][lc] + cmat_red[1][row][lc];
+            const float s23 = cmat_red[2][row][lc] + cmat_red[3][row][lc];
+            const float sum = s01 + s23;
+#elif CMAT_SK == 8
+            const float s01 = cmat_red[0][row][lc] + cmat_red[1][row][lc];
+            const float s23 = cmat_red[2][row][lc] + cmat_red[3][row][lc];
+            const float s45 = cmat_red[4][row][lc] + cmat_red[5][row][lc];
+            const float s67 = cmat_red[6][row][lc] + cmat_red[7][row][lc];
+            const float s03 = s01 + s23;
+            const float s47 = s45 + s67;
+            const float sum = s03 + s47;
+#endif
+#ifdef CMAT_F32
+            F32(c_addr + 4ul * uint64_t(row) * uint64_t(N)).v[col] = sum;
+#else
+            U16(c_addr + 2ul * uint64_t(row) * uint64_t(N)).v[col] = bf16_bits(sum);
+#endif
+        }
+    }
+}
+#endif

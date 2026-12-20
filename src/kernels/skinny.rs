@@ -1,4 +1,5 @@
-//! Small-M Q4 and Q8 GEMMs with staged-A and register-A variants.
+//! Small-M Q4 and Q8 GEMMs with staged-A, register-A, and Linux AGX3 NAX
+//! cooperative-matrix (`m = 5..=16` by default) variants.
 
 use anyhow::{Result, ensure};
 
@@ -37,6 +38,178 @@ const REG_ROWS_PER_SG: usize = 2;
 /// m = 3; at m = 2 they sped up the big projections but slowed the
 /// `lily-bench --batch-rows 2` step (16.1 against 15.6 ms), so m = 2 keeps 2.
 const Q4_REG_ROWS_PER_SG: [usize; REG_MAX_M] = [2, 2, 4, 4, 4, 4, 4, 4];
+
+/// Linux matrix-unit cooperative-matrix dispatch mode controlled by
+/// `LILY_SKINNY_CMAT`:
+/// - `0`: disabled (legacy scalar register-A and staged kernels).
+/// - unset / `1` / `m5` (default): `m = 5..=16`.
+/// - `m3`: `m = 3..=16` (for A/B measurement on M5 Max).
+/// - `all`: `m = 1..=16` (for A/B measurement on M5 Max).
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmatMode {
+    Off,
+    M5,
+    M3,
+    All,
+}
+
+#[cfg(target_os = "linux")]
+impl CmatMode {
+    fn min_m(self) -> Option<usize> {
+        match self {
+            Self::Off => None,
+            Self::M5 => Some(5),
+            Self::M3 => Some(3),
+            Self::All => Some(1),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn skinny_cmat_mode() -> CmatMode {
+    static MODE: std::sync::OnceLock<CmatMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LILY_SKINNY_CMAT").as_deref() {
+        Ok("0") => CmatMode::Off,
+        Ok("m3") => CmatMode::M3,
+        Ok("all") => CmatMode::All,
+        Ok("1") | Ok("m5") | Err(_) => CmatMode::M5,
+        Ok(other) => {
+            eprintln!(
+                "lily: unrecognized LILY_SKINNY_CMAT={other:?}; defaulting to m5"
+            );
+            CmatMode::M5
+        }
+    })
+}
+
+/// Split-K factor for cooperative-matrix skinny GEMMs. Selected strictly from
+/// `(k, gs, bits)` (never `n`) so fused stacks and their individual slices
+/// always choose the same reduction tree and remain bit-identical.
+#[cfg(target_os = "linux")]
+fn cmat_sk(k: usize, gs: usize, _bits: usize) -> usize {
+    let n_groups = k / gs;
+    if k >= 1024 && n_groups >= 8 && n_groups.is_multiple_of(8) { 8 } else { 4 }
+}
+
+/// Hardware, layout, alignment, and 32-bit index preconditions for the Vulkan
+/// cooperative-matrix skinny kernels (`vulkan/skinny_cmat.comp`).
+#[cfg(target_os = "linux")]
+fn cmat_supported(
+    ctx: &MetalContext,
+    a: &Tensor,
+    w: &QuantWeights,
+    c: &Tensor,
+) -> bool {
+    if !ctx.matrix_units() {
+        return false;
+    }
+    let (n, k) = (w.out_features(), w.in_features());
+    let m = a.shape()[0];
+    let gs = w.group_size;
+    if m == 0 || m > DENSE_SMALLM_THRESHOLD {
+        return false;
+    }
+    if !matches!(w.bits, 4 | 8)
+        || !gs.is_power_of_two()
+        || gs < 16
+        || k < gs
+        || !k.is_multiple_of(gs)
+    {
+        return false;
+    }
+    if a.dtype() != DType::BF16 || !matches!(c.dtype(), DType::BF16 | DType::F32) {
+        return false;
+    }
+    if !a.binding().1.is_multiple_of(4)
+        || !w.codes.binding().1.is_multiple_of(4)
+        || !w.scales.binding().1.is_multiple_of(2)
+        || !w.biases.binding().1.is_multiple_of(2)
+    {
+        return false;
+    }
+    let idx_div = if gs >= 64 {
+        8
+    } else if gs == 32 {
+        4
+    } else {
+        2
+    };
+    u32::try_from(k).is_ok()
+        && u32::try_from(gs).is_ok()
+        && n.checked_add(16).is_some_and(|v| u32::try_from(v).is_ok())
+        && n.checked_mul(k / gs).is_some_and(|v| v <= i32::MAX as usize)
+        && n.checked_mul(k / idx_div).is_some_and(|v| v <= i32::MAX as usize)
+}
+
+/// Whether `gemm_skinny_q{4,8}_nt` routes this dispatch to the NAX
+/// cooperative-matrix kernel. For Q8 with F32 output, narrow routers below
+/// `WIDE_N_MIN` stay on the staged kernel to match `q8_reg_routes`.
+#[cfg(target_os = "linux")]
+fn cmat_routes(ctx: &MetalContext, a: &Tensor, w: &QuantWeights, c: &Tensor) -> bool {
+    let m = a.shape()[0];
+    let q8_f32_ok =
+        w.bits != 8 || c.dtype() != DType::F32 || w.out_features() >= WIDE_N_MIN;
+    q8_f32_ok
+        && skinny_cmat_mode().min_m().is_some_and(|min_m| m >= min_m)
+        && cmat_supported(ctx, a, w, c)
+}
+
+#[cfg(target_os = "linux")]
+fn cmat_kernel_name(bits: usize, out_dtype: DType, sk: usize) -> &'static str {
+    match (bits, out_dtype, sk) {
+        (8, DType::BF16, 4) => "gemm_skinny_q8_bf16_cmat_sk4",
+        (8, DType::BF16, 8) => "gemm_skinny_q8_bf16_cmat_sk8",
+        (8, DType::F32, 4) => "gemm_skinny_q8_f32_cmat_sk4",
+        (8, DType::F32, 8) => "gemm_skinny_q8_f32_cmat_sk8",
+        (4, DType::BF16, 4) => "gemm_skinny_q4_bf16_cmat_sk4",
+        (4, DType::BF16, 8) => "gemm_skinny_q4_bf16_cmat_sk8",
+        (4, DType::F32, 4) => "gemm_skinny_q4_f32_cmat_sk4",
+        (4, DType::F32, 8) => "gemm_skinny_q4_f32_cmat_sk8",
+        _ => unreachable!(
+            "unsupported skinny cmat config bits={bits} dtype={out_dtype:?} sk={sk}"
+        ),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dispatch_cmat_sk(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    w: &QuantWeights,
+    c: &Tensor,
+    (m, k, n): (usize, usize, usize),
+    sk: usize,
+) -> Result<()> {
+    ensure!(
+        cmat_supported(ctx, a, w, c),
+        "skinny cmat unsupported for bits={} m={m} k={k} n={n} gs={} out={:?}",
+        w.bits,
+        w.group_size,
+        c.dtype()
+    );
+    ensure!(matches!(sk, 4 | 8), "skinny cmat sk must be 4 or 8 (got {sk})");
+    crate::kernels::ensure_disjoint_quant(w, c, "skinny cmat weight/output")?;
+    crate::kernels::ensure_disjoint(a, c, "skinny cmat input/output")?;
+    let name = cmat_kernel_name(w.bits, c.dtype(), sk);
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[
+            w.codes.binding(),
+            w.scales.binding(),
+            w.biases.binding(),
+            a.binding(),
+            c.binding(),
+        ],
+        &[&u32_bytes(k), &u32_bytes(n), &u32_bytes(w.group_size), &u32_bytes(m)],
+        Grid::Threadgroups {
+            groups: (n.div_ceil(16), 1, 1),
+            threadgroup: (32 * sk, 1, 1),
+        },
+    )
+}
 
 /// Selects register-A when shape and packing constraints hold.
 fn reg_routes(m: usize, n: usize, block_walk_ok: bool) -> bool {
@@ -402,6 +575,21 @@ pub fn gemm_skinny_q8_nt(
         "group size {} is not a power of two",
         w.group_size
     );
+    // On Linux matrix-unit GPUs, route eligible small-M Q8 GEMMs through the
+    // exact BF16 cooperative-matrix kernel (LILY_SKINNY_CMAT controls the M
+    // cutoff; default m = 5..=16).
+    #[cfg(target_os = "linux")]
+    if cmat_routes(ctx, a, w, c) {
+        return dispatch_cmat_sk(
+            ctx,
+            pass,
+            a,
+            w,
+            c,
+            (m, k, n),
+            cmat_sk(k, w.group_size, w.bits),
+        );
+    }
     // Register-A for small m (no threadgroup staging or barriers: the
     // narrow, deep mixers and routers are latency-bound in the staged walk).
     if q8_reg_routes(m, w, c) {
@@ -486,8 +674,10 @@ pub fn gemm_skinny_q8_nt_sets_fused(
 ) -> Result<()> {
     use crate::kernels::quant::{SETS_MAX, sets_dispatch_args};
     let m = a.shape()[0];
-    let (reg, rest): (Vec<_>, Vec<_>) =
-        sets.iter().copied().partition(|(w, c)| q8_reg_routes(m, w, c));
+    let (reg, rest): (Vec<_>, Vec<_>) = sets
+        .iter()
+        .copied()
+        .partition(|(w, c)| q8_reg_routes(m, w, c) && !cmat_routes(ctx, a, w, c));
     let fused = reg.len() >= 2
         && reg.iter().all(|(w, _)| {
             w.in_features() == reg[0].0.in_features()
@@ -532,6 +722,18 @@ pub fn gemm_skinny_q4_nt(
 ) -> Result<()> {
     let dims = validate_q4(a, w, c)?;
     let (m, k, n) = dims;
+    #[cfg(target_os = "linux")]
+    if cmat_routes(ctx, a, w, c) {
+        return dispatch_cmat_sk(
+            ctx,
+            pass,
+            a,
+            w,
+            c,
+            dims,
+            cmat_sk(k, w.group_size, w.bits),
+        );
+    }
     if reg_routes(m, n, q4_block_walk_ok(k, w.group_size)) {
         return dispatch_q4_reg(ctx, pass, a, w, c, dims);
     }
@@ -571,6 +773,7 @@ pub fn gemm_skinny_quant_hc_inject_supported(
         || g == 0
         || a.dtype() != DType::BF16
         || !a.binding().1.is_multiple_of(4)
+        || skinny_cmat_mode().min_m().is_some_and(|min_m| m >= min_m)
     {
         return false;
     }
