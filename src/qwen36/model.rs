@@ -2983,6 +2983,13 @@ impl Qwen36Model {
 
     /// Replay the accepted drafts after restoring this run's pending row.
     /// Its projected inputs start at `offset` in each layer's packed scratch.
+    /// Replays `rows` verified tokens (`offset + 1 .. offset + 1 + rows`) into
+    /// each GDN layer's state and conv window.
+    ///
+    /// On Linux Vulkan, `sc.replay_ptrs` is a single shared scratch table
+    /// written on the host at encode time, so callers must let each replay pass
+    /// complete before encoding another replay for a different session state
+    /// (both callers in `engine.rs` commit and wait on their replay pass).
     pub(super) fn encode_replay_gdn(
         &self,
         ctx: &MetalContext,
@@ -3001,8 +3008,11 @@ impl Qwen36Model {
             let row_offset = offset + 1;
             let qkv_w = cfg.gdn_qkv();
             let v_heads = cfg.gdn_v_heads;
+            let s_len = v_heads * k::GDN_DIM * k::GDN_DIM;
             let need_rows = row_offset + rows;
-            let mut addrs = Vec::new();
+            let mut addrs = Vec::with_capacity(
+                self.layers.len() * k::GDN_REPLAY_PTRS_PER_LAYER,
+            );
             let mut gdn_layers = 0usize;
             for ((layer, state), input) in
                 self.layers.iter().zip(&st.layers).zip(&sc.replay)
@@ -3021,6 +3031,12 @@ impl Qwen36Model {
                         && input.gb.numel() >= need_rows * v_heads,
                     "GDN replay inputs too small for offset {offset} + {rows} rows"
                 );
+                ensure!(
+                    conv.numel() == 3 * qkv_w
+                        && s.numel() == s_len
+                        && w.conv.numel() == 4 * qkv_w,
+                    "GDN replay state/weight shape mismatch"
+                );
                 let addr = |t: &Tensor| {
                     let (b, o) = t.binding();
                     b.address() + o as u64
@@ -3037,15 +3053,14 @@ impl Qwen36Model {
                 ]);
                 gdn_layers += 1;
             }
-            if gdn_layers > 0
-                && sc.replay_ptrs.numel()
-                    >= gdn_layers * k::GDN_REPLAY_PTRS_PER_LAYER * 2
-            {
+            let ptr_words = gdn_layers * k::GDN_REPLAY_PTRS_PER_LAYER * 2;
+            if gdn_layers > 0 && sc.replay_ptrs.numel() >= ptr_words {
+                let ptrs_view = sc.replay_ptrs.view(0, &[ptr_words])?;
                 {
                     let mut cache =
                         sc.replay_ptrs_cache.lock().unwrap_or_else(|e| e.into_inner());
                     if *cache != addrs {
-                        sc.replay_ptrs.write_bytes(bytemuck::cast_slice(&addrs))?;
+                        ptrs_view.write_bytes(bytemuck::cast_slice(&addrs))?;
                         cache.clear();
                         cache.extend_from_slice(&addrs);
                     }
@@ -3053,7 +3068,7 @@ impl Qwen36Model {
                 k::gdn_replay_batched(
                     ctx,
                     pass,
-                    &sc.replay_ptrs,
+                    &ptrs_view,
                     gdn_layers,
                     cfg.gdn_k_heads,
                     v_heads,
@@ -3065,7 +3080,7 @@ impl Qwen36Model {
                 k::gdn_conv_window_batched(
                     ctx,
                     pass,
-                    &sc.replay_ptrs,
+                    &ptrs_view,
                     gdn_layers,
                     cfg.gdn_k_heads,
                     v_heads,

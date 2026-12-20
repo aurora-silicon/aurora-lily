@@ -2010,7 +2010,7 @@ fn gdn_replay_batched_matches_step_and_gdn_bitwise() {
         let ch = (2 * hk + h) * GDN_DIM;
         let inner = h * GDN_DIM;
         let s_len = h * GDN_DIM * GDN_DIM;
-        let max_total = 5 + 15 + 2;
+        let max_total = 5 + 16 + 2;
         let t = |v: &[f32]| tensor(&ctx, v);
 
         struct LayerData {
@@ -2044,9 +2044,9 @@ fn gdn_replay_batched_matches_step_and_gdn_bitwise() {
         let o_scratch = zeros(&ctx, 16 * inner, DType::F32);
         let y_scratch = zeros(&ctx, 16 * inner, DType::F32);
 
-        for &rows in &[1usize, 2, 4, 5, 8, 15] {
+        for &rows in &[1usize, 2, 4, 5, 8, 15, 16] {
             for &row_offset in &[0usize, 1, 5] {
-                if (hk, h) == (16, 48) && !(rows == 5 || rows == 15) {
+                if (hk, h) == (16, 48) && !(rows == 5 || rows == 16) {
                     continue;
                 }
                 let conv_ref: Vec<Tensor> = data.iter().map(|d| t(&d.conv0)).collect();
@@ -2127,6 +2127,49 @@ fn gdn_replay_batched_matches_step_and_gdn_bitwise() {
                     );
                     assert_bits_eq(&s_ref[l], &s_bat[l], &format!("{tag} s"));
                     assert_bits_eq(&conv_ref[l], &conv_bat[l], &format!("{tag} conv"));
+                }
+                // Check against the plain-Rust f64 CPU reference on a representative
+                // boundary case (CONTRIBUTING gate 4).
+                if (hk, h) == (4, 8) && rows == 16 && row_offset == 5 {
+                    let d0 = &data[0];
+                    let mut conv_cpu = d0.conv0.clone();
+                    let mut s_cpu: Vec<f64> = d0.s0.iter().map(|&v| v as f64).collect();
+                    let qkv_v = d0.qkv.to_f32().unwrap();
+                    let ga_v = d0.ga.to_f32().unwrap();
+                    let gb_v = d0.gb.to_f32().unwrap();
+                    let z_v = d0.z.to_f32().unwrap();
+                    let cw_v = d0.conv_w.to_f32().unwrap();
+                    let a_v = d0.ssm_a.to_f32().unwrap();
+                    let dt_v = d0.dt_bias.to_f32().unwrap();
+                    let nw_v = d0.norm.to_f32().unwrap();
+                    let _ = gdn_ref(
+                        &qkv_v[row_offset * ch..(row_offset + rows) * ch],
+                        &ga_v[row_offset * h..(row_offset + rows) * h],
+                        &gb_v[row_offset * h..(row_offset + rows) * h],
+                        &z_v[row_offset * inner..(row_offset + rows) * inner],
+                        &cw_v,
+                        &a_v,
+                        &dt_v,
+                        &nw_v,
+                        &mut conv_cpu,
+                        &mut s_cpu,
+                        rows,
+                        hk,
+                        eps as f64,
+                    );
+                    let s_cpu_f32: Vec<f32> = s_cpu.iter().map(|&v| v as f32).collect();
+                    assert_close(
+                        &s_bat[0].to_f32().unwrap(),
+                        &s_cpu_f32,
+                        1e-4,
+                        1e-4,
+                    );
+                    assert_close(
+                        &conv_bat[0].to_f32().unwrap(),
+                        &conv_cpu,
+                        1e-5,
+                        1e-5,
+                    );
                 }
             }
         }
@@ -2257,6 +2300,45 @@ fn gdn_step_wide_matches_step_and_gdn_bitwise() {
                         &format!("{tag} snap conv vs gdn"),
                     );
                     assert_bits_eq(&ss_ref, &ss_wide, &format!("{tag} snap s vs gdn"));
+                }
+                if (hk, h) == (16, 32) && m == 8 && snap_row.is_none() {
+                    let mut conv_cpu = conv0.clone();
+                    let mut s_cpu: Vec<f64> = s0.iter().map(|&v| v as f64).collect();
+                    let (_, y_cpu) = gdn_ref(
+                        &qkv.to_f32().unwrap(),
+                        &ga.to_f32().unwrap(),
+                        &gb.to_f32().unwrap(),
+                        &z.to_f32().unwrap(),
+                        &w.to_f32().unwrap(),
+                        &ssm_a.to_f32().unwrap(),
+                        &dt.to_f32().unwrap(),
+                        &norm.to_f32().unwrap(),
+                        &mut conv_cpu,
+                        &mut s_cpu,
+                        m,
+                        hk,
+                        eps as f64,
+                    );
+                    let y_cpu_f32: Vec<f32> = y_cpu.iter().map(|&v| v as f32).collect();
+                    let s_cpu_f32: Vec<f32> = s_cpu.iter().map(|&v| v as f32).collect();
+                    assert_close(
+                        &y_wide.to_f32().unwrap(),
+                        &y_cpu_f32,
+                        2e-4,
+                        2e-4,
+                    );
+                    assert_close(
+                        &s_wide.to_f32().unwrap(),
+                        &s_cpu_f32,
+                        1e-4,
+                        1e-4,
+                    );
+                    assert_close(
+                        &c_wide.to_f32().unwrap(),
+                        &conv_cpu,
+                        1e-5,
+                        1e-5,
+                    );
                 }
 
                 if m <= 4 {
